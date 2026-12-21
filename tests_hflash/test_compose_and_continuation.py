@@ -1313,6 +1313,122 @@ def test_536_semantic_catalog_diff_table_shared_refs_unknowns_and_consumers():
     assert "hflash/engine/solver.py" in d_solver["trajectory_replay_advisory"]["changed_runtime_files"]
 
 
+# ==============================================================================
+# Issue #538: exhaustive recipe field routing, pre-branch rejection & reusable SlewDegradeEvent
+# ==============================================================================
+def test_538_recipe_field_routing_rejection_and_reusable_slew_degrade(tmp_path: Path):
+    """Exact #538 checks: reject unsupported backend fields pre-branch, exhaustive field declarations, reusable SlewDegradeEvent."""
+    from dataclasses import replace
+    from hflash.compose import (
+        RECIPE_FIELD_DECLARATIONS,
+        SlewDegradeEvent,
+        attach_slew_degrade,
+        compile_task,
+        load_task,
+        summarize_event_realization,
+        validate_recipe_field_declarations,
+    )
+    from hflash.core.types import FAULT_SLEW_DEGRADE
+
+    # 1. Exhaustive dataclass-field routing guard must pass cleanly
+    validate_recipe_field_declarations()
+    assert set(RECIPE_FIELD_DECLARATIONS) == {"SuiteRecipe", "ScenarioSpec", "TaskSpec"}
+
+    # 2. Exact #538 reproducer: actuator_fault_prob=1.0 on 'prior' MUST raise ValueError naming field & backend!
+    prior_base = SuiteRecipe("demo", "prior", (1, 1, 0, 0), 4, seed=41, family="standard_v2", task=TaskSpec(permute_slots=False))
+    mech_base = SuiteRecipe("demo", "mech", (4, 2, 0, 0), 4, seed=41, plants=("qtank",), stratified=False, task=TaskSpec(permute_slots=False))
+
+    # Default actuator_fault_prob=0.0 compiles identically on both backends
+    (bp0,), mp0 = compile_batch(replace(prior_base, scenario=ScenarioSpec(actuator_fault_prob=0.0)))
+    assert bp0.faults is None
+    assert mp0["field_dispositions"]["scenario.actuator_fault_prob"]["disposition"] == "not_applicable_default"
+    assert mp0["realized"]["fault_summary"]["has_fault_spec"] is False
+
+    # Non-default actuator_fault_prob=1.0 on 'prior' MUST reject (never silently produce empty FaultSpec or substitute faults_prob!)
+    with pytest.raises(ValueError, match=r"scenario\.actuator_fault_prob.*prior"):
+        compile_batch(replace(prior_base, scenario=ScenarioSpec(actuator_fault_prob=1.0)))
+
+    # Non-default valve_cfg on 'prior' and non-default require_mechanisms on 'mech' MUST also reject!
+    with pytest.raises(ValueError, match=r"scenario\.valve_cfg.*prior"):
+        compile_batch(replace(prior_base, scenario=ScenarioSpec(valve_cfg={"stick": 0.5})))
+    with pytest.raises(ValueError, match=r"scenario\.require_mechanisms.*mech"):
+        compile_batch(replace(mech_base, scenario=ScenarioSpec(require_mechanisms=True)))
+    with pytest.raises(ValueError, match=r"family.*mech"):
+        compile_batch(replace(mech_base, family="standard_v2"))
+
+    # Mechanistic actuator_fault_prob=1.0 remains intact (4/4 scheduled, unchanged sampler behavior!)
+    (bm0,), _ = compile_batch(replace(mech_base, scenario=ScenarioSpec(actuator_fault_prob=0.0)))
+    (bm1,), mm1 = compile_batch(replace(mech_base, scenario=ScenarioSpec(actuator_fault_prob=1.0)))
+    assert bm0.faults is None
+    assert bm1.faults is not None
+    hit_m = int((bm1.faults.active & (bm1.faults.kind == FAULT_SLEW_DEGRADE) & bm1.faults.mv_mask.any(-1)).any(-1).sum())
+    assert hit_m == 4
+    assert mm1["field_dispositions"]["scenario.actuator_fault_prob"]["consumed"] is True
+    assert mm1["realized"]["fault_summary"]["slew_degrade_mv_units"] == 4
+
+    # 3. Reusable shared event #2: SlewDegradeEvent works identically on BOTH 'prior' (1x1) and 'mech' (qtank)!
+    ev = SlewDegradeEvent(start_offset=3, dur=12, scale=0.25, mv_selector="first_active")
+    for base_r, exp_n in ((prior_base, 4), (mech_base, 4)):
+        r_clean = replace(base_r, task=replace(base_r.task, horizon=128))
+        r_slow = replace(r_clean, scenario=ScenarioSpec(slew_degrade=ev))
+        (bc,), _ = compile_batch(r_clean)
+        (bs,), ms = compile_batch(r_slow)
+        assert bs.faults is not None
+        assert ms["realized"]["fault_summary"]["slew_degrade_mv_units"] == exp_n
+        assert ms["realized"]["fault_summary"]["shared_events_attached"] == 1
+        assert ms["realized"]["attached_events"][-1]["source"] == "shared_event:slew_degrade"
+
+        # 4. Separate "scheduled/attached" vs "physical outcome changed":
+        #    (a) Zero-action Hold: scheduled=4/4, yet u & xv are IDENTICAL to clean (0/4 outcome changed!)
+        st_c0, st_s0 = reset(bc), reset(bs)
+        diff_zero = torch.zeros(exp_n, dtype=torch.bool)
+        for k in range(128):
+            a0 = torch.zeros(exp_n, bc.nmv)
+            st_c0, _ = step(bc, st_c0, a0, k)
+            st_s0, _ = step(bs, st_s0, a0, k)
+            diff_zero |= ((st_c0.xv - st_s0.xv).abs().amax(dim=-1) > 1e-6) | ((st_c0.u - st_s0.u).abs().amax(dim=-1) > 1e-6)
+        assert int(diff_zero.sum()) == 0
+        real_zero = summarize_event_realization(bs, event_kind="slew_degrade", horizon=128, outcome_changed_mask=diff_zero)
+        assert real_zero["scheduled_units"] == exp_n and real_zero["outcome_changed_units"] == 0
+
+        #    (b) Alternating +/-1 step requests every 2 ticks: measurable xv/u delta with zero fail/trip!
+        st_c1, st_s1 = reset(bc), reset(bs)
+        diff_act = torch.zeros(exp_n, dtype=torch.bool)
+        trig_act = torch.zeros(exp_n, dtype=torch.bool)
+        for k in range(128):
+            sign = 1.0 if ((k // 2) % 2 == 0) else -1.0
+            a = torch.full((exp_n, bc.nmv), sign)
+            on_k = (bs.faults.active & (k >= bs.faults.k0) & (k < bs.faults.k0 + bs.faults.dur)).any(dim=1)
+            trig_act |= on_k & ~(st_s1.fail | st_s1.tripped)
+            st_c1, _ = step(bc, st_c1, a, k)
+            st_s1, _ = step(bs, st_s1, a, k)
+            diff_act |= ((st_c1.xv - st_s1.xv).abs().amax(dim=-1) > 1e-6) | ((st_c1.u - st_s1.u).abs().amax(dim=-1) > 1e-6)
+        assert not bool(st_s1.fail.any()) and not bool(st_s1.tripped.any())
+        assert int(diff_act.sum()) >= 1
+        real_act = summarize_event_realization(
+            bs, event_kind="slew_degrade", horizon=128, triggered_mask=trig_act, outcome_changed_mask=diff_act
+        )
+        assert real_act["status"] == "physical_outcome_changed"
+        assert real_act["scheduled_units"] == exp_n and real_act["triggered_units"] == exp_n
+        assert real_act["outcome_changed_units"] == int(diff_act.sum())
+
+        # Roundtrip freeze -> load_task preserves shared SlewDegradeEvent bit-identically
+        job = compile_task(r_slow)
+        reloaded = load_task(job.freeze(tmp_path / f"slew_{base_r.kind}.npz"))
+        assert reloaded.batches[0].faults is not None
+        assert torch.equal(reloaded.batches[0].faults.param, bs.faults.param)
+
+    # 5. Explicit overlap composition ('combine' preserves both sources; 'reject' raises ValueError!)
+    with pytest.raises(ValueError, match="Refusing to attach slew_degrade"):
+        attach_slew_degrade(bm1, start_offset=3, dur=12, scale=0.25, on_overlap="reject")
+    combined = attach_slew_degrade(bm1, start_offset=3, dur=12, scale=0.25, on_overlap="combine")
+    assert combined.faults is not None
+    assert combined.faults.n_slots == bm1.faults.n_slots + 1
+    assert combined.meta["attached_events"][-1]["prior_fault_slots"] == bm1.faults.n_slots
+    assert combined.meta["attached_events"][-1]["on_overlap"] == "combine"
+
+
+
 
 
 

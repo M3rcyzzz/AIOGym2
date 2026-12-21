@@ -10,13 +10,21 @@ Separates five orthogonal responsibilities without introducing new engines, lang
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields as dataclass_fields
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence, Union
 
 import torch
 
-from hflash.core.types import HORIZON, NSEG, CapSpec, ProcessBatch
+from hflash.core.types import (
+    FAULT_KINDS,
+    FAULT_SLEW_DEGRADE,
+    HORIZON,
+    NSEG,
+    CapSpec,
+    FaultSpec,
+    ProcessBatch,
+)
 from hflash.engine.solver import Plant
 from hflash.plants import mech_builder as MB
 from hflash.plants import prior as PR
@@ -36,6 +44,18 @@ class SupplyCapEvent:
 
 
 @dataclass(frozen=True)
+class SlewDegradeEvent:
+    """Reusable actuator slew-rate degradation event specification (Plant-agnostic, backed by `FaultSpec`, #538)."""
+
+    start_offset: int = 3
+    dur: int = 12
+    scale: float = 0.25
+    mv_selector: Union[Literal["first_active", "all_active"], int] = "first_active"
+    flagged: bool = True
+    on_overlap: Literal["combine", "reject", "overwrite"] = "combine"
+
+
+@dataclass(frozen=True)
 class ScenarioSpec:
     """Exogenous scenario events applied to a Plant (independent of observation/visibility policy)."""
 
@@ -43,6 +63,7 @@ class ScenarioSpec:
     exc_p: float = PR.EXC_P
     quiet: bool = False
     supply_cap: Optional[SupplyCapEvent] = None
+    slew_degrade: Optional[SlewDegradeEvent] = None
     require_mechanisms: bool = False
     actuator_fault_prob: float = 0.0
     valve_cfg: Optional[Mapping[str, float]] = None
@@ -165,6 +186,397 @@ def attach_supply_cap(
     return out
 
 
+def attach_slew_degrade(
+    batch: ProcessBatch,
+    *,
+    start_offset: int = 3,
+    dur: int = 12,
+    scale: float = 0.25,
+    mv_selector: Union[Literal["first_active", "all_active"], int] = "first_active",
+    flagged: bool = True,
+    on_overlap: Literal["combine", "reject", "overwrite"] = "combine",
+) -> ProcessBatch:
+    """Attach a reusable `FAULT_SLEW_DEGRADE` `FaultSpec` to any linear or mechanistic `ProcessBatch` (#538).
+
+    Uses the exact same MV port resolution as `attach_supply_cap()` and composes explicitly with
+    existing `batch.faults` via `on_overlap` (`'combine'`, `'reject'`, or `'overwrite'`), preserving
+    provenance in `batch.meta['attached_events']`.
+    """
+    if int(dur) < 1:
+        raise ValueError(f"dur must be >= 1, got {dur}")
+    if not (0.0 < float(scale) <= 1.0):
+        raise ValueError(f"scale must lie in (0, 1], got {scale}")
+    if on_overlap not in ("combine", "reject", "overwrite"):
+        raise ValueError(f"Unsupported on_overlap={on_overlap!r}; expected 'combine', 'reject', or 'overwrite'")
+
+    mv = batch.c["mvm"] > 0
+    if isinstance(mv_selector, int) and not isinstance(mv_selector, bool):
+        if mv_selector < 0 or mv_selector >= batch.nmv:
+            raise IndexError(f"mv_selector={mv_selector} out of range for nmv={batch.nmv}")
+        col_mask = torch.zeros_like(mv)
+        col_mask[:, mv_selector] = True
+        on = mv & col_mask
+    elif mv_selector == "first_active":
+        on = mv & (mv.long().cumsum(1) == 1)
+    elif mv_selector == "all_active":
+        on = mv.clone()
+    else:
+        raise ValueError(f"Unknown mv_selector {mv_selector!r}; expected 'first_active', 'all_active', or int")
+
+    unit_active = on.any(dim=1)
+    k0 = (batch.k_first + int(start_offset)).to(dtype=torch.long, device=batch.device)
+    new_spec = FaultSpec(
+        active=unit_active[:, None],
+        kind=torch.full((batch.n, 1), FAULT_SLEW_DEGRADE, dtype=torch.long, device=batch.device),
+        row_mask=torch.zeros((batch.n, 1, batch.ncv), dtype=torch.bool, device=batch.device),
+        mv_mask=on[:, None, :],
+        k0=k0[:, None],
+        dur=torch.full((batch.n, 1), int(dur), dtype=torch.long, device=batch.device),
+        param=torch.full((batch.n, 1), float(scale), dtype=batch.dtype, device=batch.device),
+        flagged=torch.full((batch.n, 1), bool(flagged), dtype=torch.bool, device=batch.device),
+    )
+
+    prior_slots = 0
+    existing = batch.faults
+    if existing is not None and existing.n_slots > 0 and bool(existing.active.any()):
+        prior_slots = int(existing.n_slots)
+        if on_overlap == "reject":
+            raise ValueError(
+                f"Refusing to attach slew_degrade on top of existing batch.faults ({prior_slots} slot(s)); "
+                "pass on_overlap='combine' or on_overlap='overwrite' explicitly (#538)."
+            )
+        if on_overlap == "combine":
+            merged_faults = FaultSpec.combine([existing.to(batch.device, batch.dtype), new_spec])
+        else:
+            merged_faults = new_spec
+    else:
+        merged_faults = new_spec
+
+    out = batch.with_faults(merged_faults)
+    events = list(out.meta.get("attached_events", ()))
+    events.append(
+        {
+            "type": "slew_degrade",
+            "source": "shared_event:slew_degrade",
+            "start_offset": int(start_offset),
+            "dur": int(dur),
+            "scale": float(scale),
+            "mv_selector": mv_selector,
+            "flagged": bool(flagged),
+            "on_overlap": on_overlap,
+            "prior_fault_slots": prior_slots,
+            "active_units": int(unit_active.sum().item()),
+        }
+    )
+    out.meta["attached_events"] = events
+    out.meta["mechanism_summary"] = PR._build_mechanism_summary(out, out.dims[:4])
+    return out
+
+
+# ----------------------------------------------------------------------
+# Exhaustive Declarative Recipe Field Routing & Pre-Branch Validation (#538)
+# ----------------------------------------------------------------------
+VALID_FIELD_DISPOSITIONS: tuple[str, ...] = (
+    "generator",
+    "shared_event",
+    "task_permission",
+    "description_only",
+    "rejected",
+)
+
+RECIPE_FIELD_ROUTING: dict[str, dict[str, Any]] = {
+    "name": {"disposition": "description_only", "supported_kinds": ("prior", "mech"), "has_default": False},
+    "kind": {"disposition": "generator", "supported_kinds": ("prior", "mech"), "has_default": False},
+    "dims": {"disposition": "generator", "supported_kinds": ("prior", "mech"), "has_default": False},
+    "n_units": {"disposition": "generator", "supported_kinds": ("prior", "mech"), "has_default": False},
+    "seed": {"disposition": "generator", "supported_kinds": ("prior", "mech"), "default": 0},
+    "family": {
+        "disposition": "generator",
+        "supported_kinds": ("prior",),
+        "default": None,
+        "hint": "Use `plants` for mechanistic (`kind='mech'`) recipes.",
+    },
+    "mixture": {
+        "disposition": "generator",
+        "supported_kinds": ("prior",),
+        "default": None,
+        "hint": "Use `plants` for mechanistic (`kind='mech'`) recipes.",
+    },
+    "plants": {
+        "disposition": "generator",
+        "supported_kinds": ("mech",),
+        "default": None,
+        "hint": "Use `family` or `mixture` for procedural (`kind='prior'`) recipes.",
+    },
+    "include_contrib": {
+        "disposition": "generator",
+        "supported_kinds": ("mech",),
+        "default": False,
+        "hint": "`include_contrib` applies only to mechanistic (`kind='mech'`) plant registries.",
+    },
+    "stratified": {
+        "disposition": "generator",
+        "supported_kinds": ("mech",),
+        "default": True,
+        "hint": "`stratified` applies only to mechanistic (`kind='mech'`) plant sampling.",
+    },
+    "scenario": {"disposition": "generator", "supported_kinds": ("prior", "mech"), "has_default": True},
+    "task": {"disposition": "task_permission", "supported_kinds": ("prior", "mech"), "has_default": True},
+    "counts_in_overall": {"disposition": "task_permission", "supported_kinds": ("prior", "mech"), "default": False},
+    "description": {"disposition": "description_only", "supported_kinds": ("prior", "mech"), "default": ""},
+}
+
+SCENARIO_FIELD_ROUTING: dict[str, dict[str, Any]] = {
+    "faults_prob": {"disposition": "generator", "supported_kinds": ("prior", "mech"), "default": 0.0},
+    "exc_p": {"disposition": "generator", "supported_kinds": ("prior", "mech"), "default": PR.EXC_P},
+    "quiet": {"disposition": "generator", "supported_kinds": ("prior", "mech"), "default": False},
+    "supply_cap": {"disposition": "shared_event", "supported_kinds": ("prior", "mech"), "default": None},
+    "slew_degrade": {"disposition": "shared_event", "supported_kinds": ("prior", "mech"), "default": None},
+    "require_mechanisms": {
+        "disposition": "generator",
+        "supported_kinds": ("prior",),
+        "default": False,
+        "hint": "`require_mechanisms` applies only to procedural (`kind='prior'`) families.",
+    },
+    "actuator_fault_prob": {
+        "disposition": "generator",
+        "supported_kinds": ("mech",),
+        "default": 0.0,
+        "hint": (
+            "`scenario.actuator_fault_prob` is a mechanistic-only stochastic actuator fault sampler; "
+            "for cross-backend actuator slew degradation use `ScenarioSpec(slew_degrade=SlewDegradeEvent(...))`."
+        ),
+    },
+    "valve_cfg": {
+        "disposition": "generator",
+        "supported_kinds": ("mech",),
+        "default": None,
+        "hint": "`scenario.valve_cfg` configures mechanistic valve wear/stick dynamics (`kind='mech'` only).",
+    },
+}
+
+TASK_FIELD_ROUTING: dict[str, dict[str, Any]] = {
+    "obs_version": {"disposition": "task_permission", "supported_kinds": ("prior", "mech"), "default": DEFAULT_OBS_VERSION},
+    "require_capabilities": {"disposition": "task_permission", "supported_kinds": ("prior", "mech"), "default": ()},
+    "expose_supply_cap": {"disposition": "task_permission", "supported_kinds": ("prior", "mech"), "default": False},
+    "narrow_supply_lim": {"disposition": "task_permission", "supported_kinds": ("prior", "mech"), "default": False},
+    "permute_slots": {"disposition": "task_permission", "supported_kinds": ("prior", "mech"), "default": True},
+    "blind": {"disposition": "task_permission", "supported_kinds": ("prior", "mech"), "default": False},
+    "unpaired": {"disposition": "task_permission", "supported_kinds": ("prior", "mech"), "default": False},
+    "units": {"disposition": "task_permission", "supported_kinds": ("prior", "mech"), "default": "normalized"},
+    "horizon": {"disposition": "task_permission", "supported_kinds": ("prior", "mech"), "default": HORIZON},
+    "n_windows": {"disposition": "task_permission", "supported_kinds": ("prior", "mech"), "default": 1},
+    "nseg": {"disposition": "task_permission", "supported_kinds": ("prior", "mech"), "default": NSEG},
+}
+
+RECIPE_FIELD_DECLARATIONS: dict[str, dict[str, dict[str, Any]]] = {
+    "SuiteRecipe": RECIPE_FIELD_ROUTING,
+    "ScenarioSpec": SCENARIO_FIELD_ROUTING,
+    "TaskSpec": TASK_FIELD_ROUTING,
+}
+
+
+def validate_recipe_field_declarations() -> None:
+    """Verify via `dataclasses.fields` that every field on SuiteRecipe/ScenarioSpec/TaskSpec has an explicit routing entry (#538)."""
+    pairs = (
+        ("SuiteRecipe", SuiteRecipe, RECIPE_FIELD_ROUTING),
+        ("ScenarioSpec", ScenarioSpec, SCENARIO_FIELD_ROUTING),
+        ("TaskSpec", TaskSpec, TASK_FIELD_ROUTING),
+    )
+    for cls_name, cls_obj, table in pairs:
+        actual = {f.name for f in dataclass_fields(cls_obj)}
+        declared = set(table.keys())
+        missing = sorted(actual - declared)
+        extra = sorted(declared - actual)
+        if missing or extra:
+            raise RuntimeError(
+                f"{cls_name} routing table mismatch: missing={missing}, extra={extra}. "
+                "Every recipe dataclass field MUST declare a disposition and supported_kinds (#538)."
+            )
+        for fname, spec in table.items():
+            disp = spec.get("disposition")
+            if disp not in VALID_FIELD_DISPOSITIONS:
+                raise RuntimeError(
+                    f"{cls_name}.{fname} has invalid disposition {disp!r}; expected one of {VALID_FIELD_DISPOSITIONS}"
+                )
+            kinds = tuple(spec.get("supported_kinds", ()))
+            if not kinds or any(k not in ("prior", "mech") for k in kinds):
+                raise RuntimeError(f"{cls_name}.{fname} has invalid supported_kinds {kinds!r}")
+
+
+validate_recipe_field_declarations()
+
+
+def resolve_recipe_fields(recipe: SuiteRecipe) -> dict[str, dict[str, Any]]:
+    """Single pre-branch validation pass rejecting any non-default unsupported field for `recipe.kind` (#538)."""
+    validate_recipe_field_declarations()
+    if recipe.kind not in ("prior", "mech"):
+        raise ValueError(f"Unknown SuiteRecipe.kind {recipe.kind!r}; expected 'prior' or 'mech'")
+
+    dispositions: dict[str, dict[str, Any]] = {}
+
+    def _check_group(prefix: str, obj: Any, table: Mapping[str, Mapping[str, Any]], skip: Sequence[str] = ()) -> None:
+        for f in dataclass_fields(obj):
+            if f.name in skip:
+                continue
+            spec = table[f.name]
+            val = getattr(obj, f.name)
+            supported = tuple(spec["supported_kinds"])
+            disp = str(spec["disposition"])
+            key = f"{prefix}.{f.name}" if prefix else f.name
+            is_supported = recipe.kind in supported
+            if not is_supported:
+                default_val = spec.get("default")
+                if val != default_val:
+                    hint = spec.get("hint", "")
+                    hint_s = f" {hint}" if hint else ""
+                    raise ValueError(
+                        f"Unsupported field {key!r}={val!r} for backend kind={recipe.kind!r} "
+                        f"(supported_kinds={supported}, default={default_val!r}).{hint_s}"
+                    )
+                dispositions[key] = {
+                    "disposition": "not_applicable_default",
+                    "declared_disposition": disp,
+                    "backend": recipe.kind,
+                    "supported_kinds": list(supported),
+                    "consumed": False,
+                }
+            else:
+                if disp == "rejected" and val != spec.get("default"):
+                    raise ValueError(f"Rejected field {key!r}={val!r} on backend kind={recipe.kind!r}")
+                dispositions[key] = {
+                    "disposition": disp,
+                    "backend": recipe.kind,
+                    "supported_kinds": list(supported),
+                    "consumed": disp != "description_only",
+                }
+
+    _check_group("", recipe, RECIPE_FIELD_ROUTING, skip=("scenario", "task"))
+    _check_group("scenario", recipe.scenario, SCENARIO_FIELD_ROUTING)
+    _check_group("task", recipe.task, TASK_FIELD_ROUTING)
+    return dispositions
+
+
+def summarize_faults(batch: ProcessBatch, *, horizon: int = HORIZON) -> dict[str, Any]:
+    """Summarize materialized `batch.faults` tensor state across kinds, horizon, and sources (#538)."""
+    n_units = int(batch.n)
+    f = batch.faults
+    attached = [ev for ev in batch.meta.get("attached_events", ()) if isinstance(ev, Mapping)]
+    shared_slew = [ev for ev in attached if ev.get("type") == "slew_degrade"]
+    if f is None or f.n_slots == 0:
+        return {
+            "has_fault_spec": False,
+            "n_slots": 0,
+            "total_units": n_units,
+            "active_units": 0,
+            "in_horizon_units": 0,
+            "by_kind": {},
+            "slew_degrade_mv_units": 0,
+            "slew_degrade_in_horizon_units": 0,
+            "shared_events_attached": len(shared_slew),
+        }
+
+    act = f.active.bool()  # (B, F)
+    k0 = f.k0.long()
+    dur = f.dur.long()
+    in_hor = act & (k0 < int(horizon)) & ((k0 + dur) > batch.k_first[:, None].to(k0.device))
+    by_kind: dict[str, dict[str, int]] = {}
+    for kid, kname in enumerate(FAULT_KINDS):
+        k_mask = act & (f.kind == kid)
+        if bool(k_mask.any()):
+            by_kind[kname] = {
+                "scheduled_units": int(k_mask.any(dim=1).sum().item()),
+                "in_horizon_units": int((in_hor & (f.kind == kid)).any(dim=1).sum().item()),
+            }
+    slew_mv = act & (f.kind == FAULT_SLEW_DEGRADE) & f.mv_mask.any(dim=-1)
+    slew_mv_hor = in_hor & (f.kind == FAULT_SLEW_DEGRADE) & f.mv_mask.any(dim=-1)
+    return {
+        "has_fault_spec": True,
+        "n_slots": int(f.n_slots),
+        "total_units": n_units,
+        "active_units": int(act.any(dim=1).sum().item()),
+        "in_horizon_units": int(in_hor.any(dim=1).sum().item()),
+        "by_kind": by_kind,
+        "slew_degrade_mv_units": int(slew_mv.any(dim=1).sum().item()),
+        "slew_degrade_in_horizon_units": int(slew_mv_hor.any(dim=1).sum().item()),
+        "shared_events_attached": len(shared_slew),
+    }
+
+
+def summarize_event_realization(
+    batch: ProcessBatch,
+    *,
+    event_kind: str = "slew_degrade",
+    horizon: int = HORIZON,
+    triggered_mask: Optional[torch.Tensor] = None,
+    outcome_changed_mask: Optional[torch.Tensor] = None,
+) -> dict[str, Any]:
+    """Separate scheduled, in-horizon, triggered, and physical-outcome-changed counts for an event (#538)."""
+    n_units = int(batch.n)
+    if event_kind == "supply_cap":
+        if batch.cap is None:
+            sched_u = torch.zeros(n_units, dtype=torch.bool, device=batch.device)
+            hor_u = sched_u.clone()
+        else:
+            sched_u = batch.cap.active.any(dim=1).bool()
+            hor_u = (
+                batch.cap.active
+                & (batch.cap.k0 < int(horizon))
+                & ((batch.cap.k0 + batch.cap.dur) > batch.k_first[:, None].to(batch.cap.k0.device))
+            ).any(dim=1).bool()
+    elif event_kind in FAULT_KINDS:
+        kid = FAULT_KINDS.index(event_kind)
+        f = batch.faults
+        if f is None or f.n_slots == 0:
+            sched_u = torch.zeros(n_units, dtype=torch.bool, device=batch.device)
+            hor_u = sched_u.clone()
+        else:
+            port_mask = f.mv_mask.any(dim=-1) if event_kind in ("stick", "slew_degrade") else f.row_mask.any(dim=-1)
+            m = f.active.bool() & (f.kind == kid) & port_mask
+            in_hor = m & (f.k0 < int(horizon)) & ((f.k0 + f.dur) > batch.k_first[:, None].to(f.k0.device))
+            sched_u = m.any(dim=1)
+            hor_u = in_hor.any(dim=1)
+    else:
+        raise ValueError(f"Unknown event_kind {event_kind!r}; expected 'supply_cap' or one of {FAULT_KINDS}")
+
+    def _norm_mask(mask: Optional[torch.Tensor], label: str) -> Optional[torch.Tensor]:
+        if mask is None:
+            return None
+        t = torch.as_tensor(mask, dtype=torch.bool, device=batch.device)
+        if t.ndim != 1 or int(t.shape[0]) != n_units:
+            raise ValueError(f"{label} must be a 1D per-unit mask of shape ({n_units},), got {tuple(t.shape)}")
+        return t
+
+    trig_u = _norm_mask(triggered_mask, "triggered_mask")
+    out_u = _norm_mask(outcome_changed_mask, "outcome_changed_mask")
+    sched_n = int(sched_u.sum().item())
+    hor_n = int(hor_u.sum().item())
+    trig_n = int(trig_u.sum().item()) if trig_u is not None else None
+    out_n = int(out_u.sum().item()) if out_u is not None else None
+
+    if sched_n == 0:
+        status = "supported_not_scheduled"
+    elif out_n is not None and out_n > 0:
+        status = "physical_outcome_changed"
+    elif trig_n is not None and trig_n > 0:
+        status = "triggered_no_outcome_delta" if out_n == 0 else "triggered"
+    elif hor_n > 0:
+        status = "scheduled_in_horizon_not_triggered"
+    else:
+        status = "scheduled_outside_horizon"
+
+    return {
+        "event_kind": event_kind,
+        "status": status,
+        "total_units": n_units,
+        "scheduled_units": sched_n,
+        "in_horizon_units": hor_n,
+        "triggered_units": trig_n,
+        "outcome_changed_units": out_n,
+        "not_scheduled_units": n_units - sched_n,
+    }
+
+
 def _logical_dims_4(dims: Union[str, Sequence[int]], resolved: tuple[int, int, int, int]) -> list[int]:
     if isinstance(dims, str):
         return list(resolved)
@@ -204,6 +616,10 @@ def compile_batch(
     if recipe.task.expose_supply_cap and "mv_feedback" not in req_caps:
         req_caps.append("mv_feedback")
     require_obs_capabilities(profile, req_caps)
+
+    # Single pre-branch declarative routing & validation pass (#538):
+    # rejects non-default backend-unsupported fields (e.g. actuator_fault_prob/valve_cfg on 'prior').
+    field_dispositions = resolve_recipe_fields(recipe)
 
     if recipe.kind == "prior":
         if recipe.family is not None and recipe.mixture is not None:
@@ -301,6 +717,21 @@ def compile_batch(
             for b in batches
         ]
 
+    if recipe.scenario.slew_degrade is not None:
+        sd = recipe.scenario.slew_degrade
+        batches = [
+            attach_slew_degrade(
+                b,
+                start_offset=sd.start_offset,
+                dur=sd.dur,
+                scale=sd.scale,
+                mv_selector=sd.mv_selector,
+                flagged=sd.flagged,
+                on_overlap=sd.on_overlap,
+            )
+            for b in batches
+        ]
+
     batches, per_window_mech, _ = _bind_task_to_batches(
         batches,
         recipe.task,
@@ -346,6 +777,7 @@ def compile_batch(
             "scenario": asdict(recipe.scenario),
             "task": asdict(recipe.task),
         },
+        "field_dispositions": field_dispositions,
         "resolved": {
             **resolved_target,
             "logical_dims": logical_dims,
@@ -368,6 +800,7 @@ def compile_batch(
             "continuable": [bool(b.continuable) for b in batches],
             "frozen_replay_only": [bool(b.meta.get("frozen_replay_only", False)) for b in batches],
             "attached_events": list(first_b.meta.get("attached_events", ())),
+            "fault_summary": summarize_faults(first_b, horizon=recipe.task.horizon),
             "mechanism_summary": per_window_mech[0],
             "window_mechanism_summaries": per_window_mech,
             "solver_clocks": solver_clocks,
@@ -2132,11 +2565,18 @@ __all__ = [
     "CompiledTask",
     "EXPERIMENT_MUTABLE_TASK_FIELDS",
     "PLANT_FIELD_CATEGORIES",
+    "RECIPE_FIELD_DECLARATIONS",
+    "RECIPE_FIELD_ROUTING",
+    "SCENARIO_FIELD_ROUTING",
     "SUITE_FIELD_CATEGORIES",
     "ScenarioSpec",
+    "SlewDegradeEvent",
     "SuiteRecipe",
     "SupplyCapEvent",
+    "TASK_FIELD_ROUTING",
     "TaskSpec",
+    "VALID_FIELD_DISPOSITIONS",
+    "attach_slew_degrade",
     "attach_supply_cap",
     "catalog_snapshot",
     "compile_batch",
@@ -2144,4 +2584,8 @@ __all__ = [
     "diff_catalog_snapshots",
     "format_impact_report",
     "load_task",
+    "resolve_recipe_fields",
+    "summarize_event_realization",
+    "summarize_faults",
+    "validate_recipe_field_declarations",
 ]
