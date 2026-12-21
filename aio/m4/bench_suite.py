@@ -2109,7 +2109,7 @@ def run_eval_hflash(a: argparse.Namespace) -> dict[str, Any]:
                     ci95=card["ci95"],
                     loss=round(float(res.unit_losses.mean().item()), 4),
                     safe=round(float(res.safe_pct), 2),
-                    in_spec_pct=round(float(res.in_spec_pct), 2),
+                    in_spec_pct=None if res.in_spec_pct is None else round(float(res.in_spec_pct), 2),
                     action_tv=round(float(res.mean_tv), 4),
                     elapsed_s=round(dt_s, 3),
                     scorecard=card,
@@ -2146,7 +2146,7 @@ def run_eval_hflash(a: argparse.Namespace) -> dict[str, Any]:
                 steps=steps,
                 loss=round(float(res.unit_losses.mean().item()), 4),
                 safe=round(float(res.safe_pct), 2),
-                in_spec_pct=round(float(res.in_spec_pct), 2),
+                in_spec_pct=None if res.in_spec_pct is None else round(float(res.in_spec_pct), 2),
                 action_tv=round(float(res.mean_tv), 4),
                 elapsed_s=round(dt_s, 3),
             )
@@ -2172,9 +2172,10 @@ def run_eval_hflash(a: argparse.Namespace) -> dict[str, Any]:
                     scorecard=card,
                 )
             results[sname] = entry
+            in_spec_str = "n/a" if entry["in_spec_pct"] is None else f"{entry['in_spec_pct']:.1f}%"
             print(
                 f"[eval-hflash] {sname:16s} loss={entry['loss']:.3f} safe={entry['safe']:.1f}% "
-                f"in_spec={entry['in_spec_pct']:.1f}% tv={entry['action_tv']:.4f}"
+                f"in_spec={in_spec_str} tv={entry['action_tv']:.4f}"
                 + (f" score={entry['score']:+.1f}" if "score" in entry else "")
                 + f" ({dt_s:.2f}s)",
                 flush=True,

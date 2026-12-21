@@ -1,7 +1,11 @@
-"""Tests for the fixed-baseline log-ratio progress ruler, origin-cluster CI, and eligibility gate (#543)."""
+"""Tests for the fixed-baseline log-ratio progress ruler, origin-weighted CI, contract binding, and sidecar ledgers (#543, #545)."""
 from __future__ import annotations
 
+import json
 import math
+import subprocess
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -11,12 +15,16 @@ from hflash.bench.progress import (
     ProgressBaselineSpec,
     ProgressObservation,
     ProgressUnitSpec,
+    build_progress_ledger,
     cluster_bootstrap_ci,
     compare_paired_seeds,
+    compare_progress_ledgers,
     compare_progress_reports,
     estimate_required_origins,
     format_progress_headline,
+    load_progress_ledger,
     per_unit_log_progress,
+    save_progress_ledger,
     score_progress_run,
 )
 from hflash.bench.scale import FrozenScale, per_unit_recovery
@@ -51,17 +59,19 @@ def _make_demo_spec(*, n_origins: int = 12, variants_per_origin: int = 1) -> Pro
             is_quiet=True,
         )
     )
-    units.append(
-        ProgressUnitSpec(
-            unit_id="mimo:econ:e0",
-            group="mimo",
-            family="econ",
-            origin_id="origin_econ_0",
-            base_cost=2.0,
-            epsilon=1e-3,
-            has_economic_profit=True,
+    # Add two independent economic origins so every family has >= 2 origins (estimable CI)
+    for ei in range(2):
+        units.append(
+            ProgressUnitSpec(
+                unit_id=f"mimo:econ:e{ei}",
+                group="mimo",
+                family="econ",
+                origin_id=f"origin_econ_{ei}",
+                base_cost=2.0 + 0.1 * ei,
+                epsilon=1e-3,
+                has_economic_profit=True,
+            )
         )
-    )
     return ProgressBaselineSpec(
         name="demo-dev",
         version="v1",
@@ -136,6 +146,7 @@ def test_543_origin_cluster_bootstrap_anti_inflation_and_sample_sufficiency():
     rng = np.random.default_rng(7)
     origin_vals = {f"origin_{o}": float(rng.normal(5.0, 4.0)) for o in range(10)}
     origin_vals["origin_econ_0"] = 3.0
+    origin_vals["origin_econ_1"] = 3.5
     for u in spec_1.units:
         if not u.is_quiet:
             vals_1[u.unit_id] = origin_vals[u.origin_id]
@@ -145,7 +156,7 @@ def test_543_origin_cluster_bootstrap_anti_inflation_and_sample_sufficiency():
 
     ci_1 = cluster_bootstrap_ci(vals_1, spec_1, n_resamples=1000, seed=42)
     ci_4 = cluster_bootstrap_ci(vals_4, spec_4, n_resamples=1000, seed=42)
-    assert ci_1["n_origins"] == ci_4["n_origins"] == 11
+    assert ci_1["n_origins"] == ci_4["n_origins"] == 12
     assert ci_1["point"] == ci_4["point"]
     assert ci_1["ci_lo"] == ci_4["ci_lo"] and ci_1["ci_hi"] == ci_4["ci_hi"]
 
@@ -156,7 +167,7 @@ def test_543_origin_cluster_bootstrap_anti_inflation_and_sample_sufficiency():
     r_prev = score_progress_run(small_spec, obs_prev, candidate_name="prev", n_bootstrap=500)
     r_cand = score_progress_run(small_spec, obs_cand, candidate_name="cand", n_bootstrap=500)
     cmp_small = compare_progress_reports(small_spec, r_prev, r_cand, n_bootstrap=500)
-    assert cmp_small["ci95"]["n_origins"] == 5 < small_spec.min_origins
+    assert cmp_small["ci95"]["n_origins"] == 6 < small_spec.min_origins
     assert cmp_small["verdict"] == "inconclusive_insufficient_origins"
     assert cmp_small["promote"] is False
 
@@ -239,3 +250,219 @@ def test_543_eligibility_completeness_quiet_econ_power_and_scorecard():
     assert "progress_ruler" not in card_plain
     assert abs(card_with["progress_ruler"]["full_score"] - 100.0 * math.log(4.001 / 3.001)) < 0.05
     assert hflash.score_progress_run is score_progress_run
+
+
+def test_545_exact_variant_duplication_and_contract_mismatch_reproducers():
+    """Exact 7-case #545 reproducer: variant duplication invariance + settlement/task/horizon rejection."""
+    def _build_and_score(*, scale: int = 1, tag: str = "a", horizon: int = 720, settled: int = 720, kind: str = "mixed"):
+        units = []
+        prev = []
+        cand = []
+        for i in range(20):
+            p = 6.0 if i < 8 else -6.0
+            for z in range(scale if i < 8 else 1):
+                uid = f"r{i:02d}v{z}"
+                units.append(ProgressUnitSpec(uid, "g", "f", f"r{i:02d}", 1.0, 0.01, horizon=horizon))
+                prev.append(ProgressObservation(uid, 1.0, settled_steps=horizon))
+                cost = 1.01 * math.exp(-p / 100.0) - 0.01 if kind == "mixed" else 0.9
+                cand.append(ProgressObservation(uid, cost, settled_steps=settled))
+        panel = ProgressBaselineSpec("demo", "v1", "controller", "public", tuple(units), {"g": 1.0}, task_sha256=tag * 64)
+        a = score_progress_run(panel, prev, candidate_name="A")
+        b = score_progress_run(panel, cand, candidate_name="B")
+        return panel, a, b
+
+    # 1-3) Duplicating winning 8 origins x1 / x2 / x8 MUST yield bit-identical -1.2000P, CI, std, and promote=False
+    ref_out = None
+    for scale in (1, 2, 8):
+        panel, a, b = _build_and_score(scale=scale)
+        q = compare_progress_reports(panel, a, b)
+        assert q["complete_pair"] is True
+        assert q["ci95"]["n_origins"] == 20
+        assert abs(q["delta_p"] - (-1.2)) < 1e-4
+        assert q["ci95"]["ci_lo"] < 0.0 < q["ci95"]["ci_hi"]
+        assert q["verdict"] == "inconclusive"
+        assert q["promote"] is False
+        if ref_out is None:
+            ref_out = q
+        else:
+            assert q["delta_p"] == ref_out["delta_p"]
+            assert q["ci95"]["ci_lo"] == ref_out["ci95"]["ci_lo"]
+            assert q["ci95"]["ci_hi"] == ref_out["ci95"]["ci_hi"]
+            assert q["paired_origin_std_p"] == ref_out["paired_origin_std_p"]
+            assert q["tail_worst10_delta_p"] == ref_out["tail_worst10_delta_p"]
+
+    # 4) Positive control: coherent 10% reduction MUST still pass & promote at +10.4261P
+    panel_pos, a_pos, b_pos = _build_and_score(kind="coherent")
+    q_pos = compare_progress_reports(panel_pos, a_pos, b_pos)
+    assert b_pos["complete"] is True and q_pos["complete_pair"] is True
+    assert abs(q_pos["delta_p"] - 10.4261) < 1e-3
+    assert q_pos["verdict"] == "improved" and q_pos["promote"] is True
+
+    # 5) Settled 1 of 720 -> incomplete & rejected!
+    panel_s1, a_s1, b_s1 = _build_and_score(settled=1, kind="coherent")
+    q_s1 = compare_progress_reports(panel_s1, a_s1, b_s1)
+    assert b_s1["complete"] is False and b_s1["full_score"] is None
+    assert len(b_s1["eligibility"]["under_settled_units"]) == 20
+    assert q_s1["complete_pair"] is False and q_s1["delta_p"] is None
+    assert q_s1["verdict"] == "incomparable_contract_mismatch" and q_s1["promote"] is False
+
+    # 6) Different task_sha256 -> rejected!
+    panel_a, rep_a, _ = _build_and_score()
+    _, _, rep_b_task = _build_and_score(tag="b", kind="coherent")
+    q_task = compare_progress_reports(panel_a, rep_a, rep_b_task)
+    assert q_task["complete_pair"] is False and q_task["delta_p"] is None
+    assert q_task["verdict"] == "incomparable_contract_mismatch" and q_task["promote"] is False
+
+    # 7) Different horizon (96 vs 720) with same unit_ids -> rejected!
+    _, _, rep_b_hor = _build_and_score(horizon=96, settled=96, kind="coherent")
+    q_hor = compare_progress_reports(panel_a, rep_a, rep_b_hor)
+    assert q_hor["complete_pair"] is False and q_hor["delta_p"] is None
+    assert q_hor["verdict"] == "incomparable_contract_mismatch" and q_hor["promote"] is False
+
+
+def test_545_early_stop_settled_retains_failure_and_single_origin_unestimable():
+    """Early stop with settled accounting preserves failure; single-origin family is marked unestimable; coupled origins stay grouped."""
+    # 1) Early-stopped unit with full rule-settled horizon (executed=12, settled=720, tripped=True)
+    units = tuple(ProgressUnitSpec(f"u{i}", "g", "f", f"o{i}", 1.0, 0.01, horizon=720) for i in range(10))
+    panel = ProgressBaselineSpec("early", "v1", "pi", "public", units, {"g": 1.0}, task_sha256="e" * 64)
+    obs_prev = [ProgressObservation(f"u{i}", 1.0, executed_steps=720, settled_steps=720) for i in range(10)]
+    obs_cand = [
+        ProgressObservation(
+            f"u{i}",
+            0.9 if i > 0 else 5.0,
+            executed_steps=12 if i == 0 else 720,
+            settled_steps=720,
+            tripped=(i == 0),
+        )
+        for i in range(10)
+    ]
+    r_prev = score_progress_run(panel, obs_prev, candidate_name="prev", require_settled_steps=True)
+    r_cand = score_progress_run(panel, obs_cand, candidate_name="cand", require_settled_steps=True)
+    assert r_cand["complete"] is True  # accounting IS settled across full 720 horizon
+    assert r_cand["eligibility"]["eligible"] is False  # failure MUST still block!
+    assert "trip" in r_cand["per_unit"]["u0"]["disqualifiers"]
+    assert r_cand["per_unit"]["u0"]["executed_steps"] == 12
+    assert r_cand["per_unit"]["u0"]["settled_steps"] == 720
+    cmp_e = compare_progress_reports(panel, r_prev, r_cand)
+    assert cmp_e["new_disqualifying_count"] == 1
+    assert cmp_e["verdict"] == "blocked" and cmp_e["promote"] is False
+
+    # 2) Single-origin family -> flagged under_sampled_families, ci_estimable=False, cannot promote!
+    us_single = tuple(
+        [ProgressUnitSpec(f"a{i}", "g1", "f1", f"oa{i}", 1.0, 0.01, horizon=96) for i in range(8)]
+        + [ProgressUnitSpec("lone", "g2", "lone_fam", "o_lone", 1.0, 0.01, horizon=96)]
+    )
+    panel_lone = ProgressBaselineSpec("lone", "v1", "pi", "public", us_single, {"g1": 0.5, "g2": 0.5}, task_sha256="d" * 64)
+    rp1 = score_progress_run(panel_lone, [ProgressObservation(u.unit_id, 1.0, settled_steps=96) for u in us_single], candidate_name="A")
+    rp2 = score_progress_run(panel_lone, [ProgressObservation(u.unit_id, 0.85, settled_steps=96) for u in us_single], candidate_name="B")
+    cmp_lone = compare_progress_reports(panel_lone, rp1, rp2)
+    assert "g2:lone_fam" in cmp_lone["ci95"]["under_sampled_families"]
+    assert cmp_lone["ci95"]["ci_estimable"] is False
+    assert cmp_lone["verdict"] == "inconclusive_under_sampled_family"
+    assert cmp_lone["promote"] is False
+
+    # 3) Two disjoint coupled cross-stratum pairs (like pair_sign recent+archive & pair_delay recent+archive)
+    us_coupled = []
+    for task in ("pair_sign", "pair_delay"):
+        for where in ("recent", "archive"):
+            for i in range(4):
+                us_coupled.append(
+                    ProgressUnitSpec(f"{task}:{where}:u{i}", task, where, f"{task}:u{i}", 1.0, 0.01, horizon=40)
+                )
+    panel_c = ProgressBaselineSpec(
+        "coupled", "v1", "hold", "public", tuple(us_coupled), {"pair_sign": 0.5, "pair_delay": 0.5}, task_sha256="f" * 64
+    )
+    obs_c1 = [ProgressObservation(u.unit_id, 1.0, settled_steps=40) for u in us_coupled]
+    obs_c2 = [ProgressObservation(u.unit_id, 0.9, settled_steps=40) for u in us_coupled]
+    rc1 = score_progress_run(panel_c, obs_c1, candidate_name="A")
+    rc2 = score_progress_run(panel_c, obs_c2, candidate_name="B")
+    cmp_c = compare_progress_reports(panel_c, rc1, rc2, n_bootstrap=400)
+    assert cmp_c["ci95"]["n_origins"] == 8
+    assert cmp_c["ci95"]["ci_estimable"] is True
+    assert cmp_c["verdict"] == "improved" and cmp_c["promote"] is True
+
+
+def test_545_in_order_vs_swapped_summary_only_and_independent_subprocess_ledgers(tmp_path: Path):
+    """Exact #545 comment reproducer: identical marginal summaries, opposite paired verdicts, verified in a 2nd subprocess."""
+    us = tuple(ProgressUnitSpec(str(i), "g", "f", str(i), 1.0, 0.01, horizon=720) for i in range(16))
+    panel = ProgressBaselineSpec("panel", "1", "B", "public", us, {"g": 1.0}, task_sha256="c" * 64)
+
+    def _run(low: float, high: float, name: str, trip_idx: int | None = None):
+        pts = [low] * 8 + [high] * 8
+        obs = [
+            ProgressObservation(
+                str(i),
+                1.01 * math.exp(-q / 100.0) - 0.01,
+                travel=0.25,
+                tripped=(trip_idx == i),
+                executed_steps=720,
+                settled_steps=720,
+            )
+            for i, q in enumerate(pts)
+        ]
+        return score_progress_run(panel, obs, candidate_name=name, n_bootstrap=500, require_settled_steps=True)
+
+    rep_a = _run(-5.0, 5.0, "A")
+    rep_b_in = _run(-2.0, 8.0, "B_in")
+    rep_b_sw = _run(8.0, -2.0, "B_sw")
+    rep_b_trip = _run(-2.0, 8.0, "B_trip", trip_idx=3)
+
+    # Identical marginal score, mean cost, worst10, and marginal CI between B_in and B_sw!
+    assert rep_b_in["full_score"] == rep_b_sw["full_score"] == 3.0
+    assert rep_b_in["mean_raw_cost"] == rep_b_sw["mean_raw_cost"]
+    assert rep_b_in["worst10_progress"] == rep_b_sw["worst10_progress"] == -2.0
+    assert rep_b_in["ci95"]["ci_lo"] == rep_b_sw["ci95"]["ci_lo"]
+    assert rep_b_in["ci95"]["ci_hi"] == rep_b_sw["ci95"]["ci_hi"]
+
+    # Opposite paired verdicts!
+    out_in = compare_progress_reports(panel, rep_a, rep_b_in, n_bootstrap=500)
+    out_sw = compare_progress_reports(panel, rep_a, rep_b_sw, n_bootstrap=500)
+    out_trip = compare_progress_reports(panel, rep_a, rep_b_trip, n_bootstrap=500)
+    assert out_in["delta_p"] == 3.0 and out_in["ci95"]["ci_lo"] == 3.0 and out_in["ci95"]["ci_hi"] == 3.0
+    assert out_in["verdict"] == "improved" and out_in["promote"] is True
+    assert out_sw["delta_p"] == 3.0 and out_sw["ci95"]["ci_lo"] < 0.0 < out_sw["ci95"]["ci_hi"]
+    assert out_sw["verdict"] == "inconclusive" and out_sw["promote"] is False
+    assert out_trip["new_disqualifying_count"] == 1 and out_trip["promote"] is False
+
+    # Summary-only reports (missing per_unit) MUST show trend only and mark paired verdict unavailable!
+    sum_a = {k: v for k, v in rep_a.items() if k != "per_unit"}
+    sum_b = {k: v for k, v in rep_b_in.items() if k != "per_unit"}
+    out_sum = compare_progress_reports(panel, sum_a, sum_b)
+    assert out_sum["paired_available"] is False
+    assert out_sum["summary_trend_delta_p"] == 3.0
+    assert out_sum["delta_p"] is None
+    assert out_sum["verdict"] == "paired_unavailable_summary_only"
+    assert out_sum["promote"] is False
+
+    # Persist compact sidecar ledgers and verify BIT-EXACT comparison in an independent 2nd subprocess (no policy rerun!)
+    p_a = save_progress_ledger(tmp_path / "a.json", build_progress_ledger(panel, rep_a, checkpoint_ref="ckpt_a", step=100))
+    p_in = save_progress_ledger(tmp_path / "b_in.json", build_progress_ledger(panel, rep_b_in, checkpoint_ref="ckpt_in", step=200))
+    p_sw = save_progress_ledger(tmp_path / "b_sw.json", build_progress_ledger(panel, rep_b_sw, checkpoint_ref="ckpt_sw", step=200))
+    p_tr = save_progress_ledger(tmp_path / "b_tr.json", build_progress_ledger(panel, rep_b_trip, checkpoint_ref="ckpt_tr", step=200))
+
+    # In-process ledger check
+    assert compare_progress_ledgers(load_progress_ledger(p_a), load_progress_ledger(p_in), n_bootstrap=500)["verdict"] == "improved"
+
+    # Independent 2nd Python subprocess reading ONLY the persisted JSON ledger files
+    code = (
+        "import json, sys; "
+        "from hflash.bench.progress import load_progress_ledger, compare_progress_ledgers; "
+        "la = load_progress_ledger(sys.argv[1]); "
+        "out = [compare_progress_ledgers(la, load_progress_ledger(p), n_bootstrap=500) for p in sys.argv[2:]]; "
+        "print(json.dumps(out))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code, str(p_a), str(p_in), str(p_sw), str(p_tr)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    sub_in, sub_sw, sub_tr = json.loads(proc.stdout)
+    for sub, ref in ((sub_in, out_in), (sub_sw, out_sw), (sub_tr, out_trip)):
+        assert sub["delta_p"] == ref["delta_p"]
+        assert sub["ci95"] == ref["ci95"]
+        assert sub["new_disqualifying_count"] == ref["new_disqualifying_count"]
+        assert sub["verdict"] == ref["verdict"]
+        assert sub["promote"] == ref["promote"]
+    assert sub_in["prev_checkpoint_ref"] == "ckpt_a" and sub_in["cand_checkpoint_ref"] == "ckpt_in"
+    assert sub_in["prev_step"] == 100 and sub_in["cand_step"] == 200

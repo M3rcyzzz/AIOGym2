@@ -466,7 +466,10 @@ def run_dev_val(
     eval_batch: int = 16,
     eval_steps: int = 96,
     amp: bool = False,
-    ref_cache: Optional[dict[Any, dict[str, float]]] = None,
+    ref_cache: Optional[dict[Any, dict[str, Any]]] = None,
+    ledger_out_dir: Optional[Path] = None,
+    checkpoint_ref: str = "",
+    step: Optional[int] = None,
 ) -> dict[str, Any]:
     """Run strictly held-out 6-pillar dev validation on `M4_DEV_SEED_BASE` (never touches EVAL/Hflash)."""
     was_training = net.training
@@ -482,7 +485,10 @@ def run_dev_val(
         group: str,
         family: str,
         d_ep: Mapping[str, torch.Tensor],
+        ep_raw: Mapping[str, Any],
         *,
+        horizon_steps: int,
+        permissions: Literal["public", "unpaired"] = "public",
         origin_prefix: Optional[str] = None,
         is_quiet: bool = False,
     ) -> None:
@@ -491,6 +497,13 @@ def run_dev_val(
         tp_list = d_ep["trip"].tolist()
         mv_list = d_ep["max_viol"].tolist()
         iae_list = d_ep["iae"].tolist()
+        live_t = ep_raw.get("live")
+        exec_list = (
+            [int(x) for x in live_t.to(dtype=torch.long).sum(dim=1).tolist()]
+            if isinstance(live_t, torch.Tensor)
+            else [int(horizon_steps)] * len(j_list)
+        )
+        settled_steps = int(ep_raw["cost"].shape[1]) if isinstance(ep_raw.get("cost"), torch.Tensor) else int(horizon_steps)
         opref = origin_prefix or f"{group}:{family}"
         for u_i in range(len(j_list)):
             prog_obs.append(
@@ -499,6 +512,10 @@ def run_dev_val(
                     group=group,
                     family=family,
                     origin_id=f"{opref}:u{u_i}",
+                    horizon=int(horizon_steps),
+                    executed_steps=int(exec_list[u_i]),
+                    settled_steps=int(settled_steps),
+                    permissions=permissions,
                     cost=float(j_list[u_i]),
                     travel=float(tr_list[u_i]),
                     drift=float(iae_list[u_i]),
@@ -521,7 +538,15 @@ def run_dev_val(
             st = _summarize_digest(d_ep)
             single_cases[cname] = st
             is_q = "quiet" in cname
-            _record_digest_units("single", cname, d_ep, is_quiet=is_q)
+            _record_digest_units(
+                "single",
+                cname,
+                d_ep,
+                ep,
+                horizon_steps=steps,
+                permissions="unpaired" if getattr(case, "prior", "full") == "none" else "public",
+                is_quiet=is_q,
+            )
             if is_q:
                 quiet_j_vals.append(st["J"])
             del ep, env
@@ -656,11 +681,14 @@ def run_dev_val(
                         correct = (action0 * env.target[:, 0] * env.sign) > 0
                         right_dir = float(correct.float().mean().item())
                         right_travel = float(d["travel"].mean().item())
-                        # Share origin_id across recent/archive history variants for the same physical plant (#543)
+                        # Share origin_id across recent/archive history variants for the same physical plant (#543, #545)
                         _record_digest_units(
                             f"pair_{task}",
                             where,
                             d,
+                            ep,
+                            horizon_steps=pair_steps,
+                            permissions="unpaired",
                             origin_prefix=f"pair_{task}",
                         )
                     del ep, env
@@ -691,7 +719,14 @@ def run_dev_val(
         ep_th = _roll_eval(net, cpu_mirror, env_th, steps, 9401, amp=amp)
         d_th = digest(ep_th)
         all_dev_j.extend(float(v) for v in d_th["J"].tolist())
-        _record_digest_units("ood_comp", "thermal_tree_5z_stress", d_th)
+        _record_digest_units(
+            "ood_comp",
+            "thermal_tree_5z_stress",
+            d_th,
+            ep_th,
+            horizon_steps=steps,
+            permissions="unpaired" if getattr(case_th, "prior", "full") == "none" else "public",
+        )
         dev_ood_thermal = _summarize_digest(d_th)
         del ep_th, env_th
 
@@ -704,7 +739,14 @@ def run_dev_val(
             ep_c = _roll_eval(net, cpu_mirror, env_c, steps, 9402 + c_idx, amp=amp)
             d_c = digest(ep_c)
             all_dev_j.extend(float(v) for v in d_c["J"].tolist())
-            _record_digest_units("ood_comp", cname, d_c)
+            _record_digest_units(
+                "ood_comp",
+                cname,
+                d_c,
+                ep_c,
+                horizon_steps=steps,
+                permissions="unpaired" if getattr(case_c, "prior", "full") == "none" else "public",
+            )
             comp_cases[cname] = _summarize_digest(d_c)
             del ep_c, env_c
 
@@ -724,7 +766,14 @@ def run_dev_val(
             ep_tk = _roll_eval(net, cpu_mirror, env_tk, steps, 9501 + t_idx, amp=amp)
             d_tk = digest(ep_tk)
             all_dev_j.extend(float(v) for v in d_tk["J"].tolist())
-            _record_digest_units("ood_tanks", tname, d_tk)
+            _record_digest_units(
+                "ood_tanks",
+                tname,
+                d_tk,
+                ep_tk,
+                horizon_steps=steps,
+                permissions="unpaired" if getattr(case_tk, "prior", "full") == "none" else "public",
+            )
             tanks_cases[tname] = _summarize_digest(d_tk)
             del ep_tk, env_tk
         dev_ood_tanks = dict(
@@ -742,7 +791,14 @@ def run_dev_val(
             ep_m = _roll_eval(net, cpu_mirror, env_m, steps, 9601 + idx, amp=amp)
             d_m = digest(ep_m)
             all_dev_j.extend(float(v) for v in d_m["J"].tolist())
-            _record_digest_units("mimo", cname, d_m)
+            _record_digest_units(
+                "mimo",
+                cname,
+                d_m,
+                ep_m,
+                horizon_steps=steps,
+                permissions="unpaired" if getattr(case_m, "prior", "full") == "none" else "public",
+            )
             mimo_cases[cname] = _summarize_digest(d_m)
             del ep_m, env_m
         j_mimo = sum(v["J"] for v in mimo_cases.values()) / len(mimo_cases)
@@ -789,14 +845,17 @@ def run_dev_val(
             + single_nonreg_pen
         )
 
-        # Read-only side-by-side fixed-baseline log-ratio progress ruler (#543; does NOT alter dev_score selection)
+        # Read-only side-by-side fixed-baseline log-ratio progress ruler (#543, #545; does NOT alter dev_score selection)
         dev_progress: Optional[dict[str, Any]] = None
+        dev_progress_ledger: Optional[dict[str, Any]] = None
         base_costs_map = ref_vals.get("progress_base_costs")
         if isinstance(base_costs_map, Mapping) and prog_obs:
             from hflash.bench.progress import (
                 ProgressBaselineSpec,
                 ProgressObservation,
                 ProgressUnitSpec,
+                build_progress_ledger,
+                save_progress_ledger,
                 score_progress_run,
             )
 
@@ -810,9 +869,28 @@ def run_dev_val(
             }
             p_units: list[ProgressUnitSpec] = []
             p_obs_objs: list[ProgressObservation] = []
+            missing_baseline_units: list[str] = []
             for rec in prog_obs:
                 uid = rec["unit_id"]
-                bcost = float(base_costs_map.get(uid, max(rec["cost"], 1e-3)))
+                has_base = uid in base_costs_map and base_costs_map[uid] is not None and math.isfinite(float(base_costs_map[uid]))
+                if not has_base:
+                    missing_baseline_units.append(uid)
+                    # Never fabricate baseline from candidate cost (#545): record sentinel unit & omit observation so complete=False!
+                    p_units.append(
+                        ProgressUnitSpec(
+                            unit_id=uid,
+                            group=rec["group"],
+                            family=rec["family"],
+                            origin_id=rec["origin_id"],
+                            base_cost=0.0,
+                            epsilon=1e-3,
+                            permissions=rec["permissions"],
+                            is_quiet=bool(rec["is_quiet"]),
+                            horizon=int(rec["horizon"]),
+                        )
+                    )
+                    continue
+                bcost = float(base_costs_map[uid])
                 p_units.append(
                     ProgressUnitSpec(
                         unit_id=uid,
@@ -821,9 +899,9 @@ def run_dev_val(
                         origin_id=rec["origin_id"],
                         base_cost=max(0.0, bcost),
                         epsilon=1e-3,
-                        permissions="unpaired" if rec["group"].startswith("pair_") else "public",
+                        permissions=rec["permissions"],
                         is_quiet=bool(rec["is_quiet"]),
-                        horizon=steps,
+                        horizon=int(rec["horizon"]),
                     )
                 )
                 p_obs_objs.append(
@@ -834,20 +912,65 @@ def run_dev_val(
                         drift=rec["drift"],
                         tripped=rec["tripped"],
                         hard_violation=rec["hard_violation"],
+                        executed_steps=int(rec["executed_steps"]),
+                        settled_steps=int(rec["settled_steps"]),
                     )
                 )
+
+            task_identity_payload = {
+                "panel": "m4_dev_val",
+                "window": int(cfg.window),
+                "archive": int(cfg.archive),
+                "eval_batch": int(b),
+                "eval_steps": int(steps),
+                "pair_steps": int(pair_steps),
+                "units": [(u.unit_id, u.origin_id, int(u.horizon), u.permissions) for u in p_units],
+            }
+            dev_task_sha = hashlib.sha256(
+                json.dumps(task_identity_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
             p_spec = ProgressBaselineSpec(
                 name="m4_dev_val",
-                version=f"v1-b{b}-s{steps}",
+                version=f"v2-b{b}-s{steps}-ps{pair_steps}",
                 baseline_controller="BumplessPI(0.42,0.09)_and_Hold(blind_pairs)",
                 baseline_permissions="public",
                 units=tuple(p_units),
                 group_weights=_DEV_GROUP_WEIGHTS,
+                task_sha256=dev_task_sha,
+                cost_version="m4_dev_digest/v1",
                 epsilon_source="fixed_1e-3_sensor_and_resolution_floor",
             )
-            full_rep = score_progress_run(p_spec, p_obs_objs, candidate_name="m4_dev", n_bootstrap=500)
+            full_rep = score_progress_run(
+                p_spec,
+                p_obs_objs,
+                candidate_name=checkpoint_ref or (f"step_{step:06d}" if step is not None else "m4_dev"),
+                n_bootstrap=500,
+                require_settled_steps=True,
+            )
+            if missing_baseline_units:
+                full_rep["complete"] = False
+                full_rep["full_score"] = None
+                full_rep["eligibility"]["eligible"] = False
+                full_rep["eligibility"]["complete"] = False
+                full_rep["eligibility"]["missing_baseline_units"] = missing_baseline_units
+
+            dev_progress_ledger = build_progress_ledger(
+                p_spec,
+                full_rep,
+                checkpoint_ref=checkpoint_ref,
+                step=step,
+            )
+            ledger_rel: Optional[str] = None
+            if ledger_out_dir is not None:
+                fname = f"step_{int(step):06d}.json" if step is not None else "eval_latest.json"
+                save_progress_ledger(Path(ledger_out_dir) / fname, dev_progress_ledger)
+                ledger_rel = f"{Path(ledger_out_dir).name}/{fname}"
+
             dev_progress = {
                 "schema": full_rep["schema"],
+                "contract_sha256": full_rep["contract_sha256"],
+                "task_sha256": full_rep["task_sha256"],
+                "ledger_file": ledger_rel,
                 "full_score": full_rep["full_score"],
                 "ci95": full_rep["ci95"],
                 "worst10_progress": full_rep["worst10_progress"],
@@ -860,7 +983,9 @@ def run_dev_val(
                 "eligibility": {
                     "eligible": full_rep["eligibility"]["eligible"],
                     "complete": full_rep["eligibility"]["complete"],
+                    "settlement_verified": full_rep["eligibility"]["settlement_verified"],
                     "n_disqualifying_events": full_rep["eligibility"]["n_disqualifying_events"],
+                    "missing_baseline_units": missing_baseline_units,
                 },
             }
 
@@ -880,6 +1005,8 @@ def run_dev_val(
         )
         if dev_progress is not None:
             out_summary["dev_progress"] = dev_progress
+        if dev_progress_ledger is not None:
+            out_summary["dev_progress_ledger"] = dev_progress_ledger
         if extra_comp_names:
             out_summary["dev_ood_comp"] = dev_ood_comp
         return out_summary
@@ -1798,7 +1925,12 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
                 eval_steps=eval_steps,
                 amp=amp,
                 ref_cache=dev_ref_cache,
+                ledger_out_dir=out / "progress_ledgers",
+                checkpoint_ref=f"step_{i:06d}",
+                step=i,
             )
+            # Keep main logs compact: sidecar ledger is persisted atomically under out/progress_ledgers/ (#545)
+            dev_summary.pop("dev_progress_ledger", None)
             dev_score = float(dev_summary["dev_score"])
             if not math.isfinite(dev_score):
                 raise FloatingPointError(f"Non-finite dev_score at step {i}: {dev_summary}")
