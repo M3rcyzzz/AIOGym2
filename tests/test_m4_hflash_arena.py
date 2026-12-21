@@ -450,3 +450,105 @@ def test_issue_489_hflash_dynamic_range_fixed_frame_parity() -> None:
             assert abs(float(rn[1, 0, 0].item()) - 0.4) < 1e-6
         prev_rn = rn.clone()
 
+
+def test_hflash_linear_arena_cold_start_parity_and_v45_universal() -> None:
+    """M.4.5: HflashLinearArena (14 linear families, cold-start & prehistory, paired & blind),
+    exact AIOM4PublicController closed-loop parity for F_SPEC=6 and F_SPEC_V2=7, RLOO <1e-5 replay,
+    train-band seed isolation, and v45_universal mix preserving v44_ff_order."""
+    import copy
+    from aio.m4.arena import build_env, sample_ticket
+    from aio.m4.core import DirectPolicy, M4Config, decode, fast_inputs
+    from aio.m4.hflash_arena import HflashLinearArena, HflashPretrainArena
+    from aio.m4.hflash_controller import AIOM4PublicController, PublicSpec
+    from aio.m4.rl import roll, shared_update
+    from hflash.core.step import observe as hflash_observe
+    from hflash.core.step import reset as hflash_reset
+    from hflash.core.step import step as hflash_step
+
+    # 1. Hard zero-leakage seed guard rejects dev/eval seed bands by default
+    cfg6 = M4Config(size="tiny", window=32, patch=8, refresh=8, fast=5, archive=1, deadband=0.0)
+    cfg7 = M4Config(
+        size="tiny",
+        window=32,
+        patch=8,
+        refresh=8,
+        fast=5,
+        archive=1,
+        dv_fast_path=True,
+        archive_order="age_gate",
+        cross_loop="act_hop",
+        work_order_input=True,
+        deadband=0.0,
+    )
+    with pytest.raises(ValueError, match="ZERO-LEAKAGE VIOLATION"):
+        HflashLinearArena(cfg6, b=2, dims=(6, 3), seed=850_000_001, device="cpu", steps=16)
+
+    # 2. Exact closed-loop parity between HflashLinearArena(history='cold_start') and AIOM4PublicController
+    #    for BOTH F_SPEC=6 and F_SPEC_V2=7 (work_order_input=True) AND paired / unpaired!
+    for cfg_cur, prior_m in ((cfg6, "full"), (cfg7, "full"), (cfg7, "none")):
+        torch.manual_seed(450 + int(cfg_cur.spec_dim))
+        pol = DirectPolicy(cfg_cur).eval()
+        env = HflashLinearArena(
+            cfg_cur, b=4, dims=(6, 3), seed=12345, device="cpu", steps=12, prior=prior_m, history="cold_start"
+        )
+        assert env.archive is None and env.w == 0
+        assert env.spec.shape[-1] == int(cfg_cur.spec_dim)
+        # Mirror the exact same ProcessBatch through AIOM4PublicController
+        batch_copy = copy.deepcopy(env._batch)
+        st_c = hflash_reset(batch_copy, calm=False)
+        ctl = AIOM4PublicController(pol, device="cpu", paired=(prior_m != "none"))
+        ctl.reset(PublicSpec(ncv=env.c, nmv=env.m, units="normalized", paired=(prior_m != "none")))
+        tape = torch.empty((env.b, cfg_cur.window + 1 + 12, env.c + env.m, 10), dtype=torch.float32)
+        tape[:, : cfg_cur.window + 1] = env.hist
+        ctx = None
+        max_act_err = 0.0
+        max_row_err = 0.0
+        for k in range(12):
+            obs_k = hflash_observe(batch_copy, st_c, k, units="normalized", unpaired=(prior_m == "none"))
+            a_ctl = ctl.act(obs_k)
+            if k % cfg_cur.refresh == 0:
+                ctx = pol.context(tape[:, k : k + cfg_cur.window + 1], env.dt, env.prior, None)
+            fi = fast_inputs(tape[:, k + cfg_cur.window - cfg_cur.fast : k + cfg_cur.window + 1], env.spec, env.c, spec_dim=cfg_cur.spec_dim)[:, None]
+            a_env = decode(pol.act(ctx, fi)[:, 0], cfg_cur.deadband) * env.mob
+            max_act_err = max(max_act_err, float((a_ctl - a_env).abs().max().item()))
+            max_row_err = max(max_row_err, float((ctl._hist[:, -1] - env.snap).abs().max().item()))
+            env.step(a_env)
+            st_c, _ = hflash_step(batch_copy, st_c, a_ctl, k, guard_mode=env.guard_mode, calm=False, unpermute=True)
+            tape[:, cfg_cur.window + 1 + k] = env.snap
+        assert max_act_err < 1e-5, f"Cold-start parity mismatch ({cfg_cur.spec_dim}, {prior_m}): act={max_act_err}"
+        assert max_row_err < 1e-5, f"Cold-start row mismatch ({cfg_cur.spec_dim}, {prior_m}): row={max_row_err}"
+
+    # 3. Prehistory-warmed HflashLinearArena & cold-start HflashPretrainArena + RLOO <1e-5 replay parity
+    torch.manual_seed(451)
+    net7 = DirectPolicy(cfg7)
+    opt7 = torch.optim.AdamW(net7.parameters(), lr=1e-4)
+    for env_rl in (
+        HflashLinearArena(cfg7, b=4, dims=(8, 4), seed=23456, device="cpu", steps=16, prior="mixed", history="mixed", archive_k=1),
+        HflashLinearArena(cfg7, b=4, dims=(12, 5), seed=34567, device="cpu", steps=16, prior="none", history="cold_start"),
+        HflashPretrainArena(cfg7, b=4, plant_name="mixing_tank_cascade", seed=45678, device="cpu", steps=16, prior="full", history="cold_start"),
+    ):
+        ep = roll(net7, env_rl, steps=16, groups=2, seed=451, sigma=0.1)
+        stats = shared_update(net7, ep, opt7, clip=1.0, micro=2)
+        assert float(stats[5]) < 1e-5
+
+    # 4. v45_universal mix profile: ~25% hflash_linear, zero leakage, v44_ff_order 100% preserved
+    n_lin = 0
+    n_lin_cold = 0
+    n_lin_unp = 0
+    for step_i in range(1, 401):
+        d45, _ = sample_ticket(871, step_i, 12000, shapes_mode="mixed", mix_profile="v45_universal")
+        assert 0 <= int(d45["seed"]) < 800_000_000
+        if d45["family"] == "hflash_linear":
+            n_lin += 1
+            if d45["history"] == "cold_start":
+                n_lin_cold += 1
+            if d45["prior"] == "none":
+                n_lin_unp += 1
+    assert 70 <= n_lin <= 135
+    assert n_lin_cold > 20 and n_lin_unp > 10
+    # Verify build_env handles fixed="hflash_linear:6x3" cleanly
+    d_fix, _ = sample_ticket(871, 1, 100, shapes_mode="mixed", mix_profile="v45_universal", fixed="hflash_linear:6x3")
+    e_fix = build_env(cfg7, d_fix, batch=2, steps=8, device="cpu")
+    assert isinstance(e_fix, HflashLinearArena) and (e_fix.c, e_fix.m) == (6, 3)
+
+

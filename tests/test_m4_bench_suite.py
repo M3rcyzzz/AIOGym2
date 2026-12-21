@@ -3542,6 +3542,70 @@ def test_issue_496_497_graph_iso_prestep_target_and_strata_precision() -> None:
             assert sc["analytical_witness_ref"]["crossover_verified_rate"] == 1.0
 
 
+def test_issue_502_503_mimo_handover_diag_and_wired_prior_summary(tmp_path: Path) -> None:
+    """Issues #502 & #503: 5-arm same-state linear MIMO handover diagnostic (using actual
+    incumbent requests via observe_external_step) & prior-stratified wired-only handover summary."""
+    from aio.m4.bench_suite import build_parser, run_handover_audit
+    from aio.m4.core import DirectPolicy, M4Config
+    from aio.m4.eval_envs import linear_mimo_handover_diagnostic
+
+    cfg = M4Config(size="tiny", window=32, patch=8, refresh=8, fast=5, archive=1, deadband=0.0)
+    torch.manual_seed(502)
+    net = DirectPolicy(cfg).eval()
+    ckpt = tmp_path / "tiny_502.pt"
+    torch.save({"config": cfg.to_dict(), "policy": net.state_dict()}, ckpt)
+
+    # 1. #502: Same-state 5-arm linear MIMO handover diagnostic on DEV seeds (paired & unpaired on exact same plants)
+    res = linear_mimo_handover_diagnostic(
+        net,
+        split="dev",
+        dims=(6, 3),
+        b=4,
+        seed_offsets=(1,),
+        warmup_steps=16,
+        post_steps=32,
+        scale_factors=(0.5,),
+        device="cpu",
+    )
+    assert res["audit_version"] == "m4-linear-mimo-handover-diag-v1"
+    assert res["split"] == "dev" and res["dims"] == [6, 3]
+    for pkey in ("paired", "unpaired"):
+        sec = res[pkey]
+        assert sec["n_total_units"] == 4
+        assert sec["n_reached_W"] + sec["n_incumbent_failed_before_W"] == 4
+        assert sec["n_reached_W"] > 0
+        for arm in ("A_full_history", "B_recent_fast_flat_old", "C_cold_reset_at_W", "D_incumbent_continues", "E_hold_from_W", "A_scale_0.5"):
+            assert arm in sec["arms"]
+            assert sec["arms"][arm]["mean_J"] >= 0.0
+        for cmp_k in ("A_vs_E_hold", "A_vs_B_long_history", "B_vs_C_recent_and_frame", "A_vs_C_total_handover_history", "A_vs_D_incumbent"):
+            assert cmp_k in sec["paired_comparisons"]
+        st = sec["stratification"]
+        assert st["mpc_valid_le_hold"]["n_units"] + st["mpc_worse_than_hold"]["n_units"] == sec["n_reached_W"]
+    # Exact same plants -> incumbent (D) & Hold (E) J are identical between paired and unpaired runs!
+    assert res["paired"]["arms"]["D_incumbent_continues"]["mean_J"] == res["unpaired"]["arms"]["D_incumbent_continues"]["mean_J"]
+    assert res["paired"]["arms"]["E_hold_from_W"]["mean_J"] == res["unpaired"]["arms"]["E_hold_from_W"]["mean_J"]
+
+    # 2. #503: Handover audit reports explicit wired-only (`full`+`primary_only`, zero Hold contamination) & `none` summaries
+    out_dir = tmp_path / "ho_503"
+    args_ho = build_parser().parse_args(
+        ["handover-audit", "--actor", str(ckpt), "--b", "2", "--steps", "16", "--pair-n", "2", "--pair-steps", "16", "--pi-grid", "default10", "--dev-b", "2", "--device", "cpu", "--out", str(out_dir)]
+    )
+    rep = run_handover_audit(args_ho)
+    assert "wired" in rep["by_prior"]["legacy_history"]
+    assert "wired" in rep["by_prior"]["strong_pi_history"]
+    wo = rep["overall"]["wired_only_summary"]
+    np_s = rep["overall"]["none_prior_summary"]
+    assert wo["n_orders"] == 12 and np_s["n_orders"] == 6
+    assert wo["dev_tuned_PI_J"] < np_s["hold_J"]
+    md_text = (out_dir / "handover_audit.md").read_text(encoding="utf-8")
+    assert "mixed_prior_incl_1_3_hold" in md_text and "Prior-Stratified Selection Summary (#503)" in md_text
+
+    # 3. CLI parser accepts linear-mimo-handover-diag cleanly
+    p_lm = build_parser().parse_args(["linear-mimo-handover-diag", "--actor", "dummy.pt", "--dims", "18x8", "--seed-offsets", "1,11,21"])
+    assert p_lm.command == "linear-mimo-handover-diag" and p_lm.dims == "18x8"
+
+
+
 
 
 

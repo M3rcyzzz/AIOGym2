@@ -143,6 +143,7 @@ DEFAULT_FAMILY_RISK_BUDGETS: dict[str, float] = {
     "econ_quality": 0.02,
     "compositional": 0.05,
     "hflash_mech": 0.05,
+    "hflash_linear": 0.05,
     "handover_audit": 0.05,
     "default": 0.05,
 }

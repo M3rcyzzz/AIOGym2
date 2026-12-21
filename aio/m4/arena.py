@@ -30,6 +30,7 @@ from aio.m4.hflash_arena import (
     FROZEN_EVAL_PLANTS,
     HFLASH_PRETRAIN_DIMS,
     HFLASH_PRETRAIN_PLANTS,
+    HflashLinearArena,
     HflashPretrainArena,
 )
 from hflash.plants.compositional.networks import (
@@ -138,6 +139,7 @@ __all__ = [
     "ParallelUtilityNetwork",
     "QualityInventoryNet",
     "HflashPretrainArena",
+    "HflashLinearArena",
     "CVCoordinateScaleWrapper",
     "compositional_dims",
     "sample_ticket",
@@ -2260,7 +2262,7 @@ def sample_ticket(
     """
     if shapes_mode not in ("micro", "mixed", "siso"):
         raise ValueError(f"Unsupported shapes_mode: {shapes_mode!r}")
-    if mix_profile not in ("v4_balanced", "v42_full", "v43_ff", "v44_ff_order", "synth_only", "field_only"):
+    if mix_profile not in ("v4_balanced", "v42_full", "v43_ff", "v44_ff_order", "v45_universal", "synth_only", "field_only"):
         raise ValueError(f"Unsupported mix_profile: {mix_profile!r}")
 
     rng = random.Random(int(seed) * 1_000_003 + int(step))
@@ -2333,6 +2335,20 @@ def sample_ticket(
             return desc, action_seed
         if ":" in fixed:
             fam, arg_str = fixed.split(":", 1)
+            if fam == "hflash_linear":
+                c_s, m_s = arg_str.strip().lower().split("x", 1)
+                c, m = int(c_s), int(m_s)
+                desc = dict(
+                    family="hflash_linear",
+                    category="hflash_linear",
+                    c=c,
+                    m=m,
+                    regime=f"hflash_linear_{c}x{m}",
+                    prior=_choose_prior(rng, progress),
+                    history="cold_start",
+                    seed=env_seed,
+                )
+                return desc, action_seed
             if fam == "hflash":
                 plant_name = arg_str.strip()
                 if plant_name in FROZEN_EVAL_PLANTS or plant_name not in _HFLASH_PRETRAIN_SET:
@@ -2376,12 +2392,53 @@ def sample_ticket(
             desc["randomize_u_eq"] = True
         return desc, action_seed
 
+    # M.4.5 universal overlay (`v45_universal`):
+    # Adds 25% GPU-batched Hflash general linear MIMO (`hflash_linear`: all 14 linear families,
+    # coupled mass-conserving inventories `stock_p`, integrating zones `iz_p`, randomized wider-than-exam
+    # fault/wear/drift `Menu`, paired & blind unpaired graphs, and 50/50 `cold_start` t=0 vs prehistory)
+    # on an independent RNG stream so `v42_full`/`v43_ff`/`v44_ff_order` stay 100% bit-exact.
+    if mix_profile == "v45_universal" and shapes_mode != "siso":
+        rng_lin = random.Random(int(seed) * 1_140_071_481 + int(step) * 53 + 0x45A10)
+        if rng_lin.random() < 0.25:
+            if shapes_mode == "micro":
+                c, m = rng_lin.choices(((4, 2), (6, 3), (8, 4)), weights=(0.45, 0.35, 0.20), k=1)[0]
+            else:
+                lin_shapes = (
+                    (4, 2),
+                    (6, 3),
+                    (8, 4),
+                    (9, 4),
+                    (12, 5),
+                    (12, 6),
+                    (16, 7),
+                    (20, 8),
+                    (24, 10),
+                    (32, 14),
+                    (48, 20),
+                )
+                lg = 0.4 + 0.6 * progress
+                lin_weights = (0.06, 0.09, 0.09, 0.08, 0.16, 0.10, 0.10, 0.08, 0.11 * lg, 0.07 * lg, 0.06 * lg)
+                c, m = rng_lin.choices(lin_shapes, weights=lin_weights, k=1)[0]
+            lin_hist = "cold_start" if rng_lin.random() < 0.50 else "mixed"
+            lin_prior = rng_lin.choices(("none", "primary_only", "mixed", "full"), weights=(0.30, 0.30, 0.20, 0.20), k=1)[0]
+            desc = dict(
+                family="hflash_linear",
+                category="hflash_linear",
+                c=c,
+                m=m,
+                regime=f"hflash_linear_{c}x{m}",
+                prior=lin_prior,
+                history=lin_hist,
+                seed=env_seed,
+            )
+            return desc, action_seed
+
     # M.4.3 opt-in feedforward-timing overlay (#462, #467):
     # Uses an INDEPENDENT RNG stream (`rng_ff`) so:
     #   1) Works across ALL shapes modes (`siso` = 1 CV + 1 read-only DV + 1 MV, `micro`, `mixed`)!
     #   2) On the 85% non-replaced steps, the primary `rng` stream is 100% UNTOUCHED, guaranteeing
     #      exact 1-to-1 base ticket pairing against `v42_full` (modulo explicit `dv_delay_max=8` on `hflash_mech`)!
-    if mix_profile in ("v43_ff", "v44_ff_order"):
+    if mix_profile in ("v43_ff", "v44_ff_order", "v45_universal"):
         rng_ff = random.Random(int(seed) * 2_654_435_761 + int(step) * 37 + (0x462F if mix_profile == "v43_ff" else 0x472A))
         u_ov = rng_ff.random()
         ff_thresh = 0.15 if mix_profile == "v43_ff" else 0.08
@@ -2447,7 +2504,7 @@ def sample_ticket(
 
     # Field-only / synth-only ablation profiles, or SISO-only mode.
     if mix_profile in ("field_only", "synth_only") or shapes_mode == "siso":
-        use_phys = mix_profile in ("v42_full", "v43_ff", "v44_ff_order")
+        use_phys = mix_profile in ("v42_full", "v43_ff", "v44_ff_order", "v45_universal")
         if shapes_mode == "siso":
             c, m = (1, 1)
             reg_pool: tuple[str, ...] = (
@@ -2517,10 +2574,14 @@ def sample_ticket(
 
     # Full M.4.2 6-slice industrial training distribution (preserved bit-identically).
     # For `v43_ff`, the 85% non-replaced steps reach here with the EXACT SAME `rng` state as `v42_full`!
-    if mix_profile in ("v42_full", "v43_ff", "v44_ff_order"):
+    if mix_profile in ("v42_full", "v43_ff", "v44_ff_order", "v45_universal"):
         desc = _sample_v42_full(rng, progress, env_seed, shapes_mode)
-        if mix_profile in ("v43_ff", "v44_ff_order") and desc.get("family") == "hflash_mech":
+        if mix_profile in ("v43_ff", "v44_ff_order", "v45_universal") and desc.get("family") == "hflash_mech":
             desc["dv_delay_max"] = 8
+            if mix_profile == "v45_universal":
+                rng_mc = random.Random(int(seed) * 73856093 + int(step) * 19349663 + 0x45C01D)
+                if rng_mc.random() < 0.25:
+                    desc["history"] = "cold_start"
         return desc, action_seed
 
     # ------------------------------------------------------------------
@@ -2666,6 +2727,7 @@ def build_env(
     | ParallelUtilityNetwork
     | QualityInventoryNet
     | HflashPretrainArena
+    | HflashLinearArena
     | FeedforwardTimingEnv
     | ArchiveOrderShiftEnv
     | CrossLoopHeaderEnv
@@ -2778,6 +2840,23 @@ def build_env(
             archive_k=k_arc,
             work_order=desc.get("work_order", "mixed"),
             **extra_kw,
+        )
+        if req_prior == "primary_only":
+            _apply_primary_only_prior(env, family)
+        return env
+    if family == "hflash_linear":
+        req_prior = str(desc.get("prior", "full"))
+        init_prior = "full" if req_prior == "primary_only" else req_prior
+        env = HflashLinearArena(
+            cfg,
+            b=int(batch),
+            dims=(int(desc["c"]), int(desc["m"])),
+            seed=int(desc["seed"]),
+            device=device,
+            steps=int(steps),
+            prior=init_prior,
+            history=str(desc.get("history", "cold_start")),
+            archive_k=k_arc,
         )
         if req_prior == "primary_only":
             _apply_primary_only_prior(env, family)
