@@ -476,6 +476,37 @@ def run_dev_val(
     steps = max(8, int(eval_steps))
     t0 = time.perf_counter()
     all_dev_j: list[float] = []
+    prog_obs: list[dict[str, Any]] = []
+
+    def _record_digest_units(
+        group: str,
+        family: str,
+        d_ep: Mapping[str, torch.Tensor],
+        *,
+        origin_prefix: Optional[str] = None,
+        is_quiet: bool = False,
+    ) -> None:
+        j_list = d_ep["J"].tolist()
+        tr_list = d_ep["travel"].tolist()
+        tp_list = d_ep["trip"].tolist()
+        mv_list = d_ep["max_viol"].tolist()
+        iae_list = d_ep["iae"].tolist()
+        opref = origin_prefix or f"{group}:{family}"
+        for u_i in range(len(j_list)):
+            prog_obs.append(
+                dict(
+                    unit_id=f"{group}:{family}:u{u_i}",
+                    group=group,
+                    family=family,
+                    origin_id=f"{opref}:u{u_i}",
+                    cost=float(j_list[u_i]),
+                    travel=float(tr_list[u_i]),
+                    drift=float(iae_list[u_i]),
+                    tripped=bool(tp_list[u_i] > 0.5),
+                    hard_violation=bool(mv_list[u_i] > 1e-6),
+                    is_quiet=bool(is_quiet),
+                )
+            )
 
     try:
         # 1) Pillar 1: dev_single (ordinary, slow, long_deadtime, inverse, quiet, boundary_quiet)
@@ -489,7 +520,9 @@ def run_dev_val(
             all_dev_j.extend(float(v) for v in d_ep["J"].tolist())
             st = _summarize_digest(d_ep)
             single_cases[cname] = st
-            if "quiet" in cname:
+            is_q = "quiet" in cname
+            _record_digest_units("single", cname, d_ep, is_quiet=is_q)
+            if is_q:
                 quiet_j_vals.append(st["J"])
             del ep, env
 
@@ -497,28 +530,87 @@ def run_dev_val(
         trip_single = sum(v["trip"] for v in single_cases.values()) / len(single_cases)
         j_single_quiet = sum(quiet_j_vals) / len(quiet_j_vals) if quiet_j_vals else j_single
 
-        # Stationary dev_single PI & Hold reference (cached once per shape/steps for zero overhead)
+        # Stationary dev reference baselines (cached once per shape/steps for zero steady-state overhead)
         cache_key = (cfg.window, cfg.archive, b, steps)
         if ref_cache is not None and cache_key in ref_cache:
             ref_vals = ref_cache[cache_key]
         else:
             pi_js: list[float] = []
             hold_quiet_js: list[float] = []
+            base_costs: dict[str, float] = {}
             for idx, cname in enumerate(DEV_SINGLE_NAMES):
                 case = DEV_CASE_MAP[cname]
                 env_pi = make_eval_env(cfg, case, b=b, steps=steps, seed=case.seed, device=dev)
-                pi_ctl = BumplessPI(0.42, 0.09)
-                ep_pi = _roll_eval(net, cpu_mirror, env_pi, steps, 9001 + idx, amp=False, baseline=pi_ctl)
-                pi_js.append(float(digest(ep_pi)["J"].mean().item()))
+                ep_pi = _roll_eval(net, cpu_mirror, env_pi, steps, 9001 + idx, amp=False, baseline=BumplessPI(0.42, 0.09))
+                d_pi = digest(ep_pi)
+                pi_js.append(float(d_pi["J"].mean().item()))
+                for u_i, jv in enumerate(d_pi["J"].tolist()):
+                    base_costs[f"single:{cname}:u{u_i}"] = float(jv)
                 del ep_pi, env_pi
                 if "quiet" in cname:
                     env_h = make_eval_env(cfg, case, b=b, steps=steps, seed=case.seed, device=dev)
                     ep_h = _roll_eval(net, cpu_mirror, env_h, steps, 9001 + idx, amp=False, baseline=hold_policy)
                     hold_quiet_js.append(float(digest(ep_h)["J"].mean().item()))
                     del ep_h, env_h
+
+            # Equal-information stationary baselines for pair/ood_comp/ood_tanks/mimo (#543 read-only ruler)
+            n_pairs_r = max(2, b // 2)
+            pair_steps_r = min(steps, 40)
+            wheres_r = ("recent", "archive") if cfg.archive > 0 else ("recent",)
+            for task_r in ("sign", "delay"):
+                for where_r in wheres_r:
+                    cname_r = f"pair_{task_r}_{where_r}"
+                    case_r = DEV_CASE_MAP[cname_r]
+                    env_r = PairRig(
+                        cfg,
+                        n=n_pairs_r,
+                        steps=pair_steps_r,
+                        seed=case_r.seed,
+                        task=task_r,
+                        where=where_r,
+                        view="right",
+                        device=dev,
+                        lag_pair=case_r.lag_pair,
+                    )
+                    ep_r = _roll_eval(net, cpu_mirror, env_r, pair_steps_r, case_r.seed + 1, amp=False, baseline=hold_policy)
+                    for u_i, jv in enumerate(digest(ep_r)["J"].tolist()):
+                        base_costs[f"pair_{task_r}:{where_r}:u{u_i}"] = float(jv)
+                    del ep_r, env_r
+
+            b_therm_r = min(b, 16)
+            comp_list_r = ["thermal_tree_5z_stress"] + [
+                cn for cn in DEV_OOD_COMP_EXTRA_NAMES if cn in DEV_CASE_MAP
+            ]
+            for c_i, cname_r in enumerate(comp_list_r):
+                case_r = DEV_CASE_MAP[cname_r]
+                b_c = min(b, 8) if case_r.c + case_r.m >= 30 else b_therm_r
+                env_r = make_eval_env(cfg, case_r, b=b_c, steps=steps, seed=case_r.seed, device=dev)
+                ep_r = _roll_eval(net, cpu_mirror, env_r, steps, 9401 + c_i, amp=False, baseline=BumplessPI(0.42, 0.09))
+                for u_i, jv in enumerate(digest(ep_r)["J"].tolist()):
+                    base_costs[f"ood_comp:{cname_r}:u{u_i}"] = float(jv)
+                del ep_r, env_r
+
+            for t_i, (tname_r, cname_r) in enumerate((("direct", "transfer_direct"), ("inner", "transfer_inner"))):
+                case_r = DEV_CASE_MAP[cname_r]
+                env_r = make_eval_env(cfg, case_r, b=b, steps=steps, seed=case_r.seed, device=dev)
+                ep_r = _roll_eval(net, cpu_mirror, env_r, steps, 9501 + t_i, amp=False, baseline=BumplessPI(0.42, 0.09))
+                for u_i, jv in enumerate(digest(ep_r)["J"].tolist()):
+                    base_costs[f"ood_tanks:{tname_r}:u{u_i}"] = float(jv)
+                del ep_r, env_r
+
+            for m_i, cname_r in enumerate(DEV_MIMO_NAMES):
+                case_r = DEV_CASE_MAP[cname_r]
+                b_c = min(b, 8) if case_r.c + case_r.m >= 30 else b
+                env_r = make_eval_env(cfg, case_r, b=b_c, steps=steps, seed=case_r.seed, device=dev)
+                ep_r = _roll_eval(net, cpu_mirror, env_r, steps, 9601 + m_i, amp=False, baseline=BumplessPI(0.42, 0.09))
+                for u_i, jv in enumerate(digest(ep_r)["J"].tolist()):
+                    base_costs[f"mimo:{cname_r}:u{u_i}"] = float(jv)
+                del ep_r, env_r
+
             ref_vals = dict(
                 j_single_pi=sum(pi_js) / len(pi_js),
                 j_single_quiet_hold=(sum(hold_quiet_js) / len(hold_quiet_js)) if hold_quiet_js else 0.0,
+                progress_base_costs=base_costs,
             )
             if ref_cache is not None:
                 ref_cache[cache_key] = ref_vals
@@ -564,6 +656,13 @@ def run_dev_val(
                         correct = (action0 * env.target[:, 0] * env.sign) > 0
                         right_dir = float(correct.float().mean().item())
                         right_travel = float(d["travel"].mean().item())
+                        # Share origin_id across recent/archive history variants for the same physical plant (#543)
+                        _record_digest_units(
+                            f"pair_{task}",
+                            where,
+                            d,
+                            origin_prefix=f"pair_{task}",
+                        )
                     del ep, env
                 per_where[where] = dict(
                     J_right=round(views_j["right"], 6),
@@ -592,6 +691,7 @@ def run_dev_val(
         ep_th = _roll_eval(net, cpu_mirror, env_th, steps, 9401, amp=amp)
         d_th = digest(ep_th)
         all_dev_j.extend(float(v) for v in d_th["J"].tolist())
+        _record_digest_units("ood_comp", "thermal_tree_5z_stress", d_th)
         dev_ood_thermal = _summarize_digest(d_th)
         del ep_th, env_th
 
@@ -604,6 +704,7 @@ def run_dev_val(
             ep_c = _roll_eval(net, cpu_mirror, env_c, steps, 9402 + c_idx, amp=amp)
             d_c = digest(ep_c)
             all_dev_j.extend(float(v) for v in d_c["J"].tolist())
+            _record_digest_units("ood_comp", cname, d_c)
             comp_cases[cname] = _summarize_digest(d_c)
             del ep_c, env_c
 
@@ -623,6 +724,7 @@ def run_dev_val(
             ep_tk = _roll_eval(net, cpu_mirror, env_tk, steps, 9501 + t_idx, amp=amp)
             d_tk = digest(ep_tk)
             all_dev_j.extend(float(v) for v in d_tk["J"].tolist())
+            _record_digest_units("ood_tanks", tname, d_tk)
             tanks_cases[tname] = _summarize_digest(d_tk)
             del ep_tk, env_tk
         dev_ood_tanks = dict(
@@ -640,6 +742,7 @@ def run_dev_val(
             ep_m = _roll_eval(net, cpu_mirror, env_m, steps, 9601 + idx, amp=amp)
             d_m = digest(ep_m)
             all_dev_j.extend(float(v) for v in d_m["J"].tolist())
+            _record_digest_units("mimo", cname, d_m)
             mimo_cases[cname] = _summarize_digest(d_m)
             del ep_m, env_m
         j_mimo = sum(v["J"] for v in mimo_cases.values()) / len(mimo_cases)
@@ -686,6 +789,81 @@ def run_dev_val(
             + single_nonreg_pen
         )
 
+        # Read-only side-by-side fixed-baseline log-ratio progress ruler (#543; does NOT alter dev_score selection)
+        dev_progress: Optional[dict[str, Any]] = None
+        base_costs_map = ref_vals.get("progress_base_costs")
+        if isinstance(base_costs_map, Mapping) and prog_obs:
+            from hflash.bench.progress import (
+                ProgressBaselineSpec,
+                ProgressObservation,
+                ProgressUnitSpec,
+                score_progress_run,
+            )
+
+            _DEV_GROUP_WEIGHTS = {
+                "single": 0.25,
+                "mimo": 0.25,
+                "ood_comp": 0.20,
+                "ood_tanks": 0.15,
+                "pair_sign": 0.075,
+                "pair_delay": 0.075,
+            }
+            p_units: list[ProgressUnitSpec] = []
+            p_obs_objs: list[ProgressObservation] = []
+            for rec in prog_obs:
+                uid = rec["unit_id"]
+                bcost = float(base_costs_map.get(uid, max(rec["cost"], 1e-3)))
+                p_units.append(
+                    ProgressUnitSpec(
+                        unit_id=uid,
+                        group=rec["group"],
+                        family=rec["family"],
+                        origin_id=rec["origin_id"],
+                        base_cost=max(0.0, bcost),
+                        epsilon=1e-3,
+                        permissions="unpaired" if rec["group"].startswith("pair_") else "public",
+                        is_quiet=bool(rec["is_quiet"]),
+                        horizon=steps,
+                    )
+                )
+                p_obs_objs.append(
+                    ProgressObservation(
+                        unit_id=uid,
+                        cost=rec["cost"],
+                        travel=rec["travel"],
+                        drift=rec["drift"],
+                        tripped=rec["tripped"],
+                        hard_violation=rec["hard_violation"],
+                    )
+                )
+            p_spec = ProgressBaselineSpec(
+                name="m4_dev_val",
+                version=f"v1-b{b}-s{steps}",
+                baseline_controller="BumplessPI(0.42,0.09)_and_Hold(blind_pairs)",
+                baseline_permissions="public",
+                units=tuple(p_units),
+                group_weights=_DEV_GROUP_WEIGHTS,
+                epsilon_source="fixed_1e-3_sensor_and_resolution_floor",
+            )
+            full_rep = score_progress_run(p_spec, p_obs_objs, candidate_name="m4_dev", n_bootstrap=500)
+            dev_progress = {
+                "schema": full_rep["schema"],
+                "full_score": full_rep["full_score"],
+                "ci95": full_rep["ci95"],
+                "worst10_progress": full_rep["worst10_progress"],
+                "mean_raw_cost": full_rep["mean_raw_cost"],
+                "mean_realized_travel": full_rep["mean_realized_travel"],
+                "group_scores": full_rep["group_scores"],
+                "quiet_slice": {
+                    k: v for k, v in (full_rep.get("quiet_slice") or {}).items() if k != "units"
+                } if full_rep.get("quiet_slice") else None,
+                "eligibility": {
+                    "eligible": full_rep["eligibility"]["eligible"],
+                    "complete": full_rep["eligibility"]["complete"],
+                    "n_disqualifying_events": full_rep["eligibility"]["n_disqualifying_events"],
+                },
+            }
+
         out_summary: dict[str, Any] = dict(
             dev_score=round(float(dev_score), 6),
             dev_cvar_q=round(float(dev_cvar_q), 6),
@@ -700,6 +878,8 @@ def run_dev_val(
             dev_ood_tanks=dev_ood_tanks,
             dev_mimo=dev_mimo,
         )
+        if dev_progress is not None:
+            out_summary["dev_progress"] = dev_progress
         if extra_comp_names:
             out_summary["dev_ood_comp"] = dev_ood_comp
         return out_summary
