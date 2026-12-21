@@ -390,6 +390,7 @@ class PairRig:
         self.where = where
         self.view = view
         self.lag_pair = (l0, l1)
+        self.seed = int(seed)
 
         g = torch.Generator(device=dev).manual_seed(int(seed))
 
@@ -432,6 +433,18 @@ class PairRig:
         if task == "delay" or view == "told":
             self.prior[:, 0, 0, 1] = self.sign
             self.prior[:, :, :, 2] = 1.0
+
+        # Generator-owned sampling identity & actual prior visibility (row-aligned; permutes with physical rows, #547)
+        self.parent_ids: tuple[str, ...] = tuple(
+            f"pair_{task}:{where}:s{int(seed)}:p{i // 2}" for i in range(b)
+        )
+        if task == "sign":
+            self.variant_names: tuple[str, ...] = tuple("pos" if i % 2 == 0 else "neg" for i in range(b))
+        else:
+            self.variant_names = tuple(f"lag{l0}" if i % 2 == 0 else f"lag{l1}" for i in range(b))
+        self.unit_permissions: tuple[Literal["public", "unpaired"], ...] = tuple(
+            "public" if float(self.prior[i, 0, 0, 2].item()) > 0.5 else "unpaired" for i in range(b)
+        )
 
         spec_base = torch.tensor(
             [[-2.2, 2.2, 0.15, 1.0, 0.0, 0.0], [-1.0, 1.0, 0.22, 0.02, 0.0, 0.0]],
@@ -484,6 +497,43 @@ class PairRig:
         self.snap = self.hist[:, -1].clone()
         if not torch.equal(self.snap, pairs(self.snap)):
             raise ValueError("PairRig current input mismatch between paired units")
+
+    def permute_rows(self, order: Sequence[int]) -> "PairRig":
+        """Permute physical rows AND generator-owned parent/variant/permission metadata in lockstep (#547)."""
+        idx = [int(i) for i in order]
+        if len(idx) != self.b or sorted(idx) != list(range(self.b)):
+            raise ValueError(f"order must be a permutation of 0..{self.b - 1}, got {idx}")
+        idx_t = torch.tensor(idx, device=self.hist.device, dtype=torch.long)
+        for attr in (
+            "sign",
+            "gain",
+            "lag",
+            "dt",
+            "rate",
+            "q",
+            "a",
+            "y",
+            "phys",
+            "zmask",
+            "mob",
+            "dead",
+            "last_max_viol",
+            "last_any_viol",
+            "last_econ_cost",
+            "buf",
+            "target",
+            "prior",
+            "spec",
+            "hist",
+            "snap",
+        ):
+            setattr(self, attr, getattr(self, attr).index_select(0, idx_t).clone())
+        if self.archive is not None:
+            self.archive = self.archive.index_select(0, idx_t).clone()
+        self.parent_ids = tuple(self.parent_ids[i] for i in idx)
+        self.variant_names = tuple(self.variant_names[i] for i in idx)
+        self.unit_permissions = tuple(self.unit_permissions[i] for i in idx)
+        return self
 
     def fork(self, g: int) -> None:
         if int(g) != 1:

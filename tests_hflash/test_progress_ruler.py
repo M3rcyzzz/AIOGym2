@@ -466,3 +466,102 @@ def test_545_in_order_vs_swapped_summary_only_and_independent_subprocess_ledgers
         assert sub["promote"] == ref["promote"]
     assert sub_in["prev_checkpoint_ref"] == "ckpt_a" and sub_in["cand_checkpoint_ref"] == "ckpt_in"
     assert sub_in["prev_step"] == 100 and sub_in["cand_step"] == 200
+
+
+def test_547_practical_threshold_row_permutation_invariance_and_origin_remap():
+    """#547: min_practical_delta_p gate, whole-pair row permutation invariance, shared vs independent origins, & ledger remap."""
+    from hflash.bench.progress import remap_progress_ledger_origins
+
+    # 1) Whole-pair & within-pair row permutation invariance (both independent and shared-parent regimes)
+    def _build_panel(order: list[int], *, shared_across_fams: bool) -> ProgressBaselineSpec:
+        raw_units = []
+        for fam in ("recent", "archive"):
+            for p_i in range(4):
+                oid = f"shared_p{p_i}" if shared_across_fams else f"{fam}_p{p_i}"
+                for v_i, vname in enumerate(("pos", "neg")):
+                    raw_units.append(
+                        ProgressUnitSpec(
+                            unit_id=f"{fam}:p{p_i}:{vname}",
+                            group="pair_sign",
+                            family=fam,
+                            origin_id=oid,
+                            base_cost=1.0,
+                            epsilon=0.01,
+                            horizon=40,
+                            variant_name=vname,
+                        )
+                    )
+        ordered = tuple(raw_units[i] for i in order)
+        return ProgressBaselineSpec(
+            "perm_test", "v3", "hold", "public", ordered, {"pair_sign": 1.0}, task_sha256="a" * 64, min_origins=4
+        )
+
+    def _run_perm(order: list[int], *, shared_across_fams: bool):
+        panel = _build_panel(order, shared_across_fams=shared_across_fams)
+        obs_a = []
+        obs_b = []
+        for u in panel.units:
+            p_i = int(u.unit_id.split(":p")[1].split(":")[0])
+            high = (p_i % 2 == 0)
+            if u.family == "archive":
+                high = not high
+            shift = 2.5 if high else -1.5
+            obs_a.append(ProgressObservation(u.unit_id, 1.0, executed_steps=40, settled_steps=40))
+            obs_b.append(
+                ProgressObservation(
+                    u.unit_id,
+                    1.01 * math.exp(-shift / 100.0) - 0.01,
+                    executed_steps=40,
+                    settled_steps=40,
+                )
+            )
+        ra = score_progress_run(panel, obs_a, candidate_name="A", n_bootstrap=500)
+        rb = score_progress_run(panel, obs_b, candidate_name="B", n_bootstrap=500)
+        return panel, ra, rb, compare_progress_reports(panel, ra, rb, n_bootstrap=500)
+
+    id_order = list(range(16))
+    # Permute pairs and flip twins within pairs across both families
+    perm_order = [5, 4, 1, 0, 7, 6, 3, 2, 13, 12, 9, 8, 15, 14, 11, 10]
+    for shared in (False, True):
+        _, _, rb1, c1 = _run_perm(id_order, shared_across_fams=shared)
+        _, _, rb2, c2 = _run_perm(perm_order, shared_across_fams=shared)
+        assert rb1["full_score"] == rb2["full_score"]
+        assert rb1["worst10_progress"] == rb2["worst10_progress"]
+        assert c1["delta_p"] == c2["delta_p"]
+        assert c1["ci95"] == c2["ci95"]
+        assert c1["verdict"] == c2["verdict"] and c1["promote"] == c2["promote"]
+
+    # Independent draws (+2.5/-1.5 in opposite order across recent/archive) MUST be inconclusive,
+    # whereas genuinely shared physical parents across families cancel variance by construction.
+    _, _, _, c_indep = _run_perm(id_order, shared_across_fams=False)
+    _, _, _, c_shared = _run_perm(id_order, shared_across_fams=True)
+    assert c_indep["ci95"]["n_origins"] == 8
+    assert c_indep["ci95"]["ci_lo"] < 0.0 < c_indep["ci95"]["ci_hi"]
+    assert c_indep["verdict"] == "inconclusive" and c_indep["promote"] is False
+    assert c_shared["ci95"]["n_origins"] == 4
+    assert c_shared["ci95"]["ci_lo"] == c_shared["ci95"]["ci_hi"] == c_shared["delta_p"] == 0.5
+
+    # 2) Minimum practical improvement threshold (`min_practical_delta_p`) prevents promoting tiny positive noise
+    panel_sh, ra_sh, rb_sh, _ = _run_perm(id_order, shared_across_fams=True)
+    c_zero_thresh = compare_progress_reports(panel_sh, ra_sh, rb_sh, n_bootstrap=500, min_practical_delta_p=0.0)
+    c_prac_thresh = compare_progress_reports(panel_sh, ra_sh, rb_sh, n_bootstrap=500, min_practical_delta_p=1.0)
+    assert c_zero_thresh["verdict"] == "improved" and c_zero_thresh["promote"] is True
+    assert c_prac_thresh["verdict"] == "below_practical_threshold" and c_prac_thresh["promote"] is False
+    assert c_prac_thresh["min_practical_delta_p"] == 1.0
+
+    # 3) Offline origin remap recomputes a persisted ledger without re-running any policy & changes contract_sha256
+    led_a = build_progress_ledger(panel_sh, ra_sh, checkpoint_ref="a", step=10)
+    led_b = build_progress_ledger(panel_sh, rb_sh, checkpoint_ref="b", step=20)
+    origin_map = {u.unit_id: f"{u.family}_p{u.unit_id.split(':p')[1].split(':')[0]}" for u in panel_sh.units}
+    led_a_rem = remap_progress_ledger_origins(led_a, origin_map, new_spec_version="v3-remapped", n_bootstrap=500)
+    led_b_rem = remap_progress_ledger_origins(led_b, origin_map, new_spec_version="v3-remapped", n_bootstrap=500)
+    assert led_a_rem["contract_sha256"] != led_a["contract_sha256"]
+    assert led_a_rem["remapped_from_contract_sha256"] == led_a["contract_sha256"]
+    # Old vs remapped ledger cannot accidentally cross-pair
+    cross = compare_progress_ledgers(led_a, led_b_rem, n_bootstrap=500)
+    assert cross["verdict"] == "incomparable_contract_mismatch" and cross["promote"] is False
+    # Remapped pair reproduces the exact independent-origin inconclusive verdict!
+    rem_cmp = compare_progress_ledgers(led_a_rem, led_b_rem, n_bootstrap=500)
+    assert rem_cmp["delta_p"] == c_indep["delta_p"]
+    assert rem_cmp["ci95"] == c_indep["ci95"]
+    assert rem_cmp["verdict"] == "inconclusive" and rem_cmp["promote"] is False

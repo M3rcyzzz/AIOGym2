@@ -490,6 +490,9 @@ def run_dev_val(
         horizon_steps: int,
         permissions: Literal["public", "unpaired"] = "public",
         origin_prefix: Optional[str] = None,
+        origin_ids: Optional[Sequence[str]] = None,
+        variant_names: Optional[Sequence[str]] = None,
+        unit_permissions: Optional[Sequence[Literal["public", "unpaired"]]] = None,
         is_quiet: bool = False,
     ) -> None:
         j_list = d_ep["J"].tolist()
@@ -505,17 +508,24 @@ def run_dev_val(
         )
         settled_steps = int(ep_raw["cost"].shape[1]) if isinstance(ep_raw.get("cost"), torch.Tensor) else int(horizon_steps)
         opref = origin_prefix or f"{group}:{family}"
+        if origin_ids is not None and len(origin_ids) != len(j_list):
+            raise ValueError(f"origin_ids length {len(origin_ids)} != batch size {len(j_list)}")
+        if variant_names is not None and len(variant_names) != len(j_list):
+            raise ValueError(f"variant_names length {len(variant_names)} != batch size {len(j_list)}")
+        if unit_permissions is not None and len(unit_permissions) != len(j_list):
+            raise ValueError(f"unit_permissions length {len(unit_permissions)} != batch size {len(j_list)}")
         for u_i in range(len(j_list)):
             prog_obs.append(
                 dict(
                     unit_id=f"{group}:{family}:u{u_i}",
                     group=group,
                     family=family,
-                    origin_id=f"{opref}:u{u_i}",
+                    origin_id=str(origin_ids[u_i]) if origin_ids is not None else f"{opref}:u{u_i}",
+                    variant_name=str(variant_names[u_i]) if variant_names is not None else "",
                     horizon=int(horizon_steps),
                     executed_steps=int(exec_list[u_i]),
                     settled_steps=int(settled_steps),
-                    permissions=permissions,
+                    permissions=unit_permissions[u_i] if unit_permissions is not None else permissions,
                     cost=float(j_list[u_i]),
                     travel=float(tr_list[u_i]),
                     drift=float(iae_list[u_i]),
@@ -681,15 +691,17 @@ def run_dev_val(
                         correct = (action0 * env.target[:, 0] * env.sign) > 0
                         right_dir = float(correct.float().mean().item())
                         right_travel = float(d["travel"].mean().item())
-                        # Share origin_id across recent/archive history variants for the same physical plant (#543, #545)
+                        # Use generator-emitted physical parent IDs, variant names & actual prior visibility (#547):
+                        # twins (2k, 2k+1) within one PairRig share parent_id; recent vs archive use independent seeds.
                         _record_digest_units(
                             f"pair_{task}",
                             where,
                             d,
                             ep,
                             horizon_steps=pair_steps,
-                            permissions="unpaired",
-                            origin_prefix=f"pair_{task}",
+                            origin_ids=env.parent_ids,
+                            variant_names=env.variant_names,
+                            unit_permissions=env.unit_permissions,
                         )
                     del ep, env
                 per_where[where] = dict(
@@ -887,6 +899,7 @@ def run_dev_val(
                             permissions=rec["permissions"],
                             is_quiet=bool(rec["is_quiet"]),
                             horizon=int(rec["horizon"]),
+                            variant_name=str(rec.get("variant_name", "")),
                         )
                     )
                     continue
@@ -902,6 +915,7 @@ def run_dev_val(
                         permissions=rec["permissions"],
                         is_quiet=bool(rec["is_quiet"]),
                         horizon=int(rec["horizon"]),
+                        variant_name=str(rec.get("variant_name", "")),
                     )
                 )
                 p_obs_objs.append(
@@ -919,20 +933,24 @@ def run_dev_val(
 
             task_identity_payload = {
                 "panel": "m4_dev_val",
+                "origin_scheme": "generator_parent_v1",
                 "window": int(cfg.window),
                 "archive": int(cfg.archive),
                 "eval_batch": int(b),
                 "eval_steps": int(steps),
                 "pair_steps": int(pair_steps),
-                "units": [(u.unit_id, u.origin_id, int(u.horizon), u.permissions) for u in p_units],
+                "units": [
+                    (u.unit_id, u.origin_id, u.variant_name, int(u.horizon), u.permissions)
+                    for u in p_units
+                ],
             }
             dev_task_sha = hashlib.sha256(
                 json.dumps(task_identity_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
             ).hexdigest()
             p_spec = ProgressBaselineSpec(
                 name="m4_dev_val",
-                version=f"v2-b{b}-s{steps}-ps{pair_steps}",
-                baseline_controller="BumplessPI(0.42,0.09)_and_Hold(blind_pairs)",
+                version=f"v3-b{b}-s{steps}-ps{pair_steps}",
+                baseline_controller="BumplessPI(0.42,0.09)_and_Hold(pair_tasks)",
                 baseline_permissions="public",
                 units=tuple(p_units),
                 group_weights=_DEV_GROUP_WEIGHTS,
@@ -1013,6 +1031,60 @@ def run_dev_val(
     finally:
         if was_training:
             net.train()
+
+
+def recompute_m4_dev_v2_ledger(
+    ledger: Mapping[str, Any],
+    *,
+    n_bootstrap: int = 500,
+    bootstrap_seed: int = 202612,
+) -> dict[str, Any]:
+    """Offline zero-rerun remap of confirmed `m4_dev_val` `v2-*` ledgers to true PairRig parent origins (#547).
+
+    Refuses unknown generator versions so ledgers with unverified sampling rules stay untouched.
+    """
+    from hflash.bench.progress import ProgressBaselineSpec, remap_progress_ledger_origins
+
+    spec = ProgressBaselineSpec.from_dict(ledger["spec"])
+    if spec.name != "m4_dev_val" or not spec.version.startswith("v2-"):
+        raise ValueError(
+            f"recompute_m4_dev_v2_ledger only accepts confirmed 'm4_dev_val' v2-* ledgers, "
+            f"got name={spec.name!r}, version={spec.version!r}"
+        )
+
+    origin_map: dict[str, str] = {}
+    permissions_map: dict[str, Literal["public", "unpaired"]] = {}
+    variant_name_map: dict[str, str] = {}
+    for u in spec.units:
+        if u.group in ("pair_sign", "pair_delay"):
+            task = u.group.split("_", 1)[1]
+            cname = f"pair_{task}_{u.family}"
+            if cname not in DEV_CASE_MAP:
+                raise ValueError(f"Unknown DEV pair case {cname!r} in v2 ledger unit {u.unit_id!r}")
+            case = DEV_CASE_MAP[cname]
+            try:
+                idx = int(u.unit_id.rsplit("u", 1)[1])
+            except (IndexError, ValueError) as exc:
+                raise ValueError(f"Unexpected unit_id format {u.unit_id!r} in v2 ledger") from exc
+            origin_map[u.unit_id] = f"{u.group}:{u.family}:s{int(case.seed)}:p{idx // 2}"
+            if task == "sign":
+                permissions_map[u.unit_id] = "unpaired"
+                variant_name_map[u.unit_id] = "pos" if idx % 2 == 0 else "neg"
+            else:
+                permissions_map[u.unit_id] = "public"
+                l0, l1 = case.lag_pair
+                variant_name_map[u.unit_id] = f"lag{l0}" if idx % 2 == 0 else f"lag{l1}"
+
+    new_version = "v3" + spec.version[2:] + "-remapped"
+    return remap_progress_ledger_origins(
+        ledger,
+        origin_map,
+        new_spec_version=new_version,
+        permissions_map=permissions_map,
+        variant_name_map=variant_name_map,
+        n_bootstrap=n_bootstrap,
+        bootstrap_seed=bootstrap_seed,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
