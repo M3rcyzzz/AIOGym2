@@ -67,16 +67,16 @@ for k in range(32):
 
 `hflash` 中所有场景统一只分为两大类：
 
-1. **训练**（共 39 类）：
-   - **机理场景（26 族）**：基于第一性原理的微分/代数方程装置（`hflash.list_plants(split="train")`）。
-   - **生成场景（13 类）**：面向真实工业难点的程序化多变量场景生成器（`hflash.plants.prior`）。
+1. **训练**（共 48 类注册场景）：
+   - **机理场景（34 族）**：基于第一性原理的微分/代数方程装置（`hflash.list_plants(split="train")`）。
+   - **生成场景（14 类）**：面向真实工业难点的程序化多变量场景生成器（`hflash.plants.prior`）。
 2. **评测**（20 族机理场景 + 冻结综合赛道）：
    - **评测机理场景（20 族）**由 `hflash.list_plants(split="eval")` 列出，含 14 族 MIT 许可装置和 6 族第三方署名装置。具体实验是否使用过这些场景进行训练或选模，需核对实验记录。
    - **冻结评测赛道**：多规模多变量、永久工况漂移、并发多故障、隐藏配对盲控与双速率串级（`AIOGym Bench`）。
 
-### 1. 训练 · 生成场景（13 类）与配比预设
+### 1. 训练 · 生成场景（14 类）与配比预设
 
-`hflash.plants.prior` 提供 **13 类生成场景**，通过 `check_operating_point` 和 `check_ramp_path` 检查工作点和斜坡路径。
+`hflash.plants.prior` 提供 **14 类生成场景**（`hflash.FAMILY_MAP_VERSION == "v1"`），通过 `check_operating_point` 和 `check_ramp_path` 检查工作点和斜坡路径。
 
 | 场景名 | 解决的真实工业痛点 |
 |---|---|
@@ -93,6 +93,7 @@ for k in range(32):
 | `split_range_cascade` | 非对称分程阀特性、强串级内环滞后、显著静摩擦与异构速率限制。 |
 | `async_lab_fouling` | 多速率异步化验分析仪（6–22 步采样保持）叠加传感器漂移与丢包故障。 |
 | `safety_trip_unstable` | 含正反馈弱不稳定积分模态与紧凑安全区间约束及边界切换。 |
+| `constraint_conflict_cascade` | 串级内环执行器供能限流（`CapSpec`）与恢复下的硬约束和跟踪冲突场景。 |
 
 ### 训练场景配比预设（`hflash.MIXTURES`）与 7 维诊断切片
 
@@ -102,17 +103,17 @@ for k in range(32):
 - `stress_ftc`：强化低负荷、周期扰动与多发并发故障，专门训练容错控制能力；
 - `nodiff_curriculum`：覆盖 9 类生成训练场景并强化 `step_load_shock` 与高难工况，面向黑盒跟师纠偏（Online DAgger）与强化学习训练。
 - `stage13_h5` 使用同样的 9 类场景，提高标准多变量、故障和负荷冲击的合计占比。
-- `universal_v3` 覆盖全部 13 类生成场景。
+- `universal_v3` 对 14 类生成场景中的 13 类赋正权重（不含 `constraint_conflict_cascade`）。
 
 调用 `hflash.build_val_slices_v2(seed=2_000_000)` 可一键构建 7 维专项诊断切片（大纯滞后、硬边界驻停、增益反转、守恒液位链、周期扰动、牌号切换与降量、无配对盲控），用于训练中精准定位短板。
 
 ---
 
-## 三、机理场景清单（训练 26 族 · 评测 20 族）
+## 三、机理场景清单（训练 34 族 · 评测 20 族）
 
-所有 46 族机理装置都通过统一的符号方程引擎编译并支持 GPU 批量推进与隐式求解；用 `hflash.list_plants(split="train")` 或 `hflash.list_plants(split="eval")` 可直接按训练/评测筛选，传 `include_contrib=False` 可仅保留 MIT 许可装置。
+所有 54 族机理装置都通过统一的符号方程引擎编译并支持 GPU 批量推进与隐式求解（完整实时清单见 `hflash.catalog_snapshot()`）；用 `hflash.list_plants(split="train")` 或 `hflash.list_plants(split="eval")` 可直接按训练/评测筛选，传 `include_contrib=False` 可仅保留 MIT 许可装置。
 
-### 1. 训练 · 机理场景（26 族，MIT 许可）
+### 1. 训练 · 机理场景（34 族，MIT 许可）
 
 | 装置键 | 别名 | 领域 | 状态数 / 操纵量 / 被控量 | 主要难点与特征 |
 |---|---|---|---:|---|
@@ -196,9 +197,9 @@ python -m hflash.studio --host 0.0.0.0 --port 7860 --no-browser
 ```
 
 三大工作区（支持中英切换、物理/`±σ` 单位切换与 `⌘K` 快速跳转）：
-1. **Control Room（控制室）**：左中右闭环布局——左侧按**训练（26 机理场景 / 13 生成场景）· 评测（20 机理场景）**筛选；中部实时 ISA-101 流程画面（含 `FCCU`/`QTank`/`PH`/`DCChiller`/`PEMElectrolyzer`/`ExCSTR`/精馏塔专属动态 P&ID 与全装置通用信号拓扑流）、耦合增益矩阵 `K`、`PhysicsState` 特权 X-Ray 透视（24 拍纯滞后传输管道热力图与真值残差）及联动趋势图；右侧实时切换控制器、拖动阀门滑块手操、在线注入 6 类 `FaultSpec` 故障或微调设定值；底部统一播放、单步、`Next Win` 跨窗延续与时间轴事件定位（支持 `Space`/`→`/`←`/`R` 快捷键）。
+1. **Control Room（控制室）**：左中右闭环布局——左侧按**训练（34 机理场景 / 14 生成场景）· 评测（20 机理场景）**筛选；中部实时 ISA-101 流程画面（含 `FCCU`/`QTank`/`PH`/`DCChiller`/`PEMElectrolyzer`/`ExCSTR`/精馏塔专属动态 P&ID 与全装置通用信号拓扑流）、耦合增益矩阵 `K`、`PhysicsState` 特权 X-Ray 透视（24 拍纯滞后传输管道热力图与真值残差）及联动趋势图；右侧实时切换控制器、拖动阀门滑块手操、在线注入 6 类 `FaultSpec` 故障或微调设定值；底部统一播放、单步、`Next Win` 跨窗延续与时间轴事件定位（支持 `Space`/`→`/`←`/`R` 快捷键）。
 2. **Arena（同工况对比竞技场）**：在同一场景、同一随机种子、同一噪声与事件序列下并行对比多控制器，展示 AIOGym Bench 配对成绩单、实时联动流程回放、主/灰对比及多曲线叠加，支持导出严格 RFC-8259 JSON。
-3. **Scenes & Audit（场景与 7 项门禁）**：一键实时运行 `hflash.conform()` 7 项一致性检查，按训练/评测、MIT 许可与跳车联锁检索全部机理场景、13 类生成训练场景与 7 套配比。
+3. **Scenes & Audit（场景与 7 项门禁）**：一键实时运行 `hflash.conform()` 7 项一致性检查，按训练/评测、MIT 许可与跳车联锁检索全部 54 族机理场景、14 类生成训练场景与 7 套配比。
 
 二次开发前端源码位于仓库根目录 `studio/`（Vite + React + TypeScript + Tailwind v4），修改后运行 `cd studio && npm ci && npm run build` 即可重新生成 `hflash/studio/static/`。
 

@@ -161,6 +161,7 @@ def attach_supply_cap(
         }
     )
     out.meta["attached_events"] = events
+    out.meta["mechanism_summary"] = PR._build_mechanism_summary(out, out.dims[:4])
     return out
 
 
@@ -304,11 +305,29 @@ def compile_batch(
         for b in batches:
             b.meta["unpaired"] = True
 
+    # Recompute live mechanism summaries across all compiled windows AFTER scenario attachments (#530)
+    per_window_mech = [PR._build_mechanism_summary(b, b.dims[:4], horizon=recipe.task.horizon) for b in batches]
+    for b, ms in zip(batches, per_window_mech):
+        b.meta["mechanism_summary"] = ms
+
     first_b = batches[0]
     dact_0 = first_b.c["dact"] > 0
     active_dv_ch = int(dact_0[:, : first_b.nd].sum().item()) if first_b.nd > 0 else 0
     active_load_ch = int(dact_0[:, first_b.nd :].sum().item()) if first_b.nq > 0 else 0
     public_dv_rows = int(((first_b.c["dvr"] > 0) & (first_b.c["rowm"] > 0)).sum().item()) if not first_b.blind else 0
+    solver_clocks: list[dict[str, Any]] = []
+    for g in first_b.mech_groups:
+        for pl in g.m.plants:
+            sub = max(int(pl.substeps), 1)
+            solver_clocks.append(
+                {
+                    "plant": str(pl.name),
+                    "dt_s": float(pl.dt),
+                    "substeps": sub,
+                    "internal_step_s": float(pl.dt) / float(sub),
+                    "guard_mode": str(g.m.guard_mode),
+                }
+            )
     manifest: dict[str, Any] = {
         "schema": "hflash-compile-manifest/1.0",
         "name": recipe.name,
@@ -348,7 +367,9 @@ def compile_batch(
             "continuable": [bool(b.continuable) for b in batches],
             "frozen_replay_only": [bool(b.meta.get("frozen_replay_only", False)) for b in batches],
             "attached_events": list(first_b.meta.get("attached_events", ())),
-            "mechanism_summary": first_b.meta.get("mechanism_summary"),
+            "mechanism_summary": per_window_mech[0],
+            "window_mechanism_summaries": per_window_mech,
+            "solver_clocks": solver_clocks,
             "plant_names": list(first_b.meta.get("plant_names", ())) if "plant_names" in first_b.meta else None,
         },
     }
@@ -786,6 +807,7 @@ def catalog_snapshot() -> dict[str, Any]:
             "leaderboard": lb,
             "diagnostic_only": diag_only,
             "default_counts_in_overall": False,
+            "specs": {name: spec.to_dict() for name, spec in BENCH_SUITES.items()},
             "notes": {
                 "cascade-2rate": "metadata-only two-rate tag; standard PublicRunner does not schedule cascade tiers",
             },
@@ -797,11 +819,97 @@ def catalog_snapshot() -> dict[str, Any]:
         "obs_profiles": {
             ver: {
                 "num_keys": len(prof.keys),
+                "keys": list(prof.keys),
                 "capabilities": dict(prof.capabilities),
             }
             for ver, prof in OBS_PROFILES.items()
         },
     }
+
+
+def diff_catalog_snapshots(old: Mapping[str, Any], new: Mapping[str, Any]) -> dict[str, Any]:
+    """Compare two `catalog_snapshot()` records to audit backward-compatibility & merge impact (#532)."""
+    old_plants = set(old["mech_plants"]["train"]) | set(old["mech_plants"]["eval"])
+    new_plants = set(new["mech_plants"]["train"]) | set(new["mech_plants"]["eval"])
+    added_plants = sorted(new_plants - old_plants)
+    removed_plants = sorted(old_plants - new_plants)
+
+    old_fmap = dict(old["linear_families"]["family_id_map"])
+    new_fmap = dict(new["linear_families"]["family_id_map"])
+    added_families = sorted(set(new_fmap) - set(old_fmap))
+    removed_families = sorted(set(old_fmap) - set(new_fmap))
+    renumbered_families = sorted(k for k in (set(old_fmap) & set(new_fmap)) if int(old_fmap[k]) != int(new_fmap[k]))
+
+    old_mix = old["mixtures"]
+    new_mix = new["mixtures"]
+    changed_legacy_mixtures = sorted(
+        m for m in old_mix if m not in new_mix or old_mix[m]["weights"] != new_mix[m]["weights"]
+    )
+    added_mixtures = sorted(set(new_mix) - set(old_mix))
+
+    old_obs = old["obs_profiles"]
+    new_obs = new["obs_profiles"]
+    changed_obs_profiles = sorted(
+        v
+        for v in old_obs
+        if v not in new_obs
+        or old_obs[v].get("keys") != new_obs[v].get("keys")
+        or old_obs[v].get("capabilities") != new_obs[v].get("capabilities")
+    )
+
+    old_lb = list(old["bench_suites"]["leaderboard"])
+    new_lb = list(new["bench_suites"]["leaderboard"])
+    old_specs = old["bench_suites"].get("specs", {})
+    new_specs = new["bench_suites"].get("specs", {})
+    changed_legacy_suites = sorted(
+        s for s in old_lb if s not in new_lb or (s in old_specs and old_specs[s] != new_specs.get(s))
+    )
+    added_suites = sorted(set(new["bench_suites"]["registered"]) - set(old["bench_suites"]["registered"]))
+    added_leaderboard_suites = sorted(set(new_lb) - set(old_lb))
+
+    recompute_refs = sorted(set(changed_legacy_suites) | set(added_leaderboard_suites))
+    return {
+        "schema": "hflash-catalog-diff/1.0",
+        "added_plants": added_plants,
+        "removed_plants": removed_plants,
+        "added_families": added_families,
+        "removed_families": removed_families,
+        "renumbered_families": renumbered_families,
+        "added_mixtures": added_mixtures,
+        "changed_legacy_mixtures": changed_legacy_mixtures,
+        "added_suites": added_suites,
+        "added_leaderboard_suites": added_leaderboard_suites,
+        "changed_legacy_suites": changed_legacy_suites,
+        "changed_obs_profiles": changed_obs_profiles,
+        "legacy_tasks_affected": len(changed_legacy_suites) + len(removed_plants) + len(removed_families),
+        "legacy_model_inputs_affected": len(changed_obs_profiles) + len(renumbered_families),
+        "legacy_train_pools_changed": len(changed_legacy_mixtures),
+        "legacy_leaderboard_changed": int(old_lb != new_lb) + len(changed_legacy_suites),
+        "recompute_refs_needed": recompute_refs,
+    }
+
+
+def format_impact_report(diff: Mapping[str, Any]) -> str:
+    """Format a concise merge-preview governance report from `diff_catalog_snapshots()` (#532)."""
+    added_parts: list[str] = []
+    if diff.get("added_plants"):
+        added_parts.append(f"{len(diff['added_plants'])} mech plant(s)")
+    if diff.get("added_families"):
+        added_parts.append(f"{len(diff['added_families'])} linear family(ies)")
+    if diff.get("added_suites"):
+        added_parts.append(f"{len(diff['added_suites'])} suite(s)")
+    added_str = ", ".join(added_parts) if added_parts else "none"
+    recompute = ", ".join(diff.get("recompute_refs_needed", ())) or "none"
+    return "\n".join(
+        [
+            f"Added                     : {added_str}",
+            f"Legacy tasks affected     : {int(diff.get('legacy_tasks_affected', 0))}",
+            f"Legacy model inputs diff  : {int(diff.get('legacy_model_inputs_affected', 0))}",
+            f"Legacy train pools diff   : {int(diff.get('legacy_train_pools_changed', 0))}",
+            f"Legacy leaderboard diff   : {int(diff.get('legacy_leaderboard_changed', 0))}",
+            f"Recompute refs needed     : {recompute}",
+        ]
+    )
 
 
 __all__ = [
@@ -814,5 +922,7 @@ __all__ = [
     "catalog_snapshot",
     "compile_batch",
     "compile_task",
+    "diff_catalog_snapshots",
+    "format_impact_report",
     "load_task",
 ]

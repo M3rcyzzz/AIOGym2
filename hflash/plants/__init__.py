@@ -30,6 +30,7 @@ from hflash.plants.prior import (
     optimum,
     solve_steady,
     summarize_mechanism_funnel,
+    summarize_step_mechanism_funnel,
     validate_mixture,
 )
 from hflash.plants.registry import REGISTRY, SCENE_KINDS, SPLITS, SUITES, PlantInfo, get_plant, list_plants, pool, resolve_plants
@@ -88,6 +89,7 @@ __all__ = [
     "resolve_plants",
     "solve_steady",
     "summarize_mechanism_funnel",
+    "summarize_step_mechanism_funnel",
     "thaw_mech",
     "validate_mixture",
 ]

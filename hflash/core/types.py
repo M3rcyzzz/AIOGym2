@@ -734,6 +734,9 @@ class ProcessBatch:
                 )
 
         meta_sub = dict(self.meta)
+        # Preserve source parent size for provenance while invalidating stale cached parent summaries (#530).
+        meta_sub.setdefault("source_generated_units", int(self.n))
+        meta_sub.pop("mechanism_summary", None)
         was_continuable = self.continuable
         prev_root = meta_sub.get("_continuation_root")
         prev_idx = meta_sub.get("_continuation_idx")

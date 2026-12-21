@@ -1553,11 +1553,12 @@ def compute_frozen_oracle_anchor(
     oracle_safe_pct = 100.0 * float(oracle_safe_wb.to(torch.float64).mean().item())
     if sel_outside is not None and res_exact.unit_active_cv_steps is not None:
         tot_active = float(res_exact.unit_active_cv_steps.sum().item())
-        oracle_in_spec_pct = (
-            100.0 * (1.0 - float(sel_outside.sum().item()) / max(tot_active, 1.0)) if tot_active > 0.0 else 100.0
+        oracle_in_spec_pct: Optional[float] = (
+            100.0 * (1.0 - float(sel_outside.sum().item()) / tot_active) if tot_active > 0.0 else None
         )
     else:
-        oracle_in_spec_pct = float(max(r.in_spec_pct for _, r in candidates))
+        valid_isp = [r.in_spec_pct for _, r in candidates if r.in_spec_pct is not None]
+        oracle_in_spec_pct = float(max(valid_isp)) if valid_isp else None
 
     # Deterministic full-content fingerprint of the anchor batch schedules, constants, faults, perms & mech groups
     batch_sha256 = compute_batch_sha256(batches)
@@ -1616,18 +1617,18 @@ def compute_frozen_oracle_anchor(
         "exact_linear_now_losses": [float(x) for x in j_exact.tolist()],
         "oracle_nmpc_losses": [float(x) for x in j_nmpc.tolist()],
         "oracle_safe_pct": float(oracle_safe_pct),
-        "oracle_in_spec_pct": float(oracle_in_spec_pct),
+        "oracle_in_spec_pct": None if oracle_in_spec_pct is None else float(oracle_in_spec_pct),
         "exact_linear_now_safe_pct": float(res_exact.safe_pct),
-        "exact_linear_now_in_spec_pct": float(res_exact.in_spec_pct),
+        "exact_linear_now_in_spec_pct": None if res_exact.in_spec_pct is None else float(res_exact.in_spec_pct),
         "oracle_nmpc_safe_pct": float(res_nmpc.safe_pct),
-        "oracle_nmpc_in_spec_pct": float(res_nmpc.in_spec_pct),
+        "oracle_nmpc_in_spec_pct": None if res_nmpc.in_spec_pct is None else float(res_nmpc.in_spec_pct),
     }
     if res_damped is not None:
         refs["exact_linear_damped_losses"] = [float(x) for x in res_damped.unit_losses.double().tolist()]
     if res_static is not None:
         refs["static_mpc_losses"] = [float(x) for x in res_static.unit_losses.double().tolist()]
         refs["static_mpc_safe_pct"] = float(res_static.safe_pct)
-        refs["static_mpc_in_spec_pct"] = float(res_static.in_spec_pct)
+        refs["static_mpc_in_spec_pct"] = None if res_static.in_spec_pct is None else float(res_static.in_spec_pct)
 
     if include_hold:
         from hflash.bench.audit import audit_suite_anchors
@@ -1638,7 +1639,7 @@ def compute_frozen_oracle_anchor(
         hold_t = res_hold.tripped.any(dim=0).cpu().tolist()
         refs["hold_losses"] = hold_l
         refs["hold_safe_pct"] = float(res_hold.safe_pct)
-        refs["hold_in_spec_pct"] = float(res_hold.in_spec_pct)
+        refs["hold_in_spec_pct"] = None if res_hold.in_spec_pct is None else float(res_hold.in_spec_pct)
         refs["hold_failed"] = hold_f
         refs["hold_tripped"] = hold_t
         ag = audit_suite_anchors(hold_l, refs["oracle_losses"], hold_failed=hold_f, hold_tripped=hold_t)

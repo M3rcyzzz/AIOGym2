@@ -237,7 +237,7 @@ class FrozenScale:
         losses: Sequence[float] | np.ndarray,
         *,
         safe_pct: float,
-        in_spec_pct: float,
+        in_spec_pct: Optional[float],
         controller: str = "",
         privileged: bool = False,
         official: bool = False,
@@ -262,7 +262,7 @@ class FrozenScale:
         mean_loss_val = float(np.mean(j))
         ci95 = paired_bootstrap_ci95(shaped_s, n_resamples=n_bootstrap)
         safe_f = float(safe_pct)
-        in_spec_f = float(in_spec_pct)
+        in_spec_f: Optional[float] = None if in_spec_pct is None else float(in_spec_pct)
 
         slices: dict[str, Any] = {}
         if is_integrating is not None:
@@ -313,7 +313,7 @@ class FrozenScale:
             "aiogym_score": round(score_val, 4),
             "worst10": round(w10_val, 4),
             "safe_pct": round(safe_f, 4),
-            "in_spec_pct": round(in_spec_f, 4),
+            "in_spec_pct": None if in_spec_f is None else round(in_spec_f, 4),
             "mean_loss": round(mean_loss_val, 6),
             # Diagnostic detail fields
             "iqm": round(iqm_val, 4),

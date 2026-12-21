@@ -7,12 +7,12 @@ window is charged the hard cap `L_FAIL = 500.0`, yielding a strictly bounded per
 """
 from __future__ import annotations
 
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 import torch
 
 from hflash.core.linear_kernel import HUBER, huber
-from hflash.core.types import L_FAIL
+from hflash.core.types import HORIZON, L_FAIL, ProcessBatch
 
 HUBER_DELTA: float = float(HUBER)   # 3.0 bands
 ZONE_WEIGHT: float = 10.0           # 10x penalty on zone violations
@@ -131,3 +131,223 @@ def multi_window_loss(win_losses: torch.Tensor) -> torch.Tensor:
     if win_losses.ndim == 1:
         return win_losses.to(torch.float64).clamp(0.0, L_FAIL)
     return win_losses.to(torch.float64).mean(dim=0).clamp(0.0, L_FAIL)
+
+
+class WindowScoreAccumulator:
+    """Unified incremental window scorer shared across PublicRunner, Studio Control Room, and Arena (#531).
+
+    Maintains TWO explicit records simultaneously for every unit in a window:
+      - `actual` : real executed steps up to stop/end (no fabricated post-stop actions).
+      - `scored` : official H5 contract (`k >= k_first`, charging `L_FAIL = 500.0` and all active
+                   CV rows outside for every remaining scored step in `[k_stop, horizon)` without
+                   needing to simulate nonexistent post-stop actions).
+
+    Explicitly separates `"scored"`, `"no_scored_steps"` (zero scored steps while alive -> `in_spec_pct=None`,
+    `mean_loss=None`), and `"failed_before_scoring"` (fail/trip before `k_first` -> `mean_loss=L_FAIL`,
+    `in_spec_pct=None`, preserving fail/trip attribution).
+    """
+
+    def __init__(
+        self,
+        *,
+        k_first: torch.Tensor,
+        active_rows: torch.Tensor,
+        horizon: int = HORIZON,
+    ) -> None:
+        kf = k_first.detach().to(dtype=torch.long)
+        dev = kf.device
+        ar = active_rows.detach().to(device=dev, dtype=torch.float64)
+        n = int(kf.numel())
+        self.n = n
+        self.device = dev
+        self.horizon = int(horizon)
+        self.k_first = kf.reshape(n)
+        self.active_rows = ar.reshape(n)
+
+        # Executed actual-run accumulators
+        self.executed_steps = torch.zeros(n, dtype=torch.long, device=dev)
+        self.actual_loss_sum = torch.zeros(n, dtype=torch.float64, device=dev)
+        self.actual_outside = torch.zeros(n, dtype=torch.float64, device=dev)
+        self.actual_active_cv = torch.zeros(n, dtype=torch.float64, device=dev)
+
+        # Official scored-period accumulators (k >= k_first)
+        self.scored_steps = torch.zeros(n, dtype=torch.long, device=dev)
+        self.scored_loss_sum = torch.zeros(n, dtype=torch.float64, device=dev)
+        self.scored_outside = torch.zeros(n, dtype=torch.float64, device=dev)
+        self.scored_active_cv = torch.zeros(n, dtype=torch.float64, device=dev)
+
+        self.stopped = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.failed = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.tripped = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.stop_step = torch.full((n,), -1, dtype=torch.long, device=dev)
+        self.last_k: int = -1
+
+    @classmethod
+    def from_batch(cls, batch: ProcessBatch, *, horizon: int = HORIZON) -> "WindowScoreAccumulator":
+        active_rows = (batch.c["trk"] + batch.c["zon"]).sum(dim=-1).to(torch.float64)
+        return cls(k_first=batch.k_first, active_rows=active_rows, horizon=horizon)
+
+    def update(
+        self,
+        k: int,
+        loss: torch.Tensor,
+        outside_count: torch.Tensor,
+        fail: torch.Tensor,
+        trip: torch.Tensor,
+    ) -> None:
+        """Consume one decision step `k` (0-indexed) and update both actual and scored tracks."""
+        k_i = int(k)
+        dev = self.device
+        loss64 = loss.detach().to(device=dev, dtype=torch.float64).reshape(self.n)
+        out64 = outside_count.detach().to(device=dev, dtype=torch.float64).reshape(self.n)
+        fail_b = fail.detach().to(device=dev, dtype=torch.bool).reshape(self.n)
+        trip_b = trip.detach().to(device=dev, dtype=torch.bool).reshape(self.n)
+
+        non_fin = ~torch.isfinite(loss64)
+        ev = fail_b | trip_b | non_fin
+        was_stopped = self.stopped.clone()
+        newly_stopped = (~was_stopped) & ev
+
+        self.stop_step = torch.where(newly_stopped, torch.full_like(self.stop_step, k_i), self.stop_step)
+        self.failed = self.failed | fail_b | non_fin
+        self.tripped = self.tripped | trip_b
+        self.stopped = was_stopped | ev
+
+        clean_loss = loss64.nan_to_num(L_FAIL, L_FAIL, L_FAIL).clamp(0.0, L_FAIL)
+        eff_loss = torch.where(self.stopped, torch.full_like(clean_loss, L_FAIL), clean_loss)
+        eff_out = torch.where(self.stopped, self.active_rows, out64)
+
+        # Actual run record: ONLY steps executed while not already stopped (including the stop step itself)
+        ran_b = ~was_stopped
+        ran_f = ran_b.to(torch.float64)
+        self.executed_steps = self.executed_steps + ran_b.to(torch.long)
+        self.actual_loss_sum = self.actual_loss_sum + eff_loss * ran_f
+        self.actual_outside = self.actual_outside + eff_out * ran_f
+        self.actual_active_cv = self.actual_active_cv + self.active_rows * ran_f
+
+        # Official scored record: k >= k_first, with stopped units latched to L_FAIL and all active rows outside
+        on_b = k_i >= self.k_first
+        on_f = on_b.to(torch.float64)
+        self.scored_steps = self.scored_steps + on_b.to(torch.long)
+        self.scored_loss_sum = self.scored_loss_sum + eff_loss * on_f
+        self.scored_outside = self.scored_outside + eff_out * on_f
+        self.scored_active_cv = self.scored_active_cv + self.active_rows * on_f
+        self.last_k = max(self.last_k, k_i)
+
+    def settle(self, *, horizon: Optional[int] = None) -> dict[str, Any]:
+        """Settle post-stop remainder mathematically up to `horizon` without simulating nonexistent actions."""
+        h = int(self.horizon if horizon is not None else self.horizon)
+        # If caller exited the step loop early on fail/trip (last_k < h - 1), charge remaining scored steps
+        rem_start = torch.maximum(torch.full_like(self.k_first, self.last_k + 1), self.k_first)
+        rem_scored = torch.where(self.stopped, (h - rem_start).clamp_min(0), torch.zeros_like(self.k_first))
+        rem_f = rem_scored.to(torch.float64)
+
+        sc_steps = self.scored_steps + rem_scored
+        sc_loss_sum = self.scored_loss_sum + rem_f * L_FAIL
+        sc_outside = self.scored_outside + rem_f * self.active_rows
+        sc_active_cv = self.scored_active_cv + rem_f * self.active_rows
+
+        sc_steps_f = sc_steps.to(torch.float64)
+        has_scored = sc_steps > 0
+        mean_scored = sc_loss_sum / sc_steps_f.clamp_min(1.0)
+        fallback_h5 = torch.where(self.stopped, torch.full_like(mean_scored, L_FAIL), torch.zeros_like(mean_scored))
+        unit_loss_h5 = torch.where(has_scored, mean_scored, fallback_h5).clamp(0.0, L_FAIL)
+
+        tot_sc_active = float(sc_active_cv.sum().item())
+        tot_sc_out = float(sc_outside.sum().item())
+        scored_in_spec: Optional[float] = (
+            100.0 * (1.0 - tot_sc_out / tot_sc_active) if tot_sc_active > 0.0 else None
+        )
+
+        tot_act_active = float(self.actual_active_cv.sum().item())
+        tot_act_out = float(self.actual_outside.sum().item())
+        actual_in_spec: Optional[float] = (
+            100.0 * (1.0 - tot_act_out / tot_act_active) if tot_act_active > 0.0 else None
+        )
+
+        statuses: list[str] = []
+        for i in range(self.n):
+            if int(sc_steps[i].item()) > 0:
+                statuses.append("scored")
+            elif bool(self.stopped[i].item()):
+                statuses.append("failed_before_scoring")
+            else:
+                statuses.append("no_scored_steps")
+
+        return {
+            "unit_loss_h5": unit_loss_h5,
+            "scored_steps": sc_steps,
+            "scored_loss_sum": sc_loss_sum,
+            "scored_outside": sc_outside,
+            "scored_active_cv": sc_active_cv,
+            "scored_in_spec_pct": scored_in_spec,
+            "executed_steps": self.executed_steps,
+            "actual_loss_sum": self.actual_loss_sum,
+            "actual_outside": self.actual_outside,
+            "actual_active_cv": self.actual_active_cv,
+            "actual_in_spec_pct": actual_in_spec,
+            "failed": self.failed,
+            "tripped": self.tripped,
+            "stopped": self.stopped,
+            "stop_step": self.stop_step,
+            "unit_statuses": statuses,
+        }
+
+    def unit_summary(self, idx: int = 0, *, horizon: Optional[int] = None) -> dict[str, Any]:
+        """Return explicit `official` and `actual` dicts for a single unit `idx` (used by Studio & replay)."""
+        s = self.settle(horizon=horizon)
+        i = int(idx)
+        status = s["unit_statuses"][i]
+        sc_steps_i = int(s["scored_steps"][i].item())
+        sc_out_i = int(round(float(s["scored_outside"][i].item())))
+        sc_act_i = int(round(float(s["scored_active_cv"][i].item())))
+        failed_i = bool(s["failed"][i].item())
+        tripped_i = bool(s["tripped"][i].item())
+        stop_i = int(s["stop_step"][i].item())
+
+        if sc_steps_i > 0:
+            off_loss: Optional[float] = float(s["unit_loss_h5"][i].item())
+            off_in_spec: Optional[float] = (
+                100.0 * (1.0 - float(sc_out_i) / float(sc_act_i)) if sc_act_i > 0 else None
+            )
+        elif failed_i or tripped_i:
+            off_loss = float(L_FAIL)
+            off_in_spec = None
+        else:
+            off_loss = None
+            off_in_spec = None
+
+        ex_steps_i = int(s["executed_steps"][i].item())
+        act_out_i = int(round(float(s["actual_outside"][i].item())))
+        act_act_i = int(round(float(s["actual_active_cv"][i].item())))
+        act_loss: Optional[float] = (
+            float(s["actual_loss_sum"][i].item()) / float(ex_steps_i) if ex_steps_i > 0 else None
+        )
+        act_in_spec: Optional[float] = (
+            100.0 * (1.0 - float(act_out_i) / float(act_act_i)) if act_act_i > 0 else None
+        )
+
+        return {
+            "official": {
+                "status": status,
+                "scored_steps": sc_steps_i,
+                "outside_cv_steps": sc_out_i,
+                "active_cv_steps": sc_act_i,
+                "mean_loss": off_loss,
+                "unit_loss_h5": float(s["unit_loss_h5"][i].item()),
+                "in_spec_pct": off_in_spec,
+                "failed": failed_i,
+                "tripped": tripped_i,
+                "stop_step": stop_i,
+            },
+            "actual": {
+                "executed_steps": ex_steps_i,
+                "outside_cv_steps": act_out_i,
+                "active_cv_steps": act_act_i,
+                "mean_loss": act_loss,
+                "in_spec_pct": act_in_spec,
+                "failed": failed_i,
+                "tripped": tripped_i,
+                "stop_step": stop_i,
+            },
+        }

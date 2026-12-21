@@ -17,6 +17,7 @@ import numpy as np
 import torch
 
 from hflash.bench.audit import conform
+from hflash.bench.loss import WindowScoreAccumulator
 from hflash.bench.plugin import build_controller
 from hflash.bench.runner import PrivilegedRunner, PublicRunner
 from hflash.bench.scale import BENCH_VERSION, FrozenScale
@@ -519,11 +520,22 @@ class StudioSession:
     active_mvs: list[int] = field(default_factory=list)
     history: list[dict[str, Any]] = field(default_factory=list)
     extra_events: list[dict[str, Any]] = field(default_factory=list)
-    scored_losses: list[float] = field(default_factory=list)
-    all_losses: list[float] = field(default_factory=list)
-    outside_steps: int = 0
-    active_cv_steps: int = 0
+    scorer: Optional[WindowScoreAccumulator] = None
     lock: threading.RLock = field(default_factory=threading.RLock)
+
+    def __post_init__(self) -> None:
+        if self.scorer is None:
+            self.scorer = WindowScoreAccumulator.from_batch(self.batch, horizon=self.horizon)
+
+    @property
+    def outside_steps(self) -> int:
+        assert self.scorer is not None
+        return int(self.scorer.unit_summary(0, horizon=self.horizon)["official"]["outside_cv_steps"])
+
+    @property
+    def active_cv_steps(self) -> int:
+        assert self.scorer is not None
+        return int(self.scorer.unit_summary(0, horizon=self.horizon)["official"]["active_cv_steps"])
 
     def _init_controller(self, controller_id: str) -> None:
         self.controller_id = controller_id
@@ -570,16 +582,16 @@ class StudioSession:
             ]
 
     def summary_metrics(self) -> dict[str, Any]:
-        n_scored = len(self.scored_losses)
-        if n_scored > 0:
-            mean_loss = float(sum(self.scored_losses) / n_scored)
-        elif self.all_losses:
-            mean_loss = float(sum(self.all_losses) / len(self.all_losses))
-        else:
-            mean_loss = self.history[-1]["loss"] if self.history else 0.0
-        in_spec = 100.0 * (1.0 - self.outside_steps / max(self.active_cv_steps, 1)) if self.active_cv_steps > 0 else 100.0
-        failed = bool(self.state.fail[0].item())
-        tripped = bool(self.state.tripped[0].item())
+        assert self.scorer is not None
+        rec = self.scorer.unit_summary(0, horizon=self.horizon)
+        off = rec["official"]
+        act = rec["actual"]
+        failed = bool(off["failed"] or self.state.fail[0].item())
+        tripped = bool(off["tripped"] or self.state.tripped[0].item())
+        off_loss = None if off["mean_loss"] is None else _f(off["mean_loss"], 4)
+        off_in_spec = None if off["in_spec_pct"] is None else _f(off["in_spec_pct"], 2)
+        act_loss = None if act["mean_loss"] is None else _f(act["mean_loss"], 4)
+        act_in_spec = None if act["in_spec_pct"] is None else _f(act["in_spec_pct"], 2)
         return {
             "k": self.k,
             "horizon": self.horizon,
@@ -588,9 +600,24 @@ class StudioSession:
             "safe": not (failed or tripped),
             "failed": failed,
             "tripped": tripped,
-            "mean_loss": _f(mean_loss, 4),
-            "in_spec_pct": _f(in_spec, 2),
-            "scored_steps": n_scored,
+            "score_status": off["status"],
+            "mean_loss": off_loss,
+            "unit_loss_h5": _f(off["unit_loss_h5"], 4),
+            "in_spec_pct": off_in_spec,
+            "scored_steps": int(off["scored_steps"]),
+            "outside_steps": int(off["outside_cv_steps"]),
+            "active_cv_steps": int(off["active_cv_steps"]),
+            "official": {
+                **off,
+                "mean_loss": off_loss,
+                "unit_loss_h5": _f(off["unit_loss_h5"], 4),
+                "in_spec_pct": off_in_spec,
+            },
+            "actual": {
+                **act,
+                "mean_loss": act_loss,
+                "in_spec_pct": act_in_spec,
+            },
         }
 
     def snapshot(self, *, include_history: bool = True) -> dict[str, Any]:
@@ -670,8 +697,7 @@ class StudioSession:
 
             steps_clamped = max(1, min(int(n_steps), 60))
             new_ticks: list[dict[str, Any]] = []
-            k_first = int(self.batch.k_first[0].item())
-            active_scored_rows = int((self.batch.c["trk"][0] + self.batch.c["zon"][0]).sum().item())
+            assert self.scorer is not None
 
             for _ in range(steps_clamped):
                 if self.k >= self.horizon or bool(self.state.fail[0].item()) or bool(self.state.tripped[0].item()):
@@ -691,14 +717,9 @@ class StudioSession:
                     a = a.reshape(1, self.batch.nmv).to(device=self.batch.device, dtype=self.batch.dtype)
                     unperm = True
 
+                bad_a = ~torch.isfinite(a).all(dim=-1)
                 next_st, out = core_step(self.batch, self.state, a, self.k, guard_mode="adaptive", unpermute=unperm)
-
-                eff_loss = L_FAIL if (bool(out.fail[0].item()) or bool(out.trip[0].item())) else float(out.loss[0].item())
-                self.all_losses.append(eff_loss)
-                self.outside_steps += int(out.outside[0].sum().item())
-                self.active_cv_steps += max(active_scored_rows, 1)
-                if self.k >= k_first:
-                    self.scored_losses.append(eff_loss)
+                self.scorer.update(self.k, out.loss, out.outside.sum(dim=-1), bad_a | out.fail, out.trip)
 
                 self.state = next_st
                 self.k += 1
@@ -841,10 +862,7 @@ class StudioSession:
             self.window += 1
             self.k = 0
             self.extra_events = []
-            self.scored_losses = []
-            self.all_losses = []
-            self.outside_steps = 0
-            self.active_cv_steps = 0
+            self.scorer = WindowScoreAccumulator.from_batch(nb, horizon=self.horizon)
             if self.controller is not None:
                 if self.controller_privileged:
                     if hasattr(self.controller, "resume"):
@@ -1084,16 +1102,43 @@ def run_arena(
             outside_t.append([int(row["outside"][0][r]) for r in active_rows])
             loss_t.append(_f(row["loss"][0], 5))
 
+        score_rec = res.score_records or {}
+        off_rec = score_rec.get("official", {})
+        act_rec = score_rec.get("actual", {})
+        unit_status = (off_rec.get("unit_statuses") or ["scored"])[0]
+        unit_scored_steps = int((off_rec.get("scored_steps_per_unit") or [0])[0])
+        failed_0 = bool(res.failed[0, 0].item())
+        tripped_0 = bool(res.tripped[0, 0].item())
+        arena_mean_loss: Optional[float] = (
+            _f(unit_loss, 4) if (unit_scored_steps > 0 or failed_0 or tripped_0) else None
+        )
         summary = {
             "controller": cid,
             "privileged": is_priv,
-            "aiogym_score": aiogym_score,
-            "rel_vs_hold_pct": rel_vs_hold,
-            "mean_loss": _f(unit_loss, 4),
+            "aiogym_score": aiogym_score if unit_scored_steps > 0 else None,
+            "rel_vs_hold_pct": rel_vs_hold if unit_scored_steps > 0 else None,
+            "score_status": unit_status,
+            "scored_steps": unit_scored_steps,
+            "mean_loss": arena_mean_loss,
+            "unit_loss_h5": _f(unit_loss, 4),
             "safe_pct": _f(res.safe_pct, 2),
-            "in_spec_pct": _f(res.in_spec_pct, 2),
-            "failed": bool(res.failed[0, 0].item()),
-            "tripped": bool(res.tripped[0, 0].item()),
+            "in_spec_pct": None if res.in_spec_pct is None else _f(res.in_spec_pct, 2),
+            "official": {
+                "status": unit_status,
+                "scored_steps": unit_scored_steps,
+                "outside_cv_steps": int(off_rec.get("outside_cv_steps", 0)),
+                "active_cv_steps": int(off_rec.get("active_cv_steps", 0)),
+                "mean_loss": arena_mean_loss,
+                "in_spec_pct": None if res.in_spec_pct is None else _f(res.in_spec_pct, 2),
+            },
+            "actual": {
+                "executed_steps": int((act_rec.get("executed_steps_per_unit") or [n_steps])[0]),
+                "outside_cv_steps": int(act_rec.get("outside_cv_steps", 0)),
+                "active_cv_steps": int(act_rec.get("active_cv_steps", 0)),
+                "in_spec_pct": None if act_rec.get("in_spec_pct") is None else _f(act_rec["in_spec_pct"], 2),
+            },
+            "failed": failed_0,
+            "tripped": tripped_0,
             "elapsed_s": timings[cid],
         }
         leaderboard.append(summary)
@@ -1110,7 +1155,13 @@ def run_arena(
             "loss": loss_t,
         }
 
-    leaderboard.sort(key=lambda r: (r["failed"] or r["tripped"], r["mean_loss"]))
+    leaderboard.sort(
+        key=lambda r: (
+            r["failed"] or r["tripped"],
+            r["mean_loss"] is None,
+            r["mean_loss"] if r["mean_loss"] is not None else float("inf"),
+        )
+    )
 
     return {
         "schema": "hflash-studio-arena/1.0",
