@@ -2567,6 +2567,86 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
         risks.append(f"Simulator isolation violation on fresh controller: {iso_hit}")
 
     # ------------------------------------------------------------------
+    # Gate 1.5: Pre-Evaluation Materialized Plant/Task Independence Check (#517)
+    # Runs BEFORE any model scoring; suspends independence claim on any exact/canonical overlap.
+    # ------------------------------------------------------------------
+    from aio.m4.independence import (
+        build_default_release_independence_inventories,
+        run_pre_eval_independence_check,
+        training_coverage_for_profile,
+    )
+
+    mix_prof = str(getattr(a, "mix_profile", "") or "").strip()
+    shapes_m = "mixed"
+    if not mix_prof:
+        recipe_p = ckpt_path.parent / "recipe.json"
+        if recipe_p.is_file():
+            try:
+                rec_j = json.loads(recipe_p.read_text(encoding="utf-8"))
+                mix_prof = str(rec_j.get("mix_profile") or rec_j.get("args", {}).get("mix_profile") or "")
+                shapes_m = str(rec_j.get("shapes") or rec_j.get("args", {}).get("shapes") or "mixed")
+            except Exception:
+                mix_prof = ""
+    if not mix_prof:
+        mix_prof = "v43_ff"
+    cov_spec = training_coverage_for_profile(mix_prof, shapes_mode=shapes_m)
+    reg_suite_names = (
+        [s.strip() for s in str(a.hflash_suites).split(",") if s.strip()]
+        if (str(a.refs_dir).strip() or bool(a.run_raw_hflash))
+        else []
+    )
+    dev_ho_offs = [
+        int(x.strip())
+        for x in str(getattr(a, "dev_handover_offsets", "1,11,21") or "1,11,21").split(",")
+        if x.strip()
+    ]
+    ref_scopes, reg_scopes, cand_scopes = build_default_release_independence_inventories(
+        audit_seed=(None if a.audit_seed is None else int(a.audit_seed)),
+        blind_mimo_units=int(a.blind_mimo_units),
+        dev_handover_offsets=dev_ho_offs,
+        hflash_regression_suites=reg_suite_names,
+        hflash_regression_n=4,
+    )
+    extra_ref_scopes = list(getattr(a, "_extra_ref_scopes", None) or [])
+    extra_cand_scopes = list(getattr(a, "_extra_cand_scopes", None) or [])
+    pre_eval_independence = run_pre_eval_independence_check(
+        ref_scopes + extra_ref_scopes,
+        cand_scopes + extra_cand_scopes,
+        training_coverage=cov_spec,
+        regression_scopes=reg_scopes,
+    )
+    write_text_atomic(
+        out_dir / "pre_eval_independence.json",
+        json.dumps(pre_eval_independence, indent=2, allow_nan=False) + "\n",
+    )
+    indep_ok = bool(pre_eval_independence["independence_passed"])
+    ov_sum = pre_eval_independence["overlap_summary"]
+    if not indep_ok:
+        risks.append(
+            "Pre-evaluation materialized plant/task overlap detected (#517): "
+            f"ref_vs_cand exact={ov_sum['reference_vs_candidate_exact_overlaps']}, "
+            f"canonical={ov_sum['reference_vs_candidate_canonical_overlaps']}, "
+            f"reg_vs_cand exact={ov_sum['regression_vs_candidate_exact_overlaps']}, "
+            f"canonical={ov_sum['regression_vs_candidate_canonical_overlaps']}; "
+            "independence claim suspended (public suites remain regression-only)."
+        )
+    checklist.append(
+        dict(
+            gate="pre_eval_independence",
+            blocking=True,
+            status="PASS" if indep_ok else "FAIL",
+            detail=(
+                f"{pre_eval_independence['check_version']}, status={pre_eval_independence['independence_claim_status']}, "
+                f"scopes={len(pre_eval_independence['scopes_compared'])}, "
+                f"ref_cand_exact={ov_sum['reference_vs_candidate_exact_overlaps']}, "
+                f"ref_cand_canonical={ov_sum['reference_vs_candidate_canonical_overlaps']}, "
+                f"reg_cand_canonical={ov_sum['regression_vs_candidate_canonical_overlaps']}, "
+                f"profile={mix_prof}"
+            ),
+        )
+    )
+
+    # ------------------------------------------------------------------
     # Explicit Release-Audit Manifest (#422/#439: single source of truth for dispatch & acceptance)
     # ------------------------------------------------------------------
     all_eval_cases = _collect_eval_cases()
@@ -3405,6 +3485,7 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
             config=pol.cfg.to_dict(),
         ),
         manifest=manifest_spec,
+        pre_eval_independence=pre_eval_independence,
         seed_isolation_audit=seed_isolation_audit,
         checklist=checklist,
         risks_and_regressions=risks,
@@ -5316,6 +5397,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rel.add_argument("--hflash-steps", type=int, default=None)
     p_rel.add_argument("--hflash-units", choices=("normalized", "physical"), default="normalized")
     p_rel.add_argument("--audit-seed", type=int, default=None, help="Fresh seed for sealed aio.blind_audit --arch m4.")
+    p_rel.add_argument("--mix-profile", default="", help="Optional training mix profile for #517 dynamic 4-tier novelty classification (auto-read from recipe.json if omitted).")
+    p_rel.add_argument("--dev-handover-offsets", default="1,11,21", help="DEV linear MIMO handover offsets checked in pre-eval independence gate (#517).")
     p_rel.add_argument("--blind-scipy-steps", type=int, default=240)
     p_rel.add_argument("--blind-scipy-episodes", type=int, default=2)
     p_rel.add_argument("--blind-mimo-steps", type=int, default=900)
@@ -5531,6 +5614,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_ht.add_argument("--device", choices=("auto", "cpu", "cuda", "mps"), default="auto")
     p_ht.add_argument("--fp32", action="store_true")
     p_ht.add_argument("--threads", type=int, default=1)
+
+    # 18) independence-check (#517 pre-evaluation materialized plant/task identity & 4-tier novelty check)
+    p_ic = sub.add_parser(
+        "independence-check",
+        help="Run #517 pre-evaluation materialized plant/task identity overlap & dynamic 4-tier novelty check (zero model scoring).",
+    )
+    p_ic.add_argument("--audit-seed", type=int, default=None, help="Proposed release audit seed to verify before scoring.")
+    p_ic.add_argument("--mix-profile", default="v45_universal", help="Training mix profile for 4-tier novelty classification.")
+    p_ic.add_argument("--shapes-mode", choices=("mixed", "micro"), default="mixed")
+    p_ic.add_argument("--blind-mimo-units", type=int, default=12)
+    p_ic.add_argument("--dev-handover-offsets", default="1,11,21")
+    p_ic.add_argument("--hflash-suites", default="synth-12x5,synth-24x10,synth-48x20,shift-12x5,fault-12x5,mech-heldout,mech-industrial,unpaired-12x5")
+    p_ic.add_argument("--hflash-n", type=int, default=4)
+    p_ic.add_argument("--out", default="", help="Optional output JSON path.")
     return ap
 
 
@@ -5812,6 +5909,38 @@ def run_horizon_truncation_audit_cmd(args: argparse.Namespace) -> dict[str, Any]
     return res
 
 
+def run_independence_check_cmd(args: argparse.Namespace) -> dict[str, Any]:
+    """CLI handler for `python -m aio.m4.bench_suite independence-check` (#517)."""
+    from aio.m4.independence import (
+        build_default_release_independence_inventories,
+        run_pre_eval_independence_check,
+        training_coverage_for_profile,
+    )
+
+    offs = [int(x.strip()) for x in str(args.dev_handover_offsets).split(",") if x.strip()]
+    suites = [s.strip() for s in str(args.hflash_suites).split(",") if s.strip()]
+    cov = training_coverage_for_profile(str(args.mix_profile), shapes_mode=str(args.shapes_mode))
+    ref_scopes, reg_scopes, cand_scopes = build_default_release_independence_inventories(
+        audit_seed=(None if args.audit_seed is None else int(args.audit_seed)),
+        blind_mimo_units=int(args.blind_mimo_units),
+        dev_handover_offsets=offs,
+        hflash_regression_suites=suites,
+        hflash_regression_n=int(args.hflash_n),
+    )
+    res = run_pre_eval_independence_check(
+        ref_scopes,
+        cand_scopes,
+        training_coverage=cov,
+        regression_scopes=reg_scopes,
+    )
+    if str(args.out).strip():
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(res, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    print(json.dumps(res, indent=2, allow_nan=False), flush=True)
+    return res
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "compare-update":
@@ -5848,6 +5977,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         run_linear_mimo_handover_diag_cmd(args)
     elif args.command == "horizon-truncation-audit":
         run_horizon_truncation_audit_cmd(args)
+    elif args.command == "independence-check":
+        run_independence_check_cmd(args)
     else:
         raise ValueError(f"Unknown command: {args.command}")
     return 0
