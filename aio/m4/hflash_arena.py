@@ -674,29 +674,50 @@ def _solve_prehistory_lqr(
             b_u.scatter_add_(2, idx_m, (bw_f[:, :, w_i] * sc[:, None]).unsqueeze(-1))
 
         xs = m.xscale.to(device=dev, dtype=f32).reshape(-1)[:nx].clamp_min(1e-6)
-        a_s = a_f / xs[None, :, None] * xs[None, None, :]
-        b_s = b_u / xs[None, :, None]
-        if not (torch.isfinite(a_s).all() and torch.isfinite(b_s).all()):
+        a_s = (a_f / xs[None, :, None] * xs[None, None, :]).to(dtype=torch.float64)
+        b_s = (b_u / xs[None, :, None]).to(dtype=torch.float64)
+        ab_ok = torch.isfinite(a_s).flatten(1).all(dim=1) & torch.isfinite(b_s).flatten(1).all(dim=1)
+        if not bool(ab_ok.any()):
             continue
+        a_s = torch.where(ab_ok[:, None, None], a_s, torch.zeros_like(a_s))
+        b_s = torch.where(ab_ok[:, None, None], b_s, torch.zeros_like(b_s))
 
         # Detect open-loop unstable units so wrong-sign steady-state PI never fights LQR.
         eig_max = torch.linalg.eigvals(a_s).abs().amax(dim=-1)
-        is_unstable[g.idx] = eig_max > 0.995
+        is_unstable[g.idx] = ab_ok & (eig_max > 0.995)
 
-        q_mat = torch.eye(nx, device=dev, dtype=f32).expand(nb, nx, nx).clone()
-        r_mat = torch.eye(nmv, device=dev, dtype=f32).expand(nb, nmv, nmv).clone()
-        eye_m = 1e-6 * torch.eye(nmv, device=dev, dtype=f32)[None]
+        # FP64 Joseph-form Riccati + solve_ex so stiff/DAE plants (e.g. `ph` steep titration)
+        # remain strictly SPD and can never raise LinAlgError on an ill-conditioned batch row.
+        f64 = torch.float64
+        q_mat = torch.eye(nx, device=dev, dtype=f64).expand(nb, nx, nx).clone()
+        r_mat = torch.eye(nmv, device=dev, dtype=f64).expand(nb, nmv, nmv).clone()
+        eye_m = 1e-6 * torch.eye(nmv, device=dev, dtype=f64)[None]
         p_ric = q_mat.clone()
-        k_g = torch.zeros((nb, nmv, nx), device=dev, dtype=f32)
+        k_g = torch.zeros((nb, nmv, nx), device=dev, dtype=f64)
+        alive_ric = ab_ok.clone()
         for _ in range(40):
             bt_p = b_s.transpose(1, 2) @ p_ric
             s_mat = r_mat + bt_p @ b_s + eye_m
-            k_g = torch.linalg.solve(s_mat, bt_p @ a_s)
-            p_ric = q_mat + a_s.transpose(1, 2) @ p_ric @ (a_s - b_s @ k_g)
-            p_ric = 0.5 * (p_ric + p_ric.transpose(1, 2))
-        finite_row = torch.isfinite(k_g).flatten(1).all(dim=1)
-        k_g = torch.where(finite_row[:, None, None], k_g, torch.zeros_like(k_g))
-        k_all[g.idx, :, :nx] = k_g
+            s_mat = 0.5 * (s_mat + s_mat.transpose(1, 2))
+            rhs = bt_p @ a_s
+            s_safe = torch.where(alive_ric[:, None, None], s_mat, r_mat)
+            rhs_safe = torch.where(alive_ric[:, None, None], rhs, torch.zeros_like(rhs))
+            k_step, info = torch.linalg.solve_ex(s_safe, rhs_safe)
+            step_ok = alive_ric & (info == 0) & torch.isfinite(k_step).flatten(1).all(dim=1)
+            k_step = torch.where(step_ok[:, None, None], k_step, k_g)
+            a_cl = a_s - b_s @ k_step
+            p_next = q_mat + a_cl.transpose(1, 2) @ p_ric @ a_cl + k_step.transpose(1, 2) @ r_mat @ k_step
+            p_next = 0.5 * (p_next + p_next.transpose(1, 2))
+            p_ok = step_ok & torch.isfinite(p_next).flatten(1).all(dim=1) & (p_next.abs().amax(dim=(1, 2)) <= 1e12)
+            k_g = torch.where(p_ok[:, None, None], k_step, k_g)
+            p_ric = torch.where(p_ok[:, None, None], p_next, q_mat)
+            alive_ric = p_ok
+            if not bool(alive_ric.any()):
+                break
+        k_g_f32 = k_g.to(dtype=f32)
+        finite_row = ab_ok & torch.isfinite(k_g_f32).flatten(1).all(dim=1)
+        k_g_f32 = torch.where(finite_row[:, None, None], k_g_f32, torch.zeros_like(k_g_f32))
+        k_all[g.idx, :, :nx] = k_g_f32
         xs_all[g.idx, :nx] = xs
 
     return k_all, x0_all, xs_all, is_unstable
