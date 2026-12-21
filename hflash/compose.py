@@ -29,6 +29,13 @@ from hflash.engine.solver import Plant
 from hflash.plants import mech_builder as MB
 from hflash.plants import prior as PR
 from hflash.protocol.obs import DEFAULT_OBS_VERSION, OBS_PROFILES, get_obs_profile, require_obs_capabilities
+from hflash.wiring import (
+    ChannelWiringSpec,
+    CompiledWiring,
+    PortCapability,
+    compile_wiring_recipe,
+    inspect_plant_port_capabilities,
+)
 
 
 @dataclass(frozen=True)
@@ -104,6 +111,7 @@ class SuiteRecipe:
     task: TaskSpec = field(default_factory=TaskSpec)
     counts_in_overall: bool = False
     description: str = ""
+    wiring: Optional[Sequence[ChannelWiringSpec]] = None
 
 
 def attach_supply_cap(
@@ -324,6 +332,7 @@ RECIPE_FIELD_ROUTING: dict[str, dict[str, Any]] = {
     "task": {"disposition": "task_permission", "supported_kinds": ("prior", "mech"), "has_default": True},
     "counts_in_overall": {"disposition": "task_permission", "supported_kinds": ("prior", "mech"), "default": False},
     "description": {"disposition": "description_only", "supported_kinds": ("prior", "mech"), "default": ""},
+    "wiring": {"disposition": "shared_event", "supported_kinds": ("prior", "mech"), "default": None},
 }
 
 SCENARIO_FIELD_ROUTING: dict[str, dict[str, Any]] = {
@@ -742,6 +751,9 @@ def compile_batch(
         ),
     )
 
+    if recipe.wiring is not None:
+        batches = [compile_wiring_recipe(b, recipe.wiring) for b in batches]
+
     first_b = batches[0]
     dact_0 = first_b.c["dact"] > 0
     active_dv_ch = int(dact_0[:, : first_b.nd].sum().item()) if first_b.nd > 0 else 0
@@ -776,6 +788,7 @@ def compile_batch(
             "plants": recipe.plants if not isinstance(recipe.plants, (list, tuple)) else list(recipe.plants),
             "scenario": asdict(recipe.scenario),
             "task": asdict(recipe.task),
+            **({"wiring": [asdict(ch) for ch in recipe.wiring]} if recipe.wiring is not None else {}),
         },
         "field_dispositions": field_dispositions,
         "resolved": {
@@ -2562,9 +2575,12 @@ __all__ = [
     "BUILD_ONLY_TASK_FIELDS",
     "CATALOG_FIELD_OWNERSHIP",
     "CATEGORY_RETEST_SCOPES",
+    "ChannelWiringSpec",
     "CompiledTask",
+    "CompiledWiring",
     "EXPERIMENT_MUTABLE_TASK_FIELDS",
     "PLANT_FIELD_CATEGORIES",
+    "PortCapability",
     "RECIPE_FIELD_DECLARATIONS",
     "RECIPE_FIELD_ROUTING",
     "SCENARIO_FIELD_ROUTING",
@@ -2581,8 +2597,10 @@ __all__ = [
     "catalog_snapshot",
     "compile_batch",
     "compile_task",
+    "compile_wiring_recipe",
     "diff_catalog_snapshots",
     "format_impact_report",
+    "inspect_plant_port_capabilities",
     "load_task",
     "resolve_recipe_fields",
     "summarize_event_realization",
