@@ -2264,7 +2264,7 @@ def sample_ticket(
     if shapes_mode not in ("micro", "mixed", "siso"):
         raise ValueError(f"Unsupported shapes_mode: {shapes_mode!r}")
     _V45_ABLATE_PROFILES = ("v45_ablate_00", "v45_ablate_01", "v45_ablate_10", "v45_ablate_11")
-    _V45_ALL_PROFILES = ("v45_universal",) + _V45_ABLATE_PROFILES
+    _V45_ALL_PROFILES = ("v45_universal", "v45_control") + _V45_ABLATE_PROFILES
     if mix_profile not in ("v4_balanced", "v42_full", "v43_ff", "v44_ff_order", "synth_only", "field_only") + _V45_ALL_PROFILES:
         raise ValueError(f"Unsupported mix_profile: {mix_profile!r}")
 
@@ -2286,7 +2286,7 @@ def sample_ticket(
                 n_branches=n_br,
                 m=1 + n_br,
                 regime="cross_loop_sparse",
-                work_order="mixed",
+                work_order="soft_tradeoff" if mix_profile == "v45_control" else "mixed",
                 prior="full",
                 history="randomized_branch_archive",
                 seed=env_seed,
@@ -2458,7 +2458,7 @@ def sample_ticket(
                 n_branches=n_br,
                 m=1 + n_br,
                 regime="cross_loop_sparse",
-                work_order="mixed",
+                work_order="soft_tradeoff" if mix_profile == "v45_control" else "mixed",
                 prior="full",
                 history="randomized_branch_archive",
                 seed=env_seed,
@@ -2544,8 +2544,12 @@ def sample_ticket(
         if mix_profile in ("v43_ff", "v44_ff_order") + _V45_ALL_PROFILES and desc.get("family") == "hflash_mech":
             desc["dv_delay_max"] = 8
         if mix_profile in _V45_ALL_PROFILES:
-            use_linear = mix_profile in ("v45_universal", "v45_ablate_10", "v45_ablate_11")
-            use_cold = mix_profile in ("v45_universal", "v45_ablate_01", "v45_ablate_11")
+            if mix_profile == "v45_control":
+                # Pure control optimizer profile: strip economic pricing & commercial dispatch semantics.
+                if desc.get("regime") == "econ_dispatch" or desc.get("econ_pricing"):
+                    desc = dict(desc, regime="zone", econ_pricing=False, category="mimo")
+            use_linear = mix_profile in ("v45_universal", "v45_control", "v45_ablate_10", "v45_ablate_11")
+            use_cold = mix_profile in ("v45_universal", "v45_control", "v45_ablate_01", "v45_ablate_11")
             holdout_fams = ABLATE_HOLDOUT_LINEAR_FAMILIES if mix_profile in _V45_ABLATE_PROFILES else ()
             rng_c = random.Random(int(seed) * 73856093 + int(step) * 19349663 + 0x45C01D)
             cold_u = rng_c.random()
@@ -2553,7 +2557,7 @@ def sample_ticket(
             # when `use_linear=True`, leaving `hflash_mech` & compositional slices 100% undiluted!
             if desc.get("family") == "physical_field" and desc.get("category") == "mimo":
                 if use_linear:
-                    if mix_profile == "v45_universal":
+                    if mix_profile in ("v45_universal", "v45_control"):
                         # Production universal mix: broad 11-shape `(4x2..48x20)` + randomized prior
                         # + 1/3 true t=0 `cold_start`, 1/3 mid-run `mask_history`, 1/3 full `mixed`.
                         rng_lin = random.Random(int(seed) * 1_140_071_481 + int(step) * 53 + 0x45A10)
@@ -2605,7 +2609,7 @@ def sample_ticket(
             elif desc.get("family") == "hflash_mech" and use_cold:
                 # #512: NEVER overwrite `desc["history"]` when masking history so `00/01` and `10/11`
                 # always execute the exact same incumbent (`mixed`/`random`/`pi`/`quiet`) up to takeover!
-                if mix_profile == "v45_universal":
+                if mix_profile in ("v45_universal", "v45_control"):
                     if cold_u < 0.15:
                         desc["history"] = "cold_start"
                     elif cold_u < 0.30:

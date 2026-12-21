@@ -205,14 +205,12 @@ def observe(
     if cap is not None:
         cap_on = cap.active_at(k)
         nar = cap_on & cap.narrow_lim[:, None]
-        if bool(nar.any()):
-            u_lo_pub, u_hi_pub, lim_conflict = command_bounds(u_lo_pub, u_hi_pub, cap, nar, nar)
-            if bool(lim_conflict.any()):
-                lim_conflict_eff = (lim_conflict & nar).to(state.u.dtype) * c["mvm"]
+        u_lo_pub, u_hi_pub, lim_conflict = command_bounds(u_lo_pub, u_hi_pub, cap, nar, nar)
+        lim_conflict_eff = (lim_conflict & nar).to(state.u.dtype) * c["mvm"]
     if profile.supports("mv_lim_conflict"):
         mv_lim_conflict_pub = lim_conflict_eff
     if profile.supports("mv_feedback"):
-        if cap is not None and bool(cap.expose_obs.any()):
+        if cap is not None:
             exp_m = cap.expose_obs[:, None]
             mv_ach_pub = torch.where(exp_m, state.xv, state.u)
             pxv = state.prev_xv if state.prev_xv is not None else state.xv

@@ -1643,5 +1643,71 @@ def test_bf16_autocast_archive_order_and_cross_loop_modes() -> None:
             assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in net.parameters() if p.requires_grad)
 
 
+def test_minimal_self_derived_handoff_requested_fraction_and_arrival() -> None:
+    """Minimal site interface: omit `arrival` (defaults to `sample`) and omit `requested_fraction`
+    (auto-derived from consecutive `accepted` increments in shadow/replay, or from remembered closed-loop
+    action when `closed_loop=True`), while explicit `requested_fraction` always takes precedence."""
+    torch.manual_seed(17)
+    net = DirectPolicy(M4Config(size="tiny", window=16)).eval()
+    site = dict(
+        revision="minimal-site",
+        dt=1.0,
+        edges=[[[1, 1, 1]]],
+        fields=[
+            Channel("Y", "pct", "cv", 0.0, 100.0, 5.0, 50.0, 50.0, 1.0),
+            Channel("U", "pct", "direct", 0.0, 100.0, 5.0, 50.0, 50.0, 5.0),
+        ],
+    )
+    # Build dict events omitting `arrival` and `requested_fraction`, ramping U from 50 -> 52.5 (+0.5 step) at t=16
+    raw_events = []
+    for t in range(17):
+        u_val = 50.0 if t < 16 else 52.5
+        raw_events.extend(
+            [
+                {"tag": "Y", "kind": "pv", "sample": float(t), "v": 45.0, "good": True},
+                {"tag": "Y", "kind": "ref", "sample": float(t), "v": 55.0, "good": True},
+                {"tag": "U", "kind": "accepted", "sample": float(t), "v": u_val, "good": True},
+                {"tag": "U", "kind": "authority", "sample": float(t), "v": 1.0, "good": True},
+                {"tag": "U", "kind": "ack", "sample": float(t), "v": 1.0, "good": True},
+            ]
+        )
+    tape, gates = asof(site, raw_events, 0.0, 17)
+    assert all(not g for g in gates)
+    # Column 3 on MV row (index 1) must auto-derive (52.5 - 50.0) / 5.0 == +0.5 at t=16 and 0.0 at t=15!
+    assert abs(float(tape[15, 1, 3]) - 0.0) < 1e-6
+    assert abs(float(tape[16, 1, 3]) - 0.5) < 1e-6
+
+    # Shadow mode act() matches asof() auto-derivation and stays idempotent on same-tick call
+    aio_shadow = AIO(net)
+    aio_shadow.initialize(site, raw_events, n_ticks=17)
+    d16 = aio_shadow.act(None, now_s=16.0)
+    assert d16["status"] == "SHADOW"
+    assert aio_shadow.act(None, now_s=16.0) == d16
+    ev17 = [
+        {"tag": "Y", "kind": "pv", "sample": 17.0, "v": 46.0, "good": True},
+        {"tag": "U", "kind": "accepted", "sample": 17.0, "v": 50.0, "good": True},
+    ]
+    d17 = aio_shadow.act(ev17, now_s=17.0)
+    assert d17["status"] == "SHADOW"
+    assert abs(float(aio_shadow._hist[0, -1, 1, 3]) - (-0.5)) < 1e-6
+
+    # Closed-loop mode remembers its own last emitted fraction when DCS freezes accepted at t=17
+    aio_cl = AIO(net, closed_loop=True)
+    aio_cl.initialize(site, raw_events, n_ticks=17)
+    d_cl16 = aio_cl.act(None, now_s=16.0)
+    assert d_cl16["status"] == "SHADOW"
+    emitted_frac = float(d_cl16["fraction"][0])
+    d_cl17 = aio_cl.act(
+        [
+            {"tag": "Y", "kind": "pv", "sample": 17.0, "v": 46.0, "good": True},
+            {"tag": "U", "kind": "accepted", "sample": 17.0, "v": 52.5, "good": True},
+        ],
+        now_s=17.0,
+    )
+    assert d_cl17["status"] == "SHADOW"
+    assert abs(float(aio_cl._hist[0, -1, 1, 3]) - emitted_frac) < 1e-5
+
+
+
 
 

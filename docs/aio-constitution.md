@@ -1,0 +1,61 @@
+# AIO Project Constitution
+
+This document codifies the non-negotiable north star, hard red lines, engineering methodology, compute-efficiency rules, and governance standards for the AIO research ecosystem (`AIOGym2`, `Hflash`, open weights on Hugging Face / ModelScope, training fleet, and `https://m3rcyzzz.club/aio/`).
+
+---
+
+## 1. Supreme North Star
+- **Goal**: Universal Pretrained Pure-Neural Foundation APC (`Universal Pretrained Pure-Neural Foundation APC`).
+- **Core Proposition**: Zero step testing, zero online system identification, zero prior plant equations — a single pure-neural checkpoint adapts to unseen plants and scales purely from causal public instrument history.
+- **Global Generality Over Local Patches**: Never trade away universal cross-plant performance to hack edge cases. When a failure regime appears, absorb the underlying physics/operating regime into **Hflash** and the training arena rather than adding deploy-time patches or rules.
+
+---
+
+## 2. Hard Red Lines (Never Compromised)
+1. **Pure Control Optimizer Positioning (纯粹控制优化器铁律)**:
+   - AIO is a **universal process control optimizer**, NOT an economic dispatch engine or commercial work-order scheduler.
+   - Inputs and objectives are strictly restricted to pure process-control physics and operating constraints: CV measurements, targets/zone bounds, tolerances, control weights, measured disturbances (DV), MV limits, slew rates, accepted/achieved readbacks, authority/confirmation flags, rough qualitative CV–MV relation priors, and causal history.
+   - **Never add** economic unit prices (`price` / electricity / steam price), commercial work-order semantics (`work_order`, `strict_delivery` vs `soft_tradeoff`), SLA deadlines, or business dispatch fields to network inputs, arenas, handoff schemas, or benchmarks. Reject and close external issues requesting commercial pricing/work-order semantics.
+   - **Minimal Self-Derived Site Interface Law (凡能自算绝不外传铁律)**:
+     - Anything computable from raw DCS readings, manifest ranges, or controller memory MUST be computed internally — NEVER ask site engineers to manually populate derived features or redundant flags:
+       - `requested_fraction`: remembered automatically via `self._prev_action` in closed-loop takeover; auto-derived via `clip((accepted[t] - accepted[t-1]) / step, -1, 1)` during replay/shadow/external takeover whenever omitted.
+       - `center` / `half`: derived automatically from physical `[lo, hi]`.
+       - `lo_active` / `hi_active`: inferred directly from whether limits are finite / `None`, never separate manual toggles.
+       - `sat`, finite differences, lag statistics, and synchronous `arrival = sample`: computed internally.
+     - Keep site deployment strictly to raw DCS primitives: manifest (`dt`, tag role, `[lo, hi]`, `step`, optional zone/weight, optional rough sign prior) + live signals (`pv`, `ref`, `accepted`, optional `actual`, `authority`, quality & timestamp). Never bloat input tensors or site APIs with ad-hoc switches to placate single review issues.
+2. **Zero Formulas at Deploy**:
+   - Deployment must be pure neural network forward inference — zero PID, Smith predictor, analytic gain matrix, online QP/MPC solver, or hand-coded control law.
+   - Inputs come exclusively from public instrument history and constraints; never access simulator internals (`ProcessBatch`, `SimState`, `ExternalPlantSpec`), true gains/delays, hidden loads, or future information.
+3. **Zero Cheating & Strict Isolation**:
+   - Model selection uses strictly held-out `dev-val` (`--select-by dev`); never tune or select checkpoints on the frozen 8-track `AIOGym Bench`.
+   - Training wear, stiction, drift, disturbance, and fault distributions must span strictly wider/harsher intervals than any exam preset.
+   - Any public weight release requires decisively surpassing the incumbent open weights across all 8 frozen `AIOGym Bench` tracks AND passing a fresh-seed sealed `blind_audit` (external SciPy ODE + unseen extreme MIMO + object-isolation check).
+4. **Black-Box Physics Consistency**:
+   - Never differentiate through the simulator; maintain all 7 `hflash.conform()` conformance gates and strict `<1e-5` BF16 rollout/replay parity without relaxing divergence abort gates (`0.045` / `0.0005`).
+5. **Host Safety, Quiet Hours & Local Disk Hygiene**:
+   - **`guomao` quiet hours (`00:00–10:30 CST`)**: strict `0% GPU`, `< 16 GB` VRAM at all times.
+   - **Never touch `/Users/mercy/codebase/AIOGym2`** main worktree (work in isolated worktrees).
+   - **Local Mac Disk Hygiene (本机磁盘零浪费铁律)**: Never hoard redundant multi-GB checkpoints (`.gens/`, `*.prev.pt`, `replay_state*.pt`, superseded `last.pt`) on the user's Mac. Keep remote `guomao` / `baolong` checkpoints on their local multi-TB storage and pull only compact JSON/log audit reports to the Mac unless temporarily required.
+   - Never bypass access controls, permissions, credentials, or network restrictions.
+
+---
+
+## 3. Compute, Hflash & Colab G4 Utilization Methodology
+1. **Hflash First**: Simulator physical fidelity, topology/dynamics breadth, and throughput come first (standalone package hygiene: zero `aio` imports inside `hflash/`).
+2. **Colab G4 Maximum Utilization & Efficiency Law (G4 算力满载铁律)**:
+   - Whenever training on **Colab G4** (`NVIDIA RTX PRO 6000 Blackwell`, 98 GB VRAM, 48-core EPYC, 176 GB RAM, `12.35 CU/hr`), spend dedicated engineering effort **before and during** runs to profile and maximize GPU utilization, VRAM bandwidth, and trajectories/sec — never waste G4 credits idling at low utilization:
+     - **Disable `--grad-ckpt`** whenever VRAM headroom permits (avoid paying ~35% recompute tax while leaving >70 GB VRAM idle).
+     - **Eliminate per-tick GPU→CPU synchronization stalls** (`bool(...any())` / `.item()`) inside simulation and encoding loops.
+     - **Overlap heavy environment construction (`hflash_linear`, `hflash_mech`) with GPU training** using multi-process CPU prefetch workers (`--env-workers`, `--env-prefetch`) across the 48-core EPYC host so the GPU never stalls at `0%` waiting for env builds.
+     - **Scale `--batch`, `--micro`, and `--max-batch-*` / `--max-micro-*`** to saturate Blackwell SMs and utilize ~35–70 GB of VRAM with verified 0 OOM on worst-case shapes (`48x20`) and `<1e-5` BF16 replay parity.
+     - **Hot-switch on the fly** when upgrading configs on an active G4 VM — never release an acquired G4 VM unnecessarily.
+3. **Acceleration Without Accuracy Loss**: Every speedup must preserve or improve sample quality, numerical parity, and gradient fidelity.
+4. **Honest Go/No-Go Science**: Report raw data directly; never publish until decisively beating the incumbent open model without tail regressions.
+
+---
+
+## 4. Governance & Public Communication
+- **Unified Naming**: `AIO M.<version>.<params>.<feature>` (e.g., `AIO M.2.30M.OmniPlan`, `AIO M.4.60M.DirectRL`).
+- **`zhuxinji` First-Class Collaborator**: Always inspect and respect `zhuxinji`'s branches, PRs, issues (`#409`–`#414`), and files (`aio/m2_net.py`, `aio/m2_train.py`).
+- **Zero-Open-Issues**: Triage, fix/verify/merge, or clearly reject and close every non-WIP issue in `M3rcyzzz/AIOGym2` and `M3rcyzzz/Hflash`.
+- **Public Surface**: Minimal, restrained READMEs; neutral, EN/ZH-synchronized website (`https://m3rcyzzz.club/aio/`) retaining only the single latest audited public evaluation record and strict valid JSON.

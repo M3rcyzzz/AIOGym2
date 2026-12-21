@@ -602,7 +602,7 @@ class AIOM4PublicController:
         if self._prev_action is None or self._prev_action.shape != (b, m):
             prev_req = z_mv
         else:
-            prev_req = torch.where(cold_m, z_mv, self._prev_action.to(f64)) * mv_mask
+            prev_req = torch.where(cold_m, z_mv, self._prev_action.to(device=dev, dtype=f64)) * mv_mask
 
         if mv_ach_raw is not None:
             ach_known_raw = obs.get("mv_ach_known")
