@@ -26,17 +26,27 @@ Implements the reproducible `#558 (2026-12-21T19:17:01Z)` acceptance protocol in
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, fields as dataclass_fields
+from dataclasses import asdict, dataclass
 import math
 from typing import Any, Literal, Mapping, Optional, Sequence, Union
 
 import torch
 
+from hflash.core.limits import command_bounds
 from hflash.core.step import observe, reset, step
 from hflash.core.types import ProcessBatch, SimState
 from hflash.engine.solver import Plant
 from hflash.plants.compositional_mech import build_compositional_plant
 from hflash.plants.mech_builder import build_mech
+from hflash.protocol.obs import unpermute_action
+from hflash.wiring import (
+    ROLE_OUTER_PI_SP,
+    ChannelWiringSpec,
+    compile_wiring_recipe,
+    concat_wired_batches,
+    init_wiring_state,
+    inspect_plant_port_capabilities,
+)
 
 # ---------------------------------------------------------------------------
 # Canonical Issue #558 6-zone ring header specification
@@ -469,16 +479,263 @@ def evaluate_acceptance_stability(
 
 
 # ---------------------------------------------------------------------------
-# Internal vectorized mixed direct/PI simulation primitives (pure hflash+torch)
+# Internal vectorized CompiledWiring mixed direct/PI simulation primitives
 # ---------------------------------------------------------------------------
 def _select_sim_state(st: SimState, idx: torch.Tensor) -> SimState:
-    """Gather / replicate a `SimState` along batch axis 0."""
-    return SimState(
-        **{
-            f.name: (getattr(st, f.name)[idx].clone() if getattr(st, f.name) is not None else None)
-            for f in dataclass_fields(SimState)
-        }
+    """Gather / replicate a `SimState` (including `wiring_state`) along batch axis 0."""
+    return st.select_units(idx)
+
+
+def _compute_obs_affine_maps(
+    src: ProcessBatch,
+    units: Literal["normalized", "physical"],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute internal-coordinate affine maps `(cv_off, cv_sc, mv_off, mv_sc)` relating
+    `obs["cv_value"] = cv_off + state.yt * cv_sc` and `obs["mv_pos"] = mv_off + state.u * mv_sc`."""
+    b_n, ncv, nmv = int(src.n), int(src.ncv), int(src.nmv)
+    if units == "physical":
+        pm = src.meta.get("phys_map")
+        if isinstance(pm, Mapping) and all(
+            k in pm and isinstance(pm[k], torch.Tensor)
+            for k in ("cv_offset", "cv_scale", "mv_offset", "mv_scale")
+        ):
+            return (
+                pm["cv_offset"].detach().cpu().to(torch.float64),
+                pm["cv_scale"].detach().cpu().to(torch.float64),
+                pm["mv_offset"].detach().cpu().to(torch.float64),
+                pm["mv_scale"].detach().cpu().to(torch.float64),
+            )
+        return (
+            torch.zeros((b_n, ncv), dtype=torch.float64),
+            torch.ones((b_n, ncv), dtype=torch.float64),
+            torch.zeros((b_n, nmv), dtype=torch.float64),
+            torch.ones((b_n, nmv), dtype=torch.float64),
+        )
+
+    s0 = reset(src, calm=True)
+    t0 = src.task(src.seg_at(0), 0)
+    safe_scale = t0["scale"].detach().cpu().to(torch.float64).clamp_min(1e-12)
+    tgt0 = s0.target.detach().cpu().to(torch.float64)
+    cv_sc = 1.0 / safe_scale
+    cv_off = -tgt0 * cv_sc
+
+    u_lo = t0["ulo"]
+    u_hi = t0["uhi"]
+    if src.cap is not None:
+        cap_on = src.cap.active_at(0)
+        nar = cap_on & src.cap.narrow_lim[:, None]
+        u_lo, u_hi, _ = command_bounds(u_lo, u_hi, src.cap, nar, nar)
+    ulo_d = u_lo.detach().cpu().to(torch.float64)
+    uhi_d = u_hi.detach().cpu().to(torch.float64)
+    slew_d = src.c["slew"].detach().cpu().to(torch.float64)
+    width = (uhi_d - ulo_d).clamp_min(0.0)
+    floor = (slew_d / 64.0).clamp_min(1e-9)
+    span = torch.where(width >= floor, width, floor)
+    radius = width / span
+    mv_sc = 2.0 / span
+    mv_off = -2.0 * ulo_d / span - radius
+    return cv_off, cv_sc, mv_off, mv_sc
+
+
+def _compile_acceptance_wirings(
+    src: ProcessBatch,
+    *,
+    m_base: torch.Tensor,
+    yi_base: torch.Tensor,
+    wiring_masks: torch.Tensor,
+    ti_mults: torch.Tensor,
+    kp: torch.Tensor,
+    ti_base: torch.Tensor,
+    units: Literal["normalized", "physical"],
+) -> tuple[ProcessBatch, ProcessBatch]:
+    """Compile real `CompiledWiring` templates via `compile_wiring_recipe()` using per-unit physical
+    port names (`mv_name`/`inner_pv_name`) for:
+      1. `b_k0_direct` (`n = B`): all controlled channels in `direct_actuator` mode for the
+         first-tick-parity move at `k = 0`,
+      2. `b_reg_er` (`n = B * N_a * N_b`, ordered `(ep, a_i, b_i)`): every `(wiring, Ti)`
+         combination compiled with exact inner-PI `kp_norm = kp_obs * (cv_sc / mv_sc)`,
+         `ti = ti_base * ti_mult`, `write_offset`, and `write_scale`.
+    """
+    b_n = int(src.n)
+    n_a = int(wiring_masks.shape[0])
+    n_b = int(ti_mults.shape[0])
+    n_m = int(wiring_masks.shape[1])
+    n_reg = n_a * n_b
+
+    cv_off, cv_sc, mv_off, mv_sc = _compute_obs_affine_maps(src, units)
+    m_cpu = m_base.detach().cpu().tolist()
+    yi_cpu = yi_base.detach().cpu().tolist()
+    w_cpu = wiring_masks.detach().cpu().bool().tolist()
+    kp_cpu = kp.detach().cpu().to(torch.float64).tolist()
+    ti_cpu = ti_base.detach().cpu().to(torch.float64).tolist()
+    tim_cpu = ti_mults.detach().cpu().to(torch.float64).tolist()
+
+    specs_u = [src.public_spec(episode=u_i, units=units) for u_i in range(b_n)]
+    caps_u = [inspect_plant_port_capabilities(src, episode=u_i) for u_i in range(b_n)]
+
+    # Pre-resolve per-episode physical port names, internal indices, and scaling factors once
+    ep_port_meta: list[list[dict[str, Any]]] = []
+    for u_i in range(b_n):
+        sp_u = specs_u[u_i]
+        uniq_mv_names = len(set(sp_u.mv_names)) == len(sp_u.mv_names)
+        uniq_row_names = len(set(sp_u.row_names)) == len(sp_u.row_names)
+        ports_u: list[dict[str, Any]] = []
+        for pos in range(n_m):
+            pub_m = int(m_cpu[u_i][pos])
+            pub_r = int(yi_cpu[u_i][pos])
+            j_int = int(sp_u.mv_perm[pub_m]) if sp_u.mv_perm is not None else pub_m
+            r_int = int(sp_u.row_perm[pub_r]) if sp_u.row_perm is not None else pub_r
+            mv_nm = str(sp_u.mv_names[pub_m])
+            pv_nm = str(sp_u.row_names[pub_r])
+            cap = caps_u[u_i][j_int]
+            ports_u.append(
+                {
+                    "j_int": j_int,
+                    "r_int": r_int,
+                    "mv_name": mv_nm if uniq_mv_names else None,
+                    "pv_name": pv_nm if uniq_row_names else None,
+                    "mv_tag_base": mv_nm,
+                    "dev_id": str(cap.physical_device_id),
+                    "unit": str(cap.unit),
+                    "mv_off": float(mv_off[u_i, j_int].item()),
+                    "mv_sc": max(float(mv_sc[u_i, j_int].item()), 1e-12),
+                    "cv_off": float(cv_off[u_i, r_int].item()),
+                    "cv_sc": max(float(cv_sc[u_i, r_int].item()), 1e-12),
+                }
+            )
+        ep_port_meta.append(ports_u)
+
+    # 1. Direct-actuator compiled batch for k=0 first-tick parity
+    direct_per_unit: list[list[ChannelWiringSpec]] = []
+    for u_i in range(b_n):
+        ch_u: list[ChannelWiringSpec] = []
+        for pm in ep_port_meta[u_i]:
+            ch_u.append(
+                ChannelWiringSpec(
+                    mv_idx=pm["j_int"],
+                    mv_name=pm["mv_name"],
+                    physical_device_id=pm["dev_id"],
+                    write_tag=f"{pm['mv_tag_base']}_cmd",
+                    write_unit=pm["unit"],
+                    role="direct_actuator",
+                    readback_source="actuator_pos",
+                    fallback_on_remote_loss="field_local_manual",
+                    write_offset=pm["mv_off"],
+                    write_scale=pm["mv_sc"],
+                )
+            )
+        direct_per_unit.append(ch_u)
+    b_k0_direct = compile_wiring_recipe(src, direct_per_unit)
+
+    # 2. All (N_a x N_b) mixed direct / outer_pi_sp regimes compiled through compile_wiring_recipe()
+    wired_regimes: list[ProcessBatch] = []
+    for a_i in range(n_a):
+        for b_i in range(n_b):
+            reg_per_unit: list[list[ChannelWiringSpec]] = []
+            for u_i in range(b_n):
+                ch_u = []
+                for pos, pm in enumerate(ep_port_meta[u_i]):
+                    is_pi = bool(w_cpu[a_i][pos])
+                    if is_pi:
+                        kp_norm = float(kp_cpu[pos]) * (pm["cv_sc"] / pm["mv_sc"])
+                        ti_sec = float(ti_cpu[pos]) * float(tim_cpu[b_i])
+                        ch_u.append(
+                            ChannelWiringSpec(
+                                mv_idx=pm["j_int"],
+                                mv_name=pm["mv_name"],
+                                physical_device_id=pm["dev_id"],
+                                write_tag=f"{pm['mv_tag_base']}_sp",
+                                write_unit=pm["unit"],
+                                role="outer_pi_sp",
+                                inner_pv_idx=pm["r_int"],
+                                inner_pv_name=pm["pv_name"],
+                                kp=kp_norm,
+                                ti=ti_sec,
+                                anti_windup=True,
+                                readback_source="sp_readback",
+                                fallback_on_remote_loss="inner_auto",
+                                write_offset=pm["cv_off"],
+                                write_scale=pm["cv_sc"],
+                            )
+                        )
+                    else:
+                        ch_u.append(
+                            ChannelWiringSpec(
+                                mv_idx=pm["j_int"],
+                                mv_name=pm["mv_name"],
+                                physical_device_id=pm["dev_id"],
+                                write_tag=f"{pm['mv_tag_base']}_cmd",
+                                write_unit=pm["unit"],
+                                role="direct_actuator",
+                                readback_source="actuator_pos",
+                                fallback_on_remote_loss="field_local_manual",
+                                write_offset=pm["mv_off"],
+                                write_scale=pm["mv_sc"],
+                            )
+                        )
+                reg_per_unit.append(ch_u)
+            wired_regimes.append(compile_wiring_recipe(src, reg_per_unit))
+
+    b_all_reg = concat_wired_batches(wired_regimes)
+    perm_er = torch.tensor(
+        [r * b_n + e for e in range(b_n) for r in range(n_reg)],
+        dtype=torch.long,
+        device=b_all_reg.device,
     )
+    b_reg_er = b_all_reg.select_units(perm_er)
+    return b_k0_direct, b_reg_er
+
+
+@torch.no_grad()
+def _transition_k0_to_wired_regime(
+    b_sub: ProcessBatch,
+    s_after_k0: SimState,
+    *,
+    u0_norm: torch.Tensor,
+    yt0_norm: torch.Tensor,
+    cmd_k1_pub: torch.Tensor,
+) -> SimState:
+    """Hand off post-`k=0` state from the direct-actuator parity step into `b_sub`'s compiled
+    mixed `outer_pi_sp` / `direct_actuator` `WiringSimState`, carrying the anti-windup-guarded
+    `k=0` integral increment bumplessly into `step_wired()` for `k = 1..horizon-1`."""
+    w_raw = b_sub.wiring_spec
+    assert w_raw is not None
+    dev = s_after_k0.u.device
+    dt = s_after_k0.u.dtype
+    w = w_raw.to(dev, dt)
+
+    ws_next = init_wiring_state(b_sub, s_after_k0)
+    cmd_int = (
+        unpermute_action(cmd_k1_pub, b_sub.mv_perm)
+        if b_sub.mv_perm is not None
+        else cmd_k1_pub
+    ).to(device=dev, dtype=dt)
+
+    mvm_b = b_sub.c["mvm"].to(device=dev) > 0
+    is_outer = (w.role_id == ROLE_OUTER_PI_SP) & mvm_b
+    sp_norm_full = (cmd_int - w.write_offset) / w.write_scale.clamp_min(1e-12)
+    pv_idx_safe = w.inner_pv_idx.clamp(0, max(int(b_sub.ncv) - 1, 0))
+    pv0_n = torch.gather(yt0_norm.to(device=dev, dtype=dt), 1, pv_idx_safe)
+    err0_n = sp_norm_full - pv0_n
+    u0_d = u0_norm.to(device=dev, dtype=dt)
+    u1_d = s_after_k0.u.to(device=dev, dtype=dt)
+    raw0_n = u0_d + w.kp * err0_n
+    aw_ok = ((raw0_n - u1_d) * err0_n) <= 1e-5
+    dt_s = b_sub.c["dt"].to(device=dev, dtype=dt)[:, None]
+    di0_n = torch.where(
+        aw_ok,
+        (w.kp / w.ti.clamp_min(1e-9)) * err0_n * dt_s,
+        torch.zeros_like(u0_d),
+    )
+    t0 = b_sub.task(b_sub.seg_at(0), 0)
+    u_lo0 = t0["ulo"].to(device=dev, dtype=dt).clamp(0.0, 1.0)
+    u_hi0 = t0["uhi"].to(device=dev, dtype=dt).clamp(0.0, 1.0)
+    int_k1 = torch.where(w.anti_windup, (u0_d + di0_n).clamp(u_lo0, u_hi0), u0_d + di0_n)
+    ws_next.integrator = torch.where(is_outer, int_k1, ws_next.integrator)
+    if s_after_k0.wiring_state is not None:
+        ws_next.clock_tick = s_after_k0.wiring_state.clock_tick.clone()
+        ws_next.clock_s = s_after_k0.wiring_state.clock_s.clone()
+    return s_after_k0.replace(wiring_state=ws_next)
 
 
 def _normalize_correction_schedule(
@@ -669,6 +926,8 @@ def _rollout_stage1_batch(
     src: ProcessBatch,
     grid: torch.Tensor,
     *,
+    b_k0_direct: ProcessBatch,
+    b_reg_er: ProcessBatch,
     m_base: torch.Tensor,
     yi_base: torch.Tensor,
     yt_base: torch.Tensor,
@@ -691,7 +950,8 @@ def _rollout_stage1_batch(
     verify_obs_health: bool,
     strict_invariants: bool,
 ) -> dict[str, Any]:
-    """Run exact Stage-1 (`correction_steps=1`) vectorized simulation over `grid` for one `ProcessBatch`."""
+    """Run exact Stage-1 (`correction_steps=1`) vectorized simulation over `grid` strictly through
+    compiled `CompiledWiring` + `step()` (`batch.wiring_spec is not None` on 100% of calls)."""
     dev = src.device
     dt = src.dtype
     b_n = int(src.n)
@@ -701,14 +961,28 @@ def _rollout_stage1_batch(
     n_ord = int(target_offsets.shape[0])
 
     kp_t = kp.to(device=dev, dtype=dt)
-    ti_t = ti_base.to(device=dev, dtype=dt)
     w_masks = wiring_masks.to(device=dev, dtype=torch.bool)
-    ti_m = ti_mults.to(device=dev, dtype=dt)
     ord_t = target_offsets.to(device=dev, dtype=dt)
     grid_t = grid.to(device=dev, dtype=dt)
 
-    # Cache `src.select_units(ids)` by chunk length so full chunks share one compiled sub-batch
-    batch_cache: dict[int, tuple[ProcessBatch, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+    # Cache `select_units` slices by chunk length so full chunks share compiled wired sub-batches
+    batch_cache: dict[
+        int,
+        tuple[
+            ProcessBatch,
+            ProcessBatch,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+        ],
+    ] = {}
 
     costs: list[torch.Tensor] = []
     oks: list[torch.Tensor] = []
@@ -721,7 +995,9 @@ def _rollout_stage1_batch(
         d = int(g.shape[0])
         if d not in batch_cache:
             ids = torch.arange(b_n, device=dev, dtype=torch.long).repeat_interleave(n_reg * d)
-            b_sub = src.select_units(ids)
+            idx_er = torch.arange(b_n * n_reg, device=dev, dtype=torch.long).repeat_interleave(d)
+            b_k0 = b_k0_direct.select_units(ids)
+            b_sub = b_reg_er.select_units(idx_er)
             m = m_base[ids]
             yi = yi_base[ids]
             yt = yt_base[ids]
@@ -731,12 +1007,14 @@ def _rollout_stage1_batch(
             lo_in = lo_inner_base[ids]
             hi_in = hi_inner_base[ids]
             on = w_masks.repeat_interleave(n_b * d, dim=0).repeat(b_n, 1)
-            Ti = ti_t[None, :] * ti_m.repeat_interleave(d).repeat(b_n * n_a)[:, None]
-            batch_cache[d] = (b_sub, m, yi, yt, yl, lo_l, hi_l, lo_in, hi_in, on, Ti)
-        b_sub, m, yi, yt, yl, lo_l, hi_l, lo_in, hi_in, on, Ti = batch_cache[d]
+            cmd_mask = torch.zeros(b_sub.n, b_sub.nmv, dtype=torch.bool, device=dev).scatter(1, m, True)
+            batch_cache[d] = (b_k0, b_sub, m, yi, yt, yl, lo_l, hi_l, lo_in, hi_in, on, cmd_mask)
+        b_k0, b_sub, m, yi, yt, yl, lo_l, hi_l, lo_in, hi_in, on, cmd_mask = batch_cache[d]
 
-        s = reset(b_sub, calm=True)
-        o = observe(b_sub, s, 0, units=units, obs_version=obs_version, unpaired=False)
+        s = reset(b_k0, calm=True)
+        u0_norm = s.u.clone()
+        yt0_norm = s.yt.clone()
+        o = observe(b_k0, s, 0, units=units, obs_version=obs_version, unpaired=False)
         x_in = o["cv_value"].gather(1, yi)
         x_tr = o["cv_value"].gather(1, yt)
         acc = o["mv_pos"].gather(1, m)
@@ -763,22 +1041,51 @@ def _rollout_stage1_batch(
         hold = acc + du
         sp = x_in + du / kp_t[None, :]
 
+        hold_full = torch.zeros(b_sub.n, b_sub.nmv, dtype=dt, device=dev).scatter(1, m, hold)
+        cmd_k1_full = torch.zeros(b_sub.n, b_sub.nmv, dtype=dt, device=dev).scatter(
+            1, m, torch.where(on, sp, hold)
+        )
+
         ok = torch.ones(b_sub.n, dtype=torch.bool, device=dev)
         cost = torch.zeros(b_sub.n, n_ord, dtype=torch.float64, device=dev)
         max_v = torch.zeros(b_sub.n, dtype=torch.float64, device=dev)
         trav = torch.zeros(b_sub.n, dtype=torch.float64, device=dev)
-        act_buf = torch.zeros(b_sub.n, b_sub.nmv, dtype=dt, device=dev)
 
         for k in range(int(horizon)):
             u_prev = o["mv_pos"].gather(1, m)
-            err = sp - o["cv_value"].gather(1, yi)
-            raw = acc + kp_t[None, :] * err
-            dest = hold if k == 0 else torch.where(on, raw, hold)
-            a = ((dest - u_prev) / sl.clamp_min(1e-12)).clamp(-1.0, 1.0)
-            act_full = act_buf.zero_().scatter(1, m, a)
-            s, res = step(b_sub, s, act_full, k, calm=True, guard_mode=guard_mode)
-            o = observe(b_sub, s, k + 1, units=units, obs_version=obs_version, unpaired=False)
-            x_in_next = o["cv_value"].gather(1, yi)
+            if k == 0:
+                s, res = step(
+                    b_k0,
+                    s,
+                    hold_full,
+                    0,
+                    calm=True,
+                    guard_mode=guard_mode,
+                    command_mode="absolute",
+                    command_mask=cmd_mask,
+                )
+                o = observe(b_k0, s, 1, units=units, obs_version=obs_version, unpaired=False)
+                if int(horizon) > 1:
+                    s = _transition_k0_to_wired_regime(
+                        b_sub,
+                        s,
+                        u0_norm=u0_norm,
+                        yt0_norm=yt0_norm,
+                        cmd_k1_pub=cmd_k1_full,
+                    )
+            else:
+                s, res = step(
+                    b_sub,
+                    s,
+                    cmd_k1_full if k == 1 else None,
+                    k,
+                    calm=True,
+                    guard_mode=guard_mode,
+                    command_mode="absolute",
+                    command_mask=cmd_mask if k == 1 else None,
+                )
+                o = observe(b_sub, s, k + 1, units=units, obs_version=obs_version, unpaired=False)
+
             x_tr_next = o["cv_value"].gather(1, yt)
             x_lim_next = o["cv_value"].gather(1, yl)
             u_next = o["mv_pos"].gather(1, m)
@@ -799,11 +1106,6 @@ def _rollout_stage1_batch(
                     raise AssertionError(f"Observation health invariant violated at tick k={k + 1}")
 
             trav = trav + ((u_next - u_prev).abs() / sl.clamp_min(1e-12)).mean(dim=-1).to(torch.float64)
-            acc = torch.where(
-                on & ((raw - u_next) * err <= 1e-5),
-                acc + kp_t[None, :] * o["dt"][:, None] * err / Ti,
-                acc,
-            )
             viol_k = (
                 (lo_l - x_lim_next).clamp_min(0.0) + (x_lim_next - hi_l).clamp_min(0.0)
             ) / tol_l.clamp_min(1e-12)
@@ -839,6 +1141,8 @@ def _rollout_multistage_batch(
     grid: torch.Tensor,
     stage1_res: dict[str, Any],
     *,
+    b_k0_direct: ProcessBatch,
+    b_reg_er: ProcessBatch,
     correction_ticks: tuple[int, ...],
     m_base: torch.Tensor,
     yi_base: torch.Tensor,
@@ -861,7 +1165,8 @@ def _rollout_multistage_batch(
     verify_obs_health: bool,
     strict_invariants: bool,
 ) -> dict[str, Any]:
-    """Run exact multi-correction (`len(correction_ticks) >= 2`) closed-loop re-optimization.
+    """Run exact multi-correction (`len(correction_ticks) >= 2`) closed-loop re-optimization strictly
+    through compiled `CompiledWiring` + `step()` (`batch.wiring_spec is not None` on 100% of calls).
 
     At each correction tick `k_s` (`s >= 1`), takes the Stage-`s-1` winning trajectories for
     `both_known`, `wiring_only` (factor A known), and `tuning_only` (factor B known), deduplicates
@@ -869,7 +1174,8 @@ def _rollout_multistage_batch(
     branches over the FULL action menu `grid` for `k = k_s..horizon-1`.
 
     Because `both_known` minimizes over the union `{seq_both, seq_a_only, seq_b_only} x grid` and
-    `grid[0] == 0` reproduces the prior stage bit-identically, every stage mathematically guarantees:
+    the neutral zero move reproduces the prior stage bit-identically, every stage mathematically
+    guarantees:
       - `both_known_loss(s) <= both_known_loss(s-1)`
       - `wiring_only_loss(s) <= wiring_only_loss(s-1)`
       - `tuning_only_loss(s) <= tuning_only_loss(s-1)`
@@ -880,13 +1186,12 @@ def _rollout_multistage_batch(
     b_n = int(src.n)
     n_a = int(wiring_masks.shape[0])
     n_b = int(ti_mults.shape[0])
+    n_reg = n_a * n_b
     n_ord = int(target_offsets.shape[0])
     d_act = int(grid.shape[0])
 
     kp_t = kp.to(device=dev, dtype=dt)
-    ti_t = ti_base.to(device=dev, dtype=dt)
     w_masks = wiring_masks.to(device=dev, dtype=torch.bool)
-    ti_m = ti_mults.to(device=dev, dtype=dt)
     ord_t = target_offsets.to(device=dev, dtype=dt)
     grid_t = grid.to(device=dev, dtype=dt)
 
@@ -940,9 +1245,11 @@ def _rollout_multistage_batch(
         ep_t = torch.tensor([k[0] for k in keys], dtype=torch.long, device=dev)
         a_t = torch.tensor([k[1] for k in keys], dtype=torch.long, device=dev)
         b_t = torch.tensor([k[2] for k in keys], dtype=torch.long, device=dev)
+        er_t = ep_t * n_reg + a_t * n_b + b_t
         seq_t = torch.tensor([list(k[3]) for k in keys], dtype=torch.long, device=dev)  # (nu, stage_i)
 
-        b_pre = src.select_units(ep_t)
+        b_k0_pre = b_k0_direct.select_units(ep_t)
+        b_pre = b_reg_er.select_units(er_t)
         m_pre = m_base[ep_t]
         yi_pre = yi_base[ep_t]
         yt_pre = yt_base[ep_t]
@@ -952,10 +1259,12 @@ def _rollout_multistage_batch(
         lo_in_pre = lo_inner_base[ep_t]
         hi_in_pre = hi_inner_base[ep_t]
         on_pre = w_masks[a_t]
-        Ti_pre = ti_t[None, :] * ti_m[b_t][:, None]
+        cmd_mask_pre = torch.zeros(nu, b_pre.nmv, dtype=torch.bool, device=dev).scatter(1, m_pre, True)
 
-        s_pre = reset(b_pre, calm=True)
-        o_pre = observe(b_pre, s_pre, 0, units=units, obs_version=obs_version, unpaired=False)
+        s_pre = reset(b_k0_pre, calm=True)
+        u0_pre = s_pre.u.clone()
+        yt0_pre = s_pre.yt.clone()
+        o_pre = observe(b_k0_pre, s_pre, 0, units=units, obs_version=obs_version, unpaired=False)
         x_in0 = o_pre["cv_value"].gather(1, yi_pre)
         x_tr0 = o_pre["cv_value"].gather(1, yt_pre)
         acc_pre = o_pre["mv_pos"].gather(1, m_pre)
@@ -978,42 +1287,90 @@ def _rollout_multistage_batch(
         hold_pre = acc_pre + du0
         sp_pre = x_in0 + du0 / kp_t[None, :]
 
+        hold_pre_full = torch.zeros(nu, b_pre.nmv, dtype=dt, device=dev).scatter(1, m_pre, hold_pre)
+        cmd_k1_pre_full = torch.zeros(nu, b_pre.nmv, dtype=dt, device=dev).scatter(
+            1, m_pre, torch.where(on_pre, sp_pre, hold_pre)
+        )
+
         ok_pre = torch.ones(nu, dtype=torch.bool, device=dev)
         cost_pre = torch.zeros(nu, n_ord, dtype=torch.float64, device=dev)
         max_v_pre = torch.zeros(nu, dtype=torch.float64, device=dev)
         trav_pre = torch.zeros(nu, dtype=torch.float64, device=dev)
-        act_pre_buf = torch.zeros(nu, b_pre.nmv, dtype=dt, device=dev)
         tick_to_pos = {int(tk): idx for idx, tk in enumerate(prefix_ticks)}
 
         for k in range(k_branch):
-            if k > 0 and k in tick_to_pos:
-                jk = grid_t[seq_t[:, tick_to_pos[k]]]
-                u_cur = o_pre["mv_pos"].gather(1, m_pre)
-                mv_hi_k = o_pre["mv_hi"].gather(1, m_pre)
-                mv_lo_k = o_pre["mv_lo"].gather(1, m_pre)
-                cv_hi_k = o_pre["cv_hi"].gather(1, yi_pre)
-                cv_lo_k = o_pre["cv_lo"].gather(1, yi_pre)
-                upk = torch.minimum(
-                    torch.minimum(mv_hi_k - u_cur, sl_pre),
-                    kp_t[None, :] * (torch.minimum(hi_in_pre, cv_hi_k) - sp_pre),
-                ).clamp_min(0.0)
-                dnk = torch.maximum(
-                    torch.maximum(mv_lo_k - u_cur, -sl_pre),
-                    kp_t[None, :] * (torch.maximum(lo_in_pre, cv_lo_k) - sp_pre),
-                ).clamp_max(0.0)
-                duk = jk * torch.where(jk >= 0.0, upk, -dnk)
-                hold_pre = (hold_pre + duk).clamp(mv_lo_k, mv_hi_k)
-                sp_pre = (sp_pre + duk / kp_t[None, :]).clamp(
-                    torch.maximum(lo_in_pre, cv_lo_k), torch.minimum(hi_in_pre, cv_hi_k)
-                )
-
             u_prev = o_pre["mv_pos"].gather(1, m_pre)
-            err = sp_pre - o_pre["cv_value"].gather(1, yi_pre)
-            raw = acc_pre + kp_t[None, :] * err
-            dest = hold_pre if k == 0 else torch.where(on_pre, raw, hold_pre)
-            a = ((dest - u_prev) / sl_pre.clamp_min(1e-12)).clamp(-1.0, 1.0)
-            s_pre, res = step(b_pre, s_pre, act_pre_buf.zero_().scatter(1, m_pre, a), k, calm=True, guard_mode=guard_mode)
-            o_pre = observe(b_pre, s_pre, k + 1, units=units, obs_version=obs_version, unpaired=False)
+            if k == 0:
+                s_pre, res = step(
+                    b_k0_pre,
+                    s_pre,
+                    hold_pre_full,
+                    0,
+                    calm=True,
+                    guard_mode=guard_mode,
+                    command_mode="absolute",
+                    command_mask=cmd_mask_pre,
+                )
+                o_pre = observe(b_k0_pre, s_pre, 1, units=units, obs_version=obs_version, unpaired=False)
+                s_pre = _transition_k0_to_wired_regime(
+                    b_pre,
+                    s_pre,
+                    u0_norm=u0_pre,
+                    yt0_norm=yt0_pre,
+                    cmd_k1_pub=cmd_k1_pre_full,
+                )
+            else:
+                cmd_k: Optional[torch.Tensor] = None
+                mask_k: Optional[torch.Tensor] = None
+                if k in tick_to_pos:
+                    jk = grid_t[seq_t[:, tick_to_pos[k]]]
+                    u_cur = o_pre["mv_pos"].gather(1, m_pre)
+                    mv_hi_k = o_pre["mv_hi"].gather(1, m_pre)
+                    mv_lo_k = o_pre["mv_lo"].gather(1, m_pre)
+                    cv_hi_k = o_pre["cv_hi"].gather(1, yi_pre)
+                    cv_lo_k = o_pre["cv_lo"].gather(1, yi_pre)
+                    upk = torch.minimum(
+                        torch.minimum(mv_hi_k - u_cur, sl_pre),
+                        kp_t[None, :] * (torch.minimum(hi_in_pre, cv_hi_k) - sp_pre),
+                    ).clamp_min(0.0)
+                    dnk = torch.maximum(
+                        torch.maximum(mv_lo_k - u_cur, -sl_pre),
+                        kp_t[None, :] * (torch.maximum(lo_in_pre, cv_lo_k) - sp_pre),
+                    ).clamp_max(0.0)
+                    duk = jk * torch.where(jk >= 0.0, upk, -dnk)
+                    nzk = jk != 0.0
+                    hold_pre = torch.where(nzk, (hold_pre + duk).clamp(mv_lo_k, mv_hi_k), hold_pre)
+                    sp_pre = torch.where(
+                        nzk,
+                        (sp_pre + duk / kp_t[None, :]).clamp(
+                            torch.maximum(lo_in_pre, cv_lo_k), torch.minimum(hi_in_pre, cv_hi_k)
+                        ),
+                        sp_pre,
+                    )
+                    cmd_k = torch.zeros(nu, b_pre.nmv, dtype=dt, device=dev).scatter(
+                        1, m_pre, torch.where(on_pre, sp_pre, hold_pre)
+                    )
+                    mask_k = (
+                        cmd_mask_pre
+                        if k == 1
+                        else torch.zeros(nu, b_pre.nmv, dtype=torch.bool, device=dev).scatter(1, m_pre, nzk)
+                    )
+                elif k == 1:
+                    cmd_k = cmd_k1_pre_full
+                    mask_k = cmd_mask_pre
+
+                s_pre, res = step(
+                    b_pre,
+                    s_pre,
+                    cmd_k,
+                    k,
+                    calm=True,
+                    guard_mode=guard_mode,
+                    command_mode="absolute",
+                    command_mask=mask_k,
+                )
+                o_pre = observe(b_pre, s_pre, k + 1, units=units, obs_version=obs_version, unpaired=False)
+
             x_tr_n = o_pre["cv_value"].gather(1, yt_pre)
             x_lim_n = o_pre["cv_value"].gather(1, yl_pre)
             u_next = o_pre["mv_pos"].gather(1, m_pre)
@@ -1027,11 +1384,6 @@ def _rollout_multistage_batch(
                 if strict_invariants and not step_health:
                     raise AssertionError(f"Observation health violated in prefix rollout at k={k + 1}")
             trav_pre = trav_pre + ((u_next - u_prev).abs() / sl_pre.clamp_min(1e-12)).mean(dim=-1).to(torch.float64)
-            acc_pre = torch.where(
-                on_pre & ((raw - u_next) * err <= 1e-5),
-                acc_pre + kp_t[None, :] * o_pre["dt"][:, None] * err / Ti_pre,
-                acc_pre,
-            )
             viol_k = (
                 (lo_pre - x_lim_n).clamp_min(0.0) + (x_lim_n - hi_pre).clamp_min(0.0)
             ) / tol_l_pre.clamp_min(1e-12)
@@ -1076,20 +1428,17 @@ def _rollout_multistage_batch(
             d2 = int(g2.shape[0])
             if d2 not in chunk_cache:
                 u_idx = torch.arange(nu, device=dev, dtype=torch.long).repeat_interleave(d2)
-                b2 = src.select_units(ep_t[u_idx])
+                b2 = b_pre.select_units(u_idx)
                 chunk_cache[d2] = (b2, u_idx)
             b2, u_idx = chunk_cache[d2]
 
             s2 = _select_sim_state(s_pre, u_idx)
             m2 = m_pre[u_idx]
-            yi2 = yi_pre[u_idx]
             yt2 = yt_pre[u_idx]
             yl2 = yl_pre[u_idx]
             lo2 = lo_pre[u_idx]
             hi2 = hi_pre[u_idx]
             on2 = on_pre[u_idx]
-            Ti2 = Ti_pre[u_idx]
-            acc2 = acc_pre[u_idx].clone()
             tol_tr2 = tol_tr_pre[u_idx]
             tol_l2 = tol_l_pre[u_idx]
             sl2 = sl_pre[u_idx]
@@ -1100,19 +1449,36 @@ def _rollout_multistage_batch(
             tr2 = trav_pre[u_idx].clone()
 
             j2 = g2.repeat(nu, 1)
+            nz2 = j2 != 0.0
             du2 = j2 * torch.where(j2 >= 0.0, up_branch_pre[u_idx], -dn_branch_pre[u_idx])
-            hold2 = (hold_pre[u_idx] + du2).clamp(mv_lo_pre[u_idx], mv_hi_pre[u_idx])
-            sp2 = (sp_pre[u_idx] + du2 / kp_t[None, :]).clamp(sp_lo_pre[u_idx], sp_hi_pre[u_idx])
+            hold2 = torch.where(nz2, (hold_pre[u_idx] + du2).clamp(mv_lo_pre[u_idx], mv_hi_pre[u_idx]), hold_pre[u_idx])
+            sp2 = torch.where(
+                nz2,
+                (sp_pre[u_idx] + du2 / kp_t[None, :]).clamp(sp_lo_pre[u_idx], sp_hi_pre[u_idx]),
+                sp_pre[u_idx],
+            )
+            cmd_branch_full = torch.zeros(b2.n, b2.nmv, dtype=dt, device=dev).scatter(
+                1, m2, torch.where(on2, sp2, hold2)
+            )
+            cmd_mask2 = (
+                cmd_mask_pre[u_idx]
+                if k_branch == 1
+                else torch.zeros(b2.n, b2.nmv, dtype=torch.bool, device=dev).scatter(1, m2, nz2)
+            )
 
             o2 = observe(b2, s2, k_branch, units=units, obs_version=obs_version, unpaired=False)
-            act2_buf = torch.zeros(b2.n, b2.nmv, dtype=dt, device=dev)
             for k in range(k_branch, int(horizon)):
                 u_prev = o2["mv_pos"].gather(1, m2)
-                err = sp2 - o2["cv_value"].gather(1, yi2)
-                raw = acc2 + kp_t[None, :] * err
-                dest = torch.where(on2, raw, hold2)
-                a = ((dest - u_prev) / sl2.clamp_min(1e-12)).clamp(-1.0, 1.0)
-                s2, res = step(b2, s2, act2_buf.zero_().scatter(1, m2, a), k, calm=True, guard_mode=guard_mode)
+                s2, res = step(
+                    b2,
+                    s2,
+                    cmd_branch_full if k == k_branch else None,
+                    k,
+                    calm=True,
+                    guard_mode=guard_mode,
+                    command_mode="absolute",
+                    command_mask=cmd_mask2 if k == k_branch else None,
+                )
                 o2 = observe(b2, s2, k + 1, units=units, obs_version=obs_version, unpaired=False)
                 x_tr_n = o2["cv_value"].gather(1, yt2)
                 x_lim_n = o2["cv_value"].gather(1, yl2)
@@ -1127,11 +1493,6 @@ def _rollout_multistage_batch(
                     if strict_invariants and not step_health:
                         raise AssertionError(f"Observation health violated in stage-{stage_i + 1} rollout at k={k + 1}")
                 tr2 = tr2 + ((u_next - u_prev).abs() / sl2.clamp_min(1e-12)).mean(dim=-1).to(torch.float64)
-                acc2 = torch.where(
-                    on2 & ((raw - u_next) * err <= 1e-5),
-                    acc2 + kp_t[None, :] * o2["dt"][:, None] * err / Ti2,
-                    acc2,
-                )
                 viol_k = (
                     (lo2 - x_lim_n).clamp_min(0.0) + (x_lim_n - hi2).clamp_min(0.0)
                 ) / tol_l2.clamp_min(1e-12)
@@ -1508,8 +1869,8 @@ def evaluate_regime_acceptance(
     tr_pv = track_pv_names if track_pv_names is not None else pv_names
     lim_pv = limit_pv_names if limit_pv_names is not None else pv_names
 
-    # Resolve per-batch port alignments & operating limits once
-    batch_ports: list[dict[str, torch.Tensor]] = []
+    # Resolve per-batch port alignments, operating limits, and compiled CompiledWiring templates once
+    batch_ports: list[dict[str, Any]] = []
     n_track_dim: Optional[int] = None
     for b in batch_list:
         m_i, yi_i, yt_i, yl_i = _resolve_port_indices(
@@ -1529,6 +1890,16 @@ def evaluate_regime_acceptance(
             lo_in, hi_in = lo_l, hi_l
         else:
             lo_in, hi_in = _resolve_pv_limits(b, yi_i, units=units, obs_version=obs_version, pv_lo=None, pv_hi=None)
+        b_k0_direct, b_reg_er = _compile_acceptance_wirings(
+            b,
+            m_base=m_i,
+            yi_base=yi_i,
+            wiring_masks=w_masks,
+            ti_mults=ti_mults,
+            kp=kp_v,
+            ti_base=ti_v,
+            units=units,
+        )
         batch_ports.append(
             {
                 "m": m_i,
@@ -1539,6 +1910,8 @@ def evaluate_regime_acceptance(
                 "hi": hi_l,
                 "lo_in": lo_in,
                 "hi_in": hi_in,
+                "b_k0_direct": b_k0_direct,
+                "b_reg_er": b_reg_er,
             }
         )
 
@@ -1568,6 +1941,8 @@ def evaluate_regime_acceptance(
             _rollout_stage1_batch(
                 b,
                 nested_largest,
+                b_k0_direct=bp["b_k0_direct"],
+                b_reg_er=bp["b_reg_er"],
                 m_base=bp["m"],
                 yi_base=bp["yi"],
                 yt_base=bp["yt"],
@@ -1602,6 +1977,8 @@ def evaluate_regime_acceptance(
                 _rollout_stage1_batch(
                     b,
                     zero_grid,
+                    b_k0_direct=bp["b_k0_direct"],
+                    b_reg_er=bp["b_reg_er"],
                     m_base=bp["m"],
                     yi_base=bp["yi"],
                     yt_base=bp["yt"],
@@ -1641,6 +2018,8 @@ def evaluate_regime_acceptance(
                 _rollout_stage1_batch(
                     b,
                     grid_m,
+                    b_k0_direct=bp["b_k0_direct"],
+                    b_reg_er=bp["b_reg_er"],
                     m_base=bp["m"],
                     yi_base=bp["yi"],
                     yt_base=bp["yt"],
@@ -1675,6 +2054,8 @@ def evaluate_regime_acceptance(
                         _rollout_stage1_batch(
                             b,
                             zero_grid,
+                            b_k0_direct=bp["b_k0_direct"],
+                            b_reg_er=bp["b_reg_er"],
                             m_base=bp["m"],
                             yi_base=bp["yi"],
                             yt_base=bp["yt"],
@@ -1744,6 +2125,8 @@ def evaluate_regime_acceptance(
                             b,
                             grid_for_s2,
                             s1_sliced,
+                            b_k0_direct=bp["b_k0_direct"],
+                            b_reg_er=bp["b_reg_er"],
                             correction_ticks=ticks,
                             m_base=bp["m"],
                             yi_base=bp["yi"],
@@ -1796,6 +2179,7 @@ def evaluate_regime_acceptance(
     return {
         "schema": "hflash-wiring-acceptance/1.0",
         "plant": label,
+        "wired_execution": True,
         "horizon": int(horizon),
         "n_batches": len(batch_list),
         "n_episodes_total": int(sum(b.n for b in batch_list)),
@@ -1924,6 +2308,233 @@ def run_header6_wiring_sensitivity(
     return report
 
 
+@torch.no_grad()
+def run_header6_manual_pi_reference(
+    *,
+    seeds: Sequence[int] = HEADER6_DEFAULT_SEEDS,
+    n_episodes: int = 8,
+    menus: Optional[Union[Sequence[str], Mapping[str, torch.Tensor]]] = None,
+    menu_seed: int = HEADER6_DEFAULT_MENU_SEED,
+    horizon: int = HEADER6_DEFAULT_HORIZON,
+    wiring_masks: Sequence[Sequence[bool]] = HEADER6_DEFAULT_WIRINGS,
+    ti_multipliers: Sequence[float] = HEADER6_DEFAULT_TI_MULTS,
+    kp: Sequence[float] = HEADER6_DEFAULT_KP,
+    ti_base: Sequence[float] = HEADER6_DEFAULT_TI,
+    chunk_size: int = 36,
+    device: Union[str, torch.device] = "cpu",
+    guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive",
+    strict_invariants: bool = True,
+    stability_kwargs: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """Standalone unwired manual-PI reference reproduction of Issue `#558 (19:17:01Z)` Stage-1 table.
+
+    Kept strictly as an opt-in standalone comparison reference (`wired_execution=False`).
+    Canonical acceptance ALWAYS runs through `run_header6_wiring_sensitivity` /
+    `evaluate_regime_acceptance` with compiled `CompiledWiring` on 100% of `step()` calls.
+    """
+    plant = build_compositional_plant("header", 6, "ring")
+    ys_map = {x["name"]: x for x in plant.ys}
+    pv_lo = torch.tensor([float(ys_map[name]["lo"]) for name in HEADER6_PV_NAMES], dtype=torch.float32)
+    pv_hi = torch.tensor([float(ys_map[name]["hi"]) for name in HEADER6_PV_NAMES], dtype=torch.float32)
+
+    all_default_menus = build_header6_action_menus(seed=menu_seed)
+    if menus is None:
+        menu_dict = all_default_menus
+    elif isinstance(menus, Mapping):
+        menu_dict = {str(k): torch.as_tensor(v, dtype=torch.float32) for k, v in menus.items()}
+    else:
+        menu_dict = {}
+        for m_name in menus:
+            key = str(m_name)
+            if key not in all_default_menus:
+                raise KeyError(
+                    f"Unknown header6 menu {key!r}; expected one of {tuple(all_default_menus.keys())}"
+                )
+            menu_dict[key] = all_default_menus[key]
+
+    seed_list = [int(s) for s in seeds]
+    if not seed_list:
+        raise ValueError("seeds must be non-empty")
+
+    w_masks = torch.as_tensor(wiring_masks, dtype=torch.bool)
+    ti_mults = torch.as_tensor(ti_multipliers, dtype=torch.float32).reshape(-1)
+    kp_v = torch.as_tensor(kp, dtype=torch.float32)
+    ti_v = torch.as_tensor(ti_base, dtype=torch.float32)
+    ord_t = _header6_target_offsets()
+    largest_grid = max(menu_dict.values(), key=lambda g: int(g.shape[0]))
+    nested = _check_nested_prefix_menus(menu_dict)
+
+    batches = [
+        build_mech(
+            int(n_episodes),
+            plants=[plant],
+            seed=sd,
+            dims="compact",
+            nseg=1,
+            canonical_order=False,
+            permute_slots=False,
+            quiet=True,
+            add_delay=False,
+            pace_range=(1.0, 1.0),
+            fast_train=False,
+            device=device,
+        )
+        for sd in seed_list
+    ]
+
+    def _run_manual_grid(src: ProcessBatch, grid: torch.Tensor) -> dict[str, Any]:
+        dev = src.device
+        dt = src.dtype
+        b_n = int(src.n)
+        n_a, n_b = int(w_masks.shape[0]), int(ti_mults.shape[0])
+        n_reg = n_a * n_b
+        n_ord = int(ord_t.shape[0])
+        m_b, yi_b, yt_b, yl_b = _resolve_port_indices(
+            src,
+            units="physical",
+            expected_nmv=len(HEADER6_MV_NAMES),
+            mv_names=HEADER6_MV_NAMES,
+            inner_pv_names=HEADER6_PV_NAMES,
+            track_pv_names=HEADER6_PV_NAMES,
+            limit_pv_names=HEADER6_PV_NAMES,
+        )
+        lo_b, hi_b = _resolve_pv_limits(src, yl_b, units="physical", obs_version="v3", pv_lo=pv_lo, pv_hi=pv_hi)
+        kp_d = kp_v.to(device=dev, dtype=dt)
+        ti_d = ti_v.to(device=dev, dtype=dt)
+        wm_d = w_masks.to(device=dev, dtype=torch.bool)
+        tim_d = ti_mults.to(device=dev, dtype=dt)
+        ord_d = ord_t.to(device=dev, dtype=dt)
+        grid_d = grid.to(device=dev, dtype=dt)
+
+        costs: list[torch.Tensor] = []
+        oks: list[torch.Tensor] = []
+        mvs: list[torch.Tensor] = []
+        trvs: list[torch.Tensor] = []
+        parity_ok = True
+        obs_ok = True
+        cache: dict[int, tuple[Any, ...]] = {}
+        for g in grid_d.split(max(1, int(chunk_size))):
+            d = int(g.shape[0])
+            if d not in cache:
+                ids = torch.arange(b_n, device=dev, dtype=torch.long).repeat_interleave(n_reg * d)
+                b_sub = src.select_units(ids)
+                on = wm_d.repeat_interleave(n_b * d, dim=0).repeat(b_n, 1)
+                Ti = ti_d[None, :] * tim_d.repeat_interleave(d).repeat(b_n * n_a)[:, None]
+                cache[d] = (b_sub, m_b[ids], yi_b[ids], yt_b[ids], yl_b[ids], lo_b[ids], hi_b[ids], on, Ti)
+            b_sub, m, yi, yt, yl, lo_l, hi_l, on, Ti = cache[d]
+            s = reset(b_sub, calm=True)
+            o = observe(b_sub, s, 0, units="physical", obs_version="v3", unpaired=False)
+            x_in = o["cv_value"].gather(1, yi)
+            x_tr = o["cv_value"].gather(1, yt)
+            acc = o["mv_pos"].gather(1, m)
+            tol_tr = o["cv_tol"].gather(1, yt)
+            tol_l = o["cv_tol"].gather(1, yl)
+            sl = o["mv_slew"].gather(1, m)
+            ref = x_tr[:, None, :] + tol_tr[:, None, :] * ord_d[None, :, :]
+            j = g.repeat(b_n * n_reg, 1)
+            up = torch.minimum(
+                torch.minimum(o["mv_hi"].gather(1, m) - acc, sl),
+                kp_d[None, :] * (torch.minimum(hi_l, o["cv_hi"].gather(1, yi)) - x_in),
+            ).clamp_min(0.0)
+            dn = torch.maximum(
+                torch.maximum(o["mv_lo"].gather(1, m) - acc, -sl),
+                kp_d[None, :] * (torch.maximum(lo_l, o["cv_lo"].gather(1, yi)) - x_in),
+            ).clamp_max(0.0)
+            du = j * torch.where(j >= 0.0, up, -dn)
+            hold = acc + du
+            sp = x_in + du / kp_d[None, :]
+            ok = torch.ones(b_sub.n, dtype=torch.bool, device=dev)
+            cost = torch.zeros(b_sub.n, n_ord, dtype=torch.float64, device=dev)
+            max_v = torch.zeros(b_sub.n, dtype=torch.float64, device=dev)
+            trav = torch.zeros(b_sub.n, dtype=torch.float64, device=dev)
+            act_buf = torch.zeros(b_sub.n, b_sub.nmv, dtype=dt, device=dev)
+            for k in range(int(horizon)):
+                u_prev = o["mv_pos"].gather(1, m)
+                err = sp - o["cv_value"].gather(1, yi)
+                raw = acc + kp_d[None, :] * err
+                dest = hold if k == 0 else torch.where(on, raw, hold)
+                a = ((dest - u_prev) / sl.clamp_min(1e-12)).clamp(-1.0, 1.0)
+                s, res = step(b_sub, s, act_buf.zero_().scatter(1, m, a), k, calm=True, guard_mode=guard_mode)
+                o = observe(b_sub, s, k + 1, units="physical", obs_version="v3", unpaired=False)
+                x_tr_n = o["cv_value"].gather(1, yt)
+                x_lim_n = o["cv_value"].gather(1, yl)
+                u_next = o["mv_pos"].gather(1, m)
+                if k == 0:
+                    q = torch.cat((x_lim_n, u_next), dim=1).view(b_n, n_reg, d, -1)
+                    sp_ok = bool((q == q[:, :1]).all().item())
+                    parity_ok = parity_ok and sp_ok
+                    if strict_invariants and not sp_ok:
+                        raise AssertionError("First-tick parity invariant violated in manual reference")
+                cv_h = bool(((o["cv_known"].gather(1, yl) > 0.0) & (o["cv_age"].gather(1, yl) == 0.0)).all().item())
+                obs_ok = obs_ok and cv_h
+                trav = trav + ((u_next - u_prev).abs() / sl.clamp_min(1e-12)).mean(dim=-1).to(torch.float64)
+                acc = torch.where(
+                    on & ((raw - u_next) * err <= 1e-5),
+                    acc + kp_d[None, :] * o["dt"][:, None] * err / Ti,
+                    acc,
+                )
+                viol_k = ((lo_l - x_lim_n).clamp_min(0.0) + (x_lim_n - hi_l).clamp_min(0.0)) / tol_l.clamp_min(1e-12)
+                max_v = torch.maximum(max_v, viol_k.amax(dim=-1).to(torch.float64))
+                ok = ok & ~(res.fail | res.trip | ((x_lim_n < lo_l - 1e-5) | (x_lim_n > hi_l + 1e-5)).any(dim=-1))
+                cost = cost + (
+                    (x_tr_n.to(torch.float64)[:, None, :] - ref.to(torch.float64))
+                    / tol_tr.to(torch.float64).clamp_min(1e-12)[:, None, :]
+                ).square().mean(dim=-1) / float(horizon)
+            costs.append(cost.masked_fill(~ok[:, None], float("inf")).view(b_n, n_a, n_b, d, n_ord))
+            oks.append(ok.view(b_n, n_a, n_b, d))
+            mvs.append(max_v.view(b_n, n_a, n_b, d))
+            trvs.append(trav.view(b_n, n_a, n_b, d))
+        return {
+            "cost": torch.cat(costs, dim=3),
+            "ok": torch.cat(oks, dim=3),
+            "max_viol": torch.cat(mvs, dim=3),
+            "travel": torch.cat(trvs, dim=3),
+            "first_tick_parity_ok": bool(parity_ok),
+            "cv_known_all_ok": bool(obs_ok),
+        }
+
+    shared_runs = [_run_manual_grid(b, largest_grid) for b in batches] if nested is not None else None
+    cells: list[AcceptanceCellMetrics] = []
+    for m_name, g_m in menu_dict.items():
+        runs = shared_runs if shared_runs is not None else [_run_manual_grid(b, g_m) for b in batches]
+        assert runs is not None
+        hold_c = [r["cost"][:, :, :, 0, :] for r in runs]
+        hold_t = [r["travel"][:, :, :, 0] for r in runs]
+        cells.append(
+            _aggregate_stage1_cell(
+                menu_name=m_name,
+                n_actions=int(g_m.shape[0]),
+                correction_ticks=(0,),
+                stage1_list=runs,
+                hold_cost_list=hold_c,
+                hold_travel_list=hold_t,
+                factor_a_name="wiring",
+                factor_b_name="tuning",
+            )
+        )
+    stab_kw = dict(stability_kwargs) if stability_kwargs is not None else {}
+    stability = evaluate_acceptance_stability(cells, **stab_kw)
+    cell_dicts = [c.to_dict() for c in cells]
+    return {
+        "schema": "hflash-wiring-acceptance/1.0",
+        "plant": str(plant.name),
+        "wired_execution": False,
+        "reference_mode": "manual_pi_unwired",
+        "horizon": int(horizon),
+        "n_batches": len(batches),
+        "n_episodes_total": int(sum(b.n for b in batches)),
+        "seeds": seed_list,
+        "n_episodes_per_seed": int(n_episodes),
+        "menu_seed": int(menu_seed),
+        "cells": cell_dicts,
+        "by_cell": {f"{c.menu_name}__corr1": d for c, d in zip(cells, cell_dicts)},
+        "stability": stability,
+        "status": stability["status"],
+        "ranking_stable": stability["ranking_stable"],
+        "allow_training_mix_change": stability["allow_training_mix_change"],
+    }
+
+
 __all__ = [
     "HEADER6_DEFAULT_HORIZON",
     "HEADER6_DEFAULT_KP",
@@ -1939,5 +2550,6 @@ __all__ = [
     "build_header6_action_menus",
     "evaluate_acceptance_stability",
     "evaluate_regime_acceptance",
+    "run_header6_manual_pi_reference",
     "run_header6_wiring_sensitivity",
 ]

@@ -25,6 +25,7 @@ Covers:
 from __future__ import annotations
 
 import ast
+from collections import Counter
 import json
 import math
 from pathlib import Path
@@ -91,6 +92,7 @@ def test_header6_multi_menu_ranking_inversion_and_first_tick_parity() -> None:
     encoded = json.dumps(rep, allow_nan=False)
     decoded = json.loads(encoded)
     assert decoded["schema"] == "hflash-wiring-acceptance/1.0"
+    assert decoded["wired_execution"] is True
     assert decoded["n_episodes_total"] == 8
     assert decoded["seeds"] == [6291, 6292]
 
@@ -152,16 +154,27 @@ def test_header6_multi_menu_ranking_inversion_and_first_tick_parity() -> None:
     }
 
 
-def test_header6_two_correction_depth_monotonicity_and_ranking_flips() -> None:
-    """Verify `correction_steps=1` vs `correction_steps=2` (re-opened at `k=8`) on `header(6, 'ring')`."""
+def test_header6_two_correction_depth_monotonicity_and_ranking_flips(monkeypatch) -> None:
+    """Verify wired `correction_steps=1` vs `correction_steps=2` (re-opened at `k=8`) on `header(6, 'ring')`."""
+    orig_step = wa.step
+    counts: Counter[bool] = Counter()
+
+    def _counting_step(b, *args, **kwargs):
+        counts[b.wiring_spec is not None] += 1
+        return orig_step(b, *args, **kwargs)
+
+    monkeypatch.setattr(wa, "step", _counting_step)
     rep = wa.run_header6_wiring_sensitivity(
-        seeds=(6291, 6292),
-        n_episodes=1,
+        seeds=(6291,),
+        n_episodes=4,
         menus=("sparse_single", "coordinated_group"),
         correction_horizons=(1, 2),
         second_correction_tick=8,
         strict_invariants=True,
     )
+    assert counts[False] == 0, f"Expected 100% wired step() calls, got {counts}"
+    assert counts[True] > 0
+    assert rep["wired_execution"] is True
     json.dumps(rep, allow_nan=False)
     assert len(rep["cells"]) == 4
 
@@ -442,3 +455,62 @@ def test_validation_guards_and_determinism() -> None:
         seeds=(6291,), n_episodes=1, menus=("sparse_single",), correction_horizons=(1, 2), second_correction_tick=8
     )
     assert r_a["cells"] == r_b["cells"]
+
+
+def test_wired_step_enforcement_and_manual_pi_reference(monkeypatch) -> None:
+    """Verify `#558 (20:24:31Z)` step-counter invariant (`wiring_spec is not None` on 100% of
+    `step()` calls across `run_header6_wiring_sensitivity` and `evaluate_regime_acceptance`),
+    while `run_header6_manual_pi_reference` remains an explicit standalone unwired reference."""
+    orig_step = wa.step
+    counts: Counter[bool] = Counter()
+
+    def _counting_step(b, *args, **kwargs):
+        counts[b.wiring_spec is not None] += 1
+        return orig_step(b, *args, **kwargs)
+
+    monkeypatch.setattr(wa, "step", _counting_step)
+    rep = wa.run_header6_wiring_sensitivity(
+        seeds=(6291,),
+        n_episodes=2,
+        menus=("sparse_single", "coordinated_group"),
+        correction_horizons=(1,),
+        chunk_size=36,
+    )
+    assert counts[False] == 0, f"Found unwired step() calls in run_header6_wiring_sensitivity: {counts}"
+    assert counts[True] > 0
+    assert rep["wired_execution"] is True
+    assert all(c["first_tick_parity_ok"] and c["cv_known_all_ok"] for c in rep["cells"])
+    assert all(c["selected_max_viol"] == 0.0 for c in rep["cells"])
+
+    # Also verify linear normalized `evaluate_regime_acceptance` is 100% wired
+    counts.clear()
+    bl = PR.build(2, seed=42, dims=(4, 2, 0, 0), nseg=1, quiet=True, permute_slots=False)
+    g_small = torch.cat([torch.zeros(1, 2), torch.eye(2), -torch.eye(2)], dim=0)
+    rl = wa.evaluate_regime_acceptance(
+        bl,
+        menus={"small_5": g_small},
+        wiring_masks=[[False, True], [True, False]],
+        ti_multipliers=[0.5, 1.0],
+        kp=0.25,
+        ti_base=20.0,
+        correction_horizons=(1, 2),
+        second_correction_tick=4,
+        horizon=8,
+        units="normalized",
+    )
+    assert counts[False] == 0, f"Found unwired step() calls in evaluate_regime_acceptance: {counts}"
+    assert counts[True] > 0
+    assert rl["wired_execution"] is True
+
+    # Standalone unwired manual-PI reference remains explicitly separated
+    monkeypatch.setattr(wa, "step", orig_step)
+    ref = wa.run_header6_manual_pi_reference(
+        seeds=(6291,),
+        n_episodes=1,
+        menus=("sparse_single",),
+        chunk_size=36,
+    )
+    assert ref["wired_execution"] is False
+    assert ref["reference_mode"] == "manual_pi_unwired"
+    assert ref["cells"][0]["first_tick_parity_ok"] is True
+    json.dumps(ref, allow_nan=False)

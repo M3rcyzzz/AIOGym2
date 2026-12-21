@@ -34,6 +34,7 @@ from __future__ import annotations
 from dataclasses import dataclass, fields as dataclass_fields
 import hashlib
 import json
+import math
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence, Type, Union
 
 import numpy as np
@@ -547,7 +548,7 @@ def compute_schedule_fingerprint(
                 _hash_tensor(h, f"wiring_spec.{wkey}", wval)
     wstate = getattr(handover_state, "wiring_state", None)
     if wstate is not None:
-        for wskey in ("integrator", "effective_sp", "drive_cmd", "remote_auth", "auth_epoch"):
+        for wskey in ("integrator", "effective_sp", "drive_cmd", "remote_auth", "local_manual", "auth_epoch"):
             wsval = getattr(wstate, wskey, None)
             if isinstance(wsval, torch.Tensor):
                 _hash_tensor(h, f"wiring_state.{wskey}", wsval)
@@ -1221,6 +1222,7 @@ def _populate_arena_from_frozen_problem(
     # Initialize per-step diagnostic & command/loss breakdown buffers.
     z_b = torch.zeros(n_sub, device=out_dev, dtype=torch.float32)
     z_bm = torch.zeros((n_sub, arena.m), device=out_dev, dtype=torch.float32)
+    z_bc = torch.zeros((n_sub, arena.c), device=out_dev, dtype=torch.float32)
     arena.last_max_viol = z_b.clone()
     arena.last_any_viol = torch.zeros(n_sub, device=out_dev, dtype=torch.bool)
     arena.last_econ_cost = z_b.clone()
@@ -1237,8 +1239,15 @@ def _populate_arena_from_frozen_problem(
     arena.last_spec_all_in_band = z_b.clone()
     arena.last_reachable_ref_in_band_frac = z_b.clone()
     arena.last_reachable_ref_all_in_band = z_b.clone()
+    arena.last_write_authority = z_bm.clone()
     arena.last_requested_action = z_bm.clone()
     arena.last_adopted_command = z_bm.clone()
+    arena.last_upper_adopted_command = z_bm.clone()
+    arena.last_upper_adopted_mask = torch.zeros((n_sub, arena.m), device=out_dev, dtype=torch.bool)
+    arena.last_effective_sp = z_bm.clone()
+    arena.last_effective_sp_delta = z_bm.clone()
+    arena.last_lower_drive_delta = z_bm.clone()
+    arena.last_inner_pv = z_bc.clone()
     arena.last_adopted_u = z_bm.clone()
     arena.last_achieved_xv = z_bm.clone()
 
@@ -1355,8 +1364,9 @@ def bucket_without_resampling(
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class AdoptedCommandReplay:
-    """Per-tick replay explicitly separating raw policy `requested_actions` from plant-realized
-    `adopted_commands` (accepted/clipped normalized command deltas), `adopted_u`, and `achieved_xv`,
+    """Per-tick replay explicitly separating raw policy `requested_actions`, upper-layer
+    `adopted_commands` (accepted/clipped upper-layer SP or direct-actuator deltas),
+    lower-layer physical `lower_drive_delta`, `adopted_u`, `achieved_xv`, and `inner_pv`,
     alongside exact `events`, `loss_breakdown`, `in_spec`, and `problem_fingerprint`."""
 
     schema: str
@@ -1367,7 +1377,7 @@ class AdoptedCommandReplay:
     handover_tick: int
     unit_indices: tuple[int, ...]
     requested_actions: torch.Tensor       # (B, H, M) float32
-    adopted_commands: torch.Tensor        # (B, H, M) float32
+    adopted_commands: torch.Tensor        # (B, H, M) float32 (upper-layer adopted commands)
     adopted_u: torch.Tensor               # (B, H, M) float32
     achieved_xv: torch.Tensor             # (B, H, M) float32
     write_authority: torch.Tensor         # (B, H, M) float32
@@ -1378,6 +1388,11 @@ class AdoptedCommandReplay:
     in_spec: dict[str, torch.Tensor]
     shadow_coverage: dict[str, Any]
     summary: dict[str, Any]
+    upper_adopted_mask: torch.Tensor      # (B, H, M) bool
+    effective_sp: torch.Tensor            # (B, H, M) float32 (0 when unwired)
+    effective_sp_delta: torch.Tensor      # (B, H, M) float32
+    lower_drive_delta: torch.Tensor       # (B, H, M) float32 ((u_new - u0) / slew_nom)
+    inner_pv: torch.Tensor                # (B, H, C) float32 (realized CV / inner-loop PV)
 
 
 @torch.no_grad()
@@ -1406,12 +1421,18 @@ def record_adopted_replay(
         policy_fn.reset()
 
     b = int(env.b)
+    c = int(env.c)
     m = int(env.m)
     h = eff_horizon
     w0 = int(env.w)
 
     req_buf = torch.empty((b, h, m), dtype=torch.float32)
     adopt_buf = torch.empty((b, h, m), dtype=torch.float32)
+    upper_mask_buf = torch.zeros((b, h, m), dtype=torch.bool)
+    eff_sp_buf = torch.zeros((b, h, m), dtype=torch.float32)
+    eff_sp_delta_buf = torch.zeros((b, h, m), dtype=torch.float32)
+    lower_drive_buf = torch.zeros((b, h, m), dtype=torch.float32)
+    inner_pv_buf = torch.zeros((b, h, c), dtype=torch.float32)
     u_buf = torch.empty((b, h, m), dtype=torch.float32)
     xv_buf = torch.empty((b, h, m), dtype=torch.float32)
     auth_buf = torch.empty((b, h, m), dtype=torch.float32)
@@ -1464,6 +1485,11 @@ def record_adopted_replay(
         adp_cpu = env.last_adopted_command.detach().cpu().to(torch.float32)
         req_buf[:, tick, :] = req_cpu
         adopt_buf[:, tick, :] = adp_cpu
+        upper_mask_buf[:, tick, :] = env.last_upper_adopted_mask.detach().cpu().bool()
+        eff_sp_buf[:, tick, :] = env.last_effective_sp.detach().cpu().to(torch.float32)
+        eff_sp_delta_buf[:, tick, :] = env.last_effective_sp_delta.detach().cpu().to(torch.float32)
+        lower_drive_buf[:, tick, :] = env.last_lower_drive_delta.detach().cpu().to(torch.float32)
+        inner_pv_buf[:, tick, :] = env.last_inner_pv.detach().cpu().to(torch.float32)
         u_buf[:, tick, :] = env.last_adopted_u.detach().cpu().to(torch.float32)
         xv_buf[:, tick, :] = env.last_achieved_xv.detach().cpu().to(torch.float32)
 
@@ -1506,8 +1532,12 @@ def record_adopted_replay(
         in_spec_all_rate=float(sp_all.to(torch.float64).mean().item()),
         mean_requested_l1=float(req_buf.abs().to(torch.float64).mean().item()),
         mean_adopted_l1=float(adopt_buf.abs().to(torch.float64).mean().item()),
+        mean_lower_drive_l1=float(lower_drive_buf.abs().to(torch.float64).mean().item()),
         mean_request_adopt_gap=float((req_buf - adopt_buf).abs().to(torch.float64).mean().item()),
         clip_fraction=float(clipped_mask.to(torch.float64).mean().item()),
+        upper_adopted_ticks=int((upper_mask_buf & ev_alive_pre[:, :, None]).any(dim=2).sum().item()),
+        effective_sp_change_channels=int(((eff_sp_delta_buf.abs() > 1e-6) & ev_alive_pre[:, :, None]).sum().item()),
+        lower_layer_drive_moves=int(((lower_drive_buf.abs() > 1e-6) & ev_alive_pre[:, :, None]).any(dim=2).sum().item()),
     )
 
     return AdoptedCommandReplay(
@@ -1553,6 +1583,11 @@ def record_adopted_replay(
         ),
         shadow_coverage=env.shadow_event_coverage(),
         summary=summary,
+        upper_adopted_mask=upper_mask_buf,
+        effective_sp=eff_sp_buf,
+        effective_sp_delta=eff_sp_delta_buf,
+        lower_drive_delta=lower_drive_buf,
+        inner_pv=inner_pv_buf,
     )
 
 
@@ -1694,6 +1729,9 @@ class WiringCoverageLedger:
                 accepted_intervention_channels=0,
                 requested_interventions=0,
                 clipped_intervention_ticks=0,
+                lower_layer_drive_moves=0,
+                lower_drive_move_ticks=0,
+                lower_drive_move_channels=0,
                 rl_gradient_updates=0,
                 rl_gradient_update_steps=0,
                 rl_update_observations=0,
@@ -1714,6 +1752,9 @@ class WiringCoverageLedger:
         accepted_intervention_channels: Optional[Sequence[int]] = None,
         requested_interventions: Optional[Sequence[int]] = None,
         clipped_intervention_ticks: Optional[Sequence[int]] = None,
+        lower_layer_drive_moves: Optional[Sequence[int]] = None,
+        lower_drive_move_ticks: Optional[Sequence[int]] = None,
+        lower_drive_move_channels: Optional[Sequence[int]] = None,
         rl_updated_mask: Optional[Union[torch.Tensor, Sequence[bool]]] = None,
         rl_gradient_steps: int = 0,
         wiring_ids: Optional[Sequence[str]] = None,
@@ -1799,6 +1840,21 @@ class WiringCoverageLedger:
             us["clipped_intervention_ticks"] += (
                 int(clipped_intervention_ticks[i]) if clipped_intervention_ticks is not None else 0
             )
+            ldm_i = (
+                int(lower_layer_drive_moves[i])
+                if lower_layer_drive_moves is not None
+                else (int(lower_drive_move_ticks[i]) if lower_drive_move_ticks is not None else 0)
+            )
+            ldm_ch_i = (
+                int(lower_drive_move_channels[i])
+                if lower_drive_move_channels is not None
+                else ldm_i
+            )
+            if ldm_i < 0 or ldm_ch_i < 0:
+                raise ValueError(f"Negative lower_layer_drive_moves count at unit {i}")
+            us["lower_layer_drive_moves"] += ldm_i
+            us["lower_drive_move_ticks"] += ldm_i
+            us["lower_drive_move_channels"] += ldm_ch_i
             if upd_list is not None:
                 us["rl_update_observations"] += 1
                 if upd_list[i]:
@@ -1838,11 +1894,38 @@ class WiringCoverageLedger:
         mvm_sub = problem.batch.c["mvm"][list(idxs)].detach().cpu() > 0.5  # (B, M)
         tot_ch_per_unit = [int(mvm_sub[i].sum().item()) * h for i in range(b)]
 
-        adp_nz_ch = replay.adopted_commands.abs() > float(intervention_tol)   # (B, H, M)
-        req_nz_ch = replay.requested_actions.abs() > float(intervention_tol)  # (B, H, M)
+        tol = float(intervention_tol)
+        req_nz_ch = (replay.requested_actions.abs() > tol) & alive_pre[:, :, None]  # (B, H, M)
+        adp_nz_ch = (
+            (replay.adopted_commands.abs() > tol)
+            & replay.upper_adopted_mask
+            & alive_pre[:, :, None]
+        )  # (B, H, M)
+        # When a channel has zero cross-tick delivery delay (`delay_ticks == 0`), an accepted
+        # upper-layer intervention on tick `t` can only occur on a tick where a nonzero command was
+        # requested (`accepted_interventions <= requested_interventions`, `acceptance_ratio <= 1.0`).
+        wspec = getattr(problem.batch, "wiring_spec", None)
+        if wspec is not None and hasattr(wspec, "delay_ticks"):
+            delay_canon = wspec.delay_ticks[list(idxs)].detach().cpu() > 0  # (B, M)
+            mv_perm = problem.batch.mv_perm
+            if mv_perm is not None:
+                mp_cpu = mv_perm.detach().cpu().long()
+                if mp_cpu.ndim == 1:
+                    has_delay_ch = delay_canon.index_select(-1, mp_cpu)
+                else:
+                    has_delay_ch = torch.gather(delay_canon, -1, mp_cpu[list(idxs)])
+            else:
+                has_delay_ch = delay_canon
+        else:
+            has_delay_ch = torch.zeros((b, m), dtype=torch.bool)
+        adp_nz_ch = torch.where(has_delay_ch[:, None, :], adp_nz_ch, adp_nz_ch & req_nz_ch)
+
         adp_nz_tick = adp_nz_ch.any(dim=2)                                    # (B, H)
         req_nz_tick = req_nz_ch.any(dim=2)                                    # (B, H)
-        clip_tick = replay.command_clipped_mask.any(dim=2)                    # (B, H)
+        clip_tick = (replay.command_clipped_mask & alive_pre[:, :, None]).any(dim=2)  # (B, H)
+        # Track lower-layer physical actuator/drive moves strictly separately from upper-layer interventions.
+        lower_nz_ch = (replay.lower_drive_delta.abs() > tol) & alive_pre[:, :, None]  # (B, H, M)
+        lower_nz_tick = lower_nz_ch.any(dim=2)                                        # (B, H)
 
         self.record_step_batch(
             execution_endpoints=eps,
@@ -1855,6 +1938,9 @@ class WiringCoverageLedger:
             accepted_intervention_channels=[int(adp_nz_ch[i].sum().item()) for i in range(b)],
             requested_interventions=[int(req_nz_tick[i].sum().item()) for i in range(b)],
             clipped_intervention_ticks=[int(clip_tick[i].sum().item()) for i in range(b)],
+            lower_layer_drive_moves=[int(lower_nz_tick[i].sum().item()) for i in range(b)],
+            lower_drive_move_ticks=[int(lower_nz_tick[i].sum().item()) for i in range(b)],
+            lower_drive_move_channels=[int(lower_nz_ch[i].sum().item()) for i in range(b)],
             rl_updated_mask=rl_updated_mask,
             rl_gradient_steps=rl_gradient_steps,
             wiring_ids=wids,
@@ -1886,6 +1972,9 @@ class WiringCoverageLedger:
                     "accepted_intervention_channels",
                     "requested_interventions",
                     "clipped_intervention_ticks",
+                    "lower_layer_drive_moves",
+                    "lower_drive_move_ticks",
+                    "lower_drive_move_channels",
                     "rl_gradient_updates",
                     "rl_gradient_update_steps",
                     "rl_update_observations",
@@ -1947,6 +2036,9 @@ class WiringCoverageLedger:
                 accepted_intervention_channels=int(u["accepted_intervention_channels"]),
                 requested_interventions=ri,
                 clipped_intervention_ticks=int(u["clipped_intervention_ticks"]),
+                lower_layer_drive_moves=int(u["lower_layer_drive_moves"]),
+                lower_drive_move_ticks=int(u["lower_drive_move_ticks"]),
+                lower_drive_move_channels=int(u["lower_drive_move_channels"]),
                 rl_gradient_updates=int(u["rl_gradient_updates"]),
                 rl_gradient_update_steps=int(u["rl_gradient_update_steps"]),
                 rl_update_observations=int(u["rl_update_observations"]),
@@ -1965,6 +2057,8 @@ class WiringCoverageLedger:
         tot_tt = sum(wt_ep[ep]["total_ticks"] for ep in EXECUTION_ENDPOINTS)
         tot_ai = sum(up_ep[ep]["accepted_interventions"] for ep in EXECUTION_ENDPOINTS)
         tot_ri = sum(up_ep[ep]["requested_interventions"] for ep in EXECUTION_ENDPOINTS)
+        tot_ldm = sum(up_ep[ep]["lower_layer_drive_moves"] for ep in EXECUTION_ENDPOINTS)
+        tot_ldm_ch = sum(up_ep[ep]["lower_drive_move_channels"] for ep in EXECUTION_ENDPOINTS)
         tot_rl = sum(up_ep[ep]["rl_gradient_updates"] for ep in EXECUTION_ENDPOINTS)
         return dict(
             schema=WIRING_COVERAGE_SCHEMA,
@@ -1983,9 +2077,194 @@ class WiringCoverageLedger:
                 writable_fraction_of_live=(round(tot_wt / float(tot_lt), 6) if tot_lt > 0 else None),
                 accepted_interventions=tot_ai,
                 requested_interventions=tot_ri,
+                lower_layer_drive_moves=tot_ldm,
+                lower_drive_move_ticks=tot_ldm,
+                lower_drive_move_channels=tot_ldm_ch,
                 rl_gradient_updates=tot_rl,
             ),
         )
+
+
+# ---------------------------------------------------------------------------
+# Optimizer-Driven RL Update Ledger Accounting (#558)
+# ---------------------------------------------------------------------------
+def derive_rl_participation_mask(
+    ep: Mapping[str, Any],
+    *,
+    optimizer_step_applied: bool,
+    adv_rms: Optional[float] = None,
+    grad_norm: Optional[float] = None,
+    per_unit: bool = True,
+) -> torch.Tensor:
+    """Derive per-unit (or per-trajectory) RL gradient participation strictly from rollout & optimizer facts.
+
+    A unit participates in an RL gradient update ONLY IF:
+      1. `optimizer_step_applied is True`,
+      2. the unit had `> 0` live writable decision ticks (`ep['ok']` on its group rows has `.any()`), AND
+      3. there is finite non-zero advantage/gradient signal (`adv_rms > 0` or `grad_norm > 0`, and
+         when present from `aio.m4.rl.update`, finite nonzero `_last_update_l1_per_traj`).
+
+    When remote write authority is disabled (`ep['ok'].sum() == 0`), returns all-`False` even if
+    `optimizer_step_applied=True`.
+    """
+    if "ok" not in ep:
+        raise KeyError("ep must contain 'ok' tensor from rollout")
+    ok_t = ep["ok"]
+    if not isinstance(ok_t, torch.Tensor) or ok_t.ndim < 2:
+        raise ValueError(f"ep['ok'] must be a tensor with ndim >= 2, got {type(ok_t).__name__}")
+    ng = int(ok_t.shape[0])
+    g = int(ep.get("groups", 1))
+    if g < 1 or (ng % g) != 0:
+        raise ValueError(f"Invalid ep['groups']={g} for ep['ok'].shape[0]={ng}")
+    n_base = ng // g
+    out_n = n_base if per_unit else ng
+
+    if not bool(optimizer_step_applied):
+        return torch.zeros((out_n,), dtype=torch.bool)
+
+    if adv_rms is not None or grad_norm is not None:
+        adv_f = 0.0 if adv_rms is None else float(adv_rms)
+        grad_f = 0.0 if grad_norm is None else float(grad_norm)
+        if not (math.isfinite(adv_f) and math.isfinite(grad_f)):
+            return torch.zeros((out_n,), dtype=torch.bool)
+        if not (adv_f > 0.0 or grad_f > 0.0):
+            return torch.zeros((out_n,), dtype=torch.bool)
+
+    ok_cpu = ok_t.detach().cpu().to(torch.float32)
+    ok_pos = torch.isfinite(ok_cpu) & (ok_cpu > 0.5)
+    tick_writable = ok_pos.any(dim=-1) if ok_pos.ndim >= 3 else ok_pos  # (ng, T)
+
+    scores = ep.get("scores")
+    if (
+        isinstance(scores, torch.Tensor)
+        and scores.ndim == 3
+        and tuple(scores.shape[:2]) == tuple(tick_writable.shape)
+        and int(scores.shape[2]) >= 5
+    ):
+        live_raw = scores[:, :, 4].detach().cpu()
+        tick_writable = tick_writable & torch.isfinite(live_raw) & (live_raw > 0.5)
+
+    traj_ok = tick_writable.any(dim=1)  # (ng,) bool
+
+    upd_l1 = ep.get("_last_update_l1_per_traj")
+    if isinstance(upd_l1, torch.Tensor):
+        l1_cpu = upd_l1.detach().cpu().reshape(-1).to(torch.float64)
+        if int(l1_cpu.numel()) == ng:
+            traj_ok = traj_ok & torch.isfinite(l1_cpu) & (l1_cpu > 0.0)
+
+    if per_unit:
+        return traj_ok.view(n_base, g).any(dim=1)
+    return traj_ok
+
+
+def record_rl_training_step(
+    ledger: WiringCoverageLedger,
+    problem: FrozenProblem,
+    ep: Mapping[str, Any],
+    *,
+    optimizer_step_applied: bool,
+    adv_rms: float = 0.0,
+    grad_norm: float = 0.0,
+    unit_indices: Optional[Sequence[int]] = None,
+    replay: Optional[AdoptedCommandReplay] = None,
+    intervention_tol: float = 1e-6,
+) -> torch.Tensor:
+    """Record one real RL training step into `ledger` using optimizer-derived participation.
+
+    Computes `rl_updated_mask` strictly via `derive_rl_participation_mask(...)` from actual rollout
+    write-authority (`ep['ok']`), `optimizer_step_applied`, and finite non-zero `adv_rms`/`grad_norm`.
+    Returns the per-unit boolean `rl_updated_mask` (`(B,)` on CPU).
+    """
+    idx_tup = _normalize_indices(problem.n_units, unit_indices)
+    b = len(idx_tup)
+    rl_mask = derive_rl_participation_mask(
+        ep,
+        optimizer_step_applied=bool(optimizer_step_applied),
+        adv_rms=float(adv_rms),
+        grad_norm=float(grad_norm),
+        per_unit=True,
+    )
+    if int(rl_mask.numel()) != b:
+        raise ValueError(
+            f"Rollout base unit count {int(rl_mask.numel())} != len(unit_indices) {b}"
+        )
+    rl_steps = 1 if (bool(optimizer_step_applied) and bool(rl_mask.any().item())) else 0
+
+    if replay is not None:
+        ledger.record_replay(
+            replay,
+            problem,
+            rl_updated_mask=rl_mask,
+            rl_gradient_steps=rl_steps,
+            intervention_tol=intervention_tol,
+        )
+        return rl_mask
+
+    ok_cpu = ep["ok"].detach().cpu().to(torch.float32)
+    ng = int(ok_cpu.shape[0])
+    g = int(ep.get("groups", 1))
+    t = int(ok_cpu.shape[1])
+    m = int(ok_cpu.shape[2]) if ok_cpu.ndim >= 3 else int(problem.nmv)
+    ok_pos = (
+        (torch.isfinite(ok_cpu) & (ok_cpu > 0.5)).view(b, g, t, m)
+        if ok_cpu.ndim >= 3
+        else (torch.isfinite(ok_cpu) & (ok_cpu > 0.5)).view(b, g, t, 1).expand(b, g, t, m)
+    )
+
+    scores = ep.get("scores")
+    if isinstance(scores, torch.Tensor) and scores.ndim == 3 and int(scores.shape[0]) == ng and int(scores.shape[2]) >= 5:
+        sc_cpu = scores.detach().cpu()
+        live_bg = (torch.isfinite(sc_cpu[:, :, 4]) & (sc_cpu[:, :, 4] > 0.5)).view(b, g, t)
+        tripped_bg = (sc_cpu[:, :, 3] > 0.5).view(b, g, t).any(dim=2)
+    else:
+        live_bg = torch.ones((b, g, t), dtype=torch.bool)
+        tripped_bg = torch.zeros((b, g), dtype=torch.bool)
+
+    writable_ch_bg = ok_pos & live_bg[:, :, :, None]
+    writable_tick_bg = writable_ch_bg.any(dim=-1)
+
+    tol = float(intervention_tol)
+    cmd_t = ep.get("cmd")
+    mu_t = ep.get("mu")
+    if isinstance(cmd_t, torch.Tensor) and tuple(cmd_t.shape) == (ng, t, m):
+        cmd_bg = cmd_t.detach().cpu().to(torch.float32).view(b, g, t, m)
+        adp_nz_ch = (cmd_bg.abs() > tol) & writable_ch_bg
+    else:
+        cmd_bg = None
+        adp_nz_ch = torch.zeros((b, g, t, m), dtype=torch.bool)
+    if isinstance(mu_t, torch.Tensor) and tuple(mu_t.shape) == (ng, t, m):
+        mu_bg = mu_t.detach().cpu().to(torch.float32).view(b, g, t, m)
+        req_nz_ch = ((mu_bg.abs() > tol) | adp_nz_ch) & live_bg[:, :, :, None]
+    else:
+        req_nz_ch = adp_nz_ch
+    adp_nz_tick = adp_nz_ch.any(dim=-1)
+    req_nz_tick = req_nz_ch.any(dim=-1)
+
+    eps = [problem.execution_endpoints[i] for i in idx_tup]
+    wids = [problem.wiring_id[i] for i in idx_tup]
+    dt_vals = [float(problem.handover_dt[i].item()) for i in idx_tup]
+    alive0 = [not bool(problem.handover_pre_dead_mask[i].item()) for i in idx_tup]
+    mvm_sub = problem.batch.c["mvm"][list(idx_tup)].detach().cpu() > 0.5
+    tot_ch_per_unit = [int(mvm_sub[i].sum().item()) * g * t for i in range(b)]
+
+    ledger.record_step_batch(
+        execution_endpoints=eps,
+        writable_ticks=[int(writable_tick_bg[i].sum().item()) for i in range(b)],
+        live_ticks=[int(live_bg[i].sum().item()) for i in range(b)],
+        total_ticks=[g * t] * b,
+        writable_channel_ticks=[int(writable_ch_bg[i].sum().item()) for i in range(b)],
+        total_channel_ticks=tot_ch_per_unit,
+        accepted_interventions=[int(adp_nz_tick[i].sum().item()) for i in range(b)],
+        accepted_intervention_channels=[int(adp_nz_ch[i].sum().item()) for i in range(b)],
+        requested_interventions=[int(req_nz_tick[i].sum().item()) for i in range(b)],
+        rl_updated_mask=rl_mask,
+        rl_gradient_steps=rl_steps,
+        wiring_ids=wids,
+        tripped_mask=tripped_bg.any(dim=1),
+        alive_at_handover=alive0,
+        dt=dt_vals,
+    )
+    return rl_mask
 
 
 __all__ = [
@@ -2002,10 +2281,12 @@ __all__ = [
     "compare_policies_on_problem",
     "compute_problem_sha256",
     "compute_schedule_fingerprint",
+    "derive_rl_participation_mask",
     "freeze_arena_problem",
     "generate_frozen_problem",
     "normalize_execution_endpoint",
     "record_adopted_replay",
+    "record_rl_training_step",
     "resolve_unit_execution_endpoints",
     "resolve_unit_wiring_ids",
     "resolve_unit_wiring_roles",

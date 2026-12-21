@@ -591,6 +591,96 @@ def _permute_mv(a_canon: torch.Tensor, mv_perm: Optional[torch.Tensor]) -> torch
     return torch.gather(a_canon, -1, perm)
 
 
+def _permute_cv(y_canon: torch.Tensor, row_perm: Optional[torch.Tensor]) -> torch.Tensor:
+    """Map canonical-order CV trajectories `(B, C)` into public permuted CV order."""
+    if row_perm is None:
+        return y_canon
+    perm = row_perm.to(device=y_canon.device, dtype=torch.long)
+    if perm.ndim == 1:
+        return y_canon.index_select(-1, perm)
+    return torch.gather(y_canon, -1, perm)
+
+
+_NEUTRAL_DIM_UNITS: frozenset[str] = frozenset({"", "norm", "normalized", "unitless", "1"})
+
+
+def _wiring_same_dim_readback_mask_pub(
+    batch: ProcessBatch,
+    *,
+    device: torch.device,
+) -> Optional[torch.Tensor]:
+    """Return `(B, M)` bool mask in public MV order indicating wired channels whose readback shares
+    the same physical dimension as the commanded target in `mv_pos` (#558).
+
+    Zero plant-name branching; inspects `batch.wiring_spec` roles, readback sources, and units only:
+      - Unwired (`batch.wiring_spec is None`): returns `None` (100% bit-identical legacy path).
+      - `direct_actuator` with `readback_source in ("actuator_pos", "pid_output")` -> `True`.
+      - `built_in_sp` with `readback_source == "sp_readback"` and compatible physical unit -> `True`.
+      - `outer_pi_sp` (any readback: `sp_readback` confirms SP rather than actuator execution and
+        differs in physical dimension from `mv_pos`, while `actuator_pos`/`pid_output` is in
+        actuator dimension vs SP target), `unknown`, or `readback_source == "none"` -> `False`
+        (marked missing so incompatible dimensions are never subtracted).
+    """
+    wspec = getattr(batch, "wiring_spec", None)
+    if wspec is None:
+        return None
+    from hflash.wiring import (
+        READBACK_ACTUATOR_POS,
+        READBACK_PID_OUTPUT,
+        READBACK_SP_READBACK,
+        ROLE_BUILT_IN_SP,
+        ROLE_DIRECT_ACTUATOR,
+    )
+
+    role = wspec.role_id.to(device=device)
+    rb = wspec.readback_source_id.to(device=device)
+    same_dim_direct = (role == ROLE_DIRECT_ACTUATOR) & (
+        (rb == READBACK_ACTUATOR_POS) | (rb == READBACK_PID_OUTPUT)
+    )
+    same_dim_builtin = (role == ROLE_BUILT_IN_SP) & (rb == READBACK_SP_READBACK)
+    if bool(same_dim_builtin.any().item()):
+        w_units = getattr(wspec, "write_units", ())
+        p_caps = getattr(wspec, "port_capabilities", ())
+        n_b, nmv = int(role.shape[0]), int(role.shape[1])
+        unit_ok = torch.ones((n_b, nmv), dtype=torch.bool)
+        for u_i in range(min(n_b, len(w_units), len(p_caps))):
+            wu_row = w_units[u_i]
+            pc_row = p_caps[u_i]
+            for j in range(min(nmv, len(wu_row), len(pc_row))):
+                wu = str(wu_row[j]).strip().lower()
+                pu = str(getattr(pc_row[j], "unit", "")).strip().lower()
+                if (wu not in _NEUTRAL_DIM_UNITS) and (pu not in _NEUTRAL_DIM_UNITS) and (wu != pu):
+                    unit_ok[u_i, j] = False
+        same_dim_builtin = same_dim_builtin & unit_ok.to(device=device)
+
+    same_dim_canon = same_dim_direct | same_dim_builtin
+    return _permute_mv(same_dim_canon, batch.mv_perm).to(device=device, dtype=torch.bool)
+
+
+def _wiring_pre_step_auth_pub(
+    batch: ProcessBatch,
+    state: SimState,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> Optional[torch.Tensor]:
+    """Compute pre-step known remote write authority `(B, M)` in public MV order from `SimState.wiring_state`.
+
+    Reads ONLY pre-step authorization flags (`remote_auth & ~local_manual`) — NEVER post-step
+    accept/reject receipts — and returns `None` when `batch.wiring_spec is None`.
+    """
+    if getattr(batch, "wiring_spec", None) is None:
+        return None
+    ws = getattr(state, "wiring_state", None)
+    if ws is None:
+        return None
+    w_auth_canon = (
+        ws.remote_auth.to(device=device, dtype=torch.bool)
+        & (~ws.local_manual.to(device=device, dtype=torch.bool))
+    )
+    return _permute_mv(w_auth_canon, batch.mv_perm).to(device=device, dtype=dtype)
+
+
 def _clip_sent_prev_req(
     batch: ProcessBatch,
     u_pre_canon: torch.Tensor,
@@ -1135,6 +1225,7 @@ class HflashPretrainArena:
         # 8-metric contract & per-step command/loss breakdown buffers (updated on every step()).
         z_b = torch.zeros(self.b, device=out_dev, dtype=torch.float32)
         z_bm = torch.zeros((self.b, self.m), device=out_dev, dtype=torch.float32)
+        z_bc = torch.zeros((self.b, self.c), device=out_dev, dtype=torch.float32)
         self.last_max_viol = z_b.clone()
         self.last_any_viol = torch.zeros(self.b, device=out_dev, dtype=torch.bool)
         self.last_econ_cost = z_b.clone()
@@ -1151,8 +1242,15 @@ class HflashPretrainArena:
         self.last_spec_all_in_band = z_b.clone()
         self.last_reachable_ref_in_band_frac = z_b.clone()
         self.last_reachable_ref_all_in_band = z_b.clone()
+        self.last_write_authority = z_bm.clone()
         self.last_requested_action = z_bm.clone()
         self.last_adopted_command = z_bm.clone()
+        self.last_upper_adopted_command = z_bm.clone()
+        self.last_upper_adopted_mask = torch.zeros((self.b, self.m), device=out_dev, dtype=torch.bool)
+        self.last_effective_sp = z_bm.clone()
+        self.last_effective_sp_delta = z_bm.clone()
+        self.last_lower_drive_delta = z_bm.clone()
+        self.last_inner_pv = z_bc.clone()
         self.last_adopted_u = z_bm.clone()
         self.last_achieved_xv = z_bm.clone()
         self._init_shadow_event_tracking()
@@ -2401,6 +2499,8 @@ class HflashPretrainArena:
         prior_mask: Optional[torch.Tensor] = None,
         compute_static: bool = False,
         compute_spec: bool = False,
+        batch: Optional[ProcessBatch] = None,
+        state: Optional[SimState] = None,
     ) -> tuple[
         torch.Tensor,
         dict[str, torch.Tensor],
@@ -2583,6 +2683,14 @@ class HflashPretrainArena:
             mv_norm_init=mv_norm_init,
         )
 
+        w_batch = self._batch if batch is None else batch
+        w_state = getattr(self, "_state", None) if state is None else state
+        same_dim_pub: Optional[torch.Tensor] = None
+        if w_batch is not None:
+            sd_m = _wiring_same_dim_readback_mask_pub(w_batch, device=dev)
+            if sd_m is not None and int(sd_m.shape[0]) == n_b:
+                same_dim_pub = sd_m
+
         mv_ach_raw = obs.get("mv_achieved")
         if mv_ach_raw is not None:
             mv_ach = mv_ach_raw.to(device=dev, dtype=f64)
@@ -2591,6 +2699,11 @@ class HflashPretrainArena:
             read_ok = (
                 ach_known_raw.to(device=dev, dtype=f64) if ach_known_raw is not None else mv_mask
             ) * mv_mask
+            if same_dim_pub is not None:
+                # Only compute execution deviation when readback shares the physical dimension of
+                # `mv_pos`; mark cross-dimensional / missing readbacks as missing (`0.0`, #558).
+                read_ok = read_ok * same_dim_pub.to(f64)
+                ach_norm = torch.where(same_dim_pub, ach_norm, q_norm)
             gap = (q_norm - ach_norm) * read_ok
             mv_sat_raw = obs.get("mv_sat")
             if mv_sat_raw is not None:
@@ -2608,6 +2721,12 @@ class HflashPretrainArena:
         mv_lim_raw = obs.get("mv_lim_conflict")
         lim_conflict = mv_lim_raw.to(device=dev, dtype=f64) if mv_lim_raw is not None else z_mv
         write_auth = mv_movable.to(f64) * (1.0 - lim_conflict).clamp(0.0, 1.0)
+        # Intersect strictly with pre-step known wiring remote write authority (`remote_auth & ~local_manual`)
+        # when wired (`wiring_spec is not None`), NEVER reading post-step receipts (#558).
+        if w_batch is not None and w_state is not None:
+            w_auth_pub = _wiring_pre_step_auth_pub(w_batch, w_state, device=dev, dtype=f64)
+            if w_auth_pub is not None and int(w_auth_pub.shape[0]) == n_b:
+                write_auth = write_auth * w_auth_pub
         ok_mv = mv_mask
         role_mv = mv_mask
 
@@ -2775,6 +2894,8 @@ class HflashPretrainArena:
                 prior_mask=prior_mask,
                 compute_static=True,
                 compute_spec=True,
+                batch=batch,
+                state=st,
             )
             assert spec_t is not None and prior_t is not None and dt_out is not None
             return (
@@ -2901,7 +3022,14 @@ class HflashPretrainArena:
             _,
             _,
             _,
-        ) = self._encode_obs(obs_cur, zero_req, is_cold_start=True, frame_state=frame_st)
+        ) = self._encode_obs(
+            obs_cur,
+            zero_req,
+            is_cold_start=True,
+            frame_state=frame_st,
+            batch=batch,
+            state=st,
+        )
         full_hist[:, 0] = row0
 
         # Optional incremental PI overlay on open-loop stable units.
@@ -2975,6 +3103,8 @@ class HflashPretrainArena:
                 frame_state=frame_st,
                 prior_mask=prior_mask,
                 compute_static=is_last,
+                batch=batch,
+                state=st,
             )
             full_hist[:, k + 1] = row_k
 
@@ -3206,12 +3336,21 @@ class HflashPretrainArena:
         act = action.to(device=sim_dev, dtype=f32).clamp(-1.0, 1.0)
         dead_sim = self.dead.to(device=sim_dev, dtype=torch.bool)
         mob_sim = self.mob.to(device=sim_dev, dtype=f32)
+        w_auth_pre = _wiring_pre_step_auth_pub(self._batch, self._state, device=sim_dev, dtype=f32)
+        if w_auth_pre is not None:
+            mob_sim = mob_sim * w_auth_pre
         active = (~dead_sim).to(f32)
         req = act * active[:, None] * mob_sim
 
         u0 = self._state.u
         xv0 = self._state.xv
         sp_pre = self._state.target.clone()
+        ws_before = getattr(self._state, "wiring_state", None)
+        eff_sp_before = (
+            ws_before.effective_sp.to(device=sim_dev, dtype=torch.float64).clone()
+            if ws_before is not None
+            else None
+        )
 
         new_st, out = hflash_step(
             self._batch,
@@ -3347,17 +3486,76 @@ class HflashPretrainArena:
         self.last_cmd_pen = torch.nan_to_num(cmd_pen * active, nan=0.0, posinf=0.0, neginf=0.0).to(device=out_dev, dtype=f32)
 
         mvm_pub = _permute_mv(mvm, self._batch.mv_perm)
-        adopted_delta_canon = ((new_st.u - u0).to(f32) / slew_nom) * mvm
-        adopted_cmd_pub = (
-            _permute_mv(adopted_delta_canon, self._batch.mv_perm)
-            * active[:, None]
-            * (mob_sim > 0.5).to(f32)
-            * mvm_pub
-        )
+        lower_drive_delta_canon = ((new_st.u - u0).to(f32) / slew_nom) * mvm * active[:, None]
+        lower_drive_delta_pub = _permute_mv(lower_drive_delta_canon, self._batch.mv_perm) * mvm_pub
+        ws_after = getattr(new_st, "wiring_state", None)
+        if self._batch.wiring_spec is not None and ws_after is not None:
+            from hflash.wiring import ROLE_OUTER_PI_SP
+
+            wspec = self._batch.wiring_spec
+            role_id_c = wspec.role_id.to(device=sim_dev)
+            is_outer_c = (role_id_c == ROLE_OUTER_PI_SP) & (mvm > 0.5)
+            adopted_mask_c = (
+                ws_after.adopted_mask.to(device=sim_dev, dtype=torch.bool)
+                & (mvm > 0.5)
+                & (~dead_sim)[:, None]
+            )
+            eff_sp_after_f64 = ws_after.effective_sp.to(device=sim_dev, dtype=torch.float64)
+            eff_sp_before_f64 = eff_sp_before if eff_sp_before is not None else eff_sp_after_f64
+            eff_sp_delta_f64 = (
+                (eff_sp_after_f64 - eff_sp_before_f64)
+                * mvm.to(torch.float64)
+                * active[:, None].to(torch.float64)
+            )
+            w_off = wspec.write_offset.to(device=sim_dev, dtype=torch.float64).abs()
+            w_scl = wspec.write_scale.to(device=sim_dev, dtype=torch.float64).clamp_min(1e-12)
+            roundtrip_eps = 4.0 * 1.1920929e-7 * (w_off / w_scl)
+            eff_sp_delta_f64 = torch.where(
+                eff_sp_delta_f64.abs() <= roundtrip_eps,
+                torch.zeros_like(eff_sp_delta_f64),
+                eff_sp_delta_f64,
+            )
+            eff_sp_delta_c = eff_sp_delta_f64.to(f32)
+            sp_norm_delta_c = (eff_sp_delta_f64 / slew_nom.to(torch.float64)).to(f32)
+            # Strictly separate upper-layer adopted command from lower-layer inner-PI valve travel (#558):
+            # - outer_pi_sp channels: normalized effective SP increment masked by adopted_mask (0 when SP unchanged)
+            # - direct_actuator / built_in_sp / unknown channels: realized actuator/SP delta masked by adopted_mask
+            upper_cmd_c = torch.where(
+                is_outer_c,
+                sp_norm_delta_c,
+                lower_drive_delta_canon,
+            ) * adopted_mask_c.to(f32)
+            upper_adopted_mask_pub = _permute_mv(adopted_mask_c, self._batch.mv_perm)
+            upper_adopted_cmd_pub = _permute_mv(upper_cmd_c, self._batch.mv_perm) * mvm_pub
+            eff_sp_pub = (
+                _permute_mv(ws_after.effective_sp.to(device=sim_dev, dtype=f32), self._batch.mv_perm)
+                * mvm_pub
+            )
+            eff_sp_delta_pub = _permute_mv(eff_sp_delta_c, self._batch.mv_perm) * mvm_pub
+        else:
+            upper_adopted_mask_pub = (~dead_sim)[:, None] & (mob_sim > 0.5) & (mvm_pub > 0.5)
+            upper_adopted_cmd_pub = lower_drive_delta_pub * (mob_sim > 0.5).to(f32)
+            eff_sp_pub = torch.zeros_like(lower_drive_delta_pub)
+            eff_sp_delta_pub = torch.zeros_like(lower_drive_delta_pub)
+
+        self.last_write_authority = (mob_sim * active[:, None]).to(device=out_dev, dtype=f32)
         self.last_requested_action = action.to(device=out_dev, dtype=f32).clone()
-        self.last_adopted_command = torch.nan_to_num(adopted_cmd_pub, nan=0.0, posinf=0.0, neginf=0.0).to(
+        upper_adopted_clean = torch.nan_to_num(upper_adopted_cmd_pub, nan=0.0, posinf=0.0, neginf=0.0).to(
             device=out_dev, dtype=f32
         )
+        self.last_upper_adopted_command = upper_adopted_clean
+        self.last_adopted_command = upper_adopted_clean.clone()
+        self.last_upper_adopted_mask = upper_adopted_mask_pub.to(device=out_dev, dtype=torch.bool)
+        self.last_effective_sp = torch.nan_to_num(eff_sp_pub, nan=0.0, posinf=0.0, neginf=0.0).to(
+            device=out_dev, dtype=f32
+        )
+        self.last_effective_sp_delta = torch.nan_to_num(eff_sp_delta_pub, nan=0.0, posinf=0.0, neginf=0.0).to(
+            device=out_dev, dtype=f32
+        )
+        self.last_lower_drive_delta = torch.nan_to_num(lower_drive_delta_pub, nan=0.0, posinf=0.0, neginf=0.0).to(
+            device=out_dev, dtype=f32
+        )
+        self.last_inner_pv = _permute_cv(new_st.yt.to(f32), self._batch.row_perm).to(device=out_dev, dtype=f32)
         self.last_adopted_u = _permute_mv(new_st.u.to(f32), self._batch.mv_perm).to(device=out_dev, dtype=f32)
         self.last_achieved_xv = _permute_mv(new_st.xv.to(f32), self._batch.mv_perm).to(device=out_dev, dtype=f32)
 
@@ -3411,6 +3609,8 @@ class HflashPretrainArena:
             frame_state=cur_frame,
             compute_static=False,
             compute_spec=True,
+            batch=self._batch,
+            state=self._state,
         )
         self._cv_tol0 = next_frame["cv_tol0"]
         self._cv_tol0_init = next_frame["cv_tol0_init"]

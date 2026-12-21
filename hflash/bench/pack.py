@@ -318,10 +318,20 @@ def freeze_pack(
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     has_mech = any(len(b.mech_groups) > 0 for b in batch_list)
+    has_wiring = any(b.wiring_spec is not None for b in batch_list)
+    if has_wiring:
+        for w_idx, b in enumerate(batch_list):
+            if b.wiring_spec is not None and not callable(getattr(b.wiring_spec, "to_pack_dict", None)):
+                raise ValueError(
+                    f"Refusing to silently drop unsupported wiring_spec of type "
+                    f"{type(b.wiring_spec).__name__!r} in freeze_pack window {w_idx}: "
+                    f"expected an object providing to_pack_dict()"
+                )
     plant_generators = _collect_compositional_generators(batch_list) if has_mech else {}
 
-    # Delegate to mech_builder.freeze_mech when requested for mechanistic packs (never silently switch format on error; #526)
-    mb = _try_mech_builder() if (has_mech and use_mech_builder) else None
+    # Delegate to mech_builder.freeze_mech when requested for unwired mechanistic packs (never silently switch format on error; #526).
+    # Wired mechanistic packs use pack_v1 so CompiledWiring tensors + metadata are losslessly preserved and SHA-256 covered.
+    mb = _try_mech_builder() if (has_mech and use_mech_builder and not has_wiring) else None
     if mb is not None and hasattr(mb, "freeze_mech") and hasattr(mb, "thaw_mech"):
         sanitized_meta = _sanitize_json_meta(dict(meta)) if meta is not None else None
         if sanitized_meta is not None:
@@ -413,6 +423,33 @@ def freeze_pack(
             for pk in ("cv_offset", "cv_scale", "mv_offset", "mv_scale"):
                 arr[f"{pre}/phys_map/{pk}"] = phys_map[pk].detach().cpu().numpy()
 
+        has_wiring_w = b.wiring_spec is not None
+        if has_wiring_w:
+            w_pack = b.wiring_spec.to_pack_dict()  # type: ignore[union-attr]
+            w_tensors = w_pack.get("tensors")
+            if not isinstance(w_tensors, Mapping):
+                raise ValueError(
+                    f"CompiledWiring.to_pack_dict() returned malformed 'tensors' in freeze_pack window {w_idx}"
+                )
+            w_tkeys = sorted(str(tk) for tk in w_tensors.keys())
+            for tk in w_tkeys:
+                arr[f"{pre}/wiring__{tk}"] = np.asarray(w_tensors[tk])
+            w_meta_payload = {
+                "schema": w_pack.get("schema", "hflash-compiled-wiring/1.0"),
+                "batch_size": int(w_pack["batch_size"]),
+                "nmv": int(w_pack["nmv"]),
+                "dtype": str(w_pack["dtype"]),
+                "tensor_keys": w_tkeys,
+                "meta": w_pack["meta"],
+            }
+            if isinstance(w_pack.get("meta"), Mapping) and isinstance(w_pack["meta"].get("point_table"), Mapping):
+                w_meta_payload["point_table_schema"] = str(
+                    w_pack["meta"]["point_table"].get("schema_version", "hflash-point-table/1.0")
+                )
+            arr[f"{pre}/wiring_meta_json"] = np.frombuffer(
+                dumps_strict(w_meta_payload).encode("utf-8"), dtype=np.uint8
+            )
+
         mech_descs: list[dict[str, Any]] = []
         for g_idx, g in enumerate(b.mech_groups):
             gp = f"{pre}/mg{g_idx}"
@@ -430,35 +467,37 @@ def freeze_pack(
             for attr in ("idx", "din", "chan", "wbase", "wscale", "rlo", "rspan", "orow", "P", "x0"):
                 arr[f"{gp}/{attr}"] = getattr(g, attr).detach().cpu().numpy()
 
-        head["w"].append(
-            {
-                "n": int(b.n),
-                "dims": [int(b.ncv), int(b.nmv), int(b.nd), int(b.nq)],
-                "dtype": str(b.dtype),
-                "s0": int(b.s0),
-                "dmax": int(b.dmax),
-                "seed_int": None if isinstance(b.seed, torch.Tensor) else int(b.seed),
-                "blind": bool(b.blind),
-                "row_names": list(b.row_names),
-                "mv_names": list(b.mv_names),
-                "lay": {q: [a, e, list(s)] for q, (a, e, s) in b.lay.items()},
-                "tlay": {q: [a, e, list(s)] for q, (a, e, s) in b.tlay.items()},
-                "P_desc": p_desc,
-                "T_desc": t_desc,
-                "c_keys": c_keys,
-                "start_keys": s_keys,
-                "has_tgt_ramp": b.tgt_ramp is not None,
-                "has_row_perm": b.row_perm is not None,
-                "has_mv_perm": b.mv_perm is not None,
-                "has_family_id": b.family_id is not None,
-                "has_faults": has_faults,
-                "has_cap": has_cap,
-                "cap_fields": (list(_CAP_SPEC_FIELDS) if has_cap else []),
-                "has_phys_map": has_phys_map,
-                "mech_groups": mech_descs,
-                "meta": _sanitize_json_meta(b.meta) or {},
-            }
-        )
+        w_entry: dict[str, Any] = {
+            "n": int(b.n),
+            "dims": [int(b.ncv), int(b.nmv), int(b.nd), int(b.nq)],
+            "dtype": str(b.dtype),
+            "s0": int(b.s0),
+            "dmax": int(b.dmax),
+            "seed_int": None if isinstance(b.seed, torch.Tensor) else int(b.seed),
+            "blind": bool(b.blind),
+            "row_names": list(b.row_names),
+            "mv_names": list(b.mv_names),
+            "lay": {q: [a, e, list(s)] for q, (a, e, s) in b.lay.items()},
+            "tlay": {q: [a, e, list(s)] for q, (a, e, s) in b.tlay.items()},
+            "P_desc": p_desc,
+            "T_desc": t_desc,
+            "c_keys": c_keys,
+            "start_keys": s_keys,
+            "has_tgt_ramp": b.tgt_ramp is not None,
+            "has_row_perm": b.row_perm is not None,
+            "has_mv_perm": b.mv_perm is not None,
+            "has_family_id": b.family_id is not None,
+            "has_faults": has_faults,
+            "has_cap": has_cap,
+            "cap_fields": (list(_CAP_SPEC_FIELDS) if has_cap else []),
+            "has_phys_map": has_phys_map,
+            "mech_groups": mech_descs,
+            "meta": _sanitize_json_meta(b.meta) or {},
+        }
+        # Only stamp has_wiring when wiring_spec is present so unwired packs stay 100% bit-identical (zero hash drift).
+        if has_wiring_w:
+            w_entry["has_wiring"] = True
+        head["w"].append(w_entry)
 
     arr["__head__"] = np.frombuffer(dumps_strict(head).encode("utf-8"), dtype=np.uint8)
     buf = io.BytesIO()
@@ -751,36 +790,67 @@ def thaw_pack(
                     for pk in ("cv_offset", "cv_scale", "mv_offset", "mv_scale")
                 }
 
-            batches.append(
-                ProcessBatch(
-                    n=int(wh["n"]),
-                    dims=tuple(int(x) for x in wh["dims"]),  # type: ignore[arg-type]
-                    P=P,
-                    lay=lay,
-                    T=T,
-                    tlay=tlay,
-                    c=c,
-                    start=start,
-                    seg_k=seg_k,
-                    kinds=kinds,
-                    ramp=ramp,
-                    hold_k=hold_k,
-                    k_first=k_first,
-                    settled_k=settled_k,
-                    tgt_ramp=tgt_ramp,
-                    s0=int(wh["s0"]),
-                    dmax=int(wh["dmax"]),
-                    seed=seed,
-                    mech_groups=mech_groups,
-                    faults=faults,
-                    cap=cap,
-                    row_perm=row_perm,
-                    mv_perm=mv_perm,
-                    blind=bool(wh["blind"]),
-                    row_names=wh["row_names"],
-                    mv_names=wh["mv_names"],
-                    family_id=family_id,
-                    meta=w_meta,
-                )
+            batch_obj = ProcessBatch(
+                n=int(wh["n"]),
+                dims=tuple(int(x) for x in wh["dims"]),  # type: ignore[arg-type]
+                P=P,
+                lay=lay,
+                T=T,
+                tlay=tlay,
+                c=c,
+                start=start,
+                seg_k=seg_k,
+                kinds=kinds,
+                ramp=ramp,
+                hold_k=hold_k,
+                k_first=k_first,
+                settled_k=settled_k,
+                tgt_ramp=tgt_ramp,
+                s0=int(wh["s0"]),
+                dmax=int(wh["dmax"]),
+                seed=seed,
+                mech_groups=mech_groups,
+                faults=faults,
+                cap=cap,
+                row_perm=row_perm,
+                mv_perm=mv_perm,
+                blind=bool(wh["blind"]),
+                row_names=wh["row_names"],
+                mv_names=wh["mv_names"],
+                family_id=family_id,
+                meta=w_meta,
             )
+
+            has_wiring_w = bool(wh.get("has_wiring", False))
+            wiring_meta_key = f"{pre}/wiring_meta_json"
+            wiring_t_prefix = f"{pre}/wiring__"
+            wiring_t_files = [k for k in z.files if k.startswith(wiring_t_prefix)]
+            if has_wiring_w or (wiring_meta_key in z.files) or wiring_t_files:
+                if wiring_meta_key not in z.files:
+                    raise ValueError(
+                        f"Corrupt/incomplete CompiledWiring in pack window {w_idx}: missing {wiring_meta_key}"
+                    )
+                w_meta_raw = json.loads(bytes(z[wiring_meta_key]).decode("utf-8"))
+                req_tkeys = list(w_meta_raw.get("tensor_keys") or [])
+                if not req_tkeys:
+                    req_tkeys = [k[len(wiring_t_prefix) :] for k in sorted(wiring_t_files)]
+                missing_wt = [tk for tk in req_tkeys if f"{wiring_t_prefix}{tk}" not in z.files]
+                if missing_wt:
+                    raise ValueError(
+                        f"Corrupt/incomplete CompiledWiring in pack window {w_idx}: missing tensors {missing_wt}"
+                    )
+                from hflash.wiring import CompiledWiring
+
+                w_pack_in = {
+                    "schema": w_meta_raw.get("schema"),
+                    "batch_size": w_meta_raw["batch_size"],
+                    "nmv": w_meta_raw["nmv"],
+                    "dtype": w_meta_raw.get("dtype", wh["dtype"]),
+                    "tensors": {tk: z[f"{wiring_t_prefix}{tk}"] for tk in req_tkeys},
+                    "meta": w_meta_raw["meta"],
+                }
+                compiled_w = CompiledWiring.from_pack_dict(w_pack_in, device=dev, dtype=dt)
+                batch_obj = batch_obj.with_wiring(compiled_w)
+
+            batches.append(batch_obj)
         return batches, head
