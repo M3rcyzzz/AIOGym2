@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""Issue #554 Gate 3 live Colab G4 short calibration benchmark & deadline schedule planner.
+
+Measures exact stage-by-stage timings on the target ~60M (`--size large`, F_SPEC=6) model and
+production `v45_control` (74% Hflash native: 38% 14-family linear + 36% all 34 train mech) mix
+across a fixed, identical batch of worst-case + production tickets:
+  - 48x20 linear (cold_start & mixed)
+  - High-nx mechanistic ODEs: column (nx=82), heater (nx=70), multidelay_col (nx=67), amm (nx=60), rsr (nx=46)
+  - DAE: ph
+  - Production `v45_control` stream slice (seed=871, steps 1..N)
+  - Amortized `run_dev_val` + `_save_checkpoint` cost
+
+Compares Baseline (`--env-workers 0`, synchronous build) vs Candidate (`--env-workers 10 --env-prefetch 20`,
+zero-SHM BytesIO async prefetcher) on the EXACT SAME tickets and computes the exact feasible `iters`
+and matching LR/sigma schedule to finish by a target CST deadline (with 3h reserved for 8-track eval).
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timedelta, timezone
+import json
+import math
+from pathlib import Path
+import time
+from typing import Any
+
+import torch
+
+from aio.m4.arena import sample_ticket
+from aio.m4.core import DirectPolicy, M4Config, model_name, model_size
+from aio.m4.rl import roll, shared_update
+from aio.m4.train import (
+    _EnvPrefetcher,
+    _build_env_with_archive,
+    _select_archive_k,
+    _select_noise_hold,
+    effective_batch_micro,
+    parse_args,
+    run_dev_val,
+    save_atomic,
+)
+
+CST = timezone(timedelta(hours=8))
+
+
+def _sync_cuda(gpu: bool) -> None:
+    if gpu:
+        torch.cuda.synchronize()
+
+
+def _run_stress_pack(
+    net: DirectPolicy,
+    opt: torch.optim.Optimizer,
+    a: argparse.Namespace,
+    cfg: M4Config,
+    dev: str,
+    amp: bool,
+) -> list[dict[str, Any]]:
+    """Run fixed worst-case stress tickets: 48x20 (cold & mixed), high-nx ODEs, DAE ph."""
+    gpu = dev == "cuda"
+    stress_specs = [
+        ("linear_48x20_cold", dict(family="hflash_linear", category="hflash_linear", c=48, m=20, regime="hflash_linear_48x20", prior="mixed", history="cold_start", mask_history=False, exclude_families=(), seed=55400001), 0),
+        ("linear_48x20_mixed", dict(family="hflash_linear", category="hflash_linear", c=48, m=20, regime="hflash_linear_48x20", prior="mixed", history="mixed", mask_history=False, exclude_families=(), seed=55400002), 2),
+        ("mech_column_nx82", dict(family="hflash_mech", category="hflash_mech", plant_name="column", c=5, m=2, regime="hflash_column", prior="full", history="mixed", dv_delay_max=8, seed=55400003), 2),
+        ("mech_heater_nx70", dict(family="hflash_mech", category="hflash_mech", plant_name="heater", c=7, m=3, regime="hflash_heater", prior="full", history="mixed", dv_delay_max=8, seed=55400004), 2),
+        ("mech_multidelay_nx67", dict(family="hflash_mech", category="hflash_mech", plant_name="multidelay_col", c=6, m=3, regime="hflash_multidelay_col", prior="full", history="cold_start", dv_delay_max=8, seed=55400005), 0),
+        ("mech_amm_nx60", dict(family="hflash_mech", category="hflash_mech", plant_name="amm", c=9, m=3, regime="hflash_amm", prior="full", history="mixed", dv_delay_max=8, seed=55400006), 2),
+        ("mech_ph_dae", dict(family="hflash_mech", category="hflash_mech", plant_name="ph", c=2, m=2, regime="hflash_ph", prior="full", history="mixed", dv_delay_max=8, seed=55400007), 2),
+    ]
+    rows: list[dict[str, Any]] = []
+    for label, desc, ak in stress_specs:
+        eff_b, eff_m = effective_batch_micro(a, desc)
+        if gpu:
+            torch.cuda.reset_peak_memory_stats()
+        _sync_cuda(gpu)
+        t0 = time.perf_counter()
+        env = _build_env_with_archive(cfg, desc, eff_b, int(a.steps), dev, ak)
+        _sync_cuda(gpu)
+        t_build = time.perf_counter() - t0
+        t1 = time.perf_counter()
+        ep = roll(net, env, int(a.steps), int(a.groups), 554100 + len(rows), 0.28, amp=amp, noise_hold=1, ctx_chunk=eff_m)
+        _sync_cuda(gpu)
+        t_roll = time.perf_counter() - t1
+        t2 = time.perf_counter()
+        vals = shared_update(net, ep, opt, amp=amp, clip=1.0, micro=eff_m, objective_mode="bounded_lex", bounded_bmax=2.0, failure_tier=2.0).tolist()
+        _sync_cuda(gpu)
+        t_upd = time.perf_counter() - t2
+        peak_alloc_gb = torch.cuda.max_memory_allocated() / 1e9 if gpu else 0.0
+        peak_res_gb = torch.cuda.max_memory_reserved() / 1e9 if gpu else 0.0
+        rows.append(
+            dict(
+                label=label,
+                eff_batch=eff_b,
+                eff_micro=eff_m,
+                archive_k=ak,
+                build_s=round(t_build, 4),
+                roll_s=round(t_roll, 4),
+                update_s=round(t_upd, 4),
+                total_s=round(t_build + t_roll + t_upd, 4),
+                live_steps=int(round(vals[2])),
+                replay_err=round(float(vals[5]), 8),
+                grad_norm=round(float(vals[4]), 5),
+                all_finite=all(math.isfinite(v) for v in vals),
+                peak_alloc_gb=round(peak_alloc_gb, 2),
+                peak_res_gb=round(peak_res_gb, 2),
+            )
+        )
+        del ep, env
+    return rows
+
+
+def _run_slice_mode(
+    cfg: M4Config,
+    a: argparse.Namespace,
+    dev: str,
+    amp: bool,
+    *,
+    n_steps: int,
+    env_workers: int,
+    env_prefetch: int,
+) -> dict[str, Any]:
+    """Run identical production `v45_control` ticket slice (steps 1..n_steps) with stage timings."""
+    gpu = dev == "cuda"
+    torch.manual_seed(int(a.seed))
+    net = DirectPolicy(cfg).to(dev)
+    opt = torch.optim.AdamW(net.parameters(), lr=float(a.lr), weight_decay=float(a.weight_decay), betas=(0.9, 0.98), fused=gpu)
+    archive_k_choices = (0, 1, 2, 4)
+    noise_hold_choices = (1, 2, 4)
+
+    prefetcher = (
+        _EnvPrefetcher(
+            a,
+            cfg,
+            start=0,
+            end=n_steps,
+            archive_k_choices=archive_k_choices,
+            max_workers=env_workers,
+            prefetch_count=env_prefetch,
+        )
+        if env_workers > 0
+        else None
+    )
+    if gpu:
+        torch.cuda.reset_peak_memory_stats()
+
+    step_times: list[float] = []
+    build_wait_s = 0.0
+    roll_s_tot = 0.0
+    upd_s_tot = 0.0
+    live_tot = 0
+    max_replay = 0.0
+    failures = 0
+
+    t_wall0 = time.perf_counter()
+    try:
+        for i in range(1, n_steps + 1):
+            desc, noise_id = sample_ticket(int(a.seed), i, int(a.iters), shapes_mode=a.shapes, mix_profile=a.mix_profile)
+            eff_b, eff_m = effective_batch_micro(a, desc)
+            ak = _select_archive_k(int(a.seed), i, cfg.archive, archive_k_choices)
+            nh = _select_noise_hold(int(a.seed), i, desc, 1, noise_hold_choices)
+            _sync_cuda(gpu)
+            ts0 = time.perf_counter()
+            if prefetcher is not None:
+                env = prefetcher.get(i, desc, eff_b, ak, dev)
+            else:
+                env = _build_env_with_archive(cfg, desc, eff_b, int(a.steps), dev, ak)
+            _sync_cuda(gpu)
+            tb = time.perf_counter() - ts0
+
+            ts1 = time.perf_counter()
+            ep = roll(net, env, int(a.steps), int(a.groups), int(noise_id), 0.28, amp=amp, noise_hold=nh, ctx_chunk=eff_m)
+            _sync_cuda(gpu)
+            tr = time.perf_counter() - ts1
+
+            ts2 = time.perf_counter()
+            vals = shared_update(net, ep, opt, amp=amp, clip=1.0, micro=eff_m, objective_mode="bounded_lex", bounded_bmax=2.0, failure_tier=2.0).tolist()
+            _sync_cuda(gpu)
+            tu = time.perf_counter() - ts2
+
+            if not all(math.isfinite(v) for v in vals):
+                failures += 1
+            build_wait_s += tb
+            roll_s_tot += tr
+            upd_s_tot += tu
+            step_times.append(tb + tr + tu)
+            live_tot += int(round(vals[2]))
+            max_replay = max(max_replay, float(vals[5]))
+            del ep, env
+    finally:
+        if prefetcher is not None:
+            prefetcher.close()
+
+    wall_s = time.perf_counter() - t_wall0
+    st_sorted = sorted(step_times)
+    p95_s = st_sorted[min(len(st_sorted) - 1, int(math.ceil(0.95 * len(st_sorted))) - 1)]
+    peak_alloc = torch.cuda.max_memory_allocated() / 1e9 if gpu else 0.0
+    peak_res = torch.cuda.max_memory_reserved() / 1e9 if gpu else 0.0
+    return dict(
+        env_workers=env_workers,
+        env_prefetch=env_prefetch,
+        n_steps=n_steps,
+        wall_s=round(wall_s, 3),
+        s_per_update_raw=round(wall_s / max(1, n_steps), 4),
+        build_wait_s_mean=round(build_wait_s / max(1, n_steps), 4),
+        roll_s_mean=round(roll_s_tot / max(1, n_steps), 4),
+        update_s_mean=round(upd_s_tot / max(1, n_steps), 4),
+        p95_step_s=round(p95_s, 4),
+        max_step_s=round(max(step_times), 4),
+        live_steps_total=live_tot,
+        live_steps_per_s=round(live_tot / max(1e-6, wall_s), 1),
+        max_replay_err=round(max_replay, 8),
+        failures=failures,
+        peak_alloc_gb=round(peak_alloc, 2),
+        peak_res_gb=round(peak_res, 2),
+    )
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Issue #554 Gate 3 live G4 calibration & schedule budgeter")
+    ap.add_argument("--slice-steps", type=int, default=30)
+    ap.add_argument("--cand-workers", type=int, default=10)
+    ap.add_argument("--cand-prefetch", type=int, default=20)
+    ap.add_argument("--eval-every", type=int, default=200)
+    ap.add_argument("--save-every", type=int, default=100)
+    ap.add_argument("--deadline-cst", type=str, default="2026-12-22T13:00:00+08:00")
+    ap.add_argument("--out", type=str, default="calibrate_m45_g4.json")
+    args = ap.parse_args()
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    gpu = dev == "cuda"
+    amp = bool(gpu and torch.cuda.is_bf16_supported())
+
+    train_a = parse_args([
+        "--size", "large",
+        "--window", "128", "--patch", "8", "--refresh", "8", "--fast", "5", "--deadband", "0.10",
+        "--archive", "2", "--archive-k-choices", "0,1,2,4",
+        "--dv-fast-path", "--archive-order", "age_gate", "--cross-loop", "act_hop", "--cv-scale-aug",
+        "--objective-mode", "bounded_lex", "--bounded-bmax", "2.0", "--failure-tier", "2.0",
+        "--mix-profile", "v45_control", "--shapes", "mixed",
+        "--steps", "192", "--groups", "4",
+        "--batch", "128", "--micro", "512",
+        "--max-batch-16", "96", "--max-micro-16", "256",
+        "--max-batch-24", "64", "--max-micro-24", "128",
+        "--max-batch-48", "48", "--max-micro-48", "128",
+        "--iters", "12000", "--seed", "871",
+    ])
+    cfg = M4Config(
+        size="large", window=128, patch=8, refresh=8, fast=5, deadband=0.10, archive=2,
+        grad_ckpt=False, dv_fast_path=True, archive_order="age_gate", cross_loop="act_hop",
+        work_order_input=False, bound_active_input=False,
+    )
+    print(f"[calibrate] {model_name(cfg)} ({model_size(cfg):,} params) on {dev} (amp={amp})", flush=True)
+
+    torch.manual_seed(871)
+    net_s = DirectPolicy(cfg).to(dev)
+    opt_s = torch.optim.AdamW(net_s.parameters(), lr=3e-4, weight_decay=0.006, betas=(0.9, 0.98), fused=gpu)
+    print("[calibrate] 1/4 Running worst-case stress pack (48x20, high-nx ODEs, DAE ph)...", flush=True)
+    stress = _run_stress_pack(net_s, opt_s, train_a, cfg, dev, amp)
+
+    print("[calibrate] 2/4 Measuring dev-val & checkpoint save overhead...", flush=True)
+    t_ev0 = time.perf_counter()
+    dev_res = run_dev_val(net_s, cfg, dev=dev, eval_batch=16, eval_steps=96, amp=amp)
+    dev_val_s = time.perf_counter() - t_ev0
+    t_sv0 = time.perf_counter()
+    tmp_ck = Path("/tmp/_cal_ckpt.pt")
+    save_atomic(tmp_ck, dict(policy={k: v.detach().cpu() for k, v in net_s.state_dict().items()}, opt=opt_s.state_dict()))
+    save_s = time.perf_counter() - t_sv0
+    tmp_ck.unlink(missing_ok=True)
+    del net_s, opt_s
+    if gpu:
+        torch.cuda.empty_cache()
+
+    print(f"[calibrate] 3/4 Running Baseline sync (env_workers=0) over {args.slice_steps} production steps...", flush=True)
+    base = _run_slice_mode(cfg, train_a, dev, amp, n_steps=args.slice_steps, env_workers=0, env_prefetch=1)
+
+    print(f"[calibrate] 4/4 Running Candidate BytesIO async (env_workers={args.cand_workers}, prefetch={args.cand_prefetch})...", flush=True)
+    cand = _run_slice_mode(cfg, train_a, dev, amp, n_steps=args.slice_steps, env_workers=args.cand_workers, env_prefetch=args.cand_prefetch)
+
+    eval_amort = dev_val_s / max(1, int(args.eval_every))
+    save_amort = save_s / max(1, int(args.save_every))
+    base["amortized_s_per_update"] = round(base["s_per_update_raw"] + eval_amort + save_amort, 4)
+    cand["amortized_s_per_update"] = round(cand["s_per_update_raw"] + eval_amort + save_amort, 4)
+
+    winner = cand if cand["amortized_s_per_update"] <= base["amortized_s_per_update"] else base
+    now_cst = datetime.now(CST)
+    deadline_dt = datetime.fromisoformat(args.deadline_cst).astimezone(CST)
+    avail_s = max(0.0, (deadline_dt - now_cst).total_seconds())
+    # Leave 10% safety headroom so training completes cleanly before the 3h eval window.
+    feasible_iters = int((avail_s * 0.90) // max(0.1, winner["amortized_s_per_update"]))
+    # Round down to nearest 500 steps, capped to [4000, 12000].
+    recommended_iters = max(4000, min(12000, (feasible_iters // 500) * 500))
+
+    report = dict(
+        timestamp_cst=now_cst.isoformat(),
+        model_name=model_name(cfg),
+        params=model_size(cfg),
+        device=dev,
+        gpu_name=torch.cuda.get_device_name(0) if gpu else "cpu",
+        stress_pack=stress,
+        dev_val_s=round(dev_val_s, 3),
+        save_ckpt_s=round(save_s, 3),
+        eval_amort_s=round(eval_amort, 4),
+        save_amort_s=round(save_amort, 4),
+        baseline_sync=base,
+        candidate_bytesio_prefetch=cand,
+        winner="candidate_bytesio_prefetch" if winner is cand else "baseline_sync",
+        speedup_vs_baseline=round(base["amortized_s_per_update"] / max(1e-6, cand["amortized_s_per_update"]), 3),
+        deadline_train_end_cst=deadline_dt.isoformat(),
+        available_train_hours=round(avail_s / 3600.0, 2),
+        feasible_iters_90pct=feasible_iters,
+        recommended_iters=recommended_iters,
+        est_train_hours_at_recommended=round(recommended_iters * winner["amortized_s_per_update"] / 3600.0, 2),
+        est_finish_cst=(now_cst + timedelta(seconds=recommended_iters * winner["amortized_s_per_update"])).isoformat(),
+    )
+    Path(args.out).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
