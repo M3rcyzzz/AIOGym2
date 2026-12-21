@@ -131,10 +131,33 @@ def _apply_phys_map_to_obs(obs: Obs, batch: ProcessBatch) -> Obs:
     pm = batch.meta.get("phys_map")
     if pm is None:
         return obs
-    cv_off = pm["cv_offset"].to(device=batch.device, dtype=obs["cv_value"].dtype)
-    cv_sc = pm["cv_scale"].to(device=batch.device, dtype=obs["cv_value"].dtype)
-    mv_off = pm["mv_offset"].to(device=batch.device, dtype=obs["mv_pos"].dtype)
-    mv_sc = pm["mv_scale"].to(device=batch.device, dtype=obs["mv_pos"].dtype)
+    cv_off_raw = pm["cv_offset"].to(device=batch.device, dtype=obs["cv_value"].dtype)
+    cv_sc_raw = pm["cv_scale"].to(device=batch.device, dtype=obs["cv_value"].dtype)
+    mv_off_raw = pm["mv_offset"].to(device=batch.device, dtype=obs["mv_pos"].dtype)
+    mv_sc_raw = pm["mv_scale"].to(device=batch.device, dtype=obs["mv_pos"].dtype)
+
+    # For wired outer_pi_sp + sp_readback channels, readback values are in normalized inner-PV coordinates;
+    # apply the exact same inner-PV affine map to BOTH mv_achieved and mv_prev_achieved (while masked/direct
+    # channels continue using mv_offset / mv_scale identically).
+    rb_off_raw = mv_off_raw
+    rb_sc_raw = mv_sc_raw
+    wspec = getattr(batch, "wiring_spec", None)
+    if wspec is not None and batch.ncv > 0:
+        from hflash.wiring import READBACK_SP_READBACK, ROLE_OUTER_PI_SP
+
+        role_id = wspec.role_id.to(device=batch.device)
+        rb_src_id = wspec.readback_source_id.to(device=batch.device)
+        pv_idx = wspec.inner_pv_idx.to(device=batch.device)
+        is_outer_sp_rb = (role_id == ROLE_OUTER_PI_SP) & (rb_src_id == READBACK_SP_READBACK) & (pv_idx >= 0)
+        pv_idx_safe = pv_idx.clamp(0, batch.ncv - 1)
+        pv_off_mv = torch.gather(cv_off_raw.to(mv_off_raw.dtype), 1, pv_idx_safe)
+        pv_sc_mv = torch.gather(cv_sc_raw.to(mv_sc_raw.dtype), 1, pv_idx_safe)
+        rb_off_raw = torch.where(is_outer_sp_rb, pv_off_mv, mv_off_raw)
+        rb_sc_raw = torch.where(is_outer_sp_rb, pv_sc_mv, mv_sc_raw)
+
+    cv_off, cv_sc = cv_off_raw, cv_sc_raw
+    mv_off, mv_sc = mv_off_raw, mv_sc_raw
+    rb_off, rb_sc = rb_off_raw, rb_sc_raw
     if batch.row_perm is not None:
         rperm = batch.row_perm.to(device=batch.device, dtype=torch.long)
         if rperm.ndim == 1:
@@ -148,9 +171,13 @@ def _apply_phys_map_to_obs(obs: Obs, batch: ProcessBatch) -> Obs:
         if mperm.ndim == 1:
             mv_off = mv_off.index_select(1, mperm)
             mv_sc = mv_sc.index_select(1, mperm)
+            rb_off = rb_off.index_select(1, mperm)
+            rb_sc = rb_sc.index_select(1, mperm)
         else:
             mv_off = torch.gather(mv_off, 1, mperm)
             mv_sc = torch.gather(mv_sc, 1, mperm)
+            rb_off = torch.gather(rb_off, 1, mperm)
+            rb_sc = torch.gather(rb_sc, 1, mperm)
 
     out = dict(obs)
     cm = obs["cv_mask"]
@@ -176,9 +203,21 @@ def _apply_phys_map_to_obs(obs: Obs, batch: ProcessBatch) -> Obs:
     if "mv_prev_slew_nom" in obs and obs["mv_prev_slew_nom"] is not None:
         out["mv_prev_slew_nom"] = (obs["mv_prev_slew_nom"] * mv_sc) * mm
     if "mv_achieved" in obs and obs["mv_achieved"] is not None:
-        out["mv_achieved"] = (mv_off + obs["mv_achieved"] * mv_sc) * mm
+        if wspec is not None and "mv_ach_known" in obs and obs["mv_ach_known"] is not None:
+            ach_k = obs["mv_ach_known"] > 0.5
+            eff_off = torch.where(ach_k, rb_off, mv_off)
+            eff_sc = torch.where(ach_k, rb_sc, mv_sc)
+            out["mv_achieved"] = (eff_off + obs["mv_achieved"] * eff_sc) * mm
+        else:
+            out["mv_achieved"] = (mv_off + obs["mv_achieved"] * mv_sc) * mm
     if "mv_prev_achieved" in obs and obs["mv_prev_achieved"] is not None:
-        out["mv_prev_achieved"] = (mv_off + obs["mv_prev_achieved"] * mv_sc) * mm
+        if wspec is not None and "mv_prev_ach_known" in obs and obs["mv_prev_ach_known"] is not None:
+            pach_k = obs["mv_prev_ach_known"] > 0.5
+            peff_off = torch.where(pach_k, rb_off, mv_off)
+            peff_sc = torch.where(pach_k, rb_sc, mv_sc)
+            out["mv_prev_achieved"] = (peff_off + obs["mv_prev_achieved"] * peff_sc) * mm
+        else:
+            out["mv_prev_achieved"] = (mv_off + obs["mv_prev_achieved"] * mv_sc) * mm
     return out  # type: ignore[return-value]
 
 
@@ -244,22 +283,24 @@ def observe(
             mv_ach_known_pub = torch.zeros_like(state.u)
             mv_prev_ach_known_pub = torch.zeros_like(state.u)
         if batch.wiring_spec is not None or readback_mask is not None or mask_readback:
-            from hflash.wiring import compute_wired_readback
+            from hflash.wiring import compute_wired_readback_pair
 
             if batch.wiring_spec is not None and state.wiring_state is not None:
-                rb_val, rb_valid = compute_wired_readback(
+                rb_val, rb_valid, prev_rb_val, prev_rb_valid = compute_wired_readback_pair(
                     batch, state, readback_mask=readback_mask, mask_readback=mask_readback
                 )
+                prev_rb_valid_eff = prev_rb_valid if k > 0 else torch.zeros_like(prev_rb_valid)
                 if cap is None:
                     mv_ach_pub = torch.where(rb_valid, rb_val, state.u)
+                    mv_prev_ach_pub = torch.where(prev_rb_valid_eff, prev_rb_val, state.prev_u)
                     mv_ach_known_pub = rb_valid.to(state.u.dtype) * c["mvm"]
-                    mv_prev_ach_known_pub = mv_ach_known_pub if k > 0 else torch.zeros_like(mv_ach_known_pub)
+                    mv_prev_ach_known_pub = prev_rb_valid_eff.to(state.u.dtype) * c["mvm"]
                 elif mask_readback or readback_mask is not None:
                     mv_ach_pub = torch.where(rb_valid, mv_ach_pub, state.u)
-                    mv_prev_ach_pub = torch.where(rb_valid, mv_prev_ach_pub, state.prev_u)
+                    mv_prev_ach_pub = torch.where(prev_rb_valid_eff, mv_prev_ach_pub, state.prev_u)
                     mv_sat_pub = torch.where(rb_valid, mv_sat_pub, torch.zeros_like(mv_sat_pub))
                     mv_ach_known_pub = mv_ach_known_pub * rb_valid.to(state.u.dtype)
-                    mv_prev_ach_known_pub = mv_prev_ach_known_pub * rb_valid.to(state.u.dtype)
+                    mv_prev_ach_known_pub = mv_prev_ach_known_pub * prev_rb_valid_eff.to(state.u.dtype)
             elif mask_readback:
                 mv_ach_pub = state.u
                 mv_prev_ach_pub = state.prev_u
@@ -421,6 +462,7 @@ def step(
     command_mode: Literal["delta", "absolute"] = "delta",
     command_mask: Optional[torch.Tensor] = None,
     valid_until_tick: Optional[Union[int, torch.Tensor]] = None,
+    request_id: Optional[Union[int, torch.Tensor]] = None,
 ) -> tuple[SimState, StepOut]:
     """Advance one decision step `k -> k+1` under `torch.no_grad()`.
 
@@ -439,6 +481,7 @@ def step(
             command_mode=command_mode,
             command_mask=command_mask,
             valid_until_tick=valid_until_tick,
+            request_id=request_id,
             guard_mode=guard_mode,
             calm=calm,
             unpermute=unpermute,
@@ -474,6 +517,7 @@ def step_pure(
     command_mode: Literal["delta", "absolute"] = "delta",
     command_mask: Optional[torch.Tensor] = None,
     valid_until_tick: Optional[Union[int, torch.Tensor]] = None,
+    request_id: Optional[Union[int, torch.Tensor]] = None,
 ) -> tuple[SimState, StepOut]:
     """Referentially transparent counterfactual step (zero side effects on `batch` or `state`).
 
@@ -494,4 +538,5 @@ def step_pure(
         command_mode=command_mode,
         command_mask=command_mask,
         valid_until_tick=valid_until_tick,
+        request_id=request_id,
     )

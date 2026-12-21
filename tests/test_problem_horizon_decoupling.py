@@ -32,7 +32,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from aio.m4.core import M4Config
+from aio.m4.core import DirectPolicy, M4Config
 from aio.m4.eval_envs import BumplessPI, hold_policy
 from aio.m4.hflash_arena import (
     HFLASH_TRAIN_MECH_PLANTS,
@@ -48,11 +48,14 @@ from aio.m4.problem_slice import (
     WiringCoverageLedger,
     bucket_without_resampling,
     compare_policies_on_problem,
+    derive_rl_participation_mask,
     generate_frozen_problem,
     record_adopted_replay,
+    record_rl_training_step,
     sample_single_wiring_per_instance,
     slice_problem_arena,
 )
+from aio.m4.rl import roll as rl_roll, update as rl_update
 from hflash.core.types import FAULT_SLEW_DEGRADE, CapSpec, FaultSpec
 from hflash.engine.solver import Plant
 from hflash.plants.mech_builder import build_mech
@@ -68,6 +71,11 @@ def _assert_replay_prefix_bit_identical(
     assert torch.equal(short_rep.scores[:, :prefix_h], long_rep.scores[:, :prefix_h])
     assert torch.equal(short_rep.requested_actions[:, :prefix_h], long_rep.requested_actions[:, :prefix_h])
     assert torch.equal(short_rep.adopted_commands[:, :prefix_h], long_rep.adopted_commands[:, :prefix_h])
+    assert torch.equal(short_rep.upper_adopted_mask[:, :prefix_h], long_rep.upper_adopted_mask[:, :prefix_h])
+    assert torch.equal(short_rep.effective_sp[:, :prefix_h], long_rep.effective_sp[:, :prefix_h])
+    assert torch.equal(short_rep.effective_sp_delta[:, :prefix_h], long_rep.effective_sp_delta[:, :prefix_h])
+    assert torch.equal(short_rep.lower_drive_delta[:, :prefix_h], long_rep.lower_drive_delta[:, :prefix_h])
+    assert torch.equal(short_rep.inner_pv[:, :prefix_h], long_rep.inner_pv[:, :prefix_h])
     assert torch.equal(short_rep.adopted_u[:, :prefix_h], long_rep.adopted_u[:, :prefix_h])
     assert torch.equal(short_rep.achieved_xv[:, :prefix_h], long_rep.achieved_xv[:, :prefix_h])
     assert torch.equal(short_rep.write_authority[:, :prefix_h], long_rep.write_authority[:, :prefix_h])
@@ -827,3 +835,524 @@ def test_problem_slice_module_has_zero_plant_name_branching() -> None:
         assert f'"{pname}"' not in src and f"'{pname}'" not in src, (
             f"Hardcoded plant name {pname!r} found in aio/m4/problem_slice.py!"
         )
+
+
+# ---------------------------------------------------------------------------
+# 6. Issue #558 (20:24:31Z) Regressions: Remote Write Auth, Upper/Lower
+#    Separation, Zero Future-Receipt Leakage & Optimizer-Driven RL Ledger
+# ---------------------------------------------------------------------------
+def _build_1mv_outer_pi_batch(
+    n_units: int,
+    *,
+    seed: int = 55824,
+    initial_remote_auth: bool | list[bool] = True,
+    initial_local_manual: bool | list[bool] = False,
+    period_ticks: int = 1,
+    delay_ticks: int = 0,
+    kp: float = 0.85,
+    ti: float = 8.0,
+) -> tuple[Any, FrozenProblem]:
+    """Build a clean 1-MV `outer_pi_sp` wired `ProcessBatch` & `FrozenProblem` for #558 (20:24:31Z) checks."""
+    from hflash.wiring import ChannelWiringSpec, compile_wiring_recipe
+
+    P = Plant("wired_outer_pi_tank_558", dt=5.0, time_unit=60.0, substeps=2)
+    u0 = P.mv("valve_pos", 0.0, 1.0, 0.12, 0.5)
+    x0 = P.state("flow_pv", 0.5, lo=0.0, hi=1.0, scale=0.2)
+    P.der(x0, 0.9 * u0 - 0.9 * x0)
+    P.out("flow_pv", x0, range=(0.0, 1.0), band=0.05, track=True, target=(0.25, 0.75))
+
+    raw = build_mech(n_units, seed=seed, plants=[P], dims="compact", nseg=2, fast_train=True, permute_slots=False)
+    auth_list = [initial_remote_auth] * n_units if isinstance(initial_remote_auth, bool) else list(initial_remote_auth)
+    man_list = [initial_local_manual] * n_units if isinstance(initial_local_manual, bool) else list(initial_local_manual)
+    per_unit_specs = [
+        [
+            ChannelWiringSpec(
+                mv_idx=0,
+                physical_device_id="valve_0",
+                write_tag="FIC0.SP",
+                write_unit="norm",
+                role="outer_pi_sp",
+                inner_pv_idx=0,
+                kp=kp,
+                ti=ti,
+                period_ticks=period_ticks,
+                delay_ticks=delay_ticks,
+                initial_remote_auth=bool(auth_list[u_i]),
+                initial_local_manual=bool(man_list[u_i]),
+            )
+        ]
+        for u_i in range(n_units)
+    ]
+    wired = compile_wiring_recipe(raw, per_unit_specs)
+    cfg = M4Config(size="tiny", window=16, patch=8, refresh=8, fast=5, archive=0, deadband=0.0)
+    prob = generate_frozen_problem(
+        cfg,
+        batch=wired,
+        seed=seed,
+        device="cpu",
+        plan_steps=16,
+        history="cold_start",
+    )
+    return cfg, prob
+
+
+def test_558_wired_remote_auth_false_zero_writable_and_zero_rl_updates() -> None:
+    """Exact #558 (20:24:31Z) reproducer with `initial_remote_auth=False` (2 units x 16 ticks):
+    `ep['ok'].sum() == 0`, `r.events['writable'].sum() == 0`, `writable_ticks == 0`,
+    `accepted_interventions == 0`, `rl_gradient_updates == 0`, and Hflash `rejected_count == 32`."""
+    cfg, prob = _build_1mv_outer_pi_batch(2, seed=55831, initial_remote_auth=False)
+    assert prob.execution_endpoints == ("outer_pi_sp", "outer_pi_sp")
+
+    # Pre-step handover observation MUST expose 0 write authority in `mob` and MV obs col 8.
+    env_check = slice_problem_arena(prob, horizon=16)
+    assert float(env_check.mob.abs().max().item()) == 0.0
+    assert float(env_check.snap[:, env_check.c :, 8].abs().max().item()) == 0.0
+    assert float(env_check.hist[:, :, env_check.c :, 8].abs().max().item()) == 0.0
+
+    def pulse_k0(env, tick: int) -> torch.Tensor:
+        return torch.full_like(env.q, 0.25 if tick == 0 else 0.0)
+
+    rep = record_adopted_replay(prob, pulse_k0, horizon=16, policy_name="pulse_k0")
+    assert int(rep.events["writable"].sum().item()) == 0
+    assert rep.summary["writable_ticks"] == 0
+    assert float(rep.write_authority.abs().max().item()) == 0.0
+    assert int(rep.upper_adopted_mask.sum().item()) == 0
+    assert float(rep.adopted_commands.abs().max().item()) == 0.0
+    assert float(rep.effective_sp_delta.abs().max().item()) == 0.0
+
+    ledger = WiringCoverageLedger()
+    ledger.record_replay(rep, prob)
+    d = ledger.to_dict()
+    assert d["writable_time"]["outer_pi_sp"]["writable_ticks"] == 0
+    assert d["effective_updates"]["outer_pi_sp"]["accepted_interventions"] == 0
+    assert d["effective_updates"]["outer_pi_sp"]["requested_interventions"] == 2
+    assert d["effective_updates"]["outer_pi_sp"]["acceptance_ratio"] == pytest.approx(0.0)
+
+    # Direct `roll()` on the same 2-unit x 16-tick wired arena:
+    # Hflash rejects 32/32 writes while `ep['ok'].sum() == 0` and RL participation is strictly 0.
+    torch.manual_seed(0)
+    net = DirectPolicy(cfg)
+    env_roll = slice_problem_arena(prob, horizon=16)
+    ep = rl_roll(net, env_roll, steps=16, groups=1, seed=7, sigma=0.2)
+    assert int(ep["ok"].sum().item()) == 0
+    assert env_roll._state.wiring_state is not None
+    assert int(env_roll._state.wiring_state.rejected_count.sum().item()) == 32
+    assert float(env_roll.last_write_authority.abs().max().item()) == 0.0
+
+    # Even if a caller passes `optimizer_step_applied=True` and non-zero scalars, `ok == 0` MUST block RL credit!
+    mask_fake_sig = derive_rl_participation_mask(ep, optimizer_step_applied=True, adv_rms=0.5, grad_norm=0.5)
+    assert mask_fake_sig.tolist() == [False, False]
+    rl_ledger = WiringCoverageLedger()
+    mask_rec = record_rl_training_step(
+        rl_ledger, prob, ep, optimizer_step_applied=True, adv_rms=0.5, grad_norm=0.5
+    )
+    assert mask_rec.tolist() == [False, False]
+    assert rl_ledger.to_dict()["writable_time"]["outer_pi_sp"]["writable_ticks"] == 0
+    assert rl_ledger.to_dict()["effective_updates"]["outer_pi_sp"]["rl_gradient_updates"] == 0
+    assert rl_ledger.to_dict()["effective_updates"]["outer_pi_sp"]["accepted_interventions"] == 0
+
+    # Also verify `initial_local_manual=True` with `initial_remote_auth=True` yields exact 0 authority.
+    _, prob_man = _build_1mv_outer_pi_batch(2, seed=55832, initial_remote_auth=True, initial_local_manual=True)
+    env_man = slice_problem_arena(prob_man, horizon=16)
+    assert float(env_man.mob.abs().max().item()) == 0.0
+    assert float(env_man.snap[:, env_man.c :, 8].abs().max().item()) == 0.0
+    rep_man = record_adopted_replay(prob_man, pulse_k0, horizon=16, policy_name="pulse_k0_manual")
+    assert int(rep_man.events["writable"].sum().item()) == 0
+    assert float(rep_man.adopted_commands.abs().max().item()) == 0.0
+
+
+def test_558_wired_outer_pi_sp_upper_lower_separation_and_zero_leakage() -> None:
+    """Exact #558 (20:24:31Z) `auth=True` single `k=0` pulse reproducer (2 units x 16 ticks):
+    - `effective_sp` changes == 2 (ONLY at `k=0`),
+    - `accepted_interventions == 2`, `requested_interventions == 2`, `acceptance_ratio == 1.0` (NOT 16.0!),
+    - `lower_layer_drive_moves > 2` tracked strictly separately from upper-layer SP interventions,
+    - zero future-receipt leakage into pre-step policy observations,
+    - exact slot-permutation alignment on mixed multi-MV wired batches."""
+    _, prob = _build_1mv_outer_pi_batch(2, seed=55841, initial_remote_auth=True)
+
+    def pulse_k0(env, tick: int) -> torch.Tensor:
+        return torch.full_like(env.q, 0.25 if tick == 0 else 0.0)
+
+    rep = record_adopted_replay(prob, pulse_k0, horizon=16, policy_name="pulse_k0")
+    assert rep.upper_adopted_mask.shape == (2, 16, 1)
+    assert rep.upper_adopted_mask.dtype == torch.bool
+    assert rep.effective_sp.shape == (2, 16, 1)
+    assert rep.effective_sp_delta.shape == (2, 16, 1)
+    assert rep.lower_drive_delta.shape == (2, 16, 1)
+    assert rep.inner_pv.shape == (2, 16, prob.ncv)
+
+    # Upper layer: SP pulsed ONLY at k=0 (2 units x 1 tick = 2 changes total; zero on k=1..15).
+    assert int((rep.effective_sp_delta.abs() > 1e-6).sum().item()) == 2
+    assert float(rep.effective_sp_delta[:, 1:].abs().max().item()) == 0.0
+    assert torch.allclose(rep.adopted_commands[:, 0], torch.full((2, 1), 0.25), atol=1e-5)
+    assert float(rep.adopted_commands[:, 1:].abs().max().item()) == 0.0
+    assert int(rep.events["writable"].sum().item()) == 32
+
+    # Lower layer: inner PI continues adjusting the physical valve on k=1..15!
+    lower_move_ticks = int((rep.lower_drive_delta.abs() > 1e-6).any(dim=2).sum().item())
+    assert lower_move_ticks > 2
+    assert float(rep.lower_drive_delta[:, 1:].abs().max().item()) > 1e-4
+
+    # Ledger strictly separates upper-layer interventions from lower-layer drive moves.
+    ledger = WiringCoverageLedger()
+    ledger.record_replay(rep, prob)
+    d = ledger.to_dict()
+    eu = d["effective_updates"]["outer_pi_sp"]
+    assert eu["accepted_interventions"] == 2
+    assert eu["requested_interventions"] == 2
+    assert eu["acceptance_ratio"] == pytest.approx(1.0)
+    assert eu["lower_layer_drive_moves"] == lower_move_ticks
+    assert eu["lower_layer_drive_moves"] > 2
+    assert eu["lower_drive_move_ticks"] == lower_move_ticks
+    assert eu["lower_drive_move_channels"] >= lower_move_ticks
+    assert d["totals"]["lower_layer_drive_moves"] == lower_move_ticks
+    assert d["writable_time"]["outer_pi_sp"]["writable_ticks"] == 32
+
+    # Zero future-receipt leakage: pre-step observation at tick k depends ONLY on pre-step state
+    # (`remote_auth & ~local_manual`), NEVER on action k or post-step accept/reject outcome.
+    _, prob_p2 = _build_1mv_outer_pi_batch(2, seed=55842, initial_remote_auth=True, period_ticks=2)
+    e_a = slice_problem_arena(prob_p2, horizon=8)
+    e_b = slice_problem_arena(prob_p2, horizon=8)
+    assert torch.equal(e_a.snap, e_b.snap)
+    assert torch.equal(e_a.mob, e_b.mob)
+    # Advance both identically at k=0 (period tick -> accepted), then compare pre-step obs at k=1
+    # (non-period tick where k=1 command will NOT be adopted).
+    e_a.step(torch.full_like(e_a.q, 0.25))
+    e_b.step(torch.full_like(e_b.q, 0.25))
+    snap_k1_a = e_a.snap.clone()
+    mob_k1_a = e_a.mob.clone()
+    assert torch.equal(snap_k1_a, e_b.snap)
+    assert torch.equal(mob_k1_a, e_b.mob)
+    # Pre-step obs at k=1 must still report pre-step known remote authority (1.0), NOT peek at k=1's post-step adopted_mask=False!
+    assert float(mob_k1_a.min().item()) == 1.0
+    assert float(snap_k1_a[:, e_a.c :, 8].min().item()) == 1.0
+    # Applying counterfactual actions on k=1 cannot retroactively alter pre-step observations, and post-step adopted_mask is False.
+    e_a.step(torch.full_like(e_a.q, 0.5))
+    e_b.step(torch.zeros_like(e_b.q))
+    assert not bool(e_a.last_upper_adopted_mask.any().item())
+    assert float(e_a.last_upper_adopted_command.abs().max().item()) == 0.0
+    assert torch.equal(e_a.last_effective_sp, e_b.last_effective_sp)
+
+    # Permuted multi-MV wired batch: `v1` (outer_pi_sp, auth=False) vs `v2` (direct_actuator, auth=True)
+    # with distinct per-unit public slot permutations (`mv_perm = [[0, 1], [1, 0]]`).
+    from hflash.wiring import ChannelWiringSpec, compile_wiring_recipe
+
+    raw_q = build_mech(2, seed=55843, plants=["qtank"], dims="compact", nseg=2, fast_train=True, permute_slots=True)
+    wired_q = compile_wiring_recipe(
+        raw_q,
+        [
+            ChannelWiringSpec(
+                mv_idx=None,
+                mv_name="v1",
+                physical_device_id="pump_0",
+                write_tag="LIC0.SP",
+                write_unit="norm",
+                role="outer_pi_sp",
+                inner_pv_name="h1",
+                kp=0.4,
+                ti=12.0,
+                initial_remote_auth=False,
+            ),
+            ChannelWiringSpec(
+                mv_idx=None,
+                mv_name="v2",
+                physical_device_id="pump_1",
+                write_tag="PUMP1.OP",
+                write_unit="norm",
+                role="direct_actuator",
+                initial_remote_auth=True,
+            ),
+        ],
+    )
+    cfg_q = M4Config(size="tiny", window=16, patch=8, refresh=8, fast=5, archive=0, deadband=0.0)
+    prob_q = generate_frozen_problem(cfg_q, batch=wired_q, seed=55843, device="cpu", plan_steps=8, history="cold_start")
+    env_q = slice_problem_arena(prob_q, horizon=8)
+    for u_i in range(2):
+        pub_names = prob_q.batch.public_spec(episode=u_i).mv_names
+        pub_v1 = pub_names.index("v1")
+        pub_v2 = pub_names.index("v2")
+        assert float(env_q.mob[u_i, pub_v1].item()) == 0.0
+        assert float(env_q.mob[u_i, pub_v2].item()) == 1.0
+        assert float(env_q.snap[u_i, env_q.c + pub_v1, 8].item()) == 0.0
+        assert float(env_q.snap[u_i, env_q.c + pub_v2, 8].item()) == 1.0
+
+
+def test_558_optimizer_driven_rl_participation_ledger_with_direct_policy() -> None:
+    """Real `DirectPolicy` + `AdamW` step driving `derive_rl_participation_mask` and
+    `record_rl_training_step` across `auth=True`, `auth=False`, and mixed `[False, True]` batches."""
+    cfg_t, prob_true = _build_1mv_outer_pi_batch(2, seed=55851, initial_remote_auth=True)
+    _, prob_false = _build_1mv_outer_pi_batch(2, seed=55851, initial_remote_auth=False)
+    _, prob_mix = _build_1mv_outer_pi_batch(2, seed=55851, initial_remote_auth=[False, True])
+
+    torch.manual_seed(42)
+    net = DirectPolicy(cfg_t)
+    opt = torch.optim.AdamW(net.parameters(), lr=1e-3)
+
+    # 1. auth=True -> real rollout + real optimizer update -> both units participate!
+    env_true = slice_problem_arena(prob_true, horizon=16)
+    ep_true = rl_roll(net, env_true, steps=16, groups=2, seed=101, sigma=0.25)
+    assert int(ep_true["ok"].sum().item()) == 2 * 2 * 16
+    w_before = [p.detach().clone() for p in net.parameters()]
+    stats_true = rl_update(net, ep_true, opt)
+    adv_t = float(stats_true[3].item())
+    grad_t = float(stats_true[4].item())
+    assert adv_t > 0.0 and grad_t > 0.0
+    assert any(not torch.equal(a, b) for a, b in zip(w_before, net.parameters()))
+
+    ledger_t = WiringCoverageLedger()
+    mask_t = record_rl_training_step(
+        ledger_t,
+        prob_true,
+        ep_true,
+        optimizer_step_applied=True,
+        adv_rms=adv_t,
+        grad_norm=grad_t,
+    )
+    assert mask_t.tolist() == [True, True]
+    dt_dict = ledger_t.to_dict()
+    assert dt_dict["effective_updates"]["outer_pi_sp"]["rl_gradient_updates"] == 2
+    assert dt_dict["effective_updates"]["outer_pi_sp"]["rl_gradient_update_steps"] == 1
+    assert dt_dict["writable_time"]["outer_pi_sp"]["writable_ticks"] == 2 * 2 * 16
+
+    # Gate checks: optimizer_step_applied=False / zero signal / non-finite signal -> strictly all-False!
+    assert derive_rl_participation_mask(ep_true, optimizer_step_applied=False, adv_rms=adv_t, grad_norm=grad_t).tolist() == [False, False]
+    assert derive_rl_participation_mask(ep_true, optimizer_step_applied=True, adv_rms=0.0, grad_norm=0.0).tolist() == [False, False]
+    assert derive_rl_participation_mask(ep_true, optimizer_step_applied=True, adv_rms=float("nan"), grad_norm=grad_t).tolist() == [False, False]
+    assert derive_rl_participation_mask(ep_true, optimizer_step_applied=True, adv_rms=adv_t, grad_norm=float("inf")).tolist() == [False, False]
+
+    # 2. auth=False -> real rollout + real optimizer call -> 0 ok ticks, 0 grad norm, 0 RL participation!
+    env_false = slice_problem_arena(prob_false, horizon=16)
+    ep_false = rl_roll(net, env_false, steps=16, groups=2, seed=101, sigma=0.25)
+    assert int(ep_false["ok"].sum().item()) == 0
+    stats_false = rl_update(net, ep_false, opt)
+    adv_f = float(stats_false[3].item())
+    grad_f = float(stats_false[4].item())
+    assert grad_f == 0.0
+
+    ledger_f = WiringCoverageLedger()
+    mask_f = record_rl_training_step(
+        ledger_f,
+        prob_false,
+        ep_false,
+        optimizer_step_applied=True,
+        adv_rms=adv_f,
+        grad_norm=grad_f,
+    )
+    assert mask_f.tolist() == [False, False]
+    df_dict = ledger_f.to_dict()
+    assert df_dict["effective_updates"]["outer_pi_sp"]["rl_gradient_updates"] == 0
+    assert df_dict["effective_updates"]["outer_pi_sp"]["rl_gradient_update_steps"] == 0
+    assert df_dict["writable_time"]["outer_pi_sp"]["writable_ticks"] == 0
+
+    # 3. Mixed batch [False, True] -> ONLY authorized unit 1 participates in the RL gradient update!
+    env_mix = slice_problem_arena(prob_mix, horizon=16)
+    ep_mix = rl_roll(net, env_mix, steps=16, groups=2, seed=107, sigma=0.25)
+    assert int(ep_mix["ok"][:2].sum().item()) == 0
+    assert int(ep_mix["ok"][2:].sum().item()) == 2 * 16
+    stats_mix = rl_update(net, ep_mix, opt)
+    adv_m = float(stats_mix[3].item())
+    grad_m = float(stats_mix[4].item())
+    assert adv_m > 0.0 and grad_m > 0.0
+
+    ledger_m = WiringCoverageLedger()
+    mask_m = record_rl_training_step(
+        ledger_m,
+        prob_mix,
+        ep_mix,
+        optimizer_step_applied=True,
+        adv_rms=adv_m,
+        grad_norm=grad_m,
+    )
+    assert mask_m.tolist() == [False, True]
+    dm_dict = ledger_m.to_dict()
+    assert dm_dict["effective_updates"]["outer_pi_sp"]["rl_gradient_updates"] == 1
+    assert dm_dict["effective_updates"]["outer_pi_sp"]["rl_gradient_update_steps"] == 1
+    assert dm_dict["writable_time"]["outer_pi_sp"]["writable_ticks"] == 2 * 16
+    assert dm_dict["writable_time"]["outer_pi_sp"]["total_ticks"] == 4 * 16
+
+
+def test_558_wired_execution_deviation_dimensional_matching_and_unwired_parity() -> None:
+    """Issue #558 (20:48:41Z): Execution deviation (`gap = q_norm - ach_norm`, `read_ok`) is ONLY
+    computed when readback shares the physical dimension of `mv_pos`; cross-dimensional or missing
+    readbacks (`outer_pi_sp` + `sp_readback`, `readback_source='none'`, `role='unknown'`, or
+    mismatched `built_in_sp` units) are marked missing (`read_ok=0.0`, `gap=0.0`, `sat=0.0`),
+    while `effective_sp` / `upper_adopted_mask` stay intact and unwired batches remain bit-identical."""
+    from aio.m4.hflash_arena import _wiring_same_dim_readback_mask_pub
+    from hflash.wiring import ChannelWiringSpec, compile_wiring_recipe
+
+    cfg = M4Config(size="tiny", window=16, patch=8, refresh=8, fast=5, archive=0, deadband=0.0)
+
+    # 3-MV plant so one wired batch simultaneously exercises:
+    #   mv 0: direct_actuator + readback_source="actuator_pos" -> SAME dimension (read_ok=1, nonzero gap under valve lag)
+    #   mv 1: outer_pi_sp     + readback_source="sp_readback"  -> CROSS-dimensional (read_ok=0, gap=0; SP still tracked!)
+    #   mv 2: direct_actuator + readback_source="none"         -> MISSING readback (read_ok=0, gap=0)
+    P3 = Plant("wired_dim_match_3mv_558", dt=5.0, time_unit=60.0, substeps=2)
+    u0 = P3.mv("u_direct_pos", 0.0, 1.0, 0.15, 0.5)
+    u1 = P3.mv("u_outer_sp", 0.0, 1.0, 0.15, 0.5)
+    u2 = P3.mv("u_direct_none", 0.0, 1.0, 0.15, 0.5)
+    x0 = P3.state("y0", 0.5, lo=0.0, hi=1.0, scale=0.2)
+    x1 = P3.state("y1", 0.5, lo=0.0, hi=1.0, scale=0.2)
+    x2 = P3.state("y2", 0.5, lo=0.0, hi=1.0, scale=0.2)
+    P3.der(x0, 0.8 * u0 - 0.8 * x0)
+    P3.der(x1, 0.8 * u1 - 0.8 * x1)
+    P3.der(x2, 0.8 * u2 - 0.8 * x2)
+    P3.out("y0", x0, range=(0.0, 1.0), band=0.05, track=True, target=(0.25, 0.75))
+    P3.out("y1", x1, range=(0.0, 1.0), band=0.05, track=True, target=(0.25, 0.75))
+    P3.out("y2", x2, range=(0.0, 1.0), band=0.05, track=True, target=(0.25, 0.75))
+
+    # Attach non-zero actuator lag (`valve_cfg={'lag': 0.65}`) so `u != xv` whenever a direct actuator moves!
+    raw3 = build_mech(
+        2,
+        seed=55861,
+        plants=[P3],
+        dims="compact",
+        nseg=2,
+        fast_train=True,
+        permute_slots=False,
+        valve_cfg=dict(curve=0.0, lag=0.65, stick=0.0, wear=0.0),
+    )
+    raw3.meta["unit_mv_units"] = (("%", "%", "%"), ("%", "%", "%"))
+    wired3 = compile_wiring_recipe(
+        raw3,
+        [
+            ChannelWiringSpec(
+                mv_idx=None,
+                mv_name="u_direct_pos",
+                physical_device_id="dev_0",
+                write_tag="V0.OP",
+                write_unit="%",
+                role="direct_actuator",
+                readback_source="actuator_pos",
+            ),
+            ChannelWiringSpec(
+                mv_idx=None,
+                mv_name="u_outer_sp",
+                physical_device_id="dev_1",
+                write_tag="FIC1.SP",
+                write_unit="t/h",
+                role="outer_pi_sp",
+                readback_source="sp_readback",
+                inner_pv_name="y1",
+                kp=0.6,
+                ti=10.0,
+                write_offset=10.0,
+                write_scale=50.0,
+                initial_sp=42.0,  # norm 0.64 != u0=0.50 -> would create huge fake gap if subtracted!
+            ),
+            ChannelWiringSpec(
+                mv_idx=None,
+                mv_name="u_direct_none",
+                physical_device_id="dev_2",
+                write_tag="V2.OP",
+                write_unit="%",
+                role="direct_actuator",
+                readback_source="none",
+            ),
+        ],
+    )
+
+    sd_mask = _wiring_same_dim_readback_mask_pub(wired3, device=torch.device("cpu"))
+    assert sd_mask is not None
+    prob3 = generate_frozen_problem(cfg, batch=wired3, seed=55861, device="cpu", plan_steps=8, history="cold_start")
+    env3 = slice_problem_arena(prob3, horizon=8)
+    c = env3.c
+
+    # Even at t=0 (handover), `u_outer_sp` (`outer_pi_sp` + `sp_readback` with initial_sp != u0)
+    # and `u_direct_none` (`none`) MUST report missing readback (`col 5 == 0.0`) and ZERO gap (`col 4 == 0.0`)!
+    slots_by_u: list[tuple[int, int, int]] = []
+    for u_i in range(2):
+        pub_names = prob3.batch.public_spec(episode=u_i).mv_names
+        p_dir = pub_names.index("u_direct_pos")
+        p_sp = pub_names.index("u_outer_sp")
+        p_none = pub_names.index("u_direct_none")
+        slots_by_u.append((p_dir, p_sp, p_none))
+        assert bool(sd_mask[u_i, p_dir].item()) is True
+        assert bool(sd_mask[u_i, p_sp].item()) is False
+        assert bool(sd_mask[u_i, p_none].item()) is False
+        assert float(env3.snap[u_i, c + p_dir, 5].item()) == 1.0
+        assert float(env3.snap[u_i, c + p_sp, 5].item()) == 0.0
+        assert float(env3.snap[u_i, c + p_sp, 4].item()) == 0.0
+        assert float(env3.snap[u_i, c + p_sp, 6].item()) == 0.0
+        assert float(env3.a[u_i, p_sp].item()) == float(env3.q[u_i, p_sp].item())
+        assert float(env3.snap[u_i, c + p_none, 5].item()) == 0.0
+        assert float(env3.snap[u_i, c + p_none, 4].item()) == 0.0
+        assert float(env3.a[u_i, p_none].item()) == float(env3.q[u_i, p_none].item())
+
+    # Step with a +0.8 move across all 3 channels:
+    # - `u_direct_pos` (`direct_actuator` + `actuator_pos`): valve lags -> `read_ok == 1.0` AND nonzero gap `|col 4| > 0`!
+    # - `u_outer_sp` (`outer_pi_sp` + `sp_readback`): `read_ok == 0.0`, `gap == 0.0`, `sat == 0.0`, `a == q`,
+    #   YET upper-layer SP adoption (`last_upper_adopted_mask`, `last_effective_sp_delta`) is STILL cleanly recorded!
+    # - `u_direct_none` (`direct_actuator` + `none`): `read_ok == 0.0`, `gap == 0.0`, `sat == 0.0`, `a == q`!
+    env3.step(torch.full((2, 3), 0.8))
+    for u_i, (p_dir, p_sp, p_none) in enumerate(slots_by_u):
+        assert float(env3.snap[u_i, c + p_dir, 5].item()) == 1.0
+        assert abs(float(env3.snap[u_i, c + p_dir, 4].item())) > 1e-3
+        assert float(env3.snap[u_i, c + p_sp, 5].item()) == 0.0
+        assert float(env3.snap[u_i, c + p_sp, 4].item()) == 0.0
+        assert float(env3.snap[u_i, c + p_sp, 6].item()) == 0.0
+        assert float(env3.a[u_i, p_sp].item()) == float(env3.q[u_i, p_sp].item())
+        assert bool(env3.last_upper_adopted_mask[u_i, p_sp].item())
+        assert abs(float(env3.last_effective_sp_delta[u_i, p_sp].item())) > 1e-3
+        assert float(env3.snap[u_i, c + p_none, 5].item()) == 0.0
+        assert float(env3.snap[u_i, c + p_none, 4].item()) == 0.0
+        assert float(env3.a[u_i, p_none].item()) == float(env3.q[u_i, p_none].item())
+
+    # Verify `built_in_sp` unit matching (`K` vs `K` -> True; `K` vs `%` -> False) and `unknown` -> False!
+    P_bi = Plant("wired_builtin_dim_558", dt=5.0, time_unit=60.0, substeps=2)
+    u_sp_ok = P_bi.mv("Tsp_ok", 0.0, 1.0, 0.1, 0.5)
+    u_sp_bad = P_bi.mv("Tsp_bad", 0.0, 1.0, 0.1, 0.5)
+    u_unk = P_bi.mv("u_unk", 0.0, 1.0, 0.1, 0.5)
+    xb0 = P_bi.state("tb0", 0.5, lo=0.0, hi=1.0, scale=0.2)
+    xb1 = P_bi.state("tb1", 0.5, lo=0.0, hi=1.0, scale=0.2)
+    xb2 = P_bi.state("tb2", 0.5, lo=0.0, hi=1.0, scale=0.2)
+    P_bi.der(xb0, 0.8 * u_sp_ok - 0.8 * xb0)
+    P_bi.der(xb1, 0.8 * u_sp_bad - 0.8 * xb1)
+    P_bi.der(xb2, 0.8 * u_unk - 0.8 * xb2)
+    P_bi.out("tb0", xb0, range=(0.0, 1.0), band=0.05, track=True, target=(0.25, 0.75))
+    P_bi.out("tb1", xb1, range=(0.0, 1.0), band=0.05, track=True, target=(0.25, 0.75))
+    P_bi.out("tb2", xb2, range=(0.0, 1.0), band=0.05, track=True, target=(0.25, 0.75))
+    raw_bi = build_mech(1, seed=55862, plants=[P_bi], dims="compact", nseg=2, fast_train=True, permute_slots=False)
+    bi_names = raw_bi.public_spec(episode=0).mv_names
+    raw_bi.meta["unit_mv_units"] = (tuple("K" if nm.startswith("Tsp") else "%" for nm in bi_names),)
+    wired_bi = compile_wiring_recipe(
+        raw_bi,
+        [
+            ChannelWiringSpec(
+                mv_idx=None, mv_name="Tsp_ok", physical_device_id="d0", write_tag="TIC0.SP", write_unit="K",
+                role="built_in_sp", readback_source="sp_readback",
+            ),
+            ChannelWiringSpec(
+                mv_idx=None, mv_name="Tsp_bad", physical_device_id="d1", write_tag="TIC1.SP", write_unit="%",
+                role="built_in_sp", readback_source="sp_readback",
+            ),
+            ChannelWiringSpec(
+                mv_idx=None, mv_name="u_unk", physical_device_id="d2", write_tag="U2.CMD", write_unit="%",
+                role="unknown", readback_source="actuator_pos",
+            ),
+        ],
+    )
+    sd_bi = _wiring_same_dim_readback_mask_pub(wired_bi, device=torch.device("cpu"))
+    assert sd_bi is not None
+    assert bool(sd_bi[0, bi_names.index("Tsp_ok")].item()) is True
+    assert bool(sd_bi[0, bi_names.index("Tsp_bad")].item()) is False
+    assert bool(sd_bi[0, bi_names.index("u_unk")].item()) is False
+
+    # Unwired batch (`wiring_spec=None`) returns `None` and stays 100% bit-identical (including CapSpec expose_obs)!
+    assert _wiring_same_dim_readback_mask_pub(raw3, device=torch.device("cpu")) is None
+    cap_unw = CapSpec(
+        active=torch.ones((2, 3), dtype=torch.bool),
+        k0=torch.zeros((2, 3), dtype=torch.long),
+        dur=torch.full((2, 3), 8, dtype=torch.long),
+        cap_lo=torch.zeros((2, 3)),
+        cap_hi=torch.full((2, 3), 0.55),
+        expose_obs=torch.tensor([True, True]),
+        narrow_lim=torch.tensor([False, False]),
+    )
+    raw3_cap = raw3.with_cap(cap_unw)
+    assert _wiring_same_dim_readback_mask_pub(raw3_cap, device=torch.device("cpu")) is None
+    e_unw = HflashPretrainArena.from_batch(cfg, raw3_cap, seed=55861, device="cpu", steps=8, history="cold_start")
+    e_unw.step(torch.full((2, 3), 0.8))
+    assert torch.equal(e_unw.snap[:, e_unw.c :, 5], torch.ones(2, 3))
+    assert float(e_unw.snap[:, e_unw.c :, 4].abs().min().item()) > 1e-3
+
+

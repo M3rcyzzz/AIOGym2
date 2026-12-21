@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import hashlib
 import math
-from dataclasses import dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from typing import Any, Literal, Mapping, Optional, Sequence, Union
 
+import numpy as np
 import torch
 
 from hflash.core.types import BIG, ProcessBatch, SimState, StepOut
@@ -43,6 +44,7 @@ FALLBACK_NAMES: tuple[str, ...] = ("inner_auto", "field_local_manual")
 FALLBACK_TO_ID: dict[str, int] = {name: idx for idx, name in enumerate(FALLBACK_NAMES)}
 
 BUILTIN_REGULATOR_KINDS: tuple[str, ...] = ("none", "explicit_inner_pi")
+POINT_TABLE_SCHEMA_VERSION: str = "hflash-point-table/1.0"
 
 
 def _move_tensor(v: Any, device: Optional[torch.device], dtype: Optional[torch.dtype]) -> Any:
@@ -448,11 +450,11 @@ def inspect_plant_port_capabilities(
 class ChannelWiringSpec:
     """Per-channel declarative physical wiring configuration."""
 
-    mv_idx: int
-    physical_device_id: str
-    write_tag: str
-    write_unit: str
-    role: WiringRole
+    mv_idx: Optional[int] = None
+    physical_device_id: str = ""
+    write_tag: str = ""
+    write_unit: str = ""
+    role: WiringRole = "direct_actuator"
     period_ticks: int = 1
     delay_ticks: int = 0
     readback_source: ReadbackSource = "actuator_pos"
@@ -470,6 +472,8 @@ class ChannelWiringSpec:
     sp_hi: Optional[float] = None
     write_offset: float = 0.0
     write_scale: float = 1.0
+    mv_name: Optional[str] = None
+    inner_pv_name: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.role not in ROLE_TO_ID:
@@ -480,8 +484,12 @@ class ChannelWiringSpec:
             raise ValueError(
                 f"Unsupported fallback_on_remote_loss={self.fallback_on_remote_loss!r}; expected one of {FALLBACK_NAMES}"
             )
-        if int(self.mv_idx) < 0:
+        if self.mv_idx is None and (self.mv_name is None or not str(self.mv_name).strip()):
+            raise ValueError("ChannelWiringSpec requires either mv_idx or a non-empty mv_name")
+        if self.mv_idx is not None and int(self.mv_idx) < 0:
             raise ValueError(f"mv_idx must be >= 0, got {self.mv_idx}")
+        if self.mv_name is not None and not str(self.mv_name).strip():
+            raise ValueError("mv_name must be None or a non-empty string")
         if not str(self.physical_device_id).strip():
             raise ValueError("physical_device_id must be a non-empty string")
         if not str(self.write_tag).strip():
@@ -490,6 +498,8 @@ class ChannelWiringSpec:
             raise ValueError(f"period_ticks must be >= 1, got {self.period_ticks}")
         if int(self.delay_ticks) < 0:
             raise ValueError(f"delay_ticks must be >= 0, got {self.delay_ticks}")
+        if self.linked_group_id is not None and not str(self.linked_group_id).strip():
+            raise ValueError("linked_group_id must be None or a non-empty string")
         if not math.isfinite(float(self.kp)):
             raise ValueError(f"kp must be finite, got {self.kp}")
         if not math.isfinite(float(self.ti)) or float(self.ti) <= 0.0:
@@ -498,11 +508,211 @@ class ChannelWiringSpec:
             raise ValueError(f"write_offset must be finite, got {self.write_offset}")
         if not math.isfinite(float(self.write_scale)) or float(self.write_scale) <= 0.0:
             raise ValueError(f"write_scale must be finite and > 0, got {self.write_scale}")
+        if self.inner_pv_idx is not None and int(self.inner_pv_idx) < 0:
+            raise ValueError(f"inner_pv_idx must be >= 0, got {self.inner_pv_idx}")
+        if self.inner_pv_name is not None and not str(self.inner_pv_name).strip():
+            raise ValueError("inner_pv_name must be None or a non-empty string")
         if self.role == "outer_pi_sp":
-            if self.inner_pv_idx is None or int(self.inner_pv_idx) < 0:
-                raise ValueError(f"outer_pi_sp requires a non-negative integer inner_pv_idx, got {self.inner_pv_idx!r}")
+            has_pv_idx = self.inner_pv_idx is not None and int(self.inner_pv_idx) >= 0
+            has_pv_name = self.inner_pv_name is not None and bool(str(self.inner_pv_name).strip())
+            if not (has_pv_idx or has_pv_name):
+                raise ValueError(
+                    f"outer_pi_sp requires a non-negative integer inner_pv_idx or non-empty inner_pv_name, "
+                    f"got inner_pv_idx={self.inner_pv_idx!r}, inner_pv_name={self.inner_pv_name!r}"
+                )
         if self.sp_lo is not None and self.sp_hi is not None and float(self.sp_lo) > float(self.sp_hi):
             raise ValueError(f"sp_lo ({self.sp_lo}) must be <= sp_hi ({self.sp_hi})")
+
+
+@dataclass(frozen=True)
+class PointEntry:
+    """Static per-instance point metadata stored in `PointTable` (never duplicated per tick)."""
+
+    point_id: int
+    mv_idx: int
+    physical_device_id: str
+    write_tag: str
+    readback_source: ReadbackSource
+    write_unit: str
+    write_scale: float
+    write_offset: float
+    role: WiringRole
+    schema_version: str = POINT_TABLE_SCHEMA_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "point_id": int(self.point_id),
+            "mv_idx": int(self.mv_idx),
+            "physical_device_id": str(self.physical_device_id),
+            "write_tag": str(self.write_tag),
+            "readback_source": str(self.readback_source),
+            "write_unit": str(self.write_unit),
+            "write_scale": float(self.write_scale),
+            "write_offset": float(self.write_offset),
+            "role": str(self.role),
+            "schema_version": str(self.schema_version),
+        }
+
+    @classmethod
+    def from_dict(cls, d: Mapping[str, Any]) -> "PointEntry":
+        return cls(
+            point_id=int(d["point_id"]),
+            mv_idx=int(d["mv_idx"]),
+            physical_device_id=str(d["physical_device_id"]),
+            write_tag=str(d["write_tag"]),
+            readback_source=str(d["readback_source"]),  # type: ignore[arg-type]
+            write_unit=str(d["write_unit"]),
+            write_scale=float(d["write_scale"]),
+            write_offset=float(d["write_offset"]),
+            role=str(d["role"]),  # type: ignore[arg-type]
+            schema_version=str(d.get("schema_version", POINT_TABLE_SCHEMA_VERSION)),
+        )
+
+
+@dataclass(frozen=True)
+class PointTable:
+    """Static per-instance point table (`units[u][point_id] -> PointEntry`).
+
+    Completely decouples per-instance static metadata (device ID, write tag, unit, affine scale,
+    readback source, role, schema version) from the dense `(T, B, nmv)` runtime history tensors.
+    """
+
+    units: tuple[tuple[PointEntry, ...], ...]
+    schema_version: str = POINT_TABLE_SCHEMA_VERSION
+
+    @property
+    def batch_size(self) -> int:
+        return len(self.units)
+
+    @classmethod
+    def from_channel_specs(cls, unit_specs: Sequence[Sequence[ChannelWiringSpec]]) -> "PointTable":
+        rows: list[tuple[PointEntry, ...]] = []
+        for specs_u in unit_specs:
+            entries = tuple(
+                PointEntry(
+                    point_id=j,
+                    mv_idx=j,
+                    physical_device_id=str(ch.physical_device_id),
+                    write_tag=str(ch.write_tag),
+                    readback_source=ch.readback_source,
+                    write_unit=str(ch.write_unit),
+                    write_scale=float(ch.write_scale),
+                    write_offset=float(ch.write_offset),
+                    role=ch.role,
+                    schema_version=POINT_TABLE_SCHEMA_VERSION,
+                )
+                for j, ch in enumerate(specs_u)
+            )
+            rows.append(entries)
+        return cls(units=tuple(rows), schema_version=POINT_TABLE_SCHEMA_VERSION)
+
+    def entry(self, unit: int, point_id: int) -> PointEntry:
+        u = int(unit)
+        if u < 0:
+            u += self.batch_size
+        if u < 0 or u >= self.batch_size:
+            raise IndexError(f"unit={unit} out of range for PointTable batch_size={self.batch_size}")
+        entries_u = self.units[u]
+        pid = int(point_id)
+        if pid < 0 or pid >= len(entries_u):
+            raise IndexError(f"point_id={point_id} out of range for unit {u} (len={len(entries_u)})")
+        return entries_u[pid]
+
+    def find_by_mv_and_tag(self, unit: int, mv_idx: int, write_tag: str) -> tuple[PointEntry, ...]:
+        u = int(unit)
+        if u < 0:
+            u += self.batch_size
+        if u < 0 or u >= self.batch_size:
+            raise IndexError(f"unit={unit} out of range for PointTable batch_size={self.batch_size}")
+        j = int(mv_idx)
+        tag = str(write_tag)
+        return tuple(e for e in self.units[u] if e.mv_idx == j and e.write_tag == tag)
+
+    def register_point(
+        self,
+        unit_idx: int,
+        spec: ChannelWiringSpec,
+        mv_idx: int,
+    ) -> tuple["PointTable", int]:
+        """Return `(updated_table, point_id)`, reusing an identical entry on `unit_idx` if present."""
+        u = int(unit_idx)
+        j = int(mv_idx)
+        entries_u = self.units[u]
+        for e in entries_u:
+            if (
+                e.mv_idx == j
+                and e.physical_device_id == str(spec.physical_device_id)
+                and e.write_tag == str(spec.write_tag)
+                and e.readback_source == spec.readback_source
+                and e.write_unit == str(spec.write_unit)
+                and float(e.write_scale) == float(spec.write_scale)
+                and float(e.write_offset) == float(spec.write_offset)
+                and e.role == spec.role
+            ):
+                return self, e.point_id
+        new_pid = len(entries_u)
+        new_entry = PointEntry(
+            point_id=new_pid,
+            mv_idx=j,
+            physical_device_id=str(spec.physical_device_id),
+            write_tag=str(spec.write_tag),
+            readback_source=spec.readback_source,
+            write_unit=str(spec.write_unit),
+            write_scale=float(spec.write_scale),
+            write_offset=float(spec.write_offset),
+            role=spec.role,
+            schema_version=self.schema_version,
+        )
+        new_units = list(self.units)
+        new_units[u] = entries_u + (new_entry,)
+        return PointTable(units=tuple(new_units), schema_version=self.schema_version), new_pid
+
+    def select_units(self, norm_idx: Sequence[int]) -> "PointTable":
+        return PointTable(
+            units=tuple(self.units[int(i)] for i in norm_idx),
+            schema_version=self.schema_version,
+        )
+
+    @classmethod
+    def concat(
+        cls,
+        tables: Sequence["PointTable"],
+        *,
+        order: Optional[Sequence[int]] = None,
+    ) -> "PointTable":
+        if not tables:
+            raise ValueError("PointTable.concat requires at least one PointTable")
+        merged: list[tuple[PointEntry, ...]] = []
+        for t in tables:
+            merged.extend(t.units)
+        if order is not None:
+            merged = [merged[int(i)] for i in order]
+        return cls(units=tuple(merged), schema_version=tables[0].schema_version)
+
+    @classmethod
+    def where(cls, mask: torch.Tensor, a: "PointTable", b: "PointTable") -> "PointTable":
+        m_list = mask.detach().cpu().tolist()
+        out_units = tuple(a.units[i] if bool(m_list[i]) else b.units[i] for i in range(len(m_list)))
+        return cls(units=out_units, schema_version=a.schema_version)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": str(self.schema_version),
+            "units": [[e.to_dict() for e in row] for row in self.units],
+        }
+
+    @classmethod
+    def from_dict(cls, d: Mapping[str, Any]) -> "PointTable":
+        ver = str(d.get("schema_version", POINT_TABLE_SCHEMA_VERSION))
+        raw_units = d.get("units")
+        if not isinstance(raw_units, (list, tuple)):
+            raise ValueError("Malformed PointTable dict: expected 'units' sequence")
+        parsed: list[tuple[PointEntry, ...]] = []
+        for row in raw_units:
+            if not isinstance(row, (list, tuple)):
+                raise ValueError("Malformed PointTable dict: expected per-unit entry sequence")
+            parsed.append(tuple(PointEntry.from_dict(item) for item in row))
+        return cls(units=tuple(parsed), schema_version=ver)
 
 
 @dataclass
@@ -531,13 +741,15 @@ class CompiledWiring:
     write_offset: torch.Tensor             # (B, nmv) float
     write_scale: torch.Tensor              # (B, nmv) float
     write_tag_id: torch.Tensor             # (B, nmv) int64
-    # Per-unit metadata tuples of shape (B, nmv)
+    active_point_id: torch.Tensor          # (B, nmv) int64 (index into unit's static PointTable)
+    # Per-unit metadata tuples of shape (B, nmv) + static per-instance PointTable
     physical_device_ids: tuple[tuple[str, ...], ...]
     write_tags: tuple[tuple[str, ...], ...]
     write_units: tuple[tuple[str, ...], ...]
     linked_group_names: tuple[tuple[Optional[str], ...], ...]
     channel_specs: tuple[tuple[ChannelWiringSpec, ...], ...]
     port_capabilities: tuple[tuple[PortCapability, ...], ...]
+    point_table: PointTable
 
     @property
     def batch_size(self) -> int:
@@ -605,6 +817,8 @@ class CompiledWiring:
             v = getattr(self, f.name)
             if isinstance(v, torch.Tensor):
                 kw[f.name] = v[idx_t].clone()
+            elif isinstance(v, PointTable):
+                kw[f.name] = v.select_units(norm_idx)
             else:
                 kw[f.name] = tuple(v[i] for i in norm_idx)
         return CompiledWiring(**kw)
@@ -622,6 +836,183 @@ class CompiledWiring:
         if isinstance(items[0], ProcessBatch):
             return concat_wired_batches(items, order=order)  # type: ignore[arg-type]
         return concat_compiled_wirings(items, order=order)  # type: ignore[arg-type]
+
+    def to_pack_dict(self) -> dict[str, Any]:
+        """Serialize this `CompiledWiring` into a lossless, deterministic dict of NumPy arrays + JSON metadata."""
+        tensors: dict[str, np.ndarray] = {}
+        for f in fields(self):
+            v = getattr(self, f.name)
+            if isinstance(v, torch.Tensor):
+                tensors[f.name] = v.detach().cpu().numpy()
+        return {
+            "schema": "hflash-compiled-wiring/1.0",
+            "batch_size": int(self.batch_size),
+            "nmv": int(self.nmv),
+            "dtype": str(self.dtype),
+            "tensors": tensors,
+            "meta": {
+                "physical_device_ids": [list(row) for row in self.physical_device_ids],
+                "write_tags": [list(row) for row in self.write_tags],
+                "write_units": [list(row) for row in self.write_units],
+                "linked_group_names": [list(row) for row in self.linked_group_names],
+                "channel_specs": [[asdict(ch) for ch in row] for row in self.channel_specs],
+                "port_capabilities": [
+                    [
+                        {
+                            "port_idx": int(cap.port_idx),
+                            "port_name": str(cap.port_name),
+                            "physical_device_id": str(cap.physical_device_id),
+                            "unit": str(cap.unit),
+                            "has_builtin_regulator": bool(cap.has_builtin_regulator),
+                            "builtin_regulator_kind": str(cap.builtin_regulator_kind),
+                            "eligible_inner_pvs": [int(x) for x in cap.eligible_inner_pvs],
+                            "active": bool(cap.active),
+                            "unit_idx": int(cap.unit_idx),
+                        }
+                        for cap in row
+                    ]
+                    for row in self.port_capabilities
+                ],
+                "point_table": self.point_table.to_dict(),
+            },
+        }
+
+    @classmethod
+    def from_pack_dict(
+        cls,
+        d: Mapping[str, Any],
+        *,
+        device: Union[str, torch.device, None] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> "CompiledWiring":
+        """Reconstruct a `CompiledWiring` losslessly from `to_pack_dict()` output."""
+        schema = d.get("schema")
+        if schema is not None and str(schema) != "hflash-compiled-wiring/1.0":
+            raise ValueError(f"Unsupported CompiledWiring pack schema {schema!r}")
+        b_sz = int(d["batch_size"])
+        nmv = int(d["nmv"])
+        dev = torch.device(device) if device is not None else torch.device("cpu")
+        if dtype is not None:
+            flt_dt = dtype
+        else:
+            dt_name = str(d.get("dtype", "torch.float32"))
+            flt_dt = torch.float64 if "float64" in dt_name else torch.float32
+
+        raw_tensors = d.get("tensors")
+        raw_meta = d.get("meta")
+        if not isinstance(raw_tensors, Mapping) or not isinstance(raw_meta, Mapping):
+            raise ValueError("Malformed CompiledWiring pack dict: expected 'tensors' and 'meta' mappings")
+
+        bool_fields = {
+            "anti_windup",
+            "expose_role_to_policy",
+            "has_initial_sp",
+            "initial_remote_auth",
+            "initial_local_manual",
+            "has_sp_lo",
+            "has_sp_hi",
+        }
+        int_fields = {
+            "role_id",
+            "period_ticks",
+            "delay_ticks",
+            "readback_source_id",
+            "fallback_id",
+            "inner_pv_idx",
+            "linked_group_id",
+            "write_tag_id",
+        }
+        optional_int_fields = {"active_point_id"}
+        float_fields = {
+            "kp",
+            "ti",
+            "initial_sp",
+            "sp_lo",
+            "sp_hi",
+            "write_offset",
+            "write_scale",
+        }
+        all_t_fields = bool_fields | int_fields | float_fields
+        missing_t = sorted(all_t_fields - set(raw_tensors.keys()))
+        if missing_t:
+            raise ValueError(f"Incomplete CompiledWiring pack dict: missing tensor fields {missing_t}")
+
+        kw: dict[str, Any] = {}
+        for fname in sorted(all_t_fields | optional_int_fields):
+            if fname not in raw_tensors:
+                if fname == "active_point_id":
+                    kw[fname] = torch.arange(nmv, dtype=torch.long, device=dev)[None, :].expand(b_sz, nmv).clone()
+                    continue
+                raise ValueError(f"Incomplete CompiledWiring pack dict: missing tensor field {fname!r}")
+            rv = raw_tensors[fname]
+            if isinstance(rv, torch.Tensor):
+                t_val = rv.detach().clone()
+            else:
+                t_val = torch.from_numpy(np.ascontiguousarray(rv))
+            if tuple(t_val.shape) != (b_sz, nmv):
+                raise ValueError(
+                    f"CompiledWiring.{fname} shape mismatch: got {tuple(t_val.shape)}, expected {(b_sz, nmv)}"
+                )
+            if fname in bool_fields:
+                kw[fname] = t_val.to(device=dev, dtype=torch.bool)
+            elif fname in int_fields or fname in optional_int_fields:
+                kw[fname] = t_val.to(device=dev, dtype=torch.long)
+            else:
+                kw[fname] = t_val.to(device=dev, dtype=flt_dt)
+
+        def _check_grid(name: str, grid: Any) -> Sequence[Sequence[Any]]:
+            if not isinstance(grid, (list, tuple)) or len(grid) != b_sz:
+                raise ValueError(f"CompiledWiring.{name} length mismatch: expected {b_sz}")
+            for u_i, row in enumerate(grid):
+                if not isinstance(row, (list, tuple)) or len(row) != nmv:
+                    raise ValueError(f"CompiledWiring.{name}[{u_i}] length mismatch: expected {nmv}")
+            return grid
+
+        kw["physical_device_ids"] = tuple(
+            tuple(str(x) for x in row) for row in _check_grid("physical_device_ids", raw_meta.get("physical_device_ids"))
+        )
+        kw["write_tags"] = tuple(
+            tuple(str(x) for x in row) for row in _check_grid("write_tags", raw_meta.get("write_tags"))
+        )
+        kw["write_units"] = tuple(
+            tuple(str(x) for x in row) for row in _check_grid("write_units", raw_meta.get("write_units"))
+        )
+        kw["linked_group_names"] = tuple(
+            tuple(None if x is None else str(x) for x in row)
+            for row in _check_grid("linked_group_names", raw_meta.get("linked_group_names"))
+        )
+        kw["channel_specs"] = tuple(
+            tuple(ChannelWiringSpec(**item) for item in row)
+            for row in _check_grid("channel_specs", raw_meta.get("channel_specs"))
+        )
+        kw["port_capabilities"] = tuple(
+            tuple(
+                PortCapability(
+                    port_idx=int(cap["port_idx"]),
+                    port_name=str(cap["port_name"]),
+                    physical_device_id=str(cap["physical_device_id"]),
+                    unit=str(cap["unit"]),
+                    has_builtin_regulator=bool(cap.get("has_builtin_regulator", False)),
+                    builtin_regulator_kind=str(cap.get("builtin_regulator_kind", "none")),  # type: ignore[arg-type]
+                    eligible_inner_pvs=tuple(int(x) for x in cap.get("eligible_inner_pvs", ())),
+                    active=bool(cap.get("active", True)),
+                    unit_idx=int(cap.get("unit_idx", u_i)),
+                )
+                for cap in row
+            )
+            for u_i, row in enumerate(_check_grid("port_capabilities", raw_meta.get("port_capabilities")))
+        )
+        raw_pt = raw_meta.get("point_table")
+        if raw_pt is not None:
+            pt_obj = PointTable.from_dict(raw_pt)
+            if pt_obj.batch_size != b_sz:
+                raise ValueError(
+                    f"CompiledWiring.point_table batch_size mismatch: got {pt_obj.batch_size}, expected {b_sz}"
+                )
+            kw["point_table"] = pt_obj
+        else:
+            kw["point_table"] = PointTable.from_channel_specs(kw["channel_specs"])
+        return cls(**kw)
 
 
 def concat_compiled_wirings(
@@ -649,6 +1040,8 @@ def concat_compiled_wirings(
         if isinstance(v0, torch.Tensor):
             cat_t = torch.cat([_move_tensor(getattr(w, f.name), dev, dt if v0.is_floating_point() else None) for w in wirings], dim=0)
             kw[f.name] = cat_t[ord_t].clone() if ord_t is not None else cat_t
+        elif isinstance(v0, PointTable):
+            kw[f.name] = PointTable.concat([getattr(w, f.name) for w in wirings], order=ord_list)
         else:
             merged: list[Any] = []
             for w in wirings:
@@ -705,6 +1098,7 @@ def _validate_unit_channels(
     ncv: int,
 ) -> tuple[ChannelWiringSpec, ...]:
     seen_devs: dict[str, int] = {}
+    group_delays: dict[str, dict[int, int]] = {}
     for mv_i, ch in specs_by_mv.items():
         if mv_i < 0 or mv_i >= nmv:
             raise IndexError(f"ChannelWiringSpec.mv_idx={mv_i} out of range for nmv={nmv}")
@@ -724,6 +1118,17 @@ def _validate_unit_channels(
                 f"unit={unit_idx}, mv_idx={mv_i}, port_name={cap.port_name!r}, "
                 f"builtin_regulator_kind={cap.builtin_regulator_kind!r}"
             )
+        if ch.linked_group_id is not None:
+            group_delays.setdefault(str(ch.linked_group_id), {})[mv_i] = int(ch.delay_ticks)
+
+    # Atomic linked groups require uniform delivery delay so a single request commits atomically
+    for gid, dmap in group_delays.items():
+        if len(set(dmap.values())) > 1:
+            raise ValueError(
+                f"Heterogeneous delay_ticks inside atomic linked_group_id={gid!r} is rejected "
+                f"(unit={unit_idx}, member delays={dmap}): independent writes allow partial success, "
+                f"whereas atomic linked groups require uniform delivery delay so a single request commits atomically."
+            )
 
     full: list[ChannelWiringSpec] = []
     for j in range(nmv):
@@ -741,6 +1146,7 @@ def _validate_unit_channels(
             full.append(
                 ChannelWiringSpec(
                     mv_idx=j,
+                    mv_name=cap.port_name,
                     physical_device_id=dev_id,
                     write_tag=f"{cap.port_name}.CMD",
                     write_unit=cap.unit,
@@ -748,6 +1154,69 @@ def _validate_unit_channels(
                 )
             )
     return tuple(full)
+
+
+def _internal_row_names_for_episode(batch: ProcessBatch, episode: int) -> tuple[str, ...]:
+    u_rnames = batch.meta.get("unit_row_names")
+    if isinstance(u_rnames, (list, tuple)) and len(u_rnames) == batch.n and len(u_rnames[episode]) == batch.ncv:
+        return tuple(str(x) for x in u_rnames[episode])
+    return tuple(str(x) for x in batch.row_names)
+
+
+def _resolve_mv_name_to_internal_idx(
+    mv_name: str,
+    *,
+    unit_idx: int,
+    spec_u: Any,
+    caps_u: tuple[PortCapability, ...],
+) -> int:
+    matches = [idx for idx, nm in enumerate(spec_u.mv_names) if nm == mv_name]
+    if not matches:
+        raise ValueError(
+            f"ChannelWiringSpec.mv_name={mv_name!r} not found in episode {unit_idx} "
+            f"physical mv_names={spec_u.mv_names}"
+        )
+    internal_slots = [
+        int(spec_u.mv_perm[pub_i]) if spec_u.mv_perm is not None else pub_i
+        for pub_i in matches
+    ]
+    if len(internal_slots) > 1:
+        active_slots = [s for s in internal_slots if caps_u[s].active]
+        if len(active_slots) == 1:
+            return active_slots[0]
+        raise ValueError(
+            f"Ambiguous ChannelWiringSpec.mv_name={mv_name!r} in episode {unit_idx}: "
+            f"matches internal MV slots {internal_slots}"
+        )
+    return internal_slots[0]
+
+
+def _resolve_pv_name_to_internal_idx(
+    pv_name: str,
+    *,
+    unit_idx: int,
+    spec_u: Any,
+    rowm_u: torch.Tensor,
+) -> int:
+    matches = [idx for idx, nm in enumerate(spec_u.row_names) if nm == pv_name]
+    if not matches:
+        raise ValueError(
+            f"ChannelWiringSpec.inner_pv_name={pv_name!r} not found in episode {unit_idx} "
+            f"physical row_names={spec_u.row_names}"
+        )
+    internal_rows = [
+        int(spec_u.row_perm[pub_r]) if spec_u.row_perm is not None else pub_r
+        for pub_r in matches
+    ]
+    if len(internal_rows) > 1:
+        active_rows = [r for r in internal_rows if bool(rowm_u[r].item() > 0)]
+        if len(active_rows) == 1:
+            return active_rows[0]
+        raise ValueError(
+            f"Ambiguous ChannelWiringSpec.inner_pv_name={pv_name!r} in episode {unit_idx}: "
+            f"matches internal CV rows {internal_rows}"
+        )
+    return internal_rows[0]
 
 
 def compile_wiring_recipe(
@@ -758,11 +1227,16 @@ def compile_wiring_recipe(
 ) -> ProcessBatch:
     """Compile a declarative per-channel wiring recipe onto any `ProcessBatch` through ONE unified code path.
 
-    Handles `direct_actuator`, `built_in_sp`, `outer_pi_sp`, and `unknown` roles uniformly, with
-    strict compile-time rejection of:
-      - wrapping a port that already has a built-in inner regulator (`role == 'outer_pi_sp'` on
-        `has_builtin_regulator=True`),
-      - multiple active final write sources targeting the same `physical_device_id` or `mv_idx`.
+    Handles `direct_actuator`, `built_in_sp`, `outer_pi_sp`, and `unknown` roles uniformly, with:
+      - per-episode physical-port-name binding (`mv_name` / `inner_pv_name`) across heterogeneous-layout batches,
+      - per-unit `Sequence[Sequence[ChannelWiringSpec]]` validation against `inspect_plant_port_capabilities(batch, episode=i)`,
+      - strict compile-time rejection of:
+          * wrapping a port that already has a built-in inner regulator (`role == 'outer_pi_sp'` on
+            `has_builtin_regulator=True`),
+          * multiple active final write sources targeting the same `physical_device_id` or `mv_idx`,
+          * heterogeneous `delay_ticks` inside an atomic `linked_group_id`,
+          * 1D index-only `ChannelWiringSpec` broadcast across multi-unit batches whose episodes have
+            differing physical slot layouts.
     Explicitly preserves `role == 'unknown'` without silently guessing.
     """
     n = batch.n
@@ -771,9 +1245,10 @@ def compile_wiring_recipe(
     dev = batch.device
     dt = batch.dtype
 
-    # Detect whether `channels` is shared across units or per-unit
+    # Detect whether `channels` is shared 1D across units or per-unit 2D
+    is_shared_1d = len(channels) > 0 and isinstance(channels[0], ChannelWiringSpec)
     per_unit_raw: list[Sequence[ChannelWiringSpec]]
-    if len(channels) > 0 and isinstance(channels[0], ChannelWiringSpec):
+    if is_shared_1d:
         per_unit_raw = [channels] * n  # type: ignore[list-item]
     elif len(channels) == 0:
         per_unit_raw = [()] * n
@@ -783,20 +1258,83 @@ def compile_wiring_recipe(
         per_unit_raw = list(channels)  # type: ignore[arg-type]
 
     batch_caps = inspect_batch_port_capabilities(batch, builtin_regulators=builtin_regulators)
+    pub_specs = [batch.public_spec(episode=u, units="physical") for u in range(n)]
+    int_mv_names = [tuple(c.port_name for c in batch_caps[u]) for u in range(n)]
+    int_row_names = [_internal_row_names_for_episode(batch, u) for u in range(n)]
+    rowm_cpu = batch.c["rowm"].detach().cpu()
+
+    # Strict Safety Guard: refuse to silently misbind 1D index-only specs across heterogeneous episode layouts
+    if is_shared_1d and n > 1:
+        spec0 = pub_specs[0]
+        imv0 = int_mv_names[0]
+        irow0 = int_row_names[0]
+        for ch in channels:  # type: ignore[union-attr]
+            if not isinstance(ch, ChannelWiringSpec):
+                raise TypeError(f"Expected ChannelWiringSpec, got {type(ch).__name__}")
+            if ch.mv_name is None:
+                for u in range(1, n):
+                    if pub_specs[u].mv_names != spec0.mv_names or int_mv_names[u] != imv0:
+                        raise ValueError(
+                            f"Episode {u} has a different physical MV slot layout from episode 0 "
+                            f"(ep0={spec0.mv_names}, ep{u}={pub_specs[u].mv_names}), so a 1D index-only "
+                            f"ChannelWiringSpec (mv_idx={ch.mv_idx}, mv_name=None) would silently misbind "
+                            f"physical ports. Provide mv_name (and inner_pv_name for outer_pi_sp) for "
+                            f"physical-name binding or pass per-episode specs ch[i]."
+                        )
+            if ch.inner_pv_name is None and ch.inner_pv_idx is not None:
+                pv_i = int(ch.inner_pv_idx)
+                if pv_i < 0 or pv_i >= ncv:
+                    raise IndexError(f"ChannelWiringSpec.inner_pv_idx={pv_i} out of range for ncv={ncv}")
+                for u in range(1, n):
+                    if pub_specs[u].row_names[pv_i] != spec0.row_names[pv_i] or int_row_names[u][pv_i] != irow0[pv_i]:
+                        raise ValueError(
+                            f"Episode {u} has a different physical CV/PV row layout from episode 0 at "
+                            f"inner_pv_idx={pv_i} (ep0={irow0[pv_i]!r}, ep{u}={int_row_names[u][pv_i]!r}), "
+                            f"so a 1D index-only inner_pv_idx would silently misbind physical loops. "
+                            f"Provide inner_pv_name for physical-name binding or pass per-episode specs ch[i]."
+                        )
 
     unit_specs: list[tuple[ChannelWiringSpec, ...]] = []
     for u in range(n):
         by_mv: dict[int, ChannelWiringSpec] = {}
+        spec_u = pub_specs[u]
+        caps_u = batch_caps[u]
         for ch in per_unit_raw[u]:
             if not isinstance(ch, ChannelWiringSpec):
                 raise TypeError(f"Expected ChannelWiringSpec, got {type(ch).__name__}")
-            if ch.mv_idx in by_mv:
+            if ch.mv_name is not None:
+                resolved_mv = _resolve_mv_name_to_internal_idx(
+                    str(ch.mv_name), unit_idx=u, spec_u=spec_u, caps_u=caps_u
+                )
+                if not is_shared_1d and ch.mv_idx is not None and int(ch.mv_idx) != resolved_mv:
+                    raise ValueError(
+                        f"Conflicting mv_idx={ch.mv_idx} and mv_name={ch.mv_name!r} (resolves to {resolved_mv}) "
+                        f"on unit={u}"
+                    )
+            else:
+                assert ch.mv_idx is not None
+                resolved_mv = int(ch.mv_idx)
+
+            if ch.inner_pv_name is not None:
+                resolved_pv: Optional[int] = _resolve_pv_name_to_internal_idx(
+                    str(ch.inner_pv_name), unit_idx=u, spec_u=spec_u, rowm_u=rowm_cpu[u]
+                )
+                if not is_shared_1d and ch.inner_pv_idx is not None and int(ch.inner_pv_idx) != resolved_pv:
+                    raise ValueError(
+                        f"Conflicting inner_pv_idx={ch.inner_pv_idx} and inner_pv_name={ch.inner_pv_name!r} "
+                        f"(resolves to {resolved_pv}) on unit={u}"
+                    )
+            else:
+                resolved_pv = int(ch.inner_pv_idx) if ch.inner_pv_idx is not None else None
+
+            if resolved_mv in by_mv:
                 raise ValueError(
                     f"Multiple active final write sources target the same physical device/drive: "
-                    f"duplicate mv_idx={ch.mv_idx} (unit={u})"
+                    f"duplicate mv_idx={resolved_mv} (unit={u})"
                 )
-            by_mv[int(ch.mv_idx)] = ch
-        unit_specs.append(_validate_unit_channels(u, by_mv, batch_caps[u], nmv=nmv, ncv=ncv))
+            resolved_ch = replace(ch, mv_idx=resolved_mv, inner_pv_idx=resolved_pv)
+            by_mv[resolved_mv] = resolved_ch
+        unit_specs.append(_validate_unit_channels(u, by_mv, caps_u, nmv=nmv, ncv=ncv))
 
     role_id = torch.zeros((n, nmv), dtype=torch.long, device=dev)
     period_ticks = torch.ones((n, nmv), dtype=torch.long, device=dev)
@@ -859,6 +1397,9 @@ def compile_wiring_recipe(
             write_scale[u, j] = float(ch.write_scale)
             write_tag_id[u, j] = stable_tag_id(ch.write_tag)
 
+    active_point_id = torch.arange(nmv, dtype=torch.long, device=dev)[None, :].expand(n, nmv).clone()
+    point_table = PointTable.from_channel_specs(unit_specs)
+
     compiled = CompiledWiring(
         role_id=role_id,
         period_ticks=period_ticks,
@@ -882,12 +1423,14 @@ def compile_wiring_recipe(
         write_offset=write_offset,
         write_scale=write_scale,
         write_tag_id=write_tag_id,
+        active_point_id=active_point_id,
         physical_device_ids=tuple(phys_ids_all),
         write_tags=tuple(tags_all),
         write_units=tuple(units_all),
         linked_group_names=tuple(gnames_all),
         channel_specs=tuple(unit_specs),
         port_capabilities=batch_caps,
+        point_table=point_table,
     )
     return batch.with_wiring(compiled)
 
@@ -907,6 +1450,7 @@ class InFlightQueue:
     write_tag_id: torch.Tensor        # (B, Q, nmv) int64
     linked_group_id: torch.Tensor     # (B, Q, nmv) int64
     seq_id: torch.Tensor              # (B, Q, nmv) int64
+    request_id: torch.Tensor          # (B, Q, nmv) int64 (-1 when empty)
 
     @property
     def batch_size(self) -> int:
@@ -940,6 +1484,7 @@ class InFlightQueue:
             write_tag_id=torch.zeros((batch_size, q, nmv), dtype=torch.long, device=device),
             linked_group_id=torch.full((batch_size, q, nmv), -1, dtype=torch.long, device=device),
             seq_id=torch.zeros((batch_size, q, nmv), dtype=torch.long, device=device),
+            request_id=torch.full((batch_size, q, nmv), -1, dtype=torch.long, device=device),
         )
 
     def clone(self) -> "InFlightQueue":
@@ -967,89 +1512,103 @@ class InFlightQueue:
 
     @classmethod
     def load_state_dict(cls, sd: Mapping[str, Any]) -> "InFlightQueue":
-        return cls(**{f.name: sd[f.name].clone() for f in fields(cls)})
+        kw: dict[str, torch.Tensor] = {}
+        for f in fields(cls):
+            if f.name in sd:
+                kw[f.name] = sd[f.name].clone()
+            elif f.name == "request_id":
+                kw[f.name] = torch.full_like(sd["seq_id"], -1)
+            else:
+                raise KeyError(f"Missing InFlightQueue state_dict field {f.name!r}")
+        return cls(**kw)
 
 
 @dataclass
 class WritePointHistory:
-    """Per-write-point command history buffer keyed by `(mv_idx, write_tag)` with its own `write_unit`."""
+    """Dense contiguous `(T_cap, B, nmv)` per-tick wiring history block (zero `.nonzero()`, constant memory).
 
-    mv_idx: int
-    physical_device_id: str
-    write_tag: str
-    write_unit: str
-    ticks: torch.Tensor      # (B, cap) int64
-    values: torch.Tensor     # (B, cap) float (in `write_unit`)
-    adopted: torch.Tensor    # (B, cap) bool
-    length: torch.Tensor     # (B,) int64
+    Static per-instance point metadata (device ID, write tag, write unit, affine scale/offset,
+    readback source, role) lives in `PointTable` and is referenced purely by integer `point_ids`.
+    Total tensor byte footprint depends ONLY on `(T_cap, B, nmv)` — invariant to tag naming or
+    per-unit prefixing.
+    """
 
-    @property
-    def batch_size(self) -> int:
-        return int(self.length.shape[0])
+    ticks: torch.Tensor      # (cap,) int64
+    values: torch.Tensor     # (cap, B, nmv) float (in each unit's own `write_unit`)
+    point_ids: torch.Tensor  # (cap, B, nmv) int64 (index into unit `i`'s `PointTable`)
+    valid: torch.Tensor      # (cap, B, nmv) bool
+    adopted: torch.Tensor    # (cap, B, nmv) bool
+    length: int = 0
 
     @property
     def capacity(self) -> int:
-        return int(self.ticks.shape[1])
+        return int(self.ticks.shape[0])
+
+    @property
+    def batch_size(self) -> int:
+        return int(self.values.shape[1])
+
+    @property
+    def nmv(self) -> int:
+        return int(self.values.shape[2])
+
+    def history_tensor_bytes(self) -> int:
+        """Return total allocated byte footprint of all dense history tensors."""
+        return sum(
+            int(t.numel()) * int(t.element_size())
+            for t in (self.ticks, self.values, self.point_ids, self.valid, self.adopted)
+        )
 
     @classmethod
     def empty(
         cls,
         *,
         batch_size: int,
-        mv_idx: int,
-        physical_device_id: str,
-        write_tag: str,
-        write_unit: str,
+        nmv: int,
         device: torch.device,
         dtype: torch.dtype,
         capacity: int = 16,
     ) -> "WritePointHistory":
         cap = max(int(capacity), 4)
+        b = int(batch_size)
+        m = int(nmv)
         return cls(
-            mv_idx=int(mv_idx),
-            physical_device_id=str(physical_device_id),
-            write_tag=str(write_tag),
-            write_unit=str(write_unit),
-            ticks=torch.zeros((batch_size, cap), dtype=torch.long, device=device),
-            values=torch.zeros((batch_size, cap), dtype=dtype, device=device),
-            adopted=torch.zeros((batch_size, cap), dtype=torch.bool, device=device),
-            length=torch.zeros((batch_size,), dtype=torch.long, device=device),
+            ticks=torch.zeros((cap,), dtype=torch.long, device=device),
+            values=torch.zeros((cap, b, m), dtype=dtype, device=device),
+            point_ids=torch.full((cap, b, m), -1, dtype=torch.long, device=device),
+            valid=torch.zeros((cap, b, m), dtype=torch.bool, device=device),
+            adopted=torch.zeros((cap, b, m), dtype=torch.bool, device=device),
+            length=0,
         )
 
     def clone(self) -> "WritePointHistory":
         return WritePointHistory(
-            mv_idx=self.mv_idx,
-            physical_device_id=self.physical_device_id,
-            write_tag=self.write_tag,
-            write_unit=self.write_unit,
             ticks=self.ticks.clone(),
             values=self.values.clone(),
+            point_ids=self.point_ids.clone(),
+            valid=self.valid.clone(),
             adopted=self.adopted.clone(),
-            length=self.length.clone(),
+            length=int(self.length),
         )
 
     def to(self, device: Optional[torch.device] = None, dtype: Optional[torch.dtype] = None) -> "WritePointHistory":
         return WritePointHistory(
-            mv_idx=self.mv_idx,
-            physical_device_id=self.physical_device_id,
-            write_tag=self.write_tag,
-            write_unit=self.write_unit,
             ticks=_move_tensor(self.ticks, device, None),
             values=_move_tensor(self.values, device, dtype),
+            point_ids=_move_tensor(self.point_ids, device, None),
+            valid=_move_tensor(self.valid, device, None),
             adopted=_move_tensor(self.adopted, device, None),
-            length=_move_tensor(self.length, device, None),
+            length=int(self.length),
         )
 
     def select_units(self, idx: torch.Tensor) -> "WritePointHistory":
         return WritePointHistory(
-            mv_idx=self.mv_idx,
-            physical_device_id=self.physical_device_id,
-            write_tag=self.write_tag,
-            write_unit=self.write_unit,
-            ticks=self.ticks[idx].clone(),
-            values=self.values[idx].clone(),
-            adopted=self.adopted[idx].clone(),
-            length=self.length[idx].clone(),
+            ticks=self.ticks.clone(),
+            values=self.values[:, idx, :].clone(),
+            point_ids=self.point_ids[:, idx, :].clone(),
+            valid=self.valid[:, idx, :].clone(),
+            adopted=self.adopted[:, idx, :].clone(),
+            length=int(self.length),
         )
 
     def pad_capacity(self, new_cap: int) -> "WritePointHistory":
@@ -1058,82 +1617,111 @@ class WritePointHistory:
         extra = new_cap - self.capacity
         dev = self.ticks.device
         b = self.batch_size
+        m = self.nmv
         return WritePointHistory(
-            mv_idx=self.mv_idx,
-            physical_device_id=self.physical_device_id,
-            write_tag=self.write_tag,
-            write_unit=self.write_unit,
-            ticks=torch.cat([self.ticks, torch.zeros((b, extra), dtype=torch.long, device=dev)], dim=1),
-            values=torch.cat([self.values, torch.zeros((b, extra), dtype=self.values.dtype, device=dev)], dim=1),
-            adopted=torch.cat([self.adopted, torch.zeros((b, extra), dtype=torch.bool, device=dev)], dim=1),
-            length=self.length.clone(),
+            ticks=torch.cat([self.ticks, torch.zeros((extra,), dtype=torch.long, device=dev)], dim=0),
+            values=torch.cat([self.values, torch.zeros((extra, b, m), dtype=self.values.dtype, device=dev)], dim=0),
+            point_ids=torch.cat([self.point_ids, torch.full((extra, b, m), -1, dtype=torch.long, device=dev)], dim=0),
+            valid=torch.cat([self.valid, torch.zeros((extra, b, m), dtype=torch.bool, device=dev)], dim=0),
+            adopted=torch.cat([self.adopted, torch.zeros((extra, b, m), dtype=torch.bool, device=dev)], dim=0),
+            length=int(self.length),
         )
 
     def append_step(
         self,
         *,
-        active_mask: torch.Tensor,
         tick: int,
         values: torch.Tensor,
+        point_ids: torch.Tensor,
+        valid: torch.Tensor,
         adopted: torch.Tensor,
     ) -> "WritePointHistory":
-        """Pure out-of-place append for units where `active_mask` is True."""
-        if not bool(active_mask.any()):
-            return self.clone()
-        max_next = int((self.length + active_mask.long()).max().item())
+        """Pure out-of-place O(1) dense append at step `self.length` (zero `.nonzero()`, zero host sync)."""
+        pos = int(self.length)
         cur = self
-        if max_next > cur.capacity:
+        if pos >= cur.capacity:
             new_cap = cur.capacity
-            while new_cap < max_next:
+            while new_cap <= pos:
                 new_cap *= 2
             cur = cur.pad_capacity(new_cap)
         else:
             cur = cur.clone()
-        b_idx = active_mask.nonzero(as_tuple=False).flatten()
-        pos = cur.length[b_idx]
-        cur.ticks[b_idx, pos] = int(tick)
-        cur.values[b_idx, pos] = values[b_idx].to(cur.values.dtype)
-        cur.adopted[b_idx, pos] = adopted[b_idx].bool()
-        cur.length[b_idx] = pos + 1
+        dev = cur.values.device
+        cur.ticks[pos] = int(tick)
+        cur.values[pos] = values.to(device=dev, dtype=cur.values.dtype)
+        cur.point_ids[pos] = point_ids.to(device=dev, dtype=torch.long)
+        cur.valid[pos] = valid.to(device=dev, dtype=torch.bool)
+        cur.adopted[pos] = adopted.to(device=dev, dtype=torch.bool)
+        cur.length = pos + 1
         return cur
 
-    def unit_records(self, unit: int = 0) -> dict[str, Any]:
-        u = int(unit)
-        n_rec = int(self.length[u].item())
-        return {
-            "mv_idx": self.mv_idx,
-            "physical_device_id": self.physical_device_id,
-            "write_tag": self.write_tag,
-            "write_unit": self.write_unit,
-            "ticks": self.ticks[u, :n_rec].clone(),
-            "values": self.values[u, :n_rec].clone(),
-            "adopted": self.adopted[u, :n_rec].clone(),
-        }
+    @classmethod
+    def where(cls, mask: torch.Tensor, a: "WritePointHistory", b: "WritePointHistory") -> "WritePointHistory":
+        cap = max(a.capacity, b.capacity)
+        ha = a.pad_capacity(cap)
+        hb = b.pad_capacity(cap)
+        m3 = mask.to(device=ha.values.device, dtype=torch.bool)[None, :, None]
+        new_len = max(int(ha.length), int(hb.length))
+        ticks_out = ha.ticks.clone() if int(ha.length) >= int(hb.length) else hb.ticks.clone()
+        return cls(
+            ticks=ticks_out,
+            values=torch.where(m3, ha.values, hb.values),
+            point_ids=torch.where(m3, ha.point_ids, hb.point_ids),
+            valid=torch.where(m3, ha.valid, hb.valid),
+            adopted=torch.where(m3, ha.adopted, hb.adopted),
+            length=new_len,
+        )
+
+    @classmethod
+    def concat(
+        cls,
+        histories: Sequence["WritePointHistory"],
+        *,
+        order: Optional[torch.Tensor] = None,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> "WritePointHistory":
+        max_cap = max(h.capacity for h in histories)
+        padded = [h.pad_capacity(max_cap).to(device, dtype) for h in histories]
+        max_len = max(int(h.length) for h in padded)
+        ref = next(h for h in padded if int(h.length) == max_len)
+
+        def _cat_b(xs: list[torch.Tensor]) -> torch.Tensor:
+            out = torch.cat(xs, dim=1)
+            return out[:, order, :].clone() if order is not None else out
+
+        return cls(
+            ticks=ref.ticks.clone(),
+            values=_cat_b([h.values for h in padded]),
+            point_ids=_cat_b([h.point_ids for h in padded]),
+            valid=_cat_b([h.valid for h in padded]),
+            adopted=_cat_b([h.adopted for h in padded]),
+            length=max_len,
+        )
 
     def state_dict(self) -> dict[str, Any]:
         return {
-            "mv_idx": int(self.mv_idx),
-            "physical_device_id": str(self.physical_device_id),
-            "write_tag": str(self.write_tag),
-            "write_unit": str(self.write_unit),
             "ticks": self.ticks.clone(),
             "values": self.values.clone(),
+            "point_ids": self.point_ids.clone(),
+            "valid": self.valid.clone(),
             "adopted": self.adopted.clone(),
-            "length": self.length.clone(),
+            "length": int(self.length),
         }
 
     @classmethod
     def load_state_dict(cls, sd: Mapping[str, Any]) -> "WritePointHistory":
         return cls(
-            mv_idx=int(sd["mv_idx"]),
-            physical_device_id=str(sd["physical_device_id"]),
-            write_tag=str(sd["write_tag"]),
-            write_unit=str(sd["write_unit"]),
             ticks=sd["ticks"].clone(),
             values=sd["values"].clone(),
+            point_ids=sd["point_ids"].clone(),
+            valid=sd["valid"].clone(),
             adopted=sd["adopted"].clone(),
-            length=sd["length"].clone(),
+            length=int(sd["length"]),
         )
+
+
+DenseWiringHistory = WritePointHistory
 
 
 @dataclass
@@ -1144,6 +1732,10 @@ class WiringSimState:
     effective_sp: torch.Tensor                # (B, nmv) float (norm PV/drive units)
     drive_cmd: torch.Tensor                   # (B, nmv) float (norm drive units)
     actual_pos: torch.Tensor                  # (B, nmv) float (norm stem position `xv`)
+    curr_readback_val: torch.Tensor           # (B, nmv) float (canonical normalized readback at current tick)
+    curr_readback_known: torch.Tensor         # (B, nmv) bool
+    prev_readback_val: torch.Tensor           # (B, nmv) float (canonical normalized readback at previous tick)
+    prev_readback_known: torch.Tensor         # (B, nmv) bool
     auth_epoch: torch.Tensor                  # (B, nmv) int64
     remote_auth: torch.Tensor                 # (B, nmv) bool
     local_manual: torch.Tensor                # (B, nmv) bool
@@ -1151,14 +1743,18 @@ class WiringSimState:
     clock_s: torch.Tensor                     # (B,) float
     adopted_cmd: torch.Tensor                 # (B, nmv) float (active write_unit)
     adopted_mask: torch.Tensor                # (B, nmv) bool
+    adopted_request_id: torch.Tensor          # (B, nmv) int64 (-1 until first adoption)
     rejected_stale_epoch_count: torch.Tensor  # (B, nmv) int64
     rejected_count: torch.Tensor              # (B, nmv) int64
     writable_ticks: torch.Tensor              # (B, nmv) int64
     effective_update_ticks: torch.Tensor      # (B, nmv) int64
     active_write_tag_id: torch.Tensor         # (B, nmv) int64
+    active_point_id: torch.Tensor             # (B, nmv) int64 (index into unit's static PointTable)
     next_seq_id: torch.Tensor                 # (B, nmv) int64
+    next_request_id: torch.Tensor             # (B,) int64
     in_flight: InFlightQueue
-    write_point_histories: dict[tuple[int, str], WritePointHistory]
+    history: WritePointHistory
+    point_table: PointTable
 
     @property
     def batch_size(self) -> int:
@@ -1168,16 +1764,16 @@ class WiringSimState:
     def nmv(self) -> int:
         return int(self.drive_cmd.shape[1])
 
+    def history_tensor_bytes(self) -> int:
+        """Total allocated tensor byte footprint of the dense history block."""
+        return self.history.history_tensor_bytes()
+
     def clone(self) -> "WiringSimState":
         kw: dict[str, Any] = {}
         for f in fields(self):
             v = getattr(self, f.name)
-            if isinstance(v, torch.Tensor):
+            if isinstance(v, (torch.Tensor, InFlightQueue, WritePointHistory)):
                 kw[f.name] = v.clone()
-            elif isinstance(v, InFlightQueue):
-                kw[f.name] = v.clone()
-            elif isinstance(v, dict):
-                kw[f.name] = {k: h.clone() for k, h in v.items()}
             else:
                 kw[f.name] = v
         return WiringSimState(**kw)
@@ -1189,38 +1785,101 @@ class WiringSimState:
             v = getattr(self, f.name)
             if isinstance(v, torch.Tensor):
                 kw[f.name] = _move_tensor(v, dev, dtype)
-            elif isinstance(v, InFlightQueue):
+            elif isinstance(v, (InFlightQueue, WritePointHistory)):
                 kw[f.name] = v.to(dev, dtype)
-            elif isinstance(v, dict):
-                kw[f.name] = {k: h.to(dev, dtype) for k, h in v.items()}
             else:
                 kw[f.name] = v
         return WiringSimState(**kw)
 
     def select_units(self, indices: Union[Sequence[int], torch.Tensor]) -> "WiringSimState":
-        idx = (
-            indices.to(device=self.drive_cmd.device, dtype=torch.long)
-            if isinstance(indices, torch.Tensor)
-            else torch.tensor([int(i) for i in indices], dtype=torch.long, device=self.drive_cmd.device)
-        )
+        raw_list = [int(i) for i in (indices.tolist() if isinstance(indices, torch.Tensor) else indices)]
+        b = self.batch_size
+        norm_idx = [i + b if i < 0 else i for i in raw_list]
+        idx = torch.tensor(norm_idx, dtype=torch.long, device=self.drive_cmd.device)
         kw: dict[str, Any] = {}
         for f in fields(self):
             v = getattr(self, f.name)
             if isinstance(v, torch.Tensor):
                 kw[f.name] = v[idx].clone()
-            elif isinstance(v, InFlightQueue):
+            elif isinstance(v, (InFlightQueue, WritePointHistory)):
                 kw[f.name] = v.select_units(idx)
-            elif isinstance(v, dict):
-                kw[f.name] = {k: h.select_units(idx) for k, h in v.items()}
+            elif isinstance(v, PointTable):
+                kw[f.name] = v.select_units(norm_idx)
             else:
                 kw[f.name] = v
         return WiringSimState(**kw)
 
-    def get_write_point_history(self, mv_idx: int, write_tag: str, *, unit: int = 0) -> dict[str, Any]:
-        key = (int(mv_idx), str(write_tag))
-        if key not in self.write_point_histories:
-            raise KeyError(f"No write-point history recorded for {key!r}; available={sorted(self.write_point_histories)}")
-        return self.write_point_histories[key].unit_records(unit)
+    def get_write_point_history(
+        self,
+        mv_idx: int,
+        write_tag: Optional[str] = None,
+        *,
+        unit: int = 0,
+    ) -> dict[str, Any]:
+        """Resolve unit `unit`'s static point metadata and filter its dense `(T, B, nmv)` slice on demand."""
+        u = int(unit)
+        if u < 0:
+            u += self.batch_size
+        if u < 0 or u >= self.batch_size:
+            raise IndexError(f"unit={unit} out of range for batch_size={self.batch_size}")
+        j = int(mv_idx)
+        if j < 0 or j >= self.nmv:
+            raise IndexError(f"mv_idx={mv_idx} out of range for nmv={self.nmv}")
+
+        active_pid = int(self.active_point_id[u, j].item())
+        if write_tag is None:
+            entry = self.point_table.entry(u, active_pid)
+            pid_set: tuple[int, ...] = (entry.point_id,)
+        else:
+            matches = self.point_table.find_by_mv_and_tag(u, j, str(write_tag))
+            if not matches:
+                avail = [(e.mv_idx, e.write_tag) for e in self.point_table.units[u]]
+                raise KeyError(
+                    f"No write-point history entry for unit={u}, mv_idx={j}, write_tag={write_tag!r}; available={avail}"
+                )
+            if len(matches) == 1:
+                entry = matches[0]
+                pid_set = (entry.point_id,)
+            else:
+                entry = next((e for e in matches if e.point_id == active_pid), matches[-1])
+                pid_set = tuple(
+                    e.point_id
+                    for e in matches
+                    if e.physical_device_id == entry.physical_device_id
+                    and e.write_unit == entry.write_unit
+                    and float(e.write_scale) == float(entry.write_scale)
+                    and float(e.write_offset) == float(entry.write_offset)
+                )
+
+        t_len = int(self.history.length)
+        ticks_sl = self.history.ticks[:t_len]
+        vals_sl = self.history.values[:t_len, u, j]
+        pids_sl = self.history.point_ids[:t_len, u, j]
+        valid_sl = self.history.valid[:t_len, u, j]
+        adopted_sl = self.history.adopted[:t_len, u, j]
+        if len(pid_set) == 1:
+            mask = valid_sl & (pids_sl == pid_set[0])
+        else:
+            pm = torch.zeros_like(valid_sl)
+            for pid_v in pid_set:
+                pm = pm | (pids_sl == pid_v)
+            mask = valid_sl & pm
+
+        return {
+            "mv_idx": int(entry.mv_idx),
+            "point_id": int(entry.point_id),
+            "physical_device_id": entry.physical_device_id,
+            "write_tag": entry.write_tag,
+            "readback_source": entry.readback_source,
+            "write_unit": entry.write_unit,
+            "write_scale": float(entry.write_scale),
+            "write_offset": float(entry.write_offset),
+            "role": entry.role,
+            "schema_version": entry.schema_version,
+            "ticks": ticks_sl[mask].clone(),
+            "values": vals_sl[mask].clone(),
+            "adopted": adopted_sl[mask].clone(),
+        }
 
     def state_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -1228,10 +1887,10 @@ class WiringSimState:
             v = getattr(self, f.name)
             if isinstance(v, torch.Tensor):
                 out[f.name] = v.clone()
-            elif isinstance(v, InFlightQueue):
+            elif isinstance(v, (InFlightQueue, WritePointHistory)):
                 out[f.name] = v.state_dict()
-            elif isinstance(v, dict):
-                out[f.name] = [h.state_dict() for _, h in sorted(v.items())]
+            elif isinstance(v, PointTable):
+                out[f.name] = v.to_dict()
             else:
                 out[f.name] = v
         return out
@@ -1239,16 +1898,42 @@ class WiringSimState:
     @classmethod
     def load_state_dict(cls, sd: Mapping[str, Any]) -> "WiringSimState":
         kw: dict[str, Any] = {}
+        ref_2d = sd["drive_cmd"]
+        ref_1d = sd["clock_tick"]
+        b_sz, nmv = int(ref_2d.shape[0]), int(ref_2d.shape[1])
         for f in fields(cls):
+            if f.name not in sd:
+                if f.name == "adopted_request_id":
+                    kw[f.name] = torch.full(ref_2d.shape, -1, dtype=torch.long, device=ref_2d.device)
+                    continue
+                if f.name == "next_request_id":
+                    kw[f.name] = torch.ones(ref_1d.shape, dtype=torch.long, device=ref_1d.device)
+                    continue
+                if f.name == "active_point_id":
+                    kw[f.name] = torch.arange(nmv, dtype=torch.long, device=ref_2d.device)[None, :].expand(b_sz, nmv).clone()
+                    continue
+                if f.name in ("curr_readback_val", "prev_readback_val"):
+                    kw[f.name] = sd["actual_pos"].clone()
+                    continue
+                if f.name in ("curr_readback_known", "prev_readback_known"):
+                    kw[f.name] = torch.ones(ref_2d.shape, dtype=torch.bool, device=ref_2d.device)
+                    continue
+                if f.name == "history":
+                    kw[f.name] = WritePointHistory.empty(
+                        batch_size=b_sz, nmv=nmv, device=ref_2d.device, dtype=ref_2d.dtype
+                    )
+                    continue
+                if f.name == "point_table":
+                    kw[f.name] = PointTable(units=tuple(() for _ in range(b_sz)))
+                    continue
+                raise KeyError(f"Missing WiringSimState state_dict field {f.name!r}")
             val = sd[f.name]
             if f.name == "in_flight":
                 kw[f.name] = InFlightQueue.load_state_dict(val)
-            elif f.name == "write_point_histories":
-                hdict: dict[tuple[int, str], WritePointHistory] = {}
-                for entry in val:
-                    h = WritePointHistory.load_state_dict(entry)
-                    hdict[(h.mv_idx, h.write_tag)] = h
-                kw[f.name] = hdict
+            elif f.name == "history":
+                kw[f.name] = WritePointHistory.load_state_dict(val)
+            elif f.name == "point_table":
+                kw[f.name] = PointTable.from_dict(val)
             elif isinstance(val, torch.Tensor):
                 kw[f.name] = val.clone()
             else:
@@ -1267,58 +1952,16 @@ class WiringSimState:
         merged_q = InFlightQueue(
             **{f.name: torch.where(m3, getattr(qa, f.name), getattr(qb, f.name)) for f in fields(InFlightQueue)}
         )
-        all_keys = sorted(set(a.write_point_histories.keys()) | set(b.write_point_histories.keys()))
-        merged_h: dict[tuple[int, str], WritePointHistory] = {}
-        for key in all_keys:
-            ha = a.write_point_histories.get(key)
-            hb = b.write_point_histories.get(key)
-            ref = ha if ha is not None else hb
-            assert ref is not None
-            cap = max(ha.capacity if ha is not None else 16, hb.capacity if hb is not None else 16)
-            ha_p = (
-                ha.pad_capacity(cap)
-                if ha is not None
-                else WritePointHistory.empty(
-                    batch_size=a.batch_size,
-                    mv_idx=ref.mv_idx,
-                    physical_device_id=ref.physical_device_id,
-                    write_tag=ref.write_tag,
-                    write_unit=ref.write_unit,
-                    device=a.drive_cmd.device,
-                    dtype=a.drive_cmd.dtype,
-                    capacity=cap,
-                )
-            )
-            hb_p = (
-                hb.pad_capacity(cap)
-                if hb is not None
-                else WritePointHistory.empty(
-                    batch_size=b.batch_size,
-                    mv_idx=ref.mv_idx,
-                    physical_device_id=ref.physical_device_id,
-                    write_tag=ref.write_tag,
-                    write_unit=ref.write_unit,
-                    device=a.drive_cmd.device,
-                    dtype=a.drive_cmd.dtype,
-                    capacity=cap,
-                )
-            )
-            merged_h[key] = WritePointHistory(
-                mv_idx=ref.mv_idx,
-                physical_device_id=ref.physical_device_id,
-                write_tag=ref.write_tag,
-                write_unit=ref.write_unit,
-                ticks=torch.where(m2, ha_p.ticks, hb_p.ticks),
-                values=torch.where(m2, ha_p.values, hb_p.values),
-                adopted=torch.where(m2, ha_p.adopted, hb_p.adopted),
-                length=torch.where(m1, ha_p.length, hb_p.length),
-            )
+        merged_h = WritePointHistory.where(m1, a.history, b.history)
+        merged_pt = PointTable.where(m1, a.point_table, b.point_table)
         kw: dict[str, Any] = {}
         for f in fields(cls):
             if f.name == "in_flight":
                 kw[f.name] = merged_q
-            elif f.name == "write_point_histories":
+            elif f.name == "history":
                 kw[f.name] = merged_h
+            elif f.name == "point_table":
+                kw[f.name] = merged_pt
             else:
                 va, vb = getattr(a, f.name), getattr(b, f.name)
                 m = m1 if va.ndim == 1 else m2
@@ -1340,6 +1983,7 @@ def concat_wiring_states(
     dev = s0.drive_cmd.device
     dt = s0.drive_cmd.dtype
     ord_t = order.to(device=dev, dtype=torch.long) if order is not None else None
+    ord_list = ord_t.detach().cpu().tolist() if ord_t is not None else None
 
     def _cat(xs: list[torch.Tensor]) -> torch.Tensor:
         out = torch.cat(xs, dim=0)
@@ -1350,49 +1994,17 @@ def concat_wiring_states(
     merged_q = InFlightQueue(
         **{f.name: _cat([getattr(q, f.name) for q in padded_qs]) for f in fields(InFlightQueue)}
     )
-
-    all_keys = sorted({k for s in states for k in s.write_point_histories.keys()})
-    merged_h: dict[tuple[int, str], WritePointHistory] = {}
-    for key in all_keys:
-        ref = next(s.write_point_histories[key] for s in states if key in s.write_point_histories)
-        max_cap = max(
-            (s.write_point_histories[key].capacity for s in states if key in s.write_point_histories),
-            default=16,
-        )
-        parts: list[WritePointHistory] = []
-        for s in states:
-            if key in s.write_point_histories:
-                parts.append(s.write_point_histories[key].pad_capacity(max_cap).to(dev, dt))
-            else:
-                parts.append(
-                    WritePointHistory.empty(
-                        batch_size=s.batch_size,
-                        mv_idx=ref.mv_idx,
-                        physical_device_id=ref.physical_device_id,
-                        write_tag=ref.write_tag,
-                        write_unit=ref.write_unit,
-                        device=dev,
-                        dtype=dt,
-                        capacity=max_cap,
-                    )
-                )
-        merged_h[key] = WritePointHistory(
-            mv_idx=ref.mv_idx,
-            physical_device_id=ref.physical_device_id,
-            write_tag=ref.write_tag,
-            write_unit=ref.write_unit,
-            ticks=_cat([p.ticks for p in parts]),
-            values=_cat([p.values for p in parts]),
-            adopted=_cat([p.adopted for p in parts]),
-            length=_cat([p.length for p in parts]),
-        )
+    merged_h = WritePointHistory.concat([s.history for s in states], order=ord_t, device=dev, dtype=dt)
+    merged_pt = PointTable.concat([s.point_table for s in states], order=ord_list)
 
     kw: dict[str, Any] = {}
     for f in fields(WiringSimState):
         if f.name == "in_flight":
             kw[f.name] = merged_q
-        elif f.name == "write_point_histories":
+        elif f.name == "history":
             kw[f.name] = merged_h
+        elif f.name == "point_table":
+            kw[f.name] = merged_pt
         else:
             v0 = getattr(s0, f.name)
             kw[f.name] = _cat([_move_tensor(getattr(s, f.name), dev, dt if v0.is_floating_point() else None) for s in states])
@@ -1433,6 +2045,32 @@ def concat_sim_states(
 # ----------------------------------------------------------------------
 # Initialization, Auth/Manual Transitions & Bumpless Write-Point Switch
 # ----------------------------------------------------------------------
+def _compute_raw_wired_readback(
+    w: CompiledWiring,
+    *,
+    actual_pos: torch.Tensor,
+    effective_sp: torch.Tensor,
+    drive_cmd: torch.Tensor,
+    fallback_u: torch.Tensor,
+    mvm_b: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute canonical normalized `(readback_val, readback_known)` `(B, nmv)` from wiring state tensors."""
+    dev = fallback_u.device
+    dt = fallback_u.dtype
+    rb_src = w.readback_source_id.to(dev)
+    val = torch.where(
+        rb_src == READBACK_ACTUATOR_POS,
+        actual_pos.to(dev, dt),
+        torch.where(
+            rb_src == READBACK_SP_READBACK,
+            effective_sp.to(dev, dt),
+            torch.where(rb_src == READBACK_PID_OUTPUT, drive_cmd.to(dev, dt), fallback_u),
+        ),
+    )
+    known = (rb_src != READBACK_NONE) & mvm_b.to(dev, dtype=torch.bool)
+    return val, known
+
+
 @torch.no_grad()
 def init_wiring_state(batch: ProcessBatch, base_state: SimState) -> WiringSimState:
     """Initialize `WiringSimState` bumplessly from `(batch, base_state)` at reset (`k = 0`)."""
@@ -1446,10 +2084,11 @@ def init_wiring_state(batch: ProcessBatch, base_state: SimState) -> WiringSimSta
 
     u0 = base_state.u.clone()
     xv0 = base_state.xv.clone()
+    mvm_b = batch.c["mvm"].to(dev) > 0
 
     pv_idx_safe = w_d.inner_pv_idx.clamp(0, max(batch.ncv - 1, 0))
     pv0 = torch.gather(base_state.yt, 1, pv_idx_safe)
-    is_outer = (w_d.role_id == ROLE_OUTER_PI_SP) & (batch.c["mvm"].to(dev) > 0)
+    is_outer = (w_d.role_id == ROLE_OUTER_PI_SP) & mvm_b
 
     # Initial setpoint in normalized coordinates
     init_sp_norm = (w_d.initial_sp - w_d.write_offset) / w_d.write_scale.clamp_min(1e-12)
@@ -1467,29 +2106,28 @@ def init_wiring_state(batch: ProcessBatch, base_state: SimState) -> WiringSimSta
     # Initial adopted command in each channel's write-point engineering unit
     adopted_cmd = w_d.write_offset + torch.where(is_outer, eff_sp, u0) * w_d.write_scale
 
+    # Canonical tick-0 wired readback (`prev` initialized equal to tick-0 `curr`)
+    curr_rb_val, curr_rb_known = _compute_raw_wired_readback(
+        w_d,
+        actual_pos=xv0,
+        effective_sp=eff_sp,
+        drive_cmd=u0,
+        fallback_u=u0,
+        mvm_b=mvm_b,
+    )
+
     max_delay = int(w_d.delay_ticks.max().item()) if w_d.delay_ticks.numel() > 0 else 0
     q_depth = max(max_delay + 4, 4)
-
-    histories: dict[tuple[int, str], WritePointHistory] = {}
-    for u_i in range(n):
-        for j in range(nmv):
-            key = (j, w_d.write_tags[u_i][j])
-            if key not in histories:
-                histories[key] = WritePointHistory.empty(
-                    batch_size=n,
-                    mv_idx=j,
-                    physical_device_id=w_d.physical_device_ids[u_i][j],
-                    write_tag=w_d.write_tags[u_i][j],
-                    write_unit=w_d.write_units[u_i][j],
-                    device=dev,
-                    dtype=dt,
-                )
 
     return WiringSimState(
         integrator=integrator,
         effective_sp=eff_sp,
         drive_cmd=u0.clone(),
         actual_pos=xv0.clone(),
+        curr_readback_val=curr_rb_val,
+        curr_readback_known=curr_rb_known,
+        prev_readback_val=curr_rb_val.clone(),
+        prev_readback_known=curr_rb_known.clone(),
         auth_epoch=torch.zeros((n, nmv), dtype=torch.long, device=dev),
         remote_auth=w_d.initial_remote_auth.clone(),
         local_manual=w_d.initial_local_manual.clone(),
@@ -1497,14 +2135,18 @@ def init_wiring_state(batch: ProcessBatch, base_state: SimState) -> WiringSimSta
         clock_s=torch.zeros((n,), dtype=dt, device=dev),
         adopted_cmd=adopted_cmd,
         adopted_mask=torch.zeros((n, nmv), dtype=torch.bool, device=dev),
+        adopted_request_id=torch.full((n, nmv), -1, dtype=torch.long, device=dev),
         rejected_stale_epoch_count=torch.zeros((n, nmv), dtype=torch.long, device=dev),
         rejected_count=torch.zeros((n, nmv), dtype=torch.long, device=dev),
         writable_ticks=torch.zeros((n, nmv), dtype=torch.long, device=dev),
         effective_update_ticks=torch.zeros((n, nmv), dtype=torch.long, device=dev),
         active_write_tag_id=w_d.write_tag_id.clone(),
+        active_point_id=w_d.active_point_id.clone(),
         next_seq_id=torch.ones((n, nmv), dtype=torch.long, device=dev),
+        next_request_id=torch.ones((n,), dtype=torch.long, device=dev),
         in_flight=InFlightQueue.empty(n, q_depth, nmv, device=dev, dtype=dt),
-        write_point_histories=histories,
+        history=WritePointHistory.empty(batch_size=n, nmv=nmv, device=dev, dtype=dt),
+        point_table=w_d.point_table,
     )
 
 
@@ -1626,7 +2268,7 @@ def switch_channel_write_point(
     j = int(mv_idx)
     if j < 0 or j >= batch.nmv:
         raise IndexError(f"mv_idx={mv_idx} out of range for nmv={batch.nmv}")
-    if int(new_spec.mv_idx) != j:
+    if new_spec.mv_idx is not None and int(new_spec.mv_idx) != j:
         raise ValueError(f"new_spec.mv_idx={new_spec.mv_idx} does not match mv_idx={j}")
     if new_spec.inner_pv_idx is not None and (new_spec.inner_pv_idx < 0 or new_spec.inner_pv_idx >= batch.ncv):
         raise IndexError(f"new_spec.inner_pv_idx={new_spec.inner_pv_idx} out of range for ncv={batch.ncv}")
@@ -1635,22 +2277,46 @@ def switch_channel_write_point(
     ws_new: WiringSimState = state.wiring_state.clone()
     dev = w_new.device
     um = _resolve_unit_mask(batch.n, unit_idx, dev)
-    sel_units = um.nonzero(as_tuple=False).flatten().detach().cpu().tolist()
+    sel_units = [u_i for u_i, flag in enumerate(um.detach().cpu().tolist()) if flag]
 
     caps_all = (
         inspect_batch_port_capabilities(batch, builtin_regulators=builtin_regulators)
         if builtin_regulators is not None
         else w_new.port_capabilities
     )
+    rowm_cpu = batch.c["rowm"].detach().cpu()
 
     phys_list = [list(row) for row in w_new.physical_device_ids]
     tags_list = [list(row) for row in w_new.write_tags]
     units_list = [list(row) for row in w_new.write_units]
     gnames_list = [list(row) for row in w_new.linked_group_names]
     specs_list = [list(row) for row in w_new.channel_specs]
+    resolved_pv_by_u: dict[int, Optional[int]] = {}
 
     for u in sel_units:
         cap = caps_all[u][j]
+        spec_u = batch.public_spec(episode=u, units="physical")
+        if new_spec.mv_name is not None:
+            res_mv = _resolve_mv_name_to_internal_idx(
+                str(new_spec.mv_name), unit_idx=u, spec_u=spec_u, caps_u=caps_all[u]
+            )
+            if res_mv != j:
+                raise ValueError(
+                    f"new_spec.mv_name={new_spec.mv_name!r} resolves to mv_idx={res_mv} != mv_idx={j} (unit={u})"
+                )
+        if new_spec.inner_pv_name is not None:
+            res_pv: Optional[int] = _resolve_pv_name_to_internal_idx(
+                str(new_spec.inner_pv_name), unit_idx=u, spec_u=spec_u, rowm_u=rowm_cpu[u]
+            )
+            if new_spec.inner_pv_idx is not None and int(new_spec.inner_pv_idx) != res_pv:
+                raise ValueError(
+                    f"Conflicting new_spec.inner_pv_idx={new_spec.inner_pv_idx} and "
+                    f"inner_pv_name={new_spec.inner_pv_name!r} (resolves to {res_pv}) on unit={u}"
+                )
+        else:
+            res_pv = int(new_spec.inner_pv_idx) if new_spec.inner_pv_idx is not None else None
+        resolved_pv_by_u[u] = res_pv
+
         if new_spec.role == "outer_pi_sp" and cap.has_builtin_regulator:
             raise ValueError(
                 f"Cannot wrap a port that already has a built-in inner regulator: "
@@ -1662,11 +2328,22 @@ def switch_channel_write_point(
                     f"Multiple active final write sources target the same physical device/drive "
                     f"{new_spec.physical_device_id!r} (mv_idx={other_j} and mv_idx={j}, unit={u})"
                 )
+            if (
+                other_j != j
+                and new_spec.linked_group_id is not None
+                and gnames_list[u][other_j] == new_spec.linked_group_id
+                and int(w_new.delay_ticks[u, other_j].item()) != int(new_spec.delay_ticks)
+            ):
+                raise ValueError(
+                    f"Heterogeneous delay_ticks inside atomic linked_group_id={new_spec.linked_group_id!r} "
+                    f"is rejected (unit={u}, mv_idx={j} delay={new_spec.delay_ticks} vs "
+                    f"mv_idx={other_j} delay={int(w_new.delay_ticks[u, other_j].item())})"
+                )
         phys_list[u][j] = new_spec.physical_device_id
         tags_list[u][j] = new_spec.write_tag
         units_list[u][j] = new_spec.write_unit
         gnames_list[u][j] = new_spec.linked_group_id
-        specs_list[u][j] = new_spec
+        specs_list[u][j] = replace(new_spec, mv_idx=j, inner_pv_idx=res_pv)
 
     w_new.physical_device_ids = tuple(tuple(r) for r in phys_list)
     w_new.write_tags = tuple(tuple(r) for r in tags_list)
@@ -1683,7 +2360,12 @@ def switch_channel_write_point(
     w_new.delay_ticks[sel_t, j] = int(new_spec.delay_ticks)
     w_new.readback_source_id[sel_t, j] = READBACK_TO_ID[new_spec.readback_source]
     w_new.fallback_id[sel_t, j] = FALLBACK_TO_ID[new_spec.fallback_on_remote_loss]
-    w_new.inner_pv_idx[sel_t, j] = int(new_spec.inner_pv_idx) if new_spec.inner_pv_idx is not None else -1
+    pv_sel_t = torch.tensor(
+        [resolved_pv_by_u[u] if resolved_pv_by_u[u] is not None else -1 for u in sel_units],
+        dtype=torch.long,
+        device=dev,
+    )
+    w_new.inner_pv_idx[sel_t, j] = pv_sel_t
     w_new.kp[sel_t, j] = float(new_spec.kp)
     w_new.ti[sel_t, j] = float(new_spec.ti)
     w_new.anti_windup[sel_t, j] = bool(new_spec.anti_windup)
@@ -1704,29 +2386,32 @@ def switch_channel_write_point(
     if need_q > ws_new.in_flight.depth:
         ws_new.in_flight = ws_new.in_flight.pad_depth(need_q)
 
-    # Ensure separate per-write-point history buffer exists for the new write tag
-    hist_key = (j, new_spec.write_tag)
-    if hist_key not in ws_new.write_point_histories:
-        ws_new.write_point_histories[hist_key] = WritePointHistory.empty(
-            batch_size=batch.n,
-            mv_idx=j,
-            physical_device_id=new_spec.physical_device_id,
-            write_tag=new_spec.write_tag,
-            write_unit=new_spec.write_unit,
-            device=ws_new.drive_cmd.device,
-            dtype=ws_new.drive_cmd.dtype,
-        )
+    # Register/reuse static PointEntry per selected unit (zero extra history tensor allocation!)
+    pt_w = w_new.point_table
+    pt_ws = ws_new.point_table
+    new_pids_w: list[int] = []
+    new_pids_ws: list[int] = []
+    for u in sel_units:
+        resolved_u = specs_list[u][j]
+        pt_w, pid_w = pt_w.register_point(u, resolved_u, j)
+        pt_ws, pid_ws = pt_ws.register_point(u, resolved_u, j)
+        new_pids_w.append(pid_w)
+        new_pids_ws.append(pid_ws)
+    w_new.point_table = pt_w
+    ws_new.point_table = pt_ws
+    w_new.active_point_id[sel_t, j] = torch.tensor(new_pids_w, dtype=torch.long, device=dev)
 
     sel_ws = sel_t.to(ws_new.drive_cmd.device)
     # Invalidate in-flight commands issued under the old write point
     ws_new.auth_epoch[sel_ws, j] = ws_new.auth_epoch[sel_ws, j] + 1
     ws_new.active_write_tag_id[sel_ws, j] = new_tag_id
+    ws_new.active_point_id[sel_ws, j] = torch.tensor(new_pids_ws, dtype=torch.long, device=ws_new.drive_cmd.device)
 
     # Bumpless transfer from currently adopted physical drive command!
     u_adopted = ws_new.drive_cmd[sel_ws, j].clone()
     if new_spec.role == "outer_pi_sp":
-        assert new_spec.inner_pv_idx is not None
-        pv_cur = state.yt[sel_ws, int(new_spec.inner_pv_idx)].to(ws_new.drive_cmd.dtype)
+        pv_ws_idx = pv_sel_t.to(ws_new.drive_cmd.device)
+        pv_cur = state.yt[sel_ws, pv_ws_idx].to(ws_new.drive_cmd.dtype)
         if new_spec.initial_sp is None:
             sp_norm = pv_cur
         else:
@@ -1741,6 +2426,18 @@ def switch_channel_write_point(
         ws_new.effective_sp[sel_ws, j] = u_adopted
         ws_new.integrator[sel_ws, j] = u_adopted
         ws_new.adopted_cmd[sel_ws, j] = float(new_spec.write_offset) + u_adopted * float(new_spec.write_scale)
+
+    # Refresh current readback for the switched write point (keeping prev_readback intact!)
+    curr_rb_val, curr_rb_known = _compute_raw_wired_readback(
+        w_new,
+        actual_pos=ws_new.actual_pos,
+        effective_sp=ws_new.effective_sp,
+        drive_cmd=ws_new.drive_cmd,
+        fallback_u=state.u.to(ws_new.drive_cmd.device, ws_new.drive_cmd.dtype),
+        mvm_b=batch.c["mvm"].to(ws_new.drive_cmd.device) > 0,
+    )
+    ws_new.curr_readback_val[sel_ws, j] = curr_rb_val[sel_ws, j]
+    ws_new.curr_readback_known[sel_ws, j] = curr_rb_known[sel_ws, j]
 
     new_batch = batch.with_wiring(w_new)
     new_state = state.replace(wiring_state=ws_new)
@@ -1760,6 +2457,7 @@ def step_wired(
     command_mode: Literal["delta", "absolute"] = "delta",
     command_mask: Optional[torch.Tensor] = None,
     valid_until_tick: Optional[Union[int, torch.Tensor]] = None,
+    request_id: Optional[Union[int, torch.Tensor]] = None,
     guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive",
     calm: bool = False,
     unpermute: bool = True,
@@ -1784,6 +2482,7 @@ def step_wired(
     mvm = batch.c["mvm"].to(device=dev, dtype=phys_dtype)
     mvm_b = mvm > 0
     is_outer = (w.role_id == ROLE_OUTER_PI_SP) & mvm_b
+    w_gid_active = torch.where(mvm_b, w.linked_group_id, torch.full_like(w.linked_group_id, -1))
 
     # 1. Writable tick check & enqueue into delayed command buffer
     writable = mvm_b & ((int(k) % w.period_ticks.clamp_min(1)) == 0)
@@ -1791,6 +2490,7 @@ def step_wired(
 
     q = ws.in_flight.clone()
     next_seq = ws.next_seq_id.clone()
+    next_req = ws.next_request_id.clone()
 
     if command is not None:
         cmd_t = torch.as_tensor(command, device=dev, dtype=phys_dtype)
@@ -1839,30 +2539,61 @@ def step_wired(
                 if unpermute and batch.mv_perm is not None:
                     v_until = unpermute_action(v_until, batch.mv_perm)
 
+        unit_has_enq = has_cmd.any(dim=1)  # (B,)
+        if request_id is None:
+            req_id = next_req[:, None].expand(n, nmv).clone()
+            next_req = next_req + unit_has_enq.long()
+        else:
+            rid_t = torch.as_tensor(request_id, device=dev, dtype=torch.long)
+            if bool((rid_t < 0).any().item()):
+                raise ValueError("request_id must be >= 0 (negative values are reserved for empty queue slots)")
+            if rid_t.ndim == 0:
+                req_id = rid_t.expand(n, nmv).clone()
+            elif rid_t.ndim == 1:
+                if rid_t.shape[0] == n:
+                    req_id = rid_t[:, None].expand(n, nmv).clone()
+                elif rid_t.shape[0] == nmv:
+                    req_id = rid_t[None, :].expand(n, nmv).clone()
+                    if unpermute and batch.mv_perm is not None:
+                        req_id = unpermute_action(req_id, batch.mv_perm)
+                else:
+                    raise ValueError(
+                        f"1D request_id length {rid_t.shape[0]} must match batch.n={n} or batch.nmv={nmv}"
+                    )
+            elif rid_t.ndim == 2 and tuple(rid_t.shape) == (n, nmv):
+                req_id = rid_t.clone()
+                if unpermute and batch.mv_perm is not None:
+                    req_id = unpermute_action(req_id, batch.mv_perm)
+            else:
+                raise ValueError(
+                    f"request_id shape {tuple(rid_t.shape)} incompatible with (batch.n={n}, batch.nmv={nmv})"
+                )
+            max_enq_rid = torch.where(has_cmd, req_id, torch.full_like(req_id, -1)).amax(dim=1)
+            next_req = torch.where(unit_has_enq, torch.maximum(next_req, max_enq_rid + 1), next_req)
+
         deliver_k = int(k) + w.delay_ticks
 
-        # Pick first free slot per (unit, channel); fall back to oldest seq_id if full
+        # Pick first free slot per (unit, channel); fall back to oldest seq_id if full (100% vectorized, zero .nonzero())
         free_mask = ~q.valid  # (B, Q, nmv)
         any_free = free_mask.any(dim=1)  # (B, nmv)
         first_free = free_mask.to(torch.int8).argmax(dim=1)  # (B, nmv)
         oldest_slot = q.seq_id.argmin(dim=1)  # (B, nmv)
         slot_idx = torch.where(any_free, first_free, oldest_slot)  # (B, nmv)
 
-        enq_bm = has_cmd.nonzero(as_tuple=False)
-        if enq_bm.numel() > 0:
-            eb, em = enq_bm[:, 0], enq_bm[:, 1]
-            es = slot_idx[eb, em]
-            q.valid[eb, es, em] = True
-            q.value[eb, es, em] = cmd_val[eb, em]
-            q.deliver_tick[eb, es, em] = deliver_k[eb, em]
-            q.valid_until_tick[eb, es, em] = v_until[eb, em]
-            q.issued_auth_epoch[eb, es, em] = ws.auth_epoch[eb, em]
-            q.write_tag_id[eb, es, em] = ws.active_write_tag_id[eb, em]
-            q.linked_group_id[eb, es, em] = w.linked_group_id[eb, em]
-            q.seq_id[eb, es, em] = next_seq[eb, em]
-            next_seq[eb, em] = next_seq[eb, em] + 1
+        slot_axis = torch.arange(q.depth, device=dev, dtype=torch.long)[None, :, None]  # (1, Q, 1)
+        slot_match = (slot_axis == slot_idx[:, None, :]) & has_cmd[:, None, :]  # (B, Q, nmv)
+        q.valid = torch.where(slot_match, torch.ones_like(q.valid), q.valid)
+        q.value = torch.where(slot_match, cmd_val[:, None, :].expand_as(q.value), q.value)
+        q.deliver_tick = torch.where(slot_match, deliver_k[:, None, :].expand_as(q.deliver_tick), q.deliver_tick)
+        q.valid_until_tick = torch.where(slot_match, v_until[:, None, :].expand_as(q.valid_until_tick), q.valid_until_tick)
+        q.issued_auth_epoch = torch.where(slot_match, ws.auth_epoch[:, None, :].expand_as(q.issued_auth_epoch), q.issued_auth_epoch)
+        q.write_tag_id = torch.where(slot_match, ws.active_write_tag_id[:, None, :].expand_as(q.write_tag_id), q.write_tag_id)
+        q.linked_group_id = torch.where(slot_match, w_gid_active[:, None, :].expand_as(q.linked_group_id), q.linked_group_id)
+        q.seq_id = torch.where(slot_match, next_seq[:, None, :].expand_as(q.seq_id), q.seq_id)
+        q.request_id = torch.where(slot_match, req_id[:, None, :].expand_as(q.request_id), q.request_id)
+        next_seq = next_seq + has_cmd.long()
 
-    # 2. Deliver due commands (`deliver_tick <= k`) & validate auth / epoch / tag / ttl / finiteness
+    # 2. Deliver due commands (`deliver_tick <= k`) & validate auth / epoch / tag / ttl / finiteness / request_id
     slot_due = q.valid & (q.deliver_tick <= int(k))  # (B, Q, nmv)
     any_due = slot_due.any(dim=1)  # (B, nmv)
     masked_seq = torch.where(slot_due, q.seq_id, torch.full_like(q.seq_id, -1))
@@ -1874,8 +2605,9 @@ def step_wired(
     due_epoch = torch.gather(q.issued_auth_epoch, 1, ws_idx)[:, 0, :]
     due_tag = torch.gather(q.write_tag_id, 1, ws_idx)[:, 0, :]
     due_gid = torch.gather(q.linked_group_id, 1, ws_idx)[:, 0, :]
+    due_req_id = torch.gather(q.request_id, 1, ws_idx)[:, 0, :]
 
-    # Consume all due slots regardless of acceptance (canonicalize cleared slots to zero)
+    # Consume all due slots regardless of acceptance (canonicalize cleared slots to zero / sentinel)
     q.valid = q.valid & (~slot_due)
     keep = q.valid
     q.value = torch.where(keep, q.value, torch.zeros_like(q.value))
@@ -1885,24 +2617,32 @@ def step_wired(
     q.write_tag_id = torch.where(keep, q.write_tag_id, torch.zeros_like(q.write_tag_id))
     q.linked_group_id = torch.where(keep, q.linked_group_id, torch.full_like(q.linked_group_id, -1))
     q.seq_id = torch.where(keep, q.seq_id, torch.zeros_like(q.seq_id))
+    q.request_id = torch.where(keep, q.request_id, torch.full_like(q.request_id, -1))
 
     is_finite = torch.isfinite(due_val)
     epoch_ok = due_epoch == ws.auth_epoch
     tag_ok = due_tag == ws.active_write_tag_id
     ttl_ok = int(k) <= due_vuntil
     auth_ok = ws.remote_auth & (~ws.local_manual)
-    member_ok = any_due & is_finite & epoch_ok & tag_ok & ttl_ok & auth_ok
+    req_ok = due_req_id >= 0
+    gid_ok = due_gid == w_gid_active
+    member_ok = any_due & is_finite & epoch_ok & tag_ok & ttl_ok & auth_ok & req_ok & gid_ok
 
     stale_epoch_rej = any_due & (~epoch_ok)
     new_rejected_stale_epoch_count = ws.rejected_stale_epoch_count + stale_epoch_rej.long()
 
-    # 3. Independent vs atomic linked-group acceptance
-    eff_gid = torch.where(any_due, due_gid, w.linked_group_id)  # (B, nmv)
-    in_same_group = (eff_gid[:, :, None] >= 0) & (eff_gid[:, :, None] == eff_gid[:, None, :])  # (B, nmv, nmv)
-    group_has_due = (in_same_group & any_due[:, None, :]).any(dim=-1)  # (B, nmv)
-    group_all_ok = ((~in_same_group) | member_ok[:, None, :]).all(dim=-1)  # (B, nmv)
+    # 3. Independent vs atomic linked-group acceptance (requiring exact expected member set AND identical request_id!)
+    eff_gid = torch.where(mvm_b, torch.where(any_due, due_gid, w_gid_active), torch.full_like(w_gid_active, -1))  # (B, nmv)
+    expected_in_group = (eff_gid[:, :, None] >= 0) & (
+        (eff_gid[:, :, None] == eff_gid[:, None, :])
+        | (eff_gid[:, :, None] == w_gid_active[:, None, :])
+    )  # (B, nmv, nmv)
+    group_has_due = (expected_in_group & any_due[:, None, :]).any(dim=-1)  # (B, nmv)
+    group_all_ok = ((~expected_in_group) | member_ok[:, None, :]).all(dim=-1)  # (B, nmv)
+    same_req_id = (due_req_id[:, :, None] == due_req_id[:, None, :]) & (due_req_id[:, :, None] >= 0)
+    group_all_same_req = ((~expected_in_group) | same_req_id).all(dim=-1)  # (B, nmv)
     is_grouped = eff_gid >= 0
-    accepted = torch.where(is_grouped, group_has_due & group_all_ok, member_ok)
+    accepted = torch.where(is_grouped, group_has_due & group_all_ok & group_all_same_req, member_ok)
 
     rejected = any_due & (~accepted)
     new_rejected_count = ws.rejected_count + rejected.long()
@@ -1914,6 +2654,7 @@ def step_wired(
     val_norm = (val_clamped - w.write_offset) / w.write_scale.clamp_min(1e-12)
 
     new_adopted_cmd = torch.where(accepted, val_clamped, ws.adopted_cmd)
+    new_adopted_request_id = torch.where(accepted, due_req_id, ws.adopted_request_id)
     new_effective_update_ticks = ws.effective_update_ticks + accepted.long()
 
     new_effective_sp = torch.where(accepted & is_outer, val_norm, ws.effective_sp)
@@ -1968,27 +2709,39 @@ def step_wired(
         trip_check=trip_check,
     )
 
-    # 7. Update realized actuator state, per-write-point histories, and clocks
+    # 7. Update realized actuator state, shift cross-tick readback, append dense history (zero .nonzero()), and advance clocks
     new_drive_cmd = torch.where(inner_pi_active | in_local_manual, next_st_base.u.to(phys_dtype), drive_cmd_base)
     new_actual_pos = next_st_base.xv.to(phys_dtype).clone()
 
-    new_histories: dict[tuple[int, str], WritePointHistory] = {}
-    for hkey, hist in ws.write_point_histories.items():
-        h_mv, h_tag = hkey
-        h_tid = stable_tag_id(h_tag)
-        act_u = ws.active_write_tag_id[:, h_mv] == h_tid
-        new_histories[hkey] = hist.append_step(
-            active_mask=act_u,
-            tick=int(k),
-            values=new_adopted_cmd[:, h_mv],
-            adopted=accepted[:, h_mv],
-        )
+    # Shift previous tick's readback cleanly before computing post-step readback (`mv_achieved[k] == mv_prev_achieved[k+1]`)
+    prev_rb_val = ws.curr_readback_val.to(dev, phys_dtype).clone()
+    prev_rb_known = ws.curr_readback_known.to(dev, dtype=torch.bool).clone()
+    new_curr_rb_val, new_curr_rb_known = _compute_raw_wired_readback(
+        w,
+        actual_pos=new_actual_pos,
+        effective_sp=new_effective_sp,
+        drive_cmd=new_drive_cmd,
+        fallback_u=next_st_base.u.to(phys_dtype),
+        mvm_b=mvm_b,
+    )
+
+    new_history = ws.history.append_step(
+        tick=int(k),
+        values=new_adopted_cmd,
+        point_ids=ws.active_point_id,
+        valid=mvm_b,
+        adopted=accepted,
+    )
 
     new_ws = WiringSimState(
         integrator=new_integrator,
         effective_sp=new_effective_sp,
         drive_cmd=new_drive_cmd,
         actual_pos=new_actual_pos,
+        curr_readback_val=new_curr_rb_val,
+        curr_readback_known=new_curr_rb_known,
+        prev_readback_val=prev_rb_val,
+        prev_readback_known=prev_rb_known,
         auth_epoch=ws.auth_epoch.clone(),
         remote_auth=ws.remote_auth.clone(),
         local_manual=ws.local_manual.clone(),
@@ -1996,14 +2749,18 @@ def step_wired(
         clock_s=ws.clock_s + batch.c["dt"].to(ws.clock_s.device, ws.clock_s.dtype),
         adopted_cmd=new_adopted_cmd,
         adopted_mask=accepted,
+        adopted_request_id=new_adopted_request_id,
         rejected_stale_epoch_count=new_rejected_stale_epoch_count,
         rejected_count=new_rejected_count,
         writable_ticks=new_writable_ticks,
         effective_update_ticks=new_effective_update_ticks,
         active_write_tag_id=ws.active_write_tag_id.clone(),
+        active_point_id=ws.active_point_id.clone(),
         next_seq_id=next_seq,
+        next_request_id=next_req,
         in_flight=q,
-        write_point_histories=new_histories,
+        history=new_history,
+        point_table=ws.point_table,
     )
     return next_st_base.replace(wiring_state=new_ws), step_out
 
@@ -2011,6 +2768,86 @@ def step_wired(
 # ----------------------------------------------------------------------
 # Readback-Aware Pure Observation (zero effect on physical state)
 # ----------------------------------------------------------------------
+@torch.no_grad()
+def compute_wired_readback_same_dim(
+    batch: ProcessBatch,
+    *,
+    permuted: bool = False,
+) -> torch.Tensor:
+    """Return `(B, nmv)` bool mask indicating channels whose wired readback shares the same physical
+    dimension as the actuator/command target (`mv_pos`) for execution-deviation calculation.
+
+    Returns `False` for inactive channels, `readback_source == 'none'`, `role == 'unknown'`, and
+    `role == 'outer_pi_sp'` with `readback_source == 'sp_readback'`.
+    """
+    dev = batch.device
+    mvm_b = batch.c["mvm"].to(dev) > 0
+    w: Optional[CompiledWiring] = batch.wiring_spec
+    if w is None:
+        same_dim = mvm_b.clone()
+    else:
+        role = w.role_id.to(dev)
+        rb_src = w.readback_source_id.to(dev)
+        is_none = rb_src == READBACK_NONE
+        is_unknown = role == ROLE_UNKNOWN
+        is_outer_sp_rb = (role == ROLE_OUTER_PI_SP) & (rb_src == READBACK_SP_READBACK)
+        same_dim = mvm_b & (~is_none) & (~is_unknown) & (~is_outer_sp_rb)
+    if permuted and batch.mv_perm is not None:
+        mp = batch.mv_perm.to(device=dev, dtype=torch.long)
+        same_dim = same_dim.index_select(-1, mp) if mp.ndim == 1 else torch.gather(same_dim, -1, mp)
+    return same_dim
+
+
+@torch.no_grad()
+def compute_wired_readback_pair(
+    batch: ProcessBatch,
+    state: SimState,
+    *,
+    readback_mask: Optional[torch.Tensor] = None,
+    mask_readback: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return canonical `(curr_val, curr_valid, prev_val, prev_valid)` `(B, nmv)` purely from `(batch, state)`.
+
+    Readback masking (`readback_mask` / `mask_readback`) ONLY modifies returned observations and
+    NEVER alters `state`. Guarantees `curr_val[k] == prev_val[k+1]` bit-for-bit across ticks.
+    """
+    dev = state.u.device
+    dt = state.u.dtype
+    n, nmv = batch.n, batch.nmv
+    mvm_b = batch.c["mvm"].to(dev) > 0
+
+    w: Optional[CompiledWiring] = batch.wiring_spec
+    ws: Optional[WiringSimState] = state.wiring_state
+    if w is None or ws is None:
+        curr_val = state.xv.clone()
+        prev_val = (state.prev_xv if state.prev_xv is not None else state.xv).clone()
+        curr_valid = torch.zeros((n, nmv), dtype=torch.bool, device=dev)
+        prev_valid = torch.zeros((n, nmv), dtype=torch.bool, device=dev)
+    else:
+        curr_val = ws.curr_readback_val.to(dev, dt)
+        curr_valid = ws.curr_readback_known.to(dev, dtype=torch.bool) & mvm_b
+        prev_val = ws.prev_readback_val.to(dev, dt)
+        prev_valid = ws.prev_readback_known.to(dev, dtype=torch.bool) & mvm_b
+
+    if mask_readback:
+        curr_valid = torch.zeros_like(curr_valid)
+        prev_valid = torch.zeros_like(prev_valid)
+        curr_val = state.u.clone()
+        prev_val = state.prev_u.clone()
+    elif readback_mask is not None:
+        rm = torch.as_tensor(readback_mask, dtype=torch.bool, device=dev)
+        if rm.ndim == 0:
+            rm = rm.expand(n, nmv)
+        elif rm.ndim == 1:
+            rm = rm[None, :].expand(n, nmv) if rm.shape[0] == nmv else rm[:, None].expand(n, nmv)
+        curr_valid = curr_valid & (~rm)
+        prev_valid = prev_valid & (~rm)
+        curr_val = torch.where(rm, state.u, curr_val)
+        prev_val = torch.where(rm, state.prev_u, prev_val)
+
+    return curr_val, curr_valid, prev_val, prev_valid
+
+
 @torch.no_grad()
 def compute_wired_readback(
     batch: ProcessBatch,
@@ -2024,42 +2861,10 @@ def compute_wired_readback(
     Readback masking (`readback_mask` / `mask_readback`) ONLY modifies returned observations and
     NEVER alters `state`.
     """
-    dev = state.u.device
-    dt = state.u.dtype
-    n, nmv = batch.n, batch.nmv
-    mvm = batch.c["mvm"].to(dev, dt)
-
-    w: Optional[CompiledWiring] = batch.wiring_spec
-    ws: Optional[WiringSimState] = state.wiring_state
-    if w is None or ws is None:
-        val = state.xv.clone()
-        valid = torch.zeros((n, nmv), dtype=torch.bool, device=dev)
-    else:
-        rb_src = w.readback_source_id.to(dev)
-        val = torch.where(
-            rb_src == READBACK_ACTUATOR_POS,
-            ws.actual_pos.to(dev, dt),
-            torch.where(
-                rb_src == READBACK_SP_READBACK,
-                ws.effective_sp.to(dev, dt),
-                torch.where(rb_src == READBACK_PID_OUTPUT, ws.drive_cmd.to(dev, dt), state.u),
-            ),
-        )
-        valid = (rb_src != READBACK_NONE) & (mvm > 0)
-
-    if mask_readback:
-        valid = torch.zeros_like(valid)
-        val = state.u.clone()
-    elif readback_mask is not None:
-        rm = torch.as_tensor(readback_mask, dtype=torch.bool, device=dev)
-        if rm.ndim == 0:
-            rm = rm.expand(n, nmv)
-        elif rm.ndim == 1:
-            rm = rm[None, :].expand(n, nmv) if rm.shape[0] == nmv else rm[:, None].expand(n, nmv)
-        valid = valid & (~rm)
-        val = torch.where(rm, state.u, val)
-
-    return val, valid
+    curr_val, curr_valid, _, _ = compute_wired_readback_pair(
+        batch, state, readback_mask=readback_mask, mask_readback=mask_readback
+    )
+    return curr_val, curr_valid
 
 
 @torch.no_grad()
@@ -2137,11 +2942,15 @@ __all__ = [
     "BUILTIN_REGULATOR_KINDS",
     "ChannelWiringSpec",
     "CompiledWiring",
+    "DenseWiringHistory",
     "FALLBACK_FIELD_LOCAL_MANUAL",
     "FALLBACK_INNER_AUTO",
     "FALLBACK_NAMES",
     "FALLBACK_TO_ID",
     "InFlightQueue",
+    "POINT_TABLE_SCHEMA_VERSION",
+    "PointEntry",
+    "PointTable",
     "PortCapability",
     "READBACK_ACTUATOR_POS",
     "READBACK_NAMES",
@@ -2159,6 +2968,8 @@ __all__ = [
     "WritePointHistory",
     "compile_wiring_recipe",
     "compute_wired_readback",
+    "compute_wired_readback_pair",
+    "compute_wired_readback_same_dim",
     "concat_compiled_wirings",
     "concat_sim_states",
     "concat_wired_batches",

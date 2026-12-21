@@ -116,18 +116,16 @@ def _assert_wiring_states_bit_exact(a: WiringSimState, b: WiringSimState) -> Non
         elif f.name == "in_flight":
             for qf in dataclasses.fields(va):
                 assert torch.equal(getattr(va, qf.name), getattr(vb, qf.name)), f"in_flight.{qf.name} not bit-exact"
-        elif f.name == "write_point_histories":
-            assert set(va.keys()) == set(vb.keys()), f"history keys mismatch: {set(va.keys())} != {set(vb.keys())}"
-            for key in va:
-                ha, hb = va[key], vb[key]
-                assert ha.write_unit == hb.write_unit
-                assert ha.physical_device_id == hb.physical_device_id
-                assert torch.equal(ha.length, hb.length)
-                for u in range(ha.batch_size):
-                    ln = int(ha.length[u].item())
-                    assert torch.equal(ha.ticks[u, :ln], hb.ticks[u, :ln])
-                    assert torch.equal(ha.values[u, :ln], hb.values[u, :ln])
-                    assert torch.equal(ha.adopted[u, :ln], hb.adopted[u, :ln])
+        elif f.name == "history":
+            assert va.length == vb.length, f"history.length mismatch: {va.length} != {vb.length}"
+            ln = int(va.length)
+            assert torch.equal(va.ticks[:ln], vb.ticks[:ln]), "history.ticks not bit-exact"
+            assert torch.equal(va.values[:ln], vb.values[:ln]), "history.values not bit-exact"
+            assert torch.equal(va.point_ids[:ln], vb.point_ids[:ln]), "history.point_ids not bit-exact"
+            assert torch.equal(va.valid[:ln], vb.valid[:ln]), "history.valid not bit-exact"
+            assert torch.equal(va.adopted[:ln], vb.adopted[:ln]), "history.adopted not bit-exact"
+        elif f.name == "point_table":
+            assert va == vb, f"point_table mismatch: {va} != {vb}"
 
 
 # ----------------------------------------------------------------------
@@ -404,15 +402,16 @@ def test_unified_compile_and_step_single_dual4_header13_and_suite_recipe() -> No
     st_expected = concat_sim_states(final_states)
     _assert_sim_states_bit_exact(st_cat, st_expected)
 
-    # C. 13-port 6-zone ring header with mixed direct + outer_pi_sp + unknown roles
+    # C. 13-port 6-zone ring header with mixed direct + outer_pi_sp + unknown roles (physical-name bound across episodes!)
     b_hdr = build_compositional_batch(2, "header", n_zones=6, topology="ring", seed=17, permute_slots=False)
+    spec_hdr0 = b_hdr.public_spec(episode=0, units="physical")
     caps_hdr = inspect_plant_port_capabilities(b_hdr, episode=0)
     hdr_specs: list[ChannelWiringSpec] = []
     for c in caps_hdr:
         if c.port_name == "u_hdr":
             hdr_specs.append(
                 ChannelWiringSpec(
-                    mv_idx=c.port_idx,
+                    mv_name=c.port_name,
                     physical_device_id=f"HDR_{c.port_name}",
                     write_tag=f"{c.port_name}.CMD",
                     write_unit="%",
@@ -420,14 +419,15 @@ def test_unified_compile_and_step_single_dual4_header13_and_suite_recipe() -> No
                 )
             )
         elif c.port_name.startswith("u_in_"):
+            pv_name = spec_hdr0.row_names[c.eligible_inner_pvs[0]]
             hdr_specs.append(
                 ChannelWiringSpec(
-                    mv_idx=c.port_idx,
+                    mv_name=c.port_name,
                     physical_device_id=f"HDR_{c.port_name}",
                     write_tag=f"{c.port_name}.SP",
                     write_unit="m3/h",
                     role="outer_pi_sp",
-                    inner_pv_idx=c.eligible_inner_pvs[0],
+                    inner_pv_name=pv_name,
                     kp=0.6,
                     ti=25.0,
                 )
@@ -435,7 +435,7 @@ def test_unified_compile_and_step_single_dual4_header13_and_suite_recipe() -> No
         elif c.port_name in ("u_out_1", "u_out_2", "u_out_3"):
             hdr_specs.append(
                 ChannelWiringSpec(
-                    mv_idx=c.port_idx,
+                    mv_name=c.port_name,
                     physical_device_id=f"HDR_{c.port_name}",
                     write_tag=f"{c.port_name}.CMD",
                     write_unit="%",
@@ -445,7 +445,7 @@ def test_unified_compile_and_step_single_dual4_header13_and_suite_recipe() -> No
         else:
             hdr_specs.append(
                 ChannelWiringSpec(
-                    mv_idx=c.port_idx,
+                    mv_name=c.port_name,
                     physical_device_id=f"HDR_{c.port_name}",
                     write_tag=f"{c.port_name}.RAW",
                     write_unit="",
@@ -455,8 +455,13 @@ def test_unified_compile_and_step_single_dual4_header13_and_suite_recipe() -> No
     b_hdr_w = compile_wiring_recipe(b_hdr, hdr_specs)
     assert b_hdr_w.nmv == 13
     assert b_hdr_w.wiring_spec is not None
-    assert sum(r == "outer_pi_sp" for r in b_hdr_w.wiring_spec.roles(0)) == 6
-    assert sum(r == "unknown" for r in b_hdr_w.wiring_spec.roles(0)) == 3
+    for ep in range(2):
+        assert sum(r == "outer_pi_sp" for r in b_hdr_w.wiring_spec.roles(ep)) == 6
+        assert sum(r == "unknown" for r in b_hdr_w.wiring_spec.roles(ep)) == 3
+        # Verify 13/13 exact physical-name alignment on BOTH episodes!
+        sp_ep = b_hdr_w.public_spec(episode=ep, units="physical")
+        for j, nm in enumerate(sp_ep.mv_names):
+            assert b_hdr_w.wiring_spec.physical_device_ids[ep][j] == f"HDR_{nm}"
     st_h = reset(b_hdr_w, calm=True)
     for k in range(6):
         st_h, out_h = step(b_hdr_w, st_h, torch.full((2, 13), 0.1 if k < 3 else 0.0), k, calm=True)
@@ -1026,3 +1031,753 @@ def test_wired_resume_and_step_pure_transparency() -> None:
     assert int(st_res.wiring_state.clock_tick[0].item()) == 0
     assert int(st_res.wiring_state.clock_tick[1].item()) == 1
     assert torch.equal(st_res.wiring_state.drive_cmd[1:], st_a.wiring_state.drive_cmd[1:])
+
+
+# ----------------------------------------------------------------------
+# 10. Atomic linked_group_id: Compile-Time Delay Guard & Runtime request_id Isolation
+# ----------------------------------------------------------------------
+def test_atomic_linked_group_async_delay_guard_and_request_id_isolation() -> None:
+    from hflash.plants.prior import build as build_prior
+
+    # A. Exact #558 (20:24:31Z) reproducer: heterogeneous delay_ticks in atomic linked_group_id MUST fail at compile time!
+    a = build_prior(8, seed=7201, dims=(2, 2), quiet=True, permute_slots=False).select_units([1])
+    with pytest.raises(ValueError, match="Heterogeneous delay_ticks inside atomic linked_group_id"):
+        compile_wiring_recipe(
+            a,
+            [
+                ChannelWiringSpec(
+                    j,
+                    f"p{j}",
+                    f"u{j}",
+                    "%",
+                    "direct_actuator",
+                    delay_ticks=1 - j,
+                    linked_group_id="both",
+                    write_scale=100.0,
+                )
+                for j in (0, 1)
+            ],
+        )
+
+    # Also rejected dynamically via switch_channel_write_point!
+    b_unif = compile_wiring_recipe(
+        a,
+        [
+            ChannelWiringSpec(
+                j,
+                f"p{j}",
+                f"u{j}",
+                "%",
+                "direct_actuator",
+                delay_ticks=1,
+                linked_group_id="both",
+                write_scale=100.0,
+            )
+            for j in (0, 1)
+        ],
+    )
+    st0 = reset(b_unif, calm=True)
+    with pytest.raises(ValueError, match="Heterogeneous delay_ticks inside atomic linked_group_id"):
+        switch_channel_write_point(
+            b_unif,
+            st0,
+            1,
+            ChannelWiringSpec(
+                1,
+                "p1",
+                "u1_fast",
+                "%",
+                "direct_actuator",
+                delay_ticks=0,
+                linked_group_id="both",
+                write_scale=100.0,
+            ),
+        )
+
+    # B. Runtime request_id isolation on uniform-delay atomic linked group
+    st = reset(b_unif, calm=True)
+    init_cmd = st.wiring_state.adopted_cmd.clone()
+    assert st.wiring_state.adopted_request_id[0].tolist() == [-1, -1]
+    assert st.wiring_state.next_request_id.tolist() == [1]
+
+    # Same explicit request_id=101 on both members -> commits atomically at k=1!
+    st, _ = step_wired(b_unif, st, torch.tensor([[40.0, 41.0]]), 0, command_mode="absolute", request_id=101, calm=True)
+    assert st.wiring_state.adopted_mask[0].tolist() == [False, False]
+    assert int(st.wiring_state.next_request_id[0].item()) == 102
+    st, _ = step_wired(b_unif, st, None, 1, command_mode="absolute", calm=True)
+    assert st.wiring_state.adopted_mask[0].tolist() == [True, True]
+    assert st.wiring_state.adopted_cmd[0].tolist() == pytest.approx([40.0, 41.0])
+    assert st.wiring_state.adopted_request_id[0].tolist() == [101, 101]
+
+    # Mismatched per-channel request_id=[[201, 202]] on linked group -> REJECTED atomically at k=3!
+    st, _ = step_wired(
+        b_unif,
+        st,
+        torch.tensor([[60.0, 61.0]]),
+        2,
+        command_mode="absolute",
+        request_id=torch.tensor([[201, 202]]),
+        calm=True,
+    )
+    st, _ = step_wired(b_unif, st, None, 3, command_mode="absolute", calm=True)
+    assert st.wiring_state.adopted_mask[0].tolist() == [False, False]
+    assert st.wiring_state.adopted_cmd[0].tolist() == pytest.approx([40.0, 41.0])
+    assert st.wiring_state.adopted_request_id[0].tolist() == [101, 101]
+    assert st.wiring_state.rejected_count[0].tolist() == [1, 1]
+
+    # C. Defense-in-depth: even if CompiledWiring.delay_ticks is manually mutated to async [1, 0] bypassing
+    # compile_wiring_recipe, runtime request_id prevents stitching (40, 41) & (60, 61) into phantom (40, 61)!
+    w_async = b_unif.wiring_spec.clone()
+    w_async.delay_ticks[0, 0] = 1
+    w_async.delay_ticks[0, 1] = 0
+    b_async_manual = a.with_wiring(w_async)
+    st_m = reset(b_async_manual, calm=True)
+    st_m, _ = step_wired(b_async_manual, st_m, torch.tensor([[40.0, 41.0]]), 0, command_mode="absolute", calm=True)
+    assert st_m.wiring_state.adopted_mask[0].tolist() == [False, False]
+    st_m, _ = step_wired(b_async_manual, st_m, torch.tensor([[60.0, 61.0]]), 1, command_mode="absolute", calm=True)
+    # At k=1, ch0 has (40, req_id=1) and ch1 has (61, req_id=2) -> MUST REJECT (never adopt phantom (40, 61))!
+    assert st_m.wiring_state.adopted_mask[0].tolist() == [False, False]
+    assert torch.equal(st_m.wiring_state.adopted_cmd, init_cmd)
+    assert st_m.wiring_state.adopted_request_id[0].tolist() == [-1, -1]
+
+    # D. Verify adopted_request_id, next_request_id, and in_flight.request_id round-trip via clone/state_dict/select/concat
+    b2 = _build_audit_linear_batch(n=2, ncv=2, nmv=2, nd=0, nq=0, nseg=1, seed=7201)
+    b2_w = compile_wiring_recipe(
+        b2,
+        [
+            ChannelWiringSpec(j, f"p{j}", f"u{j}", "%", "direct_actuator", delay_ticks=2, linked_group_id="both", write_scale=100.0)
+            for j in (0, 1)
+        ],
+    )
+    s2 = reset(b2_w, calm=True)
+    s2, _ = step_wired(b2_w, s2, torch.tensor([[45.0, 46.0], [55.0, 56.0]]), 0, command_mode="absolute", request_id=torch.tensor([10, 20]), calm=True)
+    s2_sd = SimState.load_state_dict(s2.state_dict())
+    _assert_sim_states_bit_exact(s2, s2_sd)
+    s2_cat = concat_sim_states([s2.select_units([1]), s2.select_units([0])], order=torch.tensor([1, 0]))
+    _assert_sim_states_bit_exact(s2, s2_cat)
+    s2_step, _ = step_wired(b2_w, s2_sd, None, 1, command_mode="absolute", calm=True)
+    s2_step, _ = step_wired(b2_w, s2_step, None, 2, command_mode="absolute", calm=True)
+    assert s2_step.wiring_state.adopted_request_id.tolist() == [[10, 10], [20, 20]]
+
+
+# ----------------------------------------------------------------------
+# 11. Per-Unit Physical-Port-Name Binding & Heterogeneous Layout Guard
+# ----------------------------------------------------------------------
+def test_per_unit_physical_port_name_binding_on_13port_header() -> None:
+    from hflash.wiring_acceptance import (
+        HEADER6_DEFAULT_KP,
+        HEADER6_DEFAULT_TI,
+        HEADER6_MV_NAMES,
+        HEADER6_PV_NAMES,
+    )
+
+    header_plant = build_compositional_plant("header", 6, "ring")
+    b_hdr = build_mech(
+        2,
+        plants=[header_plant],
+        seed=7301,
+        dims="compact",
+        nseg=1,
+        canonical_order=False,
+        permute_slots=False,
+        quiet=True,
+        add_delay=False,
+        pace_range=(1.0, 1.0),
+        fast_train=False,
+    )
+    spec0 = b_hdr.public_spec(episode=0, units="physical")
+    spec1 = b_hdr.public_spec(episode=1, units="physical")
+    assert spec0.mv_names != spec1.mv_names, "Test requires heterogeneous per-episode slot layout"
+    assert spec0.row_names != spec1.row_names
+    caps0 = inspect_plant_port_capabilities(b_hdr, episode=0)
+
+    # A. Strict Safety Guard: 1D index-only spec built from episode 0 MUST raise ValueError (never silently misbind!)
+    index_only_specs = [
+        ChannelWiringSpec(
+            mv_idx=spec0.mv_names.index(mv_nm),
+            physical_device_id=f"DEV_{mv_nm}",
+            write_tag=f"{mv_nm}_{'sp' if idx >= 7 else 'cmd'}",
+            write_unit=caps0[spec0.mv_names.index(mv_nm)].unit,
+            role="outer_pi_sp" if idx >= 7 else "direct_actuator",
+            inner_pv_idx=spec0.row_names.index(HEADER6_PV_NAMES[idx]) if idx >= 7 else None,
+            kp=float(HEADER6_DEFAULT_KP[idx]) if idx >= 7 else 0.0,
+            ti=float(HEADER6_DEFAULT_TI[idx]) if idx >= 7 else 1e9,
+        )
+        for idx, mv_nm in enumerate(HEADER6_MV_NAMES)
+    ]
+    with pytest.raises(ValueError, match="different physical MV slot layout from episode 0"):
+        compile_wiring_recipe(b_hdr, index_only_specs)
+
+    # Strict Safety Guard also fires when mv_name IS given, but inner_pv_idx is index-only without inner_pv_name!
+    mixed_missing_pv_name = [
+        ChannelWiringSpec(
+            mv_name=mv_nm,
+            physical_device_id=f"DEV_{mv_nm}",
+            write_tag=f"{mv_nm}_{'sp' if idx >= 7 else 'cmd'}",
+            write_unit=caps0[spec0.mv_names.index(mv_nm)].unit,
+            role="outer_pi_sp" if idx >= 7 else "direct_actuator",
+            inner_pv_idx=spec0.row_names.index(HEADER6_PV_NAMES[idx]) if idx >= 7 else None,
+            kp=float(HEADER6_DEFAULT_KP[idx]) if idx >= 7 else 0.0,
+            ti=float(HEADER6_DEFAULT_TI[idx]) if idx >= 7 else 1e9,
+        )
+        for idx, mv_nm in enumerate(HEADER6_MV_NAMES)
+    ]
+    with pytest.raises(ValueError, match="different physical CV/PV row layout from episode 0"):
+        compile_wiring_recipe(b_hdr, mixed_missing_pv_name)
+
+    # B. 1D physical-name binding (`mv_name` + `inner_pv_name`) binds 13/13 EXACT ports & PVs on BOTH episodes!
+    named_specs = [
+        ChannelWiringSpec(
+            mv_name=mv_nm,
+            physical_device_id=f"DEV_{mv_nm}",
+            write_tag=f"{mv_nm}_{'sp' if idx >= 7 else 'cmd'}",
+            write_unit=caps0[spec0.mv_names.index(mv_nm)].unit,
+            role="outer_pi_sp" if idx >= 7 else "direct_actuator",
+            inner_pv_name=HEADER6_PV_NAMES[idx] if idx >= 7 else None,
+            kp=float(HEADER6_DEFAULT_KP[idx]) if idx >= 7 else 0.0,
+            ti=float(HEADER6_DEFAULT_TI[idx]) if idx >= 7 else 1e9,
+        )
+        for idx, mv_nm in enumerate(HEADER6_MV_NAMES)
+    ]
+    b_named = compile_wiring_recipe(b_hdr, named_specs)
+    expected_pv_by_mv = dict(zip(HEADER6_MV_NAMES, HEADER6_PV_NAMES))
+    expected_pi_mvs = set(HEADER6_MV_NAMES[7:])
+
+    for ep in range(2):
+        sp_ep = b_named.public_spec(episode=ep, units="physical")
+        caps_ep = inspect_plant_port_capabilities(b_named, episode=ep)
+        matched_devs = 0
+        for j, mv_nm in enumerate(sp_ep.mv_names):
+            assert caps_ep[j].port_name == mv_nm
+            assert b_named.wiring_spec.physical_device_ids[ep][j] == f"DEV_{mv_nm}"
+            matched_devs += 1
+            if mv_nm in expected_pi_mvs:
+                assert b_named.wiring_spec.roles(ep)[j] == "outer_pi_sp"
+                pv_j = int(b_named.wiring_spec.inner_pv_idx[ep, j].item())
+                assert sp_ep.row_names[pv_j] == expected_pv_by_mv[mv_nm]
+                assert sp_ep.row_names[pv_j] != "P_hdr"
+            else:
+                assert b_named.wiring_spec.roles(ep)[j] == "direct_actuator"
+                assert int(b_named.wiring_spec.inner_pv_idx[ep, j].item()) == -1
+        assert matched_devs == 13
+
+    # C. 2D per-unit specs `ch[i]` ALSO match 13/13 on BOTH episodes AND step bit-identically to 1D physical-name binding!
+    per_unit_specs = []
+    for ep in range(2):
+        sp_ep = b_hdr.public_spec(episode=ep, units="physical")
+        caps_ep = inspect_plant_port_capabilities(b_hdr, episode=ep)
+        ch_ep = []
+        for idx, mv_nm in enumerate(HEADER6_MV_NAMES):
+            mv_i = sp_ep.mv_names.index(mv_nm)
+            pv_i = sp_ep.row_names.index(HEADER6_PV_NAMES[idx])
+            is_pi = idx >= 7
+            ch_ep.append(
+                ChannelWiringSpec(
+                    mv_idx=mv_i,
+                    mv_name=mv_nm,
+                    physical_device_id=f"DEV_{mv_nm}",
+                    write_tag=f"{mv_nm}_{'sp' if is_pi else 'cmd'}",
+                    write_unit=caps_ep[mv_i].unit,
+                    role="outer_pi_sp" if is_pi else "direct_actuator",
+                    inner_pv_idx=pv_i if is_pi else None,
+                    inner_pv_name=HEADER6_PV_NAMES[idx] if is_pi else None,
+                    kp=float(HEADER6_DEFAULT_KP[idx]) if is_pi else 0.0,
+                    ti=float(HEADER6_DEFAULT_TI[idx]) if is_pi else 1e9,
+                )
+            )
+        per_unit_specs.append(ch_ep)
+    b_per_unit = compile_wiring_recipe(b_hdr, per_unit_specs)
+    assert torch.equal(b_named.wiring_spec.role_id, b_per_unit.wiring_spec.role_id)
+    assert torch.equal(b_named.wiring_spec.inner_pv_idx, b_per_unit.wiring_spec.inner_pv_idx)
+    assert b_named.wiring_spec.physical_device_ids == b_per_unit.wiring_spec.physical_device_ids
+    assert b_named.wiring_spec.write_tags == b_per_unit.wiring_spec.write_tags
+
+    st_n, st_p = reset(b_named, calm=True), reset(b_per_unit, calm=True)
+    for k in range(5):
+        act = torch.full((2, 13), 0.15 if k < 3 else -0.05, dtype=b_hdr.dtype)
+        st_n, out_n = step(b_named, st_n, act, k, calm=True)
+        st_p, out_p = step(b_per_unit, st_p, act, k, calm=True)
+        assert torch.equal(out_n.loss, out_p.loss)
+    _assert_sim_states_bit_exact(st_n, st_p)
+
+    # D. Physical-name binding also resolves internal slots accurately when permute_slots=True!
+    b_hdr_perm = build_compositional_batch(2, "header", n_zones=6, topology="ring", seed=29, permute_slots=True)
+    assert b_hdr_perm.mv_perm is not None and b_hdr_perm.row_perm is not None
+    b_perm_w = compile_wiring_recipe(b_hdr_perm, named_specs)
+    for ep in range(2):
+        caps_ep = inspect_plant_port_capabilities(b_perm_w, episode=ep)
+        u_rnames = b_perm_w.meta["unit_row_names"][ep]
+        for j in range(13):
+            nm = caps_ep[j].port_name
+            assert b_perm_w.wiring_spec.physical_device_ids[ep][j] == f"DEV_{nm}"
+            if nm in expected_pi_mvs:
+                pv_int = int(b_perm_w.wiring_spec.inner_pv_idx[ep, j].item())
+                assert u_rnames[pv_int] == expected_pv_by_mv[nm]
+
+
+# ----------------------------------------------------------------------
+# 12. Lossless freeze_pack / thaw_pack Serialization of CompiledWiring
+# ----------------------------------------------------------------------
+def test_freeze_thaw_pack_preserves_compiled_wiring_linear_and_header13(tmp_path: Path) -> None:
+    import json
+    import numpy as np
+    from types import SimpleNamespace
+    from hflash.bench.pack import freeze_pack, thaw_pack
+    from hflash.plants.prior import build as build_prior
+    from hflash.wiring_acceptance import (
+        HEADER6_DEFAULT_KP,
+        HEADER6_DEFAULT_TI,
+        HEADER6_MV_NAMES,
+        HEADER6_PV_NAMES,
+    )
+
+    def _assert_compiled_wiring_bit_exact(wa: CompiledWiring, wb: CompiledWiring) -> None:
+        for f in dataclasses.fields(CompiledWiring):
+            va, vb = getattr(wa, f.name), getattr(wb, f.name)
+            if isinstance(va, torch.Tensor):
+                assert torch.equal(va, vb), f"CompiledWiring.{f.name} mismatch after freeze/thaw"
+            else:
+                assert va == vb, f"CompiledWiring.{f.name} metadata mismatch after freeze/thaw"
+
+    # A. Exact #558 linear reproducer: initial_remote_auth=False vs True MUST yield distinct SHA-256 & restore wiring_spec!
+    base_lin = build_prior(4, seed=7201, dims=(2, 2), quiet=True, permute_slots=False)
+
+    def _wire_lin(auth: bool) -> ProcessBatch:
+        return compile_wiring_recipe(
+            base_lin,
+            [
+                ChannelWiringSpec(
+                    mv_idx=0,
+                    physical_device_id="LIN_VALVE_0",
+                    write_tag="V0.PCT",
+                    write_unit="%",
+                    role="direct_actuator",
+                    delay_ticks=1,
+                    initial_remote_auth=auth,
+                    write_scale=100.0,
+                ),
+                ChannelWiringSpec(
+                    mv_idx=1,
+                    physical_device_id="LIN_VALVE_1",
+                    write_tag="FIC1.SP",
+                    write_unit="t/h",
+                    role="outer_pi_sp",
+                    inner_pv_idx=1,
+                    kp=0.9,
+                    ti=18.0,
+                    initial_remote_auth=auth,
+                    initial_sp=0.62,
+                ),
+            ],
+        )
+
+    b_auth_false = _wire_lin(False)
+    b_auth_true = _wire_lin(True)
+
+    p_false = tmp_path / "lin_auth_false.npz"
+    p_true = tmp_path / "lin_auth_true.npz"
+    e_false = freeze_pack(b_auth_false, p_false, suite_name="wired-auth-false")
+    e_true = freeze_pack(b_auth_true, p_true, suite_name="wired-auth-true")
+    assert e_false["sha256"] != e_true["sha256"], "Different initial_remote_auth MUST produce distinct pack SHA-256!"
+
+    # Verify wiring keys are present inside the .npz payload
+    with np.load(p_false, allow_pickle=False) as zf:
+        assert "w0/wiring_meta_json" in zf.files
+        assert "w0/wiring__initial_remote_auth" in zf.files
+
+    for orig, path_p, entry_p, exp_auth in (
+        (b_auth_false, p_false, e_false, False),
+        (b_auth_true, p_true, e_true, True),
+    ):
+        thawed_list, _ = thaw_pack(path_p, expected_sha256=entry_p["sha256"])
+        bt = thawed_list[0]
+        assert bt.wiring_spec is not None, "thaw_pack MUST restore CompiledWiring onto batch.wiring_spec"
+        _assert_compiled_wiring_bit_exact(orig.wiring_spec, bt.wiring_spec)
+        assert bool(bt.wiring_spec.initial_remote_auth.all().item()) is exp_auth
+
+        # Multi-step rollout parity between original wired batch and thawed wired batch!
+        st_orig = reset(orig, calm=True)
+        st_thaw = reset(bt, calm=True)
+        for k in range(6):
+            cmd = torch.tensor([[62.0, 0.70]] * orig.n, dtype=orig.dtype)
+            st_orig, out_o = step_wired(orig, st_orig, cmd, k, command_mode="absolute", calm=True)
+            st_thaw, out_t = step_wired(bt, st_thaw, cmd, k, command_mode="absolute", calm=True)
+            assert torch.equal(out_o.loss, out_t.loss)
+            assert torch.equal(out_o.cost, out_t.cost)
+            if not exp_auth:
+                assert not bool(st_thaw.wiring_state.adopted_mask.any()), "auth=False thawed batch must reject writes"
+        _assert_sim_states_bit_exact(st_orig, st_thaw)
+        if exp_auth:
+            assert bool(st_thaw.wiring_state.adopted_mask[:, 0].any())
+
+    # B. 13-port mechanistic 6-zone ring header wired pack round-trip (default use_mech_builder=True!)
+    header_plant = build_compositional_plant("header", 6, "ring")
+    b_hdr_raw = build_mech(
+        2,
+        plants=[header_plant],
+        seed=7301,
+        dims="compact",
+        nseg=1,
+        canonical_order=False,
+        permute_slots=False,
+        quiet=True,
+        add_delay=False,
+        pace_range=(1.0, 1.0),
+        fast_train=False,
+    )
+    caps_h0 = inspect_plant_port_capabilities(b_hdr_raw, episode=0)
+    sp_h0 = b_hdr_raw.public_spec(episode=0, units="physical")
+    hdr_named = [
+        ChannelWiringSpec(
+            mv_name=mv_nm,
+            physical_device_id=f"HDR_{mv_nm}",
+            write_tag=f"{mv_nm}_{'sp' if idx >= 7 else 'cmd'}",
+            write_unit=caps_h0[sp_h0.mv_names.index(mv_nm)].unit,
+            role="outer_pi_sp" if idx >= 7 else "direct_actuator",
+            inner_pv_name=HEADER6_PV_NAMES[idx] if idx >= 7 else None,
+            kp=float(HEADER6_DEFAULT_KP[idx]) if idx >= 7 else 0.0,
+            ti=float(HEADER6_DEFAULT_TI[idx]) if idx >= 7 else 1e9,
+            initial_remote_auth=(idx % 2 == 0),
+        )
+        for idx, mv_nm in enumerate(HEADER6_MV_NAMES)
+    ]
+    b_hdr_wired = compile_wiring_recipe(b_hdr_raw, hdr_named)
+    p_hdr = tmp_path / "header13_wired.npz"
+    e_hdr = freeze_pack(b_hdr_wired, p_hdr, suite_name="header13-wired")
+    thawed_hdr, _ = thaw_pack(p_hdr, expected_sha256=e_hdr["sha256"])
+    b_hdr_t = thawed_hdr[0]
+    assert b_hdr_t.wiring_spec is not None
+    _assert_compiled_wiring_bit_exact(b_hdr_wired.wiring_spec, b_hdr_t.wiring_spec)
+
+    st_ho = reset(b_hdr_wired, calm=True)
+    st_ht = reset(b_hdr_t, calm=True)
+    for k in range(5):
+        act = torch.full((2, 13), 0.12 if k < 3 else -0.06, dtype=b_hdr_raw.dtype)
+        st_ho, out_ho = step(b_hdr_wired, st_ho, act, k, calm=True)
+        st_ht, out_ht = step(b_hdr_t, st_ht, act, k, calm=True)
+        assert torch.equal(out_ho.loss, out_ht.loss)
+        assert torch.equal(out_ho.cost, out_ht.cost)
+    _assert_sim_states_bit_exact(st_ho, st_ht)
+
+    # C. Unsupported wiring_spec lacking to_pack_dict() MUST raise ValueError (never silently drop!)
+    b_bad = base_lin.select_units([0])
+    b_bad.wiring_spec = SimpleNamespace(role="unsupported")
+    with pytest.raises(ValueError, match="Refusing to silently drop unsupported wiring_spec"):
+        freeze_pack(b_bad, tmp_path / "bad_wiring.npz")
+
+    # D. Unwired batch has ZERO wiring keys and ZERO has_wiring key in __head__ (zero hash drift!)
+    p_unwired = tmp_path / "unwired.npz"
+    freeze_pack(base_lin, p_unwired, suite_name="unwired")
+    with np.load(p_unwired, allow_pickle=False) as zu:
+        assert not any("wiring" in k for k in zu.files)
+        hd = json.loads(bytes(zu["__head__"]).decode("utf-8"))
+        assert "has_wiring" not in hd["w"][0]
+    thawed_unw, _ = thaw_pack(p_unwired)
+    assert thawed_unw[0].wiring_spec is None
+
+
+# ----------------------------------------------------------------------
+# 13. Static Per-Instance Point Table: Cross-Unit Same-Tag Pumps (Issue #558 20:48:41Z)
+# ----------------------------------------------------------------------
+def test_cross_unit_same_tag_pump_point_table_order_and_pack_roundtrip(tmp_path: Path) -> None:
+    from hflash.bench.pack import freeze_pack, thaw_pack
+    from hflash.wiring import PointTable
+
+    b_base = _build_audit_linear_batch(n=2, ncv=2, nmv=1, nd=0, nq=0, nseg=1, seed=558)
+    spec_pump0 = ChannelWiringSpec(
+        mv_idx=0,
+        physical_device_id="pump0",
+        write_tag="flow.SP",
+        write_unit="t/h",
+        role="outer_pi_sp",
+        inner_pv_idx=0,
+        kp=1.0,
+        ti=20.0,
+        readback_source="sp_readback",
+        write_offset=0.0,
+        write_scale=60.0,
+    )
+    spec_pump1 = ChannelWiringSpec(
+        mv_idx=0,
+        physical_device_id="pump1",
+        write_tag="flow.SP",
+        write_unit="kg/h",
+        role="outer_pi_sp",
+        inner_pv_idx=0,
+        kp=1.0,
+        ti=20.0,
+        readback_source="sp_readback",
+        write_offset=0.0,
+        write_scale=60000.0,
+    )
+
+    b_01 = compile_wiring_recipe(b_base, [[spec_pump0], [spec_pump1]])
+    b_10_sel = b_01.select_units([1, 0])
+    b_10_fresh = compile_wiring_recipe(b_base.select_units([1, 0]), [[spec_pump1], [spec_pump0]])
+
+    def _run_and_verify(batch_w: ProcessBatch, expected_order: tuple[tuple[str, str, float, float], ...]) -> None:
+        assert batch_w.wiring_spec is not None
+        assert isinstance(batch_w.wiring_spec.point_table, PointTable)
+        st = reset(batch_w, calm=True)
+        # Step 4 ticks with distinct per-unit absolute setpoints (25.489871 t/h vs 25489.871 kg/h!)
+        cmds = torch.tensor([[e[3]] for e in expected_order], dtype=batch_w.dtype)
+        for k in range(4):
+            st, _ = step_wired(batch_w, st, cmds if k >= 1 else None, k, command_mode="absolute", calm=True)
+
+        for u, (exp_dev, exp_unit, exp_scale, exp_val) in enumerate(expected_order):
+            h = st.wiring_state.get_write_point_history(0, "flow.SP", unit=u)
+            assert h["physical_device_id"] == exp_dev, f"unit={u} device mismatch: {h['physical_device_id']} != {exp_dev}"
+            assert h["write_unit"] == exp_unit, f"unit={u} unit mismatch: {h['write_unit']} != {exp_unit}"
+            assert h["write_scale"] == pytest.approx(exp_scale)
+            assert h["readback_source"] == "sp_readback"
+            assert h["role"] == "outer_pi_sp"
+            assert h["ticks"].tolist() == [0, 1, 2, 3]
+            # Recorded history value at final tick MUST equal adopted_cmd on that unit (zero 1000x cross-unit collision!)
+            assert float(h["values"][-1].item()) == pytest.approx(float(st.wiring_state.adopted_cmd[u, 0].item()), rel=1e-6)
+            assert float(h["values"][-1].item()) == pytest.approx(exp_val, rel=1e-5)
+            # Also verify active-point lookup (write_tag=None) agrees identically
+            h_act = st.wiring_state.get_write_point_history(0, unit=u)
+            assert h_act["physical_device_id"] == exp_dev
+            assert h_act["write_unit"] == exp_unit
+            assert torch.equal(h_act["values"], h["values"])
+
+    ord_01 = (
+        ("pump0", "t/h", 60.0, 25.489871),
+        ("pump1", "kg/h", 60000.0, 25489.871),
+    )
+    ord_10 = (ord_01[1], ord_01[0])
+
+    # Direct in-memory checks under BOTH (0, 1) and (1, 0) orderings
+    _run_and_verify(b_01, ord_01)
+    _run_and_verify(b_10_sel, ord_10)
+    _run_and_verify(b_10_fresh, ord_10)
+
+    # Lossless freeze_pack -> thaw_pack round-trip under BOTH (0, 1) and (1, 0) orderings!
+    for lbl, b_in, exp_ord in (("ord_01", b_01, ord_01), ("ord_10", b_10_sel, ord_10)):
+        pack_p = tmp_path / f"same_tag_{lbl}.npz"
+        entry = freeze_pack(b_in, pack_p, suite_name=f"same-tag-{lbl}")
+        thawed, _ = thaw_pack(pack_p, expected_sha256=entry["sha256"])
+        bt = thawed[0]
+        assert bt.wiring_spec is not None
+        assert bt.wiring_spec.point_table == b_in.wiring_spec.point_table
+        _run_and_verify(bt, exp_ord)
+
+
+# ----------------------------------------------------------------------
+# 14. Continuous Cross-Tick Readback Invariant on 6-Zone Header (#558 20:48:41Z)
+# ----------------------------------------------------------------------
+def test_header6_cross_tick_readback_continuity_physical_v3() -> None:
+    from hflash.wiring import compute_wired_readback_same_dim
+    from hflash.wiring_acceptance import (
+        HEADER6_DEFAULT_KP,
+        HEADER6_DEFAULT_TI,
+        HEADER6_MV_NAMES,
+        HEADER6_PV_NAMES,
+    )
+
+    header_plant = build_compositional_plant("header", 6, "ring")
+    seeds = (7411, 7531, 7663, 7777)
+    n_units = 16
+    n_ticks = 6
+
+    direct_mismatches = 0
+    direct_total = 0
+    sp_mismatches = 0
+    sp_total = 0
+    same_dim_direct_ok = 0
+    same_dim_sp_false = 0
+
+    for sd in seeds:
+        b_raw = build_mech(
+            n_units,
+            plants=[header_plant],
+            seed=sd,
+            dims="compact",
+            nseg=1,
+            canonical_order=False,
+            permute_slots=False,
+            quiet=True,
+            add_delay=False,
+            pace_range=(1.0, 1.0),
+            fast_train=True,
+        )
+        caps0 = inspect_plant_port_capabilities(b_raw, episode=0)
+        sp0 = b_raw.public_spec(episode=0, units="physical")
+        specs = []
+        for idx, mv_nm in enumerate(HEADER6_MV_NAMES):
+            is_outflow_sp = idx >= 7  # 6 outflow channels wired as outer_pi_sp + sp_readback; 7 inlet/header direct
+            specs.append(
+                ChannelWiringSpec(
+                    mv_name=mv_nm,
+                    physical_device_id=f"HDR_{mv_nm}",
+                    write_tag=f"{mv_nm}_{'sp' if is_outflow_sp else 'cmd'}",
+                    write_unit=caps0[sp0.mv_names.index(mv_nm)].unit,
+                    role="outer_pi_sp" if is_outflow_sp else "direct_actuator",
+                    inner_pv_name=HEADER6_PV_NAMES[idx] if is_outflow_sp else None,
+                    kp=float(HEADER6_DEFAULT_KP[idx]) if is_outflow_sp else 0.0,
+                    ti=float(HEADER6_DEFAULT_TI[idx]) if is_outflow_sp else 1e9,
+                    readback_source="sp_readback" if is_outflow_sp else "actuator_pos",
+                    initial_sp=None,  # initial SP == PV bumplessly
+                )
+            )
+        b_w = compile_wiring_recipe(b_raw, specs)
+        is_sp_mask = b_w.wiring_spec.role_id == ROLE_OUTER_PI_SP
+        is_dir_mask = b_w.wiring_spec.role_id == ROLE_DIRECT_ACTUATOR
+        assert int(is_dir_mask.sum().item()) == n_units * 7
+        assert int(is_sp_mask.sum().item()) == n_units * 6
+
+        # Verify compute_wired_readback_same_dim helper
+        same_dim = compute_wired_readback_same_dim(b_w)
+        assert bool(same_dim[is_dir_mask].all().item())
+        assert not bool(same_dim[is_sp_mask].any().item())
+        same_dim_direct_ok += int(same_dim[is_dir_mask].sum().item())
+        same_dim_sp_false += int((~same_dim[is_sp_mask]).sum().item())
+
+        st = reset(b_w, calm=True)
+        obs_prev = observe(b_w, st, 0, units="physical", obs_version="v3")
+        assert float(obs_prev["mv_ach_known"].min().item()) == 1.0
+        # At k=0 with initial_sp=None, physical SP readback on outflow channels equals physical F_out_j PV!
+        for ep in range(n_units):
+            sp_ep = b_w.public_spec(episode=ep, units="physical")
+            for j in range(13):
+                if bool(is_sp_mask[ep, j].item()):
+                    pv_j = int(b_w.wiring_spec.inner_pv_idx[ep, j].item())
+                    assert float(obs_prev["mv_achieved"][ep, j].item()) == pytest.approx(
+                        float(obs_prev["cv_value"][ep, pv_j].item()), abs=1e-5
+                    )
+
+        zero_delta = torch.zeros((n_units, 13), dtype=b_w.dtype)
+        for k in range(n_ticks):
+            st, _ = step(b_w, st, zero_delta, k, calm=True, command_mode="delta")
+            obs_cur = observe(b_w, st, k + 1, units="physical", obs_version="v3")
+            assert float(obs_cur["mv_ach_known"].min().item()) == 1.0
+            assert float(obs_cur["mv_prev_ach_known"].min().item()) == 1.0
+            # Bit-exact cross-tick continuity: obs_prev["mv_achieved"] == obs_cur["mv_prev_achieved"]
+            mismatch = obs_prev["mv_achieved"] != obs_cur["mv_prev_achieved"]
+            if k == 0:
+                direct_total += int(is_dir_mask.sum().item())
+                sp_total += int(is_sp_mask.sum().item())
+            direct_mismatches += int((mismatch & is_dir_mask).sum().item())
+            sp_mismatches += int((mismatch & is_sp_mask).sum().item())
+            obs_prev = obs_cur
+
+    assert direct_total == 448 and sp_total == 384
+    assert same_dim_direct_ok == 448 and same_dim_sp_false == 384
+    assert direct_mismatches == 0, f"Expected 0/448 direct readback mismatches, got {direct_mismatches}"
+    assert sp_mismatches == 0, f"Expected 0/384 SP readback mismatches, got {sp_mismatches}"
+
+
+# ----------------------------------------------------------------------
+# 15. Constant Memory Under Prefixing & Zero .nonzero() Guard (#558 20:48:41Z)
+# ----------------------------------------------------------------------
+def test_dense_history_constant_memory_under_prefixing_and_zero_nonzero_ast() -> None:
+    from hflash.wiring_acceptance import (
+        HEADER6_DEFAULT_KP,
+        HEADER6_DEFAULT_TI,
+        HEADER6_MV_NAMES,
+        HEADER6_PV_NAMES,
+    )
+
+    # A. AST guard: ZERO `.nonzero()` calls inside step_wired / WritePointHistory (and entire hflash/wiring.py!)
+    wiring_src = (Path(__file__).resolve().parents[1] / "hflash" / "wiring.py").read_text(encoding="utf-8")
+    tree = ast.parse(wiring_src)
+    nonzero_hits: list[tuple[str, int]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            scope_name = node.name
+            if scope_name in ("step_wired", "WritePointHistory", "DenseWiringHistory"):
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Attribute) and sub.attr == "nonzero":
+                        nonzero_hits.append((scope_name, int(sub.lineno)))
+    assert not nonzero_hits, f"Forbidden .nonzero() calls found in hot wiring path: {nonzero_hits}"
+
+    all_nonzero = [
+        int(n.lineno)
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Attribute) and n.attr == "nonzero"
+    ]
+    assert not all_nonzero, f"Unexpected .nonzero() calls in hflash/wiring.py at lines {all_nonzero}"
+
+    # B. 16 units x 13 channels x 48 ticks: shared local tag names vs per-unit prefixed tag names
+    n_units = 16
+    n_ticks = 48
+    header_plant = build_compositional_plant("header", 6, "ring")
+    b_raw = build_mech(
+        n_units,
+        plants=[header_plant],
+        seed=7411,
+        dims="compact",
+        nseg=1,
+        canonical_order=False,
+        permute_slots=False,
+        quiet=True,
+        add_delay=False,
+        pace_range=(1.0, 1.0),
+        fast_train=True,
+    )
+
+    def _compile_header(prefixed: bool) -> ProcessBatch:
+        per_unit_specs = []
+        for u in range(n_units):
+            sp_u = b_raw.public_spec(episode=u, units="physical")
+            caps_u = inspect_plant_port_capabilities(b_raw, episode=u)
+            ch_u = []
+            for idx, mv_nm in enumerate(HEADER6_MV_NAMES):
+                is_sp = idx >= 7
+                mv_i = sp_u.mv_names.index(mv_nm)
+                tag_base = f"{mv_nm}.{'SP' if is_sp else 'CMD'}"
+                tag = f"u{u:02d}_{tag_base}" if prefixed else tag_base
+                ch_u.append(
+                    ChannelWiringSpec(
+                        mv_idx=mv_i,
+                        mv_name=mv_nm,
+                        physical_device_id=f"u{u:02d}_{mv_nm}",
+                        write_tag=tag,
+                        write_unit=caps_u[mv_i].unit,
+                        role="outer_pi_sp" if is_sp else "direct_actuator",
+                        inner_pv_name=HEADER6_PV_NAMES[idx] if is_sp else None,
+                        kp=float(HEADER6_DEFAULT_KP[idx]) if is_sp else 0.0,
+                        ti=float(HEADER6_DEFAULT_TI[idx]) if is_sp else 1e9,
+                        readback_source="sp_readback" if is_sp else "actuator_pos",
+                    )
+                )
+            per_unit_specs.append(ch_u)
+        return compile_wiring_recipe(b_raw, per_unit_specs)
+
+    b_shared = _compile_header(prefixed=False)
+    b_prefixed = _compile_header(prefixed=True)
+
+    st_s = reset(b_shared, calm=True)
+    st_p = reset(b_prefixed, calm=True)
+    gen = torch.Generator(device="cpu").manual_seed(55848)
+    losses_s: list[torch.Tensor] = []
+    losses_p: list[torch.Tensor] = []
+    for k in range(n_ticks):
+        act = 0.05 * torch.randn((n_units, 13), generator=gen, dtype=b_raw.dtype)
+        st_s, out_s = step(b_shared, st_s, act, k, calm=True, command_mode="delta")
+        st_p, out_p = step(b_prefixed, st_p, act, k, calm=True, command_mode="delta")
+        losses_s.append(out_s.loss)
+        losses_p.append(out_p.loss)
+
+    # Identical physical trajectory digest
+    assert torch.equal(torch.stack(losses_s), torch.stack(losses_p))
+    assert torch.equal(st_s.yt, st_p.yt)
+    assert torch.equal(st_s.u, st_p.u)
+    assert torch.equal(st_s.xv, st_p.xv)
+    assert st_s.wiring_state.history.length == n_ticks
+    assert st_p.wiring_state.history.length == n_ticks
+
+    # CONSTANT tensor memory: 100% IDENTICAL history tensor bytes under unit prefixing!
+    bytes_shared = st_s.wiring_state.history_tensor_bytes()
+    bytes_prefixed = st_p.wiring_state.history_tensor_bytes()
+    assert bytes_shared == bytes_prefixed, (
+        f"History tensor memory inflated under per-unit prefixing: shared={bytes_shared} vs prefixed={bytes_prefixed}"
+    )
+    assert bytes_shared < 256 * 1024, f"Dense history block unexpectedly large: {bytes_shared} bytes"
+
+    # Verify per-unit history lookup resolves unit-specific prefixed tags cleanly!
+    sp_u7 = b_prefixed.public_spec(episode=7, units="physical")
+    mv_u7_out1 = sp_u7.mv_names.index("u_out_1")
+    h_u7 = st_p.wiring_state.get_write_point_history(mv_u7_out1, "u07_u_out_1.SP", unit=7)
+    assert h_u7["physical_device_id"] == "u07_u_out_1"
+    assert len(h_u7["ticks"]) == n_ticks
