@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import copy
 import math
-from dataclasses import dataclass, fields, replace
-from typing import Any, Literal, Optional, Sequence, Union
+from dataclasses import InitVar, dataclass, fields, replace
+from typing import Any, Literal, Mapping, Optional, Sequence, Union
 
 import torch
 
@@ -332,13 +332,18 @@ class SimState:
     phi_hist: Optional[torch.Tensor] = None
     mv_sat: Optional[torch.Tensor] = None
     prev_xv: Optional[torch.Tensor] = None
+    wiring_state: InitVar[Optional[Any]] = None
+
+    def __post_init__(self, wiring_state: Optional[Any] = None) -> None:
+        self.wiring_state: Optional[Any] = wiring_state
 
     def clone(self) -> "SimState":
         return SimState(
             **{
                 f.name: (getattr(self, f.name).clone() if getattr(self, f.name) is not None else None)
                 for f in fields(self)
-            }
+            },
+            wiring_state=(self.wiring_state.clone() if self.wiring_state is not None else None),
         )
 
     def to(self, device: Union[str, torch.device, None] = None, dtype: Optional[torch.dtype] = None) -> "SimState":
@@ -347,11 +352,49 @@ class SimState:
             **{
                 f.name: (_move_tensor(getattr(self, f.name), dev, dtype) if getattr(self, f.name) is not None else None)
                 for f in fields(self)
-            }
+            },
+            wiring_state=(self.wiring_state.to(dev, dtype) if self.wiring_state is not None else None),
         )
 
     def replace(self, **kwargs: Any) -> "SimState":
-        return replace(self, **kwargs)
+        ws = kwargs.pop("wiring_state", self.wiring_state)
+        return replace(self, wiring_state=ws, **kwargs)
+
+    def select_units(self, indices: Union[Sequence[int], torch.Tensor]) -> "SimState":
+        idx = (
+            indices.to(device=self.u.device, dtype=torch.long)
+            if isinstance(indices, torch.Tensor)
+            else torch.tensor([int(i) for i in indices], dtype=torch.long, device=self.u.device)
+        )
+        return SimState(
+            **{
+                f.name: (getattr(self, f.name)[idx].clone() if getattr(self, f.name) is not None else None)
+                for f in fields(self)
+            },
+            wiring_state=(self.wiring_state.select_units(idx) if self.wiring_state is not None else None),
+        )
+
+    def state_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            f.name: (getattr(self, f.name).clone() if getattr(self, f.name) is not None else None)
+            for f in fields(self)
+        }
+        out["wiring_state"] = self.wiring_state.state_dict() if self.wiring_state is not None else None
+        return out
+
+    @classmethod
+    def load_state_dict(cls, state_dict: Mapping[str, Any]) -> "SimState":
+        kw: dict[str, Any] = {}
+        for f in fields(cls):
+            val = state_dict.get(f.name)
+            kw[f.name] = val.clone() if isinstance(val, torch.Tensor) else val
+        ws_raw = state_dict.get("wiring_state")
+        ws = None
+        if ws_raw is not None:
+            from hflash.wiring import WiringSimState
+
+            ws = WiringSimState.load_state_dict(ws_raw)
+        return cls(**kw, wiring_state=ws)
 
 
 @dataclass
@@ -477,6 +520,7 @@ class ProcessBatch:
         mv_names: Optional[Sequence[str]] = None,
         family_id: Optional[torch.Tensor] = None,
         meta: Optional[dict[str, Any]] = None,
+        wiring_spec: Optional[Any] = None,
     ) -> None:
         self.n = int(n)
         self.ncv, self.nmv, self.nd, self.nq = (int(x) for x in dims)
@@ -520,6 +564,7 @@ class ProcessBatch:
         self.mv_names = tuple(mv_names) if mv_names is not None else tuple(f"mv_{j}" for j in range(self.nmv))
         self.family_id = family_id.to(self.device, torch.long) if family_id is not None else None
         self.meta: dict[str, Any] = dict(meta) if meta is not None else {}
+        self.wiring_spec: Optional[Any] = wiring_spec
         # Precomputed lightweight runtime caches (zero host sync on subsequent steps)
         from hflash.core.rng import compute_row_key
 
@@ -618,6 +663,7 @@ class ProcessBatch:
             mv_names=self.mv_names,
             family_id=_move_tensor(self.family_id, dev, None) if self.family_id is not None else None,
             meta=meta_out,
+            wiring_spec=self.wiring_spec.to(dev, dt) if self.wiring_spec is not None else None,
         )
         if self._has_non_monotone is not None:
             out._has_non_monotone = self._has_non_monotone
@@ -665,6 +711,7 @@ class ProcessBatch:
             mv_names=self.mv_names,
             family_id=_pin_tensor(self.family_id) if self.family_id is not None else None,
             meta=meta_out,
+            wiring_spec=self.wiring_spec.pin_memory() if self.wiring_spec is not None else None,
         )
         out._has_non_monotone = self._has_non_monotone
         out._has_all_mech = self._has_all_mech
@@ -682,6 +729,13 @@ class ProcessBatch:
         out = copy.copy(self)
         out.meta = dict(self.meta)
         out.cap = cap.to(self.device, self.dtype) if cap is not None else None
+        return out
+
+    def with_wiring(self, wiring_spec: Optional[Any]) -> "ProcessBatch":
+        """Return a shallow copy of this batch with compiled `wiring_spec` attached."""
+        out = copy.copy(self)
+        out.meta = dict(self.meta)
+        out.wiring_spec = wiring_spec.to(self.device, self.dtype) if wiring_spec is not None else None
         return out
 
     def select_units(self, indices: Union[Sequence[int], torch.Tensor]) -> "ProcessBatch":
@@ -846,6 +900,7 @@ class ProcessBatch:
             mv_names=mv_names_sub,
             family_id=self.family_id[idx].clone() if self.family_id is not None else None,
             meta=meta_sub,
+            wiring_spec=self.wiring_spec.select_units(idx) if self.wiring_spec is not None else None,
         )
         out._has_non_monotone = self._has_non_monotone
         out._has_all_mech = self._has_all_mech if len(mg_sub) > 0 else False
@@ -923,6 +978,7 @@ class ProcessBatch:
             mv_names=self.mv_names,
             family_id=self.family_id,
             meta=meta_f,
+            wiring_spec=self.wiring_spec.clone() if self.wiring_spec is not None else None,
         )
         out._has_non_monotone = self._has_non_monotone
         out._has_all_mech = self._has_all_mech

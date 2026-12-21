@@ -1,0 +1,2014 @@
+"""Problem-generation vs observation-horizon slicing decoupling for AIO M.4 / Hflash (#558 Pillar C).
+
+Decouples:
+  1. **Problem Generation ("出一道题")**:
+     `generate_frozen_problem(...) -> FrozenProblem` chooses `fixed_nseg`, places faults/caps/events
+     once against `plan_steps`, runs causal prehistory warmup to `handover_tick`, and freezes the
+     complete `ProcessBatch` (fixed `nseg`, absolute fault/cap schedules, per-unit-time slew limits
+     `slew_per_s = c['slew'] / c['dt'][:, None]`, stateless SplitMix64 `row_key`/seeds, single valid
+     wiring per unit instance), exact `SimState` handover snapshot, handover buffers/frame-state,
+     and SHA-256 integrity fingerprints (`schedule_fingerprint`, `problem_sha256`).
+  2. **Observation Window / Horizon Slicing & Hardware Re-Bucketing ("截取它的一段")**:
+     `slice_problem_arena(problem, horizon=..., unit_indices=...)` and
+     `bucket_without_resampling(problem, bucket_sizes)` create isolated arenas viewing ANY
+     observation horizon `h` (e.g., 96, 192, 384) or subset/permutation of units from the EXACT
+     frozen handover state — NEVER re-drawing faults, disturbances, `nseg`, or wiring.
+  3. **Separated Replay Recording vs Policy Comparison**:
+     `record_adopted_replay` produces an `AdoptedCommandReplay` that explicitly separates raw
+     `requested_actions` from plant-realized `adopted_commands` (accepted/clipped normalized move
+     deltas), `adopted_u`, and `achieved_xv`, along with per-tick `events`, `loss_breakdown`,
+     `in_spec`, and `problem_fingerprint`.
+     `compare_policies_on_problem` evaluates multiple policies independently from deep clones of
+     `problem`'s frozen handover state with order-independence and immutability verification.
+  4. **Three-Axis Coverage Ledger (`WiringCoverageLedger`)**:
+     Cleanly separates coverage along three orthogonal axes:
+       - `by_execution_endpoint` (`direct_actuator`, `built_in_sp`, `outer_pi_sp`, `mixed`, `unknown`)
+       - `writable_time` (ticks and seconds with active remote write authority vs total/live ticks)
+       - `effective_updates` (accepted interventions & RL gradient updates per endpoint)
+
+Zero plant-name branching: all dispatch in this module operates strictly via `ProcessBatch`
+metadata/specs and arena protocol interfaces.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, fields as dataclass_fields
+import hashlib
+import json
+from typing import Any, Callable, Literal, Mapping, Optional, Sequence, Type, Union
+
+import numpy as np
+import torch
+
+from aio.m4.hflash_arena import (
+    HflashCompositionalArena,
+    HflashLinearArena,
+    HflashPretrainArena,
+)
+from hflash.core.rng import expand_unit_seeds
+from hflash.core.types import ProcessBatch, SimState
+
+PROBLEM_SLICE_SCHEMA: str = "m4-frozen-problem/v1"
+ADOPTED_REPLAY_SCHEMA: str = "m4-adopted-command-replay/v1"
+WIRING_COVERAGE_SCHEMA: str = "m4-wiring-coverage-ledger/v1"
+
+EXECUTION_ENDPOINTS: tuple[str, ...] = (
+    "direct_actuator",
+    "built_in_sp",
+    "outer_pi_sp",
+    "mixed",
+    "unknown",
+)
+
+_FRAME_STATE_KEYS: tuple[str, ...] = (
+    "cv_tol0",
+    "cv_tol0_init",
+    "cum_tgt_shift",
+    "os_val_prev",
+    "os_bound_prev",
+    "os_init",
+    "mv_slew_nom0",
+    "mv_pos_f0",
+    "mv_norm_init",
+)
+
+_ENDPOINT_ALIAS_MAP: dict[str, str] = {
+    "direct_actuator": "direct_actuator",
+    "direct": "direct_actuator",
+    "valve": "direct_actuator",
+    "actuator": "direct_actuator",
+    "built_in_sp": "built_in_sp",
+    "builtin_sp": "built_in_sp",
+    "explicit_inner_pi": "built_in_sp",
+    "first_order_follower_approx": "built_in_sp",
+    "direct_substitution": "built_in_sp",
+    "inner_pi": "built_in_sp",
+    "inner_sp": "built_in_sp",
+    "built_in_cascade": "built_in_sp",
+    "outer_pi_sp": "outer_pi_sp",
+    "outer_pi": "outer_pi_sp",
+    "wrapped_outer_pi": "outer_pi_sp",
+    "cascade_outer_pi": "outer_pi_sp",
+    "external_pi_sp": "outer_pi_sp",
+    "mixed": "mixed",
+    "unknown": "unknown",
+}
+
+_ARENA_CLASS_REGISTRY: dict[str, Type[HflashPretrainArena]] = {
+    "HflashPretrainArena": HflashPretrainArena,
+    "HflashLinearArena": HflashLinearArena,
+    "HflashCompositionalArena": HflashCompositionalArena,
+}
+
+_PER_UNIT_META_KEYS: tuple[str, ...] = (
+    "unit_wiring_ids",
+    "unit_wiring_roles",
+    "unit_execution_endpoints",
+    "unit_port_execution_modes",
+    "unit_mv_slot_modes",
+)
+
+
+# ---------------------------------------------------------------------------
+# Pure-metadata execution endpoint & wiring resolution (ZERO plant-name branching)
+# ---------------------------------------------------------------------------
+def normalize_execution_endpoint(role: Any) -> str:
+    """Normalize a port or unit execution role descriptor into the canonical 5-endpoint taxonomy."""
+    if role is None:
+        return "unknown"
+    key = str(role).strip().lower()
+    return _ENDPOINT_ALIAS_MAP.get(key, "unknown")
+
+
+def _aggregate_port_endpoints(port_roles: Sequence[str]) -> str:
+    """Reduce a unit's per-port execution roles to its canonical unit-level endpoint."""
+    if not port_roles:
+        return "unknown"
+    norm = [normalize_execution_endpoint(r) for r in port_roles]
+    uniq = set(norm)
+    if len(uniq) == 1:
+        only = next(iter(uniq))
+        return only if only in EXECUTION_ENDPOINTS else "unknown"
+    known = {r for r in uniq if r != "unknown"}
+    if not known:
+        return "unknown"
+    return "mixed"
+
+
+def _unit_active_mv_names(batch: ProcessBatch, unit_idx: int) -> tuple[str, ...]:
+    """Return active canonical MV port names for `unit_idx` strictly from `ProcessBatch` specs."""
+    u_mnames = batch.meta.get("unit_mv_names")
+    if (
+        isinstance(u_mnames, (list, tuple))
+        and len(u_mnames) == batch.n
+        and len(u_mnames[unit_idx]) == batch.nmv
+    ):
+        names_all = tuple(str(x) for x in u_mnames[unit_idx])
+    else:
+        names_all = tuple(str(x) for x in batch.mv_names)
+    mvm = batch.c["mvm"][unit_idx].detach().cpu() > 0.5
+    return tuple(names_all[j] for j in range(batch.nmv) if j < len(names_all) and bool(mvm[j].item()))
+
+
+def resolve_unit_wiring_roles(
+    batch: ProcessBatch,
+    *,
+    wiring_roles: Optional[Any] = None,
+    fallback_port_modes: Optional[Mapping[str, str]] = None,
+) -> tuple[dict[str, str], ...]:
+    """Resolve per-unit `{mv_name: normalized_endpoint}` maps purely from `ProcessBatch` metadata/specs."""
+    n = int(batch.n)
+
+    def _from_explicit(raw: Any) -> tuple[dict[str, str], ...]:
+        if isinstance(raw, str):
+            ep = normalize_execution_endpoint(raw)
+            return tuple({nm: ep for nm in _unit_active_mv_names(batch, i)} for i in range(n))
+        if isinstance(raw, Mapping):
+            base = {str(k): normalize_execution_endpoint(v) for k, v in raw.items()}
+            out_m: list[dict[str, str]] = []
+            for i in range(n):
+                active = _unit_active_mv_names(batch, i)
+                out_m.append({nm: base.get(nm, "unknown") for nm in active} if active else dict(base))
+            return tuple(out_m)
+        if isinstance(raw, (list, tuple)) and len(raw) == n:
+            out_s: list[dict[str, str]] = []
+            for i, elem in enumerate(raw):
+                active = _unit_active_mv_names(batch, i)
+                if isinstance(elem, str):
+                    ep = normalize_execution_endpoint(elem)
+                    out_s.append({nm: ep for nm in active} if active else {"__unit__": ep})
+                elif isinstance(elem, Mapping):
+                    norm_e = {str(k): normalize_execution_endpoint(v) for k, v in elem.items()}
+                    if active and all(nm in norm_e for nm in active):
+                        out_s.append({nm: norm_e[nm] for nm in active})
+                    else:
+                        out_s.append(norm_e)
+                elif isinstance(elem, (list, tuple)):
+                    names_u = active if len(active) == len(elem) else tuple(f"mv_{j}" for j in range(len(elem)))
+                    out_s.append({str(nm): normalize_execution_endpoint(r) for nm, r in zip(names_u, elem)})
+                else:
+                    out_s.append({nm: "unknown" for nm in active})
+            return tuple(out_s)
+        raise ValueError(
+            f"wiring_roles must be a str, Mapping, or sequence of length n={n}, got {type(raw).__name__}"
+        )
+
+    if wiring_roles is not None:
+        return _from_explicit(wiring_roles)
+
+    # Native Pillar A `CompiledWiring` attached to `ProcessBatch.wiring_spec` (zero plant-name branching).
+    wspec = getattr(batch, "wiring_spec", None)
+    if wspec is not None and hasattr(wspec, "roles"):
+        out_ws: list[dict[str, str]] = []
+        u_mnames = batch.meta.get("unit_mv_names")
+        mvm_cpu = batch.c["mvm"].detach().cpu() > 0.5
+        for i in range(n):
+            roles_i = wspec.roles(episode=i, policy_view=False)
+            names_i = (
+                tuple(str(x) for x in u_mnames[i])
+                if isinstance(u_mnames, (list, tuple)) and len(u_mnames) == n and len(u_mnames[i]) == batch.nmv
+                else tuple(str(x) for x in batch.mv_names)
+            )
+            rm: dict[str, str] = {}
+            for j in range(batch.nmv):
+                if bool(mvm_cpu[i, j].item()):
+                    nm = names_i[j] if j < len(names_i) else f"mv_{j}"
+                    rm[nm] = normalize_execution_endpoint(roles_i[j] if j < len(roles_i) else "unknown")
+            out_ws.append(rm)
+        return tuple(out_ws)
+
+    for key in ("unit_wiring_roles", "wiring_roles", "unit_port_execution_modes"):
+        val = batch.meta.get(key)
+        if val is not None:
+            try:
+                return _from_explicit(val)
+            except ValueError:
+                pass
+
+    # Inspect per-plant symbolic port metadata on `batch.mech_groups` if declared (Pillar A/B hook).
+    per_unit_from_mech: list[Optional[dict[str, str]]] = [None] * n
+    for g in (batch.mech_groups or ()):
+        if int(g.idx.numel()) == 0:
+            continue
+        idx_list = g.idx.detach().cpu().tolist()
+        pid_list = g.m.pid.detach().cpu().tolist()
+        for loc_i, u_i in enumerate(idx_list):
+            q = g.m.plants[int(pid_list[loc_i])]
+            q_meta = getattr(q, "meta", None)
+            q_roles = (
+                q_meta.get("wiring_roles") or q_meta.get("port_execution_modes")
+                if isinstance(q_meta, Mapping)
+                else None
+            )
+            role_map: dict[str, str] = {}
+            found_any = False
+            for w in getattr(q, "ws", ()):
+                if w.get("kind") != "mv":
+                    continue
+                wname = str(w["name"])
+                r_raw = (
+                    w.get("execution_endpoint")
+                    or w.get("execution_role")
+                    or w.get("wiring_role")
+                    or w.get("port_execution_mode")
+                    or (q_roles.get(wname) if isinstance(q_roles, Mapping) else None)
+                )
+                if r_raw is not None:
+                    found_any = True
+                    role_map[wname] = normalize_execution_endpoint(r_raw)
+                else:
+                    role_map[wname] = "unknown"
+            if found_any:
+                per_unit_from_mech[int(u_i)] = role_map
+
+    if all(x is not None for x in per_unit_from_mech):
+        return tuple(x for x in per_unit_from_mech if x is not None)
+
+    meta_pm = batch.meta.get("port_execution_modes")
+    if isinstance(meta_pm, Mapping) and len(meta_pm) > 0:
+        return _from_explicit(meta_pm)
+
+    if fallback_port_modes is not None and len(fallback_port_modes) > 0:
+        return _from_explicit(fallback_port_modes)
+
+    return tuple({nm: "unknown" for nm in _unit_active_mv_names(batch, i)} for i in range(n))
+
+
+def resolve_unit_execution_endpoints(
+    batch: ProcessBatch,
+    *,
+    wiring_roles: Optional[Any] = None,
+    fallback_port_modes: Optional[Mapping[str, str]] = None,
+) -> tuple[str, ...]:
+    """Resolve canonical unit-level execution endpoints (`direct_actuator` | `built_in_sp` |
+    `outer_pi_sp` | `mixed` | `unknown`) purely from `ProcessBatch` metadata/specs."""
+    n = int(batch.n)
+    if wiring_roles is None:
+        meta_eps = batch.meta.get("unit_execution_endpoints")
+        if isinstance(meta_eps, (list, tuple)) and len(meta_eps) == n:
+            return tuple(normalize_execution_endpoint(x) for x in meta_eps)
+    roles_per_unit = resolve_unit_wiring_roles(
+        batch,
+        wiring_roles=wiring_roles,
+        fallback_port_modes=fallback_port_modes,
+    )
+    return tuple(_aggregate_port_endpoints(list(rm.values())) for rm in roles_per_unit)
+
+
+def resolve_unit_wiring_ids(
+    batch: ProcessBatch,
+    *,
+    wiring_id: Optional[Union[str, Sequence[str]]] = None,
+    execution_endpoints: Optional[Sequence[str]] = None,
+) -> tuple[str, ...]:
+    """Resolve exactly one canonical `wiring_id` string per unit instance."""
+    n = int(batch.n)
+    if wiring_id is not None:
+        if isinstance(wiring_id, str):
+            return (str(wiring_id),) * n
+        if isinstance(wiring_id, (list, tuple)) and len(wiring_id) == n:
+            return tuple(str(x) for x in wiring_id)
+        raise ValueError(f"wiring_id must be a str or sequence of length n={n}, got {wiring_id!r}")
+
+    meta_uids = batch.meta.get("unit_wiring_ids")
+    if isinstance(meta_uids, (list, tuple)) and len(meta_uids) == n:
+        return tuple(str(x) for x in meta_uids)
+
+    meta_wid = batch.meta.get("wiring_id")
+    if isinstance(meta_wid, str) and meta_wid:
+        return (meta_wid,) * n
+
+    wspec = getattr(batch, "wiring_spec", None)
+    if wspec is not None and hasattr(wspec, "roles"):
+        ids_ws: list[str] = []
+        for i in range(n):
+            payload = dict(
+                roles=list(wspec.roles(episode=i, policy_view=False)),
+                period=wspec.period_ticks[i].detach().cpu().tolist(),
+                delay=wspec.delay_ticks[i].detach().cpu().tolist(),
+                tags=list(wspec.write_tags[i]) if i < len(getattr(wspec, "write_tags", ())) else [],
+            )
+            sig = hashlib.sha256(
+                json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()[:12]
+            ids_ws.append(f"compiled_wiring:{sig}")
+        return tuple(ids_ws)
+
+    comp_meta = batch.meta.get("compositional_mech")
+    if isinstance(comp_meta, Mapping):
+        w_desc = comp_meta.get("wiring")
+        if isinstance(w_desc, Mapping) and "canonical_signature" in w_desc:
+            sig = hashlib.sha256(
+                json.dumps(w_desc["canonical_signature"], sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()[:12]
+            return (f"comp_wiring:{sig}",) * n
+
+    eps = (
+        tuple(str(e) for e in execution_endpoints)
+        if execution_endpoints is not None and len(execution_endpoints) == n
+        else ("unknown",) * n
+    )
+    return tuple(f"default:{ep}" for ep in eps)
+
+
+def _splitmix64_u64(x: int) -> int:
+    """Stateless unsigned 64-bit SplitMix64 mixer (platform-independent)."""
+    m64 = (1 << 64) - 1
+    z = (int(x) + 0x9E3779B97F4A7C15) & m64
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & m64
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & m64
+    return (z ^ (z >> 31)) & m64
+
+
+def sample_single_wiring_per_instance(
+    n_units: int,
+    valid_wirings: Sequence[Any],
+    *,
+    seed: int,
+) -> tuple[Any, ...]:
+    """Deterministically assign EXACTLY ONE valid wiring to each training instance `i in 0..n_units-1`.
+
+    Uses stateless per-instance SplitMix64 hashing of `(seed, i)` so each instance's sampled wiring
+    is independent of `n_units` and hardware batch/bucket sizing.
+    """
+    n = int(n_units)
+    if n < 1:
+        raise ValueError(f"n_units must be >= 1, got {n_units}")
+    cands = tuple(valid_wirings)
+    if len(cands) < 1:
+        raise ValueError("valid_wirings must be non-empty")
+    s_mix = _splitmix64_u64(int(seed) ^ 0x51A7F3C29B0D14E7)
+    out: list[Any] = []
+    k = len(cands)
+    for i in range(n):
+        h = _splitmix64_u64(s_mix ^ _splitmix64_u64(i))
+        out.append(cands[h % k])
+    return tuple(out)
+
+
+# ---------------------------------------------------------------------------
+# Immutable tensor / batch / state cloning, slicing & cryptographic fingerprinting
+# ---------------------------------------------------------------------------
+def _normalize_indices(n_total: int, indices: Optional[Sequence[int]]) -> tuple[int, ...]:
+    if indices is None:
+        return tuple(range(int(n_total)))
+    raw = [int(i) for i in (indices.tolist() if isinstance(indices, torch.Tensor) else indices)]
+    if len(raw) == 0:
+        raise ValueError("unit_indices must be non-empty")
+    out: list[int] = []
+    for i in raw:
+        ii = i + n_total if i < 0 else i
+        if ii < 0 or ii >= n_total:
+            raise IndexError(f"unit index {i} out of range for n_units={n_total}")
+        out.append(ii)
+    return tuple(out)
+
+
+def _select_sim_state(state: SimState, indices: Sequence[int]) -> SimState:
+    """Slice and deep-clone every batched tensor field (and optional `wiring_state`) of `SimState` along dim 0."""
+    idx_list = [int(i) for i in indices]
+    if hasattr(state, "select_units") and callable(state.select_units):
+        return state.select_units(idx_list)
+    out_fields: dict[str, Any] = {}
+    for f in dataclass_fields(state):
+        val = getattr(state, f.name)
+        if val is None:
+            out_fields[f.name] = None
+        else:
+            idx_t = torch.tensor(idx_list, dtype=torch.long, device=val.device)
+            out_fields[f.name] = val.index_select(0, idx_t).clone()
+    return SimState(**out_fields)
+
+
+def _slice_event_schedule_meta(
+    sched: Mapping[str, Any],
+    orig_n: int,
+    idx_list: Sequence[int],
+) -> dict[str, Any]:
+    """Slice per-unit tensors/sequences inside `batch.meta['event_schedule']` cleanly."""
+    out: dict[str, Any] = {}
+    idx_cpu = torch.tensor(list(idx_list), dtype=torch.long)
+    for k, v in sched.items():
+        if isinstance(v, torch.Tensor) and v.ndim >= 1 and int(v.shape[0]) == orig_n:
+            out[k] = v.index_select(0, idx_cpu.to(device=v.device)).clone()
+        elif isinstance(v, list) and len(v) == orig_n:
+            out[k] = [v[i] for i in idx_list]
+        elif isinstance(v, tuple) and len(v) == orig_n:
+            out[k] = tuple(v[i] for i in idx_list)
+        else:
+            out[k] = v
+    return out
+
+
+def _slice_process_batch(
+    batch: ProcessBatch,
+    indices: Optional[Sequence[int]] = None,
+) -> ProcessBatch:
+    """Deep-clone and optionally slice/permute `ProcessBatch`, preserving `row_key`, `event_schedule`,
+    and per-unit wiring metadata bit-for-bit."""
+    orig_n = int(batch.n)
+    idx_tup = _normalize_indices(orig_n, indices)
+    sub = batch.select_units(idx_tup)
+
+    # `ProcessBatch.select_units` does not slice `meta['event_schedule']` or custom per-unit wiring keys;
+    # slice and deep-copy them explicitly so permutations and re-bucketing remain exact.
+    sched = batch.meta.get("event_schedule")
+    if isinstance(sched, Mapping):
+        sub.meta["event_schedule"] = _slice_event_schedule_meta(sched, orig_n, idx_tup)
+
+    for key in _PER_UNIT_META_KEYS:
+        val = batch.meta.get(key)
+        if isinstance(val, torch.Tensor) and val.ndim >= 1 and int(val.shape[0]) == orig_n:
+            idx_t = torch.tensor(idx_tup, dtype=torch.long, device=val.device)
+            sub.meta[key] = val.index_select(0, idx_t).clone()
+        elif isinstance(val, (list, tuple)) and len(val) == orig_n:
+            sliced = [dict(val[i]) if isinstance(val[i], Mapping) else val[i] for i in idx_tup]
+            sub.meta[key] = tuple(sliced) if isinstance(val, tuple) else sliced
+
+    return sub
+
+
+def _compute_slew_per_s(batch: ProcessBatch) -> torch.Tensor:
+    """Compute frozen physical per-unit-time slew rate `batch.c['slew'] / batch.c['dt'][:, None]`."""
+    slew = batch.c["slew"].detach().to(dtype=torch.float64)
+    dt = batch.c["dt"].detach().to(dtype=torch.float64).clamp_min(1e-12)[:, None]
+    return (slew / dt).to(dtype=batch.c["slew"].dtype).clone()
+
+
+def _hash_tensor(h: "hashlib._Hash", tag: str, t: Optional[torch.Tensor]) -> None:
+    h.update(tag.encode("utf-8"))
+    if t is None:
+        h.update(b"<NONE>")
+        return
+    arr = np.ascontiguousarray(t.detach().cpu().numpy())
+    if arr.dtype.byteorder == ">":
+        arr = arr.byteswap().view(arr.dtype.newbyteorder("<"))
+    h.update(f"{arr.dtype.str}:{arr.shape}:".encode("ascii"))
+    h.update(arr.tobytes())
+
+
+def compute_schedule_fingerprint(
+    *,
+    fixed_nseg: int,
+    batch: ProcessBatch,
+    slew_per_s: torch.Tensor,
+    handover_state: SimState,
+) -> str:
+    """Compute canonical SHA-256 over frozen `nseg`, segment schedule, fault/cap schedules,
+    per-unit-time `slew_per_s`, stateless `row_key`, and `handover_state.{u,y,target}`."""
+    h = hashlib.sha256()
+    hdr = json.dumps(
+        dict(
+            schema=PROBLEM_SLICE_SCHEMA,
+            fixed_nseg=int(fixed_nseg),
+            batch_nseg=int(batch.nseg),
+            n_units=int(batch.n),
+            ncv=int(batch.ncv),
+            nmv=int(batch.nmv),
+            has_faults=bool(batch.faults is not None and batch.faults.n_slots > 0),
+            has_cap=bool(batch.cap is not None),
+        ),
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    h.update(hdr.encode("utf-8"))
+    _hash_tensor(h, "seg_k", batch.seg_k)
+    _hash_tensor(h, "row_key", batch._rng_row_key)
+    _hash_tensor(h, "dt", batch.c["dt"])
+    _hash_tensor(h, "slew_per_s", slew_per_s)
+    if batch.faults is not None and batch.faults.n_slots > 0:
+        _hash_tensor(h, "fault.active", batch.faults.active)
+        _hash_tensor(h, "fault.kind", batch.faults.kind)
+        _hash_tensor(h, "fault.k0", batch.faults.k0)
+        _hash_tensor(h, "fault.dur", batch.faults.dur)
+        _hash_tensor(h, "fault.row_mask", batch.faults.row_mask)
+        _hash_tensor(h, "fault.mv_mask", batch.faults.mv_mask)
+        _hash_tensor(h, "fault.param", batch.faults.param)
+        _hash_tensor(h, "fault.flagged", batch.faults.flagged)
+    else:
+        _hash_tensor(h, "fault.none", None)
+    if batch.cap is not None:
+        _hash_tensor(h, "cap.active", batch.cap.active)
+        _hash_tensor(h, "cap.k0", batch.cap.k0)
+        _hash_tensor(h, "cap.dur", batch.cap.dur)
+        _hash_tensor(h, "cap.cap_lo", batch.cap.cap_lo)
+        _hash_tensor(h, "cap.cap_hi", batch.cap.cap_hi)
+        _hash_tensor(h, "cap.expose_obs", batch.cap.expose_obs)
+        _hash_tensor(h, "cap.narrow_lim", batch.cap.narrow_lim)
+    else:
+        _hash_tensor(h, "cap.none", None)
+    _hash_tensor(h, "handover.u", handover_state.u)
+    _hash_tensor(h, "handover.y", handover_state.y)
+    _hash_tensor(h, "handover.target", handover_state.target)
+    wspec = getattr(batch, "wiring_spec", None)
+    if wspec is not None:
+        for wkey in ("role_id", "period_ticks", "delay_ticks", "inner_pv_idx", "kp", "ti"):
+            wval = getattr(wspec, wkey, None)
+            if isinstance(wval, torch.Tensor):
+                _hash_tensor(h, f"wiring_spec.{wkey}", wval)
+    wstate = getattr(handover_state, "wiring_state", None)
+    if wstate is not None:
+        for wskey in ("integrator", "effective_sp", "drive_cmd", "remote_auth", "auth_epoch"):
+            wsval = getattr(wstate, wskey, None)
+            if isinstance(wsval, torch.Tensor):
+                _hash_tensor(h, f"wiring_state.{wskey}", wsval)
+    return h.hexdigest()
+
+
+def compute_problem_sha256(
+    *,
+    schedule_fingerprint: str,
+    plan_steps: int,
+    handover_tick: int,
+    wiring_id: Sequence[str],
+    wiring_roles: Sequence[Mapping[str, str]],
+    handover_state: SimState,
+) -> str:
+    """Compute canonical SHA-256 identifying the full frozen problem (schedule + wiring + handover)."""
+    h = hashlib.sha256()
+    hdr = json.dumps(
+        dict(
+            schedule_fingerprint=str(schedule_fingerprint),
+            plan_steps=int(plan_steps),
+            handover_tick=int(handover_tick),
+            wiring_id=[str(x) for x in wiring_id],
+            wiring_roles=[{str(k): str(v) for k, v in sorted(rm.items())} for rm in wiring_roles],
+        ),
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    h.update(hdr.encode("utf-8"))
+    _hash_tensor(h, "handover.xv", handover_state.xv)
+    _hash_tensor(h, "handover.yt", handover_state.yt)
+    _hash_tensor(h, "handover.mx", handover_state.mx)
+    _hash_tensor(h, "handover.dead", handover_state.tripped | handover_state.fail)
+    return h.hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# FrozenProblem dataclass & Problem Generation / Slicing
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class FrozenProblem:
+    """Immutable-contract frozen control problem decoupled from observation window / batch slicing.
+
+    Generated ONCE for a design horizon `plan_steps` and frozen at takeover `handover_tick`.
+    Any observation horizon `h`, chunked rollout, or unit re-bucketing (`slice_problem_arena`,
+    `bucket_without_resampling`) clones from this exact frozen handover snapshot without ever
+    re-drawing faults, disturbances, `nseg`, or wiring.
+    """
+
+    batch: ProcessBatch
+    handover_state: SimState
+    handover_tick: int
+    handover_hist: torch.Tensor
+    handover_archive: Optional[torch.Tensor]
+    handover_spec: torch.Tensor
+    handover_prior: torch.Tensor
+    handover_dt: torch.Tensor
+    handover_cum_tgt_shift: torch.Tensor
+    handover_snap: torch.Tensor
+    handover_y: torch.Tensor
+    handover_target: torch.Tensor
+    handover_q: torch.Tensor
+    handover_a: torch.Tensor
+    handover_mob: torch.Tensor
+    handover_zmask: torch.Tensor
+    handover_rate: torch.Tensor
+    handover_dead: torch.Tensor
+    handover_pre_dead_mask: torch.Tensor
+    handover_frame_state: dict[str, torch.Tensor]
+    slew_per_s: torch.Tensor
+    row_key: torch.Tensor
+    unit_seeds: torch.Tensor
+    plan_steps: int
+    fixed_nseg: int
+    wiring_id: tuple[str, ...]
+    wiring_roles: tuple[dict[str, str], ...]
+    execution_endpoints: tuple[str, ...]
+    arena_config: dict[str, Any]
+    metadata: dict[str, Any]
+
+    @property
+    def n_units(self) -> int:
+        return int(self.batch.n)
+
+    @property
+    def ncv(self) -> int:
+        return int(self.batch.ncv)
+
+    @property
+    def nmv(self) -> int:
+        return int(self.batch.nmv)
+
+    @property
+    def problem_sha256(self) -> str:
+        return str(self.metadata["problem_sha256"])
+
+    @property
+    def schedule_fingerprint(self) -> str:
+        return str(self.metadata["schedule_fingerprint"])
+
+    def compute_live_fingerprints(self) -> tuple[str, str]:
+        """Recompute `(schedule_fingerprint, problem_sha256)` directly from current tensor contents."""
+        sched_fp = compute_schedule_fingerprint(
+            fixed_nseg=self.fixed_nseg,
+            batch=self.batch,
+            slew_per_s=self.slew_per_s,
+            handover_state=self.handover_state,
+        )
+        prob_fp = compute_problem_sha256(
+            schedule_fingerprint=sched_fp,
+            plan_steps=self.plan_steps,
+            handover_tick=self.handover_tick,
+            wiring_id=self.wiring_id,
+            wiring_roles=self.wiring_roles,
+            handover_state=self.handover_state,
+        )
+        return sched_fp, prob_fp
+
+    def verify_integrity(self) -> bool:
+        """Return True iff live tensors match the frozen `schedule_fingerprint` and `problem_sha256`."""
+        sched_fp, prob_fp = self.compute_live_fingerprints()
+        return (
+            sched_fp == self.schedule_fingerprint
+            and prob_fp == self.problem_sha256
+        )
+
+    def slice_units(self, unit_indices: Sequence[int]) -> "FrozenProblem":
+        """Create a sub-`FrozenProblem` for `unit_indices` strictly by slicing (zero resampling)."""
+        idx_tup = _normalize_indices(self.n_units, unit_indices)
+        idx_sim = torch.tensor(idx_tup, dtype=torch.long, device=self.handover_cum_tgt_shift.device)
+        idx_out = torch.tensor(idx_tup, dtype=torch.long, device=self.handover_hist.device)
+
+        sub_batch = _slice_process_batch(self.batch, idx_tup)
+        sub_state = _select_sim_state(self.handover_state, idx_tup)
+        sub_frame = {
+            k: v.index_select(0, torch.tensor(idx_tup, dtype=torch.long, device=v.device)).clone()
+            for k, v in self.handover_frame_state.items()
+        }
+        sub_slew_per_s = self.slew_per_s.index_select(
+            0, torch.tensor(idx_tup, dtype=torch.long, device=self.slew_per_s.device)
+        ).clone()
+        sub_row_key = sub_batch._rng_row_key.detach().clone()
+        sub_unit_seeds = self.unit_seeds.index_select(
+            0, torch.tensor(idx_tup, dtype=torch.long, device=self.unit_seeds.device)
+        ).clone()
+        sub_wid = tuple(self.wiring_id[i] for i in idx_tup)
+        sub_wroles = tuple(dict(self.wiring_roles[i]) for i in idx_tup)
+        sub_eps = tuple(self.execution_endpoints[i] for i in idx_tup)
+
+        sub_cfg = dict(self.arena_config)
+        orig_uids = sub_cfg.get("unit_identities")
+        if isinstance(orig_uids, (list, tuple)) and len(orig_uids) == self.n_units:
+            sub_cfg["unit_identities"] = tuple(orig_uids[i] for i in idx_tup)
+
+        sched_fp = compute_schedule_fingerprint(
+            fixed_nseg=self.fixed_nseg,
+            batch=sub_batch,
+            slew_per_s=sub_slew_per_s,
+            handover_state=sub_state,
+        )
+        prob_fp = compute_problem_sha256(
+            schedule_fingerprint=sched_fp,
+            plan_steps=self.plan_steps,
+            handover_tick=self.handover_tick,
+            wiring_id=sub_wid,
+            wiring_roles=sub_wroles,
+            handover_state=sub_state,
+        )
+        sub_meta = dict(self.metadata)
+        sub_meta.update(
+            n_units=len(idx_tup),
+            parent_problem_sha256=self.problem_sha256,
+            parent_unit_indices=list(idx_tup),
+            wiring_id=list(sub_wid),
+            wiring_roles=[dict(r) for r in sub_wroles],
+            execution_endpoints=list(sub_eps),
+            schedule_fingerprint=sched_fp,
+            problem_sha256=prob_fp,
+        )
+
+        return FrozenProblem(
+            batch=sub_batch,
+            handover_state=sub_state,
+            handover_tick=self.handover_tick,
+            handover_hist=self.handover_hist.index_select(0, idx_out).clone(),
+            handover_archive=(
+                self.handover_archive.index_select(0, idx_out).clone()
+                if self.handover_archive is not None
+                else None
+            ),
+            handover_spec=self.handover_spec.index_select(0, idx_out).clone(),
+            handover_prior=self.handover_prior.index_select(0, idx_out).clone(),
+            handover_dt=self.handover_dt.index_select(0, idx_out).clone(),
+            handover_cum_tgt_shift=self.handover_cum_tgt_shift.index_select(0, idx_sim).clone(),
+            handover_snap=self.handover_snap.index_select(0, idx_out).clone(),
+            handover_y=self.handover_y.index_select(0, idx_out).clone(),
+            handover_target=self.handover_target.index_select(0, idx_out).clone(),
+            handover_q=self.handover_q.index_select(0, idx_out).clone(),
+            handover_a=self.handover_a.index_select(0, idx_out).clone(),
+            handover_mob=self.handover_mob.index_select(0, idx_out).clone(),
+            handover_zmask=self.handover_zmask.index_select(0, idx_out).clone(),
+            handover_rate=self.handover_rate.index_select(0, idx_out).clone(),
+            handover_dead=self.handover_dead.index_select(0, idx_out).clone(),
+            handover_pre_dead_mask=self.handover_pre_dead_mask.index_select(0, idx_out).clone(),
+            handover_frame_state=sub_frame,
+            slew_per_s=sub_slew_per_s,
+            row_key=sub_row_key,
+            unit_seeds=sub_unit_seeds,
+            plan_steps=self.plan_steps,
+            fixed_nseg=self.fixed_nseg,
+            wiring_id=sub_wid,
+            wiring_roles=sub_wroles,
+            execution_endpoints=sub_eps,
+            arena_config=sub_cfg,
+            metadata=sub_meta,
+        )
+
+
+@torch.no_grad()
+def freeze_arena_problem(
+    arena: HflashPretrainArena,
+    *,
+    plan_steps: Optional[int] = None,
+    wiring_id: Optional[Union[str, Sequence[str]]] = None,
+    wiring_roles: Optional[Any] = None,
+    extra_metadata: Optional[Mapping[str, Any]] = None,
+) -> FrozenProblem:
+    """Freeze a freshly initialized arena at takeover (`arena.time == 0`) into an immutable `FrozenProblem`."""
+    if int(arena.time) != 0:
+        raise ValueError(
+            f"freeze_arena_problem expects an unstepped handover arena (time=0), got time={arena.time}"
+        )
+    if int(arena.groups) != 1:
+        raise ValueError(
+            f"freeze_arena_problem expects an unforked arena (groups=1), got groups={arena.groups}"
+        )
+
+    eff_plan = int(getattr(arena, "plan_steps", arena.steps) if plan_steps is None else plan_steps)
+    if eff_plan < 1:
+        raise ValueError(f"plan_steps must be >= 1, got {eff_plan}")
+    fixed_nseg = int(getattr(arena, "fixed_nseg", arena._batch.nseg))
+
+    frozen_batch = _slice_process_batch(arena._batch, None)
+    fallback_pm = arena._shadow_port_execution_modes()
+    resolved_roles = resolve_unit_wiring_roles(
+        frozen_batch,
+        wiring_roles=wiring_roles,
+        fallback_port_modes=fallback_pm,
+    )
+    resolved_endpoints = resolve_unit_execution_endpoints(
+        frozen_batch,
+        wiring_roles=resolved_roles,
+        fallback_port_modes=fallback_pm,
+    )
+    resolved_wid = resolve_unit_wiring_ids(
+        frozen_batch,
+        wiring_id=wiring_id,
+        execution_endpoints=resolved_endpoints,
+    )
+
+    # Stamp canonical wiring descriptors onto the frozen batch metadata so downstream slicing &
+    # shadow coverage dispatch strictly through `ProcessBatch.meta` (zero plant-name branching).
+    frozen_batch.meta["unit_wiring_ids"] = resolved_wid
+    frozen_batch.meta["unit_wiring_roles"] = tuple(dict(r) for r in resolved_roles)
+    frozen_batch.meta["unit_execution_endpoints"] = resolved_endpoints
+
+    handover_state = arena._state.clone()
+    slew_per_s = _compute_slew_per_s(frozen_batch)
+    row_key = frozen_batch._rng_row_key.detach().clone()
+    unit_seeds = expand_unit_seeds(frozen_batch.seed, frozen_batch.n, frozen_batch.device).detach().clone()
+
+    frame_state = {
+        k: getattr(arena, f"_{k}").detach().clone()
+        for k in _FRAME_STATE_KEYS
+    }
+
+    sched_fp = compute_schedule_fingerprint(
+        fixed_nseg=fixed_nseg,
+        batch=frozen_batch,
+        slew_per_s=slew_per_s,
+        handover_state=handover_state,
+    )
+    prob_fp = compute_problem_sha256(
+        schedule_fingerprint=sched_fp,
+        plan_steps=eff_plan,
+        handover_tick=int(arena.w),
+        wiring_id=resolved_wid,
+        wiring_roles=resolved_roles,
+        handover_state=handover_state,
+    )
+
+    arena_cfg: dict[str, Any] = dict(
+        arena_class=type(arena).__name__,
+        plant_name=str(arena.plant_name),
+        seed=int(arena.seed),
+        window=int(arena.window),
+        spec_dim=int(arena._spec_dim),
+        bound_active_input=bool(arena._bound_active_input),
+        archive_k=int(arena.archive_k),
+        prior_mode=str(arena.prior_mode),
+        history_kind=str(arena.history_kind),
+        mask_history=bool(arena.mask_history),
+        guard_mode=str(arena.guard_mode),
+        quiet=bool(arena.quiet),
+        wrong_archive_prob=float(arena.wrong_archive_prob),
+        archive_regime_shift=bool(arena.archive_regime_shift),
+        industrial_drift=bool(getattr(arena, "industrial_drift", False)),
+        preserve_track_limits=bool(getattr(arena, "preserve_track_limits", False)),
+        execution_fidelity=str(arena._shadow_execution_fidelity()),
+        solver_fidelity=str(arena._shadow_plant_solver_fidelity()),
+        port_execution_modes=dict(fallback_pm),
+        unit_identities=tuple(arena.realized_unit_identities()),
+        pre_failed_initial=int(getattr(arena, "pre_failed_initial", 0)),
+        pre_initial_tripped=int(getattr(arena, "pre_initial_tripped", 0)),
+        pre_initial_fail=int(getattr(arena, "pre_initial_fail", 0)),
+        pre_dead_count=int(getattr(arena, "pre_dead_count", 0)),
+        pre_dead_tripped=int(getattr(arena, "pre_dead_tripped", 0)),
+        pre_dead_fail=int(getattr(arena, "pre_dead_fail", 0)),
+        pre_recovered_count=int(getattr(arena, "pre_recovered_count", 0)),
+    )
+    if isinstance(arena, HflashLinearArena):
+        arena_cfg["dims_spec"] = arena.dims_spec
+        arena_cfg["linear_meta"] = dict(arena.linear_meta)
+    elif isinstance(arena, HflashCompositionalArena):
+        arena_cfg["comp_family"] = str(arena.comp_family)
+        arena_cfg["n_zones"] = int(arena.n_zones)
+        arena_cfg["topology"] = str(arena.topology)
+
+    metadata: dict[str, Any] = dict(
+        schema=PROBLEM_SLICE_SCHEMA,
+        problem_sha256=prob_fp,
+        schedule_fingerprint=sched_fp,
+        plan_steps=eff_plan,
+        fixed_nseg=fixed_nseg,
+        handover_tick=int(arena.w),
+        n_units=int(frozen_batch.n),
+        ncv=int(frozen_batch.ncv),
+        nmv=int(frozen_batch.nmv),
+        arena_class=type(arena).__name__,
+        plant_name=str(arena.plant_name),
+        seed=int(arena.seed),
+        wiring_id=list(resolved_wid),
+        wiring_roles=[dict(r) for r in resolved_roles],
+        execution_endpoints=list(resolved_endpoints),
+        slew_per_s_shape=list(slew_per_s.shape),
+        has_faults=bool(frozen_batch.faults is not None and frozen_batch.faults.n_slots > 0 and bool(frozen_batch.faults.active.any().item())),
+        has_cap=bool(frozen_batch.cap is not None and bool(frozen_batch.cap.active.any().item())),
+    )
+    if extra_metadata:
+        for mk, mv in extra_metadata.items():
+            if mk not in ("problem_sha256", "schedule_fingerprint", "schema"):
+                metadata[str(mk)] = mv
+
+    return FrozenProblem(
+        batch=frozen_batch,
+        handover_state=handover_state,
+        handover_tick=int(arena.w),
+        handover_hist=arena.hist.detach().clone(),
+        handover_archive=(arena.archive.detach().clone() if arena.archive is not None else None),
+        handover_spec=arena.spec.detach().clone(),
+        handover_prior=arena.prior.detach().clone(),
+        handover_dt=arena.dt.detach().clone(),
+        handover_cum_tgt_shift=frame_state["cum_tgt_shift"].clone(),
+        handover_snap=arena.snap.detach().clone(),
+        handover_y=arena.y.detach().clone(),
+        handover_target=arena.target.detach().clone(),
+        handover_q=arena.q.detach().clone(),
+        handover_a=arena.a.detach().clone(),
+        handover_mob=arena.mob.detach().clone(),
+        handover_zmask=arena.zmask.detach().clone(),
+        handover_rate=arena.rate.detach().clone(),
+        handover_dead=arena.dead.detach().clone(),
+        handover_pre_dead_mask=arena.pre_dead_mask.detach().clone(),
+        handover_frame_state=frame_state,
+        slew_per_s=slew_per_s,
+        row_key=row_key,
+        unit_seeds=unit_seeds,
+        plan_steps=eff_plan,
+        fixed_nseg=fixed_nseg,
+        wiring_id=resolved_wid,
+        wiring_roles=resolved_roles,
+        execution_endpoints=resolved_endpoints,
+        arena_config=arena_cfg,
+        metadata=metadata,
+    )
+
+
+@torch.no_grad()
+def generate_frozen_problem(
+    cfg: Any,
+    b: Optional[int] = None,
+    plant_name: Optional[str] = None,
+    seed: int = 0,
+    device: Any = "cpu",
+    *,
+    plan_steps: int = 96,
+    fixed_nseg: Optional[int] = None,
+    prior: str = "full",
+    history: str = "mixed",
+    mask_history: bool = False,
+    archive_k: Optional[int] = None,
+    guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast",
+    permute_slots: bool = True,
+    dv_delay_max: int = 0,
+    quiet: bool = False,
+    wrong_archive_prob: float = 0.0,
+    archive_regime_shift: bool = False,
+    industrial_drift: bool = False,
+    preserve_track_limits: bool = False,
+    wiring_id: Optional[Union[str, Sequence[str]]] = None,
+    wiring_roles: Optional[Any] = None,
+    batch: Optional[ProcessBatch] = None,
+    dims: Optional[Union[str, Sequence[int]]] = None,
+    comp_family: Optional[str] = None,
+    n_zones: int = 3,
+    topology: str = "line",
+    arena_kwargs: Optional[Mapping[str, Any]] = None,
+    extra_metadata: Optional[Mapping[str, Any]] = None,
+) -> FrozenProblem:
+    """Generate ONCE ("出一道题") and freeze a complete `FrozenProblem` for design horizon `plan_steps`.
+
+    Supports all four Hflash problem sources without plant-name branching:
+      1. Pre-built `ProcessBatch` (`batch=...`, e.g. wired/compositional batches).
+      2. Mechanistic `HflashPretrainArena` (`plant_name=...`).
+      3. Compositional conservation networks `HflashCompositionalArena` (`comp_family=...`).
+      4. Linear MIMO families `HflashLinearArena` (`dims=...`).
+    """
+    if int(plan_steps) < 1:
+        raise ValueError(f"plan_steps must be >= 1, got {plan_steps}")
+    if fixed_nseg is not None and int(fixed_nseg) < 1:
+        raise ValueError(f"fixed_nseg must be >= 1, got {fixed_nseg}")
+
+    extra_kw = dict(arena_kwargs) if arena_kwargs is not None else {}
+
+    if batch is not None:
+        if b is not None and int(b) != int(batch.n):
+            raise ValueError(f"b={b} does not match batch.n={batch.n}")
+        arena = HflashPretrainArena.from_batch(
+            cfg,
+            batch,
+            seed=seed,
+            device=device,
+            steps=int(plan_steps),
+            plan_steps=int(plan_steps),
+            prior=prior,
+            history=history,
+            mask_history=mask_history,
+            archive_k=archive_k,
+            guard_mode=guard_mode,
+            quiet=quiet,
+            wrong_archive_prob=wrong_archive_prob,
+            archive_regime_shift=archive_regime_shift,
+            industrial_drift=industrial_drift,
+            preserve_track_limits=preserve_track_limits,
+            plant_name=plant_name,
+        )
+    elif comp_family is not None:
+        if b is None or int(b) < 1:
+            raise ValueError(f"b must be a positive integer for compositional problems, got b={b}")
+        arena = HflashCompositionalArena(
+            cfg,
+            int(b),
+            comp_family=comp_family,
+            n_zones=int(n_zones),
+            topology=topology,
+            seed=seed,
+            device=device,
+            steps=int(plan_steps),
+            plan_steps=int(plan_steps),
+            fixed_nseg=fixed_nseg,
+            prior=prior,
+            history=history,
+            mask_history=mask_history,
+            archive_k=archive_k,
+            guard_mode=guard_mode,
+            permute_slots=permute_slots,
+            dv_delay_max=dv_delay_max if dv_delay_max > 0 else int(extra_kw.pop("dv_delay_max", 8)),
+            quiet=quiet,
+            wrong_archive_prob=wrong_archive_prob,
+            archive_regime_shift=archive_regime_shift,
+            industrial_drift=industrial_drift,
+            preserve_track_limits=preserve_track_limits,
+            **extra_kw,
+        )
+    elif dims is not None:
+        if b is None or int(b) < 1:
+            raise ValueError(f"b must be a positive integer for linear problems, got b={b}")
+        arena = HflashLinearArena(
+            cfg,
+            int(b),
+            dims=dims,
+            seed=seed,
+            device=device,
+            steps=int(plan_steps),
+            plan_steps=int(plan_steps),
+            fixed_nseg=fixed_nseg,
+            prior=prior,
+            history=history,
+            mask_history=mask_history,
+            archive_k=archive_k,
+            guard_mode=guard_mode,
+            permute_slots=permute_slots,
+            quiet=quiet,
+            wrong_archive_prob=wrong_archive_prob,
+            archive_regime_shift=archive_regime_shift,
+            **extra_kw,
+        )
+    else:
+        if plant_name is None or b is None or int(b) < 1:
+            raise ValueError(
+                "generate_frozen_problem requires either `batch`, `(b, plant_name)`, `(b, comp_family)`, or `(b, dims)`"
+            )
+        arena = HflashPretrainArena(
+            cfg,
+            int(b),
+            plant_name,
+            seed,
+            device,
+            steps=int(plan_steps),
+            plan_steps=int(plan_steps),
+            fixed_nseg=fixed_nseg,
+            prior=prior,
+            history=history,
+            mask_history=mask_history,
+            archive_k=archive_k,
+            guard_mode=guard_mode,
+            permute_slots=permute_slots,
+            dv_delay_max=dv_delay_max,
+            quiet=quiet,
+            wrong_archive_prob=wrong_archive_prob,
+            archive_regime_shift=archive_regime_shift,
+            industrial_drift=industrial_drift,
+            preserve_track_limits=preserve_track_limits,
+            **extra_kw,
+        )
+
+    return freeze_arena_problem(
+        arena,
+        plan_steps=int(plan_steps),
+        wiring_id=wiring_id,
+        wiring_roles=wiring_roles,
+        extra_metadata=extra_metadata,
+    )
+
+
+def _populate_arena_from_frozen_problem(
+    arena: HflashPretrainArena,
+    problem: FrozenProblem,
+    *,
+    horizon: int,
+    unit_indices: Optional[Sequence[int]] = None,
+    device: Any = None,
+) -> HflashPretrainArena:
+    """Populate an arena instance from deep clones of `problem` (zero resampling, zero parent mutation)."""
+    if int(horizon) < 1:
+        raise ValueError(f"horizon must be >= 1, got {horizon}")
+    idx_tup = _normalize_indices(problem.n_units, unit_indices)
+    n_sub = len(idx_tup)
+
+    out_dev = torch.device(problem.handover_hist.device if device is None else device)
+    sim_dev = out_dev if out_dev.type in ("cpu", "cuda") else torch.device("cpu")
+
+    ac = problem.arena_config
+    arena.b = n_sub
+    arena.plant_name = str(ac["plant_name"])
+    arena.steps = int(horizon)
+    arena.plan_steps = int(problem.plan_steps)
+    arena.fixed_nseg = int(problem.fixed_nseg)
+    arena.dev = out_dev if device is None else device
+    arena._out_dev = out_dev
+    arena._sim_dev = sim_dev
+    arena.groups = 1
+    arena.prior_mode = str(ac["prior_mode"])
+    arena.history_kind = str(ac["history_kind"])
+    arena.mask_history = bool(ac["mask_history"])
+    arena.guard_mode = ac["guard_mode"]
+    arena.window = int(ac["window"])
+    arena._spec_dim = int(ac["spec_dim"])
+    arena._bound_active_input = bool(ac["bound_active_input"])
+    arena.archive_k = int(ac["archive_k"])
+    arena.w = int(problem.handover_tick)
+    arena.seed = int(ac["seed"])
+    arena.quiet = bool(ac["quiet"])
+    arena.wrong_archive_prob = float(ac["wrong_archive_prob"])
+    arena.archive_regime_shift = bool(ac["archive_regime_shift"])
+    arena.industrial_drift = bool(ac["industrial_drift"])
+    arena.preserve_track_limits = bool(ac["preserve_track_limits"])
+
+    if isinstance(arena, HflashLinearArena):
+        arena.dims_spec = ac.get("dims_spec", (problem.ncv, problem.nmv))
+        arena.linear_meta = dict(ac.get("linear_meta", {}))
+    elif isinstance(arena, HflashCompositionalArena):
+        arena.comp_family = str(ac.get("comp_family", "thermal"))
+        arena.n_zones = int(ac.get("n_zones", 3))
+        arena.topology = str(ac.get("topology", "line"))
+
+    # Deep-clone & slice ProcessBatch and SimState without re-drawing anything.
+    sub_batch = _slice_process_batch(problem.batch, idx_tup).to(sim_dev, torch.float32)
+    sub_state = _select_sim_state(problem.handover_state, idx_tup).to(sim_dev)
+
+    arena._batch = sub_batch
+    arena._state = sub_state
+    arena.c = int(sub_batch.ncv)
+    arena.m = int(sub_batch.nmv)
+    arena._sim_k = int(problem.handover_tick)
+    arena.dynamic_spec = True
+    arena.time = 0
+
+    for fk in _FRAME_STATE_KEYS:
+        src_t = problem.handover_frame_state[fk]
+        idx_f = torch.tensor(idx_tup, dtype=torch.long, device=src_t.device)
+        setattr(arena, f"_{fk}", src_t.index_select(0, idx_f).to(device=sim_dev).clone())
+
+    idx_out = torch.tensor(idx_tup, dtype=torch.long, device=problem.handover_hist.device)
+
+    def _slice_out(t: torch.Tensor, dtype: Optional[torch.dtype] = None) -> torch.Tensor:
+        sl = t.index_select(0, idx_out.to(device=t.device))
+        return sl.to(device=out_dev, dtype=(t.dtype if dtype is None else dtype)).clone()
+
+    arena.hist = _slice_out(problem.handover_hist, torch.float32)
+    arena.archive = (
+        _slice_out(problem.handover_archive, torch.float32)
+        if problem.handover_archive is not None
+        else None
+    )
+    arena.spec = _slice_out(problem.handover_spec, torch.float32)
+    arena.prior = _slice_out(problem.handover_prior, torch.float32)
+    arena.dt = _slice_out(problem.handover_dt, torch.float32)
+    arena.snap = _slice_out(problem.handover_snap, torch.float32)
+    arena.y = _slice_out(problem.handover_y, torch.float32)
+    arena.target = _slice_out(problem.handover_target, torch.float32)
+    arena.q = _slice_out(problem.handover_q, torch.float32)
+    arena.a = _slice_out(problem.handover_a, torch.float32)
+    arena.mob = _slice_out(problem.handover_mob, torch.float32)
+    arena.zmask = _slice_out(problem.handover_zmask, torch.float32)
+    arena.rate = _slice_out(problem.handover_rate, torch.float32)
+    arena.dead = _slice_out(problem.handover_dead, torch.bool)
+    arena.pre_dead_mask = _slice_out(problem.handover_pre_dead_mask, torch.bool)
+
+    if idx_tup == tuple(range(problem.n_units)):
+        arena.pre_failed_initial = int(ac.get("pre_failed_initial", 0))
+        arena.pre_initial_tripped = int(ac.get("pre_initial_tripped", 0))
+        arena.pre_initial_fail = int(ac.get("pre_initial_fail", 0))
+        arena.pre_dead_count = int(ac.get("pre_dead_count", int(arena.pre_dead_mask.sum().item())))
+        arena.pre_dead_tripped = int(ac.get("pre_dead_tripped", int(sub_state.tripped.sum().item())))
+        arena.pre_dead_fail = int(ac.get("pre_dead_fail", int(sub_state.fail.sum().item())))
+        arena.pre_recovered_count = int(ac.get("pre_recovered_count", 0))
+    else:
+        arena.pre_dead_tripped = int(sub_state.tripped.sum().item())
+        arena.pre_dead_fail = int(sub_state.fail.sum().item())
+        arena.pre_dead_count = int(arena.pre_dead_mask.sum().item())
+        arena.pre_failed_initial = arena.pre_dead_count
+        arena.pre_initial_tripped = arena.pre_dead_tripped
+        arena.pre_initial_fail = arena.pre_dead_fail
+        arena.pre_recovered_count = 0
+
+    arena._frozen_problem_sha256 = problem.problem_sha256
+    arena._frozen_schedule_fingerprint = problem.schedule_fingerprint
+    arena._frozen_unit_indices = idx_tup
+    arena._frozen_wiring_ids = tuple(problem.wiring_id[i] for i in idx_tup)
+    arena._frozen_execution_endpoints = tuple(problem.execution_endpoints[i] for i in idx_tup)
+    arena._frozen_execution_fidelity = str(ac.get("execution_fidelity", ""))
+    arena._frozen_solver_fidelity = str(ac.get("solver_fidelity", ""))
+    arena._frozen_port_execution_modes = dict(ac.get("port_execution_modes", {}))
+    orig_uids = ac.get("unit_identities")
+    if isinstance(orig_uids, (list, tuple)) and len(orig_uids) == problem.n_units:
+        arena._frozen_unit_identities = tuple(orig_uids[i] for i in idx_tup)
+    else:
+        arena._frozen_unit_identities = None
+
+    # Initialize per-step diagnostic & command/loss breakdown buffers.
+    z_b = torch.zeros(n_sub, device=out_dev, dtype=torch.float32)
+    z_bm = torch.zeros((n_sub, arena.m), device=out_dev, dtype=torch.float32)
+    arena.last_max_viol = z_b.clone()
+    arena.last_any_viol = torch.zeros(n_sub, device=out_dev, dtype=torch.bool)
+    arena.last_econ_cost = z_b.clone()
+    arena.last_trk_term = z_b.clone()
+    arena.last_zon_term = z_b.clone()
+    arena.last_travel_pen = z_b.clone()
+    arena.last_cmd_pen = z_b.clone()
+    arena.last_raw_op_cost = z_b.clone()
+    arena.last_post_event_cost = z_b.clone()
+    arena.last_new_process_trip = z_b.clone()
+    arena.last_new_numeric_fail = z_b.clone()
+    arena.last_new_auth_exit = z_b.clone()
+    arena.last_spec_in_band_frac = z_b.clone()
+    arena.last_spec_all_in_band = z_b.clone()
+    arena.last_reachable_ref_in_band_frac = z_b.clone()
+    arena.last_reachable_ref_all_in_band = z_b.clone()
+    arena.last_requested_action = z_bm.clone()
+    arena.last_adopted_command = z_bm.clone()
+    arena.last_adopted_u = z_bm.clone()
+    arena.last_achieved_xv = z_bm.clone()
+
+    arena._init_shadow_event_tracking()
+    return arena
+
+
+@torch.no_grad()
+def slice_problem_arena(
+    problem: FrozenProblem,
+    *,
+    horizon: Optional[int] = None,
+    unit_indices: Optional[Sequence[int]] = None,
+    device: Any = None,
+    arena_cls: Optional[Type[HflashPretrainArena]] = None,
+) -> HflashPretrainArena:
+    """Create an isolated `HflashPretrainArena` viewing `problem` over `horizon` and `unit_indices`.
+
+    Observation window `horizon` and hardware batch slice `unit_indices` can vary freely (e.g.,
+    96 vs 192 vs 384, or 8 units vs 3+5 buckets) without EVER re-drawing faults, disturbances,
+    `nseg`, or wiring.
+    """
+    eff_horizon = int(problem.plan_steps if horizon is None else horizon)
+    if eff_horizon < 1:
+        raise ValueError(f"horizon must be >= 1, got {eff_horizon}")
+    cls_use = (
+        arena_cls
+        if arena_cls is not None
+        else _ARENA_CLASS_REGISTRY.get(str(problem.arena_config.get("arena_class", "")), HflashPretrainArena)
+    )
+    arena = cls_use.__new__(cls_use)
+    return _populate_arena_from_frozen_problem(
+        arena,
+        problem,
+        horizon=eff_horizon,
+        unit_indices=unit_indices,
+        device=device,
+    )
+
+
+@dataclass(frozen=True)
+class ProblemBucket:
+    """One execution bucket sliced from a `FrozenProblem` without resampling."""
+
+    bucket_index: int
+    unit_indices: tuple[int, ...]
+    arena: HflashPretrainArena
+    wiring_ids: tuple[str, ...]
+    execution_endpoints: tuple[str, ...]
+    problem_fingerprint: str
+
+
+@torch.no_grad()
+def bucket_without_resampling(
+    problem: FrozenProblem,
+    bucket_sizes: Sequence[int],
+    *,
+    horizon: Optional[int] = None,
+    order: Optional[Sequence[int]] = None,
+    device: Any = None,
+) -> list[ProblemBucket]:
+    """Partition `problem` into hardware execution buckets strictly by permuting/slicing units.
+
+    Guarantees:
+      - Every unit in `0..problem.n_units - 1` appears in exactly one bucket (zero drops/duplicates).
+      - Each unit keeps its exact single valid wiring, frozen faults/caps, frozen `nseg`, frozen
+        `slew_per_s`, and frozen handover state — ZERO resampling.
+    """
+    n_total = problem.n_units
+    sizes = [int(s) for s in bucket_sizes]
+    if not sizes or any(s < 1 for s in sizes):
+        raise ValueError(f"bucket_sizes must contain positive integers, got {bucket_sizes!r}")
+    if sum(sizes) != n_total:
+        raise ValueError(
+            f"sum(bucket_sizes)={sum(sizes)} must equal problem.n_units={n_total}"
+        )
+
+    if order is None:
+        perm = tuple(range(n_total))
+    else:
+        perm = _normalize_indices(n_total, order)
+        if len(perm) != n_total or len(set(perm)) != n_total:
+            raise ValueError(
+                f"order must be a permutation of 0..{n_total - 1}, got {order!r}"
+            )
+
+    eff_horizon = int(problem.plan_steps if horizon is None else horizon)
+    buckets: list[ProblemBucket] = []
+    pos = 0
+    for b_idx, sz in enumerate(sizes):
+        idxs = perm[pos : pos + sz]
+        pos += sz
+        arena_b = slice_problem_arena(
+            problem,
+            horizon=eff_horizon,
+            unit_indices=idxs,
+            device=device,
+        )
+        buckets.append(
+            ProblemBucket(
+                bucket_index=b_idx,
+                unit_indices=idxs,
+                arena=arena_b,
+                wiring_ids=tuple(problem.wiring_id[i] for i in idxs),
+                execution_endpoints=tuple(problem.execution_endpoints[i] for i in idxs),
+                problem_fingerprint=problem.problem_sha256,
+            )
+        )
+    return buckets
+
+
+# ---------------------------------------------------------------------------
+# Separated Replay Recording vs Policy Comparison
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class AdoptedCommandReplay:
+    """Per-tick replay explicitly separating raw policy `requested_actions` from plant-realized
+    `adopted_commands` (accepted/clipped normalized command deltas), `adopted_u`, and `achieved_xv`,
+    alongside exact `events`, `loss_breakdown`, `in_spec`, and `problem_fingerprint`."""
+
+    schema: str
+    policy_name: str
+    problem_fingerprint: str
+    schedule_fingerprint: str
+    horizon: int
+    handover_tick: int
+    unit_indices: tuple[int, ...]
+    requested_actions: torch.Tensor       # (B, H, M) float32
+    adopted_commands: torch.Tensor        # (B, H, M) float32
+    adopted_u: torch.Tensor               # (B, H, M) float32
+    achieved_xv: torch.Tensor             # (B, H, M) float32
+    write_authority: torch.Tensor         # (B, H, M) float32
+    command_clipped_mask: torch.Tensor    # (B, H, M) bool
+    scores: torch.Tensor                  # (B, H, 7) float32: [cost, iae, travel, newtrip, live, in_band, cmd_travel]
+    events: dict[str, torch.Tensor]
+    loss_breakdown: dict[str, torch.Tensor]
+    in_spec: dict[str, torch.Tensor]
+    shadow_coverage: dict[str, Any]
+    summary: dict[str, Any]
+
+
+@torch.no_grad()
+def record_adopted_replay(
+    problem: FrozenProblem,
+    policy_fn: Callable[[Any, int], torch.Tensor],
+    *,
+    horizon: Optional[int] = None,
+    unit_indices: Optional[Sequence[int]] = None,
+    policy_name: str = "policy",
+    device: Any = None,
+    reset_policy: bool = True,
+    clip_tol: float = 1e-5,
+) -> AdoptedCommandReplay:
+    """Roll `policy_fn` on an isolated slice of `problem` and record requested vs adopted commands,
+    per-tick events, loss breakdown, and in-spec compliance without mutating `problem`."""
+    eff_horizon = int(problem.plan_steps if horizon is None else horizon)
+    idx_tup = _normalize_indices(problem.n_units, unit_indices)
+    env = slice_problem_arena(
+        problem,
+        horizon=eff_horizon,
+        unit_indices=idx_tup,
+        device=device,
+    )
+    if reset_policy and hasattr(policy_fn, "reset") and callable(policy_fn.reset):
+        policy_fn.reset()
+
+    b = int(env.b)
+    m = int(env.m)
+    h = eff_horizon
+    w0 = int(env.w)
+
+    req_buf = torch.empty((b, h, m), dtype=torch.float32)
+    adopt_buf = torch.empty((b, h, m), dtype=torch.float32)
+    u_buf = torch.empty((b, h, m), dtype=torch.float32)
+    xv_buf = torch.empty((b, h, m), dtype=torch.float32)
+    auth_buf = torch.empty((b, h, m), dtype=torch.float32)
+    scores_buf = torch.empty((b, h, 7), dtype=torch.float32)
+
+    ev_proc_trip = torch.zeros((b, h), dtype=torch.bool)
+    ev_num_fail = torch.zeros((b, h), dtype=torch.bool)
+    ev_any_viol = torch.zeros((b, h), dtype=torch.bool)
+    ev_max_viol = torch.zeros((b, h), dtype=torch.float32)
+    ev_dead = torch.zeros((b, h), dtype=torch.bool)
+    ev_alive_pre = torch.zeros((b, h), dtype=torch.bool)
+    ev_cap_active = torch.zeros((b, h), dtype=torch.bool)
+    ev_fault_active = torch.zeros((b, h), dtype=torch.bool)
+    ev_writable = torch.zeros((b, h), dtype=torch.bool)
+
+    lb_total = torch.zeros((b, h), dtype=torch.float32)
+    lb_raw_op = torch.zeros((b, h), dtype=torch.float32)
+    lb_post_ev = torch.zeros((b, h), dtype=torch.float32)
+    lb_trk = torch.zeros((b, h), dtype=torch.float32)
+    lb_zon = torch.zeros((b, h), dtype=torch.float32)
+    lb_travel = torch.zeros((b, h), dtype=torch.float32)
+    lb_cmd = torch.zeros((b, h), dtype=torch.float32)
+
+    sp_frac = torch.zeros((b, h), dtype=torch.float32)
+    sp_all = torch.zeros((b, h), dtype=torch.bool)
+    rr_frac = torch.zeros((b, h), dtype=torch.float32)
+    rr_all = torch.zeros((b, h), dtype=torch.bool)
+
+    cap = env._batch.cap
+    flt = env._batch.faults
+
+    for tick in range(h):
+        k_abs = w0 + tick
+        alive_pre = (~env.dead).detach().cpu().bool()
+        mob_pre = env.mob.detach().cpu().to(torch.float32)
+        ev_alive_pre[:, tick] = alive_pre
+        auth_buf[:, tick, :] = mob_pre
+        ev_writable[:, tick] = alive_pre & (mob_pre > 0.5).any(dim=1)
+
+        if cap is not None:
+            ev_cap_active[:, tick] = cap.active_at(k_abs).any(dim=1).detach().cpu().bool()
+        if flt is not None and flt.n_slots > 0:
+            flt_on = (flt.active & (k_abs >= flt.k0) & (k_abs < flt.k0 + flt.dur)).any(dim=1)
+            ev_fault_active[:, tick] = flt_on.detach().cpu().bool()
+
+        raw_act = policy_fn(env, tick)
+        cost, metrics = env.step(raw_act)
+
+        req_cpu = env.last_requested_action.detach().cpu().to(torch.float32)
+        adp_cpu = env.last_adopted_command.detach().cpu().to(torch.float32)
+        req_buf[:, tick, :] = req_cpu
+        adopt_buf[:, tick, :] = adp_cpu
+        u_buf[:, tick, :] = env.last_adopted_u.detach().cpu().to(torch.float32)
+        xv_buf[:, tick, :] = env.last_achieved_xv.detach().cpu().to(torch.float32)
+
+        scores_buf[:, tick, 0] = cost.detach().cpu().to(torch.float32)
+        scores_buf[:, tick, 1:] = metrics.detach().cpu().to(torch.float32)
+
+        ev_proc_trip[:, tick] = (env.last_new_process_trip.detach().cpu() > 0.5)
+        ev_num_fail[:, tick] = (env.last_new_numeric_fail.detach().cpu() > 0.5)
+        ev_any_viol[:, tick] = env.last_any_viol.detach().cpu().bool()
+        ev_max_viol[:, tick] = env.last_max_viol.detach().cpu().to(torch.float32)
+        ev_dead[:, tick] = env.dead.detach().cpu().bool()
+
+        lb_total[:, tick] = cost.detach().cpu().to(torch.float32)
+        lb_raw_op[:, tick] = env.last_raw_op_cost.detach().cpu().to(torch.float32)
+        lb_post_ev[:, tick] = env.last_post_event_cost.detach().cpu().to(torch.float32)
+        lb_trk[:, tick] = env.last_trk_term.detach().cpu().to(torch.float32)
+        lb_zon[:, tick] = env.last_zon_term.detach().cpu().to(torch.float32)
+        lb_travel[:, tick] = env.last_travel_pen.detach().cpu().to(torch.float32)
+        lb_cmd[:, tick] = env.last_cmd_pen.detach().cpu().to(torch.float32)
+
+        sp_frac[:, tick] = env.last_spec_in_band_frac.detach().cpu().to(torch.float32)
+        sp_all[:, tick] = (env.last_spec_all_in_band.detach().cpu() > 0.5)
+        rr_frac[:, tick] = env.last_reachable_ref_in_band_frac.detach().cpu().to(torch.float32)
+        rr_all[:, tick] = (env.last_reachable_ref_all_in_band.detach().cpu() > 0.5)
+
+    clipped_mask = (adopt_buf - req_buf).abs() > float(clip_tol)
+    j_per_unit = scores_buf[:, :, 0].to(torch.float64).mean(dim=1)
+    dead_final = ev_dead[:, -1] if h > 0 else env.dead.detach().cpu().bool()
+    summary: dict[str, Any] = dict(
+        policy_name=str(policy_name),
+        horizon=h,
+        n_units=b,
+        mean_J=float(j_per_unit.mean().item()),
+        J_per_unit=[float(x) for x in j_per_unit.tolist()],
+        trip_count=int(dead_final.sum().item()),
+        trip_rate=float(dead_final.to(torch.float64).mean().item()),
+        live_ticks=int(ev_alive_pre.sum().item()),
+        writable_ticks=int(ev_writable.sum().item()),
+        in_spec_frac_mean=float(sp_frac.to(torch.float64).mean().item()),
+        in_spec_all_rate=float(sp_all.to(torch.float64).mean().item()),
+        mean_requested_l1=float(req_buf.abs().to(torch.float64).mean().item()),
+        mean_adopted_l1=float(adopt_buf.abs().to(torch.float64).mean().item()),
+        mean_request_adopt_gap=float((req_buf - adopt_buf).abs().to(torch.float64).mean().item()),
+        clip_fraction=float(clipped_mask.to(torch.float64).mean().item()),
+    )
+
+    return AdoptedCommandReplay(
+        schema=ADOPTED_REPLAY_SCHEMA,
+        policy_name=str(policy_name),
+        problem_fingerprint=problem.problem_sha256,
+        schedule_fingerprint=problem.schedule_fingerprint,
+        horizon=h,
+        handover_tick=w0,
+        unit_indices=idx_tup,
+        requested_actions=req_buf,
+        adopted_commands=adopt_buf,
+        adopted_u=u_buf,
+        achieved_xv=xv_buf,
+        write_authority=auth_buf,
+        command_clipped_mask=clipped_mask,
+        scores=scores_buf,
+        events=dict(
+            process_trip=ev_proc_trip,
+            numeric_fail=ev_num_fail,
+            any_viol=ev_any_viol,
+            max_viol=ev_max_viol,
+            dead=ev_dead,
+            alive_pre=ev_alive_pre,
+            cap_active=ev_cap_active,
+            fault_active=ev_fault_active,
+            writable=ev_writable,
+        ),
+        loss_breakdown=dict(
+            total_cost=lb_total,
+            raw_op_cost=lb_raw_op,
+            post_event_cost=lb_post_ev,
+            track_loss=lb_trk,
+            zone_loss=lb_zon,
+            travel_penalty=lb_travel,
+            cmd_penalty=lb_cmd,
+        ),
+        in_spec=dict(
+            spec_in_band_frac=sp_frac,
+            spec_all_in_band=sp_all,
+            reachable_ref_in_band_frac=rr_frac,
+            reachable_ref_all_in_band=rr_all,
+        ),
+        shadow_coverage=env.shadow_event_coverage(),
+        summary=summary,
+    )
+
+
+@dataclass(frozen=True)
+class PolicyComparison:
+    """Result of running multiple policies independently on the same `FrozenProblem`."""
+
+    problem_fingerprint: str
+    schedule_fingerprint: str
+    horizon: int
+    unit_indices: tuple[int, ...]
+    replays: dict[str, AdoptedCommandReplay]
+    summary: dict[str, dict[str, Any]]
+    ranking: tuple[str, ...]
+    problem_integrity_verified: bool
+
+    def __getitem__(self, key: str) -> Any:
+        if key in self.replays:
+            return self.replays[key]
+        if hasattr(self, key):
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def __contains__(self, key: object) -> bool:
+        return (key in self.replays) or (isinstance(key, str) and hasattr(self, key))
+
+
+@torch.no_grad()
+def compare_policies_on_problem(
+    problem: FrozenProblem,
+    policies: Mapping[str, Callable[[Any, int], torch.Tensor]],
+    *,
+    horizon: Optional[int] = None,
+    unit_indices: Optional[Sequence[int]] = None,
+    device: Any = None,
+    reset_policies: bool = True,
+    verify_problem_immutable: bool = True,
+) -> PolicyComparison:
+    """Evaluate every policy in `policies` independently on deep clones of `problem`'s handover state.
+
+    Guarantees zero cross-contamination between policies, identical exogenous realizations,
+    order-independence, and strict immutability of `problem`.
+    """
+    if not policies:
+        raise ValueError("compare_policies_on_problem requires at least one policy")
+    eff_horizon = int(problem.plan_steps if horizon is None else horizon)
+    idx_tup = _normalize_indices(problem.n_units, unit_indices)
+
+    sched_before, prob_before = problem.compute_live_fingerprints()
+    if verify_problem_immutable and (
+        sched_before != problem.schedule_fingerprint or prob_before != problem.problem_sha256
+    ):
+        raise RuntimeError("FrozenProblem failed integrity check BEFORE policy comparison")
+
+    replays: dict[str, AdoptedCommandReplay] = {}
+    summaries: dict[str, dict[str, Any]] = {}
+    for pname, pfn in policies.items():
+        rep = record_adopted_replay(
+            problem,
+            pfn,
+            horizon=eff_horizon,
+            unit_indices=idx_tup,
+            policy_name=str(pname),
+            device=device,
+            reset_policy=reset_policies,
+        )
+        replays[str(pname)] = rep
+        summaries[str(pname)] = dict(rep.summary)
+        if verify_problem_immutable and not problem.verify_integrity():
+            raise RuntimeError(
+                f"FrozenProblem was mutated during policy {pname!r} rollout!"
+            )
+
+    sched_after, prob_after = problem.compute_live_fingerprints()
+    integrity_ok = (
+        sched_after == sched_before == problem.schedule_fingerprint
+        and prob_after == prob_before == problem.problem_sha256
+    )
+    if verify_problem_immutable and not integrity_ok:
+        raise RuntimeError("FrozenProblem failed integrity check AFTER policy comparison")
+
+    ranking = tuple(
+        sorted(
+            summaries.keys(),
+            key=lambda k: (float(summaries[k]["mean_J"]), k),
+        )
+    )
+    return PolicyComparison(
+        problem_fingerprint=problem.problem_sha256,
+        schedule_fingerprint=problem.schedule_fingerprint,
+        horizon=eff_horizon,
+        unit_indices=idx_tup,
+        replays=replays,
+        summary=summaries,
+        ranking=ranking,
+        problem_integrity_verified=integrity_ok,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Three-Axis Coverage Ledger (`WiringCoverageLedger`)
+# ---------------------------------------------------------------------------
+class WiringCoverageLedger:
+    """Three-axis coverage ledger cleanly separating:
+      1. `by_execution_endpoint` (`direct_actuator`, `built_in_sp`, `outer_pi_sp`, `mixed`, `unknown`)
+      2. `writable_time` (ticks & seconds with active remote write authorization vs total/live ticks)
+      3. `effective_updates` (accepted plant interventions & RL gradient updates per endpoint)
+
+    Never conflates plant-presence with writable authorization or with RL gradient updates.
+    """
+
+    def __init__(self) -> None:
+        self._endpoint_stats: dict[str, dict[str, Any]] = {
+            ep: dict(
+                instances=0,
+                units_alive_at_handover=0,
+                units_completed_live=0,
+                units_tripped=0,
+                wiring_ids=set(),
+            )
+            for ep in EXECUTION_ENDPOINTS
+        }
+        self._writable_stats: dict[str, dict[str, Any]] = {
+            ep: dict(
+                writable_ticks=0,
+                live_ticks=0,
+                total_ticks=0,
+                writable_channel_ticks=0,
+                total_channel_ticks=0,
+                writable_seconds=0.0,
+                live_seconds=0.0,
+                total_seconds=0.0,
+            )
+            for ep in EXECUTION_ENDPOINTS
+        }
+        self._update_stats: dict[str, dict[str, Any]] = {
+            ep: dict(
+                accepted_interventions=0,
+                accepted_intervention_channels=0,
+                requested_interventions=0,
+                clipped_intervention_ticks=0,
+                rl_gradient_updates=0,
+                rl_gradient_update_steps=0,
+                rl_update_observations=0,
+            )
+            for ep in EXECUTION_ENDPOINTS
+        }
+
+    def record_step_batch(
+        self,
+        *,
+        execution_endpoints: Sequence[str],
+        writable_ticks: Sequence[int],
+        total_ticks: Sequence[int],
+        accepted_interventions: Sequence[int],
+        live_ticks: Optional[Sequence[int]] = None,
+        writable_channel_ticks: Optional[Sequence[int]] = None,
+        total_channel_ticks: Optional[Sequence[int]] = None,
+        accepted_intervention_channels: Optional[Sequence[int]] = None,
+        requested_interventions: Optional[Sequence[int]] = None,
+        clipped_intervention_ticks: Optional[Sequence[int]] = None,
+        rl_updated_mask: Optional[Union[torch.Tensor, Sequence[bool]]] = None,
+        rl_gradient_steps: int = 0,
+        wiring_ids: Optional[Sequence[str]] = None,
+        tripped_mask: Optional[Union[torch.Tensor, Sequence[bool]]] = None,
+        alive_at_handover: Optional[Union[torch.Tensor, Sequence[bool]]] = None,
+        dt: Optional[Union[torch.Tensor, Sequence[float]]] = None,
+    ) -> None:
+        """Record a batch of unit-level observations into all three orthogonal ledger axes."""
+        n = len(execution_endpoints)
+        if len(writable_ticks) != n or len(total_ticks) != n or len(accepted_interventions) != n:
+            raise ValueError(
+                f"Length mismatch: endpoints={n}, writable_ticks={len(writable_ticks)}, "
+                f"total_ticks={len(total_ticks)}, accepted_interventions={len(accepted_interventions)}"
+            )
+        if live_ticks is not None and len(live_ticks) != n:
+            raise ValueError(f"live_ticks length {len(live_ticks)} != {n}")
+
+        def _as_bool_list(x: Optional[Union[torch.Tensor, Sequence[bool]]]) -> Optional[list[bool]]:
+            if x is None:
+                return None
+            vals = x.detach().cpu().reshape(-1).bool().tolist() if isinstance(x, torch.Tensor) else [bool(v) for v in x]
+            if len(vals) != n:
+                raise ValueError(f"Boolean mask length {len(vals)} != {n}")
+            return vals
+
+        upd_list = _as_bool_list(rl_updated_mask)
+        trip_list = _as_bool_list(tripped_mask)
+        alive0_list = _as_bool_list(alive_at_handover)
+        dt_list: Optional[list[float]] = None
+        if dt is not None:
+            dt_list = (
+                [float(v) for v in dt.detach().cpu().reshape(-1).tolist()]
+                if isinstance(dt, torch.Tensor)
+                else [float(v) for v in dt]
+            )
+            if len(dt_list) != n:
+                raise ValueError(f"dt length {len(dt_list)} != {n}")
+
+        touched_upd_endpoints: set[str] = set()
+        for i in range(n):
+            ep = normalize_execution_endpoint(execution_endpoints[i])
+            wt = int(writable_ticks[i])
+            tt = int(total_ticks[i])
+            lt = int(live_ticks[i]) if live_ticks is not None else max(wt, 0)
+            ai = int(accepted_interventions[i])
+            if wt < 0 or tt < 0 or lt < 0 or ai < 0:
+                raise ValueError(f"Negative tick/intervention count at unit {i}")
+            if wt > tt:
+                raise ValueError(f"writable_ticks={wt} cannot exceed total_ticks={tt} at unit {i}")
+
+            es = self._endpoint_stats[ep]
+            es["instances"] += 1
+            a0 = True if alive0_list is None else bool(alive0_list[i])
+            tr = False if trip_list is None else bool(trip_list[i])
+            if a0:
+                es["units_alive_at_handover"] += 1
+            if tr:
+                es["units_tripped"] += 1
+            else:
+                es["units_completed_live"] += 1
+            if wiring_ids is not None:
+                es["wiring_ids"].add(str(wiring_ids[i]))
+
+            ws = self._writable_stats[ep]
+            ws["writable_ticks"] += wt
+            ws["live_ticks"] += lt
+            ws["total_ticks"] += tt
+            ws["writable_channel_ticks"] += int(writable_channel_ticks[i]) if writable_channel_ticks is not None else wt
+            ws["total_channel_ticks"] += int(total_channel_ticks[i]) if total_channel_ticks is not None else tt
+            dt_i = 1.0 if dt_list is None else float(dt_list[i])
+            ws["writable_seconds"] += float(wt) * dt_i
+            ws["live_seconds"] += float(lt) * dt_i
+            ws["total_seconds"] += float(tt) * dt_i
+
+            us = self._update_stats[ep]
+            us["accepted_interventions"] += ai
+            us["accepted_intervention_channels"] += (
+                int(accepted_intervention_channels[i]) if accepted_intervention_channels is not None else ai
+            )
+            us["requested_interventions"] += (
+                int(requested_interventions[i]) if requested_interventions is not None else ai
+            )
+            us["clipped_intervention_ticks"] += (
+                int(clipped_intervention_ticks[i]) if clipped_intervention_ticks is not None else 0
+            )
+            if upd_list is not None:
+                us["rl_update_observations"] += 1
+                if upd_list[i]:
+                    us["rl_gradient_updates"] += 1
+                    touched_upd_endpoints.add(ep)
+
+        if int(rl_gradient_steps) > 0:
+            for ep in touched_upd_endpoints:
+                self._update_stats[ep]["rl_gradient_update_steps"] += int(rl_gradient_steps)
+
+    def record_replay(
+        self,
+        replay: AdoptedCommandReplay,
+        problem: FrozenProblem,
+        *,
+        rl_updated_mask: Optional[Union[torch.Tensor, Sequence[bool]]] = None,
+        rl_gradient_steps: int = 0,
+        intervention_tol: float = 1e-6,
+    ) -> None:
+        """Record an `AdoptedCommandReplay` directly against its source `FrozenProblem`."""
+        idxs = replay.unit_indices
+        eps = [problem.execution_endpoints[i] for i in idxs]
+        wids = [problem.wiring_id[i] for i in idxs]
+        dt_vals = [float(problem.handover_dt[i].item()) for i in idxs]
+        alive0 = [not bool(problem.handover_pre_dead_mask[i].item()) for i in idxs]
+
+        b, h, m = replay.adopted_commands.shape
+        if len(idxs) != b:
+            raise ValueError(f"replay batch size {b} != len(unit_indices) {len(idxs)}")
+
+        alive_pre = replay.events["alive_pre"]        # (B, H) bool
+        writable_u = replay.events["writable"]        # (B, H) bool
+        dead_final = replay.events["dead"][:, -1] if h > 0 else torch.zeros(b, dtype=torch.bool)
+        auth_ch = (replay.write_authority > 0.5) & alive_pre[:, :, None]  # (B, H, M)
+
+        # Count active MV channel ticks using problem's frozen mvm mask per unit.
+        mvm_sub = problem.batch.c["mvm"][list(idxs)].detach().cpu() > 0.5  # (B, M)
+        tot_ch_per_unit = [int(mvm_sub[i].sum().item()) * h for i in range(b)]
+
+        adp_nz_ch = replay.adopted_commands.abs() > float(intervention_tol)   # (B, H, M)
+        req_nz_ch = replay.requested_actions.abs() > float(intervention_tol)  # (B, H, M)
+        adp_nz_tick = adp_nz_ch.any(dim=2)                                    # (B, H)
+        req_nz_tick = req_nz_ch.any(dim=2)                                    # (B, H)
+        clip_tick = replay.command_clipped_mask.any(dim=2)                    # (B, H)
+
+        self.record_step_batch(
+            execution_endpoints=eps,
+            writable_ticks=[int(writable_u[i].sum().item()) for i in range(b)],
+            live_ticks=[int(alive_pre[i].sum().item()) for i in range(b)],
+            total_ticks=[h] * b,
+            writable_channel_ticks=[int(auth_ch[i].sum().item()) for i in range(b)],
+            total_channel_ticks=tot_ch_per_unit,
+            accepted_interventions=[int(adp_nz_tick[i].sum().item()) for i in range(b)],
+            accepted_intervention_channels=[int(adp_nz_ch[i].sum().item()) for i in range(b)],
+            requested_interventions=[int(req_nz_tick[i].sum().item()) for i in range(b)],
+            clipped_intervention_ticks=[int(clip_tick[i].sum().item()) for i in range(b)],
+            rl_updated_mask=rl_updated_mask,
+            rl_gradient_steps=rl_gradient_steps,
+            wiring_ids=wids,
+            tripped_mask=dead_final,
+            alive_at_handover=alive0,
+            dt=dt_vals,
+        )
+
+    def merge(self, other: "WiringCoverageLedger") -> "WiringCoverageLedger":
+        """Combine `other` into a new `WiringCoverageLedger` (additive across all three axes)."""
+        out = WiringCoverageLedger()
+        for src in (self, other):
+            for ep in EXECUTION_ENDPOINTS:
+                for k in ("instances", "units_alive_at_handover", "units_completed_live", "units_tripped"):
+                    out._endpoint_stats[ep][k] += int(src._endpoint_stats[ep][k])
+                out._endpoint_stats[ep]["wiring_ids"].update(src._endpoint_stats[ep]["wiring_ids"])
+                for k in (
+                    "writable_ticks",
+                    "live_ticks",
+                    "total_ticks",
+                    "writable_channel_ticks",
+                    "total_channel_ticks",
+                ):
+                    out._writable_stats[ep][k] += int(src._writable_stats[ep][k])
+                for k in ("writable_seconds", "live_seconds", "total_seconds"):
+                    out._writable_stats[ep][k] += float(src._writable_stats[ep][k])
+                for k in (
+                    "accepted_interventions",
+                    "accepted_intervention_channels",
+                    "requested_interventions",
+                    "clipped_intervention_ticks",
+                    "rl_gradient_updates",
+                    "rl_gradient_update_steps",
+                    "rl_update_observations",
+                ):
+                    out._update_stats[ep][k] += int(src._update_stats[ep][k])
+        return out
+
+    @property
+    def by_execution_endpoint(self) -> dict[str, dict[str, Any]]:
+        """Axis 1: Real execution endpoint instance & liveness distribution."""
+        out: dict[str, dict[str, Any]] = {}
+        for ep in EXECUTION_ENDPOINTS:
+            s = self._endpoint_stats[ep]
+            wids = sorted(s["wiring_ids"])
+            out[ep] = dict(
+                instances=int(s["instances"]),
+                units_alive_at_handover=int(s["units_alive_at_handover"]),
+                units_completed_live=int(s["units_completed_live"]),
+                units_tripped=int(s["units_tripped"]),
+                unique_wiring_ids=wids,
+                n_unique_wirings=len(wids),
+            )
+        return out
+
+    @property
+    def writable_time(self) -> dict[str, dict[str, Any]]:
+        """Axis 2: Remote write authorization exposure (ticks & seconds) per execution endpoint."""
+        out: dict[str, dict[str, Any]] = {}
+        for ep in EXECUTION_ENDPOINTS:
+            w = self._writable_stats[ep]
+            wt = int(w["writable_ticks"])
+            lt = int(w["live_ticks"])
+            tt = int(w["total_ticks"])
+            out[ep] = dict(
+                writable_ticks=wt,
+                live_ticks=lt,
+                total_ticks=tt,
+                writable_channel_ticks=int(w["writable_channel_ticks"]),
+                total_channel_ticks=int(w["total_channel_ticks"]),
+                writable_seconds=round(float(w["writable_seconds"]), 6),
+                live_seconds=round(float(w["live_seconds"]), 6),
+                total_seconds=round(float(w["total_seconds"]), 6),
+                writable_fraction_of_total=(round(wt / float(tt), 6) if tt > 0 else None),
+                writable_fraction_of_live=(round(wt / float(lt), 6) if lt > 0 else None),
+            )
+        return out
+
+    @property
+    def effective_updates(self) -> dict[str, dict[str, Any]]:
+        """Axis 3: Accepted plant interventions & RL gradient updates per execution endpoint."""
+        out: dict[str, dict[str, Any]] = {}
+        for ep in EXECUTION_ENDPOINTS:
+            u = self._update_stats[ep]
+            wt = int(self._writable_stats[ep]["writable_ticks"])
+            ai = int(u["accepted_interventions"])
+            ri = int(u["requested_interventions"])
+            out[ep] = dict(
+                accepted_interventions=ai,
+                accepted_intervention_channels=int(u["accepted_intervention_channels"]),
+                requested_interventions=ri,
+                clipped_intervention_ticks=int(u["clipped_intervention_ticks"]),
+                rl_gradient_updates=int(u["rl_gradient_updates"]),
+                rl_gradient_update_steps=int(u["rl_gradient_update_steps"]),
+                rl_update_observations=int(u["rl_update_observations"]),
+                effective_intervention_rate=(round(ai / float(wt), 6) if wt > 0 else None),
+                acceptance_ratio=(round(ai / float(ri), 6) if ri > 0 else None),
+            )
+        return out
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize the complete 3-axis ledger to a JSON-safe dictionary with conserved totals."""
+        by_ep = self.by_execution_endpoint
+        wt_ep = self.writable_time
+        up_ep = self.effective_updates
+        tot_wt = sum(wt_ep[ep]["writable_ticks"] for ep in EXECUTION_ENDPOINTS)
+        tot_lt = sum(wt_ep[ep]["live_ticks"] for ep in EXECUTION_ENDPOINTS)
+        tot_tt = sum(wt_ep[ep]["total_ticks"] for ep in EXECUTION_ENDPOINTS)
+        tot_ai = sum(up_ep[ep]["accepted_interventions"] for ep in EXECUTION_ENDPOINTS)
+        tot_ri = sum(up_ep[ep]["requested_interventions"] for ep in EXECUTION_ENDPOINTS)
+        tot_rl = sum(up_ep[ep]["rl_gradient_updates"] for ep in EXECUTION_ENDPOINTS)
+        return dict(
+            schema=WIRING_COVERAGE_SCHEMA,
+            by_execution_endpoint=by_ep,
+            writable_time=wt_ep,
+            effective_updates=up_ep,
+            totals=dict(
+                instances=sum(by_ep[ep]["instances"] for ep in EXECUTION_ENDPOINTS),
+                units_alive_at_handover=sum(by_ep[ep]["units_alive_at_handover"] for ep in EXECUTION_ENDPOINTS),
+                units_completed_live=sum(by_ep[ep]["units_completed_live"] for ep in EXECUTION_ENDPOINTS),
+                units_tripped=sum(by_ep[ep]["units_tripped"] for ep in EXECUTION_ENDPOINTS),
+                writable_ticks=tot_wt,
+                live_ticks=tot_lt,
+                total_ticks=tot_tt,
+                writable_fraction_of_total=(round(tot_wt / float(tot_tt), 6) if tot_tt > 0 else None),
+                writable_fraction_of_live=(round(tot_wt / float(tot_lt), 6) if tot_lt > 0 else None),
+                accepted_interventions=tot_ai,
+                requested_interventions=tot_ri,
+                rl_gradient_updates=tot_rl,
+            ),
+        )
+
+
+__all__ = [
+    "ADOPTED_REPLAY_SCHEMA",
+    "EXECUTION_ENDPOINTS",
+    "PROBLEM_SLICE_SCHEMA",
+    "WIRING_COVERAGE_SCHEMA",
+    "AdoptedCommandReplay",
+    "FrozenProblem",
+    "PolicyComparison",
+    "ProblemBucket",
+    "WiringCoverageLedger",
+    "bucket_without_resampling",
+    "compare_policies_on_problem",
+    "compute_problem_sha256",
+    "compute_schedule_fingerprint",
+    "freeze_arena_problem",
+    "generate_frozen_problem",
+    "normalize_execution_endpoint",
+    "record_adopted_replay",
+    "resolve_unit_execution_endpoints",
+    "resolve_unit_wiring_ids",
+    "resolve_unit_wiring_roles",
+    "sample_single_wiring_per_instance",
+    "slice_problem_arena",
+]

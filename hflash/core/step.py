@@ -1,7 +1,8 @@
 """Public functional stepping API for hflash (`reset`, `resume`, `observe`, `step`, `step_pure`)."""
 from __future__ import annotations
 
-from typing import Literal
+from dataclasses import fields
+from typing import Literal, Optional, Union
 
 import torch
 
@@ -43,7 +44,7 @@ def reset(batch: ProcessBatch, *, calm: bool = False) -> SimState:
     mx0 = s["mx"] if "mx" in s else torch.zeros(n, 1, dtype=f, device=dev)
     alo0, ahi0 = batch.allowance_from_task(s0, t0, 0)
 
-    return SimState(
+    st = SimState(
         u=s["u"].clone(),
         prev_u=(s["un"] * c["mvm"]).clone(),
         ua=s["un"].clone(),
@@ -87,6 +88,11 @@ def reset(batch: ProcessBatch, *, calm: bool = False) -> SimState:
         phi_hist=phi0[:, None].expand(n, dmax + 1).contiguous(),
         mv_sat=torch.zeros(n, nmv, dtype=f, device=dev),
     )
+    if batch.wiring_spec is not None:
+        from hflash.wiring import init_wiring_state
+
+        st = st.replace(wiring_state=init_wiring_state(batch, st))
+    return st
 
 
 @torch.no_grad()
@@ -100,7 +106,8 @@ def resume(batch: ProcessBatch, state: SimState, *, calm: bool = False) -> SimSt
     if bool(f.any()):
         rest = reset(batch, calm=calm)
         merged = {}
-        for field_name in st.__dataclass_fields__:
+        for fld in fields(st):
+            field_name = fld.name
             v_cur = getattr(st, field_name)
             v_rst = getattr(rest, field_name)
             if v_cur is None or v_rst is None:
@@ -108,7 +115,14 @@ def resume(batch: ProcessBatch, state: SimState, *, calm: bool = False) -> SimSt
                 continue
             mv = f.to(v_cur.device).view(-1, *([1] * (v_cur.ndim - 1)))
             merged[field_name] = torch.where(mv, v_rst, v_cur)
-        st = SimState(**merged)
+        ws_merged = st.wiring_state
+        if st.wiring_state is not None and rest.wiring_state is not None:
+            from hflash.wiring import WiringSimState
+
+            ws_merged = WiringSimState.where(f, rest.wiring_state, st.wiring_state)
+        elif rest.wiring_state is not None:
+            ws_merged = rest.wiring_state
+        st = SimState(**merged, wiring_state=ws_merged)
     return st
 
 
@@ -178,6 +192,8 @@ def observe(
     *,
     apply_phys_map: bool = True,
     obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
+    readback_mask: Optional[torch.Tensor] = None,
+    mask_readback: bool = False,
 ) -> Obs:
     """Construct the semantic public observation `Obs` at decision `k`.
 
@@ -227,6 +243,40 @@ def observe(
             mv_sat_pub = torch.zeros_like(state.u)
             mv_ach_known_pub = torch.zeros_like(state.u)
             mv_prev_ach_known_pub = torch.zeros_like(state.u)
+        if batch.wiring_spec is not None or readback_mask is not None or mask_readback:
+            from hflash.wiring import compute_wired_readback
+
+            if batch.wiring_spec is not None and state.wiring_state is not None:
+                rb_val, rb_valid = compute_wired_readback(
+                    batch, state, readback_mask=readback_mask, mask_readback=mask_readback
+                )
+                if cap is None:
+                    mv_ach_pub = torch.where(rb_valid, rb_val, state.u)
+                    mv_ach_known_pub = rb_valid.to(state.u.dtype) * c["mvm"]
+                    mv_prev_ach_known_pub = mv_ach_known_pub if k > 0 else torch.zeros_like(mv_ach_known_pub)
+                elif mask_readback or readback_mask is not None:
+                    mv_ach_pub = torch.where(rb_valid, mv_ach_pub, state.u)
+                    mv_prev_ach_pub = torch.where(rb_valid, mv_prev_ach_pub, state.prev_u)
+                    mv_sat_pub = torch.where(rb_valid, mv_sat_pub, torch.zeros_like(mv_sat_pub))
+                    mv_ach_known_pub = mv_ach_known_pub * rb_valid.to(state.u.dtype)
+                    mv_prev_ach_known_pub = mv_prev_ach_known_pub * rb_valid.to(state.u.dtype)
+            elif mask_readback:
+                mv_ach_pub = state.u
+                mv_prev_ach_pub = state.prev_u
+                mv_sat_pub = torch.zeros_like(state.u)
+                mv_ach_known_pub = torch.zeros_like(state.u)
+                mv_prev_ach_known_pub = torch.zeros_like(state.u)
+            elif readback_mask is not None:
+                rm = torch.as_tensor(readback_mask, dtype=torch.bool, device=state.u.device)
+                if rm.ndim == 0:
+                    rm = rm.expand_as(state.u)
+                elif rm.ndim == 1:
+                    rm = rm[None, :].expand_as(state.u) if rm.shape[0] == state.u.shape[1] else rm[:, None].expand_as(state.u)
+                mv_ach_pub = torch.where(rm, state.u, mv_ach_pub)
+                mv_prev_ach_pub = torch.where(rm, state.prev_u, mv_prev_ach_pub)
+                mv_sat_pub = torch.where(rm, torch.zeros_like(mv_sat_pub), mv_sat_pub)
+                mv_ach_known_pub = torch.where(rm, torch.zeros_like(mv_ach_known_pub), mv_ach_known_pub)
+                mv_prev_ach_known_pub = torch.where(rm, torch.zeros_like(mv_prev_ach_known_pub), mv_prev_ach_known_pub)
 
     lo_act_pub: Optional[torch.Tensor] = None
     hi_act_pub: Optional[torch.Tensor] = None
@@ -296,7 +346,7 @@ def observe(
 
 
 @torch.no_grad()
-def step(
+def _step_unwired(
     batch: ProcessBatch,
     state: SimState,
     action: torch.Tensor,
@@ -308,20 +358,6 @@ def step(
     delay_mode: Literal["instantaneous", "plug_flow"] = "instantaneous",
     trip_check: Literal["endpoint", "intra_step"] = "endpoint",
 ) -> tuple[SimState, StepOut]:
-    """Advance one decision step `k -> k+1` under `torch.no_grad()`.
-
-    Args:
-        batch: ProcessBatch of B episodes.
-        state: current SimState (never mutated in place).
-        action: (B, nmv) move commands in [-1, 1] of slew limit (in public permuted order if
-                `batch.mv_perm` is set and `unpermute=True`).
-        k: current decision index.
-        guard_mode: mechanistic ROS2 accuracy guard mode ('adaptive' | 'adaptive_fast' | 'static_guarded' | 'fixed').
-        calm: if True, zeroes stochastic step noise (deterministic scheduled events & FaultSpec remain active).
-        unpermute: if True (default) and `batch.mv_perm` is set, maps `action` back to canonical plant order.
-        delay_mode: 'instantaneous' (v1 default, `dead / phi`) or 'plug_flow' (monotone cumulative-distance transport).
-        trip_check: 'endpoint' (v1 default, sampled at end of decision) or 'intra_step' (continuous intra-step interlock check).
-    """
     if unpermute and batch.mv_perm is not None:
         inv = batch._mv_perm_inv
         if inv is not None and isinstance(action, torch.Tensor) and action.device == inv.device:
@@ -371,10 +407,10 @@ def step(
 
 
 @torch.no_grad()
-def step_pure(
+def step(
     batch: ProcessBatch,
     state: SimState,
-    action: torch.Tensor,
+    action: Optional[torch.Tensor],
     k: int,
     guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive",
     calm: bool = False,
@@ -382,6 +418,62 @@ def step_pure(
     unpermute: bool = True,
     delay_mode: Literal["instantaneous", "plug_flow"] = "instantaneous",
     trip_check: Literal["endpoint", "intra_step"] = "endpoint",
+    command_mode: Literal["delta", "absolute"] = "delta",
+    command_mask: Optional[torch.Tensor] = None,
+    valid_until_tick: Optional[Union[int, torch.Tensor]] = None,
+) -> tuple[SimState, StepOut]:
+    """Advance one decision step `k -> k+1` under `torch.no_grad()`.
+
+    When `batch.wiring_spec is None` (default), executes the zero-overhead unwired kernel bit-identically.
+    When `batch.wiring_spec is not None`, dispatches cleanly to `hflash.wiring.step_wired`, which delegates
+    all physical plant integration back to `_step_unwired` / `step_linear`.
+    """
+    if batch.wiring_spec is not None:
+        from hflash.wiring import step_wired
+
+        return step_wired(
+            batch,
+            state,
+            action,
+            k,
+            command_mode=command_mode,
+            command_mask=command_mask,
+            valid_until_tick=valid_until_tick,
+            guard_mode=guard_mode,
+            calm=calm,
+            unpermute=unpermute,
+            delay_mode=delay_mode,
+            trip_check=trip_check,
+        )
+    assert action is not None, "action tensor is required when batch.wiring_spec is None"
+    return _step_unwired(
+        batch,
+        state,
+        action,
+        k,
+        guard_mode=guard_mode,
+        calm=calm,
+        unpermute=unpermute,
+        delay_mode=delay_mode,
+        trip_check=trip_check,
+    )
+
+
+@torch.no_grad()
+def step_pure(
+    batch: ProcessBatch,
+    state: SimState,
+    action: Optional[torch.Tensor],
+    k: int,
+    guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive",
+    calm: bool = False,
+    *,
+    unpermute: bool = True,
+    delay_mode: Literal["instantaneous", "plug_flow"] = "instantaneous",
+    trip_check: Literal["endpoint", "intra_step"] = "endpoint",
+    command_mode: Literal["delta", "absolute"] = "delta",
+    command_mask: Optional[torch.Tensor] = None,
+    valid_until_tick: Optional[Union[int, torch.Tensor]] = None,
 ) -> tuple[SimState, StepOut]:
     """Referentially transparent counterfactual step (zero side effects on `batch` or `state`).
 
@@ -399,4 +491,7 @@ def step_pure(
         unpermute=unpermute,
         delay_mode=delay_mode,
         trip_check=trip_check,
+        command_mode=command_mode,
+        command_mask=command_mask,
+        valid_until_tick=valid_until_tick,
     )
