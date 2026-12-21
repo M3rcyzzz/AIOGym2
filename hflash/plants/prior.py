@@ -3276,6 +3276,352 @@ def draw_field(
     return c, u_peak
 
 
+# ---------------------------------------------------------------- handover-anchored 5-regime event timing (#558)
+EVENT_REGIME_NAMES: tuple[str, ...] = (
+    "history_only",
+    "straddle_handover",
+    "post_handover_release",
+    "post_handover_sustained",
+    "no_event_control",
+)
+EVENT_REGIME_HISTORY_ONLY: int = 0
+EVENT_REGIME_STRADDLE_HANDOVER: int = 1
+EVENT_REGIME_POST_HANDOVER_RELEASE: int = 2
+EVENT_REGIME_POST_HANDOVER_SUSTAINED: int = 3
+EVENT_REGIME_NO_EVENT_CONTROL: int = 4
+
+_CAP_REGIME_PROBS: tuple[float, ...] = (0.20, 0.30, 0.25, 0.15, 0.10)
+_FAULT_REGIME_PROBS: tuple[float, ...] = (0.15, 0.30, 0.25, 0.20, 0.10)
+
+
+def _validate_event_phase_mode(event_phase_mode: str) -> str:
+    mode = str(event_phase_mode)
+    if mode not in ("legacy", "five_regime"):
+        raise ValueError(f"event_phase_mode must be 'legacy' or 'five_regime', got {event_phase_mode!r}")
+    return mode
+
+
+def _draw_five_regime_schedule(
+    r_phase: Rng,
+    n: int,
+    *,
+    anchor_tick: int,
+    rollout_horizon: Optional[int],
+    probs: Sequence[float],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, int]]:
+    """Sample handover-anchored 5-regime `(regime, k0, dur, bounds)` on CPU via an independent RNG (#558)."""
+    W = max(0, int(anchor_tick))
+    H = max(32, int(rollout_horizon if rollout_horizon is not None else 96))
+    reg = r_phase.cat(n, probs)
+
+    # Cold-start / short-prehistory remapping so regime labels always match realized timing.
+    if W <= 20:
+        reg = torch.where(
+            (reg == EVENT_REGIME_HISTORY_ONLY) | (reg == EVENT_REGIME_STRADDLE_HANDOVER),
+            torch.full_like(reg, EVENT_REGIME_POST_HANDOVER_RELEASE),
+            reg,
+        )
+    elif W <= 40:
+        reg = torch.where(
+            reg == EVENT_REGIME_HISTORY_ONLY,
+            torch.full_like(reg, EVENT_REGIME_POST_HANDOVER_RELEASE),
+            reg,
+        )
+
+    # 0: history_only (W > 40)
+    if W > 40:
+        h_dur_hi = max(12, min(120, W - 20))
+        h_dur_lo = min(40, max(12, h_dur_hi // 2))
+        dur_hist = r_phase.randint(h_dur_lo, h_dur_hi, n)
+        k0_hist_max = (W - 8 - dur_hist).clamp_min(1)
+        k0_hist_min = torch.minimum(torch.full_like(k0_hist_max, 10), k0_hist_max)
+        span_h = (k0_hist_max - k0_hist_min + 1).clamp_min(1).to(F)
+        k0_hist = (k0_hist_min + (r_phase.u(n) * span_h).floor().long()).clamp_max(k0_hist_max)
+    else:
+        k0_hist = torch.zeros(n, dtype=torch.long)
+        dur_hist = torch.ones(n, dtype=torch.long)
+
+    # 1: straddle_handover (W > 20)
+    str_k0_lo = max(10, W - 80)
+    str_k0_hi = max(str_k0_lo, W - 4)
+    str_end_hi_lim = W + (max(20, H - 16) if H >= 36 else max(16, H - 12))
+    str_end_lo = min(W + max(12, H // 4), str_end_hi_lim)
+    str_end_hi = max(str_end_lo, str_end_hi_lim)
+    if W > 20:
+        k0_str = r_phase.randint(str_k0_lo, str_k0_hi, n)
+        end_str = r_phase.randint(str_end_lo, str_end_hi, n)
+        dur_str = (end_str - k0_str).clamp_min(1)
+    else:
+        k0_str = torch.zeros(n, dtype=torch.long)
+        dur_str = torch.ones(n, dtype=torch.long)
+
+    # 2: post_handover_release
+    if W == 0:
+        rel_k0_lo = 8
+        rel_k0_hi = max(rel_k0_lo, H // 3)
+        rel_end_hi = max(rel_k0_hi + 8, H - 16) if H >= 40 else max(rel_k0_hi + 6, H - 10)
+        rel_min_dur = max(16, H // 4) if H >= 40 else max(8, min(16, H // 4))
+    else:
+        rel_k0_lo = W + 4
+        rel_k0_hi = W + max(8, H // 3)
+        rel_end_hi = W + (max(24, H - 16) if H >= 40 else max(20, H - 10))
+        rel_min_dur = max(16, H // 4) if H >= 40 else max(8, min(16, H // 4))
+    k0_rel = r_phase.randint(rel_k0_lo, rel_k0_hi, n)
+    end_rel_lo = torch.minimum(k0_rel + rel_min_dur, torch.full_like(k0_rel, rel_end_hi))
+    span_rel = (rel_end_hi - end_rel_lo + 1).clamp_min(1).to(F)
+    end_rel = (end_rel_lo + (r_phase.u(n) * span_rel).floor().long()).clamp_max(rel_end_hi)
+    dur_rel = (end_rel - k0_rel).clamp_min(1)
+
+    # 3: post_handover_sustained
+    sus_k0_lo = W + 4
+    sus_k0_hi = W + max(8, H // 2)
+    k0_sus = r_phase.randint(sus_k0_lo, sus_k0_hi, n)
+    dur_sus = torch.full((n,), H + 40, dtype=torch.long)
+
+    k0 = torch.zeros(n, dtype=torch.long)
+    dur = torch.ones(n, dtype=torch.long)
+    k0 = torch.where(reg == EVENT_REGIME_HISTORY_ONLY, k0_hist, k0)
+    dur = torch.where(reg == EVENT_REGIME_HISTORY_ONLY, dur_hist, dur)
+    k0 = torch.where(reg == EVENT_REGIME_STRADDLE_HANDOVER, k0_str, k0)
+    dur = torch.where(reg == EVENT_REGIME_STRADDLE_HANDOVER, dur_str, dur)
+    k0 = torch.where(reg == EVENT_REGIME_POST_HANDOVER_RELEASE, k0_rel, k0)
+    dur = torch.where(reg == EVENT_REGIME_POST_HANDOVER_RELEASE, dur_rel, dur)
+    k0 = torch.where(reg == EVENT_REGIME_POST_HANDOVER_SUSTAINED, k0_sus, k0)
+    dur = torch.where(reg == EVENT_REGIME_POST_HANDOVER_SUSTAINED, dur_sus, dur)
+
+    bounds = dict(
+        W=W,
+        H=H,
+        str_k0_lo=str_k0_lo,
+        str_k0_hi=str_k0_hi,
+        str_end_lo=str_end_lo,
+        str_end_hi=str_end_hi,
+        rel_k0_lo=rel_k0_lo,
+        rel_k0_hi=rel_k0_hi,
+        rel_end_hi=rel_end_hi,
+        sus_k0_lo=sus_k0_lo,
+        sus_k0_hi=sus_k0_hi,
+    )
+    return reg, k0, dur, bounds
+
+
+def reanchor_cap_spec_five_regime(
+    cap_spec: CapSpec,
+    *,
+    seed: int,
+    anchor_tick: int,
+    rollout_horizon: Optional[int] = None,
+    probs: Sequence[float] = _CAP_REGIME_PROBS,
+) -> tuple[CapSpec, torch.Tensor]:
+    """Re-anchor an existing `CapSpec` onto the 5-regime handover schedule using an independent RNG (#558)."""
+    dev = cap_spec.active.device
+    dt = cap_spec.cap_lo.dtype
+    cap_cpu = cap_spec.to("cpu")
+    n = int(cap_cpu.active.shape[0])
+    has_cap = cap_cpu.active.any(dim=1)
+    r_phase = Rng((((int(seed) ^ 0x558A7C1) + 0x9E3779B9) & ((1 << 63) - 1)), device="cpu", dtype=F)
+    reg_raw, k0_u, dur_u, _ = _draw_five_regime_schedule(
+        r_phase,
+        n,
+        anchor_tick=int(anchor_tick),
+        rollout_horizon=rollout_horizon,
+        probs=probs,
+    )
+    cap_regime = torch.where(has_cap, reg_raw, torch.full_like(reg_raw, -1))
+    is_ctrl = cap_regime == EVENT_REGIME_NO_EVENT_CONTROL
+    act_new = cap_cpu.active & (~is_ctrl[:, None])
+    k0_new = torch.where(act_new, k0_u[:, None].expand_as(cap_cpu.k0), torch.zeros_like(cap_cpu.k0))
+    dur_new = torch.where(act_new, dur_u[:, None].expand_as(cap_cpu.dur), torch.ones_like(cap_cpu.dur))
+    out_cap = CapSpec(
+        active=act_new,
+        k0=k0_new,
+        dur=dur_new,
+        cap_lo=cap_cpu.cap_lo,
+        cap_hi=cap_cpu.cap_hi,
+        expose_obs=cap_cpu.expose_obs,
+        narrow_lim=cap_cpu.narrow_lim,
+    ).to(dev, dt)
+    return out_cap, cap_regime
+
+
+def reanchor_fault_spec_five_regime(
+    fault_spec: FaultSpec,
+    *,
+    seed: int,
+    anchor_tick: int,
+    rollout_horizon: Optional[int] = None,
+    probs: Sequence[float] = _FAULT_REGIME_PROBS,
+) -> tuple[FaultSpec, torch.Tensor]:
+    """Re-anchor an existing `FaultSpec` onto the 5-regime handover schedule using an independent RNG (#558)."""
+    dev = fault_spec.active.device
+    dt = fault_spec.param.dtype
+    fs_cpu = fault_spec.to("cpu")
+    n, f_slots = int(fs_cpu.active.shape[0]), int(fs_cpu.active.shape[1])
+    has_flt = fs_cpu.active.any(dim=1)
+    r_phase = Rng((int(seed) ^ 0x558A7C1) & ((1 << 63) - 1), device="cpu", dtype=F)
+    reg_raw, k0_u, dur_u, bnd = _draw_five_regime_schedule(
+        r_phase,
+        n,
+        anchor_tick=int(anchor_tick),
+        rollout_horizon=rollout_horizon,
+        probs=probs,
+    )
+    fault_regime = torch.where(has_flt, reg_raw, torch.full_like(reg_raw, -1))
+    is_ctrl = fault_regime == EVENT_REGIME_NO_EVENT_CONTROL
+    act_new = fs_cpu.active & (~is_ctrl[:, None])
+    k0_new = torch.zeros_like(fs_cpu.k0)
+    dur_new = torch.ones_like(fs_cpu.dur)
+
+    W = bnd["W"]
+    H = bnd["H"]
+    is_hist = fault_regime == EVENT_REGIME_HISTORY_ONLY
+    is_str = fault_regime == EVENT_REGIME_STRADDLE_HANDOVER
+    is_rel = fault_regime == EVENT_REGIME_POST_HANDOVER_RELEASE
+    is_sus = fault_regime == EVENT_REGIME_POST_HANDOVER_SUSTAINED
+
+    for s_i in range(f_slots):
+        s_act = act_new[:, s_i]
+        if s_i == 0:
+            k_s = k0_u
+            d_s = dur_u
+        else:
+            jit_k = r_phase.randint(-8, 10, n)
+            jit_e = r_phase.randint(-6, 6, n)
+            # Keep secondary concurrent slots inside the exact same regime envelope!
+            k_h = (k0_u + jit_k).clamp(1, max(1, W - 16))
+            e_h = (k_h + dur_u + jit_e).clamp(min=1, max=max(2, W - 8))
+            e_h = torch.maximum(e_h, k_h + 1)
+            d_h = (e_h - k_h).clamp_min(1)
+
+            k_st = (k0_u + jit_k).clamp(bnd["str_k0_lo"], bnd["str_k0_hi"])
+            e_st = (k0_u + dur_u + jit_e).clamp(bnd["str_end_lo"], bnd["str_end_hi"])
+            d_st = (e_st - k_st).clamp_min(1)
+
+            k_rl = (k0_u + jit_k.clamp_min(0)).clamp(bnd["rel_k0_lo"], bnd["rel_k0_hi"])
+            e_rl = (k0_u + dur_u + jit_e).clamp_max(bnd["rel_end_hi"])
+            e_rl = torch.maximum(e_rl, torch.minimum(k_rl + 8, torch.full_like(k_rl, bnd["rel_end_hi"])))
+            d_rl = (e_rl - k_rl).clamp_min(1)
+
+            k_su = (k0_u + jit_k.clamp_min(0)).clamp(bnd["sus_k0_lo"], bnd["sus_k0_hi"])
+            d_su = torch.full((n,), H + 40, dtype=torch.long)
+
+            k_s = torch.where(is_hist, k_h, torch.where(is_str, k_st, torch.where(is_rel, k_rl, k_su)))
+            d_s = torch.where(is_hist, d_h, torch.where(is_str, d_st, torch.where(is_rel, d_rl, d_su)))
+        k0_new[:, s_i] = torch.where(s_act, k_s, k0_new[:, s_i])
+        dur_new[:, s_i] = torch.where(s_act, d_s, dur_new[:, s_i])
+
+    out_fs = FaultSpec(
+        active=act_new,
+        kind=fs_cpu.kind,
+        row_mask=fs_cpu.row_mask,
+        mv_mask=fs_cpu.mv_mask,
+        k0=k0_new,
+        dur=dur_new,
+        param=fs_cpu.param,
+        flagged=fs_cpu.flagged,
+    ).to(dev, dt)
+    return out_fs, fault_regime
+
+
+def _summarize_cap_fault_schedule_meta(
+    n: int,
+    *,
+    anchor_tick: Optional[int],
+    rollout_horizon: Optional[int],
+    episode_horizon: int,
+    phase_mode: str,
+    cap_spec: Optional[CapSpec],
+    fault_spec: Optional[FaultSpec],
+    cap_regime: Optional[torch.Tensor],
+    fault_regime: Optional[torch.Tensor],
+) -> dict[str, Any]:
+    """Build compact (<2 KB) CPU `batch.meta['event_schedule']` metadata (#558)."""
+    cap_reg_t = cap_regime.detach().cpu().to(torch.int16) if cap_regime is not None else torch.full((n,), -1, dtype=torch.int16)
+    flt_reg_t = fault_regime.detach().cpu().to(torch.int16) if fault_regime is not None else torch.full((n,), -1, dtype=torch.int16)
+
+    if cap_spec is not None:
+        ca = cap_spec.active.detach().cpu()
+        ck = cap_spec.k0.detach().cpu()
+        cd = cap_spec.dur.detach().cpu()
+        cap_act_u = ca.any(dim=1)
+        big_v = torch.full_like(ck, BIG)
+        ck_min = torch.where(ca, ck, big_v).amin(dim=1)
+        ce_max = torch.where(ca, ck + cd, torch.zeros_like(ck)).amax(dim=1)
+        cap_k0_u = torch.where(cap_act_u, ck_min, torch.full((n,), -1, dtype=torch.long)).to(torch.int32)
+        cap_dur_u = torch.where(cap_act_u, (ce_max - ck_min).clamp_min(1), torch.zeros(n, dtype=torch.long)).to(torch.int32)
+    else:
+        cap_act_u = torch.zeros(n, dtype=torch.bool)
+        cap_k0_u = torch.full((n,), -1, dtype=torch.int32)
+        cap_dur_u = torch.zeros(n, dtype=torch.int32)
+
+    if fault_spec is not None and fault_spec.n_slots > 0:
+        fa = fault_spec.active.detach().cpu()
+        fk = fault_spec.k0.detach().cpu()
+        fd = fault_spec.dur.detach().cpu()
+        flt_act_u = fa.any(dim=1)
+        big_f = torch.full_like(fk, BIG)
+        fk_min = torch.where(fa, fk, big_f).amin(dim=1)
+        fe_max = torch.where(fa, fk + fd, torch.zeros_like(fk)).amax(dim=1)
+        flt_k0_u = torch.where(flt_act_u, fk_min, torch.full((n,), -1, dtype=torch.long)).to(torch.int32)
+        flt_dur_u = torch.where(flt_act_u, (fe_max - fk_min).clamp_min(1), torch.zeros(n, dtype=torch.long)).to(torch.int32)
+    else:
+        flt_act_u = torch.zeros(n, dtype=torch.bool)
+        flt_k0_u = torch.full((n,), -1, dtype=torch.int32)
+        flt_dur_u = torch.zeros(n, dtype=torch.int32)
+
+    return dict(
+        anchor_tick=(None if anchor_tick is None else int(anchor_tick)),
+        rollout_horizon=(None if rollout_horizon is None else int(rollout_horizon)),
+        episode_horizon=int(episode_horizon),
+        phase_mode=str(phase_mode),
+        cap_regime=cap_reg_t,
+        fault_regime=flt_reg_t,
+        cap_k0=cap_k0_u,
+        cap_dur=cap_dur_u,
+        fault_k0=flt_k0_u,
+        fault_dur=flt_dur_u,
+        cap_active=cap_act_u,
+        fault_active=flt_act_u,
+    )
+
+
+def _concat_event_schedules(
+    batches: Sequence[ProcessBatch],
+    order: Optional[torch.Tensor],
+) -> Optional[dict[str, Any]]:
+    """Merge lightweight CPU `event_schedule` metadata across concatenated sub-batches."""
+    scheds = [b.meta.get("event_schedule") for b in batches]
+    ref = next((s for s in scheds if isinstance(s, dict)), None)
+    if ref is None:
+        return None
+    order_cpu = order.detach().cpu().long() if order is not None else None
+
+    def _cat_field(key: str, fill_val: int, dtype: torch.dtype) -> torch.Tensor:
+        parts = []
+        for b, s in zip(batches, scheds):
+            if isinstance(s, dict) and isinstance(s.get(key), torch.Tensor):
+                parts.append(s[key].detach().cpu().to(dtype))
+            else:
+                parts.append(torch.full((b.n,), fill_val, dtype=dtype))
+        cat_t = torch.cat(parts, dim=0)
+        return cat_t[order_cpu] if order_cpu is not None else cat_t
+
+    return dict(
+        anchor_tick=ref.get("anchor_tick"),
+        rollout_horizon=ref.get("rollout_horizon"),
+        episode_horizon=ref.get("episode_horizon"),
+        phase_mode=ref.get("phase_mode", "legacy"),
+        cap_regime=_cat_field("cap_regime", -1, torch.int16),
+        fault_regime=_cat_field("fault_regime", -1, torch.int16),
+        cap_k0=_cat_field("cap_k0", -1, torch.int32),
+        cap_dur=_cat_field("cap_dur", 0, torch.int32),
+        fault_k0=_cat_field("fault_k0", -1, torch.int32),
+        fault_dur=_cat_field("fault_dur", 0, torch.int32),
+        cap_active=_cat_field("cap_active", 0, torch.bool),
+        fault_active=_cat_field("fault_active", 0, torch.bool),
+    )
+
+
 # ---------------------------------------------------------------- declarative concurrent FaultSpec generator
 def draw_faults(
     r: Rng,
@@ -3283,6 +3629,12 @@ def draw_faults(
     k_first: torch.Tensor,
     *,
     prob: float = 1.0,
+    episode_horizon: Optional[int] = None,
+    event_anchor_tick: Optional[int] = None,
+    event_rollout_horizon: Optional[int] = None,
+    event_phase_mode: str = "legacy",
+    phase_seed: Optional[int] = None,
+    out_schedule: Optional[dict[str, Any]] = None,
 ) -> FaultSpec:
     """Build declarative 3-slot concurrent `FaultSpec` respecting single-MV & controllability guardrails.
 
@@ -3293,6 +3645,8 @@ def draw_faults(
       D (25%): single heavy fault uniformly across all 6 kinds
     Single-MV guardrail: `nm == 1` never gets long `stick` (routed to `slew_degrade` or sensor fault).
     """
+    _validate_event_phase_mode(event_phase_mode)
+    eff_horizon = HORIZON if (episode_horizon is None or int(episode_horizon) <= HORIZON) else int(episode_horizon)
     NCV, NMV, _, _, _, _ = sizes(p)
     m, dev = p["K"].shape[0], p["K"].device
     active = torch.zeros(m, F_MAX, dtype=torch.bool, device=dev)
@@ -3306,6 +3660,8 @@ def draw_faults(
 
     has_fault = r.bern(float(prob), m)
     if not bool(has_fault.any()):
+        if out_schedule is not None:
+            out_schedule["fault_regime"] = torch.full((m,), -1, dtype=torch.int16)
         return FaultSpec(active=active, kind=kind, row_mask=row_mask, mv_mask=mv_mask, k0=k0, dur=dur, param=param, flagged=flagged)
 
     nm = p["nm"].long()
@@ -3320,21 +3676,21 @@ def draw_faults(
     r2 = r.one_of(torch.where(r2_cand.any(1, keepdim=True), r2_cand, prc_rows))
     m1 = r.one_of(mvm_b)
 
-    k_lo = torch.maximum(k_first.long(), torch.full((m,), 30, dtype=torch.long, device=dev)).clamp_max(HORIZON - 120)
+    k_lo = torch.maximum(k_first.long(), torch.full((m,), 30, dtype=torch.long, device=dev)).clamp_max(eff_horizon - 120)
     ar = torch.arange(m, device=dev)
 
     def _draw_timing(slot_offset: int) -> tuple[torch.Tensor, torch.Tensor]:
         d_s = r.randint(50, 220, m)
-        max_k0 = (HORIZON - 60 - d_s).clamp_min(k_lo + 1)
+        max_k0 = (eff_horizon - 60 - d_s).clamp_min(k_lo + 1)
         span = (max_k0 - k_lo).clamp_min(1).to(F)
-        k_s = (k_lo.to(F) + r.u(m) * span).floor().long().clamp(30, HORIZON - 60)
+        k_s = (k_lo.to(F) + r.u(m) * span).floor().long().clamp(30, eff_horizon - 60)
         return k_s, d_s
 
     k_s0, d_s0 = _draw_timing(0)
     k_s1, d_s1 = _draw_timing(1)
     # Make compound faults overlap meaningfully!
-    k_s1 = (k_s0 + r.randint(-20, 40, m)).clamp(30, HORIZON - 80)
-    k_s2 = (k_s0 + r.randint(0, 60, m)).clamp(30, HORIZON - 80)
+    k_s1 = (k_s0 + r.randint(-20, 40, m)).clamp(30, eff_horizon - 80)
+    k_s2 = (k_s0 + r.randint(0, 60, m)).clamp(30, eff_horizon - 80)
     d_s2 = r.randint(50, 150, m)
 
     # Drift magnitude in shell units: +/- U(3.5, 9.0) * bandf of target row r2
@@ -3420,7 +3776,20 @@ def draw_faults(
     param[:, 0] = torch.where(is_D, p_sk, param[:, 0])
     flagged[:, 0] = torch.where(is_D, drop_flag, flagged[:, 0])
     _ = ar  # keep clean lint
-    return FaultSpec(active=active, kind=kind, row_mask=row_mask, mv_mask=mv_mask, k0=k0, dur=dur, param=param, flagged=flagged)
+    fs_out = FaultSpec(active=active, kind=kind, row_mask=row_mask, mv_mask=mv_mask, k0=k0, dur=dur, param=param, flagged=flagged)
+    if event_anchor_tick is not None and event_phase_mode == "five_regime":
+        s_eff = int(r.seed) if phase_seed is None else int(phase_seed)
+        fs_out, flt_reg = reanchor_fault_spec_five_regime(
+            fs_out,
+            seed=s_eff,
+            anchor_tick=int(event_anchor_tick),
+            rollout_horizon=event_rollout_horizon,
+        )
+        if out_schedule is not None:
+            out_schedule["fault_regime"] = flt_reg
+    elif out_schedule is not None:
+        out_schedule["fault_regime"] = torch.full((m,), -1, dtype=torch.int16)
+    return fs_out
 
 
 # ---------------------------------------------------------------- episode schedule generator
@@ -3440,9 +3809,13 @@ def draw_episode(
     shape: Optional[dict[str, Any]] = None,
     family_opts: Optional[dict[str, Any]] = None,
     logical_dims: Optional[tuple[int, int, int, int]] = None,
+    episode_horizon: Optional[int] = None,
 ):
     """Build complete verified `(segs, tgts, infos, seg_k, kinds, delay, ramp, tgt_ramp, field)` for one family slice."""
     dev = r.dev
+    eff_horizon = HORIZON if (episode_horizon is None or int(episode_horizon) <= HORIZON) else int(episode_horizon)
+    extended_h = eff_horizon > HORIZON
+    scale_h = float(eff_horizon) / float(HORIZON) if extended_h else 1.0
     NCV, NMV, ND, _, NDQ, _ = sizes_of(dims)
     seg_k = torch.full((n, nseg), BIG, dtype=torch.long, device=dev)
     kinds = torch.full((n, nseg), -1, dtype=torch.long, device=dev)
@@ -3572,6 +3945,11 @@ def draw_episode(
         glo, ghi = ts.clamp(70.0, 150.0), (2.2 * ts).clamp(110.0, 240.0)
     else:
         glo, ghi = ts.clamp(40.0, 150.0), (2.5 * ts).clamp(80.0, 300.0)
+    if extended_h:
+        n_trans = max(1, int(nseg) - len(segs))
+        target_step = float(eff_horizon - 60) / float(n_trans)
+        glo = torch.maximum(glo * scale_h, torch.full_like(glo, 0.55 * target_step))
+        ghi = torch.maximum(ghi * scale_h, torch.full_like(ghi, 1.15 * target_step))
 
     thin = held(p).any(-1)
     anythin = bool(thin.any())
@@ -3622,7 +4000,7 @@ def draw_episode(
     shock_last_dd = torch.zeros(n, NDQ, dtype=F, device=dev) if NDQ > 0 else None
 
     for e in range(len(segs), nseg):
-        exists = (k < HORIZON - 30) & ~none_ev
+        exists = (k < eff_horizon - 30) & ~none_ev
         kind = r.cat_rows(mix)
         ok = torch.zeros(n, dtype=torch.bool, device=dev)
         hit = torch.zeros(n, dtype=torch.bool, device=dev)
@@ -3906,9 +4284,15 @@ def draw_episode(
             shock_kick_due = schedule_kick
         stay_t = down(lineout(p, infos[-2], info, ramp[:, e].to(F), family=family) + STAY * ts).long()
         if family == "boundary_park":
-            # Keep boundary_park dwell bounded so >= 2 transitions fit comfortably inside HORIZON=720
-            stay_t = stay_t.clamp(45, 160)
-            gap = gap.clamp(45, 165)
+            # Keep boundary_park dwell bounded so >= 2 transitions fit comfortably inside HORIZON=720 (or eff_horizon)
+            if extended_h:
+                bp_lo = int(round(45 * scale_h))
+                bp_hi = max(int(round(165 * scale_h)), int(round(1.2 * float(eff_horizon - 60) / max(1, int(nseg) - 1))))
+                stay_t = stay_t.clamp(bp_lo, bp_hi)
+                gap = gap.clamp(bp_lo, bp_hi)
+            else:
+                stay_t = stay_t.clamp(45, 160)
+                gap = gap.clamp(45, 165)
         gap = torch.where(out | (rode & constrained(p, tgt)), torch.maximum(gap, stay_t), gap)
 
         last_m = picks(exists, (k, kinds[:, e], delay[:, e], ramp[:, e], tgt_ramp[:, e]), last_m)
@@ -4033,7 +4417,13 @@ def _build_single_family(
     logical_dims: Optional[tuple[int, int, int, int]] = None,
     dv_sens_delay_max: int = 0,
     dv_sens_delay_override: Optional[torch.Tensor] = None,
+    episode_horizon: Optional[int] = None,
+    event_anchor_tick: Optional[int] = None,
+    event_rollout_horizon: Optional[int] = None,
+    event_phase_mode: str = "legacy",
 ) -> ProcessBatch:
+    _validate_event_phase_mode(event_phase_mode)
+    eff_horizon = HORIZON if (episode_horizon is None or int(episode_horizon) <= HORIZON) else int(episode_horizon)
     NCV, NMV, ND, NQ, NDQ, NU = sizes_of(dims)
     eff_logical_dims = tuple(logical_dims) if logical_dims is not None else tuple(dims)
     keep: dict[str, Any] = {}
@@ -4052,6 +4442,7 @@ def _build_single_family(
         shape=shape,
         family_opts=family_opts,
         logical_dims=eff_logical_dims,
+        episode_horizon=episode_horizon,
     )
     if quiet:
         field = {k_: torch.zeros_like(v_) for k_, v_ in field.items()}
@@ -4078,7 +4469,7 @@ def _build_single_family(
     T_flat = to(torch.stack([flatten_fields(t, TASK_FIELDS) for t in tasks], 1))
     seg_k_d, kinds_d, ramp_d = seg_k.to(dev), kinds.to(dev), to(ramp)
     tgt_ramp_d = tgt_ramp.to(dev)
-    k_first = seg_k_d[:, s0 + 1].clamp(0, HORIZON) if nseg > s0 + 1 else torch.zeros(n, dtype=torch.long, device=dev)
+    k_first = seg_k_d[:, s0 + 1].clamp(0, eff_horizon) if nseg > s0 + 1 else torch.zeros(n, dtype=torch.long, device=dev)
     line = [lineout(p0, infos[max(e - 1, 0)], infos[e], ramp[:, e].to(F), family=family) for e in range(nseg)]
     settled_k = (seg_k + up(torch.stack(line, 1)).long()).to(dev)
 
@@ -4186,13 +4577,28 @@ def _build_single_family(
     else:
         eff_fprob = float(faults_prob)
     fault_spec: Optional[FaultSpec] = None
+    fault_regime_t: Optional[torch.Tensor] = None
     if eff_fprob > 0.0:
-        fs_raw = draw_faults(r.fork(), p0, k_first.cpu(), prob=eff_fprob)
+        flt_sched_box: dict[str, Any] = {}
+        fs_raw = draw_faults(
+            r.fork(),
+            p0,
+            k_first.cpu(),
+            prob=eff_fprob,
+            episode_horizon=episode_horizon,
+            event_anchor_tick=event_anchor_tick,
+            event_rollout_horizon=event_rollout_horizon,
+            event_phase_mode=event_phase_mode,
+            phase_seed=int(seed),
+            out_schedule=flt_sched_box,
+        )
+        fault_regime_t = flt_sched_box.get("fault_regime")
         if bool(fs_raw.active.any()):
             fault_spec = fs_raw.to(dev, dtype)
 
     # Real synthetic safety interlocks (`trip_lo`/`trip_hi`) & inner-loop curtailment (`CapSpec`)
     cap_spec: Optional[CapSpec] = None
+    cap_regime_t: Optional[torch.Tensor] = None
     if family in ("safety_trip_unstable", "constraint_conflict_cascade"):
         r_safe = r.fork()
         lo_all = torch.stack([tk["lo"] for tk in tasks], dim=0).amin(dim=0)
@@ -4249,6 +4655,13 @@ def _build_single_family(
                 expose_obs=expose_obs,
                 narrow_lim=narrow_lim,
             ).to(dev, dtype)
+            if event_anchor_tick is not None and event_phase_mode == "five_regime":
+                cap_spec, cap_regime_t = reanchor_cap_spec_five_regime(
+                    cap_spec,
+                    seed=int(seed),
+                    anchor_tick=int(event_anchor_tick),
+                    rollout_horizon=event_rollout_horizon,
+                )
 
     fid = torch.full((n,), FAMILY_IDS[family], dtype=torch.long, device=dev)
     window_idx = 0 if after_tail is None else int(after_tail.get("window", 0)) + 1
@@ -4270,6 +4683,29 @@ def _build_single_family(
     )
     if "dv_sens_delay" in c:
         keep["dv_sens_delay"] = c["dv_sens_delay"].cpu()
+
+    batch_meta: dict[str, Any] = dict(
+        family=family,
+        window=window_idx,
+        logical_dims=list(eff_logical_dims),
+        storage_dims=list(dims),
+        tail=keep,
+        start_parked=start_parked.cpu(),
+        segs_cpu=segs,
+        tgts_cpu=tgts,
+    )
+    if (event_anchor_tick is not None) or (event_phase_mode != "legacy") or (episode_horizon is not None):
+        batch_meta["event_schedule"] = _summarize_cap_fault_schedule_meta(
+            n,
+            anchor_tick=event_anchor_tick,
+            rollout_horizon=event_rollout_horizon,
+            episode_horizon=eff_horizon,
+            phase_mode=event_phase_mode,
+            cap_spec=cap_spec,
+            fault_spec=fault_spec,
+            cap_regime=cap_regime_t,
+            fault_regime=fault_regime_t,
+        )
 
     return ProcessBatch(
         n=n,
@@ -4296,16 +4732,7 @@ def _build_single_family(
         mv_perm=mv_perm,
         blind=blind,
         family_id=fid,
-        meta=dict(
-            family=family,
-            window=window_idx,
-            logical_dims=list(eff_logical_dims),
-            storage_dims=list(dims),
-            tail=keep,
-            start_parked=start_parked.cpu(),
-            segs_cpu=segs,
-            tgts_cpu=tgts,
-        ),
+        meta=batch_meta,
     )
 
 
@@ -4467,6 +4894,9 @@ def concat_batches(batches: Sequence[ProcessBatch], *, order: Optional[torch.Ten
             continuable=False,
             frozen_replay_only=True,
         )
+    merged_sched = _concat_event_schedules(batches, order)
+    if merged_sched is not None:
+        meta_out["event_schedule"] = merged_sched
 
     return ProcessBatch(
         n=n_tot,
@@ -4523,6 +4953,10 @@ def build(
     family_opts: Optional[dict[str, Any]] = None,
     require_mechanisms: bool = False,
     dv_sens_delay_max: int = 0,
+    episode_horizon: Optional[int] = None,
+    event_anchor_tick: Optional[int] = None,
+    event_rollout_horizon: Optional[int] = None,
+    event_phase_mode: str = "legacy",
 ) -> ProcessBatch:
     """Build a verified GPU-batched `ProcessBatch` from any family or curriculum mixture.
 
@@ -4541,6 +4975,7 @@ def build(
     """
     if n < 1:
         raise ValueError(f"n must be >= 1, got {n}")
+    _validate_event_phase_mode(event_phase_mode)
     logical_dims_4, dims_4 = parse_dims(dims)
     r = Rng(seed, device="cpu", dtype=F)
 
@@ -4580,6 +5015,10 @@ def build(
             after_tail=None,
             logical_dims=logical_dims_4,
             dv_sens_delay_max=int(dv_sens_delay_max),
+            episode_horizon=episode_horizon,
+            event_anchor_tick=event_anchor_tick,
+            event_rollout_horizon=event_rollout_horizon,
+            event_phase_mode=event_phase_mode,
         )
         mech_sum = _build_mechanism_summary(out_single, dims_4)
         out_single.meta["recipe"] = {
@@ -4647,6 +5086,10 @@ def build(
             after_tail=None,
             logical_dims=logical_dims_4,
             dv_sens_delay_max=int(dv_sens_delay_max),
+            episode_horizon=episode_horizon,
+            event_anchor_tick=event_anchor_tick,
+            event_rollout_horizon=event_rollout_horizon,
+            event_phase_mode=event_phase_mode,
         )
         sub_batches.append(sub_b)
         idx_parts.append(idx)
@@ -4935,6 +5378,12 @@ __all__ = [
     "BIG",
     "CARRIED",
     "DMAX",
+    "EVENT_REGIME_HISTORY_ONLY",
+    "EVENT_REGIME_NAMES",
+    "EVENT_REGIME_NO_EVENT_CONTROL",
+    "EVENT_REGIME_POST_HANDOVER_RELEASE",
+    "EVENT_REGIME_POST_HANDOVER_SUSTAINED",
+    "EVENT_REGIME_STRADDLE_HANDOVER",
     "FAMILIES",
     "FAMILY_IDS",
     "FAMILY_MAP_VERSION",
@@ -4960,6 +5409,8 @@ __all__ = [
     "operable_interior",
     "optimum",
     "parse_dims",
+    "reanchor_cap_spec_five_regime",
+    "reanchor_fault_spec_five_regime",
     "resolve_dims",
     "sizes",
     "sizes_of",

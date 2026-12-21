@@ -14,18 +14,29 @@ Implements the Issue #554 constitution contract:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import math
-from typing import Any, Mapping, Optional, Sequence
+from pathlib import Path
+from typing import Any, Mapping, Optional, Sequence, Union
 
 import torch
 
-from aio.m4.core import decode as m4_decode
+from aio.m4.core import DirectPolicy, F_SPEC, F_SPEC_V2, F_SPEC_V3, decode as m4_decode, load_m4_actor
 from aio.m4.handoff import Channel, bounded as legacy_bounded
+from aio.m4.obs_contract import (
+    ACK_VERIFICATION_MODES,
+    CV_COORD_RULE,
+    LEGACY_CV_COORD_RULE,
+    M4CausalContextEngine,
+    MV_COORD_RULE,
+    OBS_CONTRACT_VERSION,
+    ObsContract,
+    parse_obs_contract,
+)
 
 INTERFACE_VERSION: str = "aio.control/v1"
-ADAPTER_VERSION: str = "m4-control-v1-adapter/1.2.0"
+ADAPTER_VERSION: str = "m4-control-v1-adapter/1.3.0"
 
 _ALLOWED_TOP_KEYS: frozenset[str] = frozenset(
     {"version", "id", "revision", "period_s", "max_age_s", "ttl_s", "cv", "dv", "mv", "links"}
@@ -43,6 +54,8 @@ _ALLOWED_MV_KEYS: frozenset[str] = frozenset(
         "pid_output",
         "mode",
         "write_allowed",
+        "ack",
+        "ack_required",
         "unit",
         "enabled",
         "range",
@@ -233,6 +246,14 @@ def _parse_dir_limit(raw: Any) -> tuple[Optional[float], Optional[float]]:
     return val, val
 
 
+def _source_max_age_s(entry: Mapping[str, Any], key: str, default_max_age_s: float) -> float:
+    """Resolve optional per-signal `max_age_s` from a `readSource` dict, falling back to channel default."""
+    raw = entry.get(key)
+    if isinstance(raw, Mapping) and raw.get("max_age_s") is not None:
+        return float(raw["max_age_s"])
+    return float(default_max_age_s)
+
+
 def compute_v1_available_travel(
     base: float,
     *,
@@ -251,13 +272,26 @@ def compute_v1_available_travel(
       - directional `max_step`,
       - directional `max_rate * elapsed_s` (where `elapsed_s = min(dt_real, period_s)`),
     omitting any unconfigured limit and setting blocked directions to exact `0.0`.
+
+    Dynamic limit tightening compliance (#554):
+      - If `low > high` (limit conflict), returns `(0.0, 0.0)`.
+      - If `base > high` (e.g. upper limit tightened below current base), moving UP is blocked
+        (`up_avail = 0.0`) while moving DOWN strictly toward `[low, high]` remains permitted
+        up to `min(base - low, max_step.down, max_rate.down * elapsed_s)`.
+      - Symmetrically, if `base < low`, moving DOWN is blocked (`down_avail = 0.0`) while
+        moving UP strictly toward `[low, high]` remains permitted.
     """
     if not (math.isfinite(base) and math.isfinite(elapsed_s) and elapsed_s >= 0.0):
         return 0.0, 0.0
-    if low is not None and base < low - 1e-9:
+    if low is not None and high is not None and low > high + 1e-9:
         return 0.0, 0.0
+
+    eff_allow_down = bool(allow_down)
+    eff_allow_up = bool(allow_up)
     if high is not None and base > high + 1e-9:
-        return 0.0, 0.0
+        eff_allow_up = False
+    if low is not None and base < low - 1e-9:
+        eff_allow_down = False
 
     step_dn, step_up = _parse_dir_limit(max_step)
     rate_dn, rate_up = _parse_dir_limit(max_rate)
@@ -278,8 +312,8 @@ def compute_v1_available_travel(
     if rate_up is not None:
         up_terms.append(rate_up * elapsed_s)
 
-    down_avail = (min(dn_terms) if dn_terms else 0.0) if allow_down else 0.0
-    up_avail = (min(up_terms) if up_terms else 0.0) if allow_up else 0.0
+    down_avail = (min(dn_terms) if dn_terms else 0.0) if eff_allow_down else 0.0
+    up_avail = (min(up_terms) if up_terms else 0.0) if eff_allow_up else 0.0
     return max(0.0, down_avail), max(0.0, up_avail)
 
 
@@ -304,6 +338,11 @@ def apply_v1_move(
     delta_raw = max(mv, 0.0) * float(up_avail) - max(-mv, 0.0) * float(down_avail)
     target_val = base + delta_raw
 
+    # Effective envelope allowing strictly corrective recovery toward `[low, high]` when `base`
+    # starts outside newly tightened limits while preventing any move further out of bounds.
+    eff_low_chk = min(float(low), base) if low is not None else None
+    eff_high_chk = max(float(high), base) if high is not None else None
+
     if resolution is not None:
         res = float(resolution)
         if not math.isfinite(res) or res <= 0.0:
@@ -313,7 +352,7 @@ def apply_v1_move(
         eps = 1e-10 * max(1.0, abs(base), res)
         if delta_raw > 0.0:
             hi_bound = base + delta_raw
-            if high is not None:
+            if high is not None and base <= float(high) + eps:
                 hi_bound = min(hi_bound, float(high))
             idx = math.floor((hi_bound - origin + eps) / res)
             cand = origin + idx * res
@@ -321,7 +360,7 @@ def apply_v1_move(
                 cand = base
         elif delta_raw < 0.0:
             lo_bound = base + delta_raw
-            if low is not None:
+            if low is not None and base >= float(low) - eps:
                 lo_bound = max(lo_bound, float(low))
             idx = math.ceil((lo_bound - origin - eps) / res)
             cand = origin + idx * res
@@ -329,10 +368,10 @@ def apply_v1_move(
                 cand = base
         else:
             cand = base
-        # Check operating limits cleanly
-        if low is not None and cand < float(low) - eps:
+        # Check operating limits (preserving strictly corrective recovery moves toward `[low, high]`).
+        if eff_low_chk is not None and cand < eff_low_chk - eps:
             cand = base
-        if high is not None and cand > float(high) + eps:
+        if eff_high_chk is not None and cand > eff_high_chk + eps:
             cand = base
         proposed = round(cand, 10)
     else:
@@ -354,6 +393,8 @@ def legacy_m4_action_to_v1_move(
     raw_action: float,
     *,
     elapsed_s: float,
+    low: Optional[float] = None,
+    high: Optional[float] = None,
     max_rate: Any = None,
     max_step: Any = None,
     allow_down: bool = True,
@@ -365,24 +406,31 @@ def legacy_m4_action_to_v1_move(
       applied=79.6, hi=80.0, max_step=2.0, raw_action=+0.5:
       legacy bounded() yields proposed=80.0 (delta=+0.4), available up_travel=min(0.4, 2.0)=0.4,
       so v1 exported `move = +0.4 / 0.4 = +1.0` (NOT naive +0.5 which would yield 79.8!).
-    Zero travel never divides by zero.
+    Zero travel never divides by zero, `quantum <= 0` maps cleanly to `resolution=None`, and
+    out-of-limits bases under tightened limits allow strictly corrective recovery toward `[low, high]`.
     """
     if not (math.isfinite(applied_base) and math.isfinite(raw_action)):
         return dict(status="unavailable", base=None, move=None, delta=None, proposed=None, reason="non_finite_input")
-    if applied_base < channel.lo - 1e-9 or applied_base > channel.hi + 1e-9:
-        return dict(status="unavailable", base=None, move=None, delta=None, proposed=None, reason="base_out_of_limits")
+
+    eff_lo = float(channel.lo) if low is None else float(low)
+    eff_hi = float(channel.hi) if high is None else float(high)
+    if eff_lo > eff_hi + 1e-9:
+        return dict(status="unavailable", base=None, move=None, delta=None, proposed=None, reason="limit_conflict")
 
     step_spec = channel.step if max_step is None else max_step
     down_avail, up_avail = compute_v1_available_travel(
         applied_base,
-        low=channel.lo,
-        high=channel.hi,
+        low=eff_lo,
+        high=eff_hi,
         max_step=step_spec,
         max_rate=max_rate,
         elapsed_s=elapsed_s,
         allow_down=allow_down,
         allow_up=allow_up,
     )
+    out_of_limits = applied_base < eff_lo - 1e-9 or applied_base > eff_hi + 1e-9
+    if out_of_limits and down_avail <= 1e-12 and up_avail <= 1e-12:
+        return dict(status="unavailable", base=None, move=None, delta=None, proposed=None, reason="base_out_of_limits")
     if down_avail <= 1e-12 and up_avail <= 1e-12:
         return dict(
             status="hold",
@@ -393,19 +441,43 @@ def legacy_m4_action_to_v1_move(
             reason="zero_available_travel",
         )
 
-    # First reconstruct the legacy model's feasible engineering proposal via `legacy_bounded`.
-    legacy_prop = legacy_bounded(channel, applied_base, raw_action)
-    if legacy_prop is None:
-        return dict(
-            status="unavailable",
-            base=round(applied_base, 10),
-            move=None,
-            delta=None,
-            proposed=None,
-            reason="unsupported_quantization_or_off_grid",
+    res_eff: Optional[float] = (
+        None if (channel.quantum is None or float(channel.quantum) <= 0.0) else float(channel.quantum)
+    )
+    if out_of_limits:
+        # Strictly corrective recovery move toward `[eff_lo, eff_hi]`; any request pushing further
+        # out of bounds is clamped to 0.0 by `down_avail`/`up_avail`.
+        a_clip = max(-1.0, min(1.0, float(raw_action)))
+        raw_delta = a_clip * float(channel.step)
+    else:
+        # Reconstruct the legacy model's feasible engineering proposal via `legacy_bounded`.
+        ch_use = (
+            channel
+            if (math.isclose(eff_lo, channel.lo, abs_tol=1e-12) and math.isclose(eff_hi, channel.hi, abs_tol=1e-12))
+            else Channel(
+                name=channel.name,
+                role=channel.role,
+                units=channel.units or "eu",
+                lo=eff_lo,
+                hi=eff_hi,
+                step=channel.step,
+                quantum=0.0 if res_eff is None else res_eff,
+                seconds_stale=channel.seconds_stale,
+            )
         )
+        legacy_prop = legacy_bounded(ch_use, applied_base, raw_action)
+        if legacy_prop is None:
+            return dict(
+                status="unavailable",
+                base=round(applied_base, 10),
+                move=None,
+                delta=None,
+                proposed=None,
+                reason="unsupported_quantization_or_off_grid",
+            )
+        raw_delta = legacy_prop - applied_base
+
     # Clamp reconstructed delta within directional v1 available travel (respecting max_rate & dir step).
-    raw_delta = legacy_prop - applied_base
     eff_delta = max(-down_avail, min(up_avail, raw_delta))
     if eff_delta > 1e-12:
         v1_move = max(-1.0, min(1.0, eff_delta / up_avail)) if up_avail > 1e-12 else 0.0
@@ -419,11 +491,14 @@ def legacy_m4_action_to_v1_move(
         v1_move,
         down_avail=down_avail,
         up_avail=up_avail,
-        low=channel.lo,
-        high=channel.hi,
-        resolution=channel.quantum,
+        low=eff_lo,
+        high=eff_hi,
+        resolution=res_eff,
     )
     if abs(delta) <= 1e-12:
+        if q_reason is None and abs(raw_action) > 1e-12:
+            if (raw_action > 0.0 and up_avail <= 1e-12) or (raw_action < 0.0 and down_avail <= 1e-12):
+                q_reason = "blocked_by_limit_or_travel"
         return dict(
             status="hold",
             base=round(applied_base, 10),
@@ -447,10 +522,23 @@ def legacy_m4_action_to_v1_move(
 
 @dataclass(frozen=True)
 class ControlV1Capabilities:
-    """Explicit model-package capability declaration required by Issue #554."""
+    """Explicit model-package capability & input-contract declaration required by Issue #554."""
 
     interface_version: str = INTERFACE_VERSION
     adapter_version: str = ADAPTER_VERSION
+    input_transform_version: str = OBS_CONTRACT_VERSION
+    cv_coord_rule: str = CV_COORD_RULE
+    mv_coord_rule: str = MV_COORD_RULE
+    mv_mode_encoding: str = "unified_active_1.0"
+    window: int = 128
+    max_archive_k: int = 1
+    refresh_every: int = 8
+    fast: int = 5
+    rel_cv_encode: bool = False
+    spec_dim: int = F_SPEC
+    supports_dynamic_cv_limits: bool = True
+    use_archive_after_warmup: bool = True
+    ack_verification_modes: tuple[str, ...] = ACK_VERIFICATION_MODES
     modes_supported: tuple[str, ...] = ("replay", "shadow", "advisory")
     read_only_modes: tuple[str, ...] = ("replay", "shadow")
     advisory_modes: tuple[str, ...] = ("advisory",)
@@ -458,6 +546,7 @@ class ControlV1Capabilities:
         "cv.pv",
         "cv.target",
         "cv.zone",
+        "cv.limits",
         "cv.tolerance",
         "cv.priority",
         "dv.pv",
@@ -502,10 +591,54 @@ class ControlV1Capabilities:
         "nonlinear_cross_mv_equality_constraint",
     )
 
+    @classmethod
+    def from_contract(cls, contract: ObsContract) -> ControlV1Capabilities:
+        return cls(
+            input_transform_version=contract.version,
+            cv_coord_rule=contract.cv_coord_rule,
+            mv_coord_rule=contract.mv_coord_rule,
+            mv_mode_encoding=contract.mv_mode_encoding,
+            window=contract.window,
+            max_archive_k=contract.max_archive_k,
+            refresh_every=contract.refresh_every,
+            fast=contract.fast,
+            rel_cv_encode=contract.rel_cv_encode,
+            spec_dim=contract.spec_dim,
+            supports_dynamic_cv_limits=contract.supports_dynamic_cv_limits,
+            use_archive_after_warmup=contract.use_archive_after_warmup,
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return dict(
             interface_version=self.interface_version,
             adapter_version=self.adapter_version,
+            input_transform_version=self.input_transform_version,
+            cv_coord_rule=self.cv_coord_rule,
+            mv_coord_rule=self.mv_coord_rule,
+            mv_mode_encoding=self.mv_mode_encoding,
+            window=self.window,
+            max_archive_k=self.max_archive_k,
+            refresh_every=self.refresh_every,
+            fast=self.fast,
+            rel_cv_encode=self.rel_cv_encode,
+            spec_dim=self.spec_dim,
+            supports_dynamic_cv_limits=self.supports_dynamic_cv_limits,
+            use_archive_after_warmup=self.use_archive_after_warmup,
+            ack_verification_modes=list(self.ack_verification_modes),
+            obs_contract=ObsContract(
+                version=self.input_transform_version,
+                cv_coord_rule=self.cv_coord_rule,
+                mv_coord_rule=self.mv_coord_rule,
+                mv_mode_encoding=self.mv_mode_encoding,
+                window=self.window,
+                max_archive_k=self.max_archive_k,
+                refresh_every=self.refresh_every,
+                fast=self.fast,
+                rel_cv_encode=self.rel_cv_encode,
+                spec_dim=self.spec_dim,
+                supports_dynamic_cv_limits=self.supports_dynamic_cv_limits,
+                use_archive_after_warmup=self.use_archive_after_warmup,
+            ).to_dict(),
             modes_supported=list(self.modes_supported),
             read_only_modes=list(self.read_only_modes),
             advisory_modes=list(self.advisory_modes),
@@ -516,6 +649,10 @@ class ControlV1Capabilities:
             unsupported_critical=list(self.unsupported_critical),
         )
 
+    def __call__(self) -> dict[str, Any]:
+        """Allow calling `session.capabilities()` directly as a method while keeping attribute access."""
+        return self.to_dict()
+
 
 @dataclass
 class _LatestSignal:
@@ -525,6 +662,7 @@ class _LatestSignal:
     quality: str
     sequence: int
     order_idx: int
+    request_id: Optional[str] = None
 
 
 class ControlV1Session:
@@ -548,6 +686,9 @@ class ControlV1Session:
         allow_independent_mv: bool = True,
         policy_output_kind: Optional[str] = None,
         deadband: Optional[float] = None,
+        obs_contract: Optional[Union[ObsContract, Mapping[str, Any]]] = None,
+        use_archive: Optional[bool] = None,
+        refresh_every: Optional[int] = None,
     ) -> None:
         if str(point_table.get("version", "")) != INTERFACE_VERSION:
             raise ValueError(
@@ -648,20 +789,47 @@ class ControlV1Session:
             self.deadband = float(policy.cfg.deadband)
         else:
             self.deadband = 0.10
-        self.capabilities = ControlV1Capabilities()
+
+        policy_cfg = policy.cfg if (policy is not None and hasattr(policy, "cfg")) else None
+        contract = parse_obs_contract(obs_contract, policy_cfg)
+        if use_archive is not None:
+            contract = replace(contract, use_archive_after_warmup=bool(use_archive))
+        if refresh_every is not None:
+            contract = replace(contract, refresh_every=int(refresh_every))
+        self.obs_contract: ObsContract = contract
+        self.capabilities = ControlV1Capabilities.from_contract(self.obs_contract)
+
+        self._ctx_engine: Optional[M4CausalContextEngine] = (
+            M4CausalContextEngine(policy, self.obs_contract)
+            if isinstance(policy, DirectPolicy)
+            or (
+                isinstance(policy, torch.nn.Module)
+                and hasattr(policy, "context")
+                and hasattr(policy, "act")
+                and hasattr(policy, "archive_edges")
+            )
+            else None
+        )
 
         self._cv_ids: tuple[str, ...] = tuple(self.cv_specs.keys())
         self._dv_ids: tuple[str, ...] = tuple(self.dv_specs.keys())
         self._mv_ids: tuple[str, ...] = tuple(self.mv_specs.keys())
 
-        # Internal site-isolated causal event log & state
+        # Internal site-isolated causal event log & fixed-initial-frame coordinate state
         self._events: list[tuple[str, _LatestSignal]] = []
         self._event_counter: int = 0
         self._history_rows: list[list[list[float]]] = []
+        self._cv_frames: dict[str, tuple[float, float]] = {}
+        self._mv_frames: dict[str, tuple[float, float]] = {}
         self._prev_as_of: Optional[datetime] = None
         self._prev_applied: dict[str, float] = {}
         self._last_advisory_move: dict[str, float] = {}
+        self._last_advisory_model_action: dict[str, float] = {}
         self._last_advisory_proposed: dict[str, float] = {}
+        self._last_advisory_decision_id: dict[str, str] = {}
+        self._last_infer_meta: Optional[dict[str, Any]] = None
+        self._last_spec_enc: Optional[list[list[float]]] = None
+        self._last_mv_states: dict[str, dict[str, Any]] = {}
         self._cached_decisions: dict[datetime, dict[str, Any]] = {}
         self._decision_seq: int = 0
 
@@ -675,30 +843,81 @@ class ControlV1Session:
             step_dn, step_up = _parse_dir_limit(mv_s.get("max_step"))
             nom_step = max(step_dn or 0.0, step_up or 0.0)
             if nom_step <= 0.0:
-                nom_step = 0.1 * (hi - lo)
-            res = None if mv_s.get("resolution") is None else float(mv_s["resolution"])
+                rate_dn, rate_up = _parse_dir_limit(mv_s.get("max_rate"))
+                nom_rate = max(rate_dn or 0.0, rate_up or 0.0)
+                nom_step = nom_rate * self.period_s if nom_rate > 0.0 else 0.1 * max(1e-6, hi - lo)
+            res_raw = mv_s.get("resolution")
+            if res_raw is not None:
+                res_val = float(res_raw)
+                if not math.isfinite(res_val) or res_val <= 0.0:
+                    raise ValueError(f"mv.{mv_id}.resolution must be None or finite > 0, got {res_raw!r}")
+                quantum_val = res_val
+            else:
+                quantum_val = 0.0
             self._mv_channels[mv_id] = Channel(
                 name=mv_id,
                 role="direct" if mv_s["kind"] == "direct" else "sp",
-                units=str(mv_s.get("unit", "")),
+                units=str(mv_s.get("unit", "")) or "eu",
                 lo=lo,
                 hi=hi,
                 step=nom_step,
-                quantum=res,
+                quantum=quantum_val,
                 seconds_stale=float(mv_s.get("max_age_s", self.default_max_age_s)),
             )
 
+    @classmethod
+    def from_checkpoint(
+        cls,
+        point_table: Mapping[str, Any],
+        path: Union[str, Path],
+        *,
+        device: Union[str, torch.device] = "cpu",
+        model_name_str: Optional[str] = None,
+        decision_mode: str = "shadow",
+        allow_independent_mv: bool = True,
+        obs_contract: Optional[Union[ObsContract, Mapping[str, Any]]] = None,
+        use_archive: Optional[bool] = None,
+        refresh_every: Optional[int] = None,
+    ) -> ControlV1Session:
+        """Load an M.4 checkpoint directly into `ControlV1Session`, honoring locked `obs_contract`."""
+        p = Path(path)
+        net = load_m4_actor(p, device=device)
+        ck_contract = obs_contract
+        if ck_contract is None:
+            ck = torch.load(p, map_location="cpu", weights_only=True)
+            if isinstance(ck, Mapping) and ck.get("obs_contract") is not None:
+                ck_contract = ck["obs_contract"]
+        return cls(
+            point_table,
+            policy=net,
+            model_name_str=model_name_str or f"aio-m4-{net.cfg.size}",
+            decision_mode=decision_mode,
+            allow_independent_mv=allow_independent_mv,
+            obs_contract=ck_contract,
+            use_archive=use_archive,
+            refresh_every=refresh_every,
+        )
+
     def clear_context(self) -> None:
-        """Clear runtime history & cached decisions while keeping site binding intact."""
+        """Clear runtime history, latched coordinate frames, & cached decisions while keeping site binding."""
         self._events.clear()
         self._event_counter = 0
         self._history_rows.clear()
+        self._cv_frames.clear()
+        self._mv_frames.clear()
         self._prev_as_of = None
         self._prev_applied.clear()
         self._last_advisory_move.clear()
+        self._last_advisory_model_action.clear()
         self._last_advisory_proposed.clear()
+        self._last_advisory_decision_id.clear()
+        self._last_infer_meta = None
+        self._last_spec_enc = None
+        self._last_mv_states.clear()
         self._cached_decisions.clear()
         self._decision_seq = 0
+        if self._ctx_engine is not None:
+            self._ctx_engine.reset()
 
     def ingest(self, events: Sequence[Mapping[str, Any]]) -> None:
         """Append raw site events (causal filtering occurs strictly at `suggest(as_of)`)."""
@@ -710,6 +929,7 @@ class ControlV1Session:
                 raise ValueError(
                     f"Causal violation on signal {sig!r}: sampled_at ({ev['sampled_at']}) > available_at ({ev['available_at']})"
                 )
+            req_raw = ev.get("request_id") if ev.get("request_id") is not None else ev.get("decision_id")
             rec = _LatestSignal(
                 value=ev["value"],
                 sampled_at=sampled,
@@ -717,6 +937,7 @@ class ControlV1Session:
                 quality=str(ev.get("quality", "good")).lower(),
                 sequence=int(ev.get("sequence", 0)),
                 order_idx=self._event_counter,
+                request_id=None if req_raw is None else str(req_raw),
             )
             self._event_counter += 1
             self._events.append((sig, rec))
@@ -742,12 +963,20 @@ class ControlV1Session:
         return best
 
     def _causal_prior(self, as_of: datetime) -> torch.Tensor:
-        """Build `(C+D, M, 3)` prior tensor using ONLY links with `known_at <= as_of` (when given)."""
-        nc_all = len(self._cv_ids) + len(self._dv_ids)
+        """Build `(C+D, M, 3)` prior tensor using ONLY links with `known_at <= as_of` (when given).
+
+        Uses canonical M.4 triples matching `AIOM4PublicController._build_prior`:
+          - Active CV-MV unknown edge: `[1,  0, 0]`
+          - Known positive / negative: `[1, ±1, 1]`
+          - DV-MV or `connected=False`: `[0,  0, 1]` (confirmed no direct link)
+        """
+        nc_cv = len(self._cv_ids)
+        nc_all = nc_cv + len(self._dv_ids)
         nm = len(self._mv_ids)
         prior = torch.zeros((nc_all, nm, 3), dtype=torch.float32)
-        # Default: CV-MV edges unknown direction with possible_link=1; DV-MV strictly possible_link=0.
-        prior[: len(self._cv_ids), :, 0] = 1.0
+        prior[:nc_cv, :, 0] = 1.0
+        if nc_all > nc_cv:
+            prior[nc_cv:, :, 2] = 1.0
         cv_idx = {cid: i for i, cid in enumerate(self._cv_ids)}
         mv_idx = {mid: j for j, mid in enumerate(self._mv_ids)}
         for lk in self.links_raw:
@@ -761,7 +990,7 @@ class ControlV1Session:
             ci, mj = cv_idx[t_id], mv_idx[f_id]
             connected = lk.get("connected", True)
             if connected is False:
-                prior[ci, mj] = torch.tensor([0.0, 0.0, 0.0])
+                prior[ci, mj] = torch.tensor([0.0, 0.0, 1.0])
                 continue
             d_str = str(lk.get("direction", "unknown")).lower()
             if d_str in ("positive", "+", "pos"):
@@ -788,6 +1017,7 @@ class ControlV1Session:
         elapsed_s: float,
         *,
         allow_advisory_memory: bool,
+        snap_override: Optional[Mapping[str, _LatestSignal]] = None,
     ) -> tuple[
         list[list[float]],
         list[list[float]],
@@ -797,132 +1027,333 @@ class ControlV1Session:
     ]:
         """Causally materialize ONE tick's encoded row, spec, MV states, expiry, and applied values at `t_now`.
 
-        Shared identically by bulk historical backfill and live tick-by-tick `suggest()` so bulk `ingest`
-        and step-by-step observation of an external controller produce BIT-EXACT identical tensors (#554).
+        Implements `obs_contract/v1` (fixed-initial-frame CV & MV coordinates, dynamic CV/MV limit
+        propagation, unified active MV mode encoding, full dependency `valid_until` tightening, and
+        strict `ack` verification). Shared identically by bulk historical backfill and live tick-by-tick
+        `suggest()` so bulk `ingest` and stepwise observation produce BIT-EXACT identical tensors (#554).
         In shadow/replay mode, unexecuted shadow suggestions NEVER enter `req_eff`.
         """
-        snap = self._causal_snapshot(t_now)
+        snap = snap_override if snap_override is not None else self._causal_snapshot(t_now)
         earliest_expiry = t_now + timedelta(seconds=self.ttl_s)
+
+        def _tighten_expiry(rec: Optional[_LatestSignal], max_age_s: float) -> None:
+            nonlocal earliest_expiry
+            if rec is None:
+                return
+            exp_t = rec.sampled_at + timedelta(seconds=max_age_s)
+            if exp_t < earliest_expiry:
+                earliest_expiry = exp_t
+
         cv_issues: list[str] = []
         row_enc: list[list[float]] = []
         spec_enc: list[list[float]] = []
+        use_legacy_cv = self.obs_contract.cv_coord_rule == LEGACY_CV_COORD_RULE
+        spec_d = int(self.obs_contract.spec_dim)
 
-        # 1. Inspect critical CV signals & dynamic limits/target conflicts.
+        def _pad_spec(base6: list[float], *, lo_act: float = 0.0, hi_act: float = 0.0) -> list[float]:
+            if spec_d <= F_SPEC:
+                return base6
+            if spec_d == F_SPEC_V2:
+                return base6 + [0.0]
+            if spec_d == F_SPEC_V3:
+                return base6 + [0.0, lo_act, hi_act]
+            return base6 + [0.0] * (spec_d - F_SPEC)
+
+        # 1. Inspect critical CV signals & dynamic limits/target/zone updates.
         for cid in self._cv_ids:
             cs = self.cv_specs[cid]
             max_age = float(cs.get("max_age_s", self.default_max_age_s))
+            pv_max_age = _source_max_age_s(cs, "pv", max_age)
+            tgt_max_age = _source_max_age_s(cs, "target", max_age)
             rng = cs.get("range", [0.0, 100.0])
             r_lo, r_hi = float(rng[0]), float(rng[1])
-            half = max(1e-6, 0.5 * (r_hi - r_lo))
-            mid = 0.5 * (r_lo + r_hi)
+            r_half = max(1e-6, 0.5 * (r_hi - r_lo))
+            r_mid = 0.5 * (r_lo + r_hi)
+
             c_lims = cs.get("limits") or {}
             c_lim_lo = None if c_lims.get("low") is None else float(c_lims["low"])
             c_lim_hi = None if c_lims.get("high") is None else float(c_lims["high"])
 
+            # Live dynamic CV operating limits `{cid}.limit_low` / `{cid}.limit_high`.
+            for side_key in ("low", "high"):
+                l_rec = snap.get(f"{cid}.limit_{side_key}")
+                if l_rec is not None:
+                    l_ok, _, l_reason = self._is_good_fresh(l_rec, t_now, max_age)
+                    l_val: Optional[float] = None
+                    if l_ok:
+                        try:
+                            l_val = float(l_rec.value)
+                            if not math.isfinite(l_val):
+                                l_ok, l_reason = False, "non_finite"
+                        except (TypeError, ValueError):
+                            l_ok, l_reason = False, "invalid"
+                    if l_ok and l_val is not None:
+                        _tighten_expiry(l_rec, max_age)
+                        if side_key == "low":
+                            c_lim_lo = l_val
+                        else:
+                            c_lim_hi = l_val
+                    else:
+                        cv_issues.append(f"{cid}:limit_{side_key}_{l_reason}")
+
+            if c_lim_lo is not None and c_lim_hi is not None and c_lim_lo >= c_lim_hi - 1e-12:
+                cv_issues.append(f"{cid}:limit_conflict")
+
             pv_rec = snap.get(f"{cid}.pv")
-            pv_ok, pv_age, pv_reason = self._is_good_fresh(pv_rec, t_now, max_age)
+            pv_ok, pv_age, pv_reason = self._is_good_fresh(pv_rec, t_now, pv_max_age)
             if pv_ok and pv_rec is not None:
                 pv_val = float(pv_rec.value)
                 if not math.isfinite(pv_val):
                     pv_ok, pv_reason = False, "non_finite_pv"
                 else:
-                    exp_t = pv_rec.sampled_at + timedelta(seconds=max_age)
-                    if exp_t < earliest_expiry:
-                        earliest_expiry = exp_t
+                    _tighten_expiry(pv_rec, pv_max_age)
             else:
-                pv_val = mid
+                pv_val = r_mid
 
             zone = cs.get("zone")
-            if zone is not None:
-                z_lo = float(zone["low"]) if zone.get("low") is not None else (c_lim_lo if c_lim_lo is not None else r_lo)
-                z_hi = float(zone["high"]) if zone.get("high") is not None else (c_lim_hi if c_lim_hi is not None else r_hi)
+            z_lo_rec = snap.get(f"{cid}.zone_low")
+            z_hi_rec = snap.get(f"{cid}.zone_high")
+            is_zone_cv = (zone is not None) or (z_lo_rec is not None) or (z_hi_rec is not None)
+            if is_zone_cv:
+                z_lo_raw = None if (zone is None or zone.get("low") is None) else float(zone["low"])
+                z_hi_raw = None if (zone is None or zone.get("high") is None) else float(zone["high"])
+                for z_side, z_rec in (("low", z_lo_rec), ("high", z_hi_rec)):
+                    if z_rec is not None:
+                        z_ok, _, z_reason = self._is_good_fresh(z_rec, t_now, max_age)
+                        z_val: Optional[float] = None
+                        if z_ok:
+                            try:
+                                z_val = float(z_rec.value)
+                                if not math.isfinite(z_val):
+                                    z_ok, z_reason = False, "non_finite"
+                            except (TypeError, ValueError):
+                                z_ok, z_reason = False, "invalid"
+                        if z_ok and z_val is not None:
+                            _tighten_expiry(z_rec, max_age)
+                            if z_side == "low":
+                                z_lo_raw = z_val
+                            else:
+                                z_hi_raw = z_val
+                        else:
+                            cv_issues.append(f"{cid}:zone_{z_side}_{z_reason}")
+                z_lo = z_lo_raw if z_lo_raw is not None else (c_lim_lo if c_lim_lo is not None else r_lo)
+                z_hi = z_hi_raw if z_hi_raw is not None else (c_lim_hi if c_lim_hi is not None else r_hi)
+                if z_lo > z_hi + 1e-9:
+                    cv_issues.append(f"{cid}:zone_conflict")
+                if (
+                    (c_lim_lo is not None and z_lo < c_lim_lo - 1e-9)
+                    or (c_lim_hi is not None and z_hi > c_lim_hi + 1e-9)
+                ):
+                    cv_issues.append(f"{cid}:zone_outside_limits")
                 ref_val = 0.5 * (z_lo + z_hi)
                 tol_val = max(1e-6, 0.5 * (z_hi - z_lo))
+                phys_lo, phys_hi = z_lo, z_hi
                 is_zone = 1.0
+                frame_valid = z_hi > z_lo + 1e-12
+                lo_act_c = 1.0 if (z_lo_raw is not None or c_lim_lo is not None) else -1.0
+                hi_act_c = 1.0 if (z_hi_raw is not None or c_lim_hi is not None) else -1.0
             else:
                 tgt_rec = snap.get(f"{cid}.target")
+                frame_valid = True
                 if tgt_rec is not None:
-                    t_ok, _, t_reason = self._is_good_fresh(tgt_rec, t_now, max_age)
+                    t_ok, _, t_reason = self._is_good_fresh(tgt_rec, t_now, tgt_max_age)
+                    cand_ref: Optional[float] = None
                     if t_ok:
-                        cand_ref = float(tgt_rec.value)
-                        if not math.isfinite(cand_ref):
-                            t_ok, t_reason = False, "non_finite"
-                    ref_val = float(tgt_rec.value) if t_ok else float(cs.get("target", mid))
-                    if not t_ok:
+                        try:
+                            cand_ref = float(tgt_rec.value)
+                            if not math.isfinite(cand_ref):
+                                t_ok, t_reason = False, "non_finite"
+                        except (TypeError, ValueError):
+                            t_ok, t_reason = False, "invalid"
+                    if t_ok and cand_ref is not None:
+                        _tighten_expiry(tgt_rec, tgt_max_age)
+                        ref_val = cand_ref
+                    else:
+                        st_tgt = cs.get("target")
+                        ref_val = (
+                            float(st_tgt)
+                            if isinstance(st_tgt, (int, float)) and not isinstance(st_tgt, bool)
+                            else r_mid
+                        )
+                        frame_valid = isinstance(st_tgt, (int, float)) and not isinstance(st_tgt, bool)
                         cv_issues.append(f"{cid}:target_{t_reason}")
-                elif "target" in cs and cs["target"] is not None:
+                elif (
+                    "target" in cs
+                    and cs["target"] is not None
+                    and isinstance(cs["target"], (int, float))
+                    and not isinstance(cs["target"], bool)
+                ):
                     ref_val = float(cs["target"])
                 else:
-                    ref_val = mid
+                    ref_val = r_mid
+                    frame_valid = False
                     cv_issues.append(f"{cid}:missing_target")
                 if (c_lim_lo is not None and ref_val < c_lim_lo - 1e-9) or (
                     c_lim_hi is not None and ref_val > c_lim_hi + 1e-9
                 ):
                     cv_issues.append(f"{cid}:target_outside_limits")
-                tol_val = float(cs.get("tolerance", 0.05 * half))
+                raw_tol = cs.get("tolerance")
+                tol_val = max(1e-6, float(raw_tol) if raw_tol is not None else 0.05 * r_half)
+                phys_lo = c_lim_lo if c_lim_lo is not None else r_lo
+                phys_hi = c_lim_hi if c_lim_hi is not None else r_hi
                 is_zone = 0.0
+                lo_act_c = 1.0
+                hi_act_c = 1.0
 
             if not pv_ok:
                 cv_issues.append(f"{cid}:{pv_reason}")
 
-            row_enc.append([(pv_val - mid) / half, float(pv_ok), pv_age, (ref_val - mid) / half, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-            spec_enc.append([-1.0, 1.0, tol_val / half, float(cs.get("priority", 1.0)), is_zone, 0.0])
+            if use_legacy_cv:
+                origin_cv, scale_cv = r_mid, r_half
+                ref_norm = (ref_val - origin_cv) / scale_cv
+                val_norm = ((pv_val - origin_cv) / scale_cv) if pv_ok else ref_norm
+                lo_cv_n = -1.0
+                hi_cv_n = 1.0
+                tol_cv_n = tol_val / scale_cv
+            else:
+                if cid not in self._cv_frames and frame_valid:
+                    self._cv_frames[cid] = (ref_val, max(1e-12, tol_val))
+                origin_cv, scale_cv = self._cv_frames.get(cid, (ref_val, max(1e-12, tol_val)))
+                lo_raw = (phys_lo - origin_cv) / scale_cv
+                hi_raw = (phys_hi - origin_cv) / scale_cv
+                if is_zone > 0.5:
+                    ref_norm = 0.5 * (lo_raw + hi_raw)
+                    tol_cv_n = max(1e-6, 0.5 * (hi_raw - lo_raw))
+                else:
+                    ref_norm = (ref_val - origin_cv) / scale_cv
+                    tol_cv_n = max(1e-6, tol_val / scale_cv)
+                val_norm = ((pv_val - origin_cv) / scale_cv) if pv_ok else ref_norm
+                lo_cv_n = max(-16.0, min(16.0, lo_raw))
+                hi_cv_n = max(-16.0, min(16.0, hi_raw))
+                tol_cv_n = max(0.0, min(16.0, tol_cv_n))
+
+            weight_cv = max(0.0, min(16.0, float(cs.get("priority", 1.0))))
+            row_enc.append(
+                [val_norm, float(pv_ok), max(0.0, pv_age), ref_norm, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            )
+            spec_enc.append(
+                _pad_spec(
+                    [lo_cv_n, hi_cv_n, tol_cv_n, weight_cv, is_zone, 0.0],
+                    lo_act=lo_act_c,
+                    hi_act=hi_act_c,
+                )
+            )
 
         # 2. Inspect read-only DV signals.
         for did in self._dv_ids:
             ds = self.dv_specs[did]
             max_age = float(ds.get("max_age_s", self.default_max_age_s))
+            dv_max_age = _source_max_age_s(ds, "pv", max_age)
             rng = ds.get("range", [0.0, 100.0])
             r_lo, r_hi = float(rng[0]), float(rng[1])
             half = max(1e-6, 0.5 * (r_hi - r_lo))
             mid = 0.5 * (r_lo + r_hi)
             dv_rec = snap.get(f"{did}.pv")
-            dv_ok, dv_age, _ = self._is_good_fresh(dv_rec, t_now, max_age)
-            dv_val = float(dv_rec.value) if (dv_ok and dv_rec is not None and math.isfinite(float(dv_rec.value))) else mid
+            dv_ok, dv_age, _ = self._is_good_fresh(dv_rec, t_now, dv_max_age)
+            if dv_ok and dv_rec is not None:
+                try:
+                    dv_val = float(dv_rec.value)
+                    if not math.isfinite(dv_val):
+                        dv_ok = False
+                        dv_val = mid
+                    else:
+                        _tighten_expiry(dv_rec, dv_max_age)
+                except (TypeError, ValueError):
+                    dv_ok = False
+                    dv_val = mid
+            else:
+                dv_val = mid
             val_n = (dv_val - mid) / half if dv_ok else 0.0
-            row_enc.append([val_n, float(dv_ok), dv_age, val_n, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-            spec_enc.append([-1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+            row_enc.append([val_n, float(dv_ok), max(0.0, dv_age), val_n, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            dv_tol_n = 1.0 if use_legacy_cv else 0.02
+            spec_enc.append(_pad_spec([-1.0, 1.0, dv_tol_n, 0.0, 0.0, 0.0]))
 
-        # 3. Inspect every MV (`sent`, `applied`, `actual`, `ack`, `mode`, `write_allowed`, directional inhibit).
+        # 3. Inspect every MV (`sent`, `applied`, `actual`, `ack`, `mode`, `write_allowed`, directional inhibit, dynamic limits).
         mv_states: dict[str, dict[str, Any]] = {}
         new_applied: dict[str, float] = {}
         for mid in self._mv_ids:
             ms = self.mv_specs[mid]
             ch = self._mv_channels[mid]
             max_age = float(ms.get("max_age_s", self.default_max_age_s))
+            app_max_age = _source_max_age_s(ms, "applied", max_age)
+            act_max_age = _source_max_age_s(ms, "actual", max_age)
+            wa_max_age = _source_max_age_s(ms, "write_allowed", max_age)
+            mode_max_age = _source_max_age_s(ms, "mode", max_age)
+            ack_max_age = _source_max_age_s(ms, "ack", max_age)
+
             lims = ms.get("limits") or {}
+            rng = ms.get("range", [0.0, 100.0])
             low_lim = None if lims.get("low") is None else float(lims["low"])
             high_lim = None if lims.get("high") is None else float(lims["high"])
+            mv_lim_reason: Optional[str] = None
+            for side_key in ("low", "high"):
+                ml_rec = snap.get(f"{mid}.limit_{side_key}")
+                if ml_rec is not None:
+                    ml_ok, _, ml_r = self._is_good_fresh(ml_rec, t_now, max_age)
+                    ml_val: Optional[float] = None
+                    if ml_ok:
+                        try:
+                            ml_val = float(ml_rec.value)
+                            if not math.isfinite(ml_val):
+                                ml_ok, ml_r = False, "non_finite"
+                        except (TypeError, ValueError):
+                            ml_ok, ml_r = False, "invalid"
+                    if ml_ok and ml_val is not None:
+                        _tighten_expiry(ml_rec, max_age)
+                        if side_key == "low":
+                            low_lim = ml_val
+                        else:
+                            high_lim = ml_val
+                    else:
+                        mv_lim_reason = f"mv_limit_{side_key}_{ml_r}"
+
+            limit_conflict = (
+                low_lim is not None and high_lim is not None and low_lim > high_lim + 1e-9
+            )
 
             app_rec = snap.get(f"{mid}.applied")
-            app_ok, app_age, app_reason = self._is_good_fresh(app_rec, t_now, max_age)
+            app_ok, app_age, app_reason = self._is_good_fresh(app_rec, t_now, app_max_age)
             base_val = float(app_rec.value) if (app_ok and app_rec is not None) else None
             if base_val is not None and not math.isfinite(base_val):
                 app_ok, base_val, app_reason = False, None, "non_finite_applied"
             if app_ok and app_rec is not None:
-                exp_t = app_rec.sampled_at + timedelta(seconds=max_age)
-                if exp_t < earliest_expiry:
-                    earliest_expiry = exp_t
+                _tighten_expiry(app_rec, app_max_age)
                 if base_val is not None:
                     new_applied[mid] = base_val
 
             sent_rec = snap.get(f"{mid}.sent")
             sent_ok, _, _ = self._is_good_fresh(sent_rec, t_now, max_age)
-            sent_val = float(sent_rec.value) if (sent_ok and sent_rec is not None and math.isfinite(float(sent_rec.value))) else None
+            sent_val: Optional[float] = None
+            if sent_ok and sent_rec is not None:
+                try:
+                    sv = float(sent_rec.value)
+                    if math.isfinite(sv):
+                        sent_val = sv
+                except (TypeError, ValueError):
+                    sent_val = None
 
             act_rec = snap.get(f"{mid}.actual")
-            act_ok, _, _ = self._is_good_fresh(act_rec, t_now, max_age)
-            act_val = float(act_rec.value) if (act_ok and act_rec is not None and math.isfinite(float(act_rec.value))) else None
+            act_ok, _, _ = self._is_good_fresh(act_rec, t_now, act_max_age)
+            act_val: Optional[float] = None
+            if act_ok and act_rec is not None:
+                try:
+                    av = float(act_rec.value)
+                    if math.isfinite(av):
+                        act_val = av
+                        _tighten_expiry(act_rec, act_max_age)
+                except (TypeError, ValueError):
+                    act_val = None
 
             wa_rec = snap.get(f"{mid}.write_allowed")
             perm_status = "verified_allowed"
             if wa_rec is not None:
-                wa_ok, _, wa_reason = self._is_good_fresh(wa_rec, t_now, max_age)
+                wa_ok, _, wa_reason = self._is_good_fresh(wa_rec, t_now, wa_max_age)
                 if not wa_ok:
                     write_ok = False
                     perm_status = f"unknown_{wa_reason}"
                     auth_reason = f"write_allowed_{wa_reason}"
                 else:
+                    _tighten_expiry(wa_rec, wa_max_age)
                     parsed_wa = _parse_strict_bool(wa_rec.value)
                     if parsed_wa is True:
                         write_ok = True
@@ -949,11 +1380,12 @@ class ControlV1Session:
             mode_ok = True
             mode_reason: Optional[str] = None
             if mode_rec is not None:
-                m_fresh, _, m_f_reason = self._is_good_fresh(mode_rec, t_now, max_age)
+                m_fresh, _, m_f_reason = self._is_good_fresh(mode_rec, t_now, mode_max_age)
                 if not m_fresh:
                     mode_ok = False
                     mode_reason = f"mode_{m_f_reason}"
                 else:
+                    _tighten_expiry(mode_rec, mode_max_age)
                     parsed_mode = _parse_mode_allowed(mode_rec.value)
                     if parsed_mode is False:
                         mode_ok = False
@@ -981,6 +1413,8 @@ class ControlV1Session:
                 inh_rec = snap.get(f"{mid}.inhibit_{dir_name}")
                 if inh_rec is not None:
                     i_ok, _, _ = self._is_good_fresh(inh_rec, t_now, max_age)
+                    if i_ok:
+                        _tighten_expiry(inh_rec, max_age)
                     i_val = _parse_strict_bool(inh_rec.value) if i_ok else None
                     if i_val is True or (i_val is None and self.decision_mode == "advisory"):
                         if dir_name == "up":
@@ -990,6 +1424,8 @@ class ControlV1Session:
                 al_rec = snap.get(f"{mid}.allow_{dir_name}")
                 if al_rec is not None:
                     a_ok, _, _ = self._is_good_fresh(al_rec, t_now, max_age)
+                    if a_ok:
+                        _tighten_expiry(al_rec, max_age)
                     a_val = _parse_strict_bool(al_rec.value) if a_ok else None
                     if a_val is False or (a_val is None and self.decision_mode == "advisory"):
                         if dir_name == "up":
@@ -997,35 +1433,62 @@ class ControlV1Session:
                         else:
                             allow_down = False
 
+            # Strict ack verification (#554 edge case 2): freshness, quality, sent ordering, request_id parity.
+            ack_configured = bool(ms.get("ack") or ms.get("ack_required"))
             ack_rec = snap.get(f"{mid}.ack")
+            ack_mode: str = "unconfigured_degraded"
             if ack_rec is not None:
-                ack_str = str(ack_rec.value).strip().lower()
-                ack_ok = ack_str in ("accepted", "partial", "1", "true")
-                ack_reason = None if ack_ok else f"ack_{ack_str}"
+                ack_mode = "verified"
+                ack_fresh, _, ack_f_reason = self._is_good_fresh(ack_rec, t_now, ack_max_age)
+                if not ack_fresh:
+                    ack_ok = False
+                    ack_reason: Optional[str] = f"ack_{ack_f_reason}"
+                else:
+                    _tighten_expiry(ack_rec, ack_max_age)
+                    ack_str = str(ack_rec.value).strip().lower()
+                    if ack_str not in ("accepted", "partial", "1", "true"):
+                        ack_ok = False
+                        ack_reason = f"ack_{ack_str}"
+                    elif sent_rec is not None and ack_rec.sampled_at < sent_rec.sampled_at:
+                        ack_ok = False
+                        ack_reason = "ack_older_than_sent"
+                    else:
+                        expected_req_id: Optional[str] = None
+                        if sent_rec is not None and sent_rec.request_id is not None:
+                            expected_req_id = sent_rec.request_id
+                        elif self.decision_mode == "advisory" and mid in self._last_advisory_decision_id:
+                            expected_req_id = self._last_advisory_decision_id[mid]
+                        if (
+                            expected_req_id is not None
+                            and ack_rec.request_id is not None
+                            and ack_rec.request_id != expected_req_id
+                        ):
+                            ack_ok = False
+                            ack_reason = "ack_request_id_mismatch"
+                        else:
+                            ack_ok = True
+                            ack_reason = None
+            elif ack_configured and self.decision_mode == "advisory":
+                if bool(ms.get("ack_required")) or (sent_rec is not None):
+                    ack_mode = "verified"
+                    ack_ok = False
+                    ack_reason = "ack_missing"
+                else:
+                    ack_mode = "unconfigured_degraded"
+                    ack_ok = True
+                    ack_reason = None
             else:
+                ack_mode = "unconfigured_degraded"
                 ack_ok = True
                 ack_reason = None
 
             in_limits = (
                 base_val is not None
+                and (not limit_conflict)
                 and (low_lim is None or base_val >= low_lim - 1e-9)
                 and (high_lim is None or base_val <= high_lim + 1e-9)
             )
-            reason: Optional[str] = None
-            if cv_issues:
-                reason = "cv_invalid:" + ",".join(cv_issues)
-            elif not app_ok or base_val is None:
-                reason = f"applied_{app_reason}"
-            elif not in_limits:
-                reason = "base_out_of_limits"
-            elif not write_ok:
-                reason = auth_reason
-            elif not mode_ok:
-                reason = mode_reason
-            elif not ack_ok:
-                reason = ack_reason
-
-            if base_val is not None and in_limits and write_ok and mode_ok and ack_ok:
+            if base_val is not None and (not limit_conflict) and (mv_lim_reason is None) and write_ok and mode_ok and ack_ok:
                 dn_av, up_av = compute_v1_available_travel(
                     base_val,
                     low=low_lim,
@@ -1038,6 +1501,26 @@ class ControlV1Session:
                 )
             else:
                 dn_av, up_av = 0.0, 0.0
+
+            can_recover_oob = (not in_limits) and (not limit_conflict) and (dn_av > 1e-12 or up_av > 1e-12)
+
+            reason: Optional[str] = None
+            if cv_issues:
+                reason = "cv_invalid:" + ",".join(cv_issues)
+            elif mv_lim_reason is not None:
+                reason = mv_lim_reason
+            elif limit_conflict:
+                reason = "limit_conflict"
+            elif not app_ok or base_val is None:
+                reason = f"applied_{app_reason}"
+            elif not write_ok:
+                reason = auth_reason
+            elif not mode_ok:
+                reason = mode_reason
+            elif not ack_ok:
+                reason = ack_reason
+            elif (not in_limits) and (not can_recover_oob):
+                reason = "base_out_of_limits"
 
             # Strict causal `req_eff` provenance (#554):
             # 1) Actual external `sent` event relative to prior `applied` (highest priority)
@@ -1052,12 +1535,12 @@ class ControlV1Session:
                 allow_advisory_memory
                 and self.decision_mode == "advisory"
                 and ack_ok
-                and mid in self._last_advisory_move
+                and mid in self._last_advisory_model_action
                 and mid in self._last_advisory_proposed
                 and base_val is not None
                 and abs(base_val - self._last_advisory_proposed[mid]) <= max(1e-5, 0.05 * ch.step)
             ):
-                req_eff = self._last_advisory_move[mid]
+                req_eff = self._last_advisory_model_action[mid]
                 req_source = "advisory_confirmed"
             elif prev_q is not None and base_val is not None and ch.step > 0.0:
                 req_eff = max(-1.0, min(1.0, (base_val - prev_q) / ch.step))
@@ -1065,6 +1548,19 @@ class ControlV1Session:
             else:
                 req_eff = 0.0
                 req_source = "unknown"
+
+            # Fixed-initial-limits MV coordinate framing (`obs_contract/v1`), matching `AIOM4PublicController`.
+            eff_lo_t = low_lim if low_lim is not None else float(rng[0])
+            eff_hi_t = high_lim if high_lim is not None else float(rng[1])
+            mv_width_t = max(0.0, eff_hi_t - eff_lo_t)
+            cur_mid_mv = 0.5 * (eff_lo_t + eff_hi_t)
+            cur_half_mv = 0.5 * max(mv_width_t, max(ch.step / 64.0, 1e-12))
+            if mid not in self._mv_frames and (not limit_conflict):
+                self._mv_frames[mid] = (cur_mid_mv, max(1e-12, cur_half_mv))
+            mv_mid0, mv_half0 = self._mv_frames.get(mid, (cur_mid_mv, max(1e-12, cur_half_mv)))
+
+            pinned_mv = mv_width_t <= 1e-9 * max(ch.step, 1e-12)
+            write_auth_f = float(write_ok and mode_ok and (not limit_conflict) and (not pinned_mv))
 
             mv_states[mid] = dict(
                 base=base_val,
@@ -1084,62 +1580,120 @@ class ControlV1Session:
                 permission_status=perm_status,
                 req_source=req_source,
                 ack_ok=ack_ok,
+                ack_mode=ack_mode,
                 app_ok=app_ok,
+                out_of_limits_recovery=can_recover_oob,
             )
 
-            q_enc = base_val if base_val is not None else ch.center
+            q_enc = base_val if base_val is not None else mv_mid0
             act_enc = act_val if act_val is not None else q_enc
+            q_norm = (q_enc - mv_mid0) / mv_half0
+            ach_norm = (act_enc - mv_mid0) / mv_half0
+            lo_mv_n = (eff_lo_t - mv_mid0) / mv_half0
+            hi_mv_n = (eff_hi_t - mv_mid0) / mv_half0
+            rate_n = ch.step / mv_half0
             seen_f = 1.0 if act_val is not None else 0.0
-            sat = (1.0 if act_enc >= ch.hi else 0.0) - (1.0 if act_enc <= ch.lo else 0.0)
+            sat = ((1.0 if ach_norm >= hi_mv_n - 1e-3 else 0.0) - (1.0 if ach_norm <= lo_mv_n + 1e-3 else 0.0)) * seen_f
+            gap = (q_norm - ach_norm) * seen_f
+            role_code = self.obs_contract.mv_role_code(str(ms["kind"]))
+
             row_enc.append(
                 [
-                    ch.norm(q_enc),
+                    q_norm,
                     float(app_ok),
-                    app_age,
+                    max(0.0, app_age),
                     req_eff,
-                    (q_enc - act_enc) / ch.half,
+                    gap,
                     seen_f,
-                    sat * seen_f,
+                    sat,
                     float(ack_ok),
-                    float(write_ok and mode_ok),
-                    1.0 if ms["kind"] == "direct" else 0.5,
+                    write_auth_f,
+                    role_code,
                 ]
             )
-            spec_enc.append([-1.0, 1.0, ch.step / ch.half, 0.0, 0.0, 0.0])
+            mv_spec_w = 0.0 if use_legacy_cv else 0.03
+            spec_enc.append(
+                _pad_spec(
+                    [
+                        max(-16.0, min(16.0, lo_mv_n)),
+                        max(-16.0, min(16.0, hi_mv_n)),
+                        max(0.0, min(16.0, rate_n)),
+                        mv_spec_w,
+                        0.0,
+                        0.0,
+                    ]
+                )
+            )
 
         return row_enc, spec_enc, mv_states, earliest_expiry, new_applied
 
     def _backfill_causal_history_before(self, t_now: datetime) -> None:
         """Materialize any unrecorded prior periodic ticks from bulk-ingested events strictly causally (#554)."""
-        vis_times = [
-            rec.sampled_at
-            for _, rec in self._events
+        vis_events = [
+            (sig, rec)
+            for sig, rec in self._events
             if rec.available_at <= t_now and rec.sampled_at <= t_now
         ]
-        if not vis_times:
+        if not vis_events:
             return
-        t_min = min(vis_times)
-        max_hist_ticks = 256
-        if self.policy is not None and hasattr(self.policy, "cfg") and hasattr(self.policy.cfg, "window"):
-            max_hist_ticks = max(max_hist_ticks, int(self.policy.cfg.window) + 8)
+        t_min = min(rec.sampled_at for _, rec in vis_events)
+        t_first_vis = min(rec.available_at for _, rec in vis_events)
+        max_hist_ticks = max(
+            256,
+            int(self.obs_contract.window) * (1 + int(self.obs_contract.max_archive_k)) + 8,
+        )
 
-        # Build aligned periodic timestamps `t_now - k * period_s` covering earliest ingested data up to `t_now`.
+        # Build aligned periodic timestamps covering earliest ingested data up to `t_now`.
+        # When `t_now - t_first_vis` is an integer multiple of `period_s` within microsecond
+        # datetime quantization (<= 2 us), anchor forward from `t_first_vis` so fractional `period_s`
+        # never misses `t0 + j * period_s` events by 1 microsecond while remaining 100% strictly causal.
+        span_s = (t_now - t_first_vis).total_seconds()
+        n_approx = round(span_s / self.period_s) if self.period_s > 0.0 else 0
+        aligned_forward = n_approx >= 1 and abs(span_s - n_approx * self.period_s) <= 2e-6
         grid: list[datetime] = []
-        k = 1
-        while k <= max_hist_ticks:
-            tk = t_now - timedelta(seconds=k * self.period_s)
-            if self._prev_as_of is not None and tk <= self._prev_as_of + timedelta(microseconds=1):
-                break
-            # Stop once the grid tick precedes all available history by >= 1 full period.
-            if tk < t_min - timedelta(seconds=self.period_s - 1e-6):
-                break
-            # Only include ticks where at least one signal is already causally visible at `tk`.
-            if any(rec.available_at <= tk and rec.sampled_at <= tk for _, rec in self._events):
+        if aligned_forward:
+            start_j = max(0, n_approx - max_hist_ticks)
+            for j in range(start_j, n_approx):
+                tk = t_first_vis + timedelta(seconds=j * self.period_s)
+                if self._prev_as_of is not None and tk <= self._prev_as_of + timedelta(microseconds=1):
+                    continue
                 grid.append(tk)
-            k += 1
-        grid.reverse()
+        else:
+            k = 1
+            while k <= max_hist_ticks:
+                tk = t_now - timedelta(seconds=k * self.period_s)
+                if self._prev_as_of is not None and tk <= self._prev_as_of + timedelta(microseconds=1):
+                    break
+                if tk < t_min - timedelta(seconds=self.period_s - 1e-6):
+                    break
+                if tk >= t_first_vis:
+                    grid.append(tk)
+                k += 1
+            grid.reverse()
+        if not grid:
+            return
+
+        # O(E log E + T) incremental causal sweep: identical snapshot semantics to `_causal_snapshot(tk)`
+        # because `ingest()` enforces `sampled_at <= available_at` on every event.
+        ordered = sorted(vis_events, key=lambda item: (item[1].available_at, item[1].order_idx))
+        running_snap: dict[str, _LatestSignal] = {}
+        cursor = 0
+        n_ord = len(ordered)
         for tk in grid:
-            row_k, _, _, _, app_k = self._build_tick_state(tk, self.period_s, allow_advisory_memory=False)
+            while cursor < n_ord and ordered[cursor][1].available_at <= tk:
+                sig, rec = ordered[cursor]
+                cursor += 1
+                prev = running_snap.get(sig)
+                if prev is None:
+                    running_snap[sig] = rec
+                else:
+                    key_new = (rec.sampled_at, rec.available_at, rec.sequence, rec.order_idx)
+                    key_old = (prev.sampled_at, prev.available_at, prev.sequence, prev.order_idx)
+                    if key_new >= key_old:
+                        running_snap[sig] = rec
+            row_k, _, _, _, app_k = self._build_tick_state(
+                tk, self.period_s, allow_advisory_memory=False, snap_override=running_snap
+            )
             self._history_rows.append(row_k)
             for mid, val in app_k.items():
                 self._prev_applied[mid] = val
@@ -1172,11 +1726,14 @@ class ControlV1Session:
             t_now, elapsed_s, allow_advisory_memory=True
         )
         self._history_rows.append(row_enc)
+        self._last_spec_enc = [list(r) for r in spec_enc]
+        self._last_mv_states = mv_states
 
         # 4. Run neural policy (pure forward pass, zero formulas!) or caller-supplied test policy.
         raw_actions = self._infer_raw_actions(t_now, spec_enc)
 
         # 5. Assemble per-MV `aio.control/v1` output using exact directional travel & quantization.
+        dec_id = decision_id or f"d-{self._decision_seq + 1}"
         any_mv_invalid = any(st["reason"] is not None for st in mv_states.values())
         moves_out: dict[str, dict[str, Any]] = {}
         for j, mid in enumerate(self._mv_ids):
@@ -1195,7 +1752,9 @@ class ControlV1Session:
                     reason=r_block,
                 )
                 self._last_advisory_move.pop(mid, None)
+                self._last_advisory_model_action.pop(mid, None)
                 self._last_advisory_proposed.pop(mid, None)
+                self._last_advisory_decision_id.pop(mid, None)
                 continue
 
             a_j = float(raw_actions[j])
@@ -1210,7 +1769,9 @@ class ControlV1Session:
                     reason="non_finite_policy_output",
                 )
                 self._last_advisory_move.pop(mid, None)
+                self._last_advisory_model_action.pop(mid, None)
                 self._last_advisory_proposed.pop(mid, None)
+                self._last_advisory_decision_id.pop(mid, None)
                 continue
 
             if self.policy_output_kind == "m4_latent":
@@ -1220,6 +1781,8 @@ class ControlV1Session:
                     applied_base=st["base"],
                     raw_action=dec_a,
                     elapsed_s=elapsed_s,
+                    low=st["low"],
+                    high=st["high"],
                     max_rate=st["max_rate"],
                     max_step=st["max_step"],
                     allow_down=st["allow_down"],
@@ -1236,7 +1799,9 @@ class ControlV1Session:
                         reason=mig["reason"],
                     )
                     self._last_advisory_move.pop(mid, None)
+                    self._last_advisory_model_action.pop(mid, None)
                     self._last_advisory_proposed.pop(mid, None)
+                    self._last_advisory_decision_id.pop(mid, None)
                 elif mig["status"] == "hold":
                     h_reason = mig["reason"]
                     if dec_a > 0.0 and not st["allow_up"]:
@@ -1257,7 +1822,9 @@ class ControlV1Session:
                     moves_out[mid] = mv_entry
                     if self.decision_mode == "advisory":
                         self._last_advisory_move[mid] = 0.0
+                        self._last_advisory_model_action[mid] = dec_a
                         self._last_advisory_proposed[mid] = float(mig["proposed"])
+                        self._last_advisory_decision_id[mid] = dec_id
                 else:
                     mv_entry = dict(
                         status="suggest",
@@ -1272,7 +1839,9 @@ class ControlV1Session:
                     moves_out[mid] = mv_entry
                     if self.decision_mode == "advisory":
                         self._last_advisory_move[mid] = float(mig["move"])
+                        self._last_advisory_model_action[mid] = dec_a
                         self._last_advisory_proposed[mid] = float(mig["proposed"])
+                        self._last_advisory_decision_id[mid] = dec_id
                 continue
 
             a_j = max(-1.0, min(1.0, a_j))
@@ -1292,7 +1861,9 @@ class ControlV1Session:
                 moves_out[mid] = mv_entry
                 if self.decision_mode == "advisory":
                     self._last_advisory_move[mid] = 0.0
+                    self._last_advisory_model_action[mid] = 0.0
                     self._last_advisory_proposed[mid] = float(st["base"])
+                    self._last_advisory_decision_id[mid] = dec_id
                 continue
 
             proposed, delta, q_reason = apply_v1_move(
@@ -1323,7 +1894,9 @@ class ControlV1Session:
                 moves_out[mid] = mv_entry
                 if self.decision_mode == "advisory":
                     self._last_advisory_move[mid] = 0.0
+                    self._last_advisory_model_action[mid] = 0.0
                     self._last_advisory_proposed[mid] = float(st["base"])
+                    self._last_advisory_decision_id[mid] = dec_id
             else:
                 eff_move = (delta / st["up_avail"]) if delta > 0.0 else (delta / st["down_avail"])
                 eff_move = round(max(-1.0, min(1.0, eff_move)), 8)
@@ -1340,7 +1913,9 @@ class ControlV1Session:
                 moves_out[mid] = mv_entry
                 if self.decision_mode == "advisory":
                     self._last_advisory_move[mid] = eff_move
+                    self._last_advisory_model_action[mid] = eff_move
                     self._last_advisory_proposed[mid] = float(proposed)
+                    self._last_advisory_decision_id[mid] = dec_id
 
         for mid, val in new_applied.items():
             self._prev_applied[mid] = val
@@ -1353,10 +1928,12 @@ class ControlV1Session:
             model=self.model_name,
             interface_version=INTERFACE_VERSION,
             adapter_version=ADAPTER_VERSION,
-            decision_id=decision_id or f"d-{self._decision_seq}",
+            input_transform_version=self.obs_contract.version,
+            decision_id=dec_id,
             as_of=format_iso8601(t_now),
             valid_until=format_iso8601(max(t_now, earliest_expiry)),
             decision_mode=self.decision_mode,
+            ack_modes={mid: st["ack_mode"] for mid, st in mv_states.items()},
             moves=moves_out,
         )
         self._cached_decisions[t_now] = out
@@ -1370,7 +1947,20 @@ class ControlV1Session:
         if callable(self.policy) and not isinstance(self.policy, torch.nn.Module):
             return [float(x) for x in self.policy(self._history_rows, spec_enc, as_of)]
 
-        # Pure neural DirectPolicy forward pass (zero formulas).
+        nc = len(self._cv_ids) + len(self._dv_ids)
+        prior_t = self._causal_prior(as_of)
+        if self._ctx_engine is not None:
+            mu_list, meta = self._ctx_engine.infer(
+                self._history_rows,
+                spec_enc,
+                prior_t,
+                self.period_s,
+                nc=nc,
+            )
+            self._last_infer_meta = meta
+            return mu_list
+
+        # Generic torch.nn.Module fallback (non-DirectPolicy custom module).
         cfg = self.policy.cfg
         dev = next(self.policy.parameters()).device
         w = int(cfg.window)
@@ -1388,11 +1978,9 @@ class ControlV1Session:
         spec_t = torch.tensor(spec_enc, dtype=torch.float32, device=dev).unsqueeze(0)
         from aio.m4.core import fast_inputs
 
-        nc = len(self._cv_ids) + len(self._dv_ids)
         fast_feat = fast_inputs(fast_seq, spec_t, nc, spec_dim=cfg.spec_dim).unsqueeze(1)
-        prior_t = self._causal_prior(as_of).to(device=dev).unsqueeze(0)
         dt_t = torch.tensor([self.period_s], dtype=torch.float32, device=dev)
-        mu = self.policy(h_t, dt_t, prior_t, fast_feat, None)
+        mu = self.policy(h_t, dt_t, prior_t.to(device=dev).unsqueeze(0), fast_feat, None)
         return [float(x) for x in mu[0, 0].detach().cpu().tolist()]
 
 

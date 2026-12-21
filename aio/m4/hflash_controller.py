@@ -14,6 +14,7 @@ Constitutional deployment guarantees:
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping, Optional, Union
 
@@ -21,6 +22,7 @@ import numpy as np
 import torch
 
 from aio.m4.core import DirectPolicy, F_REC, F_SPEC, F_SPEC_V3, decode, fast_inputs, load_m4_actor, model_name
+from aio.m4.obs_contract import ObsContract, build_obs_contract, parse_obs_contract
 from hflash.protocol.obs import Obs, PublicSpec
 
 
@@ -152,8 +154,10 @@ class AIOM4PublicController:
         *,
         device: Optional[Union[str, torch.device]] = None,
         stay: bool = True,
-        use_archive_after_warmup: bool = False,
+        use_archive_after_warmup: Optional[bool] = None,
         paired: Optional[bool] = None,
+        obs_contract: Optional[Union[ObsContract, Mapping[str, Any]]] = None,
+        refresh_every_override: Optional[int] = None,
     ) -> None:
         self.net = net.eval()
         if device is not None:
@@ -163,7 +167,32 @@ class AIOM4PublicController:
             self.device = next(self.net.parameters()).device
         self.cfg = self.net.cfg
         self.stay = bool(stay)
-        self.use_archive_after_warmup = bool(use_archive_after_warmup)
+        if obs_contract is not None:
+            parsed_contract = parse_obs_contract(obs_contract, self.cfg)
+            eff_use_arc = (
+                parsed_contract.use_archive_after_warmup
+                if use_archive_after_warmup is None
+                else bool(use_archive_after_warmup)
+            )
+        else:
+            eff_use_arc = False if use_archive_after_warmup is None else bool(use_archive_after_warmup)
+            parsed_contract = parse_obs_contract(
+                build_obs_contract(self.cfg, use_archive_after_warmup=eff_use_arc),
+                self.cfg,
+            )
+        eff_refresh = int(
+            parsed_contract.refresh_every if refresh_every_override is None else refresh_every_override
+        )
+        if eff_refresh < 1:
+            raise ValueError(f"refresh_every_override must be >= 1, got {eff_refresh}")
+        self.obs_contract = replace(
+            parsed_contract,
+            use_archive_after_warmup=eff_use_arc,
+            refresh_every=eff_refresh,
+        )
+        self.use_archive_after_warmup = eff_use_arc
+        self.refresh_every = eff_refresh
+        self._max_archive_k = int(self.obs_contract.max_archive_k)
         self.paired_override = paired
 
         self._spec: Optional[PublicSpec] = None
@@ -176,17 +205,27 @@ class AIOM4PublicController:
         *,
         device: Union[str, torch.device] = "cpu",
         stay: bool = True,
-        use_archive_after_warmup: bool = False,
+        use_archive_after_warmup: Optional[bool] = None,
         paired: Optional[bool] = None,
+        obs_contract: Optional[Union[ObsContract, Mapping[str, Any]]] = None,
+        refresh_every_override: Optional[int] = None,
     ) -> AIOM4PublicController:
-        """Load an AIO M.4 checkpoint directly as a `PublicController`."""
-        net = load_m4_actor(path, device=device)
+        """Load an AIO M.4 checkpoint directly as a `PublicController` (honoring locked `obs_contract`)."""
+        p = Path(path)
+        net = load_m4_actor(p, device=device)
+        ck_contract = obs_contract
+        if ck_contract is None:
+            ck = torch.load(p, map_location="cpu", weights_only=True)
+            if isinstance(ck, Mapping) and ck.get("obs_contract") is not None:
+                ck_contract = ck["obs_contract"]
         return cls(
             net,
             device=device,
             stay=stay,
             use_archive_after_warmup=use_archive_after_warmup,
             paired=paired,
+            obs_contract=ck_contract,
+            refresh_every_override=refresh_every_override,
         )
 
     def _clear_state(self) -> None:
@@ -220,6 +259,7 @@ class AIOM4PublicController:
         self._mv_slew_nom0: Optional[torch.Tensor] = None
         self._mv_pos_f0: Optional[torch.Tensor] = None
         self._mv_norm_init: Optional[torch.Tensor] = None
+        self._last_encoded: Optional[dict[str, Optional[torch.Tensor]]] = None
 
     def reset(self, spec: PublicSpec) -> None:
         """Reset causal history buffer and cached context for a new episode or batch."""
@@ -647,7 +687,12 @@ class AIOM4PublicController:
         write_auth = mv_movable.to(f64) * (1.0 - lim_conflict).clamp(0.0, 1.0)
         write_auth_mask = mv_movable & (lim_conflict <= 0.5)
         ok_mv = mv_mask
-        role_mv = mv_mask
+        if self.obs_contract.mv_mode_encoding == "per_channel_kind" and obs.get("mv_kind_code") is not None:
+            role_mv = (
+                _to_tensor(obs["mv_kind_code"], dev, f64, unbatched=unbatched, expected_ndim_batched=2) * mv_mask
+            )
+        else:
+            role_mv = mv_mask
 
         row_mv = torch.stack(
             (q_norm, ok_mv, z_mv, prev_req, gap, read_ok, sat, ack, write_auth, role_mv),
@@ -767,8 +812,8 @@ class AIOM4PublicController:
                     )
             self._hist = shifted
 
-        # Optional archive promotion after causal warmup (disabled by default for cold-start simplicity).
-        if self.use_archive_after_warmup and self.cfg.archive > 0:
+        # Optional archive promotion after causal warmup (honors `obs_contract.max_archive_k`).
+        if self.use_archive_after_warmup and self._max_archive_k > 0:
             if self._tick > 0 and (self._tick % w == 0):
                 if self._pending_archive is not None:
                     self._archive_chunks.append(self._pending_archive)
@@ -790,7 +835,7 @@ class AIOM4PublicController:
                         if self._archive_end_ticks is None
                         else torch.cat((self._archive_end_ticks, pend_et), dim=1)
                     )
-                    if len(self._archive_chunks) > self.cfg.archive:
+                    if len(self._archive_chunks) > self._max_archive_k:
                         self._archive_chunks.pop(0)
                         self._archive_valid = self._archive_valid[:, 1:]
                         self._archive_end_ticks = self._archive_end_ticks[:, 1:]
@@ -801,7 +846,7 @@ class AIOM4PublicController:
                 self._pending_archive_valid = torch.ones((b,), device=self.device, dtype=torch.bool)
                 self._pending_archive_end_tick = self._tick
 
-        if self._ctx is None or (self._tick % self.cfg.refresh == 0):
+        if self._ctx is None or (self._tick % self.refresh_every == 0):
             age_s: Optional[torch.Tensor] = None
             arc_valid: Optional[torch.Tensor] = None
             if self._archive_edges is not None:
@@ -827,6 +872,17 @@ class AIOM4PublicController:
         a = decode(mu, self.cfg.deadband)
         a = torch.nan_to_num(a, nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
         a = a * write_auth_mask.to(a.dtype)
+
+        self._last_encoded = dict(
+            row=row.detach().clone(),
+            hist=self._hist.detach().clone(),
+            spec=spec_t.detach().clone(),
+            prior=prior_t.detach().clone(),
+            fast=fast.detach().clone(),
+            mu=mu.detach().clone(),
+            action=a.detach().clone(),
+            archive_edges=None if self._archive_edges is None else self._archive_edges.detach().clone(),
+        )
 
         self._prev_action = a.detach().clone()
         self._tick += 1
@@ -905,7 +961,7 @@ class AIOM4PublicController:
                     )
             self._hist = shifted
 
-        if self.use_archive_after_warmup and self.cfg.archive > 0:
+        if self.use_archive_after_warmup and self._max_archive_k > 0:
             if self._tick > 0 and (self._tick % w == 0):
                 if self._pending_archive is not None:
                     self._archive_chunks.append(self._pending_archive)
@@ -927,7 +983,7 @@ class AIOM4PublicController:
                         if self._archive_end_ticks is None
                         else torch.cat((self._archive_end_ticks, pend_et), dim=1)
                     )
-                    if len(self._archive_chunks) > self.cfg.archive:
+                    if len(self._archive_chunks) > self._max_archive_k:
                         self._archive_chunks.pop(0)
                         self._archive_valid = self._archive_valid[:, 1:]
                         self._archive_end_ticks = self._archive_end_ticks[:, 1:]
@@ -959,6 +1015,7 @@ def policy(
         "path": str(p),
         "privileged": False,
         "config": ctl.cfg.to_dict(),
+        "obs_contract": ctl.obs_contract.to_dict(),
     }
     return ctl, meta
 

@@ -201,8 +201,8 @@ def test_issue_554_mixed_loop_heater_01_replay_edge_cases_and_direct_policy() ->
     assert dec2["moves"]["cooling"]["status"] == "unavailable"
     assert dec2["moves"]["cooling"]["proposed"] is None
     assert dec2["moves"]["cooling"]["reason"] == "write_not_allowed"
-    # Verify late older sampled_at=55.0 did NOT overwrite newer 79.0 PV in encoded row!
-    assert sess._history_rows[-1][0][0] == pytest.approx((79.0 - 75.0) / 75.0, abs=1e-5)
+    # Verify late older sampled_at=55.0 did NOT overwrite newer 79.0 PV in encoded row (`obs_contract/v1`: origin=80, scale=0.5)!
+    assert sess._history_rows[-1][0][0] == pytest.approx((79.0 - 80.0) / 0.5, abs=1e-5)
 
     # 3. Real pure-neural DirectPolicy end-to-end forward pass on mixed heater_01 point table.
     cfg = M4Config(size="tiny", window=16, patch=8, refresh=8, fast=5, deadband=0.10, archive=0)
@@ -303,8 +303,9 @@ def test_issue_554_decode_parity_deadband_near_limit_reject_and_quantization() -
 
     # Tick 1: nominal
     d1 = sess_nn.suggest("2026-12-21T10:00:00Z")
-    # Recompute exact latent -> decode -> legacy_bounded on the exact same tensor inputs
-    raw_mu1 = sess_nn._infer_raw_actions(sess_nn._prev_as_of, [[-1.0, 1.0, 0.5 / 75.0, 1.0, 0.0, 0.0], [-1.0, 1.0, 1.0, 0.0, 0.0, 0.0], [-1.0, 1.0, 2.0 / 30.0, 0.0, 0.0, 0.0], [-1.0, 1.0, 4.0 / 45.0, 0.0, 0.0, 0.0]])
+    # Recompute exact latent -> decode -> legacy_bounded on the exact same `obs_contract/v1` tensor inputs
+    assert sess_nn._last_spec_enc is not None
+    raw_mu1 = sess_nn._infer_raw_actions(sess_nn._prev_as_of, sess_nn._last_spec_enc)
     for j, (mid, base_q) in enumerate((("steam", 51.0), ("cooling", 30.0))):
         dec_ref = float(m4_decode(torch.tensor(raw_mu1[j]), cfg.deadband).item())
         exp_prop = legacy_bounded(sess_nn._mv_channels[mid], base_q, dec_ref)

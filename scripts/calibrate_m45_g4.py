@@ -51,8 +51,8 @@ def build_flagship_train_argv(
     mix_profile: str = "v46_hflash100",
     archive_k_choices: str = "0,1,2,4",
     noise_hold_choices: str = "1,2,4",
-    env_workers: int = 10,
-    env_prefetch: int = 20,
+    env_workers: int = 20,
+    env_prefetch: int = 40,
     eval_every: int = 200,
     save_every: int = 100,
 ) -> list[str]:
@@ -174,6 +174,12 @@ def _run_stress_pack(
                 peak_alloc_gb=round(peak_alloc_gb, 2),
                 peak_res_gb=round(peak_res_gb, 2),
             )
+        )
+        print(
+            f"  [stress {len(rows):2d}/{len(stress_specs)}] {label:26s} B={eff_b:3d} M={eff_m:3d} K={ak} "
+            f"| build={t_build:5.2f}s roll={t_roll:4.2f}s upd={t_upd:4.2f}s "
+            f"| res={peak_res_gb:5.2f}GB err={float(vals[5]):.2e}",
+            flush=True,
         )
         del ep, env
     return rows
@@ -399,8 +405,8 @@ def main() -> int:
     ap.add_argument("--mix-profile", type=str, default="v46_hflash100", help="Flagship mix profile (default: 100% canonical Hflash v46_hflash100).")
     ap.add_argument("--r-dim", type=int, default=256, help="Pinned edge/readout latent width (256 => 60,575,427 params; 128 => 59,538,371).")
     ap.add_argument("--noise-hold-choices", type=str, default="1,2,4", help="Exact --noise-hold-choices shared with long training.")
-    ap.add_argument("--cand-workers", type=int, default=10)
-    ap.add_argument("--cand-prefetch", type=int, default=20)
+    ap.add_argument("--cand-workers", type=int, default=20)
+    ap.add_argument("--cand-prefetch", type=int, default=40)
     ap.add_argument("--eval-every", type=int, default=200)
     ap.add_argument("--save-every", type=int, default=100)
     ap.add_argument("--min-full-iters", type=int, default=4000)

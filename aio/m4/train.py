@@ -53,6 +53,7 @@ from aio.m4.hflash_arena import (
     HFLASH_TRAIN_MECH_DAE,
     HFLASH_TRAIN_MECH_NX,
     HFLASH_TRAIN_MECH_PLANTS,
+    SHADOW_MECHANISM_GROUPS,
     HflashCompositionalArena,
     HflashLinearArena,
     HflashPretrainArena,
@@ -457,6 +458,340 @@ def _blank_cov_entry() -> dict[str, float]:
         all_masked_batches=0.0,
         process_trips=0.0,
         numeric_fails=0.0,
+    )
+
+
+_DYNAMIC_EVENT_SCALAR_KEYS: tuple[str, ...] = (
+    "generated",
+    "handover_alive",
+    "time_overlap",
+    "triggered",
+    "writable",
+    "entered_update",
+    "observed_release",
+    "sustained_recovery",
+    "terminated_trip",
+    "infeasible",
+    "numerical_fail",
+    "short_window_unobserved",
+)
+_DYNAMIC_EVENT_FAILURE_KEYS: tuple[str, ...] = (
+    "terminated_trip",
+    "infeasible",
+    "numerical_fail",
+    "short_window_unobserved",
+)
+_DYNAMIC_EVENT_PHASE_NAMES: tuple[str, ...] = (
+    "history_only",
+    "straddle_handover",
+    "post_handover_release",
+    "post_handover_sustained",
+    "no_event_control",
+)
+
+
+def _blank_fidelity_accum() -> dict[str, Any]:
+    return dict(
+        batches=0,
+        counters={k: dict(sum=0, known_batches=0, unknown_batches=0) for k in _DYNAMIC_EVENT_SCALAR_KEYS},
+        phase_counts=dict(
+            sums={nm: 0 for nm in _DYNAMIC_EVENT_PHASE_NAMES},
+            known_batches=0,
+            unknown_batches=0,
+        ),
+    )
+
+
+def _blank_dynamic_event_totals() -> dict[str, Any]:
+    return dict(
+        batches_observed=0,
+        batches_by_execution_fidelity={},
+        groups={g: dict(batches=0, fidelities={}) for g in SHADOW_MECHANISM_GROUPS},
+    )
+
+
+def _metadata_only_event_coverage(
+    desc: Mapping[str, Any],
+    *,
+    n_base_units: int,
+    groups: int,
+    updated_mask: Optional[torch.Tensor] = None,
+) -> dict[str, Any]:
+    """Honest Stage-1 `metadata_only` fallback for non-Hflash aux arenas (never fabricates 0)."""
+    n_traj = int(n_base_units) * max(1, int(groups))
+    ent_upd: Any = int(updated_mask.detach().cpu().bool().sum().item()) if updated_mask is not None else "unknown"
+    is_cold = (str(desc.get("history", "")) == "cold_start") or bool(desc.get("cold_start_mask", False))
+    is_quiet = (str(desc.get("history", "")) == "quiet") or ("quiet" in str(desc.get("regime", "")))
+
+    def _mk(active: bool) -> dict[str, Any]:
+        if not active:
+            return dict(
+                execution_fidelity="metadata_only",
+                generated=0,
+                handover_alive=0,
+                time_overlap=0,
+                triggered=0,
+                writable=0,
+                entered_update=0 if updated_mask is not None else "unknown",
+                observed_release="unknown",
+                sustained_recovery="unknown",
+                terminated_trip=0,
+                infeasible=0,
+                numerical_fail=0,
+                short_window_unobserved="unknown",
+                failure_breakdown=dict(
+                    terminated_trip=0,
+                    infeasible=0,
+                    numerical_fail=0,
+                    short_window_unobserved="unknown",
+                ),
+                phase_counts="unknown",
+            )
+        return dict(
+            execution_fidelity="metadata_only",
+            generated=n_traj,
+            handover_alive="unknown",
+            time_overlap="unknown",
+            triggered="unknown",
+            writable="unknown",
+            entered_update=ent_upd,
+            observed_release="unknown",
+            sustained_recovery="unknown",
+            terminated_trip="unknown",
+            infeasible="unknown",
+            numerical_fail="unknown",
+            short_window_unobserved="unknown",
+            failure_breakdown=dict(
+                terminated_trip="unknown",
+                infeasible="unknown",
+                numerical_fail="unknown",
+                short_window_unobserved="unknown",
+            ),
+            phase_counts="unknown",
+        )
+
+    return dict(
+        schema="m4-shadow-event-coverage/v1",
+        arena_class=f"aux:{desc.get('family', 'unknown')}",
+        execution_fidelity="metadata_only",
+        n_base_units=int(n_base_units),
+        groups=max(1, int(groups)),
+        n_trajectories=n_traj,
+        anchor_tick=None,
+        rollout_steps=None,
+        planned_steps=None,
+        by_mechanism_group=dict(
+            inner_loop_cap=_mk(False),
+            faults=_mk(False),
+            mech_drift=_mk(False),
+            cold_start=_mk(is_cold),
+            quiet=_mk(is_quiet),
+            comp_networks=_mk(False),
+        ),
+    )
+
+
+def merge_dynamic_event_coverage(totals: dict[str, Any], step_cov: Mapping[str, Any]) -> None:
+    """Accumulate one batch's `shadow_event_coverage()` into cumulative `totals` (#558)."""
+    totals["batches_observed"] = int(totals.get("batches_observed", 0)) + 1
+    top_fid = str(step_cov.get("execution_fidelity", "metadata_only"))
+    bfid = totals.setdefault("batches_by_execution_fidelity", {})
+    bfid[top_fid] = int(bfid.get(top_fid, 0)) + 1
+
+    by_grp = step_cov.get("by_mechanism_group")
+    if not isinstance(by_grp, Mapping):
+        return
+    groups_map = totals.setdefault("groups", {})
+    for g_name in SHADOW_MECHANISM_GROUPS:
+        g_acc = groups_map.setdefault(g_name, dict(batches=0, fidelities={}))
+        entry = by_grp.get(g_name)
+        if not isinstance(entry, Mapping):
+            continue
+        gen_v = entry.get("generated", 0)
+        has_gen = isinstance(gen_v, (int, float)) and not isinstance(gen_v, bool) and int(gen_v) > 0
+        pc_raw = entry.get("phase_counts")
+        has_ctrl_phase = (
+            isinstance(pc_raw, Mapping)
+            and any(
+                isinstance(pc_raw.get(nm), (int, float))
+                and not isinstance(pc_raw.get(nm), bool)
+                and int(pc_raw.get(nm, 0)) > 0
+                for nm in _DYNAMIC_EVENT_PHASE_NAMES
+            )
+        )
+        if not (has_gen or has_ctrl_phase):
+            continue
+        fid = str(entry.get("execution_fidelity", top_fid))
+        g_acc["batches"] = int(g_acc.get("batches", 0)) + 1
+        f_map = g_acc.setdefault("fidelities", {})
+        f_acc = f_map.setdefault(fid, _blank_fidelity_accum())
+        f_acc["batches"] = int(f_acc.get("batches", 0)) + 1
+        c_map = f_acc.setdefault("counters", {})
+        for k in _DYNAMIC_EVENT_SCALAR_KEYS:
+            c_acc = c_map.setdefault(k, dict(sum=0, known_batches=0, unknown_batches=0))
+            v = entry.get(k, "unknown")
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+                c_acc["sum"] = int(c_acc.get("sum", 0)) + int(v)
+                c_acc["known_batches"] = int(c_acc.get("known_batches", 0)) + 1
+            else:
+                c_acc["unknown_batches"] = int(c_acc.get("unknown_batches", 0)) + 1
+        p_acc = f_acc.setdefault(
+            "phase_counts",
+            dict(sums={nm: 0 for nm in _DYNAMIC_EVENT_PHASE_NAMES}, known_batches=0, unknown_batches=0),
+        )
+        if isinstance(pc_raw, Mapping):
+            p_sums = p_acc.setdefault("sums", {nm: 0 for nm in _DYNAMIC_EVENT_PHASE_NAMES})
+            for nm in _DYNAMIC_EVENT_PHASE_NAMES:
+                pv = pc_raw.get(nm, 0)
+                if isinstance(pv, (int, float)) and not isinstance(pv, bool):
+                    p_sums[nm] = int(p_sums.get(nm, 0)) + int(pv)
+            p_acc["known_batches"] = int(p_acc.get("known_batches", 0)) + 1
+        else:
+            p_acc["unknown_batches"] = int(p_acc.get("unknown_batches", 0)) + 1
+
+
+def _serialize_fidelity_accum(f_acc: Mapping[str, Any], *, execution_fidelity: str) -> dict[str, Any]:
+    out: dict[str, Any] = dict(
+        execution_fidelity=str(execution_fidelity),
+        batches=int(f_acc.get("batches", 0)),
+    )
+    c_map = f_acc.get("counters", {})
+    unk_metrics: dict[str, int] = {}
+    for k in _DYNAMIC_EVENT_SCALAR_KEYS:
+        ca = c_map.get(k, {})
+        kb = int(ca.get("known_batches", 0))
+        ub = int(ca.get("unknown_batches", 0))
+        if kb == 0 and ub > 0:
+            out[k] = "unknown"
+        else:
+            out[k] = int(ca.get("sum", 0))
+            if ub > 0:
+                unk_metrics[k] = ub
+    out["failure_breakdown"] = {k: out[k] for k in _DYNAMIC_EVENT_FAILURE_KEYS}
+    p_acc = f_acc.get("phase_counts", {})
+    p_kb = int(p_acc.get("known_batches", 0))
+    p_ub = int(p_acc.get("unknown_batches", 0))
+    if p_kb == 0 and p_ub > 0:
+        out["phase_counts"] = "unknown"
+    else:
+        p_sums = p_acc.get("sums", {})
+        out["phase_counts"] = {nm: int(p_sums.get(nm, 0)) for nm in _DYNAMIC_EVENT_PHASE_NAMES}
+        if p_ub > 0:
+            unk_metrics["phase_counts"] = p_ub
+    if unk_metrics:
+        out["unknown_batches_by_metric"] = unk_metrics
+    return out
+
+
+def serialize_dynamic_event_coverage(totals: Mapping[str, Any]) -> dict[str, Any]:
+    """Serialize cumulative Stage-1 shadow dynamic event coverage for `coverage_ledger.json` (#558)."""
+    groups_raw = totals.get("groups", {})
+    by_group_out: dict[str, Any] = {}
+    for g_name in SHADOW_MECHANISM_GROUPS:
+        g_acc = groups_raw.get(g_name, {}) if isinstance(groups_raw, Mapping) else {}
+        f_map = g_acc.get("fidelities", {}) if isinstance(g_acc, Mapping) else {}
+        fids_seen = sorted(str(f) for f in f_map.keys())
+        if len(fids_seen) == 0:
+            default_unk = g_name not in ("inner_loop_cap", "faults")
+            by_group_out[g_name] = dict(
+                execution_fidelity="unobserved",
+                execution_fidelities_seen=[],
+                by_execution_fidelity={},
+                batches=0,
+                generated=0,
+                handover_alive=0,
+                time_overlap=0,
+                triggered=0,
+                writable=0,
+                entered_update=0,
+                observed_release=("unknown" if default_unk else 0),
+                sustained_recovery=("unknown" if default_unk else 0),
+                terminated_trip=0,
+                infeasible=0,
+                numerical_fail=0,
+                short_window_unobserved=("unknown" if default_unk else 0),
+                failure_breakdown=dict(
+                    terminated_trip=0,
+                    infeasible=0,
+                    numerical_fail=0,
+                    short_window_unobserved=("unknown" if default_unk else 0),
+                ),
+                phase_counts=(
+                    "unknown"
+                    if default_unk
+                    else {nm: 0 for nm in _DYNAMIC_EVENT_PHASE_NAMES}
+                ),
+            )
+            continue
+
+        by_fid_ser = {
+            fid: _serialize_fidelity_accum(f_map[fid], execution_fidelity=fid)
+            for fid in fids_seen
+        }
+        # Merge across fidelities for the group summary while keeping per-fidelity breakdowns explicit.
+        merged_acc = _blank_fidelity_accum()
+        for fid in fids_seen:
+            fa = f_map[fid]
+            merged_acc["batches"] += int(fa.get("batches", 0))
+            for k in _DYNAMIC_EVENT_SCALAR_KEYS:
+                src_c = fa.get("counters", {}).get(k, {})
+                dst_c = merged_acc["counters"][k]
+                dst_c["sum"] += int(src_c.get("sum", 0))
+                dst_c["known_batches"] += int(src_c.get("known_batches", 0))
+                dst_c["unknown_batches"] += int(src_c.get("unknown_batches", 0))
+            src_p = fa.get("phase_counts", {})
+            merged_acc["phase_counts"]["known_batches"] += int(src_p.get("known_batches", 0))
+            merged_acc["phase_counts"]["unknown_batches"] += int(src_p.get("unknown_batches", 0))
+            for nm in _DYNAMIC_EVENT_PHASE_NAMES:
+                merged_acc["phase_counts"]["sums"][nm] += int(src_p.get("sums", {}).get(nm, 0))
+        grp_fid = fids_seen[0] if len(fids_seen) == 1 else "mixed"
+        grp_ser = _serialize_fidelity_accum(merged_acc, execution_fidelity=grp_fid)
+        grp_ser["execution_fidelities_seen"] = fids_seen
+        grp_ser["by_execution_fidelity"] = by_fid_ser
+        by_group_out[g_name] = grp_ser
+
+    return dict(
+        schema="m4-dynamic-event-coverage/v1",
+        stage="shadow_stage1",
+        batches_observed=int(totals.get("batches_observed", 0)),
+        batches_by_execution_fidelity={
+            str(k): int(v)
+            for k, v in sorted((totals.get("batches_by_execution_fidelity") or {}).items())
+        },
+        by_mechanism_group=by_group_out,
+    )
+
+
+def _build_checkpoint_obs_contract(cfg: M4Config) -> dict[str, Any]:
+    """Build checkpoint `obs_contract` metadata via lazy import (zero conflict if module absent)."""
+    try:
+        from aio.m4.obs_contract import build_obs_contract  # type: ignore[import-not-found]
+
+        raw: Any = None
+        for call_fn in (
+            lambda: build_obs_contract(cfg),
+            lambda: build_obs_contract(cfg.to_dict()),
+            lambda: build_obs_contract(),
+        ):
+            try:
+                raw = call_fn()
+                break
+            except TypeError:
+                continue
+        if isinstance(raw, Mapping):
+            return {str(k): v for k, v in raw.items()}
+        if hasattr(raw, "to_dict") and callable(raw.to_dict):
+            return {str(k): v for k, v in raw.to_dict().items()}
+    except ImportError:
+        pass
+    return dict(
+        schema="m4-obs-contract/v1-fallback",
+        spec_dim=int(getattr(cfg, "spec_dim", 6)),
+        window=int(getattr(cfg, "window", 0)),
+        archive=int(getattr(cfg, "archive", 0)),
+        work_order_input=bool(getattr(cfg, "work_order_input", False)),
+        bound_active_input=bool(getattr(cfg, "bound_active_input", False)),
+        rel_cv_encode=bool(getattr(cfg, "rel_cv_encode", False)),
     )
 
 
@@ -2078,6 +2413,8 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
     dual_lambdas: dict[str, float] = {}
     family_totals: dict[str, dict[str, float]] = {}
     coverage_totals: dict[str, dict[str, float]] = {}
+    dynamic_event_totals: dict[str, Any] = _blank_dynamic_event_totals()
+    obs_contract_meta: dict[str, Any] = _build_checkpoint_obs_contract(cfg)
     last_saved_step = -1
 
     if a.resume and last_path.is_file():
@@ -2122,6 +2459,9 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         raw_cov = ck.get("coverage_totals")
         if isinstance(raw_cov, dict):
             coverage_totals = {str(k): {str(sk): float(sv) for sk, sv in v.items()} for k, v in raw_cov.items() if isinstance(v, dict)}
+        raw_dyn = ck.get("dynamic_event_totals")
+        if isinstance(raw_dyn, dict) and isinstance(raw_dyn.get("groups"), dict):
+            dynamic_event_totals = raw_dyn
         _truncate_jsonl(metrics_path, start)
         _truncate_jsonl(eval_hist_path, start)
         del ck
@@ -2237,6 +2577,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
                 k: {sk: round(float(sv), 6) for sk, sv in v.items()}
                 for k, v in sorted(coverage_totals.items())
             },
+            dynamic_event_coverage=serialize_dynamic_event_coverage(dynamic_event_totals),
         )
         write_text_atomic(out / "coverage_ledger.json", json.dumps(payload, indent=2, allow_nan=False) + "\n")
 
@@ -2247,6 +2588,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             policy=cpu_policy,
             step=step_idx,
             config=cfg.to_dict(),
+            obs_contract=obs_contract_meta,
             model_name=mname,
             key=key,
             recipe_key=recipe_key,
@@ -2264,6 +2606,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             dual_lambdas=dict(sorted(dual_lambdas.items())),
             family_totals={k: dict(v) for k, v in sorted(family_totals.items())},
             coverage_totals={k: dict(v) for k, v in sorted(coverage_totals.items())},
+            dynamic_event_totals=dynamic_event_totals,
             meta=dict(meta, iter=step_idx),
             resume_state=dict(
                 iter=step_idx,
@@ -2670,6 +3013,21 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             if ident_upd_steps <= 0.0:
                 ce["all_masked_batches"] += 1.0
 
+        # #558 Stage-1 shadow dynamic event coverage aggregation (ONE reduction per episode, zero GPU stall).
+        upd_mask_step: Optional[torch.Tensor] = (
+            (upd_steps_raw > 0) if isinstance(upd_steps_raw, torch.Tensor) else None
+        )
+        if hasattr(env, "shadow_event_coverage"):
+            step_ev_cov = env.shadow_event_coverage(updated_mask=upd_mask_step)
+        else:
+            step_ev_cov = _metadata_only_event_coverage(
+                desc,
+                n_base_units=int(eff_batch),
+                groups=g_step,
+                updated_mask=upd_mask_step,
+            )
+        merge_dynamic_event_coverage(dynamic_event_totals, step_ev_cov)
+
         c_dim, m_dim, _ = _desc_dims(desc)
         live_step = int(round(vals[2]))
         live_total += live_step
@@ -2800,6 +3158,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
                         policy=_cpu_state_dict(net),
                         step=i,
                         config=cfg.to_dict(),
+                        obs_contract=obs_contract_meta,
                         model_name=mname,
                         best_dev=best_dev,
                         selection_metric=("dev_combined_score" if use_combined_sel else "dev_score"),
@@ -2817,6 +3176,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
                         policy=_cpu_state_dict(net),
                         step=i,
                         config=cfg.to_dict(),
+                        obs_contract=obs_contract_meta,
                         model_name=mname,
                         best_hflash=best_hflash,
                         dev_metrics=dev_summary,
