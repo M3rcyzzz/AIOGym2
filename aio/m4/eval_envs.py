@@ -8029,7 +8029,11 @@ def linear_mimo_handover_diagnostic(
         fail_tb: torch.Tensor,
         trip_tb: torch.Tensor,
         tv_tb: torch.Tensor,
-        out_tb: torch.Tensor,
+        reach_ok_tb: torch.Tensor,
+        delay_ok_tb: torch.Tensor,
+        ord_ok_tb: torch.Tensor,
+        ord_exc_tb: torch.Tensor,
+        dt_b: torch.Tensor,
         mask: torch.Tensor,
         *,
         k_first: Optional[torch.Tensor] = None,
@@ -8045,9 +8049,47 @@ def linear_mimo_handover_diagnostic(
         # First failure tick (None / t_len if never failed)
         has_fail = stopped[-1]
         first_fail_idx = torch.where(has_fail, stopped.to(torch.int64).argmax(dim=0), torch.full((b_sz,), t_len, dtype=torch.long))
-        in_band_step = (~out_tb) & live
-        in_band_rate_u = in_band_step.to(torch.float64).mean(dim=0)
-        cont_in_band_u = in_band_step.all(dim=0).to(torch.float64)
+        # Separated compliance metrics (#507):
+        # 1) reachable_ref_margin: ~o.outside (delayed reachable ref + uncancelable/unreachable margin)
+        # 2) delayed_ref_strict:   delayed ref without extra margin
+        # 3) current_order:        pre-decision published order using true task lo/hi (NEVER display plo/phi)
+        reach_step = reach_ok_tb & live
+        delay_step = delay_ok_tb & live
+        ord_step = ord_ok_tb & live
+        reach_rate_u = reach_step.to(torch.float64).mean(dim=0)
+        delay_rate_u = delay_step.to(torch.float64).mean(dim=0)
+        ord_rate_u = ord_step.to(torch.float64).mean(dim=0)
+        gap_rate_u = reach_rate_u - ord_rate_u
+        cont_in_band_u = reach_step.all(dim=0).to(torch.float64)
+        ord_cont_u = ord_step.all(dim=0).to(torch.float64)
+
+        dt_f = dt_b.to(torch.float64)
+        # Continuous current-order compliance streaks (max & shift-end tail) from effective delivery tick
+        max_streak = torch.zeros(b_sz, dtype=torch.long)
+        tail_streak = torch.zeros(b_sz, dtype=torch.long)
+        for u_i in range(b_sz):
+            k0_u = int(k_first[u_i].item()) if k_first is not None else 0
+            k0_u = max(0, min(k0_u, t_len))
+            seq = ord_step[k0_u:, u_i].tolist()
+            cur_s = 0
+            best_s = 0
+            for ok_v in seq:
+                if ok_v:
+                    cur_s += 1
+                    if cur_s > best_s:
+                        best_s = cur_s
+                else:
+                    cur_s = 0
+            max_streak[u_i] = best_s
+            tail_streak[u_i] = cur_s
+        ord_ticks_u = ord_step.sum(dim=0)
+        reach_ticks_u = reach_step.sum(dim=0)
+        delay_ticks_u = delay_step.sum(dim=0)
+        ord_sec_u = ord_ticks_u.to(torch.float64) * dt_f
+        max_streak_sec_u = max_streak.to(torch.float64) * dt_f
+        tail_streak_sec_u = tail_streak.to(torch.float64) * dt_f
+        ord_exc_int_u = (ord_exc_tb * live.to(torch.float64)).sum(dim=0)
+        ord_exc_int_s_u = ord_exc_int_u * dt_f
 
         idx = mask.nonzero().flatten()
         n_sel = int(idx.numel())
@@ -8073,6 +8115,20 @@ def linear_mimo_handover_diagnostic(
         j_u = j_all[idx]
         f_u = has_fail[idx]
         ff_vals = first_fail_idx[idx][f_u]
+        per_unit_comp = [
+            dict(
+                unit=int(u_i),
+                dt_s=round(float(dt_f[u_i].item()), 4),
+                reachable_ref_margin_ticks=int(reach_ticks_u[u_i].item()),
+                delayed_ref_strict_ticks=int(delay_ticks_u[u_i].item()),
+                current_order_ticks=int(ord_ticks_u[u_i].item()),
+                unavoidable_delay_margin_gap_ticks=int((reach_ticks_u[u_i] - ord_ticks_u[u_i]).item()),
+                current_order_max_streak_ticks=int(max_streak[u_i].item()),
+                current_order_tail_streak_ticks=int(tail_streak[u_i].item()),
+                current_order_excess_error_integral_s=round(float(ord_exc_int_s_u[u_i].item()), 5),
+            )
+            for u_i in idx.tolist()
+        ]
         return dict(
             n_units=n_sel,
             mean_J=round(float(j_u.mean().item()), 5),
@@ -8083,8 +8139,21 @@ def linear_mimo_handover_diagnostic(
             first_fail_tick_mean=round(float(ff_vals.to(torch.float64).mean().item()), 2) if ff_vals.numel() > 0 else None,
             live_ticks_before_fail_mean=round(float(live[:, idx].to(torch.float64).sum(dim=0).mean().item()), 2),
             actual_travel_pre_fail_mean=round(float(tv_pre_fail[idx].mean().item()), 5),
-            in_band_rate=round(float(in_band_rate_u[idx].mean().item()), 5),
+            in_band_rate=round(float(reach_rate_u[idx].mean().item()), 5),
+            reachable_ref_margin_in_band_rate=round(float(reach_rate_u[idx].mean().item()), 5),
+            delayed_ref_strict_in_band_rate=round(float(delay_rate_u[idx].mean().item()), 5),
+            current_order_in_band_rate=round(float(ord_rate_u[idx].mean().item()), 5),
+            unavoidable_delay_margin_gap_rate=round(float(gap_rate_u[idx].mean().item()), 5),
+            current_order_in_band_seconds_mean=round(float(ord_sec_u[idx].mean().item()), 4),
+            current_order_max_streak_ticks_mean=round(float(max_streak[idx].to(torch.float64).mean().item()), 3),
+            current_order_max_streak_seconds_mean=round(float(max_streak_sec_u[idx].mean().item()), 4),
+            current_order_tail_streak_ticks_mean=round(float(tail_streak[idx].to(torch.float64).mean().item()), 3),
+            current_order_tail_streak_seconds_mean=round(float(tail_streak_sec_u[idx].mean().item()), 4),
+            current_order_excess_error_integral_mean=round(float(ord_exc_int_u[idx].mean().item()), 5),
+            current_order_excess_error_integral_s_mean=round(float(ord_exc_int_s_u[idx].mean().item()), 5),
             continuous_in_band_rate=round(float(cont_in_band_u[idx].mean().item()), 5),
+            current_order_continuous_in_band_rate=round(float(ord_cont_u[idx].mean().item()), 5),
+            per_unit_compliance=per_unit_comp,
             win_0_32=_win(0, 32),
             win_32_128=_win(32, 128),
             win_128_end=_win(128, t_len),
@@ -8111,7 +8180,35 @@ def linear_mimo_handover_diagnostic(
         slew_b = batch.c["slew"].to(torch.float64).clamp_min(1e-8)
         mvm_b = batch.c["mvm"].to(torch.float64)
         n_mv_b = mvm_b.sum(dim=1).clamp_min(1.0)
-        act_cv_b = (batch.c["trk"] + batch.c["zon"]).sum(dim=1).clamp_min(1.0)
+        trk_b = batch.c["trk"] > 0
+        zon_b = batch.c["zon"] > 0
+        bandf_b = batch.c["bandf"].to(torch.float64)
+        bandf_safe = bandf_b.clamp_min(1e-6)
+        n_ctrl_b = (trk_b | zon_b).to(torch.float64).sum(dim=1).clamp_min(1.0)
+        dt_b = batch.c["dt"].to(torch.float64)
+
+        def _eval_step_compliance(
+            st_after: Any,
+            o_k: Any,
+            sp_pre: torch.Tensor,
+            task_k: Mapping[str, torch.Tensor],
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            reach_ok = (~o_k.outside).all(dim=1)
+            delay_ok = (~(((o_k.err.abs() > 1.0) & trk_b) | ((o_k.viol > 0.0) & zon_b))).all(dim=1)
+            yt64 = st_after.yt.to(torch.float64)
+            sp64 = sp_pre.to(torch.float64)
+            lo64 = task_k["lo"].to(torch.float64)
+            hi64 = task_k["hi"].to(torch.float64)
+            tv_ord = trk_b & ((yt64 - sp64).abs() > bandf_b)
+            zv_ord = zon_b & ((yt64 < lo64) | (yt64 > hi64))
+            ord_ok = (~(tv_ord | zv_ord)).all(dim=1)
+            trk_exc = ((yt64 - sp64).abs() - bandf_b).clamp_min(0.0) / bandf_safe
+            zon_exc = ((lo64 - yt64).clamp_min(0.0) + (yt64 - hi64).clamp_min(0.0)) / bandf_safe
+            ord_exc = (
+                torch.where(trk_b, trk_exc, torch.zeros_like(trk_exc))
+                + torch.where(zon_b, zon_exc, torch.zeros_like(zon_exc))
+            ).sum(dim=1) / n_ctrl_b
+            return reach_ok, delay_ok, ord_ok, ord_exc
 
         def _make_ctl() -> AIOM4PublicController:
             c_obj = AIOM4PublicController(net, device=dev, paired=(not unpaired))
@@ -8121,22 +8218,32 @@ def linear_mimo_handover_diagnostic(
         # 1. Arm 0: Direct t=0 cold-start baseline over 0..(W + post_steps - 1)
         st0 = hflash_reset(batch, calm=False)
         ctl0 = _make_ctl()
-        l0_l, f0_l, p0_l, tv0_l, out0_l = [], [], [], [], []
+        l0_l, f0_l, p0_l, tv0_l = [], [], [], []
+        r0_l, d0_l, o0_l, e0_l = [], [], [], []
         for k in range(w_k0 + h_post):
             obs_k = hflash_observe(batch, st0, k, units="normalized", unpaired=unpaired)
             a_k = ctl0.act(obs_k)
             xv_pre = st0.xv.to(torch.float64).clone()
+            sp_pre = st0.target.clone()
+            task_k = batch.task(batch.seg_at(k), k)
             st0, o_k = hflash_step(batch, st0, a_k, k, guard_mode="adaptive", calm=False, unpermute=True)
             l0_l.append(o_k.loss.to(torch.float64))
             f0_l.append(o_k.fail.to(torch.bool))
             p0_l.append(o_k.trip.to(torch.bool))
             tv0_l.append((((st0.xv.to(torch.float64) - xv_pre).abs() / slew_b) * mvm_b).sum(dim=1) / n_mv_b)
-            out0_l.append(o_k.outside.sum(dim=1).to(torch.float64) / act_cv_b > 1e-6)
+            rk, dk, ok, ek = _eval_step_compliance(st0, o_k, sp_pre, task_k)
+            r0_l.append(rk)
+            d0_l.append(dk)
+            o0_l.append(ok)
+            e0_l.append(ek)
         t0_full_loss = torch.stack(l0_l, dim=0)
         t0_full_fail = torch.stack(f0_l, dim=0)
         t0_full_trip = torch.stack(p0_l, dim=0)
         t0_full_tv = torch.stack(tv0_l, dim=0)
-        t0_full_out = torch.stack(out0_l, dim=0)
+        t0_full_reach = torch.stack(r0_l, dim=0)
+        t0_full_delay = torch.stack(d0_l, dim=0)
+        t0_full_ord = torch.stack(o0_l, dim=0)
+        t0_full_exc = torch.stack(e0_l, dim=0)
 
         # 2. Pre-handover incumbent prefix (0..W-1) using ACTUAL incumbent requests via observe_external_step (#502)
         st_pre = hflash_reset(batch, calm=False)
@@ -8190,7 +8297,8 @@ def linear_mimo_handover_diagnostic(
                 ctl_arm = _clone_warm(flat_old=False)
 
             scale_m = float(arm.split("A_scale_")[1]) if arm.startswith("A_scale_") else 1.0
-            la, fa, pa, tva, outa = [], [], [], [], []
+            la, fa, pa, tva = [], [], [], []
+            ra, da, oa, ea = [], [], [], []
             for k in range(w_k0, w_k0 + h_post):
                 obs_k = hflash_observe(
                     batch,
@@ -8215,18 +8323,28 @@ def linear_mimo_handover_diagnostic(
                         elif arm == "B_recent_fast_flat_old" and first_fast_ref is not None:
                             assert torch.equal(ctl_arm._hist[:, -fast_k - 1 :], first_fast_ref)
                 xv_pre = st_a.xv.to(torch.float64).clone()
+                sp_pre = st_a.target.clone()
+                task_k = batch.task(batch.seg_at(k), k)
                 st_a, o_k = hflash_step(batch, st_a, a_k, k, guard_mode="adaptive", calm=False, unpermute=True)
                 la.append(o_k.loss.to(torch.float64))
                 fa.append(o_k.fail.to(torch.bool))
                 pa.append(o_k.trip.to(torch.bool))
                 tva.append((((st_a.xv.to(torch.float64) - xv_pre).abs() / slew_b) * mvm_b).sum(dim=1) / n_mv_b)
-                outa.append(o_k.outside.sum(dim=1).to(torch.float64) / act_cv_b > 1e-6)
+                rk, dk, ok, ek = _eval_step_compliance(st_a, o_k, sp_pre, task_k)
+                ra.append(rk)
+                da.append(dk)
+                oa.append(ok)
+                ea.append(ek)
             arm_results[arm] = _summarize_arm(
                 torch.stack(la, dim=0),
                 torch.stack(fa, dim=0),
                 torch.stack(pa, dim=0),
                 torch.stack(tva, dim=0),
-                torch.stack(outa, dim=0),
+                torch.stack(ra, dim=0),
+                torch.stack(da, dim=0),
+                torch.stack(oa, dim=0),
+                torch.stack(ea, dim=0),
+                dt_b,
                 reached_w,
             )
 
@@ -8235,7 +8353,11 @@ def linear_mimo_handover_diagnostic(
             t0_full_fail,
             t0_full_trip,
             t0_full_tv,
-            t0_full_out,
+            t0_full_reach,
+            t0_full_delay,
+            t0_full_ord,
+            t0_full_exc,
+            dt_b,
             torch.ones(b_n, dtype=torch.bool),
             k_first=batch.k_first,
         )
@@ -8244,7 +8366,11 @@ def linear_mimo_handover_diagnostic(
             t0_full_fail[w_k0:],
             t0_full_trip[w_k0:],
             t0_full_tv[w_k0:],
-            t0_full_out[w_k0:],
+            t0_full_reach[w_k0:],
+            t0_full_delay[w_k0:],
+            t0_full_ord[w_k0:],
+            t0_full_exc[w_k0:],
+            dt_b,
             torch.ones(b_n, dtype=torch.bool),
         )
         return dict(
@@ -8296,6 +8422,17 @@ def linear_mimo_handover_diagnostic(
                 win_128_end_J=_wmean(lambda br: br["arms"][an]["win_128_end"]["mean_J"]),
                 actual_travel_pre_fail_mean=_wmean(lambda br: br["arms"][an]["actual_travel_pre_fail_mean"]),
                 in_band_rate=_wmean(lambda br: br["arms"][an]["in_band_rate"]),
+                reachable_ref_margin_in_band_rate=_wmean(lambda br: br["arms"][an]["reachable_ref_margin_in_band_rate"]),
+                delayed_ref_strict_in_band_rate=_wmean(lambda br: br["arms"][an]["delayed_ref_strict_in_band_rate"]),
+                current_order_in_band_rate=_wmean(lambda br: br["arms"][an]["current_order_in_band_rate"]),
+                unavoidable_delay_margin_gap_rate=_wmean(lambda br: br["arms"][an]["unavoidable_delay_margin_gap_rate"]),
+                current_order_in_band_seconds_mean=_wmean(lambda br: br["arms"][an]["current_order_in_band_seconds_mean"]),
+                current_order_max_streak_ticks_mean=_wmean(lambda br: br["arms"][an]["current_order_max_streak_ticks_mean"]),
+                current_order_max_streak_seconds_mean=_wmean(lambda br: br["arms"][an]["current_order_max_streak_seconds_mean"]),
+                current_order_tail_streak_ticks_mean=_wmean(lambda br: br["arms"][an]["current_order_tail_streak_ticks_mean"]),
+                current_order_tail_streak_seconds_mean=_wmean(lambda br: br["arms"][an]["current_order_tail_streak_seconds_mean"]),
+                current_order_excess_error_integral_mean=_wmean(lambda br: br["arms"][an]["current_order_excess_error_integral_mean"]),
+                current_order_excess_error_integral_s_mean=_wmean(lambda br: br["arms"][an]["current_order_excess_error_integral_s_mean"]),
             )
 
         # Paired comparisons on exact identical units
@@ -8376,7 +8513,13 @@ def linear_mimo_handover_diagnostic(
         )
 
     return dict(
-        audit_version="m4-linear-mimo-handover-diag-v1",
+        audit_version="m4-linear-mimo-handover-diag-v2",
+        compliance_definitions=dict(
+            reachable_ref_margin_in_band_rate="All controlled CVs inside Hflash delayed reachable ref + uncancelable/unreachable margin (~o.outside), pre-fail; backward-compatible alias `in_band_rate`.",
+            delayed_ref_strict_in_band_rate="All controlled CVs inside delayed ref tolerance without extra margin (|o.err|<=1 for tracking, o.viol<=0 for zone), pre-fail.",
+            current_order_in_band_rate="All controlled CVs inside pre-decision published order using true task `lo`/`hi` (NEVER display-padded `plo`/`phi`) and `bandf`, pre-fail (#507).",
+            unavoidable_delay_margin_gap_rate="Difference (reachable_ref_margin_in_band_rate - current_order_in_band_rate) separating unavoidable delay/margin allowance from policy tracking error.",
+        ),
         split=split_norm,
         dims=[nc, nm],
         b_per_batch=b_n,

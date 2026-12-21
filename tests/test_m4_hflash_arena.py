@@ -531,22 +531,79 @@ def test_hflash_linear_arena_cold_start_parity_and_v45_universal() -> None:
         stats = shared_update(net7, ep, opt7, clip=1.0, micro=2)
         assert float(stats[5]) < 1e-5
 
-    # 4. v45_universal mix profile: ~25% hflash_linear, zero leakage, v44_ff_order 100% preserved
+    # 4. v45_universal & 2x2 factorial ablation profiles (#502):
+    # - Exact identical step indices for hflash_mech, compositional, single-loop, and #462/#472/#488 overlays
+    # - Zero dilution of hflash_mech share (Slice 2 MIMO swap only)
+    # - Zero exposure to ABLATE_HOLDOUT_LINEAR_FAMILIES in v45_ablate_10/11
+    from aio.m4.hflash_arena import ABLATE_HOLDOUT_LINEAR_FAMILIES, sample_random_linear_menu
+
     n_lin = 0
     n_lin_cold = 0
     n_lin_unp = 0
+    n_cold_phys = 0
+    mech_steps = {p: [] for p in ("v44_ff_order", "v45_ablate_00", "v45_ablate_01", "v45_ablate_10", "v45_ablate_11", "v45_universal")}
+    comp_steps = {p: [] for p in mech_steps}
     for step_i in range(1, 401):
-        d45, _ = sample_ticket(871, step_i, 12000, shapes_mode="mixed", mix_profile="v45_universal")
-        assert 0 <= int(d45["seed"]) < 800_000_000
+        d44, a44 = sample_ticket(871, step_i, 12000, shapes_mode="mixed", mix_profile="v44_ff_order")
+        d00, a00 = sample_ticket(871, step_i, 12000, shapes_mode="mixed", mix_profile="v45_ablate_00")
+        d01, a01 = sample_ticket(871, step_i, 12000, shapes_mode="mixed", mix_profile="v45_ablate_01")
+        d10, a10 = sample_ticket(871, step_i, 12000, shapes_mode="mixed", mix_profile="v45_ablate_10")
+        d11, a11 = sample_ticket(871, step_i, 12000, shapes_mode="mixed", mix_profile="v45_ablate_11")
+        d45, a45 = sample_ticket(871, step_i, 12000, shapes_mode="mixed", mix_profile="v45_universal")
+        assert d00 == d44 and a00 == a44
+        assert a01 == a44 and a10 == a44 and a11 == a44 and a45 == a44
+        for pname, d_cur in (
+            ("v44_ff_order", d44),
+            ("v45_ablate_00", d00),
+            ("v45_ablate_01", d01),
+            ("v45_ablate_10", d10),
+            ("v45_ablate_11", d11),
+            ("v45_universal", d45),
+        ):
+            assert 0 <= int(d_cur["seed"]) < 800_000_000
+            if d_cur["family"] == "hflash_mech":
+                mech_steps[pname].append(step_i)
+            if d_cur.get("category") == "compositional":
+                comp_steps[pname].append(step_i)
+        if d01.get("cold_start_mask"):
+            n_cold_phys += 1
+        if d10["family"] == "hflash_linear":
+            assert d10["history"] == "mixed"
+            assert tuple(d10["exclude_families"]) == ABLATE_HOLDOUT_LINEAR_FAMILIES
+        if d11["family"] == "hflash_linear":
+            assert tuple(d11["exclude_families"]) == ABLATE_HOLDOUT_LINEAR_FAMILIES
         if d45["family"] == "hflash_linear":
             n_lin += 1
+            assert tuple(d45.get("exclude_families", ())) == ()
             if d45["history"] == "cold_start":
                 n_lin_cold += 1
             if d45["prior"] == "none":
                 n_lin_unp += 1
-    assert 70 <= n_lin <= 135
-    assert n_lin_cold > 20 and n_lin_unp > 10
-    # Verify build_env handles fixed="hflash_linear:6x3" cleanly
+    for pname in mech_steps:
+        assert mech_steps[pname] == mech_steps["v44_ff_order"], f"hflash_mech diluted in {pname}"
+        assert comp_steps[pname] == comp_steps["v44_ff_order"], f"compositional diluted in {pname}"
+    assert 40 <= n_lin <= 100
+    assert n_lin_cold > 15 and n_lin_unp > 8 and n_cold_phys > 15
+
+    # Verify zero exposure to held-out linear mother families when exclude_families is active
+    excl_set = set(ABLATE_HOLDOUT_LINEAR_FAMILIES)
+    for sd in range(1000, 1020):
+        _, meta_ex = sample_random_linear_menu(sd, exclude_families=ABLATE_HOLDOUT_LINEAR_FAMILIES)
+        assert isinstance(meta_ex["mixture"], dict)
+        assert not (set(meta_ex["mixture"]) & excl_set)
+    e_ex = HflashLinearArena(
+        cfg7, b=8, dims=(6, 3), seed=12345, device="cpu", steps=8,
+        prior="full", history="cold_start", exclude_families=ABLATE_HOLDOUT_LINEAR_FAMILIES,
+    )
+    assert e_ex.linear_meta["exclude_families"] == ABLATE_HOLDOUT_LINEAR_FAMILIES
+    # Verify build_env handles cold_start_mask on physical_field & fixed="hflash_linear:6x3"
+    e_cold_phys = build_env(
+        cfg7,
+        dict(family="physical_field", c=4, m=3, regime="coupled", prior="full", history="random", seed=12345, cold_start_mask=True),
+        batch=2, steps=8, device="cpu",
+    )
+    assert e_cold_phys.archive is None
+    assert torch.allclose(e_cold_phys.hist, e_cold_phys.hist[:, -1:].expand_as(e_cold_phys.hist))
     d_fix, _ = sample_ticket(871, 1, 100, shapes_mode="mixed", mix_profile="v45_universal", fixed="hflash_linear:6x3")
     e_fix = build_env(cfg7, d_fix, batch=2, steps=8, device="cpu")
     assert isinstance(e_fix, HflashLinearArena) and (e_fix.c, e_fix.m) == (6, 3)
