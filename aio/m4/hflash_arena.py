@@ -439,6 +439,9 @@ PORT_EXECUTION_MODES: tuple[str, ...] = (
     "direct_substitution",
     "unknown",
 )
+_PORT_MODE_TO_ID: dict[str, int] = {m: i for i, m in enumerate(PORT_EXECUTION_MODES)}
+_N_PORT_MODES: int = len(PORT_EXECUTION_MODES)
+_UNKNOWN_PORT_MODE_ID: int = _PORT_MODE_TO_ID["unknown"]
 
 
 def _direct_ports(names: Sequence[str]) -> dict[str, str]:
@@ -993,16 +996,83 @@ class HflashPretrainArena:
         """Orthogonal per-port execution mode map (`direct_actuator` | `explicit_inner_pi` | `first_order_follower_approx` | `direct_substitution` | `unknown`, #554)."""
         return resolve_mech_port_execution_modes(self.plant_name)
 
+    def _build_mv_slot_mode_table(self) -> torch.Tensor:
+        """Build vectorized `(B, nmv)` int64 table mapping each unit's canonical MV slot `j` to its
+        exact physical port execution mode ID in `PORT_EXECUTION_MODES` (`-1` for unused slots, #558).
+
+        Aligns strictly with `g.chan` on every mechanistic / compositional `MechGroupRuntime` so
+        per-unit channel shuffling NEVER misattributes faults or caps to sibling ports on the same plant.
+        """
+        sim_dev = self._sim_dev
+        n_b = int(self._batch.n)
+        nmv = int(self._batch.nmv)
+        slot_mode = torch.full((n_b, nmv), -1, device=sim_dev, dtype=torch.long)
+        port_modes = self._shadow_port_execution_modes()
+        covered = torch.zeros(n_b, device=sim_dev, dtype=torch.bool)
+
+        for g in (self._batch.mech_groups or ()):
+            if int(g.idx.numel()) == 0:
+                continue
+            nw = int(g.chan.shape[1])
+            plants = g.m.plants
+            w_mode_tab = torch.full((len(plants), nw), -1, dtype=torch.long)
+            for p_i, q in enumerate(plants):
+                pm = MECH_PORT_EXECUTION_MODES.get(q.name) or port_modes
+                for w_i, w in enumerate(q.ws):
+                    if w_i < nw and w.get("kind") == "mv":
+                        m_str = str(pm.get(str(w["name"]), "unknown"))
+                        w_mode_tab[p_i, w_i] = _PORT_MODE_TO_ID.get(m_str, _UNKNOWN_PORT_MODE_ID)
+            w_modes = w_mode_tab.to(device=sim_dev)[g.m.pid.to(device=sim_dev, dtype=torch.long)]
+            ch_g = g.chan.to(device=sim_dev, dtype=torch.long)
+            is_mv_w = (w_modes >= 0) & (ch_g >= 0) & (ch_g < nmv)
+            dst = torch.full((int(g.idx.shape[0]), nmv + 1), -1, device=sim_dev, dtype=torch.long)
+            ch_safe = torch.where(is_mv_w, ch_g, torch.full_like(ch_g, nmv))
+            vals = torch.where(is_mv_w, w_modes, torch.full_like(w_modes, -1))
+            dst.scatter_(1, ch_safe, vals)
+            idx_d = g.idx.to(device=sim_dev, dtype=torch.long)
+            slot_mode[idx_d] = dst[:, :nmv]
+            covered[idx_d] = True
+
+        if not bool(self._batch.mech_groups) or int(covered.shape[0]) > 0:
+            mv_names = self._batch.mv_names
+            row_ids = [
+                _PORT_MODE_TO_ID.get(
+                    str(
+                        port_modes.get(
+                            mv_names[j] if j < len(mv_names) else f"mv_{j}",
+                            port_modes.get(f"mv_{j}", "unknown"),
+                        )
+                    ),
+                    _UNKNOWN_PORT_MODE_ID,
+                )
+                for j in range(nmv)
+            ]
+            row_modes = torch.tensor(row_ids, device=sim_dev, dtype=torch.long)
+            mvm_b = self._batch.c["mvm"].to(device=sim_dev) > 0.5
+            fallback = torch.where(
+                mvm_b,
+                row_modes[None, :].expand(n_b, nmv),
+                torch.full((n_b, nmv), -1, device=sim_dev, dtype=torch.long),
+            )
+            slot_mode = torch.where(covered[:, None], slot_mode, fallback)
+
+        return slot_mode
+
     def _init_shadow_event_tracking(self) -> None:
         """Initialize vectorized Stage-1 shadow dynamic event trackers on `self._sim_dev` (#558)."""
         sim_dev = self._sim_dev
-        n_b = int(self.b)
+        n_b = int(self._batch.n)
         W = int(self.w)
         H_plan = int(self.steps)
 
         self._sh_pre_dead = self.pre_dead_mask.to(device=sim_dev, dtype=torch.bool).clone()
         z_bool = torch.zeros(n_b, device=sim_dev, dtype=torch.bool)
         z_long = torch.zeros(n_b, device=sim_dev, dtype=torch.long)
+
+        # Per-unit per-MV canonical-slot port execution mode table (aligned with `g.chan`, #558).
+        mode_ids = torch.arange(_N_PORT_MODES, device=sim_dev, dtype=torch.long)
+        self._sh_mv_slot_mode = self._build_mv_slot_mode_table()  # (B, nmv) int64
+        self._sh_slot_is_mode = self._sh_mv_slot_mode[:, None, :] == mode_ids[None, :, None]  # (B, 5, nmv) bool
 
         sched_meta = self._batch.meta.get("event_schedule")
         has_sched = isinstance(sched_meta, Mapping)
@@ -1015,10 +1085,17 @@ class HflashPretrainArena:
             cap_sched = ca.any(dim=1)
             cap_k0 = torch.where(ca, ck, torch.full_like(ck, HFLASH_BIG)).amin(dim=1)
             cap_end = torch.where(ca, ck + cd, torch.full_like(ck, -1)).amax(dim=1)
+            self._sh_cap_mode_sched = (self._sh_slot_is_mode & ca[:, None, :]).any(dim=2)
         else:
             cap_sched = z_bool.clone()
             cap_k0 = torch.full((n_b,), HFLASH_BIG, device=sim_dev, dtype=torch.long)
             cap_end = torch.full((n_b,), -1, device=sim_dev, dtype=torch.long)
+            self._sh_cap_mode_sched = torch.zeros((n_b, _N_PORT_MODES), device=sim_dev, dtype=torch.bool)
+
+        self._sh_cap_mode_triggered = torch.zeros((n_b, _N_PORT_MODES), device=sim_dev, dtype=torch.bool)
+        self._sh_cap_mode_alive_during = torch.zeros((n_b, _N_PORT_MODES), device=sim_dev, dtype=torch.bool)
+        self._sh_cap_mode_writable = torch.zeros((n_b, _N_PORT_MODES), device=sim_dev, dtype=torch.bool)
+        self._sh_cap_mode_infeasible = torch.zeros((n_b, _N_PORT_MODES), device=sim_dev, dtype=torch.bool)
 
         if has_sched and isinstance(sched_meta.get("cap_regime"), torch.Tensor) and int(sched_meta["cap_regime"].shape[0]) == n_b:
             cap_reg = sched_meta["cap_regime"].to(device=sim_dev, dtype=torch.int16).clone()
@@ -1102,9 +1179,26 @@ class HflashPretrainArena:
         if flt is not None and flt.n_slots > 0:
             self._sh_flt_slot_sched = flt.active.to(device=sim_dev, dtype=torch.bool).clone()
             self._sh_flt_slot_triggered = torch.zeros_like(self._sh_flt_slot_sched)
+            mv_m = flt.mv_mask.to(device=sim_dev, dtype=torch.bool)
+            flt_slot_mode = (mv_m[:, :, None, :] & self._sh_slot_is_mode[:, None, :, :]).any(dim=3)
+            slot_has_mv = mv_m.any(dim=2)
+            unmapped_mv = self._sh_flt_slot_sched & slot_has_mv & (~flt_slot_mode.any(dim=2))
+            flt_slot_mode = flt_slot_mode.clone()
+            flt_slot_mode[:, :, _UNKNOWN_PORT_MODE_ID] = flt_slot_mode[:, :, _UNKNOWN_PORT_MODE_ID] | unmapped_mv
+            self._sh_flt_slot_mode = flt_slot_mode  # (B, F, 5) bool
+            self._sh_flt_slot_cv_only = self._sh_flt_slot_sched & (~slot_has_mv)  # (B, F) bool
         else:
             self._sh_flt_slot_sched = torch.zeros((n_b, 0), device=sim_dev, dtype=torch.bool)
             self._sh_flt_slot_triggered = torch.zeros((n_b, 0), device=sim_dev, dtype=torch.bool)
+            self._sh_flt_slot_mode = torch.zeros((n_b, 0, _N_PORT_MODES), device=sim_dev, dtype=torch.bool)
+            self._sh_flt_slot_cv_only = torch.zeros((n_b, 0), device=sim_dev, dtype=torch.bool)
+
+        self._sh_flt_mode_alive_during = torch.zeros((n_b, _N_PORT_MODES), device=sim_dev, dtype=torch.bool)
+        self._sh_flt_mode_writable = torch.zeros((n_b, _N_PORT_MODES), device=sim_dev, dtype=torch.bool)
+        self._sh_flt_mode_infeasible = torch.zeros((n_b, _N_PORT_MODES), device=sim_dev, dtype=torch.bool)
+        self._sh_flt_cv_only_alive_during = z_bool.clone()
+        self._sh_flt_cv_only_writable = z_bool.clone()
+        self._sh_flt_cv_only_infeasible = z_bool.clone()
 
         self._sh_flt_triggered = z_bool.clone()
         self._sh_flt_alive_during = z_bool.clone()
@@ -1201,6 +1295,12 @@ class HflashPretrainArena:
             self._sh_cap_alive_during = self._sh_cap_alive_during | (cap_on_u & alive_pre)
             self._sh_cap_writable = self._sh_cap_writable | (cap_on_u & alive_pre & has_writable)
             self._sh_cap_infeasible = self._sh_cap_infeasible | (cap_on_u & alive_pre & infeas_now)
+            cap_on_mode = (self._sh_slot_is_mode & cap_on_ch[:, None, :]).any(dim=2)
+            clamped_mode = (self._sh_slot_is_mode & clamped_ch[:, None, :]).any(dim=2)
+            self._sh_cap_mode_triggered = self._sh_cap_mode_triggered | (clamped_mode & alive_pre[:, None])
+            self._sh_cap_mode_alive_during = self._sh_cap_mode_alive_during | (cap_on_mode & alive_pre[:, None])
+            self._sh_cap_mode_writable = self._sh_cap_mode_writable | (cap_on_mode & (alive_pre & has_writable)[:, None])
+            self._sh_cap_mode_infeasible = self._sh_cap_mode_infeasible | (cap_on_mode & (alive_pre & infeas_now)[:, None])
 
             dur_or_after_c = self._sh_cap_sched & (~self._sh_pre_dead) & (k >= self._sh_cap_k0) & alive_pre
             had_viol_before_c = self._sh_cap_ever_viol
@@ -1274,6 +1374,14 @@ class HflashPretrainArena:
             self._sh_flt_alive_during = self._sh_flt_alive_during | (flt_on_u & alive_pre)
             self._sh_flt_writable = self._sh_flt_writable | (flt_on_u & alive_pre & has_writable)
             self._sh_flt_infeasible = self._sh_flt_infeasible | (flt_on_u & alive_pre & infeas_now)
+            flt_on_mode = (flt_on_slot[:, :, None] & self._sh_flt_slot_mode).any(dim=1)
+            self._sh_flt_mode_alive_during = self._sh_flt_mode_alive_during | (flt_on_mode & alive_pre[:, None])
+            self._sh_flt_mode_writable = self._sh_flt_mode_writable | (flt_on_mode & (alive_pre & has_writable)[:, None])
+            self._sh_flt_mode_infeasible = self._sh_flt_mode_infeasible | (flt_on_mode & (alive_pre & infeas_now)[:, None])
+            flt_on_cv_only = (flt_on_slot & self._sh_flt_slot_cv_only).any(dim=1)
+            self._sh_flt_cv_only_alive_during = self._sh_flt_cv_only_alive_during | (flt_on_cv_only & alive_pre)
+            self._sh_flt_cv_only_writable = self._sh_flt_cv_only_writable | (flt_on_cv_only & alive_pre & has_writable)
+            self._sh_flt_cv_only_infeasible = self._sh_flt_cv_only_infeasible | (flt_on_cv_only & alive_pre & infeas_now)
 
             dur_or_after_f = self._sh_flt_sched & (~self._sh_pre_dead) & (k >= self._sh_flt_k0) & alive_pre
             had_viol_before_f = self._sh_flt_ever_viol
@@ -1725,69 +1833,276 @@ class HflashPretrainArena:
                 phase_counts="unknown",
             )
 
+        def _build_plant_background_port_modes(grp: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+            """Explicitly labeled plant-presence background statistics (old unit-level broadcast by plant port mode)."""
+            base_copy = {
+                k: v
+                for k, v in grp.items()
+                if k not in ("affected_by_port_execution_mode", "plant_background_by_port_execution_mode")
+            }
+            bg_keys = sorted(port_mode_counts.keys()) if port_mode_counts else ["unknown"]
+            return {
+                pm_k: dict(
+                    port_execution_mode=pm_k,
+                    attribution_scope="plant_background",
+                    ports_observed=int(port_mode_counts.get(pm_k, 0)),
+                    **base_copy,
+                )
+                for pm_k in bg_keys
+            }
+
+        slot_is_mode_c = self._sh_slot_is_mode.detach().cpu().bool()  # (B, 5, nmv)
+
         # 1. inner_loop_cap
         cap = self._batch.cap
         cap_sched = self._sh_cap_sched.detach().cpu().bool()
+        cap_reg_c = self._sh_cap_regime.detach().cpu()
+        cap_end_c = self._sh_cap_end.detach().cpu().long()
+        cap_trig_c = self._sh_cap_triggered.detach().cpu().bool()
+        cap_alive_c = self._sh_cap_alive_during.detach().cpu().bool()
+        cap_writ_c = self._sh_cap_writable.detach().cpu().bool()
+        cap_infeas_c = self._sh_cap_infeasible.detach().cpu().bool()
+        cap_viol_c = self._sh_cap_ever_viol.detach().cpu().bool()
+        cap_obs_rel_c = self._sh_cap_obs_release.detach().cpu().bool()
+        cap_st_task_c = self._sh_cap_rec_task_max_streak.detach().cpu().long()
+        cap_st_pv_c = self._sh_cap_post_viol_task_max_streak.detach().cpu().long()
+        cap_pv_rec_c = self._sh_cap_post_viol_recovered.detach().cpu().bool()
+        cap_held_end_c = self._sh_cap_held_at_horizon_end.detach().cpu().bool()
+        cap_st_reach_c = self._sh_cap_rec_reach_max_streak.detach().cpu().long()
+        cap_st_hb_c = self._sh_cap_rec_hb_max_streak.detach().cpu().long()
+        cap_st_leg_c = self._sh_cap_rec_max_streak.detach().cpu().long()
+        cap_relapsed_c = self._sh_cap_relapsed.detach().cpu().bool()
         if cap is not None:
             ca_c = cap.active.detach().cpu().bool()
             ck_c = cap.k0.detach().cpu().long()
             cd_c = cap.dur.detach().cpu().long()
-            cap_ov = (ca_c & (ck_c < end_tick) & ((ck_c + cd_c) > W)).any(dim=1)
+            cap_ch_ov = ca_c & (ck_c < end_tick) & ((ck_c + cd_c) > W)
+            cap_ov = cap_ch_ov.any(dim=1)
         else:
+            ca_c = torch.zeros((n_traj, int(self._batch.nmv)), dtype=torch.bool)
+            ck_c = torch.zeros((n_traj, int(self._batch.nmv)), dtype=torch.long)
+            cd_c = torch.zeros((n_traj, int(self._batch.nmv)), dtype=torch.long)
+            cap_ch_ov = torch.zeros((n_traj, int(self._batch.nmv)), dtype=torch.bool)
             cap_ov = torch.zeros(n_traj, dtype=torch.bool)
         cap_group = _build_episodic_group(
             sched=cap_sched,
-            reg=self._sh_cap_regime.detach().cpu(),
+            reg=cap_reg_c,
             overlap=cap_ov,
-            ev_end=self._sh_cap_end.detach().cpu().long(),
-            trig=self._sh_cap_triggered.detach().cpu().bool(),
-            alive_during=self._sh_cap_alive_during.detach().cpu().bool(),
-            writ=self._sh_cap_writable.detach().cpu().bool(),
-            infeas=self._sh_cap_infeasible.detach().cpu().bool(),
-            ever_viol=self._sh_cap_ever_viol.detach().cpu().bool(),
-            obs_rel=self._sh_cap_obs_release.detach().cpu().bool(),
-            max_streak_task=self._sh_cap_rec_task_max_streak.detach().cpu().long(),
-            max_streak_post_viol=self._sh_cap_post_viol_task_max_streak.detach().cpu().long(),
-            post_viol_recovered=self._sh_cap_post_viol_recovered.detach().cpu().bool(),
-            held_at_horizon_end=self._sh_cap_held_at_horizon_end.detach().cpu().bool(),
-            max_streak_reach=self._sh_cap_rec_reach_max_streak.detach().cpu().long(),
-            max_streak_hb=self._sh_cap_rec_hb_max_streak.detach().cpu().long(),
-            max_streak_legacy=self._sh_cap_rec_max_streak.detach().cpu().long(),
-            relapsed=self._sh_cap_relapsed.detach().cpu().bool(),
+            ev_end=cap_end_c,
+            trig=cap_trig_c,
+            alive_during=cap_alive_c,
+            writ=cap_writ_c,
+            infeas=cap_infeas_c,
+            ever_viol=cap_viol_c,
+            obs_rel=cap_obs_rel_c,
+            max_streak_task=cap_st_task_c,
+            max_streak_post_viol=cap_st_pv_c,
+            post_viol_recovered=cap_pv_rec_c,
+            held_at_horizon_end=cap_held_end_c,
+            max_streak_reach=cap_st_reach_c,
+            max_streak_hb=cap_st_hb_c,
+            max_streak_legacy=cap_st_leg_c,
+            relapsed=cap_relapsed_c,
         )
+        cap_mode_trig_c = self._sh_cap_mode_triggered.detach().cpu().bool()
+        cap_mode_alive_c = self._sh_cap_mode_alive_during.detach().cpu().bool()
+        cap_mode_writ_c = self._sh_cap_mode_writable.detach().cpu().bool()
+        cap_mode_infeas_c = self._sh_cap_mode_infeasible.detach().cpu().bool()
+        cap_aff_modes: dict[str, dict[str, Any]] = {}
+        cap_cand_modes = set(port_mode_counts.keys())
+        for m_id, pm_k in enumerate(PORT_EXECUTION_MODES):
+            if bool((slot_is_mode_c[:, m_id, :] & ca_c).any().item()):
+                cap_cand_modes.add(pm_k)
+        for pm_k in sorted(cap_cand_modes):
+            m_id = _PORT_MODE_TO_ID.get(pm_k, _UNKNOWN_PORT_MODE_ID)
+            m_ch_sched = slot_is_mode_c[:, m_id, :] & ca_c
+            m_sched = m_ch_sched.any(dim=1)
+            m_ov = (slot_is_mode_c[:, m_id, :] & cap_ch_ov).any(dim=1)
+            m_ev_end = torch.where(m_sched, cap_end_c, torch.full_like(cap_end_c, -1))
+            m_reg = torch.where(m_sched, cap_reg_c, torch.full_like(cap_reg_c, -1))
+            aff_p = int(m_ch_sched.sum(dim=1).amax().item()) if n_traj > 0 else 0
+            m_entry = _build_episodic_group(
+                sched=m_sched,
+                reg=m_reg,
+                overlap=m_ov,
+                ev_end=m_ev_end,
+                trig=cap_mode_trig_c[:, m_id],
+                alive_during=cap_mode_alive_c[:, m_id],
+                writ=cap_mode_writ_c[:, m_id],
+                infeas=cap_mode_infeas_c[:, m_id],
+                ever_viol=cap_viol_c,
+                obs_rel=cap_obs_rel_c,
+                max_streak_task=cap_st_task_c,
+                max_streak_post_viol=cap_st_pv_c,
+                post_viol_recovered=cap_pv_rec_c,
+                held_at_horizon_end=cap_held_end_c,
+                max_streak_reach=cap_st_reach_c,
+                max_streak_hb=cap_st_hb_c,
+                max_streak_legacy=cap_st_leg_c,
+                relapsed=cap_relapsed_c,
+            )
+            m_entry["port_execution_mode"] = pm_k
+            m_entry["attribution_scope"] = "affected_ports"
+            m_entry["ports_in_plant"] = int(port_mode_counts.get(pm_k, 0))
+            m_entry["affected_ports"] = aff_p
+            m_entry["ports_observed"] = aff_p
+            cap_aff_modes[pm_k] = m_entry
+        cap_group["affected_by_port_execution_mode"] = cap_aff_modes
+        cap_group["plant_background_by_port_execution_mode"] = _build_plant_background_port_modes(cap_group)
 
         # 2. faults
         flt = self._batch.faults
         flt_sched = self._sh_flt_sched.detach().cpu().bool()
+        flt_reg_c = self._sh_flt_regime.detach().cpu()
+        flt_end_c = self._sh_flt_end.detach().cpu().long()
+        flt_trig_c = self._sh_flt_triggered.detach().cpu().bool()
+        flt_alive_c = self._sh_flt_alive_during.detach().cpu().bool()
+        flt_writ_c = self._sh_flt_writable.detach().cpu().bool()
+        flt_infeas_c = self._sh_flt_infeasible.detach().cpu().bool()
+        flt_viol_c = self._sh_flt_ever_viol.detach().cpu().bool()
+        flt_obs_rel_c = self._sh_flt_obs_release.detach().cpu().bool()
+        flt_st_task_c = self._sh_flt_rec_task_max_streak.detach().cpu().long()
+        flt_st_pv_c = self._sh_flt_post_viol_task_max_streak.detach().cpu().long()
+        flt_pv_rec_c = self._sh_flt_post_viol_recovered.detach().cpu().bool()
+        flt_held_end_c = self._sh_flt_held_at_horizon_end.detach().cpu().bool()
+        flt_st_reach_c = self._sh_flt_rec_reach_max_streak.detach().cpu().long()
+        flt_st_hb_c = self._sh_flt_rec_hb_max_streak.detach().cpu().long()
+        flt_st_leg_c = self._sh_flt_rec_max_streak.detach().cpu().long()
+        flt_relapsed_c = self._sh_flt_relapsed.detach().cpu().bool()
+        flt_slot_sched_c = self._sh_flt_slot_sched.detach().cpu().bool()
+        flt_slot_trig_c = self._sh_flt_slot_triggered.detach().cpu().bool()
+        flt_slot_mode_c = self._sh_flt_slot_mode.detach().cpu().bool()
+        flt_slot_cv_only_c = self._sh_flt_slot_cv_only.detach().cpu().bool()
         if flt is not None and flt.n_slots > 0:
             fa_c = flt.active.detach().cpu().bool()
             fk_c = flt.k0.detach().cpu().long()
             fd_c = flt.dur.detach().cpu().long()
-            flt_ov = (fa_c & (fk_c < end_tick) & ((fk_c + fd_c) > W)).any(dim=1)
+            flt_mv_c = flt.mv_mask.detach().cpu().bool()
+            flt_slot_ov_c = fa_c & (fk_c < end_tick) & ((fk_c + fd_c) > W)
+            flt_ov = flt_slot_ov_c.any(dim=1)
         else:
+            fa_c = torch.zeros((n_traj, 0), dtype=torch.bool)
+            fk_c = torch.zeros((n_traj, 0), dtype=torch.long)
+            fd_c = torch.zeros((n_traj, 0), dtype=torch.long)
+            flt_mv_c = torch.zeros((n_traj, 0, int(self._batch.nmv)), dtype=torch.bool)
+            flt_slot_ov_c = torch.zeros((n_traj, 0), dtype=torch.bool)
             flt_ov = torch.zeros(n_traj, dtype=torch.bool)
         flt_group = _build_episodic_group(
             sched=flt_sched,
-            reg=self._sh_flt_regime.detach().cpu(),
+            reg=flt_reg_c,
             overlap=flt_ov,
-            ev_end=self._sh_flt_end.detach().cpu().long(),
-            trig=self._sh_flt_triggered.detach().cpu().bool(),
-            alive_during=self._sh_flt_alive_during.detach().cpu().bool(),
-            writ=self._sh_flt_writable.detach().cpu().bool(),
-            infeas=self._sh_flt_infeasible.detach().cpu().bool(),
-            ever_viol=self._sh_flt_ever_viol.detach().cpu().bool(),
-            obs_rel=self._sh_flt_obs_release.detach().cpu().bool(),
-            max_streak_task=self._sh_flt_rec_task_max_streak.detach().cpu().long(),
-            max_streak_post_viol=self._sh_flt_post_viol_task_max_streak.detach().cpu().long(),
-            post_viol_recovered=self._sh_flt_post_viol_recovered.detach().cpu().bool(),
-            held_at_horizon_end=self._sh_flt_held_at_horizon_end.detach().cpu().bool(),
-            max_streak_reach=self._sh_flt_rec_reach_max_streak.detach().cpu().long(),
-            max_streak_hb=self._sh_flt_rec_hb_max_streak.detach().cpu().long(),
-            max_streak_legacy=self._sh_flt_rec_max_streak.detach().cpu().long(),
-            relapsed=self._sh_flt_relapsed.detach().cpu().bool(),
-            slot_sched=self._sh_flt_slot_sched.detach().cpu().bool(),
-            slot_triggered=self._sh_flt_slot_triggered.detach().cpu().bool(),
+            ev_end=flt_end_c,
+            trig=flt_trig_c,
+            alive_during=flt_alive_c,
+            writ=flt_writ_c,
+            infeas=flt_infeas_c,
+            ever_viol=flt_viol_c,
+            obs_rel=flt_obs_rel_c,
+            max_streak_task=flt_st_task_c,
+            max_streak_post_viol=flt_st_pv_c,
+            post_viol_recovered=flt_pv_rec_c,
+            held_at_horizon_end=flt_held_end_c,
+            max_streak_reach=flt_st_reach_c,
+            max_streak_hb=flt_st_hb_c,
+            max_streak_legacy=flt_st_leg_c,
+            relapsed=flt_relapsed_c,
+            slot_sched=flt_slot_sched_c,
+            slot_triggered=flt_slot_trig_c,
         )
+        flt_mode_alive_c = self._sh_flt_mode_alive_during.detach().cpu().bool()
+        flt_mode_writ_c = self._sh_flt_mode_writable.detach().cpu().bool()
+        flt_mode_infeas_c = self._sh_flt_mode_infeasible.detach().cpu().bool()
+        flt_mv_sched_ch = (fa_c[:, :, None] & flt_mv_c).any(dim=1)  # (B, nmv)
+        flt_aff_modes: dict[str, dict[str, Any]] = {}
+        flt_cand_modes = set(port_mode_counts.keys())
+        for m_id, pm_k in enumerate(PORT_EXECUTION_MODES):
+            if flt_slot_mode_c.shape[1] > 0 and bool((fa_c & flt_slot_mode_c[:, :, m_id]).any().item()):
+                flt_cand_modes.add(pm_k)
+        for pm_k in sorted(flt_cand_modes):
+            m_id = _PORT_MODE_TO_ID.get(pm_k, _UNKNOWN_PORT_MODE_ID)
+            if flt_slot_mode_c.shape[1] > 0:
+                m_slot_sched = fa_c & flt_slot_mode_c[:, :, m_id]
+                m_slot_ov = flt_slot_ov_c & flt_slot_mode_c[:, :, m_id]
+                m_slot_trig = flt_slot_trig_c & m_slot_sched
+            else:
+                m_slot_sched = torch.zeros((n_traj, 0), dtype=torch.bool)
+                m_slot_ov = torch.zeros((n_traj, 0), dtype=torch.bool)
+                m_slot_trig = torch.zeros((n_traj, 0), dtype=torch.bool)
+            m_sched = m_slot_sched.any(dim=1)
+            m_ov = m_slot_ov.any(dim=1)
+            m_trig = (m_slot_trig & m_slot_ov).any(dim=1)
+            m_ev_end = torch.where(m_sched, flt_end_c, torch.full_like(flt_end_c, -1))
+            m_reg = torch.where(m_sched, flt_reg_c, torch.full_like(flt_reg_c, -1))
+            aff_p = int((slot_is_mode_c[:, m_id, :] & flt_mv_sched_ch).sum(dim=1).amax().item()) if n_traj > 0 else 0
+            m_entry = _build_episodic_group(
+                sched=m_sched,
+                reg=m_reg,
+                overlap=m_ov,
+                ev_end=m_ev_end,
+                trig=m_trig,
+                alive_during=flt_mode_alive_c[:, m_id],
+                writ=flt_mode_writ_c[:, m_id],
+                infeas=flt_mode_infeas_c[:, m_id],
+                ever_viol=flt_viol_c,
+                obs_rel=flt_obs_rel_c,
+                max_streak_task=flt_st_task_c,
+                max_streak_post_viol=flt_st_pv_c,
+                post_viol_recovered=flt_pv_rec_c,
+                held_at_horizon_end=flt_held_end_c,
+                max_streak_reach=flt_st_reach_c,
+                max_streak_hb=flt_st_hb_c,
+                max_streak_legacy=flt_st_leg_c,
+                relapsed=flt_relapsed_c,
+                slot_sched=m_slot_sched,
+                slot_triggered=m_slot_trig & m_slot_ov,
+            )
+            m_entry["port_execution_mode"] = pm_k
+            m_entry["attribution_scope"] = "affected_ports"
+            m_entry["ports_in_plant"] = int(port_mode_counts.get(pm_k, 0))
+            m_entry["affected_ports"] = aff_p
+            m_entry["ports_observed"] = aff_p
+            flt_aff_modes[pm_k] = m_entry
+
+        if flt_slot_cv_only_c.shape[1] > 0 and bool(flt_slot_cv_only_c.any().item()):
+            cv_slot_sched = flt_slot_cv_only_c
+            cv_slot_ov = flt_slot_ov_c & cv_slot_sched
+            cv_slot_trig = flt_slot_trig_c & cv_slot_sched
+            cv_sched = cv_slot_sched.any(dim=1)
+            cv_ov = cv_slot_ov.any(dim=1)
+            cv_trig = (cv_slot_trig & cv_slot_ov).any(dim=1)
+            cv_ev_end = torch.where(cv_sched, flt_end_c, torch.full_like(flt_end_c, -1))
+            cv_reg = torch.where(cv_sched, flt_reg_c, torch.full_like(flt_reg_c, -1))
+            cv_entry = _build_episodic_group(
+                sched=cv_sched,
+                reg=cv_reg,
+                overlap=cv_ov,
+                ev_end=cv_ev_end,
+                trig=cv_trig,
+                alive_during=self._sh_flt_cv_only_alive_during.detach().cpu().bool(),
+                writ=self._sh_flt_cv_only_writable.detach().cpu().bool(),
+                infeas=self._sh_flt_cv_only_infeasible.detach().cpu().bool(),
+                ever_viol=flt_viol_c,
+                obs_rel=flt_obs_rel_c,
+                max_streak_task=flt_st_task_c,
+                max_streak_post_viol=flt_st_pv_c,
+                post_viol_recovered=flt_pv_rec_c,
+                held_at_horizon_end=flt_held_end_c,
+                max_streak_reach=flt_st_reach_c,
+                max_streak_hb=flt_st_hb_c,
+                max_streak_legacy=flt_st_leg_c,
+                relapsed=flt_relapsed_c,
+                slot_sched=cv_slot_sched,
+                slot_triggered=cv_slot_trig & cv_slot_ov,
+            )
+            cv_entry["port_execution_mode"] = "sensor_cv_only"
+            cv_entry["attribution_scope"] = "sensor_cv_only"
+            cv_entry["ports_in_plant"] = 0
+            cv_entry["affected_ports"] = 0
+            cv_entry["ports_observed"] = 0
+            flt_aff_modes["sensor_cv_only"] = cv_entry
+
+        flt_group["affected_by_port_execution_mode"] = flt_aff_modes
+        flt_group["plant_background_by_port_execution_mode"] = _build_plant_background_port_modes(flt_group)
 
         # 3-6. Non-episodic mechanism/regime groups (mech_drift, cold_start, quiet, comp_networks)
         ones_b = torch.ones(n_traj, dtype=torch.bool)
@@ -1796,6 +2111,12 @@ class HflashPretrainArena:
         is_cold = (self.history_kind == "cold_start")
         is_quiet = bool(getattr(self, "quiet", False)) or (self.history_kind == "quiet")
         is_comp = isinstance(self, HflashCompositionalArena)
+        mech_drift_group = _build_regime_group(ones_b if is_mech_drift else zeros_b)
+        cold_start_group = _build_regime_group(ones_b if is_cold else zeros_b)
+        quiet_group = _build_regime_group(ones_b if is_quiet else zeros_b)
+        comp_net_group = _build_regime_group(ones_b if is_comp else zeros_b)
+        for rg_item in (mech_drift_group, cold_start_group, quiet_group, comp_net_group):
+            rg_item["plant_background_by_port_execution_mode"] = _build_plant_background_port_modes(rg_item)
 
         return dict(
             schema="m4-shadow-event-coverage/v1",
@@ -1815,10 +2136,10 @@ class HflashPretrainArena:
             by_mechanism_group=dict(
                 inner_loop_cap=cap_group,
                 faults=flt_group,
-                mech_drift=_build_regime_group(ones_b if is_mech_drift else zeros_b),
-                cold_start=_build_regime_group(ones_b if is_cold else zeros_b),
-                quiet=_build_regime_group(ones_b if is_quiet else zeros_b),
-                comp_networks=_build_regime_group(ones_b if is_comp else zeros_b),
+                mech_drift=mech_drift_group,
+                cold_start=cold_start_group,
+                quiet=quiet_group,
+                comp_networks=comp_net_group,
             ),
         )
 

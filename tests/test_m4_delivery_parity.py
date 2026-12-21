@@ -2166,6 +2166,206 @@ def test_issue_554_mixed_3port_sp_lagging_inner_pv_and_unobserved_bypass_parity(
     assert row_v1[0, 3:, 9].tolist() == pytest.approx([1.0, 1.0, 1.0])
 
 
+def test_issue_558_item3_unit_compatibility_guard_t_h_vs_kg_h_invariance() -> None:
+    """#558 (16:26:16Z Item 3): Physical unit-compatibility guard on `actual_source` subtraction.
+
+    Exact `51 t/h` vs `51,000 kg/h` unit-rescaling invariance test:
+      1. `pid_sp` + `actual_source="valve_position"` (`actual=65%`, `actual_unit="%"`, `actual_range=[0, 100]`):
+         - MUST NOT subtract `%` from flow (`t/h` or `kg/h`)!
+         - `gap_defined=False`, `gap_reason="incompatible_units_or_secondary_actuator"`, `actual_gap=None`.
+         - `gap=0.0`, `seen_f=0.0`, `sat=0.0`, `row_mv`, `mu`, and quantized suggested move are BIT-IDENTICAL
+           across `51 t/h` and `51,000 kg/h` (and valve saturation at `100%`/`0%` evaluates strictly against
+           `actual_range=[0, 100]`, never command `[lo, hi]`)!
+      2. `pid_sp` + `actual_source="inner_loop_pv"` (same flow units: `54 t/h` vs `54,000 kg/h`):
+         - `gap_defined=True`, `gap=-0.1`, `seen_f=1.0`, `sat=0.0`, and neural action + scaled move are BIT-IDENTICAL!
+      3. Explicit unit mismatch (`unit="t/h"` vs `actual_unit="kg/h"`, or `direct` `m3/h` vs `%`) blocked cleanly!
+    """
+    # 0. Verify schema declares optional `actual_unit` and `actual_range` on MV specs.
+    schema_path = Path(__file__).resolve().parents[1] / "docs" / "aio-control-v1.schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    mv_props = schema["properties"]["mv"]["additionalProperties"]["properties"]
+    assert mv_props["actual_unit"]["type"] == "string"
+    assert mv_props["actual_range"]["type"] == "array"
+    assert mv_props["actual_range"]["minItems"] == 2 and mv_props["actual_range"]["maxItems"] == 2
+
+    net = _make_active_policy(size="tiny", window=16, archive=0, refresh=4, deadband=0.01, seed=55830, head_std=0.30)
+    ts = "2026-12-21T16:30:00Z"
+
+    def _build_scaled_pt(
+        scale: float,
+        unit: str,
+        *,
+        actual_source: str,
+        actual_unit: Optional[str],
+        actual_range: Optional[list[float]],
+    ) -> dict[str, Any]:
+        pt = _heater_01_point_table()
+        st = pt["mv"]["steam"]
+        st["unit"] = unit
+        st["range"] = [0.0 * scale, 100.0 * scale]
+        st["limits"] = {"low": 20.0 * scale, "high": 80.0 * scale}
+        st["max_step"] = 2.0 * scale
+        st["max_rate"] = 0.2 * scale
+        st["resolution"] = 0.1 * scale
+        st["actual_source"] = actual_source
+        if actual_unit is not None:
+            st["actual_unit"] = actual_unit
+        if actual_range is not None:
+            st["actual_range"] = list(actual_range)
+        return pt
+
+    def _run_case(
+        scale: float,
+        unit: str,
+        *,
+        actual_source: str,
+        actual_val: float,
+        actual_unit: Optional[str],
+        actual_range: Optional[list[float]],
+    ) -> tuple[dict[str, Any], list[float], torch.Tensor, dict[str, Any]]:
+        pt = _build_scaled_pt(
+            scale,
+            unit,
+            actual_source=actual_source,
+            actual_unit=actual_unit,
+            actual_range=actual_range,
+        )
+        sess = ControlV1Session(pt, policy=net, decision_mode="shadow", use_archive=False)
+        sess.ingest(
+            [
+                {"signal": "temperature.pv", "value": 78.2, "sampled_at": ts, "available_at": ts, "quality": "good"},
+                {"signal": "feed_temp.pv", "value": 42.0, "sampled_at": ts, "available_at": ts, "quality": "good"},
+                {"signal": "steam.applied", "value": 51.0 * scale, "sampled_at": ts, "available_at": ts, "quality": "good"},
+                {"signal": "steam.actual", "value": actual_val, "sampled_at": ts, "available_at": ts, "quality": "good"},
+                {"signal": "steam.write_allowed", "value": True, "sampled_at": ts, "available_at": ts, "quality": "good"},
+                {"signal": "steam.mode", "value": "auto", "sampled_at": ts, "available_at": ts, "quality": "good"},
+                {"signal": "cooling.applied", "value": 30.0, "sampled_at": ts, "available_at": ts, "quality": "good"},
+                {"signal": "cooling.actual", "value": 28.0, "sampled_at": ts, "available_at": ts, "quality": "good"},
+                {"signal": "cooling.write_allowed", "value": True, "sampled_at": ts, "available_at": ts, "quality": "good"},
+                {"signal": "cooling.mode", "value": "auto", "sampled_at": ts, "available_at": ts, "quality": "good"},
+            ]
+        )
+        dec = sess.suggest(ts)
+        # Row index 2 is `steam` (CV temperature=0, DV feed_temp=1, MV steam=2, MV cooling=3).
+        row_steam = list(sess._history_rows[-1][2])
+        assert sess._last_infer_meta is not None
+        mu_t = sess._last_infer_meta["mu_tensor"].clone()
+        return dec, row_steam, mu_t, sess.capabilities()
+
+    # 1. `pid_sp` + `actual_source="valve_position"` (`actual=65%`, `actual_unit="%"`, `actual_range=[0, 100]`):
+    dec_t, row_t, mu_t, caps_t = _run_case(
+        1.0, "t/h", actual_source="valve_position", actual_val=65.0, actual_unit="%", actual_range=[0.0, 100.0]
+    )
+    dec_kg, row_kg, mu_kg, caps_kg = _run_case(
+        1000.0, "kg/h", actual_source="valve_position", actual_val=65.0, actual_unit="%", actual_range=[0.0, 100.0]
+    )
+    assert caps_t["port_capabilities"]["steam"]["gap_subtractable"] is False
+    assert caps_kg["port_capabilities"]["steam"]["gap_subtractable"] is False
+    for dec in (dec_t, dec_kg):
+        fb = dec["port_feedback"]["steam"]
+        assert fb["actual_source"] == "valve_position"
+        assert fb["actual_unit"] == "%"
+        assert fb["actual_range"] == [0.0, 100.0]
+        assert fb["gap_subtractable"] is False
+        assert fb["gap_defined"] is False
+        assert fb["gap_reason"] == "incompatible_units_or_secondary_actuator"
+        assert fb["actual_gap"] is None
+        assert fb["valve_position"] == pytest.approx(65.0)
+        assert fb["observed"] is True
+    # Exact bit-identical MV encoding (`gap=0.0`, `seen_f=0.0`, `sat=0.0`), `mu`, `move`, and scaled step!
+    assert row_t[4] == 0.0 and row_kg[4] == 0.0  # gap
+    assert row_t[5] == 0.0 and row_kg[5] == 0.0  # seen_f
+    assert row_t[6] == 0.0 and row_kg[6] == 0.0  # sat
+    assert row_t == row_kg
+    assert torch.equal(mu_t, mu_kg)
+    assert dec_t["moves"]["steam"]["status"] == dec_kg["moves"]["steam"]["status"]
+    assert dec_t["moves"]["steam"]["move"] == dec_kg["moves"]["steam"]["move"]
+    assert dec_kg["moves"]["steam"]["delta"] == pytest.approx(1000.0 * dec_t["moves"]["steam"]["delta"], abs=1e-9)
+    assert dec_kg["moves"]["steam"]["proposed"] == pytest.approx(1000.0 * dec_t["moves"]["steam"]["proposed"], abs=1e-9)
+    assert dec_t["moves"]["cooling"] == dec_kg["moves"]["cooling"]
+
+    # Secondary valve saturation (`100%` -> `+1.0`, `0%` -> `-1.0`) evaluated ONLY against `actual_range=[0, 100]`!
+    for v_pos, exp_sat in ((100.0, 1.0), (0.0, -1.0)):
+        _, r_t_sat, m_t_sat, _ = _run_case(
+            1.0, "t/h", actual_source="valve_position", actual_val=v_pos, actual_unit="%", actual_range=[0.0, 100.0]
+        )
+        _, r_k_sat, m_k_sat, _ = _run_case(
+            1000.0, "kg/h", actual_source="valve_position", actual_val=v_pos, actual_unit="%", actual_range=[0.0, 100.0]
+        )
+        assert r_t_sat[4] == 0.0 and r_k_sat[4] == 0.0
+        assert r_t_sat[5] == 0.0 and r_k_sat[5] == 0.0
+        assert r_t_sat[6] == exp_sat and r_k_sat[6] == exp_sat
+        assert r_t_sat == r_k_sat and torch.equal(m_t_sat, m_k_sat)
+
+    # Without explicit `actual_range`, secondary `valve_position` NEVER evaluates sat against flow `[lo, hi]`!
+    _, r_t_norng, m_t_norng, _ = _run_case(
+        1.0, "t/h", actual_source="valve_position", actual_val=65.0, actual_unit="%", actual_range=None
+    )
+    _, r_k_norng, m_k_norng, _ = _run_case(
+        1000.0, "kg/h", actual_source="valve_position", actual_val=65.0, actual_unit="%", actual_range=None
+    )
+    assert r_t_norng[4] == 0.0 and r_t_norng[6] == 0.0
+    assert r_t_norng == r_k_norng and torch.equal(m_t_norng, m_k_norng)
+
+    # 2. `pid_sp` + `actual_source="inner_loop_pv"` (same flow units: `54 t/h` vs `54,000 kg/h`):
+    dec_in_t, row_in_t, mu_in_t, caps_in_t = _run_case(
+        1.0, "t/h", actual_source="inner_loop_pv", actual_val=54.0, actual_unit="t/h", actual_range=None
+    )
+    dec_in_kg, row_in_kg, mu_in_kg, caps_in_kg = _run_case(
+        1000.0, "kg/h", actual_source="inner_loop_pv", actual_val=54000.0, actual_unit="kg/h", actual_range=None
+    )
+    assert caps_in_t["port_capabilities"]["steam"]["gap_subtractable"] is True
+    assert caps_in_kg["port_capabilities"]["steam"]["gap_subtractable"] is True
+    assert dec_in_t["port_feedback"]["steam"]["gap_defined"] is True
+    assert dec_in_t["port_feedback"]["steam"]["gap_reason"] is None
+    assert dec_in_t["port_feedback"]["steam"]["actual_gap"] == pytest.approx(-3.0)
+    assert dec_in_kg["port_feedback"]["steam"]["gap_defined"] is True
+    assert dec_in_kg["port_feedback"]["steam"]["actual_gap"] == pytest.approx(-3000.0)
+    assert row_in_t[4] == pytest.approx(-0.1, abs=1e-12) and row_in_kg[4] == pytest.approx(-0.1, abs=1e-12)
+    assert row_in_t[5] == 1.0 and row_in_kg[5] == 1.0
+    assert row_in_t[6] == 0.0 and row_in_kg[6] == 0.0
+    assert row_in_t == row_in_kg
+    assert torch.equal(mu_in_t, mu_in_kg)
+    assert dec_in_t["moves"]["steam"]["move"] == dec_in_kg["moves"]["steam"]["move"]
+    assert dec_in_kg["moves"]["steam"]["delta"] == pytest.approx(1000.0 * dec_in_t["moves"]["steam"]["delta"], abs=1e-9)
+
+    # 3. Explicit unit mismatch on same-quantity source (`inner_loop_pv` in `kg/h` vs command `t/h`; `direct` `m3/h` vs `%`)
+    dec_mis, row_mis, _, _ = _run_case(
+        1.0, "t/h", actual_source="inner_loop_pv", actual_val=54000.0, actual_unit="kg/h", actual_range=None
+    )
+    assert dec_mis["port_feedback"]["steam"]["gap_subtractable"] is False
+    assert dec_mis["port_feedback"]["steam"]["gap_defined"] is False
+    assert dec_mis["port_feedback"]["steam"]["gap_reason"] == "incompatible_units_or_secondary_actuator"
+    assert dec_mis["port_feedback"]["steam"]["actual_gap"] is None
+    assert dec_mis["port_feedback"]["steam"]["inner_pv_gap"] is None
+    assert row_mis[4] == 0.0 and row_mis[5] == 0.0 and row_mis[6] == 0.0
+
+    pt_dir_mis = _heater_01_point_table()
+    pt_dir_mis["mv"]["cooling"]["unit"] = "m3/h"
+    pt_dir_mis["mv"]["cooling"]["actual_unit"] = "%"
+    pt_dir_mis["mv"]["cooling"]["actual_range"] = [0.0, 100.0]
+    sess_dm = ControlV1Session(pt_dir_mis, policy=lambda h, s, t: [0.0, 0.0], decision_mode="shadow")
+    sess_dm.ingest(
+        [
+            {"signal": "temperature.pv", "value": 78.2, "sampled_at": ts, "available_at": ts, "quality": "good"},
+            {"signal": "steam.applied", "value": 51.0, "sampled_at": ts, "available_at": ts, "quality": "good"},
+            {"signal": "cooling.applied", "value": 30.0, "sampled_at": ts, "available_at": ts, "quality": "good"},
+            {"signal": "cooling.actual", "value": 65.0, "sampled_at": ts, "available_at": ts, "quality": "good"},
+        ]
+    )
+    dec_dm = sess_dm.suggest(ts)
+    assert dec_dm["port_feedback"]["cooling"]["gap_defined"] is False
+    assert dec_dm["port_feedback"]["cooling"]["gap_reason"] == "incompatible_units_or_secondary_actuator"
+    assert dec_dm["port_feedback"]["cooling"]["actual_gap"] is None
+    assert sess_dm._history_rows[-1][3][4] == 0.0 and sess_dm._history_rows[-1][3][5] == 0.0
+
+    # 4. Invalid `actual_range` rejected cleanly
+    pt_bad_rng = _heater_01_point_table()
+    pt_bad_rng["mv"]["steam"]["actual_range"] = [100.0, 0.0]
+    with pytest.raises(ValueError, match="actual_range"):
+        ControlV1Session(pt_bad_rng)
+
+
 if __name__ == "__main__":
     rep = generate_delivery_parity_report(Path(__file__).resolve().parents[1] / "results_delivery_parity_554.json")
     print(json.dumps(rep, indent=2))

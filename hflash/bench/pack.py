@@ -280,6 +280,24 @@ def _sanitize_json_meta(obj: Any) -> Any:
     return None
 
 
+def _collect_compositional_generators(batch_list: Sequence[ProcessBatch]) -> dict[str, dict[str, Any]]:
+    """Collect self-describing compositional generator descriptors across all MechGroups in `batch_list`."""
+    from hflash.plants.compositional_mech import compositional_plant_descriptor
+
+    plant_generators: dict[str, dict[str, Any]] = {}
+    for b in batch_list:
+        for g in b.mech_groups:
+            for pl in g.m.plants:
+                desc = compositional_plant_descriptor(pl, batch_meta=b.meta)
+                if desc is None:
+                    continue
+                prev = plant_generators.get(pl.name)
+                if prev is not None and prev["plant_fingerprint"] != desc["plant_fingerprint"]:
+                    raise ValueError(f"Conflicting compositional descriptors for plant {pl.name!r}")
+                plant_generators[pl.name] = desc
+    return plant_generators
+
+
 def freeze_pack(
     batches: ProcessBatch | Sequence[ProcessBatch],
     path: Path | str,
@@ -300,6 +318,7 @@ def freeze_pack(
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     has_mech = any(len(b.mech_groups) > 0 for b in batch_list)
+    plant_generators = _collect_compositional_generators(batch_list) if has_mech else {}
 
     # Delegate to mech_builder.freeze_mech when requested for mechanistic packs (never silently switch format on error; #526)
     mb = _try_mech_builder() if (has_mech and use_mech_builder) else None
@@ -310,7 +329,7 @@ def freeze_pack(
         else:
             mb.freeze_mech(batch_list, p)
         digest = sha256_file(p)
-        return {
+        entry: dict[str, Any] = {
             "filename": p.name,
             "sha256": digest,
             "size_bytes": int(p.stat().st_size),
@@ -321,6 +340,9 @@ def freeze_pack(
             "n": int(batch_list[0].n),
             "dims": list(batch_list[0].dims[:4]),
         }
+        if plant_generators:
+            entry["plant_generators"] = plant_generators
+        return entry
 
     family_map_ver = "v1"
     family_id_map: dict[str, int] = {}
@@ -344,6 +366,8 @@ def freeze_pack(
         "meta": dict(meta or {}),
         "w": [],
     }
+    if plant_generators:
+        head["plant_generators"] = plant_generators
 
     for w_idx, b in enumerate(batch_list):
         pre = f"w{w_idx}"
@@ -444,7 +468,7 @@ def freeze_pack(
     tmp.write_bytes(raw_bytes)
     tmp.replace(p)
 
-    return {
+    out_entry: dict[str, Any] = {
         "filename": p.name,
         "sha256": sha256_bytes(raw_bytes),
         "size_bytes": len(raw_bytes),
@@ -455,6 +479,9 @@ def freeze_pack(
         "n": int(batch_list[0].n),
         "dims": list(batch_list[0].dims[:4]),
     }
+    if plant_generators:
+        out_entry["plant_generators"] = plant_generators
+    return out_entry
 
 
 def thaw_pack(
@@ -480,10 +507,13 @@ def thaw_pack(
             mb = _try_mech_builder()
             if mb is not None and hasattr(mb, "thaw_mech"):
                 mech_meta: dict[str, Any] = {}
+                mech_generators: dict[str, Any] = {}
                 if "__header__" in z.files:
                     mech_hdr = json.loads(z["__header__"].tobytes().decode("utf-8"))
                     if isinstance(mech_hdr.get("meta"), dict):
                         mech_meta = dict(mech_hdr["meta"])
+                    if isinstance(mech_hdr.get("plant_generators"), dict):
+                        mech_generators = dict(mech_hdr["plant_generators"])
                 thawed = mb.thaw_mech(
                     p,
                     device=str(dev),
@@ -495,13 +525,16 @@ def thaw_pack(
                 for b_item in blist:
                     b_item.meta["frozen_replay_only"] = True
                     b_item.meta["continuable"] = False
-                return blist, {
+                hdr_out: dict[str, Any] = {
                     "schema": "mech_builder",
                     "backend": "mech_builder",
                     "kind": "mechanistic_builder",
                     "windows": len(blist),
                     "meta": mech_meta,
                 }
+                if mech_generators:
+                    hdr_out["plant_generators"] = mech_generators
+                return blist, hdr_out
             raise ValueError(f"Unrecognized pack format (missing __head__): {p}")
 
         head = json.loads(bytes(z["__head__"]).decode("utf-8"))
@@ -528,16 +561,49 @@ def thaw_pack(
                 for pname in md["plant_names"]:
                     if pname not in all_mech_names:
                         all_mech_names.append(pname)
+        plant_generators: dict[str, Any] = head.get("plant_generators") or {}
         resolved_plants: dict[str, Plant] = {}
         if all_mech_names:
-            from hflash.plants.registry import resolve_plants
+            from hflash.plants.registry import REGISTRY as _BUILTIN_REGISTRY, resolve_plants
 
-            resolved_plants = resolve_plants(
-                all_mech_names,
-                plant_registry=plant_registry,
-                include_contrib=include_contrib,
-                allow_override=allow_registry_override,
-            )
+            ext_keys = set(str(k) for k in plant_registry.keys()) if plant_registry is not None else set()
+            reg_or_unknown = [
+                pn for pn in all_mech_names if (pn in ext_keys) or (pn in _BUILTIN_REGISTRY) or (pn not in plant_generators)
+            ]
+            if reg_or_unknown or ext_keys:
+                resolved_plants.update(
+                    resolve_plants(
+                        reg_or_unknown,
+                        plant_registry=plant_registry,
+                        include_contrib=include_contrib,
+                        allow_override=allow_registry_override,
+                    )
+                )
+            gen_needed = [pn for pn in all_mech_names if pn not in resolved_plants and pn in plant_generators]
+            if gen_needed or plant_generators:
+                from hflash.plants.compositional_mech import (
+                    compositional_plant_fingerprint,
+                    resolve_compositional_plant_from_descriptor,
+                )
+
+                for pname in gen_needed:
+                    resolved_plants[pname] = resolve_compositional_plant_from_descriptor(
+                        pname,
+                        plant_generators[pname],
+                        verify_fingerprint=True,
+                    )
+                for pname in all_mech_names:
+                    if pname in plant_generators and pname not in gen_needed:
+                        desc = plant_generators[pname]
+                        exp_sha256 = desc.get("plant_fingerprint") if isinstance(desc, Mapping) else None
+                        if not isinstance(exp_sha256, str) or len(exp_sha256.strip()) != 64:
+                            raise ValueError(f"Malformed generator descriptor plant_fingerprint for {pname!r}")
+                        got_sha256 = compositional_plant_fingerprint(resolved_plants[pname])
+                        if got_sha256.lower() != exp_sha256.strip().lower():
+                            raise ValueError(
+                                f"Compositional plant_fingerprint SHA-256 mismatch for {pname!r}: "
+                                f"pack has {exp_sha256}, resolved plant has {got_sha256}"
+                            )
 
         for w_idx, wh in enumerate(head["w"]):
             pre = f"w{w_idx}"
@@ -666,6 +732,19 @@ def thaw_pack(
             w_meta = dict(wh["meta"])
             w_meta["frozen_replay_only"] = True
             w_meta["continuable"] = False
+            if isinstance(w_meta.get("unit_plant_names"), list):
+                w_meta["unit_plant_names"] = tuple(str(x) for x in w_meta["unit_plant_names"])
+            for ukey in ("unit_row_names", "unit_mv_names", "unit_row_units", "unit_mv_units"):
+                if isinstance(w_meta.get(ukey), list):
+                    w_meta[ukey] = tuple(tuple(str(x) for x in row) for row in w_meta[ukey])
+            if mech_groups:
+                mb_dec = _try_mech_builder()
+                if mb_dec is not None and hasattr(mb_dec, "_declared_cv_limits_from_mech_groups"):
+                    dlo_w, dhi_w = mb_dec._declared_cv_limits_from_mech_groups(
+                        int(wh["n"]), int(wh["dims"][0]), mech_groups, c, dev, dt
+                    )
+                    w_meta["declared_cv_lo"] = dlo_w
+                    w_meta["declared_cv_hi"] = dhi_w
             if wh.get("has_phys_map"):
                 w_meta["phys_map"] = {
                     pk: torch.from_numpy(z[f"{pre}/phys_map/{pk}"]).to(dev)

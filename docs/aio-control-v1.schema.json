@@ -61,6 +61,8 @@
           "applied": { "oneOf": [{ "type": "string" }, { "$ref": "#/$defs/readSource" }] },
           "actual": { "oneOf": [{ "type": "string" }, { "$ref": "#/$defs/readSource" }] },
           "actual_source": { "enum": ["valve_position", "inner_loop_pv", "setpoint_channel_readback", "none_unobserved"] },
+          "actual_unit": { "type": "string" },
+          "actual_range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
           "inner_pv_signal": { "oneOf": [{ "type": "string" }, { "$ref": "#/$defs/readSource" }] },
           "pid_output": { "oneOf": [{ "type": "string" }, { "$ref": "#/$defs/readSource" }] },
           "pid_output_signal": { "oneOf": [{ "type": "string" }, { "$ref": "#/$defs/readSource" }] },

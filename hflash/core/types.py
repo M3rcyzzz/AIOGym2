@@ -586,6 +586,9 @@ class ProcessBatch:
             meta_out["phys_map"] = {
                 k: (_move_tensor(v, dev, dt) if isinstance(v, torch.Tensor) else v) for k, v in pm.items()
             }
+        for dk in ("declared_cv_lo", "declared_cv_hi"):
+            if isinstance(meta_out.get(dk), torch.Tensor):
+                meta_out[dk] = _move_tensor(meta_out[dk], dev, dt)
         out = ProcessBatch(
             n=self.n,
             dims=(self.ncv, self.nmv, self.nd, self.nq),
@@ -630,6 +633,9 @@ class ProcessBatch:
             meta_out["phys_map"] = {
                 k: (_pin_tensor(v) if isinstance(v, torch.Tensor) else v) for k, v in pm.items()
             }
+        for dk in ("declared_cv_lo", "declared_cv_hi"):
+            if isinstance(meta_out.get(dk), torch.Tensor):
+                meta_out[dk] = _pin_tensor(meta_out[dk])
         out = ProcessBatch(
             n=self.n,
             dims=(self.ncv, self.nmv, self.nd, self.nq),
@@ -765,12 +771,40 @@ class ProcessBatch:
         pnames = meta_sub.get("plant_names")
         if isinstance(pnames, (list, tuple)) and len(pnames) == self.n:
             meta_sub["plant_names"] = [pnames[i] for i in idx_list]
+        upnames = meta_sub.get("unit_plant_names")
+        if isinstance(upnames, (list, tuple)) and len(upnames) == self.n:
+            meta_sub["unit_plant_names"] = tuple(str(upnames[i]) for i in idx_list)
+        for ukey in ("unit_row_names", "unit_mv_names", "unit_row_units", "unit_mv_units"):
+            uvals = meta_sub.get(ukey)
+            if isinstance(uvals, (list, tuple)) and len(uvals) == self.n:
+                meta_sub[ukey] = tuple(tuple(str(x) for x in uvals[i]) for i in idx_list)
+        for dk in ("declared_cv_lo", "declared_cv_hi"):
+            dv = meta_sub.get(dk)
+            if isinstance(dv, torch.Tensor) and dv.ndim > 0 and dv.shape[0] == self.n:
+                meta_sub[dk] = dv[idx.to(dv.device)].clone()
+            elif isinstance(dv, (list, tuple)) and len(dv) == self.n:
+                meta_sub[dk] = [dv[i] for i in idx_list]
         pm = meta_sub.get("phys_map")
         if isinstance(pm, dict):
             meta_sub["phys_map"] = {
                 k: (v[idx.to(v.device)].clone() if isinstance(v, torch.Tensor) and v.ndim > 0 and v.shape[0] == self.n else v)
                 for k, v in pm.items()
             }
+
+        row_names_sub = self.row_names
+        mv_names_sub = self.mv_names
+        sub_urn = meta_sub.get("unit_row_names")
+        sub_umn = meta_sub.get("unit_mv_names")
+        sub_pnames = meta_sub.get("unit_plant_names") or meta_sub.get("plant_names")
+        same_plant_sub = (
+            m == 1
+            or (isinstance(sub_pnames, (list, tuple)) and len(sub_pnames) == m and len(set(sub_pnames)) == 1)
+        )
+        if same_plant_sub:
+            if isinstance(sub_urn, (list, tuple)) and len(sub_urn) == m and len(sub_urn[0]) == self.ncv:
+                row_names_sub = tuple(sub_urn[0])
+            if isinstance(sub_umn, (list, tuple)) and len(sub_umn) == m and len(sub_umn[0]) == self.nmv:
+                mv_names_sub = tuple(sub_umn[0])
 
         rp_sub = (
             self.row_perm.clone()
@@ -808,8 +842,8 @@ class ProcessBatch:
             row_perm=rp_sub,
             mv_perm=mp_sub,
             blind=self.blind,
-            row_names=self.row_names,
-            mv_names=self.mv_names,
+            row_names=row_names_sub,
+            mv_names=mv_names_sub,
             family_id=self.family_id[idx].clone() if self.family_id is not None else None,
             meta=meta_sub,
         )
@@ -899,32 +933,79 @@ class ProcessBatch:
         *,
         units: Literal["normalized", "physical"] = "normalized",
         unpaired: bool = False,
-        episode: int = 0,
+        episode: Optional[int] = 0,
     ) -> PublicSpec:
-        """Build a strongly-typed `PublicSpec` for episode `episode`."""
-        dt_val = float(self.c["dt"][episode].item()) if "dt" in self.c else 1.0
+        """Build a strongly-typed `PublicSpec` for episode `episode` (defaults to unit 0)."""
+        ep = 0 if episode is None else int(episode)
+        if ep < 0:
+            ep += self.n
+        if ep < 0 or ep >= self.n:
+            raise IndexError(f"episode={episode} out of range for batch.n={self.n}")
+        dt_val = float(self.c["dt"][ep].item()) if "dt" in self.c else 1.0
         if self.row_perm is None:
             rperm = None
         elif self.row_perm.ndim == 1:
             rperm = tuple(int(x) for x in self.row_perm.tolist())
         else:
-            rperm = tuple(int(x) for x in self.row_perm[episode].tolist())
+            rperm = tuple(int(x) for x in self.row_perm[ep].tolist())
         if self.mv_perm is None:
             mperm = None
         elif self.mv_perm.ndim == 1:
             mperm = tuple(int(x) for x in self.mv_perm.tolist())
         else:
-            mperm = tuple(int(x) for x in self.mv_perm[episode].tolist())
+            mperm = tuple(int(x) for x in self.mv_perm[ep].tolist())
+
+        u_rnames = self.meta.get("unit_row_names")
+        if isinstance(u_rnames, (list, tuple)) and len(u_rnames) == self.n and len(u_rnames[ep]) == self.ncv:
+            row_names_ep = tuple(str(x) for x in u_rnames[ep])
+        else:
+            row_names_ep = self.row_names
+
+        u_mnames = self.meta.get("unit_mv_names")
+        if isinstance(u_mnames, (list, tuple)) and len(u_mnames) == self.n and len(u_mnames[ep]) == self.nmv:
+            mv_names_ep = tuple(str(x) for x in u_mnames[ep])
+        else:
+            mv_names_ep = self.mv_names
+
+        u_runits = self.meta.get("unit_row_units")
+        if isinstance(u_runits, (list, tuple)) and len(u_runits) == self.n and len(u_runits[ep]) == self.ncv:
+            cv_units_ep: Optional[tuple[str, ...]] = tuple(str(x) for x in u_runits[ep])
+        else:
+            shared_ru = self.meta.get("row_units") or self.meta.get("cv_units")
+            cv_units_ep = (
+                tuple(str(x) for x in shared_ru)
+                if isinstance(shared_ru, (list, tuple)) and len(shared_ru) == self.ncv
+                else None
+            )
+
+        u_munits = self.meta.get("unit_mv_units")
+        if isinstance(u_munits, (list, tuple)) and len(u_munits) == self.n and len(u_munits[ep]) == self.nmv:
+            mv_units_ep: Optional[tuple[str, ...]] = tuple(str(x) for x in u_munits[ep])
+        else:
+            shared_mu = self.meta.get("mv_units")
+            mv_units_ep = (
+                tuple(str(x) for x in shared_mu)
+                if isinstance(shared_mu, (list, tuple)) and len(shared_mu) == self.nmv
+                else None
+            )
+
+        if cv_units_ep is not None and rperm is not None:
+            cv_units_ep = tuple(cv_units_ep[i] for i in rperm)
+        if mv_units_ep is not None and mperm is not None:
+            mv_units_ep = tuple(mv_units_ep[j] for j in mperm)
+
         return make_spec(
             self.ncv,
             self.nmv,
             dt=dt_val,
-            row_names=self.row_names,
-            mv_names=self.mv_names,
+            row_names=row_names_ep,
+            mv_names=mv_names_ep,
             units=units,
             paired=not unpaired,
             row_perm=rperm,
             mv_perm=mperm,
+            cv_units=cv_units_ep,
+            mv_units=mv_units_ep,
         )
 
     # ---- segment schedule queries
