@@ -297,3 +297,134 @@ def test_ssh_xfer_pull_streaming_and_fallback_to_contents_api(tmp_path, monkeypa
     assert got == {'run/last.pt': [10, 123.0]}
     assert stage_splits == [False, True]
     assert (d / 'run' / 'last.pt').read_bytes() == b'0123456789'
+
+
+@pytest.mark.parametrize('scenario', [
+    'truncate_during_launch',
+    'truncate_after_launch',
+    'truncate_after_first_sync',
+    'same_length_rewrite_during_launch',
+    'same_length_rewrite_after_first_sync_hashed',
+])
+def test_issue_505_resume_log_truncation_and_same_length_rewrite(tmp_path, monkeypatch, scenario):
+    """Offline reproduction of all #505 resume sync timings without Colab or weights:
+    - truncation before/during LAUNCH (previously stale across 3 syncs)
+    - truncation after launch / after first sync
+    - same-length rewrite with identical mtime during launch and after first sync (via STATUS hash)
+    - zero subsequent evals after resume
+    Also verifies heavy .pt weights are NOT re-downloaded and sync_attempt.json confirms cleanly.
+    """
+    import hashlib, os, shutil
+    from aio.m4.train import _truncate_jsonl
+
+    client_root = tmp_path / 'client'
+    src = tmp_path / 'source'
+    monkeypatch.setattr(cj, 'ROOT', client_root)
+    job = {
+        'name': 'demo', 'ref': 'main', 'commit': 'abcdef123456', 'gpu': 'CPU', 'high_mem': False,
+        'pip': [], 'cmd': ['python', '-m', 'aio.m4.train', '--resume'], 'pack': None, 'threads': None,
+        'mps': False, 'every': 600, 'max_hours': 23.0, 'starts': [], 'made': 0.0,
+    }
+    d = client_root / job['name']
+    for p in (d / 'in', d / 'run', src / 'run'):
+        p.mkdir(parents=True)
+    rel = 'run/eval_history.jsonl'
+    (d / 'run' / 'last.pt').write_bytes(b'ckpt-bytes')
+    (d / rel).write_text('{"step": 3}\n{"step": 6}\n', encoding='utf-8')
+    (d / 'src.tgz').write_bytes(b'src')
+
+    use_hash = scenario == 'same_length_rewrite_after_first_sync_hashed'
+
+    def meta(p: Path, r: str):
+        st = p.stat()
+        if use_hash and not r.endswith('.pt'):
+            return [st.st_size, st.st_mtime, hashlib.sha256(p.read_bytes()).hexdigest()[:16]]
+        return [st.st_size, st.st_mtime]
+
+    pulled_history = []
+    fixed_mtime = 1_797_800_000.0
+
+    def rewrite_same_len(p: Path):
+        p.write_text('{"step": 3}\n{"step": 5}\n', encoding='utf-8')
+        os.utime(p, (fixed_mtime, fixed_mtime))
+
+    def fake_rexec(s, j, cmd, **kw):
+        if 'DIRS' in kw:
+            return 0
+        if cmd == cj.LAUNCH:
+            if scenario == 'truncate_during_launch':
+                _truncate_jsonl(src / rel, 3)
+            elif scenario == 'same_length_rewrite_during_launch':
+                os.utime(src / rel, (fixed_mtime, fixed_mtime))
+                rewrite_same_len(src / rel)
+            return 1
+        if cmd == cj.STATUS:
+            return {'files': {'run/' + p.name: meta(p, 'run/' + p.name) for p in (src / 'run').iterdir()}}
+        raise AssertionError(f'unexpected rexec: {cmd[:40]}')
+
+    def fake_put(s, j, local_p, remote_rel):
+        dst = src / remote_rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(local_p, dst)
+        if remote_rel == rel:
+            os.utime(dst, (fixed_mtime, fixed_mtime))
+
+    def fake_pull(s, j, rs, tar):
+        pulled_history.append(list(rs))
+        out = {}
+        for r in rs:
+            sp = src / r
+            if sp.is_file():
+                dp = d / r
+                dp.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(sp, dp)
+                out[r] = meta(sp, r)
+        return out
+
+    monkeypatch.setattr(cj, 'rexec', fake_rexec)
+    monkeypatch.setattr(cj, 'put', fake_put)
+    monkeypatch.setattr(cj, 'pull', fake_pull)
+    monkeypatch.setattr(cj, 'say', lambda *a, **kw: None)
+
+    cj.launch(job, vm=('offline', 'CPU'))
+
+    # Before first sync: attempt is pending confirmation for mutable logs, while last.pt is already stamped in seen.
+    sa_before = cj.load_sync_attempt(d)
+    assert sa_before is not None and sa_before['confirmed'] is False
+    assert rel in sa_before['pending_logs']
+    seen_before = json.loads((d / 'synced.json').read_text(encoding='utf-8'))
+    assert 'run/last.pt' in seen_before
+    assert rel not in seen_before
+
+    if scenario == 'truncate_after_launch':
+        _truncate_jsonl(src / rel, 3)
+
+    # First sync confirms the attempt; heavy last.pt must NOT be re-downloaded.
+    cj.sync(job, 'offline')
+    assert all('run/last.pt' not in batch for batch in pulled_history)
+
+    if scenario == 'truncate_after_first_sync':
+        _truncate_jsonl(src / rel, 3)
+    elif scenario == 'same_length_rewrite_after_first_sync_hashed':
+        rewrite_same_len(src / rel)
+
+    # Two more syncs with no subsequent evaluations produced.
+    cj.sync(job, 'offline')
+    cj.sync(job, 'offline')
+
+    client_steps = [json.loads(ln)['step'] for ln in (d / rel).read_text(encoding='utf-8').splitlines()]
+    source_steps = [json.loads(ln)['step'] for ln in (src / rel).read_text(encoding='utf-8').splitlines()]
+    assert client_steps == source_steps
+    assert (d / rel).read_bytes() == (src / rel).read_bytes()
+    if 'same_length_rewrite' in scenario:
+        assert client_steps == [3, 5]
+    else:
+        assert client_steps == [3]
+
+    seen_after = json.loads((d / 'synced.json').read_text(encoding='utf-8'))
+    assert seen_after[rel] == meta(src / rel, rel)
+    sa_after = cj.load_sync_attempt(d)
+    assert sa_after is not None and sa_after['confirmed'] is True
+    assert sa_after['last_confirmed_attempt'] == 1
+    assert all('run/last.pt' not in batch for batch in pulled_history)
+

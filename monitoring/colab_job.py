@@ -91,20 +91,30 @@ json.dump(dict(code=rc, codes=codes, time=time.time()), open(J+'/exit', 'w'))
 '''
 
 STATUS = r'''
-import json, os, shutil, subprocess, time
+import hashlib, json, os, shutil, subprocess, time
 def read(p):
     try:
         return open(p).read().strip()
     except OSError:
         return None
+def meta(p, rel):
+    st = os.stat(p)
+    if (not rel.endswith('.pt')) and st.st_size <= 8 * 1024 * 1024:
+        h = hashlib.sha256()
+        with open(p, 'rb') as fp:
+            for chunk in iter(lambda: fp.read(65536), b''):
+                h.update(chunk)
+        return [st.st_size, st.st_mtime, h.hexdigest()[:16]]
+    return [st.st_size, st.st_mtime]
 files = {}
 for b, _, fs in os.walk(J+'/run'):
     for f in fs:
+        p = os.path.join(b, f)
+        rel = os.path.relpath(p, J)
         try:
-            st = os.stat(os.path.join(b, f))
+            files[rel] = meta(p, rel)
         except OSError:
             continue
-        files[os.path.relpath(os.path.join(b, f), J)] = [st.st_size, st.st_mtime]
 pids, ex = (read(J+'/pid') or '').split(), read(J+'/exit')
 stats = [read('/proc/%s/stat' % p) for p in pids]
 gpu = shutil.which('nvidia-smi')
@@ -115,18 +125,24 @@ print(MARK+json.dumps(dict(now=time.time(), files=files, exit=json.loads(ex) if 
 '''
 
 STAGE = r'''
-import json, os, shutil, subprocess, tarfile, time, zipfile
+import hashlib, json, os, shutil, subprocess, tarfile, time, zipfile
 x = J+'/.xfer'
 shutil.rmtree(x, ignore_errors=True)
 os.makedirs(x)
 def copy(r, dst, loose=False):
-    """J/r to dst whole: nothing wrote it while it was copied, and a .pt (a zip) has its end -> [size, mtime], or None."""
+    """J/r to dst whole: nothing wrote it while it was copied, and a .pt (a zip) has its end -> meta, or None."""
     for _ in range(1 if loose else 40):
         a = os.stat(J+'/'+r)
         shutil.copyfile(J+'/'+r, dst)
         b = os.stat(J+'/'+r)
         if loose or ((a.st_size, a.st_mtime_ns) == (b.st_size, b.st_mtime_ns) and os.path.getsize(dst) == b.st_size
                      and (not r.endswith('.pt') or zipfile.is_zipfile(dst))):
+            if (not r.endswith('.pt')) and r != 'job.log' and b.st_size <= 8 * 1024 * 1024:
+                h = hashlib.sha256()
+                with open(dst, 'rb') as fp:
+                    for chunk in iter(lambda: fp.read(65536), b''):
+                        h.update(chunk)
+                return [b.st_size, b.st_mtime, h.hexdigest()[:16]]
             return [b.st_size, b.st_mtime]
         time.sleep(.5)
     return None
@@ -600,11 +616,35 @@ def _safe_extract_tar(t, dest):
     t.extractall(dest_root, members=safe_members)
 
 
+SYNC_ATTEMPT_NAME = 'sync_attempt.json'
+
+
 def save_seen(d, seen):
     p = d/'synced.json'
     tmp = p.with_suffix('.tmp')
     with open(tmp, 'w', encoding='utf-8') as f:
         f.write(json.dumps(seen))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, p)
+
+
+def load_sync_attempt(d):
+    p = Path(d)/SYNC_ATTEMPT_NAME
+    if not p.exists():
+        return None
+    try:
+        obj = json.loads(p.read_text(encoding='utf-8'))
+        return obj if isinstance(obj, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def save_sync_attempt(d, state):
+    p = Path(d)/SYNC_ATTEMPT_NAME
+    tmp = p.with_suffix('.tmp')
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write(json.dumps(state, indent=2, sort_keys=True))
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, p)
@@ -1245,6 +1285,25 @@ def sync(job, s, sync_rows=None, sync_last=None, sync_eval=None):
     got.update(small)
     seen.update((r, v) for r, v in small.items() if r != 'job.log')
     save_seen(d, seen)
+    # Reconcile resume-attempt confirmation once mutable logs have been freshly pulled (#505).
+    sa = load_sync_attempt(d)
+    if sa is not None and not sa.get('confirmed'):
+        rem = []
+        confirmed_logs = dict(sa.get('confirmed_logs') or {})
+        for r in list(sa.get('pending_logs') or ()):
+            if r in small:
+                confirmed_logs[r] = small[r]
+            elif r not in st['files']:
+                confirmed_logs[r] = None
+            else:
+                rem.append(r)
+        sa['pending_logs'] = rem
+        sa['confirmed_logs'] = confirmed_logs
+        if not rem:
+            sa['confirmed'] = True
+            sa['confirmed_at'] = time.time()
+            sa['last_confirmed_attempt'] = sa.get('attempt')
+        save_sync_attempt(d, sa)
     return st, got
 
 
@@ -1388,12 +1447,41 @@ def launch(job, vm=None):
             put(s, job, f, str(Path('run')/f.relative_to(run)))
         (d/'vm-job.json').write_text(json.dumps({k: job[k] for k in ('cmd', 'pack', 'threads', 'mps') if job.get(k)}))
         put(s, job, d/'vm-job.json', 'job.json')
-        rexec(s, job, LAUNCH, timeout=900, RUNNER=RUNNER, PIPS=PIP+job.get('pip', []), SRCS=srcs(job))
-        if back:                                                # what went there is what the Mac has: not fetched again
+        # Snapshot remote metadata BEFORE launching the trainer (#505):
+        # - Heavy .pt weights are stamped into `seen` from the pre-LAUNCH snapshot so they are not re-downloaded.
+        # - Lightweight mutable logs (metrics.jsonl, eval_history.jsonl, etc.) are popped from `seen` and tracked
+        #   in `sync_attempt.json` so the first post-LAUNCH sync always re-fetches and confirms them even if the
+        #   resumed trainer truncates or performs a same-length rewrite before or after STATUS.
+        if back:
             seen = json.loads((d/'synced.json').read_text()) if (d/'synced.json').exists() else {}
-            files = rexec(s, job, STATUS, timeout=120)['files']
-            seen.update((r, files[r]) for r in (str(Path('run')/f.relative_to(run)) for f in back) if r in files)
+            pre_files = rexec(s, job, STATUS, timeout=120)['files']
+            back_rels = [str(Path('run')/f.relative_to(run)) for f in back]
+            mutable_rels = []
+            for r in back_rels:
+                if r.endswith('.pt'):
+                    if r in pre_files:
+                        seen[r] = pre_files[r]
+                else:
+                    seen.pop(r, None)
+                    mutable_rels.append(r)
             save_seen(d, seen)
+            prev_sa = load_sync_attempt(d) or {}
+            prev_conf = prev_sa.get('last_confirmed_attempt')
+            if prev_conf is None and len(job['starts']) > 1:
+                prev_conf = len(job['starts']) - 1
+            save_sync_attempt(
+                d,
+                dict(
+                    attempt=len(job['starts']),
+                    session=s,
+                    launched_at=job['starts'][-1]['time'],
+                    pending_logs=sorted(mutable_rels),
+                    confirmed_logs={},
+                    confirmed=(len(mutable_rels) == 0),
+                    last_confirmed_attempt=(len(job['starts']) if not mutable_rels else prev_conf),
+                ),
+            )
+        rexec(s, job, LAUNCH, timeout=900, RUNNER=RUNNER, PIPS=PIP+job.get('pip', []), SRCS=srcs(job))
     except Exception:                                           # a VM that runs nothing costs the same
         stop_vm(job, s)
         job['fails'] = job.get('fails', 0)+1
