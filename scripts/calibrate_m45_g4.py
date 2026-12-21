@@ -215,6 +215,101 @@ def _run_slice_mode(
     )
 
 
+def select_calibration_winner(
+    stress: list[dict[str, Any]],
+    candidates: dict[str, dict[str, Any]],
+    *,
+    amp: bool,
+    now_cst: datetime,
+    deadline_dt: datetime,
+    min_full_iters: int = 4000,
+    max_iters: int = 12000,
+) -> dict[str, Any]:
+    """Strictly filter out failing configs and compute honest schedule feasibility without clamping (#554)."""
+    replay_thresh = 0.045 if amp else 0.0005
+    stress_failures = [
+        r["label"]
+        for r in stress
+        if (not r.get("all_finite", False)) or float(r.get("replay_err", 1.0)) > replay_thresh
+    ]
+    stress_ok = len(stress_failures) == 0
+
+    disqualified: dict[str, list[str]] = {}
+    passing: list[tuple[str, dict[str, Any]]] = []
+    for name, c in candidates.items():
+        reasons: list[str] = []
+        if not stress_ok:
+            reasons.append(f"stress_failed:{stress_failures}")
+        if int(c.get("failures", 0)) > 0:
+            reasons.append(f"non_finite_failures={c['failures']}")
+        if float(c.get("max_replay_err", 1.0)) > replay_thresh:
+            reasons.append(f"replay_err={c['max_replay_err']}>{replay_thresh}")
+        if not math.isfinite(float(c.get("amortized_s_per_update", float("nan")))) or float(c["amortized_s_per_update"]) <= 0.0:
+            reasons.append("invalid_amortized_s_per_update")
+        if reasons:
+            disqualified[name] = reasons
+        else:
+            passing.append((name, c))
+
+    avail_s = max(0.0, (deadline_dt - now_cst).total_seconds())
+    if not passing:
+        return dict(
+            calibration_passed=False,
+            deadline_feasible=False,
+            replay_thresh=replay_thresh,
+            stress_ok=stress_ok,
+            stress_failures=stress_failures,
+            disqualified=disqualified,
+            winner=None,
+            available_train_hours=round(avail_s / 3600.0, 2),
+            feasible_iters_90pct=0,
+            recommended_iters=None,
+            gap_iters=min_full_iters,
+            gap_hours=None,
+            est_train_hours_at_recommended=None,
+            est_finish_cst=None,
+        )
+
+    winner_name, winner = min(passing, key=lambda kv: float(kv[1]["amortized_s_per_update"]))
+    s_per_upd = float(winner["amortized_s_per_update"])
+    feasible_iters = int((avail_s * 0.90) // max(0.01, s_per_upd))
+    deadline_feasible = feasible_iters >= int(min_full_iters)
+    if deadline_feasible:
+        recommended_iters: int | None = min(int(max_iters), (feasible_iters // 500) * 500)
+        gap_iters = 0
+        gap_hours = 0.0
+        est_s = recommended_iters * s_per_upd
+        est_hours = round(est_s / 3600.0, 2)
+        est_finish = (now_cst + timedelta(seconds=est_s)).isoformat()
+    else:
+        # Never artificially clamp up to 4000 when deadline cannot be met: explicitly report gap & ETA!
+        recommended_iters = None
+        gap_iters = int(min_full_iters) - feasible_iters
+        needed_s_min = (int(min_full_iters) * s_per_upd) / 0.90
+        gap_hours = round(max(0.0, needed_s_min - avail_s) / 3600.0, 2)
+        est_hours = round((int(min_full_iters) * s_per_upd) / 3600.0, 2)
+        est_finish = (now_cst + timedelta(seconds=int(min_full_iters) * s_per_upd)).isoformat()
+
+    return dict(
+        calibration_passed=True,
+        deadline_feasible=deadline_feasible,
+        replay_thresh=replay_thresh,
+        stress_ok=stress_ok,
+        stress_failures=stress_failures,
+        disqualified=disqualified,
+        winner=winner_name,
+        winner_amortized_s_per_update=round(s_per_upd, 4),
+        available_train_hours=round(avail_s / 3600.0, 2),
+        feasible_iters_90pct=feasible_iters,
+        recommended_iters=recommended_iters,
+        min_full_iters=int(min_full_iters),
+        gap_iters=gap_iters,
+        gap_hours=gap_hours,
+        est_train_hours_at_recommended=est_hours,
+        est_finish_cst=est_finish,
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Issue #554 Gate 3 live G4 calibration & schedule budgeter")
     ap.add_argument("--slice-steps", type=int, default=30)
@@ -222,6 +317,7 @@ def main() -> int:
     ap.add_argument("--cand-prefetch", type=int, default=20)
     ap.add_argument("--eval-every", type=int, default=200)
     ap.add_argument("--save-every", type=int, default=100)
+    ap.add_argument("--min-full-iters", type=int, default=4000)
     ap.add_argument("--deadline-cst", type=str, default="2026-12-22T13:00:00+08:00")
     ap.add_argument("--out", type=str, default="calibrate_m45_g4.json")
     args = ap.parse_args()
@@ -281,14 +377,16 @@ def main() -> int:
     base["amortized_s_per_update"] = round(base["s_per_update_raw"] + eval_amort + save_amort, 4)
     cand["amortized_s_per_update"] = round(cand["s_per_update_raw"] + eval_amort + save_amort, 4)
 
-    winner = cand if cand["amortized_s_per_update"] <= base["amortized_s_per_update"] else base
     now_cst = datetime.now(CST)
     deadline_dt = datetime.fromisoformat(args.deadline_cst).astimezone(CST)
-    avail_s = max(0.0, (deadline_dt - now_cst).total_seconds())
-    # Leave 10% safety headroom so training completes cleanly before the 3h eval window.
-    feasible_iters = int((avail_s * 0.90) // max(0.1, winner["amortized_s_per_update"]))
-    # Round down to nearest 500 steps, capped to [4000, 12000].
-    recommended_iters = max(4000, min(12000, (feasible_iters // 500) * 500))
+    decision = select_calibration_winner(
+        stress,
+        {"baseline_sync": base, "candidate_bytesio_prefetch": cand},
+        amp=amp,
+        now_cst=now_cst,
+        deadline_dt=deadline_dt,
+        min_full_iters=int(args.min_full_iters),
+    )
 
     report = dict(
         timestamp_cst=now_cst.isoformat(),
@@ -303,18 +401,13 @@ def main() -> int:
         save_amort_s=round(save_amort, 4),
         baseline_sync=base,
         candidate_bytesio_prefetch=cand,
-        winner="candidate_bytesio_prefetch" if winner is cand else "baseline_sync",
         speedup_vs_baseline=round(base["amortized_s_per_update"] / max(1e-6, cand["amortized_s_per_update"]), 3),
         deadline_train_end_cst=deadline_dt.isoformat(),
-        available_train_hours=round(avail_s / 3600.0, 2),
-        feasible_iters_90pct=feasible_iters,
-        recommended_iters=recommended_iters,
-        est_train_hours_at_recommended=round(recommended_iters * winner["amortized_s_per_update"] / 3600.0, 2),
-        est_finish_cst=(now_cst + timedelta(seconds=recommended_iters * winner["amortized_s_per_update"])).isoformat(),
+        **decision,
     )
     Path(args.out).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2), flush=True)
-    return 0
+    return 0 if (decision["calibration_passed"] and decision["deadline_feasible"]) else 2
 
 
 if __name__ == "__main__":
