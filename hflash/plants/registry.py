@@ -1,9 +1,11 @@
-"""Unified registry of all 48 mechanistic process plants in hflash.
+"""Unified registry of all 54 mechanistic process plants in hflash.
 
 Taxonomy (unified across training, evaluation, Studio, and docs):
-  - `split="train"` (28 mechanistic training scenes, `scene_kind="mech"`):
-      15 from `core_suite` + 3 from `modern_suite` + 10 from `pretrain_suite`
-      (paired with 13 generated training scenes in `hflash.plants.prior`).
+  - `split="train"` (34 mechanistic training scenes, `scene_kind="mech"`):
+      15 from `core_suite` + 3 from `modern_suite` + 16 from `pretrain_suite`
+      (paired with 14 generated linear training families in `hflash.plants.prior`, plus
+      auxiliary multi-unit compositional networks and physical-time `PhysicalField` arenas
+      exported from `hflash.plants`).
   - `split="eval"`  (20 mechanistic evaluation scenes, `scene_kind="mech"`):
       14 MIT-licensed evaluation plants (9 `core_suite` + 5 `modern_suite`) + 6 third-party attributed
       industrial evaluation plants (`contrib_suite`, opt-out via `include_contrib=False`).

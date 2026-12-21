@@ -309,7 +309,31 @@ def training_coverage_for_profile(
         "hflash:linear": frozenset(),
     }
 
-    if prof in ("v45_universal", "v45_control"):
+    if prof == "v45_control":
+        hflash_fams.update(f"linear:{f}" for f in HFLASH_LINEAR_FAMILIES)
+        shapes_by_key["hflash:linear"] = (
+            frozenset({(1, 1), (2, 1), (2, 2), (4, 2), (6, 3), (8, 4)})
+            if sm == "micro"
+            else frozenset(
+                {
+                    (1, 1),
+                    (2, 1),
+                    (2, 2),
+                    (4, 2),
+                    (6, 3),
+                    (8, 4),
+                    (9, 4),
+                    (12, 5),
+                    (12, 6),
+                    (16, 7),
+                    (20, 8),
+                    (24, 10),
+                    (32, 14),
+                    (48, 20),
+                }
+            )
+        )
+    elif prof == "v45_universal":
         hflash_fams.update(f"linear:{f}" for f in HFLASH_LINEAR_FAMILIES)
         shapes_by_key["hflash:linear"] = (
             frozenset({(4, 2), (6, 3), (8, 4)})

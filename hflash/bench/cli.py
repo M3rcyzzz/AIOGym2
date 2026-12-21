@@ -7,7 +7,13 @@ import sys
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-from hflash.bench.audit import GateResult, audit_ref_identity, audit_suite_anchors, conform
+from hflash.bench.audit import (
+    GateResult,
+    audit_ref_identity,
+    audit_suite_anchors,
+    conform,
+    conform_auxiliary_arenas,
+)
 from hflash.bench.pack import read_manifest, sha256_file, thaw_pack, verify_pack_against_manifest
 from hflash.bench.plugin import BUILTIN_CONTROLLERS, build_controller
 from hflash.bench.runner import PrivilegedRunner, PublicRunner
@@ -43,6 +49,8 @@ def _cmd_check(args: argparse.Namespace) -> int:
         manifest_path=args.manifest,
         suite_name=args.suite or "audit-pack",
     )
+    if getattr(args, "include_aux", False):
+        gates = list(gates) + [conform_auxiliary_arenas(steps=min(int(args.steps), 12))]
     ok = all(g.passed for g in gates)
     total_s = sum(g.elapsed_s for g in gates)
     if args.json:
@@ -170,6 +178,8 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         manifest_path=args.manifest,
         suite_name=args.suite or "audit-pack",
     )
+    if getattr(args, "include_aux", False):
+        gates = list(gates) + [conform_auxiliary_arenas(steps=min(int(args.steps), 12))]
     if args.refs:
         refs = json.loads(Path(args.refs).read_text(encoding="utf-8"))
         if args.pack and args.manifest and gates[0].passed:
@@ -227,6 +237,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--pack", default=None)
     p_check.add_argument("--manifest", default=None)
     p_check.add_argument("--suite", default=None)
+    p_check.add_argument("--include-aux", action="store_true", help="Also run auxiliary arena conformance (PhysicalField + compositional).")
     p_check.add_argument("--json", action="store_true")
 
     p_eval = sub.add_parser("eval", help="Evaluate a controller on an AIOGym Bench suite.")

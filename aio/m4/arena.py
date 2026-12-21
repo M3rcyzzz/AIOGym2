@@ -2395,6 +2395,233 @@ def sample_ticket(
             desc["randomize_u_eq"] = True
         return desc, action_seed
 
+    # Dedicated Hflash-first pure-control distribution (`v45_control`):
+    # Makes Hflash native (14-family linear MIMO + ALL 34 split="train" mechanistic ODE/DAE plants)
+    # the primary training backbone (74% total), while keeping compact pure-control drills (26%)
+    # and strictly eliminating economic pricing & commercial work-order bloat:
+    #   38% HflashLinearArena (14 linear MIMO families across 1x1..48x20, cold/masked/mixed history)
+    #   36% HflashMechArena (ALL 34 Hflash split="train" ODE/DAE plants, dv_delay_max=8)
+    #   10% Compositional conservation networks (pure control)
+    #   10% PhysicalField single-loop / quiet / deadtime-64 / multi-rate / delayed-lab / confound drills
+    #    6% Structural edge drills (2% feedforward_timing, 2% archive_order_shift, 2% cross_loop_header)
+    if mix_profile == "v45_control" and shapes_mode != "siso":
+        u_ctrl = rng.random()
+        rng_c = random.Random(int(seed) * 73856093 + int(step) * 19349663 + 0x45C01D)
+        cold_u = rng_c.random()
+
+        # 1) 38% Hflash 14-family linear MIMO (full 1x1..48x20 scale spectrum)
+        if u_ctrl < 0.38:
+            if shapes_mode == "micro":
+                c_lin, m_lin = rng.choices(
+                    ((1, 1), (2, 1), (2, 2), (4, 2), (6, 3), (8, 4)),
+                    weights=(0.14, 0.10, 0.14, 0.24, 0.22, 0.16),
+                    k=1,
+                )[0]
+            else:
+                lin_shapes = (
+                    (1, 1),
+                    (2, 1),
+                    (2, 2),
+                    (4, 2),
+                    (6, 3),
+                    (8, 4),
+                    (9, 4),
+                    (12, 5),
+                    (12, 6),
+                    (16, 7),
+                    (20, 8),
+                    (24, 10),
+                    (32, 14),
+                    (48, 20),
+                )
+                lg = 0.4 + 0.6 * progress
+                lin_weights = (
+                    0.05,
+                    0.04,
+                    0.05,
+                    0.06,
+                    0.08,
+                    0.08,
+                    0.07,
+                    0.15,
+                    0.09,
+                    0.09,
+                    0.07,
+                    0.10 * lg,
+                    0.06 * lg,
+                    0.06 * lg,
+                )
+                c_lin, m_lin = rng.choices(lin_shapes, weights=lin_weights, k=1)[0]
+            lin_prior = rng.choices(("none", "primary_only", "mixed", "full"), weights=(0.28, 0.28, 0.22, 0.22), k=1)[0]
+            lin_hist = "cold_start" if cold_u < (1.0 / 3.0) else "mixed"
+            lin_mask = (1.0 / 3.0) <= cold_u < (2.0 / 3.0)
+            return (
+                dict(
+                    family="hflash_linear",
+                    category="hflash_linear",
+                    c=c_lin,
+                    m=m_lin,
+                    regime=f"hflash_linear_{c_lin}x{m_lin}",
+                    prior=lin_prior,
+                    history=lin_hist,
+                    mask_history=lin_mask,
+                    exclude_families=(),
+                    seed=env_seed,
+                ),
+                action_seed,
+            )
+
+        # 2) 36% Hflash ALL 34 split="train" mechanistic ODE/DAE plants
+        if u_ctrl < 0.74:
+            if shapes_mode == "micro":
+                pool_names = tuple(p for p in HFLASH_PRETRAIN_PLANTS if HFLASH_PRETRAIN_DIMS[p][1] <= 6)
+                if not pool_names:
+                    pool_names = HFLASH_PRETRAIN_PLANTS
+            else:
+                pool_names = HFLASH_PRETRAIN_PLANTS
+            plant_name = rng.choice(pool_names)
+            assert plant_name in _HFLASH_PRETRAIN_SET and plant_name not in FROZEN_EVAL_PLANTS
+            c_m, m_m = HFLASH_PRETRAIN_DIMS[plant_name]
+            hist = rng.choices(("mixed", "random", "pi", "quiet"), weights=(0.55, 0.20, 0.15, 0.10), k=1)[0]
+            desc = dict(
+                family="hflash_mech",
+                category="hflash_mech",
+                plant_name=plant_name,
+                c=c_m,
+                m=m_m,
+                regime=f"hflash_{plant_name}",
+                prior=_choose_prior(rng, progress),
+                history=hist,
+                dv_delay_max=8,
+                seed=env_seed,
+            )
+            if cold_u < 0.15:
+                desc["history"] = "cold_start"
+            elif cold_u < 0.30:
+                desc["mask_history"] = True
+            return desc, action_seed
+
+        # 3) 10% Compositional multi-unit conservation networks (pure control)
+        if u_ctrl < 0.84:
+            fam = rng.choices(COMPOSITIONAL_FAMILIES, weights=(0.24, 0.20, 0.20, 0.18, 0.18), k=1)[0]
+            z_choices = (2, 3) if shapes_mode == "micro" else TRAIN_NET_Z
+            z = rng.choice(z_choices)
+            return _make_compositional_ticket(
+                rng, fam, z, progress, env_seed, category="compositional", stress_prob=0.50
+            ), action_seed
+
+        # 4) 10% Physical-time single-loop, quiet-plant, long-deadtime-64, multi-rate & confound drills
+        if u_ctrl < 0.94:
+            if rng.random() < 0.40:
+                c_p, m_p = rng.choices(((1, 1), (2, 1), (1, 2), (2, 2), (4, 3)), weights=(0.36, 0.12, 0.12, 0.22, 0.18), k=1)[0]
+                drill = rng.choices(("quiet", "boundary_quiet", "confound", "low_info"), weights=(0.22, 0.28, 0.30, 0.20), k=1)[0]
+                if drill == "quiet":
+                    reg, hist, prior = "quiet", "quiet", _choose_prior(rng, progress)
+                elif drill == "boundary_quiet":
+                    reg, hist, prior = "boundary_quiet", "quiet", _choose_prior(rng, progress)
+                elif drill == "confound":
+                    reg, hist, prior = rng.choice(("ordinary", "coupled", "slow", "inverse")), "confounded_pi", _choose_prior(rng, progress, blind_boost=True)
+                else:
+                    reg, hist, prior = "ordinary", "quiet", "none"
+                return (
+                    dict(
+                        family="physical_field",
+                        category="calm_confound",
+                        c=c_p,
+                        m=m_p,
+                        regime=reg,
+                        prior=prior,
+                        history=hist,
+                        randomize_u_eq=True,
+                        wrong_archive_prob=0.20,
+                        seed=env_seed,
+                    ),
+                    action_seed,
+                )
+            if shapes_mode == "micro":
+                c_p, m_p = rng.choices(((1, 1), (2, 1), (1, 2), (2, 2), (4, 3)), weights=(0.30, 0.12, 0.12, 0.26, 0.20), k=1)[0]
+            else:
+                c_p, m_p = rng.choices(((1, 1), (2, 1), (1, 2), (2, 2), (4, 3), (8, 5)), weights=(0.26, 0.10, 0.10, 0.22, 0.18, 0.14), k=1)[0]
+            reg = rng.choices(
+                ("ordinary", "slow", "long_deadtime", "long_deadtime_64", "inverse", "inventory", "multi_rate", "cascade", "outage", "stiction", "zoh_quant", "delayed_lab", "zone"),
+                weights=(0.10, 0.07, 0.08, 0.10, 0.07, 0.07, 0.10, 0.09, 0.08, 0.07, 0.06, 0.06, 0.05),
+                k=1,
+            )[0]
+            hist = rng.choices(HISTORIES, weights=(0.46, 0.06, 0.20, 0.08, 0.20), k=1)[0]
+            cat_p = "single_loop" if (c_p <= 2 and m_p <= 2) else "direct_sp_anomaly"
+            return (
+                dict(
+                    family="physical_field",
+                    category=cat_p,
+                    c=c_p,
+                    m=m_p,
+                    regime=reg,
+                    prior=_choose_prior(rng, progress, blind_boost=(cat_p != "single_loop")),
+                    history=hist,
+                    randomize_u_eq=True,
+                    wrong_archive_prob=0.0,
+                    seed=env_seed,
+                ),
+                action_seed,
+            )
+
+        # 5) 6% Compact structural edge drills (2% ff_timing, 2% archive_order_shift, 2% cross_loop_header)
+        u_edge = (u_ctrl - 0.94) / 0.06
+        if u_edge < (1.0 / 3.0):
+            c_ctrl, n_dv, m_e = rng.choices(
+                ((1, 1, 1), (1, 2, 1), (2, 1, 2)) if shapes_mode == "micro" else ((1, 1, 1), (1, 2, 1), (2, 1, 2), (2, 2, 2)),
+                weights=(0.55, 0.25, 0.20) if shapes_mode == "micro" else (0.45, 0.25, 0.15, 0.15),
+                k=1,
+            )[0]
+            return (
+                dict(
+                    family="feedforward_timing",
+                    category="feedforward_timing",
+                    c=c_ctrl + n_dv,
+                    c_ctrl=c_ctrl,
+                    n_dv=n_dv,
+                    m=m_e,
+                    regime="ff_timing_mixed",
+                    prior=_choose_prior(rng, progress),
+                    history="randomized_probes",
+                    seed=env_seed,
+                ),
+                action_seed,
+            )
+        if u_edge < (2.0 / 3.0):
+            c_ctrl, n_dv, m_e = rng.choices(((1, 1, 1), (2, 1, 2)), weights=(0.65, 0.35), k=1)[0]
+            return (
+                dict(
+                    family="archive_order_shift",
+                    category="archive_order_shift",
+                    c=c_ctrl + n_dv,
+                    c_ctrl=c_ctrl,
+                    n_dv=n_dv,
+                    m=m_e,
+                    regime="archive_order_mixed",
+                    prior=_choose_prior(rng, progress),
+                    history="randomized_regime_probes",
+                    seed=env_seed,
+                ),
+                action_seed,
+            )
+        n_br = rng.choices((2, 3, 4), weights=(0.50, 0.30, 0.20), k=1)[0]
+        return (
+            dict(
+                family="cross_loop_header",
+                category="cross_loop_header",
+                c=2 + n_br,
+                n_branches=n_br,
+                m=1 + n_br,
+                regime="cross_loop_sparse",
+                work_order="soft_tradeoff",
+                prior="full",
+                history="randomized_branch_archive",
+                seed=env_seed,
+            ),
+            action_seed,
+        )
+
     # M.4.3 / M.4.4 / M.4.5 opt-in feedforward-timing, archive-order & cross-loop overlay (#462, #467, #472, #477):
     # Uses an INDEPENDENT RNG stream (`rng_ff`) so:
     #   1) Works across ALL shapes modes (`siso` = 1 CV + 1 read-only DV + 1 MV, `micro`, `mixed`)!

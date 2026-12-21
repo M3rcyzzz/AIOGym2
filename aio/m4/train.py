@@ -39,6 +39,10 @@ from aio.m4.arena import (
     build_env,
     sample_ticket,
 )
+from aio.m4.hflash_arena import (
+    HFLASH_TRAIN_MECH_DAE,
+    HFLASH_TRAIN_MECH_NX,
+)
 from aio.m4.core import (
     SIZES,
     DirectPolicy,
@@ -495,6 +499,14 @@ def effective_batch_micro(args: argparse.Namespace, desc: Mapping[str, Any]) -> 
         if n_ch >= 50:
             b = min(b, int(args.max_batch_48))
             micro = min(micro, int(args.max_micro_48))
+        # Large-state ODE (`nx >= 40`: column=82, heater=70, multidelay_col=67, amm=60, rsr=46)
+        # and stiff DAE (`ph`) mechanistic plants cap batch to the mid-large tier so Riccati
+        # prehistory warmup and ODE/DAE stepping never bottleneck GPU throughput or OOM.
+        if fam == "hflash_mech":
+            pname = str(desc.get("plant_name", ""))
+            if HFLASH_TRAIN_MECH_NX.get(pname, 0) >= 40 or pname in HFLASH_TRAIN_MECH_DAE:
+                b = min(b, int(args.max_batch_24))
+                micro = min(micro, int(args.max_micro_24))
     return max(1, b), max(1, micro)
 
 

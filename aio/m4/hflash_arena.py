@@ -1,7 +1,8 @@
-"""GPU-batched Hflash `pretrain_suite` mechanistic ODE bridge for AIO M.4 direct RL.
+"""GPU-batched Hflash mechanistic ODE/DAE & 14-family linear MIMO bridge for AIO M.4 direct RL.
 
-Bridges Hflash's MIT-licensed `pretrain_suite` mechanistic ODE plants into AIO M.4's exact
-public observation and RL rollout contract:
+Bridges ALL 34 MIT-licensed Hflash `split="train"` mechanistic ODE/DAE plants (15 `core_suite` +
+3 `modern_suite` + 16 `pretrain_suite`) and all 14 procedural linear MIMO families (`HflashLinearArena`)
+into AIO M.4's exact public observation and RL rollout contract:
     - `hist (B*G, W+1, C+M, 10)`, optional `archive (B*G, K, W+1, C+M, 10)`
     - `snap (B*G, C+M, 10)`, `spec (B*G, C+M, 6)`, `prior (B*G, C, M, 3)`, `dt (B*G,)`
     - `fork(G)` with bit-exact exogenous sharing across sibling forks (including stateless
@@ -10,11 +11,12 @@ public observation and RL rollout contract:
       `last_any_viol`, and `last_econ_cost` for the 8-metric contract.
 
 ZERO DATA LEAKAGE GUARANTEE:
-    `HflashPretrainArena` strictly draws ONLY from `hflash.plants.pretrain_suite`
-    (`suite == "pretrain_suite"`, `split == "train"`, `heldout == False`) and explicitly
-    asserts disjointness from all 20 frozen evaluation families (`mech-heldout` +
-    `mech-industrial`, i.e., `core_suite` heldout, `modern_suite` heldout, and
-    `contrib_suite`) both at import time and on every instantiation.
+    `HflashMechArena` (alias `HflashPretrainArena`) strictly draws ONLY from
+    `list_plants(split="train", heldout=False, include_contrib=False)` (all 34 training plants:
+    15 `core_suite` + 3 `modern_suite` + 16 `pretrain_suite`) and explicitly asserts strict
+    disjointness from all 20 frozen evaluation families (`mech-heldout` + `mech-industrial`,
+    i.e., `core_suite` heldout, `modern_suite` heldout, and `contrib_suite`) both at import
+    time and on every instantiation.
 """
 from __future__ import annotations
 
@@ -39,7 +41,7 @@ from hflash.plants.prior import build as build_linear
 from hflash.plants.registry import get_plant, list_plants
 
 # ---------------------------------------------------------------------------
-# Strict zero-leakage plant discovery (pretrain_suite ONLY)
+# Strict zero-leakage plant discovery (ALL 34 Hflash split="train" plants)
 # ---------------------------------------------------------------------------
 FROZEN_EVAL_PLANTS: frozenset[str] = frozenset(
     list(MECH_HELDOUT_FAMILIES)
@@ -48,32 +50,36 @@ FROZEN_EVAL_PLANTS: frozenset[str] = frozenset(
     + [info.name for info in list_plants(heldout=True, include_contrib=True)]
 )
 
-_PRETRAIN_INFOS = tuple(
-    info
-    for info in list_plants(suite="pretrain_suite", split="train", heldout=False, include_contrib=False)
-    if info.name in PRETRAIN_PLANTS
+_TRAIN_MECH_INFOS = tuple(
+    list_plants(split="train", heldout=False, include_contrib=False)
 )
 
-HFLASH_PRETRAIN_PLANTS: tuple[str, ...] = tuple(info.name for info in _PRETRAIN_INFOS)
-_HFLASH_PRETRAIN_SET: frozenset[str] = frozenset(HFLASH_PRETRAIN_PLANTS)
+HFLASH_TRAIN_MECH_PLANTS: tuple[str, ...] = tuple(info.name for info in _TRAIN_MECH_INFOS)
+HFLASH_PRETRAIN_PLANTS: tuple[str, ...] = HFLASH_TRAIN_MECH_PLANTS
+_HFLASH_PRETRAIN_SET: frozenset[str] = frozenset(HFLASH_TRAIN_MECH_PLANTS)
 
-# Static compact (C, M) dimension metadata (no symbolic compilation at import time).
-HFLASH_PRETRAIN_DIMS: dict[str, tuple[int, int]] = {
-    info.name: (max(int(info.ncv), int(info.ny)), int(info.nmv)) for info in _PRETRAIN_INFOS
+# Static compact (C, M), state dimension (nx), and DAE metadata (zero symbolic compile at import time).
+HFLASH_TRAIN_MECH_DIMS: dict[str, tuple[int, int]] = {
+    info.name: (max(int(info.ncv), int(info.ny)), int(info.nmv)) for info in _TRAIN_MECH_INFOS
 }
+HFLASH_PRETRAIN_DIMS: dict[str, tuple[int, int]] = HFLASH_TRAIN_MECH_DIMS
+HFLASH_TRAIN_MECH_NX: dict[str, int] = {info.name: int(info.nx) for info in _TRAIN_MECH_INFOS}
+HFLASH_TRAIN_MECH_DAE: frozenset[str] = frozenset(info.name for info in _TRAIN_MECH_INFOS if info.is_dae)
 
 # Hard import-time zero-leakage invariants.
-assert len(HFLASH_PRETRAIN_PLANTS) > 0, "No Hflash pretrain_suite plants discovered"
+assert len(HFLASH_TRAIN_MECH_PLANTS) >= 34, (
+    f"Expected >=34 Hflash split='train' mechanistic plants, got {len(HFLASH_TRAIN_MECH_PLANTS)}"
+)
 assert len(FROZEN_EVAL_PLANTS) >= 20, f"Expected >=20 frozen eval plants, got {len(FROZEN_EVAL_PLANTS)}"
 assert _HFLASH_PRETRAIN_SET.isdisjoint(FROZEN_EVAL_PLANTS), (
-    f"DATA LEAKAGE: HFLASH_PRETRAIN_PLANTS overlaps FROZEN_EVAL_PLANTS: "
+    f"DATA LEAKAGE: HFLASH_TRAIN_MECH_PLANTS overlaps FROZEN_EVAL_PLANTS: "
     f"{sorted(_HFLASH_PRETRAIN_SET & FROZEN_EVAL_PLANTS)}"
 )
-for _pname in HFLASH_PRETRAIN_PLANTS:
+for _pname in HFLASH_TRAIN_MECH_PLANTS:
     _pinfo = get_plant(_pname, include_contrib=False)
     assert (
-        _pinfo.suite == "pretrain_suite" and _pinfo.split == "train" and (not _pinfo.heldout)
-    ), f"Invalid pretrain plant metadata for {_pname!r}: {_pinfo}"
+        _pinfo.split == "train" and (not _pinfo.heldout) and _pinfo.suite != "contrib_suite"
+    ), f"Invalid training plant metadata for {_pname!r}: {_pinfo}"
 
 # Scale factor converting Hflash tracking/zone bands into Field-equivalent cost units
 # (1 Hflash band ~= 0.25 Field units so RLOO advantages match Field scale cleanly).
@@ -220,11 +226,11 @@ class HflashPretrainArena:
             )
         if plant_name not in _HFLASH_PRETRAIN_SET:
             raise ValueError(
-                f"Plant {plant_name!r} is not in Hflash pretrain_suite "
-                f"(allowed: {HFLASH_PRETRAIN_PLANTS})"
+                f"Plant {plant_name!r} is not in Hflash split='train' mechanistic pool "
+                f"(allowed {len(HFLASH_TRAIN_MECH_PLANTS)}: {HFLASH_TRAIN_MECH_PLANTS})"
             )
         pinfo = get_plant(plant_name, include_contrib=False)
-        if pinfo.suite != "pretrain_suite" or pinfo.split != "train" or pinfo.heldout:
+        if pinfo.split != "train" or pinfo.heldout or pinfo.suite == "contrib_suite":
             raise ValueError(
                 f"ZERO-LEAKAGE VIOLATION: plant {plant_name!r} has suite={pinfo.suite!r}, "
                 f"split={pinfo.split!r}, heldout={pinfo.heldout}"
@@ -1458,15 +1464,23 @@ class HflashLinearArena(HflashPretrainArena):
         self._init_from_batch()
 
 
+HflashMechArena = HflashPretrainArena
+
+
 __all__ = [
     "ABLATE_HOLDOUT_LINEAR_FAMILIES",
     "FROZEN_EVAL_PLANTS",
+    "HFLASH_TRAIN_MECH_PLANTS",
+    "HFLASH_TRAIN_MECH_DIMS",
+    "HFLASH_TRAIN_MECH_NX",
+    "HFLASH_TRAIN_MECH_DAE",
     "HFLASH_PRETRAIN_PLANTS",
     "HFLASH_PRETRAIN_DIMS",
     "HFLASH_LINEAR_FAMILIES",
     "HFLASH_LINEAR_MIXTURES",
     "HFLASH_LINEAR_TRAIN_SEED_MAX",
     "sample_random_linear_menu",
+    "HflashMechArena",
     "HflashPretrainArena",
     "HflashLinearArena",
 ]
