@@ -1591,4 +1591,57 @@ def test_issue_513_handoff_onesided_events_canonical_and_order_bounds() -> None:
         Channel("U", "pct", "direct", 0.0, 100.0, 15.0, step=5.0, order_lo=10.0)
 
 
+def test_bf16_autocast_archive_order_and_cross_loop_modes() -> None:
+    """Regression: all archive_order modes (none+valid, last, age_gate, age_scan) and
+    cross_loop modes (act_hop, ctx_hop) + dv_fast_path + F_SPEC_V3=9 run cleanly under BF16 autocast."""
+    torch.manual_seed(515)
+    b, c, m, w, k_arc = 2, 3, 2, 16, 2
+    hist = torch.randn(b, w + 1, c + m, 10)
+    hist[..., 1] = 1.0
+    hist[..., 2] = 0.0
+    arc = torch.randn(b, k_arc, w + 1, c + m, 10)
+    arc[..., 1] = 1.0
+    arc[..., 2] = 0.0
+    dt = torch.full((b,), 5.0)
+    prior = torch.zeros(b, c, m, 3)
+    prior[..., 0] = 1.0
+    prior[..., 1] = 1.0
+    prior[..., 2] = 1.0
+    spec = torch.zeros(b, c + m, 9)
+    spec[:, :c, 0] = -1.0
+    spec[:, :c, 1] = 1.0
+    spec[:, :c, 2] = 0.1
+    spec[:, :c, 3] = 1.0
+    spec[:, :c, 7] = 1.0
+    spec[:, :c, 8] = 1.0
+    spec[:, c:, 0] = -1.0
+    spec[:, c:, 1] = 1.0
+    spec[:, c:, 2] = 0.2
+    fast = fast_inputs(hist[:, -6:], spec, c, spec_dim=9)[:, None]
+    arc_valid = torch.tensor([[1.0, 1.0], [1.0, 0.0]])
+
+    for ao in ("none", "last", "age_gate", "age_scan"):
+        for cl in ("act_hop", "context_hop"):
+            cfg = M4Config(
+                size="tiny",
+                window=w,
+                patch=8,
+                refresh=8,
+                fast=5,
+                archive=k_arc,
+                archive_order=ao,
+                cross_loop=cl,
+                dv_fast_path=True,
+                work_order_input=True,
+                bound_active_input=True,
+            )
+            net = DirectPolicy(cfg)
+            with torch.autocast("cpu", dtype=torch.bfloat16):
+                out = net(hist, dt, prior, fast, arc, archive_valid=arc_valid)
+            assert out.shape == (b, 1, m) and torch.isfinite(out).all()
+            out.sum().backward()
+            assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in net.parameters() if p.requires_grad)
+
+
+
 

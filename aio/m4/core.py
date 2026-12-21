@@ -549,18 +549,19 @@ class DirectPolicy(nn.Module):
                     )
                     has_valid = (valid.sum(dim=1) > 0.5)[:, None, None, None]
                     v_mask = valid[:, :, None, None, None]
+                    w_dt = self.recall.weight.dtype
                     gate_f = gate.float()
                     arc_f = archive_edges.float()
-                    cur_logit = self.recall(gate).float()
+                    cur_logit = self.recall(gate_f.to(w_dt)).float()
                     rec_bias = self.recent.float()
 
                     if mode == "none":
-                        arc_logits = self.recall(archive_edges).float()
+                        arc_logits = self.recall(arc_f.to(w_dt)).float()
                         masked_logits = arc_logits.masked_fill(v_mask <= 0.5, -1e9)
                         opt = torch.softmax(masked_logits, dim=1) * v_mask
                         opt = opt / opt.sum(dim=1, keepdim=True).clamp_min(1e-12)
                         remote = (opt * arc_f).sum(dim=1)
-                        rem_logit = self.recall(remote.to(gate.dtype)).float()
+                        rem_logit = self.recall(remote.to(w_dt)).float()
                     elif mode == "last":
                         # Pick the newest valid chunk (smallest age_s; rightmost index breaks ties).
                         tie = torch.arange(k, device=gate.device, dtype=torch.float32)[None, :] * (1e-6 / max(1, k))
@@ -568,13 +569,13 @@ class DirectPolicy(nn.Module):
                         idx = pick_score.argmax(dim=1)
                         batch_ix = torch.arange(b, device=gate.device)
                         remote = arc_f[batch_ix, idx]
-                        rem_logit = self.recall(remote.to(gate.dtype)).float()
+                        rem_logit = self.recall(remote.to(w_dt)).float()
                     elif mode == "age_gate":
                         if self.archive_age_bias is None or self.archive_age_slope is None:
                             raise RuntimeError("archive_order='age_gate' requires model built with archive_order='age_gate'")
-                        q_logits = self.recall(archive_edges).float()
+                        q_logits = self.recall(arc_f.to(w_dt)).float()
                         a_raw = (
-                            self.archive_age_bias(age_feat).float()
+                            self.archive_age_bias(age_feat.to(w_dt)).float()
                             + self.archive_age_slope.float() * age_feat[..., 1:2]
                         )
                         a_bias = a_raw[:, :, None, None, :]
@@ -584,10 +585,10 @@ class DirectPolicy(nn.Module):
                         remote = (opt * arc_f).sum(dim=1)
                         eff_age = (opt * age_feat[:, :, None, None, :]).sum(dim=1)
                         rem_bias = (
-                            self.archive_age_bias(eff_age).float()
+                            self.archive_age_bias(eff_age.to(w_dt)).float()
                             + self.archive_age_slope.float() * eff_age[..., 1:2]
                         )
-                        rem_logit = self.recall(remote.to(gate.dtype)).float() + rem_bias
+                        rem_logit = self.recall(remote.to(w_dt)).float() + rem_bias
                     else:  # "age_scan"
                         if (
                             self.archive_age_bias is None
@@ -611,18 +612,18 @@ class DirectPolicy(nn.Module):
                             inp_j = torch.cat(
                                 (h_state, e_j, af_j[:, None, None, :].expand(-1, c, m, -1)),
                                 dim=-1,
-                            )
-                            z_g = torch.sigmoid(self.archive_scan_gate(inp_j))
-                            cand = torch.tanh(self.archive_scan_cand(inp_j))
+                            ).to(w_dt)
+                            z_g = torch.sigmoid(self.archive_scan_gate(inp_j).float())
+                            cand = torch.tanh(self.archive_scan_cand(inp_j).float())
                             h_next = (1.0 - z_g) * h_state + z_g * cand
                             h_state = torch.where(v_j[:, None, None, None] > 0.5, h_next, h_state)
                             last_af = torch.where(v_j[:, None] > 0.5, af_j, last_af)
                         remote = h_state
                         rem_bias = (
-                            self.archive_age_bias(last_af).float()
+                            self.archive_age_bias(last_af.to(w_dt)).float()
                             + self.archive_age_slope.float() * last_af[..., 1:2]
                         )[:, None, None, :]
-                        rem_logit = self.recall(remote.to(gate.dtype)).float() + rem_bias
+                        rem_logit = self.recall(remote.to(w_dt)).float() + rem_bias
 
                     w = torch.sigmoid(cur_logit + rec_bias - rem_logit)
                     w = torch.where(has_valid, w, torch.ones_like(w))
