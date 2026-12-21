@@ -16,6 +16,8 @@ import argparse, base64, json, math, os, re, shlex, subprocess, sys, time
 from datetime import datetime
 from pathlib import Path
 
+from aio.frozen_eval import verify_frozen_eval_manifest
+
 ROOT = Path(os.environ.get('AIO_COLAB_ROOT', Path.home()/'colab-runs'))
 DEST = '/home/ubuntu/decks/aio/train-status.json'
 # Match the default --hours of each trainer unless the launcher overrides it.
@@ -292,7 +294,12 @@ def _raw_track_metrics(tval):
 def summarize_tracks_eval(rec):
     """Parse the new `tracks + summary` 8-track eval JSON honestly (#554).
 
-    Distinguishes:
+    Always verifies the locked frozen-pack manifest via `aio.frozen_eval.verify_frozen_eval_manifest`
+    (never trusting `summary` or track names/numbers alone). Any unverified, ad-hoc `--with-anchors`,
+    or small-sample run returns `official_comparable=False, diagnostic_only=True, scope='diagnostic',
+    pts=None` with null official means so it can never fill official scores or compete for best.
+
+    For manifest-verified runs, distinguishes:
       - `tracks_completed` vs `tracks_total` (8 canonical tracks)
       - `normalizable_main_tracks` (out of 7 main tracks, excluding blind `unpaired-12x5`)
       - `partial_main_mean` + explicit `partial_main_denom` (e.g. `"6/7"`)
@@ -305,6 +312,9 @@ def summarize_tracks_eval(rec):
         return None
     tracks = rec['tracks']
     summary = rec.get('summary') if isinstance(rec.get('summary'), dict) else {}
+    mv = verify_frozen_eval_manifest(rec)
+    official_comparable = bool(mv['official_comparable'])
+    diagnostic_only = bool(mv['diagnostic_only'])
 
     scored_map = {}
     raw_only_map = {}
@@ -328,11 +338,47 @@ def summarize_tracks_eval(rec):
             if tname in FULL_SUITES:
                 completed_canonical.add(str(tname))
 
-    scored_main_names = [t for t in MAIN_7_SUITES if t in scored_map]
-    normalizable_main = len(scored_main_names)
     main_total = len(MAIN_7_SUITES)
     tracks_total = len(CANONICAL_8_SUITES)
     tracks_completed = len(completed_canonical)
+
+    if not official_comparable:
+        out = {
+            'schema': 'tracks_summary_v1',
+            'official_comparable': False,
+            'diagnostic_only': True,
+            'manifest_version': None,
+            'manifest_reasons': list(mv['reasons']),
+            'verified_tracks': list(mv['verified_tracks']),
+            'scope': 'diagnostic',
+            'pts': None,
+            'complete_8_tracks': False,
+            'tracks_completed': int(tracks_completed),
+            'tracks_total': int(tracks_total),
+            'normalizable_main_tracks': 0,
+            'main_tracks_total': int(main_total),
+            'main_7_mean': None,
+            'all_8_mean': None,
+            'partial_main_mean': None,
+            'partial_main_denom': None,
+            'unpaired_score': None,
+            'unpaired': None,
+            'scored_tracks': [],
+            'raw_only_tracks': raw_only_map,
+            'missing_tracks': [t for t in CANONICAL_8_SUITES if t not in completed_canonical],
+            'sizes': {},
+        }
+        if unreadable:
+            out['unreadable_tracks'] = unreadable
+        st_val = _record_step(rec)
+        if st_val is not None:
+            out['iter'] = st_val
+        if _finite(rec.get('evaluated_at')):
+            out['at'] = round(float(rec['evaluated_at']))
+        return out
+
+    scored_main_names = [t for t in MAIN_7_SUITES if t in scored_map]
+    normalizable_main = len(scored_main_names)
 
     has_unpaired_scored = BLIND_UNPAIRED_SUITE in scored_map
     unpaired_score = round(scored_map[BLIND_UNPAIRED_SUITE], 2) if has_unpaired_scored else None
@@ -350,7 +396,8 @@ def summarize_tracks_eval(rec):
     )
     has_raw_only_canonical = any(t in raw_only_map for t in CANONICAL_8_SUITES)
     complete_8 = (
-        normalizable_main == main_total
+        official_comparable
+        and normalizable_main == main_total
         and has_unpaired_scored
         and not has_raw_only_canonical
         and not unreadable
@@ -377,6 +424,10 @@ def summarize_tracks_eval(rec):
 
     out = {
         'schema': 'tracks_summary_v1',
+        'official_comparable': True,
+        'diagnostic_only': diagnostic_only,
+        'manifest_version': mv['manifest_version'],
+        'verified_tracks': list(mv['verified_tracks']),
         'complete_8_tracks': bool(complete_8),
         'tracks_completed': int(tracks_completed),
         'tracks_total': int(tracks_total),
@@ -405,12 +456,17 @@ def summarize_tracks_eval(rec):
 
 
 def _eval_result(rec):
-    """Return a comparable scope and score, or None for incomplete evaluations."""
+    """Return a comparable scope and score, or None for incomplete/diagnostic evaluations."""
     if not isinstance(rec, dict):
         return None
     if _is_tracks_eval_record(rec):
         parsed = summarize_tracks_eval(rec)
-        if parsed and parsed['complete_8_tracks'] and _finite(parsed.get('main_7_mean')):
+        if (
+            parsed
+            and parsed.get('official_comparable') is True
+            and parsed['complete_8_tracks']
+            and _finite(parsed.get('main_7_mean'))
+        ):
             return 'full_8', float(parsed['main_7_mean'])
         return None
     if rec.get('complete', True) is not True:
@@ -447,12 +503,16 @@ def summarize_eval_records(rows, best_doc=None):
     """Report the latest valid score and the best score from the same evaluation scope."""
     latest = None
     best = {}
-    latest_tracks_partial = None
+    latest_tracks_official_partial = None
+    latest_tracks_diagnostic = None
     for r in rows or ():
         if _is_tracks_eval_record(r):
             tp = summarize_tracks_eval(r)
             if tp is not None and not tp['complete_8_tracks']:
-                latest_tracks_partial = tp
+                if tp.get('official_comparable') is True:
+                    latest_tracks_official_partial = tp
+                else:
+                    latest_tracks_diagnostic = tp
         result = _eval_result(r)
         if result is None:
             continue
@@ -464,15 +524,23 @@ def summarize_eval_records(rows, best_doc=None):
             best[key] = pts, step_r
     if _is_tracks_eval_record(best_doc):
         tp_best = summarize_tracks_eval(best_doc)
-        if tp_best is not None and not tp_best['complete_8_tracks'] and latest_tracks_partial is None:
-            latest_tracks_partial = tp_best
+        if tp_best is not None and not tp_best['complete_8_tracks']:
+            if tp_best.get('official_comparable') is True and latest_tracks_official_partial is None:
+                latest_tracks_official_partial = tp_best
+            elif tp_best.get('official_comparable') is not True and latest_tracks_diagnostic is None:
+                latest_tracks_diagnostic = tp_best
     saved = _eval_result(best_doc)
     if latest is None:
         if saved is None:
-            if latest_tracks_partial is not None:
-                out_p = dict(latest_tracks_partial)
+            if latest_tracks_official_partial is not None:
+                out_p = dict(latest_tracks_official_partial)
                 out_p['scope'] = 'tracks_raw_only' if out_p['raw_only_tracks'] else 'tracks_partial'
                 return out_p
+            if latest_tracks_diagnostic is not None:
+                out_d = dict(latest_tracks_diagnostic)
+                out_d['scope'] = 'diagnostic'
+                out_d['pts'] = None
+                return out_d
             return None
         latest = best_doc
         scope, pts = saved

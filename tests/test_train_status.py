@@ -295,10 +295,32 @@ def test_issue_554_live_g4_discovery_progress_vs_sync_time_and_tracks_summary(tm
         encoding="utf-8",
     )
 
-    # Sidecar `hflash_eval.json` in new `tracks + summary` 8-track schema with `mech-heldout` RAW_ONLY
+    # Sidecar `hflash_eval.json` in new `tracks + summary` 8-track schema with locked manifest identity
+    # and `mech-heldout` RAW_ONLY
+    from aio.frozen_eval import OFFICIAL_FROZEN_EVAL_MANIFESTS, OFFICIAL_FROZEN_EVAL_MANIFEST_VERSION
+
+    manifest = OFFICIAL_FROZEN_EVAL_MANIFESTS[OFFICIAL_FROZEN_EVAL_MANIFEST_VERSION]
+
+    def _mfields(tname: str) -> dict:
+        m = manifest[tname]
+        return {
+            "pack_sha256": m["pack_sha256"],
+            "ref_sha256": m["ref_sha256"],
+            "batch_sha256": m["batch_sha256"],
+            "n_units": m["n_units"],
+            "n_windows": m["n_windows"],
+            "steps": m["steps"],
+            "unpaired": m["unpaired"],
+            "ref_source": "frozen_refs",
+            "ref_file": m["ref_file"],
+        }
+
     hflash_raw_only_doc = {
         "model_name": "AIO M.4.61M.DirectRL",
         "checkpoint_step": 800,
+        "ref_source": "frozen_refs",
+        "pack_sha256": {t: manifest[t]["pack_sha256"] for t in manifest},
+        "ref_sha256": {t: manifest[t]["ref_sha256"] for t in manifest},
         "summary": {
             "complete": False,
             "complete_8_tracks": False,
@@ -316,18 +338,19 @@ def test_issue_554_live_g4_discovery_progress_vs_sync_time_and_tracks_summary(tm
             "duplicate_tracks": [],
         },
         "tracks": {
-            "synth-12x5": {"status": "scored", "score": 83.46, "loss": 12.36, "safe": 100.0},
-            "synth-24x10": {"status": "scored", "score": 60.35, "loss": 8.92, "safe": 100.0},
-            "synth-48x20": {"status": "scored", "score": 44.19, "loss": 4.94, "safe": 100.0},
-            "shift-12x5": {"status": "scored", "score": 77.71, "loss": 14.31, "safe": 100.0},
-            "fault-12x5": {"status": "scored", "score": 59.55, "loss": 19.72, "safe": 100.0},
-            "mech-industrial": {"status": "scored", "score": 93.77, "loss": 2.11, "safe": 100.0},
+            "synth-12x5": {"status": "scored", "score": 83.46, "loss": 12.36, "safe": 100.0, **_mfields("synth-12x5")},
+            "synth-24x10": {"status": "scored", "score": 60.35, "loss": 8.92, "safe": 100.0, **_mfields("synth-24x10")},
+            "synth-48x20": {"status": "scored", "score": 44.19, "loss": 4.94, "safe": 100.0, **_mfields("synth-48x20")},
+            "shift-12x5": {"status": "scored", "score": 77.71, "loss": 14.31, "safe": 100.0, **_mfields("shift-12x5")},
+            "fault-12x5": {"status": "scored", "score": 59.55, "loss": 19.72, "safe": 100.0, **_mfields("fault-12x5")},
+            "mech-industrial": {"status": "scored", "score": 93.77, "loss": 2.11, "safe": 100.0, **_mfields("mech-industrial")},
             "mech-heldout": {
                 "status": "raw_only", "score": None, "loss": 15.0, "safe": 85.71,
-                "n_units": 14, "tripped_units": [0, 5], "failed_units": [],
+                "tripped_units": [0, 5], "failed_units": [],
                 "norm_reason": "invalid or unsafe Hold baseline (hold_tripped=[0, 5])",
+                **_mfields("mech-heldout"),
             },
-            "unpaired-12x5": {"status": "scored", "score": 50.12, "loss": 37.65, "safe": 100.0},
+            "unpaired-12x5": {"status": "scored", "score": 50.12, "loss": 37.65, "safe": 100.0, **_mfields("unpaired-12x5")},
         },
     }
     (rd / "hflash_eval.json").write_text(json.dumps(hflash_raw_only_doc), encoding="utf-8")
@@ -348,6 +371,9 @@ def test_issue_554_live_g4_discovery_progress_vs_sync_time_and_tracks_summary(tm
 
     # Verify RAW_ONLY 8-track eval readout on run & via direct helper
     ev = r["eval"]
+    assert ev["official_comparable"] is True
+    assert ev["diagnostic_only"] is False
+    assert ev["manifest_version"] == OFFICIAL_FROZEN_EVAL_MANIFEST_VERSION
     assert ev["scope"] == "tracks_raw_only"
     assert ev["complete_8_tracks"] is False
     assert ev["tracks_completed"] == 8 and ev["tracks_total"] == 8
@@ -368,9 +394,11 @@ def test_issue_554_live_g4_discovery_progress_vs_sync_time_and_tracks_summary(tm
 
     # 3. Complete 8/8 normalizable `tracks + summary` doc -> finite main_7_mean (excl unpaired) & all_8_mean
     full_doc = json.loads(json.dumps(hflash_raw_only_doc))
-    full_doc["tracks"]["mech-heldout"] = {"status": "scored", "score": 70.0, "loss": 8.0, "safe": 100.0}
+    full_doc["tracks"]["mech-heldout"] = {"status": "scored", "score": 70.0, "loss": 8.0, "safe": 100.0, **_mfields("mech-heldout")}
     full_doc["summary"].update(complete=True, complete_8_tracks=True, raw_only_tracks=[])
     p_full = ts.summarize_tracks_eval(full_doc)
+    assert p_full["official_comparable"] is True
+    assert p_full["diagnostic_only"] is False
     assert p_full["complete_8_tracks"] is True
     assert p_full["tracks_completed"] == 8 and p_full["normalizable_main_tracks"] == 7
     exp_m7 = round((83.46 + 60.35 + 44.19 + 77.71 + 59.55 + 93.77 + 70.0) / 7.0, 2)
@@ -383,18 +411,20 @@ def test_issue_554_live_g4_discovery_progress_vs_sync_time_and_tracks_summary(tm
     s_rec = ts.summarize_eval_records([full_doc])
     assert s_rec["scope"] == "full_8" and s_rec["pts"] == exp_m7 and s_rec["all_8_mean"] == exp_a8
 
-    # 4. Partial 5/8 subset -> explicit 4/7 denominator, null full means, 3 missing tracks
+    # 4. Partial 5/8 subset (locked manifest) -> explicit 4/7 denominator, null full means, 3 missing tracks
     part_doc = {
+        "ref_source": "frozen_refs",
         "summary": {"complete": False, "complete_8_tracks": False, "is_partial_suite_subset": True},
         "tracks": {
-            "synth-12x5": {"status": "scored", "score": 80.0, "loss": 10.0, "safe": 100.0},
-            "shift-12x5": {"status": "scored", "score": 70.0, "loss": 12.0, "safe": 100.0},
-            "fault-12x5": {"status": "scored", "score": 60.0, "loss": 14.0, "safe": 100.0},
-            "mech-industrial": {"status": "scored", "score": 90.0, "loss": 4.0, "safe": 100.0},
-            "unpaired-12x5": {"status": "scored", "score": 40.0, "loss": 20.0, "safe": 100.0},
+            "synth-12x5": {"status": "scored", "score": 80.0, "loss": 10.0, "safe": 100.0, **_mfields("synth-12x5")},
+            "shift-12x5": {"status": "scored", "score": 70.0, "loss": 12.0, "safe": 100.0, **_mfields("shift-12x5")},
+            "fault-12x5": {"status": "scored", "score": 60.0, "loss": 14.0, "safe": 100.0, **_mfields("fault-12x5")},
+            "mech-industrial": {"status": "scored", "score": 90.0, "loss": 4.0, "safe": 100.0, **_mfields("mech-industrial")},
+            "unpaired-12x5": {"status": "scored", "score": 40.0, "loss": 20.0, "safe": 100.0, **_mfields("unpaired-12x5")},
         },
     }
     p_part = ts.summarize_tracks_eval(part_doc)
+    assert p_part["official_comparable"] is True
     assert p_part["complete_8_tracks"] is False
     assert p_part["tracks_completed"] == 5 and p_part["tracks_total"] == 8
     assert p_part["normalizable_main_tracks"] == 4 and p_part["partial_main_denom"] == "4/7"
@@ -402,5 +432,220 @@ def test_issue_554_live_g4_discovery_progress_vs_sync_time_and_tracks_summary(tm
     assert p_part["main_7_mean"] is None and p_part["all_8_mean"] is None
     assert p_part["unpaired_score"] == 40.0
     assert set(p_part["missing_tracks"]) == {"synth-24x10", "synth-48x20", "mech-heldout"}
+
+
+def test_issue_554_manifest_identity_gate_positive_locked_and_negative_rejections(tmp_path):
+    """#554 (18:16:07Z): Single-source versioned frozen-pack manifest gate accepts locked 720-step 8-track
+    reports (6/7 normalizable + mech-heldout raw_only) and rejects every unverified/tampered variant."""
+    from pathlib import Path
+    from aio.frozen_eval import (
+        OFFICIAL_FROZEN_EVAL_MANIFESTS,
+        OFFICIAL_FROZEN_EVAL_MANIFEST_VERSION,
+        verify_frozen_eval_manifest,
+    )
+
+    manifest = OFFICIAL_FROZEN_EVAL_MANIFESTS[OFFICIAL_FROZEN_EVAL_MANIFEST_VERSION]
+
+    def _build_locked_doc():
+        scores = {
+            "synth-12x5": 83.458,
+            "synth-24x10": 60.353,
+            "synth-48x20": 44.191,
+            "shift-12x5": 77.707,
+            "fault-12x5": 59.552,
+            "mech-industrial": 93.768,
+            "unpaired-12x5": 50.115,
+        }
+        tracks = {}
+        for tname, m in manifest.items():
+            base = {
+                "pack_sha256": m["pack_sha256"],
+                "ref_sha256": m["ref_sha256"],
+                "batch_sha256": m["batch_sha256"],
+                "n_units": m["n_units"],
+                "n_windows": m["n_windows"],
+                "steps": m["steps"],
+                "unpaired": m["unpaired"],
+                "ref_source": "frozen_refs",
+                "ref_file": m["ref_file"],
+            }
+            if tname == "mech-heldout":
+                tracks[tname] = {
+                    "status": "raw_only",
+                    "score": None,
+                    "loss": 15.0,
+                    "safe": 100.0,
+                    "tripped_units": [],
+                    "failed_units": [],
+                    "norm_reason": "invalid or unsafe Hold baseline (hold_tripped=[0, 5])",
+                    **base,
+                }
+            else:
+                tracks[tname] = {"status": "scored", "score": scores[tname], "loss": 10.0, "safe": 100.0, **base}
+        return {
+            "model_name": "AIO M.2.30M.OmniPlan",
+            "ref_source": "frozen_refs",
+            "pack_sha256": {t: m["pack_sha256"] for t, m in manifest.items()},
+            "ref_sha256": {t: m["ref_sha256"] for t, m in manifest.items()},
+            "summary": {"complete": False, "complete_8_tracks": False},
+            "tracks": tracks,
+        }
+
+    locked_doc = _build_locked_doc()
+    ver = verify_frozen_eval_manifest(locked_doc)
+    assert ver["official_comparable"] is True
+    assert ver["diagnostic_only"] is False
+    assert ver["manifest_version"] == OFFICIAL_FROZEN_EVAL_MANIFEST_VERSION
+    assert ver["reasons"] == []
+    assert set(ver["verified_tracks"]) == set(manifest.keys())
+
+    # Positive check via both summarize_tracks_eval and eval_summary(run_dir)
+    run_ok = tmp_path / "locked_run"
+    run_ok.mkdir()
+    (run_ok / "hflash_eval.json").write_text(json.dumps(locked_doc), encoding="utf-8")
+    for parsed in (ts.summarize_tracks_eval(locked_doc), ts.eval_summary(run_ok)):
+        assert parsed is not None
+        assert parsed["official_comparable"] is True
+        assert parsed["diagnostic_only"] is False
+        assert parsed["tracks_completed"] == 8
+        assert parsed["normalizable_main_tracks"] == 6
+        assert parsed["partial_main_denom"] == "6/7"
+        assert parsed["partial_main_mean"] == 69.84
+        assert parsed["unpaired_score"] == 50.12
+        assert parsed["main_7_mean"] is None
+        assert parsed["all_8_mean"] is None
+        assert parsed["complete_8_tracks"] is False
+        mh = parsed["raw_only_tracks"]["mech-heldout"]
+        assert mh["raw_loss"] == 15.0
+        assert mh["safe_rate"] == 1.0
+        assert mh["trip_rate"] == 0.0
+
+    # Negative mutations: EVERY ONE must be rejected as diagnostic_only (official_comparable=False, scope="diagnostic", pts=None)
+    def _assert_rejected(mut_doc, expected_reason_substr: str):
+        mv_bad = verify_frozen_eval_manifest(mut_doc)
+        assert mv_bad["official_comparable"] is False
+        assert mv_bad["diagnostic_only"] is True
+        assert mv_bad["manifest_version"] is None
+        assert any(expected_reason_substr in r for r in mv_bad["reasons"]), f"Expected {expected_reason_substr!r} in {mv_bad['reasons']}"
+        d_bad = tmp_path / f"bad_{expected_reason_substr.replace(':', '_').replace('(', '_').replace(')', '_')}"
+        d_bad.mkdir(exist_ok=True)
+        (d_bad / "hflash_eval.json").write_text(json.dumps(mut_doc), encoding="utf-8")
+        for s_bad in (ts.summarize_tracks_eval(mut_doc), ts.eval_summary(d_bad)):
+            assert s_bad is not None
+            assert s_bad["official_comparable"] is False
+            assert s_bad["diagnostic_only"] is True
+            assert s_bad["complete_8_tracks"] is False
+            assert s_bad["main_7_mean"] is None
+            assert s_bad["all_8_mean"] is None
+            assert s_bad["partial_main_mean"] is None
+            assert s_bad["scope"] == "diagnostic"
+            assert s_bad["pts"] is None
+        assert ts._eval_result(mut_doc) is None
+
+    # 1) Missing pack_sha256
+    d1 = _build_locked_doc()
+    d1["tracks"]["synth-12x5"]["pack_sha256"] = None
+    d1["pack_sha256"]["synth-12x5"] = None
+    _assert_rejected(d1, "missing_pack_sha256:synth-12x5")
+
+    # 2) Missing ref_sha256
+    d2 = _build_locked_doc()
+    d2["tracks"]["synth-12x5"]["ref_sha256"] = None
+    d2["ref_sha256"]["synth-12x5"] = None
+    _assert_rejected(d2, "missing_ref_sha256:synth-12x5")
+
+    # 3) n_units mismatch (1 != 64)
+    d3 = _build_locked_doc()
+    d3["tracks"]["synth-12x5"]["n_units"] = 1
+    _assert_rejected(d3, "n_units_mismatch:synth-12x5(1!=64)")
+
+    # 4) steps mismatch (2 != 720)
+    d4 = _build_locked_doc()
+    d4["tracks"]["synth-12x5"]["steps"] = 2
+    _assert_rejected(d4, "steps_mismatch:synth-12x5(2!=720)")
+
+    # 5) unpaired flag mismatch on unpaired-12x5 (False != True)
+    d5 = _build_locked_doc()
+    d5["tracks"]["unpaired-12x5"]["unpaired"] = False
+    _assert_rejected(d5, "unpaired_mismatch:unpaired-12x5(False!=True)")
+
+    # 6) ad_hoc_anchors ref_source even if hashes were fabricated/copied
+    d6 = _build_locked_doc()
+    d6["tracks"]["synth-12x5"]["ref_source"] = "ad_hoc_anchors"
+    _assert_rejected(d6, "ad_hoc_anchors_not_official:synth-12x5")
+
+    # 7) Forged complete summary with stripped manifest metadata (trusting summary alone must fail!)
+    d7 = {
+        "summary": {"complete": True, "complete_8_tracks": True, "main_7_mean": 99.0, "all_8_mean": 99.0},
+        "tracks": {t: {"status": "scored", "score": 99.0, "loss": 1.0, "safe": 100.0} for t in manifest},
+    }
+    _assert_rejected(d7, "missing_pack_sha256:synth-12x5")
+
+    # 8) If local audited public_m2_30m_omniplan_eval.json is present, verify real legacy back-verification too
+    real_pub = Path("/Users/mercy/colab-runs/_h5_bench_v2_audited/public_m2_30m_omniplan_eval.json")
+    if real_pub.is_file():
+        pub_doc = json.loads(real_pub.read_text(encoding="utf-8"))
+        pub_mv = verify_frozen_eval_manifest(pub_doc)
+        assert pub_mv["official_comparable"] is True
+        assert pub_mv["back_verified_from_refs_dir"] is True
+        pub_sum = ts.summarize_tracks_eval(pub_doc)
+        assert pub_sum["official_comparable"] is True
+        assert pub_sum["tracks_completed"] == 8
+        assert pub_sum["normalizable_main_tracks"] == 6
+        assert pub_sum["partial_main_denom"] == "6/7"
+        assert pub_sum["partial_main_mean"] == 69.84
+        assert pub_sum["unpaired_score"] == 50.12
+        assert pub_sum["main_7_mean"] is None and pub_sum["all_8_mean"] is None
+        assert pub_sum["complete_8_tracks"] is False
+        assert pub_sum["raw_only_tracks"]["mech-heldout"]["raw_loss"] == 15.0
+        assert pub_sum["raw_only_tracks"]["mech-heldout"]["safe_rate"] == 1.0
+        assert pub_sum["raw_only_tracks"]["mech-heldout"]["trip_rate"] == 0.0
+        # Moving the legacy report away from readable refs_dir fails closed!
+        pub_unreadable = dict(pub_doc, refs_dir=str(tmp_path / "missing_refs"))
+        _assert_rejected(pub_unreadable, "missing_pack_sha256:synth-12x5")
+
+
+def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
+    """#554: site_progress_notes.json train_labels matches active flagship `aio-m461m-hflash100-g4-main`
+    using TrainBars.tsx's exact longest-prefix selection logic, with bilingual ZH/EN completeness."""
+    import re
+    from pathlib import Path
+    from experiments.shared_rl_view import site_i18n
+
+    repo_root = Path(__file__).resolve().parents[1]
+    notes_path = repo_root / "experiments" / "shared_rl_view" / "site_progress_notes.json"
+    tsx_path = repo_root / "monitoring" / "research-site" / "src" / "sections" / "TrainBars.tsx"
+    notes = json.loads(notes_path.read_text(encoding="utf-8"))
+    tsx_src = tsx_path.read_text(encoding="utf-8")
+
+    # Ensure TrainBars.tsx still uses longest-prefix `base.startsWith(l.prefix...)` + `?.show`
+    assert "base.startsWith(l.prefix.replace(/^scr-/, \"\"))" in tsx_src
+    assert "!labelHit(r.name, labels)?.show" in tsx_src
+
+    def label_hit(name: str, labels: list[dict]):
+        base = re.sub(r"^scr-", "", re.sub(r"-s\d+$", "", name))
+        hits = [l for l in labels if base.startswith(re.sub(r"^scr-", "", l["prefix"]))]
+        hits.sort(key=lambda l: len(l["prefix"]), reverse=True)
+        return hits[0] if hits else None
+
+    labels = notes["train_labels"]
+    for active_name in ("aio-m461m-hflash100-g4-main", "aio-m461m-hflash100-g4-main-s871"):
+        hit_main = label_hit(active_name, labels)
+        assert hit_main is not None
+        assert hit_main.get("show") is True
+        assert "AIO M.4.61M.DirectRL" in hit_main["en"]
+        assert "v46_hflash100" in hit_main["en"]
+        assert "AIO M.4.61M.DirectRL" in hit_main["zh"]
+        assert "v46_hflash100" in hit_main["zh"]
+
+    # Superseded prior G4 run must match its prefix (after -s<seed> strip) and stay hidden (show=False)
+    hit_old = label_hit("aio-m45-60m-g4-s871", labels)
+    assert hit_old is not None and hit_old.get("show") is False
+
+    # Current public baseline remains AIO M.2.30M.OmniPlan and bilingual checks pass cleanly
+    assert "AIO M.2.30M.OmniPlan" in notes["status"]["pill"]
+    assert "AIO M.2.30M.OmniPlan" in notes["sim_rl"]["title"]
+    assert site_i18n.missing_zh(notes, "site_progress_notes.json") == []
+
 
 
