@@ -104,11 +104,23 @@ def test_hflash_pretrain_arena_cstr_window128_live_and_prior_modes() -> None:
         assert _gather_2d(e_p._batch.c["link"], e_p._batch.row_perm, e_p._batch.mv_perm).shape == e_p.prior.shape[:3]
 
 
-def test_hflash_pretrain_arena_all_16_plants_registered_and_live() -> None:
-    """All 16 pretrain plants instantiate cleanly with 100% live takeover."""
-    assert len(HFLASH_PRETRAIN_PLANTS) == 16
+def test_hflash_pretrain_arena_all_34_plants_registered_and_live() -> None:
+    """All 34 Hflash split='train' mechanistic plants (15 core + 3 modern + 16 pretrain)
+    instantiate cleanly with 100% live takeover and zero overlap with the 20 frozen eval plants."""
+    from aio.m4.hflash_arena import FROZEN_EVAL_PLANTS, HFLASH_TRAIN_MECH_PLANTS
+
+    assert len(HFLASH_TRAIN_MECH_PLANTS) == 34
+    assert len(HFLASH_PRETRAIN_PLANTS) == 34
+    assert set(HFLASH_TRAIN_MECH_PLANTS).isdisjoint(FROZEN_EVAL_PLANTS)
+    # Explicitly confirm all 18 restored classic core_suite + modern_suite training plants are present
+    for restored in (
+        "qtank", "ph", "vdv", "excstr", "bio", "evap", "furnace", "gasnet", "hex",
+        "column", "bldg", "comp", "rsr", "amm", "heater",
+        "multidelay_col", "heat_rxn", "interacting_tanks",
+    ):
+        assert restored in HFLASH_TRAIN_MECH_PLANTS, f"Missing restored classic train plant {restored!r}"
     cfg = M4Config(size="tiny", window=16, patch=8, refresh=8, fast=5, deadband=0.10, archive=0)
-    for pname in HFLASH_PRETRAIN_PLANTS:
+    for pname in HFLASH_TRAIN_MECH_PLANTS:
         env = HflashPretrainArena(
             cfg,
             b=2,

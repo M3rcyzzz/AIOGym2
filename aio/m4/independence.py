@@ -25,6 +25,7 @@ from aio.m4.hflash_arena import (
     ABLATE_HOLDOUT_LINEAR_FAMILIES,
     HFLASH_LINEAR_FAMILIES,
     HFLASH_PRETRAIN_DIMS,
+    HFLASH_PRETRAIN_ONLY_PLANTS,
     HFLASH_PRETRAIN_PLANTS,
 )
 
@@ -297,8 +298,13 @@ def training_coverage_for_profile(
         if sm == "micro"
         else frozenset({(1, 1), (2, 1), (1, 2), (2, 2), (4, 3), (8, 5), (12, 5), (24, 10), (48, 20)})
     )
-    mech_fams = frozenset(f"mech:{p}" for p in HFLASH_PRETRAIN_PLANTS)
-    mech_shapes = frozenset(HFLASH_PRETRAIN_DIMS[p] for p in HFLASH_PRETRAIN_PLANTS)
+    mech_pool = (
+        HFLASH_PRETRAIN_ONLY_PLANTS
+        if prof in ("v45_control_base16", "v45_control_high16")
+        else HFLASH_PRETRAIN_PLANTS
+    )
+    mech_fams = frozenset(f"mech:{p}" for p in mech_pool)
+    mech_shapes = frozenset(HFLASH_PRETRAIN_DIMS[p] for p in mech_pool)
 
     sims = {"m4_physical_field", "m4_compositional", "hflash"}
     hflash_fams: set[str] = set(mech_fams)
@@ -309,7 +315,31 @@ def training_coverage_for_profile(
         "hflash:linear": frozenset(),
     }
 
-    if prof in ("v45_universal", "v45_control"):
+    if prof in ("v45_control", "v45_control_high16"):
+        hflash_fams.update(f"linear:{f}" for f in HFLASH_LINEAR_FAMILIES)
+        shapes_by_key["hflash:linear"] = (
+            frozenset({(1, 1), (2, 1), (2, 2), (4, 2), (6, 3), (8, 4)})
+            if sm == "micro"
+            else frozenset(
+                {
+                    (1, 1),
+                    (2, 1),
+                    (2, 2),
+                    (4, 2),
+                    (6, 3),
+                    (8, 4),
+                    (9, 4),
+                    (12, 5),
+                    (12, 6),
+                    (16, 7),
+                    (20, 8),
+                    (24, 10),
+                    (32, 14),
+                    (48, 20),
+                }
+            )
+        )
+    elif prof in ("v45_universal", "v45_control_34only", "v45_control_base16"):
         hflash_fams.update(f"linear:{f}" for f in HFLASH_LINEAR_FAMILIES)
         shapes_by_key["hflash:linear"] = (
             frozenset({(4, 2), (6, 3), (8, 4)})

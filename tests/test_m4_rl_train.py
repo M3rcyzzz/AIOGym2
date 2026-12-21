@@ -1696,20 +1696,49 @@ def test_547_pairrig_parent_origins_permissions_row_permute_and_v2_remap() -> No
 
 
 def test_v45_control_pure_profile_and_env_prefetcher(tmp_path: Path) -> None:
-    """Pure control optimizer profile `v45_control` must exclude econ_dispatch / econ_pricing and
-    commercial strict_delivery work_order modes while retaining full Hflash linear + mech arenas,
-    and `--env-workers 2` CPU prefetch must train end-to-end cleanly with zero leakage/OOM."""
+    """Pure control optimizer profile `v45_control` must make Hflash native (14-family linear MIMO +
+    ALL 34 split='train' mechanistic ODE/DAE plants) the primary backbone (>=65%), exclude
+    econ_dispatch / econ_pricing and commercial strict_delivery work_order modes, cap large-state
+    ODE/DAE plants cleanly in `effective_batch_micro`, and train cleanly with `--env-workers 2`."""
     from aio.m4.arena import sample_ticket
+    from aio.m4.hflash_arena import HFLASH_TRAIN_MECH_PLANTS
+    from aio.m4.train import effective_batch_micro
 
-    fams: set[str] = set()
-    for step in range(1, 250):
+    fam_counts: dict[str, int] = {}
+    mech_seen: set[str] = set()
+    lin_shapes_seen: set[tuple[int, int]] = set()
+    n_sample = 1200
+    for step in range(1, n_sample + 1):
         desc, _ = sample_ticket(871, step, 12000, shapes_mode="mixed", mix_profile="v45_control", fixed=False)
-        fams.add(str(desc.get("family")))
+        fam = str(desc.get("family"))
+        fam_counts[fam] = fam_counts.get(fam, 0) + 1
+        if fam == "hflash_mech":
+            mech_seen.add(str(desc["plant_name"]))
+        elif fam == "hflash_linear":
+            lin_shapes_seen.add((int(desc["c"]), int(desc["m"])))
         assert desc.get("regime") != "econ_dispatch"
         assert not bool(desc.get("econ_pricing", False))
         assert desc.get("work_order") != "strict_delivery"
         assert desc.get("work_order") != "mixed"
-    assert "hflash_linear" in fams and "hflash_mech" in fams
+
+    hflash_share = (fam_counts.get("hflash_linear", 0) + fam_counts.get("hflash_mech", 0)) / float(n_sample)
+    assert hflash_share >= 0.68, f"Expected Hflash native >=68% in v45_control, got {hflash_share:.3f}: {fam_counts}"
+    assert mech_seen == set(HFLASH_TRAIN_MECH_PLANTS), f"Missing train mech plants: {set(HFLASH_TRAIN_MECH_PLANTS) - mech_seen}"
+    assert (1, 1) in lin_shapes_seen and (48, 20) in lin_shapes_seen
+
+    # Large-state ODE (`nx>=40`) and DAE (`ph`) mechanistic plants cap cleanly to `max_batch_24`
+    a_g4 = parse_args(["--batch", "128", "--micro", "512", "--max-batch-16", "96", "--max-micro-16", "256", "--max-batch-24", "64", "--max-micro-24", "128"])
+    for heavy_p in ("column", "heater", "multidelay_col", "amm", "rsr", "ph"):
+        b_h, m_h = effective_batch_micro(a_g4, {"family": "hflash_mech", "plant_name": heavy_p, "c": 4, "m": 3})
+        assert b_h == 64 and m_h == 128, f"Expected (64, 128) for heavy {heavy_p}, got ({b_h}, {m_h})"
+    b_light, _ = effective_batch_micro(a_g4, {"family": "hflash_mech", "plant_name": "qtank", "c": 4, "m": 2})
+    assert b_light == 128
+
+    # Clean layered benchmark facade sanity
+    import aio.m4.issue_probes as ip
+    import aio.m4.release_bench as rb
+
+    assert len(rb.CORE_RELEASE_GATES) >= 7 and len(ip.ISSUE_PROBE_REGISTRY) >= 9
 
     out_dir = tmp_path / "prefetch_v45_control"
     res = train(

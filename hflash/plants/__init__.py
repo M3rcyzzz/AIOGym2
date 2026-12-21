@@ -1,9 +1,19 @@
-"""Mechanistic scenes (26 training + 20 evaluation), generated training scenes (13 families), registry, and builders."""
+"""Mechanistic scenes (34 training + 20 evaluation = 54 total), generated linear scenes (14 families),
+auxiliary multi-unit compositional & physical-time arenas, registry, and builders."""
 
+from hflash.plants.compositional import (
+    ALL_NET_TOPOLOGIES,
+    COMPOSITIONAL_CLASSES,
+    COMPOSITIONAL_FAMILIES,
+    OOD_NET_TOPOLOGIES,
+    TRAIN_NET_TOPOLOGIES,
+    TRAIN_NET_Z,
+)
 from hflash.plants.contrib_suite import CONTRIB_META, CONTRIB_PLANTS, LICENSE_NOTICE
 from hflash.plants.core_suite import CORE_META, CORE_PLANTS, HELDOUT_CORE, LARGE_CORE, POOL_CORE
 from hflash.plants.mech_builder import build_mech, freeze_mech, next_mech_window, plant_fingerprint, thaw_mech
 from hflash.plants.modern_suite import MODERN_META, MODERN_PLANTS
+from hflash.plants.physical_field import PHYSICAL_REGIMES, PhysicalField
 from hflash.plants.pretrain_suite import MECH_PRETRAIN_FAMILIES, PRETRAIN_META, PRETRAIN_PLANTS
 from hflash.plants.prior import (
     DMAX,
@@ -36,9 +46,14 @@ from hflash.plants.prior import (
 from hflash.plants.registry import REGISTRY, SCENE_KINDS, SPLITS, SUITES, PlantInfo, get_plant, list_plants, pool, resolve_plants
 
 ALL_PLANTS = {**CORE_PLANTS, **MODERN_PLANTS, **PRETRAIN_PLANTS, **CONTRIB_PLANTS}
+AUXILIARY_ARENA_FAMILIES: tuple[str, ...] = ("physical_field",) + COMPOSITIONAL_FAMILIES
 
 __all__ = [
+    "ALL_NET_TOPOLOGIES",
     "ALL_PLANTS",
+    "AUXILIARY_ARENA_FAMILIES",
+    "COMPOSITIONAL_CLASSES",
+    "COMPOSITIONAL_FAMILIES",
     "CONTRIB_META",
     "CONTRIB_PLANTS",
     "CORE_META",
@@ -59,15 +74,20 @@ __all__ = [
     "MODERN_META",
     "MODERN_PLANTS",
     "NSEG",
+    "OOD_NET_TOPOLOGIES",
+    "PHYSICAL_REGIMES",
     "POOL_CORE",
     "PRETRAIN_META",
     "PRETRAIN_PLANTS",
+    "PhysicalField",
     "PlantInfo",
     "REGISTRY",
     "SCENE_KINDS",
     "SIZES",
     "SPLITS",
     "SUITES",
+    "TRAIN_NET_TOPOLOGIES",
+    "TRAIN_NET_Z",
     "VAL_SLICES_V2",
     "Menu",
     "build",

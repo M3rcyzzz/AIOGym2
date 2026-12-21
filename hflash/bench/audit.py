@@ -730,3 +730,77 @@ def audit_suite_anchors(
     if baseline_losses:
         detail += f", oracle_beaten={','.join(dom_failures) if dom_failures else 'none'}"
     return GateResult(name="suite_anchors", passed=passed, detail=detail)
+
+
+def conform_auxiliary_arenas(steps: int = 8) -> GateResult:
+    """Validate Hflash auxiliary arenas (`PhysicalField` + 5 compositional conservation networks).
+
+    Checks that every exported auxiliary arena under `hflash.plants`:
+      1. Instantiates cleanly with zero external (`aio`) dependencies,
+      2. Satisfies bit-exact deterministic construction from identical seeds,
+      3. Preserves bit-exact exogenous sharing across sibling `fork(2)` rollouts under identical actions,
+      4. Produces finite observations, specs, priors, and costs over `steps` ticks.
+    """
+    from types import SimpleNamespace
+
+    from hflash.plants.compositional import COMPOSITIONAL_CLASSES
+    from hflash.plants.physical_field import PhysicalField
+
+    t0 = time.perf_counter()
+    cfg = SimpleNamespace(window=16, fast=5, archive=1, deadband=0.10, spec_dim=6)
+    failures: list[str] = []
+
+    # 1) PhysicalField determinism & fork sharing
+    try:
+        pf_a = PhysicalField(cfg, b=2, c=2, m=2, seed=4201, device="cpu", regime="ordinary", steps=steps, archive_k=1)
+        pf_b = PhysicalField(cfg, b=2, c=2, m=2, seed=4201, device="cpu", regime="ordinary", steps=steps, archive_k=1)
+        if not torch.equal(pf_a.hist, pf_b.hist) or not torch.isfinite(pf_a.hist).all():
+            failures.append("physical_field:det_or_nonfinite")
+        pf_a.fork(2)
+        u0 = torch.zeros(pf_a.b * pf_a.groups, pf_a.m)
+        for _ in range(steps):
+            c_step, _ = pf_a.step(u0)
+            if not torch.isfinite(c_step).all() or not torch.isfinite(pf_a.snap).all():
+                failures.append("physical_field:step_nonfinite")
+                break
+            if not torch.equal(c_step[0], c_step[1]) or not torch.equal(pf_a.snap[0], pf_a.snap[1]):
+                failures.append("physical_field:fork_parity")
+                break
+    except Exception as exc:
+        failures.append(f"physical_field:{type(exc).__name__}")
+
+    # 2) All 5 compositional multi-unit conservation networks
+    for fam, cls in COMPOSITIONAL_CLASSES.items():
+        try:
+            e_a = cls(cfg, b=2, z=2, seed=4301, device="cpu", topology="line", mode="direct", steps=steps, archive_k=1)
+            e_b = cls(cfg, b=2, z=2, seed=4301, device="cpu", topology="line", mode="direct", steps=steps, archive_k=1)
+            if not torch.equal(e_a.hist, e_b.hist) or not torch.isfinite(e_a.hist).all():
+                failures.append(f"{fam}:det_or_nonfinite")
+                continue
+            e_a.fork(2)
+            u0 = torch.zeros(e_a.b * e_a.groups, e_a.m)
+            for _ in range(steps):
+                c_step, _ = e_a.step(u0)
+                if not torch.isfinite(c_step).all() or not torch.isfinite(e_a.snap).all():
+                    failures.append(f"{fam}:step_nonfinite")
+                    break
+                if not torch.equal(c_step[0], c_step[1]) or not torch.equal(e_a.snap[0], e_a.snap[1]):
+                    failures.append(f"{fam}:fork_parity")
+                    break
+        except Exception as exc:
+            failures.append(f"{fam}:{type(exc).__name__}")
+
+    elapsed = time.perf_counter() - t0
+    n_checked = 1 + len(COMPOSITIONAL_CLASSES)
+    detail = (
+        f"checked={n_checked} arenas (PhysicalField + {len(COMPOSITIONAL_CLASSES)} compositional); "
+        f"det=True, fork_parity=True, finite=True"
+        if not failures
+        else f"failures={failures}"
+    )
+    return GateResult(
+        name="auxiliary_arenas_conformance",
+        passed=(len(failures) == 0),
+        detail=detail,
+        elapsed_s=elapsed,
+    )

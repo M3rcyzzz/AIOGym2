@@ -780,3 +780,17 @@ def test_physical_field_delayed_lab_physical_clock_dt_override_invariance() -> N
     mask3 = u1.lab_mask[:, None, :].expand_as(yu2)
     assert torch.allclose(yu1[:, 1::2][mask3], yu2[mask3], atol=1e-5)
     assert torch.allclose(au1[:, 1::2][mask3], au2[mask3], atol=1e-4)
+
+
+def test_hflash_plants_exports_and_auxiliary_conformance_gate() -> None:
+    """PhysicalField and all 5 compositional conservation networks are exported from `hflash.plants`
+    and pass `hflash.bench.conform_auxiliary_arenas()` with zero external dependencies."""
+    import hflash.plants as hp
+    from hflash.bench import conform_auxiliary_arenas
+
+    assert hp.PhysicalField is PhysicalField
+    assert len(hp.COMPOSITIONAL_CLASSES) == 5
+    assert "physical_field" in hp.AUXILIARY_ARENA_FAMILIES
+    gate = conform_auxiliary_arenas(steps=6)
+    assert gate.passed, f"Auxiliary arena conformance failed: {gate.detail}"
+

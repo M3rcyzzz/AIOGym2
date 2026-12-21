@@ -1,7 +1,8 @@
-"""GPU-batched Hflash `pretrain_suite` mechanistic ODE bridge for AIO M.4 direct RL.
+"""GPU-batched Hflash mechanistic ODE/DAE & 14-family linear MIMO bridge for AIO M.4 direct RL.
 
-Bridges Hflash's MIT-licensed `pretrain_suite` mechanistic ODE plants into AIO M.4's exact
-public observation and RL rollout contract:
+Bridges ALL 34 MIT-licensed Hflash `split="train"` mechanistic ODE/DAE plants (15 `core_suite` +
+3 `modern_suite` + 16 `pretrain_suite`) and all 14 procedural linear MIMO families (`HflashLinearArena`)
+into AIO M.4's exact public observation and RL rollout contract:
     - `hist (B*G, W+1, C+M, 10)`, optional `archive (B*G, K, W+1, C+M, 10)`
     - `snap (B*G, C+M, 10)`, `spec (B*G, C+M, 6)`, `prior (B*G, C, M, 3)`, `dt (B*G,)`
     - `fork(G)` with bit-exact exogenous sharing across sibling forks (including stateless
@@ -10,26 +11,34 @@ public observation and RL rollout contract:
       `last_any_viol`, and `last_econ_cost` for the 8-metric contract.
 
 ZERO DATA LEAKAGE GUARANTEE:
-    `HflashPretrainArena` strictly draws ONLY from `hflash.plants.pretrain_suite`
-    (`suite == "pretrain_suite"`, `split == "train"`, `heldout == False`) and explicitly
-    asserts disjointness from all 20 frozen evaluation families (`mech-heldout` +
-    `mech-industrial`, i.e., `core_suite` heldout, `modern_suite` heldout, and
-    `contrib_suite`) both at import time and on every instantiation.
+    `HflashMechArena` (alias `HflashPretrainArena`) strictly draws ONLY from
+    `list_plants(split="train", heldout=False, include_contrib=False)` (all 34 training plants:
+    15 `core_suite` + 3 `modern_suite` + 16 `pretrain_suite`) and explicitly asserts strict
+    disjointness from all 20 frozen evaluation families (`mech-heldout` + `mech-industrial`,
+    i.e., `core_suite` heldout, `modern_suite` heldout, and `contrib_suite`) both at import
+    time and on every instantiation.
 """
 from __future__ import annotations
 
 from dataclasses import fields as dataclass_fields
-from typing import Any, Literal, Optional, Sequence, Union
+import hashlib
+import json
+from typing import Any, Callable, Literal, Mapping, Optional, Sequence, Union
 
 import torch
 
 from aio.m4.core import F_REC, F_SPEC, F_SPEC_V3
 from aio.m4.hflash_controller import _build_prior
-from hflash.bench.suites import MECH_HELDOUT_FAMILIES, MECH_INDUSTRIAL_FAMILIES
+from hflash.bench.suites import (
+    MECH_DEV_FAMILIES,
+    MECH_HELDOUT_FAMILIES,
+    MECH_INDUSTRIAL_FAMILIES,
+)
 from hflash.core.step import observe as hflash_observe
 from hflash.core.step import reset as hflash_reset
 from hflash.core.step import step as hflash_step
 from hflash.core.types import ProcessBatch, SimState
+from hflash.envs.single_env import ENV_ALIASES, resolve_env_id
 from hflash.plants.mech_builder import build_mech
 from hflash.plants.pretrain_suite import PRETRAIN_PLANTS
 from hflash.plants.prior import FAMILIES as HFLASH_LINEAR_FAMILIES
@@ -39,7 +48,7 @@ from hflash.plants.prior import build as build_linear
 from hflash.plants.registry import get_plant, list_plants
 
 # ---------------------------------------------------------------------------
-# Strict zero-leakage plant discovery (pretrain_suite ONLY)
+# Strict zero-leakage plant discovery (ALL 34 Hflash split="train" plants)
 # ---------------------------------------------------------------------------
 FROZEN_EVAL_PLANTS: frozenset[str] = frozenset(
     list(MECH_HELDOUT_FAMILIES)
@@ -48,32 +57,328 @@ FROZEN_EVAL_PLANTS: frozenset[str] = frozenset(
     + [info.name for info in list_plants(heldout=True, include_contrib=True)]
 )
 
-_PRETRAIN_INFOS = tuple(
-    info
-    for info in list_plants(suite="pretrain_suite", split="train", heldout=False, include_contrib=False)
-    if info.name in PRETRAIN_PLANTS
+_FROZEN_EVAL_CANON_ALIASES: tuple[str, ...] = tuple(
+    sorted(alias for alias, target in ENV_ALIASES.items() if target in FROZEN_EVAL_PLANTS)
+)
+_FROZEN_EVAL_SUITE_TOKENS: frozenset[str] = frozenset(
+    {
+        "eval",
+        "heldout",
+        "mech-heldout",
+        "mech-industrial",
+        "contrib_suite",
+        "eval_suite",
+    }
+)
+FROZEN_EVAL_ALIASES: frozenset[str] = frozenset(
+    tok
+    for raw in (*_FROZEN_EVAL_CANON_ALIASES, *_FROZEN_EVAL_SUITE_TOKENS)
+    for tok in (raw, raw.lower(), f"hflash/{raw}", f"hflash/{raw.lower()}")
 )
 
-HFLASH_PRETRAIN_PLANTS: tuple[str, ...] = tuple(info.name for info in _PRETRAIN_INFOS)
-_HFLASH_PRETRAIN_SET: frozenset[str] = frozenset(HFLASH_PRETRAIN_PLANTS)
+_TRAIN_MECH_INFOS = tuple(
+    list_plants(split="train", heldout=False, include_contrib=False)
+)
 
-# Static compact (C, M) dimension metadata (no symbolic compilation at import time).
-HFLASH_PRETRAIN_DIMS: dict[str, tuple[int, int]] = {
-    info.name: (max(int(info.ncv), int(info.ny)), int(info.nmv)) for info in _PRETRAIN_INFOS
+HFLASH_TRAIN_MECH_PLANTS: tuple[str, ...] = tuple(info.name for info in _TRAIN_MECH_INFOS)
+HFLASH_PRETRAIN_PLANTS: tuple[str, ...] = HFLASH_TRAIN_MECH_PLANTS
+# Legacy 16-plant pretrain_suite subset (strictly for Issue #552 paired attribution ablations ONLY).
+HFLASH_PRETRAIN_ONLY_PLANTS: tuple[str, ...] = tuple(
+    info.name for info in _TRAIN_MECH_INFOS if info.suite == "pretrain_suite"
+)
+# The 18 classic core_suite + modern_suite training plants (in-distribution check set; NEVER unseen OOD!).
+HFLASH_MECH_DEV_IN_DIST_PLANTS: tuple[str, ...] = tuple(sorted(MECH_DEV_FAMILIES))
+_HFLASH_PRETRAIN_SET: frozenset[str] = frozenset(HFLASH_TRAIN_MECH_PLANTS)
+
+# Static compact (C, M), state dimension (nx), and DAE metadata (zero symbolic compile at import time).
+HFLASH_TRAIN_MECH_DIMS: dict[str, tuple[int, int]] = {
+    info.name: (max(int(info.ncv), int(info.ny)), int(info.nmv)) for info in _TRAIN_MECH_INFOS
 }
+HFLASH_PRETRAIN_DIMS: dict[str, tuple[int, int]] = HFLASH_TRAIN_MECH_DIMS
+HFLASH_TRAIN_MECH_NX: dict[str, int] = {info.name: int(info.nx) for info in _TRAIN_MECH_INFOS}
+HFLASH_TRAIN_MECH_DAE: frozenset[str] = frozenset(info.name for info in _TRAIN_MECH_INFOS if info.is_dae)
 
 # Hard import-time zero-leakage invariants.
-assert len(HFLASH_PRETRAIN_PLANTS) > 0, "No Hflash pretrain_suite plants discovered"
+assert len(MECH_HELDOUT_FAMILIES) == 14 and len(MECH_INDUSTRIAL_FAMILIES) == 6, (
+    f"Frozen eval split changed unexpectedly: heldout={len(MECH_HELDOUT_FAMILIES)}, "
+    f"industrial={len(MECH_INDUSTRIAL_FAMILIES)}"
+)
+assert frozenset(MECH_HELDOUT_FAMILIES).isdisjoint(MECH_INDUSTRIAL_FAMILIES)
+assert len(HFLASH_TRAIN_MECH_PLANTS) >= 34, (
+    f"Expected >=34 Hflash split='train' mechanistic plants, got {len(HFLASH_TRAIN_MECH_PLANTS)}"
+)
 assert len(FROZEN_EVAL_PLANTS) >= 20, f"Expected >=20 frozen eval plants, got {len(FROZEN_EVAL_PLANTS)}"
 assert _HFLASH_PRETRAIN_SET.isdisjoint(FROZEN_EVAL_PLANTS), (
-    f"DATA LEAKAGE: HFLASH_PRETRAIN_PLANTS overlaps FROZEN_EVAL_PLANTS: "
+    f"DATA LEAKAGE: HFLASH_TRAIN_MECH_PLANTS overlaps FROZEN_EVAL_PLANTS: "
     f"{sorted(_HFLASH_PRETRAIN_SET & FROZEN_EVAL_PLANTS)}"
 )
-for _pname in HFLASH_PRETRAIN_PLANTS:
+for _pname in HFLASH_TRAIN_MECH_PLANTS:
     _pinfo = get_plant(_pname, include_contrib=False)
     assert (
-        _pinfo.suite == "pretrain_suite" and _pinfo.split == "train" and (not _pinfo.heldout)
-    ), f"Invalid pretrain plant metadata for {_pname!r}: {_pinfo}"
+        _pinfo.split == "train" and (not _pinfo.heldout) and _pinfo.suite != "contrib_suite"
+    ), f"Invalid training plant metadata for {_pname!r}: {_pinfo}"
+
+
+def _assert_not_frozen_mech_token(raw_name: str) -> None:
+    """Reject any frozen evaluation plant, frozen alias (`FCCU-v1`, `hflash/TEP-v1`, ...), or eval suite."""
+    tok = str(raw_name).strip()
+    low = tok.lower()
+    stripped = tok[len("hflash/") :] if low.startswith("hflash/") else tok
+    stripped_low = stripped.lower()
+    if (
+        tok in FROZEN_EVAL_PLANTS
+        or low in FROZEN_EVAL_PLANTS
+        or stripped in FROZEN_EVAL_PLANTS
+        or stripped_low in FROZEN_EVAL_PLANTS
+        or tok in FROZEN_EVAL_ALIASES
+        or low in FROZEN_EVAL_ALIASES
+        or stripped in FROZEN_EVAL_ALIASES
+        or stripped_low in FROZEN_EVAL_ALIASES
+    ):
+        raise ValueError(
+            f"ZERO-LEAKAGE VIOLATION: plant/alias {raw_name!r} resolves to a frozen evaluation "
+            f"plant or suite and is forbidden in training"
+        )
+    # Also resolve through Hflash's canonical alias/suite resolver so future aliases are caught automatically.
+    try:
+        kind, spec = resolve_env_id(tok)
+    except ValueError:
+        return
+    if kind == "mech":
+        targets = spec.get("plants", ())
+        if isinstance(targets, str):
+            if targets in _FROZEN_EVAL_SUITE_TOKENS:
+                raise ValueError(
+                    f"ZERO-LEAKAGE VIOLATION: {raw_name!r} resolves to frozen suite {targets!r}"
+                )
+        else:
+            for tname in targets:
+                if tname in FROZEN_EVAL_PLANTS:
+                    raise ValueError(
+                        f"ZERO-LEAKAGE VIOLATION: alias {raw_name!r} resolves to frozen evaluation "
+                        f"plant {tname!r} and is forbidden in training"
+                    )
+
+
+def build_hflash_catalog_manifest(
+    *,
+    mix_profile: str = "v45_control",
+    profile_version: str = "",
+    excluded_mech: Sequence[str] = (),
+    excluded_linear: Sequence[str] = (),
+    exclusion_reason: str = "",
+) -> dict[str, Any]:
+    """Build a canonical, hash-verified training catalog manifest straight from Hflash's registry (#552).
+
+    Single source of truth shared by M.4 training, pre-train schedule auditing, checkpoint resume,
+    async prefetch workers, and regression tests so cross-generation plant omissions cannot recur.
+    """
+    eligible_infos = tuple(list_plants(split="train", heldout=False, include_contrib=False))
+    eligible_mech = sorted(info.name for info in eligible_infos)
+    eligible_set = set(eligible_mech)
+
+    excl_mech = sorted({str(x).strip() for x in excluded_mech if str(x).strip()})
+    excl_lin = sorted({str(x).strip() for x in excluded_linear if str(x).strip()})
+    reason = str(exclusion_reason).strip()
+    prof_ver = str(profile_version).strip() or f"{mix_profile}/v1"
+
+    for em in excl_mech:
+        if em not in eligible_set:
+            raise ValueError(f"excluded_mech entry {em!r} is not an eligible Hflash train plant")
+    lin_set = set(HFLASH_LINEAR_FAMILIES)
+    for el in excl_lin:
+        if el not in lin_set:
+            raise ValueError(f"excluded_linear entry {el!r} is not a valid Hflash linear family")
+    if (excl_mech or excl_lin) and not reason:
+        raise ValueError(
+            f"Profile {mix_profile!r} specifies exclusions (mech={len(excl_mech)}, linear={len(excl_lin)}) "
+            f"without an explicit exclusion_reason"
+        )
+
+    active_mech = sorted(eligible_set - set(excl_mech))
+    active_linear = [f for f in HFLASH_LINEAR_FAMILIES if f not in set(excl_lin)]
+
+    payload: dict[str, Any] = dict(
+        manifest_version="hflash-catalog-manifest/v1",
+        mix_profile=str(mix_profile),
+        profile_version=prof_ver,
+        registry_eligible_mech=eligible_mech,
+        registry_eligible_mech_meta={
+            info.name: dict(
+                suite=str(info.suite),
+                split=str(info.split),
+                heldout=bool(info.heldout),
+                license=str(info.license),
+                ncv=int(max(int(info.ncv), int(info.ny))),
+                nmv=int(info.nmv),
+                nx=int(info.nx),
+                is_dae=bool(info.is_dae),
+            )
+            for info in sorted(eligible_infos, key=lambda x: x.name)
+        },
+        active_mech=active_mech,
+        excluded_mech=excl_mech,
+        mech_dev_in_dist=sorted(MECH_DEV_FAMILIES),
+        mech_dev_in_dist_note="In-distribution training-domain check set; NEVER claim unseen generalization on mech-dev.",
+        frozen_eval_heldout_14=sorted(MECH_HELDOUT_FAMILIES),
+        frozen_eval_industrial_6=sorted(MECH_INDUSTRIAL_FAMILIES),
+        frozen_eval_plants=sorted(FROZEN_EVAL_PLANTS),
+        frozen_eval_aliases=list(_FROZEN_EVAL_CANON_ALIASES),
+        registry_linear_families=list(HFLASH_LINEAR_FAMILIES),
+        active_linear_families=active_linear,
+        excluded_linear=excl_lin,
+        exclusion_reason=reason,
+    )
+    digest_hex = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+    payload["catalog_manifest_sha256"] = digest_hex
+    return payload
+
+
+def verify_training_catalog_coverage(
+    manifest: Mapping[str, Any],
+    *,
+    candidate_mech: Sequence[str],
+    candidate_linear: Optional[Sequence[str]] = None,
+    ticket_fn: Optional[Callable[[int], Mapping[str, Any]]] = None,
+    probe_steps: int = 2000,
+    require_full_mech: Optional[bool] = None,
+    require_full_linear: Optional[bool] = None,
+    train_seed_min: int = 10_000_000,
+    train_seed_max: int = 799_999_999,
+) -> dict[str, Any]:
+    """Verify exact training-catalog identity, zero leakage, and live sampler reachability (#552).
+
+    Detects all four cross-generation failure modes:
+      1) Dropping any eligible training plant.
+      2) Swapping a training plant for an invalid/unknown/wrong plant while keeping the count equal.
+      3) Assigning zero sampling probability to any active training plant or linear family in `ticket_fn`.
+      4) Leaking any frozen eval plant, alias (`FCCU-v1`, `TEP-v1`, ...), heldout/contrib plant, or eval seed.
+    """
+    live_eligible = sorted(
+        info.name for info in list_plants(split="train", heldout=False, include_contrib=False)
+    )
+    live_eligible_set = set(live_eligible)
+    if sorted(manifest.get("registry_eligible_mech", ())) != live_eligible:
+        raise ValueError(
+            "Catalog manifest registry_eligible_mech does not match live Hflash registry "
+            f"(manifest={len(manifest.get('registry_eligible_mech', ()))}, live={len(live_eligible)})"
+        )
+    if len(MECH_HELDOUT_FAMILIES) != 14 or len(MECH_INDUSTRIAL_FAMILIES) != 6:
+        raise ValueError(
+            f"Frozen 14+6 eval partition violated: heldout={len(MECH_HELDOUT_FAMILIES)}, "
+            f"industrial={len(MECH_INDUSTRIAL_FAMILIES)}"
+        )
+
+    excl_mech = sorted(str(x) for x in manifest.get("excluded_mech", ()))
+    excl_lin = sorted(str(x) for x in manifest.get("excluded_linear", ()))
+    if (excl_mech or excl_lin) and not str(manifest.get("exclusion_reason", "")).strip():
+        raise ValueError("Manifest contains exclusions without a non-empty exclusion_reason")
+
+    expected_mech = sorted(live_eligible_set - set(excl_mech))
+    full_mech_req = (len(excl_mech) == 0) if require_full_mech is None else bool(require_full_mech)
+    if full_mech_req and expected_mech != live_eligible:
+        raise ValueError(
+            f"Main profile must cover all {len(live_eligible)} eligible Hflash train plants; "
+            f"excluded={excl_mech}"
+        )
+
+    # Check exact candidate_mech identities (no duplicates, no frozen/alias/unknown, exact set equality).
+    cand_list = [str(x) for x in candidate_mech]
+    if len(cand_list) != len(set(cand_list)):
+        dups = sorted({x for x in cand_list if cand_list.count(x) > 1})
+        raise ValueError(f"Duplicate entries in candidate_mech: {dups}")
+    for tok in cand_list:
+        _assert_not_frozen_mech_token(tok)
+        if tok not in live_eligible_set:
+            raise ValueError(
+                f"Unauthorized or unknown mechanistic plant {tok!r} in candidate_mech "
+                f"(not in Hflash split='train', heldout=False, include_contrib=False)"
+            )
+    cand_set = set(cand_list)
+    expected_mech_set = set(expected_mech)
+    if cand_set != expected_mech_set:
+        missing = sorted(expected_mech_set - cand_set)
+        extra = sorted(cand_set - expected_mech_set)
+        raise ValueError(
+            f"candidate_mech identity mismatch vs manifest (missing={missing}, unexpected={extra})"
+        )
+
+    # Check linear family identities if provided.
+    expected_linear = [f for f in HFLASH_LINEAR_FAMILIES if f not in set(excl_lin)]
+    full_lin_req = (len(excl_lin) == 0) if require_full_linear is None else bool(require_full_linear)
+    if full_lin_req and expected_linear != list(HFLASH_LINEAR_FAMILIES):
+        raise ValueError(
+            f"Main profile must cover all {len(HFLASH_LINEAR_FAMILIES)} Hflash linear families; "
+            f"excluded={excl_lin}"
+        )
+    if candidate_linear is not None:
+        clin = [str(x) for x in candidate_linear]
+        if len(clin) != len(set(clin)):
+            raise ValueError("Duplicate entries in candidate_linear")
+        if set(clin) != set(expected_linear):
+            raise ValueError(
+                f"candidate_linear identity mismatch vs manifest "
+                f"(missing={sorted(set(expected_linear) - set(clin))}, "
+                f"unexpected={sorted(set(clin) - set(expected_linear))})"
+            )
+
+    observed_mech_counts: dict[str, int] = {p: 0 for p in expected_mech}
+    linear_batches = 0
+    linear_excluded_seen: set[str] = set()
+    if ticket_fn is not None:
+        n_probe = max(1, int(probe_steps))
+        for step_idx in range(1, n_probe + 1):
+            desc = ticket_fn(step_idx)
+            seed_v = int(desc.get("seed", -1))
+            if not (int(train_seed_min) <= seed_v <= int(train_seed_max)):
+                raise ValueError(
+                    f"ZERO-LEAKAGE VIOLATION at step {step_idx}: seed={seed_v} outside "
+                    f"[{train_seed_min}, {train_seed_max}]"
+                )
+            fam = str(desc.get("family", ""))
+            if fam == "hflash_mech":
+                pname = str(desc.get("plant_name", ""))
+                _assert_not_frozen_mech_token(pname)
+                if pname not in expected_mech_set:
+                    raise ValueError(
+                        f"Ticket step {step_idx} sampled unauthorized hflash_mech plant {pname!r}"
+                    )
+                observed_mech_counts[pname] += 1
+            elif fam == "hflash_linear":
+                if not (0 <= seed_v < HFLASH_LINEAR_TRAIN_SEED_MAX):
+                    raise ValueError(
+                        f"ZERO-LEAKAGE VIOLATION at step {step_idx}: linear seed={seed_v} >= "
+                        f"{HFLASH_LINEAR_TRAIN_SEED_MAX}"
+                    )
+                linear_batches += 1
+                excl_step = {str(x) for x in desc.get("exclude_families", ())}
+                linear_excluded_seen.update(excl_step)
+        zero_prob_mech = sorted(p for p, cnt in observed_mech_counts.items() if cnt <= 0)
+        if zero_prob_mech:
+            raise ValueError(
+                f"Sampler zero-probability / unreachable training plants over {n_probe} steps: "
+                f"{zero_prob_mech}"
+            )
+        blocked_active_lin = sorted(set(expected_linear) & linear_excluded_seen)
+        if blocked_active_lin:
+            raise ValueError(
+                f"Sampler excluded expected active linear families: {blocked_active_lin}"
+            )
+
+    return dict(
+        ok=True,
+        catalog_manifest_sha256=str(manifest["catalog_manifest_sha256"]),
+        mix_profile=str(manifest["mix_profile"]),
+        profile_version=str(manifest["profile_version"]),
+        n_eligible_mech=len(live_eligible),
+        n_expected_mech=len(expected_mech),
+        n_excluded_mech=len(excl_mech),
+        n_expected_linear=len(expected_linear),
+        linear_batches_probed=linear_batches,
+        observed_mech_counts=observed_mech_counts if ticket_fn is not None else None,
+    )
 
 # Scale factor converting Hflash tracking/zone bands into Field-equivalent cost units
 # (1 Hflash band ~= 0.25 Field units so RLOO advantages match Field scale cleanly).
@@ -212,19 +517,15 @@ class HflashPretrainArena:
         nseg: Optional[int] = None,
         dv_delay_max: int = 0,
     ) -> None:
-        # Strict zero-leakage validation on every instantiation.
-        if plant_name in FROZEN_EVAL_PLANTS:
-            raise ValueError(
-                f"ZERO-LEAKAGE VIOLATION: plant {plant_name!r} is a frozen evaluation plant "
-                f"and is forbidden in HflashPretrainArena"
-            )
+        # Strict zero-leakage validation on every instantiation (including frozen aliases & suites).
+        _assert_not_frozen_mech_token(plant_name)
         if plant_name not in _HFLASH_PRETRAIN_SET:
             raise ValueError(
-                f"Plant {plant_name!r} is not in Hflash pretrain_suite "
-                f"(allowed: {HFLASH_PRETRAIN_PLANTS})"
+                f"Plant {plant_name!r} is not in Hflash split='train' mechanistic pool "
+                f"(allowed {len(HFLASH_TRAIN_MECH_PLANTS)}: {HFLASH_TRAIN_MECH_PLANTS})"
             )
         pinfo = get_plant(plant_name, include_contrib=False)
-        if pinfo.suite != "pretrain_suite" or pinfo.split != "train" or pinfo.heldout:
+        if pinfo.split != "train" or pinfo.heldout or pinfo.suite == "contrib_suite":
             raise ValueError(
                 f"ZERO-LEAKAGE VIOLATION: plant {plant_name!r} has suite={pinfo.suite!r}, "
                 f"split={pinfo.split!r}, heldout={pinfo.heldout}"
@@ -341,6 +642,14 @@ class HflashPretrainArena:
         self.last_max_viol = z_b.clone()
         self.last_any_viol = torch.zeros(self.b, device=out_dev, dtype=torch.bool)
         self.last_econ_cost = z_b.clone()
+
+    def realized_unit_identities(self) -> list[str]:
+        """Return actual per-base-unit realized catalog identity (length `self.b`)."""
+        return [f"mech:{self.plant_name}"] * int(self.b)
+
+    def realized_family_counts(self) -> dict[str, int]:
+        """Return exact realized unit counts keyed by catalog identity."""
+        return {f"mech:{self.plant_name}": int(self.b)}
 
     def _encode_obs(
         self,
@@ -1321,9 +1630,28 @@ def sample_random_linear_menu(
         heavy=round(rng.uniform(0.0, 2.20), 4),
         shift=round(rng.uniform(0.0, 2.20), 4),
     )
-    # 70% named broad Hflash curriculum mixtures, 30% randomized family weights across all linear families
-    if rng.random() < 0.70:
+    # 45% named broad Hflash curriculum mixtures, 25% balanced all-14 universal mixture
+    # (explicitly covering family #13 `constraint_conflict_cascade`), 30% Dirichlet across all 14 families.
+    u_mix = rng.random()
+    if u_mix < 0.45:
         mix_spec: Union[str, dict[str, float]] = rng.choice(HFLASH_LINEAR_MIXTURES)
+    elif u_mix < 0.70:
+        mix_spec = {
+            "standard_v2": 0.20,
+            "grade_transition": 0.08,
+            "step_load_shock": 0.09,
+            "boundary_park": 0.08,
+            "multi_fault_stress": 0.08,
+            "strong_nonlinear": 0.06,
+            "long_delay_rhp": 0.08,
+            "turndown": 0.04,
+            "periodic_disturbance": 0.04,
+            "ill_conditioned_rga": 0.06,
+            "split_range_cascade": 0.05,
+            "async_lab_fouling": 0.05,
+            "safety_trip_unstable": 0.04,
+            "constraint_conflict_cascade": 0.05,
+        }
     else:
         raw_w = [rng.gammavariate(0.8, 1.0) for _ in HFLASH_LINEAR_FAMILIES]
         tot_w = sum(raw_w)
@@ -1457,16 +1785,52 @@ class HflashLinearArena(HflashPretrainArena):
         )
         self._init_from_batch()
 
+    def realized_unit_identities(self) -> list[str]:
+        """Return actual per-base-unit realized Hflash linear family identity from `self._batch.family_id`."""
+        n_base = int(self.b)
+        fid_t = getattr(self._batch, "family_id", None)
+        if fid_t is None:
+            return ["linear:unknown"] * n_base
+        fids = fid_t.detach().cpu().tolist()
+        step_stride = max(1, int(self.groups))
+        base_fids = fids[::step_stride][:n_base]
+        return [
+            f"linear:{HFLASH_LINEAR_FAMILIES[int(fi)]}"
+            if 0 <= int(fi) < len(HFLASH_LINEAR_FAMILIES)
+            else f"linear:family_{int(fi)}"
+            for fi in base_fids
+        ]
+
+    def realized_family_counts(self) -> dict[str, int]:
+        """Return exact realized unit counts across the 14 Hflash linear families (never nominal weights)."""
+        counts: dict[str, int] = {}
+        for ident in self.realized_unit_identities():
+            counts[ident] = counts.get(ident, 0) + 1
+        return counts
+
+
+HflashMechArena = HflashPretrainArena
+
 
 __all__ = [
     "ABLATE_HOLDOUT_LINEAR_FAMILIES",
     "FROZEN_EVAL_PLANTS",
+    "FROZEN_EVAL_ALIASES",
+    "HFLASH_TRAIN_MECH_PLANTS",
+    "HFLASH_PRETRAIN_ONLY_PLANTS",
+    "HFLASH_MECH_DEV_IN_DIST_PLANTS",
+    "HFLASH_TRAIN_MECH_DIMS",
+    "HFLASH_TRAIN_MECH_NX",
+    "HFLASH_TRAIN_MECH_DAE",
     "HFLASH_PRETRAIN_PLANTS",
     "HFLASH_PRETRAIN_DIMS",
     "HFLASH_LINEAR_FAMILIES",
     "HFLASH_LINEAR_MIXTURES",
     "HFLASH_LINEAR_TRAIN_SEED_MAX",
+    "build_hflash_catalog_manifest",
+    "verify_training_catalog_coverage",
     "sample_random_linear_menu",
+    "HflashMechArena",
     "HflashPretrainArena",
     "HflashLinearArena",
 ]
