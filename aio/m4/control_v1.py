@@ -58,6 +58,8 @@ _ALLOWED_MV_KEYS: frozenset[str] = frozenset(
         "applied",
         "actual",
         "actual_source",
+        "actual_unit",
+        "actual_range",
         "inner_pv_signal",
         "pid_output",
         "pid_output_signal",
@@ -291,10 +293,67 @@ def _extract_signal_ref(
     raise ValueError(f"{field_label} must be a signal string, readSource mapping, or None; got {raw!r}")
 
 
+def _normalize_unit(unit: Optional[str]) -> str:
+    """Normalize an engineering unit string for case-insensitive physical compatibility checks."""
+    if unit is None:
+        return ""
+    return " ".join(str(unit).strip().lower().split())
+
+
+def _parse_actual_range(raw: Any, *, field_label: str) -> Optional[tuple[float, float]]:
+    """Parse optional `[low, high]` physical range for `actual` readback (e.g. `[0, 100]` %)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)) or len(raw) != 2:
+        raise ValueError(f"{field_label} must be a 2-element [low, high] sequence, got {raw!r}")
+    lo_raw, hi_raw = raw[0], raw[1]
+    if isinstance(lo_raw, bool) or isinstance(hi_raw, bool):
+        raise ValueError(f"{field_label} bounds must be numeric, got {raw!r}")
+    lo_f, hi_f = float(lo_raw), float(hi_raw)
+    if not (math.isfinite(lo_f) and math.isfinite(hi_f) and lo_f < hi_f):
+        raise ValueError(f"{field_label} requires finite low < high, got {raw!r}")
+    return (lo_f, hi_f)
+
+
+def _check_actual_gap_compatibility(
+    mv_kind: str,
+    actual_source: str,
+    mv_unit: Optional[str],
+    actual_unit: Optional[str],
+) -> tuple[bool, Optional[str]]:
+    """Check whether `applied - actual` is physically commensurable in the MV's command coordinates (#558).
+
+    Rules:
+      1. `none_unobserved` has no primary readback (`gap_subtractable=False`, reason `'actual_unobserved'`).
+      2. `actual_source == 'valve_position'` on `kind == 'pid_sp'` is a secondary final-element position
+         (e.g. `%`) while the command is an inner-loop setpoint (e.g. `t/h`, `K`) -> NEVER subtractable!
+      3. Any declared `actual_unit` that differs (case-insensitive normalized) from `mv.unit` -> NEVER subtractable!
+      4. Same-quantity readbacks (`inner_loop_pv`, `setpoint_channel_readback`, or `valve_position` on
+         `kind == 'direct'`) with matching or unspecified `actual_unit` -> subtractable (`True, None`).
+    """
+    if actual_source == "none_unobserved":
+        return False, "actual_unobserved"
+    if mv_kind == "pid_sp" and actual_source == "valve_position":
+        return False, "incompatible_units_or_secondary_actuator"
+    u_cmd = _normalize_unit(mv_unit)
+    u_act = _normalize_unit(actual_unit)
+    if u_act and u_cmd and u_act != u_cmd:
+        return False, "incompatible_units_or_secondary_actuator"
+    return True, None
+
+
 def _resolve_mv_port_capability(mv_id: str, ms: Mapping[str, Any]) -> dict[str, Any]:
     """Resolve canonical per-MV feedback source & independent capability declaration (#554)."""
     kind = str(ms["kind"])
     has_actual_cfg = bool(ms.get("actual"))
+    actual_unit_raw = ms.get("actual_unit")
+    if actual_unit_raw is None:
+        actual_unit: Optional[str] = None
+    elif isinstance(actual_unit_raw, str):
+        actual_unit = actual_unit_raw.strip() or None
+    else:
+        raise ValueError(f"mv.{mv_id}.actual_unit must be a string or None, got {actual_unit_raw!r}")
+    actual_range = _parse_actual_range(ms.get("actual_range"), field_label=f"mv.{mv_id}.actual_range")
     inner_pv_sig, _ = _extract_signal_ref(
         ms.get("inner_pv_signal"), 1.0, field_label=f"mv.{mv_id}.inner_pv_signal"
     )
@@ -338,10 +397,17 @@ def _resolve_mv_port_capability(mv_id: str, ms: Mapping[str, Any]) -> dict[str, 
     )
     has_valve_readback = bool(declared_actual_source == "valve_position")
     has_sp_readback = bool(declared_actual_source == "setpoint_channel_readback" or has_sp_rb_cfg)
+    gap_subtractable, gap_compat_reason = _check_actual_gap_compatibility(
+        kind, declared_actual_source, ms.get("unit"), actual_unit
+    )
     return dict(
         kind=kind,
         actual_source=declared_actual_source,
         explicit_actual_source=explicit_actual_source,
+        actual_unit=actual_unit,
+        actual_range=actual_range,
+        gap_subtractable=gap_subtractable,
+        gap_reason=gap_compat_reason,
         has_inner_pv=has_inner_pv,
         has_pid_output=has_pid_out_cfg,
         has_valve_readback=has_valve_readback,
@@ -664,6 +730,8 @@ class ControlV1Capabilities:
         "mv.kind",
         "mv.command",
         "mv.actual_source",
+        "mv.actual_unit",
+        "mv.actual_range",
         "mv.inner_pv_signal",
         "mv.sp_readback",
         "mv.sp_readback_signal",
@@ -929,6 +997,10 @@ class ControlV1Session:
             mid: {
                 "kind": cap["kind"],
                 "actual_source": cap["actual_source"],
+                "actual_unit": cap["actual_unit"],
+                "actual_range": list(cap["actual_range"]) if cap["actual_range"] is not None else None,
+                "gap_subtractable": cap["gap_subtractable"],
+                "gap_reason": cap["gap_reason"],
                 "has_inner_pv": cap["has_inner_pv"],
                 "has_pid_output": cap["has_pid_output"],
                 "has_valve_readback": cap["has_valve_readback"],
@@ -1720,16 +1792,38 @@ class ControlV1Session:
             if act_val is not None and act_rec_eff is not None:
                 _tighten_expiry(act_rec_eff, act_max_age_eff)
 
+            gap_subtractable, gap_compat_reason = _check_actual_gap_compatibility(
+                mv_kind, eff_actual_source, ms.get("unit"), pcap["actual_unit"]
+            )
+            if not gap_subtractable:
+                gap_defined = False
+                gap_reason: Optional[str] = gap_compat_reason
+            elif base_val is None:
+                gap_defined = False
+                gap_reason = "applied_missing"
+            elif act_val is None:
+                gap_defined = False
+                gap_reason = f"actual_{eff_actual_status}"
+            else:
+                gap_defined = True
+                gap_reason = None
+
             port_fb: dict[str, Any] = dict(
                 kind=mv_kind,
+                unit=str(ms.get("unit", "")),
                 declared_actual_source=declared_source,
                 actual_source=eff_actual_source,
+                actual_unit=pcap["actual_unit"],
+                actual_range=(list(pcap["actual_range"]) if pcap["actual_range"] is not None else None),
+                gap_subtractable=gap_subtractable,
+                gap_defined=gap_defined,
+                gap_reason=gap_reason,
                 applied=None if base_val is None else round(base_val, 10),
                 actual=None if act_val is None else round(act_val, 10),
                 actual_status=eff_actual_status,
                 actual_gap=(
                     round(base_val - act_val, 10)
-                    if (base_val is not None and act_val is not None)
+                    if (gap_defined and base_val is not None and act_val is not None)
                     else None
                 ),
                 quality=eff_actual_qual,
@@ -1740,7 +1834,11 @@ class ControlV1Session:
                 inner_pv_status=inner_pv_status,
                 inner_pv_gap=(
                     round(base_val - inner_pv_val, 10)
-                    if (base_val is not None and inner_pv_val is not None)
+                    if (
+                        base_val is not None
+                        and inner_pv_val is not None
+                        and (eff_actual_source != "inner_loop_pv" or gap_subtractable)
+                    )
                     else None
                 ),
                 inner_pv_quality=inner_pv_qual,
@@ -1749,7 +1847,11 @@ class ControlV1Session:
                 sp_readback_status=sp_rb_status,
                 sp_readback_gap=(
                     round(base_val - sp_rb_val, 10)
-                    if (base_val is not None and sp_rb_val is not None)
+                    if (
+                        base_val is not None
+                        and sp_rb_val is not None
+                        and (eff_actual_source != "setpoint_channel_readback" or gap_subtractable)
+                    )
                     else None
                 ),
                 sp_readback_quality=sp_rb_qual,
@@ -2009,15 +2111,30 @@ class ControlV1Session:
             )
 
             q_enc = base_val if base_val is not None else mv_mid0
-            act_enc = act_val if act_val is not None else q_enc
             q_norm = (q_enc - mv_mid0) / mv_half0
-            ach_norm = (act_enc - mv_mid0) / mv_half0
             lo_mv_n = (eff_lo_t - mv_mid0) / mv_half0
             hi_mv_n = (eff_hi_t - mv_mid0) / mv_half0
             rate_n = ch.step / mv_half0
-            seen_f = 1.0 if act_val is not None else 0.0
-            sat = ((1.0 if ach_norm >= hi_mv_n - 1e-3 else 0.0) - (1.0 if ach_norm <= lo_mv_n + 1e-3 else 0.0)) * seen_f
-            gap = (q_norm - ach_norm) * seen_f
+            if gap_subtractable:
+                act_enc = act_val if act_val is not None else q_enc
+                ach_norm = (act_enc - mv_mid0) / mv_half0
+                seen_f = 1.0 if act_val is not None else 0.0
+                sat = ((1.0 if ach_norm >= hi_mv_n - 1e-3 else 0.0) - (1.0 if ach_norm <= lo_mv_n + 1e-3 else 0.0)) * seen_f
+                gap = (q_norm - ach_norm) * seen_f
+            else:
+                # Incompatible units or secondary final-element (`valve_position` on `pid_sp`):
+                # NEVER subtract in command coordinates and NEVER compare against command `[lo, hi]` (#558).
+                gap = 0.0
+                seen_f = 0.0
+                act_rng = pcap["actual_range"]
+                if act_val is not None and act_rng is not None:
+                    a_lo, a_hi = act_rng
+                    a_mid = 0.5 * (a_lo + a_hi)
+                    a_half = max(1e-12, 0.5 * (a_hi - a_lo))
+                    act_rel = (act_val - a_mid) / a_half
+                    sat = (1.0 if act_rel >= 1.0 - 1e-3 else 0.0) - (1.0 if act_rel <= -1.0 + 1e-3 else 0.0)
+                else:
+                    sat = 0.0
             role_code = self.obs_contract.mv_role_code(str(ms["kind"]))
 
             row_enc.append(

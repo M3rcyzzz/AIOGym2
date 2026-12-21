@@ -70,6 +70,20 @@ def export_replay(
             return "zone"
         return "dv"
 
+    ep_spec = batch.public_spec(units=units, unpaired=unpaired, episode=i)
+    if ep_spec.row_perm is not None:
+        ep_row_names = [""] * batch.ncv
+        for pub_k, can_r in enumerate(ep_spec.row_perm):
+            ep_row_names[can_r] = ep_spec.row_names[pub_k]
+    else:
+        ep_row_names = list(ep_spec.row_names)
+    if ep_spec.mv_perm is not None:
+        ep_mv_names = [""] * batch.nmv
+        for pub_k, can_j in enumerate(ep_spec.mv_perm):
+            ep_mv_names[can_j] = ep_spec.mv_names[pub_k]
+    else:
+        ep_mv_names = list(ep_spec.mv_names)
+
     pair_mat = c["link"][i]
     rows_info = []
     for r in range(batch.ncv):
@@ -79,7 +93,7 @@ def export_replay(
         rows_info.append(
             {
                 "index": r,
-                "name": batch.row_names[r] if r < len(batch.row_names) else f"cv_{r}",
+                "name": ep_row_names[r] if r < len(ep_row_names) else f"cv_{r}",
                 "role": _role(r),
                 "integrating": bool(float(c["integ"][i, r]) > 0.5),
                 "band": round(float(c["bandf"][i, r]), 5),
@@ -95,7 +109,7 @@ def export_replay(
         mvs_info.append(
             {
                 "index": j,
-                "name": batch.mv_names[j] if j < len(batch.mv_names) else f"mv_{j}",
+                "name": ep_mv_names[j] if j < len(ep_mv_names) else f"mv_{j}",
                 "slew": round(float(c["slew"][i, j]), 5),
                 "sign": int(round(float(c["psign"][i, j]))),
                 "row": int(row_hits[0]) if row_hits else None,

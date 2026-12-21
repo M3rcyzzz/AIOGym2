@@ -56,6 +56,7 @@ from hflash.core.types import (
     NSEG,
     CapSpec,
     FaultSpec,
+    MechGroupRuntime,
     ProcessBatch,
     flatten_fields,
     pack_layout,
@@ -4898,6 +4899,161 @@ def concat_batches(batches: Sequence[ProcessBatch], *, order: Optional[torch.Ten
     if merged_sched is not None:
         meta_out["event_schedule"] = merged_sched
 
+    ord_list = order.detach().cpu().tolist() if order is not None else None
+
+    def _reorder_seq(seq: list[Any]) -> list[Any]:
+        return [seq[i] for i in ord_list] if ord_list is not None else seq
+
+    mg_merged: list[MechGroupRuntime] = []
+    if any(b.mech_groups for b in batches):
+        old_to_new: Optional[dict[int, list[int]]] = None
+        if ord_list is not None:
+            old_to_new = {}
+            for new_i, old_i in enumerate(ord_list):
+                old_to_new.setdefault(int(old_i), []).append(new_i)
+        off = 0
+        for b in batches:
+            for g in b.mech_groups:
+                if old_to_new is None:
+                    mg_merged.append(
+                        MechGroupRuntime(
+                            idx=(g.idx + off).clone(),
+                            ar=g.ar.clone(),
+                            m=g.m,
+                            din=g.din.clone(),
+                            chan=g.chan.clone(),
+                            wbase=g.wbase.clone(),
+                            wscale=g.wscale.clone(),
+                            rlo=g.rlo.clone(),
+                            rspan=g.rspan.clone(),
+                            orow=g.orow.clone(),
+                            P=g.P.clone(),
+                            x0=g.x0.clone(),
+                        )
+                    )
+                else:
+                    sel_local: list[int] = []
+                    sel_new: list[int] = []
+                    for loc_i, orig_u in enumerate(g.idx.detach().cpu().tolist()):
+                        for ni in old_to_new.get(off + int(orig_u), ()):
+                            sel_local.append(loc_i)
+                            sel_new.append(ni)
+                    if not sel_local:
+                        continue
+                    loc_t = torch.tensor(sel_local, dtype=torch.long, device=dev)
+                    new_t = torch.tensor(sel_new, dtype=torch.long, device=dev)
+                    mg_merged.append(
+                        MechGroupRuntime(
+                            idx=new_t,
+                            ar=torch.arange(len(sel_local), dtype=torch.long, device=dev),
+                            m=g.m.sub(loc_t),
+                            din=g.din[loc_t].clone(),
+                            chan=g.chan[loc_t].clone(),
+                            wbase=g.wbase[loc_t].clone(),
+                            wscale=g.wscale[loc_t].clone(),
+                            rlo=g.rlo[loc_t].clone(),
+                            rspan=g.rspan[loc_t].clone(),
+                            orow=g.orow[loc_t].clone(),
+                            P=g.P[loc_t].clone(),
+                            x0=g.x0[loc_t].clone(),
+                        )
+                    )
+            off += b.n
+
+    if all(isinstance(b.meta.get("phys_map"), dict) for b in batches):
+        pm_keys = ("cv_offset", "cv_scale", "mv_offset", "mv_scale")
+        if all(all(isinstance(b.meta["phys_map"].get(pk), torch.Tensor) for pk in pm_keys) for b in batches):
+            meta_out["phys_map"] = {pk: _cat([b.meta["phys_map"][pk].to(dev, dt) for b in batches]) for pk in pm_keys}
+
+    if any(isinstance(b.meta.get("declared_cv_lo"), torch.Tensor) for b in batches):
+        meta_out["declared_cv_lo"] = _cat(
+            [
+                b.meta["declared_cv_lo"].to(dev, dt)
+                if isinstance(b.meta.get("declared_cv_lo"), torch.Tensor)
+                else torch.full((b.n, b.ncv), -math.inf, dtype=dt, device=dev)
+                for b in batches
+            ]
+        )
+    if any(isinstance(b.meta.get("declared_cv_hi"), torch.Tensor) for b in batches):
+        meta_out["declared_cv_hi"] = _cat(
+            [
+                b.meta["declared_cv_hi"].to(dev, dt)
+                if isinstance(b.meta.get("declared_cv_hi"), torch.Tensor)
+                else torch.full((b.n, b.ncv), math.inf, dtype=dt, device=dev)
+                for b in batches
+            ]
+        )
+
+    has_urn = any("unit_row_names" in b.meta for b in batches) or len({b.row_names for b in batches}) > 1
+    if has_urn:
+        urn_all: list[tuple[str, ...]] = []
+        for b in batches:
+            u = b.meta.get("unit_row_names")
+            if isinstance(u, (list, tuple)) and len(u) == b.n:
+                urn_all.extend(tuple(str(x) for x in r) for r in u)
+            else:
+                urn_all.extend([tuple(b.row_names)] * b.n)
+        meta_out["unit_row_names"] = tuple(_reorder_seq(urn_all))
+
+    has_umn = any("unit_mv_names" in b.meta for b in batches) or len({b.mv_names for b in batches}) > 1
+    if has_umn:
+        umn_all: list[tuple[str, ...]] = []
+        for b in batches:
+            u = b.meta.get("unit_mv_names")
+            if isinstance(u, (list, tuple)) and len(u) == b.n:
+                umn_all.extend(tuple(str(x) for x in m) for m in u)
+            else:
+                umn_all.extend([tuple(b.mv_names)] * b.n)
+        meta_out["unit_mv_names"] = tuple(_reorder_seq(umn_all))
+
+    if any("unit_row_units" in b.meta for b in batches):
+        uru_all: list[tuple[str, ...]] = []
+        for b in batches:
+            u = b.meta.get("unit_row_units")
+            if isinstance(u, (list, tuple)) and len(u) == b.n:
+                uru_all.extend(tuple(str(x) for x in r) for r in u)
+            else:
+                sh = b.meta.get("row_units") or b.meta.get("cv_units")
+                fallback = tuple(str(x) for x in sh) if isinstance(sh, (list, tuple)) and len(sh) == b.ncv else ("",) * b.ncv
+                uru_all.extend([fallback] * b.n)
+        meta_out["unit_row_units"] = tuple(_reorder_seq(uru_all))
+
+    if any("unit_mv_units" in b.meta for b in batches):
+        umu_all: list[tuple[str, ...]] = []
+        for b in batches:
+            u = b.meta.get("unit_mv_units")
+            if isinstance(u, (list, tuple)) and len(u) == b.n:
+                umu_all.extend(tuple(str(x) for x in m) for m in u)
+            else:
+                sh = b.meta.get("mv_units")
+                fallback = tuple(str(x) for x in sh) if isinstance(sh, (list, tuple)) and len(sh) == b.nmv else ("",) * b.nmv
+                umu_all.extend([fallback] * b.n)
+        meta_out["unit_mv_units"] = tuple(_reorder_seq(umu_all))
+
+    if any(("unit_plant_names" in b.meta or "plant_names" in b.meta) for b in batches):
+        upn_all: list[str] = []
+        for b in batches:
+            p = b.meta.get("unit_plant_names") or b.meta.get("plant_names")
+            if isinstance(p, (list, tuple)) and len(p) == b.n:
+                upn_all.extend(str(x) for x in p)
+            else:
+                upn_all.extend([""] * b.n)
+        reord_pn = tuple(_reorder_seq(upn_all))
+        meta_out["unit_plant_names"] = reord_pn
+        meta_out["plant_names"] = reord_pn
+
+    row_names_out = b0.row_names
+    mv_names_out = b0.mv_names
+    cat_pnames = meta_out.get("unit_plant_names")
+    same_plant_cat = n_tot == 1 or (
+        isinstance(cat_pnames, tuple) and len(cat_pnames) == n_tot and len(set(cat_pnames)) == 1 and bool(cat_pnames[0])
+    )
+    if same_plant_cat:
+        if "unit_row_names" in meta_out:
+            row_names_out = meta_out["unit_row_names"][0]
+        if "unit_mv_names" in meta_out:
+            mv_names_out = meta_out["unit_mv_names"][0]
+
     return ProcessBatch(
         n=n_tot,
         dims=(b0.ncv, b0.nmv, b0.nd, b0.nq),
@@ -4917,13 +5073,14 @@ def concat_batches(batches: Sequence[ProcessBatch], *, order: Optional[torch.Ten
         s0=b0.s0,
         dmax=b0.dmax,
         seed=seed_m,
+        mech_groups=mg_merged,
         faults=faults_m,
         cap=cap_m,
         row_perm=row_perm,
         mv_perm=mv_perm,
         blind=b0.blind,
-        row_names=b0.row_names,
-        mv_names=b0.mv_names,
+        row_names=row_names_out,
+        mv_names=mv_names_out,
         family_id=fid_m,
         meta=meta_out,
     )

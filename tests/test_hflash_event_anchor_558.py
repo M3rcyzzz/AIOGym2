@@ -1200,3 +1200,190 @@ def test_issue_558_chronological_violation_recovery_ordering_seed_12347_unit_23(
     assert fp["sustained_recovery"] == 1
     assert fp["held_at_horizon_end"] == 1
     assert fp["relapse_count"] == 0
+
+
+def test_issue_558_item2_true_per_port_fault_attribution_excstr_tsp_vs_q() -> None:
+    """#558 (16:26:16Z Item 2): Exact `excstr` (`b=8`, `Tsp: explicit_inner_pi`, `q: direct_actuator`)
+    per-port fault & cap attribution test!
+      - `Tsp`-only 4-tick slew-degrade fault -> `explicit_inner_pi=8, direct_actuator=0`
+      - `q`-only 4-tick slew-degrade fault   -> `explicit_inner_pi=0, direct_actuator=8`
+      - Pure CV sensor fault                 -> `explicit_inner_pi=0, direct_actuator=0, sensor_cv_only=8`
+      - `plant_background_by_port_execution_mode` preserves the plant-presence `[8, 8]` background explicitly
+      - Works under per-unit `g.chan` + `mv_perm` shuffling, `fork(2)` parity, `CapSpec`, and legacy `--resume`!
+    """
+    cfg = M4Config(size="tiny", window=16, patch=8, refresh=8, fast=5, archive=0, deadband=0.0)
+
+    def _run_excstr_port_fault(
+        target_port: str,
+        *,
+        permute_slots: bool = True,
+        fork_g: int = 1,
+    ) -> tuple[dict, dict]:
+        env = HflashMechArena(
+            cfg,
+            b=8,
+            plant_name="excstr",
+            seed=55820,
+            device="cpu",
+            steps=16,
+            history="cold_start",
+            permute_slots=permute_slots,
+            quiet=True,
+        )
+        g = env._batch.mech_groups[0]
+        w_names = [w["name"] for w in g.m.plants[0].ws]
+        tsp_w = w_names.index("Tsp")
+        q_w = w_names.index("q")
+        tsp_ch = g.chan[:, tsp_w]
+        q_ch = g.chan[:, q_w]
+        # Verify per-unit channel shuffling actually placed Tsp on different canonical slots across units!
+        assert len(set(tsp_ch.tolist())) == 2
+
+        if target_port in ("Tsp", "q"):
+            ch_idx = tsp_ch if target_port == "Tsp" else q_ch
+            fs = FaultSpec.from_single(
+                batch_size=8,
+                ncv=env.c,
+                nmv=env.m,
+                kind="slew_degrade",
+                k0=env.w + 2,
+                dur=4,
+                mv_idx=ch_idx,
+                param=0.25,
+                active=True,
+            )
+        else:
+            assert target_port == "sensor_cv_only"
+            fs = FaultSpec.from_single(
+                batch_size=8,
+                ncv=env.c,
+                nmv=env.m,
+                kind="bad",
+                k0=env.w + 2,
+                dur=4,
+                row_idx=0,
+                active=True,
+            )
+        env._batch = env._batch.with_faults(fs)
+        env._init_shadow_event_tracking()
+        if fork_g > 1:
+            env.fork(fork_g)
+        n_traj = 8 * fork_g
+        for _ in range(16):
+            env.step(torch.zeros(n_traj, env.m))
+        cov = env.shadow_event_coverage(updated_mask=torch.ones(n_traj, dtype=torch.bool))
+        totals = _blank_dynamic_event_totals()
+        merge_dynamic_event_coverage(totals, cov)
+        ser = json.loads(json.dumps(serialize_dynamic_event_coverage(totals), allow_nan=False))
+        return cov, ser
+
+    # 1. Tsp-only 4-tick slew-degrade fault (b=8, permute_slots=True & False): [8, 0]
+    for perm in (True, False):
+        cov_tsp, ser_tsp = _run_excstr_port_fault("Tsp", permute_slots=perm)
+        flt_aff = cov_tsp["by_mechanism_group"]["faults"]["affected_by_port_execution_mode"]
+        flt_bg = cov_tsp["by_mechanism_group"]["faults"]["plant_background_by_port_execution_mode"]
+        for key in ("generated", "handover_alive", "time_overlap", "triggered", "fault_slots_scheduled", "fault_slots_triggered"):
+            assert flt_aff["explicit_inner_pi"][key] == 8, f"Tsp-only perm={perm} explicit_inner_pi.{key}"
+            assert flt_aff["direct_actuator"][key] == 0, f"Tsp-only perm={perm} direct_actuator.{key}"
+        assert "sensor_cv_only" not in flt_aff
+        assert flt_bg["explicit_inner_pi"]["triggered"] == 8 and flt_bg["explicit_inner_pi"]["attribution_scope"] == "plant_background"
+        assert flt_bg["direct_actuator"]["triggered"] == 8 and flt_bg["direct_actuator"]["attribution_scope"] == "plant_background"
+
+        ser_pm = ser_tsp["by_mechanism_group"]["faults"]["by_port_execution_mode"]
+        ser_bg = ser_tsp["by_mechanism_group"]["faults"]["plant_background_by_port_execution_mode"]
+        assert [ser_pm["explicit_inner_pi"]["triggered"], ser_pm["direct_actuator"]["triggered"]] == [8, 0]
+        assert [ser_pm["explicit_inner_pi"]["generated"], ser_pm["direct_actuator"]["generated"]] == [8, 0]
+        assert [ser_pm["explicit_inner_pi"]["handover_alive"], ser_pm["direct_actuator"]["handover_alive"]] == [8, 0]
+        assert [ser_pm["explicit_inner_pi"]["time_overlap"], ser_pm["direct_actuator"]["time_overlap"]] == [8, 0]
+        assert ser_pm["explicit_inner_pi"]["attribution_scope"] == "affected_ports"
+        assert ser_pm["direct_actuator"]["batches"] == 0 and ser_pm["direct_actuator"]["ports_observed"] == 0
+        assert [ser_bg["explicit_inner_pi"]["triggered"], ser_bg["direct_actuator"]["triggered"]] == [8, 8]
+        assert ser_bg["direct_actuator"]["attribution_scope"] == "plant_background"
+
+    # 2. q-only 4-tick slew-degrade fault (b=8, permute_slots=True & False): [0, 8]
+    for perm in (True, False):
+        cov_q, ser_q = _run_excstr_port_fault("q", permute_slots=perm)
+        flt_aff = cov_q["by_mechanism_group"]["faults"]["affected_by_port_execution_mode"]
+        for key in ("generated", "handover_alive", "time_overlap", "triggered", "fault_slots_scheduled", "fault_slots_triggered"):
+            assert flt_aff["explicit_inner_pi"][key] == 0, f"q-only perm={perm} explicit_inner_pi.{key}"
+            assert flt_aff["direct_actuator"][key] == 8, f"q-only perm={perm} direct_actuator.{key}"
+        ser_pm = ser_q["by_mechanism_group"]["faults"]["by_port_execution_mode"]
+        ser_bg = ser_q["by_mechanism_group"]["faults"]["plant_background_by_port_execution_mode"]
+        assert [ser_pm["explicit_inner_pi"]["triggered"], ser_pm["direct_actuator"]["triggered"]] == [0, 8]
+        assert [ser_pm["explicit_inner_pi"]["generated"], ser_pm["direct_actuator"]["generated"]] == [0, 8]
+        assert [ser_pm["explicit_inner_pi"]["handover_alive"], ser_pm["direct_actuator"]["handover_alive"]] == [0, 8]
+        assert [ser_pm["explicit_inner_pi"]["time_overlap"], ser_pm["direct_actuator"]["time_overlap"]] == [0, 8]
+        assert ser_pm["explicit_inner_pi"]["batches"] == 0 and ser_pm["explicit_inner_pi"]["ports_observed"] == 0
+        assert [ser_bg["explicit_inner_pi"]["triggered"], ser_bg["direct_actuator"]["triggered"]] == [8, 8]
+
+    # 3. Pure CV sensor fault on excstr -> NEVER fabricates an MV port fault; attributed to `sensor_cv_only`!
+    cov_cv, ser_cv = _run_excstr_port_fault("sensor_cv_only", permute_slots=True)
+    cv_aff = cov_cv["by_mechanism_group"]["faults"]["affected_by_port_execution_mode"]
+    assert cv_aff["explicit_inner_pi"]["triggered"] == 0 and cv_aff["explicit_inner_pi"]["generated"] == 0
+    assert cv_aff["direct_actuator"]["triggered"] == 0 and cv_aff["direct_actuator"]["generated"] == 0
+    assert cv_aff["sensor_cv_only"]["triggered"] == 8 and cv_aff["sensor_cv_only"]["generated"] == 8
+    ser_cv_pm = ser_cv["by_mechanism_group"]["faults"]["by_port_execution_mode"]
+    assert ser_cv_pm["explicit_inner_pi"]["triggered"] == 0
+    assert ser_cv_pm["direct_actuator"]["triggered"] == 0
+    assert ser_cv_pm["sensor_cv_only"]["triggered"] == 8
+    assert ser_cv_pm["sensor_cv_only"]["attribution_scope"] == "sensor_cv_only"
+    assert set(ser_cv["by_port_execution_mode"].keys()).issubset(set(PORT_EXECUTION_MODES))
+
+    # 4. fork(2) parity on Tsp-only fault -> [16, 0]
+    _, ser_fork = _run_excstr_port_fault("Tsp", permute_slots=True, fork_g=2)
+    sf_pm = ser_fork["by_mechanism_group"]["faults"]["by_port_execution_mode"]
+    assert [sf_pm["explicit_inner_pi"]["triggered"], sf_pm["direct_actuator"]["triggered"]] == [16, 0]
+
+    # 5. CapSpec per-port attribution on excstr: Tsp-only cap vs q-only cap -> [8, 0] vs [0, 8]
+    for target_port, expected_pair in (("Tsp", [8, 0]), ("q", [0, 8])):
+        env_c = HflashMechArena(
+            cfg, b=8, plant_name="excstr", seed=55821, device="cpu", steps=12,
+            history="cold_start", permute_slots=True, quiet=True,
+        )
+        g_c = env_c._batch.mech_groups[0]
+        w_names = [w["name"] for w in g_c.m.plants[0].ws]
+        ch_idx = g_c.chan[:, w_names.index(target_port)]
+        cap_act = torch.zeros(8, env_c.m, dtype=torch.bool)
+        cap_act[torch.arange(8), ch_idx] = True
+        cap_k0 = torch.full((8, env_c.m), 2, dtype=torch.long)
+        cap_dur = torch.full((8, env_c.m), 4, dtype=torch.long)
+        cap_lo = torch.zeros(8, env_c.m, dtype=torch.float32)
+        cap_hi = torch.ones(8, env_c.m, dtype=torch.float32)
+        cap_hi[torch.arange(8), ch_idx] = (env_c._batch.start["un"][torch.arange(8), ch_idx] - 0.10).clamp(0.05, 0.85)
+        env_c._batch = env_c._batch.with_cap(
+            CapSpec(
+                active=cap_act,
+                k0=cap_k0,
+                dur=cap_dur,
+                cap_lo=cap_lo,
+                cap_hi=cap_hi,
+                expose_obs=torch.ones(8, dtype=torch.bool),
+                narrow_lim=torch.zeros(8, dtype=torch.bool),
+            )
+        )
+        env_c._init_shadow_event_tracking()
+        for _ in range(12):
+            env_c.step(torch.zeros(8, env_c.m))
+        cov_c = env_c.shadow_event_coverage(updated_mask=torch.ones(8, dtype=torch.bool))
+        tot_c = _blank_dynamic_event_totals()
+        merge_dynamic_event_coverage(tot_c, cov_c)
+        ser_c = serialize_dynamic_event_coverage(tot_c)
+        c_pm = ser_c["by_mechanism_group"]["inner_loop_cap"]["by_port_execution_mode"]
+        c_bg = ser_c["by_mechanism_group"]["inner_loop_cap"]["plant_background_by_port_execution_mode"]
+        assert [c_pm["explicit_inner_pi"]["triggered"], c_pm["direct_actuator"]["triggered"]] == expected_pair
+        assert [c_pm["explicit_inner_pi"]["generated"], c_pm["direct_actuator"]["generated"]] == expected_pair
+        assert [c_bg["explicit_inner_pi"]["triggered"], c_bg["direct_actuator"]["triggered"]] == [8, 8]
+
+    # 6. Backward-compatible --resume from legacy checkpoint totals missing `plant_background_port_execution_modes`
+    legacy_totals = {
+        "batches_observed": 1,
+        "batches_by_execution_fidelity": {"exact_ode_inner_loop": 1},
+        "groups": {gn: {"batches": 0, "fidelities": {}, "port_execution_modes": {}} for gn in SHADOW_MECHANISM_GROUPS},
+    }
+    cov_tsp_res, _ = _run_excstr_port_fault("Tsp", permute_slots=True)
+    merge_dynamic_event_coverage(legacy_totals, cov_tsp_res)
+    ser_res = json.loads(json.dumps(serialize_dynamic_event_coverage(legacy_totals), allow_nan=False))
+    res_pm = ser_res["by_mechanism_group"]["faults"]["by_port_execution_mode"]
+    res_bg = ser_res["by_mechanism_group"]["faults"]["plant_background_by_port_execution_mode"]
+    assert [res_pm["explicit_inner_pi"]["triggered"], res_pm["direct_actuator"]["triggered"]] == [8, 0]
+    assert [res_bg["explicit_inner_pi"]["triggered"], res_bg["direct_actuator"]["triggered"]] == [8, 8]

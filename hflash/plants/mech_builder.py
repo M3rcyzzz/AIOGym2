@@ -217,6 +217,8 @@ def _meta(plants: Sequence[Plant], nw: int, ny: int) -> dict[str, torch.Tensor]:
         thi=z(ny, 1.0),
         olo=z(ny, -math.inf),
         ohi=z(ny, math.inf),
+        decl_lo=z(ny, -math.inf),
+        decl_hi=z(ny, math.inf),
         plo=z(max_np),
         phi=z(max_np),
         pev=z(max_np),
@@ -237,6 +239,7 @@ def _meta(plants: Sequence[Plant], nw: int, ny: int) -> dict[str, torch.Tensor]:
             t["tlo"][i, j], t["thi"][i, j] = o.get("target", o["range"])
             lo_v = float(o.get("lo", -math.inf))
             hi_v = float(o.get("hi", math.inf))
+            t["decl_lo"][i, j], t["decl_hi"][i, j] = lo_v, hi_v
             if o.get("trip") is not None:
                 tr_lo, tr_hi = float(o["trip"][0]), float(o["trip"][1])
                 if not math.isfinite(lo_v) and math.isfinite(tr_lo):
@@ -491,27 +494,81 @@ class MechGroup:
         mv_sc = self.chans(t["wscale"], 1.0)[:, :NMV]
         return cv_off, cv_sc, mv_off, mv_sc
 
-    def channel_names(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
-        """Return physical channel names `(row_names, mv_names)` for episode 0."""
+    def channel_names(self, episode: int = 0) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Return physical channel names `(row_names, mv_names)` for episode `episode`."""
         NCV, NMV, ND, _, _, _ = self.dims
-        plant0 = self.M.plants[int(self.t["pid"][0])]
+        ep = int(episode)
+        plant_e = self.M.plants[int(self.t["pid"][ep])]
         rnames = [f"cv_{i}" for i in range(NCV)]
         mnames = [f"mv_{j}" for j in range(NMV)]
-        orow0 = self.t["orow"][0].tolist()
-        chan0 = self.t["chan"][0].tolist()
-        for j, o in enumerate(plant0.ys):
-            r = orow0[j]
+        orow_e = self.t["orow"][ep].tolist()
+        chan_e = self.t["chan"][ep].tolist()
+        for j, o in enumerate(plant_e.ys):
+            r = orow_e[j]
             if r < NCV:
                 rnames[r] = str(o["name"])
-        for j, w in enumerate(plant0.ws):
-            c_idx = chan0[j]
+        for j, w in enumerate(plant_e.ws):
+            c_idx = chan_e[j]
             if w["kind"] == "mv" and c_idx < NMV:
                 mnames[c_idx] = str(w["name"])
             elif w["kind"] == "load" and w.get("measured") and NMV <= c_idx < NMV + ND:
-                dv_slot = int(self.t["nm"][0]) + int(self.t["nz"][0]) + (c_idx - NMV)
+                dv_slot = int(self.t["nm"][ep]) + int(self.t["nz"][ep]) + (c_idx - NMV)
                 if dv_slot < NCV:
                     rnames[dv_slot] = str(w["name"])
         return tuple(rnames), tuple(mnames)
+
+    def channel_units(self, episode: int = 0) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Return physical engineering unit strings `(row_units, mv_units)` for episode `episode`."""
+        NCV, NMV, ND, _, _, _ = self.dims
+        ep = int(episode)
+        plant_e = self.M.plants[int(self.t["pid"][ep])]
+        runits = ["" for _ in range(NCV)]
+        munits = ["" for _ in range(NMV)]
+        orow_e = self.t["orow"][ep].tolist()
+        chan_e = self.t["chan"][ep].tolist()
+        for j, o in enumerate(plant_e.ys):
+            r = orow_e[j]
+            if r < NCV:
+                runits[r] = str(o.get("unit", ""))
+        for j, w in enumerate(plant_e.ws):
+            c_idx = chan_e[j]
+            if w["kind"] == "mv" and c_idx < NMV:
+                munits[c_idx] = str(w.get("unit", ""))
+            elif w["kind"] == "load" and w.get("measured") and NMV <= c_idx < NMV + ND:
+                dv_slot = int(self.t["nm"][ep]) + int(self.t["nz"][ep]) + (c_idx - NMV)
+                if dv_slot < NCV:
+                    runits[dv_slot] = str(w.get("unit", ""))
+        return tuple(runits), tuple(munits)
+
+    def declared_cv_limits(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return `(declared_cv_lo, declared_cv_hi)` `(k, NCV)` in physical units aligned to canonical CV slots."""
+        trk, zon, _, _, _, _ = self.masks()
+        decl_lo_raw = self.rows(self.t["decl_lo"], -math.inf)
+        decl_hi_raw = self.rows(self.t["decl_hi"], math.inf)
+        zon_lo = self.rows(self.t["olo"], -math.inf)
+        zon_hi = self.rows(self.t["ohi"], math.inf)
+        neg_inf = torch.full_like(decl_lo_raw, -math.inf)
+        pos_inf = torch.full_like(decl_hi_raw, math.inf)
+        dlo = torch.where(trk > 0, decl_lo_raw, torch.where(zon > 0, zon_lo, neg_inf))
+        dhi = torch.where(trk > 0, decl_hi_raw, torch.where(zon > 0, zon_hi, pos_inf))
+        return dlo, dhi
+
+    def track_limit_bounds_norm(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return `(lo_norm, hi_norm, has_lo, has_hi)` `(k, NCV)` for tracked CVs with declared `lo`/`hi`."""
+        trk, _, _, _, _, _ = self.masks()
+        trk_b = trk > 0
+        decl_lo = self.rows(self.t["decl_lo"], -math.inf)
+        decl_hi = self.rows(self.t["decl_hi"], math.inf)
+        rlo = self.rows(self.t["rlo"], 0.0)
+        rhi = self.rows(self.t["rhi"], 1.0)
+        rspan = (rhi - rlo).clamp_min(1e-12)
+        has_lo = trk_b & torch.isfinite(decl_lo)
+        has_hi = trk_b & torch.isfinite(decl_hi)
+        lo_clip = torch.minimum(torch.maximum(torch.where(has_lo, decl_lo, rlo), rlo), rhi)
+        hi_clip = torch.minimum(torch.maximum(torch.where(has_hi, decl_hi, rhi), rlo), rhi)
+        lo_norm = ((lo_clip - rlo) / rspan).clamp(0.0, 1.0)
+        hi_norm = ((hi_clip - rlo) / rspan).clamp(0.0, 1.0)
+        return lo_norm, hi_norm, has_lo, has_hi
 
     def model(self, q: Mapping[str, torch.Tensor], x: torch.Tensor, w: torch.Tensor, mp: torch.Tensor):
         NCV, NMV, _, _, _, NU = self.dims
@@ -1302,6 +1359,7 @@ def _assemble_mech_batch(
     u_anchor_override: Optional[torch.Tensor] = None,
     q_anchor_override: Optional[torch.Tensor] = None,
     fast_train: bool = False,
+    preserve_track_limits: bool = False,
 ) -> ProcessBatch:
     NCV, NMV, ND, NQ, NDQ, NU = PR.sizes_of(dims)
     cat = lambda xs: {q: torch.cat([x[q] for x in xs]) for q in xs[0]} if isinstance(xs[0], dict) else torch.cat(xs)  # noqa: E731
@@ -1328,6 +1386,25 @@ def _assemble_mech_batch(
     lay, _ = pack_layout(p0, seg_fields)
     P_flat = to(torch.stack([flatten_fields(p, seg_fields) for p in segs], 1))
     tasks = [PR.task_arrays(p, t) for p, t in zip(segs, tgts)]
+    decl_lo_all = torch.cat([g.declared_cv_limits()[0] for g in groups], 0)
+    decl_hi_all = torch.cat([g.declared_cv_limits()[1] for g in groups], 0)
+    if preserve_track_limits:
+        trk_lo_n_parts, trk_hi_n_parts, trk_hlo_parts, trk_hhi_parts = [], [], [], []
+        for g in groups:
+            ln, hn, hlo, hhi = g.track_limit_bounds_norm()
+            trk_lo_n_parts.append(ln)
+            trk_hi_n_parts.append(hn)
+            trk_hlo_parts.append(hlo)
+            trk_hhi_parts.append(hhi)
+        trk_lo_n = torch.cat(trk_lo_n_parts, 0)
+        trk_hi_n = torch.cat(trk_hi_n_parts, 0)
+        trk_has_lo = torch.cat(trk_hlo_parts, 0)
+        trk_has_hi = torch.cat(trk_hhi_parts, 0)
+        for tk in tasks:
+            tk["lo"] = torch.where(trk_has_lo, trk_lo_n, tk["lo"])
+            tk["hi"] = torch.where(trk_has_hi, trk_hi_n, tk["hi"])
+            tk["plo"] = torch.where(trk_has_lo, trk_lo_n, tk["plo"])
+            tk["phi"] = torch.where(trk_has_hi, trk_hi_n, tk["phi"])
     hold_k = (seg_k + PR.compute_allowances(segs, infos, tasks, field, seg_k, kinds, ramp)).to(dev)
     tlay, _ = pack_layout(tasks[0], PR.TASK_FIELDS)
     T_flat = to(torch.stack([flatten_fields(t, PR.TASK_FIELDS) for t in tasks], 1))
@@ -1386,6 +1463,10 @@ def _assemble_mech_batch(
     max_nx = max((g.M.nx for g in groups), default=1)
     mx = torch.zeros(n, max_nx, dtype=dtype, device=dev)
     plant_names_per_ep: list[str] = []
+    unit_row_names: list[tuple[str, ...]] = []
+    unit_mv_names: list[tuple[str, ...]] = []
+    unit_row_units: list[tuple[str, ...]] = []
+    unit_mv_units: list[tuple[str, ...]] = []
     cv_offs, cv_scs, mv_offs, mv_scs = [], [], [], []
     for g, (a_off, gP, gxs, _) in zip(groups, parts):
         t = g.t
@@ -1409,6 +1490,13 @@ def _assemble_mech_batch(
         )
         mx[idx_g, : g.M.nx] = x0_g
         plant_names_per_ep.extend(g.M.plants[int(pid_i)].name for pid_i in t["pid"].tolist())
+        for ep_local in range(g.k):
+            rn_ep, mn_ep = g.channel_names(ep_local)
+            ru_ep, mu_ep = g.channel_units(ep_local)
+            unit_row_names.append(rn_ep)
+            unit_mv_names.append(mn_ep)
+            unit_row_units.append(ru_ep)
+            unit_mv_units.append(mu_ep)
         co, cs, mo, ms = g.physical_affine()
         cv_offs.append(co)
         cv_scs.append(cs)
@@ -1476,6 +1564,7 @@ def _assemble_mech_batch(
         u_anchor=u_anc.cpu() if u_anc is not None else None,
         q_anchor=q_anc.cpu() if q_anc is not None else None,
         fast_train=bool(fast_train),
+        preserve_track_limits=bool(preserve_track_limits),
     )
 
     fault_parts: list[FaultSpec] = []
@@ -1522,6 +1611,14 @@ def _assemble_mech_batch(
         mv_names=mnames,
         meta=dict(
             plant_names=tuple(plant_names_per_ep),
+            unit_plant_names=tuple(plant_names_per_ep),
+            unit_row_names=tuple(unit_row_names),
+            unit_mv_names=tuple(unit_mv_names),
+            unit_row_units=tuple(unit_row_units),
+            unit_mv_units=tuple(unit_mv_units),
+            declared_cv_lo=to(decl_lo_all),
+            declared_cv_hi=to(decl_hi_all),
+            preserve_track_limits=bool(preserve_track_limits),
             phys_map=phys_map,
             mech_tail=mech_tail,
             window=window_idx,
@@ -1590,6 +1687,7 @@ def build_mech(
     faults_prob: float = 0.0,
     periodic_disturbance: bool = False,
     fast_train: bool = False,
+    preserve_track_limits: bool = False,
 ) -> ProcessBatch:
     """Wrap any 1..38+ registered mechanistic plant families into a standard `ProcessBatch`."""
     if n < 1:
@@ -1685,6 +1783,7 @@ def build_mech(
         actuator_fault_prob=actuator_fault_prob,
         faults_prob=faults_prob,
         fast_train=fast_train,
+        preserve_track_limits=bool(preserve_track_limits),
     )
 
 
@@ -1774,6 +1873,7 @@ def next_mech_window(
         u_anchor_override=mt.get("u_anchor"),
         q_anchor_override=mt.get("q_anchor"),
         fast_train=bool(mt.get("fast_train", False)),
+        preserve_track_limits=bool(mt.get("preserve_track_limits", False)),
     )
 
 
@@ -1826,6 +1926,48 @@ def _unpack_sparse_segments(
     return out
 
 
+def _declared_cv_limits_from_mech_groups(
+    n: int,
+    ncv: int,
+    mgs: Sequence[MechGroupRuntime],
+    c: Mapping[str, torch.Tensor],
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reconstruct `(declared_cv_lo, declared_cv_hi)` `(n, ncv)` in physical units from thawed `MechGroupRuntime`s."""
+    decl_lo = torch.full((n, ncv), -math.inf, dtype=dtype, device=device)
+    decl_hi = torch.full((n, ncv), math.inf, dtype=dtype, device=device)
+    trk_b = c["trk"].detach().cpu() > 0.5 if "trk" in c else None
+    zon_b = c["zon"].detach().cpu() > 0.5 if "zon" in c else None
+    for g in mgs:
+        idx_l = g.idx.detach().cpu().tolist()
+        pid_l = g.m.pid.detach().cpu().tolist()
+        orow_l = g.orow.detach().cpu().tolist()
+        for loc_i, (u_i, pid_i) in enumerate(zip(idx_l, pid_l)):
+            pl = g.m.plants[int(pid_i)]
+            orow_u = orow_l[loc_i]
+            for j, o in enumerate(pl.ys):
+                if o.get("dv"):
+                    continue
+                r = int(orow_u[j])
+                if r >= ncv:
+                    continue
+                lo_v = float(o.get("lo", -math.inf))
+                hi_v = float(o.get("hi", math.inf))
+                is_zon = bool(zon_b[u_i, r].item()) if zon_b is not None else (not bool(o.get("track")))
+                is_trk = bool(trk_b[u_i, r].item()) if trk_b is not None else bool(o.get("track"))
+                if is_zon and o.get("trip") is not None:
+                    tr_lo, tr_hi = float(o["trip"][0]), float(o["trip"][1])
+                    if not math.isfinite(lo_v) and math.isfinite(tr_lo):
+                        lo_v = tr_lo + 2.0 * float(o["band"])
+                    if not math.isfinite(hi_v) and math.isfinite(tr_hi):
+                        hi_v = tr_hi - 2.0 * float(o["band"])
+                if is_trk or is_zon:
+                    decl_lo[u_i, r] = lo_v
+                    decl_hi[u_i, r] = hi_v
+    return decl_lo, decl_hi
+
+
 def freeze_mech(
     batches: Union[ProcessBatch, Sequence[ProcessBatch]],
     path: Union[str, pathlib.Path],
@@ -1838,6 +1980,8 @@ def freeze_mech(
     equipment parameters `P`, initial states `x0`, and lossless sparse-change shell segment tensors.
     64 plants x 8 segments typically serializes to 150-400 KB (well under 1.5 MB).
     """
+    from hflash.plants.compositional_mech import compositional_plant_descriptor
+
     is_list = not isinstance(batches, ProcessBatch)
     blist: list[ProcessBatch] = list(batches) if is_list else [batches]  # type: ignore[arg-type]
     if not blist:
@@ -1845,6 +1989,7 @@ def freeze_mech(
 
     arrays: dict[str, np.ndarray] = {}
     plant_fps: dict[str, str] = {}
+    plant_generators: dict[str, dict[str, Any]] = {}
     batch_headers: list[dict[str, Any]] = []
 
     for bi, b in enumerate(blist):
@@ -1907,6 +2052,14 @@ def freeze_mech(
                         f"freeze_mech encountered multiple distinct Plant instances sharing name {q.name!r}"
                     )
                 plant_fps[q.name] = fp
+                gen_desc = compositional_plant_descriptor(q, batch_meta=b.meta)
+                if gen_desc is not None:
+                    prev_desc = plant_generators.get(q.name)
+                    if prev_desc is not None and prev_desc["plant_fingerprint"] != gen_desc["plant_fingerprint"]:
+                        raise ValueError(
+                            f"freeze_mech encountered conflicting compositional descriptors for plant {q.name!r}"
+                        )
+                    plant_generators[q.name] = gen_desc
             grp_headers.append(
                 dict(
                     plant_names=pnames,
@@ -1927,43 +2080,57 @@ def freeze_mech(
             arrays[f"{gpfx}P"] = g.P.detach().cpu().numpy()
             arrays[f"{gpfx}x0"] = g.x0.detach().cpu().numpy()
 
-        batch_headers.append(
-            dict(
-                n=b.n,
-                dims=[b.ncv, b.nmv, b.nd, b.nq],
-                nseg=b.nseg,
-                s0=b.s0,
-                dmax=b.dmax,
-                blind=b.blind,
-                unpaired=bool(b.meta.get("unpaired", False)),
-                dtype=_DTYPE_TO_NAME[b.dtype],
-                lay={k_: [a, e, list(s)] for k_, (a, e, s) in b.lay.items()},
-                tlay={k_: [a, e, list(s)] for k_, (a, e, s) in b.tlay.items()},
-                c_keys=c_keys,
-                s_keys=s_keys,
-                row_names=list(b.row_names),
-                mv_names=list(b.mv_names),
-                seed_is_tensor=isinstance(b.seed, torch.Tensor),
-                seed_int=0 if isinstance(b.seed, torch.Tensor) else int(b.seed),
-                has_tgt_ramp=b.tgt_ramp is not None,
-                has_row_perm=b.row_perm is not None,
-                has_mv_perm=b.mv_perm is not None,
-                has_family_id=b.family_id is not None,
-                has_faults=b.faults is not None,
-                has_cap=b.cap is not None,
-                has_phys_map=phys_map is not None,
-                plant_names=list(b.meta.get("plant_names", ())),
-                window=int(b.meta.get("window", 0)),
-                groups=grp_headers,
-            )
+        bh_entry: dict[str, Any] = dict(
+            n=b.n,
+            dims=[b.ncv, b.nmv, b.nd, b.nq],
+            nseg=b.nseg,
+            s0=b.s0,
+            dmax=b.dmax,
+            blind=b.blind,
+            unpaired=bool(b.meta.get("unpaired", False)),
+            dtype=_DTYPE_TO_NAME[b.dtype],
+            lay={k_: [a, e, list(s)] for k_, (a, e, s) in b.lay.items()},
+            tlay={k_: [a, e, list(s)] for k_, (a, e, s) in b.tlay.items()},
+            c_keys=c_keys,
+            s_keys=s_keys,
+            row_names=list(b.row_names),
+            mv_names=list(b.mv_names),
+            seed_is_tensor=isinstance(b.seed, torch.Tensor),
+            seed_int=0 if isinstance(b.seed, torch.Tensor) else int(b.seed),
+            has_tgt_ramp=b.tgt_ramp is not None,
+            has_row_perm=b.row_perm is not None,
+            has_mv_perm=b.mv_perm is not None,
+            has_family_id=b.family_id is not None,
+            has_faults=b.faults is not None,
+            has_cap=b.cap is not None,
+            has_phys_map=phys_map is not None,
+            plant_names=list(b.meta.get("plant_names", ())),
+            window=int(b.meta.get("window", 0)),
+            groups=grp_headers,
         )
+        for ukey in ("unit_row_names", "unit_mv_names", "unit_row_units", "unit_mv_units"):
+            uvals = b.meta.get(ukey)
+            if isinstance(uvals, (list, tuple)) and len(uvals) == b.n:
+                bh_entry[ukey] = [list(x) for x in uvals]
+        upnames = b.meta.get("unit_plant_names")
+        if isinstance(upnames, (list, tuple)) and len(upnames) == b.n:
+            bh_entry["unit_plant_names"] = [str(x) for x in upnames]
+        if bool(b.meta.get("preserve_track_limits", False)):
+            bh_entry["preserve_track_limits"] = True
+        if isinstance(b.meta.get("compositional_mech"), Mapping):
+            bh_entry["compositional_mech"] = json.loads(json.dumps(dict(b.meta["compositional_mech"]), default=list))
+        if isinstance(b.meta.get("conservation_spec"), Mapping):
+            bh_entry["conservation_spec"] = json.loads(json.dumps(dict(b.meta["conservation_spec"]), default=list))
+        batch_headers.append(bh_entry)
 
-    header = dict(
+    header: dict[str, Any] = dict(
         format="hflash-mech-v1",
         is_list=is_list,
         plant_fingerprints=plant_fps,
         batches=batch_headers,
     )
+    if plant_generators:
+        header["plant_generators"] = plant_generators
     if meta is not None:
         header["meta"] = dict(meta)
     arrays["__header__"] = np.frombuffer(json.dumps(header, sort_keys=True).encode("utf-8"), dtype=np.uint8)
@@ -1992,17 +2159,55 @@ def thaw_mech(
         if header.get("format") != "hflash-mech-v1":
             raise ValueError(f"Unsupported frozen mech archive format: {header.get('format')!r}")
 
-        # Rebuild & SHA-1 verify every referenced Plant once via shared resolver (#526)
+        # Rebuild & SHA-1/SHA-256 verify every referenced Plant once via shared resolver + self-describing generators (#526, #558)
         fps_expected: dict[str, str] = header["plant_fingerprints"]
+        plant_generators: dict[str, Any] = header.get("plant_generators") or {}
         plant_map: dict[str, Plant] = {}
         if fps_expected:
+            from hflash.plants.registry import REGISTRY as _BUILTIN_REGISTRY
+
             names_sorted = sorted(fps_expected.keys())
-            resolved_map = resolve_plants(
-                names_sorted,
-                plant_registry=plant_registry,
-                include_contrib=include_contrib,
-                allow_override=allow_registry_override,
-            )
+            ext_keys = set(str(k) for k in plant_registry.keys()) if plant_registry is not None else set()
+            # Always run registry collision check when caller supplies plant_registry
+            reg_or_unknown = [
+                pn for pn in names_sorted if (pn in ext_keys) or (pn in _BUILTIN_REGISTRY) or (pn not in plant_generators)
+            ]
+            resolved_map: dict[str, Plant] = {}
+            if reg_or_unknown or ext_keys:
+                resolved_map.update(
+                    resolve_plants(
+                        reg_or_unknown,
+                        plant_registry=plant_registry,
+                        include_contrib=include_contrib,
+                        allow_override=allow_registry_override,
+                    )
+                )
+            gen_needed = [pn for pn in names_sorted if pn not in resolved_map and pn in plant_generators]
+            if gen_needed or (verify_fingerprint and plant_generators):
+                from hflash.plants.compositional_mech import (
+                    compositional_plant_fingerprint,
+                    resolve_compositional_plant_from_descriptor,
+                )
+
+                for pname in gen_needed:
+                    resolved_map[pname] = resolve_compositional_plant_from_descriptor(
+                        pname,
+                        plant_generators[pname],
+                        verify_fingerprint=verify_fingerprint,
+                    )
+                if verify_fingerprint:
+                    for pname in names_sorted:
+                        if pname in plant_generators and pname not in gen_needed:
+                            desc = plant_generators[pname]
+                            exp_sha256 = desc.get("plant_fingerprint") if isinstance(desc, Mapping) else None
+                            if not isinstance(exp_sha256, str) or len(exp_sha256.strip()) != 64:
+                                raise ValueError(f"Malformed generator descriptor plant_fingerprint for {pname!r}")
+                            got_sha256 = compositional_plant_fingerprint(resolved_map[pname])
+                            if got_sha256.lower() != exp_sha256.strip().lower():
+                                raise ValueError(
+                                    f"Compositional plant_fingerprint SHA-256 mismatch for {pname!r}: "
+                                    f"archive has {exp_sha256}, resolved plant has {got_sha256}"
+                                )
             for pname in names_sorted:
                 pobj = resolved_map[pname]
                 if verify_fingerprint:
@@ -2099,6 +2304,23 @@ def thaw_mech(
                 continuable=False,
                 unpaired=bool(bh.get("unpaired", False)),
             )
+            if "unit_plant_names" in bh:
+                meta["unit_plant_names"] = tuple(str(x) for x in bh["unit_plant_names"])
+            for ukey in ("unit_row_names", "unit_mv_names", "unit_row_units", "unit_mv_units"):
+                if ukey in bh:
+                    meta[ukey] = tuple(tuple(str(x) for x in row) for row in bh[ukey])
+            if "preserve_track_limits" in bh:
+                meta["preserve_track_limits"] = bool(bh["preserve_track_limits"])
+            if "compositional_mech" in bh:
+                meta["compositional_mech"] = dict(bh["compositional_mech"])
+            if "conservation_spec" in bh:
+                meta["conservation_spec"] = dict(bh["conservation_spec"])
+            if mgs:
+                dlo_m, dhi_m = _declared_cv_limits_from_mech_groups(
+                    int(bh["n"]), int(bh["dims"][0]), mgs, c, dev, dt
+                )
+                meta["declared_cv_lo"] = dlo_m
+                meta["declared_cv_hi"] = dhi_m
             if bh["has_phys_map"]:
                 meta["phys_map"] = {
                     pk_m: _t(z[f"{pfx}pm_{pk_m}"], dt) for pk_m in ("cv_offset", "cv_scale", "mv_offset", "mv_scale")

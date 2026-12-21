@@ -20,9 +20,12 @@ disturbance channels (`dv=True`) for native feedforward & cross-loop coupling.
 from __future__ import annotations
 
 from functools import lru_cache
+import hashlib
 import itertools
-from typing import Any, Optional, Sequence, Union
+import json
+from typing import Any, Mapping, Optional, Sequence, Union
 
+import numpy as np
 import torch
 
 from hflash.core.types import DMAX, NSEG, ProcessBatch
@@ -44,6 +47,11 @@ COMPOSITIONAL_MECH_TOPOLOGIES: tuple[str, ...] = ("line", "ring", "star", "islan
 COMPOSITIONAL_TRAIN_TOPOLOGIES: tuple[str, ...] = ("line", "ring", "star", "islands")
 COMPOSITIONAL_OOD_TOPOLOGIES: tuple[str, ...] = ("tree",)
 COMPOSITIONAL_TRAIN_Z: tuple[int, ...] = (2, 3, 4)
+
+COMPOSITIONAL_GENERATOR_ID: str = "hflash.compositional_mech"
+COMPOSITIONAL_GENERATOR_VERSION: str = "1.0"
+COMPOSITIONAL_CLOCK_VERSION: str = "discrete-dt-v1"
+SUPPORTED_COMPOSITIONAL_GENERATOR_VERSIONS: tuple[str, ...] = ("1.0",)
 
 CONSERVATION_SPECS: dict[str, dict[str, Any]] = {
     "thermal": {
@@ -680,6 +688,9 @@ def build_compositional_plant(family: str, n_zones: int = 3, topology: str = "li
     plant = _BUILDERS[fam](z, topo)
     topo_meta = _topology_metadata(z, topo)
     plant.meta = {
+        "generator": COMPOSITIONAL_GENERATOR_ID,
+        "generator_version": COMPOSITIONAL_GENERATOR_VERSION,
+        "clock_version": COMPOSITIONAL_CLOCK_VERSION,
         "family": fam,
         "n_zones": z,
         "topology": topo,
@@ -687,6 +698,251 @@ def build_compositional_plant(family: str, n_zones: int = 3, topology: str = "li
         **topo_meta,
         "conservation_spec": dict(CONSERVATION_SPECS[fam]),
     }
+    return plant
+
+
+def compositional_plant_fingerprint(plant: Plant) -> str:
+    """Compute a deterministic SHA-256 structural fingerprint over equations, ports, and canonical signature."""
+    h = hashlib.sha256()
+    pmeta = getattr(plant, "meta", None)
+    topo_sig: dict[str, Any] = {}
+    if isinstance(pmeta, Mapping):
+        sub = pmeta.get("compositional_mech") if isinstance(pmeta.get("compositional_mech"), Mapping) else pmeta
+        if isinstance(sub, Mapping):
+            for k_m in ("family", "n_zones", "topology", "canonical_topology", "isomorphic_to"):
+                if k_m in sub:
+                    topo_sig[k_m] = sub[k_m]
+            if "edges" in sub:
+                topo_sig["edges"] = [[int(u), int(v)] for u, v in sub["edges"]]
+            if "canonical_signature" in sub:
+                topo_sig["canonical_signature"] = [[int(u), int(v)] for u, v in sub["canonical_signature"]]
+            if "degree_sequence" in sub:
+                topo_sig["degree_sequence"] = [int(d) for d in sub["degree_sequence"]]
+
+    def _norm_num(v: Any) -> Any:
+        if isinstance(v, float):
+            if v == float("inf"):
+                return "inf"
+            if v == float("-inf"):
+                return "-inf"
+            if v != v:
+                return "nan"
+        return v
+
+    def _norm_pair(v: Any) -> Any:
+        if v is None:
+            return None
+        return [_norm_num(float(v[0])), _norm_num(float(v[1]))]
+
+    hdr = json.dumps(
+        dict(
+            name=str(plant.name),
+            dt=float(plant.dt),
+            time_unit=float(plant.time_unit),
+            substeps=int(plant.substeps),
+            refresh=bool(plant.refresh),
+            allow_unstable=bool(getattr(plant, "allow_unstable", False)),
+            nx=int(plant.nx),
+            nw=int(plant.nw),
+            np=int(plant.np),
+            ny=int(plant.ny),
+            xs=[
+                [str(s["name"]), _norm_num(float(s["lo"])), _norm_num(float(s["hi"])), float(s["scale"]), float(s["mass"])]
+                for s in plant.xs
+            ],
+            ws=[
+                [
+                    str(w["name"]),
+                    str(w["kind"]),
+                    _norm_num(float(w["lo"])),
+                    _norm_num(float(w["hi"])),
+                    _norm_num(float(w["nom"])),
+                    _norm_num(float(w.get("slew", 0.0))),
+                    bool(w.get("measured", False)),
+                ]
+                for w in plant.ws
+            ],
+            ps=[
+                [str(p["name"]), _norm_num(float(p["nom"])), _norm_num(float(p["lo"])), _norm_num(float(p["hi"]))]
+                for p in plant.ps
+            ],
+            ys=[
+                [
+                    str(o["name"]),
+                    _norm_pair(o.get("range")),
+                    _norm_num(float(o["band"])) if o.get("band") is not None else None,
+                    _norm_num(float(o["lo"])) if o.get("lo") is not None else None,
+                    _norm_num(float(o["hi"])) if o.get("hi") is not None else None,
+                    _norm_pair(o.get("target")),
+                    _norm_pair(o.get("trip")),
+                    bool(o.get("track", False)),
+                    bool(o.get("integ", False)),
+                    bool(o.get("dv", False)),
+                ]
+                for o in plant.ys
+            ],
+            topo=topo_sig,
+        ),
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    h.update(hdr.encode("utf-8"))
+    for kind in ("f", "fj", "y"):
+        tab = plant.table(kind)
+        h.update(kind.encode("ascii"))
+        h.update(np.ascontiguousarray(tab.count, dtype=np.int64).tobytes())
+        for op_key in sorted(tab.ops.keys()):
+            h.update(f"{op_key[0]}:{op_key[1]}".encode("ascii"))
+            for arr in tab.ops[op_key]:
+                h.update(np.ascontiguousarray(arr).tobytes())
+        for out_k in sorted(tab.outs.keys()):
+            h.update(out_k.encode("ascii"))
+            h.update(np.ascontiguousarray(tab.outs[out_k]).tobytes())
+        for idx_k in sorted(tab.idx.keys()):
+            h.update(idx_k.encode("ascii"))
+            h.update(np.ascontiguousarray(tab.idx[idx_k], dtype=np.int64).tobytes())
+    return h.hexdigest()
+
+
+def compositional_plant_descriptor(
+    plant: Plant,
+    *,
+    batch_meta: Optional[Mapping[str, Any]] = None,
+) -> Optional[dict[str, Any]]:
+    """Build a self-describing JSON generator descriptor if `plant` is a compositional mech plant."""
+    sub: Optional[Mapping[str, Any]] = None
+    pmeta = getattr(plant, "meta", None)
+    if isinstance(pmeta, Mapping):
+        if isinstance(pmeta.get("compositional_mech"), Mapping):
+            sub = pmeta["compositional_mech"]
+        elif (
+            "family" in pmeta
+            and "n_zones" in pmeta
+            and "topology" in pmeta
+            and (
+                pmeta.get("generator") == COMPOSITIONAL_GENERATOR_ID
+                or pmeta.get("plant_name") == plant.name
+            )
+        ):
+            sub = pmeta
+    if sub is None and isinstance(batch_meta, Mapping):
+        b_cm = batch_meta.get("compositional_mech")
+        if isinstance(b_cm, Mapping) and "family" in b_cm and "n_zones" in b_cm and "topology" in b_cm:
+            exp_name = str(
+                b_cm.get("plant_name")
+                or f"comp_{str(b_cm['family']).strip().lower()}_{str(b_cm['topology']).strip().lower()}_{int(b_cm['n_zones'])}z"
+            )
+            if exp_name == plant.name:
+                sub = b_cm
+    if sub is None:
+        return None
+
+    fam = str(sub["family"]).strip().lower()
+    topo = str(sub["topology"]).strip().lower()
+    z = int(sub["n_zones"])
+    topo_meta = _topology_metadata(z, topo) if (topo in COMPOSITIONAL_MECH_TOPOLOGIES and 2 <= z <= 7) else {}
+    edges = sub.get("edges", topo_meta.get("edges", ()))
+    can_sig = sub.get("canonical_signature", topo_meta.get("canonical_signature", ()))
+    deg_seq = sub.get("degree_sequence", topo_meta.get("degree_sequence", ()))
+    raw_cons = sub.get("conservation_spec") or (CONSERVATION_SPECS.get(fam) if fam in CONSERVATION_SPECS else {})
+    wiring = sub.get("wiring")
+    if not isinstance(wiring, Mapping):
+        wiring = {
+            "edges": [[int(u), int(v)] for u, v in edges],
+            "canonical_signature": [[int(u), int(v)] for u, v in can_sig],
+            "degree_sequence": [int(d) for d in deg_seq],
+            "canonical_topology": str(sub.get("canonical_topology", topo_meta.get("canonical_topology", topo))),
+            "isomorphic_to": sub.get("isomorphic_to", topo_meta.get("isomorphic_to")),
+        }
+    return {
+        "generator": COMPOSITIONAL_GENERATOR_ID,
+        "generator_version": str(sub.get("generator_version", COMPOSITIONAL_GENERATOR_VERSION)),
+        "plant_name": str(plant.name),
+        "family": fam,
+        "n_zones": z,
+        "topology": topo,
+        "wiring": dict(wiring),
+        "clock_version": str(sub.get("clock_version", COMPOSITIONAL_CLOCK_VERSION)),
+        "conservation_spec": {
+            "family": str(raw_cons.get("family", fam)),
+            "conserved_quantities": [str(x) for x in raw_cons.get("conserved_quantities", ())],
+            "approximations": [str(x) for x in raw_cons.get("approximations", ())],
+            "exact_internal_conservation": bool(raw_cons.get("exact_internal_conservation", True)),
+        },
+        "plant_fingerprint": compositional_plant_fingerprint(plant),
+    }
+
+
+def resolve_compositional_plant_from_descriptor(
+    plant_name: str,
+    descriptor: Any,
+    *,
+    verify_fingerprint: bool = True,
+) -> Plant:
+    """Reconstruct a compositional `Plant` strictly from a frozen pack generator descriptor."""
+    if not isinstance(descriptor, Mapping):
+        raise ValueError(f"Invalid generator descriptor for plant {plant_name!r}: expected mapping")
+    gen = descriptor.get("generator")
+    if gen != COMPOSITIONAL_GENERATOR_ID:
+        raise ValueError(
+            f"Unsupported plant generator {gen!r} for plant {plant_name!r}; expected {COMPOSITIONAL_GENERATOR_ID!r}"
+        )
+    gen_ver = str(descriptor.get("generator_version", ""))
+    if gen_ver not in SUPPORTED_COMPOSITIONAL_GENERATOR_VERSIONS:
+        raise ValueError(
+            f"Unsupported generator_version {gen_ver!r} for plant {plant_name!r}; "
+            f"supported: {SUPPORTED_COMPOSITIONAL_GENERATOR_VERSIONS}"
+        )
+    fam = descriptor.get("family")
+    if not isinstance(fam, str) or fam.strip().lower() not in COMPOSITIONAL_MECH_FAMILIES:
+        raise ValueError(
+            f"Unsupported compositional family {fam!r} for plant {plant_name!r}; "
+            f"expected one of {COMPOSITIONAL_MECH_FAMILIES}"
+        )
+    topo = descriptor.get("topology")
+    if not isinstance(topo, str) or topo.strip().lower() not in COMPOSITIONAL_MECH_TOPOLOGIES:
+        raise ValueError(
+            f"Unsupported compositional topology {topo!r} for plant {plant_name!r}; "
+            f"expected one of {COMPOSITIONAL_MECH_TOPOLOGIES}"
+        )
+    raw_z = descriptor.get("n_zones")
+    if isinstance(raw_z, bool) or not isinstance(raw_z, int) or not (2 <= raw_z <= 7):
+        raise ValueError(
+            f"Unsupported compositional n_zones {raw_z!r} for plant {plant_name!r}; expected integer in 2..7"
+        )
+    desc_name = descriptor.get("plant_name")
+    if desc_name is not None and str(desc_name) != str(plant_name):
+        raise ValueError(
+            f"Generator descriptor plant_name {desc_name!r} does not match requested plant {plant_name!r}"
+        )
+    expected_fp = descriptor.get("plant_fingerprint")
+    if not isinstance(expected_fp, str) or len(expected_fp.strip()) != 64:
+        raise ValueError(
+            f"Missing or malformed SHA-256 plant_fingerprint in generator descriptor for plant {plant_name!r}"
+        )
+
+    plant = build_compositional_plant(fam.strip().lower(), raw_z, topo.strip().lower())
+    if plant.name != str(plant_name):
+        raise ValueError(
+            f"Reconstructed compositional plant name {plant.name!r} does not match frozen plant {plant_name!r}"
+        )
+    wiring = descriptor.get("wiring")
+    if isinstance(wiring, Mapping) and "canonical_signature" in wiring:
+        exp_sig = [[int(u), int(v)] for u, v in plant.meta["canonical_signature"]]
+        got_sig = [[int(u), int(v)] for u, v in wiring["canonical_signature"]]
+        if got_sig != exp_sig:
+            raise ValueError(
+                f"Compositional wiring canonical_signature mismatch for {plant_name!r}: "
+                f"descriptor has {got_sig}, reconstructed has {exp_sig}"
+            )
+    if verify_fingerprint:
+        actual_fp = compositional_plant_fingerprint(plant)
+        if actual_fp.lower() != expected_fp.strip().lower():
+            raise ValueError(
+                f"Compositional plant_fingerprint SHA-256 mismatch for {plant_name!r}: "
+                f"pack has {expected_fp}, reconstructed plant has {actual_fp}"
+            )
     return plant
 
 
@@ -732,6 +988,7 @@ def build_compositional_batch(
     actuator_fault_prob: float = 0.0,
     faults_prob: float = 0.0,
     fast_train: bool = True,
+    preserve_track_limits: bool = False,
 ) -> ProcessBatch:
     """Compile a variable-topology compositional network natively into a canonical `ProcessBatch`."""
     plant = build_compositional_plant(family, n_zones, topology)
@@ -754,6 +1011,7 @@ def build_compositional_batch(
         actuator_fault_prob=float(actuator_fault_prob),
         faults_prob=float(faults_prob),
         fast_train=bool(fast_train),
+        preserve_track_limits=bool(preserve_track_limits),
     )
     batch.meta["compositional_mech"] = dict(plant.meta)
     batch.meta["conservation_spec"] = dict(plant.meta["conservation_spec"])
@@ -766,10 +1024,17 @@ __all__ = [
     "COMPOSITIONAL_TRAIN_TOPOLOGIES",
     "COMPOSITIONAL_OOD_TOPOLOGIES",
     "COMPOSITIONAL_TRAIN_Z",
+    "COMPOSITIONAL_GENERATOR_ID",
+    "COMPOSITIONAL_GENERATOR_VERSION",
+    "COMPOSITIONAL_CLOCK_VERSION",
+    "SUPPORTED_COMPOSITIONAL_GENERATOR_VERSIONS",
     "CONSERVATION_SPECS",
     "canonical_graph_signature",
     "audit_compositional_topology_uniqueness",
     "build_compositional_plant",
+    "compositional_plant_fingerprint",
+    "compositional_plant_descriptor",
+    "resolve_compositional_plant_from_descriptor",
     "compositional_mech_dims",
     "build_compositional_batch",
 ]

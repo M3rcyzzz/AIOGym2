@@ -742,7 +742,11 @@ def step_linear(
         err = (yt - ref) / band * c["trk"]
         rst = c["rst"] > 0
         erc = torch.where(rst, (yt - rref) / band, err)
-        viol = ((zlo - yt).clamp_min(0.0) + (yt - zhi).clamp_min(0.0)) / band * c["zon"]
+        has_lo_lim = (c["zon"] > 0) | ((c["trk"] > 0) & (zlo > -5e5))
+        has_hi_lim = (c["zon"] > 0) | ((c["trk"] > 0) & (zhi < 5e5))
+        viol_lo = torch.where(has_lo_lim, (zlo - yt).clamp_min(0.0), torch.zeros_like(yt))
+        viol_hi = torch.where(has_hi_lim, (yt - zhi).clamp_min(0.0), torch.zeros_like(yt))
+        viol = (viol_lo + viol_hi) / band * c["prc"]
         mv_move = (u - u0) / sl_nom.clamp_min(1e-12) * mvm
         n_row = (c["trk"] + c["zon"]).sum(dim=-1).clamp_min(1.0)
         track = (t["cvw"] * erc * erc).sum(dim=-1) / n_row
@@ -810,7 +814,11 @@ def step_linear(
             mv_sat=mv_sat_next if mv_sat_next is not None else torch.zeros_like(u),
         )
 
-        outside = (((err < alo - 1.0) | (err > ahi + 1.0)) & (c["trk"] > 0)) | ((viol > ahi) & (c["zon"] > 0))
+        outside = (
+            (((err < alo - 1.0) | (err > ahi + 1.0)) & (c["trk"] > 0))
+            | ((viol > ahi) & (c["zon"] > 0))
+            | ((viol > 0.0) & (c["trk"] > 0))
+        )
         out = StepOut(
             loss=loss,
             outside=outside,

@@ -531,7 +531,13 @@ def _blank_dynamic_event_totals() -> dict[str, Any]:
         batches_by_port_execution_mode={},
         ports_by_execution_mode={},
         groups={
-            g: dict(batches=0, fidelities={}, solver_fidelities={}, port_execution_modes={})
+            g: dict(
+                batches=0,
+                fidelities={},
+                solver_fidelities={},
+                port_execution_modes={},
+                plant_background_port_execution_modes={},
+            )
             for g in SHADOW_MECHANISM_GROUPS
         },
     )
@@ -777,7 +783,14 @@ def merge_dynamic_event_coverage(totals: dict[str, Any], step_cov: Mapping[str, 
     groups_map = totals.setdefault("groups", {})
     for g_name in SHADOW_MECHANISM_GROUPS:
         g_acc = groups_map.setdefault(
-            g_name, dict(batches=0, fidelities={}, solver_fidelities={}, port_execution_modes={})
+            g_name,
+            dict(
+                batches=0,
+                fidelities={},
+                solver_fidelities={},
+                port_execution_modes={},
+                plant_background_port_execution_modes={},
+            ),
         )
         entry = by_grp.get(g_name)
         if not isinstance(entry, Mapping):
@@ -809,8 +822,45 @@ def merge_dynamic_event_coverage(totals: dict[str, Any], step_cov: Mapping[str, 
         s_acc = s_map.setdefault(entry_solver, _blank_fidelity_accum())
         _accumulate_into_event_bucket(s_acc, entry)
 
+        # Always preserve plant-presence background statistics separately (explicitly labeled as background, #558).
+        bg_pm_map = g_acc.setdefault("plant_background_port_execution_modes", {})
+        bg_pm_raw = entry.get("plant_background_by_port_execution_mode")
+        if isinstance(bg_pm_raw, Mapping) and len(bg_pm_raw) > 0:
+            for pm_k, bg_entry in bg_pm_raw.items():
+                if not isinstance(bg_entry, Mapping):
+                    continue
+                pm_key = str(pm_k)
+                pm_cnt = int(bg_entry.get("ports_observed", entry_pm_counts.get(pm_key, 0)))
+                bg_acc = bg_pm_map.setdefault(pm_key, _blank_fidelity_accum())
+                _accumulate_into_event_bucket(bg_acc, bg_entry, ports_delta=pm_cnt)
+        elif entry_pm_counts:
+            for pm_k, pm_cnt in entry_pm_counts.items():
+                bg_acc = bg_pm_map.setdefault(pm_k, _blank_fidelity_accum())
+                _accumulate_into_event_bucket(bg_acc, entry, ports_delta=pm_cnt)
+        else:
+            bg_acc = bg_pm_map.setdefault("unknown", _blank_fidelity_accum())
+            _accumulate_into_event_bucket(bg_acc, entry, ports_delta=0)
+
+        # Exact per-affected-port attribution when provided by the arena (NEVER broadcasting unit-level
+        # MV faults/caps onto unaffected sibling ports on the same plant, #558!).
         pm_map = g_acc.setdefault("port_execution_modes", {})
-        if entry_pm_counts:
+        aff_pm_raw = entry.get("affected_by_port_execution_mode")
+        if isinstance(aff_pm_raw, Mapping) and len(aff_pm_raw) > 0:
+            for pm_k, pm_entry in aff_pm_raw.items():
+                if not isinstance(pm_entry, Mapping):
+                    continue
+                pm_key = str(pm_k)
+                pm_acc = pm_map.setdefault(pm_key, _blank_fidelity_accum())
+                pm_gen_v = pm_entry.get("generated", 0)
+                pm_has_gen = (
+                    isinstance(pm_gen_v, (int, float))
+                    and not isinstance(pm_gen_v, bool)
+                    and int(pm_gen_v) > 0
+                )
+                if pm_has_gen:
+                    pm_ports_delta = int(pm_entry.get("ports_observed", pm_entry.get("affected_ports", 0)))
+                    _accumulate_into_event_bucket(pm_acc, pm_entry, ports_delta=pm_ports_delta)
+        elif entry_pm_counts:
             for pm_k, pm_cnt in entry_pm_counts.items():
                 pm_acc = pm_map.setdefault(pm_k, _blank_fidelity_accum())
                 _accumulate_into_event_bucket(pm_acc, entry, ports_delta=pm_cnt)
@@ -891,12 +941,20 @@ def _serialize_solver_accum(f_acc: Mapping[str, Any], *, plant_solver_fidelity: 
     return dict(plant_solver_fidelity=str(plant_solver_fidelity), **_serialize_event_accum_body(f_acc))
 
 
-def _serialize_port_mode_accum(f_acc: Mapping[str, Any], *, port_execution_mode: str) -> dict[str, Any]:
-    return dict(
+def _serialize_port_mode_accum(
+    f_acc: Mapping[str, Any],
+    *,
+    port_execution_mode: str,
+    attribution_scope: Optional[str] = None,
+) -> dict[str, Any]:
+    out = dict(
         port_execution_mode=str(port_execution_mode),
         ports_observed=int(f_acc.get("ports_observed", 0)),
         **_serialize_event_accum_body(f_acc),
     )
+    if attribution_scope is not None:
+        out["attribution_scope"] = str(attribution_scope)
+    return out
 
 
 def serialize_dynamic_event_coverage(totals: Mapping[str, Any]) -> dict[str, Any]:
@@ -905,6 +963,7 @@ def serialize_dynamic_event_coverage(totals: Mapping[str, Any]) -> dict[str, Any
     by_group_out: dict[str, Any] = {}
     top_by_solver: dict[str, dict[str, Any]] = {}
     top_by_port_mode: dict[str, dict[str, Any]] = {}
+    top_bg_by_port_mode: dict[str, dict[str, Any]] = {}
 
     batches_by_solver = {
         str(k): int(v) for k, v in sorted((totals.get("batches_by_solver_fidelity") or {}).items())
@@ -929,15 +988,24 @@ def serialize_dynamic_event_coverage(totals: Mapping[str, Any]) -> dict[str, Any
             ports_observed=int(ports_by_pm.get(pm_k, 0)),
             by_mechanism_group={},
         )
+        top_bg_by_port_mode[pm_k] = dict(
+            port_execution_mode=pm_k,
+            attribution_scope="plant_background",
+            batches=b_cnt,
+            ports_observed=int(ports_by_pm.get(pm_k, 0)),
+            by_mechanism_group={},
+        )
 
     for g_name in SHADOW_MECHANISM_GROUPS:
         g_acc = groups_raw.get(g_name, {}) if isinstance(groups_raw, Mapping) else {}
         f_map = g_acc.get("fidelities", {}) if isinstance(g_acc, Mapping) else {}
         s_map = g_acc.get("solver_fidelities", {}) if isinstance(g_acc, Mapping) else {}
         pm_map = g_acc.get("port_execution_modes", {}) if isinstance(g_acc, Mapping) else {}
+        bg_pm_map = g_acc.get("plant_background_port_execution_modes", {}) if isinstance(g_acc, Mapping) else {}
         fids_seen = sorted(str(f) for f in f_map.keys())
         solvers_seen = sorted(str(s) for s in s_map.keys())
         pms_seen = sorted(str(p) for p in pm_map.keys())
+        bg_pms_seen = sorted(str(p) for p in bg_pm_map.keys())
         if len(fids_seen) == 0:
             default_unk = g_name not in ("inner_loop_cap", "faults")
             is_faults = g_name == "faults"
@@ -950,6 +1018,7 @@ def serialize_dynamic_event_coverage(totals: Mapping[str, Any]) -> dict[str, Any
                 by_solver_fidelity={},
                 port_execution_modes_seen=[],
                 by_port_execution_mode={},
+                plant_background_by_port_execution_mode={},
                 batches=0,
                 generated=0,
                 handover_alive=0,
@@ -1005,15 +1074,34 @@ def serialize_dynamic_event_coverage(totals: Mapping[str, Any]) -> dict[str, Any
             sfid: _serialize_solver_accum(s_map[sfid], plant_solver_fidelity=sfid)
             for sfid in solvers_seen
         }
+        is_episodic_grp = g_name in ("inner_loop_cap", "faults")
         by_pm_ser = {
-            pm_k: _serialize_port_mode_accum(pm_map[pm_k], port_execution_mode=pm_k)
+            pm_k: _serialize_port_mode_accum(
+                pm_map[pm_k],
+                port_execution_mode=pm_k,
+                attribution_scope=(
+                    "sensor_cv_only"
+                    if pm_k == "sensor_cv_only"
+                    else ("affected_ports" if is_episodic_grp else "plant_regime")
+                ),
+            )
             for pm_k in pms_seen
+        }
+        bg_pm_ser = {
+            pm_k: _serialize_port_mode_accum(
+                bg_pm_map[pm_k],
+                port_execution_mode=pm_k,
+                attribution_scope="plant_background",
+            )
+            for pm_k in bg_pms_seen
         }
         for sfid, s_ser in by_solver_ser.items():
             top_by_solver.setdefault(
                 sfid, dict(plant_solver_fidelity=sfid, batches=int(batches_by_solver.get(sfid, 0)), by_mechanism_group={})
             )["by_mechanism_group"][g_name] = s_ser
         for pm_k, pm_ser in by_pm_ser.items():
+            if pm_k not in PORT_EXECUTION_MODES:
+                continue
             top_by_port_mode.setdefault(
                 pm_k,
                 dict(
@@ -1023,6 +1111,19 @@ def serialize_dynamic_event_coverage(totals: Mapping[str, Any]) -> dict[str, Any
                     by_mechanism_group={},
                 ),
             )["by_mechanism_group"][g_name] = pm_ser
+        for pm_k, bg_ser in bg_pm_ser.items():
+            if pm_k not in PORT_EXECUTION_MODES:
+                continue
+            top_bg_by_port_mode.setdefault(
+                pm_k,
+                dict(
+                    port_execution_mode=pm_k,
+                    attribution_scope="plant_background",
+                    batches=int(batches_by_pm.get(pm_k, 0)),
+                    ports_observed=int(ports_by_pm.get(pm_k, 0)),
+                    by_mechanism_group={},
+                ),
+            )["by_mechanism_group"][g_name] = bg_ser
 
         # Merge across fidelities for the group summary while keeping per-fidelity, per-solver, & per-port-mode breakdowns explicit.
         merged_acc = _blank_fidelity_accum()
@@ -1064,6 +1165,7 @@ def serialize_dynamic_event_coverage(totals: Mapping[str, Any]) -> dict[str, Any
         grp_ser["by_solver_fidelity"] = by_solver_ser
         grp_ser["port_execution_modes_seen"] = pms_seen
         grp_ser["by_port_execution_mode"] = by_pm_ser
+        grp_ser["plant_background_by_port_execution_mode"] = bg_pm_ser
         by_group_out[g_name] = grp_ser
 
     return dict(
@@ -1080,6 +1182,9 @@ def serialize_dynamic_event_coverage(totals: Mapping[str, Any]) -> dict[str, Any
         ports_by_execution_mode=ports_by_pm,
         by_solver_fidelity={k: top_by_solver[k] for k in sorted(top_by_solver)},
         by_port_execution_mode={k: top_by_port_mode[k] for k in sorted(top_by_port_mode)},
+        plant_background_by_port_execution_mode={
+            k: top_bg_by_port_mode[k] for k in sorted(top_bg_by_port_mode)
+        },
         by_mechanism_group=by_group_out,
     )
 
