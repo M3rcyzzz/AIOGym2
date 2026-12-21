@@ -1437,3 +1437,158 @@ def test_issue_442_handoff_channel_propagates_zone_and_price() -> None:
         Channel("v0", "%", "direct", 0.0, 100.0, 10.0, 50.0, 50.0, 5.0, 0.05, price=float("nan"))
 
 
+def test_issue_513_handoff_onesided_events_canonical_and_order_bounds() -> None:
+    """#513 regression:
+    1. 129-tick raw Event stream through `AIO.initialize` + `AIO.act` inherits the model's `spec_dim`
+       (never failing 9-col models with `_asof_with_state` hardcoded `F_SPEC_V2=7`).
+    2. `canonical_cv_range=True` preserves `lo_active`, `hi_active`, `order_lo`, `order_hi`, and
+       validation behavior identically across 6/7/9-col contracts (never silently dropping direction
+       to `(0, 0)` or bypassing legacy rejection).
+    3. Raw Event `initialize -> act` matches pre-aligned `asof()` tensor `initialize -> act` and
+       `first_actions()` bit-identically on every valid `(spec_dim, canonical_cv_range, lo_active, hi_active)`.
+    4. Instrument credible range `[lo, hi]` is separated from work-order bounds `[order_lo, order_hi]`:
+       e.g., `lo=0, hi=100, order_lo=40, lo_active=True, hi_active=False` accepts `pv=38` in SHADOW
+       while still rejecting corrupt sensor values (`pv=-1`, `pv=105`) with `NO_ACTION` (`Y:pv_ref`).
+    """
+    import pytest
+    from aio.m4.handoff import AIO, Event, asof, first_actions
+
+    torch.manual_seed(9)
+
+    def _site(l_act, h_act, *, lo=40.0, hi=60.0, order_lo=None, order_hi=None, center=None, half=None):
+        return dict(
+            revision="r1",
+            dt=1.0,
+            edges=[[[1.0, 1.0, 1.0]]],
+            fields=[
+                Channel(
+                    "Y",
+                    "C",
+                    "cv",
+                    lo,
+                    hi,
+                    15.0,
+                    center=center,
+                    half=half,
+                    step=1.0,
+                    zone=True,
+                    lo_active=l_act,
+                    hi_active=h_act,
+                    order_lo=order_lo,
+                    order_hi=order_hi,
+                ),
+                Channel("U", "pct", "direct", 0.0, 100.0, 15.0, step=5.0),
+            ],
+        )
+
+    def _tick(k: int, y: float = 50.0):
+        return [
+            Event(tag, kind, float(k), float(k), float(x), True)
+            for tag, kind, x in (
+                ("Y", "pv", y),
+                ("Y", "ref", 50.0),
+                ("U", "accepted", 50.0),
+                ("U", "actual", 50.0),
+                ("U", "authority", 1.0),
+                ("U", "ack", 1.0),
+                ("U", "requested_fraction", 0.0),
+            )
+        ]
+
+    events = sum((_tick(k) for k in range(129)), [])
+    act_tick = _tick(129)
+
+    # 1, 2, 3. Contract x canonical_cv_range x (lo_active, hi_active) matrix
+    for wo_in, ba_in, exp_sd in ((False, False, 6), (True, False, 7), (True, True, 9)):
+        cfg = M4Config(
+            size="tiny",
+            window=128,
+            archive=0,
+            deadband=0.0,
+            work_order_input=wo_in,
+            bound_active_input=ba_in,
+        )
+        assert cfg.spec_dim == exp_sd
+        net = DirectPolicy(cfg).eval()
+        with torch.no_grad():
+            net.read.weight.normal_(0.0, 0.25)
+            net.out[-1].weight.normal_(0.0, 0.25)
+
+        for canon in (False, True):
+            for l_act, h_act in ((True, False), (False, True), (True, True), (None, None)):
+                s = _site(l_act, h_act, center=48.0, half=12.0)
+                is_onesided = (l_act is False) or (h_act is False)
+                if exp_sd < 9 and is_onesided:
+                    with pytest.raises(ValueError, match="one-sided"):
+                        manifest(s, spec_dim=exp_sd, canonical_cv_range=canon)
+                    with pytest.raises(ValueError, match="one-sided"):
+                        AIO(net, device="cpu", canonical_cv_range=canon).initialize(s, events, start=0.0, n_ticks=129)
+                    continue
+
+                _, _, _, spec, _ = manifest(s, spec_dim=exp_sd, canonical_cv_range=canon)
+                if exp_sd == 9:
+                    exp_l = 0.0 if l_act is None else (1.0 if l_act else -1.0)
+                    exp_h = 0.0 if h_act is None else (1.0 if h_act else -1.0)
+                    assert spec[0, 7].item() == exp_l and spec[0, 8].item() == exp_h
+                    if l_act is False:
+                        assert spec[0, 0].item() == -16.0
+                    if h_act is False:
+                        assert spec[0, 1].item() == 16.0
+
+                # Path A: Raw 129-tick Event stream -> AIO.initialize -> AIO.act(tick 129)
+                a_ev = AIO(net, device="cpu", canonical_cv_range=canon)
+                a_ev.initialize(s, events, start=0.0, n_ticks=129)
+                d_ev = a_ev.act(act_tick, now_s=129.0)
+                assert d_ev["status"] == "SHADOW", f"unexpected status on {(exp_sd, canon, l_act, h_act)}: {d_ev}"
+
+                # Path B: Standalone asof() pre-aligned tensor -> AIO.initialize -> AIO.act(tick 129)
+                tape129, gates129, states129 = asof(s, events, 0.0, 129, return_state=True, canonical_cv_range=canon)
+                assert gates129[-1] == []
+                a_ten = AIO(net, device="cpu", canonical_cv_range=canon)
+                a_ten.initialize(s, tape129, start=0.0, state=states129[-1])
+                d_ten = a_ten.act(act_tick, now_s=129.0)
+                assert d_ten["status"] == "SHADOW"
+                assert d_ev["fraction"] == d_ten["fraction"], "Event vs tensor initialize action drift"
+
+                # Path C: first_actions() on full 130-tick asof() tape matches tick-129 act()
+                tape130, gates130 = asof(s, events + act_tick, 0.0, 130, canonical_cv_range=canon)
+                d_fa = first_actions(net, s, tape130[1:][None], [gates130[-1]], archive=False, canonical_cv_range=canon)[0]
+                assert d_fa["status"] == "SHADOW"
+                assert torch.allclose(
+                    torch.tensor(d_ev["fraction"]),
+                    torch.tensor(d_fa["fraction"]),
+                    atol=1e-6,
+                )
+
+    # 4. Separate instrument credible range [0, 100] vs one-sided work-order bound order_lo=40 (>= 40)
+    cfg9 = M4Config(size="tiny", window=128, archive=0, deadband=0.0, work_order_input=True, bound_active_input=True)
+    net9 = DirectPolicy(cfg9).eval()
+    s_sep = _site(True, False, lo=0.0, hi=100.0, order_lo=40.0)
+    for canon in (False, True):
+        _, _, _, spec_sep, _ = manifest(s_sep, spec_dim=9, canonical_cv_range=canon)
+        # center=50, half=50 -> order_lo=40 maps to (40-50)/50 = -0.20, hi unbounded = +16.0
+        assert abs(spec_sep[0, 0].item() - (-0.2)) < 1e-6
+        assert spec_sep[0, 1].item() == 16.0
+        assert spec_sep[0, 7].item() == 1.0 and spec_sep[0, 8].item() == -1.0
+
+        a_sep = AIO(net9, device="cpu", canonical_cv_range=canon)
+        a_sep.initialize(s_sep, events, start=0.0, n_ticks=129)
+        # pv=38.0 is BELOW order_lo=40.0 (needs corrective steering) yet VALID inside thermometer [0, 100]!
+        d_38 = a_sep.act(_tick(129, y=38.0), now_s=129.0)
+        assert d_38["status"] == "SHADOW", f"pv=38 inside [0,100] rejected: {d_38}"
+        # Corrupt sensor reading outside [0, 100] MUST still be rejected with Y:pv_ref!
+        d_bad_lo = a_sep.act(_tick(130, y=-5.0), now_s=130.0)
+        assert d_bad_lo["status"] == "NO_ACTION" and "Y:pv_ref" in d_bad_lo["reason"]
+        d_bad_hi = a_sep.act(_tick(131, y=105.0), now_s=131.0)
+        assert d_bad_hi["status"] == "NO_ACTION" and "Y:pv_ref" in d_bad_hi["reason"]
+
+    # Invalid order bounds rejected cleanly
+    with pytest.raises(ValueError, match="order_lo"):
+        Channel("Y", "C", "cv", 0.0, 100.0, 15.0, step=1.0, zone=True, order_lo=-1.0)
+    with pytest.raises(ValueError, match="eff_order_lo < eff_order_hi"):
+        Channel("Y", "C", "cv", 0.0, 100.0, 15.0, step=1.0, zone=True, order_lo=70.0, order_hi=60.0)
+    with pytest.raises(ValueError, match="Non-CV"):
+        Channel("U", "pct", "direct", 0.0, 100.0, 15.0, step=5.0, order_lo=10.0)
+
+
+

@@ -827,15 +827,138 @@ def test_issue_508_onesided_orders_display_invariance_and_509_masked_history_hol
         assert torch.equal(torch.stack(c_w), torch.stack(c_m)), f"Hold mismatch on {label}"
         assert torch.equal(e_warm.dead, e_mask.dead)
 
-    # Verify v45_ablate_11 uses masked_history (not t=0 cold_start) on Axis 2 for unconfounded 2x2 attribution!
+    # Verify v45_ablate_11 uses mask_history=True (not t=0 cold_start, and never overwriting incumbent history)
+    # on Axis 2 for unconfounded 2x2 attribution!
     seen_masked = 0
     for stp in range(1, 200):
         d11, _ = sample_ticket(871, stp, 1200, shapes_mode="mixed", mix_profile="v45_ablate_11")
         if d11["family"] in ("hflash_linear", "hflash_mech"):
             assert d11["history"] != "cold_start"
-            if d11["history"] == "masked_history":
+            if bool(d11.get("mask_history", False)):
                 seen_masked += 1
     assert seen_masked > 10
+
+
+def test_issue_512_ablate_2x2_preserves_incumbent_and_slice2_dims_priors() -> None:
+    """Issue #512 regression:
+    1. Across sample_ticket -> build_env for v45_ablate_{00,01,10,11}, masking history NEVER swaps
+       the pre-takeover incumbent controller (`mixed`/`random`/`pi`/`quiet`): 00 vs 01 and 10 vs 11
+       match bit-identically on incumbent, current frame `snap`, action authority `mob`, delay queue
+       `_state.buf`, fixed-action & zero-action trajectory/cost, and first termination.
+    2. On Slice 2 MIMO, 00/01 vs 10/11 preserve identical `(c, m)`, `prior`, and effective batch size.
+    """
+    from argparse import Namespace
+    from aio.m4.arena import build_env, sample_ticket
+    from aio.m4.train import effective_batch_micro
+
+    cfg = M4Config(
+        size="tiny",
+        window=32,
+        patch=8,
+        refresh=8,
+        fast=5,
+        archive=1,
+        work_order_input=True,
+        bound_active_input=True,
+        deadband=0.0,
+    )
+    args = Namespace(
+        batch=32,
+        micro=128,
+        batch_scale_large=True,
+        max_batch_16=0,
+        max_micro_16=0,
+        max_batch_24=24,
+        max_batch_48=16,
+        max_micro_24=64,
+        max_micro_48=32,
+    )
+
+    # 1. Full 1200-step ticket invariance sweep across all 4 cells (includes #512 exact steps 51, 317, 849)
+    seen_incumbents: dict[str, int] = {}
+    totals = [0, 0, 0, 0]
+    slice2_checked = 0
+    for stp in range(1, 1201):
+        tickets = [
+            sample_ticket(seed=871, step=stp, iters=12000, shapes_mode="mixed", mix_profile=f"v45_ablate_{tag}")
+            for tag in ("00", "01", "10", "11")
+        ]
+        d00, d01, d10, d11 = [d for d, _ in tickets]
+        assert len({k for _, k in tickets}) == 1, f"step {stp}: action_seed mismatch"
+        for j, (d, _) in enumerate(tickets):
+            totals[j] += effective_batch_micro(args, d)[0]
+        if d00["family"] == "physical_field" and d00["category"] == "mimo":
+            slice2_checked += 1
+            assert (d00["c"], d00["m"]) == (d10["c"], d10["m"]) == (d01["c"], d01["m"]) == (d11["c"], d11["m"])
+            assert d00["prior"] == d10["prior"] == d01["prior"] == d11["prior"]
+            assert d00["seed"] == d10["seed"] == d01["seed"] == d11["seed"]
+            assert effective_batch_micro(args, d00)[0] == effective_batch_micro(args, d10)[0]
+            assert bool(d01.get("cold_start_mask", False)) == bool(d11.get("mask_history", False))
+            assert d10["history"] == d11["history"] == "mixed"
+        else:
+            assert d00 == d10, f"step {stp}: non-Slice2 00 vs 10 mismatch"
+            assert d01 == d11, f"step {stp}: non-Slice2 01 vs 11 mismatch"
+            if d00["family"] == "hflash_mech":
+                assert d00["history"] == d01["history"], f"step {stp}: incumbent overwritten!"
+                if bool(d01.get("mask_history", False)):
+                    seen_incumbents[d00["history"]] = seen_incumbents.get(d00["history"], 0) + 1
+
+    assert slice2_checked > 100
+    assert totals[0] == totals[1] == totals[2] == totals[3], f"effective batch mismatch: {totals}"
+    assert set(seen_incumbents.keys()) == {"mixed", "random", "pi", "quiet"}, f"missing incumbents: {seen_incumbents}"
+
+    # 2. Exact sample_ticket -> build_env bit-identity on #512's steps (quiet=51, pi=317, random=849) + one mixed + one hflash_linear
+    mixed_step = next(
+        stp
+        for stp in range(1, 1201)
+        if (
+            (d0 := sample_ticket(871, stp, 12000, shapes_mode="mixed", mix_profile="v45_ablate_00")[0])["family"] == "hflash_mech"
+            and d0["history"] == "mixed"
+            and bool(sample_ticket(871, stp, 12000, shapes_mode="mixed", mix_profile="v45_ablate_01")[0].get("mask_history", False))
+        )
+    )
+    lin_step = next(
+        stp
+        for stp in range(1, 1201)
+        if (
+            sample_ticket(871, stp, 12000, shapes_mode="mixed", mix_profile="v45_ablate_10")[0]["family"] == "hflash_linear"
+            and bool(sample_ticket(871, stp, 12000, shapes_mode="mixed", mix_profile="v45_ablate_11")[0].get("mask_history", False))
+            and sample_ticket(871, stp, 12000, shapes_mode="mixed", mix_profile="v45_ablate_10")[0]["c"] <= 12
+        )
+    )
+    for stp, p_a, p_b in (
+        (51, "v45_ablate_00", "v45_ablate_01"),
+        (317, "v45_ablate_00", "v45_ablate_01"),
+        (849, "v45_ablate_00", "v45_ablate_01"),
+        (mixed_step, "v45_ablate_00", "v45_ablate_01"),
+        (lin_step, "v45_ablate_10", "v45_ablate_11"),
+    ):
+        da, _ = sample_ticket(871, stp, 12000, shapes_mode="mixed", mix_profile=p_a)
+        db, _ = sample_ticket(871, stp, 12000, shapes_mode="mixed", mix_profile=p_b)
+        assert da["history"] == db["history"] and not bool(da.get("mask_history", False)) and bool(db.get("mask_history", False))
+        ea = build_env(cfg, da, batch=4, steps=16, device="cpu")
+        eb = build_env(cfg, db, batch=4, steps=16, device="cpu")
+        assert ea.history_kind == eb.history_kind and not ea.mask_history and eb.mask_history
+        assert ea._sim_k == eb._sim_k and ea._batch.nseg == eb._batch.nseg
+        assert torch.equal(ea.snap, eb.snap)
+        assert torch.equal(ea.spec, eb.spec)
+        assert torch.equal(ea.mob, eb.mob)
+        assert torch.equal(ea._state.yt, eb._state.yt)
+        assert torch.equal(ea._state.xv, eb._state.xv)
+        assert torch.equal(ea._state.buf, eb._state.buf)
+        assert ea.archive is not None and eb.archive is None
+        assert torch.equal(eb.hist, eb.hist[:, -1:].expand_as(eb.hist))
+        # Both zero-action Hold and fixed non-zero action sequence produce bit-exact trajectory & first termination
+        g_act = torch.Generator().manual_seed(512 + stp)
+        seq = [torch.zeros(4, ea.m) if t < 8 else (0.15 * torch.randn(4, ea.m, generator=g_act)) for t in range(16)]
+        for t_i, act in enumerate(seq):
+            ca, ma = ea.step(act)
+            cb, mb = eb.step(act)
+            assert torch.equal(ca, cb), f"step {stp} tick {t_i}: cost mismatch"
+            assert torch.equal(ma, mb), f"step {stp} tick {t_i}: metrics mismatch"
+            assert torch.equal(ea.dead, eb.dead), f"step {stp} tick {t_i}: termination mismatch"
+            assert torch.equal(ea.snap, eb.snap), f"step {stp} tick {t_i}: snap mismatch"
+
 
 
 
