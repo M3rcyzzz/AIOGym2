@@ -16,7 +16,7 @@ from typing import Any, Literal, Optional, Protocol, Sequence, runtime_checkable
 
 import torch
 
-from hflash.bench.loss import multi_window_loss, window_loss
+from hflash.bench.loss import WindowScoreAccumulator, multi_window_loss, window_loss
 from hflash.core.step import observe, reset, resume, step
 from hflash.core.types import BIG, HORIZON, L_FAIL, ProcessBatch, SimState
 from hflash.protocol.obs import (
@@ -57,7 +57,7 @@ class RolloutResult:
     tripped: torch.Tensor                    # (W, B) bool
     restarted: torch.Tensor                  # (W, B) bool (units restarted at rest from prior fail or trip)
     safe_pct: float                          # % of unit-windows with zero fail and zero trip
-    in_spec_pct: float                       # % of active CV-steps inside allowed band/zone limits
+    in_spec_pct: Optional[float]             # % of scored active CV-steps inside allowed band/zone (None if 0 scored steps)
     is_integrating: torch.Tensor             # (B,) bool
     pre_event_losses: Optional[torch.Tensor] = None   # (B,) float64
     post_event_losses: Optional[torch.Tensor] = None  # (B,) float64
@@ -71,6 +71,7 @@ class RolloutResult:
     window_end_states: list[tuple[torch.Tensor, torch.Tensor]] = field(default_factory=list)
     solver_audit: Optional[dict[str, Any]] = None
     task_audit: Optional[dict[str, Any]] = None
+    score_records: Optional[dict[str, Any]] = None
 
 
 def changed_k(batch: ProcessBatch) -> torch.Tensor:
@@ -153,6 +154,10 @@ def _run_stay(
     dev = batch_list[0].device
     unit_outside = torch.zeros(n, dtype=torch.float64, device=dev)
     unit_active_cv_steps = torch.zeros(n, dtype=torch.float64, device=dev)
+    unit_actual_outside = torch.zeros(n, dtype=torch.float64, device=dev)
+    unit_actual_active_cv = torch.zeros(n, dtype=torch.float64, device=dev)
+    unit_scored_steps_tot = torch.zeros(n, dtype=torch.long, device=dev)
+    unit_executed_steps_tot = torch.zeros(n, dtype=torch.long, device=dev)
     unit_tv_sum = torch.zeros(n, dtype=torch.float64, device=dev)
     unit_tv_cnt = torch.zeros(n, dtype=torch.float64, device=dev)
     first_event_step = torch.full((n,), -1, dtype=torch.long, device=dev)
@@ -195,9 +200,9 @@ def _run_stay(
             step_losses = torch.zeros(n_steps, batch.n, dtype=torch.float64, device=batch.device)
             failed_mask = torch.zeros(n_steps, batch.n, dtype=torch.bool, device=batch.device)
             tripped_mask = torch.zeros(n_steps, batch.n, dtype=torch.bool, device=batch.device)
+            win_acc = WindowScoreAccumulator.from_batch(batch, horizon=n_steps)
 
             kc = changed_k(batch)
-            active_rows_per_unit = (batch.c["trk"] + batch.c["zon"]).sum(dim=-1).to(torch.float64)
             active_mvs_per_unit = batch.c["mvm"].sum(dim=-1).to(torch.float64).clamp_min(1.0)
             slew_b = batch.c["slew"].to(torch.float64).clamp_min(1e-12)
             mvm_b = batch.c["mvm"].to(torch.float64)
@@ -238,6 +243,7 @@ def _run_stay(
                 step_losses[k] = out.loss.to(torch.float64)
                 failed_mask[k] = fail_k
                 tripped_mask[k] = trip_k
+                win_acc.update(k, out.loss, out.outside.sum(dim=-1), fail_k, trip_k)
 
                 on = k >= batch.k_first
                 on_f = on.to(torch.float64)
@@ -245,14 +251,6 @@ def _run_stay(
                 tv_k = torch.where(stopped_run, torch.zeros_like(on_f), du_norm.sum(dim=-1) / active_mvs_per_unit)
                 unit_tv_sum = unit_tv_sum + tv_k * on_f
                 unit_tv_cnt = unit_tv_cnt + on_f
-                # Stopped units count as outside on every active row for the remainder of the window
-                eff_out = torch.where(
-                    stopped_run,
-                    active_rows_per_unit,
-                    out.outside.sum(dim=-1).to(torch.float64),
-                )
-                unit_outside = unit_outside + eff_out * on_f
-                unit_active_cv_steps = unit_active_cv_steps + active_rows_per_unit * on_f
 
                 eff_loss_k = torch.where(
                     stopped_run,
@@ -288,7 +286,14 @@ def _run_stay(
                     )
 
             had_proc_yet = had_proc_yet | (kc < n_steps)
-            w_loss = window_loss(step_losses, failed_mask, tripped_mask, batch.k_first)
+            settled_w = win_acc.settle(horizon=n_steps)
+            w_loss = settled_w["unit_loss_h5"]
+            unit_outside = unit_outside + settled_w["scored_outside"]
+            unit_active_cv_steps = unit_active_cv_steps + settled_w["scored_active_cv"]
+            unit_actual_outside = unit_actual_outside + settled_w["actual_outside"]
+            unit_actual_active_cv = unit_actual_active_cv + settled_w["actual_active_cv"]
+            unit_scored_steps_tot = unit_scored_steps_tot + settled_w["scored_steps"]
+            unit_executed_steps_tot = unit_executed_steps_tot + settled_w["executed_steps"]
             win_losses_list.append(w_loss)
             win_failed_list.append(failed_mask.any(dim=0))
             win_tripped_list.append(tripped_mask.any(dim=0))
@@ -305,7 +310,38 @@ def _run_stay(
     safe_pct = 100.0 * float(safe_units.to(torch.float64).mean().item())
     total_outside = float(unit_outside.sum().item())
     total_active_cv_steps = float(unit_active_cv_steps.sum().item())
-    in_spec_pct = 100.0 * (1.0 - total_outside / max(total_active_cv_steps, 1.0)) if total_active_cv_steps > 0 else 100.0
+    in_spec_pct: Optional[float] = (
+        100.0 * (1.0 - total_outside / total_active_cv_steps) if total_active_cv_steps > 0.0 else None
+    )
+    tot_act_out = float(unit_actual_outside.sum().item())
+    tot_act_cv = float(unit_actual_active_cv.sum().item())
+    actual_in_spec_pct: Optional[float] = (
+        100.0 * (1.0 - tot_act_out / tot_act_cv) if tot_act_cv > 0.0 else None
+    )
+    unit_statuses: list[str] = []
+    any_stopped_u = (win_failed_t | win_tripped_t).any(dim=0)
+    for i in range(n):
+        if int(unit_scored_steps_tot[i].item()) > 0:
+            unit_statuses.append("scored")
+        elif bool(any_stopped_u[i].item()):
+            unit_statuses.append("failed_before_scoring")
+        else:
+            unit_statuses.append("no_scored_steps")
+    score_records = {
+        "official": {
+            "scored_steps_per_unit": unit_scored_steps_tot.detach().cpu().tolist(),
+            "outside_cv_steps": int(round(total_outside)),
+            "active_cv_steps": int(round(total_active_cv_steps)),
+            "in_spec_pct": in_spec_pct,
+            "unit_statuses": unit_statuses,
+        },
+        "actual": {
+            "executed_steps_per_unit": unit_executed_steps_tot.detach().cpu().tolist(),
+            "outside_cv_steps": int(round(tot_act_out)),
+            "active_cv_steps": int(round(tot_act_cv)),
+            "in_spec_pct": actual_in_spec_pct,
+        },
+    }
     is_integ = ((batch_list[0].c["integ"] > 0) & (batch_list[0].c["prc"] > 0)).any(dim=-1)
 
     nan_v = torch.full((n,), float("nan"), dtype=torch.float64, device=dev)
@@ -350,6 +386,7 @@ def _run_stay(
         window_end_states=win_end_states,
         solver_audit=solver_audit,
         task_audit=task_audit,
+        score_records=score_records,
     )
 
 

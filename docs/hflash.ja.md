@@ -67,16 +67,16 @@ for k in range(32):
 
 `hflash` のすべてのシナリオは **2 区分のみ** に統一されています：
 
-1. **学習（Training）**（計 39 種）：
-   - **メカニスティックシナリオ（26 族）**：第一原理 ODE/DAE プラント（`hflash.list_plants(split="train")`）。
-   - **生成シナリオ（13 種）**：実プラントの難所を網羅する手続き型 MIMO ジェネレータ（`hflash.plants.prior`）。
+1. **学習（Training）**（登録計 48 種）：
+   - **メカニスティックシナリオ（34 族）**：第一原理 ODE/DAE プラント（`hflash.list_plants(split="train")`）。
+   - **生成シナリオ（14 種）**：実プラントの難所を網羅する手続き型 MIMO ジェネレータ（`hflash.plants.prior`）。
 2. **評価（Evaluation）**（20 族メカニスティック ＋ 凍結評価トラック）：
    - **評価用メカニスティックシナリオ（20 族）** は `hflash.list_plants(split="eval")` で列挙できます（MIT 14 族、出典帰属 6 族）。学習やモデル選択での使用歴は個々の実験記録で確認してください。
    - **凍結評価スイート**：多規模 MIMO・恒久ドリフト・複合故障・無ペア盲制御・多周期カスケード（`AIOGym Bench`）。
 
-### 2.1 学習 · 生成シナリオ（13 種）と配合プリセット
+### 2.1 学習 · 生成シナリオ（14 種）と配合プリセット
 
-`hflash.plants.prior` は **13 種の生成シナリオ** を定義し、`check_operating_point` と `check_ramp_path` で運転点とランプ経路を確認します。
+`hflash.plants.prior` は **14 種の生成シナリオ**（`hflash.FAMILY_MAP_VERSION == "v1"`）を定義し、`check_operating_point` と `check_ramp_path` で運転点とランプ経路を確認します。
 
 | シナリオ名 | 対象とする実プロセスの課題 |
 |---|---|
@@ -93,6 +93,7 @@ for k in range(32):
 | `split_range_cascade` | スプリットレンジ弁、内側ループの遅れと静止摩擦 |
 | `async_lab_fouling` | 非同期分析計のサンプル保持、ドリフトと欠測 |
 | `safety_trip_unstable` | 弱い不安定モードと厳しいゾーン制約 |
+| `constraint_conflict_cascade` | 内側ループ供給制限（`CapSpec`）と回復下でのハード制約・追従競合 |
 
 ### 学習生成シナリオ配合（`hflash.MIXTURES`）と 7 軸診断スライス
 
@@ -102,17 +103,17 @@ for k in range(32):
 - `stress_ftc`：低負荷・周期外乱・複合故障を重点強化した耐故障制御配合。
 - `nodiff_curriculum`：9 種を網羅し `step_load_shock` と高難度領域を強化した、ブラックボックス Online DAgger・RL 向け配合。
 - `stage13_h5` は同じ 9 種のうち標準 MIMO・故障・負荷外乱を重点的に抽出します。
-- `universal_v3` は全 13 種を含みます。
+- `universal_v3` は 14 種のうち 13 種に正の重みを割り当てます（`constraint_conflict_cascade` は除外）。
 
 `hflash.build_val_slices_v2(seed=2_000_000)` により、長大無駄時間・境界パーキング・ゲイン反転・保存液位連鎖・周期外乱・銘柄切替・ブラインド無ペア制御の 7 軸診断スライスを一括構築できます。
 
 ---
 
-## 3. メカニスティックシナリオ一覧（学習 26 族 · 評価 20 族）
+## 3. メカニスティックシナリオ一覧（学習 34 族 · 評価 20 族）
 
-全 46 族の ODE/DAE プラントは統一されたシンボリック式エンジンでコンパイルされ、解析ヤコビアンと GPU バッチ陰解法ステップに対応します。`hflash.list_plants(split="train")` / `hflash.list_plants(split="eval")` で学習・評価別に取得でき、`include_contrib=False` で MIT ライセンスのみに限定できます。
+全 54 族の ODE/DAE プラントは統一されたシンボリック式エンジンでコンパイルされ、解析ヤコビアンと GPU バッチ陰解法ステップに対応します（最新カタログは `hflash.catalog_snapshot()` を参照）。`hflash.list_plants(split="train")` / `hflash.list_plants(split="eval")` で学習・評価別に取得でき、`include_contrib=False` で MIT ライセンスのみに限定できます。
 
-### 3.1 学習 · メカニスティックシナリオ（26 族・MIT ライセンス）
+### 3.1 学習 · メカニスティックシナリオ（34 族・MIT ライセンス）
 
 | キー | エイリアス | 分野 | `nx / nmv / ncv` | 主な動特性・難所 |
 |---|---|---|---:|---|
@@ -196,9 +197,9 @@ python -m hflash.studio --host 0.0.0.0 --port 7860 --no-browser
 ```
 
 3 つの統合ワークスペース（言語切替・物理／`±σ` 単位切替・`⌘K` クイックジャンプ対応）：
-1. **Control Room（制御室）**：左から右へ閉ループを直感表現——左に **学習（26 メカニスティック／13 生成）・評価（20 メカニスティック）** ナビゲータ、中央に主要装置の動的 ISA-101 P&ID・全装置共通のゲイン／無駄時間信号フロー図・結合行列 `K`・特権 `PhysicsState` X-Ray 遅延パイプライン可視化と同期トレンド群、右にコントローラ切替・手動バルブスライダ・6 種 `FaultSpec` リアルタイム故障注入と目標値微調整、下部に再生／単ステップ／`Next Win` 継続バーを配置（`Space` / `→` / `←` / `R` 対応）。
+1. **Control Room（制御室）**：左から右へ閉ループを直感表現——左に **学習（34 メカニスティック／14 生成）・評価（20 メカニスティック）** ナビゲータ、中央に主要装置の動的 ISA-101 P&ID・全装置共通のゲイン／無駄時間信号フロー図・結合行列 `K`・特権 `PhysicsState` X-Ray 遅延パイプライン可視化と同期トレンド群、右にコントローラ切替・手動バルブスライダ・6 種 `FaultSpec` リアルタイム故障注入と目標値微調整、下部に再生／単ステップ／`Next Win` 継続バーを配置（`Space` / `→` / `←` / `R` 対応）。
 2. **Arena（同条件比較アリーナ）**：同一シナリオ・同一シード・同一ノイズ・同一イベント上で複数コントローラを並列評価し、AIOGym Bench スコアカード、同期 P&ID リプレイ、マルチコントローラ比較曲線および厳密 RFC-8259 JSON 出力を提供。
-3. **Scenes & Audit（シナリオ＆7 関門監査）**：ワンクリックで `hflash.conform()` の 7 項目ゼロリーク監査を実行し、学習／評価・MIT のみ・トリップ有無で絞り込んだ全 46 メカニスティック、13 生成シナリオ、7 配合比率を一覧・即起動できます。
+3. **Scenes & Audit（シナリオ＆7 関門監査）**：ワンクリックで `hflash.conform()` の 7 項目ゼロリーク監査を実行し、学習／評価・MIT のみ・トリップ有無で絞り込んだ全 54 メカニスティック、14 生成シナリオ、7 配合比率を一覧・即起動できます。
 
 フロントエンド開発ソースはリポジトリ直下の `studio/`（Vite + React + TypeScript + Tailwind v4）にあり、`cd studio && npm ci && npm run build` で `hflash/studio/static/` を再生成できます。
 

@@ -282,6 +282,54 @@ PLANT_COPY: dict[str, dict[str, str]] = {
         "summary": "5-MV AC frequency inertia, integrating Li-ion BESS SOC, CHP turbine & district thermal bus.",
         "summary_zh": "5-MV 快交流频率惯量、积分锂电储能 SOC 与热电联产多能流耦合系统。",
     },
+    "plantwide_rxn_utility": {
+        "title": "Plantwide Reactor + Utility Header (12-MV)",
+        "title_zh": "全厂反应精馏与公用工程管网 (12-MV)",
+        "summary": "12-MV coupled reactor-separator-two-column complex sharing a site steam header and cooling-water basin.",
+        "summary_zh": "12-MV 耦合反应-分离-双塔综合装置，共享全厂蒸汽母管与循环冷却水池。",
+    },
+    "plantwide_dual_train": {
+        "title": "Plantwide Dual-Train Recycle Complex (16-MV)",
+        "title_zh": "全厂双列气相循环石化联合装置 (16-MV)",
+        "summary": "16-MV asymmetric dual-train petrochemical complex sharing gas-recycle header, finishing column & utilities.",
+        "summary_zh": "16-MV 非对称双列石化联合装置，通过共享气体循环母管、共精制塔与蒸汽/冷却水岛强耦合。",
+    },
+    "exothermic_cstr_direct": {
+        "title": "Direct-Actuated Exothermic CSTR (4-MV)",
+        "title_zh": "直驱放热釜式反应器 (ExCSTR 4-MV)",
+        "summary": "4-MV open-loop unstable Arrhenius CSTR actuated directly by jacket coolant flow with thermal runaway & level trips.",
+        "summary_zh": "4-MV 开环不稳定阿伦尼乌斯放热釜，夹套冷却流直驱控制，含飞温/熄灭与液位联锁。",
+    },
+    "mixing_tank_cascade": {
+        "title": "Header-Limited Mixing Tank Cascade (4-MV)",
+        "title_zh": "母管限流混流反应槽级联 (4-MV)",
+        "summary": "4-MV coupled thermal-concentration-inventory mixing tank with header-pressure-limited inner flow loops and level trips.",
+        "summary_zh": "4-MV 温度-浓度-存量耦合混流槽，母管压力限制内环流量形成硬约束与跟踪冲突及液位跳停。",
+    },
+    "district_cooling_2z": {
+        "title": "District Cooling Network (2-Zone, 7-MV)",
+        "title_zh": "区域供冷管网（2 区，7-MV）",
+        "summary": "7-MV 2-zone district cooling network with shared primary pump header, central TES thermal storage & pump trips.",
+        "summary_zh": "7-MV 两区区域供冷管网，含共享一次泵母管、中央蓄冷罐耦合与水泵过载联锁。",
+    },
+    "district_cooling_4z": {
+        "title": "District Cooling Network (4-Zone, 13-MV)",
+        "title_zh": "区域供冷管网（4 区，13-MV）",
+        "summary": "13-MV 4-zone district cooling network with shared hydraulic header bottleneck, central TES coupling & pump trips.",
+        "summary_zh": "13-MV 四区区域供冷管网，含共享水力母管瓶颈、中央蓄冷罐热耦合与泵过载联锁。",
+    },
+    "district_cooling_6z": {
+        "title": "District Cooling Network (6-Zone, 19-MV)",
+        "title_zh": "区域供冷管网（6 区，19-MV）",
+        "summary": "19-MV 6-zone large-scale district cooling network with shared supply/return headers, central TES & pump power limits.",
+        "summary_zh": "19-MV 六区大规模区域供冷管网，共享供回水母管、中央蓄冷罐与泵功率约束。",
+    },
+    "transport_inventory_net": {
+        "title": "Transport & Inventory Recycle Network (8-MV)",
+        "title_zh": "多级平推流延迟与存量循环管网 (8-MV)",
+        "summary": "8-MV multi-stage coupled transport, inventory, recycle & 3-stage plug-flow advection delay network with feed curtailment trips.",
+        "summary_zh": "8-MV 多级耦合输运、存量、循环与三级平推流传输滞后管网，含上游进料限流与液位/质量跳停。",
+    },
     # contrib_suite (6 attributed industrial benchmarks)
     "tep": {
         "title": "Tennessee Eastman Process (4-MV)",
@@ -626,7 +674,10 @@ EVENT_META: dict[int, dict[str, str]] = {
 
 
 def build_catalog_payload() -> dict[str, Any]:
-    """Build the complete static JSON catalog served by `GET /api/catalog`."""
+    """Build the complete static JSON catalog served by `GET /api/catalog`, backed by `catalog_snapshot()` (#532)."""
+    from hflash.compose import catalog_snapshot
+
+    snap = catalog_snapshot()
     plants = []
     for name, info in REGISTRY.items():
         copy = PLANT_COPY.get(name, {})
@@ -662,11 +713,12 @@ def build_catalog_payload() -> dict[str, Any]:
         )
 
     priors = []
-    for fam in FAMILIES:
+    for fam in snap["linear_families"]["names"]:
         copy = PRIOR_COPY.get(fam, {})
         priors.append(
             {
                 "id": fam,
+                "family_id": int(snap["linear_families"]["family_id_map"][fam]),
                 "split": "train",
                 "scene_kind": "gen",
                 "title": copy.get("title", fam),
@@ -677,25 +729,35 @@ def build_catalog_payload() -> dict[str, Any]:
         )
 
     mixtures = [
-        {"id": mname, "weights": {k: round(float(v), 4) for k, v in weights.items()}}
-        for mname, weights in MIXTURES.items()
+        {
+            "id": mname,
+            "weights": {k: round(float(v), 4) for k, v in m_info["weights"].items()},
+            "active_count": int(m_info["active_count"]),
+            "unused_families": list(m_info["unused_families"]),
+        }
+        for mname, m_info in snap["mixtures"].items()
     ]
 
     suites = [spec.to_dict() for spec in BENCH_SUITES.values()]
-    n_train_mech = sum(1 for p in plants if p["split"] == "train")
-    n_eval_mech = sum(1 for p in plants if p["split"] == "eval")
+    n_train_mech = int(snap["mech_plants"]["train_count"])
+    n_eval_mech = int(snap["mech_plants"]["eval_count"])
+    n_priors = int(snap["linear_families"]["count"])
 
     return {
         "schema": "hflash-studio-catalog/1.0",
+        "catalog_schema": snap["schema"],
+        "family_map_version": snap["linear_families"]["family_map_version"],
+        "obs_profiles": snap["obs_profiles"],
+        "leaderboard_suites": list(snap["bench_suites"]["leaderboard"]),
         "counts": {
-            "train": n_train_mech + len(priors),
+            "train": n_train_mech + n_priors,
             "train_mech": n_train_mech,
-            "train_gen": len(priors),
+            "train_gen": n_priors,
             "eval": n_eval_mech,
-            "plants": len(plants),
-            "priors": len(priors),
+            "plants": int(snap["mech_plants"]["total"]),
+            "priors": n_priors,
             "mixtures": len(mixtures),
-            "suites": len(suites),
+            "suites": int(snap["bench_suites"]["registered_count"]),
         },
         "plants": plants,
         "priors": priors,

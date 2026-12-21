@@ -88,7 +88,7 @@ Run `python -m hflash.bench check` or `hflash.conform()` to execute the seven ch
 | `unpaired-12x5` | Ablation | 12×5 | 64 × 8 | Blind-pairing view of `synth-12x5` (**excluded from overall mean** to avoid double counting) |
 | `cascade-2rate` | Multi-rate metadata | 12×5 | 32 × 6 | Rate metadata (1:4) only. The standard runner does not schedule the tiers. |
 
-`mech-dev` covers 18 of the 26 training families. The eight additional pretraining plants are excluded from this suite. Evaluation labels describe registry assignments only. Check each run for data used in training and model selection. TEP and TEP9 share the same process model.
+`mech-dev` remains pinned to its fixed 18 families out of the 34 registered training mechanistic plants (the 16 `pretrain_suite` additions are excluded so historical suite membership never drifts). Evaluation labels describe registry assignments only. Check each run for data used in training and model selection. TEP and TEP9 share the same process model.
 
 ---
 

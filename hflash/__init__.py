@@ -46,6 +46,8 @@ if TYPE_CHECKING:
         catalog_snapshot,
         compile_batch,
         compile_task,
+        diff_catalog_snapshots,
+        format_impact_report,
         load_task,
     )
     from hflash.control import (
@@ -118,6 +120,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "catalog_snapshot": ("hflash.compose", "catalog_snapshot"),
     "compile_batch": ("hflash.compose", "compile_batch"),
     "compile_task": ("hflash.compose", "compile_task"),
+    "diff_catalog_snapshots": ("hflash.compose", "diff_catalog_snapshots"),
+    "format_impact_report": ("hflash.compose", "format_impact_report"),
     "load_task": ("hflash.compose", "load_task"),
     "build": ("hflash.plants", "build"),
     "build_mech": ("hflash.plants", "build_mech"),
@@ -192,6 +196,8 @@ __all__ = [
     "compile_task",
     "compute_frozen_oracle_anchor",
     "conform",
+    "diff_catalog_snapshots",
+    "format_impact_report",
     "freeze_mech",
     "freeze_pack",
     "get_obs_profile",

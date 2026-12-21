@@ -247,19 +247,39 @@ def validate_mixture(
 
 def _build_mechanism_summary(
     batch: ProcessBatch,
-    dims_4: tuple[int, int, int, int],
+    dims_4: Optional[tuple[int, int, int, int]] = None,
+    *,
+    horizon: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Audit realized mechanism counts vs requested families on a constructed `ProcessBatch` (#521)."""
+    """Audit realized physical mechanisms vs base generation families on the live `ProcessBatch` (#521/#530).
+
+    Separates base family identity from physically attached mechanisms (e.g. `SupplyCapEvent` attached
+    to `standard_v2` or mechanistic `qtank`) and always reflects the current batch size `batch.n`
+    (never stale parent counts after `select_units()`).
+    """
     n = int(batch.n)
-    nmv_dim = int(dims_4[1])
-    fids = batch.family_id.detach().cpu().tolist()
+    d4 = tuple(int(x) for x in (dims_4 if dims_4 is not None else batch.dims[:4]))
+    nmv_dim = int(d4[1])
+    if batch.family_id is not None:
+        fids = batch.family_id.detach().cpu().tolist()
+        fam_names = [
+            FAMILIES[int(fi)] if 0 <= int(fi) < len(FAMILIES) else f"family_{fi}"
+            for fi in fids
+        ]
+        ccc_fid = FAMILY_IDS["constraint_conflict_cascade"]
+        ccc_mask = batch.family_id.detach().cpu() == ccc_fid
+    else:
+        pnames = batch.meta.get("plant_names")
+        if isinstance(pnames, (list, tuple)) and len(pnames) == n:
+            fam_names = [f"mech:{pn}" for pn in pnames]
+        else:
+            fam_names = ["mechanistic"] * n
+        ccc_mask = torch.zeros(n, dtype=torch.bool)
+
     req_by_fam: dict[str, int] = {}
-    for fi in fids:
-        fn = FAMILIES[int(fi)] if 0 <= int(fi) < len(FAMILIES) else f"family_{fi}"
+    for fn in fam_names:
         req_by_fam[fn] = req_by_fam.get(fn, 0) + 1
 
-    ccc_fid = FAMILY_IDS["constraint_conflict_cascade"]
-    ccc_mask = (batch.family_id.detach().cpu() == ccc_fid)
     n_ccc_req = int(ccc_mask.sum().item())
     mvm_cpu = batch.c["mvm"].detach().cpu()
     has2_cpu = (
@@ -269,18 +289,34 @@ def _build_mechanism_summary(
     )
     cap = batch.cap
     if cap is not None:
-        cap_sched = cap.active.detach().cpu().any(dim=1)
+        cap_act_cpu = cap.active.detach().cpu()
+        cap_sched = cap_act_cpu.any(dim=1)
         cap_exp = cap_sched & cap.expose_obs.detach().cpu()
         cap_nar = cap_sched & cap.narrow_lim.detach().cpu()
+        if horizon is not None:
+            h_lim = int(horizon)
+            cap_k0_cpu = cap.k0.detach().cpu()
+            cap_dur_cpu = cap.dur.detach().cpu()
+            cap_in_h = (cap_act_cpu & (cap_k0_cpu < h_lim) & ((cap_k0_cpu + cap_dur_cpu) > 0)).any(dim=1)
+            in_horizon_cnt: Optional[int] = int(cap_in_h.sum().item())
+        else:
+            in_horizon_cnt = None
     else:
         cap_sched = torch.zeros(n, dtype=torch.bool)
         cap_exp = torch.zeros(n, dtype=torch.bool)
         cap_nar = torch.zeros(n, dtype=torch.bool)
+        in_horizon_cnt = 0 if horizon is not None else None
 
+    cap_by_fam: dict[str, int] = {}
+    for i, is_on in enumerate(cap_sched.tolist()):
+        if is_on:
+            fn = fam_names[i]
+            cap_by_fam[fn] = cap_by_fam.get(fn, 0) + 1
+
+    total_sched = int(cap_sched.sum().item())
     ccc_elig = int((ccc_mask & has2_cpu).sum().item())
     ccc_sched = int((ccc_mask & cap_sched).sum().item())
-    ccc_exp = int((ccc_mask & cap_exp).sum().item())
-    ccc_nar = int((ccc_mask & cap_nar).sum().item())
+    non_ccc_sched = int(((~ccc_mask) & cap_sched).sum().item())
     ccc_degen = n_ccc_req - ccc_sched
     degen_reasons: dict[str, int] = {}
     if ccc_degen > 0:
@@ -294,22 +330,47 @@ def _build_mechanism_summary(
             if rem > 0:
                 degen_reasons["cap_not_scheduled"] = rem
 
-    return {
+    out: dict[str, Any] = {
         "generated_units": n,
-        "dims": list(dims_4),
+        "current_units": n,
+        "dims": list(d4),
+        "horizon": int(horizon) if horizon is not None else None,
         "requested_by_family": req_by_fam,
         "mechanisms": {
             "inner_loop_cap": {
-                "requested": n_ccc_req,
+                "requested": n_ccc_req + non_ccc_sched,
+                "from_constraint_conflict_family": ccc_sched,
+                "from_attached_scenario": non_ccc_sched,
+                "by_family": cap_by_fam,
                 "eligible_has2_mv": ccc_elig,
-                "scheduled": ccc_sched,
-                "exposed_obs": ccc_exp,
-                "narrow_lim": ccc_nar,
+                "scheduled": total_sched,
+                "in_horizon": in_horizon_cnt,
+                "exposed_obs": int(cap_exp.sum().item()),
+                "narrow_lim": int(cap_nar.sum().item()),
                 "degenerate": ccc_degen,
                 "degenerate_reasons": degen_reasons,
             }
         },
     }
+    if "source_generated_units" in batch.meta:
+        out["source_generated_units"] = int(batch.meta["source_generated_units"])
+    return out
+
+
+def _validate_unit_bool_mask(mask: Optional[torch.Tensor], n: int, name: str) -> Optional[torch.Tensor]:
+    if mask is None:
+        return None
+    t = mask.detach().cpu() if isinstance(mask, torch.Tensor) else torch.as_tensor(mask)
+    if t.ndim != 1 or t.shape[0] != n:
+        raise ValueError(
+            f"{name} must be a 1D per-unit mask of shape ({n},), got shape {tuple(t.shape)}. "
+            "Do not pass broadcastable (B, 1) masks; use summarize_step_mechanism_funnel() for (T, B) step masks (#521/#530)."
+        )
+    if t.dtype != torch.bool:
+        if t.is_floating_point():
+            raise ValueError(f"{name} must have boolean dtype, got {t.dtype}")
+        t = t != 0
+    return t
 
 
 def summarize_mechanism_funnel(
@@ -317,28 +378,93 @@ def summarize_mechanism_funnel(
     *,
     triggered_mask: Optional[torch.Tensor] = None,
     scored_mask: Optional[torch.Tensor] = None,
+    recovered_mask: Optional[torch.Tensor] = None,
+    horizon: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Report requested -> generated -> mechanism_present -> triggered -> scored funnel counts (#521).
+    """Report live requested -> mechanism_present -> in_horizon -> triggered -> scored -> recovered counts (#521/#530).
 
-    Never filters out failed units by controller performance; degenerate controls stay counted separately.
+    Always recomputes from the live `batch` (never stale parent counts after `select_units()`), counts all
+    physically attached `CapSpec` mechanisms regardless of base generation family, and rejects non-1D unit masks.
     """
     n = int(batch.n)
-    base = dict(batch.meta.get("mechanism_summary") or _build_mechanism_summary(batch, batch.dims))
+    base = _build_mechanism_summary(batch, batch.dims[:4], horizon=horizon)
+    cap_info = base["mechanisms"]["inner_loop_cap"]
     cap = batch.cap
     cap_sched = cap.active.detach().cpu().any(dim=1) if cap is not None else torch.zeros(n, dtype=torch.bool)
-    ccc_mask = (batch.family_id.detach().cpu() == FAMILY_IDS["constraint_conflict_cascade"])
-    trig = triggered_mask.detach().cpu().bool() if triggered_mask is not None else None
-    scor = scored_mask.detach().cpu().bool() if scored_mask is not None else None
+    trig = _validate_unit_bool_mask(triggered_mask, n, "triggered_mask")
+    scor = _validate_unit_bool_mask(scored_mask, n, "scored_mask")
+    rec = _validate_unit_bool_mask(recovered_mask, n, "recovered_mask")
     out = dict(base)
     out["funnel_inner_loop_cap"] = {
-        "requested": int(ccc_mask.sum().item()),
-        "generated": int(ccc_mask.sum().item()),
-        "mechanism_present": int((ccc_mask & cap_sched).sum().item()),
-        "degenerate": int((ccc_mask & (~cap_sched)).sum().item()),
-        "triggered": int((ccc_mask & cap_sched & trig).sum().item()) if trig is not None else None,
-        "scored": int((ccc_mask & cap_sched & scor).sum().item()) if scor is not None else None,
+        "current_units": n,
+        "requested": cap_info["requested"],
+        "generated": n,
+        "mechanism_present": int(cap_sched.sum().item()),
+        "in_horizon": cap_info["in_horizon"],
+        "by_family": dict(cap_info["by_family"]),
+        "from_constraint_conflict_family": cap_info["from_constraint_conflict_family"],
+        "from_attached_scenario": cap_info["from_attached_scenario"],
+        "degenerate": cap_info["degenerate"],
+        "triggered": int((cap_sched & trig).sum().item()) if trig is not None else None,
+        "scored": int((cap_sched & scor).sum().item()) if scor is not None else None,
+        "recovered": int((cap_sched & rec).sum().item()) if rec is not None else None,
     }
     return out
+
+
+def summarize_step_mechanism_funnel(
+    batch: ProcessBatch,
+    *,
+    step_active: torch.Tensor,
+    step_triggered: torch.Tensor,
+    step_scored: Optional[torch.Tensor] = None,
+    step_recovered: Optional[torch.Tensor] = None,
+) -> dict[str, Any]:
+    """Step-level (T, B) reducer separating per-unit reach (<= B) from total event-step counts (#521/#530)."""
+    n = int(batch.n)
+    act = step_active.detach().cpu().bool()
+    trig = step_triggered.detach().cpu().bool()
+    if act.ndim != 2 or act.shape[1] != n:
+        raise ValueError(f"step_active must have shape (T, {n}), got {tuple(act.shape)}")
+    if trig.shape != act.shape:
+        raise ValueError(f"step_triggered shape {tuple(trig.shape)} != step_active shape {tuple(act.shape)}")
+    T = int(act.shape[0])
+    if step_scored is not None:
+        scor = step_scored.detach().cpu().bool()
+        if scor.shape != act.shape:
+            raise ValueError(f"step_scored shape {tuple(scor.shape)} != step_active shape {tuple(act.shape)}")
+    else:
+        t_idx = torch.arange(T, dtype=torch.long)[:, None]
+        scor = t_idx >= batch.k_first.detach().cpu()[None, :]
+
+    hit_step = act & trig
+    hit_scored_step = hit_step & scor
+    unit_hit = hit_step.any(dim=0)
+    unit_hit_scored = hit_scored_step.any(dim=0)
+    unit_rec: Optional[torch.Tensor] = None
+    rec_steps: Optional[int] = None
+    if step_recovered is not None:
+        rec = step_recovered.detach().cpu().bool()
+        if rec.shape != act.shape:
+            raise ValueError(f"step_recovered shape {tuple(rec.shape)} != step_active shape {tuple(act.shape)}")
+        unit_rec = rec.any(dim=0)
+        rec_steps = int(rec.sum().item())
+
+    summary = summarize_mechanism_funnel(
+        batch,
+        triggered_mask=unit_hit,
+        scored_mask=unit_hit_scored,
+        recovered_mask=unit_rec,
+        horizon=T,
+    )
+    summary["step_counts_inner_loop_cap"] = {
+        "steps": T,
+        "active_unit_steps": int(act.sum().item()),
+        "triggered_unit_steps": int(hit_step.sum().item()),
+        "triggered_scored_unit_steps": int(hit_scored_step.sum().item()),
+        "recovered_unit_steps": rec_steps,
+    }
+    return summary
 
 VAL_SLICES_V2: dict[str, dict[str, Any]] = {
     "long_delay": {"family": "long_delay_rhp", "n": 48, "dims": "12x5", "unpaired": False},
@@ -4756,4 +4882,7 @@ __all__ = [
     "sizes",
     "sizes_of",
     "solve_steady",
+    "summarize_mechanism_funnel",
+    "summarize_step_mechanism_funnel",
+    "validate_mixture",
 ]

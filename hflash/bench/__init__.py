@@ -1,7 +1,16 @@
 """AIOGym Bench: objective, frozen, zero-leakage evaluation and conformance system."""
 
 from hflash.bench.audit import PUBLIC_STATE_FIELDS, GateResult, audit_suite_anchors, conform
-from hflash.bench.loss import HUBER_DELTA, L_FAIL, MOVE_WEIGHT, ZONE_WEIGHT, multi_window_loss, step_huber_loss, window_loss
+from hflash.bench.loss import (
+    HUBER_DELTA,
+    L_FAIL,
+    MOVE_WEIGHT,
+    ZONE_WEIGHT,
+    WindowScoreAccumulator,
+    multi_window_loss,
+    step_huber_loss,
+    window_loss,
+)
 from hflash.bench.pack import (
     MANIFEST_SCHEMA,
     PACK_SCHEMA,
@@ -79,6 +88,7 @@ __all__ = [
     "SCORECARD_SCHEMA",
     "SUITES",
     "SuiteSpec",
+    "WindowScoreAccumulator",
     "ZONE_WEIGHT",
     "audit_suite_anchors",
     "build_controller",

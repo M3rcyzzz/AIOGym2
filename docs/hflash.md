@@ -67,16 +67,16 @@ for k in range(32):
 
 Every scene in `hflash` belongs to one of **two top-level splits**:
 
-1. **Training** (`39` scene families):
-   - **Mechanistic scenes (`26`)**: First-principles ODE/DAE industrial units (`hflash.list_plants(split="train")`).
-   - **Generated scenes (`13`)**: Procedural MIMO generators targeting hard industrial regimes (`hflash.plants.prior`).
+1. **Training** (`48` registered scene families):
+   - **Mechanistic scenes (`34`)**: First-principles ODE/DAE industrial units (`hflash.list_plants(split="train")`).
+   - **Generated scenes (`14`)**: Procedural MIMO generators targeting hard industrial regimes (`hflash.plants.prior`).
 2. **Evaluation** (`20` mechanistic scenes + frozen evaluation suites):
    - **Mechanistic evaluation scenes (`20`)** are assigned to `hflash.list_plants(split="eval")`. The split includes 14 MIT plants and 6 attributed plants. Each experiment must document its own training and model-selection data.
    - **Frozen evaluation tracks**: Multi-scale generated MIMO, permanent drift, concurrent faults, blind pairing, and cascade tracks (`AIOGym Bench`).
 
-### 2.1 Training · Generated Scenes (13 Families) & Mixtures
+### 2.1 Training · Generated Scenes (14 Families) & Mixtures
 
-`hflash.plants.prior` defines **13 generated families**. The builders check operating points and ramps using `check_operating_point` and `check_ramp_path`.
+`hflash.plants.prior` defines **14 generated families** (`hflash.FAMILY_MAP_VERSION == "v1"`). The builders check operating points and ramps using `check_operating_point` and `check_ramp_path`.
 
 | Scene Family | Industrial Control Challenge Addressed |
 |---|---|
@@ -93,6 +93,7 @@ Every scene in `hflash` belongs to one of **two top-level splits**:
 | `split_range_cascade` | Asymmetric split-range valve curves, strong inner-loop cascade lags, stiction & heterogeneous slew. |
 | `async_lab_fouling` | Multi-rate asynchronous lab analyzers (6-22 steps) combined with sensor drift/dropout faults. |
 | `safety_trip_unstable` | Positive-feedback exothermic integrating modes paired with tight zone constraints and limit shifts. |
+| `constraint_conflict_cascade` | Hard-constraint vs tracking conflict under inner-loop actuator supply curtailment (`CapSpec`) and recovery. |
 
 ### Training Scene Mixtures (`hflash.MIXTURES`) & 7-Axis Diagnostic Slices
 
@@ -102,17 +103,17 @@ Every scene in `hflash` belongs to one of **two top-level splits**:
 - `stress_ftc`: Emphasizes low-load turndown, periodic disturbances, and concurrent fault tolerance.
 - `nodiff_curriculum`: Covers 9 generated training scenes with reinforced `step_load_shock` and hard regimes for black-box Online DAgger and RL training.
 - `stage13_h5` weights the same nine families toward standard MIMO, faults and load shocks.
-- `universal_v3` samples all 13 families.
+- `universal_v3` assigns positive weights to 13 of the 14 generated families (excluding `constraint_conflict_cascade`).
 
 Call `hflash.build_val_slices_v2(seed=2_000_000)` to generate 7 diagnostic slices (long delay, boundary park, gain reversal, conserving level chain, periodic disturbance, grade transition, and blind unpaired control).
 
 ---
 
-## 3. Mechanistic Scenes (26 Training · 20 Evaluation)
+## 3. Mechanistic Scenes (34 Training · 20 Evaluation)
 
-All 46 mechanistic ODE/DAE plants compile through one symbolic expression engine with analytical Jacobians and GPU-batched implicit stepping. Filter cleanly via `hflash.list_plants(split="train")` or `hflash.list_plants(split="eval")`, or pass `include_contrib=False` whenever strict MIT-only licensing is required.
+All 54 mechanistic ODE/DAE plants compile through one symbolic expression engine with analytical Jacobians and GPU-batched implicit stepping (see `hflash.catalog_snapshot()` for the live single source of truth). Filter cleanly via `hflash.list_plants(split="train")` or `hflash.list_plants(split="eval")`, or pass `include_contrib=False` whenever strict MIT-only licensing is required.
 
-### 3.1 Training · Mechanistic Scenes (26 Plants, MIT License)
+### 3.1 Training · Mechanistic Scenes (34 Plants, MIT License)
 
 | Key | Alias | Domain | `nx / nmv / ncv` | Key Dynamic Regimes |
 |---|---|---|---:|---|
@@ -197,9 +198,9 @@ python -m hflash.studio --host 0.0.0.0 --port 7860 --no-browser
 
 Three integrated workspaces (EN / 中文 switchable, Physical ↔ `±σ` Normalized unit switchable, `⌘K` quick jump):
 
-1. **Control Room**: Left-to-right closed-loop layout—unified **Training (26 mechanistic + 13 generated) / Evaluation (20 mechanistic)** navigator (left); animated ISA-101 P&ID schematics (`FCCU`, `QTank`, `PH`, `DCChiller`, `PEMElectrolyzer`, `ExCSTR`, distillation columns), universal gain/dead-time signal-flow topology, live Coupling Matrix `K`, privileged `PhysicsState` X-Ray delay buffer, and synchronized multi-channel trend deck (center); live controller switcher, direct MV valve sliders, 6-kind declarative `FaultSpec` injector, and setpoint nudge (right); pinned bottom playback, stepping, `Next Win` continuation, and event timeline (`Space` / `→` / `←` / `R`).
+1. **Control Room**: Left-to-right closed-loop layout—unified **Training (34 mechanistic + 14 generated) / Evaluation (20 mechanistic)** navigator (left); animated ISA-101 P&ID schematics (`FCCU`, `QTank`, `PH`, `DCChiller`, `PEMElectrolyzer`, `ExCSTR`, distillation columns), universal gain/dead-time signal-flow topology, live Coupling Matrix `K`, privileged `PhysicsState` X-Ray delay buffer, and synchronized multi-channel trend deck (center); live controller switcher, direct MV valve sliders, 6-kind declarative `FaultSpec` injector, and setpoint nudge (right); pinned bottom playback, stepping, `Next Win` continuation, and event timeline (`Space` / `→` / `←` / `R`).
 2. **Arena**: Identical-seed, identical-noise paired comparison across multiple controllers with the AIOGym Bench Scorecard, side-by-side ISA-101 replay + multi-controller trend overlays, and RFC-8259 Strict JSON export.
-3. **Scenes & Audit**: One-click live 7-gate conformance audit (`hflash.conform()`) plus filterable mechanistic scene registry (`Training 26` / `Evaluation 20` / `MIT License Only` / `Safety Trip`), 13 generated training scenes, and 7 scene mixture visualizers.
+3. **Scenes & Audit**: One-click live 7-gate conformance audit (`hflash.conform()`) plus filterable mechanistic scene registry (`Training 34` / `Evaluation 20` / `MIT License Only` / `Safety Trip`), 14 generated training scenes, and 7 scene mixture visualizers.
 
 Frontend source lives in `studio/` (Vite + React + TypeScript + Tailwind v4); rebuild static assets via `cd studio && npm ci && npm run build`.
 

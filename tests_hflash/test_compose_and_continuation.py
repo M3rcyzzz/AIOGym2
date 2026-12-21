@@ -807,3 +807,211 @@ def test_527_compiled_task_end_to_end_v1_v3_envs_freeze_and_guards(tmp_path: Pat
     assert hflash.compile_task is compile_task and hflash.load_task is load_task
 
 
+# ==============================================================================
+# Issue #530 (+ #521 follow-up): live family-agnostic mechanism summary & strict funnel
+# ==============================================================================
+def test_530_supply_cap_mechanism_summary_select_units_and_mask_validation():
+    """Exact #530 + #521 follow-up reproducers: attached events counted live, select_units updates n, (B,1) rejected."""
+    from hflash.plants.prior import summarize_mechanism_funnel, summarize_step_mechanism_funnel
+
+    # 1. Exact #530 reproducer: standard_v2 + SupplyCapEvent (4 units, 128 steps)
+    ws, manifest = compile_batch(
+        SuiteRecipe(
+            "supply",
+            "prior",
+            (1, 1, 0, 0),
+            4,
+            seed=41,
+            family="standard_v2",
+            scenario=ScenarioSpec(supply_cap=SupplyCapEvent()),
+            task=TaskSpec(horizon=128, expose_supply_cap=True),
+        )
+    )
+    b = ws[0]
+    st = reset(b)
+    hit = torch.zeros(b.n, dtype=torch.bool)
+    step_act = torch.zeros(128, b.n, dtype=torch.bool)
+    step_trig = torch.zeros(128, b.n, dtype=torch.bool)
+    for k in range(128):
+        live = ~(st.fail | st.tripped)
+        a = torch.full((4, 1), [0.0, 0.03, -0.03, 0.0][(k // 11) % 4])
+        st, _ = step(b, st, a, k)
+        act_k = b.cap.active_at(k).any(1)
+        trig_k = live & (b.cap.active_at(k) & (st.mv_sat != 0)).any(1)
+        step_act[k] = act_k
+        step_trig[k] = trig_k
+        hit |= trig_k & (k >= b.k_first)
+
+    assert int(manifest["realized"]["attached_events"][0]["active_units"]) == 4
+    assert int(hit.sum()) == 4
+    cap_ms = manifest["realized"]["mechanism_summary"]["mechanisms"]["inner_loop_cap"]
+    assert cap_ms["scheduled"] == 4
+    assert cap_ms["in_horizon"] == 4
+    assert cap_ms["from_attached_scenario"] == 4
+    assert cap_ms["from_constraint_conflict_family"] == 0
+    assert cap_ms["by_family"] == {"standard_v2": 4}
+
+    funnel = summarize_mechanism_funnel(b, triggered_mask=hit, scored_mask=hit, horizon=128)
+    f_cap = funnel["funnel_inner_loop_cap"]
+    assert f_cap["mechanism_present"] == 4
+    assert f_cap["in_horizon"] == 4
+    assert f_cap["triggered"] == 4
+    assert f_cap["scored"] == 4
+
+    step_f = summarize_step_mechanism_funnel(b, step_active=step_act, step_triggered=step_trig)
+    assert step_f["funnel_inner_loop_cap"]["triggered"] == 4
+    assert step_f["funnel_inner_loop_cap"]["scored"] == 4
+    assert step_f["step_counts_inner_loop_cap"]["triggered_scored_unit_steps"] >= 4
+
+    # 2. #521 follow-up: select_units([idx]) updates live unit count (NOT stale parent 8), and (8,1) mask rejected!
+    b8 = PR.build(8, seed=1, dims=(12, 5, 1, 1), family="constraint_conflict_cascade", device="cpu")
+    has_idx = int(b8.cap.active.any(1).nonzero()[0].item())
+    no_idx = int((~b8.cap.active.any(1)).nonzero()[0].item())
+    q_has = summarize_mechanism_funnel(b8.select_units([has_idx]))
+    q_no = summarize_mechanism_funnel(b8.select_units([no_idx]))
+    assert q_has["generated_units"] == 1 and q_has["mechanisms"]["inner_loop_cap"]["scheduled"] == 1
+    assert q_has["funnel_inner_loop_cap"]["mechanism_present"] == 1
+    assert q_has["source_generated_units"] == 8
+    assert q_no["generated_units"] == 1 and q_no["mechanisms"]["inner_loop_cap"]["scheduled"] == 0
+    assert q_no["funnel_inner_loop_cap"]["mechanism_present"] == 0
+
+    # Broadcastable (8, 1) boolean mask MUST raise ValueError (never silently broadcast to 56!)
+    with pytest.raises(ValueError, match="1D per-unit mask"):
+        summarize_mechanism_funnel(b8, triggered_mask=torch.ones(8, 1, dtype=torch.bool))
+
+    # Orthogonal composition: attaching b8.cap onto standard_v2 counts all physically scheduled units!
+    r8 = PR.build(8, seed=1, dims=(12, 5, 1, 1), family="standard_v2", device="cpu")
+    r8 = r8.with_cap(b8.cap)
+    q_orth = summarize_mechanism_funnel(r8)
+    assert q_orth["funnel_inner_loop_cap"]["mechanism_present"] == int(b8.cap.active.any(1).sum().item())
+    assert q_orth["funnel_inner_loop_cap"]["from_constraint_conflict_family"] == 0
+
+
+# ==============================================================================
+# Issue #531: unified WindowScoreAccumulator across Control Room, Arena, and Bench
+# ==============================================================================
+def test_531_studio_control_room_arena_and_bench_exact_scoring_parity():
+    """Exact #531 reproducer: Control Room, Arena, and PublicRunner agree on all 5 cases including 0-scored & early trip."""
+    from hflash.studio.session import SessionManager, run_arena
+
+    manager = SessionManager()
+    cases = (
+        ("standard_v2", 41, 120),
+        ("standard_v2", 1, 40),
+        ("safety_trip_unstable", 1, 120),
+        ("constraint_conflict_cascade", 1, 120),
+        ("standard_v2", 2, 120),
+    )
+    for name, seed, T in cases:
+        cfg = dict(target_id=name, seed=seed, units="physical", dims="12x5", include_contrib=False)
+        s = manager.create(**cfg, controller_id="hold", horizon=T)
+        r = PublicRunner(units="physical").run(s.batch, _ZeroHold(), steps=T)
+        for _ in range((T + 59) // 60):
+            s.step_many(60)
+        x = s.summary_metrics()
+        row = run_arena(**cfg, controllers=["hold"], steps=T)["leaderboard"][0]
+
+        # Official CV counts match PublicRunner identically
+        assert (s.outside_steps, s.active_cv_steps) == (int(r.unit_outside[0]), int(r.unit_active_cv_steps[0]))
+        assert (x["outside_steps"], x["active_cv_steps"]) == (int(r.unit_outside[0]), int(r.unit_active_cv_steps[0]))
+
+        if int(r.unit_active_cv_steps[0]) == 0 and not (bool(r.failed.any()) or bool(r.tripped.any())):
+            # Zero scored steps while alive: NEVER fake 100.0%!
+            assert x["score_status"] == "no_scored_steps"
+            assert row["score_status"] == "no_scored_steps"
+            assert x["in_spec_pct"] is None
+            assert row["in_spec_pct"] is None
+            assert r.in_spec_pct is None
+            assert x["mean_loss"] is None
+            assert row["mean_loss"] is None
+            # Actual executed track still records real steps transparently
+            assert x["actual"]["executed_steps"] == T
+        else:
+            assert x["mean_loss"] == row["mean_loss"] == round(float(r.unit_losses[0]), 4)
+            assert x["in_spec_pct"] == row["in_spec_pct"] == round(float(r.in_spec_pct), 2)
+            assert x["official"]["scored_steps"] == row["scored_steps"]
+
+
+# ==============================================================================
+# Issue #532: catalog-driven Studio/docs governance, impact diff & physical clock calibration
+# ==============================================================================
+def test_532_catalog_studio_docs_governance_and_impact_diff():
+    """Single-source catalog matches Studio (0 missing summary_zh), tri-lingual docs, and impact diff."""
+    import copy
+    from hflash.compose import diff_catalog_snapshots, format_impact_report
+    from hflash.studio.catalog import build_catalog_payload
+
+    snap = catalog_snapshot()
+    studio = build_catalog_payload()
+    assert studio["counts"]["plants"] == snap["mech_plants"]["total"] == 54
+    assert studio["counts"]["train_mech"] == snap["mech_plants"]["train_count"] == 34
+    assert studio["counts"]["eval"] == snap["mech_plants"]["eval_count"] == 20
+    assert studio["counts"]["priors"] == snap["linear_families"]["count"] == 14
+    assert sorted(p["id"] for p in studio["plants"] if not p.get("summary_zh")) == []
+
+    # Diagnostic-only addition must report 0 legacy impact and no ref recomputation
+    new_snap = copy.deepcopy(snap)
+    new_snap["mech_plants"]["train"].append("diag_room_heat")
+    new_snap["bench_suites"]["registered"].append("diag-room-1x1")
+    diff = diff_catalog_snapshots(snap, new_snap)
+    assert diff["added_plants"] == ["diag_room_heat"]
+    assert diff["added_suites"] == ["diag-room-1x1"]
+    assert diff["legacy_tasks_affected"] == 0
+    assert diff["legacy_model_inputs_affected"] == 0
+    assert diff["legacy_train_pools_changed"] == 0
+    assert diff["legacy_leaderboard_changed"] == 0
+    assert diff["recompute_refs_needed"] == []
+    report = format_impact_report(diff)
+    assert "Legacy tasks affected     : 0" in report
+    assert "Recompute refs needed     : none" in report
+
+    # Renumbering a family or changing v1 obs_profile MUST flag legacy_model_inputs_affected > 0
+    bad_snap = copy.deepcopy(snap)
+    bad_snap["obs_profiles"]["v1"]["keys"].append("extra_key")
+    bad_diff = diff_catalog_snapshots(snap, bad_snap)
+    assert bad_diff["legacy_model_inputs_affected"] >= 1
+
+
+def test_532_physical_clock_analytical_calibration():
+    """Exact #532 comment check: fixed internal step dt/substeps=5s gives 0.0 delta across dt=5,10,30,60s."""
+    import math
+    from hflash.engine.solver import Mech, Plant
+
+    def _run_clock(dt: int, substeps: int) -> list[tuple[float, float]]:
+        p = Plant("thermal_clock", dt=float(dt), substeps=substeps)
+        u = p.mv("heater", 0.0, 1.0, 1.0, 0.5)
+        tau = p.param("tau_s", 120.0, 100.0, 150.0)
+        x = p.state("temp_C", 22.0, lo=5.0, hi=45.0)
+        p.der(x, (18.0 + 8.0 * u - x) / tau)
+        p.out("temp_C", x, range=(16.0, 30.0), band=0.30, track=True, lo=17.0, hi=29.0, target=(20.0, 24.0))
+        engine = Mech([p], n=1, dtype=torch.float64, device="cpu")
+        z, _, pars = p.nominal()
+        true_val = 22.0
+        checkpoints: list[tuple[float, float]] = []
+        for t in range(0, 1200, dt):
+            a = [0.50, 0.85, 0.25, 0.65][t // 300]
+            w = torch.tensor([[a]], dtype=torch.float64)
+            z = engine.advance(z, w, pars, guard_mode="fixed")
+            target = 18.0 + 8.0 * a
+            true_val = target + (true_val - target) * math.exp(-dt / 120.0)
+            if (t + dt) % 60 == 0:
+                checkpoints.append((float(z[0, 0]), true_val))
+        return checkpoints
+
+    ref = _run_clock(10, 2)
+    ref_err = max(abs(y - z) for y, z in ref)
+    assert ref_err < 0.004  # ~0.003099 C
+
+    # Constant 5s internal step (dt/substeps == 5s) must match 10s/2 trajectory to machine precision!
+    for dt, sub in ((5, 1), (30, 6), (60, 12)):
+        out = _run_clock(dt, sub)
+        delta_vs_ref = max(abs(a[0] - b[0]) for a, b in zip(ref, out))
+        assert delta_vs_ref < 1e-12, f"(dt={dt}, sub={sub}) drifted from 5s internal step by {delta_vs_ref}"
+
+    # Fixed substeps=2 with larger dt shows expected discretization error growth (10s < 30s < 60s)
+    err30 = max(abs(y - z) for y, z in _run_clock(30, 2))
+    err60 = max(abs(y - z) for y, z in _run_clock(60, 2))
+    assert ref_err < err30 < err60
+
+
+
