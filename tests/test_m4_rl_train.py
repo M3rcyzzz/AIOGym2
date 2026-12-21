@@ -1452,3 +1452,113 @@ def test_issue_441_train_exit_path_saves_policy_batch_and_handles_nan(
         assert aud["fp32_segment_major_micro_s_vs_roll"]["max_err_all"] < 1e-6
 
 
+def test_545_run_dev_val_real_horizons_missing_baseline_and_sidecar_ledger(tmp_path: Path) -> None:
+    """#545: run_dev_val records true pair_steps vs eval_steps horizons, rejects missing baselines, & writes sidecar ledgers."""
+    import subprocess
+    import sys
+
+    from aio.m4.train import run_dev_val
+    from hflash.bench.progress import compare_progress_ledgers, load_progress_ledger
+
+    cfg = _tiny_cfg(window=32, archive=1)
+    torch.manual_seed(11)
+    net_a = DirectPolicy(cfg).eval()
+    torch.manual_seed(22)
+    net_b = DirectPolicy(cfg).eval()
+
+    ref_cache: dict = {}
+    led_dir = tmp_path / "progress_ledgers"
+    out_a = run_dev_val(
+        net_a,
+        cfg,
+        dev="cpu",
+        eval_batch=2,
+        eval_steps=48,
+        amp=False,
+        ref_cache=ref_cache,
+        ledger_out_dir=led_dir,
+        checkpoint_ref="step_000100",
+        step=100,
+    )
+    out_b = run_dev_val(
+        net_b,
+        cfg,
+        dev="cpu",
+        eval_batch=2,
+        eval_steps=48,
+        amp=False,
+        ref_cache=ref_cache,
+        ledger_out_dir=led_dir,
+        checkpoint_ref="step_000200",
+        step=200,
+    )
+
+    p_a = led_dir / "step_000100.json"
+    p_b = led_dir / "step_000200.json"
+    assert p_a.is_file() and p_b.is_file()
+
+    # Main summary stays compact (no per_unit) while pointing to the persisted sidecar ledger
+    assert "per_unit" not in out_a["dev_progress"]
+    assert out_a["dev_progress"]["ledger_file"] == "progress_ledgers/step_000100.json"
+    assert out_a["dev_progress"]["contract_sha256"] == out_b["dev_progress"]["contract_sha256"]
+    assert out_a["dev_progress"]["eligibility"]["complete"] is True
+    assert out_a["dev_progress"]["eligibility"]["settlement_verified"] is True
+
+    # Real per-task horizons (pair tasks capped at 40, full dev tasks at 48) and true permissions
+    la = load_progress_ledger(p_a)
+    pu_a = la["report"]["per_unit"]
+    assert pu_a["single:single:u0"]["horizon"] == 48
+    assert pu_a["single:single:u0"]["settled_steps"] == 48
+    assert pu_a["pair_sign:recent:u0"]["horizon"] == 40
+    assert pu_a["pair_sign:recent:u0"]["settled_steps"] == 40
+    assert pu_a["pair_sign:recent:u0"]["permissions"] == "unpaired"
+
+    # Independent 2nd Python subprocess reads ONLY the two ledger JSON files without re-running any policy
+    in_proc = compare_progress_ledgers(la, load_progress_ledger(p_b), n_bootstrap=300)
+    code = (
+        "import json, sys; "
+        "from hflash.bench.progress import load_progress_ledger, compare_progress_ledgers; "
+        "print(json.dumps(compare_progress_ledgers(load_progress_ledger(sys.argv[1]), "
+        "load_progress_ledger(sys.argv[2]), n_bootstrap=300)))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code, str(p_a), str(p_b)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    sub_cmp = json.loads(proc.stdout)
+    assert sub_cmp["complete_pair"] is True
+    assert sub_cmp["paired_available"] is True
+    assert sub_cmp["delta_p"] == in_proc["delta_p"]
+    assert sub_cmp["ci95"] == in_proc["ci95"]
+    assert sub_cmp["new_disqualifying_count"] == in_proc["new_disqualifying_count"]
+    assert sub_cmp["verdict"] == in_proc["verdict"]
+    assert sub_cmp["promote"] == in_proc["promote"]
+
+    # Missing baseline cost MUST mark incomplete & block eligibility (NEVER substitute candidate cost!)
+    poisoned_cache = {
+        k: {
+            **v,
+            "progress_base_costs": {
+                uk: uv for uk, uv in v["progress_base_costs"].items() if uk != "single:single:u0"
+            },
+        }
+        for k, v in ref_cache.items()
+    }
+    out_miss = run_dev_val(
+        net_b,
+        cfg,
+        dev="cpu",
+        eval_batch=2,
+        eval_steps=48,
+        amp=False,
+        ref_cache=poisoned_cache,
+    )
+    dp_m = out_miss["dev_progress"]
+    assert dp_m["full_score"] is None
+    assert dp_m["eligibility"]["complete"] is False
+    assert dp_m["eligibility"]["eligible"] is False
+    assert "single:single:u0" in dp_m["eligibility"]["missing_baseline_units"]
+
+

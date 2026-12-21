@@ -28,9 +28,11 @@ from hflash.bench.progress import (  # noqa: E402
     ProgressBaselineSpec,
     ProgressObservation,
     ProgressUnitSpec,
+    compare_progress_ledgers,
     compare_progress_reports,
     estimate_required_origins,
     format_progress_headline,
+    load_progress_ledger,
     per_unit_log_progress,
     score_progress_run,
 )
@@ -125,6 +127,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Offline verification for the #543 fixed-baseline log-ratio progress ruler.")
     ap.add_argument("--public-replays", action="store_true", help="Reproduce the #543 public replay sensitivity comparison.")
     ap.add_argument("--ckpts", nargs="*", type=Path, default=[], help="Archived M.4 actor/best checkpoints for offline backtest.")
+    ap.add_argument(
+        "--compare-ledgers",
+        nargs=2,
+        metavar=("PREV_LEDGER", "CAND_LEDGER"),
+        type=Path,
+        default=None,
+        help="Offline zero-rerun paired comparison of two persisted progress sidecar ledgers (#545).",
+    )
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--eval-batch", type=int, default=8)
     ap.add_argument("--short-steps", type=int, default=64)
@@ -133,7 +143,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     payload: dict[str, Any] = {}
-    if args.public_replays or not args.ckpts:
+    if args.compare_ledgers:
+        prev_l = load_progress_ledger(args.compare_ledgers[0])
+        cand_l = load_progress_ledger(args.compare_ledgers[1])
+        cmp_res = compare_progress_ledgers(prev_l, cand_l)
+        payload["ledger_comparison"] = cmp_res
+        print("=== Offline Sidecar Ledger Paired Comparison (#545) ===")
+        print(format_progress_headline(cand_l["report"], cmp_res))
+        print(
+            f"  prev={cmp_res.get('prev_checkpoint_ref')} (step={cmp_res.get('prev_step')}) -> "
+            f"cand={cmp_res.get('cand_checkpoint_ref')} (step={cmp_res.get('cand_step')}) | "
+            f"new_disqualifiers={cmp_res.get('new_disqualifying_count')} | blockers={cmp_res.get('blockers')}"
+        )
+
+    if args.public_replays or (not args.ckpts and not args.compare_ledgers):
         rows = audit_public_replays()
         payload["public_replays"] = rows
         print("=== Public Replay Sensitivity (#543): 10% Cost Drop (H5 vs Log-Ratio P) ===")
