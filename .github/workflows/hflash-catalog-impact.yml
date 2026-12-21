@@ -1,0 +1,83 @@
+name: Hflash Catalog Impact Preview
+
+on:
+  pull_request:
+    paths:
+      - "hflash/**"
+      - "studio/**"
+      - "docs/hflash*.md"
+      - "docs/aiogym-bench*.md"
+      - "aio/m4/bench_suite.py"
+      - "scripts/hflash_catalog_sync.py"
+      - ".github/workflows/hflash-catalog-impact.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hflash-catalog-impact-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  catalog-impact:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout target base branch into _base_repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: _base_repo
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install CPU PyTorch and lightweight dependencies
+        run: |
+          python -m pip install --upgrade pip wheel setuptools
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy scipy
+
+      - name: Generate baseline snapshot from target branch and head snapshot from PR
+        run: |
+          # Baseline MUST come from the target branch checkout (_base_repo), never regenerated from PR head.
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          echo "Comparing target base ${BASE_SHA} -> PR head ${HEAD_SHA}"
+
+          if PYTHONPATH="_base_repo" python -c "from hflash.compose import catalog_snapshot" 2>/dev/null; then
+            PYTHONPATH="_base_repo" python -c "import json; from hflash.compose import catalog_snapshot; open('/tmp/base_catalog.json', 'w').write(json.dumps(catalog_snapshot(), indent=2, sort_keys=True))"
+          else
+            # Legacy target branch predating catalog_snapshot(): write minimal marker so diff explicitly reports unknown (无法判断).
+            printf '{"schema": "legacy-pre-snapshot"}\n' > /tmp/base_catalog.json
+          fi
+
+          PYTHONPATH="." python scripts/hflash_catalog_sync.py --dump /tmp/head_catalog.json
+          git diff --name-only "${BASE_SHA}...${HEAD_SHA}" > /tmp/pr_changed_files.txt || true
+
+      - name: Compute semantic catalog impact preview (report-only)
+        run: |
+          BASE_REF="${{ github.base_ref }}@${{ github.event.pull_request.base.sha }}"
+          HEAD_REF="${{ github.head_ref }}@${{ github.event.pull_request.head.sha }}"
+          PYTHONPATH="." python scripts/hflash_catalog_sync.py \
+            --diff /tmp/base_catalog.json \
+            --head /tmp/head_catalog.json \
+            --with-aio-consumers \
+            --changed-files-file /tmp/pr_changed_files.txt \
+            --base-ref "${BASE_REF:0:32}" \
+            --head-ref "${HEAD_REF:0:32}" \
+            --markdown \
+            --json-out /tmp/hflash_catalog_impact.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify Studio catalog and tri-lingual docs consistency
+        run: |
+          PYTHONPATH="." python scripts/hflash_catalog_sync.py --check
