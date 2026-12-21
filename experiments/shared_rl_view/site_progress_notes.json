@@ -1,8 +1,8 @@
 {
-  "as_of": "2026-12-21T12:00:00+08:00",
+  "as_of": "2026-12-21T17:30:00+08:00",
   "status": {
-    "pill": "Public · AIO M.2.30M.OmniPlan (30.4M) · M.4 v4.3 / v4.5 in progress",
-    "pill_zh": "公开版 · AIO M.2.30M.OmniPlan（3040 万）· M.4 v4.3 / v4.5 推进中"
+    "pill": "Public · AIO M.2.30M.OmniPlan (30.4M) · M.4.5 60M Pure-Control training",
+    "pill_zh": "公开版 · AIO M.2.30M.OmniPlan（3040 万）· M.4.5 60M 纯控制训练中"
   },
   "model": {
     "repo": "M3rcyzzz/AIO1",
@@ -34,12 +34,12 @@
   },
   "sim_rl": {
     "state": "training",
-    "pill": "Active training · AIO M.4 v4.3 (20M / 60M DirectRL)",
-    "pill_zh": "当前训练 · AIO M.4 v4.3（20M / 60M 纯强化学习）",
-    "title": "Public baseline remains AIO M.2.30M.OmniPlan while AIO M.4 v4.3 trains on Hflash v4.2",
-    "title_zh": "公开权重维持 AIO M.2.30M.OmniPlan，AIO M.4 v4.3 已在 Hflash v4.2 上开展全量训练",
-    "text": "The published weights on M3rcyzzz/AIO1 remain AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema, canonical SHA256 b5030746...), with its single latest audited evaluation retained below. In parallel, AIO M.4 v4.3 (DirectRL: pure-RL history-conditioned Temporal + Channel Transformer with zero predictive model, critic, or MPC teacher) runs its seed-871 training matrix with <1e-6 BF16 rollout/replay parity: baolong RTX 4090 (20.2M bounded_lex) completed 12,000/12,000 steps (best dev-val 0.0979 at step 9,300); guomao RTX 5090 (60.0M scalar) is past step 9,220/12,000 at 3.3 GB VRAM (best dev-val 0.1019 at step 5,400); Colab L4 (20.2M scalar) resumed on VM #2 from last.pt. On frozen benchmarks, guomao 60.0M best@3000 improved all 7 paired AIOGym Bench tracks over earlier baolong 20.2M best@2700 (note: different step and objective mode, pending same-objective alignment with Colab 20.2M scalar), reached +40.8% Hold-to-Static-MPC recovery on external SciPy ODE (+49.9% paired), 100% recent / 90.6% archive sign symmetry, and 48/48 canonical CV-span invariance. Extended v42_full training on baolong 20.2M best@9300 further cut mechanistic losses (mech-heldout 174.57 -> 129.93, mech-industrial 49.21 -> 33.32) and raised blind unpaired SciPy ODE recovery to +48.9% (+35.1% overall), but drifted worse on large linear MIMO (24x10: 136.73 -> 170.39, 48x20: 98.06 -> 175.94). Both checkpoints remain honest No-Go for release on two measured gaps: (1) Blind extreme linear MIMO (-54.7 for 60M@3000, -55.0 for 20M@9300; equal-weight mean of 4 per-unit normalized/clamped tracks). A same-state 5-arm DEV handover diagnostic (18x8, 36/36 reached W=128) ruled out missing takeover history as the primary cause: full incumbent history A (J=138.01, travel 75.6) did not beat cold reset C (118.23; C beat A on 23/36), and both trailed Hold (65.91) and continuing StaticMPC (58.55, travel 12.0), pointing to sustained out-of-distribution linear MIMO / fault control quality. (2) Prior-stratified compressed-air handover (manifest e55f27feb293acd5, 8 base plants): previously cited dev_tuned_PI J=0.5819 is the 72-condition mixed-prior mean including 1/3 Hold on prior=none; on wired tiers (full + primary_only, 48 conditions), 60M@3000 (J=0.2766) and 20M@9300 (J=0.2561) beat legacy (0.3623; 47/48 strict, 8/8 base plants, 48/48 hard-lim) but trail wired dev_tuned_PI (0.2198; strict wins 10/48 and 13/48, last4 1/48 and 3/48 vs 26/48), while on prior=none (24 conditions) they decisively beat Hold (0.2843 and 0.2314 vs 1.3062, 24/24 vs 14/24 hard-lim); from strong_pi_history wired (48 conditions), both trail continuing incumbent_strong_PI (0.1842 and 0.2012 vs 0.1542, 0/48 strict, 0/8 base plants). Next step: run a controlled 2x2 ablation (HflashLinearArena x cold-start episodes) on idle baolong RTX 4090 before full M.4.5 training. Public weights will only be updated after a candidate decisively surpasses AIO M.2.30M.OmniPlan across all 8 frozen tracks and the sealed blind audit.",
-    "text_zh": "M3rcyzzz/AIO1 当前公开权重仍为 AIO M.2.30M.OmniPlan（3040 万参数，第 1080 轮 policy_ema，规范 SHA256 b5030746...），下方仅保留其唯一一份最新核验实测。同时，AIO M.4 v4.3（DirectRL：纯策略梯度、历史上下文自适应的时间+通道 Transformer，不含预测模型、Critic 与 MPC 教师）以实测 <1e-6 BF16 重放一致性推进 seed=871 训练矩阵：baolong RTX 4090（20.2M bounded_lex）已完成全部 12,000/12,000 步（最佳 dev-val 0.0979 @ 9,300 步）；guomao RTX 5090（60.0M scalar）已过 9,220/12,000 步、显存 3.3 GB（最佳 dev-val 0.1019 @ 5,400 步）；Colab L4（20.2M scalar）已从 last.pt 自动续跑。冻结评测显示，guomao 60.0M best@3000 在全部 7 条配对主赛道均优于更早的 baolong 20.2M best@2700（注：两者选步与目标模式不同，同目标规模对照待 Colab 20.2M scalar 对齐），外部 SciPy ODE 对静态 MPC 恢复率达 +40.8%（配对 +49.9%），符号对称性近期 100% / 归档 90.6%，规范 CV 量程 48/48 全达标；继续训练至 9,300 步的 baolong 20.2M 进一步显著降低了机理赛道损失（留出机理 174.57 -> 129.93，工业机理 49.21 -> 33.32）并将外部无先验 SciPy ODE 恢复率推至 +48.9%（总均 +35.1%），但大维线性 MIMO 明显回退（24x10: 136.73 -> 170.39，48x20: 98.06 -> 175.94）。两份权重均诚实判定 No-Go，核心短板由两组受控实验明确定位：（1）盲审极端线性 MIMO（60M@3000 为 -54.7，20M@9300 为 -55.0，系 4 组逐台归一截断轨道等权均值）：同物理起点 5 臂 DEV 交接诊断（18x8，36/36 到达 W=128）已排除“仅缺历史”为主因——完整原控历史 A（J=138.01，行程 75.6）并不优于同起点冷重接 C（118.23，C 在 23/36 胜 A），且均显著弱于 Hold（65.91）与继续静态 MPC（58.55，行程 12.0），指向未训练的通用线性 MIMO / 故障持续决策短板。（2）压缩空气母管分先验交班（清单 e55f27feb293acd5，8 个基础装置）：此前引用的 dev_tuned_PI=0.5819 为含 1/3 Hold 的 72 条件混合均值；仅看有接线两档（full + primary_only，48 条件），60M@3000（J=0.2766）与 20M@9300（J=0.2561）均稳定优于差原控 legacy（0.3623，47/48 严格胜、8/8 基础装置胜、48/48 满足硬限），但仍弱于有接线 dev_tuned_PI（0.2198，严格胜仅 10/48 与 13/48，末 4 拍在带 1/48 与 3/48 对 26/48）；无先验档（none，24 条件）显著优于 Hold（0.2843 / 0.2314 对 1.3062，硬限 24/24 对 14/24）；在强 PI 历史有接线档（48 条件），两者均弱于继续强原控（0.1842 / 0.2012 对 0.1542，0/48 严格胜、0/8 基础装置胜）。下一步将在空闲的 baolong 4090 上完成「通用线性动力学 × 冷启动开局」2x2 受控消融，验证收益后启动 M.4.5 全量训练。仅当新候选在冻结 8 赛道与封闭盲审全面稳定超越公开权重后，才更新公开权重。"
+    "pill": "Active training · AIO M.4.5 (60.6M Pure-Control DirectRL · Colab G4 + guomao)",
+    "pill_zh": "当前训练 · AIO M.4.5（60.6M 纯控制 DirectRL · Colab G4 + guomao）",
+    "title": "Public baseline remains AIO M.2.30M.OmniPlan while paired M.4.5 60M Pure-Control models train",
+    "title_zh": "公开权重维持 AIO M.2.30M.OmniPlan，M.4.5 60M 纯控制双种子已在 G4 与 guomao 启动训练",
+    "text": "The published weights on M3rcyzzz/AIO1 remain AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema, canonical SHA256 b5030746...), with its single latest audited evaluation retained below. In the completed AIO M.4 v4.3 matrix (seed=871), both baolong 20.2M bounded_lex (best dev-val 0.0979 @ 9,300) and guomao 60.0M scalar (best dev-val 0.1019 @ 5,400) finished 12,000/12,000 steps. Full milestone auditing on guomao 60.0M best@5400 confirmed Gate 1.5 independence (0 overlaps), 100% recent sign symmetry, 48/48 CV-span invariance, 86.1% non-inferiority vs. legacy on compressed-air handover (0 hard-limit trips), and 100% safety on unseen external SciPy ODE (audit_seed=958712026) with +68.95% overall / +114.46% paired recovery vs. Static-model MPC (13.39 ms mean latency). However, blind extreme linear MIMO remained -37.86 (83.3% safe; +16.8 pts over step 3,000) and the 5-arm DEV 18x8 handover diagnostic stayed at A=140.48 / C=125.88 vs. Hold 65.91 / StaticMPC 58.55, keeping v4.3 at an honest No-Go because v4.3 trained without HflashLinearArena. To close this gap without adding economic pricing or commercial work-order inputs, the fleet has switched to AIO M.4.5 pure-control training (v45_control, F_SPEC=6, 60.58M DirectPolicy, bounded_lex, full 14-family HflashLinearArena + 34-plant HflashPretrainArena + compositional + physical-field arenas, with multi-process CPU env prefetch and zero per-tick CUDA->CPU syncs): Colab G4 RTX PRO 6000 Blackwell (seed=871, no grad-ckpt, B=128/96/64/48, ~20.4k live_steps/s, 43.7 GB peak reserved VRAM, <1e-6 replay error) and paired guomao RTX 5090 (seed=872, grad-ckpt, <16 GB VRAM, 00:00-10:30 CST quiet hours), alongside the 2x2 causal ablation on baolong RTX 4090 (ablate00 1,200/1,200 done, ablate01 running). Public weights will only be updated after a candidate decisively surpasses AIO M.2.30M.OmniPlan across all 8 frozen tracks and the sealed blind audit.",
+    "text_zh": "M3rcyzzz/AIO1 当前公开权重仍为 AIO M.2.30M.OmniPlan（3040 万参数，第 1080 轮 policy_ema，规范 SHA256 b5030746...），下方仅保留其唯一一份最新核验实测。上一轮 AIO M.4 v4.3 矩阵（seed=871）已全部完成 12,000/12,000 步：baolong 20.2M bounded_lex（最佳 dev-val 0.0979 @ 9,300 步）与 guomao 60.0M scalar（最佳 dev-val 0.1019 @ 5,400 步）。对 guomao 60.0M best@5400 的完整核验显示：Gate 1.5 数据独立性通过（0 重叠）、近期符号对称性 100%、CV 量程不变性 48/48、压缩空气母管交班不劣于差原控 86.1%（0 次硬限跳停），在未见外部 SciPy ODE（audit_seed=958712026）上达到 100% 安全且相对静态模型 MPC 恢复率达 +68.95%（配对 +114.46%，平均延迟 13.39 ms）；但因 v4.3 训练未纳入通用线性 MIMO 场，盲审极端 MIMO 仍为 -37.86（安全率 83.3%，较 3,000 步提升 +16.8 分），18x8 五臂交接诊断 A=140.48 / C=125.88 仍弱于 Hold 65.91 与静态 MPC 58.55，故诚实维持 No-Go。现已全面切换至纯粹过程控制定位的 AIO M.4.5（v45_control、极简 F_SPEC=6 输入、零价格/工单冗余字段、60.58M DirectPolicy、bounded_lex 目标、完整 14 族 HflashLinearArena + 34 族机理 + 组合网络 + 物理场，配合多进程 CPU 预取与零同步步进）：Colab G4 RTX PRO 6000 Blackwell（seed=871，关闭重计算，B=128/96/64/48，实测约 20.4k live_steps/s，峰值显存 43.7 GB，重放误差 <1e-6）与 guomao RTX 5090（配对 seed=872，严格 <16 GB 显存与 00:00–10:30 静音）同步推进，baolong RTX 4090 同步执行 2×2 因果消融（ablate00 已完 1,200 步，ablate01 进行中）。仅当新候选在冻结 8 赛道与封闭盲审全面稳定超越公开权重后，才更新公开权重。"
   },
   "exam_note": {
     "en": "All charts, tables, and interactive replays below report the single latest audited evaluation (2026-12-18) of AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema) on the frozen 720-step AIOGym Bench (0 = Hold, 100 = causal oracle MPC) and blind-release-audit-v3 (audit_seed=2026121801).",
@@ -50,18 +50,24 @@
     "finding": "On the audited 720-step AIOGym Bench, AIO M.2.30M.OmniPlan stays 100.0% safe across all 8 tracks, averages 70.0 on the 7 paired tracks (67.5 across all 8), leads Static-model MPC on permanent drift (77.7 vs. 61.7), matches it on standard 12×5 (83.6 vs. 82.7), reaches 93.7 across the 6 industrial mechanistic cases, and scores 50.5 (100% safe) on blind pairing without any plant model. On blind-release-audit-v3 (seed 2026121801), it averages 82.0 vs. Static-model MPC across 4 unseen extreme MIMO topologies (97.9% safe) and 91.4% recovery (3/3 safe) on paired external SciPy ODE episodes.",
     "bottleneck_title": "Trails Static-model MPC on large MIMO tails, fedbatch_bio, and zero-evidence blind starts",
     "bottleneck": "Against the calibrated Static-model MPC baseline (which is given the exact initial linear model and averages 79.1 across the 7 paired tracks), the 30.4M network remains behind on 24×10 (62.7 vs. 87.5), 48×20 (42.0 vs. 68.8), and the 14 held-out mechanistic cases (70.6 vs. 91.1, driven mainly by fedbatch_bio at −100.0 and FCCU at 17.8; median 89.7). On the 3 unseen external SciPy ODE blind episodes with strictly centered zero-directional-evidence initial states, the odd-equivariant controller outputs near-zero moves (−3.8% vs. Static-model MPC, 66.7% safe).",
-    "next_title": "Train AIO M.4 v4.3 (20M / 60M DirectRL) with verified <1e-6 replay stability and gate strictly on frozen bench + blind audit",
-    "next": "AIO M.2.30M.OmniPlan remains the sole published checkpoint on Hugging Face and ModelScope while AIO M.4 v4.3 trains pure on-policy leave-one-out RL across 31 plant families (5 compositional networks, physical-time PhysicalField, and 16 mechanistic pretrain ODEs) at 20.2M and 60.0M scales with verified <1e-6 BF16 rollout/replay parity and per-family risk budgets. Candidates are evaluated on the 6-pillar 8-metric industrial bench, unseen handover coverage, frozen 8-track AIOGym Bench, and sealed blind audit before any public weight release."
+    "next_title": "Train paired AIO M.4.5 60.6M Pure-Control DirectRL (Colab G4 + guomao) with HflashLinearArena and strict bench gating",
+    "next": "AIO M.2.30M.OmniPlan remains the sole published checkpoint on Hugging Face and ModelScope while paired 60.58M pure-control AIO M.4.5 DirectRL models (v45_control, F_SPEC=6, zero price/work-order inputs, bounded_lex) train across full 14-family HflashLinearArena, 34 mechanistic pretrain ODEs, compositional networks, and physical-time PhysicalField on Colab G4 Blackwell (seed=871, ~20.4k live_steps/s) and guomao RTX 5090 (seed=872). Candidates are evaluated on the frozen 8-track AIOGym Bench, handover/invariance audits, and fresh-seed sealed blind audit before any public weight update."
   },
   "insights_zh": {
     "finding_title": "单一 30.4M 权重 7 主赛道均分 70.0（全 8 赛道 100% 安全），独立盲审通过",
     "finding": "在最新核验的 720 步 AIOGym Bench 上，AIO M.2.30M.OmniPlan 在全部 8 条赛道保持 100.0% 安全率，7 条配对赛道均分 70.0（全 8 赛道均分 67.5）：永久漂移 12×5 领先静态模型 MPC（77.7 对 61.7），标准 12×5 与其基本持平（83.6 对 82.7），6 族工业机理均分 93.7，无模型盲控 unpaired-12x5 得 50.5（零跳停）。在 blind-release-audit-v3（seed=2026121801）中，4 组未见极端 MIMO 拓扑相对静态模型 MPC 均分 82.0（安全率 97.9%），3 个配对外部 SciPy ODE 回合平均恢复率 91.4%（3/3 安全）。",
     "bottleneck_title": "大规模 MIMO 尾部、补料生物反应与零先验盲控初态仍有差距",
     "bottleneck": "对照拥有初始线性模型的校准版静态模型 MPC（7 主赛道均分 79.1），30.4M 网络在 24×10（62.7 对 87.5）、48×20（42.0 对 68.8）以及 14 族留出机理（70.6 对 91.1，中位 89.7，主要受补料生物反应器 −100.0 与 FCCU 17.8 拖累）上仍落后。在 3 个完全居中、无方向先验的外部 SciPy ODE 盲控回合中，奇对称控制器几乎保持不动（相对静态模型 MPC −3.8%，安全率 66.7%）。",
-    "next_title": "推进 AIO M.4 v4.3（20M / 60M）纯强化学习训练，严格以冻结基准与盲审把关",
-    "next": "Hugging Face 与 ModelScope 继续维持 AIO M.2.30M.OmniPlan 作为唯一公开权重。新一代 AIO M.4 v4.3 已在 31 族训练场（5 族守恒组合网络、物理时间 PhysicalField 与 16 族机理预训 ODE）上以实测 <1e-6 重放一致性与分族风险约束推进 20.2M 与 60.0M 训练，待候选在 6 支柱 8 指标评测、未见装置交班审核、冻结 8 赛道 AIOGym Bench 与封闭盲审全部稳定超越后，再更新公开权重。"
+    "next_title": "在 Colab G4 与 guomao 推进 AIO M.4.5 60.6M 纯控制双种子训练，严格以冻结基准与盲审把关",
+    "next": "Hugging Face 与 ModelScope 继续维持 AIO M.2.30M.OmniPlan 作为唯一公开权重。新一代 60.58M 纯控制 AIO M.4.5（v45_control、F_SPEC=6、零价格/工单输入、bounded_lex）已在 Colab G4 Blackwell（seed=871，约 20.4k live_steps/s）与 guomao RTX 5090（seed=872）同步训练，覆盖 14 族 HflashLinearArena、34 族机理预训 ODE、组合网络与物理时间场；待候选在冻结 8 赛道 AIOGym Bench、交班/不变性审核与封闭盲审全面稳定超越后，再更新公开权重。"
   },
   "timeline": [
+    {
+      "date": "2026-12-21 17:30",
+      "tone": "good",
+      "text": "guomao RTX 5090 (AIO M.4.60M.DirectRL v4.3 scalar) completed 12,000/12,000 steps (best dev-val 0.1019 @ 5,400). Milestone audit of 60M@5400 passed Gate 1.5 independence (0 overlaps), 100% recent sign symmetry, 48/48 CV-span invariance, 86.1% handover non-inferiority vs. legacy (0 hard-limit trips), and 100% safe external SciPy ODE (+68.95% overall / +114.46% paired recovery vs. Static MPC, 13.39 ms latency), while blind extreme MIMO (-37.86, 83.3% safe) and DEV 18x8 handover (A=140.48, C=125.88 vs. Hold 65.91 / StaticMPC 58.55) remained honest No-Go without linear MIMO training. Landed pure-control profile v45_control (F_SPEC=6, zero price/work-order inputs), minimal self-derived handoff interface, branchless zero-sync Hflash stepping, and multi-process CPU env prefetch (#549). Hot-switched live Colab G4 Blackwell (seed=871, no grad-ckpt, B=128/96/64/48, env_workers=8) to 20.4k live_steps/s (2.7x throughput, 43.7 GB peak reserved VRAM, <1e-6 replay error) and launched paired M.4.5 60M pure-control seed=872 on guomao RTX 5090 (<16 GB VRAM, 00:00-10:30 CST quiet hours). Public weights remain AIO M.2.30M.OmniPlan.",
+      "text_zh": "guomao RTX 5090（AIO M.4.60M.DirectRL v4.3 scalar）完成全部 12,000/12,000 步（最佳 dev-val 0.1019 @ 5,400 步）。60M@5400 里程碑审核通过 Gate 1.5 独立性（0 重叠）、近期符号对称 100%、CV 量程不变 48/48、压缩空气交班不劣于差原控 86.1%（0 硬限跳停），在未见外部 SciPy ODE 达 100% 安全且相对静态 MPC 恢复率 +68.95%（配对 +114.46%，延迟 13.39 ms）；但盲审极端 MIMO（-37.86，安全率 83.3%）与 DEV 18x8 交接（A=140.48、C=125.88 对 Hold 65.91 / 静态 MPC 58.55）仍维持诚实 No-Go。已合入纯粹控制配置 v45_control（F_SPEC=6、零价格/工单字段）、自算极简现场接口、Hflash 零同步步进与多进程 CPU 预取（#549），热切换在线 Colab G4 Blackwell（seed=871，关闭重计算，B=128/96/64/48，8 进程预取，实测 20.4k live_steps/s，吞吐提升 2.7 倍，峰值显存 43.7 GB，重放误差 <1e-6），并在 guomao RTX 5090 启动配对 M.4.5 60M 纯控制 seed=872（<16 GB 显存，遵守 00:00–10:30 静音）。公开权重维持 AIO M.2.30M.OmniPlan。"
+    },
     {
       "date": "2026-12-21 12:00",
       "tone": "good",
@@ -78,21 +84,39 @@
   "runs": [],
   "train_labels": [
     {
+      "prefix": "aio-m45-60m-g4-s871",
+      "en": "AIO M.4.61M.DirectRL (v4.5 Pure-Control · bounded_lex · s871 · Colab G4 Blackwell)",
+      "zh": "AIO M.4.61M.DirectRL（v4.5 纯控制 · bounded_lex · s871 · Colab G4）",
+      "show": true
+    },
+    {
+      "prefix": "AIO-M.4.60M.DirectRL-v45",
+      "en": "AIO M.4.61M.DirectRL (v4.5 Pure-Control · bounded_lex · s872 · guomao RTX 5090)",
+      "zh": "AIO M.4.61M.DirectRL（v4.5 纯控制 · bounded_lex · s872 · guomao 5090）",
+      "show": true
+    },
+    {
+      "prefix": "AIO-M.4.6M.DirectRL-v45",
+      "en": "AIO M.4.6M.DirectRL (v4.5 2x2 causal ablation · baolong RTX 4090)",
+      "zh": "AIO M.4.6M.DirectRL（v4.5 2×2 因果消融 · baolong 4090）",
+      "show": true
+    },
+    {
       "prefix": "AIO-M.4.20M.DirectRL-v43",
-      "en": "AIO M.4.20M.DirectRL (v4.3 bounded_lex · 20.2M · baolong RTX 4090)",
-      "zh": "AIO M.4.20M.DirectRL（v4.3 bounded_lex · 2020 万 · baolong 4090）",
+      "en": "AIO M.4.20M.DirectRL (v4.3 bounded_lex · completed · baolong RTX 4090)",
+      "zh": "AIO M.4.20M.DirectRL（v4.3 bounded_lex · 已完成 · baolong 4090）",
       "show": true
     },
     {
       "prefix": "aio-m4-20m-v43",
-      "en": "AIO M.4.20M.DirectRL (v4.3 scalar · 20.2M · Colab L4)",
-      "zh": "AIO M.4.20M.DirectRL（v4.3 scalar · 2020 万 · Colab L4）",
-      "show": true
+      "en": "AIO M.4.20M.DirectRL (v4.3 scalar · stopped · Colab L4)",
+      "zh": "AIO M.4.20M.DirectRL（v4.3 scalar · 已停 · Colab L4）",
+      "show": false
     },
     {
       "prefix": "AIO-M.4.60M.DirectRL-v43",
-      "en": "AIO M.4.60M.DirectRL (v4.3 scalar · 60.0M · guomao RTX 5090)",
-      "zh": "AIO M.4.60M.DirectRL（v4.3 scalar · 6000 万 · guomao 5090）",
+      "en": "AIO M.4.60M.DirectRL (v4.3 scalar · completed · guomao RTX 5090)",
+      "zh": "AIO M.4.60M.DirectRL（v4.3 scalar · 已完成 · guomao 5090）",
       "show": true
     },
     {
