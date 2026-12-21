@@ -465,3 +465,24 @@ def test_new_vm_fast_grabber_and_legacy_fallback(tmp_path, monkeypatch):
     assert colab_calls and colab_calls[0][:3] == ('new', '-s', 'g4job-1')
 
 
+def test_pull_accepts_three_element_hashed_meta(tmp_path, monkeypatch):
+    """pull() must unpack both 2-element [size, mtime] and 3-element [size, mtime, sha16] file metadata (#505)."""
+    monkeypatch.setattr(cj, 'ROOT', tmp_path)
+    (tmp_path / 'j3').mkdir(parents=True)
+    payload = b'{"step": 1}\n'
+    mtime = 1797800000.0
+
+    def fake_rexec(s, job, code, timeout=300, **vals):
+        return {'files': {'run/metrics.jsonl': [len(payload), mtime, 'deadbeef01234567']}, 'size': len(payload), 'parts': ['f']}
+
+    def fake_download(s, remote_path, local_path, expected_size=None, **kw):
+        Path(local_path).write_bytes(payload)
+
+    monkeypatch.setattr(cj, 'rexec', fake_rexec)
+    monkeypatch.setattr(cj, 'download_part', fake_download)
+    got = cj.pull('sess', {'name': 'j3', 'ssh_xfer': False}, ['run/metrics.jsonl'], tar=False)
+    assert got['run/metrics.jsonl'][0] == len(payload)
+    assert (tmp_path / 'j3' / 'run' / 'metrics.jsonl').read_bytes() == payload
+
+
+

@@ -130,6 +130,7 @@ def grab_runtime(
     workers: int = 3,
     interval: float = 0.35,
     req_timeout: float = 45.0,
+    stagger_window: float = 28.0,
     max_wait: float = 0.0,
     log_every: float = 15.0,
     reconcile_every: float = 30.0,
@@ -306,9 +307,11 @@ def grab_runtime(
     def _worker_loop(worker_id: int) -> None:
         nonlocal attempts, rate_limit_streak, auth_error_streak, cooldown_until, last_error
         client = _make_client()
-        # Stagger initial launch evenly across workers so probes interleave smoothly
-        if workers > 1 and worker_id > 0:
-            stagger = min(interval, 0.35) * (worker_id / max(workers, 1))
+        # Stagger initial launch evenly across `stagger_window` (e.g. 28s) so concurrent workers
+        # enter the ~30s G4 backend queue continuously instead of bunching in synchronized bursts.
+        if workers > 1 and worker_id > 0 and stagger_window > 0:
+            eff_window = min(stagger_window, max_wait * 0.5) if max_wait > 0 else stagger_window
+            stagger = eff_window * (worker_id / max(workers, 1))
             if stop_event.wait(stagger):
                 return
 
@@ -529,6 +532,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--workers", type=int, default=3, help="Concurrent keep-alive probe threads (default: 3).")
     ap.add_argument("--interval", type=float, default=0.35, help="Per-worker delay between probes in seconds (default: 0.35).")
     ap.add_argument("--req-timeout", type=float, default=45.0, help="Per-POST HTTP read timeout in seconds (default: 45).")
+    ap.add_argument("--stagger-window", type=float, default=28.0, help="Spread worker start times across N seconds for continuous sliding coverage (default: 28).")
     ap.add_argument("--max-wait", type=float, default=0.0, help="Max wait seconds (0 = wait until acquired or signalled).")
     ap.add_argument("--log-every", type=float, default=15.0, help="Progress log cadence in seconds (default: 15).")
     ap.add_argument("--reconcile-every", type=float, default=30.0, help="Server assignment reconciliation cadence in seconds.")
@@ -544,6 +548,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         workers=max(1, int(args.workers)),
         interval=max(0.05, float(args.interval)),
         req_timeout=max(5.0, float(args.req_timeout)),
+        stagger_window=max(0.0, float(args.stagger_window)),
         max_wait=max(0.0, float(args.max_wait)),
         log_every=max(2.0, float(args.log_every)),
         reconcile_every=max(5.0, float(args.reconcile_every)),

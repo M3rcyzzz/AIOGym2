@@ -586,7 +586,8 @@ def pull(s, job, rels, tar):
         else:
             (d/rels[0]).parent.mkdir(parents=True, exist_ok=True)
             os.replace(whole, d/rels[0])
-    for r, (_, mt) in st['files'].items():
+    for r, meta in st['files'].items():
+        mt = meta[1]
         os.utime(d/r, (mt, mt))
     return st['files']
 
@@ -1333,6 +1334,7 @@ def new_vm(job, limit=3600):
         workers = max(1, int(job.get('grab_workers', 3)))
         interval = max(0.05, float(job.get('grab_interval', 0.35)))
         req_timeout = max(10.0, float(job.get('grab_timeout', 45.0)))
+        stagger_window = max(0.0, float(job.get('grab_stagger', 28.0)))
         cmd = [
             sys.executable, str(grab_py),
             '--session', s,
@@ -1340,6 +1342,7 @@ def new_vm(job, limit=3600):
             '--workers', str(workers),
             '--interval', str(interval),
             '--req-timeout', str(req_timeout),
+            '--stagger-window', str(stagger_window),
             '--max-wait', str(float(limit)),
             '--log-every', '30',
             '--out', str(out_json),
