@@ -30,6 +30,9 @@ import torch
 
 from aio.m4.hflash_arena import (
     ABLATE_HOLDOUT_LINEAR_FAMILIES,
+    COMPOSITIONAL_MECH_FAMILIES,
+    COMPOSITIONAL_TRAIN_TOPOLOGIES,
+    COMPOSITIONAL_TRAIN_Z,
     FROZEN_EVAL_PLANTS,
     HFLASH_LINEAR_FAMILIES,
     HFLASH_MECH_DEV_IN_DIST_PLANTS,
@@ -37,9 +40,11 @@ from aio.m4.hflash_arena import (
     HFLASH_PRETRAIN_ONLY_PLANTS,
     HFLASH_PRETRAIN_PLANTS,
     HFLASH_TRAIN_MECH_PLANTS,
+    HflashCompositionalArena,
     HflashLinearArena,
     HflashPretrainArena,
     _assert_not_frozen_mech_token,
+    compositional_mech_dims,
 )
 from hflash.plants.compositional.networks import (
     ALL_NET_TOPOLOGIES,
@@ -2253,6 +2258,19 @@ def _sample_v42_full(
     )
 
 
+_V46_HFLASH100_PROFILES: tuple[str, ...] = ("v46_hflash100",)
+_V46_HARD_MECH_PLANTS: frozenset[str] = frozenset(
+    {
+        "heat_rxn",
+        "multidelay_col",
+        "exothermic_cstr_direct",
+        "plantwide_dual_train",
+        "district_cooling_6z",
+        "column",
+        "ph",
+        "petlyuk_dwcol",
+    }
+)
 _V45_CONTROL_PROFILES: tuple[str, ...] = (
     "v45_control",
     "v45_control_high16",
@@ -2265,16 +2283,32 @@ _V45_ABLATE_PROFILES: tuple[str, ...] = (
     "v45_ablate_10",
     "v45_ablate_11",
 )
-_V45_ALL_PROFILES: tuple[str, ...] = ("v45_universal",) + _V45_CONTROL_PROFILES + _V45_ABLATE_PROFILES
+_V45_ALL_PROFILES: tuple[str, ...] = (
+    _V46_HFLASH100_PROFILES + ("v45_universal",) + _V45_CONTROL_PROFILES + _V45_ABLATE_PROFILES
+)
 
 
 def profile_catalog_spec(mix_profile: str) -> dict[str, Any]:
     """Return the declarative catalog-coverage specification for a training mix profile (#552).
 
     Main profiles cover all 34 eligible Hflash split='train' mechanistic plants and all 14 linear
-    families; ablation profiles declare every exclusion, reason, and version explicitly.
+    families; `v46_hflash100` runs 100% on canonical Hflash `ProcessBatch` (zero bolted-on envs).
     """
     prof = str(mix_profile)
+    if prof == "v46_hflash100":
+        return dict(
+            mix_profile=prof,
+            profile_version="v46_hflash100/v1-pure-processbatch-100pct",
+            excluded_mech=(),
+            excluded_linear=(),
+            exclusion_reason="",
+            require_full_mech=True,
+            require_full_linear=True,
+            pure_processbatch=True,
+            nominal_hflash_linear_share=0.48,
+            nominal_hflash_mech_share=0.40,
+            nominal_hflash_comp_share=0.12,
+        )
     if prof == "v45_control":
         return dict(
             mix_profile=prof,
@@ -2526,6 +2560,19 @@ def sample_ticket(
             return desc, action_seed
         c_str, m_str = fixed.lower().split("x", 1)
         c, m = int(c_str), int(m_str)
+        if mix_profile == "v46_hflash100":
+            desc = dict(
+                family="hflash_linear",
+                category="hflash_linear",
+                c=c,
+                m=m,
+                regime=f"hflash_linear_{c}x{m}",
+                prior=_choose_prior(rng, progress),
+                history=("cold_start" if rng.random() < 0.38 else "mixed"),
+                exclude_families=(),
+                seed=env_seed,
+            )
+            return desc, action_seed
         use_phys = mix_profile == "v42_full"
         reg = rng.choice(PHYSICAL_REGIMES if use_phys else REGIMES)
         hist = "quiet" if reg in ("quiet", "boundary_quiet") else rng.choices(
@@ -2544,6 +2591,285 @@ def sample_ticket(
         if use_phys:
             desc["randomize_u_eq"] = True
         return desc, action_seed
+
+    # -----------------------------------------------------------------------
+    # 100% Canonical Hflash (`ProcessBatch`) mainline profile (`v46_hflash100`):
+    # ZERO bolted-on external envs (no PhysicalField, no legacy Field, no FeedforwardTimingEnv,
+    # no ArchiveOrderShiftEnv, no CrossLoopHeaderEnv, no off-ProcessBatch compositional nets).
+    #   48% HflashLinearArena (all 14 linear MIMO families 1x1..48x20 + native quiet/boundary_quiet,
+    #       confounded_pi, dv_sens_delay ff_timing, sparse_header & archive_regime_shift)
+    #   40% HflashMechArena (ALL 34 split="train" ODE/DAE plants + quiet/confounded_pi/archive_shift)
+    #   12% HflashCompositionalArena (5 variable-topology pure-control conservation ODE networks
+    #       compiled natively into ProcessBatch via build_compositional_batch)
+    # -----------------------------------------------------------------------
+    if mix_profile == "v46_hflash100":
+        rng_u = random.Random(int(seed) * 73856093 + int(step) * 19349663 + 0x46100F1A)
+        u_main = rng.random()
+        cold_u = rng_u.random()
+
+        if shapes_mode == "siso":
+            c_s, m_s = rng.choices(((1, 1), (2, 1)), weights=(0.65, 0.35), k=1)[0]
+            s_mode = rng.choices(("broad", "quiet", "confounded_pi", "ff_timing"), weights=(0.55, 0.15, 0.15, 0.15), k=1)[0]
+            if s_mode == "quiet":
+                is_bq = rng.random() < 0.50
+                return (
+                    dict(
+                        family="hflash_linear",
+                        category="hflash_linear_quiet",
+                        c=c_s,
+                        m=m_s,
+                        linear_family=("boundary_park" if is_bq else None),
+                        quiet=True,
+                        regime=("hflash_boundary_quiet" if is_bq else "hflash_quiet"),
+                        prior=_choose_prior(rng, progress),
+                        history="quiet",
+                        mask_history=False,
+                        exclude_families=(),
+                        seed=env_seed,
+                    ),
+                    action_seed,
+                )
+            if s_mode == "ff_timing":
+                return (
+                    dict(
+                        family="hflash_linear",
+                        category="hflash_linear_ff_timing",
+                        c=2,
+                        m=1,
+                        dv_sens_delay_max=8,
+                        family_opts={"ff_timing": True},
+                        regime="hflash_ff_timing_2x1",
+                        prior=_choose_prior(rng, progress),
+                        history="mixed",
+                        mask_history=False,
+                        wrong_archive_prob=0.10,
+                        exclude_families=(),
+                        seed=env_seed,
+                    ),
+                    action_seed,
+                )
+            hist_s = "confounded_pi" if s_mode == "confounded_pi" else ("cold_start" if cold_u < 0.30 else "mixed")
+            return (
+                dict(
+                    family="hflash_linear",
+                    category="hflash_linear",
+                    c=c_s,
+                    m=m_s,
+                    regime=f"hflash_linear_{c_s}x{m_s}",
+                    prior=_choose_prior(rng, progress, blind_boost=(s_mode == "confounded_pi")),
+                    history=hist_s,
+                    mask_history=(hist_s == "mixed" and 0.30 <= cold_u < 0.55),
+                    wrong_archive_prob=(0.20 if s_mode == "confounded_pi" else 0.10),
+                    exclude_families=(),
+                    seed=env_seed,
+                ),
+                action_seed,
+            )
+
+        # 1) 48% HflashLinearArena (all 14 linear MIMO families + native absorbed mechanisms)
+        if u_main < 0.48:
+            u_lin = u_main / 0.48
+            if u_lin < (30.0 / 48.0):
+                if shapes_mode == "micro":
+                    c_lin, m_lin = rng.choices(
+                        ((1, 1), (2, 1), (2, 2), (4, 2), (6, 3), (8, 4)),
+                        weights=(0.14, 0.10, 0.14, 0.24, 0.22, 0.16),
+                        k=1,
+                    )[0]
+                else:
+                    lin_shapes = (
+                        (1, 1), (2, 1), (2, 2), (4, 2), (6, 3), (8, 4), (9, 4),
+                        (12, 5), (12, 6), (16, 7), (20, 8), (24, 10), (32, 14), (48, 20),
+                    )
+                    lg = 0.4 + 0.6 * progress
+                    lin_weights = (
+                        0.05, 0.04, 0.05, 0.06, 0.08, 0.08, 0.07,
+                        0.15, 0.09, 0.09, 0.07, 0.15 * lg, 0.09 * lg, 0.11 * lg,
+                    )
+                    c_lin, m_lin = rng.choices(lin_shapes, weights=lin_weights, k=1)[0]
+                lin_prior = rng.choices(("none", "primary_only", "mixed", "full"), weights=(0.36, 0.24, 0.20, 0.20), k=1)[0]
+                if cold_u < 0.38:
+                    lin_hist, lin_mask = "cold_start", False
+                elif cold_u < 0.60:
+                    lin_hist, lin_mask = "mixed", True
+                elif cold_u < 0.72:
+                    lin_hist, lin_mask = "confounded_pi", False
+                else:
+                    lin_hist, lin_mask = "mixed", False
+                return (
+                    dict(
+                        family="hflash_linear",
+                        category="hflash_linear",
+                        c=c_lin,
+                        m=m_lin,
+                        regime=f"hflash_linear_{c_lin}x{m_lin}",
+                        prior=lin_prior,
+                        history=lin_hist,
+                        mask_history=lin_mask,
+                        dv_sens_delay_max=(6 if rng_u.random() < 0.45 else 0),
+                        wrong_archive_prob=(0.12 if (lin_hist != "cold_start" and not lin_mask) else 0.0),
+                        archive_regime_shift=(lin_hist == "mixed" and not lin_mask and rng_u.random() < 0.18),
+                        exclude_families=(),
+                        seed=env_seed,
+                    ),
+                    action_seed,
+                )
+            if u_lin < (36.0 / 48.0):
+                # 6% native quiet & boundary_quiet on canonical ProcessBatch
+                q_shapes = ((1, 1), (2, 1), (2, 2), (4, 2), (8, 4)) if shapes_mode == "micro" else ((1, 1), (2, 2), (4, 2), (8, 4), (12, 5), (24, 10))
+                c_q, m_q = rng.choice(q_shapes)
+                is_bq = rng.random() < 0.50
+                return (
+                    dict(
+                        family="hflash_linear",
+                        category="hflash_linear_quiet",
+                        c=c_q,
+                        m=m_q,
+                        linear_family=("boundary_park" if is_bq else None),
+                        quiet=True,
+                        regime=(f"hflash_boundary_quiet_{c_q}x{m_q}" if is_bq else f"hflash_quiet_{c_q}x{m_q}"),
+                        prior=_choose_prior(rng, progress),
+                        history="quiet",
+                        mask_history=False,
+                        exclude_families=(),
+                        seed=env_seed,
+                    ),
+                    action_seed,
+                )
+            if u_lin < (40.0 / 48.0):
+                # 4% native confounded_pi + wrong-archive interference on canonical ProcessBatch
+                cf_shapes = ((1, 1), (2, 2), (4, 2), (6, 3)) if shapes_mode == "micro" else ((1, 1), (2, 2), (4, 2), (6, 3), (12, 5))
+                c_cf, m_cf = rng.choice(cf_shapes)
+                return (
+                    dict(
+                        family="hflash_linear",
+                        category="hflash_linear_confound",
+                        c=c_cf,
+                        m=m_cf,
+                        regime=f"hflash_confounded_pi_{c_cf}x{m_cf}",
+                        prior=_choose_prior(rng, progress, blind_boost=True),
+                        history="confounded_pi",
+                        mask_history=False,
+                        wrong_archive_prob=0.22,
+                        exclude_families=(),
+                        seed=env_seed,
+                    ),
+                    action_seed,
+                )
+            if u_lin < (44.0 / 48.0):
+                # 4% native measurable DV feedforward timing (all 6 strata via dv_sens_delay + P["dead"])
+                ff_shapes = ((2, 1), (4, 2), (6, 3)) if shapes_mode == "micro" else ((2, 1), (4, 2), (6, 3), (12, 5))
+                c_ff, m_ff = rng.choice(ff_shapes)
+                return (
+                    dict(
+                        family="hflash_linear",
+                        category="hflash_linear_ff_timing",
+                        c=c_ff,
+                        m=m_ff,
+                        dv_sens_delay_max=8,
+                        family_opts={"ff_timing": True},
+                        regime=f"hflash_ff_timing_{c_ff}x{m_ff}",
+                        prior=_choose_prior(rng, progress),
+                        history="mixed",
+                        mask_history=False,
+                        wrong_archive_prob=0.10,
+                        exclude_families=(),
+                        seed=env_seed,
+                    ),
+                    action_seed,
+                )
+            # 4% native sparse cross-loop header + multi-segment archive regime shift on ProcessBatch
+            sh_shapes = ((4, 3), (6, 4)) if shapes_mode == "micro" else ((4, 3), (6, 4), (10, 5), (12, 5))
+            c_sh, m_sh = rng.choice(sh_shapes)
+            return (
+                dict(
+                    family="hflash_linear",
+                    category="hflash_linear_sparse_header",
+                    c=c_sh,
+                    m=m_sh,
+                    dv_sens_delay_max=6,
+                    family_opts={"sparse_header": True},
+                    regime=f"hflash_sparse_header_{c_sh}x{m_sh}",
+                    prior=_choose_prior(rng, progress),
+                    history="mixed",
+                    mask_history=False,
+                    archive_regime_shift=True,
+                    wrong_archive_prob=0.15,
+                    exclude_families=(),
+                    seed=env_seed,
+                ),
+                action_seed,
+            )
+
+        # 2) 40% HflashMechArena (ALL 34 split="train" ODE/DAE plants)
+        if u_main < 0.88:
+            mech_source = HFLASH_PRETRAIN_PLANTS
+            if shapes_mode == "micro":
+                pool_names = tuple(p for p in mech_source if HFLASH_PRETRAIN_DIMS[p][1] <= 6) or mech_source
+            else:
+                pool_names = mech_source
+            mech_weights = [1.6 if p in _V46_HARD_MECH_PLANTS else 1.0 for p in pool_names]
+            plant_name = rng.choices(pool_names, weights=mech_weights, k=1)[0]
+            assert plant_name in _HFLASH_PRETRAIN_SET and plant_name not in FROZEN_EVAL_PLANTS
+            c_m, m_m = HFLASH_PRETRAIN_DIMS[plant_name]
+            hist = rng.choices(("mixed", "random", "pi", "confounded_pi", "quiet"), weights=(0.44, 0.16, 0.12, 0.16, 0.12), k=1)[0]
+            is_q_mech = hist == "quiet"
+            desc = dict(
+                family="hflash_mech",
+                category="hflash_mech",
+                plant_name=plant_name,
+                c=c_m,
+                m=m_m,
+                regime=f"hflash_{plant_name}",
+                prior=_choose_prior(rng, progress, blind_boost=(hist == "confounded_pi")),
+                history=hist,
+                quiet=is_q_mech,
+                dv_delay_max=8,
+                wrong_archive_prob=(0.0 if is_q_mech else 0.10),
+                archive_regime_shift=(not is_q_mech and hist != "confounded_pi" and rng_u.random() < 0.15),
+                industrial_drift=(not is_q_mech and rng_u.random() < 0.45),
+                seed=env_seed,
+            )
+            if (not is_q_mech) and cold_u < 0.26:
+                desc["history"] = "cold_start"
+                desc["wrong_archive_prob"] = 0.0
+                desc["archive_regime_shift"] = False
+            elif (not is_q_mech) and cold_u < 0.40:
+                desc["mask_history"] = True
+                desc["wrong_archive_prob"] = 0.0
+                desc["archive_regime_shift"] = False
+            return desc, action_seed
+
+        # 3) 12% HflashCompositionalArena (5 variable-topology pure-control ProcessBatch conservation networks)
+        cfam = rng.choices(COMPOSITIONAL_MECH_FAMILIES, weights=(0.24, 0.20, 0.20, 0.18, 0.18), k=1)[0]
+        topo = rng.choice(COMPOSITIONAL_TRAIN_TOPOLOGIES)
+        z_c = rng.choice((2, 3) if shapes_mode == "micro" else COMPOSITIONAL_TRAIN_Z)
+        c_cp, m_cp = compositional_mech_dims(cfam, z_c, topo)
+        hist_c = rng.choices(("mixed", "confounded_pi", "quiet", "cold_start"), weights=(0.46, 0.18, 0.12, 0.24), k=1)[0]
+        is_q_c = hist_c == "quiet"
+        desc_c = dict(
+            family="hflash_comp",
+            category="hflash_comp",
+            comp_family=cfam,
+            topology=topo,
+            z=z_c,
+            c=c_cp,
+            m=m_cp,
+            regime=f"hflash_comp_{cfam}_{topo}_{z_c}z",
+            prior=_choose_prior(rng, progress, blind_boost=(hist_c == "confounded_pi")),
+            history=hist_c,
+            quiet=is_q_c,
+            dv_delay_max=8,
+            wrong_archive_prob=(0.0 if (is_q_c or hist_c == "cold_start") else 0.10),
+            archive_regime_shift=(not is_q_c and hist_c not in ("cold_start", "confounded_pi") and rng_u.random() < 0.15),
+            industrial_drift=(not is_q_c and rng_u.random() < 0.40),
+            seed=env_seed,
+        )
+        if hist_c not in ("quiet", "cold_start") and cold_u < 0.18:
+            desc_c["mask_history"] = True
+            desc_c["wrong_archive_prob"] = 0.0
+            desc_c["archive_regime_shift"] = False
+        return desc_c, action_seed
 
     # Dedicated Hflash-first pure-control distribution (`v45_control` and paired 16-plant cell `v45_control_high16`):
     # Makes Hflash native (14-family linear MIMO + mechanistic ODE/DAE plants) the primary training
@@ -3166,6 +3492,7 @@ def build_env(
     | QualityInventoryNet
     | HflashPretrainArena
     | HflashLinearArena
+    | HflashCompositionalArena
     | FeedforwardTimingEnv
     | ArchiveOrderShiftEnv
     | CrossLoopHeaderEnv
@@ -3300,6 +3627,12 @@ def build_env(
             history=str(desc.get("history", "cold_start")),
             mask_history=bool(desc.get("mask_history", False)),
             archive_k=k_arc,
+            family=desc.get("linear_family", None),
+            quiet=bool(desc.get("quiet", False)),
+            dv_sens_delay_max=int(desc.get("dv_sens_delay_max", 0)),
+            family_opts=desc.get("family_opts", None),
+            wrong_archive_prob=float(desc.get("wrong_archive_prob", 0.0)),
+            archive_regime_shift=bool(desc.get("archive_regime_shift", False)),
             exclude_families=tuple(desc.get("exclude_families", ())),
         )
         if req_prior == "primary_only":
@@ -3320,6 +3653,35 @@ def build_env(
             mask_history=bool(desc.get("mask_history", False)),
             archive_k=k_arc,
             dv_delay_max=int(desc.get("dv_delay_max", 0)),
+            quiet=bool(desc.get("quiet", False)),
+            wrong_archive_prob=float(desc.get("wrong_archive_prob", 0.0)),
+            archive_regime_shift=bool(desc.get("archive_regime_shift", False)),
+            industrial_drift=bool(desc.get("industrial_drift", False)),
+        )
+        if req_prior == "primary_only":
+            _apply_primary_only_prior(env, family)
+        return env
+    if family == "hflash_comp":
+        req_prior = str(desc.get("prior", "full"))
+        init_prior = "full" if req_prior == "primary_only" else req_prior
+        env = HflashCompositionalArena(
+            cfg,
+            b=int(batch),
+            comp_family=str(desc.get("comp_family", "thermal")),
+            n_zones=int(desc.get("z", 3)),
+            topology=str(desc.get("topology", "line")),
+            seed=int(desc["seed"]),
+            device=device,
+            steps=int(steps),
+            prior=init_prior,
+            history=str(desc.get("history", "mixed")),
+            mask_history=bool(desc.get("mask_history", False)),
+            archive_k=k_arc,
+            dv_delay_max=int(desc.get("dv_delay_max", 8)),
+            quiet=bool(desc.get("quiet", False)),
+            wrong_archive_prob=float(desc.get("wrong_archive_prob", 0.0)),
+            archive_regime_shift=bool(desc.get("archive_regime_shift", False)),
+            industrial_drift=bool(desc.get("industrial_drift", False)),
         )
         if req_prior == "primary_only":
             _apply_primary_only_prior(env, family)

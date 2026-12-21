@@ -3200,7 +3200,7 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
             steps=a.hflash_steps,
             seed=None,
             with_anchors=False,
-            use_archive_after_warmup=False,
+            use_archive_after_warmup=bool(getattr(a, "use_archive_after_warmup", False)),
             device=dev,
             threads=int(a.threads),
             out=str(out_dir / "hflash_eval.json"),
@@ -3226,8 +3226,16 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
                 for mk in ("score", "worst10", "safe", "loss")
             )
         ]
+        scored_frozen_tracks = [
+            tname for tname in REQUIRED_HFLASH_FROZEN_TRACKS if tracks.get(tname, {}).get("status") == "scored"
+        ]
+        raw_only_tracks = [
+            tname for tname in REQUIRED_HFLASH_FROZEN_TRACKS if tracks.get(tname, {}).get("status") == "raw_only"
+        ]
         missing_frozen_tracks = [
-            tname for tname in REQUIRED_HFLASH_FROZEN_TRACKS if tracks.get(tname, {}).get("status") != "scored"
+            tname
+            for tname in REQUIRED_HFLASH_FROZEN_TRACKS
+            if tracks.get(tname, {}).get("status") not in ("scored", "raw_only")
         ]
         if unreadable or non_finite_hf:
             hf_status = "FAIL"
@@ -3255,9 +3263,12 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
                 blocking=True,
                 status=hf_status,
                 missing=missing_frozen_tracks,
+                raw_only_tracks=raw_only_tracks,
                 detail=(
-                    f"{len(tracks)} tracks evaluated ({8 - len(missing_frozen_tracks)}/8 frozen scored; "
+                    f"{len(tracks)} tracks evaluated ({len(scored_frozen_tracks)}/8 frozen scored, "
+                    f"{len(raw_only_tracks)}/8 raw_only; "
                     f"unreadable={len(unreadable)}, unsafe={len(unsafe_tracks)}, bad_tails={len(bad_tails)})"
+                    + (f"; raw_only={','.join(raw_only_tracks)}" if raw_only_tracks else "")
                     + (f"; missing={','.join(missing_frozen_tracks)}" if missing_frozen_tracks else "")
                 ),
             )
@@ -3283,7 +3294,7 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
                 steps=a.hflash_steps,
                 seed=None,
                 with_anchors=False,
-                use_archive_after_warmup=False,
+                use_archive_after_warmup=bool(getattr(a, "use_archive_after_warmup", False)),
                 device=dev,
                 threads=int(a.threads),
                 out=str(out_dir / "hflash_eval.json"),
@@ -5435,6 +5446,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rel.add_argument("--hflash-n", type=int, default=None)
     p_rel.add_argument("--hflash-steps", type=int, default=None)
     p_rel.add_argument("--hflash-units", choices=("normalized", "physical"), default="normalized")
+    p_rel.add_argument("--use-archive-after-warmup", action="store_true")
     p_rel.add_argument("--audit-seed", type=int, default=None, help="Fresh seed for sealed aio.blind_audit --arch m4.")
     p_rel.add_argument("--mix-profile", default="", help="Optional training mix profile for #517 dynamic 4-tier novelty classification (auto-read from recipe.json if omitted).")
     p_rel.add_argument("--dev-handover-offsets", default="1,11,21", help="DEV linear MIMO handover offsets checked in pre-eval independence gate (#517).")

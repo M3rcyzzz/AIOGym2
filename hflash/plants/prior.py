@@ -1673,6 +1673,16 @@ def draw_plant(
     )
 
     nm, nd, nq, nz, nr = ro["nm"], ro["nd"], ro["nq"], ro["nz"], ro["nr"]
+    if (opts.get("ff_timing") or opts.get("sparse_header")) and ND > 0 and NCV >= 2:
+        if opts.get("sparse_header") and NMV >= 2 and NCV >= 3:
+            nm = nm.clamp_min(2).clamp_max(min(NMV, NCV - 1))
+        else:
+            nm = nm.clamp_max(max(1, NCV - 1))
+        nd = torch.minimum(nd.clamp_min(1), (NCV - nm).clamp_min(0))
+        nz = torch.minimum(nz, (NCV - nm - nd).clamp_min(0))
+        nr = torch.minimum(nr, (nm - 1).clamp_min(0))
+    if opts.get("sparse_header") and NMV >= 2:
+        nr = torch.zeros_like(nr)
     T, rth, arch, linear, rich, geo, store = ro["T"], ro["rth"], ro["arch"], ro["linear"], ro["rich"], ro["geo"], ro["store"]
 
     trk = (ar[None] < nm[:, None]).to(F)
@@ -1831,6 +1841,58 @@ def draw_plant(
     dead = torch.where(rs0[:, :, None], coldead[:, None, :].expand(-1, NCV, -1), dead)
     dead = dead * prc[:, :, None] * uact[:, None, :]
 
+    # Opt-in native canonical Hflash structural mechanisms (zero RNG draw & bit-exact when absent):
+    # 1) `ff_timing`: guarantees strong measurable DV + stratified MV vs DV transport lag + 20% decoy zero.
+    # 2) `sparse_header`: sparse 2-hop shared-header coupling (row 0 coupled to all active MVs + direct DV;
+    #    branch rows 1..nm-1 coupled strictly to own MV j + heterogeneous branch DV transport lags).
+    if opts.get("ff_timing") and ND > 0:
+        r_ff = r.fork()
+        has_dvr = dvr.sum(1) > 0
+        if bool(has_dvr.any()):
+            ff_decoy = r_ff.bern(0.20, m)
+            ff_sgn = r_ff.sign(m, NCV, ND)
+            ff_mag = r_ff.u(m, NCV, ND, lo=0.22, hi=0.55)
+            kd_ff = torch.where(ff_decoy[:, None, None], torch.zeros_like(ff_mag), ff_sgn * ff_mag) * prc[:, :, None] * dact[:, None, :ND] * (~rs0)[:, :, None]
+            K = torch.cat((K[:, :, :NMV], kd_ff, K[:, :, NMV + ND :]), dim=2)
+            # Stratified MV lag [1..5] vs DV physical transport lag [0..14] so (d_trans - d_sens) - d_mv spans all 6 strata.
+            d_mv_ff = r_ff.randint(1, 5, m, NCV, NMV).to(F) * prc[:, :, None] * mvm[:, None, :]
+            d_dv_ff = r_ff.randint(0, min(14, DMAX), m, NCV, ND).to(F) * prc[:, :, None] * dact[:, None, :ND]
+            dead = torch.cat((d_mv_ff, d_dv_ff, dead[:, :, NMV + ND :]), dim=2).clamp(0, DMAX)
+    if opts.get("sparse_header") and NMV >= 2:
+        r_sh = r.fork()
+        # Header row 0 couples to master MV 0 and all branch MVs 1..nm-1; branch rows j>=1 couple ONLY to MV j!
+        row_is_0 = (ar == 0)[None, :, None]
+        is_diag = (ar[:, None] == am[None])[None, :, :]
+        hdr_mask = (row_is_0 | is_diag).to(F)
+        km_trk = K[:, :, :NMV] * hdr_mask
+        # Ensure strong asymmetric header coupling to branch MVs & non-zero diagonal branch gains.
+        diag_mag = r_sh.u(m, NCV, NMV, lo=0.45, hi=1.15) * r_sh.sign(m, NCV, NMV)
+        hdr_br_mag = r_sh.u(m, NCV, NMV, lo=0.30, hi=0.95) * r_sh.sign(m, NCV, NMV)
+        km_trk = torch.where(is_diag & (trk[:, :, None] > 0) & (mvm[:, None, :] > 0), diag_mag, km_trk)
+        km_trk = torch.where(row_is_0 & (~is_diag) & (mvm[:, None, :] > 0), hdr_br_mag, km_trk)
+        # Preserve MV coupling on zone rows so every active row remains controllable, and gate resting rows.
+        km_sh = torch.where(trk[:, :, None] > 0, km_trk, K[:, :, :NMV])
+        km_sh = torch.where(rs0[:, :, None], K[:, :, :NMV], km_sh) * prc[:, :, None] * mvm[:, None, :]
+        z_zero = (zon > 0) & (km_sh.abs().sum(dim=-1) <= 1e-12) & (mvm.sum(dim=-1, keepdim=True) > 0)
+        if bool(z_zero.any()):
+            z_fill = r_sh.u(m, NCV, NMV, lo=0.35, hi=0.95) * r_sh.sign(m, NCV, NMV)
+            km_sh = torch.where(z_zero[:, :, None] & (am[None, None, :] == 0) & (mvm[:, None, :] > 0), z_fill, km_sh)
+        if ND > 0:
+            kd_sh = (
+                r_sh.sign(m, NCV, ND)
+                * r_sh.u(m, NCV, ND, lo=0.25, hi=0.55)
+                * prc[:, :, None]
+                * dact[:, None, :ND]
+                * (~rs0)[:, :, None]
+            )
+            K = torch.cat((km_sh, kd_sh, K[:, :, NMV + ND :]), dim=2)
+            # Header sees DV immediately (lag 0); branch rows see heterogeneous lags across [0..12].
+            br_dv_lag = r_sh.randint(0, min(12, DMAX), m, NCV, ND).to(F)
+            br_dv_lag = torch.where(row_is_0, torch.zeros_like(br_dv_lag), br_dv_lag) * prc[:, :, None] * dact[:, None, :ND]
+            dead = torch.cat((dead[:, :, :NMV].clamp(0, 4), br_dv_lag, dead[:, :, NMV + ND :]), dim=2).clamp(0, DMAX)
+        else:
+            K = torch.cat((km_sh, K[:, :, NMV:]), dim=2)
+
     # ---- internal tracked row shuffle (pairing matrix)
     perm = torch.argsort(U(m, NCV) + (1.0 - trk) * (10.0 + ar[None].to(F)), -1)
     gat = lambda a_: torch.gather(a_, 1, perm[:, :, None].expand(-1, -1, a_.shape[2]))  # noqa: E731
@@ -1886,7 +1948,7 @@ def draw_plant(
 
     # ---- Conserving STOCK chains (all sizes: 1..4 on 12x5, 2..6 on 24x10, 2..8 on 48x20)
     stock = torch.zeros(m, NCV, dtype=F, device=dev)
-    if bool(ro["stock"].any()):
+    if bool(ro["stock"].any()) and not (opts.get("sparse_header") or opts.get("ff_timing")):
         max_v = 8 if NMV >= 20 else (6 if NMV >= 10 else STOCK_MAX_SMALL)
         K, p1r, p1i, p2r, p2i, beta, first, dead, integ, tint, lam, nlag, wa, bandf, stock = _stock_chains(
             r,
@@ -1938,12 +2000,14 @@ def draw_plant(
         dd_max_off = (DMAX * phi_lo_est).floor()[:, None, None]
 
         # Map paired dead time to every row's paired MV, and [0.8, 1.8]*dd_pair elsewhere (capped against DMAX * phi_lo_est)
+        preserve_dead = bool(opts.get("ff_timing") or opts.get("sparse_header"))
         pair_row_dd = (link * dd_pair[:, None, :]).sum(-1)  # (m, NCV)
         mean_dd = (dd_pair * mvm).sum(-1, keepdim=True) / mvm.sum(-1, keepdim=True).clamp_min(1.0)
         base_row_dd = torch.where(trk > 0, pair_row_dd, mean_dd.expand(m, NCV))
         is_pair = torch.cat((link > 0, torch.zeros(m, NCV, NDQ, dtype=torch.bool, device=dev)), 2)
         dd_off = (base_row_dd[:, :, None] * U(m, NCV, NU, lo=0.80, hi=1.80)).floor()
-        dead = torch.minimum(torch.where(is_pair, base_row_dd[:, :, None], dd_off), dd_max_off)
+        if not preserve_dead:
+            dead = torch.minimum(torch.where(is_pair, base_row_dd[:, :, None], dd_off), dd_max_off)
         # Ensure dead + 2.5*tau <= 210 so settling fits inside horizon; preserve oscillatory dynamics on non-RHP channels
         tau_cap = ((210.0 - dead) / 2.5).clamp(2.0, 32.0)
         tau_ld = torch.minimum(tau_p, tau_cap)
@@ -1959,8 +2023,9 @@ def draw_plant(
             lam = torch.where(need_ig[:, None] & pick_ig, torch.zeros_like(lam), lam)
             tint = torch.where(need_ig[:, None] & pick_ig, LU(m, NCV, lo=15.0, hi=50.0), tint)
             wa = torch.where(need_ig[:, None] & pick_ig, torch.zeros_like(wa), wa)
-        dead = torch.where((integ > 0)[:, :, None] & is_pair, dead.clamp(28.0, 60.0), dead)
-        dead = torch.minimum(dead, dd_max_off) * prc[:, :, None] * uact[:, None, :]
+        if not preserve_dead:
+            dead = torch.where((integ > 0)[:, :, None] & is_pair, dead.clamp(28.0, 60.0), dead)
+            dead = torch.minimum(dead, dd_max_off) * prc[:, :, None] * uact[:, None, :]
 
         # Explicit strong RHP zero inverse response (60% of units; >=50% paired + 40% cross; 25% on integrating rows)
         has_rhp = r.bern(0.60, m)[:, None, None]
@@ -2062,7 +2127,7 @@ def draw_plant(
 
     # ---- DOF-closed Integrable Zone CVs (standard_v2 & conserving_level)
     iz_mask = torch.zeros(m, NCV, dtype=torch.bool, device=dev)
-    if bool(ro["iz_on"].any()):
+    if bool(ro["iz_on"].any()) and not opts.get("sparse_header"):
         # Eligible rows: integrating non-resting rows in 0..NMV-1, leaving at least 1 tracked CV
         elig_iz = (ar[None] < nm[:, None]) & (integ > 0) & (rstf == 0)
         n_elig = elig_iz.sum(1)
@@ -3966,6 +4031,8 @@ def _build_single_family(
     row_perm_override: Optional[torch.Tensor] = None,
     mv_perm_override: Optional[torch.Tensor] = None,
     logical_dims: Optional[tuple[int, int, int, int]] = None,
+    dv_sens_delay_max: int = 0,
+    dv_sens_delay_override: Optional[torch.Tensor] = None,
 ) -> ProcessBatch:
     NCV, NMV, ND, NQ, NDQ, NU = sizes_of(dims)
     eff_logical_dims = tuple(logical_dims) if logical_dims is not None else tuple(dims)
@@ -4061,6 +4128,12 @@ def _build_single_family(
     c["mrow"] = torch.zeros(n, NCV, dtype=dtype, device=dev)
     if bool(hid.any()):
         c["mvf"] = to(p0["mvm"])
+    if dv_sens_delay_override is not None:
+        c["dv_sens_delay"] = dv_sens_delay_override.to(device=dev, dtype=torch.long)
+    elif int(dv_sens_delay_max) > 0 and ND > 0:
+        cap_dv_s = min(int(dv_sens_delay_max), int(dmax))
+        r_dvs = Rng((int(seed) ^ 0x51A9D73) & ((1 << 63) - 1), device="cpu", dtype=F)
+        c["dv_sens_delay"] = (r_dvs.randint(0, cap_dv_s, n, NCV) * (p0["dvr"] > 0).long()).to(dev)
 
     # Initial state: 50% displaced off steady point; boundary_park start_parked ALWAYS displaced inward off limit!
     r_init = r.fork()
@@ -4073,7 +4146,7 @@ def _build_single_family(
             is_u_row = p0["lam"] > 0
             u_kick = r_init.sign(n, NCV) * r_init.u(n, NCV, lo=1.5, hi=3.5) * p0["bandf"]
             v0 = torch.where(is_u_row, v + u_kick, v0)
-        if family == "boundary_park" and bool(start_parked.any()):
+        if family == "boundary_park" and not quiet and bool(start_parked.any()):
             at_lo = (un <= p0["ulo"] + 1e-5) & (p0["mvm"] > 0)
             at_hi = (un >= p0["uhi"] - 1e-5) & (p0["mvm"] > 0)
             disp = r_init.u(n, NMV, lo=0.12, hi=0.35)
@@ -4104,7 +4177,9 @@ def _build_single_family(
         mv_perm = None
 
     # Declarative FaultSpec (multi_fault_stress -> 100%, async_lab_fouling -> >=85%, or global faults_prob)
-    if family == "multi_fault_stress":
+    if quiet:
+        eff_fprob = 0.0
+    elif family == "multi_fault_stress":
         eff_fprob = 1.0
     elif family == "async_lab_fouling":
         eff_fprob = max(0.85, float(faults_prob))
@@ -4144,7 +4219,7 @@ def _build_single_family(
         c["trip_lo"] = to(trip_lo)
         c["trip_hi"] = to(trip_hi)
 
-        if family == "constraint_conflict_cascade" and NMV >= 2:
+        if (not quiet) and family == "constraint_conflict_cascade" and NMV >= 2:
             cap_act = torch.zeros(n, NMV, dtype=torch.bool)
             cap_k0 = torch.zeros(n, NMV, dtype=torch.long)
             cap_dur = torch.ones(n, NMV, dtype=torch.long)
@@ -4193,6 +4268,8 @@ def _build_single_family(
         menu=menu,
         seed=int(seed),
     )
+    if "dv_sens_delay" in c:
+        keep["dv_sens_delay"] = c["dv_sens_delay"].cpu()
 
     return ProcessBatch(
         n=n,
@@ -4445,6 +4522,7 @@ def build(
     shape: Optional[dict[str, Any]] = None,
     family_opts: Optional[dict[str, Any]] = None,
     require_mechanisms: bool = False,
+    dv_sens_delay_max: int = 0,
 ) -> ProcessBatch:
     """Build a verified GPU-batched `ProcessBatch` from any family or curriculum mixture.
 
@@ -4501,6 +4579,7 @@ def build(
             family_opts=family_opts,
             after_tail=None,
             logical_dims=logical_dims_4,
+            dv_sens_delay_max=int(dv_sens_delay_max),
         )
         mech_sum = _build_mechanism_summary(out_single, dims_4)
         out_single.meta["recipe"] = {
@@ -4567,6 +4646,7 @@ def build(
             family_opts=family_opts,
             after_tail=None,
             logical_dims=logical_dims_4,
+            dv_sens_delay_max=int(dv_sens_delay_max),
         )
         sub_batches.append(sub_b)
         idx_parts.append(idx)
@@ -4690,6 +4770,7 @@ def next_window(
                     row_perm_override=tl["row_perm"],
                     mv_perm_override=tl["mv_perm"],
                     logical_dims=tl.get("logical_dims"),
+                    dv_sens_delay_override=tl.get("dv_sens_delay"),
                 )
             )
         return concat_batches(sub_next, order=order.to(batch.device) if order is not None else None)
@@ -4723,6 +4804,7 @@ def next_window(
         row_perm_override=tl["row_perm"],
         mv_perm_override=tl["mv_perm"],
         logical_dims=tl.get("logical_dims"),
+        dv_sens_delay_override=tl.get("dv_sens_delay"),
     )
 
 

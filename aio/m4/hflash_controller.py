@@ -194,9 +194,11 @@ class AIOM4PublicController:
         self._hist: Optional[torch.Tensor] = None
         self._ctx: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None
         self._archive_chunks: list[torch.Tensor] = []
-        self._archive_end_ticks: list[int] = []
+        self._archive_valid: Optional[torch.Tensor] = None
+        self._archive_end_ticks: Optional[torch.Tensor] = None
         self._archive_edges: Optional[torch.Tensor] = None
         self._pending_archive: Optional[torch.Tensor] = None
+        self._pending_archive_valid: Optional[torch.Tensor] = None
         self._pending_archive_end_tick: int = 0
         self._prev_action: Optional[torch.Tensor] = None
         self._tick: int = 0
@@ -250,6 +252,10 @@ class AIOM4PublicController:
             self._unit_needs_init = fm.clone()
         else:
             self._unit_needs_init = self._unit_needs_init | fm
+        if self._archive_valid is not None:
+            self._archive_valid = self._archive_valid & (~fm[:, None])
+        if self._pending_archive_valid is not None:
+            self._pending_archive_valid = self._pending_archive_valid & (~fm)
         self._ctx = None
 
     def _is_paired(self) -> bool:
@@ -475,7 +481,11 @@ class AIOM4PublicController:
                         self._os_tol0 = torch.where(need_os, tol_safe, self._os_tol0)
                         os_tol0_s = self._os_tol0.clamp_min(1e-12)
                         os_b = (act_b_raw - self._os_bound0) / os_tol0_s
-                        os_val = torch.where(known_b, (cv_value - self._os_bound0) / os_tol0_s, os_b)
+                        os_val = torch.where(
+                            known_b,
+                            (cv_value - self._os_bound0) / os_tol0_s,
+                            torch.where(need_os, os_b, self._os_val_prev),
+                        )
                         os_tol = (tol_safe / os_tol0_s).clamp_min(1e-6)
                     self._os_init = self._os_init | need_os
                     self._os_val_prev = torch.where(is_os, os_val, self._os_val_prev)
@@ -511,11 +521,11 @@ class AIOM4PublicController:
 
         # ---- MV fixed-origin causal normalization ----
         mv_width = (mv_hi - mv_lo).clamp_min(0.0)
-        pinned = (mv_width <= 1e-9) | (mv_slew <= 1e-9)
+        pinned = (mv_width <= 1e-9 * mv_slew_nom.clamp_min(1e-12)) | (mv_slew <= 1e-12)
         mv_movable = active_mv & (~pinned)
 
         cur_mid = 0.5 * (mv_lo + mv_hi)
-        cur_half = 0.5 * torch.maximum(mv_width, (mv_slew_nom / 64.0).clamp_min(1e-9))
+        cur_half = 0.5 * torch.maximum(mv_width, (mv_slew_nom / 64.0).clamp_min(1e-12))
 
         if self._mv_mid0 is None or self._mv_mid0.shape != (b, m):
             self._mv_mid0 = torch.zeros((b, m), device=dev, dtype=f64)
@@ -588,7 +598,7 @@ class AIOM4PublicController:
             self._mv_half0 = torch.where(need_mv_latch, cur_half, self._mv_half0)
             self._mv_init_done = self._mv_init_done | need_mv_latch
             mv_mid = torch.where(self._mv_init_done, self._mv_mid0, cur_mid)
-            mv_half = torch.where(self._mv_init_done, self._mv_half0, cur_half).clamp_min(1e-9)
+            mv_half = torch.where(self._mv_init_done, self._mv_half0, cur_half).clamp_min(1e-12)
             q_norm = torch.where(active_mv, (mv_pos - mv_mid) / mv_half, z_mv)
             lo_mv_norm = torch.where(active_mv, (mv_lo - mv_mid) / mv_half, z_mv)
             hi_mv_norm = torch.where(active_mv, (mv_hi - mv_mid) / mv_half, z_mv)
@@ -635,6 +645,7 @@ class AIOM4PublicController:
             else z_mv
         )
         write_auth = mv_movable.to(f64) * (1.0 - lim_conflict).clamp(0.0, 1.0)
+        write_auth_mask = mv_movable & (lim_conflict <= 0.5)
         ok_mv = mv_mask
         role_mv = mv_mask
 
@@ -684,7 +695,7 @@ class AIOM4PublicController:
         )
         row = torch.nan_to_num(row, nan=0.0, posinf=16.0, neginf=-16.0)
         spec_t = torch.nan_to_num(spec_t, nan=0.0, posinf=16.0, neginf=-16.0)
-        return row, spec_t, prior_t, dt_vec.to(f32), mv_movable
+        return row, spec_t, prior_t, dt_vec.to(f32), write_auth_mask
 
     @torch.no_grad()
     def act(self, obs: Obs) -> torch.Tensor:
@@ -717,7 +728,7 @@ class AIOM4PublicController:
         else:
             cold_mask = torch.zeros((b,), device=self.device, dtype=torch.bool)
 
-        row, spec_t, prior_t, dt_t, mv_movable = self._encode_obs_step(obs, is_cold_start=cold_mask)
+        row, spec_t, prior_t, dt_t, write_auth_mask = self._encode_obs_step(obs, is_cold_start=cold_mask)
 
         if shape_changed or self._hist is None:
             # Causal cold start: repeat valid t=0 public obs so diff=0 and prev_req=0.
@@ -733,6 +744,8 @@ class AIOM4PublicController:
                         repeated,
                         self._pending_archive,
                     )
+                if self._pending_archive_valid is not None:
+                    self._pending_archive_valid = self._pending_archive_valid & (~cold_mask)
                 if self._archive_chunks:
                     self._archive_chunks = [
                         torch.where(cold_mask[:, None, None, None], repeated, ch)
@@ -744,6 +757,14 @@ class AIOM4PublicController:
                         torch.zeros_like(self._archive_edges),
                         self._archive_edges,
                     )
+                if self._archive_valid is not None:
+                    self._archive_valid = self._archive_valid & (~cold_mask[:, None])
+                if self._archive_end_ticks is not None:
+                    self._archive_end_ticks = torch.where(
+                        cold_mask[:, None],
+                        torch.full_like(self._archive_end_ticks, int(self._tick)),
+                        self._archive_end_ticks,
+                    )
             self._hist = shifted
 
         # Optional archive promotion after causal warmup (disabled by default for cold-start simplicity).
@@ -751,30 +772,61 @@ class AIOM4PublicController:
             if self._tick > 0 and (self._tick % w == 0):
                 if self._pending_archive is not None:
                     self._archive_chunks.append(self._pending_archive)
-                    self._archive_end_ticks.append(self._pending_archive_end_tick)
+                    pend_v = (
+                        self._pending_archive_valid
+                        if self._pending_archive_valid is not None
+                        else torch.ones((b,), device=self.device, dtype=torch.bool)
+                    )[:, None]
+                    pend_et = torch.full(
+                        (b, 1), int(self._pending_archive_end_tick), device=self.device, dtype=torch.long
+                    )
+                    self._archive_valid = (
+                        pend_v
+                        if self._archive_valid is None
+                        else torch.cat((self._archive_valid, pend_v), dim=1)
+                    )
+                    self._archive_end_ticks = (
+                        pend_et
+                        if self._archive_end_ticks is None
+                        else torch.cat((self._archive_end_ticks, pend_et), dim=1)
+                    )
                     if len(self._archive_chunks) > self.cfg.archive:
                         self._archive_chunks.pop(0)
-                        self._archive_end_ticks.pop(0)
+                        self._archive_valid = self._archive_valid[:, 1:]
+                        self._archive_end_ticks = self._archive_end_ticks[:, 1:]
                     arc_stack = torch.stack(self._archive_chunks, dim=1)
                     self._archive_edges = self.net.archive_edges(arc_stack, dt_t, prior_t)
                     self._ctx = None
                 self._pending_archive = self._hist.clone()
+                self._pending_archive_valid = torch.ones((b,), device=self.device, dtype=torch.bool)
                 self._pending_archive_end_tick = self._tick
 
         if self._ctx is None or (self._tick % self.cfg.refresh == 0):
             age_s: Optional[torch.Tensor] = None
-            if self._archive_edges is not None and len(self._archive_end_ticks) == int(self._archive_edges.shape[1]):
-                end_t = torch.tensor(self._archive_end_ticks, device=self.device, dtype=torch.float64)[None, :]
-                age_s = ((float(self._tick) - end_t).clamp_min(0.0) * dt_t.to(dtype=torch.float64)[:, None]).to(
-                    dtype=torch.float32
-                )
-            self._ctx = self.net.context(self._hist, dt_t, prior_t, self._archive_edges, archive_age_s=age_s)
+            arc_valid: Optional[torch.Tensor] = None
+            if self._archive_edges is not None:
+                k_arc_cur = int(self._archive_edges.shape[1])
+                if self._archive_end_ticks is not None and self._archive_end_ticks.shape == (b, k_arc_cur):
+                    end_t = self._archive_end_ticks.to(device=self.device, dtype=torch.float64)
+                    age_s = ((float(self._tick) - end_t).clamp_min(0.0) * dt_t.to(dtype=torch.float64)[:, None]).to(
+                        dtype=torch.float32
+                    )
+                if self._archive_valid is not None and self._archive_valid.shape == (b, k_arc_cur):
+                    arc_valid = self._archive_valid
+            self._ctx = self.net.context(
+                self._hist,
+                dt_t,
+                prior_t,
+                self._archive_edges,
+                archive_age_s=age_s,
+                archive_valid=arc_valid,
+            )
 
         fast = fast_inputs(self._hist[:, -self.cfg.fast - 1 :], spec_t, c, spec_dim=int(self.cfg.spec_dim))
         mu = self.net.act(self._ctx, fast[:, None])[:, 0]
         a = decode(mu, self.cfg.deadband)
         a = torch.nan_to_num(a, nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
-        a = a * mv_movable.to(a.dtype)
+        a = a * write_auth_mask.to(a.dtype)
 
         self._prev_action = a.detach().clone()
         self._tick += 1
@@ -816,7 +868,7 @@ class AIOM4PublicController:
         else:
             cold_mask = torch.zeros((b,), device=self.device, dtype=torch.bool)
 
-        row, _, prior_t, dt_t, mv_movable = self._encode_obs_step(obs, is_cold_start=cold_mask)
+        row, _, prior_t, dt_t, write_auth_mask = self._encode_obs_step(obs, is_cold_start=cold_mask)
         if shape_changed or self._hist is None:
             self._hist = row[:, None, :, :].expand(b, w + 1, c + m, F_REC).clone()
         else:
@@ -824,23 +876,69 @@ class AIOM4PublicController:
             if bool(cold_mask.any().item()):
                 repeated = row[:, None, :, :].expand(b, w + 1, c + m, F_REC)
                 shifted = torch.where(cold_mask[:, None, None, None], repeated, shifted)
+                if self._pending_archive is not None:
+                    self._pending_archive = torch.where(
+                        cold_mask[:, None, None, None],
+                        repeated,
+                        self._pending_archive,
+                    )
+                if self._pending_archive_valid is not None:
+                    self._pending_archive_valid = self._pending_archive_valid & (~cold_mask)
+                if self._archive_chunks:
+                    self._archive_chunks = [
+                        torch.where(cold_mask[:, None, None, None], repeated, ch)
+                        for ch in self._archive_chunks
+                    ]
+                if self._archive_edges is not None:
+                    self._archive_edges = torch.where(
+                        cold_mask[:, None, None, None, None],
+                        torch.zeros_like(self._archive_edges),
+                        self._archive_edges,
+                    )
+                if self._archive_valid is not None:
+                    self._archive_valid = self._archive_valid & (~cold_mask[:, None])
+                if self._archive_end_ticks is not None:
+                    self._archive_end_ticks = torch.where(
+                        cold_mask[:, None],
+                        torch.full_like(self._archive_end_ticks, int(self._tick)),
+                        self._archive_end_ticks,
+                    )
             self._hist = shifted
 
         if self.use_archive_after_warmup and self.cfg.archive > 0:
             if self._tick > 0 and (self._tick % w == 0):
                 if self._pending_archive is not None:
                     self._archive_chunks.append(self._pending_archive)
-                    self._archive_end_ticks.append(self._pending_archive_end_tick)
+                    pend_v = (
+                        self._pending_archive_valid
+                        if self._pending_archive_valid is not None
+                        else torch.ones((b,), device=self.device, dtype=torch.bool)
+                    )[:, None]
+                    pend_et = torch.full(
+                        (b, 1), int(self._pending_archive_end_tick), device=self.device, dtype=torch.long
+                    )
+                    self._archive_valid = (
+                        pend_v
+                        if self._archive_valid is None
+                        else torch.cat((self._archive_valid, pend_v), dim=1)
+                    )
+                    self._archive_end_ticks = (
+                        pend_et
+                        if self._archive_end_ticks is None
+                        else torch.cat((self._archive_end_ticks, pend_et), dim=1)
+                    )
                     if len(self._archive_chunks) > self.cfg.archive:
                         self._archive_chunks.pop(0)
-                        self._archive_end_ticks.pop(0)
+                        self._archive_valid = self._archive_valid[:, 1:]
+                        self._archive_end_ticks = self._archive_end_ticks[:, 1:]
                     arc_stack = torch.stack(self._archive_chunks, dim=1)
                     self._archive_edges = self.net.archive_edges(arc_stack, dt_t, prior_t)
                 self._pending_archive = self._hist.clone()
+                self._pending_archive_valid = torch.ones((b,), device=self.device, dtype=torch.bool)
                 self._pending_archive_end_tick = self._tick
 
         a_ext = _to_tensor(issued_action, self.device, torch.float32, unbatched=unbatched, expected_ndim_batched=2)
-        a_ext = torch.nan_to_num(a_ext, nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0) * mv_movable.to(torch.float32)
+        a_ext = torch.nan_to_num(a_ext, nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0) * write_auth_mask.to(torch.float32)
         self._prev_action = a_ext.detach().clone()
         self._ctx = None
         self._tick += 1

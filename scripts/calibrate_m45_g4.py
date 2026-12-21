@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timedelta, timezone
+import inspect
 import json
 import math
 from pathlib import Path
@@ -32,8 +33,8 @@ from aio.m4.rl import roll, shared_update
 from aio.m4.train import (
     _EnvPrefetcher,
     _build_env_with_archive,
+    _effective_archive_k,
     _parse_int_choices,
-    _select_archive_k,
     _select_noise_hold,
     effective_batch_micro,
     parse_args,
@@ -47,6 +48,7 @@ def build_flagship_train_argv(
     iters: int = 12000,
     seed: int = 871,
     r_dim: int = 256,
+    mix_profile: str = "v46_hflash100",
     archive_k_choices: str = "0,1,2,4",
     noise_hold_choices: str = "1,2,4",
     env_workers: int = 10,
@@ -57,8 +59,9 @@ def build_flagship_train_argv(
     """Single source of truth shared between Gate 3 calibration and production G4 long training (#554).
 
     Pinning `--r-dim 256` reproduces the exact 60,575,427-parameter flagship (60.6M / 61M label)
-    rather than the default `r_dim=128` (59,538,371 params); short calibration and long training
-    differ ONLY in `--env-workers` / `--env-prefetch` and `--iters`.
+    rather than the default `r_dim=128` (59,538,371 params), running on 100% canonical Hflash
+    (`v46_hflash100`, pure `ProcessBatch`); short calibration and long training differ ONLY in
+    `--env-workers` / `--env-prefetch` and `--iters`.
     """
     return [
         "--size", "large",
@@ -66,13 +69,14 @@ def build_flagship_train_argv(
         "--window", "128", "--patch", "8", "--refresh", "8", "--fast", "5", "--deadband", "0.10",
         "--archive", "2", "--archive-k-choices", str(archive_k_choices),
         "--dv-fast-path", "--archive-order", "age_gate", "--cross-loop", "act_hop", "--cv-scale-aug",
-        "--objective-mode", "bounded_lex", "--bounded-bmax", "2.0", "--failure-tier", "2.0",
-        "--mix-profile", "v45_control", "--shapes", "mixed",
+        "--rel-cv-encode",
+        "--objective-mode", "bounded_lex", "--bounded-bmax", "4.0", "--failure-tier", "4.0",
+        "--mix-profile", str(mix_profile), "--shapes", "mixed",
         "--steps", "192", "--groups", "4",
         "--batch", "128", "--micro", "512",
-        "--max-batch-16", "96", "--max-micro-16", "256",
+        "--max-batch-16", "96", "--max-micro-16", "192",
         "--max-batch-24", "64", "--max-micro-24", "128",
-        "--max-batch-48", "48", "--max-micro-48", "128",
+        "--max-batch-48", "48", "--max-micro-48", "96",
         "--env-workers", str(int(env_workers)),
         "--env-prefetch", str(int(env_prefetch)),
         "--iters", str(int(iters)),
@@ -109,10 +113,16 @@ def _run_stress_pack(
         ("linear_48x20_arch2", dict(family="hflash_linear", category="hflash_linear", c=48, m=20, regime="hflash_linear_48x20", prior="mixed", history="mixed", mask_history=False, exclude_families=(), seed=55400002), 2),
         ("linear_48x20_arch4", dict(family="hflash_linear", category="hflash_linear", c=48, m=20, regime="hflash_linear_48x20", prior="mixed", history="mixed", mask_history=False, exclude_families=(), seed=55400008), 4),
         ("mech_column_nx82", dict(family="hflash_mech", category="hflash_mech", plant_name="column", c=5, m=2, regime="hflash_column", prior="full", history="mixed", dv_delay_max=8, seed=55400003), 2),
-        ("mech_heater_nx70", dict(family="hflash_mech", category="hflash_mech", plant_name="heater", c=7, m=3, regime="hflash_heater", prior="full", history="mixed", dv_delay_max=8, seed=55400004), 2),
-        ("mech_multidelay_nx67", dict(family="hflash_mech", category="hflash_mech", plant_name="multidelay_col", c=6, m=3, regime="hflash_multidelay_col", prior="full", history="cold_start", dv_delay_max=8, seed=55400005), 0),
+        ("mech_heater_nx70", dict(family="hflash_mech", category="hflash_mech", plant_name="heater", c=11, m=4, regime="hflash_heater", prior="full", history="mixed", dv_delay_max=8, seed=55400004), 2),
+        ("mech_multidelay_nx67", dict(family="hflash_mech", category="hflash_mech", plant_name="multidelay_col", c=5, m=3, regime="hflash_multidelay_col", prior="full", history="cold_start", dv_delay_max=8, seed=55400005), 0),
         ("mech_amm_nx60", dict(family="hflash_mech", category="hflash_mech", plant_name="amm", c=9, m=3, regime="hflash_amm", prior="full", history="mixed", dv_delay_max=8, seed=55400006), 2),
         ("mech_ph_dae", dict(family="hflash_mech", category="hflash_mech", plant_name="ph", c=2, m=2, regime="hflash_ph", prior="full", history="mixed", dv_delay_max=8, seed=55400007), 2),
+        ("comp_thermal_ring_4z", dict(family="hflash_comp", category="hflash_comp", comp_family="thermal", topology="ring", z=4, c=12, m=9, regime="hflash_comp_thermal_ring_4z", prior="mixed", history="mixed", dv_delay_max=8, wrong_archive_prob=0.10, seed=55400009), 2),
+        ("linear_sparse_header_arch2", dict(family="hflash_linear", category="hflash_linear_sparse_header", c=12, m=5, dv_sens_delay_max=6, family_opts={"sparse_header": True}, regime="hflash_sparse_header_12x5", prior="mixed", history="mixed", archive_regime_shift=True, wrong_archive_prob=0.15, exclude_families=(), seed=55400010), 2),
+        ("mech_dc_6z_k4", dict(family="hflash_mech", category="hflash_mech", plant_name="district_cooling_6z", c=23, m=19, regime="hflash_district_cooling_6z", prior="full", history="mixed", dv_delay_max=8, seed=55400011), 4),
+        ("mech_amm_k4", dict(family="hflash_mech", category="hflash_mech", plant_name="amm", c=9, m=3, regime="hflash_amm", prior="full", history="mixed", dv_delay_max=8, seed=55400012), 4),
+        ("linear_20x8_k4", dict(family="hflash_linear", category="hflash_linear", c=20, m=8, regime="hflash_linear_20x8", prior="mixed", history="mixed", mask_history=False, exclude_families=(), seed=55400013), 4),
+        ("comp_util_ring_4z", dict(family="hflash_comp", category="hflash_comp", comp_family="parallel_utility", topology="ring", z=4, c=15, m=9, regime="hflash_comp_parallel_utility_ring_4z", prior="mixed", history="mixed", dv_delay_max=8, wrong_archive_prob=0.10, seed=55400014), 4),
     ]
     rows: list[dict[str, Any]] = []
     for label, desc, ak in stress_specs:
@@ -136,7 +146,13 @@ def _run_stress_pack(
         _sync_cuda(gpu)
         t_roll = time.perf_counter() - t1
         t2 = time.perf_counter()
-        vals = shared_update(net, ep, opt, amp=amp, clip=1.0, micro=eff_m, objective_mode="bounded_lex", bounded_bmax=2.0, failure_tier=2.0).tolist()
+        ft_eff = None if float(a.failure_tier) < 0.0 else float(a.failure_tier)
+        vals = shared_update(
+            net, ep, opt, amp=amp, clip=1.0, micro=eff_m,
+            objective_mode=str(a.objective_mode),
+            bounded_bmax=float(a.bounded_bmax),
+            failure_tier=ft_eff,
+        ).tolist()
         _sync_cuda(gpu)
         t_upd = time.perf_counter() - t2
         peak_alloc_gb = torch.cuda.max_memory_allocated() / 1e9 if gpu else 0.0
@@ -210,7 +226,7 @@ def _run_slice_mode(
         for i in range(1, n_steps + 1):
             desc, noise_id = sample_ticket(int(a.seed), i, int(a.iters), shapes_mode=a.shapes, mix_profile=a.mix_profile)
             eff_b, eff_m = effective_batch_micro(a, desc)
-            ak = _select_archive_k(int(a.seed), i, cfg.archive, archive_k_choices)
+            ak = _effective_archive_k(int(a.seed), i, desc, cfg.archive, archive_k_choices)
             nh = _select_noise_hold(int(a.seed), i, desc, int(a.noise_hold), noise_hold_choices)
             _sync_cuda(gpu)
             ts0 = time.perf_counter()
@@ -234,7 +250,13 @@ def _run_slice_mode(
             tr = time.perf_counter() - ts1
 
             ts2 = time.perf_counter()
-            vals = shared_update(net, ep, opt, amp=amp, clip=1.0, micro=eff_m, objective_mode="bounded_lex", bounded_bmax=2.0, failure_tier=2.0).tolist()
+            ft_eff = None if float(a.failure_tier) < 0.0 else float(a.failure_tier)
+            vals = shared_update(
+                net, ep, opt, amp=amp, clip=1.0, micro=eff_m,
+                objective_mode=str(a.objective_mode),
+                bounded_bmax=float(a.bounded_bmax),
+                failure_tier=ft_eff,
+            ).tolist()
             _sync_cuda(gpu)
             tu = time.perf_counter() - ts2
 
@@ -374,6 +396,7 @@ def select_calibration_winner(
 def main() -> int:
     ap = argparse.ArgumentParser(description="Issue #554 Gate 3 live G4 calibration & schedule budgeter")
     ap.add_argument("--slice-steps", type=int, default=30)
+    ap.add_argument("--mix-profile", type=str, default="v46_hflash100", help="Flagship mix profile (default: 100% canonical Hflash v46_hflash100).")
     ap.add_argument("--r-dim", type=int, default=256, help="Pinned edge/readout latent width (256 => 60,575,427 params; 128 => 59,538,371).")
     ap.add_argument("--noise-hold-choices", type=str, default="1,2,4", help="Exact --noise-hold-choices shared with long training.")
     ap.add_argument("--cand-workers", type=int, default=10)
@@ -393,6 +416,7 @@ def main() -> int:
         iters=12000,
         seed=871,
         r_dim=int(args.r_dim),
+        mix_profile=str(args.mix_profile),
         archive_k_choices="0,1,2,4",
         noise_hold_choices=str(args.noise_hold_choices),
         env_workers=int(args.cand_workers),
@@ -402,6 +426,12 @@ def main() -> int:
     )
     train_a = parse_args(base_argv)
     r_dim_eff = None if int(train_a.r_dim) == 0 else int(train_a.r_dim)
+    _cfg_has_rce = "rel_cv_encode" in inspect.signature(M4Config).parameters
+    _rce_kw: dict[str, Any] = (
+        dict(rel_cv_encode=bool(getattr(train_a, "rel_cv_encode", False)))
+        if (_cfg_has_rce or bool(getattr(train_a, "rel_cv_encode", False)))
+        else {}
+    )
     cfg = M4Config(
         size=train_a.size,
         window=train_a.window,
@@ -417,6 +447,7 @@ def main() -> int:
         cross_loop=str(train_a.cross_loop),
         work_order_input=bool(train_a.work_order_input),
         bound_active_input=bool(train_a.bound_active_input),
+        **_rce_kw,
     )
     print(f"[calibrate] {model_name(cfg)} ({model_size(cfg):,} params, r_dim={cfg.effective_r}, nh={train_a.noise_hold_choices}) on {dev} (amp={amp})", flush=True)
 
@@ -427,8 +458,13 @@ def main() -> int:
     stress = _run_stress_pack(net_s, opt_s, train_a, cfg, dev, amp)
 
     print("[calibrate] 2/4 Measuring dev-val & checkpoint save overhead...", flush=True)
+    cal_ref_cache: dict[Any, dict[str, Any]] = {}
+    # Warm ref_cache first so timed eval_s reflects steady-state cached-baseline eval cost (not 2x cold-cache cost).
+    _ = run_dev_val(net_s, cfg, dev=dev, eval_batch=16, eval_steps=96, amp=amp, ref_cache=cal_ref_cache)
+    _sync_cuda(gpu)
     t_ev0 = time.perf_counter()
-    dev_res = run_dev_val(net_s, cfg, dev=dev, eval_batch=16, eval_steps=96, amp=amp)
+    dev_res = run_dev_val(net_s, cfg, dev=dev, eval_batch=16, eval_steps=96, amp=amp, ref_cache=cal_ref_cache)
+    _sync_cuda(gpu)
     dev_val_s = time.perf_counter() - t_ev0
     t_sv0 = time.perf_counter()
     tmp_ck = Path("/tmp/_cal_ckpt.pt")
@@ -484,6 +520,7 @@ def main() -> int:
             iters=int(decision["recommended_iters"] or args.min_full_iters),
             seed=871,
             r_dim=int(args.r_dim),
+            mix_profile=str(args.mix_profile),
             archive_k_choices="0,1,2,4",
             noise_hold_choices=str(args.noise_hold_choices),
             env_workers=(int(args.cand_workers) if decision.get("winner") == "candidate_bytesio_prefetch" else 0),

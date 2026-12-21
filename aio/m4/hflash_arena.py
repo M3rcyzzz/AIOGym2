@@ -39,6 +39,14 @@ from hflash.core.step import reset as hflash_reset
 from hflash.core.step import step as hflash_step
 from hflash.core.types import ProcessBatch, SimState
 from hflash.envs.single_env import ENV_ALIASES, resolve_env_id
+from hflash.plants.compositional_mech import (
+    COMPOSITIONAL_MECH_FAMILIES,
+    COMPOSITIONAL_MECH_TOPOLOGIES,
+    COMPOSITIONAL_TRAIN_TOPOLOGIES,
+    COMPOSITIONAL_TRAIN_Z,
+    build_compositional_batch,
+    compositional_mech_dims,
+)
 from hflash.plants.mech_builder import build_mech
 from hflash.plants.pretrain_suite import PRETRAIN_PLANTS
 from hflash.plants.prior import FAMILIES as HFLASH_LINEAR_FAMILIES
@@ -382,8 +390,9 @@ def verify_training_catalog_coverage(
 
 # Scale factor converting Hflash tracking/zone bands into Field-equivalent cost units
 # (1 Hflash band ~= 0.25 Field units so RLOO advantages match Field scale cleanly).
+# `_HUBER_DELTA = 0.85` equals 3.4 bands (closely matching Hflash Bench `HUBER = 3.0`).
 _BAND_TO_FIELD: float = 0.25
-_HUBER_DELTA: float = 3.0
+_HUBER_DELTA: float = 0.85
 
 
 def _huber_sq(x: torch.Tensor, delta: float = _HUBER_DELTA) -> torch.Tensor:
@@ -491,6 +500,33 @@ def _fork_sim_state(state: SimState, groups: int) -> SimState:
     )
 
 
+def sample_random_mech_drift(
+    seed: int,
+) -> tuple[HflashMenu, dict[str, float], float, float]:
+    """Sample continuous wider-than-eval wear/drift/fault settings for mechanistic training.
+
+    Strictly covers broader continuous intervals than any frozen eval preset (zero leakage).
+    """
+    import random
+
+    rng = random.Random((int(seed) * 0x9E3779B97F4A7C15 + 0xD21F7A10) & ((1 << 63) - 1))
+    menu = HflashMenu(
+        heavy=round(rng.uniform(0.0, 1.5), 4),
+        shift=round(rng.uniform(0.0, 1.5), 4),
+        wander=round(rng.uniform(0.7, 1.8), 4),
+        proc=round(rng.uniform(0.7, 1.6), 4),
+    )
+    valve_cfg = dict(
+        curve=round(rng.uniform(0.0, 0.75), 4),
+        lag=round(rng.uniform(0.0, 0.75), 4),
+        stick=round(rng.uniform(0.0, 0.55), 4),
+        wear=round(rng.uniform(0.0, 0.90), 4),
+    )
+    actuator_fault_prob = round(rng.uniform(0.0, 0.60), 4)
+    faults_prob = round(rng.uniform(0.0, 0.50), 4)
+    return menu, valve_cfg, actuator_fault_prob, faults_prob
+
+
 class HflashPretrainArena:
     """GPU-batched M.4 direct-RL adapter over Hflash's `pretrain_suite` mechanistic ODEs.
 
@@ -516,6 +552,10 @@ class HflashPretrainArena:
         permute_slots: bool = True,
         nseg: Optional[int] = None,
         dv_delay_max: int = 0,
+        quiet: bool = False,
+        wrong_archive_prob: float = 0.0,
+        archive_regime_shift: bool = False,
+        industrial_drift: bool = False,
     ) -> None:
         # Strict zero-leakage validation on every instantiation (including frozen aliases & suites).
         _assert_not_frozen_mech_token(plant_name)
@@ -534,9 +574,9 @@ class HflashPretrainArena:
             raise ValueError(
                 f"Unsupported prior={prior!r}; expected one of ('full', 'primary', 'primary_only', 'mixed', 'none')"
             )
-        if history not in ("mixed", "random", "pi", "quiet", "cold_start", "masked_history"):
+        if history not in ("mixed", "random", "pi", "confounded_pi", "quiet", "cold_start", "masked_history"):
             raise ValueError(
-                f"Unsupported history={history!r}; expected one of ('mixed', 'random', 'pi', 'quiet', 'cold_start', 'masked_history')"
+                f"Unsupported history={history!r}; expected one of ('mixed', 'random', 'pi', 'confounded_pi', 'quiet', 'cold_start', 'masked_history')"
             )
         if history == "masked_history":
             # Backward-compatible alias for (history="mixed", mask_history=True);
@@ -571,9 +611,27 @@ class HflashPretrainArena:
         self.archive_k = k_arc
         self.w = 0 if history == "cold_start" else self.window * (1 + k_arc)
         self.seed = int(seed)
+        self.quiet = bool(quiet)
+        self.wrong_archive_prob = float(wrong_archive_prob)
+        self.archive_regime_shift = bool(archive_regime_shift)
+        self.industrial_drift = bool(industrial_drift)
 
         total_horizon = self.w + self.steps
-        nseg_use = int(nseg) if nseg is not None else min(8, max(4, total_horizon // 80 + 2))
+        nseg_use = (
+            int(nseg)
+            if nseg is not None
+            else (1 if self.quiet else min(8, max(4, total_horizon // 80 + 2)))
+        )
+
+        drift_kw: dict[str, Any] = {}
+        if self.industrial_drift and (not self.quiet):
+            d_menu, d_valve_cfg, d_act_p, d_flt_p = sample_random_mech_drift(self.seed)
+            drift_kw = dict(
+                menu=d_menu,
+                valve_cfg=d_valve_cfg,
+                actuator_fault_prob=d_act_p,
+                faults_prob=d_flt_p,
+            )
 
         self._batch: ProcessBatch = build_mech(
             self.b,
@@ -585,8 +643,10 @@ class HflashPretrainArena:
             nseg=nseg_use,
             permute_slots=bool(permute_slots),
             include_contrib=False,
+            quiet=self.quiet,
             dv_delay_max=int(dv_delay_max),
             fast_train=True,
+            **drift_kw,
         )
         self._init_from_batch()
 
@@ -626,9 +686,30 @@ class HflashPretrainArena:
                 full_hist[:, j * self.window : (j + 1) * self.window + 1]
                 for j in range(self.archive_k)
             ]
-            self.archive = torch.stack(chunks, dim=1).to(
+            arc_t = torch.stack(chunks, dim=1).to(
                 device=out_dev, dtype=torch.float32
             ).clone()
+            # Native wrong-archive / historian tag-swap interference directly on ProcessBatch (zero sim overhead).
+            # Draw on CPU generator so CPU prefetch workers and sync CUDA builds produce bit-identical masks.
+            if float(getattr(self, "wrong_archive_prob", 0.0)) > 0.0 and self.b >= 2:
+                g_wa = torch.Generator(device="cpu").manual_seed((int(self.seed) ^ 0x4A2C1D9) & ((1 << 63) - 1))
+                u_wa = torch.rand((self.b,), generator=g_wa, device="cpu")
+                swap_m_cpu = u_wa < float(self.wrong_archive_prob)
+                if bool(swap_m_cpu.any()):
+                    other_idx = (torch.arange(self.b, device=out_dev) + 1) % self.b
+                    other_arc = arc_t[other_idx]
+                    if self.archive_k >= 2:
+                        # 50% replace all archive chunks; 50% corrupt only older chunks leaving latest archive intact.
+                        all_m_cpu = swap_m_cpu & (torch.rand((self.b,), generator=g_wa, device="cpu") < 0.50)
+                        old_m_cpu = swap_m_cpu & (~all_m_cpu)
+                        all_m = all_m_cpu.to(device=out_dev)
+                        old_m = old_m_cpu.to(device=out_dev)
+                        arc_t = torch.where(all_m[:, None, None, None, None], other_arc, arc_t)
+                        arc_t[:, :-1] = torch.where(old_m[:, None, None, None, None], other_arc[:, :-1], arc_t[:, :-1])
+                    else:
+                        swap_m = swap_m_cpu.to(device=out_dev)
+                        arc_t = torch.where(swap_m[:, None, None, None, None], other_arc, arc_t)
+            self.archive = arc_t
             self.hist = full_hist[:, -self.window - 1 :].to(device=out_dev, dtype=torch.float32).clone()
         else:
             self.archive = None
@@ -1000,7 +1081,7 @@ class HflashPretrainArena:
         c, m = batch.ncv, batch.nmv
         w_pre = self.w
 
-        use_calm = bool(calm_fallback)
+        use_calm = bool(calm_fallback or getattr(self, "quiet", False))
         st = hflash_reset(batch, calm=use_calm)
         frame_st: dict[str, torch.Tensor] = {}
         zero_req = torch.zeros((n_b, m), device=dev, dtype=f32)
@@ -1065,8 +1146,9 @@ class HflashPretrainArena:
         slew_canon = batch.c["slew"].to(device=dev, dtype=f32).clamp_min(1e-6)
         u0_canon = st.u.to(device=dev, dtype=f32).clone()
 
-        # Per-episode randomized prehistory style: PRBS+LQR / PI+LQR / quiet.
-        if calm_fallback or self.history_kind == "quiet":
+        # Per-episode randomized prehistory style: PRBS+LQR / PI+LQR / confounded_pi / quiet.
+        is_quiet_run = bool(calm_fallback or getattr(self, "quiet", False) or self.history_kind == "quiet")
+        if is_quiet_run:
             prbs_amp = torch.zeros((n_b, 1), device=dev, dtype=f32)
             kp_pre = torch.zeros((n_b, 1), device=dev, dtype=f32)
             ki_pre = torch.zeros((n_b, 1), device=dev, dtype=f32)
@@ -1075,12 +1157,22 @@ class HflashPretrainArena:
             u_style = torch.rand((n_b,), generator=gen, device=dev, dtype=f32)
             if self.history_kind == "random":
                 use_prbs = torch.ones((n_b,), device=dev, dtype=torch.bool)
+                is_confounded = torch.zeros((n_b,), device=dev, dtype=torch.bool)
+                is_quiet = torch.zeros((n_b,), device=dev, dtype=torch.bool)
             elif self.history_kind == "pi":
                 use_prbs = torch.zeros((n_b,), device=dev, dtype=torch.bool)
+                is_confounded = torch.zeros((n_b,), device=dev, dtype=torch.bool)
+                is_quiet = torch.zeros((n_b,), device=dev, dtype=torch.bool)
+            elif self.history_kind == "confounded_pi":
+                # Tight incumbent PI fighting unmeasured load disturbances (zero PRBS -> genuine reverse-correlation confounding!).
+                use_prbs = torch.zeros((n_b,), device=dev, dtype=torch.bool)
+                is_confounded = torch.ones((n_b,), device=dev, dtype=torch.bool)
+                is_quiet = torch.zeros((n_b,), device=dev, dtype=torch.bool)
             else:
-                # mixed: ~55% PRBS+LQR, ~25% PI+LQR, ~20% quiet
-                use_prbs = u_style < 0.55
-            is_quiet = (self.history_kind == "mixed") & (u_style >= 0.80)
+                # mixed: 45% PRBS+LQR, 20% gentle PI+LQR, 20% confounded_pi, 15% quiet
+                use_prbs = u_style < 0.45
+                is_confounded = (u_style >= 0.65) & (u_style < 0.85)
+                is_quiet = u_style >= 0.85
             prbs_amp = torch.where(
                 use_prbs,
                 0.08 + 0.12 * torch.rand((n_b,), generator=gen, device=dev, dtype=f32),
@@ -1088,21 +1180,36 @@ class HflashPretrainArena:
             )[:, None]
             # Scale PRBS modestly on open-loop unstable units so causal excitation stays live.
             prbs_amp = torch.where(is_unstable[:, None], 0.55 * prbs_amp, prbs_amp)
+            kp_gentle = 0.08 + 0.10 * torch.rand((n_b,), generator=gen, device=dev, dtype=f32)
+            ki_gentle = 0.010 + 0.020 * torch.rand((n_b,), generator=gen, device=dev, dtype=f32)
+            kp_tight = 0.42 + 0.40 * torch.rand((n_b,), generator=gen, device=dev, dtype=f32)
+            ki_tight = 0.070 + 0.100 * torch.rand((n_b,), generator=gen, device=dev, dtype=f32)
+            kp_raw = torch.where(is_confounded, kp_tight, kp_gentle)
+            ki_raw = torch.where(is_confounded, ki_tight, ki_gentle)
             kp_pre = torch.where(
                 is_quiet | is_unstable,
                 torch.zeros((n_b,), device=dev, dtype=f32),
-                0.08 + 0.10 * torch.rand((n_b,), generator=gen, device=dev, dtype=f32),
+                kp_raw,
             )[:, None]
             ki_pre = torch.where(
                 is_quiet | is_unstable,
                 torch.zeros((n_b,), device=dev, dtype=f32),
-                0.010 + 0.020 * torch.rand((n_b,), generator=gen, device=dev, dtype=f32),
+                ki_raw,
             )[:, None]
-            stale_recent = (
-                (torch.rand((n_b, 1), generator=gen, device=dev, dtype=f32) < 0.25)
-                if self.archive_k >= 1
-                else torch.zeros((n_b, 1), device=dev, dtype=torch.bool)
-            )
+            if bool(getattr(self, "archive_regime_shift", False)) and self.archive_k >= 1:
+                # Keep recent window calm so multi-segment ProcessBatch transitions in archive chunks govern handover!
+                stale_recent = torch.ones((n_b, 1), device=dev, dtype=torch.bool)
+                prbs_amp = torch.where(
+                    (prbs_amp <= 0.0) & (~is_confounded[:, None]),
+                    torch.full_like(prbs_amp, 0.14),
+                    prbs_amp,
+                )
+            else:
+                stale_recent = (
+                    (torch.rand((n_b, 1), generator=gen, device=dev, dtype=f32) < 0.25)
+                    if self.archive_k >= 1
+                    else torch.zeros((n_b, 1), device=dev, dtype=torch.bool)
+                )
 
         # Pre-generate piecewise-constant PRBS nudges so every MV excites causally.
         hold_len = 8
@@ -1349,10 +1456,19 @@ class HflashPretrainArena:
             "_mv_pos_f0",
             "_mv_norm_init",
         }
+        pin_for_cuda = (out_dev.type == "cuda" or sim_dev.type == "cuda") and torch.cuda.is_available()
         for name, val in list(vars(self).items()):
             if isinstance(val, torch.Tensor):
                 target_d = sim_dev if name in sim_attrs else out_dev
-                setattr(self, name, val.to(device=target_d, non_blocking=True))
+                if target_d.type == "cuda" and val.device.type == "cpu":
+                    if pin_for_cuda and val.numel() >= 1024 and not val.is_pinned():
+                        try:
+                            val = val.pin_memory()
+                        except RuntimeError:
+                            pass
+                    setattr(self, name, val.to(device=target_d, non_blocking=True))
+                else:
+                    setattr(self, name, val.to(device=target_d, non_blocking=(target_d.type == "cuda")))
         return self
 
     def fork(self, groups: int) -> None:
@@ -1402,7 +1518,7 @@ class HflashPretrainArena:
             req,
             self._sim_k,
             guard_mode=self.guard_mode,
-            calm=False,
+            calm=bool(getattr(self, "quiet", False)),
             unpermute=True,
         )
         self._state = new_st
@@ -1425,15 +1541,15 @@ class HflashPretrainArena:
         e_trk = (out.erc.to(f32) * _BAND_TO_FIELD) * trk_mask
         e_zon = (out.viol.to(f32) * _BAND_TO_FIELD) * zon_mask
         trk_term = (_huber_sq(e_trk, _HUBER_DELTA) * cvw).sum(dim=1) / n_ctrl
-        zon_term = (4.0 * _huber_sq(e_zon, _HUBER_DELTA)).sum(dim=1) / n_ctrl
+        zon_term = (10.0 * _huber_sq(e_zon, _HUBER_DELTA)).sum(dim=1) / n_ctrl
 
         du_cmd = (new_st.u - u0).abs().to(f32) * mvm
         dxv_act = (new_st.xv - xv0).abs().to(f32) * mvm
         travel_frac = dxv_act / slew_nom
         cmd_frac = du_cmd / slew_nom
 
-        travel_pen = 0.025 * travel_frac.square().sum(dim=1) / n_mv
-        cmd_pen = 0.018 * cmd_frac.sum(dim=1) / n_mv
+        travel_pen = 0.0012 * travel_frac.square().sum(dim=1) / n_mv
+        cmd_pen = 0.0005 * cmd_frac.sum(dim=1) / n_mv
 
         loss = trk_term + zon_term + travel_pen + cmd_pen
 
@@ -1637,17 +1753,17 @@ def sample_random_linear_menu(
         mix_spec: Union[str, dict[str, float]] = rng.choice(HFLASH_LINEAR_MIXTURES)
     elif u_mix < 0.70:
         mix_spec = {
-            "standard_v2": 0.20,
-            "grade_transition": 0.08,
-            "step_load_shock": 0.09,
-            "boundary_park": 0.08,
-            "multi_fault_stress": 0.08,
+            "standard_v2": 0.14,
+            "grade_transition": 0.11,
+            "step_load_shock": 0.07,
+            "boundary_park": 0.06,
+            "multi_fault_stress": 0.11,
             "strong_nonlinear": 0.06,
-            "long_delay_rhp": 0.08,
+            "long_delay_rhp": 0.10,
             "turndown": 0.04,
             "periodic_disturbance": 0.04,
-            "ill_conditioned_rga": 0.06,
-            "split_range_cascade": 0.05,
+            "ill_conditioned_rga": 0.09,
+            "split_range_cascade": 0.04,
             "async_lab_fouling": 0.05,
             "safety_trip_unstable": 0.04,
             "constraint_conflict_cascade": 0.05,
@@ -1692,11 +1808,17 @@ class HflashLinearArena(HflashPretrainArena):
         guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast",
         permute_slots: bool = True,
         nseg: Optional[int] = None,
+        family: Optional[str] = None,
         mixture: Optional[Union[str, dict[str, float]]] = None,
         faults: Optional[float] = None,
         stock_p: Optional[float] = None,
         iz_p: Optional[float] = None,
         blind: Optional[bool] = None,
+        quiet: bool = False,
+        dv_sens_delay_max: int = 0,
+        family_opts: Optional[dict[str, Any]] = None,
+        wrong_archive_prob: float = 0.0,
+        archive_regime_shift: bool = False,
         menu: Optional[HflashMenu] = None,
         exclude_families: Sequence[str] = (),
         allow_eval_seed: bool = False,
@@ -1710,9 +1832,9 @@ class HflashLinearArena(HflashPretrainArena):
             raise ValueError(
                 f"Unsupported prior={prior!r}; expected one of ('full', 'primary', 'primary_only', 'mixed', 'none')"
             )
-        if history not in ("mixed", "random", "pi", "quiet", "cold_start", "masked_history"):
+        if history not in ("mixed", "random", "pi", "confounded_pi", "quiet", "cold_start", "masked_history"):
             raise ValueError(
-                f"Unsupported history={history!r}; expected one of ('mixed', 'random', 'pi', 'quiet', 'cold_start', 'masked_history')"
+                f"Unsupported history={history!r}; expected one of ('mixed', 'random', 'pi', 'confounded_pi', 'quiet', 'cold_start', 'masked_history')"
             )
         if history == "masked_history":
             history = "mixed"
@@ -1745,43 +1867,98 @@ class HflashLinearArena(HflashPretrainArena):
         self.archive_k = k_arc
         self.w = 0 if history == "cold_start" else self.window * (1 + k_arc)
         self.seed = int(seed)
+        self.quiet = bool(quiet)
+        self.wrong_archive_prob = float(wrong_archive_prob)
+        self.archive_regime_shift = bool(archive_regime_shift)
 
         rand_menu, rand_meta = sample_random_linear_menu(self.seed, exclude_families=exclude_families)
         menu_use = rand_menu if menu is None else menu
-        mix_use = rand_meta["mixture"] if mixture is None else _filter_linear_mixture(mixture, exclude_families)
-        faults_use = float(rand_meta["faults"] if faults is None else faults)
-        stock_use = float(rand_meta["stock_p"] if stock_p is None else stock_p)
-        iz_use = float(rand_meta["iz_p"] if iz_p is None else iz_p)
-        blind_use = bool(rand_meta["blind"] if blind is None else blind)
+        fam_use = None if family is None else str(family)
+        has_sh = bool(family_opts and family_opts.get("sparse_header"))
+        has_ff = bool(family_opts and family_opts.get("ff_timing"))
+        if fam_use is not None:
+            mix_use = None
+        elif mixture is not None:
+            mix_use = _filter_linear_mixture(mixture, exclude_families)
+        elif has_sh:
+            # Restrict default sparse_header mix to non-clobbering families (no long_delay_rhp/ill_conditioned_rga/constraint_conflict_cascade).
+            mix_use = _filter_linear_mixture(
+                {
+                    "standard_v2": 0.35,
+                    "step_load_shock": 0.20,
+                    "periodic_disturbance": 0.15,
+                    "grade_transition": 0.10,
+                    "turndown": 0.10,
+                    "strong_nonlinear": 0.10,
+                },
+                exclude_families,
+            )
+        elif has_ff:
+            # Restrict default ff_timing mix to non-clobbering families (excluding long_delay_rhp).
+            mix_use = _filter_linear_mixture(
+                {
+                    "standard_v2": 0.30,
+                    "step_load_shock": 0.18,
+                    "periodic_disturbance": 0.12,
+                    "grade_transition": 0.08,
+                    "turndown": 0.08,
+                    "strong_nonlinear": 0.08,
+                    "split_range_cascade": 0.08,
+                    "async_lab_fouling": 0.08,
+                },
+                exclude_families,
+            )
+        else:
+            mix_use = rand_meta["mixture"]
+        faults_use = 0.0 if self.quiet else float(rand_meta["faults"] if faults is None else faults)
+        if has_sh or has_ff:
+            stock_use = 0.0 if stock_p is None else float(stock_p)
+            iz_use = 0.0 if iz_p is None else float(iz_p)
+        else:
+            stock_use = float(rand_meta["stock_p"] if stock_p is None else stock_p)
+            iz_use = float(rand_meta["iz_p"] if iz_p is None else iz_p)
+        blind_use = False if (has_sh or has_ff) else bool(rand_meta["blind"] if blind is None else blind)
         self.linear_meta = dict(
             dims=self.dims_spec,
-            mixture=mix_use if isinstance(mix_use, str) else "filtered_linear_mix",
+            family=fam_use,
+            mixture=(mix_use if isinstance(mix_use, str) else ("single_family" if fam_use else "filtered_linear_mix")),
             faults=faults_use,
             stock_p=stock_use,
             iz_p=iz_use,
             blind=blind_use,
+            quiet=self.quiet,
+            dv_sens_delay_max=int(dv_sens_delay_max),
+            family_opts=dict(family_opts) if family_opts else {},
             cold_start=(self.history_kind == "cold_start"),
             mask_history=self.mask_history,
             exclude_families=tuple(str(x) for x in exclude_families),
         )
 
         total_horizon = self.w + self.steps
-        nseg_use = int(nseg) if nseg is not None else min(8, max(4, total_horizon // 80 + 2))
+        nseg_use = (
+            int(nseg)
+            if nseg is not None
+            else (1 if self.quiet else min(10, max(6, total_horizon // 60 + 2)))
+        )
 
         self._batch = build_linear(
             self.b,
             seed=self.seed,
             dims=self.dims_spec,
+            family=fam_use,
             mixture=mix_use,
             device=sim_dev,
             dtype=torch.float32,
             nseg=nseg_use,
             permute_slots=bool(permute_slots),
             blind=blind_use,
+            quiet=self.quiet,
             faults=faults_use,
             menu=menu_use,
             stock_p=stock_use,
             iz_p=iz_use,
+            family_opts=family_opts,
+            dv_sens_delay_max=int(dv_sens_delay_max),
         )
         self._init_from_batch()
 
@@ -1809,11 +1986,140 @@ class HflashLinearArena(HflashPretrainArena):
         return counts
 
 
+class HflashCompositionalArena(HflashPretrainArena):
+    """Canonical `ProcessBatch`-native M.4 direct-RL arena over variable-topology compositional ODE networks.
+
+    Unifies multi-unit conservation networks (`thermal`, `header`, `hx_recycle`, `parallel_utility`,
+    `quality_inv` across `line`/`ring`/`star`/`islands`/`tree` topologies & variable `z`) directly onto
+    canonical Hflash `ProcessBatch` + `hflash.core.step` + `hflash.conform()` with zero economic pricing.
+    """
+
+    def __init__(
+        self,
+        cfg: Any,
+        b: int,
+        comp_family: str = "thermal",
+        n_zones: int = 3,
+        topology: str = "line",
+        seed: int = 0,
+        device: Any = "cpu",
+        steps: int = 64,
+        prior: str = "full",
+        history: str = "mixed",
+        mask_history: bool = False,
+        archive_k: Optional[int] = None,
+        guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast",
+        permute_slots: bool = True,
+        nseg: Optional[int] = None,
+        dv_delay_max: int = 8,
+        quiet: bool = False,
+        wrong_archive_prob: float = 0.0,
+        archive_regime_shift: bool = False,
+        industrial_drift: bool = False,
+    ) -> None:
+        if comp_family not in COMPOSITIONAL_MECH_FAMILIES:
+            raise ValueError(
+                f"Unsupported comp_family={comp_family!r}; expected one of {COMPOSITIONAL_MECH_FAMILIES}"
+            )
+        if topology not in COMPOSITIONAL_MECH_TOPOLOGIES:
+            raise ValueError(
+                f"Unsupported topology={topology!r}; expected one of {COMPOSITIONAL_MECH_TOPOLOGIES}"
+            )
+        if prior not in ("full", "primary", "primary_only", "mixed", "none"):
+            raise ValueError(
+                f"Unsupported prior={prior!r}; expected one of ('full', 'primary', 'primary_only', 'mixed', 'none')"
+            )
+        if history not in ("mixed", "random", "pi", "confounded_pi", "quiet", "cold_start", "masked_history"):
+            raise ValueError(
+                f"Unsupported history={history!r}; expected one of ('mixed', 'random', 'pi', 'confounded_pi', 'quiet', 'cold_start', 'masked_history')"
+            )
+        if history == "masked_history":
+            history = "mixed"
+            mask_history = True
+        if int(b) < 1 or int(steps) < 1:
+            raise ValueError(f"b and steps must be positive integers, got b={b}, steps={steps}")
+
+        k_arc = 0 if history == "cold_start" else (int(getattr(cfg, "archive", 0)) if archive_k is None else int(archive_k))
+        if k_arc < 0:
+            raise ValueError(f"archive_k must be >= 0, got {k_arc}")
+
+        out_dev = torch.device(device)
+        sim_dev = out_dev if out_dev.type in ("cpu", "cuda") else torch.device("cpu")
+
+        self.b = int(b)
+        self.comp_family = str(comp_family)
+        self.n_zones = int(n_zones)
+        self.topology = str(topology)
+        self.plant_name = f"comp_{self.comp_family}_{self.topology}_{self.n_zones}z"
+        self.steps = int(steps)
+        self.dev = device
+        self._out_dev = out_dev
+        self._sim_dev = sim_dev
+        self.groups = 1
+        self.prior_mode = str(prior)
+        self.history_kind = str(history)
+        self.mask_history = bool(mask_history) and (self.history_kind != "cold_start")
+        self.guard_mode = guard_mode
+        self.window = int(cfg.window)
+        self._spec_dim = int(getattr(cfg, "spec_dim", F_SPEC))
+        self._bound_active_input = bool(getattr(cfg, "bound_active_input", False))
+        self.archive_k = k_arc
+        self.w = 0 if history == "cold_start" else self.window * (1 + k_arc)
+        self.seed = int(seed)
+        self.quiet = bool(quiet)
+        self.wrong_archive_prob = float(wrong_archive_prob)
+        self.archive_regime_shift = bool(archive_regime_shift)
+        self.industrial_drift = bool(industrial_drift)
+
+        total_horizon = self.w + self.steps
+        nseg_use = (
+            int(nseg)
+            if nseg is not None
+            else (1 if self.quiet else min(8, max(4, total_horizon // 80 + 2)))
+        )
+
+        drift_kw: dict[str, Any] = {}
+        if self.industrial_drift and (not self.quiet):
+            d_menu, _, d_act_p, d_flt_p = sample_random_mech_drift(self.seed)
+            drift_kw = dict(
+                menu=d_menu,
+                actuator_fault_prob=d_act_p,
+                faults_prob=d_flt_p,
+            )
+
+        self._batch = build_compositional_batch(
+            self.b,
+            family=self.comp_family,
+            n_zones=self.n_zones,
+            topology=self.topology,
+            seed=self.seed,
+            device=sim_dev,
+            dtype=torch.float32,
+            nseg=nseg_use,
+            permute_slots=bool(permute_slots),
+            quiet=self.quiet,
+            dv_delay_max=int(dv_delay_max),
+            fast_train=True,
+            **drift_kw,
+        )
+        self._init_from_batch()
+
+    def realized_unit_identities(self) -> list[str]:
+        return [f"comp_mech:{self.comp_family}:{self.topology}:z{self.n_zones}"] * int(self.b)
+
+    def realized_family_counts(self) -> dict[str, int]:
+        return {f"comp_mech:{self.comp_family}:{self.topology}:z{self.n_zones}": int(self.b)}
+
+
 HflashMechArena = HflashPretrainArena
 
 
 __all__ = [
     "ABLATE_HOLDOUT_LINEAR_FAMILIES",
+    "COMPOSITIONAL_MECH_FAMILIES",
+    "COMPOSITIONAL_MECH_TOPOLOGIES",
+    "COMPOSITIONAL_TRAIN_TOPOLOGIES",
+    "COMPOSITIONAL_TRAIN_Z",
     "FROZEN_EVAL_PLANTS",
     "FROZEN_EVAL_ALIASES",
     "HFLASH_TRAIN_MECH_PLANTS",
@@ -1830,7 +2136,10 @@ __all__ = [
     "build_hflash_catalog_manifest",
     "verify_training_catalog_coverage",
     "sample_random_linear_menu",
+    "sample_random_mech_drift",
+    "compositional_mech_dims",
     "HflashMechArena",
     "HflashPretrainArena",
     "HflashLinearArena",
+    "HflashCompositionalArena",
 ]

@@ -33,11 +33,12 @@ import random
 import sys
 import time
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Literal, Mapping, Optional, Sequence, Union
 
 import torch
 
 from aio.m4.arena import (
+    M4_DEV_SEED_BASE,
     M4_TRAIN_SEED_MAX,
     M4_TRAIN_SEED_MIN,
     CVCoordinateScaleWrapper,
@@ -52,6 +53,9 @@ from aio.m4.hflash_arena import (
     HFLASH_TRAIN_MECH_DAE,
     HFLASH_TRAIN_MECH_NX,
     HFLASH_TRAIN_MECH_PLANTS,
+    HflashCompositionalArena,
+    HflashLinearArena,
+    HflashPretrainArena,
     _assert_not_frozen_mech_token,
     build_hflash_catalog_manifest,
     verify_training_catalog_coverage,
@@ -239,6 +243,19 @@ def _select_archive_k(seed: int, step: int, default_k: int, choices: tuple[int, 
     return int(_stable_step_rng(seed, step, "archive_k").choice(choices))
 
 
+def _effective_archive_k(
+    seed: int,
+    step: int,
+    desc: Mapping[str, Any],
+    default_k: int,
+    choices: tuple[int, ...],
+) -> int:
+    """Select per-step archive chunk count `K`, forcing 0 on `cold_start` or `mask_history`."""
+    if bool(desc.get("mask_history")) or str(desc.get("history", "")) == "cold_start":
+        return 0
+    return _select_archive_k(seed, step, default_k, choices)
+
+
 def _select_noise_hold(
     seed: int,
     step: int,
@@ -253,10 +270,25 @@ def _select_noise_hold(
         return int(choices[0])
     rng = _stable_step_rng(seed, step, "noise_hold")
     regime = str(desc.get("regime", "")).lower()
-    if regime in ("long_deadtime", "slow", "inventory") or "deadtime" in regime or "slow" in regime:
+    pname = str(desc.get("plant_name", "")).lower()
+    is_quiet = ("quiet" in regime) or bool(desc.get("quiet", False))
+    is_slow = (
+        regime in ("long_deadtime", "slow", "inventory", "bio", "bldg")
+        or "deadtime" in regime
+        or "slow" in regime
+        or pname in ("multidelay_col", "bio", "bldg", "column", "rsr")
+        or any(tok in regime for tok in ("multidelay_col", "column", "rsr"))
+        or regime.endswith(("_bio", "_bldg"))
+    )
+    if is_quiet:
+        # Quiet / boundary_quiet steps NEVER get noise_hold >= 4 so steady-state anti-chatter stays crisp.
+        short_choices = tuple(h for h in choices if h < 4)
+        if short_choices:
+            weights = [1.0 / float(h) for h in short_choices]
+            return int(rng.choices(short_choices, weights=weights, k=1)[0])
+        return int(min(choices))
+    elif is_slow:
         weights = [float(h) for h in choices]
-    elif regime in ("quiet", "boundary_quiet"):
-        weights = [1.0 / float(h) for h in choices]
     else:
         weights = [1.0 for _ in choices]
     return int(rng.choices(choices, weights=weights, k=1)[0])
@@ -361,7 +393,7 @@ def _build_env_with_archive(
     return build_env(step_cfg, desc, batch, steps, device)
 
 
-PREFETCH_HEAVY_FAMILIES: tuple[str, ...] = ("hflash_linear", "hflash_mech")
+PREFETCH_HEAVY_FAMILIES: tuple[str, ...] = ("hflash_linear", "hflash_mech", "hflash_comp")
 
 
 def _prefetch_worker_init() -> None:
@@ -392,6 +424,20 @@ def _prefetch_build_env(
     """
     cfg = M4Config.from_dict(cfg_dict)
     env = _build_env_with_archive(cfg, desc, int(eff_batch), int(steps), "cpu", int(archive_k))
+    # Strip unused continuation metadata & lazy CPU packed caches before serialization (shrinks BytesIO 25-50%).
+    batch_obj = getattr(env, "_batch", None)
+    if batch_obj is not None:
+        b_meta = getattr(batch_obj, "meta", None)
+        if isinstance(b_meta, dict):
+            for _mk in ("tail", "sub_tails", "mech_tail", "sub_counts", "order"):
+                b_meta.pop(_mk, None)
+        for _g in (getattr(batch_obj, "mech_groups", None) or ()):
+            _gm = getattr(_g, "m", None)
+            if _gm is not None:
+                if hasattr(_gm, "_pk") and isinstance(_gm._pk, dict):
+                    _gm._pk.clear()
+                if hasattr(_gm, "_base") and isinstance(_gm._base, dict):
+                    _gm._base.clear()
     buf = io.BytesIO()
     torch.save(env, buf)
     return str(catalog_manifest_sha256), str(mix_profile_version), buf.getvalue()
@@ -433,8 +479,12 @@ def audit_training_plan(
         train_seed_max=M4_TRAIN_SEED_MAX,
     )
 
+    prof_spec = profile_catalog_spec(a.mix_profile)
+    pure_pb = bool(prof_spec.get("pure_processbatch", False))
+    canonical_pb_families = ("hflash_linear", "hflash_mech", "hflash_comp")
     planned_by_family: dict[str, int] = {}
     planned_mech: dict[str, int] = {p: 0 for p in active_mech}
+    planned_comp: dict[str, int] = {}
     iters_n = int(a.iters)
     for step_idx in range(1, iters_n + 1):
         desc, action_seed = sample_ticket(
@@ -457,6 +507,11 @@ def audit_training_plan(
                 f"action_seed={action_seed} outside [{M4_TRAIN_SEED_MIN}, {M4_TRAIN_SEED_MAX}]"
             )
         fam = str(desc.get("family", "unknown"))
+        if pure_pb and (not a.fixed) and fam not in canonical_pb_families:
+            raise ValueError(
+                f"PURE-HFLASH VIOLATION in pre-train plan at step {step_idx}: "
+                f"mix_profile={a.mix_profile!r} sampled non-ProcessBatch family={fam!r}"
+            )
         planned_by_family[fam] = planned_by_family.get(fam, 0) + 1
         if fam == "hflash_mech":
             pname = str(desc.get("plant_name", ""))
@@ -467,6 +522,9 @@ def audit_training_plan(
                     f"for mix_profile={a.mix_profile!r}"
                 )
             planned_mech[pname] = planned_mech.get(pname, 0) + 1
+        elif fam == "hflash_comp":
+            cfam = str(desc.get("comp_family", ""))
+            planned_comp[cfam] = planned_comp.get(cfam, 0) + 1
         elif fam == "hflash_linear":
             if not (0 <= env_seed < HFLASH_LINEAR_TRAIN_SEED_MAX):
                 raise ValueError(
@@ -481,6 +539,13 @@ def audit_training_plan(
                 f"Pre-train plan audit failed for mix_profile={a.mix_profile!r} over {iters_n} steps: "
                 f"active_mech plants never sampled: {missing_planned}"
             )
+    if pure_pb and (not a.fixed) and a.shapes == "mixed" and iters_n >= 1000:
+        from hflash.plants.compositional_mech import COMPOSITIONAL_MECH_FAMILIES
+        missing_comp = sorted(f for f in COMPOSITIONAL_MECH_FAMILIES if planned_comp.get(f, 0) <= 0)
+        if missing_comp:
+            raise ValueError(
+                f"Pre-train plan audit failed for {a.mix_profile!r}: compositional ProcessBatch families never sampled: {missing_comp}"
+            )
 
     return dict(
         iters=iters_n,
@@ -489,11 +554,13 @@ def audit_training_plan(
         fixed=str(a.fixed),
         mix_profile=str(a.mix_profile),
         mix_profile_version=str(catalog_manifest["profile_version"]),
+        pure_processbatch=pure_pb,
         catalog_manifest_sha256=str(catalog_manifest["catalog_manifest_sha256"]),
         planned_by_family=dict(sorted(planned_by_family.items())),
         planned_mech_covered=sum(1 for cnt in planned_mech.values() if cnt > 0),
         planned_mech_expected=len(active_mech),
         planned_mech_batches=dict(sorted(planned_mech.items())),
+        planned_comp_batches=dict(sorted(planned_comp.items())),
     )
 
 
@@ -534,6 +601,8 @@ class _EnvPrefetcher:
         self._recoveries: int = 0
         self._disabled: bool = False
         self._executor: Optional[ProcessPoolExecutor] = self._make_executor()
+        # Prime the prefetch queue immediately so step 1 never stalls synchronously.
+        self._fill(int(start) + 1)
 
     def _make_executor(self) -> ProcessPoolExecutor:
         ctx = multiprocessing.get_context("spawn")
@@ -543,7 +612,7 @@ class _EnvPrefetcher:
             initializer=_prefetch_worker_init,
         )
         if sys.version_info >= (3, 11):
-            kw["max_tasks_per_child"] = 64
+            kw["max_tasks_per_child"] = 512
         return ProcessPoolExecutor(**kw)
 
     def _handle_pool_failure(self, exc: Exception, next_step: int) -> None:
@@ -593,7 +662,9 @@ class _EnvPrefetcher:
                 )
                 if desc.get("family") in PREFETCH_HEAVY_FAMILIES:
                     eff_batch, _ = effective_batch_micro(a, desc)
-                    step_archive_k = _select_archive_k(int(a.seed), j, self._cfg.archive, self._archive_k_choices)
+                    step_archive_k = _effective_archive_k(
+                        int(a.seed), j, desc, self._cfg.archive, self._archive_k_choices
+                    )
                     self._futures[j] = self._executor.submit(
                         _prefetch_build_env,
                         self._cfg_dict,
@@ -695,13 +766,19 @@ def effective_batch_micro(args: argparse.Namespace, desc: Mapping[str, Any]) -> 
             b = min(b, int(args.max_batch_48))
             micro = min(micro, int(args.max_micro_48))
         # Large-state ODE (`nx >= 40`: column=82, heater=70, multidelay_col=67, amm=60, rsr=46)
-        # and stiff DAE (`ph`) mechanistic plants cap batch to the mid-large tier so Riccati
-        # prehistory warmup and ODE/DAE stepping never bottleneck GPU throughput or OOM.
+        # and stiff DAE (`ph`) mechanistic plants cap batch so CPU warmup never stalls while
+        # preserving high GPU occupancy (`micro = min(b*groups, max_micro_16)`) on small-channel plants.
         if fam == "hflash_mech":
             pname = str(desc.get("plant_name", ""))
-            if HFLASH_TRAIN_MECH_NX.get(pname, 0) >= 40 or pname in HFLASH_TRAIN_MECH_DAE:
+            groups_eff = max(1, int(getattr(args, "groups", 4)))
+            if pname in ("amm", "heater"):
+                b = min(b, min(32, int(args.max_batch_24)))
+                m_cap = min(b * groups_eff, max_m16 if max_m16 > 0 else b * groups_eff)
+                micro = min(micro, m_cap)
+            elif HFLASH_TRAIN_MECH_NX.get(pname, 0) >= 40 or pname in HFLASH_TRAIN_MECH_DAE:
                 b = min(b, int(args.max_batch_24))
-                micro = min(micro, int(args.max_micro_24))
+                m_cap = min(b * groups_eff, max_m16 if max_m16 > 0 else b * groups_eff)
+                micro = min(micro, m_cap)
     return max(1, b), max(1, micro)
 
 
@@ -788,8 +865,9 @@ def run_dev_val(
     ledger_out_dir: Optional[Path] = None,
     checkpoint_ref: str = "",
     step: Optional[int] = None,
+    include_hflash: bool = True,
 ) -> dict[str, Any]:
-    """Run strictly held-out 6-pillar dev validation on `M4_DEV_SEED_BASE` (never touches EVAL/Hflash)."""
+    """Run strictly held-out 6-pillar + zero-cheating Hflash ProcessBatch dev validation on `M4_DEV_SEED_BASE`."""
     was_training = net.training
     net.eval()
     cpu_mirror: list[Optional[DirectPolicy]] = [None]
@@ -1175,6 +1253,167 @@ def run_dev_val(
             + single_nonreg_pen
         )
 
+        # 7) Zero-cheating Hflash ProcessBatch Dev-Val Pillar (strictly M4_DEV_SEED_BASE, ZERO frozen eval seeds/plants!)
+        dev_hflash: Optional[dict[str, Any]] = None
+        dev_hflash_score: Optional[float] = None
+        dev_combined_score: Optional[float] = None
+        if include_hflash:
+            hf_specs: list[tuple[str, Callable[[], Any]]] = [
+                (
+                    "hf_unpaired_12x5",
+                    lambda: HflashLinearArena(
+                        cfg,
+                        b=min(b, 12),
+                        dims=(12, 5),
+                        seed=M4_DEV_SEED_BASE + 710_101,
+                        device=dev,
+                        steps=steps,
+                        prior="none",
+                        history="cold_start",
+                        archive_k=0,
+                        allow_eval_seed=True,
+                    ),
+                ),
+                (
+                    "hf_scale_24x10",
+                    lambda: HflashLinearArena(
+                        cfg,
+                        b=min(b, 8),
+                        dims=(24, 10),
+                        seed=M4_DEV_SEED_BASE + 710_102,
+                        device=dev,
+                        steps=steps,
+                        prior="full",
+                        history="cold_start",
+                        archive_k=0,
+                        allow_eval_seed=True,
+                    ),
+                ),
+            ]
+            if not (b <= 2 and dev == "cpu"):
+                hf_specs.append(
+                    (
+                        "hf_scale_48x20",
+                        lambda: HflashLinearArena(
+                            cfg,
+                            b=min(b, 6),
+                            dims=(48, 20),
+                            seed=M4_DEV_SEED_BASE + 710_103,
+                            device=dev,
+                            steps=steps,
+                            prior="full",
+                            history="cold_start",
+                            archive_k=0,
+                            allow_eval_seed=True,
+                        ),
+                    )
+                )
+            hf_specs.extend(
+                [
+                    (
+                        "hf_fault_12x5",
+                        lambda: HflashLinearArena(
+                            cfg,
+                            b=min(b, 10),
+                            dims=(12, 5),
+                            seed=M4_DEV_SEED_BASE + 710_104,
+                            device=dev,
+                            steps=steps,
+                            family="multi_fault_stress",
+                            faults=0.85,
+                            prior="full",
+                            history="cold_start",
+                            archive_k=0,
+                            allow_eval_seed=True,
+                        ),
+                    ),
+                    (
+                        "hf_comp_tree_4z",
+                        lambda: HflashCompositionalArena(
+                            cfg,
+                            b=min(b, 6),
+                            comp_family="thermal",
+                            n_zones=4,
+                            topology="tree",
+                            seed=M4_DEV_SEED_BASE + 710_105,
+                            device=dev,
+                            steps=steps,
+                            prior="full",
+                            history="cold_start",
+                            archive_k=0,
+                        ),
+                    ),
+                    (
+                        "hf_mech_drift_cstr",
+                        lambda: HflashPretrainArena(
+                            cfg,
+                            b=min(b, 8),
+                            plant_name="exothermic_cstr_direct",
+                            seed=M4_DEV_SEED_BASE + 710_106,
+                            device=dev,
+                            steps=steps,
+                            prior="full",
+                            history="cold_start",
+                            archive_k=0,
+                            industrial_drift=True,
+                        ),
+                    ),
+                    (
+                        "hf_mech_drift_dc6z",
+                        lambda: HflashPretrainArena(
+                            cfg,
+                            b=min(b, 6),
+                            plant_name="district_cooling_6z",
+                            seed=M4_DEV_SEED_BASE + 710_107,
+                            device=dev,
+                            steps=steps,
+                            prior="full",
+                            history="cold_start",
+                            archive_k=0,
+                            industrial_drift=True,
+                        ),
+                    ),
+                ]
+            )
+            hf_hold_map: dict[str, float] = dict(ref_vals.get("hflash_hold_j") or {})
+            hf_cases: dict[str, dict[str, float]] = {}
+            hf_norm_js: list[float] = []
+            hf_trips: list[float] = []
+            hf_hold_updated = False
+            for h_idx, (hname, h_build) in enumerate(hf_specs):
+                if hname not in hf_hold_map:
+                    env_hh = h_build()
+                    ep_hh = _roll_eval(net, cpu_mirror, env_hh, steps, 9801 + h_idx, amp=False, baseline=hold_policy)
+                    hf_hold_map[hname] = float(digest(ep_hh)["J"].mean().item())
+                    hf_hold_updated = True
+                    del ep_hh, env_hh
+                env_hf = h_build()
+                ep_hf = _roll_eval(net, cpu_mirror, env_hf, steps, 9801 + h_idx, amp=amp)
+                d_hf = digest(ep_hf)
+                st_hf = _summarize_digest(d_hf)
+                h_ref = max(0.05, float(hf_hold_map[hname]))
+                norm_j = float(st_hf["J"]) / h_ref
+                st_hf["j_hold_ref"] = round(float(hf_hold_map[hname]), 6)
+                st_hf["norm_J"] = round(norm_j, 6)
+                hf_cases[hname] = st_hf
+                hf_norm_js.append(norm_j)
+                hf_trips.append(float(st_hf["trip"]))
+                del ep_hf, env_hf
+            if hf_hold_updated:
+                ref_vals["hflash_hold_j"] = hf_hold_map
+            hf_mean_norm_j = sum(hf_norm_js) / len(hf_norm_js)
+            hf_mean_trip = sum(hf_trips) / len(hf_trips)
+            hf_max_trip = max(hf_trips)
+            dev_hflash_score = hf_mean_norm_j + 2.5 * hf_mean_trip + 2.5 * hf_max_trip
+            dev_combined_score = 0.5 * dev_score + 0.5 * dev_hflash_score
+            dev_hflash = dict(
+                score=round(float(dev_hflash_score), 6),
+                mean_norm_J=round(float(hf_mean_norm_j), 6),
+                mean_trip=round(float(hf_mean_trip), 6),
+                max_trip=round(float(hf_max_trip), 6),
+                cases=hf_cases,
+            )
+
         # Read-only side-by-side fixed-baseline log-ratio progress ruler (#543, #545; does NOT alter dev_score selection)
         dev_progress: Optional[dict[str, Any]] = None
         dev_progress_ledger: Optional[dict[str, Any]] = None
@@ -1339,6 +1578,10 @@ def run_dev_val(
             dev_ood_tanks=dev_ood_tanks,
             dev_mimo=dev_mimo,
         )
+        if dev_hflash is not None and dev_hflash_score is not None and dev_combined_score is not None:
+            out_summary["dev_hflash_score"] = round(float(dev_hflash_score), 6)
+            out_summary["dev_combined_score"] = round(float(dev_combined_score), 6)
+            out_summary["dev_hflash"] = dev_hflash
         if dev_progress is not None:
             out_summary["dev_progress"] = dev_progress
         if dev_progress_ledger is not None:
@@ -1468,6 +1711,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--bound-active-input",
         action="store_true",
         help="Enable dedicated columns 7-8 (F_SPEC_V3=9) explicit cv_lo_active/cv_hi_active one-sided zone inputs (#508).",
+    )
+    p.add_argument(
+        "--rel-cv-encode",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable shift/scale-relative CV encoding inside DirectPolicy (default: False).",
     )
     p.add_argument(
         "--cv-scale-aug",
@@ -1634,6 +1883,13 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         raise ValueError(f"--r-dim must be >= 0 (0=auto), got {a.r_dim}")
     r_dim: Optional[int] = None if int(a.r_dim) == 0 else int(a.r_dim)
 
+    _cfg_has_rce = "rel_cv_encode" in inspect.signature(M4Config).parameters
+    _rce_kw: dict[str, Any] = (
+        dict(rel_cv_encode=bool(getattr(a, "rel_cv_encode", False)))
+        if (_cfg_has_rce or bool(getattr(a, "rel_cv_encode", False)))
+        else {}
+    )
+
     if a.sizes_only:
         table = {}
         for k in SIZES:
@@ -1652,6 +1908,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
                 cross_loop=str(a.cross_loop),
                 work_order_input=bool(a.work_order_input),
                 bound_active_input=bool(a.bound_active_input),
+                **_rce_kw,
             )
             table[k] = dict(params=model_size(c), name=model_name(c), effective_r=c.effective_r)
         print(json.dumps(table, indent=2), flush=True)
@@ -1722,6 +1979,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         cross_loop=str(a.cross_loop),
         work_order_input=bool(a.work_order_input),
         bound_active_input=bool(a.bound_active_input),
+        **_rce_kw,
     )
     mname = model_name(cfg)
     n_params = model_size(cfg)
@@ -1730,6 +1988,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
     out.mkdir(parents=True, exist_ok=True)
     last_path = out / "last.pt"
     best_path = out / "best.pt"
+    best_hflash_path = out / "best_hflash.pt"
     actor_path = out / "actor.pt"
     metrics_path = out / "metrics.jsonl"
     eval_hist_path = out / "eval_history.jsonl"
@@ -1793,6 +2052,8 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
     spec = {k: v for k, v in vars(a).items() if k not in non_recipe_keys}
     spec["mix_profile_version"] = mix_profile_version
     spec["catalog_manifest_sha256"] = catalog_manifest_sha256
+    if not bool(getattr(a, "rel_cv_encode", False)):
+        spec.pop("rel_cv_encode", None)
     if not bool(getattr(a, "cv_scale_aug", False)):
         for _k in ("cv_scale_aug", "cv_scale_aug_min", "cv_scale_aug_max"):
             spec.pop(_k, None)
@@ -1811,6 +2072,8 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
     start = 0
     best_dev: Optional[float] = None
     best_step = 0
+    best_hflash: Optional[float] = None
+    best_hflash_step = 0
     cvar_q: Optional[float] = None
     dual_lambdas: dict[str, float] = {}
     family_totals: dict[str, dict[str, float]] = {}
@@ -1845,6 +2108,9 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         raw_best = ck.get("best_dev")
         best_dev = float(raw_best) if raw_best is not None and math.isfinite(float(raw_best)) else None
         best_step = int(ck.get("best_step", 0))
+        raw_bhf = ck.get("best_hflash")
+        best_hflash = float(raw_bhf) if raw_bhf is not None and math.isfinite(float(raw_bhf)) else None
+        best_hflash_step = int(ck.get("best_hflash_step", 0))
         raw_cvar_q = ck.get("cvar_q")
         cvar_q = float(raw_cvar_q) if raw_cvar_q is not None and math.isfinite(float(raw_cvar_q)) else None
         raw_dual = ck.get("dual_lambdas")
@@ -1992,6 +2258,8 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             opt=opt.state_dict(),
             best_dev=best_dev,
             best_step=best_step,
+            best_hflash=best_hflash,
+            best_hflash_step=best_hflash_step,
             cvar_q=cvar_q,
             dual_lambdas=dict(sorted(dual_lambdas.items())),
             family_totals={k: dict(v) for k, v in sorted(family_totals.items())},
@@ -2085,7 +2353,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             pg["lr"] = lr
 
         eff_batch, eff_micro = effective_batch_micro(a, desc)
-        step_archive_k = _select_archive_k(int(a.seed), i, cfg.archive, archive_k_choices)
+        step_archive_k = _effective_archive_k(int(a.seed), i, desc, cfg.archive, archive_k_choices)
         step_noise_hold = _select_noise_hold(int(a.seed), i, desc, int(a.noise_hold), noise_hold_choices)
         if bool(getattr(a, "priority_conflict_mix", False)) and desc.get("family") == "thermal":
             desc = dict(desc, priority_conflict_mix=True)
@@ -2099,9 +2367,13 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
                 f"mech:{desc['plant_name']}"
                 if desc.get("family") == "hflash_mech" and "plant_name" in desc
                 else (
-                    f"linear:{desc.get('regime', 'hflash_linear')}"
-                    if desc.get("family") == "hflash_linear"
-                    else f"aux:{desc.get('family', 'unknown')}"
+                    f"comp_mech:{desc.get('comp_family', 'unknown')}:{desc.get('topology', 'line')}:z{desc.get('z', 3)}"
+                    if desc.get("family") == "hflash_comp"
+                    else (
+                        f"linear:{desc.get('regime', 'hflash_linear')}"
+                        if desc.get("family") == "hflash_linear"
+                        else f"aux:{desc.get('family', 'unknown')}"
+                    )
                 )
             )
             fc = coverage_totals.setdefault(fail_ident, _blank_cov_entry())
@@ -2507,12 +2779,20 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             dev_score = float(dev_summary["dev_score"])
             if not math.isfinite(dev_score):
                 raise FloatingPointError(f"Non-finite dev_score at step {i}: {dev_summary}")
+            raw_hf_score = dev_summary.get("dev_hflash_score")
+            dev_hflash_score = float(raw_hf_score) if raw_hf_score is not None else None
+            raw_comb_score = dev_summary.get("dev_combined_score")
+            dev_combined_score = float(raw_comb_score) if raw_comb_score is not None else None
+            if dev_hflash_score is not None and not math.isfinite(dev_hflash_score):
+                raise FloatingPointError(f"Non-finite dev_hflash_score at step {i}: {dev_summary}")
             # Update frozen CVaR tail threshold strictly from independent dev-val (never current batch).
             if "dev_cvar_q" in dev_summary and math.isfinite(float(dev_summary["dev_cvar_q"])):
                 cvar_q = float(dev_summary["dev_cvar_q"])
-            is_best = (best_dev is None) or (dev_score < best_dev)
+            use_combined_sel = (a.mix_profile == "v46_hflash100") and (dev_combined_score is not None)
+            sel_score = float(dev_combined_score) if use_combined_sel and dev_combined_score is not None else dev_score
+            is_best = (best_dev is None) or (sel_score < best_dev)
             if is_best:
-                best_dev = dev_score
+                best_dev = sel_score
                 best_step = i
                 save_atomic(
                     best_path,
@@ -2522,25 +2802,57 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
                         config=cfg.to_dict(),
                         model_name=mname,
                         best_dev=best_dev,
+                        selection_metric=("dev_combined_score" if use_combined_sel else "dev_score"),
+                        dev_metrics=dev_summary,
+                    ),
+                )
+            is_best_hflash = False
+            if dev_hflash_score is not None and ((best_hflash is None) or (dev_hflash_score < best_hflash)):
+                best_hflash = dev_hflash_score
+                best_hflash_step = i
+                is_best_hflash = True
+                save_atomic(
+                    best_hflash_path,
+                    dict(
+                        policy=_cpu_state_dict(net),
+                        step=i,
+                        config=cfg.to_dict(),
+                        model_name=mname,
+                        best_hflash=best_hflash,
                         dev_metrics=dev_summary,
                     ),
                 )
             row["dev_score"] = dev_score
+            if dev_hflash_score is not None:
+                row["dev_hflash_score"] = dev_hflash_score
+            if dev_combined_score is not None:
+                row["dev_combined_score"] = dev_combined_score
             row["best_dev"] = best_dev
             row["best_step"] = best_step
+            row["best_hflash"] = best_hflash
+            row["best_hflash_step"] = best_hflash_step
             row["dev_val"] = dev_summary
             ev_rec = dict(
                 step=i,
                 best_dev=best_dev,
                 best_step=best_step,
                 is_best=bool(is_best),
+                best_hflash=best_hflash,
+                best_hflash_step=best_hflash_step,
+                is_best_hflash=bool(is_best_hflash),
+                selection_metric=("dev_combined_score" if use_combined_sel else "dev_score"),
                 **dev_summary,
             )
             with eval_hist_path.open("a", encoding="utf-8") as ef:
                 ef.write(json.dumps(ev_rec, allow_nan=False) + "\n")
                 ef.flush()
+            hf_log = (
+                f" hf={dev_hflash_score:.4f} comb={dev_combined_score:.4f}"
+                if (dev_hflash_score is not None and dev_combined_score is not None)
+                else ""
+            )
             print(
-                f"[dev-val] step={i:05d} score={dev_score:.4f} (best={best_dev:.4f}@{best_step}) "
+                f"[dev-val] step={i:05d} score={dev_score:.4f}{hf_log} (best={best_dev:.4f}@{best_step}) "
                 f"single={dev_summary['dev_single']['J']:.4f} "
                 f"sign_dir={dev_summary['dev_pair_sign']['right_direction']:.3f} "
                 f"delay_dJ={dev_summary['dev_pair_delay']['J_right_minus_flat']:+.4f} "

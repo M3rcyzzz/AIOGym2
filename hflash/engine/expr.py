@@ -12,6 +12,7 @@ Operations:
   exp, log, sqrt, abs, sign, relu, step (1 where r > 0), tanh, softplus
 min, max, clamp, where, smooth_relu/maximum/minimum/clamp and real powers are composed from them.
 """
+import hashlib
 import math
 import numpy as np
 
@@ -363,10 +364,44 @@ class Table:
 
     def __init__(self, count, ops, outs, M):
         self.count, self.ops, self.outs, self.M = count, ops, outs, M
+        self._digest = None
 
     @property
     def nodes(self):
         return int(self.count.sum())
+
+    def content_digest(self) -> bytes:
+        """Cached SHA-1 digest of structural table contents (M, count, ops, outs, idx)."""
+        d = getattr(self, "_digest", None)
+        if d is not None:
+            return d
+        h = hashlib.sha1()
+        h.update(f"M={int(self.M)};".encode("ascii"))
+        cnt = np.ascontiguousarray(self.count, dtype=np.int64)
+        h.update(f"count:{cnt.shape};".encode("ascii"))
+        h.update(cnt.tobytes())
+        h.update(b"|ops:")
+        for key in sorted(self.ops.keys()):
+            h.update(f"{key[0]},{key[1]}:".encode("ascii"))
+            for arr in self.ops[key]:
+                a = np.ascontiguousarray(arr)
+                h.update(f"{a.dtype.str}:{a.shape}:".encode("ascii"))
+                h.update(a.tobytes())
+        h.update(b"|outs:")
+        for q in sorted(self.outs.keys()):
+            a = np.ascontiguousarray(self.outs[q], dtype=np.int64)
+            h.update(f"{q}:{a.shape}:".encode("ascii"))
+            h.update(a.tobytes())
+        idx = getattr(self, "idx", None)
+        if idx:
+            h.update(b"|idx:")
+            for q in sorted(idx.keys()):
+                a = np.ascontiguousarray(idx[q], dtype=np.int64)
+                h.update(f"{q}:{a.shape}:".encode("ascii"))
+                h.update(a.tobytes())
+        d = h.digest()
+        self._digest = d
+        return d
 
 
 def compile_table(g, outs, M=4):

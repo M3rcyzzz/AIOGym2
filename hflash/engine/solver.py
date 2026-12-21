@@ -437,6 +437,7 @@ class Plant:
                     idx[q] = np.array([(a, b) for a, b, _ in ent], dtype=np.int64).reshape(-1, 2)
             t = compile_table(g, outs)
             t.idx = idx
+            t._digest = None
             self._tab[kind] = t
         return self._tab[kind]
 
@@ -817,9 +818,9 @@ class Mech:
             bk = (kind, str(dev), dt)
             if bk not in self._base:
                 tabs = [q.table(kind) for q in self.plants]
-                # Retain the actual tables in the bounded cache. An integer id can be
-                # reused after a plant is released, even for a different set of equations.
-                gkey = (tuple(tabs), self.nx, self.nw, self.np, self.ny, kind, str(dev), dt)
+                # Key by structural SHA-1 content digest so unpickled / reconstructed plants
+                # hit _PACKED_CACHE 100% without relying on object identity.
+                gkey = (tuple(t.content_digest() for t in tabs), self.nx, self.nw, self.np, self.ny, kind, str(dev), dt)
                 pk_base = _PACKED_CACHE.get(gkey)
                 if pk_base is None:
                     pk_base = Packed(tabs, self.nx, self.nw, self.np, dims, dev, dt)
@@ -1283,8 +1284,9 @@ class Mech:
                 need = need & still
                 k *= REFINE
         elif mode == "adaptive_fast":
-            # Branchless coarse step (zero per-substep syncs on ODEs) + 1 single check to skip 4x fine pass on smooth steps!
-            x1, err, y1 = self._run(x, w, p, S, ref, static=True, alg_static=False)
+            # Branchless coarse step (zero per-substep syncs on ODEs and CUDA DAEs) + 1 check to skip 4x fine pass!
+            alg_st = bool(self.alg and x.is_cuda)
+            x1, err, y1 = self._run(x, w, p, S, ref, static=True, alg_static=alg_st)
             if STATS is not None:
                 STATS.append(err.cpu())
             need = (err > ERR_TOL) & torch.isfinite(x).all(-1)
@@ -1294,7 +1296,7 @@ class Mech:
                 while bad.numel():
                     sub = self if bad.numel() == self.n else self.sub(bad)
                     xb, wb, pb = x[bad], w[bad], p[bad]
-                    xr, e, yr = sub._run(xb, wb, pb, S * k, True, static=True, alg_static=False)
+                    xr, e, yr = sub._run(xb, wb, pb, S * k, True, static=True, alg_static=alg_st)
                     s_acc = max(s_acc, int(S * k))
                     if bad.numel() == self.n:
                         x1, y1 = xr, yr

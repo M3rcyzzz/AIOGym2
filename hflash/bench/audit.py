@@ -790,10 +790,46 @@ def conform_auxiliary_arenas(steps: int = 8) -> GateResult:
         except Exception as exc:
             failures.append(f"{fam}:{type(exc).__name__}")
 
+    # 3) Canonical ProcessBatch compositional multi-unit networks + native boundary_quiet / dv_sens_delay / sparse_header
+    try:
+        from hflash.plants.compositional_mech import COMPOSITIONAL_MECH_FAMILIES, build_compositional_batch
+        from hflash.plants.prior import build as build_prior
+
+        for cfam in COMPOSITIONAL_MECH_FAMILIES:
+            bc_a = build_compositional_batch(2, cfam, n_zones=2, topology="line", seed=4401, quiet=False)
+            bc_b = build_compositional_batch(2, cfam, n_zones=2, topology="line", seed=4401, quiet=False)
+            sa = reset(bc_a, calm=False)
+            sb = reset(bc_b, calm=False)
+            u0 = torch.zeros(2, bc_a.nmv)
+            for k_i in range(min(steps, 6)):
+                sa, _ = step(bc_a, sa, u0, k_i, guard_mode="adaptive_fast")
+                sb, _ = step(bc_b, sb, u0, k_i, guard_mode="adaptive_fast")
+            if bool((sa.fail | sb.fail).any()) or not torch.equal(sa.y, sb.y) or not torch.isfinite(sa.y).all():
+                failures.append(f"comp_mech_{cfam}:det_or_fail")
+
+        bbq = build_prior(2, seed=4410, dims=(4, 2), family="boundary_park", quiet=True)
+        sq = reset(bbq, calm=True)
+        yq0 = sq.yt.clone()
+        for k_i in range(min(steps, 6)):
+            sq, _ = step(bbq, sq, torch.zeros(2, bbq.nmv), k_i, calm=True)
+        if float((sq.yt - yq0).abs().max().item()) > 1e-4:
+            failures.append("boundary_quiet:drift")
+
+        bff = build_prior(2, seed=4411, dims=(4, 2, 1), family="standard_v2", family_opts={"ff_timing": True}, dv_sens_delay_max=6)
+        bsh = build_prior(2, seed=4412, dims=(5, 4, 1), family="standard_v2", family_opts={"sparse_header": True}, dv_sens_delay_max=4)
+        for tag, bx in (("ff_timing", bff), ("sparse_header", bsh)):
+            sx = reset(bx, calm=False)
+            for k_i in range(min(steps, 6)):
+                sx, _ = step(bx, sx, torch.zeros(2, bx.nmv), k_i)
+            if bool(sx.fail.any()) or not torch.isfinite(sx.y).all():
+                failures.append(f"{tag}:step_fail")
+    except Exception as exc:
+        failures.append(f"canonical_unification:{type(exc).__name__}")
+
     elapsed = time.perf_counter() - t0
-    n_checked = 1 + len(COMPOSITIONAL_CLASSES)
+    n_checked = 1 + len(COMPOSITIONAL_CLASSES) + 5 + 3
     detail = (
-        f"checked={n_checked} arenas (PhysicalField + {len(COMPOSITIONAL_CLASSES)} compositional); "
+        f"checked={n_checked} arenas (PhysicalField + {len(COMPOSITIONAL_CLASSES)} legacy comp + 5 ProcessBatch comp + boundary_quiet/ff_timing/sparse_header); "
         f"det=True, fork_parity=True, finite=True"
         if not failures
         else f"failures={failures}"

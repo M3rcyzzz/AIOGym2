@@ -330,11 +330,20 @@ def _context_chunked(
     old: Optional[torch.Tensor],
     chunk: Optional[int],
     archive_age_s: Optional[torch.Tensor] = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    *,
+    validate_archive_meta: bool = True,
+) -> tuple[torch.Tensor, ...]:
     """Compute `net.context` using exact `chunk` batch slicing so rollout matches replay (#441)."""
     ng = int(h.shape[0])
     if chunk is None or int(chunk) >= ng:
-        return net.context(h, dt, prior, old, archive_age_s=archive_age_s)
+        return net.context(
+            h,
+            dt,
+            prior,
+            old,
+            archive_age_s=archive_age_s,
+            validate_archive_meta=validate_archive_meta,
+        )
     c_sz = max(1, int(chunk))
     parts = [
         net.context(
@@ -343,10 +352,11 @@ def _context_chunked(
             prior[s0 : s0 + c_sz],
             None if old is None else old[s0 : s0 + c_sz],
             archive_age_s=None if archive_age_s is None else archive_age_s[s0 : s0 + c_sz],
+            validate_archive_meta=validate_archive_meta,
         )
         for s0 in range(0, ng, c_sz)
     ]
-    return tuple(torch.cat([p[k] for p in parts], dim=0) for k in range(len(parts[0])))  # type: ignore[return-value]
+    return tuple(torch.cat([p[k] for p in parts], dim=0) for k in range(len(parts[0])))
 
 
 @torch.no_grad()
@@ -433,7 +443,17 @@ def roll(
         elif base_age_s.shape[0] * g == ng:
             base_age_s = base_age_s.repeat_interleave(g, dim=0)
 
-    if archive is None or (archive.ndim == 5 and archive.shape[1] == 0):
+    has_archive = archive is not None and not (archive.ndim == 5 and archive.shape[1] == 0)
+    if has_archive and cfg.archive_order != "none":
+        # Validate dt / base_age_s finiteness once before rollout so per-refresh `context()`
+        # calls skip redundant GPU->CPU host syncs (`validate_archive_meta=False`).
+        dt_ok = torch.isfinite(env.dt).all()
+        if base_age_s is not None:
+            dt_ok = dt_ok & torch.isfinite(base_age_s).all()
+        if not bool(dt_ok.item()):
+            raise ValueError("env.dt and archive_base_age_s must be finite")
+
+    if not has_archive:
         old = None
     elif history == "truth" and g > 1:
         # Shared-archive rollout optimization: encode once per base plant B, then broadcast across G forks.
@@ -477,7 +497,14 @@ def roll(
                             else None
                         )
                         ctx = _context_chunked(
-                            net, h, env.dt, env.prior, old, ctx_chunk, archive_age_s=age_s
+                            net,
+                            h,
+                            env.dt,
+                            env.prior,
+                            old,
+                            ctx_chunk,
+                            archive_age_s=age_s,
+                            validate_archive_meta=False,
                         )
                 if hold == 1 or (tick % hold == 0):
                     fast = fast_inputs(record[:, tick + w - cfg.fast : tick + w + 1], env.spec, c, spec_dim=cfg.spec_dim)
@@ -798,9 +825,21 @@ def segment(
     fast: torch.Tensor,
     old: Optional[torch.Tensor],
     archive_age_s: Optional[torch.Tensor] = None,
+    *,
+    validate_archive_meta: bool = True,
 ) -> torch.Tensor:
     """Single-segment replay forward used by `shared_update` (compatible with `torch.compile`)."""
-    return net.act(net.context(h, dt, p, old, archive_age_s=archive_age_s), fast)
+    return net.act(
+        net.context(
+            h,
+            dt,
+            p,
+            old,
+            archive_age_s=archive_age_s,
+            validate_archive_meta=validate_archive_meta,
+        ),
+        fast,
+    )
 
 
 def update(
@@ -820,7 +859,7 @@ def update(
 ) -> torch.Tensor:
     """Standard chunked replay policy gradient at the exact behavior weights (no PPO epochs)."""
     cfg = net.cfg
-    fn = model_fn or net
+    fn = net if model_fn is None else model_fn
     scores = ep["scores"]
     ng, t = scores.shape[:2]
     w, s = cfg.window, cfg.refresh
@@ -842,8 +881,6 @@ def update(
     # Score wrt latent Gaussian mean is eps/sigma. Tanh, deadband, interlocks, quantization and
     # trips are part of the environment mapping. Never evaluate density at a clipped valve position.
     coeff = _score_coeff(ep, adv)
-    ep["_last_updated_steps_per_traj"] = (coeff.detach().abs().amax(dim=-1) > 0.0).sum(dim=1).cpu()
-    ep["_last_update_l1_per_traj"] = coeff.detach().abs().sum(dim=(1, 2)).cpu()
     hold = int(ep.get("noise_hold", 1))
     n_seg = t // s
     valid_segs = [
@@ -854,7 +891,13 @@ def update(
     traj_ids = torch.arange(ng, device=dev, dtype=torch.long)
     chunk_sz = min(ng, int(micro))
     f_ix = torch.arange(-cfg.fast, 1, device=dev)
-    s_ix = torch.arange(s, device=dev)
+    slice_hold = bool(hold > 1 and (s % hold == 0))
+    if slice_hold:
+        s_ix = torch.arange(0, s, hold, device=dev)
+        s_act = s // hold
+    else:
+        s_ix = torch.arange(s, device=dev)
+        s_act = s
     err = scores.new_zeros(())
     err_auth = scores.new_zeros(())
     mu_replay_buf = torch.zeros_like(ep["mu"])
@@ -873,8 +916,17 @@ def update(
         for i in traj_ids.split(chunk_sz):
             h = raw[i, start : start + w + 1]
             suffix = raw[i[:, None, None], ticks[None, :, None] + w + f_ix]
-            spec = ep_spec[i[:, None], ticks[None, :]] if ep_spec.ndim == 4 else ep_spec[i][:, None].expand(-1, s, -1, -1)
-            fast = fast_inputs(suffix.flatten(0, 1), spec.flatten(0, 1), c, spec_dim=cfg.spec_dim).view(len(i), s, raw.shape[2], -1)
+            spec = (
+                ep_spec[i[:, None], ticks[None, :]]
+                if ep_spec.ndim == 4
+                else ep_spec[i][:, None].expand(-1, s_act, -1, -1)
+            )
+            fast = fast_inputs(
+                suffix.flatten(0, 1),
+                spec.flatten(0, 1),
+                c,
+                spec_dim=cfg.spec_dim,
+            ).view(len(i), s_act, raw.shape[2], -1)
             arc_i = None if archive is None else archive[i]
             age_i = (
                 archive_ages_at_tick(
@@ -889,7 +941,15 @@ def update(
             )
             with amp_mode(on=amp_on, device_type=dev):
                 if age_i is not None:
-                    mu = fn(h, ep["dt"][i], ep["prior"][i], fast, arc_i, archive_age_s=age_i)
+                    mu = fn(
+                        h,
+                        ep["dt"][i],
+                        ep["prior"][i],
+                        fast,
+                        arc_i,
+                        archive_age_s=age_i,
+                        validate_archive_meta=False,
+                    )
                 else:
                     mu = fn(h, ep["dt"][i], ep["prior"][i], fast, arc_i)
             mu_replay_buf[i[:, None], ticks[None, :]] = mu.detach()
@@ -897,7 +957,7 @@ def update(
             abs_diff = diff.detach().abs()
             ok_sub = ok_tensor[i[:, None], ticks[None, :]] > 0.5
             zero_d = abs_diff.new_zeros(())
-            if hold == 1:
+            if hold == 1 or slice_hold:
                 err = torch.maximum(err, abs_diff.amax())
                 err_auth = torch.maximum(err_auth, torch.where(ok_sub, abs_diff, zero_d).amax())
             else:
@@ -907,9 +967,12 @@ def update(
             loss = (diff * coeff[i[:, None], ticks[None, :]]).sum()
             loss.backward()
 
-    ep["_last_replay_err_auth"] = float(err_auth.detach().item())
+    err_pair = torch.stack((err.detach().float(), err_auth.detach().float())).cpu().tolist()
+    err_val = float(err_pair[0])
+    err_auth_val = float(err_pair[1])
+    ep["_last_replay_err_auth"] = err_auth_val
     thresh = 0.045 if amp_on else 0.0005
-    if not torch.isfinite(err).item() or float(err) > thresh:
+    if (not math.isfinite(err_val)) or err_val > thresh:
         opt.zero_grad(set_to_none=True)
         rep = _build_replay_divergence_report(
             ep,
@@ -917,12 +980,12 @@ def update(
             amp_on=amp_on,
             micro=micro,
             thresh=thresh,
-            err_all=float(err.detach().item()),
-            err_auth=float(err_auth.detach().item()),
+            err_all=err_val,
+            err_auth=err_auth_val,
             path_name="update",
         )
         raise ReplayDivergenceError(
-            f"rollout/replay divergence {float(err):.6g}; weights not updated",
+            f"rollout/replay divergence {err_val:.6g}; weights not updated",
             rep,
             mu_replay=mu_replay_buf,
         )
@@ -932,6 +995,12 @@ def update(
         opt.zero_grad(set_to_none=True)
         raise
     opt.step()
+    coeff_abs = coeff.detach().abs()
+    upd_steps = (coeff_abs.amax(dim=-1) > 0.0).sum(dim=1)
+    upd_l1 = coeff_abs.sum(dim=(1, 2))
+    upd_host = torch.stack((upd_steps.to(torch.float64), upd_l1.to(torch.float64)), dim=0).cpu()
+    ep["_last_updated_steps_per_traj"] = upd_host[0].to(dtype=upd_steps.dtype)
+    ep["_last_update_l1_per_traj"] = upd_host[1].to(dtype=upd_l1.dtype)
     return torch.stack(
         (
             scores[:, :, 0].mean(),
@@ -959,10 +1028,12 @@ def shared_update(
     bounded_bmax: float = 2.0,
     failure_tier: Optional[float] = None,
 ) -> torch.Tensor:
-    """Single-VJP shared-archive policy gradient; mathematically identical to `update`.
+    """2-pass anchor-VJP shared-archive policy gradient; mathematically identical to `update`.
 
-    Encodes each base plant's archive ONCE into `anchor`, accumulates micro-batch gradients onto
-    an FP32 detached leaf `leaf`, then executes a single VJP `anchor.backward(leaf.grad.to(anchor.dtype))`.
+    Pass 1 encodes each base plant's archive under `torch.no_grad()` into a detached FP32 leaf
+    (avoiding holding the full `(B*K)` archive autograd graph live across segment micro-batches),
+    accumulates micro-batch gradients onto `leaf.grad`, then Pass 2 re-encodes `anchor` with grad
+    once all segment graphs are freed and executes `anchor.backward(leaf.grad.to(anchor.dtype))`.
     """
     archive = ep["archive"]
     if archive is None or (archive.ndim == 5 and archive.shape[1] == 0):
@@ -982,7 +1053,7 @@ def shared_update(
             failure_tier=failure_tier,
         )
 
-    fn = model_fn or segment
+    fn = segment if model_fn is None else model_fn
     cfg = net.cfg
     scores = ep["scores"]
     ng, t = scores.shape[:2]
@@ -1003,17 +1074,21 @@ def shared_update(
         failure_tier=failure_tier,
     )
     coeff = _score_coeff(ep, adv)
-    ep["_last_updated_steps_per_traj"] = (coeff.detach().abs().amax(dim=-1) > 0.0).sum(dim=1).cpu()
-    ep["_last_update_l1_per_traj"] = coeff.detach().abs().sum(dim=(1, 2)).cpu()
     hold = int(ep.get("noise_hold", 1))
 
-    # Sibling groups are forks of a single exogenous prefix, contiguous in memory.
+    # Pass 1: encode each base plant's archive without building an autograd graph so peak VRAM
+    # never stacks `(B*K)` archive saved tensors simultaneously with segment micro-batch graphs.
     opt.zero_grad(set_to_none=True)
-    with amp_mode(on=amp_on, device_type=dev):
-        anchor = net.archive_edges(archive[::g], ep["dt"][::g], ep["prior"][::g])
+    with torch.no_grad(), amp_mode(on=amp_on, device_type=dev):
+        anchor_val = net.archive_edges(archive[::g], ep["dt"][::g], ep["prior"][::g])
+    if anchor_val is None:
+        raise RuntimeError("archive_edges returned None for non-empty archive")
+    anchor_dtype = anchor_val.dtype
+    anchor_k = int(anchor_val.shape[1])
 
     # Accumulate across micro-batches in FP32, then pass back in activation dtype.
-    leaf = anchor.detach().float().requires_grad_(True)
+    leaf = anchor_val.detach().float().requires_grad_(True)
+    del anchor_val
 
     n_seg = t // s
     valid_segs = [
@@ -1024,7 +1099,13 @@ def shared_update(
     traj_ids = torch.arange(ng, device=dev, dtype=torch.long)
     chunk_sz = min(ng, int(micro))
     f_ix = torch.arange(-cfg.fast, 1, device=dev)
-    s_ix = torch.arange(s, device=dev)
+    slice_hold = bool(hold > 1 and (s % hold == 0))
+    if slice_hold:
+        s_ix = torch.arange(0, s, hold, device=dev)
+        s_act = s // hold
+    else:
+        s_ix = torch.arange(s, device=dev)
+        s_act = s
     tape = ep["tape"]
     ep_spec = ep["spec"]
     elapsed_offset = int(ep.get("archive_elapsed_offset", 0))
@@ -1042,23 +1123,41 @@ def shared_update(
         for i in traj_ids.split(chunk_sz):
             h = tape[i, start : start + w + 1]
             inputs = tape[i[:, None, None], ticks[None, :, None] + w + f_ix]
-            spec = ep_spec[i[:, None], ticks[None, :]] if ep_spec.ndim == 4 else ep_spec[i][:, None].expand(-1, s, -1, -1)
-            fast = fast_inputs(inputs.flatten(0, 1), spec.flatten(0, 1), c, spec_dim=cfg.spec_dim).view(len(i), s, tape.shape[2], -1)
+            spec = (
+                ep_spec[i[:, None], ticks[None, :]]
+                if ep_spec.ndim == 4
+                else ep_spec[i][:, None].expand(-1, s_act, -1, -1)
+            )
+            fast = fast_inputs(
+                inputs.flatten(0, 1),
+                spec.flatten(0, 1),
+                c,
+                spec_dim=cfg.spec_dim,
+            ).view(len(i), s_act, tape.shape[2], -1)
             age_i = archive_ages_at_tick(
-                anchor.shape[1],
+                anchor_k,
                 w,
                 ep["dt"][i],
                 elapsed_steps=elapsed_offset + start,
                 base_age_s=None if base_age_s is None else base_age_s[i],
             )
             with amp_mode(on=amp_on, device_type=dev):
-                mu = fn(net, h, ep["dt"][i], ep["prior"][i], fast, leaf[i // g].to(anchor.dtype), age_i)
+                mu = fn(
+                    net,
+                    h,
+                    ep["dt"][i],
+                    ep["prior"][i],
+                    fast,
+                    leaf[i // g].to(anchor_dtype),
+                    age_i,
+                    validate_archive_meta=False,
+                )
             mu_replay_buf[i[:, None], ticks[None, :]] = mu.detach()
             diff = mu - ep["mu"][i[:, None], ticks[None, :]]
             abs_diff = diff.detach().abs()
             ok_sub = ok_tensor[i[:, None], ticks[None, :]] > 0.5
             zero_d = abs_diff.new_zeros(())
-            if hold == 1:
+            if hold == 1 or slice_hold:
                 err = torch.maximum(err, abs_diff.amax())
                 err_auth = torch.maximum(err_auth, torch.where(ok_sub, abs_diff, zero_d).amax())
             else:
@@ -1067,14 +1166,29 @@ def shared_update(
                 err_auth = torch.maximum(err_auth, torch.where(start_mask & ok_sub, abs_diff, zero_d).amax())
             (diff * coeff[i[:, None], ticks[None, :]]).sum().backward()
 
+    # Release last micro-chunk references before Pass 2 builds the archive autograd graph.
+    h = inputs = spec = fast = age_i = mu = diff = abs_diff = ok_sub = None  # type: ignore[assignment]
+
     if leaf.grad is None:
         opt.zero_grad(set_to_none=True)
         raise RuntimeError("archive graph disconnected")
-    anchor.backward(leaf.grad.to(anchor.dtype))
+    leaf_grad = leaf.grad
+    del leaf
+    # Pass 2: re-encode archive with grad under identical autocast and run single anchor VJP.
+    with amp_mode(on=amp_on, device_type=dev):
+        anchor = net.archive_edges(archive[::g], ep["dt"][::g], ep["prior"][::g])
+    if anchor is None:
+        opt.zero_grad(set_to_none=True)
+        raise RuntimeError("archive_edges returned None during Pass 2")
+    anchor.backward(leaf_grad.to(anchor.dtype))
+    del anchor, leaf_grad
 
-    ep["_last_replay_err_auth"] = float(err_auth.detach().item())
+    err_pair = torch.stack((err.detach().float(), err_auth.detach().float())).cpu().tolist()
+    err_val = float(err_pair[0])
+    err_auth_val = float(err_pair[1])
+    ep["_last_replay_err_auth"] = err_auth_val
     thresh = 0.045 if amp_on else 0.0005
-    if not torch.isfinite(err).item() or float(err) > thresh:
+    if (not math.isfinite(err_val)) or err_val > thresh:
         opt.zero_grad(set_to_none=True)
         rep = _build_replay_divergence_report(
             ep,
@@ -1082,12 +1196,12 @@ def shared_update(
             amp_on=amp_on,
             micro=micro,
             thresh=thresh,
-            err_all=float(err.detach().item()),
-            err_auth=float(err_auth.detach().item()),
+            err_all=err_val,
+            err_auth=err_auth_val,
             path_name="shared_update",
         )
         raise ReplayDivergenceError(
-            f"rollout/replay divergence {float(err):.6g}; weights not updated",
+            f"rollout/replay divergence {err_val:.6g}; weights not updated",
             rep,
             mu_replay=mu_replay_buf,
         )
@@ -1097,6 +1211,12 @@ def shared_update(
         opt.zero_grad(set_to_none=True)
         raise
     opt.step()
+    coeff_abs = coeff.detach().abs()
+    upd_steps = (coeff_abs.amax(dim=-1) > 0.0).sum(dim=1)
+    upd_l1 = coeff_abs.sum(dim=(1, 2))
+    upd_host = torch.stack((upd_steps.to(torch.float64), upd_l1.to(torch.float64)), dim=0).cpu()
+    ep["_last_updated_steps_per_traj"] = upd_host[0].to(dtype=upd_steps.dtype)
+    ep["_last_update_l1_per_traj"] = upd_host[1].to(dtype=upd_l1.dtype)
     return torch.stack(
         (
             scores[:, :, 0].mean(),
