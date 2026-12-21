@@ -4129,6 +4129,16 @@ def _summarize_group_bucket(
     strict_beat = safe_no_ev & (delta_inc < -1e-6)
     non_inf = safe_no_ev & (delta_inc <= 1e-9)
     quiet = rc["travel"] <= r_inc["travel"] + 1e-6
+    strict_beat_pi = (
+        safe_no_ev & ((rc["J"] - _concat_rollout_dicts(comp_lists["dev_tuned_PI"])["J"]) < -1e-6)
+        if "dev_tuned_PI" in comp_lists
+        else np.zeros_like(safe_no_ev)
+    )
+    strict_beat_hold = (
+        safe_no_ev & ((rc["J"] - _concat_rollout_dicts(comp_lists["hold"])["J"]) < -1e-6)
+        if "hold" in comp_lists
+        else np.zeros_like(safe_no_ev)
+    )
     comps_out: dict[str, Any] = {}
     for ck, clist in comp_lists.items():
         r_comp = _concat_rollout_dicts(clist)
@@ -4150,6 +4160,8 @@ def _summarize_group_bucket(
                 n_safe_no_event=int(safe_no_ev.sum()),
                 n_non_inferior_vs_incumbent=int(non_inf.sum()),
                 n_strict_beat_incumbent=int(strict_beat.sum()),
+                n_strict_beat_dev_pi=int(strict_beat_pi.sum()),
+                n_strict_beat_hold=int(strict_beat_hold.sum()),
                 n_strict_beat_incumbent_and_last4=int((strict_beat & rc["last4_inband"]).sum()),
                 n_strict_beat_incumbent_quiet_and_last4=int((strict_beat & rc["last4_inband"] & quiet).sum()),
                 n_rejected_or_handback=int(rej_hb.sum()),
@@ -4185,13 +4197,26 @@ def _format_handover_markdown(report: Mapping[str, Any]) -> str:
         f"`rej/hb={ov['rejected_or_handback_pct']:.1f}%`, `auto={ov['autonomous_ticks_pct']:.1f}%`, `hard_vt={ov['hard_viol_trips']}`"
     )
     lines.append(
-        f"- **Full-Shift Cost (`J_full_shift`, Origin A: legacy history)**: `{ov['J_full_shift']:.5f}` (tail10=`{ov['tail10']:.5f}`) vs "
+        f"- **Full-Shift Cost (`J_full_shift`, Origin A: legacy history, 72 equal-weight conditions over {ov.get('n_base_units', '?')} base plants)**: "
+        f"`{ov['J_full_shift']:.5f}` (tail10=`{ov['tail10']:.5f}`) vs "
         f"`keep_old_controller`=`{ov['comparators']['keep_old_controller']['J']:.5f}`, "
-        f"`dev_tuned_PI`=`{ov['comparators']['dev_tuned_PI']['J']:.5f}`, "
+        f"`dev_tuned_PI (mixed_prior_incl_1_3_hold)`=`{ov['comparators']['dev_tuned_PI']['J']:.5f}`, "
         f"`site_tuned_ref`=`{ov['comparators'].get('site_tuned_ref', {}).get('J', float('nan')):.5f}`, "
         f"`hold`=`{ov['comparators'].get('hold', {}).get('J', float('nan')):.5f}`, "
         f"`fast_suffix_only`=`{ov['comparators']['fast_suffix_only']['J']:.5f}`"
     )
+    wo_a = ov.get("wired_only_summary")
+    np_a = ov.get("none_prior_summary")
+    if wo_a and np_a:
+        lines.append(
+            f"- **Prior-Stratified Selection Summary (#503)**: "
+            f"`wired (full+primary_only, n={wo_a['n_orders']})` cand=`{wo_a['cand_J']:.5f}` vs wired `dev_tuned_PI`=`{wo_a['dev_tuned_PI_J']:.5f}` "
+            f"(strict_beat_PI=`{wo_a['n_strict_beat_dev_pi']}/{wo_a['n_orders']}`, last4=`{wo_a['last4_inband']}` vs PI `{wo_a['dev_tuned_PI_last4_inband']}`, "
+            f"inBand=`{wo_a['in_band_frac']*100:.1f}%` vs PI `{wo_a['dev_tuned_PI_in_band_frac']*100:.1f}%`), "
+            f"vs `legacy`=`{wo_a['incumbent_J']:.5f}` (strict_beat=`{wo_a['n_strict_beat_incumbent']}/{wo_a['n_orders']}`); "
+            f"`none (no-wiring, n={np_a['n_orders']})` cand=`{np_a['cand_J']:.5f}` vs `hold/dev_PI*`=`{np_a['hold_J']:.5f}` "
+            f"(strict_beat_hold=`{np_a['n_strict_beat_hold']}/{np_a['n_orders']}`, hard_lim=`{np_a['hard_limit_satisfied']}/{np_a['n_orders']}` vs hold `{np_a['hold_hard_limit_satisfied']}/{np_a['n_orders']}`)"
+        )
     lines.append(
         f"- **Base-Unit Block CI95 vs Legacy (`n={ov.get('n_base_units', '?')}`)**: "
         f"`delta={ov['J_vs_legacy']['delta']:+.5f}`, `block_ci95={ov['J_vs_legacy']['ci95']}` "
@@ -4740,6 +4765,66 @@ def _run_air_handover_origin(
                     n_orders=cdict["n_orders"],
                 )
             )
+    # Explicit wired-only (`full` + `primary_only`, excluding `none`/Hold) & `none`-only summaries (#503)
+    wired_keys = [f"{am}__{pt}" for am in auth_modes for pt in ("full", "primary_only") if pt in prior_tiers]
+    if wired_keys:
+        wb = _summarize_group_bucket(
+            [cand_raw_by_cell[k] for k in wired_keys],
+            {ck: [comp_raw_by_cell[ck][k] for k in wired_keys] for ck in comp_keys},
+            incumbent_key,
+            prior_tag="wired",
+        )
+        w_cand_j = np.stack([cand_raw_by_cell[k]["J"] for k in wired_keys], axis=0)
+        w_inc_j = np.stack([comp_raw_by_cell[incumbent_key][k]["J"] for k in wired_keys], axis=0)
+        w_pi_j = np.stack([comp_raw_by_cell["dev_tuned_PI"][k]["J"] for k in wired_keys], axis=0)
+        w_delta_inc_base = (w_cand_j - w_inc_j).mean(axis=0)
+        w_delta_pi_base = (w_cand_j - w_pi_j).mean(axis=0)
+        by_prior["wired"] = wb
+        overall["wired_only_summary"] = dict(
+            n_orders=wb["n_orders"],
+            n_base_units=int(b_air),
+            cand_J=wb["candidate"]["J"],
+            dev_tuned_PI_J=wb["comparators"]["dev_tuned_PI"]["J"],
+            incumbent_J=wb["comparators"][incumbent_key]["J"],
+            site_tuned_ref_J=wb["comparators"]["site_tuned_ref"]["J"],
+            n_non_inferior_vs_incumbent=wb["candidate"]["n_non_inferior_vs_incumbent"],
+            n_strict_beat_incumbent=wb["candidate"]["n_strict_beat_incumbent"],
+            n_strict_beat_dev_pi=wb["candidate"]["n_strict_beat_dev_pi"],
+            hard_limit_satisfied=wb["candidate"]["hard_limit_satisfied"],
+            last4_inband=wb["candidate"]["last4_inband"],
+            dev_tuned_PI_last4_inband=wb["comparators"]["dev_tuned_PI"]["last4_inband"],
+            in_band_frac=wb["candidate"]["in_band_frac"],
+            dev_tuned_PI_in_band_frac=wb["comparators"]["dev_tuned_PI"]["in_band_frac"],
+            J_vs_incumbent_block=paired_bootstrap_summary(w_delta_inc_base),
+            J_vs_dev_pi_block=paired_bootstrap_summary(w_delta_pi_base),
+            per_base_unit_delta_J_vs_incumbent=[round(float(x), 6) for x in w_delta_inc_base],
+            per_base_unit_delta_J_vs_dev_pi=[round(float(x), 6) for x in w_delta_pi_base],
+        )
+    if "none" in by_prior:
+        nb = by_prior["none"]
+        none_keys = [f"{am}__none" for am in auth_modes]
+        n_cand_j = np.stack([cand_raw_by_cell[k]["J"] for k in none_keys], axis=0)
+        n_hold_j = np.stack([comp_raw_by_cell["hold"][k]["J"] for k in none_keys], axis=0)
+        n_inc_j = np.stack([comp_raw_by_cell[incumbent_key][k]["J"] for k in none_keys], axis=0)
+        n_delta_hold_base = (n_cand_j - n_hold_j).mean(axis=0)
+        n_delta_inc_base = (n_cand_j - n_inc_j).mean(axis=0)
+        overall["none_prior_summary"] = dict(
+            n_orders=nb["n_orders"],
+            n_base_units=int(b_air),
+            cand_J=nb["candidate"]["J"],
+            hold_J=nb["comparators"]["hold"]["J"],
+            incumbent_J=nb["comparators"][incumbent_key]["J"],
+            n_strict_beat_hold=nb["candidate"]["n_strict_beat_hold"],
+            n_strict_beat_incumbent=nb["candidate"]["n_strict_beat_incumbent"],
+            hard_limit_satisfied=nb["candidate"]["hard_limit_satisfied"],
+            hold_hard_limit_satisfied=nb["comparators"]["hold"]["hard_limit_satisfied"],
+            last4_inband=nb["candidate"]["last4_inband"],
+            in_band_frac=nb["candidate"]["in_band_frac"],
+            J_vs_hold_block=paired_bootstrap_summary(n_delta_hold_base),
+            J_vs_incumbent_block=paired_bootstrap_summary(n_delta_inc_base),
+            per_base_unit_delta_J_vs_hold=[round(float(x), 6) for x in n_delta_hold_base],
+            per_base_unit_delta_J_vs_incumbent=[round(float(x), 6) for x in n_delta_inc_base],
+        )
 
     by_auth: dict[str, Any] = {}
     for am in auth_modes:
@@ -5065,15 +5150,19 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
         out_dir.mkdir(parents=True, exist_ok=True)
         write_text_atomic(out_dir / "handover_audit.json", json.dumps(report, indent=2, allow_nan=False) + "\n")
         write_text_atomic(out_dir / "handover_audit.md", _format_handover_markdown(report))
+    wo_o = overall.get("wired_only_summary") or {}
+    np_o = overall.get("none_prior_summary") or {}
+    wo_sp = overall_sp.get("wired_only_summary") or {}
     print(
-        f"[handover-audit] {model_name(cfg)} delivered={overall['delivered_pct']:.1f}% "
-        f"rej/hb={overall['rejected_or_handback_pct']:.1f}% auto={overall['autonomous_ticks_pct']:.1f}% "
-        f"hard_vt={overall['hard_viol_trips']} J_full={overall['J_full_shift']:.4f} "
-        f"(legacy={overall['comparators']['keep_old_controller']['J']:.4f}, "
-        f"dev_pi={overall['comparators']['dev_tuned_PI']['J']:.4f}, "
+        f"[handover-audit] {model_name(cfg)} non_inf={overall['delivered_pct']:.1f}% ({overall['n_delivered']}/{overall['n_orders']}, "
+        f"{overall['n_base_units']} base plants) rej/hb={overall['rejected_or_handback_pct']:.1f}% auto={overall['autonomous_ticks_pct']:.1f}% "
+        f"hard_vt={overall['hard_viol_trips']} | "
+        f"wired({wo_o.get('n_orders', 48)}) J={wo_o.get('cand_J', float('nan')):.4f} vs dev_pi={wo_o.get('dev_tuned_PI_J', float('nan')):.4f} "
+        f"(strict_pi={wo_o.get('n_strict_beat_dev_pi', 0)}/{wo_o.get('n_orders', 48)}, leg={wo_o.get('incumbent_J', float('nan')):.4f}) | "
+        f"none({np_o.get('n_orders', 24)}) J={np_o.get('cand_J', float('nan')):.4f} vs hold={np_o.get('hold_J', float('nan')):.4f} | "
+        f"mixed72 J={overall['J_full_shift']:.4f} (dev_pi_incl_1_3_hold={overall['comparators']['dev_tuned_PI']['J']:.4f}, "
         f"site={overall['comparators']['site_tuned_ref']['J']:.4f}) | "
-        f"from_strong_pi J={overall_sp['J_full_shift']:.4f} "
-        f"(inc_pi={overall_sp['comparators']['incumbent_strong_PI']['J']:.4f})",
+        f"strong_pi wired J={wo_sp.get('cand_J', float('nan')):.4f} (inc_pi={overall_sp['comparators']['incumbent_strong_PI']['J']:.4f})",
         flush=True,
     )
     return report
@@ -5404,6 +5493,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_tc.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     p_tc.add_argument("--fp32", action="store_true")
     p_tc.add_argument("--threads", type=int, default=1)
+
+    # 16) linear-mimo-handover-diag (#502 same-state 5-arm DEV linear MIMO handover diagnostic)
+    p_lm = sub.add_parser(
+        "linear-mimo-handover-diag",
+        help="Run #502 same-state 5-arm linear MIMO handover diagnostic (cold-start vs full/recent history vs incumbent/hold).",
+    )
+    p_lm.add_argument("--actor", required=True, help="Frozen M.4 checkpoint path.")
+    p_lm.add_argument("--split", choices=("dev", "eval"), default="dev")
+    p_lm.add_argument("--dims", default="18x8", help="MIMO shape CxM (default 18x8).")
+    p_lm.add_argument("--b", type=int, default=12)
+    p_lm.add_argument("--seed-offsets", default="1,11,21")
+    p_lm.add_argument("--warmup-steps", type=int, default=0, help="0 = net.cfg.window.")
+    p_lm.add_argument("--post-steps", type=int, default=256)
+    p_lm.add_argument("--scale-factors", default="0.5,0.25,0.125")
+    p_lm.add_argument("--out", default="", help="Optional output JSON path.")
+    p_lm.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    p_lm.add_argument("--fp32", action="store_true")
+    p_lm.add_argument("--threads", type=int, default=1)
     return ap
 
 
@@ -5621,6 +5728,38 @@ def run_thermal_priority_conflict_audit_cmd(args: argparse.Namespace) -> dict[st
     return res
 
 
+def run_linear_mimo_handover_diag_cmd(args: argparse.Namespace) -> dict[str, Any]:
+    """CLI handler for `python -m aio.m4.bench_suite linear-mimo-handover-diag` (#502)."""
+    from aio.m4.eval_envs import linear_mimo_handover_diagnostic
+
+    if int(args.threads) > 0:
+        torch.set_num_threads(int(args.threads))
+    dev = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
+    amp = bool(dev == "cuda" and (not args.fp32) and torch.cuda.is_bf16_supported())
+    net = load_m4_actor(args.actor, device=dev).eval()
+    c_s, m_s = str(args.dims).lower().split("x", 1)
+    offs = [int(x.strip()) for x in str(args.seed_offsets).split(",") if x.strip()]
+    scales = [float(x.strip()) for x in str(args.scale_factors).split(",") if x.strip()]
+    res = linear_mimo_handover_diagnostic(
+        net,
+        split=str(args.split),
+        dims=(int(c_s), int(m_s)),
+        b=int(args.b),
+        seed_offsets=offs,
+        warmup_steps=(None if int(args.warmup_steps) <= 0 else int(args.warmup_steps)),
+        post_steps=int(args.post_steps),
+        scale_factors=scales,
+        device=dev,
+        amp=amp,
+    )
+    if str(args.out).strip():
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(res, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    print(json.dumps(res, indent=2, allow_nan=False), flush=True)
+    return res
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "compare-update":
@@ -5653,6 +5792,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         run_cv_half_invariance_audit_cmd(args)
     elif args.command == "thermal-priority-conflict-audit":
         run_thermal_priority_conflict_audit_cmd(args)
+    elif args.command == "linear-mimo-handover-diag":
+        run_linear_mimo_handover_diag_cmd(args)
     else:
         raise ValueError(f"Unknown command: {args.command}")
     return 0

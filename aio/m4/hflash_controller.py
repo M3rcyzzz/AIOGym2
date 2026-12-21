@@ -582,6 +582,18 @@ class AIOM4PublicController:
 
         row = torch.cat((row_cv, row_mv), dim=1).to(f32)
         spec_t = torch.cat((spec_cv, spec_mv), dim=1).to(f32)
+        if int(self.cfg.spec_dim) > F_SPEC:
+            strict_raw = obs.get("cv_strict_delivery")
+            if strict_raw is not None:
+                strict_cv = (_to_tensor(strict_raw, dev, f32, unbatched=unbatched, expected_ndim_batched=2) > 0.5).to(f32) * cv_mask.to(f32)
+            else:
+                strict_cv = torch.zeros((b, c), device=dev, dtype=f32)
+            strict_mv = torch.zeros((b, m), device=dev, dtype=f32)
+            extra = torch.cat((strict_cv, strict_mv), dim=1).unsqueeze(-1)
+            if int(self.cfg.spec_dim) > F_SPEC + 1:
+                pad_more = torch.zeros((b, c + m, int(self.cfg.spec_dim) - F_SPEC - 1), device=dev, dtype=f32)
+                extra = torch.cat((extra, pad_more), dim=-1)
+            spec_t = torch.cat((spec_t, extra), dim=-1)
         prior_t = _build_prior(
             cv_mask=cv_mask.to(f32),
             cv_is_dv=cv_is_dv.to(f32),
@@ -679,7 +691,7 @@ class AIOM4PublicController:
                 )
             self._ctx = self.net.context(self._hist, dt_t, prior_t, self._archive_edges, archive_age_s=age_s)
 
-        fast = fast_inputs(self._hist[:, -self.cfg.fast - 1 :], spec_t, c)
+        fast = fast_inputs(self._hist[:, -self.cfg.fast - 1 :], spec_t, c, spec_dim=int(self.cfg.spec_dim))
         mu = self.net.act(self._ctx, fast[:, None])[:, 0]
         a = decode(mu, self.cfg.deadband)
         a = torch.nan_to_num(a, nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
@@ -690,6 +702,69 @@ class AIOM4PublicController:
 
         out = a[0] if unbatched else a
         return out.to(device=out_dev, dtype=out_dtype)
+
+    @torch.no_grad()
+    def observe_external_step(self, obs: Obs, issued_action: torch.Tensor) -> None:
+        """Ingest one pre-takeover incumbent tick using the ACTUAL issued command (#502).
+
+        Updates causal history, coordinate frame anchors, optional archive promotion, and
+        `_prev_action` with the incumbent controller's actual issued MV command (NEVER a
+        shadow neural proposal) so takeover at tick `W` starts from genuine plant history.
+        """
+        ref = obs["mv_pos"]
+        in_is_torch = isinstance(ref, torch.Tensor)
+        unbatched = (ref.ndim == 1) if in_is_torch else (np.asarray(ref).ndim == 1)
+
+        cv_ref = obs["cv_value"]
+        if unbatched:
+            b = 1
+            c = int(cv_ref.shape[0]) if isinstance(cv_ref, torch.Tensor) else int(np.asarray(cv_ref).shape[0])
+            m = int(ref.shape[0]) if isinstance(ref, torch.Tensor) else int(np.asarray(ref).shape[0])
+        else:
+            b = int(cv_ref.shape[0]) if isinstance(cv_ref, torch.Tensor) else int(np.asarray(cv_ref).shape[0])
+            c = int(cv_ref.shape[1]) if isinstance(cv_ref, torch.Tensor) else int(np.asarray(cv_ref).shape[1])
+            m = int(ref.shape[1]) if isinstance(ref, torch.Tensor) else int(np.asarray(ref).shape[1])
+
+        w = self.cfg.window
+        shape_changed = self._hist is None or self._batch_shape != (b, c, m)
+        if shape_changed:
+            self._clear_state()
+            self._batch_shape = (b, c, m)
+            cold_mask = torch.ones((b,), device=self.device, dtype=torch.bool)
+        elif self._unit_needs_init is not None and bool(self._unit_needs_init.any().item()):
+            cold_mask = self._unit_needs_init.clone()
+            self._unit_needs_init = None
+        else:
+            cold_mask = torch.zeros((b,), device=self.device, dtype=torch.bool)
+
+        row, _, prior_t, dt_t, mv_movable = self._encode_obs_step(obs, is_cold_start=cold_mask)
+        if shape_changed or self._hist is None:
+            self._hist = row[:, None, :, :].expand(b, w + 1, c + m, F_REC).clone()
+        else:
+            shifted = torch.cat((self._hist[:, 1:], row[:, None]), dim=1)
+            if bool(cold_mask.any().item()):
+                repeated = row[:, None, :, :].expand(b, w + 1, c + m, F_REC)
+                shifted = torch.where(cold_mask[:, None, None, None], repeated, shifted)
+            self._hist = shifted
+
+        if self.use_archive_after_warmup and self.cfg.archive > 0:
+            if self._tick > 0 and (self._tick % w == 0):
+                if self._pending_archive is not None:
+                    self._archive_chunks.append(self._pending_archive)
+                    self._archive_end_ticks.append(self._pending_archive_end_tick)
+                    if len(self._archive_chunks) > self.cfg.archive:
+                        self._archive_chunks.pop(0)
+                        self._archive_end_ticks.pop(0)
+                    arc_stack = torch.stack(self._archive_chunks, dim=1)
+                    self._archive_edges = self.net.archive_edges(arc_stack, dt_t, prior_t)
+                self._pending_archive = self._hist.clone()
+                self._pending_archive_end_tick = self._tick
+
+        a_ext = _to_tensor(issued_action, self.device, torch.float32, unbatched=unbatched, expected_ndim_batched=2)
+        a_ext = torch.nan_to_num(a_ext, nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0) * mv_movable.to(torch.float32)
+        self._prev_action = a_ext.detach().clone()
+        self._ctx = None
+        self._tick += 1
 
 
 def policy(

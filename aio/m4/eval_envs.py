@@ -7947,5 +7947,449 @@ def thermal_priority_conflict_audit(
     )
 
 
+# ===========================================================================
+# Issue #502: Same-State 5-Arm Linear MIMO Handover & Cold-Start Diagnostic
+# ===========================================================================
+def linear_mimo_handover_diagnostic(
+    net: Any,
+    *,
+    split: str = "dev",
+    dims: tuple[int, int] = (18, 8),
+    b: int = 12,
+    seed_offsets: Sequence[int] = (1, 11, 21),
+    warmup_steps: Optional[int] = None,
+    post_steps: int = 256,
+    scale_factors: Sequence[float] = (0.5, 0.25, 0.125),
+    device: Any = "cpu",
+    amp: bool = False,
+) -> dict[str, Any]:
+    """Same-state causal handover diagnostic separating cold-start vs sustained MIMO control (#502).
+
+    Uses DEV seeds (`M4_DEV_SEED_BASE + 501_000 + offset`, NEVER touching frozen blind eval seeds
+    by default) and evaluates BOTH `paired=True` and `paired=False` on the **exact same plants**.
+
+    At handover tick `W = warmup_steps` (default `net.cfg.window`), clones the exact internal
+    `SimState`, disturbances, faults, orders, and future clock from an incumbent `StaticMPC`
+    prefix (whose ACTUAL issued requests are fed via `AIOM4PublicController.observe_external_step`,
+    never shadow proposals) across five controlled arms plus `t=0` cold-start:
+      - `t0_cold_start`: direct cold-start from `k=0` across `0..31`, `32..W-1`, `W..T-1`, full
+      - `A_full_history`: full `W`-tick incumbent public history, frame anchors, and refresh phase
+      - `B_recent_fast_flat_old`: identical frame anchors, refresh phase, and latest `fast+1` rows;
+        older history `[0..W-fast-1]` flat-filled with row `W-fast`
+      - `C_cold_reset_at_W`: fresh `AIOM4PublicController.reset()` cold-started at tick `W`
+      - `D_incumbent_continues`: `StaticMPC` continues from tick `W` with intact internal state
+      - `E_hold_from_W`: zero action (`Hold`) from tick `W` onward
+
+    Explicitly separates units where the incumbent failed before `W` and stratifies units where
+    `StaticMPC (D) <= Hold (E)` vs `StaticMPC (D) > Hold (E)`.
+    """
+    import copy
+
+    import hflash
+    from aio.m2_env import UNIVERSAL_M2_MIXTURE
+    from aio.m4.arena import M4_DEV_SEED_BASE, M4_EVAL_SEED_BASE
+    from aio.m4.hflash_controller import AIOM4PublicController
+    from aio.m4.rl import amp_telemetry
+    from hflash.bench.loss import window_loss
+    from hflash.control.baselines import StaticMPC
+    from hflash.core.step import observe as hflash_observe
+    from hflash.core.step import reset as hflash_reset
+    from hflash.core.step import step as hflash_step
+    from hflash.core.types import L_FAIL
+    from hflash.plants.prior import Menu
+
+    split_norm = str(split).strip().lower()
+    if split_norm not in ("dev", "eval"):
+        raise ValueError(f"split must be 'dev' or 'eval', got {split!r}")
+    w_k0 = int(net.cfg.window if warmup_steps is None else warmup_steps)
+    h_post = int(post_steps)
+    if w_k0 < int(net.cfg.fast) + 1 or h_post < 32:
+        raise ValueError(f"Invalid warmup_steps={w_k0}, post_steps={h_post}")
+
+    dev = torch.device(device)
+    amp_flag = bool(amp and dev.type == "cuda" and torch.cuda.is_bf16_supported())
+    seed_base = M4_DEV_SEED_BASE if split_norm == "dev" else M4_EVAL_SEED_BASE
+    nc, nm = int(dims[0]), int(dims[1])
+    b_n = int(b)
+    fast_k = int(net.cfg.fast)
+    menu = Menu(
+        rate=(1.45, 0.80, 1.45, 1.85, 0.70),
+        pace=1.25,
+        move=1.65,
+        step=1.65,
+        proc=1.60,
+        wander=1.80,
+        exc=0.35,
+        heavy=1.70,
+        shift=1.70,
+    )
+
+    def _summarize_arm(
+        loss_tb: torch.Tensor,
+        fail_tb: torch.Tensor,
+        trip_tb: torch.Tensor,
+        tv_tb: torch.Tensor,
+        out_tb: torch.Tensor,
+        mask: torch.Tensor,
+        *,
+        k_first: Optional[torch.Tensor] = None,
+    ) -> dict[str, Any]:
+        # loss_tb: (T, B) float64
+        t_len, b_sz = loss_tb.shape
+        ev = fail_tb | trip_tb | (~torch.isfinite(loss_tb))
+        stopped = torch.cummax(ev.to(torch.int64), dim=0).values.bool()
+        eff = torch.where(stopped, torch.full_like(loss_tb, float(L_FAIL)), loss_tb.nan_to_num(float(L_FAIL)).clamp(0.0, float(L_FAIL)))
+        j_all = window_loss(loss_tb, fail_tb, trip_tb, 0 if k_first is None else k_first)
+        live = ~stopped
+        tv_pre_fail = (tv_tb * live.to(torch.float64)).sum(dim=0)
+        # First failure tick (None / t_len if never failed)
+        has_fail = stopped[-1]
+        first_fail_idx = torch.where(has_fail, stopped.to(torch.int64).argmax(dim=0), torch.full((b_sz,), t_len, dtype=torch.long))
+        in_band_step = (~out_tb) & live
+        in_band_rate_u = in_band_step.to(torch.float64).mean(dim=0)
+        cont_in_band_u = in_band_step.all(dim=0).to(torch.float64)
+
+        idx = mask.nonzero().flatten()
+        n_sel = int(idx.numel())
+        if n_sel == 0:
+            return dict(n_units=0)
+
+        def _t10(vec: torch.Tensor) -> float:
+            k_top = max(1, (int(vec.numel()) + 9) // 10)
+            return round(float(torch.topk(vec, k_top).values.mean().item()), 5)
+
+        def _win(a_i: int, b_i: int) -> dict[str, Any]:
+            if a_i >= t_len:
+                return dict(mean_J=None, tail10_J=None, travel=None)
+            end_i = min(t_len, b_i)
+            seg_j = eff[a_i:end_i, idx].mean(dim=0)
+            seg_tv = (tv_tb[a_i:end_i, idx] * live[a_i:end_i, idx].to(torch.float64)).sum(dim=0)
+            return dict(
+                mean_J=round(float(seg_j.mean().item()), 5),
+                tail10_J=_t10(seg_j),
+                travel=round(float(seg_tv.mean().item()), 5),
+            )
+
+        j_u = j_all[idx]
+        f_u = has_fail[idx]
+        ff_vals = first_fail_idx[idx][f_u]
+        return dict(
+            n_units=n_sel,
+            mean_J=round(float(j_u.mean().item()), 5),
+            median_J=round(float(j_u.median().item()), 5),
+            tail10_J=_t10(j_u),
+            safe_pct=round(float((~f_u).to(torch.float64).mean().item() * 100.0), 2),
+            n_failed=int(f_u.sum().item()),
+            first_fail_tick_mean=round(float(ff_vals.to(torch.float64).mean().item()), 2) if ff_vals.numel() > 0 else None,
+            live_ticks_before_fail_mean=round(float(live[:, idx].to(torch.float64).sum(dim=0).mean().item()), 2),
+            actual_travel_pre_fail_mean=round(float(tv_pre_fail[idx].mean().item()), 5),
+            in_band_rate=round(float(in_band_rate_u[idx].mean().item()), 5),
+            continuous_in_band_rate=round(float(cont_in_band_u[idx].mean().item()), 5),
+            win_0_32=_win(0, 32),
+            win_32_128=_win(32, 128),
+            win_128_end=_win(128, t_len),
+            _per_unit_J=j_all,
+            _per_unit_fail=has_fail,
+        )
+
+    @torch.inference_mode()
+    def _run_batch(offset_i: int, *, unpaired: bool) -> dict[str, Any]:
+        batch_seed = int(seed_base + 501_000 + int(offset_i))
+        batch = hflash.build(
+            b_n,
+            seed=batch_seed,
+            dims=(nc, nm),
+            mixture=UNIVERSAL_M2_MIXTURE,
+            device="cpu",
+            dtype=torch.float32,
+            permute_slots=True,
+            faults=0.65,
+            stock_p=0.55,
+            iz_p=0.55,
+            menu=menu,
+        )
+        slew_b = batch.c["slew"].to(torch.float64).clamp_min(1e-8)
+        mvm_b = batch.c["mvm"].to(torch.float64)
+        n_mv_b = mvm_b.sum(dim=1).clamp_min(1.0)
+        act_cv_b = (batch.c["trk"] + batch.c["zon"]).sum(dim=1).clamp_min(1.0)
+
+        def _make_ctl() -> AIOM4PublicController:
+            c_obj = AIOM4PublicController(net, device=dev, paired=(not unpaired))
+            c_obj.reset(batch.public_spec(units="normalized", unpaired=unpaired))
+            return c_obj
+
+        # 1. Arm 0: Direct t=0 cold-start baseline over 0..(W + post_steps - 1)
+        st0 = hflash_reset(batch, calm=False)
+        ctl0 = _make_ctl()
+        l0_l, f0_l, p0_l, tv0_l, out0_l = [], [], [], [], []
+        for k in range(w_k0 + h_post):
+            obs_k = hflash_observe(batch, st0, k, units="normalized", unpaired=unpaired)
+            a_k = ctl0.act(obs_k)
+            xv_pre = st0.xv.to(torch.float64).clone()
+            st0, o_k = hflash_step(batch, st0, a_k, k, guard_mode="adaptive", calm=False, unpermute=True)
+            l0_l.append(o_k.loss.to(torch.float64))
+            f0_l.append(o_k.fail.to(torch.bool))
+            p0_l.append(o_k.trip.to(torch.bool))
+            tv0_l.append((((st0.xv.to(torch.float64) - xv_pre).abs() / slew_b) * mvm_b).sum(dim=1) / n_mv_b)
+            out0_l.append(o_k.outside.sum(dim=1).to(torch.float64) / act_cv_b > 1e-6)
+        t0_full_loss = torch.stack(l0_l, dim=0)
+        t0_full_fail = torch.stack(f0_l, dim=0)
+        t0_full_trip = torch.stack(p0_l, dim=0)
+        t0_full_tv = torch.stack(tv0_l, dim=0)
+        t0_full_out = torch.stack(out0_l, dim=0)
+
+        # 2. Pre-handover incumbent prefix (0..W-1) using ACTUAL incumbent requests via observe_external_step (#502)
+        st_pre = hflash_reset(batch, calm=False)
+        inc_mpc = StaticMPC.from_batch(batch)
+        inc_mpc.reset(batch.public_spec(units="normalized", unpaired=False))
+        warm_ctl = _make_ctl()
+        for k in range(w_k0):
+            obs_inc = hflash_observe(batch, st_pre, k, units="normalized", unpaired=False)
+            u_inc = inc_mpc.act(obs_inc)
+            obs_pub = hflash_observe(batch, st_pre, k, units="normalized", unpaired=True) if unpaired else obs_inc
+            warm_ctl.observe_external_step(obs_pub, u_inc)
+            st_pre, _ = hflash_step(batch, st_pre, u_inc, k, guard_mode="adaptive", calm=False, unpermute=True)
+
+        reached_w = ~(st_pre.fail | st_pre.tripped)
+
+        def _clone_warm(*, flat_old: bool = False) -> AIOM4PublicController:
+            c_new = _make_ctl()
+            for attr, val in vars(warm_ctl).items():
+                if attr in ("net", "_ctx", "_spec"):
+                    continue
+                setattr(c_new, attr, val.clone() if isinstance(val, torch.Tensor) else copy.deepcopy(val))
+            c_new._ctx = None
+            if flat_old and c_new._hist is not None:
+                # Keep exact latest `fast` stored rows (plus tick W's incoming row = fast+1 identical fast inputs!),
+                # exact same frame anchors, and exact same `_tick == W` refresh phase (#502).
+                c_new._hist[:, :-fast_k] = c_new._hist[:, -fast_k : -fast_k + 1].clone()
+            return c_new
+
+        arm_names = ["A_full_history", "B_recent_fast_flat_old", "C_cold_reset_at_W", "D_incumbent_continues", "E_hold_from_W"]
+        for sf in scale_factors:
+            arm_names.append(f"A_scale_{sf}")
+
+        arm_results: dict[str, dict[str, Any]] = {}
+        first_fast_ref: Optional[torch.Tensor] = None
+        for arm in arm_names:
+            st_a = st_pre.clone()
+            if arm == "D_incumbent_continues":
+                inc_arm = copy.deepcopy(inc_mpc)
+                ctl_arm = None
+            elif arm == "E_hold_from_W":
+                inc_arm = None
+                ctl_arm = None
+            elif arm == "C_cold_reset_at_W":
+                inc_arm = None
+                ctl_arm = _make_ctl()
+            elif arm == "B_recent_fast_flat_old":
+                inc_arm = None
+                ctl_arm = _clone_warm(flat_old=True)
+            else:
+                inc_arm = None
+                ctl_arm = _clone_warm(flat_old=False)
+
+            scale_m = float(arm.split("A_scale_")[1]) if arm.startswith("A_scale_") else 1.0
+            la, fa, pa, tva, outa = [], [], [], [], []
+            for k in range(w_k0, w_k0 + h_post):
+                obs_k = hflash_observe(
+                    batch,
+                    st_a,
+                    k,
+                    units="normalized",
+                    unpaired=(unpaired if arm != "D_incumbent_continues" else False),
+                )
+                if arm == "E_hold_from_W":
+                    a_k = torch.zeros((b_n, nm), dtype=torch.float32)
+                elif arm == "D_incumbent_continues":
+                    assert inc_arm is not None
+                    a_k = inc_arm.act(obs_k)
+                else:
+                    assert ctl_arm is not None
+                    a_k = ctl_arm.act(obs_k) * scale_m
+                    if scale_m != 1.0:
+                        ctl_arm._prev_action = a_k.detach().clone()
+                    if k == w_k0 and ctl_arm._hist is not None:
+                        if arm == "A_full_history":
+                            first_fast_ref = ctl_arm._hist[:, -fast_k - 1 :].clone()
+                        elif arm == "B_recent_fast_flat_old" and first_fast_ref is not None:
+                            assert torch.equal(ctl_arm._hist[:, -fast_k - 1 :], first_fast_ref)
+                xv_pre = st_a.xv.to(torch.float64).clone()
+                st_a, o_k = hflash_step(batch, st_a, a_k, k, guard_mode="adaptive", calm=False, unpermute=True)
+                la.append(o_k.loss.to(torch.float64))
+                fa.append(o_k.fail.to(torch.bool))
+                pa.append(o_k.trip.to(torch.bool))
+                tva.append((((st_a.xv.to(torch.float64) - xv_pre).abs() / slew_b) * mvm_b).sum(dim=1) / n_mv_b)
+                outa.append(o_k.outside.sum(dim=1).to(torch.float64) / act_cv_b > 1e-6)
+            arm_results[arm] = _summarize_arm(
+                torch.stack(la, dim=0),
+                torch.stack(fa, dim=0),
+                torch.stack(pa, dim=0),
+                torch.stack(tva, dim=0),
+                torch.stack(outa, dim=0),
+                reached_w,
+            )
+
+        t0_summary = _summarize_arm(
+            t0_full_loss,
+            t0_full_fail,
+            t0_full_trip,
+            t0_full_tv,
+            t0_full_out,
+            torch.ones(b_n, dtype=torch.bool),
+            k_first=batch.k_first,
+        )
+        t0_post_summary = _summarize_arm(
+            t0_full_loss[w_k0:],
+            t0_full_fail[w_k0:],
+            t0_full_trip[w_k0:],
+            t0_full_tv[w_k0:],
+            t0_full_out[w_k0:],
+            torch.ones(b_n, dtype=torch.bool),
+        )
+        return dict(
+            seed=batch_seed,
+            n_total=b_n,
+            n_reached_W=int(reached_w.sum().item()),
+            n_incumbent_failed_before_W=int((~reached_w).sum().item()),
+            reached_mask=reached_w,
+            t0_cold_start_kfirst=t0_summary,
+            t0_cold_start_post_W=t0_post_summary,
+            arms=arm_results,
+        )
+
+    out_by_pairing: dict[str, Any] = {}
+    for pair_key, is_unp in (("paired", False), ("unpaired", True)):
+        batch_runs = [_run_batch(off_i, unpaired=is_unp) for off_i in seed_offsets]
+        n_tot = sum(br["n_total"] for br in batch_runs)
+        n_reach = sum(br["n_reached_W"] for br in batch_runs)
+        n_pre_fail = sum(br["n_incumbent_failed_before_W"] for br in batch_runs)
+
+        # Pool per-unit J & fail across all batches for reached_W units
+        arm_names_all = list(batch_runs[0]["arms"].keys())
+        pooled_J: dict[str, torch.Tensor] = {}
+        pooled_fail: dict[str, torch.Tensor] = {}
+        pooled_arms: dict[str, dict[str, Any]] = {}
+        for an in arm_names_all:
+            jv = torch.cat([br["arms"][an]["_per_unit_J"][br["reached_mask"]] for br in batch_runs], dim=0)
+            fv = torch.cat([br["arms"][an]["_per_unit_fail"][br["reached_mask"]] for br in batch_runs], dim=0)
+            pooled_J[an] = jv
+            pooled_fail[an] = fv
+            k_top = max(1, (int(jv.numel()) + 9) // 10)
+            # Weighted means across batches for window stats & travel
+            w_sum = max(1, n_reach)
+            def _wmean(getter: Any) -> Optional[float]:
+                vals = [(getter(br), br["n_reached_W"]) for br in batch_runs if br["n_reached_W"] > 0 and getter(br) is not None]
+                if not vals:
+                    return None
+                return round(sum(v * w for v, w in vals) / float(sum(w for _, w in vals)), 5)
+
+            pooled_arms[an] = dict(
+                n_units=int(jv.numel()),
+                mean_J=round(float(jv.mean().item()), 5) if jv.numel() else None,
+                median_J=round(float(jv.median().item()), 5) if jv.numel() else None,
+                tail10_J=round(float(torch.topk(jv, k_top).values.mean().item()), 5) if jv.numel() else None,
+                safe_pct=round(float((~fv).to(torch.float64).mean().item() * 100.0), 2) if fv.numel() else None,
+                n_failed=int(fv.sum().item()),
+                win_0_32_J=_wmean(lambda br: br["arms"][an]["win_0_32"]["mean_J"]),
+                win_32_128_J=_wmean(lambda br: br["arms"][an]["win_32_128"]["mean_J"]),
+                win_128_end_J=_wmean(lambda br: br["arms"][an]["win_128_end"]["mean_J"]),
+                actual_travel_pre_fail_mean=_wmean(lambda br: br["arms"][an]["actual_travel_pre_fail_mean"]),
+                in_band_rate=_wmean(lambda br: br["arms"][an]["in_band_rate"]),
+            )
+
+        # Paired comparisons on exact identical units
+        jA = pooled_J["A_full_history"]
+        jB = pooled_J["B_recent_fast_flat_old"]
+        jC = pooled_J["C_cold_reset_at_W"]
+        jD = pooled_J["D_incumbent_continues"]
+        jE = pooled_J["E_hold_from_W"]
+
+        def _paired_vs(x: torch.Tensor, y: torch.Tensor) -> dict[str, Any]:
+            if x.numel() == 0:
+                return dict(n=0)
+            diff = x - y
+            return dict(
+                n=int(x.numel()),
+                mean_delta=round(float(diff.mean().item()), 5),
+                median_delta=round(float(diff.median().item()), 5),
+                n_strict_better=int((diff < -1e-6).sum().item()),
+                n_strict_worse=int((diff > 1e-6).sum().item()),
+            )
+
+        # Stratify StaticMPC (D) <= Hold (E) vs StaticMPC (D) > Hold (E) (#502)
+        mpc_valid = jD <= jE + 1e-6
+        mpc_worse = ~mpc_valid
+
+        def _stratum_summary(sm: torch.Tensor) -> dict[str, Any]:
+            ns = int(sm.sum().item())
+            if ns == 0:
+                return dict(n_units=0)
+            return dict(
+                n_units=ns,
+                A_full_history_J=round(float(jA[sm].mean().item()), 5),
+                B_recent_fast_J=round(float(jB[sm].mean().item()), 5),
+                C_cold_reset_J=round(float(jC[sm].mean().item()), 5),
+                D_incumbent_J=round(float(jD[sm].mean().item()), 5),
+                E_hold_J=round(float(jE[sm].mean().item()), 5),
+                A_beats_hold=int((jA[sm] < jE[sm] - 1e-6).sum().item()),
+                A_beats_incumbent=int((jA[sm] < jD[sm] - 1e-6).sum().item()),
+            )
+
+        # Strip internal tensors before returning
+        batches_clean = []
+        for br in batch_runs:
+            b_arms = {}
+            for an, av in br["arms"].items():
+                b_arms[an] = {k: v for k, v in av.items() if not k.startswith("_")}
+            batches_clean.append(
+                dict(
+                    seed=br["seed"],
+                    n_total=br["n_total"],
+                    n_reached_W=br["n_reached_W"],
+                    n_incumbent_failed_before_W=br["n_incumbent_failed_before_W"],
+                    t0_cold_start_kfirst={k: v for k, v in br["t0_cold_start_kfirst"].items() if not k.startswith("_")},
+                    t0_cold_start_post_W={k: v for k, v in br["t0_cold_start_post_W"].items() if not k.startswith("_")},
+                    arms=b_arms,
+                )
+            )
+
+        out_by_pairing[pair_key] = dict(
+            n_total_units=n_tot,
+            n_reached_W=n_reach,
+            n_incumbent_failed_before_W=n_pre_fail,
+            arms=pooled_arms,
+            paired_comparisons=dict(
+                A_vs_E_hold=_paired_vs(jA, jE),
+                B_vs_E_hold=_paired_vs(jB, jE),
+                C_vs_E_hold=_paired_vs(jC, jE),
+                A_vs_B_long_history=_paired_vs(jA, jB),
+                B_vs_C_recent_and_frame=_paired_vs(jB, jC),
+                A_vs_C_total_handover_history=_paired_vs(jA, jC),
+                A_vs_D_incumbent=_paired_vs(jA, jD),
+            ),
+            stratification=dict(
+                mpc_valid_le_hold=_stratum_summary(mpc_valid),
+                mpc_worse_than_hold=_stratum_summary(mpc_worse),
+            ),
+            batches=batches_clean,
+        )
+
+    return dict(
+        audit_version="m4-linear-mimo-handover-diag-v1",
+        split=split_norm,
+        dims=[nc, nm],
+        b_per_batch=b_n,
+        seed_offsets=list(int(x) for x in seed_offsets),
+        warmup_steps=w_k0,
+        post_steps=h_post,
+        scale_factors=[float(x) for x in scale_factors],
+        precision=amp_telemetry(amp_flag, dev),
+        paired=out_by_pairing["paired"],
+        unpaired=out_by_pairing["unpaired"],
+    )
+
+
+
 
 
