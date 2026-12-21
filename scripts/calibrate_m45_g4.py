@@ -26,12 +26,13 @@ from typing import Any
 
 import torch
 
-from aio.m4.arena import sample_ticket
+from aio.m4.arena import CVCoordinateScaleWrapper, sample_ticket
 from aio.m4.core import DirectPolicy, M4Config, model_name, model_size
 from aio.m4.rl import roll, shared_update
 from aio.m4.train import (
     _EnvPrefetcher,
     _build_env_with_archive,
+    _parse_int_choices,
     _select_archive_k,
     _select_noise_hold,
     effective_batch_micro,
@@ -39,6 +40,51 @@ from aio.m4.train import (
     run_dev_val,
     save_atomic,
 )
+
+
+def build_flagship_train_argv(
+    *,
+    iters: int = 12000,
+    seed: int = 871,
+    r_dim: int = 256,
+    archive_k_choices: str = "0,1,2,4",
+    noise_hold_choices: str = "1,2,4",
+    env_workers: int = 10,
+    env_prefetch: int = 20,
+    eval_every: int = 200,
+    save_every: int = 100,
+) -> list[str]:
+    """Single source of truth shared between Gate 3 calibration and production G4 long training (#554).
+
+    Pinning `--r-dim 256` reproduces the exact 60,575,427-parameter flagship (60.6M / 61M label)
+    rather than the default `r_dim=128` (59,538,371 params); short calibration and long training
+    differ ONLY in `--env-workers` / `--env-prefetch` and `--iters`.
+    """
+    return [
+        "--size", "large",
+        "--r-dim", str(int(r_dim)),
+        "--window", "128", "--patch", "8", "--refresh", "8", "--fast", "5", "--deadband", "0.10",
+        "--archive", "2", "--archive-k-choices", str(archive_k_choices),
+        "--dv-fast-path", "--archive-order", "age_gate", "--cross-loop", "act_hop", "--cv-scale-aug",
+        "--objective-mode", "bounded_lex", "--bounded-bmax", "2.0", "--failure-tier", "2.0",
+        "--mix-profile", "v45_control", "--shapes", "mixed",
+        "--steps", "192", "--groups", "4",
+        "--batch", "128", "--micro", "512",
+        "--max-batch-16", "96", "--max-micro-16", "256",
+        "--max-batch-24", "64", "--max-micro-24", "128",
+        "--max-batch-48", "48", "--max-micro-48", "128",
+        "--env-workers", str(int(env_workers)),
+        "--env-prefetch", str(int(env_prefetch)),
+        "--iters", str(int(iters)),
+        "--seed", str(int(seed)),
+        "--lr", "3e-4", "--lr-min-ratio", "0.17", "--warmup-frac", "0.035",
+        "--weight-decay", "0.006", "--clip", "1.0",
+        "--sigma", "0.30", "--sigma-end", "0.14",
+        "--noise-hold", "1", "--noise-hold-choices", str(noise_hold_choices),
+        "--save", str(int(save_every)), "--log", "10",
+        "--eval-every", str(int(eval_every)), "--eval-batch", "16", "--eval-steps", "96",
+        "--resume",
+    ]
 
 CST = timezone(timedelta(hours=8))
 
@@ -60,7 +106,8 @@ def _run_stress_pack(
     gpu = dev == "cuda"
     stress_specs = [
         ("linear_48x20_cold", dict(family="hflash_linear", category="hflash_linear", c=48, m=20, regime="hflash_linear_48x20", prior="mixed", history="cold_start", mask_history=False, exclude_families=(), seed=55400001), 0),
-        ("linear_48x20_mixed", dict(family="hflash_linear", category="hflash_linear", c=48, m=20, regime="hflash_linear_48x20", prior="mixed", history="mixed", mask_history=False, exclude_families=(), seed=55400002), 2),
+        ("linear_48x20_arch2", dict(family="hflash_linear", category="hflash_linear", c=48, m=20, regime="hflash_linear_48x20", prior="mixed", history="mixed", mask_history=False, exclude_families=(), seed=55400002), 2),
+        ("linear_48x20_arch4", dict(family="hflash_linear", category="hflash_linear", c=48, m=20, regime="hflash_linear_48x20", prior="mixed", history="mixed", mask_history=False, exclude_families=(), seed=55400008), 4),
         ("mech_column_nx82", dict(family="hflash_mech", category="hflash_mech", plant_name="column", c=5, m=2, regime="hflash_column", prior="full", history="mixed", dv_delay_max=8, seed=55400003), 2),
         ("mech_heater_nx70", dict(family="hflash_mech", category="hflash_mech", plant_name="heater", c=7, m=3, regime="hflash_heater", prior="full", history="mixed", dv_delay_max=8, seed=55400004), 2),
         ("mech_multidelay_nx67", dict(family="hflash_mech", category="hflash_mech", plant_name="multidelay_col", c=6, m=3, regime="hflash_multidelay_col", prior="full", history="cold_start", dv_delay_max=8, seed=55400005), 0),
@@ -75,6 +122,13 @@ def _run_stress_pack(
         _sync_cuda(gpu)
         t0 = time.perf_counter()
         env = _build_env_with_archive(cfg, desc, eff_b, int(a.steps), dev, ak)
+        if bool(getattr(a, "cv_scale_aug", False)):
+            env = CVCoordinateScaleWrapper(
+                env,
+                seed=int(desc["seed"]) ^ ((len(rows) + 1) * 2654435761),
+                scale_min=float(a.cv_scale_aug_min),
+                scale_max=float(a.cv_scale_aug_max),
+            )
         _sync_cuda(gpu)
         t_build = time.perf_counter() - t0
         t1 = time.perf_counter()
@@ -124,8 +178,8 @@ def _run_slice_mode(
     torch.manual_seed(int(a.seed))
     net = DirectPolicy(cfg).to(dev)
     opt = torch.optim.AdamW(net.parameters(), lr=float(a.lr), weight_decay=float(a.weight_decay), betas=(0.9, 0.98), fused=gpu)
-    archive_k_choices = (0, 1, 2, 4)
-    noise_hold_choices = (1, 2, 4)
+    archive_k_choices = _parse_int_choices(a.archive_k_choices, min_val=0, name="--archive-k-choices")
+    noise_hold_choices = _parse_int_choices(a.noise_hold_choices, min_val=1, name="--noise-hold-choices")
 
     prefetcher = (
         _EnvPrefetcher(
@@ -157,13 +211,20 @@ def _run_slice_mode(
             desc, noise_id = sample_ticket(int(a.seed), i, int(a.iters), shapes_mode=a.shapes, mix_profile=a.mix_profile)
             eff_b, eff_m = effective_batch_micro(a, desc)
             ak = _select_archive_k(int(a.seed), i, cfg.archive, archive_k_choices)
-            nh = _select_noise_hold(int(a.seed), i, desc, 1, noise_hold_choices)
+            nh = _select_noise_hold(int(a.seed), i, desc, int(a.noise_hold), noise_hold_choices)
             _sync_cuda(gpu)
             ts0 = time.perf_counter()
             if prefetcher is not None:
                 env = prefetcher.get(i, desc, eff_b, ak, dev)
             else:
                 env = _build_env_with_archive(cfg, desc, eff_b, int(a.steps), dev, ak)
+            if bool(getattr(a, "cv_scale_aug", False)):
+                env = CVCoordinateScaleWrapper(
+                    env,
+                    seed=int(desc["seed"]) ^ (i * 2654435761),
+                    scale_min=float(a.cv_scale_aug_min),
+                    scale_max=float(a.cv_scale_aug_max),
+                )
             _sync_cuda(gpu)
             tb = time.perf_counter() - ts0
 
@@ -313,6 +374,8 @@ def select_calibration_winner(
 def main() -> int:
     ap = argparse.ArgumentParser(description="Issue #554 Gate 3 live G4 calibration & schedule budgeter")
     ap.add_argument("--slice-steps", type=int, default=30)
+    ap.add_argument("--r-dim", type=int, default=256, help="Pinned edge/readout latent width (256 => 60,575,427 params; 128 => 59,538,371).")
+    ap.add_argument("--noise-hold-choices", type=str, default="1,2,4", help="Exact --noise-hold-choices shared with long training.")
     ap.add_argument("--cand-workers", type=int, default=10)
     ap.add_argument("--cand-prefetch", type=int, default=20)
     ap.add_argument("--eval-every", type=int, default=200)
@@ -326,26 +389,36 @@ def main() -> int:
     gpu = dev == "cuda"
     amp = bool(gpu and torch.cuda.is_bf16_supported())
 
-    train_a = parse_args([
-        "--size", "large",
-        "--window", "128", "--patch", "8", "--refresh", "8", "--fast", "5", "--deadband", "0.10",
-        "--archive", "2", "--archive-k-choices", "0,1,2,4",
-        "--dv-fast-path", "--archive-order", "age_gate", "--cross-loop", "act_hop", "--cv-scale-aug",
-        "--objective-mode", "bounded_lex", "--bounded-bmax", "2.0", "--failure-tier", "2.0",
-        "--mix-profile", "v45_control", "--shapes", "mixed",
-        "--steps", "192", "--groups", "4",
-        "--batch", "128", "--micro", "512",
-        "--max-batch-16", "96", "--max-micro-16", "256",
-        "--max-batch-24", "64", "--max-micro-24", "128",
-        "--max-batch-48", "48", "--max-micro-48", "128",
-        "--iters", "12000", "--seed", "871",
-    ])
-    cfg = M4Config(
-        size="large", window=128, patch=8, refresh=8, fast=5, deadband=0.10, archive=2,
-        grad_ckpt=False, dv_fast_path=True, archive_order="age_gate", cross_loop="act_hop",
-        work_order_input=False, bound_active_input=False,
+    base_argv = build_flagship_train_argv(
+        iters=12000,
+        seed=871,
+        r_dim=int(args.r_dim),
+        archive_k_choices="0,1,2,4",
+        noise_hold_choices=str(args.noise_hold_choices),
+        env_workers=int(args.cand_workers),
+        env_prefetch=int(args.cand_prefetch),
+        eval_every=int(args.eval_every),
+        save_every=int(args.save_every),
     )
-    print(f"[calibrate] {model_name(cfg)} ({model_size(cfg):,} params) on {dev} (amp={amp})", flush=True)
+    train_a = parse_args(base_argv)
+    r_dim_eff = None if int(train_a.r_dim) == 0 else int(train_a.r_dim)
+    cfg = M4Config(
+        size=train_a.size,
+        window=train_a.window,
+        patch=train_a.patch,
+        refresh=train_a.refresh,
+        fast=train_a.fast,
+        deadband=train_a.deadband,
+        archive=train_a.archive,
+        r_dim=r_dim_eff,
+        grad_ckpt=bool(train_a.grad_ckpt),
+        dv_fast_path=bool(train_a.dv_fast_path),
+        archive_order=str(train_a.archive_order),
+        cross_loop=str(train_a.cross_loop),
+        work_order_input=bool(train_a.work_order_input),
+        bound_active_input=bool(train_a.bound_active_input),
+    )
+    print(f"[calibrate] {model_name(cfg)} ({model_size(cfg):,} params, r_dim={cfg.effective_r}, nh={train_a.noise_hold_choices}) on {dev} (amp={amp})", flush=True)
 
     torch.manual_seed(871)
     net_s = DirectPolicy(cfg).to(dev)
@@ -392,6 +465,10 @@ def main() -> int:
         timestamp_cst=now_cst.isoformat(),
         model_name=model_name(cfg),
         params=model_size(cfg),
+        effective_r=cfg.effective_r,
+        noise_hold_choices=str(train_a.noise_hold_choices),
+        archive_k_choices=str(train_a.archive_k_choices),
+        cv_scale_aug=bool(train_a.cv_scale_aug),
         device=dev,
         gpu_name=torch.cuda.get_device_name(0) if gpu else "cpu",
         stress_pack=stress,
@@ -403,6 +480,17 @@ def main() -> int:
         candidate_bytesio_prefetch=cand,
         speedup_vs_baseline=round(base["amortized_s_per_update"] / max(1e-6, cand["amortized_s_per_update"]), 3),
         deadline_train_end_cst=deadline_dt.isoformat(),
+        launch_argv_template=build_flagship_train_argv(
+            iters=int(decision["recommended_iters"] or args.min_full_iters),
+            seed=871,
+            r_dim=int(args.r_dim),
+            archive_k_choices="0,1,2,4",
+            noise_hold_choices=str(args.noise_hold_choices),
+            env_workers=(int(args.cand_workers) if decision.get("winner") == "candidate_bytesio_prefetch" else 0),
+            env_prefetch=(int(args.cand_prefetch) if decision.get("winner") == "candidate_bytesio_prefetch" else 1),
+            eval_every=int(args.eval_every),
+            save_every=int(args.save_every),
+        ),
         **decision,
     )
     Path(args.out).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
