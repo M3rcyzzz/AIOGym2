@@ -250,6 +250,8 @@ class FrozenScale:
         oracle_post: Optional[Sequence[float] | np.ndarray] = None,
         n_bootstrap: int = 2000,
         meta: Optional[dict[str, Any]] = None,
+        progress_baseline: Optional[Any] = None,
+        progress_observations: Optional[Sequence[Any]] = None,
     ) -> dict[str, Any]:
         """Build a full `aiogym-bench-scorecard/1.0` dictionary."""
         j = _to_f64_array(losses)
@@ -331,6 +333,23 @@ class FrozenScale:
         }
         if meta:
             card["meta"] = meta
+        if progress_baseline is not None:
+            from hflash.bench.progress import ProgressObservation, score_progress_run
+
+            if progress_observations is not None:
+                p_obs = progress_observations
+            else:
+                p_obs = [
+                    ProgressObservation(unit_id=u.unit_id, cost=float(j[idx]))
+                    for idx, u in enumerate(progress_baseline.units)
+                    if idx < j.size
+                ]
+            card["progress_ruler"] = score_progress_run(
+                progress_baseline,
+                p_obs,
+                candidate_name=controller or "candidate",
+                n_bootstrap=n_bootstrap,
+            )
         # Verify strict JSON compatibility immediately
         _assert_all_finite(card)
         return card
