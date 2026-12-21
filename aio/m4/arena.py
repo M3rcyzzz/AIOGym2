@@ -14,8 +14,10 @@ Structural, scale, and mechanistic OOD split (hard-enforced in `sample_ticket`):
       `parallel_utility`, `quality_inv`) ONLY sample `z in (2, 3, 4, 5)` and
       `topology in ('line', 'ring', 'star', 'islands')`.
     - `topology == 'tree'` and `z >= 6` are strictly held out for OOD evaluation.
-    - `HflashPretrainArena` (`hflash_mech`) ONLY draws from Hflash `pretrain_suite`
-      (100% disjoint from all 20 frozen Hflash evaluation families).
+    - `HflashMechArena` (`hflash_mech`, alias `HflashPretrainArena`) draws from ALL 34
+      Hflash `split="train", heldout=False, include_contrib=False` mechanistic ODE/DAE plants
+      (15 `core_suite` + 3 `modern_suite` + 16 `pretrain_suite`), strictly disjoint from all
+      20 frozen Hflash evaluation families (14 `mech-heldout` + 6 `mech-industrial`) and aliases.
     - Held-out evaluation physics (`IndependentTanks`, `PairRig`) are never sampled.
 """
 from __future__ import annotations
@@ -29,10 +31,15 @@ import torch
 from aio.m4.hflash_arena import (
     ABLATE_HOLDOUT_LINEAR_FAMILIES,
     FROZEN_EVAL_PLANTS,
+    HFLASH_LINEAR_FAMILIES,
+    HFLASH_MECH_DEV_IN_DIST_PLANTS,
     HFLASH_PRETRAIN_DIMS,
+    HFLASH_PRETRAIN_ONLY_PLANTS,
     HFLASH_PRETRAIN_PLANTS,
+    HFLASH_TRAIN_MECH_PLANTS,
     HflashLinearArena,
     HflashPretrainArena,
+    _assert_not_frozen_mech_token,
 )
 from hflash.plants.compositional.networks import (
     ALL_NET_TOPOLOGIES,
@@ -2048,12 +2055,14 @@ def _sample_v42_full(
     progress: float,
     env_seed: int,
     shapes_mode: str,
+    *,
+    mech_pool: tuple[str, ...] = HFLASH_PRETRAIN_PLANTS,
 ) -> dict[str, Any]:
     """Sample one ticket from Mercy's full 6-slice industrial training distribution (`v42_full`):
 
       20% Single-loop & basic control (`PhysicalField` 1x1..2x2, randomized u_eq)
       20% Arbitrary-dim MIMO & coupling (`PhysicalField` 4x3..48x20, randomized u_eq)
-      25% Compositional mechanistic (16% across all 5 families) + Hflash pretrain_suite ODEs (9%)
+      25% Compositional mechanistic (16% across all 5 families) + Hflash mechanistic ODE/DAE (9%)
       15% Direct-vs-SP & field anomalies (`PhysicalField` cascade/outage/stiction/zoh_quant/delayed_lab)
       10% Economic dispatch, changeover, inventory & delayed quality (`PhysicalField` + `quality_inv` + `parallel_utility`)
       10% Low-info, causal-confounding, wrong-archive & boundary-quiet drills (`wrong_archive_prob=0.25`)
@@ -2126,11 +2135,11 @@ def _sample_v42_full(
 
     if u_cat < 0.65:
         if shapes_mode == "micro":
-            pool_names = tuple(p for p in HFLASH_PRETRAIN_PLANTS if HFLASH_PRETRAIN_DIMS[p][1] <= 6)
+            pool_names = tuple(p for p in mech_pool if HFLASH_PRETRAIN_DIMS[p][1] <= 6)
             if not pool_names:
-                pool_names = HFLASH_PRETRAIN_PLANTS
+                pool_names = mech_pool
         else:
-            pool_names = HFLASH_PRETRAIN_PLANTS
+            pool_names = mech_pool
         plant_name = rng.choice(pool_names)
         assert plant_name in _HFLASH_PRETRAIN_SET and plant_name not in FROZEN_EVAL_PLANTS
         c, m = HFLASH_PRETRAIN_DIMS[plant_name]
@@ -2244,6 +2253,148 @@ def _sample_v42_full(
     )
 
 
+_V45_CONTROL_PROFILES: tuple[str, ...] = (
+    "v45_control",
+    "v45_control_high16",
+    "v45_control_34only",
+    "v45_control_base16",
+)
+_V45_ABLATE_PROFILES: tuple[str, ...] = (
+    "v45_ablate_00",
+    "v45_ablate_01",
+    "v45_ablate_10",
+    "v45_ablate_11",
+)
+_V45_ALL_PROFILES: tuple[str, ...] = ("v45_universal",) + _V45_CONTROL_PROFILES + _V45_ABLATE_PROFILES
+
+
+def profile_catalog_spec(mix_profile: str) -> dict[str, Any]:
+    """Return the declarative catalog-coverage specification for a training mix profile (#552).
+
+    Main profiles cover all 34 eligible Hflash split='train' mechanistic plants and all 14 linear
+    families; ablation profiles declare every exclusion, reason, and version explicitly.
+    """
+    prof = str(mix_profile)
+    if prof == "v45_control":
+        return dict(
+            mix_profile=prof,
+            profile_version="v45_control/v2-hflash74-mech34",
+            excluded_mech=(),
+            excluded_linear=(),
+            exclusion_reason="",
+            require_full_mech=True,
+            require_full_linear=True,
+            nominal_hflash_linear_share=0.38,
+            nominal_hflash_mech_share=0.36,
+        )
+    if prof == "v45_control_high16":
+        return dict(
+            mix_profile=prof,
+            profile_version="v45_control_high16/v1-ablate-hflash74-mech16",
+            excluded_mech=HFLASH_MECH_DEV_IN_DIST_PLANTS,
+            excluded_linear=(),
+            exclusion_reason=(
+                "Issue #552 2x2 paired attribution cell (high-share, legacy pretrain_suite-16 pool): "
+                "excludes the 18 core/modern train plants to isolate Hflash share expansion from plant coverage."
+            ),
+            require_full_mech=False,
+            require_full_linear=True,
+            nominal_hflash_linear_share=0.38,
+            nominal_hflash_mech_share=0.36,
+        )
+    if prof == "v45_control_34only":
+        return dict(
+            mix_profile=prof,
+            profile_version="v45_control_34only/v1-ablate-legacyshare-mech34",
+            excluded_mech=(),
+            excluded_linear=(),
+            exclusion_reason="",
+            require_full_mech=True,
+            require_full_linear=True,
+            nominal_hflash_linear_share=0.156,
+            nominal_hflash_mech_share=0.0702,
+        )
+    if prof == "v45_control_base16":
+        return dict(
+            mix_profile=prof,
+            profile_version="v45_control_base16/v1-ablate-legacyshare-mech16",
+            excluded_mech=HFLASH_MECH_DEV_IN_DIST_PLANTS,
+            excluded_linear=(),
+            exclusion_reason=(
+                "Issue #552 2x2 paired attribution cell (legacy-share, legacy pretrain_suite-16 pool): "
+                "excludes the 18 core/modern train plants to reproduce legacy share without econ_dispatch drift."
+            ),
+            require_full_mech=False,
+            require_full_linear=True,
+            nominal_hflash_linear_share=0.156,
+            nominal_hflash_mech_share=0.0702,
+        )
+    if prof == "v45_universal":
+        return dict(
+            mix_profile=prof,
+            profile_version="v45_universal/v2-mech34",
+            excluded_mech=(),
+            excluded_linear=(),
+            exclusion_reason="",
+            require_full_mech=True,
+            require_full_linear=True,
+            nominal_hflash_linear_share=0.156,
+            nominal_hflash_mech_share=0.0702,
+        )
+    if prof in ("v45_ablate_00", "v45_ablate_01"):
+        return dict(
+            mix_profile=prof,
+            profile_version=f"{prof}/v2-mech34",
+            excluded_mech=(),
+            excluded_linear=tuple(HFLASH_LINEAR_FAMILIES),
+            exclusion_reason="Issue #502 2x2 causal ablation cell with Hflash linear axis disabled.",
+            require_full_mech=True,
+            require_full_linear=False,
+            nominal_hflash_linear_share=0.0,
+            nominal_hflash_mech_share=0.0702,
+        )
+    if prof in ("v45_ablate_10", "v45_ablate_11"):
+        return dict(
+            mix_profile=prof,
+            profile_version=f"{prof}/v2-mech34",
+            excluded_mech=(),
+            excluded_linear=ABLATE_HOLDOUT_LINEAR_FAMILIES,
+            exclusion_reason=(
+                "Issue #502 2x2 causal ablation cell holding out 3 linear mother families "
+                "for unseen mother-family generalization audit."
+            ),
+            require_full_mech=True,
+            require_full_linear=False,
+            nominal_hflash_linear_share=0.156,
+            nominal_hflash_mech_share=0.0702,
+        )
+    if prof in ("v42_full", "v43_ff", "v44_ff_order"):
+        return dict(
+            mix_profile=prof,
+            profile_version=f"{prof}/v2-mech34",
+            excluded_mech=(),
+            excluded_linear=tuple(HFLASH_LINEAR_FAMILIES),
+            exclusion_reason="Legacy pre-v4.5 profile without Hflash linear MIMO slice.",
+            require_full_mech=True,
+            require_full_linear=False,
+            nominal_hflash_linear_share=0.0,
+            nominal_hflash_mech_share=0.09 if prof == "v42_full" else 0.0702,
+        )
+    if prof in ("v4_balanced", "synth_only", "field_only"):
+        return dict(
+            mix_profile=prof,
+            profile_version=f"{prof}/v1-synthetic",
+            excluded_mech=HFLASH_TRAIN_MECH_PLANTS,
+            excluded_linear=tuple(HFLASH_LINEAR_FAMILIES),
+            exclusion_reason="Legacy synthetic-only profile without Hflash native arenas.",
+            require_full_mech=False,
+            require_full_linear=False,
+            nominal_hflash_linear_share=0.0,
+            nominal_hflash_mech_share=0.0,
+        )
+    raise ValueError(f"Unsupported mix_profile: {mix_profile!r}")
+
+
 def sample_ticket(
     seed: int,
     step: int,
@@ -2258,13 +2409,11 @@ def sample_ticket(
         - `desc["seed"]` and `action_seed` are strictly in `[M4_TRAIN_SEED_MIN, M4_TRAIN_SEED_MAX]`.
         - Compositional networks ONLY sample `z in (2,3,4,5)` and
           `topology in ('line', 'ring', 'star', 'islands')` (NEVER `tree`, NEVER `z >= 6`).
-        - `hflash_mech` ONLY samples plants in `HFLASH_PRETRAIN_PLANTS` (NEVER frozen eval plants).
+        - `hflash_mech` ONLY samples eligible Hflash `split="train"` plants (NEVER frozen eval plants or aliases).
         - Never samples held-out evaluation families (`IndependentTanks`, `PairRig`).
     """
     if shapes_mode not in ("micro", "mixed", "siso"):
         raise ValueError(f"Unsupported shapes_mode: {shapes_mode!r}")
-    _V45_ABLATE_PROFILES = ("v45_ablate_00", "v45_ablate_01", "v45_ablate_10", "v45_ablate_11")
-    _V45_ALL_PROFILES = ("v45_universal", "v45_control") + _V45_ABLATE_PROFILES
     if mix_profile not in ("v4_balanced", "v42_full", "v43_ff", "v44_ff_order", "synth_only", "field_only") + _V45_ALL_PROFILES:
         raise ValueError(f"Unsupported mix_profile: {mix_profile!r}")
 
@@ -2286,7 +2435,7 @@ def sample_ticket(
                 n_branches=n_br,
                 m=1 + n_br,
                 regime="cross_loop_sparse",
-                work_order="soft_tradeoff" if mix_profile == "v45_control" else "mixed",
+                work_order="soft_tradeoff" if mix_profile in _V45_CONTROL_PROFILES else "mixed",
                 prior="full",
                 history="randomized_branch_archive",
                 seed=env_seed,
@@ -2354,6 +2503,7 @@ def sample_ticket(
                 return desc, action_seed
             if fam == "hflash":
                 plant_name = arg_str.strip()
+                _assert_not_frozen_mech_token(plant_name)
                 if plant_name in FROZEN_EVAL_PLANTS or plant_name not in _HFLASH_PRETRAIN_SET:
                     raise ValueError(f"Forbidden or unknown fixed hflash plant: {plant_name!r}")
                 c, m = HFLASH_PRETRAIN_DIMS[plant_name]
@@ -2395,16 +2545,16 @@ def sample_ticket(
             desc["randomize_u_eq"] = True
         return desc, action_seed
 
-    # Dedicated Hflash-first pure-control distribution (`v45_control`):
-    # Makes Hflash native (14-family linear MIMO + ALL 34 split="train" mechanistic ODE/DAE plants)
-    # the primary training backbone (74% total), while keeping compact pure-control drills (26%)
-    # and strictly eliminating economic pricing & commercial work-order bloat:
+    # Dedicated Hflash-first pure-control distribution (`v45_control` and paired 16-plant cell `v45_control_high16`):
+    # Makes Hflash native (14-family linear MIMO + mechanistic ODE/DAE plants) the primary training
+    # backbone (74% total), while keeping compact pure-control drills (26%) and strictly eliminating
+    # economic pricing & commercial work-order bloat:
     #   38% HflashLinearArena (14 linear MIMO families across 1x1..48x20, cold/masked/mixed history)
-    #   36% HflashMechArena (ALL 34 Hflash split="train" ODE/DAE plants, dv_delay_max=8)
+    #   36% HflashMechArena (ALL 34 split="train" ODE/DAE plants in `v45_control`; legacy 16 in `v45_control_high16`)
     #   10% Compositional conservation networks (pure control)
     #   10% PhysicalField single-loop / quiet / deadtime-64 / multi-rate / delayed-lab / confound drills
     #    6% Structural edge drills (2% feedforward_timing, 2% archive_order_shift, 2% cross_loop_header)
-    if mix_profile == "v45_control" and shapes_mode != "siso":
+    if mix_profile in ("v45_control", "v45_control_high16") and shapes_mode != "siso":
         u_ctrl = rng.random()
         rng_c = random.Random(int(seed) * 73856093 + int(step) * 19349663 + 0x45C01D)
         cold_u = rng_c.random()
@@ -2471,14 +2621,19 @@ def sample_ticket(
                 action_seed,
             )
 
-        # 2) 36% Hflash ALL 34 split="train" mechanistic ODE/DAE plants
+        # 2) 36% Hflash mechanistic ODE/DAE plants (all 34 in `v45_control`; legacy 16 in `v45_control_high16`)
         if u_ctrl < 0.74:
+            mech_source = (
+                HFLASH_PRETRAIN_ONLY_PLANTS
+                if mix_profile == "v45_control_high16"
+                else HFLASH_PRETRAIN_PLANTS
+            )
             if shapes_mode == "micro":
-                pool_names = tuple(p for p in HFLASH_PRETRAIN_PLANTS if HFLASH_PRETRAIN_DIMS[p][1] <= 6)
+                pool_names = tuple(p for p in mech_source if HFLASH_PRETRAIN_DIMS[p][1] <= 6)
                 if not pool_names:
-                    pool_names = HFLASH_PRETRAIN_PLANTS
+                    pool_names = mech_source
             else:
-                pool_names = HFLASH_PRETRAIN_PLANTS
+                pool_names = mech_source
             plant_name = rng.choice(pool_names)
             assert plant_name in _HFLASH_PRETRAIN_SET and plant_name not in FROZEN_EVAL_PLANTS
             c_m, m_m = HFLASH_PRETRAIN_DIMS[plant_name]
@@ -2685,7 +2840,7 @@ def sample_ticket(
                 n_branches=n_br,
                 m=1 + n_br,
                 regime="cross_loop_sparse",
-                work_order="soft_tradeoff" if mix_profile == "v45_control" else "mixed",
+                work_order="soft_tradeoff" if mix_profile in _V45_CONTROL_PROFILES else "mixed",
                 prior="full",
                 history="randomized_branch_archive",
                 seed=env_seed,
@@ -2767,16 +2922,38 @@ def sample_ticket(
     # all non-overlay steps reach here with the EXACT SAME `rng` state so `hflash_mech`,
     # compositional networks, single-loop, anomaly, econ, and calm/confound shares stay 100% FIXED!
     if mix_profile in ("v42_full", "v43_ff", "v44_ff_order") + _V45_ALL_PROFILES:
-        desc = _sample_v42_full(rng, progress, env_seed, shapes_mode)
+        legacy_mech_pool = (
+            HFLASH_PRETRAIN_ONLY_PLANTS
+            if mix_profile == "v45_control_base16"
+            else HFLASH_PRETRAIN_PLANTS
+        )
+        desc = _sample_v42_full(rng, progress, env_seed, shapes_mode, mech_pool=legacy_mech_pool)
         if mix_profile in ("v43_ff", "v44_ff_order") + _V45_ALL_PROFILES and desc.get("family") == "hflash_mech":
             desc["dv_delay_max"] = 8
         if mix_profile in _V45_ALL_PROFILES:
-            if mix_profile == "v45_control":
-                # Pure control optimizer profile: strip economic pricing & commercial dispatch semantics.
+            if mix_profile in _V45_CONTROL_PROFILES:
+                # Pure control optimizer profiles: strip economic pricing without silently rewriting
+                # Slice 5 into `category="mimo"` (preventing #552's unintended drift into hflash_linear!).
                 if desc.get("regime") == "econ_dispatch" or desc.get("econ_pricing"):
-                    desc = dict(desc, regime="zone", econ_pricing=False, category="mimo")
-            use_linear = mix_profile in ("v45_universal", "v45_control", "v45_ablate_10", "v45_ablate_11")
-            use_cold = mix_profile in ("v45_universal", "v45_control", "v45_ablate_01", "v45_ablate_11")
+                    desc = dict(desc, regime="zone", econ_pricing=False)
+            use_linear = mix_profile in (
+                "v45_universal",
+                "v45_control",
+                "v45_control_high16",
+                "v45_control_34only",
+                "v45_control_base16",
+                "v45_ablate_10",
+                "v45_ablate_11",
+            )
+            use_cold = mix_profile in (
+                "v45_universal",
+                "v45_control",
+                "v45_control_high16",
+                "v45_control_34only",
+                "v45_control_base16",
+                "v45_ablate_01",
+                "v45_ablate_11",
+            )
             holdout_fams = ABLATE_HOLDOUT_LINEAR_FAMILIES if mix_profile in _V45_ABLATE_PROFILES else ()
             rng_c = random.Random(int(seed) * 73856093 + int(step) * 19349663 + 0x45C01D)
             cold_u = rng_c.random()
@@ -2784,7 +2961,7 @@ def sample_ticket(
             # when `use_linear=True`, leaving `hflash_mech` & compositional slices 100% undiluted!
             if desc.get("family") == "physical_field" and desc.get("category") == "mimo":
                 if use_linear:
-                    if mix_profile in ("v45_universal", "v45_control"):
+                    if mix_profile in ("v45_universal",) + _V45_CONTROL_PROFILES:
                         # Production universal mix: broad 11-shape `(4x2..48x20)` + randomized prior
                         # + 1/3 true t=0 `cold_start`, 1/3 mid-run `mask_history`, 1/3 full `mixed`.
                         rng_lin = random.Random(int(seed) * 1_140_071_481 + int(step) * 53 + 0x45A10)
@@ -2836,7 +3013,7 @@ def sample_ticket(
             elif desc.get("family") == "hflash_mech" and use_cold:
                 # #512: NEVER overwrite `desc["history"]` when masking history so `00/01` and `10/11`
                 # always execute the exact same incumbent (`mixed`/`random`/`pi`/`quiet`) up to takeover!
-                if mix_profile in ("v45_universal", "v45_control"):
+                if mix_profile in ("v45_universal",) + _V45_CONTROL_PROFILES:
                     if cold_u < 0.15:
                         desc["history"] = "cold_start"
                     elif cold_u < 0.30:

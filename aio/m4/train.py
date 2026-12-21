@@ -17,17 +17,20 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import gc
 import hashlib
 import inspect
+import io
 import json
 import math
 import multiprocessing
 import os
 import platform
 import random
+import sys
 import time
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence, Union
@@ -35,13 +38,23 @@ from typing import Any, Mapping, Optional, Sequence, Union
 import torch
 
 from aio.m4.arena import (
+    M4_TRAIN_SEED_MAX,
+    M4_TRAIN_SEED_MIN,
     CVCoordinateScaleWrapper,
     build_env,
+    profile_catalog_spec,
     sample_ticket,
 )
 from aio.m4.hflash_arena import (
+    FROZEN_EVAL_PLANTS,
+    HFLASH_LINEAR_FAMILIES,
+    HFLASH_LINEAR_TRAIN_SEED_MAX,
     HFLASH_TRAIN_MECH_DAE,
     HFLASH_TRAIN_MECH_NX,
+    HFLASH_TRAIN_MECH_PLANTS,
+    _assert_not_frozen_mech_token,
+    build_hflash_catalog_manifest,
+    verify_training_catalog_coverage,
 )
 from aio.m4.core import (
     SIZES,
@@ -78,7 +91,7 @@ def source_id() -> str:
     """Deterministic SHA-256 fingerprint of the M.4 core/arena/RL/trainer Python sources."""
     base = Path(__file__).resolve().parent
     h = hashlib.sha256()
-    for fname in ("core.py", "arena.py", "rl.py", "train.py", "eval_envs.py"):
+    for fname in ("core.py", "arena.py", "hflash_arena.py", "rl.py", "train.py", "eval_envs.py"):
         p = base / fname
         if p.is_file():
             h.update(fname.encode("utf-8"))
@@ -367,18 +380,131 @@ def _prefetch_build_env(
     eff_batch: int,
     steps: int,
     archive_k: int,
-) -> Any:
-    """Build one heavy Hflash arena on CPU inside a spawned prefetch worker process."""
+    catalog_manifest_sha256: str = "",
+    mix_profile_version: str = "",
+) -> tuple[str, str, bytes]:
+    """Build one heavy Hflash arena on CPU inside a worker process and serialize via pure BytesIO.
+
+    Returning pure bytes (`torch.save` into `io.BytesIO`) completely eliminates PyTorch's
+    `/dev/shm` POSIX shared-memory / file-descriptor tensor reduction across stdlib
+    `ProcessPoolExecutor`, preventing `BrokenProcessPool` crashes on Linux and WSL2.
+    Carries `(catalog_manifest_sha256, mix_profile_version)` so stale/mismatched workers are rejected (#552).
+    """
     cfg = M4Config.from_dict(cfg_dict)
-    return _build_env_with_archive(cfg, desc, int(eff_batch), int(steps), "cpu", int(archive_k))
+    env = _build_env_with_archive(cfg, desc, int(eff_batch), int(steps), "cpu", int(archive_k))
+    buf = io.BytesIO()
+    torch.save(env, buf)
+    return str(catalog_manifest_sha256), str(mix_profile_version), buf.getvalue()
+
+
+def _blank_cov_entry() -> dict[str, float]:
+    return dict(
+        sampled_batches=0.0,
+        built_ok_batches=0.0,
+        build_failed=0.0,
+        units_total=0.0,
+        branches_started_live=0.0,
+        branches_pre_dead=0.0,
+        live_control_steps=0.0,
+        updated_steps=0.0,
+        effective_grad_weight_l1=0.0,
+        all_masked_batches=0.0,
+        process_trips=0.0,
+        numeric_fails=0.0,
+    )
+
+
+def audit_training_plan(
+    a: argparse.Namespace,
+    catalog_manifest: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Pre-train full-schedule plan audit (`1..iters`) enforcing zero leakage and catalog coverage (#552)."""
+    active_mech = tuple(catalog_manifest["active_mech"])
+    active_mech_set = set(active_mech)
+    active_linear = tuple(catalog_manifest["active_linear_families"])
+
+    verify_training_catalog_coverage(
+        catalog_manifest,
+        candidate_mech=active_mech,
+        candidate_linear=active_linear,
+        require_full_mech=(len(catalog_manifest.get("excluded_mech", ())) == 0),
+        require_full_linear=(len(catalog_manifest.get("excluded_linear", ())) == 0),
+        train_seed_min=M4_TRAIN_SEED_MIN,
+        train_seed_max=M4_TRAIN_SEED_MAX,
+    )
+
+    planned_by_family: dict[str, int] = {}
+    planned_mech: dict[str, int] = {p: 0 for p in active_mech}
+    iters_n = int(a.iters)
+    for step_idx in range(1, iters_n + 1):
+        desc, action_seed = sample_ticket(
+            int(a.seed),
+            step_idx,
+            iters_n,
+            shapes_mode=a.shapes,
+            mix_profile=a.mix_profile,
+            fixed=a.fixed,
+        )
+        env_seed = int(desc.get("seed", -1))
+        if not (M4_TRAIN_SEED_MIN <= env_seed <= M4_TRAIN_SEED_MAX):
+            raise ValueError(
+                f"ZERO-LEAKAGE VIOLATION in pre-train plan at step {step_idx}: "
+                f"env_seed={env_seed} outside [{M4_TRAIN_SEED_MIN}, {M4_TRAIN_SEED_MAX}]"
+            )
+        if not (M4_TRAIN_SEED_MIN <= int(action_seed) <= M4_TRAIN_SEED_MAX):
+            raise ValueError(
+                f"ZERO-LEAKAGE VIOLATION in pre-train plan at step {step_idx}: "
+                f"action_seed={action_seed} outside [{M4_TRAIN_SEED_MIN}, {M4_TRAIN_SEED_MAX}]"
+            )
+        fam = str(desc.get("family", "unknown"))
+        planned_by_family[fam] = planned_by_family.get(fam, 0) + 1
+        if fam == "hflash_mech":
+            pname = str(desc.get("plant_name", ""))
+            _assert_not_frozen_mech_token(pname)
+            if pname not in active_mech_set:
+                raise ValueError(
+                    f"Pre-train plan violation at step {step_idx}: plant {pname!r} not in active_mech "
+                    f"for mix_profile={a.mix_profile!r}"
+                )
+            planned_mech[pname] = planned_mech.get(pname, 0) + 1
+        elif fam == "hflash_linear":
+            if not (0 <= env_seed < HFLASH_LINEAR_TRAIN_SEED_MAX):
+                raise ValueError(
+                    f"ZERO-LEAKAGE VIOLATION in pre-train plan at step {step_idx}: "
+                    f"linear seed={env_seed} >= {HFLASH_LINEAR_TRAIN_SEED_MAX}"
+                )
+
+    if (not a.fixed) and a.shapes == "mixed" and iters_n >= 1000 and len(active_mech) > 0:
+        missing_planned = sorted(p for p, cnt in planned_mech.items() if cnt <= 0)
+        if missing_planned:
+            raise ValueError(
+                f"Pre-train plan audit failed for mix_profile={a.mix_profile!r} over {iters_n} steps: "
+                f"active_mech plants never sampled: {missing_planned}"
+            )
+
+    return dict(
+        iters=iters_n,
+        seed=int(a.seed),
+        shapes=str(a.shapes),
+        fixed=str(a.fixed),
+        mix_profile=str(a.mix_profile),
+        mix_profile_version=str(catalog_manifest["profile_version"]),
+        catalog_manifest_sha256=str(catalog_manifest["catalog_manifest_sha256"]),
+        planned_by_family=dict(sorted(planned_by_family.items())),
+        planned_mech_covered=sum(1 for cnt in planned_mech.values() if cnt > 0),
+        planned_mech_expected=len(active_mech),
+        planned_mech_batches=dict(sorted(planned_mech.items())),
+    )
 
 
 class _EnvPrefetcher:
-    """Background CPU worker pool that pre-builds heavy `hflash_linear` / `hflash_mech` arenas ahead of the GPU.
+    """Self-healing background CPU worker pool that pre-builds heavy `hflash_linear` / `hflash_mech` arenas.
 
     Training tickets are 100% deterministic from `(seed, step, iters, shapes, mix_profile, ...)`, so CPU
-    workers can build multi-second `hflash_linear` / `hflash_mech` warmups completely asynchronously while
-    the GPU executes neural rollouts and backward passes, then `.to(dev)` moves the ready arena to GPU.
+    workers build multi-second `hflash_linear` / `hflash_mech` warmups asynchronously while the GPU
+    executes neural rollouts and backward passes, returning pure `BytesIO` payloads (zero `/dev/shm` FDs).
+    Infrastructure crashes (`BrokenProcessPool` / `OSError`) transparently respawn the pool (bounded to
+    3 recoveries), while genuine environment construction errors are never silently swallowed (#552).
     """
 
     def __init__(
@@ -391,49 +517,98 @@ class _EnvPrefetcher:
         archive_k_choices: tuple[int, ...],
         max_workers: int,
         prefetch_count: int,
+        catalog_manifest_sha256: str = "",
+        mix_profile_version: str = "",
     ) -> None:
         self._args = args
         self._cfg = cfg
         self._cfg_dict = cfg.to_dict()
         self._end = int(end)
         self._archive_k_choices = tuple(archive_k_choices)
+        self._max_workers = max(1, int(max_workers))
         self._prefetch_count = max(1, int(prefetch_count))
+        self._catalog_manifest_sha256 = str(catalog_manifest_sha256)
+        self._mix_profile_version = str(mix_profile_version)
         self._scan_cursor = int(start) + 1
-        self._futures: dict[int, Future[Any]] = {}
+        self._futures: dict[int, Future[tuple[str, str, bytes]]] = {}
+        self._recoveries: int = 0
+        self._disabled: bool = False
+        self._executor: Optional[ProcessPoolExecutor] = self._make_executor()
+
+    def _make_executor(self) -> ProcessPoolExecutor:
         ctx = multiprocessing.get_context("spawn")
-        self._executor = ProcessPoolExecutor(
-            max_workers=max(1, int(max_workers)),
+        kw: dict[str, Any] = dict(
+            max_workers=self._max_workers,
             mp_context=ctx,
             initializer=_prefetch_worker_init,
         )
+        if sys.version_info >= (3, 11):
+            kw["max_tasks_per_child"] = 64
+        return ProcessPoolExecutor(**kw)
+
+    def _handle_pool_failure(self, exc: Exception, next_step: int) -> None:
+        self._futures.clear()
+        if self._executor is not None:
+            try:
+                self._executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+            self._executor = None
+        self._recoveries += 1
+        if self._recoveries <= 3:
+            print(
+                f"[env-prefetch] worker pool error ({type(exc).__name__}); "
+                f"respawning pool ({self._recoveries}/3) from step {next_step}",
+                flush=True,
+            )
+            self._scan_cursor = int(next_step)
+            try:
+                self._executor = self._make_executor()
+            except Exception as exc2:
+                print(f"[env-prefetch] respawn failed ({exc2!r}); falling back to sync build", flush=True)
+                self._disabled = True
+        else:
+            print(
+                f"[env-prefetch] pool exceeded recovery budget ({type(exc).__name__}); "
+                f"disabling async prefetch and continuing synchronously",
+                flush=True,
+            )
+            self._disabled = True
 
     def _fill(self, from_step: int) -> None:
+        if self._disabled or self._executor is None:
+            return
         a = self._args
         scan_hi = min(self._end, max(int(from_step), self._scan_cursor) + max(32, self._prefetch_count * 10))
         j = max(int(from_step), self._scan_cursor)
-        while j <= scan_hi and len(self._futures) < self._prefetch_count:
-            desc, _ = sample_ticket(
-                int(a.seed),
-                j,
-                int(a.iters),
-                shapes_mode=a.shapes,
-                mix_profile=a.mix_profile,
-                fixed=a.fixed,
-            )
-            if desc.get("family") in PREFETCH_HEAVY_FAMILIES:
-                eff_batch, _ = effective_batch_micro(a, desc)
-                step_archive_k = _select_archive_k(int(a.seed), j, self._cfg.archive, self._archive_k_choices)
-                self._futures[j] = self._executor.submit(
-                    _prefetch_build_env,
-                    self._cfg_dict,
-                    dict(desc),
-                    int(eff_batch),
-                    int(a.steps),
-                    int(step_archive_k),
+        try:
+            while j <= scan_hi and len(self._futures) < self._prefetch_count:
+                desc, _ = sample_ticket(
+                    int(a.seed),
+                    j,
+                    int(a.iters),
+                    shapes_mode=a.shapes,
+                    mix_profile=a.mix_profile,
+                    fixed=a.fixed,
                 )
-            j += 1
-        if j > self._scan_cursor:
-            self._scan_cursor = j
+                if desc.get("family") in PREFETCH_HEAVY_FAMILIES:
+                    eff_batch, _ = effective_batch_micro(a, desc)
+                    step_archive_k = _select_archive_k(int(a.seed), j, self._cfg.archive, self._archive_k_choices)
+                    self._futures[j] = self._executor.submit(
+                        _prefetch_build_env,
+                        self._cfg_dict,
+                        dict(desc),
+                        int(eff_batch),
+                        int(a.steps),
+                        int(step_archive_k),
+                        self._catalog_manifest_sha256,
+                        self._mix_profile_version,
+                    )
+                j += 1
+            if j > self._scan_cursor:
+                self._scan_cursor = j
+        except (BrokenProcessPool, OSError, RuntimeError) as exc:
+            self._handle_pool_failure(exc, int(from_step))
 
     def get(
         self,
@@ -446,15 +621,35 @@ class _EnvPrefetcher:
         fut = self._futures.pop(int(step_idx), None)
         self._fill(int(step_idx) + 1)
         if fut is not None:
-            env = fut.result()
-            if hasattr(env, "to"):
-                env = env.to(dev)
-            return env
+            try:
+                worker_sha, worker_pver, raw = fut.result()
+                if (
+                    self._catalog_manifest_sha256
+                    and worker_sha != self._catalog_manifest_sha256
+                ) or (
+                    self._mix_profile_version
+                    and worker_pver != self._mix_profile_version
+                ):
+                    raise ValueError(
+                        f"Prefetch worker manifest/profile mismatch: got ({worker_sha}, {worker_pver}), "
+                        f"expected ({self._catalog_manifest_sha256}, {self._mix_profile_version})"
+                    )
+                env = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=False)
+                if hasattr(env, "to"):
+                    env = env.to(dev)
+                return env
+            except (BrokenProcessPool, OSError, EOFError) as exc:
+                self._handle_pool_failure(exc, int(step_idx) + 1)
         return _build_env_with_archive(self._cfg, desc, int(eff_batch), int(self._args.steps), dev, int(step_archive_k))
 
     def close(self) -> None:
         self._futures.clear()
-        self._executor.shutdown(wait=False, cancel_futures=True)
+        if self._executor is not None:
+            try:
+                self._executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+            self._executor = None
 
 
 def _desc_dims(desc: Mapping[str, Any]) -> tuple[int, int, int]:
@@ -1566,6 +1761,18 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         fused=gpu,
     )
 
+    prof_spec = profile_catalog_spec(a.mix_profile)
+    catalog_manifest = build_hflash_catalog_manifest(
+        mix_profile=prof_spec["mix_profile"],
+        profile_version=prof_spec["profile_version"],
+        excluded_mech=prof_spec["excluded_mech"],
+        excluded_linear=prof_spec["excluded_linear"],
+        exclusion_reason=prof_spec["exclusion_reason"],
+    )
+    catalog_manifest_sha256 = str(catalog_manifest["catalog_manifest_sha256"])
+    mix_profile_version = str(catalog_manifest["profile_version"])
+    plan_audit = audit_training_plan(a, catalog_manifest)
+
     meta = device_info(dev)
     non_recipe_keys = {
         "out",
@@ -1584,6 +1791,8 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         "quiet_hours",
     }
     spec = {k: v for k, v in vars(a).items() if k not in non_recipe_keys}
+    spec["mix_profile_version"] = mix_profile_version
+    spec["catalog_manifest_sha256"] = catalog_manifest_sha256
     if not bool(getattr(a, "cv_scale_aug", False)):
         for _k in ("cv_scale_aug", "cv_scale_aug_min", "cv_scale_aug_max"):
             spec.pop(_k, None)
@@ -1605,6 +1814,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
     cvar_q: Optional[float] = None
     dual_lambdas: dict[str, float] = {}
     family_totals: dict[str, dict[str, float]] = {}
+    coverage_totals: dict[str, dict[str, float]] = {}
     last_saved_step = -1
 
     if a.resume and last_path.is_file():
@@ -1643,6 +1853,9 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         raw_fam = ck.get("family_totals")
         if isinstance(raw_fam, dict):
             family_totals = {str(k): {str(sk): float(sv) for sk, sv in v.items()} for k, v in raw_fam.items() if isinstance(v, dict)}
+        raw_cov = ck.get("coverage_totals")
+        if isinstance(raw_cov, dict):
+            coverage_totals = {str(k): {str(sk): float(sv) for sk, sv in v.items()} for k, v in raw_cov.items() if isinstance(v, dict)}
         _truncate_jsonl(metrics_path, start)
         _truncate_jsonl(eval_hist_path, start)
         del ck
@@ -1659,6 +1872,24 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
                     config=cfg.to_dict(),
                     args=spec,
                     meta=meta,
+                    mix_profile_version=mix_profile_version,
+                    catalog_manifest_sha256=catalog_manifest_sha256,
+                    catalog_manifest=dict(
+                        manifest_version=catalog_manifest["manifest_version"],
+                        mix_profile=catalog_manifest["mix_profile"],
+                        profile_version=catalog_manifest["profile_version"],
+                        active_mech=catalog_manifest["active_mech"],
+                        excluded_mech=catalog_manifest["excluded_mech"],
+                        active_linear_families=catalog_manifest["active_linear_families"],
+                        excluded_linear=catalog_manifest["excluded_linear"],
+                        exclusion_reason=catalog_manifest["exclusion_reason"],
+                        mech_dev_in_dist=catalog_manifest["mech_dev_in_dist"],
+                        mech_dev_in_dist_note=catalog_manifest["mech_dev_in_dist_note"],
+                        frozen_eval_heldout_14=catalog_manifest["frozen_eval_heldout_14"],
+                        frozen_eval_industrial_6=catalog_manifest["frozen_eval_industrial_6"],
+                        catalog_manifest_sha256=catalog_manifest_sha256,
+                    ),
+                    plan_audit=plan_audit,
                     recipe_key=recipe_key,
                     key=key,
                 ),
@@ -1682,6 +1913,9 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         failure_tier=(bounded_bmax if failure_tier_eff is None else failure_tier_eff) if obj_mode == "bounded_lex" else None,
         cvar_coef=cvar_coef,
         quiet_hours=quiet_spec,
+        mix_profile=str(a.mix_profile),
+        mix_profile_version=mix_profile_version,
+        catalog_manifest_sha256=catalog_manifest_sha256,
         env_workers=int(getattr(a, "env_workers", 0)),
         env_prefetch=int(getattr(a, "env_prefetch", 0)),
         start=start,
@@ -1704,6 +1938,42 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
     eval_steps = int(a.eval_steps) if int(a.eval_steps) > 0 else min(int(a.steps), 96)
     dev_ref_cache: dict[Any, dict[str, float]] = {}
 
+    def _write_coverage_ledger(step_idx: int) -> None:
+        exp_mech = list(catalog_manifest["active_mech"])
+        exp_lin = list(catalog_manifest["active_linear_families"])
+        seen_mech_upd = [
+            p for p in exp_mech if coverage_totals.get(f"mech:{p}", {}).get("updated_steps", 0.0) > 0.0
+        ]
+        seen_lin_upd = [
+            f for f in exp_lin if coverage_totals.get(f"linear:{f}", {}).get("updated_steps", 0.0) > 0.0
+        ]
+        payload = dict(
+            schema="m4-coverage-ledger/v1",
+            step=int(step_idx),
+            iters=int(a.iters),
+            mix_profile=str(a.mix_profile),
+            mix_profile_version=mix_profile_version,
+            catalog_manifest_sha256=catalog_manifest_sha256,
+            excluded_mech=list(catalog_manifest["excluded_mech"]),
+            excluded_linear=list(catalog_manifest["excluded_linear"]),
+            exclusion_reason=str(catalog_manifest["exclusion_reason"]),
+            mech_coverage=dict(
+                expected=len(exp_mech),
+                updated=len(seen_mech_upd),
+                missing_updated=sorted(set(exp_mech) - set(seen_mech_upd)),
+            ),
+            linear_coverage=dict(
+                expected=len(exp_lin),
+                updated=len(seen_lin_upd),
+                missing_updated=[f for f in exp_lin if f not in set(seen_lin_upd)],
+            ),
+            totals_by_identity={
+                k: {sk: round(float(sv), 6) for sk, sv in v.items()}
+                for k, v in sorted(coverage_totals.items())
+            },
+        )
+        write_text_atomic(out / "coverage_ledger.json", json.dumps(payload, indent=2, allow_nan=False) + "\n")
+
     def _save_checkpoint(step_idx: int) -> None:
         nonlocal last_saved_step
         cpu_policy = _cpu_state_dict(net)
@@ -1714,6 +1984,8 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             model_name=mname,
             key=key,
             recipe_key=recipe_key,
+            mix_profile_version=mix_profile_version,
+            catalog_manifest_sha256=catalog_manifest_sha256,
         )
         last_state = dict(
             **actor_state,
@@ -1723,11 +1995,14 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             cvar_q=cvar_q,
             dual_lambdas=dict(sorted(dual_lambdas.items())),
             family_totals={k: dict(v) for k, v in sorted(family_totals.items())},
+            coverage_totals={k: dict(v) for k, v in sorted(coverage_totals.items())},
             meta=dict(meta, iter=step_idx),
             resume_state=dict(
                 iter=step_idx,
                 consumed_ticket=step_idx,
                 train_recipe_sha256=recipe_key,
+                catalog_manifest_sha256=catalog_manifest_sha256,
+                mix_profile_version=mix_profile_version,
                 replay_sha256="",
                 factory_cfg_sha256="",
                 branch_id=f"m4_seed{a.seed}",
@@ -1735,6 +2010,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         )
         save_atomic(actor_path, actor_state)
         save_atomic(last_path, last_state)
+        _write_coverage_ledger(step_idx)
         last_saved_step = step_idx
 
     if gpu:
@@ -1754,6 +2030,8 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             archive_k_choices=archive_k_choices,
             max_workers=env_workers,
             prefetch_count=env_prefetch,
+            catalog_manifest_sha256=catalog_manifest_sha256,
+            mix_profile_version=mix_profile_version,
         )
         if env_workers > 0
         else None
@@ -1811,10 +2089,30 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         step_noise_hold = _select_noise_hold(int(a.seed), i, desc, int(a.noise_hold), noise_hold_choices)
         if bool(getattr(a, "priority_conflict_mix", False)) and desc.get("family") == "thermal":
             desc = dict(desc, priority_conflict_mix=True)
-        if prefetcher is not None:
-            env = prefetcher.get(i, desc, eff_batch, step_archive_k, dev)
+        try:
+            if prefetcher is not None:
+                env = prefetcher.get(i, desc, eff_batch, step_archive_k, dev)
+            else:
+                env = _build_env_with_archive(cfg, desc, eff_batch, int(a.steps), dev, step_archive_k)
+        except Exception:
+            fail_ident = (
+                f"mech:{desc['plant_name']}"
+                if desc.get("family") == "hflash_mech" and "plant_name" in desc
+                else (
+                    f"linear:{desc.get('regime', 'hflash_linear')}"
+                    if desc.get("family") == "hflash_linear"
+                    else f"aux:{desc.get('family', 'unknown')}"
+                )
+            )
+            fc = coverage_totals.setdefault(fail_ident, _blank_cov_entry())
+            fc["sampled_batches"] += 1.0
+            fc["build_failed"] += 1.0
+            _write_coverage_ledger(i - 1)
+            raise
+        if hasattr(env, "realized_unit_identities"):
+            unit_identities = list(env.realized_unit_identities())
         else:
-            env = _build_env_with_archive(cfg, desc, eff_batch, int(a.steps), dev, step_archive_k)
+            unit_identities = [f"aux:{desc.get('family', 'unknown')}"] * int(eff_batch)
         if bool(getattr(a, "cv_scale_aug", False)):
             env = CVCoordinateScaleWrapper(
                 env,
@@ -2056,6 +2354,50 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         ft["mixed_ended_costlier_pre_event"] += float(fork_ev["mixed_ended_costlier_pre_event"])
         ft["mixed_ended_lowest_obj"] += float(fork_ev["mixed_ended_lowest_obj"])
 
+        # Per-stage realized-identity reconciliation ledger (#552): keyed by actual plant name
+        # (`mech:<name>`) or actual generated linear family (`linear:<FAMILIES[fid]>`), never
+        # nominal mixture weights.
+        g_step = int(a.groups)
+        sl_cpu = ep["started_live"].detach().cpu().tolist()
+        live_cpu = ep["scores"][:, :, 4].sum(dim=1).detach().cpu().tolist()
+        ev_cpu = ep["events"].detach().cpu()
+        pt_cpu = ev_cpu[:, :, 0].sum(dim=1).tolist()
+        nf_cpu = ev_cpu[:, :, 1].sum(dim=1).tolist()
+        upd_steps_raw = ep.get("_last_updated_steps_per_traj")
+        upd_l1_raw = ep.get("_last_update_l1_per_traj")
+        upd_steps_cpu = (
+            upd_steps_raw.tolist() if isinstance(upd_steps_raw, torch.Tensor) else [0.0] * len(sl_cpu)
+        )
+        upd_l1_cpu = (
+            upd_l1_raw.tolist() if isinstance(upd_l1_raw, torch.Tensor) else [0.0] * len(sl_cpu)
+        )
+        grouped_units: dict[str, list[int]] = {}
+        for u_idx, ident in enumerate(unit_identities):
+            grouped_units.setdefault(ident, []).append(u_idx)
+        for ident, u_indices in grouped_units.items():
+            ce = coverage_totals.setdefault(ident, _blank_cov_entry())
+            ce["sampled_batches"] += 1.0
+            ce["built_ok_batches"] += 1.0
+            ce["units_total"] += float(len(u_indices))
+            ident_upd_steps = 0.0
+            for u_idx in u_indices:
+                b0 = u_idx * g_step
+                b1 = min(len(sl_cpu), b0 + g_step)
+                for tr in range(b0, b1):
+                    if sl_cpu[tr]:
+                        ce["branches_started_live"] += 1.0
+                    else:
+                        ce["branches_pre_dead"] += 1.0
+                    ce["live_control_steps"] += float(live_cpu[tr])
+                    us_v = float(upd_steps_cpu[tr])
+                    ident_upd_steps += us_v
+                    ce["updated_steps"] += us_v
+                    ce["effective_grad_weight_l1"] += float(upd_l1_cpu[tr])
+                    ce["process_trips"] += float(pt_cpu[tr])
+                    ce["numeric_fails"] += float(nf_cpu[tr])
+            if ident_upd_steps <= 0.0:
+                ce["all_masked_batches"] += 1.0
+
         c_dim, m_dim, _ = _desc_dims(desc)
         live_step = int(round(vals[2]))
         live_total += live_step
@@ -2239,6 +2581,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         if prefetcher is not None:
             prefetcher.close()
 
+    _write_coverage_ledger(end)
     fam_risk_check = check_family_risk_budgets(family_totals, override=risk_budget_override)
     write_text_atomic(
         out / "family_risk_summary.json",

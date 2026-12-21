@@ -32,8 +32,19 @@ from aio.m4.arena import (
     ThermalNetwork,
     build_env,
     compositional_dims,
+    profile_catalog_spec,
     sample_ticket,
 )
+from aio.m4.hflash_arena import (
+    FROZEN_EVAL_ALIASES,
+    HFLASH_LINEAR_FAMILIES,
+    HFLASH_PRETRAIN_ONLY_PLANTS,
+    HFLASH_TRAIN_MECH_PLANTS,
+    build_hflash_catalog_manifest,
+    verify_training_catalog_coverage,
+)
+from hflash.bench.suites import MECH_DEV_FAMILIES, MECH_HELDOUT_FAMILIES, MECH_INDUSTRIAL_FAMILIES
+from hflash.plants.registry import get_plant, list_plants
 from aio.m4.core import DirectPolicy, M4Config
 from aio.m4.eval_envs import (
     AIR_LOAD_PROFILES,
@@ -64,7 +75,6 @@ from aio.m4.eval_envs import (
     tune_pi_expanded,
 )
 from aio.m4.rl import digest, roll, shared_update
-from hflash.plants.registry import get_plant
 
 
 def _cfg(window: int = 64, archive: int = 1, fast: int = 5) -> types.SimpleNamespace:
@@ -390,19 +400,43 @@ def test_physical_field_randomized_u_eq_and_build_env() -> None:
 # 3. HflashPretrainArena: zero leakage, fork exactness, finite costs & grads
 # ---------------------------------------------------------------------------
 def test_hflash_pretrain_arena_zero_leakage_and_contract() -> None:
-    assert len(HFLASH_PRETRAIN_PLANTS) >= 16
+    eligible_registry = sorted(
+        info.name for info in list_plants(split="train", heldout=False, include_contrib=False)
+    )
+    assert len(eligible_registry) == 34
+    assert sorted(HFLASH_PRETRAIN_PLANTS) == eligible_registry
+    assert sorted(HFLASH_TRAIN_MECH_PLANTS) == eligible_registry
+    assert len(MECH_HELDOUT_FAMILIES) == 14 and len(MECH_INDUSTRIAL_FAMILIES) == 6
     assert len(FROZEN_EVAL_PLANTS) >= 20
     assert set(HFLASH_PRETRAIN_PLANTS).isdisjoint(FROZEN_EVAL_PLANTS)
     for pname in HFLASH_PRETRAIN_PLANTS:
         info = get_plant(pname, include_contrib=False)
-        assert info.suite == "pretrain_suite"
+        assert info.suite in ("core_suite", "modern_suite", "pretrain_suite")
         assert info.split == "train"
         assert not info.heldout
 
     cfg = _cfg(window=32, archive=1)
-    # Reject frozen eval plants and non-pretrain plants explicitly.
-    for forbidden in ("boiler", "boiler2", "fccu", "dc_chiller", "tep", "tep9", "vam", "gaslib", "refrig", "badgwell", "qtank", "multidelay_col"):
-        with pytest.raises(ValueError):
+    # Restored classic core/modern training plants (qtank, multidelay_col) MUST be accepted (#552).
+    for restored_ok in ("qtank", "multidelay_col"):
+        env_ok = HflashPretrainArena(cfg, b=2, plant_name=restored_ok, seed=M4_TRAIN_SEED_MIN + 1, device="cpu", steps=8)
+        _assert_env_contract(env_ok, cfg, 2, env_ok.c, env_ok.m, archive_k=1)
+
+    # Reject ALL 20 frozen eval plants, their versioned/hflash aliases, and frozen suites explicitly.
+    forbidden_tokens = (
+        *sorted(FROZEN_EVAL_PLANTS),
+        "FCCU-v1",
+        "hflash/FCCU-v1",
+        "fccu-v1",
+        "Boiler-v1",
+        "DrumBoiler-v1",
+        "DCChiller-v1",
+        "TEP-v1",
+        "contrib_suite",
+        "mech-heldout",
+        "mech-industrial",
+    )
+    for forbidden in forbidden_tokens:
+        with pytest.raises(ValueError, match="ZERO-LEAKAGE VIOLATION"):
             HflashPretrainArena(cfg, b=2, plant_name=forbidden, seed=M4_TRAIN_SEED_MIN + 1, device="cpu", steps=8)
 
     for prior, ak in (("full", 1), ("mixed", 2), ("none", 0)):
@@ -659,9 +693,10 @@ def test_sample_ticket_modes_and_fixed() -> None:
         with pytest.raises(ValueError):
             sample_ticket(seed=99, step=1, iters=100, fixed=f"{fam}:6")
 
-    d_hf, _ = sample_ticket(seed=99, step=1, iters=100, fixed="hflash:cryo_heatpump")
-    assert d_hf["family"] == "hflash_mech" and d_hf["plant_name"] == "cryo_heatpump"
-    for bad_hf in ("hflash:tep", "hflash:boiler", "hflash:fccu", "hflash:qtank"):
+    for ok_hf in ("hflash:cryo_heatpump", "hflash:qtank", "hflash:multidelay_col"):
+        d_hf, _ = sample_ticket(seed=99, step=1, iters=100, fixed=ok_hf)
+        assert d_hf["family"] == "hflash_mech" and d_hf["plant_name"] == ok_hf.split(":", 1)[1]
+    for bad_hf in ("hflash:tep", "hflash:boiler", "hflash:fccu", "hflash:FCCU-v1", "hflash:TEP-v1", "hflash:hflash/Boiler-v1"):
         with pytest.raises(ValueError):
             sample_ticket(seed=99, step=1, iters=100, fixed=bad_hf)
 
@@ -1195,3 +1230,219 @@ def test_issue_426_feedback_only_delay_baseline_and_delay_commit_rig(where: str)
     assert c_da_sep == 1.0 and c_da_dl == 1.0
     assert float(jc_da.mean().item()) < float(jc_fb_r.mean().item()) * 0.70
     assert float(jc_da.mean().item()) < float(jc_cg.mean().item()) * 0.20
+
+
+def test_issue_552_catalog_manifest_and_four_fault_injections() -> None:
+    """Issue #552: verify single-source Hflash catalog guard catches all 4 regression fault modes."""
+    spec = profile_catalog_spec("v45_control")
+    manifest = build_hflash_catalog_manifest(
+        mix_profile=spec["mix_profile"],
+        profile_version=spec["profile_version"],
+        excluded_mech=spec["excluded_mech"],
+        excluded_linear=spec["excluded_linear"],
+        exclusion_reason=spec["exclusion_reason"],
+    )
+    assert len(manifest["active_mech"]) == 34
+    assert len(manifest["active_linear_families"]) == 14
+    assert len(manifest["frozen_eval_heldout_14"]) == 14
+    assert len(manifest["frozen_eval_industrial_6"]) == 6
+    assert "FCCU-v1" in FROZEN_EVAL_ALIASES
+
+    # Healthy production sampler MUST pass over 2,000 steps covering all 34 mech plants & 14 linear families.
+    rep = verify_training_catalog_coverage(
+        manifest,
+        candidate_mech=HFLASH_TRAIN_MECH_PLANTS,
+        candidate_linear=HFLASH_LINEAR_FAMILIES,
+        ticket_fn=lambda step: sample_ticket(42, step, 2000, shapes_mode="mixed", mix_profile="v45_control")[0],
+        probe_steps=2000,
+    )
+    assert rep["ok"] is True
+    assert rep["n_expected_mech"] == 34 and rep["n_expected_linear"] == 14
+    assert all(cnt > 0 for cnt in rep["observed_mech_counts"].values())
+
+    # Fault injection 1: deliberately drop 1 training plant (33/34).
+    dropped_one = list(HFLASH_TRAIN_MECH_PLANTS)[:-1]
+    with pytest.raises(ValueError, match="identity mismatch"):
+        verify_training_catalog_coverage(manifest, candidate_mech=dropped_one)
+
+    # Fault injection 2: keep count == 34 by swapping 1 plant for an unauthorized/unknown plant.
+    swapped_same_count = list(HFLASH_TRAIN_MECH_PLANTS)[:-1] + ["nonexistent_fake_plant"]
+    assert len(swapped_same_count) == 34
+    with pytest.raises(ValueError, match="Unauthorized or unknown"):
+        verify_training_catalog_coverage(manifest, candidate_mech=swapped_same_count)
+
+    # Fault injection 3: zero out 1 plant's sampling probability in production ticket_fn.
+    def _zero_prob_ticket(step: int) -> dict[str, object]:
+        d = dict(sample_ticket(42, step, 2000, shapes_mode="mixed", mix_profile="v45_control")[0])
+        if d.get("family") == "hflash_mech" and d.get("plant_name") == "qtank":
+            d["plant_name"] = "vdv"
+        return d
+
+    with pytest.raises(ValueError, match="zero-probability|unreachable"):
+        verify_training_catalog_coverage(
+            manifest,
+            candidate_mech=HFLASH_TRAIN_MECH_PLANTS,
+            ticket_fn=_zero_prob_ticket,
+            probe_steps=2000,
+        )
+
+    # Fault injection 4a: inject frozen eval plant OR alias into candidate_mech.
+    with pytest.raises(ValueError, match="ZERO-LEAKAGE VIOLATION"):
+        verify_training_catalog_coverage(
+            manifest,
+            candidate_mech=list(HFLASH_TRAIN_MECH_PLANTS)[:-1] + ["fccu"],
+        )
+    with pytest.raises(ValueError, match="ZERO-LEAKAGE VIOLATION"):
+        verify_training_catalog_coverage(
+            manifest,
+            candidate_mech=list(HFLASH_TRAIN_MECH_PLANTS)[:-1] + ["hflash/FCCU-v1"],
+        )
+
+    # Fault injection 4b: inject frozen eval alias or eval seed into ticket_fn.
+    def _leaky_alias_ticket(step: int) -> dict[str, object]:
+        d = dict(sample_ticket(42, step, 2000, shapes_mode="mixed", mix_profile="v45_control")[0])
+        if step == 17:
+            d["family"] = "hflash_mech"
+            d["plant_name"] = "FCCU-v1"
+        return d
+
+    with pytest.raises(ValueError, match="ZERO-LEAKAGE VIOLATION"):
+        verify_training_catalog_coverage(
+            manifest,
+            candidate_mech=HFLASH_TRAIN_MECH_PLANTS,
+            ticket_fn=_leaky_alias_ticket,
+            probe_steps=50,
+        )
+
+    def _leaky_seed_ticket(step: int) -> dict[str, object]:
+        d = dict(sample_ticket(42, step, 2000, shapes_mode="mixed", mix_profile="v45_control")[0])
+        if step == 11:
+            d["seed"] = M4_EVAL_SEED_BASE + 5
+        return d
+
+    with pytest.raises(ValueError, match="ZERO-LEAKAGE VIOLATION"):
+        verify_training_catalog_coverage(
+            manifest,
+            candidate_mech=HFLASH_TRAIN_MECH_PLANTS,
+            ticket_fn=_leaky_seed_ticket,
+            probe_steps=50,
+        )
+
+
+def test_issue_552_paired_attribution_profiles_and_no_econ_drift() -> None:
+    """Issue #552: 2x2 paired attribution profiles have exact pairing, explicit exclusions, and zero econ drift."""
+    n_steps = 4000
+    rows = {
+        prof: [sample_ticket(42, i, n_steps, shapes_mode="mixed", mix_profile=prof)[0] for i in range(1, n_steps + 1)]
+        for prof in ("v45_control_base16", "v45_control_34only", "v45_control_high16", "v45_control")
+    }
+
+    # Exact 1-to-1 pairing on non-mech tickets for (base16 vs 34only) and (high16 vs full34).
+    for p16, p34 in (("v45_control_base16", "v45_control_34only"), ("v45_control_high16", "v45_control")):
+        for r16, r34 in zip(rows[p16], rows[p34]):
+            assert r16["family"] == r34["family"]
+            assert r16.get("regime") != "econ_dispatch" and r34.get("regime") != "econ_dispatch"
+            assert not r16.get("econ_pricing") and not r34.get("econ_pricing")
+            if r16["family"] != "hflash_mech":
+                assert r16 == r34
+        u16 = {r["plant_name"] for r in rows[p16] if r["family"] == "hflash_mech"}
+        u34 = {r["plant_name"] for r in rows[p34] if r["family"] == "hflash_mech"}
+        assert u16 == set(HFLASH_PRETRAIN_ONLY_PLANTS) and len(u16) == 16
+        assert u34 == set(HFLASH_TRAIN_MECH_PLANTS) and len(u34) == 34
+
+    # Verify legacy-share profiles do NOT suffer #552 econ_dispatch -> hflash_linear drift (~15.6%, not ~17.5%).
+    c_base = Counter(r["family"] for r in rows["v45_control_base16"])
+    assert 0.140 <= c_base["hflash_linear"] / n_steps <= 0.172
+    assert 0.055 <= c_base["hflash_mech"] / n_steps <= 0.088
+
+    # Verify high-share flagship v45_control puts ~74% in Hflash native (38% linear + 36% mech).
+    c_full = Counter(r["family"] for r in rows["v45_control"])
+    assert 0.355 <= c_full["hflash_linear"] / n_steps <= 0.405
+    assert 0.335 <= c_full["hflash_mech"] / n_steps <= 0.385
+
+    # Explicit exclusion metadata required on 16-plant cells; zero exclusions on 34-plant profiles.
+    for p16 in ("v45_control_base16", "v45_control_high16"):
+        sp = profile_catalog_spec(p16)
+        assert set(sp["excluded_mech"]) == set(MECH_DEV_FAMILIES)
+        assert sp["exclusion_reason"].strip()
+    for p34 in ("v45_control_34only", "v45_control"):
+        sp = profile_catalog_spec(p34)
+        assert len(sp["excluded_mech"]) == 0
+
+
+def test_issue_552_coverage_ledger_resume_and_bytesio_prefetch(tmp_path) -> None:
+    """Issue #552: trainer writes recipe manifest, resume_state digest, and realized coverage_ledger.json."""
+    import json
+    from aio.m4.train import parse_args, train
+
+    out_dir = tmp_path / "run_552"
+    base_argv = [
+        "--out",
+        str(out_dir),
+        "--size",
+        "tiny",
+        "--window",
+        "16",
+        "--patch",
+        "8",
+        "--refresh",
+        "8",
+        "--fast",
+        "5",
+        "--archive",
+        "0",
+        "--steps",
+        "8",
+        "--groups",
+        "2",
+        "--batch",
+        "4",
+        "--micro",
+        "8",
+        "--iters",
+        "6",
+        "--save",
+        "3",
+        "--log",
+        "3",
+        "--eval-every",
+        "0",
+        "--mix-profile",
+        "v45_control",
+        "--shapes",
+        "micro",
+        "--device",
+        "cpu",
+        "--seed",
+        "101",
+        "--env-workers",
+        "1",
+        "--env-prefetch",
+        "2",
+    ]
+    train(parse_args(base_argv + ["--stop-after", "3"]))
+    recipe = json.loads((out_dir / "recipe.json").read_text(encoding="utf-8"))
+    assert len(recipe["catalog_manifest_sha256"]) == 64
+    assert recipe["mix_profile_version"] == "v45_control/v2-hflash74-mech34"
+    assert recipe["plan_audit"]["planned_mech_expected"] == 34
+
+    ck = torch.load(out_dir / "last.pt", map_location="cpu", weights_only=True)
+    assert ck["resume_state"]["catalog_manifest_sha256"] == recipe["catalog_manifest_sha256"]
+    assert ck["resume_state"]["mix_profile_version"] == recipe["mix_profile_version"]
+
+    # Resume through step 6 and verify cumulative realized-identity reconciliation ledger.
+    train(parse_args(base_argv + ["--resume"]))
+    ledger = json.loads((out_dir / "coverage_ledger.json").read_text(encoding="utf-8"))
+    assert ledger["schema"] == "m4-coverage-ledger/v1"
+    assert ledger["step"] == 6
+    assert ledger["catalog_manifest_sha256"] == recipe["catalog_manifest_sha256"]
+    totals = ledger["totals_by_identity"]
+    assert len(totals) > 0
+    assert sum(v["units_total"] for v in totals.values()) == 6 * 4
+    assert all(v["build_failed"] == 0.0 for v in totals.values())
+    assert sum(v["updated_steps"] for v in totals.values()) > 0.0
+    assert sum(v["effective_grad_weight_l1"] for v in totals.values()) > 0.0
+    # Any linear entries MUST be keyed by actual HFLASH_LINEAR_FAMILIES (never generic "hflash_linear").
+    for k in totals:
+        if k.startswith("linear:"):
+            assert k.split(":", 1)[1] in HFLASH_LINEAR_FAMILIES

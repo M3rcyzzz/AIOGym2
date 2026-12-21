@@ -842,6 +842,8 @@ def update(
     # Score wrt latent Gaussian mean is eps/sigma. Tanh, deadband, interlocks, quantization and
     # trips are part of the environment mapping. Never evaluate density at a clipped valve position.
     coeff = _score_coeff(ep, adv)
+    ep["_last_updated_steps_per_traj"] = (coeff.detach().abs().amax(dim=-1) > 0.0).sum(dim=1).cpu()
+    ep["_last_update_l1_per_traj"] = coeff.detach().abs().sum(dim=(1, 2)).cpu()
     hold = int(ep.get("noise_hold", 1))
     n_seg = t // s
     valid_segs = [
@@ -1001,6 +1003,8 @@ def shared_update(
         failure_tier=failure_tier,
     )
     coeff = _score_coeff(ep, adv)
+    ep["_last_updated_steps_per_traj"] = (coeff.detach().abs().amax(dim=-1) > 0.0).sum(dim=1).cpu()
+    ep["_last_update_l1_per_traj"] = coeff.detach().abs().sum(dim=(1, 2)).cpu()
     hold = int(ep.get("noise_hold", 1))
 
     # Sibling groups are forks of a single exogenous prefix, contiguous in memory.
