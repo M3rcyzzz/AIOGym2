@@ -25,7 +25,7 @@ from aio.m4.core import decode as m4_decode
 from aio.m4.handoff import Channel, bounded as legacy_bounded
 
 INTERFACE_VERSION: str = "aio.control/v1"
-ADAPTER_VERSION: str = "m4-control-v1-adapter/1.1.0"
+ADAPTER_VERSION: str = "m4-control-v1-adapter/1.2.0"
 
 _ALLOWED_TOP_KEYS: frozenset[str] = frozenset(
     {"version", "id", "revision", "period_s", "max_age_s", "ttl_s", "cv", "dv", "mv", "links"}
@@ -595,6 +595,36 @@ class ControlV1Session:
         }
         if not self.cv_specs or not self.mv_specs:
             raise ValueError("point_table must define at least one enabled CV and one enabled MV")
+        # Validate CV limits vs static target/zone upfront — never silently ignore conflicting limits (#554).
+        for cv_id, cv_s in self.cv_specs.items():
+            lims = cv_s.get("limits")
+            if lims is not None:
+                c_lo = None if lims.get("low") is None else float(lims["low"])
+                c_hi = None if lims.get("high") is None else float(lims["high"])
+                if c_lo is not None and c_hi is not None and c_lo >= c_hi:
+                    raise ValueError(f"cv.{cv_id}.limits invalid: low ({c_lo}) >= high ({c_hi})")
+                st_tgt = cv_s.get("target")
+                if isinstance(st_tgt, (int, float)) and not isinstance(st_tgt, bool):
+                    tf = float(st_tgt)
+                    if (c_lo is not None and tf < c_lo - 1e-9) or (c_hi is not None and tf > c_hi + 1e-9):
+                        raise ValueError(
+                            f"cv.{cv_id}.target ({tf}) conflicts with cv.{cv_id}.limits ({lims})"
+                        )
+                st_zone = cv_s.get("zone")
+                if isinstance(st_zone, Mapping):
+                    z_lo = None if st_zone.get("low") is None else float(st_zone["low"])
+                    z_hi = None if st_zone.get("high") is None else float(st_zone["high"])
+                    if z_lo is not None and z_hi is not None and z_lo > z_hi:
+                        raise ValueError(f"cv.{cv_id}.zone invalid: low ({z_lo}) > high ({z_hi})")
+                    if (
+                        (c_lo is not None and z_lo is not None and z_lo < c_lo - 1e-9)
+                        or (c_hi is not None and z_hi is not None and z_hi > c_hi + 1e-9)
+                        or (c_hi is not None and z_lo is not None and z_lo > c_hi + 1e-9)
+                        or (c_lo is not None and z_hi is not None and z_hi < c_lo - 1e-9)
+                    ):
+                        raise ValueError(
+                            f"cv.{cv_id}.zone ({st_zone}) conflicts with cv.{cv_id}.limits ({lims})"
+                        )
         for mv_id, mv_s in self.mv_specs.items():
             if mv_s.get("kind") not in ("pid_sp", "direct"):
                 raise ValueError(f"mv.{mv_id}.kind must be 'pid_sp' or 'direct', got {mv_s.get('kind')!r}")
@@ -630,7 +660,8 @@ class ControlV1Session:
         self._history_rows: list[list[list[float]]] = []
         self._prev_as_of: Optional[datetime] = None
         self._prev_applied: dict[str, float] = {}
-        self._prev_move: dict[str, float] = {}
+        self._last_advisory_move: dict[str, float] = {}
+        self._last_advisory_proposed: dict[str, float] = {}
         self._cached_decisions: dict[datetime, dict[str, Any]] = {}
         self._decision_seq: int = 0
 
@@ -664,7 +695,8 @@ class ControlV1Session:
         self._history_rows.clear()
         self._prev_as_of = None
         self._prev_applied.clear()
-        self._prev_move.clear()
+        self._last_advisory_move.clear()
+        self._last_advisory_proposed.clear()
         self._cached_decisions.clear()
         self._decision_seq = 0
 
@@ -750,34 +782,32 @@ class ControlV1Session:
             return False, age_s, "stale"
         return True, age_s, "ok"
 
-    def suggest(
+    def _build_tick_state(
         self,
-        as_of: str | datetime,
+        t_now: datetime,
+        elapsed_s: float,
         *,
-        decision_id: Optional[str] = None,
-    ) -> dict[str, Any]:
-        """Produce one `aio.control/v1` decision at `as_of` (idempotent on same `as_of`)."""
-        t_now = parse_iso8601(as_of)
-        if t_now in self._cached_decisions:
-            return dict(self._cached_decisions[t_now])
-        if self._prev_as_of is not None and t_now < self._prev_as_of:
-            raise ValueError(
-                f"Non-monotonic decision time: as_of={format_iso8601(t_now)} < prev={format_iso8601(self._prev_as_of)}"
-            )
+        allow_advisory_memory: bool,
+    ) -> tuple[
+        list[list[float]],
+        list[list[float]],
+        dict[str, dict[str, Any]],
+        datetime,
+        dict[str, float],
+    ]:
+        """Causally materialize ONE tick's encoded row, spec, MV states, expiry, and applied values at `t_now`.
 
-        elapsed_s = (
-            self.period_s
-            if self._prev_as_of is None
-            else min(self.period_s, max(0.0, (t_now - self._prev_as_of).total_seconds()))
-        )
+        Shared identically by bulk historical backfill and live tick-by-tick `suggest()` so bulk `ingest`
+        and step-by-step observation of an external controller produce BIT-EXACT identical tensors (#554).
+        In shadow/replay mode, unexecuted shadow suggestions NEVER enter `req_eff`.
+        """
         snap = self._causal_snapshot(t_now)
-
-        # 1. Inspect critical CV signals & compute earliest expiry for `valid_until`.
         earliest_expiry = t_now + timedelta(seconds=self.ttl_s)
         cv_issues: list[str] = []
         row_enc: list[list[float]] = []
         spec_enc: list[list[float]] = []
 
+        # 1. Inspect critical CV signals & dynamic limits/target conflicts.
         for cid in self._cv_ids:
             cs = self.cv_specs[cid]
             max_age = float(cs.get("max_age_s", self.default_max_age_s))
@@ -785,6 +815,9 @@ class ControlV1Session:
             r_lo, r_hi = float(rng[0]), float(rng[1])
             half = max(1e-6, 0.5 * (r_hi - r_lo))
             mid = 0.5 * (r_lo + r_hi)
+            c_lims = cs.get("limits") or {}
+            c_lim_lo = None if c_lims.get("low") is None else float(c_lims["low"])
+            c_lim_hi = None if c_lims.get("high") is None else float(c_lims["high"])
 
             pv_rec = snap.get(f"{cid}.pv")
             pv_ok, pv_age, pv_reason = self._is_good_fresh(pv_rec, t_now, max_age)
@@ -799,26 +832,33 @@ class ControlV1Session:
             else:
                 pv_val = mid
 
-            # Target or zone bounds (constant from point_table or dynamic signal)
             zone = cs.get("zone")
             if zone is not None:
-                z_lo = float(zone["low"]) if zone.get("low") is not None else r_lo
-                z_hi = float(zone["high"]) if zone.get("high") is not None else r_hi
+                z_lo = float(zone["low"]) if zone.get("low") is not None else (c_lim_lo if c_lim_lo is not None else r_lo)
+                z_hi = float(zone["high"]) if zone.get("high") is not None else (c_lim_hi if c_lim_hi is not None else r_hi)
                 ref_val = 0.5 * (z_lo + z_hi)
                 tol_val = max(1e-6, 0.5 * (z_hi - z_lo))
                 is_zone = 1.0
             else:
                 tgt_rec = snap.get(f"{cid}.target")
                 if tgt_rec is not None:
-                    t_ok, _, _ = self._is_good_fresh(tgt_rec, t_now, max_age)
+                    t_ok, _, t_reason = self._is_good_fresh(tgt_rec, t_now, max_age)
+                    if t_ok:
+                        cand_ref = float(tgt_rec.value)
+                        if not math.isfinite(cand_ref):
+                            t_ok, t_reason = False, "non_finite"
                     ref_val = float(tgt_rec.value) if t_ok else float(cs.get("target", mid))
                     if not t_ok:
-                        cv_issues.append(f"{cid}:target_{pv_reason}")
+                        cv_issues.append(f"{cid}:target_{t_reason}")
                 elif "target" in cs and cs["target"] is not None:
                     ref_val = float(cs["target"])
                 else:
                     ref_val = mid
                     cv_issues.append(f"{cid}:missing_target")
+                if (c_lim_lo is not None and ref_val < c_lim_lo - 1e-9) or (
+                    c_lim_hi is not None and ref_val > c_lim_hi + 1e-9
+                ):
+                    cv_issues.append(f"{cid}:target_outside_limits")
                 tol_val = float(cs.get("tolerance", 0.05 * half))
                 is_zone = 0.0
 
@@ -828,7 +868,7 @@ class ControlV1Session:
             row_enc.append([(pv_val - mid) / half, float(pv_ok), pv_age, (ref_val - mid) / half, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
             spec_enc.append([-1.0, 1.0, tol_val / half, float(cs.get("priority", 1.0)), is_zone, 0.0])
 
-        # 2. Inspect read-only DV signals (missing/stale DV degrades to ok=0 without revoking MV authority).
+        # 2. Inspect read-only DV signals.
         for did in self._dv_ids:
             ds = self.dv_specs[did]
             max_age = float(ds.get("max_age_s", self.default_max_age_s))
@@ -843,8 +883,9 @@ class ControlV1Session:
             row_enc.append([val_n, float(dv_ok), dv_age, val_n, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
             spec_enc.append([-1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
 
-        # 3. Inspect every MV (`applied`, `actual`, `pid_output`, `ack`, `write_allowed`, directional travel).
+        # 3. Inspect every MV (`sent`, `applied`, `actual`, `ack`, `mode`, `write_allowed`, directional inhibit).
         mv_states: dict[str, dict[str, Any]] = {}
+        new_applied: dict[str, float] = {}
         for mid in self._mv_ids:
             ms = self.mv_specs[mid]
             ch = self._mv_channels[mid]
@@ -862,12 +903,17 @@ class ControlV1Session:
                 exp_t = app_rec.sampled_at + timedelta(seconds=max_age)
                 if exp_t < earliest_expiry:
                     earliest_expiry = exp_t
+                if base_val is not None:
+                    new_applied[mid] = base_val
+
+            sent_rec = snap.get(f"{mid}.sent")
+            sent_ok, _, _ = self._is_good_fresh(sent_rec, t_now, max_age)
+            sent_val = float(sent_rec.value) if (sent_ok and sent_rec is not None and math.isfinite(float(sent_rec.value))) else None
 
             act_rec = snap.get(f"{mid}.actual")
             act_ok, _, _ = self._is_good_fresh(act_rec, t_now, max_age)
             act_val = float(act_rec.value) if (act_ok and act_rec is not None and math.isfinite(float(act_rec.value))) else None
 
-            # Strict write_allowed permission check (#554): NEVER treat missing/stale/bad/'unknown' as allowed in advisory!
             wa_rec = snap.get(f"{mid}.write_allowed")
             perm_status = "verified_allowed"
             if wa_rec is not None:
@@ -899,7 +945,6 @@ class ControlV1Session:
                     perm_status = "unknown_read_only"
                     auth_reason = None
 
-            # Strict mode check when mode tag is configured or present (#554).
             mode_rec = snap.get(f"{mid}.mode")
             mode_ok = True
             mode_reason: Optional[str] = None
@@ -920,8 +965,6 @@ class ControlV1Session:
                 mode_ok = False
                 mode_reason = "mode_missing"
 
-            # In read-only modes (`shadow`/`replay`), unknown permission/mode stays read-only (disclosed),
-            # whereas explicit revocation (`write_not_allowed`, `mode_manual`, etc.) ALWAYS blocks.
             if self.decision_mode != "advisory":
                 if auth_reason and auth_reason != "write_not_allowed":
                     write_ok = True
@@ -932,7 +975,6 @@ class ControlV1Session:
                     perm_status = "unknown_read_only"
                     mode_reason = None
 
-            # Directional inhibit / allow signals (#554): explicit inhibit_up/inhibit_down or allow_up/allow_down.
             allow_up = True
             allow_down = True
             for dir_name in ("up", "down"):
@@ -997,6 +1039,33 @@ class ControlV1Session:
             else:
                 dn_av, up_av = 0.0, 0.0
 
+            # Strict causal `req_eff` provenance (#554):
+            # 1) Actual external `sent` event relative to prior `applied` (highest priority)
+            # 2) Confirmed advisory move ONLY when in `advisory` mode and `applied` matches issued proposal
+            # 3) Proxy delta `(applied[t] - applied[t-1]) / step` (explicitly distinguished from `sent`)
+            # 4) Unknown (`0.0`) — NEVER reads unexecuted shadow suggestions!
+            prev_q = self._prev_applied.get(mid)
+            if sent_val is not None and prev_q is not None and ch.step > 0.0:
+                req_eff = max(-1.0, min(1.0, (sent_val - prev_q) / ch.step))
+                req_source = "sent"
+            elif (
+                allow_advisory_memory
+                and self.decision_mode == "advisory"
+                and ack_ok
+                and mid in self._last_advisory_move
+                and mid in self._last_advisory_proposed
+                and base_val is not None
+                and abs(base_val - self._last_advisory_proposed[mid]) <= max(1e-5, 0.05 * ch.step)
+            ):
+                req_eff = self._last_advisory_move[mid]
+                req_source = "advisory_confirmed"
+            elif prev_q is not None and base_val is not None and ch.step > 0.0:
+                req_eff = max(-1.0, min(1.0, (base_val - prev_q) / ch.step))
+                req_source = "applied_delta_proxy"
+            else:
+                req_eff = 0.0
+                req_source = "unknown"
+
             mv_states[mid] = dict(
                 base=base_val,
                 actual=act_val,
@@ -1013,20 +1082,14 @@ class ControlV1Session:
                 reason=reason,
                 write_ok=write_ok and mode_ok,
                 permission_status=perm_status,
+                req_source=req_source,
                 ack_ok=ack_ok,
                 app_ok=app_ok,
             )
 
-            # Encode MV row into M.4 causal tensor (`applied` is base; never fabricates `sent`!).
             q_enc = base_val if base_val is not None else ch.center
             act_enc = act_val if act_val is not None else q_enc
             seen_f = 1.0 if act_val is not None else 0.0
-            if mid in self._prev_move:
-                req_eff = self._prev_move[mid]
-            elif mid in self._prev_applied and base_val is not None and ch.step > 0.0:
-                req_eff = max(-1.0, min(1.0, (base_val - self._prev_applied[mid]) / ch.step))
-            else:
-                req_eff = 0.0
             sat = (1.0 if act_enc >= ch.hi else 0.0) - (1.0 if act_enc <= ch.lo else 0.0)
             row_enc.append(
                 [
@@ -1038,12 +1101,76 @@ class ControlV1Session:
                     seen_f,
                     sat * seen_f,
                     float(ack_ok),
-                    float(write_ok),
+                    float(write_ok and mode_ok),
                     1.0 if ms["kind"] == "direct" else 0.5,
                 ]
             )
             spec_enc.append([-1.0, 1.0, ch.step / ch.half, 0.0, 0.0, 0.0])
 
+        return row_enc, spec_enc, mv_states, earliest_expiry, new_applied
+
+    def _backfill_causal_history_before(self, t_now: datetime) -> None:
+        """Materialize any unrecorded prior periodic ticks from bulk-ingested events strictly causally (#554)."""
+        vis_times = [
+            rec.sampled_at
+            for _, rec in self._events
+            if rec.available_at <= t_now and rec.sampled_at <= t_now
+        ]
+        if not vis_times:
+            return
+        t_min = min(vis_times)
+        max_hist_ticks = 256
+        if self.policy is not None and hasattr(self.policy, "cfg") and hasattr(self.policy.cfg, "window"):
+            max_hist_ticks = max(max_hist_ticks, int(self.policy.cfg.window) + 8)
+
+        # Build aligned periodic timestamps `t_now - k * period_s` covering earliest ingested data up to `t_now`.
+        grid: list[datetime] = []
+        k = 1
+        while k <= max_hist_ticks:
+            tk = t_now - timedelta(seconds=k * self.period_s)
+            if self._prev_as_of is not None and tk <= self._prev_as_of + timedelta(microseconds=1):
+                break
+            # Stop once the grid tick precedes all available history by >= 1 full period.
+            if tk < t_min - timedelta(seconds=self.period_s - 1e-6):
+                break
+            # Only include ticks where at least one signal is already causally visible at `tk`.
+            if any(rec.available_at <= tk and rec.sampled_at <= tk for _, rec in self._events):
+                grid.append(tk)
+            k += 1
+        grid.reverse()
+        for tk in grid:
+            row_k, _, _, _, app_k = self._build_tick_state(tk, self.period_s, allow_advisory_memory=False)
+            self._history_rows.append(row_k)
+            for mid, val in app_k.items():
+                self._prev_applied[mid] = val
+            self._prev_as_of = tk
+
+    def suggest(
+        self,
+        as_of: str | datetime,
+        *,
+        decision_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Produce one `aio.control/v1` decision at `as_of` (idempotent on same `as_of`)."""
+        t_now = parse_iso8601(as_of)
+        if t_now in self._cached_decisions:
+            return dict(self._cached_decisions[t_now])
+        if self._prev_as_of is not None and t_now < self._prev_as_of:
+            raise ValueError(
+                f"Non-monotonic decision time: as_of={format_iso8601(t_now)} < prev={format_iso8601(self._prev_as_of)}"
+            )
+
+        # Materialize any bulk-ingested historical ticks chronologically BEFORE encoding `t_now` (#554).
+        self._backfill_causal_history_before(t_now)
+
+        elapsed_s = (
+            self.period_s
+            if self._prev_as_of is None
+            else min(self.period_s, max(0.0, (t_now - self._prev_as_of).total_seconds()))
+        )
+        row_enc, spec_enc, mv_states, earliest_expiry, new_applied = self._build_tick_state(
+            t_now, elapsed_s, allow_advisory_memory=True
+        )
         self._history_rows.append(row_enc)
 
         # 4. Run neural policy (pure forward pass, zero formulas!) or caller-supplied test policy.
@@ -1067,6 +1194,8 @@ class ControlV1Session:
                     unit=st["unit"],
                     reason=r_block,
                 )
+                self._last_advisory_move.pop(mid, None)
+                self._last_advisory_proposed.pop(mid, None)
                 continue
 
             a_j = float(raw_actions[j])
@@ -1080,11 +1209,11 @@ class ControlV1Session:
                     unit=st["unit"],
                     reason="non_finite_policy_output",
                 )
+                self._last_advisory_move.pop(mid, None)
+                self._last_advisory_proposed.pop(mid, None)
                 continue
 
             if self.policy_output_kind == "m4_latent":
-                # Exact M.4 Bench / legacy handoff parity (#554): decode(mu, deadband) ->
-                # nominal-step feasible engineering value -> directional v1 move conversion!
                 dec_a = float(m4_decode(torch.tensor(a_j, dtype=torch.float32), self.deadband).item())
                 mig = legacy_m4_action_to_v1_move(
                     self._mv_channels[mid],
@@ -1106,6 +1235,8 @@ class ControlV1Session:
                         unit=st["unit"],
                         reason=mig["reason"],
                     )
+                    self._last_advisory_move.pop(mid, None)
+                    self._last_advisory_proposed.pop(mid, None)
                 elif mig["status"] == "hold":
                     h_reason = mig["reason"]
                     if dec_a > 0.0 and not st["allow_up"]:
@@ -1124,7 +1255,9 @@ class ControlV1Session:
                     if st["permission_status"] == "unknown_read_only":
                         mv_entry["permission_status"] = "unknown_read_only"
                     moves_out[mid] = mv_entry
-                    self._prev_move[mid] = 0.0
+                    if self.decision_mode == "advisory":
+                        self._last_advisory_move[mid] = 0.0
+                        self._last_advisory_proposed[mid] = float(mig["proposed"])
                 else:
                     mv_entry = dict(
                         status="suggest",
@@ -1137,9 +1270,9 @@ class ControlV1Session:
                     if st["permission_status"] == "unknown_read_only":
                         mv_entry["permission_status"] = "unknown_read_only"
                     moves_out[mid] = mv_entry
-                    self._prev_move[mid] = float(mig["move"])
-                if st["base"] is not None:
-                    self._prev_applied[mid] = float(st["base"])
+                    if self.decision_mode == "advisory":
+                        self._last_advisory_move[mid] = float(mig["move"])
+                        self._last_advisory_proposed[mid] = float(mig["proposed"])
                 continue
 
             a_j = max(-1.0, min(1.0, a_j))
@@ -1157,7 +1290,9 @@ class ControlV1Session:
                 if st["permission_status"] == "unknown_read_only":
                     mv_entry["permission_status"] = "unknown_read_only"
                 moves_out[mid] = mv_entry
-                self._prev_move[mid] = 0.0
+                if self.decision_mode == "advisory":
+                    self._last_advisory_move[mid] = 0.0
+                    self._last_advisory_proposed[mid] = float(st["base"])
                 continue
 
             proposed, delta, q_reason = apply_v1_move(
@@ -1186,7 +1321,9 @@ class ControlV1Session:
                 if st["permission_status"] == "unknown_read_only":
                     mv_entry["permission_status"] = "unknown_read_only"
                 moves_out[mid] = mv_entry
-                self._prev_move[mid] = 0.0
+                if self.decision_mode == "advisory":
+                    self._last_advisory_move[mid] = 0.0
+                    self._last_advisory_proposed[mid] = float(st["base"])
             else:
                 eff_move = (delta / st["up_avail"]) if delta > 0.0 else (delta / st["down_avail"])
                 eff_move = round(max(-1.0, min(1.0, eff_move)), 8)
@@ -1201,10 +1338,12 @@ class ControlV1Session:
                 if st["permission_status"] == "unknown_read_only":
                     mv_entry["permission_status"] = "unknown_read_only"
                 moves_out[mid] = mv_entry
-                self._prev_move[mid] = eff_move
+                if self.decision_mode == "advisory":
+                    self._last_advisory_move[mid] = eff_move
+                    self._last_advisory_proposed[mid] = float(proposed)
 
-            if st["base"] is not None:
-                self._prev_applied[mid] = float(st["base"])
+        for mid, val in new_applied.items():
+            self._prev_applied[mid] = val
 
         self._prev_as_of = t_now
         self._decision_seq += 1

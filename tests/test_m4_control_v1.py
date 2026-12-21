@@ -422,3 +422,116 @@ def test_issue_554_colab_job_argv_guard_and_calibrate_no_go_exit() -> None:
     bad_stress = [{"label": "linear_48x20_cold", "all_finite": False, "replay_err": 0.0}]
     res_bad = select_calibration_winner(bad_stress, {"slow_ok": slow_ok}, amp=True, now_cst=now, deadline_dt=deadline)
     assert res_bad["calibration_passed"] is False and res_bad["winner"] is None
+
+
+def test_issue_554_bulk_ingest_vs_stepwise_shadow_invariance_and_cv_limits_conflict() -> None:
+    """Issue #554 latest review: bulk ingest == stepwise history, shadow suggestions never pollute req_eff, CV limits enforced."""
+    from datetime import datetime, timedelta, timezone
+    from scripts.calibrate_m45_g4 import build_flagship_train_argv
+    from aio.m4.core import model_size
+
+    # 0. Verify flagship r_dim=256 pins exact 60,575,427 params and shares noise_hold_choices=1,2,4.
+    argv_flag = build_flagship_train_argv(r_dim=256)
+    assert "--r-dim" in argv_flag and "256" in argv_flag
+    assert "--noise-hold-choices" in argv_flag and "1,2,4" in argv_flag
+    cfg_61 = M4Config(
+        size="large", window=128, patch=8, refresh=8, fast=5, deadband=0.10, archive=2,
+        r_dim=256, dv_fast_path=True, archive_order="age_gate", cross_loop="act_hop",
+    )
+    assert model_size(cfg_61) == 60_575_427
+
+    # 1. Six ticks every 10s: rising (+0.7/+1) vs falling (-0.7/-1) ending at exact same (78.2, 51.0)!
+    pt = _heater_01_point_table()
+    t0 = datetime(2026, 12, 21, 9, 59, 10, tzinfo=timezone.utc)
+
+    def _make_6tick_events(sign: float) -> list[dict]:
+        evs: list[dict] = []
+        for k in range(6):
+            tk = t0 + timedelta(seconds=10 * k)
+            t_s = (tk - timedelta(seconds=2)).isoformat().replace("+00:00", "Z")
+            t_a = (tk - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+            pv = round(78.2 - sign * 0.7 * (5 - k), 4)
+            sp = round(51.0 - sign * 1.0 * (5 - k), 4)
+            evs.extend([
+                {"signal": "temperature.pv", "value": pv, "sampled_at": t_s, "available_at": t_a, "quality": "good", "sequence": k * 10 + 1},
+                {"signal": "steam.applied", "value": sp, "sampled_at": t_s, "available_at": t_a, "quality": "good", "sequence": k * 10 + 2},
+                {"signal": "cooling.applied", "value": 30.0, "sampled_at": t_s, "available_at": t_a, "quality": "good", "sequence": k * 10 + 3},
+            ])
+        return evs
+
+    cfg = M4Config(size="tiny", window=16, patch=8, refresh=8, fast=5, deadband=0.10, archive=0)
+    torch.manual_seed(55402)
+    net = DirectPolicy(cfg)
+    t_last = (t0 + timedelta(seconds=50)).isoformat().replace("+00:00", "Z")
+
+    # Bulk ingest all 6 ticks then call first suggest -> rising vs falling MUST differ AND match stepwise!
+    s_bulk_up = ControlV1Session(pt, policy=net, decision_mode="shadow")
+    s_bulk_up.ingest(_make_6tick_events(+1.0))
+    s_bulk_up.suggest(t_last)
+
+    s_bulk_dn = ControlV1Session(pt, policy=net, decision_mode="shadow")
+    s_bulk_dn.ingest(_make_6tick_events(-1.0))
+    s_bulk_dn.suggest(t_last)
+
+    assert len(s_bulk_up._history_rows) == 6 and len(s_bulk_dn._history_rows) == 6
+    assert s_bulk_up._history_rows[0] != s_bulk_dn._history_rows[0]
+    assert s_bulk_up._history_rows[-1][2][3] > 0.0 and s_bulk_dn._history_rows[-1][2][3] < 0.0
+
+    # Compare bulk ingest vs tick-by-tick suggest on the EXACT same events -> BIT-EXACT identical 6 history rows!
+    s_step = ControlV1Session(pt, policy=net, decision_mode="shadow")
+    evs_up = _make_6tick_events(+1.0)
+    for k in range(6):
+        s_step.ingest(evs_up[k * 3 : (k + 1) * 3])
+        tk_str = (t0 + timedelta(seconds=10 * k)).isoformat().replace("+00:00", "Z")
+        s_step.suggest(tk_str)
+    assert s_step._history_rows == s_bulk_up._history_rows
+
+    # 2. Shadow suggestion invariance: shadow suggests 51->52 (+0.5) vs 51->50 (-0.5) while incumbent sends 49 & applied=49!
+    def _run_shadow_case(shadow_mv: float) -> list[list[float]]:
+        s = ControlV1Session(pt, policy=lambda h, sp, t: [shadow_mv, 0.0], decision_mode="shadow")
+        s.ingest([
+            {"signal": "temperature.pv", "value": 78.2, "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+            {"signal": "steam.applied", "value": 51.0, "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+            {"signal": "cooling.applied", "value": 30.0, "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+        ])
+        s.suggest("2026-12-21T10:00:00Z")
+        # Incumbent actually sent 49, accepted, applied=49!
+        s.ingest([
+            {"signal": "temperature.pv", "value": 78.0, "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "steam.sent", "value": 49.0, "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "steam.ack", "value": "accepted", "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "steam.applied", "value": 49.0, "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "cooling.applied", "value": 30.0, "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+        ])
+        s.suggest("2026-12-21T10:00:10Z")
+        return s._history_rows[-1]
+
+    row_pos_shadow = _run_shadow_case(+0.5)
+    row_neg_shadow = _run_shadow_case(-0.5)
+    # Changing unexecuted shadow suggestion MUST NOT change encoded history, and req_eff MUST reflect real 51->49 (-1.0)!
+    assert row_pos_shadow == row_neg_shadow
+    assert row_pos_shadow[2][3] == pytest.approx(-1.0)
+
+    # 3. CV limits conflict: target=80 with limits.high=77 or zone exceeding limits MUST be rejected at config init!
+    pt_conflict = _heater_01_point_table()
+    pt_conflict["cv"]["temperature"]["limits"]["high"] = 77
+    with pytest.raises(ValueError, match="conflicts with cv.temperature.limits"):
+        ControlV1Session(pt_conflict)
+
+    pt_zone_conflict = _heater_01_point_table()
+    pt_zone_conflict["cv"]["temperature"].pop("target", None)
+    pt_zone_conflict["cv"]["temperature"]["zone"] = {"low": 70, "high": 95}
+    with pytest.raises(ValueError, match="conflicts with cv.temperature.limits"):
+        ControlV1Session(pt_zone_conflict)
+
+    # Dynamic target outside limits at runtime MUST also block (unavailable)!
+    s_dyn = ControlV1Session(pt, policy=lambda h, sp, t: [0.5, 0.0], decision_mode="shadow")
+    s_dyn.ingest([
+        {"signal": "temperature.pv", "value": 78.2, "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+        {"signal": "temperature.target", "value": 95.0, "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+        {"signal": "steam.applied", "value": 51.0, "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+        {"signal": "cooling.applied", "value": 30.0, "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+    ])
+    dec_dyn = s_dyn.suggest("2026-12-21T10:00:00Z")
+    assert dec_dyn["moves"]["steam"]["status"] == "unavailable"
+    assert "target_outside_limits" in dec_dyn["moves"]["steam"]["reason"]
