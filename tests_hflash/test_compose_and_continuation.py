@@ -1014,4 +1014,157 @@ def test_532_physical_clock_analytical_calibration():
     assert ref_err < err30 < err60
 
 
+# ==============================================================================
+# Issue #534: with_experiment_task information-rights binding & multi-window VecEnv cursor
+# ==============================================================================
+def test_534_with_experiment_task_information_rights_and_immutability(tmp_path: Path):
+    """Exact #534 4-arm table: derived experiment task matches fresh compile, preserves parent, rejects build-only edits."""
+    from dataclasses import replace
+    from hflash.compose import compile_task, load_task
+
+    base = SuiteRecipe(
+        "local-receipt",
+        "prior",
+        (12, 5, 2, 2),
+        8,
+        seed=41,
+        family="standard_v2",
+        scenario=ScenarioSpec(supply_cap=SupplyCapEvent()),
+        task=TaskSpec(expose_supply_cap=True, blind=False, horizon=120, obs_version="v3"),
+    )
+
+    class _FeedbackDiag:
+        def reset(self, spec):
+            self.logs = []
+
+        def act(self, o):
+            self.logs.append((int(o["mv_ach_known"].sum()), int((o["cv_is_dv"] * o["cv_known"]).sum())))
+            return 0.04 * o["mv_ach_known"] * o["mv_mask"]
+
+    parent = compile_task(base)
+    c_p0 = _FeedbackDiag()
+    r_p0 = parent.run(c_p0)
+    assert c_p0.logs[0] == (28, 11)
+
+    for show_cap, blind in ((True, False), (False, False), (True, True), (False, True)):
+        new_t = replace(base.task, expose_supply_cap=show_cap, blind=blind)
+        variant = parent.with_experiment_task(new_t)
+        fresh = compile_task(replace(base, task=new_t))
+
+        # Both Hold (fixed action) and feedback-sensitive controller match fresh compile identically
+        assert float((variant.run(_ZeroHold()).unit_losses - fresh.run(_ZeroHold()).unit_losses).abs().max()) == 0.0
+        cv, cf = _FeedbackDiag(), _FeedbackDiag()
+        rv, rf = variant.run(cv), fresh.run(cf)
+        ov = variant.make_vec(tensors=True).reset()[0]
+        of = fresh.make_vec(tensors=True).reset()[0]
+        exp_pair = (28 if show_cap else 0, 0 if blind else 11)
+        assert cv.logs[0] == cf.logs[0] == exp_pair
+        assert (int(ov["mv_ach_known"].sum()), int((ov["cv_is_dv"] * ov["cv_known"]).sum())) == exp_pair
+        assert (int(of["mv_ach_known"].sum()), int((of["cv_is_dv"] * of["cv_known"]).sum())) == exp_pair
+        assert float((rv.unit_losses - rf.unit_losses).abs().max()) == 0.0
+        assert variant.manifest["counts_in_overall"] is False
+        assert variant.manifest["realized"]["public_dv_rows"] == (0 if blind else 11)
+        assert variant.manifest["realized"]["mechanism_summary"]["mechanisms"]["inner_loop_cap"]["exposed_obs"] == (
+            8 if show_cap else 0
+        )
+
+    # Chained derivation + freeze/load_task roundtrip on (False, True)
+    v_off = parent.with_experiment_task(replace(base.task, expose_supply_cap=False, blind=True))
+    v_back = v_off.with_experiment_task(replace(base.task, expose_supply_cap=True, blind=False))
+    assert v_back.make_vec(tensors=True).reset()[0]["mv_ach_known"].sum().item() == 28
+    reloaded = load_task(v_off.freeze(tmp_path / "derived_off.npz"))
+    c_re = _FeedbackDiag()
+    r_re = reloaded.run(c_re)
+    assert c_re.logs[0] == (0, 0)
+    assert float((r_re.unit_losses - v_off.run(_FeedbackDiag()).unit_losses).abs().max()) == 0.0
+
+    # Parent task MUST remain 100% untouched
+    c_p1 = _FeedbackDiag()
+    r_p1 = parent.run(c_p1)
+    assert c_p1.logs[0] == (28, 11)
+    assert float((r_p1.unit_losses - r_p0.unit_losses).abs().max()) == 0.0
+
+    # Build-only fields (permute_slots, n_windows, nseg) MUST be rejected loudly
+    for bad_kw in ({"permute_slots": False}, {"n_windows": 2, "horizon": 720}, {"nseg": 3}):
+        with pytest.raises(ValueError, match="build-time"):
+            parent.with_experiment_task(replace(base.task, **bad_kw))
+
+    # Cannot fabricate expose_supply_cap=True on a task without an attached CapSpec
+    no_cap_job = compile_task(SuiteRecipe("plain", "prior", (4, 2, 1, 1), 2, seed=7, family="standard_v2"))
+    with pytest.raises(ValueError, match="without an attached CapSpec"):
+        no_cap_job.with_experiment_task(replace(no_cap_job.task, expose_supply_cap=True))
+
+
+def test_534_compiled_two_window_vec_env_native_and_frozen_replay(tmp_path: Path):
+    """Exact #534 comment reproducer: 2-window compiled task matches PublicRunner across native & frozen VecEnv."""
+    from hflash.compose import compile_task, load_task
+
+    class _RecordHold:
+        def reset(self, spec):
+            self.calls = 0
+            self.x = {}
+
+        def act(self, o):
+            if self.calls in (0, 719, 720, 721, 900, 1439):
+                self.x[self.calls] = {k: v.clone() for k, v in o.items()}
+            self.calls += 1
+            return torch.zeros_like(o["mv_pos"])
+
+    def _exercise(job):
+        ctl = _RecordHold()
+        r = job.run(ctl)
+        e = job.make_vec(tensors=True)
+        o, _ = e.reset()
+
+        # Unfinished resume at k=0 MUST be rejected on compiled sequence
+        with pytest.raises(ValueError, match="before completing"):
+            e.resume_next_window()
+
+        for i in range(2):
+            if i == 1:
+                o, w_info = e.resume_next_window()
+                assert w_info["window"] == 1
+                assert w_info["windows_total"] == 2
+                assert w_info["truncated_transition"] is False
+            ls, fs, ts = [], [], []
+            for k in range(720):
+                v = ctl.x.get(k + i * 720)
+                if v is not None:
+                    diff = [key for key in v if not torch.equal(o[key], v[key])]
+                    assert diff == [], f"Window {i} step {k} obs mismatch vs PublicRunner: {diff}"
+                o, _, _, _, info = e.step(torch.zeros_like(o["mv_pos"]))
+                ls.append(info["loss"])
+                fs.append(info["fail"])
+                ts.append(info["trip"])
+            assert e.batch.cap is not None, f"Window {i} lost SupplyCapEvent at runtime!"
+            loss = window_loss(torch.stack(ls), torch.stack(fs), torch.stack(ts), e.batch.k_first)
+            assert float((r.window_losses[i] - loss).abs().max()) == 0.0
+
+        # Exhausted 2/2 compiled sequence MUST refuse a 3rd window
+        with pytest.raises(ValueError, match="exhausted"):
+            e.resume_next_window()
+
+    j = compile_task(
+        SuiteRecipe(
+            "room-toy",
+            "prior",
+            (1, 1, 0, 0),
+            4,
+            seed=41,
+            family="standard_v2",
+            scenario=ScenarioSpec(supply_cap=SupplyCapEvent()),
+            task=TaskSpec(n_windows=2, horizon=720, expose_supply_cap=True),
+        )
+    )
+    _exercise(j)
+    _exercise(load_task(j.freeze(tmp_path / "sample.npz")))
+
+    # Explicit single-window make_vec(window=0) refuses advancing past window 0
+    e_single = j.make_vec(window=0, tensors=True)
+    e_single.reset()
+    with pytest.raises(ValueError, match="exhausted"):
+        e_single.resume_next_window(allow_truncated=True)
+
+
+
 

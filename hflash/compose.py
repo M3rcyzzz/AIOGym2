@@ -301,14 +301,15 @@ def compile_batch(
             for b in batches
         ]
 
-    if recipe.task.unpaired:
-        for b in batches:
-            b.meta["unpaired"] = True
-
-    # Recompute live mechanism summaries across all compiled windows AFTER scenario attachments (#530)
-    per_window_mech = [PR._build_mechanism_summary(b, b.dims[:4], horizon=recipe.task.horizon) for b in batches]
-    for b, ms in zip(batches, per_window_mech):
-        b.meta["mechanism_summary"] = ms
+    batches, per_window_mech, _ = _bind_task_to_batches(
+        batches,
+        recipe.task,
+        override_cap_visibility=(
+            recipe.scenario.supply_cap is not None
+            or recipe.task.expose_supply_cap
+            or recipe.task.narrow_supply_lim
+        ),
+    )
 
     first_b = batches[0]
     dact_0 = first_b.c["dact"] > 0
@@ -380,6 +381,105 @@ _TASK_CONTRACT_SCHEMA: str = "hflash-task-contract/1.0"
 _TASK_OVERRIDE_FIELDS: frozenset[str] = frozenset(
     {"units", "unpaired", "obs_version", "require_capabilities", "horizon", "steps"}
 )
+BUILD_ONLY_TASK_FIELDS: tuple[str, ...] = ("permute_slots", "n_windows", "nseg")
+EXPERIMENT_MUTABLE_TASK_FIELDS: tuple[str, ...] = (
+    "obs_version",
+    "require_capabilities",
+    "expose_supply_cap",
+    "narrow_supply_lim",
+    "blind",
+    "unpaired",
+    "units",
+    "horizon",
+)
+
+
+def _bind_task_to_batches(
+    batches: Sequence[ProcessBatch],
+    task: TaskSpec,
+    *,
+    prev_task: Optional[TaskSpec] = None,
+    override_cap_visibility: bool = True,
+) -> tuple[list[ProcessBatch], list[dict[str, Any]], list[str]]:
+    """Shared non-mutating task binding used by BOTH `compile_batch()` and `with_experiment_task()` (#534).
+
+    Enforces:
+      - Build-only fields (`permute_slots`, `n_windows`, `nseg`) cannot be changed retroactively on
+        already-materialized batches (raises `ValueError`).
+      - Multi-window horizon guard (`len(batches) > 1 -> task.horizon == HORIZON`).
+      - `ObsProfile` capability validation upfront.
+      - Non-destructive cloning of every batch updating `blind`, `meta['unpaired']`, and `CapSpec`
+        (`expose_obs`, `narrow_lim`) without mutating parent batches or fabricating absent `CapSpec`.
+      - Live recomputation of per-window `mechanism_summary` after binding.
+    """
+    if task.horizon < 1:
+        raise ValueError(f"TaskSpec.horizon must be >= 1, got {task.horizon}")
+    if len(batches) > 1 and task.horizon != HORIZON:
+        raise ValueError(
+            f"Multi-window task ({len(batches)} windows) requires horizon == {HORIZON} because "
+            f"continuation windows advance schedules and periodic/analyzer phases by {HORIZON} steps; "
+            f"got horizon={task.horizon} (#527)."
+        )
+    if prev_task is not None:
+        bad_build: list[str] = []
+        for f_name in BUILD_ONLY_TASK_FIELDS:
+            if getattr(task, f_name) != getattr(prev_task, f_name):
+                bad_build.append(f"{f_name}: {getattr(prev_task, f_name)!r} -> {getattr(task, f_name)!r}")
+        if bad_build:
+            raise ValueError(
+                f"with_experiment_task() cannot retroactively change build-time TaskSpec field(s) "
+                f"{bad_build} (supported mutable fields: {EXPERIMENT_MUTABLE_TASK_FIELDS}); "
+                "recompile via compile_task(replace(recipe, task=...)) instead (#534)."
+            )
+
+    profile = get_obs_profile(task.obs_version)
+    req_caps = list(task.require_capabilities)
+    if task.expose_supply_cap and "mv_feedback" not in req_caps:
+        req_caps.append("mv_feedback")
+    require_obs_capabilities(profile, req_caps)
+
+    bound: list[ProcessBatch] = []
+    for b in batches:
+        new_cap: Optional[CapSpec] = None
+        if b.cap is not None:
+            if override_cap_visibility:
+                exp_t = torch.full((b.n,), bool(task.expose_supply_cap), dtype=torch.bool, device=b.device)
+                nar_t = torch.full((b.n,), bool(task.narrow_supply_lim), dtype=torch.bool, device=b.device)
+            else:
+                exp_t = b.cap.expose_obs.clone()
+                nar_t = b.cap.narrow_lim.clone()
+            new_cap = CapSpec(
+                active=b.cap.active.clone(),
+                k0=b.cap.k0.clone(),
+                dur=b.cap.dur.clone(),
+                cap_lo=b.cap.cap_lo.clone(),
+                cap_hi=b.cap.cap_hi.clone(),
+                expose_obs=exp_t,
+                narrow_lim=nar_t,
+            )
+        elif task.expose_supply_cap or task.narrow_supply_lim:
+            raise ValueError(
+                "Cannot enable expose_supply_cap or narrow_supply_lim on a batch without an attached CapSpec; "
+                "cannot fabricate actuator curtailment or feedback readback (#534)."
+            )
+        b_copy = b.with_cap(new_cap)
+        b_copy.blind = bool(task.blind)
+        b_copy.meta["unpaired"] = bool(task.unpaired)
+        if "attached_events" in b_copy.meta and isinstance(b_copy.meta["attached_events"], list):
+            updated_events = []
+            for ev in b_copy.meta["attached_events"]:
+                ev_c = dict(ev)
+                if ev_c.get("type") == "supply_cap":
+                    ev_c["visible"] = bool(task.expose_supply_cap)
+                    ev_c["narrow_lim"] = bool(task.narrow_supply_lim)
+                updated_events.append(ev_c)
+            b_copy.meta["attached_events"] = updated_events
+        bound.append(b_copy)
+
+    per_window_mech = [PR._build_mechanism_summary(b, b.dims[:4], horizon=task.horizon) for b in bound]
+    for b, ms in zip(bound, per_window_mech):
+        b.meta["mechanism_summary"] = ms
+    return bound, per_window_mech, req_caps
 _LEGACY_UNKNOWN_TASK_FIELDS: tuple[str, ...] = (
     "obs_version",
     "require_capabilities",
@@ -515,7 +615,7 @@ class CompiledTask:
     def make_vec(
         self,
         *,
-        window: int = 0,
+        window: Optional[int] = None,
         tensors: bool = False,
         obs_mode: Literal["dict", "flat"] = "dict",
         reward_mode: Literal["huber", "cost", "outside"] = "huber",
@@ -524,17 +624,28 @@ class CompiledTask:
         autoreset: bool = False,
         **overrides: Any,
     ):
-        """Construct a `VecEnv` bound strictly to this task's `obs_version`, `units`, `unpaired`, and `horizon`."""
+        """Construct a `VecEnv` bound strictly to this task's windows, `obs_version`, `units`, `unpaired`, and `horizon`.
+
+        By default (`window=None`), passes the full compiled multi-window sequence `self.batches` so
+        `env.resume_next_window()` consumes the exact pre-compiled next window (with scenario attachments
+        intact on both native and frozen replay tasks; #534). Passing an explicit `window=i` binds a
+        single-window view that rejects advancing past window `i`.
+        """
         from hflash.envs.vec_env import VecEnv
 
         self._validate_overrides(overrides)
-        if window < 0 or window >= len(self.batches):
-            raise IndexError(f"window={window} out of range for CompiledTask with {len(self.batches)} window(s)")
-        b_win = self.batches[window]
+        if window is None:
+            win_seq = self.batches
+            b_ref = self.batches[0]
+        else:
+            if window < 0 or window >= len(self.batches):
+                raise IndexError(f"window={window} out of range for CompiledTask with {len(self.batches)} window(s)")
+            win_seq = (self.batches[window],)
+            b_ref = self.batches[window]
         return VecEnv(
-            b_win,
-            device=b_win.device,
-            dtype=b_win.dtype,
+            win_seq,
+            device=b_ref.device,
+            dtype=b_ref.dtype,
             tensors=tensors,
             obs_mode=obs_mode,
             obs_version=self.task.obs_version,
@@ -582,32 +693,45 @@ class CompiledTask:
         )
 
     def with_experiment_task(self, new_task: TaskSpec, *, name: Optional[str] = None) -> "CompiledTask":
-        """Derive an explicitly unscored (`counts_in_overall=False`) experimental variant with a new `TaskSpec`."""
-        if new_task.horizon < 1:
-            raise ValueError(f"TaskSpec.horizon must be >= 1, got {new_task.horizon}")
-        if len(self.batches) > 1 and new_task.horizon != HORIZON:
-            raise ValueError(
-                f"Multi-window experiment task ({len(self.batches)} windows) requires horizon == {HORIZON}, "
-                f"got {new_task.horizon} (#527)."
-            )
-        profile = get_obs_profile(new_task.obs_version)
-        req_caps = list(new_task.require_capabilities)
-        if new_task.expose_supply_cap and "mv_feedback" not in req_caps:
-            req_caps.append("mv_feedback")
-        require_obs_capabilities(profile, req_caps)
+        """Derive an explicitly unscored (`counts_in_overall=False`) experimental variant via shared task binding (#534).
 
-        new_batches: list[ProcessBatch] = []
-        for b in self.batches:
-            b_copy = b.with_cap(b.cap)
-            b_copy.meta["unpaired"] = bool(new_task.unpaired)
-            new_batches.append(b_copy)
+        Rebinds runtime/information-rights fields (`obs_version`, `require_capabilities`, `expose_supply_cap`,
+        `narrow_supply_lim`, `blind`, `unpaired`, `units`, `horizon`) onto non-mutating clones of `self.batches`
+        and updates `requested`/`resolved`/`realized` manifest views coherently. Rejects retroactive changes to
+        build-only fields (`permute_slots`, `n_windows`, `nseg`) or fabricating `expose_supply_cap` without a `CapSpec`.
+        """
+        new_batches, per_window_mech, req_caps = _bind_task_to_batches(
+            self.batches,
+            new_task,
+            prev_task=self.task,
+        )
+        profile = get_obs_profile(new_task.obs_version)
+        first_b = new_batches[0]
+        public_dv_rows = (
+            int(((first_b.c["dvr"] > 0) & (first_b.c["rowm"] > 0)).sum().item()) if not first_b.blind else 0
+        )
 
         new_name = name or f"{self.name}-experiment"
-        new_manifest = dict(self.manifest)
+        new_manifest: dict[str, Any] = {
+            k: (dict(v) if isinstance(v, Mapping) else v) for k, v in self.manifest.items()
+        }
         new_manifest["name"] = new_name
         new_manifest["counts_in_overall"] = False
         new_manifest["derived_from"] = self.name
-        new_manifest["experiment_task"] = asdict(new_task)
+        req_m = dict(new_manifest.get("requested") or {})
+        req_m["task"] = asdict(new_task)
+        new_manifest["requested"] = req_m
+        res_m = dict(new_manifest.get("resolved") or {})
+        res_m["obs_version"] = profile.version
+        res_m["obs_capabilities"] = dict(profile.capabilities)
+        res_m["required_capabilities"] = list(req_caps)
+        new_manifest["resolved"] = res_m
+        real_m = dict(new_manifest.get("realized") or {})
+        real_m["public_dv_rows"] = public_dv_rows
+        real_m["attached_events"] = list(first_b.meta.get("attached_events", ()))
+        real_m["mechanism_summary"] = per_window_mech[0]
+        real_m["window_mechanism_summaries"] = per_window_mech
+        new_manifest["realized"] = real_m
         return CompiledTask(
             name=new_name,
             task=new_task,
@@ -913,7 +1037,9 @@ def format_impact_report(diff: Mapping[str, Any]) -> str:
 
 
 __all__ = [
+    "BUILD_ONLY_TASK_FIELDS",
     "CompiledTask",
+    "EXPERIMENT_MUTABLE_TASK_FIELDS",
     "ScenarioSpec",
     "SuiteRecipe",
     "SupplyCapEvent",
