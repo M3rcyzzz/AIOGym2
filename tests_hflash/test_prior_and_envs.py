@@ -181,12 +181,15 @@ def test_all_8_prior_families_operable_and_step_finite(family: str):
         assert set(obs.keys()).issubset(
             set(OBS_KEYS)
             | {
+                "cv_lo_active",
+                "cv_hi_active",
                 "mv_achieved",
                 "mv_prev_achieved",
                 "mv_sat",
                 "mv_confirmed",
                 "mv_ach_known",
                 "mv_prev_ach_known",
+                "mv_lim_conflict",
                 "pair_sign",
             }
         )
@@ -539,7 +542,8 @@ def test_build_mech_across_all_three_suites(plant_name: str):
     for k in range(5):
         obs_n = observe(b, st, k, units="normalized")
         obs_p = observe(b, st, k, units="physical")
-        assert set(obs_n.keys()) == set(OBS_KEYS) and set(obs_p.keys()) == set(OBS_KEYS)
+        expected_obs_keys = set(OBS_KEYS) | {"cv_lo_active", "cv_hi_active"}
+        assert set(obs_n.keys()) == expected_obs_keys and set(obs_p.keys()) == expected_obs_keys
         st, out = step(b, st, torch.zeros(b.n, b.nmv, dtype=b.dtype), k)
         assert torch.isfinite(out.loss).all() and not bool(out.fail.any())
 
@@ -621,12 +625,13 @@ def test_freeze_mech_and_thaw_mech_size_speed_determinism_and_sha1(tmp_path: pat
 def test_single_env_aliases_and_physical_vs_normalized(env_id: str):
     env_p = make(env_id, units="physical", seed=11, nseg=3)
     obs_p, info_p = env_p.reset()
-    assert set(obs_p.keys()) == set(OBS_KEYS)
+    expected_env_keys = set(OBS_KEYS) | {"cv_lo_active", "cv_hi_active"}
+    assert set(obs_p.keys()) == expected_env_keys
     assert env_p.observation_space.contains(obs_p)
     a = np.zeros(env_p.action_space.shape, dtype=np.float32)
     obs_p2, rew_p, term_p, trunc_p, info_p2 = env_p.step(a)
     assert math.isfinite(rew_p) and isinstance(term_p, bool) and isinstance(trunc_p, bool)
-    assert set(obs_p2.keys()) == set(OBS_KEYS)
+    assert set(obs_p2.keys()) == expected_env_keys
 
     # Check physical vs normalized units actually differ cleanly for QTank-v1 (cm/V vs dimensionless [-1, 1])
     if env_id == "QTank-v1":
@@ -643,10 +648,11 @@ def test_single_env_aliases_and_physical_vs_normalized(env_id: str):
 def test_make_all_38_registered_plants_reset_and_step_zero_crash():
     """Regression guard for P0-1: all 38 registered plants (including nd=0,nq=0 qtank/bio) reset and step cleanly."""
     # Exact default-arg reproducers for nd=0, nq=0 plants (full nseg=16 exercises constrained excursions)
+    expected_env_keys = set(OBS_KEYS) | {"cv_lo_active", "cv_hi_active"}
     for zero_load_id in ("QTank-v1", "bio"):
         env0 = make(zero_load_id, seed=0)
         obs0, _ = env0.reset()
-        assert set(obs0.keys()) == set(OBS_KEYS)
+        assert set(obs0.keys()) == expected_env_keys
         a0 = np.zeros(env0.nmv, dtype=np.float32)
         for _ in range(3):
             obs0, rew0, _, _, _ = env0.step(a0)
@@ -656,7 +662,7 @@ def test_make_all_38_registered_plants_reset_and_step_zero_crash():
     for name in REGISTRY:
         env = make(name, seed=0, nseg=2)
         obs, _ = env.reset()
-        assert set(obs.keys()) == set(OBS_KEYS), f"{name}: bad obs keys"
+        assert set(obs.keys()) == expected_env_keys, f"{name}: bad obs keys"
         assert np.all(np.isfinite(obs["cv_value"])), f"{name}: non-finite initial cv_value"
         a = np.zeros(env.nmv, dtype=np.float32)
         for _ in range(3):
@@ -722,7 +728,7 @@ def test_vec_env_batched_tensors_and_resume_next_window():
     # Seamless multi-window continuation on the exact same plants
     obs_w1, win_info = env.resume_next_window()
     assert win_info["window"] == 1
-    assert set(obs_w1.keys()) == set(OBS_KEYS)
+    assert set(obs_w1.keys()) == set(OBS_KEYS) | {"cv_lo_active", "cv_hi_active"}
     _, r1, _, _, _ = env.step(a0)
     assert torch.isfinite(r1).all()
 

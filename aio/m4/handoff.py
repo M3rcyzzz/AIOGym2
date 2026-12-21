@@ -22,7 +22,7 @@ Hard operational guarantees:
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping as AbcMapping, Sequence as AbcSequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import math
 from pathlib import Path
@@ -60,6 +60,8 @@ class Channel:
     work_order: Optional[str] = None  # CV only: None (inherit site), 'soft_tradeoff', or 'strict_delivery' (#486)
     lo_active: Optional[bool] = None  # CV only: optional explicit lower-bound active flag (None=unknown/legacy; #508)
     hi_active: Optional[bool] = None  # CV only: optional explicit upper-bound active flag (None=unknown/legacy; #508)
+    order_lo: Optional[float] = None  # CV only: optional work-order lower limit inside instrument [lo, hi] (#513)
+    order_hi: Optional[float] = None  # CV only: optional work-order upper limit inside instrument [lo, hi] (#513)
 
     def __post_init__(self) -> None:
         if not (math.isfinite(self.lo) and math.isfinite(self.hi) and self.lo < self.hi):
@@ -103,6 +105,21 @@ class Channel:
             raise ValueError(f"Channel.hi_active must be None or bool, got {self.hi_active!r}")
         if self.role != "cv" and (self.lo_active is not None or self.hi_active is not None):
             raise ValueError(f"Non-CV channel cannot set lo_active/hi_active: {self!r}")
+        if self.role != "cv" and (self.order_lo is not None or self.order_hi is not None):
+            raise ValueError(f"Non-CV channel cannot set order_lo/order_hi: {self!r}")
+        if self.order_lo is not None:
+            olo = float(self.order_lo)
+            if not (math.isfinite(olo) and self.lo <= olo <= self.hi):
+                raise ValueError(f"Channel.order_lo must be finite inside instrument [lo, hi]: {self!r}")
+            object.__setattr__(self, "order_lo", olo)
+        if self.order_hi is not None:
+            ohi = float(self.order_hi)
+            if not (math.isfinite(ohi) and self.lo <= ohi <= self.hi):
+                raise ValueError(f"Channel.order_hi must be finite inside instrument [lo, hi]: {self!r}")
+            object.__setattr__(self, "order_hi", ohi)
+        if self.role == "cv" and self.lo_active is not False and self.hi_active is not False:
+            if self.eff_order_lo >= self.eff_order_hi:
+                raise ValueError(f"Channel work-order bounds require eff_order_lo < eff_order_hi: {self!r}")
         if self.role == "dv" and self.zone:
             raise ValueError(f"DV channel cannot set zone=True: {self!r}")
         if self.role in ("direct", "sp") and self.zone:
@@ -124,6 +141,16 @@ class Channel:
             or not math.isclose(self.hi, self.center + self.half, abs_tol=1e-8)
         ):
             raise ValueError("MV normalization must agree with engineering limits")
+
+    @property
+    def eff_order_lo(self) -> float:
+        """Effective work-order lower bound (defaults to instrument `lo` when `order_lo` is unset; #513)."""
+        return self.lo if self.order_lo is None else float(self.order_lo)
+
+    @property
+    def eff_order_hi(self) -> float:
+        """Effective work-order upper bound (defaults to instrument `hi` when `order_hi` is unset; #513)."""
+        return self.hi if self.order_hi is None else float(self.order_hi)
 
     def norm(self, x: float) -> float:
         return (x - self.center) / self.half
@@ -497,29 +524,19 @@ def _sanitize_dv_tensor(fields: Sequence[Channel], nc: int, x: torch.Tensor) -> 
 
 
 def _canonicalize_cv_channel(p: Channel) -> Channel:
-    """Return a channel whose CV/DV normalization is canonically bound to physical `[lo, hi]` (#490).
+    """Return a channel whose CV/DV normalization is canonically bound to physical `[lo, hi]` (#490, #513).
 
-    Leaves MVs, physical bounds, tolerance (`step`), weight, zone, price, and work_order
-    strictly untouched so genuine physical tolerance/rate changes remain fully observable
-    while caller-chosen `half`/`center` cannot act as a hidden damping knob.
+    Replaces ONLY `(center, half)` while preserving every other metadata field (`lo_active`,
+    `hi_active`, `order_lo`, `order_hi`, `work_order`, `zone`, `price`, `step`, `weight`,
+    `quantum`) so caller-chosen `half`/`center` cannot act as a hidden damping knob and
+    new/legacy contract validation never depends on `canonical_cv_range`.
     """
     if p.role not in ("cv", "dv"):
         return p
-    return Channel(
-        name=p.name,
-        units=p.units,
-        role=p.role,
-        lo=p.lo,
-        hi=p.hi,
-        seconds_stale=p.seconds_stale,
+    return replace(
+        p,
         center=0.5 * (p.lo + p.hi),
         half=0.5 * (p.hi - p.lo),
-        step=p.step,
-        weight=p.weight,
-        quantum=p.quantum,
-        zone=p.zone,
-        price=p.price,
-        work_order=p.work_order,
     )
 
 
@@ -599,8 +616,10 @@ def manifest(
     _validate_prior(prior, fields, c, context="edge")
     rows_spec = []
     for p, s_flag in zip(fields, strict_flags):
-        lo_n = -16.0 if (sd == F_SPEC_V3 and p.zone and p.lo_active is False) else p.norm(p.lo)
-        hi_n = 16.0 if (sd == F_SPEC_V3 and p.zone and p.hi_active is False) else p.norm(p.hi)
+        o_lo = p.eff_order_lo if p.role == "cv" else p.lo
+        o_hi = p.eff_order_hi if p.role == "cv" else p.hi
+        lo_n = -16.0 if (sd == F_SPEC_V3 and p.zone and p.lo_active is False) else p.norm(o_lo)
+        hi_n = 16.0 if (sd == F_SPEC_V3 and p.zone and p.hi_active is False) else p.norm(o_hi)
         base_row = [
             lo_n,
             hi_n,
@@ -627,8 +646,13 @@ def _asof_with_state(
     *,
     collect_states: bool = False,
     canonical_cv_range: bool = False,
+    spec_dim: int = F_SPEC_V3,
+    parsed_manifest: Optional[tuple[list[Channel], float, torch.Tensor]] = None,
 ) -> tuple[torch.Tensor, list[list[str]], dict[tuple[str, str], Event], list[SignalState]]:
-    fields, _, dt, spec, _ = manifest(site, spec_dim=F_SPEC_V2, canonical_cv_range=canonical_cv_range)
+    if parsed_manifest is not None:
+        fields, dt, spec = parsed_manifest
+    else:
+        fields, _, dt, spec, _ = manifest(site, spec_dim=spec_dim, canonical_cv_range=canonical_cv_range)
     if n < 1 or not math.isfinite(start):
         raise ValueError("grid")
     role = {p.name: p.role for p in fields}
@@ -670,6 +694,7 @@ def asof(
     *,
     return_state: Literal[False] = False,
     canonical_cv_range: bool = False,
+    spec_dim: int = F_SPEC_V3,
 ) -> tuple[torch.Tensor, list[list[str]]]: ...
 
 
@@ -682,6 +707,7 @@ def asof(
     *,
     return_state: Literal[True],
     canonical_cv_range: bool = False,
+    spec_dim: int = F_SPEC_V3,
 ) -> tuple[torch.Tensor, list[list[str]], list[SignalState]]: ...
 
 
@@ -693,6 +719,7 @@ def asof(
     *,
     return_state: bool = False,
     canonical_cv_range: bool = False,
+    spec_dim: int = F_SPEC_V3,
 ) -> Union[
     tuple[torch.Tensor, list[list[str]]],
     tuple[torch.Tensor, list[list[str]], list[SignalState]],
@@ -704,7 +731,13 @@ def asof(
     per-tick immutable `SignalState` snapshots carrying exact per-`(tag, kind)` clocks.
     """
     z, gates, _, states = _asof_with_state(
-        site, events, start, n, collect_states=bool(return_state), canonical_cv_range=canonical_cv_range
+        site,
+        events,
+        start,
+        n,
+        collect_states=bool(return_state),
+        canonical_cv_range=canonical_cv_range,
+        spec_dim=spec_dim,
     )
     if return_state:
         return z, gates, states
@@ -1385,7 +1418,13 @@ class AIO:
                 raise ValueError("`n_ticks` is required when initializing from raw Event history")
             start_f = 0.0 if start is None else float(start)
             tape, gates, latest, _ = _asof_with_state(
-                site, hist_in, start_f, int(n_ticks), canonical_cv_range=use_canon
+                site,
+                hist_in,
+                start_f,
+                int(n_ticks),
+                canonical_cv_range=use_canon,
+                spec_dim=self.cfg.spec_dim,
+                parsed_manifest=(fields, dt_f, spec),
             )
             t_len = tape.shape[0]
             end_now = start_f + (t_len - 1) * dt_f

@@ -2553,35 +2553,41 @@ def sample_ticket(
             # when `use_linear=True`, leaving `hflash_mech` & compositional slices 100% undiluted!
             if desc.get("family") == "physical_field" and desc.get("category") == "mimo":
                 if use_linear:
-                    rng_lin = random.Random(int(seed) * 1_140_071_481 + int(step) * 53 + 0x45A10)
-                    if shapes_mode == "micro":
-                        c_lin, m_lin = rng_lin.choices(((4, 2), (6, 3), (8, 4)), weights=(0.45, 0.35, 0.20), k=1)[0]
-                    else:
-                        lin_shapes = (
-                            (4, 2),
-                            (6, 3),
-                            (8, 4),
-                            (9, 4),
-                            (12, 5),
-                            (12, 6),
-                            (16, 7),
-                            (20, 8),
-                            (24, 10),
-                            (32, 14),
-                            (48, 20),
-                        )
-                        lg = 0.4 + 0.6 * progress
-                        lin_weights = (0.06, 0.09, 0.09, 0.08, 0.16, 0.10, 0.10, 0.08, 0.11 * lg, 0.07 * lg, 0.06 * lg)
-                        c_lin, m_lin = rng_lin.choices(lin_shapes, weights=lin_weights, k=1)[0]
-                    lin_prior = rng_lin.choices(("none", "primary_only", "mixed", "full"), weights=(0.30, 0.30, 0.20, 0.20), k=1)[0]
-                    # #509: In 2x2 factorial ablation profiles (`v45_ablate_*`), Axis 2 is PURE history
-                    # visibility masking (`masked_history`) at the exact same physical takeover point (`k0=W`,
-                    # identical `nseg` & zero-action Hold cost!). In production `v45_universal`, mix all three:
-                    # 1/3 true t=0 `cold_start`, 1/3 mid-run `masked_history`, 1/3 full `mixed` prehistory.
                     if mix_profile == "v45_universal":
-                        lin_hist = "cold_start" if cold_u < (1.0 / 3.0) else ("masked_history" if cold_u < (2.0 / 3.0) else "mixed")
+                        # Production universal mix: broad 11-shape `(4x2..48x20)` + randomized prior
+                        # + 1/3 true t=0 `cold_start`, 1/3 mid-run `mask_history`, 1/3 full `mixed`.
+                        rng_lin = random.Random(int(seed) * 1_140_071_481 + int(step) * 53 + 0x45A10)
+                        if shapes_mode == "micro":
+                            c_lin, m_lin = rng_lin.choices(((4, 2), (6, 3), (8, 4)), weights=(0.45, 0.35, 0.20), k=1)[0]
+                        else:
+                            lin_shapes = (
+                                (4, 2),
+                                (6, 3),
+                                (8, 4),
+                                (9, 4),
+                                (12, 5),
+                                (12, 6),
+                                (16, 7),
+                                (20, 8),
+                                (24, 10),
+                                (32, 14),
+                                (48, 20),
+                            )
+                            lg = 0.4 + 0.6 * progress
+                            lin_weights = (0.06, 0.09, 0.09, 0.08, 0.16, 0.10, 0.10, 0.08, 0.11 * lg, 0.07 * lg, 0.06 * lg)
+                            c_lin, m_lin = rng_lin.choices(lin_shapes, weights=lin_weights, k=1)[0]
+                        lin_prior = rng_lin.choices(("none", "primary_only", "mixed", "full"), weights=(0.30, 0.30, 0.20, 0.20), k=1)[0]
+                        lin_hist = "cold_start" if cold_u < (1.0 / 3.0) else "mixed"
+                        lin_mask = (1.0 / 3.0) <= cold_u < (2.0 / 3.0)
                     else:
-                        lin_hist = "masked_history" if (use_cold and cold_u < 0.50) else "mixed"
+                        # #509/#512: In 2x2 factorial ablation profiles (`v45_ablate_*`), preserve the EXACT
+                        # `(c, m)` shape and `prior` from Slice 2 so `00/10` and `01/11` have identical shapes,
+                        # priors, batch sizes (`effective_batch_micro`), MVs, and slots; Axis 2 masks ONLY
+                        # post-takeover history visibility (`mask_history=True`) without altering the incumbent!
+                        c_lin, m_lin = int(desc["c"]), int(desc["m"])
+                        lin_prior = str(desc["prior"])
+                        lin_hist = "mixed"
+                        lin_mask = bool(use_cold and cold_u < 0.50)
                     desc = dict(
                         family="hflash_linear",
                         category="hflash_linear",
@@ -2590,19 +2596,22 @@ def sample_ticket(
                         regime=f"hflash_linear_{c_lin}x{m_lin}",
                         prior=lin_prior,
                         history=lin_hist,
+                        mask_history=lin_mask,
                         exclude_families=holdout_fams,
                         seed=env_seed,
                     )
                 elif use_cold and cold_u < 0.50:
                     desc["cold_start_mask"] = True
             elif desc.get("family") == "hflash_mech" and use_cold:
+                # #512: NEVER overwrite `desc["history"]` when masking history so `00/01` and `10/11`
+                # always execute the exact same incumbent (`mixed`/`random`/`pi`/`quiet`) up to takeover!
                 if mix_profile == "v45_universal":
                     if cold_u < 0.15:
                         desc["history"] = "cold_start"
                     elif cold_u < 0.30:
-                        desc["history"] = "masked_history"
+                        desc["mask_history"] = True
                 elif cold_u < 0.50:
-                    desc["history"] = "masked_history"
+                    desc["mask_history"] = True
         return desc, action_seed
 
     # ------------------------------------------------------------------
@@ -2881,6 +2890,7 @@ def build_env(
             steps=int(steps),
             prior=init_prior,
             history=str(desc.get("history", "cold_start")),
+            mask_history=bool(desc.get("mask_history", False)),
             archive_k=k_arc,
             exclude_families=tuple(desc.get("exclude_families", ())),
         )
@@ -2899,6 +2909,7 @@ def build_env(
             steps=int(steps),
             prior=init_prior,
             history=str(desc.get("history", "mixed")),
+            mask_history=bool(desc.get("mask_history", False)),
             archive_k=k_arc,
             dv_delay_max=int(desc.get("dv_delay_max", 0)),
         )

@@ -205,6 +205,7 @@ class HflashPretrainArena:
         steps: int,
         prior: str = "full",
         history: str = "mixed",
+        mask_history: bool = False,
         archive_k: Optional[int] = None,
         guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast",
         permute_slots: bool = True,
@@ -236,6 +237,11 @@ class HflashPretrainArena:
             raise ValueError(
                 f"Unsupported history={history!r}; expected one of ('mixed', 'random', 'pi', 'quiet', 'cold_start', 'masked_history')"
             )
+        if history == "masked_history":
+            # Backward-compatible alias for (history="mixed", mask_history=True);
+            # prefer passing the original incumbent `history` plus `mask_history=True` (#512).
+            history = "mixed"
+            mask_history = True
         if int(b) < 1 or int(steps) < 1:
             raise ValueError(f"b and steps must be positive integers, got b={b}, steps={steps}")
 
@@ -256,6 +262,7 @@ class HflashPretrainArena:
         self.groups = 1
         self.prior_mode = str(prior)
         self.history_kind = str(history)
+        self.mask_history = bool(mask_history) and (self.history_kind != "cold_start")
         self.guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = guard_mode
         self.window = int(cfg.window)
         self._spec_dim = int(getattr(cfg, "spec_dim", F_SPEC))
@@ -305,9 +312,10 @@ class HflashPretrainArena:
             self.hist = full_hist[:, 0:1].expand(self.b, self.window + 1, self.c + self.m, F_REC).to(
                 device=out_dev, dtype=torch.float32
             ).clone()
-        elif self.history_kind == "masked_history":
-            # #509: identical physical plant, nseg, prehistory rollout, and takeover state `_sim_k` as `mixed`,
-            # masking ONLY policy-visible history & archive so a zero-action Hold gets bit-exact cost/fail/travel!
+        elif self.mask_history:
+            # #509/#512: identical physical plant, incumbent prehistory (`mixed`/`random`/`pi`/`quiet`),
+            # nseg, and takeover state `_sim_k`, masking ONLY policy-visible history & archive so
+            # fixed-action / zero-action Hold gets bit-exact trajectory, cost, fail, and travel!
             self.archive = None
             self.hist = full_hist[:, -1:].expand(self.b, self.window + 1, self.c + self.m, F_REC).to(
                 device=out_dev, dtype=torch.float32
@@ -763,7 +771,7 @@ class HflashPretrainArena:
             else:
                 # mixed: ~55% PRBS+LQR, ~25% PI+LQR, ~20% quiet
                 use_prbs = u_style < 0.55
-            is_quiet = (self.history_kind in ("mixed", "masked_history")) & (u_style >= 0.80)
+            is_quiet = (self.history_kind == "mixed") & (u_style >= 0.80)
             prbs_amp = torch.where(
                 use_prbs,
                 0.08 + 0.12 * torch.rand((n_b,), generator=gen, device=dev, dtype=f32),
@@ -1324,6 +1332,7 @@ class HflashLinearArena(HflashPretrainArena):
         steps: int,
         prior: str = "full",
         history: str = "cold_start",
+        mask_history: bool = False,
         archive_k: Optional[int] = None,
         guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast",
         permute_slots: bool = True,
@@ -1350,6 +1359,9 @@ class HflashLinearArena(HflashPretrainArena):
             raise ValueError(
                 f"Unsupported history={history!r}; expected one of ('mixed', 'random', 'pi', 'quiet', 'cold_start', 'masked_history')"
             )
+        if history == "masked_history":
+            history = "mixed"
+            mask_history = True
         if int(b) < 1 or int(steps) < 1:
             raise ValueError(f"b and steps must be positive integers, got b={b}, steps={steps}")
 
@@ -1370,6 +1382,7 @@ class HflashLinearArena(HflashPretrainArena):
         self.groups = 1
         self.prior_mode = str(prior)
         self.history_kind = str(history)
+        self.mask_history = bool(mask_history) and (self.history_kind != "cold_start")
         self.guard_mode = guard_mode
         self.window = int(cfg.window)
         self._spec_dim = int(getattr(cfg, "spec_dim", F_SPEC))
@@ -1392,7 +1405,8 @@ class HflashLinearArena(HflashPretrainArena):
             stock_p=stock_use,
             iz_p=iz_use,
             blind=blind_use,
-            cold_start=(history == "cold_start"),
+            cold_start=(self.history_kind == "cold_start"),
+            mask_history=self.mask_history,
             exclude_families=tuple(str(x) for x in exclude_families),
         )
 

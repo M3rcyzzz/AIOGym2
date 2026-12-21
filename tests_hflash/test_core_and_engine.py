@@ -820,7 +820,9 @@ def test_process_batch_helpers_and_slot_permutation_step():
 
     st0 = reset(batch, calm=True)
     obs0 = observe(batch, st0, k=0, units="normalized", unpaired=False)
-    assert set(obs0.keys()) == set(OBS_KEYS)
+    assert set(obs0.keys()) == set(OBS_KEYS) | {"cv_lo_active", "cv_hi_active"}
+    assert obs0["cv_lo_active"].shape == obs0["cv_lo"].shape
+    assert obs0["cv_hi_active"].shape == obs0["cv_hi"].shape
     # Action in permuted frame [mv1_move, mv0_move] = [0.5, -0.2] -> canonical mv0 gets -0.2, mv1 gets +0.5
     a_pub = torch.tensor([[0.5, -0.2], [0.5, -0.2]])
     st1, _ = step(batch, st0, a_pub, k=0, calm=True)
