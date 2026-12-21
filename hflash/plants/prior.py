@@ -521,8 +521,15 @@ class Menu(typing.NamedTuple):
 
 
 # ---------------------------------------------------------------- size & dimension helpers
-def resolve_dims(dims: Union[str, Sequence[int]]) -> tuple[int, int, int, int]:
-    """Normalize `dims` ('12x5', '24x10', '48x20', (ncv, nmv), (ncv, nmv, nd), or (ncv, nmv, nd, nq)) to (ncv, nmv, nd, nq)."""
+def parse_dims(dims: Union[str, Sequence[int]]) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
+    """Parse `dims` into `(logical_dims, storage_dims)` 4-tuples `(ncv, nmv, nd, nq)` (#528).
+
+    The linear kernel stores equal-width `(nd, nq)` buffers (`max(nd, nq)` each). When an explicit
+    4-tuple declares `nd != nq`, `logical_dims` retains the declared `(nd, nq)` capacity bounds so
+    role sampling, gains, events, and public DV rows never activate padded slots, while
+    `storage_dims` supplies the equal-width buffer layout. For equal `nd == nq` (or presets / 2- or
+    3-tuples), `logical_dims == storage_dims`.
+    """
     if isinstance(dims, str):
         if dims not in SIZES:
             raise ValueError(f"Unknown dims preset {dims!r}; expected one of {tuple(SIZES)} or a tuple")
@@ -533,18 +540,29 @@ def resolve_dims(dims: Union[str, Sequence[int]]) -> tuple[int, int, int, int]:
         if ncv < nmv or nmv < 1:
             raise ValueError(f"Invalid dims ({ncv}, {nmv}): require ncv >= nmv >= 1")
         nd = min(max(1, (2 * nmv) // 5), max(0, ncv - nmv - 1)) if ncv > nmv + 1 else (1 if ncv > nmv else 0)
-        return (ncv, nmv, nd, nd)
+        d4 = (ncv, nmv, nd, nd)
+        return d4, d4
     if len(t) == 3:
         ncv, nmv, nd = t
-        return (ncv, nmv, nd, nd)
+        if ncv < nmv or nmv < 1 or nd < 0:
+            raise ValueError(f"Invalid dims ({ncv}, {nmv}, {nd}): require ncv >= nmv >= 1 and nd >= 0")
+        d4 = (ncv, nmv, nd, nd)
+        return d4, d4
     if len(t) == 4:
         ncv, nmv, nd, nq = t
-        if nd != nq:
-            # linear_kernel computes nd = d.shape[1] // 2; keep equal slot counts
-            m = max(nd, nq)
-            return (ncv, nmv, m, m)
-        return (ncv, nmv, nd, nq)
+        if ncv < nmv or nmv < 1 or nd < 0 or nq < 0:
+            raise ValueError(f"Invalid dims ({ncv}, {nmv}, {nd}, {nq}): require ncv >= nmv >= 1 and nd, nq >= 0")
+        logical = (ncv, nmv, nd, nq)
+        m = max(nd, nq)
+        storage = (ncv, nmv, m, m)
+        return logical, storage
     raise ValueError(f"dims must have length 2, 3, or 4, got {t}")
+
+
+def resolve_dims(dims: Union[str, Sequence[int]]) -> tuple[int, int, int, int]:
+    """Normalize `dims` ('12x5', '24x10', '48x20', (ncv, nmv), (ncv, nmv, nd), or (ncv, nmv, nd, nq)) to storage `(ncv, nmv, nd, nq)`."""
+    _, storage = parse_dims(dims)
+    return storage
 
 
 def sizes_of(dims: Union[str, Sequence[int]]) -> tuple[int, int, int, int, int, int]:
@@ -1371,23 +1389,26 @@ def draw_roots(
     stock_p: Optional[float] = None,
     iz_p: Optional[float] = None,
     shape: Optional[dict[str, Any]] = None,
+    logical_dims: Optional[tuple[int, int, int, int]] = None,
 ) -> dict[str, torch.Tensor]:
     """Draw coherent physical roots for `m` episodes of `family`."""
     NCV, NMV, ND, NQ, NDQ, NU = sizes_of(dims)
+    nd_max = ND if logical_dims is None else min(ND, max(0, int(logical_dims[2])))
+    nq_max = NQ if logical_dims is None else min(NQ, max(0, int(logical_dims[3])))
     dev = r.dev
     small = (NCV, NMV) == (12, 5) or NMV <= 5
     if small:
         nm_probs = NM_P[:NMV] if NMV <= len(NM_P) else tuple(1.0 for _ in range(NMV))
         nm = (r.cat(m, nm_probs) + 1).clamp(1, NMV)
-        nd = r.randint(0, ND, m) if ND > 0 else torch.zeros(m, dtype=torch.long, device=dev)
-        nq = r.randint(0, NQ, m) if NQ > 0 else torch.zeros(m, dtype=torch.long, device=dev)
+        nd = r.randint(0, nd_max, m) if nd_max > 0 else torch.zeros(m, dtype=torch.long, device=dev)
+        nq = r.randint(0, nq_max, m) if nq_max > 0 else torch.zeros(m, dtype=torch.long, device=dev)
         nz_avail = (NCV - nm - nd).clamp_min(0)
         nz = torch.minimum(r.cat(m, NZ_P), nz_avail)
         nr = torch.where(r.bern(FAT_P, m) & (nm > 1), torch.minimum(r.cat(m, NR_P) + 1, nm - 1), torch.zeros_like(nm))
     else:
         nm = r.randint(NMV // 2 + 1, NMV, m)
-        nd = r.randint(0, ND, m) if ND > 0 else torch.zeros(m, dtype=torch.long, device=dev)
-        nq = r.randint(0, NQ, m) if NQ > 0 else torch.zeros(m, dtype=torch.long, device=dev)
+        nd = r.randint(0, nd_max, m) if nd_max > 0 else torch.zeros(m, dtype=torch.long, device=dev)
+        nq = r.randint(0, nq_max, m) if nq_max > 0 else torch.zeros(m, dtype=torch.long, device=dev)
         nz_avail = (NCV - nm - nd - 1).clamp(min=0, max=nzmax(dims))
         nz = torch.minimum((r.u(m, lo=ZONE_PER[0], hi=ZONE_PER[1]) * nm.to(F)).round().long(), nz_avail)
         nr = torch.where(
@@ -1397,14 +1418,14 @@ def draw_roots(
         )
         hs = torch.where(r.bern(THIN_P, m), r.u(m, lo=THIN_SHARE[0], hi=THIN_SHARE[1]), torch.zeros(m, dtype=F, device=dev))
 
-    # Family-specific root shaping
-    if family == "periodic_disturbance" and NDQ >= 2:
-        # Enforce nd + nq >= 2 when dimensions permit
+    # Family-specific root shaping (strictly respecting logical nd_max/nq_max bounds; #528)
+    if family == "periodic_disturbance" and (nd_max + nq_max) >= 2:
+        # Enforce nd + nq >= 2 when logical dimensions permit
         need_d = (nd + nq) < 2
-        if ND > 0:
-            nd = torch.where(need_d & (nd == 0), torch.ones_like(nd), nd)
-        if NQ > 0:
-            nq = torch.where((nd + nq) < 2, torch.full_like(nq, min(NQ, 2)) - nd.clamp_max(min(NQ, 2) - 1), nq).clamp(0, NQ)
+        if nd_max > 0:
+            nd = torch.where(need_d & (nd == 0), torch.ones_like(nd), nd).clamp(0, nd_max)
+        if nq_max > 0:
+            nq = torch.where((nd + nq) < 2, torch.full_like(nq, min(nq_max, 2)) - nd.clamp_max(min(nq_max, 2) - 1), nq).clamp(0, nq_max)
         nz = torch.minimum(nz, (NCV - nm - nd).clamp_min(0))
     elif family == "boundary_park":
         # 3 submodes: 0=one-sided zone + econ push (40%), 1=unreachable setpoint/load (35%), 2=multi-valve active (25%)
@@ -1420,8 +1441,8 @@ def draw_roots(
     elif family == "step_load_shock":
         nr = torch.zeros_like(nr)
         nz = torch.zeros_like(nz)
-        if NQ > 0:
-            nq = torch.maximum(nq, torch.ones_like(nq)).clamp(1, NQ)
+        if nq_max > 0:
+            nq = torch.maximum(nq, torch.ones_like(nq)).clamp(1, nq_max)
 
     T = r.logu(m, lo=T_RANGE[0], hi=T_RANGE[1])
     cls = r.cat(m, (0.40, 0.40, 0.20))
@@ -1492,6 +1513,8 @@ def draw_roots(
             elif q in ro and isinstance(v, (tuple, list)):
                 lo_v, hi_v = v
                 ro[q] = lo_v + (ro[q] - lo_v) % (hi_v - lo_v + 1) if ro[q].dtype == torch.long else ro[q].clamp(lo_v, hi_v)
+        ro["nd"] = ro["nd"].clamp(0, nd_max)
+        ro["nq"] = ro["nq"].clamp(0, nq_max)
         ro["nr"] = torch.minimum(ro["nr"], (ro["nm"] - 1).clamp_min(0))
         ro["nz"] = torch.minimum(ro["nz"], (NCV - ro["nm"] - ro["nd"]).clamp_min(0))
     return ro
@@ -1508,6 +1531,7 @@ def draw_plant(
     iz_p: Optional[float] = None,
     shape: Optional[dict[str, Any]] = None,
     family_opts: Optional[dict[str, Any]] = None,
+    logical_dims: Optional[tuple[int, int, int, int]] = None,
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor, dict[str, torch.Tensor]]:
     """Generate `m` plants at commissioning for `family`."""
     NCV, NMV, ND, NQ, NDQ, NU = sizes_of(dims)
@@ -1516,7 +1540,11 @@ def draw_plant(
     ar = torch.arange(NCV, device=dev)
     am = torch.arange(NMV, device=dev)
     au = torch.arange(NU, device=dev)
-    ro = draw_roots(r, m, dims, family=family, stock_p=stock_p, iz_p=iz_p, shape=shape) if roots is None else roots
+    ro = (
+        draw_roots(r, m, dims, family=family, stock_p=stock_p, iz_p=iz_p, shape=shape, logical_dims=logical_dims)
+        if roots is None
+        else roots
+    )
 
     nm, nd, nq, nz, nr = ro["nm"], ro["nd"], ro["nq"], ro["nz"], ro["nr"]
     T, rth, arch, linear, rich, geo, store = ro["T"], ro["rth"], ro["arch"], ro["linear"], ro["rich"], ro["geo"], ro["store"]
@@ -1611,9 +1639,9 @@ def draw_plant(
         if multi:
             Kd = Kd * torch.where(same[:, :, NMV:], torch.ones_like(Kd), (dist[:, :, NMV:] > 0).to(F) * byunit(reach_, rb)[:, :, NMV:] / DOWN_GAIN[1])
         if family == "step_load_shock" and NQ > 0:
-            # Guarantee every step_load_shock plant has at least one strong unmeasured load path into a tracked CV
+            # Guarantee every step_load_shock plant with active unmeasured slot has a strong load path into a tracked CV
             u_trk_max = (Kd[:, :, ND:] * (trk * (~rs0).to(F))[:, :, None]).abs().amax((1, 2))
-            weak_u = u_trk_max < 0.08
+            weak_u = (u_trk_max < 0.08) & (dact[:, ND:].sum(1) > 0)
             if bool(weak_u.any()):
                 t_row = r.one_of((trk > 0) & (~rs0)).to(F)
                 boost = (r.sign(m) * U(m, lo=0.18, hi=0.40))[:, None] * t_row
@@ -2204,9 +2232,20 @@ def draw_start(
     iz_p: Optional[float] = None,
     shape: Optional[dict[str, Any]] = None,
     family_opts: Optional[dict[str, Any]] = None,
+    logical_dims: Optional[tuple[int, int, int, int]] = None,
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor, dict[str, torch.Tensor]]:
     """Rejection-sample `n` 100%-operable commissioning plants while preserving root distributions."""
-    p, tgt, ro = draw_plant(r, n, dims=dims, family=family, stock_p=stock_p, iz_p=iz_p, shape=shape, family_opts=family_opts)
+    p, tgt, ro = draw_plant(
+        r,
+        n,
+        dims=dims,
+        family=family,
+        stock_p=stock_p,
+        iz_p=iz_p,
+        shape=shape,
+        family_opts=family_opts,
+        logical_dims=logical_dims,
+    )
     ok, info = operable_interior(p, tgt)
     ok = ok & _paired_ok(r, p, info, ok)
     for _ in range(rounds):
@@ -2223,7 +2262,17 @@ def draw_start(
                     opts_b[k_o] = v_o[bad].repeat_interleave(cand)
                 else:
                     opts_b[k_o] = v_o
-        pn, tn, _ = draw_plant(rb, nb * cand, ro_b, dims, family=family, stock_p=stock_p, iz_p=iz_p, family_opts=opts_b)
+        pn, tn, _ = draw_plant(
+            rb,
+            nb * cand,
+            ro_b,
+            dims,
+            family=family,
+            stock_p=stock_p,
+            iz_p=iz_p,
+            family_opts=opts_b,
+            logical_dims=logical_dims,
+        )
         okc, infc = operable_interior(pn, tn)
         okc = (okc & _paired_ok(rb, pn, infc, okc)).view(nb, cand)
         pick = torch.arange(nb, device=r.dev) * cand + okc.to(F).argmax(1)
@@ -3199,6 +3248,7 @@ def draw_episode(
     iz_p: Optional[float] = None,
     shape: Optional[dict[str, Any]] = None,
     family_opts: Optional[dict[str, Any]] = None,
+    logical_dims: Optional[tuple[int, int, int, int]] = None,
 ):
     """Build complete verified `(segs, tgts, infos, seg_k, kinds, delay, ramp, tgt_ramp, field)` for one family slice."""
     dev = r.dev
@@ -3234,6 +3284,7 @@ def draw_episode(
             iz_p=iz_p,
             shape=shape,
             family_opts=family_opts,
+            logical_dims=logical_dims,
         )
         # Draw field early so periodic_disturbance can reserve `u_peak` before scheduling events!
         field, u_peak = draw_field(r.fork(), p, info, family=family)
@@ -3788,8 +3839,10 @@ def _build_single_family(
     after_tail: Optional[dict[str, Any]],
     row_perm_override: Optional[torch.Tensor] = None,
     mv_perm_override: Optional[torch.Tensor] = None,
+    logical_dims: Optional[tuple[int, int, int, int]] = None,
 ) -> ProcessBatch:
     NCV, NMV, ND, NQ, NDQ, NU = sizes_of(dims)
+    eff_logical_dims = tuple(logical_dims) if logical_dims is not None else tuple(dims)
     keep: dict[str, Any] = {}
     segs, tgts, infos, seg_k, kinds, delay, ramp, tgt_ramp, field, start_parked = draw_episode(
         r,
@@ -3805,6 +3858,7 @@ def _build_single_family(
         iz_p=iz_p,
         shape=shape,
         family_opts=family_opts,
+        logical_dims=eff_logical_dims,
     )
     if quiet:
         field = {k_: torch.zeros_like(v_) for k_, v_ in field.items()}
@@ -4000,6 +4054,7 @@ def _build_single_family(
     keep.update(
         window=window_idx,
         dims=dims,
+        logical_dims=eff_logical_dims,
         nseg=nseg,
         dmax=dmax,
         exc_p=exc_p,
@@ -4041,6 +4096,8 @@ def _build_single_family(
         meta=dict(
             family=family,
             window=window_idx,
+            logical_dims=list(eff_logical_dims),
+            storage_dims=list(dims),
             tail=keep,
             start_parked=start_parked.cpu(),
             segs_cpu=segs,
@@ -4280,7 +4337,7 @@ def build(
     """
     if n < 1:
         raise ValueError(f"n must be >= 1, got {n}")
-    dims_4 = resolve_dims(dims)
+    logical_dims_4, dims_4 = parse_dims(dims)
     r = Rng(seed, device="cpu", dtype=F)
 
     if family is not None and mixture is not None:
@@ -4317,6 +4374,7 @@ def build(
             shape=shape,
             family_opts=family_opts,
             after_tail=None,
+            logical_dims=logical_dims_4,
         )
         mech_sum = _build_mechanism_summary(out_single, dims_4)
         out_single.meta["recipe"] = {
@@ -4324,6 +4382,8 @@ def build(
             "raw_weights": {fam: 1.0},
             "normalized_weights": {fam: 1.0},
             "dims": list(dims_4),
+            "logical_dims": list(logical_dims_4),
+            "storage_dims": list(dims_4),
             "require_mechanisms": bool(require_mechanisms),
             "family_spec": dict(FAMILY_SPECS[fam]),
         }
@@ -4380,6 +4440,7 @@ def build(
             shape=shape,
             family_opts=family_opts,
             after_tail=None,
+            logical_dims=logical_dims_4,
         )
         sub_batches.append(sub_b)
         idx_parts.append(idx)
@@ -4390,12 +4451,16 @@ def build(
     inv_order[cat_idx] = torch.arange(n, dtype=torch.long)
     out = concat_batches(sub_batches, order=inv_order.to(torch.device(device)))
     out.meta["mixture"] = mixture if isinstance(mixture, str) else dict(raw_weights)
+    out.meta["logical_dims"] = list(logical_dims_4)
+    out.meta["storage_dims"] = list(dims_4)
     mech_sum = _build_mechanism_summary(out, dims_4)
     out.meta["recipe"] = {
         "requested_mixture": mixture if isinstance(mixture, str) else dict(raw_weights),
         "raw_weights": dict(raw_weights),
         "normalized_weights": dict(norm_weights),
         "dims": list(dims_4),
+        "logical_dims": list(logical_dims_4),
+        "storage_dims": list(dims_4),
         "require_mechanisms": bool(require_mechanisms),
     }
     out.meta["mechanism_summary"] = mech_sum
@@ -4498,6 +4563,7 @@ def next_window(
                     after_tail=tl,
                     row_perm_override=tl["row_perm"],
                     mv_perm_override=tl["mv_perm"],
+                    logical_dims=tl.get("logical_dims"),
                 )
             )
         return concat_batches(sub_next, order=order.to(batch.device) if order is not None else None)
@@ -4530,6 +4596,7 @@ def next_window(
         after_tail=tl,
         row_perm_override=tl["row_perm"],
         mv_perm_override=tl["mv_perm"],
+        logical_dims=tl.get("logical_dims"),
     )
 
 
@@ -4684,6 +4751,7 @@ __all__ = [
     "next_window",
     "operable_interior",
     "optimum",
+    "parse_dims",
     "resolve_dims",
     "sizes",
     "sizes_of",

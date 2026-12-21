@@ -566,3 +566,244 @@ def test_526_freeze_pack_no_silent_backend_fallback(tmp_path: Path, monkeypatch)
     with pytest.raises(RuntimeError, match="injected freeze_mech failure"):
         freeze_pack([q], tmp_path / "fail.npz", use_mech_builder=True)
 
+
+# ==============================================================================
+# Issue #528: logical (nd, nq) capacity bounds vs visibility-only blind control
+# ==============================================================================
+def test_528_logical_disturbance_bounds_and_visibility_control():
+    """Exact #528 reproducer: logical (nd, nq) caps physical active channels before equal-width storage."""
+    baseline = None
+    for nd, nq in [(2, 2), (0, 2), (1, 2), (2, 0), (2, 1)]:
+        batches, m = compile_batch(SuiteRecipe("asym", "prior", (12, 5, nd, nq), 16, seed=41, family="standard_v2"))
+        b = batches[0]
+        o = observe(b, reset(b), 0)
+        dv = (o["cv_is_dv"] > 0) & (o["cv_mask"] > 0)
+        visible = dv & (o["cv_known"] > 0)
+        act = b.c["dact"] > 0
+        act_dv = act[:, : b.nd]
+        act_nq = act[:, b.nd :]
+        over_nd = int((act_dv.sum(1) > nd).sum())
+        over_nq = int((act_nq.sum(1) > nq).sum())
+        assert over_nd == 0, f"Declared nd={nd} violated on {over_nd} units"
+        assert over_nq == 0, f"Declared nq={nq} violated on {over_nq} units"
+        assert m["resolved"]["logical_dims"] == [12, 5, nd, nq]
+        assert m["resolved"]["storage_dims"] == [12, 5, max(nd, nq), max(nd, nq)]
+
+        if nd == 0:
+            assert int(act_dv.sum()) == 0
+            assert int(dv.sum()) == 0
+            assert int(visible.sum()) == 0
+            assert int(act_nq.sum()) > 0
+        if nq == 0:
+            assert int(act_nq.sum()) == 0
+            assert int(act_dv.sum()) > 0
+        if baseline is None:
+            baseline = b
+        else:
+            assert not torch.equal(act, baseline.c["dact"] > 0), f"({nd},{nq}) duplicated (2,2) dact!"
+
+    # step_load_shock with nq=0 must NEVER write gain into inactive unmeasured load columns
+    b_sls = PR.build(8, seed=41, dims=(12, 5, 2, 0), family="step_load_shock", device="cpu")
+    assert int((b_sls.c["dact"][:, b_sls.nd :] > 0).sum()) == 0
+    K0 = b_sls.params(torch.zeros(b_sls.n, dtype=torch.long))["K"]
+    assert float(K0[:, :, b_sls.nmv + b_sls.nd :].abs().max()) == 0.0
+
+    # Visibility-only control (blind=False vs blind=True on identical (12,5,2,2)): 0.0 physics diff!
+    b_vis = PR.build(8, seed=41, dims=(12, 5, 2, 2), family="standard_v2", blind=False, device="cpu")
+    b_bld = PR.build(8, seed=41, dims=(12, 5, 2, 2), family="standard_v2", blind=True, device="cpu")
+    assert torch.equal(b_vis.P, b_bld.P)
+    assert torch.equal(b_vis.T, b_bld.T)
+    assert torch.equal(b_vis.c["dact"], b_bld.c["dact"])
+    o_vis = observe(b_vis, reset(b_vis), 0)
+    o_bld = observe(b_bld, reset(b_bld), 0)
+    assert int(((o_vis["cv_is_dv"] > 0) & (o_vis["cv_mask"] > 0)).sum()) > 0
+    assert int(((o_bld["cv_is_dv"] > 0) & (o_bld["cv_mask"] > 0)).sum()) == 0
+    r_vis = PublicRunner().run(b_vis, _ZeroHold(), steps=64)
+    r_bld = PublicRunner().run(b_bld, _ZeroHold(), steps=64)
+    assert float((r_vis.unit_losses - r_bld.unit_losses).abs().max()) == 0.0
+    assert torch.equal(r_vis.final_state.yt, r_bld.final_state.yt)
+    assert torch.equal(r_vis.final_state.u, r_bld.final_state.u)
+
+
+# ==============================================================================
+# Issue #527: CompiledTask enforces TaskSpec across runner, VecEnv, SingleEnv, freeze/load
+# ==============================================================================
+def test_527_compiled_task_end_to_end_v1_v3_envs_freeze_and_guards(tmp_path: Path):
+    """Exact #527 4-line contract across v1 & v3, conflict rejection, multi-window guard, mech & legacy packs."""
+    from hflash.compose import CompiledTask, compile_task, load_task
+
+    def _view(obs):
+        val = lambda k: int(torch.count_nonzero(obs[k])) if k in obs else None  # noqa: E731
+        return dict(keys=len(obs), pairs=val("pairing"), directions=val("gain_sign"), known=val("mv_ach_known"))
+
+    class _AuditHold:
+        def reset(self, spec):
+            self.calls = 0
+            self.units = spec.units
+            self.paired = spec.paired
+
+        def act(self, obs):
+            if self.calls == 0:
+                self.observed = _view(obs)
+            self.calls += 1
+            return torch.zeros_like(obs["mv_pos"])
+
+    for obs_ver, exp_keys in (("v1", 26), ("v3", 34)):
+        task = TaskSpec(obs_version=obs_ver, unpaired=True, units="physical", horizon=96)
+        recipe = SuiteRecipe(
+            "local-demo",
+            "prior",
+            (12, 5, 1, 1),
+            8,
+            seed=1,
+            family="constraint_conflict_cascade",
+            task=task,
+        )
+        job = compile_task(recipe)
+        assert isinstance(job, CompiledTask)
+
+        # 1. job.run(controller)
+        ctl = _AuditHold()
+        score = job.run(ctl)
+        assert ctl.units == "physical"
+        assert ctl.paired is False
+        assert ctl.calls == 96
+        assert ctl.observed["keys"] == exp_keys
+        assert ctl.observed["pairs"] == 0 and ctl.observed["directions"] == 0
+        if obs_ver == "v1":
+            assert ctl.observed["known"] is None
+        else:
+            assert ctl.observed["known"] is not None
+        assert score.task_audit["obs_version"] == obs_ver
+        assert score.task_audit["units"] == "physical"
+        assert score.task_audit["unpaired"] is True
+        assert score.task_audit["steps_per_window"] == 96
+        assert len(score.task_audit["valid_steps_per_unit"]) == 8
+
+        # 2. job.make_vec() & job.make() inherit exact task without copying params
+        env = job.make_vec(tensors=True)
+        o_vec, _ = env.reset()
+        assert env.units == "physical" and env.horizon == 96 and env.unpaired is True and env.obs_version == obs_ver
+        assert _view(o_vec) == ctl.observed
+
+        s_env = job.make(unit=0)
+        o_s, _ = s_env.reset()
+        assert s_env.units == "physical" and s_env.horizon == 96 and s_env.unpaired is True and s_env.obs_version == obs_ver
+        assert len(o_s) == exp_keys
+        assert int(np.count_nonzero(o_s["pairing"])) == 0 and int(np.count_nonzero(o_s["gain_sign"])) == 0
+
+        # Bare make_vec(unpaired_batch) must NEVER leak pairing either
+        bare_env = hflash.make_vec(job.batches[0], tensors=True)
+        bare_obs, _ = bare_env.reset()
+        assert bare_env.unpaired is True
+        assert int(torch.count_nonzero(bare_obs["pairing"])) == 0
+        assert int(torch.count_nonzero(bare_obs["gain_sign"])) == 0
+
+        # 3. load_task(job.freeze(path)).run(controller) -> exact 0.0 diff!
+        frozen_p = job.freeze(tmp_path / f"task_{obs_ver}.npz")
+        reloaded = load_task(frozen_p)
+        assert reloaded.legacy_bare_pack is False
+        assert reloaded.unknown_fields == ()
+        assert reloaded.task == task
+        ctl2 = _AuditHold()
+        same = reloaded.run(ctl2)
+        assert ctl2.units == "physical" and ctl2.calls == 96 and ctl2.observed == ctl.observed
+        assert float((same.unit_losses - score.unit_losses).abs().max()) == 0.0
+        assert torch.equal(same.first_event_step, score.first_event_step)
+
+    # 4. Conflicting consumer overrides MUST raise ValueError (never silently widen permissions/horizon)
+    v1_job = compile_task(
+        SuiteRecipe(
+            "guard-demo",
+            "prior",
+            (4, 2, 1, 1),
+            4,
+            seed=7,
+            family="standard_v2",
+            task=TaskSpec(obs_version="v1", unpaired=True, units="physical", horizon=96),
+        )
+    )
+    with pytest.raises(ValueError, match="Conflicting task override"):
+        v1_job.run(_AuditHold(), steps=720)
+    with pytest.raises(ValueError, match="Conflicting task override"):
+        v1_job.make_vec(unpaired=False)
+    with pytest.raises(ValueError, match="Conflicting task override"):
+        v1_job.make_vec(obs_version="v3")
+    with pytest.raises(ValueError, match="Conflicting task override"):
+        v1_job.make(units="normalized")
+
+    # Explicit unscored experimental variant works cleanly
+    exp_job = v1_job.with_experiment_task(TaskSpec(obs_version="v3", unpaired=False, units="normalized", horizon=64))
+    assert exp_job.manifest["counts_in_overall"] is False
+    assert exp_job.task.obs_version == "v3" and exp_job.task.horizon == 64
+
+    # 5. Multi-window truncated horizon guard: n_windows=2 with horizon=96 MUST be rejected!
+    with pytest.raises(ValueError, match="horizon == 720"):
+        compile_task(
+            SuiteRecipe(
+                "bad-mw",
+                "prior",
+                (4, 2, 1, 1),
+                2,
+                seed=7,
+                family="standard_v2",
+                task=TaskSpec(horizon=96, n_windows=2),
+            )
+        )
+    b_w0 = PR.build(2, seed=7, dims=(4, 2, 1, 1), family="standard_v2")
+    b_w1 = PR.next_window(b_w0)
+    with pytest.raises(ValueError, match="steps == 720"):
+        PublicRunner(strict_window_horizon=True).run([b_w0, b_w1], _ZeroHold(), steps=96)
+    trunc_res = PublicRunner().run([b_w0, b_w1], _ZeroHold(), steps=16)
+    assert trunc_res.task_audit["truncated_multi_window"] is True
+    trunc_env = hflash.make_vec(b_w0, horizon=96)
+    trunc_env.reset()
+    with pytest.raises(ValueError, match="horizon == 720"):
+        trunc_env.resume_next_window()
+
+    # Valid 2-window (horizon=720) CompiledTask runs and roundtrips freeze -> load_task with 0.0 diff
+    mw_job = compile_task(
+        SuiteRecipe(
+            "ok-mw",
+            "prior",
+            (4, 2, 1, 1),
+            2,
+            seed=7,
+            family="standard_v2",
+            task=TaskSpec(obs_version="v1", unpaired=True, units="physical", horizon=720, n_windows=2),
+        )
+    )
+    mw_res = mw_job.run(_ZeroHold())
+    mw_re = load_task(mw_job.freeze(tmp_path / "ok_mw.npz")).run(_ZeroHold())
+    assert mw_res.window_losses.shape == (2, 2)
+    assert float((mw_res.window_losses - mw_re.window_losses).abs().max()) == 0.0
+
+    # 6. Mechanistic CompiledTask roundtrips through mech_builder backend preserving task_contract
+    mech_job = compile_task(
+        SuiteRecipe(
+            "mech-demo",
+            "mech",
+            (4, 2, 0, 0),
+            2,
+            seed=41,
+            plants=("qtank",),
+            task=TaskSpec(obs_version="v1", unpaired=True, units="physical", horizon=64),
+        )
+    )
+    mech_res = mech_job.run(_ZeroHold())
+    mech_p = mech_job.freeze(tmp_path / "mech_task.npz", use_mech_builder=True)
+    mech_loaded = load_task(mech_p)
+    assert mech_loaded.legacy_bare_pack is False
+    assert mech_loaded.task == mech_job.task
+    mech_re = mech_loaded.run(_ZeroHold())
+    assert float((mech_res.unit_losses - mech_re.unit_losses).abs().max()) == 0.0
+
+    # 7. Legacy bare pack without task_contract loads with explicit unknown_fields disclosure
+    bare_p = tmp_path / "legacy_bare.npz"
+    freeze_pack([b_w0], bare_p, suite_name="legacy-bare")
+    leg = load_task(bare_p)
+    assert leg.legacy_bare_pack is True
+    assert "horizon" in leg.unknown_fields and "obs_version" in leg.unknown_fields and "units" in leg.unknown_fields
+    assert hflash.compile_task is compile_task and hflash.load_task is load_task
+
+

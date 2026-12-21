@@ -218,6 +218,7 @@ class SinglePlantEnv(EnvBase):
         if self._fixed_batch is not None:
             if self._fixed_batch.n != 1:
                 raise ValueError(f"SinglePlantEnv requires a batch of n=1, got n={self._fixed_batch.n}")
+            self.unpaired = bool(self.unpaired or self._fixed_batch.meta.get("unpaired", False))
             self._kind, self._spec = "fixed", {}
             self.ncv, self.nmv = self._fixed_batch.ncv, self._fixed_batch.nmv
         else:
