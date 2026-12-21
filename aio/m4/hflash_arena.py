@@ -466,29 +466,29 @@ class HflashPretrainArena:
                 is_lo_only = is_zone & lo_act_b & (~hi_act_b)
                 is_hi_only = is_zone & (~lo_act_b) & hi_act_b
                 is_os = is_lo_only | is_hi_only
-                if bool(is_os.any()):
-                    act_b_raw = torch.where(is_lo_only, cv_lo, cv_hi)
-                    tol_safe = cv_tol.clamp_min(1e-12)
-                    need_os = (~os_init) & is_os
-                    cv_prev_raw = obs.get("cv_prev")
-                    cv_prev_t = cv_prev_raw.to(device=dev, dtype=f64) if cv_prev_raw is not None else cv_value
-                    rel_cur = (cv_value - act_b_raw) / tol_safe
-                    os_val_init = torch.where(known_b, rel_cur, torch.zeros_like(rel_cur))
-                    os_val_cont = torch.where(known_b, os_val_prev + (cv_value - cv_prev_t) / tol_safe, os_val_prev)
-                    os_val = torch.where(need_os, os_val_init, os_val_cont)
-                    os_b = torch.where(
-                        need_os,
-                        torch.zeros_like(os_val),
-                        torch.where(known_b, os_val - rel_cur, os_bound_prev),
-                    )
-                    os_init = os_init | need_os
-                    os_val_prev = torch.where(is_os, os_val, os_val_prev)
-                    os_bound_prev = torch.where(is_os, os_b, os_bound_prev)
-                    val_norm = torch.where(is_os, os_val, val_norm) * cv_mask
-                    ref_cv = torch.where(is_os, os_b, ref_cv)
-                    tol_cv = torch.where(is_os, torch.ones_like(tol_cv), tol_cv) * cv_mask
-                    lo_cv_norm = torch.where(is_lo_only, os_b, torch.where(is_hi_only, torch.full_like(lo_cv_norm, -16.0), lo_cv_norm))
-                    hi_cv_norm = torch.where(is_hi_only, os_b, torch.where(is_lo_only, torch.full_like(hi_cv_norm, 16.0), hi_cv_norm))
+                # Branchless zero-sync one-sided update (avoids per-tick CUDA->CPU sync stall)
+                act_b_raw = torch.where(is_lo_only, cv_lo, cv_hi)
+                tol_safe = cv_tol.clamp_min(1e-12)
+                need_os = (~os_init) & is_os
+                cv_prev_raw = obs.get("cv_prev")
+                cv_prev_t = cv_prev_raw.to(device=dev, dtype=f64) if cv_prev_raw is not None else cv_value
+                rel_cur = (cv_value - act_b_raw) / tol_safe
+                os_val_init = torch.where(known_b, rel_cur, torch.zeros_like(rel_cur))
+                os_val_cont = torch.where(known_b, os_val_prev + (cv_value - cv_prev_t) / tol_safe, os_val_prev)
+                os_val = torch.where(need_os, os_val_init, os_val_cont)
+                os_b = torch.where(
+                    need_os,
+                    torch.zeros_like(os_val),
+                    torch.where(known_b, os_val - rel_cur, os_bound_prev),
+                )
+                os_init = os_init | need_os
+                os_val_prev = torch.where(is_os, os_val, os_val_prev)
+                os_bound_prev = torch.where(is_os, os_b, os_bound_prev)
+                val_norm = torch.where(is_os, os_val, val_norm) * cv_mask
+                ref_cv = torch.where(is_os, os_b, ref_cv)
+                tol_cv = torch.where(is_os, torch.ones_like(tol_cv), tol_cv) * cv_mask
+                lo_cv_norm = torch.where(is_lo_only, os_b, torch.where(is_hi_only, torch.full_like(lo_cv_norm, -16.0), lo_cv_norm))
+                hi_cv_norm = torch.where(is_hi_only, os_b, torch.where(is_lo_only, torch.full_like(hi_cv_norm, 16.0), hi_cv_norm))
 
         z_cv = torch.zeros((n_b, c), device=dev, dtype=f64)
         row_cv = torch.stack(
@@ -1017,6 +1017,34 @@ class HflashPretrainArena:
         self.dead = still_bad.to(device=out_dev, dtype=torch.bool)
         self.pre_dead_mask = self.dead.clone()
         return full_hist, spec_t, prior_t, dt_out
+
+    def to(self, device: Any) -> "HflashPretrainArena":
+        """Move a CPU-prefetched arena (ProcessBatch, SimState, and all tensor buffers) onto `device` in-place."""
+        out_dev = torch.device(device)
+        sim_dev = out_dev if out_dev.type in ("cpu", "cuda") else torch.device("cpu")
+        if self._sim_dev == sim_dev and self._out_dev == out_dev:
+            return self
+        self._batch = self._batch.to(sim_dev)
+        self._state = self._state.to(sim_dev)
+        self._sim_dev = sim_dev
+        self._out_dev = out_dev
+        self.dev = device
+        sim_attrs = {
+            "_cv_tol0",
+            "_cv_tol0_init",
+            "_cum_tgt_shift",
+            "_os_val_prev",
+            "_os_bound_prev",
+            "_os_init",
+            "_mv_slew_nom0",
+            "_mv_pos_f0",
+            "_mv_norm_init",
+        }
+        for name, val in list(vars(self).items()):
+            if isinstance(val, torch.Tensor):
+                target_d = sim_dev if name in sim_attrs else out_dev
+                setattr(self, name, val.to(device=target_d, non_blocking=True))
+        return self
 
     def fork(self, groups: int) -> None:
         """Clone `ProcessBatch`, `SimState`, and all batched tensors across `groups` sibling forks.

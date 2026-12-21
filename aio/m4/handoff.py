@@ -322,7 +322,10 @@ def _coerce_event(ev: Union[Event, Mapping[str, Any]]) -> Event:
     if isinstance(ev, Event):
         return ev
     if isinstance(ev, Mapping):
-        return Event(**ev)
+        d = dict(ev)
+        if "arrival" not in d and "sample" in d:
+            d["arrival"] = d["sample"]
+        return Event(**d)
     raise TypeError(f"Expected Event or mapping, got {type(ev).__name__}")
 
 
@@ -427,8 +430,16 @@ def _materialize_row(
     latest: Mapping[tuple[str, str], Event],
     now: float,
     dt: float,
+    *,
+    prev_accepted: Optional[Mapping[str, float]] = None,
+    prev_requested: Optional[Mapping[str, float]] = None,
 ) -> tuple[list[list[float]], list[str]]:
-    """Materialize one causal `(N, 10)` record row and its list of gate issues at `now`."""
+    """Materialize one causal `(N, 10)` record row and its list of gate issues at `now`.
+
+    Minimal self-derived site interface: when the site omits `requested_fraction`, automatically
+    uses AIO's own remembered last closed-loop action (`prev_requested`) or derives
+    `clip((accepted[t] - accepted[t-1]) / step, -1, 1)` from consecutive accepted MV values.
+    """
     rows: list[list[float]] = []
     issues: list[str] = []
     for p in fields:
@@ -455,6 +466,14 @@ def _materialize_row(
             q, ok, age = read("accepted", p.center)
             act, seen, _ = read("actual", q)
             request, valid, _ = read("requested_fraction")
+            if valid:
+                req_eff = request
+            elif prev_requested is not None and p.name in prev_requested:
+                req_eff = max(-1.0, min(1.0, float(prev_requested[p.name])))
+            elif prev_accepted is not None and p.name in prev_accepted and ok and p.step > 0.0:
+                req_eff = max(-1.0, min(1.0, (q - float(prev_accepted[p.name])) / float(p.step)))
+            else:
+                req_eff = 0.0
             auth, yes, _ = read("authority")
             ack, confirmed, _ = read("ack")
             auth_f = float(auth == 1 and yes == 1)
@@ -469,7 +488,7 @@ def _materialize_row(
                     p.norm(q),
                     ok,
                     age,
-                    request if valid else 0.0,
+                    req_eff,
                     (q - act) / p.half,
                     seen,
                     sat * seen,
@@ -666,6 +685,7 @@ def _asof_with_state(
     states: list[SignalState] = []
     cursor = 0
     latest: dict[tuple[str, str], Event] = {}
+    prev_accepted: dict[str, float] = {}
     for k in range(n):
         now = start + k * dt
         while cursor < len(ordered) and ordered[cursor].arrival <= now:
@@ -674,7 +694,17 @@ def _asof_with_state(
             key = (e.tag, e.kind)
             if key not in latest or latest[key].sample <= e.sample:
                 latest[key] = e
-        rows, issues = _materialize_row(fields, latest, now, dt)
+        rows, issues = _materialize_row(fields, latest, now, dt, prev_accepted=prev_accepted)
+        for p in fields:
+            if p.role not in ("cv", "dv"):
+                ev_acc = latest.get((p.name, "accepted"))
+                if (
+                    ev_acc is not None
+                    and ev_acc.good
+                    and math.isfinite(ev_acc.v)
+                    and (now - ev_acc.sample) <= p.seconds_stale
+                ):
+                    prev_accepted[p.name] = float(ev_acc.v)
         tape.append(rows)
         gates.append(issues)
         if collect_states:
@@ -1155,6 +1185,7 @@ class AIO:
         device: Optional[Union[str, torch.device]] = None,
         *,
         canonical_cv_range: bool = False,
+        closed_loop: bool = False,
     ) -> None:
         self.net = net.eval()
         if device is not None:
@@ -1164,6 +1195,7 @@ class AIO:
             self.device = next(self.net.parameters()).device
         self.cfg = self.net.cfg
         self.canonical_cv_range: bool = bool(canonical_cv_range)
+        self.closed_loop: bool = bool(closed_loop)
         self._initialized: bool = False
         self._fields: list[Channel] = []
         self._role: dict[str, str] = {}
@@ -1177,6 +1209,10 @@ class AIO:
         self._last_now_s: float = 0.0
         self._last_issues: list[str] = []
         self._last_decision: Optional[dict[str, Any]] = None
+        self._prev_accepted: dict[str, float] = {}
+        self._cur_accepted: dict[str, float] = {}
+        self._prev_requested: dict[str, float] = {}
+        self._cur_requested: dict[str, float] = {}
         self._hist: Optional[torch.Tensor] = None
         self._archive_edges: Optional[torch.Tensor] = None
         self._archive_end_times_s: Optional[torch.Tensor] = None
@@ -1241,6 +1277,10 @@ class AIO:
         self._last_now_s = 0.0
         self._last_issues = []
         self._last_decision = None
+        self._prev_accepted = {}
+        self._cur_accepted = {}
+        self._prev_requested = {}
+        self._cur_requested = {}
         self._hist = None
         self._archive_edges = None
         self._archive_end_times_s = None
@@ -1539,6 +1579,14 @@ class AIO:
         self._last_now_s = end_now
         self._last_issues = last_issues
         self._last_decision = None
+        self._prev_accepted: dict[str, float] = {}
+        self._cur_accepted: dict[str, float] = {}
+        for p in fields[nc:]:
+            ev_acc = latest.get((p.name, "accepted"))
+            if ev_acc is not None and ev_acc.good and math.isfinite(ev_acc.v):
+                self._cur_accepted[p.name] = float(ev_acc.v)
+        self._prev_requested: dict[str, float] = {}
+        self._cur_requested: dict[str, float] = {}
         self._hist = cur
         self._archive_edges = arc_edges
         self._archive_end_times_s = arc_end_times_t
@@ -1908,7 +1956,14 @@ class AIO:
                     for e in ordered:
                         if e.arrival <= t_now:
                             _merge_event(new_latest, new_unverified, e)
-                    rows, issues_raw = _materialize_row(self._fields, new_latest, t_now, self._dt)
+                    rows, issues_raw = _materialize_row(
+                        self._fields,
+                        new_latest,
+                        t_now,
+                        self._dt,
+                        prev_accepted=self._prev_accepted,
+                        prev_requested=self._prev_requested,
+                    )
                     if new_unverified:
                         issues_raw.extend(_unverified_issues(new_unverified))
                     issues = sorted(set(issues_raw))
@@ -1943,6 +1998,8 @@ class AIO:
                     ctx_cur = self._ctx
                     tick_cur = self._tick
                     cursor = 0
+                    prev_acc_cur = dict(self._cur_accepted)
+                    prev_req_cur = dict(self._cur_requested) if n_steps == 1 else {}
                     # Advance missed intermediate grid slots strictly causally (arrival <= t_mid),
                     # matching `asof()` and preserving context refresh phase without emitting past actions (#468).
                     for step_i in range(1, n_steps):
@@ -1950,7 +2007,22 @@ class AIO:
                         while cursor < len(ordered) and ordered[cursor].arrival <= t_mid:
                             _merge_event(new_latest, new_unverified, ordered[cursor])
                             cursor += 1
-                        mid_rows, _ = _materialize_row(self._fields, new_latest, t_mid, self._dt)
+                        mid_rows, _ = _materialize_row(
+                            self._fields,
+                            new_latest,
+                            t_mid,
+                            self._dt,
+                            prev_accepted=prev_acc_cur,
+                        )
+                        for p in self._fields[self._nc :]:
+                            ev_acc = new_latest.get((p.name, "accepted"))
+                            if (
+                                ev_acc is not None
+                                and ev_acc.good
+                                and math.isfinite(ev_acc.v)
+                                and (t_mid - ev_acc.sample) <= p.seconds_stale
+                            ):
+                                prev_acc_cur[p.name] = float(ev_acc.v)
                         mid_t = torch.tensor(mid_rows, device=self.device, dtype=torch.float32)
                         if not torch.isfinite(mid_t).all():
                             raise ValueError("nonfinite")
@@ -1968,7 +2040,14 @@ class AIO:
                         _merge_event(new_latest, new_unverified, ordered[cursor])
                         cursor += 1
 
-                    rows, issues_raw = _materialize_row(self._fields, new_latest, t_now, self._dt)
+                    rows, issues_raw = _materialize_row(
+                        self._fields,
+                        new_latest,
+                        t_now,
+                        self._dt,
+                        prev_accepted=prev_acc_cur,
+                        prev_requested=prev_req_cur,
+                    )
                     if new_unverified:
                         issues_raw.extend(_unverified_issues(new_unverified))
                     issues = sorted(set(issues_raw))
@@ -1982,6 +2061,19 @@ class AIO:
                     self._unverified = new_unverified
                     self._last_now_s = t_now
                     self._last_issues = list(issues)
+                    self._prev_accepted = prev_acc_cur
+                    self._prev_requested = prev_req_cur
+                    cur_acc_now = dict(prev_acc_cur)
+                    for p in self._fields[self._nc :]:
+                        ev_acc = new_latest.get((p.name, "accepted"))
+                        if (
+                            ev_acc is not None
+                            and ev_acc.good
+                            and math.isfinite(ev_acc.v)
+                            and (t_now - ev_acc.sample) <= p.seconds_stale
+                        ):
+                            cur_acc_now[p.name] = float(ev_acc.v)
+                    self._cur_accepted = cur_acc_now
 
         eff_tick = (self._tick - 1) if same_tick_inplace else self._tick
         if self._ctx is None or (eff_tick % self.cfg.refresh == 0):
@@ -1993,6 +2085,13 @@ class AIO:
             self._tick += 1
 
         decision = _evaluate_shadow_gate(self._fields, self._nc, self._hist[0, -1], action_row, issues)
+        if self.closed_loop and decision.get("status") in ("SHADOW", "ACT"):
+            self._cur_requested = {
+                p.name: max(-1.0, min(1.0, float(a_val)))
+                for p, a_val in zip(self._fields[self._nc :], action_row)
+            }
+        else:
+            self._cur_requested = {}
         self._last_decision = _copy_decision(decision)
         return decision
 

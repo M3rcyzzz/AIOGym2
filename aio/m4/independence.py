@@ -309,7 +309,7 @@ def training_coverage_for_profile(
         "hflash:linear": frozenset(),
     }
 
-    if prof == "v45_universal":
+    if prof in ("v45_universal", "v45_control"):
         hflash_fams.update(f"linear:{f}" for f in HFLASH_LINEAR_FAMILIES)
         shapes_by_key["hflash:linear"] = (
             frozenset({(4, 2), (6, 3), (8, 4)})

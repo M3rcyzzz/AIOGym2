@@ -488,7 +488,7 @@ def wants_sync(rel, sync_rows=False, sync_last=True, sync_eval=True):
         return False
     if p.parent.name == 'eval':
         return bool(sync_eval)
-    if p.name in ('last.pt', 'last.prev.pt', 'replay_state.pt', 'replay_state.prev.pt') and not sync_last:
+    if p.name in ('last.pt', 'last.prev.pt', 'actor.pt', 'replay_state.pt', 'replay_state.prev.pt') and not sync_last:
         return False
     if sync_rows:
         return True

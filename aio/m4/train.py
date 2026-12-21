@@ -16,6 +16,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import Future, ProcessPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import gc
@@ -23,6 +24,7 @@ import hashlib
 import inspect
 import json
 import math
+import multiprocessing
 import os
 import platform
 import random
@@ -340,6 +342,115 @@ def _build_env_with_archive(
     if "archive_k" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
         return build_env(step_cfg, desc, batch, steps, device, archive_k=archive_k)
     return build_env(step_cfg, desc, batch, steps, device)
+
+
+PREFETCH_HEAVY_FAMILIES: tuple[str, ...] = ("hflash_linear", "hflash_mech")
+
+
+def _prefetch_worker_init() -> None:
+    """Keep each CPU prefetch worker bounded to 2 intra-op threads so EPYC cores never oversubscribe."""
+    os.environ["OMP_NUM_THREADS"] = "2"
+    os.environ["MKL_NUM_THREADS"] = "2"
+    try:
+        torch.set_num_threads(2)
+    except Exception:
+        pass
+
+
+def _prefetch_build_env(
+    cfg_dict: dict[str, Any],
+    desc: dict[str, Any],
+    eff_batch: int,
+    steps: int,
+    archive_k: int,
+) -> Any:
+    """Build one heavy Hflash arena on CPU inside a spawned prefetch worker process."""
+    cfg = M4Config.from_dict(cfg_dict)
+    return _build_env_with_archive(cfg, desc, int(eff_batch), int(steps), "cpu", int(archive_k))
+
+
+class _EnvPrefetcher:
+    """Background CPU worker pool that pre-builds heavy `hflash_linear` / `hflash_mech` arenas ahead of the GPU.
+
+    Training tickets are 100% deterministic from `(seed, step, iters, shapes, mix_profile, ...)`, so CPU
+    workers can build multi-second `hflash_linear` / `hflash_mech` warmups completely asynchronously while
+    the GPU executes neural rollouts and backward passes, then `.to(dev)` moves the ready arena to GPU.
+    """
+
+    def __init__(
+        self,
+        args: argparse.Namespace,
+        cfg: M4Config,
+        *,
+        start: int,
+        end: int,
+        archive_k_choices: tuple[int, ...],
+        max_workers: int,
+        prefetch_count: int,
+    ) -> None:
+        self._args = args
+        self._cfg = cfg
+        self._cfg_dict = cfg.to_dict()
+        self._end = int(end)
+        self._archive_k_choices = tuple(archive_k_choices)
+        self._prefetch_count = max(1, int(prefetch_count))
+        self._scan_cursor = int(start) + 1
+        self._futures: dict[int, Future[Any]] = {}
+        ctx = multiprocessing.get_context("spawn")
+        self._executor = ProcessPoolExecutor(
+            max_workers=max(1, int(max_workers)),
+            mp_context=ctx,
+            initializer=_prefetch_worker_init,
+        )
+
+    def _fill(self, from_step: int) -> None:
+        a = self._args
+        scan_hi = min(self._end, max(int(from_step), self._scan_cursor) + max(32, self._prefetch_count * 10))
+        j = max(int(from_step), self._scan_cursor)
+        while j <= scan_hi and len(self._futures) < self._prefetch_count:
+            desc, _ = sample_ticket(
+                int(a.seed),
+                j,
+                int(a.iters),
+                shapes_mode=a.shapes,
+                mix_profile=a.mix_profile,
+                fixed=a.fixed,
+            )
+            if desc.get("family") in PREFETCH_HEAVY_FAMILIES:
+                eff_batch, _ = effective_batch_micro(a, desc)
+                step_archive_k = _select_archive_k(int(a.seed), j, self._cfg.archive, self._archive_k_choices)
+                self._futures[j] = self._executor.submit(
+                    _prefetch_build_env,
+                    self._cfg_dict,
+                    dict(desc),
+                    int(eff_batch),
+                    int(a.steps),
+                    int(step_archive_k),
+                )
+            j += 1
+        if j > self._scan_cursor:
+            self._scan_cursor = j
+
+    def get(
+        self,
+        step_idx: int,
+        desc: dict[str, Any],
+        eff_batch: int,
+        step_archive_k: int,
+        dev: str,
+    ) -> Any:
+        fut = self._futures.pop(int(step_idx), None)
+        self._fill(int(step_idx) + 1)
+        if fut is not None:
+            env = fut.result()
+            if hasattr(env, "to"):
+                env = env.to(dev)
+            return env
+        return _build_env_with_archive(self._cfg, desc, int(eff_batch), int(self._args.steps), dev, int(step_archive_k))
+
+    def close(self) -> None:
+        self._futures.clear()
+        self._executor.shutdown(wait=False, cancel_futures=True)
 
 
 def _desc_dims(desc: Mapping[str, Any]) -> tuple[int, int, int]:
@@ -1282,6 +1393,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     p.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
     p.add_argument("--threads", type=int, default=1)
+    p.add_argument(
+        "--env-workers",
+        type=int,
+        default=0,
+        help="Background CPU multiprocessing workers prefetching heavy Hflash arenas (0=sync; use 6-8 on multi-core G4).",
+    )
+    p.add_argument(
+        "--env-prefetch",
+        type=int,
+        default=12,
+        help="Number of upcoming training steps to scan/prefetch when --env-workers > 0.",
+    )
     p.add_argument("--compile", action="store_true", help="Compile segment replay (best for fixed shapes).")
     p.add_argument("--fp32", action="store_true", help="Disable CUDA BF16 autocast.")
     p.add_argument("--resume", action="store_true", help="Resume from last.pt if present; else start cleanly at step 0.")
@@ -1441,6 +1564,9 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         "stop_after",
         "device",
         "threads",
+        "env_workers",
+        "env_prefetch",
+        "compile",
         "strict_hw_key",
         "grad_ckpt",
         "quiet_hours",
@@ -1544,6 +1670,8 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         failure_tier=(bounded_bmax if failure_tier_eff is None else failure_tier_eff) if obj_mode == "bounded_lex" else None,
         cvar_coef=cvar_coef,
         quiet_hours=quiet_spec,
+        env_workers=int(getattr(a, "env_workers", 0)),
+        env_prefetch=int(getattr(a, "env_prefetch", 0)),
         start=start,
         best_dev=best_dev,
     )
@@ -1603,8 +1731,24 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
     t0 = time.perf_counter()
     live_total = 0
     step_fn = shared_update if a.shared else update
+    env_workers = max(0, int(getattr(a, "env_workers", 0)))
+    env_prefetch = max(1, int(getattr(a, "env_prefetch", 8)))
+    prefetcher: Optional[_EnvPrefetcher] = (
+        _EnvPrefetcher(
+            a,
+            cfg,
+            start=start,
+            end=end,
+            archive_k_choices=archive_k_choices,
+            max_workers=env_workers,
+            prefetch_count=env_prefetch,
+        )
+        if env_workers > 0
+        else None
+    )
 
-    for i in range(start + 1, end + 1):
+    try:
+      for i in range(start + 1, end + 1):
         if quiet_spec:
             now_cst = _now_cst()
             now_hm = (now_cst.hour, now_cst.minute)
@@ -1655,7 +1799,10 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         step_noise_hold = _select_noise_hold(int(a.seed), i, desc, int(a.noise_hold), noise_hold_choices)
         if bool(getattr(a, "priority_conflict_mix", False)) and desc.get("family") == "thermal":
             desc = dict(desc, priority_conflict_mix=True)
-        env = _build_env_with_archive(cfg, desc, eff_batch, int(a.steps), dev, step_archive_k)
+        if prefetcher is not None:
+            env = prefetcher.get(i, desc, eff_batch, step_archive_k, dev)
+        else:
+            env = _build_env_with_archive(cfg, desc, eff_batch, int(a.steps), dev, step_archive_k)
         if bool(getattr(a, "cv_scale_aug", False)):
             env = CVCoordinateScaleWrapper(
                 env,
@@ -2076,6 +2223,9 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
                 f"replay={vals[5]:.2g} lr={lr:.2e} sig={sigma:.3f} elapsed={timing['elapsed']:.1f}s",
                 flush=True,
             )
+    finally:
+        if prefetcher is not None:
+            prefetcher.close()
 
     fam_risk_check = check_family_risk_budgets(family_totals, override=risk_budget_override)
     write_text_atomic(

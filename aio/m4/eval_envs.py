@@ -8366,7 +8366,7 @@ def linear_mimo_handover_diagnostic(
                     assert ctl_arm is not None
                     a_k = ctl_arm.act(obs_k) * scale_m
                     if scale_m != 1.0:
-                        ctl_arm._prev_action = a_k.detach().clone()
+                        ctl_arm._prev_action = a_k.detach().to(device=ctl_arm.device).clone()
                     if k == w_k0 and ctl_arm._hist is not None:
                         if arm == "A_full_history":
                             first_fast_ref = ctl_arm._hist[:, -fast_k - 1 :].clone()

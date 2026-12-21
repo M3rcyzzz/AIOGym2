@@ -1695,3 +1695,77 @@ def test_547_pairrig_parent_origins_permissions_row_permute_and_v2_remap() -> No
         recompute_m4_dev_v2_ledger(unknown_ledger)
 
 
+def test_v45_control_pure_profile_and_env_prefetcher(tmp_path: Path) -> None:
+    """Pure control optimizer profile `v45_control` must exclude econ_dispatch / econ_pricing and
+    commercial strict_delivery work_order modes while retaining full Hflash linear + mech arenas,
+    and `--env-workers 2` CPU prefetch must train end-to-end cleanly with zero leakage/OOM."""
+    from aio.m4.arena import sample_ticket
+
+    fams: set[str] = set()
+    for step in range(1, 250):
+        desc, _ = sample_ticket(871, step, 12000, shapes_mode="mixed", mix_profile="v45_control", fixed=False)
+        fams.add(str(desc.get("family")))
+        assert desc.get("regime") != "econ_dispatch"
+        assert not bool(desc.get("econ_pricing", False))
+        assert desc.get("work_order") != "strict_delivery"
+        assert desc.get("work_order") != "mixed"
+    assert "hflash_linear" in fams and "hflash_mech" in fams
+
+    out_dir = tmp_path / "prefetch_v45_control"
+    res = train(
+        parse_args(
+            [
+                "--out",
+                str(out_dir),
+                "--size",
+                "tiny",
+                "--window",
+                "16",
+                "--patch",
+                "8",
+                "--refresh",
+                "8",
+                "--fast",
+                "3",
+                "--archive",
+                "1",
+                "--steps",
+                "16",
+                "--groups",
+                "2",
+                "--batch",
+                "2",
+                "--micro",
+                "4",
+                "--iters",
+                "6",
+                "--seed",
+                "871",
+                "--mix-profile",
+                "v45_control",
+                "--shapes",
+                "mixed",
+                "--shared",
+                "--eval-every",
+                "0",
+                "--save",
+                "6",
+                "--log",
+                "6",
+                "--env-workers",
+                "2",
+                "--env-prefetch",
+                "4",
+                "--device",
+                "cpu",
+            ]
+        )
+    )
+    assert res["step"] == 6
+    assert (out_dir / "last.pt").is_file() and (out_dir / "metrics.jsonl").is_file()
+    rows = [json.loads(line) for line in (out_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 6
+    assert all(math.isfinite(r["loss"]) and r["replay_error"] < 1e-4 for r in rows)
+
+
+
