@@ -2001,6 +2001,24 @@ class ControlV1Session:
                     perm_status = "unknown_read_only"
                     mode_reason = None
 
+            # Optional causal write-window schedule signal (`{mid}.write_window_open`, #558):
+            # defaults to `True` when absent so existing point tables stay 100% unchanged.
+            # Keeps `write_auth_f` (obs col 8) reflecting loop authority (`write_ok & mode_ok`)
+            # while holding output delta=0.0 on closed-window ticks without marking peer MVs unavailable.
+            ww_rec = snap.get(f"{mid}.write_window_open")
+            write_window_open = True
+            if ww_rec is not None:
+                ww_ok, _, _ = self._is_good_fresh(ww_rec, t_now, wa_max_age)
+                if ww_ok:
+                    _tighten_expiry(ww_rec, wa_max_age)
+                    parsed_ww = _parse_strict_bool(ww_rec.value)
+                    if parsed_ww is False:
+                        write_window_open = False
+                    elif parsed_ww is None and self.decision_mode == "advisory":
+                        write_window_open = False
+                elif self.decision_mode == "advisory":
+                    write_window_open = False
+
             allow_up = True
             allow_down = True
             for dir_name in ("up", "down"):
@@ -2174,6 +2192,7 @@ class ControlV1Session:
                 up_avail=up_av,
                 reason=reason,
                 write_ok=write_ok and mode_ok,
+                write_window_open=write_window_open,
                 permission_status=perm_status,
                 req_source=req_source,
                 ack_ok=ack_ok,
@@ -2187,11 +2206,27 @@ class ControlV1Session:
             lo_mv_n = (eff_lo_t - mv_mid0) / mv_half0
             hi_mv_n = (eff_hi_t - mv_mid0) / mv_half0
             rate_n = ch.step / mv_half0
+            sat_rec = snap.get(f"{mid}.sat")
+            sat_sig_val: Optional[float] = None
+            if sat_rec is not None:
+                sat_ok_f, _, _ = self._is_good_fresh(sat_rec, t_now, act_max_age)
+                if sat_ok_f:
+                    try:
+                        sv_f = float(sat_rec.value)
+                        if math.isfinite(sv_f):
+                            _tighten_expiry(sat_rec, act_max_age)
+                            sat_sig_val = max(-1.0, min(1.0, sv_f))
+                    except (TypeError, ValueError):
+                        sat_sig_val = None
+
             if gap_subtractable:
                 act_enc = act_val_cmd if act_val_cmd is not None else q_enc
                 ach_norm = (act_enc - mv_mid0) / mv_half0
                 seen_f = 1.0 if act_val_cmd is not None else 0.0
-                sat = ((1.0 if ach_norm >= hi_mv_n - 1e-3 else 0.0) - (1.0 if ach_norm <= lo_mv_n + 1e-3 else 0.0)) * seen_f
+                if sat_sig_val is not None:
+                    sat = sat_sig_val * seen_f
+                else:
+                    sat = ((1.0 if ach_norm >= hi_mv_n - 1e-3 else 0.0) - (1.0 if ach_norm <= lo_mv_n + 1e-3 else 0.0)) * seen_f
                 gap = (q_norm - ach_norm) * seen_f
             else:
                 # Incompatible units or secondary final-element (`valve_position` on `pid_sp`):
@@ -2386,6 +2421,26 @@ class ControlV1Session:
                 self._last_advisory_model_action.pop(mid, None)
                 self._last_advisory_proposed.pop(mid, None)
                 self._last_advisory_decision_id.pop(mid, None)
+                continue
+
+            if not bool(st.get("write_window_open", True)):
+                mv_entry = dict(
+                    status="hold",
+                    base=round(st["base"], 10),
+                    move=0.0,
+                    delta=0.0,
+                    proposed=round(st["base"], 10),
+                    unit=st["unit"],
+                    reason="write_window_closed",
+                )
+                if st["permission_status"] == "unknown_read_only":
+                    mv_entry["permission_status"] = "unknown_read_only"
+                moves_out[mid] = mv_entry
+                if self.decision_mode == "advisory":
+                    self._last_advisory_move[mid] = 0.0
+                    self._last_advisory_model_action[mid] = 0.0
+                    self._last_advisory_proposed[mid] = float(st["base"])
+                    self._last_advisory_decision_id[mid] = dec_id
                 continue
 
             a_j = float(raw_actions[j])

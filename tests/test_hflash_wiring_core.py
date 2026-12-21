@@ -44,8 +44,19 @@ from hflash.wiring import (
     ROLE_DIRECT_ACTUATOR,
     ROLE_OUTER_PI_SP,
     ROLE_UNKNOWN,
+    SETTLE_ADOPTED,
+    SETTLE_EXPIRED,
+    SETTLE_NONE,
+    SETTLE_REJECTED_AUTH,
+    SETTLE_REJECTED_EPOCH,
+    SETTLE_REJECTED_GROUP,
+    SETTLE_REJECTED_NONFINITE,
+    ZERO_DELTA_HOLD_LAST_SENT,
+    ZERO_DELTA_NO_SEND,
+    ZERO_DELTA_RESEND_EFFECTIVE,
     ChannelWiringSpec,
     CompiledWiring,
+    InFlightQueue,
     WiringSimState,
     compile_wiring_recipe,
     concat_sim_states,
@@ -124,6 +135,17 @@ def _assert_wiring_states_bit_exact(a: WiringSimState, b: WiringSimState) -> Non
             assert torch.equal(va.point_ids[:ln], vb.point_ids[:ln]), "history.point_ids not bit-exact"
             assert torch.equal(va.valid[:ln], vb.valid[:ln]), "history.valid not bit-exact"
             assert torch.equal(va.adopted[:ln], vb.adopted[:ln]), "history.adopted not bit-exact"
+        elif f.name == "request_ledger":
+            assert va.length == vb.length, f"request_ledger.length mismatch: {va.length} != {vb.length}"
+            ln = int(va.length)
+            assert torch.equal(va.ticks[:ln], vb.ticks[:ln]), "request_ledger.ticks not bit-exact"
+            assert torch.equal(va.write_window_open[:ln], vb.write_window_open[:ln]), "request_ledger.write_window_open not bit-exact"
+            assert torch.equal(va.packet_sent[:ln], vb.packet_sent[:ln]), "request_ledger.packet_sent not bit-exact"
+            assert torch.equal(va.sent_request_id[:ln], vb.sent_request_id[:ln]), "request_ledger.sent_request_id not bit-exact"
+            assert torch.equal(va.sent_clipped[:ln], vb.sent_clipped[:ln]), "request_ledger.sent_clipped not bit-exact"
+            assert torch.equal(va.settled_request_id[:ln], vb.settled_request_id[:ln]), "request_ledger.settled_request_id not bit-exact"
+            assert torch.equal(va.settled_status[:ln], vb.settled_status[:ln]), "request_ledger.settled_status not bit-exact"
+            assert torch.equal(va.settled_clipped[:ln], vb.settled_clipped[:ln]), "request_ledger.settled_clipped not bit-exact"
         elif f.name == "point_table":
             assert va == vb, f"point_table mismatch: {va} != {vb}"
 
@@ -1781,3 +1803,483 @@ def test_dense_history_constant_memory_under_prefixing_and_zero_nonzero_ast() ->
     h_u7 = st_p.wiring_state.get_write_point_history(mv_u7_out1, "u07_u_out_1.SP", unit=7)
     assert h_u7["physical_device_id"] == "u07_u_out_1"
     assert len(h_u7["ticks"]) == n_ticks
+
+
+# ----------------------------------------------------------------------
+# 16. zero_delta_policy, last_sent_target & Request-ID Settlement (#558 21:48:45Z)
+# ----------------------------------------------------------------------
+def test_zero_delta_policy_delay3_oscillation_fix_and_request_id_settlement() -> None:
+    b_raw = _build_audit_linear_batch(n=2, ncv=2, nmv=1, nd=0, nq=0, nseg=1, seed=7601)
+
+    def _run_pulse(policy: str) -> tuple[list[torch.Tensor], SimState, torch.Tensor, torch.Tensor]:
+        spec = ChannelWiringSpec(
+            mv_idx=0,
+            physical_device_id="pump_main",
+            write_tag="flow.SP",
+            write_unit="t/h",
+            role="outer_pi_sp",
+            inner_pv_idx=0,
+            kp=0.35,
+            ti=25.0,
+            delay_ticks=3,
+            readback_source="sp_readback",
+            write_scale=60.0,
+            zero_delta_policy=policy,  # type: ignore[arg-type]
+        )
+        bw = compile_wiring_recipe(b_raw, [spec])
+        st = reset(bw, calm=True)
+        sp0 = st.wiring_state.adopted_cmd.clone()
+        expected_moved = sp0 + 0.25 * b_raw.c["slew"] * 60.0
+        trace: list[torch.Tensor] = []
+        for k in range(16):
+            act = torch.full((2, 1), 0.25 if k == 0 else 0.0, dtype=b_raw.dtype)
+            st, _ = step(bw, st, act, k, calm=True, command_mode="delta")
+            ws = st.wiring_state
+            trace.append(ws.adopted_cmd.clone())
+            if policy == "no_send":
+                if k == 0:
+                    assert bool(ws.last_packet_sent.all())
+                    assert torch.equal(ws.last_sent_request_id, torch.ones((2, 1), dtype=torch.long))
+                    assert not bool(ws.last_sent_clipped.any())
+                    assert torch.equal(ws.last_settled_request_id, torch.full((2, 1), -1, dtype=torch.long))
+                    assert torch.equal(ws.last_settled_status, torch.full((2, 1), SETTLE_NONE, dtype=torch.long))
+                    assert torch.equal(InFlightQueue.in_flight_count(st), torch.ones((2, 1), dtype=torch.long))
+                    assert bool(ws.has_in_flight_mask.all())
+                elif k in (1, 2):
+                    assert not bool(ws.last_packet_sent.any())
+                    assert torch.equal(ws.last_sent_request_id, torch.full((2, 1), -1, dtype=torch.long))
+                    assert torch.equal(InFlightQueue.in_flight_count(st), torch.ones((2, 1), dtype=torch.long))
+                elif k == 3:
+                    assert not bool(ws.last_packet_sent.any())
+                    assert torch.equal(ws.last_settled_request_id, torch.ones((2, 1), dtype=torch.long))
+                    assert torch.equal(ws.last_settled_status, torch.full((2, 1), SETTLE_ADOPTED, dtype=torch.long))
+                    assert not bool(ws.last_settled_clipped.any())
+                    assert torch.equal(InFlightQueue.in_flight_count(st), torch.zeros((2, 1), dtype=torch.long))
+                    assert not bool(ws.has_in_flight_mask.any())
+                else:
+                    assert not bool(ws.last_packet_sent.any())
+                    assert torch.equal(ws.last_settled_status, torch.full((2, 1), SETTLE_NONE, dtype=torch.long))
+        return trace, st, sp0, expected_moved
+
+    # A. Default "no_send": settles at k=3 and stays rock-steady for k=3..15!
+    trace_ns, st_ns, sp0, moved = _run_pulse("no_send")
+    assert torch.allclose(trace_ns[0], sp0, atol=1e-6)
+    assert torch.allclose(trace_ns[2], sp0, atol=1e-6)
+    for k in range(3, 16):
+        assert torch.allclose(trace_ns[k], moved, atol=1e-5), f"no_send drifted at k={k}"
+    summ_ns = st_ns.wiring_state.request_ledger.summary()
+    assert torch.equal(summ_ns["packets_sent"], torch.ones((2, 1), dtype=torch.long))
+    assert torch.equal(summ_ns["settled_adopted"], torch.ones((2, 1), dtype=torch.long))
+    assert torch.equal(summ_ns["sent_clipped"], torch.zeros((2, 1), dtype=torch.long))
+    assert torch.equal(summ_ns["settled_clipped"], torch.zeros((2, 1), dtype=torch.long))
+    assert torch.equal(InFlightQueue.in_flight_count(st_ns), torch.zeros((2, 1), dtype=torch.long))
+
+    # B. "hold_last_sent": holds transmitted target cleanly without reverting to sp0!
+    trace_hl, st_hl, _, _ = _run_pulse("hold_last_sent")
+    for k in range(3, 16):
+        assert torch.allclose(trace_hl[k], moved, atol=1e-5), f"hold_last_sent drifted at k={k}"
+    summ_hl = st_hl.wiring_state.request_ledger.summary()
+    assert torch.equal(summ_hl["packets_sent"], torch.full((2, 1), 16, dtype=torch.long))
+    assert torch.equal(summ_hl["settled_adopted"], torch.full((2, 1), 13, dtype=torch.long))
+    assert torch.equal(InFlightQueue.in_flight_count(st_hl), torch.full((2, 1), 3, dtype=torch.long))
+
+    # C. "resend_effective": explicit opt-in reproduces the periodic revert/oscillation!
+    trace_re, _, _, _ = _run_pulse("resend_effective")
+    assert torch.allclose(trace_re[3], moved, atol=1e-5)
+    assert torch.allclose(trace_re[4], sp0, atol=1e-5), "resend_effective should revert at k=4"
+    assert torch.allclose(trace_re[7], moved, atol=1e-5), "resend_effective should oscillate back at k=7"
+
+    # D. Strict request-ID clipping attribution across delay (NEVER false-clipped on send/waiting ticks)
+    slew0 = float(b_raw.c["slew"][0, 0].item())
+    sp0_val = float(sp0[0, 0].item())
+    tight_hi = sp0_val + 0.05 * slew0 * 60.0
+    bw_clip = compile_wiring_recipe(
+        b_raw.select_units([0]),
+        [
+            ChannelWiringSpec(
+                mv_idx=0,
+                physical_device_id="pump_clip",
+                write_tag="flow.SP",
+                write_unit="t/h",
+                role="outer_pi_sp",
+                inner_pv_idx=0,
+                kp=0.35,
+                ti=25.0,
+                delay_ticks=3,
+                readback_source="sp_readback",
+                write_scale=60.0,
+                sp_hi=tight_hi,
+                zero_delta_policy="no_send",
+            )
+        ],
+    )
+    st_c = reset(bw_clip, calm=True)
+    for k in range(5):
+        act = torch.tensor([[0.50 if k == 0 else 0.0]], dtype=b_raw.dtype)
+        st_c, _ = step(bw_clip, st_c, act, k, calm=True, command_mode="delta")
+        ws = st_c.wiring_state
+        if k == 0:
+            assert bool(ws.last_sent_clipped.item())
+            assert not bool(ws.last_settled_clipped.item())
+            assert float(ws.last_sent_target_raw.item()) > tight_hi + 1e-4
+            assert abs(float(ws.last_sent_target_clipped.item()) - tight_hi) < 1e-5
+        elif k in (1, 2):
+            assert not bool(ws.last_sent_clipped.item())
+            assert not bool(ws.last_settled_clipped.item())
+        elif k == 3:
+            assert int(ws.last_settled_request_id.item()) == 1
+            assert int(ws.last_settled_status.item()) == SETTLE_ADOPTED
+            assert bool(ws.last_settled_clipped.item())
+            assert abs(float(ws.adopted_cmd.item()) - tight_hi) < 1e-5
+    summ_c = st_c.wiring_state.request_ledger.summary()
+    assert int(summ_c["sent_clipped"].item()) == 1
+    assert int(summ_c["settled_clipped"].item()) == 1
+
+    # E. Settlement status codes for rejection modes (AUTH, EPOCH, EXPIRED, NONFINITE, GROUP)
+    b2 = _build_audit_linear_batch(n=1, ncv=2, nmv=2, nd=0, nq=0, nseg=1, seed=7609)
+    bw_auth = compile_wiring_recipe(
+        b2,
+        [
+            ChannelWiringSpec(
+                mv_idx=j,
+                physical_device_id=f"dev_{j}",
+                write_tag=f"u{j}.CMD",
+                write_unit="%",
+                role="direct_actuator",
+                initial_remote_auth=False,
+                write_scale=100.0,
+            )
+            for j in range(2)
+        ],
+    )
+    st_a = reset(bw_auth, calm=True)
+    st_a, _ = step_wired(bw_auth, st_a, torch.tensor([[40.0, 50.0]]), 0, command_mode="absolute", calm=True)
+    assert torch.equal(st_a.wiring_state.last_settled_status, torch.full((1, 2), SETTLE_REJECTED_AUTH, dtype=torch.long))
+
+    bw_ep = compile_wiring_recipe(
+        b2,
+        [
+            ChannelWiringSpec(
+                mv_idx=j,
+                physical_device_id=f"dev_{j}",
+                write_tag=f"u{j}.CMD",
+                write_unit="%",
+                role="direct_actuator",
+                delay_ticks=2,
+                write_scale=100.0,
+            )
+            for j in range(2)
+        ],
+    )
+    st_e = reset(bw_ep, calm=True)
+    st_e, _ = step_wired(bw_ep, st_e, torch.tensor([[40.0, 50.0]]), 0, command_mode="absolute", valid_until_tick=10, calm=True)
+    st_e = set_remote_auth(st_e, 0, False)
+    st_e = set_remote_auth(st_e, 0, True)
+    st_e, _ = step_wired(bw_ep, st_e, None, 1, calm=True)
+    st_e, _ = step_wired(bw_ep, st_e, None, 2, calm=True)
+    assert int(st_e.wiring_state.last_settled_status[0, 0].item()) == SETTLE_REJECTED_EPOCH
+    assert int(st_e.wiring_state.last_settled_status[0, 1].item()) == SETTLE_ADOPTED
+
+    st_x = reset(bw_ep, calm=True)
+    st_x, _ = step_wired(bw_ep, st_x, torch.tensor([[40.0, float("nan")]]), 0, command_mode="absolute", valid_until_tick=1, calm=True)
+    st_x, _ = step_wired(bw_ep, st_x, None, 1, calm=True)
+    st_x, _ = step_wired(bw_ep, st_x, None, 2, calm=True)
+    assert int(st_x.wiring_state.last_settled_status[0, 0].item()) == SETTLE_EXPIRED
+    assert int(st_x.wiring_state.last_settled_status[0, 1].item()) == SETTLE_REJECTED_NONFINITE
+
+    bw_grp = compile_wiring_recipe(
+        b2,
+        [
+            ChannelWiringSpec(
+                mv_idx=j,
+                physical_device_id=f"dev_{j}",
+                write_tag=f"u{j}.CMD",
+                write_unit="%",
+                role="direct_actuator",
+                linked_group_id="pair",
+                write_scale=100.0,
+            )
+            for j in range(2)
+        ],
+    )
+    st_g = reset(bw_grp, calm=True)
+    st_g, _ = step_wired(
+        bw_grp, st_g, torch.tensor([[45.0, 55.0]]), 0, command_mode="absolute", request_id=torch.tensor([[10, 11]]), calm=True
+    )
+    assert torch.equal(st_g.wiring_state.last_settled_status, torch.full((1, 2), SETTLE_REJECTED_GROUP, dtype=torch.long))
+
+
+# ----------------------------------------------------------------------
+# 17. Write-Period Gate & Public Causal Obs Fields (#558 21:48:45Z)
+# ----------------------------------------------------------------------
+def test_write_period_gate_and_public_causal_obs_fields_wired_vs_unwired() -> None:
+    from hflash.bench.runner import PublicRunner
+    from hflash.protocol.obs import OBS_KEYS_V3
+    from hflash.wiring_acceptance import (
+        HEADER6_DEFAULT_KP,
+        HEADER6_DEFAULT_TI,
+        HEADER6_MV_NAMES,
+        HEADER6_PV_NAMES,
+    )
+
+    WIRED_PUB_KEYS = {
+        "mv_write_auth",
+        "mv_write_window_open",
+        "mv_ach_same_dim",
+        "mv_sp_readback",
+        "mv_sp_readback_known",
+        "mv_prev_sp_readback",
+        "mv_prev_sp_readback_known",
+        "mv_write_point_pos",
+        "mv_write_point_prev_pos",
+    }
+
+    # A. period_ticks=4 on 2 units x 16 ticks: exact auth/window sums and gating
+    b_p4_raw = _build_audit_linear_batch(n=2, ncv=2, nmv=1, nd=0, nq=0, nseg=1, seed=7701)
+    b_p4 = compile_wiring_recipe(
+        b_p4_raw,
+        [
+            ChannelWiringSpec(
+                mv_idx=0,
+                physical_device_id="pump_p4",
+                write_tag="flow.SP",
+                write_unit="t/h",
+                role="outer_pi_sp",
+                inner_pv_idx=0,
+                kp=0.3,
+                ti=20.0,
+                period_ticks=4,
+                readback_source="sp_readback",
+                write_scale=60.0,
+                initial_remote_auth=True,
+            )
+        ],
+    )
+    st_p4 = reset(b_p4, calm=True)
+    sum_auth = 0.0
+    sum_win = 0.0
+    sum_both = 0.0
+    open_ticks: list[int] = []
+    for k in range(16):
+        obs_k = observe(b_p4, st_p4, k, units="physical", obs_version="v3")
+        assert WIRED_PUB_KEYS.issubset(obs_k.keys())
+        wa = obs_k["mv_write_auth"]
+        ww = obs_k["mv_write_window_open"]
+        sum_auth += float(wa.sum().item())
+        sum_win += float(ww.sum().item())
+        sum_both += float((wa * ww).sum().item())
+        if float(ww.sum().item()) > 0.0:
+            open_ticks.append(k)
+        st_p4, _ = step(b_p4, st_p4, torch.full((2, 1), 0.10, dtype=b_p4.dtype), k, calm=True, command_mode="delta")
+        assert bool((st_p4.wiring_state.last_write_window_open == (k % 4 == 0)).all())
+        assert bool((st_p4.wiring_state.last_packet_sent == (k % 4 == 0)).all())
+    assert sum_auth == 32.0
+    assert sum_win == 8.0
+    assert sum_both == 8.0
+    assert open_ticks == [0, 4, 8, 12]
+
+    # B. Linear sp(auth=False vs auth=True) + PublicRunner passthrough check
+    b_lin_raw = _build_audit_linear_batch(n=2, ncv=2, nmv=2, nd=0, nq=0, nseg=1, seed=7705)
+    for auth_flag in (False, True):
+        bw = compile_wiring_recipe(
+            b_lin_raw,
+            [
+                ChannelWiringSpec(
+                    mv_idx=0,
+                    physical_device_id="v_dir",
+                    write_tag="v0.CMD",
+                    write_unit="%",
+                    role="direct_actuator",
+                    readback_source="actuator_pos",
+                    initial_remote_auth=auth_flag,
+                ),
+                ChannelWiringSpec(
+                    mv_idx=1,
+                    physical_device_id="p_sp",
+                    write_tag="p1.SP",
+                    write_unit="t/h",
+                    role="outer_pi_sp",
+                    inner_pv_idx=1,
+                    kp=0.3,
+                    ti=25.0,
+                    readback_source="sp_readback",
+                    initial_remote_auth=auth_flag,
+                ),
+            ],
+        )
+        st = reset(bw, calm=True)
+        obs_prev = observe(bw, st, 0, units="physical", obs_version="v3")
+        exp_auth = 1.0 if auth_flag else 0.0
+        assert torch.allclose(obs_prev["mv_write_auth"], torch.full((2, 2), exp_auth))
+        assert torch.equal(obs_prev["mv_ach_same_dim"], torch.tensor([[1.0, 0.0], [1.0, 0.0]]))
+        assert torch.equal(obs_prev["mv_sp_readback_known"], torch.tensor([[0.0, 1.0], [0.0, 1.0]]))
+        assert torch.equal(obs_prev["mv_prev_sp_readback_known"], torch.zeros((2, 2)))
+        for k in range(6):
+            act = torch.tensor([[0.08, 0.12], [-0.05, 0.10]], dtype=bw.dtype)
+            st, _ = step(bw, st, act, k, calm=True, command_mode="delta")
+            obs_cur = observe(bw, st, k + 1, units="physical", obs_version="v3")
+            assert torch.equal(obs_cur["mv_prev_sp_readback_known"], torch.tensor([[0.0, 1.0], [0.0, 1.0]]))
+            assert torch.equal(obs_prev["mv_sp_readback"], obs_cur["mv_prev_sp_readback"])
+            assert torch.equal(obs_prev["mv_write_point_pos"], obs_cur["mv_write_point_prev_pos"])
+            obs_prev = obs_cur
+
+        # Confirm PublicRunner passes all 9 public causal write-point keys intact to controller.act(obs)
+        seen_keys: list[set[str]] = []
+
+        class _InspectCtl:
+            name = "inspect_ctl"
+
+            def reset(self, spec) -> None:
+                return None
+
+            def act(self, obs):
+                seen_keys.append(set(obs.keys()))
+                return torch.zeros_like(obs["mv_pos"])
+
+        PublicRunner(obs_version="v3").run([bw], _InspectCtl(), steps=3)
+        assert len(seen_keys) == 3
+        for ks in seen_keys:
+            assert WIRED_PUB_KEYS.issubset(ks)
+
+    # C. 13-port mechanistic header (units="physical", obs_version="v3"): cross-tick SP & write-point continuity
+    header_plant = build_compositional_plant("header", 6, "ring")
+    b_hdr_raw = build_mech(
+        4,
+        plants=[header_plant],
+        seed=7711,
+        dims="compact",
+        nseg=1,
+        canonical_order=False,
+        permute_slots=False,
+        quiet=True,
+        add_delay=False,
+        pace_range=(1.0, 1.0),
+        fast_train=True,
+    )
+    hdr_specs = [
+        ChannelWiringSpec(
+            mv_name=mv_nm,
+            physical_device_id=f"hdr_{mv_nm}",
+            write_tag=f"{mv_nm}.{'SP' if idx >= 7 else 'CMD'}",
+            write_unit="m3/h" if idx >= 7 else "%",
+            role="outer_pi_sp" if idx >= 7 else "direct_actuator",
+            inner_pv_name=HEADER6_PV_NAMES[idx] if idx >= 7 else None,
+            kp=float(HEADER6_DEFAULT_KP[idx]) if idx >= 7 else 0.0,
+            ti=float(HEADER6_DEFAULT_TI[idx]) if idx >= 7 else 1e9,
+            period_ticks=2 if idx >= 7 else 1,
+            readback_source="sp_readback" if idx >= 7 else "actuator_pos",
+        )
+        for idx, mv_nm in enumerate(HEADER6_MV_NAMES)
+    ]
+    b_hdr = compile_wiring_recipe(b_hdr_raw, hdr_specs)
+    st_h = reset(b_hdr, calm=True)
+    obs_h_prev = observe(b_hdr, st_h, 0, units="physical", obs_version="v3")
+    # 7 direct channels (same_dim=1, sp_known=0) and 6 SP channels (same_dim=0, sp_known=1) per episode
+    assert torch.equal(obs_h_prev["mv_ach_same_dim"].sum(dim=1), torch.full((4,), 7.0))
+    assert torch.equal(obs_h_prev["mv_sp_readback_known"].sum(dim=1), torch.full((4,), 6.0))
+    assert torch.equal(obs_h_prev["mv_write_window_open"].sum(dim=1), torch.full((4,), 13.0))
+    sp_mask_h = obs_h_prev["mv_sp_readback_known"] > 0.5
+    assert torch.equal(obs_h_prev["mv_sp_readback"][sp_mask_h], obs_h_prev["mv_achieved"][sp_mask_h])
+    for k in range(6):
+        act_h = torch.full((4, 13), 0.04 if k % 2 == 0 else -0.02, dtype=b_hdr.dtype)
+        st_h, _ = step(b_hdr, st_h, act_h, k, calm=True, command_mode="delta")
+        obs_h_cur = observe(b_hdr, st_h, k + 1, units="physical", obs_version="v3")
+        exp_open = 13.0 if ((k + 1) % 2 == 0) else 7.0
+        assert torch.equal(obs_h_cur["mv_write_window_open"].sum(dim=1), torch.full((4,), exp_open))
+        assert torch.equal(obs_h_prev["mv_sp_readback"], obs_h_cur["mv_prev_sp_readback"])
+        assert torch.equal(obs_h_prev["mv_write_point_pos"], obs_h_cur["mv_write_point_prev_pos"])
+        assert torch.equal(obs_h_cur["mv_sp_readback"][sp_mask_h], obs_h_cur["mv_achieved"][sp_mask_h])
+        obs_h_prev = obs_h_cur
+
+    # D. Unwired batch: ZERO new wiring keys added to observe(...)!
+    st_unw = reset(b_lin_raw, calm=True)
+    obs_unw = observe(b_lin_raw, st_unw, 0, units="physical", obs_version="v3")
+    assert set(obs_unw.keys()) == set(OBS_KEYS_V3)
+    assert not (WIRED_PUB_KEYS & set(obs_unw.keys()))
+
+
+# ----------------------------------------------------------------------
+# 18. freeze_pack / thaw_pack Preserves zero_delta_policy (#558 21:48:45Z)
+# ----------------------------------------------------------------------
+def test_freeze_thaw_pack_preserves_zero_delta_policy_and_legacy_default(tmp_path: Path) -> None:
+    from hflash.bench.pack import freeze_pack, thaw_pack
+
+    b_raw = _build_audit_linear_batch(n=2, ncv=2, nmv=1, nd=0, nq=0, nseg=1, seed=7801)
+    policies = (
+        ("no_send", ZERO_DELTA_NO_SEND),
+        ("hold_last_sent", ZERO_DELTA_HOLD_LAST_SENT),
+        ("resend_effective", ZERO_DELTA_RESEND_EFFECTIVE),
+    )
+    digests: dict[str, str] = {}
+    for pol_name, pol_id in policies:
+        bw = compile_wiring_recipe(
+            b_raw,
+            [
+                ChannelWiringSpec(
+                    mv_idx=0,
+                    physical_device_id="pump_zdp",
+                    write_tag="flow.SP",
+                    write_unit="t/h",
+                    role="outer_pi_sp",
+                    inner_pv_idx=0,
+                    kp=0.35,
+                    ti=25.0,
+                    delay_ticks=3,
+                    readback_source="sp_readback",
+                    write_scale=60.0,
+                    zero_delta_policy=pol_name,  # type: ignore[arg-type]
+                )
+            ],
+        )
+        p_path = tmp_path / f"zdp_{pol_name}.npz"
+        digest = freeze_pack([bw], p_path, suite_name=f"zdp-{pol_name}")["sha256"]
+        digests[pol_name] = digest
+
+        thawed, _ = thaw_pack(p_path, expected_sha256=digest)
+        bt = thawed[0]
+        assert bt.wiring_spec is not None
+        assert torch.equal(bt.wiring_spec.zero_delta_policy_id, torch.full((2, 1), pol_id, dtype=torch.long))
+        assert bt.wiring_spec.channel_specs[0][0].zero_delta_policy == pol_name
+        assert bt.wiring_spec.point_table.units[0][0].zero_delta_policy == pol_name
+
+        # Bit-exact 12-tick rollout parity between original and thawed pack
+        st_o = reset(bw, calm=True)
+        st_t = reset(bt, calm=True)
+        for k in range(12):
+            act = torch.full((2, 1), 0.25 if k == 0 else 0.0, dtype=bw.dtype)
+            st_o, out_o = step(bw, st_o, act, k, calm=True, command_mode="delta")
+            st_t, out_t = step(bt, st_t, act, k, calm=True, command_mode="delta")
+            assert torch.equal(out_o.loss, out_t.loss)
+            _assert_sim_states_bit_exact(st_o, st_t)
+
+    assert len(set(digests.values())) == 3, f"Expected distinct pack SHA-256 per zero_delta_policy: {digests}"
+
+    # Backward-compatible default ("no_send") when older wired pack omits zero_delta_policy_id & metadata keys
+    bw_ns = compile_wiring_recipe(
+        b_raw,
+        [
+            ChannelWiringSpec(
+                mv_idx=0,
+                physical_device_id="pump_legacy",
+                write_tag="flow.SP",
+                write_unit="t/h",
+                role="outer_pi_sp",
+                inner_pv_idx=0,
+                kp=0.35,
+                ti=25.0,
+                readback_source="sp_readback",
+            )
+        ],
+    )
+    pack_d = bw_ns.wiring_spec.to_pack_dict()
+    pack_d["tensors"].pop("zero_delta_policy_id")
+    for row in pack_d["meta"]["channel_specs"]:
+        for item in row:
+            item.pop("zero_delta_policy", None)
+    for row in pack_d["meta"]["point_table"]["units"]:
+        for item in row:
+            item.pop("zero_delta_policy", None)
+    restored = CompiledWiring.from_pack_dict(pack_d)
+    assert torch.equal(restored.zero_delta_policy_id, torch.full((2, 1), ZERO_DELTA_NO_SEND, dtype=torch.long))
+    assert restored.channel_specs[0][0].zero_delta_policy == "no_send"
+    assert restored.point_table.units[0][0].zero_delta_policy == "no_send"

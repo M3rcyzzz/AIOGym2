@@ -25,6 +25,22 @@ from aio.m4.core import DirectPolicy, F_REC, F_SPEC, F_SPEC_V3, decode, fast_inp
 from aio.m4.obs_contract import ObsContract, build_obs_contract, parse_obs_contract
 from hflash.protocol.obs import Obs, PublicSpec
 
+WIRED_PUBLIC_OBS_REQUIRED_KEYS: tuple[str, ...] = (
+    "mv_write_auth",
+    "mv_write_window_open",
+    "mv_ach_same_dim",
+)
+
+
+def validate_wired_public_obs(obs: Mapping[str, Any]) -> None:
+    """Verify a wired public `Obs` carries required pre-step causal authority & readback keys (#558)."""
+    missing = [k for k in WIRED_PUBLIC_OBS_REQUIRED_KEYS if k not in obs or obs[k] is None]
+    if missing:
+        raise ValueError(
+            "Unsupported wired public observation: missing required causal public keys "
+            f"{missing} (expected all of {list(WIRED_PUBLIC_OBS_REQUIRED_KEYS)})"
+        )
+
 
 def _to_tensor(
     val: Any,
@@ -158,6 +174,7 @@ class AIOM4PublicController:
         paired: Optional[bool] = None,
         obs_contract: Optional[Union[ObsContract, Mapping[str, Any]]] = None,
         refresh_every_override: Optional[int] = None,
+        require_wired_contract: bool = False,
     ) -> None:
         self.net = net.eval()
         if device is not None:
@@ -194,6 +211,7 @@ class AIOM4PublicController:
         self.refresh_every = eff_refresh
         self._max_archive_k = int(self.obs_contract.max_archive_k)
         self.paired_override = paired
+        self.require_wired_contract = bool(require_wired_contract)
 
         self._spec: Optional[PublicSpec] = None
         self._clear_state()
@@ -209,6 +227,7 @@ class AIOM4PublicController:
         paired: Optional[bool] = None,
         obs_contract: Optional[Union[ObsContract, Mapping[str, Any]]] = None,
         refresh_every_override: Optional[int] = None,
+        require_wired_contract: bool = False,
     ) -> AIOM4PublicController:
         """Load an AIO M.4 checkpoint directly as a `PublicController` (honoring locked `obs_contract`)."""
         p = Path(path)
@@ -226,6 +245,7 @@ class AIOM4PublicController:
             paired=paired,
             obs_contract=ck_contract,
             refresh_every_override=refresh_every_override,
+            require_wired_contract=require_wired_contract,
         )
 
     def _clear_state(self) -> None:
@@ -316,6 +336,9 @@ class AIOM4PublicController:
         Uses strictly causal fixed-origin coordinate framing (identical across `units="normalized"`
         and `units="physical"`, and invariant to affine engineering-unit rescales).
         """
+        if self.require_wired_contract:
+            validate_wired_public_obs(obs)
+
         ref = obs["mv_pos"]
         unbatched = (ref.ndim == 1) if isinstance(ref, torch.Tensor) else (np.asarray(ref).ndim == 1)
         dev = self.device
@@ -654,6 +677,13 @@ class AIOM4PublicController:
         else:
             prev_req = torch.where(cold_m, z_mv, self._prev_action.to(device=dev, dtype=f64)) * mv_mask
 
+        mv_ach_same_dim_raw = obs.get("mv_ach_same_dim")
+        same_dim_b: Optional[torch.Tensor] = (
+            (_to_tensor(mv_ach_same_dim_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2) > 0.5)
+            if mv_ach_same_dim_raw is not None
+            else None
+        )
+
         if mv_ach_raw is not None:
             ach_known_raw = obs.get("mv_ach_known")
             read_ok = (
@@ -661,6 +691,11 @@ class AIOM4PublicController:
                 if ach_known_raw is not None
                 else mv_mask
             ) * mv_mask
+            if same_dim_b is not None:
+                # Only compute execution deviation when readback shares the physical dimension of
+                # `mv_pos`; mark cross-dimensional / missing readbacks as missing (`0.0`, #558).
+                read_ok = read_ok * same_dim_b.to(f64)
+                ach_norm = torch.where(same_dim_b, ach_norm, q_norm)
             gap = (q_norm - ach_norm) * read_ok
             mv_sat_raw = obs.get("mv_sat")
             if mv_sat_raw is not None:
@@ -685,7 +720,15 @@ class AIOM4PublicController:
             else z_mv
         )
         write_auth = mv_movable.to(f64) * (1.0 - lim_conflict).clamp(0.0, 1.0)
-        write_auth_mask = mv_movable & (lim_conflict <= 0.5)
+        mv_w_auth_raw = obs.get("mv_write_auth")
+        if mv_w_auth_raw is not None:
+            mv_w_auth = _to_tensor(mv_w_auth_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2).clamp(0.0, 1.0)
+            write_auth = write_auth * mv_w_auth
+        write_auth_mask = write_auth > 0.5
+        mv_w_win_raw = obs.get("mv_write_window_open")
+        if mv_w_win_raw is not None:
+            mv_w_win = _to_tensor(mv_w_win_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+            write_auth_mask = write_auth_mask & (mv_w_win > 0.5)
         ok_mv = mv_mask
         if self.obs_contract.mv_mode_encoding == "per_channel_kind" and obs.get("mv_kind_code") is not None:
             role_mv = (
@@ -780,6 +823,9 @@ class AIOM4PublicController:
     @torch.no_grad()
     def act(self, obs: Obs) -> torch.Tensor:
         """Compute bounded finite MV action `[-1, 1]` purely from causal public `obs`."""
+        if self.require_wired_contract:
+            validate_wired_public_obs(obs)
+
         ref = obs["mv_pos"]
         in_is_torch = isinstance(ref, torch.Tensor)
         out_dev = ref.device if in_is_torch else torch.device("cpu")
@@ -909,6 +955,10 @@ class AIOM4PublicController:
         a = a * write_auth_mask.to(a.dtype)
 
         prev_req_clipped = self._clip_prev_req(obs, a, write_auth_mask, unbatched=unbatched)
+        # On wired public observations (`mv_write_auth` present), emit the exact limit-clipped move
+        # matching `HflashPretrainArena` and `ControlV1Session` (`aio.control/v1`, #558), while keeping
+        # legacy unwired rollouts 100% bit-identical.
+        out_action = prev_req_clipped if ("mv_write_auth" in obs and obs["mv_write_auth"] is not None) else a
 
         self._last_encoded = dict(
             row=row.detach().clone(),
@@ -917,15 +967,17 @@ class AIOM4PublicController:
             prior=prior_t.detach().clone(),
             fast=fast.detach().clone(),
             mu=mu.detach().clone(),
-            action=a.detach().clone(),
+            raw_action=a.detach().clone(),
+            action=out_action.detach().clone(),
             prev_req=prev_req_clipped.detach().clone(),
+            write_auth_mask=write_auth_mask.detach().clone(),
             archive_edges=None if self._archive_edges is None else self._archive_edges.detach().clone(),
         )
 
         self._prev_action = prev_req_clipped.detach().clone()
         self._tick += 1
 
-        out = a[0] if unbatched else a
+        out = out_action[0] if unbatched else out_action
         return out.to(device=out_dev, dtype=out_dtype)
 
     @torch.no_grad()
@@ -936,6 +988,9 @@ class AIOM4PublicController:
         `_prev_action` with the incumbent controller's actual issued MV command (NEVER a
         shadow neural proposal) so takeover at tick `W` starts from genuine plant history.
         """
+        if self.require_wired_contract:
+            validate_wired_public_obs(obs)
+
         ref = obs["mv_pos"]
         in_is_torch = isinstance(ref, torch.Tensor)
         unbatched = (ref.ndim == 1) if in_is_torch else (np.asarray(ref).ndim == 1)
@@ -1059,6 +1114,8 @@ def policy(
 
 
 __all__ = [
+    "WIRED_PUBLIC_OBS_REQUIRED_KEYS",
     "AIOM4PublicController",
     "policy",
+    "validate_wired_public_obs",
 ]
