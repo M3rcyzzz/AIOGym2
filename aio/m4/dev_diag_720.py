@@ -1,15 +1,17 @@
 """Pure-DEV 720-Step Time-Sliced, Event-Aligned & Equal-Budget Blind Diagnostic Suite for AIO M.4/M.5.
 
-Provides deterministic, single-factor controlled ablations across 6 strictly DEV-only suites
+Provides deterministic, single-factor controlled ablations across 7 strictly DEV-only suites
 (100% disjoint from all frozen 8-track AIOGym-Bench evaluation packs, seeds, and the 20 frozen
 mechanistic evaluation plants `mech-heldout` + `mech-industrial`):
 
-  1. `dev-linear-12x5`  (n=16, 720 steps): mixed self-regulating + integrating + RHP + long-delay + stiff-zone CVs
-  2. `dev-linear-24x10` (n=8,  720 steps): large MIMO scaling check
-  3. `dev-linear-48x20` (n=4,  720 steps): plantwide scale-dilution check
-  4. `dev-fault-12x5`   (n=8,  720 steps): freeze/dropout/drift/stick/slew_degrade + wired `AuthScheduleSpec`
-  5. `dev-mech-train6`  (n=6,  720 steps): 6 representative training-domain mechanistic plants
-  6. `dev-blind-12x5`   (n=16, 720 steps): 4-arm equal-action-budget blind counterfactual (`prior=none`)
+  1. `dev-linear-12x5`       (n=16, 720 steps): mixed self-regulating + integrating + RHP + long-delay + stiff-zone CVs
+  2. `dev-linear-24x10`      (n=8,  720 steps): large MIMO scaling check
+  3. `dev-linear-48x20`      (n=4,  720 steps): plantwide scale-dilution check
+  4. `dev-wired-normal-12x5` (n=16, 720 steps): normal non-fault plants compiled via `compile_work_order` across
+                                                `direct_actuator`, `built_in_sp`, `outer_pi_sp` & physically feasible `mixed`
+  5. `dev-fault-12x5`        (n=8,  720 steps): freeze/dropout/drift/stick/slew_degrade + wired `AuthScheduleSpec`
+  6. `dev-mech-train6`       (n=6,  720 steps): 6 representative training-domain mechanistic plants
+  7. `dev-blind-12x5`        (n=16, 720 steps): 4-arm equal-action-budget blind counterfactual (`prior=none`)
 
 Strict zero-cheating & observability guarantees:
   - Controllers are evaluated strictly through the public `obs` interface (`PublicController`:
@@ -49,16 +51,24 @@ from hflash.protocol.obs import DEFAULT_OBS_VERSION, Obs, PublicSpec, unpermute_
 from hflash.wiring import (
     AUTH_EV_LOCAL_MANUAL,
     AUTH_EV_REVOKE,
+    IN_FLIGHT_POLICY_NAMES,
     ROLE_BUILT_IN_SP,
     ROLE_DIRECT_ACTUATOR,
     ROLE_NAMES,
     ROLE_OUTER_PI_SP,
     AuthScheduleSpec,
     ChannelWiringSpec,
+    ReadbackSpec,
     compile_wiring_recipe,
     inspect_batch_port_capabilities,
 )
-from hflash.work_order import HflashWorkOrder, _derive_inner_pi_params, _extract_unit_pv_info
+from hflash.work_order import (
+    HflashWorkOrder,
+    WorkOrderRecipe,
+    _derive_inner_pi_params,
+    _extract_unit_pv_info,
+    compile_work_order,
+)
 
 # ==============================================================================
 # Constants, Seed Band, & Strict Anti-Overfit Disjointness Registry
@@ -119,7 +129,7 @@ class DevDiagSuiteSpec:
     """Declarative specification for one pure-DEV 720-step diagnostic suite."""
 
     name: str
-    kind: Literal["linear_mixed", "fault_wired", "mech_train6", "blind_counterfactual"]
+    kind: Literal["linear_mixed", "wired_normal", "fault_wired", "mech_train6", "blind_counterfactual"]
     description: str
     dims: tuple[int, int, int, int]
     n_units: int
@@ -131,7 +141,7 @@ class DevDiagSuiteSpec:
 
     def sub_seeds(self) -> tuple[int, ...]:
         """All deterministic numeric seeds consumed by this suite."""
-        if self.kind == "linear_mixed":
+        if self.kind in ("linear_mixed", "wired_normal"):
             return tuple(self.seed + i for i in range(len(DEV_LINEAR_MIX_FAMILIES)))
         return (self.seed,)
 
@@ -160,6 +170,18 @@ DEV_DIAG_SUITES: dict[str, DevDiagSuiteSpec] = {
         dims=(48, 20, 8, 8),
         n_units=4,
         seed=DEV_DIAG_SEED_BASE + 301,
+    ),
+    "dev-wired-normal-12x5": DevDiagSuiteSpec(
+        name="dev-wired-normal-12x5",
+        kind="wired_normal",
+        description=(
+            "Normal non-fault 12x5 linear MIMO compiled via HflashWorkOrder covering "
+            "direct_actuator, built_in_sp, outer_pi_sp, and physically feasible mixed wiring (DEV-only)."
+        ),
+        dims=(12, 5, 2, 2),
+        n_units=16,
+        seed=DEV_DIAG_SEED_BASE + 701,
+        wired=True,
     ),
     "dev-fault-12x5": DevDiagSuiteSpec(
         name="dev-fault-12x5",
@@ -194,6 +216,7 @@ DEFAULT_SUITE_ORDER: tuple[str, ...] = (
     "dev-linear-12x5",
     "dev-linear-24x10",
     "dev-linear-48x20",
+    "dev-wired-normal-12x5",
     "dev-fault-12x5",
     "dev-mech-train6",
     "dev-blind-12x5",
@@ -376,6 +399,129 @@ def _stratified_counts(total: int, k: int) -> list[int]:
     return [base + (1 if i < rem else 0) for i in range(int(k))]
 
 
+def _compile_dev_wired_normal_batch(
+    batch: ProcessBatch,
+    *,
+    seed: int,
+) -> ProcessBatch:
+    """Compile normal non-fault plants through `compile_work_order` across all 4 wiring role categories.
+
+    Stratifies units cleanly (`u % 4`) across:
+      - stratum 0 (`direct`):      `wiring_modes=("all_direct",)` -> pure `direct_actuator`
+      - stratum 1 (`built_in_sp`): `wiring_modes=("native_only",)` with built-in native SP regulators -> pure `built_in_sp`
+      - stratum 2 (`outer_pi_sp`): `wiring_modes=("all_sp",)` -> pure `outer_pi_sp`
+      - stratum 3 (`mixed`):       `wiring_modes=("mixed_direct_sp",)` (with native SP on odd units having >=3 active MVs)
+                                   -> physically feasible `mixed` (`direct_actuator+outer_pi_sp` and
+                                   `built_in_sp+direct_actuator+outer_pi_sp`)
+    """
+    n = int(batch.n)
+    nmv = int(batch.nmv)
+    dev = batch.device
+    caps_all = inspect_batch_port_capabilities(batch)
+
+    stratum_defs: tuple[tuple[str, str], ...] = (
+        ("direct", "all_direct"),
+        ("built_in_sp", "native_only"),
+        ("outer_pi_sp", "all_sp"),
+        ("mixed", "mixed_direct_sp"),
+    )
+    stratum_indices: list[list[int]] = [[] for _ in range(4)]
+    stratum_per_unit: list[str] = [""] * n
+    for u in range(n):
+        s_idx = u % 4
+        stratum_indices[s_idx].append(u)
+        stratum_per_unit[u] = stratum_defs[s_idx][0]
+
+    per_unit_specs: list[Optional[tuple[ChannelWiringSpec, ...]]] = [None] * n
+    combined_bi: dict[tuple[int, int], str] = {}
+    rb_mode = torch.zeros((n, nmv), dtype=torch.long, device="cpu")
+    rb_delay = torch.zeros((n, nmv), dtype=torch.long, device="cpu")
+    rb_stale = torch.zeros((n, nmv), dtype=torch.long, device="cpu")
+    wo_ids: dict[str, str] = {}
+
+    for s_idx, (s_name, w_mode) in enumerate(stratum_defs):
+        idx_s = stratum_indices[s_idx]
+        if not idx_s:
+            continue
+        sub_b = batch.select_units(idx_s)
+        sub_bi: dict[tuple[int, int], str] = {}
+        for loc_i, orig_u in enumerate(idx_s):
+            act_ports = [int(c.port_idx) for c in caps_all[orig_u] if c.active]
+            if s_name == "built_in_sp":
+                for p_idx in act_ports:
+                    sub_bi[(loc_i, p_idx)] = "explicit_inner_pi"
+                    combined_bi[(orig_u, p_idx)] = "explicit_inner_pi"
+            elif s_name == "mixed" and (loc_i % 2 == 1) and len(act_ports) >= 3:
+                # Include physically feasible 3-way mixed (`built_in_sp` + `direct_actuator` + `outer_pi_sp`)
+                p0 = act_ports[0]
+                sub_bi[(loc_i, p0)] = "explicit_inner_pi"
+                combined_bi[(orig_u, p0)] = "explicit_inner_pi"
+
+        recipe_s = WorkOrderRecipe(
+            partition_family=f"dev_wired_normal:{s_name}",
+            partition_topology="12x5",
+            split="dev",
+            wiring_modes=(w_mode,),
+            period_ticks_choices=(1, 1, 2),
+            delay_ticks_choices=(0, 0, 1),
+            in_flight_policies=tuple(IN_FLIGHT_POLICY_NAMES),
+            zero_delta_policy="no_send",
+            ti_mult_range=(0.75, 1.50),
+            kp_gain_frac_range=(0.35, 0.50),
+            auth_event_prob=0.0,
+            slow_sensor_prob=0.0,
+            plan_steps=DEFAULT_STEPS,
+            handover_tick=0,
+            fixed_nseg=max(1, int(batch.nseg)),
+            paired_diagnostic=False,
+            expose_role_to_policy=True,
+            readback_modes=("normal", "delayed", "stale", "none"),
+            readback_delay_ticks_choices=(1, 2),
+        )
+        wo_s = compile_work_order(
+            sub_b,
+            recipe_s,
+            seed=int(seed) + 100 * (s_idx + 1),
+            builtin_regulators=(sub_bi if sub_bi else None),
+            calm_reset=False,
+        )
+        wo_ids[s_name] = wo_s.work_order_id
+        ws_s = wo_s.batch.wiring_spec
+        assert ws_s is not None
+        for loc_i, orig_u in enumerate(idx_s):
+            per_unit_specs[orig_u] = tuple(ws_s.channel_specs[loc_i])
+            if ws_s.readback_spec is not None:
+                rb_mode[orig_u] = ws_s.readback_spec.mode[loc_i].detach().cpu()
+                rb_delay[orig_u] = ws_s.readback_spec.delay_ticks[loc_i].detach().cpu()
+                rb_stale[orig_u] = ws_s.readback_spec.stale_period_ticks[loc_i].detach().cpu()
+
+    final_specs: list[tuple[ChannelWiringSpec, ...]] = []
+    for u in range(n):
+        sp_u = per_unit_specs[u]
+        assert sp_u is not None
+        final_specs.append(sp_u)
+
+    max_d = int(rb_delay.max().item()) if rb_delay.numel() > 0 else 0
+    rb_spec = ReadbackSpec(
+        mode=rb_mode.to(device=dev),
+        delay_ticks=rb_delay.to(device=dev),
+        stale_period_ticks=rb_stale.to(device=dev),
+        ring_depth=max(8, max_d + 2),
+    )
+    wired_batch = compile_wiring_recipe(
+        batch,
+        final_specs,
+        builtin_regulators=(combined_bi if combined_bi else None),
+        auth_schedule=None,
+        readback_spec=rb_spec,
+    )
+    wired_batch.meta["dev_diag_wired"] = True
+    wired_batch.meta["work_order_compiled"] = True
+    wired_batch.meta["work_order_ids"] = wo_ids
+    wired_batch.meta["wiring_strata"] = stratum_per_unit
+    return wired_batch
+
+
 def _attach_dev_fault_wiring(
     batch: ProcessBatch,
     *,
@@ -516,6 +662,36 @@ def build_dev_diag_batch(
             unit_families.extend([fam] * cnt)
         batch = sub_batches[0] if len(sub_batches) == 1 else PR.concat_batches(sub_batches)
         batch.meta["unit_families"] = unit_families
+        batch.meta["dev_diag_suite"] = suite_name
+        batch.meta["dev_diag_seed"] = sd
+        return batch
+
+    if spec.kind == "wired_normal":
+        counts = _stratified_counts(n, len(DEV_LINEAR_MIX_FAMILIES))
+        sub_batches_wn: list[ProcessBatch] = []
+        unit_families_wn: list[str] = []
+        for idx, (fam, cnt) in enumerate(zip(DEV_LINEAR_MIX_FAMILIES, counts)):
+            if cnt <= 0:
+                continue
+            sub_sd = sd + idx
+            sub_viol = _is_forbidden_eval_seed(sub_sd)
+            if sub_viol is not None:
+                raise ValueError(f"ZERO-LEAKAGE VIOLATION in sub-seed {sub_sd}: {sub_viol}")
+            sub_batches_wn.append(
+                PR.build(
+                    cnt,
+                    seed=sub_sd,
+                    dims=spec.dims,
+                    family=fam,
+                    device=device,
+                    permute_slots=True,
+                    faults=0.0,
+                )
+            )
+            unit_families_wn.extend([fam] * cnt)
+        batch = sub_batches_wn[0] if len(sub_batches_wn) == 1 else PR.concat_batches(sub_batches_wn)
+        batch = _compile_dev_wired_normal_batch(batch, seed=sd)
+        batch.meta["unit_families"] = unit_families_wn
         batch.meta["dev_diag_suite"] = suite_name
         batch.meta["dev_diag_seed"] = sd
         return batch
@@ -791,6 +967,252 @@ def _build_event_slice(
     if extra:
         out.update(extra)
     return out
+
+
+def _classify_unit_wiring_case(active_roles: Sequence[str]) -> str:
+    """Classify one wired unit's active port roles into `direct|built_in_sp|outer_pi_sp|mixed|unknown`."""
+    uniq = {str(r) for r in active_roles}
+    if not uniq:
+        return "unwired"
+    if len(uniq) == 1:
+        only = next(iter(uniq))
+        if only == "direct_actuator":
+            return "direct"
+        if only in ("built_in_sp", "outer_pi_sp", "unknown"):
+            return only
+        return "unknown"
+    known = {r for r in uniq if r != "unknown"}
+    return "mixed" if known else "unknown"
+
+
+def _summarize_batch_wiring(batch: ProcessBatch) -> dict[str, Any]:
+    """Build factual compiled-wiring & per-case role-tuple counts for one `ProcessBatch`."""
+    n = int(batch.n)
+    mvm_c = (batch.c["mvm"] > 0.5).detach().cpu()
+    case_counts: dict[str, int] = {
+        "direct": 0,
+        "built_in_sp": 0,
+        "outer_pi_sp": 0,
+        "mixed": 0,
+        "unknown": 0,
+    }
+    port_role_counts: dict[str, int] = {
+        "direct_actuator": 0,
+        "built_in_sp": 0,
+        "outer_pi_sp": 0,
+        "unknown": 0,
+    }
+    role_tuple_counts: dict[str, int] = {}
+
+    wspec = batch.wiring_spec
+    if wspec is None:
+        return {
+            "n_units": n,
+            "compiled_wiring_units": 0,
+            "unwired_units": n,
+            "work_order_compiled": False,
+            "case_counts": case_counts,
+            "role_tuple_counts": role_tuple_counts,
+            "port_role_counts": port_role_counts,
+        }
+
+    r_ids = wspec.role_id.detach().cpu()
+    for u in range(n):
+        act_roles: list[str] = []
+        for j in range(batch.nmv):
+            if bool(mvm_c[u, j].item()):
+                r_name = str(ROLE_NAMES[int(r_ids[u, j].item())])
+                act_roles.append(r_name)
+                port_role_counts[r_name] = port_role_counts.get(r_name, 0) + 1
+        case_lbl = _classify_unit_wiring_case(act_roles)
+        if case_lbl in case_counts:
+            case_counts[case_lbl] += 1
+        sig = "+".join(sorted(set(act_roles))) if act_roles else "none"
+        role_tuple_counts[sig] = role_tuple_counts.get(sig, 0) + 1
+
+    return {
+        "n_units": n,
+        "compiled_wiring_units": n,
+        "unwired_units": 0,
+        "work_order_compiled": bool(batch.meta.get("work_order_compiled", False)),
+        "case_counts": case_counts,
+        "role_tuple_counts": role_tuple_counts,
+        "port_role_counts": port_role_counts,
+    }
+
+
+def _compute_unit_recovery_window_ticks(
+    batch: ProcessBatch,
+    *,
+    horizon: int,
+    k_start: int = 0,
+) -> tuple[list[int], list[Optional[float]]]:
+    """Compute response-time-scaled recovery window `min(horizon // 3, max(64, ceil(3 * median_tau / dt)))` per unit."""
+    n = int(batch.n)
+    cap_win = max(1, int(horizon) // 3)
+    dt_c = batch.c["dt"].detach().cpu().to(torch.float64).clamp_min(1e-6)
+    seg = batch.seg_at(int(k_start))
+    P0 = batch.params(seg, int(k_start))
+    p1r_raw = P0.get("p1r")
+    k_raw = P0.get("K")
+    mrow_c = (
+        batch.c["mrow"].detach().cpu()
+        if "mrow" in batch.c
+        else torch.zeros_like(batch.c["rowm"].detach().cpu())
+    )
+    prc_c = ((batch.c["prc"] > 0.5) & (batch.c["rowm"] > 0.5) & (mrow_c <= 0.5)).detach().cpu()
+    mvm_c = (batch.c["mvm"] > 0.5).detach().cpu()
+
+    p1r_c = p1r_raw[:, :, : batch.nmv].detach().cpu().to(torch.float64) if p1r_raw is not None else None
+    k_c = k_raw[:, :, : batch.nmv].detach().cpu().to(torch.float64) if k_raw is not None else None
+
+    rec_wins: list[int] = []
+    med_taus: list[Optional[float]] = []
+    for u in range(n):
+        dt_u = float(dt_c[u].item())
+        med_tau_s: Optional[float] = None
+        three_tau_ticks = 0
+        if p1r_c is not None and k_c is not None:
+            valid = prc_c[u, :, None] & mvm_c[u, None, :] & (k_c[u].abs() > 0.05) & (p1r_c[u] < -1e-6)
+            if bool(valid.any().item()):
+                tau_ticks = 1.0 / (-p1r_c[u][valid]).clamp_min(1e-6)
+                tau_s = tau_ticks * dt_u
+                med_tau_s = float(tau_s.median().item())
+                three_tau_ticks = int(math.ceil(3.0 * med_tau_s / dt_u))
+        raw_req = max(64, three_tau_ticks)
+        rec_wins.append(int(min(cap_win, raw_req)))
+        med_taus.append(_clean_float(med_tau_s))
+    return rec_wins, med_taus
+
+
+def _summarize_fault_recovery(
+    batch: ProcessBatch,
+    *,
+    steps: int,
+    k_start: int,
+    eff_loss_c: Optional[torch.Tensor] = None,
+    eff_out_c: Optional[torch.Tensor] = None,
+    outside_any_c: Optional[torch.Tensor] = None,
+    stopped_c: Optional[torch.Tensor] = None,
+    cmd_tv_c: Optional[torch.Tensor] = None,
+    act_tv_c: Optional[torch.Tensor] = None,
+    unit_has_act_c: Optional[torch.Tensor] = None,
+    active_rows_c: Optional[torch.Tensor] = None,
+) -> dict[str, Any]:
+    """Compute factual fault-activity, observability, and response-time-scaled post-fault recovery summary."""
+    n = int(batch.n)
+    n_steps = int(steps)
+    rec_wins, med_taus = _compute_unit_recovery_window_ticks(batch, horizon=n_steps, k_start=k_start)
+    win_min = min(rec_wins) if rec_wins else 0
+    win_max = max(rec_wins) if rec_wins else 0
+    win_med = _clean_float(_quantile_finite([float(w) for w in rec_wins], 0.5))
+
+    fs = batch.faults
+    if fs is None or fs.n_slots <= 0:
+        return {
+            "n_units": n,
+            "horizon": n_steps,
+            "fault_scheduled_units": 0,
+            "fault_active_units": 0,
+            "fault_observable_units": 0,
+            "fault_future_units": 0,
+            "post_fault_recovery_units": 0,
+            "recovery_window_cap_ticks": max(1, n_steps // 3),
+            "recovery_window_ticks_min": int(win_min),
+            "recovery_window_ticks_median": win_med,
+            "recovery_window_ticks_max": int(win_max),
+            "median_tau_s": _clean_float(_quantile_finite(med_taus, 0.5)),
+            "post_fault_recovery_rate_pct": None,
+            "post_fault_mean_recovery_ticks": None,
+            "post_fault_median_recovery_ticks": None,
+            "post_fault_mean_loss": None,
+            "post_fault_in_band_pct": None,
+        }
+
+    f_act = fs.active.detach().cpu()
+    f_k0 = fs.k0.detach().cpu() - int(k_start)
+    f_end = f_k0 + fs.dur.detach().cpu()
+
+    scheduled_u = f_act.any(dim=1)
+    ov_slot = f_act & (f_k0 < n_steps) & (f_end > 0)
+    active_u = ov_slot.any(dim=1)
+    future_u = scheduled_u & ((~f_act) | (f_k0 >= n_steps)).all(dim=1)
+
+    observable_cnt = 0
+    post_rec_cnt = 0
+    rec_flags: list[bool] = []
+    rec_ticks_list: list[float] = []
+    post_losses: list[Optional[float]] = []
+    post_ibs: list[Optional[float]] = []
+
+    for u in range(n):
+        if not bool(active_u[u].item()):
+            continue
+        ov_u = ov_slot[u]
+        k_on = int(torch.where(ov_u, f_k0[u].clamp_min(0), torch.full_like(f_k0[u], n_steps)).amin().item())
+        k_end_max = int(torch.where(ov_u, f_end[u], torch.full_like(f_end[u], -1)).amax().item())
+
+        # Observable iff unit is alive when the fault becomes active inside rollout
+        alive_at_onset = True
+        if stopped_c is not None:
+            if k_on == 0:
+                alive_at_onset = not bool(stopped_c[0, u].item())
+            elif 0 < k_on < n_steps:
+                alive_at_onset = not bool(stopped_c[k_on - 1, u].item())
+        if alive_at_onset:
+            observable_cnt += 1
+
+        req_w = rec_wins[u]
+        if 0 < k_end_max <= (n_steps - req_w):
+            post_rec_cnt += 1
+            if (
+                eff_loss_c is not None
+                and eff_out_c is not None
+                and outside_any_c is not None
+                and stopped_c is not None
+                and cmd_tv_c is not None
+                and act_tv_c is not None
+                and unit_has_act_c is not None
+                and active_rows_c is not None
+            ):
+                rec_m = _compute_recovery_metrics(outside_any_c[:, u], stopped_c[:, u], k_end_max, n_steps)
+                rec_flags.append(bool(rec_m["recovered"]))
+                if rec_m["recovery_ticks"] is not None:
+                    rec_ticks_list.append(float(rec_m["recovery_ticks"]))
+                post_w = _slice_unit_window_stats(
+                    eff_loss_u=eff_loss_c[:, u],
+                    eff_out_u=eff_out_c[:, u],
+                    cmd_tv_u=cmd_tv_c[:, u],
+                    act_tv_u=act_tv_c[:, u],
+                    act_has_model=bool(unit_has_act_c[u].item()),
+                    active_rows_u=float(active_rows_c[u].item()),
+                    start=k_end_max,
+                    end=min(n_steps, k_end_max + req_w),
+                )
+                post_losses.append(post_w["loss"])
+                post_ibs.append(post_w["in_band_pct"])
+
+    return {
+        "n_units": n,
+        "horizon": n_steps,
+        "fault_scheduled_units": int(scheduled_u.sum().item()),
+        "fault_active_units": int(active_u.sum().item()),
+        "fault_observable_units": int(observable_cnt),
+        "fault_future_units": int(future_u.sum().item()),
+        "post_fault_recovery_units": int(post_rec_cnt),
+        "recovery_window_cap_ticks": max(1, n_steps // 3),
+        "recovery_window_ticks_min": int(win_min),
+        "recovery_window_ticks_median": win_med,
+        "recovery_window_ticks_max": int(win_max),
+        "median_tau_s": _clean_float(_quantile_finite(med_taus, 0.5)),
+        "post_fault_recovery_rate_pct": _clean_float(
+            100.0 * sum(1.0 for r in rec_flags if r) / float(len(rec_flags)) if rec_flags else None
+        ),
+        "post_fault_mean_recovery_ticks": _clean_float(_mean_finite(rec_ticks_list)),
+        "post_fault_median_recovery_ticks": _clean_float(_quantile_finite(rec_ticks_list, 0.5)),
+        "post_fault_mean_loss": _clean_float(_mean_finite(post_losses)),
+        "post_fault_in_band_pct": _clean_float(_mean_finite(post_ibs)),
+    }
 
 
 def _aggregate_event_summaries(
@@ -1438,6 +1860,8 @@ def _finalize_blind_arms(
         "probe_amp": float(probe_amp),
         "prehistory_steps": pre_steps,
         "arm_order": list(arms.keys()),
+        "wiring_summary": _summarize_batch_wiring(batch),
+        "fault_recovery_summary": _summarize_fault_recovery(batch, steps=n_steps, k_start=0),
         "equal_budget_check": equal_budget_check,
         "arms": arms,
     }
@@ -2013,6 +2437,20 @@ def _run_sliced_rollout_core(
         ),
         "windows": window_summary,
         "event_summary": _aggregate_event_summaries(unit_records),
+        "wiring_summary": _summarize_batch_wiring(batch),
+        "fault_recovery_summary": _summarize_fault_recovery(
+            batch,
+            steps=n_steps,
+            k_start=k_start,
+            eff_loss_c=eff_loss_c,
+            eff_out_c=eff_out_c,
+            outside_any_c=outside_any_c,
+            stopped_c=stopped_c,
+            cmd_tv_c=cmd_tv_c,
+            act_tv_c=act_tv_c,
+            unit_has_act_c=unit_has_act_c,
+            active_rows_c=active_rows_c,
+        ),
         "units": unit_records,
     }
 
@@ -2198,6 +2636,67 @@ def run_blind_counterfactual_suite(
 # ==============================================================================
 # Top-Level Multi-Suite Diagnostic Driver & Human-Readable Table Formatter
 # ==============================================================================
+def evaluate_suite_720(
+    suite_name: str,
+    ctl_or_factory: ControllerOrFactory,
+    *,
+    steps: int = DEFAULT_STEPS,
+    n_scale: float = 1.0,
+    n_units: Optional[int] = None,
+    device: str = "cpu",
+    units: Literal["normalized", "physical"] = "normalized",
+    obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
+    probe_steps: Optional[int] = None,
+    probe_amp: float = 0.25,
+    prehistory_steps: Optional[int] = None,
+    calm: bool = False,
+) -> dict[str, Any]:
+    """Evaluate one named pure-DEV 720-step diagnostic suite with factual wiring & fault-recovery summaries."""
+    if suite_name not in DEV_DIAG_SUITES:
+        raise KeyError(f"Unknown DEV diagnostic suite {suite_name!r}; available: {', '.join(DEV_DIAG_SUITES)}")
+    spec = DEV_DIAG_SUITES[suite_name]
+    t0 = time.perf_counter()
+    # Mechanistic ODE plants run fastest and most accurately on CPU; linear suites use `device`
+    sim_dev = "cpu" if spec.kind == "mech_train6" else device
+    batch = build_dev_diag_batch(
+        suite_name,
+        n_units=n_units,
+        n_scale=n_scale,
+        steps=steps,
+        device=sim_dev,
+    )
+    if spec.kind == "blind_counterfactual":
+        res = run_blind_counterfactual_suite(
+            batch,
+            ctl_or_factory,
+            steps=steps,
+            probe_steps=probe_steps,
+            probe_amp=probe_amp,
+            prehistory_steps=prehistory_steps,
+            units=units,
+            obs_version=obs_version,
+            calm=calm,
+        )
+        res["seed"] = int(spec.seed)
+        res["sub_seeds"] = list(spec.sub_seeds())
+    else:
+        res = run_sliced_rollout(
+            batch,
+            ctl_or_factory,
+            steps=steps,
+            units=units,
+            unpaired=spec.unpaired,
+            obs_version=obs_version,
+            calm=calm,
+        )
+        res["suite"] = suite_name
+        res["kind"] = spec.kind
+        res["seed"] = int(spec.seed)
+        res["sub_seeds"] = list(spec.sub_seeds())
+    res["elapsed_s"] = _clean_float(time.perf_counter() - t0)
+    return res
+
+
 def run_dev_720_diagnostic(
     ctl_or_factory: ControllerOrFactory,
     *,
@@ -2225,52 +2724,52 @@ def run_dev_720_diagnostic(
     t_all0 = time.perf_counter()
     results: dict[str, Any] = {}
     for sname in suite_list:
-        spec = DEV_DIAG_SUITES[sname]
-        t0 = time.perf_counter()
-        # Mechanistic ODE plants run fastest and most accurately on CPU; linear suites use `device`
-        sim_dev = "cpu" if spec.kind == "mech_train6" else device
-        batch = build_dev_diag_batch(
+        results[sname] = evaluate_suite_720(
             sname,
-            n_scale=n_scale,
+            ctl_or_factory,
             steps=steps,
-            device=sim_dev,
+            n_scale=n_scale,
+            device=device,
+            units=units,
+            obs_version=obs_version,
+            probe_steps=probe_steps,
+            probe_amp=probe_amp,
+            prehistory_steps=prehistory_steps,
+            calm=calm,
         )
-        if spec.kind == "blind_counterfactual":
-            res = run_blind_counterfactual_suite(
-                batch,
-                ctl_or_factory,
-                steps=steps,
-                probe_steps=probe_steps,
-                probe_amp=probe_amp,
-                prehistory_steps=prehistory_steps,
-                units=units,
-                obs_version=obs_version,
-                calm=calm,
-            )
-            res["seed"] = int(spec.seed)
-            res["sub_seeds"] = list(spec.sub_seeds())
-        else:
-            res = run_sliced_rollout(
-                batch,
-                ctl_or_factory,
-                steps=steps,
-                units=units,
-                unpaired=spec.unpaired,
-                obs_version=obs_version,
-                calm=calm,
-            )
-            res["suite"] = sname
-            res["kind"] = spec.kind
-            res["seed"] = int(spec.seed)
-            res["sub_seeds"] = list(spec.sub_seeds())
-        res["elapsed_s"] = _clean_float(time.perf_counter() - t0)
-        results[sname] = res
 
     ctl_info = dict(controller_meta or {})
     if "class" not in ctl_info:
         ctl_probe = _resolve_controller(ctl_or_factory)
         ctl_info["class"] = type(ctl_probe).__name__
     ctl_info["privileged"] = False
+
+    # Aggregate compiled-wiring and fault-recovery summaries across evaluated suites
+    agg_wired_units = 0
+    agg_total_units = 0
+    agg_case_counts: dict[str, int] = {
+        "direct": 0,
+        "built_in_sp": 0,
+        "outer_pi_sp": 0,
+        "mixed": 0,
+        "unknown": 0,
+    }
+    agg_fault_active = 0
+    agg_fault_obs = 0
+    agg_fault_post_rec = 0
+    agg_fault_future = 0
+    for sres in results.values():
+        ws_sum = sres.get("wiring_summary") or {}
+        agg_total_units += int(ws_sum.get("n_units", 0))
+        agg_wired_units += int(ws_sum.get("compiled_wiring_units", 0))
+        for ck, cv in (ws_sum.get("case_counts") or {}).items():
+            if ck in agg_case_counts:
+                agg_case_counts[ck] += int(cv)
+        fr_sum = sres.get("fault_recovery_summary") or {}
+        agg_fault_active += int(fr_sum.get("fault_active_units", 0))
+        agg_fault_obs += int(fr_sum.get("fault_observable_units", 0))
+        agg_fault_post_rec += int(fr_sum.get("post_fault_recovery_units", 0))
+        agg_fault_future += int(fr_sum.get("fault_future_units", 0))
 
     report: dict[str, Any] = {
         "schema": SCHEMA_VERSION,
@@ -2287,6 +2786,17 @@ def run_dev_720_diagnostic(
             "calm": bool(calm),
         },
         "anti_overfit_audit": audit,
+        "wiring_summary": {
+            "total_units": agg_total_units,
+            "compiled_wiring_units": agg_wired_units,
+            "case_counts": agg_case_counts,
+        },
+        "fault_recovery_summary": {
+            "fault_active_units": agg_fault_active,
+            "fault_observable_units": agg_fault_obs,
+            "post_fault_recovery_units": agg_fault_post_rec,
+            "fault_future_units": agg_fault_future,
+        },
         "suites": results,
         "elapsed_total_s": _clean_float(time.perf_counter() - t_all0),
     }
@@ -2323,7 +2833,7 @@ def format_summary_table(report: Mapping[str, Any]) -> str:
         sample_labels = std_suites[0][1]["window_labels"]
         full_lbl = std_suites[0][1]["full_window_label"]
         hdr = (
-            f"{'Suite':<18} {'N':>3}  "
+            f"{'Suite':<22} {'N':>3}  "
             + "  ".join(f"{lbl:>8}" for lbl in sample_labels)
             + f"  {full_lbl:>8}  {'InBnd%':>6}  {'Safe%':>5}  {'cmd_tv':>7}  {'act_tv':>7}  {'WorstWin':<8}"
         )
@@ -2334,7 +2844,7 @@ def format_summary_table(report: Mapping[str, Any]) -> str:
             ws = sres["windows"]
             fw = ws[sres["full_window_label"]]
             row = (
-                f"{sname:<18} {sres['n_units']:>3}  "
+                f"{sname:<22} {sres['n_units']:>3}  "
                 + "  ".join(_fmt_f(ws[lbl]["mean_loss"], 8, 3) for lbl in sres["window_labels"])
                 + f"  {_fmt_f(fw['mean_loss'], 8, 3)}"
                 + f"  {_fmt_f(fw['in_band_pct'], 6, 1)}"
@@ -2345,11 +2855,25 @@ def format_summary_table(report: Mapping[str, Any]) -> str:
             )
             lines.append(row)
             if sres.get("wired"):
+                wsum = sres.get("wiring_summary") or {}
+                cc = wsum.get("case_counts") or {}
                 lines.append(
                     f"  └─ wired layers ({sres['full_window_label']}): "
                     f"sp_tv={_fmt_f(fw.get('sp_tv'), 6, 4)} | "
                     f"drive_cmd_tv={_fmt_f(fw.get('drive_cmd_tv'), 6, 4)} | "
-                    f"actual_actuator_tv={_fmt_f(fw.get('actual_actuator_tv'), 6, 4)}"
+                    f"actual_actuator_tv={_fmt_f(fw.get('actual_actuator_tv'), 6, 4)} | "
+                    f"cases(dir={cc.get('direct', 0)},bi={cc.get('built_in_sp', 0)},"
+                    f"pi={cc.get('outer_pi_sp', 0)},mix={cc.get('mixed', 0)})"
+                )
+            fr = sres.get("fault_recovery_summary") or {}
+            if int(fr.get("fault_scheduled_units", 0)) > 0:
+                lines.append(
+                    f"  └─ faults: active={fr.get('fault_active_units', 0)}/{fr.get('n_units', 0)} | "
+                    f"obs={fr.get('fault_observable_units', 0)} | "
+                    f"post_rec={fr.get('post_fault_recovery_units', 0)} "
+                    f"(win={fr.get('recovery_window_ticks_min')}-{fr.get('recovery_window_ticks_max')}t) | "
+                    f"future={fr.get('fault_future_units', 0)} | "
+                    f"rec_rate={_fmt_f(fr.get('post_fault_recovery_rate_pct'), 5, 1)}%"
                 )
             ev = sres.get("event_summary", {})
             ev_parts: list[str] = []
@@ -2424,6 +2948,7 @@ __all__ = [
     "verify_dev_diag_disjointness",
     "resolve_time_windows",
     "build_dev_diag_batch",
+    "evaluate_suite_720",
     "run_sliced_rollout",
     "run_blind_counterfactual_suite",
     "run_dev_720_diagnostic",

@@ -26,6 +26,7 @@ from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 import copy
 from dataclasses import asdict, dataclass, field
+import inspect
 import io
 import json
 import math
@@ -86,6 +87,7 @@ from hflash.core.types import (
     DMAX,
     FAULT_FREEZE,
     FAULT_STICK,
+    HORIZON,
     L_FAIL,
     ProcessBatch,
     SimState,
@@ -99,7 +101,14 @@ from hflash.plants.compositional_mech import (
 )
 from hflash.plants.mech_builder import build_mech
 from hflash.plants.registry import get_plant, list_plants
-from hflash.wiring import IN_FLIGHT_POLICY_NAMES, ROLE_OUTER_PI_SP, ROLE_UNKNOWN
+from hflash.wiring import (
+    IN_FLIGHT_POLICY_NAMES,
+    ROLE_BUILT_IN_SP,
+    ROLE_DIRECT_ACTUATOR,
+    ROLE_NAMES,
+    ROLE_OUTER_PI_SP,
+    ROLE_UNKNOWN,
+)
 from hflash.work_order import (
     HflashWorkOrder,
     WorkOrderRecipe,
@@ -303,6 +312,8 @@ class M5TrainConfig:
     gae_lambda: float = 0.95
     gae_mix: float = 0.5
     tail_mask_steps: int = 64
+    return_segment_steps: int = 0
+    trip_mode: Literal["absorbing_lex", "absorbing"] = "absorbing_lex"
     surv_weight: float = 1.5
     surv_clip: float = 2.0
     cvar_weight: float = 0.25
@@ -328,6 +339,10 @@ class M5TrainConfig:
     eval_steps: int = 384
     eval_n_scale: float = 0.5
     eval_suites: tuple[str, ...] = DEV_DIAG_SUITE_ORDER
+    full_eval_every: int = 0
+    full_eval_steps: int = 720
+    full_eval_n_scale: float = 1.0
+    final_full_eval: Optional[bool] = None
     resume: bool = False
     stop_after: Optional[int] = None
     mix_profile: str = "v50_hflash_wired"
@@ -543,9 +558,12 @@ def build_hflash_batch_for_ticket(
     device: Union[str, torch.device] = "cpu",
 ) -> tuple[ProcessBatch, SimState, dict[str, Any]]:
     """Build one canonical Hflash `ProcessBatch` (optionally wrapped via `compile_work_order`)."""
-    total_h = int(ticket.prehistory_steps) + int(steps)
+    handover_tick = int(ticket.prehistory_steps)
+    control_horizon = int(steps)
+    total_h = handover_tick + control_horizon
     nseg = 1 if ticket.quiet else min(8, max(4, total_h // 80 + 2))
     build_dev = "cpu"  # Always construct cleanly on CPU, then transfer/pin to target device
+    eff_phase_mode = "legacy" if (ticket.quiet or ticket.domain != "hflash_linear") else "five_regime"
 
     if ticket.domain == "hflash_linear":
         assert ticket.dims is not None
@@ -560,6 +578,10 @@ def build_hflash_batch_for_ticket(
             dmax=DMAX,
             permute_slots=True,
             quiet=ticket.quiet,
+            episode_horizon=(None if ticket.quiet else max(HORIZON, total_h + 32)),
+            event_anchor_tick=(None if ticket.quiet else handover_tick),
+            event_rollout_horizon=(None if ticket.quiet else control_horizon),
+            event_phase_mode=eff_phase_mode,
         )
     elif ticket.domain == "hflash_mech":
         if ticket.family in M5_FROZEN_EVAL_MECH_PLANTS:
@@ -598,9 +620,10 @@ def build_hflash_batch_for_ticket(
     else:
         raise ValueError(f"Unsupported domain={ticket.domain!r}")
 
-    wo_meta: dict[str, Any] = {"wired": False, "roles": {}}
+    role_counts: dict[str, int] = {}
+    work_order_id: Optional[str] = None
     if ticket.use_work_order:
-        recipe = _build_work_order_recipe(ticket, steps=steps)
+        recipe = _build_work_order_recipe(ticket, steps=control_horizon)
         wo: HflashWorkOrder = compile_work_order(
             batch,
             recipe,
@@ -609,17 +632,51 @@ def build_hflash_batch_for_ticket(
         )
         batch = wo.batch
         state = wo.initial_state
-        role_counts: dict[str, int] = {}
+        work_order_id = wo.work_order_id
         for u_roles in wo.unit_wiring_roles:
             for r in u_roles:
                 role_counts[r] = role_counts.get(r, 0) + 1
-        wo_meta = {
-            "wired": True,
-            "work_order_id": wo.work_order_id,
-            "roles": role_counts,
-        }
     else:
         state = hflash_reset(batch, calm=ticket.quiet)
+
+    # Factual handover-anchored fault schedule accounting on the realized batch
+    fault_units_active = 0
+    fault_units_post64 = 0
+    fault_units_future = 0
+    fault_units_pre_only = 0
+    fault_units_none = int(batch.n)
+    if batch.faults is not None and batch.faults.n_slots > 0:
+        f_act = batch.faults.active.detach().cpu()
+        f_k0 = batch.faults.k0.detach().cpu()
+        f_end = f_k0 + batch.faults.dur.detach().cpu()
+        has_any = f_act.any(dim=1)
+        ov_slot = f_act & (f_k0 < handover_tick + control_horizon) & (f_end > handover_tick)
+        ov_u = ov_slot.any(dim=1)
+        all_fut = has_any & ((~f_act) | (f_k0 >= handover_tick + control_horizon)).all(dim=1)
+        all_pre = has_any & ((~f_act) | (f_end <= handover_tick)).all(dim=1)
+        max_ov_end = torch.where(ov_slot, f_end, torch.full_like(f_end, -1)).amax(dim=1)
+        post64_u = ov_u & (max_ov_end <= handover_tick + control_horizon - 64)
+        fault_units_active = int(ov_u.sum().item())
+        fault_units_post64 = int(post64_u.sum().item())
+        fault_units_future = int(all_fut.sum().item())
+        fault_units_pre_only = int(all_pre.sum().item())
+        fault_units_none = int((~has_any).sum().item())
+
+    wo_meta: dict[str, Any] = {
+        "wired": bool(ticket.use_work_order),
+        "roles": dict(role_counts),
+        "wiring_role_counts": dict(role_counts),
+        "handover_tick": handover_tick,
+        "control_horizon": control_horizon,
+        "event_phase_mode": eff_phase_mode,
+        "fault_units_active": fault_units_active,
+        "fault_units_post64": fault_units_post64,
+        "fault_units_future": fault_units_future,
+        "fault_units_pre_only": fault_units_pre_only,
+        "fault_units_none": fault_units_none,
+    }
+    if work_order_id is not None:
+        wo_meta["work_order_id"] = work_order_id
 
     # Strip unused continuation tails to minimize serialization footprint in prefetch workers.
     for k_drop in ("tail", "sub_tails", "mech_tail"):
@@ -911,9 +968,17 @@ def extract_static_sysid_targets(
 
     # Valid analytic linear edge mask: linear (mrow==0), controlled (prc>0 & dvr==0 & rowm>0), active MV
     mrow = c_dict["mrow"].to(sim_dev) if "mrow" in c_dict else torch.zeros_like(c_dict["rowm"])
-    lin_cv = (mrow <= 0.5) & (c_dict["prc"] > 0.5) & (c_dict["rowm"] > 0.5) & (c_dict["dvr"] <= 0.5)
+    ctrl_cv = (c_dict["prc"] > 0.5) & (c_dict["rowm"] > 0.5) & (c_dict["dvr"] <= 0.5)
+    lin_cv = (mrow <= 0.5) & ctrl_cv
     act_mv = c_dict["mvm"] > 0.5
-    edge_mask_lin_c = (lin_cv[:, :, None] & act_mv[:, None, :]).float()
+    raw_edge_mask_lin_c = (lin_cv[:, :, None] & act_mv[:, None, :]).float()
+    edge_mask_lin_c = raw_edge_mask_lin_c.clone()
+    link_raw_c = (
+        (c_dict["link"].to(sim_dev) > 0.5)
+        if "link" in c_dict
+        else torch.zeros((batch.n, ncv, nmv), device=sim_dev, dtype=torch.bool)
+    )
+    link_mask_c = (link_raw_c & ctrl_cv[:, :, None] & act_mv[:, None, :]).float()
 
     # Exact dead-time bin in 0..14 via lookup table (pure tensor indexing, zero Python loop)
     phi0 = state.phi.float().clamp_min(1e-3)
@@ -1018,7 +1083,9 @@ def extract_static_sysid_targets(
         return _apply_mv_perm(_apply_row_perm(t, batch.row_perm), batch.mv_perm, dim=2)
 
     k_pub = _perm_cm(k_eff)
+    raw_edge_mask_lin = _perm_cm(raw_edge_mask_lin_c)
     edge_mask_lin = _perm_cm(edge_mask_lin_c)
+    link_mask = _perm_cm(link_mask_c)
     is_coupled = ((k_pub.abs() > 0.05).float() * edge_mask_lin)
     coupled_mask = edge_mask_lin * is_coupled
     sign_k = torch.sign(k_pub) * coupled_mask
@@ -1026,9 +1093,18 @@ def extract_static_sysid_targets(
     dead_bin = _perm_cm(dead_bin_c)
     is_rhp = _perm_cm(is_rhp_c) * coupled_mask
     is_integrating = _apply_row_perm(is_integ_c, batch.row_perm)
+    role_id_c = (
+        wspec.role_id.to(device=sim_dev, dtype=torch.long)
+        if wspec is not None
+        else torch.full((batch.n, nmv), ROLE_DIRECT_ACTUATOR, device=sim_dev, dtype=torch.long)
+    )
+    mv_role_id = _apply_mv_perm(role_id_c, batch.mv_perm, dim=1)
 
     return {
+        "raw_edge_mask_lin": raw_edge_mask_lin.to(device=device, dtype=torch.float32),
         "edge_mask_lin": edge_mask_lin.to(device=device, dtype=torch.float32),
+        "link_mask": link_mask.to(device=device, dtype=torch.float32),
+        "mv_role_id": mv_role_id.to(device=device, dtype=torch.long),
         "coupled_mask": coupled_mask.to(device=device, dtype=torch.float32),
         "sign_k": sign_k.to(device=device, dtype=torch.float32),
         "log_abs_k": log_abs_k.to(device=device, dtype=torch.float32),
@@ -1036,6 +1112,101 @@ def extract_static_sysid_targets(
         "is_coupled": is_coupled.to(device=device, dtype=torch.float32),
         "is_rhp": is_rhp.to(device=device, dtype=torch.float32),
         "is_integrating": is_integrating.to(device=device, dtype=torch.float32),
+    }
+
+
+@torch.no_grad()
+def compute_prior_aux_diagnostics(
+    prior: torch.Tensor,
+    sysid_static: Mapping[str, torch.Tensor],
+) -> dict[str, Any]:
+    """Compute explicit prior-known, aux-supervisable, comparable-edge, and conflict denominators.
+
+    Strictly distinguishes "0 comparable edges -> aux_prior_conflict_rate = NaN (N/A)" from
+    "verified 0/N conflicts -> aux_prior_conflict_rate = 0.0" (#576).
+    """
+    pr = prior.detach().float()
+    dev = pr.device
+    active_edge = pr[..., 0] > 0.5
+    p_dir = pr[..., 1]
+    prior_known = active_edge & (pr[..., 2] > 0.5) & (p_dir.abs() > 0.5)
+
+    em_lin = sysid_static["edge_mask_lin"].to(device=dev, dtype=torch.float32) > 0.5
+    aux_labels = (
+        (sysid_static["coupled_mask"].to(device=dev, dtype=torch.float32) > 0.5)
+        & (sysid_static["sign_k"].to(device=dev, dtype=torch.float32).abs() > 0.5)
+    )
+    sign_k = sysid_static["sign_k"].to(device=dev, dtype=torch.float32)
+    link_raw = sysid_static.get("link_mask")
+    link_mask = (
+        (link_raw.to(device=dev, dtype=torch.float32) > 0.5) & active_edge
+        if link_raw is not None
+        else active_edge
+    )
+    prior_denom_mask = link_mask | prior_known
+
+    comparable = prior_known & aux_labels
+    conflicts = comparable & ((p_dir * sign_k) < 0.0)
+
+    def _summarize_mask(sel: torch.Tensor) -> dict[str, Any]:
+        ae_n = int((active_edge & sel).sum().item())
+        lk_n = int((link_mask & sel).sum().item())
+        pk_denom_n = int((prior_denom_mask & sel).sum().item())
+        pk_n = int((prior_known & sel).sum().item())
+        sup_n = int((em_lin & sel).sum().item())
+        lbl_n = int((aux_labels & sel).sum().item())
+        comp_n = int((comparable & sel).sum().item())
+        conf_n = int((conflicts & sel).sum().item())
+        return {
+            "active_edges": ae_n,
+            "links": lk_n,
+            "known": pk_n,
+            "aux_supervisable_edges": sup_n,
+            "labels": lbl_n,
+            "comparable": comp_n,
+            "conflicts": conf_n,
+            "prior_known_rate": (float(pk_n) / float(pk_denom_n)) if pk_denom_n > 0 else float("nan"),
+            "aux_supervisable_rate": (float(sup_n) / float(ae_n)) if ae_n > 0 else float("nan"),
+            "aux_prior_conflict_rate": (float(conf_n) / float(comp_n)) if comp_n > 0 else float("nan"),
+        }
+
+    overall = _summarize_mask(torch.ones_like(active_edge))
+
+    role_raw = sysid_static.get("mv_role_id")
+    by_role: dict[str, dict[str, Any]] = {}
+    if role_raw is not None:
+        r_t = role_raw.to(device=dev, dtype=torch.long)
+        for r_idx, r_name in enumerate(ROLE_NAMES):
+            r_sel = (r_t == r_idx)[:, None, :].expand_as(active_edge)
+            by_role[r_name] = _summarize_mask(r_sel)
+    else:
+        by_role["direct_actuator"] = dict(overall)
+        for r_name in ("built_in_sp", "outer_pi_sp", "unknown"):
+            by_role[r_name] = {
+                "active_edges": 0,
+                "links": 0,
+                "known": 0,
+                "aux_supervisable_edges": 0,
+                "labels": 0,
+                "comparable": 0,
+                "conflicts": 0,
+                "prior_known_rate": float("nan"),
+                "aux_supervisable_rate": float("nan"),
+                "aux_prior_conflict_rate": float("nan"),
+            }
+
+    return {
+        "active_edges": overall["active_edges"],
+        "links": overall["links"],
+        "prior_known_edges": overall["known"],
+        "aux_supervisable_edges": overall["aux_supervisable_edges"],
+        "aux_label_edges": overall["labels"],
+        "aux_comparable_edges": overall["comparable"],
+        "aux_prior_conflict_edges": overall["conflicts"],
+        "prior_known_rate": overall["prior_known_rate"],
+        "aux_supervisable_rate": overall["aux_supervisable_rate"],
+        "aux_prior_conflict_rate": overall["aux_prior_conflict_rate"],
+        "by_role": by_role,
     }
 
 
@@ -1241,7 +1412,10 @@ class RolloutBuffer:
     logp_old: torch.Tensor               # (NG, T, M) exact behavioral log N(raw_act | mu_old, (std_old*std_scale_beh)^2)
     act_mask: torch.Tensor               # (NG, T, M)
     raw_op: torch.Tensor                 # (NG, T)
-    events: torch.Tensor                 # (NG, T)
+    events: torch.Tensor                 # (NG, T) first_trip | first_fail
+    event_trip: torch.Tensor             # (NG, T) first_trip = trip_k & (~fail_k) & (~stopped)
+    event_fail: torch.Tensor             # (NG, T) first_fail = fail_k & (~stopped)
+    auth_revoked: torch.Tensor           # (NG, T) ((~auth_mask).all(dim=-1) & alive_pre)
     alive: torch.Tensor                  # (NG, T)
     started_live: torch.Tensor           # (NG,)
     priv_summary: torch.Tensor           # (NG, T, PRIV_DIM_V5) strictly pre-action priv(s_t)
@@ -1295,6 +1469,9 @@ def _run_rollout_tick_loop(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
     Optional[torch.Tensor],
     Optional[torch.Tensor],
     torch.Tensor,
@@ -1329,6 +1506,9 @@ def _run_rollout_tick_loop(
     amask_buf = torch.empty((ng, steps, nmv), device=device, dtype=torch.float32)
     raw_op_buf = torch.empty((ng, steps), device=device, dtype=torch.float32)
     ev_buf = torch.empty((ng, steps), device=device, dtype=torch.float32)
+    ev_trip_buf = torch.empty((ng, steps), device=device, dtype=torch.float32)
+    ev_fail_buf = torch.empty((ng, steps), device=device, dtype=torch.float32)
+    auth_rev_buf = torch.empty((ng, steps), device=device, dtype=torch.float32)
     alive_buf = torch.empty((ng, steps), device=device, dtype=torch.float32)
     priv_buf = torch.empty((ng, steps, PRIV_DIM_V5), device=device, dtype=torch.float32)
     frozen_buf = torch.empty((ng, steps, ncv), device=device, dtype=torch.float32)
@@ -1420,6 +1600,7 @@ def _run_rollout_tick_loop(
         auth_mask, clipped_req = compute_public_write_auth_and_clip(
             obs, a_for_exec, device=device, unbatched=False
         )
+        auth_rev_t = ((~auth_mask).all(dim=-1) & alive_pre).to(device=device, dtype=torch.float32)
         act_mask_t = (auth_mask & alive_pre[:, None]).float()
         exec_act_t = (clipped_req if is_wired > 0.5 else (a_for_exec * auth_mask.float())) * alive_pre[:, None].float()
 
@@ -1440,6 +1621,8 @@ def _run_rollout_tick_loop(
         fail_k = out.fail | (~torch.isfinite(out.loss))
         trip_k = out.trip
         ev_raw = fail_k | trip_k
+        first_fail = fail_k & (~stopped)
+        first_trip = trip_k & (~fail_k) & (~stopped)
         first_ev = ev_raw & (~stopped)
         stopped_next = stopped | ev_raw
         ever_tripped = ever_tripped | trip_k
@@ -1463,6 +1646,9 @@ def _run_rollout_tick_loop(
         amask_buf[:, ti] = act_mask_t
         raw_op_buf[:, ti] = raw_op_k
         ev_buf[:, ti] = first_ev.to(device=device, dtype=torch.float32)
+        ev_trip_buf[:, ti] = first_trip.to(device=device, dtype=torch.float32)
+        ev_fail_buf[:, ti] = first_fail.to(device=device, dtype=torch.float32)
+        auth_rev_buf[:, ti] = auth_rev_t
         alive_buf[:, ti] = alive_pre.float()
         priv_buf[:, ti] = priv_t
         frozen_buf[:, ti] = fr_t
@@ -1523,6 +1709,9 @@ def _run_rollout_tick_loop(
         amask_buf,
         raw_op_buf,
         ev_buf,
+        ev_trip_buf,
+        ev_fail_buf,
+        auth_rev_buf,
         alive_buf,
         priv_buf,
         val_buf,
@@ -1666,6 +1855,9 @@ def rollout_m5_batch(
         amask_buf,
         raw_op_buf,
         ev_buf,
+        ev_trip_buf,
+        ev_fail_buf,
+        auth_rev_buf,
         alive_buf,
         priv_buf,
         val_buf,
@@ -1716,6 +1908,9 @@ def rollout_m5_batch(
         act_mask=amask_buf,
         raw_op=raw_op_buf,
         events=ev_buf,
+        event_trip=ev_trip_buf,
+        event_fail=ev_fail_buf,
+        auth_revoked=auth_rev_buf,
         alive=alive_buf,
         started_live=started_live_g,
         priv_summary=priv_buf,
@@ -1833,6 +2028,23 @@ def ppo_update_m5(
         else min(int(train_cfg.tail_mask_steps), t_len // 4)
     )
 
+    # Safe signature-filtered forwarding for explicit event separation & segmented return continuity
+    _adv_sig = inspect.signature(compute_separated_rloo_gae_advantages)
+    _adv_params = _adv_sig.parameters
+    _has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _adv_params.values())
+    _extra_adv_raw: dict[str, Any] = {
+        "event_trip": buf.event_trip,
+        "event_fail": buf.event_fail,
+        "auth_revoked": buf.auth_revoked,
+        "return_segment_steps": int(train_cfg.return_segment_steps),
+        "trip_mode": str(train_cfg.trip_mode),
+    }
+    _extra_adv_kwargs = (
+        _extra_adv_raw
+        if _has_varkw
+        else {k: v for k, v in _extra_adv_raw.items() if k in _adv_params}
+    )
+
     adv_out = compute_separated_rloo_gae_advantages(
         buf.raw_op,
         buf.events,
@@ -1850,6 +2062,7 @@ def ppo_update_m5(
         surv_clip=train_cfg.surv_clip,
         cvar_weight=train_cfg.cvar_weight,
         adv_clip=train_cfg.adv_clip,
+        **_extra_adv_kwargs,
     )
     adv = adv_out["adv"].detach()
     valid_mask = adv_out["valid_mask"].detach()
@@ -1857,10 +2070,27 @@ def ppo_update_m5(
     if val_targets is not None:
         val_targets = val_targets.detach()
 
-    # Shape-adaptive micro-batch & time chunking (keeps 48x20 @ T=320, G=4 safely < 20 GB VRAM!)
-    is_large_plant = (ncv >= 36) or (nmv >= 16)
-    mb_size = min(ng, max(1, int(train_cfg.micro_batch_48 if is_large_plant else train_cfg.micro_batch)))
-    tc_size = min(t_len, max(1, int(train_cfg.time_chunk_48 if is_large_plant else train_cfg.time_chunk)))
+    # Compute explicit base-unit prior-known vs aux-supervisable vs comparable-edge denominators (#576)
+    g_stride = max(1, int(buf.groups))
+    prior_aux_diag = compute_prior_aux_diagnostics(
+        buf.prior[::g_stride],
+        {k: v[::g_stride] for k, v in buf.sysid_static.items()},
+    )
+
+    # Shape-adaptive micro-batch & time chunking (3-tier edge budget: 12x5 <= 60, 24x10 ~ 240, 48x20 ~ 960)
+    edge_cnt = int(ncv) * int(nmv)
+    is_large_plant = (ncv >= 36) or (nmv >= 16) or (edge_cnt >= 500)
+    is_mid_plant = (not is_large_plant) and (edge_cnt >= 180)
+    if is_large_plant:
+        mb_size = min(ng, max(1, int(train_cfg.micro_batch_48)))
+        tc_size = min(t_len, max(1, int(train_cfg.time_chunk_48)))
+    elif is_mid_plant:
+        mb_mid = max(int(train_cfg.micro_batch_48) * 2, int(train_cfg.micro_batch) // 2)
+        mb_size = min(ng, max(1, min(int(train_cfg.micro_batch), mb_mid)))
+        tc_size = min(t_len, max(1, int(train_cfg.time_chunk)))
+    else:
+        mb_size = min(ng, max(1, int(train_cfg.micro_batch)))
+        tc_size = min(t_len, max(1, int(train_cfg.time_chunk)))
     time_ranges = [(t0, min(t_len, t0 + tc_size)) for t0 in range(0, t_len, tc_size)]
 
     # Precompute EMA anchor (ema_mu, ema_std) ONCE under no_grad reusing cached pair/gram!
@@ -2204,6 +2434,10 @@ def ppo_update_m5(
             "critic_loss": acc_val,
             "aux_loss": acc_aux,
             "aux_sign_acc": (sign_correct_sum / sign_total_sum) if sign_total_sum > 0.0 else float("nan"),
+            "prior_known_rate": float(prior_aux_diag["prior_known_rate"]),
+            "aux_supervisable_rate": float(prior_aux_diag["aux_supervisable_rate"]),
+            "aux_comparable_edges": float(prior_aux_diag["aux_comparable_edges"]),
+            "aux_prior_conflict_rate": float(prior_aux_diag["aux_prior_conflict_rate"]),
             "grad_norm": grad_norm_f,
             "adv_rms": float(adv_out["adv_rms"].item()),
             "replay_error": replay_error_max,
@@ -2304,6 +2538,8 @@ def run_m5_dev_eval(
     n_scale: float = 0.5,
     device: Union[str, torch.device] = "cpu",
     units: Literal["physical", "normalized"] = "physical",
+    eval_mode: Optional[Literal["screen", "full_720"]] = None,
+    return_full_report: bool = False,
 ) -> dict[str, Any]:
     """Evaluate EMA deploy actor STRICTLY on pure-DEV diagnostic suites (ZERO frozen-bench peeking!)."""
     dev_str = torch.device(device).type
@@ -2329,6 +2565,8 @@ def run_m5_dev_eval(
     suite_losses: dict[str, float] = {}
     suite_in_band: dict[str, float] = {}
     suite_safe: dict[str, float] = {}
+    suite_wiring_summary: dict[str, Any] = {}
+    suite_fault_recovery_summary: dict[str, Any] = {}
 
     def _extract_full_win(entry: Mapping[str, Any]) -> Mapping[str, Any]:
         wins = entry.get("windows") or {}
@@ -2343,6 +2581,10 @@ def run_m5_dev_eval(
         return {}
 
     for sname, sres in report["suites"].items():
+        if sres.get("wiring_summary") is not None:
+            suite_wiring_summary[sname] = sres["wiring_summary"]
+        if sres.get("fault_recovery_summary") is not None:
+            suite_fault_recovery_summary[sname] = sres["fault_recovery_summary"]
         if sres.get("kind") == "blind_counterfactual" or "arms" in sres:
             arm_losses: list[float] = []
             arm_ib: list[float] = []
@@ -2381,21 +2623,37 @@ def run_m5_dev_eval(
     mean_safe = sum(suite_safe.values()) / max(len(suite_safe), 1)
     # Higher is better: reward lower log-loss, higher in-band%, and penalize any trip/failure strongly.
     dev_score = -mean_log_loss + 0.01 * mean_ib - 2.0 * (1.0 - mean_safe / 100.0)
+    resolved_mode: Literal["screen", "full_720"] = (
+        eval_mode
+        if eval_mode is not None
+        else ("full_720" if (int(steps) >= 720 and float(n_scale) >= 1.0) else "screen")
+    )
+    score_r = round(float(dev_score), 6)
 
-    return {
+    out_eval: dict[str, Any] = {
         "pure_dev_only": True,
         "frozen_eval_touched": False,
+        "eval_mode": resolved_mode,
         "steps": int(steps),
         "n_scale": float(n_scale),
-        "dev_score": round(float(dev_score), 6),
+        "dev_score": score_r,
+        "dev_screen_score": score_r if resolved_mode == "screen" else None,
+        "dev_full720_score": score_r if resolved_mode == "full_720" else None,
         "mean_loss": round(float(mean_loss), 4),
         "mean_in_band_pct": round(float(mean_ib), 2),
         "mean_safe_pct": round(float(mean_safe), 2),
         "suite_losses": {k: round(v, 4) for k, v in suite_losses.items()},
         "suite_in_band_pct": {k: round(v, 2) for k, v in suite_in_band.items()},
         "suite_safe_pct": {k: round(v, 2) for k, v in suite_safe.items()},
+        "wiring_summary": report.get("wiring_summary"),
+        "fault_recovery_summary": report.get("fault_recovery_summary"),
+        "suite_wiring_summary": suite_wiring_summary,
+        "suite_fault_recovery_summary": suite_fault_recovery_summary,
         "elapsed_s": report.get("elapsed_total_s"),
     }
+    if return_full_report:
+        out_eval["full_report"] = report
+    return out_eval
 
 
 def _resolve_device(raw_device: str) -> torch.device:
@@ -2449,6 +2707,8 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
     actor_ckpt_path = out_dir / "actor.pt"
     best_ckpt_path = out_dir / "best.pt"
     best_eval_path = out_dir / "best_eval.json"
+    best_full720_ckpt_path = out_dir / "best_full720.pt"
+    best_full720_eval_path = out_dir / "best_full720_eval.json"
 
     if (not train_cfg.resume) and metrics_path.is_file():
         metrics_path.unlink()
@@ -2473,6 +2733,8 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
     start_step = 0
     best_dev_score = -1e18
     best_step = -1
+    best_full720_score = -1e18
+    best_full720_step = -1
     effective_control_steps = 0
     gpu_wall_s = 0.0
     ledger = init_coverage_ledger(train_cfg)
@@ -2485,6 +2747,8 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
         start_step = int(ck.get("step", 0))
         best_dev_score = float(ck.get("best_dev_score", -1e18))
         best_step = int(ck.get("best_step", -1))
+        best_full720_score = float(ck.get("best_full720_score", -1e18))
+        best_full720_step = int(ck.get("best_full720_step", -1))
         effective_control_steps = int(ck.get("effective_control_steps", 0))
         gpu_wall_s = float(ck.get("gpu_wall_s", 0.0))
         if isinstance(ck.get("ledger"), Mapping):
@@ -2494,7 +2758,8 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
 
     policy_compiled: nn.Module = wrapper.policy
     if train_cfg.compile and hasattr(torch, "compile"):
-        policy_compiled = torch.compile(wrapper.policy)  # type: ignore[assignment]
+        wrapper.policy.compile_modules(mode="default", dynamic=True)
+        ema_policy.compile_modules(mode="default", dynamic=True)
 
     target_end = int(train_cfg.iters)
     if train_cfg.stop_after is not None:
@@ -2509,6 +2774,7 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
     t_run_start = time.perf_counter()
     last_row: dict[str, Any] = {}
     last_dev_eval: Optional[dict[str, Any]] = None
+    last_full720_eval: Optional[dict[str, Any]] = None
 
     try:
         # Prime prefetch queue ahead of first iteration
@@ -2587,6 +2853,10 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
                     "prior": ticket.prior_mode,
                     "wired": bool(wo_meta.get("wired", False)),
                     "cold_start": bool(ticket.prehistory_steps == 0),
+                    "handover_tick": int(wo_meta.get("handover_tick", ticket.prehistory_steps)),
+                    "event_phase_mode": str(wo_meta.get("event_phase_mode", "legacy")),
+                    "fault_units_active": int(wo_meta.get("fault_units_active", 0)),
+                    "fault_units_post64": int(wo_meta.get("fault_units_post64", 0)),
                     "batch_size": ticket.batch_size,
                     "groups": buf.groups,
                     "steps": int(train_cfg.steps),
@@ -2598,6 +2868,10 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
                     "critic_loss": upd["critic_loss"],
                     "aux_loss": upd["aux_loss"],
                     "aux_sign_acc": upd["aux_sign_acc"],
+                    "prior_known_rate": upd["prior_known_rate"],
+                    "aux_supervisable_rate": upd["aux_supervisable_rate"],
+                    "aux_comparable_edges": int(upd["aux_comparable_edges"]),
+                    "aux_prior_conflict_rate": upd["aux_prior_conflict_rate"],
                     "replay_error": upd["replay_error"],
                     "adv_rms": upd["adv_rms"],
                     "grad_norm": upd["grad_norm"],
@@ -2633,7 +2907,7 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
                     flush=True,
                 )
 
-            # Pure-DEV evaluation & deploy-only `best.pt` selection (ZERO frozen-bench peeking!)
+            # Pure-DEV fast screening & deploy-only `best.pt` selection (ZERO frozen-bench peeking!)
             if int(train_cfg.eval_every) > 0 and (completed_step % int(train_cfg.eval_every) == 0):
                 dev_res = run_m5_dev_eval(
                     ema_policy,
@@ -2642,10 +2916,12 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
                     n_scale=float(train_cfg.eval_n_scale),
                     device=device,
                     units="physical",
+                    eval_mode="screen",
                 )
                 last_dev_eval = dev_res
                 print(
-                    f"[m5 dev-eval @ step {completed_step}] dev_score={dev_res['dev_score']:.4f} "
+                    f"[m5 dev-screen @ step {completed_step}] dev_screen_score={dev_res['dev_screen_score']:.4f} "
+                    f"(steps={dev_res['steps']}, n_scale={dev_res['n_scale']}) "
                     f"loss={dev_res['mean_loss']:.3f} in_band={dev_res['mean_in_band_pct']:.1f}% "
                     f"safe={dev_res['mean_safe_pct']:.1f}%",
                     flush=True,
@@ -2664,6 +2940,63 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
                         json.dumps({"step": completed_step, "dev_eval": dev_res}, indent=2, allow_nan=False) + "\n",
                     )
 
+            # Full-720 scheduled / final pure-DEV checkpoint evaluation (`eval_full_720_step{N}.json` + `best_full720.pt`)
+            eff_final_full = (
+                bool(train_cfg.final_full_eval)
+                if train_cfg.final_full_eval is not None
+                else (
+                    int(train_cfg.full_eval_every) > 0
+                    or (int(train_cfg.eval_every) > 0 and int(train_cfg.iters) >= 100)
+                )
+            )
+            run_full_now = (
+                (int(train_cfg.full_eval_every) > 0 and (completed_step % int(train_cfg.full_eval_every) == 0))
+                or (eff_final_full and completed_step == target_end)
+            )
+            if run_full_now:
+                full_res_raw = run_m5_dev_eval(
+                    ema_policy,
+                    suites=train_cfg.eval_suites,
+                    steps=int(train_cfg.full_eval_steps),
+                    n_scale=float(train_cfg.full_eval_n_scale),
+                    device=device,
+                    units="physical",
+                    eval_mode="full_720",
+                    return_full_report=True,
+                )
+                full_report = full_res_raw.pop("full_report")
+                last_full720_eval = full_res_raw
+                full_json_path = out_dir / f"eval_full_720_step{completed_step}.json"
+                write_text_atomic(
+                    full_json_path,
+                    json.dumps(
+                        {"step": completed_step, "dev_eval": full_res_raw, "report": full_report},
+                        indent=2,
+                        allow_nan=False,
+                    )
+                    + "\n",
+                )
+                print(
+                    f"[m5 dev-full720 @ step {completed_step}] dev_full720_score={full_res_raw['dev_full720_score']:.4f} "
+                    f"(steps={full_res_raw['steps']}, n_scale={full_res_raw['n_scale']}) "
+                    f"loss={full_res_raw['mean_loss']:.3f} in_band={full_res_raw['mean_in_band_pct']:.1f}% "
+                    f"safe={full_res_raw['mean_safe_pct']:.1f}% -> {full_json_path.name}",
+                    flush=True,
+                )
+                if float(full_res_raw["dev_score"]) > best_full720_score:
+                    best_full720_score = float(full_res_raw["dev_score"])
+                    best_full720_step = completed_step
+                    save_m5_deploy_checkpoint(
+                        best_full720_ckpt_path,
+                        ema_policy,
+                        step_idx=completed_step,
+                        extra_meta={"dev_full720_eval": full_res_raw},
+                    )
+                    write_text_atomic(
+                        best_full720_eval_path,
+                        json.dumps({"step": completed_step, "dev_eval": full_res_raw}, indent=2, allow_nan=False) + "\n",
+                    )
+
             # Periodic & final checkpointing (resumable last.pt + deploy-only actor.pt + coverage_ledger.json)
             if (completed_step % max(1, int(train_cfg.save_every)) == 0) or (completed_step == target_end):
                 save_m5_deploy_checkpoint(actor_ckpt_path, ema_policy, step_idx=completed_step)
@@ -2680,6 +3013,8 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
                         "optimizer_state_dict": optimizer.state_dict(),
                         "best_dev_score": best_dev_score,
                         "best_step": best_step,
+                        "best_full720_score": best_full720_score,
+                        "best_full720_step": best_full720_step,
                         "effective_control_steps": effective_control_steps,
                         "gpu_wall_s": gpu_wall_s,
                         "ledger": ledger,
@@ -2699,15 +3034,19 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
         "completed_step": target_end,
         "best_step": best_step,
         "best_dev_score": None if best_step < 0 else best_dev_score,
+        "best_full720_step": best_full720_step,
+        "best_full720_score": None if best_full720_step < 0 else best_full720_score,
         "effective_control_steps": effective_control_steps,
         "gpu_wall_s": round(gpu_wall_s, 4),
         "actor_path": str(actor_ckpt_path),
         "best_path": str(best_ckpt_path),
+        "best_full720_path": str(best_full720_ckpt_path) if best_full720_ckpt_path.is_file() else None,
         "last_path": str(last_ckpt_path),
         "ledger_path": str(ledger_path),
         "metrics_path": str(metrics_path),
         "last_metrics": last_row,
         "last_dev_eval": last_dev_eval,
+        "last_full720_eval": last_full720_eval,
     }
 
 
@@ -2727,7 +3066,10 @@ def calibrate_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
     ema_policy = M5Policy(m5_cfg).to(device)
     ema_policy.load_state_dict(wrapper.policy.state_dict(), strict=True)
     optimizer = torch.optim.AdamW(wrapper.parameters(), lr=float(train_cfg.lr), weight_decay=float(train_cfg.weight_decay))
-    policy_compiled: nn.Module = torch.compile(wrapper.policy) if (train_cfg.compile and hasattr(torch, "compile")) else wrapper.policy  # type: ignore[assignment]
+    policy_compiled: nn.Module = wrapper.policy
+    if train_cfg.compile and hasattr(torch, "compile"):
+        wrapper.policy.compile_modules(mode="default", dynamic=True)
+        ema_policy.compile_modules(mode="default", dynamic=True)
 
     base_seed = int(train_cfg.seed)
     cap_pre = min(int(train_cfg.max_prehistory), max(0, int(train_cfg.steps) // 4))
@@ -2850,6 +3192,7 @@ __all__ = [
     "sample_v50_ticket",
     "build_hflash_batch_for_ticket",
     "extract_static_sysid_targets",
+    "compute_prior_aux_diagnostics",
     "rollout_m5_batch",
     "ppo_update_m5",
     "init_coverage_ledger",
