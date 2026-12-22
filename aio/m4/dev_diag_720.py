@@ -58,7 +58,7 @@ from hflash.wiring import (
     compile_wiring_recipe,
     inspect_batch_port_capabilities,
 )
-from hflash.work_order import _derive_inner_pi_params, _extract_unit_pv_info
+from hflash.work_order import HflashWorkOrder, _derive_inner_pi_params, _extract_unit_pv_info
 
 # ==============================================================================
 # Constants, Seed Band, & Strict Anti-Overfit Disjointness Registry
@@ -575,6 +575,18 @@ def build_dev_diag_batch(
 # Controller Helpers & Strict Public Boundary Enforcement
 # ==============================================================================
 ControllerOrFactory = Union[PublicController, Callable[[], PublicController]]
+BatchOrWorkOrder = Union[ProcessBatch, HflashWorkOrder]
+
+
+def _unwrap_batch_and_state(
+    batch_or_wo: BatchOrWorkOrder,
+    initial_state: Optional[SimState] = None,
+) -> tuple[ProcessBatch, Optional[SimState]]:
+    """Accept either a `ProcessBatch` or an `HflashWorkOrder` seamlessly on one unified timeline."""
+    if isinstance(batch_or_wo, HflashWorkOrder):
+        st0 = batch_or_wo.initial_state if initial_state is None else initial_state
+        return batch_or_wo.batch, st0
+    return batch_or_wo, initial_state
 
 
 def _resolve_controller(ctl_or_factory: ControllerOrFactory) -> PublicController:
@@ -910,89 +922,273 @@ def _generate_blind_prehistory(
     probe_amp: float,
     units: Literal["normalized", "physical"] = "normalized",
     obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
+    calm: bool = False,
+    initial_state: Optional[SimState] = None,
 ) -> dict[str, Any]:
-    """Generate authentic segment-0 causal prehistory and sign-swapped cross-unit permuted counterfactual.
+    """Generate authentic continuous causal prehistory `0..W_pre-1` and sign-swapped permuted counterfactual.
 
-    Uses `batch.freeze_at(0)` (strictly segment-0 commissioning physics, ZERO future `k > 0`
-    disturbance/setpoint leakage) driven by balanced zero-sum orthogonal excitation so the plant
-    returns near rest at handover while revealing authentic plant gain signs, coupling, and delays.
+    Runs directly on the actual continuous `ProcessBatch` (preserving live `SimState`: inner loops,
+    delay queues, actuator `xv`, in-flight queue, termination flags, disturbance & target clocks)
+    so adjacent handover at `k = W_pre` is 100% physically continuous (`max |seen[0].prev - end.prev| == 0`).
     """
     n_pre = int(prehistory_steps)
-    b_pre = batch.freeze_at(0)
-    probe = _build_orthogonal_probe_schedule(b_pre, probe_steps=n_pre, amp=probe_amp)
+    probe = _build_orthogonal_probe_schedule(batch, probe_steps=n_pre, amp=probe_amp)
 
-    st = reset(b_pre, calm=True)
-    mvm_f = (b_pre.c["mvm"] > 0).to(device=b_pre.device, dtype=torch.float64)
+    dev = batch.device
+    is_wired = batch.wiring_spec is not None
+    st = initial_state.clone() if initial_state is not None else reset(batch, calm=calm)
+    mvm_b = (batch.c["mvm"] > 0).to(dev)
+    mvm_f = mvm_b.to(torch.float64)
     active_mvs = mvm_f.sum(dim=-1).clamp_min(1.0)
-    slew_b = b_pre.c["slew"].to(device=b_pre.device, dtype=torch.float64).clamp_min(1e-12)
+    slew_b = batch.c["slew"].to(device=dev, dtype=torch.float64).clamp_min(1e-12)
+
+    if is_wired:
+        assert batch.wiring_spec is not None
+        role_id = batch.wiring_spec.role_id.to(dev)
+        sp_modeled = mvm_b & ((role_id == ROLE_OUTER_PI_SP) | (role_id == ROLE_BUILT_IN_SP))
+        drv_modeled = mvm_b & ((role_id == ROLE_DIRECT_ACTUATOR) | (role_id == ROLE_OUTER_PI_SP))
+        act_modeled = mvm_b & ((role_id == ROLE_DIRECT_ACTUATOR) | (role_id == ROLE_OUTER_PI_SP))
+        is_outer_b = mvm_b & (role_id == ROLE_OUTER_PI_SP)
+        is_builtin_b = mvm_b & (role_id == ROLE_BUILT_IN_SP)
+        is_direct_b = mvm_b & (role_id == ROLE_DIRECT_ACTUATOR)
+    else:
+        sp_modeled = drv_modeled = is_outer_b = is_builtin_b = is_direct_b = None
+        act_modeled = mvm_b
+    act_modeled_cnt = act_modeled.to(torch.float64).sum(dim=-1)
+    unit_has_act_model = act_modeled_cnt > 0.5
 
     real_seq: list[tuple[Obs, torch.Tensor]] = []
     cmd_tv_steps: list[torch.Tensor] = []
     act_tv_steps: list[torch.Tensor] = []
+    stopped_pre = (st.fail | st.tripped).to(device=dev, dtype=torch.bool).clone()
 
     for k in range(n_pre):
-        obs_k = observe(b_pre, st, k, units=units, unpaired=True, obs_version=obs_version)
+        obs_k = observe(batch, st, k, units=units, unpaired=True, obs_version=obs_version)
         act_k = probe[k].clone()
         real_seq.append((obs_k, act_k))
 
-        u_before = st.u.to(torch.float64)
-        xv_before = st.xv.to(torch.float64)
-        st, _ = step(b_pre, st, act_k, k, guard_mode="adaptive", calm=True, unpermute=True)
-        du = ((st.u.to(torch.float64) - u_before).abs() / slew_b) * mvm_f
-        dxv = ((st.xv.to(torch.float64) - xv_before).abs() / slew_b) * mvm_f
-        cmd_tv_steps.append(du.sum(dim=-1) / active_mvs)
-        act_tv_steps.append(dxv.sum(dim=-1) / active_mvs)
+        u_before = st.u.to(device=dev, dtype=torch.float64)
+        xv_before = st.xv.to(device=dev, dtype=torch.float64)
+        if is_wired and st.wiring_state is not None:
+            sp_before = st.wiring_state.effective_sp.to(device=dev, dtype=torch.float64)
+            drv_before = st.wiring_state.drive_cmd.to(device=dev, dtype=torch.float64)
+            act_before = st.wiring_state.actual_pos.to(device=dev, dtype=torch.float64)
+        else:
+            sp_before = drv_before = act_before = None
 
-    # Build sign-swapped + cross-unit permuted prehistory with identical action norm & valid unit bounds.
-    # For unit i, donor unit src = (i + 1) % n provides normalized response dy_src; applying -dy_src
-    # anchored onto unit i's (y0_i, band_i) preserves exact schema/bounds while falsifying plant identity
-    # (works even when n == 1 via sign inversion!).
+        st, out = step(batch, st, act_k, k, guard_mode="adaptive", calm=calm, unpermute=True)
+        ev_k = out.fail | out.trip | (~torch.isfinite(out.loss))
+        stopped_pre = stopped_pre | ev_k
+        alive_f = (~stopped_pre).to(torch.float64)
+
+        if is_wired and st.wiring_state is not None:
+            assert sp_before is not None and drv_before is not None and act_before is not None
+            assert sp_modeled is not None and drv_modeled is not None
+            assert is_outer_b is not None and is_builtin_b is not None and is_direct_b is not None
+            sp_after = st.wiring_state.effective_sp.to(device=dev, dtype=torch.float64)
+            drv_after = st.wiring_state.drive_cmd.to(device=dev, dtype=torch.float64)
+            act_after = st.wiring_state.actual_pos.to(device=dev, dtype=torch.float64)
+            u_after = st.u.to(device=dev, dtype=torch.float64)
+
+            dsp_norm = ((sp_after - sp_before).abs() / slew_b) * sp_modeled.to(torch.float64) * alive_f[:, None]
+            ddrv_norm = ((drv_after - drv_before).abs() / slew_b) * drv_modeled.to(torch.float64) * alive_f[:, None]
+            dact_norm = ((act_after - act_before).abs() / slew_b) * act_modeled.to(torch.float64) * alive_f[:, None]
+            du_fallback = ((u_after - u_before).abs() / slew_b) * mvm_f * alive_f[:, None]
+            dcmd_norm = torch.where(
+                is_outer_b | is_builtin_b, dsp_norm, torch.where(is_direct_b, ddrv_norm, du_fallback)
+            )
+            cmd_tv_steps.append(dcmd_norm.sum(dim=-1) / active_mvs)
+            act_tv_steps.append(
+                torch.where(
+                    unit_has_act_model,
+                    dact_norm.sum(dim=-1) / act_modeled_cnt.clamp_min(1.0),
+                    torch.zeros_like(active_mvs),
+                )
+            )
+        else:
+            du = ((st.u.to(device=dev, dtype=torch.float64) - u_before).abs() / slew_b) * mvm_f
+            dxv = ((st.xv.to(device=dev, dtype=torch.float64) - xv_before).abs() / slew_b) * mvm_f
+            cmd_tv_steps.append((du.sum(dim=-1) / active_mvs) * alive_f)
+            act_tv_steps.append((dxv.sum(dim=-1) / active_mvs) * alive_f)
+
+    handover_state = st.clone()
+    handover_obs = observe(batch, handover_state, n_pre, units=units, unpaired=True, obs_version=obs_version)
+
+    # Build sign-swapped + cross-unit permuted prehistory anchored at the handover endpoint `real_seq[-1]`
+    # using dimensionless tol/slew increments so:
+    #   (a) Every prehistory step has exact sign-inverted cross-unit dynamics `dy_perm[k] = -dy_donor[k]`,
+    #   (b) Endpoint `perm_seq[-1]` lands CONTINUOUSLY on `real_seq[-1]` (`== handover_obs["cv_prev"]`,
+    #       `== handover_obs["mv_prev_pos"]`), eliminating any phantom handover jump even for incremental
+    #       fixed-frame controllers (M.4 & M.5) in BOTH physical and normalized units!
     n = batch.n
-    donor_idx = torch.tensor([(i + 1) % n for i in range(n)], dtype=torch.long, device=batch.device)
-    obs0 = real_seq[0][0]
-    y0_all = obs0["cv_value"].clone()
-    band0_all = obs0["cv_band"].clamp_min(1e-9).clone()
-    u0_all = obs0["mv_pos"].clone()
-    slew0_all = obs0["mv_slew"].clamp_min(1e-9).clone()
+    donor_idx = torch.tensor([(i + 1) % n for i in range(n)], dtype=torch.long, device=dev)
+    obs_last = real_seq[-1][0]
+    tol_last = (obs_last["cv_tol"] if obs_last.get("cv_tol") is not None else obs_last["cv_band"]).to(torch.float64).clamp_min(1e-9)
+    y_end_rel_tgt = (obs_last["cv_value"].to(torch.float64) - obs_last["cv_target"].to(torch.float64)) / tol_last
 
+    slew_last = (obs_last["mv_slew_nom"] if obs_last.get("mv_slew_nom") is not None else obs_last["mv_slew"]).to(torch.float64).clamp_min(1e-9)
+    u_end_rel_lo = (obs_last["mv_pos"].to(torch.float64) - obs_last["mv_lo"].to(torch.float64)) / slew_last
+
+    has_wp = (
+        obs_last.get("mv_write_point_pos") is not None
+        and obs_last.get("mv_write_point_lo") is not None
+        and obs_last.get("mv_write_point_hi") is not None
+        and obs_last.get("mv_write_point_slew_nom") is not None
+    )
+    if has_wp:
+        wp_slew_last = obs_last["mv_write_point_slew_nom"].to(torch.float64).clamp_min(1e-9)
+        wp_u_end_rel_lo = (
+            obs_last["mv_write_point_pos"].to(torch.float64) - obs_last["mv_write_point_lo"].to(torch.float64)
+        ) / wp_slew_last
+    else:
+        wp_u_end_rel_lo = None
+
+    # Pass 1: accumulate exact dimensionless increments along real_seq so we know total displacement at k = n_pre - 1.
+    cum_dy_prev_list: list[torch.Tensor] = []
+    cum_dy_cur_list: list[torch.Tensor] = []
+    cum_du_prev_list: list[torch.Tensor] = []
+    cum_du_cur_list: list[torch.Tensor] = []
+    cum_dwp_prev_list: list[torch.Tensor] = []
+    cum_dwp_cur_list: list[torch.Tensor] = []
+
+    cum_dy = torch.zeros_like(y_end_rel_tgt)
+    cum_du = torch.zeros_like(u_end_rel_lo)
+    cum_dwp = torch.zeros_like(wp_u_end_rel_lo) if wp_u_end_rel_lo is not None else None
+
+    for obs_k, _act_k in real_seq:
+        cv_kn64 = (
+            (obs_k["cv_known"].to(torch.float64) > 0.5).to(torch.float64)
+            if obs_k.get("cv_known") is not None
+            else obs_k["cv_mask"].to(torch.float64)
+        )
+        tol_k = (obs_k["cv_tol"] if obs_k.get("cv_tol") is not None else obs_k["cv_band"]).to(torch.float64).clamp_min(1e-9)
+        dy_k = ((obs_k["cv_value"].to(torch.float64) - obs_k["cv_prev"].to(torch.float64)) / tol_k) * cv_kn64
+        cum_dy_prev_list.append(cum_dy)
+        cum_dy = cum_dy + dy_k
+        cum_dy_cur_list.append(cum_dy)
+
+        slew_k = (obs_k["mv_slew_nom"] if obs_k.get("mv_slew_nom") is not None else obs_k["mv_slew"]).to(torch.float64).clamp_min(1e-9)
+        du_k = (obs_k["mv_pos"].to(torch.float64) - obs_k["mv_prev_pos"].to(torch.float64)) / slew_k
+        cum_du_prev_list.append(cum_du)
+        cum_du = cum_du + du_k
+        cum_du_cur_list.append(cum_du)
+
+        if has_wp and cum_dwp is not None and obs_k.get("mv_write_point_pos") is not None:
+            wp_slew_k = obs_k["mv_write_point_slew_nom"].to(torch.float64).clamp_min(1e-9)
+            wp_prev_raw = obs_k.get("mv_write_point_prev_pos")
+            wp_prev_k = (
+                wp_prev_raw.to(torch.float64)
+                if wp_prev_raw is not None
+                else obs_k["mv_write_point_pos"].to(torch.float64)
+            )
+            dwp_k = (obs_k["mv_write_point_pos"].to(torch.float64) - wp_prev_k) / wp_slew_k
+            cum_dwp_prev_list.append(cum_dwp)
+            cum_dwp = cum_dwp + dwp_k
+            cum_dwp_cur_list.append(cum_dwp)
+
+    cum_dy_total = cum_dy_cur_list[-1]
+    cum_du_total = cum_du_cur_list[-1]
+    cum_dwp_total = cum_dwp_cur_list[-1] if cum_dwp_cur_list else None
+
+    # Pass 2: construct endpoint-anchored permuted sequence landing continuously on handover_obs.prev!
     perm_seq: list[tuple[Obs, torch.Tensor]] = []
-    for obs_k, act_k in real_seq:
+    for idx_k, (obs_k, act_k) in enumerate(real_seq):
         p_obs: dict[str, Any] = {
             key: (val.clone() if isinstance(val, torch.Tensor) else val)
             for key, val in obs_k.items()
         }
-        cv_m = obs_k["cv_mask"]
-        mv_m = obs_k["mv_mask"]
+        cv_m64 = obs_k["cv_mask"].to(torch.float64)
+        mv_m64 = obs_k["mv_mask"].to(torch.float64)
+        cv_kn64 = (
+            (obs_k["cv_known"].to(torch.float64) > 0.5).to(torch.float64)
+            if obs_k.get("cv_known") is not None
+            else cv_m64
+        )
 
-        dy_src = ((obs_k["cv_value"] - y0_all) / band0_all)[donor_idx]
-        dy_prev_src = ((obs_k["cv_prev"] - y0_all) / band0_all)[donor_idx]
-        p_obs["cv_value"] = (y0_all - dy_src * band0_all) * cv_m
-        p_obs["cv_prev"] = (y0_all - dy_prev_src * band0_all) * cv_m
+        tol_k = (obs_k["cv_tol"] if obs_k.get("cv_tol") is not None else obs_k["cv_band"]).to(torch.float64).clamp_min(1e-9)
+        anchor_k = obs_k["cv_target"].to(torch.float64) + y_end_rel_tgt * tol_k
+        off_cur = (cum_dy_total - cum_dy_cur_list[idx_k])[donor_idx]
+        off_prev = (cum_dy_total - cum_dy_prev_list[idx_k])[donor_idx]
+        p_obs["cv_value"] = ((anchor_k + off_cur * tol_k) * cv_m64 * cv_kn64).to(obs_k["cv_value"].dtype)
+        p_obs["cv_prev"] = ((anchor_k + off_prev * tol_k) * cv_m64 * cv_kn64).to(obs_k["cv_prev"].dtype)
 
-        du_src = ((obs_k["mv_pos"] - u0_all) / slew0_all)[donor_idx]
-        du_prev_src = ((obs_k["mv_prev_pos"] - u0_all) / slew0_all)[donor_idx]
-        mv_lo = obs_k["mv_lo"]
-        mv_hi = obs_k["mv_hi"]
-        p_obs["mv_pos"] = torch.minimum(torch.maximum(u0_all + du_src * slew0_all, mv_lo), mv_hi) * mv_m
-        p_obs["mv_prev_pos"] = torch.minimum(torch.maximum(u0_all + du_prev_src * slew0_all, mv_lo), mv_hi) * mv_m
+        slew_k = (obs_k["mv_slew_nom"] if obs_k.get("mv_slew_nom") is not None else obs_k["mv_slew"]).to(torch.float64).clamp_min(1e-9)
+        u_lo_k = obs_k["mv_lo"].to(torch.float64)
+        u_hi_k = obs_k["mv_hi"].to(torch.float64)
+        u_anchor_k = u_lo_k + u_end_rel_lo * slew_k
+        u_off_cur = (cum_du_total - cum_du_cur_list[idx_k])[donor_idx]
+        u_off_prev = (cum_du_total - cum_du_prev_list[idx_k])[donor_idx]
+        p_mv_pos = torch.minimum(torch.maximum(u_anchor_k - u_off_cur * slew_k, u_lo_k), u_hi_k) * mv_m64
+        p_mv_prev = torch.minimum(torch.maximum(u_anchor_k - u_off_prev * slew_k, u_lo_k), u_hi_k) * mv_m64
+        p_obs["mv_pos"] = p_mv_pos.to(obs_k["mv_pos"].dtype)
+        p_obs["mv_prev_pos"] = p_mv_prev.to(obs_k["mv_prev_pos"].dtype)
+
+        same_dim = obs_k.get("mv_ach_same_dim")
         if "mv_achieved" in p_obs and p_obs["mv_achieved"] is not None:
-            p_obs["mv_achieved"] = p_obs["mv_pos"].clone()
+            if same_dim is None:
+                p_obs["mv_achieved"] = p_obs["mv_pos"].clone()
+            else:
+                sd_b = same_dim.to(device=dev) > 0.5
+                p_obs["mv_achieved"] = torch.where(sd_b, p_obs["mv_pos"], p_obs["mv_achieved"])
         if "mv_prev_achieved" in p_obs and p_obs["mv_prev_achieved"] is not None:
-            p_obs["mv_prev_achieved"] = p_obs["mv_prev_pos"].clone()
+            if same_dim is None:
+                p_obs["mv_prev_achieved"] = p_obs["mv_prev_pos"].clone()
+            else:
+                sd_b = same_dim.to(device=dev) > 0.5
+                p_obs["mv_prev_achieved"] = torch.where(sd_b, p_obs["mv_prev_pos"], p_obs["mv_prev_achieved"])
 
-        perm_act = act_k[donor_idx] * mv_m
+        if has_wp and wp_u_end_rel_lo is not None and cum_dwp_total is not None and obs_k.get("mv_write_point_pos") is not None:
+            wp_slew_k = obs_k["mv_write_point_slew_nom"].to(torch.float64).clamp_min(1e-9)
+            wp_lo_k = obs_k["mv_write_point_lo"].to(torch.float64)
+            wp_hi_k = obs_k["mv_write_point_hi"].to(torch.float64)
+            wp_anc_k = wp_lo_k + wp_u_end_rel_lo * wp_slew_k
+            wp_off_cur = (cum_dwp_total - cum_dwp_cur_list[idx_k])[donor_idx]
+            wp_off_prev = (cum_dwp_total - cum_dwp_prev_list[idx_k])[donor_idx]
+            p_wp_pos = torch.minimum(torch.maximum(wp_anc_k - wp_off_cur * wp_slew_k, wp_lo_k), wp_hi_k) * mv_m64
+            p_wp_prev = torch.minimum(torch.maximum(wp_anc_k - wp_off_prev * wp_slew_k, wp_lo_k), wp_hi_k) * mv_m64
+            p_obs["mv_write_point_pos"] = p_wp_pos.to(obs_k["mv_write_point_pos"].dtype)
+            wp_prev_raw = obs_k.get("mv_write_point_prev_pos")
+            if wp_prev_raw is not None:
+                p_obs["mv_write_point_prev_pos"] = p_wp_prev.to(wp_prev_raw.dtype)
+            if obs_k.get("mv_write_point_achieved") is not None:
+                if same_dim is None:
+                    p_obs["mv_write_point_achieved"] = p_obs["mv_write_point_pos"].clone()
+                else:
+                    sd_b = same_dim.to(device=dev) > 0.5
+                    p_obs["mv_write_point_achieved"] = torch.where(
+                        sd_b, p_obs["mv_write_point_pos"], p_obs["mv_write_point_achieved"]
+                    )
+            if obs_k.get("mv_write_point_prev_achieved") is not None and wp_prev_raw is not None:
+                if same_dim is None:
+                    p_obs["mv_write_point_prev_achieved"] = p_obs["mv_write_point_prev_pos"].clone()
+                else:
+                    sd_b = same_dim.to(device=dev) > 0.5
+                    p_obs["mv_write_point_prev_achieved"] = torch.where(
+                        sd_b, p_obs["mv_write_point_prev_pos"], p_obs["mv_write_point_prev_achieved"]
+                    )
+
+        perm_act = act_k[donor_idx] * obs_k["mv_mask"]
         perm_seq.append((p_obs, perm_act))  # type: ignore[arg-type]
 
     pre_cmd_tv_u = torch.stack(cmd_tv_steps, dim=0).mean(dim=0)
     pre_act_tv_u = torch.stack(act_tv_steps, dim=0).mean(dim=0)
+    unit_has_act_c = unit_has_act_model.detach().cpu().tolist()
+    pre_act_list: list[Optional[float]] = [
+        float(v) if has_m else None
+        for v, has_m in zip(pre_act_tv_u.detach().cpu().tolist(), unit_has_act_c)
+    ]
+    pre_act_mean = _mean_finite(pre_act_list)
     return {
         "real_seq": real_seq,
         "permuted_seq": perm_seq,
+        "handover_state": handover_state,
+        "handover_tick": n_pre,
+        "handover_obs": handover_obs,
         "prehistory_steps": n_pre,
         "prehistory_cmd_tv": float(pre_cmd_tv_u.mean().item()),
-        "prehistory_actuator_tv": float(pre_act_tv_u.mean().item()),
+        "prehistory_actuator_tv": _clean_float(pre_act_mean),
         "prehistory_cmd_tv_per_unit": pre_cmd_tv_u.detach().cpu().tolist(),
-        "prehistory_actuator_tv_per_unit": pre_act_tv_u.detach().cpu().tolist(),
+        "prehistory_actuator_tv_per_unit": pre_act_list,
     }
 
 
@@ -1008,6 +1204,10 @@ def _run_sliced_with_extra_split(
     calm: bool,
     prehistory: Optional[Sequence[tuple[Obs, torch.Tensor]]],
     probe_schedule: Optional[torch.Tensor],
+    initial_state: Optional[SimState] = None,
+    start_tick: int = 0,
+    handover_mode: Literal["none", "adjacent_continuous", "standalone_archive"] = "none",
+    mask_probe_obs: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run one single pass returning `(standard_sliced_result, probe_vs_post_split)` with zero double-rollout."""
     ctl = _resolve_controller(ctl_or_factory)
@@ -1023,6 +1223,10 @@ def _run_sliced_with_extra_split(
         prehistory=prehistory,
         probe_schedule=probe_schedule,
         split_tick=split_tick,
+        initial_state=initial_state,
+        start_tick=start_tick,
+        handover_mode=handover_mode,
+        mask_probe_obs=mask_probe_obs,
     )
     split_info = res.pop("_split_info")
     return res, split_info
@@ -1037,24 +1241,53 @@ def _finalize_blind_arms(
     probe_amp: float,
     pre_bundle: dict[str, Any],
     in_ep_probe: torch.Tensor,
+    cold_state: SimState,
     units: Literal["normalized", "physical"],
     obs_version: Literal["v1", "v2", "v3"],
     calm: bool,
+    handover_mode: Literal["adjacent_continuous", "standalone_archive"] = "adjacent_continuous",
+    include_standalone_archive: bool = True,
 ) -> dict[str, Any]:
-    arm_configs: list[tuple[str, Optional[Sequence[tuple[Obs, torch.Tensor]]], Optional[torch.Tensor], bool]] = [
-        ("real_history", pre_bundle["real_seq"], None, True),
-        ("permuted_history", pre_bundle["permuted_seq"], None, True),
-        ("no_probe", None, None, False),
-        ("allow_probe", None, in_ep_probe, False),
+    pre_steps = int(pre_bundle["prehistory_steps"])
+    handover_state: SimState = pre_bundle["handover_state"]
+    handover_tick = int(pre_bundle["handover_tick"])
+
+    hist_init_state = handover_state if handover_mode == "adjacent_continuous" else cold_state
+    hist_start_tick = handover_tick if handover_mode == "adjacent_continuous" else 0
+
+    arm_configs: list[
+        tuple[
+            str,
+            Optional[Sequence[tuple[Obs, torch.Tensor]]],
+            Optional[torch.Tensor],
+            bool,
+            SimState,
+            int,
+            Literal["none", "adjacent_continuous", "standalone_archive"],
+            bool,
+        ]
+    ] = [
+        ("real_history", pre_bundle["real_seq"], None, True, hist_init_state, hist_start_tick, handover_mode, False),
+        ("permuted_history", pre_bundle["permuted_seq"], None, True, hist_init_state, hist_start_tick, handover_mode, False),
     ]
+    if include_standalone_archive:
+        arm_configs.append(
+            ("standalone_archive", pre_bundle["real_seq"], None, True, cold_state, 0, "standalone_archive", False)
+        )
+    arm_configs.extend(
+        [
+            ("no_probe", None, None, False, cold_state, 0, "none", False),
+            ("equal_budget_uninformative", None, in_ep_probe, False, cold_state, 0, "none", True),
+            ("allow_probe", None, in_ep_probe, False, cold_state, 0, "none", False),
+        ]
+    )
 
     arms: dict[str, dict[str, Any]] = {}
     budget_table: dict[str, dict[str, Any]] = {}
-    pre_steps = int(pre_bundle["prehistory_steps"])
     pre_cmd_tv = float(pre_bundle["prehistory_cmd_tv"])
-    pre_act_tv = float(pre_bundle["prehistory_actuator_tv"])
+    pre_act_tv: Optional[float] = pre_bundle["prehistory_actuator_tv"]
 
-    for arm_name, pre_seq, p_sched, uses_pre in arm_configs:
+    for arm_name, pre_seq, p_sched, uses_pre, arm_init_st, arm_k0, arm_hm, arm_mask_probe in arm_configs:
         arm_res, split_info = _run_sliced_with_extra_split(
             batch,
             ctl_or_factory,
@@ -1066,23 +1299,43 @@ def _finalize_blind_arms(
             calm=calm,
             prehistory=pre_seq,
             probe_schedule=p_sched,
+            initial_state=arm_init_st,
+            start_tick=arm_k0,
+            handover_mode=arm_hm,
+            mask_probe_obs=arm_mask_probe,
         )
         full_lbl = arm_res["full_window_label"]
         full_w = arm_res["windows"][full_lbl]
         arm_cmd_tv = float(full_w["cmd_tv"]) if full_w["cmd_tv"] is not None else 0.0
-        arm_act_tv = float(full_w["actuator_tv"]) if full_w["actuator_tv"] is not None else 0.0
+        arm_act_tv: Optional[float] = float(full_w["actuator_tv"]) if full_w["actuator_tv"] is not None else None
         arm_pre_cmd = pre_cmd_tv if uses_pre else 0.0
-        arm_pre_act = pre_act_tv if uses_pre else 0.0
+        arm_pre_act: Optional[float] = (pre_act_tv if uses_pre else 0.0) if (arm_act_tv is not None) else None
+
+        pw = split_info["probe_window"]
+        pw_ticks = int(pw["n_ticks"])
+        pw_cmd_travel = _clean_float(float(pw["cmd_tv"]) * float(pw_ticks)) if pw["cmd_tv"] is not None else None
+        pw_act_travel = _clean_float(float(pw["actuator_tv"]) * float(pw_ticks)) if pw["actuator_tv"] is not None else None
 
         arm_res["arm"] = arm_name
-        arm_res["probe_window"] = split_info["probe_window"]
+        arm_res["probe_window"] = pw
         arm_res["post_probe_window"] = split_info["post_probe_window"]
         arm_res["prehistory_steps"] = pre_steps if uses_pre else 0
         arm_res["prehistory_cmd_tv"] = _clean_float(arm_pre_cmd)
         arm_res["prehistory_actuator_tv"] = _clean_float(arm_pre_act)
         arms[arm_name] = arm_res
 
+        cum_act = _clean_float(arm_act_tv * float(n_steps)) if arm_act_tv is not None else None
+        tot_act_incl_pre = (
+            _clean_float(arm_act_tv * float(n_steps) + (arm_pre_act or 0.0) * float(pre_steps if uses_pre else 0))
+            if arm_act_tv is not None
+            else None
+        )
         budget_table[arm_name] = {
+            "handover_mode": arm_res["handover_mode"],
+            "archive_discontinuous": arm_res["archive_discontinuous"],
+            "borrowed_prev": arm_res["borrowed_prev"],
+            "start_tick": arm_res["start_tick"],
+            "probe_obs_masked": arm_res["probe_obs_masked"],
             "full_horizon_mean_loss": full_w["mean_loss"],
             "full_horizon_scored_loss": full_w["mean_scored_loss"],
             "full_horizon_cumulative_cost": arm_res["full_horizon_cumulative_cost"],
@@ -1092,10 +1345,12 @@ def _finalize_blind_arms(
             "cmd_tv": full_w["cmd_tv"],
             "actuator_tv": full_w["actuator_tv"],
             "cumulative_cmd_travel": _clean_float(arm_cmd_tv * float(n_steps)),
-            "cumulative_actuator_travel": _clean_float(arm_act_tv * float(n_steps)),
-            "probe_window_mean_loss": split_info["probe_window"]["mean_loss"],
-            "probe_window_cmd_tv": split_info["probe_window"]["cmd_tv"],
-            "probe_window_actuator_tv": split_info["probe_window"]["actuator_tv"],
+            "cumulative_actuator_travel": cum_act,
+            "probe_window_mean_loss": pw["mean_loss"],
+            "probe_window_cmd_tv": pw["cmd_tv"],
+            "probe_window_cmd_travel": pw_cmd_travel,
+            "probe_window_actuator_tv": pw["actuator_tv"],
+            "probe_window_actuator_travel": pw_act_travel,
             "post_probe_mean_loss": split_info["post_probe_window"]["mean_loss"],
             "post_probe_cmd_tv": split_info["post_probe_window"]["cmd_tv"],
             "post_probe_actuator_tv": split_info["post_probe_window"]["actuator_tv"],
@@ -1105,9 +1360,7 @@ def _finalize_blind_arms(
             "total_cumulative_cmd_travel_incl_prehistory": _clean_float(
                 arm_cmd_tv * float(n_steps) + arm_pre_cmd * float(pre_steps if uses_pre else 0)
             ),
-            "total_cumulative_actuator_travel_incl_prehistory": _clean_float(
-                arm_act_tv * float(n_steps) + arm_pre_act * float(pre_steps if uses_pre else 0)
-            ),
+            "total_cumulative_actuator_travel_incl_prehistory": tot_act_incl_pre,
         }
 
     def _diff(a: Optional[float], b: Optional[float]) -> Optional[float]:
@@ -1115,14 +1368,23 @@ def _finalize_blind_arms(
             return None
         return _clean_float(float(a) - float(b))
 
+    def _abs_diff(a: Optional[float], b: Optional[float]) -> Optional[float]:
+        if a is None or b is None:
+            return None
+        return _clean_float(abs(float(a) - float(b)))
+
     b_real = budget_table["real_history"]
     b_perm = budget_table["permuted_history"]
     b_nop = budget_table["no_probe"]
+    b_uninf = budget_table["equal_budget_uninformative"]
     b_prb = budget_table["allow_probe"]
 
     equal_budget_check = {
         "arms_full_horizon_scored": True,
         "probe_cost_hidden": False,
+        "handover_mode": handover_mode,
+        "adjacent_handover_continuous": bool(handover_mode == "adjacent_continuous"),
+        "borrowed_prev_forbidden": True,
         "probe_steps": eff_probe_steps,
         "probe_amp": float(probe_amp),
         "prehistory_steps": pre_steps,
@@ -1135,6 +1397,21 @@ def _finalize_blind_arms(
             "symmetry_break_loss_delta": _diff(b_nop["full_horizon_mean_loss"], b_prb["full_horizon_mean_loss"]),
             "symmetry_break_cum_cost_delta": _diff(
                 b_nop["full_horizon_cumulative_cost"], b_prb["full_horizon_cumulative_cost"]
+            ),
+            "probe_information_value_loss_delta": _diff(
+                b_uninf["full_horizon_mean_loss"], b_prb["full_horizon_mean_loss"]
+            ),
+            "probe_information_value_cum_cost_delta": _diff(
+                b_uninf["full_horizon_cumulative_cost"], b_prb["full_horizon_cumulative_cost"]
+            ),
+            "probe_perturbation_cost_loss_delta": _diff(
+                b_uninf["full_horizon_mean_loss"], b_nop["full_horizon_mean_loss"]
+            ),
+            "probe_budget_cmd_tv_gap_allow_vs_uninformative": _abs_diff(
+                b_prb["probe_window_cmd_tv"], b_uninf["probe_window_cmd_tv"]
+            ),
+            "probe_budget_cmd_travel_gap_allow_vs_uninformative": _abs_diff(
+                b_prb["probe_window_cmd_travel"], b_uninf["probe_window_cmd_travel"]
             ),
             "probe_window_loss_overhead": _diff(b_prb["probe_window_mean_loss"], b_nop["probe_window_mean_loss"]),
             "probe_window_cmd_tv_overhead": _diff(b_prb["probe_window_cmd_tv"], b_nop["probe_window_cmd_tv"]),
@@ -1154,15 +1431,18 @@ def _finalize_blind_arms(
         "steps": n_steps,
         "prior": "none",
         "unpaired": True,
+        "wired": bool(batch.wiring_spec is not None),
+        "handover_mode": handover_mode,
+        "handover_tick": hist_start_tick,
         "probe_steps": eff_probe_steps,
         "probe_amp": float(probe_amp),
         "prehistory_steps": pre_steps,
+        "arm_order": list(arms.keys()),
         "equal_budget_check": equal_budget_check,
         "arms": arms,
     }
 
 
-# Replace `run_blind_counterfactual_suite` body cleanly so it calls `_finalize_blind_arms` directly in ONE pass!
 @torch.no_grad()
 def _run_sliced_rollout_core(
     batch: ProcessBatch,
@@ -1177,20 +1457,36 @@ def _run_sliced_rollout_core(
     probe_schedule: Optional[torch.Tensor],
     split_tick: Optional[int] = None,
     probe_mode: Literal["external_override", "additive"] = "external_override",
+    initial_state: Optional[SimState] = None,
+    start_tick: int = 0,
+    handover_mode: Literal["none", "adjacent_continuous", "standalone_archive"] = "none",
+    mask_probe_obs: bool = False,
 ) -> dict[str, Any]:
     """Single-pass core rollout engine shared by standard suites and blind counterfactual arms."""
     n_steps = int(steps)
+    k_start = int(start_tick)
+    if k_start < 0:
+        raise ValueError(f"start_tick must be >= 0, got {k_start}")
     four_windows, full_window = resolve_time_windows(n_steps)
     eff_unpaired = bool(unpaired or batch.meta.get("unpaired", False))
     n, ncv, nmv = batch.n, batch.ncv, batch.nmv
     dev = batch.device
     is_wired = batch.wiring_spec is not None
 
+    eff_hm: Literal["none", "adjacent_continuous", "standalone_archive"] = handover_mode
+    if prehistory is not None and eff_hm == "none":
+        eff_hm = "adjacent_continuous" if initial_state is not None else "standalone_archive"
+    if eff_hm == "adjacent_continuous" and initial_state is None:
+        raise ValueError(
+            "handover_mode='adjacent_continuous' requires live initial_state from prehistory "
+            "(never reset the plant across an adjacent continuous handover)"
+        )
+    archive_discontinuous = bool(eff_hm == "standalone_archive")
+
     spec: PublicSpec = batch.public_spec(units=units, unpaired=eff_unpaired)
-    st: SimState = reset(batch, calm=calm)
+    st: SimState = initial_state.clone() if initial_state is not None else reset(batch, calm=calm)
     ctl.reset(spec)
 
-    last_pre_obs: Optional[Obs] = None
     if prehistory is not None:
         has_ext_hook = callable(getattr(ctl, "observe_external_step", None))
         for pre_obs, pre_act in prehistory:
@@ -1198,7 +1494,12 @@ def _run_sliced_rollout_core(
                 ctl.observe_external_step(pre_obs, pre_act)
             else:
                 _ = ctl.act(pre_obs)
-            last_pre_obs = pre_obs
+        if archive_discontinuous:
+            # Explicit standalone-archive discontinuity: clear short-term causal context if supported;
+            # NEVER borrow/patch `cv_prev` / `mv_prev_pos` across a physical plant reset!
+            clear_fn = getattr(ctl, "clear_context", None)
+            if callable(clear_fn):
+                clear_fn()
 
     mvm_b = (batch.c["mvm"] > 0).to(dev)
     active_mvs_per_unit = mvm_b.to(torch.float64).sum(dim=-1).clamp_min(1.0)
@@ -1246,8 +1547,8 @@ def _run_sliced_rollout_core(
     yt_init = st.yt.to(device=dev, dtype=torch.float64).clone()
     target_init = st.target.to(device=dev, dtype=torch.float64).clone()
     d_init = st.d.to(device=dev, dtype=torch.float64).clone()
-    seg0 = torch.full((n,), batch.s0, dtype=torch.long, device=dev)
-    dlev0 = batch.params(seg0)["dlev"].to(device=dev, dtype=torch.float64) if batch.ndq > 0 else None
+    seg0 = batch.seg_at(k_start)
+    dlev0 = batch.params(seg0, k_start)["dlev"].to(device=dev, dtype=torch.float64) if batch.ndq > 0 else None
 
     yt_hist = torch.zeros((n_steps, n, ncv), dtype=torch.float64, device=dev)
     target_step_hit = torch.zeros((n_steps, n), dtype=torch.bool, device=dev)
@@ -1255,27 +1556,33 @@ def _run_sliced_rollout_core(
     d_dev_hit = torch.zeros((n_steps, n), dtype=torch.bool, device=dev)
     auth_hist = torch.zeros((n_steps, n, nmv), dtype=torch.bool, device=dev)
 
-    stopped_run = torch.zeros((n,), dtype=torch.bool, device=dev)
-    first_trip_tick = torch.full((n,), -1, dtype=torch.long, device=dev)
-    first_fail_tick = torch.full((n,), -1, dtype=torch.long, device=dev)
-    first_stop_tick = torch.full((n,), -1, dtype=torch.long, device=dev)
+    init_fail = st.fail.to(device=dev, dtype=torch.bool)
+    init_trip = st.tripped.to(device=dev, dtype=torch.bool)
+    stopped_run = (init_fail | init_trip).clone()
+    first_trip_tick = torch.where(
+        init_trip,
+        torch.zeros((n,), dtype=torch.long, device=dev),
+        torch.full((n,), -1, dtype=torch.long, device=dev),
+    )
+    first_fail_tick = torch.where(
+        init_fail,
+        torch.zeros((n,), dtype=torch.long, device=dev),
+        torch.full((n,), -1, dtype=torch.long, device=dev),
+    )
+    first_stop_tick = torch.where(
+        stopped_run,
+        torch.zeros((n,), dtype=torch.long, device=dev),
+        torch.full((n,), -1, dtype=torch.long, device=dev),
+    )
 
     probe_len = int(probe_schedule.shape[0]) if probe_schedule is not None else 0
     probe_dev = probe_schedule.to(device=dev, dtype=batch.dtype) if probe_schedule is not None else None
     has_ext_hook = callable(getattr(ctl, "observe_external_step", None))
+    eff_mask_probe = bool(mask_probe_obs and probe_dev is not None and probe_len > 0)
 
     for k in range(n_steps):
-        obs = observe(batch, st, k, units=units, unpaired=eff_unpaired, obs_version=obs_version)
-        if k == 0 and last_pre_obs is not None:
-            # Preserve exact cross-tick handover continuity (`obs[0].prev == prehistory[-1].curr`)
-            # so fixed-initial-frame normalized/physical controllers never incur a phantom frame jump.
-            obs_h: dict[str, Any] = dict(obs)
-            obs_h["mv_prev_pos"] = last_pre_obs["mv_pos"]
-            obs_h["cv_prev"] = last_pre_obs["cv_value"]
-            obs_h["cv_prev_target"] = last_pre_obs["cv_target"]
-            if "mv_prev_achieved" in obs_h and obs_h["mv_prev_achieved"] is not None and last_pre_obs.get("mv_achieved") is not None:
-                obs_h["mv_prev_achieved"] = last_pre_obs["mv_achieved"]
-            obs = obs_h  # type: ignore[assignment]
+        k_abs = k_start + k
+        obs = observe(batch, st, k_abs, units=units, unpaired=eff_unpaired, obs_version=obs_version)
         if "mv_write_auth" in obs and obs["mv_write_auth"] is not None:
             wa_pub = obs["mv_write_auth"]
             wa_t = wa_pub if isinstance(wa_pub, torch.Tensor) else torch.as_tensor(wa_pub)
@@ -1289,18 +1596,28 @@ def _run_sliced_rollout_core(
         tgt_now = st.target.to(device=dev, dtype=torch.float64)
         target_step_hit[k] = (((tgt_now - target_init).abs() > (1e-6 * band_b)) & prc_b).any(dim=-1)
         if dlev0 is not None:
-            dlev_k = batch.params(batch.seg_at(k), k)["dlev"].to(device=dev, dtype=torch.float64)
+            dlev_k = batch.params(batch.seg_at(k_abs), k_abs)["dlev"].to(device=dev, dtype=torch.float64)
             dlev_step_hit[k] = ((dlev_k - dlev0).abs() > 1e-6).any(dim=-1)
 
         if probe_dev is not None and k < probe_len:
             p_k = probe_dev[k]
-            if probe_mode == "external_override" and has_ext_hook:
-                ctl.observe_external_step(obs, p_k)
+            if eff_mask_probe:
+                # Equal-budget uninformative control: execute exact same probe command budget on the plant
+                # WITHOUT leaking probe-window observations to the controller!
+                raw_a = p_k
+            elif probe_mode == "external_override":
+                if has_ext_hook:
+                    ctl.observe_external_step(obs, p_k)
+                else:
+                    _ = ctl.act(obs)
                 raw_a = p_k
             else:
                 ctl_a = _normalize_action(ctl.act(obs), n, nmv, dev, batch.dtype)
                 raw_a = (ctl_a + p_k).clamp(-1.0, 1.0)
         else:
+            if eff_mask_probe and k == probe_len:
+                # Ensure controller enters post-probe control 100% cold (zero directional info from probe).
+                ctl.reset(spec)
             raw_a = ctl.act(obs)
 
         a = _normalize_action(raw_a, n, nmv, dev, batch.dtype)
@@ -1315,7 +1632,7 @@ def _run_sliced_rollout_core(
         else:
             sp_before = drv_before = act_before = None
 
-        st, out = step(batch, st, a, k, guard_mode="adaptive", calm=calm, unpermute=True)
+        st, out = step(batch, st, a, k_abs, guard_mode="adaptive", calm=calm, unpermute=True)
 
         fail_k = bad_action | out.fail | (~torch.isfinite(out.loss))
         trip_k = out.trip
@@ -1410,14 +1727,17 @@ def _run_sliced_rollout_core(
 
     sched_k0_zero = torch.zeros((n,), dtype=torch.bool)
     if is_wired and batch.wiring_spec is not None and batch.wiring_spec.auth_schedule is not None:
-        rev0, man0 = batch.wiring_spec.auth_schedule.state_at(0)
+        rev0, man0 = batch.wiring_spec.auth_schedule.state_at(k_start)
         sched_k0_zero = ((rev0 | man0).detach().cpu() & mvm_c).any(dim=-1)
 
     fault_k0_c = torch.full((n,), -1, dtype=torch.long)
     if batch.faults is not None and batch.faults.n_slots > 0:
         f_act = batch.faults.active.detach().cpu()
-        f_k0 = batch.faults.k0.detach().cpu()
-        f_min = torch.where(f_act, f_k0, torch.full_like(f_k0, n_steps + 1)).amin(dim=1)
+        f_k0 = batch.faults.k0.detach().cpu() - k_start
+        f_dur = batch.faults.dur.detach().cpu()
+        in_win = f_act & ((f_k0 + f_dur) > 0) & (f_k0 < n_steps)
+        f_eff = f_k0.clamp_min(0)
+        f_min = torch.where(in_win, f_eff, torch.full_like(f_eff, n_steps + 1)).amin(dim=1)
         fault_k0_c = torch.where(f_min < n_steps, f_min, torch.full_like(f_min, -1))
 
     plant_names = batch.meta.get("plant_names")
@@ -1428,6 +1748,7 @@ def _run_sliced_rollout_core(
     for u in range(n):
         ar_u = float(active_rows_c[u].item())
         kf_u = int(k_first_c[u].item())
+        kf_rel = max(0, kf_u - k_start)
         ftrip_u = int(first_trip_c[u].item())
         ffail_u = int(first_fail_c[u].item())
         fstop_u = int(first_stop_c[u].item())
@@ -1445,7 +1766,7 @@ def _run_sliced_rollout_core(
                 start=a,
                 end=b,
             )
-            sc_a = max(a, kf_u)
+            sc_a = max(a, kf_rel)
             if sc_a < b:
                 sc_loss: Optional[float] = float(eff_loss_c[sc_a:b, u].mean().item())
                 sc_tot_act = float(b - sc_a) * ar_u
@@ -1510,8 +1831,8 @@ def _run_sliced_rollout_core(
             win_dict[label] = w_entry
 
         dist_cands: list[int] = []
-        if 0 < kf_u < n_steps:
-            dist_cands.append(kf_u)
+        if 0 < kf_rel < n_steps:
+            dist_cands.append(kf_rel)
         tgt_nz = target_step_c[:, u].nonzero(as_tuple=False).flatten()
         if tgt_nz.numel() > 0:
             dist_cands.append(int(tgt_nz[0].item()))
@@ -1680,6 +2001,11 @@ def _run_sliced_rollout_core(
         "wired": bool(is_wired),
         "unpaired": bool(eff_unpaired),
         "units_mode": units,
+        "handover_mode": eff_hm,
+        "archive_discontinuous": archive_discontinuous,
+        "borrowed_prev": False,
+        "start_tick": k_start,
+        "probe_obs_masked": eff_mask_probe,
         "full_horizon_mean_loss": window_summary[full_window[1]]["mean_loss"],
         "full_horizon_mean_scored_loss": window_summary[full_window[1]]["mean_scored_loss"],
         "full_horizon_cumulative_cost": _clean_float(
@@ -1743,7 +2069,7 @@ def _run_sliced_rollout_core(
 
 @torch.no_grad()
 def run_sliced_rollout(
-    batch: ProcessBatch,
+    batch: BatchOrWorkOrder,
     ctl_or_factory: ControllerOrFactory,
     *,
     steps: int = DEFAULT_STEPS,
@@ -1754,16 +2080,23 @@ def run_sliced_rollout(
     prehistory: Optional[Sequence[tuple[Obs, torch.Tensor]]] = None,
     probe_schedule: Optional[torch.Tensor] = None,
     probe_mode: Literal["external_override", "additive"] = "external_override",
+    initial_state: Optional[SimState] = None,
+    start_tick: int = 0,
+    handover_mode: Literal["none", "adjacent_continuous", "standalone_archive"] = "none",
+    mask_probe_obs: bool = False,
 ) -> dict[str, Any]:
     """Execute one continuous public-interface rollout and compute 4-window + event-aligned diagnostics.
 
+    Accepts either a `ProcessBatch` or an `HflashWorkOrder` across unwired, `direct_actuator`,
+    `built_in_sp` (`native_sp`), `outer_pi_sp`, and `mixed` wirings on a single continuous timeline.
     Strictly isolates the controller behind `observe(...)` -> `ctl.act(obs)` (rejecting `PRIVILEGED=True`).
     All physical stem (`xv`) and wired per-port (`sp_tv`, `drive_cmd_tv`, `actual_actuator_tv`) metrics
     are measured solely inside this simulator harness and NEVER passed to `ctl`.
     """
+    pb, init_st = _unwrap_batch_and_state(batch, initial_state)
     ctl = _resolve_controller(ctl_or_factory)
     return _run_sliced_rollout_core(
-        batch,
+        pb,
         ctl,
         steps=steps,
         units=units,
@@ -1774,12 +2107,16 @@ def run_sliced_rollout(
         probe_schedule=probe_schedule,
         split_tick=None,
         probe_mode=probe_mode,
+        initial_state=init_st,
+        start_tick=start_tick,
+        handover_mode=handover_mode,
+        mask_probe_obs=mask_probe_obs,
     )
 
 
 @torch.no_grad()
 def run_blind_counterfactual_suite(
-    batch: ProcessBatch,
+    batch: BatchOrWorkOrder,
     ctl_or_factory: ControllerOrFactory,
     *,
     steps: int = DEFAULT_STEPS,
@@ -1789,18 +2126,33 @@ def run_blind_counterfactual_suite(
     units: Literal["normalized", "physical"] = "normalized",
     obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
     calm: bool = False,
+    handover_mode: Literal["adjacent_continuous", "standalone_archive"] = "adjacent_continuous",
+    include_standalone_archive: bool = True,
+    initial_state: Optional[SimState] = None,
 ) -> dict[str, Any]:
-    """Run the 4-arm Equal-Action-Budget Blind Counterfactual (`dev-blind-12x5`, `prior=none`).
+    """Run the separated Continuous-Handover & Equal-Budget Blind Counterfactual (`dev-blind-12x5`, `prior=none`).
 
-    Evaluates the SAME controller across:
-      1. `real_history`     : authentic segment-0 prehistory before handover
-      2. `permuted_history` : sign-swapped + cross-unit permuted prehistory
-      3. `no_probe`         : cold-start blind (`sigma=0`, zero probe)
-      4. `allow_probe`      : cold-start blind with matched bounded orthogonal probe (`t=0..probe_steps-1`)
+    Accepts either a `ProcessBatch` or an `HflashWorkOrder` across unwired, `direct_actuator`,
+    `built_in_sp` (`native_sp`), `outer_pi_sp`, and `mixed` wirings.
 
-    Every arm is scored across the full `0..steps` horizon with explicit side-by-side `cmd_tv`,
-    `actuator_tv`, probe-window overhead, and prehistory travel (`equal_budget_check`).
+    Evaluates the SAME controller across cleanly separated counterfactual arms:
+      History / Handover attribution:
+        1. `real_history`               : continuous adjacent handover at `k = W_pre` on live `s_handover`
+        2. `permuted_history`           : IDENTICAL live `s_handover` at `k = W_pre` with sign-swapped cross-unit history
+        3. `standalone_archive`         : explicit discontinuous archive (`archive_discontinuous=True`, fresh reset,
+                                          calls `clear_context()`, NEVER borrows `prev` across reset)
+      Cold-start active-probing attribution (identical `s0 = reset(b)` at `k = 0`):
+        4. `no_probe`                   : cold-start blind (`sigma=0`, zero probe)
+        5. `equal_budget_uninformative` : IDENTICAL probe command budget during `t=0..probe_steps-1` with
+                                          probe observations masked/reset so pure perturbation cost is matched
+        6. `allow_probe`                : IDENTICAL probe command budget during `t=0..probe_steps-1` with
+                                          controller observing the real probe response (isolates pure info value!)
     """
+    if handover_mode not in ("adjacent_continuous", "standalone_archive"):
+        raise ValueError(
+            f"Unsupported handover_mode={handover_mode!r}; expected 'adjacent_continuous' or 'standalone_archive'"
+        )
+    pb, init_st = _unwrap_batch_and_state(batch, initial_state)
     n_steps = int(steps)
     eff_probe_steps = (
         int(probe_steps)
@@ -1814,26 +2166,32 @@ def run_blind_counterfactual_suite(
         else (32 if n_steps >= 32 else max(8, n_steps))
     )
 
+    cold_state = init_st.clone() if init_st is not None else reset(pb, calm=calm)
     pre_bundle = _generate_blind_prehistory(
-        batch,
+        pb,
         prehistory_steps=eff_pre_steps,
         probe_amp=probe_amp,
         units=units,
         obs_version=obs_version,
+        calm=calm,
+        initial_state=cold_state,
     )
-    in_ep_probe = _build_orthogonal_probe_schedule(batch, probe_steps=eff_probe_steps, amp=probe_amp)
+    in_ep_probe = _build_orthogonal_probe_schedule(pb, probe_steps=eff_probe_steps, amp=probe_amp)
 
     return _finalize_blind_arms(
-        batch=batch,
+        batch=pb,
         ctl_or_factory=ctl_or_factory,
         n_steps=n_steps,
         eff_probe_steps=eff_probe_steps,
         probe_amp=probe_amp,
         pre_bundle=pre_bundle,
         in_ep_probe=in_ep_probe,
+        cold_state=cold_state,
         units=units,
         obs_version=obs_version,
         calm=calm,
+        handover_mode=handover_mode,
+        include_standalone_archive=include_standalone_archive,
     )
 
 
@@ -2019,15 +2377,16 @@ def format_summary_table(report: Mapping[str, Any]) -> str:
             f"steps={bres['steps']}, prior=none, probe=0..{bres['probe_steps']}, pre={bres['prehistory_steps']}):"
         )
         bhdr = (
-            f"{'Arm':<18}  {'MeanLoss':>8}  {'CumCost':>9}  {'InBnd%':>6}  "
+            f"{'Arm':<26}  {'MeanLoss':>8}  {'CumCost':>9}  {'InBnd%':>6}  "
             f"{'cmd_tv':>7}  {'act_tv':>7}  {'PrbLoss':>7}  {'PostLoss':>8}  {'PreTV':>7}"
         )
         lines.append(bhdr)
         lines.append("-" * len(bhdr))
-        for arm_name in ("real_history", "permuted_history", "no_probe", "allow_probe"):
+        arm_list = bres.get("arm_order") or list(ebc["arms"].keys())
+        for arm_name in arm_list:
             ar = ebc["arms"][arm_name]
             lines.append(
-                f"{arm_name:<18}  {_fmt_f(ar['full_horizon_mean_loss'], 8, 3)}"
+                f"{arm_name:<26}  {_fmt_f(ar['full_horizon_mean_loss'], 8, 3)}"
                 f"  {_fmt_f(ar['full_horizon_cumulative_cost'], 9, 1)}"
                 f"  {_fmt_f(ar['in_band_pct'], 6, 1)}"
                 f"  {_fmt_f(ar['cmd_tv'], 7, 4)}"
@@ -2040,6 +2399,7 @@ def format_summary_table(report: Mapping[str, Any]) -> str:
         lines.append(
             "  └─ deltas: "
             f"history_gain(perm-real)={_fmt_f(diag['history_usage_loss_delta'], 6, 3)} | "
+            f"info_val(uninf-probe)={_fmt_f(diag.get('probe_information_value_loss_delta'), 6, 3)} | "
             f"symmetry_break(nop-probe)={_fmt_f(diag['symmetry_break_loss_delta'], 6, 3)} | "
             f"probe_overhead_0_{bres['probe_steps']}(loss={_fmt_f(diag['probe_window_loss_overhead'], 6, 3)}, "
             f"cmd_tv={_fmt_f(diag['probe_window_cmd_tv_overhead'], 6, 4)}, "
