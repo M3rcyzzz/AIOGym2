@@ -95,14 +95,17 @@ from aio.m4.obs_v2 import (
     stack_obs_v2_steps,
 )
 from aio.m5_search.replay_reanalyze import (
+    PreparedPrefixGroup,
     SearchReplayBuffer,
     SearchReplayItem,
-    cat_obs_v2_steps,
     forward_items_with_prefix_grad,
     invoke_search_at_fork,
+    obs_v2_state_to,
     obs_v2_step_to_cpu,
+    prepare_obs_prefix_groups,
     select_obs_v2_state,
     select_obs_v2_step,
+    split_obs_v2_full_seq,
 )
 from hflash.core.step import observe as hflash_observe
 from hflash.core.step import reset as hflash_reset
@@ -349,6 +352,7 @@ class SearchDistillConfig:
     iters: int = 2000
     seed: int = 5001
     device: str = "auto"
+    cuda_empty_cache_every: int = 0
     log_every: int = 1
     save_every: int = 25
     save_milestones: bool = True
@@ -381,6 +385,10 @@ class SearchDistillConfig:
             raise ValueError(f"replay_capacity must be >= 1, got {self.replay_capacity!r}")
         if not (0.0 <= float(self.reanalyze_store_frac) <= 1.0):
             raise ValueError(f"reanalyze_store_frac must be in [0, 1], got {self.reanalyze_store_frac!r}")
+        if int(self.cuda_empty_cache_every) < 0:
+            raise ValueError(
+                f"cuda_empty_cache_every must be >= 0, got {self.cuda_empty_cache_every!r}"
+            )
 
     def to_m5_config(self) -> M5Config:
         return M5Config(
@@ -959,8 +967,16 @@ def select_fork_anchor_ticks(
     *,
     seed: int,
     horizon_ticks: int = 48,
+    align: int = 8,
 ) -> list[int]:
-    """Select `n_forks` diverse anchor ticks across `[0, episode_steps)` covering handover/disturbance/late."""
+    """Select `n_forks` diverse anchor ticks across `[0, episode_steps)` covering handover/disturbance/late.
+
+    Anchors `1 .. k-1` snap to clean multiples of `align` (default `8`, matching M.5 `patch=8` /
+    `refresh=8` cadence) while still jittering across episodes, consolidating replay prefix lengths
+    and increasing GPU distillation micro-batch size cleanly without sacrificing temporal diversity.
+    Anchor `0` remains near handover (`[0, min(8, steps // 16)]`), stepping by `max(1, align // 2)`
+    so both exact handover (`0`), mid-refresh (`4`), and first-patch (`8`) phases stay represented.
+    """
     steps = max(1, int(episode_steps))
     k = max(1, min(int(n_forks), steps))
     if k == 1:
@@ -971,20 +987,45 @@ def select_fork_anchor_ticks(
         return [rng.randint(0, hi)]
 
     rng = random.Random(int(seed) & 0x7FFFFFFF)
-    # Anchor 0: near handover (0..min(8, steps//10)); later anchors span disturbance & mid-late phases.
+    stride = max(1, int(align))
+    # Anchor 0: near handover (0..min(8, steps//16)); later anchors span disturbance & mid-late phases.
     upper = max(k - 1, int(round(0.82 * float(steps - 1))))
     anchors: list[int] = []
     used: set[int] = set()
     for i in range(k):
         if i == 0:
-            base = 0
-            jit_lo, jit_hi = 0, min(8, max(0, steps // 16))
+            jit_hi = min(8, max(0, steps // 16))
+            if jit_hi > 0:
+                a0_step = max(1, stride // 2) if stride > 1 else 1
+                a0_choices = list(range(0, jit_hi + 1, a0_step))
+                cand = rng.choice(a0_choices)
+            else:
+                cand = 0
         else:
             frac = float(i) / float(k - 1)
             base = int(round(frac * float(upper)))
-            span = max(1, upper // max(4, 2 * k))
+            span = max(stride, upper // max(4, 2 * k))
             jit_lo, jit_hi = -span // 2, span // 2
-        cand = max(0, min(steps - 1, base + (rng.randint(jit_lo, jit_hi) if jit_hi > jit_lo else 0)))
+            raw = max(0, min(steps - 1, base + (rng.randint(jit_lo, jit_hi) if jit_hi > jit_lo else 0)))
+            if stride > 1 and steps > stride:
+                max_aligned = ((steps - 1) // stride) * stride
+                snapped = int(round(float(raw) / float(stride))) * stride
+                cand = max(stride, min(max_aligned, snapped))
+                if cand in used:
+                    found = False
+                    for off in range(stride, steps, stride):
+                        if cand + off <= max_aligned and (cand + off) not in used:
+                            cand = cand + off
+                            found = True
+                            break
+                        if cand - off >= stride and (cand - off) not in used:
+                            cand = cand - off
+                            found = True
+                            break
+                    if not found:
+                        cand = raw
+            else:
+                cand = raw
         while cand in used and cand + 1 < steps:
             cand += 1
         while cand in used and cand - 1 >= 0:
@@ -1096,6 +1137,7 @@ def _compute_ema_mu_at_fork(
     *,
     device: torch.device,
     use_bf16: bool,
+    prepared_groups: Optional[Mapping[int, PreparedPrefixGroup]] = None,
 ) -> torch.Tensor:
     """Compute exact gauge-consistent `mu_ema` at fork tick for shape-homogeneous `items`."""
     if not items:
@@ -1105,27 +1147,28 @@ def _compute_ema_mu_at_fork(
     ac_type = device.type if device.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
     ac_enabled = bool(use_bf16 and device.type == "cuda")
 
-    groups: dict[int, list[int]] = {}
-    for idx, it in enumerate(items):
-        groups.setdefault(len(it.obs_prefix), []).append(idx)
+    groups = (
+        prepared_groups
+        if prepared_groups is not None
+        else prepare_obs_prefix_groups(items, device=device)
+    )
 
     out_mu = torch.empty((len(items), nmv), device=device, dtype=torch.float32)
     was_training = ema_policy.training
     ema_policy.eval()
     try:
-        for _plen, idxs in groups.items():
-            seqs = [stack_obs_v2_steps(list(items[i].obs_prefix) + [items[i].obs_v2_at_fork], dim=1) for i in idxs]
-            obs_seq_b = cat_obs_v2_steps(seqs, device=device)
-            prior_b = torch.stack([items[i].prior for i in idxs], dim=0).to(device=device, dtype=torch.float32)
-            dt_b = torch.tensor([items[i].dt for i in idxs], device=device, dtype=torch.float32)
-            init_st = ema_policy.init_state(len(idxs), ncv, nmv, device=device)
+        for grp in groups.values():
+            init_st = ema_policy.init_state(len(grp.idxs), ncv, nmv, device=device)
             with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
                 mu_seq, _ls_seq, _end_st = ema_policy.forward_sequence(
-                    obs_seq_b, prior_b, dt_b, init_state=init_st
+                    grp.obs_full, grp.prior, grp.dt, init_state=init_st
                 )
             mu_last = mu_seq[:, -1].float()
-            for loc_j, orig_i in enumerate(idxs):
-                out_mu[orig_i] = mu_last[loc_j]
+            if len(grp.idxs) == len(items) and grp.idxs == list(range(len(items))):
+                out_mu.copy_(mu_last)
+            else:
+                idx_t = torch.tensor(grp.idxs, device=device, dtype=torch.long)
+                out_mu.index_copy_(0, idx_t, mu_last)
     finally:
         ema_policy.train(was_training)
     return out_mu
@@ -1195,12 +1238,21 @@ class M5SearchDistillEngine:
         self.ema_policy: M5Policy = _get_ema_policy(self.wrapper)
         self.ema_policy.eval()
 
-        self.optimizer = torch.optim.AdamW(
-            self._trainable_params(),
-            lr=float(cfg.lr),
-            weight_decay=float(cfg.weight_decay),
-            betas=(0.9, 0.99),
-        )
+        trainable_params = self._trainable_params()
+        adamw_kw: dict[str, Any] = {
+            "lr": float(cfg.lr),
+            "weight_decay": float(cfg.weight_decay),
+            "betas": (0.9, 0.99),
+        }
+        self._optimizer_fused: bool = False
+        if self.device.type == "cuda":
+            try:
+                self.optimizer = torch.optim.AdamW(trainable_params, **adamw_kw, fused=True)
+                self._optimizer_fused = True
+            except (RuntimeError, TypeError, ValueError):
+                self.optimizer = torch.optim.AdamW(trainable_params, **adamw_kw)
+        else:
+            self.optimizer = torch.optim.AdamW(trainable_params, **adamw_kw)
 
         self.replay_buffer = SearchReplayBuffer(
             max_items=int(cfg.replay_capacity),
@@ -1277,6 +1329,14 @@ class M5SearchDistillEngine:
                 self.wrapper.value_head.load_state_dict(ck["value_head_state_dict"], strict=True)
         if "optimizer_state_dict" in ck:
             self.optimizer.load_state_dict(ck["optimizer_state_dict"])
+            for pg in self.optimizer.param_groups:
+                pg["fused"] = bool(self._optimizer_fused)
+                for p in pg["params"]:
+                    st = self.optimizer.state.get(p)
+                    if isinstance(st, dict) and isinstance(st.get("step"), torch.Tensor):
+                        target_step_dev = p.device if self._optimizer_fused else torch.device("cpu")
+                        if st["step"].device != target_step_dev or st["step"].dtype != torch.float32:
+                            st["step"] = st["step"].to(device=target_step_dev, dtype=torch.float32)
         self.start_step = int(ck.get("step", 0))
         self.best_dev_score = float(ck.get("best_dev_score", -1e18))
         self.best_step = int(ck.get("best_step", -1))
@@ -1450,6 +1510,7 @@ class M5SearchDistillEngine:
                 int(cfg.n_forks_per_ep),
                 seed=tkt.search_seed,
                 horizon_ticks=int(cfg.horizon_ticks),
+                align=max(1, int(cfg.refresh)),
             )
             anchor_set = set(anchor_ticks)
 
@@ -1589,6 +1650,7 @@ class M5SearchDistillEngine:
                         obs_v2_fork_cpu = obs_v2_step_to_cpu(obs_v2)
 
                         obs_ring_list = list(obs_v2_ring)
+                        full_seq_batch_cpu = stack_obs_v2_steps(obs_ring_list + [obs_v2_fork_cpu], dim=1)
                         sim_state_cpu: Optional[SimState] = None
                         obs_state_pre_cpu: Optional[ObsV2State] = None
 
@@ -1633,9 +1695,7 @@ class M5SearchDistillEngine:
                                 if sim_state_cpu is None:
                                     sim_state_cpu = state.to("cpu")
                                 if obs_state_pre_cpu is None and obs_state_pre is not None:
-                                    obs_state_pre_cpu = select_obs_v2_state(
-                                        obs_state_pre, list(range(b)), device="cpu"
-                                    )
+                                    obs_state_pre_cpu = obs_v2_state_to(obs_state_pre, "cpu")
                                 pb_u = batch_cpu_cache.select_units([orig_u])
                                 ss_u = sim_state_cpu.select_units([orig_u])
                                 os_u = (
@@ -1645,8 +1705,8 @@ class M5SearchDistillEngine:
                                 )
                                 n_snapshots_stored += 1
 
-                            u_obs_prefix = [select_obs_v2_step(st_s, orig_u, device="cpu") for st_s in obs_ring_list]
-                            u_obs_fork = select_obs_v2_step(obs_v2_fork_cpu, orig_u, device="cpu")
+                            u_full_seq_cpu = select_obs_v2_step(full_seq_batch_cpu, orig_u, device="cpu")
+                            u_obs_prefix, u_obs_fork = split_obs_v2_full_seq(u_full_seq_cpu)
                             item = SearchReplayItem(
                                 obs_prefix=u_obs_prefix,
                                 obs_v2_at_fork=u_obs_fork,
@@ -1678,6 +1738,7 @@ class M5SearchDistillEngine:
                                 reanalyzed_iter=int(iter_idx) + 1,
                                 wired=is_wired,
                                 guard_mode=cfg.guard_mode,
+                                copy_obs=False,
                             )
                             self.replay_buffer.add(item)
                             n_items_added += 1
@@ -1882,14 +1943,31 @@ class M5SearchDistillEngine:
         acc_ema_t = torch.zeros((), device=dev, dtype=torch.float64)
         any_grad_term = False
 
+        need_ema = float(cfg.beta_ema) > 0.0 and total_has_auth > 0 and total_conf > 1e-8
+
         for _shape_key, grp_items in shape_groups.items():
+            # Upload each prefix-length group ONCE to `dev` and share across EMA + early warmup + grad tail!
+            prepared_groups = prepare_obs_prefix_groups(grp_items, device=dev)
+
+            mu_ema_grp: Optional[torch.Tensor] = None
+            if need_ema:
+                mu_ema_grp = _compute_ema_mu_at_fork(
+                    self.ema_policy,
+                    grp_items,
+                    device=dev,
+                    use_bf16=self.use_bf16,
+                    prepared_groups=prepared_groups,
+                )
+
             subgroups = forward_items_with_prefix_grad(
                 self.wrapper.policy,
                 grp_items,
                 device=dev,
                 use_bf16=self.use_bf16,
                 prefix_grad_len=int(cfg.prefix_grad_len),
+                prepared_groups=prepared_groups,
             )
+            del prepared_groups
             ordered_idxs: list[int] = []
             mu_parts: list[torch.Tensor] = []
             v_logits_parts: list[torch.Tensor] = []
@@ -1947,10 +2025,12 @@ class M5SearchDistillEngine:
 
             # 2. Gentle EMA Trust-Region Anchor (FP32, active whenever policy loss has nonzero confidence)
             loss_ema_grp: Optional[torch.Tensor] = None
-            if float(cfg.beta_ema) > 0.0 and total_has_auth > 0 and total_conf > 1e-8:
-                mu_ema = _compute_ema_mu_at_fork(
-                    self.ema_policy, ord_items, device=dev, use_bf16=self.use_bf16
-                )
+            if mu_ema_grp is not None:
+                if ordered_idxs == list(range(b_grp)):
+                    mu_ema = mu_ema_grp
+                else:
+                    ord_idx_t = torch.tensor(ordered_idxs, device=dev, dtype=torch.long)
+                    mu_ema = mu_ema_grp.index_select(0, ord_idx_t)
                 ema_sq = ((mu_pred - mu_ema.detach()).pow(2) * auth_f).sum(dim=-1) / auth_denom
                 loss_ema_grp = (ema_sq * has_auth).sum() / float(max(1, total_has_auth))
                 acc_ema_t = acc_ema_t + loss_ema_grp.detach().to(torch.float64)
@@ -2150,6 +2230,14 @@ class M5SearchDistillEngine:
                 grad_norm = _avg_upd("grad_norm")
 
                 re_stats = self.maybe_reanalyze(completed_step)
+
+                empty_cache_every = int(cfg.cuda_empty_cache_every)
+                if (
+                    self.device.type == "cuda"
+                    and empty_cache_every > 0
+                    and (completed_step % empty_cache_every == 0)
+                ):
+                    torch.cuda.empty_cache()
 
                 if self.device.type == "cuda":
                     torch.cuda.synchronize(self.device)
@@ -2358,6 +2446,8 @@ class M5SearchDistillEngine:
 
                 if did_eval_update:
                     self.save_checkpoint(completed_step)
+                    if self.device.type == "cuda" and empty_cache_every > 0:
+                        torch.cuda.empty_cache()
         finally:
             prefetcher.close()
 

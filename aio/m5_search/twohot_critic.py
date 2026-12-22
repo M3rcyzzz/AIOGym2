@@ -386,8 +386,19 @@ class M5SearchTrainWrapper(nn.Module):
         t = float(tau)
         if (not math.isfinite(t)) or t < 0.0 or t > 1.0:
             raise ValueError(f"tau must be finite in [0, 1], got {tau!r}")
-        for p_ema, p_cur in zip(self.ema_policy.parameters(), self.policy.parameters()):
-            p_ema.data.lerp_(p_cur.data.to(device=p_ema.device, dtype=p_ema.dtype), t)
+        ema_params = [p.data for p in self.ema_policy.parameters()]
+        cur_params = [p.data for p in self.policy.parameters()]
+        if ema_params and all(
+            pe.device == pc.device and pe.dtype == pc.dtype for pe, pc in zip(ema_params, cur_params)
+        ):
+            try:
+                torch._foreach_lerp_(ema_params, cur_params, t)
+            except (RuntimeError, TypeError):
+                for pe, pc in zip(ema_params, cur_params):
+                    pe.lerp_(pc, t)
+        else:
+            for pe, pc in zip(ema_params, cur_params):
+                pe.lerp_(pc.to(device=pe.device, dtype=pe.dtype), t)
         for b_ema, b_cur in zip(self.ema_policy.buffers(), self.policy.buffers()):
             b_ema.data.copy_(b_cur.data.to(device=b_ema.device, dtype=b_ema.dtype))
         self.ema_policy.eval()

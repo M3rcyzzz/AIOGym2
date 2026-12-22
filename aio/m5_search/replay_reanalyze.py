@@ -11,7 +11,7 @@ Training/simulation-only module (ZERO deploy imports or deploy-controller depend
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field, fields, is_dataclass, replace as dc_replace
+from dataclasses import InitVar, dataclass, field, fields, is_dataclass, replace as dc_replace
 import copy
 import inspect
 import math
@@ -26,6 +26,7 @@ from aio.m4.obs_v2 import (
     ObsV2State,
     ObsV2Step,
     init_obs_v2_state,
+    slice_obs_v2_step,
     stack_obs_v2_steps,
 )
 from hflash.core.types import ProcessBatch, SimState
@@ -48,6 +49,22 @@ def _alloc_item_id() -> int:
 # ==============================================================================
 # Pure-Tensor ObsV2Step / ObsV2State / M5State Manipulation Helpers
 # ==============================================================================
+def _tensor_to_cpu_f32(t: torch.Tensor, *, clone: bool = True) -> torch.Tensor:
+    """Return a detached float32 CPU tensor without double-copying across devices/dtypes."""
+    td = t.detach()
+    if td.device.type == "cpu" and td.dtype == torch.float32:
+        return td.clone() if clone else td
+    return td.to(device="cpu", dtype=torch.float32)
+
+
+def _tensor_to_dev_f32(t: torch.Tensor, dev: torch.device, *, clone: bool = True) -> torch.Tensor:
+    """Return a detached float32 tensor on `dev` without double-copying across devices/dtypes."""
+    td = t.detach()
+    if td.device == dev and td.dtype == torch.float32:
+        return td.clone() if clone else td
+    return td.to(device=dev, dtype=torch.float32)
+
+
 def select_obs_v2_step(
     step: ObsV2Step,
     idx: Union[int, Sequence[int], torch.Tensor],
@@ -55,16 +72,45 @@ def select_obs_v2_step(
     device: Optional[Union[str, torch.device]] = None,
 ) -> ObsV2Step:
     """Slice batch indices from an `ObsV2Step` into a detached contiguous clone."""
+    target_dev = torch.device(device) if device is not None else step.cv_feat.device
     if isinstance(idx, int):
-        idx_t = torch.tensor([idx], device=step.cv_feat.device, dtype=torch.long)
-    elif isinstance(idx, torch.Tensor):
+        b_sz = int(step.cv_feat.shape[0])
+        i_norm = idx if idx >= 0 else b_sz + idx
+        if i_norm < 0 or i_norm >= b_sz:
+            raise IndexError(f"select_obs_v2_step index {idx} out of bounds for batch size {b_sz}")
+        sl = slice(i_norm, i_norm + 1)
+
+        def _sel(t: torch.Tensor) -> torch.Tensor:
+            s = t[sl].detach()
+            if s.device == target_dev and s.dtype == torch.float32:
+                return s.clone(memory_format=torch.contiguous_format)
+            return s.to(device=target_dev, dtype=torch.float32).contiguous()
+
+        return ObsV2Step(
+            cv_feat=_sel(step.cv_feat),
+            mv_feat=_sel(step.mv_feat),
+            dy_innov=_sel(step.dy_innov),
+            d2y_innov=_sel(step.d2y_innov),
+            du_innov=_sel(step.du_innov),
+            cv_mask=_sel(step.cv_mask),
+            mv_mask=_sel(step.mv_mask),
+            is_dv=_sel(step.is_dv),
+            is_flat=_sel(step.is_flat),
+            err_eff=_sel(step.err_eff),
+            viol_lo=_sel(step.viol_lo),
+            viol_hi=_sel(step.viol_hi),
+            log_stiff=_sel(step.log_stiff),
+            cv_weight=_sel(step.cv_weight),
+            mv_auth=_sel(step.mv_auth),
+        )
+
+    if isinstance(idx, torch.Tensor):
         idx_t = idx.to(device=step.cv_feat.device, dtype=torch.long)
         if idx_t.ndim == 0:
             idx_t = idx_t.unsqueeze(0)
     else:
         idx_t = torch.tensor([int(i) for i in idx], device=step.cv_feat.device, dtype=torch.long)
 
-    target_dev = torch.device(device) if device is not None else step.cv_feat.device
     return ObsV2Step(
         cv_feat=step.cv_feat.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
         mv_feat=step.mv_feat.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
@@ -85,29 +131,232 @@ def select_obs_v2_step(
 
 
 def obs_v2_step_to_cpu(step: ObsV2Step) -> ObsV2Step:
-    """Return a detached float32 CPU copy of `step`."""
+    """Return a detached float32 CPU copy of `step` (avoids redundant double-copy from CUDA)."""
     return ObsV2Step(
-        cv_feat=step.cv_feat.detach().to(device="cpu", dtype=torch.float32).clone(),
-        mv_feat=step.mv_feat.detach().to(device="cpu", dtype=torch.float32).clone(),
-        dy_innov=step.dy_innov.detach().to(device="cpu", dtype=torch.float32).clone(),
-        d2y_innov=step.d2y_innov.detach().to(device="cpu", dtype=torch.float32).clone(),
-        du_innov=step.du_innov.detach().to(device="cpu", dtype=torch.float32).clone(),
-        cv_mask=step.cv_mask.detach().to(device="cpu", dtype=torch.float32).clone(),
-        mv_mask=step.mv_mask.detach().to(device="cpu", dtype=torch.float32).clone(),
-        is_dv=step.is_dv.detach().to(device="cpu", dtype=torch.float32).clone(),
-        is_flat=step.is_flat.detach().to(device="cpu", dtype=torch.float32).clone(),
-        err_eff=step.err_eff.detach().to(device="cpu", dtype=torch.float32).clone(),
-        viol_lo=step.viol_lo.detach().to(device="cpu", dtype=torch.float32).clone(),
-        viol_hi=step.viol_hi.detach().to(device="cpu", dtype=torch.float32).clone(),
-        log_stiff=step.log_stiff.detach().to(device="cpu", dtype=torch.float32).clone(),
-        cv_weight=step.cv_weight.detach().to(device="cpu", dtype=torch.float32).clone(),
-        mv_auth=step.mv_auth.detach().to(device="cpu", dtype=torch.float32).clone(),
+        cv_feat=_tensor_to_cpu_f32(step.cv_feat, clone=True),
+        mv_feat=_tensor_to_cpu_f32(step.mv_feat, clone=True),
+        dy_innov=_tensor_to_cpu_f32(step.dy_innov, clone=True),
+        d2y_innov=_tensor_to_cpu_f32(step.d2y_innov, clone=True),
+        du_innov=_tensor_to_cpu_f32(step.du_innov, clone=True),
+        cv_mask=_tensor_to_cpu_f32(step.cv_mask, clone=True),
+        mv_mask=_tensor_to_cpu_f32(step.mv_mask, clone=True),
+        is_dv=_tensor_to_cpu_f32(step.is_dv, clone=True),
+        is_flat=_tensor_to_cpu_f32(step.is_flat, clone=True),
+        err_eff=_tensor_to_cpu_f32(step.err_eff, clone=True),
+        viol_lo=_tensor_to_cpu_f32(step.viol_lo, clone=True),
+        viol_hi=_tensor_to_cpu_f32(step.viol_hi, clone=True),
+        log_stiff=_tensor_to_cpu_f32(step.log_stiff, clone=True),
+        cv_weight=_tensor_to_cpu_f32(step.cv_weight, clone=True),
+        mv_auth=_tensor_to_cpu_f32(step.mv_auth, clone=True),
     )
+
+
+def _is_cpu_f32_detached_step(step: ObsV2Step) -> bool:
+    return (
+        step.cv_feat.device.type == "cpu"
+        and step.cv_feat.dtype == torch.float32
+        and (not step.cv_feat.requires_grad)
+        and step.mv_feat.device.type == "cpu"
+        and step.mv_feat.dtype == torch.float32
+        and (not step.mv_feat.requires_grad)
+        and step.dy_innov.device.type == "cpu"
+        and step.dy_innov.dtype == torch.float32
+        and (not step.dy_innov.requires_grad)
+        and step.d2y_innov.device.type == "cpu"
+        and step.d2y_innov.dtype == torch.float32
+        and (not step.d2y_innov.requires_grad)
+        and step.du_innov.device.type == "cpu"
+        and step.du_innov.dtype == torch.float32
+        and (not step.du_innov.requires_grad)
+        and step.cv_mask.device.type == "cpu"
+        and step.cv_mask.dtype == torch.float32
+        and (not step.cv_mask.requires_grad)
+        and step.mv_mask.device.type == "cpu"
+        and step.mv_mask.dtype == torch.float32
+        and (not step.mv_mask.requires_grad)
+        and step.is_dv.device.type == "cpu"
+        and step.is_dv.dtype == torch.float32
+        and (not step.is_dv.requires_grad)
+        and step.is_flat.device.type == "cpu"
+        and step.is_flat.dtype == torch.float32
+        and (not step.is_flat.requires_grad)
+        and step.err_eff.device.type == "cpu"
+        and step.err_eff.dtype == torch.float32
+        and (not step.err_eff.requires_grad)
+        and step.viol_lo.device.type == "cpu"
+        and step.viol_lo.dtype == torch.float32
+        and (not step.viol_lo.requires_grad)
+        and step.viol_hi.device.type == "cpu"
+        and step.viol_hi.dtype == torch.float32
+        and (not step.viol_hi.requires_grad)
+        and step.log_stiff.device.type == "cpu"
+        and step.log_stiff.dtype == torch.float32
+        and (not step.log_stiff.requires_grad)
+        and step.cv_weight.device.type == "cpu"
+        and step.cv_weight.dtype == torch.float32
+        and (not step.cv_weight.requires_grad)
+        and step.mv_auth.device.type == "cpu"
+        and step.mv_auth.dtype == torch.float32
+        and (not step.mv_auth.requires_grad)
+    )
+
+
+def _ensure_cpu_1b_step(step: ObsV2Step, *, clone: bool = True) -> ObsV2Step:
+    """Ensure `step` is a detached float32 CPU `ObsV2Step` with leading batch dim `1`.
+
+    When `clone=False` and tensors are ALREADY detached float32 CPU tensors with leading
+    batch dim `1` (e.g. freshly sliced via `select_obs_v2_step(..., device='cpu')`), returns
+    `step` directly with ZERO tensor clones!
+    """
+    need_unsq = step.cv_feat.ndim == 2
+    if (not clone) and (not need_unsq) and _is_cpu_f32_detached_step(step):
+        return step
+
+    def _norm(t: torch.Tensor) -> torch.Tensor:
+        out = _tensor_to_cpu_f32(t, clone=clone)
+        return out.unsqueeze(0) if need_unsq else out
+
+    return ObsV2Step(
+        cv_feat=_norm(step.cv_feat),
+        mv_feat=_norm(step.mv_feat),
+        dy_innov=_norm(step.dy_innov),
+        d2y_innov=_norm(step.d2y_innov),
+        du_innov=_norm(step.du_innov),
+        cv_mask=_norm(step.cv_mask),
+        mv_mask=_norm(step.mv_mask),
+        is_dv=_norm(step.is_dv),
+        is_flat=_norm(step.is_flat),
+        err_eff=_norm(step.err_eff),
+        viol_lo=_norm(step.viol_lo),
+        viol_hi=_norm(step.viol_hi),
+        log_stiff=_norm(step.log_stiff),
+        cv_weight=_norm(step.cv_weight),
+        mv_auth=_norm(step.mv_auth),
+    )
+
+
+def _ensure_cpu_1b_seq(seq: ObsV2Step, *, clone: bool = True) -> ObsV2Step:
+    """Ensure a `(1, T, ...)` sequence `ObsV2Step` is detached float32 CPU (zero-copy when `clone=False`)."""
+    if (not clone) and seq.cv_feat.ndim == 4 and _is_cpu_f32_detached_step(seq):
+        return seq
+    return ObsV2Step(
+        cv_feat=_tensor_to_cpu_f32(seq.cv_feat, clone=clone),
+        mv_feat=_tensor_to_cpu_f32(seq.mv_feat, clone=clone),
+        dy_innov=_tensor_to_cpu_f32(seq.dy_innov, clone=clone),
+        d2y_innov=_tensor_to_cpu_f32(seq.d2y_innov, clone=clone),
+        du_innov=_tensor_to_cpu_f32(seq.du_innov, clone=clone),
+        cv_mask=_tensor_to_cpu_f32(seq.cv_mask, clone=clone),
+        mv_mask=_tensor_to_cpu_f32(seq.mv_mask, clone=clone),
+        is_dv=_tensor_to_cpu_f32(seq.is_dv, clone=clone),
+        is_flat=_tensor_to_cpu_f32(seq.is_flat, clone=clone),
+        err_eff=_tensor_to_cpu_f32(seq.err_eff, clone=clone),
+        viol_lo=_tensor_to_cpu_f32(seq.viol_lo, clone=clone),
+        viol_hi=_tensor_to_cpu_f32(seq.viol_hi, clone=clone),
+        log_stiff=_tensor_to_cpu_f32(seq.log_stiff, clone=clone),
+        cv_weight=_tensor_to_cpu_f32(seq.cv_weight, clone=clone),
+        mv_auth=_tensor_to_cpu_f32(seq.mv_auth, clone=clone),
+    )
+
+
+def _slice_obs_v2_time(
+    seq: ObsV2Step,
+    start: int,
+    end: int,
+    *,
+    contiguous: bool = False,
+) -> ObsV2Step:
+    """Slice time range `[start, end)` along dim 1 of a `(B, T, ...)` `ObsV2Step`."""
+    sl = slice(start, end)
+    if contiguous:
+        return ObsV2Step(
+            cv_feat=seq.cv_feat[:, sl].contiguous(),
+            mv_feat=seq.mv_feat[:, sl].contiguous(),
+            dy_innov=seq.dy_innov[:, sl].contiguous(),
+            d2y_innov=seq.d2y_innov[:, sl].contiguous(),
+            du_innov=seq.du_innov[:, sl].contiguous(),
+            cv_mask=seq.cv_mask[:, sl].contiguous(),
+            mv_mask=seq.mv_mask[:, sl].contiguous(),
+            is_dv=seq.is_dv[:, sl].contiguous(),
+            is_flat=seq.is_flat[:, sl].contiguous(),
+            err_eff=seq.err_eff[:, sl].contiguous(),
+            viol_lo=seq.viol_lo[:, sl].contiguous(),
+            viol_hi=seq.viol_hi[:, sl].contiguous(),
+            log_stiff=seq.log_stiff[:, sl].contiguous(),
+            cv_weight=seq.cv_weight[:, sl].contiguous(),
+            mv_auth=seq.mv_auth[:, sl].contiguous(),
+        )
+    return ObsV2Step(
+        cv_feat=seq.cv_feat[:, sl],
+        mv_feat=seq.mv_feat[:, sl],
+        dy_innov=seq.dy_innov[:, sl],
+        d2y_innov=seq.d2y_innov[:, sl],
+        du_innov=seq.du_innov[:, sl],
+        cv_mask=seq.cv_mask[:, sl],
+        mv_mask=seq.mv_mask[:, sl],
+        is_dv=seq.is_dv[:, sl],
+        is_flat=seq.is_flat[:, sl],
+        err_eff=seq.err_eff[:, sl],
+        viol_lo=seq.viol_lo[:, sl],
+        viol_hi=seq.viol_hi[:, sl],
+        log_stiff=seq.log_stiff[:, sl],
+        cv_weight=seq.cv_weight[:, sl],
+        mv_auth=seq.mv_auth[:, sl],
+    )
+
+
+class _ObsV2SeqPrefixView(Sequence[ObsV2Step]):
+    """Zero-copy `Sequence[ObsV2Step]` view over ticks `0 .. prefix_len - 1` of a `(1, T, ...)` `ObsV2Step`."""
+
+    def __init__(self, seq: ObsV2Step, prefix_len: int) -> None:
+        self._seq: ObsV2Step = seq
+        self._len: int = int(prefix_len)
+
+    def __len__(self) -> int:
+        return self._len
+
+    def __getitem__(self, idx: Any) -> Any:
+        if isinstance(idx, slice):
+            start, stop, step = idx.indices(self._len)
+            return [slice_obs_v2_step(self._seq, i) for i in range(start, stop, step)]
+        i = int(idx)
+        if i < 0:
+            i += self._len
+        if i < 0 or i >= self._len:
+            raise IndexError(f"obs_prefix index {idx} out of range (len={self._len})")
+        return slice_obs_v2_step(self._seq, i)
+
+
+def split_obs_v2_full_seq(seq: ObsV2Step) -> tuple[Sequence[ObsV2Step], ObsV2Step]:
+    """Split a contiguous `(1, L + 1, ...)` CPU `ObsV2Step` into `(obs_prefix_view, obs_v2_at_fork)` in O(1)."""
+    t_tot = int(seq.cv_feat.shape[1])
+    if t_tot < 1:
+        raise ValueError(f"split_obs_v2_full_seq requires T >= 1, got shape {tuple(seq.cv_feat.shape)}")
+    plen = t_tot - 1
+    return _ObsV2SeqPrefixView(seq, plen), slice_obs_v2_step(seq, plen)
 
 
 def cat_obs_v2_steps(steps: Sequence[ObsV2Step], device: Union[str, torch.device]) -> ObsV2Step:
     """Concatenate a sequence of `ObsV2Step` objects along batch dim 0 on `device`."""
     dev = torch.device(device)
+    if len(steps) == 1:
+        s0 = steps[0]
+        return ObsV2Step(
+            cv_feat=s0.cv_feat.to(device=dev, dtype=torch.float32),
+            mv_feat=s0.mv_feat.to(device=dev, dtype=torch.float32),
+            dy_innov=s0.dy_innov.to(device=dev, dtype=torch.float32),
+            d2y_innov=s0.d2y_innov.to(device=dev, dtype=torch.float32),
+            du_innov=s0.du_innov.to(device=dev, dtype=torch.float32),
+            cv_mask=s0.cv_mask.to(device=dev, dtype=torch.float32),
+            mv_mask=s0.mv_mask.to(device=dev, dtype=torch.float32),
+            is_dv=s0.is_dv.to(device=dev, dtype=torch.float32),
+            is_flat=s0.is_flat.to(device=dev, dtype=torch.float32),
+            err_eff=s0.err_eff.to(device=dev, dtype=torch.float32),
+            viol_lo=s0.viol_lo.to(device=dev, dtype=torch.float32),
+            viol_hi=s0.viol_hi.to(device=dev, dtype=torch.float32),
+            log_stiff=s0.log_stiff.to(device=dev, dtype=torch.float32),
+            cv_weight=s0.cv_weight.to(device=dev, dtype=torch.float32),
+            mv_auth=s0.mv_auth.to(device=dev, dtype=torch.float32),
+        )
     return ObsV2Step(
         cv_feat=torch.cat([s.cv_feat for s in steps], dim=0).to(device=dev, dtype=torch.float32),
         mv_feat=torch.cat([s.mv_feat for s in steps], dim=0).to(device=dev, dtype=torch.float32),
@@ -134,16 +383,39 @@ def select_obs_v2_state(
     device: Optional[Union[str, torch.device]] = None,
 ) -> ObsV2State:
     """Slice batch indices from an `ObsV2State` into a detached contiguous clone."""
+    target_dev = torch.device(device) if device is not None else st.prev_cv.device
     if isinstance(idx, int):
-        idx_t = torch.tensor([idx], device=st.prev_cv.device, dtype=torch.long)
-    elif isinstance(idx, torch.Tensor):
+        b_sz = int(st.prev_cv.shape[0])
+        i_norm = idx if idx >= 0 else b_sz + idx
+        if i_norm < 0 or i_norm >= b_sz:
+            raise IndexError(f"select_obs_v2_state index {idx} out of bounds for batch size {b_sz}")
+        sl = slice(i_norm, i_norm + 1)
+
+        def _sel(t: torch.Tensor) -> torch.Tensor:
+            s = t[sl].detach()
+            if s.device == target_dev and s.dtype == torch.float32:
+                return s.clone(memory_format=torch.contiguous_format)
+            return s.to(device=target_dev, dtype=torch.float32).contiguous()
+
+        return ObsV2State(
+            prev_cv=_sel(st.prev_cv),
+            prev_cv_valid=_sel(st.prev_cv_valid),
+            prev_ref=_sel(st.prev_ref),
+            prev_dy_tol=_sel(st.prev_dy_tol),
+            prev_dy_valid=_sel(st.prev_dy_valid),
+            flat_run=_sel(st.flat_run),
+            prev_mv_acc=_sel(st.prev_mv_acc),
+            prev_mv_valid=_sel(st.prev_mv_valid),
+            act_slip_ema=_sel(st.act_slip_ema),
+        )
+
+    if isinstance(idx, torch.Tensor):
         idx_t = idx.to(device=st.prev_cv.device, dtype=torch.long)
         if idx_t.ndim == 0:
             idx_t = idx_t.unsqueeze(0)
     else:
         idx_t = torch.tensor([int(i) for i in idx], device=st.prev_cv.device, dtype=torch.long)
 
-    target_dev = torch.device(device) if device is not None else st.prev_cv.device
     return ObsV2State(
         prev_cv=st.prev_cv.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
         prev_cv_valid=st.prev_cv_valid.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
@@ -157,18 +429,18 @@ def select_obs_v2_state(
     )
 
 
-def obs_v2_state_to(st: ObsV2State, device: Union[str, torch.device]) -> ObsV2State:
+def obs_v2_state_to(st: ObsV2State, device: Union[str, torch.device], *, clone: bool = True) -> ObsV2State:
     dev = torch.device(device)
     return ObsV2State(
-        prev_cv=st.prev_cv.detach().to(device=dev, dtype=torch.float32).clone(),
-        prev_cv_valid=st.prev_cv_valid.detach().to(device=dev, dtype=torch.float32).clone(),
-        prev_ref=st.prev_ref.detach().to(device=dev, dtype=torch.float32).clone(),
-        prev_dy_tol=st.prev_dy_tol.detach().to(device=dev, dtype=torch.float32).clone(),
-        prev_dy_valid=st.prev_dy_valid.detach().to(device=dev, dtype=torch.float32).clone(),
-        flat_run=st.flat_run.detach().to(device=dev, dtype=torch.float32).clone(),
-        prev_mv_acc=st.prev_mv_acc.detach().to(device=dev, dtype=torch.float32).clone(),
-        prev_mv_valid=st.prev_mv_valid.detach().to(device=dev, dtype=torch.float32).clone(),
-        act_slip_ema=st.act_slip_ema.detach().to(device=dev, dtype=torch.float32).clone(),
+        prev_cv=_tensor_to_dev_f32(st.prev_cv, dev, clone=clone),
+        prev_cv_valid=_tensor_to_dev_f32(st.prev_cv_valid, dev, clone=clone),
+        prev_ref=_tensor_to_dev_f32(st.prev_ref, dev, clone=clone),
+        prev_dy_tol=_tensor_to_dev_f32(st.prev_dy_tol, dev, clone=clone),
+        prev_dy_valid=_tensor_to_dev_f32(st.prev_dy_valid, dev, clone=clone),
+        flat_run=_tensor_to_dev_f32(st.flat_run, dev, clone=clone),
+        prev_mv_acc=_tensor_to_dev_f32(st.prev_mv_acc, dev, clone=clone),
+        prev_mv_valid=_tensor_to_dev_f32(st.prev_mv_valid, dev, clone=clone),
+        act_slip_ema=_tensor_to_dev_f32(st.act_slip_ema, dev, clone=clone),
     )
 
 
@@ -212,7 +484,7 @@ class SearchReplayItem:
         enabling vectorized Reanalyze under improved future policies & value heads.
     """
 
-    obs_prefix: list[ObsV2Step]
+    obs_prefix: Sequence[ObsV2Step]
     obs_v2_at_fork: ObsV2Step
     prefix_exec_actions: torch.Tensor
     prefix_true_obs_y: torch.Tensor
@@ -244,51 +516,35 @@ class SearchReplayItem:
     guard_mode: str = "adaptive_fast"
     reanalyze_count: int = 0
     item_id: int = field(default_factory=_alloc_item_id)
+    copy_obs: InitVar[bool] = True
+    _obs_seq_cpu: Optional[ObsV2Step] = field(default=None, init=False, repr=False, compare=False)
+    _obs_seq_sig: Optional[tuple[int, int, int]] = field(default=None, init=False, repr=False, compare=False)
 
-    def __post_init__(self) -> None:
-        self.obs_v2_at_fork = obs_v2_step_to_cpu(self.obs_v2_at_fork)
-        if self.obs_v2_at_fork.cv_feat.ndim == 2:
-            self.obs_v2_at_fork = ObsV2Step(
-                cv_feat=self.obs_v2_at_fork.cv_feat.unsqueeze(0),
-                mv_feat=self.obs_v2_at_fork.mv_feat.unsqueeze(0),
-                dy_innov=self.obs_v2_at_fork.dy_innov.unsqueeze(0),
-                d2y_innov=self.obs_v2_at_fork.d2y_innov.unsqueeze(0),
-                du_innov=self.obs_v2_at_fork.du_innov.unsqueeze(0),
-                cv_mask=self.obs_v2_at_fork.cv_mask.unsqueeze(0),
-                mv_mask=self.obs_v2_at_fork.mv_mask.unsqueeze(0),
-                is_dv=self.obs_v2_at_fork.is_dv.unsqueeze(0),
-                is_flat=self.obs_v2_at_fork.is_flat.unsqueeze(0),
-                err_eff=self.obs_v2_at_fork.err_eff.unsqueeze(0),
-                viol_lo=self.obs_v2_at_fork.viol_lo.unsqueeze(0),
-                viol_hi=self.obs_v2_at_fork.viol_hi.unsqueeze(0),
-                log_stiff=self.obs_v2_at_fork.log_stiff.unsqueeze(0),
-                cv_weight=self.obs_v2_at_fork.cv_weight.unsqueeze(0),
-                mv_auth=self.obs_v2_at_fork.mv_auth.unsqueeze(0),
-            )
+    def __post_init__(self, copy_obs: bool = True) -> None:
+        do_copy = bool(copy_obs)
+        fast_seq_bound = False
+        if isinstance(self.obs_prefix, _ObsV2SeqPrefixView):
+            seq_in = self.obs_prefix._seq
+            plen_in = self.obs_prefix._len
+            if (
+                seq_in.cv_feat.ndim == 4
+                and int(seq_in.cv_feat.shape[0]) == 1
+                and int(seq_in.cv_feat.shape[1]) == plen_in + 1
+                and self.obs_v2_at_fork.cv_feat.data_ptr() == seq_in.cv_feat[:, plen_in].data_ptr()
+            ):
+                seq_cpu = _ensure_cpu_1b_seq(seq_in, clone=do_copy)
+                self._obs_seq_cpu = seq_cpu
+                if do_copy or (seq_cpu is not seq_in):
+                    self.obs_prefix = _ObsV2SeqPrefixView(seq_cpu, plen_in)
+                    self.obs_v2_at_fork = slice_obs_v2_step(seq_cpu, plen_in)
+                self._obs_seq_sig = (id(self.obs_prefix), plen_in, id(self.obs_v2_at_fork))
+                fast_seq_bound = True
 
-        norm_prefix: list[ObsV2Step] = []
-        for s in self.obs_prefix:
-            sc = obs_v2_step_to_cpu(s)
-            if sc.cv_feat.ndim == 2:
-                sc = ObsV2Step(
-                    cv_feat=sc.cv_feat.unsqueeze(0),
-                    mv_feat=sc.mv_feat.unsqueeze(0),
-                    dy_innov=sc.dy_innov.unsqueeze(0),
-                    d2y_innov=sc.d2y_innov.unsqueeze(0),
-                    du_innov=sc.du_innov.unsqueeze(0),
-                    cv_mask=sc.cv_mask.unsqueeze(0),
-                    mv_mask=sc.mv_mask.unsqueeze(0),
-                    is_dv=sc.is_dv.unsqueeze(0),
-                    is_flat=sc.is_flat.unsqueeze(0),
-                    err_eff=sc.err_eff.unsqueeze(0),
-                    viol_lo=sc.viol_lo.unsqueeze(0),
-                    viol_hi=sc.viol_hi.unsqueeze(0),
-                    log_stiff=sc.log_stiff.unsqueeze(0),
-                    cv_weight=sc.cv_weight.unsqueeze(0),
-                    mv_auth=sc.mv_auth.unsqueeze(0),
-                )
-            norm_prefix.append(sc)
-        self.obs_prefix = norm_prefix
+        if not fast_seq_bound:
+            self.obs_v2_at_fork = _ensure_cpu_1b_step(self.obs_v2_at_fork, clone=do_copy)
+            self.obs_prefix = [_ensure_cpu_1b_step(s, clone=do_copy) for s in self.obs_prefix]
+            self._obs_seq_cpu = None
+            self._obs_seq_sig = None
 
         ncv = self.ncv
         nmv = self.nmv
@@ -326,7 +582,7 @@ class SearchReplayItem:
             self.prev_req_unit = prq.reshape(nmv).contiguous()
 
         if self.obs_state_unit is not None:
-            self.obs_state_unit = obs_v2_state_to(self.obs_state_unit, "cpu")
+            self.obs_state_unit = obs_v2_state_to(self.obs_state_unit, "cpu", clone=do_copy)
 
         self.dt = float(self.dt)
         self.sample_confidence = float(self.sample_confidence) if math.isfinite(float(self.sample_confidence)) else 0.0
@@ -360,6 +616,16 @@ class SearchReplayItem:
     @property
     def prefix_len(self) -> int:
         return len(self.obs_prefix)
+
+    def get_obs_full_seq_cpu(self) -> ObsV2Step:
+        """Return cached contiguous `(1, len(obs_prefix) + 1, ...)` CPU `ObsV2Step` (`obs_prefix + [obs_v2_at_fork]`)."""
+        sig = (id(self.obs_prefix), len(self.obs_prefix), id(self.obs_v2_at_fork))
+        if self._obs_seq_cpu is not None and self._obs_seq_sig == sig:
+            return self._obs_seq_cpu
+        seq = stack_obs_v2_steps(list(self.obs_prefix) + [self.obs_v2_at_fork], dim=1)
+        self._obs_seq_cpu = seq
+        self._obs_seq_sig = sig
+        return seq
 
     @property
     def has_reanalyze_snapshot(self) -> bool:
@@ -419,6 +685,45 @@ class SearchReplayItem:
 # ==============================================================================
 # Exact Causal Prefix Reconstruction (Detached & Differentiable Tail)
 # ==============================================================================
+@dataclass
+class PreparedPrefixGroup:
+    """Pre-stacked & device-uploaded causal sequence bundle `(B_g, prefix_len + 1, ...)`."""
+
+    prefix_len: int
+    idxs: list[int]
+    obs_full: ObsV2Step
+    prior: torch.Tensor
+    dt: torch.Tensor
+
+
+def prepare_obs_prefix_groups(
+    items: Sequence[SearchReplayItem],
+    *,
+    device: Union[str, torch.device],
+) -> dict[int, PreparedPrefixGroup]:
+    """Group shape-homogeneous `items` by `len(obs_prefix)` and upload each full sequence ONCE to `device`."""
+    if not items:
+        return {}
+    dev = torch.device(device)
+    raw_groups: dict[int, list[int]] = {}
+    for idx, it in enumerate(items):
+        raw_groups.setdefault(len(it.obs_prefix), []).append(idx)
+
+    prepared: dict[int, PreparedPrefixGroup] = {}
+    for plen, idxs in raw_groups.items():
+        obs_full = cat_obs_v2_steps([items[i].get_obs_full_seq_cpu() for i in idxs], device=dev)
+        prior_b = torch.stack([items[i].prior for i in idxs], dim=0).to(device=dev, dtype=torch.float32)
+        dt_b = torch.tensor([items[i].dt for i in idxs], device=dev, dtype=torch.float32)
+        prepared[plen] = PreparedPrefixGroup(
+            prefix_len=plen,
+            idxs=idxs,
+            obs_full=obs_full,
+            prior=prior_b,
+            dt=dt_b,
+        )
+    return prepared
+
+
 @torch.no_grad()
 def reconstruct_m5_states_for_items(
     policy: M5Policy,
@@ -452,7 +757,7 @@ def reconstruct_m5_states_for_items(
         policy.eval()
         try:
             for (ncv, nmv, plen), idxs in groups.items():
-                seqs = [stack_obs_v2_steps(items[i].obs_prefix, dim=1) for i in idxs]
+                seqs = [_slice_obs_v2_time(items[i].get_obs_full_seq_cpu(), 0, plen) for i in idxs]
                 obs_seq_b = cat_obs_v2_steps(seqs, device=dev)
                 prior_b = torch.stack([items[i].prior for i in idxs], dim=0).to(device=dev, dtype=torch.float32)
                 dt_b = torch.tensor([items[i].dt for i in idxs], device=dev, dtype=torch.float32)
@@ -481,6 +786,7 @@ def forward_items_with_prefix_grad(
     device: Union[str, torch.device],
     use_bf16: bool = False,
     prefix_grad_len: int = 16,
+    prepared_groups: Optional[Mapping[int, PreparedPrefixGroup]] = None,
 ) -> list[tuple[list[int], torch.Tensor, M5State, ObsV2Step]]:
     """Replay causal prefixes with detached warmup + differentiable tail through `obs_v2_at_fork`.
 
@@ -492,6 +798,10 @@ def forward_items_with_prefix_grad(
         WITH gradients enabled through `policy.forward_sequence`, so temporal, channel,
         pair-memory, Transformer, AxialPairMix, and readout parameters ALL receive gradient
         from the fork-tick prediction!
+
+    When `prepared_groups` (from `prepare_obs_prefix_groups`) is provided, reuses the
+    already-stacked & device-uploaded `(obs_full, prior, dt)` tensors directly with ZERO
+    duplicate CPU stacking or H2D transfers.
 
     Returns:
         List of subgroup tuples `(item_indices, mu_fork, st_after_fork, obs_fork_batched)`
@@ -514,61 +824,62 @@ def forward_items_with_prefix_grad(
     p_grad = max(0, int(prefix_grad_len))
     refresh_cadence = max(1, int(policy.cfg.refresh))
 
-    # 1. Detached early-prefix warmup grouped by early length `e_i`
-    st_before_grad: list[Optional[M5State]] = [None] * len(items)
-    early_groups: dict[int, list[int]] = {}
-    grad_lens: list[int] = [0] * len(items)
+    groups = (
+        prepared_groups
+        if prepared_groups is not None
+        else prepare_obs_prefix_groups(items, device=dev)
+    )
 
-    for idx, it in enumerate(items):
-        l_pre = len(it.obs_prefix)
-        g_i = min(l_pre, p_grad)
-        e_i = l_pre - g_i
-        grad_lens[idx] = g_i
-        if e_i <= 0:
-            st_before_grad[idx] = policy.init_state(1, ncv, nmv, device=dev)
+    # 1. Detached early-prefix warmup per `plen` group (reusing already-uploaded GPU tensors!)
+    st_by_plen: dict[int, M5State] = {}
+    tail_groups: dict[tuple[int, bool, int], list[PreparedPrefixGroup]] = {}
+
+    for plen, grp in groups.items():
+        g_len = min(plen, p_grad)
+        e_len = plen - g_len
+        if e_len <= 0:
+            st_e = policy.init_state(len(grp.idxs), ncv, nmv, device=dev)
         else:
-            early_groups.setdefault(e_i, []).append(idx)
-
-    if early_groups:
-        with torch.no_grad():
-            for e_len, idxs in early_groups.items():
-                seqs = [stack_obs_v2_steps(items[i].obs_prefix[:e_len], dim=1) for i in idxs]
-                obs_seq_e = cat_obs_v2_steps(seqs, device=dev)
-                prior_e = torch.stack([items[i].prior for i in idxs], dim=0).to(device=dev, dtype=torch.float32)
-                dt_e = torch.tensor([items[i].dt for i in idxs], device=dev, dtype=torch.float32)
-                init_st_e = policy.init_state(len(idxs), ncv, nmv, device=dev)
+            with torch.no_grad():
+                obs_seq_e = _slice_obs_v2_time(grp.obs_full, 0, e_len)
+                init_st_e = policy.init_state(len(grp.idxs), ncv, nmv, device=dev)
                 with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
                     _mu_e, _ls_e, end_st_e = policy.forward_sequence(
                         obs_seq_e,
-                        prior_e,
-                        dt_e,
+                        grp.prior,
+                        grp.dt,
                         init_state=init_st_e,
                     )
-                for loc_j, orig_i in enumerate(idxs):
-                    st_before_grad[orig_i] = _select_m5_state_unit(end_st_e, loc_j)
+            st_e = end_st_e.detach()
+            st_e.cached_edge_proj = None
+        st_by_plen[plen] = st_e
+        key = (g_len, bool(st_e.has_ctx), int(st_e.tick) % refresh_cadence)
+        tail_groups.setdefault(key, []).append(grp)
 
     # 2. Differentiable suffix + fork tick grouped by (g_len, has_ctx, tick % refresh)
-    tail_groups: dict[tuple[int, bool, int], list[int]] = {}
-    for idx in range(len(items)):
-        st_i = st_before_grad[idx]
-        assert st_i is not None
-        key = (grad_lens[idx], bool(st_i.has_ctx), int(st_i.tick) % refresh_cadence)
-        tail_groups.setdefault(key, []).append(idx)
-
     results: list[tuple[list[int], torch.Tensor, M5State, ObsV2Step]] = []
-    for (g_len, _has_ctx, _tick_mod), idxs in tail_groups.items():
-        tail_seqs: list[ObsV2Step] = []
-        for orig_i in idxs:
-            it = items[orig_i]
-            e_i = len(it.obs_prefix) - g_len
-            steps_tail = list(it.obs_prefix[e_i:]) + [it.obs_v2_at_fork]
-            tail_seqs.append(stack_obs_v2_steps(steps_tail, dim=1))
-        obs_tail_b = cat_obs_v2_steps(tail_seqs, device=dev)
-        prior_g = torch.stack([items[i].prior for i in idxs], dim=0).to(device=dev, dtype=torch.float32)
-        dt_g = torch.tensor([items[i].dt for i in idxs], device=dev, dtype=torch.float32)
-        st_in_list = [st_before_grad[i] for i in idxs]
-        assert all(s is not None for s in st_in_list)
-        st_in_g = M5State.cat_batch(st_in_list, dim=0, strict_tick=False)  # type: ignore[arg-type]
+    for (g_len, _has_ctx, _tick_mod), grp_list in tail_groups.items():
+        if len(grp_list) == 1:
+            g0 = grp_list[0]
+            idxs = list(g0.idxs)
+            e0 = g0.prefix_len - g_len
+            obs_tail_b = _slice_obs_v2_time(g0.obs_full, e0, g0.prefix_len + 1, contiguous=(e0 > 0))
+            prior_g = g0.prior
+            dt_g = g0.dt
+            st_in_g = st_by_plen[g0.prefix_len]
+        else:
+            idxs = [orig_i for g in grp_list for orig_i in g.idxs]
+            obs_tail_b = cat_obs_v2_steps(
+                [_slice_obs_v2_time(g.obs_full, g.prefix_len - g_len, g.prefix_len + 1) for g in grp_list],
+                device=dev,
+            )
+            prior_g = torch.cat([g.prior for g in grp_list], dim=0)
+            dt_g = torch.cat([g.dt for g in grp_list], dim=0)
+            st_in_g = M5State.cat_batch(
+                [st_by_plen[g.prefix_len] for g in grp_list],
+                dim=0,
+                strict_tick=False,
+            )
 
         with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
             mu_seq, _ls_seq, st_after_fork = policy.forward_sequence(
@@ -579,7 +890,7 @@ def forward_items_with_prefix_grad(
             )
 
         mu_fork_g = mu_seq[:, -1].float()
-        obs_fork_g = cat_obs_v2_steps([items[i].obs_v2_at_fork for i in idxs], device=dev)
+        obs_fork_g = slice_obs_v2_step(obs_tail_b, -1)
         results.append((idxs, mu_fork_g, st_after_fork, obs_fork_g))
 
     return results
@@ -1236,6 +1547,9 @@ class SearchReplayBuffer:
 __all__ = [
     "SearchReplayItem",
     "SearchReplayBuffer",
+    "PreparedPrefixGroup",
+    "prepare_obs_prefix_groups",
+    "split_obs_v2_full_seq",
     "select_obs_v2_step",
     "obs_v2_step_to_cpu",
     "cat_obs_v2_steps",

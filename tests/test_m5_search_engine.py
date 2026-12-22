@@ -1060,12 +1060,14 @@ def test_train_m5_search_cli_defaults_and_help() -> None:
     assert cfg.save_every == 25
     assert cfg.save_milestones is True
     assert cfg.priority_floor >= 0.20
+    assert cfg.cuda_empty_cache_every == 0
     assert cfg.resume is None
 
-    # Verify both `--resume` (bare) and `--resume path/to/last.pt`, plus `--no-save-milestones`
+    # Verify both `--resume` (bare) and `--resume path/to/last.pt`, plus `--no-save-milestones` & `--cuda-empty-cache-every`
     assert args_to_search_distill_config(ap.parse_args(["--resume"])).resume == "AUTO"
     assert args_to_search_distill_config(ap.parse_args(["--resume", "/tmp/x.pt"])).resume == "/tmp/x.pt"
     assert args_to_search_distill_config(ap.parse_args(["--no-save-milestones"])).save_milestones is False
+    assert args_to_search_distill_config(ap.parse_args(["--cuda-empty-cache-every", "1"])).cuda_empty_cache_every == 1
 
     # Verify `scripts/train_m5_search.py --help` runs cleanly in a fresh subprocess with exit code 0!
     repo_root = Path(__file__).resolve().parent.parent
@@ -1080,6 +1082,7 @@ def test_train_m5_search_cli_defaults_and_help() -> None:
     assert "--reanalyze-every" in proc.stdout
     assert "--safe-init-gain" in proc.stdout
     assert "--save-milestones" in proc.stdout
+    assert "--cuda-empty-cache-every" in proc.stdout
 
 
 # ==============================================================================
@@ -1234,3 +1237,169 @@ def test_save_milestones_writes_deploy_only_actors_and_respects_disable_flag(tmp
     engine_off = M5SearchDistillEngine(cfg_off, search_fn=_make_fake_search_fn(), eval_fn=_stub_eval)
     engine_off.train()
     assert not (out_off / "milestones").exists()
+
+
+# ==============================================================================
+# 11. G4 Peak-Throughput Optimizations: Zero-Clone Replay, Anchor Align & Shared EMA Prep
+# ==============================================================================
+def test_g4_throughput_zero_clone_replay_anchor_align_and_shared_ema_parity(tmp_path: Path) -> None:
+    from aio.m4.obs_v2 import stack_obs_v2_steps
+    from aio.m5_search.engine import _compute_ema_mu_at_fork, select_fork_anchor_ticks
+    from aio.m5_search.replay_reanalyze import (
+        forward_items_with_prefix_grad,
+        prepare_obs_prefix_groups,
+        split_obs_v2_full_seq,
+    )
+
+    # 1. Anchor tick alignment: unique, sorted, in-bounds, anchor 0 near handover, anchors 1..k-1 aligned to 8
+    seen_anchor_positions: list[set[int]] = [set() for _ in range(6)]
+    for ep in range(60):
+        ticks = select_fork_anchor_ticks(192, 6, seed=5001 + ep, align=8)
+        assert len(ticks) == 6
+        assert len(set(ticks)) == 6
+        assert ticks == sorted(ticks)
+        assert all(0 <= t < 192 for t in ticks)
+        assert 0 <= ticks[0] <= 8
+        assert all(t % 8 == 0 for t in ticks[1:])
+        for idx_a, t in enumerate(ticks):
+            seen_anchor_positions[idx_a].add(t)
+    # Jitter diversity preserved across episodes (every anchor moves across multiple distinct positions!)
+    for idx_a, pos_set in enumerate(seen_anchor_positions):
+        assert len(pos_set) >= 2, f"Anchor {idx_a} lost jitter diversity: {pos_set}"
+
+    # Edge cases: tiny episode_steps and n_forks
+    for steps in (1, 4, 8, 10, 16, 32):
+        for n_f in (1, 2, 4, 6):
+            ticks = select_fork_anchor_ticks(steps, n_f, seed=123, align=8)
+            assert len(ticks) == min(steps, n_f)
+            assert len(set(ticks)) == len(ticks)
+            assert ticks == sorted(ticks)
+            assert all(0 <= t < steps for t in ticks)
+
+    # 2. SearchReplayItem copy_obs=True (safe isolation) vs copy_obs=False (zero redundant clones)
+    base_items = _build_real_hflash_replay_items(
+        n_units=2, dims=(12, 5, 2, 2), prefix_ticks=16, seed=14_000_001, store_snapshot=False
+    )
+    src_it = base_items[0]
+    src_prefix = [obs_v2_step_to_cpu(s) for s in src_it.obs_prefix]
+    src_fork = obs_v2_step_to_cpu(src_it.obs_v2_at_fork)
+
+    isolated = SearchReplayItem(
+        obs_prefix=src_prefix,
+        obs_v2_at_fork=src_fork,
+        prefix_exec_actions=src_it.prefix_exec_actions,
+        prefix_true_obs_y=src_it.prefix_true_obs_y,
+        prefix_valid_cv=src_it.prefix_valid_cv,
+        prior=src_it.prior,
+        dt=src_it.dt,
+        auth_mask=src_it.auth_mask,
+        cand_actions_t0=src_it.cand_actions_t0,
+        cand_weights=src_it.cand_weights,
+        sample_confidence=src_it.sample_confidence,
+        target_value=src_it.target_value,
+        elite_macro=src_it.elite_macro,
+        orig_q=src_it.orig_q,
+        best_q=src_it.best_q,
+        improvement_over_orig=src_it.improvement_over_orig,
+    )
+    # Default copy_obs=True must NOT alias caller tensors
+    assert isolated.obs_prefix[0].cv_feat.data_ptr() != src_prefix[0].cv_feat.data_ptr()
+    assert isolated.obs_v2_at_fork.cv_feat.data_ptr() != src_fork.cv_feat.data_ptr()
+
+    zero_clone = SearchReplayItem(
+        obs_prefix=src_prefix,
+        obs_v2_at_fork=src_fork,
+        prefix_exec_actions=src_it.prefix_exec_actions,
+        prefix_true_obs_y=src_it.prefix_true_obs_y,
+        prefix_valid_cv=src_it.prefix_valid_cv,
+        prior=src_it.prior,
+        dt=src_it.dt,
+        auth_mask=src_it.auth_mask,
+        cand_actions_t0=src_it.cand_actions_t0,
+        cand_weights=src_it.cand_weights,
+        sample_confidence=src_it.sample_confidence,
+        target_value=src_it.target_value,
+        elite_macro=src_it.elite_macro,
+        orig_q=src_it.orig_q,
+        best_q=src_it.best_q,
+        improvement_over_orig=src_it.improvement_over_orig,
+        copy_obs=False,
+    )
+    # copy_obs=False reuses already detached float32 CPU 1-batch tensors with ZERO clones!
+    assert zero_clone.obs_prefix[0].cv_feat.data_ptr() == src_prefix[0].cv_feat.data_ptr()
+    assert zero_clone.obs_v2_at_fork.cv_feat.data_ptr() == src_fork.cv_feat.data_ptr()
+
+    # Fast pre-stacked full sequence view (`split_obs_v2_full_seq`) + deepcopy + indexing/slicing parity
+    full_seq = stack_obs_v2_steps(src_prefix + [src_fork], dim=1)
+    pre_view, fk_view = split_obs_v2_full_seq(full_seq)
+    fast_item = SearchReplayItem(
+        obs_prefix=pre_view,
+        obs_v2_at_fork=fk_view,
+        prefix_exec_actions=src_it.prefix_exec_actions,
+        prefix_true_obs_y=src_it.prefix_true_obs_y,
+        prefix_valid_cv=src_it.prefix_valid_cv,
+        prior=src_it.prior,
+        dt=src_it.dt,
+        auth_mask=src_it.auth_mask,
+        cand_actions_t0=src_it.cand_actions_t0,
+        cand_weights=src_it.cand_weights,
+        sample_confidence=src_it.sample_confidence,
+        target_value=src_it.target_value,
+        elite_macro=src_it.elite_macro,
+        orig_q=src_it.orig_q,
+        best_q=src_it.best_q,
+        improvement_over_orig=src_it.improvement_over_orig,
+        copy_obs=False,
+    )
+    assert len(fast_item.obs_prefix) == len(src_prefix)
+    assert fast_item.get_obs_full_seq_cpu().cv_feat.data_ptr() == full_seq.cv_feat.data_ptr()
+    assert torch.equal(fast_item.obs_prefix[0].cv_feat, src_prefix[0].cv_feat)
+    assert torch.equal(fast_item.obs_prefix[-1].cv_feat, src_prefix[-1].cv_feat)
+    assert len(fast_item.obs_prefix[4:12]) == 8
+    assert torch.equal(fast_item.obs_v2_at_fork.cv_feat, src_fork.cv_feat)
+    deep = copy.deepcopy(fast_item)
+    assert torch.equal(deep.get_obs_full_seq_cpu().cv_feat, full_seq.cv_feat)
+
+    # 3. Shared `prepare_obs_prefix_groups` exact numerical parity between policy & EMA paths
+    items_mix = (
+        _build_real_hflash_replay_items(n_units=2, prefix_ticks=0, seed=14_000_002, store_snapshot=False)
+        + _build_real_hflash_replay_items(n_units=2, prefix_ticks=8, seed=14_000_003, store_snapshot=False)
+        + _build_real_hflash_replay_items(n_units=2, prefix_ticks=24, seed=14_000_004, store_snapshot=False)
+    )
+    m5_cfg = M5Config(
+        size="tiny", window=32, patch=8, refresh=8, temporal_mode="gated_linear", pair_mem_mode="learned_gated"
+    )
+    pol = M5Policy(m5_cfg).eval()
+    ema_pol = copy.deepcopy(pol).eval()
+    with torch.no_grad():
+        for p in ema_pol.parameters():
+            p.mul_(0.95)
+
+    prep = prepare_obs_prefix_groups(items_mix, device="cpu")
+    mu_ema_shared = _compute_ema_mu_at_fork(
+        ema_pol, items_mix, device=torch.device("cpu"), use_bf16=False, prepared_groups=prep
+    )
+    mu_ema_direct = _compute_ema_mu_at_fork(
+        ema_pol, items_mix, device=torch.device("cpu"), use_bf16=False, prepared_groups=None
+    )
+    assert torch.allclose(mu_ema_shared, mu_ema_direct, atol=1e-6)
+
+    subs_shared = forward_items_with_prefix_grad(
+        pol, items_mix, device="cpu", use_bf16=False, prefix_grad_len=16, prepared_groups=prep
+    )
+    subs_direct = forward_items_with_prefix_grad(
+        pol, items_mix, device="cpu", use_bf16=False, prefix_grad_len=16, prepared_groups=None
+    )
+    mu_shared = torch.empty((len(items_mix), 5))
+    mu_direct = torch.empty((len(items_mix), 5))
+    for idxs, mu_g, _, _ in subs_shared:
+        for j, oi in enumerate(idxs):
+            mu_shared[oi] = mu_g[j].detach()
+    for idxs, mu_g, _, _ in subs_direct:
+        for j, oi in enumerate(idxs):
+            mu_direct[oi] = mu_g[j].detach()
+    assert torch.allclose(mu_shared, mu_direct, atol=1e-6)
+
+    # 4. Negative cuda_empty_cache_every rejected cleanly
+    with pytest.raises(ValueError, match="cuda_empty_cache_every"):
+        SearchDistillConfig(out_dir=str(tmp_path / "bad_ec"), cuda_empty_cache_every=-1)

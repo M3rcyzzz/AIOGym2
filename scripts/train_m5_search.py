@@ -202,6 +202,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--iters", type=int, default=2000, help="Total training iterations")
     ap.add_argument("--seed", type=int, default=5001, help="Base deterministic seed")
     ap.add_argument("--device", type=str, default="auto", choices=("auto", "cpu", "cuda", "mps"), help="Compute device")
+    ap.add_argument(
+        "--cuda-empty-cache-every",
+        type=int,
+        default=0,
+        help="Optional CUDA cache flush cadence in iterations (default: 0 = disabled on G4; set 1 on 16 GB GPUs)",
+    )
     ap.add_argument("--log-every", type=int, default=1, help="Console log cadence in iterations")
     ap.add_argument("--save-every", type=int, default=25, help="Checkpoint save cadence in iterations")
     ap.add_argument(
@@ -324,6 +330,7 @@ def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConf
         iters=int(args.iters),
         seed=int(args.seed),
         device=str(args.device),
+        cuda_empty_cache_every=int(args.cuda_empty_cache_every),
         log_every=int(args.log_every),
         save_every=int(args.save_every),
         save_milestones=bool(args.save_milestones),
