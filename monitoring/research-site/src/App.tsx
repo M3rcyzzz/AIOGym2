@@ -19,7 +19,7 @@ const modelLinks = (m: NonNullable<Progress["model"]>) => m.links?.length ? m.li
 
 const parseScore = (s: string | undefined) => {
   if (!s?.trim()) return null
-  const v = Number(s.trim())
+  const v = Number(s.trim().replace(/^−/, "-"))
   return Number.isFinite(v) ? v : null
 }
 
@@ -71,8 +71,8 @@ function HeroScoreboard({ p, tr }: { p: Progress | null; tr: Tr }) {
           value={meanNet.toFixed(1)}
           unit={meanMpc != null ? `vs ${meanMpc.toFixed(1)}` : undefined}
           label={tr(
-            "7-track AIOGym Bench mean (vs. Static-model MPC)",
-            "7 条主赛道均分（对照静态模型 MPC）",
+            "6/7 scored AIOGym Bench mean (vs. Static-model MPC)",
+            "6/7 可计分主赛道均分（对照静态模型 MPC）",
           )}
         />
       )}

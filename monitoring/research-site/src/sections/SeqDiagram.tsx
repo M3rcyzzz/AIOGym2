@@ -262,7 +262,7 @@ function TrainingSvg() {
             {tr("Training (forward-only black-box RL)", "训练（纯前向黑盒交互）")}
           </text>
           <text x="348" y="140" fontSize="12" fill="var(--fx-black)">
-            {tr("• Generated scenes (9): 4×2 to 48×20", "• 生成场景（9 类）：4×2 至 48×20")}
+            {tr("• Generated (14 + 60 specs): 4×2 to 48×20", "• 生成场景（14 类 + 60 规格）：4×2 至 48×20")}
           </text>
           <text x="348" y="158" fontSize="12" fill="var(--fx-black-4)">
             {tr("  load shocks, 128-step dead time, faults", "  含突发负荷冲击、128 步纯滞后与故障")}
@@ -466,8 +466,8 @@ export function TrainingDiagram() {
           <h4 className="text-base font-semibold">{tr("Training architecture: Hflash black-box simulation + RL", "训练结构图：Hflash 黑盒仿真 + 两阶段黑盒强化学习")}</h4>
           <p className="mt-0.5 text-sm text-muted-foreground">
             {tr(
-              "Hflash trains on 9 generated families and 34 mechanistic units. Checkpoints are selected on dev-val and evaluated on 20 frozen mechanistic cases, frozen tracks, and a closed blind audit.",
-              "Hflash 训练池含 9 类生成场景与 34 族机理装置。权重经独立 dev-val 选模，并在 20 族冻结机理、冻结赛道与独立封闭盲审上验收。",
+              "Hflash trains on 14 generated families + 60 compositional specs and 34 mechanistic units. Checkpoints are selected on dev-val and evaluated on 20 frozen mechanistic cases, frozen tracks, and a closed blind audit.",
+              "Hflash 训练池含 14 类生成场景与 60 项组合规格及 34 族机理装置。权重经独立 dev-val 选模，并在 20 族冻结机理、冻结赛道与独立封闭盲审上验收。",
             )}
           </p>
         </div>

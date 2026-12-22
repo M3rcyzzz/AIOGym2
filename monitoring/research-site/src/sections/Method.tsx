@@ -54,8 +54,8 @@ const SPEC_BLOCKS: Block[] = [
     h: ["1 · Training pool in Hflash (black-box forward-only)", "1 · Hflash 训练池（纯黑盒闭环采样）"],
     items: [
       [
-        "Generated scenes across 4×2 to 48×20 (9 families: wide time constants, dead times up to 128 steps, inverse response, integrating levels, nonlinearity, load shocks, and faults) with randomized wear and drift envelopes.",
-        "跨 4×2 至 48×20 的 9 类生成场景（宽跨度惯性、最高 128 步纯滞后、反向响应、积分液位、非线性、突发负荷冲击与故障），配合宽区间随机磨损与漂移分布。",
+        "Generated scenes across 4×2 to 48×20 (14 generated families + 60 compositional specs: wide time constants, dead times up to 128 steps, inverse response, integrating levels, nonlinearity, load shocks, and faults) with randomized wear and drift envelopes.",
+        "跨 4×2 至 48×20 的 14 类生成场景与 60 项组合规格（宽跨度惯性、最高 128 步纯滞后、反向响应、积分液位、非线性、突发负荷冲击与故障），配合宽区间随机磨损与漂移分布。",
       ],
       [
         "34 mechanistic ODE/DAE training units in Hflash; ~22%–25% of training episodes hide loop pairing and valve direction completely (blind pairing), and delayed analyzer readings carry explicit sample ages.",
@@ -108,8 +108,8 @@ const MECH_LIST: [Item, Item, string][] = [
   [
     ["Training · Mechanistic scenes", "训练 · 机理场景"],
     [
-      "34 ODE/DAE training units inside Hflash (quadruple tank, pH neutralizer, exothermic CSTR, Van de Vusse reactor, evaporator, distillation columns, compressor, heat-exchanger train, plantwide dual-train & utility islands, Petlyuk dividing-wall column, microgrid BESS/HX, etc.).",
-      "34 族 Hflash 微分方程训练装置（四容水箱、pH 中和、放热 CSTR、Van de Vusse 反应器、蒸发器、多类精馏塔、压缩机、换热网络、全厂双列与公用工程岛、Petlyuk 隔壁塔、微网储能换热等），与 9 类生成场景共同组成训练池。",
+      "34 ODE/DAE training units inside Hflash (quadruple tank, pH neutralizer, exothermic CSTR, Van de Vusse reactor, evaporator, distillation columns, compressor, heat-exchanger train, plantwide dual-train & utility islands, Petlyuk dividing-wall column, microgrid BESS/HX, etc.), combined with 14 generated families and 60 compositional specs.",
+      "34 族 Hflash 微分方程训练装置（四容水箱、pH 中和、放热 CSTR、Van de Vusse 反应器、蒸发器、多类精馏塔、压缩机、换热网络、全厂双列与公用工程岛、Petlyuk 隔壁塔、微网储能换热等），与 14 类生成场景及 60 项组合规格共同组成训练池。",
     ],
     "34",
   ],
@@ -200,7 +200,7 @@ export function Method() {
               <div className="mt-3 space-y-2.5">
                 <div className="rounded-[8px] border bg-surface p-3">
                   <span className="text-[13px] font-semibold text-[var(--ok)]">{tr("Training pool · forward-only black-box RL", "训练池 · 纯前向黑盒强化学习")}</span>
-                  <p className="mt-1 text-sm font-semibold">{tr("9 generated families + 34 mechanistic units", "9 类生成场景 + 34 族机理场景")}</p>
+                  <p className="mt-1 text-sm font-semibold">{tr("14 generated families + 60 compositional specs + 34 mechanistic units", "14 类生成场景与 60 项组合规格 + 34 族机理场景")}</p>
                   <p className="mt-0.5 text-[13px] leading-relaxed text-foreground/80">
                     {tr("Covers 4×2 to 48×20 scales, dead times up to 128 steps, nonlinearity, unmeasured load shocks, hard limits, and faults.", "覆盖 4×2 至 48×20 规模、最高 128 步纯滞后、非线性、突发负荷冲击、硬约束与并发故障。")}
                   </p>
