@@ -2,8 +2,10 @@
 """Pure-DEV 720-Step Time-Sliced, Event-Aligned & Equal-Budget Blind Diagnostic CLI.
 
 Runs single-factor controlled ablations on any pure-public controller (`AIOM4PublicController`,
-`Hold`, or future M.5 / custom `PublicController` plugins) strictly on fresh DEV-only suites
-disjoint from all frozen 8-track AIOGym-Bench evaluation packs and the 20 frozen eval plants.
+`AIOM5PublicController`, `Hold`, or custom `PublicController` plugins) strictly on 7 fresh DEV-only
+suites (including `dev-wired-normal-12x5` with compiled `HflashWorkOrder` wiring across
+`direct_actuator`, `built_in_sp`, `outer_pi_sp`, and `mixed`) disjoint from all frozen 8-track
+AIOGym-Bench evaluation packs and the 20 frozen eval plants.
 
 Examples:
   # Hold baseline smoke test
@@ -11,6 +13,9 @@ Examples:
 
   # Full 720-step diagnostic on an AIO M.4 checkpoint
   python scripts/dev_720_diagnostic.py --actor /path/to/best.pt --steps 720 --device cuda --out /tmp/m4_diag.json
+
+  # Full 720-step diagnostic on an AIO M.5 deploy checkpoint
+  python scripts/dev_720_diagnostic.py --plugin aio.m4.m5_controller:load_m5_controller --plugin-arg /path/to/best_full720.pt --steps 720 --units physical --out /tmp/m5_diag.json
 """
 from __future__ import annotations
 

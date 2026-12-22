@@ -158,6 +158,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--gae-lambda", type=float, default=0.95, help="GAE lambda")
     ap.add_argument("--gae-mix", type=float, default=0.5, help="Blend weight on GAE vs RLOO when both enabled")
     ap.add_argument("--tail-mask-steps", type=int, default=64, help="Trailing horizon steps masked out")
+    ap.add_argument(
+        "--return-segment-steps",
+        type=int,
+        default=0,
+        help="Optional return-continuity segment length in steps (0 disables segmentation)",
+    )
+    ap.add_argument(
+        "--trip-mode",
+        type=str,
+        default="absorbing_lex",
+        choices=("absorbing_lex", "absorbing"),
+        help="Survival/trip ordering mode forwarded to RL V5 advantage engine",
+    )
     ap.add_argument("--cvar-weight", type=float, default=0.25, help="Worst-25% CVaR unit upweight")
     ap.add_argument("--clip-eps", type=float, default=0.15, help="PPO ratio clip epsilon")
     ap.add_argument("--dual-clip", type=float, default=3.0, help="Dual-clip PPO bound for negative advantages")
@@ -178,14 +191,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--log-every", type=int, default=10, help="Console log cadence in steps")
     ap.add_argument("--save-every", type=int, default=50, help="Checkpoint save cadence in steps")
-    ap.add_argument("--eval-every", type=int, default=200, help="Pure-DEV eval cadence in steps (0 disables)")
-    ap.add_argument("--eval-steps", type=int, default=384, help="Horizon steps for in-training pure-DEV eval")
-    ap.add_argument("--eval-n-scale", type=float, default=0.5, help="Unit count scale for in-training DEV eval")
+    ap.add_argument("--eval-every", type=int, default=200, help="Pure-DEV fast-screening cadence in steps (0 disables)")
+    ap.add_argument("--eval-steps", type=int, default=384, help="Horizon steps for in-training pure-DEV fast screening")
+    ap.add_argument("--eval-n-scale", type=float, default=0.5, help="Unit count scale for in-training DEV fast screening")
     ap.add_argument(
         "--eval-suites",
         type=str,
         default=",".join(DEV_DIAG_SUITE_ORDER),
-        help="Comma-separated pure-DEV diagnostic suites for best.pt selection",
+        help="Comma-separated pure-DEV diagnostic suites for best.pt & best_full720.pt selection",
+    )
+    ap.add_argument(
+        "--full-eval-every",
+        type=int,
+        default=0,
+        help="Full 720-step (n_scale=1.0) pure-DEV eval cadence in steps (0 disables periodic; saves eval_full_720_step{N}.json & best_full720.pt)",
+    )
+    ap.add_argument(
+        "--final-full-eval",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Run full 720-step (n_scale=1.0) pure-DEV eval at final step (default: auto True when eval_every>0 and iters>=100)",
     )
     ap.add_argument("--resume", action="store_true", help="Resume from <out-dir>/last.pt if present")
     ap.add_argument("--stop-after", type=int, default=None, help="Stop cleanly after N additional steps")
@@ -252,6 +277,8 @@ def args_to_train_config(args: argparse.Namespace) -> M5TrainConfig:
         gae_lambda=float(args.gae_lambda),
         gae_mix=float(args.gae_mix),
         tail_mask_steps=int(args.tail_mask_steps),
+        return_segment_steps=int(args.return_segment_steps),
+        trip_mode=str(args.trip_mode),  # type: ignore[arg-type]
         cvar_weight=float(args.cvar_weight),
         clip_eps=float(args.clip_eps),
         dual_clip=float(args.dual_clip),
@@ -271,6 +298,8 @@ def args_to_train_config(args: argparse.Namespace) -> M5TrainConfig:
         eval_steps=int(args.eval_steps),
         eval_n_scale=float(args.eval_n_scale),
         eval_suites=_parse_eval_suites(args.eval_suites),
+        full_eval_every=int(args.full_eval_every),
+        final_full_eval=args.final_full_eval,
         resume=bool(args.resume),
         stop_after=None if args.stop_after is None else int(args.stop_after),
     )
