@@ -174,13 +174,49 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--small-gain-init",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Apply width-invariant 0.02/sqrt(d_ch) small-gain init to action heads to prevent step-0 rail-lock",
+        help="Apply width-invariant gain/sqrt(d_ch) small-gain init to action heads to prevent step-0 rail-lock",
+    )
+    ap.add_argument(
+        "--small-gain-init-scale",
+        type=float,
+        default=0.02,
+        help="Gain scale for small-gain action-head init (default: 0.02)",
     )
     ap.add_argument(
         "--normalize-critic-targets",
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Normalize privileged critic targets by discounted horizon scale so Huber critic converges in O(1) space",
+    )
+    ap.add_argument(
+        "--cf-hold-inward-weight",
+        type=float,
+        default=0.0,
+        help="Optional OFF-BY-DEFAULT auxiliary weight for online hold/inward/joint counterfactual preference forks (default: 0.0)",
+    )
+    ap.add_argument(
+        "--cf-hold-inward-every",
+        type=int,
+        default=0,
+        help="Optional OFF-BY-DEFAULT cadence in steps for online hold/inward/joint counterfactual forks (default: 0 disables)",
+    )
+    ap.add_argument(
+        "--cf-hold-inward-horizon-s",
+        type=float,
+        default=64.0,
+        help="Fixed physical horizon (seconds) for online hold/inward/joint counterfactual forks (default: 64.0)",
+    )
+    ap.add_argument(
+        "--cf-hold-inward-delta",
+        type=float,
+        default=0.20,
+        help="Step magnitude delta for feasible-inward and joint counterfactual candidates (default: 0.20)",
+    )
+    ap.add_argument(
+        "--cf-hold-inward-units",
+        type=int,
+        default=8,
+        help="Max base units forked per online counterfactual trigger step (default: 8)",
     )
 
     # Optimization & RL V5 hyperparameters
@@ -310,7 +346,13 @@ def args_to_train_config(args: argparse.Namespace) -> M5TrainConfig:
         probe_fork=bool(args.probe_fork),
         compile=bool(args.compile),
         small_gain_init=bool(args.small_gain_init),
+        small_gain_init_scale=float(args.small_gain_init_scale),
         normalize_critic_targets=bool(args.normalize_critic_targets),
+        cf_hold_inward_weight=float(args.cf_hold_inward_weight),
+        cf_hold_inward_every=int(args.cf_hold_inward_every),
+        cf_hold_inward_horizon_s=float(args.cf_hold_inward_horizon_s),
+        cf_hold_inward_delta=float(args.cf_hold_inward_delta),
+        cf_hold_inward_units=int(args.cf_hold_inward_units),
         bf16=args.bf16,
         lr=float(args.lr),
         lr_min_ratio=float(args.lr_min_ratio),

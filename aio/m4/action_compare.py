@@ -74,12 +74,30 @@ from hflash.work_order import splitmix64_u64
 OutcomeKind = Literal["perturbation_wins", "original_wins", "all_failed", "tie"]
 BranchStatus = Literal["survived", "safety_trip", "hard_fail"]
 RankingTier = Literal["survival_tier", "survival_time", "cost_tier", "none"]
+BranchKind = Literal[
+    "original",
+    "hold",
+    "feasible_inward",
+    "joint_plus",
+    "joint_minus",
+    "single_mv_delta",
+]
+PerturbationMode = Literal["single_mv", "subset_mvs", "hold_inward_joint"]
 
 OUTCOME_KINDS: tuple[OutcomeKind, ...] = (
     "perturbation_wins",
     "original_wins",
     "all_failed",
     "tie",
+)
+
+BRANCH_KINDS: tuple[BranchKind, ...] = (
+    "original",
+    "hold",
+    "feasible_inward",
+    "joint_plus",
+    "joint_minus",
+    "single_mv_delta",
 )
 
 _STATUS_TIER: dict[BranchStatus, int] = {
@@ -374,6 +392,7 @@ class BranchOutcome:
     action_delta_linf: float = 0.0
     perturbed_mv_idx: Optional[int] = None
     perturb_sign: int = 0
+    branch_kind: Optional[str] = None
 
     @property
     def status_tier(self) -> int:
@@ -478,6 +497,7 @@ class ActionComparisonSample:
     metadata: dict[str, Any] = field(default_factory=dict)
     policy_fingerprint: Optional[str] = None
     causal_prefix: Optional[CausalPrefixHistory] = None
+    branch_kinds: tuple[str, ...] = ()
 
     @property
     def has_supervision(self) -> bool:
@@ -1068,6 +1088,7 @@ def _outcomes_from_rollout_slice(
     a_candidates: torch.Tensor,
     branch_mv_idxs: Sequence[Optional[int]],
     branch_signs: Sequence[int],
+    branch_kinds: Optional[Sequence[Optional[str]]] = None,
 ) -> tuple[BranchOutcome, ...]:
     a_orig = a_candidates[0]
     outcomes: list[BranchOutcome] = []
@@ -1085,6 +1106,11 @@ def _outcomes_from_rollout_slice(
         ev_off_raw = int(rollout["first_ev_offset"][gi].item())
         ev_off = None if ev_off_raw < 0 else ev_off_raw
         d_linf = float((a_candidates[k] - a_orig).abs().amax().item()) if a_candidates.shape[1] > 0 else 0.0
+        b_kind = (
+            branch_kinds[k]
+            if (branch_kinds is not None and k < len(branch_kinds) and branch_kinds[k] is not None)
+            else ("original" if k == 0 else "single_mv_delta")
+        )
         outcomes.append(
             BranchOutcome(
                 branch_idx=k,
@@ -1099,6 +1125,7 @@ def _outcomes_from_rollout_slice(
                 action_delta_linf=d_linf,
                 perturbed_mv_idx=branch_mv_idxs[k],
                 perturb_sign=int(branch_signs[k]),
+                branch_kind=b_kind,
             )
         )
     return tuple(outcomes)
@@ -1120,7 +1147,7 @@ def generate_local_action_comparisons(
     fork_tick: Optional[int] = None,
     delta: float = 0.20,
     deltas: Optional[Sequence[float]] = None,
-    perturbation_mode: Literal["single_mv", "subset_mvs"] = "single_mv",
+    perturbation_mode: PerturbationMode = "single_mv",
     mvs_per_unit: Optional[int] = 1,
     mv_indices: Optional[Sequence[int]] = None,
     prior_mode: Literal["full", "primary_only", "mixed", "none"] = "full",
@@ -1153,7 +1180,7 @@ def generate_local_action_comparisons(
         followed by identical frozen continuation over fixed physical horizon `H_phys = round(horizon_phys_s / dt)`.
       - Retains ALL 4 outcome buckets (`perturbation_wins`, `original_wins`, `all_failed`, `tie`) honestly.
     """
-    if perturbation_mode not in ("single_mv", "subset_mvs"):
+    if perturbation_mode not in ("single_mv", "subset_mvs", "hold_inward_joint"):
         raise ValueError(f"Unsupported perturbation_mode={perturbation_mode!r}")
     if cost_field not in ("loss", "cost"):
         raise ValueError(f"Unsupported cost_field={cost_field!r}")
@@ -1321,6 +1348,7 @@ def generate_local_action_comparisons(
             a_candidates: torch.Tensor       # (K, M) float32 on dev
             branch_mv_idxs: list[Optional[int]]
             branch_signs: list[int]
+            branch_kinds: list[str]
             diverging_mv_mask: torch.Tensor  # (M,) bool on dev
             start_offset: int = 0
 
@@ -1353,6 +1381,8 @@ def generate_local_action_comparisons(
                 if not selected_mvs:
                     n_skipped_no_auth += 1
                     continue
+            elif perturbation_mode == "hold_inward_joint":
+                selected_mvs = list(writable_mvs)
             else:
                 if mvs_per_unit is None or int(mvs_per_unit) >= len(writable_mvs):
                     selected_mvs = list(writable_mvs)
@@ -1365,13 +1395,19 @@ def generate_local_action_comparisons(
             obs_u = _slice_obs_unit(obs_fork_raw, u)
             a0_u = a_orig_b[u]  # (M,) already clipped & zeroed where auth==0
 
-            def _make_clipped_probe(mv_j: int, signed_delta: float) -> torch.Tensor:
-                cand_raw = a0_u.clone().unsqueeze(0)
-                cand_raw[0, mv_j] = (cand_raw[0, mv_j] + signed_delta).clamp(-1.0, 1.0)
+            def _clip_cand_vec(cand_raw_1d: torch.Tensor) -> torch.Tensor:
                 _am_u, clipped_u = compute_public_write_auth_and_clip(
-                    obs_u, cand_raw, device=dev, unbatched=False
+                    obs_u,
+                    cand_raw_1d.clamp(-1.0, 1.0).unsqueeze(0),
+                    device=dev,
+                    unbatched=False,
                 )
                 return clipped_u[0]
+
+            def _make_clipped_probe(mv_j: int, signed_delta: float) -> torch.Tensor:
+                cand_raw = a0_u.clone()
+                cand_raw[mv_j] = (cand_raw[mv_j] + signed_delta).clamp(-1.0, 1.0)
+                return _clip_cand_vec(cand_raw)
 
             if perturbation_mode == "single_mv":
                 unit_added_any = False
@@ -1379,6 +1415,7 @@ def generate_local_action_comparisons(
                     cands: list[torch.Tensor] = [a0_u.clone()]
                     mv_list: list[Optional[int]] = [None]
                     sign_list: list[int] = [0]
+                    kind_list: list[str] = ["original"]
                     for d_mag in eff_deltas:
                         for sgn in (+1, -1):
                             c_vec = _make_clipped_probe(mv_j, float(sgn) * d_mag)
@@ -1387,6 +1424,7 @@ def generate_local_action_comparisons(
                                 cands.append(c_vec)
                                 mv_list.append(mv_j)
                                 sign_list.append(sgn)
+                                kind_list.append("single_mv_delta")
                     if len(cands) < 2:
                         continue
                     cand_t = torch.stack(cands, dim=0)  # (K, M)
@@ -1399,17 +1437,19 @@ def generate_local_action_comparisons(
                             a_candidates=cand_t,
                             branch_mv_idxs=mv_list,
                             branch_signs=sign_list,
+                            branch_kinds=kind_list,
                             diverging_mv_mask=div_mask,
                         )
                     )
                     unit_added_any = True
                 if not unit_added_any:
                     n_skipped_pinned += 1
-            else:
+            elif perturbation_mode == "subset_mvs":
                 # subset_mvs: single multi-branch fork comparing a_0 against +/- delta on selected_mvs
                 cands = [a0_u.clone()]
                 mv_list = [None]
                 sign_list = [0]
+                kind_list = ["original"]
                 for mv_j in selected_mvs:
                     for d_mag in eff_deltas:
                         for sgn in (+1, -1):
@@ -1418,6 +1458,7 @@ def generate_local_action_comparisons(
                                 cands.append(c_vec)
                                 mv_list.append(mv_j)
                                 sign_list.append(sgn)
+                                kind_list.append("single_mv_delta")
                 if len(cands) < 2:
                     n_skipped_pinned += 1
                     continue
@@ -1432,6 +1473,94 @@ def generate_local_action_comparisons(
                         a_candidates=cand_t,
                         branch_mv_idxs=mv_list,
                         branch_signs=sign_list,
+                        branch_kinds=kind_list,
+                        diverging_mv_mask=div_mask,
+                    )
+                )
+            else:
+                # hold_inward_joint: compare original vs hold vs feasible_inward vs joint_plus / joint_minus
+                # strictly over writable MVs using public (mv_pos, mv_lo, mv_hi) bounds (ZERO hardcoded winner!)
+                cands = [a0_u.clone()]
+                mv_list = [None]
+                sign_list = [0]
+                kind_list = ["original"]
+
+                def _try_add_cand(c_vec: torch.Tensor, mv_i: Optional[int], sgn: int, b_kind: str) -> None:
+                    if all(float((c_vec - prev_c).abs().amax().item()) > 1e-6 for prev_c in cands):
+                        cands.append(c_vec)
+                        mv_list.append(mv_i)
+                        sign_list.append(sgn)
+                        kind_list.append(b_kind)
+
+                # 1. Exact Hold (0.0 on all selected writable MVs)
+                hold_raw = a0_u.clone()
+                for mv_j in selected_mvs:
+                    hold_raw[mv_j] = 0.0
+                _try_add_cand(_clip_cand_vec(hold_raw), None, 0, "hold")
+
+                # 2. Feasible inward strictly from public normalized position z = (pos - lo) / (hi - lo)
+                use_wp_u = (
+                    obs_u.get("mv_write_point_pos") is not None
+                    and obs_u.get("mv_write_point_lo") is not None
+                    and obs_u.get("mv_write_point_hi") is not None
+                    and obs_u.get("mv_write_point_slew_nom") is not None
+                )
+                if use_wp_u:
+                    pos_u = obs_u["mv_write_point_pos"][0].to(device=dev, dtype=torch.float64)
+                    lo_u = obs_u["mv_write_point_lo"][0].to(device=dev, dtype=torch.float64)
+                    hi_u = obs_u["mv_write_point_hi"][0].to(device=dev, dtype=torch.float64)
+                else:
+                    pos_u = obs_u["mv_pos"][0].to(device=dev, dtype=torch.float64)
+                    lo_u = obs_u["mv_lo"][0].to(device=dev, dtype=torch.float64)
+                    hi_u = obs_u["mv_hi"][0].to(device=dev, dtype=torch.float64)
+                z_u = (pos_u - lo_u) / (hi_u - lo_u).clamp_min(1e-12)
+                a0_raw_u = mu_fork[u]
+
+                for d_idx, d_mag in enumerate(eff_deltas):
+                    inward_raw = a0_u.clone()
+                    for mv_j in selected_mvs:
+                        zj = float(z_u[mv_j].item())
+                        a_orig_j = float(a0_u[mv_j].item())
+                        a_raw_j = float(a0_raw_u[mv_j].item())
+                        push_lo_rail = (a_raw_j < -1e-5) and ((a_orig_j - a_raw_j) > 1e-5)
+                        push_hi_rail = (a_raw_j > 1e-5) and ((a_raw_j - a_orig_j) > 1e-5)
+                        if (zj < 0.05) or push_lo_rail:
+                            inward_raw[mv_j] = d_mag
+                        elif (zj > 0.95) or push_hi_rail:
+                            inward_raw[mv_j] = -d_mag
+                        else:
+                            if a_orig_j > 0.0:
+                                inward_raw[mv_j] = a_orig_j - min(a_orig_j, d_mag)
+                            elif a_orig_j < 0.0:
+                                inward_raw[mv_j] = a_orig_j + min(-a_orig_j, d_mag)
+                            else:
+                                inward_raw[mv_j] = 0.0
+                    _try_add_cand(_clip_cand_vec(inward_raw), None, 0, "feasible_inward")
+
+                    # 3. Deterministic unit-scaled joint perturbations (+/- delta * dir_vec)
+                    dir_vec = torch.zeros_like(a0_u)
+                    inv_norm = 1.0 / math.sqrt(float(max(1, len(selected_mvs))))
+                    for mv_j in selected_mvs:
+                        h_bit = _mix_u64(seed, created_step, t_f, u, d_idx, mv_j) & 1
+                        dir_vec[mv_j] = (1.0 if h_bit == 1 else -1.0) * inv_norm
+                    _try_add_cand(_clip_cand_vec(a0_u + d_mag * dir_vec), None, +1, "joint_plus")
+                    _try_add_cand(_clip_cand_vec(a0_u - d_mag * dir_vec), None, -1, "joint_minus")
+
+                if len(cands) < 2:
+                    n_skipped_pinned += 1
+                    continue
+                cand_t = torch.stack(cands, dim=0)
+                div_mask = ((cand_t - a0_u[None, :]).abs().amax(dim=0) > 1e-6) & auth_fork[u]
+                if not bool(div_mask.any().item()):
+                    n_skipped_pinned += 1
+                    continue
+                jobs.append(
+                    _ForkJob(
+                        unit_idx=u,
+                        a_candidates=cand_t,
+                        branch_mv_idxs=mv_list,
+                        branch_signs=sign_list,
+                        branch_kinds=kind_list,
                         diverging_mv_mask=div_mask,
                     )
                 )
@@ -1442,6 +1571,9 @@ def generate_local_action_comparisons(
                 "n_branches_total": 0,
                 "fork_tick": t_f,
                 "horizon_phys_s": float(horizon_phys_s),
+                "perturbation_mode": perturbation_mode,
+                "branch_kind_counts": {},
+                "winner_kind_counts": {},
                 "max_fork_obs_diff": 0.0,
                 "n_skipped_pre_dead": n_skipped_pre_dead,
                 "n_skipped_no_auth": n_skipped_no_auth,
@@ -1545,6 +1677,8 @@ def generate_local_action_comparisons(
 
         # ---- Phase 5: Lexicographic Ranking & Bias-Free Sample Construction ----
         samples: list[ActionComparisonSample] = []
+        branch_kind_counts: dict[str, int] = {}
+        winner_kind_counts: dict[str, int] = {}
         for job in jobs:
             u = job.unit_idx
             s0 = job.start_offset
@@ -1566,6 +1700,7 @@ def generate_local_action_comparisons(
                 a_candidates=cand_cpu,
                 branch_mv_idxs=job.branch_mv_idxs,
                 branch_signs=job.branch_signs,
+                branch_kinds=job.branch_kinds,
             )
             ranking = rank_comparison_branches(
                 outcomes,
@@ -1573,6 +1708,16 @@ def generate_local_action_comparisons(
                 tie_abs_tol=abs_tol,
                 survival_tie_ticks=survival_tie_ticks,
             )
+
+            for bk in job.branch_kinds:
+                branch_kind_counts[bk] = branch_kind_counts.get(bk, 0) + 1
+            win_kind: Optional[str] = (
+                job.branch_kinds[ranking.winner_idx]
+                if (ranking.winner_idx is not None and ranking.winner_idx < len(job.branch_kinds))
+                else None
+            )
+            if win_kind is not None:
+                winner_kind_counts[win_kind] = winner_kind_counts.get(win_kind, 0) + 1
 
             u_idx_dev = torch.tensor([u], device=dev, dtype=torch.long)
             obs_fork_u = _select_obs_v2_step(obs_v2_fork_base, u_idx_dev).to("cpu")
@@ -1603,6 +1748,9 @@ def generate_local_action_comparisons(
                 tie_abs_tol=abs_tol,
                 metadata={
                     "unit_idx": int(u),
+                    "perturbation_mode": perturbation_mode,
+                    "branch_kinds": list(job.branch_kinds),
+                    "winner_kind": win_kind,
                     "fork_obs_max_diff": job_obs_diff,
                     "cost_gap_abs": ranking.cost_gap_abs,
                     "cost_gap_rel": ranking.cost_gap_rel,
@@ -1610,6 +1758,7 @@ def generate_local_action_comparisons(
                 },
                 policy_fingerprint=pol_fp,
                 causal_prefix=unit_prefixes.get(u),
+                branch_kinds=tuple(job.branch_kinds),
             )
             samples.append(sample)
 
@@ -1618,6 +1767,9 @@ def generate_local_action_comparisons(
             "n_branches_total": cursor,
             "fork_tick": t_f,
             "horizon_phys_s": float(horizon_phys_s),
+            "perturbation_mode": perturbation_mode,
+            "branch_kind_counts": dict(sorted(branch_kind_counts.items())),
+            "winner_kind_counts": dict(sorted(winner_kind_counts.items())),
             "max_fork_obs_diff": float(max_fork_obs_diff),
             "n_skipped_pre_dead": n_skipped_pre_dead,
             "n_skipped_no_auth": n_skipped_no_auth,
@@ -1762,6 +1914,7 @@ def compute_action_compare_aux_loss(
     n_tie = 0
     n_stale_skipped = 0
     used_by_kind: dict[str, int] = {k: 0 for k in OUTCOME_KINDS}
+    used_by_winner_kind: dict[str, int] = {}
 
     active_items: list[tuple[int, ActionComparisonSample, int, float]] = []
     for idx, s in enumerate(samples):
@@ -1795,6 +1948,7 @@ def compute_action_compare_aux_loss(
             "n_all_failed": n_all_failed,
             "n_tie": n_tie,
             "n_used_by_kind": used_by_kind,
+            "n_used_by_winner_kind": used_by_winner_kind,
             "pairwise_acc": 0.0,
             "mean_version_lag": 0.0,
             "n_reconstructed_from_prefix": 0,
@@ -1887,6 +2041,13 @@ def compute_action_compare_aux_loss(
                 n_correct_tot += n_ok
                 lag_sum += float(eff_lag)
                 used_by_kind[s.outcome_kind] = used_by_kind.get(s.outcome_kind, 0) + 1
+                wk: Optional[str] = None
+                if s.branch_kinds and s.winner_idx < len(s.branch_kinds):
+                    wk = s.branch_kinds[s.winner_idx]
+                elif s.branch_outcomes and s.winner_idx < len(s.branch_outcomes):
+                    wk = s.branch_outcomes[s.winner_idx].branch_kind
+                if wk is not None:
+                    used_by_winner_kind[wk] = used_by_winner_kind.get(wk, 0) + 1
 
     if n_used > 0 and weight_total > 0.0:
         aux_loss = weighted_loss_sum / float(weight_total)
@@ -1907,6 +2068,7 @@ def compute_action_compare_aux_loss(
         "n_all_failed": n_all_failed,
         "n_tie": n_tie,
         "n_used_by_kind": used_by_kind,
+        "n_used_by_winner_kind": dict(sorted(used_by_winner_kind.items())),
         "pairwise_acc": pair_acc,
         "mean_version_lag": mean_lag,
         "n_reconstructed_from_prefix": n_recon_prefix,
@@ -2232,6 +2394,14 @@ def rejudge_sample(
 
     mv_idxs = [o.perturbed_mv_idx for o in sample.branch_outcomes]
     signs = [o.perturb_sign for o in sample.branch_outcomes]
+    b_kinds: list[str] = (
+        list(sample.branch_kinds)
+        if len(sample.branch_kinds) == k_cnt
+        else [
+            (o.branch_kind if o.branch_kind is not None else ("original" if o.branch_idx == 0 else "single_mv_delta"))
+            for o in sample.branch_outcomes
+        ]
+    )
     new_outcomes = _outcomes_from_rollout_slice(
         rollout,
         0,
@@ -2239,6 +2409,7 @@ def rejudge_sample(
         a_candidates=sample.a_candidates,
         branch_mv_idxs=mv_idxs,
         branch_signs=signs,
+        branch_kinds=b_kinds,
     )
 
     eff_rel = sample.tie_rel_tol if tie_rel_tol is None else float(tie_rel_tol)
@@ -2263,6 +2434,14 @@ def rejudge_sample(
 
     old_kind = sample.outcome_kind
     old_winner = sample.winner_idx
+    old_winner_kind: Optional[str] = (
+        b_kinds[old_winner] if (old_winner is not None and old_winner < len(b_kinds)) else None
+    )
+    new_winner_kind: Optional[str] = (
+        b_kinds[new_ranking.winner_idx]
+        if (new_ranking.winner_idx is not None and new_ranking.winner_idx < len(b_kinds))
+        else None
+    )
     winner_flipped = new_ranking.winner_idx != old_winner
     kind_flipped = new_ranking.outcome_kind != old_kind
     flipped = winner_flipped or kind_flipped
@@ -2274,6 +2453,7 @@ def rejudge_sample(
             compute_policy_fingerprint(current_policy) if policy_fingerprint is None else str(policy_fingerprint)
         )
     sample.branch_outcomes = new_outcomes
+    sample.branch_kinds = tuple(b_kinds)
     sample.outcome_kind = new_ranking.outcome_kind
     sample.ranking_tier = new_ranking.ranking_tier
     sample.winner_idx = new_ranking.winner_idx
@@ -2282,12 +2462,16 @@ def rejudge_sample(
     sample.rejudge_count += 1
     sample.last_rejudge_flipped = bool(flipped)
     sample.orig_action_drift = float(orig_drift)
+    sample.metadata["branch_kinds"] = list(b_kinds)
+    sample.metadata["winner_kind"] = new_winner_kind
 
     return {
         "old_kind": old_kind,
         "new_kind": new_ranking.outcome_kind,
         "old_winner": old_winner,
         "new_winner": new_ranking.winner_idx,
+        "old_winner_kind": old_winner_kind,
+        "new_winner_kind": new_winner_kind,
         "flipped": flipped,
         "winner_flipped": winner_flipped,
         "kind_flipped": kind_flipped,
@@ -2445,12 +2629,27 @@ def summarize_comparison_samples(samples: Sequence[ActionComparisonSample]) -> d
     all_fail_contrast = 0
     all_fail_fatal_tie = 0
     n_supervised = 0
+    branch_kind_counts: dict[str, int] = {}
+    winner_kind_counts: dict[str, int] = {}
 
     for s in samples:
         counts[s.outcome_kind] += 1
         tier_counts[s.ranking_tier] += 1
         if s.has_supervision:
             n_supervised += 1
+        b_kinds_s = (
+            s.branch_kinds
+            if s.branch_kinds
+            else tuple(
+                (o.branch_kind if o.branch_kind is not None else ("original" if o.branch_idx == 0 else "single_mv_delta"))
+                for o in s.branch_outcomes
+            )
+        )
+        for bk in b_kinds_s:
+            branch_kind_counts[bk] = branch_kind_counts.get(bk, 0) + 1
+        if s.winner_idx is not None and s.winner_idx < len(b_kinds_s):
+            wk = b_kinds_s[s.winner_idx]
+            winner_kind_counts[wk] = winner_kind_counts.get(wk, 0) + 1
         if s.outcome_kind == "perturbation_wins":
             if s.ranking_tier in ("survival_tier", "survival_time"):
                 pert_surv += 1
@@ -2486,14 +2685,19 @@ def summarize_comparison_samples(samples: Sequence[ActionComparisonSample]) -> d
         "original_wins_cost_tier": orig_cost,
         "all_failed_with_survival_contrast": all_fail_contrast,
         "all_failed_identically_fatal": all_fail_fatal_tie,
+        "branch_kind_counts": dict(sorted(branch_kind_counts.items())),
+        "winner_kind_counts": dict(sorted(winner_kind_counts.items())),
     }
 
 
 __all__ = [
     "OUTCOME_KINDS",
+    "BRANCH_KINDS",
     "OutcomeKind",
     "BranchStatus",
     "RankingTier",
+    "BranchKind",
+    "PerturbationMode",
     "BranchOutcome",
     "BranchRanking",
     "SimForkSnapshot",
