@@ -4422,6 +4422,10 @@ def _build_single_family(
     event_anchor_tick: Optional[int] = None,
     event_rollout_horizon: Optional[int] = None,
     event_phase_mode: str = "legacy",
+    independent_readback: bool = False,
+    independent_readback_modes: Optional[Sequence[str]] = None,
+    independent_readback_delay_choices: Sequence[int] = (1, 2, 3),
+    rb_override: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
 ) -> ProcessBatch:
     _validate_event_phase_mode(event_phase_mode)
     eff_horizon = HORIZON if (episode_horizon is None or int(episode_horizon) <= HORIZON) else int(episode_horizon)
@@ -4665,6 +4669,46 @@ def _build_single_family(
                 )
 
     fid = torch.full((n,), FAMILY_IDS[family], dtype=torch.long, device=dev)
+    if rb_override is not None:
+        rb_m_cpu, rb_d_cpu, rb_sp_cpu = rb_override
+        c["rb_mode"] = rb_m_cpu.to(device=dev, dtype=torch.long)
+        c["rb_delay"] = rb_d_cpu.to(device=dev, dtype=torch.long)
+        c["rb_stale_period"] = rb_sp_cpu.to(device=dev, dtype=torch.long)
+    elif independent_readback:
+        mode_map = {"normal": 0, "none": 1, "stale": 2, "delayed": 3}
+        raw_modes = ("normal", "none", "stale", "delayed") if independent_readback_modes is None else tuple(independent_readback_modes)
+        if not raw_modes:
+            raise ValueError("independent_readback_modes must be non-empty")
+        mode_ids = []
+        for m_nm in raw_modes:
+            mk = str(m_nm).strip().lower()
+            if mk not in mode_map:
+                raise ValueError(f"Unsupported independent_readback mode {m_nm!r}; expected one of {tuple(mode_map)}")
+            mode_ids.append(mode_map[mk])
+        del_choices = [max(1, int(x)) for x in independent_readback_delay_choices]
+        if not del_choices:
+            del_choices = [2]
+        mask64 = (1 << 64) - 1
+
+        def _sm64(x_i: int) -> int:
+            z = (int(x_i) + 0x9E3779B97F4A7C15) & mask64
+            z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & mask64
+            z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & mask64
+            return (z ^ (z >> 31)) & mask64
+
+        rb_mode_t = torch.zeros((n, NMV), dtype=torch.long)
+        rb_delay_t = torch.zeros((n, NMV), dtype=torch.long)
+        rb_stale_t = torch.zeros((n, NMV), dtype=torch.long)
+        for u_i in range(n):
+            for j_i in range(NMV):
+                hm = _sm64((int(seed) & mask64) ^ ((u_i + 1) * 0x9E3779B185EBCA87) ^ ((j_i + 1) * 0xC2B2AE3D27D4EB4F))
+                hd = _sm64(hm ^ 0x165667B19E3779F9)
+                mid = mode_ids[int(hm) % len(mode_ids)]
+                rb_mode_t[u_i, j_i] = mid
+                rb_delay_t[u_i, j_i] = del_choices[int(hd) % len(del_choices)] if mid == 3 else 0
+        c["rb_mode"] = rb_mode_t.to(device=dev, dtype=torch.long)
+        c["rb_delay"] = rb_delay_t.to(device=dev, dtype=torch.long)
+        c["rb_stale_period"] = rb_stale_t.to(device=dev, dtype=torch.long)
     window_idx = 0 if after_tail is None else int(after_tail.get("window", 0)) + 1
     keep.update(
         window=window_idx,
@@ -4684,6 +4728,12 @@ def _build_single_family(
     )
     if "dv_sens_delay" in c:
         keep["dv_sens_delay"] = c["dv_sens_delay"].cpu()
+    if "rb_mode" in c:
+        keep["rb_override"] = (
+            c["rb_mode"].cpu(),
+            c["rb_delay"].cpu(),
+            c["rb_stale_period"].cpu(),
+        )
 
     batch_meta: dict[str, Any] = dict(
         family=family,
@@ -5114,6 +5164,9 @@ def build(
     event_anchor_tick: Optional[int] = None,
     event_rollout_horizon: Optional[int] = None,
     event_phase_mode: str = "legacy",
+    independent_readback: bool = False,
+    independent_readback_modes: Optional[Sequence[str]] = None,
+    independent_readback_delay_choices: Sequence[int] = (1, 2, 3),
 ) -> ProcessBatch:
     """Build a verified GPU-batched `ProcessBatch` from any family or curriculum mixture.
 
@@ -5176,6 +5229,9 @@ def build(
             event_anchor_tick=event_anchor_tick,
             event_rollout_horizon=event_rollout_horizon,
             event_phase_mode=event_phase_mode,
+            independent_readback=independent_readback,
+            independent_readback_modes=independent_readback_modes,
+            independent_readback_delay_choices=independent_readback_delay_choices,
         )
         mech_sum = _build_mechanism_summary(out_single, dims_4)
         out_single.meta["recipe"] = {
@@ -5247,6 +5303,9 @@ def build(
             event_anchor_tick=event_anchor_tick,
             event_rollout_horizon=event_rollout_horizon,
             event_phase_mode=event_phase_mode,
+            independent_readback=independent_readback,
+            independent_readback_modes=independent_readback_modes,
+            independent_readback_delay_choices=independent_readback_delay_choices,
         )
         sub_batches.append(sub_b)
         idx_parts.append(idx)
@@ -5371,6 +5430,7 @@ def next_window(
                     mv_perm_override=tl["mv_perm"],
                     logical_dims=tl.get("logical_dims"),
                     dv_sens_delay_override=tl.get("dv_sens_delay"),
+                    rb_override=tl.get("rb_override"),
                 )
             )
         return concat_batches(sub_next, order=order.to(batch.device) if order is not None else None)
@@ -5405,6 +5465,7 @@ def next_window(
         mv_perm_override=tl["mv_perm"],
         logical_dims=tl.get("logical_dims"),
         dv_sens_delay_override=tl.get("dv_sens_delay"),
+        rb_override=tl.get("rb_override"),
     )
 
 

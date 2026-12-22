@@ -20,21 +20,26 @@ Provides:
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 import hashlib
 import json
 import math
-from typing import Any, Mapping, Optional, Sequence, Union
+from typing import Any, Literal, Mapping, Optional, Sequence, Union
 
+import numpy as np
 import torch
 
 from hflash.core.rng import expand_unit_seeds
-from hflash.core.step import reset
+from hflash.core.step import observe, reset
 from hflash.core.types import ProcessBatch, SimState
 from hflash.wiring import (
     AUTH_EV_LOCAL_MANUAL,
     AUTH_EV_REVOKE,
     IN_FLIGHT_POLICY_TO_ID,
+    READBACK_MODE_DELAYED,
+    READBACK_MODE_NAMES,
+    READBACK_MODE_TO_ID,
+    ROLE_NAMES,
     ZERO_DELTA_TO_ID,
     AuthScheduleSpec,
     ChannelWiringSpec,
@@ -43,6 +48,8 @@ from hflash.wiring import (
     InFlightPolicy,
     InnerLoopImpl,
     PortCapability,
+    ReadbackMode,
+    ReadbackSpec,
     WiringRole,
     ZeroDeltaPolicy,
     compile_wiring_recipe,
@@ -51,7 +58,82 @@ from hflash.wiring import (
 )
 
 WORK_ORDER_SCHEMA: str = "hflash-work-order/1.0"
+FactLayer = Literal["physical", "controller_view", "both"]
 _MASK64: int = (1 << 64) - 1
+
+
+@dataclass(frozen=True)
+class WorkOrderFactField:
+    """Single declarative entry mapping a compiled work-order fact block to its fingerprint layer."""
+
+    name: str
+    layer: FactLayer
+    description: str
+
+
+# Single source of truth for layered work-order fingerprinting (ZERO duplicate field lists).
+WORK_ORDER_FACT_FIELDS: tuple[WorkOrderFactField, ...] = (
+    WorkOrderFactField(
+        "equation_and_solver",
+        "physical",
+        "Live symbolic plant equations/tables, solver name, guard_mode, substeps, pace, MechGroupRuntime mappings & parameters",
+    ),
+    WorkOrderFactField(
+        "dynamics_P_segments",
+        "physical",
+        "Compiled per-segment dynamics tensor P (K, poles, dead, nonlinearity, dlev, bias), layout, and start states",
+    ),
+    WorkOrderFactField(
+        "task_T_segments",
+        "physical",
+        "Compiled per-segment task & constraint tensor T (tgt, rtgt, ulo, uhi, lo, hi, plo, phi, scale, weights, allowances) & layout",
+    ),
+    WorkOrderFactField(
+        "schedule_clocks",
+        "physical",
+        "Segment transition clocks and ramps (seg_k, kinds, ramp, hold_k, k_first, settled_k, tgt_ramp, s0, dmax, horizon clocks)",
+    ),
+    WorkOrderFactField(
+        "physical_c_tensors",
+        "physical",
+        "All compiled physical plant/sensor/disturbance constants in batch.c (excluding view-only readback keys)",
+    ),
+    WorkOrderFactField(
+        "faults_and_cap",
+        "physical",
+        "Declarative FaultSpec and inner-loop CapSpec schedules",
+    ),
+    WorkOrderFactField(
+        "wiring_inner_physics",
+        "physical",
+        "Inner-loop execution physics (role_id, inner_pv_idx, kp, ti, anti_windup, fallback_id, linked_group_id, initial auth/manual, AuthScheduleSpec, port_capabilities)",
+    ),
+    WorkOrderFactField(
+        "handover_physical_state",
+        "physical",
+        "Complete handover SimState & WiringSimState physical tensors (mx, u, xv, ua, y, yt, buffers, integrator, effective_sp, in_flight queue)",
+    ),
+    WorkOrderFactField(
+        "actuator_slew_and_ranges",
+        "both",
+        "Actuator slew rates, dt, active masks, command bounds, and write-point timing/geometry (slew, ulo, uhi, period_ticks, delay_ticks, in_flight_policy, zero_delta_policy, sp_lo, sp_hi, write_offset, write_scale)",
+    ),
+    WorkOrderFactField(
+        "controller_port_interface",
+        "controller_view",
+        "Publicly visible port descriptors, policy-visible roles, expose_role_to_policy, write_tags/units, permutations, blind/unpaired prior visibility, and phys_map",
+    ),
+    WorkOrderFactField(
+        "readback_capability",
+        "controller_view",
+        "Independent device readback capability & quality spec (ReadbackSpec mode/delay/stale, readback_source_id, readback buffer state, batch.c rb_* fields)",
+    ),
+    WorkOrderFactField(
+        "handover_public_obs",
+        "controller_view",
+        "Initial public observe(batch, initial_state, handover_tick) snapshot in normalized (and physical when mapped) coordinates",
+    ),
+)
 
 
 # ---------------------------------------------------------------------------
@@ -180,6 +262,10 @@ class WorkOrderRecipe:
     fixed_nseg: int = 1
     paired_diagnostic: bool = False
     expose_role_to_policy: bool = True
+    readback_modes: tuple[ReadbackMode, ...] = ("normal", "none", "stale", "delayed")
+    readback_mode_weights: Optional[tuple[float, ...]] = None
+    readback_delay_ticks_choices: tuple[int, ...] = (1, 2, 3)
+    readback_stale_period_ticks: int = 0
 
     def __post_init__(self) -> None:
         if not str(self.partition_family).strip():
@@ -224,6 +310,23 @@ class WorkOrderRecipe:
             raise ValueError(f"handover_tick must be >= 0, got {self.handover_tick}")
         if int(self.fixed_nseg) < 1:
             raise ValueError(f"fixed_nseg must be >= 1, got {self.fixed_nseg}")
+        if not self.readback_modes or any(str(m) not in READBACK_MODE_TO_ID for m in self.readback_modes):
+            raise ValueError(
+                f"Invalid readback_modes={self.readback_modes!r}; expected non-empty subset of {READBACK_MODE_NAMES}"
+            )
+        if self.readback_mode_weights is not None:
+            if len(self.readback_mode_weights) != len(self.readback_modes):
+                raise ValueError("readback_mode_weights length must match readback_modes")
+            if any((not math.isfinite(float(w))) or float(w) < 0.0 for w in self.readback_mode_weights) or sum(
+                float(w) for w in self.readback_mode_weights
+            ) <= 0.0:
+                raise ValueError(f"Invalid readback_mode_weights={self.readback_mode_weights!r}")
+        if not self.readback_delay_ticks_choices or any(int(d) < 1 for d in self.readback_delay_ticks_choices):
+            raise ValueError(
+                f"readback_delay_ticks_choices must contain ints >= 1, got {self.readback_delay_ticks_choices!r}"
+            )
+        if int(self.readback_stale_period_ticks) < 0:
+            raise ValueError(f"readback_stale_period_ticks must be >= 0, got {self.readback_stale_period_ticks}")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -252,11 +355,18 @@ class WorkOrderRecipe:
             "fixed_nseg": int(self.fixed_nseg),
             "paired_diagnostic": bool(self.paired_diagnostic),
             "expose_role_to_policy": bool(self.expose_role_to_policy),
+            "readback_modes": [str(m) for m in self.readback_modes],
+            "readback_mode_weights": (
+                None if self.readback_mode_weights is None else [float(w) for w in self.readback_mode_weights]
+            ),
+            "readback_delay_ticks_choices": [int(d) for d in self.readback_delay_ticks_choices],
+            "readback_stale_period_ticks": int(self.readback_stale_period_ticks),
         }
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> "WorkOrderRecipe":
         wmw_raw = d.get("wiring_mode_weights")
+        rbw_raw = d.get("readback_mode_weights")
         return cls(
             partition_family=str(d.get("partition_family", "generic")),
             partition_topology=str(d.get("partition_topology", "default")),
@@ -287,6 +397,10 @@ class WorkOrderRecipe:
             fixed_nseg=int(d.get("fixed_nseg", 1)),
             paired_diagnostic=bool(d.get("paired_diagnostic", False)),
             expose_role_to_policy=bool(d.get("expose_role_to_policy", True)),
+            readback_modes=tuple(str(m) for m in d.get("readback_modes", ("normal", "none", "stale", "delayed"))),  # type: ignore[arg-type]
+            readback_mode_weights=None if rbw_raw is None else tuple(float(w) for w in rbw_raw),
+            readback_delay_ticks_choices=tuple(int(x) for x in d.get("readback_delay_ticks_choices", (1, 2, 3))),
+            readback_stale_period_ticks=int(d.get("readback_stale_period_ticks", 0)),
         )
 
 
@@ -725,8 +839,26 @@ def enumerate_valid_wiring_templates_for_unit(
 
 
 # ---------------------------------------------------------------------------
-# Fingerprinting Helpers
+# Single-Registry Layered Fingerprinting & Unit Records (Physical vs View)
 # ---------------------------------------------------------------------------
+_VIEW_ONLY_C_KEYS: frozenset[str] = frozenset({"rb_mode", "rb_delay", "rb_stale_period"})
+
+
+def _json_safe_value(val: Any) -> Any:
+    """Convert tensors / floats / infs cleanly into RFC-8259 JSON-safe values (`allow_nan=False`)."""
+    if val is None or isinstance(val, (bool, int, str)):
+        return val
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, torch.Tensor):
+        return _json_safe_value(val.detach().cpu().tolist())
+    if isinstance(val, (list, tuple)):
+        return [_json_safe_value(x) for x in val]
+    if isinstance(val, Mapping):
+        return {str(k): _json_safe_value(v) for k, v in val.items()}
+    return str(val)
+
+
 def _update_hash_tensor(h: "hashlib._Hash", name: str, t: Optional[torch.Tensor]) -> None:
     h.update(name.encode("utf-8"))
     if t is None:
@@ -736,6 +868,453 @@ def _update_hash_tensor(h: "hashlib._Hash", name: str, t: Optional[torch.Tensor]
     h.update(str(arr.dtype).encode("ascii"))
     h.update(str(arr.shape).encode("ascii"))
     h.update(arr.tobytes())
+
+
+def _slice_unit_tensor(t: Optional[torch.Tensor], u: int, n: int) -> Optional[torch.Tensor]:
+    if t is None:
+        return None
+    if t.ndim > 0 and int(t.shape[0]) == int(n):
+        return t[u]
+    return t
+
+
+def _live_plant_fingerprint(plant: Any) -> str:
+    """Compute a live (uncached) SHA-1 fingerprint of a symbolic `Plant` and its compiled tables."""
+    h = hashlib.sha1()
+    meta_hdr = json.dumps(
+        dict(
+            name=str(getattr(plant, "name", "")),
+            dt=float(getattr(plant, "dt", 0.0)),
+            time_unit=float(getattr(plant, "time_unit", 1.0)),
+            substeps=int(getattr(plant, "substeps", 1)),
+            refresh=bool(getattr(plant, "refresh", False)),
+            nx=int(getattr(plant, "nx", 0)),
+            nw=int(getattr(plant, "nw", 0)),
+            np=int(getattr(plant, "np", 0)),
+            ny=int(getattr(plant, "ny", 0)),
+            xs=[(s["name"], s["lo"], s["hi"], s["scale"], s["mass"]) for s in getattr(plant, "xs", ())],
+            ws=[
+                (w["name"], w["kind"], w["lo"], w["hi"], w["nom"], w.get("slew", 0.0), w.get("measured", False))
+                for w in getattr(plant, "ws", ())
+            ],
+            ps=[(p["name"], p["nom"], p["lo"], p["hi"]) for p in getattr(plant, "ps", ())],
+            ys=[
+                (o["name"], o.get("range"), o.get("band"), o.get("lo"), o.get("hi"), o.get("trip"))
+                for o in getattr(plant, "ys", ())
+            ],
+        ),
+        sort_keys=True,
+        allow_nan=True,
+    )
+    h.update(meta_hdr.encode("utf-8"))
+    if hasattr(plant, "table") and callable(plant.table):
+        for kind in ("f", "fj", "y"):
+            tab = plant.table(kind)
+            h.update(kind.encode("ascii"))
+            h.update(np.ascontiguousarray(tab.count, dtype=np.int64).tobytes())
+            for op_key in sorted(tab.ops.keys()):
+                h.update(f"{op_key[0]}:{op_key[1]}".encode("ascii"))
+                for arr in tab.ops[op_key]:
+                    h.update(np.ascontiguousarray(arr).tobytes())
+            for out_k in sorted(tab.outs.keys()):
+                h.update(out_k.encode("ascii"))
+                h.update(np.ascontiguousarray(tab.outs[out_k]).tobytes())
+            for idx_k in sorted(tab.idx.keys()):
+                h.update(idx_k.encode("ascii"))
+                h.update(np.ascontiguousarray(tab.idx[idx_k], dtype=np.int64).tobytes())
+    return h.hexdigest()
+
+
+def _build_fingerprint_context(
+    batch: ProcessBatch,
+    initial_state: SimState,
+    *,
+    plan_steps: int,
+    handover_tick: int,
+    fixed_nseg: int,
+) -> dict[str, Any]:
+    n = int(batch.n)
+    unit_mech: dict[int, tuple[Any, int, Any, str]] = {}
+    plant_fp_cache: dict[int, str] = {}
+    for g in batch.mech_groups:
+        idx_list = g.idx.detach().cpu().tolist()
+        pid_list = g.m.pid.detach().cpu().tolist() if hasattr(g.m, "pid") else [0] * len(idx_list)
+        for loc_i, u_i in enumerate(idx_list):
+            p_obj = g.m.plants[int(pid_list[loc_i])]
+            pk = id(p_obj)
+            if pk not in plant_fp_cache:
+                plant_fp_cache[pk] = _live_plant_fingerprint(p_obj)
+            unit_mech[int(u_i)] = (g, int(loc_i), p_obj, plant_fp_cache[pk])
+
+    is_unpaired = bool(batch.meta.get("unpaired", False))
+    obs_norm = observe(batch, initial_state, int(handover_tick), units="normalized", unpaired=is_unpaired)
+    obs_phys = (
+        observe(batch, initial_state, int(handover_tick), units="physical", unpaired=is_unpaired)
+        if batch.meta.get("phys_map") is not None
+        else None
+    )
+    t_handover = batch.task(batch.seg_at(int(handover_tick)), int(handover_tick))
+    return {
+        "n": n,
+        "batch": batch,
+        "initial_state": initial_state,
+        "plan_steps": int(plan_steps),
+        "handover_tick": int(handover_tick),
+        "fixed_nseg": int(fixed_nseg),
+        "unit_mech": unit_mech,
+        "is_unpaired": is_unpaired,
+        "obs_norm": obs_norm,
+        "obs_phys": obs_phys,
+        "t_handover": t_handover,
+    }
+
+
+def _digest_unit_fact_field(field_name: str, u: int, ctx: Mapping[str, Any]) -> bytes:
+    """Compute canonical SHA-256 digest bytes for one `(WORK_ORDER_FACT_FIELDS entry, unit u)`."""
+    h = hashlib.sha256()
+    batch: ProcessBatch = ctx["batch"]
+    st: SimState = ctx["initial_state"]
+    n: int = ctx["n"]
+    w: Optional[CompiledWiring] = batch.wiring_spec
+    ws = st.wiring_state
+    ht: int = ctx["handover_tick"]
+
+    if field_name == "equation_and_solver":
+        um = ctx["unit_mech"].get(u)
+        if um is not None:
+            g, loc_i, p_obj, p_fp = um
+            hdr = json.dumps(
+                {
+                    "engine": "mech_ros2",
+                    "plant_name": str(p_obj.name),
+                    "plant_fingerprint": str(p_fp),
+                    "guard_mode": str(getattr(g.m, "guard_mode", "adaptive")),
+                    "mech_substeps": int(getattr(g.m, "substeps", getattr(p_obj, "substeps", 1))),
+                    "plant_substeps": int(getattr(p_obj, "substeps", 1)),
+                    "plant_dt": float(getattr(p_obj, "dt", 0.0)),
+                    "plant_time_unit": float(getattr(p_obj, "time_unit", 1.0)),
+                },
+                sort_keys=True,
+            )
+            h.update(hdr.encode("utf-8"))
+            _update_hash_tensor(h, "m.pace", _slice_unit_tensor(g.m.pace, loc_i, int(g.m.n)))
+            for gname in ("din", "chan", "wbase", "wscale", "rlo", "rspan", "orow", "P", "x0"):
+                _update_hash_tensor(h, f"g.{gname}", getattr(g, gname)[loc_i])
+        else:
+            fid_u = int(batch.family_id[u].detach().cpu().item()) if batch.family_id is not None else -1
+            hdr = json.dumps(
+                {
+                    "engine": "linear_kernel",
+                    "dims": [int(x) for x in batch.dims[:4]],
+                    "family_id": fid_u,
+                },
+                sort_keys=True,
+            )
+            h.update(hdr.encode("utf-8"))
+        return h.digest()
+
+    if field_name == "dynamics_P_segments":
+        lay_hdr = json.dumps([[k, int(v[0]), int(v[1]), [int(s) for s in v[2]]] for k, v in sorted(batch.lay.items())])
+        h.update(lay_hdr.encode("utf-8"))
+        _update_hash_tensor(h, "P", batch.P[u])
+        for sk in sorted(batch.start.keys()):
+            _update_hash_tensor(h, f"start.{sk}", _slice_unit_tensor(batch.start[sk], u, n))
+        return h.digest()
+
+    if field_name == "task_T_segments":
+        tlay_hdr = json.dumps([[k, int(v[0]), int(v[1]), [int(s) for s in v[2]]] for k, v in sorted(batch.tlay.items())])
+        h.update(tlay_hdr.encode("utf-8"))
+        _update_hash_tensor(h, "T", batch.T[u])
+        return h.digest()
+
+    if field_name == "schedule_clocks":
+        hdr = json.dumps(
+            {
+                "plan_steps": int(ctx["plan_steps"]),
+                "handover_tick": int(ht),
+                "fixed_nseg": int(ctx["fixed_nseg"]),
+                "s0": int(batch.s0),
+                "dmax": int(batch.dmax),
+            },
+            sort_keys=True,
+        )
+        h.update(hdr.encode("utf-8"))
+        for cname, cval in (
+            ("seg_k", batch.seg_k),
+            ("kinds", batch.kinds),
+            ("ramp", batch.ramp),
+            ("hold_k", batch.hold_k),
+            ("k_first", batch.k_first),
+            ("settled_k", batch.settled_k),
+            ("tgt_ramp", batch.tgt_ramp),
+        ):
+            _update_hash_tensor(h, cname, _slice_unit_tensor(cval, u, n))
+        return h.digest()
+
+    if field_name == "physical_c_tensors":
+        for ck in sorted(batch.c.keys()):
+            if ck in _VIEW_ONLY_C_KEYS:
+                continue
+            _update_hash_tensor(h, f"c.{ck}", _slice_unit_tensor(batch.c[ck], u, n))
+        return h.digest()
+
+    if field_name == "faults_and_cap":
+        if batch.faults is not None:
+            for fn in ("active", "kind", "row_mask", "mv_mask", "k0", "dur", "param", "flagged"):
+                _update_hash_tensor(h, f"faults.{fn}", _slice_unit_tensor(getattr(batch.faults, fn), u, n))
+        else:
+            h.update(b"faults:<NONE>")
+        if batch.cap is not None:
+            for cn in ("active", "k0", "dur", "cap_lo", "cap_hi", "expose_obs", "narrow_lim"):
+                _update_hash_tensor(h, f"cap.{cn}", _slice_unit_tensor(getattr(batch.cap, cn), u, n))
+        else:
+            h.update(b"cap:<NONE>")
+        return h.digest()
+
+    if field_name == "wiring_inner_physics":
+        if w is None:
+            h.update(b"wiring:<NONE>")
+            return h.digest()
+        for wn in (
+            "role_id",
+            "inner_pv_idx",
+            "kp",
+            "ti",
+            "anti_windup",
+            "fallback_id",
+            "linked_group_id",
+            "has_initial_sp",
+            "initial_sp",
+            "initial_remote_auth",
+            "initial_local_manual",
+        ):
+            _update_hash_tensor(h, f"w.{wn}", getattr(w, wn)[u])
+        if w.auth_schedule is not None:
+            for an in ("active", "kind", "k0", "dur"):
+                _update_hash_tensor(h, f"auth_sched.{an}", getattr(w.auth_schedule, an)[u])
+        else:
+            h.update(b"auth_sched:<NONE>")
+        caps_json = json.dumps(
+            [
+                {
+                    "port_idx": int(cap.port_idx),
+                    "has_builtin_regulator": bool(cap.has_builtin_regulator),
+                    "builtin_regulator_kind": str(cap.builtin_regulator_kind),
+                    "eligible_inner_pvs": [int(x) for x in cap.eligible_inner_pvs],
+                    "active": bool(cap.active),
+                    "has_write_auth": bool(cap.has_write_auth),
+                    "device_capability": str(cap.device_capability),
+                    "inner_loop_impl": str(cap.inner_loop_impl),
+                }
+                for cap in w.port_capabilities[u]
+            ],
+            sort_keys=True,
+        )
+        h.update(caps_json.encode("utf-8"))
+        return h.digest()
+
+    if field_name == "handover_physical_state":
+        for f in fields(SimState):
+            _update_hash_tensor(h, f"st.{f.name}", _slice_unit_tensor(getattr(st, f.name), u, n))
+        if ws is not None:
+            for wsf in (
+                "integrator",
+                "effective_sp",
+                "prev_effective_sp",
+                "drive_cmd",
+                "prev_drive_cmd",
+                "actual_pos",
+                "last_sent_target",
+                "auth_epoch",
+                "remote_auth",
+                "local_manual",
+                "clock_tick",
+                "clock_s",
+                "adopted_cmd",
+                "adopted_mask",
+                "adopted_request_id",
+                "active_write_tag_id",
+                "active_point_id",
+            ):
+                _update_hash_tensor(h, f"ws.{wsf}", _slice_unit_tensor(getattr(ws, wsf), u, n))
+            q = ws.in_flight
+            for qf in (
+                "valid",
+                "value",
+                "deliver_tick",
+                "valid_until_tick",
+                "issued_auth_epoch",
+                "write_tag_id",
+                "linked_group_id",
+                "seq_id",
+                "request_id",
+                "sent_clipped",
+                "send_tick",
+            ):
+                _update_hash_tensor(h, f"ws.in_flight.{qf}", getattr(q, qf)[u])
+        return h.digest()
+
+    if field_name == "actuator_slew_and_ranges":
+        t_h = ctx["t_handover"]
+        for cname in ("slew", "dt", "mvm"):
+            _update_hash_tensor(h, f"c.{cname}", _slice_unit_tensor(batch.c.get(cname), u, n))
+        for tname in ("ulo", "uhi"):
+            _update_hash_tensor(h, f"t0.{tname}", _slice_unit_tensor(t_h.get(tname), u, n))
+        if w is not None:
+            for wn in (
+                "period_ticks",
+                "delay_ticks",
+                "in_flight_policy_id",
+                "zero_delta_policy_id",
+                "ack_timeout_ticks",
+                "has_sp_lo",
+                "sp_lo",
+                "has_sp_hi",
+                "sp_hi",
+                "write_offset",
+                "write_scale",
+            ):
+                _update_hash_tensor(h, f"w.{wn}", getattr(w, wn)[u])
+        return h.digest()
+
+    if field_name == "controller_port_interface":
+        spec_u = batch.public_spec(episode=u, units="physical", unpaired=bool(ctx["is_unpaired"]))
+        iface_payload: dict[str, Any] = {
+            "blind": bool(batch.blind),
+            "unpaired": bool(ctx["is_unpaired"]),
+            "row_names": list(spec_u.row_names),
+            "mv_names": list(spec_u.mv_names),
+            "cv_units": None if spec_u.cv_units is None else list(spec_u.cv_units),
+            "mv_units": None if spec_u.mv_units is None else list(spec_u.mv_units),
+            "row_perm": None if spec_u.row_perm is None else list(spec_u.row_perm),
+            "mv_perm": None if spec_u.mv_perm is None else list(spec_u.mv_perm),
+        }
+        if w is not None:
+            descs_u = w.public_write_point_descriptors(batch, episode=u, units="physical", k=ht, active_only=False)
+            exp_row = w.expose_role_to_policy[u].detach().cpu().tolist()
+            desc_dicts: list[dict[str, Any]] = []
+            for d in descs_u:
+                dd = d.to_dict()
+                if not bool(exp_row[int(d.canonical_mv_idx)]):
+                    dd["role"] = "unknown"
+                    dd["inner_pv_idx"] = None
+                    dd["inner_pv_name"] = None
+                desc_dicts.append(_json_safe_value(dd))
+            iface_payload["write_point_descriptors"] = desc_dicts
+            iface_payload["write_tags"] = list(w.write_tags[u])
+            iface_payload["write_units"] = list(w.write_units[u])
+            iface_payload["physical_device_ids"] = list(w.physical_device_ids[u])
+            _update_hash_tensor(h, "w.expose_role_to_policy", w.expose_role_to_policy[u])
+            _update_hash_tensor(h, "w.policy_visible_role_id", w.policy_visible_role_id()[u])
+        h.update(json.dumps(iface_payload, sort_keys=True, allow_nan=False).encode("utf-8"))
+        pm = batch.meta.get("phys_map")
+        if isinstance(pm, Mapping):
+            for pk in sorted(pm.keys()):
+                pv = pm[pk]
+                if isinstance(pv, torch.Tensor):
+                    _update_hash_tensor(h, f"phys_map.{pk}", _slice_unit_tensor(pv, u, n))
+        return h.digest()
+
+    if field_name == "readback_capability":
+        if w is not None:
+            _update_hash_tensor(h, "w.readback_source_id", w.readback_source_id[u])
+            if w.readback_spec is not None:
+                h.update(f"rb_ring_depth:{int(w.readback_spec.ring_depth)}".encode("ascii"))
+                _update_hash_tensor(h, "w.rb.mode", w.readback_spec.mode[u])
+                _update_hash_tensor(h, "w.rb.delay_ticks", w.readback_spec.delay_ticks[u])
+                _update_hash_tensor(h, "w.rb.stale_period_ticks", w.readback_spec.stale_period_ticks[u])
+            else:
+                h.update(b"w.rb:<NONE>")
+        if ws is not None:
+            for rbf in ("curr_readback_val", "curr_readback_known", "prev_readback_val", "prev_readback_known"):
+                _update_hash_tensor(h, f"ws.{rbf}", getattr(ws, rbf)[u])
+            if ws.readback_buf is not None:
+                for bfn in ("ring_val", "ring_known", "ring_tick", "stale_val", "stale_known", "stale_age", "curr_age", "prev_age"):
+                    _update_hash_tensor(h, f"ws.rb_buf.{bfn}", getattr(ws.readback_buf, bfn)[u])
+        for rk in sorted(_VIEW_ONLY_C_KEYS):
+            if rk in batch.c:
+                _update_hash_tensor(h, f"c.{rk}", _slice_unit_tensor(batch.c[rk], u, n))
+        return h.digest()
+
+    if field_name == "handover_public_obs":
+        obs_norm: Mapping[str, torch.Tensor] = ctx["obs_norm"]
+        for ok in sorted(obs_norm.keys()):
+            _update_hash_tensor(h, f"obs_norm.{ok}", _slice_unit_tensor(obs_norm[ok], u, n))
+        obs_phys: Optional[Mapping[str, torch.Tensor]] = ctx["obs_phys"]
+        if obs_phys is not None:
+            for ok in sorted(obs_phys.keys()):
+                _update_hash_tensor(h, f"obs_phys.{ok}", _slice_unit_tensor(obs_phys[ok], u, n))
+        return h.digest()
+
+    raise KeyError(f"Unknown WORK_ORDER_FACT_FIELDS entry {field_name!r}")
+
+
+def _compute_layered_fingerprints(
+    batch: ProcessBatch,
+    initial_state: SimState,
+    *,
+    plan_steps: int,
+    handover_tick: int,
+    fixed_nseg: int,
+) -> tuple[str, str, tuple[str, ...], tuple[str, ...]]:
+    """Compute `(physical_task_id, controller_view_id, unit_physical_task_ids, unit_controller_view_ids)`
+    from the SINGLE declarative `WORK_ORDER_FACT_FIELDS` registry."""
+    ctx = _build_fingerprint_context(
+        batch,
+        initial_state,
+        plan_steps=plan_steps,
+        handover_tick=handover_tick,
+        fixed_nseg=fixed_nseg,
+    )
+    n = int(batch.n)
+    dims_hdr = json.dumps({"schema": WORK_ORDER_SCHEMA, "dims": [int(x) for x in batch.dims[:4]]}, sort_keys=True).encode("utf-8")
+    unit_phys_ids: list[str] = []
+    unit_view_ids: list[str] = []
+
+    for u in range(n):
+        h_phys = hashlib.sha256()
+        h_phys.update(b"unit_physical_task:")
+        h_phys.update(dims_hdr)
+        h_view = hashlib.sha256()
+        h_view.update(b"unit_controller_view:")
+        h_view.update(dims_hdr)
+
+        for ff in WORK_ORDER_FACT_FIELDS:
+            fb = _digest_unit_fact_field(ff.name, u, ctx)
+            tag = f"|{ff.name}:".encode("utf-8")
+            if ff.layer in ("physical", "both"):
+                h_phys.update(tag)
+                h_phys.update(fb)
+            if ff.layer in ("controller_view", "both"):
+                h_view.update(tag)
+                h_view.update(fb)
+
+        unit_phys_ids.append(h_phys.hexdigest())
+        unit_view_ids.append(h_view.hexdigest())
+
+    phys_order = hashlib.sha256(
+        json.dumps(
+            {
+                "schema": WORK_ORDER_SCHEMA,
+                "layer": "physical_task",
+                "dims": [int(x) for x in batch.dims[:4]],
+                "unit_physical_task_ids": unit_phys_ids,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    view_order = hashlib.sha256(
+        json.dumps(
+            {
+                "schema": WORK_ORDER_SCHEMA,
+                "layer": "controller_view",
+                "dims": [int(x) for x in batch.dims[:4]],
+                "unit_controller_view_ids": unit_view_ids,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    return phys_order, view_order, tuple(unit_phys_ids), tuple(unit_view_ids)
 
 
 def _compute_schedule_fingerprint(
@@ -799,18 +1378,16 @@ def _compute_work_order_id(
     *,
     recipe: WorkOrderRecipe,
     seed: int,
+    physical_task_id: str,
+    controller_view_id: str,
     schedule_fingerprint: str,
     unit_ids: Sequence[str],
     unit_mother_families: Sequence[str],
     unit_topologies: Sequence[str],
     unit_wiring_ids: Sequence[str],
-    unit_device_capabilities: Sequence[Sequence[str]],
-    unit_upper_write_points: Sequence[Sequence[str]],
-    unit_inner_loop_impls: Sequence[Sequence[str]],
     unit_noise_keys: torch.Tensor,
     unit_action_seeds: torch.Tensor,
     unit_task_weights: torch.Tensor,
-    initial_state: SimState,
     paired_source_work_order_id: Optional[str],
 ) -> str:
     h = hashlib.sha256()
@@ -819,15 +1396,14 @@ def _compute_work_order_id(
             "schema": WORK_ORDER_SCHEMA,
             "seed": int(seed),
             "recipe": recipe.to_dict(),
+            "physical_task_id": str(physical_task_id),
+            "controller_view_id": str(controller_view_id),
             "schedule_fingerprint": str(schedule_fingerprint),
             "paired_source_work_order_id": paired_source_work_order_id,
             "unit_ids": list(unit_ids),
             "unit_mother_families": list(unit_mother_families),
             "unit_topologies": list(unit_topologies),
             "unit_wiring_ids": list(unit_wiring_ids),
-            "unit_device_capabilities": [list(r) for r in unit_device_capabilities],
-            "unit_upper_write_points": [list(r) for r in unit_upper_write_points],
-            "unit_inner_loop_impls": [list(r) for r in unit_inner_loop_impls],
         },
         sort_keys=True,
     )
@@ -835,12 +1411,6 @@ def _compute_work_order_id(
     _update_hash_tensor(h, "unit_noise_keys", unit_noise_keys)
     _update_hash_tensor(h, "unit_action_seeds", unit_action_seeds)
     _update_hash_tensor(h, "unit_task_weights", unit_task_weights)
-    _update_hash_tensor(h, "init.u", initial_state.u)
-    _update_hash_tensor(h, "init.yt", initial_state.yt)
-    if initial_state.wiring_state is not None:
-        _update_hash_tensor(h, "init.ws.effective_sp", initial_state.wiring_state.effective_sp)
-        _update_hash_tensor(h, "init.ws.remote_auth", initial_state.wiring_state.remote_auth)
-        _update_hash_tensor(h, "init.ws.local_manual", initial_state.wiring_state.local_manual)
     return h.hexdigest()
 
 
@@ -851,7 +1421,8 @@ def _compute_work_order_id(
 class HflashWorkOrder:
     """Immutable, cryptographically fingerprinted Hflash execution work order.
 
-    Locks per-unit wiring, schedules, separated 3-layer factual metadata, and pre-bucketing
+    Locks per-unit wiring, schedules, separated 3-layer factual metadata, layered
+    `physical_task_id` / `controller_view_id` fingerprints, and pre-bucketing
     noise/action/weight tensors BEFORE any slicing or rebucketing.
     """
 
@@ -876,6 +1447,10 @@ class HflashWorkOrder:
     unit_noise_keys: torch.Tensor
     unit_action_seeds: torch.Tensor
     unit_task_weights: torch.Tensor
+    physical_task_id: str = ""
+    controller_view_id: str = ""
+    unit_physical_task_ids: tuple[str, ...] = ()
+    unit_controller_view_ids: tuple[str, ...] = ()
     schema: str = WORK_ORDER_SCHEMA
     paired_source_work_order_id: Optional[str] = None
 
@@ -916,21 +1491,26 @@ class HflashWorkOrder:
             handover_tick=self.handover_tick,
             fixed_nseg=self.fixed_nseg,
         )
+        phys_id, view_id, u_phys_ids, u_view_ids = _compute_layered_fingerprints(
+            sub_batch,
+            sub_state,
+            plan_steps=self.plan_steps,
+            handover_tick=self.handover_tick,
+            fixed_nseg=self.fixed_nseg,
+        )
         wo_id = _compute_work_order_id(
             recipe=self.recipe,
             seed=self.seed,
+            physical_task_id=phys_id,
+            controller_view_id=view_id,
             schedule_fingerprint=sched_fp,
             unit_ids=sub_uids,
             unit_mother_families=sub_fams,
             unit_topologies=sub_topos,
             unit_wiring_ids=sub_wids,
-            unit_device_capabilities=sub_dcaps,
-            unit_upper_write_points=sub_uwps,
-            unit_inner_loop_impls=sub_ilimpls,
             unit_noise_keys=sub_nkeys,
             unit_action_seeds=sub_aseeds,
             unit_task_weights=sub_weights,
-            initial_state=sub_state,
             paired_source_work_order_id=self.paired_source_work_order_id,
         )
         return HflashWorkOrder(
@@ -955,6 +1535,10 @@ class HflashWorkOrder:
             unit_noise_keys=sub_nkeys,
             unit_action_seeds=sub_aseeds,
             unit_task_weights=sub_weights,
+            physical_task_id=phys_id,
+            controller_view_id=view_id,
+            unit_physical_task_ids=u_phys_ids,
+            unit_controller_view_ids=u_view_ids,
             schema=self.schema,
             paired_source_work_order_id=self.paired_source_work_order_id,
         )
@@ -984,7 +1568,7 @@ class HflashWorkOrder:
         return tuple(buckets)
 
     def verify_integrity(self) -> bool:
-        """Verify structural, 3-layer factual, seed-lock, and SHA-256 fingerprint integrity."""
+        """Verify structural, 3-layer factual, seed-lock, and live layered SHA-256 fingerprint integrity."""
         if self.schema != WORK_ORDER_SCHEMA:
             raise ValueError(f"Unsupported work order schema {self.schema!r}; expected {WORK_ORDER_SCHEMA!r}")
         if self.batch.wiring_spec is None:
@@ -1012,6 +1596,8 @@ class HflashWorkOrder:
             ("unit_device_capabilities", self.unit_device_capabilities),
             ("unit_upper_write_points", self.unit_upper_write_points),
             ("unit_inner_loop_impls", self.unit_inner_loop_impls),
+            ("unit_physical_task_ids", self.unit_physical_task_ids),
+            ("unit_controller_view_ids", self.unit_controller_view_ids),
         ):
             if len(seq) != n:
                 raise ValueError(f"WorkOrder.{name} length {len(seq)} != batch.n={n}")
@@ -1064,21 +1650,35 @@ class HflashWorkOrder:
         if re_sched != self.schedule_fingerprint:
             raise ValueError(f"schedule_fingerprint mismatch: stored={self.schedule_fingerprint}, actual={re_sched}")
 
+        re_phys, re_view, re_u_phys, re_u_view = _compute_layered_fingerprints(
+            self.batch,
+            self.initial_state,
+            plan_steps=self.plan_steps,
+            handover_tick=self.handover_tick,
+            fixed_nseg=self.fixed_nseg,
+        )
+        if re_u_phys != self.unit_physical_task_ids or re_phys != self.physical_task_id:
+            raise ValueError(
+                f"physical_task_id mismatch: stored={self.physical_task_id}, actual={re_phys}"
+            )
+        if re_u_view != self.unit_controller_view_ids or re_view != self.controller_view_id:
+            raise ValueError(
+                f"controller_view_id mismatch: stored={self.controller_view_id}, actual={re_view}"
+            )
+
         re_id = _compute_work_order_id(
             recipe=self.recipe,
             seed=self.seed,
+            physical_task_id=re_phys,
+            controller_view_id=re_view,
             schedule_fingerprint=re_sched,
             unit_ids=self.unit_ids,
             unit_mother_families=self.unit_mother_families,
             unit_topologies=self.unit_topologies,
             unit_wiring_ids=self.unit_wiring_ids,
-            unit_device_capabilities=self.unit_device_capabilities,
-            unit_upper_write_points=self.unit_upper_write_points,
-            unit_inner_loop_impls=self.unit_inner_loop_impls,
             unit_noise_keys=self.unit_noise_keys,
             unit_action_seeds=self.unit_action_seeds,
             unit_task_weights=self.unit_task_weights,
-            initial_state=self.initial_state,
             paired_source_work_order_id=self.paired_source_work_order_id,
         )
         if re_id != self.work_order_id:
@@ -1090,7 +1690,10 @@ class HflashWorkOrder:
         return {
             "schema": str(self.schema),
             "work_order_id": str(self.work_order_id),
+            "physical_task_id": str(self.physical_task_id),
+            "controller_view_id": str(self.controller_view_id),
             "schedule_fingerprint": str(self.schedule_fingerprint),
+            "fact_fields_registry": [{"name": f.name, "layer": f.layer} for f in WORK_ORDER_FACT_FIELDS],
             "seed": int(self.seed),
             "n_units": int(self.n_units),
             "dims": [int(x) for x in self.batch.dims[:4]],
@@ -1100,6 +1703,8 @@ class HflashWorkOrder:
             "paired_source_work_order_id": self.paired_source_work_order_id,
             "recipe": self.recipe.to_dict(),
             "unit_ids": list(self.unit_ids),
+            "unit_physical_task_ids": list(self.unit_physical_task_ids),
+            "unit_controller_view_ids": list(self.unit_controller_view_ids),
             "unit_mother_families": list(self.unit_mother_families),
             "unit_topologies": list(self.unit_topologies),
             "unit_wiring_ids": list(self.unit_wiring_ids),
@@ -1112,6 +1717,233 @@ class HflashWorkOrder:
             "unit_action_seeds": [int(x) for x in self.unit_action_seeds.detach().cpu().tolist()],
             "unit_task_weights": [float(x) for x in self.unit_task_weights.detach().cpu().tolist()],
         }
+
+    def to_unit_records(self) -> tuple[dict[str, Any], ...]:
+        """Generate freezable, verifiable, replayable per-unit JSON-safe records from the single compiled object."""
+        b = self.batch
+        st = self.initial_state
+        w = b.wiring_spec
+        ws = st.wiring_state
+        if w is None or ws is None:
+            raise ValueError("HflashWorkOrder.to_unit_records requires compiled wiring_spec and wiring_state")
+
+        unit_mech: dict[int, tuple[Any, int, Any]] = {}
+        for g in b.mech_groups:
+            idx_list = g.idx.detach().cpu().tolist()
+            pid_list = g.m.pid.detach().cpu().tolist() if hasattr(g.m, "pid") else [0] * len(idx_list)
+            for loc_i, u_i in enumerate(idx_list):
+                unit_mech[int(u_i)] = (g, int(loc_i), g.m.plants[int(pid_list[loc_i])])
+
+        n = self.n_units
+        ht = int(self.handover_tick)
+        seg_h = b.seg_at(ht)
+        t_h = b.task(seg_h, ht)
+        # Extract all-segment targets for replayability
+        tgt_segs: list[torch.Tensor] = []
+        rtgt_segs: list[torch.Tensor] = []
+        for s_i in range(b.nseg):
+            ts = b.task(torch.full((n,), s_i, dtype=torch.long, device=b.device))
+            tgt_segs.append(ts["tgt"].detach().cpu())
+            rtgt_segs.append(ts["rtgt"].detach().cpu())
+
+        q = ws.in_flight
+        records: list[dict[str, Any]] = []
+        for u in range(n):
+            dt_u = float(b.c["dt"][u].detach().cpu().item()) if "dt" in b.c else 1.0
+            um = unit_mech.get(u)
+            if um is not None:
+                g, loc_i, p_obj = um
+                eq_solver: dict[str, Any] = {
+                    "engine": "mech_ros2",
+                    "solver": "ROS2",
+                    "guard_mode": str(getattr(g.m, "guard_mode", "adaptive")),
+                    "substeps": int(getattr(g.m, "substeps", getattr(p_obj, "substeps", 1))),
+                    "plant_name": str(p_obj.name),
+                    "plant_fingerprint": _live_plant_fingerprint(p_obj),
+                    "plant_dt": float(p_obj.dt),
+                    "pace": float(g.m.pace[loc_i].detach().cpu().item()),
+                    "dims": [int(x) for x in b.dims[:4]],
+                }
+            else:
+                eq_solver = {
+                    "engine": "linear_kernel",
+                    "solver": "discrete_linear_wiener",
+                    "guard_mode": "exact",
+                    "substeps": 1,
+                    "plant_name": f"prior_family_{int(b.family_id[u].item()) if b.family_id is not None else -1}",
+                    "plant_fingerprint": None,
+                    "plant_dt": dt_u,
+                    "pace": 1.0,
+                    "dims": [int(x) for x in b.dims[:4]],
+                }
+
+            descs_u = w.public_write_point_descriptors(b, episode=u, units="physical", k=ht, active_only=False)
+            exp_row = w.expose_role_to_policy[u].detach().cpu().tolist()
+            pub_ports: list[dict[str, Any]] = []
+            for d in descs_u:
+                dd = d.to_dict()
+                if not bool(exp_row[int(d.canonical_mv_idx)]):
+                    dd["role"] = "unknown"
+                    dd["inner_pv_idx"] = None
+                    dd["inner_pv_name"] = None
+                pub_ports.append(_json_safe_value(dd))
+
+            rb_info: Optional[dict[str, Any]] = None
+            if w.readback_spec is not None:
+                m_row = w.readback_spec.mode[u].detach().cpu().tolist()
+                rb_info = {
+                    "modes": [READBACK_MODE_NAMES[int(x)] for x in m_row],
+                    "delay_ticks": [int(x) for x in w.readback_spec.delay_ticks[u].detach().cpu().tolist()],
+                    "stale_period_ticks": [int(x) for x in w.readback_spec.stale_period_ticks[u].detach().cpu().tolist()],
+                    "ring_depth": int(w.readback_spec.ring_depth),
+                }
+
+            auth_evs: list[dict[str, Any]] = []
+            if w.auth_schedule is not None:
+                a_act = w.auth_schedule.active[u].detach().cpu()
+                for s_i in range(w.auth_schedule.n_events):
+                    mvs_ev = [j for j in range(b.nmv) if bool(a_act[s_i, j].item())]
+                    if mvs_ev:
+                        auth_evs.append(
+                            {
+                                "kind": "local_manual" if int(w.auth_schedule.kind[u, s_i].item()) == AUTH_EV_LOCAL_MANUAL else "revoke",
+                                "k0": int(w.auth_schedule.k0[u, s_i].item()),
+                                "dur": int(w.auth_schedule.dur[u, s_i].item()),
+                                "mv_indices": mvs_ev,
+                            }
+                        )
+
+            pending_entries: list[dict[str, Any]] = []
+            q_val_u = q.valid[u].detach().cpu()
+            for slot_i in range(q.depth):
+                for j in range(b.nmv):
+                    if bool(q_val_u[slot_i, j].item()):
+                        pending_entries.append(
+                            {
+                                "slot": int(slot_i),
+                                "mv_idx": int(j),
+                                "value": _json_safe_value(float(q.value[u, slot_i, j].detach().cpu().item())),
+                                "deliver_tick": int(q.deliver_tick[u, slot_i, j].detach().cpu().item()),
+                                "valid_until_tick": int(q.valid_until_tick[u, slot_i, j].detach().cpu().item()),
+                                "issued_auth_epoch": int(q.issued_auth_epoch[u, slot_i, j].detach().cpu().item()),
+                                "write_tag_id": int(q.write_tag_id[u, slot_i, j].detach().cpu().item()),
+                                "request_id": int(q.request_id[u, slot_i, j].detach().cpu().item()),
+                                "send_tick": int(q.send_tick[u, slot_i, j].detach().cpu().item()),
+                            }
+                        )
+
+            rec: dict[str, Any] = {
+                "schema": str(self.schema),
+                "unit_idx": int(u),
+                "unit_id": str(self.unit_ids[u]),
+                "work_order_id": str(self.work_order_id),
+                "physical_task_id": str(self.physical_task_id),
+                "unit_physical_task_id": str(self.unit_physical_task_ids[u]),
+                "controller_view_id": str(self.controller_view_id),
+                "unit_controller_view_id": str(self.unit_controller_view_ids[u]),
+                "schedule_fingerprint": str(self.schedule_fingerprint),
+                "mother_family": str(self.unit_mother_families[u]),
+                "topology": str(self.unit_topologies[u]),
+                "wiring_id": str(self.unit_wiring_ids[u]),
+                "seeds": {
+                    "work_order_seed": int(self.seed),
+                    "noise_key": int(self.unit_noise_keys[u].detach().cpu().item()),
+                    "action_seed": int(self.unit_action_seeds[u].detach().cpu().item()),
+                    "task_weight": _json_safe_value(float(self.unit_task_weights[u].detach().cpu().item())),
+                },
+                "equation_and_solver": eq_solver,
+                "ranges_and_slew": {
+                    "slew": _json_safe_value(b.c["slew"][u]),
+                    "ulo": _json_safe_value(t_h["ulo"][u]),
+                    "uhi": _json_safe_value(t_h["uhi"][u]),
+                    "cv_lo": _json_safe_value(t_h["lo"][u]),
+                    "cv_hi": _json_safe_value(t_h["hi"][u]),
+                    "cv_band": _json_safe_value(b.c["bandf"][u]),
+                    "mvm": _json_safe_value(b.c["mvm"][u]),
+                    "rowm": _json_safe_value(b.c["rowm"][u]),
+                    "trk": _json_safe_value(b.c["trk"][u]),
+                    "zon": _json_safe_value(b.c["zon"][u]),
+                    "dvr": _json_safe_value(b.c["dvr"][u]),
+                    "public_ports": pub_ports,
+                },
+                "targets": {
+                    "nseg": int(b.nseg),
+                    "tgt_by_seg": [_json_safe_value(ts[u]) for ts in tgt_segs],
+                    "rtgt_by_seg": [_json_safe_value(rs[u]) for rs in rtgt_segs],
+                },
+                "regime": {
+                    "split": str(self.recipe.split),
+                    "paired_diagnostic": bool(self.recipe.paired_diagnostic),
+                    "paired_source_work_order_id": self.paired_source_work_order_id,
+                    "blind": bool(b.blind),
+                    "unpaired": bool(b.meta.get("unpaired", False)),
+                    "family_id": int(b.family_id[u].detach().cpu().item()) if b.family_id is not None else None,
+                    "device_capabilities": list(self.unit_device_capabilities[u]),
+                    "upper_write_points": list(self.unit_upper_write_points[u]),
+                    "inner_loop_impls": list(self.unit_inner_loop_impls[u]),
+                    "readback_spec": rb_info,
+                    "auth_schedule_events": auth_evs,
+                    "has_faults": bool(b.faults is not None and bool(b.faults.active[u].any().item())),
+                    "has_cap": bool(b.cap is not None and bool(b.cap.active[u].any().item())),
+                },
+                "clocks": {
+                    "dt_s": _json_safe_value(dt_u),
+                    "plan_steps": int(self.plan_steps),
+                    "handover_tick": int(ht),
+                    "fixed_nseg": int(self.fixed_nseg),
+                    "s0": int(b.s0),
+                    "dmax": int(b.dmax),
+                    "seg_k": _json_safe_value(b.seg_k[u]),
+                    "kinds": _json_safe_value(b.kinds[u]),
+                    "ramp": _json_safe_value(b.ramp[u]),
+                    "hold_k": _json_safe_value(b.hold_k[u]),
+                    "k_first": _json_safe_value(b.k_first[u]),
+                    "settled_k": _json_safe_value(b.settled_k[u]),
+                    "tgt_ramp": None if b.tgt_ramp is None else _json_safe_value(b.tgt_ramp[u]),
+                    "an_T": _json_safe_value(b.c["an_T"][u]) if "an_T" in b.c else None,
+                    "period_ticks": _json_safe_value(w.period_ticks[u]),
+                    "delay_ticks": _json_safe_value(w.delay_ticks[u]),
+                },
+                "handover_state": {
+                    "u": _json_safe_value(st.u[u]),
+                    "prev_u": _json_safe_value(st.prev_u[u]),
+                    "ua": _json_safe_value(st.ua[u]),
+                    "xv": _json_safe_value(st.xv[u]),
+                    "y": _json_safe_value(st.y[u]),
+                    "yt": _json_safe_value(st.yt[u]),
+                    "v": _json_safe_value(st.v[u]),
+                    "mx": _json_safe_value(st.mx[u]),
+                    "target": _json_safe_value(st.target[u]),
+                    "age": _json_safe_value(st.age[u]),
+                    "fail": bool(st.fail[u].detach().cpu().item()),
+                    "tripped": bool(st.tripped[u].detach().cpu().item()),
+                    "wiring": {
+                        "integrator": _json_safe_value(ws.integrator[u]),
+                        "effective_sp": _json_safe_value(ws.effective_sp[u]),
+                        "drive_cmd": _json_safe_value(ws.drive_cmd[u]),
+                        "actual_pos": _json_safe_value(ws.actual_pos[u]),
+                        "remote_auth": _json_safe_value(ws.remote_auth[u]),
+                        "local_manual": _json_safe_value(ws.local_manual[u]),
+                        "auth_epoch": _json_safe_value(ws.auth_epoch[u]),
+                        "clock_tick": int(ws.clock_tick[u].detach().cpu().item()),
+                        "clock_s": _json_safe_value(float(ws.clock_s[u].detach().cpu().item())),
+                        "adopted_cmd": _json_safe_value(ws.adopted_cmd[u]),
+                        "curr_readback_val": _json_safe_value(ws.curr_readback_val[u]),
+                        "curr_readback_known": _json_safe_value(ws.curr_readback_known[u]),
+                        "curr_readback_age": (
+                            _json_safe_value(ws.readback_buf.curr_age[u]) if ws.readback_buf is not None else None
+                        ),
+                    },
+                },
+                "in_flight_queue": {
+                    "depth": int(q.depth),
+                    "pending_count": _json_safe_value(q.in_flight_count()[u]),
+                    "pending_entries": pending_entries,
+                },
+                "fact_fields_registry": [{"name": f.name, "layer": f.layer} for f in WORK_ORDER_FACT_FIELDS],
+            }
+            records.append(rec)
+        return tuple(records)
 
 
 # ---------------------------------------------------------------------------
@@ -1247,21 +2079,26 @@ def _finalize_work_order(
         handover_tick=recipe.handover_tick,
         fixed_nseg=recipe.fixed_nseg,
     )
+    phys_id, view_id, u_phys_ids, u_view_ids = _compute_layered_fingerprints(
+        b_stamped,
+        st_init,
+        plan_steps=recipe.plan_steps,
+        handover_tick=recipe.handover_tick,
+        fixed_nseg=recipe.fixed_nseg,
+    )
     wo_id = _compute_work_order_id(
         recipe=recipe,
         seed=seed,
+        physical_task_id=phys_id,
+        controller_view_id=view_id,
         schedule_fingerprint=sched_fp,
         unit_ids=unit_ids,
         unit_mother_families=unit_mother_families,
         unit_topologies=unit_topologies,
         unit_wiring_ids=unit_wiring_ids,
-        unit_device_capabilities=dev_caps,
-        unit_upper_write_points=upper_wps,
-        unit_inner_loop_impls=il_impls,
         unit_noise_keys=unit_noise_keys,
         unit_action_seeds=unit_action_seeds,
         unit_task_weights=unit_task_weights,
-        initial_state=st_init,
         paired_source_work_order_id=paired_source_work_order_id,
     )
     wo = HflashWorkOrder(
@@ -1286,11 +2123,81 @@ def _finalize_work_order(
         unit_noise_keys=unit_noise_keys,
         unit_action_seeds=unit_action_seeds,
         unit_task_weights=unit_task_weights,
+        physical_task_id=phys_id,
+        controller_view_id=view_id,
+        unit_physical_task_ids=u_phys_ids,
+        unit_controller_view_ids=u_view_ids,
         schema=WORK_ORDER_SCHEMA,
         paired_source_work_order_id=paired_source_work_order_id,
     )
     wo.verify_integrity()
     return wo
+
+
+def _sample_independent_readback_spec(
+    n: int,
+    nmv: int,
+    recipe: WorkOrderRecipe,
+    *,
+    seed: int,
+    unit_keys: Sequence[str],
+    device: torch.device,
+) -> ReadbackSpec:
+    """Statelessly sample per-unit, per-channel `ReadbackSpec` orthogonal to family, CapSpec, and faults."""
+    modes = recipe.readback_modes
+    weights = recipe.readback_mode_weights
+    m_cnt = len(modes)
+    cdf: Optional[list[float]] = None
+    if weights is not None:
+        tot = sum(float(w) for w in weights)
+        acc = 0.0
+        cdf = []
+        for w in weights:
+            acc += float(w) / tot
+            cdf.append(acc)
+        cdf[-1] = 1.0
+
+    mode_grid: list[list[str]] = []
+    delay_grid: list[list[int]] = []
+    stale_grid: list[list[int]] = []
+    del_choices = recipe.readback_delay_ticks_choices
+    stale_per = int(recipe.readback_stale_period_ticks)
+
+    for u in range(n):
+        m_row: list[str] = []
+        d_row: list[int] = []
+        s_row: list[int] = []
+        for j in range(nmv):
+            hm = _mix_u64(int(seed), unit_keys[u], j, "readback_mode_v1")
+            if cdf is None:
+                m_idx = int(hm % m_cnt)
+            else:
+                r = _u64_to_unit_float(hm)
+                m_idx = m_cnt - 1
+                for ci, thr in enumerate(cdf):
+                    if r < thr:
+                        m_idx = ci
+                        break
+            chosen_m = str(modes[m_idx])
+            m_row.append(chosen_m)
+            if chosen_m == "delayed":
+                hd = _mix_u64(int(seed), unit_keys[u], j, "readback_delay_v1")
+                d_row.append(int(del_choices[int(hd) % len(del_choices)]))
+            else:
+                d_row.append(0)
+            s_row.append(stale_per if chosen_m == "stale" else 0)
+        mode_grid.append(m_row)
+        delay_grid.append(d_row)
+        stale_grid.append(s_row)
+
+    return ReadbackSpec.from_modes(
+        mode_grid,
+        batch_size=n,
+        nmv=nmv,
+        delay_ticks=delay_grid,
+        stale_period_ticks=stale_grid,
+        device=device,
+    )
 
 
 def compile_work_order(
@@ -1303,6 +2210,8 @@ def compile_work_order(
     unit_topologies: Optional[Sequence[str]] = None,
     unit_task_weights: Optional[Union[Sequence[float], torch.Tensor]] = None,
     auth_events_per_unit: Optional[Sequence[Sequence[Mapping[str, Any]]]] = None,
+    readback_spec: Optional[ReadbackSpec] = None,
+    device_id_keys: Optional[Sequence[str]] = None,
     builtin_regulators: Optional[Any] = None,
     calm_reset: bool = False,
 ) -> HflashWorkOrder:
@@ -1330,6 +2239,9 @@ def compile_work_order(
     )
     if len(uids) != n:
         raise ValueError(f"unit_ids length {len(uids)} != batch.n={n}")
+    dev_keys = tuple(str(x) for x in device_id_keys) if device_id_keys is not None else uids
+    if len(dev_keys) != n:
+        raise ValueError(f"device_id_keys length {len(dev_keys)} != batch.n={n}")
 
     # Pre-bucketing locked tensors
     unit_noise_keys = expand_unit_seeds(batch.seed, n, dev).clone()
@@ -1362,7 +2274,7 @@ def compile_work_order(
             b_work,
             u,
             recipe,
-            unit_id=uids[u],
+            unit_id=dev_keys[u],
             builtin_regulators=builtin_regulators,
         )
         t_weights = [t.weight for t in templates_u]
@@ -1370,7 +2282,7 @@ def compile_work_order(
             1,
             templates_u,
             seed=int(seed),
-            unit_keys=[uids[u]],
+            unit_keys=[dev_keys[u]],
             weights=t_weights,
         )[0]
         unit_wiring_ids.append(chosen_tpl.template_id)
@@ -1378,9 +2290,9 @@ def compile_work_order(
         # Per-unit, per-channel stateless transport & inner-PI tuning parameterization
         mat_channels: list[ChannelWiringSpec] = []
         for j, ch in enumerate(chosen_tpl.channels):
-            h_per = _mix_u64(int(seed), uids[u], j, "period_ticks")
-            h_del = _mix_u64(int(seed), uids[u], j, "delay_ticks")
-            h_ifp = _mix_u64(int(seed), uids[u], j, "in_flight_policy")
+            h_per = _mix_u64(int(seed), dev_keys[u], j, "period_ticks")
+            h_del = _mix_u64(int(seed), dev_keys[u], j, "delay_ticks")
+            h_ifp = _mix_u64(int(seed), dev_keys[u], j, "in_flight_policy")
             per_t = int(recipe.period_ticks_choices[int(h_per) % len(recipe.period_ticks_choices)])
             del_t = int(recipe.delay_ticks_choices[int(h_del) % len(recipe.delay_ticks_choices)])
             ifp_v: InFlightPolicy = recipe.in_flight_policies[int(h_ifp) % len(recipe.in_flight_policies)]
@@ -1388,8 +2300,8 @@ def compile_work_order(
             kp_j = float(ch.kp)
             ti_j = float(ch.ti)
             if ch.role == "outer_pi_sp":
-                h_kp = _mix_u64(int(seed), uids[u], j, "kp_gain_frac")
-                h_ti = _mix_u64(int(seed), uids[u], j, "ti_mult")
+                h_kp = _mix_u64(int(seed), dev_keys[u], j, "kp_gain_frac")
+                h_ti = _mix_u64(int(seed), dev_keys[u], j, "ti_mult")
                 kp_frac = _uniform_range(h_kp, float(recipe.kp_gain_frac_range[0]), float(recipe.kp_gain_frac_range[1]))
                 ti_m = _uniform_range(h_ti, float(recipe.ti_mult_range[0]), float(recipe.ti_mult_range[1]))
                 kp_j = float(ch.kp) * (kp_frac / max(mid_kp, 1e-9))
@@ -1419,7 +2331,34 @@ def compile_work_order(
             plan_steps=recipe.plan_steps,
             handover_tick=recipe.handover_tick,
             seed=int(seed),
-            unit_keys=uids,
+            unit_keys=dev_keys,
+        )
+
+    eff_rb_spec: ReadbackSpec
+    if readback_spec is not None:
+        eff_rb_spec = readback_spec.to(dev)
+    elif "rb_mode" in b_work.c:
+        rb_m = b_work.c["rb_mode"].to(device=dev, dtype=torch.long)
+        rb_d = (
+            b_work.c["rb_delay"].to(device=dev, dtype=torch.long)
+            if "rb_delay" in b_work.c
+            else torch.zeros_like(rb_m)
+        )
+        rb_sp = (
+            b_work.c["rb_stale_period"].to(device=dev, dtype=torch.long)
+            if "rb_stale_period" in b_work.c
+            else torch.zeros_like(rb_m)
+        )
+        max_d = max(int(rb_d.max().item()) if rb_d.numel() > 0 else 0, 2)
+        eff_rb_spec = ReadbackSpec(mode=rb_m, delay_ticks=rb_d, stale_period_ticks=rb_sp, ring_depth=max(8, max_d + 2))
+    else:
+        eff_rb_spec = _sample_independent_readback_spec(
+            n,
+            b_work.nmv,
+            recipe,
+            seed=int(seed),
+            unit_keys=dev_keys,
+            device=dev,
         )
 
     b_wired = compile_wiring_recipe(
@@ -1427,6 +2366,7 @@ def compile_work_order(
         per_unit_specs,
         builtin_regulators=builtin_regulators,
         auth_schedule=auth_sched,
+        readback_spec=eff_rb_spec,
     )
     return _finalize_work_order(
         compiled_batch=b_wired,
@@ -1456,6 +2396,10 @@ def clone_paired_work_order(
     kp_scale: Optional[float] = None,
     auth_schedule: Optional[AuthScheduleSpec] = None,
     keep_auth_schedule: bool = True,
+    readback_spec: Optional[ReadbackSpec] = None,
+    readback_mode: Optional[ReadbackMode] = None,
+    readback_delay_ticks: int = 2,
+    readback_stale_period_ticks: int = 0,
     builtin_regulators: Optional[Any] = None,
     calm_reset: bool = False,
 ) -> HflashWorkOrder:
@@ -1474,6 +2418,8 @@ def clone_paired_work_order(
         paired_diagnostic=True,
         wiring_modes=(wiring_mode,) if wiring_mode is not None else work_order.recipe.wiring_modes,
         wiring_mode_weights=None if wiring_mode is not None else work_order.recipe.wiring_mode_weights,
+        readback_modes=(readback_mode,) if readback_mode is not None else work_order.recipe.readback_modes,
+        readback_mode_weights=None if readback_mode is not None else work_order.recipe.readback_mode_weights,
     )
 
     n = src_batch.n
@@ -1539,11 +2485,29 @@ def clone_paired_work_order(
     else:
         eff_sched = None
 
+    eff_rb: Optional[ReadbackSpec]
+    if readback_spec is not None:
+        eff_rb = readback_spec.to(src_batch.device)
+    elif readback_mode is not None:
+        eff_rb = ReadbackSpec.from_modes(
+            readback_mode,
+            batch_size=n,
+            nmv=src_batch.nmv,
+            delay_ticks=int(readback_delay_ticks) if readback_mode == "delayed" else 0,
+            stale_period_ticks=int(readback_stale_period_ticks) if readback_mode == "stale" else 0,
+            device=src_batch.device,
+        )
+    elif src_w.readback_spec is not None:
+        eff_rb = src_w.readback_spec.clone()
+    else:
+        eff_rb = None
+
     b_recompiled = compile_wiring_recipe(
         src_batch.with_wiring(None),
         per_unit_specs,
         builtin_regulators=builtin_regulators,
         auth_schedule=eff_sched,
+        readback_spec=eff_rb,
     )
     return _finalize_work_order(
         compiled_batch=b_recompiled,
@@ -1563,9 +2527,12 @@ def clone_paired_work_order(
 
 
 __all__ = [
+    "WORK_ORDER_FACT_FIELDS",
     "WORK_ORDER_SCHEMA",
+    "FactLayer",
     "HflashWorkOrder",
     "WiringTemplate",
+    "WorkOrderFactField",
     "WorkOrderRecipe",
     "build_auth_schedule_from_seconds",
     "clone_paired_work_order",

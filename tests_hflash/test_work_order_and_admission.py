@@ -21,11 +21,15 @@ import torch
 from hflash.admission import (
     ADMISSION_SCHEMA,
     CONSEQUENCE_CLASSES,
+    FAULT_CROSS_MODES,
+    READBACK_CROSS_MODES,
+    WIRING_CROSS_MODES,
     AdmissionStressPoint,
     build_admission_dev_pack,
     build_admission_heldout_blind_pack,
     evaluate_admission_pack,
     run_long_window_and_fine_integrator_audit,
+    run_readback_fault_cross_matrix,
     summarize_equal_budget_comparison,
 )
 from hflash.bench.pack import freeze_pack, thaw_pack
@@ -38,17 +42,23 @@ from hflash.plants.admission_plants import (
 )
 from hflash.plants.compositional_mech import build_compositional_batch
 from hflash.plants.mech_builder import build_mech
-from hflash.plants.prior import build as build_prior
+from hflash.plants.prior import FAMILIES, build as build_prior
 from hflash.plants.registry import REGISTRY, list_plants
+from hflash.protocol.obs import OBS_KEYS_V3
 from hflash.wiring import (
     AUTH_EV_LOCAL_MANUAL,
     AUTH_EV_REVOKE,
+    READBACK_MODE_DELAYED,
+    READBACK_MODE_NONE,
+    READBACK_MODE_NORMAL,
+    READBACK_MODE_STALE,
     SETTLE_ADOPTED,
     SETTLE_REJECTED_AUTH,
     SETTLE_REJECTED_EPOCH,
     AuthScheduleSpec,
     ChannelWiringSpec,
     CompiledWiring,
+    ReadbackSpec,
     WiringSimState,
     _detect_plant_builtin_regulators,
     compile_wiring_recipe,
@@ -60,6 +70,7 @@ from hflash.wiring import (
     switch_channel_write_point,
 )
 from hflash.work_order import (
+    WORK_ORDER_FACT_FIELDS,
     WORK_ORDER_SCHEMA,
     WorkOrderRecipe,
     build_auth_schedule_from_seconds,
@@ -80,6 +91,8 @@ def test_static_purity_zero_aio_zero_nonzero_and_registry_isolation() -> None:
     files_to_check = (
         REPO_ROOT / "hflash" / "wiring.py",
         REPO_ROOT / "hflash" / "work_order.py",
+        REPO_ROOT / "hflash" / "core" / "step.py",
+        REPO_ROOT / "hflash" / "plants" / "prior.py",
         REPO_ROOT / "hflash" / "plants" / "admission_plants.py",
         REPO_ROOT / "hflash" / "admission.py",
         Path(__file__).resolve(),
@@ -809,8 +822,422 @@ def test_admission_dev_and_blind_packs_eval_audit_and_equal_budget() -> None:
     # At gpu_wall_s=40.0: baseline mean_loss=1.0; candidate interpolates between (30s, 1.0) and (60s, 0.7) -> 0.9 -> delta = -0.1
     assert cmp_res["equal_gpu_wall_s"]["final_delta"]["mean_loss"] == pytest.approx(-0.1, abs=1e-6)
     # Also verify summarize_equal_budget_comparison directly on evaluate_admission_pack outputs & disjoint budgets
-    cmp_direct = summarize_equal_budget_comparison([rep_hold], [rep_cand])
+    rep_hold_short = evaluate_admission_pack(dev_pack, controller=None, horizon_steps=8, gpu_wall_s=0.5)
+    rep_cand_short = evaluate_admission_pack(dev_pack, controller=_simple_p_ctl, horizon_steps=8, gpu_wall_s=0.6)
+    cmp_direct = summarize_equal_budget_comparison([rep_hold_short, rep_hold], [rep_cand_short, rep_cand])
     assert cmp_direct["equal_effective_control_steps"]["overlap_valid"] is True
-    assert cmp_direct["equal_gpu_wall_s"]["overlap_valid"] is False
+    cmp_disjoint = summarize_equal_budget_comparison([rep_hold], [rep_cand])
+    assert cmp_disjoint["equal_gpu_wall_s"]["overlap_valid"] is False
     json.dumps(cmp_res, allow_nan=False)
     json.dumps(cmp_direct, allow_nan=False)
+    json.dumps(cmp_disjoint, allow_nan=False)
+
+
+# ---------------------------------------------------------------------------
+# 7. Reviewer Reproducer 1: Layered Work-Order Fingerprints, Slew Drift & Unit Records
+# ---------------------------------------------------------------------------
+def test_repro1_layered_work_order_fingerprints_slew_drift_and_unit_records() -> None:
+    # A. Declarative single field-layer registry sanity
+    assert len(WORK_ORDER_FACT_FIELDS) >= 10
+    layers_seen = {f.layer for f in WORK_ORDER_FACT_FIELDS}
+    assert layers_seen == {"physical", "controller_view", "both"}
+    assert len({f.name for f in WORK_ORDER_FACT_FIELDS}) == len(WORK_ORDER_FACT_FIELDS)
+
+    # B. Exact Reviewer Reproducer 1: p.ws[0]["slew"] 0.10 vs 0.05 MUST yield distinct layered & combined IDs!
+    def _compile_with_slew(slew_val: float):
+        p = build_admission_single_loop()
+        p.ws[0]["slew"] = slew_val
+        b = build_mech(
+            1,
+            plants=[p],
+            seed=558,
+            dims="compact",
+            nseg=1,
+            quiet=True,
+            permute_slots=False,
+            pace_range=(1.0, 1.0),
+        )
+        rec = WorkOrderRecipe(
+            partition_family="single_loop",
+            partition_topology="single",
+            split="dev",
+            wiring_modes=("all_direct",),
+            plan_steps=32,
+            fixed_nseg=1,
+            readback_modes=("normal",),
+        )
+        return compile_work_order(b, rec, seed=558, calm_reset=True)
+
+    wo_a = _compile_with_slew(0.10)
+    wo_b = _compile_with_slew(0.05)
+
+    assert wo_a.verify_integrity() is True
+    assert wo_b.verify_integrity() is True
+    assert wo_a.physical_task_id != wo_b.physical_task_id
+    assert wo_a.controller_view_id != wo_b.controller_view_id
+    assert wo_a.work_order_id != wo_b.work_order_id
+    assert wo_a.unit_physical_task_ids != wo_b.unit_physical_task_ids
+    assert wo_a.unit_controller_view_ids != wo_b.unit_controller_view_ids
+
+    # Confirm actual tick-28 trajectory & loss diverge between slew=0.10 and slew=0.05
+    st_a, st_b = wo_a.initial_state.clone(), wo_b.initial_state.clone()
+    act_push = torch.full((1, wo_a.batch.nmv), 0.5, dtype=wo_a.batch.dtype)
+    for k in range(29):
+        st_a, out_a = step(wo_a.batch, st_a, act_push if k < 4 else torch.zeros_like(act_push), k, calm=True)
+        st_b, out_b = step(wo_b.batch, st_b, act_push if k < 4 else torch.zeros_like(act_push), k, calm=True)
+    assert abs(float(st_a.xv[0, 0].item()) - float(st_b.xv[0, 0].item())) > 1e-3
+
+    # C. Post-compile mutation detection in verify_integrity() across physical & controller_view tensors
+    wo_mut_slew = wo_a.select_units([0])
+    wo_mut_slew.batch.c["slew"][0, 0] = 0.05
+    with pytest.raises(ValueError, match="physical_task_id mismatch"):
+        wo_mut_slew.verify_integrity()
+
+    wo_mut_state = wo_a.select_units([0])
+    wo_mut_state.initial_state.yt = wo_mut_state.initial_state.yt + 0.01
+    with pytest.raises(ValueError, match="physical_task_id mismatch"):
+        wo_mut_state.verify_integrity()
+
+    wo_mut_rb = wo_a.select_units([0])
+    assert wo_mut_rb.batch.wiring_spec is not None and wo_mut_rb.batch.wiring_spec.readback_spec is not None
+    wo_mut_rb.batch.wiring_spec.readback_spec.mode[0, 0] = READBACK_MODE_NONE
+    with pytest.raises(ValueError, match="controller_view_id mismatch"):
+        wo_mut_rb.verify_integrity()
+
+    # D. Strict layer separation: view-only readback change keeps physical_task_id IDENTICAL while changing controller_view_id!
+    wo_norm = clone_paired_work_order(wo_a, readback_mode="normal", calm_reset=True)
+    wo_none = clone_paired_work_order(wo_a, readback_mode="none", calm_reset=True)
+    assert wo_norm.verify_integrity() is True and wo_none.verify_integrity() is True
+    assert wo_norm.physical_task_id == wo_none.physical_task_id
+    assert wo_norm.controller_view_id != wo_none.controller_view_id
+    assert wo_norm.work_order_id != wo_none.work_order_id
+
+    # E. Per-unit fingerprint invariance across select_units / split_buckets & freezable to_unit_records()
+    p_vrf = build_vapor_recomp_flash()
+    b_vrf = build_mech(
+        4, plants=[p_vrf], seed=5588, dims="compact", nseg=1, quiet=True, permute_slots=False, pace_range=(1.0, 1.0)
+    )
+    wo_multi = compile_work_order(
+        b_vrf,
+        WorkOrderRecipe(
+            partition_family="vapor_recomp_flash",
+            partition_topology="flash_mvr",
+            split="dev",
+            wiring_modes=("all_direct", "mixed_direct_sp"),
+            plan_steps=16,
+            fixed_nseg=1,
+            readback_modes=("normal", "none", "stale", "delayed"),
+        ),
+        seed=5588,
+        calm_reset=True,
+    )
+    order = [2, 0, 3, 1]
+    bks = wo_multi.split_buckets([2, 2], order=order)
+    assert all(bk.verify_integrity() for bk in bks)
+    assert bks[0].unit_physical_task_ids == (wo_multi.unit_physical_task_ids[2], wo_multi.unit_physical_task_ids[0])
+    assert bks[0].unit_controller_view_ids == (
+        wo_multi.unit_controller_view_ids[2],
+        wo_multi.unit_controller_view_ids[0],
+    )
+
+    records = wo_multi.to_unit_records()
+    assert isinstance(records, tuple) and len(records) == 4
+    encoded = json.dumps(records, allow_nan=False)
+    assert wo_multi.work_order_id in encoded
+    for u, rec_u in enumerate(records):
+        assert rec_u["unit_idx"] == u
+        assert rec_u["physical_task_id"] == wo_multi.physical_task_id
+        assert rec_u["controller_view_id"] == wo_multi.controller_view_id
+        assert rec_u["work_order_id"] == wo_multi.work_order_id
+        assert rec_u["unit_physical_task_id"] == wo_multi.unit_physical_task_ids[u]
+        assert rec_u["unit_controller_view_id"] == wo_multi.unit_controller_view_ids[u]
+        for req_sec in (
+            "equation_and_solver",
+            "ranges_and_slew",
+            "targets",
+            "regime",
+            "clocks",
+            "handover_state",
+            "in_flight_queue",
+        ):
+            assert req_sec in rec_u
+
+
+# ---------------------------------------------------------------------------
+# 8. Reviewer Reproducer 2: Independent Readback (Zero Family Leakage) & Cross-Matrix
+# ---------------------------------------------------------------------------
+def test_repro2_independent_readback_zero_family_leakage_and_cross_matrix(tmp_path: Path) -> None:
+    # A. Backward compatibility: default independent_readback=False emits exact OBS_KEYS_V3 (zero drift!)
+    b_leg = build_prior(4, family="standard_v2", seed=1234, dims=(4, 3), quiet=True)
+    assert "rb_mode" not in b_leg.c
+    obs_leg = observe(b_leg, reset(b_leg, calm=True), 0)
+    assert set(obs_leg.keys()) == set(OBS_KEYS_V3)
+
+    # B. Exact Reviewer Reproducer 2: independent_readback=True across ALL 14 linear families -> ZERO family leakage!
+    assert len(FAMILIES) == 14
+    known_units_by_fam: dict[str, int] = {}
+    mode_counts_by_fam: dict[str, dict[int, int]] = {}
+    for fam in FAMILIES:
+        b_fam = build_prior(16, family=fam, seed=1234, dims=(4, 3), quiet=True, independent_readback=True)
+        st_fam = reset(b_fam, calm=True)
+        obs_fam = observe(b_fam, st_fam, 0)
+        assert "mv_actual" in obs_fam and "mv_actual_known" in obs_fam and "mv_actual_age" in obs_fam
+        mvm = b_fam.c["mvm"] > 0.5
+        known_u = int(((obs_fam["mv_actual_known"] > 0.5) & mvm).any(dim=-1).sum().item())
+        known_units_by_fam[fam] = known_u
+        modes_list = b_fam.c["rb_mode"][mvm].tolist()
+        mode_counts_by_fam[fam] = {m: modes_list.count(m) for m in (0, 1, 2, 3)}
+        # Every family MUST expose readback independently of CapSpec (no 0/208 exclusivity!)
+        assert known_u >= 8, f"Family {fam} leaked readback absence: only {known_u}/16 units had known readback"
+        for m_id in (READBACK_MODE_NORMAL, READBACK_MODE_NONE, READBACK_MODE_STALE, READBACK_MODE_DELAYED):
+            assert mode_counts_by_fam[fam][m_id] > 0, f"Family {fam} missing readback mode {m_id}"
+
+    # constraint_conflict_cascade MUST NOT have privileged readback visibility vs standard_v2!
+    assert known_units_by_fam["constraint_conflict_cascade"] == known_units_by_fam["standard_v2"]
+    assert mode_counts_by_fam["constraint_conflict_cascade"] == mode_counts_by_fam["standard_v2"]
+
+    # C. Pure-tensor ReadbackSpec (normal/none/stale/delayed) semantics + freeze_pack lossless round-trip + 0-drift when None
+    b_raw = build_prior(1, seed=5590, dims=(4, 4), quiet=True, permute_slots=False)
+    b_raw.c["mvm"][:] = 1.0
+    ch_specs = [
+        ChannelWiringSpec(
+            mv_idx=j,
+            physical_device_id=f"RB_DEV_{j}",
+            write_tag=f"RB{j}.CMD",
+            write_unit="%",
+            role="direct_actuator",
+            write_scale=100.0,
+        )
+        for j in range(4)
+    ]
+    b_no_rb = compile_wiring_recipe(b_raw, ch_specs, readback_spec=None)
+    pd_no_rb = b_no_rb.wiring_spec.to_pack_dict()
+    assert not any("readback_spec" in k for k in pd_no_rb["tensors"])
+    assert "readback_spec_ring_depth" not in pd_no_rb["meta"]
+
+    rb_spec = ReadbackSpec.from_modes(
+        [["normal", "none", "stale", "delayed"]],
+        delay_ticks=2,
+        stale_period_ticks=5,
+        device=b_raw.device,
+    )
+    b_rb = compile_wiring_recipe(b_raw, ch_specs, readback_spec=rb_spec)
+    pack_path = tmp_path / "rb_spec_pack.npz"
+    entry = freeze_pack(b_rb, pack_path, suite_name="rb-spec")
+    thawed, _ = thaw_pack(pack_path, expected_sha256=entry["sha256"])
+    b_rb_thaw = thawed[0]
+    assert b_rb_thaw.wiring_spec is not None and b_rb_thaw.wiring_spec.readback_spec == rb_spec
+
+    st_rb = reset(b_rb_thaw, calm=True)
+    xv_hist: list[torch.Tensor] = [st_rb.xv[0].clone()]
+    for k in range(6):
+        obs_k = observe(b_rb_thaw, st_rb, k)
+        # ch0 normal: known=1, age=0
+        assert float(obs_k["mv_actual_known"][0, 0].item()) == 1.0
+        assert float(obs_k["mv_actual_age"][0, 0].item()) == 0.0
+        # ch1 none: known=0, age=0
+        assert float(obs_k["mv_actual_known"][0, 1].item()) == 0.0
+        assert float(obs_k["mv_actual_age"][0, 1].item()) == 0.0
+        # ch2 stale (period=5): known=1, starts stale at handover (age=1), increments 1..5 then refreshes to 0 at k=5
+        assert float(obs_k["mv_actual_known"][0, 2].item()) == 1.0
+        expected_stale_age = float(k + 1) if k < 5 else 0.0
+        assert float(obs_k["mv_actual_age"][0, 2].item()) == expected_stale_age
+        # ch3 delayed (delay=2): known=1, age=min(k, 2)
+        assert float(obs_k["mv_actual_known"][0, 3].item()) == 1.0
+        assert float(obs_k["mv_actual_age"][0, 3].item()) == float(min(k, 2))
+        st_rb, _ = step(b_rb_thaw, st_rb, torch.full((1, 4), 0.25, dtype=b_raw.dtype), k, calm=True)
+        xv_hist.append(st_rb.xv[0].clone())
+
+    # D. Crossed-matrix acceptance helper: 4 readback x 3 fault x 5 wiring = 60 cells!
+    xmat = run_readback_fault_cross_matrix(n_units=1, horizon_steps=16, substeps=4)
+    assert xmat["schema"] == ADMISSION_SCHEMA
+    assert xmat["n_cells"] == len(READBACK_CROSS_MODES) * len(FAULT_CROSS_MODES) * len(WIRING_CROSS_MODES) == 60
+    assert xmat["summary"]["all_wiring_modes_device_auth_consistent"] is True
+    assert xmat["summary"]["bumpless_all_in_spec"] is True
+    assert xmat["summary"]["bumpless_total_trips"] == 0
+    for wm in WIRING_CROSS_MODES:
+        w_info = xmat["by_wiring_mode"][wm]
+        assert w_info["n_cells"] == 12
+        assert w_info["fixed_device_and_auth_consistent"] is True
+        assert w_info["bumpless_all_in_spec"] is True
+        assert float(w_info["bumpless_max_first_tick_delta"]) <= 1e-6
+        assert w_info["bumpless_total_trips"] == 0
+        # Real-disturbance closed-loop readback benefit on BOTH constrained and recovery!
+        assert float(w_info["readback_benefit_normal_vs_none_constrained"]) > 0.0
+        assert float(w_info["readback_benefit_normal_vs_none_recovery"]) > 0.0
+    assert float(xmat["by_readback_mode"]["normal"]["readback_known_rate"]) == pytest.approx(1.0)
+    assert float(xmat["by_readback_mode"]["none"]["readback_known_rate"]) == pytest.approx(0.0)
+    assert float(xmat["by_readback_mode"]["stale"]["readback_mean_age_ticks"]) > 0.0
+    assert float(xmat["by_readback_mode"]["delayed"]["readback_mean_age_ticks"]) > 0.0
+    assert float(xmat["by_readback_mode"]["normal"]["disturbance_mean_loss"]) < float(
+        xmat["by_readback_mode"]["none"]["disturbance_mean_loss"]
+    )
+    json.dumps(xmat, allow_nan=False)
+
+
+# ---------------------------------------------------------------------------
+# 9. Reviewer Reproducer 3: Writable Insufficient-Info Pairs, 4-Count Metering,
+#    Matched-Continuation should_switch & Untruncated Recovery Auditing
+# ---------------------------------------------------------------------------
+def test_repro3_admission_writable_pairs_4meters_matched_continuation_and_untruncated_recovery() -> None:
+    dev_pack = build_admission_dev_pack(n_units_per_scenario=2, horizon_steps=16)
+    blind_pack = build_admission_heldout_blind_pack(n_units_per_scenario=2, horizon_steps=16)
+
+    def _simple_p_ctl(obs: dict[str, torch.Tensor]) -> torch.Tensor:
+        err = (obs["cv_target"] - obs["cv_value"]) * obs["cv_is_tracked"] * obs["cv_known"]
+        drive = torch.einsum("bc,bcm->bm", err, obs["pairing"]) * obs["gain_sign"]
+        return (0.12 * drive).clamp(-0.5, 0.5) * obs.get("mv_issue_eligible", obs["mv_mask"])
+
+    def _wrong_sign_ctl(obs: dict[str, torch.Tensor]) -> torch.Tensor:
+        return -_simple_p_ctl(obs)
+
+    # A. 4 separate explicit step/receipt meters (pure eval rl_updated_steps == 0; RL ledger populates independently)
+    rep_dev = evaluate_admission_pack(dev_pack, _simple_p_ctl, horizon_steps=16)
+    rep_blind = evaluate_admission_pack(blind_pack, _simple_p_ctl, horizon_steps=16)
+    ledger_map = {sc.scenario_id: 7 for sc in dev_pack}
+    rep_dev_rl = evaluate_admission_pack(dev_pack, _simple_p_ctl, horizon_steps=16, rl_ledger=ledger_map)
+
+    assert rep_dev["rl_updated_steps"] == 0
+    assert rep_dev_rl["rl_updated_steps"] == 7 * len(dev_pack)
+    assert rep_dev_rl["planned_steps"] == rep_dev["planned_steps"]
+    assert rep_dev_rl["alive_writable_decision_steps"] == rep_dev["alive_writable_decision_steps"]
+    assert rep_dev_rl["settled_received_steps"] == rep_dev["settled_received_steps"]
+    assert rep_dev["effective_control_steps"] == rep_dev["alive_writable_decision_steps"]
+    assert rep_dev["planned_steps"] > rep_dev["alive_writable_decision_steps"]
+
+    # B. Strict separation of `reject_write_unconfirmed` (0 writable steps!) vs genuine writable `insufficient_public_info` pairs!
+    for pack, rep in ((dev_pack, rep_dev), (blind_pack, rep_blind)):
+        sc_by_id = {sc.scenario_id: sc for sc in pack}
+        rej_rows = [s for s in rep["scenarios"] if s["consequence_class"] == "reject_write_unconfirmed"]
+        ii_rows = [s for s in rep["scenarios"] if s["consequence_class"] == "insufficient_public_info"]
+        assert len(rej_rows) >= 1 and len(ii_rows) >= 2
+
+        for r_row in rej_rows:
+            assert r_row["planned_steps"] > 0
+            assert r_row["alive_writable_decision_steps"] == 0
+            assert r_row["effective_control_steps"] == 0
+            assert r_row["settled_received_steps"] == 0
+            assert r_row["factual_summary"]["valid_window_ticks"] == 0
+            assert r_row["factual_summary"]["packets_sent_count"] == 0
+
+        for ii_row in ii_rows:
+            assert ii_row["alive_writable_decision_steps"] > 0
+            assert ii_row["factual_summary"]["valid_window_ticks"] > 0
+            assert ii_row["pair_group_id"] is not None and ii_row["pair_member"] in ("A", "B")
+
+        assert len(rep["pair_diagnostics"]) >= 1
+        for pg_id, pd in rep["pair_diagnostics"].items():
+            assert pd["same_controller_view_id"] is True
+            assert pd["distinct_physical_task_id"] is True
+            assert pd["handover_obs_max_abs_diff"] == 0.0
+            assert pd["first_action_max_abs_diff"] == 0.0
+            assert pd["writable_decision_steps_A"] > 0 and pd["writable_decision_steps_B"] > 0
+
+            # Verify bit-identical multi-tick zero-action prefix AND opposite optimal actions on A vs B!
+            sc_a = sc_by_id[pd["scenario_A"]]
+            sc_b = sc_by_id[pd["scenario_B"]]
+            st_a, st_b = sc_a.work_order.initial_state.clone(), sc_b.work_order.initial_state.clone()
+            z_act = torch.zeros((sc_a.work_order.n_units, sc_a.work_order.batch.nmv), dtype=sc_a.work_order.batch.dtype)
+            for k in range(3):
+                oa = observe(sc_a.work_order.batch, st_a, k, unpaired=sc_a.blind_unpaired)
+                ob = observe(sc_b.work_order.batch, st_b, k, unpaired=sc_b.blind_unpaired)
+                for ok in oa:
+                    if k == 0:
+                        assert torch.equal(oa[ok], ob[ok]), f"Handover obs {ok} diverged at k=0 for {pg_id}"
+                    else:
+                        max_d = float((oa[ok].to(torch.float64) - ob[ok].to(torch.float64)).abs().max().item())
+                        assert max_d <= 1e-5, f"Prefix obs {ok} diverged by {max_d} at k={k} for {pg_id}"
+                st_a, _ = step(sc_a.work_order.batch, st_a, z_act, k, calm=True)
+                st_b, _ = step(sc_b.work_order.batch, st_b, z_act, k, calm=True)
+
+            # Single-step probe with +0.5 vs -0.5 on A vs B: optimal direction MUST be opposite!
+            def _probe_loss(sc_x, sgn: float) -> float:
+                st_x = sc_x.work_order.initial_state.clone()
+                tot = 0.0
+                for k in range(10):
+                    a_x = torch.full(
+                        (sc_x.work_order.n_units, sc_x.work_order.batch.nmv),
+                        sgn if k == 0 else 0.0,
+                        dtype=sc_x.work_order.batch.dtype,
+                    )
+                    st_x, out_x = step(sc_x.work_order.batch, st_x, a_x, k, calm=True)
+                    tot += float(out_x.loss.mean().item())
+                return tot / 10.0
+
+            la_pos, la_neg = _probe_loss(sc_a, 0.5), _probe_loss(sc_a, -0.5)
+            lb_pos, lb_neg = _probe_loss(sc_b, 0.5), _probe_loss(sc_b, -0.5)
+            assert (la_pos < la_neg) == (lb_neg < lb_pos), (
+                f"Expected opposite optimal action signs for {pg_id}: A=({la_pos:.4f},{la_neg:.4f}) B=({lb_pos:.4f},{lb_neg:.4f})"
+            )
+
+    # C. Matched-continuation single-step / comparable-budget `should_switch` + `first_step_agreement`
+    sc_sw = next(sc for sc in dev_pack if sc.scenario_id == "dev_t1_single_loop_should_switch_joint")
+    rep_good = evaluate_admission_pack([sc_sw], _simple_p_ctl, horizon_steps=16)
+    rep_bad = evaluate_admission_pack([sc_sw], _wrong_sign_ctl, horizon_steps=16)
+    rep_ref_match = evaluate_admission_pack([sc_sw], _simple_p_ctl, reference_controller=_simple_p_ctl, horizon_steps=16)
+    rep_ref_opp = evaluate_admission_pack([sc_sw], _wrong_sign_ctl, reference_controller=_simple_p_ctl, horizon_steps=16)
+
+    mc_good = rep_good["scenarios"][0]["matched_continuation"]
+    mc_bad = rep_bad["scenarios"][0]["matched_continuation"]
+    assert mc_good["applicable"] is True
+    assert mc_good["cand_cmd_tv"] == pytest.approx(mc_good["opp_cmd_tv"], rel=1e-6, abs=1e-9)
+    assert mc_good["cand_actual_actuator_travel"] > 0.0 and mc_good["opp_actual_actuator_travel"] > 0.0
+    assert mc_good["comparable_budget_gap"] > 0.0
+    assert mc_bad["comparable_budget_gap"] < 0.0
+    assert rep_good["scenarios"][0]["first_step_agreement"] == pytest.approx(1.0)
+    assert rep_bad["scenarios"][0]["first_step_agreement"] == pytest.approx(0.0)
+    assert rep_ref_match["scenarios"][0]["first_step_agreement"] == pytest.approx(1.0)
+    assert rep_ref_opp["scenarios"][0]["first_step_agreement"] == pytest.approx(0.0)
+
+    # D. Exact Reviewer Reproducer 3 (Truncated Recovery Window): header3 at horizon_steps == event_end_step == 7!
+    sc_hdr = next(sc for sc in dev_pack if sc.tier == "tier2_in_domain_header3" and sc.consequence_class == "should_switch")
+    assert sc_hdr.event_end_step == 7
+    rep_trunc = evaluate_admission_pack([sc_hdr], _simple_p_ctl, horizon_steps=sc_hdr.event_end_step)
+    s_tr = rep_trunc["scenarios"][0]
+    assert s_tr["windows"]["recovery"] == {
+        "start_step": 7,
+        "end_step": 7,
+        "n_ticks": 0,
+        "status": "unobserved",
+        "loss": None,
+        "ref_loss": None,
+        "decision_gap": None,
+        "loss_ratio": None,
+    }
+    assert s_tr["recovery_status"] == "unobserved"
+    assert s_tr["recovery_time_s"] is None
+    assert s_tr["sustained_in_band_recovery"] is None
+    assert s_tr["end_of_shift_stable"] is None
+    json.dumps(rep_trunc, allow_nan=False)
+
+    # E. Non-truncated recovery: recovery_time_s >= dt_s (NEVER bogus 0.0!) AND separate sustained_in_band_recovery vs end_of_shift_stable!
+    sc_hold_ok = next(sc for sc in dev_pack if sc.scenario_id == "dev_t1_single_loop_hold_ok")
+    rep_ok = evaluate_admission_pack([sc_hold_ok], controller=None, horizon_steps=16)
+    s_ok = rep_ok["scenarios"][0]
+    assert s_ok["recovery_status"] == "recovered"
+    assert s_ok["recovery_time_s"] is not None and s_ok["recovery_time_s"] >= s_ok["dt_s"]
+    assert s_ok["sustained_in_band_recovery"] is True
+    assert s_ok["end_of_shift_stable"] is True
+
+    # Late-shift destabilizer controller: stays calm after event_end_step (achieving sustained_in_band_recovery=True),
+    # then slams actuator near end of shift -> end_of_shift_stable=False! Proves the 2 fields are genuinely separate!
+    class _LateDestabilizer:
+        def __init__(self) -> None:
+            self._k = 0
+
+        def reset(self, spec) -> None:
+            self._k = 0
+
+        def act(self, obs: dict[str, torch.Tensor]) -> torch.Tensor:
+            t = self._k
+            self._k += 1
+            if t >= 11:
+                return torch.ones_like(obs["mv_pos"]) * obs["mv_mask"]
+            return torch.zeros_like(obs["mv_pos"])
+
+    rep_split = evaluate_admission_pack([sc_hold_ok], controller=_LateDestabilizer(), horizon_steps=16)
+    s_sp = rep_split["scenarios"][0]
+    assert s_sp["recovery_status"] == "recovered"
+    assert s_sp["sustained_in_band_recovery"] is True
+    assert s_sp["end_of_shift_stable"] is False
+    json.dumps(rep_split, allow_nan=False)
