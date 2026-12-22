@@ -1,0 +1,2135 @@
+"""AIO M.5 Pure-Neural Universal APC Architecture (`M5Policy`) + Train-Only Aux/Critic Modules.
+
+Solves all 6 empirically proven bottlenecks of AIO M.4 (`DirectPolicy`):
+  1. Consumes versioned `aio.m5.obs_contract/v2` (`ObsV2Step`) preserving true zone stiffness,
+     smooth `symlog`, causal `is_flat` frozen-sensor scores, and `act_slip` valve health.
+  2. Gapless 15-bin (`1..128`) persistent dual-EMA + quadratic excitation-gated pair memory
+     correlating BOTH `dy` (self-regulating) AND `d2y` (integrating) with lagged `du` bins,
+     completely eliminating `t=128..255` amnesia and lag>64 blind spots.
+  3. Per-tick O(1) `CascadedMultiScaleMemory` (`tau = 2, 8, 32`) + shared 1-layer per-channel
+     `GRUCell` + per-tick learned in-flight MV pipeline injection into CVs (zero refresh blind spots).
+  4. Pure-neural MIMO decorrelation via `NeuralMVGram` (`MV x MV` co-movement EMA) + Pairformer
+     `AxialPairMix` blocks + optional 128-tick patched Temporal/Spatial Transformer.
+  5. Scale-invariant multi-head softmax CV<->MV routing (Log-N temperature + RMSNorm) + plant-wide
+     max/mean alarm + 2-step pure-neural action refinement + smooth learned amplitude brake (NO hard
+     `deadband=0.10` paralysis!) + bounded per-MV `log_std` (`sigma in [0.15, 0.35]`).
+  6. Cleanly separable train-only `M5AuxSysIDHeads` & `M5PrivilegedCritic` that are 100% stripped
+     at checkpoint export (`export_deploy_state_dict`) so deployed `M5Policy` has ZERO aux/critic
+     weights and ZERO privileged inputs.
+
+Constitutional deployment guarantees:
+  - 100% pure neural network forward pass at deploy: ZERO PID, ZERO Smith predictor, ZERO analytical
+    gain matrix, ZERO online QP/MPC/RLS solver.
+  - ZERO references to `ProcessBatch`, `SimState`, `ExternalPlantSpec`, `price`, or `work_order`.
+  - Exact `S_C x S_M` permutation equivariance (zero channel index embeddings).
+  - ZERO `.item()`, `.nonzero()`, `.cpu()`, or `.tolist()` in forward; Blackwell G4 BF16 &
+    `torch.compile` friendly; exact `< 1e-5` (FP32) step-vs-sequence replay parity.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass
+from typing import Any, Mapping, Optional, Union
+
+import torch
+from torch import nn
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
+
+from aio.m4.obs_v2 import F_CV_V2, F_MV_V2, F_PRIOR_V2, ObsV2Step, symlog
+
+# Gapless 15-bin log-spaced causal lag partition covering EVERY integer lag 1..128 (zero blind gaps!).
+W_PIPE: int = 128
+LAG_BINS_V5: tuple[tuple[int, int], ...] = (
+    (1, 1),
+    (2, 2),
+    (3, 3),
+    (4, 4),
+    (5, 6),
+    (7, 8),
+    (9, 12),
+    (13, 16),
+    (17, 24),
+    (25, 32),
+    (33, 48),
+    (49, 64),
+    (65, 84),
+    (85, 106),
+    (107, 128),
+)
+N_LAG_BINS: int = len(LAG_BINS_V5)  # 15
+
+# Raw pair belief feature width:
+#   fast_corr (30) + slow_corr (30) + excit_corr (30) + excit_gain (30) + excit_conf (15) = 135
+_PAIR_STAT_DIM: int = 4 * (2 * N_LAG_BINS) + N_LAG_BINS  # 135
+_HIST_TOKEN_DIM: int = max(F_CV_V2, F_MV_V2)  # 25
+_URG_FEAT_DIM: int = 8  # err_eff, viol_lo, viol_hi, dy_innov, d2y_innov, is_flat, log_stiff, cv_weight
+
+# Named model tiers:
+#   (d_ch, d_edge, n_temp, n_space, n_axial, heads, d_gram, n_refine)
+M5_SIZES: dict[str, tuple[int, int, int, int, int, int, int, int]] = {
+    "tiny": (104, 48, 1, 1, 2, 4, 16, 2),
+    "small": (272, 128, 2, 2, 2, 8, 32, 2),
+    "medium": (448, 192, 3, 3, 2, 7, 32, 2),
+    "large": (640, 256, 4, 4, 2, 10, 48, 2),
+}
+
+_FORBIDDEN_DEPLOY_FRAGMENTS: tuple[str, ...] = (
+    "aux_heads",
+    "critic",
+    "privileged",
+    "sysid",
+)
+
+
+def lag_to_bin_index(lag: int) -> int:
+    """Map an integer dead-time lag `1..128` to its 0-indexed gapless bin in `0..14`."""
+    lv = max(1, min(W_PIPE, int(lag)))
+    for idx, (lo, hi) in enumerate(LAG_BINS_V5):
+        if lo <= lv <= hi:
+            return idx
+    return N_LAG_BINS - 1
+
+
+def _build_lag_bin_matrix() -> torch.Tensor:
+    """Build `(W_PIPE, N_LAG_BINS)` variance-normalized (`1/sqrt(width)`) lag-bin projection."""
+    mat = torch.zeros((W_PIPE, N_LAG_BINS), dtype=torch.float32)
+    for bi, (lo, hi) in enumerate(LAG_BINS_V5):
+        width = float(hi - lo + 1)
+        mat[lo - 1 : hi, bi] = 1.0 / math.sqrt(width)
+    return mat
+
+
+class RMSNorm(nn.Module):
+    """Lightweight FP32-safe Root-Mean-Square normalization (torch.compile & BF16 friendly)."""
+
+    def __init__(self, dim: int, eps: float = 1e-5) -> None:
+        super().__init__()
+        self.eps = float(eps)
+        self.weight = nn.Parameter(torch.ones(int(dim)))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (xf * inv).to(x.dtype) * self.weight
+
+
+@dataclass(frozen=True)
+class M5Config:
+    """Immutable architectural configuration for AIO M.5 (`M5Policy`)."""
+
+    size: str = "small"
+    window: int = 128
+    patch: int = 8
+    refresh: int = 8
+    deadband: float = 0.0
+    sigma_min: float = 0.15
+    sigma_max: float = 0.35
+    use_temporal_transformer: bool = True
+    gamma_fast: float = 0.88
+    gamma_slow: float = 0.988
+    excit_alpha: float = 0.015
+    excit_ref: float = 0.15
+    grad_ckpt: bool = False
+    n_refine_steps: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if self.size not in M5_SIZES:
+            raise ValueError(f"Unsupported size={self.size!r}; expected one of {tuple(M5_SIZES)}")
+        if not isinstance(self.window, int) or isinstance(self.window, bool) or self.window < 16:
+            raise ValueError(f"window must be int >= 16, got {self.window!r}")
+        if not isinstance(self.patch, int) or isinstance(self.patch, bool) or self.patch < 1 or self.window % self.patch != 0:
+            raise ValueError(f"patch must divide window={self.window}, got {self.patch!r}")
+        if not isinstance(self.refresh, int) or isinstance(self.refresh, bool) or self.refresh < 1:
+            raise ValueError(f"refresh must be int >= 1, got {self.refresh!r}")
+        if not (math.isfinite(self.deadband) and 0.0 <= self.deadband < 0.8):
+            raise ValueError(f"deadband must be in [0, 0.8), got {self.deadband!r}")
+        if not (0.01 <= self.sigma_min < self.sigma_max <= 1.0):
+            raise ValueError(f"Expected 0.01 <= sigma_min < sigma_max <= 1.0, got ({self.sigma_min}, {self.sigma_max})")
+        if not (0.0 < self.gamma_fast < 1.0 and 0.0 < self.gamma_slow < 1.0):
+            raise ValueError(f"gamma_fast/gamma_slow must be in (0, 1), got ({self.gamma_fast}, {self.gamma_slow})")
+        if not (0.0 < self.excit_alpha <= 0.5 and self.excit_ref > 0.0):
+            raise ValueError(f"Invalid excit params ({self.excit_alpha}, {self.excit_ref})")
+        if self.n_refine_steps is not None:
+            if not isinstance(self.n_refine_steps, int) or isinstance(self.n_refine_steps, bool) or self.n_refine_steps < 1:
+                raise ValueError(f"n_refine_steps must be None or int >= 1, got {self.n_refine_steps!r}")
+
+    @property
+    def dims(self) -> tuple[int, int, int, int, int, int, int, int]:
+        d_ch, d_edge, n_temp, n_space, n_axial, heads, d_gram, n_ref = M5_SIZES[self.size]
+        eff_ref = n_ref if self.n_refine_steps is None else self.n_refine_steps
+        return d_ch, d_edge, n_temp, n_space, n_axial, heads, d_gram, eff_ref
+
+    @property
+    def d_ch(self) -> int:
+        return self.dims[0]
+
+    @property
+    def d_edge(self) -> int:
+        return self.dims[1]
+
+    @property
+    def d_gram(self) -> int:
+        return self.dims[6]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Union[Mapping[str, Any], M5Config]) -> M5Config:
+        if isinstance(data, cls):
+            return data
+        if not isinstance(data, Mapping):
+            raise TypeError(f"Expected Mapping or M5Config, got {type(data).__name__}")
+        raw_nr = data.get("n_refine_steps", None)
+        return cls(
+            size=str(data.get("size", cls.size)),
+            window=int(data.get("window", cls.window)),
+            patch=int(data.get("patch", cls.patch)),
+            refresh=int(data.get("refresh", cls.refresh)),
+            deadband=float(data.get("deadband", cls.deadband)),
+            sigma_min=float(data.get("sigma_min", cls.sigma_min)),
+            sigma_max=float(data.get("sigma_max", cls.sigma_max)),
+            use_temporal_transformer=bool(data.get("use_temporal_transformer", cls.use_temporal_transformer)),
+            gamma_fast=float(data.get("gamma_fast", cls.gamma_fast)),
+            gamma_slow=float(data.get("gamma_slow", cls.gamma_slow)),
+            excit_alpha=float(data.get("excit_alpha", cls.excit_alpha)),
+            excit_ref=float(data.get("excit_ref", cls.excit_ref)),
+            grad_ckpt=bool(data.get("grad_ckpt", cls.grad_ckpt)),
+            n_refine_steps=None if raw_nr is None else int(raw_nr),
+        )
+
+
+@dataclass
+class M5State:
+    """Persistent causal memory state for `M5Policy` (O(1) per-tick update, zero CPU sync)."""
+
+    tick: int
+    has_ctx: bool
+    du_ring: torch.Tensor          # (B, M, W_PIPE) FP32, index 0 = lag 1 (t-1), index 127 = lag 128
+    # Gapless 15-bin persistent dual-EMA + excitation-gated pair belief (2 = [dy, d2y])
+    pair_fast: torch.Tensor        # (B, C, M, 2, 15) FP32
+    u2_fast: torch.Tensor          # (B, M, 15) FP32
+    y2_fast: torch.Tensor          # (B, C, 2) FP32
+    pair_slow: torch.Tensor        # (B, C, M, 2, 15) FP32
+    u2_slow: torch.Tensor          # (B, M, 15) FP32
+    y2_slow: torch.Tensor          # (B, C, 2) FP32
+    pair_excit: torch.Tensor       # (B, C, M, 2, 15) FP32
+    u2_excit: torch.Tensor         # (B, M, 15) FP32
+    y2_excit: torch.Tensor         # (B, C, 2) FP32
+    excit_count: torch.Tensor      # (B, M, 15) FP32 cumulative MV excitation energy
+    # NeuralMVGram (MV x MV co-movement EMA)
+    gram_fast: torch.Tensor        # (B, M, M) FP32
+    gram_slow: torch.Tensor        # (B, M, M) FP32
+    gram_excit: torch.Tensor       # (B, M, M) FP32
+    gram_u2_fast: torch.Tensor     # (B, M) FP32
+    gram_u2_slow: torch.Tensor     # (B, M) FP32
+    gram_u2_excit: torch.Tensor    # (B, M) FP32
+    # Continuous per-tick multi-scale memory (tau = 2, 8, 32) & per-channel GRU hidden state
+    ms_e1: torch.Tensor            # (B, C + M, 3, d_ms) FP32
+    ms_e2: torch.Tensor            # (B, C + M, 3, d_ms) FP32
+    gru_h: torch.Tensor            # (B, C + M, d_ch) FP32
+    # Recent patched temporal history buffer (oldest -> newest)
+    hist_ring: Optional[torch.Tensor]  # (B, C + M, window, _HIST_TOKEN_DIM) FP32 or None
+    # Cached refresh-cadence context & decorrelated edge belief
+    cached_edge: torch.Tensor      # (B, C, M, d_edge) FP32
+    cached_ctx_cv: torch.Tensor    # (B, C, d_ch) FP32
+    cached_ctx_mv: torch.Tensor    # (B, M, d_ch) FP32
+
+    def clone(self) -> M5State:
+        return M5State(
+            tick=int(self.tick),
+            has_ctx=bool(self.has_ctx),
+            du_ring=self.du_ring.clone(),
+            pair_fast=self.pair_fast.clone(),
+            u2_fast=self.u2_fast.clone(),
+            y2_fast=self.y2_fast.clone(),
+            pair_slow=self.pair_slow.clone(),
+            u2_slow=self.u2_slow.clone(),
+            y2_slow=self.y2_slow.clone(),
+            pair_excit=self.pair_excit.clone(),
+            u2_excit=self.u2_excit.clone(),
+            y2_excit=self.y2_excit.clone(),
+            excit_count=self.excit_count.clone(),
+            gram_fast=self.gram_fast.clone(),
+            gram_slow=self.gram_slow.clone(),
+            gram_excit=self.gram_excit.clone(),
+            gram_u2_fast=self.gram_u2_fast.clone(),
+            gram_u2_slow=self.gram_u2_slow.clone(),
+            gram_u2_excit=self.gram_u2_excit.clone(),
+            ms_e1=self.ms_e1.clone(),
+            ms_e2=self.ms_e2.clone(),
+            gru_h=self.gru_h.clone(),
+            hist_ring=None if self.hist_ring is None else self.hist_ring.clone(),
+            cached_edge=self.cached_edge.clone(),
+            cached_ctx_cv=self.cached_ctx_cv.clone(),
+            cached_ctx_mv=self.cached_ctx_mv.clone(),
+        )
+
+    def detach(self) -> M5State:
+        return M5State(
+            tick=int(self.tick),
+            has_ctx=bool(self.has_ctx),
+            du_ring=self.du_ring.detach(),
+            pair_fast=self.pair_fast.detach(),
+            u2_fast=self.u2_fast.detach(),
+            y2_fast=self.y2_fast.detach(),
+            pair_slow=self.pair_slow.detach(),
+            u2_slow=self.u2_slow.detach(),
+            y2_slow=self.y2_slow.detach(),
+            pair_excit=self.pair_excit.detach(),
+            u2_excit=self.u2_excit.detach(),
+            y2_excit=self.y2_excit.detach(),
+            excit_count=self.excit_count.detach(),
+            gram_fast=self.gram_fast.detach(),
+            gram_slow=self.gram_slow.detach(),
+            gram_excit=self.gram_excit.detach(),
+            gram_u2_fast=self.gram_u2_fast.detach(),
+            gram_u2_slow=self.gram_u2_slow.detach(),
+            gram_u2_excit=self.gram_u2_excit.detach(),
+            ms_e1=self.ms_e1.detach(),
+            ms_e2=self.ms_e2.detach(),
+            gru_h=self.gru_h.detach(),
+            hist_ring=None if self.hist_ring is None else self.hist_ring.detach(),
+            cached_edge=self.cached_edge.detach(),
+            cached_ctx_cv=self.cached_ctx_cv.detach(),
+            cached_ctx_mv=self.cached_ctx_mv.detach(),
+        )
+
+    def normalized_pair_excit_corr(self, eps: float = 0.002) -> torch.Tensor:
+        """Return normalized persistent excitation-gated pair correlation `(B, C, M, 2, 15)` in `[-1, 1]`."""
+        denom = torch.sqrt(
+            (self.y2_excit[:, :, None, :, None] + eps)
+            * (self.u2_excit[:, None, :, None, :] + eps)
+        )
+        return (self.pair_excit / denom).clamp(-1.0, 1.0)
+
+    def reset_mask(self, reset_b: torch.Tensor) -> M5State:
+        """Zero all persistent state tensors for batch entries where `reset_b` `(B,)` is True (zero CPU sync)."""
+        rb = reset_b.to(device=self.du_ring.device, dtype=torch.bool)
+
+        def _z(t: torch.Tensor) -> torch.Tensor:
+            m = rb.reshape(rb.shape[0], *([1] * (t.ndim - 1)))
+            return torch.where(m, torch.zeros_like(t), t)
+
+        return M5State(
+            tick=int(self.tick),
+            has_ctx=bool(self.has_ctx),
+            du_ring=_z(self.du_ring),
+            pair_fast=_z(self.pair_fast),
+            u2_fast=_z(self.u2_fast),
+            y2_fast=_z(self.y2_fast),
+            pair_slow=_z(self.pair_slow),
+            u2_slow=_z(self.u2_slow),
+            y2_slow=_z(self.y2_slow),
+            pair_excit=_z(self.pair_excit),
+            u2_excit=_z(self.u2_excit),
+            y2_excit=_z(self.y2_excit),
+            excit_count=_z(self.excit_count),
+            gram_fast=_z(self.gram_fast),
+            gram_slow=_z(self.gram_slow),
+            gram_excit=_z(self.gram_excit),
+            gram_u2_fast=_z(self.gram_u2_fast),
+            gram_u2_slow=_z(self.gram_u2_slow),
+            gram_u2_excit=_z(self.gram_u2_excit),
+            ms_e1=_z(self.ms_e1),
+            ms_e2=_z(self.ms_e2),
+            gru_h=_z(self.gru_h),
+            hist_ring=None if self.hist_ring is None else _z(self.hist_ring),
+            cached_edge=_z(self.cached_edge),
+            cached_ctx_cv=_z(self.cached_ctx_cv),
+            cached_ctx_mv=_z(self.cached_ctx_mv),
+        )
+
+
+class TransformerBlock(nn.Module):
+    """Pre-RMSNorm multi-head self-attention + 4x GELU FFN residual block."""
+
+    def __init__(self, d: int, heads: int) -> None:
+        super().__init__()
+        if d % heads != 0:
+            raise ValueError(f"Width d={d} must be divisible by heads={heads}")
+        self.heads = heads
+        self.n1 = RMSNorm(d)
+        self.qkv = nn.Linear(d, 3 * d, bias=False)
+        self.out = nn.Linear(d, d, bias=False)
+        self.n2 = RMSNorm(d)
+        self.ff1 = nn.Linear(d, 4 * d)
+        self.ff2 = nn.Linear(4 * d, d)
+
+    def forward(self, x: torch.Tensor, attn_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+        b, seq, d = x.shape
+        q, k, v = (
+            self.qkv(self.n1(x))
+            .view(b, seq, 3, self.heads, d // self.heads)
+            .permute(2, 0, 3, 1, 4)
+            .unbind(0)
+        )
+        h = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask).transpose(1, 2).reshape(b, seq, d)
+        x = x + self.out(h)
+        return x + self.ff2(F.gelu(self.ff1(self.n2(x))))
+
+
+class CascadedMultiScaleMemory(nn.Module):
+    """O(1) per-tick 2-stage cascaded causal EMA (`tau = 2, 8, 32` ticks) exposing level, velocity & curvature."""
+
+    TAUS: tuple[float, float, float] = (2.0, 8.0, 32.0)
+
+    def __init__(self, d_ch: int, d_ms: int) -> None:
+        super().__init__()
+        self.d_ch = int(d_ch)
+        self.d_ms = int(d_ms)
+        self.norm = RMSNorm(self.d_ch)
+        self.in_proj = nn.Linear(self.d_ch, self.d_ms, bias=False)
+        # 3 timescales x 3 derivatives (level=e1, velocity=e1-e2, curvature=u-2*e1+e2)
+        self.out_proj = nn.Linear(9 * self.d_ms, self.d_ch, bias=False)
+        nn.init.normal_(self.out_proj.weight, std=0.02)
+
+        # Learnable decay rates initialized cleanly at tau = (2, 8, 32) ticks
+        init_logits = torch.tensor(
+            [math.log(math.exp(-1.0 / tau) / (1.0 - math.exp(-1.0 / tau))) for tau in self.TAUS],
+            dtype=torch.float32,
+        )
+        self.decay_logits = nn.Parameter(init_logits)
+
+    def gammas(self) -> torch.Tensor:
+        return torch.sigmoid(self.decay_logits.float()).clamp(0.30, 0.995)  # (3,)
+
+    def project_input(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        return self.in_proj(self.norm(x)).float() * mask.float()[..., None]
+
+    def step_from_u(
+        self,
+        u: torch.Tensor,
+        e1: torch.Tensor,
+        e2: torch.Tensor,
+        mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Single-tick update given pre-projected `u: (B, N, d_ms)` -> `(delta_h, next_e1, next_e2)`."""
+        g = self.gammas()[None, None, :, None]  # (1, 1, 3, 1)
+        u3 = u.unsqueeze(-2)  # (B, N, 1, d_ms)
+        m3 = mask.float()[:, :, None, None]
+        next_e1 = (g * e1 + (1.0 - g) * u3) * m3
+        next_e2 = (g * e2 + (1.0 - g) * next_e1) * m3
+        vel = next_e1 - next_e2
+        curv = (u3 - 2.0 * next_e1 + next_e2) * m3
+        feat = torch.cat((next_e1, vel, curv), dim=-2).flatten(-2)  # (B, N, 9 * d_ms)
+        return feat, next_e1, next_e2
+
+
+class FastGRUCell(nn.Module):
+    """Bit-exact step/sequence parity 1-layer shared per-channel GRUCell (pre-computed `ih` GEMM)."""
+
+    def __init__(self, d: int) -> None:
+        super().__init__()
+        self.d = int(d)
+        self.norm = RMSNorm(self.d)
+        self.ih = nn.Linear(self.d, 3 * self.d, bias=True)
+        self.hh = nn.Linear(self.d, 3 * self.d, bias=True)
+
+    def precompute_ih(self, x: torch.Tensor) -> torch.Tensor:
+        return self.ih(self.norm(x)).float()
+
+    def step_from_ih(self, ih: torch.Tensor, h: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """Exact FP32 GRUCell step matching single-tick and sequence scan bit-for-bit."""
+        hh = F.linear(h, self.hh.weight.float(), self.hh.bias.float())
+        i_r, i_z, i_n = ih.chunk(3, dim=-1)
+        h_r, h_z, h_n = hh.chunk(3, dim=-1)
+        r = torch.sigmoid(i_r + h_r)
+        z = torch.sigmoid(i_z + h_z)
+        n = torch.tanh(i_n + r * h_n)
+        h_next = (1.0 - z) * n + z * h
+        return h_next * mask.float()[..., None]
+
+
+class LagPoolEncoder(nn.Module):
+    """Shared-weight per-lag-bin neural encoder + multi-head cross-lag softmax pooling.
+
+    Operates on per-bin causal statistics `(B, C, M, 15, 9)` (fast/slow/excit dy & d2y corr,
+    excit gain dy & d2y, excitation confidence). Sharing weights across all 15 gapless lag
+    bins gives 15x sample efficiency and lets the network cleanly attend to the dominant
+    active lag bin (lag 1 through lag 128) without noise dilution from inactive lag bins.
+    """
+
+    BIN_FEAT_DIM: int = 9
+    _BIN_IN_DIM: int = 17  # 9 signed stats + 8 unsigned magnitudes |c_fast, c_slow, c_ex, g_ex|
+
+    def __init__(self, d_edge: int) -> None:
+        super().__init__()
+        self.d_edge = int(d_edge)
+        self.heads = 4 if (self.d_edge % 4 == 0) else 2
+        self.dh = self.d_edge // self.heads
+        # Magnitude-preserving per-bin MLP (signed + |mag| -> immediate sign, dead-bin & coupling SNR!)
+        self.bin_mlp = nn.Sequential(
+            nn.Linear(self._BIN_IN_DIM, self.d_edge),
+            nn.SiLU(),
+            nn.Linear(self.d_edge, self.d_edge),
+        )
+        self.lag_pos = nn.Parameter(torch.randn(1, 1, 1, N_LAG_BINS, self.d_edge) * 0.02)
+        self.bin_att = nn.Linear(self.d_edge, self.heads)
+        self.bin_val = nn.Linear(self.d_edge, self.d_edge, bias=False)
+
+    def forward(self, bin_stats: torch.Tensor) -> torch.Tensor:
+        # bin_stats: (B, C, M, 15, 9) -> (B, C, M, d_edge)
+        b, c, m, l_bins, _ = bin_stats.shape
+        x_in = torch.cat((bin_stats, bin_stats[..., :8].abs()), dim=-1)
+        h = self.bin_mlp(x_in) + self.lag_pos
+        logits = self.bin_att(h).float()  # (B, C, M, 15, H)
+        w = torch.softmax(logits, dim=-2).to(h.dtype)
+        v = self.bin_val(h).view(b, c, m, l_bins, self.heads, self.dh)
+        return (v * w.unsqueeze(-1)).sum(dim=3).reshape(b, c, m, self.d_edge)
+
+
+class AxialPairMix(nn.Module):
+    """Size-invariant Pairformer axial row/column + MV-Gram decorrelation block (`E: (B, C, M, d_edge)`)."""
+
+    def __init__(self, d_edge: int, d_gram: int) -> None:
+        super().__init__()
+        self.d_edge = int(d_edge)
+        self.d_gram = int(d_gram)
+        self.heads = 4 if (self.d_edge % 4 == 0) else 2
+        self.dh = self.d_edge // self.heads
+
+        self.norm = RMSNorm(self.d_edge)
+        self.row_att = nn.Linear(self.d_edge, self.heads, bias=False)
+        self.row_val = nn.Linear(self.d_edge, self.d_edge, bias=False)
+        self.col_att = nn.Linear(self.d_edge, self.heads, bias=False)
+        self.col_val = nn.Linear(self.d_edge, self.d_edge, bias=False)
+        self.logn_row = nn.Parameter(torch.tensor(0.35))
+        self.logn_col = nn.Parameter(torch.tensor(0.35))
+
+        self.mlp = nn.Sequential(
+            nn.Linear(5 * self.d_edge, 2 * self.d_edge),
+            nn.SiLU(),
+            nn.Linear(2 * self.d_edge, self.d_edge),
+        )
+        nn.init.normal_(self.mlp[-1].weight, std=0.02)
+        nn.init.zeros_(self.mlp[-1].bias)
+
+        # MV-Gram decorrelation branch: mixes E[i, l] into E[i, j] weighted by MV co-movement z_gram[j, l]
+        self.gram_att = nn.Linear(self.d_gram, self.heads, bias=False)
+        self.gram_val = nn.Linear(self.d_edge, self.d_edge, bias=False)
+        self.gram_mlp = nn.Sequential(
+            nn.Linear(3 * self.d_edge, 2 * self.d_edge),
+            nn.SiLU(),
+            nn.Linear(2 * self.d_edge, self.d_edge),
+        )
+        nn.init.normal_(self.gram_mlp[-1].weight, std=0.02)
+        nn.init.zeros_(self.gram_mlp[-1].bias)
+
+    def forward(
+        self,
+        e: torch.Tensor,
+        z_gram: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mv_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        # e: (B, C, M, d_e); z_gram: (B, M, M, d_g); cv_mask: (B, C); mv_mask: (B, M)
+        b, c, m, de = e.shape
+        h_cnt, dh = self.heads, self.dh
+        pm = (cv_mask[:, :, None] * mv_mask[:, None, :])[..., None]
+        en = self.norm(e) * pm
+
+        # 1. Row attention across MVs per CV (with Log-N temperature scaling)
+        mm_ok = (mv_mask > 0.5)[:, None, :, None]  # (B, 1, M, 1)
+        n_m = mv_mask.float().sum(dim=-1).clamp_min(1.0)
+        s_row = 1.0 + F.softplus(self.logn_row.float()) * torch.log(n_m)[:, None, None, None]
+        e_row = (self.row_att(en).float() * s_row).masked_fill(~mm_ok, -1e4)
+        w_row = torch.softmax(e_row, dim=2).to(en.dtype) * mv_mask[:, None, :, None]
+        v_row = self.row_val(en).view(b, c, m, h_cnt, dh)
+        ctx_row = (v_row * w_row.unsqueeze(-1)).sum(dim=2).reshape(b, c, 1, de).expand(b, c, m, de)
+
+        # 2. Column attention across CVs per MV (with Log-N temperature scaling)
+        cm_ok = (cv_mask > 0.5)[:, :, None, None]  # (B, C, 1, 1)
+        n_c = cv_mask.float().sum(dim=-1).clamp_min(1.0)
+        s_col = 1.0 + F.softplus(self.logn_col.float()) * torch.log(n_c)[:, None, None, None]
+        e_col = (self.col_att(en).float() * s_col).masked_fill(~cm_ok, -1e4)
+        w_col = torch.softmax(e_col, dim=1).to(en.dtype) * cv_mask[:, :, None, None]
+        v_col = self.col_val(en).view(b, c, m, h_cnt, dh)
+        ctx_col = (v_col * w_col.unsqueeze(-1)).sum(dim=1).reshape(b, 1, m, de).expand(b, c, m, de)
+
+        upd = self.mlp(torch.cat((en, ctx_row, ctx_col, en * ctx_row, en * ctx_col), dim=-1))
+
+        # 3. MV-Gram decorrelation mixing across co-moving MV partners l -> j
+        e_g = self.gram_att(z_gram).float().masked_fill(~mm_ok, -1e4)  # (B, M_j, M_l, H)
+        w_g = torch.softmax(e_g, dim=2).to(en.dtype) * mv_mask[:, None, :, None]
+        v_g = self.gram_val(en).view(b, c, m, h_cnt, dh)  # (B, C, M_l, H, dh)
+        ctx_g = torch.einsum("bclhd,bjlh->bcjhd", v_g, w_g).reshape(b, c, m, de)
+        upd = upd + self.gram_mlp(torch.cat((en, ctx_g, en * ctx_g), dim=-1))
+
+        return (e + upd) * pm
+
+
+class ActionRefinementStep(nn.Module):
+    """One pure-neural iterative action-coupling refinement round (`a -> delta_cv -> fb_mv -> a'`)."""
+
+    def __init__(self, d_ch: int, d_edge: int, d_alarm: int) -> None:
+        super().__init__()
+        self.d_ch = int(d_ch)
+        self.d_edge = int(d_edge)
+        self.heads = 4 if (self.d_ch % 4 == 0) else 2
+        self.dh = self.d_ch // self.heads
+
+        # MV -> CV tentative coupling effect projection (pure neural, zero plant formula!)
+        self.mv_prop = nn.Linear(self.d_ch + 1, self.d_ch)
+        self.m2c_att_e = nn.Linear(self.d_edge, self.heads, bias=False)
+        self.m2c_val_e = nn.Linear(self.d_edge, self.d_ch, bias=False)
+        self.m2c_logn = nn.Parameter(torch.tensor(0.35))
+        self.m2c_norm = RMSNorm(self.d_ch)
+
+        # CV residual conflict reaction
+        self.cv_resid = nn.Sequential(
+            nn.Linear(2 * self.d_ch, self.d_ch),
+            RMSNorm(self.d_ch),
+            nn.SiLU(),
+            nn.Linear(self.d_ch, self.d_ch),
+        )
+
+        # CV -> MV feedback routing (scale-invariant softmax + RMSNorm)
+        self.c2m_att_e = nn.Linear(self.d_edge, self.heads, bias=False)
+        self.c2m_att_c = nn.Linear(self.d_ch, self.heads, bias=False)
+        self.c2m_val_e = nn.Linear(self.d_edge, self.d_ch, bias=False)
+        self.c2m_logn = nn.Parameter(torch.tensor(0.35))
+        self.c2m_norm = RMSNorm(self.d_ch)
+
+        # MV latent residual update
+        self.mv_upd = nn.Sequential(
+            nn.Linear(2 * self.d_ch + d_alarm, self.d_ch),
+            RMSNorm(self.d_ch),
+            nn.SiLU(),
+            nn.Linear(self.d_ch, self.d_ch),
+        )
+        nn.init.normal_(self.mv_upd[-1].weight, std=0.05)
+        nn.init.zeros_(self.mv_upd[-1].bias)
+        self.act_proj = nn.Linear(self.d_ch, 1)
+        nn.init.normal_(self.act_proj.weight, std=0.05)
+        nn.init.zeros_(self.act_proj.bias)
+
+    def forward(
+        self,
+        z_mv: torch.Tensor,
+        a_cur: torch.Tensor,
+        cv_node: torch.Tensor,
+        edge: torch.Tensor,
+        plant_alarm: torch.Tensor,
+        edge_ctrl_mask: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mv_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        b, c, m, _ = edge.shape
+        h_cnt, dh = self.heads, self.dh
+        em_b = edge_ctrl_mask > 0.5  # (B, C, M)
+
+        # 1. MV -> CV coupling delta via scale-invariant multi-head softmax + RMSNorm
+        mv_p = self.mv_prop(torch.cat((z_mv, a_cur.unsqueeze(-1)), dim=-1)) * mv_mask[..., None]
+        n_m = edge_ctrl_mask.sum(dim=2).clamp_min(1.0)  # (B, C)
+        s_m = 1.0 + F.softplus(self.m2c_logn.float()) * torch.log(n_m)[:, :, None, None]
+        att_m2c = (self.m2c_att_e(edge).float() * s_m).masked_fill(~em_b[..., None], -1e4)
+        w_m2c = torch.softmax(att_m2c, dim=2) * edge_ctrl_mask[..., None]
+        v_m2c = (mv_p[:, None, :, :] * torch.tanh(self.m2c_val_e(edge))).view(b, c, m, h_cnt, dh)
+        has_mv_for_cv = (edge_ctrl_mask.sum(dim=2, keepdim=True) > 0.5).float()
+        delta_cv_raw = (v_m2c * w_m2c.unsqueeze(-1)).sum(dim=2).reshape(b, c, self.d_ch)
+        delta_cv = self.m2c_norm(delta_cv_raw) * has_mv_for_cv * cv_mask[..., None]
+
+        # 2. CV residual after tentative MV moves
+        cv_res = self.cv_resid(torch.cat((cv_node, delta_cv), dim=-1)) * cv_mask[..., None]
+
+        # 3. CV -> MV feedback via scale-invariant multi-head softmax + RMSNorm
+        n_c = edge_ctrl_mask.sum(dim=1).clamp_min(1.0)  # (B, M)
+        s_c = 1.0 + F.softplus(self.c2m_logn.float()) * torch.log(n_c)[:, None, :, None]
+        att_c2m = (
+            (self.c2m_att_e(edge) + self.c2m_att_c(cv_res)[:, :, None, :]).float() * s_c
+        ).masked_fill(~em_b[..., None], -1e4)
+        w_c2m = torch.softmax(att_c2m, dim=1) * edge_ctrl_mask[..., None]
+        v_c2m = (cv_res[:, :, None, :] * torch.tanh(self.c2m_val_e(edge))).view(b, c, m, h_cnt, dh)
+        has_cv_for_mv = (edge_ctrl_mask.sum(dim=1, keepdim=True).transpose(1, 2) > 0.5).float()
+        fb_mv_raw = (v_c2m * w_c2m.unsqueeze(-1)).sum(dim=1).reshape(b, m, self.d_ch)
+        fb_mv = self.c2m_norm(fb_mv_raw) * has_cv_for_mv * mv_mask[..., None]
+
+        # 4. MV latent & proposal update
+        z_next = (z_mv + self.mv_upd(torch.cat((z_mv, fb_mv, plant_alarm), dim=-1))) * mv_mask[..., None]
+        a_next = torch.tanh(self.act_proj(z_next).squeeze(-1)) * mv_mask
+        return z_next, a_next
+
+
+class M5Policy(nn.Module):
+    """Standalone deployable pure-neural AIO M.5 universal APC actor.
+
+    ZERO auxiliary SysID heads, ZERO critic weights, ZERO privileged inputs, ZERO formulas.
+    Supports both single-tick online rollout (`step_act`) and fast batched chunked backprop
+    (`forward_sequence`) with `< 1e-5` FP32 numerical parity.
+    """
+
+    def __init__(self, cfg: M5Config) -> None:
+        super().__init__()
+        self.cfg = cfg
+        d_ch, d_edge, n_temp, n_space, n_axial, heads, d_gram, n_refine = cfg.dims
+        self.d_ch = d_ch
+        self.d_edge = d_edge
+        self.d_gram = d_gram
+        self.n_refine = n_refine
+        self.d_ms = max(24, d_ch // 4)
+        self.d_alarm = max(32, d_ch // 2)
+        self.route_heads = 4 if (d_ch % 4 == 0) else 2
+        self.route_dh = d_ch // self.route_heads
+
+        self.register_buffer("lag_bin_mat", _build_lag_bin_matrix(), persistent=False)
+
+        # ---- 1. Per-tick channel embeddings + CascadedMultiScale + GRUCell ----
+        self.cv_in = nn.Sequential(
+            nn.Linear(F_CV_V2, d_ch),
+            RMSNorm(d_ch),
+            nn.SiLU(),
+            nn.Linear(d_ch, d_ch),
+        )
+        self.mv_in = nn.Sequential(
+            nn.Linear(F_MV_V2, d_ch),
+            RMSNorm(d_ch),
+            nn.SiLU(),
+            nn.Linear(d_ch, d_ch),
+        )
+        self.role_emb = nn.Parameter(torch.randn(2, d_ch) * 0.03)
+        self.clock_emb = nn.Linear(1, d_ch)
+
+        self.ms_mem = CascadedMultiScaleMemory(d_ch, self.d_ms)
+        self.gru = FastGRUCell(d_ch)
+
+        # ---- 2. Optional 128-tick Patched Temporal + Spatial Transformer (refresh cadence) ----
+        if cfg.use_temporal_transformer:
+            self.temp_patch = nn.Linear(cfg.patch * _HIST_TOKEN_DIM, d_ch)
+            self.temp_pos = nn.Parameter(torch.randn(1, cfg.window // cfg.patch, d_ch) * 0.02)
+            self.temp_blocks = nn.ModuleList([TransformerBlock(d_ch, heads) for _ in range(n_temp)])
+            self.temp_norm = RMSNorm(d_ch)
+            self.space_blocks = nn.ModuleList([TransformerBlock(d_ch, heads) for _ in range(n_space)])
+            self.space_norm = RMSNorm(d_ch)
+            self.ctx_out = nn.Linear(d_ch, d_ch, bias=False)
+            nn.init.normal_(self.ctx_out.weight, std=0.02)
+        else:
+            self.temp_patch = None
+            self.temp_pos = None
+            self.temp_blocks = nn.ModuleList()
+            self.temp_norm = None
+            self.space_blocks = nn.ModuleList()
+            self.space_norm = None
+            self.ctx_out = None
+
+        # ---- 3. NeuralMVGram + Gapless Pair Belief Edge Encoder + AxialPairMix ----
+        self.gram_enc = nn.Sequential(
+            nn.Linear(6, d_gram),
+            RMSNorm(d_gram),
+            nn.SiLU(),
+            nn.Linear(d_gram, d_gram),
+        )
+        self.edge_cv_proj = nn.Sequential(nn.Linear(d_ch, d_edge, bias=False), RMSNorm(d_edge))
+        self.edge_mv_proj = nn.Sequential(nn.Linear(d_ch, d_edge, bias=False), RMSNorm(d_edge))
+        self.edge_lag_pool = LagPoolEncoder(d_edge)
+        self.edge_pair_proj = nn.Linear(_PAIR_STAT_DIM, d_edge)
+        self.edge_gram_proj = nn.Sequential(nn.Linear(d_gram, d_edge, bias=False), RMSNorm(d_edge))
+        self.edge_mlp = nn.Sequential(
+            nn.Linear(5 * d_edge + F_PRIOR_V2, 2 * d_edge),
+            RMSNorm(2 * d_edge),
+            nn.SiLU(),
+            nn.Linear(2 * d_edge, d_edge),
+        )
+        self.prior_skip = nn.Linear(F_PRIOR_V2, d_edge, bias=False)
+        self.pair_skip = nn.Linear(_PAIR_STAT_DIM, d_edge, bias=False)
+        self.axial_blocks = nn.ModuleList([AxialPairMix(d_edge, d_gram) for _ in range(n_axial)])
+        self.edge_out_norm = RMSNorm(d_edge)
+
+        # ---- 4. Per-Tick In-Flight MV Pipeline Injection into CVs (Pure Neural!) ----
+        self.pipe_k = 4
+        self.pipe_edge_w = nn.Linear(d_edge, self.pipe_k * N_LAG_BINS)
+        self.pipe_edge_v = nn.Linear(d_edge + self.pipe_k, d_ch)
+        self.pipe_att_e = nn.Linear(d_edge, self.route_heads, bias=False)
+        self.pipe_logn = nn.Parameter(torch.tensor(0.35))
+        self.pipe_norm = RMSNorm(d_ch)
+        self.pipe_gate = nn.Linear(d_ch, d_ch, bias=False)
+        nn.init.normal_(self.pipe_gate.weight, std=0.05)
+
+        # ---- 5. Per-Tick Urgency, Plant-Wide Alarm & Scale-Invariant Softmax CV->MV Routing ----
+        self.urg_proj = nn.Sequential(
+            nn.Linear(_URG_FEAT_DIM, d_ch),
+            RMSNorm(d_ch),
+            nn.SiLU(),
+            nn.Linear(d_ch, d_ch),
+        )
+        self.alarm_proj = nn.Linear(d_ch + _URG_FEAT_DIM, self.d_alarm)
+        self.alarm_norm = RMSNorm(2 * self.d_alarm)
+
+        # Controlled CV -> MV multi-head softmax routing
+        self.c2m_att_e = nn.Linear(d_edge, self.route_heads, bias=False)
+        self.c2m_att_c = nn.Linear(d_ch, self.route_heads, bias=False)
+        self.c2m_att_u = nn.Linear(_URG_FEAT_DIM, self.route_heads, bias=False)
+        self.c2m_att_m = nn.Linear(d_ch, self.route_heads, bias=False)
+        self.c2m_logn = nn.Parameter(torch.tensor(0.40))
+        self.c2m_val_c = nn.Linear(d_ch, d_ch, bias=False)
+        self.c2m_val_e = nn.Linear(d_edge, d_ch, bias=False)
+        self.c2m_norm = RMSNorm(d_ch)
+
+        # Dedicated DV -> MV feedforward softmax routing (zeroed when no DVs exist)
+        self.dv_att_e = nn.Linear(d_edge, self.route_heads, bias=False)
+        self.dv_att_c = nn.Linear(d_ch, self.route_heads, bias=False)
+        self.dv_val_c = nn.Linear(d_ch, d_ch, bias=False)
+        self.dv_val_e = nn.Linear(d_edge, d_ch, bias=False)
+        self.dv_norm = RMSNorm(d_ch)
+
+        # ---- 6. 2-Step Pure-Neural Action Refinement + Smooth Amplitude Brake + Bounded Log-Std ----
+        self.mv_init = nn.Sequential(
+            nn.Linear(3 * d_ch + 2 * self.d_alarm, d_ch),
+            RMSNorm(d_ch),
+            nn.SiLU(),
+            nn.Linear(d_ch, d_ch),
+        )
+        self.act_init_head = nn.Linear(d_ch, 1)
+        nn.init.normal_(self.act_init_head.weight, std=0.05)
+        nn.init.zeros_(self.act_init_head.bias)
+
+        self.refine_steps = nn.ModuleList(
+            [ActionRefinementStep(d_ch, d_edge, 2 * self.d_alarm) for _ in range(n_refine)]
+        )
+
+        self.mu_norm = RMSNorm(d_ch)
+        self.mu_head = nn.Linear(d_ch, 1)
+        nn.init.normal_(self.mu_head.weight, std=0.12)
+        nn.init.zeros_(self.mu_head.bias)
+
+        # Smooth learned amplitude brake (NO hard deadband=0.10 paralysis!)
+        self.amp_brake = nn.Sequential(
+            nn.Linear(d_ch + 2 * self.d_alarm, max(32, d_ch // 2)),
+            nn.SiLU(),
+            nn.Linear(max(32, d_ch // 2), 1),
+        )
+        nn.init.normal_(self.amp_brake[-1].weight, std=0.02)
+        nn.init.constant_(self.amp_brake[-1].bias, 1.5)  # sigmoid(1.5) = 0.82 -> zero cold-start paralysis
+
+        # Bounded per-MV log_std head (maps strictly to [sigma_min, sigma_max] = [0.15, 0.35])
+        self.log_std_head = nn.Linear(d_ch, 1)
+        nn.init.zeros_(self.log_std_head.weight)
+        nn.init.zeros_(self.log_std_head.bias)  # sigmoid(0) = 0.5 -> midpoint sigma = 0.25
+
+    def init_state(
+        self,
+        batch: int,
+        nc: int,
+        nm: int,
+        *,
+        device: Optional[torch.device | str] = None,
+    ) -> M5State:
+        """Create a zero-initialized causal `M5State` for `(batch, nc, nm)` in FP32."""
+        dev = next(self.parameters()).device if device is None else torch.device(device)
+        f32 = torch.float32
+        n_tot = nc + nm
+        hist_ring = (
+            torch.zeros((batch, n_tot, self.cfg.window, _HIST_TOKEN_DIM), device=dev, dtype=f32)
+            if self.cfg.use_temporal_transformer
+            else None
+        )
+        return M5State(
+            tick=0,
+            has_ctx=False,
+            du_ring=torch.zeros((batch, nm, W_PIPE), device=dev, dtype=f32),
+            pair_fast=torch.zeros((batch, nc, nm, 2, N_LAG_BINS), device=dev, dtype=f32),
+            u2_fast=torch.zeros((batch, nm, N_LAG_BINS), device=dev, dtype=f32),
+            y2_fast=torch.zeros((batch, nc, 2), device=dev, dtype=f32),
+            pair_slow=torch.zeros((batch, nc, nm, 2, N_LAG_BINS), device=dev, dtype=f32),
+            u2_slow=torch.zeros((batch, nm, N_LAG_BINS), device=dev, dtype=f32),
+            y2_slow=torch.zeros((batch, nc, 2), device=dev, dtype=f32),
+            pair_excit=torch.zeros((batch, nc, nm, 2, N_LAG_BINS), device=dev, dtype=f32),
+            u2_excit=torch.zeros((batch, nm, N_LAG_BINS), device=dev, dtype=f32),
+            y2_excit=torch.zeros((batch, nc, 2), device=dev, dtype=f32),
+            excit_count=torch.zeros((batch, nm, N_LAG_BINS), device=dev, dtype=f32),
+            gram_fast=torch.zeros((batch, nm, nm), device=dev, dtype=f32),
+            gram_slow=torch.zeros((batch, nm, nm), device=dev, dtype=f32),
+            gram_excit=torch.zeros((batch, nm, nm), device=dev, dtype=f32),
+            gram_u2_fast=torch.zeros((batch, nm), device=dev, dtype=f32),
+            gram_u2_slow=torch.zeros((batch, nm), device=dev, dtype=f32),
+            gram_u2_excit=torch.zeros((batch, nm), device=dev, dtype=f32),
+            ms_e1=torch.zeros((batch, n_tot, 3, self.d_ms), device=dev, dtype=f32),
+            ms_e2=torch.zeros((batch, n_tot, 3, self.d_ms), device=dev, dtype=f32),
+            gru_h=torch.zeros((batch, n_tot, self.d_ch), device=dev, dtype=f32),
+            hist_ring=hist_ring,
+            cached_edge=torch.zeros((batch, nc, nm, self.d_edge), device=dev, dtype=f32),
+            cached_ctx_cv=torch.zeros((batch, nc, self.d_ch), device=dev, dtype=f32),
+            cached_ctx_mv=torch.zeros((batch, nm, self.d_ch), device=dev, dtype=f32),
+        )
+
+    @staticmethod
+    def _ac_type(device: torch.device) -> str:
+        return device.type if device.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
+
+    def _pack_hist_token(self, cv_feat: torch.Tensor, mv_feat: torch.Tensor) -> torch.Tensor:
+        """Pad `cv_feat (..., C, F_CV_V2)` and `mv_feat (..., M, F_MV_V2)` to shared `_HIST_TOKEN_DIM`."""
+        pad_mv = _HIST_TOKEN_DIM - F_MV_V2
+        if pad_mv > 0:
+            mv_pad = F.pad(mv_feat, (0, pad_mv))
+        else:
+            mv_pad = mv_feat
+        return torch.cat((cv_feat, mv_pad), dim=-2)
+
+    def _update_pair_and_gram_step(
+        self,
+        *,
+        dy_innov: torch.Tensor,
+        d2y_innov: torch.Tensor,
+        du_innov: torch.Tensor,
+        u_pipe: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mv_mask: torch.Tensor,
+        pair_fast: torch.Tensor,
+        u2_fast: torch.Tensor,
+        y2_fast: torch.Tensor,
+        pair_slow: torch.Tensor,
+        u2_slow: torch.Tensor,
+        y2_slow: torch.Tensor,
+        pair_excit: torch.Tensor,
+        u2_excit: torch.Tensor,
+        y2_excit: torch.Tensor,
+        excit_count: torch.Tensor,
+        gram_fast: torch.Tensor,
+        gram_slow: torch.Tensor,
+        gram_excit: torch.Tensor,
+        gram_u2_fast: torch.Tensor,
+        gram_u2_slow: torch.Tensor,
+        gram_u2_excit: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        """Exact FP32 single-step update of gapless dual-EMA + excitation-gated pair & MV-Gram beliefs."""
+        gf = float(self.cfg.gamma_fast)
+        gs = float(self.cfg.gamma_slow)
+        alpha_ex = float(self.cfg.excit_alpha)
+        e_ref_sq = float(self.cfg.excit_ref) ** 2
+
+        cm = cv_mask.float()
+        mm = mv_mask.float()
+        pm = cm[:, :, None] * mm[:, None, :]  # (B, C, M)
+        mm2 = mm[:, :, None] * mm[:, None, :]  # (B, M, M)
+
+        y_pair = torch.stack((dy_innov.float(), d2y_innov.float()), dim=-1) * cm[:, :, None]  # (B, C, 2)
+        up = u_pipe.float() * mm[:, :, None]  # (B, M, 15)
+        du = du_innov.float() * mm  # (B, M)
+
+        # Outer product correlating BOTH dy and d2y against all 15 gapless lagged MV bins
+        phi = y_pair[:, :, None, :, None] * up[:, None, :, None, :] * pm[:, :, :, None, None]
+        e_u = up.pow(2)  # (B, M, 15)
+        e_y = y_pair.pow(2)  # (B, C, 2)
+
+        # 1. Fast EMA (gamma=0.88)
+        pair_fast = gf * pair_fast + (1.0 - gf) * phi
+        u2_fast = gf * u2_fast + (1.0 - gf) * e_u
+        y2_fast = gf * y2_fast + (1.0 - gf) * e_y
+
+        # 2. Slow EMA (gamma=0.988)
+        pair_slow = gs * pair_slow + (1.0 - gs) * phi
+        u2_slow = gs * u2_slow + (1.0 - gs) * e_u
+        y2_slow = gs * y2_slow + (1.0 - gs) * e_y
+
+        # 3. Quadratic Excitation-Gated Persistent Pair Memory:
+        #    When MV excitation e_u -> 0 (quiet closed-loop regulation), g_u -> 0 and pair_excit
+        #    FREEZES its identified belief instead of decaying into closed-loop sign inversion!
+        e_u_sq = e_u.pow(2)
+        g_u = (alpha_ex * e_u_sq / (e_u_sq + e_ref_sq)).clamp(0.0, 0.25) * mm[:, :, None]  # (B, M, 15)
+        g_u_exp = g_u[:, None, :, None, :]  # (B, 1, M, 1, 15)
+        pair_excit = (1.0 - g_u_exp) * pair_excit + g_u_exp * phi
+        u2_excit = (1.0 - g_u) * u2_excit + g_u * e_u
+        g_plant = g_u.amax(dim=(1, 2))[:, None, None]  # (B, 1, 1) -> 0 when entire plant is quiet
+        y2_excit = (1.0 - g_plant) * y2_excit + g_plant * e_y
+        excit_count = (excit_count + e_u).clamp_max(1e6)
+
+        # 4. NeuralMVGram (MV x MV co-movement EMA: fast, slow, excitation-gated)
+        du_outer = (du[:, :, None] * du[:, None, :]) * mm2
+        du_sq = du.pow(2)
+        gram_fast = gf * gram_fast + (1.0 - gf) * du_outer
+        gram_u2_fast = gf * gram_u2_fast + (1.0 - gf) * du_sq
+        gram_slow = gs * gram_slow + (1.0 - gs) * du_outer
+        gram_u2_slow = gs * gram_u2_slow + (1.0 - gs) * du_sq
+
+        e_du_sq = du_sq.pow(2)
+        g_m = (alpha_ex * e_du_sq / (e_du_sq + e_ref_sq)).clamp(0.0, 0.25) * mm
+        g_mm = torch.maximum(g_m[:, :, None], g_m[:, None, :]) * mm2
+        gram_excit = (1.0 - g_mm) * gram_excit + g_mm * du_outer
+        gram_u2_excit = (1.0 - g_m) * gram_u2_excit + g_m * du_sq
+
+        return (
+            pair_fast,
+            u2_fast,
+            y2_fast,
+            pair_slow,
+            u2_slow,
+            y2_slow,
+            pair_excit,
+            u2_excit,
+            y2_excit,
+            excit_count,
+            gram_fast,
+            gram_slow,
+            gram_excit,
+            gram_u2_fast,
+            gram_u2_slow,
+            gram_u2_excit,
+        )
+
+    @staticmethod
+    def _assemble_pair_and_gram_features(
+        pair_fast: torch.Tensor,
+        u2_fast: torch.Tensor,
+        y2_fast: torch.Tensor,
+        pair_slow: torch.Tensor,
+        u2_slow: torch.Tensor,
+        y2_slow: torch.Tensor,
+        pair_excit: torch.Tensor,
+        u2_excit: torch.Tensor,
+        y2_excit: torch.Tensor,
+        excit_count: torch.Tensor,
+        gram_fast: torch.Tensor,
+        gram_slow: torch.Tensor,
+        gram_excit: torch.Tensor,
+        gram_u2_fast: torch.Tensor,
+        gram_u2_slow: torch.Tensor,
+        gram_u2_excit: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mv_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Convert raw FP32 pair/gram accumulators into normalized `(pair_stats (..., C, M, 135), gram_raw (..., M, M, 6))`."""
+        eps = 0.002
+
+        def _corr2(p: torch.Tensor, u2: torch.Tensor, y2: torch.Tensor) -> torch.Tensor:
+            den = torch.sqrt((y2[..., :, None, :, None] + eps) * (u2[..., None, :, None, :] + eps))
+            return (p / den).clamp(-1.0, 1.0)  # (..., C, M, 2, 15)
+
+        c_fast_2 = _corr2(pair_fast, u2_fast, y2_fast)
+        c_slow_2 = _corr2(pair_slow, u2_slow, y2_slow)
+        c_ex_2 = _corr2(pair_excit, u2_excit, y2_excit)
+        g_ex_2 = symlog(pair_excit / (u2_excit[..., None, :, None, :] + 0.01))  # (..., C, M, 2, 15)
+        nc = pair_fast.shape[-4]
+        conf = (torch.log1p(excit_count) / 6.0).unsqueeze(-3).expand(*pair_fast.shape[:-4], nc, -1, -1)
+        pm = (cv_mask[..., :, None] * mv_mask[..., None, :])[..., None]
+        # Per-lag-bin structured stats: (..., C, M, 15, 9) -> flattened to (..., C, M, 135)
+        bin_stats = torch.stack(
+            (
+                c_fast_2[..., 0, :],
+                c_fast_2[..., 1, :],
+                c_slow_2[..., 0, :],
+                c_slow_2[..., 1, :],
+                c_ex_2[..., 0, :],
+                c_ex_2[..., 1, :],
+                g_ex_2[..., 0, :],
+                g_ex_2[..., 1, :],
+                conf,
+            ),
+            dim=-1,
+        ) * pm[..., None]
+        pair_stats = bin_stats.flatten(-2)  # (..., C, M, 135)
+
+        def _gcos(g: torch.Tensor, u2: torch.Tensor) -> torch.Tensor:
+            den = torch.sqrt((u2[..., :, None] + eps) * (u2[..., None, :] + eps))
+            return (g / den).clamp(-1.0, 1.0)
+
+        mm2 = (mv_mask[..., :, None] * mv_mask[..., None, :])[..., None]
+        gram_raw = torch.stack(
+            (
+                symlog(gram_fast),
+                _gcos(gram_fast, gram_u2_fast),
+                symlog(gram_slow),
+                _gcos(gram_slow, gram_u2_slow),
+                symlog(gram_excit),
+                _gcos(gram_excit, gram_u2_excit),
+            ),
+            dim=-1,
+        ) * mm2
+        return pair_stats, gram_raw
+
+    def _compute_slow_context(
+        self,
+        *,
+        h_cv: torch.Tensor,
+        h_mv: torch.Tensor,
+        pair_stats: torch.Tensor,
+        gram_raw: torch.Tensor,
+        prior: torch.Tensor,
+        dt: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mv_mask: torch.Tensor,
+        hist_window: Optional[torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Refresh-cadence slow blocks: Optional Temporal/Spatial Transformer + EdgeEncoder + AxialPairMix.
+
+        Runs cleanly under CUDA BF16 autocast while preserving exact FP32 outputs for fast readout.
+        """
+        b, c, _ = h_cv.shape
+        m = h_mv.shape[1]
+        n = c + m
+        use_ckpt = bool(self.cfg.grad_ckpt and self.training and torch.is_grad_enabled())
+
+        # 1. Optional 128-tick patched Temporal + Spatial Transformer
+        if self.cfg.use_temporal_transformer and hist_window is not None and self.temp_patch is not None:
+            assert (
+                self.temp_pos is not None
+                and self.temp_norm is not None
+                and self.space_norm is not None
+                and self.ctx_out is not None
+            )
+            p_len = self.cfg.patch
+            n_patches = self.cfg.window // p_len
+            # hist_window: (B, N, W, _HIST_TOKEN_DIM) -> (B * N, n_patches, patch * dim)
+            patches = hist_window.reshape(b * n, n_patches, p_len * _HIST_TOKEN_DIM)
+            add = torch.cat((self.role_emb[0].expand(b, c, -1), self.role_emb[1].expand(b, m, -1)), dim=1)
+            log_dt = torch.log(dt.reshape(b, 1).to(patches.dtype).clamp_min(1e-4))
+            add = add + self.clock_emb(log_dt)[:, None, :]
+            tok = self.temp_patch(patches) + self.temp_pos + add.reshape(b * n, 1, self.d_ch)
+
+            x_t = tok
+            for blk in self.temp_blocks:
+                x_t = checkpoint(blk, x_t, use_reentrant=False) if use_ckpt else blk(x_t)
+            x_s = self.temp_norm(x_t[:, -1]).reshape(b, n, self.d_ch)
+
+            full_mask = torch.cat((cv_mask, mv_mask), dim=1)  # (B, N)
+            # Additive SDPA mask masking inactive channel keys (always unmasks self to prevent NaN)
+            key_ok = (full_mask > 0.5)[:, None, None, :]  # (B, 1, 1, N)
+            eye = torch.eye(n, device=x_s.device, dtype=torch.bool)[None, None, :, :]
+            sp_mask = torch.where(key_ok | eye, 0.0, -1e4).to(x_s.dtype)
+            for blk in self.space_blocks:
+                if use_ckpt:
+                    x_s = checkpoint(blk, x_s, sp_mask, use_reentrant=False)
+                else:
+                    x_s = blk(x_s, attn_mask=sp_mask)
+            x_ctx = self.ctx_out(self.space_norm(x_s)) * full_mask[:, :, None].to(x_s.dtype)
+            ctx_cv = x_ctx[:, :c]
+            ctx_mv = x_ctx[:, c:]
+        else:
+            ctx_cv = torch.zeros_like(h_cv)
+            ctx_mv = torch.zeros_like(h_mv)
+
+        # 2. NeuralMVGram encoding + edge initialization
+        hc = h_cv.to(ctx_cv.dtype) + ctx_cv
+        hm = h_mv.to(ctx_mv.dtype) + ctx_mv
+        z_gram = self.gram_enc(gram_raw.to(hc.dtype))
+        mm_f = mv_mask.to(hc.dtype)
+        gram_mv_sum = (z_gram * mm_f[:, None, :, None]).sum(dim=2) / mm_f.sum(dim=1, keepdim=True).clamp_min(1.0)[:, :, None]
+
+        ec_proj = self.edge_cv_proj(hc)[:, :, None, :].expand(b, c, m, self.d_edge)
+        em_proj = self.edge_mv_proj(hm)[:, None, :, :].expand(b, c, m, self.d_edge)
+        ps_t = pair_stats.to(hc.dtype)
+        el_proj = self.edge_lag_pool(ps_t.view(b, c, m, N_LAG_BINS, LagPoolEncoder.BIN_FEAT_DIM))
+        ep_proj = self.edge_pair_proj(ps_t)
+        eg_proj = self.edge_gram_proj(gram_mv_sum)[:, None, :, :].expand(b, c, m, self.d_edge)
+        pr = prior.to(hc.dtype)
+
+        e = (
+            self.edge_mlp(torch.cat((ec_proj, em_proj, el_proj, ep_proj, eg_proj, pr), dim=-1))
+            + el_proj
+            + self.prior_skip(pr)
+            + self.pair_skip(ps_t)
+        )
+        pm = (cv_mask[:, :, None] * mv_mask[:, None, :]).to(e.dtype)[..., None]
+        e = e * pm
+
+        # 3. Pairformer AxialPairMix blocks (row + column + MV-Gram decorrelation)
+        for ax in self.axial_blocks:
+            if use_ckpt:
+                e = checkpoint(ax, e, z_gram, cv_mask.to(e.dtype), mv_mask.to(e.dtype), use_reentrant=False)
+            else:
+                e = ax(e, z_gram, cv_mask.to(e.dtype), mv_mask.to(e.dtype))
+        e = self.edge_out_norm(e) * pm
+        return e.float(), ctx_cv.float(), ctx_mv.float()
+
+    def _fast_readout(
+        self,
+        *,
+        h_cv: torch.Tensor,
+        h_mv: torch.Tensor,
+        ctx_cv: torch.Tensor,
+        ctx_mv: torch.Tensor,
+        edge: torch.Tensor,
+        u_pipe: torch.Tensor,
+        urg_vec: torch.Tensor,
+        prior: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mv_mask: torch.Tensor,
+        is_dv: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Per-tick FP32 readout: in-flight pipeline + plant alarm + scale-invariant routing + 2-step refinement."""
+        ac_type = self._ac_type(h_cv.device)
+        with torch.autocast(ac_type, enabled=False):
+            hc = h_cv.float()
+            hm = h_mv.float()
+            e = edge.float()
+            up = u_pipe.float()
+            urg = urg_vec.float()
+            cm = cv_mask.float()
+            mm = mv_mask.float()
+            dv = is_dv.float()
+            pr0 = prior[..., 0].float()
+
+            b, c, m, _ = e.shape
+            h_cnt, dh = self.route_heads, self.route_dh
+
+            # Active controlled edges strictly honor prior[..., 0] == 1 & non-DV
+            ctrl_cv = cm * (1.0 - dv)
+            edge_ctrl_mask = (pr0 > 0.5).float() * ctrl_cv[:, :, None] * mm[:, None, :]
+            edge_ctrl_b = edge_ctrl_mask > 0.5
+
+            # 1. Per-tick in-flight MV pipeline injection into CVs (pure neural delay compensation!)
+            pipe_w = self.pipe_edge_w(e).view(b, c, m, self.pipe_k, N_LAG_BINS)
+            raw_pipe = torch.einsum("bcmkl,bml->bcmk", pipe_w, up)  # (B, C, M, K_pipe)
+            pipe_v = self.pipe_edge_v(torch.cat((e, raw_pipe), dim=-1)).view(b, c, m, h_cnt, dh)
+            n_m = edge_ctrl_mask.sum(dim=2).clamp_min(1.0)
+            s_pm = 1.0 + F.softplus(self.pipe_logn.float()) * torch.log(n_m)[:, :, None, None]
+            att_p = (self.pipe_att_e(e) * s_pm).masked_fill(~edge_ctrl_b[..., None], -1e4)
+            w_p = torch.softmax(att_p, dim=2) * edge_ctrl_mask[..., None]
+            has_mv = (edge_ctrl_mask.sum(dim=2, keepdim=True) > 0.5).float()
+            pipe_cv = self.pipe_norm((pipe_v * w_p.unsqueeze(-1)).sum(dim=2).reshape(b, c, self.d_ch)) * has_mv
+
+            # 2. Combined per-tick CV & MV node representations
+            cv_node = (hc + 0.25 * ctx_cv.float() + self.pipe_gate(pipe_cv) + self.urg_proj(urg)) * cm[..., None]
+            mv_node = (hm + 0.25 * ctx_mv.float()) * mm[..., None]
+
+            # 3. Plant-wide max + mean CV alarm broadcast to all MVs (O(1) invariant across C=1..48!)
+            alarm_i = self.alarm_proj(torch.cat((cv_node, urg), dim=-1))  # (B, C, d_alarm)
+            ctrl_ok = ctrl_cv > 0.5
+            has_ctrl_any = (ctrl_cv.sum(dim=1, keepdim=True) > 0.5).float()  # (B, 1)
+            alarm_mean = (alarm_i * ctrl_cv[:, :, None]).sum(dim=1) / ctrl_cv.sum(dim=1, keepdim=True).clamp_min(1.0)
+            alarm_max = alarm_i.masked_fill(~ctrl_ok[:, :, None], -1e4).amax(dim=1) * has_ctrl_any
+            plant_alarm_vec = self.alarm_norm(torch.cat((alarm_mean, alarm_max), dim=-1)) * has_ctrl_any
+            plant_alarm = plant_alarm_vec[:, None, :].expand(b, m, 2 * self.d_alarm)
+
+            # 4. Scale-invariant multi-head softmax CV -> MV routing (NO 1/sqrt(C) dilution!)
+            n_c = edge_ctrl_mask.sum(dim=1).clamp_min(1.0)  # (B, M)
+            s_c = 1.0 + F.softplus(self.c2m_logn.float()) * torch.log(n_c)[:, None, :, None]
+            score_c2m = (
+                (
+                    self.c2m_att_e(e)
+                    + self.c2m_att_c(cv_node)[:, :, None, :]
+                    + self.c2m_att_u(urg)[:, :, None, :]
+                    + self.c2m_att_m(mv_node)[:, None, :, :]
+                )
+                * s_c
+            ).masked_fill(~edge_ctrl_b[..., None], -1e4)
+            w_c2m = torch.softmax(score_c2m, dim=1) * edge_ctrl_mask[..., None]
+            val_c2m = (self.c2m_val_c(cv_node)[:, :, None, :] * torch.tanh(self.c2m_val_e(e))).view(
+                b, c, m, h_cnt, dh
+            )
+            has_ctrl_mv = (edge_ctrl_mask.sum(dim=1, keepdim=True).transpose(1, 2) > 0.5).float()
+            msg_c2m = self.c2m_norm((val_c2m * w_c2m.unsqueeze(-1)).sum(dim=1).reshape(b, m, self.d_ch)) * has_ctrl_mv
+
+            # 5. Dedicated DV -> MV feedforward softmax routing (exact 0 if no DVs)
+            dv_edge_mask = (cm * dv)[:, :, None] * mm[:, None, :]
+            dv_edge_b = dv_edge_mask > 0.5
+            score_dv = (self.dv_att_e(e) + self.dv_att_c(cv_node)[:, :, None, :]).masked_fill(~dv_edge_b[..., None], -1e4)
+            w_dv = torch.softmax(score_dv, dim=1) * dv_edge_mask[..., None]
+            val_dv = (self.dv_val_c(cv_node)[:, :, None, :] * torch.tanh(self.dv_val_e(e))).view(b, c, m, h_cnt, dh)
+            has_dv_mv = (dv_edge_mask.sum(dim=1, keepdim=True).transpose(1, 2) > 0.5).float()
+            msg_dv = self.dv_norm((val_dv * w_dv.unsqueeze(-1)).sum(dim=1).reshape(b, m, self.d_ch)) * has_dv_mv
+
+            # 6. Initial MV proposal + 2-Step Pure-Neural Action Refinement
+            z_mv = self.mv_init(torch.cat((mv_node, msg_c2m, msg_dv, plant_alarm), dim=-1)) * mm[..., None]
+            a_cur = torch.tanh(self.act_init_head(z_mv).squeeze(-1)) * mm
+            for ref_blk in self.refine_steps:
+                z_mv, a_cur = ref_blk(
+                    z_mv,
+                    a_cur,
+                    cv_node,
+                    e,
+                    plant_alarm,
+                    edge_ctrl_mask,
+                    cm,
+                    mm,
+                )
+
+            # 7. Final smooth learned amplitude brake (NO hard deadband=0.10!) + bounded per-MV log_std
+            z_out = self.mu_norm(z_mv)
+            raw_mu = self.mu_head(z_out).squeeze(-1) + a_cur
+            gate_amp = torch.sigmoid(self.amp_brake(torch.cat((z_mv, plant_alarm), dim=-1))).squeeze(-1)
+            mu = torch.tanh(raw_mu) * gate_amp * mm
+            if self.cfg.deadband > 0.0:
+                db = float(self.cfg.deadband)
+                mu = mu.sign() * (mu.abs() - db).relu() / (1.0 - db)
+
+            s_lo = float(self.cfg.sigma_min)
+            s_hi = float(self.cfg.sigma_max)
+            std = s_lo + (s_hi - s_lo) * torch.sigmoid(self.log_std_head(z_out).squeeze(-1))
+            log_std = torch.log(std)
+            return mu, log_std, cv_node, z_mv
+
+    @staticmethod
+    def _urg_tensor(obs: ObsV2Step) -> torch.Tensor:
+        return torch.stack(
+            (
+                obs.err_eff,
+                obs.viol_lo,
+                obs.viol_hi,
+                obs.dy_innov,
+                obs.d2y_innov,
+                obs.is_flat,
+                obs.log_stiff,
+                obs.cv_weight,
+            ),
+            dim=-1,
+        )
+
+    def _channel_embed(
+        self,
+        cv_feat: torch.Tensor,
+        mv_feat: torch.Tensor,
+        dt: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mv_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Embed `(..., C, F_CV_V2)` and `(..., M, F_MV_V2)` -> `(..., C + M, d_ch)`."""
+        b = cv_feat.shape[0]
+        c = cv_feat.shape[-2]
+        m = mv_feat.shape[-2]
+        dt_t = dt.reshape(b, *([1] * (cv_feat.ndim - 2))).to(device=cv_feat.device, dtype=cv_feat.dtype)
+        clk = self.clock_emb(torch.log(dt_t.clamp_min(1e-4)))  # (B, ..., d_ch)
+        if cv_feat.ndim == 3:
+            clk_c = clk[:, None, :]
+            clk_m = clk[:, None, :]
+            r0 = self.role_emb[0][None, None, :]
+            r1 = self.role_emb[1][None, None, :]
+        else:
+            clk_c = clk[:, :, None, :]
+            clk_m = clk[:, :, None, :]
+            r0 = self.role_emb[0][None, None, None, :]
+            r1 = self.role_emb[1][None, None, None, :]
+        hc = (self.cv_in(cv_feat) + r0 + clk_c) * cv_mask[..., None].to(cv_feat.dtype)
+        hm = (self.mv_in(mv_feat) + r1 + clk_m) * mv_mask[..., None].to(mv_feat.dtype)
+        return torch.cat((hc, hm), dim=-2)
+
+    def step_act(
+        self,
+        obs: ObsV2Step,
+        prior: torch.Tensor,
+        dt: torch.Tensor,
+        state: Optional[M5State] = None,
+        *,
+        return_features: bool = False,
+    ) -> Union[
+        tuple[torch.Tensor, torch.Tensor, M5State],
+        tuple[torch.Tensor, torch.Tensor, M5State, dict[str, torch.Tensor]],
+    ]:
+        """Single-tick strictly causal inference / rollout step (zero CPU sync, O(C+M) fast ticks).
+
+        Args:
+            obs: Single-tick `ObsV2Step` with shapes `(B, C, ...)` and `(B, M, ...)`.
+            prior: `(B, C, M, 3)` qualitative edge prior `(possible_link, signed_dir, dir_known)`.
+            dt: `(B,)` or scalar physical period in seconds.
+            state: Previous `M5State` (auto-initialized if None).
+            return_features: If True (training only!), also return dict with `edge_feat`, `cv_feat`, `mv_feat`.
+
+        Returns:
+            `(mu, log_std, next_state)` (or 4-tuple with `features` when `return_features=True`).
+        """
+        b, c, _ = obs.cv_feat.shape
+        m = obs.mv_feat.shape[1]
+        dev = obs.cv_feat.device
+        st = self.init_state(b, c, m, device=dev) if state is None else state
+        dt_b = dt.to(device=dev, dtype=torch.float32)
+        if dt_b.ndim == 0:
+            dt_b = dt_b.reshape(1).expand(b)
+        elif dt_b.numel() == 1 and b > 1:
+            dt_b = dt_b.reshape(1).expand(b)
+        else:
+            dt_b = dt_b.reshape(b)
+
+        ac_type = self._ac_type(dev)
+        # 1. Causal 15-bin MV pipeline (strictly lag >= 1 BEFORE inserting current tick's du)
+        with torch.autocast(ac_type, enabled=False):
+            u_pipe = torch.einsum("bml,lk->bmk", st.du_ring.float(), self.lag_bin_mat.float())
+            du_cur = (obs.du_innov.float() * obs.mv_mask.float()).unsqueeze(-1)
+            du_ring_next = torch.cat((du_cur, st.du_ring.float()[..., :-1]), dim=-1)
+
+            (
+                pair_fast,
+                u2_fast,
+                y2_fast,
+                pair_slow,
+                u2_slow,
+                y2_slow,
+                pair_excit,
+                u2_excit,
+                y2_excit,
+                excit_count,
+                gram_fast,
+                gram_slow,
+                gram_excit,
+                gram_u2_fast,
+                gram_u2_slow,
+                gram_u2_excit,
+            ) = self._update_pair_and_gram_step(
+                dy_innov=obs.dy_innov,
+                d2y_innov=obs.d2y_innov,
+                du_innov=obs.du_innov,
+                u_pipe=u_pipe,
+                cv_mask=obs.cv_mask,
+                mv_mask=obs.mv_mask,
+                pair_fast=st.pair_fast.float(),
+                u2_fast=st.u2_fast.float(),
+                y2_fast=st.y2_fast.float(),
+                pair_slow=st.pair_slow.float(),
+                u2_slow=st.u2_slow.float(),
+                y2_slow=st.y2_slow.float(),
+                pair_excit=st.pair_excit.float(),
+                u2_excit=st.u2_excit.float(),
+                y2_excit=st.y2_excit.float(),
+                excit_count=st.excit_count.float(),
+                gram_fast=st.gram_fast.float(),
+                gram_slow=st.gram_slow.float(),
+                gram_excit=st.gram_excit.float(),
+                gram_u2_fast=st.gram_u2_fast.float(),
+                gram_u2_slow=st.gram_u2_slow.float(),
+                gram_u2_excit=st.gram_u2_excit.float(),
+            )
+
+            # 2. Per-tick channel embed + CascadedMultiScale + GRUCell (FP32 for exact parity)
+            full_mask = torch.cat((obs.cv_mask.float(), obs.mv_mask.float()), dim=1)
+            x_in = self._channel_embed(
+                obs.cv_feat.float(), obs.mv_feat.float(), dt_b, obs.cv_mask.float(), obs.mv_mask.float()
+            )
+            ms_u = self.ms_mem.project_input(x_in, full_mask)
+            ms_feat, ms_e1_next, ms_e2_next = self.ms_mem.step_from_u(ms_u, st.ms_e1.float(), st.ms_e2.float(), full_mask)
+            x_ms = x_in + F.linear(ms_feat, self.ms_mem.out_proj.weight.float()) * full_mask[..., None]
+            ih = self.gru.precompute_ih(x_ms)
+            gru_h_next = self.gru.step_from_ih(ih, st.gru_h.float(), full_mask)
+            h_cv = gru_h_next[:, :c]
+            h_mv = gru_h_next[:, c:]
+
+            if self.cfg.use_temporal_transformer:
+                assert st.hist_ring is not None
+                tok_cur = self._pack_hist_token(obs.cv_feat.float(), obs.mv_feat.float()).unsqueeze(2)
+                hist_ring_next: Optional[torch.Tensor] = torch.cat((st.hist_ring.float()[:, :, 1:, :], tok_cur), dim=2)
+            else:
+                hist_ring_next = None
+
+        # 3. Refresh slow blocks on cadence ticks or cold start (BF16 allowed on heavy Transformer/Axial!)
+        need_refresh = (not st.has_ctx) or ((st.tick % self.cfg.refresh) == 0)
+        if need_refresh:
+            with torch.autocast(ac_type, enabled=False):
+                pair_stats, gram_raw = self._assemble_pair_and_gram_features(
+                    pair_fast,
+                    u2_fast,
+                    y2_fast,
+                    pair_slow,
+                    u2_slow,
+                    y2_slow,
+                    pair_excit,
+                    u2_excit,
+                    y2_excit,
+                    excit_count,
+                    gram_fast,
+                    gram_slow,
+                    gram_excit,
+                    gram_u2_fast,
+                    gram_u2_slow,
+                    gram_u2_excit,
+                    obs.cv_mask.float(),
+                    obs.mv_mask.float(),
+                )
+            cached_edge, cached_ctx_cv, cached_ctx_mv = self._compute_slow_context(
+                h_cv=h_cv,
+                h_mv=h_mv,
+                pair_stats=pair_stats,
+                gram_raw=gram_raw,
+                prior=prior,
+                dt=dt_b,
+                cv_mask=obs.cv_mask,
+                mv_mask=obs.mv_mask,
+                hist_window=hist_ring_next,
+            )
+        else:
+            cached_edge = st.cached_edge.float()
+            cached_ctx_cv = st.cached_ctx_cv.float()
+            cached_ctx_mv = st.cached_ctx_mv.float()
+
+        # 4. Per-tick fast FP32 action readout + 2-step refinement
+        mu, log_std, cv_node, mv_node = self._fast_readout(
+            h_cv=h_cv,
+            h_mv=h_mv,
+            ctx_cv=cached_ctx_cv,
+            ctx_mv=cached_ctx_mv,
+            edge=cached_edge,
+            u_pipe=u_pipe,
+            urg_vec=self._urg_tensor(obs),
+            prior=prior,
+            cv_mask=obs.cv_mask,
+            mv_mask=obs.mv_mask,
+            is_dv=obs.is_dv,
+        )
+
+        next_state = M5State(
+            tick=st.tick + 1,
+            has_ctx=True,
+            du_ring=du_ring_next,
+            pair_fast=pair_fast,
+            u2_fast=u2_fast,
+            y2_fast=y2_fast,
+            pair_slow=pair_slow,
+            u2_slow=u2_slow,
+            y2_slow=y2_slow,
+            pair_excit=pair_excit,
+            u2_excit=u2_excit,
+            y2_excit=y2_excit,
+            excit_count=excit_count,
+            gram_fast=gram_fast,
+            gram_slow=gram_slow,
+            gram_excit=gram_excit,
+            gram_u2_fast=gram_u2_fast,
+            gram_u2_slow=gram_u2_slow,
+            gram_u2_excit=gram_u2_excit,
+            ms_e1=ms_e1_next,
+            ms_e2=ms_e2_next,
+            gru_h=gru_h_next,
+            hist_ring=hist_ring_next,
+            cached_edge=cached_edge,
+            cached_ctx_cv=cached_ctx_cv,
+            cached_ctx_mv=cached_ctx_mv,
+        )
+        if return_features:
+            feats = dict(edge_feat=cached_edge, cv_feat=cv_node, mv_feat=mv_node)
+            return mu, log_std, next_state, feats
+        return mu, log_std, next_state
+
+    def forward_sequence(
+        self,
+        obs_seq: ObsV2Step,
+        prior: torch.Tensor,
+        dt: torch.Tensor,
+        init_state: Optional[M5State] = None,
+        *,
+        return_features: bool = False,
+    ) -> Union[
+        tuple[torch.Tensor, torch.Tensor, M5State],
+        tuple[torch.Tensor, torch.Tensor, M5State, dict[str, torch.Tensor]],
+    ]:
+        """Fast chunked/batched sequence forward matching `step_act` bit-for-bit (`< 1e-5` FP32).
+
+        Batches:
+          - All `T` ticks of `u_pipe` via one `unfold` + `einsum`
+          - All `T` ticks of channel/MS/GRU input GEMMs in one batched matmul
+          - All `R` refresh ticks of Temporal/Spatial Transformer + EdgeEncoder + AxialPairMix in one GPU batch
+          - All `T` ticks of action readout + 2-step refinement in one parallel `(B*T, ...)` pass!
+
+        Args:
+            obs_seq: Sequence `ObsV2Step` with time dimension `T` (`(B, T, C, ...)` and `(B, T, M, ...)`).
+            prior: `(B, C, M, 3)` or `(B, T, C, M, 3)` edge prior.
+            dt: `(B,)` or scalar period in seconds.
+            init_state: Optional starting `M5State` at chunk boundary.
+            return_features: If True (training only!), also return dict with sequence `edge_feat`, `cv_feat`, `mv_feat`.
+        """
+        b, t_len, c, _ = obs_seq.cv_feat.shape
+        m = obs_seq.mv_feat.shape[2]
+        dev = obs_seq.cv_feat.device
+        st = self.init_state(b, c, m, device=dev) if init_state is None else init_state
+        dt_b = dt.to(device=dev, dtype=torch.float32)
+        if dt_b.ndim == 0:
+            dt_b = dt_b.reshape(1).expand(b)
+        elif dt_b.numel() == 1 and b > 1:
+            dt_b = dt_b.reshape(1).expand(b)
+        else:
+            dt_b = dt_b.reshape(b)
+
+        prior_t = prior.unsqueeze(1).expand(b, t_len, c, m, F_PRIOR_V2) if prior.ndim == 4 else prior
+        ac_type = self._ac_type(dev)
+
+        # ---- Stage 1: Exact vectorized 15-bin MV pipeline + pre-projected channel GEMMs ----
+        with torch.autocast(ac_type, enabled=False):
+            du_seq = obs_seq.du_innov.float() * obs_seq.mv_mask.float()  # (B, T, M)
+            du_hist_chron = st.du_ring.float().flip(-1).transpose(1, 2)  # (B, W_PIPE, M) oldest -> newest
+            full_du = torch.cat((du_hist_chron, du_seq), dim=1)  # (B, W_PIPE + T, M)
+            # Windows of length W_PIPE ending at t-1, flipped so index 0 = lag 1 (exact match to step_act!)
+            du_wins = full_du[:, : t_len + W_PIPE - 1].unfold(1, W_PIPE, 1).flip(-1)  # (B, T, M, W_PIPE)
+            u_pipe_seq = torch.einsum("btml,lk->btmk", du_wins, self.lag_bin_mat.float())  # (B, T, M, 15)
+            du_ring_end = full_du[:, -W_PIPE:].transpose(1, 2).flip(-1).contiguous()
+
+            full_mask_seq = torch.cat((obs_seq.cv_mask.float(), obs_seq.mv_mask.float()), dim=2)  # (B, T, C+M)
+            x_in_seq = self._channel_embed(
+                obs_seq.cv_feat.float(),
+                obs_seq.mv_feat.float(),
+                dt_b,
+                obs_seq.cv_mask.float(),
+                obs_seq.mv_mask.float(),
+            )  # (B, T, C+M, d_ch)
+            ms_u_seq = self.ms_mem.project_input(x_in_seq, full_mask_seq)  # (B, T, C+M, d_ms)
+
+            # Determine exact refresh ticks matching step_act
+            refresh_ticks: list[int] = []
+            for ti in range(t_len):
+                has_c = st.has_ctx or (ti > 0)
+                if (not has_c) or (((st.tick + ti) % self.cfg.refresh) == 0):
+                    refresh_ticks.append(ti)
+            refresh_set = set(refresh_ticks)
+
+            # Scan recurrent FP32 states (pair, gram, ms_ema, gru_h) over T ticks; capture refresh snapshots!
+            pair_fast, u2_fast, y2_fast = st.pair_fast.float(), st.u2_fast.float(), st.y2_fast.float()
+            pair_slow, u2_slow, y2_slow = st.pair_slow.float(), st.u2_slow.float(), st.y2_slow.float()
+            pair_excit, u2_excit, y2_excit = st.pair_excit.float(), st.u2_excit.float(), st.y2_excit.float()
+            excit_count = st.excit_count.float()
+            gram_fast, gram_slow, gram_excit = st.gram_fast.float(), st.gram_slow.float(), st.gram_excit.float()
+            gram_u2_fast, gram_u2_slow, gram_u2_excit = (
+                st.gram_u2_fast.float(),
+                st.gram_u2_slow.float(),
+                st.gram_u2_excit.float(),
+            )
+            ms_e1, ms_e2 = st.ms_e1.float(), st.ms_e2.float()
+            gru_h = st.gru_h.float()
+
+            # Pre-allocate full temporal history buffer if Temporal Transformer is enabled
+            if self.cfg.use_temporal_transformer:
+                assert st.hist_ring is not None
+                tok_seq = self._pack_hist_token(obs_seq.cv_feat.float(), obs_seq.mv_feat.float()).transpose(1, 2)
+                full_hist = torch.cat((st.hist_ring.float(), tok_seq), dim=2)  # (B, N, W + T, D)
+                hist_ring_end: Optional[torch.Tensor] = full_hist[:, :, -self.cfg.window :, :].contiguous()
+            else:
+                full_hist = None
+                hist_ring_end = None
+
+            ms_feats: list[torch.Tensor] = []
+            ref_pair_stats: list[torch.Tensor] = []
+            ref_gram_raw: list[torch.Tensor] = []
+
+            for ti in range(t_len):
+                (
+                    pair_fast,
+                    u2_fast,
+                    y2_fast,
+                    pair_slow,
+                    u2_slow,
+                    y2_slow,
+                    pair_excit,
+                    u2_excit,
+                    y2_excit,
+                    excit_count,
+                    gram_fast,
+                    gram_slow,
+                    gram_excit,
+                    gram_u2_fast,
+                    gram_u2_slow,
+                    gram_u2_excit,
+                ) = self._update_pair_and_gram_step(
+                    dy_innov=obs_seq.dy_innov[:, ti],
+                    d2y_innov=obs_seq.d2y_innov[:, ti],
+                    du_innov=obs_seq.du_innov[:, ti],
+                    u_pipe=u_pipe_seq[:, ti],
+                    cv_mask=obs_seq.cv_mask[:, ti],
+                    mv_mask=obs_seq.mv_mask[:, ti],
+                    pair_fast=pair_fast,
+                    u2_fast=u2_fast,
+                    y2_fast=y2_fast,
+                    pair_slow=pair_slow,
+                    u2_slow=u2_slow,
+                    y2_slow=y2_slow,
+                    pair_excit=pair_excit,
+                    u2_excit=u2_excit,
+                    y2_excit=y2_excit,
+                    excit_count=excit_count,
+                    gram_fast=gram_fast,
+                    gram_slow=gram_slow,
+                    gram_excit=gram_excit,
+                    gram_u2_fast=gram_u2_fast,
+                    gram_u2_slow=gram_u2_slow,
+                    gram_u2_excit=gram_u2_excit,
+                )
+                ms_f_t, ms_e1, ms_e2 = self.ms_mem.step_from_u(ms_u_seq[:, ti], ms_e1, ms_e2, full_mask_seq[:, ti])
+                ms_feats.append(ms_f_t)
+                if ti in refresh_set:
+                    ps_t, gr_t = self._assemble_pair_and_gram_features(
+                        pair_fast,
+                        u2_fast,
+                        y2_fast,
+                        pair_slow,
+                        u2_slow,
+                        y2_slow,
+                        pair_excit,
+                        u2_excit,
+                        y2_excit,
+                        excit_count,
+                        gram_fast,
+                        gram_slow,
+                        gram_excit,
+                        gram_u2_fast,
+                        gram_u2_slow,
+                        gram_u2_excit,
+                        obs_seq.cv_mask[:, ti].float(),
+                        obs_seq.mv_mask[:, ti].float(),
+                    )
+                    ref_pair_stats.append(ps_t)
+                    ref_gram_raw.append(gr_t)
+
+            # Batch MS out_proj + GRU input GEMM across ALL T ticks in ONE matmul!
+            ms_feat_seq = torch.stack(ms_feats, dim=1)  # (B, T, N, 9*d_ms)
+            x_ms_seq = x_in_seq + F.linear(ms_feat_seq, self.ms_mem.out_proj.weight.float()) * full_mask_seq[..., None]
+            ih_seq = self.gru.precompute_ih(x_ms_seq)  # (B, T, N, 3*d_ch)
+
+            gru_outs: list[torch.Tensor] = []
+            for ti in range(t_len):
+                gru_h = self.gru.step_from_ih(ih_seq[:, ti], gru_h, full_mask_seq[:, ti])
+                gru_outs.append(gru_h)
+            gru_seq = torch.stack(gru_outs, dim=1)  # (B, T, N, d_ch)
+            h_cv_seq = gru_seq[:, :, :c]
+            h_mv_seq = gru_seq[:, :, c:]
+
+        # ---- Stage 2: Batched Slow Refresh (ALL refresh ticks in ONE GPU batch!) ----
+        if refresh_ticks:
+            r_cnt = len(refresh_ticks)
+            r_idx = torch.tensor(refresh_ticks, device=dev, dtype=torch.long)
+            h_cv_r = h_cv_seq[:, r_idx].reshape(b * r_cnt, c, self.d_ch)
+            h_mv_r = h_mv_seq[:, r_idx].reshape(b * r_cnt, m, self.d_ch)
+            ps_r = torch.stack(ref_pair_stats, dim=1).reshape(b * r_cnt, c, m, _PAIR_STAT_DIM)
+            gr_r = torch.stack(ref_gram_raw, dim=1).reshape(b * r_cnt, m, m, 6)
+            pr_r = prior_t[:, r_idx].reshape(b * r_cnt, c, m, F_PRIOR_V2)
+            cm_r = obs_seq.cv_mask[:, r_idx].reshape(b * r_cnt, c)
+            mm_r = obs_seq.mv_mask[:, r_idx].reshape(b * r_cnt, m)
+            dt_r = dt_b[:, None].expand(b, r_cnt).reshape(b * r_cnt)
+
+            if full_hist is not None:
+                hw_list = [full_hist[:, :, ti + 1 : ti + 1 + self.cfg.window, :] for ti in refresh_ticks]
+                hw_r: Optional[torch.Tensor] = torch.stack(hw_list, dim=1).reshape(
+                    b * r_cnt, c + m, self.cfg.window, _HIST_TOKEN_DIM
+                )
+            else:
+                hw_r = None
+
+            edge_r, ctx_cv_r, ctx_mv_r = self._compute_slow_context(
+                h_cv=h_cv_r,
+                h_mv=h_mv_r,
+                pair_stats=ps_r,
+                gram_raw=gr_r,
+                prior=pr_r,
+                dt=dt_r,
+                cv_mask=cm_r,
+                mv_mask=mm_r,
+                hist_window=hw_r,
+            )
+            edge_r = edge_r.view(b, r_cnt, c, m, self.d_edge)
+            ctx_cv_r = ctx_cv_r.view(b, r_cnt, c, self.d_ch)
+            ctx_mv_r = ctx_mv_r.view(b, r_cnt, m, self.d_ch)
+
+            # Map every tick ti in [0..T-1] to its active cached context (including optional pre-refresh carry)
+            seg_edges: list[torch.Tensor] = []
+            seg_ctx_cv: list[torch.Tensor] = []
+            seg_ctx_mv: list[torch.Tensor] = []
+            if refresh_ticks[0] > 0:
+                lead = refresh_ticks[0]
+                seg_edges.append(st.cached_edge.float()[:, None].expand(b, lead, c, m, self.d_edge))
+                seg_ctx_cv.append(st.cached_ctx_cv.float()[:, None].expand(b, lead, c, self.d_ch))
+                seg_ctx_mv.append(st.cached_ctx_mv.float()[:, None].expand(b, lead, m, self.d_ch))
+            for ri, t_start in enumerate(refresh_ticks):
+                t_end = refresh_ticks[ri + 1] if (ri + 1) < r_cnt else t_len
+                span_len = t_end - t_start
+                seg_edges.append(edge_r[:, ri : ri + 1].expand(b, span_len, c, m, self.d_edge))
+                seg_ctx_cv.append(ctx_cv_r[:, ri : ri + 1].expand(b, span_len, c, self.d_ch))
+                seg_ctx_mv.append(ctx_mv_r[:, ri : ri + 1].expand(b, span_len, m, self.d_ch))
+            edge_seq = torch.cat(seg_edges, dim=1)
+            ctx_cv_seq = torch.cat(seg_ctx_cv, dim=1)
+            ctx_mv_seq = torch.cat(seg_ctx_mv, dim=1)
+            cached_edge_end = edge_r[:, -1]
+            cached_ctx_cv_end = ctx_cv_r[:, -1]
+            cached_ctx_mv_end = ctx_mv_r[:, -1]
+        else:
+            edge_seq = st.cached_edge.float()[:, None].expand(b, t_len, c, m, self.d_edge)
+            ctx_cv_seq = st.cached_ctx_cv.float()[:, None].expand(b, t_len, c, self.d_ch)
+            ctx_mv_seq = st.cached_ctx_mv.float()[:, None].expand(b, t_len, m, self.d_ch)
+            cached_edge_end = st.cached_edge.float()
+            cached_ctx_cv_end = st.cached_ctx_cv.float()
+            cached_ctx_mv_end = st.cached_ctx_mv.float()
+
+        # ---- Stage 3: All T ticks of Readout + 2-Step Refinement in ONE parallel (B*T) pass! ----
+        bt = b * t_len
+        urg_seq = self._urg_tensor(obs_seq).reshape(bt, c, _URG_FEAT_DIM)
+        mu_flat, log_std_flat, cv_node_flat, mv_node_flat = self._fast_readout(
+            h_cv=h_cv_seq.reshape(bt, c, self.d_ch),
+            h_mv=h_mv_seq.reshape(bt, m, self.d_ch),
+            ctx_cv=ctx_cv_seq.reshape(bt, c, self.d_ch),
+            ctx_mv=ctx_mv_seq.reshape(bt, m, self.d_ch),
+            edge=edge_seq.reshape(bt, c, m, self.d_edge),
+            u_pipe=u_pipe_seq.reshape(bt, m, N_LAG_BINS),
+            urg_vec=urg_seq,
+            prior=prior_t.reshape(bt, c, m, F_PRIOR_V2),
+            cv_mask=obs_seq.cv_mask.reshape(bt, c),
+            mv_mask=obs_seq.mv_mask.reshape(bt, m),
+            is_dv=obs_seq.is_dv.reshape(bt, c),
+        )
+        mu_seq = mu_flat.view(b, t_len, m)
+        log_std_seq = log_std_flat.view(b, t_len, m)
+
+        end_state = M5State(
+            tick=st.tick + t_len,
+            has_ctx=True,
+            du_ring=du_ring_end,
+            pair_fast=pair_fast,
+            u2_fast=u2_fast,
+            y2_fast=y2_fast,
+            pair_slow=pair_slow,
+            u2_slow=u2_slow,
+            y2_slow=y2_slow,
+            pair_excit=pair_excit,
+            u2_excit=u2_excit,
+            y2_excit=y2_excit,
+            excit_count=excit_count,
+            gram_fast=gram_fast,
+            gram_slow=gram_slow,
+            gram_excit=gram_excit,
+            gram_u2_fast=gram_u2_fast,
+            gram_u2_slow=gram_u2_slow,
+            gram_u2_excit=gram_u2_excit,
+            ms_e1=ms_e1,
+            ms_e2=ms_e2,
+            gru_h=gru_h,
+            hist_ring=hist_ring_end,
+            cached_edge=cached_edge_end,
+            cached_ctx_cv=cached_ctx_cv_end,
+            cached_ctx_mv=cached_ctx_mv_end,
+        )
+        if return_features:
+            feats = dict(
+                edge_feat=edge_seq,
+                cv_feat=cv_node_flat.view(b, t_len, c, self.d_ch),
+                mv_feat=mv_node_flat.view(b, t_len, m, self.d_ch),
+            )
+            return mu_seq, log_std_seq, end_state, feats
+        return mu_seq, log_std_seq, end_state
+
+
+# ==============================================================================
+# Cleanly Separable TRAINING-ONLY Auxiliary SysID Heads & Privileged Critic
+# (100% STRIPPED AT CHECKPOINT EXPORT / DEPLOY!)
+# ==============================================================================
+class M5AuxSysIDHeads(nn.Module):
+    """Training-only auxiliary SysID & fault representation supervision heads.
+
+    Supervises `M5Policy`'s internal edge, CV, and MV representations during training so
+    60-edge blind MIMO identification learns directly from dense representation signals
+    instead of stalling on 1-bit scalar RLOO returns. 100% stripped at deploy export!
+    """
+
+    def __init__(self, cfg: M5Config) -> None:
+        super().__init__()
+        d_ch = cfg.d_ch
+        d_edge = cfg.d_edge
+        h_e = max(64, d_edge)
+        h_n = max(64, d_ch // 2)
+
+        self.edge_trunk = nn.Sequential(
+            RMSNorm(d_edge),
+            nn.Linear(d_edge, h_e),
+            nn.SiLU(),
+        )
+        # Edge heads: sign_logit (-> tanh), log_abs_K, 15-bin dead time, is_coupled, is_rhp
+        self.head_sign = nn.Linear(h_e, 1)
+        self.head_log_abs_k = nn.Linear(h_e, 1)
+        self.head_dead_bin = nn.Linear(h_e, N_LAG_BINS)
+        self.head_is_coupled = nn.Linear(h_e, 1)
+        self.head_is_rhp = nn.Linear(h_e, 1)
+
+        # CV heads: is_frozen, is_integrating
+        self.cv_trunk = nn.Sequential(
+            RMSNorm(d_ch),
+            nn.Linear(d_ch, h_n),
+            nn.SiLU(),
+        )
+        self.head_is_frozen = nn.Linear(h_n, 1)
+        self.head_is_integrating = nn.Linear(h_n, 1)
+
+        # MV head: is_stuck
+        self.mv_trunk = nn.Sequential(
+            RMSNorm(d_ch),
+            nn.Linear(d_ch, h_n),
+            nn.SiLU(),
+        )
+        self.head_is_stuck = nn.Linear(h_n, 1)
+
+    def forward(
+        self,
+        edge_feat: torch.Tensor,
+        cv_feat: torch.Tensor,
+        mv_feat: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        ef = self.edge_trunk(edge_feat.float())
+        cf = self.cv_trunk(cv_feat.float())
+        mf = self.mv_trunk(mv_feat.float())
+        sign_logit = self.head_sign(ef).squeeze(-1)
+        return dict(
+            sign_logit=sign_logit,
+            sign_tanh=torch.tanh(sign_logit),
+            log_abs_k=self.head_log_abs_k(ef).squeeze(-1),
+            dead_bin_logits=self.head_dead_bin(ef),
+            is_coupled_logit=self.head_is_coupled(ef).squeeze(-1),
+            is_rhp_logit=self.head_is_rhp(ef).squeeze(-1),
+            is_frozen_logit=self.head_is_frozen(cf).squeeze(-1),
+            is_integrating_logit=self.head_is_integrating(cf).squeeze(-1),
+            is_stuck_logit=self.head_is_stuck(mf).squeeze(-1),
+        )
+
+    def compute_loss(
+        self,
+        preds: Mapping[str, torch.Tensor],
+        targets: Mapping[str, torch.Tensor],
+        *,
+        edge_mask: Optional[torch.Tensor] = None,
+        coupled_mask: Optional[torch.Tensor] = None,
+        cv_mask: Optional[torch.Tensor] = None,
+        mv_mask: Optional[torch.Tensor] = None,
+        weights: Optional[Mapping[str, float]] = None,
+    ) -> dict[str, torch.Tensor]:
+        """Compute masked multi-task SysID + fault auxiliary losses (returns dict with `total_loss`)."""
+        w_cfg = dict(
+            sign_k=1.0,
+            log_abs_k=0.5,
+            dead_bin=0.5,
+            is_coupled=0.5,
+            is_rhp=0.5,
+            is_frozen=0.5,
+            is_integrating=0.5,
+            is_stuck=0.5,
+        )
+        if weights is not None:
+            w_cfg.update({k: float(v) for k, v in weights.items()})
+
+        ref = preds["sign_tanh"]
+        total = ref.new_zeros(())
+        out: dict[str, torch.Tensor] = {}
+
+        def _masked_mean(loss_elem: torch.Tensor, mask: Optional[torch.Tensor]) -> torch.Tensor:
+            if mask is None:
+                return loss_elem.mean()
+            m = mask.to(device=loss_elem.device, dtype=loss_elem.dtype)
+            return (loss_elem * m).sum() / m.sum().clamp_min(1.0)
+
+        em = edge_mask
+        cm_coup = coupled_mask if coupled_mask is not None else em
+
+        if "sign_k" in targets:
+            tgt = targets["sign_k"].float()
+            # Masked Huber on tanh + BCE on sign_logit for coupled edges (fast convergence!)
+            m_s = cm_coup
+            if m_s is None:
+                m_s = (tgt.abs() > 0.5).float()
+            else:
+                m_s = m_s.float() * (tgt.abs() > 0.5).float()
+            l_reg = F.smooth_l1_loss(preds["sign_tanh"], tgt, reduction="none")
+            l_bce = F.binary_cross_entropy_with_logits(preds["sign_logit"], (tgt > 0.0).float(), reduction="none")
+            l_sign = _masked_mean(0.5 * l_reg + 0.5 * l_bce, m_s)
+            out["loss_sign_k"] = l_sign
+            total = total + w_cfg["sign_k"] * l_sign
+
+        if "log_abs_k" in targets:
+            l_k = _masked_mean(F.smooth_l1_loss(preds["log_abs_k"], targets["log_abs_k"].float(), reduction="none"), cm_coup)
+            out["loss_log_abs_k"] = l_k
+            total = total + w_cfg["log_abs_k"] * l_k
+
+        if "dead_bin" in targets:
+            logits = preds["dead_bin_logits"]
+            tgt_b = targets["dead_bin"].long().clamp(0, N_LAG_BINS - 1)
+            ce = F.cross_entropy(logits.reshape(-1, N_LAG_BINS), tgt_b.reshape(-1), reduction="none").reshape_as(tgt_b)
+            l_db = _masked_mean(ce, cm_coup)
+            out["loss_dead_bin"] = l_db
+            total = total + w_cfg["dead_bin"] * l_db
+
+        if "is_coupled" in targets:
+            l_cp = _masked_mean(
+                F.binary_cross_entropy_with_logits(preds["is_coupled_logit"], targets["is_coupled"].float(), reduction="none"),
+                em,
+            )
+            out["loss_is_coupled"] = l_cp
+            total = total + w_cfg["is_coupled"] * l_cp
+
+        if "is_rhp" in targets:
+            l_rhp = _masked_mean(
+                F.binary_cross_entropy_with_logits(preds["is_rhp_logit"], targets["is_rhp"].float(), reduction="none"),
+                cm_coup,
+            )
+            out["loss_is_rhp"] = l_rhp
+            total = total + w_cfg["is_rhp"] * l_rhp
+
+        if "is_frozen" in targets:
+            l_fr = _masked_mean(
+                F.binary_cross_entropy_with_logits(preds["is_frozen_logit"], targets["is_frozen"].float(), reduction="none"),
+                cv_mask,
+            )
+            out["loss_is_frozen"] = l_fr
+            total = total + w_cfg["is_frozen"] * l_fr
+
+        if "is_integrating" in targets:
+            l_int = _masked_mean(
+                F.binary_cross_entropy_with_logits(
+                    preds["is_integrating_logit"], targets["is_integrating"].float(), reduction="none"
+                ),
+                cv_mask,
+            )
+            out["loss_is_integrating"] = l_int
+            total = total + w_cfg["is_integrating"] * l_int
+
+        if "is_stuck" in targets:
+            l_st = _masked_mean(
+                F.binary_cross_entropy_with_logits(preds["is_stuck_logit"], targets["is_stuck"].float(), reduction="none"),
+                mv_mask,
+            )
+            out["loss_is_stuck"] = l_st
+            total = total + w_cfg["is_stuck"] * l_st
+
+        out["total_loss"] = total
+        return out
+
+
+class M5PrivilegedCritic(nn.Module):
+    """Lightweight training-only asymmetric value critic `V_phi(cv_feat, mv_feat, priv_summary)` for GAE.
+
+    100% pure RL (ZERO MPC teacher!), 100% discarded at checkpoint export / deploy.
+    """
+
+    def __init__(self, cfg: M5Config, priv_dim: int = 16) -> None:
+        super().__init__()
+        d_ch = cfg.d_ch
+        h = max(128, d_ch // 2)
+        self.priv_dim = int(priv_dim)
+
+        self.cv_norm = RMSNorm(d_ch)
+        self.cv_att = nn.Linear(d_ch, 1, bias=False)
+        self.cv_proj = nn.Linear(d_ch, h)
+
+        self.mv_norm = RMSNorm(d_ch)
+        self.mv_att = nn.Linear(d_ch, 1, bias=False)
+        self.mv_proj = nn.Linear(d_ch, h)
+
+        self.priv_enc = nn.Sequential(
+            nn.Linear(self.priv_dim, h),
+            RMSNorm(h),
+            nn.SiLU(),
+            nn.Linear(h, h),
+        )
+        self.val_head = nn.Sequential(
+            nn.Linear(3 * h, h),
+            RMSNorm(h),
+            nn.SiLU(),
+            nn.Linear(h, 1),
+        )
+        nn.init.normal_(self.val_head[-1].weight, std=0.02)
+        nn.init.zeros_(self.val_head[-1].bias)
+
+    def forward(
+        self,
+        cv_feat: torch.Tensor,
+        mv_feat: torch.Tensor,
+        priv_summary: torch.Tensor,
+        *,
+        cv_mask: Optional[torch.Tensor] = None,
+        mv_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Compute scalar value estimate `(...,)` from policy channel features + compact privileged summary."""
+        cf = self.cv_norm(cv_feat.float())
+        mf = self.mv_norm(mv_feat.float())
+
+        c_logits = self.cv_att(cf).squeeze(-1)
+        if cv_mask is not None:
+            cm_b = cv_mask > 0.5
+            c_logits = c_logits.masked_fill(~cm_b, -1e4)
+            wc = torch.softmax(c_logits, dim=-1) * cm_b.float()
+        else:
+            wc = torch.softmax(c_logits, dim=-1)
+        cv_pool = (self.cv_proj(cf) * wc.unsqueeze(-1)).sum(dim=-2)
+
+        m_logits = self.mv_att(mf).squeeze(-1)
+        if mv_mask is not None:
+            mm_b = mv_mask > 0.5
+            m_logits = m_logits.masked_fill(~mm_b, -1e4)
+            wm = torch.softmax(m_logits, dim=-1) * mm_b.float()
+        else:
+            wm = torch.softmax(m_logits, dim=-1)
+        mv_pool = (self.mv_proj(mf) * wm.unsqueeze(-1)).sum(dim=-2)
+
+        pv = self.priv_enc(priv_summary.float())
+        return self.val_head(torch.cat((cv_pool, mv_pool, pv), dim=-1)).squeeze(-1)
+
+
+class M5TrainWrapper(nn.Module):
+    """Training-only container bundling deployable `policy` with separable `aux_heads` and `critic`."""
+
+    def __init__(self, cfg: M5Config, *, priv_dim: int = 16, use_critic: bool = True) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.policy = M5Policy(cfg)
+        self.aux_heads = M5AuxSysIDHeads(cfg)
+        self.critic: Optional[M5PrivilegedCritic] = M5PrivilegedCritic(cfg, priv_dim=priv_dim) if use_critic else None
+
+    def export_deploy_state_dict(self) -> dict[str, torch.Tensor]:
+        """Export a deploy-only `M5Policy` state_dict with 100% of aux_heads & critic weights stripped."""
+        return export_deploy_state_dict(self)
+
+
+def _strip_prefix(key: str, prefix: str) -> str:
+    return key[len(prefix) :] if key.startswith(prefix) else key
+
+
+def export_deploy_state_dict(
+    model_or_state: Union[M5Policy, M5TrainWrapper, Mapping[str, torch.Tensor]],
+) -> dict[str, torch.Tensor]:
+    """Strip 100% of training-only `aux_heads` & `critic` weights and verify zero forbidden keys remain."""
+    if isinstance(model_or_state, M5TrainWrapper):
+        raw_sd: Mapping[str, torch.Tensor] = model_or_state.state_dict()
+    elif isinstance(model_or_state, M5Policy):
+        raw_sd = model_or_state.state_dict()
+    elif isinstance(model_or_state, Mapping):
+        raw_sd = model_or_state
+    else:
+        raise TypeError(f"Expected M5Policy, M5TrainWrapper, or state_dict Mapping; got {type(model_or_state).__name__}")
+
+    clean: dict[str, torch.Tensor] = {}
+    for k, v in raw_sd.items():
+        nk = _strip_prefix(str(k), "_orig_mod.")
+        if nk.startswith("aux_heads.") or nk.startswith("critic."):
+            continue
+        nk = _strip_prefix(nk, "policy.")
+        nk = _strip_prefix(nk, "_orig_mod.")
+        lower_k = nk.lower()
+        for frag in _FORBIDDEN_DEPLOY_FRAGMENTS:
+            if frag in lower_k:
+                raise RuntimeError(f"Constitutional violation: forbidden training-only key {nk!r} leaked into deploy export!")
+        clean[nk] = v.detach().clone()
+
+    if not clean:
+        raise ValueError("export_deploy_state_dict produced an empty state_dict")
+    return clean
+
+
+def m5_model_size(cfg_or_net: Union[M5Config, M5Policy]) -> int:
+    """Return exact deployable parameter count for `M5Policy` without allocating weights when given `M5Config`."""
+    if isinstance(cfg_or_net, M5Policy):
+        return sum(p.numel() for p in cfg_or_net.parameters())
+    with torch.device("meta"):
+        net = M5Policy(cfg_or_net)
+    return sum(p.numel() for p in net.parameters())
+
+
+def m5_model_name(cfg_or_net: Union[M5Config, M5Policy]) -> str:
+    """Return canonical AIO M.5 identifier `AIO M.5.<params>.PureNeural`."""
+    n = m5_model_size(cfg_or_net)
+    if n >= 999_500_000:
+        tag = f"{round(n / 1_000_000_000)}B"
+    elif n >= 999_500:
+        tag = f"{round(n / 1_000_000)}M"
+    elif n >= 1_000:
+        tag = f"{round(n / 1_000)}K"
+    else:
+        tag = str(n)
+    return f"AIO M.5.{tag}.PureNeural"
+
+
+__all__ = [
+    "W_PIPE",
+    "LAG_BINS_V5",
+    "N_LAG_BINS",
+    "M5_SIZES",
+    "lag_to_bin_index",
+    "RMSNorm",
+    "M5Config",
+    "M5State",
+    "CascadedMultiScaleMemory",
+    "FastGRUCell",
+    "LagPoolEncoder",
+    "AxialPairMix",
+    "ActionRefinementStep",
+    "M5Policy",
+    "M5AuxSysIDHeads",
+    "M5PrivilegedCritic",
+    "M5TrainWrapper",
+    "export_deploy_state_dict",
+    "m5_model_size",
+    "m5_model_name",
+]
