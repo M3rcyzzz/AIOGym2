@@ -41,6 +41,10 @@ from aio.m5_search.belief_forks import (
     build_belief_sister_worlds,
     make_causal_eval_batch,
 )
+from aio.m5_search.diff_proposal import (
+    DiffProposalConfig,
+    propose_belief_grad_candidates,
+)
 from hflash.core.step import observe as hflash_observe
 from hflash.core.step import step as hflash_step
 from hflash.core.types import L_FAIL, ProcessBatch, SimState
@@ -70,6 +74,10 @@ class SearchConfig:
     guard_mode: str = "adaptive_fast"
     cost_field: str = "loss"
     use_bf16: bool = True
+    use_belief_grad_proposal: bool = False
+    diff_grad_horizon: int = 12
+    diff_n_grad_steps: int = 1
+    diff_step_scales: tuple[float, ...] = (0.15, 0.35, 0.65)
 
 
 @dataclass
@@ -1116,6 +1124,81 @@ def search_at_fork(
             fork_tick=k_fork,
             cem_round=0,
         )
+
+        # 3b. Opt-in training-only belief-averaged differentiable Hflash gradient candidates
+        #     Strictly injected as candidate slots adjudicated by the exact same real forward Hflash H-tick rollout!
+        if bool(getattr(cfg_use, "use_belief_grad_proposal", False)):
+            diff_cfg = DiffProposalConfig(
+                enabled=True,
+                grad_horizon=max(1, int(getattr(cfg_use, "diff_grad_horizon", 12))),
+                n_grad_steps=max(1, int(getattr(cfg_use, "diff_n_grad_steps", 1))),
+                step_scales=tuple(float(x) for x in getattr(cfg_use, "diff_step_scales", (0.15, 0.35, 0.65))),
+                shift_decay_rho=float(getattr(cfg_use, "shift_decay_rho", 0.85)),
+                shift_len=max(1, int(getattr(cfg_use, "shift_len", 12))),
+                gamma=float(cfg_use.gamma),
+                cost_field=str(cfg_use.cost_field),
+            )
+            prop_macro, prop_info = propose_belief_grad_candidates(
+                sister_batch_bw=sister_batch_bw,
+                sister_state_bw=sister_state_bw,
+                belief_weights=belief_weights,
+                a_orig=a_orig,
+                auth_mask=auth_fork,
+                obs_fork=obs_fork,
+                fork_tick=k_fork,
+                search_seed=int(search_seed),
+                cfg=diff_cfg,
+                macro_len=L,
+                persistent_shift=bool(getattr(cfg_use, "persistent_shift", True)),
+                resample_future_disturbances=bool(cfg_use.resample_future_disturbances),
+                guard_mode=str(cfg_use.guard_mode),
+                calm=bool(calm),
+                unpaired_obs=bool(unpaired_obs),
+                policy=policy,
+                obs_state=obs_st_base,
+                m5_state=m5_st_base,
+                prev_req=prev_req_base,
+                prior=prior_b,
+                dt=dt_b,
+                return_info=True,
+            )
+            if prop_macro is not None and prop_info is not None:
+                protected = {0, 1}
+                for idx_k, kind_k in enumerate(cand_kinds):
+                    if kind_k in ("small_probe", "elite_reuse"):
+                        protected.add(idx_k)
+                avail_slots = [idx_k for idx_k in range(K - 1, 1, -1) if idx_k not in protected]
+                n_prop = int(prop_macro.shape[1])
+                inject_slots = list(reversed(avail_slots[:n_prop]))
+                if inject_slots:
+                    cand_macro = cand_macro.clone()
+                    cand_exec_len = cand_exec_len.clone()
+                    kinds_list = list(cand_kinds)
+                    valid_u = prop_info["valid_unit_mask"].to(device=dev, dtype=torch.bool)
+                    ones_d = torch.ones((b,), device=dev, dtype=torch.long)
+                    use_ps = bool(getattr(cfg_use, "persistent_shift", True))
+                    exec_base = torch.full(
+                        (b,),
+                        max(1, int(getattr(cfg_use, "shift_len", 12))) if use_ps else L,
+                        device=dev,
+                        dtype=torch.long,
+                    )
+                    diff_exec = torch.where(is_blind_unit, ones_d, exec_base)
+                    scales_used = prop_info["step_scales"]
+                    for s_i, slot_idx in enumerate(inject_slots):
+                        cand_macro[:, slot_idx] = torch.where(
+                            valid_u[:, None, None],
+                            prop_macro[:, s_i].to(device=dev, dtype=cand_macro.dtype),
+                            cand_macro[:, slot_idx],
+                        )
+                        cand_exec_len[:, slot_idx] = torch.where(
+                            valid_u,
+                            diff_exec,
+                            cand_exec_len[:, slot_idx],
+                        )
+                        eta_lbl = f"{float(scales_used[s_i]):.2f}".replace(".", "p")
+                        kinds_list[slot_idx] = f"belief_grad_{eta_lbl}"
+                    cand_kinds = tuple(kinds_list)
 
         ev = _evaluate_candidates_over_mc(
             policy=policy,

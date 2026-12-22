@@ -315,6 +315,10 @@ class SearchDistillConfig:
     shift_len: int = 12
     orig_scale_floor: float = 0.05
     guided_rollout_prob: float = 0.75
+    use_belief_grad_proposal: bool = False
+    diff_grad_horizon: int = 12
+    diff_n_grad_steps: int = 1
+    diff_step_scales: tuple[float, ...] = (0.15, 0.35, 0.65)
 
     # Off-Policy Replay & Periodic Reanalyze
     replay_capacity: int = 2048
@@ -807,6 +811,10 @@ def _build_search_config(cfg: SearchDistillConfig, *, use_bf16: bool = False) ->
         "orig_scale_floor": float(cfg.orig_scale_floor),
         "guard_mode": str(cfg.guard_mode),
         "use_bf16": bool(use_bf16),
+        "use_belief_grad_proposal": bool(cfg.use_belief_grad_proposal),
+        "diff_grad_horizon": int(cfg.diff_grad_horizon),
+        "diff_n_grad_steps": int(cfg.diff_n_grad_steps),
+        "diff_step_scales": tuple(float(x) for x in cfg.diff_step_scales),
     }
     try:
         accepted = {f.name for f in dc_fields(SearchConfig)}
