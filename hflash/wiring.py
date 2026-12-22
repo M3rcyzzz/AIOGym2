@@ -32,6 +32,7 @@ InnerLoopImpl = Literal[
     "compiled_outer_pi",
 ]
 ReadbackSource = Literal["actuator_pos", "sp_readback", "pid_output", "none"]
+ReadbackMode = Literal["normal", "none", "stale", "delayed"]
 RemoteLossFallback = Literal["inner_auto", "field_local_manual"]
 BuiltinRegulatorKind = Literal["none", "explicit_inner_pi"]
 ZeroDeltaPolicy = Literal["no_send", "hold_last_sent", "resend_effective"]
@@ -71,6 +72,17 @@ READBACK_NONE: int = 3
 
 READBACK_NAMES: tuple[str, ...] = ("actuator_pos", "sp_readback", "pid_output", "none")
 READBACK_TO_ID: dict[str, int] = {name: idx for idx, name in enumerate(READBACK_NAMES)}
+
+READBACK_MODE_NORMAL: int = 0
+READBACK_MODE_NONE: int = 1
+READBACK_MODE_STALE: int = 2
+READBACK_MODE_DELAYED: int = 3
+READBACK_NORMAL: int = READBACK_MODE_NORMAL
+READBACK_STALE: int = READBACK_MODE_STALE
+READBACK_DELAYED: int = READBACK_MODE_DELAYED
+
+READBACK_MODE_NAMES: tuple[str, ...] = ("normal", "none", "stale", "delayed")
+READBACK_MODE_TO_ID: dict[str, int] = {name: idx for idx, name in enumerate(READBACK_MODE_NAMES)}
 
 FALLBACK_INNER_AUTO: int = 0
 FALLBACK_FIELD_LOCAL_MANUAL: int = 1
@@ -1319,6 +1331,496 @@ class AuthScheduleSpec:
 
 
 @dataclass
+class ReadbackSpec:
+    """Declarative pure-tensor device readback capability & quality spec (zero `.item()` / `.nonzero()`).
+
+    Completely decoupled from `CapSpec` and fault occurrence. All tensors have shape `(B, nmv)`:
+      - `mode`: `(B, nmv)` int64 in `{0: normal, 1: none, 2: stale, 3: delayed}`
+      - `delay_ticks`: `(B, nmv)` int64 >= 0 (effective lag in decision ticks for `delayed` mode)
+      - `stale_period_ticks`: `(B, nmv)` int64 >= 0 (`0` = frozen at handover; `P > 0` = refreshes every `P` ticks)
+      - `ring_depth`: Python int ring-buffer capacity (`>= max_delay + 2`, default `8`)
+    """
+
+    NORMAL = READBACK_MODE_NORMAL
+    NONE = READBACK_MODE_NONE
+    STALE = READBACK_MODE_STALE
+    DELAYED = READBACK_MODE_DELAYED
+
+    mode: torch.Tensor                  # (B, nmv) int64
+    delay_ticks: torch.Tensor           # (B, nmv) int64
+    stale_period_ticks: torch.Tensor    # (B, nmv) int64
+    ring_depth: int = 8
+
+    @property
+    def batch_size(self) -> int:
+        return int(self.mode.shape[0])
+
+    @property
+    def nmv(self) -> int:
+        return int(self.mode.shape[1])
+
+    @property
+    def device(self) -> torch.device:
+        return self.mode.device
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, ReadbackSpec):
+            return NotImplemented
+        return (
+            torch.equal(self.mode, other.mode)
+            and torch.equal(self.delay_ticks, other.delay_ticks)
+            and torch.equal(self.stale_period_ticks, other.stale_period_ticks)
+            and int(self.ring_depth) == int(other.ring_depth)
+        )
+
+    @classmethod
+    def normal(
+        cls,
+        batch_size: int,
+        nmv: int,
+        *,
+        device: Union[str, torch.device] = "cpu",
+        ring_depth: int = 8,
+    ) -> "ReadbackSpec":
+        dev = torch.device(device)
+        b, m = int(batch_size), int(nmv)
+        return cls(
+            mode=torch.full((b, m), READBACK_MODE_NORMAL, dtype=torch.long, device=dev),
+            delay_ticks=torch.zeros((b, m), dtype=torch.long, device=dev),
+            stale_period_ticks=torch.zeros((b, m), dtype=torch.long, device=dev),
+            ring_depth=max(int(ring_depth), 4),
+        )
+
+    @classmethod
+    def from_modes(
+        cls,
+        modes: Union[str, int, Sequence[Union[str, int]], Sequence[Sequence[Union[str, int]]]],
+        *,
+        batch_size: Optional[int] = None,
+        nmv: Optional[int] = None,
+        delay_ticks: Union[int, Sequence[int], Sequence[Sequence[int]]] = 2,
+        stale_period_ticks: Union[int, Sequence[int], Sequence[Sequence[int]]] = 0,
+        device: Union[str, torch.device] = "cpu",
+        ring_depth: Optional[int] = None,
+    ) -> "ReadbackSpec":
+        """Build a `ReadbackSpec` from scalar, 1D `(nmv,)`, or 2D `(B, nmv)` mode/delay specifications."""
+        dev = torch.device(device)
+
+        def _parse_mode(v: Union[str, int]) -> int:
+            if isinstance(v, str):
+                k = v.strip().lower()
+                if k not in READBACK_MODE_TO_ID:
+                    raise ValueError(f"Unsupported readback mode {v!r}; expected one of {READBACK_MODE_NAMES}")
+                return READBACK_MODE_TO_ID[k]
+            iv = int(v)
+            if iv < 0 or iv >= len(READBACK_MODE_NAMES):
+                raise ValueError(f"Unsupported readback mode id {iv}; expected 0..{len(READBACK_MODE_NAMES) - 1}")
+            return iv
+
+        if isinstance(modes, (str, int)):
+            if batch_size is None or nmv is None:
+                raise ValueError("Scalar modes requires explicit batch_size and nmv")
+            b, m = int(batch_size), int(nmv)
+            mid = _parse_mode(modes)
+            mode_grid = [[mid for _ in range(m)] for _ in range(b)]
+        else:
+            seq = list(modes)
+            if not seq:
+                raise ValueError("modes sequence must be non-empty")
+            if isinstance(seq[0], (str, int)):
+                m = len(seq) if nmv is None else int(nmv)
+                b = 1 if batch_size is None else int(batch_size)
+                row = [_parse_mode(x) for x in seq]  # type: ignore[arg-type]
+                if len(row) != m:
+                    raise ValueError(f"1D modes length {len(row)} != nmv={m}")
+                mode_grid = [list(row) for _ in range(b)]
+            else:
+                b = len(seq) if batch_size is None else int(batch_size)
+                if len(seq) != b:
+                    raise ValueError(f"2D modes batch length {len(seq)} != batch_size={b}")
+                first_row = list(seq[0])  # type: ignore[arg-type]
+                m = len(first_row) if nmv is None else int(nmv)
+                mode_grid = []
+                for u_i, r_raw in enumerate(seq):
+                    r_list = [_parse_mode(x) for x in r_raw]  # type: ignore[union-attr]
+                    if len(r_list) != m:
+                        raise ValueError(f"modes[{u_i}] length {len(r_list)} != nmv={m}")
+                    mode_grid.append(r_list)
+
+        def _expand_int_grid(val: Any, name: str, min_v: int = 0) -> tuple[list[list[int]], int]:
+            if isinstance(val, int) and not isinstance(val, bool):
+                iv = max(min_v, int(val))
+                return [[iv for _ in range(m)] for _ in range(b)], iv
+            seq_v = list(val)
+            if seq_v and isinstance(seq_v[0], int) and not isinstance(seq_v[0], bool):
+                if len(seq_v) == m:
+                    row_v = [max(min_v, int(x)) for x in seq_v]
+                    return [list(row_v) for _ in range(b)], max(row_v, default=min_v)
+                if len(seq_v) == b:
+                    grid_v = [[max(min_v, int(seq_v[u_i])) for _ in range(m)] for u_i in range(b)]
+                    return grid_v, max((max(r, default=min_v) for r in grid_v), default=min_v)
+                raise ValueError(f"{name} 1D length {len(seq_v)} does not match batch_size={b} or nmv={m}")
+            if len(seq_v) != b:
+                raise ValueError(f"{name} 2D length {len(seq_v)} != batch_size={b}")
+            grid_v = []
+            max_seen = min_v
+            for u_i, r_raw in enumerate(seq_v):
+                r_v = [max(min_v, int(x)) for x in r_raw]
+                if len(r_v) != m:
+                    raise ValueError(f"{name}[{u_i}] length {len(r_v)} != nmv={m}")
+                if r_v:
+                    max_seen = max(max_seen, max(r_v))
+                grid_v.append(r_v)
+            return grid_v, max_seen
+
+        del_grid, max_del = _expand_int_grid(delay_ticks, "delay_ticks", min_v=0)
+        sp_grid, _ = _expand_int_grid(stale_period_ticks, "stale_period_ticks", min_v=0)
+        eff_depth = max(int(ring_depth) if ring_depth is not None else max(8, max_del + 2), max_del + 2, 4)
+        return cls(
+            mode=torch.tensor(mode_grid, dtype=torch.long, device=dev),
+            delay_ticks=torch.tensor(del_grid, dtype=torch.long, device=dev),
+            stale_period_ticks=torch.tensor(sp_grid, dtype=torch.long, device=dev),
+            ring_depth=eff_depth,
+        )
+
+    def clone(self) -> "ReadbackSpec":
+        return ReadbackSpec(
+            mode=self.mode.clone(),
+            delay_ticks=self.delay_ticks.clone(),
+            stale_period_ticks=self.stale_period_ticks.clone(),
+            ring_depth=int(self.ring_depth),
+        )
+
+    def to(
+        self,
+        device: Union[str, torch.device, None] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> "ReadbackSpec":
+        _ = dtype
+        dev = torch.device(device) if device is not None else None
+        return ReadbackSpec(
+            mode=_move_tensor(self.mode, dev, None),
+            delay_ticks=_move_tensor(self.delay_ticks, dev, None),
+            stale_period_ticks=_move_tensor(self.stale_period_ticks, dev, None),
+            ring_depth=int(self.ring_depth),
+        )
+
+    def pin_memory(self) -> "ReadbackSpec":
+        return ReadbackSpec(
+            mode=_pin_tensor(self.mode),
+            delay_ticks=_pin_tensor(self.delay_ticks),
+            stale_period_ticks=_pin_tensor(self.stale_period_ticks),
+            ring_depth=int(self.ring_depth),
+        )
+
+    def select_units(self, indices: Union[Sequence[int], torch.Tensor]) -> "ReadbackSpec":
+        if isinstance(indices, torch.Tensor):
+            idx = indices.to(device=self.mode.device, dtype=torch.long)
+        else:
+            b = self.batch_size
+            idx = torch.tensor(
+                [int(i) + b if int(i) < 0 else int(i) for i in indices],
+                dtype=torch.long,
+                device=self.mode.device,
+            )
+        return ReadbackSpec(
+            mode=self.mode[idx].clone(),
+            delay_ticks=self.delay_ticks[idx].clone(),
+            stale_period_ticks=self.stale_period_ticks[idx].clone(),
+            ring_depth=int(self.ring_depth),
+        )
+
+    @classmethod
+    def concat(
+        cls,
+        specs: Sequence["ReadbackSpec"],
+        *,
+        order: Optional[torch.Tensor] = None,
+    ) -> "ReadbackSpec":
+        if not specs:
+            raise ValueError("ReadbackSpec.concat requires at least one ReadbackSpec")
+        dev = specs[0].device
+        nmv = specs[0].nmv
+        for s in specs[1:]:
+            if s.nmv != nmv:
+                raise ValueError(f"Cannot concatenate ReadbackSpec with mismatched nmv: {s.nmv} != {nmv}")
+        ord_t = order.to(device=dev, dtype=torch.long) if order is not None else None
+        max_depth = max(int(s.ring_depth) for s in specs)
+
+        def _cat(xs: list[torch.Tensor]) -> torch.Tensor:
+            out = torch.cat([x.to(dev) for x in xs], dim=0)
+            return out[ord_t].clone() if ord_t is not None else out
+
+        return cls(
+            mode=_cat([s.mode for s in specs]),
+            delay_ticks=_cat([s.delay_ticks for s in specs]),
+            stale_period_ticks=_cat([s.stale_period_ticks for s in specs]),
+            ring_depth=max_depth,
+        )
+
+    def freeze_at(self, k: int) -> "ReadbackSpec":
+        _ = k
+        return self.clone()
+
+    def to_pack_dict(self) -> dict[str, np.ndarray]:
+        return {
+            "mode": self.mode.detach().cpu().numpy(),
+            "delay_ticks": self.delay_ticks.detach().cpu().numpy(),
+            "stale_period_ticks": self.stale_period_ticks.detach().cpu().numpy(),
+        }
+
+    @classmethod
+    def from_pack_dict(
+        cls,
+        d: Mapping[str, Any],
+        *,
+        device: Union[str, torch.device, None] = None,
+        ring_depth: int = 8,
+    ) -> "ReadbackSpec":
+        dev = torch.device(device) if device is not None else torch.device("cpu")
+        req = ("mode", "delay_ticks", "stale_period_ticks")
+        missing = [k for k in req if k not in d]
+        if missing:
+            raise ValueError(f"Incomplete ReadbackSpec pack dict: missing {missing}")
+
+        def _load(k: str) -> torch.Tensor:
+            v = d[k]
+            t = v.detach().clone() if isinstance(v, torch.Tensor) else torch.from_numpy(np.ascontiguousarray(v))
+            return t.to(device=dev, dtype=torch.long)
+
+        mode = _load("mode")
+        delay_ticks = _load("delay_ticks")
+        stale_period_ticks = _load("stale_period_ticks")
+        if mode.ndim != 2:
+            raise ValueError(f"ReadbackSpec.mode must be 2D (B, nmv), got shape {tuple(mode.shape)}")
+        if tuple(delay_ticks.shape) != tuple(mode.shape) or tuple(stale_period_ticks.shape) != tuple(mode.shape):
+            raise ValueError(
+                f"ReadbackSpec tensor shapes mismatch: mode={tuple(mode.shape)}, "
+                f"delay_ticks={tuple(delay_ticks.shape)}, stale_period_ticks={tuple(stale_period_ticks.shape)}"
+            )
+        return cls(
+            mode=mode,
+            delay_ticks=delay_ticks,
+            stale_period_ticks=stale_period_ticks,
+            ring_depth=max(int(ring_depth), 4),
+        )
+
+
+@dataclass
+class ReadbackBuffer:
+    """Pure-tensor fixed ring-buffer & stale-hold runtime state for `ReadbackSpec` (zero `.item()` / `.nonzero()`)."""
+
+    ring_val: torch.Tensor       # (B, R, nmv) float
+    ring_known: torch.Tensor     # (B, R, nmv) bool
+    ring_tick: torch.Tensor      # (B, R, nmv) int64
+    stale_val: torch.Tensor      # (B, nmv) float
+    stale_known: torch.Tensor    # (B, nmv) bool
+    stale_age: torch.Tensor      # (B, nmv) int64
+    curr_age: torch.Tensor       # (B, nmv) int64
+    prev_age: torch.Tensor       # (B, nmv) int64
+
+    @property
+    def batch_size(self) -> int:
+        return int(self.ring_val.shape[0])
+
+    @property
+    def depth(self) -> int:
+        return int(self.ring_val.shape[1])
+
+    @property
+    def nmv(self) -> int:
+        return int(self.ring_val.shape[2])
+
+    @classmethod
+    def init(
+        cls,
+        spec: ReadbackSpec,
+        *,
+        raw_val: torch.Tensor,
+        raw_known: torch.Tensor,
+        fallback_u: torch.Tensor,
+        mvm_b: torch.Tensor,
+    ) -> tuple["ReadbackBuffer", torch.Tensor, torch.Tensor]:
+        dev = raw_val.device
+        b, nmv = int(raw_val.shape[0]), int(raw_val.shape[1])
+        depth = max(int(spec.ring_depth), 4)
+        mode = spec.mode.to(dev)
+        raw_k = raw_known.to(dev, dtype=torch.bool) & mvm_b.to(dev, dtype=torch.bool)
+        is_none = mode == READBACK_MODE_NONE
+        is_stale = mode == READBACK_MODE_STALE
+
+        ring_val = raw_val[:, None, :].expand(b, depth, nmv).contiguous().clone()
+        ring_known = raw_k[:, None, :].expand(b, depth, nmv).contiguous().clone()
+        ring_tick = torch.zeros((b, depth, nmv), dtype=torch.long, device=dev)
+        stale_val = raw_val.clone()
+        stale_known = raw_k.clone()
+        zero_age = torch.zeros((b, nmv), dtype=torch.long, device=dev)
+        one_age = torch.ones((b, nmv), dtype=torch.long, device=dev)
+        stale_age = torch.where(is_stale & raw_k, one_age, zero_age)
+
+        eff_val = torch.where(is_none, fallback_u, raw_val)
+        eff_known = torch.where(is_none, torch.zeros_like(raw_k), raw_k)
+        eff_age = torch.where(is_stale & eff_known, stale_age, zero_age)
+        buf = cls(
+            ring_val=ring_val,
+            ring_known=ring_known,
+            ring_tick=ring_tick,
+            stale_val=stale_val,
+            stale_known=stale_known,
+            stale_age=stale_age,
+            curr_age=eff_age,
+            prev_age=eff_age.clone(),
+        )
+        return buf, eff_val, eff_known
+
+    def update(
+        self,
+        spec: ReadbackSpec,
+        *,
+        raw_val: torch.Tensor,
+        raw_known: torch.Tensor,
+        fallback_u: torch.Tensor,
+        mvm_b: torch.Tensor,
+        tick_now: int,
+    ) -> tuple["ReadbackBuffer", torch.Tensor, torch.Tensor]:
+        dev = raw_val.device
+        depth = self.depth
+        mode = spec.mode.to(dev)
+        d_eff = spec.delay_ticks.to(dev).clamp(1, max(depth - 1, 1))
+        sp_per = spec.stale_period_ticks.to(dev).clamp_min(0)
+        mvm_d = mvm_b.to(dev, dtype=torch.bool)
+        raw_k = raw_known.to(dev, dtype=torch.bool) & mvm_d
+
+        # Pure-tensor ring-buffer write at `tick_now % depth`
+        w_slot = int(tick_now) % depth
+        slot_axis = torch.arange(depth, device=dev, dtype=torch.long)[None, :, None]
+        w_match = slot_axis == w_slot
+        ring_val = torch.where(w_match, raw_val[:, None, :], self.ring_val.to(dev, raw_val.dtype))
+        ring_known = torch.where(w_match, raw_k[:, None, :], self.ring_known.to(dev))
+        ring_tick = torch.where(w_match, torch.full_like(self.ring_tick.to(dev), int(tick_now)), self.ring_tick.to(dev))
+
+        # Pure-tensor delayed read at `max(0, tick_now - d_eff) % depth`
+        t_src = (int(tick_now) - d_eff).clamp_min(0)
+        r_slot = (t_src % depth)[:, None, :]
+        del_val = torch.gather(ring_val, 1, r_slot)[:, 0, :]
+        del_known = torch.gather(ring_known, 1, r_slot)[:, 0, :] & mvm_d
+        del_tick = torch.gather(ring_tick, 1, r_slot)[:, 0, :]
+        del_age = (int(tick_now) - del_tick).clamp_min(0)
+
+        # Pure-tensor stale update (0 = frozen from handover; P > 0 = periodic refresh every P ticks)
+        refresh_stale = (sp_per > 0) & ((int(tick_now) % sp_per.clamp_min(1)) == 0)
+        new_stale_val = torch.where(refresh_stale, raw_val, self.stale_val.to(dev, raw_val.dtype))
+        new_stale_known = torch.where(refresh_stale, raw_k, self.stale_known.to(dev)) & mvm_d
+        new_stale_age = torch.where(refresh_stale, torch.zeros_like(self.stale_age.to(dev)), self.stale_age.to(dev) + 1)
+
+        is_none = mode == READBACK_MODE_NONE
+        is_stale = mode == READBACK_MODE_STALE
+        is_delayed = mode == READBACK_MODE_DELAYED
+        zero_age = torch.zeros_like(del_age)
+
+        eff_val = torch.where(
+            is_none,
+            fallback_u,
+            torch.where(is_stale, new_stale_val, torch.where(is_delayed, del_val, raw_val)),
+        )
+        eff_known = (
+            torch.where(
+                is_none,
+                torch.zeros_like(raw_k),
+                torch.where(is_stale, new_stale_known, torch.where(is_delayed, del_known, raw_k)),
+            )
+            & mvm_d
+        )
+        eff_age = torch.where(
+            is_none,
+            zero_age,
+            torch.where(is_stale, new_stale_age, torch.where(is_delayed, del_age, zero_age)),
+        )
+        eff_age = torch.where(eff_known, eff_age, zero_age)
+        new_buf = ReadbackBuffer(
+            ring_val=ring_val,
+            ring_known=ring_known,
+            ring_tick=ring_tick,
+            stale_val=new_stale_val,
+            stale_known=new_stale_known,
+            stale_age=new_stale_age,
+            curr_age=eff_age,
+            prev_age=self.curr_age.to(dev).clone(),
+        )
+        return new_buf, eff_val, eff_known
+
+    def clone(self) -> "ReadbackBuffer":
+        return ReadbackBuffer(**{f.name: getattr(self, f.name).clone() for f in fields(self)})
+
+    def to(self, device: Optional[torch.device] = None, dtype: Optional[torch.dtype] = None) -> "ReadbackBuffer":
+        return ReadbackBuffer(**{f.name: _move_tensor(getattr(self, f.name), device, dtype) for f in fields(self)})
+
+    def select_units(self, idx: torch.Tensor) -> "ReadbackBuffer":
+        return ReadbackBuffer(**{f.name: getattr(self, f.name)[idx].clone() for f in fields(self)})
+
+    def pad_depth(self, new_depth: int) -> "ReadbackBuffer":
+        if int(new_depth) <= self.depth:
+            return self.clone()
+        extra = int(new_depth) - self.depth
+        dev = self.ring_val.device
+        b, m = self.batch_size, self.nmv
+        return ReadbackBuffer(
+            ring_val=torch.cat([self.ring_val, self.ring_val[:, :1, :].expand(b, extra, m).clone()], dim=1),
+            ring_known=torch.cat([self.ring_known, self.ring_known[:, :1, :].expand(b, extra, m).clone()], dim=1),
+            ring_tick=torch.cat([self.ring_tick, self.ring_tick[:, :1, :].expand(b, extra, m).clone()], dim=1),
+            stale_val=self.stale_val.clone(),
+            stale_known=self.stale_known.clone(),
+            stale_age=self.stale_age.clone(),
+            curr_age=self.curr_age.clone(),
+            prev_age=self.prev_age.clone(),
+        )
+
+    @classmethod
+    def where(cls, mask: torch.Tensor, a: "ReadbackBuffer", b: "ReadbackBuffer") -> "ReadbackBuffer":
+        d = max(a.depth, b.depth)
+        ba = a.pad_depth(d)
+        bb = b.pad_depth(d)
+        m1 = mask.to(device=ba.ring_val.device, dtype=torch.bool)
+        m2 = m1[:, None]
+        m3 = m1[:, None, None]
+        return cls(
+            ring_val=torch.where(m3, ba.ring_val, bb.ring_val),
+            ring_known=torch.where(m3, ba.ring_known, bb.ring_known),
+            ring_tick=torch.where(m3, ba.ring_tick, bb.ring_tick),
+            stale_val=torch.where(m2, ba.stale_val, bb.stale_val),
+            stale_known=torch.where(m2, ba.stale_known, bb.stale_known),
+            stale_age=torch.where(m2, ba.stale_age, bb.stale_age),
+            curr_age=torch.where(m2, ba.curr_age, bb.curr_age),
+            prev_age=torch.where(m2, ba.prev_age, bb.prev_age),
+        )
+
+    @classmethod
+    def concat(
+        cls,
+        bufs: Sequence["ReadbackBuffer"],
+        *,
+        order: Optional[torch.Tensor] = None,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> "ReadbackBuffer":
+        max_d = max(b.depth for b in bufs)
+        padded = [b.pad_depth(max_d).to(device, dtype) for b in bufs]
+
+        def _cat(xs: list[torch.Tensor]) -> torch.Tensor:
+            out = torch.cat(xs, dim=0)
+            return out[order].clone() if order is not None else out
+
+        return cls(**{f.name: _cat([getattr(b, f.name) for b in padded]) for f in fields(cls)})
+
+    def state_dict(self) -> dict[str, torch.Tensor]:
+        return {f.name: getattr(self, f.name).clone() for f in fields(self)}
+
+    @classmethod
+    def load_state_dict(cls, sd: Mapping[str, Any]) -> "ReadbackBuffer":
+        return cls(**{f.name: sd[f.name].clone() for f in fields(cls)})
+
+
+@dataclass
 class CompiledWiring:
     """Batched, vectorized compiled wiring attached to `ProcessBatch.wiring_spec`."""
 
@@ -1357,6 +1859,7 @@ class CompiledWiring:
     port_capabilities: tuple[tuple[PortCapability, ...], ...]
     point_table: PointTable
     auth_schedule: Optional[AuthScheduleSpec] = None
+    readback_spec: Optional[ReadbackSpec] = None
 
     @property
     def batch_size(self) -> int:
@@ -1557,17 +2060,19 @@ class CompiledWiring:
         kw: dict[str, Any] = {}
         for f in fields(self):
             v = getattr(self, f.name)
-            if isinstance(v, (torch.Tensor, AuthScheduleSpec)):
+            if isinstance(v, (torch.Tensor, AuthScheduleSpec, ReadbackSpec)):
                 kw[f.name] = v.clone()
             else:
                 kw[f.name] = v
         return CompiledWiring(**kw)
 
     def freeze_at(self, k: int) -> "CompiledWiring":
-        """Clone this `CompiledWiring`, causally freezing `auth_schedule` at tick `k` if present."""
+        """Clone this `CompiledWiring`, causally freezing `auth_schedule` and `readback_spec` at tick `k` if present."""
         out = self.clone()
         if out.auth_schedule is not None:
             out.auth_schedule = out.auth_schedule.freeze_at(k)
+        if out.readback_spec is not None:
+            out.readback_spec = out.readback_spec.freeze_at(k)
         return out
 
     def to(self, device: Union[str, torch.device, None] = None, dtype: Optional[torch.dtype] = None) -> "CompiledWiring":
@@ -1577,7 +2082,7 @@ class CompiledWiring:
             v = getattr(self, f.name)
             if isinstance(v, torch.Tensor):
                 kw[f.name] = _move_tensor(v, dev, dtype)
-            elif isinstance(v, AuthScheduleSpec):
+            elif isinstance(v, (AuthScheduleSpec, ReadbackSpec)):
                 kw[f.name] = v.to(dev, dtype)
             else:
                 kw[f.name] = v
@@ -1589,7 +2094,7 @@ class CompiledWiring:
             v = getattr(self, f.name)
             if isinstance(v, torch.Tensor):
                 kw[f.name] = _pin_tensor(v)
-            elif isinstance(v, AuthScheduleSpec):
+            elif isinstance(v, (AuthScheduleSpec, ReadbackSpec)):
                 kw[f.name] = v.pin_memory()
             else:
                 kw[f.name] = v
@@ -1614,7 +2119,7 @@ class CompiledWiring:
                 kw[f.name] = v[idx_t].clone()
             elif isinstance(v, PointTable):
                 kw[f.name] = v.select_units(norm_idx)
-            elif isinstance(v, AuthScheduleSpec):
+            elif isinstance(v, (AuthScheduleSpec, ReadbackSpec)):
                 kw[f.name] = v.select_units(idx_t)
             else:
                 kw[f.name] = tuple(v[i] for i in norm_idx)
@@ -1673,6 +2178,10 @@ class CompiledWiring:
             for ak, aval in self.auth_schedule.to_pack_dict().items():
                 tensors[f"auth_schedule__{ak}"] = aval
             meta_out["auth_schedule_events"] = int(self.auth_schedule.n_events)
+        if self.readback_spec is not None:
+            for rk, rval in self.readback_spec.to_pack_dict().items():
+                tensors[f"readback_spec__{rk}"] = rval
+            meta_out["readback_spec_ring_depth"] = int(self.readback_spec.ring_depth)
         return {
             "schema": "hflash-compiled-wiring/1.0",
             "batch_size": int(self.batch_size),
@@ -1848,6 +2357,21 @@ class CompiledWiring:
             kw["auth_schedule"] = as_obj
         else:
             kw["auth_schedule"] = None
+
+        rb_prefix = "readback_spec__"
+        rb_keys = [k for k in raw_tensors.keys() if str(k).startswith(rb_prefix)]
+        if rb_keys or ("readback_spec_ring_depth" in raw_meta):
+            rb_dict = {str(k)[len(rb_prefix) :]: raw_tensors[k] for k in rb_keys}
+            rb_depth = int(raw_meta.get("readback_spec_ring_depth", 8))
+            rb_obj = ReadbackSpec.from_pack_dict(rb_dict, device=dev, ring_depth=rb_depth)
+            if rb_obj.batch_size != b_sz or rb_obj.nmv != nmv:
+                raise ValueError(
+                    f"CompiledWiring.readback_spec shape mismatch: got {(rb_obj.batch_size, rb_obj.nmv)}, "
+                    f"expected {(b_sz, nmv)}"
+                )
+            kw["readback_spec"] = rb_obj
+        else:
+            kw["readback_spec"] = None
         return cls(**kw)
 
 
@@ -1885,6 +2409,20 @@ def concat_compiled_wirings(
                     for w, s in zip(wirings, scheds)
                 ]
                 kw[f.name] = AuthScheduleSpec.concat(filled, order=ord_t)
+            continue
+        if f.name == "readback_spec":
+            rspecs = [w.readback_spec for w in wirings]
+            if all(r is None for r in rspecs):
+                kw[f.name] = None
+            else:
+                max_d = max(int(r.ring_depth) for r in rspecs if r is not None)
+                filled_rb = [
+                    r.to(dev)
+                    if r is not None
+                    else ReadbackSpec.normal(w.batch_size, nmv, device=dev, ring_depth=max_d)
+                    for w, r in zip(wirings, rspecs)
+                ]
+                kw[f.name] = ReadbackSpec.concat(filled_rb, order=ord_t)
             continue
         v0 = getattr(w0, f.name)
         if isinstance(v0, torch.Tensor):
@@ -2097,6 +2635,7 @@ def compile_wiring_recipe(
     *,
     builtin_regulators: Optional[Any] = None,
     auth_schedule: Optional[AuthScheduleSpec] = None,
+    readback_spec: Optional[ReadbackSpec] = None,
 ) -> ProcessBatch:
     """Compile a declarative per-channel wiring recipe onto any `ProcessBatch` through ONE unified code path.
 
@@ -2300,6 +2839,14 @@ def compile_wiring_recipe(
                 f"expected {(n, nmv)}"
             )
         sched_compiled = auth_schedule.to(dev)
+    rb_compiled: Optional[ReadbackSpec] = None
+    if readback_spec is not None:
+        if readback_spec.batch_size != n or readback_spec.nmv != nmv:
+            raise ValueError(
+                f"readback_spec shape mismatch: got {(readback_spec.batch_size, readback_spec.nmv)}, "
+                f"expected {(n, nmv)}"
+            )
+        rb_compiled = readback_spec.to(dev)
 
     compiled = CompiledWiring(
         role_id=role_id,
@@ -2336,6 +2883,7 @@ def compile_wiring_recipe(
         port_capabilities=batch_caps,
         point_table=point_table,
         auth_schedule=sched_compiled,
+        readback_spec=rb_compiled,
     )
     return batch.with_wiring(compiled)
 
@@ -2963,6 +3511,7 @@ class WiringSimState:
     history: WritePointHistory
     request_ledger: RequestLedger
     point_table: PointTable
+    readback_buf: Optional[ReadbackBuffer] = None
 
     @property
     def batch_size(self) -> int:
@@ -3010,7 +3559,7 @@ class WiringSimState:
         kw: dict[str, Any] = {}
         for f in fields(self):
             v = getattr(self, f.name)
-            if isinstance(v, (torch.Tensor, InFlightQueue, WritePointHistory, RequestLedger)):
+            if isinstance(v, (torch.Tensor, InFlightQueue, WritePointHistory, RequestLedger, ReadbackBuffer)):
                 kw[f.name] = v.clone()
             else:
                 kw[f.name] = v
@@ -3023,7 +3572,7 @@ class WiringSimState:
             v = getattr(self, f.name)
             if isinstance(v, torch.Tensor):
                 kw[f.name] = _move_tensor(v, dev, dtype)
-            elif isinstance(v, (InFlightQueue, WritePointHistory, RequestLedger)):
+            elif isinstance(v, (InFlightQueue, WritePointHistory, RequestLedger, ReadbackBuffer)):
                 kw[f.name] = v.to(dev, dtype)
             else:
                 kw[f.name] = v
@@ -3037,9 +3586,11 @@ class WiringSimState:
         kw: dict[str, Any] = {}
         for f in fields(self):
             v = getattr(self, f.name)
-            if isinstance(v, torch.Tensor):
+            if v is None:
+                kw[f.name] = None
+            elif isinstance(v, torch.Tensor):
                 kw[f.name] = v[idx].clone()
-            elif isinstance(v, (InFlightQueue, WritePointHistory, RequestLedger)):
+            elif isinstance(v, (InFlightQueue, WritePointHistory, RequestLedger, ReadbackBuffer)):
                 kw[f.name] = v.select_units(idx)
             elif isinstance(v, PointTable):
                 kw[f.name] = v.select_units(norm_idx)
@@ -3128,7 +3679,7 @@ class WiringSimState:
             v = getattr(self, f.name)
             if isinstance(v, torch.Tensor):
                 out[f.name] = v.clone()
-            elif isinstance(v, (InFlightQueue, WritePointHistory, RequestLedger)):
+            elif isinstance(v, (InFlightQueue, WritePointHistory, RequestLedger, ReadbackBuffer)):
                 out[f.name] = v.state_dict()
             elif isinstance(v, PointTable):
                 out[f.name] = v.to_dict()
@@ -3217,6 +3768,9 @@ class WiringSimState:
                 if f.name == "point_table":
                     kw[f.name] = PointTable(units=tuple(() for _ in range(b_sz)))
                     continue
+                if f.name == "readback_buf":
+                    kw[f.name] = None
+                    continue
                 raise KeyError(f"Missing WiringSimState state_dict field {f.name!r}")
             val = sd[f.name]
             if f.name == "in_flight":
@@ -3227,6 +3781,8 @@ class WiringSimState:
                 kw[f.name] = RequestLedger.load_state_dict(val)
             elif f.name == "point_table":
                 kw[f.name] = PointTable.from_dict(val)
+            elif f.name == "readback_buf":
+                kw[f.name] = None if val is None else ReadbackBuffer.load_state_dict(val)
             elif isinstance(val, torch.Tensor):
                 kw[f.name] = val.clone()
             else:
@@ -3248,6 +3804,28 @@ class WiringSimState:
         merged_h = WritePointHistory.where(m1, a.history, b.history)
         merged_rl = RequestLedger.where(m1, a.request_ledger, b.request_ledger)
         merged_pt = PointTable.where(m1, a.point_table, b.point_table)
+        if a.readback_buf is not None and b.readback_buf is not None:
+            merged_rb: Optional[ReadbackBuffer] = ReadbackBuffer.where(m1, a.readback_buf, b.readback_buf)
+        elif a.readback_buf is not None:
+            rb_b, _, _ = ReadbackBuffer.init(
+                ReadbackSpec.normal(b.batch_size, b.nmv, device=b.drive_cmd.device, ring_depth=a.readback_buf.depth),
+                raw_val=b.curr_readback_val,
+                raw_known=b.curr_readback_known,
+                fallback_u=b.drive_cmd,
+                mvm_b=torch.ones_like(b.curr_readback_known),
+            )
+            merged_rb = ReadbackBuffer.where(m1, a.readback_buf, rb_b)
+        elif b.readback_buf is not None:
+            rb_a, _, _ = ReadbackBuffer.init(
+                ReadbackSpec.normal(a.batch_size, a.nmv, device=a.drive_cmd.device, ring_depth=b.readback_buf.depth),
+                raw_val=a.curr_readback_val,
+                raw_known=a.curr_readback_known,
+                fallback_u=a.drive_cmd,
+                mvm_b=torch.ones_like(a.curr_readback_known),
+            )
+            merged_rb = ReadbackBuffer.where(m1, rb_a, b.readback_buf)
+        else:
+            merged_rb = None
         kw: dict[str, Any] = {}
         for f in fields(cls):
             if f.name == "in_flight":
@@ -3258,6 +3836,8 @@ class WiringSimState:
                 kw[f.name] = merged_rl
             elif f.name == "point_table":
                 kw[f.name] = merged_pt
+            elif f.name == "readback_buf":
+                kw[f.name] = merged_rb
             else:
                 va, vb = getattr(a, f.name), getattr(b, f.name)
                 m = m1 if va.ndim == 1 else m2
@@ -3295,6 +3875,25 @@ def concat_wiring_states(
     merged_h = WritePointHistory.concat([s.history for s in states], order=ord_t, device=dev, dtype=dt)
     merged_rl = RequestLedger.concat([s.request_ledger for s in states], order=ord_t, device=dev)
     merged_pt = PointTable.concat([s.point_table for s in states], order=ord_list)
+    rb_bufs = [s.readback_buf for s in states]
+    if all(b is None for b in rb_bufs):
+        merged_rb: Optional[ReadbackBuffer] = None
+    else:
+        max_rb_d = max(b.depth for b in rb_bufs if b is not None)
+        filled_rb_bufs: list[ReadbackBuffer] = []
+        for s in states:
+            if s.readback_buf is not None:
+                filled_rb_bufs.append(s.readback_buf)
+            else:
+                rb_tmp, _, _ = ReadbackBuffer.init(
+                    ReadbackSpec.normal(s.batch_size, s.nmv, device=dev, ring_depth=max_rb_d),
+                    raw_val=s.curr_readback_val.to(dev, dt),
+                    raw_known=s.curr_readback_known.to(dev),
+                    fallback_u=s.drive_cmd.to(dev, dt),
+                    mvm_b=torch.ones_like(s.curr_readback_known.to(dev)),
+                )
+                filled_rb_bufs.append(rb_tmp)
+        merged_rb = ReadbackBuffer.concat(filled_rb_bufs, order=ord_t, device=dev, dtype=dt)
 
     kw: dict[str, Any] = {}
     for f in fields(WiringSimState):
@@ -3306,6 +3905,8 @@ def concat_wiring_states(
             kw[f.name] = merged_rl
         elif f.name == "point_table":
             kw[f.name] = merged_pt
+        elif f.name == "readback_buf":
+            kw[f.name] = merged_rb
         else:
             v0 = getattr(s0, f.name)
             kw[f.name] = _cat([_move_tensor(getattr(s, f.name), dev, dt if v0.is_floating_point() else None) for s in states])
@@ -3566,7 +4167,7 @@ def init_wiring_state(batch: ProcessBatch, base_state: SimState) -> WiringSimSta
     )
 
     # Canonical tick-0 wired readback (`prev` initialized equal to tick-0 `curr`)
-    curr_rb_val, curr_rb_known = _compute_raw_wired_readback(
+    raw_rb_val, raw_rb_known = _compute_raw_wired_readback(
         w_d,
         actual_pos=xv0,
         effective_sp=eff_sp,
@@ -3574,6 +4175,17 @@ def init_wiring_state(batch: ProcessBatch, base_state: SimState) -> WiringSimSta
         fallback_u=u0,
         mvm_b=mvm_b,
     )
+    if w_d.readback_spec is not None:
+        rb_buf, curr_rb_val, curr_rb_known = ReadbackBuffer.init(
+            w_d.readback_spec,
+            raw_val=raw_rb_val,
+            raw_known=raw_rb_known,
+            fallback_u=u0,
+            mvm_b=mvm_b,
+        )
+    else:
+        rb_buf = None
+        curr_rb_val, curr_rb_known = raw_rb_val, raw_rb_known
 
     max_delay = int(w_d.delay_ticks.max().item()) if w_d.delay_ticks.numel() > 0 else 0
     q_depth = max(max_delay + 4, 4)
@@ -3637,6 +4249,7 @@ def init_wiring_state(batch: ProcessBatch, base_state: SimState) -> WiringSimSta
         history=WritePointHistory.empty(batch_size=n, nmv=nmv, device=dev, dtype=dt),
         request_ledger=RequestLedger.empty(batch_size=n, nmv=nmv, device=dev),
         point_table=w_d.point_table,
+        readback_buf=rb_buf,
     )
 
 
@@ -3988,7 +4601,7 @@ def switch_channel_write_point(
         ws_new.adopted_cmd[sel_ws, j] = float(new_spec.write_offset) + u_adopted * float(new_spec.write_scale)
 
     # Refresh current readback for the switched write point (keeping prev_readback intact!)
-    curr_rb_val, curr_rb_known = _compute_raw_wired_readback(
+    raw_rb_val, raw_rb_known = _compute_raw_wired_readback(
         w_new,
         actual_pos=ws_new.actual_pos,
         effective_sp=ws_new.effective_sp,
@@ -3996,8 +4609,25 @@ def switch_channel_write_point(
         fallback_u=state.u.to(ws_new.drive_cmd.device, ws_new.drive_cmd.dtype),
         mvm_b=batch.c["mvm"].to(ws_new.drive_cmd.device) > 0,
     )
-    ws_new.curr_readback_val[sel_ws, j] = curr_rb_val[sel_ws, j]
-    ws_new.curr_readback_known[sel_ws, j] = curr_rb_known[sel_ws, j]
+    if w_new.readback_spec is not None and ws_new.readback_buf is not None:
+        rb_sw, eff_rb_val, eff_rb_known = ReadbackBuffer.init(
+            w_new.readback_spec,
+            raw_val=raw_rb_val,
+            raw_known=raw_rb_known,
+            fallback_u=state.u.to(ws_new.drive_cmd.device, ws_new.drive_cmd.dtype),
+            mvm_b=batch.c["mvm"].to(ws_new.drive_cmd.device) > 0,
+        )
+        ws_new.readback_buf.ring_val[sel_ws, :, j] = rb_sw.ring_val[sel_ws, :, j]
+        ws_new.readback_buf.ring_known[sel_ws, :, j] = rb_sw.ring_known[sel_ws, :, j]
+        ws_new.readback_buf.stale_val[sel_ws, j] = rb_sw.stale_val[sel_ws, j]
+        ws_new.readback_buf.stale_known[sel_ws, j] = rb_sw.stale_known[sel_ws, j]
+        ws_new.readback_buf.stale_age[sel_ws, j] = rb_sw.stale_age[sel_ws, j]
+        ws_new.readback_buf.curr_age[sel_ws, j] = rb_sw.curr_age[sel_ws, j]
+        ws_new.curr_readback_val[sel_ws, j] = eff_rb_val[sel_ws, j]
+        ws_new.curr_readback_known[sel_ws, j] = eff_rb_known[sel_ws, j]
+    else:
+        ws_new.curr_readback_val[sel_ws, j] = raw_rb_val[sel_ws, j]
+        ws_new.curr_readback_known[sel_ws, j] = raw_rb_known[sel_ws, j]
 
     new_batch = batch.with_wiring(w_new)
     new_state = state.replace(wiring_state=ws_new)
@@ -4438,7 +5068,7 @@ def step_wired(
     # Shift previous tick's readback cleanly before computing post-step readback (`mv_achieved[k] == mv_prev_achieved[k+1]`)
     prev_rb_val = ws.curr_readback_val.to(dev, phys_dtype).clone()
     prev_rb_known = ws.curr_readback_known.to(dev, dtype=torch.bool).clone()
-    new_curr_rb_val, new_curr_rb_known = _compute_raw_wired_readback(
+    raw_curr_rb_val, raw_curr_rb_known = _compute_raw_wired_readback(
         w,
         actual_pos=new_actual_pos,
         effective_sp=new_effective_sp,
@@ -4446,6 +5076,27 @@ def step_wired(
         fallback_u=next_st_base.u.to(phys_dtype),
         mvm_b=mvm_b,
     )
+    if w.readback_spec is not None:
+        base_rb_buf = ws.readback_buf
+        if base_rb_buf is None:
+            base_rb_buf, _, _ = ReadbackBuffer.init(
+                w.readback_spec,
+                raw_val=prev_rb_val,
+                raw_known=prev_rb_known,
+                fallback_u=state.u.to(dev, phys_dtype),
+                mvm_b=mvm_b,
+            )
+        new_rb_buf, new_curr_rb_val, new_curr_rb_known = base_rb_buf.update(
+            w.readback_spec,
+            raw_val=raw_curr_rb_val,
+            raw_known=raw_curr_rb_known,
+            fallback_u=next_st_base.u.to(phys_dtype),
+            mvm_b=mvm_b,
+            tick_now=int(k) + 1,
+        )
+    else:
+        new_rb_buf = None
+        new_curr_rb_val, new_curr_rb_known = raw_curr_rb_val, raw_curr_rb_known
 
     new_history = ws.history.append_step(
         tick=int(k),
@@ -4533,6 +5184,7 @@ def step_wired(
         history=new_history,
         request_ledger=new_ledger,
         point_table=ws.point_table,
+        readback_buf=new_rb_buf,
     )
     return next_st_base.replace(wiring_state=new_ws), step_out
 
@@ -4618,6 +5270,38 @@ def compute_wired_readback_pair(
         prev_val = torch.where(rm, state.prev_u, prev_val)
 
     return curr_val, curr_valid, prev_val, prev_valid
+
+
+@torch.no_grad()
+def compute_wired_readback_age_pair(
+    batch: ProcessBatch,
+    state: SimState,
+    *,
+    readback_mask: Optional[torch.Tensor] = None,
+    mask_readback: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return canonical `(curr_age_ticks, prev_age_ticks)` `(B, nmv)` int64 purely from `(batch, state)`."""
+    dev = state.u.device
+    n, nmv = batch.n, batch.nmv
+    mvm_b = batch.c["mvm"].to(dev) > 0
+    ws: Optional[WiringSimState] = state.wiring_state
+    if ws is None or ws.readback_buf is None:
+        z = torch.zeros((n, nmv), dtype=torch.long, device=dev)
+        return z, z.clone()
+    curr_age = torch.where(ws.curr_readback_known.to(dev) & mvm_b, ws.readback_buf.curr_age.to(dev), torch.zeros((n, nmv), dtype=torch.long, device=dev))
+    prev_age = torch.where(ws.prev_readback_known.to(dev) & mvm_b, ws.readback_buf.prev_age.to(dev), torch.zeros((n, nmv), dtype=torch.long, device=dev))
+    if mask_readback:
+        z = torch.zeros_like(curr_age)
+        return z, z.clone()
+    if readback_mask is not None:
+        rm = torch.as_tensor(readback_mask, dtype=torch.bool, device=dev)
+        if rm.ndim == 0:
+            rm = rm.expand(n, nmv)
+        elif rm.ndim == 1:
+            rm = rm[None, :].expand(n, nmv) if rm.shape[0] == nmv else rm[:, None].expand(n, nmv)
+        curr_age = torch.where(rm, torch.zeros_like(curr_age), curr_age)
+        prev_age = torch.where(rm, torch.zeros_like(prev_age), prev_age)
+    return curr_age, prev_age
 
 
 @torch.no_grad()
@@ -4965,10 +5649,19 @@ __all__ = [
     "PortCapability",
     "PublicWritePointDescriptor",
     "READBACK_ACTUATOR_POS",
+    "READBACK_DELAYED",
+    "READBACK_MODE_DELAYED",
+    "READBACK_MODE_NAMES",
+    "READBACK_MODE_NONE",
+    "READBACK_MODE_NORMAL",
+    "READBACK_MODE_STALE",
+    "READBACK_MODE_TO_ID",
     "READBACK_NAMES",
     "READBACK_NONE",
+    "READBACK_NORMAL",
     "READBACK_PID_OUTPUT",
     "READBACK_SP_READBACK",
+    "READBACK_STALE",
     "READBACK_TO_ID",
     "ROLE_BUILT_IN_SP",
     "ROLE_DIRECT_ACTUATOR",
@@ -4976,6 +5669,9 @@ __all__ = [
     "ROLE_OUTER_PI_SP",
     "ROLE_TO_ID",
     "ROLE_UNKNOWN",
+    "ReadbackBuffer",
+    "ReadbackMode",
+    "ReadbackSpec",
     "RequestLedger",
     "SETTLE_ADOPTED",
     "SETTLE_EXPIRED",
@@ -4996,6 +5692,7 @@ __all__ = [
     "compile_wiring_recipe",
     "compute_wired_public_obs_fields",
     "compute_wired_readback",
+    "compute_wired_readback_age_pair",
     "compute_wired_readback_pair",
     "compute_wired_readback_same_dim",
     "compute_write_point_geometry",
