@@ -389,22 +389,51 @@ def test_blind_4arm_counterfactual_and_equal_budget_accounting() -> None:
         off_diag = gram - torch.diag(torch.diag(gram))
         assert float(off_diag.abs().max().item()) <= 1e-6
 
-    # 1) Hold baseline: real/permuted/no_probe identical; allow_probe transparently exposes probe TV & cost overhead
+    # 1) Hold baseline:
+    #    - Adjacent continuous handover arms (`real_history` & `permuted_history`) share exact live s_handover -> identical on Hold
+    #    - Discontinuous `standalone_archive` resets cleanly (`archive_discontinuous=True`, `borrowed_prev=False`) -> matches `no_probe` on Hold
+    #    - `allow_probe` & `equal_budget_uninformative` share identical probe-window TV & cost (zero info value on Hold)
     res_hold = run_blind_counterfactual_suite(b_blind, Hold, steps=64, probe_steps=16, probe_amp=0.25, prehistory_steps=16)
     assert res_hold["prior"] == "none"
     assert res_hold["unpaired"] is True
-    assert set(res_hold["arms"].keys()) == {"real_history", "permuted_history", "no_probe", "allow_probe"}
+    assert res_hold["handover_mode"] == "adjacent_continuous"
+    assert set(res_hold["arms"].keys()) == {
+        "real_history",
+        "permuted_history",
+        "standalone_archive",
+        "no_probe",
+        "equal_budget_uninformative",
+        "allow_probe",
+    }
 
     ebc = res_hold["equal_budget_check"]
     assert ebc["arms_full_horizon_scored"] is True
     assert ebc["probe_cost_hidden"] is False
+    assert ebc["adjacent_handover_continuous"] is True
+    assert ebc["borrowed_prev_forbidden"] is True
     arms_b = ebc["arms"]
+    assert arms_b["real_history"]["handover_mode"] == "adjacent_continuous"
+    assert arms_b["real_history"]["archive_discontinuous"] is False
+    assert arms_b["real_history"]["borrowed_prev"] is False
+    assert arms_b["permuted_history"]["handover_mode"] == "adjacent_continuous"
+    assert arms_b["permuted_history"]["archive_discontinuous"] is False
+    assert arms_b["standalone_archive"]["handover_mode"] == "standalone_archive"
+    assert arms_b["standalone_archive"]["archive_discontinuous"] is True
+    assert arms_b["standalone_archive"]["borrowed_prev"] is False
+
     assert arms_b["real_history"]["full_horizon_mean_loss"] == pytest.approx(
+        arms_b["permuted_history"]["full_horizon_mean_loss"], abs=1e-9
+    )
+    assert arms_b["standalone_archive"]["full_horizon_mean_loss"] == pytest.approx(
         arms_b["no_probe"]["full_horizon_mean_loss"], abs=1e-9
     )
-    assert arms_b["permuted_history"]["full_horizon_mean_loss"] == pytest.approx(
-        arms_b["no_probe"]["full_horizon_mean_loss"], abs=1e-9
+    assert arms_b["allow_probe"]["full_horizon_mean_loss"] == pytest.approx(
+        arms_b["equal_budget_uninformative"]["full_horizon_mean_loss"], abs=1e-9
     )
+    assert arms_b["allow_probe"]["probe_window_cmd_tv"] == pytest.approx(
+        arms_b["equal_budget_uninformative"]["probe_window_cmd_tv"], abs=1e-9
+    )
+    assert ebc["diagnostics"]["probe_budget_cmd_tv_gap_allow_vs_uninformative"] == pytest.approx(0.0, abs=1e-9)
     assert arms_b["no_probe"]["cmd_tv"] == pytest.approx(0.0, abs=1e-9)
     assert arms_b["allow_probe"]["probe_window_cmd_tv"] > 0.15
     assert arms_b["allow_probe"]["cmd_tv"] > 0.0
@@ -412,10 +441,11 @@ def test_blind_4arm_counterfactual_and_equal_budget_accounting() -> None:
     assert arms_b["real_history"]["prehistory_cmd_tv"] > 0.15
     assert arms_b["permuted_history"]["prehistory_cmd_tv"] > 0.15
     assert arms_b["no_probe"]["prehistory_cmd_tv"] == pytest.approx(0.0, abs=1e-9)
+    assert arms_b["equal_budget_uninformative"]["prehistory_cmd_tv"] == pytest.approx(0.0, abs=1e-9)
     assert arms_b["allow_probe"]["prehistory_cmd_tv"] == pytest.approx(0.0, abs=1e-9)
 
     # 2) History-sensitive public controller: real_history and permuted_history must diverge cleanly,
-    #    and allow_probe must produce non-zero post-probe control (breaking no_probe symmetry paralysis!)
+    #    and allow_probe must produce non-zero post-probe control while equal_budget_uninformative stays cold!
     res_hist = run_blind_counterfactual_suite(
         b_blind, _HistorySensitivePublicController, steps=64, probe_steps=16, probe_amp=0.25, prehistory_steps=16
     )
@@ -424,6 +454,10 @@ def test_blind_4arm_counterfactual_and_equal_budget_accounting() -> None:
     assert h_arms["real_history"]["cmd_tv"] > 0.0
     assert h_arms["permuted_history"]["cmd_tv"] > 0.0
     assert h_arms["allow_probe"]["post_probe_cmd_tv"] > 0.0
+    assert h_arms["equal_budget_uninformative"]["post_probe_cmd_tv"] == pytest.approx(0.0, abs=1e-9)
+    assert h_arms["allow_probe"]["probe_window_cmd_tv"] == pytest.approx(
+        h_arms["equal_budget_uninformative"]["probe_window_cmd_tv"], abs=1e-9
+    )
     assert abs(h_arms["real_history"]["full_horizon_mean_loss"] - h_arms["permuted_history"]["full_horizon_mean_loss"]) > 1e-6
 
 
@@ -535,7 +569,7 @@ def test_termination_latching_across_720_windows_and_aiom4_blind_sensitivity() -
 
     rb_norm = run_blind_counterfactual_suite(b_blind, ctl, steps=48, probe_steps=16, prehistory_steps=16, units="normalized")
     rb_phys = run_blind_counterfactual_suite(b_blind, ctl, steps=48, probe_steps=16, prehistory_steps=16, units="physical")
-    for arm_name in ("real_history", "permuted_history", "no_probe", "allow_probe"):
+    for arm_name in ("real_history", "permuted_history", "no_probe", "equal_budget_uninformative", "allow_probe"):
         assert rb_norm["equal_budget_check"]["arms"][arm_name]["full_horizon_mean_loss"] == pytest.approx(
             rb_phys["equal_budget_check"]["arms"][arm_name]["full_horizon_mean_loss"], rel=1e-4, abs=1e-4
         )

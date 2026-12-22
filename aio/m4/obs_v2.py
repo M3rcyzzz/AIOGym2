@@ -93,6 +93,60 @@ def symlog(x: torch.Tensor) -> torch.Tensor:
     return torch.sign(x) * torch.log1p(x.abs())
 
 
+def parse_bound_active_scalar(val: Any) -> float:
+    """Parse one public bound-active indicator into `{1.0 (active), 0.0 (inactive), nan (unknown)}`.
+
+    Single-point public contract shared across Hflash (`{0.0, 1.0}`) and `aio.control/v1` adapters:
+      - `True` or finite numeric `> 0.5`   -> `1.0` (explicitly active)
+      - `False` or finite numeric in `[0, 0.5]` -> `0.0` (explicitly inactive)
+      - `None`, non-finite (`NaN`/`inf`), or `< 0.0` -> `nan` (unknown / unspecified)
+    """
+    if val is None:
+        return float("nan")
+    if isinstance(val, bool):
+        return 1.0 if val else 0.0
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return float("nan")
+    if (not math.isfinite(fv)) or fv < 0.0:
+        return float("nan")
+    return 1.0 if fv > 0.5 else 0.0
+
+
+def parse_bound_active_state(
+    raw: Optional[torch.Tensor],
+    shape: tuple[int, int],
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Single-point vectorized parser for public `lo_active` / `hi_active` tensors (zero CPU sync).
+
+    Public input contract:
+      - `finite & raw > 0.5`         -> **active**   (`is_active=True`,  `is_inactive=False`, `code=+1.0`)
+      - `finite & 0.0 <= raw <= 0.5` -> **inactive** (`is_active=False`, `is_inactive=True`,  `code=-1.0`)
+      - `None | NaN | inf | raw < 0` -> **unknown**  (`is_active=False`, `is_inactive=False`, `code= 0.0`)
+
+    Returns:
+        `(is_active, is_inactive, code)` tensors of shape `shape`.
+    """
+    if raw is None:
+        z_b = torch.zeros(shape, device=device, dtype=torch.bool)
+        z_f = torch.zeros(shape, device=device, dtype=dtype)
+        return z_b, z_b, z_f
+    t = raw.to(device=device, dtype=dtype)
+    finite = torch.isfinite(t)
+    is_active = finite & (t > 0.5)
+    is_inactive = finite & (t >= 0.0) & (t <= 0.5)
+    code = torch.where(
+        is_active,
+        torch.ones_like(t),
+        torch.where(is_inactive, -torch.ones_like(t), torch.zeros_like(t)),
+    )
+    return is_active, is_inactive, code
+
+
 @dataclass
 class ObsV2State:
     """Strictly causal public per-channel observation state carried across ticks (zero CPU sync)."""
@@ -318,7 +372,9 @@ def build_obs_v2_step(
         is_zone: Zone CV indicator `0/1` `(B, C)` (default all 0).
         is_dv: Read-only disturbance variable indicator `0/1` `(B, C)` (default all 0).
         cv_weight: Tracking / zone priority weight `(B, C)` (default all 1 for non-DV).
-        lo_active, hi_active: Optional one-sided active-bound flags in `{-1, 0, +1}` `(B, C)`.
+        lo_active, hi_active: Optional public active-bound flags `(B, C)`:
+            `> 0.5` = active (encoded `+1.0`), `[0.0, 0.5]` = inactive (encoded `-1.0`),
+            `None` / `NaN` / `< 0.0` = unknown/unspecified (encoded `0.0`).
         mv_req: Last requested normalized MV move in `[-1, 1]` `(B, M)` (default 0).
         mv_ach: Optional achieved MV readback `(B, M)` (default `mv_acc`, gated by `mv_ach_ok`).
         mv_ach_ok: Readback validity mask `0/1` `(B, M)` (default 1 if `mv_ach` passed else 0).
@@ -397,45 +453,71 @@ def build_obs_v2_step(
             act_slip_ema=state.act_slip_ema.to(device=dev, dtype=f64),
         )
 
-    # ---- 1. True Zone Stiffness & Unit-Invariant CV Geometry ----
+    # ---- 1. True Zone Stiffness, One-Sided Bound Semantics & Unit-Invariant CV Geometry ----
+    is_ctrl_b = is_ctrl > 0.5
+    zon_b = zon > 0.5
+    ok_c_b = ok_c > 0.5
+    ok_ctrl_b = ok_c_b & is_ctrl_b
+
+    # Single-point public contract parsing: active (>0.5 -> +1), inactive ([0,0.5] -> -1), unknown (None/NaN/<0 -> 0)
+    _lo_act_b, lo_inact_b, lo_code = parse_bound_active_state(lo_active, (b, c), device=dev, dtype=f64)
+    _hi_act_b, hi_inact_b, hi_code = parse_bound_active_state(hi_active, (b, c), device=dev, dtype=f64)
+    lo_act_f = lo_code * is_ctrl
+    hi_act_f = hi_code * is_ctrl
+
+    # Inactive bounds are NEVER enabled (zero phantom violation, margin, midpoint, half-width, or stiffness!).
+    lo_en_b = (~lo_inact_b) & is_ctrl_b
+    hi_en_b = (~hi_inact_b) & is_ctrl_b
+
+    # Partition controlled zone CVs into 4 exact mutually-exclusive geometries:
+    zone_two = zon_b & lo_en_b & hi_en_b
+    zone_lo_only = zon_b & lo_en_b & (~hi_en_b)
+    zone_hi_only = zon_b & (~lo_en_b) & hi_en_b
+    zone_uncon = zon_b & (~lo_en_b) & (~hi_en_b)
+
+    # Gate out inactive display bounds BEFORE any arithmetic so arbitrary plo/phi never leak!
+    zeros_c = torch.zeros_like(val)
+    lo_eff = torch.where(lo_en_b, lo, zeros_c)
+    hi_eff = torch.where(hi_en_b, hi, zeros_c)
+
     tol_safe = tol.clamp_min(1e-12)
-    zone_half_raw = 0.5 * (hi - lo)
+    zone_half_raw = torch.where(zone_two, 0.5 * (hi_eff - lo_eff), zeros_c)
     zone_half = torch.maximum(zone_half_raw.clamp_min(0.0), tol_safe)
     if cv_band is not None:
         band_in = torch.nan_to_num(cv_band.to(device=dev, dtype=f64), nan=1.0, posinf=1.0, neginf=1.0).clamp_min(1e-12)
-        scale_use = torch.where(zon > 0.5, zone_half, band_in)
+        non_zone_scale = band_in
     else:
-        scale_use = torch.where(zon > 0.5, zone_half, tol_safe)
-    scale_use = scale_use.clamp_min(1e-12)
+        non_zone_scale = tol_safe
+    # Two-sided zones preserve true zone_half scale; one-sided & unconstrained zones anchor strictly to tol_safe
+    # (100% invariant to inactive display bounds plo/phi and cv_band, and 100% invariant physical vs normalized!).
+    scale_use = torch.where(zone_two, zone_half, torch.where(zon_b, tol_safe, non_zone_scale)).clamp_min(1e-12)
 
-    # NEVER overwrite tol_norm to 1.0 on zone CVs!
+    # NEVER overwrite tol_norm to 1.0 on two-sided zone CVs; one-sided/unconstrained zones have tol_norm = 1.0, log_stiff = 0.0!
     tol_norm = (tol_safe / scale_use).clamp(1e-4, 10.0) * cm
     stiff_ratio = (zone_half / tol_safe).clamp(1.0, 300.0)
-    log_stiff = (torch.log(stiff_ratio) / _LOG_STIFF_MAX) * zon
+    log_stiff = (torch.log(stiff_ratio) / _LOG_STIFF_MAX) * zone_two.to(f64)
 
-    zone_mid = 0.5 * (lo + hi)
-    ref_center = torch.where(zon > 0.5, zone_mid, ref)
-
-    # Optional one-sided bound-active flags (+1 active, -1 explicitly unbounded, 0 unknown)
-    lo_act_f = (
-        torch.zeros((b, c), device=dev, dtype=f64)
-        if lo_active is None
-        else lo_active.to(device=dev, dtype=f64).clamp(-1.0, 1.0) * is_ctrl
+    zone_mid = torch.where(zone_two, 0.5 * (lo_eff + hi_eff), zeros_c)
+    ref_center = torch.where(
+        zone_two,
+        zone_mid,
+        torch.where(
+            zone_lo_only,
+            lo_eff,
+            torch.where(
+                zone_hi_only,
+                hi_eff,
+                torch.where(zone_uncon, val, ref),
+            ),
+        ),
     )
-    hi_act_f = (
-        torch.zeros((b, c), device=dev, dtype=f64)
-        if hi_active is None
-        else hi_active.to(device=dev, dtype=f64).clamp(-1.0, 1.0) * is_ctrl
-    )
-    # Respect explicitly unbounded sides (-1 -> no violation on that side)
-    lo_en = (lo_act_f > -0.5).to(f64)
-    hi_en = (hi_act_f > -0.5).to(f64)
 
-    ok_ctrl = ok_c * is_ctrl
-    viol_lo_raw = (F.relu(lo - val) / tol_safe) * ok_ctrl * lo_en
-    viol_hi_raw = (F.relu(val - hi) / tol_safe) * ok_ctrl * hi_en
-    marg_lo_raw = (F.relu(val - lo) / tol_safe) * ok_ctrl * lo_en
-    marg_hi_raw = (F.relu(hi - val) / tol_safe) * ok_ctrl * hi_en
+    lo_eval_b = ok_ctrl_b & lo_en_b
+    hi_eval_b = ok_ctrl_b & hi_en_b
+    viol_lo_raw = torch.where(lo_eval_b, F.relu(lo_eff - val) / tol_safe, zeros_c)
+    viol_hi_raw = torch.where(hi_eval_b, F.relu(val - hi_eff) / tol_safe, zeros_c)
+    marg_lo_raw = torch.where(lo_eval_b, F.relu(val - lo_eff) / tol_safe, zeros_c)
+    marg_hi_raw = torch.where(hi_eval_b, F.relu(hi_eff - val) / tol_safe, zeros_c)
 
     viol_lo = symlog(viol_lo_raw)
     viol_hi = symlog(viol_hi_raw)
@@ -443,18 +525,18 @@ def build_obs_v2_step(
     marg_hi = symlog(marg_hi_raw)
 
     # Setpoint CVs use symlog((ref - val) / tol_safe);
-    # Zone CVs have err_eff == 0.0 strictly inside [lo, hi] and viol_lo - viol_hi outside!
-    err_sp = symlog(((ref - val) / tol_safe) * ok_c)
+    # Zone CVs have err_eff == 0.0 strictly inside active bound(s) and viol_lo - viol_hi outside!
+    err_sp = symlog(torch.where(ok_ctrl_b, (ref - val) / tol_safe, zeros_c))
     err_zone = viol_lo - viol_hi
-    err_eff = torch.where(zon > 0.5, err_zone, err_sp) * is_ctrl * ok_c
-    err_scale = symlog(((ref_center - val) / scale_use) * ok_ctrl)
+    err_eff = torch.where(zon_b, err_zone, err_sp) * ok_ctrl_b.to(f64)
+    err_scale = symlog(torch.where(ok_ctrl_b, (ref_center - val) / scale_use, zeros_c))
 
-    in_lo = (val >= lo) | (lo_act_f <= -0.5)
-    in_hi = (val <= hi) | (hi_act_f <= -0.5)
-    y_in_zone = (in_lo & in_hi & (zon > 0.5) & (ok_c > 0.5)).to(f64)
+    in_lo = (~lo_en_b) | (val >= lo_eff)
+    in_hi = (~hi_en_b) | (val <= hi_eff)
+    y_in_zone = (in_lo & in_hi & zon_b & ok_c_b).to(f64)
 
-    lo_rel = symlog(((lo - ref_center) / scale_use) * is_ctrl) * lo_en
-    hi_rel = symlog(((hi - ref_center) / scale_use) * is_ctrl) * hi_en
+    lo_rel = symlog(torch.where(lo_en_b, (lo_eff - ref_center) / scale_use, zeros_c))
+    hi_rel = symlog(torch.where(hi_en_b, (hi_eff - ref_center) / scale_use, zeros_c))
 
     # ---- 2. Causal Innovations (dy, d2y, dref) & Frozen-Sensor Detector (is_flat) ----
     if cv_prev_val is not None:
@@ -484,17 +566,22 @@ def build_obs_v2_step(
         prev_ref_ok = st.prev_cv_valid * is_sp
     dref_tol = symlog(((ref - prev_ref_use) / tol_safe) * prev_ref_ok)
 
-    # Strictly causal frozen-sensor detector: consecutive ticks with |y_t - y_{t-1}| < 1e-6 * scale_use & cv_ok > 0.5
-    # Note: only increments when we have a prior valid state sample (never falsely triggers on cold start t=0).
-    is_step_flat = (dy_raw.abs() < (1e-6 * scale_use)) & (ok_c > 0.5) & (st.prev_cv_valid > 0.5)
-    next_flat_run = torch.where(is_step_flat, st.flat_run + 1.0, torch.zeros_like(st.flat_run)) * cm
+    # Strictly causal smooth frozen-sensor detector:
+    # Continuous Lipschitz-bounded flat weight in [0, 1] (`1.0` for |dy|/scale <= 1e-4, `0.0` for >= 4e-3)
+    # eliminates discontinuous 0/1 cliffs from float32 ULP jitter between physical and normalized frames while
+    # ramping exact `min(1.0, k / flat_run_horizon)` on frozen transmitters (`dy == 0`) and dropping immediately
+    # to `0.0` on active process motion (`|dy| >= 4e-3 * scale_use`). Never triggers on cold start (`prev_cv_valid=0`).
     horizon_f = max(1.0, float(flat_run_horizon))
+    r_flat = dy_raw.abs() / scale_use
+    w_flat = ((4e-3 - r_flat) / (4e-3 - 1e-4)).clamp(0.0, 1.0) * ok_c * st.prev_cv_valid
+    next_flat_run = (st.flat_run * w_flat + w_flat).clamp(0.0, horizon_f) * cm
     is_flat = (next_flat_run / horizon_f).clamp(0.0, 1.0) * cm
 
-    # Update CV causal state (hold prev_cv across missing samples so next valid tick still has anchor, or track ok)
+    # Update CV causal state (hold prev_cv across missing samples so next valid tick still has anchor;
+    # store ref_center so inactive display midpoints never leak into ObsV2State.prev_ref).
     next_prev_cv = torch.where(ok_c > 0.5, val, st.prev_cv)
     next_prev_cv_valid = torch.maximum(st.prev_cv_valid, ok_c) * cm
-    next_prev_ref = torch.where(cm > 0.5, ref, st.prev_ref)
+    next_prev_ref = torch.where(cm > 0.5, ref_center, st.prev_ref)
     next_prev_dy_tol = torch.where(step_cv_ok > 0.5, dy_tol_raw, torch.zeros_like(st.prev_dy_tol))
     next_prev_dy_valid = step_cv_ok
 
@@ -796,6 +883,8 @@ __all__ = [
     "CV_IDX",
     "MV_IDX",
     "symlog",
+    "parse_bound_active_scalar",
+    "parse_bound_active_state",
     "ObsV2State",
     "ObsV2Step",
     "init_obs_v2_state",

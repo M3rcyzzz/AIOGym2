@@ -46,6 +46,7 @@ from aio.m4.obs_v2 import (
     ObsV2State,
     build_obs_v2_from_public_obs,
     build_obs_v2_step,
+    parse_bound_active_scalar,
 )
 from hflash.protocol.obs import Obs, PublicSpec
 
@@ -446,6 +447,52 @@ class AIOM5PublicController:
         self._spec = spec
         self._clear_state()
 
+    def clear_context(self, *, keep_plant_memory: bool = True) -> None:
+        """Clear discontinuous short-term causal context across a standalone-archive boundary.
+
+        Drops finite-difference `ObsV2State`, `_prev_req`, and short-term recurrent trajectory
+        buffers (`du_ring`, `ms_e1`, `ms_e2`, `gru_h`, `hist_ring`) and forces a slow-context
+        refresh on the next tick so no phantom step jump crosses a physical plant reset.
+        When `keep_plant_memory=True` (default), preserves persistent excitation-gated pair
+        and MV-Gram beliefs learned from the standalone archive; when `False`, clears all state.
+        """
+        if (not keep_plant_memory) or (self._m5_state is None):
+            self._clear_state()
+            return
+        st = self._m5_state
+        self._obs_state = None
+        self._prev_req = None
+        self._unit_needs_init = None
+        self._m5_state = M5State(
+            tick=0,
+            has_ctx=False,
+            du_ring=torch.zeros_like(st.du_ring),
+            pair_fast=st.pair_fast.detach().clone(),
+            u2_fast=st.u2_fast.detach().clone(),
+            y2_fast=st.y2_fast.detach().clone(),
+            pair_slow=st.pair_slow.detach().clone(),
+            u2_slow=st.u2_slow.detach().clone(),
+            y2_slow=st.y2_slow.detach().clone(),
+            pair_excit=st.pair_excit.detach().clone(),
+            u2_excit=st.u2_excit.detach().clone(),
+            y2_excit=st.y2_excit.detach().clone(),
+            excit_count=st.excit_count.detach().clone(),
+            gram_fast=st.gram_fast.detach().clone(),
+            gram_slow=st.gram_slow.detach().clone(),
+            gram_excit=st.gram_excit.detach().clone(),
+            gram_u2_fast=st.gram_u2_fast.detach().clone(),
+            gram_u2_slow=st.gram_u2_slow.detach().clone(),
+            gram_u2_excit=st.gram_u2_excit.detach().clone(),
+            ms_e1=torch.zeros_like(st.ms_e1),
+            ms_e2=torch.zeros_like(st.ms_e2),
+            gru_h=torch.zeros_like(st.gru_h),
+            hist_ring=None if st.hist_ring is None else torch.zeros_like(st.hist_ring),
+            cached_edge=torch.zeros_like(st.cached_edge),
+            cached_ctx_cv=torch.zeros_like(st.cached_ctx_cv),
+            cached_ctx_mv=torch.zeros_like(st.cached_ctx_mv),
+        )
+        self._tick = 0
+
     def resume(self, spec: PublicSpec) -> None:
         """Continue an `own-stay` rollout across windows when interface matches, else reset cleanly."""
         prev = self._spec
@@ -824,6 +871,14 @@ class M5ControlV1Adapter:
         is_zone = torch.zeros((1, nc), device=dev, dtype=f64)
         is_dv = torch.zeros((1, nc), device=dev, dtype=f64)
         cv_weight = torch.ones((1, nc), device=dev, dtype=f64)
+        lo_active = torch.full((1, nc), float("nan"), device=dev, dtype=f64)
+        hi_active = torch.full((1, nc), float("nan"), device=dev, dtype=f64)
+
+        def _lookup_sig(*candidates: Any) -> Optional[tuple[datetime, Any, str]]:
+            for cand in candidates:
+                if isinstance(cand, str) and cand and cand in snap:
+                    return snap[cand]
+            return None
 
         for idx, cid in enumerate(self._cv_ids):
             sp = self.cv_specs[cid]
@@ -831,33 +886,119 @@ class M5ControlV1Adapter:
             r_lo, r_hi = float(rng[0]), float(rng[1])
             span = max(1e-6, r_hi - r_lo)
             max_age = float(sp.get("max_age_s", self.default_max_age_s))
-            pv_sig = str(sp.get("pv", f"{cid}.PV"))
-            rec = snap.get(pv_sig)
+            rec = _lookup_sig(f"{cid}.pv", sp.get("pv"), f"{cid}.PV")
             if rec is not None:
                 ts_r, v_r, q_r = rec
                 age_s = max(0.0, (t_now - ts_r).total_seconds())
-                fv, ok_num = self._num_val(v_r, 0.5 * (r_lo + r_hi))
+                fv, ok_num = self._num_val(v_r, 0.0)
                 ok_flag = ok_num and (q_r == "good") and (age_s <= max_age)
-                cv_val[0, idx] = fv
+                cv_val[0, idx] = fv if ok_flag else 0.0
                 cv_ok[0, idx] = 1.0 if ok_flag else 0.0
                 cv_age[0, idx] = age_s
             else:
-                cv_val[0, idx] = 0.5 * (r_lo + r_hi)
+                cv_val[0, idx] = 0.0
 
             zone_spec = sp.get("zone")
             lims = sp.get("limits") or {}
-            if isinstance(zone_spec, Mapping):
+            z_lo_ev = snap.get(f"{cid}.zone_low")
+            z_hi_ev = snap.get(f"{cid}.zone_high")
+            is_zone_cv = isinstance(zone_spec, Mapping) or (z_lo_ev is not None) or (z_hi_ev is not None)
+            if is_zone_cv:
                 is_zone[0, idx] = 1.0
-                lo_v = float(zone_spec["low"]) if zone_spec.get("low") is not None else r_lo
-                hi_v = float(zone_spec["high"]) if zone_spec.get("high") is not None else r_hi
-                ref_v = 0.5 * (lo_v + hi_v)
-                tol_v = float(sp.get("tolerance", max(1e-6, 0.05 * (hi_v - lo_v))))
+                z_lo_raw: Optional[float] = None
+                z_hi_raw: Optional[float] = None
+                if isinstance(zone_spec, Mapping):
+                    if zone_spec.get("low") is not None:
+                        v_lo, ok_lo = self._num_val(zone_spec.get("low"), 0.0)
+                        if ok_lo:
+                            z_lo_raw = v_lo
+                    if zone_spec.get("high") is not None:
+                        v_hi, ok_hi = self._num_val(zone_spec.get("high"), 0.0)
+                        if ok_hi:
+                            z_hi_raw = v_hi
+                if z_lo_ev is not None:
+                    ts_z, v_z, q_z = z_lo_ev
+                    if q_z == "good" and max(0.0, (t_now - ts_z).total_seconds()) <= max_age:
+                        v_lo, ok_lo = self._num_val(v_z, 0.0)
+                        if ok_lo:
+                            z_lo_raw = v_lo
+                if z_hi_ev is not None:
+                    ts_z, v_z, q_z = z_hi_ev
+                    if q_z == "good" and max(0.0, (t_now - ts_z).total_seconds()) <= max_age:
+                        v_hi, ok_hi = self._num_val(v_z, 0.0)
+                        if ok_hi:
+                            z_hi_raw = v_hi
+
+                # Single-point public bound-activity contract: explicit override > zone bound presence (None = inactive!)
+                if "lo_active" in sp and sp["lo_active"] is not None:
+                    lo_act_v = parse_bound_active_scalar(sp["lo_active"])
+                elif isinstance(zone_spec, Mapping) and "lo_active" in zone_spec and zone_spec["lo_active"] is not None:
+                    lo_act_v = parse_bound_active_scalar(zone_spec["lo_active"])
+                else:
+                    lo_act_v = 1.0 if (z_lo_raw is not None) else 0.0
+
+                if "hi_active" in sp and sp["hi_active"] is not None:
+                    hi_act_v = parse_bound_active_scalar(sp["hi_active"])
+                elif isinstance(zone_spec, Mapping) and "hi_active" in zone_spec and zone_spec["hi_active"] is not None:
+                    hi_act_v = parse_bound_active_scalar(zone_spec["hi_active"])
+                else:
+                    hi_act_v = 1.0 if (z_hi_raw is not None) else 0.0
+
+                lo_en_c = (not math.isfinite(lo_act_v)) or (lo_act_v > 0.5)
+                hi_en_c = (not math.isfinite(hi_act_v)) or (hi_act_v > 0.5)
+                lo_v = z_lo_raw if z_lo_raw is not None else r_lo
+                hi_v = z_hi_raw if z_hi_raw is not None else r_hi
+
+                if lo_en_c and hi_en_c:
+                    ref_v = 0.5 * (lo_v + hi_v)
+                    tol_default = max(1e-6, 0.05 * abs(hi_v - lo_v))
+                elif lo_en_c:
+                    ref_v = lo_v
+                    tol_default = 1.0
+                elif hi_en_c:
+                    ref_v = hi_v
+                    tol_default = 1.0
+                else:
+                    ref_v = 0.0
+                    tol_default = 1.0
+
+                if sp.get("tolerance") is not None:
+                    tol_v, ok_t = self._num_val(sp.get("tolerance"), tol_default)
+                    if not ok_t:
+                        tol_v = tol_default
+                else:
+                    tol_v = tol_default
+                lo_active[0, idx] = lo_act_v
+                hi_active[0, idx] = hi_act_v
             else:
-                lo_v = float(lims["low"]) if lims.get("low") is not None else r_lo
-                hi_v = float(lims["high"]) if lims.get("high") is not None else r_hi
+                has_lim_lo = lims.get("low") is not None
+                has_lim_hi = lims.get("high") is not None
+                lo_v = float(lims["low"]) if has_lim_lo else r_lo
+                hi_v = float(lims["high"]) if has_lim_hi else r_hi
+                lim_lo_ev = snap.get(f"{cid}.limit_low")
+                if lim_lo_ev is not None and lim_lo_ev[2] == "good":
+                    v_ll, ok_ll = self._num_val(lim_lo_ev[1], lo_v)
+                    if ok_ll:
+                        lo_v = v_ll
+                        has_lim_lo = True
+                lim_hi_ev = snap.get(f"{cid}.limit_high")
+                if lim_hi_ev is not None and lim_hi_ev[2] == "good":
+                    v_lh, ok_lh = self._num_val(lim_hi_ev[1], hi_v)
+                    if ok_lh:
+                        hi_v = v_lh
+                        has_lim_hi = True
+                if "lo_active" in sp and sp["lo_active"] is not None:
+                    lo_active[0, idx] = parse_bound_active_scalar(sp["lo_active"])
+                elif has_lim_lo:
+                    lo_active[0, idx] = 1.0
+                if "hi_active" in sp and sp["hi_active"] is not None:
+                    hi_active[0, idx] = parse_bound_active_scalar(sp["hi_active"])
+                elif has_lim_hi:
+                    hi_active[0, idx] = 1.0
                 tgt_raw = sp.get("target")
-                if isinstance(tgt_raw, str) and tgt_raw in snap:
-                    ref_v, _ = self._num_val(snap[tgt_raw][1], 0.5 * (lo_v + hi_v))
+                tgt_ev = _lookup_sig(f"{cid}.target", tgt_raw if isinstance(tgt_raw, str) else None)
+                if tgt_ev is not None and tgt_ev[2] == "good":
+                    ref_v, _ = self._num_val(tgt_ev[1], 0.5 * (lo_v + hi_v))
                 else:
                     ref_v, _ = self._num_val(tgt_raw, 0.5 * (lo_v + hi_v))
                 tol_v = float(sp.get("tolerance", max(1e-6, 0.05 * span)))
@@ -868,6 +1009,8 @@ class M5ControlV1Adapter:
             cv_tol[0, idx] = max(1e-9, tol_v)
             cv_weight[0, idx] = max(0.0, float(sp.get("priority", 1.0)))
 
+        cv_band = torch.zeros((1, nc), device=dev, dtype=f64)
+        has_cv_band = False
         for offset, did in enumerate(self._dv_ids):
             idx = len(self._cv_ids) + offset
             sp = self.dv_specs[did]
@@ -875,21 +1018,30 @@ class M5ControlV1Adapter:
             r_lo, r_hi = float(rng[0]), float(rng[1])
             span = max(1e-6, r_hi - r_lo)
             max_age = float(sp.get("max_age_s", self.default_max_age_s))
-            pv_sig = str(sp.get("pv", f"{did}.PV"))
-            rec = snap.get(pv_sig)
+            rec = _lookup_sig(f"{did}.pv", sp.get("pv"), f"{did}.PV")
             is_dv[0, idx] = 1.0
             cv_lo[0, idx] = r_lo
             cv_hi[0, idx] = r_hi
             cv_ref[0, idx] = 0.5 * (r_lo + r_hi)
-            cv_tol[0, idx] = max(1e-9, 0.1 * span)
+            if sp.get("tolerance") is not None:
+                tol_dv, ok_td = self._num_val(sp.get("tolerance"), max(1e-9, 0.1 * span))
+                cv_tol[0, idx] = max(1e-9, tol_dv if ok_td else 0.1 * span)
+            else:
+                cv_tol[0, idx] = max(1e-9, 0.1 * span)
+            cv_band[0, idx] = max(1e-9, 0.5 * span)
+            has_cv_band = True
             cv_weight[0, idx] = 0.0
             if rec is not None:
                 ts_r, v_r, q_r = rec
                 age_s = max(0.0, (t_now - ts_r).total_seconds())
-                fv, ok_num = self._num_val(v_r, 0.5 * (r_lo + r_hi))
-                cv_val[0, idx] = fv
-                cv_ok[0, idx] = 1.0 if (ok_num and q_r == "good" and age_s <= max_age) else 0.0
+                fv, ok_num = self._num_val(v_r, 0.0)
+                ok_dv = ok_num and (q_r == "good") and (age_s <= max_age)
+                cv_val[0, idx] = fv if ok_dv else 0.0
+                cv_ok[0, idx] = 1.0 if ok_dv else 0.0
                 cv_age[0, idx] = age_s
+        if has_cv_band:
+            for idx in range(len(self._cv_ids)):
+                cv_band[0, idx] = cv_tol[0, idx]
 
         mv_acc = torch.zeros((1, nm), device=dev, dtype=f64)
         mv_lo = torch.zeros((1, nm), device=dev, dtype=f64)
@@ -906,6 +1058,16 @@ class M5ControlV1Adapter:
             lims = sp.get("limits") or {}
             lo_v = float(lims["low"]) if lims.get("low") is not None else float(rng[0])
             hi_v = float(lims["high"]) if lims.get("high") is not None else float(rng[1])
+            mv_llo_ev = snap.get(f"{mid}.limit_low")
+            if mv_llo_ev is not None and mv_llo_ev[2] == "good":
+                v_mll, ok_mll = self._num_val(mv_llo_ev[1], lo_v)
+                if ok_mll:
+                    lo_v = v_mll
+            mv_lhi_ev = snap.get(f"{mid}.limit_high")
+            if mv_lhi_ev is not None and mv_lhi_ev[2] == "good":
+                v_mlh, ok_mlh = self._num_val(mv_lhi_ev[1], hi_v)
+                if ok_mlh:
+                    hi_v = v_mlh
             ms_raw = sp.get("max_step")
             if isinstance(ms_raw, Mapping):
                 step_dn = float(ms_raw.get("down", ms_raw.get("up", 0.1 * max(1e-6, hi_v - lo_v))))
@@ -916,8 +1078,7 @@ class M5ControlV1Adapter:
                 step_dn = step_up = 0.1 * max(1e-6, hi_v - lo_v)
             nom_step = max(1e-9, max(step_dn, step_up))
 
-            app_sig = str(sp.get("applied", f"{mid}.APPLIED"))
-            app_rec = snap.get(app_sig)
+            app_rec = _lookup_sig(f"{mid}.applied", sp.get("applied"), f"{mid}.APPLIED")
             base_v = 0.5 * (lo_v + hi_v)
             base_ok = False
             if app_rec is not None:
@@ -927,28 +1088,35 @@ class M5ControlV1Adapter:
                     base_ok = True
 
             auth_ok = base_ok
-            wa_sig = sp.get("write_allowed")
-            if wa_sig and str(wa_sig) in snap:
-                wval = snap[str(wa_sig)][1]
+            wa_rec = _lookup_sig(f"{mid}.write_allowed", sp.get("write_allowed"))
+            if wa_rec is not None:
+                wval = wa_rec[1]
                 if isinstance(wval, bool):
                     auth_ok = auth_ok and wval
                 elif isinstance(wval, (int, float)):
                     auth_ok = auth_ok and (float(wval) > 0.5)
-            mode_sig = sp.get("mode")
-            if mode_sig and str(mode_sig) in snap:
-                mval = str(snap[str(mode_sig)][1]).strip().lower()
+            win_rec = snap.get(f"{mid}.write_window_open")
+            if win_rec is not None:
+                win_val = win_rec[1]
+                if isinstance(win_val, bool):
+                    auth_ok = auth_ok and win_val
+                elif isinstance(win_val, (int, float)):
+                    auth_ok = auth_ok and (float(win_val) > 0.5)
+            mode_rec = _lookup_sig(f"{mid}.mode", sp.get("mode"))
+            if mode_rec is not None:
+                mval = str(mode_rec[1]).strip().lower()
                 if mval in ("manual", "local", "local_manual", "off", "inhibited"):
                     auth_ok = False
 
-            ach_sig = sp.get("actual")
             ach_v = base_v
             ach_ok_f = 0.0
-            if ach_sig and str(ach_sig) in snap and sp.get("actual_source") != "none_unobserved":
-                a_rec = snap[str(ach_sig)]
-                afv, a_ok_n = self._num_val(a_rec[1], base_v)
-                if a_ok_n and a_rec[2] == "good":
-                    ach_v = afv
-                    ach_ok_f = 1.0
+            if sp.get("actual_source") != "none_unobserved":
+                a_rec = _lookup_sig(f"{mid}.actual", sp.get("actual"))
+                if a_rec is not None:
+                    afv, a_ok_n = self._num_val(a_rec[1], base_v)
+                    if a_ok_n and a_rec[2] == "good":
+                        ach_v = afv
+                        ach_ok_f = 1.0
 
             mv_acc[0, j] = base_v
             mv_lo[0, j] = lo_v
@@ -980,11 +1148,14 @@ class M5ControlV1Adapter:
             cv_lo=cv_lo,
             cv_hi=cv_hi,
             cv_tol=cv_tol,
+            cv_band=cv_band if has_cv_band else None,
             cv_ok=cv_ok,
             cv_age=cv_age,
             is_zone=is_zone,
             is_dv=is_dv,
             cv_weight=cv_weight,
+            lo_active=lo_active,
+            hi_active=hi_active,
             mv_acc=mv_acc,
             mv_lo=mv_lo,
             mv_hi=mv_hi,
@@ -1035,16 +1206,14 @@ class M5ControlV1Adapter:
                 base=st["base"],
                 low=st["low"],
                 high=st["high"],
-                max_step_down=st["step_down"],
-                max_step_up=st["step_up"],
-                max_rate_down=None,
-                max_rate_up=None,
-                period_s=self.period_s,
-                allow_up=True,
+                max_step={"down": st["step_down"], "up": st["step_up"]},
+                max_rate=None,
+                elapsed_s=self.period_s,
                 allow_down=True,
+                allow_up=True,
             )
             a_j = float(a_vec[j].item())
-            delta, proposed, q_reason = apply_v1_move(
+            proposed, delta, q_reason = apply_v1_move(
                 base=st["base"],
                 move=a_j,
                 down_avail=dn_avail,

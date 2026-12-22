@@ -253,7 +253,9 @@ def test_m5_controller_works_with_dev_diag_720_and_admission_pack(tmp_path: Path
     assert set(dev_report["suites"]["dev-blind-12x5"]["arms"].keys()) == {
         "real_history",
         "permuted_history",
+        "standalone_archive",
         "no_probe",
+        "equal_budget_uninformative",
         "allow_probe",
     }
 
