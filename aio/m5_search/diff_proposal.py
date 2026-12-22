@@ -46,8 +46,17 @@ from hflash.core.linear_kernel import (
 )
 from hflash.core.step import observe as hflash_observe
 from hflash.core.step import step as hflash_step
-from hflash.core.types import FAULT_SLEW_DEGRADE, FAULT_STICK, ProcessBatch, SimState
+from hflash.core.types import BIG, FAULT_SLEW_DEGRADE, FAULT_STICK, ProcessBatch, SimState
 from hflash.protocol.obs import unpermute_action
+from hflash.wiring import (
+    FALLBACK_FIELD_LOCAL_MANUAL,
+    IN_FLIGHT_SINGLE,
+    IN_FLIGHT_UNCONFIRMED,
+    ROLE_OUTER_PI_SP,
+    ZERO_DELTA_HOLD_LAST_SENT,
+    ZERO_DELTA_NO_SEND,
+    init_wiring_state,
+)
 
 
 @dataclass(frozen=True)
@@ -68,14 +77,13 @@ class DiffProposalConfig:
 
 
 def is_differentiable_batch(batch: ProcessBatch) -> bool:
-    """Return True iff `batch` contains differentiable unwired linear plant dynamics.
+    """Return True iff `batch` contains differentiable linear (unwired or wired) plant dynamics.
 
-    Wired batches (`wiring_spec is not None`) and pure mechanistic ODE/DAE batches
-    (`_has_all_mech is True` or missing `"K"` layout) cleanly return False so search
+    Supports both unwired linear plants and wired linear plants (`wiring_spec is not None`,
+    across `direct_actuator`, `built_in_sp`, and `outer_pi_sp` roles). Pure mechanistic ODE/DAE
+    batches (`_has_all_mech is True` or missing `"K"` layout) cleanly return False so search
     falls back to standard black-box candidates with zero crash and zero overhead.
     """
-    if batch.wiring_spec is not None:
-        return False
     if "K" not in batch.lay:
         return False
     if batch._has_all_mech is True:
@@ -229,6 +237,9 @@ def _collect_nominal_causal_context(
     c, dmax = grad_batch.c, grad_batch.dmax
 
     st_nom = sister_state_bw.clone()
+    is_wired = grad_batch.wiring_spec is not None
+    if is_wired and st_nom.wiring_state is None:
+        st_nom = st_nom.replace(wiring_state=init_wiring_state(grad_batch, st_nom))
     a_orig_bw = a_orig.detach().to(device=out_dev, dtype=torch.float32).repeat_interleave(w, dim=0)
     auth_bw_static = auth_mask.detach().to(device=out_dev, dtype=torch.float32).repeat_interleave(w, dim=0)
 
@@ -295,6 +306,20 @@ def _collect_nominal_causal_context(
             auth_j = auth_bw_static
             exec_j = (a_orig_bw * auth_bw_static) * alive_pre.to(device=out_dev)[:, None].float()
 
+        if is_wired:
+            ws_pre = st_nom.wiring_state
+            if ws_pre is None:
+                ws_pre = init_wiring_state(grad_batch, st_nom)
+            w_rem_pre = ws_pre.remote_auth.detach().to(device=sim_dev, dtype=torch.bool)
+            w_man_pre = ws_pre.local_manual.detach().to(device=sim_dev, dtype=torch.bool)
+            w_ep_pre = ws_pre.auth_epoch.detach().to(device=sim_dev, dtype=torch.long)
+            w_tag_pre = ws_pre.active_write_tag_id.detach().to(device=sim_dev, dtype=torch.long)
+        else:
+            w_rem_pre = None
+            w_man_pre = None
+            w_ep_pre = None
+            w_tag_pre = None
+
         st_next, out_j = hflash_step(
             grad_batch,
             st_nom,
@@ -308,20 +333,30 @@ def _collect_nominal_causal_context(
 
         mu_det_list.append(mu_f.detach().to(device=sim_dev, dtype=phys_dtype))
         auth_pub_list.append(auth_j.detach().to(device=sim_dev, dtype=phys_dtype))
-        exog_list.append(
-            {
-                "d": st_next.d.detach().to(dtype=phys_dtype),
-                "od": st_next.od.detach().to(dtype=phys_dtype),
-                "phi": st_next.phi.detach().to(dtype=phys_dtype),
-                "ref": out_j.ref.detach().to(dtype=phys_dtype),
-                "alo": out_j.alo.detach().to(dtype=phys_dtype),
-                "ahi": out_j.ahi.detach().to(dtype=phys_dtype),
-                "zlo": out_j.zlo.detach().to(dtype=phys_dtype),
-                "zhi": out_j.zhi.detach().to(dtype=phys_dtype),
-                "rref": rref_j.detach().to(dtype=phys_dtype),
-                "alive": alive_pre.to(dtype=phys_dtype),
-            }
-        )
+        ex_dict: dict[str, torch.Tensor] = {
+            "d": st_next.d.detach().to(dtype=phys_dtype),
+            "od": st_next.od.detach().to(dtype=phys_dtype),
+            "phi": st_next.phi.detach().to(dtype=phys_dtype),
+            "ref": out_j.ref.detach().to(dtype=phys_dtype),
+            "alo": out_j.alo.detach().to(dtype=phys_dtype),
+            "ahi": out_j.ahi.detach().to(dtype=phys_dtype),
+            "zlo": out_j.zlo.detach().to(dtype=phys_dtype),
+            "zhi": out_j.zhi.detach().to(dtype=phys_dtype),
+            "rref": rref_j.detach().to(dtype=phys_dtype),
+            "alive": alive_pre.to(dtype=phys_dtype),
+        }
+        if is_wired:
+            assert (
+                w_rem_pre is not None
+                and w_man_pre is not None
+                and w_ep_pre is not None
+                and w_tag_pre is not None
+            )
+            ex_dict["w_remote_auth"] = w_rem_pre
+            ex_dict["w_local_manual"] = w_man_pre
+            ex_dict["w_auth_epoch"] = w_ep_pre
+            ex_dict["w_active_tag"] = w_tag_pre
+        exog_list.append(ex_dict)
         st_nom = st_next
 
     return mu_det_list, auth_pub_list, exog_list
@@ -330,6 +365,7 @@ def _collect_nominal_causal_context(
 def _differentiable_belief_grad_at(
     *,
     a0_point: torch.Tensor,
+    a_orig_point: torch.Tensor,
     grad_batch: ProcessBatch,
     sister_state_bw: SimState,
     belief_weights: torch.Tensor,
@@ -343,11 +379,17 @@ def _differentiable_belief_grad_at(
     shift_len: int,
     persistent_shift: bool,
     macro_len: int,
+    exec_len_b: Optional[torch.Tensor],
     gamma: float,
     cost_field: str,
     out_dev: torch.device,
 ) -> torch.Tensor:
-    """Compute exact `∇_{a_0} sum_w belief_weights[b, w] * J_short(b, w, a_0)` at `a0_point`."""
+    """Compute exact `∇_{a_0} sum_w belief_weights[b, w] * J_short(b, w, a_0)` at `a0_point`.
+
+    Supports both unwired linear plants and compiled wired linear plants (`ROLE_DIRECT_ACTUATOR`,
+    `ROLE_BUILT_IN_SP`, and `ROLE_OUTER_PI_SP` with inner PI, anti-windup, delayed command queue,
+    write-period gate, affine write scale/offset, `[sp_lo, sp_hi]` limits, and 1D/2D `mv_perm`).
+    """
     b, m = a0_point.shape
     w = int(belief_weights.shape[1])
     bw = b * w
@@ -363,6 +405,7 @@ def _differentiable_belief_grad_at(
 
     bias = (P["bias"] if "bias" in P else c["bias"]).to(dtype=phys_dtype)
     mvm = c["mvm"].to(dtype=phys_dtype)
+    mvm_b = mvm > 0
     mvf = c.get("mvf", mvm).to(dtype=phys_dtype)
     sl_nom = c["slew"].to(dtype=phys_dtype)
     sl_nom_safe = sl_nom.clamp_min(1e-12)
@@ -401,8 +444,10 @@ def _differentiable_belief_grad_at(
         stick_mv = ((on & (fault.kind == FAULT_STICK))[:, :, None] & fault.mv_mask).any(dim=1)
 
     sl_eff = sl_nom * slew_mult if slew_mult is not None else sl_nom
-    ulo_eff = t["ulo"].to(dtype=phys_dtype)
-    uhi_eff = t["uhi"].to(dtype=phys_dtype)
+    ulo_raw = t["ulo"].to(dtype=phys_dtype)
+    uhi_raw = t["uhi"].to(dtype=phys_dtype)
+    ulo_eff = ulo_raw
+    uhi_eff = uhi_raw
     cap = grad_batch.cap
     cap_on: Optional[torch.Tensor] = None
     if cap is not None:
@@ -411,12 +456,98 @@ def _differentiable_belief_grad_at(
         ulo_eff, uhi_eff, _ = command_bounds(ulo_eff, uhi_eff, cap, nar, nar)
 
     can_move = mvm if stick_mv is None else (mvm * (~stick_mv).to(dtype=phys_dtype))
-    eff_shift_len = max(1, int(shift_len)) if persistent_shift else max(1, int(macro_len))
+    base_len = max(1, int(shift_len)) if persistent_shift else max(1, int(macro_len))
+    if exec_len_b is not None:
+        eff_len_b = exec_len_b.detach().to(device=sim_dev, dtype=torch.long).reshape(b).clamp(1, base_len)
+        eff_len_bw = eff_len_b.repeat_interleave(w)[:, None]  # (bw, 1)
+    else:
+        eff_len_bw = torch.full((bw, 1), base_len, device=sim_dev, dtype=torch.long)
     rho = float(shift_decay_rho)
 
+    # Wired protocol setup (zero overhead on unwired batches)
+    is_wired = grad_batch.wiring_spec is not None
+    if is_wired:
+        assert grad_batch.wiring_spec is not None
+        w_spec = grad_batch.wiring_spec.to(sim_dev, phys_dtype)
+        ws0 = sister_state_bw.wiring_state
+        if ws0 is None:
+            ws0 = init_wiring_state(grad_batch, sister_state_bw)
+        is_outer = (w_spec.role_id == ROLE_OUTER_PI_SP) & mvm_b
+        w_gid_active = torch.where(mvm_b, w_spec.linked_group_id, torch.full_like(w_spec.linked_group_id, -1))
+        period_ticks = w_spec.period_ticks.clamp_min(1)
+        delay_ticks = w_spec.delay_ticks
+        write_offset = w_spec.write_offset.to(dtype=phys_dtype)
+        write_scale = w_spec.write_scale.to(dtype=phys_dtype)
+        write_scale_safe = write_scale.clamp_min(1e-12)
+        drv_lo = write_offset
+        drv_hi = write_offset + write_scale
+        step_eng = sl_nom * write_scale
+        has_sp_lo = w_spec.has_sp_lo
+        sp_lo = w_spec.sp_lo.to(dtype=phys_dtype)
+        has_sp_hi = w_spec.has_sp_hi
+        sp_hi = w_spec.sp_hi.to(dtype=phys_dtype)
+        lo_lim = torch.where(has_sp_lo, sp_lo, torch.full_like(drv_lo, -1e30))
+        hi_lim = torch.where(has_sp_hi, sp_hi, torch.full_like(drv_hi, 1e30))
+        lo_lim = torch.where(~is_outer, torch.maximum(lo_lim, drv_lo), lo_lim)
+        hi_lim = torch.where(~is_outer, torch.minimum(hi_lim, drv_hi), hi_lim)
+        wp_movable = mvm_b & ((hi_lim - lo_lim) > 1e-9 * step_eng.clamp_min(1e-12))
+        wp_movable_f = wp_movable.to(dtype=phys_dtype)
+
+        kp = w_spec.kp.to(dtype=phys_dtype)
+        ti_safe = w_spec.ti.to(dtype=phys_dtype).clamp_min(1e-9)
+        ki = kp / ti_safe
+        anti_windup = w_spec.anti_windup
+        pv_idx_safe = w_spec.inner_pv_idx.clamp(0, max(ncv - 1, 0))
+        dt_s = c["dt"].to(device=sim_dev, dtype=phys_dtype)[:, None]
+        u_lo_pi = ulo_raw.clamp(0.0, 1.0)
+        u_hi_pi = uhi_raw.clamp(0.0, 1.0)
+        ack_to_raw = w_spec.ack_timeout_ticks
+        has_explicit_to = ack_to_raw >= 0
+        unconf_mask = w_spec.in_flight_policy_id == IN_FLIGHT_UNCONFIRMED
+        use_last_sent_base = w_spec.zero_delta_policy_id == ZERO_DELTA_HOLD_LAST_SENT
+        is_no_send_pol = w_spec.zero_delta_policy_id == ZERO_DELTA_NO_SEND
+
+        q0 = ws0.in_flight
+        q_depth = q0.depth
+        slot_axis = torch.arange(q_depth, device=sim_dev, dtype=torch.long)[None, :, None]
+        q_valid_init = q0.valid.detach().to(device=sim_dev, dtype=torch.bool)
+        q_epoch_init = q0.issued_auth_epoch.detach().to(device=sim_dev, dtype=torch.long)
+        q_tag_init = q0.write_tag_id.detach().to(device=sim_dev, dtype=torch.long)
+        w_rem0 = ws0.remote_auth.detach().to(device=sim_dev, dtype=torch.bool)
+        w_man0 = ws0.local_manual.detach().to(device=sim_dev, dtype=torch.bool)
+        w_epoch0 = ws0.auth_epoch.detach().to(device=sim_dev, dtype=torch.long)
+        w_tag0 = ws0.active_write_tag_id.detach().to(device=sim_dev, dtype=torch.long)
+        pend0_q = (
+            q_valid_init & (q_epoch_init == w_epoch0[:, None, :]) & (q_tag_init == w_tag0[:, None, :])
+        ).long().sum(dim=1)
+        pend0_cnt = torch.maximum(ws0.pending_count.detach().to(device=sim_dev, dtype=torch.long), pend0_q)
+        win0_open = mvm_b & ((int(fork_tick) % period_ticks) == 0)
+        auth0_ok = w_rem0 & (~w_man0)
+        sif0_blocked = (w_spec.in_flight_policy_id == IN_FLIGHT_SINGLE) & (pend0_cnt > 0)
+        eligible0_canon = win0_open & auth0_ok & (~sif0_blocked) & (~unconf_mask)
+        if grad_batch.mv_perm is not None:
+            mp_d = grad_batch.mv_perm.to(device=sim_dev, dtype=torch.long)
+            eligible0_pub = (
+                eligible0_canon.index_select(-1, mp_d)
+                if mp_d.ndim == 1
+                else torch.gather(eligible0_canon, -1, mp_d)
+            )
+        else:
+            eligible0_pub = eligible0_canon
+
     with torch.enable_grad(), torch.amp.autocast(device_type=dev_type, enabled=False):
-        a0_var = a0_point.detach().to(device=sim_dev, dtype=phys_dtype).requires_grad_(True)
-        a0_bw = a0_var[:, None, :].expand(b, w, m).reshape(bw, m)
+        # Differentiate per-world `(B*W, M)` independently BEFORE belief-weighting in FP64 so
+        # symmetric opposite worlds `(+K, -K)` cancel to exact 0.0 without FP32 cross-world drift.
+        a0_bw_var = (
+            a0_point.detach()
+            .to(device=sim_dev, dtype=phys_dtype)[:, None, :]
+            .expand(b, w, m)
+            .reshape(bw, m)
+            .clone()
+            .requires_grad_(True)
+        )
+        a_orig_bw = a_orig_point.detach().to(device=sim_dev, dtype=phys_dtype)[:, None, :].expand(b, w, m).reshape(bw, m)
+        a0_bw_eff = torch.where(eligible0_pub, a0_bw_var, a0_bw_var.detach()) if is_wired else a0_bw_var
 
         u = sister_state_bw.u.detach().to(dtype=phys_dtype)
         ua = sister_state_bw.ua.detach().to(dtype=phys_dtype)
@@ -427,26 +558,226 @@ def _differentiable_belief_grad_at(
         l1 = sister_state_bw.l1.detach().to(dtype=phys_dtype)
         l2 = sister_state_bw.l2.detach().to(dtype=phys_dtype)
         v = sister_state_bw.v.detach().to(dtype=phys_dtype)
+        yt_cur = sister_state_bw.yt.detach().to(dtype=phys_dtype)
+
+        if is_wired:
+            w_integrator = ws0.integrator.detach().to(device=sim_dev, dtype=phys_dtype)
+            w_effective_sp = ws0.effective_sp.detach().to(device=sim_dev, dtype=phys_dtype)
+            w_drive_cmd = ws0.drive_cmd.detach().to(device=sim_dev, dtype=phys_dtype)
+            w_last_sent = ws0.last_sent_target.detach().to(device=sim_dev, dtype=phys_dtype)
+            w_adopted_cmd = ws0.adopted_cmd.detach().to(device=sim_dev, dtype=phys_dtype)
+
+            q_valid = q_valid_init.clone()
+            q_value = q0.value.detach().to(device=sim_dev, dtype=phys_dtype).clone()
+            q_deliver_tick = q0.deliver_tick.detach().to(device=sim_dev, dtype=torch.long).clone()
+            q_valid_until = q0.valid_until_tick.detach().to(device=sim_dev, dtype=torch.long).clone()
+            q_issued_epoch = q_epoch_init.clone()
+            q_write_tag_id = q_tag_init.clone()
+            q_linked_gid = q0.linked_group_id.detach().to(device=sim_dev, dtype=torch.long).clone()
+            q_seq_id = q0.seq_id.detach().to(device=sim_dev, dtype=torch.long).clone()
+            q_req_id = q0.request_id.detach().to(device=sim_dev, dtype=torch.long).clone()
+            w_next_seq = ws0.next_seq_id.detach().to(device=sim_dev, dtype=torch.long).clone()
+            w_next_req = ws0.next_request_id.detach().to(device=sim_dev, dtype=torch.long).clone()
 
         j_bw = torch.zeros((bw,), device=sim_dev, dtype=phys_dtype)
         zero_cv = torch.zeros((bw, ncv), device=sim_dev, dtype=phys_dtype)
         disc = 1.0
 
         for j in range(grad_horizon):
+            k_sim = int(fork_tick) + j
             ex = exog_list[j]
             if j == 0:
-                a_raw = a0_bw
-            elif j < eff_shift_len:
-                w_dec = rho ** j
-                a_raw = (1.0 - w_dec) * mu_det_list[j] + w_dec * a0_bw
+                a_raw = a0_bw_eff
             else:
-                a_raw = mu_det_list[j]
+                use_shift_j = j < eff_len_bw
+                w_dec = rho ** j
+                a_base_j = mu_det_list[j] if persistent_shift else a_orig_bw
+                a_shift_unclamped = a_base_j + w_dec * (a0_bw_eff - a_orig_bw)
+                a_shift_clamped = a_shift_unclamped.clamp(-1.0, 1.0)
+                a_shift = a_shift_clamped.detach() + (a_shift_unclamped - a_shift_unclamped.detach())
+                a_raw = torch.where(use_shift_j, a_shift, mu_det_list[j])
 
             a_pub = a_raw * auth_pub_list[j]
             a_in = _unpermute_action_diff(a_pub, grad_batch)
 
+            if is_wired:
+                # --- Differentiable mirror of `hflash.wiring.step_wired` Steps 1..6 ---
+                w_rem = ex["w_remote_auth"]
+                w_man = ex["w_local_manual"]
+                w_epoch = ex["w_auth_epoch"]
+                w_tag = ex["w_active_tag"]
+
+                write_window_open = mvm_b & ((k_sim % period_ticks) == 0)
+                auth_ok_pre = w_rem & (~w_man)
+                if j == 0:
+                    pend_cnt_j = pend0_cnt
+                else:
+                    active_q_j = (
+                        q_valid
+                        & (q_issued_epoch == w_epoch[:, None, :])
+                        & (q_write_tag_id == w_tag[:, None, :])
+                    )
+                    pend_cnt_j = active_q_j.long().sum(dim=1)
+                sif_blocked = (w_spec.in_flight_policy_id == IN_FLIGHT_SINGLE) & (pend_cnt_j > 0)
+                enqueue_blocked = sif_blocked | unconf_mask
+                has_cmd_base = write_window_open & (~enqueue_blocked)
+
+                # On a0-dependent eligible ticks, never suppress ZERO_DELTA_NO_SEND at a0 == 0 so
+                # autograd matches the central finite difference at ±eps (> 1e-7)!
+                depends_on_a0 = eligible0_canon if j == 0 else (eligible0_canon & (j < eff_len_bw))
+                is_zero_delta_nom = torch.isfinite(a_in.detach()) & (a_in.detach().abs() <= 1e-7)
+                suppress_self = is_zero_delta_nom & is_no_send_pol & (~depends_on_a0)
+                cand_send = has_cmd_base & (~suppress_self)
+                same_active_grp = (w_gid_active[:, :, None] >= 0) & (
+                    w_gid_active[:, :, None] == w_gid_active[:, None, :]
+                )
+                grp_member_sending = (same_active_grp & cand_send[:, None, :]).any(dim=-1)
+                has_cmd = torch.where(w_gid_active >= 0, has_cmd_base & grp_member_sending, cand_send)
+
+                base_eff_norm = torch.where(is_outer, w_effective_sp, w_drive_cmd)
+                use_last_sent_eff = use_last_sent_base | (is_zero_delta_nom & is_no_send_pol & (~depends_on_a0))
+                base_norm_delta = torch.where(use_last_sent_eff, w_last_sent, base_eff_norm)
+                base_eng = write_offset + base_norm_delta * write_scale
+                raw_val = base_eng + a_in * step_eng
+
+                clamped_val = torch.where(has_sp_lo, torch.maximum(raw_val, sp_lo), raw_val)
+                clamped_val = torch.where(has_sp_hi, torch.minimum(clamped_val, sp_hi), clamped_val)
+                clamped_val = torch.where(~is_outer, clamped_val.clamp(drv_lo, drv_hi), clamped_val)
+                cmd_val = clamped_val.detach() + (raw_val - raw_val.detach()) * wp_movable_f
+
+                v_until = torch.where(
+                    has_explicit_to,
+                    k_sim + ack_to_raw,
+                    torch.full((bw, nmv), BIG, dtype=torch.long, device=sim_dev),
+                )
+                unit_has_enq = has_cmd.any(dim=1)
+                req_id = w_next_req[:, None].expand(bw, nmv)
+                w_next_req = w_next_req + unit_has_enq.long()
+                deliver_k = k_sim + delay_ticks
+
+                free_mask = ~q_valid
+                any_free = free_mask.any(dim=1)
+                first_free = free_mask.to(torch.int8).argmax(dim=1)
+                oldest_slot = q_seq_id.argmin(dim=1)
+                slot_idx = torch.where(any_free, first_free, oldest_slot)
+
+                slot_match = (slot_axis == slot_idx[:, None, :]) & has_cmd[:, None, :]
+                q_valid = torch.where(slot_match, torch.ones_like(q_valid), q_valid)
+                q_value = torch.where(slot_match, cmd_val[:, None, :].expand_as(q_value), q_value)
+                q_deliver_tick = torch.where(slot_match, deliver_k[:, None, :].expand_as(q_deliver_tick), q_deliver_tick)
+                q_valid_until = torch.where(slot_match, v_until[:, None, :].expand_as(q_valid_until), q_valid_until)
+                q_issued_epoch = torch.where(slot_match, w_epoch[:, None, :].expand_as(q_issued_epoch), q_issued_epoch)
+                q_write_tag_id = torch.where(slot_match, w_tag[:, None, :].expand_as(q_write_tag_id), q_write_tag_id)
+                q_linked_gid = torch.where(slot_match, w_gid_active[:, None, :].expand_as(q_linked_gid), q_linked_gid)
+                q_seq_id = torch.where(slot_match, w_next_seq[:, None, :].expand_as(q_seq_id), q_seq_id)
+                q_req_id = torch.where(slot_match, req_id[:, None, :].expand_as(q_req_id), q_req_id)
+                w_next_seq = w_next_seq + has_cmd.long()
+
+                sent_norm_raw = (cmd_val - write_offset) / write_scale_safe
+                sent_norm_cl = torch.where(~is_outer, sent_norm_raw.clamp(0.0, 1.0), sent_norm_raw)
+                sent_norm = sent_norm_cl.detach() + (sent_norm_raw - sent_norm_raw.detach()) * wp_movable_f
+                w_last_sent = torch.where(has_cmd & auth_ok_pre, sent_norm, w_last_sent)
+
+                # Step 2 & 3: Deliver due commands & validate auth / epoch / tag / ttl / linked group
+                slot_due = q_valid & (q_deliver_tick <= k_sim)
+                any_due = slot_due.any(dim=1)
+                masked_seq = torch.where(slot_due, q_seq_id, torch.full_like(q_seq_id, -1))
+                win_slot = masked_seq.argmax(dim=1)
+                ws_idx = win_slot[:, None, :]
+
+                due_val = torch.gather(q_value, 1, ws_idx)[:, 0, :]
+                due_vuntil = torch.gather(q_valid_until, 1, ws_idx)[:, 0, :]
+                due_epoch = torch.gather(q_issued_epoch, 1, ws_idx)[:, 0, :]
+                due_tag = torch.gather(q_write_tag_id, 1, ws_idx)[:, 0, :]
+                due_gid = torch.gather(q_linked_gid, 1, ws_idx)[:, 0, :]
+                due_req_id = torch.gather(q_req_id, 1, ws_idx)[:, 0, :]
+
+                q_valid = q_valid & (~slot_due)
+                keep = q_valid
+                q_value = torch.where(keep, q_value, torch.zeros_like(q_value))
+                q_deliver_tick = torch.where(keep, q_deliver_tick, torch.zeros_like(q_deliver_tick))
+                q_valid_until = torch.where(keep, q_valid_until, torch.full_like(q_valid_until, BIG))
+                q_issued_epoch = torch.where(keep, q_issued_epoch, torch.zeros_like(q_issued_epoch))
+                q_write_tag_id = torch.where(keep, q_write_tag_id, torch.zeros_like(q_write_tag_id))
+                q_linked_gid = torch.where(keep, q_linked_gid, torch.full_like(q_linked_gid, -1))
+                q_seq_id = torch.where(keep, q_seq_id, torch.zeros_like(q_seq_id))
+                q_req_id = torch.where(keep, q_req_id, torch.full_like(q_req_id, -1))
+
+                is_finite_due = torch.isfinite(due_val.detach())
+                epoch_ok = due_epoch == w_epoch
+                tag_ok = due_tag == w_tag
+                ttl_ok = k_sim <= due_vuntil
+                auth_ok = w_rem & (~w_man)
+                req_ok = due_req_id >= 0
+                gid_ok = due_gid == w_gid_active
+                member_ok = any_due & is_finite_due & epoch_ok & tag_ok & ttl_ok & auth_ok & req_ok & gid_ok
+
+                eff_gid = torch.where(
+                    mvm_b, torch.where(any_due, due_gid, w_gid_active), torch.full_like(w_gid_active, -1)
+                )
+                expected_in_group = (eff_gid[:, :, None] >= 0) & (
+                    (eff_gid[:, :, None] == eff_gid[:, None, :])
+                    | (eff_gid[:, :, None] == w_gid_active[:, None, :])
+                )
+                group_has_due = (expected_in_group & any_due[:, None, :]).any(dim=-1)
+                group_all_ok = ((~expected_in_group) | member_ok[:, None, :]).all(dim=-1)
+                same_req_id = (due_req_id[:, :, None] == due_req_id[:, None, :]) & (due_req_id[:, :, None] >= 0)
+                group_all_same_req = ((~expected_in_group) | same_req_id).all(dim=-1)
+                accepted = torch.where(
+                    eff_gid >= 0, group_has_due & group_all_ok & group_all_same_req, member_ok
+                )
+                rejected = any_due & (~accepted)
+
+                # Step 4: Adopt accepted commands into write-point / normalized coordinates
+                val_safe = torch.where(is_finite_due, due_val, w_adopted_cmd)
+                val_cl = torch.where(has_sp_lo, torch.maximum(val_safe, sp_lo), val_safe)
+                val_cl = torch.where(has_sp_hi, torch.minimum(val_cl, sp_hi), val_cl)
+                val_cl_ste = val_cl.detach() + (val_safe - val_safe.detach()) * wp_movable_f
+                val_norm = (val_cl_ste - write_offset) / write_scale_safe
+                val_norm_01 = val_norm.clamp(0.0, 1.0).detach() + (val_norm - val_norm.detach()) * wp_movable_f
+
+                w_adopted_cmd = torch.where(accepted, val_cl_ste, w_adopted_cmd)
+                new_effective_sp = torch.where(accepted & is_outer, val_norm, w_effective_sp)
+                drive_cmd_base = torch.where(accepted & (~is_outer), val_norm_01, w_drive_cmd)
+                new_effective_sp = torch.where(accepted & (~is_outer), drive_cmd_base, new_effective_sp)
+
+                # Step 5: Inner PI law for `ROLE_OUTER_PI_SP` (with anti-windup STE & local-manual fallback)
+                remote_lost_to_manual = (~w_rem) & (w_spec.fallback_id == FALLBACK_FIELD_LOCAL_MANUAL)
+                in_local_manual = w_man | remote_lost_to_manual
+                inner_pi_active = is_outer & (~in_local_manual)
+
+                pv = torch.gather(yt_cur, 1, pv_idx_safe)
+                err_pi = new_effective_sp - pv
+                di = ki * err_pi * dt_s
+                u_cand = w_integrator + di + kp * err_pi
+                pushing_hi = (u_cand > u_hi_pi) & (di > 0.0)
+                pushing_lo = (u_cand < u_lo_pi) & (di < 0.0)
+                di_eff = torch.where(anti_windup & (pushing_hi | pushing_lo), torch.zeros_like(di), di)
+                int_raw = w_integrator + di_eff
+                int_clamped = torch.where(anti_windup, int_raw.clamp(u_lo_pi, u_hi_pi), int_raw)
+                pi_movable_f = (inner_pi_active & ((u_hi_pi - u_lo_pi) > 1e-9 * sl_nom_safe)).to(dtype=phys_dtype)
+                int_active = int_clamped.detach() + (int_raw - int_raw.detach()) * pi_movable_f
+                u_pi_raw = int_active + kp * err_pi
+                u_pi_exact = u_pi_raw.clamp(u_lo_pi, u_hi_pi)
+                u_pi = u_pi_exact.detach() + (u_pi_raw - u_pi_raw.detach()) * pi_movable_f
+
+                new_integrator = torch.where(
+                    inner_pi_active,
+                    int_active,
+                    torch.where(is_outer & in_local_manual, drive_cmd_base - kp * err_pi, w_integrator),
+                )
+                u_drive_target = torch.where(inner_pi_active, u_pi, drive_cmd_base)
+
+                # Step 6: Convert `u_drive_target` -> physical plant normalized action `a_plant`
+                a_plant_raw = ((u_drive_target - u) / sl_nom_safe) * mvm
+                a_plant_clamped = a_plant_raw.clamp(-1.0, 1.0) * mvm
+                a_plant_pass = (a_plant_raw.detach().abs() <= (1.0 + 1e-6)).to(dtype=phys_dtype) * mvm
+                a_step = a_plant_clamped.detach() + (a_plant_raw - a_plant_raw.detach()) * a_plant_pass
+            else:
+                a_step = a_in
+
             # Command slew & rail bounds with STE pass-through so rail-parked MVs can back off
-            uc = u + a_in * sl_eff * mvm
+            uc = u + a_step * sl_eff * mvm
             ut = torch.minimum(torch.maximum(uc, ulo_eff), uhi_eff)
             u_exact = u + torch.minimum(torch.maximum(ut - u, -sl_eff), sl_eff) * mvm
             u_next = u_exact.detach() + (uc - uc.detach()) * mvm
@@ -554,15 +885,32 @@ def _differentiable_belief_grad_at(
 
             j_bw = j_bw + disc * step_obj * ex["alive"]
             disc *= float(gamma)
+            if is_wired:
+                new_drive_cmd_step = torch.where(inner_pi_active | in_local_manual, u_next, drive_cmd_base)
+                cur_adopted_norm = torch.where(is_outer, new_effective_sp, new_drive_cmd_step)
+                still_in_flight = q_valid.any(dim=1)
+                resync_sent = (~auth_ok) | (rejected & (~still_in_flight))
+                w_last_sent = torch.where(resync_sent, cur_adopted_norm, w_last_sent)
+                w_effective_sp = new_effective_sp
+                w_drive_cmd = new_drive_cmd_step
+                w_integrator = new_integrator
+                yt_cur = yt
             u, ua, xv = u_next, ua_next, xv_next
 
-        # Belief-weighted objective across POMDP sister worlds: J_belief(a_0) = sum_w w_b * J_short(b, w, a_0)
-        bw_w = belief_weights.detach().to(device=sim_dev, dtype=phys_dtype)  # (B, W)
-        j_belief = (bw_w * j_bw.view(b, w)).sum(dim=1)  # (B,)
-        j_belief = torch.where(linear_mask_b.to(device=sim_dev), j_belief, torch.zeros_like(j_belief))
-        (grad_a0,) = torch.autograd.grad(j_belief.sum(), a0_var, create_graph=False)
+        # Per-world gradients followed by FP64 belief-weighted average:
+        # J_belief(a_0) = sum_w belief_weights[b, w] * J_short(b, w, a_0)
+        lin_bw = linear_mask_b.to(device=sim_dev)[:, None].expand(b, w).reshape(bw)
+        j_bw_masked = torch.where(lin_bw, j_bw, torch.zeros_like(j_bw))
+        (grad_bw,) = torch.autograd.grad(j_bw_masked.sum(), a0_bw_var, create_graph=False)
 
-    grad_out = torch.nan_to_num(grad_a0.detach(), nan=0.0, posinf=0.0, neginf=0.0)
+    bw_w64 = belief_weights.detach().to(device=sim_dev, dtype=torch.float64)[:, :, None]  # (B, W, 1)
+    grad_bw64 = (
+        torch.nan_to_num(grad_bw.detach(), nan=0.0, posinf=0.0, neginf=0.0)
+        .view(b, w, m)
+        .to(dtype=torch.float64)
+    )
+    grad_out = (bw_w64 * grad_bw64).sum(dim=1)  # (B, M) float64
+    grad_out = torch.nan_to_num(grad_out, nan=0.0, posinf=0.0, neginf=0.0)
     grad_out = grad_out * linear_mask_b.to(device=grad_out.device, dtype=grad_out.dtype)[:, None]
     return grad_out.to(device=out_dev, dtype=torch.float32)
 
@@ -579,6 +927,7 @@ def compute_belief_averaged_gradient(
     cfg: Optional[DiffProposalConfig] = None,
     macro_len: int = 4,
     persistent_shift: bool = True,
+    exec_len_b: Optional[torch.Tensor] = None,
     resample_future_disturbances: bool = True,
     guard_mode: str = "adaptive_fast",
     calm: bool = False,
@@ -595,7 +944,7 @@ def compute_belief_averaged_gradient(
     Returns:
         `(grad_belief, valid_unit_mask)` where `grad_belief` has shape `(B, M)` in PUBLIC MV
         coordinates and `valid_unit_mask` has shape `(B,)` bool, OR `None` if the batch is
-        wired / pure mechanistic / non-differentiable.
+        pure mechanistic / non-differentiable.
     """
     if not is_differentiable_batch(sister_batch_bw):
         return None
@@ -646,6 +995,7 @@ def compute_belief_averaged_gradient(
 
         grad_b = _differentiable_belief_grad_at(
             a0_point=a_orig,
+            a_orig_point=a_orig,
             grad_batch=grad_batch,
             sister_state_bw=sister_state_bw,
             belief_weights=belief_weights,
@@ -659,6 +1009,7 @@ def compute_belief_averaged_gradient(
             shift_len=int(dcfg.shift_len),
             persistent_shift=bool(persistent_shift),
             macro_len=int(macro_len),
+            exec_len_b=exec_len_b,
             gamma=float(dcfg.gamma),
             cost_field=str(dcfg.cost_field),
             out_dev=out_dev,
@@ -683,6 +1034,7 @@ def propose_belief_grad_candidates(
     cfg: Optional[DiffProposalConfig] = None,
     macro_len: int = 4,
     persistent_shift: bool = True,
+    exec_len_b: Optional[torch.Tensor] = None,
     resample_future_disturbances: bool = True,
     guard_mode: str = "adaptive_fast",
     calm: bool = False,
@@ -699,7 +1051,7 @@ def propose_belief_grad_candidates(
 
     Strictly clamped to `[-1, 1]`, public write-auth masked, and rail-box clipped via `obs_fork`.
     Returns `None` (or `(None, None)` when `return_info=True`) cleanly on disabled config or
-    non-differentiable batches (`wired`, pure `mech`, or autograd fallback).
+    non-differentiable batches (pure `mech` or autograd fallback).
     """
     dcfg = DiffProposalConfig(enabled=True) if cfg is None else cfg
     if not bool(dcfg.enabled):
@@ -762,6 +1114,7 @@ def propose_belief_grad_candidates(
         # Step 0 gradient at `a_orig` (shared across all step_scales!)
         grad0 = _differentiable_belief_grad_at(
             a0_point=a0_base,
+            a_orig_point=a0_base,
             grad_batch=grad_batch,
             sister_state_bw=sister_state_bw,
             belief_weights=belief_weights,
@@ -775,6 +1128,7 @@ def propose_belief_grad_candidates(
             shift_len=int(dcfg.shift_len),
             persistent_shift=bool(persistent_shift),
             macro_len=L,
+            exec_len_b=exec_len_b,
             gamma=float(dcfg.gamma),
             cost_field=str(dcfg.cost_field),
             out_dev=out_dev,
@@ -799,6 +1153,7 @@ def propose_belief_grad_candidates(
                 for _inner in range(1, n_steps):
                     g_k = _differentiable_belief_grad_at(
                         a0_point=a_cur,
+                        a_orig_point=a0_base,
                         grad_batch=grad_batch,
                         sister_state_bw=sister_state_bw,
                         belief_weights=belief_weights,
@@ -812,6 +1167,7 @@ def propose_belief_grad_candidates(
                         shift_len=int(dcfg.shift_len),
                         persistent_shift=bool(persistent_shift),
                         macro_len=L,
+                        exec_len_b=exec_len_b,
                         gamma=float(dcfg.gamma),
                         cost_field=str(dcfg.cost_field),
                         out_dev=out_dev,

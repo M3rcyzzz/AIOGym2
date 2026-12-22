@@ -328,6 +328,7 @@ class SearchDistillConfig:
     diff_grad_horizon: int = 12
     diff_n_grad_steps: int = 1
     diff_step_scales: tuple[float, ...] = (0.15, 0.35, 0.65)
+    diff_policy_continuation: bool = False
 
     # Off-Policy Replay & Periodic Reanalyze
     replay_capacity: int = 2048
@@ -837,6 +838,7 @@ def _build_search_config(cfg: SearchDistillConfig, *, use_bf16: bool = False) ->
         "diff_grad_horizon": int(cfg.diff_grad_horizon),
         "diff_n_grad_steps": int(cfg.diff_n_grad_steps),
         "diff_step_scales": tuple(float(x) for x in cfg.diff_step_scales),
+        "diff_policy_continuation": bool(getattr(cfg, "diff_policy_continuation", False)),
     }
     try:
         accepted = {f.name for f in dc_fields(SearchConfig)}

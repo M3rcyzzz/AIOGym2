@@ -37,7 +37,7 @@ Guarantees:
 from __future__ import annotations
 
 import copy
-from dataclasses import fields
+from dataclasses import fields, replace
 from typing import Literal, Optional, Sequence, Union
 
 import torch
@@ -574,14 +574,15 @@ def _anchor_world0_and_superpose(
 ) -> SimState:
     """Anchor `w = 0` strictly to caller's `sim_state` and merge sister states `w >= 1` cleanly.
 
-    For unwired linear plants, exact linear superposition of `(l1, l2, fl, v)` differences
-    `(replayed[w] - replayed[0])` onto `sim_state` preserves:
-      - Bit-exact `sim_state` on `w = 0` (zero drift)
-      - Exact real exogenous disturbances `(ou, d, od, cn)` on all worlds `w` (so quiet history
-        places ALL worlds at the exact same current off-target error `sim_state`)
-      - Exact counterfactual MV-excitation state difference on excited history.
-    For wired plants (`wiring_spec is not None`), preserves each sister world's self-consistent
-    `WiringSimState` from replay while anchoring `w = 0` strictly to `sim_state`.
+    Uses exact linear superposition of `(replayed[w] - replayed[0])` onto `sim_state` so:
+      - World `w = 0` is bit-exact `sim_state` (zero drift).
+      - Exact real exogenous disturbances `(ou, d, od, cn)` and runtime protocol/auth/queue
+        states (`in_flight`, `remote_auth`, `local_manual`, `auth_epoch`, `effective_sp`, ...)
+        are preserved identically across all `W` worlds, guaranteeing exact zero blind leakage
+        on quiet/unexcited histories even under `calm=False` noisy rollouts or runtime auth changes.
+      - Exact counterfactual MV-excitation state differences (including `outer_pi_sp` inner-PI
+        `integrator`, `drive_cmd`, and physical actuator states `u, ua, xv, buf, sr, si`) are
+        preserved on excited histories (recovering exact `replayed[w]` when `calm=True`).
     """
     b = int(n_units)
     w = int(n_worlds)
@@ -590,26 +591,6 @@ def _anchor_world0_and_superpose(
     sim_bw = sim_state.select_units(idx_bw)
     is_w0 = (torch.arange(b * w, device=dev, dtype=torch.long) % w) == 0
 
-    if sister_frozen.wiring_spec is not None:
-        merged = {}
-        for fld in fields(SimState):
-            v_rep = getattr(replayed_state_bw, fld.name)
-            v_s0 = getattr(sim_bw, fld.name)
-            if v_rep is None or v_s0 is None:
-                merged[fld.name] = v_s0 if v_rep is None else v_rep.clone()
-                continue
-            m = is_w0.to(v_rep.device).view(-1, *([1] * (v_rep.ndim - 1)))
-            merged[fld.name] = torch.where(m, v_s0.to(v_rep.device, v_rep.dtype), v_rep)
-        ws_merged = replayed_state_bw.wiring_state
-        if sim_bw.wiring_state is not None and replayed_state_bw.wiring_state is not None:
-            from hflash.wiring import WiringSimState
-
-            ws_merged = WiringSimState.where(is_w0, sim_bw.wiring_state, replayed_state_bw.wiring_state)
-        elif sim_bw.wiring_state is not None:
-            ws_merged = sim_bw.wiring_state
-        return SimState(**merged, wiring_state=ws_merged)
-
-    # Unwired linear superposition: delta_field[b, w] = rep[b, w] - rep[b, 0]
     def _delta(t: torch.Tensor) -> torch.Tensor:
         t_bw = t.view(b, w, *t.shape[1:])
         return (t_bw - t_bw[:, :1]).reshape_as(t)
@@ -621,6 +602,7 @@ def _anchor_world0_and_superpose(
     dprev_y = _delta(replayed_state_bw.prev_y)
 
     # Zero delta on mechanistic rows if hybrid batch
+    non_mech_unit: Optional[torch.Tensor] = None
     if sister_frozen.mech_groups and "mrow" in sister_frozen.c:
         non_mech = (sister_frozen.c["mrow"] <= 0).to(dv.dtype)
         dv = dv * non_mech
@@ -628,11 +610,88 @@ def _anchor_world0_and_superpose(
         dl2 = dl2 * non_mech
         dfl = dfl * non_mech
         dprev_y = dprev_y * non_mech
+        non_mech_unit = (sister_frozen.c["mrow"] <= 0).all(dim=-1).to(dv.dtype)
 
     v_new = (sim_bw.v + dv).clamp(-60.0, 60.0)
     l1_new = sim_bw.l1 + dl1
     l2_new = sim_bw.l2 + dl2
     fl_new = sim_bw.fl + dfl
+
+    m_cv = is_w0[:, None]
+    is_wired = sister_frozen.wiring_spec is not None
+    if is_wired:
+        # On wired plants, inner-PI (`outer_pi_sp`) feedback can cause actuator/filter states
+        # `(u, ua, xv, buf, sr, si, integrator, drive_cmd)` to diverge across sister worlds on
+        # excited histories while remaining identically 0 delta on unexcited/direct channels.
+        du = _delta(replayed_state_bw.u)
+        dprev_u = _delta(replayed_state_bw.prev_u)
+        dua = _delta(replayed_state_bw.ua)
+        dxv = _delta(replayed_state_bw.xv)
+        dbuf = _delta(replayed_state_bw.buf)
+        dsr = _delta(replayed_state_bw.sr)
+        dsi = _delta(replayed_state_bw.si)
+        if non_mech_unit is not None:
+            du = du * non_mech_unit[:, None]
+            dprev_u = dprev_u * non_mech_unit[:, None]
+            dua = dua * non_mech_unit[:, None]
+            dxv = dxv * non_mech_unit[:, None]
+            dbuf = dbuf * non_mech_unit[:, None, None]
+            dsr = dsr * non_mech_unit[:, None, None, None]
+            dsi = dsi * non_mech_unit[:, None, None, None]
+
+        m_mv = is_w0[:, None]
+        m_buf = is_w0[:, None, None]
+        m_sr = is_w0[:, None, None, None]
+        u_out = torch.where(m_mv, sim_bw.u, (sim_bw.u + du).clamp(0.0, 1.0))
+        prev_u_out = torch.where(m_mv, sim_bw.prev_u, (sim_bw.prev_u + dprev_u).clamp(0.0, 1.0))
+        ua_out = torch.where(m_mv, sim_bw.ua, (sim_bw.ua + dua).clamp(0.0, 1.0))
+        xv_out = torch.where(m_mv, sim_bw.xv, (sim_bw.xv + dxv).clamp(0.0, 1.0))
+        if sim_bw.prev_xv is not None and replayed_state_bw.prev_xv is not None:
+            dprev_xv = _delta(replayed_state_bw.prev_xv)
+            if non_mech_unit is not None:
+                dprev_xv = dprev_xv * non_mech_unit[:, None]
+            prev_xv_out: Optional[torch.Tensor] = torch.where(
+                m_mv, sim_bw.prev_xv, (sim_bw.prev_xv + dprev_xv).clamp(0.0, 1.0)
+            )
+        else:
+            prev_xv_out = sim_bw.prev_xv
+        buf_out = torch.where(m_buf, sim_bw.buf, sim_bw.buf + dbuf)
+        sr_out = torch.where(m_sr, sim_bw.sr, sim_bw.sr + dsr)
+        si_out = torch.where(m_sr, sim_bw.si, sim_bw.si + dsi)
+
+        ws_s0 = sim_bw.wiring_state
+        ws_rep = replayed_state_bw.wiring_state
+        if ws_s0 is not None and ws_rep is not None:
+            d_int = _delta(ws_rep.integrator.to(ws_s0.integrator.device, ws_s0.integrator.dtype))
+            d_drv = _delta(ws_rep.drive_cmd.to(ws_s0.drive_cmd.device, ws_s0.drive_cmd.dtype))
+            d_pdrv = _delta(ws_rep.prev_drive_cmd.to(ws_s0.prev_drive_cmd.device, ws_s0.prev_drive_cmd.dtype))
+            if non_mech_unit is not None:
+                nm_ws = non_mech_unit.to(ws_s0.integrator.device, ws_s0.integrator.dtype)[:, None]
+                d_int = d_int * nm_ws
+                d_drv = d_drv * nm_ws
+                d_pdrv = d_pdrv * nm_ws
+            m_ws = is_w0.to(ws_s0.integrator.device)[:, None]
+            ws_out = replace(
+                ws_s0,
+                integrator=torch.where(m_ws, ws_s0.integrator, ws_s0.integrator + d_int),
+                drive_cmd=torch.where(m_ws, ws_s0.drive_cmd, (ws_s0.drive_cmd + d_drv).clamp(0.0, 1.0)),
+                prev_drive_cmd=torch.where(m_ws, ws_s0.prev_drive_cmd, (ws_s0.prev_drive_cmd + d_pdrv).clamp(0.0, 1.0)),
+                actual_pos=torch.where(
+                    m_ws, ws_s0.actual_pos, xv_out.to(ws_s0.actual_pos.device, ws_s0.actual_pos.dtype)
+                ),
+            )
+        else:
+            ws_out = ws_s0 if ws_s0 is not None else ws_rep
+    else:
+        buf_out = sim_bw.buf
+        u_out = sim_bw.u
+        prev_u_out = sim_bw.prev_u
+        ua_out = sim_bw.ua
+        xv_out = sim_bw.xv
+        prev_xv_out = sim_bw.prev_xv
+        sr_out = sim_bw.sr
+        si_out = sim_bw.si
+        ws_out = sim_bw.wiring_state
 
     P_f = sister_frozen.params(torch.zeros((b * w,), dtype=torch.long, device=dev))
     yt_new = compute_y_true(
@@ -642,13 +701,12 @@ def _anchor_world0_and_superpose(
         sister_frozen.c,
         nd=sister_frozen.nd,
         use_non_monotone=sister_frozen._has_non_monotone,
-        buf=sim_bw.buf,
+        buf=buf_out,
         nmv=sister_frozen.nmv,
     )
     y_shift = yt_new - sim_bw.yt
 
     # Guarantee w=0 is bit-exact sim_state (zero floating-point rounding drift!)
-    m_cv = is_w0[:, None]
     v_out = torch.where(m_cv, sim_bw.v, v_new)
     l1_out = torch.where(m_cv, sim_bw.l1, l1_new)
     l2_out = torch.where(m_cv, sim_bw.l2, l2_new)
@@ -660,6 +718,30 @@ def _anchor_world0_and_superpose(
     last_out = torch.where(m_cv, sim_bw.last, sim_bw.last + y_shift)
     held_out = torch.where(m_cv, sim_bw.held, sim_bw.held + y_shift)
     pend_out = torch.where(m_cv, sim_bw.pend, sim_bw.pend + y_shift)
+
+    if is_wired:
+        return sim_bw.replace(
+            u=u_out,
+            prev_u=prev_u_out,
+            ua=ua_out,
+            xv=xv_out,
+            prev_xv=prev_xv_out,
+            buf=buf_out,
+            sr=sr_out,
+            si=si_out,
+            v=v_out,
+            l1=l1_out,
+            l2=l2_out,
+            fl=fl_out,
+            yt=yt_out,
+            ys=ys_out,
+            y=y_out,
+            prev_y=prev_y_out,
+            last=last_out,
+            held=held_out,
+            pend=pend_out,
+            wiring_state=ws_out,
+        )
 
     return sim_bw.replace(
         v=v_out,
@@ -674,6 +756,20 @@ def _anchor_world0_and_superpose(
         held=held_out,
         pend=pend_out,
     )
+
+
+def _snap_ulp_tied_world_preds(y_pred: torch.Tensor, tol: float = 1e-5) -> torch.Tensor:
+    """Symmetrically snap FP32 ULP-identical world predictions `(B, W, C)` to their cluster mean.
+
+    Prevents observation noise (`calm=False`) from amplifying 1-ULP FP32 arithmetic differences
+    between mathematically identical sister worlds (e.g., `(+K*u - bias)` vs `(-K*u + bias)`)
+    into `~1e-6` posterior weight skew via the `2 * noise * ULP` cross term in squared error.
+    """
+    if int(y_pred.shape[1]) <= 1:
+        return y_pred
+    same_w = (y_pred[:, :, None, :] - y_pred[:, None, :, :]).abs() <= float(tol)
+    same_f = same_w.to(dtype=y_pred.dtype)
+    return (y_pred[:, None, :, :] * same_f).sum(dim=2) / same_f.sum(dim=2).clamp_min(1.0)
 
 
 @torch.no_grad()
@@ -884,7 +980,7 @@ def build_belief_sister_worlds(
         if has_true_y:
             assert prefix_true_obs_y is not None
             obs_w_t = hflash_observe(sister_replay, st_w, t, units="normalized", unpaired=unpaired_obs)
-            y_pred_t = obs_w_t["cv_value"].view(b, w, ncv).to(dtype=torch.float64)
+            y_pred_t = _snap_ulp_tied_world_preds(obs_w_t["cv_value"].view(b, w, ncv).to(dtype=torch.float64))
             y_true_t = prefix_true_obs_y[:, t, :].to(device=sim_dev, dtype=torch.float64)[:, None, :]
             if has_valid_m:
                 assert prefix_valid_cv is not None
@@ -916,7 +1012,7 @@ def build_belief_sister_worlds(
     if sim_state is not None and t_pre == k_fork:
         obs_true_tf = hflash_observe(frozen, st_cur, k_fork, units="normalized", unpaired=unpaired_obs)
         obs_w_tf = hflash_observe(sister_frozen, st_w, k_fork, units="normalized", unpaired=unpaired_obs)
-        y_pred_tf = obs_w_tf["cv_value"].view(b, w, ncv).to(dtype=torch.float64)
+        y_pred_tf = _snap_ulp_tied_world_preds(obs_w_tf["cv_value"].view(b, w, ncv).to(dtype=torch.float64))
         y_true_tf = obs_true_tf["cv_value"].to(device=sim_dev, dtype=torch.float64)[:, None, :]
         v_mask_tf = (
             (obs_true_tf["cv_mask"].to(sim_dev) > 0.5)

@@ -18,8 +18,10 @@ Strictly verifies all Refined Constitution Article 3 guarantees:
      - Measures `search_at_fork` on `dev-linear-24x10` and `dev-linear-48x20` with
        `use_belief_grad_proposal=True` vs `False` (`K=24, H=48`, same `search_seed`, judged by the
        exact same real forward Hflash 48-tick evaluator) and verifies strict `mean_best_q` gain.
-  4. Test 4 — Safe Fallback on Wired & Mechanistic Batches:
-     - Verifies `dev-wired-normal-12x5` and `dev-mech-train6` cleanly fall back (`None` from
+  4. Test 4 — Wired-Linear Differentiation & Safe Mechanistic Fallback:
+     - Verifies `dev-wired-normal-12x5` (wired linear) IS differentiable, injects `belief_grad_*`
+       candidates cleanly, and preserves finite outputs & identical `orig_q`.
+     - Verifies `dev-mech-train6` (pure mechanistic ODE/DAE) cleanly falls back (`None` from
        `propose_belief_grad_candidates`, zero crashes, finite outputs, bit-exact fallback parity).
   5. Test 5 — Zero Deploy Contamination + CLI/Engine/FD Sanity:
      - AST audit confirming `aio/m4/m5_controller.py` NEVER imports `diff_proposal` or `m5_search`.
@@ -503,14 +505,14 @@ def test_3_high_dim_quality_benchmark(suite_name: str) -> None:
 
 
 # ==============================================================================
-# Test 4: Safe Fallback on Wired & Mechanistic Batches
+# Test 4: Wired-Linear Differentiation & Safe Fallback on Mechanistic Batches
 # ==============================================================================
 def test_4_safe_fallback_wired_and_mechanistic() -> None:
     pol = _make_policy(seed=505, near_zero=True)
 
-    # 4A. Wired batch (dev-wired-normal-12x5)
+    # 4A. Wired linear batch (dev-wired-normal-12x5): now differentiable via Frontier C!
     batch_wired = build_dev_diag_batch("dev-wired-normal-12x5", n_units=4, device="cpu")
-    assert not is_differentiable_batch(batch_wired)
+    assert is_differentiable_batch(batch_wired)
     st_w, obs_w, m5_w, req_w, prior_w, dt_w, pa_w, py_w, pv_w = _warmup(
         pol, batch_wired, 16, unpaired_obs=False, calm=False
     )
@@ -518,12 +520,19 @@ def test_4_safe_fallback_wired_and_mechanistic() -> None:
     auth_fw, a0_w = compute_public_write_auth_and_clip(
         obs_fw, torch.zeros((4, 5)), device=torch.device("cpu"), unbatched=False
     )
-    assert (
-        propose_belief_grad_candidates(
-            batch_wired, st_w, torch.ones((4, 1)), a0_w, auth_fw, fork_tick=16, cfg=DiffProposalConfig(enabled=True)
-        )
-        is None
+    cands_w = propose_belief_grad_candidates(
+        batch_wired,
+        st_w,
+        torch.ones((4, 1)),
+        a0_w,
+        auth_fw,
+        obs_fork=obs_fw,
+        fork_tick=16,
+        cfg=DiffProposalConfig(enabled=True),
     )
+    assert cands_w is not None
+    assert cands_w.shape == (4, 3, 4, 5)
+    assert torch.isfinite(cands_w).all()
 
     cfg_w_off = SearchConfig(
         n_candidates=10, cem_rounds=1, macro_len=3, horizon_ticks=16, n_belief_worlds=2, use_bf16=False, use_belief_grad_proposal=False
@@ -540,8 +549,13 @@ def test_4_safe_fallback_wired_and_mechanistic() -> None:
         prefix_exec_actions=pa_w, prefix_true_obs_y=py_w, prefix_valid_cv=pv_w,
     )
     assert torch.isfinite(res_w_on.cand_q).all()
-    assert float((res_w_on.cand_q - res_w_off.cand_q).abs().max().item()) == 0.0
-    assert res_w_on.cand_kinds == res_w_off.cand_kinds
+    assert torch.allclose(res_w_on.orig_q, res_w_off.orig_q, rtol=1e-5, atol=1e-3)
+    assert [k for k in res_w_on.cand_kinds if k.startswith("belief_grad_")] == [
+        "belief_grad_0p15",
+        "belief_grad_0p35",
+        "belief_grad_0p65",
+    ]
+    assert "small_probe" in res_w_on.cand_kinds
 
     # 4B. Mechanistic ODE/DAE batch (dev-mech-train6)
     batch_mech = build_dev_diag_batch("dev-mech-train6", n_units=2, device="cpu")

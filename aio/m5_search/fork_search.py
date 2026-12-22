@@ -78,6 +78,7 @@ class SearchConfig:
     diff_grad_horizon: int = 12
     diff_n_grad_steps: int = 1
     diff_step_scales: tuple[float, ...] = (0.15, 0.35, 0.65)
+    diff_policy_continuation: bool = False
 
 
 @dataclass
@@ -1128,6 +1129,15 @@ def search_at_fork(
         # 3b. Opt-in training-only belief-averaged differentiable Hflash gradient candidates
         #     Strictly injected as candidate slots adjudicated by the exact same real forward Hflash H-tick rollout!
         if bool(getattr(cfg_use, "use_belief_grad_proposal", False)):
+            ones_d = torch.ones((b,), device=dev, dtype=torch.long)
+            use_ps = bool(getattr(cfg_use, "persistent_shift", True))
+            exec_base = torch.full(
+                (b,),
+                max(1, int(getattr(cfg_use, "shift_len", 12))) if use_ps else L,
+                device=dev,
+                dtype=torch.long,
+            )
+            diff_exec = torch.where(is_blind_unit, ones_d, exec_base)
             diff_cfg = DiffProposalConfig(
                 enabled=True,
                 grad_horizon=max(1, int(getattr(cfg_use, "diff_grad_horizon", 12))),
@@ -1137,6 +1147,7 @@ def search_at_fork(
                 shift_len=max(1, int(getattr(cfg_use, "shift_len", 12))),
                 gamma=float(cfg_use.gamma),
                 cost_field=str(cfg_use.cost_field),
+                use_policy_continuation=bool(getattr(cfg_use, "diff_policy_continuation", False)),
             )
             prop_macro, prop_info = propose_belief_grad_candidates(
                 sister_batch_bw=sister_batch_bw,
@@ -1149,7 +1160,8 @@ def search_at_fork(
                 search_seed=int(search_seed),
                 cfg=diff_cfg,
                 macro_len=L,
-                persistent_shift=bool(getattr(cfg_use, "persistent_shift", True)),
+                persistent_shift=use_ps,
+                exec_len_b=diff_exec,
                 resample_future_disturbances=bool(cfg_use.resample_future_disturbances),
                 guard_mode=str(cfg_use.guard_mode),
                 calm=bool(calm),
@@ -1175,15 +1187,6 @@ def search_at_fork(
                     cand_exec_len = cand_exec_len.clone()
                     kinds_list = list(cand_kinds)
                     valid_u = prop_info["valid_unit_mask"].to(device=dev, dtype=torch.bool)
-                    ones_d = torch.ones((b,), device=dev, dtype=torch.long)
-                    use_ps = bool(getattr(cfg_use, "persistent_shift", True))
-                    exec_base = torch.full(
-                        (b,),
-                        max(1, int(getattr(cfg_use, "shift_len", 12))) if use_ps else L,
-                        device=dev,
-                        dtype=torch.long,
-                    )
-                    diff_exec = torch.where(is_blind_unit, ones_d, exec_base)
                     scales_used = prop_info["step_scales"]
                     for s_i, slot_idx in enumerate(inject_slots):
                         cand_macro[:, slot_idx] = torch.where(
