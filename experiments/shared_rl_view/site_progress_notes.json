@@ -38,8 +38,8 @@
     "pill_zh": "正在训练 · AIO M.5（8M / 25M / 60M）",
     "title": "Public weights stay AIO M.2.30M.OmniPlan while AIO M.5 scales across three model sizes",
     "title_zh": "公开权重维持 AIO M.2.30M.OmniPlan；AIO M.5 正在三个规模上并行训练",
-    "text": "The published model remains AIO M.2.30M.OmniPlan (30.4M parameters). Active training on our GPU cluster is scaling the next-generation pure-neural controller AIO M.5 across three sizes—60M parameters on a Blackwell GPU, 25M on an RTX 5090, and 8M on an RTX 4090—using multi-branch plant simulation and self-distillation in Hflash. On our internal 720-step development suite (strictly separate from the locked 8-track benchmark), the early 100-step checkpoints control well over the first 100–200 steps and show clear improvement with model size (at step 100 across all 7 development suites, 60M reaches 79.0 mean control loss, 51.2% in-band rate, and 97.6% safety, vs. 83.3 mean loss, 50.5% in-band, and 97.6% safety for 25M). Over full 720-step horizons, however, these early checkpoints still trail public AIO M.2.30M.OmniPlan (on the 12×5 linear development suite, Hold averages 63.45 control loss and public AIO M.2.30M.OmniPlan averages 26.50) due to gradual drift after step 200. Reducing this late-horizon drift with longer continuous multi-segment training rollouts is our immediate next upgrade.",
-    "text_zh": "当前公开权重仍为 AIO M.2.30M.OmniPlan（3040 万参数）。训练集群正在三个参数规模上并行训练新一代纯神经控制器 AIO M.5：Blackwell GPU 上的 60M 模型、RTX 5090 上的 25M 模型与 RTX 4090 上的 8M 模型，均采用 Hflash 中的多分叉闭环模拟与自蒸馏方法训练。在与冻结 8 赛道正式基准严格隔离的内部 720 步开发验证集上，早期第 100 步检查点在前 100–200 步控制表现良好，且随参数规模增大呈现清晰进步（第 100 步全 7 组开发集均值：60M 平均控制损失 79.0、带内率 51.2%、安全率 97.6%；25M 平均控制损失 83.3、带内率 50.5%、安全率 97.6%）。但在完整的 720 步长时程上，由于第 200 步后出现缓漂，早期权重仍落后于公开版 AIO M.2.30M.OmniPlan（在 12×5 线性开发集上，不动基准 Hold 平均控制损失 63.45，公开版 AIO M.2.30M.OmniPlan 为 26.50）。采用更长的连续多段采样轨迹消除 200 步后的漂移，是当前的重点升级方向。"
+    "text": "The published model remains AIO M.2.30M.OmniPlan (30.4M parameters). Active training on our GPU cluster is scaling the next-generation pure-neural controller AIO M.5 across three sizes—60M parameters on a Blackwell GPU, 25M on an RTX 5090, and 8M on an RTX 4090—using multi-branch plant simulation and self-distillation in Hflash. On our internal 720-step development suite (strictly separate from the locked 8-track benchmark), early 100-step checkpoints control well over the first 100–200 steps and show clear gains with model size (at step 100 across all 7 development suites, 60M reaches 79.0 mean control loss with 97.6% safety, vs. 83.3 mean loss with 97.6% safety for 25M). Over full 720-step horizons, however, these early checkpoints still trail public AIO M.2.30M.OmniPlan (on the 12×5 linear development suite, Hold averages 63.45 control loss and public AIO M.2.30M.OmniPlan averages 26.50) due to gradual drift after step 200. Reducing this late-horizon drift with longer continuous multi-segment training rollouts is our immediate next upgrade.",
+    "text_zh": "当前公开权重仍为 AIO M.2.30M.OmniPlan（3040 万参数）。训练集群正在三个参数规模上并行训练新一代纯神经控制器 AIO M.5：Blackwell GPU 上的 60M 模型、RTX 5090 上的 25M 模型与 RTX 4090 上的 8M 模型，均采用 Hflash 中的多分叉闭环模拟与自蒸馏方法训练。在与冻结 8 赛道正式基准严格隔离的内部 720 步开发验证集上，早期第 100 步检查点在前 100–200 步控制表现良好，且随参数规模增大呈现清晰进步（第 100 步全 7 组开发集均值：60M 平均控制损失 79.0、安全率 97.6%；25M 平均控制损失 83.3、安全率 97.6%）。但在完整的 720 步长时程上，由于第 200 步后出现缓漂，早期权重仍落后于公开版 AIO M.2.30M.OmniPlan（在 12×5 线性开发集上，不动基准 Hold 平均控制损失 63.45，公开版 AIO M.2.30M.OmniPlan 为 26.50）。采用更长的连续多段采样轨迹消除 200 步后的漂移，是当前的重点升级方向。"
   },
   "exam_note": {
     "en": "All benchmark charts and tables below come from the latest official 720-step AIOGym Bench evaluation (physical units; 0 = Hold, 100 = causal oracle MPC) for the published AIO M.2.30M.OmniPlan (30.4M) model alongside Static-model MPC. On the 14 held-out mechanistic plants, Hold trips on 2 plants (drum boiler and benzene–toluene column), so that track is reported directly as mean control loss (lower is better) and the 7-track and 8-track normalized averages are left blank. The independent 900-step blind test on unseen topologies and external SciPy ODE plants also evaluates the published AIO M.2.30M.OmniPlan checkpoint.",
@@ -65,8 +65,8 @@
     {
       "date": "2026-12-22 22:20",
       "tone": "good",
-      "text": "AIO M.5 is actively training across three scales—60M on Blackwell GPU (~step 120/1000), 25M on RTX 5090 (~step 155/1000), and 8M on RTX 4090 (~step 36/1000)—using multi-branch Hflash simulation and self-distillation. On the internal 720-step development suite, early 100-step checkpoints control well in the first 100–200 steps and scale cleanly across sizes (60M: 79.0 mean control loss, 51.2% in-band, 97.6% safe; 25M: 83.3 mean loss, 50.5% in-band, 97.6% safe), while still trailing public AIO M.2.30M.OmniPlan over full 720-step runs due to drift after step 200. Longer continuous multi-segment training rollouts are the next planned upgrade; published weights remain AIO M.2.30M.OmniPlan.",
-      "text_zh": "AIO M.5 正在三个规模上并行训练：Blackwell GPU 上的 60M（约第 120/1000 步）、RTX 5090 上的 25M（约第 155/1000 步）与 RTX 4090 上的 8M（约第 36/1000 步），采用 Hflash 多分叉闭环模拟与自蒸馏训练。在内部 720 步开发验证集上，早期 100 步检查点在前 100–200 步控制表现良好且呈现清晰的规模收益（60M 平均控制损失 79.0、带内率 51.2%、安全率 97.6%；25M 为 83.3、50.5%、97.6%），但在 200 步后出现缓漂，完整 720 步仍落后公开版 AIO M.2.30M.OmniPlan。下一步将升级更长的连续多段采样训练，公开权重维持 AIO M.2.30M.OmniPlan。"
+      "text": "AIO M.5 is actively training across three scales—60M on Blackwell GPU (~step 135/1000), 25M on RTX 5090 (~step 173/1000), and 8M on RTX 4090 (~step 37/1000)—using multi-branch Hflash simulation and self-distillation. On the internal 720-step development suite, early 100-step checkpoints control well in the first 100–200 steps and scale cleanly across sizes (60M: 79.0 mean control loss, 97.6% safe; 25M: 83.3 mean loss, 97.6% safe), while still trailing public AIO M.2.30M.OmniPlan over full 720-step runs due to drift after step 200. Longer continuous multi-segment training rollouts are the next planned upgrade; published weights remain AIO M.2.30M.OmniPlan.",
+      "text_zh": "AIO M.5 正在三个规模上并行训练：Blackwell GPU 上的 60M（约第 135/1000 步）、RTX 5090 上的 25M（约第 173/1000 步）与 RTX 4090 上的 8M（约第 37/1000 步），采用 Hflash 多分叉闭环模拟与自蒸馏训练。在内部 720 步开发验证集上，早期 100 步检查点在前 100–200 步控制表现良好且呈现清晰的规模收益（60M 平均控制损失 79.0、安全率 97.6%；25M 平均控制损失 83.3、安全率 97.6%），但在 200 步后出现缓漂，完整 720 步仍落后公开版 AIO M.2.30M.OmniPlan。下一步将升级更长的连续多段采样训练，公开权重维持 AIO M.2.30M.OmniPlan。"
     },
     {
       "date": "2026-12-21 20:27",
@@ -580,8 +580,8 @@
       "group": "summary",
       "title": "Official 8-track summary (720 steps)",
       "title_zh": "正式 8 赛道完整跑分（720 步）",
-      "note": "Published AIO M.2.30M.OmniPlan (30.4M) vs. Static-model MPC across all 8 frozen 720-step tracks (0 = Hold, 100 = causal oracle MPC; |Δu|/slew measures normalized single-step command change).",
-      "note_zh": "公开版 AIO M.2.30M.OmniPlan（3040 万参数）与静态模型 MPC 在全部 8 条冻结 720 步赛道上的同卷成绩（0 = 不动基准，100 = 因果 oracle MPC；|Δu|/slew 表示按单步速率上限归一化的控制增量幅度）。",
+      "note": "Published AIO M.2.30M.OmniPlan (30.4M) vs. Static-model MPC across all 8 frozen 720-step tracks on the unified 0–100 benchmark scale (0 = Hold, 100 = causal oracle MPC) and safety rate.",
+      "note_zh": "公开版 AIO M.2.30M.OmniPlan（3040 万参数）与静态模型 MPC 在全部 8 条冻结 720 步赛道上的统一 0–100 跑分（0 = 不动基准，100 = 因果 oracle MPC）与安全率对照。",
       "rowhead": "Benchmark track",
       "rowhead_zh": "基准赛道",
       "cols": [
@@ -600,10 +600,6 @@
         [
           "Worst 10% (AIO)",
           "最差 10%（AIO）"
-        ],
-        [
-          "|Δu|/slew (AIO)",
-          "动作幅度 |Δu|/slew（AIO）"
         ]
       ],
       "rows": [
@@ -614,7 +610,6 @@
             "69.84",
             "77.11",
             "100% / 100%",
-            "—",
             "—"
           ]
         },
@@ -624,7 +619,6 @@
           "v": [
             "N/A (held-out uses loss ↓)",
             "N/A (held-out uses loss ↓)",
-            "—",
             "—",
             "—"
           ]
@@ -636,8 +630,7 @@
             "50.12",
             "—",
             "100% / —",
-            "−99.5",
-            "0.0338"
+            "−99.5"
           ]
         },
         {
@@ -647,8 +640,7 @@
             "93.77",
             "98.30",
             "100% / 100%",
-            "82.3",
-            "0.1054"
+            "82.3"
           ]
         },
         {
@@ -658,8 +650,7 @@
             "83.46",
             "82.69",
             "100% / 100%",
-            "2.6",
-            "0.0530"
+            "2.6"
           ]
         },
         {
@@ -669,8 +660,7 @@
             "77.71",
             "61.74",
             "100% / 100%",
-            "−450.0",
-            "0.0545"
+            "−450.0"
           ]
         },
         {
@@ -680,8 +670,7 @@
             "60.35",
             "87.48",
             "100% / 100%",
-            "−276.4",
-            "0.0170"
+            "−276.4"
           ]
         },
         {
@@ -691,8 +680,7 @@
             "59.55",
             "63.68",
             "100% / 100%",
-            "−40.6",
-            "0.0787"
+            "−40.6"
           ]
         },
         {
@@ -702,8 +690,7 @@
             "44.19",
             "68.77",
             "100% / 100%",
-            "−589.6",
-            "0.0120"
+            "−589.6"
           ]
         },
         {
@@ -713,8 +700,7 @@
             "loss 15.00",
             "loss 2.56",
             "100% / 100%",
-            "0 trips",
-            "0.1258"
+            "0 trips"
           ]
         }
       ]

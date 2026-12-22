@@ -23,10 +23,24 @@ export type TrainCurvePoint = {
 export type EvalCurvePoint = {
   step: number
   mode: "screen" | "full_720"
+  bench_score?: number | null
+  score_0_100?: number | null
+  norm_score?: number | null
+  h5_score?: number | null
+  score?: number | null
   dev_score?: number | null
   mean_loss?: number | null
   mean_in_band_pct?: number | null
   mean_safe_pct?: number | null
+  mpc_score?: number | null
+  omniplan_score?: number | null
+}
+export type EvalScoreRefs = {
+  hold?: number | null
+  oracle?: number | null
+  mpc?: number | null
+  static_mpc?: number | null
+  omniplan?: number | null
 }
 export type HardwareTelemetry = {
   gpu_name?: string | null
@@ -40,6 +54,8 @@ export type HardwareTelemetry = {
 export type RunCurves = {
   train: TrainCurvePoint[]
   eval: EvalCurvePoint[]
+  eval_refs?: EvalScoreRefs | null
+  refs?: EvalScoreRefs | null
   hardware?: HardwareTelemetry | null
 }
 export type TrainRun = {

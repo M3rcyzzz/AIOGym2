@@ -22,6 +22,13 @@ type ChartDatum = {
   mode?: "screen" | "full_720"
 }
 
+type ChartRef = {
+  label: string
+  value: number
+  color?: string
+  dash?: string
+}
+
 type ChartSeries = {
   key: string
   label: string
@@ -106,6 +113,7 @@ function spanTime(sec: number, tr: Tr): string {
 function MiniLineChart({
   title,
   series,
+  refs,
   height = 176,
   fixedRange,
   yUnit,
@@ -115,6 +123,7 @@ function MiniLineChart({
 }: {
   title?: string
   series: ChartSeries[]
+  refs?: ChartRef[]
   height?: number
   fixedRange?: [number, number]
   yUnit?: string
@@ -148,7 +157,8 @@ function MiniLineChart({
   const x0 = singleX ? Math.max(0, xMin - 1) : xMin
   const x1 = singleX ? xMin + 1 : xMaxRaw
 
-  const vals = allPts.map((p) => p.value as number)
+  const validRefs = (refs ?? []).filter((r) => Number.isFinite(r.value))
+  const vals = [...allPts.map((p) => p.value as number), ...validRefs.map((r) => r.value)]
   const { lo, hi, ticks } = niceBounds(vals, fixedRange)
 
   const L = yUnit === "%" ? 38 : 44
@@ -268,6 +278,35 @@ function MiniLineChart({
                   className="num"
                 >
                   {fmtTick(v, yUnit)}
+                </text>
+              </g>
+            )
+          })}
+
+          {validRefs.map((r, i) => {
+            const y = Y(r.value)
+            const nearAbove = validRefs.some((o, j) => j !== i && o.value > r.value && Math.abs(Y(r.value) - Y(o.value)) < 14)
+            return (
+              <g key={`${r.label}-${i}`}>
+                <line
+                  x1={L}
+                  x2={W - R}
+                  y1={y}
+                  y2={y}
+                  stroke={r.color ?? "var(--fx-black-4)"}
+                  strokeWidth={1.1}
+                  strokeDasharray={r.dash ?? "3 3"}
+                  opacity={0.75}
+                />
+                <text
+                  x={W - R - 2}
+                  y={nearAbove ? y + 11 : y - 3.5}
+                  textAnchor="end"
+                  fontSize="10"
+                  fill={r.color ?? "var(--fx-black-4)"}
+                  className="num"
+                >
+                  {r.label}
                 </text>
               </g>
             )
@@ -506,6 +545,13 @@ function HardwareStrip({ hw, run, now, age, tr }: { hw: HardwareTelemetry | null
   )
 }
 
+function benchScoreOf(e: EvalCurvePoint): number | null {
+  for (const v of [e.bench_score, e.score_0_100, e.norm_score, e.h5_score, e.score]) {
+    if (v != null && Number.isFinite(v)) return v
+  }
+  return null
+}
+
 function EvalPanel({
   evalPoints,
   trainPoints,
@@ -517,18 +563,20 @@ function EvalPanel({
   run: TrainRun
   tr: Tr
 }) {
-  const [view, setView] = React.useState<"loss" | "rates">("loss")
+  const hasBenchScore = evalPoints.some((e) => benchScoreOf(e) != null)
   const hasLoss = evalPoints.some((e) => e.mean_loss != null)
-  const hasRates = evalPoints.some((e) => e.mean_in_band_pct != null || e.mean_safe_pct != null)
+  const hasSafe = evalPoints.some((e) => e.mean_safe_pct != null)
+  const [view, setView] = React.useState<"score" | "loss" | "safety">(hasBenchScore ? "score" : "loss")
   const hasFull720 = evalPoints.some((e) => e.mode === "full_720")
   const hasScreen = evalPoints.some((e) => e.mode === "screen")
 
-  const options: { id: "loss" | "rates"; label: string }[] = React.useMemo(
+  const options: { id: "score" | "loss" | "safety"; label: string }[] = React.useMemo(
     () => [
-      ...(hasLoss ? [{ id: "loss" as const, label: tr("Mean loss ↓", "平均控制损失 ↓") }] : []),
-      ...(hasRates ? [{ id: "rates" as const, label: tr("In-band & safety %", "带内与安全率") }] : []),
+      ...(hasBenchScore ? [{ id: "score" as const, label: tr("Score (0–100)", "0–100 得分") }] : []),
+      ...(!hasBenchScore && hasLoss ? [{ id: "loss" as const, label: tr("Mean loss ↓", "平均控制损失 ↓") }] : []),
+      ...(hasSafe ? [{ id: "safety" as const, label: tr("Safety %", "安全率") }] : []),
     ],
-    [hasLoss, hasRates, tr],
+    [hasBenchScore, hasLoss, hasSafe, tr],
   )
 
   React.useEffect(() => {
@@ -539,63 +587,86 @@ function EvalPanel({
 
   const xMaxHint = trainPoints.length > 0 ? trainPoints[trainPoints.length - 1].step : run.rows
   const standardEvalPoints = React.useMemo(
-    () => evalPoints.filter((e) => e.mean_loss != null || e.mean_in_band_pct != null || e.mean_safe_pct != null),
+    () => evalPoints.filter((e) => benchScoreOf(e) != null || e.mean_loss != null || e.mean_safe_pct != null),
     [evalPoints],
   )
   const latestEval = standardEvalPoints.length > 0 ? standardEvalPoints[standardEvalPoints.length - 1] : null
+  const latestBenchScore = latestEval ? benchScoreOf(latestEval) : null
 
   const screenPts = React.useMemo(() => standardEvalPoints.filter((e) => e.mode !== "full_720"), [standardEvalPoints])
   const fullPts = React.useMemo(() => standardEvalPoints.filter((e) => e.mode === "full_720"), [standardEvalPoints])
   const fmtLoss = (v: number) => (Math.abs(v) >= 10 ? v.toFixed(1) : v.toFixed(2))
 
+  const scoreRefs: ChartRef[] = React.useMemo(() => {
+    if (view !== "score") return []
+    const r = run.curves?.eval_refs ?? run.curves?.refs
+    const mpc = r?.mpc ?? r?.static_mpc ?? latestEval?.mpc_score ?? null
+    const omni = r?.omniplan ?? latestEval?.omniplan_score ?? null
+    const out: ChartRef[] = [
+      { label: tr("0 Hold", "0 不动基准"), value: r?.hold ?? 0, color: "var(--fx-black-4)", dash: "3 3" },
+      { label: tr("100 Oracle", "100 Oracle"), value: r?.oracle ?? 100, color: "var(--fx-black-4)", dash: "2 4" },
+    ]
+    if (mpc != null && Number.isFinite(mpc)) {
+      out.push({ label: tr(`Static MPC ${mpc.toFixed(1)}`, `静态 MPC ${mpc.toFixed(1)}`), value: mpc, color: "var(--chart-1)", dash: "4 3" })
+    }
+    if (omni != null && Number.isFinite(omni)) {
+      out.push({ label: tr(`AIO M.2.30M ${omni.toFixed(1)}`, `AIO M.2.30M ${omni.toFixed(1)}`), value: omni, color: "var(--chart-3)", dash: "4 3" })
+    }
+    return out
+  }, [view, run.curves, latestEval, tr])
+
   const series: ChartSeries[] = React.useMemo(() => {
-    if (view === "rates") {
+    if (view === "safety") {
       const out: ChartSeries[] = []
       if (screenPts.length > 0) {
-        out.push(
-          {
-            key: "safe_screen",
-            label: fullPts.length > 0 ? tr("Safety % (384)", "安全率（384 步）") : tr("Safety %", "安全率"),
-            color: "var(--chart-1)",
-            width: 1.8,
-            marker: "eval",
-            format: (v) => `${v.toFixed(1)}%`,
-            points: screenPts.map((e) => ({ step: e.step, value: e.mean_safe_pct ?? null, mode: "screen" })),
-          },
-          {
-            key: "in_band_screen",
-            label: fullPts.length > 0 ? tr("In-band % (384)", "带内率（384 步）") : tr("In-band %", "带内率"),
-            color: "var(--chart-3)",
-            width: 2.0,
-            marker: "eval",
-            format: (v) => `${v.toFixed(1)}%`,
-            points: screenPts.map((e) => ({ step: e.step, value: e.mean_in_band_pct ?? null, mode: "screen" })),
-          },
-        )
+        out.push({
+          key: "safe_screen",
+          label: fullPts.length > 0 ? tr("Safety % (384)", "安全率（384 步）") : tr("Safety %", "安全率"),
+          color: "var(--chart-3)",
+          width: 2.0,
+          marker: "eval",
+          format: (v) => `${v.toFixed(1)}%`,
+          points: screenPts.map((e) => ({ step: e.step, value: e.mean_safe_pct ?? null, mode: "screen" })),
+        })
       }
       if (fullPts.length > 0) {
-        out.push(
-          {
-            key: "safe_full",
-            label: tr("Safety % (720)", "安全率（720 步）"),
-            color: "var(--chart-1)",
-            width: 1.8,
-            dash: "4 3",
-            marker: "eval",
-            format: (v) => `${v.toFixed(1)}%`,
-            points: fullPts.map((e) => ({ step: e.step, value: e.mean_safe_pct ?? null, mode: "full_720" })),
-          },
-          {
-            key: "in_band_full",
-            label: tr("In-band % (720)", "带内率（720 步）"),
-            color: "var(--chart-4)",
-            width: 2.0,
-            dash: "4 3",
-            marker: "eval",
-            format: (v) => `${v.toFixed(1)}%`,
-            points: fullPts.map((e) => ({ step: e.step, value: e.mean_in_band_pct ?? null, mode: "full_720" })),
-          },
-        )
+        out.push({
+          key: "safe_full",
+          label: tr("Safety % (720)", "安全率（720 步）"),
+          color: "var(--chart-4)",
+          width: 2.0,
+          dash: "4 3",
+          marker: "eval",
+          format: (v) => `${v.toFixed(1)}%`,
+          points: fullPts.map((e) => ({ step: e.step, value: e.mean_safe_pct ?? null, mode: "full_720" })),
+        })
+      }
+      return out
+    }
+    if (view === "score") {
+      const out: ChartSeries[] = []
+      if (screenPts.length > 0) {
+        out.push({
+          key: "score_screen",
+          label: fullPts.length > 0 ? tr("Score ↑ (384)", "得分 ↑（384 步）") : tr("0–100 score ↑", "0–100 得分 ↑"),
+          color: "var(--chart-1)",
+          width: 2.1,
+          marker: "eval",
+          format: (v) => v.toFixed(1),
+          points: screenPts.map((e) => ({ step: e.step, value: benchScoreOf(e), mode: "screen" })),
+        })
+      }
+      if (fullPts.length > 0) {
+        out.push({
+          key: "score_full",
+          label: tr("Score ↑ (720)", "得分 ↑（720 步）"),
+          color: "var(--chart-4)",
+          width: 2.1,
+          dash: "4 3",
+          marker: "eval",
+          format: (v) => v.toFixed(1),
+          points: fullPts.map((e) => ({ step: e.step, value: benchScoreOf(e), mode: "full_720" })),
+        })
       }
       return out
     }
@@ -635,10 +706,15 @@ function EvalPanel({
               {tr("Development validation", "开发集验证曲线")}
             </h5>
             <p className="text-[12px] text-muted-foreground">
-              {tr(
-                "Internal development suites only — strictly separate from the frozen 8-track AIOGym Bench.",
-                "仅限内部开发验证集，与冻结 8 赛道 AIOGym Bench 严格隔离。",
-              )}
+              {hasBenchScore
+                ? tr(
+                    "Internal dev suites on the 0–100 scale (0 = Hold, 100 = Oracle) — separate from the frozen 8-track AIOGym Bench.",
+                    "内部开发集统一 0–100 跑分（0 = 不动基准，100 = Oracle），与冻结 8 赛道 AIOGym Bench 严格隔离。",
+                  )
+                : tr(
+                    "Internal development suites only — strictly separate from the frozen 8-track AIOGym Bench.",
+                    "仅限内部开发验证集，与冻结 8 赛道 AIOGym Bench 严格隔离。",
+                  )}
             </p>
           </div>
           {standardEvalPoints.length > 0 && options.length > 1 && (
@@ -675,9 +751,10 @@ function EvalPanel({
           <div className="mt-3">
             <MiniLineChart
               series={series}
+              refs={scoreRefs}
               height={210}
-              fixedRange={view === "rates" ? [0, 100] : undefined}
-              yUnit={view === "rates" ? "%" : undefined}
+              fixedRange={view === "safety" ? [0, 100] : undefined}
+              yUnit={view === "safety" ? "%" : undefined}
               xDomain={xMaxHint > 0 ? [Math.min(standardEvalPoints[0].step, 1), Math.max(xMaxHint, standardEvalPoints[standardEvalPoints.length - 1].step)] : undefined}
               tr={tr}
               ariaLabel={tr("Development validation curve vs training step", "开发集验证曲线（按训练步数）")}
@@ -711,8 +788,9 @@ function EvalPanel({
         {latestEval && (
           <span className="num text-foreground/85">
             {[
-              latestEval.mean_loss != null ? tr(`loss ${fmtLoss(latestEval.mean_loss)}`, `损失 ${fmtLoss(latestEval.mean_loss)}`) : null,
-              latestEval.mean_in_band_pct != null ? tr(`in-band ${latestEval.mean_in_band_pct.toFixed(1)}%`, `带内 ${latestEval.mean_in_band_pct.toFixed(1)}%`) : null,
+              latestBenchScore != null
+                ? tr(`score ${latestBenchScore.toFixed(1)}`, `得分 ${latestBenchScore.toFixed(1)}`)
+                : (latestEval.mean_loss != null ? tr(`loss ${fmtLoss(latestEval.mean_loss)}`, `损失 ${fmtLoss(latestEval.mean_loss)}`) : null),
               latestEval.mean_safe_pct != null ? tr(`safe ${latestEval.mean_safe_pct.toFixed(1)}%`, `安全 ${latestEval.mean_safe_pct.toFixed(1)}%`) : null,
             ].filter(Boolean).join(" · ")}
           </span>

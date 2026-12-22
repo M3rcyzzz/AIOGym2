@@ -280,7 +280,7 @@ function TrainingSvg() {
             {tr("Strictly separated evaluation", "严格隔离的验证与正式跑分")}
           </text>
           <text x="348" y="246" fontSize="12" fill="var(--fx-black-4)">
-            {tr("1. Internal dev suites (loss, in-band %, safe %)", "1. 内部开发验证集（平均损失、带内率、安全率）")}
+            {tr("1. Internal dev suites (0–100 score & safety %)", "1. 内部开发验证集（0–100 得分与安全率）")}
           </text>
           <text x="348" y="264" fontSize="12" fill="var(--fx-black-4)">
             {tr("2. Frozen 8-track AIOGym Bench (20 mech plants)", "2. 冻结 8 赛道 AIOGym Bench（含 20 套机理）")}
@@ -350,7 +350,7 @@ function TrainingSvg() {
             {tr("Distills improved joint actions into the pure-neural policy", "将多分叉仿真找到的更优联合动作蒸馏回纯神经策略")}
           </text>
           <text x="271" y="422" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("Evaluated periodically on separate dev suites (loss, in-band %, safe %)", "定期在独立开发集核验平均控制损失、带内率与安全率")}
+            {tr("Evaluated periodically on separate dev suites (0–100 score & safety %)", "定期在独立开发集核验统一 0–100 得分与安全率")}
           </text>
           <text x="271" y="440" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
             {tr("Frozen 8-track AIOGym Bench is run only after training completes", "仅在训练达标后才执行冻结 8 赛道 AIOGym Bench 正式跑分")}
