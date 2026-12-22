@@ -27,7 +27,9 @@ import torch
 from aio.m4.control_v1 import format_iso8601, parse_iso8601
 from hflash.core.types import ProcessBatch, SimState
 from hflash.wiring import (
+    IN_FLIGHT_POLICY_NAMES,
     SETTLE_ADOPTED,
+    SETTLE_EXPIRED,
     SETTLE_NONE,
     PublicWritePointDescriptor,
 )
@@ -35,6 +37,8 @@ from hflash.wiring import (
 REQUIRED_WIRED_OBS_KEYS: tuple[str, ...] = (
     "mv_write_auth",
     "mv_write_window_open",
+    "mv_confirmed",
+    "mv_issue_eligible",
     "mv_ach_same_dim",
     "mv_write_point_pos",
     "mv_write_point_lo",
@@ -87,6 +91,10 @@ def _validate_write_point_descriptor(
         missing.append("role(unknown)")
     elif desc.role not in ("direct_actuator", "built_in_sp", "outer_pi_sp", "unknown"):
         missing.append(f"role({desc.role!r})")
+    if desc.in_flight_policy not in IN_FLIGHT_POLICY_NAMES:
+        missing.append(f"in_flight_policy({desc.in_flight_policy!r})")
+    if isinstance(desc.ack_timeout_ticks, bool) or int(desc.ack_timeout_ticks) < 0:
+        missing.append("ack_timeout_ticks")
 
     if missing:
         raise ValueError(
@@ -213,6 +221,8 @@ def build_v1_point_table_from_wiring(
             "zero_delta_policy": desc.zero_delta_policy,
             "period_ticks": int(desc.period_ticks),
             "delay_ticks": int(desc.delay_ticks),
+            "in_flight_policy": str(desc.in_flight_policy),
+            "ack_timeout_s": float(desc.ack_timeout_ticks) * dt_s,
             "drive_limits": {
                 "lo": float(desc.drive_lo),
                 "hi": float(desc.drive_hi),
@@ -335,6 +345,7 @@ def build_v1_events_from_wiring(
 
     t_now = parse_iso8601(ts)
     ts_iso = format_iso8601(t_now)
+    t_prev_iso = format_iso8601(t_now - timedelta(seconds=float(dt_s)))
     spec = batch.public_spec(episode=ep, units="physical", unpaired=False)
     evs: list[dict[str, Any]] = []
 
@@ -460,7 +471,7 @@ def build_v1_events_from_wiring(
                 sent_ev: dict[str, Any] = {
                     "signal": f"{mname}.sent",
                     "value": float(s_tgt),
-                    "sampled_at": ts_iso,
+                    "sampled_at": t_prev_iso,
                     "available_at": ts_iso,
                     "quality": "good",
                 }
@@ -469,9 +480,15 @@ def build_v1_events_from_wiring(
                 evs.append(sent_ev)
 
             if st_status != SETTLE_NONE:
+                if st_status == SETTLE_ADOPTED:
+                    ack_val = "accepted"
+                elif st_status == SETTLE_EXPIRED:
+                    ack_val = "expired"
+                else:
+                    ack_val = "rejected"
                 ack_ev: dict[str, Any] = {
                     "signal": f"{mname}.ack",
-                    "value": "accepted" if st_status == SETTLE_ADOPTED else "rejected",
+                    "value": ack_val,
                     "sampled_at": ts_iso,
                     "available_at": ts_iso,
                     "quality": "good",

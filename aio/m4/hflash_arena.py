@@ -756,11 +756,26 @@ def _clip_sent_prev_req(
 
     a_f64 = req_pub.to(device=dev, dtype=f64).clamp(-1.0, 1.0)
     raw_delta = a_f64 * sl_eff_p
-    eff_delta = torch.minimum(torch.maximum(raw_delta, ulo_p - u0_p), uhi_p - u0_p)
-    eff_delta = torch.clamp(eff_delta, -sl_eff_p, sl_eff_p)
+    if wspec is not None and ws is not None:
+        # Directional travel clamp matching `ControlV1Session.compute_v1_available_travel`:
+        # prevents 1-ULP float32 boundary overshoot from reversing sign into a phantom counter-move.
+        up_avail = torch.minimum((uhi_p - u0_p).clamp_min(0.0), sl_eff_p)
+        dn_avail = torch.minimum((u0_p - ulo_p).clamp_min(0.0), sl_eff_p)
+        eff_delta = torch.where(
+            raw_delta >= 0.0,
+            torch.minimum(raw_delta, up_avail),
+            torch.maximum(raw_delta, -dn_avail),
+        )
+    else:
+        eff_delta = torch.minimum(torch.maximum(raw_delta, ulo_p - u0_p), uhi_p - u0_p)
+        eff_delta = torch.clamp(eff_delta, -sl_eff_p, sl_eff_p)
     safe_nom = sl_nom_p.clamp_min(1e-12)
     valid = (write_auth_pub.to(device=dev, dtype=torch.bool)) & (sl_nom_p > 1e-12)
     clipped = torch.where(valid, (eff_delta / safe_nom).clamp(-1.0, 1.0), torch.zeros_like(eff_delta))
+    if wspec is not None and ws is not None:
+        # Suppress sub-1e-6 float32 limit-boundary rounding dust so saturated wired channels match
+        # `ControlV1Session` zero-travel holds with identical packet counts.
+        clipped = torch.where(clipped.abs() <= 1e-6, torch.zeros_like(clipped), clipped)
     return torch.nan_to_num(clipped, nan=0.0, posinf=1.0, neginf=-1.0).to(dtype=req_pub.dtype)
 
 
@@ -2811,11 +2826,15 @@ class HflashPretrainArena:
             w_auth_pub = _wiring_pre_step_auth_pub(w_batch, w_state, device=dev, dtype=f64)
             if w_auth_pub is not None and int(w_auth_pub.shape[0]) == n_b:
                 write_auth = write_auth * w_auth_pub
-        # Separate remote loop authority (col 8 of row_mv) from current-tick writable window (`self.mob`, #558).
+        # Separate remote loop authority (col 8 of row_mv) from current-tick execution dispatch gate (`self.mob`, #558).
         write_window = write_auth
-        mv_w_win_raw = obs.get("mv_write_window_open")
-        if mv_w_win_raw is not None:
-            write_window = write_auth * (mv_w_win_raw.to(device=dev, dtype=f64) > 0.5).to(f64)
+        mv_issue_raw = obs.get("mv_issue_eligible")
+        if mv_issue_raw is not None:
+            write_window = write_auth * (mv_issue_raw.to(device=dev, dtype=f64) > 0.5).to(f64)
+        else:
+            mv_w_win_raw = obs.get("mv_write_window_open")
+            if mv_w_win_raw is not None:
+                write_window = write_auth * (mv_w_win_raw.to(device=dev, dtype=f64) > 0.5).to(f64)
         ok_mv = mv_mask
         role_mv = mv_mask
 
@@ -3452,9 +3471,13 @@ class HflashPretrainArena:
         if mv_w_auth_raw is not None:
             write_auth = write_auth * mv_w_auth_raw.to(device=sim_dev, dtype=f64).clamp(0.0, 1.0)
         write_window = write_auth
-        mv_w_win_raw = obs_now.get("mv_write_window_open")
-        if mv_w_win_raw is not None:
-            write_window = write_auth * (mv_w_win_raw.to(device=sim_dev, dtype=f64) > 0.5).to(f64)
+        mv_issue_raw = obs_now.get("mv_issue_eligible")
+        if mv_issue_raw is not None:
+            write_window = write_auth * (mv_issue_raw.to(device=sim_dev, dtype=f64) > 0.5).to(f64)
+        else:
+            mv_w_win_raw = obs_now.get("mv_write_window_open")
+            if mv_w_win_raw is not None:
+                write_window = write_auth * (mv_w_win_raw.to(device=sim_dev, dtype=f64) > 0.5).to(f64)
         wa_out = write_auth.to(device=out_dev, dtype=f32)
         ww_out = write_window.to(device=out_dev, dtype=f32)
         mv_conf_raw = obs_now.get("mv_confirmed")

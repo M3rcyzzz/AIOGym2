@@ -21,6 +21,7 @@ ReadbackSource = Literal["actuator_pos", "sp_readback", "pid_output", "none"]
 RemoteLossFallback = Literal["inner_auto", "field_local_manual"]
 BuiltinRegulatorKind = Literal["none", "explicit_inner_pi"]
 ZeroDeltaPolicy = Literal["no_send", "hold_last_sent", "resend_effective"]
+InFlightPolicy = Literal["single_in_flight", "ordered_pipelined", "unconfirmed"]
 
 ROLE_DIRECT_ACTUATOR: int = 0
 ROLE_BUILT_IN_SP: int = 1
@@ -50,6 +51,13 @@ ZERO_DELTA_RESEND_EFFECTIVE: int = 2
 
 ZERO_DELTA_NAMES: tuple[str, ...] = ("no_send", "hold_last_sent", "resend_effective")
 ZERO_DELTA_TO_ID: dict[str, int] = {name: idx for idx, name in enumerate(ZERO_DELTA_NAMES)}
+
+IN_FLIGHT_SINGLE: int = 0
+IN_FLIGHT_ORDERED_PIPELINED: int = 1
+IN_FLIGHT_UNCONFIRMED: int = 2
+
+IN_FLIGHT_POLICY_NAMES: tuple[str, ...] = ("single_in_flight", "ordered_pipelined", "unconfirmed")
+IN_FLIGHT_POLICY_TO_ID: dict[str, int] = {name: idx for idx, name in enumerate(IN_FLIGHT_POLICY_NAMES)}
 
 SETTLE_NONE: int = 0
 SETTLE_ADOPTED: int = 1
@@ -501,6 +509,8 @@ class ChannelWiringSpec:
     mv_name: Optional[str] = None
     inner_pv_name: Optional[str] = None
     zero_delta_policy: ZeroDeltaPolicy = "no_send"
+    in_flight_policy: InFlightPolicy = "ordered_pipelined"
+    ack_timeout_ticks: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.role not in ROLE_TO_ID:
@@ -514,6 +524,16 @@ class ChannelWiringSpec:
         if self.zero_delta_policy not in ZERO_DELTA_TO_ID:
             raise ValueError(
                 f"Unsupported zero_delta_policy={self.zero_delta_policy!r}; expected one of {ZERO_DELTA_NAMES}"
+            )
+        if self.in_flight_policy not in IN_FLIGHT_POLICY_TO_ID:
+            raise ValueError(
+                f"Unsupported in_flight_policy={self.in_flight_policy!r}; expected one of {IN_FLIGHT_POLICY_NAMES}"
+            )
+        if self.ack_timeout_ticks is not None and (
+            isinstance(self.ack_timeout_ticks, bool) or int(self.ack_timeout_ticks) < 0
+        ):
+            raise ValueError(
+                f"ack_timeout_ticks must be None or a non-negative integer, got {self.ack_timeout_ticks!r}"
             )
         if self.mv_idx is None and (self.mv_name is None or not str(self.mv_name).strip()):
             raise ValueError("ChannelWiringSpec requires either mv_idx or a non-empty mv_name")
@@ -570,6 +590,8 @@ class PointEntry:
     role: WiringRole
     schema_version: str = POINT_TABLE_SCHEMA_VERSION
     zero_delta_policy: ZeroDeltaPolicy = "no_send"
+    in_flight_policy: InFlightPolicy = "ordered_pipelined"
+    ack_timeout_ticks: Optional[int] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -584,6 +606,8 @@ class PointEntry:
             "role": str(self.role),
             "schema_version": str(self.schema_version),
             "zero_delta_policy": str(self.zero_delta_policy),
+            "in_flight_policy": str(self.in_flight_policy),
+            "ack_timeout_ticks": None if self.ack_timeout_ticks is None else int(self.ack_timeout_ticks),
         }
 
     @classmethod
@@ -591,6 +615,15 @@ class PointEntry:
         zdp = str(d.get("zero_delta_policy", "no_send"))
         if zdp not in ZERO_DELTA_TO_ID:
             raise ValueError(f"Unsupported zero_delta_policy={zdp!r} in PointEntry; expected one of {ZERO_DELTA_NAMES}")
+        ifp = str(d.get("in_flight_policy", "ordered_pipelined"))
+        if ifp not in IN_FLIGHT_POLICY_TO_ID:
+            raise ValueError(
+                f"Unsupported in_flight_policy={ifp!r} in PointEntry; expected one of {IN_FLIGHT_POLICY_NAMES}"
+            )
+        ato_raw = d.get("ack_timeout_ticks")
+        ato_val = None if ato_raw is None else int(ato_raw)
+        if ato_val is not None and ato_val < 0:
+            ato_val = None
         return cls(
             point_id=int(d["point_id"]),
             mv_idx=int(d["mv_idx"]),
@@ -603,6 +636,8 @@ class PointEntry:
             role=str(d["role"]),  # type: ignore[arg-type]
             schema_version=str(d.get("schema_version", POINT_TABLE_SCHEMA_VERSION)),
             zero_delta_policy=zdp,  # type: ignore[arg-type]
+            in_flight_policy=ifp,  # type: ignore[arg-type]
+            ack_timeout_ticks=ato_val,
         )
 
 
@@ -638,6 +673,8 @@ class PointTable:
                     role=ch.role,
                     schema_version=POINT_TABLE_SCHEMA_VERSION,
                     zero_delta_policy=ch.zero_delta_policy,
+                    in_flight_policy=ch.in_flight_policy,
+                    ack_timeout_ticks=ch.ack_timeout_ticks,
                 )
                 for j, ch in enumerate(specs_u)
             )
@@ -687,6 +724,8 @@ class PointTable:
                 and float(e.write_offset) == float(spec.write_offset)
                 and e.role == spec.role
                 and e.zero_delta_policy == spec.zero_delta_policy
+                and e.in_flight_policy == spec.in_flight_policy
+                and e.ack_timeout_ticks == spec.ack_timeout_ticks
             ):
                 return self, e.point_id
         new_pid = len(entries_u)
@@ -702,6 +741,8 @@ class PointTable:
             role=spec.role,
             schema_version=self.schema_version,
             zero_delta_policy=spec.zero_delta_policy,
+            in_flight_policy=spec.in_flight_policy,
+            ack_timeout_ticks=spec.ack_timeout_ticks,
         )
         new_units = list(self.units)
         new_units[u] = entries_u + (new_entry,)
@@ -789,6 +830,8 @@ class PublicWritePointDescriptor:
     inner_pv_idx: Optional[int] = None
     inner_pv_name: Optional[str] = None
     active: bool = True
+    in_flight_policy: InFlightPolicy = "ordered_pipelined"
+    ack_timeout_ticks: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -906,6 +949,8 @@ class CompiledWiring:
     write_tag_id: torch.Tensor             # (B, nmv) int64
     active_point_id: torch.Tensor          # (B, nmv) int64 (index into unit's static PointTable)
     zero_delta_policy_id: torch.Tensor     # (B, nmv) int64 (0=no_send, 1=hold_last_sent, 2=resend_effective)
+    in_flight_policy_id: torch.Tensor      # (B, nmv) int64 (0=single_in_flight, 1=ordered_pipelined, 2=unconfirmed)
+    ack_timeout_ticks: torch.Tensor        # (B, nmv) int64 (-1 when unset -> derives cleanly as delay_ticks + 1)
     # Per-unit metadata tuples of shape (B, nmv) + static per-instance PointTable
     physical_device_ids: tuple[tuple[str, ...], ...]
     write_tags: tuple[tuple[str, ...], ...]
@@ -989,6 +1034,10 @@ class CompiledWiring:
             role_str: WiringRole = ROLE_NAMES[int(self.role_id[ep, canon_j].item())]  # type: ignore[assignment]
             rb_str: ReadbackSource = READBACK_NAMES[int(self.readback_source_id[ep, canon_j].item())]  # type: ignore[assignment]
             zdp_str: ZeroDeltaPolicy = ZERO_DELTA_NAMES[int(self.zero_delta_policy_id[ep, canon_j].item())]  # type: ignore[assignment]
+            ifp_str: InFlightPolicy = IN_FLIGHT_POLICY_NAMES[int(self.in_flight_policy_id[ep, canon_j].item())]  # type: ignore[assignment]
+            delay_j = int(self.delay_ticks[ep, canon_j].item())
+            raw_ato_j = int(self.ack_timeout_ticks[ep, canon_j].item())
+            eff_ato_j = raw_ato_j if raw_ato_j >= 0 else (delay_j + 1)
             w_scale = float(self.write_scale[ep, canon_j].item())
             w_offset = float(self.write_offset[ep, canon_j].item())
 
@@ -1065,13 +1114,15 @@ class CompiledWiring:
                     drive_unit=drv_unit,
                     zero_delta_policy=zdp_str,
                     period_ticks=int(self.period_ticks[ep, canon_j].item()),
-                    delay_ticks=int(self.delay_ticks[ep, canon_j].item()),
+                    delay_ticks=delay_j,
                     readback_source=rb_str,
                     ach_same_dim=bool(same_dim_c[ep, canon_j].item()),
                     has_sp_readback=bool(role_str in ("outer_pi_sp", "built_in_sp") and rb_str == "sp_readback"),
                     inner_pv_idx=pv_pub,
                     inner_pv_name=pv_name,
                     active=is_act,
+                    in_flight_policy=ifp_str,
+                    ack_timeout_ticks=eff_ato_j,
                 )
             )
         return tuple(out)
@@ -1218,7 +1269,7 @@ class CompiledWiring:
             "linked_group_id",
             "write_tag_id",
         }
-        optional_int_fields = {"active_point_id", "zero_delta_policy_id"}
+        optional_int_fields = {"active_point_id", "zero_delta_policy_id", "in_flight_policy_id", "ack_timeout_ticks"}
         float_fields = {
             "kp",
             "ti",
@@ -1241,6 +1292,12 @@ class CompiledWiring:
                     continue
                 if fname == "zero_delta_policy_id":
                     kw[fname] = torch.full((b_sz, nmv), ZERO_DELTA_NO_SEND, dtype=torch.long, device=dev)
+                    continue
+                if fname == "in_flight_policy_id":
+                    kw[fname] = torch.full((b_sz, nmv), IN_FLIGHT_ORDERED_PIPELINED, dtype=torch.long, device=dev)
+                    continue
+                if fname == "ack_timeout_ticks":
+                    kw[fname] = torch.full((b_sz, nmv), -1, dtype=torch.long, device=dev)
                     continue
                 raise ValueError(f"Incomplete CompiledWiring pack dict: missing tensor field {fname!r}")
             rv = raw_tensors[fname]
@@ -1658,6 +1715,8 @@ def compile_wiring_recipe(
     write_scale = torch.ones((n, nmv), dtype=dt, device=dev)
     write_tag_id = torch.zeros((n, nmv), dtype=torch.long, device=dev)
     zero_delta_policy_id = torch.full((n, nmv), ZERO_DELTA_NO_SEND, dtype=torch.long, device=dev)
+    in_flight_policy_id = torch.full((n, nmv), IN_FLIGHT_ORDERED_PIPELINED, dtype=torch.long, device=dev)
+    ack_timeout_ticks = torch.full((n, nmv), -1, dtype=torch.long, device=dev)
 
     phys_ids_all: list[tuple[str, ...]] = []
     tags_all: list[tuple[str, ...]] = []
@@ -1697,6 +1756,8 @@ def compile_wiring_recipe(
             write_scale[u, j] = float(ch.write_scale)
             write_tag_id[u, j] = stable_tag_id(ch.write_tag)
             zero_delta_policy_id[u, j] = ZERO_DELTA_TO_ID[ch.zero_delta_policy]
+            in_flight_policy_id[u, j] = IN_FLIGHT_POLICY_TO_ID[ch.in_flight_policy]
+            ack_timeout_ticks[u, j] = int(ch.ack_timeout_ticks) if ch.ack_timeout_ticks is not None else -1
 
     active_point_id = torch.arange(nmv, dtype=torch.long, device=dev)[None, :].expand(n, nmv).clone()
     point_table = PointTable.from_channel_specs(unit_specs)
@@ -1726,6 +1787,8 @@ def compile_wiring_recipe(
         write_tag_id=write_tag_id,
         active_point_id=active_point_id,
         zero_delta_policy_id=zero_delta_policy_id,
+        in_flight_policy_id=in_flight_policy_id,
+        ack_timeout_ticks=ack_timeout_ticks,
         physical_device_ids=tuple(phys_ids_all),
         write_tags=tuple(tags_all),
         write_units=tuple(units_all),
@@ -1754,6 +1817,7 @@ class InFlightQueue:
     seq_id: torch.Tensor              # (B, Q, nmv) int64
     request_id: torch.Tensor          # (B, Q, nmv) int64 (-1 when empty)
     sent_clipped: torch.Tensor        # (B, Q, nmv) bool (whether sent target was clipped at send time)
+    send_tick: torch.Tensor           # (B, Q, nmv) int64 (-1 when empty; decision tick when enqueued)
 
     @property
     def batch_size(self) -> int:
@@ -1806,6 +1870,7 @@ class InFlightQueue:
             seq_id=torch.zeros((batch_size, q, nmv), dtype=torch.long, device=device),
             request_id=torch.full((batch_size, q, nmv), -1, dtype=torch.long, device=device),
             sent_clipped=torch.zeros((batch_size, q, nmv), dtype=torch.bool, device=device),
+            send_tick=torch.full((batch_size, q, nmv), -1, dtype=torch.long, device=device),
         )
 
     def clone(self) -> "InFlightQueue":
@@ -1841,6 +1906,8 @@ class InFlightQueue:
                 kw[f.name] = torch.full_like(sd["seq_id"], -1)
             elif f.name == "sent_clipped":
                 kw[f.name] = torch.zeros_like(sd["valid"])
+            elif f.name == "send_tick":
+                kw[f.name] = torch.full_like(sd["seq_id"], -1)
             else:
                 raise KeyError(f"Missing InFlightQueue state_dict field {f.name!r}")
         return cls(**kw)
@@ -2320,7 +2387,12 @@ class WiringSimState:
     last_settled_request_id: torch.Tensor     # (B, nmv) int64 (-1 if nothing settled)
     last_settled_status: torch.Tensor         # (B, nmv) int64 (SETTLE_*)
     last_settled_clipped: torch.Tensor        # (B, nmv) bool
-    last_ack_ok: torch.Tensor                 # (B, nmv) bool (True until rejection; resets True on adoption/re-grant)
+    last_ack_ok: torch.Tensor                 # (B, nmv) bool (True until rejection/expiry; resets True on adoption/re-grant)
+    last_settled_tick: torch.Tensor           # (B, nmv) int64 (-1 until first receipt settles; informational age only)
+    last_settled_timed_out: torch.Tensor      # (B, nmv) bool (True when SETTLE_EXPIRED settled; resets on adoption/re-grant)
+    pending_count: torch.Tensor               # (B, nmv) int64 (active current-epoch pending in-flight requests)
+    pending_oldest_send_tick: torch.Tensor    # (B, nmv) int64 (-1 when no active pending request)
+    pending_timed_out: torch.Tensor           # (B, nmv) bool (active pending deadline exceeded OR delivery timeout settled)
     in_flight: InFlightQueue
     history: WritePointHistory
     request_ledger: RequestLedger
@@ -2456,6 +2528,8 @@ class WiringSimState:
             "role": entry.role,
             "schema_version": entry.schema_version,
             "zero_delta_policy": entry.zero_delta_policy,
+            "in_flight_policy": entry.in_flight_policy,
+            "ack_timeout_ticks": entry.ack_timeout_ticks,
             "ticks": ticks_sl[mask].clone(),
             "values": vals_sl[mask].clone(),
             "adopted": adopted_sl[mask].clone(),
@@ -2512,13 +2586,20 @@ class WiringSimState:
                     "last_packet_sent",
                     "last_sent_clipped",
                     "last_settled_clipped",
+                    "last_settled_timed_out",
+                    "pending_timed_out",
                 ):
                     kw[f.name] = torch.zeros(ref_2d.shape, dtype=torch.bool, device=ref_2d.device)
                     continue
-                if f.name in ("last_sent_request_id", "last_settled_request_id"):
+                if f.name in (
+                    "last_sent_request_id",
+                    "last_settled_request_id",
+                    "last_settled_tick",
+                    "pending_oldest_send_tick",
+                ):
                     kw[f.name] = torch.full(ref_2d.shape, -1, dtype=torch.long, device=ref_2d.device)
                     continue
-                if f.name == "last_settled_status":
+                if f.name in ("last_settled_status", "pending_count"):
                     kw[f.name] = torch.zeros(ref_2d.shape, dtype=torch.long, device=ref_2d.device)
                     continue
                 if f.name in ("last_sent_base", "last_sent_target_raw", "last_sent_target_clipped"):
@@ -2688,6 +2769,41 @@ def _compute_raw_wired_readback(
     return val, known
 
 
+def _effective_ack_timeout_ticks(w: CompiledWiring, device: torch.device) -> torch.Tensor:
+    """Resolve per-channel request timeout in decision ticks (`explicit` if >= 0 else `delay_ticks + 1`)."""
+    raw = w.ack_timeout_ticks.to(device=device, dtype=torch.long)
+    return torch.where(raw >= 0, raw, w.delay_ticks.to(device=device, dtype=torch.long) + 1)
+
+
+def _compute_pending_stats(
+    q: InFlightQueue,
+    *,
+    auth_epoch: torch.Tensor,
+    active_write_tag_id: torch.Tensor,
+    eff_ack_timeout_ticks: torch.Tensor,
+    k: int,
+    last_settled_timed_out: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute dense `(pending_count, pending_oldest_send_tick, pending_timed_out)` at decision clock `k` (zero `.nonzero()`)."""
+    dev = q.valid.device
+    ae = auth_epoch.to(device=dev, dtype=torch.long)
+    tid = active_write_tag_id.to(device=dev, dtype=torch.long)
+    eff_to = eff_ack_timeout_ticks.to(device=dev, dtype=torch.long)
+    active_q = q.valid & (q.issued_auth_epoch == ae[:, None, :]) & (q.write_tag_id == tid[:, None, :])
+    pending_cnt = active_q.long().sum(dim=1)
+    send_t = q.send_tick.to(device=dev, dtype=torch.long)
+    masked_send = torch.where(active_q, send_t, torch.full_like(send_t, BIG))
+    min_send = masked_send.amin(dim=1)
+    oldest_send = torch.where(pending_cnt > 0, min_send, torch.full_like(min_send, -1))
+    has_send = send_t >= 0
+    slot_to = active_q & (
+        (int(k) > q.valid_until_tick.to(device=dev, dtype=torch.long))
+        | (has_send & ((int(k) - send_t) > eff_to[:, None, :]))
+    )
+    pending_to = slot_to.any(dim=1) | last_settled_timed_out.to(device=dev, dtype=torch.bool)
+    return pending_cnt, oldest_send, pending_to
+
+
 @torch.no_grad()
 def init_wiring_state(batch: ProcessBatch, base_state: SimState) -> WiringSimState:
     """Initialize `WiringSimState` bumplessly from `(batch, base_state)` at reset (`k = 0`)."""
@@ -2777,6 +2893,11 @@ def init_wiring_state(batch: ProcessBatch, base_state: SimState) -> WiringSimSta
         last_settled_status=torch.zeros((n, nmv), dtype=torch.long, device=dev),
         last_settled_clipped=torch.zeros((n, nmv), dtype=torch.bool, device=dev),
         last_ack_ok=torch.ones((n, nmv), dtype=torch.bool, device=dev),
+        last_settled_tick=torch.full((n, nmv), -1, dtype=torch.long, device=dev),
+        last_settled_timed_out=torch.zeros((n, nmv), dtype=torch.bool, device=dev),
+        pending_count=torch.zeros((n, nmv), dtype=torch.long, device=dev),
+        pending_oldest_send_tick=torch.full((n, nmv), -1, dtype=torch.long, device=dev),
+        pending_timed_out=torch.zeros((n, nmv), dtype=torch.bool, device=dev),
         in_flight=InFlightQueue.empty(n, q_depth, nmv, device=dev, dtype=dt),
         history=WritePointHistory.empty(batch_size=n, nmv=nmv, device=dev, dtype=dt),
         request_ledger=RequestLedger.empty(batch_size=n, nmv=nmv, device=dev),
@@ -2865,6 +2986,15 @@ def set_remote_auth(
     ws.remote_auth[:, j] = new_val
     ws.auth_epoch[:, j] = ws.auth_epoch[:, j] + changed.long()
     ws.last_ack_ok[:, j] = torch.where(granting, torch.ones_like(granting), ws.last_ack_ok[:, j])
+    ws.last_settled_timed_out[:, j] = torch.where(granting, torch.zeros_like(granting), ws.last_settled_timed_out[:, j])
+    # Any auth_epoch transition invalidates old-epoch pending slots for channel j
+    ws.pending_count[:, j] = torch.where(changed, torch.zeros_like(ws.pending_count[:, j]), ws.pending_count[:, j])
+    ws.pending_oldest_send_tick[:, j] = torch.where(
+        changed, torch.full_like(ws.pending_oldest_send_tick[:, j], -1), ws.pending_oldest_send_tick[:, j]
+    )
+    ws.pending_timed_out[:, j] = torch.where(
+        changed, ws.last_settled_timed_out[:, j], ws.pending_timed_out[:, j]
+    )
     _sync_last_sent_for_channel(ws, j, revoking)
     return state.replace(wiring_state=ws) if is_sim else ws
 
@@ -2897,6 +3027,16 @@ def set_local_manual(
     ws.local_manual[:, j] = new_val
     ws.auth_epoch[:, j] = ws.auth_epoch[:, j] + changed.long()
     ws.last_ack_ok[:, j] = torch.where(exiting_manual, torch.ones_like(exiting_manual), ws.last_ack_ok[:, j])
+    ws.last_settled_timed_out[:, j] = torch.where(
+        exiting_manual, torch.zeros_like(exiting_manual), ws.last_settled_timed_out[:, j]
+    )
+    ws.pending_count[:, j] = torch.where(changed, torch.zeros_like(ws.pending_count[:, j]), ws.pending_count[:, j])
+    ws.pending_oldest_send_tick[:, j] = torch.where(
+        changed, torch.full_like(ws.pending_oldest_send_tick[:, j], -1), ws.pending_oldest_send_tick[:, j]
+    )
+    ws.pending_timed_out[:, j] = torch.where(
+        changed, ws.last_settled_timed_out[:, j], ws.pending_timed_out[:, j]
+    )
     if is_sim and bool(entering_manual.any()):
         # Freeze drive command at current physical actuator command on transition into field local manual
         ws.drive_cmd[:, j] = torch.where(entering_manual, state.u[:, j].to(ws.drive_cmd.dtype), ws.drive_cmd[:, j])
@@ -3041,6 +3181,10 @@ def switch_channel_write_point(
     w_new.write_scale[sel_t, j] = float(new_spec.write_scale)
     w_new.write_tag_id[sel_t, j] = new_tag_id
     w_new.zero_delta_policy_id[sel_t, j] = ZERO_DELTA_TO_ID[new_spec.zero_delta_policy]
+    w_new.in_flight_policy_id[sel_t, j] = IN_FLIGHT_POLICY_TO_ID[new_spec.in_flight_policy]
+    w_new.ack_timeout_ticks[sel_t, j] = (
+        int(new_spec.ack_timeout_ticks) if new_spec.ack_timeout_ticks is not None else -1
+    )
 
     # Expand in-flight buffer depth if needed
     need_q = int(w_new.delay_ticks.max().item()) + 4
@@ -3066,6 +3210,10 @@ def switch_channel_write_point(
     # Invalidate in-flight commands issued under the old write point
     ws_new.auth_epoch[sel_ws, j] = ws_new.auth_epoch[sel_ws, j] + 1
     ws_new.last_ack_ok[sel_ws, j] = True
+    ws_new.last_settled_timed_out[sel_ws, j] = False
+    ws_new.pending_count[sel_ws, j] = 0
+    ws_new.pending_oldest_send_tick[sel_ws, j] = -1
+    ws_new.pending_timed_out[sel_ws, j] = False
     ws_new.active_write_tag_id[sel_ws, j] = new_tag_id
     ws_new.active_point_id[sel_ws, j] = torch.tensor(new_pids_ws, dtype=torch.long, device=ws_new.drive_cmd.device)
 
@@ -3243,6 +3391,10 @@ def step_wired(
                 v_until = vu_t.clone()
                 if unpermute and batch.mv_perm is not None:
                     v_until = unpermute_action(v_until, batch.mv_perm)
+        # When an explicit per-channel `ack_timeout_ticks >= 0` is configured, enforce its transport
+        # delivery deadline (`k + ack_timeout_ticks`) so genuinely late packets settle as `SETTLE_EXPIRED`.
+        has_explicit_to = w.ack_timeout_ticks >= 0
+        v_until = torch.where(has_explicit_to, torch.minimum(v_until, int(k) + w.ack_timeout_ticks), v_until)
 
         unit_has_enq = has_cmd.any(dim=1)  # (B,)
         if request_id is None:
@@ -3297,6 +3449,7 @@ def step_wired(
         q.seq_id = torch.where(slot_match, next_seq[:, None, :].expand_as(q.seq_id), q.seq_id)
         q.request_id = torch.where(slot_match, req_id[:, None, :].expand_as(q.request_id), q.request_id)
         q.sent_clipped = torch.where(slot_match, clipped_cand[:, None, :].expand_as(q.sent_clipped), q.sent_clipped)
+        q.send_tick = torch.where(slot_match, torch.full_like(q.send_tick, int(k)), q.send_tick)
         next_seq = next_seq + has_cmd.long()
 
         # Record per-step send telemetry & update last_sent_target for authorized enqueued finite targets
@@ -3339,6 +3492,7 @@ def step_wired(
     q.seq_id = torch.where(keep, q.seq_id, torch.zeros_like(q.seq_id))
     q.request_id = torch.where(keep, q.request_id, torch.full_like(q.request_id, -1))
     q.sent_clipped = torch.where(keep, q.sent_clipped, torch.zeros_like(q.sent_clipped))
+    q.send_tick = torch.where(keep, q.send_tick, torch.full_like(q.send_tick, -1))
 
     is_finite = torch.isfinite(due_val)
     epoch_ok = due_epoch == ws.auth_epoch
@@ -3503,6 +3657,28 @@ def step_wired(
         torch.ones_like(ws.last_ack_ok),
         torch.where(rejected, torch.zeros_like(ws.last_ack_ok), ws.last_ack_ok),
     )
+    new_last_settled_tick = torch.where(
+        any_due,
+        torch.full_like(ws.last_settled_tick, int(k)),
+        ws.last_settled_tick,
+    )
+    new_last_settled_timed_out = torch.where(
+        accepted,
+        torch.zeros_like(ws.last_settled_timed_out),
+        torch.where(
+            settled_status == SETTLE_EXPIRED,
+            torch.ones_like(ws.last_settled_timed_out),
+            ws.last_settled_timed_out,
+        ),
+    )
+    new_pending_cnt, new_pending_oldest, new_pending_to = _compute_pending_stats(
+        q,
+        auth_epoch=ws.auth_epoch,
+        active_write_tag_id=ws.active_write_tag_id,
+        eff_ack_timeout_ticks=_effective_ack_timeout_ticks(w, dev),
+        k=int(k) + 1,
+        last_settled_timed_out=new_last_settled_timed_out,
+    )
 
     new_ws = WiringSimState(
         integrator=new_integrator,
@@ -3543,6 +3719,11 @@ def step_wired(
         last_settled_status=settled_status,
         last_settled_clipped=settled_clipped,
         last_ack_ok=new_ack_ok,
+        last_settled_tick=new_last_settled_tick,
+        last_settled_timed_out=new_last_settled_timed_out,
+        pending_count=new_pending_cnt,
+        pending_oldest_send_tick=new_pending_oldest,
+        pending_timed_out=new_pending_to,
         in_flight=q,
         history=new_history,
         request_ledger=new_ledger,
@@ -3703,12 +3884,49 @@ def compute_wired_public_obs_fields(
     is_outer = (role_id == ROLE_OUTER_PI_SP) & mvm_b
     is_sp_role = ((role_id == ROLE_OUTER_PI_SP) | (role_id == ROLE_BUILT_IN_SP)) & mvm_b
 
-    # 1. Pre-step write authorization, write-period window, same-dim readback mask, and transport ack health
-    write_auth = (mvm_b & ws.remote_auth.to(dev) & (~ws.local_manual.to(dev))).to(out_dt)
-    write_window_open = (mvm_b & ((int(k) % period_t) == 0)).to(out_dt)
+    # 1. Pre-step write authorization, write-period window, same-dim readback mask, and unified
+    #    request-state / decision-clock views (View 1: `mv_confirmed`, View 2: `mv_issue_eligible`).
+    auth_ok_b = mvm_b & ws.remote_auth.to(dev) & (~ws.local_manual.to(dev))
+    win_ok_b = mvm_b & ((int(k) % period_t) == 0)
+    write_auth = auth_ok_b.to(out_dt)
+    write_window_open = win_ok_b.to(out_dt)
     ach_same_dim_b = compute_wired_readback_same_dim(batch, permuted=False).to(device=dev, dtype=torch.bool)
     ach_same_dim = ach_same_dim_b.to(out_dt)
-    mv_confirmed = (mvm_b & ws.last_ack_ok.to(dev, dtype=torch.bool)).to(out_dt)
+
+    eff_ack_to = _effective_ack_timeout_ticks(w, dev)
+    pending_cnt, _, pending_to_b = _compute_pending_stats(
+        ws.in_flight,
+        auth_epoch=ws.auth_epoch,
+        active_write_tag_id=ws.active_write_tag_id,
+        eff_ack_timeout_ticks=eff_ack_to,
+        k=int(k),
+        last_settled_timed_out=ws.last_settled_timed_out,
+    )
+    ifp_id = w.in_flight_policy_id.to(dev)
+    is_unconfirmed = (ifp_id == IN_FLIGHT_UNCONFIRMED) & mvm_b
+    is_single_in_flight = (ifp_id == IN_FLIGHT_SINGLE) & mvm_b
+    single_in_flight_blocked = is_single_in_flight & (pending_cnt > 0)
+    last_ack_ok_b = ws.last_ack_ok.to(dev, dtype=torch.bool)
+
+    # View 1 (`mv_confirmed` — network history input):
+    #   1.0 iff active & NOT unconfirmed & last_ack_ok & NOT pending_timed_out & auth_ok.
+    mv_confirmed_b = mvm_b & (~is_unconfirmed) & last_ack_ok_b & (~pending_to_b) & auth_ok_b
+    mv_confirmed = mv_confirmed_b.to(out_dt)
+
+    # View 2 (`mv_issue_eligible` — execution-layer dispatch gate):
+    #   1.0 iff active & auth_ok & write_window_open & last_ack_ok & NOT pending_timed_out
+    #       & NOT single_in_flight_blocked & NOT unconfirmed.
+    mv_issue_eligible_b = (
+        auth_ok_b
+        & win_ok_b
+        & last_ack_ok_b
+        & (~pending_to_b)
+        & (~single_in_flight_blocked)
+        & (~is_unconfirmed)
+    )
+    mv_issue_eligible = mv_issue_eligible_b.to(out_dt)
+    mv_pending_count = pending_cnt.to(out_dt) * mvm
+    mv_pending_timed_out = (pending_to_b & mvm_b).to(out_dt)
 
     # 2. Dedicated cross-tick continuous SP confirmation readback
     curr_rb_val, curr_rb_valid, prev_rb_val, prev_rb_valid = compute_wired_readback_pair(
@@ -3800,6 +4018,9 @@ def compute_wired_public_obs_fields(
         write_window_open = _perm(write_window_open)
         ach_same_dim = _perm(ach_same_dim)
         mv_confirmed = _perm(mv_confirmed)
+        mv_issue_eligible = _perm(mv_issue_eligible)
+        mv_pending_count = _perm(mv_pending_count)
+        mv_pending_timed_out = _perm(mv_pending_timed_out)
         sp_curr_out = _perm(sp_curr_out)
         sp_curr_known = _perm(sp_curr_known)
         sp_prev_out = _perm(sp_prev_out)
@@ -3819,6 +4040,9 @@ def compute_wired_public_obs_fields(
         "mv_write_window_open": write_window_open,
         "mv_ach_same_dim": ach_same_dim,
         "mv_confirmed": mv_confirmed,
+        "mv_issue_eligible": mv_issue_eligible,
+        "mv_pending_count": mv_pending_count,
+        "mv_pending_timed_out": mv_pending_timed_out,
         "mv_sp_readback": sp_curr_out,
         "mv_sp_readback_known": sp_curr_known,
         "mv_prev_sp_readback": sp_prev_out,
@@ -3915,6 +4139,12 @@ __all__ = [
     "FALLBACK_INNER_AUTO",
     "FALLBACK_NAMES",
     "FALLBACK_TO_ID",
+    "IN_FLIGHT_ORDERED_PIPELINED",
+    "IN_FLIGHT_POLICY_NAMES",
+    "IN_FLIGHT_POLICY_TO_ID",
+    "IN_FLIGHT_SINGLE",
+    "IN_FLIGHT_UNCONFIRMED",
+    "InFlightPolicy",
     "InFlightQueue",
     "POINT_TABLE_SCHEMA_VERSION",
     "PointEntry",

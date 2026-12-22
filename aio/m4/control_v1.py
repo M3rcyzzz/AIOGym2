@@ -81,9 +81,13 @@ _ALLOWED_MV_KEYS: frozenset[str] = frozenset(
         "zero_delta_policy",
         "period_ticks",
         "delay_ticks",
+        "in_flight_policy",
+        "ack_timeout_s",
         "drive_limits",
     }
 )
+_IN_FLIGHT_POLICIES: frozenset[str] = frozenset({"single_in_flight", "ordered_pipelined", "unconfirmed"})
+_TRANSPORT_PHASE_ORDER: dict[str, int] = {"sent": 0, "ack": 1, "write_allowed": 2, "mode": 3}
 _AUTO_MODES: frozenset[str] = frozenset({"auto", "remote", "cascade", "apc", "computer", "remote_sp", "cas"})
 _NON_AUTO_MODES: frozenset[str] = frozenset({"manual", "man", "local", "hand", "off", "disabled", "out_of_service"})
 
@@ -794,6 +798,8 @@ class ControlV1Capabilities:
         "mv.zero_delta_policy",
         "mv.period_ticks",
         "mv.delay_ticks",
+        "mv.in_flight_policy",
+        "mv.ack_timeout_s",
         "cv.limits",
         "cv.max_age_s",
         "dv.max_age_s",
@@ -937,6 +943,8 @@ class ControlV1Session:
         obs_contract: Optional[Union[ObsContract, Mapping[str, Any]]] = None,
         use_archive: Optional[bool] = None,
         refresh_every: Optional[int] = None,
+        request_state_unify_history: bool = True,
+        request_state_unify_dispatch: bool = True,
     ) -> None:
         if str(point_table.get("version", "")) != INTERFACE_VERSION:
             raise ValueError(
@@ -1036,6 +1044,18 @@ class ControlV1Session:
             del_raw = mv_s.get("delay_ticks")
             if del_raw is not None and (isinstance(del_raw, bool) or int(del_raw) < 0):
                 raise ValueError(f"mv.{mv_id}.delay_ticks must be an integer >= 0, got {del_raw!r}")
+            ifp_raw = mv_s.get("in_flight_policy")
+            if ifp_raw is not None and str(ifp_raw) not in _IN_FLIGHT_POLICIES:
+                raise ValueError(
+                    f"mv.{mv_id}.in_flight_policy must be one of {sorted(_IN_FLIGHT_POLICIES)}, got {ifp_raw!r}"
+                )
+            ato_raw = mv_s.get("ack_timeout_s")
+            if ato_raw is not None:
+                if isinstance(ato_raw, bool):
+                    raise ValueError(f"mv.{mv_id}.ack_timeout_s must be finite >= 0, got {ato_raw!r}")
+                ato_f = float(ato_raw)
+                if not (math.isfinite(ato_f) and ato_f >= 0.0):
+                    raise ValueError(f"mv.{mv_id}.ack_timeout_s must be finite >= 0, got {ato_raw!r}")
             dl_raw = mv_s.get("drive_limits")
             if dl_raw is not None:
                 if not isinstance(dl_raw, Mapping):
@@ -1055,6 +1075,8 @@ class ControlV1Session:
         self.model_name = str(model_name_str)
         self.decision_mode = str(decision_mode)
         self.allow_independent_mv = bool(allow_independent_mv)
+        self.request_state_unify_history = bool(request_state_unify_history)
+        self.request_state_unify_dispatch = bool(request_state_unify_dispatch)
         if policy_output_kind is None:
             self.policy_output_kind = "m4_latent" if isinstance(policy, torch.nn.Module) else "v1_move"
         elif policy_output_kind in ("m4_latent", "v1_move"):
@@ -1116,6 +1138,8 @@ class ControlV1Session:
 
         # Internal site-isolated causal event log & fixed-initial-frame coordinate state
         self._events: list[tuple[str, _LatestSignal]] = []
+        self._mv_transport_events: dict[str, list[tuple[str, _LatestSignal]]] = {}
+        self._mv_id_set: frozenset[str] = frozenset(self._mv_ids)
         self._event_counter: int = 0
         self._history_rows: list[list[list[float]]] = []
         self._history_timestamps: list[datetime] = []
@@ -1206,6 +1230,7 @@ class ControlV1Session:
     def clear_context(self) -> None:
         """Clear runtime history, latched coordinate frames, & cached decisions while keeping site binding."""
         self._events.clear()
+        self._mv_transport_events.clear()
         self._event_counter = 0
         self._history_rows.clear()
         self._history_timestamps.clear()
@@ -1267,6 +1292,133 @@ class ControlV1Session:
             )
             self._event_counter += 1
             self._events.append((sig, rec))
+            dot_idx = sig.rfind(".")
+            if dot_idx > 0:
+                mv_cand = sig[:dot_idx]
+                sig_kind = sig[dot_idx + 1 :]
+                if mv_cand in self._mv_id_set and sig_kind in _TRANSPORT_PHASE_ORDER:
+                    self._mv_transport_events.setdefault(mv_cand, []).append((sig_kind, rec))
+
+    def _evaluate_mv_request_state(
+        self,
+        mid: str,
+        t_now: datetime,
+        *,
+        in_flight_policy: str,
+        ack_timeout_s: float,
+    ) -> dict[str, Any]:
+        """Pure causal fold over arrived transport/authority events (`available_at <= t_now`) for MV `mid`.
+
+        Strictly separates three orthogonal runtime facts (matching Hflash `WiringSimState` OPC UA semantics):
+          1. `last_settled_age_s`: age of the most recent settled receipt (informational only; NEVER a timeout!).
+          2. Active pending requests (`pending_requests`, `pending_count`, `pending_timed_out`): an active
+             in-flight request times out ONLY when `(t_now - send_ts) > ack_timeout_s` or an explicit
+             `"expired"` / `"timeout"` receipt settled — completely independent of sensor `cv_age`!
+          3. Concurrency / confirmation policy (`ordered_pipelined`, `single_in_flight`, `unconfirmed`).
+        """
+        raw_evs = self._mv_transport_events.get(mid)
+        pending: dict[str, datetime] = {}
+        last_settled_ok = True
+        last_settled_timed_out = False
+        last_settled_status = "none"
+        last_settled_ts: Optional[datetime] = None
+        cur_wa = True
+        cur_mode = True
+        prev_auth: Optional[bool] = None
+
+        if raw_evs:
+            vis = [
+                (kind, rec)
+                for kind, rec in raw_evs
+                if rec.available_at <= t_now and rec.sampled_at <= t_now
+            ]
+            vis.sort(
+                key=lambda item: (
+                    item[1].available_at,
+                    _TRANSPORT_PHASE_ORDER[item[0]],
+                    item[1].sampled_at,
+                    item[1].sequence,
+                    item[1].order_idx,
+                )
+            )
+            for kind, rec in vis:
+                if kind == "sent":
+                    if rec.quality == "good":
+                        rkey = rec.request_id if rec.request_id is not None else f"__anon_{rec.order_idx}"
+                        pending[rkey] = rec.sampled_at
+                elif kind == "ack":
+                    if rec.request_id is not None:
+                        pending.pop(rec.request_id, None)
+                    elif pending:
+                        oldest_k = next(iter(pending))
+                        pending.pop(oldest_k, None)
+                    last_settled_ts = rec.sampled_at
+                    ack_s = str(rec.value).strip().lower()
+                    if rec.quality != "good":
+                        last_settled_ok = False
+                        last_settled_timed_out = False
+                        last_settled_status = f"quality_{rec.quality}"
+                    elif ack_s in ("accepted", "partial", "1", "true"):
+                        last_settled_ok = True
+                        last_settled_timed_out = False
+                        last_settled_status = ack_s
+                    elif ack_s in ("expired", "timeout", "timed_out"):
+                        last_settled_ok = False
+                        last_settled_timed_out = True
+                        last_settled_status = ack_s
+                    else:
+                        last_settled_ok = False
+                        last_settled_timed_out = False
+                        last_settled_status = ack_s
+                elif kind == "write_allowed":
+                    parsed_wa = _parse_strict_bool(rec.value) if rec.quality == "good" else None
+                    cur_wa = bool(parsed_wa is True)
+                    cur_auth = cur_wa and cur_mode
+                    if prev_auth is True and (not cur_auth):
+                        pending.clear()
+                    elif prev_auth is False and cur_auth:
+                        pending.clear()
+                        last_settled_ok = True
+                        last_settled_timed_out = False
+                        last_settled_status = "regranted"
+                    prev_auth = cur_auth
+                elif kind == "mode":
+                    parsed_m = _parse_mode_allowed(rec.value) if rec.quality == "good" else None
+                    cur_mode = bool(parsed_m is True)
+                    cur_auth = cur_wa and cur_mode
+                    if prev_auth is True and (not cur_auth):
+                        pending.clear()
+                    elif prev_auth is False and cur_auth:
+                        pending.clear()
+                        last_settled_ok = True
+                        last_settled_timed_out = False
+                        last_settled_status = "regranted"
+                    prev_auth = cur_auth
+
+        pending_count = len(pending)
+        oldest_pending_ts = min(pending.values()) if pending else None
+        active_to = any((t_now - s_ts).total_seconds() > float(ack_timeout_s) + 1e-9 for s_ts in pending.values())
+        pending_timed_out = bool(active_to or last_settled_timed_out)
+        last_settled_age_s = (
+            None if last_settled_ts is None else max(0.0, (t_now - last_settled_ts).total_seconds())
+        )
+        is_unconfirmed = in_flight_policy == "unconfirmed"
+        single_in_flight_blocked = bool(in_flight_policy == "single_in_flight" and pending_count > 0)
+        return dict(
+            in_flight_policy=in_flight_policy,
+            ack_timeout_s=float(ack_timeout_s),
+            pending_count=pending_count,
+            oldest_pending_send_ts=oldest_pending_ts,
+            active_pending_timed_out=active_to,
+            last_settled_timed_out=last_settled_timed_out,
+            pending_timed_out=pending_timed_out,
+            last_settled_ok=last_settled_ok,
+            last_settled_status=last_settled_status,
+            last_settled_ts=last_settled_ts,
+            last_settled_age_s=last_settled_age_s,
+            is_unconfirmed=is_unconfirmed,
+            single_in_flight_blocked=single_in_flight_blocked,
+        )
 
     def _causal_snapshot(self, as_of: datetime) -> dict[str, _LatestSignal]:
         """Resolve latest causally visible event per signal with `available_at <= as_of` and `sampled_at <= as_of`.
@@ -1647,8 +1799,12 @@ class ControlV1Session:
                 if base_val is not None:
                     new_applied[mid] = base_val
 
+            use_request_state_clock = bool(
+                ms.get("in_flight_policy") is not None or ms.get("ack_timeout_s") is not None
+            )
             sent_rec = snap.get(f"{mid}.sent")
-            sent_ok, _, _ = self._is_good_fresh(sent_rec, t_now, max_age)
+            sent_max_age_eff = max(max_age, self.period_s + 1e-6) if use_request_state_clock else max_age
+            sent_ok, _, _ = self._is_good_fresh(sent_rec, t_now, sent_max_age_eff)
             sent_val: Optional[float] = None
             if sent_ok and sent_rec is not None:
                 try:
@@ -2106,8 +2262,7 @@ class ControlV1Session:
                         else:
                             allow_down = False
 
-            # Strict ack verification (#554 edge case 2 + #558 pipelined transport & auth-epoch recovery):
-            # freshness, quality, sent ordering, request_id parity.
+            # Strict ack verification (#554 legacy path) vs unified request-state & decision-clock record (#558 PR #570).
             ack_configured = bool(ms.get("ack") or ms.get("ack_required"))
             delay_ticks_m = int(ms.get("delay_ticks", 0) or 0)
             ack_rec = snap.get(f"{mid}.ack")
@@ -2118,21 +2273,24 @@ class ControlV1Session:
                 and regrant_at is not None
                 and ack_rec.sampled_at < regrant_at
             )
-            ack_mode: str = "unconfigured_degraded"
+
+            # Evaluate legacy #554 ack check (used for unwired/legacy point tables and 2x2 cross-ablation baselines).
+            legacy_ack_mode: str = "unconfigured_degraded"
             if ack_rec is not None and not ack_superseded_by_regrant:
-                ack_mode = "verified"
+                legacy_ack_mode = "verified"
                 ack_fresh, _, ack_f_reason = self._is_good_fresh(ack_rec, t_now, ack_max_age)
                 ack_str = str(ack_rec.value).strip().lower()
                 if not ack_fresh:
-                    event_driven_transport = bool(
-                        (not ack_configured)
+                    event_driven_legacy = bool(
+                        (not use_request_state_clock)
+                        and (not ack_configured)
                         and (
                             str(ms.get("zero_delta_policy", "")) == "no_send"
                             or int(ms.get("period_ticks", 1) or 1) > 1
                         )
                     )
                     if (
-                        event_driven_transport
+                        event_driven_legacy
                         and ack_f_reason == "stale"
                         and ack_rec.quality == "good"
                         and ack_str in ("accepted", "partial", "1", "true")
@@ -2140,33 +2298,32 @@ class ControlV1Session:
                         and ack_rec.request_id in self._sent_req_timestamps.get(mid, {})
                         and (sent_rec is None or sent_rec.sampled_at <= ack_rec.sampled_at)
                     ):
-                        # Event-driven settlement receipt from an earlier settled request_id while holding steady
-                        ack_ok = True
-                        ack_reason: Optional[str] = None
+                        legacy_ack_ok = True
+                        legacy_ack_reason: Optional[str] = None
                     else:
-                        ack_ok = False
-                        ack_reason = f"ack_{ack_f_reason}"
+                        legacy_ack_ok = False
+                        legacy_ack_reason = f"ack_{ack_f_reason}"
                 else:
-                    _tighten_expiry(ack_rec, ack_max_age)
+                    if not (use_request_state_clock and self.request_state_unify_dispatch):
+                        _tighten_expiry(ack_rec, ack_max_age)
                     if ack_str not in ("accepted", "partial", "1", "true"):
-                        ack_ok = False
-                        ack_reason = f"ack_{ack_str}"
+                        legacy_ack_ok = False
+                        legacy_ack_reason = f"ack_{ack_str}"
                     elif (
                         delay_ticks_m > 0
                         and ack_rec.request_id is not None
                         and ack_rec.request_id in self._sent_req_timestamps.get(mid, {})
                     ):
-                        # Pipelined transport settlement matching a previously transmitted request_id
                         sent_ts_match = self._sent_req_timestamps[mid][ack_rec.request_id]
                         if ack_rec.sampled_at < sent_ts_match:
-                            ack_ok = False
-                            ack_reason = "ack_older_than_sent"
+                            legacy_ack_ok = False
+                            legacy_ack_reason = "ack_older_than_sent"
                         else:
-                            ack_ok = True
-                            ack_reason = None
+                            legacy_ack_ok = True
+                            legacy_ack_reason = None
                     elif sent_rec is not None and ack_rec.sampled_at < sent_rec.sampled_at:
-                        ack_ok = False
-                        ack_reason = "ack_older_than_sent"
+                        legacy_ack_ok = False
+                        legacy_ack_reason = "ack_older_than_sent"
                     else:
                         expected_req_id: Optional[str] = None
                         if sent_rec is not None and sent_rec.request_id is not None:
@@ -2178,24 +2335,119 @@ class ControlV1Session:
                             and ack_rec.request_id is not None
                             and ack_rec.request_id != expected_req_id
                         ):
-                            ack_ok = False
-                            ack_reason = "ack_request_id_mismatch"
+                            legacy_ack_ok = False
+                            legacy_ack_reason = "ack_request_id_mismatch"
                         else:
-                            ack_ok = True
-                            ack_reason = None
+                            legacy_ack_ok = True
+                            legacy_ack_reason = None
             elif ack_configured and self.decision_mode == "advisory":
                 if bool(ms.get("ack_required")) or (sent_rec is not None):
-                    ack_mode = "verified"
-                    ack_ok = False
-                    ack_reason = "ack_missing"
+                    legacy_ack_mode = "verified"
+                    legacy_ack_ok = False
+                    legacy_ack_reason = "ack_missing"
                 else:
-                    ack_mode = "unconfigured_degraded"
-                    ack_ok = True
-                    ack_reason = None
+                    legacy_ack_mode = "unconfigured_degraded"
+                    legacy_ack_ok = True
+                    legacy_ack_reason = None
             else:
-                ack_mode = "unconfigured_degraded"
-                ack_ok = True
-                ack_reason = None
+                legacy_ack_mode = "unconfigured_degraded"
+                legacy_ack_ok = True
+                legacy_ack_reason = None
+
+            in_flight_busy = False
+            if use_request_state_clock:
+                ifp_m = str(ms.get("in_flight_policy") or "ordered_pipelined")
+                ack_to_s = (
+                    float(ms["ack_timeout_s"])
+                    if ms.get("ack_timeout_s") is not None
+                    else float(delay_ticks_m + 1) * self.period_s
+                )
+                rs = self._evaluate_mv_request_state(
+                    mid, t_now, in_flight_policy=ifp_m, ack_timeout_s=ack_to_s
+                )
+                # View 1 (`mv_confirmed` — network history input):
+                rs_confirmed = bool(
+                    (not rs["is_unconfirmed"])
+                    and rs["last_settled_ok"]
+                    and (not rs["pending_timed_out"])
+                    and write_ok
+                    and mode_ok
+                )
+                # View 2 (`mv_issue_eligible` — execution-layer dispatch gate):
+                if rs["is_unconfirmed"]:
+                    rs_dispatch_ok = False
+                    rs_dispatch_reason: Optional[str] = "unconfirmed_channel"
+                elif rs["pending_timed_out"]:
+                    rs_dispatch_ok = False
+                    rs_dispatch_reason = "request_timeout"
+                elif not rs["last_settled_ok"]:
+                    rs_dispatch_ok = False
+                    rs_dispatch_reason = f"ack_{rs['last_settled_status']}"
+                else:
+                    rs_dispatch_ok = True
+                    rs_dispatch_reason = None
+
+                if self.request_state_unify_dispatch:
+                    ack_ok = rs_dispatch_ok
+                    ack_reason = rs_dispatch_reason
+                    in_flight_busy = bool(rs["single_in_flight_blocked"])
+                    ack_mode = (
+                        "verified"
+                        if (
+                            rs["last_settled_ts"] is not None
+                            or rs["pending_count"] > 0
+                            or rs["is_unconfirmed"]
+                            or ack_configured
+                        )
+                        else "unconfigured_degraded"
+                    )
+                    if rs["oldest_pending_send_ts"] is not None:
+                        pend_exp = rs["oldest_pending_send_ts"] + timedelta(seconds=ack_to_s)
+                        if pend_exp < earliest_expiry:
+                            earliest_expiry = pend_exp
+                else:
+                    ack_ok = legacy_ack_ok
+                    ack_reason = legacy_ack_reason
+                    in_flight_busy = False
+                    ack_mode = legacy_ack_mode
+
+                history_confirmed_ok = rs_confirmed if self.request_state_unify_history else legacy_ack_ok
+                issue_eligible_diag = bool(
+                    write_ok and mode_ok and write_window_open and ack_ok and (not in_flight_busy)
+                )
+                req_state_diag: dict[str, Any] = dict(
+                    mode="request_state_clock",
+                    in_flight_policy=ifp_m,
+                    ack_timeout_s=ack_to_s,
+                    pending_count=int(rs["pending_count"]),
+                    pending_timed_out=bool(rs["pending_timed_out"]),
+                    last_settled_ok=bool(rs["last_settled_ok"]),
+                    last_settled_status=str(rs["last_settled_status"]),
+                    last_settled_age_s=rs["last_settled_age_s"],
+                    confirmed=bool(history_confirmed_ok),
+                    issue_eligible=issue_eligible_diag,
+                    single_in_flight_blocked=bool(in_flight_busy),
+                    legacy_ack_reason=legacy_ack_reason,
+                )
+            else:
+                ack_ok = legacy_ack_ok
+                ack_reason = legacy_ack_reason
+                ack_mode = legacy_ack_mode
+                history_confirmed_ok = legacy_ack_ok
+                req_state_diag = dict(
+                    mode="legacy_ack",
+                    in_flight_policy="ordered_pipelined",
+                    ack_timeout_s=None,
+                    pending_count=0,
+                    pending_timed_out=False,
+                    last_settled_ok=bool(ack_ok),
+                    last_settled_status=("ok" if ack_ok else str(ack_reason or "rejected")),
+                    last_settled_age_s=None,
+                    confirmed=bool(history_confirmed_ok),
+                    issue_eligible=bool(write_ok and mode_ok and write_window_open and ack_ok),
+                    single_in_flight_blocked=False,
+                    legacy_ack_reason=legacy_ack_reason,
+                )
 
             in_limits = (
                 base_val is not None
@@ -2304,10 +2556,14 @@ class ControlV1Session:
                 reason=reason,
                 write_ok=write_ok and mode_ok,
                 write_window_open=write_window_open,
+                in_flight_busy=in_flight_busy,
                 permission_status=perm_status,
                 req_source=req_source,
                 ack_ok=ack_ok,
+                ack_reason=ack_reason,
                 ack_mode=ack_mode,
+                confirmed=history_confirmed_ok,
+                request_state=req_state_diag,
                 app_ok=app_ok,
                 out_of_limits_recovery=can_recover_oob,
             )
@@ -2364,7 +2620,7 @@ class ControlV1Session:
                     gap,
                     seen_f,
                     sat,
-                    float(ack_ok),
+                    float(history_confirmed_ok),
                     write_auth_f,
                     role_code,
                 ]
@@ -2543,6 +2799,26 @@ class ControlV1Session:
                     proposed=round(st["base"], 10),
                     unit=st["unit"],
                     reason="write_window_closed",
+                )
+                if st["permission_status"] == "unknown_read_only":
+                    mv_entry["permission_status"] = "unknown_read_only"
+                moves_out[mid] = mv_entry
+                if self.decision_mode == "advisory":
+                    self._last_advisory_move[mid] = 0.0
+                    self._last_advisory_model_action[mid] = 0.0
+                    self._last_advisory_proposed[mid] = float(st["base"])
+                    self._last_advisory_decision_id[mid] = dec_id
+                continue
+
+            if bool(st.get("in_flight_busy", False)):
+                mv_entry = dict(
+                    status="hold",
+                    base=round(st["base"], 10),
+                    move=0.0,
+                    delta=0.0,
+                    proposed=round(st["base"], 10),
+                    unit=st["unit"],
+                    reason="in_flight_busy",
                 )
                 if st["permission_status"] == "unknown_read_only":
                     mv_entry["permission_status"] = "unknown_read_only"
@@ -2743,6 +3019,7 @@ class ControlV1Session:
             decision_mode=self.decision_mode,
             ack_modes={mid: st["ack_mode"] for mid, st in mv_states.items()},
             req_sources={mid: st["req_source"] for mid, st in mv_states.items()},
+            request_states={mid: dict(st["request_state"]) for mid, st in mv_states.items()},
             port_feedback={mid: dict(st["port_feedback"]) for mid, st in mv_states.items()},
             moves=moves_out,
         )
