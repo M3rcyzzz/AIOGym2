@@ -668,7 +668,7 @@ class M5State:
         )
 
     @classmethod
-    def cat_batch(cls, states: Sequence[M5State], dim: int = 0) -> M5State:
+    def cat_batch(cls, states: Sequence[M5State], dim: int = 0, *, strict_tick: bool = True) -> M5State:
         if not states:
             raise ValueError("M5State.cat_batch requires at least one M5State")
         if len(states) == 1:
@@ -676,7 +676,7 @@ class M5State:
         tick0 = int(states[0].tick)
         has_ctx0 = bool(states[0].has_ctx)
         for i, s in enumerate(states[1:], start=1):
-            if int(s.tick) != tick0 or bool(s.has_ctx) != has_ctx0:
+            if bool(s.has_ctx) != has_ctx0 or (strict_tick and int(s.tick) != tick0):
                 raise ValueError(
                     f"M5State.cat_batch metadata mismatch at index {i}: "
                     f"(tick={s.tick}, has_ctx={s.has_ctx}) != ({tick0}, {has_ctx0})"

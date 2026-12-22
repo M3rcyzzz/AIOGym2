@@ -198,7 +198,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=("absorbing_lex", "absorbing"),
         help="Survival/trip ordering mode forwarded to RL V5 advantage engine",
     )
-    ap.add_argument("--cvar-weight", type=float, default=0.25, help="Worst-25% CVaR unit upweight")
+    ap.add_argument("--cvar-weight", type=float, default=0.25, help="Worst-25%% CVaR unit upweight")
     ap.add_argument("--clip-eps", type=float, default=0.15, help="PPO ratio clip epsilon")
     ap.add_argument("--dual-clip", type=float, default=3.0, help="Dual-clip PPO bound for negative advantages")
     ap.add_argument("--beta-kl", type=float, default=0.05, help="Exact Gaussian KL anchor weight to EMA actor")

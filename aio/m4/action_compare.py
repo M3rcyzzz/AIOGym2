@@ -218,148 +218,23 @@ def _cat_obs_v2_steps(steps: Sequence[ObsV2Step], device: torch.device) -> ObsV2
     )
 
 
-def _select_learned_pair_state(lp: LearnedPairState, idx: torch.Tensor) -> LearnedPairState:
-    idx_dev = idx.to(device=lp.z_u.device, dtype=torch.long)
-    return LearnedPairState.from_tuple(tuple(t[idx_dev].detach().clone() for t in lp.to_tuple()))
-
-
-def _learned_pair_state_to(lp: LearnedPairState, device: Union[str, torch.device]) -> LearnedPairState:
-    dev = torch.device(device)
-    return LearnedPairState.from_tuple(tuple(t.detach().to(device=dev).clone() for t in lp.to_tuple()))
-
-
-def _cat_learned_pair_states(states: Sequence[LearnedPairState], device: torch.device) -> LearnedPairState:
-    tuples = [s.to_tuple() for s in states]
-    n_f = len(tuples[0])
-    return LearnedPairState.from_tuple(
-        tuple(torch.cat([tp[i].detach() for tp in tuples], dim=0).to(device=device) for i in range(n_f))
-    )
-
-
 def _select_m5_state(st: M5State, idx: torch.Tensor) -> M5State:
-    idx_dev = idx.to(device=st.du_ring.device, dtype=torch.long)
-    return M5State(
-        tick=int(st.tick),
-        has_ctx=bool(st.has_ctx),
-        du_ring=st.du_ring[idx_dev].detach().clone(),
-        pair_fast=st.pair_fast[idx_dev].detach().clone(),
-        u2_fast=st.u2_fast[idx_dev].detach().clone(),
-        y2_fast=st.y2_fast[idx_dev].detach().clone(),
-        pair_slow=st.pair_slow[idx_dev].detach().clone(),
-        u2_slow=st.u2_slow[idx_dev].detach().clone(),
-        y2_slow=st.y2_slow[idx_dev].detach().clone(),
-        pair_excit=st.pair_excit[idx_dev].detach().clone(),
-        u2_excit=st.u2_excit[idx_dev].detach().clone(),
-        y2_excit=st.y2_excit[idx_dev].detach().clone(),
-        excit_count=st.excit_count[idx_dev].detach().clone(),
-        gram_fast=st.gram_fast[idx_dev].detach().clone(),
-        gram_slow=st.gram_slow[idx_dev].detach().clone(),
-        gram_excit=st.gram_excit[idx_dev].detach().clone(),
-        gram_u2_fast=st.gram_u2_fast[idx_dev].detach().clone(),
-        gram_u2_slow=st.gram_u2_slow[idx_dev].detach().clone(),
-        gram_u2_excit=st.gram_u2_excit[idx_dev].detach().clone(),
-        ms_e1=st.ms_e1[idx_dev].detach().clone(),
-        ms_e2=st.ms_e2[idx_dev].detach().clone(),
-        gru_h=st.gru_h[idx_dev].detach().clone(),
-        hist_ring=None if st.hist_ring is None else st.hist_ring[idx_dev].detach().clone(),
-        cached_edge=st.cached_edge[idx_dev].detach().clone(),
-        cached_ctx_cv=st.cached_ctx_cv[idx_dev].detach().clone(),
-        cached_ctx_mv=st.cached_ctx_mv[idx_dev].detach().clone(),
-        cached_edge_proj=None,
-        glr_h=None if st.glr_h is None else st.glr_h[idx_dev].detach().clone(),
-        learned_pair_state=(
-            None if st.learned_pair_state is None else _select_learned_pair_state(st.learned_pair_state, idx_dev)
-        ),
-    )
+    out = st.detach().index_select(idx, dim=0).clone()
+    out.cached_edge_proj = None
+    return out
 
 
 def _m5_state_to(st: M5State, device: Union[str, torch.device]) -> M5State:
-    dev = torch.device(device)
-    return M5State(
-        tick=int(st.tick),
-        has_ctx=bool(st.has_ctx),
-        du_ring=st.du_ring.detach().to(device=dev).clone(),
-        pair_fast=st.pair_fast.detach().to(device=dev).clone(),
-        u2_fast=st.u2_fast.detach().to(device=dev).clone(),
-        y2_fast=st.y2_fast.detach().to(device=dev).clone(),
-        pair_slow=st.pair_slow.detach().to(device=dev).clone(),
-        u2_slow=st.u2_slow.detach().to(device=dev).clone(),
-        y2_slow=st.y2_slow.detach().to(device=dev).clone(),
-        pair_excit=st.pair_excit.detach().to(device=dev).clone(),
-        u2_excit=st.u2_excit.detach().to(device=dev).clone(),
-        y2_excit=st.y2_excit.detach().to(device=dev).clone(),
-        excit_count=st.excit_count.detach().to(device=dev).clone(),
-        gram_fast=st.gram_fast.detach().to(device=dev).clone(),
-        gram_slow=st.gram_slow.detach().to(device=dev).clone(),
-        gram_excit=st.gram_excit.detach().to(device=dev).clone(),
-        gram_u2_fast=st.gram_u2_fast.detach().to(device=dev).clone(),
-        gram_u2_slow=st.gram_u2_slow.detach().to(device=dev).clone(),
-        gram_u2_excit=st.gram_u2_excit.detach().to(device=dev).clone(),
-        ms_e1=st.ms_e1.detach().to(device=dev).clone(),
-        ms_e2=st.ms_e2.detach().to(device=dev).clone(),
-        gru_h=st.gru_h.detach().to(device=dev).clone(),
-        hist_ring=None if st.hist_ring is None else st.hist_ring.detach().to(device=dev).clone(),
-        cached_edge=st.cached_edge.detach().to(device=dev).clone(),
-        cached_ctx_cv=st.cached_ctx_cv.detach().to(device=dev).clone(),
-        cached_ctx_mv=st.cached_ctx_mv.detach().to(device=dev).clone(),
-        cached_edge_proj=None,
-        glr_h=None if st.glr_h is None else st.glr_h.detach().to(device=dev).clone(),
-        learned_pair_state=(
-            None if st.learned_pair_state is None else _learned_pair_state_to(st.learned_pair_state, dev)
-        ),
-    )
+    out = st.detach().to(device=torch.device(device)).clone()
+    out.cached_edge_proj = None
+    return out
 
 
 def _cat_m5_states(states: Sequence[M5State], device: torch.device) -> M5State:
-    first = states[0]
-    has_hist = first.hist_ring is not None
-    has_glr = first.glr_h is not None
-    has_lp = first.learned_pair_state is not None
-    return M5State(
-        tick=int(first.tick),
-        has_ctx=bool(first.has_ctx),
-        du_ring=torch.cat([s.du_ring.detach() for s in states], dim=0).to(device=device),
-        pair_fast=torch.cat([s.pair_fast.detach() for s in states], dim=0).to(device=device),
-        u2_fast=torch.cat([s.u2_fast.detach() for s in states], dim=0).to(device=device),
-        y2_fast=torch.cat([s.y2_fast.detach() for s in states], dim=0).to(device=device),
-        pair_slow=torch.cat([s.pair_slow.detach() for s in states], dim=0).to(device=device),
-        u2_slow=torch.cat([s.u2_slow.detach() for s in states], dim=0).to(device=device),
-        y2_slow=torch.cat([s.y2_slow.detach() for s in states], dim=0).to(device=device),
-        pair_excit=torch.cat([s.pair_excit.detach() for s in states], dim=0).to(device=device),
-        u2_excit=torch.cat([s.u2_excit.detach() for s in states], dim=0).to(device=device),
-        y2_excit=torch.cat([s.y2_excit.detach() for s in states], dim=0).to(device=device),
-        excit_count=torch.cat([s.excit_count.detach() for s in states], dim=0).to(device=device),
-        gram_fast=torch.cat([s.gram_fast.detach() for s in states], dim=0).to(device=device),
-        gram_slow=torch.cat([s.gram_slow.detach() for s in states], dim=0).to(device=device),
-        gram_excit=torch.cat([s.gram_excit.detach() for s in states], dim=0).to(device=device),
-        gram_u2_fast=torch.cat([s.gram_u2_fast.detach() for s in states], dim=0).to(device=device),
-        gram_u2_slow=torch.cat([s.gram_u2_slow.detach() for s in states], dim=0).to(device=device),
-        gram_u2_excit=torch.cat([s.gram_u2_excit.detach() for s in states], dim=0).to(device=device),
-        ms_e1=torch.cat([s.ms_e1.detach() for s in states], dim=0).to(device=device),
-        ms_e2=torch.cat([s.ms_e2.detach() for s in states], dim=0).to(device=device),
-        gru_h=torch.cat([s.gru_h.detach() for s in states], dim=0).to(device=device),
-        hist_ring=(
-            torch.cat([s.hist_ring.detach() for s in states if s.hist_ring is not None], dim=0).to(device=device)
-            if has_hist
-            else None
-        ),
-        cached_edge=torch.cat([s.cached_edge.detach() for s in states], dim=0).to(device=device),
-        cached_ctx_cv=torch.cat([s.cached_ctx_cv.detach() for s in states], dim=0).to(device=device),
-        cached_ctx_mv=torch.cat([s.cached_ctx_mv.detach() for s in states], dim=0).to(device=device),
-        cached_edge_proj=None,
-        glr_h=(
-            torch.cat([s.glr_h.detach() for s in states if s.glr_h is not None], dim=0).to(device=device)
-            if has_glr
-            else None
-        ),
-        learned_pair_state=(
-            _cat_learned_pair_states(
-                [s.learned_pair_state for s in states if s.learned_pair_state is not None], device=device
-            )
-            if has_lp
-            else None
-        ),
-    )
+    detached = [s.detach() for s in states]
+    out = M5State.cat_batch(detached, dim=0, strict_tick=False).to(device=device)
+    out.cached_edge_proj = None
+    return out
 
 
 def compute_policy_fingerprint(policy: M5Policy) -> str:
