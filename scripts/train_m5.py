@@ -58,6 +58,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help="Enable gradient checkpointing in slow Transformer & AxialPairMix blocks",
     )
+    ap.add_argument(
+        "--temporal-mode",
+        type=str,
+        default="gru_ms",
+        choices=("gru_ms", "gated_linear"),
+        help="Per-channel temporal backbone ('gru_ms' default or #584 'gated_linear' parallel scan)",
+    )
+    ap.add_argument(
+        "--pair-mem-mode",
+        type=str,
+        default="fixed_stats",
+        choices=("fixed_stats", "learned_gated"),
+        help="Pair memory representation ('fixed_stats' 15-bin default or #584 'learned_gated' compact K=16)",
+    )
+    ap.add_argument(
+        "--refresh-cache-policy",
+        type=str,
+        default="fp32",
+        choices=("fp32", "bf16", "recompute"),
+        help="Refresh pair/gram cache policy ('fp32', 'bf16', or boundary-only 'recompute')",
+    )
+    ap.add_argument(
+        "--tile-axial-c",
+        type=int,
+        default=0,
+        help="Optional C-row tile size for exact tiled AxialPairMix & edge_encoder (0 disables tiling)",
+    )
 
     # Rollout, forks, and shape-adaptive VRAM budgets
     ap.add_argument("--steps", type=int, default=256, help="Rollout horizon per training iteration (e.g. 192, 256, 320)")
@@ -245,6 +272,10 @@ def args_to_train_config(args: argparse.Namespace) -> M5TrainConfig:
         sigma_max=float(args.sigma_max),
         use_temporal_transformer=bool(args.temporal_transformer),
         grad_ckpt=bool(args.grad_ckpt),
+        temporal_mode=str(args.temporal_mode),  # type: ignore[arg-type]
+        pair_mem_mode=str(args.pair_mem_mode),  # type: ignore[arg-type]
+        refresh_cache_policy=str(args.refresh_cache_policy),  # type: ignore[arg-type]
+        tile_axial_c=int(args.tile_axial_c),
         steps=int(args.steps),
         groups=int(args.groups),
         batch=int(args.batch),

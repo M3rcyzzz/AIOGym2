@@ -461,34 +461,7 @@ class AIOM5PublicController:
         self._obs_state = None
         self._prev_req = None
         self._unit_needs_init = None
-        self._m5_state = M5State(
-            tick=0,
-            has_ctx=False,
-            du_ring=torch.zeros_like(st.du_ring),
-            pair_fast=st.pair_fast.detach().clone(),
-            u2_fast=st.u2_fast.detach().clone(),
-            y2_fast=st.y2_fast.detach().clone(),
-            pair_slow=st.pair_slow.detach().clone(),
-            u2_slow=st.u2_slow.detach().clone(),
-            y2_slow=st.y2_slow.detach().clone(),
-            pair_excit=st.pair_excit.detach().clone(),
-            u2_excit=st.u2_excit.detach().clone(),
-            y2_excit=st.y2_excit.detach().clone(),
-            excit_count=st.excit_count.detach().clone(),
-            gram_fast=st.gram_fast.detach().clone(),
-            gram_slow=st.gram_slow.detach().clone(),
-            gram_excit=st.gram_excit.detach().clone(),
-            gram_u2_fast=st.gram_u2_fast.detach().clone(),
-            gram_u2_slow=st.gram_u2_slow.detach().clone(),
-            gram_u2_excit=st.gram_u2_excit.detach().clone(),
-            ms_e1=torch.zeros_like(st.ms_e1),
-            ms_e2=torch.zeros_like(st.ms_e2),
-            gru_h=torch.zeros_like(st.gru_h),
-            hist_ring=None if st.hist_ring is None else torch.zeros_like(st.hist_ring),
-            cached_edge=torch.zeros_like(st.cached_edge),
-            cached_ctx_cv=torch.zeros_like(st.cached_ctx_cv),
-            cached_ctx_mv=torch.zeros_like(st.cached_ctx_mv),
-        )
+        self._m5_state = st.clear_short_term_context(keep_plant_memory=True)
         self._tick = 0
 
     def resume(self, spec: PublicSpec) -> None:

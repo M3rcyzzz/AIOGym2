@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
+from contextlib import ExitStack
 import copy
 from dataclasses import asdict, dataclass, field
 import inspect
@@ -45,14 +46,24 @@ from aio.m4.core_v5 import (
     M5_SIZES,
     N_LAG_BINS,
     W_PIPE,
+    CachedRefreshChunk,
+    LearnedPairBoundaryState,
     M5Config,
     M5Policy,
     M5State,
     M5TrainWrapper,
+    PairGramBoundaryState,
+    PolicyCacheFingerprint,
     export_deploy_state_dict,
     lag_to_bin_index,
     m5_model_name,
     m5_model_size,
+    policy_cache_fingerprint,
+)
+from aio.m4.scale_opt_v5 import (
+    RefreshCachePolicy,
+    RefreshStatsCache,
+    tiled_policy_context,
 )
 from aio.m4.dev_diag_720 import (
     DEFAULT_SUITE_ORDER as DEV_DIAG_SUITE_ORDER,
@@ -275,6 +286,10 @@ class M5TrainConfig:
     sigma_max: float = 0.35
     use_temporal_transformer: bool = True
     grad_ckpt: bool = False
+    temporal_mode: Literal["gru_ms", "gated_linear"] = "gru_ms"
+    pair_mem_mode: Literal["fixed_stats", "learned_gated"] = "fixed_stats"
+    refresh_cache_policy: RefreshCachePolicy = "fp32"
+    tile_axial_c: int = 0
 
     # Horizon, forks, and shape-adaptive batch/chunk budgets (fits <45 GB on 102 GB Blackwell G4)
     steps: int = 256
@@ -347,6 +362,18 @@ class M5TrainConfig:
     stop_after: Optional[int] = None
     mix_profile: str = "v50_hflash_wired"
 
+    def __post_init__(self) -> None:
+        if self.temporal_mode not in ("gru_ms", "gated_linear"):
+            raise ValueError(f"Unsupported temporal_mode={self.temporal_mode!r}; expected 'gru_ms' or 'gated_linear'")
+        if self.pair_mem_mode not in ("fixed_stats", "learned_gated"):
+            raise ValueError(f"Unsupported pair_mem_mode={self.pair_mem_mode!r}; expected 'fixed_stats' or 'learned_gated'")
+        if self.refresh_cache_policy not in ("fp32", "bf16", "recompute"):
+            raise ValueError(
+                f"Unsupported refresh_cache_policy={self.refresh_cache_policy!r}; expected 'fp32', 'bf16', or 'recompute'"
+            )
+        if int(self.tile_axial_c) < 0:
+            raise ValueError(f"tile_axial_c must be >= 0, got {self.tile_axial_c!r}")
+
     def to_m5_config(self) -> M5Config:
         return M5Config(
             size=self.size,
@@ -358,6 +385,8 @@ class M5TrainConfig:
             sigma_max=self.sigma_max,
             use_temporal_transformer=self.use_temporal_transformer,
             grad_ckpt=self.grad_ckpt,
+            temporal_mode=self.temporal_mode,
+            pair_mem_mode=self.pair_mem_mode,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -823,65 +852,11 @@ def _fork_obs_v2_state(st: ObsV2State, g: int) -> ObsV2State:
 
 
 def _fork_m5_state(st: M5State, g: int) -> M5State:
-    return M5State(
-        tick=int(st.tick),
-        has_ctx=bool(st.has_ctx),
-        du_ring=st.du_ring.repeat_interleave(g, dim=0).clone(),
-        pair_fast=st.pair_fast.repeat_interleave(g, dim=0).clone(),
-        u2_fast=st.u2_fast.repeat_interleave(g, dim=0).clone(),
-        y2_fast=st.y2_fast.repeat_interleave(g, dim=0).clone(),
-        pair_slow=st.pair_slow.repeat_interleave(g, dim=0).clone(),
-        u2_slow=st.u2_slow.repeat_interleave(g, dim=0).clone(),
-        y2_slow=st.y2_slow.repeat_interleave(g, dim=0).clone(),
-        pair_excit=st.pair_excit.repeat_interleave(g, dim=0).clone(),
-        u2_excit=st.u2_excit.repeat_interleave(g, dim=0).clone(),
-        y2_excit=st.y2_excit.repeat_interleave(g, dim=0).clone(),
-        excit_count=st.excit_count.repeat_interleave(g, dim=0).clone(),
-        gram_fast=st.gram_fast.repeat_interleave(g, dim=0).clone(),
-        gram_slow=st.gram_slow.repeat_interleave(g, dim=0).clone(),
-        gram_excit=st.gram_excit.repeat_interleave(g, dim=0).clone(),
-        gram_u2_fast=st.gram_u2_fast.repeat_interleave(g, dim=0).clone(),
-        gram_u2_slow=st.gram_u2_slow.repeat_interleave(g, dim=0).clone(),
-        gram_u2_excit=st.gram_u2_excit.repeat_interleave(g, dim=0).clone(),
-        ms_e1=st.ms_e1.repeat_interleave(g, dim=0).clone(),
-        ms_e2=st.ms_e2.repeat_interleave(g, dim=0).clone(),
-        gru_h=st.gru_h.repeat_interleave(g, dim=0).clone(),
-        hist_ring=None if st.hist_ring is None else st.hist_ring.repeat_interleave(g, dim=0).clone(),
-        cached_edge=st.cached_edge.repeat_interleave(g, dim=0).clone(),
-        cached_ctx_cv=st.cached_ctx_cv.repeat_interleave(g, dim=0).clone(),
-        cached_ctx_mv=st.cached_ctx_mv.repeat_interleave(g, dim=0).clone(),
-    )
+    return st.repeat_interleave(g, dim=0)
 
 
 def _slice_m5_state(st: M5State, sl: slice) -> M5State:
-    return M5State(
-        tick=int(st.tick),
-        has_ctx=bool(st.has_ctx),
-        du_ring=st.du_ring[sl],
-        pair_fast=st.pair_fast[sl],
-        u2_fast=st.u2_fast[sl],
-        y2_fast=st.y2_fast[sl],
-        pair_slow=st.pair_slow[sl],
-        u2_slow=st.u2_slow[sl],
-        y2_slow=st.y2_slow[sl],
-        pair_excit=st.pair_excit[sl],
-        u2_excit=st.u2_excit[sl],
-        y2_excit=st.y2_excit[sl],
-        excit_count=st.excit_count[sl],
-        gram_fast=st.gram_fast[sl],
-        gram_slow=st.gram_slow[sl],
-        gram_excit=st.gram_excit[sl],
-        gram_u2_fast=st.gram_u2_fast[sl],
-        gram_u2_slow=st.gram_u2_slow[sl],
-        gram_u2_excit=st.gram_u2_excit[sl],
-        ms_e1=st.ms_e1[sl],
-        ms_e2=st.ms_e2[sl],
-        gru_h=st.gru_h[sl],
-        hist_ring=None if st.hist_ring is None else st.hist_ring[sl],
-        cached_edge=st.cached_edge[sl],
-        cached_ctx_cv=st.cached_ctx_cv[sl],
-        cached_ctx_mv=st.cached_ctx_mv[sl],
-    )
+    return st.slice_batch(sl)
 
 
 def _slice_obs_v2_seq(seq: ObsV2Step, b_sl: slice, t_sl: slice) -> ObsV2Step:
@@ -1428,8 +1403,33 @@ class RolloutBuffer:
     ever_failed: torch.Tensor            # (NG,) bool
     groups: int
     ref_ticks: tuple[int, ...] = ()
-    ref_pair_stats: Optional[torch.Tensor] = None  # (NG, R, C, M, 135) cached parameter-free pair stats
-    ref_gram_raw: Optional[torch.Tensor] = None    # (NG, R, M, M, 6) cached parameter-free gram stats
+    ref_pair_stats: Optional[torch.Tensor] = None  # (NG, R, C, M, D_ps) cached refresh pair stats
+    ref_gram_raw: Optional[torch.Tensor] = None    # (NG, R, M, M, 6) cached refresh gram stats
+    refresh_cache: Optional[RefreshStatsCache] = None
+
+
+def _resolve_micro_batch_and_time_chunk(
+    train_cfg: M5TrainConfig,
+    ng: int,
+    t_len: int,
+    ncv: int,
+    nmv: int,
+) -> tuple[int, int]:
+    """3-tier shape-adaptive micro-batch & time-chunk budget shared by rollout cache & PPO replay."""
+    edge_cnt = int(ncv) * int(nmv)
+    is_large_plant = (ncv >= 36) or (nmv >= 16) or (edge_cnt >= 500)
+    is_mid_plant = (not is_large_plant) and (edge_cnt >= 180)
+    if is_large_plant:
+        mb_size = min(ng, max(1, int(train_cfg.micro_batch_48)))
+        tc_size = min(t_len, max(1, int(train_cfg.time_chunk_48)))
+    elif is_mid_plant:
+        mb_mid = max(int(train_cfg.micro_batch_48) * 2, int(train_cfg.micro_batch) // 2)
+        mb_size = min(ng, max(1, min(int(train_cfg.micro_batch), mb_mid)))
+        tc_size = min(t_len, max(1, int(train_cfg.time_chunk)))
+    else:
+        mb_size = min(ng, max(1, int(train_cfg.micro_batch)))
+        tc_size = min(t_len, max(1, int(train_cfg.time_chunk)))
+    return mb_size, tc_size
 
 
 @torch.no_grad()
@@ -1455,6 +1455,8 @@ def _run_rollout_tick_loop(
     device: torch.device,
     use_bf16: bool,
     action_seed: int,
+    refresh_cache_policy: RefreshCachePolicy = "fp32",
+    cache_time_chunk: int = 128,
 ) -> tuple[
     list[ObsV2Step],
     torch.Tensor,
@@ -1481,6 +1483,7 @@ def _run_rollout_tick_loop(
     tuple[int, ...],
     Optional[torch.Tensor],
     Optional[torch.Tensor],
+    dict[int, Union[PairGramBoundaryState, LearnedPairBoundaryState]],
 ]:
     """Strictly zero-CPU-sync rollout tick loop (ZERO `.item()`, `.nonzero()`, `.cpu()`, `.tolist()`!)."""
     ng = batch_g.n
@@ -1517,6 +1520,16 @@ def _run_rollout_tick_loop(
     ref_ticks_list: list[int] = []
     ref_ps_list: list[torch.Tensor] = []
     ref_gr_list: list[torch.Tensor] = []
+    want_ref_stats = refresh_cache_policy != "recompute"
+    ref_store_dt = torch.bfloat16 if refresh_cache_policy == "bf16" else torch.float32
+    eff_cache_tc = max(1, min(steps, int(cache_time_chunk))) if steps > 0 else 1
+    is_learned_pair = policy.cfg.pair_mem_mode == "learned_gated"
+    pair_boundaries: dict[int, Union[PairGramBoundaryState, LearnedPairBoundaryState]] = {}
+
+    def _snap_pair_boundary(st_cur: M5State, t_off: int) -> Union[PairGramBoundaryState, LearnedPairBoundaryState]:
+        if is_learned_pair:
+            return LearnedPairBoundaryState.from_m5_state(st_cur, t_offset=t_off)
+        return PairGramBoundaryState.from_m5_state(st_cur, t_offset=t_off)
 
     stopped = (st_g.fail | st_g.tripped).to(device=sim_dev, dtype=torch.bool)
     ever_tripped = st_g.tripped.to(device=sim_dev, dtype=torch.bool).clone()
@@ -1529,6 +1542,12 @@ def _run_rollout_tick_loop(
     is_on_policy_scale = (sigma_mult_g.to(device=device, dtype=torch.float32) - 1.0).abs() < 1e-6  # (NG,)
 
     for ti in range(steps):
+        if (ti % eff_cache_tc) == 0:
+            pair_boundaries[ti] = _snap_pair_boundary(m5_state_g, ti)
+        need_ref_tick = (not m5_state_g.has_ctx) or ((m5_state_g.tick % policy.cfg.refresh) == 0)
+        if need_ref_tick:
+            ref_ticks_list.append(ti)
+
         k_sim = k_offset + ti
         obs = hflash_observe(batch_g, st_g, k_sim, units="normalized", unpaired=unpaired_obs)
         obs_v2, obs_state_g = build_obs_v2_from_public_obs(
@@ -1541,18 +1560,28 @@ def _run_rollout_tick_loop(
         obs_steps.append(obs_v2)
 
         with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
-            mu, log_std, m5_state_g, feats = policy.step_act(
-                obs_v2,
-                prior_g,
-                dt_g,
-                m5_state_g,
-                return_features=need_feats,
-                return_refresh_stats=True,
-            )
-        if feats.get("refreshed") and feats.get("pair_stats") is not None and feats.get("gram_raw") is not None:
-            ref_ticks_list.append(ti)
-            ref_ps_list.append(feats["pair_stats"])
-            ref_gr_list.append(feats["gram_raw"])
+            if need_feats or want_ref_stats:
+                mu, log_std, m5_state_g, feats = policy.step_act(
+                    obs_v2,
+                    prior_g,
+                    dt_g,
+                    m5_state_g,
+                    return_features=need_feats,
+                    return_refresh_stats=want_ref_stats,
+                )
+            else:
+                mu, log_std, m5_state_g = policy.step_act(
+                    obs_v2,
+                    prior_g,
+                    dt_g,
+                    m5_state_g,
+                    return_features=False,
+                    return_refresh_stats=False,
+                )
+                feats = {}
+        if want_ref_stats and feats.get("refreshed") and feats.get("pair_stats") is not None and feats.get("gram_raw") is not None:
+            ref_ps_list.append(feats["pair_stats"].to(dtype=ref_store_dt))
+            ref_gr_list.append(feats["gram_raw"].to(dtype=ref_store_dt))
 
         # Compute STRICTLY PRE-ACTION `priv_summary(s_t)` and `V(s_t)` BEFORE `hflash_step`!
         # Guarantees zero lookahead leakage (`max |priv(0)[g] - priv(0)[0]| == 0` & `max |V(0)[g] - V(0)[0]| == 0`).
@@ -1657,6 +1686,9 @@ def _run_rollout_tick_loop(
         prev_req_g = clipped_req * alive_pre[:, None].float()
         stopped = stopped_next
 
+    # Record exact terminal pair/gram state at `t = steps` BEFORE critic bootstrap step `k_end`!
+    pair_boundaries[steps] = _snap_pair_boundary(m5_state_g, steps)
+
     # Compute TRUE terminal bootstrap `last_value = V(s_T) * alive_T` at post-horizon state `s_T`!
     last_value: Optional[torch.Tensor] = None
     if critic is not None:
@@ -1723,6 +1755,7 @@ def _run_rollout_tick_loop(
         tuple(ref_ticks_list),
         ref_ps_t,
         ref_gr_t,
+        pair_boundaries,
     )
 
 
@@ -1803,7 +1836,7 @@ def rollout_m5_batch(
         batch_g = batch.select_units(idx)
         st_g = state.select_units(idx)
         obs_state_g = _fork_obs_v2_state(obs_state, g)
-        m5_state_g = _fork_m5_state(m5_state, g)
+        m5_state_g = m5_state.repeat_interleave(g, dim=0)
         prev_req_g = prev_req.repeat_interleave(g, dim=0).clone()
         prior_g = prior_b.repeat_interleave(g, dim=0)
         dt_g = dt_b.repeat_interleave(g, dim=0)
@@ -1822,6 +1855,9 @@ def rollout_m5_batch(
 
     ng = b * g
     init_m5_state = m5_state_g.detach().clone()
+    _mb_roll, eff_cache_tc = _resolve_micro_batch_and_time_chunk(
+        train_cfg, ng, int(train_cfg.steps), ncv, nmv
+    )
 
     # Deterministic Symmetry-Breaking Sibling Fork on cold-start blind (`prior='none'` & `pre_steps==0`)
     sigma_mult_g = torch.ones((ng,), device=device, dtype=torch.float32)
@@ -1843,54 +1879,92 @@ def rollout_m5_batch(
     is_mech_f = 1.0 if len(batch_g.mech_groups) > 0 else 0.0
     is_wired_f = 1.0 if batch_g.wiring_spec is not None else 0.0
 
-    (
-        obs_steps,
-        mu_buf,
-        ls_buf,
-        raw_act_buf,
-        std_scale_buf,
-        exec_act_buf,
-        ppo_upd_buf,
-        logp_buf,
-        amask_buf,
-        raw_op_buf,
-        ev_buf,
-        ev_trip_buf,
-        ev_fail_buf,
-        auth_rev_buf,
-        alive_buf,
-        priv_buf,
-        val_buf,
-        last_value,
-        frozen_buf,
-        stuck_buf,
-        ever_tripped,
-        ever_failed,
-        ref_ticks,
-        ref_pair_stats,
-        ref_gram_raw,
-    ) = _run_rollout_tick_loop(
-        policy=policy,
-        critic=critic,
-        batch_g=batch_g,
-        st_g=st_g,
-        obs_state_g=obs_state_g,
-        m5_state_g=m5_state_g,
-        prev_req_g=prev_req_g,
-        prior_g=prior_g,
-        dt_g=dt_g,
-        sigma_mult_g=sigma_mult_g,
-        probe_sched_g=probe_sched_g,
-        steps=int(train_cfg.steps),
-        k_offset=pre_steps,
-        unpaired_obs=unpaired_obs,
-        guard_mode=train_cfg.guard_mode,
-        is_mech=is_mech_f,
-        is_wired=is_wired_f,
-        device=device,
-        use_bf16=use_bf16,
-        action_seed=ticket.action_seed,
-    )
+    with ExitStack() as roll_stack:
+        if int(train_cfg.tile_axial_c) > 0:
+            roll_stack.enter_context(
+                tiled_policy_context(policy, c_tile=int(train_cfg.tile_axial_c), checkpoint_tiles=False)
+            )
+        (
+            obs_steps,
+            mu_buf,
+            ls_buf,
+            raw_act_buf,
+            std_scale_buf,
+            exec_act_buf,
+            ppo_upd_buf,
+            logp_buf,
+            amask_buf,
+            raw_op_buf,
+            ev_buf,
+            ev_trip_buf,
+            ev_fail_buf,
+            auth_rev_buf,
+            alive_buf,
+            priv_buf,
+            val_buf,
+            last_value,
+            frozen_buf,
+            stuck_buf,
+            ever_tripped,
+            ever_failed,
+            ref_ticks,
+            ref_pair_stats,
+            ref_gram_raw,
+            pair_boundaries,
+        ) = _run_rollout_tick_loop(
+            policy=policy,
+            critic=critic,
+            batch_g=batch_g,
+            st_g=st_g,
+            obs_state_g=obs_state_g,
+            m5_state_g=m5_state_g,
+            prev_req_g=prev_req_g,
+            prior_g=prior_g,
+            dt_g=dt_g,
+            sigma_mult_g=sigma_mult_g,
+            probe_sched_g=probe_sched_g,
+            steps=int(train_cfg.steps),
+            k_offset=pre_steps,
+            unpaired_obs=unpaired_obs,
+            guard_mode=train_cfg.guard_mode,
+            is_mech=is_mech_f,
+            is_wired=is_wired_f,
+            device=device,
+            use_bf16=use_bf16,
+            action_seed=ticket.action_seed,
+            refresh_cache_policy=train_cfg.refresh_cache_policy,
+            cache_time_chunk=eff_cache_tc,
+        )
+
+    rollout_fp = policy_cache_fingerprint(policy)
+    cache_mode: RefreshCachePolicy = train_cfg.refresh_cache_policy
+    if cache_mode == "recompute":
+        refresh_cache: Optional[RefreshStatsCache] = RefreshStatsCache.from_rollout_tensors(
+            policy_mode="recompute",
+            ref_ticks=ref_ticks,
+            boundaries={k: v for k, v in pair_boundaries.items() if k < int(train_cfg.steps)} or {0: pair_boundaries[0]},
+            end_states=pair_boundaries,
+            time_chunk=eff_cache_tc,
+            fingerprint=rollout_fp,
+            init_tick=int(init_m5_state.tick),
+            init_has_ctx=bool(init_m5_state.has_ctx),
+            seq_len=int(train_cfg.steps),
+        )
+    elif ref_pair_stats is not None and ref_gram_raw is not None:
+        refresh_cache = RefreshStatsCache.from_rollout_tensors(
+            policy_mode=cache_mode,
+            ref_ticks=ref_ticks,
+            ref_pair_stats=ref_pair_stats,
+            ref_gram_raw=ref_gram_raw,
+            end_states=pair_boundaries,
+            time_chunk=eff_cache_tc,
+            fingerprint=rollout_fp,
+            init_tick=int(init_m5_state.tick),
+            init_has_ctx=bool(init_m5_state.has_ctx),
+            seq_len=int(train_cfg.steps),
+        )
+    else:
+        refresh_cache = None
 
     return RolloutBuffer(
         obs_seq=stack_obs_v2_steps(obs_steps, dim=1),
@@ -1925,6 +1999,7 @@ def rollout_m5_batch(
         ref_ticks=ref_ticks,
         ref_pair_stats=ref_pair_stats,
         ref_gram_raw=ref_gram_raw,
+        refresh_cache=refresh_cache,
     )
 
 
@@ -1944,51 +2019,42 @@ def _slice_precomputed_pair_gram(
     return (buf.ref_pair_stats[b_sl, r0:r1], buf.ref_gram_raw[b_sl, r0:r1])
 
 
-_CARRY_GRAD_FIELDS: tuple[str, ...] = (
-    "ms_e1",
-    "ms_e2",
-    "gru_h",
-    "cached_edge",
-    "cached_ctx_cv",
-    "cached_ctx_mv",
-)
+def _get_precomputed_pair_gram_for_policy(
+    buf: RolloutBuffer,
+    target_policy: M5Policy,
+    b_sl: slice,
+    t0: int,
+    t1: int,
+) -> Optional[Any]:
+    """Policy-isolated refresh cache lookup respecting `learned_gated` parameter/EMA isolation."""
+    if target_policy.cfg.pair_mem_mode == "learned_gated":
+        if torch.is_grad_enabled():
+            return None
+        if buf.refresh_cache is not None and buf.refresh_cache.matches_policy(target_policy):
+            return buf.refresh_cache.get_chunk(
+                policy=target_policy,
+                obs_seq=buf.obs_seq,
+                b_sl=b_sl,
+                t0=t0,
+                t1=t1,
+                as_fp32=False,
+            )
+        return None
+    if buf.refresh_cache is not None:
+        return buf.refresh_cache.get_chunk(
+            policy=target_policy,
+            obs_seq=buf.obs_seq,
+            b_sl=b_sl,
+            t0=t0,
+            t1=t1,
+            as_fp32=False,
+        )
+    return _slice_precomputed_pair_gram(buf, b_sl, t0, t1)
 
 
 def _make_carry_grad_state(st: M5State) -> tuple[M5State, dict[str, torch.Tensor]]:
-    """Detach `st` and attach `requires_grad_(True)` on differentiable carry tensors for exact chunked BPTT."""
-    carry: dict[str, torch.Tensor] = {
-        name: getattr(st, name).detach().clone().requires_grad_(True) for name in _CARRY_GRAD_FIELDS
-    }
-    st_in = M5State(
-        tick=int(st.tick),
-        has_ctx=bool(st.has_ctx),
-        du_ring=st.du_ring.detach(),
-        pair_fast=st.pair_fast.detach(),
-        u2_fast=st.u2_fast.detach(),
-        y2_fast=st.y2_fast.detach(),
-        pair_slow=st.pair_slow.detach(),
-        u2_slow=st.u2_slow.detach(),
-        y2_slow=st.y2_slow.detach(),
-        pair_excit=st.pair_excit.detach(),
-        u2_excit=st.u2_excit.detach(),
-        y2_excit=st.y2_excit.detach(),
-        excit_count=st.excit_count.detach(),
-        gram_fast=st.gram_fast.detach(),
-        gram_slow=st.gram_slow.detach(),
-        gram_excit=st.gram_excit.detach(),
-        gram_u2_fast=st.gram_u2_fast.detach(),
-        gram_u2_slow=st.gram_u2_slow.detach(),
-        gram_u2_excit=st.gram_u2_excit.detach(),
-        ms_e1=carry["ms_e1"],
-        ms_e2=carry["ms_e2"],
-        gru_h=carry["gru_h"],
-        hist_ring=None if st.hist_ring is None else st.hist_ring.detach(),
-        cached_edge=carry["cached_edge"],
-        cached_ctx_cv=carry["cached_ctx_cv"],
-        cached_ctx_mv=carry["cached_ctx_mv"],
-        cached_edge_proj=None,
-    )
-    return st_in, carry
+    """Detach `st` (preserving ALL fields) and attach `requires_grad_(True)` on all differentiable carry tensors."""
+    return st.make_carry_grad_state()
 
 
 # ==============================================================================
@@ -2004,6 +2070,7 @@ def ppo_update_m5(
     device: torch.device,
     use_bf16: bool,
     policy_module: Optional[nn.Module] = None,
+    step_optimizer: bool = True,
 ) -> dict[str, float]:
     """Run decoupled chunked PPO + EMA-KL + Privileged-Critic GAE + AuxSysID updates over `buf`.
 
@@ -2077,284 +2144,202 @@ def ppo_update_m5(
         {k: v[::g_stride] for k, v in buf.sysid_static.items()},
     )
 
-    # Shape-adaptive micro-batch & time chunking (3-tier edge budget: 12x5 <= 60, 24x10 ~ 240, 48x20 ~ 960)
-    edge_cnt = int(ncv) * int(nmv)
-    is_large_plant = (ncv >= 36) or (nmv >= 16) or (edge_cnt >= 500)
-    is_mid_plant = (not is_large_plant) and (edge_cnt >= 180)
-    if is_large_plant:
-        mb_size = min(ng, max(1, int(train_cfg.micro_batch_48)))
-        tc_size = min(t_len, max(1, int(train_cfg.time_chunk_48)))
-    elif is_mid_plant:
-        mb_mid = max(int(train_cfg.micro_batch_48) * 2, int(train_cfg.micro_batch) // 2)
-        mb_size = min(ng, max(1, min(int(train_cfg.micro_batch), mb_mid)))
-        tc_size = min(t_len, max(1, int(train_cfg.time_chunk)))
-    else:
-        mb_size = min(ng, max(1, int(train_cfg.micro_batch)))
-        tc_size = min(t_len, max(1, int(train_cfg.time_chunk)))
+    mb_size, tc_size = _resolve_micro_batch_and_time_chunk(train_cfg, ng, t_len, ncv, nmv)
     time_ranges = [(t0, min(t_len, t0 + tc_size)) for t0 in range(0, t_len, tc_size)]
 
-    # Precompute EMA anchor (ema_mu, ema_std) ONCE under no_grad reusing cached pair/gram!
+    # Precompute EMA anchor (ema_mu, ema_std) ONCE under no_grad (strictly isolating parameter-dependent caches!)
     s_lo = float(wrapper.cfg.sigma_min)
     s_hi = float(wrapper.cfg.sigma_max)
     ema_mu_all = torch.empty((ng, t_len, nmv), device=device, dtype=torch.float32)
     ema_std_all = torch.empty((ng, t_len, nmv), device=device, dtype=torch.float32)
-    with torch.no_grad():
-        for b0 in range(0, ng, mb_size):
-            b1 = min(ng, b0 + mb_size)
-            b_sl = slice(b0, b1)
-            st_c = _slice_m5_state(buf.init_m5_state, b_sl)
-            for t0, t1 in time_ranges:
-                t_sl = slice(t0, t1)
-                obs_c = _slice_obs_v2_seq(buf.obs_seq, b_sl, t_sl)
-                pg_c = _slice_precomputed_pair_gram(buf, b_sl, t0, t1)
-                with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
-                    emu, els, st_c = ema_policy.forward_sequence(
-                        obs_c,
-                        buf.prior[b_sl],
-                        buf.dt[b_sl],
-                        init_state=st_c,
-                        return_features=False,
-                        precomputed_pair_gram=pg_c,
-                    )
-                ema_mu_all[b_sl, t_sl] = emu.float()
-                ema_std_all[b_sl, t_sl] = torch.exp(els.float()).clamp(s_lo, s_hi)
-
-    # Full-rollout global denominators for exact `(micro_batch, time_chunk)` gradient invariance!
-    ppo_mask_all = valid_mask[:, :, None] * buf.act_mask * buf.ppo_update_mask.to(dtype=torch.float32)
-    kl_mask_all = valid_mask[:, :, None] * buf.act_mask
-    tot_ppo = ppo_mask_all.sum().clamp_min(1.0)
-    tot_kl = kl_mask_all.sum().clamp_min(1.0)
-    tot_valid = valid_mask.sum().clamp_min(1.0)
-
-    valid_u_sum = valid_mask.sum(dim=1)  # (NG,)
-    aux_denoms: dict[str, torch.Tensor] = {
-        "edge": (buf.sysid_static["edge_mask_lin"] * valid_u_sum[:, None, None]).sum().clamp_min(1.0),
-        "coupled": (buf.sysid_static["coupled_mask"] * valid_u_sum[:, None, None]).sum().clamp_min(1.0),
-        "sign_k": (
-            buf.sysid_static["coupled_mask"]
-            * (buf.sysid_static["sign_k"].abs() > 0.5).float()
-            * valid_u_sum[:, None, None]
-        )
-        .sum()
-        .clamp_min(1.0),
-        "cv": (buf.obs_seq.cv_mask * valid_mask[:, :, None]).sum().clamp_min(1.0),
-        "mv": (buf.obs_seq.mv_mask * valid_mask[:, :, None]).sum().clamp_min(1.0),
-    }
-
-    need_feats = bool(train_cfg.use_critic or train_cfg.use_aux_sysid)
-    actor_aux_params = [
-        p for p in (*wrapper.policy.parameters(), *wrapper.aux_heads.parameters()) if p.requires_grad
-    ]
-    critic_params = (
-        [p for p in wrapper.critic.parameters() if p.requires_grad]
-        if (train_cfg.use_critic and wrapper.critic is not None)
-        else []
-    )
-
-    replay_error_max = 0.0
-    last_metrics: dict[str, float] = {}
-    ppo_epochs = max(1, int(train_cfg.ppo_epochs))
-
-    def _compute_chunk_loss(
-        *,
-        b_sl: slice,
-        t_sl: slice,
-        obs_c: ObsV2Step,
-        sys_b: Mapping[str, torch.Tensor],
-        mu_c: torch.Tensor,
-        ls_c: torch.Tensor,
-        feats: Optional[Mapping[str, Any]],
-    ) -> tuple[dict[str, torch.Tensor], float, float]:
-        mu_f = mu_c.float()
-        std_f = torch.exp(ls_c.float()).clamp(s_lo, s_hi)
-
-        raw_act_c = buf.raw_act[b_sl, t_sl]
-        amask_c = buf.act_mask[b_sl, t_sl]
-        valid_c = valid_mask[b_sl, t_sl]
-        ppo_mask_c = valid_c[:, :, None] * amask_c * buf.ppo_update_mask[b_sl, t_sl].to(dtype=torch.float32)
-        kl_mask_c = valid_c[:, :, None] * amask_c
-
-        # Evaluate PPO log-density strictly on pre-clip `raw_act` (on-policy samples gated by `ppo_mask_c`)
-        logp_new = gaussian_logp(raw_act_c, mu_f, std_f, mask=amask_c)
-
-        v_loss_t: Optional[torch.Tensor] = None
-        if train_cfg.use_critic and wrapper.critic is not None and val_targets is not None and feats is not None:
-            v_pred = wrapper.critic(
-                feats["cv_feat"].detach(),
-                feats["mv_feat"].detach(),
-                buf.priv_summary[b_sl, t_sl],
-                cv_mask=obs_c.cv_mask,
-                mv_mask=obs_c.mv_mask,
-            )
-            v_loss_t = critic_huber_loss(v_pred, val_targets[b_sl, t_sl], mask=valid_c, denom=tot_valid)
-
-        aux_loss_t: Optional[torch.Tensor] = None
-        s_ok_c = 0.0
-        s_tot_c = 0.0
-        if train_cfg.use_aux_sysid and feats is not None:
-            # Run edge AuxSysID heads ONCE per refresh segment `(mb, S, C, M, d_edge)` weighted by
-            # exact per-segment valid tick count (algebraically identical to per-tick, 8x faster & leaner!)
-            edge_seg_c = feats["edge_feat_seg"]
-            seg_spans_c = feats["seg_spans"]
-            s_cnt = len(seg_spans_c)
-            seg_w = torch.stack([valid_c[:, ta:tb].sum(dim=1) for (ta, tb) in seg_spans_c], dim=1)  # (mb, S)
-
-            aux_preds = wrapper.aux_heads(edge_seg_c, feats["cv_feat"], feats["mv_feat"])
-            em_lin_s = sys_b["edge_mask_lin"][:, None] * seg_w[:, :, None, None]
-            cm_coup_s = sys_b["coupled_mask"][:, None] * seg_w[:, :, None, None]
-            cv_m_t = obs_c.cv_mask * valid_c[:, :, None]
-            mv_m_t = obs_c.mv_mask * valid_c[:, :, None]
-            chunk_tgts = {
-                "sign_k": sys_b["sign_k"][:, None].expand(-1, s_cnt, -1, -1),
-                "log_abs_k": sys_b["log_abs_k"][:, None].expand(-1, s_cnt, -1, -1),
-                "dead_bin": sys_b["dead_bin"][:, None].expand(-1, s_cnt, -1, -1),
-                "is_coupled": sys_b["is_coupled"][:, None].expand(-1, s_cnt, -1, -1),
-                "is_rhp": sys_b["is_rhp"][:, None].expand(-1, s_cnt, -1, -1),
-                "is_frozen": buf.is_frozen[b_sl, t_sl],
-                "is_integrating": sys_b["is_integrating"][:, None].expand(-1, obs_c.cv_mask.shape[1], -1),
-                "is_stuck": buf.is_stuck[b_sl, t_sl],
-            }
-            aux_out = wrapper.aux_heads.compute_loss(
-                aux_preds,
-                chunk_tgts,
-                edge_mask=em_lin_s,
-                coupled_mask=cm_coup_s,
-                cv_mask=cv_m_t,
-                mv_mask=mv_m_t,
-                denominators=aux_denoms,
-            )
-            aux_loss_t = aux_out["total_loss"]
-            with torch.no_grad():
-                s_w_mask = cm_coup_s * (chunk_tgts["sign_k"].abs() > 0.5).float()
-                s_tot_c = float(s_w_mask.sum().item())
-                if s_tot_c > 0.0:
-                    s_ok_b = ((aux_preds["sign_logit"] >= 0.0) == (chunk_tgts["sign_k"] > 0.0)).float()
-                    s_ok_c = float((s_ok_b * s_w_mask).sum().item())
-
-        loss_d = ppo_dual_clip_ema_kl_loss(
-            logp_new,
-            buf.logp_old[b_sl, t_sl],
-            adv[b_sl, t_sl],
-            mu_f,
-            std_f,
-            ema_mu_all[b_sl, t_sl],
-            ema_std_all[b_sl, t_sl],
-            mask=ppo_mask_c,
-            kl_mask=kl_mask_c,
-            ppo_denom=tot_ppo,
-            kl_denom=tot_kl,
-            clip_eps=train_cfg.clip_eps,
-            dual_clip=train_cfg.dual_clip,
-            beta_kl=train_cfg.beta_kl,
-            ent_coef=train_cfg.ent_coef,
-            aux_loss=aux_loss_t,
-            aux_coef=train_cfg.w_aux,
-            value_loss=v_loss_t,
-            value_coef=train_cfg.w_critic,
-        )
-        return loss_d, s_ok_c, s_tot_c
-
-    for ep in range(ppo_epochs):
-        optimizer.zero_grad(set_to_none=True)
-        acc_total = 0.0
-        acc_pol = 0.0
-        acc_kl = 0.0
-        acc_ent = 0.0
-        acc_clip = 0.0
-        acc_val = 0.0
-        acc_aux = 0.0
-        sign_correct_sum = 0.0
-        sign_total_sum = 0.0
-
-        for b0 in range(0, ng, mb_size):
-            b1 = min(ng, b0 + mb_size)
-            b_sl = slice(b0, b1)
-            sys_b = {k: v[b_sl] for k, v in buf.sysid_static.items()}
-
-            if len(time_ranges) == 1:
-                # Fast single-chunk path: ZERO checkpoint recomputation!
-                t0, t1 = time_ranges[0]
-                t_sl = slice(t0, t1)
-                obs_c = _slice_obs_v2_seq(buf.obs_seq, b_sl, t_sl)
-                pg_c = _slice_precomputed_pair_gram(buf, b_sl, t0, t1)
-                st_in = _slice_m5_state(buf.init_m5_state, b_sl)
-                with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
-                    if need_feats:
-                        mu_c, ls_c, _st_next, feats = policy_call.forward_sequence(
+    tile_c = int(train_cfg.tile_axial_c)
+    with ExitStack() as ppo_stack:
+        if tile_c > 0:
+            ppo_stack.enter_context(tiled_policy_context(ema_policy, c_tile=tile_c, checkpoint_tiles=False))
+            ppo_stack.enter_context(tiled_policy_context(wrapper.policy, c_tile=tile_c))
+        with torch.no_grad():
+            for b0 in range(0, ng, mb_size):
+                b1 = min(ng, b0 + mb_size)
+                b_sl = slice(b0, b1)
+                st_c = buf.init_m5_state.slice_batch(b_sl)
+                for t0, t1 in time_ranges:
+                    t_sl = slice(t0, t1)
+                    obs_c = _slice_obs_v2_seq(buf.obs_seq, b_sl, t_sl)
+                    pg_c = _get_precomputed_pair_gram_for_policy(buf, ema_policy, b_sl, t0, t1)
+                    with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                        emu, els, st_c = ema_policy.forward_sequence(
                             obs_c,
                             buf.prior[b_sl],
                             buf.dt[b_sl],
-                            init_state=st_in,
-                            return_features=True,
-                            expand_edge_feat=False,
-                            precomputed_pair_gram=pg_c,
-                        )
-                    else:
-                        mu_c, ls_c, _st_next = policy_call.forward_sequence(
-                            obs_c,
-                            buf.prior[b_sl],
-                            buf.dt[b_sl],
-                            init_state=st_in,
+                            init_state=st_c,
                             return_features=False,
                             precomputed_pair_gram=pg_c,
                         )
-                        feats = None
-                if ep == 0:
-                    re_val = float((mu_c.float().detach() - buf.mu_old[b_sl, t_sl]).abs().max().item())
-                    if re_val > replay_error_max:
-                        replay_error_max = re_val
-                loss_d, s_ok_c, s_tot_c = _compute_chunk_loss(
-                    b_sl=b_sl, t_sl=t_sl, obs_c=obs_c, sys_b=sys_b, mu_c=mu_c, ls_c=ls_c, feats=feats
+                    ema_mu_all[b_sl, t_sl] = emu.float()
+                    ema_std_all[b_sl, t_sl] = torch.exp(els.float()).clamp(s_lo, s_hi)
+
+        # Full-rollout global denominators for exact `(micro_batch, time_chunk)` gradient invariance!
+        ppo_mask_all = valid_mask[:, :, None] * buf.act_mask * buf.ppo_update_mask.to(dtype=torch.float32)
+        kl_mask_all = valid_mask[:, :, None] * buf.act_mask
+        tot_ppo = ppo_mask_all.sum().clamp_min(1.0)
+        tot_kl = kl_mask_all.sum().clamp_min(1.0)
+        tot_valid = valid_mask.sum().clamp_min(1.0)
+
+        valid_u_sum = valid_mask.sum(dim=1)  # (NG,)
+        aux_denoms: dict[str, torch.Tensor] = {
+            "edge": (buf.sysid_static["edge_mask_lin"] * valid_u_sum[:, None, None]).sum().clamp_min(1.0),
+            "coupled": (buf.sysid_static["coupled_mask"] * valid_u_sum[:, None, None]).sum().clamp_min(1.0),
+            "sign_k": (
+                buf.sysid_static["coupled_mask"]
+                * (buf.sysid_static["sign_k"].abs() > 0.5).float()
+                * valid_u_sum[:, None, None]
+            )
+            .sum()
+            .clamp_min(1.0),
+            "cv": (buf.obs_seq.cv_mask * valid_mask[:, :, None]).sum().clamp_min(1.0),
+            "mv": (buf.obs_seq.mv_mask * valid_mask[:, :, None]).sum().clamp_min(1.0),
+        }
+
+        need_feats = bool(train_cfg.use_critic or train_cfg.use_aux_sysid)
+        actor_aux_params = [
+            p for p in (*wrapper.policy.parameters(), *wrapper.aux_heads.parameters()) if p.requires_grad
+        ]
+        critic_params = (
+            [p for p in wrapper.critic.parameters() if p.requires_grad]
+            if (train_cfg.use_critic and wrapper.critic is not None)
+            else []
+        )
+
+        replay_error_max = 0.0
+        last_metrics: dict[str, float] = {}
+        ppo_epochs = 1 if (not step_optimizer) else max(1, int(train_cfg.ppo_epochs))
+
+        def _compute_chunk_loss(
+            *,
+            b_sl: slice,
+            t_sl: slice,
+            obs_c: ObsV2Step,
+            sys_b: Mapping[str, torch.Tensor],
+            mu_c: torch.Tensor,
+            ls_c: torch.Tensor,
+            feats: Optional[Mapping[str, Any]],
+        ) -> tuple[dict[str, torch.Tensor], float, float]:
+            mu_f = mu_c.float()
+            std_f = torch.exp(ls_c.float()).clamp(s_lo, s_hi)
+
+            raw_act_c = buf.raw_act[b_sl, t_sl]
+            amask_c = buf.act_mask[b_sl, t_sl]
+            valid_c = valid_mask[b_sl, t_sl]
+            ppo_mask_c = valid_c[:, :, None] * amask_c * buf.ppo_update_mask[b_sl, t_sl].to(dtype=torch.float32)
+            kl_mask_c = valid_c[:, :, None] * amask_c
+
+            # Evaluate PPO log-density strictly on pre-clip `raw_act` (on-policy samples gated by `ppo_mask_c`)
+            logp_new = gaussian_logp(raw_act_c, mu_f, std_f, mask=amask_c)
+
+            v_loss_t: Optional[torch.Tensor] = None
+            if train_cfg.use_critic and wrapper.critic is not None and val_targets is not None and feats is not None:
+                v_pred = wrapper.critic(
+                    feats["cv_feat"].detach(),
+                    feats["mv_feat"].detach(),
+                    buf.priv_summary[b_sl, t_sl],
+                    cv_mask=obs_c.cv_mask,
+                    mv_mask=obs_c.mv_mask,
                 )
-                loss_d["total_loss"].backward()
+                v_loss_t = critic_huber_loss(v_pred, val_targets[b_sl, t_sl], mask=valid_c, denom=tot_valid)
 
-                acc_total += float(loss_d["total_loss"].detach().item())
-                acc_pol += float(loss_d["policy_loss"].detach().item())
-                acc_kl += float(loss_d["kl_loss"].detach().item())
-                acc_ent += float(loss_d["entropy"].detach().item())
-                acc_clip += float(loss_d["clip_frac"].detach().item())
-                if "value_loss" in loss_d:
-                    acc_val += float(loss_d["value_loss"].detach().item())
-                if "aux_loss" in loss_d:
-                    acc_aux += float(loss_d["aux_loss"].detach().item())
-                sign_correct_sum += s_ok_c
-                sign_total_sum += s_tot_c
-            else:
-                # Multi-time-chunk exact reverse-mode checkpointed BPTT: O(tc_size) VRAM with ZERO truncation bias!
-                boundary_states: list[M5State] = [_slice_m5_state(buf.init_m5_state, b_sl)]
+            aux_loss_t: Optional[torch.Tensor] = None
+            s_ok_c = 0.0
+            s_tot_c = 0.0
+            if train_cfg.use_aux_sysid and feats is not None:
+                # Run edge AuxSysID heads ONCE per refresh segment `(mb, S, C, M, d_edge)` weighted by
+                # exact per-segment valid tick count (algebraically identical to per-tick, 8x faster & leaner!)
+                edge_seg_c = feats["edge_feat_seg"]
+                seg_spans_c = feats["seg_spans"]
+                s_cnt = len(seg_spans_c)
+                seg_w = torch.stack([valid_c[:, ta:tb].sum(dim=1) for (ta, tb) in seg_spans_c], dim=1)  # (mb, S)
+
+                aux_preds = wrapper.aux_heads(edge_seg_c, feats["cv_feat"], feats["mv_feat"])
+                em_lin_s = sys_b["edge_mask_lin"][:, None] * seg_w[:, :, None, None]
+                cm_coup_s = sys_b["coupled_mask"][:, None] * seg_w[:, :, None, None]
+                cv_m_t = obs_c.cv_mask * valid_c[:, :, None]
+                mv_m_t = obs_c.mv_mask * valid_c[:, :, None]
+                chunk_tgts = {
+                    "sign_k": sys_b["sign_k"][:, None].expand(-1, s_cnt, -1, -1),
+                    "log_abs_k": sys_b["log_abs_k"][:, None].expand(-1, s_cnt, -1, -1),
+                    "dead_bin": sys_b["dead_bin"][:, None].expand(-1, s_cnt, -1, -1),
+                    "is_coupled": sys_b["is_coupled"][:, None].expand(-1, s_cnt, -1, -1),
+                    "is_rhp": sys_b["is_rhp"][:, None].expand(-1, s_cnt, -1, -1),
+                    "is_frozen": buf.is_frozen[b_sl, t_sl],
+                    "is_integrating": sys_b["is_integrating"][:, None].expand(-1, obs_c.cv_mask.shape[1], -1),
+                    "is_stuck": buf.is_stuck[b_sl, t_sl],
+                }
+                aux_out = wrapper.aux_heads.compute_loss(
+                    aux_preds,
+                    chunk_tgts,
+                    edge_mask=em_lin_s,
+                    coupled_mask=cm_coup_s,
+                    cv_mask=cv_m_t,
+                    mv_mask=mv_m_t,
+                    denominators=aux_denoms,
+                )
+                aux_loss_t = aux_out["total_loss"]
                 with torch.no_grad():
-                    st_cur = boundary_states[0]
-                    for ci in range(len(time_ranges) - 1):
-                        t0, t1 = time_ranges[ci]
-                        obs_c = _slice_obs_v2_seq(buf.obs_seq, b_sl, slice(t0, t1))
-                        pg_c = _slice_precomputed_pair_gram(buf, b_sl, t0, t1)
-                        with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
-                            _m_tmp, _l_tmp, st_cur = policy_call.forward_sequence(
-                                obs_c,
-                                buf.prior[b_sl],
-                                buf.dt[b_sl],
-                                init_state=st_cur,
-                                return_features=False,
-                                precomputed_pair_gram=pg_c,
-                            )
-                        st_cur = st_cur.detach()
-                        boundary_states.append(st_cur)
+                    s_w_mask = cm_coup_s * (chunk_tgts["sign_k"].abs() > 0.5).float()
+                    s_tot_c = float(s_w_mask.sum().item())
+                    if s_tot_c > 0.0:
+                        s_ok_b = ((aux_preds["sign_logit"] >= 0.0) == (chunk_tgts["sign_k"] > 0.0)).float()
+                        s_ok_c = float((s_ok_b * s_w_mask).sum().item())
 
-                d_carry_next: Optional[dict[str, Optional[torch.Tensor]]] = None
-                for ci in range(len(time_ranges) - 1, -1, -1):
-                    t0, t1 = time_ranges[ci]
+            loss_d = ppo_dual_clip_ema_kl_loss(
+                logp_new,
+                buf.logp_old[b_sl, t_sl],
+                adv[b_sl, t_sl],
+                mu_f,
+                std_f,
+                ema_mu_all[b_sl, t_sl],
+                ema_std_all[b_sl, t_sl],
+                mask=ppo_mask_c,
+                kl_mask=kl_mask_c,
+                ppo_denom=tot_ppo,
+                kl_denom=tot_kl,
+                clip_eps=train_cfg.clip_eps,
+                dual_clip=train_cfg.dual_clip,
+                beta_kl=train_cfg.beta_kl,
+                ent_coef=train_cfg.ent_coef,
+                aux_loss=aux_loss_t,
+                aux_coef=train_cfg.w_aux,
+                value_loss=v_loss_t,
+                value_coef=train_cfg.w_critic,
+            )
+            return loss_d, s_ok_c, s_tot_c
+
+        for ep in range(ppo_epochs):
+            optimizer.zero_grad(set_to_none=True)
+            acc_total = 0.0
+            acc_pol = 0.0
+            acc_kl = 0.0
+            acc_ent = 0.0
+            acc_clip = 0.0
+            acc_val = 0.0
+            acc_aux = 0.0
+            sign_correct_sum = 0.0
+            sign_total_sum = 0.0
+
+            for b0 in range(0, ng, mb_size):
+                b1 = min(ng, b0 + mb_size)
+                b_sl = slice(b0, b1)
+                sys_b = {k: v[b_sl] for k, v in buf.sysid_static.items()}
+
+                if len(time_ranges) == 1:
+                    # Fast single-chunk path: ZERO checkpoint recomputation!
+                    t0, t1 = time_ranges[0]
                     t_sl = slice(t0, t1)
                     obs_c = _slice_obs_v2_seq(buf.obs_seq, b_sl, t_sl)
-                    pg_c = _slice_precomputed_pair_gram(buf, b_sl, t0, t1)
-                    if ci > 0:
-                        st_in, carry_in = _make_carry_grad_state(boundary_states[ci])
-                    else:
-                        st_in = boundary_states[0]
-                        carry_in = {}
-
+                    pg_c = _get_precomputed_pair_gram_for_policy(buf, wrapper.policy, b_sl, t0, t1)
+                    st_in = buf.init_m5_state.slice_batch(b_sl)
                     with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
                         if need_feats:
-                            mu_c, ls_c, st_next, feats = policy_call.forward_sequence(
+                            mu_c, ls_c, _st_next, feats = policy_call.forward_sequence(
                                 obs_c,
                                 buf.prior[b_sl],
                                 buf.dt[b_sl],
@@ -2364,7 +2349,7 @@ def ppo_update_m5(
                                 precomputed_pair_gram=pg_c,
                             )
                         else:
-                            mu_c, ls_c, st_next = policy_call.forward_sequence(
+                            mu_c, ls_c, _st_next = policy_call.forward_sequence(
                                 obs_c,
                                 buf.prior[b_sl],
                                 buf.dt[b_sl],
@@ -2373,31 +2358,14 @@ def ppo_update_m5(
                                 precomputed_pair_gram=pg_c,
                             )
                             feats = None
-
                     if ep == 0:
                         re_val = float((mu_c.float().detach() - buf.mu_old[b_sl, t_sl]).abs().max().item())
                         if re_val > replay_error_max:
                             replay_error_max = re_val
-
                     loss_d, s_ok_c, s_tot_c = _compute_chunk_loss(
                         b_sl=b_sl, t_sl=t_sl, obs_c=obs_c, sys_b=sys_b, mu_c=mu_c, ls_c=ls_c, feats=feats
                     )
-                    obj = loss_d["total_loss"]
-                    if d_carry_next is not None:
-                        for cname, g_next in d_carry_next.items():
-                            if g_next is not None:
-                                t_out = getattr(st_next, cname)
-                                if t_out.requires_grad:
-                                    obj = obj + (t_out.float() * g_next.float()).sum()
-                    obj.backward()
-
-                    if ci > 0:
-                        d_carry_next = {
-                            cname: (t_in.grad.detach() if t_in.grad is not None else None)
-                            for cname, t_in in carry_in.items()
-                        }
-                    else:
-                        d_carry_next = None
+                    loss_d["total_loss"].backward()
 
                     acc_total += float(loss_d["total_loss"].detach().item())
                     acc_pol += float(loss_d["policy_loss"].detach().item())
@@ -2410,38 +2378,133 @@ def ppo_update_m5(
                         acc_aux += float(loss_d["aux_loss"].detach().item())
                     sign_correct_sum += s_ok_c
                     sign_total_sum += s_tot_c
+                else:
+                    # Multi-time-chunk exact reverse-mode checkpointed BPTT: O(tc_size) VRAM with ZERO truncation bias!
+                    boundary_states: list[M5State] = [buf.init_m5_state.slice_batch(b_sl)]
+                    with torch.no_grad():
+                        st_cur = boundary_states[0]
+                        for ci in range(len(time_ranges) - 1):
+                            t0, t1 = time_ranges[ci]
+                            obs_c = _slice_obs_v2_seq(buf.obs_seq, b_sl, slice(t0, t1))
+                            pg_c = _get_precomputed_pair_gram_for_policy(buf, wrapper.policy, b_sl, t0, t1)
+                            with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                                _m_tmp, _l_tmp, st_cur = policy_call.forward_sequence(
+                                    obs_c,
+                                    buf.prior[b_sl],
+                                    buf.dt[b_sl],
+                                    init_state=st_cur,
+                                    return_features=False,
+                                    precomputed_pair_gram=pg_c,
+                                )
+                            st_cur = st_cur.detach()
+                            boundary_states.append(st_cur)
 
-        # Clip policy+aux_heads and detached privileged critic independently so large initial
-        # value-function targets never starve policy or AuxSysID gradients.
-        grad_norm_t = torch.nn.utils.clip_grad_norm_(actor_aux_params, float(train_cfg.grad_clip))
-        grad_norm_f = float(grad_norm_t.item()) if isinstance(grad_norm_t, torch.Tensor) else float(grad_norm_t)
-        critic_gn_ok = True
-        if critic_params:
-            c_gn_t = torch.nn.utils.clip_grad_norm_(critic_params, float(train_cfg.grad_clip))
-            c_gn_f = float(c_gn_t.item()) if isinstance(c_gn_t, torch.Tensor) else float(c_gn_t)
-            critic_gn_ok = math.isfinite(c_gn_f)
-        if math.isfinite(grad_norm_f) and critic_gn_ok:
-            optimizer.step()
-            update_ema(ema_policy, wrapper.policy, tau=train_cfg.ema_tau)
-        optimizer.zero_grad(set_to_none=True)
+                    d_carry_next: Optional[dict[str, Optional[torch.Tensor]]] = None
+                    for ci in range(len(time_ranges) - 1, -1, -1):
+                        t0, t1 = time_ranges[ci]
+                        t_sl = slice(t0, t1)
+                        obs_c = _slice_obs_v2_seq(buf.obs_seq, b_sl, t_sl)
+                        pg_c = _get_precomputed_pair_gram_for_policy(buf, wrapper.policy, b_sl, t0, t1)
+                        if ci > 0:
+                            st_in, carry_in = _make_carry_grad_state(boundary_states[ci])
+                        else:
+                            st_in = boundary_states[0]
+                            carry_in = {}
 
-        last_metrics = {
-            "loss_total": acc_total,
-            "policy_loss": acc_pol,
-            "kl_ema": acc_kl,
-            "entropy": acc_ent,
-            "clip_frac": acc_clip,
-            "critic_loss": acc_val,
-            "aux_loss": acc_aux,
-            "aux_sign_acc": (sign_correct_sum / sign_total_sum) if sign_total_sum > 0.0 else float("nan"),
-            "prior_known_rate": float(prior_aux_diag["prior_known_rate"]),
-            "aux_supervisable_rate": float(prior_aux_diag["aux_supervisable_rate"]),
-            "aux_comparable_edges": float(prior_aux_diag["aux_comparable_edges"]),
-            "aux_prior_conflict_rate": float(prior_aux_diag["aux_prior_conflict_rate"]),
-            "grad_norm": grad_norm_f,
-            "adv_rms": float(adv_out["adv_rms"].item()),
-            "replay_error": replay_error_max,
-        }
+                        with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                            if need_feats:
+                                mu_c, ls_c, st_next, feats = policy_call.forward_sequence(
+                                    obs_c,
+                                    buf.prior[b_sl],
+                                    buf.dt[b_sl],
+                                    init_state=st_in,
+                                    return_features=True,
+                                    expand_edge_feat=False,
+                                    precomputed_pair_gram=pg_c,
+                                )
+                            else:
+                                mu_c, ls_c, st_next = policy_call.forward_sequence(
+                                    obs_c,
+                                    buf.prior[b_sl],
+                                    buf.dt[b_sl],
+                                    init_state=st_in,
+                                    return_features=False,
+                                    precomputed_pair_gram=pg_c,
+                                )
+                                feats = None
+
+                        if ep == 0:
+                            re_val = float((mu_c.float().detach() - buf.mu_old[b_sl, t_sl]).abs().max().item())
+                            if re_val > replay_error_max:
+                                replay_error_max = re_val
+
+                        loss_d, s_ok_c, s_tot_c = _compute_chunk_loss(
+                            b_sl=b_sl, t_sl=t_sl, obs_c=obs_c, sys_b=sys_b, mu_c=mu_c, ls_c=ls_c, feats=feats
+                        )
+                        obj = loss_d["total_loss"]
+                        if d_carry_next is not None:
+                            for cname, g_next in d_carry_next.items():
+                                if g_next is not None:
+                                    t_out = st_next.get_nested_tensor(cname)
+                                    if t_out is not None and t_out.requires_grad:
+                                        obj = obj + (t_out.float() * g_next.float()).sum()
+                        obj.backward()
+
+                        if ci > 0:
+                            d_carry_next = {
+                                cname: (t_in.grad.detach() if t_in.grad is not None else None)
+                                for cname, t_in in carry_in.items()
+                            }
+                        else:
+                            d_carry_next = None
+
+                        acc_total += float(loss_d["total_loss"].detach().item())
+                        acc_pol += float(loss_d["policy_loss"].detach().item())
+                        acc_kl += float(loss_d["kl_loss"].detach().item())
+                        acc_ent += float(loss_d["entropy"].detach().item())
+                        acc_clip += float(loss_d["clip_frac"].detach().item())
+                        if "value_loss" in loss_d:
+                            acc_val += float(loss_d["value_loss"].detach().item())
+                        if "aux_loss" in loss_d:
+                            acc_aux += float(loss_d["aux_loss"].detach().item())
+                        sign_correct_sum += s_ok_c
+                        sign_total_sum += s_tot_c
+
+            if step_optimizer:
+                # Clip policy+aux_heads and detached privileged critic independently so large initial
+                # value-function targets never starve policy or AuxSysID gradients.
+                grad_norm_t = torch.nn.utils.clip_grad_norm_(actor_aux_params, float(train_cfg.grad_clip))
+                grad_norm_f = float(grad_norm_t.item()) if isinstance(grad_norm_t, torch.Tensor) else float(grad_norm_t)
+                critic_gn_ok = True
+                if critic_params:
+                    c_gn_t = torch.nn.utils.clip_grad_norm_(critic_params, float(train_cfg.grad_clip))
+                    c_gn_f = float(c_gn_t.item()) if isinstance(c_gn_t, torch.Tensor) else float(c_gn_t)
+                    critic_gn_ok = math.isfinite(c_gn_f)
+                if math.isfinite(grad_norm_f) and critic_gn_ok:
+                    optimizer.step()
+                    update_ema(ema_policy, wrapper.policy, tau=train_cfg.ema_tau)
+                optimizer.zero_grad(set_to_none=True)
+            else:
+                grad_sq = sum(float(p.grad.detach().float().pow(2).sum().item()) for p in actor_aux_params if p.grad is not None)
+                grad_norm_f = math.sqrt(grad_sq)
+
+            last_metrics = {
+                "loss_total": acc_total,
+                "policy_loss": acc_pol,
+                "kl_ema": acc_kl,
+                "entropy": acc_ent,
+                "clip_frac": acc_clip,
+                "critic_loss": acc_val,
+                "aux_loss": acc_aux,
+                "aux_sign_acc": (sign_correct_sum / sign_total_sum) if sign_total_sum > 0.0 else float("nan"),
+                "prior_known_rate": float(prior_aux_diag["prior_known_rate"]),
+                "aux_supervisable_rate": float(prior_aux_diag["aux_supervisable_rate"]),
+                "aux_comparable_edges": float(prior_aux_diag["aux_comparable_edges"]),
+                "aux_prior_conflict_rate": float(prior_aux_diag["aux_prior_conflict_rate"]),
+                "grad_norm": grad_norm_f,
+                "adv_rms": float(adv_out["adv_rms"].item()),
+                "replay_error": replay_error_max,
+            }
 
     return last_metrics
 
@@ -2722,6 +2785,8 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
     ema_policy = M5Policy(m5_cfg).to(device)
     ema_policy.load_state_dict(wrapper.policy.state_dict(), strict=True)
     ema_policy.eval()
+    wrapper.policy._cache_ema_tag = "online"  # type: ignore[attr-defined]
+    ema_policy._cache_ema_tag = "ema"  # type: ignore[attr-defined]
 
     optimizer = torch.optim.AdamW(
         wrapper.parameters(),
@@ -3065,6 +3130,8 @@ def calibrate_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
     wrapper = M5TrainWrapper(m5_cfg, priv_dim=PRIV_DIM_V5, use_critic=train_cfg.use_critic).to(device)
     ema_policy = M5Policy(m5_cfg).to(device)
     ema_policy.load_state_dict(wrapper.policy.state_dict(), strict=True)
+    wrapper.policy._cache_ema_tag = "online"  # type: ignore[attr-defined]
+    ema_policy._cache_ema_tag = "ema"  # type: ignore[attr-defined]
     optimizer = torch.optim.AdamW(wrapper.parameters(), lr=float(train_cfg.lr), weight_decay=float(train_cfg.weight_decay))
     policy_compiled: nn.Module = wrapper.policy
     if train_cfg.compile and hasattr(torch, "compile"):

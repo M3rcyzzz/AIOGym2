@@ -643,33 +643,69 @@ class LearnedPairState:
             gram_u2_excit=_z(self.gram_u2_excit),
         )
 
+    def reset_masked(self, reset_b: torch.Tensor) -> LearnedPairState:
+        """Canonical alias for `reset_mask`."""
+        return self.reset_mask(reset_b)
+
+    def to(
+        self,
+        device: Optional[torch.device | str] = None,
+        dtype: Optional[torch.dtype] = None,
+        *,
+        non_blocking: bool = False,
+    ) -> LearnedPairState:
+        def _mv(t: torch.Tensor) -> torch.Tensor:
+            if device is None and dtype is None:
+                return t
+            return t.to(device=device, dtype=dtype, non_blocking=non_blocking)
+
+        return LearnedPairState.from_tuple(tuple(_mv(t) for t in self.to_tuple()))
+
     def __getitem__(self, sl: Any) -> LearnedPairState:
-        return LearnedPairState(
-            z_u=self.z_u[sl],
-            pair_mem=self.pair_mem[sl],
-            pair_u2=self.pair_u2[sl],
-            pair_y2=self.pair_y2[sl],
-            gram_fast=self.gram_fast[sl],
-            gram_slow=self.gram_slow[sl],
-            gram_excit=self.gram_excit[sl],
-            gram_u2_fast=self.gram_u2_fast[sl],
-            gram_u2_slow=self.gram_u2_slow[sl],
-            gram_u2_excit=self.gram_u2_excit[sl],
+        return LearnedPairState.from_tuple(tuple(t[sl] for t in self.to_tuple()))
+
+    def index_select(self, indices: torch.Tensor, dim: int = 0) -> LearnedPairState:
+        idx_cpu_or_dev = indices.to(dtype=torch.long)
+        return LearnedPairState.from_tuple(
+            tuple(t.index_select(dim, idx_cpu_or_dev.to(device=t.device)) for t in self.to_tuple())
         )
 
+    def slice_batch(self, sl: Any) -> LearnedPairState:
+        if isinstance(sl, torch.Tensor):
+            return self.index_select(sl, dim=0)
+        if isinstance(sl, (list, tuple)):
+            return self.index_select(torch.as_tensor(sl, dtype=torch.long), dim=0)
+        return self[sl]
+
     def repeat_interleave(self, repeats: int, dim: int = 0) -> LearnedPairState:
-        return LearnedPairState(
-            z_u=self.z_u.repeat_interleave(repeats, dim=dim).clone(),
-            pair_mem=self.pair_mem.repeat_interleave(repeats, dim=dim).clone(),
-            pair_u2=self.pair_u2.repeat_interleave(repeats, dim=dim).clone(),
-            pair_y2=self.pair_y2.repeat_interleave(repeats, dim=dim).clone(),
-            gram_fast=self.gram_fast.repeat_interleave(repeats, dim=dim).clone(),
-            gram_slow=self.gram_slow.repeat_interleave(repeats, dim=dim).clone(),
-            gram_excit=self.gram_excit.repeat_interleave(repeats, dim=dim).clone(),
-            gram_u2_fast=self.gram_u2_fast.repeat_interleave(repeats, dim=dim).clone(),
-            gram_u2_slow=self.gram_u2_slow.repeat_interleave(repeats, dim=dim).clone(),
-            gram_u2_excit=self.gram_u2_excit.repeat_interleave(repeats, dim=dim).clone(),
+        return LearnedPairState.from_tuple(
+            tuple(t.repeat_interleave(repeats, dim=dim).clone() for t in self.to_tuple())
         )
+
+    @classmethod
+    def cat_batch(cls, states: Sequence[LearnedPairState], dim: int = 0) -> LearnedPairState:
+        if not states:
+            raise ValueError("LearnedPairState.cat_batch requires at least one state")
+        tuples = [s.to_tuple() for s in states]
+        return cls.from_tuple(tuple(torch.cat([tp[i] for tp in tuples], dim=dim) for i in range(len(tuples[0]))))
+
+    def clear_short_term_context(self) -> LearnedPairState:
+        """Zero short-term lagged MV trace `z_u` while preserving persistent pair/gram beliefs."""
+        return LearnedPairState(
+            z_u=torch.zeros_like(self.z_u),
+            pair_mem=self.pair_mem.detach().clone(),
+            pair_u2=self.pair_u2.detach().clone(),
+            pair_y2=self.pair_y2.detach().clone(),
+            gram_fast=self.gram_fast.detach().clone(),
+            gram_slow=self.gram_slow.detach().clone(),
+            gram_excit=self.gram_excit.detach().clone(),
+            gram_u2_fast=self.gram_u2_fast.detach().clone(),
+            gram_u2_slow=self.gram_u2_slow.detach().clone(),
+            gram_u2_excit=self.gram_u2_excit.detach().clone(),
+        )
+
+    def memory_bytes(self) -> int:
+        return sum(int(t.numel()) * int(t.element_size()) for t in self.to_tuple())
 
     def normalized_pair_corr(self, eps: float = 0.002) -> torch.Tensor:
         """Return normalized excitation-gated pair correlation `(B, C, M, 2, K_mem)` in `[-1, 1]`."""
