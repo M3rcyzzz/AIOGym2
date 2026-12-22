@@ -28,6 +28,8 @@ from hflash.protocol.obs import Obs, PublicSpec
 WIRED_PUBLIC_OBS_REQUIRED_KEYS: tuple[str, ...] = (
     "mv_write_auth",
     "mv_write_window_open",
+    "mv_confirmed",
+    "mv_issue_eligible",
     "mv_ach_same_dim",
     "mv_write_point_pos",
     "mv_write_point_lo",
@@ -751,10 +753,15 @@ class AIOM4PublicController:
             mv_w_auth = _to_tensor(mv_w_auth_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2).clamp(0.0, 1.0)
             write_auth = write_auth * mv_w_auth
         write_auth_mask = write_auth > 0.5
-        mv_w_win_raw = obs.get("mv_write_window_open")
-        if mv_w_win_raw is not None:
-            mv_w_win = _to_tensor(mv_w_win_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2)
-            write_auth_mask = write_auth_mask & (mv_w_win > 0.5)
+        mv_issue_raw = obs.get("mv_issue_eligible")
+        if mv_issue_raw is not None:
+            mv_issue = _to_tensor(mv_issue_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+            write_auth_mask = write_auth_mask & (mv_issue > 0.5)
+        else:
+            mv_w_win_raw = obs.get("mv_write_window_open")
+            if mv_w_win_raw is not None:
+                mv_w_win = _to_tensor(mv_w_win_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+                write_auth_mask = write_auth_mask & (mv_w_win > 0.5)
         ok_mv = mv_mask
         if self.obs_contract.mv_mode_encoding == "per_channel_kind" and obs.get("mv_kind_code") is not None:
             role_mv = (
@@ -857,11 +864,22 @@ class AIOM4PublicController:
             )
         a_f64 = action.to(device=dev, dtype=f64).clamp(-1.0, 1.0)
         raw_delta = a_f64 * mv_slew
-        eff_delta = torch.minimum(torch.maximum(raw_delta, mv_lo - mv_pos), mv_hi - mv_pos)
-        eff_delta = torch.clamp(eff_delta, -mv_slew, mv_slew)
+        if use_wired_wp:
+            up_avail = torch.minimum((mv_hi - mv_pos).clamp_min(0.0), mv_slew)
+            dn_avail = torch.minimum((mv_pos - mv_lo).clamp_min(0.0), mv_slew)
+            eff_delta = torch.where(
+                raw_delta >= 0.0,
+                torch.minimum(raw_delta, up_avail),
+                torch.maximum(raw_delta, -dn_avail),
+            )
+        else:
+            eff_delta = torch.minimum(torch.maximum(raw_delta, mv_lo - mv_pos), mv_hi - mv_pos)
+            eff_delta = torch.clamp(eff_delta, -mv_slew, mv_slew)
         safe_nom = mv_slew_nom.clamp_min(1e-12)
         valid = write_auth_mask.to(device=dev, dtype=torch.bool) & (mv_slew_nom > 1e-12)
         clipped = torch.where(valid, (eff_delta / safe_nom).clamp(-1.0, 1.0), torch.zeros_like(eff_delta))
+        if use_wired_wp:
+            clipped = torch.where(clipped.abs() <= 1e-6, torch.zeros_like(clipped), clipped)
         return torch.nan_to_num(clipped, nan=0.0, posinf=1.0, neginf=-1.0).to(dtype=action.dtype)
 
     @torch.no_grad()
