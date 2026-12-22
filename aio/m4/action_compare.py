@@ -44,9 +44,12 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+import hashlib
+import json
 import math
 import random
 from typing import Any, Literal, Mapping, Optional, Sequence, Union
+import warnings
 
 import torch
 
@@ -60,7 +63,9 @@ from aio.m4.obs_v2 import (
     ObsV2Step,
     build_obs_v2_from_public_obs,
     init_obs_v2_state,
+    stack_obs_v2_steps,
 )
+from aio.m4.temporal_v5 import LearnedPairState
 from hflash.core.step import observe as hflash_observe
 from hflash.core.step import step as hflash_step
 from hflash.core.types import L_FAIL, ProcessBatch, SimState
@@ -214,107 +219,67 @@ def _cat_obs_v2_steps(steps: Sequence[ObsV2Step], device: torch.device) -> ObsV2
 
 
 def _select_m5_state(st: M5State, idx: torch.Tensor) -> M5State:
-    idx_dev = idx.to(device=st.du_ring.device, dtype=torch.long)
-    return M5State(
-        tick=int(st.tick),
-        has_ctx=bool(st.has_ctx),
-        du_ring=st.du_ring[idx_dev].detach().clone(),
-        pair_fast=st.pair_fast[idx_dev].detach().clone(),
-        u2_fast=st.u2_fast[idx_dev].detach().clone(),
-        y2_fast=st.y2_fast[idx_dev].detach().clone(),
-        pair_slow=st.pair_slow[idx_dev].detach().clone(),
-        u2_slow=st.u2_slow[idx_dev].detach().clone(),
-        y2_slow=st.y2_slow[idx_dev].detach().clone(),
-        pair_excit=st.pair_excit[idx_dev].detach().clone(),
-        u2_excit=st.u2_excit[idx_dev].detach().clone(),
-        y2_excit=st.y2_excit[idx_dev].detach().clone(),
-        excit_count=st.excit_count[idx_dev].detach().clone(),
-        gram_fast=st.gram_fast[idx_dev].detach().clone(),
-        gram_slow=st.gram_slow[idx_dev].detach().clone(),
-        gram_excit=st.gram_excit[idx_dev].detach().clone(),
-        gram_u2_fast=st.gram_u2_fast[idx_dev].detach().clone(),
-        gram_u2_slow=st.gram_u2_slow[idx_dev].detach().clone(),
-        gram_u2_excit=st.gram_u2_excit[idx_dev].detach().clone(),
-        ms_e1=st.ms_e1[idx_dev].detach().clone(),
-        ms_e2=st.ms_e2[idx_dev].detach().clone(),
-        gru_h=st.gru_h[idx_dev].detach().clone(),
-        hist_ring=None if st.hist_ring is None else st.hist_ring[idx_dev].detach().clone(),
-        cached_edge=st.cached_edge[idx_dev].detach().clone(),
-        cached_ctx_cv=st.cached_ctx_cv[idx_dev].detach().clone(),
-        cached_ctx_mv=st.cached_ctx_mv[idx_dev].detach().clone(),
-        cached_edge_proj=None,
-    )
+    out = st.detach().index_select(idx, dim=0).clone()
+    out.cached_edge_proj = None
+    return out
 
 
 def _m5_state_to(st: M5State, device: Union[str, torch.device]) -> M5State:
-    dev = torch.device(device)
-    return M5State(
-        tick=int(st.tick),
-        has_ctx=bool(st.has_ctx),
-        du_ring=st.du_ring.detach().to(device=dev).clone(),
-        pair_fast=st.pair_fast.detach().to(device=dev).clone(),
-        u2_fast=st.u2_fast.detach().to(device=dev).clone(),
-        y2_fast=st.y2_fast.detach().to(device=dev).clone(),
-        pair_slow=st.pair_slow.detach().to(device=dev).clone(),
-        u2_slow=st.u2_slow.detach().to(device=dev).clone(),
-        y2_slow=st.y2_slow.detach().to(device=dev).clone(),
-        pair_excit=st.pair_excit.detach().to(device=dev).clone(),
-        u2_excit=st.u2_excit.detach().to(device=dev).clone(),
-        y2_excit=st.y2_excit.detach().to(device=dev).clone(),
-        excit_count=st.excit_count.detach().to(device=dev).clone(),
-        gram_fast=st.gram_fast.detach().to(device=dev).clone(),
-        gram_slow=st.gram_slow.detach().to(device=dev).clone(),
-        gram_excit=st.gram_excit.detach().to(device=dev).clone(),
-        gram_u2_fast=st.gram_u2_fast.detach().to(device=dev).clone(),
-        gram_u2_slow=st.gram_u2_slow.detach().to(device=dev).clone(),
-        gram_u2_excit=st.gram_u2_excit.detach().to(device=dev).clone(),
-        ms_e1=st.ms_e1.detach().to(device=dev).clone(),
-        ms_e2=st.ms_e2.detach().to(device=dev).clone(),
-        gru_h=st.gru_h.detach().to(device=dev).clone(),
-        hist_ring=None if st.hist_ring is None else st.hist_ring.detach().to(device=dev).clone(),
-        cached_edge=st.cached_edge.detach().to(device=dev).clone(),
-        cached_ctx_cv=st.cached_ctx_cv.detach().to(device=dev).clone(),
-        cached_ctx_mv=st.cached_ctx_mv.detach().to(device=dev).clone(),
-        cached_edge_proj=None,
-    )
+    out = st.detach().to(device=torch.device(device)).clone()
+    out.cached_edge_proj = None
+    return out
 
 
 def _cat_m5_states(states: Sequence[M5State], device: torch.device) -> M5State:
-    first = states[0]
-    has_hist = first.hist_ring is not None
-    return M5State(
-        tick=int(first.tick),
-        has_ctx=bool(first.has_ctx),
-        du_ring=torch.cat([s.du_ring.detach() for s in states], dim=0).to(device=device),
-        pair_fast=torch.cat([s.pair_fast.detach() for s in states], dim=0).to(device=device),
-        u2_fast=torch.cat([s.u2_fast.detach() for s in states], dim=0).to(device=device),
-        y2_fast=torch.cat([s.y2_fast.detach() for s in states], dim=0).to(device=device),
-        pair_slow=torch.cat([s.pair_slow.detach() for s in states], dim=0).to(device=device),
-        u2_slow=torch.cat([s.u2_slow.detach() for s in states], dim=0).to(device=device),
-        y2_slow=torch.cat([s.y2_slow.detach() for s in states], dim=0).to(device=device),
-        pair_excit=torch.cat([s.pair_excit.detach() for s in states], dim=0).to(device=device),
-        u2_excit=torch.cat([s.u2_excit.detach() for s in states], dim=0).to(device=device),
-        y2_excit=torch.cat([s.y2_excit.detach() for s in states], dim=0).to(device=device),
-        excit_count=torch.cat([s.excit_count.detach() for s in states], dim=0).to(device=device),
-        gram_fast=torch.cat([s.gram_fast.detach() for s in states], dim=0).to(device=device),
-        gram_slow=torch.cat([s.gram_slow.detach() for s in states], dim=0).to(device=device),
-        gram_excit=torch.cat([s.gram_excit.detach() for s in states], dim=0).to(device=device),
-        gram_u2_fast=torch.cat([s.gram_u2_fast.detach() for s in states], dim=0).to(device=device),
-        gram_u2_slow=torch.cat([s.gram_u2_slow.detach() for s in states], dim=0).to(device=device),
-        gram_u2_excit=torch.cat([s.gram_u2_excit.detach() for s in states], dim=0).to(device=device),
-        ms_e1=torch.cat([s.ms_e1.detach() for s in states], dim=0).to(device=device),
-        ms_e2=torch.cat([s.ms_e2.detach() for s in states], dim=0).to(device=device),
-        gru_h=torch.cat([s.gru_h.detach() for s in states], dim=0).to(device=device),
-        hist_ring=(
-            torch.cat([s.hist_ring.detach() for s in states if s.hist_ring is not None], dim=0).to(device=device)
-            if has_hist
-            else None
-        ),
-        cached_edge=torch.cat([s.cached_edge.detach() for s in states], dim=0).to(device=device),
-        cached_ctx_cv=torch.cat([s.cached_ctx_cv.detach() for s in states], dim=0).to(device=device),
-        cached_ctx_mv=torch.cat([s.cached_ctx_mv.detach() for s in states], dim=0).to(device=device),
-        cached_edge_proj=None,
-    )
+    detached = [s.detach() for s in states]
+    out = M5State.cat_batch(detached, dim=0, strict_tick=False).to(device=device)
+    out.cached_edge_proj = None
+    return out
+
+
+def compute_policy_fingerprint(policy: M5Policy) -> str:
+    """Compute deterministic SHA-256 fingerprint of `policy`'s config, parameters, and buffers."""
+    h = hashlib.sha256()
+    cfg_json = json.dumps(policy.cfg.to_dict(), sort_keys=True, separators=(",", ":"))
+    h.update(cfg_json.encode("utf-8"))
+    with torch.no_grad():
+        for name, p in policy.named_parameters():
+            h.update(b"\x00P:")
+            h.update(name.encode("utf-8"))
+            t = p.detach().to(device="cpu").contiguous()
+            h.update(str((tuple(t.shape), str(t.dtype))).encode("utf-8"))
+            h.update(t.reshape(-1).view(torch.uint8).numpy().tobytes())
+        for name, buf in policy.named_buffers():
+            h.update(b"\x00B:")
+            h.update(name.encode("utf-8"))
+            t = buf.detach().to(device="cpu").contiguous()
+            h.update(str((tuple(t.shape), str(t.dtype))).encode("utf-8"))
+            h.update(t.reshape(-1).view(torch.uint8).numpy().tobytes())
+    return h.hexdigest()
+
+
+def _opaque_latent_state_norms(st: M5State) -> tuple[float, float]:
+    """Quantify (Linf, L2) norm of policy-weight-dependent opaque latent tensors in `st`."""
+    tensors: list[torch.Tensor] = [
+        st.ms_e1,
+        st.ms_e2,
+        st.gru_h,
+        st.cached_edge,
+        st.cached_ctx_cv,
+        st.cached_ctx_mv,
+    ]
+    if st.glr_h is not None:
+        tensors.append(st.glr_h)
+    if st.learned_pair_state is not None:
+        tensors.extend(st.learned_pair_state.to_tuple())
+    linf = 0.0
+    l2_sq = 0.0
+    for t in tensors:
+        if t.numel() > 0:
+            tf = t.detach().float()
+            linf = max(linf, float(tf.abs().amax().item()))
+            l2_sq += float(tf.pow(2).sum().item())
+    return linf, math.sqrt(l2_sq)
 
 
 def _build_prior_for_mode(
@@ -455,6 +420,27 @@ class SimForkSnapshot:
     calm: bool = False
 
 
+@dataclass(frozen=True)
+class CausalPrefixHistory:
+    """Compact shared causal public prefix & execution history (`t = 0 .. fork_tick - 1`) for one unit.
+
+    Stores ONLY pure-public causal inputs (all public obs/mask/auth/readback features via `obs_seq`,
+    actual executed clipped actions `exec_actions`, public write-auth masks `auth_masks`, `prior`,
+    and `dt`) — ZERO privileged plant state and ZERO source-policy opaque latent tensors. Shared by
+    reference across all fork samples generated from the same base unit trajectory so any target
+    policy can reconstruct its own gauge-consistent `M5State` from `policy.init_state(...)`.
+    """
+
+    obs_seq: Optional[ObsV2Step]      # (1, T_pre, ...) float32 CPU, or None when prefix_steps == 0
+    exec_actions: torch.Tensor        # (1, T_pre, M) float32 CPU
+    auth_masks: torch.Tensor          # (1, T_pre, M) bool CPU
+    prior: torch.Tensor               # (1, C, M, 3) float32 CPU
+    dt: torch.Tensor                  # (1,) float32 CPU
+    prefix_steps: int
+    ncv: int
+    nmv: int
+
+
 @dataclass
 class ActionComparisonSample:
     """Single-tick local-fork counterfactual comparison sample at fork tick `t_f`.
@@ -490,6 +476,8 @@ class ActionComparisonSample:
     last_rejudge_flipped: bool = False
     orig_action_drift: float = 0.0
     metadata: dict[str, Any] = field(default_factory=dict)
+    policy_fingerprint: Optional[str] = None
+    causal_prefix: Optional[CausalPrefixHistory] = None
 
     @property
     def has_supervision(self) -> bool:
@@ -498,6 +486,203 @@ class ActionComparisonSample:
             and len(self.loser_idxs) > 0
             and bool(self.diverging_mv_mask.any().item())
         )
+
+
+# ==============================================================================
+# Canonical Fork Policy State Reconstruction (Gauge-Invariant Across Versions!)
+# ==============================================================================
+@torch.no_grad()
+def reconstruct_fork_policy_states_batch(
+    policy: M5Policy,
+    samples: Sequence[ActionComparisonSample],
+    *,
+    device: Optional[Union[str, torch.device]] = None,
+    use_bf16: bool = False,
+    allow_legacy_same_policy: bool = True,
+    allow_approx_state_mismatch: bool = False,
+    policy_fingerprint: Optional[str] = None,
+) -> tuple[list[M5State], list[dict[str, Any]]]:
+    """Canonical fork `M5State` reconstruction for `samples` under target `policy` weights.
+
+    Shared by BOTH `rejudge_sample` / `rejudge_stale_samples` AND `compute_action_compare_aux_loss`:
+      - When `sample.causal_prefix` is present: ALWAYS reconstructs `M5State` cleanly from
+        `policy.init_state(...)` by replaying the pure-public causal prefix `0 .. t_f - 1` under
+        the CURRENT/TARGET `policy` weights (gauge-invariant across weight/sign symmetries and
+        valid across policy versions, temporal modes, and pair-memory modes!).
+      - When `sample.causal_prefix` is absent (legacy / stripped): strictly enforces same-weight
+        identity via `policy_fingerprint` match, raising `ValueError` on mismatch unless
+        `allow_approx_state_mismatch=True` is explicitly passed (which emits a quantified
+        `RuntimeWarning` and returns mismatch norm diagnostics).
+    """
+    if not samples:
+        return [], []
+
+    dev = torch.device(device) if device is not None else next(policy.parameters()).device
+    ac_type = dev.type if dev.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
+    ac_enabled = bool(use_bf16 and dev.type == "cuda")
+
+    out_states: list[Optional[M5State]] = [None] * len(samples)
+    out_diags: list[Optional[dict[str, Any]]] = [None] * len(samples)
+
+    # Deduplicate shared CausalPrefixHistory objects by id() and group by (ncv, nmv, prefix_steps)
+    prefix_by_id: dict[int, CausalPrefixHistory] = {}
+    prefix_users: dict[int, list[int]] = {}
+    legacy_indices: list[int] = []
+
+    for i, s in enumerate(samples):
+        pref = s.causal_prefix
+        if pref is not None:
+            pid = id(pref)
+            if pid not in prefix_by_id:
+                prefix_by_id[pid] = pref
+                prefix_users[pid] = []
+            prefix_users[pid].append(i)
+        else:
+            legacy_indices.append(i)
+
+    # 1. Reconstruct all prefix-backed samples from policy.init_state(...) under current policy weights
+    if prefix_by_id:
+        zero_pids: list[int] = []
+        nonzero_groups: dict[tuple[int, int, int], list[int]] = {}
+        for pid, pref in prefix_by_id.items():
+            if int(pref.prefix_steps) <= 0 or pref.obs_seq is None:
+                zero_pids.append(pid)
+            else:
+                gkey = (int(pref.ncv), int(pref.nmv), int(pref.prefix_steps))
+                nonzero_groups.setdefault(gkey, []).append(pid)
+
+        for pid in zero_pids:
+            pref = prefix_by_id[pid]
+            st0 = policy.init_state(1, int(pref.ncv), int(pref.nmv), device=dev)
+            diag0 = {
+                "reconstructed_from_prefix": True,
+                "prefix_steps": 0,
+                "same_policy_verified": True,
+                "approx_state_mismatch": False,
+                "stale_latent_linf": 0.0,
+                "stale_latent_l2": 0.0,
+                "warning": None,
+            }
+            for s_idx in prefix_users[pid]:
+                out_states[s_idx] = st0.clone()
+                out_diags[s_idx] = dict(diag0)
+
+        if nonzero_groups:
+            was_training = policy.training
+            policy.eval()
+            try:
+                for (ncv_g, nmv_g, t_pre_g), pids in nonzero_groups.items():
+                    prefs = [prefix_by_id[pid] for pid in pids]
+                    obs_seq_b = _cat_obs_v2_steps([p.obs_seq for p in prefs if p.obs_seq is not None], device=dev)
+                    prior_b = torch.cat([p.prior.detach() for p in prefs], dim=0).to(device=dev, dtype=torch.float32)
+                    dt_b = torch.cat([p.dt.detach() for p in prefs], dim=0).to(device=dev, dtype=torch.float32)
+                    init_st = policy.init_state(len(pids), ncv_g, nmv_g, device=dev)
+                    with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                        _mu_pre, _ls_pre, end_st_b = policy.forward_sequence(
+                            obs_seq_b,
+                            prior_b,
+                            dt_b,
+                            init_state=init_st,
+                        )
+                    for local_i, pid in enumerate(pids):
+                        idx_1 = torch.tensor([local_i], device=dev, dtype=torch.long)
+                        st_u = _select_m5_state(end_st_b, idx_1)
+                        diag_u = {
+                            "reconstructed_from_prefix": True,
+                            "prefix_steps": int(t_pre_g),
+                            "same_policy_verified": True,
+                            "approx_state_mismatch": False,
+                            "stale_latent_linf": 0.0,
+                            "stale_latent_l2": 0.0,
+                            "warning": None,
+                        }
+                        for s_idx in prefix_users[pid]:
+                            out_states[s_idx] = st_u.clone()
+                            out_diags[s_idx] = dict(diag_u)
+            finally:
+                policy.train(was_training)
+
+    # 2. Legacy / stripped samples without stored causal_prefix: strictly enforce policy_fingerprint
+    if legacy_indices:
+        target_fp = compute_policy_fingerprint(policy) if policy_fingerprint is None else str(policy_fingerprint)
+        for s_idx in legacy_indices:
+            s = samples[s_idx]
+            fp_match = (s.policy_fingerprint is not None) and (s.policy_fingerprint == target_fp)
+            if fp_match:
+                if not allow_legacy_same_policy:
+                    raise ValueError(
+                        f"Sample {s.sample_id} has no causal_prefix and allow_legacy_same_policy=False; "
+                        "refusing to reuse opaque m5_state_fork."
+                    )
+                out_states[s_idx] = _m5_state_to(s.m5_state_fork, dev)
+                out_diags[s_idx] = {
+                    "reconstructed_from_prefix": False,
+                    "prefix_steps": int(s.fork_tick),
+                    "same_policy_verified": True,
+                    "approx_state_mismatch": False,
+                    "stale_latent_linf": 0.0,
+                    "stale_latent_l2": 0.0,
+                    "warning": None,
+                }
+            else:
+                linf, l2 = _opaque_latent_state_norms(s.m5_state_fork)
+                src_fp_short = "None" if s.policy_fingerprint is None else s.policy_fingerprint[:12]
+                tgt_fp_short = target_fp[:12]
+                if not allow_approx_state_mismatch:
+                    raise ValueError(
+                        f"Cannot reuse opaque m5_state_fork on sample {s.sample_id} (fork_tick={s.fork_tick}) "
+                        f"across mismatched policy weights (sample_fp={src_fp_short}, target_fp={tgt_fp_short}, "
+                        f"opaque_latent_linf={linf:.4g}, opaque_latent_l2={l2:.4g}) without stored causal_prefix. "
+                        "Generate samples with store_causal_prefix=True, or pass allow_approx_state_mismatch=True "
+                        "explicitly for diagnostic use only."
+                    )
+                warn_msg = (
+                    f"Diagnostic approx_state_mismatch on sample {s.sample_id}: reusing opaque m5_state_fork "
+                    f"without causal_prefix across mismatched weights (sample_fp={src_fp_short} != "
+                    f"target_fp={tgt_fp_short}, fork_tick={s.fork_tick}, opaque_latent_linf={linf:.4g}, "
+                    f"opaque_latent_l2={l2:.4g}). Re-judging / gradients may suffer latent gauge or warmup error."
+                )
+                warnings.warn(warn_msg, RuntimeWarning, stacklevel=3)
+                out_states[s_idx] = _m5_state_to(s.m5_state_fork, dev)
+                out_diags[s_idx] = {
+                    "reconstructed_from_prefix": False,
+                    "prefix_steps": int(s.fork_tick),
+                    "same_policy_verified": False,
+                    "approx_state_mismatch": True,
+                    "stale_latent_linf": float(linf),
+                    "stale_latent_l2": float(l2),
+                    "warning": warn_msg,
+                }
+
+    final_states = [st for st in out_states if st is not None]
+    final_diags = [d for d in out_diags if d is not None]
+    assert len(final_states) == len(samples) and len(final_diags) == len(samples)
+    return final_states, final_diags
+
+
+@torch.no_grad()
+def reconstruct_fork_policy_state(
+    policy: M5Policy,
+    sample: ActionComparisonSample,
+    *,
+    device: Optional[Union[str, torch.device]] = None,
+    use_bf16: bool = False,
+    allow_legacy_same_policy: bool = True,
+    allow_approx_state_mismatch: bool = False,
+    policy_fingerprint: Optional[str] = None,
+    return_diagnostics: bool = False,
+) -> Union[M5State, tuple[M5State, dict[str, Any]]]:
+    """Reconstruct single-unit fork `M5State` for `sample` under `policy` via the canonical path."""
+    states, diags = reconstruct_fork_policy_states_batch(
+        policy,
+        [sample],
+        device=device,
+        use_bf16=use_bf16,
+        allow_legacy_same_policy=allow_legacy_same_policy,
+        allow_approx_state_mismatch=allow_approx_state_mismatch,
+        policy_fingerprint=policy_fingerprint,
+    )
+    return (states[0], diags[0]) if return_diagnostics else states[0]
 
 
 # ==============================================================================
@@ -952,6 +1137,7 @@ def generate_local_action_comparisons(
     cost_field: Literal["loss", "cost"] = "loss",
     calm: bool = False,
     store_sim_snapshot: bool = True,
+    store_causal_prefix: bool = True,
     seed: int = 0,
     device: Optional[Union[str, torch.device]] = None,
     use_bf16: bool = False,
@@ -1022,6 +1208,11 @@ def generate_local_action_comparisons(
         obs_state = init_obs_v2_state(b, ncv, nmv, device=dev, dtype=torch.float32)
         m5_state = policy.init_state(b, ncv, nmv, device=dev)
         prev_req = torch.zeros((b, nmv), device=dev, dtype=torch.float32)
+        pol_fp = compute_policy_fingerprint(policy)
+
+        prefix_obs_steps: list[ObsV2Step] = []
+        prefix_exec_actions: list[torch.Tensor] = []
+        prefix_auth_masks: list[torch.Tensor] = []
 
         # ---- Phase 1: Causal Prehistory Warmup (0 .. pre_steps - 1) ----
         if pre_steps > 0:
@@ -1050,10 +1241,14 @@ def generate_local_action_comparisons(
                         device=dev,
                     )
                 alive_p = (~(st.fail | st.tripped)).to(device=dev, dtype=torch.bool)
-                _auth_p, clip_p = compute_public_write_auth_and_clip(
+                auth_p, clip_p = compute_public_write_auth_and_clip(
                     obs_p, a_pre, device=dev, unbatched=False
                 )
                 exec_p = clip_p * alive_p[:, None].float()
+                if store_causal_prefix:
+                    prefix_obs_steps.append(obs_v2_p.to("cpu"))
+                    prefix_exec_actions.append(exec_p.detach().cpu())
+                    prefix_auth_masks.append(auth_p.detach().cpu())
                 st, _ = hflash_step(
                     batch,
                     st,
@@ -1075,10 +1270,14 @@ def generate_local_action_comparisons(
                 mu_m, _ls_m, m5_state = policy.step_act(obs_v2_m, prior_b, dt_b, m5_state)
             mu_mf = torch.nan_to_num(mu_m.float(), nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
             alive_m = (~(st.fail | st.tripped)).to(device=dev, dtype=torch.bool)
-            _auth_m, clip_m = compute_public_write_auth_and_clip(
+            auth_m, clip_m = compute_public_write_auth_and_clip(
                 obs_m, mu_mf, device=dev, unbatched=False
             )
             exec_m = clip_m * alive_m[:, None].float()
+            if store_causal_prefix:
+                prefix_obs_steps.append(obs_v2_m.to("cpu"))
+                prefix_exec_actions.append(exec_m.detach().cpu())
+                prefix_auth_masks.append(auth_m.detach().cpu())
             st, _ = hflash_step(
                 batch,
                 st,
@@ -1299,10 +1498,10 @@ def generate_local_action_comparisons(
         obs_v2_fork_all: Optional[ObsV2Step] = rollout["obs_v2_at_fork"]
         max_fork_obs_diff = 0.0
 
-        # Cache per-unit SimForkSnapshot on CPU so multiple MV jobs on the same unit share clean snapshots
+        # Cache per-unit SimForkSnapshot & CausalPrefixHistory on CPU so sibling MV jobs share them cleanly
+        unique_units = sorted({job.unit_idx for job in jobs})
         unit_snapshots: dict[int, SimForkSnapshot] = {}
         if store_sim_snapshot:
-            unique_units = sorted({job.unit_idx for job in jobs})
             for u in unique_units:
                 u_idx_sim = torch.tensor([u], device=sim_dev, dtype=torch.long)
                 u_idx_dev = torch.tensor([u], device=dev, dtype=torch.long)
@@ -1318,6 +1517,30 @@ def generate_local_action_comparisons(
                     guard_mode=guard_mode,
                     cost_field=cost_field,
                     calm=calm,
+                )
+
+        unit_prefixes: dict[int, CausalPrefixHistory] = {}
+        if store_causal_prefix:
+            if prefix_obs_steps:
+                stacked_obs_b = stack_obs_v2_steps(prefix_obs_steps, dim=1)  # (B, T_pre, ...) on CPU
+                exec_seq_b = torch.stack(prefix_exec_actions, dim=1)         # (B, T_pre, M) on CPU
+                auth_seq_b = torch.stack(prefix_auth_masks, dim=1)           # (B, T_pre, M) on CPU
+            else:
+                stacked_obs_b = None
+                exec_seq_b = torch.zeros((b, 0, nmv), dtype=torch.float32)
+                auth_seq_b = torch.zeros((b, 0, nmv), dtype=torch.bool)
+            for u in unique_units:
+                u_idx_cpu = torch.tensor([u], dtype=torch.long)
+                obs_seq_u = None if stacked_obs_b is None else _select_obs_v2_step(stacked_obs_b, u_idx_cpu)
+                unit_prefixes[u] = CausalPrefixHistory(
+                    obs_seq=obs_seq_u,
+                    exec_actions=exec_seq_b[u : u + 1].detach().clone(),
+                    auth_masks=auth_seq_b[u : u + 1].detach().clone(),
+                    prior=prior_b[u : u + 1].detach().cpu().clone(),
+                    dt=dt_b[u : u + 1].detach().cpu().clone(),
+                    prefix_steps=int(len(prefix_obs_steps)),
+                    ncv=int(ncv),
+                    nmv=int(nmv),
                 )
 
         # ---- Phase 5: Lexicographic Ranking & Bias-Free Sample Construction ----
@@ -1385,6 +1608,8 @@ def generate_local_action_comparisons(
                     "cost_gap_rel": ranking.cost_gap_rel,
                     "survival_gap_ticks": ranking.survival_gap_ticks,
                 },
+                policy_fingerprint=pol_fp,
+                causal_prefix=unit_prefixes.get(u),
             )
             samples.append(sample)
 
@@ -1418,18 +1643,32 @@ def compute_diverging_action_preference_loss(
     *,
     beta_pref: float = 2.0,
     margin: float = 0.0,
+    overshoot_weight: float = 0.5,
 ) -> tuple[torch.Tensor, int, int]:
-    """Compute Bradley-Terry / margin preference loss STRICTLY on diverging authorized MV(s) at tick `t_f`.
+    """Compute bounded-bracket preference loss STRICTLY on diverging authorized MV(s) at tick `t_f`.
 
-    For each `(winner, loser)` pair:
-      - `pair_mask = diverging_mv_mask & auth_mask & (|a_win - a_lose| > 1e-7)`
-      - `delta_logp = mean_{m in pair_mask} [ ((a_lose[m] - mu[m])^2 - (a_win[m] - mu[m])^2) / (2 * std_ref[m]^2) ]`
-      - `loss_pair = softplus(margin - beta_pref * delta_logp)`
+    For each `(winner, loser)` pair on `pair_mask = diverging_mv_mask & auth_mask & (|a_win - a_lose| > 1e-7)`:
+      - Let `s = sign(a_win - a_lose) in {-1, +1}` be the verified improving direction on each diverging MV.
+      - Winner-capped coordinate:
+        `mu_cap = a_win - s * relu(s * (a_win - mu))`
+        (equals `mu` up to `a_win`, and saturates strictly at `a_win` whenever `mu` moves past `a_win`
+        in the winning direction — eliminating unbounded linear extrapolation beyond tested `+/- delta`!).
+      - Bounded preference margin:
+        `delta_lp = mean_{m in pair_mask} [ ((a_lose[m] - mu_cap[m])^2 - (a_win[m] - mu_cap[m])^2) / (2 * std_ref[m]^2) ]`
+      - Explicit overshoot trust-region penalty whenever `mu` overshoots past `a_win`:
+        `overshoot_pen = 0.5 * overshoot_weight * mean_{m in pair_mask} [ (relu(s[m] * (mu[m] - a_win[m])) / std_ref[m])^2 ]`
+      - `loss_pair = softplus(margin - beta_pref * delta_lp) + overshoot_pen`
 
-    Guarantees:
-      - `dL / d(mu_cur[m]) == 0.0` IDENTICALLY for every MV `m` where `diverging_mv_mask[m] == 0`!
+    Mathematical guarantees (for all `beta_pref > 0`, `overshoot_weight > 0`):
+      - Strictly convex in `mu[m]` on every diverging MV with UNIQUE global minimum at `mu[m] == a_win[m]`
+        (strictly inside the verified tested action bracket — NEVER rewards extrapolating past `a_win`!).
+      - `dL / d(mu_cur[m]) == 0.0` IDENTICALLY for every MV `m` where `diverging_mv_mask[m] == 0` or `auth_mask[m] == 0`!
       - `std_ref` is detached so preference supervision never induces Gaussian variance collapse.
     """
+    over_w = float(overshoot_weight)
+    if not math.isfinite(over_w) or over_w < 0.0:
+        raise ValueError(f"overshoot_weight must be finite and >= 0, got {overshoot_weight!r}")
+
     dev = mu_cur.device
     mu_f = mu_cur.float()
     s_ref = std_ref.detach().to(device=dev, dtype=torch.float32).clamp_min(1e-3)
@@ -1460,10 +1699,16 @@ def compute_diverging_action_preference_loss(
         mu_masked = mu_f * pm_f
         aw_masked = a_win * pm_f
         al_masked = a_lose * pm_f
-        dist_lose = (al_masked - mu_masked).pow(2) * inv_2var
-        dist_win = (aw_masked - mu_masked).pow(2) * inv_2var
+        dir_sgn = torch.sign(aw_masked - al_masked) * pm_f
+        # Cap preference progress strictly at a_win (never reward extrapolating beyond verified step!)
+        mu_cap = (aw_masked - dir_sgn * torch.relu(dir_sgn * (aw_masked - mu_masked))) * pm_f
+        dist_lose = (al_masked - mu_cap).pow(2) * inv_2var
+        dist_win = (aw_masked - mu_cap).pow(2) * inv_2var
         delta_lp = ((dist_lose - dist_win) * pm_f).sum() / n_div
-        pair_losses.append(torch.nn.functional.softplus(marg - beta * delta_lp))
+        # Explicit quadratic trust-region restoring penalty for overshooting past a_win
+        overshoot = (torch.relu(dir_sgn * (mu_masked - aw_masked)) / s_ref) * pm_f
+        overshoot_pen = (0.5 * over_w) * (overshoot.pow(2).sum() / n_div)
+        pair_losses.append(torch.nn.functional.softplus(marg - beta * delta_lp) + overshoot_pen)
         if float(delta_lp.detach().item()) > 0.0:
             n_correct += 1
 
@@ -1480,16 +1725,22 @@ def compute_action_compare_aux_loss(
     max_version_lag: int = 4,
     beta_pref: float = 2.0,
     margin: float = 0.0,
+    overshoot_weight: float = 0.5,
     version_decay: float = 0.85,
+    allow_legacy_same_policy: bool = True,
+    allow_approx_state_mismatch: bool = False,
     use_bf16: bool = False,
     return_mu: bool = False,
 ) -> dict[str, Any]:
     """Compute independent diverging-action-only auxiliary preference loss over `samples`.
 
     CRITICAL #584 Rules Enforced:
-      1. Evaluates `policy.step_act` ONLY at the single fork tick `t_f` using detached `m5_state_fork`
-         (ZERO post-fork trajectory imitation!).
-      2. Supervises ONLY `diverging_mv_mask` (exact `0.0` gradient on non-diverging MVs!).
+      1. Reconstructs detached fork `M5State` cleanly under the CURRENT `policy` weights via
+         `reconstruct_fork_policy_states_batch` (replaying pure-public `causal_prefix`, or enforcing
+         same-weight `policy_fingerprint` when legacy/stripped), and evaluates differentiable
+         `policy.step_act` ONLY at the single fork tick `t_f` (ZERO post-fork trajectory imitation!).
+      2. Supervises ONLY `diverging_mv_mask` with bounded-bracket preference loss (exact `0.0`
+         gradient on non-diverging MVs, zero unbounded extrapolation past verified `+/- delta`!).
       3. Strictly skips stale samples where `current_policy_version - rejudged_version > max_version_lag`,
          and smoothly discounts non-stale older samples by `version_decay ** lag`.
       4. Returned loss is strictly an independent auxiliary term (NEVER mixed into `logp_old` / PPO IS ratio!).
@@ -1546,22 +1797,48 @@ def compute_action_compare_aux_loss(
             "n_used_by_kind": used_by_kind,
             "pairwise_acc": 0.0,
             "mean_version_lag": 0.0,
+            "n_reconstructed_from_prefix": 0,
+            "n_approx_state_mismatch": 0,
+            "warmup_error_warnings": [],
         }
         if return_mu:
             out_empty["mu_cur_by_sample_idx"] = {}
         return out_empty
 
-    # Group active samples by exact (C, M, has_ctx, need_refresh, has_hist_ring) for bit-exact batched step_act!
+    # Reconstruct detached gauge-consistent fork M5State under CURRENT policy weights via canonical helper!
+    recon_states, recon_diags = reconstruct_fork_policy_states_batch(
+        policy,
+        [it[1] for it in active_items],
+        device=dev,
+        use_bf16=use_bf16,
+        allow_legacy_same_policy=allow_legacy_same_policy,
+        allow_approx_state_mismatch=allow_approx_state_mismatch,
+    )
+    n_recon_prefix = sum(1 for d in recon_diags if d["reconstructed_from_prefix"])
+    n_approx_mismatch = sum(1 for d in recon_diags if d["approx_state_mismatch"])
+    warmup_warnings = [str(d["warning"]) for d in recon_diags if d.get("warning") is not None]
+
+    # Group active samples by exact (C, M, has_ctx, need_refresh, has_hist_ring, has_glr, has_lp) for bit-exact batched step_act!
     refresh = int(policy.cfg.refresh)
-    groups: dict[tuple[int, int, bool, bool, bool], list[tuple[int, ActionComparisonSample, int, float]]] = {}
-    for item in active_items:
-        _idx, s, _lag, _w = item
+    groups: dict[
+        tuple[int, int, bool, bool, bool, bool, bool],
+        list[tuple[int, ActionComparisonSample, M5State, int, float]],
+    ] = {}
+    for item, st_f in zip(active_items, recon_states):
+        orig_idx, s, eff_lag, w_s = item
         ncv = int(s.obs_fork.cv_feat.shape[1])
         nmv = int(s.obs_fork.mv_feat.shape[1])
-        st_f = s.m5_state_fork
         need_ref = (not bool(st_f.has_ctx)) or ((int(st_f.tick) % refresh) == 0)
-        gkey = (ncv, nmv, bool(st_f.has_ctx), need_ref, st_f.hist_ring is not None)
-        groups.setdefault(gkey, []).append(item)
+        gkey = (
+            ncv,
+            nmv,
+            bool(st_f.has_ctx),
+            need_ref,
+            st_f.hist_ring is not None,
+            st_f.glr_h is not None,
+            st_f.learned_pair_state is not None,
+        )
+        groups.setdefault(gkey, []).append((orig_idx, s, st_f, eff_lag, w_s))
 
     weighted_loss_sum = torch.zeros((), device=dev, dtype=torch.float32)
     weight_total = 0.0
@@ -1573,7 +1850,7 @@ def compute_action_compare_aux_loss(
 
     for group_items in groups.values():
         obs_b = _cat_obs_v2_steps([it[1].obs_fork for it in group_items], device=dev)
-        st_b = _cat_m5_states([it[1].m5_state_fork for it in group_items], device=dev)
+        st_b = _cat_m5_states([it[2] for it in group_items], device=dev)
         prior_b = torch.cat([it[1].prior.detach() for it in group_items], dim=0).to(device=dev, dtype=torch.float32)
         dt_b = torch.cat([it[1].dt.detach() for it in group_items], dim=0).to(device=dev, dtype=torch.float32)
 
@@ -1583,7 +1860,7 @@ def compute_action_compare_aux_loss(
         mu_f = mu_b.float()
         std_f = torch.exp(ls_b.float()).clamp(s_lo, s_hi)
 
-        for local_i, (orig_idx, s, eff_lag, w_s) in enumerate(group_items):
+        for local_i, (orig_idx, s, _st_f, eff_lag, w_s) in enumerate(group_items):
             assert s.winner_idx is not None
             mu_i = mu_f[local_i]
             if return_mu:
@@ -1600,6 +1877,7 @@ def compute_action_compare_aux_loss(
                 s.auth_mask_fork,
                 beta_pref=beta_pref,
                 margin=margin,
+                overshoot_weight=overshoot_weight,
             )
             if n_p > 0:
                 weighted_loss_sum = weighted_loss_sum + w_s * loss_i
@@ -1631,6 +1909,9 @@ def compute_action_compare_aux_loss(
         "n_used_by_kind": used_by_kind,
         "pairwise_acc": pair_acc,
         "mean_version_lag": mean_lag,
+        "n_reconstructed_from_prefix": n_recon_prefix,
+        "n_approx_state_mismatch": n_approx_mismatch,
+        "warmup_error_warnings": warmup_warnings,
     }
     if return_mu:
         result["mu_cur_by_sample_idx"] = mu_cur_map
@@ -1882,10 +2163,17 @@ def rejudge_sample(
     tie_abs_tol: Optional[float] = None,
     tie_tol: Optional[float] = None,
     survival_tie_ticks: int = 0,
+    allow_legacy_same_policy: bool = True,
+    allow_approx_state_mismatch: bool = False,
+    policy_fingerprint: Optional[str] = None,
     device: Optional[Union[str, torch.device]] = None,
     use_bf16: bool = False,
 ) -> dict[str, Any]:
-    """Re-run fixed-horizon continuation from `sample.sim_fork_snapshot` under frozen `current_policy`."""
+    """Re-run fixed-horizon continuation from `sample.sim_fork_snapshot` under frozen `current_policy`.
+
+    Always reconstructs `current_policy`'s own causal fork `M5State` from `sample.causal_prefix`
+    via `reconstruct_fork_policy_state` (never reusing stale opaque latent states across weights!).
+    """
     snap = sample.sim_fork_snapshot
     if snap is None:
         raise ValueError("Cannot rejudge ActionComparisonSample without sim_fork_snapshot")
@@ -1897,10 +2185,21 @@ def rejudge_sample(
     idx_sim = torch.zeros((k_cnt,), device=sim_dev, dtype=torch.long)
     idx_dev = torch.zeros((k_cnt,), device=dev, dtype=torch.long)
 
+    m5_state_u, recon_diag = reconstruct_fork_policy_state(
+        current_policy,
+        sample,
+        device=dev,
+        use_bf16=use_bf16,
+        allow_legacy_same_policy=allow_legacy_same_policy,
+        allow_approx_state_mismatch=allow_approx_state_mismatch,
+        policy_fingerprint=policy_fingerprint,
+        return_diagnostics=True,
+    )
+
     batch_k = snap.batch_unit.select_units(idx_sim)
     sim_state_k = snap.sim_state_fork.select_units(idx_sim)
     obs_state_k = _select_obs_v2_state(_obs_v2_state_to(snap.obs_state_fork, dev), idx_dev)
-    m5_state_k = _select_m5_state(_m5_state_to(sample.m5_state_fork, dev), idx_dev)
+    m5_state_k = _select_m5_state(m5_state_u, idx_dev)
     prev_req_k = snap.prev_req_fork.detach().to(device=dev, dtype=torch.float32).repeat(k_cnt, 1)
     prior_k = sample.prior.detach().to(device=dev, dtype=torch.float32).repeat(k_cnt, 1, 1, 1)
     dt_k = sample.dt.detach().to(device=dev, dtype=torch.float32).repeat(k_cnt)
@@ -1969,6 +2268,11 @@ def rejudge_sample(
     flipped = winner_flipped or kind_flipped
     invalidated = (old_winner is not None) and (new_ranking.winner_idx != old_winner)
 
+    if recon_diag["reconstructed_from_prefix"]:
+        sample.m5_state_fork = _m5_state_to(m5_state_u, "cpu")
+        sample.policy_fingerprint = (
+            compute_policy_fingerprint(current_policy) if policy_fingerprint is None else str(policy_fingerprint)
+        )
     sample.branch_outcomes = new_outcomes
     sample.outcome_kind = new_ranking.outcome_kind
     sample.ranking_tier = new_ranking.ranking_tier
@@ -1989,6 +2293,11 @@ def rejudge_sample(
         "kind_flipped": kind_flipped,
         "invalidated": invalidated,
         "orig_action_drift": orig_drift,
+        "reconstructed_from_prefix": bool(recon_diag["reconstructed_from_prefix"]),
+        "approx_state_mismatch": bool(recon_diag["approx_state_mismatch"]),
+        "stale_latent_linf": float(recon_diag["stale_latent_linf"]),
+        "stale_latent_l2": float(recon_diag["stale_latent_l2"]),
+        "warmup_error_warning": recon_diag["warning"],
     }
 
 
@@ -2007,12 +2316,15 @@ def rejudge_stale_samples(
     drop_unrejudgeable: bool = True,
     drop_invalidated: bool = False,
     max_action_drift: Optional[float] = None,
+    allow_legacy_same_policy: bool = True,
+    allow_approx_state_mismatch: bool = False,
     device: Optional[Union[str, torch.device]] = None,
     use_bf16: bool = False,
 ) -> dict[str, Any]:
     """Periodically re-judge stale replay samples under the NEW frozen `current_policy`.
 
-    Re-runs exact fixed-horizon Hflash continuations from stored `SimForkSnapshot`s, updates
+    Re-runs exact fixed-horizon Hflash continuations from stored `SimForkSnapshot`s after
+    reconstructing `current_policy`'s causal fork `M5State` from `causal_prefix`, updates
     `rejudged_version = current_policy_version`, reclassifies samples across buckets or drops
     un-rejudgeable / drift-invalidated samples cleanly, and returns exact flip-rate telemetry.
     """
@@ -2021,6 +2333,7 @@ def rejudge_stale_samples(
         min_version_lag=min_version_lag,
         max_samples=max_samples,
     )
+    target_fp = compute_policy_fingerprint(current_policy) if candidates else None
 
     n_checked = len(candidates)
     n_rejudged = 0
@@ -2028,6 +2341,9 @@ def rejudge_stale_samples(
     n_dropped = 0
     n_reclassified = 0
     n_invalidated = 0
+    n_recon_prefix = 0
+    n_approx_mismatch = 0
+    warmup_warnings: list[str] = []
     flip_count = 0
     winner_flip_count = 0
     kind_flip_count = 0
@@ -2052,10 +2368,19 @@ def rejudge_stale_samples(
             tie_abs_tol=tie_abs_tol,
             tie_tol=tie_tol,
             survival_tie_ticks=survival_tie_ticks,
+            allow_legacy_same_policy=allow_legacy_same_policy,
+            allow_approx_state_mismatch=allow_approx_state_mismatch,
+            policy_fingerprint=target_fp,
             device=device,
             use_bf16=use_bf16,
         )
         n_rejudged += 1
+        if info["reconstructed_from_prefix"]:
+            n_recon_prefix += 1
+        if info["approx_state_mismatch"]:
+            n_approx_mismatch += 1
+            if info["warmup_error_warning"] is not None:
+                warmup_warnings.append(str(info["warmup_error_warning"]))
         drift_sum += float(info["orig_action_drift"])
         tkey = f"{info['old_kind']}->{info['new_kind']}"
         transitions[tkey] = transitions.get(tkey, 0) + 1
@@ -2086,6 +2411,9 @@ def rejudge_stale_samples(
         "n_dropped": n_dropped,
         "n_reclassified": n_reclassified,
         "n_invalidated": n_invalidated,
+        "n_reconstructed_from_prefix": n_recon_prefix,
+        "n_approx_state_mismatch": n_approx_mismatch,
+        "warmup_error_warnings": warmup_warnings,
         "flip_count": flip_count,
         "winner_flip_count": winner_flip_count,
         "kind_flip_count": kind_flip_count,
@@ -2169,8 +2497,12 @@ __all__ = [
     "BranchOutcome",
     "BranchRanking",
     "SimForkSnapshot",
+    "CausalPrefixHistory",
     "ActionComparisonSample",
     "ActionComparisonReplayBuffer",
+    "compute_policy_fingerprint",
+    "reconstruct_fork_policy_state",
+    "reconstruct_fork_policy_states_batch",
     "compute_fixed_physical_horizon_ticks",
     "rank_comparison_branches",
     "generate_local_action_comparisons",

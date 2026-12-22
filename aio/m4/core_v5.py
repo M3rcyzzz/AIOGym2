@@ -28,9 +28,10 @@ Constitutional deployment guarantees:
 from __future__ import annotations
 
 import copy
+import hashlib
 import math
-from dataclasses import asdict, dataclass
-from typing import Any, Literal, Mapping, Optional, Union
+from dataclasses import asdict, dataclass, fields, replace
+from typing import Any, Literal, Mapping, Optional, Sequence, Union
 
 import torch
 from torch import nn
@@ -499,6 +500,47 @@ class _EdgeReadoutCache:
         )
 
 
+    def to(
+        self,
+        device: Optional[torch.device | str] = None,
+        dtype: Optional[torch.dtype] = None,
+        *,
+        non_blocking: bool = False,
+    ) -> _EdgeReadoutCache:
+        if device is None and dtype is None:
+            return self
+        flat = tuple(t.to(device=device, dtype=dtype, non_blocking=non_blocking) for t in self.to_flat_tensors())
+        return _EdgeReadoutCache.from_flat_tensors(flat, len(self.refine))
+
+    def repeat_interleave(self, repeats: int, dim: int = 0) -> _EdgeReadoutCache:
+        flat = tuple(t.repeat_interleave(repeats, dim=dim).clone() for t in self.to_flat_tensors())
+        return _EdgeReadoutCache.from_flat_tensors(flat, len(self.refine))
+
+    def index_select(self, indices: torch.Tensor, dim: int = 0) -> _EdgeReadoutCache:
+        idx_l = indices.to(dtype=torch.long)
+        flat = tuple(t.index_select(dim, idx_l.to(device=t.device)) for t in self.to_flat_tensors())
+        return _EdgeReadoutCache.from_flat_tensors(flat, len(self.refine))
+
+    def slice_batch(self, sl: Union[slice, torch.Tensor, Sequence[int]]) -> _EdgeReadoutCache:
+        if isinstance(sl, torch.Tensor):
+            return self.index_select(sl, dim=0)
+        if isinstance(sl, (list, tuple)):
+            return self.index_select(torch.as_tensor(sl, dtype=torch.long), dim=0)
+        flat = tuple(t[sl] for t in self.to_flat_tensors())
+        return _EdgeReadoutCache.from_flat_tensors(flat, len(self.refine))
+
+    @classmethod
+    def cat_batch(cls, caches: Sequence[_EdgeReadoutCache], dim: int = 0) -> _EdgeReadoutCache:
+        if not caches:
+            raise ValueError("_EdgeReadoutCache.cat_batch requires at least one cache")
+        n_ref = len(caches[0].refine)
+        if any(len(c.refine) != n_ref for c in caches):
+            raise ValueError("_EdgeReadoutCache.cat_batch mismatched refine depth across caches")
+        flats = [c.to_flat_tensors() for c in caches]
+        cat_flat = tuple(torch.cat([fl[i] for fl in flats], dim=dim) for i in range(len(flats[0])))
+        return cls.from_flat_tensors(cat_flat, n_ref)
+
+
 @dataclass
 class M5State:
     """Persistent causal memory state for `M5Policy` (O(1) per-tick update, zero CPU sync)."""
@@ -539,72 +581,135 @@ class M5State:
     # Opt-in #584 Pillar 1 state fields (strictly None in default gru_ms + fixed_stats mode)
     glr_h: Optional[torch.Tensor] = None
     learned_pair_state: Optional[LearnedPairState] = None
+    # True ONLY if produced by a non-continuable cache replay lacking terminal pair/gram state
+    pair_state_stale: bool = False
+
+    def _transform_fields(
+        self,
+        tensor_fn: Any,
+        *,
+        edge_proj_fn: Optional[Any] = None,
+        learned_pair_fn: Optional[Any] = None,
+    ) -> M5State:
+        """Dynamically apply a transform across EVERY field on `M5State` (impossible to drop fields)."""
+        kw: dict[str, Any] = {}
+        for f in fields(self):
+            val = getattr(self, f.name)
+            if isinstance(val, torch.Tensor):
+                kw[f.name] = tensor_fn(val)
+            elif isinstance(val, LearnedPairState):
+                kw[f.name] = val if learned_pair_fn is None else learned_pair_fn(val)
+            elif isinstance(val, _EdgeReadoutCache):
+                kw[f.name] = val if edge_proj_fn is None else edge_proj_fn(val)
+            elif isinstance(val, bool):
+                kw[f.name] = bool(val)
+            elif isinstance(val, int):
+                kw[f.name] = int(val)
+            else:
+                kw[f.name] = val
+        return M5State(**kw)
 
     def clone(self) -> M5State:
-        return M5State(
-            tick=int(self.tick),
-            has_ctx=bool(self.has_ctx),
-            du_ring=self.du_ring.clone(),
-            pair_fast=self.pair_fast.clone(),
-            u2_fast=self.u2_fast.clone(),
-            y2_fast=self.y2_fast.clone(),
-            pair_slow=self.pair_slow.clone(),
-            u2_slow=self.u2_slow.clone(),
-            y2_slow=self.y2_slow.clone(),
-            pair_excit=self.pair_excit.clone(),
-            u2_excit=self.u2_excit.clone(),
-            y2_excit=self.y2_excit.clone(),
-            excit_count=self.excit_count.clone(),
-            gram_fast=self.gram_fast.clone(),
-            gram_slow=self.gram_slow.clone(),
-            gram_excit=self.gram_excit.clone(),
-            gram_u2_fast=self.gram_u2_fast.clone(),
-            gram_u2_slow=self.gram_u2_slow.clone(),
-            gram_u2_excit=self.gram_u2_excit.clone(),
-            ms_e1=self.ms_e1.clone(),
-            ms_e2=self.ms_e2.clone(),
-            gru_h=self.gru_h.clone(),
-            hist_ring=None if self.hist_ring is None else self.hist_ring.clone(),
-            cached_edge=self.cached_edge.clone(),
-            cached_ctx_cv=self.cached_ctx_cv.clone(),
-            cached_ctx_mv=self.cached_ctx_mv.clone(),
-            cached_edge_proj=None if self.cached_edge_proj is None else self.cached_edge_proj.clone(),
-            glr_h=None if self.glr_h is None else self.glr_h.clone(),
-            learned_pair_state=None if self.learned_pair_state is None else self.learned_pair_state.clone(),
+        return self._transform_fields(
+            lambda t: t.clone(),
+            edge_proj_fn=lambda ep: ep.clone(),
+            learned_pair_fn=lambda lp: lp.clone(),
         )
 
     def detach(self) -> M5State:
-        return M5State(
-            tick=int(self.tick),
-            has_ctx=bool(self.has_ctx),
-            du_ring=self.du_ring.detach(),
-            pair_fast=self.pair_fast.detach(),
-            u2_fast=self.u2_fast.detach(),
-            y2_fast=self.y2_fast.detach(),
-            pair_slow=self.pair_slow.detach(),
-            u2_slow=self.u2_slow.detach(),
-            y2_slow=self.y2_slow.detach(),
-            pair_excit=self.pair_excit.detach(),
-            u2_excit=self.u2_excit.detach(),
-            y2_excit=self.y2_excit.detach(),
-            excit_count=self.excit_count.detach(),
-            gram_fast=self.gram_fast.detach(),
-            gram_slow=self.gram_slow.detach(),
-            gram_excit=self.gram_excit.detach(),
-            gram_u2_fast=self.gram_u2_fast.detach(),
-            gram_u2_slow=self.gram_u2_slow.detach(),
-            gram_u2_excit=self.gram_u2_excit.detach(),
-            ms_e1=self.ms_e1.detach(),
-            ms_e2=self.ms_e2.detach(),
-            gru_h=self.gru_h.detach(),
-            hist_ring=None if self.hist_ring is None else self.hist_ring.detach(),
-            cached_edge=self.cached_edge.detach(),
-            cached_ctx_cv=self.cached_ctx_cv.detach(),
-            cached_ctx_mv=self.cached_ctx_mv.detach(),
-            cached_edge_proj=None if self.cached_edge_proj is None else self.cached_edge_proj.detach(),
-            glr_h=None if self.glr_h is None else self.glr_h.detach(),
-            learned_pair_state=None if self.learned_pair_state is None else self.learned_pair_state.detach(),
+        return self._transform_fields(
+            lambda t: t.detach(),
+            edge_proj_fn=lambda ep: ep.detach(),
+            learned_pair_fn=lambda lp: lp.detach(),
         )
+
+    def to(
+        self,
+        device: Optional[torch.device | str] = None,
+        dtype: Optional[torch.dtype] = None,
+        *,
+        non_blocking: bool = False,
+    ) -> M5State:
+        if device is None and dtype is None:
+            return self
+        return self._transform_fields(
+            lambda t: t.to(device=device, dtype=dtype, non_blocking=non_blocking),
+            edge_proj_fn=lambda ep: ep.to(device=device, dtype=dtype, non_blocking=non_blocking),
+            learned_pair_fn=lambda lp: lp.to(device=device, dtype=dtype, non_blocking=non_blocking),
+        )
+
+    def repeat_interleave(self, repeats: int, dim: int = 0) -> M5State:
+        r = int(repeats)
+        if r < 1:
+            raise ValueError(f"repeat_interleave requires repeats >= 1, got {r}")
+        return self._transform_fields(
+            lambda t: t.repeat_interleave(r, dim=dim).clone(),
+            edge_proj_fn=lambda ep: ep.repeat_interleave(r, dim=dim),
+            learned_pair_fn=lambda lp: lp.repeat_interleave(r, dim=dim),
+        )
+
+    def index_select(self, indices: torch.Tensor, dim: int = 0) -> M5State:
+        idx_l = indices.to(dtype=torch.long)
+        return self._transform_fields(
+            lambda t: t.index_select(dim, idx_l.to(device=t.device)),
+            edge_proj_fn=lambda ep: ep.index_select(idx_l, dim=dim),
+            learned_pair_fn=lambda lp: lp.index_select(idx_l, dim=dim),
+        )
+
+    def slice_batch(self, sl: Union[slice, torch.Tensor, Sequence[int]]) -> M5State:
+        if isinstance(sl, torch.Tensor):
+            return self.index_select(sl, dim=0)
+        if isinstance(sl, (list, tuple)):
+            return self.index_select(torch.as_tensor(sl, dtype=torch.long), dim=0)
+        return self._transform_fields(
+            lambda t: t[sl],
+            edge_proj_fn=lambda ep: ep.slice_batch(sl),
+            learned_pair_fn=lambda lp: lp.slice_batch(sl),
+        )
+
+    @classmethod
+    def cat_batch(cls, states: Sequence[M5State], dim: int = 0, *, strict_tick: bool = True) -> M5State:
+        if not states:
+            raise ValueError("M5State.cat_batch requires at least one M5State")
+        if len(states) == 1:
+            return states[0].clone()
+        tick0 = int(states[0].tick)
+        has_ctx0 = bool(states[0].has_ctx)
+        for i, s in enumerate(states[1:], start=1):
+            if bool(s.has_ctx) != has_ctx0 or (strict_tick and int(s.tick) != tick0):
+                raise ValueError(
+                    f"M5State.cat_batch metadata mismatch at index {i}: "
+                    f"(tick={s.tick}, has_ctx={s.has_ctx}) != ({tick0}, {has_ctx0})"
+                )
+        kw: dict[str, Any] = {}
+        for f in fields(cls):
+            name = f.name
+            vals = [getattr(s, name) for s in states]
+            if name == "tick":
+                kw[name] = tick0
+            elif name == "has_ctx":
+                kw[name] = has_ctx0
+            elif name == "pair_state_stale":
+                kw[name] = any(bool(v) for v in vals)
+            elif name == "cached_edge_proj":
+                if all(isinstance(v, _EdgeReadoutCache) for v in vals):
+                    kw[name] = _EdgeReadoutCache.cat_batch(vals, dim=dim)
+                else:
+                    kw[name] = None
+            elif name == "learned_pair_state":
+                if all(v is None for v in vals):
+                    kw[name] = None
+                elif all(isinstance(v, LearnedPairState) for v in vals):
+                    kw[name] = LearnedPairState.cat_batch(vals, dim=dim)
+                else:
+                    raise ValueError("M5State.cat_batch cannot mix None and LearnedPairState across states")
+            elif all(v is None for v in vals):
+                kw[name] = None
+            elif all(isinstance(v, torch.Tensor) for v in vals):
+                kw[name] = torch.cat(vals, dim=dim)
+            else:
+                raise ValueError(f"M5State.cat_batch cannot mix None and Tensor on field {name!r}")
+        return cls(**kw)
 
     def normalized_pair_excit_corr(self, eps: float = 0.002) -> torch.Tensor:
         """Return normalized persistent excitation-gated pair correlation `(B, C, M, 2, K)` in `[-1, 1]`."""
@@ -616,45 +721,529 @@ class M5State:
         )
         return (self.pair_excit / denom).clamp(-1.0, 1.0)
 
-    def reset_mask(self, reset_b: torch.Tensor) -> M5State:
+    def reset_masked(self, reset_b: torch.Tensor) -> M5State:
         """Zero all persistent state tensors for batch entries where `reset_b` `(B,)` is True (zero CPU sync)."""
         rb = reset_b.to(device=self.du_ring.device, dtype=torch.bool)
 
         def _z(t: torch.Tensor) -> torch.Tensor:
-            m = rb.reshape(rb.shape[0], *([1] * (t.ndim - 1)))
+            m = rb.to(device=t.device).reshape(rb.shape[0], *([1] * (t.ndim - 1)))
             return torch.where(m, torch.zeros_like(t), t)
 
-        return M5State(
-            tick=int(self.tick),
-            has_ctx=bool(self.has_ctx),
-            du_ring=_z(self.du_ring),
-            pair_fast=_z(self.pair_fast),
-            u2_fast=_z(self.u2_fast),
-            y2_fast=_z(self.y2_fast),
-            pair_slow=_z(self.pair_slow),
-            u2_slow=_z(self.u2_slow),
-            y2_slow=_z(self.y2_slow),
-            pair_excit=_z(self.pair_excit),
-            u2_excit=_z(self.u2_excit),
-            y2_excit=_z(self.y2_excit),
-            excit_count=_z(self.excit_count),
-            gram_fast=_z(self.gram_fast),
-            gram_slow=_z(self.gram_slow),
-            gram_excit=_z(self.gram_excit),
-            gram_u2_fast=_z(self.gram_u2_fast),
-            gram_u2_slow=_z(self.gram_u2_slow),
-            gram_u2_excit=_z(self.gram_u2_excit),
-            ms_e1=_z(self.ms_e1),
-            ms_e2=_z(self.ms_e2),
-            gru_h=_z(self.gru_h),
-            hist_ring=None if self.hist_ring is None else _z(self.hist_ring),
-            cached_edge=_z(self.cached_edge),
-            cached_ctx_cv=_z(self.cached_ctx_cv),
-            cached_ctx_mv=_z(self.cached_ctx_mv),
-            cached_edge_proj=None,
-            glr_h=None if self.glr_h is None else _z(self.glr_h),
-            learned_pair_state=None if self.learned_pair_state is None else self.learned_pair_state.reset_mask(rb),
+        return self._transform_fields(
+            _z,
+            edge_proj_fn=lambda _ep: None,
+            learned_pair_fn=lambda lp: lp.reset_masked(rb),
         )
+
+    def reset_mask(self, reset_b: torch.Tensor) -> M5State:
+        """Backward-compatible alias for `reset_masked`."""
+        return self.reset_masked(reset_b)
+
+    def clear_short_term_context(self, *, keep_plant_memory: bool = True) -> M5State:
+        """Reset short-term trajectory buffers across a discontinuous boundary (preserving all active mode fields)."""
+        short_term_fields = {
+            "du_ring",
+            "ms_e1",
+            "ms_e2",
+            "gru_h",
+            "hist_ring",
+            "glr_h",
+            "cached_edge",
+            "cached_ctx_cv",
+            "cached_ctx_mv",
+        }
+        kw: dict[str, Any] = {}
+        for f in fields(self):
+            name = f.name
+            val = getattr(self, name)
+            if name == "tick":
+                kw[name] = 0
+            elif name == "has_ctx":
+                kw[name] = False
+            elif name == "cached_edge_proj":
+                kw[name] = None
+            elif name == "pair_state_stale":
+                kw[name] = bool(val) if keep_plant_memory else False
+            elif name == "learned_pair_state":
+                if val is None:
+                    kw[name] = None
+                elif keep_plant_memory:
+                    kw[name] = val.clear_short_term_context()
+                else:
+                    kw[name] = LearnedPairState.from_tuple(tuple(torch.zeros_like(t) for t in val.to_tuple()))
+            elif isinstance(val, torch.Tensor):
+                if (not keep_plant_memory) or (name in short_term_fields):
+                    kw[name] = torch.zeros_like(val)
+                else:
+                    kw[name] = val.detach().clone()
+            else:
+                kw[name] = val
+        return M5State(**kw)
+
+    def validate_for_config(
+        self,
+        cfg: M5Config,
+        *,
+        batch: Optional[int] = None,
+        nc: Optional[int] = None,
+        nm: Optional[int] = None,
+    ) -> None:
+        """Validate that all required mode-specific fields & batch dimensions match `cfg` (zero CPU sync)."""
+        b_ref = int(self.du_ring.shape[0]) if batch is None else int(batch)
+        for f in fields(self):
+            val = getattr(self, f.name)
+            if isinstance(val, torch.Tensor):
+                if val.ndim < 1 or int(val.shape[0]) != b_ref:
+                    raise ValueError(
+                        f"M5State.{f.name} batch mismatch: expected {b_ref}, got shape {tuple(val.shape)}"
+                    )
+            elif isinstance(val, LearnedPairState):
+                for t_lp in val.to_tuple():
+                    if int(t_lp.shape[0]) != b_ref:
+                        raise ValueError(
+                            f"M5State.learned_pair_state batch mismatch: expected {b_ref}, got {tuple(t_lp.shape)}"
+                        )
+
+        if cfg.temporal_mode == "gated_linear":
+            if self.glr_h is None:
+                raise ValueError(
+                    "M5State.glr_h is None for temporal_mode='gated_linear' "
+                    "(state was likely constructed/forked/sliced without canonical M5State methods)"
+                )
+            if nc is not None and nm is not None and int(self.glr_h.shape[1]) != (int(nc) + int(nm)):
+                raise ValueError(
+                    f"M5State.glr_h channel dim mismatch: expected {int(nc) + int(nm)}, got {tuple(self.glr_h.shape)}"
+                )
+        else:
+            if int(self.gru_h.shape[1]) == 0 or int(self.ms_e1.shape[1]) == 0 or int(self.ms_e2.shape[1]) == 0:
+                raise ValueError(
+                    f"M5State GRU/MS fields are empty for temporal_mode='gru_ms': "
+                    f"gru_h={tuple(self.gru_h.shape)}, ms_e1={tuple(self.ms_e1.shape)}, ms_e2={tuple(self.ms_e2.shape)}"
+                )
+            if nc is not None and nm is not None and int(self.gru_h.shape[1]) != (int(nc) + int(nm)):
+                raise ValueError(
+                    f"M5State.gru_h channel dim mismatch: expected {int(nc) + int(nm)}, got {tuple(self.gru_h.shape)}"
+                )
+
+        if cfg.pair_mem_mode == "learned_gated":
+            if self.learned_pair_state is None:
+                raise ValueError(
+                    "M5State.learned_pair_state is None for pair_mem_mode='learned_gated' "
+                    "(state was likely constructed/forked/sliced without canonical M5State methods)"
+                )
+            if nc is not None and nm is not None:
+                if tuple(self.learned_pair_state.pair_mem.shape[:3]) != (b_ref, int(nc), int(nm)):
+                    raise ValueError(
+                        f"M5State.learned_pair_state.pair_mem shape mismatch: expected "
+                        f"({b_ref}, {nc}, {nm}, ...), got {tuple(self.learned_pair_state.pair_mem.shape)}"
+                    )
+        else:
+            if int(self.pair_fast.shape[1]) == 0 or int(self.pair_fast.shape[2]) == 0:
+                raise ValueError(
+                    f"M5State.pair_fast is empty for pair_mem_mode='fixed_stats': shape={tuple(self.pair_fast.shape)}"
+                )
+            if nc is not None and nm is not None and tuple(self.pair_fast.shape[:3]) != (b_ref, int(nc), int(nm)):
+                raise ValueError(
+                    f"M5State.pair_fast shape mismatch: expected ({b_ref}, {nc}, {nm}, ...), "
+                    f"got {tuple(self.pair_fast.shape)}"
+                )
+
+        if cfg.use_temporal_transformer:
+            if self.hist_ring is None:
+                raise ValueError("M5State.hist_ring is None while use_temporal_transformer=True")
+            if int(self.hist_ring.shape[2]) != int(cfg.window):
+                raise ValueError(
+                    f"M5State.hist_ring window mismatch: expected {cfg.window}, got {tuple(self.hist_ring.shape)}"
+                )
+
+        if nc is not None and nm is not None:
+            if tuple(self.cached_edge.shape[:3]) != (b_ref, int(nc), int(nm)):
+                raise ValueError(
+                    f"M5State.cached_edge shape mismatch: expected ({b_ref}, {nc}, {nm}, ...), "
+                    f"got {tuple(self.cached_edge.shape)}"
+                )
+
+    def fields_summary(self) -> dict[str, Any]:
+        """Return a complete, dynamically-inspected summary of every field on `M5State`."""
+        out: dict[str, Any] = {}
+        for f in fields(self):
+            val = getattr(self, f.name)
+            if isinstance(val, torch.Tensor):
+                out[f.name] = {"shape": tuple(val.shape), "dtype": str(val.dtype), "device": str(val.device)}
+            elif isinstance(val, LearnedPairState):
+                out[f.name] = {
+                    lf.name: {
+                        "shape": tuple(getattr(val, lf.name).shape),
+                        "dtype": str(getattr(val, lf.name).dtype),
+                        "device": str(getattr(val, lf.name).device),
+                    }
+                    for lf in fields(val)
+                }
+            elif isinstance(val, _EdgeReadoutCache):
+                flat = val.to_flat_tensors()
+                out[f.name] = {
+                    "n_tensors": len(flat),
+                    "n_refine": len(val.refine),
+                    "shape_pipe_w": tuple(val.pipe_w.shape),
+                    "dtype": str(val.pipe_w.dtype),
+                    "device": str(val.pipe_w.device),
+                }
+            else:
+                out[f.name] = val
+        return out
+
+    def get_nested_tensor(self, name: str) -> Optional[torch.Tensor]:
+        """Retrieve a top-level or dot-nested tensor field (e.g. `'glr_h'` or `'learned_pair_state.pair_mem'`)."""
+        cur: Any = self
+        for part in name.split("."):
+            if cur is None:
+                return None
+            cur = getattr(cur, part, None)
+        return cur if isinstance(cur, torch.Tensor) else None
+
+    def make_carry_grad_state(self) -> tuple[M5State, dict[str, torch.Tensor]]:
+        """Detach `self` (preserving ALL fields) and attach `requires_grad_(True)` on all differentiable carry tensors.
+
+        Covers `ms_e1`, `ms_e2`, `gru_h` (`gru_ms`), `glr_h` (`gated_linear`), all 10 tensors of
+        `learned_pair_state` (`learned_gated`), and `cached_edge`, `cached_ctx_cv`, `cached_ctx_mv`.
+        """
+        base = self.detach()
+        carry: dict[str, torch.Tensor] = {}
+
+        def _leaf(t: torch.Tensor) -> torch.Tensor:
+            return t.detach().clone().requires_grad_(True)
+
+        updates: dict[str, Any] = {"cached_edge_proj": None}
+        for cname in ("cached_edge", "cached_ctx_cv", "cached_ctx_mv"):
+            t = _leaf(getattr(base, cname))
+            carry[cname] = t
+            updates[cname] = t
+
+        if int(base.ms_e1.shape[1]) > 0:
+            for cname in ("ms_e1", "ms_e2", "gru_h"):
+                t = _leaf(getattr(base, cname))
+                carry[cname] = t
+                updates[cname] = t
+
+        if base.glr_h is not None:
+            t_glr = _leaf(base.glr_h)
+            carry["glr_h"] = t_glr
+            updates["glr_h"] = t_glr
+
+        if base.learned_pair_state is not None:
+            lp_kw: dict[str, torch.Tensor] = {}
+            for lf in fields(base.learned_pair_state):
+                t_lp = _leaf(getattr(base.learned_pair_state, lf.name))
+                carry[f"learned_pair_state.{lf.name}"] = t_lp
+                lp_kw[lf.name] = t_lp
+            updates["learned_pair_state"] = LearnedPairState(**lp_kw)
+
+        return replace(base, **updates), carry
+
+
+# ==============================================================================
+# Policy-Bound Refresh Cache Fingerprinting & Terminal-State Snapshots (#584 R1)
+# ==============================================================================
+def _unwrap_m5_policy(model: Any) -> M5Policy:
+    cur = model
+    if isinstance(cur, M5TrainWrapper):
+        cur = cur.policy
+    while hasattr(cur, "_orig_mod"):
+        cur = cur._orig_mod
+    if not isinstance(cur, M5Policy):
+        raise TypeError(f"Expected M5Policy or M5TrainWrapper, got {type(model).__name__}")
+    return cur
+
+
+@dataclass(frozen=True)
+class PolicyCacheFingerprint:
+    """Lightweight exact binding between a refresh cache and its source policy / EMA tag / weights.
+
+    - For `pair_mem_mode == 'fixed_stats'`, `parameter_dependent=False`: cache depends only on public
+      observations and fixed decay constants, so it may safely be shared across online & EMA copies.
+    - For `pair_mem_mode == 'learned_gated'`, `parameter_dependent=True`: cache depends on `pair_mem`
+      weights and source policy/EMA identity; consuming it on any different policy, EMA copy, or
+      after any `pair_mem` weight update raises `ValueError`!
+    """
+
+    pair_mem_mode: str
+    parameter_dependent: bool
+    policy_id: int
+    ema_tag: str
+    param_digest: str
+    refresh: int
+    fixed_stats_params: Optional[tuple[float, float, float, float]] = None
+
+    def verify_compatible(self, model: Any, *, ema_tag: Optional[str] = None) -> None:
+        policy = _unwrap_m5_policy(model)
+        if policy.cfg.pair_mem_mode != self.pair_mem_mode:
+            raise ValueError(
+                f"Refresh cache pair_mem_mode mismatch: cache={self.pair_mem_mode!r}, "
+                f"policy={policy.cfg.pair_mem_mode!r}"
+            )
+        if int(policy.cfg.refresh) != int(self.refresh):
+            raise ValueError(
+                f"Refresh cache cadence mismatch: cache refresh={self.refresh}, policy refresh={policy.cfg.refresh}"
+            )
+        if not self.parameter_dependent:
+            if self.fixed_stats_params is not None:
+                cur_fixed = (
+                    float(policy.cfg.gamma_fast),
+                    float(policy.cfg.gamma_slow),
+                    float(policy.cfg.excit_alpha),
+                    float(policy.cfg.excit_ref),
+                )
+                if cur_fixed != self.fixed_stats_params:
+                    raise ValueError(
+                        f"Refresh cache fixed_stats hyperparams mismatch: cache={self.fixed_stats_params}, "
+                        f"policy={cur_fixed}"
+                    )
+            return
+
+        cur = policy_cache_fingerprint(policy, ema_tag=ema_tag)
+        if cur.ema_tag != self.ema_tag:
+            raise ValueError(
+                f"Parameter-dependent refresh cache EMA tag mismatch: cache ema_tag={self.ema_tag!r} "
+                f"cannot be consumed by policy with ema_tag={cur.ema_tag!r}"
+            )
+        if cur.policy_id != self.policy_id:
+            raise ValueError(
+                f"Parameter-dependent refresh cache policy isolation violation: cache built for "
+                f"policy_id={self.policy_id} (ema_tag={self.ema_tag!r}) cannot be consumed by "
+                f"different policy_id={cur.policy_id} (ema_tag={cur.ema_tag!r})"
+            )
+        if cur.param_digest != self.param_digest:
+            raise ValueError(
+                f"Parameter-dependent refresh cache is stale: pair_mem weights changed "
+                f"(cache digest={self.param_digest}, current digest={cur.param_digest})"
+            )
+
+    def is_compatible(self, model: Any, *, ema_tag: Optional[str] = None) -> bool:
+        try:
+            self.verify_compatible(model, ema_tag=ema_tag)
+            return True
+        except ValueError:
+            return False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def policy_cache_fingerprint(
+    model: Any,
+    *,
+    ema_tag: Optional[str] = None,
+) -> PolicyCacheFingerprint:
+    """Compute a lightweight, bit-exact `PolicyCacheFingerprint` for `M5Policy` or `M5TrainWrapper`."""
+    policy = _unwrap_m5_policy(model)
+    tag = str(ema_tag) if ema_tag is not None else str(getattr(policy, "_cache_ema_tag", "online"))
+    if policy.cfg.pair_mem_mode == "learned_gated":
+        if policy.pair_mem is None:
+            raise ValueError("M5Policy has pair_mem_mode='learned_gated' but policy.pair_mem is None")
+        h = hashlib.blake2b(digest_size=16)
+        for pname, p in sorted(policy.pair_mem.named_parameters()):
+            h.update(pname.encode("utf-8"))
+            h.update(b"\x00")
+            if p.device.type == "meta":
+                h.update(repr((tuple(p.shape), str(p.dtype))).encode("utf-8"))
+            else:
+                h.update(p.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy().tobytes())
+        return PolicyCacheFingerprint(
+            pair_mem_mode="learned_gated",
+            parameter_dependent=True,
+            policy_id=int(id(policy)),
+            ema_tag=tag,
+            param_digest=h.hexdigest(),
+            refresh=int(policy.cfg.refresh),
+            fixed_stats_params=None,
+        )
+
+    fixed_params = (
+        float(policy.cfg.gamma_fast),
+        float(policy.cfg.gamma_slow),
+        float(policy.cfg.excit_alpha),
+        float(policy.cfg.excit_ref),
+    )
+    digest = hashlib.blake2b(repr(fixed_params).encode("utf-8"), digest_size=16).hexdigest()
+    return PolicyCacheFingerprint(
+        pair_mem_mode="fixed_stats",
+        parameter_dependent=False,
+        policy_id=int(id(policy)),
+        ema_tag=tag,
+        param_digest=digest,
+        refresh=int(policy.cfg.refresh),
+        fixed_stats_params=fixed_params,
+    )
+
+
+@dataclass
+class PairGramBoundaryState:
+    """Compact parameter-free boundary snapshot required for bit-exact FP32 streaming recompute & continuation."""
+
+    t_offset: int          # Sequence index `t0` where this snapshot applies
+    state_tick: int        # Absolute `M5State.tick` at `t0`
+    has_ctx: bool          # `M5State.has_ctx` at `t0`
+    du_ring: torch.Tensor
+    pair_fast: torch.Tensor
+    u2_fast: torch.Tensor
+    y2_fast: torch.Tensor
+    pair_slow: torch.Tensor
+    u2_slow: torch.Tensor
+    y2_slow: torch.Tensor
+    pair_excit: torch.Tensor
+    u2_excit: torch.Tensor
+    y2_excit: torch.Tensor
+    excit_count: torch.Tensor
+    gram_fast: torch.Tensor
+    gram_slow: torch.Tensor
+    gram_excit: torch.Tensor
+    gram_u2_fast: torch.Tensor
+    gram_u2_slow: torch.Tensor
+    gram_u2_excit: torch.Tensor
+
+    @classmethod
+    def from_m5_state(cls, st: M5State, *, t_offset: int = 0) -> PairGramBoundaryState:
+        return cls(
+            t_offset=int(t_offset),
+            state_tick=int(st.tick),
+            has_ctx=bool(st.has_ctx),
+            du_ring=st.du_ring.detach().float().clone(),
+            pair_fast=st.pair_fast.detach().float().clone(),
+            u2_fast=st.u2_fast.detach().float().clone(),
+            y2_fast=st.y2_fast.detach().float().clone(),
+            pair_slow=st.pair_slow.detach().float().clone(),
+            u2_slow=st.u2_slow.detach().float().clone(),
+            y2_slow=st.y2_slow.detach().float().clone(),
+            pair_excit=st.pair_excit.detach().float().clone(),
+            u2_excit=st.u2_excit.detach().float().clone(),
+            y2_excit=st.y2_excit.detach().float().clone(),
+            excit_count=st.excit_count.detach().float().clone(),
+            gram_fast=st.gram_fast.detach().float().clone(),
+            gram_slow=st.gram_slow.detach().float().clone(),
+            gram_excit=st.gram_excit.detach().float().clone(),
+            gram_u2_fast=st.gram_u2_fast.detach().float().clone(),
+            gram_u2_slow=st.gram_u2_slow.detach().float().clone(),
+            gram_u2_excit=st.gram_u2_excit.detach().float().clone(),
+        )
+
+    def slice_batch(self, b_sl: Any) -> PairGramBoundaryState:
+        return PairGramBoundaryState(
+            t_offset=self.t_offset,
+            state_tick=self.state_tick,
+            has_ctx=self.has_ctx,
+            du_ring=self.du_ring[b_sl],
+            pair_fast=self.pair_fast[b_sl],
+            u2_fast=self.u2_fast[b_sl],
+            y2_fast=self.y2_fast[b_sl],
+            pair_slow=self.pair_slow[b_sl],
+            u2_slow=self.u2_slow[b_sl],
+            y2_slow=self.y2_slow[b_sl],
+            pair_excit=self.pair_excit[b_sl],
+            u2_excit=self.u2_excit[b_sl],
+            y2_excit=self.y2_excit[b_sl],
+            excit_count=self.excit_count[b_sl],
+            gram_fast=self.gram_fast[b_sl],
+            gram_slow=self.gram_slow[b_sl],
+            gram_excit=self.gram_excit[b_sl],
+            gram_u2_fast=self.gram_u2_fast[b_sl],
+            gram_u2_slow=self.gram_u2_slow[b_sl],
+            gram_u2_excit=self.gram_u2_excit[b_sl],
+        )
+
+    def memory_bytes(self) -> int:
+        tensors = (
+            self.du_ring,
+            self.pair_fast,
+            self.u2_fast,
+            self.y2_fast,
+            self.pair_slow,
+            self.u2_slow,
+            self.y2_slow,
+            self.pair_excit,
+            self.u2_excit,
+            self.y2_excit,
+            self.excit_count,
+            self.gram_fast,
+            self.gram_slow,
+            self.gram_excit,
+            self.gram_u2_fast,
+            self.gram_u2_slow,
+            self.gram_u2_excit,
+        )
+        return sum(int(t.numel()) * int(t.element_size()) for t in tensors)
+
+
+@dataclass
+class LearnedPairBoundaryState:
+    """Compact parameter-dependent boundary snapshot for `pair_mem_mode == 'learned_gated'`."""
+
+    t_offset: int
+    state_tick: int
+    has_ctx: bool
+    state: LearnedPairState
+
+    @classmethod
+    def from_m5_state(cls, st: M5State, *, t_offset: int = 0) -> LearnedPairBoundaryState:
+        if st.learned_pair_state is None:
+            raise ValueError("M5State.learned_pair_state is None; cannot create LearnedPairBoundaryState")
+        return cls(
+            t_offset=int(t_offset),
+            state_tick=int(st.tick),
+            has_ctx=bool(st.has_ctx),
+            state=st.learned_pair_state.detach().to(dtype=torch.float32).clone(),
+        )
+
+    def slice_batch(self, b_sl: Any) -> LearnedPairBoundaryState:
+        return LearnedPairBoundaryState(
+            t_offset=self.t_offset,
+            state_tick=self.state_tick,
+            has_ctx=self.has_ctx,
+            state=self.state.slice_batch(b_sl),
+        )
+
+    def memory_bytes(self) -> int:
+        return self.state.memory_bytes()
+
+
+class CachedRefreshChunk(tuple):
+    """2-tuple `(pair_stats, gram_raw)` carrying exact terminal pair state and policy fingerprint.
+
+    100% unpack-compatible with legacy `(ps, gr) = cache.get_chunk(...)` while preserving:
+      1. Exact terminal pair/gram state (`PairGramBoundaryState` or `LearnedPairBoundaryState`) so
+         `cached 32 -> uncached 32` matches `raw 64` to `< 1e-5` FP32 across all 4 modes, AND
+      2. Exact `PolicyCacheFingerprint` verifying policy/EMA/weight isolation in `learned_gated` mode.
+    """
+
+    pair_stats: torch.Tensor
+    gram_raw: torch.Tensor
+    terminal_pair_state: Optional[Union[PairGramBoundaryState, LearnedPairBoundaryState, LearnedPairState]]
+    fingerprint: Optional[PolicyCacheFingerprint]
+    parameter_dependent: bool
+    ref_ticks: tuple[int, ...]
+    chunk_span: Optional[tuple[int, int]]
+    cache_only_noncontinuable: bool
+
+    def __new__(
+        cls,
+        pair_stats: torch.Tensor,
+        gram_raw: torch.Tensor,
+        *,
+        terminal_pair_state: Optional[Union[PairGramBoundaryState, LearnedPairBoundaryState, LearnedPairState]] = None,
+        fingerprint: Optional[PolicyCacheFingerprint] = None,
+        ref_ticks: Sequence[int] = (),
+        chunk_span: Optional[tuple[int, int]] = None,
+        cache_only_noncontinuable: bool = False,
+    ) -> CachedRefreshChunk:
+        obj = super().__new__(cls, (pair_stats, gram_raw))
+        obj.pair_stats = pair_stats
+        obj.gram_raw = gram_raw
+        obj.terminal_pair_state = None if cache_only_noncontinuable else terminal_pair_state
+        obj.fingerprint = fingerprint
+        obj.parameter_dependent = bool(fingerprint.parameter_dependent) if fingerprint is not None else False
+        obj.ref_ticks = tuple(int(x) for x in ref_ticks)
+        obj.chunk_span = None if chunk_span is None else (int(chunk_span[0]), int(chunk_span[1]))
+        obj.cache_only_noncontinuable = bool(cache_only_noncontinuable or (obj.terminal_pair_state is None))
+        return obj
 
 
 class TransformerBlock(nn.Module):
@@ -2354,6 +2943,13 @@ class M5Policy(nn.Module):
         m = obs.mv_feat.shape[1]
         dev = obs.cv_feat.device
         st = self.init_state(b, c, m, device=dev) if state is None else state
+        st.validate_for_config(self.cfg, batch=b, nc=c, nm=m)
+        if st.pair_state_stale:
+            raise RuntimeError(
+                "Cannot call step_act from an M5State produced by a non-continuable cached replay "
+                "(pair_state_stale=True); use a terminal-state-preserving RefreshStatsCache / "
+                "CachedRefreshChunk or run uncached from raw history."
+            )
         dt_b = dt.to(device=dev, dtype=torch.float32)
         if dt_b.ndim == 0:
             dt_b = dt_b.reshape(1).expand(b)
@@ -2603,7 +3199,8 @@ class M5Policy(nn.Module):
         *,
         return_features: bool = False,
         expand_edge_feat: bool = True,
-        precomputed_pair_gram: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+        precomputed_pair_gram: Optional[Any] = None,
+        cached_refresh_stats: Optional[Any] = None,
     ) -> Union[
         tuple[torch.Tensor, torch.Tensor, M5State],
         tuple[torch.Tensor, torch.Tensor, M5State, dict[str, Any]],
@@ -2622,11 +3219,78 @@ class M5Policy(nn.Module):
             dt: `(B,)` or scalar period in seconds.
             init_state: Optional starting `M5State` at chunk boundary.
             return_features: If True (training only!), also return dict with sequence `edge_feat`, `cv_feat`, `mv_feat`.
+            precomputed_pair_gram: Optional `CachedRefreshChunk`, `RefreshStatsCache`, or legacy `(ps, gr)` 2-tuple.
+            cached_refresh_stats: Alias for `precomputed_pair_gram` accepting `RefreshStatsCache` / `CachedRefreshChunk`.
         """
+        if precomputed_pair_gram is not None and cached_refresh_stats is not None:
+            raise ValueError("Pass at most one of precomputed_pair_gram or cached_refresh_stats")
+        cache_in = cached_refresh_stats if cached_refresh_stats is not None else precomputed_pair_gram
+
         b, t_len, c, _ = obs_seq.cv_feat.shape
         m = obs_seq.mv_feat.shape[2]
         dev = obs_seq.cv_feat.device
         st = self.init_state(b, c, m, device=dev) if init_state is None else init_state
+        st.validate_for_config(self.cfg, batch=b, nc=c, nm=m)
+
+        if cache_in is None and st.pair_state_stale:
+            raise RuntimeError(
+                "Cannot continue uncached forward_sequence from an M5State produced by a "
+                "non-continuable cached replay (pair_state_stale=True); use a terminal-state-preserving "
+                "RefreshStatsCache / CachedRefreshChunk or run uncached from raw history."
+            )
+
+        # Resolve RefreshStatsCache / CachedRefreshChunk / legacy 2-tuple & verify policy fingerprint
+        term_pair_state: Optional[Union[PairGramBoundaryState, LearnedPairBoundaryState, LearnedPairState]] = None
+        ps_r_in_raw: Optional[torch.Tensor] = None
+        gr_r_in_raw: Optional[torch.Tensor] = None
+        if cache_in is not None:
+            if hasattr(cache_in, "get_chunk") and callable(cache_in.get_chunk):
+                c_init_tick = getattr(cache_in, "init_tick", None)
+                if c_init_tick is not None and int(c_init_tick) != int(st.tick):
+                    raise ValueError(
+                        f"RefreshStatsCache init_tick mismatch: cache built at tick={c_init_tick}, "
+                        f"but init_state.tick={st.tick}"
+                    )
+                c_seq_len = getattr(cache_in, "seq_len", None)
+                if c_seq_len is not None and t_len > int(c_seq_len):
+                    raise ValueError(
+                        f"RefreshStatsCache seq_len={c_seq_len} is shorter than obs_seq t_len={t_len}"
+                    )
+                cache_in = cache_in.get_chunk(
+                    policy=self,
+                    obs_seq=obs_seq,
+                    b_sl=slice(0, b),
+                    t0=0,
+                    t1=t_len,
+                    as_fp32=False,
+                )
+
+            if isinstance(cache_in, CachedRefreshChunk):
+                if cache_in.fingerprint is not None:
+                    cache_in.fingerprint.verify_compatible(self)
+                elif self.cfg.pair_mem_mode == "learned_gated":
+                    raise ValueError(
+                        "Parameter-dependent learned_gated CachedRefreshChunk requires a PolicyCacheFingerprint"
+                    )
+                if cache_in.chunk_span is not None:
+                    span_len_c = int(cache_in.chunk_span[1]) - int(cache_in.chunk_span[0])
+                    if span_len_c != t_len:
+                        raise ValueError(
+                            f"CachedRefreshChunk span length mismatch: chunk_span={cache_in.chunk_span} "
+                            f"(len={span_len_c}) != obs_seq t_len={t_len}"
+                        )
+                ps_r_in_raw = cache_in.pair_stats
+                gr_r_in_raw = cache_in.gram_raw
+                term_pair_state = cache_in.terminal_pair_state
+            else:
+                if self.cfg.pair_mem_mode == "learned_gated":
+                    raise ValueError(
+                        "Cannot consume untagged raw (pair_stats, gram_raw) tuple in parameter-dependent "
+                        "learned_gated mode; pass a policy-fingerprinted RefreshStatsCache or CachedRefreshChunk."
+                    )
+                ps_r_in_raw, gr_r_in_raw = cache_in
+                term_pair_state = None
+
         dt_b = dt.to(device=dev, dtype=torch.float32)
         if dt_b.ndim == 0:
             dt_b = dt_b.reshape(1).expand(b)
@@ -2677,6 +3341,7 @@ class M5Policy(nn.Module):
 
             ps_r_pre: Optional[torch.Tensor] = None
             gr_r_pre: Optional[torch.Tensor] = None
+            end_pair_state_stale = False
             if self.cfg.pair_mem_mode == "learned_gated":
                 assert self.pair_mem is not None and st.learned_pair_state is not None
                 pair_fast, u2_fast, y2_fast = st.pair_fast, st.u2_fast, st.y2_fast
@@ -2685,18 +3350,46 @@ class M5Policy(nn.Module):
                 excit_count = st.excit_count
                 gram_fast, gram_slow, gram_excit = st.gram_fast, st.gram_slow, st.gram_excit
                 gram_u2_fast, gram_u2_slow, gram_u2_excit = st.gram_u2_fast, st.gram_u2_slow, st.gram_u2_excit
-                if precomputed_pair_gram is not None and (not torch.is_grad_enabled()):
-                    ps_r_in, gr_r_in = precomputed_pair_gram
+                if cache_in is not None and (not torch.is_grad_enabled()):
+                    assert ps_r_in_raw is not None and gr_r_in_raw is not None
                     if len(refresh_ticks) > 0:
-                        if int(ps_r_in.shape[1]) != len(refresh_ticks) or int(gr_r_in.shape[1]) != len(refresh_ticks):
+                        if int(ps_r_in_raw.shape[1]) != len(refresh_ticks) or int(gr_r_in_raw.shape[1]) != len(refresh_ticks):
                             raise ValueError(
-                                f"precomputed_pair_gram length mismatch: got {(int(ps_r_in.shape[1]), int(gr_r_in.shape[1]))}, "
+                                f"precomputed_pair_gram length mismatch: got "
+                                f"{(int(ps_r_in_raw.shape[1]), int(gr_r_in_raw.shape[1]))}, "
                                 f"expected {len(refresh_ticks)} refresh ticks"
                             )
-                        ps_r_pre = ps_r_in.detach().to(device=dev, dtype=torch.float32)
-                        gr_r_pre = gr_r_in.detach().to(device=dev, dtype=torch.float32)
-                    learned_pair_end: Optional[LearnedPairState] = st.learned_pair_state
+                        ps_r_pre = ps_r_in_raw.detach().to(device=dev, dtype=torch.float32)
+                        gr_r_pre = gr_r_in_raw.detach().to(device=dev, dtype=torch.float32)
+                    if term_pair_state is not None:
+                        lp_term = (
+                            term_pair_state.state
+                            if isinstance(term_pair_state, LearnedPairBoundaryState)
+                            else term_pair_state
+                        )
+                        if not isinstance(lp_term, LearnedPairState):
+                            raise TypeError(
+                                f"Expected LearnedPairState/LearnedPairBoundaryState terminal state in "
+                                f"learned_gated mode, got {type(term_pair_state).__name__}"
+                            )
+                        if tuple(lp_term.pair_mem.shape[:3]) != (b, c, m):
+                            raise ValueError(
+                                f"Terminal LearnedPairState shape mismatch: expected ({b}, {c}, {m}, ...), "
+                                f"got {tuple(lp_term.pair_mem.shape)}"
+                            )
+                        learned_pair_end: Optional[LearnedPairState] = lp_term.detach().to(
+                            device=dev, dtype=torch.float32
+                        ).clone()
+                        end_pair_state_stale = False
+                    else:
+                        learned_pair_end = st.learned_pair_state
+                        end_pair_state_stale = (t_len > 0) or bool(st.pair_state_stale)
                 else:
+                    if st.pair_state_stale:
+                        raise RuntimeError(
+                            "Cannot run learned_gated pair_mem.forward_sequence from a stale M5State "
+                            "(pair_state_stale=True)"
+                        )
                     ps_r_pre, gr_r_pre, learned_pair_end = self.pair_mem.forward_sequence(
                         obs_seq.dy_innov,
                         obs_seq.d2y_innov,
@@ -2706,6 +3399,7 @@ class M5Policy(nn.Module):
                         st.learned_pair_state,
                         refresh_ticks,
                     )
+                    end_pair_state_stale = False
             else:
                 learned_pair_end = None
                 # Scan parameter-free pair/gram state under no_grad (or skip completely when cached from rollout!)
@@ -2719,16 +3413,47 @@ class M5Policy(nn.Module):
                     st.gram_u2_slow.float(),
                     st.gram_u2_excit.float(),
                 )
-                if precomputed_pair_gram is not None:
-                    ps_r_in, gr_r_in = precomputed_pair_gram
+                if cache_in is not None:
+                    assert ps_r_in_raw is not None and gr_r_in_raw is not None
                     if len(refresh_ticks) > 0:
-                        if int(ps_r_in.shape[1]) != len(refresh_ticks) or int(gr_r_in.shape[1]) != len(refresh_ticks):
+                        if int(ps_r_in_raw.shape[1]) != len(refresh_ticks) or int(gr_r_in_raw.shape[1]) != len(refresh_ticks):
                             raise ValueError(
-                                f"precomputed_pair_gram length mismatch: got {(int(ps_r_in.shape[1]), int(gr_r_in.shape[1]))}, "
+                                f"precomputed_pair_gram length mismatch: got "
+                                f"{(int(ps_r_in_raw.shape[1]), int(gr_r_in_raw.shape[1]))}, "
                                 f"expected {len(refresh_ticks)} refresh ticks"
                             )
-                        ps_r_pre = ps_r_in.detach().to(device=dev, dtype=torch.float32)
-                        gr_r_pre = gr_r_in.detach().to(device=dev, dtype=torch.float32)
+                        ps_r_pre = ps_r_in_raw.detach().to(device=dev, dtype=torch.float32)
+                        gr_r_pre = gr_r_in_raw.detach().to(device=dev, dtype=torch.float32)
+                    if term_pair_state is not None:
+                        if not isinstance(term_pair_state, PairGramBoundaryState):
+                            raise TypeError(
+                                f"Expected PairGramBoundaryState terminal state in fixed_stats mode, "
+                                f"got {type(term_pair_state).__name__}"
+                            )
+                        if tuple(term_pair_state.pair_fast.shape[:3]) != (b, c, m):
+                            raise ValueError(
+                                f"Terminal PairGramBoundaryState shape mismatch: expected ({b}, {c}, {m}, ...), "
+                                f"got {tuple(term_pair_state.pair_fast.shape)}"
+                            )
+                        pair_fast = term_pair_state.pair_fast.detach().to(device=dev, dtype=torch.float32).clone()
+                        u2_fast = term_pair_state.u2_fast.detach().to(device=dev, dtype=torch.float32).clone()
+                        y2_fast = term_pair_state.y2_fast.detach().to(device=dev, dtype=torch.float32).clone()
+                        pair_slow = term_pair_state.pair_slow.detach().to(device=dev, dtype=torch.float32).clone()
+                        u2_slow = term_pair_state.u2_slow.detach().to(device=dev, dtype=torch.float32).clone()
+                        y2_slow = term_pair_state.y2_slow.detach().to(device=dev, dtype=torch.float32).clone()
+                        pair_excit = term_pair_state.pair_excit.detach().to(device=dev, dtype=torch.float32).clone()
+                        u2_excit = term_pair_state.u2_excit.detach().to(device=dev, dtype=torch.float32).clone()
+                        y2_excit = term_pair_state.y2_excit.detach().to(device=dev, dtype=torch.float32).clone()
+                        excit_count = term_pair_state.excit_count.detach().to(device=dev, dtype=torch.float32).clone()
+                        gram_fast = term_pair_state.gram_fast.detach().to(device=dev, dtype=torch.float32).clone()
+                        gram_slow = term_pair_state.gram_slow.detach().to(device=dev, dtype=torch.float32).clone()
+                        gram_excit = term_pair_state.gram_excit.detach().to(device=dev, dtype=torch.float32).clone()
+                        gram_u2_fast = term_pair_state.gram_u2_fast.detach().to(device=dev, dtype=torch.float32).clone()
+                        gram_u2_slow = term_pair_state.gram_u2_slow.detach().to(device=dev, dtype=torch.float32).clone()
+                        gram_u2_excit = term_pair_state.gram_u2_excit.detach().to(device=dev, dtype=torch.float32).clone()
+                        end_pair_state_stale = False
+                    else:
+                        end_pair_state_stale = (t_len > 0) or bool(st.pair_state_stale)
                 else:
                     ref_pair_stats: list[torch.Tensor] = []
                     ref_gram_raw: list[torch.Tensor] = []
@@ -2967,6 +3692,7 @@ class M5Policy(nn.Module):
             cached_edge_proj=None,
             glr_h=glr_h_end,
             learned_pair_state=learned_pair_end,
+            pair_state_stale=end_pair_state_stale,
         )
         if return_features:
             seg_tick_list: list[int] = []
@@ -3347,6 +4073,11 @@ __all__ = [
     "RMSNorm",
     "M5Config",
     "M5State",
+    "PolicyCacheFingerprint",
+    "policy_cache_fingerprint",
+    "PairGramBoundaryState",
+    "LearnedPairBoundaryState",
+    "CachedRefreshChunk",
     "CascadedMultiScaleMemory",
     "FastGRUCell",
     "SharedGatedLinearRecurrence",

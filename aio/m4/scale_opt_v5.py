@@ -35,7 +35,7 @@ Core components:
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 from typing import Any, Callable, Iterator, Literal, Mapping, Optional, Sequence, Union
 
@@ -50,10 +50,14 @@ from aio.m4.core_v5 import (
     N_LAG_BINS,
     W_PIPE,
     AxialPairMix,
+    CachedRefreshChunk,
     LagPoolEncoder,
+    LearnedPairBoundaryState,
     M5Config,
     M5Policy,
     M5State,
+    PairGramBoundaryState,
+    PolicyCacheFingerprint,
     _EdgeReadoutCache,
     _HIST_TOKEN_DIM,
     _PAIR_STAT_DIM,
@@ -61,8 +65,10 @@ from aio.m4.core_v5 import (
     _URG_FEAT_DIM,
     _autocast_device_type,
     _linear_fp32,
+    policy_cache_fingerprint,
 )
 from aio.m4.obs_v2 import F_CV_V2, F_MV_V2, F_PRIOR_V2, ObsV2Step, symlog
+from aio.m4.temporal_v5 import LEARNED_PAIR_SUMMARY_DIM
 
 RefreshCachePolicy = Literal["fp32", "bf16", "recompute"]
 _VALID_CACHE_POLICIES: tuple[str, ...] = ("fp32", "bf16", "recompute")
@@ -458,103 +464,6 @@ def estimate_m5_scale_profile(
 # ==============================================================================
 # 2A. Zero-Bloat Refresh Cache Policies (`fp32` | `bf16` | `recompute`)
 # ==============================================================================
-@dataclass
-class PairGramBoundaryState:
-    """Compact parameter-free boundary snapshot required for bit-exact FP32 streaming recompute."""
-
-    t_offset: int          # Sequence index `t0` where this snapshot applies
-    state_tick: int        # Absolute `M5State.tick` at `t0`
-    has_ctx: bool          # `M5State.has_ctx` at `t0`
-    du_ring: torch.Tensor
-    pair_fast: torch.Tensor
-    u2_fast: torch.Tensor
-    y2_fast: torch.Tensor
-    pair_slow: torch.Tensor
-    u2_slow: torch.Tensor
-    y2_slow: torch.Tensor
-    pair_excit: torch.Tensor
-    u2_excit: torch.Tensor
-    y2_excit: torch.Tensor
-    excit_count: torch.Tensor
-    gram_fast: torch.Tensor
-    gram_slow: torch.Tensor
-    gram_excit: torch.Tensor
-    gram_u2_fast: torch.Tensor
-    gram_u2_slow: torch.Tensor
-    gram_u2_excit: torch.Tensor
-
-    @classmethod
-    def from_m5_state(cls, st: M5State, *, t_offset: int = 0) -> PairGramBoundaryState:
-        return cls(
-            t_offset=int(t_offset),
-            state_tick=int(st.tick),
-            has_ctx=bool(st.has_ctx),
-            du_ring=st.du_ring.detach().float().clone(),
-            pair_fast=st.pair_fast.detach().float().clone(),
-            u2_fast=st.u2_fast.detach().float().clone(),
-            y2_fast=st.y2_fast.detach().float().clone(),
-            pair_slow=st.pair_slow.detach().float().clone(),
-            u2_slow=st.u2_slow.detach().float().clone(),
-            y2_slow=st.y2_slow.detach().float().clone(),
-            pair_excit=st.pair_excit.detach().float().clone(),
-            u2_excit=st.u2_excit.detach().float().clone(),
-            y2_excit=st.y2_excit.detach().float().clone(),
-            excit_count=st.excit_count.detach().float().clone(),
-            gram_fast=st.gram_fast.detach().float().clone(),
-            gram_slow=st.gram_slow.detach().float().clone(),
-            gram_excit=st.gram_excit.detach().float().clone(),
-            gram_u2_fast=st.gram_u2_fast.detach().float().clone(),
-            gram_u2_slow=st.gram_u2_slow.detach().float().clone(),
-            gram_u2_excit=st.gram_u2_excit.detach().float().clone(),
-        )
-
-    def slice_batch(self, b_sl: slice) -> PairGramBoundaryState:
-        return PairGramBoundaryState(
-            t_offset=self.t_offset,
-            state_tick=self.state_tick,
-            has_ctx=self.has_ctx,
-            du_ring=self.du_ring[b_sl],
-            pair_fast=self.pair_fast[b_sl],
-            u2_fast=self.u2_fast[b_sl],
-            y2_fast=self.y2_fast[b_sl],
-            pair_slow=self.pair_slow[b_sl],
-            u2_slow=self.u2_slow[b_sl],
-            y2_slow=self.y2_slow[b_sl],
-            pair_excit=self.pair_excit[b_sl],
-            u2_excit=self.u2_excit[b_sl],
-            y2_excit=self.y2_excit[b_sl],
-            excit_count=self.excit_count[b_sl],
-            gram_fast=self.gram_fast[b_sl],
-            gram_slow=self.gram_slow[b_sl],
-            gram_excit=self.gram_excit[b_sl],
-            gram_u2_fast=self.gram_u2_fast[b_sl],
-            gram_u2_slow=self.gram_u2_slow[b_sl],
-            gram_u2_excit=self.gram_u2_excit[b_sl],
-        )
-
-    def memory_bytes(self) -> int:
-        tensors = (
-            self.du_ring,
-            self.pair_fast,
-            self.u2_fast,
-            self.y2_fast,
-            self.pair_slow,
-            self.u2_slow,
-            self.y2_slow,
-            self.pair_excit,
-            self.u2_excit,
-            self.y2_excit,
-            self.excit_count,
-            self.gram_fast,
-            self.gram_slow,
-            self.gram_excit,
-            self.gram_u2_fast,
-            self.gram_u2_slow,
-            self.gram_u2_excit,
-        )
-        return sum(int(t.numel()) * int(t.element_size()) for t in tensors)
-
-
 def _refresh_ticks_for_span(init_tick: int, init_has_ctx: bool, t_len: int, refresh: int) -> list[int]:
     ticks: list[int] = []
     for ti in range(t_len):
@@ -716,18 +625,80 @@ def _stream_pair_gram_from_boundary(
     return ps_out, gr_out, end_boundary
 
 
+@torch.no_grad()
+def _stream_learned_pair_from_boundary(
+    policy: M5Policy,
+    obs_seq_b: ObsV2Step,
+    boundary: LearnedPairBoundaryState,
+    t0: int,
+    t1: int,
+) -> tuple[torch.Tensor, torch.Tensor, LearnedPairBoundaryState]:
+    """Exact FP32 streaming recompute of `(pair_summary, gram_raw)` over `[t0, t1)` for `learned_gated`."""
+    if policy.pair_mem is None:
+        raise ValueError("_stream_learned_pair_from_boundary requires pair_mem_mode='learned_gated'")
+    b0_t = boundary.t_offset
+    if b0_t > t0:
+        raise ValueError(f"Boundary t_offset={b0_t} exceeds chunk start t0={t0}")
+    dev = obs_seq_b.cv_feat.device
+    span_len = t1 - b0_t
+    ac_type = _autocast_device_type(dev)
+    all_local_refs = _refresh_ticks_for_span(boundary.state_tick, boundary.has_ctx, span_len, policy.cfg.refresh)
+    wanted_local_refs = [lti for lti in all_local_refs if (b0_t + lti) >= t0]
+    lp_in = boundary.state.to(device=dev, dtype=torch.float32)
+
+    with torch.autocast(ac_type, enabled=False):
+        ps_out, gr_out, lp_end = policy.pair_mem.forward_sequence(
+            obs_seq_b.dy_innov[:, b0_t:t1],
+            obs_seq_b.d2y_innov[:, b0_t:t1],
+            obs_seq_b.du_innov[:, b0_t:t1],
+            obs_seq_b.cv_mask[:, b0_t:t1],
+            obs_seq_b.mv_mask[:, b0_t:t1],
+            lp_in,
+            wanted_local_refs,
+        )
+
+    end_boundary = LearnedPairBoundaryState(
+        t_offset=t1,
+        state_tick=boundary.state_tick + span_len,
+        has_ctx=True if span_len > 0 else boundary.has_ctx,
+        state=lp_end.detach().to(dtype=torch.float32).clone(),
+    )
+    return ps_out, gr_out, end_boundary
+
+
+BoundaryState = Union[PairGramBoundaryState, LearnedPairBoundaryState]
+
+
 @dataclass
 class RefreshStatsCache:
-    """Zero-bloat refresh pair/gram cache supporting `fp32`, `bf16`, and chunk-boundary `recompute`."""
+    """Zero-bloat, policy-bound refresh pair/gram cache supporting `fp32`, `bf16`, and `recompute` across all 4 modes.
+
+    Guarantees:
+      1. Exact continuation parity: carries terminal pair/gram state snapshots so running 32 steps
+         WITH cache and immediately continuing 32 steps WITHOUT cache matches raw 64 steps to `< 1e-5` FP32
+         across all 4 `(temporal_mode x pair_mem_mode)` combos (unless `cache_only_noncontinuable=True`,
+         which explicitly marks returned `M5State.pair_state_stale=True` and raises on uncached continuation).
+      2. Parameter-dependent cache isolation: records exact `PolicyCacheFingerprint` at build time:
+         - `fixed_stats`: `parameter_dependent=False` (safe to share across online/EMA policies).
+         - `learned_gated`: `parameter_dependent=True` (verifies policy identity, EMA tag, and exact
+           `pair_mem` weight digest on consumption — raising `ValueError` on any mismatch or weight change!).
+    """
 
     policy: RefreshCachePolicy
     ref_ticks: tuple[int, ...]
     ref_pair_stats: Optional[torch.Tensor] = None
     ref_gram_raw: Optional[torch.Tensor] = None
-    boundaries: dict[int, PairGramBoundaryState] = field(default_factory=dict)
+    boundaries: dict[int, BoundaryState] = field(default_factory=dict)
+    end_states: dict[int, BoundaryState] = field(default_factory=dict)
     time_chunk: Optional[int] = None
+    fingerprint: Optional[PolicyCacheFingerprint] = None
+    parameter_dependent: bool = False
+    init_tick: Optional[int] = None
+    init_has_ctx: Optional[bool] = None
+    seq_len: Optional[int] = None
+    cache_only_noncontinuable: bool = False
 
-    def memory_bytes(self) -> int:
+    def memory_bytes(self, *, include_end_states: bool = False) -> int:
         total = 0
         if self.ref_pair_stats is not None:
             total += int(self.ref_pair_stats.numel()) * int(self.ref_pair_stats.element_size())
@@ -735,10 +706,30 @@ class RefreshStatsCache:
             total += int(self.ref_gram_raw.numel()) * int(self.ref_gram_raw.element_size())
         for b_st in self.boundaries.values():
             total += b_st.memory_bytes()
+        if include_end_states:
+            for k, e_st in self.end_states.items():
+                if k not in self.boundaries:
+                    total += e_st.memory_bytes()
         return total
 
-    def memory_mib(self) -> float:
-        return self.memory_bytes() / (1024.0 ** 2)
+    def total_memory_bytes(self) -> int:
+        return self.memory_bytes(include_end_states=True)
+
+    def memory_mib(self, *, include_end_states: bool = False) -> float:
+        return self.memory_bytes(include_end_states=include_end_states) / (1024.0 ** 2)
+
+    def verify_policy(self, policy: Any, *, ema_tag: Optional[str] = None) -> None:
+        if self.fingerprint is not None:
+            self.fingerprint.verify_compatible(policy, ema_tag=ema_tag)
+        elif self.parameter_dependent:
+            raise ValueError("Parameter-dependent RefreshStatsCache is missing a PolicyCacheFingerprint")
+
+    def matches_policy(self, policy: Any, *, ema_tag: Optional[str] = None) -> bool:
+        try:
+            self.verify_policy(policy, ema_tag=ema_tag)
+            return True
+        except ValueError:
+            return False
 
     @classmethod
     def from_rollout_tensors(
@@ -748,12 +739,20 @@ class RefreshStatsCache:
         ref_ticks: Sequence[int],
         ref_pair_stats: Optional[torch.Tensor] = None,
         ref_gram_raw: Optional[torch.Tensor] = None,
-        boundaries: Optional[Mapping[int, PairGramBoundaryState]] = None,
+        boundaries: Optional[Mapping[int, BoundaryState]] = None,
+        end_states: Optional[Mapping[int, BoundaryState]] = None,
         time_chunk: Optional[int] = None,
+        fingerprint: Optional[PolicyCacheFingerprint] = None,
+        init_tick: Optional[int] = None,
+        init_has_ctx: Optional[bool] = None,
+        seq_len: Optional[int] = None,
+        cache_only_noncontinuable: bool = False,
     ) -> RefreshStatsCache:
         if policy_mode not in _VALID_CACHE_POLICIES:
             raise ValueError(f"Unsupported policy_mode={policy_mode!r}; expected one of {_VALID_CACHE_POLICIES}")
         rt = tuple(int(x) for x in ref_ticks)
+        param_dep = bool(fingerprint.parameter_dependent) if fingerprint is not None else False
+        end_map = {} if cache_only_noncontinuable else {int(k): v for k, v in (end_states or {}).items()}
         if policy_mode == "fp32":
             if ref_pair_stats is None or ref_gram_raw is None:
                 raise ValueError("fp32 cache requires ref_pair_stats and ref_gram_raw")
@@ -763,7 +762,14 @@ class RefreshStatsCache:
                 ref_pair_stats=ref_pair_stats.detach().to(dtype=torch.float32).contiguous(),
                 ref_gram_raw=ref_gram_raw.detach().to(dtype=torch.float32).contiguous(),
                 boundaries={},
+                end_states=end_map,
                 time_chunk=time_chunk,
+                fingerprint=fingerprint,
+                parameter_dependent=param_dep,
+                init_tick=init_tick,
+                init_has_ctx=init_has_ctx,
+                seq_len=seq_len,
+                cache_only_noncontinuable=bool(cache_only_noncontinuable),
             )
         if policy_mode == "bf16":
             if ref_pair_stats is None or ref_gram_raw is None:
@@ -774,17 +780,32 @@ class RefreshStatsCache:
                 ref_pair_stats=ref_pair_stats.detach().to(dtype=torch.bfloat16).contiguous(),
                 ref_gram_raw=ref_gram_raw.detach().to(dtype=torch.bfloat16).contiguous(),
                 boundaries={},
+                end_states=end_map,
                 time_chunk=time_chunk,
+                fingerprint=fingerprint,
+                parameter_dependent=param_dep,
+                init_tick=init_tick,
+                init_has_ctx=init_has_ctx,
+                seq_len=seq_len,
+                cache_only_noncontinuable=bool(cache_only_noncontinuable),
             )
         if not boundaries:
             raise ValueError("recompute cache requires at least one boundary state (e.g. at t=0)")
+        b_map = {int(k): v for k, v in boundaries.items()}
         return cls(
             policy="recompute",
             ref_ticks=rt,
             ref_pair_stats=None,
             ref_gram_raw=None,
-            boundaries={int(k): v for k, v in boundaries.items()},
+            boundaries=b_map,
+            end_states=end_map,
             time_chunk=time_chunk,
+            fingerprint=fingerprint,
+            parameter_dependent=param_dep,
+            init_tick=init_tick,
+            init_has_ctx=init_has_ctx,
+            seq_len=seq_len,
+            cache_only_noncontinuable=bool(cache_only_noncontinuable),
         )
 
     @classmethod
@@ -797,11 +818,13 @@ class RefreshStatsCache:
         *,
         policy_mode: RefreshCachePolicy = "fp32",
         time_chunk: int = 128,
+        ema_tag: Optional[str] = None,
+        cache_only_noncontinuable: bool = False,
     ) -> RefreshStatsCache:
-        """Build a `RefreshStatsCache` from `(obs_seq, init_state)` under `fp32 | bf16 | recompute`.
+        """Build a policy-bound `RefreshStatsCache` from `(obs_seq, init_state)` under `fp32 | bf16 | recompute`.
 
-        In `"recompute"` mode, stores ONLY tiny `PairGramBoundaryState` snapshots at chunk starts
-        `0, time_chunk, 2*time_chunk, ...` — never materializing full `(B, R, C, M, 135)`!
+        Supports BOTH `pair_mem_mode == 'fixed_stats'` (`parameter_dependent=False`) AND
+        `pair_mem_mode == 'learned_gated'` (`parameter_dependent=True`).
         """
         if policy_mode not in _VALID_CACHE_POLICIES:
             raise ValueError(f"Unsupported policy_mode={policy_mode!r}; expected one of {_VALID_CACHE_POLICIES}")
@@ -809,17 +832,35 @@ class RefreshStatsCache:
         m = obs_seq.mv_feat.shape[2]
         dev = obs_seq.cv_feat.device
         st0 = policy.init_state(b, c, m, device=dev) if init_state is None else init_state
+        st0.validate_for_config(policy.cfg, batch=b, nc=c, nm=m)
+        if st0.pair_state_stale:
+            raise RuntimeError("Cannot build RefreshStatsCache from a stale M5State (pair_state_stale=True)")
+
+        fp = policy_cache_fingerprint(policy, ema_tag=ema_tag)
+        is_learned = policy.cfg.pair_mem_mode == "learned_gated"
+        stat_dim = LEARNED_PAIR_SUMMARY_DIM if is_learned else _PAIR_STAT_DIM
         ref_ticks = tuple(_refresh_ticks_for_span(st0.tick, st0.has_ctx, t_len, policy.cfg.refresh))
         eff_tc = max(1, min(t_len, int(time_chunk))) if t_len > 0 else 1
 
+        cur_b: BoundaryState = (
+            LearnedPairBoundaryState.from_m5_state(st0, t_offset=0)
+            if is_learned
+            else PairGramBoundaryState.from_m5_state(st0, t_offset=0)
+        )
+
         if policy_mode == "recompute":
-            boundaries: dict[int, PairGramBoundaryState] = {}
-            cur_b = PairGramBoundaryState.from_m5_state(st0, t_offset=0)
-            boundaries[0] = cur_b
-            # Advance chunk-by-chunk WITHOUT keeping per-refresh pair_stats!
+            boundaries: dict[int, BoundaryState] = {0: cur_b}
+            end_states: dict[int, BoundaryState] = {} if cache_only_noncontinuable else {0: cur_b}
             for t0 in range(0, t_len, eff_tc):
                 t1 = min(t_len, t0 + eff_tc)
-                _, _, cur_b = _stream_pair_gram_from_boundary(policy, obs_seq, cur_b, t0, t1)
+                if is_learned:
+                    assert isinstance(cur_b, LearnedPairBoundaryState)
+                    _, _, cur_b = _stream_learned_pair_from_boundary(policy, obs_seq, cur_b, t0, t1)
+                else:
+                    assert isinstance(cur_b, PairGramBoundaryState)
+                    _, _, cur_b = _stream_pair_gram_from_boundary(policy, obs_seq, cur_b, t0, t1)
+                if not cache_only_noncontinuable:
+                    end_states[t1] = cur_b
                 if t1 < t_len:
                     boundaries[t1] = cur_b
             return cls(
@@ -828,17 +869,30 @@ class RefreshStatsCache:
                 ref_pair_stats=None,
                 ref_gram_raw=None,
                 boundaries=boundaries,
+                end_states=end_states,
                 time_chunk=eff_tc,
+                fingerprint=fp,
+                parameter_dependent=fp.parameter_dependent,
+                init_tick=int(st0.tick),
+                init_has_ctx=bool(st0.has_ctx),
+                seq_len=int(t_len),
+                cache_only_noncontinuable=bool(cache_only_noncontinuable),
             )
 
-        # Materialize per-refresh stats for fp32 or bf16 in chunks so peak build RAM stays bounded
         target_dt = torch.float32 if policy_mode == "fp32" else torch.bfloat16
         ps_chunks: list[torch.Tensor] = []
         gr_chunks: list[torch.Tensor] = []
-        cur_b = PairGramBoundaryState.from_m5_state(st0, t_offset=0)
+        end_states_mat: dict[int, BoundaryState] = {} if cache_only_noncontinuable else {0: cur_b}
         for t0 in range(0, t_len, eff_tc):
             t1 = min(t_len, t0 + eff_tc)
-            ps_c, gr_c, cur_b = _stream_pair_gram_from_boundary(policy, obs_seq, cur_b, t0, t1)
+            if is_learned:
+                assert isinstance(cur_b, LearnedPairBoundaryState)
+                ps_c, gr_c, cur_b = _stream_learned_pair_from_boundary(policy, obs_seq, cur_b, t0, t1)
+            else:
+                assert isinstance(cur_b, PairGramBoundaryState)
+                ps_c, gr_c, cur_b = _stream_pair_gram_from_boundary(policy, obs_seq, cur_b, t0, t1)
+            if not cache_only_noncontinuable:
+                end_states_mat[t1] = cur_b
             if ps_c.shape[1] > 0:
                 ps_chunks.append(ps_c.to(dtype=target_dt))
                 gr_chunks.append(gr_c.to(dtype=target_dt))
@@ -846,7 +900,7 @@ class RefreshStatsCache:
             ps_all = torch.cat(ps_chunks, dim=1).contiguous()
             gr_all = torch.cat(gr_chunks, dim=1).contiguous()
         else:
-            ps_all = torch.empty((b, 0, c, m, _PAIR_STAT_DIM), device=dev, dtype=target_dt)
+            ps_all = torch.empty((b, 0, c, m, stat_dim), device=dev, dtype=target_dt)
             gr_all = torch.empty((b, 0, m, m, _GRAM_RAW_DIM), device=dev, dtype=target_dt)
         return cls(
             policy=policy_mode,
@@ -854,8 +908,47 @@ class RefreshStatsCache:
             ref_pair_stats=ps_all,
             ref_gram_raw=gr_all,
             boundaries={},
+            end_states=end_states_mat,
             time_chunk=eff_tc,
+            fingerprint=fp,
+            parameter_dependent=fp.parameter_dependent,
+            init_tick=int(st0.tick),
+            init_has_ctx=bool(st0.has_ctx),
+            seq_len=int(t_len),
+            cache_only_noncontinuable=bool(cache_only_noncontinuable),
         )
+
+    def _resolve_terminal_state(
+        self,
+        *,
+        policy: M5Policy,
+        obs_seq: ObsV2Step,
+        b_sl: slice,
+        t1: int,
+    ) -> Optional[BoundaryState]:
+        if self.cache_only_noncontinuable:
+            return None
+        if t1 in self.end_states:
+            return self.end_states[t1].slice_batch(b_sl)
+        if t1 in self.boundaries:
+            return self.boundaries[t1].slice_batch(b_sl)
+        # Fallback for unaligned chunk end `t1`: advance strictly from nearest snapshot `bk <= t1`
+        pool: dict[int, BoundaryState] = {}
+        pool.update(self.boundaries)
+        pool.update(self.end_states)
+        cand = [k for k in pool.keys() if k <= t1]
+        if not cand:
+            return None
+        bk = max(cand)
+        b_st = pool[bk].slice_batch(b_sl)
+        if bk == t1:
+            return b_st
+        obs_b = ObsV2Step(**{k: getattr(obs_seq, k)[b_sl] for k in obs_seq.__dataclass_fields__})
+        if isinstance(b_st, LearnedPairBoundaryState):
+            _, _, end_b = _stream_learned_pair_from_boundary(policy, obs_b, b_st, t1, t1)
+            return end_b
+        _, _, end_b_fix = _stream_pair_gram_from_boundary(policy, obs_b, b_st, t1, t1)
+        return end_b_fix
 
     def get_chunk(
         self,
@@ -866,8 +959,12 @@ class RefreshStatsCache:
         t0: int,
         t1: int,
         as_fp32: bool = True,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Retrieve `(pair_stats, gram_raw)` for micro-batch `b_sl` and time chunk `[t0, t1)`."""
+        ema_tag: Optional[str] = None,
+    ) -> CachedRefreshChunk:
+        """Retrieve policy-verified `CachedRefreshChunk` `(pair_stats, gram_raw)` + exact terminal state for `[b_sl, t0:t1)`."""
+        self.verify_policy(policy, ema_tag=ema_tag)
+        chunk_ref_ticks = tuple(rt for rt in self.ref_ticks if t0 <= rt < t1)
+
         if self.policy in ("fp32", "bf16"):
             assert self.ref_pair_stats is not None and self.ref_gram_raw is not None
             r_sel = [idx for idx, rt in enumerate(self.ref_ticks) if t0 <= rt < t1]
@@ -879,8 +976,17 @@ class RefreshStatsCache:
                 ps = self.ref_pair_stats[b_sl, r0:r1]
                 gr = self.ref_gram_raw[b_sl, r0:r1]
             if as_fp32:
-                return ps.float(), gr.float()
-            return ps, gr
+                ps, gr = ps.float(), gr.float()
+            term_st = self._resolve_terminal_state(policy=policy, obs_seq=obs_seq, b_sl=b_sl, t1=t1)
+            return CachedRefreshChunk(
+                ps,
+                gr,
+                terminal_pair_state=term_st,
+                fingerprint=self.fingerprint,
+                ref_ticks=chunk_ref_ticks,
+                chunk_span=(t0, t1),
+                cache_only_noncontinuable=self.cache_only_noncontinuable,
+            )
 
         # Recompute strictly inside `[b_sl, t0:t1]` starting from the nearest boundary <= t0
         cand_keys = [k for k in self.boundaries.keys() if k <= t0]
@@ -889,8 +995,21 @@ class RefreshStatsCache:
         bk = max(cand_keys)
         b_state = self.boundaries[bk].slice_batch(b_sl)
         obs_b = ObsV2Step(**{k: getattr(obs_seq, k)[b_sl] for k in obs_seq.__dataclass_fields__})
-        ps, gr, _ = _stream_pair_gram_from_boundary(policy, obs_b, b_state, t0, t1)
-        return ps, gr
+        if isinstance(b_state, LearnedPairBoundaryState):
+            ps, gr, end_b_lp = _stream_learned_pair_from_boundary(policy, obs_b, b_state, t0, t1)
+            term_rec: Optional[BoundaryState] = None if self.cache_only_noncontinuable else end_b_lp
+        else:
+            ps, gr, end_b_fix = _stream_pair_gram_from_boundary(policy, obs_b, b_state, t0, t1)
+            term_rec = None if self.cache_only_noncontinuable else end_b_fix
+        return CachedRefreshChunk(
+            ps,
+            gr,
+            terminal_pair_state=term_rec,
+            fingerprint=self.fingerprint,
+            ref_ticks=chunk_ref_ticks,
+            chunk_span=(t0, t1),
+            cache_only_noncontinuable=self.cache_only_noncontinuable,
+        )
 
 
 # ==============================================================================
@@ -1006,7 +1125,12 @@ def chunked_edge_encoder(
         eg_exp = eg_b.expand(b, ct, m, policy.d_edge)
         ps_f = ps_t.float()
         pr_f = pr_t.float()
-        el_t = policy.edge_lag_pool(ps_f.view(b, ct, m, N_LAG_BINS, LagPoolEncoder.BIN_FEAT_DIM))
+        if policy.cfg.pair_mem_mode == "learned_gated":
+            assert policy.edge_learned_pool is not None
+            el_t = policy.edge_learned_pool(ps_f)
+        else:
+            assert policy.edge_lag_pool is not None
+            el_t = policy.edge_lag_pool(ps_f.view(b, ct, m, N_LAG_BINS, LagPoolEncoder.BIN_FEAT_DIM))
         ep_t = policy.edge_pair_proj(ps_f).float()
         e_t = (
             policy.edge_mlp(torch.cat((ec_exp, em_exp, el_t, ep_t, eg_exp, pr_f), dim=-1)).float()
@@ -1338,45 +1462,7 @@ def tiled_policy_context(
 def _expand_m5_state_siblings(st: M5State, groups: int) -> M5State:
     if groups <= 1:
         return st
-
-    def _rep(t: torch.Tensor) -> torch.Tensor:
-        return t.repeat_interleave(groups, dim=0)
-
-    def _rep_edge_proj(ep: Optional[_EdgeReadoutCache]) -> Optional[_EdgeReadoutCache]:
-        if ep is None:
-            return None
-        flat = tuple(_rep(x) for x in ep.to_flat_tensors())
-        return _EdgeReadoutCache.from_flat_tensors(flat, len(ep.refine))
-
-    return M5State(
-        tick=int(st.tick),
-        has_ctx=bool(st.has_ctx),
-        du_ring=_rep(st.du_ring),
-        pair_fast=_rep(st.pair_fast),
-        u2_fast=_rep(st.u2_fast),
-        y2_fast=_rep(st.y2_fast),
-        pair_slow=_rep(st.pair_slow),
-        u2_slow=_rep(st.u2_slow),
-        y2_slow=_rep(st.y2_slow),
-        pair_excit=_rep(st.pair_excit),
-        u2_excit=_rep(st.u2_excit),
-        y2_excit=_rep(st.y2_excit),
-        excit_count=_rep(st.excit_count),
-        gram_fast=_rep(st.gram_fast),
-        gram_slow=_rep(st.gram_slow),
-        gram_excit=_rep(st.gram_excit),
-        gram_u2_fast=_rep(st.gram_u2_fast),
-        gram_u2_slow=_rep(st.gram_u2_slow),
-        gram_u2_excit=_rep(st.gram_u2_excit),
-        ms_e1=_rep(st.ms_e1),
-        ms_e2=_rep(st.ms_e2),
-        gru_h=_rep(st.gru_h),
-        hist_ring=None if st.hist_ring is None else _rep(st.hist_ring),
-        cached_edge=_rep(st.cached_edge),
-        cached_ctx_cv=_rep(st.cached_ctx_cv),
-        cached_ctx_mv=_rep(st.cached_ctx_mv),
-        cached_edge_proj=_rep_edge_proj(st.cached_edge_proj),
-    )
+    return st.repeat_interleave(groups, dim=0)
 
 
 def deduplicate_refresh_edge_projections(
@@ -1539,14 +1625,7 @@ def deduplicate_sibling_prehistory_cache(
         dt_root = dt[root_sl] if (dt.ndim >= 1 and dt.shape[0] == ng) else dt
         st_root_in: Optional[M5State] = None
         if init_state is not None:
-            kw = {}
-            for k in init_state.__dataclass_fields__:
-                if k == "cached_edge_proj":
-                    kw[k] = None
-                else:
-                    v = getattr(init_state, k)
-                    kw[k] = v[root_sl] if isinstance(v, torch.Tensor) else v
-            st_root_in = M5State(**kw)
+            st_root_in = replace(init_state.slice_batch(root_sl), cached_edge_proj=None)
 
         _, _, end_root, feats_root = policy.forward_sequence(
             obs_root,
@@ -2116,7 +2195,11 @@ __all__ = [
     "estimate_axial_pair_mix_macs",
     "estimate_ref_cache_bytes",
     "estimate_m5_scale_profile",
+    "PolicyCacheFingerprint",
+    "policy_cache_fingerprint",
     "PairGramBoundaryState",
+    "LearnedPairBoundaryState",
+    "CachedRefreshChunk",
     "RefreshStatsCache",
     "chunked_edge_mlp",
     "chunked_edge_encoder",
