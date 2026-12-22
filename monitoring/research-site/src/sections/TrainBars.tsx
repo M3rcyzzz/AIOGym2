@@ -28,6 +28,7 @@ export type EvalCurvePoint = {
   norm_score?: number | null
   h5_score?: number | null
   score?: number | null
+  safe_pct?: number | null
   dev_score?: number | null
   mean_loss?: number | null
   mean_in_band_pct?: number | null
@@ -41,6 +42,18 @@ export type EvalScoreRefs = {
   mpc?: number | null
   static_mpc?: number | null
   omniplan?: number | null
+}
+export type BenchRefs = {
+  hold: number
+  oracle: number
+  omniplan_dev_full720?: number | null
+  static_mpc_dev_full720?: number | null
+  omniplan_dev_screen384?: number | null
+  static_mpc_dev_screen384?: number | null
+  omniplan_safe_full720?: number | null
+  static_mpc_safe_full720?: number | null
+  omniplan_safe_screen384?: number | null
+  static_mpc_safe_screen384?: number | null
 }
 export type HardwareTelemetry = {
   gpu_name?: string | null
@@ -68,6 +81,7 @@ export type TrainRun = {
 }
 export type TrainStatus = {
   updated: number; source: string; runs: TrainRun[]
+  bench_refs?: BenchRefs | null
   workers?: Record<string, { ok: boolean; stale: boolean; updated?: number | null; runs: number; error?: string }>
   colab_sessions?: Record<string, { ok: boolean; stale: boolean; updated?: number | null; runs: number; error?: string }>
 }

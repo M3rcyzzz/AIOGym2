@@ -4,6 +4,7 @@ import { StatusBadge } from "@/components/site"
 import { useLang, type Tr } from "@/lib/i18n"
 import { cn } from "@/lib/utils"
 import type {
+  BenchRefs,
   EvalCurvePoint,
   HardwareTelemetry,
   TrainCurvePoint,
@@ -20,13 +21,6 @@ type ChartDatum = {
   step: number
   value: number | null
   mode?: "screen" | "full_720"
-}
-
-type ChartRef = {
-  label: string
-  value: number
-  color?: string
-  dash?: string
 }
 
 type ChartSeries = {
@@ -110,10 +104,18 @@ function spanTime(sec: number, tr: Tr): string {
   return r ? tr(`${h} h ${r} min`, `${h} 小时 ${r} 分`) : tr(`${h} h`, `${h} 小时`)
 }
 
+type ReferenceLine = {
+  key: string
+  value: number
+  label: string
+  color: string
+  dash?: string
+}
+
 function MiniLineChart({
   title,
   series,
-  refs,
+  refLines,
   height = 176,
   fixedRange,
   yUnit,
@@ -123,7 +125,7 @@ function MiniLineChart({
 }: {
   title?: string
   series: ChartSeries[]
-  refs?: ChartRef[]
+  refLines?: ReferenceLine[]
   height?: number
   fixedRange?: [number, number]
   yUnit?: string
@@ -157,9 +159,9 @@ function MiniLineChart({
   const x0 = singleX ? Math.max(0, xMin - 1) : xMin
   const x1 = singleX ? xMin + 1 : xMaxRaw
 
-  const validRefs = (refs ?? []).filter((r) => Number.isFinite(r.value))
-  const vals = [...allPts.map((p) => p.value as number), ...validRefs.map((r) => r.value)]
-  const { lo, hi, ticks } = niceBounds(vals, fixedRange)
+  const vals = allPts.map((p) => p.value as number)
+  const refVals = (refLines ?? []).map((r) => r.value).filter((v) => Number.isFinite(v))
+  const { lo, hi, ticks } = niceBounds([...vals, ...refVals], fixedRange)
 
   const L = yUnit === "%" ? 38 : 44
   const R = 14
@@ -174,6 +176,23 @@ function MiniLineChart({
     const clamped = Math.max(lo, Math.min(hi, v))
     return T + ((hi - clamped) / Math.max(1e-9, hi - lo)) * plotH
   }
+
+  // Spread reference-line labels vertically if two anchors sit close together on Y.
+  const placedRefs = React.useMemo(() => {
+    const list = (refLines ?? [])
+      .filter((r) => Number.isFinite(r.value) && r.value >= lo - 1e-6 && r.value <= hi + 1e-6)
+      .map((r) => ({ ...r, yLine: Y(r.value), yLabel: Y(r.value) - 3 }))
+      .sort((a, b) => a.yLine - b.yLine)
+    for (let i = 1; i < list.length; i++) {
+      if (list[i].yLabel - list[i - 1].yLabel < 12) {
+        list[i].yLabel = list[i - 1].yLabel + 12
+      }
+    }
+    return list.map((r) => ({
+      ...r,
+      yLabel: Math.max(T + 9, Math.min(H - B - 3, r.yLabel)),
+    }))
+  }, [refLines, lo, hi, H, B, plotH])
 
   const xTicks = singleX
     ? [xMin]
@@ -283,35 +302,6 @@ function MiniLineChart({
             )
           })}
 
-          {validRefs.map((r, i) => {
-            const y = Y(r.value)
-            const nearAbove = validRefs.some((o, j) => j !== i && o.value > r.value && Math.abs(Y(r.value) - Y(o.value)) < 14)
-            return (
-              <g key={`${r.label}-${i}`}>
-                <line
-                  x1={L}
-                  x2={W - R}
-                  y1={y}
-                  y2={y}
-                  stroke={r.color ?? "var(--fx-black-4)"}
-                  strokeWidth={1.1}
-                  strokeDasharray={r.dash ?? "3 3"}
-                  opacity={0.75}
-                />
-                <text
-                  x={W - R - 2}
-                  y={nearAbove ? y + 11 : y - 3.5}
-                  textAnchor="end"
-                  fontSize="10"
-                  fill={r.color ?? "var(--fx-black-4)"}
-                  className="num"
-                >
-                  {r.label}
-                </text>
-              </g>
-            )
-          })}
-
           {xTicks.map((st, i) => (
             <text
               key={`${st}-${i}`}
@@ -324,6 +314,31 @@ function MiniLineChart({
             >
               {fmtStep(st)}
             </text>
+          ))}
+
+          {placedRefs.map((ref) => (
+            <g key={ref.key} pointerEvents="none">
+              <line
+                x1={L}
+                x2={W - R}
+                y1={ref.yLine}
+                y2={ref.yLine}
+                stroke={ref.color}
+                strokeWidth={1.15}
+                strokeOpacity={0.72}
+                strokeDasharray={ref.dash ?? "4 3"}
+              />
+              <text
+                x={W - R - 2}
+                y={ref.yLabel}
+                textAnchor="end"
+                fontSize="10"
+                fill={ref.color}
+                className="num font-medium"
+              >
+                {ref.label}
+              </text>
+            </g>
           ))}
 
           {series.map((s) => {
@@ -556,27 +571,27 @@ function EvalPanel({
   evalPoints,
   trainPoints,
   run,
+  benchRefs,
   tr,
 }: {
   evalPoints: EvalCurvePoint[]
   trainPoints: TrainCurvePoint[]
   run: TrainRun
+  benchRefs?: BenchRefs | null
   tr: Tr
 }) {
+  const [view, setView] = React.useState<"score" | "safe">("score")
   const hasBenchScore = evalPoints.some((e) => benchScoreOf(e) != null)
-  const hasLoss = evalPoints.some((e) => e.mean_loss != null)
-  const hasSafe = evalPoints.some((e) => e.mean_safe_pct != null)
-  const [view, setView] = React.useState<"score" | "loss" | "safety">(hasBenchScore ? "score" : "loss")
+  const hasSafe = evalPoints.some((e) => (e.safe_pct ?? e.mean_safe_pct) != null)
   const hasFull720 = evalPoints.some((e) => e.mode === "full_720")
   const hasScreen = evalPoints.some((e) => e.mode === "screen")
 
-  const options: { id: "score" | "loss" | "safety"; label: string }[] = React.useMemo(
+  const options: { id: "score" | "safe"; label: string }[] = React.useMemo(
     () => [
       ...(hasBenchScore ? [{ id: "score" as const, label: tr("Score (0–100)", "0–100 得分") }] : []),
-      ...(!hasBenchScore && hasLoss ? [{ id: "loss" as const, label: tr("Mean loss ↓", "平均控制损失 ↓") }] : []),
-      ...(hasSafe ? [{ id: "safety" as const, label: tr("Safety %", "安全率") }] : []),
+      ...(hasSafe ? [{ id: "safe" as const, label: tr("Safety %", "安全率") }] : []),
     ],
-    [hasBenchScore, hasLoss, hasSafe, tr],
+    [hasBenchScore, hasSafe, tr],
   )
 
   React.useEffect(() => {
@@ -587,36 +602,74 @@ function EvalPanel({
 
   const xMaxHint = trainPoints.length > 0 ? trainPoints[trainPoints.length - 1].step : run.rows
   const standardEvalPoints = React.useMemo(
-    () => evalPoints.filter((e) => benchScoreOf(e) != null || e.mean_loss != null || e.mean_safe_pct != null),
+    () => evalPoints.filter((e) => benchScoreOf(e) != null || (e.safe_pct ?? e.mean_safe_pct) != null),
     [evalPoints],
   )
   const latestEval = standardEvalPoints.length > 0 ? standardEvalPoints[standardEvalPoints.length - 1] : null
   const latestBenchScore = latestEval ? benchScoreOf(latestEval) : null
+  const latestSafe = latestEval ? (latestEval.safe_pct ?? latestEval.mean_safe_pct ?? null) : null
 
   const screenPts = React.useMemo(() => standardEvalPoints.filter((e) => e.mode !== "full_720"), [standardEvalPoints])
   const fullPts = React.useMemo(() => standardEvalPoints.filter((e) => e.mode === "full_720"), [standardEvalPoints])
-  const fmtLoss = (v: number) => (Math.abs(v) >= 10 ? v.toFixed(1) : v.toFixed(2))
 
-  const scoreRefs: ChartRef[] = React.useMemo(() => {
+  const refLines: ReferenceLine[] = React.useMemo(() => {
     if (view !== "score") return []
-    const r = run.curves?.eval_refs ?? run.curves?.refs
-    const mpc = r?.mpc ?? r?.static_mpc ?? latestEval?.mpc_score ?? null
-    const omni = r?.omniplan ?? latestEval?.omniplan_score ?? null
-    const out: ChartRef[] = [
-      { label: tr("0 Hold", "0 不动基准"), value: r?.hold ?? 0, color: "var(--fx-black-4)", dash: "3 3" },
-      { label: tr("100 Oracle", "100 Oracle"), value: r?.oracle ?? 100, color: "var(--fx-black-4)", dash: "2 4" },
+    const out: ReferenceLine[] = [
+      {
+        key: "ref_oracle",
+        value: benchRefs?.oracle ?? 100,
+        label: tr("Causal Oracle · 100", "因果 Oracle · 100"),
+        color: "var(--fx-black)",
+        dash: "5 3",
+      },
+      {
+        key: "ref_hold",
+        value: benchRefs?.hold ?? 0,
+        label: tr("Hold · 0", "不动基准 · 0"),
+        color: "var(--fx-black-4)",
+        dash: "3 3",
+      },
     ]
-    if (mpc != null && Number.isFinite(mpc)) {
-      out.push({ label: tr(`Static MPC ${mpc.toFixed(1)}`, `静态 MPC ${mpc.toFixed(1)}`), value: mpc, color: "var(--chart-1)", dash: "4 3" })
+    const useFullRef = hasFull720 || benchRefs?.omniplan_dev_screen384 == null
+    const omniVal = useFullRef
+      ? (benchRefs?.omniplan_dev_full720 ?? benchRefs?.omniplan_dev_screen384)
+      : (benchRefs?.omniplan_dev_screen384 ?? benchRefs?.omniplan_dev_full720)
+    const mpcVal = useFullRef
+      ? (benchRefs?.static_mpc_dev_full720 ?? benchRefs?.static_mpc_dev_screen384)
+      : (benchRefs?.static_mpc_dev_screen384 ?? benchRefs?.static_mpc_dev_full720)
+    if (mpcVal != null && Number.isFinite(mpcVal)) {
+      out.push({
+        key: "ref_static_mpc",
+        value: mpcVal,
+        label: tr(`Static-model MPC · ${mpcVal.toFixed(1)}`, `静态模型 MPC · ${mpcVal.toFixed(1)}`),
+        color: "var(--chart-2)",
+        dash: "4 3",
+      })
     }
-    if (omni != null && Number.isFinite(omni)) {
-      out.push({ label: tr(`AIO M.2.30M ${omni.toFixed(1)}`, `AIO M.2.30M ${omni.toFixed(1)}`), value: omni, color: "var(--chart-3)", dash: "4 3" })
+    if (omniVal != null && Number.isFinite(omniVal)) {
+      out.push({
+        key: "ref_omniplan",
+        value: omniVal,
+        label: tr(`AIO M.2.30M · ${omniVal.toFixed(1)}`, `AIO M.2.30M · ${omniVal.toFixed(1)}`),
+        color: "var(--chart-3)",
+        dash: "2 2",
+      })
     }
     return out
-  }, [view, run.curves, latestEval, tr])
+  }, [view, benchRefs, hasFull720, tr])
+
+  const scoreBounds: [number, number] | undefined = React.useMemo(() => {
+    if (view !== "score") return [0, 100]
+    const vals = standardEvalPoints.map((e) => benchScoreOf(e)).filter((v): v is number => v != null && Number.isFinite(v))
+    const minV = vals.length > 0 ? Math.min(0, ...vals) : 0
+    const maxV = vals.length > 0 ? Math.max(100, ...vals) : 100
+    const lo = minV < 0 ? Math.max(-100, Math.floor((minV - 5) / 20) * 20) : 0
+    const hi = maxV > 100 ? Math.ceil((maxV + 5) / 20) * 20 : 100
+    return [lo, hi]
+  }, [view, standardEvalPoints])
 
   const series: ChartSeries[] = React.useMemo(() => {
-    if (view === "safety") {
+    if (view === "safe") {
       const out: ChartSeries[] = []
       if (screenPts.length > 0) {
         out.push({
@@ -626,7 +679,7 @@ function EvalPanel({
           width: 2.0,
           marker: "eval",
           format: (v) => `${v.toFixed(1)}%`,
-          points: screenPts.map((e) => ({ step: e.step, value: e.mean_safe_pct ?? null, mode: "screen" })),
+          points: screenPts.map((e) => ({ step: e.step, value: e.safe_pct ?? e.mean_safe_pct ?? null, mode: "screen" })),
         })
       }
       if (fullPts.length > 0) {
@@ -638,34 +691,7 @@ function EvalPanel({
           dash: "4 3",
           marker: "eval",
           format: (v) => `${v.toFixed(1)}%`,
-          points: fullPts.map((e) => ({ step: e.step, value: e.mean_safe_pct ?? null, mode: "full_720" })),
-        })
-      }
-      return out
-    }
-    if (view === "score") {
-      const out: ChartSeries[] = []
-      if (screenPts.length > 0) {
-        out.push({
-          key: "score_screen",
-          label: fullPts.length > 0 ? tr("Score ↑ (384)", "得分 ↑（384 步）") : tr("0–100 score ↑", "0–100 得分 ↑"),
-          color: "var(--chart-1)",
-          width: 2.1,
-          marker: "eval",
-          format: (v) => v.toFixed(1),
-          points: screenPts.map((e) => ({ step: e.step, value: benchScoreOf(e), mode: "screen" })),
-        })
-      }
-      if (fullPts.length > 0) {
-        out.push({
-          key: "score_full",
-          label: tr("Score ↑ (720)", "得分 ↑（720 步）"),
-          color: "var(--chart-4)",
-          width: 2.1,
-          dash: "4 3",
-          marker: "eval",
-          format: (v) => v.toFixed(1),
-          points: fullPts.map((e) => ({ step: e.step, value: benchScoreOf(e), mode: "full_720" })),
+          points: fullPts.map((e) => ({ step: e.step, value: e.safe_pct ?? e.mean_safe_pct ?? null, mode: "full_720" })),
         })
       }
       return out
@@ -673,25 +699,25 @@ function EvalPanel({
     const out: ChartSeries[] = []
     if (screenPts.length > 0) {
       out.push({
-        key: "loss_screen",
-        label: fullPts.length > 0 ? tr("Mean loss ↓ (384)", "平均控制损失 ↓（384 步）") : tr("Mean control loss ↓", "平均控制损失 ↓"),
+        key: "bench_score_screen",
+        label: fullPts.length > 0 ? tr("Score ↑ (384)", "0–100 得分 ↑（384 步）") : tr("Score ↑ (0–100)", "0–100 得分 ↑"),
         color: "var(--chart-1)",
         width: 2.1,
         marker: "eval",
-        format: fmtLoss,
-        points: screenPts.map((e) => ({ step: e.step, value: e.mean_loss ?? null, mode: "screen" })),
+        format: (v) => v.toFixed(1),
+        points: screenPts.map((e) => ({ step: e.step, value: benchScoreOf(e), mode: "screen" })),
       })
     }
     if (fullPts.length > 0) {
       out.push({
-        key: "loss_full",
-        label: tr("Mean loss ↓ (720)", "平均控制损失 ↓（720 步）"),
+        key: "bench_score_full",
+        label: tr("Score ↑ (720)", "0–100 得分 ↑（720 步）"),
         color: "var(--chart-4)",
         width: 2.1,
         dash: "4 3",
         marker: "eval",
-        format: fmtLoss,
-        points: fullPts.map((e) => ({ step: e.step, value: e.mean_loss ?? null, mode: "full_720" })),
+        format: (v) => v.toFixed(1),
+        points: fullPts.map((e) => ({ step: e.step, value: benchScoreOf(e), mode: "full_720" })),
       })
     }
     return out
@@ -703,18 +729,13 @@ function EvalPanel({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h5 className="text-[13.5px] font-semibold text-foreground">
-              {tr("Development validation", "开发集验证曲线")}
+              {tr("Development validation (0–100)", "开发集验证（0–100 统一分）")}
             </h5>
             <p className="text-[12px] text-muted-foreground">
-              {hasBenchScore
-                ? tr(
-                    "Internal dev suites on the 0–100 scale (0 = Hold, 100 = Oracle) — separate from the frozen 8-track AIOGym Bench.",
-                    "内部开发集统一 0–100 跑分（0 = 不动基准，100 = Oracle），与冻结 8 赛道 AIOGym Bench 严格隔离。",
-                  )
-                : tr(
-                    "Internal development suites only — strictly separate from the frozen 8-track AIOGym Bench.",
-                    "仅限内部开发验证集，与冻结 8 赛道 AIOGym Bench 严格隔离。",
-                  )}
+              {tr(
+                "0 = Hold · 100 = Causal Oracle (internal dev suites, separate from the frozen 8-track AIOGym Bench).",
+                "0 = 不动基准 · 100 = 因果 Oracle（内部开发集，与冻结 8 赛道 AIOGym Bench 严格隔离）。",
+              )}
             </p>
           </div>
           {standardEvalPoints.length > 0 && options.length > 1 && (
@@ -738,12 +759,12 @@ function EvalPanel({
             <p className="mt-1 text-[12px] text-muted-foreground">
               {run.rows > 0
                 ? tr(
-                    `Currently at step ${fmtStep(run.rows)}; 384-step checks and 720-step full validation checkpoints will appear here automatically.`,
-                    `当前进度为第 ${fmtStep(run.rows)} 步；384 步快检与 720 步完整验证结果产出后将自动绘制于此。`,
+                    `Currently at step ${fmtStep(run.rows)}; 384-step checks and 720-step full validation scores (0–100) will appear here automatically.`,
+                    `当前进度为第 ${fmtStep(run.rows)} 步；384 步快检与 720 步完整验证的 0–100 得分产出后将自动绘制于此。`,
                   )
                 : tr(
-                    "384-step checks and 720-step full validation checkpoints will plot automatically as training progresses.",
-                    "384 步快检与 720 步完整验证结果将随训练推进自动绘制。",
+                    "384-step checks and 720-step full validation scores (0–100) will plot automatically as training progresses.",
+                    "384 步快检与 720 步完整验证的 0–100 得分将随训练推进自动绘制。",
                   )}
             </p>
           </div>
@@ -751,13 +772,13 @@ function EvalPanel({
           <div className="mt-3">
             <MiniLineChart
               series={series}
-              refs={scoreRefs}
-              height={210}
-              fixedRange={view === "safety" ? [0, 100] : undefined}
-              yUnit={view === "safety" ? "%" : undefined}
+              refLines={refLines}
+              height={220}
+              fixedRange={scoreBounds}
+              yUnit={view === "safe" ? "%" : undefined}
               xDomain={xMaxHint > 0 ? [Math.min(standardEvalPoints[0].step, 1), Math.max(xMaxHint, standardEvalPoints[standardEvalPoints.length - 1].step)] : undefined}
               tr={tr}
-              ariaLabel={tr("Development validation curve vs training step", "开发集验证曲线（按训练步数）")}
+              ariaLabel={tr("Development validation 0-100 score vs training step", "开发集 0–100 统一得分曲线（按训练步数）")}
             />
           </div>
         )}
@@ -787,12 +808,9 @@ function EvalPanel({
         </div>
         {latestEval && (
           <span className="num text-foreground/85">
-            {[
-              latestBenchScore != null
-                ? tr(`score ${latestBenchScore.toFixed(1)}`, `得分 ${latestBenchScore.toFixed(1)}`)
-                : (latestEval.mean_loss != null ? tr(`loss ${fmtLoss(latestEval.mean_loss)}`, `损失 ${fmtLoss(latestEval.mean_loss)}`) : null),
-              latestEval.mean_safe_pct != null ? tr(`safe ${latestEval.mean_safe_pct.toFixed(1)}%`, `安全 ${latestEval.mean_safe_pct.toFixed(1)}%`) : null,
-            ].filter(Boolean).join(" · ")}
+            {latestBenchScore != null && tr(`score ${latestBenchScore.toFixed(1)}/100`, `得分 ${latestBenchScore.toFixed(1)}/100`)}
+            {latestBenchScore != null && latestSafe != null ? " · " : ""}
+            {latestSafe != null && tr(`safe ${latestSafe.toFixed(1)}%`, `安全 ${latestSafe.toFixed(1)}%`)}
           </span>
         )}
       </div>
@@ -1187,7 +1205,7 @@ export function TrainCurves({
       </div>
 
       <div className="mt-3 grid gap-3 lg:grid-cols-2">
-        <EvalPanel evalPoints={evalPts} trainPoints={trainPts} run={activeRun} tr={tr} />
+        <EvalPanel evalPoints={evalPts} trainPoints={trainPts} run={activeRun} benchRefs={status.bench_refs} tr={tr} />
         <DynamicsPanel trainPoints={trainPts} run={activeRun} tr={tr} />
       </div>
     </div>
