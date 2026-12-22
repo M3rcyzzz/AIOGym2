@@ -17,11 +17,44 @@ import torch
 from hflash.core.types import BIG, ProcessBatch, SimState, StepOut
 
 WiringRole = Literal["direct_actuator", "built_in_sp", "outer_pi_sp", "unknown"]
+DeviceCapability = Literal[
+    "direct_drive",
+    "native_sp_explicit_pi",
+    "native_sp_follower",
+    "native_sp_direct_sub",
+    "unknown",
+]
+InnerLoopImpl = Literal[
+    "none",
+    "plant_builtin_explicit_pi",
+    "plant_builtin_follower",
+    "plant_builtin_direct_sub",
+    "compiled_outer_pi",
+]
 ReadbackSource = Literal["actuator_pos", "sp_readback", "pid_output", "none"]
 RemoteLossFallback = Literal["inner_auto", "field_local_manual"]
 BuiltinRegulatorKind = Literal["none", "explicit_inner_pi"]
 ZeroDeltaPolicy = Literal["no_send", "hold_last_sent", "resend_effective"]
 InFlightPolicy = Literal["single_in_flight", "ordered_pipelined", "unconfirmed"]
+
+DEVICE_CAPABILITIES: tuple[str, ...] = (
+    "direct_drive",
+    "native_sp_explicit_pi",
+    "native_sp_follower",
+    "native_sp_direct_sub",
+    "unknown",
+)
+INNER_LOOP_IMPLS: tuple[str, ...] = (
+    "none",
+    "plant_builtin_explicit_pi",
+    "plant_builtin_follower",
+    "plant_builtin_direct_sub",
+    "compiled_outer_pi",
+)
+
+AUTH_EV_REVOKE: int = 0
+AUTH_EV_LOCAL_MANUAL: int = 1
+AUTH_EVENT_KINDS: tuple[str, ...] = ("revoke", "local_manual")
 
 ROLE_DIRECT_ACTUATOR: int = 0
 ROLE_BUILT_IN_SP: int = 1
@@ -129,6 +162,86 @@ class PortCapability:
     eligible_inner_pvs: tuple[int, ...] = ()
     active: bool = True
     unit_idx: int = 0
+    has_write_auth: bool = True
+    device_capability: DeviceCapability = "direct_drive"
+    inner_loop_impl: InnerLoopImpl = "none"
+
+
+def _device_cap_to_inner_loop_impl(dev_cap: DeviceCapability) -> InnerLoopImpl:
+    if dev_cap == "native_sp_explicit_pi":
+        return "plant_builtin_explicit_pi"
+    if dev_cap == "native_sp_follower":
+        return "plant_builtin_follower"
+    if dev_cap == "native_sp_direct_sub":
+        return "plant_builtin_direct_sub"
+    return "none"
+
+
+def _extract_plant_port_meta(plant: Any) -> dict[int, dict[str, Any]]:
+    """Extract optional per-port metadata from `plant.ws[j]` and `plant.meta.get('port_capabilities')`."""
+    out: dict[int, dict[str, Any]] = {}
+    ws = getattr(plant, "ws", ())
+    name_to_w: dict[str, int] = {}
+    for w_idx, w in enumerate(ws):
+        if w.get("kind") != "mv":
+            continue
+        name_to_w[str(w["name"])] = w_idx
+        info: dict[str, Any] = {}
+        if "writable" in w:
+            info["writable"] = bool(w["writable"])
+        if "has_write_auth" in w:
+            info["writable"] = bool(w["has_write_auth"])
+        if "device_capability" in w and w["device_capability"] is not None:
+            info["device_capability"] = str(w["device_capability"])
+        if "inner_loop_impl" in w and w["inner_loop_impl"] is not None:
+            info["inner_loop_impl"] = str(w["inner_loop_impl"])
+        if "unit" in w and w["unit"] is not None and str(w["unit"]).strip():
+            info["unit"] = str(w["unit"]).strip()
+        if info:
+            out[w_idx] = info
+
+    pmeta = getattr(plant, "meta", None)
+    if isinstance(pmeta, Mapping):
+        pcaps = pmeta.get("port_capabilities")
+        if isinstance(pcaps, Mapping):
+            for key, raw_v in pcaps.items():
+                if not isinstance(raw_v, Mapping):
+                    continue
+                if isinstance(key, int) and 0 <= key < len(ws) and ws[key].get("kind") == "mv":
+                    w_i = key
+                elif isinstance(key, str) and key in name_to_w:
+                    w_i = name_to_w[key]
+                else:
+                    continue
+                dst = out.setdefault(w_i, {})
+                if "writable" in raw_v:
+                    dst["writable"] = bool(raw_v["writable"])
+                if "has_write_auth" in raw_v:
+                    dst["writable"] = bool(raw_v["has_write_auth"])
+                if "device_capability" in raw_v and raw_v["device_capability"] is not None:
+                    dst["device_capability"] = str(raw_v["device_capability"])
+                if "inner_loop_impl" in raw_v and raw_v["inner_loop_impl"] is not None:
+                    dst["inner_loop_impl"] = str(raw_v["inner_loop_impl"])
+                if "unit" in raw_v and raw_v["unit"] is not None and str(raw_v["unit"]).strip():
+                    dst["unit"] = str(raw_v["unit"]).strip()
+        elif isinstance(pcaps, (list, tuple)):
+            mv_indices = [idx for idx, w in enumerate(ws) if w.get("kind") == "mv"]
+            for pos, raw_v in enumerate(pcaps):
+                if not isinstance(raw_v, Mapping) or pos >= len(mv_indices):
+                    continue
+                w_i = mv_indices[pos]
+                dst = out.setdefault(w_i, {})
+                if "writable" in raw_v:
+                    dst["writable"] = bool(raw_v["writable"])
+                if "has_write_auth" in raw_v:
+                    dst["writable"] = bool(raw_v["has_write_auth"])
+                if "device_capability" in raw_v and raw_v["device_capability"] is not None:
+                    dst["device_capability"] = str(raw_v["device_capability"])
+                if "inner_loop_impl" in raw_v and raw_v["inner_loop_impl"] is not None:
+                    dst["inner_loop_impl"] = str(raw_v["inner_loop_impl"])
+                if "unit" in raw_v and raw_v["unit"] is not None and str(raw_v["unit"]).strip():
+                    dst["unit"] = str(raw_v["unit"]).strip()
+    return out
 
 
 def _detect_plant_builtin_regulators(plant: Any) -> dict[int, BuiltinRegulatorKind]:
@@ -355,9 +468,11 @@ def inspect_batch_port_capabilities(
     nmv = batch.nmv
     ncv = batch.ncv
 
-    # Map each `(unit_idx, mv_idx)` to built-in regulator detection from attached MechGroups
+    # Map each `(unit_idx, mv_idx)` to built-in regulator detection & optional port metadata from attached MechGroups
     mech_builtin: dict[tuple[int, int], BuiltinRegulatorKind] = {}
+    mech_port_meta: dict[tuple[int, int], dict[str, Any]] = {}
     plant_cache: dict[int, dict[int, BuiltinRegulatorKind]] = {}
+    plant_meta_cache: dict[int, dict[int, dict[str, Any]]] = {}
     for g in batch.mech_groups:
         idx_list = g.idx.detach().cpu().tolist()
         chan_list = g.chan.detach().cpu().tolist()
@@ -367,15 +482,20 @@ def inspect_batch_port_capabilities(
             p_key = id(p_obj)
             if p_key not in plant_cache:
                 plant_cache[p_key] = _detect_plant_builtin_regulators(p_obj)
+                plant_meta_cache[p_key] = _extract_plant_port_meta(p_obj)
             p_det = plant_cache[p_key]
-            if not p_det:
-                continue
+            p_pm = plant_meta_cache[p_key]
             row_chan = chan_list[loc_i]
             for w_idx, kind in p_det.items():
                 if w_idx < len(row_chan):
                     ch_slot = int(row_chan[w_idx])
                     if 0 <= ch_slot < nmv:
                         mech_builtin[(int(unit_i), ch_slot)] = kind
+            for w_idx, pinfo in p_pm.items():
+                if w_idx < len(row_chan):
+                    ch_slot = int(row_chan[w_idx])
+                    if 0 <= ch_slot < nmv:
+                        mech_port_meta[(int(unit_i), ch_slot)] = pinfo
 
     unit_mv_names = batch.meta.get("unit_mv_names")
     unit_mv_units = batch.meta.get("unit_mv_units")
@@ -383,10 +503,30 @@ def inspect_batch_port_capabilities(
     unit_dev_ids = batch.meta.get("unit_mv_device_ids")
     shared_mv_units = batch.meta.get("mv_units")
     meta_builtin = batch.meta.get("builtin_regulators")
+    unit_mv_writable = batch.meta.get("unit_mv_writable")
 
     mvm_cpu = (batch.c["mvm"] > 0).detach().cpu()
     prc_cpu = ((batch.c["prc"] > 0) & (batch.c["rowm"] > 0)).detach().cpu()
     link_cpu = (batch.c["link"] > 0).detach().cpu() if "link" in batch.c else None
+    slew_cpu = batch.c["slew"].detach().cpu() if "slew" in batch.c else torch.ones((n, nmv))
+    t0 = batch.task(batch.seg_at(0), 0)
+    ulo_cpu = t0["ulo"].detach().cpu() if "ulo" in t0 else torch.zeros((n, nmv))
+    uhi_cpu = t0["uhi"].detach().cpu() if "uhi" in t0 else torch.ones((n, nmv))
+
+    def _meta_writable(u_i: int, j_i: int) -> bool:
+        if unit_mv_writable is None:
+            return True
+        if isinstance(unit_mv_writable, torch.Tensor):
+            if unit_mv_writable.ndim == 2 and tuple(unit_mv_writable.shape) == (n, nmv):
+                return bool(unit_mv_writable[u_i, j_i].item())
+            if unit_mv_writable.ndim == 1 and int(unit_mv_writable.shape[0]) == nmv:
+                return bool(unit_mv_writable[j_i].item())
+            return True
+        if isinstance(unit_mv_writable, (list, tuple)) and len(unit_mv_writable) == n:
+            row_w = unit_mv_writable[u_i]
+            if isinstance(row_w, (list, tuple)) and len(row_w) == nmv:
+                return bool(row_w[j_i])
+        return True
 
     all_caps: list[tuple[PortCapability, ...]] = []
     for u in range(n):
@@ -412,15 +552,27 @@ def inspect_batch_port_capabilities(
         u_caps: list[PortCapability] = []
         for j in range(nmv):
             pname = mnames_u[j]
-            punit = munits_u[j]
+            pinfo = mech_port_meta.get((u, j), {})
+            punit = munits_u[j] if munits_u[j] else str(pinfo.get("unit", ""))
             if isinstance(unit_dev_ids, (list, tuple)) and len(unit_dev_ids) == n and len(unit_dev_ids[u]) == nmv:
                 dev_id = str(unit_dev_ids[u][j])
             else:
                 dev_id = f"{plant_tag}:mv{j}:{pname}"
 
-            # Precedence: caller override > batch.meta['builtin_regulators'] > symbolic Plant introspection
+            # Precedence: caller override > batch.meta['builtin_regulators'] > symbolic Plant introspection / port_capabilities
             reg_kind: BuiltinRegulatorKind = "none"
             ov_call = _resolve_override_builtin(builtin_regulators, unit_idx=u, port_idx=j, port_name=pname)
+            explicit_cap_raw = pinfo.get("device_capability")
+            explicit_impl_raw = pinfo.get("inner_loop_impl")
+            if explicit_cap_raw is not None and explicit_cap_raw not in DEVICE_CAPABILITIES:
+                raise ValueError(
+                    f"Unsupported device_capability={explicit_cap_raw!r}; expected one of {DEVICE_CAPABILITIES}"
+                )
+            if explicit_impl_raw is not None and explicit_impl_raw not in INNER_LOOP_IMPLS:
+                raise ValueError(
+                    f"Unsupported inner_loop_impl={explicit_impl_raw!r}; expected one of {INNER_LOOP_IMPLS}"
+                )
+
             if ov_call is not None:
                 reg_kind = ov_call
             else:
@@ -429,9 +581,43 @@ def inspect_batch_port_capabilities(
                     reg_kind = ov_meta
                 elif (u, j) in mech_builtin:
                     reg_kind = mech_builtin[(u, j)]
+                elif explicit_cap_raw in ("native_sp_explicit_pi", "native_sp_follower", "native_sp_direct_sub"):
+                    reg_kind = "explicit_inner_pi"
 
             has_builtin = reg_kind != "none"
             is_act = bool(mvm_cpu[u, j].item())
+
+            # Derive separated device_capability & plant-side inner_loop_impl cleanly
+            if ov_call == "none":
+                dev_cap: DeviceCapability = "direct_drive"
+                il_impl: InnerLoopImpl = "none"
+            elif has_builtin:
+                if explicit_cap_raw in ("native_sp_explicit_pi", "native_sp_follower", "native_sp_direct_sub"):
+                    dev_cap = explicit_cap_raw  # type: ignore[assignment]
+                else:
+                    dev_cap = "native_sp_explicit_pi"
+                if explicit_impl_raw in (
+                    "plant_builtin_explicit_pi",
+                    "plant_builtin_follower",
+                    "plant_builtin_direct_sub",
+                ):
+                    il_impl = explicit_impl_raw  # type: ignore[assignment]
+                else:
+                    il_impl = _device_cap_to_inner_loop_impl(dev_cap)
+            else:
+                if explicit_cap_raw in ("direct_drive", "unknown"):
+                    dev_cap = explicit_cap_raw  # type: ignore[assignment]
+                else:
+                    dev_cap = "direct_drive"
+                il_impl = "none"
+
+            geom_writable = (
+                is_act
+                and (float(uhi_cpu[u, j].item()) > float(ulo_cpu[u, j].item()) + 1e-9)
+                and (float(slew_cpu[u, j].item()) > 1e-9)
+            )
+            plant_writable = bool(pinfo.get("writable", True))
+            has_wa = bool(geom_writable and plant_writable and _meta_writable(u, j))
 
             if has_builtin or not is_act:
                 elig: tuple[int, ...] = ()
@@ -456,6 +642,9 @@ def inspect_batch_port_capabilities(
                     eligible_inner_pvs=elig,
                     active=is_act,
                     unit_idx=u,
+                    has_write_auth=has_wa,
+                    device_capability=dev_cap,
+                    inner_loop_impl=il_impl,
                 )
             )
         all_caps.append(tuple(u_caps))
@@ -922,6 +1111,214 @@ def compute_write_point_geometry(
 
 
 @dataclass
+class AuthScheduleSpec:
+    """Single-clock declarative remote-auth & local-manual transition schedule (pure-tensor, zero `.nonzero()` / `.item()`).
+
+    All tensors share leading dimensions `(B, K)` where `K >= 1` is the event slot count:
+      - `active`: `(B, K, nmv)` bool — which MV channels are targeted by event slot `e`
+      - `kind`:   `(B, K)` int64     — `AUTH_EV_REVOKE = 0` or `AUTH_EV_LOCAL_MANUAL = 1`
+      - `k0`:     `(B, K)` int64     — inclusive start decision tick of event slot `e`
+      - `dur`:    `(B, K)` int64     — duration in decision ticks (active on `[k0, k0 + dur)`)
+    """
+
+    active: torch.Tensor  # (B, K, nmv) bool
+    kind: torch.Tensor    # (B, K) int64
+    k0: torch.Tensor      # (B, K) int64
+    dur: torch.Tensor     # (B, K) int64
+
+    @property
+    def batch_size(self) -> int:
+        return int(self.active.shape[0])
+
+    @property
+    def n_events(self) -> int:
+        return int(self.active.shape[1])
+
+    @property
+    def nmv(self) -> int:
+        return int(self.active.shape[2])
+
+    @property
+    def device(self) -> torch.device:
+        return self.active.device
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, AuthScheduleSpec):
+            return NotImplemented
+        return (
+            torch.equal(self.active, other.active)
+            and torch.equal(self.kind, other.kind)
+            and torch.equal(self.k0, other.k0)
+            and torch.equal(self.dur, other.dur)
+        )
+
+    @classmethod
+    def empty(
+        cls,
+        batch_size: int,
+        nmv: int,
+        *,
+        slots: int = 1,
+        device: Union[str, torch.device] = "cpu",
+    ) -> "AuthScheduleSpec":
+        dev = torch.device(device)
+        k_slots = max(int(slots), 1)
+        return cls(
+            active=torch.zeros((int(batch_size), k_slots, int(nmv)), dtype=torch.bool, device=dev),
+            kind=torch.zeros((int(batch_size), k_slots), dtype=torch.long, device=dev),
+            k0=torch.zeros((int(batch_size), k_slots), dtype=torch.long, device=dev),
+            dur=torch.zeros((int(batch_size), k_slots), dtype=torch.long, device=dev),
+        )
+
+    def clone(self) -> "AuthScheduleSpec":
+        return AuthScheduleSpec(
+            active=self.active.clone(),
+            kind=self.kind.clone(),
+            k0=self.k0.clone(),
+            dur=self.dur.clone(),
+        )
+
+    def to(
+        self,
+        device: Union[str, torch.device, None] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> "AuthScheduleSpec":
+        _ = dtype
+        dev = torch.device(device) if device is not None else None
+        return AuthScheduleSpec(
+            active=_move_tensor(self.active, dev, None),
+            kind=_move_tensor(self.kind, dev, None),
+            k0=_move_tensor(self.k0, dev, None),
+            dur=_move_tensor(self.dur, dev, None),
+        )
+
+    def pin_memory(self) -> "AuthScheduleSpec":
+        return AuthScheduleSpec(
+            active=_pin_tensor(self.active),
+            kind=_pin_tensor(self.kind),
+            k0=_pin_tensor(self.k0),
+            dur=_pin_tensor(self.dur),
+        )
+
+    def select_units(self, indices: Union[Sequence[int], torch.Tensor]) -> "AuthScheduleSpec":
+        if isinstance(indices, torch.Tensor):
+            idx = indices.to(device=self.active.device, dtype=torch.long)
+        else:
+            b = self.batch_size
+            idx = torch.tensor(
+                [int(i) + b if int(i) < 0 else int(i) for i in indices],
+                dtype=torch.long,
+                device=self.active.device,
+            )
+        return AuthScheduleSpec(
+            active=self.active[idx].clone(),
+            kind=self.kind[idx].clone(),
+            k0=self.k0[idx].clone(),
+            dur=self.dur[idx].clone(),
+        )
+
+    def pad_events(self, new_slots: int) -> "AuthScheduleSpec":
+        target = int(new_slots)
+        if target <= self.n_events:
+            return self.clone()
+        extra = target - self.n_events
+        pad = AuthScheduleSpec.empty(self.batch_size, self.nmv, slots=extra, device=self.active.device)
+        return AuthScheduleSpec(
+            active=torch.cat([self.active, pad.active], dim=1),
+            kind=torch.cat([self.kind, pad.kind], dim=1),
+            k0=torch.cat([self.k0, pad.k0], dim=1),
+            dur=torch.cat([self.dur, pad.dur], dim=1),
+        )
+
+    @classmethod
+    def concat(
+        cls,
+        specs: Sequence["AuthScheduleSpec"],
+        *,
+        order: Optional[torch.Tensor] = None,
+    ) -> "AuthScheduleSpec":
+        if not specs:
+            raise ValueError("AuthScheduleSpec.concat requires at least one AuthScheduleSpec")
+        dev = specs[0].device
+        nmv = specs[0].nmv
+        for s in specs[1:]:
+            if s.nmv != nmv:
+                raise ValueError(f"Cannot concatenate AuthScheduleSpec with mismatched nmv: {s.nmv} != {nmv}")
+        max_k = max(s.n_events for s in specs)
+        padded = [s.to(dev).pad_events(max_k) for s in specs]
+        ord_t = order.to(device=dev, dtype=torch.long) if order is not None else None
+
+        def _cat(xs: list[torch.Tensor]) -> torch.Tensor:
+            out = torch.cat(xs, dim=0)
+            return out[ord_t].clone() if ord_t is not None else out
+
+        return cls(
+            active=_cat([s.active for s in padded]),
+            kind=_cat([s.kind for s in padded]),
+            k0=_cat([s.k0 for s in padded]),
+            dur=_cat([s.dur for s in padded]),
+        )
+
+    def state_at(self, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return `(revoked_mask, local_manual_mask)` `(B, nmv)` bool active at decision tick `k`."""
+        slot_on = (int(k) >= self.k0) & (int(k) < self.k0 + self.dur)
+        chan_on = self.active & slot_on[:, :, None]
+        revoked = (chan_on & (self.kind == AUTH_EV_REVOKE)[:, :, None]).any(dim=1)
+        local_man = (chan_on & (self.kind == AUTH_EV_LOCAL_MANUAL)[:, :, None]).any(dim=1)
+        return revoked, local_man
+
+    def freeze_at(self, k: int) -> "AuthScheduleSpec":
+        """Causally freeze schedule at decision `k`: drops future/expired slots and holds active slots indefinitely."""
+        slot_on = (int(k) >= self.k0) & (int(k) < self.k0 + self.dur)
+        return AuthScheduleSpec(
+            active=(self.active & slot_on[:, :, None]).clone(),
+            kind=self.kind.clone(),
+            k0=torch.zeros_like(self.k0),
+            dur=torch.full_like(self.dur, BIG),
+        )
+
+    def to_pack_dict(self) -> dict[str, np.ndarray]:
+        return {
+            "active": self.active.detach().cpu().numpy(),
+            "kind": self.kind.detach().cpu().numpy(),
+            "k0": self.k0.detach().cpu().numpy(),
+            "dur": self.dur.detach().cpu().numpy(),
+        }
+
+    @classmethod
+    def from_pack_dict(
+        cls,
+        d: Mapping[str, Any],
+        *,
+        device: Union[str, torch.device, None] = None,
+    ) -> "AuthScheduleSpec":
+        dev = torch.device(device) if device is not None else torch.device("cpu")
+        req = ("active", "kind", "k0", "dur")
+        missing = [k for k in req if k not in d]
+        if missing:
+            raise ValueError(f"Incomplete AuthScheduleSpec pack dict: missing {missing}")
+
+        def _load(k: str, dt: torch.dtype) -> torch.Tensor:
+            v = d[k]
+            t = v.detach().clone() if isinstance(v, torch.Tensor) else torch.from_numpy(np.ascontiguousarray(v))
+            return t.to(device=dev, dtype=dt)
+
+        active = _load("active", torch.bool)
+        kind = _load("kind", torch.long)
+        k0 = _load("k0", torch.long)
+        dur = _load("dur", torch.long)
+        if active.ndim != 3:
+            raise ValueError(f"AuthScheduleSpec.active must be 3D (B, K, nmv), got shape {tuple(active.shape)}")
+        b, k_slots, _ = active.shape
+        for nm, t in (("kind", kind), ("k0", k0), ("dur", dur)):
+            if tuple(t.shape) != (b, k_slots):
+                raise ValueError(
+                    f"AuthScheduleSpec.{nm} shape mismatch: got {tuple(t.shape)}, expected {(b, k_slots)}"
+                )
+        return cls(active=active, kind=kind, k0=k0, dur=dur)
+
+
+@dataclass
 class CompiledWiring:
     """Batched, vectorized compiled wiring attached to `ProcessBatch.wiring_spec`."""
 
@@ -959,6 +1356,7 @@ class CompiledWiring:
     channel_specs: tuple[tuple[ChannelWiringSpec, ...], ...]
     port_capabilities: tuple[tuple[PortCapability, ...], ...]
     point_table: PointTable
+    auth_schedule: Optional[AuthScheduleSpec] = None
 
     @property
     def batch_size(self) -> int:
@@ -988,6 +1386,34 @@ class CompiledWiring:
             self.role_id,
             torch.full_like(self.role_id, ROLE_UNKNOWN),
         )
+
+    def channel_fact_layers(self, episode: int = 0) -> tuple[dict[str, Any], ...]:
+        """Return separated 3-layer factual taxonomy per MV for `episode`:
+        `device_capability` (plant port), `upper_write_point` (compiled role), `inner_loop_impl`.
+        """
+        ep = int(episode)
+        if ep < 0:
+            ep += self.batch_size
+        if ep < 0 or ep >= self.batch_size:
+            raise IndexError(f"episode={episode} out of range for batch_size={self.batch_size}")
+        r_ids = self.role_id[ep].detach().cpu().tolist()
+        out: list[dict[str, Any]] = []
+        for j in range(self.nmv):
+            cap = self.port_capabilities[ep][j]
+            role_str: WiringRole = ROLE_NAMES[int(r_ids[j])]  # type: ignore[assignment]
+            il_impl: InnerLoopImpl = "compiled_outer_pi" if role_str == "outer_pi_sp" else cap.inner_loop_impl
+            out.append(
+                {
+                    "mv_idx": int(j),
+                    "physical_device_id": str(self.physical_device_ids[ep][j]),
+                    "write_tag": str(self.write_tags[ep][j]),
+                    "write_unit": str(self.write_units[ep][j]),
+                    "device_capability": str(cap.device_capability),
+                    "upper_write_point": str(role_str),
+                    "inner_loop_impl": str(il_impl),
+                }
+            )
+        return tuple(out)
 
     @torch.no_grad()
     def public_write_point_descriptors(
@@ -1131,22 +1557,42 @@ class CompiledWiring:
         kw: dict[str, Any] = {}
         for f in fields(self):
             v = getattr(self, f.name)
-            kw[f.name] = v.clone() if isinstance(v, torch.Tensor) else v
+            if isinstance(v, (torch.Tensor, AuthScheduleSpec)):
+                kw[f.name] = v.clone()
+            else:
+                kw[f.name] = v
         return CompiledWiring(**kw)
+
+    def freeze_at(self, k: int) -> "CompiledWiring":
+        """Clone this `CompiledWiring`, causally freezing `auth_schedule` at tick `k` if present."""
+        out = self.clone()
+        if out.auth_schedule is not None:
+            out.auth_schedule = out.auth_schedule.freeze_at(k)
+        return out
 
     def to(self, device: Union[str, torch.device, None] = None, dtype: Optional[torch.dtype] = None) -> "CompiledWiring":
         dev = torch.device(device) if device is not None else None
         kw: dict[str, Any] = {}
         for f in fields(self):
             v = getattr(self, f.name)
-            kw[f.name] = _move_tensor(v, dev, dtype) if isinstance(v, torch.Tensor) else v
+            if isinstance(v, torch.Tensor):
+                kw[f.name] = _move_tensor(v, dev, dtype)
+            elif isinstance(v, AuthScheduleSpec):
+                kw[f.name] = v.to(dev, dtype)
+            else:
+                kw[f.name] = v
         return CompiledWiring(**kw)
 
     def pin_memory(self) -> "CompiledWiring":
         kw: dict[str, Any] = {}
         for f in fields(self):
             v = getattr(self, f.name)
-            kw[f.name] = _pin_tensor(v) if isinstance(v, torch.Tensor) else v
+            if isinstance(v, torch.Tensor):
+                kw[f.name] = _pin_tensor(v)
+            elif isinstance(v, AuthScheduleSpec):
+                kw[f.name] = v.pin_memory()
+            else:
+                kw[f.name] = v
         return CompiledWiring(**kw)
 
     def select_units(self, indices: Union[Sequence[int], torch.Tensor]) -> "CompiledWiring":
@@ -1162,10 +1608,14 @@ class CompiledWiring:
         kw: dict[str, Any] = {}
         for f in fields(self):
             v = getattr(self, f.name)
-            if isinstance(v, torch.Tensor):
+            if v is None:
+                kw[f.name] = None
+            elif isinstance(v, torch.Tensor):
                 kw[f.name] = v[idx_t].clone()
             elif isinstance(v, PointTable):
                 kw[f.name] = v.select_units(norm_idx)
+            elif isinstance(v, AuthScheduleSpec):
+                kw[f.name] = v.select_units(idx_t)
             else:
                 kw[f.name] = tuple(v[i] for i in norm_idx)
         return CompiledWiring(**kw)
@@ -1191,37 +1641,45 @@ class CompiledWiring:
             v = getattr(self, f.name)
             if isinstance(v, torch.Tensor):
                 tensors[f.name] = v.detach().cpu().numpy()
+        meta_out: dict[str, Any] = {
+            "physical_device_ids": [list(row) for row in self.physical_device_ids],
+            "write_tags": [list(row) for row in self.write_tags],
+            "write_units": [list(row) for row in self.write_units],
+            "linked_group_names": [list(row) for row in self.linked_group_names],
+            "channel_specs": [[asdict(ch) for ch in row] for row in self.channel_specs],
+            "port_capabilities": [
+                [
+                    {
+                        "port_idx": int(cap.port_idx),
+                        "port_name": str(cap.port_name),
+                        "physical_device_id": str(cap.physical_device_id),
+                        "unit": str(cap.unit),
+                        "has_builtin_regulator": bool(cap.has_builtin_regulator),
+                        "builtin_regulator_kind": str(cap.builtin_regulator_kind),
+                        "eligible_inner_pvs": [int(x) for x in cap.eligible_inner_pvs],
+                        "active": bool(cap.active),
+                        "unit_idx": int(cap.unit_idx),
+                        "has_write_auth": bool(cap.has_write_auth),
+                        "device_capability": str(cap.device_capability),
+                        "inner_loop_impl": str(cap.inner_loop_impl),
+                    }
+                    for cap in row
+                ]
+                for row in self.port_capabilities
+            ],
+            "point_table": self.point_table.to_dict(),
+        }
+        if self.auth_schedule is not None:
+            for ak, aval in self.auth_schedule.to_pack_dict().items():
+                tensors[f"auth_schedule__{ak}"] = aval
+            meta_out["auth_schedule_events"] = int(self.auth_schedule.n_events)
         return {
             "schema": "hflash-compiled-wiring/1.0",
             "batch_size": int(self.batch_size),
             "nmv": int(self.nmv),
             "dtype": str(self.dtype),
             "tensors": tensors,
-            "meta": {
-                "physical_device_ids": [list(row) for row in self.physical_device_ids],
-                "write_tags": [list(row) for row in self.write_tags],
-                "write_units": [list(row) for row in self.write_units],
-                "linked_group_names": [list(row) for row in self.linked_group_names],
-                "channel_specs": [[asdict(ch) for ch in row] for row in self.channel_specs],
-                "port_capabilities": [
-                    [
-                        {
-                            "port_idx": int(cap.port_idx),
-                            "port_name": str(cap.port_name),
-                            "physical_device_id": str(cap.physical_device_id),
-                            "unit": str(cap.unit),
-                            "has_builtin_regulator": bool(cap.has_builtin_regulator),
-                            "builtin_regulator_kind": str(cap.builtin_regulator_kind),
-                            "eligible_inner_pvs": [int(x) for x in cap.eligible_inner_pvs],
-                            "active": bool(cap.active),
-                            "unit_idx": int(cap.unit_idx),
-                        }
-                        for cap in row
-                    ]
-                    for row in self.port_capabilities
-                ],
-                "point_table": self.point_table.to_dict(),
-            },
+            "meta": meta_out,
         }
 
     @classmethod
@@ -1341,21 +1799,29 @@ class CompiledWiring:
             tuple(ChannelWiringSpec(**item) for item in row)
             for row in _check_grid("channel_specs", raw_meta.get("channel_specs"))
         )
-        kw["port_capabilities"] = tuple(
-            tuple(
-                PortCapability(
-                    port_idx=int(cap["port_idx"]),
-                    port_name=str(cap["port_name"]),
-                    physical_device_id=str(cap["physical_device_id"]),
-                    unit=str(cap["unit"]),
-                    has_builtin_regulator=bool(cap.get("has_builtin_regulator", False)),
-                    builtin_regulator_kind=str(cap.get("builtin_regulator_kind", "none")),  # type: ignore[arg-type]
-                    eligible_inner_pvs=tuple(int(x) for x in cap.get("eligible_inner_pvs", ())),
-                    active=bool(cap.get("active", True)),
-                    unit_idx=int(cap.get("unit_idx", u_i)),
-                )
-                for cap in row
+        def _parse_port_cap(cap: Mapping[str, Any], u_i: int) -> PortCapability:
+            has_br = bool(cap.get("has_builtin_regulator", False))
+            act_v = bool(cap.get("active", True))
+            dev_cap = str(cap.get("device_capability", "native_sp_explicit_pi" if has_br else "direct_drive"))
+            il_impl = str(cap.get("inner_loop_impl", "plant_builtin_explicit_pi" if has_br else "none"))
+            has_wa = bool(cap.get("has_write_auth", act_v))
+            return PortCapability(
+                port_idx=int(cap["port_idx"]),
+                port_name=str(cap["port_name"]),
+                physical_device_id=str(cap["physical_device_id"]),
+                unit=str(cap["unit"]),
+                has_builtin_regulator=has_br,
+                builtin_regulator_kind=str(cap.get("builtin_regulator_kind", "none")),  # type: ignore[arg-type]
+                eligible_inner_pvs=tuple(int(x) for x in cap.get("eligible_inner_pvs", ())),
+                active=act_v,
+                unit_idx=int(cap.get("unit_idx", u_i)),
+                has_write_auth=has_wa,
+                device_capability=dev_cap,  # type: ignore[arg-type]
+                inner_loop_impl=il_impl,  # type: ignore[arg-type]
             )
+
+        kw["port_capabilities"] = tuple(
+            tuple(_parse_port_cap(cap, u_i) for cap in row)
             for u_i, row in enumerate(_check_grid("port_capabilities", raw_meta.get("port_capabilities")))
         )
         raw_pt = raw_meta.get("point_table")
@@ -1368,6 +1834,20 @@ class CompiledWiring:
             kw["point_table"] = pt_obj
         else:
             kw["point_table"] = PointTable.from_channel_specs(kw["channel_specs"])
+
+        as_prefix = "auth_schedule__"
+        as_keys = [k for k in raw_tensors.keys() if str(k).startswith(as_prefix)]
+        if as_keys or ("auth_schedule_events" in raw_meta):
+            as_dict = {str(k)[len(as_prefix) :]: raw_tensors[k] for k in as_keys}
+            as_obj = AuthScheduleSpec.from_pack_dict(as_dict, device=dev)
+            if as_obj.batch_size != b_sz or as_obj.nmv != nmv:
+                raise ValueError(
+                    f"CompiledWiring.auth_schedule shape mismatch: got {(as_obj.batch_size, as_obj.nmv)}, "
+                    f"expected {(b_sz, nmv)}"
+                )
+            kw["auth_schedule"] = as_obj
+        else:
+            kw["auth_schedule"] = None
         return cls(**kw)
 
 
@@ -1392,6 +1872,20 @@ def concat_compiled_wirings(
 
     kw: dict[str, Any] = {}
     for f in fields(CompiledWiring):
+        if f.name == "auth_schedule":
+            scheds = [w.auth_schedule for w in wirings]
+            if all(s is None for s in scheds):
+                kw[f.name] = None
+            else:
+                max_k = max(s.n_events for s in scheds if s is not None)
+                filled = [
+                    s.to(dev).pad_events(max_k)
+                    if s is not None
+                    else AuthScheduleSpec.empty(w.batch_size, nmv, slots=max_k, device=dev)
+                    for w, s in zip(wirings, scheds)
+                ]
+                kw[f.name] = AuthScheduleSpec.concat(filled, order=ord_t)
+            continue
         v0 = getattr(w0, f.name)
         if isinstance(v0, torch.Tensor):
             cat_t = torch.cat([_move_tensor(getattr(w, f.name), dev, dt if v0.is_floating_point() else None) for w in wirings], dim=0)
@@ -1452,6 +1946,7 @@ def _validate_unit_channels(
     *,
     nmv: int,
     ncv: int,
+    padded_inactive_mvs: frozenset[int] = frozenset(),
 ) -> tuple[ChannelWiringSpec, ...]:
     seen_devs: dict[str, int] = {}
     group_delays: dict[str, dict[int, int]] = {}
@@ -1468,12 +1963,33 @@ def _validate_unit_channels(
             )
         seen_devs[ch.physical_device_id] = mv_i
         cap = caps_u[mv_i]
-        if ch.role == "outer_pi_sp" and cap.has_builtin_regulator:
-            raise ValueError(
-                f"Cannot wrap a port that already has a built-in inner regulator: "
-                f"unit={unit_idx}, mv_idx={mv_i}, port_name={cap.port_name!r}, "
-                f"builtin_regulator_kind={cap.builtin_regulator_kind!r}"
-            )
+        if ch.role == "outer_pi_sp":
+            # Compile-time Law 1: never wrap native SP (built-in inner regulator) in outer_pi_sp
+            if cap.has_builtin_regulator:
+                raise ValueError(
+                    f"Cannot wrap a port that already has a built-in inner regulator: "
+                    f"unit={unit_idx}, mv_idx={mv_i}, port_name={cap.port_name!r}, "
+                    f"builtin_regulator_kind={cap.builtin_regulator_kind!r}"
+                )
+            # In a shared 1D broadcast over a padded multi-unit batch, an inactive padded slot
+            # whose mv_idx is active on peer units stays inert (`is_outer = role & mvm_b`).
+            if (not cap.active) and (mv_i in padded_inactive_mvs):
+                pass
+            else:
+                # Compile-time Law 3: never add outer_pi_sp when missing write-auth or inactive
+                if (not cap.active) or (not cap.has_write_auth):
+                    raise ValueError(
+                        f"Cannot add outer_pi_sp when port lacks write authorization or is inactive: "
+                        f"unit={unit_idx}, mv_idx={mv_i}, port_name={cap.port_name!r}, "
+                        f"active={cap.active}, has_write_auth={cap.has_write_auth}"
+                    )
+                # Compile-time Law 2: never add outer_pi_sp when missing a valid measured process PV
+                if (not cap.eligible_inner_pvs) or (ch.inner_pv_idx not in cap.eligible_inner_pvs):
+                    raise ValueError(
+                        f"Cannot add outer_pi_sp without a valid measured process PV: "
+                        f"unit={unit_idx}, mv_idx={mv_i}, port_name={cap.port_name!r}, "
+                        f"inner_pv_idx={ch.inner_pv_idx!r}, eligible_inner_pvs={cap.eligible_inner_pvs}"
+                    )
         if ch.linked_group_id is not None:
             group_delays.setdefault(str(ch.linked_group_id), {})[mv_i] = int(ch.delay_ticks)
 
@@ -1580,6 +2096,7 @@ def compile_wiring_recipe(
     channels: Union[Sequence[ChannelWiringSpec], Sequence[Sequence[ChannelWiringSpec]]],
     *,
     builtin_regulators: Optional[Any] = None,
+    auth_schedule: Optional[AuthScheduleSpec] = None,
 ) -> ProcessBatch:
     """Compile a declarative per-channel wiring recipe onto any `ProcessBatch` through ONE unified code path.
 
@@ -1650,6 +2167,11 @@ def compile_wiring_recipe(
                             f"Provide inner_pv_name for physical-name binding or pass per-episode specs ch[i]."
                         )
 
+    batch_active_mvs = (
+        frozenset(j for j in range(nmv) if any(batch_caps[u_i][j].active for u_i in range(n)))
+        if n > 1
+        else frozenset()
+    )
     unit_specs: list[tuple[ChannelWiringSpec, ...]] = []
     for u in range(n):
         by_mv: dict[int, ChannelWiringSpec] = {}
@@ -1690,7 +2212,16 @@ def compile_wiring_recipe(
                 )
             resolved_ch = replace(ch, mv_idx=resolved_mv, inner_pv_idx=resolved_pv)
             by_mv[resolved_mv] = resolved_ch
-        unit_specs.append(_validate_unit_channels(u, by_mv, caps_u, nmv=nmv, ncv=ncv))
+        unit_specs.append(
+            _validate_unit_channels(
+                u,
+                by_mv,
+                caps_u,
+                nmv=nmv,
+                ncv=ncv,
+                padded_inactive_mvs=batch_active_mvs,
+            )
+        )
 
     role_id = torch.zeros((n, nmv), dtype=torch.long, device=dev)
     period_ticks = torch.ones((n, nmv), dtype=torch.long, device=dev)
@@ -1761,6 +2292,14 @@ def compile_wiring_recipe(
 
     active_point_id = torch.arange(nmv, dtype=torch.long, device=dev)[None, :].expand(n, nmv).clone()
     point_table = PointTable.from_channel_specs(unit_specs)
+    sched_compiled: Optional[AuthScheduleSpec] = None
+    if auth_schedule is not None:
+        if auth_schedule.batch_size != n or auth_schedule.nmv != nmv:
+            raise ValueError(
+                f"auth_schedule shape mismatch: got {(auth_schedule.batch_size, auth_schedule.nmv)}, "
+                f"expected {(n, nmv)}"
+            )
+        sched_compiled = auth_schedule.to(dev)
 
     compiled = CompiledWiring(
         role_id=role_id,
@@ -1796,6 +2335,7 @@ def compile_wiring_recipe(
         channel_specs=tuple(unit_specs),
         port_capabilities=batch_caps,
         point_table=point_table,
+        auth_schedule=sched_compiled,
     )
     return batch.with_wiring(compiled)
 
@@ -2345,6 +2885,20 @@ class RequestLedger:
         )
 
 
+class _WiringWhereDescriptor:
+    """Allows both `WiringSimState.where(mask, a, b)` and `ws_a.where(mask, ws_b)`."""
+
+    def __get__(self, instance: Optional["WiringSimState"], owner: type["WiringSimState"]) -> Any:
+        if instance is None:
+            def _cls_where(mask: torch.Tensor, a: "WiringSimState", b: "WiringSimState") -> "WiringSimState":
+                return owner._where_impl(mask, a, b)
+            return _cls_where
+
+        def _inst_where(mask: torch.Tensor, other: "WiringSimState") -> "WiringSimState":
+            return owner._where_impl(mask, instance, other)
+        return _inst_where
+
+
 @dataclass
 class WiringSimState:
     """Complete dynamic wiring runtime state stored in `SimState.wiring_state`."""
@@ -2393,6 +2947,18 @@ class WiringSimState:
     pending_count: torch.Tensor               # (B, nmv) int64 (active current-epoch pending in-flight requests)
     pending_oldest_send_tick: torch.Tensor    # (B, nmv) int64 (-1 when no active pending request)
     pending_timed_out: torch.Tensor           # (B, nmv) bool (active pending deadline exceeded OR delivery timeout settled)
+    # O(1) pure-tensor (B, nmv) factual accumulators (zero .item() / .nonzero())
+    valid_window_ticks: torch.Tensor                  # (B, nmv) int64
+    packets_sent_count: torch.Tensor                  # (B, nmv) int64
+    settled_adopted_count: torch.Tensor               # (B, nmv) int64
+    settled_rejected_auth_count: torch.Tensor         # (B, nmv) int64
+    settled_rejected_epoch_count: torch.Tensor        # (B, nmv) int64
+    settled_expired_count: torch.Tensor               # (B, nmv) int64
+    settled_rejected_group_count: torch.Tensor        # (B, nmv) int64
+    settled_rejected_nonfinite_count: torch.Tensor    # (B, nmv) int64
+    cum_actuator_travel: torch.Tensor                 # (B, nmv) float
+    cum_drive_cmd_travel: torch.Tensor                # (B, nmv) float
+    cum_sp_travel: torch.Tensor                       # (B, nmv) float
     in_flight: InFlightQueue
     history: WritePointHistory
     request_ledger: RequestLedger
@@ -2418,6 +2984,27 @@ class WiringSimState:
     def history_tensor_bytes(self) -> int:
         """Total allocated tensor byte footprint of the dense history block."""
         return self.history.history_tensor_bytes()
+
+    def channel_factual_summary(self, batch: ProcessBatch) -> dict[str, torch.Tensor]:
+        """Return O(1) pure-tensor `(B, nmv)` factual summary dictionary (zero `.item()` / `.nonzero()`)."""
+        dev = self.drive_cmd.device
+        mvm_l = (batch.c["mvm"].to(dev) > 0).long()
+        mvm_f = mvm_l.to(self.cum_actuator_travel.dtype)
+        return {
+            "valid_window_ticks": self.valid_window_ticks * mvm_l,
+            "packets_sent_count": self.packets_sent_count * mvm_l,
+            "settled_adopted_count": self.settled_adopted_count * mvm_l,
+            "settled_rejected_auth_count": self.settled_rejected_auth_count * mvm_l,
+            "settled_rejected_epoch_count": self.settled_rejected_epoch_count * mvm_l,
+            "settled_expired_count": self.settled_expired_count * mvm_l,
+            "settled_rejected_group_count": self.settled_rejected_group_count * mvm_l,
+            "settled_rejected_nonfinite_count": self.settled_rejected_nonfinite_count * mvm_l,
+            "in_flight_pending": self.in_flight.in_flight_count() * mvm_l,
+            "active_pending_count": self.pending_count * mvm_l,
+            "cum_actuator_travel": self.cum_actuator_travel * mvm_f,
+            "cum_drive_cmd_travel": self.cum_drive_cmd_travel * mvm_f,
+            "cum_sp_travel": self.cum_sp_travel * mvm_f,
+        }
 
     def clone(self) -> "WiringSimState":
         kw: dict[str, Any] = {}
@@ -2599,8 +3186,22 @@ class WiringSimState:
                 ):
                     kw[f.name] = torch.full(ref_2d.shape, -1, dtype=torch.long, device=ref_2d.device)
                     continue
-                if f.name in ("last_settled_status", "pending_count"):
+                if f.name in (
+                    "last_settled_status",
+                    "pending_count",
+                    "valid_window_ticks",
+                    "packets_sent_count",
+                    "settled_adopted_count",
+                    "settled_rejected_auth_count",
+                    "settled_rejected_epoch_count",
+                    "settled_expired_count",
+                    "settled_rejected_group_count",
+                    "settled_rejected_nonfinite_count",
+                ):
                     kw[f.name] = torch.zeros(ref_2d.shape, dtype=torch.long, device=ref_2d.device)
+                    continue
+                if f.name in ("cum_actuator_travel", "cum_drive_cmd_travel", "cum_sp_travel"):
+                    kw[f.name] = torch.zeros(ref_2d.shape, dtype=ref_2d.dtype, device=ref_2d.device)
                     continue
                 if f.name in ("last_sent_base", "last_sent_target_raw", "last_sent_target_clipped"):
                     kw[f.name] = sd["adopted_cmd"].clone()
@@ -2633,8 +3234,8 @@ class WiringSimState:
         return cls(**kw)
 
     @classmethod
-    def where(cls, mask: torch.Tensor, a: "WiringSimState", b: "WiringSimState") -> "WiringSimState":
-        """Per-unit selection `where(mask, a, b)` for `resume()` resetting failed episodes."""
+    def _where_impl(cls, mask: torch.Tensor, a: "WiringSimState", b: "WiringSimState") -> "WiringSimState":
+        """Per-unit selection `where(mask, a, b)` for `resume()` and calm-fallback merges."""
         m1 = mask.to(device=a.drive_cmd.device, dtype=torch.bool)
         m2 = m1[:, None]
         m3 = m1[:, None, None]
@@ -2662,6 +3263,8 @@ class WiringSimState:
                 m = m1 if va.ndim == 1 else m2
                 kw[f.name] = torch.where(m, va, vb)
         return cls(**kw)
+
+    where = _WiringWhereDescriptor()
 
 
 def concat_wiring_states(
@@ -2804,6 +3407,97 @@ def _compute_pending_stats(
     return pending_cnt, oldest_send, pending_to
 
 
+def _apply_scheduled_auth_at_tick(
+    w: CompiledWiring,
+    *,
+    k_next: int,
+    k_prev: Optional[int],
+    remote_auth: torch.Tensor,
+    local_manual: torch.Tensor,
+    auth_epoch: torch.Tensor,
+    last_ack_ok: torch.Tensor,
+    last_settled_timed_out: torch.Tensor,
+    last_sent_target: torch.Tensor,
+    effective_sp: torch.Tensor,
+    drive_cmd: torch.Tensor,
+    physical_u: torch.Tensor,
+    mvm_b: torch.Tensor,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    """Apply declarative `AuthScheduleSpec` transitions vectorially (zero `.nonzero()`, zero `.item()`)."""
+    sched = w.auth_schedule
+    if sched is None:
+        return (
+            remote_auth,
+            local_manual,
+            auth_epoch,
+            last_ack_ok,
+            last_settled_timed_out,
+            last_sent_target,
+            drive_cmd,
+        )
+    dev = remote_auth.device
+    sched_d = sched.to(dev)
+    rev_next, man_next = sched_d.state_at(k_next)
+    if k_prev is None:
+        rev_prev = torch.zeros_like(rev_next)
+        man_prev = torch.zeros_like(man_next)
+    else:
+        rev_prev, man_prev = sched_d.state_at(k_prev)
+
+    entering_rev = rev_next & (~rev_prev) & mvm_b
+    exiting_rev = (~rev_next) & rev_prev & mvm_b
+    entering_man = man_next & (~man_prev) & mvm_b
+    exiting_man = (~man_next) & man_prev & mvm_b
+
+    init_rem = w.initial_remote_auth.to(dev)
+    init_man = w.initial_local_manual.to(dev)
+    new_remote = torch.where(
+        entering_rev,
+        torch.zeros_like(remote_auth),
+        torch.where(exiting_rev, init_rem, remote_auth),
+    )
+    new_manual = torch.where(
+        entering_man,
+        torch.ones_like(local_manual),
+        torch.where(exiting_man, init_man, local_manual),
+    )
+
+    changed_rev = new_remote != remote_auth
+    changed_man = new_manual != local_manual
+    new_epoch = auth_epoch + changed_rev.long() + changed_man.long()
+
+    recovering = (changed_rev & new_remote) | (changed_man & (~new_manual))
+    new_ack_ok = torch.where(recovering, torch.ones_like(last_ack_ok), last_ack_ok)
+    new_settled_to = torch.where(
+        recovering, torch.zeros_like(last_settled_timed_out), last_settled_timed_out
+    )
+
+    enter_man_eff = changed_man & new_manual
+    new_drive_cmd = torch.where(enter_man_eff, physical_u.to(drive_cmd.dtype), drive_cmd)
+
+    loss_mask = (changed_rev & (~new_remote)) | enter_man_eff
+    is_outer = (w.role_id.to(dev) == ROLE_OUTER_PI_SP) & mvm_b
+    adopted_norm = torch.where(is_outer, effective_sp, new_drive_cmd)
+    new_last_sent = torch.where(loss_mask, adopted_norm, last_sent_target)
+    return (
+        new_remote,
+        new_manual,
+        new_epoch,
+        new_ack_ok,
+        new_settled_to,
+        new_last_sent,
+        new_drive_cmd,
+    )
+
+
 @torch.no_grad()
 def init_wiring_state(batch: ProcessBatch, base_state: SimState) -> WiringSimState:
     """Initialize `WiringSimState` bumplessly from `(batch, base_state)` at reset (`k = 0`)."""
@@ -2839,12 +3533,44 @@ def init_wiring_state(batch: ProcessBatch, base_state: SimState) -> WiringSimSta
     # Initial adopted command in each channel's write-point engineering unit
     adopted_cmd = w_d.write_offset + torch.where(is_outer, eff_sp, u0) * w_d.write_scale
 
+    init_last_sent = torch.where(is_outer, eff_sp, u0).clone()
+    init_drive_cmd = u0.clone()
+    init_remote_auth = w_d.initial_remote_auth.clone()
+    init_local_manual = w_d.initial_local_manual.clone()
+    init_auth_epoch = torch.zeros((n, nmv), dtype=torch.long, device=dev)
+    init_ack_ok = torch.ones((n, nmv), dtype=torch.bool, device=dev)
+    init_settled_to = torch.zeros((n, nmv), dtype=torch.bool, device=dev)
+
+    (
+        init_remote_auth,
+        init_local_manual,
+        init_auth_epoch,
+        init_ack_ok,
+        init_settled_to,
+        init_last_sent,
+        init_drive_cmd,
+    ) = _apply_scheduled_auth_at_tick(
+        w_d,
+        k_next=0,
+        k_prev=None,
+        remote_auth=init_remote_auth,
+        local_manual=init_local_manual,
+        auth_epoch=init_auth_epoch,
+        last_ack_ok=init_ack_ok,
+        last_settled_timed_out=init_settled_to,
+        last_sent_target=init_last_sent,
+        effective_sp=eff_sp,
+        drive_cmd=init_drive_cmd,
+        physical_u=u0,
+        mvm_b=mvm_b,
+    )
+
     # Canonical tick-0 wired readback (`prev` initialized equal to tick-0 `curr`)
     curr_rb_val, curr_rb_known = _compute_raw_wired_readback(
         w_d,
         actual_pos=xv0,
         effective_sp=eff_sp,
-        drive_cmd=u0,
+        drive_cmd=init_drive_cmd,
         fallback_u=u0,
         mvm_b=mvm_b,
     )
@@ -2852,23 +3578,21 @@ def init_wiring_state(batch: ProcessBatch, base_state: SimState) -> WiringSimSta
     max_delay = int(w_d.delay_ticks.max().item()) if w_d.delay_ticks.numel() > 0 else 0
     q_depth = max(max_delay + 4, 4)
 
-    init_last_sent = torch.where(is_outer, eff_sp, u0).clone()
-
     return WiringSimState(
         integrator=integrator,
         effective_sp=eff_sp,
         prev_effective_sp=eff_sp.clone(),
-        drive_cmd=u0.clone(),
-        prev_drive_cmd=u0.clone(),
+        drive_cmd=init_drive_cmd,
+        prev_drive_cmd=init_drive_cmd.clone(),
         actual_pos=xv0.clone(),
         last_sent_target=init_last_sent,
         curr_readback_val=curr_rb_val,
         curr_readback_known=curr_rb_known,
         prev_readback_val=curr_rb_val.clone(),
         prev_readback_known=curr_rb_known.clone(),
-        auth_epoch=torch.zeros((n, nmv), dtype=torch.long, device=dev),
-        remote_auth=w_d.initial_remote_auth.clone(),
-        local_manual=w_d.initial_local_manual.clone(),
+        auth_epoch=init_auth_epoch,
+        remote_auth=init_remote_auth,
+        local_manual=init_local_manual,
         clock_tick=torch.zeros((n,), dtype=torch.long, device=dev),
         clock_s=torch.zeros((n,), dtype=dt, device=dev),
         adopted_cmd=adopted_cmd,
@@ -2892,12 +3616,23 @@ def init_wiring_state(batch: ProcessBatch, base_state: SimState) -> WiringSimSta
         last_settled_request_id=torch.full((n, nmv), -1, dtype=torch.long, device=dev),
         last_settled_status=torch.zeros((n, nmv), dtype=torch.long, device=dev),
         last_settled_clipped=torch.zeros((n, nmv), dtype=torch.bool, device=dev),
-        last_ack_ok=torch.ones((n, nmv), dtype=torch.bool, device=dev),
+        last_ack_ok=init_ack_ok,
         last_settled_tick=torch.full((n, nmv), -1, dtype=torch.long, device=dev),
-        last_settled_timed_out=torch.zeros((n, nmv), dtype=torch.bool, device=dev),
+        last_settled_timed_out=init_settled_to,
         pending_count=torch.zeros((n, nmv), dtype=torch.long, device=dev),
         pending_oldest_send_tick=torch.full((n, nmv), -1, dtype=torch.long, device=dev),
         pending_timed_out=torch.zeros((n, nmv), dtype=torch.bool, device=dev),
+        valid_window_ticks=torch.zeros((n, nmv), dtype=torch.long, device=dev),
+        packets_sent_count=torch.zeros((n, nmv), dtype=torch.long, device=dev),
+        settled_adopted_count=torch.zeros((n, nmv), dtype=torch.long, device=dev),
+        settled_rejected_auth_count=torch.zeros((n, nmv), dtype=torch.long, device=dev),
+        settled_rejected_epoch_count=torch.zeros((n, nmv), dtype=torch.long, device=dev),
+        settled_expired_count=torch.zeros((n, nmv), dtype=torch.long, device=dev),
+        settled_rejected_group_count=torch.zeros((n, nmv), dtype=torch.long, device=dev),
+        settled_rejected_nonfinite_count=torch.zeros((n, nmv), dtype=torch.long, device=dev),
+        cum_actuator_travel=torch.zeros((n, nmv), dtype=dt, device=dev),
+        cum_drive_cmd_travel=torch.zeros((n, nmv), dtype=dt, device=dev),
+        cum_sp_travel=torch.zeros((n, nmv), dtype=dt, device=dev),
         in_flight=InFlightQueue.empty(n, q_depth, nmv, device=dev, dtype=dt),
         history=WritePointHistory.empty(batch_size=n, nmv=nmv, device=dev, dtype=dt),
         request_ledger=RequestLedger.empty(batch_size=n, nmv=nmv, device=dev),
@@ -3117,11 +3852,24 @@ def switch_channel_write_point(
             res_pv = int(new_spec.inner_pv_idx) if new_spec.inner_pv_idx is not None else None
         resolved_pv_by_u[u] = res_pv
 
-        if new_spec.role == "outer_pi_sp" and cap.has_builtin_regulator:
-            raise ValueError(
-                f"Cannot wrap a port that already has a built-in inner regulator: "
-                f"unit={u}, mv_idx={j}, port_name={cap.port_name!r}"
-            )
+        if new_spec.role == "outer_pi_sp":
+            if cap.has_builtin_regulator:
+                raise ValueError(
+                    f"Cannot wrap a port that already has a built-in inner regulator: "
+                    f"unit={u}, mv_idx={j}, port_name={cap.port_name!r}"
+                )
+            if (not cap.active) or (not cap.has_write_auth):
+                raise ValueError(
+                    f"Cannot add outer_pi_sp when port lacks write authorization or is inactive: "
+                    f"unit={u}, mv_idx={j}, port_name={cap.port_name!r}, "
+                    f"active={cap.active}, has_write_auth={cap.has_write_auth}"
+                )
+            if (not cap.eligible_inner_pvs) or (res_pv not in cap.eligible_inner_pvs):
+                raise ValueError(
+                    f"Cannot add outer_pi_sp without a valid measured process PV: "
+                    f"unit={u}, mv_idx={j}, port_name={cap.port_name!r}, "
+                    f"inner_pv_idx={res_pv!r}, eligible_inner_pvs={cap.eligible_inner_pvs}"
+                )
         for other_j in range(batch.nmv):
             if other_j != j and phys_list[u][other_j] == new_spec.physical_device_id:
                 raise ValueError(
@@ -3296,11 +4044,16 @@ def step_wired(
     is_outer = (w.role_id == ROLE_OUTER_PI_SP) & mvm_b
     w_gid_active = torch.where(mvm_b, w.linked_group_id, torch.full_like(w.linked_group_id, -1))
 
-    # 1. Write-period gate, zero-delta policy & vectorized enqueue into delayed command buffer
+    # 1. Write-period gate, in-flight enqueue policy, zero-delta policy & vectorized enqueue into delayed command buffer
     write_window_open = mvm_b & ((int(k) % w.period_ticks.clamp_min(1)) == 0)
     auth_ok_pre = ws.remote_auth & (~ws.local_manual)
+    single_in_flight_blocked = (w.in_flight_policy_id == IN_FLIGHT_SINGLE) & (ws.pending_count > 0)
+    is_unconfirmed = w.in_flight_policy_id == IN_FLIGHT_UNCONFIRMED
+    enqueue_blocked = single_in_flight_blocked | is_unconfirmed
     writable = write_window_open
     new_writable_ticks = ws.writable_ticks + writable.long()
+    valid_window_now = write_window_open & auth_ok_pre & (~enqueue_blocked)
+    new_valid_window_ticks = ws.valid_window_ticks + valid_window_now.long()
 
     q = ws.in_flight.clone()
     next_seq = ws.next_seq_id.clone()
@@ -3336,9 +4089,9 @@ def step_wired(
                 cm_t = cm_t[None, :].expand(n, -1)
             if unpermute and batch.mv_perm is not None:
                 cm_t = unpermute_action(cm_t.long(), batch.mv_perm).bool()
-            has_cmd = writable & cm_t
+            has_cmd = writable & cm_t & (~enqueue_blocked)
         else:
-            has_cmd = writable
+            has_cmd = writable & (~enqueue_blocked)
 
         drv_lo = w.write_offset
         drv_hi = w.write_offset + w.write_scale
@@ -3610,17 +4363,77 @@ def step_wired(
         trip_check=trip_check,
     )
 
-    # 7. Update realized actuator state, shift cross-tick readback & write-point pos, append dense history & ledger
+    # 7. Update realized actuator state, factual accumulators, scheduled auth transition, readback, history & ledger
     prev_eff_sp = ws.effective_sp.to(dev, phys_dtype).clone()
     prev_drv_cmd = ws.drive_cmd.to(dev, phys_dtype).clone()
-    new_drive_cmd = torch.where(inner_pi_active | in_local_manual, next_st_base.u.to(phys_dtype), drive_cmd_base)
+    prev_act_pos = ws.actual_pos.to(dev, phys_dtype)
+    new_drive_cmd_step = torch.where(inner_pi_active | in_local_manual, next_st_base.u.to(phys_dtype), drive_cmd_base)
     new_actual_pos = next_st_base.xv.to(phys_dtype).clone()
 
+    # O(1) pure-tensor (B, nmv) factual accumulators (zero .item() / .nonzero())
+    new_packets_sent_count = ws.packets_sent_count + packet_sent.long()
+    new_settled_adopted_count = ws.settled_adopted_count + (settled_status == SETTLE_ADOPTED).long()
+    new_settled_rejected_auth_count = ws.settled_rejected_auth_count + (settled_status == SETTLE_REJECTED_AUTH).long()
+    new_settled_rejected_epoch_count = ws.settled_rejected_epoch_count + (settled_status == SETTLE_REJECTED_EPOCH).long()
+    new_settled_expired_count = ws.settled_expired_count + (settled_status == SETTLE_EXPIRED).long()
+    new_settled_rejected_group_count = ws.settled_rejected_group_count + (settled_status == SETTLE_REJECTED_GROUP).long()
+    new_settled_rejected_nonfinite_count = (
+        ws.settled_rejected_nonfinite_count + (settled_status == SETTLE_REJECTED_NONFINITE).long()
+    )
+    new_cum_actuator_travel = ws.cum_actuator_travel.to(dev, phys_dtype) + (new_actual_pos - prev_act_pos).abs() * mvm
+    new_cum_drive_cmd_travel = ws.cum_drive_cmd_travel.to(dev, phys_dtype) + (new_drive_cmd_step - prev_drv_cmd).abs() * mvm
+    new_cum_sp_travel = ws.cum_sp_travel.to(dev, phys_dtype) + (new_effective_sp - prev_eff_sp).abs() * mvm
+
     # Bumplessly re-sync last_sent_target when remote auth is unavailable or a rejected packet leaves no in-flight commands
-    cur_adopted_norm = torch.where(is_outer, new_effective_sp, new_drive_cmd)
+    cur_adopted_norm = torch.where(is_outer, new_effective_sp, new_drive_cmd_step)
     still_in_flight = q.valid.any(dim=1)
     resync_sent = (~auth_ok) | (rejected & (~still_in_flight))
     new_last_sent_target = torch.where(resync_sent, cur_adopted_norm, new_last_sent_target)
+
+    new_ack_ok = torch.where(
+        accepted,
+        torch.ones_like(ws.last_ack_ok),
+        torch.where(rejected, torch.zeros_like(ws.last_ack_ok), ws.last_ack_ok),
+    )
+    new_last_settled_tick = torch.where(
+        any_due,
+        torch.full_like(ws.last_settled_tick, int(k)),
+        ws.last_settled_tick,
+    )
+    new_last_settled_timed_out = torch.where(
+        accepted,
+        torch.zeros_like(ws.last_settled_timed_out),
+        torch.where(
+            settled_status == SETTLE_EXPIRED,
+            torch.ones_like(ws.last_settled_timed_out),
+            ws.last_settled_timed_out,
+        ),
+    )
+
+    # Apply scheduled auth transitions for k -> k+1 cleanly before readback and pending-stats update
+    (
+        new_remote_auth,
+        new_local_manual,
+        new_auth_epoch,
+        new_ack_ok,
+        new_last_settled_timed_out,
+        new_last_sent_target,
+        new_drive_cmd,
+    ) = _apply_scheduled_auth_at_tick(
+        w,
+        k_next=int(k) + 1,
+        k_prev=int(k),
+        remote_auth=ws.remote_auth.clone(),
+        local_manual=ws.local_manual.clone(),
+        auth_epoch=ws.auth_epoch.clone(),
+        last_ack_ok=new_ack_ok,
+        last_settled_timed_out=new_last_settled_timed_out,
+        last_sent_target=new_last_sent_target,
+        effective_sp=new_effective_sp,
+        drive_cmd=new_drive_cmd_step,
+        physical_u=next_st_base.u.to(phys_dtype),
+        mvm_b=mvm_b,
+    )
 
     # Shift previous tick's readback cleanly before computing post-step readback (`mv_achieved[k] == mv_prev_achieved[k+1]`)
     prev_rb_val = ws.curr_readback_val.to(dev, phys_dtype).clone()
@@ -3652,28 +4465,9 @@ def step_wired(
         settled_clipped=settled_clipped,
     )
 
-    new_ack_ok = torch.where(
-        accepted,
-        torch.ones_like(ws.last_ack_ok),
-        torch.where(rejected, torch.zeros_like(ws.last_ack_ok), ws.last_ack_ok),
-    )
-    new_last_settled_tick = torch.where(
-        any_due,
-        torch.full_like(ws.last_settled_tick, int(k)),
-        ws.last_settled_tick,
-    )
-    new_last_settled_timed_out = torch.where(
-        accepted,
-        torch.zeros_like(ws.last_settled_timed_out),
-        torch.where(
-            settled_status == SETTLE_EXPIRED,
-            torch.ones_like(ws.last_settled_timed_out),
-            ws.last_settled_timed_out,
-        ),
-    )
     new_pending_cnt, new_pending_oldest, new_pending_to = _compute_pending_stats(
         q,
-        auth_epoch=ws.auth_epoch,
+        auth_epoch=new_auth_epoch,
         active_write_tag_id=ws.active_write_tag_id,
         eff_ack_timeout_ticks=_effective_ack_timeout_ticks(w, dev),
         k=int(k) + 1,
@@ -3692,9 +4486,9 @@ def step_wired(
         curr_readback_known=new_curr_rb_known,
         prev_readback_val=prev_rb_val,
         prev_readback_known=prev_rb_known,
-        auth_epoch=ws.auth_epoch.clone(),
-        remote_auth=ws.remote_auth.clone(),
-        local_manual=ws.local_manual.clone(),
+        auth_epoch=new_auth_epoch,
+        remote_auth=new_remote_auth,
+        local_manual=new_local_manual,
         clock_tick=ws.clock_tick + 1,
         clock_s=ws.clock_s + batch.c["dt"].to(ws.clock_s.device, ws.clock_s.dtype),
         adopted_cmd=new_adopted_cmd,
@@ -3724,6 +4518,17 @@ def step_wired(
         pending_count=new_pending_cnt,
         pending_oldest_send_tick=new_pending_oldest,
         pending_timed_out=new_pending_to,
+        valid_window_ticks=new_valid_window_ticks,
+        packets_sent_count=new_packets_sent_count,
+        settled_adopted_count=new_settled_adopted_count,
+        settled_rejected_auth_count=new_settled_rejected_auth_count,
+        settled_rejected_epoch_count=new_settled_rejected_epoch_count,
+        settled_expired_count=new_settled_expired_count,
+        settled_rejected_group_count=new_settled_rejected_group_count,
+        settled_rejected_nonfinite_count=new_settled_rejected_nonfinite_count,
+        cum_actuator_travel=new_cum_actuator_travel,
+        cum_drive_cmd_travel=new_cum_drive_cmd_travel,
+        cum_sp_travel=new_cum_sp_travel,
         in_flight=q,
         history=new_history,
         request_ledger=new_ledger,
@@ -4131,14 +4936,21 @@ def observe_wired(
 
 
 __all__ = [
+    "AUTH_EVENT_KINDS",
+    "AUTH_EV_LOCAL_MANUAL",
+    "AUTH_EV_REVOKE",
+    "AuthScheduleSpec",
     "BUILTIN_REGULATOR_KINDS",
     "ChannelWiringSpec",
     "CompiledWiring",
+    "DEVICE_CAPABILITIES",
     "DenseWiringHistory",
+    "DeviceCapability",
     "FALLBACK_FIELD_LOCAL_MANUAL",
     "FALLBACK_INNER_AUTO",
     "FALLBACK_NAMES",
     "FALLBACK_TO_ID",
+    "INNER_LOOP_IMPLS",
     "IN_FLIGHT_ORDERED_PIPELINED",
     "IN_FLIGHT_POLICY_NAMES",
     "IN_FLIGHT_POLICY_TO_ID",
@@ -4146,6 +4958,7 @@ __all__ = [
     "IN_FLIGHT_UNCONFIRMED",
     "InFlightPolicy",
     "InFlightQueue",
+    "InnerLoopImpl",
     "POINT_TABLE_SCHEMA_VERSION",
     "PointEntry",
     "PointTable",
