@@ -30,7 +30,7 @@ from __future__ import annotations
 import copy
 import math
 from dataclasses import asdict, dataclass
-from typing import Any, Mapping, Optional, Union
+from typing import Any, Literal, Mapping, Optional, Union
 
 import torch
 from torch import nn
@@ -38,6 +38,14 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from aio.m4.obs_v2 import F_CV_V2, F_MV_V2, F_PRIOR_V2, ObsV2Step, symlog
+from aio.m4.temporal_v5 import (
+    LEARNED_PAIR_K,
+    LEARNED_PAIR_SUMMARY_DIM,
+    LearnedBasisPoolEncoder,
+    LearnedGatedPairMemory,
+    LearnedPairState,
+    SharedGatedLinearRecurrence,
+)
 
 # Gapless 15-bin log-spaced causal lag partition covering EVERY integer lag 1..128 (zero blind gaps!).
 W_PIPE: int = 128
@@ -160,6 +168,8 @@ class M5Config:
     excit_ref: float = 0.15
     grad_ckpt: bool = False
     n_refine_steps: Optional[int] = None
+    temporal_mode: Literal["gru_ms", "gated_linear"] = "gru_ms"
+    pair_mem_mode: Literal["fixed_stats", "learned_gated"] = "fixed_stats"
 
     def __post_init__(self) -> None:
         if self.size not in M5_SIZES:
@@ -181,6 +191,10 @@ class M5Config:
         if self.n_refine_steps is not None:
             if not isinstance(self.n_refine_steps, int) or isinstance(self.n_refine_steps, bool) or self.n_refine_steps < 1:
                 raise ValueError(f"n_refine_steps must be None or int >= 1, got {self.n_refine_steps!r}")
+        if self.temporal_mode not in ("gru_ms", "gated_linear"):
+            raise ValueError(f"Unsupported temporal_mode={self.temporal_mode!r}; expected 'gru_ms' or 'gated_linear'")
+        if self.pair_mem_mode not in ("fixed_stats", "learned_gated"):
+            raise ValueError(f"Unsupported pair_mem_mode={self.pair_mem_mode!r}; expected 'fixed_stats' or 'learned_gated'")
 
     @property
     def dims(self) -> tuple[int, int, int, int, int, int, int, int]:
@@ -225,6 +239,8 @@ class M5Config:
             excit_ref=float(data.get("excit_ref", cls.excit_ref)),
             grad_ckpt=bool(data.get("grad_ckpt", cls.grad_ckpt)),
             n_refine_steps=None if raw_nr is None else int(raw_nr),
+            temporal_mode=str(data.get("temporal_mode", cls.temporal_mode)),  # type: ignore[arg-type]
+            pair_mem_mode=str(data.get("pair_mem_mode", cls.pair_mem_mode)),  # type: ignore[arg-type]
         )
 
 
@@ -520,6 +536,9 @@ class M5State:
     cached_ctx_mv: torch.Tensor    # (B, M, d_ch) FP32
     # Optional precomputed edge readout projections for fast ticks (lazily recomputed if None)
     cached_edge_proj: Optional[_EdgeReadoutCache] = None
+    # Opt-in #584 Pillar 1 state fields (strictly None in default gru_ms + fixed_stats mode)
+    glr_h: Optional[torch.Tensor] = None
+    learned_pair_state: Optional[LearnedPairState] = None
 
     def clone(self) -> M5State:
         return M5State(
@@ -550,6 +569,8 @@ class M5State:
             cached_ctx_cv=self.cached_ctx_cv.clone(),
             cached_ctx_mv=self.cached_ctx_mv.clone(),
             cached_edge_proj=None if self.cached_edge_proj is None else self.cached_edge_proj.clone(),
+            glr_h=None if self.glr_h is None else self.glr_h.clone(),
+            learned_pair_state=None if self.learned_pair_state is None else self.learned_pair_state.clone(),
         )
 
     def detach(self) -> M5State:
@@ -581,10 +602,14 @@ class M5State:
             cached_ctx_cv=self.cached_ctx_cv.detach(),
             cached_ctx_mv=self.cached_ctx_mv.detach(),
             cached_edge_proj=None if self.cached_edge_proj is None else self.cached_edge_proj.detach(),
+            glr_h=None if self.glr_h is None else self.glr_h.detach(),
+            learned_pair_state=None if self.learned_pair_state is None else self.learned_pair_state.detach(),
         )
 
     def normalized_pair_excit_corr(self, eps: float = 0.002) -> torch.Tensor:
-        """Return normalized persistent excitation-gated pair correlation `(B, C, M, 2, 15)` in `[-1, 1]`."""
+        """Return normalized persistent excitation-gated pair correlation `(B, C, M, 2, K)` in `[-1, 1]`."""
+        if self.learned_pair_state is not None:
+            return self.learned_pair_state.normalized_pair_corr(eps=eps)
         denom = torch.sqrt(
             (self.y2_excit[:, :, None, :, None] + eps)
             * (self.u2_excit[:, None, :, None, :] + eps)
@@ -627,6 +652,8 @@ class M5State:
             cached_ctx_cv=_z(self.cached_ctx_cv),
             cached_ctx_mv=_z(self.cached_ctx_mv),
             cached_edge_proj=None,
+            glr_h=None if self.glr_h is None else _z(self.glr_h),
+            learned_pair_state=None if self.learned_pair_state is None else self.learned_pair_state.reset_mask(rb),
         )
 
 
@@ -1218,8 +1245,16 @@ class M5Policy(nn.Module):
         self.role_emb = nn.Parameter(torch.randn(2, d_ch) * 0.03)
         self.clock_emb = nn.Linear(1, d_ch)
 
-        self.ms_mem = CascadedMultiScaleMemory(d_ch, self.d_ms)
-        self.gru = FastGRUCell(d_ch)
+        if cfg.temporal_mode == "gated_linear":
+            self.ms_mem: Optional[CascadedMultiScaleMemory] = None
+            self.gru: Optional[FastGRUCell] = None
+            self.glr: Optional[SharedGatedLinearRecurrence] = SharedGatedLinearRecurrence(
+                d_ch, n_layers=2, tau_min=2.0, tau_max=256.0
+            )
+        else:
+            self.ms_mem = CascadedMultiScaleMemory(d_ch, self.d_ms)
+            self.gru = FastGRUCell(d_ch)
+            self.glr = None
 
         # ---- 2. Optional 128-tick Patched Temporal + Spatial Transformer (refresh cadence) ----
         if cfg.use_temporal_transformer:
@@ -1249,8 +1284,19 @@ class M5Policy(nn.Module):
         )
         self.edge_cv_proj = nn.Sequential(nn.Linear(d_ch, d_edge, bias=False), RMSNorm(d_edge))
         self.edge_mv_proj = nn.Sequential(nn.Linear(d_ch, d_edge, bias=False), RMSNorm(d_edge))
-        self.edge_lag_pool = LagPoolEncoder(d_edge)
-        self.edge_pair_proj = nn.Linear(_PAIR_STAT_DIM, d_edge)
+        if cfg.pair_mem_mode == "learned_gated":
+            self.pair_mem: Optional[LearnedGatedPairMemory] = LearnedGatedPairMemory(k_mem=LEARNED_PAIR_K)
+            self.edge_lag_pool: Optional[LagPoolEncoder] = None
+            self.edge_learned_pool: Optional[LearnedBasisPoolEncoder] = LearnedBasisPoolEncoder(
+                d_edge, k_mem=LEARNED_PAIR_K
+            )
+            pair_stat_dim = LEARNED_PAIR_SUMMARY_DIM
+        else:
+            self.pair_mem = None
+            self.edge_lag_pool = LagPoolEncoder(d_edge)
+            self.edge_learned_pool = None
+            pair_stat_dim = _PAIR_STAT_DIM
+        self.edge_pair_proj = nn.Linear(pair_stat_dim, d_edge)
         self.edge_gram_proj = nn.Sequential(nn.Linear(d_gram, d_edge, bias=False), RMSNorm(d_edge))
         self.edge_mlp = nn.Sequential(
             nn.Linear(5 * d_edge + F_PRIOR_V2, 2 * d_edge),
@@ -1259,7 +1305,7 @@ class M5Policy(nn.Module):
             nn.Linear(2 * d_edge, d_edge),
         )
         self.prior_skip = nn.Linear(F_PRIOR_V2, d_edge, bias=False)
-        self.pair_skip = nn.Linear(_PAIR_STAT_DIM, d_edge, bias=False)
+        self.pair_skip = nn.Linear(pair_stat_dim, d_edge, bias=False)
         self.axial_blocks = nn.ModuleList([AxialPairMix(d_edge, d_gram) for _ in range(n_axial)])
         self.edge_out_norm = RMSNorm(d_edge)
 
@@ -1353,12 +1399,21 @@ class M5Policy(nn.Module):
         kw: dict[str, Any] = dict(backend=backend, dynamic=dynamic, fullgraph=fullgraph)
         if backend == "inductor":
             kw["mode"] = mode
-        self._compiled_fns = {
+        fns: dict[str, Any] = {
             "slow_context": torch.compile(self._compute_slow_context_impl, **kw),
             "precompute_edge": torch.compile(self._precompute_edge_cache_flat_impl, **kw),
             "fast_readout": torch.compile(self._fast_readout_segmented_flat_impl, **kw),
-            "update_pair_gram": torch.compile(self._update_pair_and_gram_step_impl, **kw),
         }
+        if self.cfg.pair_mem_mode == "learned_gated":
+            assert self.pair_mem is not None
+            fns["learned_pair_step"] = torch.compile(self.pair_mem.step_tensors, **kw)
+            fns["learned_pair_assemble"] = torch.compile(self.pair_mem.assemble_features, **kw)
+        else:
+            fns["update_pair_gram"] = torch.compile(self._update_pair_and_gram_step_impl, **kw)
+        if self.cfg.temporal_mode == "gated_linear":
+            assert self.glr is not None
+            fns["glr_step"] = torch.compile(self.glr.step, **kw)
+        self._compiled_fns = fns
         return self
 
     def uncompile_modules(self) -> M5Policy:
@@ -1397,33 +1452,85 @@ class M5Policy(nn.Module):
             if self.cfg.use_temporal_transformer
             else None
         )
+        if self.cfg.pair_mem_mode == "learned_gated":
+            assert self.pair_mem is not None
+            learned_pair_state: Optional[LearnedPairState] = self.pair_mem.init_state(batch, nc, nm, device=dev)
+            pair_fast = torch.zeros((batch, 0, 0, 2, 0), device=dev, dtype=f32)
+            u2_fast = torch.zeros((batch, 0, 0), device=dev, dtype=f32)
+            y2_fast = torch.zeros((batch, 0, 2), device=dev, dtype=f32)
+            pair_slow = torch.zeros((batch, 0, 0, 2, 0), device=dev, dtype=f32)
+            u2_slow = torch.zeros((batch, 0, 0), device=dev, dtype=f32)
+            y2_slow = torch.zeros((batch, 0, 2), device=dev, dtype=f32)
+            pair_excit = torch.zeros((batch, 0, 0, 2, 0), device=dev, dtype=f32)
+            u2_excit = torch.zeros((batch, 0, 0), device=dev, dtype=f32)
+            y2_excit = torch.zeros((batch, 0, 2), device=dev, dtype=f32)
+            excit_count = torch.zeros((batch, 0, 0), device=dev, dtype=f32)
+            gram_fast = torch.zeros((batch, 0, 0), device=dev, dtype=f32)
+            gram_slow = torch.zeros((batch, 0, 0), device=dev, dtype=f32)
+            gram_excit = torch.zeros((batch, 0, 0), device=dev, dtype=f32)
+            gram_u2_fast = torch.zeros((batch, 0), device=dev, dtype=f32)
+            gram_u2_slow = torch.zeros((batch, 0), device=dev, dtype=f32)
+            gram_u2_excit = torch.zeros((batch, 0), device=dev, dtype=f32)
+        else:
+            learned_pair_state = None
+            pair_fast = torch.zeros((batch, nc, nm, 2, N_LAG_BINS), device=dev, dtype=f32)
+            u2_fast = torch.zeros((batch, nm, N_LAG_BINS), device=dev, dtype=f32)
+            y2_fast = torch.zeros((batch, nc, 2), device=dev, dtype=f32)
+            pair_slow = torch.zeros((batch, nc, nm, 2, N_LAG_BINS), device=dev, dtype=f32)
+            u2_slow = torch.zeros((batch, nm, N_LAG_BINS), device=dev, dtype=f32)
+            y2_slow = torch.zeros((batch, nc, 2), device=dev, dtype=f32)
+            pair_excit = torch.zeros((batch, nc, nm, 2, N_LAG_BINS), device=dev, dtype=f32)
+            u2_excit = torch.zeros((batch, nm, N_LAG_BINS), device=dev, dtype=f32)
+            y2_excit = torch.zeros((batch, nc, 2), device=dev, dtype=f32)
+            excit_count = torch.zeros((batch, nm, N_LAG_BINS), device=dev, dtype=f32)
+            gram_fast = torch.zeros((batch, nm, nm), device=dev, dtype=f32)
+            gram_slow = torch.zeros((batch, nm, nm), device=dev, dtype=f32)
+            gram_excit = torch.zeros((batch, nm, nm), device=dev, dtype=f32)
+            gram_u2_fast = torch.zeros((batch, nm), device=dev, dtype=f32)
+            gram_u2_slow = torch.zeros((batch, nm), device=dev, dtype=f32)
+            gram_u2_excit = torch.zeros((batch, nm), device=dev, dtype=f32)
+
+        if self.cfg.temporal_mode == "gated_linear":
+            assert self.glr is not None
+            glr_h: Optional[torch.Tensor] = self.glr.init_state(batch, n_tot, device=dev)
+            ms_e1 = torch.zeros((batch, 0, 3, self.d_ms), device=dev, dtype=f32)
+            ms_e2 = torch.zeros((batch, 0, 3, self.d_ms), device=dev, dtype=f32)
+            gru_h = torch.zeros((batch, 0, self.d_ch), device=dev, dtype=f32)
+        else:
+            glr_h = None
+            ms_e1 = torch.zeros((batch, n_tot, 3, self.d_ms), device=dev, dtype=f32)
+            ms_e2 = torch.zeros((batch, n_tot, 3, self.d_ms), device=dev, dtype=f32)
+            gru_h = torch.zeros((batch, n_tot, self.d_ch), device=dev, dtype=f32)
+
         return M5State(
             tick=0,
             has_ctx=False,
             du_ring=torch.zeros((batch, nm, W_PIPE), device=dev, dtype=f32),
-            pair_fast=torch.zeros((batch, nc, nm, 2, N_LAG_BINS), device=dev, dtype=f32),
-            u2_fast=torch.zeros((batch, nm, N_LAG_BINS), device=dev, dtype=f32),
-            y2_fast=torch.zeros((batch, nc, 2), device=dev, dtype=f32),
-            pair_slow=torch.zeros((batch, nc, nm, 2, N_LAG_BINS), device=dev, dtype=f32),
-            u2_slow=torch.zeros((batch, nm, N_LAG_BINS), device=dev, dtype=f32),
-            y2_slow=torch.zeros((batch, nc, 2), device=dev, dtype=f32),
-            pair_excit=torch.zeros((batch, nc, nm, 2, N_LAG_BINS), device=dev, dtype=f32),
-            u2_excit=torch.zeros((batch, nm, N_LAG_BINS), device=dev, dtype=f32),
-            y2_excit=torch.zeros((batch, nc, 2), device=dev, dtype=f32),
-            excit_count=torch.zeros((batch, nm, N_LAG_BINS), device=dev, dtype=f32),
-            gram_fast=torch.zeros((batch, nm, nm), device=dev, dtype=f32),
-            gram_slow=torch.zeros((batch, nm, nm), device=dev, dtype=f32),
-            gram_excit=torch.zeros((batch, nm, nm), device=dev, dtype=f32),
-            gram_u2_fast=torch.zeros((batch, nm), device=dev, dtype=f32),
-            gram_u2_slow=torch.zeros((batch, nm), device=dev, dtype=f32),
-            gram_u2_excit=torch.zeros((batch, nm), device=dev, dtype=f32),
-            ms_e1=torch.zeros((batch, n_tot, 3, self.d_ms), device=dev, dtype=f32),
-            ms_e2=torch.zeros((batch, n_tot, 3, self.d_ms), device=dev, dtype=f32),
-            gru_h=torch.zeros((batch, n_tot, self.d_ch), device=dev, dtype=f32),
+            pair_fast=pair_fast,
+            u2_fast=u2_fast,
+            y2_fast=y2_fast,
+            pair_slow=pair_slow,
+            u2_slow=u2_slow,
+            y2_slow=y2_slow,
+            pair_excit=pair_excit,
+            u2_excit=u2_excit,
+            y2_excit=y2_excit,
+            excit_count=excit_count,
+            gram_fast=gram_fast,
+            gram_slow=gram_slow,
+            gram_excit=gram_excit,
+            gram_u2_fast=gram_u2_fast,
+            gram_u2_slow=gram_u2_slow,
+            gram_u2_excit=gram_u2_excit,
+            ms_e1=ms_e1,
+            ms_e2=ms_e2,
+            gru_h=gru_h,
             hist_ring=hist_ring,
             cached_edge=torch.zeros((batch, nc, nm, self.d_edge), device=dev, dtype=f32),
             cached_ctx_cv=torch.zeros((batch, nc, self.d_ch), device=dev, dtype=f32),
             cached_ctx_mv=torch.zeros((batch, nm, self.d_ch), device=dev, dtype=f32),
+            glr_h=glr_h,
+            learned_pair_state=learned_pair_state,
         )
 
     @staticmethod
@@ -1774,7 +1881,12 @@ class M5Policy(nn.Module):
             em_proj = self.edge_mv_proj(hm.to(self.edge_mv_proj[0].weight.dtype)).float()[:, None, :, :].expand(b, c, m, self.d_edge)
             eg_proj = self.edge_gram_proj(gram_mv_sum.to(self.edge_gram_proj[0].weight.dtype)).float()[:, None, :, :].expand(b, c, m, self.d_edge)
         ps_f = pair_stats.float()
-        el_proj = self.edge_lag_pool(ps_f.view(b, c, m, N_LAG_BINS, LagPoolEncoder.BIN_FEAT_DIM))
+        if self.cfg.pair_mem_mode == "learned_gated":
+            assert self.edge_learned_pool is not None
+            el_proj = self.edge_learned_pool(ps_f)
+        else:
+            assert self.edge_lag_pool is not None
+            el_proj = self.edge_lag_pool(ps_f.view(b, c, m, N_LAG_BINS, LagPoolEncoder.BIN_FEAT_DIM))
         ep_proj = self.edge_pair_proj(ps_f).float()
         pr_f = prior.float()
 
@@ -2257,74 +2369,27 @@ class M5Policy(nn.Module):
             du_cur = (obs.du_innov.float() * obs.mv_mask.float()).unsqueeze(-1)
             du_ring_next = torch.cat((du_cur, st.du_ring.float()[..., :-1]), dim=-1)
 
-            (
-                pair_fast,
-                u2_fast,
-                y2_fast,
-                pair_slow,
-                u2_slow,
-                y2_slow,
-                pair_excit,
-                u2_excit,
-                y2_excit,
-                excit_count,
-                gram_fast,
-                gram_slow,
-                gram_excit,
-                gram_u2_fast,
-                gram_u2_slow,
-                gram_u2_excit,
-            ) = self._update_pair_and_gram_step(
-                dy_innov=obs.dy_innov,
-                d2y_innov=obs.d2y_innov,
-                du_innov=obs.du_innov,
-                u_pipe=u_pipe,
-                cv_mask=obs.cv_mask,
-                mv_mask=obs.mv_mask,
-                pair_fast=st.pair_fast.float(),
-                u2_fast=st.u2_fast.float(),
-                y2_fast=st.y2_fast.float(),
-                pair_slow=st.pair_slow.float(),
-                u2_slow=st.u2_slow.float(),
-                y2_slow=st.y2_slow.float(),
-                pair_excit=st.pair_excit.float(),
-                u2_excit=st.u2_excit.float(),
-                y2_excit=st.y2_excit.float(),
-                excit_count=st.excit_count.float(),
-                gram_fast=st.gram_fast.float(),
-                gram_slow=st.gram_slow.float(),
-                gram_excit=st.gram_excit.float(),
-                gram_u2_fast=st.gram_u2_fast.float(),
-                gram_u2_slow=st.gram_u2_slow.float(),
-                gram_u2_excit=st.gram_u2_excit.float(),
-            )
-
-            # 2. Per-tick channel embed + CascadedMultiScale + fused GRUCell (FP32 for exact parity)
-            full_mask = torch.cat((obs.cv_mask.float(), obs.mv_mask.float()), dim=1)
-            x_in = self._channel_embed(
-                obs.cv_feat.float(), obs.mv_feat.float(), dt_b, obs.cv_mask.float(), obs.mv_mask.float()
-            )
-            ms_u = self.ms_mem.project_input(x_in, full_mask)
-            ms_feat, ms_e1_next, ms_e2_next = self.ms_mem.step_from_u(ms_u, st.ms_e1.float(), st.ms_e2.float(), full_mask)
-            x_ms = x_in + F.linear(ms_feat, self.ms_mem.out_proj.weight.float()) * full_mask[..., None]
-            gru_h_next = self.gru.step(x_ms, st.gru_h.float(), full_mask)
-            h_cv = gru_h_next[:, :c]
-            h_mv = gru_h_next[:, c:]
-
-            if self.cfg.use_temporal_transformer:
-                assert st.hist_ring is not None
-                tok_cur = self._pack_hist_token(obs.cv_feat.float(), obs.mv_feat.float()).unsqueeze(2)
-                hist_ring_next: Optional[torch.Tensor] = torch.cat((st.hist_ring.float()[:, :, 1:, :], tok_cur), dim=2)
+            if self.cfg.pair_mem_mode == "learned_gated":
+                assert self.pair_mem is not None and st.learned_pair_state is not None
+                fn_lp_step = self._compiled_fns.get("learned_pair_step", self.pair_mem.step_tensors)
+                lp_next_t = fn_lp_step(
+                    obs.dy_innov,
+                    obs.d2y_innov,
+                    obs.du_innov,
+                    obs.cv_mask,
+                    obs.mv_mask,
+                    *st.learned_pair_state.to_tuple(),
+                )
+                learned_pair_next: Optional[LearnedPairState] = LearnedPairState.from_tuple(lp_next_t)
+                pair_fast, u2_fast, y2_fast = st.pair_fast, st.u2_fast, st.y2_fast
+                pair_slow, u2_slow, y2_slow = st.pair_slow, st.u2_slow, st.y2_slow
+                pair_excit, u2_excit, y2_excit = st.pair_excit, st.u2_excit, st.y2_excit
+                excit_count = st.excit_count
+                gram_fast, gram_slow, gram_excit = st.gram_fast, st.gram_slow, st.gram_excit
+                gram_u2_fast, gram_u2_slow, gram_u2_excit = st.gram_u2_fast, st.gram_u2_slow, st.gram_u2_excit
             else:
-                hist_ring_next = None
-
-        # 3. Refresh slow blocks on cadence ticks or cold start (BF16 allowed on heavy Transformer/Axial!)
-        need_refresh = (not st.has_ctx) or ((st.tick % self.cfg.refresh) == 0)
-        ref_ps_out: Optional[torch.Tensor] = None
-        ref_gr_out: Optional[torch.Tensor] = None
-        if need_refresh:
-            with torch.autocast(ac_type, enabled=False):
-                pair_stats, gram_raw = self._assemble_pair_and_gram_features(
+                learned_pair_next = None
+                (
                     pair_fast,
                     u2_fast,
                     y2_fast,
@@ -2341,9 +2406,105 @@ class M5Policy(nn.Module):
                     gram_u2_fast,
                     gram_u2_slow,
                     gram_u2_excit,
-                    obs.cv_mask.float(),
-                    obs.mv_mask.float(),
+                ) = self._update_pair_and_gram_step(
+                    dy_innov=obs.dy_innov,
+                    d2y_innov=obs.d2y_innov,
+                    du_innov=obs.du_innov,
+                    u_pipe=u_pipe,
+                    cv_mask=obs.cv_mask,
+                    mv_mask=obs.mv_mask,
+                    pair_fast=st.pair_fast.float(),
+                    u2_fast=st.u2_fast.float(),
+                    y2_fast=st.y2_fast.float(),
+                    pair_slow=st.pair_slow.float(),
+                    u2_slow=st.u2_slow.float(),
+                    y2_slow=st.y2_slow.float(),
+                    pair_excit=st.pair_excit.float(),
+                    u2_excit=st.u2_excit.float(),
+                    y2_excit=st.y2_excit.float(),
+                    excit_count=st.excit_count.float(),
+                    gram_fast=st.gram_fast.float(),
+                    gram_slow=st.gram_slow.float(),
+                    gram_excit=st.gram_excit.float(),
+                    gram_u2_fast=st.gram_u2_fast.float(),
+                    gram_u2_slow=st.gram_u2_slow.float(),
+                    gram_u2_excit=st.gram_u2_excit.float(),
                 )
+
+            # 2. Per-tick channel embed + temporal backbone (FP32 for exact parity)
+            full_mask = torch.cat((obs.cv_mask.float(), obs.mv_mask.float()), dim=1)
+            x_in = self._channel_embed(
+                obs.cv_feat.float(), obs.mv_feat.float(), dt_b, obs.cv_mask.float(), obs.mv_mask.float()
+            )
+            if self.cfg.temporal_mode == "gated_linear":
+                assert self.glr is not None and st.glr_h is not None
+                fn_glr_step = self._compiled_fns.get("glr_step", self.glr.step)
+                h_all, glr_h_next = fn_glr_step(x_in, st.glr_h.float(), full_mask)
+                h_cv = h_all[:, :c]
+                h_mv = h_all[:, c:]
+                ms_e1_next, ms_e2_next, gru_h_next = st.ms_e1, st.ms_e2, st.gru_h
+            else:
+                assert self.ms_mem is not None and self.gru is not None
+                ms_u = self.ms_mem.project_input(x_in, full_mask)
+                ms_feat, ms_e1_next, ms_e2_next = self.ms_mem.step_from_u(
+                    ms_u, st.ms_e1.float(), st.ms_e2.float(), full_mask
+                )
+                x_ms = x_in + F.linear(ms_feat, self.ms_mem.out_proj.weight.float()) * full_mask[..., None]
+                gru_h_next = self.gru.step(x_ms, st.gru_h.float(), full_mask)
+                h_cv = gru_h_next[:, :c]
+                h_mv = gru_h_next[:, c:]
+                glr_h_next = None
+
+            if self.cfg.use_temporal_transformer:
+                assert st.hist_ring is not None
+                tok_cur = self._pack_hist_token(obs.cv_feat.float(), obs.mv_feat.float()).unsqueeze(2)
+                hist_ring_next: Optional[torch.Tensor] = torch.cat((st.hist_ring.float()[:, :, 1:, :], tok_cur), dim=2)
+            else:
+                hist_ring_next = None
+
+        # 3. Refresh slow blocks on cadence ticks or cold start (BF16 allowed on heavy Transformer/Axial!)
+        need_refresh = (not st.has_ctx) or ((st.tick % self.cfg.refresh) == 0)
+        ref_ps_out: Optional[torch.Tensor] = None
+        ref_gr_out: Optional[torch.Tensor] = None
+        if need_refresh:
+            with torch.autocast(ac_type, enabled=False):
+                if self.cfg.pair_mem_mode == "learned_gated":
+                    assert self.pair_mem is not None and learned_pair_next is not None
+                    fn_lp_asm = self._compiled_fns.get("learned_pair_assemble", self.pair_mem.assemble_features)
+                    pair_stats, gram_raw = fn_lp_asm(
+                        learned_pair_next.pair_mem,
+                        learned_pair_next.pair_u2,
+                        learned_pair_next.pair_y2,
+                        learned_pair_next.gram_fast,
+                        learned_pair_next.gram_slow,
+                        learned_pair_next.gram_excit,
+                        learned_pair_next.gram_u2_fast,
+                        learned_pair_next.gram_u2_slow,
+                        learned_pair_next.gram_u2_excit,
+                        obs.cv_mask.float(),
+                        obs.mv_mask.float(),
+                    )
+                else:
+                    pair_stats, gram_raw = self._assemble_pair_and_gram_features(
+                        pair_fast,
+                        u2_fast,
+                        y2_fast,
+                        pair_slow,
+                        u2_slow,
+                        y2_slow,
+                        pair_excit,
+                        u2_excit,
+                        y2_excit,
+                        excit_count,
+                        gram_fast,
+                        gram_slow,
+                        gram_excit,
+                        gram_u2_fast,
+                        gram_u2_slow,
+                        gram_u2_excit,
+                        obs.cv_mask.float(),
+                        obs.mv_mask.float(),
+                    )
             if return_refresh_stats:
                 ref_ps_out = pair_stats.detach()
                 ref_gr_out = gram_raw.detach()
@@ -2421,6 +2582,8 @@ class M5Policy(nn.Module):
             cached_ctx_cv=cached_ctx_cv,
             cached_ctx_mv=cached_ctx_mv,
             cached_edge_proj=cached_edge_proj,
+            glr_h=glr_h_next,
+            learned_pair_state=learned_pair_next,
         )
         if return_features or return_refresh_stats:
             feats: dict[str, Any] = dict(edge_feat=cached_edge, cv_feat=cv_node, mv_feat=mv_node)
@@ -2493,7 +2656,6 @@ class M5Policy(nn.Module):
                 obs_seq.cv_mask.float(),
                 obs_seq.mv_mask.float(),
             )  # (B, T, C+M, d_ch)
-            ms_u_seq = self.ms_mem.project_input(x_in_seq, full_mask_seq)  # (B, T, C+M, d_ms)
 
             # Determine exact refresh ticks matching step_act
             refresh_ticks: list[int] = []
@@ -2502,20 +2664,6 @@ class M5Policy(nn.Module):
                 if (not has_c) or (((st.tick + ti) % self.cfg.refresh) == 0):
                     refresh_ticks.append(ti)
             refresh_set = set(refresh_ticks)
-
-            # Scan parameter-free pair/gram state under no_grad (or skip completely when cached from rollout!)
-            pair_fast, u2_fast, y2_fast = st.pair_fast.float(), st.u2_fast.float(), st.y2_fast.float()
-            pair_slow, u2_slow, y2_slow = st.pair_slow.float(), st.u2_slow.float(), st.y2_slow.float()
-            pair_excit, u2_excit, y2_excit = st.pair_excit.float(), st.u2_excit.float(), st.y2_excit.float()
-            excit_count = st.excit_count.float()
-            gram_fast, gram_slow, gram_excit = st.gram_fast.float(), st.gram_slow.float(), st.gram_excit.float()
-            gram_u2_fast, gram_u2_slow, gram_u2_excit = (
-                st.gram_u2_fast.float(),
-                st.gram_u2_slow.float(),
-                st.gram_u2_excit.float(),
-            )
-            ms_e1, ms_e2 = st.ms_e1.float(), st.ms_e2.float()
-            gru_h = st.gru_h.float()
 
             # Pre-allocate full temporal history buffer if Temporal Transformer is enabled
             if self.cfg.use_temporal_transformer:
@@ -2527,68 +2675,66 @@ class M5Policy(nn.Module):
                 full_hist = None
                 hist_ring_end = None
 
-            ms_feat_seq, ms_e1, ms_e2 = self.ms_mem.forward_sequence(ms_u_seq, ms_e1, ms_e2, full_mask_seq)
-
             ps_r_pre: Optional[torch.Tensor] = None
             gr_r_pre: Optional[torch.Tensor] = None
-            if precomputed_pair_gram is not None:
-                ps_r_in, gr_r_in = precomputed_pair_gram
-                if len(refresh_ticks) > 0:
-                    if int(ps_r_in.shape[1]) != len(refresh_ticks) or int(gr_r_in.shape[1]) != len(refresh_ticks):
-                        raise ValueError(
-                            f"precomputed_pair_gram length mismatch: got {(int(ps_r_in.shape[1]), int(gr_r_in.shape[1]))}, "
-                            f"expected {len(refresh_ticks)} refresh ticks"
-                        )
-                    ps_r_pre = ps_r_in.detach().to(device=dev, dtype=torch.float32)
-                    gr_r_pre = gr_r_in.detach().to(device=dev, dtype=torch.float32)
+            if self.cfg.pair_mem_mode == "learned_gated":
+                assert self.pair_mem is not None and st.learned_pair_state is not None
+                pair_fast, u2_fast, y2_fast = st.pair_fast, st.u2_fast, st.y2_fast
+                pair_slow, u2_slow, y2_slow = st.pair_slow, st.u2_slow, st.y2_slow
+                pair_excit, u2_excit, y2_excit = st.pair_excit, st.u2_excit, st.y2_excit
+                excit_count = st.excit_count
+                gram_fast, gram_slow, gram_excit = st.gram_fast, st.gram_slow, st.gram_excit
+                gram_u2_fast, gram_u2_slow, gram_u2_excit = st.gram_u2_fast, st.gram_u2_slow, st.gram_u2_excit
+                if precomputed_pair_gram is not None and (not torch.is_grad_enabled()):
+                    ps_r_in, gr_r_in = precomputed_pair_gram
+                    if len(refresh_ticks) > 0:
+                        if int(ps_r_in.shape[1]) != len(refresh_ticks) or int(gr_r_in.shape[1]) != len(refresh_ticks):
+                            raise ValueError(
+                                f"precomputed_pair_gram length mismatch: got {(int(ps_r_in.shape[1]), int(gr_r_in.shape[1]))}, "
+                                f"expected {len(refresh_ticks)} refresh ticks"
+                            )
+                        ps_r_pre = ps_r_in.detach().to(device=dev, dtype=torch.float32)
+                        gr_r_pre = gr_r_in.detach().to(device=dev, dtype=torch.float32)
+                    learned_pair_end: Optional[LearnedPairState] = st.learned_pair_state
+                else:
+                    ps_r_pre, gr_r_pre, learned_pair_end = self.pair_mem.forward_sequence(
+                        obs_seq.dy_innov,
+                        obs_seq.d2y_innov,
+                        obs_seq.du_innov,
+                        obs_seq.cv_mask,
+                        obs_seq.mv_mask,
+                        st.learned_pair_state,
+                        refresh_ticks,
+                    )
             else:
-                ref_pair_stats: list[torch.Tensor] = []
-                ref_gram_raw: list[torch.Tensor] = []
-                with torch.no_grad():
-                    for ti in range(t_len):
-                        (
-                            pair_fast,
-                            u2_fast,
-                            y2_fast,
-                            pair_slow,
-                            u2_slow,
-                            y2_slow,
-                            pair_excit,
-                            u2_excit,
-                            y2_excit,
-                            excit_count,
-                            gram_fast,
-                            gram_slow,
-                            gram_excit,
-                            gram_u2_fast,
-                            gram_u2_slow,
-                            gram_u2_excit,
-                        ) = self._update_pair_and_gram_step(
-                            dy_innov=obs_seq.dy_innov[:, ti],
-                            d2y_innov=obs_seq.d2y_innov[:, ti],
-                            du_innov=obs_seq.du_innov[:, ti],
-                            u_pipe=u_pipe_seq[:, ti],
-                            cv_mask=obs_seq.cv_mask[:, ti],
-                            mv_mask=obs_seq.mv_mask[:, ti],
-                            pair_fast=pair_fast,
-                            u2_fast=u2_fast,
-                            y2_fast=y2_fast,
-                            pair_slow=pair_slow,
-                            u2_slow=u2_slow,
-                            y2_slow=y2_slow,
-                            pair_excit=pair_excit,
-                            u2_excit=u2_excit,
-                            y2_excit=y2_excit,
-                            excit_count=excit_count,
-                            gram_fast=gram_fast,
-                            gram_slow=gram_slow,
-                            gram_excit=gram_excit,
-                            gram_u2_fast=gram_u2_fast,
-                            gram_u2_slow=gram_u2_slow,
-                            gram_u2_excit=gram_u2_excit,
-                        )
-                        if ti in refresh_set:
-                            ps_t, gr_t = self._assemble_pair_and_gram_features(
+                learned_pair_end = None
+                # Scan parameter-free pair/gram state under no_grad (or skip completely when cached from rollout!)
+                pair_fast, u2_fast, y2_fast = st.pair_fast.float(), st.u2_fast.float(), st.y2_fast.float()
+                pair_slow, u2_slow, y2_slow = st.pair_slow.float(), st.u2_slow.float(), st.y2_slow.float()
+                pair_excit, u2_excit, y2_excit = st.pair_excit.float(), st.u2_excit.float(), st.y2_excit.float()
+                excit_count = st.excit_count.float()
+                gram_fast, gram_slow, gram_excit = st.gram_fast.float(), st.gram_slow.float(), st.gram_excit.float()
+                gram_u2_fast, gram_u2_slow, gram_u2_excit = (
+                    st.gram_u2_fast.float(),
+                    st.gram_u2_slow.float(),
+                    st.gram_u2_excit.float(),
+                )
+                if precomputed_pair_gram is not None:
+                    ps_r_in, gr_r_in = precomputed_pair_gram
+                    if len(refresh_ticks) > 0:
+                        if int(ps_r_in.shape[1]) != len(refresh_ticks) or int(gr_r_in.shape[1]) != len(refresh_ticks):
+                            raise ValueError(
+                                f"precomputed_pair_gram length mismatch: got {(int(ps_r_in.shape[1]), int(gr_r_in.shape[1]))}, "
+                                f"expected {len(refresh_ticks)} refresh ticks"
+                            )
+                        ps_r_pre = ps_r_in.detach().to(device=dev, dtype=torch.float32)
+                        gr_r_pre = gr_r_in.detach().to(device=dev, dtype=torch.float32)
+                else:
+                    ref_pair_stats: list[torch.Tensor] = []
+                    ref_gram_raw: list[torch.Tensor] = []
+                    with torch.no_grad():
+                        for ti in range(t_len):
+                            (
                                 pair_fast,
                                 u2_fast,
                                 y2_fast,
@@ -2605,20 +2751,76 @@ class M5Policy(nn.Module):
                                 gram_u2_fast,
                                 gram_u2_slow,
                                 gram_u2_excit,
-                                obs_seq.cv_mask[:, ti].float(),
-                                obs_seq.mv_mask[:, ti].float(),
+                            ) = self._update_pair_and_gram_step(
+                                dy_innov=obs_seq.dy_innov[:, ti],
+                                d2y_innov=obs_seq.d2y_innov[:, ti],
+                                du_innov=obs_seq.du_innov[:, ti],
+                                u_pipe=u_pipe_seq[:, ti],
+                                cv_mask=obs_seq.cv_mask[:, ti],
+                                mv_mask=obs_seq.mv_mask[:, ti],
+                                pair_fast=pair_fast,
+                                u2_fast=u2_fast,
+                                y2_fast=y2_fast,
+                                pair_slow=pair_slow,
+                                u2_slow=u2_slow,
+                                y2_slow=y2_slow,
+                                pair_excit=pair_excit,
+                                u2_excit=u2_excit,
+                                y2_excit=y2_excit,
+                                excit_count=excit_count,
+                                gram_fast=gram_fast,
+                                gram_slow=gram_slow,
+                                gram_excit=gram_excit,
+                                gram_u2_fast=gram_u2_fast,
+                                gram_u2_slow=gram_u2_slow,
+                                gram_u2_excit=gram_u2_excit,
                             )
-                            ref_pair_stats.append(ps_t)
-                            ref_gram_raw.append(gr_t)
-                if refresh_ticks:
-                    ps_r_pre = torch.stack(ref_pair_stats, dim=1)
-                    gr_r_pre = torch.stack(ref_gram_raw, dim=1)
+                            if ti in refresh_set:
+                                ps_t, gr_t = self._assemble_pair_and_gram_features(
+                                    pair_fast,
+                                    u2_fast,
+                                    y2_fast,
+                                    pair_slow,
+                                    u2_slow,
+                                    y2_slow,
+                                    pair_excit,
+                                    u2_excit,
+                                    y2_excit,
+                                    excit_count,
+                                    gram_fast,
+                                    gram_slow,
+                                    gram_excit,
+                                    gram_u2_fast,
+                                    gram_u2_slow,
+                                    gram_u2_excit,
+                                    obs_seq.cv_mask[:, ti].float(),
+                                    obs_seq.mv_mask[:, ti].float(),
+                                )
+                                ref_pair_stats.append(ps_t)
+                                ref_gram_raw.append(gr_t)
+                    if refresh_ticks:
+                        ps_r_pre = torch.stack(ref_pair_stats, dim=1)
+                        gr_r_pre = torch.stack(ref_gram_raw, dim=1)
 
-            # Batch MS out_proj + fused C++/cuDNN GRU across ALL T ticks (ZERO 128-step Python loop!)
-            x_ms_seq = x_in_seq + F.linear(ms_feat_seq, self.ms_mem.out_proj.weight.float()) * full_mask_seq[..., None]
-            gru_seq, gru_h = self.gru.forward_sequence(x_ms_seq, gru_h, full_mask_seq)  # (B, T, N, d_ch)
-            h_cv_seq = gru_seq[:, :, :c]
-            h_mv_seq = gru_seq[:, :, c:]
+            # Temporal sequence backbone: either exact O(log T) parallel scan GLR or MS + fused GRU
+            if self.cfg.temporal_mode == "gated_linear":
+                assert self.glr is not None and st.glr_h is not None
+                h_all_seq, glr_h_end = self.glr.forward_sequence(x_in_seq, st.glr_h.float(), full_mask_seq)
+                h_cv_seq = h_all_seq[:, :, :c]
+                h_mv_seq = h_all_seq[:, :, c:]
+                ms_e1, ms_e2, gru_h = st.ms_e1, st.ms_e2, st.gru_h
+            else:
+                assert self.ms_mem is not None and self.gru is not None
+                ms_e1, ms_e2 = st.ms_e1.float(), st.ms_e2.float()
+                gru_h = st.gru_h.float()
+                ms_u_seq = self.ms_mem.project_input(x_in_seq, full_mask_seq)  # (B, T, C+M, d_ms)
+                ms_feat_seq, ms_e1, ms_e2 = self.ms_mem.forward_sequence(ms_u_seq, ms_e1, ms_e2, full_mask_seq)
+                # Batch MS out_proj + fused C++/cuDNN GRU across ALL T ticks (ZERO 128-step Python loop!)
+                x_ms_seq = x_in_seq + F.linear(ms_feat_seq, self.ms_mem.out_proj.weight.float()) * full_mask_seq[..., None]
+                gru_seq, gru_h = self.gru.forward_sequence(x_ms_seq, gru_h, full_mask_seq)  # (B, T, N, d_ch)
+                h_cv_seq = gru_seq[:, :, :c]
+                h_mv_seq = gru_seq[:, :, c:]
+                glr_h_end = None
 
         # ---- Stage 2: Batched Slow Refresh (ALL R refresh ticks in ONE GPU batch!) ----
         seg_spans: list[tuple[int, int]] = []
@@ -2628,7 +2830,8 @@ class M5Policy(nn.Module):
             h_cv_r = h_cv_seq[:, r_idx].reshape(b * r_cnt, c, self.d_ch)
             h_mv_r = h_mv_seq[:, r_idx].reshape(b * r_cnt, m, self.d_ch)
             assert ps_r_pre is not None and gr_r_pre is not None
-            ps_r = ps_r_pre.reshape(b * r_cnt, c, m, _PAIR_STAT_DIM)
+            pair_stat_dim = LEARNED_PAIR_SUMMARY_DIM if self.cfg.pair_mem_mode == "learned_gated" else _PAIR_STAT_DIM
+            ps_r = ps_r_pre.reshape(b * r_cnt, c, m, pair_stat_dim)
             gr_r = gr_r_pre.reshape(b * r_cnt, m, m, 6)
             pr_r = prior_t[:, r_idx].reshape(b * r_cnt, c, m, F_PRIOR_V2)
             cm_r = obs_seq.cv_mask[:, r_idx].reshape(b * r_cnt, c)
@@ -2762,6 +2965,8 @@ class M5Policy(nn.Module):
             cached_ctx_cv=cached_ctx_cv_end,
             cached_ctx_mv=cached_ctx_mv_end,
             cached_edge_proj=None,
+            glr_h=glr_h_end,
+            learned_pair_state=learned_pair_end,
         )
         if return_features:
             seg_tick_list: list[int] = []
@@ -3144,6 +3349,10 @@ __all__ = [
     "M5State",
     "CascadedMultiScaleMemory",
     "FastGRUCell",
+    "SharedGatedLinearRecurrence",
+    "LearnedPairState",
+    "LearnedGatedPairMemory",
+    "LearnedBasisPoolEncoder",
     "LagPoolEncoder",
     "AxialPairMix",
     "ActionRefinementStep",
