@@ -2772,15 +2772,32 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
     best_eval_path = out_dir / "best_eval.json"
     best_full720_ckpt_path = out_dir / "best_full720.pt"
     best_full720_eval_path = out_dir / "best_full720_eval.json"
+    eval_history_path = out_dir / "eval_history.jsonl"
 
     if (not train_cfg.resume) and metrics_path.is_file():
         metrics_path.unlink()
+    if (not train_cfg.resume) and eval_history_path.is_file():
+        eval_history_path.unlink()
 
     torch.manual_seed(int(train_cfg.seed))
     if device.type == "cuda":
         torch.cuda.manual_seed_all(int(train_cfg.seed))
 
     m5_cfg = train_cfg.to_m5_config()
+    write_text_atomic(
+        out_dir / "config.json",
+        json.dumps(
+            {
+                "model_name": m5_model_name(m5_cfg),
+                "params": int(m5_model_size(m5_cfg)),
+                "m5_cfg": m5_cfg.to_dict(),
+                "train_cfg": train_cfg.to_dict(),
+            },
+            indent=2,
+            allow_nan=False,
+        )
+        + "\n",
+    )
     wrapper = M5TrainWrapper(m5_cfg, priv_dim=PRIV_DIM_V5, use_critic=train_cfg.use_critic).to(device)
     ema_policy = M5Policy(m5_cfg).to(device)
     ema_policy.load_state_dict(wrapper.policy.state_dict(), strict=True)
@@ -2972,7 +2989,43 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
                     flush=True,
                 )
 
+            def _save_periodic_ckpt() -> None:
+                save_m5_deploy_checkpoint(actor_ckpt_path, ema_policy, step_idx=completed_step)
+                if not best_ckpt_path.is_file():
+                    save_m5_deploy_checkpoint(best_ckpt_path, ema_policy, step_idx=completed_step)
+                save_torch_atomic(
+                    last_ckpt_path,
+                    {
+                        "step": completed_step,
+                        "cfg": m5_cfg.to_dict(),
+                        "train_cfg": train_cfg.to_dict(),
+                        "wrapper_state_dict": wrapper.state_dict(),
+                        "ema_state_dict": ema_policy.state_dict(),
+                        "optimizer_state_dict": optimizer.state_dict(),
+                        "best_dev_score": best_dev_score,
+                        "best_step": best_step,
+                        "best_full720_score": best_full720_score,
+                        "best_full720_step": best_full720_step,
+                        "effective_control_steps": effective_control_steps,
+                        "gpu_wall_s": gpu_wall_s,
+                        "ledger": ledger,
+                        "torch_rng_state": torch.get_rng_state(),
+                    },
+                )
+                write_text_atomic(
+                    ledger_path,
+                    json.dumps(finalize_ledger_snapshot(ledger), indent=2, allow_nan=False) + "\n",
+                )
+
+            need_periodic_save = (completed_step % max(1, int(train_cfg.save_every)) == 0) or (
+                completed_step == target_end
+            )
+            # Save resumable checkpoint BEFORE evals so an eval interruption can never discard training steps.
+            if need_periodic_save:
+                _save_periodic_ckpt()
+
             # Pure-DEV fast screening & deploy-only `best.pt` selection (ZERO frozen-bench peeking!)
+            did_eval_update = False
             if int(train_cfg.eval_every) > 0 and (completed_step % int(train_cfg.eval_every) == 0):
                 dev_res = run_m5_dev_eval(
                     ema_policy,
@@ -2984,6 +3037,24 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
                     eval_mode="screen",
                 )
                 last_dev_eval = dev_res
+                did_eval_update = True
+                with eval_history_path.open("a", encoding="utf-8") as efh:
+                    efh.write(
+                        json.dumps(
+                            _clean_metric_json(
+                                {
+                                    "step": completed_step,
+                                    "iter": completed_step,
+                                    "mode": "screen",
+                                    "elapsed_s": round(gpu_wall_s, 3),
+                                    "ts": round(time.time(), 3),
+                                    **dev_res,
+                                }
+                            ),
+                            allow_nan=False,
+                        )
+                        + "\n"
+                    )
                 print(
                     f"[m5 dev-screen @ step {completed_step}] dev_screen_score={dev_res['dev_screen_score']:.4f} "
                     f"(steps={dev_res['steps']}, n_scale={dev_res['n_scale']}) "
@@ -3031,6 +3102,24 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
                 )
                 full_report = full_res_raw.pop("full_report")
                 last_full720_eval = full_res_raw
+                did_eval_update = True
+                with eval_history_path.open("a", encoding="utf-8") as efh:
+                    efh.write(
+                        json.dumps(
+                            _clean_metric_json(
+                                {
+                                    "step": completed_step,
+                                    "iter": completed_step,
+                                    "mode": "full_720",
+                                    "elapsed_s": round(gpu_wall_s, 3),
+                                    "ts": round(time.time(), 3),
+                                    **full_res_raw,
+                                }
+                            ),
+                            allow_nan=False,
+                        )
+                        + "\n"
+                    )
                 full_json_path = out_dir / f"eval_full_720_step{completed_step}.json"
                 write_text_atomic(
                     full_json_path,
@@ -3062,34 +3151,9 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
                         json.dumps({"step": completed_step, "dev_eval": full_res_raw}, indent=2, allow_nan=False) + "\n",
                     )
 
-            # Periodic & final checkpointing (resumable last.pt + deploy-only actor.pt + coverage_ledger.json)
-            if (completed_step % max(1, int(train_cfg.save_every)) == 0) or (completed_step == target_end):
-                save_m5_deploy_checkpoint(actor_ckpt_path, ema_policy, step_idx=completed_step)
-                if not best_ckpt_path.is_file():
-                    save_m5_deploy_checkpoint(best_ckpt_path, ema_policy, step_idx=completed_step)
-                save_torch_atomic(
-                    last_ckpt_path,
-                    {
-                        "step": completed_step,
-                        "cfg": m5_cfg.to_dict(),
-                        "train_cfg": train_cfg.to_dict(),
-                        "wrapper_state_dict": wrapper.state_dict(),
-                        "ema_state_dict": ema_policy.state_dict(),
-                        "optimizer_state_dict": optimizer.state_dict(),
-                        "best_dev_score": best_dev_score,
-                        "best_step": best_step,
-                        "best_full720_score": best_full720_score,
-                        "best_full720_step": best_full720_step,
-                        "effective_control_steps": effective_control_steps,
-                        "gpu_wall_s": gpu_wall_s,
-                        "ledger": ledger,
-                        "torch_rng_state": torch.get_rng_state(),
-                    },
-                )
-                write_text_atomic(
-                    ledger_path,
-                    json.dumps(finalize_ledger_snapshot(ledger), indent=2, allow_nan=False) + "\n",
-                )
+            # Refresh checkpoint metadata after eval updates best_dev_score / best_full720_score
+            if need_periodic_save and did_eval_update:
+                _save_periodic_ckpt()
     finally:
         prefetcher.close()
 
@@ -3127,6 +3191,20 @@ def calibrate_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
         torch.backends.cudnn.allow_tf32 = False
 
     m5_cfg = train_cfg.to_m5_config()
+    write_text_atomic(
+        out_dir / "config.json",
+        json.dumps(
+            {
+                "model_name": m5_model_name(m5_cfg),
+                "params": int(m5_model_size(m5_cfg)),
+                "m5_cfg": m5_cfg.to_dict(),
+                "train_cfg": train_cfg.to_dict(),
+            },
+            indent=2,
+            allow_nan=False,
+        )
+        + "\n",
+    )
     wrapper = M5TrainWrapper(m5_cfg, priv_dim=PRIV_DIM_V5, use_critic=train_cfg.use_critic).to(device)
     ema_policy = M5Policy(m5_cfg).to(device)
     ema_policy.load_state_dict(wrapper.policy.state_dict(), strict=True)

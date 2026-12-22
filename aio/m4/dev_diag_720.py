@@ -1060,7 +1060,7 @@ def _compute_unit_recovery_window_ticks(
         if "mrow" in batch.c
         else torch.zeros_like(batch.c["rowm"].detach().cpu())
     )
-    prc_c = ((batch.c["prc"] > 0.5) & (batch.c["rowm"] > 0.5) & (mrow_c <= 0.5)).detach().cpu()
+    prc_c = (batch.c["prc"].detach().cpu() > 0.5) & (batch.c["rowm"].detach().cpu() > 0.5) & (mrow_c <= 0.5)
     mvm_c = (batch.c["mvm"] > 0.5).detach().cpu()
 
     p1r_c = p1r_raw[:, :, : batch.nmv].detach().cpu().to(torch.float64) if p1r_raw is not None else None
