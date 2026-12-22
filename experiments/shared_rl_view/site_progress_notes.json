@@ -1,5 +1,5 @@
 {
-  "as_of": "2026-12-22T10:40:00+08:00",
+  "as_of": "2026-12-22T13:50:00+08:00",
   "status": {
     "pill": "Public · AIO M.2.30M.OmniPlan (30.4M) · M.4.61M v46_hflash100 audited (No-Go)",
     "pill_zh": "公开版 · AIO M.2.30M.OmniPlan（3040 万）· M.4.61M v46_hflash100 已评测（未换代）"
@@ -38,45 +38,69 @@
     "pill_zh": "最新候选评测 · AIO M.4.61M.DirectRL（v46_hflash100 · 5,000 步 · 未换代）",
     "title": "Public weights remain AIO M.2.30M.OmniPlan after locked 8-track evaluation of AIO M.4.61M.DirectRL",
     "title_zh": "AIO M.4.61M.DirectRL 完成锁定 8 赛道同卷评测，公开权重维持 AIO M.2.30M.OmniPlan",
-    "text": "The published weights on M3rcyzzz/AIO1 remain AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema, canonical SHA256 b5030746...). The pure-RL candidate aio-m461m-hflash100-g4-main (AIO M.4.61M.DirectRL, 60.6M params, commit 4c636f71, 5,000 steps on Colab G4 Blackwell, 100% Hflash ProcessBatch across 14 linear families, 34 mechanistic plants, and 60 compositional specs with 0 build or numeric failures) finished training and was evaluated via its pre-committed DEV-selected checkpoint (best.pt @ step 3,400, SHA256 c12b93bc..., obs_contract/v1) on the locked 720-step 8-track AIOGym Bench (hflash-batch-v2-audited/1.0, --units physical) alongside AIO M.2.30M.OmniPlan. On the exact same pack, M.4.61M scored 32.43 across the 6/7 normalizable main tracks (vs. 69.84 for M.2.30M, Δ −37.41; main_7_mean and all_8_mean are N/A because Hold trips on boiler/btcol in mech-heldout), +2.10 on unpaired-12x5 (vs. +50.12, Δ −48.02), and raw loss 74.43 (85.7% safe) on mech-heldout (vs. 15.00, 100.0% safe). Release decision: No-Go; M.4.61M stays a research candidate and M.2.30M remains the published baseline.",
-    "text_zh": "M3rcyzzz/AIO1 公开权重继续维持 AIO M.2.30M.OmniPlan（3040 万参数，第 1080 轮 policy_ema，规范 SHA256 b5030746...）。纯强化学习候选 aio-m461m-hflash100-g4-main（AIO M.4.61M.DirectRL，6060 万参数，提交 4c636f71，Colab G4 Blackwell 训练满 5,000 步，100% Hflash ProcessBatch 完整覆盖 14 族线性、34 族机理与 60 项组合规格，零构建与数值失败）已完成训练，并按开训前锁定的独立 DEV 选模点（best.pt @ 第 3,400 步，SHA256 c12b93bc...，obs_contract/v1）在锁定 720 步 8 赛道 AIOGym Bench（hflash-batch-v2-audited/1.0，--units physical）上与公开版 AIO M.2.30M.OmniPlan 同卷对照。M.4.61M 在 6/7 可归一化主赛道均分 32.43（公开版 69.84，差 −37.41；因 mech-heldout 中 Hold 在 boiler/btcol 跳停，7 主赛道均分与全 8 赛道均分记为 N/A），盲控 unpaired-12x5 得 +2.10（公开版 +50.12，差 −48.02），mech-heldout 原始损失 74.43、安全率 85.7%（公开版 15.00、100.0%）。发布裁决为 No-Go（未换代），M.4.61M 保留候选身份，公开版保持不变。"
+    "text": "The published weights on M3rcyzzz/AIO1 remain AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema, canonical SHA256 b5030746...). The pure-RL candidate aio-m461m-hflash100-g4-main (AIO M.4.61M.DirectRL, 60.6M params, commit 4c636f71, 5,000 steps on Colab G4 Blackwell, 100% Hflash ProcessBatch across 14 generated linear families, 34 mechanistic plants, and 60 compositional specs with 0 build or numeric failures) finished training and was evaluated via its pre-committed DEV-selected checkpoint (best.pt @ step 3,400, SHA256 c12b93bc..., obs_contract/v1) on the locked 720-step 8-track AIOGym Bench (hflash-batch-v2-audited/1.0, --units physical) alongside AIO M.2.30M.OmniPlan and Static-model MPC. On the exact same pack, M.4.61M scored 32.43 across the 6/7 scored main tracks (vs. 69.84 for M.2.30M and 77.11 for Static-model MPC; main_7_mean and all_8_mean are N/A because Hold trips on boiler/btcol in mech-heldout), 2.10 on unpaired-12x5 (vs. 50.12 for M.2.30M, both 100.0% safe), and RAW_ONLY mean loss 74.43 (85.7% safe, 2 trips) on mech-heldout (vs. 15.00, 100.0% safe for M.2.30M and 2.56, 100.0% safe for Static-model MPC). Release decision: No-Go; M.4.61M stays a research candidate and M.2.30M remains the published baseline.",
+    "text_zh": "M3rcyzzz/AIO1 公开权重继续维持 AIO M.2.30M.OmniPlan（3040 万参数，第 1080 轮 policy_ema，规范 SHA256 b5030746...）。纯强化学习候选 aio-m461m-hflash100-g4-main（AIO M.4.61M.DirectRL，6060 万参数，提交 4c636f71，Colab G4 Blackwell 训练满 5,000 步，100% Hflash ProcessBatch 完整覆盖 14 类生成线性族、34 族机理与 60 项组合规格，零构建与数值失败）已完成训练，并按开训前锁定的独立 DEV 选模点（best.pt @ 第 3,400 步，SHA256 c12b93bc...，obs_contract/v1）在锁定 720 步 8 赛道 AIOGym Bench（hflash-batch-v2-audited/1.0，--units physical）上与公开版 AIO M.2.30M.OmniPlan 及静态模型 MPC 同卷对照。M.4.61M 在 6/7 可计分主赛道均分 32.43（公开版 69.84，静态模型 MPC 77.11；因 mech-heldout 中 Hold 在 boiler/btcol 跳停，7 主赛道均分与全 8 赛道均分记为 N/A），盲控 unpaired-12x5 得 2.10（公开版 50.12，均 100.0% 安全），mech-heldout 仅报原始损失 74.43、安全率 85.7%（2 次跳停；公开版 15.00、100.0% 安全，静态模型 MPC 2.56、100.0% 安全）。发布裁决为 No-Go（未换代），M.4.61M 保留候选身份，公开版保持不变。"
   },
   "exam_note": {
-    "en": "All charts, tables, and interactive replays below report the single latest audited evaluation (2026-12-18) of AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema) on the frozen 720-step AIOGym Bench (0 = Hold, 100 = causal oracle MPC) and blind-release-audit-v3 (audit_seed=2026121801).",
-    "zh": "下方全部图表与交互回放均对应公开版 AIO M.2.30M.OmniPlan（3040 万参数，第 1080 轮 policy_ema）在 2026-12-18 的同一份最新核验评测：冻结 720 步 AIOGym Bench（0 = 阀门不动，100 = 因果 oracle MPC）及独立封闭盲审 blind-release-audit-v3（audit_seed=2026121801）。"
+    "en": "All AIOGym Bench charts and tables below come from the single latest audited 720-step pack (hflash-batch-v2-audited/1.0, --units physical; 0 = Hold, 100 = causal oracle MPC), comparing the published AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema), Static-model MPC, and the latest pure-RL candidate AIO M.4.61M.DirectRL (60.6M, No-Go). Because Hold trips on 2/14 mech-heldout units (boiler, btcol), mech-heldout is reported RAW_ONLY (mean loss ↓) and main_7_mean / all_8_mean are N/A. The closed release blind audit (blind-release-audit-v3, audit_seed=2026121801, 900 steps) applies strictly to the published AIO M.2.30M.OmniPlan checkpoint.",
+    "zh": "下方全部 AIOGym Bench 图表均来自同一份最新锁定 720 步核验题包（hflash-batch-v2-audited/1.0，--units physical；0 = 阀门不动，100 = 因果 oracle MPC），同卷对照公开版 AIO M.2.30M.OmniPlan（3040 万参数，第 1080 轮 policy_ema）、静态模型 MPC 与最新纯强化学习候选 AIO M.4.61M.DirectRL（6060 万参数，未换代）。因 Hold 在 mech-heldout 的 2/14 台装置（boiler、btcol）上触发跳停，该赛道按 RAW_ONLY 报原始损失（越低越好），7 主赛道均分与全 8 赛道均分记为 N/A。独立封闭发布盲审（blind-release-audit-v3，audit_seed=2026121801，900 步）仅对应当前公开权重 AIO M.2.30M.OmniPlan。"
   },
   "insights": {
-    "finding_title": "Single 30.4M checkpoint reaches 70.0 across 7 tracks (100% safe) and passes blind audit",
-    "finding": "On the audited 720-step AIOGym Bench, AIO M.2.30M.OmniPlan stays 100.0% safe across all 8 tracks, averages 70.0 on the 7 paired tracks (67.5 across all 8), leads Static-model MPC on permanent drift (77.7 vs. 61.7), matches it on standard 12×5 (83.6 vs. 82.7), reaches 93.7 across the 6 industrial mechanistic cases, and scores 50.5 (100% safe) on blind pairing without any plant model. On blind-release-audit-v3 (seed 2026121801), it averages 82.0 vs. Static-model MPC across 4 unseen extreme MIMO topologies (97.9% safe) and 91.4% recovery (3/3 safe) on paired external SciPy ODE episodes.",
+    "finding_title": "Published 30.4M checkpoint reaches 69.84 across 6/7 scored tracks (100% safe) and passes blind audit",
+    "finding": "On the unified 720-step audited pack (hflash-batch-v2-audited/1.0, --units physical), AIO M.2.30M.OmniPlan stays 100.0% safe across all 8 tracks, averages 69.84 across the 6/7 scored main tracks (vs. 77.11 for Static-model MPC; main_7_mean and all_8_mean are N/A because Hold trips on boiler/btcol in mech-heldout), leads Static-model MPC on permanent drift (77.71 vs. 61.74) and standard 12×5 (83.46 vs. 82.69), reaches 93.77 across the 6 industrial mechanistic cases, stays 100.0% safe on all 14 held-out mechanistic cases (RAW_ONLY mean loss 15.00), and scores 50.12 (100.0% safe) on blind pairing without any plant model. On blind-release-audit-v3 (audit_seed=2026121801, 900 steps, PASS), the published checkpoint averages 82.0 vs. Static-model MPC across 4 unseen extreme MIMO topologies (97.9% safe) and 91.4% recovery (3/3 safe) on paired external SciPy ODE episodes.",
     "bottleneck_title": "Trails Static-model MPC on large MIMO tails, fedbatch_bio, and zero-evidence blind starts",
-    "bottleneck": "Against the calibrated Static-model MPC baseline (which is given the exact initial linear model and averages 79.1 across the 7 paired tracks), the 30.4M network remains behind on 24×10 (62.7 vs. 87.5), 48×20 (42.0 vs. 68.8), and the 14 held-out mechanistic cases (70.6 vs. 91.1, driven mainly by fedbatch_bio at −100.0 and FCCU at 17.8; median 89.7). On the 3 unseen external SciPy ODE blind episodes with strictly centered zero-directional-evidence initial states, the odd-equivariant controller outputs near-zero moves (−3.8% vs. Static-model MPC, 66.7% safe).",
+    "bottleneck": "Against Static-model MPC (which is given the initial linear model and averages 77.11 across the 6/7 scored main tracks), AIO M.2.30M.OmniPlan trails on synth-24x10 (60.35 vs. 87.48), synth-48x20 (44.19 vs. 68.77), and fault-12x5 (59.55 vs. 63.68). On the 14 held-out mechanistic cases (RAW_ONLY mean loss 15.00 vs. 2.56 for Static-model MPC and 1.44 for Oracle), 13/14 plants stay low-loss (0.23–10.89), while fedbatch_bio drives most of the gap (raw loss 167.32 vs. 9.37 for MPC/Oracle). On the 3 unseen external SciPy ODE blind episodes with strictly centered zero-directional-evidence initial states, the odd-equivariant controller outputs near-zero moves (−3.8% vs. Static-model MPC, 66.7% safe).",
     "next_title": "Address M.4.61M long-horizon tails, blind probing, and sample efficiency after No-Go audit",
-    "next": "AIO M.2.30M.OmniPlan remains the sole published checkpoint on Hugging Face and ModelScope. Same-pack 8-track auditing of the 5,000-step pure-RL candidate AIO M.4.61M.DirectRL (best.pt @ 3,400) showed 100% safety across all 7 scored tracks and +68.48 on mech-industrial (0% worse than Hold, ~62% lower normalized command change action_tv than M.2.30M — noting that H5 action_tv measures |Δu|/slew rather than physical valve stem movement), while exposing concrete gaps in zone stiffness encoding, scale dilution/deadband paralysis, long-horizon tails, blind MIMO identification, and pure-RL optimization stability. Next iterations validate single-factor upgrades on fresh 720-step DEV tracks under unified wired execution."
+    "next": "AIO M.2.30M.OmniPlan remains the sole published checkpoint on Hugging Face and ModelScope. Same-pack auditing on hflash-batch-v2-audited/1.0 of the 5,000-step pure-RL candidate AIO M.4.61M.DirectRL (best.pt @ step 3,400) showed 100.0% safety on all 7 scored tracks with 32.43 across the 6/7 scored main tracks (68.48 on mech-industrial, 2.10 on unpaired-12x5, and 74.43 RAW_ONLY loss with 2 trips on mech-heldout; lower |Δu|/slew 0.0402 vs. 0.1054 on mech-industrial, where H5 action_tv measures command change normalized by per-step rated increment rather than physical valve stem travel), while exposing concrete gaps in zone stiffness encoding, scale dilution/deadband paralysis, long-horizon tails, blind MIMO identification, and pure-RL optimization stability. Next iterations (AIO M.5) validate single-factor upgrades on fresh 720-step DEV tracks under unified wired execution."
   },
   "insights_zh": {
-    "finding_title": "单一 30.4M 权重 7 主赛道均分 70.0（全 8 赛道 100% 安全），独立盲审通过",
-    "finding": "在最新核验的 720 步 AIOGym Bench 上，AIO M.2.30M.OmniPlan 在全部 8 条赛道保持 100.0% 安全率，7 条配对赛道均分 70.0（全 8 赛道均分 67.5）：永久漂移 12×5 领先静态模型 MPC（77.7 对 61.7），标准 12×5 与其基本持平（83.6 对 82.7），6 族工业机理均分 93.7，无模型盲控 unpaired-12x5 得 50.5（零跳停）。在 blind-release-audit-v3（seed=2026121801）中，4 组未见极端 MIMO 拓扑相对静态模型 MPC 均分 82.0（安全率 97.9%），3 个配对外部 SciPy ODE 回合平均恢复率 91.4%（3/3 安全）。",
+    "finding_title": "公开版 30.4M 权重 6/7 可计分主赛道均分 69.84（全 8 赛道 100% 安全），发布盲审通过",
+    "finding": "在统一锁定 720 步核验题包（hflash-batch-v2-audited/1.0，--units physical）上，AIO M.2.30M.OmniPlan 在全部 8 条赛道保持 100.0% 安全率，6/7 可计分主赛道均分 69.84（对照静态模型 MPC 为 77.11；因 mech-heldout 中 Hold 在 boiler/btcol 跳停，7 主与全 8 均分记为 N/A）：永久漂移 12×5 领先静态模型 MPC（77.71 对 61.74），标准 12×5 略高于静态模型 MPC（83.46 对 82.69），6 族工业机理均分 93.77，14 族留出机理 0 跳停（RAW_ONLY 原始损失均值 15.00），无模型盲控 unpaired-12x5 得 50.12（100.0% 安全）。在发布封闭盲审 blind-release-audit-v3（audit_seed=2026121801，900 步，通过）中，公开版在 4 组未见极端 MIMO 拓扑相对静态模型 MPC 均分 82.0（安全率 97.9%），3 个配对外部 SciPy ODE 回合平均恢复率 91.4%（3/3 安全）。",
     "bottleneck_title": "大规模 MIMO 尾部、补料生物反应与零先验盲控初态仍有差距",
-    "bottleneck": "对照拥有初始线性模型的校准版静态模型 MPC（7 主赛道均分 79.1），30.4M 网络在 24×10（62.7 对 87.5）、48×20（42.0 对 68.8）以及 14 族留出机理（70.6 对 91.1，中位 89.7，主要受补料生物反应器 −100.0 与 FCCU 17.8 拖累）上仍落后。在 3 个完全居中、无方向先验的外部 SciPy ODE 盲控回合中，奇对称控制器几乎保持不动（相对静态模型 MPC −3.8%，安全率 66.7%）。",
-    "next_title": "围绕 M.4.61M 评测暴露的长程尾部、盲控试探与样本效率推进下一代架构",
-    "next": "Hugging Face 与 ModelScope 继续维持 AIO M.2.30M.OmniPlan 为唯一公开权重。5,000 步纯强化学习候选 AIO M.4.61M.DirectRL（best.pt @ 3,400）的同卷 8 赛道评测显示：7 条计分赛道全部保持 100% 安全，工业机理达 +68.48（0% 差于 Hold，按每拍额定增量归一化的指令变化量 action_tv 较 M.2.30M 低约 62%；注：H5 action_tv 衡量 |Δu|/slew 而非物理阀杆实际行程，不能直接推断磨损），同时也定位出区间刚度编码、大规模边稀释与死区瘫痪、长程尾部、盲控 MIMO 辨识及纯 RL 优化稳定性等核心差距。下一代将在新开发 720 拍题上逐项做单因素对照，并结合统一接线工单迭代。"
+    "bottleneck": "对照拥有初始线性模型的静态模型 MPC（6/7 可计分主赛道均分 77.11），公开版 AIO M.2.30M.OmniPlan 在 synth-24x10（60.35 对 87.48）、synth-48x20（44.19 对 68.77）与 fault-12x5（59.55 对 63.68）上仍落后。14 族留出机理（RAW_ONLY 原始损失均值 15.00，对照静态模型 MPC 2.56 与 Oracle 1.44）中，13/14 台装置保持低损失（0.23–10.89），差距主要来自补料分批生物反应器 fedbatch_bio（原始损失 167.32 对 MPC/Oracle 9.37）。在 3 个完全居中、无方向先验的外部 SciPy ODE 盲控回合中，奇对称控制器几乎保持不动（相对静态模型 MPC −3.8%，安全率 66.7%）。",
+    "next_title": "围绕 M.4.61M 评测暴露的长程尾部、盲控试探与样本效率推进 AIO M.5 迭代",
+    "next": "Hugging Face 与 ModelScope 继续维持 AIO M.2.30M.OmniPlan 为唯一公开权重。5,000 步纯强化学习候选 AIO M.4.61M.DirectRL（best.pt @ 第 3,400 步）在 hflash-batch-v2-audited/1.0 上的同卷评测显示：7 条计分赛道全部保持 100.0% 安全，6/7 可计分主赛道均分 32.43（工业机理 68.48，盲控 2.10，留出机理 RAW_ONLY 原始损失 74.43 且有 2 次跳停；工业机理归一化指令变化量 |Δu|/slew 为 0.0402 对 0.1054，注：H5 action_tv 衡量按每拍额定增量归一化的指令变化量，不直接代表物理阀杆行程或磨损），同时也定位出区间刚度编码、大规模边稀释与死区瘫痪、长程尾部、盲控 MIMO 辨识及纯 RL 优化稳定性等差距。下一代 AIO M.5 将在新开发 720 拍题上做单因素对照，并结合统一接线工单迭代。"
   },
   "timeline": [
     {
-      "date": "2026-12-22 10:00",
+      "date": "2026-12-22 09:50",
       "tone": "bad",
-      "text": "Completed 5,000-step flagship pure-RL run aio-m461m-hflash100-g4-main (AIO M.4.61M.DirectRL, 60.6M, commit 4c636f71, v46_hflash100, Colab G4 Blackwell; 100% Hflash ProcessBatch with 34/34 mech, 14/14 linear, and 60/60 compositional coverage, 0 build/numeric failures, max replay error 2.5e-6) and ran the locked 720-step 8-track AIOGym Bench (hflash-batch-v2-audited/1.0, --units physical) on pre-committed DEV checkpoint best.pt @ step 3,400 (SHA256 c12b93bc..., ControlV1 delivery parity <= 1.30e-6 across 3 nonlinear plants and archive boundaries 127/128, 255/256, 383/384). Same-pack result vs. public AIO M.2.30M.OmniPlan: 6/7 normalizable main mean 32.43 vs. 69.84 (Δ −37.41; main_7_mean and all_8_mean N/A as Hold trips on boiler/btcol in mech-heldout), unpaired-12x5 +2.10 vs. +50.12 (Δ −48.02), mech-industrial +68.48 vs. +93.77 (100% safe, normalized command change action_tv 0.0402 vs. 0.1054), mech-heldout raw loss 74.43 (85.7% safe) vs. 15.00 (100.0% safe). Verdict: No-Go; public weights remain AIO M.2.30M.OmniPlan.",
-      "text_zh": "完成 5,000 步纯强化学习主线 aio-m461m-hflash100-g4-main（AIO M.4.61M.DirectRL，60.6M，提交 4c636f71，v46_hflash100，Colab G4 Blackwell；100% Hflash ProcessBatch 实到覆盖 34/34 机理、14/14 线性与 60/60 组合规格，0 构建/数值失败，最大重放误差 2.5e-6），并按开训前锁定的独立 DEV 选模点 best.pt @ 第 3,400 步（SHA256 c12b93bc...，3 套非线性装置与归档边界 127/128、255/256、383/384 上 ControlV1 交付一致性 <= 1.30e-6）完成锁定 720 步 8 赛道 AIOGym Bench（hflash-batch-v2-audited/1.0，--units physical）同卷评测。对照公开版 AIO M.2.30M.OmniPlan：6/7 可归一化主赛道均分 32.43 对 69.84（差 −37.41；因 mech-heldout 中 Hold 在 boiler/btcol 跳停，7 主均分与全 8 均分记为 N/A），盲控 unpaired-12x5 为 +2.10 对 +50.12（差 −48.02），工业机理 +68.48 对 +93.77（100% 安全，归一化指令变化量 action_tv 0.0402 对 0.1054），留出机理原始损失 74.43（85.7% 安全）对 15.00（100.0% 安全）。裁决为 No-Go，公开权重维持 AIO M.2.30M.OmniPlan。"
+      "text": "Completed 5,000-step flagship pure-RL run aio-m461m-hflash100-g4-main (AIO M.4.61M.DirectRL, 60.6M, commit 4c636f71, v46_hflash100, Colab G4 Blackwell; 100% Hflash ProcessBatch covering 14/14 generated linear families, 34/34 mechanistic plants, and 60/60 compositional specs, 0 build/numeric failures, max replay error 2.5e-6) and evaluated pre-committed DEV best.pt @ step 3,400 (SHA256 c12b93bc..., obs_contract/v1) on the locked 720-step 8-track pack (hflash-batch-v2-audited/1.0, --units physical) alongside public AIO M.2.30M.OmniPlan and Static-model MPC. Same-pack results: 6/7 scored main mean 32.43 vs. 69.84 (M.2.30M) and 77.11 (Static-model MPC); unpaired-12x5 2.10 vs. 50.12 (both 100.0% safe); mech-industrial 68.48 vs. 93.77 (|Δu|/slew 0.0402 vs. 0.1054); mech-heldout RAW_ONLY mean loss 74.43 (85.7% safe, 2 trips: boiler, btcol) vs. 15.00 (100.0% safe) and 2.56 (MPC, 100.0% safe). Verdict: No-Go; public weights remain AIO M.2.30M.OmniPlan.",
+      "text_zh": "完成 5,000 步纯强化学习主线 aio-m461m-hflash100-g4-main（AIO M.4.61M.DirectRL，60.6M，提交 4c636f71，v46_hflash100，Colab G4 Blackwell；100% Hflash ProcessBatch 实到覆盖 14/14 生成线性族、34/34 机理与 60/60 组合规格，0 构建/数值失败，最大重放误差 2.5e-6），并按开训前锁定的独立 DEV 选模点 best.pt @ 第 3,400 步（SHA256 c12b93bc...，obs_contract/v1）在锁定 720 步 8 赛道题包（hflash-batch-v2-audited/1.0，--units physical）上与公开版 AIO M.2.30M.OmniPlan 及静态模型 MPC 同卷评测。同卷结果：6/7 可计分主赛道均分 32.43 对 69.84（公开版）与 77.11（静态模型 MPC）；盲控 unpaired-12x5 为 2.10 对 50.12（均 100.0% 安全）；工业机理 68.48 对 93.77（|Δu|/slew 0.0402 对 0.1054）；留出机理 RAW_ONLY 原始损失 74.43（85.7% 安全，boiler/btcol 跳停）对 15.00（100.0% 安全）与 2.56（MPC，100.0% 安全）。裁决为 No-Go，公开权重维持 AIO M.2.30M.OmniPlan。"
     },
     {
-      "date": "2026-12-18 02:00",
+      "date": "2026-12-21 20:27",
       "tone": "good",
-      "text": "Audited the published checkpoint AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema, M3rcyzzz/AIO1) on the frozen 720-step AIOGym Bench and blind-release-audit-v3 (seed=2026121801). It reaches 70.0 across the 7 paired tracks (67.5 across all 8, 100.0% safe; Static-model MPC 79.1), leads Static-model MPC on permanent drift (77.7 vs. 61.7), scores 50.5 on blind pairing, and passes blind-release-audit-v3 (extreme MIMO mean 82.0, 97.9% safe; paired external SciPy ODE 91.4%, 3/3 safe; zero-evidence blind SciPy ODE −3.8%, 2/3 safe). Earlier superseded logs, curves, and replays have been removed so this page reflects only the latest verified record.",
-      "text_zh": "完成当前公开权重 AIO M.2.30M.OmniPlan（3040 万参数，第 1080 轮 policy_ema，M3rcyzzz/AIO1）的冻结 720 步 AIOGym Bench 与独立封闭盲审 blind-release-audit-v3（seed=2026121801）完整复核：7 条配对赛道均分 70.0（全 8 赛道 67.5，全部 100.0% 安全；校准版静态模型 MPC 为 79.1），永久漂移 12×5 领先静态模型 MPC（77.7 对 61.7），隐藏配对盲控 50.5，盲审通过（未见极端 MIMO 均分 82.0、安全率 97.9%；配对外部 SciPy ODE 恢复率 91.4%、3/3 安全；零先验盲控 SciPy ODE −3.8%、2/3 安全）。页面已清理全部历史过时实验记录、旧曲线与旧回放，仅保留本份最新核验结果。"
+      "text": "Audited published checkpoint AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema, M3rcyzzz/AIO1, SHA256 b5030746...) on the unified 720-step 8-track pack (hflash-batch-v2-audited/1.0, --units physical): 100.0% safe on all 8 tracks, 6/7 scored main mean 69.84 (vs. Static-model MPC 77.11; main_7_mean and all_8_mean N/A as Hold trips on boiler/btcol in mech-heldout), leading MPC on shift-12x5 (77.71 vs. 61.74) and synth-12x5 (83.46 vs. 82.69), reaching 93.77 on mech-industrial, scoring 50.12 (100.0% safe) on blind unpaired-12x5, and 15.00 RAW_ONLY mean loss (0 trips) on mech-heldout. On the closed release blind audit (blind-release-audit-v3, audit_seed=2026121801, 900 steps, PASS), it averages 82.0 vs. Static-model MPC across 4 unseen extreme MIMO topologies (97.9% safe) and 91.4% recovery (3/3 safe) on paired external SciPy ODE episodes (−3.8%, 2/3 safe on zero-evidence blind starts). Earlier pre-v2 pack scores have been removed so the site reports one unified verified evaluation.",
+      "text_zh": "在统一锁定 720 步 8 赛道题包（hflash-batch-v2-audited/1.0，--units physical）上完成公开权重 AIO M.2.30M.OmniPlan（3040 万参数，第 1080 轮 policy_ema，M3rcyzzz/AIO1，SHA256 b5030746...）核验：全部 8 条赛道 100.0% 安全，6/7 可计分主赛道均分 69.84（对照静态模型 MPC 77.11；因 mech-heldout 中 Hold 在 boiler/btcol 跳停，7 主与全 8 总均分记为 N/A），在永久漂移 shift-12x5（77.71 对 61.74）与标准 synth-12x5（83.46 对 82.69）领先 MPC，工业机理 93.77，隐藏配对盲控 unpaired-12x5 得 50.12（100.0% 安全），留出机理 RAW_ONLY 原始损失均值 15.00（0 跳停）。在发布封闭盲审 blind-release-audit-v3（audit_seed=2026121801，900 步，通过）中，未见极端 MIMO 相对静态模型 MPC 均分 82.0（安全率 97.9%），配对外部 SciPy ODE 恢复率 91.4%（3/3 安全；零先验盲控 −3.8%、2/3 安全）。全站已清理旧版题包成绩，统一展示本份最新核验结果。"
     }
   ],
   "runs": [],
   "train_labels": [
+    {
+      "prefix": "aio-m5-8m",
+      "en": "AIO M.5.8M (next-gen RL candidate)",
+      "zh": "AIO M.5.8M（下一代 RL 候选）",
+      "show": true
+    },
+    {
+      "prefix": "aio-m5-61m",
+      "en": "AIO M.5.61M (next-gen RL flagship candidate)",
+      "zh": "AIO M.5.61M（下一代 RL 旗舰候选）",
+      "show": true
+    },
+    {
+      "prefix": "AIO-M.5.8M",
+      "en": "AIO M.5.8M (next-gen RL candidate)",
+      "zh": "AIO M.5.8M（下一代 RL 候选）",
+      "show": true
+    },
+    {
+      "prefix": "AIO-M.5.61M",
+      "en": "AIO M.5.61M (next-gen RL flagship candidate)",
+      "zh": "AIO M.5.61M（下一代 RL 旗舰候选）",
+      "show": true
+    },
     {
       "prefix": "aio-m461m-hflash100-g4-main",
       "en": "AIO M.4.61M.DirectRL (v46_hflash100 · 5,000 steps · audited No-Go · Colab G4)",
@@ -189,96 +213,39 @@
         }
       ],
       "points": [
-        [
-          240,
-          54.4
-        ],
-        [
-          360,
-          66.7
-        ],
-        [
-          420,
-          63.0
-        ],
-        [
-          480,
-          64.0
-        ],
-        [
-          540,
-          64.9
-        ],
-        [
-          600,
-          66.0
-        ],
-        [
-          660,
-          64.3
-        ],
-        [
-          720,
-          67.7
-        ],
-        [
-          780,
-          68.7
-        ],
-        [
-          840,
-          66.2
-        ],
-        [
-          900,
-          69.2
-        ],
-        [
-          960,
-          68.0
-        ],
-        [
-          1020,
-          69.4
-        ],
-        [
-          1080,
-          70.4
-        ],
-        [
-          1140,
-          64.8
-        ],
-        [
-          1200,
-          66.4
-        ],
-        [
-          1260,
-          62.9
-        ],
-        [
-          1320,
-          59.2
-        ],
-        [
-          1380,
-          62.4
-        ]
+        [240, 54.4],
+        [360, 66.7],
+        [420, 63.0],
+        [480, 64.0],
+        [540, 64.9],
+        [600, 66.0],
+        [660, 64.3],
+        [720, 67.7],
+        [780, 68.7],
+        [840, 66.2],
+        [900, 69.2],
+        [960, 68.0],
+        [1020, 69.4],
+        [1080, 70.4],
+        [1140, 64.8],
+        [1200, 66.4],
+        [1260, 62.9],
+        [1320, 59.2],
+        [1380, 62.4]
       ]
     }
   ],
   "tables": [
     {
       "chart": true,
-      "title": "AIOGym Bench · seven main tracks (720 steps · AIO M.2.30M.OmniPlan)",
-      "title_zh": "AIOGym Bench 七条主赛道（720 步 · AIO M.2.30M.OmniPlan）",
-      "note": "Audited 720-step AIOGym Bench (2026-12-18). Seven-track mean: 70.0 for AIO M.2.30M.OmniPlan (100% safe across all tracks) vs. 79.1 for calibrated Static-model MPC. Separate blind-pairing track unpaired-12x5 scored 50.5 (100% safe, median 57.5).",
-      "note_zh": "2026-12-18 最新核验 720 步 AIOGym Bench。7 条主赛道均分：AIO M.2.30M.OmniPlan 为 70.0（全赛道 100% 安全），校准版静态模型 MPC 为 79.1。另计的隐藏配对盲控赛道 unpaired-12x5 得 50.5（零跳停，中位数 57.5）。",
+      "title": "AIOGym Bench · 6/7 scored main tracks (hflash-batch-v2-audited/1.0 · 720 steps)",
+      "title_zh": "AIOGym Bench · 6/7 可计分主赛道（hflash-batch-v2-audited/1.0 · 720 步）",
+      "note": "Unified locked 720-step pack (hflash-batch-v2-audited/1.0, --units physical; 0 = Hold, 100 = causal oracle MPC). All 3 controllers stay 100.0% safe on all 6 scored tracks. 6/7 scored main mean: AIO M.2.30M.OmniPlan 69.84 vs. Static-model MPC 77.11 vs. AIO M.4.61M.DirectRL (No-Go) 32.43. Separate tracks: blind unpaired-12x5 (50.12 vs. 2.10; MPC requires plant model) and mech-heldout (RAW_ONLY mean loss 15.00 vs. 2.56 vs. 74.43; Hold trips on boiler/btcol, so main_7_mean and all_8_mean are N/A).",
+      "note_zh": "统一锁定 720 步核验题包（hflash-batch-v2-audited/1.0，--units physical；0 = 阀门不动，100 = 因果 oracle MPC）。3 个控制器在全部 6 条计分赛道均 100.0% 安全。6/7 可计分主赛道均分：AIO M.2.30M.OmniPlan 为 69.84，静态模型 MPC 为 77.11，候选 AIO M.4.61M.DirectRL（未换代）为 32.43。另两赛道：盲控 unpaired-12x5（50.12 对 2.10，MPC 需装置模型）与留出机理 mech-heldout（RAW_ONLY 原始损失 15.00 对 2.56 对 74.43；因 Hold 在 boiler/btcol 跳停，7 主与全 8 总均分为 N/A）。",
       "cols": [
         [
-          "Eval · Industrial mech (6)",
-          "评测 · 工业机理（6）"
+          "mech-industrial (6)",
+          "工业机理（6）"
         ],
         [
           "synth-12x5 (64)",
@@ -289,19 +256,15 @@
           "永久漂移 12×5（32）"
         ],
         [
-          "Eval · MIT mech (14)",
-          "评测 · 留出机理（14）"
-        ],
-        [
-          "synth-24x10 (32)",
+          "synth-24x10 (large, 32)",
           "大规模 24×10（32）"
         ],
         [
-          "fault-12x5 (32)",
+          "fault-12x5 (faults, 32)",
           "并发故障 12×5（32）"
         ],
         [
-          "synth-48x20 (16)",
+          "synth-48x20 (plantwide, 16)",
           "超大规模 48×20（16）"
         ]
       ],
@@ -311,13 +274,12 @@
           "name": "AIO M.2.30M.OmniPlan (30.4M · public)",
           "name_zh": "AIO M.2.30M.OmniPlan（30.4M 公开版）",
           "v": [
-            "93.7",
-            "83.6",
-            "77.7",
-            "70.6",
-            "62.7",
-            "59.6",
-            "42.0"
+            "93.77",
+            "83.46",
+            "77.71",
+            "60.35",
+            "59.55",
+            "44.19"
           ]
         },
         {
@@ -325,13 +287,25 @@
           "name": "Static-model MPC",
           "name_zh": "静态模型 MPC",
           "v": [
-            "98.3",
-            "82.7",
-            "61.7",
-            "91.1",
-            "87.5",
-            "63.7",
-            "68.8"
+            "98.30",
+            "82.69",
+            "61.74",
+            "87.48",
+            "63.68",
+            "68.77"
+          ]
+        },
+        {
+          "key": "neon",
+          "name": "AIO M.4.61M.DirectRL (60.6M · cand. No-Go)",
+          "name_zh": "AIO M.4.61M.DirectRL（60.6M 候选 · 未换代）",
+          "v": [
+            "68.48",
+            "36.87",
+            "50.60",
+            "20.88",
+            "16.01",
+            "1.75"
           ]
         }
       ]
@@ -339,118 +313,48 @@
     {
       "chart": true,
       "dots": true,
-      "title": "20 mechanistic simulation cases (720 steps · AIO M.2.30M.OmniPlan)",
-      "title_zh": "20 个机理仿真案例（720 步 · AIO M.2.30M.OmniPlan）",
-      "note": "All 20 cases ran 100% safe for AIO M.2.30M.OmniPlan. The 6 industrial cases averaged 93.7 (83.1–98.9). Across the 14 MIT cases (mean 70.6, median 89.7), 13 were positive (17.8–99.9) while fedbatch_bio scored −100.0.",
-      "note_zh": "AIO M.2.30M.OmniPlan 在全部 20 族机理案例中均保持 100% 安全。6 族工业机理均分 93.7（83.1–98.9）；14 族留出机理均分 70.6（中位 89.7），其中 13 族为正（17.8–99.9），补料分批生物反应器为 −100.0。",
+      "title": "6 industrial mechanistic cases (mech-industrial · hflash-batch-v2-audited/1.0 · 720 steps)",
+      "title_zh": "6 个工业机理案例（mech-industrial · hflash-batch-v2-audited/1.0 · 720 步）",
+      "note": "Scored 0–100 (0 = Hold, 100 = causal oracle MPC) on hflash-batch-v2-audited/1.0 (--units physical); all 3 controllers stay 100.0% safe across all 6 plants. Track mean: AIO M.2.30M.OmniPlan 93.77 (82.3–98.7) vs. Static-model MPC 98.30 (95.5–99.8) vs. AIO M.4.61M.DirectRL 68.48 (47.4–91.9).",
+      "note_zh": "hflash-batch-v2-audited/1.0（--units physical）0–100 归一化计分（0 = 阀门不动，100 = 因果 oracle MPC），3 个控制器在全部 6 套工业装置上均 100.0% 安全。赛道均分：AIO M.2.30M.OmniPlan 为 93.77（82.3–98.7），静态模型 MPC 为 98.30（95.5–99.8），候选 AIO M.4.61M.DirectRL 为 68.48（47.4–91.9）。",
       "cols": [
-        [
-          "BSM1 wastewater",
-          "BSM1 污水处理"
-        ],
-        [
-          "Benzene–Toluene col.",
-          "苯–甲苯精馏塔"
-        ],
-        [
-          "Drum boiler (2-loop)",
-          "双回路汽包锅炉"
-        ],
         [
           "TEP-9 (9-MV plantwide)",
           "TEP（9 阀门大版）"
-        ],
-        [
-          "PEM electrolyzer",
-          "PEM 电解槽"
         ],
         [
           "TEP (Tennessee Eastman)",
           "TEP 田纳西–伊斯曼"
         ],
         [
-          "Data-center chiller",
-          "数据中心冷机"
+          "VAM vinyl acetate",
+          "VAM 醋酸乙烯装置"
         ],
         [
           "Badgwell 4-stage reactor",
           "Badgwell 多级反应器"
         ],
         [
-          "Paper headbox",
-          "造纸流浆箱"
-        ],
-        [
-          "VAM vinyl acetate",
-          "VAM 醋酸乙烯装置"
-        ],
-        [
-          "Crystallizer",
-          "结晶器"
-        ],
-        [
           "Industrial refrigeration",
           "工业制冷循环"
         ],
         [
-          "Drum boiler (3-loop)",
-          "三回路汽包锅炉"
-        ],
-        [
-          "Debutanizer column",
-          "脱丁烷塔"
-        ],
-        [
           "GasLib-24 pipeline",
           "GasLib 燃气管网"
-        ],
-        [
-          "Methanol column",
-          "甲醇精馏塔"
-        ],
-        [
-          "Williams–Otto reactor",
-          "Williams–Otto 反应器"
-        ],
-        [
-          "MMA polymerization",
-          "MMA 聚合釜"
-        ],
-        [
-          "FCCU cat cracker",
-          "FCCU 催化裂化"
-        ],
-        [
-          "Fed-batch bioreactor",
-          "补料分批生物反应器"
         ]
       ],
       "rows": [
         {
           "key": "net",
-          "name": "AIO M.2.30M.OmniPlan (30.4M)",
-          "name_zh": "AIO M.2.30M.OmniPlan（30.4M）",
+          "name": "AIO M.2.30M.OmniPlan (30.4M · public)",
+          "name_zh": "AIO M.2.30M.OmniPlan（30.4M 公开版）",
           "v": [
-            "99.9",
-            "99.8",
-            "99.4",
-            "98.9",
-            "98.8",
+            "98.7",
             "98.6",
-            "98.5",
-            "97.9",
-            "97.2",
-            "96.9",
-            "94.2",
-            "86.8",
-            "85.2",
-            "84.3",
-            "83.1",
-            "82.7",
-            "68.7",
-            "62.0",
-            "17.8",
-            "-100.0"
+            "98.3",
+            "98.1",
+            "86.6",
+            "82.3"
           ]
         },
         {
@@ -458,36 +362,35 @@
           "name": "Static-model MPC",
           "name_zh": "静态模型 MPC",
           "v": [
-            "100.0",
-            "99.9",
-            "100.0",
             "99.2",
-            "98.7",
             "98.8",
-            "98.7",
-            "98.0",
-            "99.5",
             "99.8",
-            "89.9",
+            "98.0",
             "95.5",
-            "97.0",
-            "81.2",
-            "98.6",
-            "87.8",
-            "92.8",
-            "63.7",
-            "65.4",
-            "100.0"
+            "98.6"
+          ]
+        },
+        {
+          "key": "neon",
+          "name": "AIO M.4.61M.DirectRL (60.6M · cand. No-Go)",
+          "name_zh": "AIO M.4.61M.DirectRL（60.6M 候选 · 未换代）",
+          "v": [
+            "67.0",
+            "47.4",
+            "77.5",
+            "91.9",
+            "74.0",
+            "53.1"
           ]
         }
       ]
     },
     {
       "chart": true,
-      "title": "Closed blind release audit · unseen extreme MIMO (900 steps · PASS)",
-      "title_zh": "独立封闭盲审 · 未见极端 MIMO 拓扑（900 步 · 通过）",
-      "note": "blind-release-audit-v3 (audit_seed=2026121801, 3-stage simulator-object isolation PASS, control_law_audit=unverified): mean 82.0 vs. Static-model MPC across 4 unseen extreme MIMO topologies (42 units, 97.9% safe, medians 96.0–133.1; 18×8 blind gives AIO zero pairing hints while Static-model MPC uses known pairing). On the 3 unseen external SciPy ODE plants (6 episodes, CPU 21.2 ms/step), paired episodes averaged 91.4% recovery vs. Static-model MPC (69.4% loss cut vs. Hold, 3/3 safe), while strictly centered zero-directional-evidence blind episodes averaged −3.8% (2/3 safe; steam header tripped at step 155).",
-      "note_zh": "blind-release-audit-v3（audit_seed=2026121801，三阶段仿真对象隔离检查通过，控制律来源未自动核实）：4 组未见极端 MIMO 拓扑相对静态模型 MPC 均分 82.0（42 台安全率 97.9%，中位 96.0–133.1；18×8 盲控组模型零配对提示、静态模型 MPC 已知配对）。另在 3 套未见外部 SciPy ODE 装置（6 回合，CPU 单步 21.2 ms）上，配对组平均恢复率 91.4%（较不动降损 69.4%，3/3 安全）；完全居中且无方向先验的盲控组平均 −3.8%（2/3 安全，蒸汽母管第 155 步跳停）。",
+      "title": "Closed blind release audit · published AIO M.2.30M.OmniPlan (blind-release-audit-v3 · 900 steps · PASS)",
+      "title_zh": "独立封闭发布盲审 · 公开版 AIO M.2.30M.OmniPlan（blind-release-audit-v3 · 900 步 · 通过）",
+      "note": "Applies strictly to the published AIO M.2.30M.OmniPlan checkpoint (blind-release-audit-v3, audit_seed=2026121801, 3-stage simulator-object isolation PASS, control_law_audit=unverified): mean 82.0 vs. Static-model MPC across 4 unseen extreme MIMO topologies (42 units, 97.9% safe, medians 96.0–133.1; 18×8 blind gives AIO zero pairing hints while Static-model MPC uses known pairing). On the 3 unseen external SciPy ODE plants (6 episodes, CPU 21.2 ms/step), paired episodes averaged 91.4% recovery vs. Static-model MPC (69.4% loss cut vs. Hold, 3/3 safe), while strictly centered zero-directional-evidence blind episodes averaged −3.8% (2/3 safe; steam header tripped at step 155).",
+      "note_zh": "本项仅对应当前公开权重 AIO M.2.30M.OmniPlan 的发布封闭盲审（blind-release-audit-v3，audit_seed=2026121801，三阶段仿真对象隔离检查通过，控制律来源未自动核实）：4 组未见极端 MIMO 拓扑相对静态模型 MPC 均分 82.0（42 台安全率 97.9%，中位 96.0–133.1；18×8 盲控组模型零配对提示、静态模型 MPC 已知配对）。另在 3 套未见外部 SciPy ODE 装置（6 回合，CPU 单步 21.2 ms）上，配对组平均恢复率 91.4%（较不动降损 69.4%，3/3 安全）；完全居中且无方向先验的盲控组平均 −3.8%（2/3 安全，蒸汽母管第 155 步跳停）。",
       "cols": [
         [
           "Extreme 6×3 (told, 12)",
@@ -521,257 +424,356 @@
       ]
     },
     {
-      "title": "Eight frozen 720-step tracks · AIO M.2.30M.OmniPlan",
-      "title_zh": "8 条冻结赛道完整成绩（720 步 · AIO M.2.30M.OmniPlan）",
-      "note": "Latest audited 720-step AIOGym Bench evaluation (0 = Hold, 100 = causal oracle MPC). AIO M.2.30M.OmniPlan (30.4M, row=1080, public) runs 100.0% safe on all 8 tracks, averaging 70.0 on the 7 paired tracks and 67.5 across all 8.",
-      "note_zh": "最新核验的 720 步 AIOGym Bench 完整成绩（0 = 阀门不动，100 = 因果 oracle MPC）。公开版 AIO M.2.30M.OmniPlan（30.4M，第 1080 轮）8 条赛道全部 100.0% 安全，7 条配对赛道均分 70.0，全 8 赛道均分 67.5。",
-      "rowhead": "AIOGym Bench Track",
-      "rowhead_zh": "AIOGym Bench 赛道",
+      "group": "mech",
+      "title": "14 held-out mechanistic cases (mech-heldout · hflash-batch-v2-audited/1.0 · RAW_ONLY mean loss ↓)",
+      "title_zh": "14 个留出机理案例（mech-heldout · hflash-batch-v2-audited/1.0 · RAW_ONLY 原始损失 ↓）",
+      "note": "Because Hold trips on 2/14 units (boiler, btcol), normalized 0–100 scoring is disabled and raw control loss (lower is better) is reported directly. AIO M.2.30M.OmniPlan and Static-model MPC stay 100.0% safe (0 trips); Hold and AIO M.4.61M.DirectRL each trip on boiler and btcol (85.7% safe, marked TRIP with raw loss). M.2.30M stays low-loss on 13/14 plants (0.23–10.89) while fedbatch_bio spikes to 167.32.",
+      "note_zh": "因不动基准（Hold）在 2/14 台装置（boiler、btcol）上跳停，本赛道停用 0–100 归一化计分，直接报告原始控制损失（越低越好）。AIO M.2.30M.OmniPlan 与静态模型 MPC 保持 100.0% 安全（0 跳停）；Hold 与候选 AIO M.4.61M.DirectRL 均在 boiler 与 btcol 跳停（安全率 85.7%，标注 TRIP 及原始损失）。M.2.30M 在 13/14 套装置上损失较低（0.23–10.89），仅 fedbatch_bio 升至 167.32。",
+      "rowhead": "Held-out mechanistic plant (raw loss ↓)",
+      "rowhead_zh": "留出机理装置（原始损失 ↓）",
       "cols": [
-        [
-          "AIO M.2.30M (public)",
-          "AIO M.2.30M（公开版）"
-        ],
-        [
-          "Static-model MPC",
-          "静态模型 MPC"
-        ]
-      ],
-      "rows": [
-        {
-          "name": "7-track paired mean",
-          "name_zh": "7 条配对主赛道均分",
-          "v": [
-            "70.0",
-            "79.1"
-          ]
-        },
-        {
-          "name": "8-track overall mean",
-          "name_zh": "全 8 赛道均分",
-          "v": [
-            "67.5",
-            "—"
-          ]
-        },
-        {
-          "name": "Eval · 6 industrial mech (100% safe)",
-          "name_zh": "评测 · 6 族工业机理（零跳停）",
-          "v": [
-            "93.7",
-            "98.3"
-          ]
-        },
-        {
-          "name": "synth-12x5 (standard, 64)",
-          "name_zh": "标准 12×5（64）",
-          "v": [
-            "83.6",
-            "82.7"
-          ]
-        },
-        {
-          "name": "Eval · shift-12x5 (drift, 32)",
-          "name_zh": "评测 · 永久漂移 12×5（32）",
-          "v": [
-            "77.7",
-            "61.7"
-          ]
-        },
-        {
-          "name": "Eval · 14 MIT mech (drift, 100% safe)",
-          "name_zh": "评测 · 14 族留出机理（零跳停）",
-          "v": [
-            "70.6",
-            "91.1"
-          ]
-        },
-        {
-          "name": "synth-24x10 (large, 32)",
-          "name_zh": "大规模 24×10（32）",
-          "v": [
-            "62.7",
-            "87.5"
-          ]
-        },
-        {
-          "name": "fault-12x5 (faults, 32)",
-          "name_zh": "并发故障 12×5（32）",
-          "v": [
-            "59.6",
-            "63.7"
-          ]
-        },
-        {
-          "name": "synth-48x20 (plantwide, 16)",
-          "name_zh": "超大规模 48×20（16）",
-          "v": [
-            "42.0",
-            "68.8"
-          ]
-        },
-        {
-          "name": "unpaired-12x5 (blind, 64, 100% safe)",
-          "name_zh": "隐藏配对盲控 12×5（64，零跳停）",
-          "v": [
-            "50.5",
-            "—"
-          ]
-        }
-      ]
-    },
-    {
-      "title": "Latest candidate vs. public baseline · same-pack 8 tracks (hflash-batch-v2-audited/1.0 · No-Go)",
-      "title_zh": "最新候选与公开版同卷 8 赛道对照（hflash-batch-v2-audited/1.0 · 未换代）",
-      "note": "Exact same locked 720-step pack (hflash-batch-v2-audited/1.0, --units physical, all 8 pack/ref SHA-256 matched bit-for-bit). Candidate: AIO M.4.61M.DirectRL (60.6M, v46_hflash100, pre-committed DEV best.pt @ step 3,400, SHA256 c12b93bc..., obs_contract/v1). Because Hold trips on 2/14 mech-heldout units (boiler, btcol), mech-heldout is reported RAW_ONLY and both 7-track paired mean and 8-track overall mean are N/A; the 6/7 normalizable main mean is 32.43 vs. 69.84 (Δ −37.41). H5 action_tv reports command change normalized by per-step rated increment (|Δu|/slew), not physical valve stem travel or wear. Candidate did not pass replacement criteria; AIO M.2.30M.OmniPlan remains published.",
-      "note_zh": "严格同一套锁定 720 步题包（hflash-batch-v2-audited/1.0，--units physical，全 8 赛道题包与参照 SHA-256 逐比特一致）。候选权重：AIO M.4.61M.DirectRL（60.6M，v46_hflash100，开训前锁定独立 DEV 选模 best.pt @ 第 3,400 步，SHA256 c12b93bc...，obs_contract/v1）。因 mech-heldout 中 Hold 在 2/14 台装置（boiler、btcol）跳停，该赛道仅报原始指标，7 条主赛道均分与全 8 赛道均分均为 N/A；6/7 可归一化主赛道均分 32.43 对 69.84（差 −37.41）。H5 action_tv 为按每拍额定增量归一化的指令变化量（|Δu|/slew），不代表物理阀杆实际行程或磨损。候选未达换代门槛，公开权重维持 AIO M.2.30M.OmniPlan。",
-      "rowhead": "Track (hflash-batch-v2-audited/1.0)",
-      "rowhead_zh": "赛道（hflash-batch-v2-audited/1.0）",
-      "cols": [
-        [
-          "M.4.61M (cand.)",
-          "M.4.61M（候选）"
-        ],
         [
           "M.2.30M (public)",
           "M.2.30M（公开）"
         ],
         [
-          "Δ vs. public",
-          "同卷差"
+          "Static-model MPC",
+          "静态模型 MPC"
         ],
         [
-          "Safe % (cand./pub.)",
-          "安全率（候/公）"
+          "Oracle",
+          "Oracle"
         ],
         [
-          "Worst 10% (cand./pub.)",
-          "最差 10%（候/公）"
+          "Hold",
+          "不动（Hold）"
         ],
         [
-          "Cmd Δu/slew (cand./pub.)",
-          "指令变化量 Δu/slew（候/公）"
+          "M.4.61M (cand.)",
+          "M.4.61M（候选）"
         ]
       ],
       "rows": [
         {
-          "name": "7-track paired mean (main_7_mean)",
-          "name_zh": "7 条主赛道均分（main_7_mean）",
+          "name": "Overall mean raw loss (↓) · safe %",
+          "name_zh": "14 装置均值原始损失（↓）· 安全率",
           "v": [
-            "N/A (6/7: 32.43)",
-            "N/A (6/7: 69.84)",
-            "−37.41 (6/7)",
+            "15.00 (100%)",
+            "2.56 (100%)",
+            "1.44 (100%)",
+            "67.30 (85.7%)",
+            "74.43 (85.7%)"
+          ]
+        },
+        {
+          "name": "boiler · Drum boiler (2-loop)",
+          "name_zh": "boiler · 双回路汽包锅炉",
+          "v": [
+            "1.17",
+            "0.10",
+            "0.00",
+            "TRIP (234.40)",
+            "TRIP (485.27)"
+          ]
+        },
+        {
+          "name": "boiler2 · Drum boiler (3-loop)",
+          "name_zh": "boiler2 · 三回路汽包锅炉",
+          "v": [
+            "9.53",
+            "1.52",
+            "0.37",
+            "38.69",
+            "10.56"
+          ]
+        },
+        {
+          "name": "wo · Williams–Otto reactor",
+          "name_zh": "wo · Williams–Otto 反应器",
+          "v": [
+            "10.89",
+            "7.57",
+            "6.66",
+            "19.22",
+            "15.97"
+          ]
+        },
+        {
+          "name": "cryst · Crystallizer",
+          "name_zh": "cryst · 结晶器",
+          "v": [
+            "2.11",
+            "3.24",
+            "0.60",
+            "26.80",
+            "2.71"
+          ]
+        },
+        {
+          "name": "mma · MMA polymerization",
+          "name_zh": "mma · MMA 聚合釜",
+          "v": [
+            "5.09",
+            "4.91",
+            "0.85",
+            "12.03",
+            "5.47"
+          ]
+        },
+        {
+          "name": "btcol · Benzene–Toluene col.",
+          "name_zh": "btcol · 苯–甲苯精馏塔",
+          "v": [
+            "1.66",
+            "0.91",
+            "0.51",
+            "TRIP (481.07)",
+            "TRIP (482.39)"
+          ]
+        },
+        {
+          "name": "meoh · Methanol column",
+          "name_zh": "meoh · 甲醇精馏塔",
+          "v": [
+            "0.66",
+            "0.47",
+            "0.10",
+            "3.15",
+            "4.28"
+          ]
+        },
+        {
+          "name": "debut · Debutanizer column",
+          "name_zh": "debut · 脱丁烷塔",
+          "v": [
+            "2.58",
+            "2.92",
+            "0.85",
+            "11.89",
+            "5.86"
+          ]
+        },
+        {
+          "name": "bsm1 · BSM1 wastewater",
+          "name_zh": "bsm1 · BSM1 污水处理",
+          "v": [
+            "0.36",
+            "0.35",
+            "0.35",
+            "10.36",
+            "2.14"
+          ]
+        },
+        {
+          "name": "fccu · FCCU cat cracker",
+          "name_zh": "fccu · FCCU 催化裂化",
+          "v": [
+            "7.40",
+            "3.40",
+            "0.13",
+            "9.59",
+            "3.42"
+          ]
+        },
+        {
+          "name": "fedbatch_bio · Fed-batch bioreactor",
+          "name_zh": "fedbatch_bio · 补料分批生物反应器",
+          "v": [
+            "167.32",
+            "9.37",
+            "9.37",
+            "40.31",
+            "18.01"
+          ]
+        },
+        {
+          "name": "dc_chiller · Data-center chiller",
+          "name_zh": "dc_chiller · 数据中心冷机",
+          "v": [
+            "0.23",
+            "0.21",
+            "0.08",
+            "10.23",
+            "1.70"
+          ]
+        },
+        {
+          "name": "pem_elec · PEM electrolyzer",
+          "name_zh": "pem_elec · PEM 电解槽",
+          "v": [
+            "0.60",
+            "0.62",
+            "0.21",
+            "33.73",
+            "1.70"
+          ]
+        },
+        {
+          "name": "headbox · Paper headbox",
+          "name_zh": "headbox · 造纸流浆箱",
+          "v": [
+            "0.42",
+            "0.18",
+            "0.13",
+            "10.76",
+            "2.60"
+          ]
+        }
+      ]
+    },
+    {
+      "group": "summary",
+      "title": "Unified 8-track same-pack scoreboard (hflash-batch-v2-audited/1.0 · 720 steps · --units physical)",
+      "title_zh": "统一 8 赛道同卷总表（hflash-batch-v2-audited/1.0 · 720 步 · --units physical）",
+      "note": "Exact same locked 720-step pack (hflash-batch-v2-audited/1.0, --units physical, all 8 pack/ref SHA-256 matched bit-for-bit). Public baseline: AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema, SHA256 b5030746...). Candidate (No-Go): AIO M.4.61M.DirectRL (60.6M, v46_hflash100, pre-committed DEV best.pt @ step 3,400, SHA256 c12b93bc..., obs_contract/v1). Because Hold trips on 2/14 mech-heldout units (boiler, btcol), mech-heldout is RAW_ONLY and both main_7_mean and all_8_mean are N/A; 6/7 scored main mean is 69.84 (M.2.30M) vs. 77.11 (Static-model MPC) vs. 32.43 (M.4.61M). H5 action_tv reports |Δu|/slew (normalized command change), not physical valve stem travel or wear.",
+      "note_zh": "严格同一套锁定 720 步题包（hflash-batch-v2-audited/1.0，--units physical，全 8 赛道题包与参照 SHA-256 逐比特一致）。公开版：AIO M.2.30M.OmniPlan（30.4M，第 1080 轮 policy_ema，SHA256 b5030746...）。候选（未换代）：AIO M.4.61M.DirectRL（60.6M，v46_hflash100，开训前锁定独立 DEV best.pt @ 第 3,400 步，SHA256 c12b93bc...，obs_contract/v1）。因 mech-heldout 中 Hold 在 2/14 台装置（boiler、btcol）跳停，该赛道仅报 RAW_ONLY 原始损失，7 主赛道均分（main_7_mean）与全 8 赛道均分（all_8_mean）均为 N/A；6/7 可计分主赛道均分为 69.84（M.2.30M）对 77.11（静态模型 MPC）对 32.43（M.4.61M）。H5 action_tv 为按每拍额定增量归一化的指令变化量（|Δu|/slew），不代表物理阀杆实际行程或磨损。",
+      "rowhead": "Track (hflash-batch-v2-audited/1.0)",
+      "rowhead_zh": "赛道（hflash-batch-v2-audited/1.0）",
+      "cols": [
+        [
+          "M.2.30M (public)",
+          "M.2.30M（公开）"
+        ],
+        [
+          "Static-model MPC",
+          "静态模型 MPC"
+        ],
+        [
+          "M.4.61M (cand.)",
+          "M.4.61M（候选）"
+        ],
+        [
+          "Safe % (M.2/MPC/M.4)",
+          "安全率（M.2/MPC/M.4）"
+        ],
+        [
+          "Worst 10% (M.2/M.4)",
+          "最差 10%（M.2/M.4）"
+        ],
+        [
+          "|Δu|/slew (M.2/M.4)",
+          "指令变化 |Δu|/slew（M.2/M.4）"
+        ]
+      ],
+      "rows": [
+        {
+          "name": "6/7 scored main mean",
+          "name_zh": "6/7 可计分主赛道均分",
+          "v": [
+            "69.84",
+            "77.11",
+            "32.43",
+            "100% / 100% / 100%",
+            "—",
+            "—"
+          ]
+        },
+        {
+          "name": "7-track / 8-track overall mean",
+          "name_zh": "7 主 / 全 8 赛道总均分",
+          "v": [
+            "N/A (heldout RAW_ONLY)",
+            "N/A (heldout RAW_ONLY)",
+            "N/A (heldout RAW_ONLY)",
             "—",
             "—",
             "—"
           ]
         },
         {
-          "name": "Blind track (unpaired-12x5, 64)",
-          "name_zh": "盲控单项（unpaired-12x5，64）",
+          "name": "unpaired-12x5 (blind, 64)",
+          "name_zh": "隐藏配对盲控 unpaired-12x5（64）",
           "v": [
-            "+2.10",
-            "+50.12",
-            "−48.02",
-            "100.0% / 100.0%",
-            "−132.2 / −99.5",
-            "0.0181 / 0.0338"
-          ]
-        },
-        {
-          "name": "8-track overall mean (all_8_mean)",
-          "name_zh": "全 8 赛道均分（all_8_mean）",
-          "v": [
-            "N/A (heldout RAW)",
-            "N/A (heldout RAW)",
+            "50.12",
             "—",
-            "—",
-            "—",
-            "—"
+            "2.10",
+            "100% / — / 100%",
+            "−99.5 / −132.2",
+            "0.0338 / 0.0181"
           ]
         },
         {
           "name": "mech-industrial (6)",
           "name_zh": "工业机理 mech-industrial（6）",
           "v": [
-            "+68.48",
-            "+93.77",
-            "−25.29",
-            "100.0% / 100.0%",
-            "+47.4 / +82.3",
-            "0.0402 / 0.1054"
-          ]
-        },
-        {
-          "name": "shift-12x5 (drift, 32)",
-          "name_zh": "永久漂移 shift-12x5（32）",
-          "v": [
-            "+50.60",
-            "+77.71",
-            "−27.11",
-            "100.0% / 100.0%",
-            "−984.3 / −450.0",
-            "0.1455 / 0.0545"
+            "93.77",
+            "98.30",
+            "68.48",
+            "100% / 100% / 100%",
+            "82.3 / 47.4",
+            "0.1054 / 0.0402"
           ]
         },
         {
           "name": "synth-12x5 (standard, 64)",
           "name_zh": "标准 synth-12x5（64）",
           "v": [
-            "+36.87",
-            "+83.46",
-            "−46.59",
-            "100.0% / 100.0%",
-            "−272.7 / +2.6",
-            "0.0621 / 0.0530"
+            "83.46",
+            "82.69",
+            "36.87",
+            "100% / 100% / 100%",
+            "2.6 / −272.7",
+            "0.0530 / 0.0621"
+          ]
+        },
+        {
+          "name": "shift-12x5 (drift, 32)",
+          "name_zh": "永久漂移 shift-12x5（32）",
+          "v": [
+            "77.71",
+            "61.74",
+            "50.60",
+            "100% / 100% / 100%",
+            "−450.0 / −984.3",
+            "0.0545 / 0.1455"
           ]
         },
         {
           "name": "synth-24x10 (large, 32)",
           "name_zh": "大规模 synth-24x10（32）",
           "v": [
-            "+20.88",
-            "+60.35",
-            "−39.47",
-            "100.0% / 100.0%",
-            "−1244.5 / −276.4",
-            "0.0191 / 0.0170"
+            "60.35",
+            "87.48",
+            "20.88",
+            "100% / 100% / 100%",
+            "−276.4 / −1244.5",
+            "0.0170 / 0.0191"
           ]
         },
         {
           "name": "fault-12x5 (faults, 32)",
           "name_zh": "并发故障 fault-12x5（32）",
           "v": [
-            "+16.01",
-            "+59.55",
-            "−43.54",
-            "100.0% / 100.0%",
-            "−2418.9 / −40.6",
-            "0.1054 / 0.0787"
+            "59.55",
+            "63.68",
+            "16.01",
+            "100% / 100% / 100%",
+            "−40.6 / −2418.9",
+            "0.0787 / 0.1054"
           ]
         },
         {
           "name": "synth-48x20 (plantwide, 16)",
           "name_zh": "超大规模 synth-48x20（16）",
           "v": [
-            "+1.75",
-            "+44.19",
-            "−42.44",
-            "100.0% / 100.0%",
-            "−771.6 / −589.6",
-            "0.0099 / 0.0120"
+            "44.19",
+            "68.77",
+            "1.75",
+            "100% / 100% / 100%",
+            "−589.6 / −771.6",
+            "0.0120 / 0.0099"
           ]
         },
         {
-          "name": "mech-heldout (14 · RAW_ONLY loss↓)",
-          "name_zh": "留出机理 mech-heldout（14 · 仅报原始损失↓）",
+          "name": "mech-heldout (14 · RAW_ONLY loss ↓)",
+          "name_zh": "留出机理 mech-heldout（14 · RAW_ONLY 原始损失 ↓）",
           "v": [
-            "loss 74.43",
             "loss 15.00",
-            "+59.43 (loss)",
-            "85.7% / 100.0%",
-            "2 trips / 0 trips",
-            "0.1079 / 0.1258"
+            "loss 2.56",
+            "loss 74.43",
+            "100% / 100% / 85.7%",
+            "0 trips / 2 trips",
+            "0.1258 / 0.1079"
           ]
         }
       ]

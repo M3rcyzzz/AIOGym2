@@ -23,7 +23,7 @@ const COLOUR: Record<string, string> = {
   neon: "var(--chart-4)",
   pi: "var(--fx-black-2)",
 }
-const num = (s: string) => { const t = s.trim(); if (!t) return null; const v = Number(t); return Number.isFinite(v) ? v : null }
+const num = (s: string) => { const t = s.trim().replace(/^−/, "-"); if (!t) return null; const v = Number(t); return Number.isFinite(v) ? v : null }
 
 function Mark({ k, size = 12 }: { k: string; size?: number }) {
   const s = size, h = s / 2
@@ -215,7 +215,7 @@ function Bars({ t }: { t: ExamTable }) {
           </li>
         )}
       </ul>
-      <div className={cn("mt-3 grid gap-4", t.cols.length === 2 && "md:grid-cols-2", t.cols.length >= 3 && "md:grid-cols-3 lg:grid-cols-4")}>
+      <div className={cn("mt-3 grid gap-4", t.cols.length === 2 && "md:grid-cols-2", (t.cols.length === 3 || t.cols.length === 6) && "md:grid-cols-3", (t.cols.length === 4 || (t.cols.length >= 5 && t.cols.length !== 6)) && "md:grid-cols-2 lg:grid-cols-4")}>
         {t.cols.map((c, j) => (
           <div key={j}>
             <p className="mb-1.5 text-[13px] font-medium">{tr(c[0], c[1])}</p>
@@ -240,7 +240,7 @@ function Bars({ t }: { t: ExamTable }) {
                         />
                       )}
                     </div>
-                    <span className={cn("num w-12 shrink-0 text-right text-sm", neg && "font-medium text-alarm")}>{r.v[j]}</span>
+                    <span className={cn("num w-14 shrink-0 text-right text-sm", neg && "font-medium text-alarm")}>{r.v[j]}</span>
                   </div>
                 )
               })}
@@ -255,12 +255,21 @@ function Bars({ t }: { t: ExamTable }) {
 function Dots({ t }: { t: ExamTable }) {
   const { tr, pick } = useLang()
   const row = (k: string) => t.rows.find((r) => r.key === k)
-  const net = row("net"), dmc = row("dmc"), pi = row("pi")
+  const net = row("net"), dmc = row("dmc"), cand = row("neon") ?? row("cand"), pi = row("pi")
   if (!net) return null
   const values = t.rows.flatMap((r) => r.v.map(num)).filter((v): v is number => v != null)
-  const lo = Math.min(-100, ...values), hi = Math.max(105, ...values)
+  const minVal = values.length ? Math.min(0, ...values) : 0
+  const hasNeg = minVal < 0
+  const lo = hasNeg ? Math.min(-100, Math.floor(minVal / 10) * 10) : 0
+  const hi = Math.max(105, ...values)
   const x = (v: number) => `${((v - lo) / (hi - lo)) * 100}%`
-  const items = t.cols.map((c, j) => ({ c, n: num(net.v[j]), d: dmc ? num(dmc.v[j]) : null, p: pi ? num(pi.v[j]) : null }))
+  const items = t.cols.map((c, j) => ({
+    c,
+    n: num(net.v[j]),
+    d: dmc ? num(dmc.v[j]) : null,
+    m: cand ? num(cand.v[j]) : null,
+    p: pi ? num(pi.v[j]) : null,
+  }))
     .sort((a, b) => (b.n ?? -1e9) - (a.n ?? -1e9))
   const note = brief(pick(t, "note"))
   const Tick = ({ v, c, h }: { v: number | null; c: string; h: string }) => v == null ? null
@@ -275,18 +284,19 @@ function Dots({ t }: { t: ExamTable }) {
       <ul className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px] text-muted-foreground" aria-label={tr("Legend", "图例")}>
         <li className="flex items-center gap-1.5"><i className="inline-block size-3 rounded-full ring-2 ring-white" style={{ background: COLOUR.net }} />{pick(net, "name")}</li>
         {dmc && <li className="flex items-center gap-1.5"><i className="inline-block h-4 w-[3px] rounded-full" style={{ background: COLOUR.dmc }} />{pick(dmc, "name")}</li>}
+        {cand && <li className="flex items-center gap-1.5"><i className="inline-block size-2.5 rounded-full ring-2 ring-white" style={{ background: COLOUR.neon }} />{pick(cand, "name")}</li>}
         {pi && <li className="flex items-center gap-1.5"><i className="inline-block h-3 w-[3px] rounded-full" style={{ background: COLOUR.pi }} />{pick(pi, "name")}</li>}
-        <li className="flex items-center gap-1.5"><i className="inline-block size-3 rounded-full bg-[var(--alarm)] ring-2 ring-white" />{tr("Negative score", "负分")}</li>
+        {hasNeg && <li className="flex items-center gap-1.5"><i className="inline-block size-3 rounded-full bg-[var(--alarm)] ring-2 ring-white" />{tr("Negative score", "负分")}</li>}
         <li className="flex items-center gap-1.5"><i className="inline-block h-3.5 border-l border-dashed border-[var(--fx-black-4)]" />{tr("100: frozen oracle reference", "100 分冻结 oracle 基准")}</li>
       </ul>
       <div className="mt-3 flex flex-col">
-        {items.map(({ c, n, d, p }, i) => {
+        {items.map(({ c, n, d, m, p }, i) => {
           const negative = n != null && n < 0
           return (
             <div
               key={i}
-              className="grid grid-cols-[1fr_auto] items-center gap-x-3 border-t py-1.5 first:border-t-0 sm:grid-cols-[12rem_1fr_5rem]"
-              title={`${tr(c[0], c[1])}: ${pick(net, "name")} ${n ?? "—"}${d != null ? ` · ${pick(dmc!, "name")} ${d}` : ""}${p != null ? ` · ${pick(pi!, "name")} ${p}` : ""}`}
+              className="grid grid-cols-[1fr_auto] items-center gap-x-3 border-t py-1.5 first:border-t-0 sm:grid-cols-[13rem_1fr_5rem]"
+              title={`${tr(c[0], c[1])}: ${pick(net, "name")} ${n ?? "—"}${d != null ? ` · ${pick(dmc!, "name")} ${d}` : ""}${m != null ? ` · ${pick(cand!, "name")} ${m}` : ""}${p != null ? ` · ${pick(pi!, "name")} ${p}` : ""}`}
             >
               <span className="col-start-1 row-start-1 truncate text-sm sm:col-start-auto sm:row-start-auto">{tr(c[0], c[1])}</span>
               <span className="relative col-span-2 row-start-2 h-6 sm:col-span-1 sm:row-start-auto">
@@ -296,6 +306,12 @@ function Dots({ t }: { t: ExamTable }) {
                   <span className="absolute top-1/2 h-[2px] -translate-y-1/2" style={{ left: x(Math.min(n, d)), width: `${(Math.abs(n - d) / (hi - lo)) * 100}%`, background: COLOUR.net, opacity: .45 }} />
                 )}
                 <Tick v={p} c={COLOUR.pi} h="h-3" />
+                {m != null && (
+                  <span
+                    className="absolute top-1/2 size-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full ring-2 ring-white"
+                    style={{ left: x(m), background: m < 0 ? "var(--alarm)" : COLOUR.neon }}
+                  />
+                )}
                 {n != null && (
                   <span
                     className="absolute top-1/2 size-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full ring-2 ring-white"
@@ -305,15 +321,19 @@ function Dots({ t }: { t: ExamTable }) {
                 <Tick v={d} c={COLOUR.dmc} h="h-5" />
               </span>
               <span className={cn("num col-start-2 row-start-1 text-right text-sm sm:col-start-auto sm:row-start-auto", negative && "text-alarm")}>
-                <b className="font-semibold">{n ?? "—"}</b>
+                <b className="font-semibold">{n != null ? n.toFixed(1) : "—"}</b>
               </span>
             </div>
           )
         })}
       </div>
-      <div className="relative mt-1 h-4 text-[12px] text-muted-foreground sm:ml-[calc(12rem+0.75rem)] sm:mr-[calc(5rem+0.75rem)]" aria-hidden>
+      <div className="relative mt-1 h-4 text-[12px] text-muted-foreground sm:ml-[calc(13rem+0.75rem)] sm:mr-[calc(5rem+0.75rem)]" aria-hidden>
         <span className="num absolute left-0 whitespace-nowrap">{lo}</span>
-        <span className="num absolute -translate-x-1/2" style={{ left: x(0) }}>0</span>
+        {hasNeg ? (
+          <span className="num absolute -translate-x-1/2" style={{ left: x(0) }}>0</span>
+        ) : (
+          <span className="num absolute -translate-x-1/2" style={{ left: x(50) }}>50</span>
+        )}
         <span className="num absolute -translate-x-1/2 whitespace-nowrap" style={{ left: x(100) }}>100</span>
       </div>
     </figure>
@@ -446,7 +466,11 @@ export function Exam({ p }: { p: Progress | null }) {
   const compareCharts = tables.filter((t) => t.chart && t.compare)
   const dotCharts = tables.filter((t) => t.chart && t.dots)
   const plainTables = tables.filter((t) => !t.chart)
-  const hasLineage = Boolean(curveList.length || plainTables.length)
+  const isMechTable = (t: ExamTable) => t.group === "mech" || t.title.toLowerCase().includes("held-out")
+  const mechTables = plainTables.filter(isMechTable)
+  const summaryTables = plainTables.filter((t) => !isMechTable(t))
+  const hasMech = Boolean(dotCharts.length || mechTables.length)
+  const hasLineage = Boolean(curveList.length || summaryTables.length)
 
   return (
     <Section id="exam" index="03" title={tr("Exam scores", "考试成绩")}>
@@ -460,22 +484,18 @@ export function Exam({ p }: { p: Progress | null }) {
         {barCharts.map((t, i) => <Bars key={i} t={t} />)}
         {compareCharts.map((t, i) => <CompareDots key={i} t={t} />)}
 
-        {(dotCharts.length > 0 || hasLineage) && (
-          <Tabs defaultValue={dotCharts.length > 0 ? "mech" : "lineage"} className="w-full">
+        {(hasMech || hasLineage) && (
+          <Tabs defaultValue={hasLineage ? "lineage" : "mech"} className="w-full">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-base font-semibold">{tr("Per-plant breakdown & checkpoint lineage", "分装置成绩与训练演进")}</h3>
+              <h3 className="text-base font-semibold">{tr("Full 8-track scoreboard & mechanistic breakdown", "8 赛道同卷全表与机理分装置明细")}</h3>
               <TabsList className="no-scrollbar max-w-full overflow-x-auto">
-                {dotCharts.length > 0 && <TabsTrigger value="mech">{tr("20 simulation cases", "20 个仿真案例")}</TabsTrigger>}
-                {hasLineage && <TabsTrigger value="lineage">{tr("RL curve & 8-track table", "进化曲线与 8 赛道全表")}</TabsTrigger>}
+                {hasLineage && <TabsTrigger value="lineage">{tr("Full 8-track table & dev-val curve", "8 赛道同卷全表与选模曲线")}</TabsTrigger>}
+                {hasMech && <TabsTrigger value="mech">{tr("Mechanistic breakdown (6 scored + 14 raw)", "机理分装置明细（6 计分 + 14 原始损失）")}</TabsTrigger>}
               </TabsList>
             </div>
-            {dotCharts.length > 0 && (
-              <TabsContent value="mech" className="mt-2 flex flex-col gap-4">
-                {dotCharts.map((t, i) => <Dots key={i} t={t} />)}
-              </TabsContent>
-            )}
             {hasLineage && (
               <TabsContent value="lineage" className="mt-2 flex flex-col gap-4">
+                {summaryTables.map((t, i) => <Table key={i} t={t} />)}
                 {curveList.length > 1 && (
                   <div role="tablist" aria-label={tr("Training lineage", "训练曲线")} className="no-scrollbar flex gap-1 overflow-x-auto pb-0.5">
                     {curveList.map((c, i) => (
@@ -493,7 +513,12 @@ export function Exam({ p }: { p: Progress | null }) {
                   </div>
                 )}
                 {activeCurve && <Curve c={activeCurve} />}
-                {plainTables.map((t, i) => <Table key={i} t={t} />)}
+              </TabsContent>
+            )}
+            {hasMech && (
+              <TabsContent value="mech" className="mt-2 flex flex-col gap-4">
+                {dotCharts.map((t, i) => <Dots key={i} t={t} />)}
+                {mechTables.map((t, i) => <Table key={i} t={t} />)}
               </TabsContent>
             )}
           </Tabs>
