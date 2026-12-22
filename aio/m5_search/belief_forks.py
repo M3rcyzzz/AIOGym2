@@ -12,13 +12,24 @@ Guarantees:
        the EXACT SAME SplitMix64 row key (Common Random Numbers for ultra-low variance).
   2. `build_belief_sister_worlds`:
      - Solves the POMDP / blind-control clairvoyance problem (Warrington et al., ICML 2021)
-       by constructing `W = n_worlds` vectorized sister-plant gain hypotheses per unit on GPU:
-         * `w = 0`: true frozen plant `P^{(0)}` (always included, zero drift)
-         * `w = 1`: sign-flipped gain matrix `K` columns for unknown-prior MVs
-         * `w = 2`: `0.55x` weaker gain hypothesis (when `W >= 3`)
-         * `w = 3`: `-1.45x` stronger reversed hypothesis (when `W >= 4`)
+       AND the multi-MV partial-excitation / collinear-valve identifiability problem
+       (`#591#issuecomment-7950125278`) by constructing `W = n_worlds` vectorized sister-plant
+       gain hypotheses per unit on GPU via **public-history subspace reflection**:
+         * Computes the strictly public canonical unknown-MV displacement Gram matrix
+           `G = U_unk^T @ U_unk` from `prefix_exec_actions`, `mv_perm`, `start["u"]`,
+           `c["slew"]`, `c["mvm"]`, and causal `<= fork_tick` command limits (ZERO hidden
+           plant parameters, ZERO future events).
+         * Decomposes `G` inside the unknown-prior MV subspace (`torch.linalg.eigh` in float64)
+           to extract the unidentifiable / weakly-excited subspace projector `P_unid` (strict
+           nullspace prioritized first, then weakly-excited directions, falling back cleanly
+           to global `-K_unk` only when all unknown directions are full-rank excited).
+         * Builds orthogonal reflections `R_sub = I - 2 * P_unid` (`w = 1`) and antipodal
+           paired reflections / symmetric scale pairs strictly inside `P_unid` (`w >= 2`),
+           setting `K_w = K @ R_w` on MV columns (`:nmv`) while keeping `w = 0`, known-prior
+           MV columns, and DV columns bit-exact.
      - Adjusts plant `bias` at the equilibrium anchor so all sister worlds match `P^{(0)}`
-       identically on zero-excitation history (`w_0 == w_1 == 0.5` exactly on quiet history).
+       identically on any public trajectory orthogonal to `P_unid` (`0.000` replay residual,
+       exact `50/50` posterior on unexcited or collinear MVs, zero sign leakage across MVs).
      - Replays `prefix_exec_actions` causally (zero future leakage, zero `batch.seed` use)
        to compute exact symmetric Bayesian posterior `belief_weights (B, W)` and Shannon
        `belief_entropy (B,)`, anchoring world `w = 0` strictly to caller's exact `sim_state`.
@@ -33,6 +44,7 @@ import torch
 import torch.nn.functional as F
 
 from aio.m4.m5_controller import build_prior_v2_from_public_obs
+from hflash.core.limits import command_bounds
 from hflash.core.linear_kernel import compute_y_true
 from hflash.core.rng import _s64, compute_row_key, expand_unit_seeds
 from hflash.core.step import observe as hflash_observe
@@ -45,21 +57,19 @@ from hflash.protocol.obs import unpermute_action
 # of environment `batch.seed` even if a caller passes `search_seed == batch.seed`.
 _SEARCH_SEED_SALT: int = _s64(0x5E4C4B01A7D39F25)
 
-# Canonical sister-world gain multipliers for unknown-prior MV columns:
-#   w = 0: true frozen plant (+1.0)
-#   w = 1: flipped sign (-1.0)
-#   w = 2: weaker gain / slower response (+0.55)
-#   w = 3: stronger reversed gain (-1.45)
-_SISTER_GAIN_SCALES: tuple[float, ...] = (
-    1.0,
-    -1.0,
-    0.55,
-    -1.45,
-    1.45,
-    -0.55,
-    0.30,
-    -0.30,
-)
+# Two-tier eigenvalue thresholds for partitioning the public unknown-MV excitation Gram matrix:
+#   1. Strict nullspace (`<= max(NULL_ABS, NULL_REL * max_λ)`): exact unexcited MVs,
+#      near-zero-init policy jitter, and collinear/synchronized MV difference directions.
+#   2. Weakly-excited subspace (`<= max(WEAK_ABS, WEAK_REL * max_λ)`): used only when the
+#      strict nullspace is empty so a strongly excited MV never leaks a weakly probed MV's sign.
+_SUBSPACE_NULL_ABS_TOL: float = 1e-8
+_SUBSPACE_NULL_REL_TOL: float = 1e-6
+_SUBSPACE_WEAK_ABS_TOL: float = 1e-6
+_SUBSPACE_WEAK_REL_TOL: float = 1e-3
+
+# Symmetric magnitude schedule used in antipodal `(+s, -s)` pairs when `n_worlds` exceeds the
+# number of distinct orthogonal `±1` sign-flip reflections on the unidentifiable subspace.
+_SYMMETRIC_EXTRA_SCALES: tuple[float, ...] = (0.55, 1.45, 0.30, 1.85)
 
 
 def _search_unit_seeds(
@@ -157,17 +167,209 @@ def _is_all_mechanistic(batch: ProcessBatch) -> bool:
     return False
 
 
-def _sister_scales_tensor(n_worlds: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+def _unpermute_mv_tensor(
+    x_pub: torch.Tensor,
+    mv_perm: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """Map `(B, M)` or `(B, T, M)` tensor from public MV slot order to canonical MV order.
+
+    Handles `mv_perm is None`, 1D `(M,)`, and batched 2D `(B, M)` cleanly without
+    broadcasting ambiguity on 3D `(B, T, M)` sequences.
+    """
+    if mv_perm is None:
+        return x_pub
+    idx = mv_perm.to(device=x_pub.device, dtype=torch.long)
+    if idx.ndim == 1:
+        inv = torch.empty_like(idx)
+        inv[idx] = torch.arange(idx.numel(), device=idx.device, dtype=idx.dtype)
+        return x_pub.index_select(-1, inv)
+    if idx.ndim != 2:
+        return unpermute_action(x_pub, mv_perm)
+    if x_pub.ndim == 2:
+        out = torch.zeros_like(x_pub)
+        return out.scatter(-1, idx, x_pub)
+    if x_pub.ndim == 3:
+        idx_3d = idx[:, None, :].expand_as(x_pub)
+        out = torch.zeros_like(x_pub)
+        return out.scatter(-1, idx_3d, x_pub)
+    raise ValueError(f"_unpermute_mv_tensor expected 2D or 3D tensor, got shape {tuple(x_pub.shape)}")
+
+
+def _compute_public_canon_mv_displacements(
+    causal_pre: ProcessBatch,
+    prefix_exec_actions: torch.Tensor,
+) -> torch.Tensor:
+    """Reconstruct strictly public canonical MV displacements `u(t+1) - u(0)` (`(B, T_pre, nmv)` float64).
+
+    Uses ONLY public quantities (`prefix_exec_actions`, `mv_perm`, `start["u"]`, `c["slew"]`,
+    `c["mvm"]`, and strictly causal `<= fork_tick` public command bounds `[ulo, uhi]` &
+    `cap.narrow_lim`). NEVER accesses hidden plant parameters (`K`, `gam`, `fs`, `fd`,
+    `mv_gain`, `faults`, `seed`) or any event strictly after `fork_tick`.
+    """
+    dev = causal_pre.device
+    b, t_pre, nmv = int(prefix_exec_actions.shape[0]), int(prefix_exec_actions.shape[1]), causal_pre.nmv
+    a_pub = torch.nan_to_num(
+        prefix_exec_actions.to(device=dev, dtype=torch.float64),
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0,
+    )
+    a_canon = _unpermute_mv_tensor(a_pub, causal_pre.mv_perm)
+
+    u0 = causal_pre.start["u"].to(device=dev, dtype=torch.float64)
+    sl_nom = causal_pre.c["slew"].to(device=dev, dtype=torch.float64)
+    mvm = causal_pre.c["mvm"].to(device=dev, dtype=torch.float64)
+    cap = causal_pre.cap
+
+    u_cur = u0.clone()
+    u_disp = torch.empty((b, t_pre, nmv), device=dev, dtype=torch.float64)
+    for t in range(t_pre):
+        t_task = causal_pre.task(causal_pre.seg_at(t), t)
+        ulo_t = t_task["ulo"].to(device=dev, dtype=torch.float64)
+        uhi_t = t_task["uhi"].to(device=dev, dtype=torch.float64)
+        if cap is not None:
+            cap_on = cap.active_at(t)
+            nar = cap_on & cap.narrow_lim[:, None]
+            ulo_t, uhi_t, _ = command_bounds(ulo_t, uhi_t, cap, nar, nar)
+        uc = u_cur + a_canon[:, t, :] * sl_nom * mvm
+        ut = torch.minimum(torch.maximum(uc, ulo_t), uhi_t)
+        u_cur = u_cur + torch.minimum(torch.maximum(ut - u_cur, -sl_nom), sl_nom) * mvm
+        u_disp[:, t, :] = u_cur - u0
+    return u_disp
+
+
+def _extra_symmetric_scale(extra_idx: torch.Tensor) -> torch.Tensor:
+    """Map integer overflow index `extra_idx >= 0` to positive scale magnitudes (float64)."""
+    table = torch.tensor(_SYMMETRIC_EXTRA_SCALES, device=extra_idx.device, dtype=torch.float64)
+    in_tbl = extra_idx < len(_SYMMETRIC_EXTRA_SCALES)
+    idx_safe = extra_idx.clamp(0, len(_SYMMETRIC_EXTRA_SCALES) - 1)
+    fallback = 0.40 + 0.25 * (extra_idx - len(_SYMMETRIC_EXTRA_SCALES) + 1).clamp_min(1).to(torch.float64)
+    return torch.where(in_tbl, table[idx_safe], fallback)
+
+
+def _build_subspace_reflection_matrices(
+    unk_canon_mv: torch.Tensor,
+    n_worlds: int,
+    *,
+    u_disp_canon: Optional[torch.Tensor] = None,
+    null_abs_tol: float = _SUBSPACE_NULL_ABS_TOL,
+    null_rel_tol: float = _SUBSPACE_NULL_REL_TOL,
+    weak_abs_tol: float = _SUBSPACE_WEAK_ABS_TOL,
+    weak_rel_tol: float = _SUBSPACE_WEAK_REL_TOL,
+) -> torch.Tensor:
+    """Build `(B, W, nmv, nmv)` float64 public-history subspace reflection matrices `R_bw`.
+
+    For each unit `b`, forms the strictly public unknown-MV Gram matrix
+    `G_unk = U_unk^T @ U_unk` in canonical `u`-displacement coordinates and partitions its
+    unknown-subspace eigenspectrum into:
+      - Strict nullspace (`λ_j <= max(null_abs_tol, null_rel_tol * max_λ)`)
+      - Weakly-excited subspace (`λ_j <= max(weak_abs_tol, weak_rel_tol * max_λ)`)
+    Prioritizes the strict nullspace if nonempty, else the weakly-excited subspace if
+    nonempty, else falls back cleanly to the full unknown-MV subspace (global `-K_unk`).
+
+    Guarantees:
+      - `R_bw[:, 0] == I` (exact true plant).
+      - `R_bw[:, 1] == I - 2 * P_sel` (basis-invariant orthogonal reflection `R^T = R, R^2 = I`).
+      - Known-prior MV columns and strongly-excited unknown directions are preserved identically
+        (`R_bw @ u_id == u_id`, `0.000` history replay residual on unexcited or collinear MVs).
+      - Multi-world `w >= 2` uses antipodal pairs `(w=2m, w=2m+1)` strictly inside `P_sel`
+        (distinct independent orthogonal sign-flip reflections across unidentifiable axes first,
+        then symmetric `(+s, -s)` magnitude pairs when all `2^{k_sel}` sign patterns are used),
+        so every even `W` has exact zero mean on `P_sel` and identical unordered world sets
+        across reflected sister plants.
+    """
+    b, nmv = int(unk_canon_mv.shape[0]), int(unk_canon_mv.shape[1])
     w = int(n_worlds)
-    vals: list[float] = []
-    for i in range(w):
-        if i < len(_SISTER_GAIN_SCALES):
-            vals.append(_SISTER_GAIN_SCALES[i])
-        else:
-            mag = 0.4 + 0.25 * ((i - len(_SISTER_GAIN_SCALES)) // 2 + 1)
-            sgn = 1.0 if (i % 2 == 0) else -1.0
-            vals.append(sgn * mag)
-    return torch.tensor(vals, device=device, dtype=dtype)
+    dev = unk_canon_mv.device
+    eye_m = torch.eye(nmv, device=dev, dtype=torch.float64)
+    R_bw = eye_m[None, None, :, :].expand(b, w, nmv, nmv).clone()
+    if w <= 1 or nmv == 0:
+        return R_bw
+
+    m_unk = unk_canon_mv.to(device=dev, dtype=torch.bool)
+    m_known = ~m_unk
+    n_unk = m_unk.sum(dim=-1)  # (B,) long
+
+    if u_disp_canon is not None and int(u_disp_canon.shape[1]) > 0:
+        U_unk = u_disp_canon.to(device=dev, dtype=torch.float64) * m_unk[:, None, :].to(torch.float64)
+        G_unk = torch.matmul(U_unk.transpose(1, 2), U_unk)
+        G_unk = 0.5 * (G_unk + G_unk.transpose(1, 2))
+    else:
+        G_unk = torch.zeros((b, nmv, nmv), device=dev, dtype=torch.float64)
+
+    # Shift known-MV diagonal block strictly above the entire unknown PSD spectrum (`<= trace(G_unk)`),
+    # keeping zero off-diagonal coupling so the first `n_unk` eigenpairs are guaranteed to span `m_unk`.
+    tr_unk = G_unk.diagonal(dim1=-2, dim2=-1).sum(dim=-1).clamp_min(0.0)  # (B,)
+    sentinel = 2.0 * tr_unk + 1.0  # (B,)
+    G_shifted = G_unk + torch.diag_embed(m_known.to(torch.float64) * sentinel[:, None])
+
+    eigvals, eigvecs = torch.linalg.eigh(G_shifted)  # ascending eigenvalues (B, nmv), cols (B, nmv, nmv)
+    col_idx = torch.arange(nmv, device=dev, dtype=torch.long)[None, :]  # (1, nmv)
+    is_unk_eig = col_idx < n_unk[:, None]  # (B, nmv)
+
+    # Zero any numerical dust on known coordinates and renormalize active unknown eigenvectors
+    V_unk = eigvecs * m_unk[:, :, None].to(torch.float64)
+    v_norm = V_unk.norm(dim=1, keepdim=True).clamp_min(1e-12)
+    V_unk = torch.where(is_unk_eig[:, None, :], V_unk / v_norm, torch.zeros_like(V_unk))
+
+    eigvals_unk = torch.where(is_unk_eig, eigvals.clamp_min(0.0), torch.zeros_like(eigvals))
+    max_lam = eigvals_unk.amax(dim=-1)  # (B,)
+
+    tol_null = torch.maximum(
+        torch.full_like(max_lam, float(null_abs_tol)),
+        float(null_rel_tol) * max_lam,
+    )
+    tol_weak = torch.maximum(
+        torch.full_like(max_lam, float(weak_abs_tol)),
+        float(weak_rel_tol) * max_lam,
+    )
+    is_null = is_unk_eig & (eigvals_unk <= tol_null[:, None])
+    is_weak = is_unk_eig & (eigvals_unk <= tol_weak[:, None])
+    has_null = is_null.any(dim=-1)
+    has_weak = is_weak.any(dim=-1)
+
+    sel_mask = torch.where(
+        has_null[:, None],
+        is_null,
+        torch.where(has_weak[:, None], is_weak, is_unk_eig),
+    )  # (B, nmv), always contiguous prefix `0 .. k_sel - 1`
+    k_sel = sel_mask.sum(dim=-1)  # (B,)
+
+    V_sel = V_unk * sel_mask[:, None, :].to(torch.float64)  # (B, nmv, nmv)
+    P_sel = torch.matmul(V_sel, V_sel.transpose(1, 2))  # (B, nmv, nmv)
+    P_sel = 0.5 * (P_sel + P_sel.transpose(1, 2))
+
+    # w = 1: exact basis-invariant orthogonal reflection `R_sub = I - 2 * P_sel`
+    R_bw[:, 1] = eye_m[None, :, :] - 2.0 * P_sel
+
+    if w > 2:
+        # Antipodal pairs `(w = 2*m, w = 2*m + 1)` strictly within `V_sel`:
+        # exhaust distinct independent ±1 sign patterns on `k_sel` axes first,
+        # then symmetric (+mag, -mag) scale pairs.
+        max_sign_pairs = torch.ones_like(k_sel) << (k_sel - 1).clamp(0, 30)  # 2^{k_sel - 1}
+        bit_shift = (col_idx - 1).clamp(0, 30)  # (1, nmv)
+        for pair_m in range(1, (w + 1) // 2):
+            w_even = 2 * pair_m
+            w_odd = w_even + 1
+            use_sign = pair_m < max_sign_pairs  # (B,)
+            # Axis 0 gets +1; axis r >= 1 gets -1 iff bit (r - 1) of pair_m is 1
+            flip_r = ((pair_m >> bit_shift) & 1).bool() & (col_idx > 0)  # (1, nmv)
+            s_orth = torch.where(flip_r, -torch.ones_like(eigvals_unk), torch.ones_like(eigvals_unk))
+            extra_idx = (pair_m - max_sign_pairs).clamp_min(0)
+            mag = _extra_symmetric_scale(extra_idx)[:, None].expand(b, nmv)
+            s_even = torch.where(use_sign[:, None], s_orth, mag)
+
+            delta_even = torch.where(sel_mask, s_even - 1.0, torch.zeros_like(s_even))
+            R_even = eye_m[None, :, :] + torch.matmul(V_sel * delta_even[:, None, :], V_sel.transpose(1, 2))
+            R_bw[:, w_even] = 0.5 * (R_even + R_even.transpose(1, 2))
+
+            if w_odd < w:
+                s_odd = -s_even
+                delta_odd = torch.where(sel_mask, s_odd - 1.0, torch.zeros_like(s_odd))
+                R_odd = eye_m[None, :, :] + torch.matmul(V_sel * delta_odd[:, None, :], V_sel.transpose(1, 2))
+                R_bw[:, w_odd] = 0.5 * (R_odd + R_odd.transpose(1, 2))
+
+    return R_bw
 
 
 def _strip_future_events_for_prefix_replay(
@@ -298,19 +500,21 @@ def _apply_sister_world_gain_mods(
     n_units: int,
     n_worlds: int,
     unk_canon_mv: torch.Tensor,
-    scale_w: torch.Tensor,
+    R_bw: torch.Tensor,
     u_anchor_mv: torch.Tensor,
 ) -> ProcessBatch:
-    """Modify unknown-prior MV columns of `K` across `W` sister worlds & re-anchor `bias` at `u_anchor_mv`.
+    """Right-multiply MV columns of `K` by `R_bw (B, W, nmv, nmv)` & re-anchor `bias` at `u_anchor_mv`.
 
     Args:
         batch_bw: Expanded `ProcessBatch` of size `B * W` (unit-major `(b, w) -> b * W + w`).
         n_units: `B`.
         n_worlds: `W`.
         unk_canon_mv: `(B, nmv)` bool mask in canonical (internal unpermuted) MV coordinates.
-        scale_w: `(W,)` float gain multipliers (`scale_w[0] == 1.0` leaves world 0 untouched).
-        u_anchor_mv: `(B, ncv, nmv)` or `(B, 1, nmv)` equilibrium MV flow anchor so holding
-            `u == u_anchor` yields identical steady-state `fast` across all `W` worlds.
+        R_bw: `(B, W, nmv, nmv)` float64 transformation matrices (`R_bw[:, 0] == I`, known MVs
+            unchanged, unidentifiable unknown-MV subspace reflected via `I - 2 * P_unid`).
+        u_anchor_mv: `(B, ncv, nmv)` or `(B, 1, nmv)` or `(B, nmv)` equilibrium MV flow anchor
+            so holding `u == u_anchor` (or moving strictly orthogonal to `P_unid`) yields
+            identical steady-state `fast` across all `W` worlds.
     """
     b = int(n_units)
     w = int(n_worlds)
@@ -326,20 +530,23 @@ def _apply_sister_world_gain_mods(
     K_view = P_mod[:, :, k_start:k_end].view(b, w, nseg, ncv, nu)
     K_mv_orig = K_view[:, :, :, :, :nmv].clone()
 
-    # Build (B, W, 1, 1, nmv) multiplier: `scale_w[w]` on unknown-prior MVs, `1.0` on known MVs & w=0
-    unk_m = unk_canon_mv.to(device=dev, dtype=torch.bool)[:, None, None, None, :]
-    sw = scale_w.to(device=dev, dtype=dt)[None, :, None, None, None]
-    mult = torch.where(unk_m, sw, torch.ones_like(sw).expand(b, w, 1, 1, nmv))
+    # Right-multiply K[:, :nmv] by R_bw in float64: (K @ R)[c, k] = sum_j K[c, j] * R[j, k]
+    K_mv_f64 = K_mv_orig.to(dtype=torch.float64)
+    R_mat = R_bw.to(device=dev, dtype=torch.float64)
+    K_mv_rot = torch.matmul(K_mv_f64, R_mat[:, :, None, :, :]).to(dtype=dt)
 
-    K_mv_new = K_mv_orig * mult
-    dK_mv = K_mv_new - K_mv_orig  # (B, W, nseg, ncv, nmv); identically 0 on w=0 and known MVs!
+    # Guarantee bit-exact preservation on world 0 and all known-prior MV columns!
+    unk_m = unk_canon_mv.to(device=dev, dtype=torch.bool)[:, None, None, None, :]
+    w_gt0 = (torch.arange(w, device=dev) > 0)[None, :, None, None, None]
+    K_mv_new = torch.where(unk_m & w_gt0, K_mv_rot, K_mv_orig)
     K_view[:, :, :, :, :nmv] = K_mv_new
 
-    anchor = u_anchor_mv.to(device=dev, dtype=dt)
+    anchor = u_anchor_mv.to(device=dev, dtype=torch.float64)
     if anchor.ndim == 2:
         anchor = anchor[:, None, :]  # (B, 1, nmv)
-    # (B, W, nseg, ncv)
-    delta_bias = (dK_mv * anchor[:, None, None, :, :]).sum(dim=-1)
+    # (B, W, nseg, ncv) — identically 0 on w=0 and known MVs!
+    dK_f64 = K_mv_new.to(dtype=torch.float64) - K_mv_f64
+    delta_bias = (dK_f64 * anchor[:, None, None, :, :]).sum(dim=-1).to(dtype=dt)
 
     if "bias" in batch_bw.lay:
         b_start, b_end, b_shape = batch_bw.lay["bias"]
@@ -564,14 +771,22 @@ def build_belief_sister_worlds(
         )
 
     # Map public unknown-MV mask -> canonical internal MV indices matching `batch.P["K"][:, :, :nmv]`
-    if frozen.mv_perm is not None:
-        unk_canon_mv = unpermute_action(unk_pub_mv.to(device=sim_dev, dtype=torch.float32), frozen.mv_perm) > 0.5
-    else:
-        unk_canon_mv = unk_pub_mv.to(device=sim_dev, dtype=torch.bool)
+    unk_canon_mv = _unpermute_mv_tensor(
+        unk_pub_mv.to(device=sim_dev, dtype=torch.float32),
+        frozen.mv_perm,
+    ) > 0.5
+    if "mvm" in frozen.c:
+        unk_canon_mv = unk_canon_mv & (frozen.c["mvm"].to(device=sim_dev) > 0.5)
+    if not bool(unk_canon_mv.any().item()):
+        return (
+            frozen,
+            st_cur,
+            torch.ones((b, 1), device=out_dev, dtype=torch.float32),
+            torch.zeros((b,), device=out_dev, dtype=torch.float32),
+        )
     unit_has_unknown = unk_canon_mv.any(dim=1)  # (B,) bool
 
     w = w_req
-    scale_w = _sister_scales_tensor(w, sim_dev, frozen.dtype)
     idx_bw = torch.arange(b, device=sim_dev, dtype=torch.long).repeat_interleave(w)
     sister_frozen = frozen.select_units(idx_bw)
 
@@ -589,12 +804,13 @@ def build_belief_sister_worlds(
         ci = torch.stack((P_f["c0i"], P_f["c1i"]), dim=-1)
         mode_now = (cr * st_cur.sr - ci * st_cur.si).sum(dim=-1)  # (B, ncv, nu)
         u_anchor_mv = mode_now[:, :, : frozen.nmv]  # (B, ncv, nmv)
+        R_bw = _build_subspace_reflection_matrices(unk_canon_mv, w, u_disp_canon=None)
         sister_frozen = _apply_sister_world_gain_mods(
             sister_frozen,
             n_units=b,
             n_worlds=w,
             unk_canon_mv=unk_canon_mv,
-            scale_w=scale_w,
+            R_bw=R_bw,
             u_anchor_mv=u_anchor_mv,
         )
         sister_state = st_cur.select_units(idx_bw)
@@ -623,6 +839,10 @@ def build_belief_sister_worlds(
     causal_pre = _strip_future_events_for_prefix_replay(batch, fork_tick=k_fork, replay_seed=replay_seed)
     sister_replay = causal_pre.select_units(idx_bw)
 
+    # Strictly public canonical unknown-MV excitation Gram matrix & subspace reflection `R_sub = I - 2 * P_unid`
+    u_disp_canon = _compute_public_canon_mv_displacements(causal_pre, prefix_exec_actions)
+    R_bw = _build_subspace_reflection_matrices(unk_canon_mv, w, u_disp_canon=u_disp_canon)
+
     # Equilibrium anchor at t=0 (`start["ue"]`) shared identically across replay and frozen rollout
     ue0 = batch.start["ue"].to(device=sim_dev, dtype=frozen.dtype)  # (B, nmv)
     sister_replay = _apply_sister_world_gain_mods(
@@ -630,7 +850,7 @@ def build_belief_sister_worlds(
         n_units=b,
         n_worlds=w,
         unk_canon_mv=unk_canon_mv,
-        scale_w=scale_w,
+        R_bw=R_bw,
         u_anchor_mv=ue0,
     )
     sister_frozen = _apply_sister_world_gain_mods(
@@ -638,7 +858,7 @@ def build_belief_sister_worlds(
         n_units=b,
         n_worlds=w,
         unk_canon_mv=unk_canon_mv,
-        scale_w=scale_w,
+        R_bw=R_bw,
         u_anchor_mv=ue0,
     )
 
