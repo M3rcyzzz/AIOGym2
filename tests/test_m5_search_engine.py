@@ -1058,11 +1058,14 @@ def test_train_m5_search_cli_defaults_and_help() -> None:
     assert cfg.eval_every == 25
     assert cfg.full_eval_every == 100
     assert cfg.save_every == 25
+    assert cfg.save_milestones is True
+    assert cfg.priority_floor >= 0.20
     assert cfg.resume is None
 
-    # Verify both `--resume` (bare) and `--resume path/to/last.pt`
+    # Verify both `--resume` (bare) and `--resume path/to/last.pt`, plus `--no-save-milestones`
     assert args_to_search_distill_config(ap.parse_args(["--resume"])).resume == "AUTO"
     assert args_to_search_distill_config(ap.parse_args(["--resume", "/tmp/x.pt"])).resume == "/tmp/x.pt"
+    assert args_to_search_distill_config(ap.parse_args(["--no-save-milestones"])).save_milestones is False
 
     # Verify `scripts/train_m5_search.py --help` runs cleanly in a fresh subprocess with exit code 0!
     repo_root = Path(__file__).resolve().parent.parent
@@ -1076,3 +1079,158 @@ def test_train_m5_search_cli_defaults_and_help() -> None:
     assert "--n-candidates" in proc.stdout
     assert "--reanalyze-every" in proc.stdout
     assert "--safe-init-gain" in proc.stdout
+    assert "--save-milestones" in proc.stdout
+
+
+# ==============================================================================
+# 9. Scale-Invariant Replay Priority & Reanalyze Selection (Delicate vs High-Cost)
+# ==============================================================================
+def test_scale_invariant_replay_priority_and_reanalyze_selection() -> None:
+    """Delicate low-cost plant (`0.13 -> 0.01`, -92%) competes on equal footing with high-cost (`1000 -> 80`)."""
+    buf = SearchReplayBuffer(max_items=16)
+    assert buf.priority_floor >= 0.20
+
+    delicate = _build_real_hflash_replay_items(
+        n_units=1, dims=(12, 5, 2, 2), prefix_ticks=4, seed=13_000_001,
+        domain="hflash_mech", shape="mech", created_iter=1,
+        improvement=0.12, confidence=0.923, target_value=0.01, store_snapshot=True,
+    )[0]
+    delicate.orig_q = 0.13
+    delicate.best_q = 0.01
+    delicate.improvement_over_orig = 0.12
+
+    high_cost = _build_real_hflash_replay_items(
+        n_units=1, dims=(12, 5, 2, 2), prefix_ticks=4, seed=13_000_002,
+        domain="hflash_linear", shape="12x5", created_iter=1,
+        improvement=920.0, confidence=0.920, target_value=80.0, store_snapshot=True,
+    )[0]
+    high_cost.orig_q = 1000.0
+    high_cost.best_q = 80.0
+    high_cost.improvement_over_orig = 920.0
+
+    high_cost_modest = _build_real_hflash_replay_items(
+        n_units=1, dims=(12, 5, 2, 2), prefix_ticks=4, seed=13_000_003,
+        domain="hflash_linear", shape="12x5", created_iter=1,
+        improvement=200.0, confidence=0.20, target_value=800.0, store_snapshot=True,
+    )[0]
+    high_cost_modest.orig_q = 1000.0
+    high_cost_modest.best_q = 800.0
+    high_cost_modest.improvement_over_orig = 200.0
+
+    calm_confirm = _build_real_hflash_replay_items(
+        n_units=1, dims=(12, 5, 2, 2), prefix_ticks=4, seed=13_000_004,
+        domain="hflash_mech", shape="mech", created_iter=1,
+        improvement=0.0, confidence=0.50, target_value=0.02, store_snapshot=False,
+    )[0]
+    calm_confirm.orig_q = 0.02
+    calm_confirm.best_q = 0.02
+    calm_confirm.improvement_over_orig = 0.0
+
+    p_delicate = buf.item_priority(delicate, current_iter=2)
+    p_high = buf.item_priority(high_cost, current_iter=2)
+    p_calm = buf.item_priority(calm_confirm, current_iter=2)
+
+    assert math.isclose(delicate.rel_improvement, 0.12 / 0.13, rel_tol=1e-6)
+    assert math.isclose(high_cost.rel_improvement, 920.0 / 1000.0, rel_tol=1e-6)
+    # Within 2x (in fact ~1.00x!), eliminating the old ~80x bias against delicate plants!
+    ratio = max(p_delicate, p_high) / max(1e-9, min(p_delicate, p_high))
+    assert ratio < 2.0, f"Replay priority ratio {ratio:.2f}x (delicate={p_delicate:.4f}, high={p_high:.4f})"
+    assert ratio < 1.05
+    # Calm confirmation items remain well-represented above floor!
+    assert p_calm >= buf.priority_floor + 0.25
+
+    # Reanalyze selection must rank -92% delicate plant ABOVE -20% high-cost plant (even though 0.12 << 200)!
+    buf.add_many([high_cost_modest, delicate])
+    sel = buf.select_for_reanalyze(1, current_iter=6, min_age=3)
+    picked = [it for grp in sel.values() for it in grp]
+    assert len(picked) == 1
+    assert picked[0].item_id == delicate.item_id
+
+
+# ==============================================================================
+# 10. Auto-Save Lightweight Milestone Deploy Actors (`save_milestones`)
+# ==============================================================================
+def test_save_milestones_writes_deploy_only_actors_and_respects_disable_flag(tmp_path: Path) -> None:
+    """Verify `save_milestones=True` writes deploy-only `milestones/actor_iterXXXX.pt` passing deploy loader."""
+    from aio.m5_search.flywheel_eval import discover_run_checkpoints
+
+    def _stub_eval(ema_policy: M5Policy, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "pure_dev_only": True,
+            "frozen_eval_touched": False,
+            "eval_mode": kwargs.get("eval_mode", "screen"),
+            "steps": int(kwargs.get("steps", 16)),
+            "n_scale": float(kwargs.get("n_scale", 0.5)),
+            "dev_score": 0.5,
+            "dev_screen_score": 0.5,
+            "dev_full720_score": None,
+            "mean_loss": 1.0,
+            "mean_in_band_pct": 90.0,
+            "mean_safe_pct": 100.0,
+            "suite_losses": {"dev-linear-12x5": 1.0},
+        }
+
+    out_on = tmp_path / "run_milestones_on"
+    cfg_on = SearchDistillConfig(
+        out_dir=str(out_on),
+        size="tiny",
+        window=16,
+        patch=4,
+        refresh=4,
+        batch_size=2,
+        max_batch_24=2,
+        max_batch_48=2,
+        max_batch_mech=2,
+        max_batch_mech_heavy=2,
+        max_batch_comp=2,
+        max_batch_mother=2,
+        episode_steps=8,
+        max_prehistory=0,
+        use_work_order=False,
+        use_mother_graph=False,
+        n_candidates=4,
+        macro_len=2,
+        horizon_ticks=6,
+        n_forks_per_ep=1,
+        distill_updates=1,
+        distill_batch_size=2,
+        prefix_grad_len=4,
+        replay_capacity=16,
+        reanalyze_every=0,
+        iters=2,
+        seed=5099,
+        device="cpu",
+        save_every=1,
+        save_milestones=True,
+        eval_every=1,
+        full_eval_every=0,
+        final_full_eval=False,
+    )
+    engine_on = M5SearchDistillEngine(cfg_on, search_fn=_make_fake_search_fn(), eval_fn=_stub_eval)
+    engine_on.train()
+
+    ms_dir = out_on / "milestones"
+    assert ms_dir.is_dir()
+    discovered = discover_run_checkpoints(ms_dir)
+    assert [p.name for p in discovered] == ["actor_iter0001.pt", "actor_iter0002.pt"]
+
+    last_size = (out_on / "last.pt").stat().st_size
+    for ms_path in discovered:
+        loaded_pol, meta = load_m5_deploy_checkpoint(ms_path, device="cpu")
+        assert isinstance(loaded_pol, M5Policy)
+        assert meta["obs_contract"] == OBS_CONTRACT_V2_VERSION
+        # Lightweight deploy-only checkpoint: NO optimizer/wrapper/value_head states!
+        raw = torch.load(ms_path, map_location="cpu", weights_only=True)
+        assert "optimizer_state_dict" not in raw
+        assert "wrapper_state_dict" not in raw
+        assert "value_head_state_dict" not in raw
+        assert ms_path.stat().st_size < last_size
+
+    # Verify save_milestones=False creates no milestones directory
+    out_off = tmp_path / "run_milestones_off"
+    cfg_off = copy.deepcopy(cfg_on)
+    cfg_off.out_dir = str(out_off)
+    cfg_off.save_milestones = False
+    engine_off = M5SearchDistillEngine(cfg_off, search_fn=_make_fake_search_fn(), eval_fn=_stub_eval)
+    engine_off.train()
+    assert not (out_off / "milestones").exists()

@@ -152,6 +152,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--shift-decay-rho", type=float, default=0.85, help="Exponential decay factor rho for persistent shift search")
     ap.add_argument("--shift-len", type=int, default=12, help="Persistent shift horizon length L_shift in ticks")
     ap.add_argument("--guided-rollout-prob", type=float, default=0.75, help="Probability an episode executes search-guided persistent shift rollout")
+    ap.add_argument(
+        "--belief-grad-proposal",
+        "--use-belief-grad-proposal",
+        dest="use_belief_grad_proposal",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable training-only belief-averaged short-horizon differentiable Hflash gradient candidate proposals (default: False)",
+    )
+    ap.add_argument("--diff-grad-horizon", type=int, default=12, help="Short causal horizon H_grad for belief-averaged gradient proposals")
+    ap.add_argument("--diff-n-grad-steps", type=int, default=1, help="Number of local gradient refinement steps per belief-grad candidate")
+    ap.add_argument(
+        "--diff-step-scales",
+        type=str,
+        default="0.15,0.35,0.65",
+        help="Comma-separated step scales eta for belief-grad candidate slots (e.g. '0.15,0.35,0.65')",
+    )
 
     # Off-policy replay & periodic Reanalyze
     ap.add_argument("--replay-capacity", type=int, default=2048, help="Max items in prioritized SearchReplayBuffer")
@@ -165,7 +181,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--reanalyze-every", type=int, default=10, help="Periodic Reanalyze cadence in iterations (0 disables)")
     ap.add_argument("--reanalyze-batch", type=int, default=24, help="Number of stale items to Reanalyze per cycle")
     ap.add_argument("--reanalyze-min-age", type=int, default=3, help="Minimum iteration age before item is eligible for Reanalyze")
-    ap.add_argument("--priority-floor", type=float, default=0.15, help="Floor sampling priority preserving calm/normal states")
+    ap.add_argument("--priority-floor", type=float, default=0.25, help="Floor sampling priority preserving calm/normal states")
 
     # Improvement-weighted self-distillation & optimization
     ap.add_argument("--distill-updates", type=int, default=12, help="Off-policy distillation gradient updates per iteration")
@@ -188,6 +204,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--device", type=str, default="auto", choices=("auto", "cpu", "cuda", "mps"), help="Compute device")
     ap.add_argument("--log-every", type=int, default=1, help="Console log cadence in iterations")
     ap.add_argument("--save-every", type=int, default=25, help="Checkpoint save cadence in iterations")
+    ap.add_argument(
+        "--save-milestones",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Auto-save lightweight deploy-only milestones/actor_iterXXXX.pt at every eval_every",
+    )
     ap.add_argument("--eval-every", type=int, default=25, help="Pure-DEV fast-screening cadence in iterations (0 disables)")
     ap.add_argument("--full-eval-every", type=int, default=100, help="Full 720-step pure-DEV eval cadence (0 disables)")
     ap.add_argument("--eval-steps", type=int, default=384, help="Horizon steps for in-training DEV fast screening")
@@ -224,6 +246,15 @@ def _parse_eval_suites(raw: str) -> tuple[str, ...]:
     if unknown:
         raise ValueError(f"Unknown DEV eval suites: {unknown}; valid: {list(DEV_DIAG_SUITE_ORDER)}")
     return tuple(items)
+
+
+def _parse_step_scales(raw: str) -> tuple[float, ...]:
+    vals = [float(x.strip()) for x in str(raw).split(",") if x.strip()]
+    if not vals:
+        raise ValueError("diff-step-scales must contain at least one positive float")
+    if any(v <= 0.0 for v in vals):
+        raise ValueError(f"diff-step-scales values must be > 0, got {vals}")
+    return tuple(vals)
 
 
 def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConfig:
@@ -265,6 +296,10 @@ def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConf
         shift_decay_rho=float(args.shift_decay_rho),
         shift_len=int(args.shift_len),
         guided_rollout_prob=float(args.guided_rollout_prob),
+        use_belief_grad_proposal=bool(args.use_belief_grad_proposal),
+        diff_grad_horizon=int(args.diff_grad_horizon),
+        diff_n_grad_steps=int(args.diff_n_grad_steps),
+        diff_step_scales=_parse_step_scales(args.diff_step_scales),
         replay_capacity=int(args.replay_capacity),
         max_prefix_len=int(args.max_prefix_len),
         reanalyze_store_frac=float(args.reanalyze_store_frac),
@@ -291,6 +326,7 @@ def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConf
         device=str(args.device),
         log_every=int(args.log_every),
         save_every=int(args.save_every),
+        save_milestones=bool(args.save_milestones),
         eval_every=int(args.eval_every),
         eval_steps=int(args.eval_steps),
         eval_n_scale=float(args.eval_n_scale),

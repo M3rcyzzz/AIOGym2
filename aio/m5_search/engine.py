@@ -313,7 +313,12 @@ class SearchDistillConfig:
     persistent_shift: bool = True
     shift_decay_rho: float = 0.85
     shift_len: int = 12
+    orig_scale_floor: float = 0.05
     guided_rollout_prob: float = 0.75
+    use_belief_grad_proposal: bool = False
+    diff_grad_horizon: int = 12
+    diff_n_grad_steps: int = 1
+    diff_step_scales: tuple[float, ...] = (0.15, 0.35, 0.65)
 
     # Off-Policy Replay & Periodic Reanalyze
     replay_capacity: int = 2048
@@ -322,7 +327,7 @@ class SearchDistillConfig:
     reanalyze_every: int = 10
     reanalyze_batch_size: int = 24
     reanalyze_min_age: int = 3
-    priority_floor: float = 0.15
+    priority_floor: float = 0.25
 
     # Improvement-Weighted Self-Distillation + TwoHot Value Loss + EMA Trust Region
     distill_updates: int = 12
@@ -346,6 +351,7 @@ class SearchDistillConfig:
     device: str = "auto"
     log_every: int = 1
     save_every: int = 25
+    save_milestones: bool = True
     eval_every: int = 25
     eval_steps: int = 384
     eval_n_scale: float = 0.5
@@ -802,8 +808,13 @@ def _build_search_config(cfg: SearchDistillConfig, *, use_bf16: bool = False) ->
         "persistent_shift": bool(cfg.persistent_shift),
         "shift_decay_rho": float(cfg.shift_decay_rho),
         "shift_len": int(cfg.shift_len),
+        "orig_scale_floor": float(cfg.orig_scale_floor),
         "guard_mode": str(cfg.guard_mode),
         "use_bf16": bool(use_bf16),
+        "use_belief_grad_proposal": bool(cfg.use_belief_grad_proposal),
+        "diff_grad_horizon": int(cfg.diff_grad_horizon),
+        "diff_n_grad_steps": int(cfg.diff_n_grad_steps),
+        "diff_step_scales": tuple(float(x) for x in cfg.diff_step_scales),
     }
     try:
         accepted = {f.name for f in dc_fields(SearchConfig)}
@@ -1044,6 +1055,40 @@ def _finalize_search_ledger(ledger: Mapping[str, Any]) -> dict[str, Any]:
     return snap
 
 
+def _flush_pending_obs_to_cpu_ring(
+    pending_obs: list[ObsV2Step],
+    ring: deque[ObsV2Step],
+    max_len: int,
+) -> None:
+    """Batch-transfer buffered GPU `ObsV2Step`s to CPU ring once per fork anchor (zero per-tick D2H syncs)."""
+    if not pending_obs:
+        return
+    keep = pending_obs[-max_len:] if len(pending_obs) > max_len else pending_obs
+    stacked_cpu = obs_v2_step_to_cpu(stack_obs_v2_steps(keep, dim=0))
+    t_cnt = int(stacked_cpu.cv_feat.shape[0])
+    for t_i in range(t_cnt):
+        ring.append(
+            ObsV2Step(
+                cv_feat=stacked_cpu.cv_feat[t_i],
+                mv_feat=stacked_cpu.mv_feat[t_i],
+                dy_innov=stacked_cpu.dy_innov[t_i],
+                d2y_innov=stacked_cpu.d2y_innov[t_i],
+                du_innov=stacked_cpu.du_innov[t_i],
+                cv_mask=stacked_cpu.cv_mask[t_i],
+                mv_mask=stacked_cpu.mv_mask[t_i],
+                is_dv=stacked_cpu.is_dv[t_i],
+                is_flat=stacked_cpu.is_flat[t_i],
+                err_eff=stacked_cpu.err_eff[t_i],
+                viol_lo=stacked_cpu.viol_lo[t_i],
+                viol_hi=stacked_cpu.viol_hi[t_i],
+                log_stiff=stacked_cpu.log_stiff[t_i],
+                cv_weight=stacked_cpu.cv_weight[t_i],
+                mv_auth=stacked_cpu.mv_auth[t_i],
+            )
+        )
+    pending_obs.clear()
+
+
 @torch.no_grad()
 def _compute_ema_mu_at_fork(
     ema_policy: M5Policy,
@@ -1123,6 +1168,7 @@ class M5SearchDistillEngine:
         self.best_eval_path = self.out_dir / "best_eval.json"
         self.best_full720_ckpt_path = self.out_dir / "best_full720.pt"
         self.best_full720_eval_path = self.out_dir / "best_full720_eval.json"
+        self.milestones_dir = self.out_dir / "milestones"
 
         torch.manual_seed(int(cfg.seed))
         if self.device.type == "cuda":
@@ -1159,6 +1205,7 @@ class M5SearchDistillEngine:
         self.replay_buffer = SearchReplayBuffer(
             max_items=int(cfg.replay_capacity),
             priority_floor=float(cfg.priority_floor),
+            orig_scale_floor=float(cfg.orig_scale_floor),
         )
         self._py_rng = random.Random(int(cfg.seed) ^ 0x5EED1234)
         self._recent_val_ce: float = 10.0  # Starts high so bootstrap_weight ramps smoothly from 0
@@ -1273,6 +1320,25 @@ class M5SearchDistillEngine:
             json.dumps(_finalize_search_ledger(self.ledger), indent=2, allow_nan=False) + "\n",
         )
 
+    def save_milestone_actor(
+        self,
+        completed_step: int,
+        *,
+        extra_meta: Optional[Mapping[str, Any]] = None,
+    ) -> Path:
+        """Save lightweight deploy-only `milestones/actor_iter{step:04d}.pt` for flywheel evaluation."""
+        meta: dict[str, Any] = {"milestone": True}
+        if extra_meta is not None:
+            meta.update(dict(extra_meta))
+        milestone_path = self.milestones_dir / f"actor_iter{int(completed_step):04d}.pt"
+        _export_deploy_actor(
+            milestone_path,
+            self.ema_policy,
+            step_idx=int(completed_step),
+            extra_meta=meta,
+        )
+        return milestone_path
+
     # ------------------------------------------------------------------
     # Phase 1: Real-Hflash Rollout + Fork Search Collection
     # ------------------------------------------------------------------
@@ -1313,7 +1379,8 @@ class M5SearchDistillEngine:
 
         max_pre_buf = max(1, int(cfg.max_prefix_len))
         obs_v2_ring: deque[ObsV2Step] = deque(maxlen=max_pre_buf)
-        # Keep exact t=0..k_sim-1 traces for Bayesian sister-plant belief replay (tiny CPU memory!)
+        pending_obs_gpu: list[ObsV2Step] = []
+        # Keep exact t=0..k_sim-1 traces on `dev` during rollout and batch-copy to CPU only at fork anchors!
         exec_act_hist: list[torch.Tensor] = []
         true_obs_y_hist: list[torch.Tensor] = []
         valid_cv_hist: list[torch.Tensor] = []
@@ -1359,16 +1426,20 @@ class M5SearchDistillEngine:
                         calm=False,
                         unpermute=True,
                     )
-                    obs_v2_ring.append(obs_v2_step_to_cpu(obs_v2_p))
-                    exec_act_hist.append(a_send.detach().to(device="cpu", dtype=torch.float32).clone())
-                    true_obs_y_hist.append(obs_p["cv_value"].detach().to(device="cpu", dtype=torch.float32).clone())
+                    pending_obs_gpu.append(obs_v2_p)
+                    exec_act_hist.append(a_send.detach().to(device=dev, dtype=torch.float32))
+                    true_obs_y_hist.append(obs_p["cv_value"].detach().to(device=dev, dtype=torch.float32))
                     cv_dv_p = obs_p.get("cv_is_dv")
                     non_dv_p = (
-                        (cv_dv_p.detach().cpu() <= 0.5)
+                        (cv_dv_p.detach().to(device=dev) <= 0.5)
                         if isinstance(cv_dv_p, torch.Tensor)
-                        else torch.ones((b, ncv), dtype=torch.bool)
+                        else torch.ones((b, ncv), device=dev, dtype=torch.bool)
                     )
-                    valid_cv_p = (obs_p["cv_known"].detach().cpu() > 0.5) & (obs_p["cv_mask"].detach().cpu() > 0.5) & non_dv_p
+                    valid_cv_p = (
+                        (obs_p["cv_known"].detach().to(device=dev) > 0.5)
+                        & (obs_p["cv_mask"].detach().to(device=dev) > 0.5)
+                        & non_dv_p
+                    )
                     valid_cv_hist.append(valid_cv_p.to(dtype=torch.bool))
                     prev_req = clip_p
 
@@ -1386,8 +1457,8 @@ class M5SearchDistillEngine:
             ever_tripped = state.tripped.to(device=sim_dev, dtype=torch.bool).clone()
             ever_failed = state.fail.to(device=sim_dev, dtype=torch.bool).clone()
 
-            raw_op_sum = 0.0
-            live_step_cnt = 0
+            raw_op_sum_t = torch.zeros((), device=sim_dev, dtype=torch.float64)
+            live_step_cnt_t = torch.zeros((), device=sim_dev, dtype=torch.long)
 
             elite_macro_prev: Optional[torch.Tensor] = None
             bw = _call_bootstrap_weight(self.wrapper, self._recent_val_ce, float(cfg.max_bootstrap_weight))
@@ -1450,16 +1521,21 @@ class M5SearchDistillEngine:
                                 elite_macro_prev.index_select(0, idx_dev) if elite_macro_prev is not None else None
                             )
 
-                        # Build full t=0..k_sim-1 prefix tensors `(B_a, T_pre, ...)` for exact belief-set weighting
+                        # Build full t=0..k_sim-1 prefix tensors `(B_a, T_pre, ...)` on `dev` for exact belief-set weighting
                         if len(exec_act_hist) > 0:
-                            idx_cpu = torch.tensor(alive_list, dtype=torch.long)
-                            p_act = torch.stack(exec_act_hist, dim=1).index_select(0, idx_cpu)
-                            p_y = torch.stack(true_obs_y_hist, dim=1).index_select(0, idx_cpu)
-                            p_v = torch.stack(valid_cv_hist, dim=1).index_select(0, idx_cpu)
+                            if all_alive:
+                                p_act_dev = torch.stack(exec_act_hist, dim=1)
+                                p_y_dev = torch.stack(true_obs_y_hist, dim=1)
+                                p_v_dev = torch.stack(valid_cv_hist, dim=1)
+                            else:
+                                idx_dev_p = alive_indices.to(device=dev, dtype=torch.long)
+                                p_act_dev = torch.stack(exec_act_hist, dim=1).index_select(0, idx_dev_p)
+                                p_y_dev = torch.stack(true_obs_y_hist, dim=1).index_select(0, idx_dev_p)
+                                p_v_dev = torch.stack(valid_cv_hist, dim=1).index_select(0, idx_dev_p)
                         else:
-                            p_act = torch.zeros((len(alive_list), 0, nmv), dtype=torch.float32)
-                            p_y = torch.zeros((len(alive_list), 0, ncv), dtype=torch.float32)
-                            p_v = torch.zeros((len(alive_list), 0, ncv), dtype=torch.bool)
+                            p_act_dev = torch.zeros((len(alive_list), 0, nmv), device=dev, dtype=torch.float32)
+                            p_y_dev = torch.zeros((len(alive_list), 0, ncv), device=dev, dtype=torch.float32)
+                            p_v_dev = torch.zeros((len(alive_list), 0, ncv), device=dev, dtype=torch.bool)
 
                         fork_seed = int(_mix_hash(tkt.search_seed, iter_idx, ti, "fork_search") & 0x7FFFFFFF)
                         res = invoke_search_at_fork(
@@ -1476,9 +1552,9 @@ class M5SearchDistillEngine:
                             fork_tick=k_sim,
                             search_cfg=self.search_cfg,
                             unpaired_obs=unpaired_obs,
-                            prefix_exec_actions=p_act.to(device=dev),
-                            prefix_true_obs_y=p_y.to(device=dev),
-                            prefix_valid_cv=p_v.to(device=dev),
+                            prefix_exec_actions=p_act_dev,
+                            prefix_true_obs_y=p_y_dev,
+                            prefix_valid_cv=p_v_dev,
                             bootstrap_weight=bw,
                             elite_macro_prev=em_prev_srch,
                             device=dev,
@@ -1496,13 +1572,19 @@ class M5SearchDistillEngine:
                         else:
                             elite_macro_prev[alive_indices.to(device=dev, dtype=torch.long)] = em_out
 
+                        # Flush buffered GPU obs steps in ONE batched D2H transfer per fork anchor
+                        _flush_pending_obs_to_cpu_ring(pending_obs_gpu, obs_v2_ring, max_pre_buf)
+                        p_act = p_act_dev.detach().to(device="cpu", dtype=torch.float32)
+                        p_y = p_y_dev.detach().to(device="cpu", dtype=torch.float32)
+                        p_v = p_v_dev.detach().to(device="cpu", dtype=torch.bool)
+
                         # Public write-authority mask at fork tick `t_f`
                         auth_fork_all, _ = compute_public_write_auth_and_clip(
                             obs, torch.zeros((b, nmv), device=dev, dtype=torch.float32), device=dev, unbatched=False
                         )
                         auth_fork_cpu = auth_fork_all.detach().to(device="cpu", dtype=torch.bool)
                         prior_cpu = prior_b.detach().to(device="cpu", dtype=torch.float32)
-                        dt_cpu = dt_b.detach().to(device="cpu", dtype=torch.float32)
+                        dt_vals = dt_b.detach().to(device="cpu", dtype=torch.float32).tolist()
                         prev_req_cpu = prev_req.detach().to(device="cpu", dtype=torch.float32)
                         obs_v2_fork_cpu = obs_v2_step_to_cpu(obs_v2)
 
@@ -1512,19 +1594,19 @@ class M5SearchDistillEngine:
 
                         cand_t0_cpu = res.cand_actions_t0.detach().to(device="cpu", dtype=torch.float32)
                         cand_w_cpu = res.cand_weights.detach().to(device="cpu", dtype=torch.float32)
-                        conf_cpu = res.sample_confidence.detach().to(device="cpu", dtype=torch.float32)
-                        tval_cpu = res.target_value.detach().to(device="cpu", dtype=torch.float32)
+                        conf_vals = res.sample_confidence.detach().to(device="cpu", dtype=torch.float32).tolist()
+                        tval_vals = res.target_value.detach().to(device="cpu", dtype=torch.float32).tolist()
                         elite_cpu = res.elite_macro.detach().to(device="cpu", dtype=torch.float32)
-                        orig_q_cpu = res.orig_q.detach().to(device="cpu", dtype=torch.float32)
-                        best_q_cpu = res.best_q.detach().to(device="cpu", dtype=torch.float32)
-                        improv_cpu = res.improvement_over_orig.detach().to(device="cpu", dtype=torch.float32)
-                        bent_cpu = res.belief_entropy.detach().to(device="cpu", dtype=torch.float32)
+                        orig_q_list = res.orig_q.detach().to(device="cpu", dtype=torch.float32).tolist()
+                        best_q_list = res.best_q.detach().to(device="cpu", dtype=torch.float32).tolist()
+                        improv_list = res.improvement_over_orig.detach().to(device="cpu", dtype=torch.float32).tolist()
+                        bent_list = res.belief_entropy.detach().to(device="cpu", dtype=torch.float32).tolist()
 
                         for loc_i, orig_u in enumerate(alive_list):
-                            o_q = float(orig_q_cpu[loc_i].item())
-                            b_q = float(best_q_cpu[loc_i].item())
-                            imp = float(improv_cpu[loc_i].item())
-                            b_ent = float(bent_cpu[loc_i].item())
+                            o_q = float(orig_q_list[loc_i])
+                            b_q = float(best_q_list[loc_i])
+                            imp = float(improv_list[loc_i])
+                            b_ent = float(bent_list[loc_i])
                             if math.isfinite(o_q):
                                 orig_q_vals.append(o_q)
                             if math.isfinite(b_q):
@@ -1572,12 +1654,12 @@ class M5SearchDistillEngine:
                                 prefix_true_obs_y=p_y[loc_i].clone(),
                                 prefix_valid_cv=p_v[loc_i].clone(),
                                 prior=prior_cpu[orig_u].clone(),
-                                dt=float(dt_cpu[orig_u].item()),
+                                dt=float(dt_vals[orig_u]),
                                 auth_mask=auth_fork_cpu[orig_u].clone(),
                                 cand_actions_t0=cand_t0_cpu[loc_i].clone(),
                                 cand_weights=cand_w_cpu[loc_i].clone(),
-                                sample_confidence=float(conf_cpu[loc_i].item()),
-                                target_value=float(tval_cpu[loc_i].item()),
+                                sample_confidence=float(conf_vals[loc_i]),
+                                target_value=float(tval_vals[loc_i]),
                                 elite_macro=elite_cpu[loc_i].clone(),
                                 orig_q=o_q,
                                 best_q=b_q,
@@ -1657,19 +1739,23 @@ class M5SearchDistillEngine:
                     out.loss.float().nan_to_num(0.0, 0.0, 0.0).clamp(0.0, L_FAIL),
                     torch.zeros_like(out.loss, dtype=torch.float32),
                 )
-                raw_op_sum += float((raw_op_k * alive_pre_sim.float()).sum().item())
-                live_step_cnt += int(alive_pre_sim.sum().item())
+                raw_op_sum_t = raw_op_sum_t + (raw_op_k * alive_pre_sim.float()).to(torch.float64).sum()
+                live_step_cnt_t = live_step_cnt_t + alive_pre_sim.to(torch.long).sum()
 
-                obs_v2_ring.append(obs_v2_step_to_cpu(obs_v2))
-                exec_act_hist.append(exec_act.detach().to(device="cpu", dtype=torch.float32).clone())
-                true_obs_y_hist.append(obs["cv_value"].detach().to(device="cpu", dtype=torch.float32).clone())
+                pending_obs_gpu.append(obs_v2)
+                exec_act_hist.append(exec_act.detach().to(device=dev, dtype=torch.float32))
+                true_obs_y_hist.append(obs["cv_value"].detach().to(device=dev, dtype=torch.float32))
                 cv_dv_t = obs.get("cv_is_dv")
                 non_dv_t = (
-                    (cv_dv_t.detach().cpu() <= 0.5)
+                    (cv_dv_t.detach().to(device=dev) <= 0.5)
                     if isinstance(cv_dv_t, torch.Tensor)
-                    else torch.ones((b, ncv), dtype=torch.bool)
+                    else torch.ones((b, ncv), device=dev, dtype=torch.bool)
                 )
-                valid_cv_t = (obs["cv_known"].detach().cpu() > 0.5) & (obs["cv_mask"].detach().cpu() > 0.5) & non_dv_t
+                valid_cv_t = (
+                    (obs["cv_known"].detach().to(device=dev) > 0.5)
+                    & (obs["cv_mask"].detach().to(device=dev) > 0.5)
+                    & non_dv_t
+                )
                 valid_cv_hist.append(valid_cv_t.to(dtype=torch.bool))
 
                 obs_state = obs_state_next
@@ -1678,9 +1764,24 @@ class M5SearchDistillEngine:
         finally:
             policy.train(was_training)
 
+        ep_summary_vals = (
+            torch.stack(
+                (
+                    raw_op_sum_t,
+                    live_step_cnt_t.to(torch.float64),
+                    ever_tripped.to(torch.float64).mean(),
+                    ever_failed.to(torch.float64).mean(),
+                )
+            )
+            .detach()
+            .cpu()
+            .tolist()
+        )
+        raw_op_sum = float(ep_summary_vals[0])
+        live_step_cnt = int(round(ep_summary_vals[1]))
         mean_raw_op = raw_op_sum / float(max(1, live_step_cnt))
-        trip_rate = float(ever_tripped.float().mean().item())
-        fail_rate = float(ever_failed.float().mean().item())
+        trip_rate = float(ep_summary_vals[2])
+        fail_rate = float(ep_summary_vals[3])
         mean_orig_q = sum(orig_q_vals) / float(len(orig_q_vals)) if orig_q_vals else 0.0
         mean_best_q = sum(best_q_vals) / float(len(best_q_vals)) if best_q_vals else 0.0
         mean_improv = sum(improv_vals) / float(len(improv_vals)) if improv_vals else 0.0
@@ -1775,10 +1876,10 @@ class M5SearchDistillEngine:
 
         self.optimizer.zero_grad(set_to_none=True)
 
-        acc_total = 0.0
-        acc_pi = 0.0
-        acc_val = 0.0
-        acc_ema = 0.0
+        acc_total_t = torch.zeros((), device=dev, dtype=torch.float64)
+        acc_pi_t = torch.zeros((), device=dev, dtype=torch.float64)
+        acc_val_t = torch.zeros((), device=dev, dtype=torch.float64)
+        acc_ema_t = torch.zeros((), device=dev, dtype=torch.float64)
         any_grad_term = False
 
         for _shape_key, grp_items in shape_groups.items():
@@ -1807,14 +1908,19 @@ class M5SearchDistillEngine:
             ord_items = [grp_items[i] for i in ordered_idxs]
             b_grp, nmv = mu_pred.shape
 
-            # Pad candidate dim cleanly to max K within this shape group
+            # Pad candidate dim cleanly on CPU then perform ONE H2D transfer per group
             k_max = max(int(it.cand_actions_t0.shape[0]) for it in ord_items)
-            cand_act = torch.zeros((b_grp, k_max, nmv), device=dev, dtype=torch.float32)
-            cand_w = torch.zeros((b_grp, k_max), device=dev, dtype=torch.float32)
+            cand_act_cpu = torch.zeros((b_grp, k_max, nmv), dtype=torch.float32)
+            cand_w_cpu = torch.zeros((b_grp, k_max), dtype=torch.float32)
+            grp_has_active_conf = False
             for row_i, it in enumerate(ord_items):
                 ki = int(it.cand_actions_t0.shape[0])
-                cand_act[row_i, :ki] = it.cand_actions_t0.to(device=dev, dtype=torch.float32)
-                cand_w[row_i, :ki] = it.cand_weights.to(device=dev, dtype=torch.float32)
+                cand_act_cpu[row_i, :ki] = it.cand_actions_t0
+                cand_w_cpu[row_i, :ki] = it.cand_weights
+                if float(it.sample_confidence) > 0.0 and bool(it.auth_mask.any().item()):
+                    grp_has_active_conf = True
+            cand_act = cand_act_cpu.to(device=dev, dtype=torch.float32)
+            cand_w = cand_w_cpu.to(device=dev, dtype=torch.float32)
 
             auth_f = torch.stack([it.auth_mask for it in ord_items], dim=0).to(device=dev, dtype=torch.float32)
             auth_denom = auth_f.sum(dim=-1).clamp_min(1.0)
@@ -1827,9 +1933,9 @@ class M5SearchDistillEngine:
                 [float(it.target_value) for it in ord_items], device=dev, dtype=torch.float32
             )
 
-            # 1. Unified Improvement-Weighted Policy Loss (FP32 SmoothL1, beta=0.1)
+            # 1. Unified Improvement-Weighted Policy Loss (FP32 SmoothL1)
             loss_pi_grp: Optional[torch.Tensor] = None
-            if total_conf > 1e-8 and float(eff_conf.sum().item()) > 0.0:
+            if total_conf > 1e-8 and grp_has_active_conf:
                 mu_exp = mu_pred.unsqueeze(1).expand_as(cand_act)
                 elem_huber = F.smooth_l1_loss(
                     mu_exp, cand_act, reduction="none", beta=float(cfg.huber_beta)
@@ -1837,7 +1943,7 @@ class M5SearchDistillEngine:
                 d_bk = (elem_huber * auth_f[:, None, :]).sum(dim=-1) / auth_denom[:, None]  # (B_grp, K)
                 weighted_d = (cand_w * d_bk).sum(dim=-1)  # (B_grp,)
                 loss_pi_grp = (eff_conf * weighted_d).sum() / max(total_conf, 1e-6)
-                acc_pi += float(loss_pi_grp.detach().item())
+                acc_pi_t = acc_pi_t + loss_pi_grp.detach().to(torch.float64)
 
             # 2. Gentle EMA Trust-Region Anchor (FP32, active whenever policy loss has nonzero confidence)
             loss_ema_grp: Optional[torch.Tensor] = None
@@ -1847,7 +1953,7 @@ class M5SearchDistillEngine:
                 )
                 ema_sq = ((mu_pred - mu_ema.detach()).pow(2) * auth_f).sum(dim=-1) / auth_denom
                 loss_ema_grp = (ema_sq * has_auth).sum() / float(max(1, total_has_auth))
-                acc_ema += float(loss_ema_grp.detach().item())
+                acc_ema_t = acc_ema_t + loss_ema_grp.detach().to(torch.float64)
 
             # 3. DreamerV3 Symlog TwoHot Value Loss (FP32)
             loss_v_grp: Optional[torch.Tensor] = None
@@ -1856,7 +1962,7 @@ class M5SearchDistillEngine:
                 lv_raw = value_head.loss(v_logits, target_val)
                 scale = float(b_grp) / float(max(1, total_n))
                 loss_v_grp = lv_raw * scale
-                acc_val += float(loss_v_grp.detach().item())
+                acc_val_t = acc_val_t + loss_v_grp.detach().to(torch.float64)
 
             # Combine active loss terms strictly in FP32
             terms: list[torch.Tensor] = []
@@ -1871,10 +1977,16 @@ class M5SearchDistillEngine:
                 grp_total = terms[0]
                 for t_extra in terms[1:]:
                     grp_total = grp_total + t_extra
-                acc_total += float(grp_total.detach().item())
+                acc_total_t = acc_total_t + grp_total.detach().to(torch.float64)
                 if grp_total.requires_grad:
                     grp_total.backward()
                     any_grad_term = True
+
+        acc_vals = torch.stack((acc_total_t, acc_pi_t, acc_val_t, acc_ema_t)).detach().cpu().tolist()
+        acc_total = float(acc_vals[0])
+        acc_pi = float(acc_vals[1])
+        acc_val = float(acc_vals[2])
+        acc_ema = float(acc_vals[3])
 
         trainable = self._trainable_params()
         params_with_grad = [p for p in trainable if p.grad is not None]
@@ -2126,6 +2238,8 @@ class M5SearchDistillEngine:
                 # ALWAYS save resumable last.pt + clean deploy actor.pt BEFORE any periodic DEV eval!
                 if need_periodic_save:
                     self.save_checkpoint(completed_step)
+                if bool(cfg.save_milestones) and (run_screen_eval or run_full_eval):
+                    self.save_milestone_actor(completed_step)
 
                 did_eval_update = False
                 if run_screen_eval:
