@@ -451,3 +451,304 @@ def test_research_site_live_curves_bilingual_and_dist_integrity():
     import re
     for asset_ref in re.findall(r'(?:src|href)="\./(assets/[^"]+)"', index_html):
         assert (dist_dir / asset_ref).is_file(), f"Missing built asset: {asset_ref}"
+
+
+def test_sanitize_json_and_all_probes_handle_nan_inf_strict_json(tmp_path):
+    """All remote probes (worker/WSL2, --worker-probe, Windows, Colab) sanitize NaN/Inf before allow_nan=False."""
+    now = 1_797_960_000.0
+
+    # 1. Direct _sanitize_json recursive test (preserves bools, ints, finite floats, strings, None)
+    dirty = {
+        "ok_int": 7,
+        "ok_bool": True,
+        "ok_float": 1.25,
+        "nan": float("nan"),
+        "pos_inf": float("inf"),
+        "neg_inf": float("-inf"),
+        "nested": [{"x": float("nan"), "y": (float("inf"), 3.5, False, None, "abc")}],
+    }
+    cleaned = ts._sanitize_json(dirty)
+    assert cleaned["ok_int"] == 7 and cleaned["ok_bool"] is True and cleaned["ok_float"] == 1.25
+    assert cleaned["nan"] is None and cleaned["pos_inf"] is None and cleaned["neg_inf"] is None
+    assert cleaned["nested"] == [{"x": None, "y": [None, 3.5, False, None, "abc"]}]
+    raw_clean = json.dumps(cleaned, allow_nan=False)
+    assert "NaN" not in raw_clean and "Infinity" not in raw_clean
+
+    # 2. Populate a runs root containing BOTH an old run with NaN/Inf fields (like guomao's historical runs)
+    #    and a fresh M.5 run with nested m5_cfg/train_cfg config.json + NaN in metrics/eval_history/best_eval
+    old_dir = tmp_path / "dense-apc-v31-27m"
+    old_dir.mkdir()
+    (old_dir / "run.sh").write_text("python -m aio.dense_train --hours 48\n", encoding="utf-8")
+    (old_dir / "metrics.jsonl").write_text(
+        '{"iter": 1, "unpub_sgn": NaN, "blind_sgn": Infinity, "logk_mae": -Infinity, "elapsed_min": 1.5}\n',
+        encoding="utf-8",
+    )
+
+    m5_dir = tmp_path / "AIO-M.5.25M.Medium-glr-lg-v2-s5001"
+    m5_dir.mkdir()
+    (m5_dir / "config.json").write_text(
+        '{"model_name": "AIO M.5.25M.PureNeural", "bad_float": NaN, '
+        '"m5_cfg": {"size": "medium", "temporal_mode": "gated_linear", "pair_mem_mode": "learned_gated"}, '
+        '"train_cfg": {"iters": 1200, "seed": 5001, "lr_inf": Infinity}}',
+        encoding="utf-8",
+    )
+    (m5_dir / "metrics.jsonl").write_text(
+        '{"step": 1, "iter": 1, "mean_raw_op": 190.5, "loss_total": 0.45, "aux_loss": NaN, "kl_ema": 0.01, "grad_norm": Infinity, "step_s": 50.0, "elapsed_s": 50.0}\n'
+        '{"step": 2, "iter": 2, "mean_raw_op": 175.0, "loss_total": 0.41, "aux_sign_acc": 0.52, "kl_ema": 0.012, "grad_norm": 0.8, "step_s": 48.0, "elapsed_s": 98.0}\n',
+        encoding="utf-8",
+    )
+    (m5_dir / "eval_history.jsonl").write_text(
+        '{"step": 2, "eval_mode": "screen", "dev_score": -1.5, "mean_loss": 6.2, "weird_inf": -Infinity}\n',
+        encoding="utf-8",
+    )
+    (m5_dir / "best_eval.json").write_text(
+        '{"step": 2, "dev_eval": {"eval_mode": "screen", "dev_score": -1.5, "extra_nan": NaN}}',
+        encoding="utf-8",
+    )
+    (m5_dir / "heartbeat.json").write_text(
+        '{"gpu": {"gpu_name": "NVIDIA GeForce RTX 5090 Laptop GPU", "temp_c": NaN, "power_w": 172.5, "util_pct": 99.0, "mem_used_mb": 9500.0, "mem_total_mb": 24463.0}}',
+        encoding="utf-8",
+    )
+    os.utime(m5_dir / "metrics.jsonl", (now - 10, now - 10))
+
+    # (a) Linux/WSL2 worker probe (also executed by `--worker-probe`)
+    w_script = ts._worker_probe_script(runs_roots=[str(tmp_path)])
+    w_res = subprocess.run(["bash", "-s"], input=w_script, text=True, capture_output=True, check=True)
+    w_line = w_res.stdout.strip().splitlines()[-1]
+    assert "NaN" not in w_line and "Infinity" not in w_line
+    w_payload = json.loads(w_line)
+    w_by = {j["job"]: j for j in w_payload["jobs"]}
+    assert "dense-apc-v31-27m" in w_by and "AIO-M.5.25M.Medium-glr-lg-v2-s5001" in w_by
+    assert w_by["dense-apc-v31-27m"]["metrics"][0]["unpub_sgn"] is None
+    assert w_by["dense-apc-v31-27m"]["metrics"][0]["blind_sgn"] is None
+    assert w_by["dense-apc-v31-27m"]["metrics"][0]["logk_mae"] is None
+    rec_m5 = dict(w_by["AIO-M.5.25M.Medium-glr-lg-v2-s5001"], running=True, proc_started=now - 120)
+    item = ts._worker_run_status("guomao", rec_m5, keep_h=24.0, now=now)
+    assert item is not None
+    assert item["state"] == "running"
+    assert item["rows"] == 2 and item["total"] == 1200
+    assert item["label"] == "AIO M.5.25M.PureNeural · gated_linear + learned_gated · seed 5001"
+    assert item["label_zh"] == "AIO M.5.25M.PureNeural · gated_linear + learned_gated · 种子 5001"
+    assert item["hardware"]["host_tier"] == "worker"
+    assert item["hardware"]["vram_total_gb"] == 23.9
+    assert len(item["curves"]["train"]) == 2
+    assert len(item["curves"]["eval"]) == 1
+    json.dumps(item, allow_nan=False)
+
+    # (b) Windows probe executed directly via Python stdin (same transport as poll_worker('baolong'))
+    win_script = ts._windows_probe_py([str(tmp_path)])
+    win_res = subprocess.run([sys.executable, "-"], input=win_script, text=True, capture_output=True, check=True)
+    win_line = win_res.stdout.strip().splitlines()[-1]
+    assert "NaN" not in win_line and "Infinity" not in win_line
+    win_payload = json.loads(win_line)
+    win_by = {j["job"]: j for j in win_payload["jobs"]}
+    assert "AIO-M.5.25M.Medium-glr-lg-v2-s5001" in win_by
+    assert win_by["AIO-M.5.25M.Medium-glr-lg-v2-s5001"]["metrics"][0]["aux_loss"] is None
+    assert win_by["AIO-M.5.25M.Medium-glr-lg-v2-s5001"]["config"]["bad_float"] is None
+
+    # (c) Colab probe executed via Python stdin with NaN/Inf files
+    c_script = ts._colab_probe_script(runs_roots=[str(tmp_path)])
+    c_res = subprocess.run([sys.executable, "-"], input=c_script, text=True, capture_output=True, check=True)
+    assert "NaN" not in c_res.stdout and "Infinity" not in c_res.stdout
+    c_payload = ts.parse_colab_probe_output(c_res.stdout)
+    c_by = {j["job"]: j for j in c_payload["jobs"]}
+    assert "AIO-M.5.25M.Medium-glr-lg-v2-s5001" in c_by
+    assert c_by["AIO-M.5.25M.Medium-glr-lg-v2-s5001"]["metrics"][0]["aux_loss"] is None
+
+
+def test_windows_worker_probe_uses_stdin_with_tiny_cmdline(monkeypatch):
+    """poll_worker('baolong') sends _windows_probe_py over stdin via '<win_py> -' so cmdline stays < 512 chars."""
+    now = 1_797_960_000.0
+    captured = []
+
+    fake_payload = {
+        "now": now,
+        "train_modules": list(ts.TRAIN_MODULES),
+        "gpu": {
+            "gpu_name": "NVIDIA GeForce RTX 4090 Laptop GPU",
+            "temp_c": 52.0,
+            "power_w": 125.0,
+            "util_pct": 92.0,
+            "mem_used_mb": 9900.0,
+            "mem_total_mb": 16376.0,
+        },
+        "jobs": [
+            {
+                "job": "AIO-M.5.8M.Arm1-gru-fixed-v2-s5001",
+                "spec": {"cmd": [], "started": now - 400},
+                "standalone": True,
+                "running": True,
+                "proc_started": now - 400,
+                "exit": None,
+                "heartbeat": {
+                    "gpu": {
+                        "gpu_name": "NVIDIA GeForce RTX 4090 Laptop GPU",
+                        "temp_c": 52.0,
+                        "power_w": 125.0,
+                        "util_pct": 92.0,
+                        "mem_used_mb": 9900.0,
+                        "mem_total_mb": 16376.0,
+                    }
+                },
+                "gpu_info": {
+                    "gpu_name": "NVIDIA GeForce RTX 4090 Laptop GPU",
+                    "temp_c": 52.0,
+                    "power_w": 125.0,
+                    "util_pct": 92.0,
+                    "mem_used_mb": 9900.0,
+                    "mem_total_mb": 16376.0,
+                },
+                "config": {
+                    "model_name": "AIO M.5.8M.PureNeural",
+                    "m5_cfg": {"size": "small", "temporal_mode": "gru_ms", "pair_mem_mode": "fixed_stats"},
+                    "train_cfg": {"iters": 1200, "seed": 5001},
+                },
+                "ledger": None,
+                "metrics": [
+                    {"step": 3, "iter": 3, "mean_raw_op": 183.2, "loss_total": 0.44, "step_s": 98.8, "elapsed_s": 306.4},
+                    {"step": 4, "iter": 4, "mean_raw_op": 136.3, "loss_total": 0.40, "step_s": 75.2, "elapsed_s": 381.5},
+                ],
+                "metrics_mtime": now - 15,
+                "train_curve": [
+                    {"step": 3, "op_cost": 183.2, "op_ema": 183.2, "loss_total": 0.44, "trip_rate": 0.0, "aux_sign_acc": 0.45, "kl_ema": 0.0002, "grad_norm": 0.63, "step_s": 98.8},
+                    {"step": 4, "op_cost": 136.3, "op_ema": 178.5, "loss_total": 0.40, "trip_rate": 0.0, "aux_sign_acc": 0.39, "kl_ema": 0.0006, "grad_norm": 0.60, "step_s": 75.2},
+                ],
+                "eval_curve": [],
+                "eval_rows": [],
+                "best_eval": None,
+            }
+        ],
+    }
+
+    def fake_run(cmd, **kwargs):
+        captured.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(fake_payload, allow_nan=False) + "\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    runs = ts.poll_worker("baolong", keep_h=24.0, now=now)
+    assert len(captured) == 1
+    cmd, kwargs = captured[0]
+
+    # Command line stays tiny (< 512 chars), avoiding Windows cmd.exe 8191-char limit
+    remote_cmd = cmd[-1]
+    full_cmdline = " ".join(cmd)
+    assert remote_cmd == r"D:\codebase\AIOGym2\.venv\Scripts\python.exe -"
+    assert len(remote_cmd) < 128
+    assert len(full_cmdline) < 512
+    assert "base64" not in full_cmdline
+
+    # Probe script is sent cleanly over stdin and compiles without syntax errors
+    stdin_script = kwargs.get("input")
+    assert isinstance(stdin_script, str) and len(stdin_script) > 1000
+    assert "_sanitize_json" in stdin_script
+    assert "stdin" not in kwargs
+    compile(stdin_script, "windows_probe_stdin.py", "exec")
+
+    # Parsed M.5 run and RTX 4090 hardware telemetry are intact
+    assert len(runs) == 1
+    r = runs[0]
+    assert r["name"] == "AIO-M.5.8M.Arm1-gru-fixed-v2-s5001"
+    assert r["state"] == "running"
+    assert r["rows"] == 4 and r["total"] == 1200
+    assert r["label"] == "AIO M.5.8M.PureNeural · gru_ms + fixed_stats · seed 5001"
+    assert r["hardware"]["gpu_name"] == "NVIDIA GeForce RTX 4090 Laptop GPU"
+    assert r["hardware"]["host_tier"] == "worker"
+    assert r["hardware"]["gpu_util_pct"] == 92.0
+    assert r["hardware"]["vram_total_gb"] == 16.0
+    assert len(r["curves"]["train"]) == 2
+    json.dumps(runs, allow_nan=False)
+
+
+def test_guomao_stale_worker_probe_fallback_sanitizes_and_preserves_g4_priority(tmp_path, monkeypatch):
+    """When guomao's remote --worker-probe fails with NaN or stale train_modules, fallback succeeds and G4 stays first."""
+    monkeypatch.setattr(ts, "ROOT", tmp_path)
+    now = 1_797_960_000.0
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        if len(calls) == 1:
+            # Simulate stale /root/AIOGym2 crashing with NaN error on --worker-probe
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr="ValueError: Out of range float values are not JSON compliant: nan"
+            )
+        # Fallback bash -s receives sanitized _worker_probe_script()
+        assert "bash -s" in cmd[-1]
+        assert "_sanitize_json" in (kwargs.get("input") or "")
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({
+                "now": now,
+                "train_modules": list(ts.TRAIN_MODULES),
+                "gpu": {"gpu_name": "NVIDIA GeForce RTX 5090 Laptop GPU", "util_pct": 99.0, "mem_used_mb": 9501.0, "mem_total_mb": 24463.0, "power_w": 172.8, "temp_c": 74.3},
+                "jobs": [{
+                    "job": "AIO-M.5.25M.Medium-glr-lg-v2-s5001",
+                    "spec": {"cmd": ["python", "scripts/train_m5.py", "--iters", "1200"], "started": now - 300},
+                    "running": True,
+                    "proc_started": now - 300,
+                    "exit": None,
+                    "heartbeat": {"gpu": {"gpu_name": "NVIDIA GeForce RTX 5090 Laptop GPU", "util_pct": 99.0, "mem_used_mb": 9501.0, "mem_total_mb": 24463.0, "power_w": 172.8, "temp_c": 74.3}},
+                    "gpu_info": {"gpu_name": "NVIDIA GeForce RTX 5090 Laptop GPU", "util_pct": 99.0, "mem_used_mb": 9501.0, "mem_total_mb": 24463.0, "power_w": 172.8, "temp_c": 74.3},
+                    "config": {"model_name": "AIO M.5.25M.PureNeural", "m5_cfg": {"size": "medium", "temporal_mode": "gated_linear", "pair_mem_mode": "learned_gated"}, "train_cfg": {"iters": 1200, "seed": 5001}},
+                    "metrics": [{"step": 8, "iter": 8, "mean_raw_op": 146.0, "loss_total": 0.42, "step_s": 62.2, "elapsed_s": 490.0}],
+                    "metrics_mtime": now - 10,
+                    "train_curve": [{"step": 8, "op_cost": 146.0, "op_ema": 146.0, "loss_total": 0.42, "trip_rate": 0.0, "aux_sign_acc": 0.43, "kl_ema": 0.005, "grad_norm": 0.44, "step_s": 62.2}],
+                    "eval_curve": [],
+                    "eval_rows": [],
+                    "best_eval": None,
+                }],
+            }, allow_nan=False) + "\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    guomao_runs = ts.poll_worker("guomao", keep_h=24.0, now=now)
+    assert len(calls) == 2
+    assert len(guomao_runs) == 1
+    assert guomao_runs[0]["name"] == "AIO-M.5.25M.Medium-glr-lg-v2-s5001"
+    assert guomao_runs[0]["hardware"]["host_tier"] == "worker"
+
+    # Verify Blackwell G4 flagship still sorts ahead of both guomao (RTX 5090) and baolong (RTX 4090)
+    g4_run = {
+        "name": "m5_arm2_small_glr_lg_v2_s5001",
+        "job": "colab:g4-main:m5_arm2_small_glr_lg_v2_s5001",
+        "host": "colab:g4-main",
+        "session": "g4-main",
+        "state": "running",
+        "rows": 20,
+        "total": 1200,
+        "started": int(now - 600),
+        "trainer": "m5",
+        "hardware": {"gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition", "host_tier": "flagship_g4", "gpu_util_pct": 95.0, "vram_used_gb": 35.8, "vram_total_gb": 95.6},
+        "curves": {"train": [{"step": 20, "op_cost": 100.0, "op_ema": 100.0}], "eval": []},
+    }
+    baolong_run = {
+        "name": "AIO-M.5.8M.Arm1-gru-fixed-v2-s5001",
+        "job": "baolong:AIO-M.5.8M.Arm1-gru-fixed-v2-s5001",
+        "host": "baolong",
+        "state": "running",
+        "rows": 4,
+        "total": 1200,
+        "started": int(now - 100),  # started MORE recently than G4
+        "trainer": "m5",
+        "hardware": {"gpu_name": "NVIDIA GeForce RTX 4090 Laptop GPU", "host_tier": "worker", "gpu_util_pct": 92.0, "vram_used_gb": 9.7, "vram_total_gb": 16.0},
+        "curves": {"train": [{"step": 4, "op_cost": 136.3, "op_ema": 136.3}], "eval": []},
+    }
+    fleet = ts.collect(
+        now=now,
+        workers="guomao,baolong",
+        colab_sessions="g4-main",
+        cache_path=tmp_path / "cache.json",
+        poll_fn=lambda h, **kw: guomao_runs if h == "guomao" else [baolong_run],
+        colab_poll_fn=lambda s, **kw: [g4_run],
+    )
+    assert [r["name"] for r in fleet["runs"]] == [
+        "m5_arm2_small_glr_lg_v2_s5001",
+        "AIO-M.5.8M.Arm1-gru-fixed-v2-s5001",
+        "AIO-M.5.25M.Medium-glr-lg-v2-s5001",
+    ]
+    assert fleet["runs"][0]["hardware"]["host_tier"] == "flagship_g4"
+    encoded = json.dumps(fleet, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    assert len(encoded) < 150_000
+

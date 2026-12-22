@@ -12,7 +12,7 @@ entries if a host is temporarily unreachable. --push writes the file into the li
 a temporary name, then a rename), so the page shows it without a new release; a deploy carries the live copy into the
 new release.
 """
-import argparse, base64, json, math, os, re, shlex, shutil, subprocess, sys, time
+import argparse, json, math, os, re, shlex, shutil, subprocess, sys, time
 from datetime import datetime
 from pathlib import Path
 
@@ -86,6 +86,30 @@ def _rfloat(x, ndigits=4):
     return round(v, ndigits) if v is not None else None
 
 
+def _sanitize_json(obj):
+    """Recursively convert non-finite floats (NaN/Inf/-Inf) to None for RFC-8259 JSON."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
+def _cfg_get(cfg, key):
+    """Read a config key from top-level config.json or nested M.5 train_cfg/m5_cfg blocks."""
+    if not isinstance(cfg, dict):
+        return None
+    if cfg.get(key) is not None:
+        return cfg.get(key)
+    for sub in ('train_cfg', 'm5_cfg'):
+        sc = cfg.get(sub)
+        if isinstance(sc, dict) and sc.get(key) is not None:
+            return sc.get(key)
+    return None
+
+
 def _is_train_cmd(cmd):
     toks = words(cmd) if isinstance(cmd, str) else [str(t) for t in (cmd or ())]
     cleaned = [t.strip('\'"`;|&') for t in toks]
@@ -117,10 +141,11 @@ def _is_m5_cmd(cmd):
 def _is_m5_run(name, cmd=None, rows=None, config=None, ledger=None):
     if cmd and _is_m5_cmd(cmd):
         return True
-    if isinstance(config, dict) and any(
-        k in config for k in ('temporal_mode', 'pair_mem_mode', 'use_aux_sysid', 'use_work_order', 'eval_suites')
-    ):
-        return True
+    if isinstance(config, dict):
+        if 'm5_cfg' in config or any(
+            _cfg_get(config, k) is not None for k in ('temporal_mode', 'pair_mem_mode', 'use_aux_sysid', 'use_work_order', 'eval_suites')
+        ):
+            return True
     if isinstance(ledger, dict) and str(ledger.get('schema') or '').startswith('aio-m5-'):
         return True
     for r in (rows or ()):
@@ -137,28 +162,29 @@ def _parse_m5_label(name, cmd=None, config=None):
     toks = words(cmd) if cmd else []
     raw_name = str(name or '').strip()
     parts = [p.lower() for p in re.split(r'[_\-]+', raw_name) if p]
+    dot_parts = [p.lower() for p in re.split(r'[._\-]+', raw_name) if p]
 
     model_name = cfg.get('model_name') if isinstance(cfg.get('model_name'), str) and cfg.get('model_name').strip() else None
 
-    size = str(cfg.get('size') or '').strip().lower() or None
+    size = str(_cfg_get(cfg, 'size') or '').strip().lower() or None
     if not size and toks:
         s_flag = flag(toks, '--size', str)
         if s_flag:
             size = s_flag.strip().lower()
     if not size:
         for sz in ('tiny', 'small', 'medium', 'large'):
-            if sz in parts:
+            if sz in parts or sz in dot_parts:
                 size = sz
                 break
     if not size:
-        if any(p in ('8m', '7.8m') for p in parts):
+        if any(p in ('8m', '7.8m') for p in parts) or '8m' in dot_parts:
             size = 'small'
-        elif any(p in ('25m', '25.2m') for p in parts):
+        elif any(p in ('25m', '25.2m') for p in parts) or '25m' in dot_parts:
             size = 'medium'
-        elif any(p in ('60m', '61m', '60.6m') for p in parts):
+        elif any(p in ('60m', '61m', '60.6m') for p in parts) or any(p in ('60m', '61m') for p in dot_parts):
             size = 'large'
 
-    temporal = str(cfg.get('temporal_mode') or '').strip().lower() or None
+    temporal = str(_cfg_get(cfg, 'temporal_mode') or '').strip().lower() or None
     if not temporal and toks:
         t_flag = flag(toks, '--temporal-mode', str)
         if t_flag:
@@ -169,7 +195,7 @@ def _parse_m5_label(name, cmd=None, config=None):
         elif 'gru_ms' in raw_name.lower() or 'gru' in parts:
             temporal = 'gru_ms'
 
-    pair_mem = str(cfg.get('pair_mem_mode') or '').strip().lower() or None
+    pair_mem = str(_cfg_get(cfg, 'pair_mem_mode') or '').strip().lower() or None
     if not pair_mem and toks:
         p_flag = flag(toks, '--pair-mem-mode', str)
         if p_flag:
@@ -181,8 +207,9 @@ def _parse_m5_label(name, cmd=None, config=None):
             pair_mem = 'fixed_stats'
 
     seed = None
-    if _finite(cfg.get('seed')):
-        seed = int(cfg['seed'])
+    cfg_seed = _cfg_get(cfg, 'seed')
+    if _finite(cfg_seed):
+        seed = int(cfg_seed)
     elif toks:
         try:
             sf = flag(toks, '--seed', int)
@@ -383,7 +410,7 @@ def _total_rows(cmd, config=None):
             return None if v >= 10**8 else v
     if isinstance(config, dict):
         for k in ('iters', 'rows', 'max_iters'):
-            v = config.get(k)
+            v = _cfg_get(config, k)
             if _finite(v) and 0 < int(v) < 10**8:
                 return int(v)
     return None
@@ -1200,6 +1227,8 @@ def _thin_train_curve(pts, max_points):
 
 def _enforce_payload_budget(data, max_bytes=PAYLOAD_BUDGET_BYTES):
     """Guarantee strict-JSON payload stays compact (< 150 KB) even with many concurrent runs."""
+    data = _sanitize_json(data)
+
     def _size():
         return len(json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8'))
 
@@ -1418,6 +1447,15 @@ def _sf(x):
             return None
     return None
 
+def _sanitize_json(obj):
+    if isinstance(obj, float):
+        return obj if _math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
 def _is_train_toks(toks, train_mods):
     cleaned = [str(t).strip('\'"`;|&') for t in (toks or ())]
     if any(m in cleaned for m in train_mods):
@@ -1447,8 +1485,12 @@ def _extract_out_flags(toks):
     return vals
 
 def _looks_m5_dir(d, tail_rows, cfg, ledger):
-    if isinstance(cfg, dict) and any(k in cfg for k in ('temporal_mode', 'pair_mem_mode', 'use_aux_sysid', 'use_work_order')):
-        return True
+    if isinstance(cfg, dict):
+        if 'm5_cfg' in cfg or any(k in cfg for k in ('temporal_mode', 'pair_mem_mode', 'use_aux_sysid', 'use_work_order')):
+            return True
+        tc = cfg.get('train_cfg')
+        if isinstance(tc, dict) and any(k in tc for k in ('temporal_mode', 'pair_mem_mode', 'use_aux_sysid', 'use_work_order')):
+            return True
     if isinstance(ledger, dict) and str(ledger.get('schema') or '').startswith('aio-m5-'):
         return True
     for r in tail_rows or ():
@@ -1689,7 +1731,7 @@ __CURVE_HELPERS__
 
 def rj(path):
     try:
-        return json.loads(path.read_text())
+        return json.loads(path.read_text(encoding='utf-8', errors='replace'))
     except Exception:
         return None
 
@@ -1869,7 +1911,7 @@ for root in roots:
         if prev is None or (rec['running'], rec['metrics_mtime'] or 0) > (prev['running'], prev['metrics_mtime'] or 0):
             by_name[d.name] = rec
 
-print(json.dumps(dict(now=time.time(), train_modules=train_mods, gpu=gpu_cache or None, jobs=list(by_name.values())), allow_nan=False))
+print(json.dumps(_sanitize_json(dict(now=time.time(), train_modules=train_mods, gpu=gpu_cache or None, jobs=list(by_name.values()))), allow_nan=False))
 PY
 '''
     return (
@@ -1985,7 +2027,7 @@ __CURVE_HELPERS__
 
 def rj(path):
     try:
-        return json.loads(path.read_text(encoding='utf-8'))
+        return json.loads(path.read_text(encoding='utf-8', errors='replace'))
     except Exception:
         return None
 
@@ -2099,7 +2141,7 @@ for root in roots:
             eval_curve=_build_eval_curve(d),
             eval_rows=ev_rows[-64:], best_eval=rj(d/'best_eval.json') or rj(d/'hflash_eval.json'),
         )
-print(json.dumps(dict(now=time.time(), train_modules=train_mods, gpu=gpu_cache or None, jobs=list(by_name.values())), allow_nan=False))
+print(json.dumps(_sanitize_json(dict(now=time.time(), train_modules=train_mods, gpu=gpu_cache or None, jobs=list(by_name.values()))), allow_nan=False))
 '''
     return (
         body
@@ -2369,7 +2411,7 @@ for root in roots:
     for mp in sorted(root.glob('*/metrics.jsonl')):
         _inspect_dir(mp.parent)
 
-print(MARK + json.dumps(dict(now=time.time(), gpu=gpu, jobs=list(by_name.values())), allow_nan=False))
+print(MARK + json.dumps(_sanitize_json(dict(now=time.time(), gpu=gpu, jobs=list(by_name.values()))), allow_nan=False))
 '''
     return (
         body
@@ -2387,7 +2429,7 @@ def parse_colab_probe_output(stdout):
     hits = [ln[len(COLAB_PROBE_MARK):] for ln in (stdout or '').splitlines() if ln.startswith(COLAB_PROBE_MARK)]
     if not hits:
         raise ValueError('colab probe produced no marked JSON payload')
-    return json.loads(hits[-1])
+    return _sanitize_json(json.loads(hits[-1]))
 
 
 def _colab_run_status(session, rec, session_gpu, keep_h, now, hw_hint=None):
@@ -2530,14 +2572,15 @@ def poll_worker(host, keep_h=24., now=None, timeout=WORKER_TIMEOUT):
     ]
     if host in WORKER_WINDOWS:
         win_py, win_roots = WORKER_WINDOWS[host]
-        b64 = base64.b64encode(_windows_probe_py(win_roots).encode('utf-8')).decode('ascii')
+        py_cmd = f'"{win_py}" -' if ' ' in win_py else f'{win_py} -'
         p = subprocess.run(
-            base_ssh + [f'{win_py} -c "import base64; exec(base64.b64decode(\'{b64}\').decode())"'],
-            stdin=subprocess.DEVNULL, text=True, encoding='utf-8', errors='replace',
+            base_ssh + [py_cmd],
+            input=_windows_probe_py(win_roots),
+            text=True, encoding='utf-8', errors='replace',
             capture_output=True, timeout=timeout, check=True,
         )
         lines = [ln for ln in (p.stdout or '').strip().splitlines() if ln.strip()]
-        payload = json.loads(lines[-1])
+        payload = _sanitize_json(json.loads(lines[-1]))
         runs = []
         for rec in payload.get('jobs') or ():
             item = _worker_run_status(host, rec, keep_h, now)
@@ -2561,7 +2604,7 @@ def poll_worker(host, keep_h=24., now=None, timeout=WORKER_TIMEOUT):
     payload = None
     if getattr(p, 'returncode', 0) == 0 and lines and lines[-1].lstrip().startswith('{'):
         try:
-            payload = json.loads(lines[-1])
+            payload = _sanitize_json(json.loads(lines[-1]))
         except ValueError:
             pass
     # An old worker can return valid JSON while silently missing newer trainers.
@@ -2571,7 +2614,7 @@ def poll_worker(host, keep_h=24., now=None, timeout=WORKER_TIMEOUT):
             capture_output=True, timeout=timeout, check=True,
         )
         lines = [ln for ln in (p.stdout or '').strip().splitlines() if ln.strip()]
-        payload = json.loads(lines[-1])
+        payload = _sanitize_json(json.loads(lines[-1]))
     runs = []
     for rec in payload.get('jobs') or ():
         item = _worker_run_status(host, rec, keep_h, now)
@@ -2597,7 +2640,7 @@ def _save_worker_cache(path, cache):
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix('.tmp')
-        tmp.write_text(json.dumps(cache, ensure_ascii=False, allow_nan=False), encoding='utf-8')
+        tmp.write_text(json.dumps(_sanitize_json(cache), ensure_ascii=False, allow_nan=False), encoding='utf-8')
         os.replace(tmp, p)
     except OSError:
         pass
@@ -2774,7 +2817,7 @@ def collect(
 
 
 def push(host, dest, data):
-    body = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+    body = json.dumps(_sanitize_json(data), ensure_ascii=False, allow_nan=False, separators=(',', ':'))
     tmp = dest+'.tmp'
     subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', host,
                     f'cat > {shlex.quote(tmp)} && mv {shlex.quote(tmp)} {shlex.quote(dest)}'],
@@ -2813,7 +2856,7 @@ def main():
             except Exception as e:                                # the network: tried again next round
                 print(time.strftime('%H:%M:%S'), f'push failed: {type(e).__name__}: {e}', flush=True)
         else:
-            print(json.dumps(data, ensure_ascii=False, allow_nan=False, indent=1))
+            print(json.dumps(_sanitize_json(data), ensure_ascii=False, allow_nan=False, indent=1))
         if not a.every:
             return
         time.sleep(a.every)
