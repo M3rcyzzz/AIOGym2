@@ -1,0 +1,731 @@
+"""Zero-Leakage Causal Eval Batch & POMDP Sister-Plant Belief Set (`aio/m5_search/belief_forks.py`).
+
+Training/simulation-only module (ZERO deploy imports or deploy-controller dependencies!).
+
+Guarantees:
+  1. `make_causal_eval_batch`:
+     - Calls `batch.freeze_at(fork_tick)` so ALL future scheduled SP, regime, parameter,
+       declarative fault, curtailment cap, and wiring schedule events after `fork_tick`
+       are strictly stripped.
+     - Assigns a fresh domain-separated `search_seed` completely independent of `batch.seed`
+       and recomputes `_rng_row_key` so all `repeat_k` candidates of the SAME unit `u` share
+       the EXACT SAME SplitMix64 row key (Common Random Numbers for ultra-low variance).
+  2. `build_belief_sister_worlds`:
+     - Solves the POMDP / blind-control clairvoyance problem (Warrington et al., ICML 2021)
+       by constructing `W = n_worlds` vectorized sister-plant gain hypotheses per unit on GPU:
+         * `w = 0`: true frozen plant `P^{(0)}` (always included, zero drift)
+         * `w = 1`: sign-flipped gain matrix `K` columns for unknown-prior MVs
+         * `w = 2`: `0.55x` weaker gain hypothesis (when `W >= 3`)
+         * `w = 3`: `-1.45x` stronger reversed hypothesis (when `W >= 4`)
+     - Adjusts plant `bias` at the equilibrium anchor so all sister worlds match `P^{(0)}`
+       identically on zero-excitation history (`w_0 == w_1 == 0.5` exactly on quiet history).
+     - Replays `prefix_exec_actions` causally (zero future leakage, zero `batch.seed` use)
+       to compute exact symmetric Bayesian posterior `belief_weights (B, W)` and Shannon
+       `belief_entropy (B,)`, anchoring world `w = 0` strictly to caller's exact `sim_state`.
+"""
+from __future__ import annotations
+
+import copy
+from dataclasses import fields
+from typing import Literal, Optional, Sequence, Union
+
+import torch
+import torch.nn.functional as F
+
+from aio.m4.m5_controller import build_prior_v2_from_public_obs
+from hflash.core.linear_kernel import compute_y_true
+from hflash.core.rng import _s64, compute_row_key, expand_unit_seeds
+from hflash.core.step import observe as hflash_observe
+from hflash.core.step import reset as hflash_reset
+from hflash.core.step import step as hflash_step
+from hflash.core.types import BIG, CapSpec, FaultSpec, ProcessBatch, SimState
+from hflash.protocol.obs import unpermute_action
+
+# Domain-separation salt guaranteeing search PRNG streams are statistically independent
+# of environment `batch.seed` even if a caller passes `search_seed == batch.seed`.
+_SEARCH_SEED_SALT: int = _s64(0x5E4C4B01A7D39F25)
+
+# Canonical sister-world gain multipliers for unknown-prior MV columns:
+#   w = 0: true frozen plant (+1.0)
+#   w = 1: flipped sign (-1.0)
+#   w = 2: weaker gain / slower response (+0.55)
+#   w = 3: stronger reversed gain (-1.45)
+_SISTER_GAIN_SCALES: tuple[float, ...] = (
+    1.0,
+    -1.0,
+    0.55,
+    -1.45,
+    1.45,
+    -0.55,
+    0.30,
+    -0.30,
+)
+
+
+def _search_unit_seeds(
+    search_seed: int,
+    n_units: int,
+    device: Union[str, torch.device],
+) -> torch.Tensor:
+    """Derive fresh per-unit int64 seeds `(n_units,)` purely from `search_seed`."""
+    salted = _s64(int(search_seed)) ^ _SEARCH_SEED_SALT
+    return expand_unit_seeds(salted, int(n_units), device)
+
+
+def assign_crn_search_seeds(
+    batch: ProcessBatch,
+    *,
+    n_units: int,
+    group_size: int,
+    search_seed: int,
+) -> ProcessBatch:
+    """Assign fresh CRN `search_seed` in-place on a freshly constructed `batch` of size `n_units * group_size`.
+
+    All `group_size` entries belonging to unit `u` receive the EXACT SAME seed and `_rng_row_key`,
+    while remaining 100% statistically independent of any original environment `batch.seed`.
+    """
+    b = int(n_units)
+    g = int(group_size)
+    if b * g != batch.n:
+        raise ValueError(
+            f"assign_crn_search_seeds size mismatch: n_units ({b}) * group_size ({g}) != batch.n ({batch.n})"
+        )
+    unit_seeds = _search_unit_seeds(int(search_seed), b, batch.device)
+    rep_seeds = unit_seeds if g == 1 else unit_seeds.repeat_interleave(g)
+    batch.seed = rep_seeds.clone()
+    batch._rng_row_key = compute_row_key(batch.seed, batch.n, batch.device)
+    return batch
+
+
+@torch.no_grad()
+def make_causal_eval_batch(
+    batch: ProcessBatch,
+    *,
+    fork_tick: int,
+    search_seed: int,
+    repeat_k: int = 1,
+) -> ProcessBatch:
+    """Build a strictly causal, zero-future-leakage evaluation batch frozen at `fork_tick`.
+
+    Args:
+        batch: Source Hflash `ProcessBatch` of size `B`.
+        fork_tick: Decision tick `t_f >= 0` at which all future SP/regime/parameter/fault/cap/wiring
+            events are frozen and stripped.
+        search_seed: Fresh integer PRNG seed for counterfactual future disturbance realizations.
+            Guaranteed statistically independent of `batch.seed` (even if numerically equal).
+        repeat_k: Number of candidate copies per unit (`>= 1`). All `repeat_k` copies of unit `u`
+            share the EXACT SAME `_rng_row_key` (Common Random Numbers).
+
+    Returns:
+        Frozen `ProcessBatch` of size `B * repeat_k` in unit-major order `(u, k) -> u * repeat_k + k`.
+    """
+    k_fork = int(fork_tick)
+    if k_fork < 0:
+        raise ValueError(f"fork_tick must be >= 0, got {fork_tick!r}")
+    rk = int(repeat_k)
+    if rk < 1:
+        raise ValueError(f"repeat_k must be >= 1, got {repeat_k!r}")
+
+    frozen = batch.freeze_at(k_fork)
+    if frozen.faults is not None and not bool(frozen.faults.active.any().item()):
+        frozen.faults = None
+    unit_seeds = _search_unit_seeds(int(search_seed), frozen.n, frozen.device)
+    frozen.seed = unit_seeds
+    frozen._rng_row_key = compute_row_key(unit_seeds, frozen.n, frozen.device)
+
+    if rk == 1:
+        return frozen
+
+    idx = torch.arange(frozen.n, device=frozen.device, dtype=torch.long).repeat_interleave(rk)
+    out = frozen.select_units(idx)
+    # Explicitly assert/guarantee exact CRN seed & row-key replication across repeat_k
+    out.seed = unit_seeds.repeat_interleave(rk).clone()
+    out._rng_row_key = compute_row_key(out.seed, out.n, out.device)
+    return out
+
+
+def _is_all_mechanistic(batch: ProcessBatch) -> bool:
+    """Return True iff `batch` has no linear `K` plant dynamics to perturb across sister worlds."""
+    if "K" not in batch.lay:
+        return True
+    if batch._has_all_mech is True:
+        return True
+    if len(batch.mech_groups) == 0:
+        return False
+    if "mrow" in batch.c and "prc" in batch.c:
+        return bool(((batch.c["prc"] <= 0) | (batch.c["mrow"] > 0)).all().item())
+    return False
+
+
+def _sister_scales_tensor(n_worlds: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    w = int(n_worlds)
+    vals: list[float] = []
+    for i in range(w):
+        if i < len(_SISTER_GAIN_SCALES):
+            vals.append(_SISTER_GAIN_SCALES[i])
+        else:
+            mag = 0.4 + 0.25 * ((i - len(_SISTER_GAIN_SCALES)) // 2 + 1)
+            sgn = 1.0 if (i % 2 == 0) else -1.0
+            vals.append(sgn * mag)
+    return torch.tensor(vals, device=device, dtype=dtype)
+
+
+def _strip_future_events_for_prefix_replay(
+    batch: ProcessBatch,
+    *,
+    fork_tick: int,
+    replay_seed: int,
+) -> ProcessBatch:
+    """Clone `batch` for causal `t = 0 .. fork_tick - 1` replay with ZERO future events or `batch.seed`."""
+    k_fork = int(fork_tick)
+    dev = batch.device
+    n = batch.n
+
+    seg_tf = batch.seg_at(k_fork)  # (B,)
+    future_seg = batch.seg_k > k_fork  # (B, nseg)
+    seg_k_c = torch.where(future_seg, torch.full_like(batch.seg_k, BIG), batch.seg_k.clone())
+
+    P_tf = batch.P[batch.ar, seg_tf][:, None, :].expand_as(batch.P)
+    T_tf = batch.T[batch.ar, seg_tf][:, None, :].expand_as(batch.T)
+    P_c = torch.where(future_seg[:, :, None], P_tf, batch.P).clone()
+    T_c = torch.where(future_seg[:, :, None], T_tf, batch.T).clone()
+
+    kinds_c = torch.where(future_seg, torch.full_like(batch.kinds, -1), batch.kinds.clone())
+    ramp_c = torch.where(future_seg, torch.zeros_like(batch.ramp), batch.ramp.clone())
+    hold_k_c = torch.where(future_seg, torch.zeros_like(batch.hold_k), batch.hold_k.clone())
+    tgt_ramp_c = (
+        torch.where(future_seg, torch.zeros_like(batch.tgt_ramp), batch.tgt_ramp.clone())
+        if batch.tgt_ramp is not None
+        else None
+    )
+
+    faults_c: Optional[FaultSpec] = None
+    if batch.faults is not None:
+        f = batch.faults
+        # Mask any fault slot starting strictly after fork_tick so future faults never touch prefix replay
+        keep_f = f.active & (f.k0 <= k_fork)
+        if bool(keep_f.any().item()):
+            faults_c = FaultSpec(
+                active=keep_f.clone(),
+                kind=f.kind.clone(),
+                row_mask=f.row_mask.clone(),
+                mv_mask=f.mv_mask.clone(),
+                k0=torch.where(keep_f, f.k0, torch.zeros_like(f.k0)),
+                dur=torch.where(keep_f, f.dur, torch.ones_like(f.dur)),
+                param=torch.where(keep_f, f.param, torch.zeros_like(f.param)),
+                flagged=f.flagged.clone(),
+            )
+
+    cap_c: Optional[CapSpec] = None
+    if batch.cap is not None:
+        cp = batch.cap
+        keep_cp = cp.active & (cp.k0 <= k_fork)
+        cap_c = CapSpec(
+            active=keep_cp.clone(),
+            k0=torch.where(keep_cp, cp.k0, torch.zeros_like(cp.k0)),
+            dur=torch.where(keep_cp, cp.dur, torch.ones_like(cp.dur)),
+            cap_lo=cp.cap_lo.clone(),
+            cap_hi=cp.cap_hi.clone(),
+            expose_obs=cp.expose_obs.clone(),
+            narrow_lim=cp.narrow_lim.clone(),
+        )
+
+    wspec_c = None
+    if batch.wiring_spec is not None:
+        wspec_c = batch.wiring_spec.clone()
+        if getattr(wspec_c, "auth_schedule", None) is not None:
+            asch = wspec_c.auth_schedule
+            keep_a = asch.active & (asch.k0 <= k_fork)
+            asch.active = keep_a.clone()
+            asch.k0 = torch.where(keep_a, asch.k0, torch.zeros_like(asch.k0))
+        if getattr(wspec_c, "readback_spec", None) is not None:
+            rbs = wspec_c.readback_spec
+            if hasattr(rbs, "active") and hasattr(rbs, "k0"):
+                keep_r = rbs.active & (rbs.k0 <= k_fork)
+                rbs.active = keep_r.clone()
+                rbs.k0 = torch.where(keep_r, rbs.k0, torch.zeros_like(rbs.k0))
+
+    mg_c = []
+    for g in batch.mech_groups:
+        g_fut = future_seg[g.idx]  # (m, nseg)
+        g_tf = g.P[g.ar, seg_tf[g.idx]][:, None, :].expand_as(g.P)
+        g_P = torch.where(g_fut[:, :, None], g_tf, g.P).clone()
+        mg_c.append(copy.copy(g))
+        mg_c[-1].P = g_P
+
+    unit_seeds = _search_unit_seeds(int(replay_seed), n, dev)
+    out = ProcessBatch(
+        n=n,
+        dims=(batch.ncv, batch.nmv, batch.nd, batch.nq),
+        P=P_c,
+        lay=batch.lay,
+        T=T_c,
+        tlay=batch.tlay,
+        c={k: v.clone() for k, v in batch.c.items()},
+        start={k: v.clone() for k, v in batch.start.items()},
+        seg_k=seg_k_c,
+        kinds=kinds_c,
+        ramp=ramp_c,
+        hold_k=hold_k_c,
+        k_first=batch.k_first.clamp_max(k_fork).clone(),
+        settled_k=batch.settled_k.clamp_max(k_fork).clone(),
+        tgt_ramp=tgt_ramp_c,
+        s0=batch.s0,
+        dmax=batch.dmax,
+        seed=unit_seeds,
+        mech_groups=mg_c,
+        faults=faults_c,
+        cap=cap_c,
+        row_perm=batch.row_perm.clone() if batch.row_perm is not None else None,
+        mv_perm=batch.mv_perm.clone() if batch.mv_perm is not None else None,
+        blind=batch.blind,
+        row_names=batch.row_names,
+        mv_names=batch.mv_names,
+        family_id=batch.family_id.clone() if batch.family_id is not None else None,
+        meta=dict(batch.meta),
+        wiring_spec=wspec_c,
+    )
+    out._has_non_monotone = batch._has_non_monotone
+    out._has_all_mech = batch._has_all_mech
+    return out
+
+
+def _apply_sister_world_gain_mods(
+    batch_bw: ProcessBatch,
+    *,
+    n_units: int,
+    n_worlds: int,
+    unk_canon_mv: torch.Tensor,
+    scale_w: torch.Tensor,
+    u_anchor_mv: torch.Tensor,
+) -> ProcessBatch:
+    """Modify unknown-prior MV columns of `K` across `W` sister worlds & re-anchor `bias` at `u_anchor_mv`.
+
+    Args:
+        batch_bw: Expanded `ProcessBatch` of size `B * W` (unit-major `(b, w) -> b * W + w`).
+        n_units: `B`.
+        n_worlds: `W`.
+        unk_canon_mv: `(B, nmv)` bool mask in canonical (internal unpermuted) MV coordinates.
+        scale_w: `(W,)` float gain multipliers (`scale_w[0] == 1.0` leaves world 0 untouched).
+        u_anchor_mv: `(B, ncv, nmv)` or `(B, 1, nmv)` equilibrium MV flow anchor so holding
+            `u == u_anchor` yields identical steady-state `fast` across all `W` worlds.
+    """
+    b = int(n_units)
+    w = int(n_worlds)
+    ncv, nmv, nu = batch_bw.ncv, batch_bw.nmv, batch_bw.nu
+    nseg = batch_bw.nseg
+    dev = batch_bw.device
+    dt = batch_bw.dtype
+
+    k_start, k_end, k_shape = batch_bw.lay["K"]
+    assert k_shape == (ncv, nu), f"Unexpected K layout shape {k_shape}, expected {(ncv, nu)}"
+
+    P_mod = batch_bw.P.clone()
+    K_view = P_mod[:, :, k_start:k_end].view(b, w, nseg, ncv, nu)
+    K_mv_orig = K_view[:, :, :, :, :nmv].clone()
+
+    # Build (B, W, 1, 1, nmv) multiplier: `scale_w[w]` on unknown-prior MVs, `1.0` on known MVs & w=0
+    unk_m = unk_canon_mv.to(device=dev, dtype=torch.bool)[:, None, None, None, :]
+    sw = scale_w.to(device=dev, dtype=dt)[None, :, None, None, None]
+    mult = torch.where(unk_m, sw, torch.ones_like(sw).expand(b, w, 1, 1, nmv))
+
+    K_mv_new = K_mv_orig * mult
+    dK_mv = K_mv_new - K_mv_orig  # (B, W, nseg, ncv, nmv); identically 0 on w=0 and known MVs!
+    K_view[:, :, :, :, :nmv] = K_mv_new
+
+    anchor = u_anchor_mv.to(device=dev, dtype=dt)
+    if anchor.ndim == 2:
+        anchor = anchor[:, None, :]  # (B, 1, nmv)
+    # (B, W, nseg, ncv)
+    delta_bias = (dK_mv * anchor[:, None, None, :, :]).sum(dim=-1)
+
+    if "bias" in batch_bw.lay:
+        b_start, b_end, b_shape = batch_bw.lay["bias"]
+        assert b_shape == (ncv,), f"Unexpected bias layout shape {b_shape}, expected {(ncv,)}"
+        bias_view = P_mod[:, :, b_start:b_end].view(b, w, nseg, ncv)
+        bias_view.sub_(delta_bias)
+    elif "bias" in batch_bw.c:
+        c_mod = dict(batch_bw.c)
+        c_bias = batch_bw.c["bias"].clone()
+        c_bias.view(b, w, ncv).sub_(delta_bias[:, :, 0, :])
+        c_mod["bias"] = c_bias
+        batch_bw.c = c_mod
+
+    batch_bw.P = P_mod
+    return batch_bw
+
+
+def _anchor_world0_and_superpose(
+    *,
+    sister_frozen: ProcessBatch,
+    sim_state: SimState,
+    replayed_state_bw: SimState,
+    n_units: int,
+    n_worlds: int,
+) -> SimState:
+    """Anchor `w = 0` strictly to caller's `sim_state` and merge sister states `w >= 1` cleanly.
+
+    For unwired linear plants, exact linear superposition of `(l1, l2, fl, v)` differences
+    `(replayed[w] - replayed[0])` onto `sim_state` preserves:
+      - Bit-exact `sim_state` on `w = 0` (zero drift)
+      - Exact real exogenous disturbances `(ou, d, od, cn)` on all worlds `w` (so quiet history
+        places ALL worlds at the exact same current off-target error `sim_state`)
+      - Exact counterfactual MV-excitation state difference on excited history.
+    For wired plants (`wiring_spec is not None`), preserves each sister world's self-consistent
+    `WiringSimState` from replay while anchoring `w = 0` strictly to `sim_state`.
+    """
+    b = int(n_units)
+    w = int(n_worlds)
+    dev = sister_frozen.device
+    idx_bw = torch.arange(b, device=dev, dtype=torch.long).repeat_interleave(w)
+    sim_bw = sim_state.select_units(idx_bw)
+    is_w0 = (torch.arange(b * w, device=dev, dtype=torch.long) % w) == 0
+
+    if sister_frozen.wiring_spec is not None:
+        merged = {}
+        for fld in fields(SimState):
+            v_rep = getattr(replayed_state_bw, fld.name)
+            v_s0 = getattr(sim_bw, fld.name)
+            if v_rep is None or v_s0 is None:
+                merged[fld.name] = v_s0 if v_rep is None else v_rep.clone()
+                continue
+            m = is_w0.to(v_rep.device).view(-1, *([1] * (v_rep.ndim - 1)))
+            merged[fld.name] = torch.where(m, v_s0.to(v_rep.device, v_rep.dtype), v_rep)
+        ws_merged = replayed_state_bw.wiring_state
+        if sim_bw.wiring_state is not None and replayed_state_bw.wiring_state is not None:
+            from hflash.wiring import WiringSimState
+
+            ws_merged = WiringSimState.where(is_w0, sim_bw.wiring_state, replayed_state_bw.wiring_state)
+        elif sim_bw.wiring_state is not None:
+            ws_merged = sim_bw.wiring_state
+        return SimState(**merged, wiring_state=ws_merged)
+
+    # Unwired linear superposition: delta_field[b, w] = rep[b, w] - rep[b, 0]
+    def _delta(t: torch.Tensor) -> torch.Tensor:
+        t_bw = t.view(b, w, *t.shape[1:])
+        return (t_bw - t_bw[:, :1]).reshape_as(t)
+
+    dv = _delta(replayed_state_bw.v)
+    dl1 = _delta(replayed_state_bw.l1)
+    dl2 = _delta(replayed_state_bw.l2)
+    dfl = _delta(replayed_state_bw.fl)
+    dprev_y = _delta(replayed_state_bw.prev_y)
+
+    # Zero delta on mechanistic rows if hybrid batch
+    if sister_frozen.mech_groups and "mrow" in sister_frozen.c:
+        non_mech = (sister_frozen.c["mrow"] <= 0).to(dv.dtype)
+        dv = dv * non_mech
+        dl1 = dl1 * non_mech
+        dl2 = dl2 * non_mech
+        dfl = dfl * non_mech
+        dprev_y = dprev_y * non_mech
+
+    v_new = (sim_bw.v + dv).clamp(-60.0, 60.0)
+    l1_new = sim_bw.l1 + dl1
+    l2_new = sim_bw.l2 + dl2
+    fl_new = sim_bw.fl + dfl
+
+    P_f = sister_frozen.params(torch.zeros((b * w,), dtype=torch.long, device=dev))
+    yt_new = compute_y_true(
+        v_new,
+        P_f,
+        sim_bw.d,
+        sister_frozen.c,
+        nd=sister_frozen.nd,
+        use_non_monotone=sister_frozen._has_non_monotone,
+        buf=sim_bw.buf,
+        nmv=sister_frozen.nmv,
+    )
+    y_shift = yt_new - sim_bw.yt
+
+    # Guarantee w=0 is bit-exact sim_state (zero floating-point rounding drift!)
+    m_cv = is_w0[:, None]
+    v_out = torch.where(m_cv, sim_bw.v, v_new)
+    l1_out = torch.where(m_cv, sim_bw.l1, l1_new)
+    l2_out = torch.where(m_cv, sim_bw.l2, l2_new)
+    fl_out = torch.where(m_cv, sim_bw.fl, fl_new)
+    yt_out = torch.where(m_cv, sim_bw.yt, yt_new)
+    ys_out = torch.where(m_cv, sim_bw.ys, sim_bw.ys + y_shift)
+    y_out = torch.where(m_cv, sim_bw.y, sim_bw.y + y_shift)
+    prev_y_out = torch.where(m_cv, sim_bw.prev_y, sim_bw.prev_y + dprev_y)
+    last_out = torch.where(m_cv, sim_bw.last, sim_bw.last + y_shift)
+    held_out = torch.where(m_cv, sim_bw.held, sim_bw.held + y_shift)
+    pend_out = torch.where(m_cv, sim_bw.pend, sim_bw.pend + y_shift)
+
+    return sim_bw.replace(
+        v=v_out,
+        l1=l1_out,
+        l2=l2_out,
+        fl=fl_out,
+        yt=yt_out,
+        ys=ys_out,
+        y=y_out,
+        prev_y=prev_y_out,
+        last=last_out,
+        held=held_out,
+        pend=pend_out,
+    )
+
+
+@torch.no_grad()
+def build_belief_sister_worlds(
+    batch: ProcessBatch,
+    sim_state: Optional[SimState] = None,
+    *,
+    fork_tick: int = 0,
+    prior: Optional[torch.Tensor] = None,
+    unpaired_obs: bool = False,
+    n_worlds: int = 2,
+    obs_sigma: float = 0.15,
+    prefix_exec_actions: Optional[torch.Tensor] = None,
+    prefix_true_obs_y: Optional[torch.Tensor] = None,
+    prefix_valid_cv: Optional[torch.Tensor] = None,
+    guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast",
+    device: Optional[Union[str, torch.device]] = None,
+    search_seed: Optional[int] = None,
+) -> tuple[ProcessBatch, SimState, torch.Tensor, torch.Tensor]:
+    """Build vectorized POMDP sister-plant belief worlds `(B * W)` & exact Bayesian posterior weights.
+
+    Args:
+        batch: Source `ProcessBatch` of size `B`.
+        sim_state: Current `SimState` at `fork_tick` (if None, resets frozen batch cleanly).
+        fork_tick: Decision tick `t_f >= 0`.
+        prior: Optional `(B, C, M, 3)` public edge prior `(possible_link, signed_dir, dir_known)`.
+        unpaired_obs: If True, all active MVs are treated as unknown-prior (`prior_mode="none"`).
+        n_worlds: Number of sister-plant worlds `W` per unit (returns `W = 1` fast path if `<= 1`,
+            no unknown-prior MVs, or pure mechanistic batch without linear `K`).
+        obs_sigma: Observation likelihood std in normalized CV coordinates (`> 0`).
+        prefix_exec_actions: Optional `(B, T_pre, M)` public executed actions for `t = 0 .. T_pre - 1`.
+        prefix_true_obs_y: Optional `(B, T_pre, C)` public normalized CV observations `obs["cv_value"]`.
+        prefix_valid_cv: Optional `(B, T_pre, C)` valid controlled-CV mask (0/1 or bool).
+        guard_mode: Hflash integration guard mode for prefix replay.
+        device: Target device for returned `belief_weights` and `belief_entropy`.
+        search_seed: Optional seed for causal prefix replay (never touches `batch.seed`).
+
+    Returns:
+        `(sister_batch_bw, sister_sim_state_bw, belief_weights, belief_entropy)`:
+          - `sister_batch_bw`: Frozen `ProcessBatch` of size `B * W` in unit-major `(b, w)` order.
+          - `sister_sim_state_bw`: Consistent `SimState` of size `B * W` at `fork_tick` (`w=0` exact).
+          - `belief_weights`: `(B, W)` float32 posterior weights summing to `1.0`.
+          - `belief_entropy`: `(B,)` float32 Shannon entropy in nats.
+    """
+    k_fork = int(fork_tick)
+    if k_fork < 0:
+        raise ValueError(f"fork_tick must be >= 0, got {fork_tick!r}")
+    b = batch.n
+    sim_dev = batch.device
+    out_dev = torch.device(device) if device is not None else sim_dev
+    w_req = max(1, int(n_worlds))
+
+    frozen = batch.freeze_at(k_fork)
+    if frozen.faults is not None and not bool(frozen.faults.active.any().item()):
+        frozen.faults = None
+    st_cur = hflash_reset(frozen, calm=True) if sim_state is None else sim_state.clone()
+
+    # Fast path 1: single world or pure mechanistic batch without linear K layout
+    if w_req <= 1 or _is_all_mechanistic(frozen):
+        return (
+            frozen,
+            st_cur,
+            torch.ones((b, 1), device=out_dev, dtype=torch.float32),
+            torch.zeros((b,), device=out_dev, dtype=torch.float32),
+        )
+
+    # Determine per-unit unknown-prior MVs in PUBLIC coordinates
+    if unpaired_obs:
+        if prior is not None:
+            active_pub_mv = (prior.to(device=sim_dev)[..., 0] > 0.5).any(dim=1)
+        else:
+            obs_f = hflash_observe(frozen, st_cur, k_fork, units="normalized", unpaired=True)
+            active_pub_mv = obs_f["mv_mask"].to(device=sim_dev) > 0.5
+        unk_pub_mv = active_pub_mv
+    else:
+        if prior is None:
+            obs_f = hflash_observe(frozen, st_cur, k_fork, units="normalized", unpaired=False)
+            prior_use = build_prior_v2_from_public_obs(obs_f, is_paired=True, device=sim_dev, unbatched=False)
+        else:
+            prior_use = prior.to(device=sim_dev, dtype=torch.float32)
+        possible = prior_use[..., 0] > 0.5
+        signed = prior_use[..., 1].abs() > 0.5
+        known = prior_use[..., 2] > 0.5
+        active_pub_mv = possible.any(dim=1)
+        mv_has_known = (possible & known & signed).any(dim=1)
+        unk_pub_mv = active_pub_mv & (~mv_has_known)
+
+    # Fast path 2: ZERO units have unknown-prior MVs
+    if not bool(unk_pub_mv.any().item()):
+        return (
+            frozen,
+            st_cur,
+            torch.ones((b, 1), device=out_dev, dtype=torch.float32),
+            torch.zeros((b,), device=out_dev, dtype=torch.float32),
+        )
+
+    # Map public unknown-MV mask -> canonical internal MV indices matching `batch.P["K"][:, :, :nmv]`
+    if frozen.mv_perm is not None:
+        unk_canon_mv = unpermute_action(unk_pub_mv.to(device=sim_dev, dtype=torch.float32), frozen.mv_perm) > 0.5
+    else:
+        unk_canon_mv = unk_pub_mv.to(device=sim_dev, dtype=torch.bool)
+    unit_has_unknown = unk_canon_mv.any(dim=1)  # (B,) bool
+
+    w = w_req
+    scale_w = _sister_scales_tensor(w, sim_dev, frozen.dtype)
+    idx_bw = torch.arange(b, device=sim_dev, dtype=torch.long).repeat_interleave(w)
+    sister_frozen = frozen.select_units(idx_bw)
+
+    has_prefix = (
+        prefix_exec_actions is not None
+        and isinstance(prefix_exec_actions, torch.Tensor)
+        and prefix_exec_actions.ndim == 3
+        and int(prefix_exec_actions.shape[1]) > 0
+    )
+
+    if not has_prefix:
+        # Cold start / zero history: anchor bias at current `sim_state` mode so holding a=0 has zero jump!
+        P_f = frozen.params(torch.zeros((b,), dtype=torch.long, device=sim_dev))
+        cr = torch.stack((P_f["c0r"], P_f["c1r"]), dim=-1)
+        ci = torch.stack((P_f["c0i"], P_f["c1i"]), dim=-1)
+        mode_now = (cr * st_cur.sr - ci * st_cur.si).sum(dim=-1)  # (B, ncv, nu)
+        u_anchor_mv = mode_now[:, :, : frozen.nmv]  # (B, ncv, nmv)
+        sister_frozen = _apply_sister_world_gain_mods(
+            sister_frozen,
+            n_units=b,
+            n_worlds=w,
+            unk_canon_mv=unk_canon_mv,
+            scale_w=scale_w,
+            u_anchor_mv=u_anchor_mv,
+        )
+        sister_state = st_cur.select_units(idx_bw)
+
+        w_unif = torch.full((b, w), 1.0 / float(w), device=sim_dev, dtype=torch.float64)
+        w_det = torch.zeros((b, w), device=sim_dev, dtype=torch.float64)
+        w_det[:, 0] = 1.0
+        w_post = torch.where(unit_has_unknown[:, None], w_unif, w_det)
+        entropy = -(w_post * torch.log(w_post.clamp_min(1e-12))).sum(dim=-1)
+        return (
+            sister_frozen,
+            sister_state,
+            w_post.to(device=out_dev, dtype=torch.float32),
+            entropy.to(device=out_dev, dtype=torch.float32),
+        )
+
+    # Prefix history replay (T_pre > 0): strictly causal, zero future leakage, calm noise-free likelihoods
+    assert prefix_exec_actions is not None
+    t_pre = int(prefix_exec_actions.shape[1])
+    if prefix_exec_actions.shape[0] != b or prefix_exec_actions.shape[2] != batch.nmv:
+        raise ValueError(
+            f"prefix_exec_actions shape {tuple(prefix_exec_actions.shape)} != {(b, t_pre, batch.nmv)}"
+        )
+
+    replay_seed = 0 if search_seed is None else int(search_seed)
+    causal_pre = _strip_future_events_for_prefix_replay(batch, fork_tick=k_fork, replay_seed=replay_seed)
+    sister_replay = causal_pre.select_units(idx_bw)
+
+    # Equilibrium anchor at t=0 (`start["ue"]`) shared identically across replay and frozen rollout
+    ue0 = batch.start["ue"].to(device=sim_dev, dtype=frozen.dtype)  # (B, nmv)
+    sister_replay = _apply_sister_world_gain_mods(
+        sister_replay,
+        n_units=b,
+        n_worlds=w,
+        unk_canon_mv=unk_canon_mv,
+        scale_w=scale_w,
+        u_anchor_mv=ue0,
+    )
+    sister_frozen = _apply_sister_world_gain_mods(
+        sister_frozen,
+        n_units=b,
+        n_worlds=w,
+        unk_canon_mv=unk_canon_mv,
+        scale_w=scale_w,
+        u_anchor_mv=ue0,
+    )
+
+    st_w = hflash_reset(sister_replay, calm=True)
+    sq_err_sum = torch.zeros((b, w), device=sim_dev, dtype=torch.float64)
+    valid_count = torch.zeros((b, 1), device=sim_dev, dtype=torch.float64)
+    ncv = batch.ncv
+
+    has_true_y = (
+        prefix_true_obs_y is not None
+        and isinstance(prefix_true_obs_y, torch.Tensor)
+        and prefix_true_obs_y.ndim == 3
+        and int(prefix_true_obs_y.shape[1]) >= t_pre
+    )
+    has_valid_m = (
+        prefix_valid_cv is not None
+        and isinstance(prefix_valid_cv, torch.Tensor)
+        and prefix_valid_cv.ndim == 3
+        and int(prefix_valid_cv.shape[1]) >= t_pre
+    )
+
+    for t in range(t_pre):
+        if has_true_y:
+            assert prefix_true_obs_y is not None
+            obs_w_t = hflash_observe(sister_replay, st_w, t, units="normalized", unpaired=unpaired_obs)
+            y_pred_t = obs_w_t["cv_value"].view(b, w, ncv).to(dtype=torch.float64)
+            y_true_t = prefix_true_obs_y[:, t, :].to(device=sim_dev, dtype=torch.float64)[:, None, :]
+            if has_valid_m:
+                assert prefix_valid_cv is not None
+                v_mask_t = (prefix_valid_cv[:, t, :].to(device=sim_dev) > 0.5).to(torch.float64)[:, None, :]
+            else:
+                cm_t = obs_w_t["cv_mask"].view(b, w, ncv)[:, :1, :] > 0.5
+                dv_t = obs_w_t["cv_is_dv"].view(b, w, ncv)[:, :1, :] <= 0.5
+                v_mask_t = (cm_t & dv_t).to(torch.float64)
+            diff = torch.nan_to_num(y_pred_t - y_true_t, nan=0.0, posinf=0.0, neginf=0.0)
+            sq_err_sum = sq_err_sum + ((diff * diff) * v_mask_t).sum(dim=-1)
+            valid_count = valid_count + v_mask_t.sum(dim=-1)
+
+        act_t = (
+            prefix_exec_actions[:, t, :]
+            .to(device=sim_dev, dtype=sister_replay.dtype)
+            .repeat_interleave(w, dim=0)
+        )
+        st_w, _ = hflash_step(
+            sister_replay,
+            st_w,
+            act_t,
+            t,
+            guard_mode=guard_mode,
+            calm=True,
+            unpermute=True,
+        )
+
+    # Also score the post-prefix observation at `t = fork_tick` when `t_pre == fork_tick` and `sim_state` is present
+    if sim_state is not None and t_pre == k_fork:
+        obs_true_tf = hflash_observe(frozen, st_cur, k_fork, units="normalized", unpaired=unpaired_obs)
+        obs_w_tf = hflash_observe(sister_frozen, st_w, k_fork, units="normalized", unpaired=unpaired_obs)
+        y_pred_tf = obs_w_tf["cv_value"].view(b, w, ncv).to(dtype=torch.float64)
+        y_true_tf = obs_true_tf["cv_value"].to(device=sim_dev, dtype=torch.float64)[:, None, :]
+        v_mask_tf = (
+            (obs_true_tf["cv_mask"].to(sim_dev) > 0.5)
+            & (obs_true_tf["cv_known"].to(sim_dev) > 0.5)
+            & (obs_true_tf["cv_is_dv"].to(sim_dev) <= 0.5)
+        ).to(torch.float64)[:, None, :]
+        diff_tf = torch.nan_to_num(y_pred_tf - y_true_tf, nan=0.0, posinf=0.0, neginf=0.0)
+        sq_err_sum = sq_err_sum + ((diff_tf * diff_tf) * v_mask_tf).sum(dim=-1)
+        valid_count = valid_count + v_mask_tf.sum(dim=-1)
+
+    sigma2 = max(float(obs_sigma), 1e-4) ** 2
+    has_obs = valid_count > 0.0
+    sse_w = sq_err_sum / valid_count.clamp_min(1.0)
+    log_w = torch.where(has_obs, -0.5 * sse_w / sigma2, torch.zeros_like(sse_w))
+    w_post = F.softmax(log_w, dim=-1)
+
+    w_det = torch.zeros((b, w), device=sim_dev, dtype=torch.float64)
+    w_det[:, 0] = 1.0
+    w_post = torch.where(unit_has_unknown[:, None], w_post, w_det)
+    entropy = -(w_post * torch.log(w_post.clamp_min(1e-12))).sum(dim=-1)
+
+    sister_state = _anchor_world0_and_superpose(
+        sister_frozen=sister_frozen,
+        sim_state=st_cur,
+        replayed_state_bw=st_w,
+        n_units=b,
+        n_worlds=w,
+    )
+    return (
+        sister_frozen,
+        sister_state,
+        w_post.to(device=out_dev, dtype=torch.float32),
+        entropy.to(device=out_dev, dtype=torch.float32),
+    )
