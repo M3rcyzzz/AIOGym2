@@ -235,15 +235,17 @@ def _strip_future_events_for_prefix_replay(
         wspec_c = batch.wiring_spec.clone()
         if getattr(wspec_c, "auth_schedule", None) is not None:
             asch = wspec_c.auth_schedule
-            keep_a = asch.active & (asch.k0 <= k_fork)
-            asch.active = keep_a.clone()
-            asch.k0 = torch.where(keep_a, asch.k0, torch.zeros_like(asch.k0))
+            keep_slot = asch.k0 <= k_fork
+            keep_act = keep_slot.unsqueeze(-1) if asch.active.ndim == asch.k0.ndim + 1 else keep_slot
+            asch.active = (asch.active & keep_act).clone()
+            asch.k0 = torch.where(keep_slot, asch.k0, torch.zeros_like(asch.k0))
         if getattr(wspec_c, "readback_spec", None) is not None:
             rbs = wspec_c.readback_spec
             if hasattr(rbs, "active") and hasattr(rbs, "k0"):
-                keep_r = rbs.active & (rbs.k0 <= k_fork)
-                rbs.active = keep_r.clone()
-                rbs.k0 = torch.where(keep_r, rbs.k0, torch.zeros_like(rbs.k0))
+                keep_slot_r = rbs.k0 <= k_fork
+                keep_act_r = keep_slot_r.unsqueeze(-1) if rbs.active.ndim == rbs.k0.ndim + 1 else keep_slot_r
+                rbs.active = (rbs.active & keep_act_r).clone()
+                rbs.k0 = torch.where(keep_slot_r, rbs.k0, torch.zeros_like(rbs.k0))
 
     mg_c = []
     for g in batch.mech_groups:

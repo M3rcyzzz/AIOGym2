@@ -23,7 +23,7 @@ DEST = '/home/ubuntu/decks/aio/train-status.json'
 # Match the default --hours of each trainer unless the launcher overrides it.
 TRAIN_HOURS = {'aio.train': 2., 'aio.nodiff_train': 24., 'aio.dense_train': 2.5,
                'aio.dense_v3_train': 36., 'aio.m2_train': 48., 'aio.m3_train': 72.}
-TRAIN_MODULES = tuple(TRAIN_HOURS) + ('aio.m4.train', 'scripts.train_m5')
+TRAIN_MODULES = tuple(TRAIN_HOURS) + ('aio.m4.train', 'scripts.train_m5', 'scripts.train_m5_search')
 # Match aio.dense_train's frozen suites without importing the GPU training stack.
 CANARY_SUITES = {'synth-12x5', 'shift-12x5', 'fault-12x5', 'unpaired-12x5', 'mech-heldout'}
 MAIN_7_SUITES = (
@@ -122,7 +122,7 @@ def _is_train_cmd(cmd):
             return True
         if re.search(r'(?:^|[/\\])run_m[2345][^/\\]*\.py$', tok):
             return True
-        if re.search(r'(?:^|[/\\])train_m5\.py$', tok):
+        if re.search(r'(?:^|[/\\])train_m5(?:_search)?\.py$', tok):
             return True
     return False
 
@@ -131,9 +131,11 @@ def _is_m5_cmd(cmd):
     toks = words(cmd) if isinstance(cmd, str) else [str(t) for t in (cmd or ())]
     cleaned = [t.strip('\'"`;|&') for t in toks]
     for i, tok in enumerate(cleaned):
-        if tok == 'scripts.train_m5' or (tok == '-m' and i + 1 < len(cleaned) and cleaned[i + 1] == 'scripts.train_m5'):
+        if tok in ('scripts.train_m5', 'scripts.train_m5_search') or (
+            tok == '-m' and i + 1 < len(cleaned) and cleaned[i + 1] in ('scripts.train_m5', 'scripts.train_m5_search')
+        ):
             return True
-        if re.search(r'(?:^|[/\\])train_m5\.py$', tok):
+        if re.search(r'(?:^|[/\\])train_m5(?:_search)?\.py$', tok):
             return True
     return False
 
@@ -142,14 +144,14 @@ def _is_m5_run(name, cmd=None, rows=None, config=None, ledger=None):
     if cmd and _is_m5_cmd(cmd):
         return True
     if isinstance(config, dict):
-        if 'm5_cfg' in config or any(
-            _cfg_get(config, k) is not None for k in ('temporal_mode', 'pair_mem_mode', 'use_aux_sysid', 'use_work_order', 'eval_suites')
+        if 'm5_cfg' in config or 'search_cfg' in config or any(
+            _cfg_get(config, k) is not None for k in ('temporal_mode', 'pair_mem_mode', 'use_aux_sysid', 'use_work_order', 'eval_suites', 'n_candidates')
         ):
             return True
     if isinstance(ledger, dict) and str(ledger.get('schema') or '').startswith('aio-m5-'):
         return True
     for r in (rows or ()):
-        if isinstance(r, dict) and ('mean_raw_op' in r or 'aux_sign_acc' in r or ('replay_error' in r and 'wired' in r)):
+        if isinstance(r, dict) and ('mean_raw_op' in r or 'aux_sign_acc' in r or 'search_improv_pct' in r or 'distill_loss' in r or ('replay_error' in r and 'wired' in r)):
             return True
     if isinstance(name, str) and re.match(r'^(?:m5[_-]|aio[-_.]?m\.?5)', name.strip(), re.I):
         return True
@@ -1467,7 +1469,7 @@ def _is_train_toks(toks, train_mods):
             return True
         if _re.search(r'(?:^|[/\\])run_m[2345][^/\\]*\.py$', tok):
             return True
-        if _re.search(r'(?:^|[/\\])train_m5\.py$', tok):
+        if _re.search(r'(?:^|[/\\])train_m5(?:_search)?\.py$', tok):
             return True
     return False
 
@@ -1480,21 +1482,23 @@ def _extract_out_flags(toks):
             vals.append(tok.split('=', 1)[1])
         elif tok.startswith('--out-dir='):
             vals.append(tok.split('=', 1)[1])
-    if not vals and any(_re.search(r'(?:^|[/\\])train_m5\.py$', str(t)) or t == 'scripts.train_m5' for t in (toks or ())):
+    if not vals and any(_re.search(r'(?:^|[/\\])train_m5_search\.py$', str(t)) or t == 'scripts.train_m5_search' for t in (toks or ())):
+        vals.append('runs/m5_search_distill')
+    elif not vals and any(_re.search(r'(?:^|[/\\])train_m5\.py$', str(t)) or t == 'scripts.train_m5' for t in (toks or ())):
         vals.append('runs/m5_pure_rl')
     return vals
 
 def _looks_m5_dir(d, tail_rows, cfg, ledger):
     if isinstance(cfg, dict):
-        if 'm5_cfg' in cfg or any(k in cfg for k in ('temporal_mode', 'pair_mem_mode', 'use_aux_sysid', 'use_work_order')):
+        if 'm5_cfg' in cfg or 'search_cfg' in cfg or any(k in cfg for k in ('temporal_mode', 'pair_mem_mode', 'use_aux_sysid', 'use_work_order', 'n_candidates')):
             return True
         tc = cfg.get('train_cfg')
-        if isinstance(tc, dict) and any(k in tc for k in ('temporal_mode', 'pair_mem_mode', 'use_aux_sysid', 'use_work_order')):
+        if isinstance(tc, dict) and any(k in tc for k in ('temporal_mode', 'pair_mem_mode', 'use_aux_sysid', 'use_work_order', 'n_candidates')):
             return True
     if isinstance(ledger, dict) and str(ledger.get('schema') or '').startswith('aio-m5-'):
         return True
     for r in tail_rows or ():
-        if isinstance(r, dict) and ('mean_raw_op' in r or 'aux_sign_acc' in r or ('replay_error' in r and 'wired' in r)):
+        if isinstance(r, dict) and ('mean_raw_op' in r or 'aux_sign_acc' in r or 'search_improv_pct' in r or 'distill_loss' in r or ('replay_error' in r and 'wired' in r)):
             return True
     return bool(_re.match(r'^(?:m5[_-]|aio[-_.]?m\.?5)', d.name, _re.I))
 
@@ -1526,10 +1530,14 @@ def _build_train_curve(mp, max_points=120, alpha=0.10):
                     op = _sf(r.get('raw_op'))
                 loss = _sf(r.get('loss_total'))
                 if loss is None:
+                    loss = _sf(r.get('distill_loss'))
+                if loss is None:
                     loss = _sf(r.get('loss'))
                 trip = _sf(r.get('trip_rate'))
                 aux = _sf(r.get('aux_sign_acc'))
                 kl = _sf(r.get('kl_ema'))
+                if kl is None:
+                    kl = _sf(r.get('ema_loss'))
                 if kl is None:
                     kl = _sf(r.get('kl'))
                 gn = _sf(r.get('grad_norm'))

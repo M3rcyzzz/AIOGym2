@@ -59,7 +59,11 @@ class SearchConfig:
     resample_future_disturbances: bool = True
     n_mc_noise: int = 1
     bootstrap_weight: float = 0.0
-    temp_beta: float = 4.0
+    temp_beta: float = 12.0
+    top_k_weights: int = 3
+    persistent_shift: bool = True
+    shift_decay_rho: float = 0.85
+    shift_len: int = 12
     tie_rel_tol: float = 0.01
     tie_abs_tol: float = 0.05
     guard_mode: str = "adaptive_fast"
@@ -297,106 +301,181 @@ def propose_structured_candidates(
     dir_pub = _public_direction_hint(obs_v2_fork, prior, a_orig, auth_f, gen, dev)
     half_L = max(1, (L + 1) // 2)
 
-    if K > len(macros):
-        # c = 4: "pulse_then_hold_pos" — sustained +dir*delta for ceil(L/2) ticks then 0.0
-        m_ppos = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
-        m_ppos[:, :half_L, :] = (dir_pub * delta)[:, None, :]
-        macros.append(m_ppos)
-        exec_lens.append(full_L_b)
-        kinds.append("pulse_then_hold_pos")
+    # In persistent_shift mode, construct closed-loop calibrated shift proposals (graded prior shifts,
+    # clean single-MV coordinate shifts with zero noise on other MVs, plus coordinated joint shifts)
+    # stored at offset 0 of cand_macro so rollout executes `clip(mu_pi + rho^offset * delta_k)` cleanly.
+    if bool(getattr(cfg, "persistent_shift", True)):
+        shift_L = max(1, int(getattr(cfg, "shift_len", 12)))
+        shift_L_b = torch.full((b,), shift_L, device=dev, dtype=torch.long)
+        shift_blind_or_L = torch.where(blind_b, ones_b, shift_L_b)
+        # Re-anchor exec_lens for hold/decel/inward to shift_len (still 1 under blind POMDP ambiguity)
+        for idx_r in range(1, len(exec_lens)):
+            exec_lens[idx_r] = shift_blind_or_L
 
-    if K > len(macros):
-        # c = 5: "pulse_then_hold_neg" — sustained -dir*delta for ceil(L/2) ticks then 0.0
-        m_pneg = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
-        m_pneg[:, :half_L, :] = (-dir_pub * delta)[:, None, :]
-        macros.append(m_pneg)
-        exec_lens.append(full_L_b)
-        kinds.append("pulse_then_hold_neg")
+        # Graded public prior-aligned persistent shifts around a_orig (slots 4, 5, 6)
+        # Note: dir_pub uses ONLY publicly-known signed links, so persistent shift_L_b is strictly causal!
+        for g_scale, g_name in ((0.06, "prior_shift_0p06"), (0.16, "prior_shift_0p16"), (-0.12, "prior_shift_neg0p12")):
+            if K > len(macros):
+                m_g = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
+                m_g[:, 0, :] = (a_orig + dir_pub * g_scale).clamp(-1.0, 1.0) * auth_f
+                macros.append(m_g)
+                exec_lens.append(shift_L_b)
+                kinds.append(g_name)
 
-    if K > len(macros):
-        # c = 6: "pulse_then_brake" — push +dir*delta for ceil(L/2) then counter-brake -0.5*dir*delta
-        m_pbrk = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
-        if L == 1:
-            m_pbrk[:, 0, :] = dir_pub * (0.75 * delta)
-        else:
-            m_pbrk[:, :half_L, :] = (dir_pub * delta)[:, None, :]
-            m_pbrk[:, half_L:, :] = (-0.5 * dir_pub * delta)[:, None, :]
-        macros.append(m_pbrk)
-        exec_lens.append(full_L_b)
-        kinds.append("pulse_then_brake")
+        # Slot 7: gentle single-tick probe for blind POMDP dual-control discovery (exec_len=1!)
+        if K > len(macros):
+            m_probe = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
+            probe_sgn = (torch.randint(0, 2, (b, m), generator=gen, device="cpu").float() * 2.0 - 1.0).to(dev)
+            m_probe[:, 0, :] = (a_orig + 0.12 * probe_sgn).clamp(-1.0, 1.0) * auth_f
+            macros.append(m_probe)
+            exec_lens.append(ones_b)
+            kinds.append("small_probe")
 
-    if K > len(macros):
-        # c = 7: "small_probe" — gentle +-0.15*dir on tick 0 then 0.0 (exec_len = 1 for immediate reaction!)
-        m_probe = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
-        probe_sgn = (torch.randint(0, 2, (b, m), generator=gen, device="cpu").float() * 2.0 - 1.0).to(dev)
-        m_probe[:, 0, :] = 0.15 * probe_sgn * auth_f
-        macros.append(m_probe)
-        exec_lens.append(ones_b)
-        kinds.append("small_probe")
-
-    if K > len(macros):
-        # c = 8: "elite_reuse" if elite_macro_prev provided, else an extra joint AR(1) candidate
-        if elite_macro_prev is not None and elite_macro_prev.shape == (b, L, m):
-            m_elite = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
-            if L > 1:
-                m_elite[:, :-1, :] = elite_macro_prev.to(device=dev, dtype=torch.float32)[:, 1:, :]
+        # Slot 8: elite reuse (when supplied) or stronger prior-aligned rescue shift
+        if K > len(macros):
+            if elite_macro_prev is not None and elite_macro_prev.shape == (b, L, m):
+                m_elite = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
+                m_elite[:, 0, :] = elite_macro_prev.to(device=dev, dtype=torch.float32)[:, 0, :] * auth_f
+                macros.append(m_elite)
+                exec_lens.append(shift_L_b)
+                kinds.append("elite_reuse")
             else:
-                m_elite[:, 0, :] = elite_macro_prev.to(device=dev, dtype=torch.float32)[:, 0, :]
-            macros.append(m_elite * auth_f[:, None, :])
-            exec_lens.append(blind_or_L)
-            kinds.append("elite_reuse")
-        else:
-            # Larger public-aligned corrective pulse (helps near-zero student jump toward setpoint!)
-            m_boost = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
-            m_boost[:, :half_L, :] = (dir_pub * min(0.85, 2.0 * delta))[:, None, :]
-            macros.append(m_boost)
+                m_boost = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
+                m_boost[:, 0, :] = (a_orig + dir_pub * 0.30).clamp(-1.0, 1.0) * auth_f
+                macros.append(m_boost)
+                exec_lens.append(shift_L_b)
+                kinds.append("prior_shift_0p30")
+
+        # Clean single-MV coordinate shifts (zero noise on other MVs!) + graded coordinated joint shifts
+        n_rem = K - len(macros)
+        n_joint_reserve = min(4, max(2, n_rem // 3)) if n_rem >= 3 else n_rem
+        n_coord_slots = max(0, n_rem - n_joint_reserve)
+        rot_offset = int((int(search_seed) + int(fork_tick) * 7 + int(cem_round) * 13) % max(1, m))
+        for ci in range(n_coord_slots):
+            mv_j = (rot_offset + (ci // 2)) % max(1, m)
+            sgn_base = torch.where(dir_pub[:, mv_j].abs() > 0.5, dir_pub[:, mv_j], torch.ones((b,), device=dev))
+            step_dir = sgn_base if (ci % 2 == 0) else -sgn_base
+            step_mag = 0.08 if ((ci // 2) % 2 == 0) else 0.16
+            m_c = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
+            a_c = a_orig.clone()
+            a_c[:, mv_j] = (a_c[:, mv_j] + step_mag * step_dir * auth_f[:, mv_j]).clamp(-1.0, 1.0)
+            m_c[:, 0, :] = a_c * auth_f
+            macros.append(m_c)
+            exec_lens.append(shift_blind_or_L if (ci % 2 == 0) else shift_L_b)
+            kinds.append("coord_pos" if (ci % 2 == 0) else "coord_neg")
+
+        # Remaining slots: coordinated multi-MV joint shifts covering fine -> rescue scales
+        joint_scales = (0.08, 0.16, 0.28, 0.38)
+        n_rem_j = K - len(macros)
+        for ji in range(n_rem_j):
+            scale_j = joint_scales[ji % len(joint_scales)]
+            eps_j = torch.randn((b, m), generator=gen, device="cpu").to(dev) * scale_j * auth_f
+            m_j = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
+            m_j[:, 0, :] = (a_orig + eps_j).clamp(-1.0, 1.0) * auth_f
+            macros.append(m_j)
+            exec_lens.append(shift_blind_or_L if (ji == 0) else shift_L_b)
+            kinds.append("joint_shift_small" if scale_j <= 0.16 else "joint_shift_wide")
+    else:
+        if K > len(macros):
+            # c = 4: "pulse_then_hold_pos" — sustained +dir*delta for ceil(L/2) ticks then 0.0
+            m_ppos = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
+            m_ppos[:, :half_L, :] = (dir_pub * delta)[:, None, :]
+            macros.append(m_ppos)
             exec_lens.append(full_L_b)
-            kinds.append("pulse_strong")
+            kinds.append("pulse_then_hold_pos")
 
-    # c = 9..K-1: iCEM temporally-correlated colored-noise multi-MV joint perturbations (AR(1) rho=0.7)
-    n_rem = K - len(macros)
-    if n_rem > 0:
-        eps_all = _ar1_colored_noise((b, n_rem, L, m), rho=0.7, generator=gen, device=dev)
-        # Pre-generate sparse 1-2 MV masks on CPU for deterministic sparse candidates
-        perm_scores = torch.rand((b, n_rem, m), generator=gen, device="cpu").to(dev)
-        # Prefer writable MVs when picking sparse channels
-        perm_scores = perm_scores * auth_f[:, None, :] + (auth_f[:, None, :] - 1.0) * 10.0
+        if K > len(macros):
+            # c = 5: "pulse_then_hold_neg" — sustained -dir*delta for ceil(L/2) ticks then 0.0
+            m_pneg = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
+            m_pneg[:, :half_L, :] = (-dir_pub * delta)[:, None, :]
+            macros.append(m_pneg)
+            exec_lens.append(full_L_b)
+            kinds.append("pulse_then_hold_neg")
 
-        for j in range(n_rem):
-            mode = j % 4
-            # Vary scale across candidates so both fine local and wider joint moves are covered
-            scale_mult = 1.0 if (j % 3 == 0) else (1.5 if (j % 3 == 1) else 0.6)
-            step_eps = eps_all[:, j] * (delta * scale_mult)
-            if mode == 0:
-                # Dense correlated around a_orig
-                cand = a_orig[:, None, :] + step_eps
-                kind_j = "joint_dense_orig"
-            elif mode == 1:
-                # Dense correlated around 0
-                cand = step_eps
-                kind_j = "joint_dense_zero"
-            elif mode == 2:
-                # Sparse 1-2 MV around a_orig
-                k_sp = min(m, 1 if (j % 8 < 4) else 2)
-                top_idx = torch.topk(perm_scores[:, j], k=k_sp, dim=-1).indices  # (B, k_sp)
-                sp_mask = torch.zeros((b, m), device=dev, dtype=torch.float32)
-                sp_mask.scatter_(1, top_idx, 1.0)
-                cand = a_orig[:, None, :] + step_eps * sp_mask[:, None, :]
-                kind_j = "joint_sparse_orig"
+        if K > len(macros):
+            # c = 6: "pulse_then_brake" — push +dir*delta for ceil(L/2) then counter-brake -0.5*dir*delta
+            m_pbrk = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
+            if L == 1:
+                m_pbrk[:, 0, :] = dir_pub * (0.75 * delta)
             else:
-                # Sparse 1-2 MV around 0
-                k_sp = min(m, 1 if (j % 8 < 4) else 2)
-                top_idx = torch.topk(perm_scores[:, j], k=k_sp, dim=-1).indices
-                sp_mask = torch.zeros((b, m), device=dev, dtype=torch.float32)
-                sp_mask.scatter_(1, top_idx, 1.0)
-                cand = step_eps * sp_mask[:, None, :]
-                kind_j = "joint_sparse_zero"
+                m_pbrk[:, :half_L, :] = (dir_pub * delta)[:, None, :]
+                m_pbrk[:, half_L:, :] = (-0.5 * dir_pub * delta)[:, None, :]
+            macros.append(m_pbrk)
+            exec_lens.append(full_L_b)
+            kinds.append("pulse_then_brake")
 
-            cand = cand.clamp(-1.0, 1.0) * auth_f[:, None, :]
-            macros.append(cand)
-            # Half of joint candidates branch back to frozen pi at tick 1 under blind ambiguity
-            exec_lens.append(blind_or_L if (j % 2 == 0) else full_L_b)
-            kinds.append(kind_j)
+        if K > len(macros):
+            # c = 7: "small_probe" — gentle +-0.15*dir on tick 0 then 0.0 (exec_len = 1 for immediate reaction!)
+            m_probe = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
+            probe_sgn = (torch.randint(0, 2, (b, m), generator=gen, device="cpu").float() * 2.0 - 1.0).to(dev)
+            m_probe[:, 0, :] = 0.15 * probe_sgn * auth_f
+            macros.append(m_probe)
+            exec_lens.append(ones_b)
+            kinds.append("small_probe")
+
+        if K > len(macros):
+            # c = 8: "elite_reuse" if elite_macro_prev provided, else an extra joint AR(1) candidate
+            if elite_macro_prev is not None and elite_macro_prev.shape == (b, L, m):
+                m_elite = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
+                if L > 1:
+                    m_elite[:, :-1, :] = elite_macro_prev.to(device=dev, dtype=torch.float32)[:, 1:, :]
+                else:
+                    m_elite[:, 0, :] = elite_macro_prev.to(device=dev, dtype=torch.float32)[:, 0, :]
+                macros.append(m_elite * auth_f[:, None, :])
+                exec_lens.append(blind_or_L)
+                kinds.append("elite_reuse")
+            else:
+                # Larger public-aligned corrective pulse (helps near-zero student jump toward setpoint!)
+                m_boost = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
+                m_boost[:, :half_L, :] = (dir_pub * min(0.85, 2.0 * delta))[:, None, :]
+                macros.append(m_boost)
+                exec_lens.append(full_L_b)
+                kinds.append("pulse_strong")
+
+        # c = 9..K-1: iCEM temporally-correlated colored-noise multi-MV joint perturbations (AR(1) rho=0.7)
+        n_rem = K - len(macros)
+        if n_rem > 0:
+            eps_all = _ar1_colored_noise((b, n_rem, L, m), rho=0.7, generator=gen, device=dev)
+            # Pre-generate sparse 1-2 MV masks on CPU for deterministic sparse candidates
+            perm_scores = torch.rand((b, n_rem, m), generator=gen, device="cpu").to(dev)
+            # Prefer writable MVs when picking sparse channels
+            perm_scores = perm_scores * auth_f[:, None, :] + (auth_f[:, None, :] - 1.0) * 10.0
+
+            for j in range(n_rem):
+                mode = j % 4
+                # Vary scale across candidates so both fine local and wider joint moves are covered
+                scale_mult = 1.0 if (j % 3 == 0) else (1.5 if (j % 3 == 1) else 0.6)
+                step_eps = eps_all[:, j] * (delta * scale_mult)
+                if mode == 0:
+                    # Dense correlated around a_orig
+                    cand = a_orig[:, None, :] + step_eps
+                    kind_j = "joint_dense_orig"
+                elif mode == 1:
+                    # Dense correlated around 0
+                    cand = step_eps
+                    kind_j = "joint_dense_zero"
+                elif mode == 2:
+                    # Sparse 1-2 MV around a_orig
+                    k_sp = min(m, 1 if (j % 8 < 4) else 2)
+                    top_idx = torch.topk(perm_scores[:, j], k=k_sp, dim=-1).indices  # (B, k_sp)
+                    sp_mask = torch.zeros((b, m), device=dev, dtype=torch.float32)
+                    sp_mask.scatter_(1, top_idx, 1.0)
+                    cand = a_orig[:, None, :] + step_eps * sp_mask[:, None, :]
+                    kind_j = "joint_sparse_orig"
+                else:
+                    # Sparse 1-2 MV around 0
+                    k_sp = min(m, 1 if (j % 8 < 4) else 2)
+                    top_idx = torch.topk(perm_scores[:, j], k=k_sp, dim=-1).indices
+                    sp_mask = torch.zeros((b, m), device=dev, dtype=torch.float32)
+                    sp_mask.scatter_(1, top_idx, 1.0)
+                    cand = step_eps * sp_mask[:, None, :]
+                    kind_j = "joint_sparse_zero"
+
+                cand = cand.clamp(-1.0, 1.0) * auth_f[:, None, :]
+                macros.append(cand)
+                # Half of joint candidates branch back to frozen pi at tick 1 under blind ambiguity
+                exec_lens.append(blind_or_L if (j % 2 == 0) else full_L_b)
+                kinds.append(kind_j)
 
     cand_macro = torch.stack(macros, dim=1)  # (B, K, L, M)
     cand_exec_len = torch.stack(exec_lens, dim=1)  # (B, K)
@@ -452,6 +531,17 @@ def _rollout_candidates_single_mc(
     # Broadcast cand_macro (B, K, L, M) -> (B, W, K, L, M) -> (B*W*K, L, M)
     macro_flat = cand_macro[:, None, :, :, :].expand(b, w, k_cnt, L, m).reshape(n_tot, L, m).contiguous()
     exec_len_flat = cand_exec_len[:, None, :].expand(b, w, k_cnt).reshape(n_tot).contiguous()
+    use_pshift = bool(getattr(cfg, "persistent_shift", True))
+    rho_shift = float(getattr(cfg, "shift_decay_rho", 0.85))
+    shift_len_cfg = max(1, int(getattr(cfg, "shift_len", 12)))
+    if use_pshift:
+        # Target action at offset=0; convexly blends `(1 - rho^offset) * mu_f + rho^offset * cand_t0`
+        # (equals `mu_f + rho^offset * delta` when unclipped, AND cleanly overrides rail-locked `mu_f`!)
+        t0_flat = cand_macro[:, :, 0, :][:, None, :, :].expand(b, w, k_cnt, m).reshape(n_tot, m).contiguous()
+        k_idx_flat = torch.arange(k_cnt, device=device, dtype=torch.long).repeat(b * w)
+    else:
+        t0_flat = None
+        k_idx_flat = None
 
     rollout_cost_all = torch.empty((n_tot,), device=device, dtype=torch.float64)
     tail_val_all = torch.empty((n_tot,), device=device, dtype=torch.float64)
@@ -476,6 +566,8 @@ def _rollout_candidates_single_mc(
         dt_c = dt[b_idx_dev].detach().clone()
         macro_c = macro_flat[start:end]
         exec_c = exec_len_flat[start:end]
+        t0_c = None if t0_flat is None else t0_flat[start:end]
+        k_idx_c = None if k_idx_flat is None else k_idx_flat[start:end]
 
         stopped_sim = (sim_st.fail | sim_st.tripped).to(device=sim_dev, dtype=torch.bool)
         first_fail = sim_st.fail.to(device=device, dtype=torch.bool)
@@ -503,7 +595,31 @@ def _rollout_candidates_single_mc(
                 mu_t, _ls_t, m5_st = policy.step_act(obs_v2_t, prior_c, dt_c, m5_st)
             mu_f = torch.nan_to_num(mu_t.float(), nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
 
-            if offset < L:
+            if use_pshift and t0_c is not None and k_idx_c is not None:
+                if offset == 0:
+                    use_macro = offset < exec_c
+                    action_raw = torch.where(use_macro[:, None], macro_c[:, 0, :], mu_f)
+                elif offset < shift_len_cfg:
+                    use_shift = offset < exec_c
+                    w_dec = rho_shift ** offset
+                    blended = ((1.0 - w_dec) * mu_f + w_dec * t0_c).clamp(-1.0, 1.0)
+                    shifted = torch.where(
+                        (k_idx_c == 0)[:, None],
+                        mu_f,
+                        torch.where(
+                            (k_idx_c == 1)[:, None],
+                            torch.zeros_like(mu_f),
+                            torch.where(
+                                (k_idx_c == 2)[:, None],
+                                0.5 * mu_f,
+                                blended,
+                            ),
+                        ),
+                    )
+                    action_raw = torch.where(use_shift[:, None], shifted, mu_f)
+                else:
+                    action_raw = mu_f
+            elif offset < L:
                 use_macro = offset < exec_c
                 action_raw = torch.where(use_macro[:, None], macro_c[:, offset, :], mu_f)
             else:
@@ -1040,6 +1156,19 @@ def search_at_fork(
                     scale_u = max(abs(float(best_q_64[u].item())), 1.0)
                     adv_u = (best_q_64[u] - cand_q_64[u]) / scale_u
                     conf_u = 1.0
+                # Sharpen to top-K strictly improving candidates so noisy suboptimal draws never dilute target
+                top_k_cap = max(1, int(getattr(cfg_use, "top_k_weights", 3)))
+                if int(elig.sum().item()) > top_k_cap:
+                    top_ord = order_final[u]
+                    kept_mask = torch.zeros((K,), device=dev, dtype=torch.bool)
+                    kept_n = 0
+                    for idx_c in top_ord.tolist():
+                        if bool(elig[idx_c].item()):
+                            kept_mask[idx_c] = True
+                            kept_n += 1
+                            if kept_n >= top_k_cap:
+                                break
+                    elig = kept_mask
                 if not bool(elig.any().item()):
                     elig = torch.zeros((K,), device=dev, dtype=torch.bool)
                     elig[int(best_idx[u].item())] = True
@@ -1051,11 +1180,22 @@ def search_at_fork(
                 cand_weights[u] = w_u
                 sample_confidence[u] = conf_u
             else:
-                # No genuine improvement over orig (pure tie or orig strictly survived while others tripped)
+                # No candidate beat orig beyond tie_tol:
+                # Distinguish (A) calm/well-controlled state where orig strictly beats moving away
+                # vs (B) genuine uninformative noise tie where all candidates produce identical cost.
                 b_u = int(best_idx[u].item())
                 cand_weights[u, b_u] = 1.0
-                if bool(orig_surv[u].item()) and bool((~cand_surv[u, 1:]).any().item()):
-                    sample_confidence[u] = 0.05
+                if bool(orig_surv[u].item()) and K > 1:
+                    other_q = cand_q_64[u, 1:]
+                    med_other = float(torch.median(other_q).item())
+                    orig_u_val = float(orig_q_64[u].item())
+                    thr_u = float(tie_thresh[u].item())
+                    any_other_trip = bool((~cand_surv[u, 1:]).any().item())
+                    if any_other_trip or ((med_other - orig_u_val) > thr_u):
+                        rel_margin = max(0.0, (med_other - orig_u_val) / max(abs(med_other), 1.0))
+                        sample_confidence[u] = min(0.50, max(0.15, rel_margin)) if (med_other - orig_u_val) > thr_u else 0.15
+                    else:
+                        sample_confidence[u] = 0.0
                 else:
                     sample_confidence[u] = 0.0
 

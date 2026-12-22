@@ -307,9 +307,13 @@ class SearchDistillConfig:
     cem_rounds: int = 1
     macro_len: int = 4
     horizon_ticks: int = 48
-    n_forks_per_ep: int = 3
+    n_forks_per_ep: int = 6
     n_belief_worlds: int = 2
     max_bootstrap_weight: float = 0.5
+    persistent_shift: bool = True
+    shift_decay_rho: float = 0.85
+    shift_len: int = 12
+    guided_rollout_prob: float = 0.75
 
     # Off-Policy Replay & Periodic Reanalyze
     replay_capacity: int = 2048
@@ -321,7 +325,7 @@ class SearchDistillConfig:
     priority_floor: float = 0.15
 
     # Improvement-Weighted Self-Distillation + TwoHot Value Loss + EMA Trust Region
-    distill_updates: int = 6
+    distill_updates: int = 12
     distill_batch_size: int = 32
     prefix_grad_len: int = 16
     lr: float = 2e-4
@@ -332,8 +336,8 @@ class SearchDistillConfig:
     ema_tau: float = 0.05
     w_val: float = 0.25
     beta_ema: float = 0.02
-    huber_beta: float = 0.1
-    safe_init_gain: float = 0.001
+    huber_beta: float = 0.05
+    safe_init_gain: float = 3e-6
     bf16: Optional[bool] = None
 
     # Execution, Telemetry, Checkpointing, Pure-DEV Eval & Resume
@@ -795,6 +799,9 @@ def _build_search_config(cfg: SearchDistillConfig, *, use_bf16: bool = False) ->
         "horizon_ticks": int(cfg.horizon_ticks),
         "n_belief_worlds": int(cfg.n_belief_worlds),
         "bootstrap_weight": 0.0,
+        "persistent_shift": bool(cfg.persistent_shift),
+        "shift_decay_rho": float(cfg.shift_decay_rho),
+        "shift_len": int(cfg.shift_len),
         "guard_mode": str(cfg.guard_mode),
         "use_bf16": bool(use_bf16),
     }
@@ -1384,6 +1391,14 @@ class M5SearchDistillEngine:
 
             elite_macro_prev: Optional[torch.Tensor] = None
             bw = _call_bootstrap_weight(self.wrapper, self._recent_val_ce, float(cfg.max_bootstrap_weight))
+            use_guided = (
+                float(cfg.guided_rollout_prob) > 0.0
+                and _u64_float(_mix_hash(cfg.seed, iter_idx, "guided_rollout")) < float(cfg.guided_rollout_prob)
+            )
+            guided_shift = torch.zeros((b, nmv), device=dev, dtype=torch.float32)
+            guided_age = torch.full((b,), 999999, device=dev, dtype=torch.long)
+            shift_rho = float(getattr(cfg, "shift_decay_rho", 0.85))
+            shift_len_ep = max(1, int(getattr(cfg, "shift_len", 12)))
 
             orig_q_vals: list[float] = []
             best_q_vals: list[float] = []
@@ -1585,17 +1600,40 @@ class M5SearchDistillEngine:
                             self.replay_buffer.add(item)
                             n_items_added += 1
 
-                # Advance episode under frozen current policy
+                # Advance episode under frozen current policy (or search-guided persistent shift when active)
                 with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
                     mu, _log_std, m5_state = policy.step_act(obs_v2, prior_b, dt_b, m5_state)
                 mu_f = torch.nan_to_num(mu.float(), nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
+                if use_guided and ti in anchor_set and "res" in locals() and int(alive_indices.numel()) > 0:
+                    ba_dev = res.best_action.detach().to(device=dev, dtype=torch.float32)
+                    if all_alive:
+                        guided_shift = ba_dev - mu_f
+                        guided_age.zero_()
+                    else:
+                        idx_g = alive_indices.to(device=dev, dtype=torch.long)
+                        guided_shift[idx_g] = ba_dev - mu_f.index_select(0, idx_g)
+                        guided_age[idx_g] = 0
+                if use_guided:
+                    active_g = guided_age < shift_len_ep
+                    decay_g = torch.where(
+                        active_g,
+                        torch.pow(
+                            torch.full((b,), shift_rho, device=dev, dtype=torch.float32),
+                            guided_age.clamp(0, shift_len_ep).to(dtype=torch.float32),
+                        ),
+                        torch.zeros((b,), device=dev, dtype=torch.float32),
+                    )
+                    cmd_raw = (mu_f + decay_g[:, None] * guided_shift).clamp(-1.0, 1.0)
+                    guided_age = guided_age + 1
+                else:
+                    cmd_raw = mu_f
                 alive_pre_sim = ~stopped
                 alive_pre_dev = alive_pre_sim.to(device=dev, dtype=torch.float32)
 
                 auth_mask, clipped_req = compute_public_write_auth_and_clip(
-                    obs, mu_f, device=dev, unbatched=False
+                    obs, cmd_raw, device=dev, unbatched=False
                 )
-                exec_act = (clipped_req if is_wired else (mu_f * auth_mask.float())) * alive_pre_dev[:, None]
+                exec_act = (clipped_req if is_wired else (cmd_raw * auth_mask.float())) * alive_pre_dev[:, None]
 
                 state, out = hflash_step(
                     batch,
@@ -1759,8 +1797,10 @@ class M5SearchDistillEngine:
                 ordered_idxs.extend(idxs)
                 mu_parts.append(mu_g)
                 if value_head is not None and float(cfg.w_val) > 0.0:
+                    # Detach policy latent state so unconverged TwoHot value gradients never distort policy trunk!
+                    st_val_in = st_after_g.detach() if hasattr(st_after_g, "detach") else st_after_g
                     with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
-                        v_log_g = value_head.forward_from_state(self.wrapper.policy, st_after_g, obs_fork_g)
+                        v_log_g = value_head.forward_from_state(self.wrapper.policy, st_val_in, obs_fork_g)
                     v_logits_parts.append(v_log_g.float())
 
             mu_pred = torch.cat(mu_parts, dim=0)  # (B_grp, M) FP32

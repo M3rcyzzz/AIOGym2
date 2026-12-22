@@ -140,9 +140,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--cem-rounds", type=int, default=1, help="CEM refinement rounds per fork search")
     ap.add_argument("--macro-len", type=int, default=4, help="Macro action chunk length L in fork search")
     ap.add_argument("--horizon-ticks", type=int, default=48, help="Real-Hflash fork lookahead rollout ticks")
-    ap.add_argument("--n-forks-per-ep", type=int, default=3, help="Number of diverse fork anchor ticks per episode")
+    ap.add_argument("--n-forks-per-ep", type=int, default=6, help="Number of diverse fork anchor ticks per episode")
     ap.add_argument("--n-belief-worlds", type=int, default=2, help="Number of belief-set worlds W per fork search")
     ap.add_argument("--max-bootstrap-weight", type=float, default=0.5, help="Upper bound on TwoHot tail bootstrap weight")
+    ap.add_argument(
+        "--persistent-shift",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use closed-loop exponentially-decayed persistent policy shifts in fork search",
+    )
+    ap.add_argument("--shift-decay-rho", type=float, default=0.85, help="Exponential decay factor rho for persistent shift search")
+    ap.add_argument("--shift-len", type=int, default=12, help="Persistent shift horizon length L_shift in ticks")
+    ap.add_argument("--guided-rollout-prob", type=float, default=0.75, help="Probability an episode executes search-guided persistent shift rollout")
 
     # Off-policy replay & periodic Reanalyze
     ap.add_argument("--replay-capacity", type=int, default=2048, help="Max items in prioritized SearchReplayBuffer")
@@ -159,7 +168,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--priority-floor", type=float, default=0.15, help="Floor sampling priority preserving calm/normal states")
 
     # Improvement-weighted self-distillation & optimization
-    ap.add_argument("--distill-updates", type=int, default=6, help="Off-policy distillation gradient updates per iteration")
+    ap.add_argument("--distill-updates", type=int, default=12, help="Off-policy distillation gradient updates per iteration")
     ap.add_argument("--distill-batch-size", type=int, default=32, help="Replay batch size per distillation update")
     ap.add_argument("--prefix-grad-len", type=int, default=16, help="Causal prefix ticks carrying gradient into encoders")
     ap.add_argument("--lr", type=float, default=2e-4, help="Peak AdamW learning rate")
@@ -170,8 +179,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ema-tau", type=float, default=0.05, help="EMA deploy actor smoothing rate")
     ap.add_argument("--w-val", type=float, default=0.25, help="DreamerV3 TwoHot value loss weight")
     ap.add_argument("--beta-ema", type=float, default=0.02, help="Gentle EMA trust-region anchor weight")
-    ap.add_argument("--huber-beta", type=float, default=0.1, help="SmoothL1 beta for action distillation loss")
-    ap.add_argument("--safe-init-gain", type=float, default=0.001, help="Safe near-zero action-head initialization gain")
+    ap.add_argument("--huber-beta", type=float, default=0.05, help="SmoothL1 beta for action distillation loss")
+    ap.add_argument("--safe-init-gain", type=float, default=3e-6, help="Safe near-zero action-head initialization gain (3-seed 0.000%% push-out)")
 
     # Run schedule, telemetry, checkpointing, DEV eval & resume
     ap.add_argument("--iters", type=int, default=2000, help="Total training iterations")
@@ -252,6 +261,10 @@ def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConf
         n_forks_per_ep=int(args.n_forks_per_ep),
         n_belief_worlds=int(args.n_belief_worlds),
         max_bootstrap_weight=float(args.max_bootstrap_weight),
+        persistent_shift=bool(args.persistent_shift),
+        shift_decay_rho=float(args.shift_decay_rho),
+        shift_len=int(args.shift_len),
+        guided_rollout_prob=float(args.guided_rollout_prob),
         replay_capacity=int(args.replay_capacity),
         max_prefix_len=int(args.max_prefix_len),
         reanalyze_store_frac=float(args.reanalyze_store_frac),

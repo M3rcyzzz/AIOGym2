@@ -1040,8 +1040,10 @@ def test_train_m5_search_cli_defaults_and_help() -> None:
     assert cfg.cem_rounds == 1
     assert cfg.macro_len == 4
     assert cfg.horizon_ticks == 48
-    assert cfg.n_forks_per_ep == 3
-    assert cfg.distill_updates == 6
+    assert cfg.n_forks_per_ep == 6
+    assert cfg.distill_updates == 12
+    assert cfg.persistent_shift is True
+    assert math.isclose(cfg.guided_rollout_prob, 0.75)
     assert cfg.distill_batch_size == 32
     assert cfg.replay_capacity == 2048
     assert cfg.reanalyze_every == 10
@@ -1050,7 +1052,7 @@ def test_train_m5_search_cli_defaults_and_help() -> None:
     assert math.isclose(cfg.lr, 2e-4)
     assert math.isclose(cfg.w_val, 0.25)
     assert math.isclose(cfg.beta_ema, 0.02)
-    assert math.isclose(cfg.safe_init_gain, 0.001)
+    assert math.isclose(cfg.safe_init_gain, 3e-6)
     assert cfg.grad_ckpt is False
     assert cfg.bf16 is None  # auto True on CUDA, False on CPU
     assert cfg.eval_every == 25
