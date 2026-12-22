@@ -41,6 +41,12 @@ from typing import Any, Literal, Mapping, Optional, Sequence, Union
 import torch
 from torch import nn
 
+from aio.m4.action_compare import (
+    ActionComparisonReplayBuffer,
+    compute_action_compare_aux_loss,
+    generate_local_action_comparisons,
+    rejudge_stale_samples,
+)
 from aio.m4.core_v5 import (
     LAG_BINS_V5,
     M5_SIZES,
@@ -316,7 +322,20 @@ class M5TrainConfig:
     probe_fork: bool = False
     compile: bool = False
     small_gain_init: bool = True
+    small_gain_init_scale: float = 0.02
     normalize_critic_targets: bool = True
+
+    # Optional OFF-BY-DEFAULT online counterfactual hold/inward/joint preference hook (#584)
+    cf_hold_inward_weight: float = 0.0
+    cf_hold_inward_every: int = 0
+    cf_hold_inward_horizon_s: float = 64.0
+    cf_hold_inward_delta: float = 0.20
+    cf_hold_inward_units: int = 8
+    cf_hold_inward_max_horizon_ticks: int = 64
+    cf_hold_inward_buffer_cap: int = 256
+    cf_hold_inward_batch_size: int = 16
+    cf_hold_inward_max_lag: int = 4
+    cf_hold_inward_rejudge_max: int = 8
 
     # Pure-RL optimization hyperparameters (RL V5)
     lr: float = 1e-4
@@ -376,6 +395,16 @@ class M5TrainConfig:
             )
         if int(self.tile_axial_c) < 0:
             raise ValueError(f"tile_axial_c must be >= 0, got {self.tile_axial_c!r}")
+        if not math.isfinite(float(self.small_gain_init_scale)) or float(self.small_gain_init_scale) <= 0.0:
+            raise ValueError(
+                f"small_gain_init_scale must be finite and > 0, got {self.small_gain_init_scale!r}"
+            )
+        if not math.isfinite(float(self.cf_hold_inward_weight)) or float(self.cf_hold_inward_weight) < 0.0:
+            raise ValueError(
+                f"cf_hold_inward_weight must be finite and >= 0, got {self.cf_hold_inward_weight!r}"
+            )
+        if int(self.cf_hold_inward_every) < 0:
+            raise ValueError(f"cf_hold_inward_every must be >= 0, got {self.cf_hold_inward_every!r}")
 
     def to_m5_config(self) -> M5Config:
         return M5Config(
@@ -2658,6 +2687,11 @@ def run_m5_dev_eval(
     suite_losses: dict[str, float] = {}
     suite_in_band: dict[str, float] = {}
     suite_safe: dict[str, float] = {}
+    suite_push_out: dict[str, float] = {}
+    suite_late_push_out: dict[str, float] = {}
+    suite_pre_clip: dict[str, float] = {}
+    suite_post_clip: dict[str, float] = {}
+    suite_clip_eat: dict[str, float] = {}
     suite_wiring_summary: dict[str, Any] = {}
     suite_fault_recovery_summary: dict[str, Any] = {}
 
@@ -2673,6 +2707,18 @@ def run_m5_dev_eval(
                 return wv
         return {}
 
+    def _extract_late_win(entry: Mapping[str, Any]) -> Mapping[str, Any]:
+        wins = entry.get("windows") or {}
+        if not isinstance(wins, Mapping):
+            return {}
+        wlabels = entry.get("window_labels")
+        if isinstance(wlabels, (list, tuple)) and wlabels and wlabels[-1] in wins:
+            return wins[wlabels[-1]]
+        for wv in wins.values():
+            if isinstance(wv, Mapping) and wv.get("slot") == "w4":
+                return wv
+        return {}
+
     for sname, sres in report["suites"].items():
         if sres.get("wiring_summary") is not None:
             suite_wiring_summary[sname] = sres["wiring_summary"]
@@ -2682,31 +2728,68 @@ def run_m5_dev_eval(
             arm_losses: list[float] = []
             arm_ib: list[float] = []
             arm_sf: list[float] = []
+            arm_po: list[float] = []
+            arm_lpo: list[float] = []
+            arm_pre: list[float] = []
+            arm_post: list[float] = []
+            arm_eat: list[float] = []
             for aname in ("real_history", "no_probe", "allow_probe"):
                 arm = (sres.get("arms") or {}).get(aname)
                 if not isinstance(arm, Mapping):
                     continue
                 full_w = _extract_full_win(arm)
+                late_w = _extract_late_win(arm)
                 if full_w.get("mean_loss") is not None:
                     arm_losses.append(float(full_w["mean_loss"]))
                 if full_w.get("in_band_pct") is not None:
                     arm_ib.append(float(full_w["in_band_pct"]))
                 if full_w.get("safe_pct") is not None:
                     arm_sf.append(float(full_w["safe_pct"]))
+                if full_w.get("boundary_push_out_rate_pct") is not None:
+                    arm_po.append(float(full_w["boundary_push_out_rate_pct"]))
+                if late_w.get("boundary_push_out_rate_pct") is not None:
+                    arm_lpo.append(float(late_w["boundary_push_out_rate_pct"]))
+                if full_w.get("pre_clip_mean_abs_cmd") is not None:
+                    arm_pre.append(float(full_w["pre_clip_mean_abs_cmd"]))
+                if full_w.get("post_clip_mean_abs_cmd") is not None:
+                    arm_post.append(float(full_w["post_clip_mean_abs_cmd"]))
+                if full_w.get("clip_eat_frac_pct") is not None:
+                    arm_eat.append(float(full_w["clip_eat_frac_pct"]))
             if arm_losses:
                 suite_losses[sname] = sum(arm_losses) / len(arm_losses)
             if arm_ib:
                 suite_in_band[sname] = sum(arm_ib) / len(arm_ib)
             if arm_sf:
                 suite_safe[sname] = sum(arm_sf) / len(arm_sf)
+            if arm_po:
+                suite_push_out[sname] = sum(arm_po) / len(arm_po)
+            if arm_lpo:
+                suite_late_push_out[sname] = sum(arm_lpo) / len(arm_lpo)
+            if arm_pre:
+                suite_pre_clip[sname] = sum(arm_pre) / len(arm_pre)
+            if arm_post:
+                suite_post_clip[sname] = sum(arm_post) / len(arm_post)
+            if arm_eat:
+                suite_clip_eat[sname] = sum(arm_eat) / len(arm_eat)
         else:
             full_w = _extract_full_win(sres)
+            late_w = _extract_late_win(sres)
             if full_w.get("mean_loss") is not None:
                 suite_losses[sname] = float(full_w["mean_loss"])
             if full_w.get("in_band_pct") is not None:
                 suite_in_band[sname] = float(full_w["in_band_pct"])
             if full_w.get("safe_pct") is not None:
                 suite_safe[sname] = float(full_w["safe_pct"])
+            if full_w.get("boundary_push_out_rate_pct") is not None:
+                suite_push_out[sname] = float(full_w["boundary_push_out_rate_pct"])
+            if late_w.get("boundary_push_out_rate_pct") is not None:
+                suite_late_push_out[sname] = float(late_w["boundary_push_out_rate_pct"])
+            if full_w.get("pre_clip_mean_abs_cmd") is not None:
+                suite_pre_clip[sname] = float(full_w["pre_clip_mean_abs_cmd"])
+            if full_w.get("post_clip_mean_abs_cmd") is not None:
+                suite_post_clip[sname] = float(full_w["post_clip_mean_abs_cmd"])
+            if full_w.get("clip_eat_frac_pct") is not None:
+                suite_clip_eat[sname] = float(full_w["clip_eat_frac_pct"])
 
     mean_log_loss = (
         sum(math.log1p(max(0.0, v)) for v in suite_losses.values()) / max(len(suite_losses), 1)
@@ -2714,6 +2797,11 @@ def run_m5_dev_eval(
     mean_loss = sum(suite_losses.values()) / max(len(suite_losses), 1)
     mean_ib = sum(suite_in_band.values()) / max(len(suite_in_band), 1)
     mean_safe = sum(suite_safe.values()) / max(len(suite_safe), 1)
+    mean_po = (sum(suite_push_out.values()) / len(suite_push_out)) if suite_push_out else None
+    mean_lpo = (sum(suite_late_push_out.values()) / len(suite_late_push_out)) if suite_late_push_out else None
+    mean_pre = (sum(suite_pre_clip.values()) / len(suite_pre_clip)) if suite_pre_clip else None
+    mean_post = (sum(suite_post_clip.values()) / len(suite_post_clip)) if suite_post_clip else None
+    mean_eat = (sum(suite_clip_eat.values()) / len(suite_clip_eat)) if suite_clip_eat else None
     # Higher is better: reward lower log-loss, higher in-band%, and penalize any trip/failure strongly.
     dev_score = -mean_log_loss + 0.01 * mean_ib - 2.0 * (1.0 - mean_safe / 100.0)
     resolved_mode: Literal["screen", "full_720"] = (
@@ -2735,11 +2823,20 @@ def run_m5_dev_eval(
         "mean_loss": round(float(mean_loss), 4),
         "mean_in_band_pct": round(float(mean_ib), 2),
         "mean_safe_pct": round(float(mean_safe), 2),
+        "mean_boundary_push_out_rate_pct": round(float(mean_po), 2) if mean_po is not None else None,
+        "mean_late_boundary_push_out_rate_pct": round(float(mean_lpo), 2) if mean_lpo is not None else None,
+        "mean_pre_clip_mean_abs_cmd": round(float(mean_pre), 4) if mean_pre is not None else None,
+        "mean_post_clip_mean_abs_cmd": round(float(mean_post), 4) if mean_post is not None else None,
+        "mean_clip_eat_frac_pct": round(float(mean_eat), 2) if mean_eat is not None else None,
         "suite_losses": {k: round(v, 4) for k, v in suite_losses.items()},
         "suite_in_band_pct": {k: round(v, 2) for k, v in suite_in_band.items()},
         "suite_safe_pct": {k: round(v, 2) for k, v in suite_safe.items()},
+        "suite_boundary_push_out_rate_pct": {k: round(v, 2) for k, v in suite_push_out.items()},
+        "suite_late_boundary_push_out_rate_pct": {k: round(v, 2) for k, v in suite_late_push_out.items()},
+        "suite_clip_eat_frac_pct": {k: round(v, 2) for k, v in suite_clip_eat.items()},
         "wiring_summary": report.get("wiring_summary"),
         "fault_recovery_summary": report.get("fault_recovery_summary"),
+        "saturation_summary": report.get("saturation_summary"),
         "suite_wiring_summary": suite_wiring_summary,
         "suite_fault_recovery_summary": suite_fault_recovery_summary,
         "elapsed_s": report.get("elapsed_total_s"),
@@ -2776,6 +2873,135 @@ def _clean_metric_json(d: Mapping[str, Any]) -> dict[str, Any]:
         else:
             out[k] = v
     return out
+
+
+# ==============================================================================
+# Optional Online Counterfactual Hold/Inward/Joint Aux Preference Step (#584)
+# ==============================================================================
+def run_cf_hold_inward_aux_step(
+    wrapper: M5TrainWrapper,
+    ema_policy: M5Policy,
+    optimizer: torch.optim.Optimizer,
+    cf_buffer: ActionComparisonReplayBuffer,
+    cf_batch: ProcessBatch,
+    cf_state: SimState,
+    ticket: M5Ticket,
+    train_cfg: M5TrainConfig,
+    *,
+    step_idx: int,
+    completed_step: int,
+    cf_rng: random.Random,
+    device: torch.device,
+    use_bf16: bool,
+) -> dict[str, Any]:
+    """Run one independent simulation-only hold/inward/joint counterfactual preference update.
+
+    NEVER mixes into PPO `logp_old` / IS ratios; strictly evaluates `policy.step_act` at fork
+    tick `t_f` using `CausalPrefixHistory` reconstruction and bounded-bracket preference loss.
+    """
+    pre_steps = int(ticket.prehistory_steps)
+    pre_mode_raw = str(ticket.prehistory_mode)
+    pre_mode: Literal["pi", "prbs", "random", "confounded_pi", "policy", "zero"] = (
+        pre_mode_raw  # type: ignore[assignment]
+        if (pre_steps > 0 and pre_mode_raw in ("pi", "prbs", "random", "confounded_pi", "policy", "zero"))
+        else "zero"
+    )
+    max_off = max(1, min(64, max(1, int(train_cfg.steps) // 2)))
+    fork_off = int(_mix_hash(train_cfg.seed, step_idx, "cf_fork_tick") % max_off)
+    t_fork = pre_steps + fork_off
+    max_h_ticks = max(4, min(int(train_cfg.cf_hold_inward_max_horizon_ticks), max(4, int(train_cfg.steps) // 2)))
+
+    wrapper.eval()
+    cf_samples, cf_gen_diag = generate_local_action_comparisons(
+        wrapper.policy,
+        cf_batch,
+        cf_state,
+        horizon_phys_s=float(train_cfg.cf_hold_inward_horizon_s),
+        prehistory_steps=pre_steps,
+        prehistory_mode=pre_mode,
+        fork_tick=t_fork,
+        delta=float(train_cfg.cf_hold_inward_delta),
+        perturbation_mode="hold_inward_joint",
+        prior_mode=ticket.prior_mode,
+        policy_version=int(completed_step),
+        created_step=int(completed_step),
+        min_horizon_ticks=4,
+        max_horizon_ticks=max_h_ticks,
+        guard_mode=train_cfg.guard_mode,
+        calm=False,
+        store_sim_snapshot=True,
+        store_causal_prefix=True,
+        seed=int(ticket.action_seed),
+        device=device,
+        use_bf16=use_bf16,
+        return_diagnostics=True,
+    )
+    cf_buffer.extend(cf_samples)
+
+    max_lag = max(0, int(train_cfg.cf_hold_inward_max_lag))
+    rejudge_max = max(0, int(train_cfg.cf_hold_inward_rejudge_max))
+    n_rejudged = 0
+    rejudge_flip_rate = 0.0
+    if rejudge_max > 0 and len(cf_buffer) > 0:
+        rj_out = rejudge_stale_samples(
+            cf_buffer,
+            wrapper.policy,
+            current_policy_version=int(completed_step),
+            min_version_lag=max(1, max_lag),
+            max_samples=rejudge_max,
+            device=device,
+            use_bf16=use_bf16,
+        )
+        n_rejudged = int(rj_out["n_rejudged"])
+        rejudge_flip_rate = float(rj_out["rejudge_flip_rate"])
+
+    drawn = cf_buffer.sample(
+        int(train_cfg.cf_hold_inward_batch_size),
+        current_policy_version=int(completed_step),
+        max_version_lag=max_lag,
+        balanced=True,
+        rng=cf_rng,
+    )
+
+    cf_loss_val = 0.0
+    cf_n_used = 0
+    cf_pair_acc = 0.0
+    cf_winner_kinds: dict[str, int] = dict(cf_gen_diag.get("winner_kind_counts") or {})
+    if drawn:
+        wrapper.policy.train()
+        optimizer.zero_grad(set_to_none=True)
+        aux_out = compute_action_compare_aux_loss(
+            wrapper.policy,
+            drawn,
+            current_policy_version=int(completed_step),
+            max_version_lag=max_lag,
+            use_bf16=use_bf16,
+        )
+        cf_n_used = int(aux_out["n_used"])
+        cf_pair_acc = float(aux_out["pairwise_acc"])
+        if cf_n_used > 0:
+            raw_loss = aux_out["aux_compare_loss"]
+            cf_loss_val = float(raw_loss.detach().item())
+            scaled_loss = float(train_cfg.cf_hold_inward_weight) * raw_loss
+            scaled_loss.backward()
+            pol_params = [p for p in wrapper.policy.parameters() if p.requires_grad]
+            gn_t = torch.nn.utils.clip_grad_norm_(pol_params, float(train_cfg.grad_clip))
+            gn_f = float(gn_t.item()) if isinstance(gn_t, torch.Tensor) else float(gn_t)
+            if math.isfinite(gn_f):
+                optimizer.step()
+                update_ema(ema_policy, wrapper.policy, tau=train_cfg.ema_tau)
+            optimizer.zero_grad(set_to_none=True)
+
+    return {
+        "cf_n_generated": int(len(cf_samples)),
+        "cf_n_used": cf_n_used,
+        "cf_loss": round(cf_loss_val, 5),
+        "cf_pair_acc": round(cf_pair_acc, 4),
+        "cf_n_rejudged": n_rejudged,
+        "cf_rejudge_flip_rate": round(rejudge_flip_rate, 4),
+        "cf_winner_kinds": cf_winner_kinds,
+        "cf_buffer_size": len(cf_buffer),
+    }
 
 
 # ==============================================================================
@@ -2830,7 +3056,7 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
     )
     wrapper = M5TrainWrapper(m5_cfg, priv_dim=PRIV_DIM_V5, use_critic=train_cfg.use_critic).to(device)
     if bool(train_cfg.small_gain_init):
-        apply_small_gain_action_head_init(wrapper.policy, gain=0.02)
+        apply_small_gain_action_head_init(wrapper.policy, gain=float(train_cfg.small_gain_init_scale))
     ema_policy = M5Policy(m5_cfg).to(device)
     ema_policy.load_state_dict(wrapper.policy.state_dict(), strict=True)
     ema_policy.eval()
@@ -2890,6 +3116,16 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
     last_dev_eval: Optional[dict[str, Any]] = None
     last_full720_eval: Optional[dict[str, Any]] = None
 
+    cf_enabled = (float(train_cfg.cf_hold_inward_weight) > 0.0) and (int(train_cfg.cf_hold_inward_every) > 0)
+    cf_buffer: Optional[ActionComparisonReplayBuffer] = (
+        ActionComparisonReplayBuffer(capacity=max(4, int(train_cfg.cf_hold_inward_buffer_cap)))
+        if cf_enabled
+        else None
+    )
+    cf_rng: Optional[random.Random] = (
+        random.Random(_mix_hash(train_cfg.seed, "cf_hold_inward_rng")) if cf_enabled else None
+    )
+
     try:
         # Prime prefetch queue ahead of first iteration
         if prefetcher.workers > 0:
@@ -2908,6 +3144,15 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
                     prefetcher.submit(sample_v50_ticket(next_sub, train_cfg))
 
             batch, state, wo_meta = prefetcher.get(ticket, device=device)
+
+            # Optional OFF-BY-DEFAULT snapshot of base batch before rollout mutates state during prehistory
+            cf_batch_sub: Optional[ProcessBatch] = None
+            cf_state_sub: Optional[SimState] = None
+            if cf_enabled and (((step_idx + 1) % int(train_cfg.cf_hold_inward_every)) == 0):
+                n_cf = max(1, min(int(batch.n), int(train_cfg.cf_hold_inward_units)))
+                idx_cf = torch.arange(n_cf, device=batch.device, dtype=torch.long)
+                cf_batch_sub = batch.select_units(idx_cf)
+                cf_state_sub = state.select_units(idx_cf)
 
             # Update cosine learning rate
             cur_lr = _cosine_lr(
@@ -2939,6 +3184,29 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
                 use_bf16=use_bf16,
                 policy_module=policy_compiled,
             )
+            cf_info: Optional[dict[str, Any]] = None
+            if (
+                cf_enabled
+                and cf_buffer is not None
+                and cf_rng is not None
+                and cf_batch_sub is not None
+                and cf_state_sub is not None
+            ):
+                cf_info = run_cf_hold_inward_aux_step(
+                    wrapper,
+                    ema_policy,
+                    optimizer,
+                    cf_buffer,
+                    cf_batch_sub,
+                    cf_state_sub,
+                    ticket,
+                    train_cfg,
+                    step_idx=step_idx,
+                    completed_step=step_idx + 1,
+                    cf_rng=cf_rng,
+                    device=device,
+                    use_bf16=use_bf16,
+                )
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             t_gpu_dt = time.perf_counter() - t_gpu0
@@ -3002,6 +3270,8 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
                     "elapsed_s": round(time.perf_counter() - t_run_start, 3),
                 }
             )
+            if cf_info is not None:
+                row.update(cf_info)
             last_row = row
 
             with metrics_path.open("a", encoding="utf-8") as fh:
@@ -3087,11 +3357,21 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
                         )
                         + "\n"
                     )
+                po_s_str = (
+                    f"{dev_res['mean_boundary_push_out_rate_pct']:.1f}"
+                    if dev_res.get("mean_boundary_push_out_rate_pct") is not None
+                    else "n/a"
+                )
+                ce_s_str = (
+                    f"{dev_res['mean_clip_eat_frac_pct']:.1f}"
+                    if dev_res.get("mean_clip_eat_frac_pct") is not None
+                    else "n/a"
+                )
                 print(
                     f"[m5 dev-screen @ step {completed_step}] dev_screen_score={dev_res['dev_screen_score']:.4f} "
                     f"(steps={dev_res['steps']}, n_scale={dev_res['n_scale']}) "
                     f"loss={dev_res['mean_loss']:.3f} in_band={dev_res['mean_in_band_pct']:.1f}% "
-                    f"safe={dev_res['mean_safe_pct']:.1f}%",
+                    f"safe={dev_res['mean_safe_pct']:.1f}% push_out={po_s_str}% clip_eat={ce_s_str}%",
                     flush=True,
                 )
                 if float(dev_res["dev_score"]) > best_dev_score:
@@ -3162,11 +3442,21 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
                     )
                     + "\n",
                 )
+                po_f_str = (
+                    f"{full_res_raw['mean_boundary_push_out_rate_pct']:.1f}"
+                    if full_res_raw.get("mean_boundary_push_out_rate_pct") is not None
+                    else "n/a"
+                )
+                ce_f_str = (
+                    f"{full_res_raw['mean_clip_eat_frac_pct']:.1f}"
+                    if full_res_raw.get("mean_clip_eat_frac_pct") is not None
+                    else "n/a"
+                )
                 print(
                     f"[m5 dev-full720 @ step {completed_step}] dev_full720_score={full_res_raw['dev_full720_score']:.4f} "
                     f"(steps={full_res_raw['steps']}, n_scale={full_res_raw['n_scale']}) "
                     f"loss={full_res_raw['mean_loss']:.3f} in_band={full_res_raw['mean_in_band_pct']:.1f}% "
-                    f"safe={full_res_raw['mean_safe_pct']:.1f}% -> {full_json_path.name}",
+                    f"safe={full_res_raw['mean_safe_pct']:.1f}% push_out={po_f_str}% clip_eat={ce_f_str}% -> {full_json_path.name}",
                     flush=True,
                 )
                 if float(full_res_raw["dev_score"]) > best_full720_score:
@@ -3239,7 +3529,7 @@ def calibrate_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
     )
     wrapper = M5TrainWrapper(m5_cfg, priv_dim=PRIV_DIM_V5, use_critic=train_cfg.use_critic).to(device)
     if bool(train_cfg.small_gain_init):
-        apply_small_gain_action_head_init(wrapper.policy, gain=0.02)
+        apply_small_gain_action_head_init(wrapper.policy, gain=float(train_cfg.small_gain_init_scale))
     ema_policy = M5Policy(m5_cfg).to(device)
     ema_policy.load_state_dict(wrapper.policy.state_dict(), strict=True)
     wrapper.policy._cache_ema_tag = "online"  # type: ignore[attr-defined]
@@ -3379,6 +3669,7 @@ __all__ = [
     "finalize_ledger_snapshot",
     "save_m5_deploy_checkpoint",
     "run_m5_dev_eval",
+    "run_cf_hold_inward_aux_step",
     "train_m5",
     "calibrate_m5",
 ]

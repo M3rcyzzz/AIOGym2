@@ -1,0 +1,2281 @@
+"""Unified Improvement-Weighted Self-Distillation Engine for M.5 Real-Hflash Fork Search.
+
+ONE clean, unified off-policy training loop (ZERO PPO, ZERO GAE, ZERO MPC teacher!):
+  1. **Multi-Domain Real-Hflash Collection (`collect_search_step`)**:
+     - Samples canonical Hflash episodes covering ALL 7 DEV axes with strong balance:
+       `12x5` (normal, wired, fault, blind), `24x10`, `48x20`, all 34 `split="train"` MIT
+       mechanistic plants (with boosted focus on the 6 representative `mech-train6` plants),
+       all 60 compositional training combos, and `TRAIN_MOTHER_TOPOLOGIES` mother graphs
+       when available — with ZERO overlap with frozen eval packs or the 20 eval mech plants.
+     - Rolls out realistic handover prehistory + `episode_steps` under frozen `policy`,
+       maintaining compact CPU causal prefix history (`obs_prefix`, `prefix_exec_actions`,
+       `prefix_true_obs_y`, `prefix_valid_cv`).
+     - Calls `search_at_fork` at `n_forks_per_ep` diverse anchor ticks (handover / disturbance
+       / mid-late), carrying `elite_macro_prev` across consecutive forks and ramping TwoHot
+       tail bootstrapping via `wrapper.bootstrap_weight(recent_val_ce, max_weight=...)`.
+     - Inserts compact fork search records into `SearchReplayBuffer`, keeping frozen 1-unit
+       CPU `(ProcessBatch, SimState, ObsV2State)` snapshots on `reanalyze_store_frac` of forks.
+  2. **Unified Improvement-Weighted Self-Distillation (`distill_update`)**:
+     - Replays each item's `obs_prefix` with detached early warmup + differentiable tail
+       (`prefix_grad_len`, default 16 ticks) through `obs_v2_at_fork`, so temporal, channel,
+       pair-memory, Transformer, AxialPairMix, and readout blocks all learn from search!
+     - Computes writable-masked SmoothL1 (`beta=0.1`) policy loss weighted by `cand_weights`
+       and `sample_confidence`, gentle EMA trust-region anchor (`beta_ema`), and DreamerV3
+       Symlog TwoHot value cross-entropy loss (`w_val`).
+     - Zero policy update when `sample_confidence == 0` (noise ties).
+  3. **Periodic Vectorized Reanalyze**:
+     - Every `reanalyze_every` iterations, refreshes high-value stale snapshot records under
+       the latest `policy` and `value_head` with exact zero-staleness `M5State` reconstruction.
+  4. **Checkpoint-Before-Eval + Live Telemetry (`train_status.py` compatible)**:
+     - Writes `config.json`, `metrics.jsonl`, `eval_history.jsonl`, `coverage_ledger.json`,
+       resumable `last.pt`, and clean deploy checkpoints (`actor.pt`, `best.pt`, `best_actor.pt`,
+       `best_full720.pt`) strictly via `export_deploy_actor_checkpoint`.
+"""
+from __future__ import annotations
+
+from collections import deque
+from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+import copy
+from dataclasses import asdict, dataclass, fields as dc_fields
+import inspect
+import io
+import json
+import math
+from pathlib import Path
+import random
+import time
+from typing import Any, Callable, Literal, Mapping, Optional, Sequence, Union
+
+import torch
+import torch.nn.functional as F
+
+from aio.m4.core_v5 import (
+    M5_SIZES,
+    M5Config,
+    M5Policy,
+    m5_model_name,
+    m5_model_size,
+)
+from aio.m4.dev_diag_720 import (
+    DEFAULT_SUITE_ORDER as DEV_DIAG_SUITE_ORDER,
+    DEV_MECH_TRAIN6_PLANTS,
+)
+from aio.m4.m5_controller import compute_public_write_auth_and_clip
+from aio.m4.m5_trainer import (
+    M5_COMP_COMBOS,
+    M5_FROZEN_EVAL_MECH_PLANTS,
+    M5_LINEAR_FAMILIES,
+    M5_TRAIN_MECH_DAE,
+    M5_TRAIN_MECH_NX,
+    M5_TRAIN_MECH_PLANTS,
+    M5_TRAIN_SEED_MAX,
+    M5_TRAIN_SEED_MIN,
+    M5Ticket,
+    _build_training_prior,
+    _build_work_order_recipe,
+    _clean_metric_json,
+    _cosine_lr,
+    _deck_pick,
+    _incumbent_prehistory_action,
+    _mix_hash,
+    _resolve_device,
+    _train_seed,
+    _u64_float,
+    build_hflash_batch_for_ticket,
+    run_m5_dev_eval,
+    save_torch_atomic,
+    write_text_atomic,
+)
+from aio.m4.obs_v2 import (
+    ObsV2State,
+    ObsV2Step,
+    build_obs_v2_from_public_obs,
+    init_obs_v2_state,
+    stack_obs_v2_steps,
+)
+from aio.m5_search.replay_reanalyze import (
+    SearchReplayBuffer,
+    SearchReplayItem,
+    cat_obs_v2_steps,
+    forward_items_with_prefix_grad,
+    invoke_search_at_fork,
+    obs_v2_step_to_cpu,
+    select_obs_v2_state,
+    select_obs_v2_step,
+)
+from hflash.core.step import observe as hflash_observe
+from hflash.core.step import reset as hflash_reset
+from hflash.core.step import step as hflash_step
+from hflash.core.types import DMAX, L_FAIL, ProcessBatch, SimState
+from hflash.work_order import HflashWorkOrder, compile_work_order
+
+try:
+    from hflash.plants.mother_graph import (
+        TRAIN_MOTHER_TOPOLOGIES,
+        compile_mother_graph_batch,
+    )
+
+    _HAS_MOTHER_GRAPH = True
+except Exception:  # pragma: no cover - optional domain module
+    TRAIN_MOTHER_TOPOLOGIES = ()  # type: ignore[assignment]
+    compile_mother_graph_batch = None  # type: ignore[assignment]
+    _HAS_MOTHER_GRAPH = False
+
+# Locked imports from Line A (`fork_search`) & Line B (`policy_init`, `twohot_critic`).
+# Guarded cleanly so CLI `--help` and isolated pre-merge unit tests (using sys.modules fakes)
+# can import this module before integration merge; `_resolve_search_deps()` resolves them at runtime.
+try:
+    from aio.m5_search.policy_init import (
+        apply_safe_near_zero_action_init,
+        export_deploy_actor_checkpoint,
+    )
+    from aio.m5_search.twohot_critic import (
+        M5SearchTrainWrapper,
+        SymlogTwoHotValueHead,
+        symexp,
+        symlog,
+    )
+    from aio.m5_search.fork_search import (
+        ForkSearchResult,
+        SearchConfig,
+        search_at_fork,
+    )
+
+    _SEARCH_DEPS_IMPORT_ERROR: Optional[ImportError] = None
+except ImportError as _dep_exc:  # pragma: no cover - resolved via _resolve_search_deps()
+    apply_safe_near_zero_action_init = None  # type: ignore[assignment]
+    export_deploy_actor_checkpoint = None  # type: ignore[assignment]
+    SymlogTwoHotValueHead = None  # type: ignore[assignment]
+    M5SearchTrainWrapper = None  # type: ignore[assignment]
+    symlog = None  # type: ignore[assignment]
+    symexp = None  # type: ignore[assignment]
+    SearchConfig = None  # type: ignore[assignment]
+    ForkSearchResult = None  # type: ignore[assignment]
+    search_at_fork = None  # type: ignore[assignment]
+    _SEARCH_DEPS_IMPORT_ERROR = _dep_exc
+
+
+def _resolve_search_deps() -> None:
+    """Resolve locked Line A & Line B imports (supports dynamic mock registration in tests)."""
+    global apply_safe_near_zero_action_init
+    global export_deploy_actor_checkpoint
+    global SymlogTwoHotValueHead
+    global M5SearchTrainWrapper
+    global symlog
+    global symexp
+    global SearchConfig
+    global ForkSearchResult
+    global search_at_fork
+    global _SEARCH_DEPS_IMPORT_ERROR
+
+    if all(
+        x is not None
+        for x in (
+            apply_safe_near_zero_action_init,
+            export_deploy_actor_checkpoint,
+            SymlogTwoHotValueHead,
+            M5SearchTrainWrapper,
+            symlog,
+            symexp,
+            SearchConfig,
+            ForkSearchResult,
+            search_at_fork,
+        )
+    ):
+        return
+
+    from aio.m5_search.fork_search import (
+        ForkSearchResult as _ForkSearchResult,
+        SearchConfig as _SearchConfig,
+        search_at_fork as _search_at_fork,
+    )
+    from aio.m5_search.policy_init import (
+        apply_safe_near_zero_action_init as _apply_safe_init,
+        export_deploy_actor_checkpoint as _export_deploy,
+    )
+    from aio.m5_search.twohot_critic import (
+        M5SearchTrainWrapper as _M5SearchTrainWrapper,
+        SymlogTwoHotValueHead as _SymlogTwoHotValueHead,
+        symexp as _symexp,
+        symlog as _symlog,
+    )
+
+    apply_safe_near_zero_action_init = _apply_safe_init
+    export_deploy_actor_checkpoint = _export_deploy
+    SymlogTwoHotValueHead = _SymlogTwoHotValueHead
+    M5SearchTrainWrapper = _M5SearchTrainWrapper
+    symlog = _symlog
+    symexp = _symexp
+    SearchConfig = _SearchConfig
+    ForkSearchResult = _ForkSearchResult
+    search_at_fork = _search_at_fork
+    _SEARCH_DEPS_IMPORT_ERROR = None
+
+
+# ==============================================================================
+# Multi-Domain Search Curriculum Constants (Zero Frozen-Eval Leakage!)
+# ==============================================================================
+_SEARCH_LINEAR_SHAPE_DIMS: dict[str, tuple[int, int, int, int]] = {
+    "12x5": (12, 5, 2, 2),
+    "24x10": (24, 10, 4, 4),
+    "48x20": (48, 20, 8, 8),
+}
+
+# Balanced 100-slot domain schedule giving strong coverage to all 7 DEV axes:
+#   60% linear (12x5 normal/wired/fault/blind + 24x10 + 48x20)
+#   28% mech (all 34 split="train" MIT plants, boosted focus on DEV_MECH_TRAIN6_PLANTS)
+#    7% comp (all 60 compositional training combos)
+#    5% mother_graph (strictly TRAIN_MOTHER_TOPOLOGIES when enabled; else hflash_mech)
+_SEARCH_DOMAIN_SLOTS_100: tuple[str, ...] = (
+    ("hflash_linear",) * 60 + ("hflash_mech",) * 28 + ("hflash_comp",) * 7 + ("hflash_mother",) * 5
+)
+_SEARCH_DOMAIN_SLOTS_NO_MOTHER_100: tuple[str, ...] = (
+    ("hflash_linear",) * 60 + ("hflash_mech",) * 33 + ("hflash_comp",) * 7
+)
+
+# 50% 12x5, 25% 24x10, 25% 48x20 so 12x5 normal/wired/fault/blind AND large MIMO all improve together
+_SEARCH_LINEAR_SHAPE_SLOTS_20: tuple[str, ...] = ("12x5",) * 10 + ("24x10",) * 5 + ("48x20",) * 5
+
+# 35% full, 20% primary_only, 15% mixed, 30% blind (prior_mode="none")
+_SEARCH_PRIOR_SLOTS_20: tuple[str, ...] = (
+    ("full",) * 7 + ("primary_only",) * 4 + ("mixed",) * 3 + ("none",) * 6
+)
+
+# All 14 canonical linear families + boosted focus on normal, delay/RHP, zone conflict, shock, and fault
+_BOOSTED_LINEAR_FAMILIES: tuple[str, ...] = (
+    "standard_v2",
+    "long_delay_rhp",
+    "boundary_park",
+    "step_load_shock",
+    "multi_fault_stress",
+)
+_SEARCH_LINEAR_FAMILY_DECK: tuple[str, ...] = M5_LINEAR_FAMILIES + tuple(
+    f for f in _BOOSTED_LINEAR_FAMILIES if f in M5_LINEAR_FAMILIES
+)
+
+# Strictly split="train" MIT mech plants (all 34 + 2x weight on representative train6!)
+assert frozenset(DEV_MECH_TRAIN6_PLANTS).issubset(frozenset(M5_TRAIN_MECH_PLANTS))
+assert frozenset(DEV_MECH_TRAIN6_PLANTS).isdisjoint(M5_FROZEN_EVAL_MECH_PLANTS)
+_SEARCH_MECH_PLANT_DECK: tuple[str, ...] = M5_TRAIN_MECH_PLANTS + DEV_MECH_TRAIN6_PLANTS
+
+_SEARCH_PREHIST_MODES: tuple[str, ...] = ("prbs", "pi", "confounded_pi", "random")
+_SEARCH_PREHIST_MODES_BLIND: tuple[str, ...] = ("prbs", "random", "confounded_pi", "prbs")
+_SEARCH_PREHIST_LEN_CHOICES: tuple[int, ...] = (32, 64, 96)
+
+
+# ==============================================================================
+# Configuration (`SearchDistillConfig`) & Multi-Domain Ticket Sampler
+# ==============================================================================
+@dataclass
+class SearchDistillConfig:
+    """Unified configuration for M.5 Sampled-MuZero Fork Search + Iterative Self-Distillation."""
+
+    out_dir: str = "runs/m5_search"
+
+    # Architecture (Blackwell G4 flagship defaults: gated_linear + learned_gated)
+    size: str = "small"
+    window: int = 128
+    patch: int = 8
+    refresh: int = 8
+    deadband: float = 0.0
+    sigma_min: float = 0.15
+    sigma_max: float = 0.35
+    use_temporal_transformer: bool = True
+    grad_ckpt: bool = False
+    temporal_mode: Literal["gru_ms", "gated_linear"] = "gated_linear"
+    pair_mem_mode: Literal["fixed_stats", "learned_gated"] = "learned_gated"
+
+    # Multi-domain Hflash episode & VRAM-safe shape scaling (Blackwell G4 defaults)
+    batch_size: int = 48
+    max_batch_24: int = 32
+    max_batch_48: int = 16
+    max_batch_mech: int = 24
+    max_batch_mech_heavy: int = 12
+    max_batch_comp: int = 16
+    max_batch_mother: int = 12
+    episode_steps: int = 192
+    max_prehistory: int = 96
+    use_work_order: bool = True
+    use_mother_graph: bool = True
+    guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast"
+    env_workers: int = 0
+    env_prefetch: int = 16
+
+    # Fork Search hyperparameters (forwarded to SearchConfig)
+    n_candidates: int = 24
+    cem_rounds: int = 1
+    macro_len: int = 4
+    horizon_ticks: int = 48
+    n_forks_per_ep: int = 6
+    n_belief_worlds: int = 2
+    max_bootstrap_weight: float = 0.5
+    persistent_shift: bool = True
+    shift_decay_rho: float = 0.85
+    shift_len: int = 12
+    guided_rollout_prob: float = 0.75
+
+    # Off-Policy Replay & Periodic Reanalyze
+    replay_capacity: int = 2048
+    max_prefix_len: int = 128
+    reanalyze_store_frac: float = 0.35
+    reanalyze_every: int = 10
+    reanalyze_batch_size: int = 24
+    reanalyze_min_age: int = 3
+    priority_floor: float = 0.15
+
+    # Improvement-Weighted Self-Distillation + TwoHot Value Loss + EMA Trust Region
+    distill_updates: int = 12
+    distill_batch_size: int = 32
+    prefix_grad_len: int = 16
+    lr: float = 2e-4
+    lr_min_ratio: float = 0.15
+    warmup_frac: float = 0.04
+    weight_decay: float = 0.01
+    grad_clip: float = 1.0
+    ema_tau: float = 0.05
+    w_val: float = 0.25
+    beta_ema: float = 0.02
+    huber_beta: float = 0.05
+    safe_init_gain: float = 3e-6
+    bf16: Optional[bool] = None
+
+    # Execution, Telemetry, Checkpointing, Pure-DEV Eval & Resume
+    iters: int = 2000
+    seed: int = 5001
+    device: str = "auto"
+    log_every: int = 1
+    save_every: int = 25
+    eval_every: int = 25
+    eval_steps: int = 384
+    eval_n_scale: float = 0.5
+    eval_suites: tuple[str, ...] = DEV_DIAG_SUITE_ORDER
+    full_eval_every: int = 100
+    full_eval_steps: int = 720
+    full_eval_n_scale: float = 1.0
+    final_full_eval: Optional[bool] = None
+    resume: Optional[str] = None
+    stop_after: Optional[int] = None
+    mix_profile: str = "m5_search_v1_multidomain"
+
+    def __post_init__(self) -> None:
+        if self.size not in M5_SIZES:
+            raise ValueError(f"Unsupported size={self.size!r}; valid: {tuple(M5_SIZES.keys())}")
+        if self.temporal_mode not in ("gru_ms", "gated_linear"):
+            raise ValueError(f"Unsupported temporal_mode={self.temporal_mode!r}")
+        if self.pair_mem_mode not in ("fixed_stats", "learned_gated"):
+            raise ValueError(f"Unsupported pair_mem_mode={self.pair_mem_mode!r}")
+        if int(self.batch_size) < 1:
+            raise ValueError(f"batch_size must be >= 1, got {self.batch_size!r}")
+        if int(self.episode_steps) < 1:
+            raise ValueError(f"episode_steps must be >= 1, got {self.episode_steps!r}")
+        if int(self.n_forks_per_ep) < 1:
+            raise ValueError(f"n_forks_per_ep must be >= 1, got {self.n_forks_per_ep!r}")
+        if int(self.replay_capacity) < 1:
+            raise ValueError(f"replay_capacity must be >= 1, got {self.replay_capacity!r}")
+        if not (0.0 <= float(self.reanalyze_store_frac) <= 1.0):
+            raise ValueError(f"reanalyze_store_frac must be in [0, 1], got {self.reanalyze_store_frac!r}")
+
+    def to_m5_config(self) -> M5Config:
+        return M5Config(
+            size=self.size,
+            window=int(self.window),
+            patch=int(self.patch),
+            refresh=int(self.refresh),
+            deadband=float(self.deadband),
+            sigma_min=float(self.sigma_min),
+            sigma_max=float(self.sigma_max),
+            use_temporal_transformer=bool(self.use_temporal_transformer),
+            grad_ckpt=bool(self.grad_ckpt),
+            temporal_mode=self.temporal_mode,
+            pair_mem_mode=self.pair_mem_mode,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["eval_suites"] = list(self.eval_suites)
+        return d
+
+
+@dataclass(frozen=True)
+class SearchTicket:
+    """Deterministic multi-domain episode ticket for one fork-search collection step."""
+
+    iter_idx: int
+    domain: Literal["hflash_linear", "hflash_mech", "hflash_comp", "hflash_mother"]
+    domain_draw_idx: int
+    family: str
+    shape: str
+    dims: Optional[tuple[int, int, int, int]]
+    comp_z: Optional[int]
+    comp_topology: Optional[str]
+    mother_topology: Optional[str]
+    prior_mode: Literal["full", "primary_only", "mixed", "none"]
+    prehistory_steps: int
+    prehistory_mode: str
+    quiet: bool
+    use_work_order: bool
+    batch_size: int
+    env_seed: int
+    wo_seed: int
+    search_seed: int
+
+
+def _search_slot_domain_and_index(iter_idx: int, base_seed: int, *, enable_mother: bool) -> tuple[str, int]:
+    slots_base = (
+        _SEARCH_DOMAIN_SLOTS_100
+        if (enable_mother and _HAS_MOTHER_GRAPH and len(TRAIN_MOTHER_TOPOLOGIES) > 0)
+        else _SEARCH_DOMAIN_SLOTS_NO_MOTHER_100
+    )
+    ep, rem = divmod(int(iter_idx), 100)
+    rng = random.Random(_mix_hash(base_seed, ep, "m5_search_domain_v1"))
+    slots = list(slots_base)
+    rng.shuffle(slots)
+    dom = slots[rem]
+    quota = slots_base.count(dom)
+    prior_in_ep = sum(1 for x in slots[:rem] if x == dom)
+    return dom, ep * quota + prior_in_ep
+
+
+def sample_search_ticket(iter_idx: int, cfg: SearchDistillConfig) -> SearchTicket:
+    """Statelessly sample one multi-domain Hflash ticket at `iter_idx` (strictly train seed band)."""
+    base_seed = int(cfg.seed)
+    dom, dom_idx = _search_slot_domain_and_index(
+        iter_idx, base_seed, enable_mother=bool(cfg.use_mother_graph)
+    )
+    env_seed = _train_seed(iter_idx, base_seed, "search_env")
+    wo_seed = _train_seed(iter_idx, base_seed, "search_wo")
+    search_seed = _train_seed(iter_idx, base_seed, "search_act")
+
+    prior_mode: Literal["full", "primary_only", "mixed", "none"] = _deck_pick(
+        _SEARCH_PRIOR_SLOTS_20, iter_idx, base_seed, "m5_search_prior_v1"
+    )
+
+    h_cold = _u64_float(_mix_hash(base_seed, iter_idx, "m5_search_cold_v1"))
+    cold_prob = 0.40 if prior_mode == "none" else 0.25
+    if (h_cold < cold_prob) or int(cfg.max_prehistory) <= 0:
+        pre_steps = 0
+        pre_mode = "cold_start"
+    else:
+        raw_pre = int(
+            _SEARCH_PREHIST_LEN_CHOICES[
+                int(_mix_hash(base_seed, iter_idx, "m5_search_prelen_v1") % len(_SEARCH_PREHIST_LEN_CHOICES))
+            ]
+        )
+        cap_pre = min(int(cfg.max_prehistory), max(4, int(cfg.episode_steps) // 2))
+        pre_steps = min(raw_pre, cap_pre)
+        modes = _SEARCH_PREHIST_MODES_BLIND if prior_mode == "none" else _SEARCH_PREHIST_MODES
+        pre_mode = str(modes[int(_mix_hash(base_seed, iter_idx, "m5_search_premode_v1") % len(modes))])
+
+    h_quiet = _u64_float(_mix_hash(base_seed, iter_idx, "m5_search_quiet_v1"))
+    h_wired = _u64_float(_mix_hash(base_seed, iter_idx, "m5_search_wired_v1"))
+
+    if dom == "hflash_linear":
+        shape = str(_deck_pick(_SEARCH_LINEAR_SHAPE_SLOTS_20, dom_idx, base_seed, "m5_search_lin_shape_v1"))
+        dims = _SEARCH_LINEAR_SHAPE_DIMS[shape]
+        family = str(_deck_pick(_SEARCH_LINEAR_FAMILY_DECK, dom_idx, base_seed, "m5_search_lin_fam_v1"))
+        quiet = (h_quiet < 0.08) and (
+            family not in ("multi_fault_stress", "safety_trip_unstable", "grade_transition")
+        )
+        # Mix wired & unwired cleanly so BOTH dev-linear-* (unwired) AND dev-wired-normal / dev-fault improve!
+        wired_prob = 0.65 if family == "multi_fault_stress" else (0.50 if shape == "12x5" else 0.35)
+        wired = bool(cfg.use_work_order) and (h_wired < wired_prob)
+        if shape == "48x20":
+            bsz = min(int(cfg.batch_size), int(cfg.max_batch_48))
+        elif shape == "24x10":
+            bsz = min(int(cfg.batch_size), int(cfg.max_batch_24))
+        else:
+            bsz = int(cfg.batch_size)
+        return SearchTicket(
+            iter_idx=int(iter_idx),
+            domain="hflash_linear",
+            domain_draw_idx=int(dom_idx),
+            family=family,
+            shape=shape,
+            dims=dims,
+            comp_z=None,
+            comp_topology=None,
+            mother_topology=None,
+            prior_mode=prior_mode,
+            prehistory_steps=pre_steps,
+            prehistory_mode=pre_mode,
+            quiet=quiet,
+            use_work_order=wired,
+            batch_size=max(1, bsz),
+            env_seed=env_seed,
+            wo_seed=wo_seed,
+            search_seed=search_seed,
+        )
+
+    if dom == "hflash_mech":
+        plant_name = str(_deck_pick(_SEARCH_MECH_PLANT_DECK, dom_idx, base_seed, "m5_search_mech_v1"))
+        nx = M5_TRAIN_MECH_NX.get(plant_name, 8)
+        is_heavy = (nx >= 40) or (plant_name in M5_TRAIN_MECH_DAE)
+        bsz = min(
+            int(cfg.batch_size),
+            int(cfg.max_batch_mech_heavy if is_heavy else cfg.max_batch_mech),
+        )
+        wired = bool(cfg.use_work_order) and (h_wired < 0.40)
+        return SearchTicket(
+            iter_idx=int(iter_idx),
+            domain="hflash_mech",
+            domain_draw_idx=int(dom_idx),
+            family=plant_name,
+            shape="mech",
+            dims=None,
+            comp_z=None,
+            comp_topology=None,
+            mother_topology=None,
+            prior_mode=prior_mode,
+            prehistory_steps=pre_steps,
+            prehistory_mode=pre_mode,
+            quiet=(h_quiet < 0.08),
+            use_work_order=wired,
+            batch_size=max(1, bsz),
+            env_seed=env_seed,
+            wo_seed=wo_seed,
+            search_seed=search_seed,
+        )
+
+    if dom == "hflash_mother" and _HAS_MOTHER_GRAPH and len(TRAIN_MOTHER_TOPOLOGIES) > 0:
+        topo = str(_deck_pick(TRAIN_MOTHER_TOPOLOGIES, dom_idx, base_seed, "m5_search_mother_v1"))
+        bsz = min(int(cfg.batch_size), int(cfg.max_batch_mother))
+        wired = bool(cfg.use_work_order) and (h_wired < 0.50)
+        return SearchTicket(
+            iter_idx=int(iter_idx),
+            domain="hflash_mother",
+            domain_draw_idx=int(dom_idx),
+            family=f"mother:{topo}",
+            shape="mother",
+            dims=None,
+            comp_z=None,
+            comp_topology=None,
+            mother_topology=topo,
+            prior_mode=prior_mode,
+            prehistory_steps=pre_steps,
+            prehistory_mode=pre_mode,
+            quiet=(h_quiet < 0.06),
+            use_work_order=wired,
+            batch_size=max(1, bsz),
+            env_seed=env_seed,
+            wo_seed=wo_seed,
+            search_seed=search_seed,
+        )
+
+    # hflash_comp: 60/60 stratified train compositional combos
+    c_fam, c_z, c_topo = _deck_pick(M5_COMP_COMBOS, dom_idx, base_seed, "m5_search_comp_v1")
+    bsz = min(int(cfg.batch_size), int(cfg.max_batch_comp))
+    wired = bool(cfg.use_work_order) and (h_wired < 0.40)
+    return SearchTicket(
+        iter_idx=int(iter_idx),
+        domain="hflash_comp",
+        domain_draw_idx=int(dom_idx),
+        family=f"{c_fam}:{c_z}z:{c_topo}",
+        shape=f"comp_{c_z}z",
+        dims=None,
+        comp_z=int(c_z),
+        comp_topology=str(c_topo),
+        mother_topology=None,
+        prior_mode=prior_mode,
+        prehistory_steps=pre_steps,
+        prehistory_mode=pre_mode,
+        quiet=(h_quiet < 0.06),
+        use_work_order=wired,
+        batch_size=max(1, bsz),
+        env_seed=env_seed,
+        wo_seed=wo_seed,
+        search_seed=search_seed,
+    )
+
+
+def build_batch_for_search_ticket(
+    ticket: SearchTicket,
+    *,
+    steps: int,
+    device: Union[str, torch.device] = "cpu",
+) -> tuple[ProcessBatch, SimState, dict[str, Any]]:
+    """Build one canonical Hflash `(ProcessBatch, SimState, wo_meta)` for `SearchTicket`."""
+    if ticket.domain != "hflash_mother":
+        m5_ticket = M5Ticket(
+            step_idx=ticket.iter_idx,
+            domain=ticket.domain,  # type: ignore[arg-type]
+            domain_draw_idx=ticket.domain_draw_idx,
+            family=ticket.family,
+            shape=ticket.shape,
+            dims=ticket.dims,
+            comp_z=ticket.comp_z,
+            comp_topology=ticket.comp_topology,
+            prior_mode=ticket.prior_mode,
+            prehistory_steps=ticket.prehistory_steps,
+            prehistory_mode=ticket.prehistory_mode,
+            quiet=ticket.quiet,
+            use_work_order=ticket.use_work_order,
+            batch_size=ticket.batch_size,
+            env_seed=ticket.env_seed,
+            wo_seed=ticket.wo_seed,
+            action_seed=ticket.search_seed,
+        )
+        return build_hflash_batch_for_ticket(m5_ticket, steps=int(steps), device=device)
+
+    # Strictly train-only Mother-Graph batch (`TRAIN_MOTHER_TOPOLOGIES` ONLY!)
+    assert _HAS_MOTHER_GRAPH and compile_mother_graph_batch is not None
+    topo = str(ticket.mother_topology)
+    if topo not in TRAIN_MOTHER_TOPOLOGIES:
+        raise ValueError(
+            f"ZERO-LEAKAGE VIOLATION: mother topology {topo!r} not in TRAIN_MOTHER_TOPOLOGIES "
+            f"{TRAIN_MOTHER_TOPOLOGIES}"
+        )
+    handover_tick = int(ticket.prehistory_steps)
+    control_horizon = int(steps)
+    total_h = handover_tick + control_horizon
+    nseg = 1 if ticket.quiet else min(8, max(4, total_h // 80 + 2))
+    batch = compile_mother_graph_batch(
+        topo,
+        n=int(ticket.batch_size),
+        seed=int(ticket.env_seed),
+        device="cpu",
+        dtype=torch.float32,
+        nseg=nseg,
+        dmax=DMAX,
+        permute_slots=True,
+        quiet=bool(ticket.quiet),
+        fast_train=True,
+    )
+    role_counts: dict[str, int] = {}
+    work_order_id: Optional[str] = None
+    if ticket.use_work_order:
+        m5_stub = M5Ticket(
+            step_idx=ticket.iter_idx,
+            domain="hflash_mech",
+            domain_draw_idx=ticket.domain_draw_idx,
+            family=ticket.family,
+            shape=ticket.shape,
+            dims=None,
+            comp_z=None,
+            comp_topology=topo,
+            prior_mode=ticket.prior_mode,
+            prehistory_steps=ticket.prehistory_steps,
+            prehistory_mode=ticket.prehistory_mode,
+            quiet=ticket.quiet,
+            use_work_order=True,
+            batch_size=ticket.batch_size,
+            env_seed=ticket.env_seed,
+            wo_seed=ticket.wo_seed,
+            action_seed=ticket.search_seed,
+        )
+        recipe = _build_work_order_recipe(m5_stub, steps=control_horizon)
+        wo: HflashWorkOrder = compile_work_order(
+            batch,
+            recipe,
+            seed=int(ticket.wo_seed),
+            calm_reset=bool(ticket.quiet),
+        )
+        batch = wo.batch
+        state = wo.initial_state
+        work_order_id = wo.work_order_id
+        for u_roles in wo.unit_wiring_roles:
+            for r in u_roles:
+                role_counts[r] = role_counts.get(r, 0) + 1
+    else:
+        state = hflash_reset(batch, calm=bool(ticket.quiet))
+
+    for k_drop in ("tail", "sub_tails", "mech_tail"):
+        batch.meta.pop(k_drop, None)
+
+    target_dev = torch.device(device)
+    if target_dev.type == "cuda":
+        batch = batch.pin_memory().to(target_dev)
+        state = state.to(target_dev)
+
+    wo_meta: dict[str, Any] = {
+        "wired": bool(ticket.use_work_order),
+        "roles": dict(role_counts),
+        "handover_tick": handover_tick,
+        "control_horizon": control_horizon,
+        "event_phase_mode": "mother_graph",
+    }
+    if work_order_id is not None:
+        wo_meta["work_order_id"] = work_order_id
+    return batch, state, wo_meta
+
+
+# ==============================================================================
+# Zero-SHM Async Batch Prefetcher for Search Tickets
+# ==============================================================================
+def _search_prefetch_worker_init() -> None:
+    torch.set_num_threads(1)
+
+
+def _search_prefetch_build_bytes(ticket: SearchTicket, steps: int) -> bytes:
+    batch, state, wo_meta = build_batch_for_search_ticket(ticket, steps=steps, device="cpu")
+    buf = io.BytesIO()
+    torch.save((batch, state, wo_meta), buf)
+    return buf.getvalue()
+
+
+class SearchBatchPrefetcher:
+    """Zero-SHM async ProcessPool prefetcher for `SearchTicket` Hflash batches."""
+
+    def __init__(self, *, workers: int, max_prefetch: int, steps: int) -> None:
+        self.workers = max(0, int(workers))
+        self.max_prefetch = max(1, int(max_prefetch))
+        self.steps = int(steps)
+        self._executor: Optional[ProcessPoolExecutor] = None
+        self._pending: dict[int, tuple[SearchTicket, Future[bytes]]] = {}
+        self._respawns: int = 0
+        if self.workers > 0:
+            self._executor = ProcessPoolExecutor(
+                max_workers=self.workers,
+                initializer=_search_prefetch_worker_init,
+            )
+
+    def submit(self, ticket: SearchTicket) -> None:
+        if self._executor is None or ticket.iter_idx in self._pending:
+            return
+        if len(self._pending) >= self.max_prefetch:
+            return
+        try:
+            fut = self._executor.submit(_search_prefetch_build_bytes, ticket, self.steps)
+            self._pending[ticket.iter_idx] = (ticket, fut)
+        except (BrokenProcessPool, OSError, RuntimeError):
+            self._recover_pool()
+
+    def _recover_pool(self) -> None:
+        if self._executor is not None:
+            try:
+                self._executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+        self._pending.clear()
+        self._respawns += 1
+        if self._respawns <= 3 and self.workers > 0:
+            self._executor = ProcessPoolExecutor(
+                max_workers=self.workers,
+                initializer=_search_prefetch_worker_init,
+            )
+        else:
+            self._executor = None
+
+    def get(
+        self,
+        ticket: SearchTicket,
+        *,
+        device: Union[str, torch.device],
+    ) -> tuple[ProcessBatch, SimState, dict[str, Any]]:
+        if ticket.iter_idx in self._pending:
+            _t, fut = self._pending.pop(ticket.iter_idx)
+            try:
+                raw = fut.result()
+                batch, state, wo_meta = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=False)
+                dev = torch.device(device)
+                if dev.type == "cuda":
+                    batch = batch.pin_memory().to(dev)
+                    state = state.to(dev)
+                return batch, state, wo_meta
+            except (BrokenProcessPool, OSError, EOFError, RuntimeError):
+                self._recover_pool()
+        return build_batch_for_search_ticket(ticket, steps=self.steps, device=device)
+
+    def close(self) -> None:
+        self._pending.clear()
+        if self._executor is not None:
+            try:
+                self._executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+            self._executor = None
+
+
+# ==============================================================================
+# Signature-Safe Adapters for Locked Line A & Line B Interfaces
+# ==============================================================================
+def _build_search_config(cfg: SearchDistillConfig, *, use_bf16: bool = False) -> Any:
+    _resolve_search_deps()
+    assert SearchConfig is not None
+    raw_fields: dict[str, Any] = {
+        "n_candidates": int(cfg.n_candidates),
+        "cem_rounds": int(cfg.cem_rounds),
+        "macro_len": int(cfg.macro_len),
+        "horizon_ticks": int(cfg.horizon_ticks),
+        "n_belief_worlds": int(cfg.n_belief_worlds),
+        "bootstrap_weight": 0.0,
+        "persistent_shift": bool(cfg.persistent_shift),
+        "shift_decay_rho": float(cfg.shift_decay_rho),
+        "shift_len": int(cfg.shift_len),
+        "guard_mode": str(cfg.guard_mode),
+        "use_bf16": bool(use_bf16),
+    }
+    try:
+        accepted = {f.name for f in dc_fields(SearchConfig)}
+    except TypeError:
+        sig = inspect.signature(SearchConfig)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        accepted = set(raw_fields.keys()) if has_varkw else set(sig.parameters.keys())
+    kw = {k: v for k, v in raw_fields.items() if k in accepted}
+    return SearchConfig(**kw)
+
+
+def _build_train_wrapper(m5_cfg: M5Config, cfg: SearchDistillConfig) -> tuple[Any, bool]:
+    """Instantiate `M5SearchTrainWrapper` and return `(wrapper, safe_init_already_applied)`."""
+    _resolve_search_deps()
+    assert M5SearchTrainWrapper is not None
+    sig = inspect.signature(M5SearchTrainWrapper.__init__)
+    params = [p for nm, p in sig.parameters.items() if nm != "self"]
+    extra_kw: dict[str, Any] = {}
+    safe_init_applied = False
+    if "ema_tau" in sig.parameters:
+        extra_kw["ema_tau"] = float(cfg.ema_tau)
+    if "safe_init_gain" in sig.parameters and float(cfg.safe_init_gain) > 0.0:
+        extra_kw["safe_init_gain"] = float(cfg.safe_init_gain)
+        safe_init_applied = True
+    if params and params[0].name in ("policy", "actor"):
+        policy = M5Policy(m5_cfg)
+        return M5SearchTrainWrapper(policy, **extra_kw), safe_init_applied
+    return M5SearchTrainWrapper(m5_cfg, **extra_kw), safe_init_applied
+
+
+def _call_safe_action_init(policy: M5Policy, gain: float) -> Any:
+    _resolve_search_deps()
+    assert apply_safe_near_zero_action_init is not None
+    sig = inspect.signature(apply_safe_near_zero_action_init)
+    params = sig.parameters
+    for kw_name in ("gain", "init_gain", "scale", "std"):
+        if kw_name in params:
+            return apply_safe_near_zero_action_init(policy, **{kw_name: float(gain)})
+    return apply_safe_near_zero_action_init(policy, float(gain))
+
+
+def _get_ema_policy(wrapper: Any) -> M5Policy:
+    ema_p = getattr(wrapper, "ema_policy", None)
+    if isinstance(ema_p, M5Policy):
+        return ema_p
+    ema_p2 = getattr(wrapper, "ema", None)
+    if isinstance(ema_p2, M5Policy):
+        return ema_p2
+    return wrapper.policy
+
+
+def _export_deploy_actor(
+    path: Path,
+    policy_or_wrapper: Any,
+    *,
+    step_idx: int,
+    extra_meta: Optional[Mapping[str, Any]] = None,
+) -> None:
+    _resolve_search_deps()
+    assert export_deploy_actor_checkpoint is not None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sig = inspect.signature(export_deploy_actor_checkpoint)
+    params = list(sig.parameters.values())
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+
+    kw: dict[str, Any] = {}
+    meta_merged: dict[str, Any] = dict(extra_meta) if extra_meta is not None else {}
+    step_passed = False
+    for step_nm in ("step_idx", "step", "iter_idx", "checkpoint_step"):
+        if step_nm in sig.parameters:
+            kw[step_nm] = int(step_idx)
+            step_passed = True
+            break
+    if not step_passed:
+        meta_merged.setdefault("checkpoint_step", int(step_idx))
+
+    if meta_merged:
+        for meta_nm in ("meta", "extra_meta", "metadata"):
+            if meta_nm in sig.parameters:
+                kw[meta_nm] = meta_merged
+                break
+        else:
+            if has_varkw:
+                kw["meta"] = meta_merged
+
+    p0_name = params[0].name.lower() if len(params) >= 1 else ""
+    if p0_name in ("path", "out_path", "ckpt_path", "filepath", "file_path", "dest", "save_path"):
+        res = export_deploy_actor_checkpoint(path, policy_or_wrapper, **kw)
+    elif len(params) >= 2 and params[1].name.lower() in (
+        "path",
+        "out_path",
+        "ckpt_path",
+        "filepath",
+        "file_path",
+        "dest",
+        "save_path",
+    ):
+        res = export_deploy_actor_checkpoint(policy_or_wrapper, path, **kw)
+    elif "path" in sig.parameters:
+        res = export_deploy_actor_checkpoint(policy_or_wrapper, path=path, **kw)
+    elif "out_path" in sig.parameters:
+        res = export_deploy_actor_checkpoint(policy_or_wrapper, out_path=path, **kw)
+    else:
+        res = export_deploy_actor_checkpoint(policy_or_wrapper, path, **kw)
+
+    if (not path.is_file()) and isinstance(res, Mapping):
+        save_torch_atomic(path, dict(res))
+
+
+def _call_bootstrap_weight(wrapper: Any, recent_val_ce: float, max_weight: float) -> float:
+    fn = getattr(wrapper, "bootstrap_weight", None)
+    if fn is None or not callable(fn):
+        return 0.0
+    sig = inspect.signature(fn)
+    if "max_weight" in sig.parameters:
+        val = float(fn(float(recent_val_ce), max_weight=float(max_weight)))
+    else:
+        val = float(fn(float(recent_val_ce)))
+    if not math.isfinite(val):
+        return 0.0
+    return max(0.0, min(float(max_weight), val))
+
+
+def _call_update_ema(wrapper: Any, ema_tau: float) -> None:
+    fn = getattr(wrapper, "update_ema", None)
+    if fn is not None and callable(fn):
+        sig = inspect.signature(fn)
+        if "tau" in sig.parameters:
+            fn(tau=float(ema_tau))
+        elif "ema_tau" in sig.parameters:
+            fn(ema_tau=float(ema_tau))
+        else:
+            fn(float(ema_tau))
+
+
+# ==============================================================================
+# Fork Anchor Selection & Coverage Ledger Helpers
+# ==============================================================================
+def select_fork_anchor_ticks(
+    episode_steps: int,
+    n_forks: int,
+    *,
+    seed: int,
+    horizon_ticks: int = 48,
+) -> list[int]:
+    """Select `n_forks` diverse anchor ticks across `[0, episode_steps)` covering handover/disturbance/late."""
+    steps = max(1, int(episode_steps))
+    k = max(1, min(int(n_forks), steps))
+    if k == 1:
+        if steps <= 4:
+            return [0]
+        rng = random.Random(int(seed) & 0x7FFFFFFF)
+        hi = max(1, min(steps - 1, max(1, steps - max(4, horizon_ticks // 2))))
+        return [rng.randint(0, hi)]
+
+    rng = random.Random(int(seed) & 0x7FFFFFFF)
+    # Anchor 0: near handover (0..min(8, steps//10)); later anchors span disturbance & mid-late phases.
+    upper = max(k - 1, int(round(0.82 * float(steps - 1))))
+    anchors: list[int] = []
+    used: set[int] = set()
+    for i in range(k):
+        if i == 0:
+            base = 0
+            jit_lo, jit_hi = 0, min(8, max(0, steps // 16))
+        else:
+            frac = float(i) / float(k - 1)
+            base = int(round(frac * float(upper)))
+            span = max(1, upper // max(4, 2 * k))
+            jit_lo, jit_hi = -span // 2, span // 2
+        cand = max(0, min(steps - 1, base + (rng.randint(jit_lo, jit_hi) if jit_hi > jit_lo else 0)))
+        while cand in used and cand + 1 < steps:
+            cand += 1
+        while cand in used and cand - 1 >= 0:
+            cand -= 1
+        used.add(cand)
+        anchors.append(cand)
+    anchors.sort()
+    return anchors
+
+
+def _init_search_coverage_ledger(cfg: SearchDistillConfig) -> dict[str, Any]:
+    return {
+        "schema": "aio-m5-search-coverage-ledger/1.0",
+        "mix_profile": cfg.mix_profile,
+        "total_steps": 0,
+        "domain_counts": {"hflash_linear": 0, "hflash_mech": 0, "hflash_comp": 0, "hflash_mother": 0},
+        "linear_shape_counts": {"12x5": 0, "24x10": 0, "48x20": 0},
+        "linear_family_counts": {f: 0 for f in M5_LINEAR_FAMILIES},
+        "mech_plant_counts": {p: 0 for p in M5_TRAIN_MECH_PLANTS},
+        "comp_combo_counts": {f"{f}:{z}z:{t}": 0 for (f, z, t) in M5_COMP_COMBOS},
+        "mother_topology_counts": {t: 0 for t in TRAIN_MOTHER_TOPOLOGIES},
+        "prior_counts": {"full": 0, "primary_only": 0, "mixed": 0, "none": 0},
+        "cold_start_count": 0,
+        "cold_blind_count": 0,
+        "wired_batch_count": 0,
+        "unwired_batch_count": 0,
+    }
+
+
+def _update_search_coverage_ledger(
+    ledger: dict[str, Any], ticket: SearchTicket, wo_meta: Mapping[str, Any]
+) -> None:
+    ledger["total_steps"] = int(ledger["total_steps"]) + 1
+    ledger["domain_counts"][ticket.domain] = int(ledger["domain_counts"].get(ticket.domain, 0)) + 1
+    if ticket.domain == "hflash_linear":
+        ledger["linear_shape_counts"][ticket.shape] = int(ledger["linear_shape_counts"].get(ticket.shape, 0)) + 1
+        ledger["linear_family_counts"][ticket.family] = int(ledger["linear_family_counts"].get(ticket.family, 0)) + 1
+    elif ticket.domain == "hflash_mech":
+        ledger["mech_plant_counts"][ticket.family] = int(ledger["mech_plant_counts"].get(ticket.family, 0)) + 1
+    elif ticket.domain == "hflash_comp":
+        ledger["comp_combo_counts"][ticket.family] = int(ledger["comp_combo_counts"].get(ticket.family, 0)) + 1
+    elif ticket.domain == "hflash_mother" and ticket.mother_topology is not None:
+        mt = ledger.setdefault("mother_topology_counts", {})
+        mt[ticket.mother_topology] = int(mt.get(ticket.mother_topology, 0)) + 1
+
+    ledger["prior_counts"][ticket.prior_mode] = int(ledger["prior_counts"].get(ticket.prior_mode, 0)) + 1
+    if ticket.prehistory_steps == 0:
+        ledger["cold_start_count"] = int(ledger["cold_start_count"]) + 1
+        if ticket.prior_mode == "none":
+            ledger["cold_blind_count"] = int(ledger["cold_blind_count"]) + 1
+    if wo_meta.get("wired"):
+        ledger["wired_batch_count"] = int(ledger["wired_batch_count"]) + 1
+    else:
+        ledger["unwired_batch_count"] = int(ledger["unwired_batch_count"]) + 1
+
+
+def _finalize_search_ledger(ledger: Mapping[str, Any]) -> dict[str, Any]:
+    snap = copy.deepcopy(dict(ledger))
+    mech_seen = sum(1 for v in snap.get("mech_plant_counts", {}).values() if int(v) > 0)
+    lin_seen = sum(1 for v in snap.get("linear_family_counts", {}).values() if int(v) > 0)
+    comp_seen = sum(1 for v in snap.get("comp_combo_counts", {}).values() if int(v) > 0)
+    snap["summary"] = {
+        "mech_covered": f"{mech_seen}/{len(M5_TRAIN_MECH_PLANTS)}",
+        "linear_covered": f"{lin_seen}/{len(M5_LINEAR_FAMILIES)}",
+        "comp_covered": f"{comp_seen}/{len(M5_COMP_COMBOS)}",
+        "zero_frozen_eval_overlap": True,
+    }
+    return snap
+
+
+@torch.no_grad()
+def _compute_ema_mu_at_fork(
+    ema_policy: M5Policy,
+    items: Sequence[SearchReplayItem],
+    *,
+    device: torch.device,
+    use_bf16: bool,
+) -> torch.Tensor:
+    """Compute exact gauge-consistent `mu_ema` at fork tick for shape-homogeneous `items`."""
+    if not items:
+        return torch.empty((0, 0), device=device, dtype=torch.float32)
+    ncv = items[0].ncv
+    nmv = items[0].nmv
+    ac_type = device.type if device.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
+    ac_enabled = bool(use_bf16 and device.type == "cuda")
+
+    groups: dict[int, list[int]] = {}
+    for idx, it in enumerate(items):
+        groups.setdefault(len(it.obs_prefix), []).append(idx)
+
+    out_mu = torch.empty((len(items), nmv), device=device, dtype=torch.float32)
+    was_training = ema_policy.training
+    ema_policy.eval()
+    try:
+        for _plen, idxs in groups.items():
+            seqs = [stack_obs_v2_steps(list(items[i].obs_prefix) + [items[i].obs_v2_at_fork], dim=1) for i in idxs]
+            obs_seq_b = cat_obs_v2_steps(seqs, device=device)
+            prior_b = torch.stack([items[i].prior for i in idxs], dim=0).to(device=device, dtype=torch.float32)
+            dt_b = torch.tensor([items[i].dt for i in idxs], device=device, dtype=torch.float32)
+            init_st = ema_policy.init_state(len(idxs), ncv, nmv, device=device)
+            with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                mu_seq, _ls_seq, _end_st = ema_policy.forward_sequence(
+                    obs_seq_b, prior_b, dt_b, init_state=init_st
+                )
+            mu_last = mu_seq[:, -1].float()
+            for loc_j, orig_i in enumerate(idxs):
+                out_mu[orig_i] = mu_last[loc_j]
+    finally:
+        ema_policy.train(was_training)
+    return out_mu
+
+
+# ==============================================================================
+# Unified Self-Distillation Engine (`M5SearchDistillEngine`)
+# ==============================================================================
+class M5SearchDistillEngine:
+    """End-to-end Sampled-MuZero Real-Hflash Fork Search + Iterative Self-Distillation Engine."""
+
+    def __init__(
+        self,
+        cfg: SearchDistillConfig,
+        *,
+        wrapper: Optional[Any] = None,
+        search_cfg: Optional[Any] = None,
+        search_fn: Optional[Callable[..., Any]] = None,
+        eval_fn: Optional[Callable[..., dict[str, Any]]] = None,
+    ) -> None:
+        _resolve_search_deps()
+        self.cfg = cfg
+        self.device = _resolve_device(cfg.device)
+        self.use_bf16 = (
+            (self.device.type == "cuda") if cfg.bf16 is None else bool(cfg.bf16 and self.device.type == "cuda")
+        )
+        if self.device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32 = False
+
+        self.out_dir = Path(cfg.out_dir).expanduser()
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.metrics_path = self.out_dir / "metrics.jsonl"
+        self.eval_history_path = self.out_dir / "eval_history.jsonl"
+        self.ledger_path = self.out_dir / "coverage_ledger.json"
+        self.last_ckpt_path = self.out_dir / "last.pt"
+        self.actor_ckpt_path = self.out_dir / "actor.pt"
+        self.best_ckpt_path = self.out_dir / "best.pt"
+        self.best_actor_ckpt_path = self.out_dir / "best_actor.pt"
+        self.best_eval_path = self.out_dir / "best_eval.json"
+        self.best_full720_ckpt_path = self.out_dir / "best_full720.pt"
+        self.best_full720_eval_path = self.out_dir / "best_full720_eval.json"
+
+        torch.manual_seed(int(cfg.seed))
+        if self.device.type == "cuda":
+            torch.cuda.manual_seed_all(int(cfg.seed))
+
+        self.m5_cfg = cfg.to_m5_config()
+        self.search_cfg = search_cfg if search_cfg is not None else _build_search_config(cfg, use_bf16=self.use_bf16)
+        self.search_fn = search_fn if search_fn is not None else search_at_fork
+        self.eval_fn = eval_fn if eval_fn is not None else run_m5_dev_eval
+        assert self.search_fn is not None
+
+        if wrapper is not None:
+            self.wrapper = wrapper.to(self.device)
+        else:
+            built_wrapper, safe_applied = _build_train_wrapper(self.m5_cfg, cfg)
+            self.wrapper = built_wrapper.to(self.device)
+            if float(cfg.safe_init_gain) > 0.0 and (not safe_applied):
+                _call_safe_action_init(self.wrapper.policy, float(cfg.safe_init_gain))
+                ema_p = _get_ema_policy(self.wrapper)
+                if ema_p is not self.wrapper.policy:
+                    ema_p.load_state_dict(self.wrapper.policy.state_dict(), strict=True)
+                    ema_p.eval()
+
+        self.ema_policy: M5Policy = _get_ema_policy(self.wrapper)
+        self.ema_policy.eval()
+
+        self.optimizer = torch.optim.AdamW(
+            self._trainable_params(),
+            lr=float(cfg.lr),
+            weight_decay=float(cfg.weight_decay),
+            betas=(0.9, 0.99),
+        )
+
+        self.replay_buffer = SearchReplayBuffer(
+            max_items=int(cfg.replay_capacity),
+            priority_floor=float(cfg.priority_floor),
+        )
+        self._py_rng = random.Random(int(cfg.seed) ^ 0x5EED1234)
+        self._recent_val_ce: float = 10.0  # Starts high so bootstrap_weight ramps smoothly from 0
+        self.start_step: int = 0
+        self.best_dev_score: float = -1e18
+        self.best_step: int = -1
+        self.best_full720_score: float = -1e18
+        self.best_full720_step: int = -1
+        self.gpu_wall_s: float = 0.0
+        self.ledger: dict[str, Any] = _init_search_coverage_ledger(cfg)
+
+    def _trainable_params(self) -> list[torch.nn.Parameter]:
+        """Collect trainable parameters of online `policy` and `value_head` (excluding frozen EMA)."""
+        seen: set[int] = set()
+        params: list[torch.nn.Parameter] = []
+        modules: list[Any] = [self.wrapper.policy]
+        if getattr(self.wrapper, "value_head", None) is not None:
+            modules.append(self.wrapper.value_head)
+        for mod in modules:
+            for p in mod.parameters():
+                if p.requires_grad and id(p) not in seen:
+                    seen.add(id(p))
+                    params.append(p)
+        return params
+
+    def _write_config_json(self) -> None:
+        try:
+            search_cfg_dict = asdict(self.search_cfg)
+        except Exception:
+            search_cfg_dict = dict(getattr(self.search_cfg, "__dict__", {}))
+        write_text_atomic(
+            self.out_dir / "config.json",
+            json.dumps(
+                {
+                    "trainer": "m5_search_distill",
+                    "model_name": m5_model_name(self.m5_cfg),
+                    "params": int(m5_model_size(self.m5_cfg)),
+                    "m5_cfg": self.m5_cfg.to_dict(),
+                    "train_cfg": self.cfg.to_dict(),
+                    "search_cfg": search_cfg_dict,
+                },
+                indent=2,
+                allow_nan=False,
+            )
+            + "\n",
+        )
+
+    def _resolve_resume_path(self) -> Optional[Path]:
+        raw = self.cfg.resume
+        if raw is None or raw == "":
+            return None
+        if raw == "AUTO":
+            return self.last_ckpt_path if self.last_ckpt_path.is_file() else None
+        p = Path(raw).expanduser()
+        if not p.is_file():
+            raise FileNotFoundError(f"Resume checkpoint not found: {p}")
+        return p
+
+    def load_checkpoint(self, ckpt_path: Path) -> None:
+        ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if "wrapper_state_dict" in ck:
+            self.wrapper.load_state_dict(ck["wrapper_state_dict"], strict=True)
+        else:
+            if "policy_state_dict" in ck:
+                self.wrapper.policy.load_state_dict(ck["policy_state_dict"], strict=True)
+            if "ema_state_dict" in ck and self.ema_policy is not self.wrapper.policy:
+                self.ema_policy.load_state_dict(ck["ema_state_dict"], strict=True)
+            if "value_head_state_dict" in ck and getattr(self.wrapper, "value_head", None) is not None:
+                self.wrapper.value_head.load_state_dict(ck["value_head_state_dict"], strict=True)
+        if "optimizer_state_dict" in ck:
+            self.optimizer.load_state_dict(ck["optimizer_state_dict"])
+        self.start_step = int(ck.get("step", 0))
+        self.best_dev_score = float(ck.get("best_dev_score", -1e18))
+        self.best_step = int(ck.get("best_step", -1))
+        self.best_full720_score = float(ck.get("best_full720_score", -1e18))
+        self.best_full720_step = int(ck.get("best_full720_step", -1))
+        self.gpu_wall_s = float(ck.get("gpu_wall_s", 0.0))
+        self._recent_val_ce = float(ck.get("recent_val_ce", self._recent_val_ce))
+        if isinstance(ck.get("ledger"), Mapping):
+            self.ledger = copy.deepcopy(dict(ck["ledger"]))
+        if ck.get("torch_rng_state") is not None:
+            torch.set_rng_state(ck["torch_rng_state"])
+
+    def save_checkpoint(self, completed_step: int) -> None:
+        """Save resumable `last.pt`, clean deploy `actor.pt`, and `coverage_ledger.json`."""
+        _export_deploy_actor(self.actor_ckpt_path, self.ema_policy, step_idx=completed_step)
+        if not self.best_ckpt_path.is_file():
+            _export_deploy_actor(self.best_ckpt_path, self.ema_policy, step_idx=completed_step)
+        if not self.best_actor_ckpt_path.is_file():
+            _export_deploy_actor(self.best_actor_ckpt_path, self.ema_policy, step_idx=completed_step)
+        save_torch_atomic(
+            self.last_ckpt_path,
+            {
+                "step": int(completed_step),
+                "cfg": self.m5_cfg.to_dict(),
+                "train_cfg": self.cfg.to_dict(),
+                "wrapper_state_dict": self.wrapper.state_dict(),
+                "ema_state_dict": self.ema_policy.state_dict(),
+                "optimizer_state_dict": self.optimizer.state_dict(),
+                "best_dev_score": float(self.best_dev_score),
+                "best_step": int(self.best_step),
+                "best_full720_score": float(self.best_full720_score),
+                "best_full720_step": int(self.best_full720_step),
+                "recent_val_ce": float(self._recent_val_ce),
+                "gpu_wall_s": float(self.gpu_wall_s),
+                "ledger": self.ledger,
+                "torch_rng_state": torch.get_rng_state(),
+            },
+        )
+        write_text_atomic(
+            self.ledger_path,
+            json.dumps(_finalize_search_ledger(self.ledger), indent=2, allow_nan=False) + "\n",
+        )
+
+    # ------------------------------------------------------------------
+    # Phase 1: Real-Hflash Rollout + Fork Search Collection
+    # ------------------------------------------------------------------
+    @torch.no_grad()
+    def collect_search_step(
+        self,
+        iter_idx: int,
+        *,
+        ticket: Optional[SearchTicket] = None,
+        batch_override: Optional[tuple[ProcessBatch, SimState, dict[str, Any]]] = None,
+        prefetcher: Optional[SearchBatchPrefetcher] = None,
+    ) -> dict[str, Any]:
+        """Sample multi-domain Hflash episode, roll out under frozen policy, search at fork anchors."""
+        cfg = self.cfg
+        dev = self.device
+        ac_type = dev.type if dev.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
+        ac_enabled = bool(self.use_bf16 and dev.type == "cuda")
+
+        tkt = ticket if ticket is not None else sample_search_ticket(iter_idx, cfg)
+        if batch_override is not None:
+            batch, state, wo_meta = batch_override
+        elif prefetcher is not None:
+            batch, state, wo_meta = prefetcher.get(tkt, device=dev)
+        else:
+            batch, state, wo_meta = build_batch_for_search_ticket(tkt, steps=int(cfg.episode_steps), device=dev)
+
+        b = int(batch.n)
+        ncv = int(batch.ncv)
+        nmv = int(batch.nmv)
+        sim_dev = batch.device
+        unpaired_obs = tkt.prior_mode == "none"
+        is_wired = batch.wiring_spec is not None
+
+        policy = self.wrapper.policy
+        value_head = getattr(self.wrapper, "value_head", None)
+        was_training = policy.training
+        policy.eval()
+
+        max_pre_buf = max(1, int(cfg.max_prefix_len))
+        obs_v2_ring: deque[ObsV2Step] = deque(maxlen=max_pre_buf)
+        # Keep exact t=0..k_sim-1 traces for Bayesian sister-plant belief replay (tiny CPU memory!)
+        exec_act_hist: list[torch.Tensor] = []
+        true_obs_y_hist: list[torch.Tensor] = []
+        valid_cv_hist: list[torch.Tensor] = []
+
+        try:
+            obs0 = hflash_observe(batch, state, 0, units="normalized", unpaired=unpaired_obs)
+            prior_b = _build_training_prior(obs0, prior_mode=tkt.prior_mode, seed=tkt.env_seed, device=dev)
+            dt_b = obs0["dt"].to(device=dev, dtype=torch.float32).reshape(b)
+            obs_state = init_obs_v2_state(b, ncv, nmv, device=dev, dtype=torch.float32)
+            m5_state = policy.init_state(b, ncv, nmv, device=dev)
+            prev_req = torch.zeros((b, nmv), device=dev, dtype=torch.float32)
+
+            # 1. Causal Prehistory before Handover
+            pre_steps = int(tkt.prehistory_steps)
+            if pre_steps > 0:
+                pre_gen = torch.Generator(device="cpu").manual_seed(int(tkt.env_seed ^ 0x5A5A5A5A) & 0x7FFFFFFF)
+                pi_int = torch.zeros((b, nmv), device=dev, dtype=torch.float32)
+                for k_pre in range(pre_steps):
+                    obs_p = hflash_observe(batch, state, k_pre, units="normalized", unpaired=unpaired_obs)
+                    obs_v2_p, obs_state = build_obs_v2_from_public_obs(
+                        obs_p, mv_req=prev_req, state=obs_state, units="normalized", device=dev
+                    )
+                    with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                        _mu_p, _ls_p, m5_state = policy.step_act(obs_v2_p, prior_b, dt_b, m5_state)
+                    a_inc, pi_int = _incumbent_prehistory_action(
+                        obs_p,
+                        mode=tkt.prehistory_mode,
+                        k=k_pre,
+                        b=b,
+                        m=nmv,
+                        gen=pre_gen,
+                        pi_int=pi_int,
+                        device=dev,
+                    )
+                    auth_p, clip_p = compute_public_write_auth_and_clip(obs_p, a_inc, device=dev, unbatched=False)
+                    a_send = clip_p if is_wired else (a_inc * auth_p.float())
+                    state, _ = hflash_step(
+                        batch,
+                        state,
+                        a_send.to(device=sim_dev, dtype=batch.dtype),
+                        k_pre,
+                        guard_mode=cfg.guard_mode,
+                        calm=False,
+                        unpermute=True,
+                    )
+                    obs_v2_ring.append(obs_v2_step_to_cpu(obs_v2_p))
+                    exec_act_hist.append(a_send.detach().to(device="cpu", dtype=torch.float32).clone())
+                    true_obs_y_hist.append(obs_p["cv_value"].detach().to(device="cpu", dtype=torch.float32).clone())
+                    cv_dv_p = obs_p.get("cv_is_dv")
+                    non_dv_p = (
+                        (cv_dv_p.detach().cpu() <= 0.5)
+                        if isinstance(cv_dv_p, torch.Tensor)
+                        else torch.ones((b, ncv), dtype=torch.bool)
+                    )
+                    valid_cv_p = (obs_p["cv_known"].detach().cpu() > 0.5) & (obs_p["cv_mask"].detach().cpu() > 0.5) & non_dv_p
+                    valid_cv_hist.append(valid_cv_p.to(dtype=torch.bool))
+                    prev_req = clip_p
+
+            # 2. Roll out `episode_steps` under frozen policy + search at diverse anchor ticks
+            ep_steps = int(cfg.episode_steps)
+            anchor_ticks = select_fork_anchor_ticks(
+                ep_steps,
+                int(cfg.n_forks_per_ep),
+                seed=tkt.search_seed,
+                horizon_ticks=int(cfg.horizon_ticks),
+            )
+            anchor_set = set(anchor_ticks)
+
+            stopped = (state.fail | state.tripped).to(device=sim_dev, dtype=torch.bool)
+            ever_tripped = state.tripped.to(device=sim_dev, dtype=torch.bool).clone()
+            ever_failed = state.fail.to(device=sim_dev, dtype=torch.bool).clone()
+
+            raw_op_sum = 0.0
+            live_step_cnt = 0
+
+            elite_macro_prev: Optional[torch.Tensor] = None
+            bw = _call_bootstrap_weight(self.wrapper, self._recent_val_ce, float(cfg.max_bootstrap_weight))
+            use_guided = (
+                float(cfg.guided_rollout_prob) > 0.0
+                and _u64_float(_mix_hash(cfg.seed, iter_idx, "guided_rollout")) < float(cfg.guided_rollout_prob)
+            )
+            guided_shift = torch.zeros((b, nmv), device=dev, dtype=torch.float32)
+            guided_age = torch.full((b,), 999999, device=dev, dtype=torch.long)
+            shift_rho = float(getattr(cfg, "shift_decay_rho", 0.85))
+            shift_len_ep = max(1, int(getattr(cfg, "shift_len", 12)))
+
+            orig_q_vals: list[float] = []
+            best_q_vals: list[float] = []
+            improv_vals: list[float] = []
+            win_cnt = 0
+            total_searched = 0
+            belief_ent_vals: list[float] = []
+            n_items_added = 0
+            n_snapshots_stored = 0
+
+            # Pre-cache CPU batch once if any reanalyze snapshots will be stored on this episode
+            batch_cpu_cache: Optional[ProcessBatch] = None
+
+            for ti in range(ep_steps):
+                k_sim = pre_steps + ti
+                obs = hflash_observe(batch, state, k_sim, units="normalized", unpaired=unpaired_obs)
+                obs_state_pre = obs_state.clone() if (ti in anchor_set) else None
+                obs_v2, obs_state_next = build_obs_v2_from_public_obs(
+                    obs, mv_req=prev_req, state=obs_state, units="normalized", device=dev
+                )
+
+                # Fork search at anchor ticks using exact pre-step causal state
+                if ti in anchor_set:
+                    alive_mask_sim = ~stopped
+                    alive_indices = torch.nonzero(alive_mask_sim, as_tuple=False).squeeze(-1)
+                    if int(alive_indices.numel()) > 0:
+                        alive_list = alive_indices.detach().cpu().tolist()
+                        all_alive = len(alive_list) == b
+                        if all_alive:
+                            b_srch = batch
+                            st_srch = state
+                            os_srch = obs_state_pre
+                            m5_srch = m5_state
+                            prq_srch = prev_req
+                            pri_srch = prior_b
+                            dt_srch = dt_b
+                            em_prev_srch = elite_macro_prev
+                        else:
+                            idx_dev = alive_indices.to(device=dev, dtype=torch.long)
+                            b_srch = batch.select_units(alive_indices)
+                            st_srch = state.select_units(alive_indices)
+                            os_srch = select_obs_v2_state(obs_state_pre, idx_dev, device=dev)  # type: ignore[arg-type]
+                            m5_srch = m5_state.detach().index_select(idx_dev, dim=0).clone()
+                            m5_srch.cached_edge_proj = None
+                            prq_srch = prev_req.index_select(0, idx_dev)
+                            pri_srch = prior_b.index_select(0, idx_dev)
+                            dt_srch = dt_b.index_select(0, idx_dev)
+                            em_prev_srch = (
+                                elite_macro_prev.index_select(0, idx_dev) if elite_macro_prev is not None else None
+                            )
+
+                        # Build full t=0..k_sim-1 prefix tensors `(B_a, T_pre, ...)` for exact belief-set weighting
+                        if len(exec_act_hist) > 0:
+                            idx_cpu = torch.tensor(alive_list, dtype=torch.long)
+                            p_act = torch.stack(exec_act_hist, dim=1).index_select(0, idx_cpu)
+                            p_y = torch.stack(true_obs_y_hist, dim=1).index_select(0, idx_cpu)
+                            p_v = torch.stack(valid_cv_hist, dim=1).index_select(0, idx_cpu)
+                        else:
+                            p_act = torch.zeros((len(alive_list), 0, nmv), dtype=torch.float32)
+                            p_y = torch.zeros((len(alive_list), 0, ncv), dtype=torch.float32)
+                            p_v = torch.zeros((len(alive_list), 0, ncv), dtype=torch.bool)
+
+                        fork_seed = int(_mix_hash(tkt.search_seed, iter_idx, ti, "fork_search") & 0x7FFFFFFF)
+                        res = invoke_search_at_fork(
+                            self.search_fn,
+                            policy=policy,
+                            value_head=value_head,
+                            batch=b_srch,
+                            sim_state=st_srch,
+                            obs_state=os_srch,  # type: ignore[arg-type]
+                            m5_state=m5_srch,
+                            prev_req=prq_srch,
+                            prior=pri_srch,
+                            dt=dt_srch,
+                            fork_tick=k_sim,
+                            search_cfg=self.search_cfg,
+                            unpaired_obs=unpaired_obs,
+                            prefix_exec_actions=p_act.to(device=dev),
+                            prefix_true_obs_y=p_y.to(device=dev),
+                            prefix_valid_cv=p_v.to(device=dev),
+                            bootstrap_weight=bw,
+                            elite_macro_prev=em_prev_srch,
+                            device=dev,
+                            use_bf16=self.use_bf16,
+                            seed=fork_seed,
+                            guard_mode=cfg.guard_mode,
+                        )
+
+                        # Carry elite macro warm-start to subsequent forks in this episode
+                        em_out = res.elite_macro.detach().to(device=dev, dtype=torch.float32)
+                        if elite_macro_prev is None or elite_macro_prev.shape[1:] != em_out.shape[1:]:
+                            elite_macro_prev = torch.zeros((b, *em_out.shape[1:]), device=dev, dtype=torch.float32)
+                        if all_alive:
+                            elite_macro_prev = em_out.clone()
+                        else:
+                            elite_macro_prev[alive_indices.to(device=dev, dtype=torch.long)] = em_out
+
+                        # Public write-authority mask at fork tick `t_f`
+                        auth_fork_all, _ = compute_public_write_auth_and_clip(
+                            obs, torch.zeros((b, nmv), device=dev, dtype=torch.float32), device=dev, unbatched=False
+                        )
+                        auth_fork_cpu = auth_fork_all.detach().to(device="cpu", dtype=torch.bool)
+                        prior_cpu = prior_b.detach().to(device="cpu", dtype=torch.float32)
+                        dt_cpu = dt_b.detach().to(device="cpu", dtype=torch.float32)
+                        prev_req_cpu = prev_req.detach().to(device="cpu", dtype=torch.float32)
+                        obs_v2_fork_cpu = obs_v2_step_to_cpu(obs_v2)
+
+                        obs_ring_list = list(obs_v2_ring)
+                        sim_state_cpu: Optional[SimState] = None
+                        obs_state_pre_cpu: Optional[ObsV2State] = None
+
+                        cand_t0_cpu = res.cand_actions_t0.detach().to(device="cpu", dtype=torch.float32)
+                        cand_w_cpu = res.cand_weights.detach().to(device="cpu", dtype=torch.float32)
+                        conf_cpu = res.sample_confidence.detach().to(device="cpu", dtype=torch.float32)
+                        tval_cpu = res.target_value.detach().to(device="cpu", dtype=torch.float32)
+                        elite_cpu = res.elite_macro.detach().to(device="cpu", dtype=torch.float32)
+                        orig_q_cpu = res.orig_q.detach().to(device="cpu", dtype=torch.float32)
+                        best_q_cpu = res.best_q.detach().to(device="cpu", dtype=torch.float32)
+                        improv_cpu = res.improvement_over_orig.detach().to(device="cpu", dtype=torch.float32)
+                        bent_cpu = res.belief_entropy.detach().to(device="cpu", dtype=torch.float32)
+
+                        for loc_i, orig_u in enumerate(alive_list):
+                            o_q = float(orig_q_cpu[loc_i].item())
+                            b_q = float(best_q_cpu[loc_i].item())
+                            imp = float(improv_cpu[loc_i].item())
+                            b_ent = float(bent_cpu[loc_i].item())
+                            if math.isfinite(o_q):
+                                orig_q_vals.append(o_q)
+                            if math.isfinite(b_q):
+                                best_q_vals.append(b_q)
+                            if math.isfinite(imp):
+                                improv_vals.append(imp)
+                                if imp > 0.0:
+                                    win_cnt += 1
+                            if math.isfinite(b_ent):
+                                belief_ent_vals.append(b_ent)
+                            total_searched += 1
+
+                            store_snap = (
+                                float(cfg.reanalyze_store_frac) > 0.0
+                                and _u64_float(_mix_hash(cfg.seed, iter_idx, ti, orig_u, "store_snap"))
+                                < float(cfg.reanalyze_store_frac)
+                            )
+                            pb_u: Optional[ProcessBatch] = None
+                            ss_u: Optional[SimState] = None
+                            os_u: Optional[ObsV2State] = None
+                            if store_snap:
+                                if batch_cpu_cache is None:
+                                    batch_cpu_cache = batch.to("cpu")
+                                if sim_state_cpu is None:
+                                    sim_state_cpu = state.to("cpu")
+                                if obs_state_pre_cpu is None and obs_state_pre is not None:
+                                    obs_state_pre_cpu = select_obs_v2_state(
+                                        obs_state_pre, list(range(b)), device="cpu"
+                                    )
+                                pb_u = batch_cpu_cache.select_units([orig_u])
+                                ss_u = sim_state_cpu.select_units([orig_u])
+                                os_u = (
+                                    select_obs_v2_state(obs_state_pre_cpu, orig_u, device="cpu")
+                                    if obs_state_pre_cpu is not None
+                                    else None
+                                )
+                                n_snapshots_stored += 1
+
+                            u_obs_prefix = [select_obs_v2_step(st_s, orig_u, device="cpu") for st_s in obs_ring_list]
+                            u_obs_fork = select_obs_v2_step(obs_v2_fork_cpu, orig_u, device="cpu")
+                            item = SearchReplayItem(
+                                obs_prefix=u_obs_prefix,
+                                obs_v2_at_fork=u_obs_fork,
+                                prefix_exec_actions=p_act[loc_i].clone(),
+                                prefix_true_obs_y=p_y[loc_i].clone(),
+                                prefix_valid_cv=p_v[loc_i].clone(),
+                                prior=prior_cpu[orig_u].clone(),
+                                dt=float(dt_cpu[orig_u].item()),
+                                auth_mask=auth_fork_cpu[orig_u].clone(),
+                                cand_actions_t0=cand_t0_cpu[loc_i].clone(),
+                                cand_weights=cand_w_cpu[loc_i].clone(),
+                                sample_confidence=float(conf_cpu[loc_i].item()),
+                                target_value=float(tval_cpu[loc_i].item()),
+                                elite_macro=elite_cpu[loc_i].clone(),
+                                orig_q=o_q,
+                                best_q=b_q,
+                                improvement_over_orig=imp,
+                                plant_batch_unit=pb_u,
+                                sim_state_unit=ss_u,
+                                obs_state_unit=os_u,
+                                prev_req_unit=prev_req_cpu[orig_u].clone(),
+                                fork_tick=int(k_sim),
+                                unpaired_obs=unpaired_obs,
+                                domain=tkt.domain,
+                                family=tkt.family,
+                                shape=tkt.shape,
+                                prior_mode=tkt.prior_mode,
+                                created_iter=int(iter_idx) + 1,
+                                reanalyzed_iter=int(iter_idx) + 1,
+                                wired=is_wired,
+                                guard_mode=cfg.guard_mode,
+                            )
+                            self.replay_buffer.add(item)
+                            n_items_added += 1
+
+                # Advance episode under frozen current policy (or search-guided persistent shift when active)
+                with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                    mu, _log_std, m5_state = policy.step_act(obs_v2, prior_b, dt_b, m5_state)
+                mu_f = torch.nan_to_num(mu.float(), nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
+                if use_guided and ti in anchor_set and "res" in locals() and int(alive_indices.numel()) > 0:
+                    ba_dev = res.best_action.detach().to(device=dev, dtype=torch.float32)
+                    if all_alive:
+                        guided_shift = ba_dev - mu_f
+                        guided_age.zero_()
+                    else:
+                        idx_g = alive_indices.to(device=dev, dtype=torch.long)
+                        guided_shift[idx_g] = ba_dev - mu_f.index_select(0, idx_g)
+                        guided_age[idx_g] = 0
+                if use_guided:
+                    active_g = guided_age < shift_len_ep
+                    decay_g = torch.where(
+                        active_g,
+                        torch.pow(
+                            torch.full((b,), shift_rho, device=dev, dtype=torch.float32),
+                            guided_age.clamp(0, shift_len_ep).to(dtype=torch.float32),
+                        ),
+                        torch.zeros((b,), device=dev, dtype=torch.float32),
+                    )
+                    cmd_raw = (mu_f + decay_g[:, None] * guided_shift).clamp(-1.0, 1.0)
+                    guided_age = guided_age + 1
+                else:
+                    cmd_raw = mu_f
+                alive_pre_sim = ~stopped
+                alive_pre_dev = alive_pre_sim.to(device=dev, dtype=torch.float32)
+
+                auth_mask, clipped_req = compute_public_write_auth_and_clip(
+                    obs, cmd_raw, device=dev, unbatched=False
+                )
+                exec_act = (clipped_req if is_wired else (cmd_raw * auth_mask.float())) * alive_pre_dev[:, None]
+
+                state, out = hflash_step(
+                    batch,
+                    state,
+                    exec_act.to(device=sim_dev, dtype=batch.dtype),
+                    k_sim,
+                    guard_mode=cfg.guard_mode,
+                    calm=False,
+                    unpermute=True,
+                )
+
+                fail_k = out.fail | (~torch.isfinite(out.loss))
+                trip_k = out.trip
+                stopped_next = stopped | fail_k | trip_k
+                ever_tripped = ever_tripped | trip_k
+                ever_failed = ever_failed | fail_k
+
+                live_after = ~stopped_next
+                raw_op_k = torch.where(
+                    live_after,
+                    out.loss.float().nan_to_num(0.0, 0.0, 0.0).clamp(0.0, L_FAIL),
+                    torch.zeros_like(out.loss, dtype=torch.float32),
+                )
+                raw_op_sum += float((raw_op_k * alive_pre_sim.float()).sum().item())
+                live_step_cnt += int(alive_pre_sim.sum().item())
+
+                obs_v2_ring.append(obs_v2_step_to_cpu(obs_v2))
+                exec_act_hist.append(exec_act.detach().to(device="cpu", dtype=torch.float32).clone())
+                true_obs_y_hist.append(obs["cv_value"].detach().to(device="cpu", dtype=torch.float32).clone())
+                cv_dv_t = obs.get("cv_is_dv")
+                non_dv_t = (
+                    (cv_dv_t.detach().cpu() <= 0.5)
+                    if isinstance(cv_dv_t, torch.Tensor)
+                    else torch.ones((b, ncv), dtype=torch.bool)
+                )
+                valid_cv_t = (obs["cv_known"].detach().cpu() > 0.5) & (obs["cv_mask"].detach().cpu() > 0.5) & non_dv_t
+                valid_cv_hist.append(valid_cv_t.to(dtype=torch.bool))
+
+                obs_state = obs_state_next
+                prev_req = clipped_req * alive_pre_dev[:, None]
+                stopped = stopped_next
+        finally:
+            policy.train(was_training)
+
+        mean_raw_op = raw_op_sum / float(max(1, live_step_cnt))
+        trip_rate = float(ever_tripped.float().mean().item())
+        fail_rate = float(ever_failed.float().mean().item())
+        mean_orig_q = sum(orig_q_vals) / float(len(orig_q_vals)) if orig_q_vals else 0.0
+        mean_best_q = sum(best_q_vals) / float(len(best_q_vals)) if best_q_vals else 0.0
+        mean_improv = sum(improv_vals) / float(len(improv_vals)) if improv_vals else 0.0
+        search_improv_pct = 100.0 * mean_improv / max(abs(mean_orig_q), 1e-4)
+        search_win_rate = float(win_cnt) / float(max(1, total_searched))
+        mean_belief_ent = sum(belief_ent_vals) / float(len(belief_ent_vals)) if belief_ent_vals else 0.0
+
+        _update_search_coverage_ledger(self.ledger, tkt, wo_meta)
+
+        return {
+            "ticket": tkt,
+            "wo_meta": wo_meta,
+            "domain": tkt.domain,
+            "family": tkt.family,
+            "shape": tkt.shape,
+            "prior": tkt.prior_mode,
+            "wired": bool(wo_meta.get("wired", is_wired)),
+            "mean_raw_op": mean_raw_op,
+            "trip_rate": trip_rate,
+            "fail_rate": fail_rate,
+            "search_orig_q": mean_orig_q,
+            "search_best_q": mean_best_q,
+            "search_improv": mean_improv,
+            "search_improv_pct": search_improv_pct,
+            "search_win_rate": search_win_rate,
+            "belief_entropy": mean_belief_ent,
+            "bootstrap_w": bw,
+            "n_forks_added": n_items_added,
+            "n_snapshots_stored": n_snapshots_stored,
+        }
+
+    # ------------------------------------------------------------------
+    # Phase 2: Unified Improvement-Weighted Self-Distillation Update
+    # ------------------------------------------------------------------
+    def distill_update(
+        self,
+        batch_items: Union[Sequence[SearchReplayItem], Mapping[tuple[int, int], Sequence[SearchReplayItem]]],
+        *,
+        step_optimizer: bool = True,
+    ) -> dict[str, float]:
+        """Run one unified improvement-weighted distillation + TwoHot value + EMA anchor update.
+
+        Accepts either a flat sequence of `SearchReplayItem`s or a shape-grouped dict returned by
+        `SearchReplayBuffer.sample_grouped_by_shape`. Exact global denominators ensure multi-shape
+        gradient accumulation is algebraically identical to a single full batch!
+        """
+        if isinstance(batch_items, Mapping):
+            shape_groups: dict[tuple[int, int], list[SearchReplayItem]] = {
+                k: list(v) for k, v in batch_items.items() if len(v) > 0
+            }
+        else:
+            shape_groups = {}
+            for it in batch_items:
+                shape_groups.setdefault(it.shape_key, []).append(it)
+
+        all_items = [it for grp in shape_groups.values() for it in grp]
+        total_n = len(all_items)
+        if total_n == 0:
+            return {
+                "distill_loss": 0.0,
+                "policy_loss": 0.0,
+                "val_twohot_ce": 0.0,
+                "ema_loss": 0.0,
+                "grad_norm": 0.0,
+                "active_conf_frac": 0.0,
+                "stepped": 0.0,
+            }
+
+        cfg = self.cfg
+        dev = self.device
+        ac_type = dev.type if dev.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
+        ac_enabled = bool(self.use_bf16 and dev.type == "cuda")
+
+        # Global denominators across all shape groups for exact gradient invariance
+        total_conf = 0.0
+        total_has_auth = 0
+        active_conf_n = 0
+        for it in all_items:
+            has_a = bool(it.auth_mask.any().item())
+            if has_a:
+                total_has_auth += 1
+                c_val = max(0.0, float(it.sample_confidence))
+                total_conf += c_val
+                if c_val > 0.0:
+                    active_conf_n += 1
+
+        self.wrapper.policy.train()
+        value_head = getattr(self.wrapper, "value_head", None)
+        if value_head is not None:
+            value_head.train()
+        self.ema_policy.eval()
+
+        self.optimizer.zero_grad(set_to_none=True)
+
+        acc_total = 0.0
+        acc_pi = 0.0
+        acc_val = 0.0
+        acc_ema = 0.0
+        any_grad_term = False
+
+        for _shape_key, grp_items in shape_groups.items():
+            subgroups = forward_items_with_prefix_grad(
+                self.wrapper.policy,
+                grp_items,
+                device=dev,
+                use_bf16=self.use_bf16,
+                prefix_grad_len=int(cfg.prefix_grad_len),
+            )
+            ordered_idxs: list[int] = []
+            mu_parts: list[torch.Tensor] = []
+            v_logits_parts: list[torch.Tensor] = []
+
+            for idxs, mu_g, st_after_g, obs_fork_g in subgroups:
+                ordered_idxs.extend(idxs)
+                mu_parts.append(mu_g)
+                if value_head is not None and float(cfg.w_val) > 0.0:
+                    # Detach policy latent state so unconverged TwoHot value gradients never distort policy trunk!
+                    st_val_in = st_after_g.detach() if hasattr(st_after_g, "detach") else st_after_g
+                    with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                        v_log_g = value_head.forward_from_state(self.wrapper.policy, st_val_in, obs_fork_g)
+                    v_logits_parts.append(v_log_g.float())
+
+            mu_pred = torch.cat(mu_parts, dim=0)  # (B_grp, M) FP32
+            ord_items = [grp_items[i] for i in ordered_idxs]
+            b_grp, nmv = mu_pred.shape
+
+            # Pad candidate dim cleanly to max K within this shape group
+            k_max = max(int(it.cand_actions_t0.shape[0]) for it in ord_items)
+            cand_act = torch.zeros((b_grp, k_max, nmv), device=dev, dtype=torch.float32)
+            cand_w = torch.zeros((b_grp, k_max), device=dev, dtype=torch.float32)
+            for row_i, it in enumerate(ord_items):
+                ki = int(it.cand_actions_t0.shape[0])
+                cand_act[row_i, :ki] = it.cand_actions_t0.to(device=dev, dtype=torch.float32)
+                cand_w[row_i, :ki] = it.cand_weights.to(device=dev, dtype=torch.float32)
+
+            auth_f = torch.stack([it.auth_mask for it in ord_items], dim=0).to(device=dev, dtype=torch.float32)
+            auth_denom = auth_f.sum(dim=-1).clamp_min(1.0)
+            has_auth = (auth_f.sum(dim=-1) > 0.5).to(dtype=torch.float32)
+            conf_t = torch.tensor(
+                [max(0.0, float(it.sample_confidence)) for it in ord_items], device=dev, dtype=torch.float32
+            )
+            eff_conf = conf_t * has_auth
+            target_val = torch.tensor(
+                [float(it.target_value) for it in ord_items], device=dev, dtype=torch.float32
+            )
+
+            # 1. Unified Improvement-Weighted Policy Loss (FP32 SmoothL1, beta=0.1)
+            loss_pi_grp: Optional[torch.Tensor] = None
+            if total_conf > 1e-8 and float(eff_conf.sum().item()) > 0.0:
+                mu_exp = mu_pred.unsqueeze(1).expand_as(cand_act)
+                elem_huber = F.smooth_l1_loss(
+                    mu_exp, cand_act, reduction="none", beta=float(cfg.huber_beta)
+                )
+                d_bk = (elem_huber * auth_f[:, None, :]).sum(dim=-1) / auth_denom[:, None]  # (B_grp, K)
+                weighted_d = (cand_w * d_bk).sum(dim=-1)  # (B_grp,)
+                loss_pi_grp = (eff_conf * weighted_d).sum() / max(total_conf, 1e-6)
+                acc_pi += float(loss_pi_grp.detach().item())
+
+            # 2. Gentle EMA Trust-Region Anchor (FP32, active whenever policy loss has nonzero confidence)
+            loss_ema_grp: Optional[torch.Tensor] = None
+            if float(cfg.beta_ema) > 0.0 and total_has_auth > 0 and total_conf > 1e-8:
+                mu_ema = _compute_ema_mu_at_fork(
+                    self.ema_policy, ord_items, device=dev, use_bf16=self.use_bf16
+                )
+                ema_sq = ((mu_pred - mu_ema.detach()).pow(2) * auth_f).sum(dim=-1) / auth_denom
+                loss_ema_grp = (ema_sq * has_auth).sum() / float(max(1, total_has_auth))
+                acc_ema += float(loss_ema_grp.detach().item())
+
+            # 3. DreamerV3 Symlog TwoHot Value Loss (FP32)
+            loss_v_grp: Optional[torch.Tensor] = None
+            if value_head is not None and float(cfg.w_val) > 0.0 and v_logits_parts:
+                v_logits = torch.cat(v_logits_parts, dim=0)
+                lv_raw = value_head.loss(v_logits, target_val)
+                scale = float(b_grp) / float(max(1, total_n))
+                loss_v_grp = lv_raw * scale
+                acc_val += float(loss_v_grp.detach().item())
+
+            # Combine active loss terms strictly in FP32
+            terms: list[torch.Tensor] = []
+            if loss_pi_grp is not None:
+                terms.append(loss_pi_grp)
+            if loss_v_grp is not None:
+                terms.append(float(cfg.w_val) * loss_v_grp)
+            if loss_ema_grp is not None:
+                terms.append(float(cfg.beta_ema) * loss_ema_grp)
+
+            if terms:
+                grp_total = terms[0]
+                for t_extra in terms[1:]:
+                    grp_total = grp_total + t_extra
+                acc_total += float(grp_total.detach().item())
+                if grp_total.requires_grad:
+                    grp_total.backward()
+                    any_grad_term = True
+
+        trainable = self._trainable_params()
+        params_with_grad = [p for p in trainable if p.grad is not None]
+        grad_norm_f = 0.0
+        stepped = 0.0
+
+        if any_grad_term and params_with_grad:
+            if step_optimizer:
+                gn_t = torch.nn.utils.clip_grad_norm_(params_with_grad, float(cfg.grad_clip))
+                grad_norm_f = float(gn_t.item()) if isinstance(gn_t, torch.Tensor) else float(gn_t)
+                if math.isfinite(grad_norm_f) and grad_norm_f > 0.0 and math.isfinite(acc_total):
+                    self.optimizer.step()
+                    _call_update_ema(self.wrapper, float(cfg.ema_tau))
+                    stepped = 1.0
+                self.optimizer.zero_grad(set_to_none=True)
+            else:
+                grad_sq = sum(float(p.grad.detach().float().pow(2).sum().item()) for p in params_with_grad)
+                grad_norm_f = math.sqrt(grad_sq)
+        elif step_optimizer:
+            self.optimizer.zero_grad(set_to_none=True)
+
+        if value_head is not None and float(cfg.w_val) > 0.0 and math.isfinite(acc_val) and acc_val > 0.0:
+            self._recent_val_ce = 0.8 * self._recent_val_ce + 0.2 * acc_val
+
+        return {
+            "distill_loss": float(acc_total),
+            "policy_loss": float(acc_pi),
+            "val_twohot_ce": float(acc_val),
+            "ema_loss": float(acc_ema),
+            "grad_norm": float(grad_norm_f),
+            "active_conf_frac": float(active_conf_n) / float(max(1, total_n)),
+            "stepped": stepped,
+        }
+
+    # ------------------------------------------------------------------
+    # Phase 3: Periodic Reanalyze
+    # ------------------------------------------------------------------
+    def maybe_reanalyze(self, completed_step: int) -> dict[str, Any]:
+        cfg = self.cfg
+        if (
+            int(cfg.reanalyze_every) <= 0
+            or (completed_step % int(cfg.reanalyze_every) != 0)
+            or len(self.replay_buffer) == 0
+        ):
+            return {
+                "reanalyze_n": 0,
+                "reanalyze_mean_improv": 0.0,
+                "reanalyze_improved_frac": 0.0,
+                "reanalyze_mean_q_delta": 0.0,
+            }
+        stale_groups = self.replay_buffer.select_for_reanalyze(
+            int(cfg.reanalyze_batch_size),
+            current_iter=completed_step,
+            min_age=int(cfg.reanalyze_min_age),
+        )
+        if not stale_groups:
+            return {
+                "reanalyze_n": 0,
+                "reanalyze_mean_improv": 0.0,
+                "reanalyze_improved_frac": 0.0,
+                "reanalyze_mean_q_delta": 0.0,
+            }
+        bw = _call_bootstrap_weight(self.wrapper, self._recent_val_ce, float(cfg.max_bootstrap_weight))
+        re_seed = int(_mix_hash(cfg.seed, completed_step, "reanalyze") & 0x7FFFFFFF)
+        return self.replay_buffer.reanalyze_items(
+            stale_groups,
+            policy=self.wrapper.policy,
+            value_head=getattr(self.wrapper, "value_head", None),
+            search_fn=self.search_fn,
+            search_cfg=self.search_cfg,
+            device=self.device,
+            seed=re_seed,
+            current_iter=completed_step,
+            bootstrap_weight=bw,
+            use_bf16=self.use_bf16,
+        )
+
+    # ------------------------------------------------------------------
+    # Main Training Loop
+    # ------------------------------------------------------------------
+    def train(self) -> dict[str, Any]:
+        """Run full Sampled-MuZero Fork Search + Self-Distillation training loop."""
+        cfg = self.cfg
+        resume_path = self._resolve_resume_path()
+        if resume_path is None:
+            if self.metrics_path.is_file():
+                self.metrics_path.unlink()
+            if self.eval_history_path.is_file():
+                self.eval_history_path.unlink()
+
+        self._write_config_json()
+        if resume_path is not None:
+            self.load_checkpoint(resume_path)
+
+        target_end = int(cfg.iters)
+        if cfg.stop_after is not None:
+            target_end = min(target_end, self.start_step + int(cfg.stop_after))
+
+        prefetcher = SearchBatchPrefetcher(
+            workers=int(cfg.env_workers),
+            max_prefetch=int(cfg.env_prefetch),
+            steps=int(cfg.episode_steps),
+        )
+
+        t_run_start = time.perf_counter()
+        last_row: dict[str, Any] = {}
+        last_dev_eval: Optional[dict[str, Any]] = None
+        last_full720_eval: Optional[dict[str, Any]] = None
+
+        try:
+            if prefetcher.workers > 0:
+                for pre_i in range(self.start_step, min(target_end, self.start_step + prefetcher.max_prefetch)):
+                    prefetcher.submit(sample_search_ticket(pre_i, cfg))
+
+            for iter_idx in range(self.start_step, target_end):
+                t_step0 = time.perf_counter()
+                if self.device.type == "cuda":
+                    torch.cuda.reset_peak_memory_stats(self.device)
+
+                tkt = sample_search_ticket(iter_idx, cfg)
+                if prefetcher.workers > 0:
+                    next_sub = iter_idx + prefetcher.max_prefetch
+                    if next_sub < target_end:
+                        prefetcher.submit(sample_search_ticket(next_sub, cfg))
+
+                cur_lr = _cosine_lr(
+                    iter_idx,
+                    int(cfg.iters),
+                    float(cfg.lr),
+                    float(cfg.lr_min_ratio),
+                    float(cfg.warmup_frac),
+                )
+                for pg in self.optimizer.param_groups:
+                    pg["lr"] = cur_lr
+
+                t_gpu0 = time.perf_counter()
+                col = self.collect_search_step(iter_idx, ticket=tkt, prefetcher=prefetcher)
+                completed_step = iter_idx + 1
+
+                # Run K off-policy shape-grouped distillation updates
+                n_upd = max(1, int(cfg.distill_updates))
+                upd_rows: list[dict[str, float]] = []
+                if len(self.replay_buffer) > 0:
+                    for _ in range(n_upd):
+                        sampled_groups = self.replay_buffer.sample_grouped_by_shape(
+                            int(cfg.distill_batch_size),
+                            rng=self._py_rng,
+                            current_iter=completed_step,
+                        )
+                        upd_rows.append(self.distill_update(sampled_groups, step_optimizer=True))
+
+                def _avg_upd(key: str) -> float:
+                    if not upd_rows:
+                        return 0.0
+                    return sum(float(u[key]) for u in upd_rows) / float(len(upd_rows))
+
+                distill_loss = _avg_upd("distill_loss")
+                policy_loss = _avg_upd("policy_loss")
+                val_twohot_ce = _avg_upd("val_twohot_ce")
+                ema_loss = _avg_upd("ema_loss")
+                grad_norm = _avg_upd("grad_norm")
+
+                re_stats = self.maybe_reanalyze(completed_step)
+
+                if self.device.type == "cuda":
+                    torch.cuda.synchronize(self.device)
+                t_gpu_dt = time.perf_counter() - t_gpu0
+                step_s = time.perf_counter() - t_step0
+                self.gpu_wall_s += t_gpu_dt
+                peak_vram_gb = (
+                    float(torch.cuda.max_memory_allocated(self.device)) / (1024.0**3)
+                    if self.device.type == "cuda"
+                    else 0.0
+                )
+
+                row = _clean_metric_json(
+                    {
+                        "step": completed_step,
+                        "iter": completed_step,
+                        "domain": col["domain"],
+                        "family": col["family"],
+                        "shape": col["shape"],
+                        "prior": col["prior"],
+                        "wired": bool(col["wired"]),
+                        "batch_size": int(tkt.batch_size),
+                        "lr": float(cur_lr),
+                        "mean_raw_op": float(col["mean_raw_op"]),
+                        "search_orig_q": float(col["search_orig_q"]),
+                        "search_best_q": float(col["search_best_q"]),
+                        "search_improv_pct": float(col["search_improv_pct"]),
+                        "search_win_rate": float(col["search_win_rate"]),
+                        "distill_loss": float(distill_loss),
+                        "loss_total": float(distill_loss),
+                        "policy_loss": float(policy_loss),
+                        "val_twohot_ce": float(val_twohot_ce),
+                        "ema_loss": float(ema_loss),
+                        "kl_ema": float(ema_loss),
+                        "grad_norm": float(grad_norm),
+                        "trip_rate": float(col["trip_rate"]),
+                        "fail_rate": float(col["fail_rate"]),
+                        "belief_entropy": float(col["belief_entropy"]),
+                        "bootstrap_w": float(col["bootstrap_w"]),
+                        "buffer_size": int(len(self.replay_buffer)),
+                        "n_forks_added": int(col["n_forks_added"]),
+                        "reanalyze_improv": float(re_stats["reanalyze_mean_improv"]),
+                        "reanalyze_n": int(re_stats["reanalyze_n"]),
+                        "reanalyze_improved_frac": float(re_stats["reanalyze_improved_frac"]),
+                        "step_s": round(step_s, 4),
+                        "peak_vram_gb": round(peak_vram_gb, 3),
+                        "elapsed_s": round(time.perf_counter() - t_run_start, 3),
+                    }
+                )
+                last_row = row
+                with self.metrics_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(row, allow_nan=False) + "\n")
+
+                if (completed_step % max(1, int(cfg.log_every)) == 0) or (completed_step == target_end):
+                    print(
+                        f"[m5_search {completed_step}/{cfg.iters}] {tkt.domain}:{tkt.family} "
+                        f"({tkt.shape}, prior={tkt.prior_mode}, wired={row['wired']}) "
+                        f"op={col['mean_raw_op']:.3f} trip={col['trip_rate']:.3f} "
+                        f"improv={col['search_improv_pct']:+.1f}% win={col['search_win_rate']:.2f} "
+                        f"L={distill_loss:.4f} (pi={policy_loss:.4f} v={val_twohot_ce:.3f} ema={ema_loss:.4f}) "
+                        f"gn={grad_norm:.2f} bw={col['bootstrap_w']:.2f} buf={len(self.replay_buffer)} "
+                        f"re_n={re_stats['reanalyze_n']} step={step_s:.2f}s vram={peak_vram_gb:.2f}GB",
+                        flush=True,
+                    )
+
+                run_screen_eval = int(cfg.eval_every) > 0 and (completed_step % int(cfg.eval_every) == 0)
+                eff_final_full = (
+                    bool(cfg.final_full_eval)
+                    if cfg.final_full_eval is not None
+                    else (
+                        int(cfg.full_eval_every) > 0
+                        or (int(cfg.eval_every) > 0 and int(cfg.iters) >= 100)
+                    )
+                )
+                run_full_eval = (
+                    (int(cfg.full_eval_every) > 0 and (completed_step % int(cfg.full_eval_every) == 0))
+                    or (eff_final_full and completed_step == target_end)
+                )
+                need_periodic_save = (
+                    (completed_step % max(1, int(cfg.save_every)) == 0)
+                    or (completed_step == target_end)
+                    or run_screen_eval
+                    or run_full_eval
+                )
+
+                # ALWAYS save resumable last.pt + clean deploy actor.pt BEFORE any periodic DEV eval!
+                if need_periodic_save:
+                    self.save_checkpoint(completed_step)
+
+                did_eval_update = False
+                if run_screen_eval:
+                    dev_res = self.eval_fn(
+                        self.ema_policy,
+                        suites=cfg.eval_suites,
+                        steps=int(cfg.eval_steps),
+                        n_scale=float(cfg.eval_n_scale),
+                        device=self.device,
+                        units="physical",
+                        eval_mode="screen",
+                    )
+                    last_dev_eval = dev_res
+                    did_eval_update = True
+                    with self.eval_history_path.open("a", encoding="utf-8") as efh:
+                        efh.write(
+                            json.dumps(
+                                _clean_metric_json(
+                                    {
+                                        "step": completed_step,
+                                        "iter": completed_step,
+                                        "mode": "screen",
+                                        "elapsed_s": round(self.gpu_wall_s, 3),
+                                        "ts": round(time.time(), 3),
+                                        **dev_res,
+                                    }
+                                ),
+                                allow_nan=False,
+                            )
+                            + "\n"
+                        )
+                    print(
+                        f"[m5_search dev-screen @ step {completed_step}] dev_score={dev_res['dev_score']:.4f} "
+                        f"loss={dev_res['mean_loss']:.3f} in_band={dev_res['mean_in_band_pct']:.1f}% "
+                        f"safe={dev_res['mean_safe_pct']:.1f}%",
+                        flush=True,
+                    )
+                    if float(dev_res["dev_score"]) > self.best_dev_score:
+                        self.best_dev_score = float(dev_res["dev_score"])
+                        self.best_step = completed_step
+                        _export_deploy_actor(
+                            self.best_ckpt_path,
+                            self.ema_policy,
+                            step_idx=completed_step,
+                            extra_meta={"dev_eval": dev_res},
+                        )
+                        _export_deploy_actor(
+                            self.best_actor_ckpt_path,
+                            self.ema_policy,
+                            step_idx=completed_step,
+                            extra_meta={"dev_eval": dev_res},
+                        )
+                        write_text_atomic(
+                            self.best_eval_path,
+                            json.dumps({"step": completed_step, "dev_eval": dev_res}, indent=2, allow_nan=False)
+                            + "\n",
+                        )
+
+                if run_full_eval:
+                    full_res_raw = self.eval_fn(
+                        self.ema_policy,
+                        suites=cfg.eval_suites,
+                        steps=int(cfg.full_eval_steps),
+                        n_scale=float(cfg.full_eval_n_scale),
+                        device=self.device,
+                        units="physical",
+                        eval_mode="full_720",
+                        return_full_report=True,
+                    )
+                    full_report = full_res_raw.pop("full_report", None)
+                    last_full720_eval = full_res_raw
+                    did_eval_update = True
+                    with self.eval_history_path.open("a", encoding="utf-8") as efh:
+                        efh.write(
+                            json.dumps(
+                                _clean_metric_json(
+                                    {
+                                        "step": completed_step,
+                                        "iter": completed_step,
+                                        "mode": "full_720",
+                                        "elapsed_s": round(self.gpu_wall_s, 3),
+                                        "ts": round(time.time(), 3),
+                                        **full_res_raw,
+                                    }
+                                ),
+                                allow_nan=False,
+                            )
+                            + "\n"
+                        )
+                    full_json_path = self.out_dir / f"eval_full_720_step{completed_step}.json"
+                    write_text_atomic(
+                        full_json_path,
+                        json.dumps(
+                            {"step": completed_step, "dev_eval": full_res_raw, "report": full_report},
+                            indent=2,
+                            allow_nan=False,
+                        )
+                        + "\n",
+                    )
+                    if float(full_res_raw["dev_score"]) > self.best_full720_score:
+                        self.best_full720_score = float(full_res_raw["dev_score"])
+                        self.best_full720_step = completed_step
+                        _export_deploy_actor(
+                            self.best_full720_ckpt_path,
+                            self.ema_policy,
+                            step_idx=completed_step,
+                            extra_meta={"dev_full720_eval": full_res_raw},
+                        )
+                        write_text_atomic(
+                            self.best_full720_eval_path,
+                            json.dumps(
+                                {"step": completed_step, "dev_eval": full_res_raw}, indent=2, allow_nan=False
+                            )
+                            + "\n",
+                        )
+
+                if did_eval_update:
+                    self.save_checkpoint(completed_step)
+        finally:
+            prefetcher.close()
+
+        return {
+            "model_name": m5_model_name(self.m5_cfg),
+            "params": int(m5_model_size(self.m5_cfg)),
+            "completed_step": target_end,
+            "best_step": self.best_step,
+            "best_dev_score": None if self.best_step < 0 else self.best_dev_score,
+            "best_full720_step": self.best_full720_step,
+            "best_full720_score": None if self.best_full720_step < 0 else self.best_full720_score,
+            "buffer_size": len(self.replay_buffer),
+            "gpu_wall_s": round(self.gpu_wall_s, 4),
+            "last_metrics": last_row,
+            "last_dev_eval": last_dev_eval,
+            "last_full720_eval": last_full720_eval,
+        }
+
+
+def train_m5_search(cfg: SearchDistillConfig) -> dict[str, Any]:
+    """Convenience entrypoint creating `M5SearchDistillEngine(cfg)` and executing `.train()`."""
+    engine = M5SearchDistillEngine(cfg)
+    return engine.train()
+
+
+__all__ = [
+    "SearchDistillConfig",
+    "SearchTicket",
+    "SearchBatchPrefetcher",
+    "M5SearchDistillEngine",
+    "sample_search_ticket",
+    "build_batch_for_search_ticket",
+    "select_fork_anchor_ticks",
+    "train_m5_search",
+]

@@ -15,7 +15,7 @@ export function Now({ p }: { p: Progress | null }) {
         {s && (
           <div className="rounded-[10px] border bg-card px-4 py-3">
             <div className="flex flex-wrap items-center gap-2.5">
-              <StatusBadge>{pick(s, "pill")}</StatusBadge>
+              <StatusBadge running={s.state === "active" || s.state === "training"}>{pick(s, "pill")}</StatusBadge>
               {pick(s, "title") && <span className="text-sm font-semibold text-foreground">{pick(s, "title")}</span>}
             </div>
             <p className="mt-2 max-w-[860px] text-sm leading-relaxed text-foreground/80">{pick(s, "text")}</p>

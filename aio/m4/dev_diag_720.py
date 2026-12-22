@@ -35,6 +35,7 @@ import torch
 from aio.m4.arena import M4_DEV_SEED_BASE, M4_EVAL_SEED_BASE, M4_TRAIN_SEED_MAX, M4_TRAIN_SEED_MIN
 from aio.m4.eval_envs import DEV_CASES, EVAL_CASES, classify_seed_band
 from aio.m4.hflash_arena import FROZEN_EVAL_PLANTS
+from aio.m4.m5_controller import compute_public_write_auth_and_clip
 from aio.nodiff_env import DEV_VAL_SEED_RANGE, EVAL_SEED_RANGES
 from hflash.bench.runner import PublicController, _normalize_action
 from hflash.bench.suites import (
@@ -323,6 +324,37 @@ def _mean_finite(vals: Sequence[Optional[float]]) -> Optional[float]:
     if not clean:
         return None
     return sum(clean) / float(len(clean))
+
+
+def _compute_saturation_stats(
+    valid_cnt: float,
+    push_hit: float,
+    pre_abs_sum: float,
+    post_abs_sum: float,
+) -> dict[str, Optional[float]]:
+    """Compute factual pre-clip vs post-clip boundary push-out & clip-eat diagnostics over alive writable entries."""
+    if valid_cnt <= 0.0:
+        return {
+            "boundary_push_out_rate_pct": None,
+            "pre_clip_mean_abs_cmd": None,
+            "post_clip_mean_abs_cmd": None,
+            "clip_eat_frac_pct": None,
+        }
+    push_pct = 100.0 * (push_hit / valid_cnt)
+    pre_mean = pre_abs_sum / valid_cnt
+    post_mean = post_abs_sum / valid_cnt
+    if pre_mean < 1e-12:
+        clip_eat = 0.0
+    else:
+        clip_eat = 100.0 * (1.0 - post_mean / max(pre_mean, 1e-12))
+        if -1e-9 < clip_eat < 0.0:
+            clip_eat = 0.0
+    return {
+        "boundary_push_out_rate_pct": _clean_float(push_pct),
+        "pre_clip_mean_abs_cmd": _clean_float(pre_mean),
+        "post_clip_mean_abs_cmd": _clean_float(post_mean),
+        "clip_eat_frac_pct": _clean_float(clip_eat),
+    }
 
 
 def _quantile_finite(vals: Sequence[Optional[float]], q: float) -> Optional[float]:
@@ -1766,6 +1798,10 @@ def _finalize_blind_arms(
             "terminated_units": full_w["terminated_units"],
             "cmd_tv": full_w["cmd_tv"],
             "actuator_tv": full_w["actuator_tv"],
+            "boundary_push_out_rate_pct": full_w.get("boundary_push_out_rate_pct"),
+            "pre_clip_mean_abs_cmd": full_w.get("pre_clip_mean_abs_cmd"),
+            "post_clip_mean_abs_cmd": full_w.get("post_clip_mean_abs_cmd"),
+            "clip_eat_frac_pct": full_w.get("clip_eat_frac_pct"),
             "cumulative_cmd_travel": _clean_float(arm_cmd_tv * float(n_steps)),
             "cumulative_actuator_travel": cum_act,
             "probe_window_mean_loss": pw["mean_loss"],
@@ -1960,6 +1996,10 @@ def _run_sliced_rollout_core(
     stopped_t = torch.zeros((n_steps, n), dtype=torch.bool, device=dev)
     cmd_tv_t = torch.zeros((n_steps, n), dtype=torch.float64, device=dev)
     act_tv_t = torch.zeros((n_steps, n), dtype=torch.float64, device=dev)
+    sat_valid_cnt_t = torch.zeros((n_steps, n), dtype=torch.float64, device=dev)
+    sat_push_hit_t = torch.zeros((n_steps, n), dtype=torch.float64, device=dev)
+    sat_pre_abs_sum_t = torch.zeros((n_steps, n), dtype=torch.float64, device=dev)
+    sat_post_abs_sum_t = torch.zeros((n_steps, n), dtype=torch.float64, device=dev)
 
     if is_wired:
         sp_tv_port_t: Optional[torch.Tensor] = torch.zeros((n_steps, n, nmv), dtype=torch.float64, device=dev)
@@ -2047,6 +2087,50 @@ def _run_sliced_rollout_core(
         a = _normalize_action(raw_a, n, nmv, dev, batch.dtype)
         bad_action = ~torch.isfinite(a).all(dim=-1)
 
+        # Factual pre-clip vs post-clip boundary push-out diagnostics strictly over alive writable (unit, mv, tick) entries.
+        # Matches #584#issuecomment-7945531380 on unwired suites and also inspects pre-clip neural requests on wired suites.
+        use_ctl_raw = (probe_dev is None) or (k >= probe_len)
+        ctl_raw_attr = getattr(ctl, "last_raw_action", None) if use_ctl_raw else None
+        if ctl_raw_attr is not None:
+            a_pre_clip = _normalize_action(ctl_raw_attr, n, nmv, dev, batch.dtype)
+        else:
+            a_pre_clip = a
+        auth_sat_k, clip_sat_k = compute_public_write_auth_and_clip(
+            obs, a_pre_clip, device=dev, unbatched=False
+        )
+        alive_pre_k = (~(st.fail | st.tripped).to(device=dev, dtype=torch.bool)) & (~stopped_run)
+        valid_sat_k = auth_sat_k & alive_pre_k[:, None]
+        use_wp_k = (
+            obs.get("mv_write_point_pos") is not None
+            and obs.get("mv_write_point_lo") is not None
+            and obs.get("mv_write_point_hi") is not None
+            and obs.get("mv_write_point_slew_nom") is not None
+        )
+        if use_wp_k:
+            pos_raw, lo_raw, hi_raw = obs["mv_write_point_pos"], obs["mv_write_point_lo"], obs["mv_write_point_hi"]
+        else:
+            pos_raw, lo_raw, hi_raw = obs["mv_pos"], obs["mv_lo"], obs["mv_hi"]
+        pos_k = (pos_raw if isinstance(pos_raw, torch.Tensor) else torch.as_tensor(pos_raw)).to(device=dev, dtype=torch.float64)
+        lo_k = (lo_raw if isinstance(lo_raw, torch.Tensor) else torch.as_tensor(lo_raw)).to(device=dev, dtype=torch.float64)
+        hi_k = (hi_raw if isinstance(hi_raw, torch.Tensor) else torch.as_tensor(hi_raw)).to(device=dev, dtype=torch.float64)
+        if pos_k.ndim == 1:
+            pos_k, lo_k, hi_k = pos_k.unsqueeze(0), lo_k.unsqueeze(0), hi_k.unsqueeze(0)
+        z_sat_k = (pos_k - lo_k) / (hi_k - lo_k).clamp_min(1e-12)
+        a_raw_f64 = torch.nan_to_num(
+            a_pre_clip.to(device=dev, dtype=torch.float64), nan=0.0, posinf=1.0, neginf=-1.0
+        ).clamp(-1.0, 1.0)
+        a_clip_f64 = torch.nan_to_num(
+            clip_sat_k.to(device=dev, dtype=torch.float64), nan=0.0, posinf=1.0, neginf=-1.0
+        ).clamp(-1.0, 1.0)
+        valid_sat_f = valid_sat_k.to(torch.float64)
+        push_out_k = valid_sat_k & (
+            ((z_sat_k < 1e-5) & (a_raw_f64 < -1e-5)) | ((z_sat_k > 1.0 - 1e-5) & (a_raw_f64 > 1e-5))
+        )
+        sat_valid_cnt_t[k] = valid_sat_f.sum(dim=-1)
+        sat_push_hit_t[k] = push_out_k.to(torch.float64).sum(dim=-1)
+        sat_pre_abs_sum_t[k] = (a_raw_f64.abs() * valid_sat_f).sum(dim=-1)
+        sat_post_abs_sum_t[k] = (a_clip_f64.abs() * valid_sat_f).sum(dim=-1)
+
         u_before = st.u.to(device=dev, dtype=torch.float64)
         xv_before = st.xv.to(device=dev, dtype=torch.float64)
         if is_wired and st.wiring_state is not None:
@@ -2119,6 +2203,10 @@ def _run_sliced_rollout_core(
     stopped_c = stopped_t.detach().cpu()
     cmd_tv_c = cmd_tv_t.detach().cpu()
     act_tv_c = act_tv_t.detach().cpu()
+    sat_valid_cnt_c = sat_valid_cnt_t.detach().cpu()
+    sat_push_hit_c = sat_push_hit_t.detach().cpu()
+    sat_pre_abs_sum_c = sat_pre_abs_sum_t.detach().cpu()
+    sat_post_abs_sum_c = sat_post_abs_sum_t.detach().cpu()
     yt_init_c = yt_init.detach().cpu()
     yt_hist_c = yt_hist.detach().cpu()
     target_step_c = target_step_hit.detach().cpu()
@@ -2203,6 +2291,12 @@ def _run_sliced_rollout_core(
                 sc_loss = float(L_FAIL) if (slot == "full" and fstop_u >= 0) else None
                 sc_in_band = None
 
+            sat_u_w = _compute_saturation_stats(
+                float(sat_valid_cnt_c[a:b, u].sum().item()),
+                float(sat_push_hit_c[a:b, u].sum().item()),
+                float(sat_pre_abs_sum_c[a:b, u].sum().item()),
+                float(sat_post_abs_sum_c[a:b, u].sum().item()),
+            )
             w_entry: dict[str, Any] = {
                 "slot": slot,
                 "label": label,
@@ -2220,6 +2314,7 @@ def _run_sliced_rollout_core(
                 "first_stop_tick": None if fstop_u < 0 else fstop_u,
                 "cmd_tv": base["cmd_tv"],
                 "actuator_tv": base["actuator_tv"],
+                **sat_u_w,
             }
             if is_wired:
                 assert role_id_c is not None and sp_mod_c is not None and drv_mod_c is not None and act_mod_c is not None
@@ -2381,6 +2476,12 @@ def _run_sliced_rollout_core(
         term_in_cnt = sum(1 for w in u_ws if w["terminated_in_window"])
         trip_cnt = sum(1 for w in u_ws if w["first_trip_tick"] is not None and w["first_trip_tick"] < b)
 
+        sat_agg_w = _compute_saturation_stats(
+            float(sat_valid_cnt_c[a:b].sum().item()),
+            float(sat_push_hit_c[a:b].sum().item()),
+            float(sat_pre_abs_sum_c[a:b].sum().item()),
+            float(sat_post_abs_sum_c[a:b].sum().item()),
+        )
         agg: dict[str, Any] = {
             "slot": slot,
             "label": label,
@@ -2399,6 +2500,7 @@ def _run_sliced_rollout_core(
             "safe_pct": _clean_float(100.0 * (1.0 - float(term_cnt) / float(max(n, 1)))),
             "cmd_tv": _clean_float(_mean_finite(cmd_tvs_w)),
             "actuator_tv": _clean_float(_mean_finite(act_tvs_w)),
+            **sat_agg_w,
         }
         if is_wired:
             agg["sp_tv"] = _clean_float(_mean_finite([w.get("sp_tv") for w in u_ws]))
@@ -2435,6 +2537,11 @@ def _run_sliced_rollout_core(
         "full_horizon_cumulative_cost": _clean_float(
             _mean_finite([u["cumulative_cost"] for u in unit_records])
         ),
+        "boundary_push_out_rate_pct": window_summary[full_window[1]]["boundary_push_out_rate_pct"],
+        "late_boundary_push_out_rate_pct": window_summary[four_windows[-1][1]]["boundary_push_out_rate_pct"],
+        "pre_clip_mean_abs_cmd": window_summary[full_window[1]]["pre_clip_mean_abs_cmd"],
+        "post_clip_mean_abs_cmd": window_summary[full_window[1]]["post_clip_mean_abs_cmd"],
+        "clip_eat_frac_pct": window_summary[full_window[1]]["clip_eat_frac_pct"],
         "windows": window_summary,
         "event_summary": _aggregate_event_summaries(unit_records),
         "wiring_summary": _summarize_batch_wiring(batch),
@@ -2758,6 +2865,11 @@ def run_dev_720_diagnostic(
     agg_fault_obs = 0
     agg_fault_post_rec = 0
     agg_fault_future = 0
+    sat_push_vals: list[Optional[float]] = []
+    sat_late_push_vals: list[Optional[float]] = []
+    sat_pre_vals: list[Optional[float]] = []
+    sat_post_vals: list[Optional[float]] = []
+    sat_eat_vals: list[Optional[float]] = []
     for sres in results.values():
         ws_sum = sres.get("wiring_summary") or {}
         agg_total_units += int(ws_sum.get("n_units", 0))
@@ -2770,6 +2882,24 @@ def run_dev_720_diagnostic(
         agg_fault_obs += int(fr_sum.get("fault_observable_units", 0))
         agg_fault_post_rec += int(fr_sum.get("post_fault_recovery_units", 0))
         agg_fault_future += int(fr_sum.get("fault_future_units", 0))
+        if sres.get("kind") == "blind_counterfactual" or "arms" in sres:
+            arms_m = sres.get("arms") or {}
+            arm_po = _mean_finite([arms_m[a].get("boundary_push_out_rate_pct") for a in ("real_history", "no_probe", "allow_probe") if a in arms_m])
+            arm_lpo = _mean_finite([arms_m[a].get("late_boundary_push_out_rate_pct") for a in ("real_history", "no_probe", "allow_probe") if a in arms_m])
+            arm_pre = _mean_finite([arms_m[a].get("pre_clip_mean_abs_cmd") for a in ("real_history", "no_probe", "allow_probe") if a in arms_m])
+            arm_post = _mean_finite([arms_m[a].get("post_clip_mean_abs_cmd") for a in ("real_history", "no_probe", "allow_probe") if a in arms_m])
+            arm_eat = _mean_finite([arms_m[a].get("clip_eat_frac_pct") for a in ("real_history", "no_probe", "allow_probe") if a in arms_m])
+            sat_push_vals.append(arm_po)
+            sat_late_push_vals.append(arm_lpo)
+            sat_pre_vals.append(arm_pre)
+            sat_post_vals.append(arm_post)
+            sat_eat_vals.append(arm_eat)
+        else:
+            sat_push_vals.append(sres.get("boundary_push_out_rate_pct"))
+            sat_late_push_vals.append(sres.get("late_boundary_push_out_rate_pct"))
+            sat_pre_vals.append(sres.get("pre_clip_mean_abs_cmd"))
+            sat_post_vals.append(sres.get("post_clip_mean_abs_cmd"))
+            sat_eat_vals.append(sres.get("clip_eat_frac_pct"))
 
     report: dict[str, Any] = {
         "schema": SCHEMA_VERSION,
@@ -2796,6 +2926,13 @@ def run_dev_720_diagnostic(
             "fault_observable_units": agg_fault_obs,
             "post_fault_recovery_units": agg_fault_post_rec,
             "fault_future_units": agg_fault_future,
+        },
+        "saturation_summary": {
+            "mean_boundary_push_out_rate_pct": _clean_float(_mean_finite(sat_push_vals)),
+            "mean_late_boundary_push_out_rate_pct": _clean_float(_mean_finite(sat_late_push_vals)),
+            "mean_pre_clip_mean_abs_cmd": _clean_float(_mean_finite(sat_pre_vals)),
+            "mean_post_clip_mean_abs_cmd": _clean_float(_mean_finite(sat_post_vals)),
+            "mean_clip_eat_frac_pct": _clean_float(_mean_finite(sat_eat_vals)),
         },
         "suites": results,
         "elapsed_total_s": _clean_float(time.perf_counter() - t_all0),
@@ -2835,9 +2972,9 @@ def format_summary_table(report: Mapping[str, Any]) -> str:
         hdr = (
             f"{'Suite':<22} {'N':>3}  "
             + "  ".join(f"{lbl:>8}" for lbl in sample_labels)
-            + f"  {full_lbl:>8}  {'InBnd%':>6}  {'Safe%':>5}  {'cmd_tv':>7}  {'act_tv':>7}  {'WorstWin':<8}"
+            + f"  {full_lbl:>8}  {'InBnd%':>6}  {'Safe%':>5}  {'cmd_tv':>7}  {'act_tv':>7}  {'PushOut%':>8}  {'ClipEat%':>8}  {'WorstWin':<8}"
         )
-        lines.append("4-Window Mean Loss & Motion Separation (cmd_tv = |Δu|/slew vs act_tv = |Δxv|/slew):")
+        lines.append("4-Window Mean Loss, Motion Separation & Boundary Saturation (cmd_tv vs act_tv; push_out% / clip_eat%):")
         lines.append(hdr)
         lines.append("-" * len(hdr))
         for sname, sres in std_suites:
@@ -2851,6 +2988,8 @@ def format_summary_table(report: Mapping[str, Any]) -> str:
                 + f"  {_fmt_f(fw['safe_pct'], 5, 1)}"
                 + f"  {_fmt_f(fw['cmd_tv'], 7, 4)}"
                 + f"  {_fmt_f(fw['actuator_tv'], 7, 4)}"
+                + f"  {_fmt_f(fw.get('boundary_push_out_rate_pct'), 8, 2)}"
+                + f"  {_fmt_f(fw.get('clip_eat_frac_pct'), 8, 2)}"
                 + f"  {sres['worst_window']:<8}"
             )
             lines.append(row)
@@ -2902,7 +3041,7 @@ def format_summary_table(report: Mapping[str, Any]) -> str:
         )
         bhdr = (
             f"{'Arm':<26}  {'MeanLoss':>8}  {'CumCost':>9}  {'InBnd%':>6}  "
-            f"{'cmd_tv':>7}  {'act_tv':>7}  {'PrbLoss':>7}  {'PostLoss':>8}  {'PreTV':>7}"
+            f"{'cmd_tv':>7}  {'act_tv':>7}  {'PushOut%':>8}  {'ClipEat%':>8}  {'PrbLoss':>7}  {'PostLoss':>8}  {'PreTV':>7}"
         )
         lines.append(bhdr)
         lines.append("-" * len(bhdr))
@@ -2915,6 +3054,8 @@ def format_summary_table(report: Mapping[str, Any]) -> str:
                 f"  {_fmt_f(ar['in_band_pct'], 6, 1)}"
                 f"  {_fmt_f(ar['cmd_tv'], 7, 4)}"
                 f"  {_fmt_f(ar['actuator_tv'], 7, 4)}"
+                f"  {_fmt_f(ar.get('boundary_push_out_rate_pct'), 8, 2)}"
+                f"  {_fmt_f(ar.get('clip_eat_frac_pct'), 8, 2)}"
                 f"  {_fmt_f(ar['probe_window_mean_loss'], 7, 3)}"
                 f"  {_fmt_f(ar['post_probe_mean_loss'], 8, 3)}"
                 f"  {_fmt_f(ar['prehistory_cmd_tv'], 7, 4)}"

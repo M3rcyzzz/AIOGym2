@@ -439,6 +439,7 @@ class AIOM5PublicController:
         self._prev_req: Optional[torch.Tensor] = None
         self._unit_needs_init: Optional[torch.Tensor] = None
         self._tick: int = 0
+        self.last_raw_action: Optional[torch.Tensor] = None
 
     def reset(self, spec: PublicSpec) -> None:
         """Reset all causal observation & recurrent pair-memory states for a fresh episode."""
@@ -589,6 +590,9 @@ class AIOM5PublicController:
         self._prev_req = clipped_req.detach().clone()
         self._tick += 1
 
+        raw_out = a_auth[0] if unbatched else a_auth
+        self.last_raw_action = raw_out.detach().to(device=out_dev, dtype=out_dtype)
+
         out = out_action[0] if unbatched else out_action
         return out.to(device=out_dev, dtype=out_dtype)
 
@@ -640,6 +644,7 @@ class AIOM5PublicController:
         self._obs_state = next_obs_state.detach()
         self._m5_state = next_m5_state.detach()
         self._prev_req = clipped_ext.detach().clone()
+        self.last_raw_action = None
         self._tick += 1
 
 

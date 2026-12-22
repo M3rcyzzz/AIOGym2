@@ -1,8 +1,8 @@
 {
-  "as_of": "2026-12-22T13:50:00+08:00",
+  "as_of": "2026-12-22T18:15:00+08:00",
   "status": {
-    "pill": "Public · AIO M.2.30M.OmniPlan (30.4M) · M.4.61M v46_hflash100 audited (No-Go)",
-    "pill_zh": "公开版 · AIO M.2.30M.OmniPlan（3040 万）· M.4.61M v46_hflash100 已评测（未换代）"
+    "pill": "Public · AIO M.2.30M.OmniPlan (30.4M) · Active R&D: M.5 Hflash Fork Search + Self-Distillation",
+    "pill_zh": "公开版 · AIO M.2.30M.OmniPlan（3040 万）· 当前研发：M.5 Hflash 真分叉搜索 + 自蒸馏"
   },
   "model": {
     "repo": "M3rcyzzz/AIO1",
@@ -33,13 +33,13 @@
     ]
   },
   "sim_rl": {
-    "state": "done",
-    "pill": "Latest candidate audit · AIO M.4.61M.DirectRL (v46_hflash100 · 5,000 steps · No-Go)",
-    "pill_zh": "最新候选评测 · AIO M.4.61M.DirectRL（v46_hflash100 · 5,000 步 · 未换代）",
-    "title": "Public weights remain AIO M.2.30M.OmniPlan after locked 8-track evaluation of AIO M.4.61M.DirectRL",
-    "title_zh": "AIO M.4.61M.DirectRL 完成锁定 8 赛道同卷评测，公开权重维持 AIO M.2.30M.OmniPlan",
-    "text": "The published weights on M3rcyzzz/AIO1 remain AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema, canonical SHA256 b5030746...). The pure-RL candidate aio-m461m-hflash100-g4-main (AIO M.4.61M.DirectRL, 60.6M params, commit 4c636f71, 5,000 steps on Colab G4 Blackwell, 100% Hflash ProcessBatch across 14 generated linear families, 34 mechanistic plants, and 60 compositional specs with 0 build or numeric failures) finished training and was evaluated via its pre-committed DEV-selected checkpoint (best.pt @ step 3,400, SHA256 c12b93bc..., obs_contract/v1) on the locked 720-step 8-track AIOGym Bench (hflash-batch-v2-audited/1.0, --units physical) alongside AIO M.2.30M.OmniPlan and Static-model MPC. On the exact same pack, M.4.61M scored 32.43 across the 6/7 scored main tracks (vs. 69.84 for M.2.30M and 77.11 for Static-model MPC; main_7_mean and all_8_mean are N/A because Hold trips on boiler/btcol in mech-heldout), 2.10 on unpaired-12x5 (vs. 50.12 for M.2.30M, both 100.0% safe), and RAW_ONLY mean loss 74.43 (85.7% safe, 2 trips) on mech-heldout (vs. 15.00, 100.0% safe for M.2.30M and 2.56, 100.0% safe for Static-model MPC). Release decision: No-Go; M.4.61M stays a research candidate and M.2.30M remains the published baseline.",
-    "text_zh": "M3rcyzzz/AIO1 公开权重继续维持 AIO M.2.30M.OmniPlan（3040 万参数，第 1080 轮 policy_ema，规范 SHA256 b5030746...）。纯强化学习候选 aio-m461m-hflash100-g4-main（AIO M.4.61M.DirectRL，6060 万参数，提交 4c636f71，Colab G4 Blackwell 训练满 5,000 步，100% Hflash ProcessBatch 完整覆盖 14 类生成线性族、34 族机理与 60 项组合规格，零构建与数值失败）已完成训练，并按开训前锁定的独立 DEV 选模点（best.pt @ 第 3,400 步，SHA256 c12b93bc...，obs_contract/v1）在锁定 720 步 8 赛道 AIOGym Bench（hflash-batch-v2-audited/1.0，--units physical）上与公开版 AIO M.2.30M.OmniPlan 及静态模型 MPC 同卷对照。M.4.61M 在 6/7 可计分主赛道均分 32.43（公开版 69.84，静态模型 MPC 77.11；因 mech-heldout 中 Hold 在 boiler/btcol 跳停，7 主赛道均分与全 8 赛道均分记为 N/A），盲控 unpaired-12x5 得 2.10（公开版 50.12，均 100.0% 安全），mech-heldout 仅报原始损失 74.43、安全率 85.7%（2 次跳停；公开版 15.00、100.0% 安全，静态模型 MPC 2.56、100.0% 安全）。发布裁决为 No-Go（未换代），M.4.61M 保留候选身份，公开版保持不变。"
+    "state": "active",
+    "pill": "Active R&D · AIO M.5 Hflash Real-Fork Search + Iterative Self-Distillation (Phase-1 Flywheel)",
+    "pill_zh": "当前研发 · AIO M.5 Hflash 真分叉搜索 + 迭代自蒸馏（阶段 1 飞轮验证）",
+    "title": "Public weights stay AIO M.2.30M.OmniPlan while M.5 transitions from pure-PPO to Real-Fork Search + Self-Distillation",
+    "title_zh": "公开权重维持 AIO M.2.30M.OmniPlan；M.5 退役纯 PPO，切换至真分叉搜索 + 自蒸馏路线",
+    "text": "Published weights on M3rcyzzz/AIO1 remain AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema, canonical SHA256 b5030746...), following the locked 8-track No-Go audit of AIO M.4.61M.DirectRL (6/7 scored main mean 32.43 vs. 69.84 on hflash-batch-v2-audited/1.0). In M.5, pure-PPO training has been retired after diagnosing step-0 boundary push-out (81–89% on the dev-linear-12x5 tail) and weak joint-action credit assignment. Active R&D has transitioned to Hflash Real-Fork Search + Iterative Self-Distillation: Sampled-MuZero-style structured local joint-action search directly on real Hflash without a learned world model, zero future-disturbance leakage via freeze_at with resampled shared-RN seeds, POMDP history-consistent sister-plant belief evaluation for blind dual control, near-zero 3e-6 action-head initialization (0.000% 3-seed push-out), a DreamerV3 non-uniform Symlog TwoHot truncated value head, and periodic Reanalyze. Scaling up to challenge OmniPlan on the frozen 8-track benchmark is gated by the Phase-1 Three-Metric Flywheel test on Pure-DEV (Search Gain, Pure-Neural Distillation Retention, and Multi-Round Compounding).",
+    "text_zh": "继 AIO M.4.61M.DirectRL 在锁定 8 赛道同卷评测（hflash-batch-v2-audited/1.0）获 6/7 可计分主赛道均分 32.43（对照公开版 69.84）并裁决未换代（No-Go）后，M3rcyzzz/AIO1 公开权重继续维持 AIO M.2.30M.OmniPlan（3040 万参数，第 1080 轮 policy_ema，规范 SHA256 b5030746...）。在 M.5 诊断出纯 PPO 的第 0 步边界推出问题（dev-linear-12x5 尾部达 81–89%）与联合动作信用分配薄弱后，纯 PPO 训练路线已退役，切换为统一的 Hflash 真分叉搜索 + 迭代自蒸馏架构：直接在真实 Hflash 上做类 Sampled-MuZero 结构化局部联合动作搜索（不依赖学习型世界模型），通过 freeze_at 与重采样共享随机种子杜绝未来扰动泄漏，以 POMDP 历史一致姊妹装置信念评估支持盲控对偶控制，采用近零 3e-6 动作头初始化（3 种子推出率 0.000%）、DreamerV3 非均匀 Symlog TwoHot 截断价值头与周期性 Reanalyze。在大规模放量挑战冻结 8 赛道上的 OmniPlan 之前，本路线须先在独立 Pure-DEV 上通过阶段 1 三指标飞轮门槛（搜索增益、纯神经蒸馏保真率与多轮复利增益）。"
   },
   "exam_note": {
     "en": "All AIOGym Bench charts and tables below come from the single latest audited 720-step pack (hflash-batch-v2-audited/1.0, --units physical; 0 = Hold, 100 = causal oracle MPC), comparing the published AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema), Static-model MPC, and the latest pure-RL candidate AIO M.4.61M.DirectRL (60.6M, No-Go). Because Hold trips on 2/14 mech-heldout units (boiler, btcol), mech-heldout is reported RAW_ONLY (mean loss ↓) and main_7_mean / all_8_mean are N/A. The closed release blind audit (blind-release-audit-v3, audit_seed=2026121801, 900 steps) applies strictly to the published AIO M.2.30M.OmniPlan checkpoint.",
@@ -50,18 +50,24 @@
     "finding": "On the unified 720-step audited pack (hflash-batch-v2-audited/1.0, --units physical), AIO M.2.30M.OmniPlan stays 100.0% safe across all 8 tracks, averages 69.84 across the 6/7 scored main tracks (vs. 77.11 for Static-model MPC; main_7_mean and all_8_mean are N/A because Hold trips on boiler/btcol in mech-heldout), leads Static-model MPC on permanent drift (77.71 vs. 61.74) and standard 12×5 (83.46 vs. 82.69), reaches 93.77 across the 6 industrial mechanistic cases, stays 100.0% safe on all 14 held-out mechanistic cases (RAW_ONLY mean loss 15.00), and scores 50.12 (100.0% safe) on blind pairing without any plant model. On blind-release-audit-v3 (audit_seed=2026121801, 900 steps, PASS), the published checkpoint averages 82.0 vs. Static-model MPC across 4 unseen extreme MIMO topologies (97.9% safe) and 91.4% recovery (3/3 safe) on paired external SciPy ODE episodes.",
     "bottleneck_title": "Trails Static-model MPC on large MIMO tails, fedbatch_bio, and zero-evidence blind starts",
     "bottleneck": "Against Static-model MPC (which is given the initial linear model and averages 77.11 across the 6/7 scored main tracks), AIO M.2.30M.OmniPlan trails on synth-24x10 (60.35 vs. 87.48), synth-48x20 (44.19 vs. 68.77), and fault-12x5 (59.55 vs. 63.68). On the 14 held-out mechanistic cases (RAW_ONLY mean loss 15.00 vs. 2.56 for Static-model MPC and 1.44 for Oracle), 13/14 plants stay low-loss (0.23–10.89), while fedbatch_bio drives most of the gap (raw loss 167.32 vs. 9.37 for MPC/Oracle). On the 3 unseen external SciPy ODE blind episodes with strictly centered zero-directional-evidence initial states, the odd-equivariant controller outputs near-zero moves (−3.8% vs. Static-model MPC, 66.7% safe).",
-    "next_title": "Address M.4.61M long-horizon tails, blind probing, and sample efficiency after No-Go audit",
-    "next": "AIO M.2.30M.OmniPlan remains the sole published checkpoint on Hugging Face and ModelScope. Same-pack auditing on hflash-batch-v2-audited/1.0 of the 5,000-step pure-RL candidate AIO M.4.61M.DirectRL (best.pt @ step 3,400) showed 100.0% safety on all 7 scored tracks with 32.43 across the 6/7 scored main tracks (68.48 on mech-industrial, 2.10 on unpaired-12x5, and 74.43 RAW_ONLY loss with 2 trips on mech-heldout; lower |Δu|/slew 0.0402 vs. 0.1054 on mech-industrial, where H5 action_tv measures command change normalized by per-step rated increment rather than physical valve stem travel), while exposing concrete gaps in zone stiffness encoding, scale dilution/deadband paralysis, long-horizon tails, blind MIMO identification, and pure-RL optimization stability. Next iterations (AIO M.5) validate single-factor upgrades on fresh 720-step DEV tracks under unified wired execution."
+    "next_title": "M.5 pivot: Hflash Real-Fork Search + Self-Distillation gated by Phase-1 Flywheel",
+    "next": "AIO M.2.30M.OmniPlan remains the sole published checkpoint on Hugging Face and ModelScope after the M.4.61M.DirectRL No-Go audit (32.43 vs. 69.84 across 6/7 scored main tracks). In M.5, pure-PPO training has been retired after diagnosing step-0 boundary push-out (81–89% on dev-linear-12x5 tail) and weak joint-action credit assignment. Active R&D now runs Hflash Real-Fork Search + Iterative Self-Distillation (model-free structured local joint-action search on real Hflash, freeze_at + resampled shared-RN causal isolation, POMDP sister-plant belief evaluation for blind dual control, 3e-6 action-head init with 0.000% 3-seed push-out, DreamerV3 Symlog TwoHot truncated value head, and periodic Reanalyze). Candidates must pass the Pure-DEV Phase-1 Three-Metric Flywheel test (Search Gain, Pure-Neural Distillation Retention, and Multi-Round Compounding) before scaling up to a frozen 8-track audit against OmniPlan."
   },
   "insights_zh": {
     "finding_title": "公开版 30.4M 权重 6/7 可计分主赛道均分 69.84（全 8 赛道 100% 安全），发布盲审通过",
     "finding": "在统一锁定 720 步核验题包（hflash-batch-v2-audited/1.0，--units physical）上，AIO M.2.30M.OmniPlan 在全部 8 条赛道保持 100.0% 安全率，6/7 可计分主赛道均分 69.84（对照静态模型 MPC 为 77.11；因 mech-heldout 中 Hold 在 boiler/btcol 跳停，7 主与全 8 均分记为 N/A）：永久漂移 12×5 领先静态模型 MPC（77.71 对 61.74），标准 12×5 略高于静态模型 MPC（83.46 对 82.69），6 族工业机理均分 93.77，14 族留出机理 0 跳停（RAW_ONLY 原始损失均值 15.00），无模型盲控 unpaired-12x5 得 50.12（100.0% 安全）。在发布封闭盲审 blind-release-audit-v3（audit_seed=2026121801，900 步，通过）中，公开版在 4 组未见极端 MIMO 拓扑相对静态模型 MPC 均分 82.0（安全率 97.9%），3 个配对外部 SciPy ODE 回合平均恢复率 91.4%（3/3 安全）。",
     "bottleneck_title": "大规模 MIMO 尾部、补料生物反应与零先验盲控初态仍有差距",
     "bottleneck": "对照拥有初始线性模型的静态模型 MPC（6/7 可计分主赛道均分 77.11），公开版 AIO M.2.30M.OmniPlan 在 synth-24x10（60.35 对 87.48）、synth-48x20（44.19 对 68.77）与 fault-12x5（59.55 对 63.68）上仍落后。14 族留出机理（RAW_ONLY 原始损失均值 15.00，对照静态模型 MPC 2.56 与 Oracle 1.44）中，13/14 台装置保持低损失（0.23–10.89），差距主要来自补料分批生物反应器 fedbatch_bio（原始损失 167.32 对 MPC/Oracle 9.37）。在 3 个完全居中、无方向先验的外部 SciPy ODE 盲控回合中，奇对称控制器几乎保持不动（相对静态模型 MPC −3.8%，安全率 66.7%）。",
-    "next_title": "围绕 M.4.61M 评测暴露的长程尾部、盲控试探与样本效率推进 AIO M.5 迭代",
-    "next": "Hugging Face 与 ModelScope 继续维持 AIO M.2.30M.OmniPlan 为唯一公开权重。5,000 步纯强化学习候选 AIO M.4.61M.DirectRL（best.pt @ 第 3,400 步）在 hflash-batch-v2-audited/1.0 上的同卷评测显示：7 条计分赛道全部保持 100.0% 安全，6/7 可计分主赛道均分 32.43（工业机理 68.48，盲控 2.10，留出机理 RAW_ONLY 原始损失 74.43 且有 2 次跳停；工业机理归一化指令变化量 |Δu|/slew 为 0.0402 对 0.1054，注：H5 action_tv 衡量按每拍额定增量归一化的指令变化量，不直接代表物理阀杆行程或磨损），同时也定位出区间刚度编码、大规模边稀释与死区瘫痪、长程尾部、盲控 MIMO 辨识及纯 RL 优化稳定性等差距。下一代 AIO M.5 将在新开发 720 拍题上做单因素对照，并结合统一接线工单迭代。"
+    "next_title": "M.5 路线切换：以阶段 1 三指标飞轮为门槛的 Hflash 真分叉搜索 + 自蒸馏",
+    "next": "在 AIO M.4.61M.DirectRL 同卷评测裁决未换代（6/7 可计分主赛道均分 32.43 对公开版 69.84）后，Hugging Face 与 ModelScope 继续维持 AIO M.2.30M.OmniPlan 为唯一公开权重。M.5 在诊断出纯 PPO 的第 0 步边界推出（dev-linear-12x5 尾部 81–89%）与联合动作信用分配薄弱后已退役纯 PPO，切换至 Hflash 真分叉搜索 + 迭代自蒸馏（直接在真实 Hflash 上做无学习型世界模型的结构化局部联合动作搜索、freeze_at 加重采样共享随机种子杜绝未来泄漏、POMDP 历史一致姊妹装置信念评估支持盲控对偶控制、3e-6 近零动作头初始化实现 3 种子 0.000% 推出率、DreamerV3 Symlog TwoHot 截断价值头及周期性 Reanalyze）。新候选须先在独立 Pure-DEV 上通过阶段 1 三指标飞轮检验（搜索增益、纯神经蒸馏保真率、多轮复利增益），再放量参加针对 OmniPlan 的冻结 8 赛道正式评测。"
   },
   "timeline": [
+    {
+      "date": "2026-12-22 18:10",
+      "tone": "good",
+      "text": "Retired M.5 pure-PPO training after diagnosing step-0 boundary push-out (81–89% on dev-linear-12x5 tail) and weak joint-action credit assignment, and transitioned active M.5 development to Hflash Real-Fork Search + Iterative Self-Distillation (model-free Sampled-MuZero-style structured local joint-action search on real Hflash, freeze_at + resampled shared-RN seeds for zero future-disturbance leakage, POMDP history-consistent sister-plant belief evaluation for blind dual control, near-zero 3e-6 action-head init achieving 0.000% 3-seed push-out, DreamerV3 non-uniform Symlog TwoHot truncated value head, and periodic Reanalyze). Gated on Pure-DEV by the Phase-1 Three-Metric Flywheel (Search Gain, Pure-Neural Distillation Retention, Multi-Round Compounding); published weights and audited frozen 8-track records remain AIO M.2.30M.OmniPlan.",
+      "text_zh": "在定位 M.5 纯 PPO 的第 0 步边界推出（dev-linear-12x5 尾部 81–89%）与联合动作信用分配薄弱后，退役纯 PPO 训练，将当前 M.5 研发切换至 Hflash 真分叉搜索 + 迭代自蒸馏路线（真实 Hflash 上无学习型世界模型的类 Sampled-MuZero 结构化局部联合动作搜索、freeze_at 加重采样共享随机种子杜绝未来扰动泄漏、POMDP 历史一致姊妹装置信念评估支持盲控对偶控制、近零 3e-6 动作头初始化实现 3 种子 0.000% 推出率、DreamerV3 非均匀 Symlog TwoHot 截断价值头及周期性 Reanalyze）。当前在独立 Pure-DEV 上以阶段 1 三指标飞轮（搜索增益、纯神经蒸馏保真率、多轮复利增益）把关；公开权重与冻结 8 赛道审计基准保持 AIO M.2.30M.OmniPlan 不变。"
+    },
     {
       "date": "2026-12-22 09:50",
       "tone": "bad",
@@ -79,26 +85,26 @@
   "train_labels": [
     {
       "prefix": "aio-m5-8m",
-      "en": "AIO M.5.8M (next-gen RL candidate)",
-      "zh": "AIO M.5.8M（下一代 RL 候选）",
+      "en": "AIO M.5.8M (Hflash Search-Distill candidate)",
+      "zh": "AIO M.5.8M（Hflash 搜索自蒸馏候选）",
       "show": true
     },
     {
       "prefix": "aio-m5-61m",
-      "en": "AIO M.5.61M (next-gen RL flagship candidate)",
-      "zh": "AIO M.5.61M（下一代 RL 旗舰候选）",
+      "en": "AIO M.5.61M (Hflash Search-Distill flagship)",
+      "zh": "AIO M.5.61M（Hflash 搜索自蒸馏旗舰）",
       "show": true
     },
     {
       "prefix": "AIO-M.5.8M",
-      "en": "AIO M.5.8M (next-gen RL candidate)",
-      "zh": "AIO M.5.8M（下一代 RL 候选）",
+      "en": "AIO M.5.8M (Hflash Search-Distill candidate)",
+      "zh": "AIO M.5.8M（Hflash 搜索自蒸馏候选）",
       "show": true
     },
     {
       "prefix": "AIO-M.5.61M",
-      "en": "AIO M.5.61M (next-gen RL flagship candidate)",
-      "zh": "AIO M.5.61M（下一代 RL 旗舰候选）",
+      "en": "AIO M.5.61M (Hflash Search-Distill flagship)",
+      "zh": "AIO M.5.61M（Hflash 搜索自蒸馏旗舰）",
       "show": true
     },
     {
