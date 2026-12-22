@@ -1,0 +1,1074 @@
+import * as React from "react"
+import { Badge } from "@/components/ui/badge"
+import { StatusBadge } from "@/components/site"
+import { useLang, type Tr } from "@/lib/i18n"
+import { cn } from "@/lib/utils"
+import type {
+  EvalCurvePoint,
+  HardwareTelemetry,
+  TrainCurvePoint,
+  TrainLabel,
+  TrainRun,
+  TrainStatus,
+} from "@/sections/TrainBars"
+
+/* Live real-time learning-curve panels for Blackwell G4 and fleet training runs.
+   All series, hardware telemetry, and run labels come dynamically from train-status.json.
+   Pure-DEV curves are explicitly kept distinct from the frozen 8-track AIOGym Bench. */
+
+type ChartDatum = {
+  step: number
+  value: number | null
+  mode?: "screen" | "full_720"
+}
+
+type ChartSeries = {
+  key: string
+  label: string
+  color: string
+  width?: number
+  opacity?: number
+  dash?: string
+  marker?: "none" | "dot" | "eval"
+  format: (v: number) => string
+  points: ChartDatum[]
+}
+
+function niceBounds(vals: number[], fixedRange?: [number, number]): { lo: number; hi: number; ticks: number[] } {
+  if (fixedRange) {
+    const [lo, hi] = fixedRange
+    const step = (hi - lo) / 4
+    return { lo, hi, ticks: [lo, lo + step, lo + 2 * step, lo + 3 * step, hi] }
+  }
+  const mn = Math.min(...vals)
+  const mx = Math.max(...vals)
+  let span = mx - mn
+  if (!Number.isFinite(span) || span <= 1e-9) {
+    const pad = Math.max(Math.abs(mn) * 0.15, 0.5)
+    span = pad * 2
+    const lo = mn - pad
+    const hi = mx + pad
+    const st = (hi - lo) / 4
+    return { lo, hi, ticks: [lo, lo + st, lo + 2 * st, lo + 3 * st, hi] }
+  }
+  const rawStep = span / 4
+  const mag = 10 ** Math.floor(Math.log10(rawStep))
+  const norm = rawStep / mag
+  const niceNorm = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10
+  const st = niceNorm * mag
+  const lo = Math.floor((mn - span * 0.06) / st) * st
+  const hi = Math.ceil((mx + span * 0.06) / st) * st
+  const ticks: number[] = []
+  const count = Math.min(8, Math.max(2, Math.round((hi - lo) / st)))
+  const effSt = (hi - lo) / count
+  for (let i = 0; i <= count; i++) {
+    const v = lo + i * effSt
+    ticks.push(Math.abs(v) < 1e-12 ? 0 : v)
+  }
+  return { lo, hi, ticks }
+}
+
+function fmtTick(v: number, unit?: string): string {
+  if (unit === "%") return `${Math.round(v)}%`
+  const av = Math.abs(v)
+  let s: string
+  if (av >= 1000) s = `${(v / 1000).toFixed(1)}k`
+  else if (av >= 100) s = v.toFixed(0)
+  else if (av >= 10) s = v.toFixed(1)
+  else if (av >= 1) s = v.toFixed(2)
+  else if (av >= 0.01) s = v.toFixed(3)
+  else if (av === 0) s = "0"
+  else s = v.toExponential(1)
+  return s.replace(/^-0(\.0+)?$/, "0")
+}
+
+function fmtStep(step: number): string {
+  return new Intl.NumberFormat("en-US").format(Math.round(step))
+}
+
+function shortGpuName(raw: string | null | undefined): string | null {
+  if (!raw?.trim()) return null
+  return raw
+    .replace(/^NVIDIA\s+/i, "")
+    .replace(/\s+Server Edition$/i, "")
+    .replace(/\s+PCIe$/i, "")
+    .trim()
+}
+
+function spanTime(sec: number, tr: Tr): string {
+  const m = Math.max(1, Math.round(sec / 60))
+  if (m < 60) return tr(`${m} min`, `${m} 分钟`)
+  const h = Math.floor(m / 60)
+  const r = m % 60
+  return r ? tr(`${h} h ${r} min`, `${h} 小时 ${r} 分`) : tr(`${h} h`, `${h} 小时`)
+}
+
+function MiniLineChart({
+  title,
+  series,
+  height = 176,
+  fixedRange,
+  yUnit,
+  xDomain,
+  tr,
+  ariaLabel,
+}: {
+  title?: string
+  series: ChartSeries[]
+  height?: number
+  fixedRange?: [number, number]
+  yUnit?: string
+  xDomain?: [number, number]
+  tr: Tr
+  ariaLabel: string
+}) {
+  const boxRef = React.useRef<HTMLDivElement>(null)
+  const [W, setW] = React.useState(480)
+  const [hoverStep, setHoverStep] = React.useState<number | null>(null)
+
+  React.useEffect(() => {
+    const el = boxRef.current
+    if (!el) return
+    const update = () => {
+      if (el.clientWidth > 0) setW(Math.max(260, Math.round(el.clientWidth)))
+    }
+    update()
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+
+  const allPts = series.flatMap((s) => s.points.filter((p) => p.value != null && Number.isFinite(p.value)))
+  if (allPts.length === 0) return null
+
+  const allSteps = Array.from(new Set(allPts.map((p) => p.step))).sort((a, b) => a - b)
+  const xMin = xDomain ? Math.min(xDomain[0], allSteps[0]) : allSteps[0]
+  const xMaxRaw = xDomain ? Math.max(xDomain[1], allSteps[allSteps.length - 1]) : allSteps[allSteps.length - 1]
+  const singleX = xMaxRaw <= xMin
+  const x0 = singleX ? Math.max(0, xMin - 1) : xMin
+  const x1 = singleX ? xMin + 1 : xMaxRaw
+
+  const vals = allPts.map((p) => p.value as number)
+  const { lo, hi, ticks } = niceBounds(vals, fixedRange)
+
+  const L = yUnit === "%" ? 38 : 44
+  const R = 14
+  const T = 10
+  const B = 22
+  const H = height
+  const plotW = Math.max(40, W - L - R)
+  const plotH = Math.max(40, H - T - B)
+
+  const X = (st: number) => L + ((st - x0) / Math.max(1e-9, x1 - x0)) * plotW
+  const Y = (v: number) => {
+    const clamped = Math.max(lo, Math.min(hi, v))
+    return T + ((hi - clamped) / Math.max(1e-9, hi - lo)) * plotH
+  }
+
+  const xTicks = singleX
+    ? [xMin]
+    : Array.from(
+        new Set([0, 0.25, 0.5, 0.75, 1].map((f) => Math.round(x0 + f * (x1 - x0)))),
+      ).sort((a, b) => a - b)
+
+  const handlePointer = (e: React.PointerEvent<SVGRectElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect()
+    const px = e.clientX - rect.left
+    const frac = Math.max(0, Math.min(1, px / Math.max(1, rect.width)))
+    const targetStep = x0 + frac * (x1 - x0)
+    let best = allSteps[0]
+    let bestDist = Math.abs(best - targetStep)
+    for (let i = 1; i < allSteps.length; i++) {
+      const d = Math.abs(allSteps[i] - targetStep)
+      if (d < bestDist) {
+        best = allSteps[i]
+        bestDist = d
+      }
+    }
+    setHoverStep(best)
+  }
+
+  const activeStep = hoverStep ?? allSteps[allSteps.length - 1]
+  const valueAt = (s: ChartSeries, st: number): ChartDatum | null => {
+    const exact = s.points.find((p) => p.step === st && p.value != null)
+    if (exact) return exact
+    if (hoverStep == null) {
+      for (let i = s.points.length - 1; i >= 0; i--) {
+        if (s.points[i].value != null) return s.points[i]
+      }
+    }
+    return null
+  }
+
+  return (
+    <div className="flex flex-col">
+      <div className="mb-1.5 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-[12px]">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
+          {title && <span className="font-medium text-foreground">{title}</span>}
+          {series.map((s) => {
+            const datum = valueAt(s, activeStep)
+            return (
+              <span key={s.key} className="inline-flex items-center gap-1.5">
+                <svg width="14" height="8" aria-hidden className="shrink-0">
+                  <line
+                    x1="0"
+                    y1="4"
+                    x2="14"
+                    y2="4"
+                    stroke={s.color}
+                    strokeWidth={s.width ?? 1.8}
+                    strokeOpacity={s.opacity ?? 1}
+                    strokeDasharray={s.dash}
+                  />
+                </svg>
+                <span>{s.label}</span>
+                <b className="num font-semibold text-foreground">
+                  {datum?.value != null ? s.format(datum.value) : "—"}
+                </b>
+              </span>
+            )
+          })}
+        </div>
+        <span className="num text-[11px] text-muted-foreground">
+          {hoverStep != null
+            ? tr(`step ${fmtStep(hoverStep)}`, `第 ${fmtStep(hoverStep)} 步`)
+            : tr(`latest · step ${fmtStep(allSteps[allSteps.length - 1])}`, `最新 · 第 ${fmtStep(allSteps[allSteps.length - 1])} 步`)}
+        </span>
+      </div>
+
+      <div ref={boxRef} className="w-full">
+        <svg
+          width={W}
+          height={H}
+          viewBox={`0 0 ${W} ${H}`}
+          className="block select-none"
+          role="img"
+          aria-label={ariaLabel}
+        >
+          {ticks.map((v, i) => {
+            const y = Y(v)
+            const isZero = Math.abs(v) < 1e-9 && lo < 0 && hi > 0
+            return (
+              <g key={i}>
+                <line
+                  x1={L}
+                  x2={W - R}
+                  y1={y}
+                  y2={y}
+                  stroke={isZero ? "var(--fx-black-4)" : "var(--grid)"}
+                  strokeWidth={1}
+                  strokeDasharray={isZero ? "4 3" : undefined}
+                />
+                <text
+                  x={L - 6}
+                  y={y + 3.5}
+                  textAnchor="end"
+                  fontSize="10.5"
+                  fill="var(--fx-black-4)"
+                  className="num"
+                >
+                  {fmtTick(v, yUnit)}
+                </text>
+              </g>
+            )
+          })}
+
+          {xTicks.map((st, i) => (
+            <text
+              key={`${st}-${i}`}
+              x={X(st)}
+              y={H - 5}
+              textAnchor={xTicks.length === 1 ? "middle" : i === 0 ? "start" : i === xTicks.length - 1 ? "end" : "middle"}
+              fontSize="10.5"
+              fill="var(--fx-black-4)"
+              className="num"
+            >
+              {fmtStep(st)}
+            </text>
+          ))}
+
+          {series.map((s) => {
+            const valid = s.points.filter((p) => p.value != null && Number.isFinite(p.value))
+            if (!valid.length) return null
+            const poly = valid.map((p) => `${X(p.step).toFixed(1)},${Y(p.value as number).toFixed(1)}`).join(" ")
+            return (
+              <g key={s.key}>
+                {valid.length >= 2 && (
+                  <polyline
+                    points={poly}
+                    fill="none"
+                    stroke={s.color}
+                    strokeWidth={s.width ?? 1.8}
+                    strokeOpacity={s.opacity ?? 1}
+                    strokeDasharray={s.dash}
+                    strokeLinejoin="round"
+                    strokeLinecap="round"
+                  />
+                )}
+                {valid.length === 1 && (
+                  <line
+                    x1={L}
+                    x2={W - R}
+                    y1={Y(valid[0].value as number)}
+                    y2={Y(valid[0].value as number)}
+                    stroke={s.color}
+                    strokeWidth={1}
+                    strokeOpacity={0.35}
+                    strokeDasharray="3 3"
+                  />
+                )}
+                {(s.marker === "dot" || (valid.length <= 24 && s.marker !== "eval" && (s.opacity ?? 1) >= 0.7)) &&
+                  valid.map((p) => (
+                    <circle
+                      key={p.step}
+                      cx={X(p.step)}
+                      cy={Y(p.value as number)}
+                      r={valid.length <= 24 ? 2.4 : 1.7}
+                      fill={s.color}
+                      fillOpacity={s.opacity ?? 1}
+                    />
+                  ))}
+                {s.marker === "eval" &&
+                  valid.map((p) => {
+                    const cx = X(p.step)
+                    const cy = Y(p.value as number)
+                    if (p.mode === "full_720") {
+                      return (
+                        <polygon
+                          key={`${p.step}-full`}
+                          points={`${cx},${cy - 5.5} ${cx + 5.5},${cy} ${cx},${cy + 5.5} ${cx - 5.5},${cy}`}
+                          fill="var(--chart-4)"
+                          stroke="#ffffff"
+                          strokeWidth={1.3}
+                        />
+                      )
+                    }
+                    return (
+                      <circle
+                        key={`${p.step}-scr`}
+                        cx={cx}
+                        cy={cy}
+                        r={3.5}
+                        fill={s.color}
+                        stroke="#ffffff"
+                        strokeWidth={1.2}
+                      />
+                    )
+                  })}
+              </g>
+            )
+          })}
+
+          {hoverStep != null && (
+            <g pointerEvents="none">
+              <line
+                x1={X(hoverStep)}
+                x2={X(hoverStep)}
+                y1={T}
+                y2={H - B}
+                stroke="var(--fx-black-4)"
+                strokeWidth={1}
+                strokeDasharray="3 2"
+              />
+              {series.map((s) => {
+                const pt = s.points.find((p) => p.step === hoverStep && p.value != null)
+                if (!pt || pt.value == null) return null
+                return (
+                  <circle
+                    key={s.key}
+                    cx={X(pt.step)}
+                    cy={Y(pt.value)}
+                    r={4}
+                    fill={s.color}
+                    stroke="#ffffff"
+                    strokeWidth={1.5}
+                  />
+                )
+              })}
+            </g>
+          )}
+
+          <rect
+            x={L}
+            y={T}
+            width={plotW}
+            height={plotH}
+            fill="transparent"
+            className="cursor-crosshair"
+            onPointerMove={handlePointer}
+            onPointerLeave={() => setHoverStep(null)}
+          />
+        </svg>
+      </div>
+    </div>
+  )
+}
+
+function TogglePills<T extends string>({
+  options,
+  value,
+  onChange,
+  ariaLabel,
+}: {
+  options: { id: T; label: string }[]
+  value: T
+  onChange: (v: T) => void
+  ariaLabel: string
+}) {
+  return (
+    <div role="tablist" aria-label={ariaLabel} className="inline-flex flex-wrap gap-1">
+      {options.map((opt) => (
+        <button
+          key={opt.id}
+          type="button"
+          role="tab"
+          aria-selected={opt.id === value}
+          onClick={() => onChange(opt.id)}
+          className={cn(
+            "rounded-[5px] border px-2 py-0.5 text-[12px] transition-colors",
+            opt.id === value
+              ? "border-[var(--fx-black)] bg-[var(--fx-black)] text-white"
+              : "border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground",
+          )}
+        >
+          {opt.label}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+function HardwareStrip({ hw, run, now, age, tr }: { hw: HardwareTelemetry | null | undefined; run: TrainRun; now: number; age: number; tr: Tr }) {
+  const gpuLabel = shortGpuName(hw?.gpu_name)
+  const isFlagship = hw?.host_tier === "flagship_g4"
+  const left = run.eta ? run.eta - now : null
+  const isRunning = run.state === "running" && !run.stale
+
+  const stateLabel =
+    run.state === "running"
+      ? tr("Running", "运行中")
+      : run.state === "quiet"
+        ? tr("Quiet / waiting", "静默 / 等待中")
+        : run.state === "done"
+          ? tr("Completed", "已完成")
+          : tr("Stopped", "已停止")
+
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[12.5px] text-muted-foreground">
+      <StatusBadge running={isRunning}>{stateLabel}</StatusBadge>
+      {gpuLabel && (
+        <Badge
+          variant="outline"
+          className={cn(
+            "num font-normal",
+            isFlagship ? "border-foreground/30 bg-[var(--surface)] text-foreground" : "text-muted-foreground",
+          )}
+        >
+          {gpuLabel}
+          {hw?.vram_total_gb != null ? ` · ${Math.round(hw.vram_total_gb)} GB` : ""}
+        </Badge>
+      )}
+      {isRunning && hw?.gpu_util_pct != null && (
+        <span className="num">
+          {tr(`GPU ${Math.round(hw.gpu_util_pct)}%`, `GPU ${Math.round(hw.gpu_util_pct)}%`)}
+        </span>
+      )}
+      {isRunning && hw?.vram_used_gb != null && (
+        <span className="num">
+          {hw.vram_total_gb != null
+            ? tr(
+                `VRAM ${hw.vram_used_gb.toFixed(1)}/${Math.round(hw.vram_total_gb)} GB`,
+                `显存 ${hw.vram_used_gb.toFixed(1)}/${Math.round(hw.vram_total_gb)} GB`,
+              )
+            : tr(`VRAM ${hw.vram_used_gb.toFixed(1)} GB`, `显存 ${hw.vram_used_gb.toFixed(1)} GB`)}
+        </span>
+      )}
+      {isRunning && hw?.power_w != null && (
+        <span className="num">
+          {Math.round(hw.power_w)} W{hw.temp_c != null ? ` · ${Math.round(hw.temp_c)}°C` : ""}
+        </span>
+      )}
+      <span className="num text-foreground/90">
+        {run.total
+          ? tr(`step ${fmtStep(run.rows)} / ${fmtStep(run.total)}`, `第 ${fmtStep(run.rows)} / ${fmtStep(run.total)} 步`)
+          : tr(`step ${fmtStep(run.rows)}`, `第 ${fmtStep(run.rows)} 步`)}
+      </span>
+      {run.t_row != null && run.t_row > 0 && (
+        <span className="num">{tr(`${run.t_row.toFixed(1)} s/step`, `${run.t_row.toFixed(1)} 秒/步`)}</span>
+      )}
+      {isRunning && left != null && left > 0 && (
+        <span className="num">{tr(`ETA ~${spanTime(left, tr)}`, `预计剩余约 ${spanTime(left, tr)}`)}</span>
+      )}
+      <span className="num ml-auto text-[12px]">
+        {tr(`synced ${spanTime(age, tr)} ago`, `${spanTime(age, tr)}前同步`)}
+      </span>
+    </div>
+  )
+}
+
+function EvalPanel({
+  evalPoints,
+  trainPoints,
+  run,
+  tr,
+}: {
+  evalPoints: EvalCurvePoint[]
+  trainPoints: TrainCurvePoint[]
+  run: TrainRun
+  tr: Tr
+}) {
+  const [view, setView] = React.useState<"score" | "rates" | "loss">("score")
+  const hasRates = evalPoints.some((e) => e.mean_in_band_pct != null || e.mean_safe_pct != null)
+  const hasLoss = evalPoints.some((e) => e.mean_loss != null)
+  const hasFull720 = evalPoints.some((e) => e.mode === "full_720")
+  const hasScreen = evalPoints.some((e) => e.mode === "screen")
+
+  React.useEffect(() => {
+    if (view === "rates" && !hasRates) setView("score")
+    if (view === "loss" && !hasLoss) setView("score")
+  }, [view, hasRates, hasLoss])
+
+  const options: { id: "score" | "rates" | "loss"; label: string }[] = [
+    { id: "score", label: tr("DEV score", "DEV 分数") },
+    ...(hasRates ? [{ id: "rates" as const, label: tr("In-band & safe %", "带内与安全率") }] : []),
+    ...(hasLoss ? [{ id: "loss" as const, label: tr("Mean loss", "平均损失") }] : []),
+  ]
+
+  const xMaxHint = trainPoints.length > 0 ? trainPoints[trainPoints.length - 1].step : run.rows
+  const latestEval = evalPoints.length > 0 ? evalPoints[evalPoints.length - 1] : null
+
+  const screenPts = React.useMemo(() => evalPoints.filter((e) => e.mode !== "full_720"), [evalPoints])
+  const fullPts = React.useMemo(() => evalPoints.filter((e) => e.mode === "full_720"), [evalPoints])
+
+  const series: ChartSeries[] = React.useMemo(() => {
+    if (view === "rates") {
+      const out: ChartSeries[] = []
+      if (screenPts.length > 0) {
+        out.push(
+          {
+            key: "safe_screen",
+            label: fullPts.length > 0 ? tr("Safe % (screen)", "安全率（筛查）") : tr("Safe %", "安全率"),
+            color: "var(--chart-1)",
+            width: 1.8,
+            marker: "eval",
+            format: (v) => `${v.toFixed(1)}%`,
+            points: screenPts.map((e) => ({ step: e.step, value: e.mean_safe_pct ?? null, mode: "screen" })),
+          },
+          {
+            key: "in_band_screen",
+            label: fullPts.length > 0 ? tr("In-band % (screen)", "带内率（筛查）") : tr("In-band %", "带内率"),
+            color: "var(--chart-3)",
+            width: 2.0,
+            marker: "eval",
+            format: (v) => `${v.toFixed(1)}%`,
+            points: screenPts.map((e) => ({ step: e.step, value: e.mean_in_band_pct ?? null, mode: "screen" })),
+          },
+        )
+      }
+      if (fullPts.length > 0) {
+        out.push(
+          {
+            key: "safe_full",
+            label: tr("Safe % (720)", "安全率（720 步）"),
+            color: "var(--chart-1)",
+            width: 1.8,
+            dash: "4 3",
+            marker: "eval",
+            format: (v) => `${v.toFixed(1)}%`,
+            points: fullPts.map((e) => ({ step: e.step, value: e.mean_safe_pct ?? null, mode: "full_720" })),
+          },
+          {
+            key: "in_band_full",
+            label: tr("In-band % (720)", "带内率（720 步）"),
+            color: "var(--chart-4)",
+            width: 2.0,
+            dash: "4 3",
+            marker: "eval",
+            format: (v) => `${v.toFixed(1)}%`,
+            points: fullPts.map((e) => ({ step: e.step, value: e.mean_in_band_pct ?? null, mode: "full_720" })),
+          },
+        )
+      }
+      return out
+    }
+    if (view === "loss") {
+      const out: ChartSeries[] = []
+      if (screenPts.length > 0) {
+        out.push({
+          key: "loss_screen",
+          label: fullPts.length > 0 ? tr("Mean loss ↓ (screen)", "平均损失 ↓（筛查）") : tr("DEV mean loss ↓", "DEV 平均损失 ↓"),
+          color: "var(--chart-2)",
+          width: 2.0,
+          marker: "eval",
+          format: (v) => v.toFixed(3),
+          points: screenPts.map((e) => ({ step: e.step, value: e.mean_loss ?? null, mode: "screen" })),
+        })
+      }
+      if (fullPts.length > 0) {
+        out.push({
+          key: "loss_full",
+          label: tr("Mean loss ↓ (720)", "平均损失 ↓（720 步）"),
+          color: "var(--chart-4)",
+          width: 2.0,
+          dash: "4 3",
+          marker: "eval",
+          format: (v) => v.toFixed(3),
+          points: fullPts.map((e) => ({ step: e.step, value: e.mean_loss ?? null, mode: "full_720" })),
+        })
+      }
+      return out
+    }
+    const out: ChartSeries[] = []
+    if (screenPts.length > 0) {
+      out.push({
+        key: "dev_score_screen",
+        label: fullPts.length > 0 ? tr("DEV screen ↑", "DEV 筛查 ↑") : tr("DEV score ↑", "DEV 分数 ↑"),
+        color: "var(--chart-1)",
+        width: 2.1,
+        marker: "eval",
+        format: (v) => v.toFixed(3),
+        points: screenPts.map((e) => ({ step: e.step, value: e.dev_score ?? null, mode: "screen" })),
+      })
+    }
+    if (fullPts.length > 0) {
+      out.push({
+        key: "dev_score_full",
+        label: tr("DEV 720-step ↑", "DEV 720 步 ↑"),
+        color: "var(--chart-4)",
+        width: 2.1,
+        dash: "4 3",
+        marker: "eval",
+        format: (v) => v.toFixed(3),
+        points: fullPts.map((e) => ({ step: e.step, value: e.dev_score ?? null, mode: "full_720" })),
+      })
+    }
+    return out
+  }, [screenPts, fullPts, view, tr])
+
+  return (
+    <div className="flex flex-col justify-between rounded-[8px] border bg-background p-3">
+      <div>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h5 className="text-[13.5px] font-semibold text-foreground">
+              {tr("Pure-DEV validation curve", "独立 DEV 验证曲线")}
+            </h5>
+            <p className="text-[12px] text-muted-foreground">
+              {tr(
+                "In-training pure-DEV suites only (separate from the frozen 8-track AIOGym Bench).",
+                "仅限训练期独立 DEV 诊断套件（与冻结 8 赛道 AIOGym Bench 严格隔离）。",
+              )}
+            </p>
+          </div>
+          {evalPoints.length > 0 && options.length > 1 && (
+            <TogglePills
+              options={options}
+              value={view}
+              onChange={setView}
+              ariaLabel={tr("Pure-DEV metric", "DEV 验证指标")}
+            />
+          )}
+        </div>
+
+        {evalPoints.length === 0 ? (
+          <div className="mt-4 flex min-h-[210px] flex-col items-center justify-center rounded-[6px] border border-dashed bg-[var(--surface)] px-4 py-6 text-center">
+            <p className="text-[13px] font-medium text-foreground/85">
+              {tr(
+                "Awaiting first pure-DEV validation checkpoint (step 100/200)...",
+                "等待首个独立 DEV 验证检查点（第 100/200 步）……",
+              )}
+            </p>
+            <p className="mt-1 text-[12px] text-muted-foreground">
+              {run.rows > 0
+                ? tr(
+                    `Currently at step ${fmtStep(run.rows)}; both 384-step DEV screening and 720-step full DEV checkpoints will appear here automatically.`,
+                    `当前进度为第 ${fmtStep(run.rows)} 步；384 步 DEV 筛查与 720 步完整 DEV 检查点产出后将自动绘制于此。`,
+                  )
+                : tr(
+                    "384-step DEV screening and 720-step full DEV checkpoints will plot automatically as training progresses.",
+                    "384 步 DEV 筛查与 720 步完整 DEV 检查点将随训练推进自动绘制。",
+                  )}
+            </p>
+          </div>
+        ) : (
+          <div className="mt-3">
+            <MiniLineChart
+              series={series}
+              height={210}
+              fixedRange={view === "rates" ? [0, 100] : undefined}
+              yUnit={view === "rates" ? "%" : undefined}
+              xDomain={xMaxHint > 0 ? [Math.min(evalPoints[0].step, 1), Math.max(xMaxHint, evalPoints[evalPoints.length - 1].step)] : undefined}
+              tr={tr}
+              ariaLabel={tr("Pure-DEV validation curve vs training step", "独立 DEV 验证曲线（按训练步数）")}
+            />
+          </div>
+        )}
+      </div>
+
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t pt-2 text-[12px] text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          {hasScreen && (
+            <span className="inline-flex items-center gap-1.5">
+              <svg width="10" height="10" aria-hidden>
+                <circle cx="5" cy="5" r="3.5" fill="var(--chart-1)" />
+              </svg>
+              {tr("384-step screen", "384 步筛查")}
+            </span>
+          )}
+          {hasFull720 && (
+            <span className="inline-flex items-center gap-1.5">
+              <svg width="12" height="12" aria-hidden>
+                <polygon points="6,1 11,6 6,11 1,6" fill="var(--chart-4)" />
+              </svg>
+              {tr("720-step full DEV", "720 步完整 DEV")}
+            </span>
+          )}
+          {!hasScreen && !hasFull720 && (
+            <span>{tr("Markers: circle = 384-step screen · diamond = 720-step full DEV", "标记：圆点 = 384 步筛查 · 菱形 = 720 步完整 DEV")}</span>
+          )}
+        </div>
+        {latestEval && (
+          <span className="num text-foreground/85">
+            {latestEval.mean_in_band_pct != null && tr(`in-band ${latestEval.mean_in_band_pct.toFixed(1)}%`, `带内 ${latestEval.mean_in_band_pct.toFixed(1)}%`)}
+            {latestEval.mean_in_band_pct != null && latestEval.mean_safe_pct != null ? " · " : ""}
+            {latestEval.mean_safe_pct != null && tr(`safe ${latestEval.mean_safe_pct.toFixed(1)}%`, `安全 ${latestEval.mean_safe_pct.toFixed(1)}%`)}
+          </span>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function DynamicsPanel({ trainPoints, tr }: { trainPoints: TrainCurvePoint[]; tr: Tr }) {
+  const [optMetric, setOptMetric] = React.useState<"op" | "loss" | "kl" | "grad">("op")
+
+  const hasAux = trainPoints.some((p) => p.aux_sign_acc != null)
+  const hasTrip = trainPoints.some((p) => p.trip_rate != null)
+  const hasOp = trainPoints.some((p) => p.op_ema != null || p.op_cost != null)
+  const hasLoss = trainPoints.some((p) => p.loss_total != null)
+  const hasKl = trainPoints.some((p) => p.kl_ema != null)
+  const hasGrad = trainPoints.some((p) => p.grad_norm != null)
+
+  React.useEffect(() => {
+    if (optMetric === "op" && !hasOp) {
+      if (hasLoss) setOptMetric("loss")
+      else if (hasKl) setOptMetric("kl")
+      else if (hasGrad) setOptMetric("grad")
+    }
+  }, [optMetric, hasOp, hasLoss, hasKl, hasGrad])
+
+  const optOptions: { id: "op" | "loss" | "kl" | "grad"; label: string }[] = [
+    ...(hasOp ? [{ id: "op" as const, label: tr("Op cost (EMA)", "运行代价 (EMA)") }] : []),
+    ...(hasLoss ? [{ id: "loss" as const, label: tr("Total loss", "总损失") }] : []),
+    ...(hasKl ? [{ id: "kl" as const, label: tr("KL (EMA)", "KL 散度") }] : []),
+    ...(hasGrad ? [{ id: "grad" as const, label: tr("Grad norm", "梯度范数") }] : []),
+  ]
+
+  const sysidSeries: ChartSeries[] = React.useMemo(() => {
+    const out: ChartSeries[] = []
+    if (hasAux) {
+      out.push({
+        key: "aux_sign_acc",
+        label: tr("Aux SysID sign acc", "辅助辨识符号准确率"),
+        color: "var(--chart-3)",
+        width: 2.0,
+        marker: "dot",
+        format: (v) => `${v.toFixed(1)}%`,
+        points: trainPoints.map((p) => ({
+          step: p.step,
+          value: p.aux_sign_acc != null ? p.aux_sign_acc * 100 : null,
+        })),
+      })
+    }
+    if (hasTrip) {
+      out.push({
+        key: "trip_rate",
+        label: tr("Trip rate", "跳停率"),
+        color: "var(--chart-2)",
+        width: 1.6,
+        format: (v) => `${v.toFixed(1)}%`,
+        points: trainPoints.map((p) => ({
+          step: p.step,
+          value: p.trip_rate != null ? p.trip_rate * 100 : null,
+        })),
+      })
+    }
+    return out
+  }, [trainPoints, hasAux, hasTrip, tr])
+
+  const optSeries: ChartSeries[] = React.useMemo(() => {
+    if (optMetric === "loss") {
+      return [
+        {
+          key: "loss_total",
+          label: tr("Total loss", "总损失"),
+          color: "var(--chart-4)",
+          width: 1.9,
+          format: (v) => v.toFixed(2),
+          points: trainPoints.map((p) => ({ step: p.step, value: p.loss_total ?? null })),
+        },
+      ]
+    }
+    if (optMetric === "kl") {
+      return [
+        {
+          key: "kl_ema",
+          label: tr("KL to EMA", "相对 EMA KL"),
+          color: "var(--chart-1)",
+          width: 1.9,
+          format: (v) => v.toFixed(4),
+          points: trainPoints.map((p) => ({ step: p.step, value: p.kl_ema ?? null })),
+        },
+      ]
+    }
+    if (optMetric === "grad") {
+      return [
+        {
+          key: "grad_norm",
+          label: tr("Grad norm", "梯度范数"),
+          color: "var(--chart-2)",
+          width: 1.9,
+          format: (v) => v.toFixed(2),
+          points: trainPoints.map((p) => ({ step: p.step, value: p.grad_norm ?? null })),
+        },
+      ]
+    }
+    return [
+      {
+        key: "op_cost",
+        label: tr("Raw batch op", "原始批次代价"),
+        color: "var(--fx-black-2)",
+        width: 1.1,
+        opacity: 0.45,
+        marker: "dot",
+        format: (v) => v.toFixed(1),
+        points: trainPoints.map((p) => ({ step: p.step, value: p.op_cost ?? null })),
+      },
+      {
+        key: "op_ema",
+        label: tr("Op cost EMA", "运行代价 EMA"),
+        color: "var(--chart-1)",
+        width: 2.1,
+        format: (v) => v.toFixed(1),
+        points: trainPoints.map((p) => ({ step: p.step, value: p.op_ema ?? null })),
+      },
+    ]
+  }, [trainPoints, optMetric, tr])
+
+  const xMin = trainPoints[0]?.step ?? 1
+  const xMax = trainPoints[trainPoints.length - 1]?.step ?? 1
+
+  return (
+    <div className="flex flex-col gap-3 rounded-[8px] border bg-background p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h5 className="text-[13.5px] font-semibold text-foreground">
+            {tr("Live training dynamics", "实时训练动态")}
+          </h5>
+          <p className="text-[12px] text-muted-foreground">
+            {tr(
+              "Online rollout & PPO optimization telemetry from metrics.jsonl (downsampled with EMA smoothing).",
+              "来自 metrics.jsonl 的在线采样与 PPO 优化遥测（经降采样与 EMA 平滑）。",
+            )}
+          </p>
+        </div>
+        {optOptions.length > 1 && (
+          <TogglePills
+            options={optOptions}
+            value={optMetric}
+            onChange={setOptMetric}
+            ariaLabel={tr("Training optimization metric", "训练优化指标")}
+          />
+        )}
+      </div>
+
+      {trainPoints.length === 0 ? (
+        <div className="mt-1 flex min-h-[210px] items-center justify-center rounded-[6px] border border-dashed bg-[var(--surface)] px-4 py-6 text-center text-[13px] text-muted-foreground">
+          {tr("No step-level training metrics recorded yet.", "暂无步级训练指标记录。")}
+        </div>
+      ) : (
+        <>
+          {sysidSeries.length > 0 && (
+            <MiniLineChart
+              series={sysidSeries}
+              height={112}
+              fixedRange={[0, 100]}
+              yUnit="%"
+              xDomain={[xMin, xMax]}
+              tr={tr}
+              ariaLabel={tr("Auxiliary SysID sign accuracy and trip rate vs training step", "辅助辨识符号准确率与跳停率（按训练步数）")}
+            />
+          )}
+
+          {optSeries.length > 0 && (
+            <div className={cn(sysidSeries.length > 0 && "border-t pt-2.5")}>
+              <MiniLineChart
+                series={optSeries}
+                height={sysidSeries.length > 0 ? 112 : 210}
+                xDomain={[xMin, xMax]}
+                tr={tr}
+                ariaLabel={tr("Training operating cost and optimization curve vs training step", "训练运行代价与优化指标曲线（按训练步数）")}
+              />
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  )
+}
+
+export function selectCurveRuns(
+  runs: TrainRun[],
+  labels: TrainLabel[] | undefined,
+  now: number,
+  labelHitFn: (name: string, labels: TrainLabel[] | undefined) => TrainLabel | undefined,
+): TrainRun[] {
+  const withCurves = runs.filter((r) => {
+    const c = r.curves
+    if (!c || ((c.train?.length ?? 0) === 0 && (c.eval?.length ?? 0) === 0)) return false
+    const hit = labelHitFn(r.name, labels)
+    if (hit && hit.show === false) return false
+    return true
+  })
+
+  const isFlagship = (r: TrainRun) =>
+    r.hardware?.host_tier === "flagship_g4" || r.curves?.hardware?.host_tier === "flagship_g4"
+
+  const active = withCurves.filter((r) => {
+    if (r.state === "running") return true
+    if (r.state === "quiet") {
+      return r.host != null || (r.row_at != null && now - r.row_at < 3600)
+    }
+    return false
+  })
+
+  if (active.length > 0) {
+    return [...active].sort((a, b) => {
+      const fa = isFlagship(a) ? 0 : 1
+      const fb = isFlagship(b) ? 0 : 1
+      if (fa !== fb) return fa - fb
+      const sa = a.state === "running" ? 0 : 1
+      const sb = b.state === "running" ? 0 : 1
+      if (sa !== sb) return sa - sb
+      return (b.started ?? b.row_at ?? 0) - (a.started ?? a.row_at ?? 0)
+    })
+  }
+
+  // Fallback when no run is currently active: show the latest completed flagship G4 run if recent.
+  const doneFlagship = withCurves
+    .filter((r) => isFlagship(r) && r.state === "done" && !r.stale)
+    .sort((a, b) => (b.ended ?? b.row_at ?? 0) - (a.ended ?? a.row_at ?? 0))
+  return doneFlagship.slice(0, 1)
+}
+
+export function TrainCurves({
+  status,
+  runs,
+  now,
+  stale,
+  displayLabel,
+}: {
+  status: TrainStatus
+  runs: TrainRun[]
+  now: number
+  stale: boolean
+  displayLabel: (r: TrainRun) => string
+}) {
+  const { tr } = useLang()
+  const [selectedKey, setSelectedKey] = React.useState<string>("")
+
+  const keyOf = (r: TrainRun) => `${r.job}/${r.name}`
+  const activeRun = React.useMemo(() => {
+    if (runs.length === 0) return null
+    return runs.find((r) => keyOf(r) === selectedKey) ?? runs[0]
+  }, [runs, selectedKey])
+
+  if (!activeRun || !activeRun.curves) return null
+
+  const hw = activeRun.curves.hardware ?? activeRun.hardware
+  const age = Math.max(0, now - status.updated)
+  const trainPts = activeRun.curves.train ?? []
+  const evalPts = activeRun.curves.eval ?? []
+  const isFlagship = hw?.host_tier === "flagship_g4"
+
+  return (
+    <div className="rounded-[10px] border bg-card px-4 py-3.5" aria-live="polite">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <h4 className="text-sm font-semibold text-foreground">
+            {tr("Live learning curves", "实时学习曲线")}
+          </h4>
+          {isFlagship && (
+            <Badge variant="outline" className="border-[var(--fx-deep-green)]/40 bg-accent/70 text-[12px] font-normal text-foreground">
+              {tr("Flagship G4", "主力 G4 大卡")}
+            </Badge>
+          )}
+        </div>
+        <span className="text-[12.5px] text-muted-foreground">
+          {tr("Auto-refreshes every 60 s from live telemetry", "每 60 秒从实时遥测自动刷新")}
+        </span>
+      </div>
+
+      {runs.length > 1 && (
+        <div
+          role="tablist"
+          aria-label={tr("Select training run", "选择训练任务")}
+          className="no-scrollbar mt-2.5 flex gap-1.5 overflow-x-auto pb-0.5"
+        >
+          {runs.map((r) => {
+            const k = keyOf(r)
+            const selected = k === keyOf(activeRun)
+            const rFlagship = r.hardware?.host_tier === "flagship_g4" || r.curves?.hardware?.host_tier === "flagship_g4"
+            return (
+              <button
+                key={k}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                onClick={() => setSelectedKey(k)}
+                className={cn(
+                  "inline-flex shrink-0 items-center gap-1.5 rounded-md border px-2.5 py-1 text-[12.5px] transition-colors",
+                  selected
+                    ? "border-[var(--fx-black)] bg-[var(--fx-black)] text-white"
+                    : "border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground",
+                )}
+              >
+                <i
+                  className={cn(
+                    "size-1.5 shrink-0 rounded-full",
+                    r.state === "running" && !r.stale
+                      ? (selected ? "bg-[var(--fx-lime)]" : "bg-[var(--fx-deep-green)]")
+                      : "bg-muted-foreground/50",
+                  )}
+                />
+                {rFlagship && <span className="num text-[11px] opacity-80">G4</span>}
+                <span className="max-w-[260px] truncate">{displayLabel(r)}</span>
+              </button>
+            )
+          })}
+        </div>
+      )}
+
+      <div className="mt-2.5 rounded-[8px] bg-[var(--surface)] px-3 py-2">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <p className="text-[13.5px] font-medium text-foreground">{displayLabel(activeRun)}</p>
+          <span className="num text-[12px] text-muted-foreground">{activeRun.name}</span>
+        </div>
+        <HardwareStrip hw={hw} run={activeRun} now={now} age={age} tr={tr} />
+        {(stale || activeRun.stale) && (
+          <p className="mt-1.5 text-[12px] text-warn">
+            {tr(
+              "Live telemetry is temporarily delayed; displaying the last cached curve snapshot.",
+              "实时遥测暂时延迟，当前展示最近一次缓存的学习曲线快照。",
+            )}
+          </p>
+        )}
+      </div>
+
+      <div className="mt-3 grid gap-3 lg:grid-cols-2">
+        <EvalPanel evalPoints={evalPts} trainPoints={trainPts} run={activeRun} tr={tr} />
+        <DynamicsPanel trainPoints={trainPts} tr={tr} />
+      </div>
+    </div>
+  )
+}
