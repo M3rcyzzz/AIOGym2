@@ -1,0 +1,2072 @@
+"""Pure-DEV 720-Step Time-Sliced, Event-Aligned & Equal-Budget Blind Diagnostic Suite for AIO M.4/M.5.
+
+Provides deterministic, single-factor controlled ablations across 6 strictly DEV-only suites
+(100% disjoint from all frozen 8-track AIOGym-Bench evaluation packs, seeds, and the 20 frozen
+mechanistic evaluation plants `mech-heldout` + `mech-industrial`):
+
+  1. `dev-linear-12x5`  (n=16, 720 steps): mixed self-regulating + integrating + RHP + long-delay + stiff-zone CVs
+  2. `dev-linear-24x10` (n=8,  720 steps): large MIMO scaling check
+  3. `dev-linear-48x20` (n=4,  720 steps): plantwide scale-dilution check
+  4. `dev-fault-12x5`   (n=8,  720 steps): freeze/dropout/drift/stick/slew_degrade + wired `AuthScheduleSpec`
+  5. `dev-mech-train6`  (n=6,  720 steps): 6 representative training-domain mechanistic plants
+  6. `dev-blind-12x5`   (n=16, 720 steps): 4-arm equal-action-budget blind counterfactual (`prior=none`)
+
+Strict zero-cheating & observability guarantees:
+  - Controllers are evaluated strictly through the public `obs` interface (`PublicController`:
+    `reset(spec)` + `act(obs)`), rejecting any controller marked `PRIVILEGED = True`.
+  - Internal simulated stem movement `|Δxv| / slew` (`actuator_tv`) and wired per-port
+    `sp_tv`, `drive_cmd_tv`, `actual_actuator_tv` are measured exclusively inside the simulator
+    harness and NEVER leaked to the controller. Unmodeled port fields are reported as `None`
+    rather than fabricated.
+  - JSON outputs conform to `schema = "aio-dev-720-diag/1.0"` and strict RFC-8259 (`allow_nan=False`).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import math
+import time
+from typing import Any, Callable, Literal, Mapping, Optional, Sequence, Union
+
+import torch
+
+from aio.m4.arena import M4_DEV_SEED_BASE, M4_EVAL_SEED_BASE, M4_TRAIN_SEED_MAX, M4_TRAIN_SEED_MIN
+from aio.m4.eval_envs import DEV_CASES, EVAL_CASES, classify_seed_band
+from aio.m4.hflash_arena import FROZEN_EVAL_PLANTS
+from aio.nodiff_env import DEV_VAL_SEED_RANGE, EVAL_SEED_RANGES
+from hflash.bench.runner import PublicController, _normalize_action
+from hflash.bench.suites import (
+    MECH_HELDOUT_FAMILIES,
+    MECH_INDUSTRIAL_FAMILIES,
+    SUITES as HFLASH_BENCH_SUITES,
+)
+from hflash.core.step import observe, reset, step
+from hflash.core.types import HORIZON, L_FAIL, ProcessBatch, SimState
+from hflash.plants import prior as PR
+from hflash.plants.mech_builder import build_mech
+from hflash.plants.registry import get_plant, list_plants
+from hflash.protocol.obs import DEFAULT_OBS_VERSION, Obs, PublicSpec, unpermute_action
+from hflash.wiring import (
+    AUTH_EV_LOCAL_MANUAL,
+    AUTH_EV_REVOKE,
+    ROLE_BUILT_IN_SP,
+    ROLE_DIRECT_ACTUATOR,
+    ROLE_NAMES,
+    ROLE_OUTER_PI_SP,
+    AuthScheduleSpec,
+    ChannelWiringSpec,
+    compile_wiring_recipe,
+    inspect_batch_port_capabilities,
+)
+from hflash.work_order import _derive_inner_pi_params, _extract_unit_pv_info
+
+# ==============================================================================
+# Constants, Seed Band, & Strict Anti-Overfit Disjointness Registry
+# ==============================================================================
+SCHEMA_VERSION: str = "aio-dev-720-diag/1.0"
+DEFAULT_STEPS: int = HORIZON  # 720
+
+CANONICAL_WINDOWS_720: tuple[tuple[str, int, int], ...] = (
+    ("0-96", 0, 96),
+    ("96-192", 96, 192),
+    ("192-384", 192, 384),
+    ("384-720", 384, 720),
+)
+
+# Dedicated DEV diagnostic seed band strictly inside [M4_DEV_SEED_BASE, M4_EVAL_SEED_BASE) =
+# [850_000_000, 950_000_000):
+#   - classify_seed_band(seed) == "dev"
+#   - strictly outside training seeds [10_000_000, 799_999_999]
+#   - strictly outside frozen H5 bench suites [500_000, 600_000] & val_slices [2_000_000, 2_020_000]
+#   - strictly outside M.4 eval seeds [950_000_000, +inf)
+#   - strictly disjoint from DEV_CASES (850_000_000+), train.py Hflash dev-val (850_710_101..107),
+#     and M4_DEV_SELECTION_OFFSET (875_000_000+).
+DEV_DIAG_SEED_BASE: int = M4_DEV_SEED_BASE + 70_720_000  # 920_720_000
+
+# Exact 20 frozen evaluation mechanistic plants (14 mech-heldout + 6 mech-industrial)
+HFLASH_EVAL_MECH_PLANTS: frozenset[str] = (
+    frozenset(MECH_HELDOUT_FAMILIES) | frozenset(MECH_INDUSTRIAL_FAMILIES)
+)
+
+# 6 representative strictly training-domain mechanistic plants (`split="train"`, `heldout=False`, MIT)
+# spanning CSTR direct drive, quadruple tank (RHP), mixing cascade, exothermic CSTR with inner PI & trip,
+# evaporator/flash separation (integrating level), and divided-wall distillation column.
+DEV_MECH_TRAIN6_PLANTS: tuple[str, ...] = (
+    "exothermic_cstr_direct",
+    "qtank",
+    "mixing_tank_cascade",
+    "excstr",
+    "evap",
+    "petlyuk_dwcol",
+)
+
+# Linear family mix ensuring self-regulating + integrating + RHP + long-delay + stiff-zone + step shocks
+DEV_LINEAR_MIX_FAMILIES: tuple[str, ...] = (
+    "standard_v2",
+    "long_delay_rhp",
+    "boundary_park",
+    "step_load_shock",
+)
+
+# Known train.py Hflash dev-val seeds (keep disjoint as well)
+_TRAIN_HFLASH_DEV_SEEDS: frozenset[int] = frozenset(
+    M4_DEV_SEED_BASE + 710_101 + i for i in range(7)
+)
+
+
+@dataclass(frozen=True)
+class DevDiagSuiteSpec:
+    """Declarative specification for one pure-DEV 720-step diagnostic suite."""
+
+    name: str
+    kind: Literal["linear_mixed", "fault_wired", "mech_train6", "blind_counterfactual"]
+    description: str
+    dims: tuple[int, int, int, int]
+    n_units: int
+    seed: int
+    default_steps: int = DEFAULT_STEPS
+    unpaired: bool = False
+    wired: bool = False
+    plants: tuple[str, ...] = ()
+
+    def sub_seeds(self) -> tuple[int, ...]:
+        """All deterministic numeric seeds consumed by this suite."""
+        if self.kind == "linear_mixed":
+            return tuple(self.seed + i for i in range(len(DEV_LINEAR_MIX_FAMILIES)))
+        return (self.seed,)
+
+
+DEV_DIAG_SUITES: dict[str, DevDiagSuiteSpec] = {
+    "dev-linear-12x5": DevDiagSuiteSpec(
+        name="dev-linear-12x5",
+        kind="linear_mixed",
+        description="Mixed self-regulating, integrating, RHP, long-delay, stiff-zone & shock 12x5 linear MIMO (DEV-only).",
+        dims=(12, 5, 2, 2),
+        n_units=16,
+        seed=DEV_DIAG_SEED_BASE + 101,
+    ),
+    "dev-linear-24x10": DevDiagSuiteSpec(
+        name="dev-linear-24x10",
+        kind="linear_mixed",
+        description="Large 24x10 MIMO scaling check across mixed linear regimes (DEV-only).",
+        dims=(24, 10, 4, 4),
+        n_units=8,
+        seed=DEV_DIAG_SEED_BASE + 201,
+    ),
+    "dev-linear-48x20": DevDiagSuiteSpec(
+        name="dev-linear-48x20",
+        kind="linear_mixed",
+        description="Plantwide 48x20 MIMO scale-dilution check across mixed linear regimes (DEV-only).",
+        dims=(48, 20, 8, 8),
+        n_units=4,
+        seed=DEV_DIAG_SEED_BASE + 301,
+    ),
+    "dev-fault-12x5": DevDiagSuiteSpec(
+        name="dev-fault-12x5",
+        kind="fault_wired",
+        description="Concurrent freeze/dropout/drift/stick/slew_degrade faults + wired AuthScheduleSpec revoke/recovery (DEV-only).",
+        dims=(12, 5, 2, 2),
+        n_units=8,
+        seed=DEV_DIAG_SEED_BASE + 401,
+        wired=True,
+    ),
+    "dev-mech-train6": DevDiagSuiteSpec(
+        name="dev-mech-train6",
+        kind="mech_train6",
+        description="6 representative training-domain mechanistic ODE/DAE plants (0 overlap with 20 frozen eval plants).",
+        dims=(12, 5, 2, 2),
+        n_units=6,
+        seed=DEV_DIAG_SEED_BASE + 501,
+        plants=DEV_MECH_TRAIN6_PLANTS,
+    ),
+    "dev-blind-12x5": DevDiagSuiteSpec(
+        name="dev-blind-12x5",
+        kind="blind_counterfactual",
+        description="Equal-action-budget 4-arm blind counterfactual (prior=none: real_history, permuted_history, no_probe, allow_probe).",
+        dims=(12, 5, 2, 2),
+        n_units=16,
+        seed=DEV_DIAG_SEED_BASE + 601,
+        unpaired=True,
+    ),
+}
+
+DEFAULT_SUITE_ORDER: tuple[str, ...] = (
+    "dev-linear-12x5",
+    "dev-linear-24x10",
+    "dev-linear-48x20",
+    "dev-fault-12x5",
+    "dev-mech-train6",
+    "dev-blind-12x5",
+)
+
+
+def _frozen_bench_seeds() -> frozenset[int]:
+    return frozenset(int(s.seed) for s in HFLASH_BENCH_SUITES.values())
+
+
+def _is_forbidden_eval_seed(seed: int) -> Optional[str]:
+    """Return a human-readable violation reason if `seed` collides with any forbidden eval/frozen band."""
+    s = int(seed)
+    if s in _frozen_bench_seeds():
+        return f"seed {s} matches a frozen hflash.bench.suites seed"
+    for lo, hi in EVAL_SEED_RANGES:
+        if lo <= s <= hi:
+            return f"seed {s} falls inside frozen EVAL_SEED_RANGES [{lo}, {hi}]"
+    if s >= M4_EVAL_SEED_BASE:
+        return f"seed {s} falls inside M4_EVAL_SEED_BASE ({M4_EVAL_SEED_BASE}+)"
+    if any(int(c.seed) == s for c in EVAL_CASES):
+        return f"seed {s} matches an M.4 EVAL_CASES seed"
+    return None
+
+
+def verify_dev_diag_disjointness() -> dict[str, Any]:
+    """Assert 100% seed and mechanistic-plant disjointness from frozen eval & training packs."""
+    if len(HFLASH_EVAL_MECH_PLANTS) != 20:
+        raise AssertionError(
+            f"Expected 20 frozen eval mechanistic plants, got {len(HFLASH_EVAL_MECH_PLANTS)}"
+        )
+    if HFLASH_EVAL_MECH_PLANTS != FROZEN_EVAL_PLANTS:
+        raise AssertionError(
+            "HFLASH_EVAL_MECH_PLANTS diverged from aio.m4.hflash_arena.FROZEN_EVAL_PLANTS"
+        )
+
+    train_mech_names = frozenset(
+        p.name for p in list_plants(split="train", heldout=False, include_contrib=False)
+    )
+    mech_overlap = sorted(set(DEV_MECH_TRAIN6_PLANTS) & (HFLASH_EVAL_MECH_PLANTS | FROZEN_EVAL_PLANTS))
+    if mech_overlap:
+        raise AssertionError(f"ZERO-LEAKAGE VIOLATION: dev-mech-train6 overlaps frozen eval plants: {mech_overlap}")
+    for pname in DEV_MECH_TRAIN6_PLANTS:
+        if pname not in train_mech_names:
+            raise AssertionError(f"Plant {pname!r} is not an eligible split='train' MIT mechanistic plant")
+        info = get_plant(pname, include_contrib=False)
+        if info.split != "train" or info.heldout or info.suite == "contrib_suite":
+            raise AssertionError(f"Invalid DEV mechanistic plant metadata for {pname!r}: {info}")
+
+    all_dev_seeds: list[int] = []
+    seen: set[int] = set()
+    existing_dev_case_seeds = frozenset(int(c.seed) for c in DEV_CASES)
+    for spec in DEV_DIAG_SUITES.values():
+        for s in spec.sub_seeds():
+            if s in seen:
+                raise AssertionError(f"Duplicate seed {s} across DEV_DIAG_SUITES")
+            seen.add(s)
+            all_dev_seeds.append(s)
+            viol = _is_forbidden_eval_seed(s)
+            if viol is not None:
+                raise AssertionError(f"ZERO-LEAKAGE VIOLATION in suite {spec.name!r}: {viol}")
+            if M4_TRAIN_SEED_MIN <= s <= M4_TRAIN_SEED_MAX:
+                raise AssertionError(
+                    f"Seed {s} in suite {spec.name!r} collides with M4 training seed band "
+                    f"[{M4_TRAIN_SEED_MIN}, {M4_TRAIN_SEED_MAX}]"
+                )
+            if DEV_VAL_SEED_RANGE[0] <= s <= DEV_VAL_SEED_RANGE[1]:
+                raise AssertionError(f"Seed {s} in suite {spec.name!r} collides with DEV_VAL_SEED_RANGE")
+            if s in existing_dev_case_seeds or s in _TRAIN_HFLASH_DEV_SEEDS:
+                raise AssertionError(f"Seed {s} in suite {spec.name!r} collides with existing M4 dev-val seeds")
+            band = classify_seed_band(s)
+            if band != "dev":
+                raise AssertionError(f"Seed {s} in suite {spec.name!r} classified as {band!r}, expected 'dev'")
+
+    return {
+        "disjoint_from_frozen_h5_suites": True,
+        "disjoint_from_frozen_eval_mech_20": True,
+        "disjoint_from_m4_eval_band": True,
+        "disjoint_from_m4_train_band": True,
+        "seed_band": "dev",
+        "seed_range": [min(all_dev_seeds), max(all_dev_seeds)],
+        "n_dev_seeds": len(all_dev_seeds),
+        "dev_mech_train6_plants": list(DEV_MECH_TRAIN6_PLANTS),
+        "frozen_eval_mech_count": len(HFLASH_EVAL_MECH_PLANTS),
+    }
+
+
+# Enforce zero-leakage invariants immediately at import time.
+_ANTI_OVERFIT_AUDIT: dict[str, Any] = verify_dev_diag_disjointness()
+
+
+# ==============================================================================
+# Strict JSON Helpers & Window Resolution
+# ==============================================================================
+def _clean_float(val: Optional[float]) -> Optional[float]:
+    if val is None:
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def _mean_finite(vals: Sequence[Optional[float]]) -> Optional[float]:
+    clean = [float(v) for v in vals if v is not None and math.isfinite(float(v))]
+    if not clean:
+        return None
+    return sum(clean) / float(len(clean))
+
+
+def _quantile_finite(vals: Sequence[Optional[float]], q: float) -> Optional[float]:
+    clean = sorted(float(v) for v in vals if v is not None and math.isfinite(float(v)))
+    if not clean:
+        return None
+    if len(clean) == 1:
+        return clean[0]
+    pos = max(0.0, min(1.0, float(q))) * float(len(clean) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(clean) - 1, lo + 1)
+    frac = pos - float(lo)
+    return clean[lo] * (1.0 - frac) + clean[hi] * frac
+
+
+def dumps_strict_json(payload: Mapping[str, Any], *, indent: int = 2) -> str:
+    """Serialize report strictly under RFC-8259 (`allow_nan=False`)."""
+    return json.dumps(payload, indent=indent, allow_nan=False)
+
+
+def resolve_time_windows(steps: int) -> tuple[list[tuple[str, str, int, int]], tuple[str, str, int, int]]:
+    """Return `(four_windows, full_window)` as `(slot, label, start_tick, end_tick)` tuples.
+
+    For `steps == 720`, returns exact canonical windows:
+      - `w1`: `0-96`    (`0..96`)
+      - `w2`: `96-192`  (`96..192`)
+      - `w3`: `192-384` (`192..384`)
+      - `w4`: `384-720` (`384..720`)
+      - `full`: `0-720` (`0..720`)
+
+    For `steps < 720` (e.g. fast smoke runs `--steps 64`), scales the 4 window cuts proportionally
+    while preserving 4 contiguous non-empty slices covering `[0, steps)`.
+    """
+    n = int(steps)
+    if n < 4:
+        raise ValueError(f"steps must be >= 4 for 4-window time slicing, got {n}")
+    if n == 720:
+        wins = [
+            ("w1", "0-96", 0, 96),
+            ("w2", "96-192", 96, 192),
+            ("w3", "192-384", 192, 384),
+            ("w4", "384-720", 384, 720),
+        ]
+        full = ("full", "0-720", 0, 720)
+        return wins, full
+    if n > 720:
+        wins = [
+            ("w1", "0-96", 0, 96),
+            ("w2", "96-192", 96, 192),
+            ("w3", "192-384", 192, 384),
+            ("w4", f"384-{n}", 384, n),
+        ]
+        full = ("full", f"0-{n}", 0, n)
+        return wins, full
+
+    b1 = max(1, min(n - 3, int(round(n * 96.0 / 720.0))))
+    b2 = max(b1 + 1, min(n - 2, int(round(n * 192.0 / 720.0))))
+    b3 = max(b2 + 1, min(n - 1, int(round(n * 384.0 / 720.0))))
+    wins = [
+        ("w1", f"0-{b1}", 0, b1),
+        ("w2", f"{b1}-{b2}", b1, b2),
+        ("w3", f"{b2}-{b3}", b2, b3),
+        ("w4", f"{b3}-{n}", b3, n),
+    ]
+    full = ("full", f"0-{n}", 0, n)
+    return wins, full
+
+
+# ==============================================================================
+# DEV Suite Builders
+# ==============================================================================
+def _stratified_counts(total: int, k: int) -> list[int]:
+    base, rem = divmod(int(total), int(k))
+    return [base + (1 if i < rem else 0) for i in range(int(k))]
+
+
+def _attach_dev_fault_wiring(
+    batch: ProcessBatch,
+    *,
+    steps: int,
+) -> ProcessBatch:
+    """Attach mixed `outer_pi_sp` + `direct_actuator` wiring and staggered `AuthScheduleSpec`."""
+    caps = inspect_batch_port_capabilities(batch)
+    seg0 = torch.zeros(batch.n, dtype=torch.long, device=batch.device)
+    P0 = batch.params(seg0)
+    t0 = batch.task(seg0, 0)
+    st0 = reset(batch, calm=True)
+    pm = batch.meta.get("phys_map")
+
+    per_unit_specs: list[list[ChannelWiringSpec]] = []
+    for u in range(batch.n):
+        u_specs: list[ChannelWiringSpec] = []
+        outer_assigned = False
+        for cap in caps[u]:
+            if not cap.active:
+                continue
+            if (not outer_assigned) and (not cap.has_builtin_regulator) and len(cap.eligible_inner_pvs) > 0:
+                pv_idx, kp, ti = _derive_inner_pi_params(batch, u, cap.port_idx, cap, P0=P0)
+                pv_unit, pv_off, pv_sc, sp_lo, sp_hi = _extract_unit_pv_info(
+                    batch, u, pv_idx, pm=pm, t0=t0, yt0_u=st0.yt[u]
+                )
+                u_specs.append(
+                    ChannelWiringSpec(
+                        mv_idx=cap.port_idx,
+                        physical_device_id=cap.physical_device_id,
+                        write_tag=f"dev_fault.u{u}.sp_{cap.port_idx}",
+                        write_unit=pv_unit,
+                        role="outer_pi_sp",
+                        readback_source="sp_readback",
+                        inner_pv_idx=pv_idx,
+                        kp=kp,
+                        ti=ti,
+                        sp_lo=sp_lo,
+                        sp_hi=sp_hi,
+                        write_offset=pv_off,
+                        write_scale=pv_sc,
+                    )
+                )
+                outer_assigned = True
+            else:
+                u_specs.append(
+                    ChannelWiringSpec(
+                        mv_idx=cap.port_idx,
+                        physical_device_id=cap.physical_device_id,
+                        write_tag=f"dev_fault.u{u}.mv_{cap.port_idx}",
+                        write_unit=cap.unit,
+                        role="direct_actuator",
+                        readback_source="actuator_pos",
+                    )
+                )
+        per_unit_specs.append(u_specs)
+
+    # Staggered auth-revoke and local-manual events so every unit experiences both loss & recovery.
+    active = torch.zeros((batch.n, 1, batch.nmv), dtype=torch.bool, device=batch.device)
+    kind = torch.zeros((batch.n, 1), dtype=torch.long, device=batch.device)
+    k0 = torch.zeros((batch.n, 1), dtype=torch.long, device=batch.device)
+    dur = torch.zeros((batch.n, 1), dtype=torch.long, device=batch.device)
+
+    for u in range(batch.n):
+        act_mvs = [c.port_idx for c in caps[u] if c.active]
+        if not act_mvs:
+            continue
+        target_mv = act_mvs[u % len(act_mvs)]
+        active[u, 0, target_mv] = True
+        kind[u, 0] = AUTH_EV_REVOKE if (u % 2 == 0) else AUTH_EV_LOCAL_MANUAL
+        if steps >= 384:
+            k0_val = 110 + (u % 4) * 35
+            dur_val = 48 + (u % 3) * 16
+            if k0_val + dur_val >= steps - 16:
+                k0_val = max(16, steps // 4)
+                dur_val = max(12, steps // 8)
+        else:
+            k0_lo = max(4, int(round(steps * 0.20)))
+            k0_span = max(1, int(round(steps * 0.22)))
+            k0_val = k0_lo + ((u * 3) % k0_span)
+            dur_val = max(3, int(round(steps * 0.20)))
+            if k0_val + dur_val >= steps - 2:
+                dur_val = max(2, steps - k0_val - 2)
+        k0[u, 0] = int(k0_val)
+        dur[u, 0] = int(dur_val)
+
+    sched = AuthScheduleSpec(active=active, kind=kind, k0=k0, dur=dur)
+    wired_batch = compile_wiring_recipe(batch, per_unit_specs, auth_schedule=sched)
+    wired_batch.meta["dev_diag_wired"] = True
+    return wired_batch
+
+
+def build_dev_diag_batch(
+    suite_name: str,
+    *,
+    n_units: Optional[int] = None,
+    n_scale: float = 1.0,
+    steps: int = DEFAULT_STEPS,
+    device: str = "cpu",
+    seed: Optional[int] = None,
+) -> ProcessBatch:
+    """Build one fresh, strictly DEV-only `ProcessBatch` for diagnostic suite `suite_name`."""
+    if suite_name not in DEV_DIAG_SUITES:
+        raise KeyError(
+            f"Unknown DEV diagnostic suite {suite_name!r}; available: {', '.join(DEV_DIAG_SUITES)}"
+        )
+    spec = DEV_DIAG_SUITES[suite_name]
+    sd = int(spec.seed if seed is None else seed)
+    viol = _is_forbidden_eval_seed(sd)
+    if viol is not None:
+        raise ValueError(f"ZERO-LEAKAGE VIOLATION for suite {suite_name!r}: {viol}")
+    if float(n_scale) <= 0.0:
+        raise ValueError(f"n_scale must be > 0, got {n_scale}")
+    n = int(n_units) if n_units is not None else max(1, int(round(spec.n_units * float(n_scale))))
+    if n < 1:
+        raise ValueError(f"Resolved n_units must be >= 1, got {n}")
+
+    if spec.kind == "linear_mixed":
+        counts = _stratified_counts(n, len(DEV_LINEAR_MIX_FAMILIES))
+        sub_batches: list[ProcessBatch] = []
+        unit_families: list[str] = []
+        for idx, (fam, cnt) in enumerate(zip(DEV_LINEAR_MIX_FAMILIES, counts)):
+            if cnt <= 0:
+                continue
+            sub_sd = sd + idx
+            sub_viol = _is_forbidden_eval_seed(sub_sd)
+            if sub_viol is not None:
+                raise ValueError(f"ZERO-LEAKAGE VIOLATION in sub-seed {sub_sd}: {sub_viol}")
+            sub_batches.append(
+                PR.build(
+                    cnt,
+                    seed=sub_sd,
+                    dims=spec.dims,
+                    family=fam,
+                    device=device,
+                    permute_slots=True,
+                )
+            )
+            unit_families.extend([fam] * cnt)
+        batch = sub_batches[0] if len(sub_batches) == 1 else PR.concat_batches(sub_batches)
+        batch.meta["unit_families"] = unit_families
+        batch.meta["dev_diag_suite"] = suite_name
+        batch.meta["dev_diag_seed"] = sd
+        return batch
+
+    if spec.kind == "fault_wired":
+        batch = PR.build(
+            n,
+            seed=sd,
+            dims=spec.dims,
+            family="multi_fault_stress",
+            device=device,
+            permute_slots=True,
+        )
+        batch = _attach_dev_fault_wiring(batch, steps=int(steps))
+        batch.meta["unit_families"] = ["multi_fault_stress"] * n
+        batch.meta["dev_diag_suite"] = suite_name
+        batch.meta["dev_diag_seed"] = sd
+        return batch
+
+    if spec.kind == "mech_train6":
+        overlap = sorted(set(spec.plants) & (HFLASH_EVAL_MECH_PLANTS | FROZEN_EVAL_PLANTS))
+        if overlap:
+            raise ValueError(f"ZERO-LEAKAGE VIOLATION: forbidden eval plants in {suite_name!r}: {overlap}")
+        batch = build_mech(
+            n,
+            seed=sd,
+            plants=spec.plants,
+            dims=spec.dims,
+            device=device,
+            permute_slots=True,
+            include_contrib=False,
+            stratified=True,
+        )
+        batch.meta["dev_diag_suite"] = suite_name
+        batch.meta["dev_diag_seed"] = sd
+        return batch
+
+    if spec.kind == "blind_counterfactual":
+        batch = PR.build(
+            n,
+            seed=sd,
+            dims=spec.dims,
+            family="standard_v2",
+            device=device,
+            permute_slots=True,
+        )
+        batch.meta["unpaired"] = True
+        batch.meta["unit_families"] = ["standard_v2_blind"] * n
+        batch.meta["dev_diag_suite"] = suite_name
+        batch.meta["dev_diag_seed"] = sd
+        return batch
+
+    raise ValueError(f"Unsupported suite kind {spec.kind!r}")
+
+
+# ==============================================================================
+# Controller Helpers & Strict Public Boundary Enforcement
+# ==============================================================================
+ControllerOrFactory = Union[PublicController, Callable[[], PublicController]]
+
+
+def _resolve_controller(ctl_or_factory: ControllerOrFactory) -> PublicController:
+    if isinstance(ctl_or_factory, type) or (callable(ctl_or_factory) and not hasattr(ctl_or_factory, "act")):
+        ctl = ctl_or_factory()
+    else:
+        ctl = ctl_or_factory
+    if getattr(ctl, "PRIVILEGED", False):
+        raise PermissionError(
+            f"Controller {type(ctl).__name__} is marked PRIVILEGED=True and cannot run in "
+            "pure-public DEV diagnostic harness."
+        )
+    if not (hasattr(ctl, "reset") and hasattr(ctl, "act")):
+        raise TypeError(
+            f"PublicController must define reset(spec) and act(obs), got {type(ctl).__name__}"
+        )
+    return ctl  # type: ignore[return-value]
+
+
+def _unpermute_mv_tensor(batch: ProcessBatch, tensor: torch.Tensor) -> torch.Tensor:
+    if batch.mv_perm is None:
+        return tensor
+    return unpermute_action(tensor, batch.mv_perm)
+
+
+# ==============================================================================
+# Core Time-Sliced & Event-Aligned Public Rollout Engine
+# ==============================================================================
+def _compute_recovery_metrics(
+    outside_any: torch.Tensor,
+    stopped: torch.Tensor,
+    k_ev: int,
+    steps: int,
+    *,
+    hold_ticks: int = 4,
+) -> dict[str, Any]:
+    """Compute dead-time-safe excursion & recovery ticks starting at `k_ev`."""
+    excursion_idx: Optional[int] = None
+    for k in range(k_ev, steps):
+        if bool(outside_any[k].item()) or bool(stopped[k].item()):
+            excursion_idx = k
+            break
+
+    if excursion_idx is None:
+        return {
+            "excursion_occurred": False,
+            "excursion_tick": None,
+            "recovered": True,
+            "recovery_ticks": 0,
+            "recovery_from_excursion_ticks": 0,
+        }
+
+    # Find earliest tick > excursion_idx where unit stays in-band & alive for sustained `hold_ticks`
+    for k in range(excursion_idx + 1, steps):
+        if bool(stopped[k].item()):
+            return {
+                "excursion_occurred": True,
+                "excursion_tick": int(excursion_idx),
+                "recovered": False,
+                "recovery_ticks": None,
+                "recovery_from_excursion_ticks": None,
+            }
+        req = min(hold_ticks, steps - k)
+        if req >= 1:
+            ok_window = True
+            for kk in range(k, k + req):
+                if bool(outside_any[kk].item()) or bool(stopped[kk].item()):
+                    ok_window = False
+                    break
+            if ok_window:
+                return {
+                    "excursion_occurred": True,
+                    "excursion_tick": int(excursion_idx),
+                    "recovered": True,
+                    "recovery_ticks": int(k - k_ev),
+                    "recovery_from_excursion_ticks": int(k - excursion_idx),
+                }
+
+    return {
+        "excursion_occurred": True,
+        "excursion_tick": int(excursion_idx),
+        "recovered": False,
+        "recovery_ticks": None,
+        "recovery_from_excursion_ticks": None,
+    }
+
+
+def _slice_unit_window_stats(
+    *,
+    eff_loss_u: torch.Tensor,
+    eff_out_u: torch.Tensor,
+    cmd_tv_u: torch.Tensor,
+    act_tv_u: torch.Tensor,
+    act_has_model: bool,
+    active_rows_u: float,
+    start: int,
+    end: int,
+) -> dict[str, Any]:
+    a = max(0, int(start))
+    b = max(a, int(end))
+    n_ticks = b - a
+    if n_ticks <= 0:
+        return {
+            "start_tick": a,
+            "end_tick": b,
+            "n_ticks": 0,
+            "loss": None,
+            "in_band_pct": None,
+            "cmd_tv": None,
+            "actuator_tv": None,
+        }
+    loss_v = float(eff_loss_u[a:b].mean().item())
+    tot_active = float(n_ticks) * float(active_rows_u)
+    in_band: Optional[float] = (
+        100.0 * (1.0 - float(eff_out_u[a:b].sum().item()) / tot_active)
+        if tot_active > 0.0
+        else None
+    )
+    cmd_v = float(cmd_tv_u[a:b].mean().item())
+    act_v: Optional[float] = float(act_tv_u[a:b].mean().item()) if act_has_model else None
+    return {
+        "start_tick": a,
+        "end_tick": b,
+        "n_ticks": n_ticks,
+        "loss": _clean_float(loss_v),
+        "in_band_pct": _clean_float(in_band),
+        "cmd_tv": _clean_float(cmd_v),
+        "actuator_tv": _clean_float(act_v),
+    }
+
+
+def _build_event_slice(
+    *,
+    k_ev: Optional[int],
+    steps: int,
+    eff_loss_u: torch.Tensor,
+    eff_out_u: torch.Tensor,
+    outside_any_u: torch.Tensor,
+    stopped_u: torch.Tensor,
+    cmd_tv_u: torch.Tensor,
+    act_tv_u: torch.Tensor,
+    act_has_model: bool,
+    active_rows_u: float,
+    extra: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    if k_ev is None or k_ev < 0 or k_ev >= steps:
+        out: dict[str, Any] = {
+            "detected": False,
+            "event_tick": None,
+            "pre_32": None,
+            "post_32": None,
+            "post_96": None,
+            "excursion_occurred": False,
+            "excursion_tick": None,
+            "recovered": None,
+            "recovery_ticks": None,
+            "recovery_from_excursion_ticks": None,
+        }
+        if extra:
+            out.update(extra)
+        return out
+
+    pre_32 = _slice_unit_window_stats(
+        eff_loss_u=eff_loss_u,
+        eff_out_u=eff_out_u,
+        cmd_tv_u=cmd_tv_u,
+        act_tv_u=act_tv_u,
+        act_has_model=act_has_model,
+        active_rows_u=active_rows_u,
+        start=max(0, k_ev - 32),
+        end=k_ev,
+    )
+    post_32 = _slice_unit_window_stats(
+        eff_loss_u=eff_loss_u,
+        eff_out_u=eff_out_u,
+        cmd_tv_u=cmd_tv_u,
+        act_tv_u=act_tv_u,
+        act_has_model=act_has_model,
+        active_rows_u=active_rows_u,
+        start=k_ev,
+        end=min(steps, k_ev + 32),
+    )
+    post_96 = _slice_unit_window_stats(
+        eff_loss_u=eff_loss_u,
+        eff_out_u=eff_out_u,
+        cmd_tv_u=cmd_tv_u,
+        act_tv_u=act_tv_u,
+        act_has_model=act_has_model,
+        active_rows_u=active_rows_u,
+        start=k_ev,
+        end=min(steps, k_ev + 96),
+    )
+    rec = _compute_recovery_metrics(outside_any_u, stopped_u, k_ev, steps)
+    out = {
+        "detected": True,
+        "event_tick": int(k_ev),
+        "pre_32": pre_32,
+        "post_32": post_32,
+        "post_96": post_96,
+        **rec,
+    }
+    if extra:
+        out.update(extra)
+    return out
+
+
+def _aggregate_event_summaries(
+    unit_records: Sequence[Mapping[str, Any]],
+    event_keys: Sequence[str] = ("first_disturbance", "first_visible_response", "auth_loss", "auth_recovery"),
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    n_units = len(unit_records)
+    for ek in event_keys:
+        det = [u["events"][ek] for u in unit_records if u["events"][ek]["detected"]]
+        n_det = len(det)
+        if n_det == 0:
+            out[ek] = {
+                "n_detected": 0,
+                "n_units": n_units,
+                "mean_event_tick": None,
+                "pre_32_loss": None,
+                "post_32_loss": None,
+                "post_96_loss": None,
+                "pre_32_cmd_tv": None,
+                "post_32_cmd_tv": None,
+                "post_96_cmd_tv": None,
+                "pre_32_actuator_tv": None,
+                "post_32_actuator_tv": None,
+                "post_96_actuator_tv": None,
+                "recovery_rate_pct": None,
+                "mean_recovery_ticks": None,
+                "median_recovery_ticks": None,
+            }
+            continue
+        rec_flags = [d["recovered"] for d in det if d["recovered"] is not None]
+        rec_ticks = [float(d["recovery_ticks"]) for d in det if d["recovery_ticks"] is not None]
+        entry: dict[str, Any] = {
+            "n_detected": n_det,
+            "n_units": n_units,
+            "mean_event_tick": _clean_float(_mean_finite([float(d["event_tick"]) for d in det])),
+            "pre_32_loss": _clean_float(_mean_finite([d["pre_32"]["loss"] for d in det if d["pre_32"] is not None])),
+            "post_32_loss": _clean_float(_mean_finite([d["post_32"]["loss"] for d in det if d["post_32"] is not None])),
+            "post_96_loss": _clean_float(_mean_finite([d["post_96"]["loss"] for d in det if d["post_96"] is not None])),
+            "pre_32_cmd_tv": _clean_float(_mean_finite([d["pre_32"]["cmd_tv"] for d in det if d["pre_32"] is not None])),
+            "post_32_cmd_tv": _clean_float(_mean_finite([d["post_32"]["cmd_tv"] for d in det if d["post_32"] is not None])),
+            "post_96_cmd_tv": _clean_float(_mean_finite([d["post_96"]["cmd_tv"] for d in det if d["post_96"] is not None])),
+            "pre_32_actuator_tv": _clean_float(
+                _mean_finite([d["pre_32"]["actuator_tv"] for d in det if d["pre_32"] is not None])
+            ),
+            "post_32_actuator_tv": _clean_float(
+                _mean_finite([d["post_32"]["actuator_tv"] for d in det if d["post_32"] is not None])
+            ),
+            "post_96_actuator_tv": _clean_float(
+                _mean_finite([d["post_96"]["actuator_tv"] for d in det if d["post_96"] is not None])
+            ),
+            "recovery_rate_pct": _clean_float(
+                100.0 * sum(1.0 for r in rec_flags if r) / float(len(rec_flags)) if rec_flags else None
+            ),
+            "mean_recovery_ticks": _clean_float(_mean_finite(rec_ticks)),
+            "median_recovery_ticks": _clean_float(_quantile_finite(rec_ticks, 0.5)),
+        }
+        if ek == "first_visible_response":
+            lags = [float(d["lag_from_disturbance_ticks"]) for d in det if d.get("lag_from_disturbance_ticks") is not None]
+            entry["mean_lag_from_disturbance_ticks"] = _clean_float(_mean_finite(lags))
+        out[ek] = entry
+    return out
+
+
+# ==============================================================================
+# Equal-Action-Budget 4-Arm Blind Counterfactual (`dev-blind-12x5`)
+# ==============================================================================
+def _build_orthogonal_probe_schedule(
+    batch: ProcessBatch,
+    *,
+    probe_steps: int,
+    amp: float = 0.25,
+) -> torch.Tensor:
+    """Construct a deterministic zero-sum orthogonal bounded probe `(T_probe, B, nmv)` in public MV order.
+
+    Uses Sylvester-Hadamard zero-sum low-excursion rows (exact pairwise orthogonality and zero net
+    displacement over `2^p` ticks) masked strictly by public `mv_mask` (zero privileged info!).
+    """
+    t_p = int(probe_steps)
+    if t_p < 2:
+        raise ValueError(f"probe_steps must be >= 2, got {t_p}")
+    amp_f = float(amp)
+    if not (math.isfinite(amp_f) and 0.0 < amp_f <= 1.0):
+        raise ValueError(f"probe amp must be in (0, 1], got {amp}")
+
+    n, nmv = batch.n, batch.nmv
+    dev = batch.device
+    dt = batch.dtype
+
+    # Largest power-of-2 block <= t_p so every channel has exact zero sum and orthogonality
+    pow2 = 1
+    while pow2 * 2 <= t_p:
+        pow2 *= 2
+    H = torch.ones((1, 1), dtype=torch.float64)
+    while H.shape[0] < pow2:
+        H = torch.cat((torch.cat((H, H), dim=1), torch.cat((H, -H), dim=1)), dim=0)
+
+    # Order non-DC rows (1..pow2-1) preferring pulse width 2..4 ticks (excursion ~2..4, low transitions)
+    row_meta: list[tuple[float, int, int]] = []
+    for r in range(1, pow2):
+        v = H[r]
+        exc = float(v.cumsum(0).abs().max().item())
+        trans = int((v[1:] != v[:-1]).sum().item())
+        row_meta.append((abs(exc - 2.5), trans, r))
+    row_meta.sort()
+    ordered_rows = [H[r] for _, _, r in row_meta]
+
+    # Public mv_mask in permuted public slot order
+    st0 = reset(batch, calm=True)
+    obs0 = observe(batch, st0, 0, unpaired=True)
+    mv_mask_pub = obs0["mv_mask"].to(device="cpu", dtype=torch.float64)
+    if mv_mask_pub.ndim == 1:
+        mv_mask_pub = mv_mask_pub.unsqueeze(0)
+
+    sched = torch.zeros((t_p, n, nmv), dtype=torch.float64)
+    for u in range(n):
+        active_cols = [j for j in range(nmv) if float(mv_mask_pub[u, j].item()) > 0.5]
+        for rank, j in enumerate(active_cols):
+            code = ordered_rows[rank % len(ordered_rows)]
+            sched[:pow2, u, j] = amp_f * code
+    return sched.to(device=dev, dtype=dt)
+
+
+@torch.no_grad()
+def _generate_blind_prehistory(
+    batch: ProcessBatch,
+    *,
+    prehistory_steps: int,
+    probe_amp: float,
+    units: Literal["normalized", "physical"] = "normalized",
+    obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
+) -> dict[str, Any]:
+    """Generate authentic segment-0 causal prehistory and sign-swapped cross-unit permuted counterfactual.
+
+    Uses `batch.freeze_at(0)` (strictly segment-0 commissioning physics, ZERO future `k > 0`
+    disturbance/setpoint leakage) driven by balanced zero-sum orthogonal excitation so the plant
+    returns near rest at handover while revealing authentic plant gain signs, coupling, and delays.
+    """
+    n_pre = int(prehistory_steps)
+    b_pre = batch.freeze_at(0)
+    probe = _build_orthogonal_probe_schedule(b_pre, probe_steps=n_pre, amp=probe_amp)
+
+    st = reset(b_pre, calm=True)
+    mvm_f = (b_pre.c["mvm"] > 0).to(device=b_pre.device, dtype=torch.float64)
+    active_mvs = mvm_f.sum(dim=-1).clamp_min(1.0)
+    slew_b = b_pre.c["slew"].to(device=b_pre.device, dtype=torch.float64).clamp_min(1e-12)
+
+    real_seq: list[tuple[Obs, torch.Tensor]] = []
+    cmd_tv_steps: list[torch.Tensor] = []
+    act_tv_steps: list[torch.Tensor] = []
+
+    for k in range(n_pre):
+        obs_k = observe(b_pre, st, k, units=units, unpaired=True, obs_version=obs_version)
+        act_k = probe[k].clone()
+        real_seq.append((obs_k, act_k))
+
+        u_before = st.u.to(torch.float64)
+        xv_before = st.xv.to(torch.float64)
+        st, _ = step(b_pre, st, act_k, k, guard_mode="adaptive", calm=True, unpermute=True)
+        du = ((st.u.to(torch.float64) - u_before).abs() / slew_b) * mvm_f
+        dxv = ((st.xv.to(torch.float64) - xv_before).abs() / slew_b) * mvm_f
+        cmd_tv_steps.append(du.sum(dim=-1) / active_mvs)
+        act_tv_steps.append(dxv.sum(dim=-1) / active_mvs)
+
+    # Build sign-swapped + cross-unit permuted prehistory with identical action norm & valid unit bounds.
+    # For unit i, donor unit src = (i + 1) % n provides normalized response dy_src; applying -dy_src
+    # anchored onto unit i's (y0_i, band_i) preserves exact schema/bounds while falsifying plant identity
+    # (works even when n == 1 via sign inversion!).
+    n = batch.n
+    donor_idx = torch.tensor([(i + 1) % n for i in range(n)], dtype=torch.long, device=batch.device)
+    obs0 = real_seq[0][0]
+    y0_all = obs0["cv_value"].clone()
+    band0_all = obs0["cv_band"].clamp_min(1e-9).clone()
+    u0_all = obs0["mv_pos"].clone()
+    slew0_all = obs0["mv_slew"].clamp_min(1e-9).clone()
+
+    perm_seq: list[tuple[Obs, torch.Tensor]] = []
+    for obs_k, act_k in real_seq:
+        p_obs: dict[str, Any] = {
+            key: (val.clone() if isinstance(val, torch.Tensor) else val)
+            for key, val in obs_k.items()
+        }
+        cv_m = obs_k["cv_mask"]
+        mv_m = obs_k["mv_mask"]
+
+        dy_src = ((obs_k["cv_value"] - y0_all) / band0_all)[donor_idx]
+        dy_prev_src = ((obs_k["cv_prev"] - y0_all) / band0_all)[donor_idx]
+        p_obs["cv_value"] = (y0_all - dy_src * band0_all) * cv_m
+        p_obs["cv_prev"] = (y0_all - dy_prev_src * band0_all) * cv_m
+
+        du_src = ((obs_k["mv_pos"] - u0_all) / slew0_all)[donor_idx]
+        du_prev_src = ((obs_k["mv_prev_pos"] - u0_all) / slew0_all)[donor_idx]
+        mv_lo = obs_k["mv_lo"]
+        mv_hi = obs_k["mv_hi"]
+        p_obs["mv_pos"] = torch.minimum(torch.maximum(u0_all + du_src * slew0_all, mv_lo), mv_hi) * mv_m
+        p_obs["mv_prev_pos"] = torch.minimum(torch.maximum(u0_all + du_prev_src * slew0_all, mv_lo), mv_hi) * mv_m
+        if "mv_achieved" in p_obs and p_obs["mv_achieved"] is not None:
+            p_obs["mv_achieved"] = p_obs["mv_pos"].clone()
+        if "mv_prev_achieved" in p_obs and p_obs["mv_prev_achieved"] is not None:
+            p_obs["mv_prev_achieved"] = p_obs["mv_prev_pos"].clone()
+
+        perm_act = act_k[donor_idx] * mv_m
+        perm_seq.append((p_obs, perm_act))  # type: ignore[arg-type]
+
+    pre_cmd_tv_u = torch.stack(cmd_tv_steps, dim=0).mean(dim=0)
+    pre_act_tv_u = torch.stack(act_tv_steps, dim=0).mean(dim=0)
+    return {
+        "real_seq": real_seq,
+        "permuted_seq": perm_seq,
+        "prehistory_steps": n_pre,
+        "prehistory_cmd_tv": float(pre_cmd_tv_u.mean().item()),
+        "prehistory_actuator_tv": float(pre_act_tv_u.mean().item()),
+        "prehistory_cmd_tv_per_unit": pre_cmd_tv_u.detach().cpu().tolist(),
+        "prehistory_actuator_tv_per_unit": pre_act_tv_u.detach().cpu().tolist(),
+    }
+
+
+def _run_sliced_with_extra_split(
+    batch: ProcessBatch,
+    ctl_or_factory: ControllerOrFactory,
+    *,
+    steps: int,
+    split_tick: int,
+    units: Literal["normalized", "physical"],
+    unpaired: bool,
+    obs_version: Literal["v1", "v2", "v3"],
+    calm: bool,
+    prehistory: Optional[Sequence[tuple[Obs, torch.Tensor]]],
+    probe_schedule: Optional[torch.Tensor],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run one single pass returning `(standard_sliced_result, probe_vs_post_split)` with zero double-rollout."""
+    ctl = _resolve_controller(ctl_or_factory)
+    eff_unpaired = bool(unpaired or batch.meta.get("unpaired", False))
+    res = _run_sliced_rollout_core(
+        batch,
+        ctl,
+        steps=int(steps),
+        units=units,
+        unpaired=eff_unpaired,
+        obs_version=obs_version,
+        calm=calm,
+        prehistory=prehistory,
+        probe_schedule=probe_schedule,
+        split_tick=split_tick,
+    )
+    split_info = res.pop("_split_info")
+    return res, split_info
+
+
+def _finalize_blind_arms(
+    *,
+    batch: ProcessBatch,
+    ctl_or_factory: ControllerOrFactory,
+    n_steps: int,
+    eff_probe_steps: int,
+    probe_amp: float,
+    pre_bundle: dict[str, Any],
+    in_ep_probe: torch.Tensor,
+    units: Literal["normalized", "physical"],
+    obs_version: Literal["v1", "v2", "v3"],
+    calm: bool,
+) -> dict[str, Any]:
+    arm_configs: list[tuple[str, Optional[Sequence[tuple[Obs, torch.Tensor]]], Optional[torch.Tensor], bool]] = [
+        ("real_history", pre_bundle["real_seq"], None, True),
+        ("permuted_history", pre_bundle["permuted_seq"], None, True),
+        ("no_probe", None, None, False),
+        ("allow_probe", None, in_ep_probe, False),
+    ]
+
+    arms: dict[str, dict[str, Any]] = {}
+    budget_table: dict[str, dict[str, Any]] = {}
+    pre_steps = int(pre_bundle["prehistory_steps"])
+    pre_cmd_tv = float(pre_bundle["prehistory_cmd_tv"])
+    pre_act_tv = float(pre_bundle["prehistory_actuator_tv"])
+
+    for arm_name, pre_seq, p_sched, uses_pre in arm_configs:
+        arm_res, split_info = _run_sliced_with_extra_split(
+            batch,
+            ctl_or_factory,
+            steps=n_steps,
+            split_tick=eff_probe_steps,
+            units=units,
+            unpaired=True,
+            obs_version=obs_version,
+            calm=calm,
+            prehistory=pre_seq,
+            probe_schedule=p_sched,
+        )
+        full_lbl = arm_res["full_window_label"]
+        full_w = arm_res["windows"][full_lbl]
+        arm_cmd_tv = float(full_w["cmd_tv"]) if full_w["cmd_tv"] is not None else 0.0
+        arm_act_tv = float(full_w["actuator_tv"]) if full_w["actuator_tv"] is not None else 0.0
+        arm_pre_cmd = pre_cmd_tv if uses_pre else 0.0
+        arm_pre_act = pre_act_tv if uses_pre else 0.0
+
+        arm_res["arm"] = arm_name
+        arm_res["probe_window"] = split_info["probe_window"]
+        arm_res["post_probe_window"] = split_info["post_probe_window"]
+        arm_res["prehistory_steps"] = pre_steps if uses_pre else 0
+        arm_res["prehistory_cmd_tv"] = _clean_float(arm_pre_cmd)
+        arm_res["prehistory_actuator_tv"] = _clean_float(arm_pre_act)
+        arms[arm_name] = arm_res
+
+        budget_table[arm_name] = {
+            "full_horizon_mean_loss": full_w["mean_loss"],
+            "full_horizon_scored_loss": full_w["mean_scored_loss"],
+            "full_horizon_cumulative_cost": arm_res["full_horizon_cumulative_cost"],
+            "in_band_pct": full_w["in_band_pct"],
+            "safe_pct": full_w["safe_pct"],
+            "terminated_units": full_w["terminated_units"],
+            "cmd_tv": full_w["cmd_tv"],
+            "actuator_tv": full_w["actuator_tv"],
+            "cumulative_cmd_travel": _clean_float(arm_cmd_tv * float(n_steps)),
+            "cumulative_actuator_travel": _clean_float(arm_act_tv * float(n_steps)),
+            "probe_window_mean_loss": split_info["probe_window"]["mean_loss"],
+            "probe_window_cmd_tv": split_info["probe_window"]["cmd_tv"],
+            "probe_window_actuator_tv": split_info["probe_window"]["actuator_tv"],
+            "post_probe_mean_loss": split_info["post_probe_window"]["mean_loss"],
+            "post_probe_cmd_tv": split_info["post_probe_window"]["cmd_tv"],
+            "post_probe_actuator_tv": split_info["post_probe_window"]["actuator_tv"],
+            "prehistory_steps": pre_steps if uses_pre else 0,
+            "prehistory_cmd_tv": _clean_float(arm_pre_cmd),
+            "prehistory_actuator_tv": _clean_float(arm_pre_act),
+            "total_cumulative_cmd_travel_incl_prehistory": _clean_float(
+                arm_cmd_tv * float(n_steps) + arm_pre_cmd * float(pre_steps if uses_pre else 0)
+            ),
+            "total_cumulative_actuator_travel_incl_prehistory": _clean_float(
+                arm_act_tv * float(n_steps) + arm_pre_act * float(pre_steps if uses_pre else 0)
+            ),
+        }
+
+    def _diff(a: Optional[float], b: Optional[float]) -> Optional[float]:
+        if a is None or b is None:
+            return None
+        return _clean_float(float(a) - float(b))
+
+    b_real = budget_table["real_history"]
+    b_perm = budget_table["permuted_history"]
+    b_nop = budget_table["no_probe"]
+    b_prb = budget_table["allow_probe"]
+
+    equal_budget_check = {
+        "arms_full_horizon_scored": True,
+        "probe_cost_hidden": False,
+        "probe_steps": eff_probe_steps,
+        "probe_amp": float(probe_amp),
+        "prehistory_steps": pre_steps,
+        "arms": budget_table,
+        "diagnostics": {
+            "history_usage_loss_delta": _diff(b_perm["full_horizon_mean_loss"], b_real["full_horizon_mean_loss"]),
+            "history_usage_cum_cost_delta": _diff(
+                b_perm["full_horizon_cumulative_cost"], b_real["full_horizon_cumulative_cost"]
+            ),
+            "symmetry_break_loss_delta": _diff(b_nop["full_horizon_mean_loss"], b_prb["full_horizon_mean_loss"]),
+            "symmetry_break_cum_cost_delta": _diff(
+                b_nop["full_horizon_cumulative_cost"], b_prb["full_horizon_cumulative_cost"]
+            ),
+            "probe_window_loss_overhead": _diff(b_prb["probe_window_mean_loss"], b_nop["probe_window_mean_loss"]),
+            "probe_window_cmd_tv_overhead": _diff(b_prb["probe_window_cmd_tv"], b_nop["probe_window_cmd_tv"]),
+            "probe_window_actuator_tv_overhead": _diff(
+                b_prb["probe_window_actuator_tv"], b_nop["probe_window_actuator_tv"]
+            ),
+            "full_horizon_cmd_tv_delta_allow_vs_no_probe": _diff(b_prb["cmd_tv"], b_nop["cmd_tv"]),
+            "full_horizon_actuator_tv_delta_allow_vs_no_probe": _diff(b_prb["actuator_tv"], b_nop["actuator_tv"]),
+        },
+    }
+
+    return {
+        "suite": "dev-blind-12x5",
+        "kind": "blind_counterfactual",
+        "n_units": batch.n,
+        "dims": list(batch.dims[:4]),
+        "steps": n_steps,
+        "prior": "none",
+        "unpaired": True,
+        "probe_steps": eff_probe_steps,
+        "probe_amp": float(probe_amp),
+        "prehistory_steps": pre_steps,
+        "equal_budget_check": equal_budget_check,
+        "arms": arms,
+    }
+
+
+# Replace `run_blind_counterfactual_suite` body cleanly so it calls `_finalize_blind_arms` directly in ONE pass!
+@torch.no_grad()
+def _run_sliced_rollout_core(
+    batch: ProcessBatch,
+    ctl: PublicController,
+    *,
+    steps: int,
+    units: Literal["normalized", "physical"],
+    unpaired: bool,
+    obs_version: Literal["v1", "v2", "v3"],
+    calm: bool,
+    prehistory: Optional[Sequence[tuple[Obs, torch.Tensor]]],
+    probe_schedule: Optional[torch.Tensor],
+    split_tick: Optional[int] = None,
+    probe_mode: Literal["external_override", "additive"] = "external_override",
+) -> dict[str, Any]:
+    """Single-pass core rollout engine shared by standard suites and blind counterfactual arms."""
+    n_steps = int(steps)
+    four_windows, full_window = resolve_time_windows(n_steps)
+    eff_unpaired = bool(unpaired or batch.meta.get("unpaired", False))
+    n, ncv, nmv = batch.n, batch.ncv, batch.nmv
+    dev = batch.device
+    is_wired = batch.wiring_spec is not None
+
+    spec: PublicSpec = batch.public_spec(units=units, unpaired=eff_unpaired)
+    st: SimState = reset(batch, calm=calm)
+    ctl.reset(spec)
+
+    last_pre_obs: Optional[Obs] = None
+    if prehistory is not None:
+        has_ext_hook = callable(getattr(ctl, "observe_external_step", None))
+        for pre_obs, pre_act in prehistory:
+            if has_ext_hook:
+                ctl.observe_external_step(pre_obs, pre_act)
+            else:
+                _ = ctl.act(pre_obs)
+            last_pre_obs = pre_obs
+
+    mvm_b = (batch.c["mvm"] > 0).to(dev)
+    active_mvs_per_unit = mvm_b.to(torch.float64).sum(dim=-1).clamp_min(1.0)
+    slew_b = batch.c["slew"].to(device=dev, dtype=torch.float64).clamp_min(1e-12)
+    prc_b = ((batch.c["trk"] + batch.c["zon"]) > 0).to(dev)
+    active_rows = (batch.c["trk"] + batch.c["zon"]).sum(dim=-1).to(device=dev, dtype=torch.float64)
+    band_b = batch.c["bandf"].to(device=dev, dtype=torch.float64).clamp_min(1e-12)
+    k_first_b = batch.k_first.to(device=dev, dtype=torch.long)
+
+    if is_wired:
+        assert batch.wiring_spec is not None
+        role_id = batch.wiring_spec.role_id.to(dev)
+        sp_modeled = mvm_b & ((role_id == ROLE_OUTER_PI_SP) | (role_id == ROLE_BUILT_IN_SP))
+        drv_modeled = mvm_b & ((role_id == ROLE_DIRECT_ACTUATOR) | (role_id == ROLE_OUTER_PI_SP))
+        act_modeled = mvm_b & ((role_id == ROLE_DIRECT_ACTUATOR) | (role_id == ROLE_OUTER_PI_SP))
+        is_outer_b = mvm_b & (role_id == ROLE_OUTER_PI_SP)
+        is_builtin_b = mvm_b & (role_id == ROLE_BUILT_IN_SP)
+        is_direct_b = mvm_b & (role_id == ROLE_DIRECT_ACTUATOR)
+    else:
+        role_id = None
+        sp_modeled = None
+        drv_modeled = None
+        act_modeled = mvm_b
+        is_outer_b = None
+        is_builtin_b = None
+        is_direct_b = None
+
+    act_modeled_cnt = act_modeled.to(torch.float64).sum(dim=-1)
+    unit_has_act_model = act_modeled_cnt > 0.5
+
+    eff_loss_t = torch.zeros((n_steps, n), dtype=torch.float64, device=dev)
+    eff_out_t = torch.zeros((n_steps, n), dtype=torch.float64, device=dev)
+    outside_any_t = torch.zeros((n_steps, n), dtype=torch.bool, device=dev)
+    stopped_t = torch.zeros((n_steps, n), dtype=torch.bool, device=dev)
+    cmd_tv_t = torch.zeros((n_steps, n), dtype=torch.float64, device=dev)
+    act_tv_t = torch.zeros((n_steps, n), dtype=torch.float64, device=dev)
+
+    if is_wired:
+        sp_tv_port_t: Optional[torch.Tensor] = torch.zeros((n_steps, n, nmv), dtype=torch.float64, device=dev)
+        drv_tv_port_t: Optional[torch.Tensor] = torch.zeros((n_steps, n, nmv), dtype=torch.float64, device=dev)
+        act_tv_port_t: Optional[torch.Tensor] = torch.zeros((n_steps, n, nmv), dtype=torch.float64, device=dev)
+    else:
+        sp_tv_port_t = drv_tv_port_t = act_tv_port_t = None
+
+    yt_init = st.yt.to(device=dev, dtype=torch.float64).clone()
+    target_init = st.target.to(device=dev, dtype=torch.float64).clone()
+    d_init = st.d.to(device=dev, dtype=torch.float64).clone()
+    seg0 = torch.full((n,), batch.s0, dtype=torch.long, device=dev)
+    dlev0 = batch.params(seg0)["dlev"].to(device=dev, dtype=torch.float64) if batch.ndq > 0 else None
+
+    yt_hist = torch.zeros((n_steps, n, ncv), dtype=torch.float64, device=dev)
+    target_step_hit = torch.zeros((n_steps, n), dtype=torch.bool, device=dev)
+    dlev_step_hit = torch.zeros((n_steps, n), dtype=torch.bool, device=dev)
+    d_dev_hit = torch.zeros((n_steps, n), dtype=torch.bool, device=dev)
+    auth_hist = torch.zeros((n_steps, n, nmv), dtype=torch.bool, device=dev)
+
+    stopped_run = torch.zeros((n,), dtype=torch.bool, device=dev)
+    first_trip_tick = torch.full((n,), -1, dtype=torch.long, device=dev)
+    first_fail_tick = torch.full((n,), -1, dtype=torch.long, device=dev)
+    first_stop_tick = torch.full((n,), -1, dtype=torch.long, device=dev)
+
+    probe_len = int(probe_schedule.shape[0]) if probe_schedule is not None else 0
+    probe_dev = probe_schedule.to(device=dev, dtype=batch.dtype) if probe_schedule is not None else None
+    has_ext_hook = callable(getattr(ctl, "observe_external_step", None))
+
+    for k in range(n_steps):
+        obs = observe(batch, st, k, units=units, unpaired=eff_unpaired, obs_version=obs_version)
+        if k == 0 and last_pre_obs is not None:
+            # Preserve exact cross-tick handover continuity (`obs[0].prev == prehistory[-1].curr`)
+            # so fixed-initial-frame normalized/physical controllers never incur a phantom frame jump.
+            obs_h: dict[str, Any] = dict(obs)
+            obs_h["mv_prev_pos"] = last_pre_obs["mv_pos"]
+            obs_h["cv_prev"] = last_pre_obs["cv_value"]
+            obs_h["cv_prev_target"] = last_pre_obs["cv_target"]
+            if "mv_prev_achieved" in obs_h and obs_h["mv_prev_achieved"] is not None and last_pre_obs.get("mv_achieved") is not None:
+                obs_h["mv_prev_achieved"] = last_pre_obs["mv_achieved"]
+            obs = obs_h  # type: ignore[assignment]
+        if "mv_write_auth" in obs and obs["mv_write_auth"] is not None:
+            wa_pub = obs["mv_write_auth"]
+            wa_t = wa_pub if isinstance(wa_pub, torch.Tensor) else torch.as_tensor(wa_pub)
+            wa_t = wa_t.to(device=dev)
+            if wa_t.ndim == 1:
+                wa_t = wa_t.unsqueeze(0)
+            auth_hist[k] = (_unpermute_mv_tensor(batch, wa_t) > 0.5) & mvm_b
+        else:
+            auth_hist[k] = mvm_b
+
+        tgt_now = st.target.to(device=dev, dtype=torch.float64)
+        target_step_hit[k] = (((tgt_now - target_init).abs() > (1e-6 * band_b)) & prc_b).any(dim=-1)
+        if dlev0 is not None:
+            dlev_k = batch.params(batch.seg_at(k), k)["dlev"].to(device=dev, dtype=torch.float64)
+            dlev_step_hit[k] = ((dlev_k - dlev0).abs() > 1e-6).any(dim=-1)
+
+        if probe_dev is not None and k < probe_len:
+            p_k = probe_dev[k]
+            if probe_mode == "external_override" and has_ext_hook:
+                ctl.observe_external_step(obs, p_k)
+                raw_a = p_k
+            else:
+                ctl_a = _normalize_action(ctl.act(obs), n, nmv, dev, batch.dtype)
+                raw_a = (ctl_a + p_k).clamp(-1.0, 1.0)
+        else:
+            raw_a = ctl.act(obs)
+
+        a = _normalize_action(raw_a, n, nmv, dev, batch.dtype)
+        bad_action = ~torch.isfinite(a).all(dim=-1)
+
+        u_before = st.u.to(device=dev, dtype=torch.float64)
+        xv_before = st.xv.to(device=dev, dtype=torch.float64)
+        if is_wired and st.wiring_state is not None:
+            sp_before = st.wiring_state.effective_sp.to(device=dev, dtype=torch.float64)
+            drv_before = st.wiring_state.drive_cmd.to(device=dev, dtype=torch.float64)
+            act_before = st.wiring_state.actual_pos.to(device=dev, dtype=torch.float64)
+        else:
+            sp_before = drv_before = act_before = None
+
+        st, out = step(batch, st, a, k, guard_mode="adaptive", calm=calm, unpermute=True)
+
+        fail_k = bad_action | out.fail | (~torch.isfinite(out.loss))
+        trip_k = out.trip
+        ev_k = fail_k | trip_k
+
+        first_fail_tick = torch.where((first_fail_tick < 0) & fail_k, torch.full_like(first_fail_tick, k), first_fail_tick)
+        first_trip_tick = torch.where((first_trip_tick < 0) & trip_k, torch.full_like(first_trip_tick, k), first_trip_tick)
+        first_stop_tick = torch.where((first_stop_tick < 0) & ev_k, torch.full_like(first_stop_tick, k), first_stop_tick)
+
+        stopped_run = stopped_run | ev_k
+        stopped_t[k] = stopped_run
+
+        loss64 = out.loss.to(device=dev, dtype=torch.float64).nan_to_num(L_FAIL, L_FAIL, L_FAIL).clamp(0.0, L_FAIL)
+        eff_loss_t[k] = torch.where(stopped_run, torch.full_like(loss64, L_FAIL), loss64)
+        out_cnt_k = out.outside.to(device=dev, dtype=torch.float64).sum(dim=-1)
+        eff_out_t[k] = torch.where(stopped_run, active_rows, out_cnt_k)
+        outside_any_t[k] = stopped_run | (out_cnt_k > 0.5)
+
+        alive_f = (~stopped_run).to(torch.float64)
+        if is_wired and st.wiring_state is not None:
+            assert sp_before is not None and drv_before is not None and act_before is not None
+            assert sp_modeled is not None and drv_modeled is not None
+            assert is_outer_b is not None and is_builtin_b is not None and is_direct_b is not None
+            assert sp_tv_port_t is not None and drv_tv_port_t is not None and act_tv_port_t is not None
+
+            sp_after = st.wiring_state.effective_sp.to(device=dev, dtype=torch.float64)
+            drv_after = st.wiring_state.drive_cmd.to(device=dev, dtype=torch.float64)
+            act_after = st.wiring_state.actual_pos.to(device=dev, dtype=torch.float64)
+            u_after = st.u.to(device=dev, dtype=torch.float64)
+
+            dsp_norm = ((sp_after - sp_before).abs() / slew_b) * sp_modeled.to(torch.float64) * alive_f[:, None]
+            ddrv_norm = ((drv_after - drv_before).abs() / slew_b) * drv_modeled.to(torch.float64) * alive_f[:, None]
+            dact_norm = ((act_after - act_before).abs() / slew_b) * act_modeled.to(torch.float64) * alive_f[:, None]
+            du_fallback = ((u_after - u_before).abs() / slew_b) * mvm_b.to(torch.float64) * alive_f[:, None]
+            dcmd_norm = torch.where(
+                is_outer_b | is_builtin_b, dsp_norm, torch.where(is_direct_b, ddrv_norm, du_fallback)
+            )
+            sp_tv_port_t[k] = dsp_norm
+            drv_tv_port_t[k] = ddrv_norm
+            act_tv_port_t[k] = dact_norm
+            cmd_tv_t[k] = dcmd_norm.sum(dim=-1) / active_mvs_per_unit
+            act_tv_t[k] = torch.where(
+                unit_has_act_model,
+                dact_norm.sum(dim=-1) / act_modeled_cnt.clamp_min(1.0),
+                torch.zeros_like(active_mvs_per_unit),
+            )
+        else:
+            du_norm = ((st.u.to(device=dev, dtype=torch.float64) - u_before).abs() / slew_b) * mvm_b.to(torch.float64)
+            dxv_norm = ((st.xv.to(device=dev, dtype=torch.float64) - xv_before).abs() / slew_b) * mvm_b.to(torch.float64)
+            cmd_tv_t[k] = (du_norm.sum(dim=-1) / active_mvs_per_unit) * alive_f
+            act_tv_t[k] = (dxv_norm.sum(dim=-1) / active_mvs_per_unit) * alive_f
+
+        yt_hist[k] = st.yt.to(device=dev, dtype=torch.float64)
+        if batch.ndq > 0:
+            d_dev_hit[k] = ((st.d.to(device=dev, dtype=torch.float64) - d_init).abs() > 0.15).any(dim=-1)
+
+    eff_loss_c = eff_loss_t.detach().cpu()
+    eff_out_c = eff_out_t.detach().cpu()
+    outside_any_c = outside_any_t.detach().cpu()
+    stopped_c = stopped_t.detach().cpu()
+    cmd_tv_c = cmd_tv_t.detach().cpu()
+    act_tv_c = act_tv_t.detach().cpu()
+    yt_init_c = yt_init.detach().cpu()
+    yt_hist_c = yt_hist.detach().cpu()
+    target_step_c = target_step_hit.detach().cpu()
+    dlev_step_c = dlev_step_hit.detach().cpu()
+    d_dev_c = d_dev_hit.detach().cpu()
+    auth_hist_c = auth_hist.detach().cpu()
+    prc_c = prc_b.detach().cpu()
+    band_c = band_b.detach().cpu()
+    active_rows_c = active_rows.detach().cpu()
+    k_first_c = k_first_b.detach().cpu()
+    first_trip_c = first_trip_tick.detach().cpu()
+    first_fail_c = first_fail_tick.detach().cpu()
+    first_stop_c = first_stop_tick.detach().cpu()
+    unit_has_act_c = unit_has_act_model.detach().cpu()
+    mvm_c = mvm_b.detach().cpu()
+
+    if is_wired:
+        assert role_id is not None and sp_modeled is not None and drv_modeled is not None
+        assert sp_tv_port_t is not None and drv_tv_port_t is not None and act_tv_port_t is not None
+        role_id_c = role_id.detach().cpu()
+        sp_mod_c = sp_modeled.detach().cpu()
+        drv_mod_c = drv_modeled.detach().cpu()
+        act_mod_c = act_modeled.detach().cpu()
+        sp_port_c = sp_tv_port_t.detach().cpu()
+        drv_port_c = drv_tv_port_t.detach().cpu()
+        act_port_c = act_tv_port_t.detach().cpu()
+    else:
+        role_id_c = sp_mod_c = drv_mod_c = act_mod_c = None
+        sp_port_c = drv_port_c = act_port_c = None
+
+    sched_k0_zero = torch.zeros((n,), dtype=torch.bool)
+    if is_wired and batch.wiring_spec is not None and batch.wiring_spec.auth_schedule is not None:
+        rev0, man0 = batch.wiring_spec.auth_schedule.state_at(0)
+        sched_k0_zero = ((rev0 | man0).detach().cpu() & mvm_c).any(dim=-1)
+
+    fault_k0_c = torch.full((n,), -1, dtype=torch.long)
+    if batch.faults is not None and batch.faults.n_slots > 0:
+        f_act = batch.faults.active.detach().cpu()
+        f_k0 = batch.faults.k0.detach().cpu()
+        f_min = torch.where(f_act, f_k0, torch.full_like(f_k0, n_steps + 1)).amin(dim=1)
+        fault_k0_c = torch.where(f_min < n_steps, f_min, torch.full_like(f_min, -1))
+
+    plant_names = batch.meta.get("plant_names")
+    unit_families = batch.meta.get("unit_families")
+    all_windows = list(four_windows) + [full_window]
+
+    unit_records: list[dict[str, Any]] = []
+    for u in range(n):
+        ar_u = float(active_rows_c[u].item())
+        kf_u = int(k_first_c[u].item())
+        ftrip_u = int(first_trip_c[u].item())
+        ffail_u = int(first_fail_c[u].item())
+        fstop_u = int(first_stop_c[u].item())
+        has_act_u = bool(unit_has_act_c[u].item())
+
+        win_dict: dict[str, dict[str, Any]] = {}
+        for slot, label, a, b in all_windows:
+            base = _slice_unit_window_stats(
+                eff_loss_u=eff_loss_c[:, u],
+                eff_out_u=eff_out_c[:, u],
+                cmd_tv_u=cmd_tv_c[:, u],
+                act_tv_u=act_tv_c[:, u],
+                act_has_model=has_act_u,
+                active_rows_u=ar_u,
+                start=a,
+                end=b,
+            )
+            sc_a = max(a, kf_u)
+            if sc_a < b:
+                sc_loss: Optional[float] = float(eff_loss_c[sc_a:b, u].mean().item())
+                sc_tot_act = float(b - sc_a) * ar_u
+                sc_in_band: Optional[float] = (
+                    100.0 * (1.0 - float(eff_out_c[sc_a:b, u].sum().item()) / sc_tot_act)
+                    if sc_tot_act > 0.0
+                    else None
+                )
+            else:
+                sc_loss = float(L_FAIL) if (slot == "full" and fstop_u >= 0) else None
+                sc_in_band = None
+
+            w_entry: dict[str, Any] = {
+                "slot": slot,
+                "label": label,
+                "start_tick": a,
+                "end_tick": b,
+                "n_ticks": b - a,
+                "loss": base["loss"],
+                "scored_loss": _clean_float(sc_loss),
+                "in_band_pct": base["in_band_pct"],
+                "scored_in_band_pct": _clean_float(sc_in_band),
+                "terminated": bool(stopped_c[a:b, u].any().item()),
+                "terminated_in_window": (fstop_u >= a) and (fstop_u < b),
+                "first_trip_tick": None if ftrip_u < 0 else ftrip_u,
+                "first_fail_tick": None if ffail_u < 0 else ffail_u,
+                "first_stop_tick": None if fstop_u < 0 else fstop_u,
+                "cmd_tv": base["cmd_tv"],
+                "actuator_tv": base["actuator_tv"],
+            }
+            if is_wired:
+                assert role_id_c is not None and sp_mod_c is not None and drv_mod_c is not None and act_mod_c is not None
+                assert sp_port_c is not None and drv_port_c is not None and act_port_c is not None
+                ports_list: list[dict[str, Any]] = []
+                sp_vals: list[float] = []
+                drv_vals: list[float] = []
+                act_vals: list[float] = []
+                for j in range(nmv):
+                    sp_v = float(sp_port_c[a:b, u, j].mean().item()) if bool(sp_mod_c[u, j].item()) else None
+                    drv_v = float(drv_port_c[a:b, u, j].mean().item()) if bool(drv_mod_c[u, j].item()) else None
+                    act_v_j = float(act_port_c[a:b, u, j].mean().item()) if bool(act_mod_c[u, j].item()) else None
+                    if sp_v is not None:
+                        sp_vals.append(sp_v)
+                    if drv_v is not None:
+                        drv_vals.append(drv_v)
+                    if act_v_j is not None:
+                        act_vals.append(act_v_j)
+                    ports_list.append(
+                        {
+                            "port_idx": j,
+                            "active": bool(mvm_c[u, j].item()),
+                            "role": ROLE_NAMES[int(role_id_c[u, j].item())],
+                            "sp_tv": _clean_float(sp_v),
+                            "drive_cmd_tv": _clean_float(drv_v),
+                            "actual_actuator_tv": _clean_float(act_v_j),
+                        }
+                    )
+                w_entry["sp_tv"] = _clean_float(_mean_finite(sp_vals))
+                w_entry["drive_cmd_tv"] = _clean_float(_mean_finite(drv_vals))
+                w_entry["actual_actuator_tv"] = _clean_float(_mean_finite(act_vals))
+                w_entry["wired_ports"] = ports_list
+            win_dict[label] = w_entry
+
+        dist_cands: list[int] = []
+        if 0 < kf_u < n_steps:
+            dist_cands.append(kf_u)
+        tgt_nz = target_step_c[:, u].nonzero(as_tuple=False).flatten()
+        if tgt_nz.numel() > 0:
+            dist_cands.append(int(tgt_nz[0].item()))
+        dlev_nz = dlev_step_c[:, u].nonzero(as_tuple=False).flatten()
+        if dlev_nz.numel() > 0:
+            dist_cands.append(int(dlev_nz[0].item()))
+        if not dist_cands:
+            ddev_nz = d_dev_c[:, u].nonzero(as_tuple=False).flatten()
+            if ddev_nz.numel() > 0:
+                dist_cands.append(int(ddev_nz[0].item()))
+        if not dist_cands and int(fault_k0_c[u].item()) >= 0:
+            dist_cands.append(int(fault_k0_c[u].item()))
+        k_dist: Optional[int] = min(dist_cands) if dist_cands else None
+
+        k_vis: Optional[int] = None
+        if k_dist is not None and bool(prc_c[u].any().item()):
+            cv_pre = yt_hist_c[k_dist - 1, u] if k_dist > 0 else yt_init_c[u]
+            thresh = 0.25 * band_c[u]
+            diffs = (yt_hist_c[k_dist:, u] - cv_pre[None, :]).abs()
+            hit_vis = ((diffs > thresh[None, :]) & prc_c[u][None, :]).any(dim=-1)
+            vis_nz = hit_vis.nonzero(as_tuple=False).flatten()
+            if vis_nz.numel() > 0:
+                k_vis = int(k_dist + int(vis_nz[0].item()))
+
+        k_auth_loss: Optional[int] = None
+        k_auth_rec: Optional[int] = None
+        if bool(sched_k0_zero[u].item()):
+            k_auth_loss = 0
+        else:
+            for k in range(1, n_steps):
+                if bool((auth_hist_c[k - 1, u] & (~auth_hist_c[k, u])).any().item()):
+                    k_auth_loss = k
+                    break
+        if k_auth_loss is not None:
+            for k in range(k_auth_loss + 1, n_steps):
+                if bool(((~auth_hist_c[k - 1, u]) & auth_hist_c[k, u]).any().item()):
+                    k_auth_rec = k
+                    break
+
+        events_u = {
+            "first_disturbance": _build_event_slice(
+                k_ev=k_dist,
+                steps=n_steps,
+                eff_loss_u=eff_loss_c[:, u],
+                eff_out_u=eff_out_c[:, u],
+                outside_any_u=outside_any_c[:, u],
+                stopped_u=stopped_c[:, u],
+                cmd_tv_u=cmd_tv_c[:, u],
+                act_tv_u=act_tv_c[:, u],
+                act_has_model=has_act_u,
+                active_rows_u=ar_u,
+            ),
+            "first_visible_response": _build_event_slice(
+                k_ev=k_vis,
+                steps=n_steps,
+                eff_loss_u=eff_loss_c[:, u],
+                eff_out_u=eff_out_c[:, u],
+                outside_any_u=outside_any_c[:, u],
+                stopped_u=stopped_c[:, u],
+                cmd_tv_u=cmd_tv_c[:, u],
+                act_tv_u=act_tv_c[:, u],
+                act_has_model=has_act_u,
+                active_rows_u=ar_u,
+                extra={
+                    "lag_from_disturbance_ticks": (
+                        int(k_vis - k_dist) if (k_vis is not None and k_dist is not None) else None
+                    )
+                },
+            ),
+            "auth_loss": _build_event_slice(
+                k_ev=k_auth_loss,
+                steps=n_steps,
+                eff_loss_u=eff_loss_c[:, u],
+                eff_out_u=eff_out_c[:, u],
+                outside_any_u=outside_any_c[:, u],
+                stopped_u=stopped_c[:, u],
+                cmd_tv_u=cmd_tv_c[:, u],
+                act_tv_u=act_tv_c[:, u],
+                act_has_model=has_act_u,
+                active_rows_u=ar_u,
+            ),
+            "auth_recovery": _build_event_slice(
+                k_ev=k_auth_rec,
+                steps=n_steps,
+                eff_loss_u=eff_loss_c[:, u],
+                eff_out_u=eff_out_c[:, u],
+                outside_any_u=outside_any_c[:, u],
+                stopped_u=stopped_c[:, u],
+                cmd_tv_u=cmd_tv_c[:, u],
+                act_tv_u=act_tv_c[:, u],
+                act_has_model=has_act_u,
+                active_rows_u=ar_u,
+            ),
+        }
+        u_meta: dict[str, Any] = {
+            "unit_idx": u,
+            "k_first": kf_u,
+            "active_cv_rows": int(round(ar_u)),
+            "active_mvs": int(mvm_c[u].sum().item()),
+            "is_integrating": bool(((batch.c["integ"][u].detach().cpu() > 0) & prc_c[u]).any().item()),
+            "has_zone_cv": bool((batch.c["zon"][u].detach().cpu() > 0).any().item()),
+            "cumulative_cost": _clean_float(float(eff_loss_c[:, u].sum().item())),
+            "windows": win_dict,
+            "events": events_u,
+        }
+        if isinstance(plant_names, (list, tuple)) and u < len(plant_names):
+            u_meta["plant_name"] = str(plant_names[u])
+        if isinstance(unit_families, (list, tuple)) and u < len(unit_families):
+            u_meta["family"] = str(unit_families[u])
+        unit_records.append(u_meta)
+
+    window_summary: dict[str, dict[str, Any]] = {}
+    for slot, label, a, b in all_windows:
+        u_ws = [u["windows"][label] for u in unit_records]
+        losses_w = [w["loss"] for w in u_ws]
+        sc_losses_w = [w["scored_loss"] for w in u_ws]
+        in_band_w = [w["in_band_pct"] for w in u_ws]
+        sc_in_band_w = [w["scored_in_band_pct"] for w in u_ws]
+        cmd_tvs_w = [w["cmd_tv"] for w in u_ws]
+        act_tvs_w = [w["actuator_tv"] for w in u_ws]
+        term_cnt = sum(1 for w in u_ws if w["terminated"])
+        term_in_cnt = sum(1 for w in u_ws if w["terminated_in_window"])
+        trip_cnt = sum(1 for w in u_ws if w["first_trip_tick"] is not None and w["first_trip_tick"] < b)
+
+        agg: dict[str, Any] = {
+            "slot": slot,
+            "label": label,
+            "start_tick": a,
+            "end_tick": b,
+            "n_ticks": b - a,
+            "mean_loss": _clean_float(_mean_finite(losses_w)),
+            "median_loss": _clean_float(_quantile_finite(losses_w, 0.5)),
+            "p90_loss": _clean_float(_quantile_finite(losses_w, 0.9)),
+            "mean_scored_loss": _clean_float(_mean_finite(sc_losses_w)),
+            "in_band_pct": _clean_float(_mean_finite(in_band_w)),
+            "scored_in_band_pct": _clean_float(_mean_finite(sc_in_band_w)),
+            "terminated_units": int(term_cnt),
+            "terminated_in_window_units": int(term_in_cnt),
+            "tripped_units": int(trip_cnt),
+            "safe_pct": _clean_float(100.0 * (1.0 - float(term_cnt) / float(max(n, 1)))),
+            "cmd_tv": _clean_float(_mean_finite(cmd_tvs_w)),
+            "actuator_tv": _clean_float(_mean_finite(act_tvs_w)),
+        }
+        if is_wired:
+            agg["sp_tv"] = _clean_float(_mean_finite([w.get("sp_tv") for w in u_ws]))
+            agg["drive_cmd_tv"] = _clean_float(_mean_finite([w.get("drive_cmd_tv") for w in u_ws]))
+            agg["actual_actuator_tv"] = _clean_float(_mean_finite([w.get("actual_actuator_tv") for w in u_ws]))
+        window_summary[label] = agg
+
+    four_labels = [lbl for _, lbl, _, _ in four_windows]
+    worst_label = max(
+        four_labels,
+        key=lambda lbl: (
+            -1.0 if window_summary[lbl]["mean_loss"] is None else float(window_summary[lbl]["mean_loss"])
+        ),
+    )
+
+    result: dict[str, Any] = {
+        "n_units": n,
+        "dims": list(batch.dims[:4]),
+        "steps": n_steps,
+        "window_mode": "canonical_720" if n_steps == 720 else "scaled",
+        "window_labels": four_labels,
+        "full_window_label": full_window[1],
+        "worst_window": worst_label,
+        "wired": bool(is_wired),
+        "unpaired": bool(eff_unpaired),
+        "units_mode": units,
+        "full_horizon_mean_loss": window_summary[full_window[1]]["mean_loss"],
+        "full_horizon_mean_scored_loss": window_summary[full_window[1]]["mean_scored_loss"],
+        "full_horizon_cumulative_cost": _clean_float(
+            _mean_finite([u["cumulative_cost"] for u in unit_records])
+        ),
+        "windows": window_summary,
+        "event_summary": _aggregate_event_summaries(unit_records),
+        "units": unit_records,
+    }
+
+    if split_tick is not None:
+        s_t = max(1, min(int(split_tick), n_steps - 1))
+        p_stats = [
+            _slice_unit_window_stats(
+                eff_loss_u=eff_loss_c[:, u],
+                eff_out_u=eff_out_c[:, u],
+                cmd_tv_u=cmd_tv_c[:, u],
+                act_tv_u=act_tv_c[:, u],
+                act_has_model=bool(unit_has_act_c[u].item()),
+                active_rows_u=float(active_rows_c[u].item()),
+                start=0,
+                end=s_t,
+            )
+            for u in range(n)
+        ]
+        post_stats = [
+            _slice_unit_window_stats(
+                eff_loss_u=eff_loss_c[:, u],
+                eff_out_u=eff_out_c[:, u],
+                cmd_tv_u=cmd_tv_c[:, u],
+                act_tv_u=act_tv_c[:, u],
+                act_has_model=bool(unit_has_act_c[u].item()),
+                active_rows_u=float(active_rows_c[u].item()),
+                start=s_t,
+                end=n_steps,
+            )
+            for u in range(n)
+        ]
+        result["_split_info"] = {
+            "probe_window": {
+                "start_tick": 0,
+                "end_tick": s_t,
+                "n_ticks": s_t,
+                "mean_loss": _clean_float(_mean_finite([x["loss"] for x in p_stats])),
+                "in_band_pct": _clean_float(_mean_finite([x["in_band_pct"] for x in p_stats])),
+                "cmd_tv": _clean_float(_mean_finite([x["cmd_tv"] for x in p_stats])),
+                "actuator_tv": _clean_float(_mean_finite([x["actuator_tv"] for x in p_stats])),
+            },
+            "post_probe_window": {
+                "start_tick": s_t,
+                "end_tick": n_steps,
+                "n_ticks": n_steps - s_t,
+                "mean_loss": _clean_float(_mean_finite([x["loss"] for x in post_stats])),
+                "in_band_pct": _clean_float(_mean_finite([x["in_band_pct"] for x in post_stats])),
+                "cmd_tv": _clean_float(_mean_finite([x["cmd_tv"] for x in post_stats])),
+                "actuator_tv": _clean_float(_mean_finite([x["actuator_tv"] for x in post_stats])),
+            },
+        }
+    return result
+
+
+@torch.no_grad()
+def run_sliced_rollout(
+    batch: ProcessBatch,
+    ctl_or_factory: ControllerOrFactory,
+    *,
+    steps: int = DEFAULT_STEPS,
+    units: Literal["normalized", "physical"] = "normalized",
+    unpaired: bool = False,
+    obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
+    calm: bool = False,
+    prehistory: Optional[Sequence[tuple[Obs, torch.Tensor]]] = None,
+    probe_schedule: Optional[torch.Tensor] = None,
+    probe_mode: Literal["external_override", "additive"] = "external_override",
+) -> dict[str, Any]:
+    """Execute one continuous public-interface rollout and compute 4-window + event-aligned diagnostics.
+
+    Strictly isolates the controller behind `observe(...)` -> `ctl.act(obs)` (rejecting `PRIVILEGED=True`).
+    All physical stem (`xv`) and wired per-port (`sp_tv`, `drive_cmd_tv`, `actual_actuator_tv`) metrics
+    are measured solely inside this simulator harness and NEVER passed to `ctl`.
+    """
+    ctl = _resolve_controller(ctl_or_factory)
+    return _run_sliced_rollout_core(
+        batch,
+        ctl,
+        steps=steps,
+        units=units,
+        unpaired=unpaired,
+        obs_version=obs_version,
+        calm=calm,
+        prehistory=prehistory,
+        probe_schedule=probe_schedule,
+        split_tick=None,
+        probe_mode=probe_mode,
+    )
+
+
+@torch.no_grad()
+def run_blind_counterfactual_suite(
+    batch: ProcessBatch,
+    ctl_or_factory: ControllerOrFactory,
+    *,
+    steps: int = DEFAULT_STEPS,
+    probe_steps: Optional[int] = None,
+    probe_amp: float = 0.25,
+    prehistory_steps: Optional[int] = None,
+    units: Literal["normalized", "physical"] = "normalized",
+    obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
+    calm: bool = False,
+) -> dict[str, Any]:
+    """Run the 4-arm Equal-Action-Budget Blind Counterfactual (`dev-blind-12x5`, `prior=none`).
+
+    Evaluates the SAME controller across:
+      1. `real_history`     : authentic segment-0 prehistory before handover
+      2. `permuted_history` : sign-swapped + cross-unit permuted prehistory
+      3. `no_probe`         : cold-start blind (`sigma=0`, zero probe)
+      4. `allow_probe`      : cold-start blind with matched bounded orthogonal probe (`t=0..probe_steps-1`)
+
+    Every arm is scored across the full `0..steps` horizon with explicit side-by-side `cmd_tv`,
+    `actuator_tv`, probe-window overhead, and prehistory travel (`equal_budget_check`).
+    """
+    n_steps = int(steps)
+    eff_probe_steps = (
+        int(probe_steps)
+        if probe_steps is not None
+        else (16 if n_steps >= 64 else max(4, min(16, n_steps // 4)))
+    )
+    eff_probe_steps = max(2, min(eff_probe_steps, n_steps - 1))
+    eff_pre_steps = (
+        int(prehistory_steps)
+        if prehistory_steps is not None
+        else (32 if n_steps >= 32 else max(8, n_steps))
+    )
+
+    pre_bundle = _generate_blind_prehistory(
+        batch,
+        prehistory_steps=eff_pre_steps,
+        probe_amp=probe_amp,
+        units=units,
+        obs_version=obs_version,
+    )
+    in_ep_probe = _build_orthogonal_probe_schedule(batch, probe_steps=eff_probe_steps, amp=probe_amp)
+
+    return _finalize_blind_arms(
+        batch=batch,
+        ctl_or_factory=ctl_or_factory,
+        n_steps=n_steps,
+        eff_probe_steps=eff_probe_steps,
+        probe_amp=probe_amp,
+        pre_bundle=pre_bundle,
+        in_ep_probe=in_ep_probe,
+        units=units,
+        obs_version=obs_version,
+        calm=calm,
+    )
+
+
+# ==============================================================================
+# Top-Level Multi-Suite Diagnostic Driver & Human-Readable Table Formatter
+# ==============================================================================
+def run_dev_720_diagnostic(
+    ctl_or_factory: ControllerOrFactory,
+    *,
+    controller_meta: Optional[Mapping[str, Any]] = None,
+    suites: Sequence[str] = DEFAULT_SUITE_ORDER,
+    steps: int = DEFAULT_STEPS,
+    n_scale: float = 1.0,
+    device: str = "cpu",
+    units: Literal["normalized", "physical"] = "normalized",
+    obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
+    probe_steps: Optional[int] = None,
+    probe_amp: float = 0.25,
+    prehistory_steps: Optional[int] = None,
+    calm: bool = False,
+) -> dict[str, Any]:
+    """Run selected pure-DEV 720-step diagnostic suites and return a strict `aio-dev-720-diag/1.0` JSON dict."""
+    audit = verify_dev_diag_disjointness()
+    suite_list = [str(s).strip() for s in suites if str(s).strip()]
+    if not suite_list:
+        raise ValueError("suites must contain at least one DEV diagnostic suite name")
+    for sname in suite_list:
+        if sname not in DEV_DIAG_SUITES:
+            raise KeyError(f"Unknown DEV diagnostic suite {sname!r}; available: {', '.join(DEV_DIAG_SUITES)}")
+
+    t_all0 = time.perf_counter()
+    results: dict[str, Any] = {}
+    for sname in suite_list:
+        spec = DEV_DIAG_SUITES[sname]
+        t0 = time.perf_counter()
+        # Mechanistic ODE plants run fastest and most accurately on CPU; linear suites use `device`
+        sim_dev = "cpu" if spec.kind == "mech_train6" else device
+        batch = build_dev_diag_batch(
+            sname,
+            n_scale=n_scale,
+            steps=steps,
+            device=sim_dev,
+        )
+        if spec.kind == "blind_counterfactual":
+            res = run_blind_counterfactual_suite(
+                batch,
+                ctl_or_factory,
+                steps=steps,
+                probe_steps=probe_steps,
+                probe_amp=probe_amp,
+                prehistory_steps=prehistory_steps,
+                units=units,
+                obs_version=obs_version,
+                calm=calm,
+            )
+            res["seed"] = int(spec.seed)
+            res["sub_seeds"] = list(spec.sub_seeds())
+        else:
+            res = run_sliced_rollout(
+                batch,
+                ctl_or_factory,
+                steps=steps,
+                units=units,
+                unpaired=spec.unpaired,
+                obs_version=obs_version,
+                calm=calm,
+            )
+            res["suite"] = sname
+            res["kind"] = spec.kind
+            res["seed"] = int(spec.seed)
+            res["sub_seeds"] = list(spec.sub_seeds())
+        res["elapsed_s"] = _clean_float(time.perf_counter() - t0)
+        results[sname] = res
+
+    ctl_info = dict(controller_meta or {})
+    if "class" not in ctl_info:
+        ctl_probe = _resolve_controller(ctl_or_factory)
+        ctl_info["class"] = type(ctl_probe).__name__
+    ctl_info["privileged"] = False
+
+    report: dict[str, Any] = {
+        "schema": SCHEMA_VERSION,
+        "pure_dev_only": True,
+        "frozen_eval_touched": False,
+        "controller": ctl_info,
+        "config": {
+            "suites": suite_list,
+            "steps": int(steps),
+            "n_scale": float(n_scale),
+            "device": str(device),
+            "units": units,
+            "obs_version": obs_version,
+            "calm": bool(calm),
+        },
+        "anti_overfit_audit": audit,
+        "suites": results,
+        "elapsed_total_s": _clean_float(time.perf_counter() - t_all0),
+    }
+    # Validate strict RFC-8259 serialization before returning
+    _ = dumps_strict_json(report, indent=0)
+    return report
+
+
+def _fmt_f(val: Optional[float], width: int = 7, prec: int = 3) -> str:
+    if val is None or not math.isfinite(float(val)):
+        return f"{'n/a':>{width}}"
+    return f"{float(val):{width}.{prec}f}"
+
+
+def format_summary_table(report: Mapping[str, Any]) -> str:
+    """Format a crisp human-readable 4-window + motion + blind-counterfactual summary table."""
+    lines: list[str] = []
+    ctl = report.get("controller", {})
+    cfg = report.get("config", {})
+    lines.append(
+        f"=== AIO DEV 720-Step Diagnostic ({report.get('schema', SCHEMA_VERSION)}) | "
+        f"controller={ctl.get('name', ctl.get('class', 'unknown'))} | "
+        f"steps={cfg.get('steps')} | n_scale={cfg.get('n_scale')} ==="
+    )
+    lines.append(
+        "Anti-overfit: pure_dev_only=True | frozen_eval_touched=False | "
+        f"seed_range={report.get('anti_overfit_audit', {}).get('seed_range')}"
+    )
+    lines.append("")
+
+    suites_map: Mapping[str, Any] = report.get("suites", {})
+    std_suites = [(k, v) for k, v in suites_map.items() if v.get("kind") != "blind_counterfactual"]
+    if std_suites:
+        sample_labels = std_suites[0][1]["window_labels"]
+        full_lbl = std_suites[0][1]["full_window_label"]
+        hdr = (
+            f"{'Suite':<18} {'N':>3}  "
+            + "  ".join(f"{lbl:>8}" for lbl in sample_labels)
+            + f"  {full_lbl:>8}  {'InBnd%':>6}  {'Safe%':>5}  {'cmd_tv':>7}  {'act_tv':>7}  {'WorstWin':<8}"
+        )
+        lines.append("4-Window Mean Loss & Motion Separation (cmd_tv = |Δu|/slew vs act_tv = |Δxv|/slew):")
+        lines.append(hdr)
+        lines.append("-" * len(hdr))
+        for sname, sres in std_suites:
+            ws = sres["windows"]
+            fw = ws[sres["full_window_label"]]
+            row = (
+                f"{sname:<18} {sres['n_units']:>3}  "
+                + "  ".join(_fmt_f(ws[lbl]["mean_loss"], 8, 3) for lbl in sres["window_labels"])
+                + f"  {_fmt_f(fw['mean_loss'], 8, 3)}"
+                + f"  {_fmt_f(fw['in_band_pct'], 6, 1)}"
+                + f"  {_fmt_f(fw['safe_pct'], 5, 1)}"
+                + f"  {_fmt_f(fw['cmd_tv'], 7, 4)}"
+                + f"  {_fmt_f(fw['actuator_tv'], 7, 4)}"
+                + f"  {sres['worst_window']:<8}"
+            )
+            lines.append(row)
+            if sres.get("wired"):
+                lines.append(
+                    f"  └─ wired layers ({sres['full_window_label']}): "
+                    f"sp_tv={_fmt_f(fw.get('sp_tv'), 6, 4)} | "
+                    f"drive_cmd_tv={_fmt_f(fw.get('drive_cmd_tv'), 6, 4)} | "
+                    f"actual_actuator_tv={_fmt_f(fw.get('actual_actuator_tv'), 6, 4)}"
+                )
+            ev = sres.get("event_summary", {})
+            ev_parts: list[str] = []
+            for ek in ("first_disturbance", "first_visible_response", "auth_loss", "auth_recovery"):
+                ei = ev.get(ek, {})
+                if ei.get("n_detected", 0) > 0:
+                    rec_val = ei.get("median_recovery_ticks")
+                    rec_str = "n/a" if rec_val is None else f"{float(rec_val):.1f}t"
+                    ev_parts.append(
+                        f"{ek}(n={ei['n_detected']}): "
+                        f"pre32={_fmt_f(ei['pre_32_loss'], 5, 2)}->"
+                        f"p32={_fmt_f(ei['post_32_loss'], 5, 2)}/"
+                        f"p96={_fmt_f(ei['post_96_loss'], 5, 2)} "
+                        f"rec={rec_str}"
+                    )
+            if ev_parts:
+                lines.append("  └─ events: " + " ; ".join(ev_parts))
+        lines.append("")
+
+    if "dev-blind-12x5" in suites_map:
+        bres = suites_map["dev-blind-12x5"]
+        ebc = bres["equal_budget_check"]
+        lines.append(
+            f"Equal-Action-Budget Blind Counterfactual (dev-blind-12x5, n={bres['n_units']}, "
+            f"steps={bres['steps']}, prior=none, probe=0..{bres['probe_steps']}, pre={bres['prehistory_steps']}):"
+        )
+        bhdr = (
+            f"{'Arm':<18}  {'MeanLoss':>8}  {'CumCost':>9}  {'InBnd%':>6}  "
+            f"{'cmd_tv':>7}  {'act_tv':>7}  {'PrbLoss':>7}  {'PostLoss':>8}  {'PreTV':>7}"
+        )
+        lines.append(bhdr)
+        lines.append("-" * len(bhdr))
+        for arm_name in ("real_history", "permuted_history", "no_probe", "allow_probe"):
+            ar = ebc["arms"][arm_name]
+            lines.append(
+                f"{arm_name:<18}  {_fmt_f(ar['full_horizon_mean_loss'], 8, 3)}"
+                f"  {_fmt_f(ar['full_horizon_cumulative_cost'], 9, 1)}"
+                f"  {_fmt_f(ar['in_band_pct'], 6, 1)}"
+                f"  {_fmt_f(ar['cmd_tv'], 7, 4)}"
+                f"  {_fmt_f(ar['actuator_tv'], 7, 4)}"
+                f"  {_fmt_f(ar['probe_window_mean_loss'], 7, 3)}"
+                f"  {_fmt_f(ar['post_probe_mean_loss'], 8, 3)}"
+                f"  {_fmt_f(ar['prehistory_cmd_tv'], 7, 4)}"
+            )
+        diag = ebc["diagnostics"]
+        lines.append(
+            "  └─ deltas: "
+            f"history_gain(perm-real)={_fmt_f(diag['history_usage_loss_delta'], 6, 3)} | "
+            f"symmetry_break(nop-probe)={_fmt_f(diag['symmetry_break_loss_delta'], 6, 3)} | "
+            f"probe_overhead_0_{bres['probe_steps']}(loss={_fmt_f(diag['probe_window_loss_overhead'], 6, 3)}, "
+            f"cmd_tv={_fmt_f(diag['probe_window_cmd_tv_overhead'], 6, 4)}, "
+            f"act_tv={_fmt_f(diag['probe_window_actuator_tv_overhead'], 6, 4)})"
+        )
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+__all__ = [
+    "SCHEMA_VERSION",
+    "DEFAULT_STEPS",
+    "CANONICAL_WINDOWS_720",
+    "DEV_DIAG_SEED_BASE",
+    "HFLASH_EVAL_MECH_PLANTS",
+    "DEV_MECH_TRAIN6_PLANTS",
+    "DEV_LINEAR_MIX_FAMILIES",
+    "DevDiagSuiteSpec",
+    "DEV_DIAG_SUITES",
+    "DEFAULT_SUITE_ORDER",
+    "verify_dev_diag_disjointness",
+    "resolve_time_windows",
+    "build_dev_diag_batch",
+    "run_sliced_rollout",
+    "run_blind_counterfactual_suite",
+    "run_dev_720_diagnostic",
+    "format_summary_table",
+    "dumps_strict_json",
+]
