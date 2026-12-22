@@ -631,7 +631,7 @@ class ProcessBatch:
             meta_out["phys_map"] = {
                 k: (_move_tensor(v, dev, dt) if isinstance(v, torch.Tensor) else v) for k, v in pm.items()
             }
-        for dk in ("declared_cv_lo", "declared_cv_hi"):
+        for dk in ("declared_cv_lo", "declared_cv_hi", "unit_task_weights", "unit_action_seeds", "unit_noise_keys"):
             if isinstance(meta_out.get(dk), torch.Tensor):
                 meta_out[dk] = _move_tensor(meta_out[dk], dev, dt)
         out = ProcessBatch(
@@ -679,7 +679,7 @@ class ProcessBatch:
             meta_out["phys_map"] = {
                 k: (_pin_tensor(v) if isinstance(v, torch.Tensor) else v) for k, v in pm.items()
             }
-        for dk in ("declared_cv_lo", "declared_cv_hi"):
+        for dk in ("declared_cv_lo", "declared_cv_hi", "unit_task_weights", "unit_action_seeds", "unit_noise_keys"):
             if isinstance(meta_out.get(dk), torch.Tensor):
                 meta_out[dk] = _pin_tensor(meta_out[dk])
         out = ProcessBatch(
@@ -838,6 +838,27 @@ class ProcessBatch:
                 meta_sub[dk] = dv[idx.to(dv.device)].clone()
             elif isinstance(dv, (list, tuple)) and len(dv) == self.n:
                 meta_sub[dk] = [dv[i] for i in idx_list]
+        for wkey in (
+            "unit_ids",
+            "unit_mother_families",
+            "unit_topologies",
+            "unit_wiring_ids",
+            "unit_wiring_roles",
+            "unit_execution_endpoints",
+            "unit_device_capabilities",
+            "unit_upper_write_points",
+            "unit_inner_loop_impls",
+            "unit_task_weights",
+            "unit_action_seeds",
+            "unit_noise_keys",
+        ):
+            wv = meta_sub.get(wkey)
+            if isinstance(wv, torch.Tensor) and wv.ndim > 0 and wv.shape[0] == self.n:
+                meta_sub[wkey] = wv[idx.to(wv.device)].clone()
+            elif isinstance(wv, tuple) and len(wv) == self.n:
+                meta_sub[wkey] = tuple(wv[i] for i in idx_list)
+            elif isinstance(wv, list) and len(wv) == self.n:
+                meta_sub[wkey] = [wv[i] for i in idx_list]
         pm = meta_sub.get("phys_map")
         if isinstance(pm, dict):
             meta_sub["phys_map"] = {
@@ -978,7 +999,11 @@ class ProcessBatch:
             mv_names=self.mv_names,
             family_id=self.family_id,
             meta=meta_f,
-            wiring_spec=self.wiring_spec.clone() if self.wiring_spec is not None else None,
+            wiring_spec=(
+                self.wiring_spec.freeze_at(k)
+                if (self.wiring_spec is not None and hasattr(self.wiring_spec, "freeze_at"))
+                else (self.wiring_spec.clone() if self.wiring_spec is not None else None)
+            ),
         )
         out._has_non_monotone = self._has_non_monotone
         out._has_all_mech = self._has_all_mech
