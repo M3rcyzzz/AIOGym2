@@ -176,6 +176,10 @@ def _make_round(
     se_loss: float,
     st_safe: float = 100.0,
     se_safe: float = 100.0,
+    st_trip_rate: float = 0.0,
+    se_trip_rate: float = 0.0,
+    st_worst10: Optional[float] = None,
+    se_worst10: Optional[float] = None,
     st_ib: float = 75.0,
     se_ib: float = 82.0,
     st_po_full: float = 3.0,
@@ -185,15 +189,50 @@ def _make_round(
     st_clip_eat: float = 4.0,
     suite_linear_st: Optional[float] = None,
     suite_linear_se: Optional[float] = None,
+    extra_suites: Optional[Mapping[str, Mapping[str, float]]] = None,
+    include_linear: bool = True,
+    protocol: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     lin_st = st_loss if suite_linear_st is None else suite_linear_st
     lin_se = se_loss if suite_linear_se is None else suite_linear_se
-    return {
+    w10_st = st_loss * 1.4 if st_worst10 is None else st_worst10
+    w10_se = se_loss * 1.4 if se_worst10 is None else se_worst10
+    suites_dict: dict[str, Any] = {}
+    if include_linear:
+        suites_dict["dev-linear-12x5"] = {
+            "student": {"mean_loss": lin_st, "worst10_loss": w10_st, "trip_rate_pct": st_trip_rate},
+            "search": {
+                "mean_loss": lin_se,
+                "worst10_loss": w10_se,
+                "trip_rate_pct": se_trip_rate,
+                "causal_frozen_verified": True,
+                "resample_future_disturbances": True,
+            },
+        }
+    if extra_suites:
+        for sname, vals in extra_suites.items():
+            is_blind = sname == "dev-blind-12x5"
+            se_entry: dict[str, Any] = {
+                "mean_loss": float(vals["search"]),
+                "unpaired": is_blind,
+                "causal_frozen_verified": True,
+                "resample_future_disturbances": True,
+            }
+            if is_blind:
+                se_entry["n_belief_worlds"] = 2
+            suites_dict[sname] = {
+                "student": {"mean_loss": float(vals["student"]), "unpaired": is_blind},
+                "search": se_entry,
+            }
+    out: dict[str, Any] = {
         "label": label,
         "aggregate": {
             "student": {
                 "mean_loss": st_loss,
+                "worst10_loss": w10_st,
+                "p90_loss": w10_st * 0.95,
                 "safe_rate_pct": st_safe,
+                "trip_rate_pct": st_trip_rate,
                 "in_band_pct": st_ib,
                 "cmd_tv": 0.12,
                 "boundary_push_out_rate_pct": st_po_full,
@@ -204,7 +243,10 @@ def _make_round(
             },
             "search": {
                 "mean_loss": se_loss,
+                "worst10_loss": w10_se,
+                "p90_loss": w10_se * 0.95,
                 "safe_rate_pct": se_safe,
+                "trip_rate_pct": se_trip_rate,
                 "in_band_pct": se_ib,
                 "cmd_tv": 0.11,
                 "boundary_push_out_rate_pct": se_po_full,
@@ -214,15 +256,25 @@ def _make_round(
                 "clip_eat_frac_pct": 3.0,
                 "mean_search_gain_per_fork": max(0.0, st_loss - se_loss) * 0.1,
                 "mean_belief_entropy": 0.35,
+                "causal_frozen_verified": True,
+                "resample_future_disturbances": True,
             },
         },
-        "suites": {
-            "dev-linear-12x5": {
-                "student": {"mean_loss": lin_st},
-                "search": {"mean_loss": lin_se},
-            }
-        },
+        "suites": suites_dict,
     }
+    if protocol is not None:
+        out["protocol"] = dict(protocol)
+    return out
+
+
+_CANONICAL_720_PROTOCOL: dict[str, Any] = {
+    "steps": 720,
+    "n_scale": 1.0,
+    "units": "physical",
+    "calm": False,
+    "seeds": {"dev-linear-12x5": fw.DEFAULT_REF_PROTOCOL_SEED_LINEAR_12X5},
+    "n_units": {"dev-linear-12x5": fw.DEFAULT_REF_PROTOCOL_N_UNITS_LINEAR_12X5},
+}
 
 
 def _tiny_policy(seed: int = 0) -> M5Policy:
@@ -235,14 +287,14 @@ def _tiny_policy(seed: int = 0) -> M5Policy:
 # 1. Three-Metric Flywheel Verdict Unit Tests (a, b, c, d + edge cases)
 # ==============================================================================
 def test_verdict_case_a_passing_compounding_flywheel() -> None:
-    """(a) Passing compounding flywheel: all 3 metrics PASS, Hold/OmniPlan refs & Markdown valid."""
+    """(a) Passing compounding flywheel on exact 720-step protocol: all 3 metrics PASS & separated verdicts valid."""
     rounds = [
         _make_round("iter_0", st_loss=62.0, se_loss=52.0, st_po_full=4.0, st_po_late=3.5),
         _make_round("iter_25", st_loss=55.0, se_loss=46.0, st_po_full=3.0, st_po_late=2.5),
         _make_round("iter_50", st_loss=48.0, se_loss=41.0, st_po_full=2.2, st_po_late=1.8),
         _make_round("iter_100", st_loss=42.0, se_loss=36.0, st_po_full=1.5, st_po_late=1.2),
     ]
-    verdict = fw.compute_flywheel_verdict(rounds)
+    verdict = fw.compute_flywheel_verdict(rounds, eval_protocol=_CANONICAL_720_PROTOCOL)
     _assert_no_nan_or_inf(verdict)
     _ = json.dumps(verdict, allow_nan=False)
 
@@ -257,14 +309,15 @@ def test_verdict_case_a_passing_compounding_flywheel() -> None:
     assert r0["search_delta"] == pytest.approx(-10.0, abs=1e-9)
     assert r0["search_gain_pct"] == pytest.approx(100.0 * 10.0 / 62.0, abs=1e-9)
 
-    # Check exact Metric 2 transition formulas:
-    # r0->r1: student_delta = 62 - 55 = 7, search_gap = 62 - 52 = 10 => retention = 0.70
-    # r1->r2: student_delta = 55 - 48 = 7, search_gap = 55 - 46 = 9 => retention = 7/9
-    # r2->r3: student_delta = 48 - 42 = 6, search_gap = 48 - 41 = 7 => retention = 6/7
+    # Check exact Metric 2 transition formulas + descriptive retention_trend_ratio alias:
+    # r0->r1: student_delta = 62 - 55 = 7, search_gap = 62 - 52 = 10 => retention_trend_ratio = 0.70
+    # r1->r2: student_delta = 55 - 48 = 7, search_gap = 55 - 46 = 9 => retention_trend_ratio = 7/9
+    # r2->r3: student_delta = 48 - 42 = 6, search_gap = 48 - 41 = 7 => retention_trend_ratio = 6/7
     tr = verdict["transitions"]
     assert len(tr) == 3
     assert tr[0]["student_delta"] == pytest.approx(7.0, abs=1e-9)
     assert tr[0]["retention_ratio"] == pytest.approx(0.70, abs=1e-9)
+    assert tr[0]["retention_trend_ratio"] == pytest.approx(0.70, abs=1e-9)
     assert tr[1]["retention_ratio"] == pytest.approx(7.0 / 9.0, abs=1e-9)
     assert tr[2]["retention_ratio"] == pytest.approx(6.0 / 7.0, abs=1e-9)
 
@@ -276,21 +329,36 @@ def test_verdict_case_a_passing_compounding_flywheel() -> None:
     assert m3["search_monotonic_improving"] is True
     assert m3["boundary_controlled"] is True
 
-    # Check Hold (63.45) and OmniPlan (44.77) reference comparisons on final round (42.0 < 44.77 < 63.45)
+    # Check verified Hold (63.4517) and OmniPlan @ 4eee8807 (26.4990):
+    # On exact 720-step dev-linear-12x5, student 42.0 beats Hold (63.4517) but does NOT beat OmniPlan (26.4990)!
     vr_last = verdict["rounds"][-1]["vs_references"]
-    assert vr_last["hold_ref"] == pytest.approx(63.45)
-    assert vr_last["omniplan_ref"] == pytest.approx(44.77)
+    assert vr_last["protocol_exact_match"] is True
+    assert vr_last["incomparable_reason"] is None
+    assert vr_last["hold_ref"] == pytest.approx(63.4517, abs=1e-4)
+    assert vr_last["omniplan_ref"] == pytest.approx(26.4990, abs=1e-4)
     assert vr_last["student_beats_hold"] is True
-    assert vr_last["student_beats_omniplan"] is True
-    assert vr_last["student_vs_hold_delta"] == pytest.approx(42.0 - 63.45, abs=1e-9)
-    assert vr_last["student_vs_omniplan_delta"] == pytest.approx(42.0 - 44.77, abs=1e-9)
+    assert vr_last["student_beats_omniplan"] is False
+    assert vr_last["search_beats_omniplan"] is False
+    assert vr_last["student_vs_hold_delta"] == pytest.approx(42.0 - 63.4517, abs=1e-9)
+    assert vr_last["student_vs_omniplan_delta"] == pytest.approx(42.0 - 26.4990, abs=1e-9)
 
-    # Check Markdown table renders both baselines & PASS verdict cleanly
+    # Check three cleanly separated verdicts
+    v_sep = verdict["verdicts"]
+    assert v_sep["search_improves_control"]["pass"] is True
+    assert v_sep["student_independent_progress"]["pass"] is True
+    assert v_sep["vs_public_omniplan"]["comparable"] is True
+    assert v_sep["vs_public_omniplan"]["status"] == "BELOW_OMNIPLAN"
+    assert "descriptive trend ratio" in v_sep["student_independent_progress"]["attribution_caveat"]
+    assert "NOT standalone causal proof" in v_sep["student_independent_progress"]["attribution_caveat"]
+
+    # Check Markdown table renders both verified baselines, separated verdicts & caveats cleanly
     md = fw.format_flywheel_markdown(verdict)
     assert "**PASS**" in md
-    assert "63.45" in md
-    assert "44.77" in md
+    assert "63.4517" in md
+    assert "26.4990" in md
     assert "AIO M.2.30M.OmniPlan" in md
+    assert "BELOW_OMNIPLAN" in md
+    assert "Attribution Caveat" in md
     assert "iter_100" in md
 
 
@@ -697,13 +765,526 @@ def test_checkpoint_discovery_and_cli_end_to_end(tmp_path: Path, monkeypatch: py
         "metric2_distill_retention",
         "metric3_compounding_progress",
         "references",
+        "verdicts",
+        "attribution_caveat",
+        "blind_attribution_note",
         "rounds",
         "transitions",
     ):
         assert k in verdict
-    assert verdict["references"]["hold_ref"] == pytest.approx(63.45)
-    assert verdict["references"]["omniplan_ref"] == pytest.approx(44.77)
+    assert verdict["references"]["hold_ref"] == pytest.approx(63.4517, abs=1e-4)
+    assert verdict["references"]["omniplan_ref"] == pytest.approx(26.4990, abs=1e-4)
+    # Shrunk/shortened CLI run (--steps 32 --n-scale 0.1) MUST be flagged incomparable vs 720/1.0 constants!
+    assert verdict["references"]["protocol_exact_match"] is False
+    assert verdict["references"]["incomparable_reason"] is not None
+    assert verdict["verdicts"]["vs_public_omniplan"]["comparable"] is False
+    assert verdict["verdicts"]["vs_public_omniplan"]["status"] == "INCOMPARABLE"
+    assert verdict["rounds"][-1]["vs_references"]["student_beats_omniplan"] is None
+    assert verdict["rounds"][-1]["vs_references"]["search_beats_omniplan"] is None
+    assert verdict["rounds"][-1]["vs_references"]["student_beats_hold"] is None
+    assert verdict["rounds"][-1]["vs_references"]["search_beats_hold"] is None
 
     md_txt = out_md.read_text(encoding="utf-8")
     assert "Three-Metric Flywheel Gate" in md_txt
+    assert "INCOMPARABLE" in md_txt
+    assert "incomp." in md_txt
     assert "Hold" in md_txt and "AIO M.2.30M.OmniPlan" in md_txt
+
+
+# ==============================================================================
+# 5. #591 Scientific Baseline, Protocol-Matching Guard & Conclusion Boundaries
+# ==============================================================================
+def test_verified_default_constants_and_provenance() -> None:
+    """Verify live public OmniPlan @ 4eee8807 constant (26.4990) & Hold constant (63.4517)."""
+    assert fw.DEFAULT_OMNIPLAN_REF_LINEAR_12X5 == pytest.approx(26.4990, abs=1e-4)
+    assert fw.DEFAULT_HOLD_REF_LINEAR_12X5 == pytest.approx(63.4517, abs=1e-4)
+    assert "4eee8807456bc75cdd08a19050b1fedbe7ca795e" in fw.DEFAULT_OMNIPLAN_PROVENANCE
+    assert "920720101" in fw.DEFAULT_OMNIPLAN_PROVENANCE
+
+
+def test_591_counterexample_exact_720_vs_omniplan() -> None:
+    """Exact 720-step n_scale=1.0 dev-linear-12x5: 35.0 does NOT beat 26.4990; 22.0 DOES beat 26.4990."""
+    # Counterexample from #591: student loss 35.0 falsely beat old stale 44.77, MUST fail against 26.4990
+    rounds_35 = [
+        _make_round("iter_0", st_loss=48.0, se_loss=40.0),
+        _make_round("iter_100", st_loss=35.0, se_loss=30.0),
+    ]
+    v35 = fw.compute_flywheel_verdict(rounds_35, eval_protocol=_CANONICAL_720_PROTOCOL)
+    _assert_no_nan_or_inf(v35)
+    vr35 = v35["rounds"][-1]["vs_references"]
+    assert vr35["protocol_exact_match"] is True
+    assert vr35["incomparable_reason"] is None
+    assert vr35["student_beats_omniplan"] is False
+    assert vr35["search_beats_omniplan"] is False
+    assert vr35["student_beats_hold"] is True
+    assert vr35["student_vs_omniplan_delta"] == pytest.approx(35.0 - 26.4990, abs=1e-6)
+    assert v35["verdicts"]["vs_public_omniplan"]["comparable"] is True
+    assert v35["verdicts"]["vs_public_omniplan"]["status"] == "BELOW_OMNIPLAN"
+
+    # Search-only beats OmniPlan (student 29.0 > 26.4990, search 24.0 < 26.4990)
+    rounds_se_only = [
+        _make_round("iter_0", st_loss=38.0, se_loss=30.0),
+        _make_round("iter_100", st_loss=29.0, se_loss=24.0),
+    ]
+    v_se = fw.compute_flywheel_verdict(rounds_se_only, eval_protocol=_CANONICAL_720_PROTOCOL)
+    assert v_se["rounds"][-1]["vs_references"]["student_beats_omniplan"] is False
+    assert v_se["rounds"][-1]["vs_references"]["search_beats_omniplan"] is True
+    assert v_se["verdicts"]["vs_public_omniplan"]["status"] == "SEARCH_ONLY_BEATS_OMNIPLAN"
+
+    # Genuine win: student loss 22.0 < 26.4990 on exact 720-step n_scale=1.0 dev-linear-12x5
+    rounds_22 = [
+        _make_round("iter_0", st_loss=36.0, se_loss=28.0),
+        _make_round("iter_100", st_loss=22.0, se_loss=19.0),
+    ]
+    v22 = fw.compute_flywheel_verdict(rounds_22, eval_protocol=_CANONICAL_720_PROTOCOL)
+    vr22 = v22["rounds"][-1]["vs_references"]
+    assert vr22["protocol_exact_match"] is True
+    assert vr22["incomparable_reason"] is None
+    assert vr22["student_beats_omniplan"] is True
+    assert vr22["search_beats_omniplan"] is True
+    assert vr22["student_vs_omniplan_delta"] == pytest.approx(22.0 - 26.4990, abs=1e-6)
+    assert v22["verdicts"]["vs_public_omniplan"]["status"] == "STUDENT_BEATS_OMNIPLAN"
+
+
+@pytest.mark.parametrize(
+    "bad_proto,expected_token",
+    [
+        ({"steps": 384, "n_scale": 1.0, "units": "physical", "calm": False}, "steps=384"),
+        ({"steps": 720, "n_scale": 0.5, "units": "physical", "calm": False}, "n_scale=0.5"),
+        ({"steps": 720, "n_scale": 1.0, "units": "normalized", "calm": False}, "units='normalized'"),
+        ({"steps": 720, "n_scale": 1.0, "units": "physical", "calm": True}, "calm=True"),
+        (
+            {"steps": 720, "n_scale": 1.0, "units": "physical", "calm": False, "seed": 920720999},
+            "seed=920720999",
+        ),
+        (None, "unknown"),
+    ],
+)
+def test_strict_protocol_guard_forbids_incomparable_beats_omniplan(
+    bad_proto: Optional[dict[str, Any]],
+    expected_token: str,
+) -> None:
+    """Shrunk, shortened, non-physical, calm, wrong-seed, or unknown protocols NEVER emit beats_omniplan=True."""
+    # Even with tiny student loss 12.0 << 26.4990, guard must refuse comparison!
+    rounds = [
+        _make_round("iter_0", st_loss=18.0, se_loss=14.0),
+        _make_round("iter_50", st_loss=12.0, se_loss=10.0),
+    ]
+    v = fw.compute_flywheel_verdict(rounds, eval_protocol=bad_proto)
+    _assert_no_nan_or_inf(v)
+    vr = v["rounds"][-1]["vs_references"]
+    assert vr["protocol_exact_match"] is False
+    assert vr["incomparable_reason"] is not None
+    assert expected_token in vr["incomparable_reason"]
+    assert vr["student_beats_omniplan"] is None
+    assert vr["search_beats_omniplan"] is None
+    assert vr["student_beats_hold"] is None
+    assert vr["search_beats_hold"] is None
+    assert vr["student_vs_omniplan_delta"] is None
+    assert vr["student_vs_hold_delta"] is None
+    assert v["verdicts"]["vs_public_omniplan"]["comparable"] is False
+    assert v["verdicts"]["vs_public_omniplan"]["status"] == "INCOMPARABLE"
+
+    md = fw.format_flywheel_markdown(v)
+    txt = fw.format_flywheel_terminal_table(v)
+    assert "INCOMPARABLE" in md and "incomp." in md
+    assert "INCOMPARABLE" in txt and "incomp." in txt
+
+
+def test_multi_suite_never_compares_aggregate_against_single_suite_constant() -> None:
+    """Multi-suite runs without dev-linear-12x5 are incomparable; with dev-linear-12x5 compare ONLY dev-linear-12x5."""
+    # (1) Multi-suite WITHOUT dev-linear-12x5 -> strictly incomparable against default constants
+    rounds_no_lin = [
+        _make_round(
+            "iter_0",
+            st_loss=15.0,
+            se_loss=12.0,
+            include_linear=False,
+            extra_suites={
+                "dev-wired-normal-12x5": {"student": 16.0, "search": 13.0},
+                "dev-fault-12x5": {"student": 14.0, "search": 11.0},
+            },
+        ),
+        _make_round(
+            "iter_50",
+            st_loss=11.0,
+            se_loss=9.0,
+            include_linear=False,
+            extra_suites={
+                "dev-wired-normal-12x5": {"student": 12.0, "search": 10.0},
+                "dev-fault-12x5": {"student": 10.0, "search": 8.0},
+            },
+        ),
+    ]
+    v_no_lin = fw.compute_flywheel_verdict(rounds_no_lin, eval_protocol=_CANONICAL_720_PROTOCOL)
+    vr_nl = v_no_lin["rounds"][-1]["vs_references"]
+    assert vr_nl["protocol_exact_match"] is False
+    assert vr_nl["student_beats_omniplan"] is None
+    assert vr_nl["student_beats_hold"] is None
+
+    # (2) Multi-suite WITH dev-linear-12x5 where aggregate (20.0) < 26.4990, BUT dev-linear-12x5 (30.0) > 26.4990!
+    rounds_mixed = [
+        _make_round(
+            "iter_0",
+            st_loss=25.0,
+            se_loss=22.0,
+            suite_linear_st=36.0,
+            suite_linear_se=32.0,
+            extra_suites={"dev-wired-normal-12x5": {"student": 14.0, "search": 12.0}},
+        ),
+        _make_round(
+            "iter_50",
+            st_loss=20.0,
+            se_loss=18.0,
+            suite_linear_st=30.0,
+            suite_linear_se=28.0,
+            extra_suites={"dev-wired-normal-12x5": {"student": 10.0, "search": 8.0}},
+        ),
+    ]
+    v_mix = fw.compute_flywheel_verdict(rounds_mixed, eval_protocol=_CANONICAL_720_PROTOCOL)
+    vr_mix = v_mix["rounds"][-1]["vs_references"]
+    assert vr_mix["ref_suite"] == "dev-linear-12x5"
+    assert vr_mix["protocol_exact_match"] is True
+    assert vr_mix["student_loss_ref_suite"] == pytest.approx(30.0)
+    assert vr_mix["student_beats_omniplan"] is False
+    assert vr_mix["per_suite"]["dev-linear-12x5"]["student_beats_omniplan"] is False
+    assert vr_mix["per_suite"]["dev-wired-normal-12x5"]["student_beats_omniplan"] is None
+    assert vr_mix["per_suite"]["dev-wired-normal-12x5"]["protocol_exact_match"] is False
+
+
+def test_baseline_json_loader_per_suite_matched_and_mismatched(tmp_path: Path) -> None:
+    """Verified dev_diag_720 baseline JSON enables exact apples-to-apples multi-suite comparison and blocks mismatches."""
+    # Construct a realistic dev_diag_720 JSON report at steps=384, n_scale=0.5 (including dev-blind-12x5 arms.no_probe)
+    diag_payload = {
+        "schema": "aio-dev-720-diag/1.0",
+        "pure_dev_only": True,
+        "frozen_eval_touched": False,
+        "controller": {
+            "name": "AIO M.2.30M.OmniPlan",
+            "class": "AIOM2Controller",
+            "source": "M3rcyzzz/AIO1@4eee8807",
+        },
+        "config": {
+            "suites": ["dev-linear-12x5", "dev-wired-normal-12x5", "dev-blind-12x5"],
+            "steps": 384,
+            "n_scale": 0.5,
+            "units": "physical",
+            "calm": False,
+        },
+        "suites": {
+            "dev-linear-12x5": {"n_units": 8, "steps": 384, "seed": 920720101, "full_horizon_mean_loss": 25.0},
+            "dev-wired-normal-12x5": {"n_units": 8, "steps": 384, "seed": 920720701, "full_horizon_mean_loss": 32.0},
+            "dev-blind-12x5": {
+                "kind": "blind_counterfactual",
+                "n_units": 8,
+                "steps": 384,
+                "seed": 920720601,
+                "arms": {
+                    "real_history": {"full_horizon_mean_loss": 18.0},
+                    "no_probe": {"full_horizon_mean_loss": 40.0},
+                    "allow_probe": {"full_horizon_mean_loss": 29.0},
+                },
+            },
+        },
+    }
+    base_path = tmp_path / "omniplan_384_half.json"
+    base_path.write_text(json.dumps(diag_payload), encoding="utf-8")
+
+    parsed = fw.load_baseline_references_from_json(base_path)
+    assert parsed["omniplan_suite_refs"] == {
+        "dev-linear-12x5": pytest.approx(25.0),
+        "dev-wired-normal-12x5": pytest.approx(32.0),
+        "dev-blind-12x5": pytest.approx(40.0),  # MUST use cold-start no_probe arm!
+    }
+    assert parsed["omniplan_protocol"]["steps"] == 384
+    assert parsed["omniplan_protocol"]["n_scale"] == pytest.approx(0.5)
+
+    rounds = [
+        _make_round(
+            "iter_0",
+            st_loss=38.0,
+            se_loss=33.0,
+            suite_linear_st=30.0,
+            suite_linear_se=26.0,
+            extra_suites={
+                "dev-wired-normal-12x5": {"student": 38.0, "search": 33.0},
+                "dev-blind-12x5": {"student": 46.0, "search": 40.0},
+            },
+        ),
+        _make_round(
+            "iter_50",
+            st_loss=29.0,
+            se_loss=25.0,
+            suite_linear_st=22.0,
+            suite_linear_se=19.0,
+            extra_suites={
+                "dev-wired-normal-12x5": {"student": 30.0, "search": 26.0},
+                "dev-blind-12x5": {"student": 35.0, "search": 30.0},
+            },
+        ),
+    ]
+
+    # (1) Matching eval protocol (384, n_scale=0.5) -> apples-to-apples on ALL 3 suites!
+    matched_proto = {
+        "steps": 384,
+        "n_scale": 0.5,
+        "units": "physical",
+        "calm": False,
+        "seeds": {
+            "dev-linear-12x5": 920720101,
+            "dev-wired-normal-12x5": 920720701,
+            "dev-blind-12x5": 920720601,
+        },
+    }
+    v_ok = fw.compute_flywheel_verdict(
+        rounds,
+        omniplan_suite_refs=parsed["omniplan_suite_refs"],
+        baseline_protocol=parsed["omniplan_protocol"],
+        eval_protocol=matched_proto,
+        omniplan_provenance=parsed["omniplan_provenance"],
+    )
+    _assert_no_nan_or_inf(v_ok)
+    vr_ok = v_ok["rounds"][-1]["vs_references"]
+    assert vr_ok["protocol_exact_match"] is True
+    assert vr_ok["omniplan_comparable"] is True
+    assert vr_ok["student_beats_omniplan"] is True
+    assert vr_ok["matched_suites"] == ["dev-linear-12x5", "dev-wired-normal-12x5", "dev-blind-12x5"]
+    assert vr_ok["per_suite"]["dev-blind-12x5"]["omniplan_ref"] == pytest.approx(40.0)
+    assert vr_ok["per_suite"]["dev-blind-12x5"]["student_beats_omniplan"] is True
+    # Default Hold (720/1.0 constant) was NOT matched at 384/0.5 -> Hold stays None!
+    assert vr_ok["hold_comparable"] is False
+    assert vr_ok["student_beats_hold"] is None
+    assert v_ok["verdicts"]["vs_public_omniplan"]["status"] == "STUDENT_BEATS_OMNIPLAN"
+    assert v_ok["verdicts"]["vs_public_omniplan"]["all_comparable_suites_student_beats_omniplan"] is True
+
+    # (2) Mismatched eval protocol (720, n_scale=1.0 vs 384, n_scale=0.5 baseline JSON) -> INCOMPARABLE!
+    v_bad = fw.compute_flywheel_verdict(
+        rounds,
+        omniplan_suite_refs=parsed["omniplan_suite_refs"],
+        baseline_protocol=parsed["omniplan_protocol"],
+        eval_protocol=_CANONICAL_720_PROTOCOL,
+    )
+    vr_bad = v_bad["rounds"][-1]["vs_references"]
+    assert vr_bad["protocol_exact_match"] is False
+    assert vr_bad["student_beats_omniplan"] is None
+    assert vr_bad["search_beats_omniplan"] is None
+    assert "protocol mismatch" in str(vr_bad["incomparable_reason"])
+    assert v_bad["verdicts"]["vs_public_omniplan"]["status"] == "INCOMPARABLE"
+
+
+def test_separated_verdicts_attribution_caveat_and_blind_boundary_notes() -> None:
+    """Verify separated Verdicts A/B/C, worst-10% & trip telemetry, attribution_caveat, and blind_attribution_note."""
+    rounds = [
+        _make_round(
+            "iter_0",
+            st_loss=50.0,
+            se_loss=40.0,
+            st_worst10=78.0,
+            st_trip_rate=12.5,
+            extra_suites={"dev-blind-12x5": {"student": 54.0, "search": 44.0}},
+        ),
+        _make_round(
+            "iter_50",
+            st_loss=38.0,
+            se_loss=31.0,
+            st_worst10=58.0,
+            st_trip_rate=6.25,
+            extra_suites={"dev-blind-12x5": {"student": 42.0, "search": 35.0}},
+        ),
+    ]
+    v = fw.compute_flywheel_verdict(rounds, eval_protocol=_CANONICAL_720_PROTOCOL)
+    _assert_no_nan_or_inf(v)
+    _ = json.dumps(v, allow_nan=False)
+
+    # Separated verdicts A, B, C
+    va = v["verdicts"]["search_improves_control"]
+    vb = v["verdicts"]["student_independent_progress"]
+    vc = v["verdicts"]["vs_public_omniplan"]
+
+    assert va["pass"] is True
+    assert va["unseen_future_disturbance_robustness"]["resample_future_disturbances_enforced"] is True
+    assert va["unseen_future_disturbance_robustness"]["blind_pomdp_belief_worlds_enforced"] is True
+
+    assert vb["pass"] is True
+    assert vb["search_off_deploy_only"] is True
+    assert vb["student_worst10_loss_r0"] == pytest.approx(78.0)
+    assert vb["student_worst10_loss_last"] == pytest.approx(58.0)
+    assert vb["student_worst10_loss_delta"] == pytest.approx(20.0)
+    assert vb["student_trip_rate_r0_pct"] == pytest.approx(12.5)
+    assert vb["student_trip_rate_last_pct"] == pytest.approx(6.25)
+    assert vb["retention_trend_ratio_mean"] == pytest.approx(1.2)
+    assert "descriptive trend ratio" in vb["attribution_caveat"]
+    assert "NOT standalone causal proof" in vb["attribution_caveat"]
+    assert v["attribution_caveat"] == vb["attribution_caveat"]
+
+    assert vc["comparable"] is True
+    assert vc["status"] == "BELOW_OMNIPLAN"
+
+    # Blind-control attribution boundaries must explicitly distinguish all 3 mechanisms
+    assert v["blind_suite_evaluated"] is True
+    note = v["blind_attribution_note"]
+    assert "passive/existing history" in note
+    assert "externally provided excitation/probing" in note
+    assert "self-initiated active probing" in note
+    assert "masked/swapped-response ablation" in note
+
+    md = fw.format_flywheel_markdown(v)
+    txt = fw.format_flywheel_terminal_table(v)
+    for rendered in (md, txt):
+        assert "search_improves_control" in rendered
+        assert "student_independent_progress" in rendered
+        assert "vs_public_omniplan" in rendered
+        assert "NOT standalone causal proof" in rendered
+        assert "passive/existing history" in rendered
+        assert "externally provided excitation/probing" in rendered
+        assert "self-initiated active probing" in rendered
+
+
+def test_cli_baseline_json_end_to_end_matched_protocol(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CLI `--baseline-json` enables apples-to-apples comparison on a fast 32-step n_scale=0.1 run."""
+    fake_fn, _calls = _make_recording_fake_search(action_value=0.0, gain_per_fork=1.0, belief_entropy_val=0.3)
+    monkeypatch.setattr(fw, "SearchConfig", _FakeSearchConfig)
+    monkeypatch.setattr(fw, "search_at_fork", fake_fn)
+
+    ckpt0 = tmp_path / "actor_iter0.pt"
+    ckpt1 = tmp_path / "actor_iter10.pt"
+    save_m5_deploy_checkpoint(ckpt0, _tiny_policy(seed=200), step_idx=0)
+    save_m5_deploy_checkpoint(ckpt1, _tiny_policy(seed=201), step_idx=10)
+
+    baseline_path = tmp_path / "omniplan_32_0p1.json"
+    baseline_path.write_text(
+        json.dumps(
+            {
+                "schema": "aio-dev-720-diag/1.0",
+                "controller": {"name": "AIO M.2.30M.OmniPlan", "class": "AIOM2Controller"},
+                "config": {"steps": 32, "n_scale": 0.1, "units": "physical", "calm": False},
+                "suites": {
+                    "dev-linear-12x5": {"steps": 32, "seed": 920720101, "full_horizon_mean_loss": 9999.0},
+                    "dev-blind-12x5": {
+                        "kind": "blind_counterfactual",
+                        "steps": 32,
+                        "seed": 920720601,
+                        "arms": {"no_probe": {"full_horizon_mean_loss": 9999.0}},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_json = tmp_path / "out_matched.json"
+    rc = flywheel_cli_main(
+        [
+            "--ckpts",
+            str(ckpt0),
+            str(ckpt1),
+            "--suites",
+            "dev-linear-12x5,dev-blind-12x5",
+            "--steps",
+            "32",
+            "--n-scale",
+            "0.1",
+            "--search-candidates",
+            "4",
+            "--search-horizon",
+            "8",
+            "--search-stride",
+            "8",
+            "--device",
+            "cpu",
+            "--baseline-json",
+            str(baseline_path),
+            "--out-json",
+            str(out_json),
+            "--quiet",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    _assert_no_nan_or_inf(payload)
+    vc = payload["verdicts"]["vs_public_omniplan"]
+    assert vc["comparable"] is True
+    assert vc["protocol_exact_match"] is True
+    assert vc["matched_suites"] == ["dev-linear-12x5", "dev-blind-12x5"]
+    assert vc["final_student_beats_omniplan"] is True
+    assert vc["final_student_beats_hold"] is None  # default 720 Hold constant stays guarded!
+    assert "blind_attribution_note" in payload["rounds"][0]["suites"]["dev-blind-12x5"]
+    assert "blind_attribution_note" in payload["rounds"][0]["suites"]["dev-blind-12x5"]["student"]
+
+
+def test_explicit_calibrated_override_and_suite_refs_dicts() -> None:
+    """Explicit calibrated scalar override & per-suite dicts work cleanly without leaking onto unmatched refs."""
+    shrunk_proto = {"steps": 384, "n_scale": 0.5, "units": "physical", "calm": False}
+    rounds_single = [
+        _make_round("iter_0", st_loss=26.0, se_loss=22.0),
+        _make_round("iter_50", st_loss=18.0, se_loss=15.0),
+    ]
+    # Explicit calibrated scalar override for OmniPlan on shrunk single-suite run; Hold remains default -> guarded None
+    v_ov = fw.compute_flywheel_verdict(rounds_single, omniplan_ref=20.0, eval_protocol=shrunk_proto)
+    vr_ov = v_ov["rounds"][-1]["vs_references"]
+    assert vr_ov["omniplan_comparable"] is True
+    assert vr_ov["omniplan_explicit_override"] is True
+    assert vr_ov["student_beats_omniplan"] is True
+    assert vr_ov["hold_comparable"] is False
+    assert vr_ov["student_beats_hold"] is None
+
+    # Explicit per-suite dicts (`omniplan_suite_refs` / `hold_suite_refs`) across multi-suite run
+    rounds_multi = [
+        _make_round(
+            "iter_0",
+            st_loss=40.0,
+            se_loss=34.0,
+            suite_linear_st=36.0,
+            suite_linear_se=30.0,
+            extra_suites={
+                "dev-wired-normal-12x5": {"student": 44.0, "search": 38.0},
+                "dev-fault-12x5": {"student": 50.0, "search": 42.0},
+            },
+        ),
+        _make_round(
+            "iter_50",
+            st_loss=30.0,
+            se_loss=25.0,
+            suite_linear_st=25.0,
+            suite_linear_se=21.0,
+            extra_suites={
+                "dev-wired-normal-12x5": {"student": 35.0, "search": 29.0},
+                "dev-fault-12x5": {"student": 42.0, "search": 35.0},
+            },
+        ),
+    ]
+    v_sr = fw.compute_flywheel_verdict(
+        rounds_multi,
+        omniplan_suite_refs={"dev-linear-12x5": 26.4990, "dev-wired-normal-12x5": 33.0},
+        hold_suite_refs={"dev-linear-12x5": 63.4517, "dev-wired-normal-12x5": 70.0},
+        eval_protocol=_CANONICAL_720_PROTOCOL,
+    )
+    vr_sr = v_sr["rounds"][-1]["vs_references"]
+    assert vr_sr["protocol_exact_match"] is True
+    assert vr_sr["matched_suites"] == ["dev-linear-12x5", "dev-wired-normal-12x5"]
+    assert vr_sr["unmatched_suites"] == ["dev-fault-12x5"]
+    assert vr_sr["per_suite"]["dev-linear-12x5"]["student_beats_omniplan"] is True
+    assert vr_sr["per_suite"]["dev-wired-normal-12x5"]["student_beats_omniplan"] is False
+    assert vr_sr["per_suite"]["dev-fault-12x5"]["student_beats_omniplan"] is None
+    assert vr_sr["per_suite"]["dev-linear-12x5"]["student_beats_hold"] is True
+    assert vr_sr["per_suite"]["dev-wired-normal-12x5"]["student_beats_hold"] is True
+    assert vr_sr["per_suite"]["dev-fault-12x5"]["student_beats_hold"] is None
+
+    # Scalar override on multi-suite run WITHOUT dev-linear-12x5 must still refuse aggregate comparison!
+    rounds_multi_nolin = [
+        _make_round(
+            "iter_0",
+            st_loss=20.0,
+            se_loss=16.0,
+            include_linear=False,
+            extra_suites={
+                "dev-wired-normal-12x5": {"student": 22.0, "search": 18.0},
+                "dev-fault-12x5": {"student": 18.0, "search": 14.0},
+            },
+        )
+    ]
+    v_refuse = fw.compute_flywheel_verdict(rounds_multi_nolin, omniplan_ref=25.0, eval_protocol=shrunk_proto)
+    assert v_refuse["rounds"][-1]["vs_references"]["omniplan_comparable"] is False
+    assert v_refuse["rounds"][-1]["vs_references"]["student_beats_omniplan"] is None

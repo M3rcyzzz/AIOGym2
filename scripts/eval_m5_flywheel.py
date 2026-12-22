@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI for the Automated Phase-1 "Three-Metric Flywheel" Gate (`aio.m5_search.flywheel_eval`).
+"""CLI for the Automated Phase-1 Flywheel Evaluation Gate (`aio.m5_search.flywheel_eval`).
 
 Evaluates a sequence of AIO M.5 checkpoints (`--ckpts ...` or auto-discovered from `--run-dir`)
 strictly on Pure-DEV 720-step suites (ZERO frozen-bench peeking) in TWO strictly comparable
@@ -8,15 +8,30 @@ modes on the exact same `ProcessBatch` instances:
   2. Causal Real-Hflash Search-Augmented Policy (`search_at_fork` with `batch.freeze_at(k)`
      + `resample_future_disturbances=True` + POMDP belief-set worlds on blind suites)
 
+Cleanly separates three scientific verdicts:
+  (A) `search_improves_control`: causal fork search vs current policy under unseen future disturbances
+  (B) `student_independent_progress`: search-OFF student progression across rounds (with descriptive
+      `retention_trend_ratio`, NOT standalone causal proof of distillation attribution)
+  (C) `vs_public_omniplan`: strictly protocol-gated apples-to-apples comparison against live public
+      `AIO M.2.30M.OmniPlan` (`M3rcyzzz/AIO1 @ 4eee8807456bc75cdd08a19050b1fedbe7ca795e`, `26.4990`
+      on exact 720-step `n_scale=1.0` `dev-linear-12x5`) or a protocol-matched `--baseline-json`
+      produced by `scripts/dev_720_diagnostic.py`.
+
+Blind-control boundary (`dev-blind-12x5`):
+  Explicitly distinguishes (1) utilizing passive/existing history, (2) utilizing externally provided
+  excitation/probing, and (3) self-initiated active probing verified via masked/swapped-response ablation.
+
 Examples:
   # Fast flywheel gate over auto-discovered checkpoints in a run directory:
   python scripts/eval_m5_flywheel.py --run-dir runs/m5_search_r1 --steps 720 --n-scale 0.25 \\
       --search-candidates 16 --search-horizon 48 --search-stride 4 --device cuda \\
       --out-json runs/m5_search_r1/flywheel_eval.json
 
-  # Explicit checkpoint sequence on full 7 Pure-DEV suites:
+  # Explicit checkpoint sequence on full 7 Pure-DEV suites with matched OmniPlan baseline JSON:
   python scripts/eval_m5_flywheel.py --ckpts iter0.pt iter25.pt iter50.pt iter100.pt \\
-      --suites all --steps 720 --n-scale 1.0 --device cuda --out-json /tmp/flywheel_full.json
+      --suites all --steps 720 --n-scale 1.0 --device cuda \\
+      --baseline-json /path/to/omniplan_dev_diag_720.json \\
+      --out-json /tmp/flywheel_full.json
 """
 from __future__ import annotations
 
@@ -165,17 +180,37 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--hold-ref",
         type=float,
-        default=DEFAULT_HOLD_REF_LINEAR_12X5,
-        help=f"Hold baseline reference loss on dev-linear-12x5 (default: {DEFAULT_HOLD_REF_LINEAR_12X5})",
+        default=None,
+        help=(
+            "Optional custom Hold reference loss calibrated to the exact eval protocol "
+            f"(omit to use canonical 720-step n_scale=1.0 dev-linear-12x5 constant "
+            f"{DEFAULT_HOLD_REF_LINEAR_12X5:.4f} under strict protocol-matching guard)"
+        ),
     )
     ap.add_argument(
         "--omniplan-ref",
         type=float,
-        default=DEFAULT_OMNIPLAN_REF_LINEAR_12X5,
+        default=None,
         help=(
-            "AIO M.2.30M.OmniPlan baseline reference loss on dev-linear-12x5 "
-            f"(default: {DEFAULT_OMNIPLAN_REF_LINEAR_12X5})"
+            "Optional custom AIO M.2.30M.OmniPlan reference loss calibrated to the exact eval protocol "
+            f"(omit to use verified canonical 720-step n_scale=1.0 dev-linear-12x5 constant "
+            f"{DEFAULT_OMNIPLAN_REF_LINEAR_12X5:.4f} from M3rcyzzz/AIO1 @ 4eee8807 under strict protocol guard)"
         ),
+    )
+    ap.add_argument(
+        "--baseline-json",
+        type=str,
+        default=None,
+        help=(
+            "Path to a verified dev_diag_720 JSON report (e.g. OmniPlan @ 4eee8807) or combined "
+            "{omniplan, hold} baseline bundle for apples-to-apples per-suite comparison"
+        ),
+    )
+    ap.add_argument(
+        "--hold-baseline-json",
+        type=str,
+        default=None,
+        help="Optional separate dev_diag_720 JSON report for Hold per-suite apples-to-apples comparison",
     )
     ap.add_argument(
         "--min-retention-ratio",
@@ -232,8 +267,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         units=args.units,
         device=device,
         calm=bool(args.calm),
-        hold_ref=float(args.hold_ref),
-        omniplan_ref=float(args.omniplan_ref),
+        hold_ref=float(args.hold_ref) if args.hold_ref is not None else None,
+        omniplan_ref=float(args.omniplan_ref) if args.omniplan_ref is not None else None,
+        baseline_json=args.baseline_json,
+        hold_baseline_json=args.hold_baseline_json,
         min_retention_ratio=float(args.min_retention_ratio),
         max_boundary_push_out_pct=float(args.max_boundary_push_out_pct),
     )
