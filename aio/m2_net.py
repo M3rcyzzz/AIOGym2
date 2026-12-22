@@ -2152,23 +2152,59 @@ class AIOM2Net(nn.Module):
         assert ms_delta is not None
         x = x + (self.gru_out(g_out) + ms_delta) * on[..., None]
 
-        z_pair, d_cv, d_mv, _ = self.pair_mem0.forward_seq(
-            x[:, :, :ncv], x[:, :, ncv:], pairing, cv_mask, mv_mask,
-            pair_state0=pair0_state0, mv_weight=mv_weight,
-        )
+        ckpt_stride, ckpt_mid = parse_grad_ckpt_mode(grad_ckpt) if torch.is_grad_enabled() else (0, False)
+
+        def _state_has_grad(obj: Any) -> bool:
+            if obj is None:
+                return False
+            if torch.is_tensor(obj):
+                return bool(obj.requires_grad)
+            if isinstance(obj, (tuple, list)):
+                return any(_state_has_grad(v) for v in obj)
+            if hasattr(obj, "__dict__"):
+                return any(_state_has_grad(v) for v in obj.__dict__.values())
+            return False
+
+        if ckpt_mid and not _state_has_grad(pair0_state0):
+            z_pair, d_cv, d_mv = torch.utils.checkpoint.checkpoint(
+                lambda hc_, hm_, pr_, cm_, mm_, s0_=pair0_state0, mw_=mv_weight: self.pair_mem0.forward_seq(
+                    hc_, hm_, pr_, cm_, mm_, pair_state0=s0_, mv_weight=mw_
+                )[:3],
+                x[:, :, :ncv], x[:, :, ncv:], pairing, cv_mask, mv_mask, use_reentrant=False,
+            )
+        else:
+            z_pair, d_cv, d_mv, _ = self.pair_mem0.forward_seq(
+                x[:, :, :ncv], x[:, :, ncv:], pairing, cv_mask, mv_mask,
+                pair_state0=pair0_state0, mv_weight=mv_weight,
+            )
         assert z_pair is not None and d_cv is not None and d_mv is not None
         z_gram, _ = self.mv_gram.forward_seq(x[:, :, ncv:], mv_mask, state0=gram_ema0)
-        z_pair = self.pair_axial0(z_pair, cv_mask, mv_mask, z_gram=z_gram, mv_weight=mv_weight)
+        if ckpt_mid:
+            z_pair = torch.utils.checkpoint.checkpoint(
+                lambda zp_, cm_, mm_, zg_, mw_=mv_weight: self.pair_axial0(
+                    zp_, cm_, mm_, z_gram=zg_, mv_weight=mw_
+                ),
+                z_pair, cv_mask, mv_mask, z_gram, use_reentrant=False,
+            )
+        else:
+            z_pair = self.pair_axial0(z_pair, cv_mask, mv_mask, z_gram=z_gram, mv_weight=mv_weight)
         x = x + torch.cat((d_cv, d_mv), dim=2)
 
         pair_sym = self._build_pair_sym(pairing)
-        ckpt_stride, ckpt_mid = parse_grad_ckpt_mode(grad_ckpt) if torch.is_grad_enabled() else (0, False)
         for li, blk in enumerate(self.blocks):
             if li == self.stage1:
-                z_pair = self.pair_refiner0(x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask)
-                if ckpt_mid and pair_mid_state0 is None:
+                if ckpt_mid:
                     z_pair = torch.utils.checkpoint.checkpoint(
-                        lambda hc_, hm_, zp_, cm_, mm_: self.pair_mem_mid.forward_seq(hc_, hm_, zp_, cm_, mm_)[0],
+                        lambda hc_, hm_, zp_, cm_, mm_: self.pair_refiner0(hc_, hm_, zp_, cm_, mm_),
+                        x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask, use_reentrant=False,
+                    )
+                else:
+                    z_pair = self.pair_refiner0(x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask)
+                if ckpt_mid and not _state_has_grad(pair_mid_state0):
+                    z_pair = torch.utils.checkpoint.checkpoint(
+                        lambda hc_, hm_, zp_, cm_, mm_, s0_=pair_mid_state0: self.pair_mem_mid.forward_seq(
+                            hc_, hm_, zp_, cm_, mm_, pair_state0=s0_
+                        )[0],
                         x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask, use_reentrant=False,
                     )
                 else:
@@ -2177,7 +2213,15 @@ class AIOM2Net(nn.Module):
                     )
                     assert z_pair_m is not None
                     z_pair = z_pair_m
-                z_pair = self.pair_axial1(z_pair, cv_mask, mv_mask, z_gram=z_gram, mv_weight=mv_weight)
+                if ckpt_mid:
+                    z_pair = torch.utils.checkpoint.checkpoint(
+                        lambda zp_, cm_, mm_, zg_, mw_=mv_weight: self.pair_axial1(
+                            zp_, cm_, mm_, z_gram=zg_, mv_weight=mw_
+                        ),
+                        z_pair, cv_mask, mv_mask, z_gram, use_reentrant=False,
+                    )
+                else:
+                    z_pair = self.pair_axial1(z_pair, cv_mask, mv_mask, z_gram=z_gram, mv_weight=mv_weight)
                 if ckpt_mid:
                     d_pipe = torch.utils.checkpoint.checkpoint(
                         lambda zp_, mb_, cm_, mm_, mw_=mv_weight: self.pipe_mem.inject_cv(zp_, mb_, cm_, mm_, mv_weight=mw_),
@@ -2188,8 +2232,20 @@ class AIOM2Net(nn.Module):
                 x = torch.cat((x[:, :, :ncv] + d_pipe, x[:, :, ncv:]), dim=2)
 
             if li == self.stage2 and self.pair_refiner1 is not None and self.pair_axial2 is not None:
-                z_pair = self.pair_refiner1(x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask)
-                z_pair = self.pair_axial2(z_pair, cv_mask, mv_mask, z_gram=z_gram, mv_weight=mv_weight)
+                if ckpt_mid:
+                    z_pair = torch.utils.checkpoint.checkpoint(
+                        lambda hc_, hm_, zp_, cm_, mm_: self.pair_refiner1(hc_, hm_, zp_, cm_, mm_),
+                        x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask, use_reentrant=False,
+                    )
+                    z_pair = torch.utils.checkpoint.checkpoint(
+                        lambda zp_, cm_, mm_, zg_, mw_=mv_weight: self.pair_axial2(
+                            zp_, cm_, mm_, z_gram=zg_, mv_weight=mw_
+                        ),
+                        z_pair, cv_mask, mv_mask, z_gram, use_reentrant=False,
+                    )
+                else:
+                    z_pair = self.pair_refiner1(x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask)
+                    z_pair = self.pair_axial2(z_pair, cv_mask, mv_mask, z_gram=z_gram, mv_weight=mv_weight)
                 if ckpt_mid:
                     d_pipe2 = torch.utils.checkpoint.checkpoint(
                         lambda zp_, mb_, cm_, mm_, mw_=mv_weight: self.pipe_mem.inject_cv(zp_, mb_, cm_, mm_, mv_weight=mw_),
@@ -2220,10 +2276,26 @@ class AIOM2Net(nn.Module):
                 canonical_sign, x, ncv, z_pair, mv_mask, mv_weight
             )
         planner_fn = self._seq_planner_fn if self._seq_planner_fn is not None else self.planner
-        mu, log_std, h_cv, h_mv, mus = planner_fn(
-            x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask,
-            mv_weight=mv_weight, dual_mv=dual_b,
-        )
+        if ckpt_mid:
+            def _run_planner_ckpt(
+                hc_: torch.Tensor, hm_: torch.Tensor, zp_: torch.Tensor, cm_: torch.Tensor, mm_: torch.Tensor
+            ) -> tuple[torch.Tensor, ...]:
+                mu_, ls_, hcv_, hmv_, mus_ = planner_fn(
+                    hc_, hm_, zp_, cm_, mm_, mv_weight=mv_weight, dual_mv=dual_b
+                )
+                return (mu_, ls_, hcv_, hmv_, *mus_)
+
+            plan_out = torch.utils.checkpoint.checkpoint(
+                _run_planner_ckpt,
+                x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask, use_reentrant=False,
+            )
+            mu, log_std, h_cv, h_mv = plan_out[0], plan_out[1], plan_out[2], plan_out[3]
+            mus = list(plan_out[4:])
+        else:
+            mu, log_std, h_cv, h_mv, mus = planner_fn(
+                x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask,
+                mv_weight=mv_weight, dual_mv=dual_b,
+            )
         z_pair_out = (
             z_pair[..., :nmv_phys, :] * (cv_mask[..., :, None] * mm_phys[..., None, :])[..., None]
             if dual_b is not None

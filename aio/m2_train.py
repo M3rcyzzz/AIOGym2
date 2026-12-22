@@ -38,6 +38,9 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
+if os.name != "nt":
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -390,6 +393,69 @@ def _append_replay_dedup(replay: deque[dict[str, Any]], ep: dict[str, Any]) -> b
                     return False
     replay.append(ep)
     return True
+
+
+def _resolve_auto_grad_ckpt_map(vram_gib: float) -> dict[int, str]:
+    """Return VRAM-aware per-size `grad_ckpt` defaults for `--grad-ckpt-* auto` (#413)."""
+    if vram_gib >= 70.0:
+        return {4: "off", 12: "off", 24: "half", 48: "half"}
+    if vram_gib >= 35.0:
+        return {4: "off", 12: "half", 24: "full", 48: "full"}
+    return {4: "full", 12: "full", 24: "full", 48: "full"}
+
+
+def _resolve_grad_ckpt_by_ncv(
+    raw_by_ncv: Mapping[int, str],
+    *,
+    default_mode: str,
+    vram_gib: float,
+) -> dict[int, str]:
+    """Resolve per-size `--grad-ckpt-{4,12,24,48}` strings including `auto` and validate each tier."""
+    auto_map = _resolve_auto_grad_ckpt_map(vram_gib)
+    resolved: dict[int, str] = {}
+    for tier in (4, 12, 24, 48):
+        raw = str(raw_by_ncv.get(tier, "")).strip()
+        mode = auto_map[tier] if raw.lower() == "auto" else (raw or default_mode)
+        parse_grad_ckpt_mode(mode)
+        resolved[tier] = mode
+    return resolved
+
+
+def _offload_episode_to_cpu(ep: dict[str, Any]) -> int:
+    """Offload CUDA episode tensors (excluding transient `tree_records`) to CPU on `<48 GiB` GPUs (#413)."""
+    moved = 0
+    for k, v in list(ep.items()):
+        if k != "tree_records" and isinstance(v, torch.Tensor) and v.device.type == "cuda":
+            ep[k] = v.cpu()
+            moved += 1
+    return moved
+
+
+def _resolve_tree_rl_chunking(
+    ncv: int,
+    *,
+    vram_gib: float,
+    requested_micro_units: int,
+    requested_max_branch_chunk: int,
+) -> tuple[int, Optional[int]]:
+    """Bound Tree-RL micro-unit & branch chunking on `<35 GiB` GPUs without enlarging explicit tighter caps (#413)."""
+    req_mu = max(1, int(requested_micro_units))
+    req_br = int(requested_max_branch_chunk) if int(requested_max_branch_chunk) > 0 else None
+    if 0.0 < vram_gib < 35.0:
+        ncv_i = int(ncv)
+        if ncv_i >= 24:
+            mu = 1
+            br = 2 if ncv_i >= 48 else 4
+        elif ncv_i >= 12:
+            mu = min(2, req_mu)
+            br = 4
+        else:
+            mu = min(2, req_mu)
+            br = 6
+        if req_br is not None:
+            br = min(br, req_br)
+        return mu, br
+    return req_mu, req_br
 
 
 def _backup_then_replace(src_tmp: Path, dst: Path, prev_backup: Path) -> None:
@@ -4631,11 +4697,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         default=True,
         help="Enable gradient checkpointing during base/tree updates (disable with --no-grad-ckpt on >=48 GB GPUs to avoid double-forward recomputation).",
     )
-    ap.add_argument("--grad-ckpt-4", type=str, default="", help="Per-size grad_ckpt override for ncv<=4: ''(inherit)|off|light|half|full.")
-    ap.add_argument("--grad-ckpt-12", type=str, default="", help="Per-size grad_ckpt override for ncv<=12: ''(inherit)|off|light|half|full.")
-    ap.add_argument("--grad-ckpt-24", type=str, default="", help="Per-size grad_ckpt override for ncv<=24: ''(inherit)|off|light|half|full.")
-    ap.add_argument("--grad-ckpt-48", type=str, default="", help="Per-size grad_ckpt override for ncv>24: ''(inherit)|off|light|half|full.")
-    ap.add_argument("--grad-ckpt-tree", type=str, default="", help="Optional grad_ckpt override for Tree-RL updates: ''(per-size)|off|light|half|full.")
+    ap.add_argument("--grad-ckpt-4", type=str, default="", help="Per-size grad_ckpt override for ncv<=4: ''(inherit)|auto|off|light|half|full.")
+    ap.add_argument("--grad-ckpt-12", type=str, default="", help="Per-size grad_ckpt override for ncv<=12: ''(inherit)|auto|off|light|half|full.")
+    ap.add_argument("--grad-ckpt-24", type=str, default="", help="Per-size grad_ckpt override for ncv<=24: ''(inherit)|auto|off|light|half|full.")
+    ap.add_argument("--grad-ckpt-48", type=str, default="", help="Per-size grad_ckpt override for ncv>24: ''(inherit)|auto|off|light|half|full.")
+    ap.add_argument("--grad-ckpt-tree", type=str, default="", help="Optional grad_ckpt override for Tree-RL updates: ''(per-size)|auto|off|light|half|full.")
     ap.add_argument("--compile-seq", action=argparse.BooleanOptionalAction, default=False, help="Compile forward_seq blocks & planner with torch.compile.")
     ap.add_argument("--compile-seq-mode", type=str, default="default", choices=["default", "reduce-overhead", "max-autotune"])
     ap.add_argument("--compile-step", action=argparse.BooleanOptionalAction, default=False, help="Compile static-shape forward_step blocks & planner with torch.compile.")
@@ -4683,16 +4749,32 @@ def main(argv: Optional[list[str]] = None) -> int:
         ap.error("--select-by dev requires positive --dev-val-every and --dev-val-steps")
     if args.resume_mode == "exact" and not args.resume:
         ap.error("--resume-mode exact requires --resume <checkpoint_path>")
+    out_dir = Path(args.out)
+    torch.set_num_threads(max(1, int(args.cpu_threads)))
+    if torch.cuda.is_available():
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    vram_gib = (
+        float(torch.cuda.get_device_properties(device).total_memory) / float(1024 ** 3)
+        if device.type == "cuda"
+        else 0.0
+    )
     _default_gc_mode = "full" if bool(args.grad_ckpt) else "off"
-    gc_by_ncv: dict[int, str] = {
-        4: str(args.grad_ckpt_4).strip() or _default_gc_mode,
-        12: str(args.grad_ckpt_12).strip() or _default_gc_mode,
-        24: str(args.grad_ckpt_24).strip() or _default_gc_mode,
-        48: str(args.grad_ckpt_48).strip() or _default_gc_mode,
-    }
-    for _gc_k, _gc_v in list(gc_by_ncv.items()):
-        parse_grad_ckpt_mode(_gc_v)
+    gc_by_ncv = _resolve_grad_ckpt_by_ncv(
+        {
+            4: str(args.grad_ckpt_4),
+            12: str(args.grad_ckpt_12),
+            24: str(args.grad_ckpt_24),
+            48: str(args.grad_ckpt_48),
+        },
+        default_mode=_default_gc_mode,
+        vram_gib=vram_gib,
+    )
     gc_tree_override = str(args.grad_ckpt_tree).strip()
+    if gc_tree_override.lower() == "auto":
+        gc_tree_override = ""
     if gc_tree_override:
         parse_grad_ckpt_mode(gc_tree_override)
 
@@ -4701,14 +4783,6 @@ def main(argv: Optional[list[str]] = None) -> int:
             if int(ncv_val) <= tier:
                 return gc_by_ncv[tier]
         return gc_by_ncv[48]
-
-    out_dir = Path(args.out)
-    torch.set_num_threads(max(1, int(args.cpu_threads)))
-    if torch.cuda.is_available():
-        torch.set_float32_matmul_precision("high")
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     random.seed(args.seed)
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -5272,6 +5346,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     replay: deque[dict[str, Any]] = deque(maxlen=args.replay_cap)
     if restored_replay_eps is not None:
         for ep_old in restored_replay_eps:
+            if device.type == "cuda" and 0.0 < vram_gib < 48.0:
+                _offload_episode_to_cpu(ep_old)
             _append_replay_dedup(replay, ep_old)
 
     if active_resume_mode == "exact":
@@ -5460,9 +5536,14 @@ def main(argv: Optional[list[str]] = None) -> int:
             ep["ticket"] = consumed_ticket
             ep["iter"] = int(it)
             ep["batch_sha256"] = batch_sha
+            if device.type == "cuda" and 0.0 < vram_gib < 48.0:
+                _offload_episode_to_cpu(ep)
             _append_replay_dedup(replay, ep)
-            if device.type == "cuda" and ep["ncv"] >= 24 and not use_async_rollout:
-                _maybe_trim_cuda_cache(device, frac=trim_frac)
+            if device.type == "cuda" and not use_async_rollout:
+                if 0.0 < vram_gib < 35.0:
+                    torch.cuda.empty_cache()
+                elif ep["ncv"] >= 24:
+                    _maybe_trim_cuda_cache(device, frac=trim_frac)
 
             is_dev_val_iter = (args.dev_val_every > 0) and (it % args.dev_val_every == 0)
             is_eval_iter = (args.eval_every > 0) and ((it % args.eval_every == 0) or (args.warmup_iters > 0 and it == args.warmup_iters))
@@ -5514,6 +5595,14 @@ def main(argv: Optional[list[str]] = None) -> int:
             if ep["tree_records"] and args.rl_epochs > 0:
                 _set_opt_lr(opt, lr_cur * float(args.rl_lr_mult))
                 gc_tree_now = gc_tree_override or _grad_ckpt_for_ncv(ep["ncv"])
+                eff_tree_mu, eff_max_br_chunk = _resolve_tree_rl_chunking(
+                    ep["ncv"],
+                    vram_gib=vram_gib,
+                    requested_micro_units=int(args.tree_micro_units),
+                    requested_max_branch_chunk=int(args.max_branch_chunk),
+                )
+                if device.type == "cuda" and 0.0 < vram_gib < 35.0:
+                    _maybe_trim_cuda_cache(device, frac=0.88)
                 for ep_idx in range(args.rl_epochs):
                     st_r = train_tree_rl_step_m2(
                         policy,
@@ -5521,14 +5610,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                         opt,
                         ep,
                         ep["tree_records"],
-                        micro_units=max(1, int(args.tree_micro_units)),
+                        micro_units=eff_tree_mu,
                         ppo_coef=args.ppo_coef,
                         awr_coef=args.awr_coef,
                         kl_coef=args.kl_coef,
                         target_std=args.target_std,
                         std_anchor_coef=args.std_anchor_coef,
                         snap_old_lp=(ep_idx == 0) and (not ep_is_async),
-                        max_branch_chunk=(args.max_branch_chunk if args.max_branch_chunk > 0 else None),
+                        max_branch_chunk=eff_max_br_chunk,
                         active_branches_only=args.active_branches_only,
                         cache_ema=True,
                         wddm_yield_ms=args.wddm_yield_ms,
