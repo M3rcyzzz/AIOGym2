@@ -66,6 +66,17 @@ from hflash.plants.prior import (
 )
 from hflash.plants.prior import build as build_linear
 from hflash.plants.registry import get_plant, list_plants
+from hflash.wiring import (
+    ROLE_NAMES as HFLASH_ROLE_NAMES,
+    PortCapability,
+    compute_wired_readback_same_dim,
+    inspect_batch_port_capabilities,
+)
+from hflash.work_order import (
+    HflashWorkOrder,
+    WorkOrderRecipe,
+    compile_work_order,
+)
 
 # ---------------------------------------------------------------------------
 # Strict zero-leakage plant discovery (ALL 34 Hflash split="train" plants)
@@ -524,14 +535,54 @@ MECH_PORT_EXECUTION_MODES: dict[str, dict[str, str]] = {
     "transport_inventory_net": _direct_ports(("F_in1", "F_in2", "u_xfr", "u_rec", "u_bst", "F_del1", "F_del2", "u_trim")),
 }
 
-for _mp_name in HFLASH_TRAIN_MECH_PLANTS:
-    assert _mp_name in MECH_PORT_EXECUTION_MODES, f"Missing MECH_PORT_EXECUTION_MODES entry for {_mp_name!r}"
-    _mp_ports = MECH_PORT_EXECUTION_MODES[_mp_name]
-    assert len(_mp_ports) == HFLASH_TRAIN_MECH_DIMS[_mp_name][1], (
-        f"MECH_PORT_EXECUTION_MODES[{_mp_name!r}] has {len(_mp_ports)} ports, expected {HFLASH_TRAIN_MECH_DIMS[_mp_name][1]}"
-    )
+# Validate legacy MECH_PORT_EXECUTION_MODES entries without imposing an import-time plant-name barrier (#558).
+assert len(MECH_PORT_EXECUTION_MODES) >= 34, (
+    f"Expected >=34 legacy MECH_PORT_EXECUTION_MODES entries, got {len(MECH_PORT_EXECUTION_MODES)}"
+)
+for _mp_name, _mp_ports in MECH_PORT_EXECUTION_MODES.items():
+    if _mp_name in HFLASH_TRAIN_MECH_DIMS:
+        assert len(_mp_ports) == HFLASH_TRAIN_MECH_DIMS[_mp_name][1], (
+            f"MECH_PORT_EXECUTION_MODES[{_mp_name!r}] has {len(_mp_ports)} ports, expected {HFLASH_TRAIN_MECH_DIMS[_mp_name][1]}"
+        )
     for _p_k, _p_m in _mp_ports.items():
         assert _p_m in PORT_EXECUTION_MODES, f"Invalid port mode {_p_m!r} on {_mp_name}.{_p_k}"
+
+
+def _port_capability_to_legacy_mode(cap: PortCapability, *, role: Optional[str] = None) -> str:
+    """Map a pure-Hflash `PortCapability` (+ optional compiled `WiringRole`) to legacy `PORT_EXECUTION_MODES`."""
+    if role == "outer_pi_sp":
+        return "explicit_inner_pi"
+    if role == "unknown":
+        return "unknown"
+    dc = str(getattr(cap, "device_capability", ""))
+    if dc == "native_sp_explicit_pi":
+        return "explicit_inner_pi"
+    if dc == "native_sp_follower":
+        return "first_order_follower_approx"
+    if dc == "native_sp_direct_sub":
+        return "direct_substitution"
+    if dc == "direct_drive":
+        return "direct_actuator"
+    bk = str(getattr(cap, "builtin_regulator_kind", "none"))
+    if bk == "explicit_inner_pi":
+        return "explicit_inner_pi"
+    if bk == "first_order_follower_approx":
+        return "first_order_follower_approx"
+    if bk == "direct_substitution":
+        return "direct_substitution"
+    return "unknown"
+
+
+def _aggregate_wiring_endpoint(roles: Sequence[str]) -> str:
+    """Reduce per-channel compiled upper write-point roles to a unit-level execution endpoint."""
+    if not roles:
+        return "unknown"
+    uniq = {str(r) for r in roles}
+    if len(uniq) == 1:
+        only = next(iter(uniq))
+        return only if only in ("direct_actuator", "built_in_sp", "outer_pi_sp", "mixed", "unknown") else "unknown"
+    known = {r for r in uniq if r != "unknown"}
+    return "mixed" if known else "unknown"
 
 
 def resolve_compositional_port_execution_modes(comp_family: str, n_zones: int) -> dict[str, str]:
@@ -933,10 +984,10 @@ class HflashPretrainArena:
         self,
         cfg: Any,
         b: int,
-        plant_name: str,
-        seed: int,
-        device: Any,
-        steps: int,
+        plant_name: Optional[str] = None,
+        seed: int = 0,
+        device: Any = "cpu",
+        steps: int = 64,
         prior: str = "full",
         history: str = "mixed",
         mask_history: bool = False,
@@ -953,6 +1004,9 @@ class HflashPretrainArena:
         plan_steps: Optional[int] = None,
         fixed_nseg: Optional[int] = None,
         frozen_problem: Optional[Any] = None,
+        work_order_cfg: Optional[Mapping[str, Any]] = None,
+        work_order: Optional[HflashWorkOrder] = None,
+        plant: Optional[Any] = None,
     ) -> None:
         if frozen_problem is not None:
             if int(steps) < 1:
@@ -972,19 +1026,52 @@ class HflashPretrainArena:
             )
             return
 
-        # Strict zero-leakage validation on every instantiation (including frozen aliases & suites).
-        _assert_not_frozen_mech_token(plant_name)
-        if plant_name not in _HFLASH_PRETRAIN_SET:
-            raise ValueError(
-                f"Plant {plant_name!r} is not in Hflash split='train' mechanistic pool "
-                f"(allowed {len(HFLASH_TRAIN_MECH_PLANTS)}: {HFLASH_TRAIN_MECH_PLANTS})"
+        if work_order is not None:
+            if int(b) != int(work_order.n_units):
+                raise ValueError(
+                    f"b={b} does not match work_order.n_units={work_order.n_units}"
+                )
+            self._init_from_work_order_args(
+                cfg=cfg,
+                work_order=work_order,
+                steps=steps,
+                device=device,
+                prior=prior,
+                history=history,
+                mask_history=mask_history,
+                archive_k=archive_k,
+                guard_mode=guard_mode,
+                quiet=quiet,
+                wrong_archive_prob=wrong_archive_prob,
+                archive_regime_shift=archive_regime_shift,
+                industrial_drift=industrial_drift,
+                preserve_track_limits=preserve_track_limits,
+                plant_name=plant_name,
             )
-        pinfo = get_plant(plant_name, include_contrib=False)
-        if pinfo.split != "train" or pinfo.heldout or pinfo.suite == "contrib_suite":
-            raise ValueError(
-                f"ZERO-LEAKAGE VIOLATION: plant {plant_name!r} has suite={pinfo.suite!r}, "
-                f"split={pinfo.split!r}, heldout={pinfo.heldout}"
-            )
+            return
+
+        if plant is not None:
+            raw_pname = str(plant_name) if plant_name else str(getattr(plant, "name", "custom_plant"))
+            _assert_not_frozen_mech_token(raw_pname)
+            _assert_not_frozen_mech_token(str(getattr(plant, "name", raw_pname)))
+            resolved_plant_name = raw_pname
+        else:
+            if not plant_name:
+                raise ValueError("HflashPretrainArena requires `plant_name`, `plant`, `work_order`, or `frozen_problem`")
+            # Strict zero-leakage validation on every instantiation (including frozen aliases & suites).
+            _assert_not_frozen_mech_token(plant_name)
+            if plant_name not in _HFLASH_PRETRAIN_SET:
+                raise ValueError(
+                    f"Plant {plant_name!r} is not in Hflash split='train' mechanistic pool "
+                    f"(allowed {len(HFLASH_TRAIN_MECH_PLANTS)}: {HFLASH_TRAIN_MECH_PLANTS})"
+                )
+            pinfo = get_plant(plant_name, include_contrib=False)
+            if pinfo.split != "train" or pinfo.heldout or pinfo.suite == "contrib_suite":
+                raise ValueError(
+                    f"ZERO-LEAKAGE VIOLATION: plant {plant_name!r} has suite={pinfo.suite!r}, "
+                    f"split={pinfo.split!r}, heldout={pinfo.heldout}"
+                )
+            resolved_plant_name = str(plant_name)
         if prior not in ("full", "primary", "primary_only", "mixed", "none"):
             raise ValueError(
                 f"Unsupported prior={prior!r}; expected one of ('full', 'primary', 'primary_only', 'mixed', 'none')"
@@ -1016,7 +1103,7 @@ class HflashPretrainArena:
         sim_dev = out_dev if out_dev.type in ("cpu", "cuda") else torch.device("cpu")
 
         self.b = int(b)
-        self.plant_name = str(plant_name)
+        self.plant_name = resolved_plant_name
         self.steps = int(steps)
         self.plan_steps = int(self.steps if plan_steps is None else plan_steps)
         self.dev = device
@@ -1038,6 +1125,8 @@ class HflashPretrainArena:
         self.archive_regime_shift = bool(archive_regime_shift)
         self.industrial_drift = bool(industrial_drift)
         self.preserve_track_limits = bool(preserve_track_limits)
+        self._work_order_cfg: Optional[dict[str, Any]] = dict(work_order_cfg) if work_order_cfg is not None else None
+        self._work_order: Optional[HflashWorkOrder] = None
 
         design_steps = int(self.plan_steps)
         total_horizon = self.w + design_steps
@@ -1062,7 +1151,7 @@ class HflashPretrainArena:
         self._batch: ProcessBatch = build_mech(
             self.b,
             seed=self.seed,
-            plants=[self.plant_name],
+            plants=[plant] if plant is not None else [self.plant_name],
             dims="compact",
             device=sim_dev,
             dtype=torch.float32,
@@ -1095,6 +1184,141 @@ class HflashPretrainArena:
                 fault_regime=flt_reg,
             )
         self._init_from_batch()
+
+    def _init_from_work_order_args(
+        self,
+        *,
+        cfg: Any,
+        work_order: HflashWorkOrder,
+        steps: Optional[int] = None,
+        device: Any = None,
+        prior: str = "full",
+        history: str = "cold_start",
+        mask_history: bool = False,
+        archive_k: Optional[int] = None,
+        guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast",
+        quiet: bool = False,
+        wrong_archive_prob: float = 0.0,
+        archive_regime_shift: bool = False,
+        industrial_drift: bool = False,
+        preserve_track_limits: bool = False,
+        plant_name: Optional[str] = None,
+    ) -> None:
+        if not isinstance(work_order, HflashWorkOrder):
+            raise TypeError(f"work_order must be HflashWorkOrder, got {type(work_order).__name__}")
+        work_order.verify_integrity()
+        if prior not in ("full", "primary", "primary_only", "mixed", "none"):
+            raise ValueError(
+                f"Unsupported prior={prior!r}; expected one of ('full', 'primary', 'primary_only', 'mixed', 'none')"
+            )
+        if history not in ("mixed", "random", "pi", "confounded_pi", "quiet", "cold_start", "masked_history"):
+            raise ValueError(
+                f"Unsupported history={history!r}; expected one of ('mixed', 'random', 'pi', 'confounded_pi', 'quiet', 'cold_start', 'masked_history')"
+            )
+        if history == "masked_history":
+            history = "mixed"
+            mask_history = True
+        eff_steps = int(work_order.plan_steps if steps is None else steps)
+        if eff_steps < 1:
+            raise ValueError(f"steps must be a positive integer, got steps={eff_steps}")
+
+        k_arc = 0 if history == "cold_start" else (int(getattr(cfg, "archive", 0)) if archive_k is None else int(archive_k))
+        if k_arc < 0:
+            raise ValueError(f"archive_k must be >= 0, got {k_arc}")
+
+        batch = work_order.batch
+        meta_pnames = batch.meta.get("unit_plant_names") or batch.meta.get("plant_names")
+        if isinstance(meta_pnames, (list, tuple)):
+            for mp in set(str(x) for x in meta_pnames):
+                _assert_not_frozen_mech_token(mp)
+        if plant_name is not None:
+            _assert_not_frozen_mech_token(str(plant_name))
+
+        out_dev = torch.device(batch.device if device is None else device)
+        sim_dev = out_dev if out_dev.type in ("cpu", "cuda") else torch.device("cpu")
+
+        if plant_name is not None:
+            resolved_name = str(plant_name)
+        elif work_order.unit_mother_families:
+            uniq_fams = sorted(set(str(x) for x in work_order.unit_mother_families))
+            resolved_name = uniq_fams[0] if len(uniq_fams) == 1 else f"work_order_{len(uniq_fams)}_families"
+        elif isinstance(meta_pnames, (list, tuple)) and len(meta_pnames) > 0:
+            uniq = sorted({str(x) for x in meta_pnames})
+            resolved_name = uniq[0] if len(uniq) == 1 else f"batch_{len(uniq)}_plants"
+        else:
+            resolved_name = f"work_order_{batch.ncv}x{batch.nmv}"
+
+        self.b = int(work_order.n_units)
+        self.plant_name = resolved_name
+        self.steps = eff_steps
+        self.plan_steps = int(work_order.plan_steps)
+        self.fixed_nseg = int(work_order.fixed_nseg)
+        self.dev = out_dev if device is None else device
+        self._out_dev = out_dev
+        self._sim_dev = sim_dev
+        self.groups = 1
+        self.prior_mode = str(prior)
+        self.history_kind = str(history)
+        self.mask_history = bool(mask_history) and (self.history_kind != "cold_start")
+        self.guard_mode = guard_mode
+        self.window = int(cfg.window)
+        self._spec_dim = int(getattr(cfg, "spec_dim", F_SPEC))
+        self._bound_active_input = bool(getattr(cfg, "bound_active_input", False))
+        self.archive_k = k_arc
+        self.w = 0 if history == "cold_start" else self.window * (1 + k_arc)
+        self.seed = int(work_order.seed)
+        self.quiet = bool(quiet)
+        self.wrong_archive_prob = float(wrong_archive_prob)
+        self.archive_regime_shift = bool(archive_regime_shift)
+        self.industrial_drift = bool(industrial_drift)
+        self.preserve_track_limits = bool(
+            preserve_track_limits or bool(batch.meta.get("preserve_track_limits", False))
+        )
+        self._work_order = work_order
+        self._work_order_cfg = None
+        self._batch = batch.to(sim_dev, torch.float32)
+        self._init_from_batch()
+
+    @classmethod
+    def from_work_order(
+        cls,
+        cfg: Any,
+        work_order: HflashWorkOrder,
+        *,
+        steps: Optional[int] = None,
+        device: Any = None,
+        prior: str = "full",
+        history: str = "cold_start",
+        mask_history: bool = False,
+        archive_k: Optional[int] = None,
+        guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast",
+        quiet: bool = False,
+        wrong_archive_prob: float = 0.0,
+        archive_regime_shift: bool = False,
+        industrial_drift: bool = False,
+        preserve_track_limits: bool = False,
+        plant_name: Optional[str] = None,
+    ) -> "HflashPretrainArena":
+        """Wrap ANY pure-Hflash `HflashWorkOrder` with ZERO plant-name branching (#558)."""
+        arena = cls.__new__(cls)
+        arena._init_from_work_order_args(
+            cfg=cfg,
+            work_order=work_order,
+            steps=steps,
+            device=device,
+            prior=prior,
+            history=history,
+            mask_history=mask_history,
+            archive_k=archive_k,
+            guard_mode=guard_mode,
+            quiet=quiet,
+            wrong_archive_prob=wrong_archive_prob,
+            archive_regime_shift=archive_regime_shift,
+            industrial_drift=industrial_drift,
+            preserve_track_limits=preserve_track_limits,
+            plant_name=plant_name,
+        )
+        return arena
 
     @classmethod
     def from_frozen_problem(
@@ -1141,6 +1365,8 @@ class HflashPretrainArena:
         industrial_drift: bool = False,
         preserve_track_limits: bool = False,
         plant_name: Optional[str] = None,
+        work_order_cfg: Optional[Mapping[str, Any]] = None,
+        work_order: Optional[HflashWorkOrder] = None,
     ) -> "HflashPretrainArena":
         """Wrap an arbitrary pre-built `ProcessBatch` (including wired/compositional batches) purely
         via `ProcessBatch` metadata/specs with ZERO plant-name branching (#558)."""
@@ -1209,20 +1435,157 @@ class HflashPretrainArena:
         arena.preserve_track_limits = bool(
             preserve_track_limits or bool(batch.meta.get("preserve_track_limits", False))
         )
+        arena._work_order_cfg = dict(work_order_cfg) if work_order_cfg is not None else None
+        arena._work_order = work_order
         arena._batch = batch.to(sim_dev, torch.float32)
         arena._init_from_batch()
         return arena
 
     def _init_from_batch(self) -> None:
-        """Finalize history/cold-start buffers, dynamic spec, and 8-metric buffers from `self._batch`."""
+        """Finalize work-order compilation, cached masks, prehistory, dynamic spec, and 8-metric buffers."""
         out_dev = self._out_dev
+        sim_dev = self._sim_dev
         self.c = int(self._batch.ncv)
         self.m = int(self._batch.nmv)
+
+        # Unified work-order hook (shared by Linear, Mech, Compositional, and any dynamic Plant; #558).
+        self.work_order: Optional[HflashWorkOrder] = None
+        self.work_order_id: Optional[str] = None
+        self.physical_task_id: Optional[str] = None
+        self.controller_view_id: Optional[str] = None
+        self.unit_task_weights: Optional[torch.Tensor] = None
+        self.unit_action_seeds: Optional[torch.Tensor] = None
+        self.unit_mother_families: tuple[str, ...] = ()
+        self.unit_topologies: tuple[str, ...] = ()
+        self.unit_device_capabilities: tuple[tuple[str, ...], ...] = ()
+        self.unit_upper_write_points: tuple[tuple[str, ...], ...] = ()
+        self.unit_inner_loop_impls: tuple[tuple[str, ...], ...] = ()
+        self.lock_per_unit_sampling: bool = False
+
+        wo_active: Optional[HflashWorkOrder] = getattr(self, "_work_order", None)
+        wo_cfg = getattr(self, "_work_order_cfg", None)
+        if wo_active is not None:
+            self._batch = wo_active.batch.to(sim_dev, torch.float32)
+        elif wo_cfg is not None and self._batch.wiring_spec is None:
+            cfg_d = dict(wo_cfg)
+            extra_unit_ids = cfg_d.pop("unit_ids", None)
+            extra_fams = cfg_d.pop("unit_mother_families", None)
+            extra_topos = cfg_d.pop("unit_topologies", None)
+            extra_weights = cfg_d.pop("unit_task_weights", None)
+            extra_auth_ev = cfg_d.pop("auth_events_per_unit", None)
+            extra_builtin = cfg_d.pop("builtin_regulators", None)
+
+            if "partition_family" not in cfg_d or not str(cfg_d["partition_family"]).strip():
+                if isinstance(self, HflashCompositionalArena):
+                    cfg_d["partition_family"] = f"comp:{self.comp_family}"
+                elif isinstance(self, HflashLinearArena):
+                    cfg_d["partition_family"] = "linear"
+                else:
+                    cfg_d["partition_family"] = str(self.plant_name)
+            if "partition_topology" not in cfg_d or not str(cfg_d["partition_topology"]).strip():
+                if isinstance(self, HflashCompositionalArena):
+                    cfg_d["partition_topology"] = f"{self.n_zones}z_{self.topology}"
+                else:
+                    cfg_d["partition_topology"] = f"{self.c}x{self.m}"
+            cfg_d["plan_steps"] = int(self.plan_steps)
+            cfg_d["handover_tick"] = int(self.w)
+            cfg_d["fixed_nseg"] = int(self.fixed_nseg)
+            if bool(getattr(self, "quiet", False)):
+                # Enforce bumpless quiet zero-drift invariants (< 1e-4) on quiet tickets.
+                cfg_d["auth_event_prob"] = 0.0
+                cfg_d["delay_ticks_choices"] = (0,)
+                cfg_d["period_ticks_choices"] = (1,)
+                cfg_d["slow_sensor_prob"] = 0.0
+                cfg_d["readback_modes"] = ("normal",)
+                cfg_d["readback_stale_period_ticks"] = 0
+            recipe = WorkOrderRecipe.from_dict(cfg_d)
+            wo_active = compile_work_order(
+                self._batch,
+                recipe,
+                seed=int(self.seed),
+                unit_ids=extra_unit_ids,
+                unit_mother_families=extra_fams,
+                unit_topologies=extra_topos,
+                unit_task_weights=extra_weights,
+                auth_events_per_unit=extra_auth_ev,
+                builtin_regulators=extra_builtin,
+                calm_reset=bool(getattr(self, "quiet", False)),
+            )
+            self._batch = wo_active.batch.to(sim_dev, torch.float32)
+
+        if wo_active is not None:
+            self.work_order = wo_active
+            self.work_order_id = str(wo_active.work_order_id)
+            self.physical_task_id = str(getattr(wo_active, "physical_task_id", "") or "") or None
+            self.controller_view_id = str(getattr(wo_active, "controller_view_id", "") or "") or None
+            self.unit_task_weights = wo_active.unit_task_weights.to(device=out_dev, dtype=torch.float32).clone()
+            self.unit_action_seeds = wo_active.unit_action_seeds.to(device=out_dev, dtype=torch.int64).clone()
+            self.unit_mother_families = tuple(str(x) for x in wo_active.unit_mother_families)
+            self.unit_topologies = tuple(str(x) for x in wo_active.unit_topologies)
+            self.unit_device_capabilities = tuple(
+                tuple(str(x) for x in r) for r in wo_active.unit_device_capabilities
+            )
+            self.unit_upper_write_points = tuple(
+                tuple(str(x) for x in r) for r in wo_active.unit_upper_write_points
+            )
+            self.unit_inner_loop_impls = tuple(
+                tuple(str(x) for x in r) for r in wo_active.unit_inner_loop_impls
+            )
+            self.lock_per_unit_sampling = True
+            self._batch.meta["work_order_id"] = self.work_order_id
+            if self.physical_task_id is not None:
+                self._batch.meta["physical_task_id"] = self.physical_task_id
+            if self.controller_view_id is not None:
+                self._batch.meta["controller_view_id"] = self.controller_view_id
+        else:
+            bmeta = self._batch.meta
+            if isinstance(bmeta.get("work_order_id"), str):
+                self.work_order_id = str(bmeta["work_order_id"])
+            if isinstance(bmeta.get("physical_task_id"), str):
+                self.physical_task_id = str(bmeta["physical_task_id"])
+            if isinstance(bmeta.get("controller_view_id"), str):
+                self.controller_view_id = str(bmeta["controller_view_id"])
+            if isinstance(bmeta.get("unit_task_weights"), torch.Tensor) and int(bmeta["unit_task_weights"].numel()) == self.b:
+                self.unit_task_weights = bmeta["unit_task_weights"].to(device=out_dev, dtype=torch.float32).clone()
+            if isinstance(bmeta.get("unit_action_seeds"), torch.Tensor) and int(bmeta["unit_action_seeds"].numel()) == self.b:
+                self.unit_action_seeds = bmeta["unit_action_seeds"].to(device=out_dev, dtype=torch.int64).clone()
+                self.lock_per_unit_sampling = True
+            if isinstance(bmeta.get("unit_mother_families"), (list, tuple)) and len(bmeta["unit_mother_families"]) == self.b:
+                self.unit_mother_families = tuple(str(x) for x in bmeta["unit_mother_families"])
+            if isinstance(bmeta.get("unit_topologies"), (list, tuple)) and len(bmeta["unit_topologies"]) == self.b:
+                self.unit_topologies = tuple(str(x) for x in bmeta["unit_topologies"])
+            if self._batch.wiring_spec is not None:
+                layers_all = [self._batch.wiring_spec.channel_fact_layers(u) for u in range(self.b)]
+                self.unit_device_capabilities = tuple(
+                    tuple(str(x["device_capability"]) for x in lu) for lu in layers_all
+                )
+                self.unit_upper_write_points = tuple(
+                    tuple(str(x["upper_write_point"]) for x in lu) for lu in layers_all
+                )
+                self.unit_inner_loop_impls = tuple(
+                    tuple(str(x["inner_loop_impl"]) for x in lu) for lu in layers_all
+                )
+
+        # Precompute same-dim readback mask ONCE on-device (ZERO per-tick .item() / .cpu() / .tolist()).
+        self._cached_same_dim_pub: Optional[torch.Tensor] = (
+            compute_wired_readback_same_dim(self._batch, permuted=True).to(device=sim_dev, dtype=torch.bool)
+            if self._batch.wiring_spec is not None
+            else None
+        )
 
         self._sim_k: int = 0
         self._state: SimState
         self._cum_tgt_shift: torch.Tensor
         full_hist, spec_takeover, prior_takeover, dt_takeover = self._build_prehistory()
+
+        # Snapshot cumulative wiring factual baseline at takeover (pure on-device, zero sync)
+        # so end-of-episode `extract_wiring_factual_summary` measures exact rollout-window counts.
+        ws_handover = getattr(self._state, "wiring_state", None)
+        self._handover_wiring_factual: Optional[dict[str, torch.Tensor]] = (
+            {k: v.clone() for k, v in ws_handover.channel_factual_summary(self._batch).items()}
+            if (self._batch.wiring_spec is not None and ws_handover is not None)
+            else None
+        )
 
         # Dynamic per-tick spec (CV zone bounds / weights / MV limits update on grade shifts,
         # matching AIOM4PublicController per-tick spec encoding, #428); prior & dt remain static.
@@ -1359,7 +1722,8 @@ class HflashPretrainArena:
         return "exact_symbolic_dae" if self.plant_name in HFLASH_TRAIN_MECH_DAE else "exact_symbolic_ode"
 
     def _shadow_port_execution_modes(self) -> dict[str, str]:
-        """Orthogonal per-port execution mode map (`direct_actuator` | `explicit_inner_pi` | `first_order_follower_approx` | `direct_substitution` | `unknown`, #554)."""
+        """Orthogonal per-port execution mode map derived capability-first (`wiring_spec` ->
+        `plant.meta` -> legacy `MECH_PORT_EXECUTION_MODES` -> `inspect_batch_port_capabilities`, #558)."""
         ov = getattr(self, "_frozen_port_execution_modes", None)
         if isinstance(ov, Mapping) and len(ov) > 0:
             return dict(ov)
@@ -1367,6 +1731,34 @@ class HflashPretrainArena:
             meta_pm = self._batch.meta.get("port_execution_modes")
             if isinstance(meta_pm, Mapping) and len(meta_pm) > 0:
                 return {str(k): str(v) for k, v in meta_pm.items()}
+            wspec = getattr(self._batch, "wiring_spec", None)
+            if wspec is not None and len(getattr(wspec, "port_capabilities", ())) > 0:
+                caps0 = wspec.port_capabilities[0]
+                roles0 = wspec.roles(0, policy_view=False)
+                out_w: dict[str, str] = {}
+                for j, cap in enumerate(caps0):
+                    if cap.active:
+                        r_j = roles0[j] if j < len(roles0) else None
+                        out_w[str(cap.port_name)] = _port_capability_to_legacy_mode(cap, role=r_j)
+                if out_w:
+                    return out_w
+            for g in (self._batch.mech_groups or ()):
+                for q in g.m.plants:
+                    q_meta = getattr(q, "meta", None)
+                    q_pm = q_meta.get("port_execution_modes") if isinstance(q_meta, Mapping) else None
+                    if isinstance(q_pm, Mapping) and len(q_pm) > 0:
+                        return {str(k): str(v) for k, v in q_pm.items()}
+            if self.plant_name in MECH_PORT_EXECUTION_MODES:
+                return dict(MECH_PORT_EXECUTION_MODES[self.plant_name])
+            caps_all = inspect_batch_port_capabilities(self._batch)
+            if caps_all:
+                out_c = {
+                    str(cap.port_name): _port_capability_to_legacy_mode(cap)
+                    for cap in caps_all[0]
+                    if cap.active
+                }
+                if out_c:
+                    return out_c
         mv_names = self._batch.mv_names if hasattr(self, "_batch") else None
         return resolve_mech_port_execution_modes(self.plant_name, mv_names=mv_names)
 
@@ -1374,14 +1766,29 @@ class HflashPretrainArena:
         """Build vectorized `(B, nmv)` int64 table mapping each unit's canonical MV slot `j` to its
         exact physical port execution mode ID in `PORT_EXECUTION_MODES` (`-1` for unused slots, #558).
 
-        Aligns strictly with `g.chan` on every mechanistic / compositional `MechGroupRuntime` so
-        per-unit channel shuffling NEVER misattributes faults or caps to sibling ports on the same plant.
-        Prefers explicit `ProcessBatch.meta` per-unit port execution specs when present.
+        Aligns strictly with `wiring_spec` / `g.chan` / `inspect_batch_port_capabilities` so
+        per-unit channel shuffling and brand-new plants NEVER misattribute ports.
         """
         sim_dev = self._sim_dev
         n_b = int(self._batch.n)
         nmv = int(self._batch.nmv)
         slot_mode = torch.full((n_b, nmv), -1, device=sim_dev, dtype=torch.long)
+
+        wspec = getattr(self._batch, "wiring_spec", None)
+        if wspec is not None and len(getattr(wspec, "port_capabilities", ())) == n_b:
+            r_cpu = wspec.role_id.detach().cpu().tolist()
+            w_ids = torch.full((n_b, nmv), -1, dtype=torch.long)
+            for u_i in range(n_b):
+                caps_u = wspec.port_capabilities[u_i]
+                for j in range(min(nmv, len(caps_u))):
+                    cap = caps_u[j]
+                    if cap.active:
+                        r_id = int(r_cpu[u_i][j])
+                        r_str = HFLASH_ROLE_NAMES[r_id] if 0 <= r_id < len(HFLASH_ROLE_NAMES) else "unknown"
+                        m_str = _port_capability_to_legacy_mode(cap, role=r_str)
+                        w_ids[u_i, j] = _PORT_MODE_TO_ID.get(m_str, _UNKNOWN_PORT_MODE_ID)
+            return w_ids.to(device=sim_dev)
+
         port_modes = self._shadow_port_execution_modes()
         covered = torch.zeros(n_b, device=sim_dev, dtype=torch.bool)
 
@@ -1437,7 +1844,7 @@ class HflashPretrainArena:
                 slot_mode[idx_d] = torch.where(uncov_g[:, None], dst[:, :nmv], slot_mode[idx_d])
                 covered[idx_d] = True
 
-        if not bool(self._batch.mech_groups) or int(covered.shape[0]) > 0:
+        if not bool(self._batch.mech_groups) or not bool(covered.all().item()):
             mv_names = self._batch.mv_names
             row_ids = [
                 _PORT_MODE_TO_ID.get(
@@ -2548,6 +2955,220 @@ class HflashPretrainArena:
             ),
         )
 
+    @torch.no_grad()
+    def extract_wiring_factual_summary(
+        self,
+        ep: Optional[Mapping[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Perform ONE end-of-episode host transfer extracting exact per-channel & per-instance wiring facts (#558).
+
+        Combines:
+          - `self._state.wiring_state.channel_factual_summary(self._batch)` (minus takeover baseline for
+            cumulative counters, preserving exact rollout-window counts & live `in_flight_pending`),
+          - `self._batch.wiring_spec.channel_fact_layers(...)` (3 separated layers: `device_capability`,
+            `upper_write_point`, `inner_loop_impl`),
+          - mutually exclusive per-instance termination reasons (`completed_live`, `process_trip`,
+            `numeric_fail`, `pre_dead`), and locked `unit_task_weights`.
+        """
+        n_traj = int(self.b) * int(self.groups)
+        nmv = int(self.m)
+        sim_dev = self._sim_dev
+        wspec = getattr(self._batch, "wiring_spec", None)
+        ws = getattr(self._state, "wiring_state", None)
+        wired = bool(wspec is not None and ws is not None)
+
+        # Build termination flags on-device & transfer in ONE single stack.
+        pre_dead_d = self._sh_pre_dead.to(device=sim_dev, dtype=torch.bool).reshape(n_traj)
+        dead_final_d = self.dead.to(device=sim_dev, dtype=torch.bool).reshape(n_traj)
+        ever_pt_d = self._sh_ever_proc_trip.to(device=sim_dev, dtype=torch.bool).reshape(n_traj)
+        ever_nf_d = self._sh_ever_num_fail.to(device=sim_dev, dtype=torch.bool).reshape(n_traj)
+        if ep is not None and isinstance(ep.get("events"), torch.Tensor):
+            ev_t = ep["events"].to(device=sim_dev)
+            if int(ev_t.shape[0]) == n_traj and ev_t.ndim == 3 and int(ev_t.shape[2]) >= 2:
+                ever_pt_d = ever_pt_d | (ev_t[:, :, 0] > 0.5).any(dim=1)
+                ever_nf_d = ever_nf_d | (ev_t[:, :, 1] > 0.5).any(dim=1)
+        term_flags_cpu = torch.stack((pre_dead_d, ever_nf_d, ever_pt_d, dead_final_d), dim=0).detach().cpu().tolist()
+
+        termination_reasons: list[str] = []
+        term_counts: dict[str, int] = {
+            "completed_live": 0,
+            "process_trip": 0,
+            "numeric_fail": 0,
+            "pre_dead": 0,
+        }
+        for i in range(n_traj):
+            if term_flags_cpu[0][i]:
+                reason = "pre_dead"
+            elif term_flags_cpu[1][i]:
+                reason = "numeric_fail"
+            elif term_flags_cpu[2][i] or term_flags_cpu[3][i]:
+                reason = "process_trip"
+            else:
+                reason = "completed_live"
+            termination_reasons.append(reason)
+            term_counts[reason] += 1
+
+        # Single transfer for active MV mask, dt, and locked unit_task_weights.
+        mvm_cpu = (self._batch.c["mvm"].to(device=sim_dev) > 0.5).detach().cpu().tolist()
+        dt_d = self.dt.to(device=sim_dev, dtype=torch.float64).reshape(n_traj)
+        utw_raw = getattr(self, "unit_task_weights", None)
+        if isinstance(utw_raw, torch.Tensor) and int(utw_raw.numel()) == n_traj:
+            tw_d = utw_raw.to(device=sim_dev, dtype=torch.float64).reshape(n_traj)
+        elif isinstance(utw_raw, torch.Tensor) and int(utw_raw.numel()) == int(self.b):
+            tw_d = utw_raw.to(device=sim_dev, dtype=torch.float64).reshape(int(self.b)).repeat_interleave(int(self.groups))
+        else:
+            tw_d = torch.ones((n_traj,), device=sim_dev, dtype=torch.float64)
+        dt_tw_cpu = torch.stack((dt_d, tw_d), dim=0).detach().cpu().tolist()
+        dt_list = [float(x) for x in dt_tw_cpu[0]]
+        task_weights_list = [float(x) for x in dt_tw_cpu[1]]
+
+        int_keys = (
+            "valid_window_ticks",
+            "packets_sent_count",
+            "settled_adopted_count",
+            "settled_rejected_auth_count",
+            "settled_rejected_epoch_count",
+            "settled_expired_count",
+            "settled_rejected_group_count",
+            "settled_rejected_nonfinite_count",
+            "in_flight_pending",
+            "active_pending_count",
+        )
+        flt_keys = (
+            "cum_actuator_travel",
+            "cum_drive_cmd_travel",
+            "cum_sp_travel",
+        )
+        cum_int_keys = set(int_keys[:8])
+
+        if wired:
+            assert wspec is not None and ws is not None
+            raw_cur = ws.channel_factual_summary(self._batch)
+            base_fact = getattr(self, "_handover_wiring_factual", None)
+            use_base = (
+                isinstance(base_fact, Mapping)
+                and "valid_window_ticks" in base_fact
+                and tuple(base_fact["valid_window_ticks"].shape) == (n_traj, nmv)
+            )
+            int_tensors = []
+            for k_i in int_keys:
+                t_v = raw_cur[k_i].to(device=sim_dev, dtype=torch.int64)
+                if use_base and k_i in cum_int_keys and k_i in base_fact:
+                    t_v = (t_v - base_fact[k_i].to(device=sim_dev, dtype=torch.int64)).clamp_min(0)
+                int_tensors.append(t_v)
+            flt_tensors = []
+            for k_f in flt_keys:
+                t_f = raw_cur[k_f].to(device=sim_dev, dtype=torch.float64)
+                if use_base and k_f in base_fact:
+                    t_f = (t_f - base_fact[k_f].to(device=sim_dev, dtype=torch.float64)).clamp_min(0.0)
+                flt_tensors.append(t_f)
+            # ONE single host transfer for all int counters and ONE for all float counters!
+            int_cpu = torch.stack(int_tensors, dim=0).detach().cpu().tolist()
+            flt_cpu = torch.stack(flt_tensors, dim=0).detach().cpu().tolist()
+            layers_per_traj = [wspec.channel_fact_layers(i) for i in range(n_traj)]
+        else:
+            int_cpu = [[[0] * nmv for _ in range(n_traj)] for _ in int_keys]
+            flt_cpu = [[[0.0] * nmv for _ in range(n_traj)] for _ in flt_keys]
+            caps_all = inspect_batch_port_capabilities(self._batch)
+            layers_per_traj = []
+            for i in range(n_traj):
+                caps_i = caps_all[i] if i < len(caps_all) else ()
+                row_l = []
+                for j in range(nmv):
+                    if j < len(caps_i):
+                        c_j = caps_i[j]
+                        uwp = "built_in_sp" if c_j.has_builtin_regulator else "direct_actuator"
+                        row_l.append(
+                            dict(
+                                mv_idx=j,
+                                physical_device_id=str(c_j.physical_device_id),
+                                write_tag=f"{c_j.port_name}.{'SP' if c_j.has_builtin_regulator else 'CMD'}",
+                                write_unit=str(c_j.unit or "eu"),
+                                device_capability=str(c_j.device_capability),
+                                upper_write_point=uwp,
+                                inner_loop_impl=str(c_j.inner_loop_impl),
+                            )
+                        )
+                    else:
+                        row_l.append(
+                            dict(
+                                mv_idx=j,
+                                physical_device_id=f"mv_{j}",
+                                write_tag=f"mv_{j}",
+                                write_unit="eu",
+                                device_capability="unknown",
+                                upper_write_point="unknown",
+                                inner_loop_impl="none",
+                            )
+                        )
+                layers_per_traj.append(tuple(row_l))
+
+        unit_endpoints: list[str] = []
+        raw_wids = self._batch.meta.get("unit_wiring_ids")
+        unit_wiring_ids: list[str] = []
+        per_traj_channels: list[list[dict[str, Any]]] = []
+        for i in range(n_traj):
+            ch_rows: list[dict[str, Any]] = []
+            act_roles: list[str] = []
+            for j in range(nmv):
+                if not bool(mvm_cpu[i][j]):
+                    continue
+                ly = layers_per_traj[i][j]
+                uwp_s = str(ly["upper_write_point"])
+                act_roles.append(uwp_s)
+                rej_auth = int(int_cpu[3][i][j])
+                rej_ep = int(int_cpu[4][i][j])
+                rej_exp = int(int_cpu[5][i][j])
+                rej_grp = int(int_cpu[6][i][j])
+                rej_nf = int(int_cpu[7][i][j])
+                ch_rows.append(
+                    dict(
+                        mv_idx=int(j),
+                        device_capability=str(ly["device_capability"]),
+                        upper_write_point=uwp_s,
+                        inner_loop_impl=str(ly["inner_loop_impl"]),
+                        valid_window_ticks=int(int_cpu[0][i][j]),
+                        packets_sent=int(int_cpu[1][i][j]),
+                        settled_adopted=int(int_cpu[2][i][j]),
+                        settled_rejected_auth=rej_auth,
+                        settled_rejected_epoch=rej_ep,
+                        settled_expired=rej_exp,
+                        settled_rejected_group=rej_grp,
+                        settled_rejected_nonfinite=rej_nf,
+                        settled_rejected=rej_auth + rej_ep + rej_exp + rej_grp + rej_nf,
+                        in_flight_pending=int(int_cpu[8][i][j]),
+                        active_pending_count=int(int_cpu[9][i][j]),
+                        actual_actuator_travel=float(flt_cpu[0][i][j]),
+                        drive_cmd_travel=float(flt_cpu[1][i][j]),
+                        sp_travel=float(flt_cpu[2][i][j]),
+                    )
+                )
+            per_traj_channels.append(ch_rows)
+            ep_str = _aggregate_wiring_endpoint(act_roles)
+            unit_endpoints.append(ep_str)
+            if isinstance(raw_wids, (list, tuple)) and len(raw_wids) == n_traj:
+                unit_wiring_ids.append(str(raw_wids[i]))
+            elif isinstance(raw_wids, (list, tuple)) and len(raw_wids) == int(self.b):
+                unit_wiring_ids.append(str(raw_wids[i // max(1, int(self.groups))]))
+            else:
+                unit_wiring_ids.append(f"default:{ep_str}")
+
+        return dict(
+            wired=wired,
+            work_order_id=getattr(self, "work_order_id", None),
+            n_base_units=int(self.b),
+            groups=int(self.groups),
+            n_trajectories=n_traj,
+            rollout_steps=int(self.time),
+            dt=dt_list,
+            unit_task_weights=task_weights_list,
+            unit_execution_endpoints=unit_endpoints,
+            unit_wiring_ids=unit_wiring_ids,
+            termination_reasons=termination_reasons,
+            termination_reason_counts=term_counts,
+            per_trajectory_channels=per_traj_channels,
+        )
+
     def realized_unit_identities(self) -> list[str]:
         """Return actual per-base-unit realized catalog identity (length `self.b`)."""
         frozen_ids = getattr(self, "_frozen_unit_identities", None)
@@ -2778,20 +3399,32 @@ class HflashPretrainArena:
         mv_ach_sd_raw = obs.get("mv_ach_same_dim")
         if mv_ach_sd_raw is not None:
             same_dim_pub = mv_ach_sd_raw.to(device=dev, dtype=f64) > 0.5
-        elif w_batch is not None:
-            sd_m = _wiring_same_dim_readback_mask_pub(w_batch, device=dev)
-            if sd_m is not None and int(sd_m.shape[0]) == n_b:
-                same_dim_pub = sd_m
+        elif w_batch is not None and getattr(w_batch, "wiring_spec", None) is not None:
+            cached_sd = getattr(self, "_cached_same_dim_pub", None)
+            if (
+                (batch is None or batch is self._batch)
+                and cached_sd is not None
+                and int(cached_sd.shape[0]) == n_b
+            ):
+                same_dim_pub = cached_sd.to(device=dev, dtype=torch.bool)
+            else:
+                same_dim_pub = compute_wired_readback_same_dim(w_batch, permuted=True).to(
+                    device=dev, dtype=torch.bool
+                )
 
         mv_ach_raw = (
             obs.get("mv_write_point_achieved")
             if (use_wired_wp and obs.get("mv_write_point_achieved") is not None)
-            else obs.get("mv_achieved")
+            else (obs.get("mv_actual") if obs.get("mv_actual") is not None else obs.get("mv_achieved"))
         )
         if mv_ach_raw is not None:
             mv_ach = mv_ach_raw.to(device=dev, dtype=f64)
             ach_norm = torch.where(active_mv, mv_ach * mv_ratio + mid_shift_f0, z_mv)
-            ach_known_raw = obs.get("mv_ach_known")
+            ach_known_raw = (
+                obs.get("mv_actual_known")
+                if obs.get("mv_actual_known") is not None
+                else obs.get("mv_ach_known")
+            )
             read_ok = (
                 ach_known_raw.to(device=dev, dtype=f64) if ach_known_raw is not None else mv_mask
             ) * mv_mask
@@ -2968,7 +3601,16 @@ class HflashPretrainArena:
         w_pre = self.w
 
         use_calm = bool(calm_fallback or getattr(self, "quiet", False))
-        st = hflash_reset(batch, calm=use_calm)
+        wo_cur = getattr(self, "work_order", None)
+        if (
+            wo_cur is not None
+            and (not calm_fallback)
+            and batch is self._batch
+            and int(wo_cur.n_units) == int(n_b)
+        ):
+            st = wo_cur.initial_state.to(dev).clone()
+        else:
+            st = hflash_reset(batch, calm=use_calm)
         frame_st: dict[str, torch.Tensor] = {}
         zero_req = torch.zeros((n_b, m), device=dev, dtype=f32)
 
@@ -3187,7 +3829,8 @@ class HflashPretrainArena:
                 batch, u_pre_canon, k, u_act, (write_auth > 0.5) & alive_pre_m, state=st
             )
 
-            st, _ = hflash_step(batch, st, u_act, k, guard_mode=self.guard_mode, calm=use_calm, unpermute=True)
+            step_u = u_act_clipped if batch.wiring_spec is not None else u_act
+            st, _ = hflash_step(batch, st, step_u, k, guard_mode=self.guard_mode, calm=use_calm, unpermute=True)
             obs_cur = hflash_observe(batch, st, k + 1, units="normalized", unpaired=False)
             is_last = k == w_pre - 1
             (
@@ -3283,6 +3926,8 @@ class HflashPretrainArena:
             # Merge recovered units back into state & tensors (including optional `wiring_state`).
             merged_fields = {}
             for f in dataclass_fields(st):
+                if f.name == "wiring_state":
+                    continue
                 v_all = getattr(st, f.name)
                 v_fb = getattr(st_fb, f.name)
                 if v_all is None:
@@ -3294,15 +3939,13 @@ class HflashPretrainArena:
             ws_all = getattr(st, "wiring_state", None)
             ws_fb = getattr(st_fb, "wiring_state", None)
             if ws_all is not None and ws_fb is not None:
-                ws_merged = ws_all.clone()
-                for wf in dataclass_fields(ws_merged):
-                    wv = getattr(ws_merged, wf.name)
-                    wfb = getattr(ws_fb, wf.name)
-                    if isinstance(wv, torch.Tensor) and isinstance(wfb, torch.Tensor) and wv.ndim >= 1:
-                        wv[bad_idx.to(device=wv.device)] = wfb.to(device=wv.device)
+                fb_map = torch.zeros(self.b, device=self._sim_dev, dtype=torch.long)
+                fb_map[bad_idx] = torch.arange(int(bad_idx.numel()), device=self._sim_dev, dtype=torch.long)
+                ws_fb_full = ws_fb.select_units(fb_map)
+                ws_merged = ws_fb_full.where(bad_pre, ws_all)
                 st = SimState(**merged_fields, wiring_state=ws_merged)
             else:
-                st = SimState(**merged_fields)
+                st = SimState(**merged_fields, wiring_state=ws_all)
             full_hist[bad_idx] = hist_fb
             for fk in frame_st:
                 frame_st[fk][bad_idx] = frame_fb[fk]
@@ -3368,6 +4011,7 @@ class HflashPretrainArena:
             "_mv_slew_nom0",
             "_mv_pos_f0",
             "_mv_norm_init",
+            "_cached_same_dim_pub",
             "_sh_pre_dead",
             "_sh_cap_sched",
             "_sh_cap_regime",
@@ -3408,6 +4052,12 @@ class HflashPretrainArena:
                     setattr(self, name, val.to(device=target_d, non_blocking=True))
                 else:
                     setattr(self, name, val.to(device=target_d, non_blocking=(target_d.type == "cuda")))
+        hf_base = getattr(self, "_handover_wiring_factual", None)
+        if isinstance(hf_base, dict):
+            self._handover_wiring_factual = {
+                k: v.to(device=sim_dev, non_blocking=(sim_dev.type == "cuda")) if isinstance(v, torch.Tensor) else v
+                for k, v in hf_base.items()
+            }
         return self
 
     def fork(self, groups: int) -> None:
@@ -3432,6 +4082,16 @@ class HflashPretrainArena:
         for name, val in list(vars(self).items()):
             if isinstance(val, torch.Tensor) and val.ndim >= 1 and val.shape[0] == self.b:
                 setattr(self, name, val.repeat_interleave(g, dim=0).clone())
+        hf_base = getattr(self, "_handover_wiring_factual", None)
+        if isinstance(hf_base, dict):
+            self._handover_wiring_factual = {
+                k: (
+                    v.repeat_interleave(g, dim=0).clone()
+                    if isinstance(v, torch.Tensor) and v.ndim >= 1 and v.shape[0] == self.b
+                    else v
+                )
+                for k, v in hf_base.items()
+            }
         self.groups = g
 
     @torch.no_grad()
@@ -4054,6 +4714,9 @@ class HflashLinearArena(HflashPretrainArena):
         event_phase_mode: Optional[str] = None,
         plan_steps: Optional[int] = None,
         fixed_nseg: Optional[int] = None,
+        independent_readback: bool = False,
+        independent_readback_modes: Optional[Sequence[str]] = None,
+        work_order_cfg: Optional[Mapping[str, Any]] = None,
     ) -> None:
         if not allow_eval_seed and not (0 <= int(seed) < HFLASH_LINEAR_TRAIN_SEED_MAX):
             raise ValueError(
@@ -4109,6 +4772,8 @@ class HflashLinearArena(HflashPretrainArena):
         self.quiet = bool(quiet)
         self.wrong_archive_prob = float(wrong_archive_prob)
         self.archive_regime_shift = bool(archive_regime_shift)
+        self._work_order_cfg = dict(work_order_cfg) if work_order_cfg is not None else None
+        self._work_order = None
 
         rand_menu, rand_meta = sample_random_linear_menu(self.seed, exclude_families=exclude_families)
         menu_use = rand_menu if menu is None else menu
@@ -4171,6 +4836,7 @@ class HflashLinearArena(HflashPretrainArena):
             cold_start=(self.history_kind == "cold_start"),
             mask_history=self.mask_history,
             exclude_families=tuple(str(x) for x in exclude_families),
+            independent_readback=bool(independent_readback),
         )
 
         design_steps = int(self.plan_steps)
@@ -4209,6 +4875,8 @@ class HflashLinearArena(HflashPretrainArena):
             event_anchor_tick=(None if self.quiet else self.w),
             event_rollout_horizon=(None if self.quiet else design_steps),
             event_phase_mode=eff_phase_mode,
+            independent_readback=bool(independent_readback),
+            independent_readback_modes=independent_readback_modes,
         )
         self._init_from_batch()
 
@@ -4238,6 +4906,8 @@ class HflashLinearArena(HflashPretrainArena):
             meta_pm = self._batch.meta.get("port_execution_modes")
             if isinstance(meta_pm, Mapping) and len(meta_pm) > 0:
                 return {str(k): str(v) for k, v in meta_pm.items()}
+            if getattr(self._batch, "wiring_spec", None) is not None:
+                return super()._shadow_port_execution_modes()
         return {f"mv_{j}": "first_order_follower_approx" for j in range(int(self.m))}
 
     def realized_unit_identities(self) -> list[str]:
@@ -4297,6 +4967,7 @@ class HflashCompositionalArena(HflashPretrainArena):
         preserve_track_limits: bool = False,
         plan_steps: Optional[int] = None,
         fixed_nseg: Optional[int] = None,
+        work_order_cfg: Optional[Mapping[str, Any]] = None,
     ) -> None:
         if comp_family not in COMPOSITIONAL_MECH_FAMILIES:
             raise ValueError(
@@ -4359,6 +5030,8 @@ class HflashCompositionalArena(HflashPretrainArena):
         self.archive_regime_shift = bool(archive_regime_shift)
         self.industrial_drift = bool(industrial_drift)
         self.preserve_track_limits = bool(preserve_track_limits)
+        self._work_order_cfg = dict(work_order_cfg) if work_order_cfg is not None else None
+        self._work_order = None
 
         design_steps = int(self.plan_steps)
         total_horizon = self.w + design_steps
@@ -4442,6 +5115,8 @@ class HflashCompositionalArena(HflashPretrainArena):
             meta_pm = self._batch.meta.get("port_execution_modes")
             if isinstance(meta_pm, Mapping) and len(meta_pm) > 0:
                 return {str(k): str(v) for k, v in meta_pm.items()}
+            if getattr(self._batch, "wiring_spec", None) is not None:
+                return super()._shadow_port_execution_modes()
         return resolve_compositional_port_execution_modes(self.comp_family, self.n_zones)
 
     def realized_unit_identities(self) -> list[str]:

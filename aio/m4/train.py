@@ -81,6 +81,7 @@ from aio.m4.eval_envs import (
     hold_policy,
     make_eval_env,
 )
+from aio.m4.problem_slice import WiringCoverageLedger
 from aio.m4.rl import (
     DEFAULT_FAMILY_RISK_BUDGETS,
     OBJECTIVE_MODES,
@@ -430,14 +431,21 @@ def _prefetch_build_env(
     """
     cfg = M4Config.from_dict(cfg_dict)
     env = _build_env_with_archive(cfg, desc, int(eff_batch), int(steps), "cpu", int(archive_k))
-    # Strip unused continuation metadata & lazy CPU packed caches before serialization (shrinks BytesIO 25-50%).
+    # Strip unused continuation metadata & lazy CPU packed caches before serialization (shrinks BytesIO 25-50%)
+    # while keeping CompiledWiring, WiringSimState, cached masks, and work-order tensors 100% intact (#558).
+    batches_to_trim = []
     batch_obj = getattr(env, "_batch", None)
     if batch_obj is not None:
-        b_meta = getattr(batch_obj, "meta", None)
+        batches_to_trim.append(batch_obj)
+    wo_obj = getattr(env, "work_order", None)
+    if wo_obj is not None and getattr(wo_obj, "batch", None) is not None and wo_obj.batch is not batch_obj:
+        batches_to_trim.append(wo_obj.batch)
+    for b_trim in batches_to_trim:
+        b_meta = getattr(b_trim, "meta", None)
         if isinstance(b_meta, dict):
             for _mk in ("tail", "sub_tails", "mech_tail", "sub_counts", "order"):
                 b_meta.pop(_mk, None)
-        for _g in (getattr(batch_obj, "mech_groups", None) or ()):
+        for _g in (getattr(b_trim, "mech_groups", None) or ()):
             _gm = getattr(_g, "m", None)
             if _gm is not None:
                 if hasattr(_gm, "_pk") and isinstance(_gm._pk, dict):
@@ -2854,6 +2862,9 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
     family_totals: dict[str, dict[str, float]] = {}
     coverage_totals: dict[str, dict[str, float]] = {}
     dynamic_event_totals: dict[str, Any] = _blank_dynamic_event_totals()
+    wiring_coverage_ledger: WiringCoverageLedger = WiringCoverageLedger()
+    effective_control_steps_total: int = 0
+    gpu_wall_s_prior: float = 0.0
     obs_contract_meta: dict[str, Any] = _build_checkpoint_obs_contract(cfg)
     last_saved_step = -1
 
@@ -2902,6 +2913,11 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         raw_dyn = ck.get("dynamic_event_totals")
         if isinstance(raw_dyn, dict) and isinstance(raw_dyn.get("groups"), dict):
             dynamic_event_totals = raw_dyn
+        raw_wcl = ck.get("wiring_coverage_ledger")
+        if isinstance(raw_wcl, Mapping):
+            wiring_coverage_ledger = WiringCoverageLedger.from_state_dict(raw_wcl)
+        effective_control_steps_total = int(ck.get("effective_control_steps_total", 0))
+        gpu_wall_s_prior = float(ck.get("gpu_wall_s_total", 0.0))
         _truncate_jsonl(metrics_path, start)
         _truncate_jsonl(eval_hist_path, start)
         del ck
@@ -2979,10 +2995,21 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
 
     end = a.iters if a.stop_after <= 0 else min(int(a.stop_after), int(a.iters))
     if end <= start:
-        return dict(step=start, best_dev=best_dev, best_step=best_step, model_name=mname, out=str(out))
+        return dict(
+            step=start,
+            best_dev=best_dev,
+            best_step=best_step,
+            model_name=mname,
+            out=str(out),
+            effective_control_steps=int(effective_control_steps_total),
+            gpu_wall_s=round(float(gpu_wall_s_prior), 6),
+        )
 
     eval_steps = int(a.eval_steps) if int(a.eval_steps) > 0 else min(int(a.steps), 96)
     dev_ref_cache: dict[Any, dict[str, float]] = {}
+
+    def _current_gpu_wall_s() -> float:
+        return float(gpu_wall_s_prior) + max(0.0, time.perf_counter() - t0)
 
     def _write_coverage_ledger(step_idx: int) -> None:
         exp_mech = list(catalog_manifest["active_mech"])
@@ -2995,6 +3022,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         ]
         payload = dict(
             schema="m4-coverage-ledger/v1",
+            coverage_authority="wiring_coverage",
             step=int(step_idx),
             iters=int(a.iters),
             mix_profile=str(a.mix_profile),
@@ -3003,6 +3031,8 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             excluded_mech=list(catalog_manifest["excluded_mech"]),
             excluded_linear=list(catalog_manifest["excluded_linear"]),
             exclusion_reason=str(catalog_manifest["exclusion_reason"]),
+            effective_control_steps=int(effective_control_steps_total),
+            gpu_wall_s=round(_current_gpu_wall_s(), 6),
             mech_coverage=dict(
                 expected=len(exp_mech),
                 updated=len(seen_mech_upd),
@@ -3017,6 +3047,11 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
                 k: {sk: round(float(sv), 6) for sk, sv in v.items()}
                 for k, v in sorted(coverage_totals.items())
             },
+            wiring_coverage=wiring_coverage_ledger.to_dict(),
+            legacy_dynamic_event_coverage_note=(
+                "Legacy unit-level shadow dynamic_event_coverage retained unchanged for backward "
+                "compatibility; authoritative per-channel/per-instance factual ledger is `wiring_coverage`."
+            ),
             dynamic_event_coverage=serialize_dynamic_event_coverage(dynamic_event_totals),
         )
         write_text_atomic(out / "coverage_ledger.json", json.dumps(payload, indent=2, allow_nan=False) + "\n")
@@ -3047,6 +3082,9 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             family_totals={k: dict(v) for k, v in sorted(family_totals.items())},
             coverage_totals={k: dict(v) for k, v in sorted(coverage_totals.items())},
             dynamic_event_totals=dynamic_event_totals,
+            wiring_coverage_ledger=wiring_coverage_ledger.state_dict(),
+            effective_control_steps_total=int(effective_control_steps_total),
+            gpu_wall_s_total=float(_current_gpu_wall_s()),
             meta=dict(meta, iter=step_idx),
             resume_state=dict(
                 iter=step_idx,
@@ -3467,11 +3505,26 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
                 updated_mask=upd_mask_step,
             )
         merge_dynamic_event_coverage(dynamic_event_totals, step_ev_cov)
+        wiring_coverage_ledger.record_training_step(
+            env,
+            ep,
+            optimizer_step_applied=True,
+            adv_rms=float(vals[3]),
+            grad_norm=float(vals[4]),
+        )
 
         c_dim, m_dim, _ = _desc_dims(desc)
         live_step = int(round(vals[2]))
         live_total += live_step
+        raw_ecs = ep.get("effective_control_steps")
+        step_eff_ctrl_steps = (
+            int(raw_ecs.detach().cpu().item())
+            if isinstance(raw_ecs, torch.Tensor)
+            else int(raw_ecs if raw_ecs is not None else live_step)
+        )
+        effective_control_steps_total += step_eff_ctrl_steps
         elapsed_s = time.perf_counter() - t0
+        gpu_wall_s_now = float(gpu_wall_s_prior) + elapsed_s
 
         ho = summarize_handover(ep_dig)
         sl_frac = ho["started_live_frac"]
@@ -3527,6 +3580,10 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
                 else None
             ),
             live_steps=live_step,
+            effective_control_steps_step=step_eff_ctrl_steps,
+            effective_control_steps=int(effective_control_steps_total),
+            gpu_wall_s=round(gpu_wall_s_now, 6),
+            work_order_id=ep.get("work_order_id"),
             adv_rms=round(float(vals[3]), 7),
             grad_norm=round(float(vals[4]), 7),
             replay_error=round(float(vals[5]), 8),
@@ -3720,6 +3777,8 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         out=str(out),
         objective_mode=obj_mode,
         family_risk_check=fam_risk_check,
+        effective_control_steps=int(effective_control_steps_total),
+        gpu_wall_s=round(_current_gpu_wall_s(), 6),
     )
 
 

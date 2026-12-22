@@ -47,6 +47,10 @@ from aio.m4.hflash_arena import (
 )
 from hflash.core.rng import expand_unit_seeds
 from hflash.core.types import ProcessBatch, SimState
+from hflash.wiring import compute_wired_readback_same_dim, inspect_batch_port_capabilities
+from hflash.work_order import (
+    sample_single_wiring_per_instance as _hflash_sample_single_wiring_per_instance,
+)
 
 PROBLEM_SLICE_SCHEMA: str = "m4-frozen-problem/v1"
 ADOPTED_REPLAY_SCHEMA: str = "m4-adopted-command-replay/v1"
@@ -101,12 +105,39 @@ _ARENA_CLASS_REGISTRY: dict[str, Type[HflashPretrainArena]] = {
 }
 
 _PER_UNIT_META_KEYS: tuple[str, ...] = (
+    "unit_ids",
+    "unit_mother_families",
+    "unit_topologies",
     "unit_wiring_ids",
     "unit_wiring_roles",
     "unit_execution_endpoints",
     "unit_port_execution_modes",
     "unit_mv_slot_modes",
+    "unit_device_capabilities",
+    "unit_upper_write_points",
+    "unit_inner_loop_impls",
+    "unit_task_weights",
+    "unit_action_seeds",
+    "unit_noise_keys",
 )
+
+TERMINATION_REASONS: tuple[str, ...] = (
+    "completed_live",
+    "process_trip",
+    "numeric_fail",
+    "pre_dead",
+)
+
+_NANO_SCALE: float = 1_000_000_000.0
+
+
+def _to_nanos(val: float) -> int:
+    f = float(val)
+    return int(round(f * _NANO_SCALE)) if math.isfinite(f) else 0
+
+
+def _from_nanos(val_nanos: int) -> float:
+    return round(float(int(val_nanos)) / _NANO_SCALE, 6)
 
 
 # ---------------------------------------------------------------------------
@@ -365,25 +396,21 @@ def sample_single_wiring_per_instance(
     valid_wirings: Sequence[Any],
     *,
     seed: int,
+    unit_keys: Optional[Sequence[Any]] = None,
+    weights: Optional[Sequence[float]] = None,
 ) -> tuple[Any, ...]:
     """Deterministically assign EXACTLY ONE valid wiring to each training instance `i in 0..n_units-1`.
 
-    Uses stateless per-instance SplitMix64 hashing of `(seed, i)` so each instance's sampled wiring
-    is independent of `n_units` and hardware batch/bucket sizing.
+    Delegates directly to `hflash.work_order.sample_single_wiring_per_instance` so per-instance
+    sampling is strictly invariant to batch size, ordering, and hardware bucketing (#558).
     """
-    n = int(n_units)
-    if n < 1:
-        raise ValueError(f"n_units must be >= 1, got {n_units}")
-    cands = tuple(valid_wirings)
-    if len(cands) < 1:
-        raise ValueError("valid_wirings must be non-empty")
-    s_mix = _splitmix64_u64(int(seed) ^ 0x51A7F3C29B0D14E7)
-    out: list[Any] = []
-    k = len(cands)
-    for i in range(n):
-        h = _splitmix64_u64(s_mix ^ _splitmix64_u64(i))
-        out.append(cands[h % k])
-    return tuple(out)
+    return _hflash_sample_single_wiring_per_instance(
+        n_units,
+        valid_wirings,
+        seed=seed,
+        unit_keys=unit_keys,
+        weights=weights,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -628,6 +655,14 @@ class FrozenProblem:
     execution_endpoints: tuple[str, ...]
     arena_config: dict[str, Any]
     metadata: dict[str, Any]
+    work_order_id: Optional[str] = None
+    unit_device_capabilities: tuple[tuple[str, ...], ...] = ()
+    unit_upper_write_points: tuple[tuple[str, ...], ...] = ()
+    unit_inner_loop_impls: tuple[tuple[str, ...], ...] = ()
+    unit_task_weights: Optional[torch.Tensor] = None
+    unit_action_seeds: Optional[torch.Tensor] = None
+    unit_mother_families: tuple[str, ...] = ()
+    unit_topologies: tuple[str, ...] = ()
 
     @property
     def n_units(self) -> int:
@@ -697,6 +732,45 @@ class FrozenProblem:
         sub_wid = tuple(self.wiring_id[i] for i in idx_tup)
         sub_wroles = tuple(dict(self.wiring_roles[i]) for i in idx_tup)
         sub_eps = tuple(self.execution_endpoints[i] for i in idx_tup)
+        sub_dcaps = (
+            tuple(self.unit_device_capabilities[i] for i in idx_tup)
+            if len(self.unit_device_capabilities) == self.n_units
+            else ()
+        )
+        sub_uwps = (
+            tuple(self.unit_upper_write_points[i] for i in idx_tup)
+            if len(self.unit_upper_write_points) == self.n_units
+            else ()
+        )
+        sub_ilimpls = (
+            tuple(self.unit_inner_loop_impls[i] for i in idx_tup)
+            if len(self.unit_inner_loop_impls) == self.n_units
+            else ()
+        )
+        sub_task_w = (
+            self.unit_task_weights.index_select(
+                0, torch.tensor(idx_tup, dtype=torch.long, device=self.unit_task_weights.device)
+            ).clone()
+            if self.unit_task_weights is not None
+            else None
+        )
+        sub_act_seeds = (
+            self.unit_action_seeds.index_select(
+                0, torch.tensor(idx_tup, dtype=torch.long, device=self.unit_action_seeds.device)
+            ).clone()
+            if self.unit_action_seeds is not None
+            else None
+        )
+        sub_fams = (
+            tuple(self.unit_mother_families[i] for i in idx_tup)
+            if len(self.unit_mother_families) == self.n_units
+            else ()
+        )
+        sub_topos = (
+            tuple(self.unit_topologies[i] for i in idx_tup)
+            if len(self.unit_topologies) == self.n_units
+            else ()
+        )
 
         sub_cfg = dict(self.arena_config)
         orig_uids = sub_cfg.get("unit_identities")
@@ -722,9 +796,15 @@ class FrozenProblem:
             n_units=len(idx_tup),
             parent_problem_sha256=self.problem_sha256,
             parent_unit_indices=list(idx_tup),
+            work_order_id=self.work_order_id,
             wiring_id=list(sub_wid),
             wiring_roles=[dict(r) for r in sub_wroles],
             execution_endpoints=list(sub_eps),
+            unit_device_capabilities=[list(r) for r in sub_dcaps],
+            unit_upper_write_points=[list(r) for r in sub_uwps],
+            unit_inner_loop_impls=[list(r) for r in sub_ilimpls],
+            unit_mother_families=list(sub_fams),
+            unit_topologies=list(sub_topos),
             schedule_fingerprint=sched_fp,
             problem_sha256=prob_fp,
         )
@@ -764,6 +844,14 @@ class FrozenProblem:
             execution_endpoints=sub_eps,
             arena_config=sub_cfg,
             metadata=sub_meta,
+            work_order_id=self.work_order_id,
+            unit_device_capabilities=sub_dcaps,
+            unit_upper_write_points=sub_uwps,
+            unit_inner_loop_impls=sub_ilimpls,
+            unit_task_weights=sub_task_w,
+            unit_action_seeds=sub_act_seeds,
+            unit_mother_families=sub_fams,
+            unit_topologies=sub_topos,
         )
 
 
@@ -809,11 +897,85 @@ def freeze_arena_problem(
         execution_endpoints=resolved_endpoints,
     )
 
-    # Stamp canonical wiring descriptors onto the frozen batch metadata so downstream slicing &
-    # shadow coverage dispatch strictly through `ProcessBatch.meta` (zero plant-name branching).
+    # Stamp canonical wiring & work-order descriptors onto the frozen batch metadata so downstream
+    # slicing & shadow coverage dispatch strictly through `ProcessBatch.meta` (zero plant-name branching).
+    n_u = int(frozen_batch.n)
+    wo_id = getattr(arena, "work_order_id", None) or frozen_batch.meta.get("work_order_id")
+    if wo_id is not None:
+        wo_id = str(wo_id)
+
+    wspec_f = getattr(frozen_batch, "wiring_spec", None)
+    if wspec_f is not None and hasattr(wspec_f, "channel_fact_layers"):
+        layers_f = [wspec_f.channel_fact_layers(u) for u in range(n_u)]
+        u_dcaps = tuple(tuple(str(x["device_capability"]) for x in lu) for lu in layers_f)
+        u_uwps = tuple(tuple(str(x["upper_write_point"]) for x in lu) for lu in layers_f)
+        u_ilimpls = tuple(tuple(str(x["inner_loop_impl"]) for x in lu) for lu in layers_f)
+    else:
+        a_dc = getattr(arena, "unit_device_capabilities", ()) or frozen_batch.meta.get("unit_device_capabilities", ())
+        a_uwp = getattr(arena, "unit_upper_write_points", ()) or frozen_batch.meta.get("unit_upper_write_points", ())
+        a_il = getattr(arena, "unit_inner_loop_impls", ()) or frozen_batch.meta.get("unit_inner_loop_impls", ())
+        if len(a_dc) == n_u and len(a_uwp) == n_u and len(a_il) == n_u:
+            u_dcaps = tuple(tuple(str(x) for x in r) for r in a_dc)
+            u_uwps = tuple(tuple(str(x) for x in r) for r in a_uwp)
+            u_ilimpls = tuple(tuple(str(x) for x in r) for r in a_il)
+        else:
+            caps_f = inspect_batch_port_capabilities(frozen_batch)
+            u_dcaps = tuple(tuple(str(c_j.device_capability) for c_j in caps_f[u]) for u in range(n_u))
+            u_uwps = tuple(
+                tuple("built_in_sp" if c_j.has_builtin_regulator else "direct_actuator" for c_j in caps_f[u])
+                for u in range(n_u)
+            )
+            u_ilimpls = tuple(tuple(str(c_j.inner_loop_impl) for c_j in caps_f[u]) for u in range(n_u))
+
+    raw_tw = getattr(arena, "unit_task_weights", None)
+    if raw_tw is None:
+        raw_tw = frozen_batch.meta.get("unit_task_weights")
+    u_task_w = (
+        raw_tw.detach().to(device=arena.hist.device, dtype=torch.float32).reshape(n_u).clone()
+        if isinstance(raw_tw, torch.Tensor) and int(raw_tw.numel()) == n_u
+        else None
+    )
+    raw_as = getattr(arena, "unit_action_seeds", None)
+    if raw_as is None:
+        raw_as = frozen_batch.meta.get("unit_action_seeds")
+    u_act_seeds = (
+        raw_as.detach().to(device=arena.hist.device, dtype=torch.int64).reshape(n_u).clone()
+        if isinstance(raw_as, torch.Tensor) and int(raw_as.numel()) == n_u
+        else None
+    )
+
+    raw_fams = getattr(arena, "unit_mother_families", ()) or frozen_batch.meta.get("unit_mother_families", ())
+    if isinstance(raw_fams, (list, tuple)) and len(raw_fams) == n_u:
+        u_fams = tuple(str(x) for x in raw_fams)
+    elif isinstance(arena, HflashCompositionalArena):
+        u_fams = (f"comp:{arena.comp_family}",) * n_u
+    elif isinstance(arena, HflashLinearArena):
+        u_fams = tuple(arena.realized_unit_identities())
+    else:
+        u_fams = (str(arena.plant_name),) * n_u
+
+    raw_topos = getattr(arena, "unit_topologies", ()) or frozen_batch.meta.get("unit_topologies", ())
+    if isinstance(raw_topos, (list, tuple)) and len(raw_topos) == n_u:
+        u_topos = tuple(str(x) for x in raw_topos)
+    elif isinstance(arena, HflashCompositionalArena):
+        u_topos = (f"{arena.n_zones}z_{arena.topology}",) * n_u
+    else:
+        u_topos = (f"{frozen_batch.ncv}x{frozen_batch.nmv}",) * n_u
+
     frozen_batch.meta["unit_wiring_ids"] = resolved_wid
     frozen_batch.meta["unit_wiring_roles"] = tuple(dict(r) for r in resolved_roles)
     frozen_batch.meta["unit_execution_endpoints"] = resolved_endpoints
+    frozen_batch.meta["unit_device_capabilities"] = u_dcaps
+    frozen_batch.meta["unit_upper_write_points"] = u_uwps
+    frozen_batch.meta["unit_inner_loop_impls"] = u_ilimpls
+    frozen_batch.meta["unit_mother_families"] = u_fams
+    frozen_batch.meta["unit_topologies"] = u_topos
+    if wo_id is not None:
+        frozen_batch.meta["work_order_id"] = wo_id
+    if u_task_w is not None:
+        frozen_batch.meta["unit_task_weights"] = u_task_w.clone()
+    if u_act_seeds is not None:
+        frozen_batch.meta["unit_action_seeds"] = u_act_seeds.clone()
 
     handover_state = arena._state.clone()
     slew_per_s = _compute_slew_per_s(frozen_batch)
@@ -893,6 +1055,12 @@ def freeze_arena_problem(
         wiring_id=list(resolved_wid),
         wiring_roles=[dict(r) for r in resolved_roles],
         execution_endpoints=list(resolved_endpoints),
+        work_order_id=wo_id,
+        unit_device_capabilities=[list(r) for r in u_dcaps],
+        unit_upper_write_points=[list(r) for r in u_uwps],
+        unit_inner_loop_impls=[list(r) for r in u_ilimpls],
+        unit_mother_families=list(u_fams),
+        unit_topologies=list(u_topos),
         slew_per_s_shape=list(slew_per_s.shape),
         has_faults=bool(frozen_batch.faults is not None and frozen_batch.faults.n_slots > 0 and bool(frozen_batch.faults.active.any().item())),
         has_cap=bool(frozen_batch.cap is not None and bool(frozen_batch.cap.active.any().item())),
@@ -933,6 +1101,14 @@ def freeze_arena_problem(
         execution_endpoints=resolved_endpoints,
         arena_config=arena_cfg,
         metadata=metadata,
+        work_order_id=wo_id,
+        unit_device_capabilities=u_dcaps,
+        unit_upper_write_points=u_uwps,
+        unit_inner_loop_impls=u_ilimpls,
+        unit_task_weights=u_task_w,
+        unit_action_seeds=u_act_seeds,
+        unit_mother_families=u_fams,
+        unit_topologies=u_topos,
     )
 
 
@@ -1215,10 +1391,65 @@ def _populate_arena_from_frozen_problem(
     arena._frozen_solver_fidelity = str(ac.get("solver_fidelity", ""))
     arena._frozen_port_execution_modes = dict(ac.get("port_execution_modes", {}))
     orig_uids = ac.get("unit_identities")
-    if isinstance(orig_uids, (list, tuple)) and len(orig_uids) == problem.n_units:
-        arena._frozen_unit_identities = tuple(orig_uids[i] for i in idx_tup)
-    else:
-        arena._frozen_unit_identities = None
+    arena._frozen_unit_identities = (
+        tuple(orig_uids[i] for i in idx_tup)
+        if isinstance(orig_uids, (list, tuple)) and len(orig_uids) == problem.n_units
+        else None
+    )
+
+    # Restore locked work-order identity, 3-layer factual metadata, task weights, action seeds,
+    # cached same-dim mask, and handover factual baseline without resampling (#558).
+    arena.work_order = None
+    arena.work_order_id = problem.work_order_id
+    arena.unit_device_capabilities = (
+        tuple(problem.unit_device_capabilities[i] for i in idx_tup)
+        if len(problem.unit_device_capabilities) == problem.n_units
+        else ()
+    )
+    arena.unit_upper_write_points = (
+        tuple(problem.unit_upper_write_points[i] for i in idx_tup)
+        if len(problem.unit_upper_write_points) == problem.n_units
+        else ()
+    )
+    arena.unit_inner_loop_impls = (
+        tuple(problem.unit_inner_loop_impls[i] for i in idx_tup)
+        if len(problem.unit_inner_loop_impls) == problem.n_units
+        else ()
+    )
+    arena.unit_mother_families = (
+        tuple(problem.unit_mother_families[i] for i in idx_tup)
+        if len(problem.unit_mother_families) == problem.n_units
+        else ()
+    )
+    arena.unit_topologies = (
+        tuple(problem.unit_topologies[i] for i in idx_tup)
+        if len(problem.unit_topologies) == problem.n_units
+        else ()
+    )
+    arena.unit_task_weights = (
+        _slice_out(problem.unit_task_weights, torch.float32)
+        if problem.unit_task_weights is not None
+        else None
+    )
+    arena.unit_action_seeds = (
+        _slice_out(problem.unit_action_seeds, torch.int64)
+        if problem.unit_action_seeds is not None
+        else None
+    )
+    arena.lock_per_unit_sampling = bool(
+        arena.unit_action_seeds is not None or arena.work_order_id is not None
+    )
+    arena._cached_same_dim_pub = (
+        compute_wired_readback_same_dim(sub_batch, permuted=True).to(device=sim_dev, dtype=torch.bool)
+        if sub_batch.wiring_spec is not None
+        else None
+    )
+    ws_sub = getattr(sub_state, "wiring_state", None)
+    arena._handover_wiring_factual = (
+        {k: v.clone() for k, v in ws_sub.channel_factual_summary(sub_batch).items()}
+        if (sub_batch.wiring_spec is not None and ws_sub is not None)
+        else None
+    )
 
     # Initialize per-step diagnostic & command/loss breakdown buffers.
     z_b = torch.zeros(n_sub, device=out_dev, dtype=torch.float32)
@@ -1312,6 +1543,12 @@ class ProblemBucket:
     wiring_ids: tuple[str, ...]
     execution_endpoints: tuple[str, ...]
     problem_fingerprint: str
+    work_order_id: Optional[str] = None
+    unit_device_capabilities: tuple[tuple[str, ...], ...] = ()
+    unit_upper_write_points: tuple[tuple[str, ...], ...] = ()
+    unit_inner_loop_impls: tuple[tuple[str, ...], ...] = ()
+    unit_mother_families: tuple[str, ...] = ()
+    unit_topologies: tuple[str, ...] = ()
 
 
 @torch.no_grad()
@@ -1368,6 +1605,32 @@ def bucket_without_resampling(
                 wiring_ids=tuple(problem.wiring_id[i] for i in idxs),
                 execution_endpoints=tuple(problem.execution_endpoints[i] for i in idxs),
                 problem_fingerprint=problem.problem_sha256,
+                work_order_id=problem.work_order_id,
+                unit_device_capabilities=(
+                    tuple(problem.unit_device_capabilities[i] for i in idxs)
+                    if len(problem.unit_device_capabilities) == problem.n_units
+                    else ()
+                ),
+                unit_upper_write_points=(
+                    tuple(problem.unit_upper_write_points[i] for i in idxs)
+                    if len(problem.unit_upper_write_points) == problem.n_units
+                    else ()
+                ),
+                unit_inner_loop_impls=(
+                    tuple(problem.unit_inner_loop_impls[i] for i in idxs)
+                    if len(problem.unit_inner_loop_impls) == problem.n_units
+                    else ()
+                ),
+                unit_mother_families=(
+                    tuple(problem.unit_mother_families[i] for i in idxs)
+                    if len(problem.unit_mother_families) == problem.n_units
+                    else ()
+                ),
+                unit_topologies=(
+                    tuple(problem.unit_topologies[i] for i in idxs)
+                    if len(problem.unit_topologies) == problem.n_units
+                    else ()
+                ),
             )
         )
     return buckets
@@ -1789,15 +2052,52 @@ def compare_policies_on_problem(
 
 
 # ---------------------------------------------------------------------------
-# Three-Axis Coverage Ledger (`WiringCoverageLedger`)
+# Six-Axis Coverage Ledger (`WiringCoverageLedger`)
 # ---------------------------------------------------------------------------
+def _blank_term_reasons() -> dict[str, int]:
+    return {r: 0 for r in TERMINATION_REASONS}
+
+
+def _blank_rl_term_bucket() -> dict[str, Any]:
+    return dict(
+        rl_updated_steps=0,
+        rl_gradient_weight_l1_nanos=0,
+        task_weight_sum_nanos=0,
+        termination_reasons=_blank_term_reasons(),
+    )
+
+
+def _blank_channel_bucket() -> dict[str, int]:
+    return dict(
+        channel_instances=0,
+        valid_window_ticks=0,
+        packets_sent=0,
+        settled_adopted=0,
+        settled_rejected=0,
+        settled_rejected_auth=0,
+        settled_rejected_epoch=0,
+        settled_expired=0,
+        settled_rejected_group=0,
+        settled_rejected_nonfinite=0,
+        in_flight_pending=0,
+        actual_actuator_travel_nanos=0,
+        drive_cmd_travel_nanos=0,
+        sp_travel_nanos=0,
+    )
+
+
 class WiringCoverageLedger:
-    """Three-axis coverage ledger cleanly separating:
+    """Six-axis factual coverage ledger cleanly separating:
       1. `by_execution_endpoint` (`direct_actuator`, `built_in_sp`, `outer_pi_sp`, `mixed`, `unknown`)
       2. `writable_time` (ticks & seconds with active remote write authorization vs total/live ticks)
       3. `effective_updates` (accepted plant interventions & RL gradient updates per endpoint)
+      4. `by_fact_layer` (separated per-channel counts for `device_capability`, `upper_write_point`, `inner_loop_impl`)
+      5. `per_channel_totals` (keyed by `(device_capability, upper_write_point, inner_loop_impl)` with exact packet/settlement/travel sums)
+      6. `rl_and_termination` (per-instance `rl_updated_steps`, `rl_gradient_weight_l1`, `task_weight_sum`, `termination_reasons`)
 
     Never conflates plant-presence with writable authorization or with RL gradient updates.
+    Uses exact integer fixed-point nano-accumulators for continuous totals so split-batch (`1x64` vs
+    `2x32` vs `4x16`), reordered, and split-resumed ledgers are bit-identical.
     """
 
     def __init__(self) -> None:
@@ -1852,6 +2152,92 @@ class WiringCoverageLedger:
             )
             for ep in EXECUTION_ENDPOINTS
         }
+        self._fact_layer_counts: dict[str, dict[str, int]] = {
+            "device_capability": {},
+            "upper_write_point": {},
+            "inner_loop_impl": {},
+        }
+        self._per_channel_totals: dict[tuple[str, str, str], dict[str, int]] = {}
+        self._rl_term_global: dict[str, Any] = _blank_rl_term_bucket()
+        self._rl_term_by_ep: dict[str, dict[str, Any]] = {
+            ep: _blank_rl_term_bucket() for ep in EXECUTION_ENDPOINTS
+        }
+
+    def _accum_channel_fact(
+        self,
+        *,
+        device_capability: str,
+        upper_write_point: str,
+        inner_loop_impl: str,
+        valid_window_ticks: int = 0,
+        packets_sent: int = 0,
+        settled_adopted: int = 0,
+        settled_rejected_auth: int = 0,
+        settled_rejected_epoch: int = 0,
+        settled_expired: int = 0,
+        settled_rejected_group: int = 0,
+        settled_rejected_nonfinite: int = 0,
+        in_flight_pending: int = 0,
+        actual_actuator_travel: float = 0.0,
+        drive_cmd_travel: float = 0.0,
+        sp_travel: float = 0.0,
+    ) -> None:
+        dc = str(device_capability or "unknown")
+        uwp = str(upper_write_point or "unknown")
+        ili = str(inner_loop_impl or "none")
+        self._fact_layer_counts["device_capability"][dc] = (
+            self._fact_layer_counts["device_capability"].get(dc, 0) + 1
+        )
+        self._fact_layer_counts["upper_write_point"][uwp] = (
+            self._fact_layer_counts["upper_write_point"].get(uwp, 0) + 1
+        )
+        self._fact_layer_counts["inner_loop_impl"][ili] = (
+            self._fact_layer_counts["inner_loop_impl"].get(ili, 0) + 1
+        )
+        key = (dc, uwp, ili)
+        bkt = self._per_channel_totals.get(key)
+        if bkt is None:
+            bkt = _blank_channel_bucket()
+            self._per_channel_totals[key] = bkt
+        ra = int(settled_rejected_auth)
+        re = int(settled_rejected_epoch)
+        rx = int(settled_expired)
+        rg = int(settled_rejected_group)
+        rn = int(settled_rejected_nonfinite)
+        bkt["channel_instances"] += 1
+        bkt["valid_window_ticks"] += int(valid_window_ticks)
+        bkt["packets_sent"] += int(packets_sent)
+        bkt["settled_adopted"] += int(settled_adopted)
+        bkt["settled_rejected_auth"] += ra
+        bkt["settled_rejected_epoch"] += re
+        bkt["settled_expired"] += rx
+        bkt["settled_rejected_group"] += rg
+        bkt["settled_rejected_nonfinite"] += rn
+        bkt["settled_rejected"] += ra + re + rx + rg + rn
+        bkt["in_flight_pending"] += int(in_flight_pending)
+        bkt["actual_actuator_travel_nanos"] += _to_nanos(actual_actuator_travel)
+        bkt["drive_cmd_travel_nanos"] += _to_nanos(drive_cmd_travel)
+        bkt["sp_travel_nanos"] += _to_nanos(sp_travel)
+
+    def _accum_rl_and_termination(
+        self,
+        *,
+        endpoint: str,
+        rl_updated_steps: int,
+        rl_gradient_weight_l1: float,
+        task_weight: float,
+        termination_reason: str,
+    ) -> None:
+        ep = normalize_execution_endpoint(endpoint)
+        reason = termination_reason if termination_reason in TERMINATION_REASONS else "completed_live"
+        us = max(0, int(rl_updated_steps))
+        l1_n = _to_nanos(max(0.0, float(rl_gradient_weight_l1)))
+        tw_n = _to_nanos(max(0.0, float(task_weight)))
+        for dst in (self._rl_term_global, self._rl_term_by_ep[ep]):
+            dst["rl_updated_steps"] += us
+            dst["rl_gradient_weight_l1_nanos"] += l1_n
+            dst["task_weight_sum_nanos"] += tw_n
+            dst["termination_reasons"][reason] += 1
 
     def record_step_batch(
         self,
@@ -2150,8 +2536,316 @@ class WiringCoverageLedger:
             dt=dt_vals,
         )
 
+        # Axes 4, 5, 6 from replay + problem (mapping public permuted MV indices back to canonical slots).
+        mv_perm = getattr(problem.batch, "mv_perm", None)
+        mp_cpu = mv_perm.detach().cpu().long() if isinstance(mv_perm, torch.Tensor) else None
+        has_3l = (
+            len(problem.unit_device_capabilities) == problem.n_units
+            and len(problem.unit_upper_write_points) == problem.n_units
+            and len(problem.unit_inner_loop_impls) == problem.n_units
+        )
+        ev_pt_r = replay.events.get("process_trip")
+        ev_nf_r = replay.events.get("numeric_fail")
+        init_xv_all = problem.handover_state.xv.detach().cpu().to(torch.float64)
+        init_u_all = problem.handover_state.u.detach().cpu().to(torch.float64)
+        for i in range(b):
+            u_orig = int(idxs[i])
+            if not alive0[i]:
+                term_r = "pre_dead"
+            elif isinstance(ev_nf_r, torch.Tensor) and bool(ev_nf_r[i].any().item()):
+                term_r = "numeric_fail"
+            elif (isinstance(ev_pt_r, torch.Tensor) and bool(ev_pt_r[i].any().item())) or bool(dead_final[i].item()):
+                term_r = "process_trip"
+            else:
+                term_r = "completed_live"
+            tw_i = (
+                float(problem.unit_task_weights[u_orig].detach().cpu().item())
+                if problem.unit_task_weights is not None
+                else 1.0
+            )
+            self._accum_rl_and_termination(
+                endpoint=eps[i],
+                rl_updated_steps=0,
+                rl_gradient_weight_l1=0.0,
+                task_weight=tw_i,
+                termination_reason=term_r,
+            )
+            if not has_3l:
+                continue
+            for pub_j in range(m):
+                if mp_cpu is not None:
+                    canon_j = int(mp_cpu[pub_j].item()) if mp_cpu.ndim == 1 else int(mp_cpu[u_orig, pub_j].item())
+                else:
+                    canon_j = pub_j
+                if canon_j < 0 or canon_j >= problem.nmv or not bool(mvm_sub[i, canon_j].item()):
+                    continue
+                dc_j = problem.unit_device_capabilities[u_orig][canon_j]
+                uwp_j = problem.unit_upper_write_points[u_orig][canon_j]
+                ili_j = problem.unit_inner_loop_impls[u_orig][canon_j]
+                if h > 0:
+                    xv_seq = torch.cat(
+                        (init_xv_all[u_orig, canon_j : canon_j + 1], replay.achieved_xv[i, :, pub_j].to(torch.float64))
+                    )
+                    u_seq = torch.cat(
+                        (init_u_all[u_orig, canon_j : canon_j + 1], replay.adopted_u[i, :, pub_j].to(torch.float64))
+                    )
+                    act_trav_j = float((xv_seq[1:] - xv_seq[:-1]).abs().sum().item())
+                    drv_trav_j = float((u_seq[1:] - u_seq[:-1]).abs().sum().item())
+                    sp_trav_j = float(replay.effective_sp_delta[i, :, pub_j].to(torch.float64).abs().sum().item())
+                else:
+                    act_trav_j = drv_trav_j = sp_trav_j = 0.0
+                if wspec is not None:
+                    pkt_j = int(pkt_ch[i, :, pub_j].sum().item())
+                    sa_j = int(set_adp_ch[i, :, pub_j].sum().item())
+                    sra_j = int(set_auth_ch[i, :, pub_j].sum().item())
+                    sre_j = int(set_ep_ch[i, :, pub_j].sum().item())
+                    srexp_j = int(set_exp_ch[i, :, pub_j].sum().item())
+                    srg_j = int(set_grp_ch[i, :, pub_j].sum().item())
+                    srnf_j = int(set_nf_ch[i, :, pub_j].sum().item())
+                    inf_j = int(replay.in_flight_count_final[i, pub_j].item())
+                else:
+                    pkt_j = sa_j = sra_j = sre_j = srexp_j = srg_j = srnf_j = inf_j = 0
+                self._accum_channel_fact(
+                    device_capability=dc_j,
+                    upper_write_point=uwp_j,
+                    inner_loop_impl=ili_j,
+                    valid_window_ticks=int(win_ch[i, :, pub_j].sum().item()),
+                    packets_sent=pkt_j,
+                    settled_adopted=sa_j,
+                    settled_rejected_auth=sra_j,
+                    settled_rejected_epoch=sre_j,
+                    settled_expired=srexp_j,
+                    settled_rejected_group=srg_j,
+                    settled_rejected_nonfinite=srnf_j,
+                    in_flight_pending=inf_j,
+                    actual_actuator_travel=act_trav_j,
+                    drive_cmd_travel=drv_trav_j,
+                    sp_travel=sp_trav_j,
+                )
+
+    def record_training_step(
+        self,
+        env: Any,
+        ep: Mapping[str, Any],
+        *,
+        optimizer_step_applied: bool,
+        adv_rms: float = 0.0,
+        grad_norm: float = 0.0,
+        rl_gradient_steps: Optional[int] = None,
+        intervention_tol: float = 1e-6,
+    ) -> torch.Tensor:
+        """Record one live RL training step into all 6 ledger axes from `env` + `ep` (#558).
+
+        Performs ONE end-of-episode factual extraction on `env` (never per-tick sync), derives RL
+        participation strictly from rollout + optimizer facts (`derive_rl_participation_mask`), and
+        populates Axes 1-6 additively so split-batch (`1x64` vs `2x32` vs `4x16`) and split-resume
+        ledgers match bit-for-bit.
+        """
+        base_env = getattr(env, "_env", env)
+        rl_mask_traj = derive_rl_participation_mask(
+            ep,
+            optimizer_step_applied=bool(optimizer_step_applied),
+            adv_rms=float(adv_rms),
+            grad_norm=float(grad_norm),
+            per_unit=False,
+        )
+        ok_cpu = ep["ok"].detach().cpu().to(torch.float32)
+        ng = int(ok_cpu.shape[0])
+        t_len = int(ok_cpu.shape[1])
+        m_dim = int(ok_cpu.shape[2]) if ok_cpu.ndim >= 3 else int(getattr(base_env, "m", 1))
+        ok_pos = (
+            (torch.isfinite(ok_cpu) & (ok_cpu > 0.5))
+            if ok_cpu.ndim >= 3
+            else (torch.isfinite(ok_cpu) & (ok_cpu > 0.5)).unsqueeze(-1).expand(ng, t_len, m_dim)
+        )
+
+        scores = ep.get("scores")
+        if isinstance(scores, torch.Tensor) and scores.ndim == 3 and int(scores.shape[0]) == ng and int(scores.shape[2]) >= 5:
+            sc_cpu = scores.detach().cpu()
+            live_t = torch.isfinite(sc_cpu[:, :, 4]) & (sc_cpu[:, :, 4] > 0.5)
+            tripped_t = (sc_cpu[:, :, 3] > 0.5).any(dim=1)
+        else:
+            live_t = torch.ones((ng, t_len), dtype=torch.bool)
+            tripped_t = torch.zeros((ng,), dtype=torch.bool)
+
+        writable_ch = ok_pos & live_t[:, :, None]
+        writable_tick = writable_ch.any(dim=-1)
+
+        tol = float(intervention_tol)
+        cmd_t = ep.get("cmd")
+        mu_t = ep.get("mu")
+        if isinstance(cmd_t, torch.Tensor) and tuple(cmd_t.shape) == (ng, t_len, m_dim):
+            adp_nz_ch = (cmd_t.detach().cpu().to(torch.float32).abs() > tol) & writable_ch
+        else:
+            adp_nz_ch = torch.zeros((ng, t_len, m_dim), dtype=torch.bool)
+        if isinstance(mu_t, torch.Tensor) and tuple(mu_t.shape) == (ng, t_len, m_dim):
+            req_nz_ch = ((mu_t.detach().cpu().to(torch.float32).abs() > tol) | adp_nz_ch) & live_t[:, :, None]
+        else:
+            req_nz_ch = adp_nz_ch
+        adp_nz_tick = adp_nz_ch.any(dim=-1)
+        req_nz_tick = req_nz_ch.any(dim=-1)
+
+        upd_steps_raw = ep.get("_last_updated_steps_per_traj")
+        upd_l1_raw = ep.get("_last_update_l1_per_traj")
+        if bool(optimizer_step_applied) and isinstance(upd_steps_raw, torch.Tensor) and int(upd_steps_raw.numel()) == ng:
+            upd_steps_list = [int(x) for x in upd_steps_raw.detach().cpu().reshape(-1).tolist()]
+        else:
+            upd_steps_list = [0] * ng
+        if bool(optimizer_step_applied) and isinstance(upd_l1_raw, torch.Tensor) and int(upd_l1_raw.numel()) == ng:
+            upd_l1_list = [float(x) for x in upd_l1_raw.detach().cpu().reshape(-1).tolist()]
+        else:
+            upd_l1_list = [0.0] * ng
+
+        if rl_gradient_steps is None:
+            eff_rl_steps = 1 if (bool(optimizer_step_applied) and bool(rl_mask_traj.any().item())) else 0
+        else:
+            eff_rl_steps = int(rl_gradient_steps)
+
+        if hasattr(base_env, "extract_wiring_factual_summary") and callable(base_env.extract_wiring_factual_summary):
+            fact = base_env.extract_wiring_factual_summary(ep=ep)
+            eps_list = list(fact["unit_execution_endpoints"])
+            wids_list = list(fact["unit_wiring_ids"])
+            dt_list = list(fact["dt"])
+            tw_list = list(fact["unit_task_weights"])
+            term_list = list(fact["termination_reasons"])
+            per_traj_ch = fact["per_trajectory_channels"]
+
+            alive0_list = [r != "pre_dead" for r in term_list]
+            trip_list = [r in ("process_trip", "numeric_fail", "pre_dead") for r in term_list]
+            pkts_u = [sum(int(c["packets_sent"]) for c in chs) for chs in per_traj_ch]
+            sa_u = [sum(int(c["settled_adopted"]) for c in chs) for chs in per_traj_ch]
+            sra_u = [sum(int(c["settled_rejected_auth"]) for c in chs) for chs in per_traj_ch]
+            sre_u = [sum(int(c["settled_rejected_epoch"]) for c in chs) for chs in per_traj_ch]
+            srexp_u = [sum(int(c["settled_expired"]) for c in chs) for chs in per_traj_ch]
+            srg_u = [sum(int(c["settled_rejected_group"]) for c in chs) for chs in per_traj_ch]
+            srnf_u = [sum(int(c["settled_rejected_nonfinite"]) for c in chs) for chs in per_traj_ch]
+            inf_u = [sum(int(c["in_flight_pending"]) for c in chs) for chs in per_traj_ch]
+            tot_ch_u = [len(chs) * t_len for chs in per_traj_ch]
+            wch_u = [
+                sum(int(c["valid_window_ticks"]) for c in chs) if fact["wired"] else int(writable_ch[i].sum().item())
+                for i, chs in enumerate(per_traj_ch)
+            ]
+
+            self.record_step_batch(
+                execution_endpoints=eps_list,
+                writable_ticks=[int(writable_tick[i].sum().item()) for i in range(ng)],
+                live_ticks=[int(live_t[i].sum().item()) for i in range(ng)],
+                total_ticks=[t_len] * ng,
+                writable_channel_ticks=wch_u,
+                total_channel_ticks=tot_ch_u,
+                packets_sent=pkts_u,
+                settled_adopted=sa_u,
+                settled_rejected_auth=sra_u,
+                settled_rejected_epoch=sre_u,
+                settled_expired=srexp_u,
+                settled_rejected_group=srg_u,
+                settled_rejected_nonfinite=srnf_u,
+                in_flight_pending=inf_u,
+                accepted_interventions=[int(adp_nz_tick[i].sum().item()) for i in range(ng)],
+                accepted_intervention_channels=[int(adp_nz_ch[i].sum().item()) for i in range(ng)],
+                requested_interventions=[int(req_nz_tick[i].sum().item()) for i in range(ng)],
+                rl_updated_mask=rl_mask_traj,
+                rl_gradient_steps=eff_rl_steps,
+                wiring_ids=wids_list,
+                tripped_mask=trip_list,
+                alive_at_handover=alive0_list,
+                dt=dt_list,
+            )
+            for i in range(ng):
+                for ch in per_traj_ch[i]:
+                    self._accum_channel_fact(
+                        device_capability=ch["device_capability"],
+                        upper_write_point=ch["upper_write_point"],
+                        inner_loop_impl=ch["inner_loop_impl"],
+                        valid_window_ticks=int(ch["valid_window_ticks"]),
+                        packets_sent=int(ch["packets_sent"]),
+                        settled_adopted=int(ch["settled_adopted"]),
+                        settled_rejected_auth=int(ch["settled_rejected_auth"]),
+                        settled_rejected_epoch=int(ch["settled_rejected_epoch"]),
+                        settled_expired=int(ch["settled_expired"]),
+                        settled_rejected_group=int(ch["settled_rejected_group"]),
+                        settled_rejected_nonfinite=int(ch["settled_rejected_nonfinite"]),
+                        in_flight_pending=int(ch["in_flight_pending"]),
+                        actual_actuator_travel=float(ch["actual_actuator_travel"]),
+                        drive_cmd_travel=float(ch["drive_cmd_travel"]),
+                        sp_travel=float(ch["sp_travel"]),
+                    )
+                self._accum_rl_and_termination(
+                    endpoint=eps_list[i],
+                    rl_updated_steps=upd_steps_list[i] if bool(rl_mask_traj[i].item()) else 0,
+                    rl_gradient_weight_l1=upd_l1_list[i] if bool(rl_mask_traj[i].item()) else 0.0,
+                    task_weight=tw_list[i],
+                    termination_reason=term_list[i],
+                )
+            return rl_mask_traj
+
+        # Fallback for non-Hflash legacy arenas (Field / PhysicalField / legacy compositional nets).
+        sl_raw = ep.get("started_live")
+        alive0_fb = (
+            [bool(x) for x in sl_raw.detach().cpu().reshape(-1).tolist()]
+            if isinstance(sl_raw, torch.Tensor) and int(sl_raw.numel()) == ng
+            else [True] * ng
+        )
+        ev_t = ep.get("events")
+        pt_fb = (
+            (ev_t[:, :, 0].detach().cpu() > 0.5).any(dim=1).tolist()
+            if isinstance(ev_t, torch.Tensor) and int(ev_t.shape[0]) == ng and ev_t.ndim == 3
+            else [False] * ng
+        )
+        nf_fb = (
+            (ev_t[:, :, 1].detach().cpu() > 0.5).any(dim=1).tolist()
+            if isinstance(ev_t, torch.Tensor) and int(ev_t.shape[0]) == ng and ev_t.ndim == 3 and int(ev_t.shape[2]) >= 2
+            else [False] * ng
+        )
+        dt_raw = ep.get("dt")
+        dt_fb = (
+            [float(x) for x in dt_raw.detach().cpu().reshape(-1).tolist()]
+            if isinstance(dt_raw, torch.Tensor) and int(dt_raw.numel()) == ng
+            else [1.0] * ng
+        )
+        tw_raw = ep.get("unit_task_weights")
+        tw_fb = (
+            [float(x) for x in tw_raw.detach().cpu().reshape(-1).tolist()]
+            if isinstance(tw_raw, torch.Tensor) and int(tw_raw.numel()) == ng
+            else [1.0] * ng
+        )
+        eps_fb = ["unknown"] * ng
+        self.record_step_batch(
+            execution_endpoints=eps_fb,
+            writable_ticks=[int(writable_tick[i].sum().item()) for i in range(ng)],
+            live_ticks=[int(live_t[i].sum().item()) for i in range(ng)],
+            total_ticks=[t_len] * ng,
+            writable_channel_ticks=[int(writable_ch[i].sum().item()) for i in range(ng)],
+            total_channel_ticks=[m_dim * t_len] * ng,
+            accepted_interventions=[int(adp_nz_tick[i].sum().item()) for i in range(ng)],
+            accepted_intervention_channels=[int(adp_nz_ch[i].sum().item()) for i in range(ng)],
+            requested_interventions=[int(req_nz_tick[i].sum().item()) for i in range(ng)],
+            rl_updated_mask=rl_mask_traj,
+            rl_gradient_steps=eff_rl_steps,
+            tripped_mask=tripped_t,
+            alive_at_handover=alive0_fb,
+            dt=dt_fb,
+        )
+        for i in range(ng):
+            if not alive0_fb[i]:
+                tr_s = "pre_dead"
+            elif nf_fb[i]:
+                tr_s = "numeric_fail"
+            elif pt_fb[i] or bool(tripped_t[i].item()):
+                tr_s = "process_trip"
+            else:
+                tr_s = "completed_live"
+            self._accum_rl_and_termination(
+                endpoint="unknown",
+                rl_updated_steps=upd_steps_list[i] if bool(rl_mask_traj[i].item()) else 0,
+                rl_gradient_weight_l1=upd_l1_list[i] if bool(rl_mask_traj[i].item()) else 0.0,
+                task_weight=tw_fb[i],
+                termination_reason=tr_s,
+            )
+        return rl_mask_traj
+
     def merge(self, other: "WiringCoverageLedger") -> "WiringCoverageLedger":
-        """Combine `other` into a new `WiringCoverageLedger` (additive across all three axes)."""
+        """Combine `other` into a new `WiringCoverageLedger` (additive across all six axes)."""
         out = WiringCoverageLedger()
         for src in (self, other):
             for ep in EXECUTION_ENDPOINTS:
@@ -2194,7 +2888,224 @@ class WiringCoverageLedger:
                     "rl_update_observations",
                 ):
                     out._update_stats[ep][k] += int(src._update_stats[ep][k])
+                out._rl_term_by_ep[ep]["rl_updated_steps"] += int(src._rl_term_by_ep[ep]["rl_updated_steps"])
+                out._rl_term_by_ep[ep]["rl_gradient_weight_l1_nanos"] += int(
+                    src._rl_term_by_ep[ep]["rl_gradient_weight_l1_nanos"]
+                )
+                out._rl_term_by_ep[ep]["task_weight_sum_nanos"] += int(
+                    src._rl_term_by_ep[ep]["task_weight_sum_nanos"]
+                )
+                for r in TERMINATION_REASONS:
+                    out._rl_term_by_ep[ep]["termination_reasons"][r] += int(
+                        src._rl_term_by_ep[ep]["termination_reasons"][r]
+                    )
+            for layer_name in ("device_capability", "upper_write_point", "inner_loop_impl"):
+                for k_l, v_l in src._fact_layer_counts[layer_name].items():
+                    out._fact_layer_counts[layer_name][k_l] = (
+                        out._fact_layer_counts[layer_name].get(k_l, 0) + int(v_l)
+                    )
+            for ch_key, ch_vals in src._per_channel_totals.items():
+                dst_ch = out._per_channel_totals.get(ch_key)
+                if dst_ch is None:
+                    dst_ch = _blank_channel_bucket()
+                    out._per_channel_totals[ch_key] = dst_ch
+                for ck, cv in ch_vals.items():
+                    dst_ch[ck] += int(cv)
+            out._rl_term_global["rl_updated_steps"] += int(src._rl_term_global["rl_updated_steps"])
+            out._rl_term_global["rl_gradient_weight_l1_nanos"] += int(
+                src._rl_term_global["rl_gradient_weight_l1_nanos"]
+            )
+            out._rl_term_global["task_weight_sum_nanos"] += int(src._rl_term_global["task_weight_sum_nanos"])
+            for r in TERMINATION_REASONS:
+                out._rl_term_global["termination_reasons"][r] += int(
+                    src._rl_term_global["termination_reasons"][r]
+                )
         return out
+
+    def state_dict(self) -> dict[str, Any]:
+        """Lossless checkpoint-safe (`weights_only=True` & JSON-safe) snapshot of all 6 axes."""
+        return dict(
+            schema=WIRING_COVERAGE_SCHEMA,
+            endpoint_stats={
+                ep: {
+                    "instances": int(self._endpoint_stats[ep]["instances"]),
+                    "units_alive_at_handover": int(self._endpoint_stats[ep]["units_alive_at_handover"]),
+                    "units_completed_live": int(self._endpoint_stats[ep]["units_completed_live"]),
+                    "units_tripped": int(self._endpoint_stats[ep]["units_tripped"]),
+                    "wiring_ids": sorted(str(x) for x in self._endpoint_stats[ep]["wiring_ids"]),
+                }
+                for ep in EXECUTION_ENDPOINTS
+            },
+            writable_stats={
+                ep: {k: (float(v) if "seconds" in k else int(v)) for k, v in self._writable_stats[ep].items()}
+                for ep in EXECUTION_ENDPOINTS
+            },
+            update_stats={
+                ep: {k: int(v) for k, v in self._update_stats[ep].items()}
+                for ep in EXECUTION_ENDPOINTS
+            },
+            fact_layer_counts={
+                ln: {str(k): int(v) for k, v in sorted(self._fact_layer_counts[ln].items())}
+                for ln in ("device_capability", "upper_write_point", "inner_loop_impl")
+            },
+            per_channel_totals={
+                f"{k[0]}|{k[1]}|{k[2]}": {ck: int(cv) for ck, cv in v.items()}
+                for k, v in sorted(self._per_channel_totals.items())
+            },
+            rl_term_global={
+                "rl_updated_steps": int(self._rl_term_global["rl_updated_steps"]),
+                "rl_gradient_weight_l1_nanos": int(self._rl_term_global["rl_gradient_weight_l1_nanos"]),
+                "task_weight_sum_nanos": int(self._rl_term_global["task_weight_sum_nanos"]),
+                "termination_reasons": {
+                    r: int(self._rl_term_global["termination_reasons"][r]) for r in TERMINATION_REASONS
+                },
+            },
+            rl_term_by_ep={
+                ep: {
+                    "rl_updated_steps": int(self._rl_term_by_ep[ep]["rl_updated_steps"]),
+                    "rl_gradient_weight_l1_nanos": int(self._rl_term_by_ep[ep]["rl_gradient_weight_l1_nanos"]),
+                    "task_weight_sum_nanos": int(self._rl_term_by_ep[ep]["task_weight_sum_nanos"]),
+                    "termination_reasons": {
+                        r: int(self._rl_term_by_ep[ep]["termination_reasons"][r]) for r in TERMINATION_REASONS
+                    },
+                }
+                for ep in EXECUTION_ENDPOINTS
+            },
+        )
+
+    @classmethod
+    def from_state_dict(cls, state: Mapping[str, Any]) -> "WiringCoverageLedger":
+        """Losslessly reconstruct a `WiringCoverageLedger` from `state_dict()`."""
+        out = cls()
+        if not isinstance(state, Mapping):
+            return out
+        es_in = state.get("endpoint_stats")
+        if isinstance(es_in, Mapping):
+            for ep in EXECUTION_ENDPOINTS:
+                s = es_in.get(ep)
+                if isinstance(s, Mapping):
+                    for k in ("instances", "units_alive_at_handover", "units_completed_live", "units_tripped"):
+                        out._endpoint_stats[ep][k] = int(s.get(k, 0))
+                    out._endpoint_stats[ep]["wiring_ids"] = set(str(x) for x in s.get("wiring_ids", ()))
+        ws_in = state.get("writable_stats")
+        if isinstance(ws_in, Mapping):
+            for ep in EXECUTION_ENDPOINTS:
+                w = ws_in.get(ep)
+                if isinstance(w, Mapping):
+                    for k in out._writable_stats[ep]:
+                        out._writable_stats[ep][k] = (
+                            float(w.get(k, 0.0)) if "seconds" in k else int(w.get(k, 0))
+                        )
+        us_in = state.get("update_stats")
+        if isinstance(us_in, Mapping):
+            for ep in EXECUTION_ENDPOINTS:
+                u = us_in.get(ep)
+                if isinstance(u, Mapping):
+                    for k in out._update_stats[ep]:
+                        out._update_stats[ep][k] = int(u.get(k, 0))
+        fl_in = state.get("fact_layer_counts")
+        if isinstance(fl_in, Mapping):
+            for ln in ("device_capability", "upper_write_point", "inner_loop_impl"):
+                sub = fl_in.get(ln)
+                if isinstance(sub, Mapping):
+                    out._fact_layer_counts[ln] = {str(k): int(v) for k, v in sub.items()}
+        pc_in = state.get("per_channel_totals")
+        if isinstance(pc_in, Mapping):
+            for raw_k, vals in pc_in.items():
+                if not isinstance(vals, Mapping):
+                    continue
+                parts = str(raw_k).split("|", 2)
+                if len(parts) != 3:
+                    continue
+                tk = (parts[0], parts[1], parts[2])
+                bkt = _blank_channel_bucket()
+                for ck in bkt:
+                    bkt[ck] = int(vals.get(ck, 0))
+                out._per_channel_totals[tk] = bkt
+        rtg = state.get("rl_term_global")
+        if isinstance(rtg, Mapping):
+            out._rl_term_global["rl_updated_steps"] = int(rtg.get("rl_updated_steps", 0))
+            out._rl_term_global["rl_gradient_weight_l1_nanos"] = int(rtg.get("rl_gradient_weight_l1_nanos", 0))
+            out._rl_term_global["task_weight_sum_nanos"] = int(rtg.get("task_weight_sum_nanos", 0))
+            tr_in = rtg.get("termination_reasons")
+            if isinstance(tr_in, Mapping):
+                for r in TERMINATION_REASONS:
+                    out._rl_term_global["termination_reasons"][r] = int(tr_in.get(r, 0))
+        rte = state.get("rl_term_by_ep")
+        if isinstance(rte, Mapping):
+            for ep in EXECUTION_ENDPOINTS:
+                sub = rte.get(ep)
+                if isinstance(sub, Mapping):
+                    out._rl_term_by_ep[ep]["rl_updated_steps"] = int(sub.get("rl_updated_steps", 0))
+                    out._rl_term_by_ep[ep]["rl_gradient_weight_l1_nanos"] = int(
+                        sub.get("rl_gradient_weight_l1_nanos", 0)
+                    )
+                    out._rl_term_by_ep[ep]["task_weight_sum_nanos"] = int(sub.get("task_weight_sum_nanos", 0))
+                    tr_e = sub.get("termination_reasons")
+                    if isinstance(tr_e, Mapping):
+                        for r in TERMINATION_REASONS:
+                            out._rl_term_by_ep[ep]["termination_reasons"][r] = int(tr_e.get(r, 0))
+        return out
+
+    @property
+    def by_fact_layer(self) -> dict[str, dict[str, int]]:
+        """Axis 4: Separated per-channel counts for `device_capability`, `upper_write_point`, `inner_loop_impl`."""
+        return {
+            ln: {k: int(v) for k, v in sorted(self._fact_layer_counts[ln].items())}
+            for ln in ("device_capability", "upper_write_point", "inner_loop_impl")
+        }
+
+    @property
+    def per_channel_totals(self) -> dict[str, dict[str, Any]]:
+        """Axis 5: Per-channel factual totals keyed by `device_capability|upper_write_point|inner_loop_impl`."""
+        out: dict[str, dict[str, Any]] = {}
+        for (dc, uwp, ili), v in sorted(self._per_channel_totals.items()):
+            key = f"{dc}|{uwp}|{ili}"
+            out[key] = dict(
+                device_capability=dc,
+                upper_write_point=uwp,
+                inner_loop_impl=ili,
+                channel_instances=int(v["channel_instances"]),
+                valid_window_ticks=int(v["valid_window_ticks"]),
+                packets_sent=int(v["packets_sent"]),
+                settled_adopted=int(v["settled_adopted"]),
+                settled_rejected=int(v["settled_rejected"]),
+                settled_rejected_breakdown=dict(
+                    auth=int(v["settled_rejected_auth"]),
+                    epoch=int(v["settled_rejected_epoch"]),
+                    expired=int(v["settled_expired"]),
+                    group=int(v["settled_rejected_group"]),
+                    nonfinite=int(v["settled_rejected_nonfinite"]),
+                ),
+                in_flight_pending=int(v["in_flight_pending"]),
+                actual_actuator_travel=_from_nanos(v["actual_actuator_travel_nanos"]),
+                drive_cmd_travel=_from_nanos(v["drive_cmd_travel_nanos"]),
+                sp_travel=_from_nanos(v["sp_travel_nanos"]),
+            )
+        return out
+
+    @property
+    def rl_and_termination(self) -> dict[str, Any]:
+        """Axis 6: Per-instance RL update mass, task-weight mass, and mutually exclusive termination reasons."""
+        return dict(
+            rl_updated_steps=int(self._rl_term_global["rl_updated_steps"]),
+            rl_gradient_weight_l1=_from_nanos(self._rl_term_global["rl_gradient_weight_l1_nanos"]),
+            task_weight_sum=_from_nanos(self._rl_term_global["task_weight_sum_nanos"]),
+            termination_reasons={
+                r: int(self._rl_term_global["termination_reasons"][r]) for r in TERMINATION_REASONS
+            },
+            by_execution_endpoint={
+                ep: dict(
+                    rl_updated_steps=int(self._rl_term_by_ep[ep]["rl_updated_steps"]),
+                    rl_gradient_weight_l1=_from_nanos(self._rl_term_by_ep[ep]["rl_gradient_weight_l1_nanos"]),
+                    task_weight_sum=_from_nanos(self._rl_term_by_ep[ep]["task_weight_sum_nanos"]),
+                    termination_reasons={
+                        r: int(self._rl_term_by_ep[ep]["termination_reasons"][r]) for r in TERMINATION_REASONS
+                    },
+                )
+                for ep in EXECUTION_ENDPOINTS
+            },
+        )
 
     @property
     def by_execution_endpoint(self) -> dict[str, dict[str, Any]]:
@@ -2285,10 +3196,13 @@ class WiringCoverageLedger:
         return out
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize the complete 3-axis ledger to a JSON-safe dictionary with conserved totals."""
+        """Serialize the complete 6-axis ledger to a JSON-safe dictionary with conserved totals."""
         by_ep = self.by_execution_endpoint
         wt_ep = self.writable_time
         up_ep = self.effective_updates
+        fl_ax = self.by_fact_layer
+        pc_ax = self.per_channel_totals
+        rt_ax = self.rl_and_termination
         tot_aut = sum(wt_ep[ep]["authorized_ticks"] for ep in EXECUTION_ENDPOINTS)
         tot_wwt = sum(wt_ep[ep]["write_window_ticks"] for ep in EXECUTION_ENDPOINTS)
         tot_wt = sum(wt_ep[ep]["writable_ticks"] for ep in EXECUTION_ENDPOINTS)
@@ -2313,6 +3227,9 @@ class WiringCoverageLedger:
             by_execution_endpoint=by_ep,
             writable_time=wt_ep,
             effective_updates=up_ep,
+            by_fact_layer=fl_ax,
+            per_channel_totals=pc_ax,
+            rl_and_termination=rt_ax,
             totals=dict(
                 instances=sum(by_ep[ep]["instances"] for ep in EXECUTION_ENDPOINTS),
                 units_alive_at_handover=sum(by_ep[ep]["units_alive_at_handover"] for ep in EXECUTION_ENDPOINTS),
@@ -2340,6 +3257,10 @@ class WiringCoverageLedger:
                 lower_drive_move_ticks=tot_ldm,
                 lower_drive_move_channels=tot_ldm_ch,
                 rl_gradient_updates=tot_rl,
+                rl_updated_steps=rt_ax["rl_updated_steps"],
+                rl_gradient_weight_l1=rt_ax["rl_gradient_weight_l1"],
+                task_weight_sum=rt_ax["task_weight_sum"],
+                termination_reasons=dict(rt_ax["termination_reasons"]),
             ),
         )
 

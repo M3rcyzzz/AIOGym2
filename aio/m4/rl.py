@@ -388,8 +388,13 @@ def roll(
     if t < 1 or g < 1:
         raise ValueError(f"steps and groups must be >= 1, got steps={steps}, groups={groups}")
 
-    # Capture handover-eligible mask strictly BEFORE fork and any post-takeover action (#424).
+    # Capture handover-eligible mask & optional locked work-order sampling state strictly BEFORE fork (#424, #558).
     started_live_base = (~env.dead).clone()
+    n_base = int(started_live_base.shape[0])
+    lock_sampling = bool(getattr(env, "lock_per_unit_sampling", False))
+    base_action_seeds = getattr(env, "unit_action_seeds", None)
+    base_task_weights = getattr(env, "unit_task_weights", None)
+    work_order_id = getattr(env, "work_order_id", None)
     env.fork(g)
     cfg = net.cfg
     w = cfg.window
@@ -400,16 +405,53 @@ def roll(
     started_live = started_live_base.to(device=dev, dtype=torch.bool).repeat_interleave(g)
     sigma_f = float(sigma)
 
-    gen = torch.Generator(device=dev).manual_seed(int(seed))
-    if hold == 1:
-        noise = torch.randn(ng, t, m, device=dev, generator=gen)
-        noise_mask = torch.ones(ng, t, dtype=torch.bool, device=dev)
+    if lock_sampling and isinstance(base_action_seeds, torch.Tensor) and int(base_action_seeds.numel()) >= 1:
+        # Pure vectorized stateless SplitMix64 noise keyed by `(base_unit_seed, fork_idx, tick)` (#558):
+        # zero loops, zero `.item()`, strictly invariant to batch size, unit order, and split-bucketing.
+        from hflash.core.rng import _mix as _hf_mix, _s64 as _hf_s64, randn_stateless as _hf_randn_stateless
+
+        b_seeds = base_action_seeds.to(device=dev, dtype=torch.int64).reshape(-1)
+        if int(b_seeds.numel()) == n_base:
+            u_seeds_ng = b_seeds.repeat_interleave(g)
+        elif int(b_seeds.numel()) == ng:
+            u_seeds_ng = b_seeds
+        else:
+            raise ValueError(f"unit_action_seeds has {int(b_seeds.numel())} entries, expected {n_base} or {ng}")
+        fork_idx = torch.arange(g, device=dev, dtype=torch.int64).repeat(n_base)
+        traj_seed = _hf_mix(u_seeds_ng + _hf_mix(fork_idx + _hf_s64(0x517CC1B727220A95)))
+        roll_salt = _hf_s64(int(seed) ^ 0xA10558E2E)
+        if hold == 1:
+            noise = _hf_randn_stateless(traj_seed, 0, (ng, t, m), device=dev, dtype=record.dtype, salt=roll_salt)
+            noise_mask = torch.ones(ng, t, dtype=torch.bool, device=dev)
+        else:
+            n_blocks = (t + hold - 1) // hold
+            block_noise = _hf_randn_stateless(
+                traj_seed, 0, (ng, n_blocks, m), device=dev, dtype=record.dtype, salt=roll_salt
+            )
+            noise = block_noise.repeat_interleave(hold, dim=1)[:, :t].contiguous()
+            noise_mask = torch.zeros(ng, t, dtype=torch.bool, device=dev)
+            noise_mask[:, ::hold] = True
     else:
-        n_blocks = (t + hold - 1) // hold
-        block_noise = torch.randn(ng, n_blocks, m, device=dev, generator=gen)
-        noise = block_noise.repeat_interleave(hold, dim=1)[:, :t].contiguous()
-        noise_mask = torch.zeros(ng, t, dtype=torch.bool, device=dev)
-        noise_mask[:, ::hold] = True
+        gen = torch.Generator(device=dev).manual_seed(int(seed))
+        if hold == 1:
+            noise = torch.randn(ng, t, m, device=dev, generator=gen)
+            noise_mask = torch.ones(ng, t, dtype=torch.bool, device=dev)
+        else:
+            n_blocks = (t + hold - 1) // hold
+            block_noise = torch.randn(ng, n_blocks, m, device=dev, generator=gen)
+            noise = block_noise.repeat_interleave(hold, dim=1)[:, :t].contiguous()
+            noise_mask = torch.zeros(ng, t, dtype=torch.bool, device=dev)
+            noise_mask[:, ::hold] = True
+
+    unit_task_weights_ng: Optional[torch.Tensor] = None
+    if isinstance(base_task_weights, torch.Tensor) and int(base_task_weights.numel()) >= 1:
+        tw_t = base_task_weights.to(device=dev, dtype=record.dtype).reshape(-1)
+        if int(tw_t.numel()) == n_base:
+            unit_task_weights_ng = tw_t.repeat_interleave(g)
+        elif int(tw_t.numel()) == ng:
+            unit_task_weights_ng = tw_t
+        else:
+            raise ValueError(f"unit_task_weights has {int(tw_t.numel())} entries, expected {n_base} or {ng}")
 
     actions = torch.empty_like(noise)
     valid = torch.empty_like(noise)
@@ -562,6 +604,7 @@ def roll(
             spec_band[:, tick, 1] = (metrics[:, 4] >= 0.999).to(device=dev, dtype=torch.float32)
         record[:, w + tick + 1] = env.snap
 
+    effective_control_steps = ((valid > 0.5).any(dim=-1) & (scores[:, :, 4] > 0.5)).to(dtype=torch.int64).sum()
     return dict(
         tape=record,
         noise=noise,
@@ -587,6 +630,9 @@ def roll(
         sigma=sigma_f,
         ctx_chunk=None if ctx_chunk is None else int(ctx_chunk),
         started_live=started_live,
+        unit_task_weights=unit_task_weights_ng,
+        work_order_id=work_order_id,
+        effective_control_steps=effective_control_steps,
     )
 
 
@@ -768,19 +814,26 @@ def advantages(
     return adv
 
 
-def _score_coeff(ep: dict[str, Any], adv: torch.Tensor) -> torch.Tensor:
+def _score_coeff(
+    ep: dict[str, Any],
+    adv: torch.Tensor,
+    *,
+    weight_denom_override: Optional[Union[float, torch.Tensor]] = None,
+) -> torch.Tensor:
     """Compute exact score-function weights per `(trajectory, tick, mv)`.
 
     For `noise_hold == 1`, reproduces the exact per-tick Gaussian score:
-        D_{b,g,t,j} = -(eps_{b,g,t,j} * m_{b,g,t,j}) * A_{b,g,t} / (sigma * N_traj * T)
+        D_{b,g,t,j} = -(eps_{b,g,t,j} * m_{b,g,t,j}) * A_{b,g,t} * w_b / (sigma * W_denom * T)
     For `noise_hold > 1`, implements the exact score of the block-held stochastic policy:
     one independent Gaussian latent draw `z_k = mu_{t0} + sigma * eps_k` occurs at each block
     start `t0 = k * H` and is held across `B_k = [t0, min(t0 + H, T))`. Score weight is placed
     strictly at block-start ticks `t0` (and is exact 0 on held non-start ticks):
-        D_{b,g,t0,j} = -(eps_{b,g,t0,j} * I_{b,g,k,j}) * A_{b,g,t0} / (sigma * N_traj * T)
+        D_{b,g,t0,j} = -(eps_{b,g,t0,j} * I_{b,g,k,j}) * A_{b,g,t0} * w_b / (sigma * W_denom * T)
     where `I_{b,g,k,j} = max_{u in B_k} m_{b,g,u,j}` is 1 iff MV `j` has authority on at least
     one tick in block `B_k` (strictly independent of `eps_{b,g,k,j}` because MV `j` is masked
     out by the environment prior to its first authorized tick).
+    When `ep.get("unit_task_weights") is None` and `weight_denom_override is None`, executes
+    the bit-identical legacy unweighted code path.
     """
     scores = ep["scores"]
     ng, t = scores.shape[:2]
@@ -792,16 +845,43 @@ def _score_coeff(ep: dict[str, Any], adv: torch.Tensor) -> torch.Tensor:
     hold = int(ep.get("noise_hold", 1))
     if hold < 1:
         raise ValueError(f"noise_hold must be >= 1, got {hold!r}")
-    # Normalize over handover-eligible (started-live) branches so pre-dead orders (#424)
-    # neither dilute gradient magnitude nor introduce bias (started_live is fixed at t=0
-    # before any policy action; zero CPU-GPU sync).
+
+    utw_raw = ep.get("unit_task_weights")
+    utw: Optional[torch.Tensor] = None
+    if utw_raw is not None:
+        utw = torch.as_tensor(utw_raw, device=adv.device, dtype=adv.dtype).reshape(-1)
+        if int(utw.numel()) != ng:
+            if ng % int(utw.numel()) == 0:
+                utw = utw.repeat_interleave(ng // int(utw.numel()))
+            else:
+                raise ValueError(f"unit_task_weights length {int(utw.numel())} incompatible with ng={ng}")
+
+    denom_ov = weight_denom_override if weight_denom_override is not None else ep.get("weight_denom_override")
     sl = ep.get("started_live")
-    if sl is not None:
-        denom_ng = sl.to(device=adv.device, dtype=adv.dtype).sum().clamp_min(1.0)
+    if denom_ov is not None:
+        if isinstance(denom_ov, torch.Tensor):
+            denom_ng: Union[float, torch.Tensor] = denom_ov.to(device=adv.device, dtype=adv.dtype).clamp_min(1e-12)
+        else:
+            denom_ng = max(float(denom_ov), 1e-12)
+    elif utw is not None:
+        if sl is not None:
+            sl_f = sl.to(device=adv.device, dtype=adv.dtype).reshape(ng)
+            denom_ng = (utw * sl_f).sum().clamp_min(1e-12)
+        else:
+            denom_ng = utw.sum().clamp_min(1e-12)
     else:
-        denom_ng = float(ng)
+        # Normalize over handover-eligible (started-live) branches so pre-dead orders (#424)
+        # neither dilute gradient magnitude nor introduce bias (started_live is fixed at t=0
+        # before any policy action; zero CPU-GPU sync).
+        if sl is not None:
+            denom_ng = sl.to(device=adv.device, dtype=adv.dtype).sum().clamp_min(1.0)
+        else:
+            denom_ng = float(ng)
+
     if hold == 1:
-        return -(noise * ok) * adv[..., None] / (sigma * denom_ng * t)
+        if utw is None:
+            return -(noise * ok) * adv[..., None] / (sigma * denom_ng * t)
+        return -(noise * ok) * adv[..., None] * utw[:, None, None] / (sigma * denom_ng * t)
 
     m = ok.shape[-1]
     n_blocks = (t + hold - 1) // hold
@@ -811,7 +891,10 @@ def _score_coeff(ep: dict[str, Any], adv: torch.Tensor) -> torch.Tensor:
     else:
         ok_pad = ok
     block_ok = ok_pad.view(ng, n_blocks, hold, m).amax(dim=2)
-    start_coeff = -(noise[:, ::hold] * block_ok) * adv[:, ::hold, None] / (sigma * denom_ng * t)
+    if utw is None:
+        start_coeff = -(noise[:, ::hold] * block_ok) * adv[:, ::hold, None] / (sigma * denom_ng * t)
+    else:
+        start_coeff = -(noise[:, ::hold] * block_ok) * adv[:, ::hold, None] * utw[:, None, None] / (sigma * denom_ng * t)
     coeff = start_coeff.new_zeros(noise.shape)
     coeff[:, ::hold] = start_coeff
     return coeff
@@ -856,6 +939,7 @@ def update(
     event_lambda: float = 0.0,
     bounded_bmax: float = 2.0,
     failure_tier: Optional[float] = None,
+    weight_denom_override: Optional[Union[float, torch.Tensor]] = None,
 ) -> torch.Tensor:
     """Standard chunked replay policy gradient at the exact behavior weights (no PPO epochs)."""
     cfg = net.cfg
@@ -880,7 +964,7 @@ def update(
     )
     # Score wrt latent Gaussian mean is eps/sigma. Tanh, deadband, interlocks, quantization and
     # trips are part of the environment mapping. Never evaluate density at a clipped valve position.
-    coeff = _score_coeff(ep, adv)
+    coeff = _score_coeff(ep, adv, weight_denom_override=weight_denom_override)
     hold = int(ep.get("noise_hold", 1))
     n_seg = t // s
     valid_segs = [
@@ -1027,6 +1111,7 @@ def shared_update(
     event_lambda: float = 0.0,
     bounded_bmax: float = 2.0,
     failure_tier: Optional[float] = None,
+    weight_denom_override: Optional[Union[float, torch.Tensor]] = None,
 ) -> torch.Tensor:
     """2-pass anchor-VJP shared-archive policy gradient; mathematically identical to `update`.
 
@@ -1051,6 +1136,7 @@ def shared_update(
             event_lambda=event_lambda,
             bounded_bmax=bounded_bmax,
             failure_tier=failure_tier,
+            weight_denom_override=weight_denom_override,
         )
 
     fn = segment if model_fn is None else model_fn
@@ -1073,7 +1159,7 @@ def shared_update(
         bounded_bmax=bounded_bmax,
         failure_tier=failure_tier,
     )
-    coeff = _score_coeff(ep, adv)
+    coeff = _score_coeff(ep, adv, weight_denom_override=weight_denom_override)
     hold = int(ep.get("noise_hold", 1))
 
     # Pass 1: encode each base plant's archive without building an autograd graph so peak VRAM
