@@ -65,6 +65,43 @@ ROLE_UNKNOWN: int = 3
 ROLE_NAMES: tuple[str, ...] = ("direct_actuator", "built_in_sp", "outer_pi_sp", "unknown")
 ROLE_TO_ID: dict[str, int] = {name: idx for idx, name in enumerate(ROLE_NAMES)}
 
+PriorProvenance = Literal[
+    "bare_actuator_source",
+    "plant_native_sp_source",
+    "outer_pi_unverified_direction",
+    "outer_pi_certified_direction",
+    "unknown_write_point_direction",
+]
+
+PRIOR_PROV_BARE_ACTUATOR: int = 0
+PRIOR_PROV_PLANT_NATIVE_SP: int = 1
+PRIOR_PROV_OUTER_PI_UNVERIFIED: int = 2
+PRIOR_PROV_OUTER_PI_CERTIFIED: int = 3
+PRIOR_PROV_UNKNOWN: int = 4
+
+PRIOR_PROVENANCE_NAMES: tuple[str, ...] = (
+    "bare_actuator_source",
+    "plant_native_sp_source",
+    "outer_pi_unverified_direction",
+    "outer_pi_certified_direction",
+    "unknown_write_point_direction",
+)
+PRIOR_PROVENANCE_TO_ID: dict[str, int] = {name: idx for idx, name in enumerate(PRIOR_PROVENANCE_NAMES)}
+
+
+def _resolve_channel_prior_provenance(ch: "ChannelWiringSpec") -> tuple[int, bool, float]:
+    """Derive `(prior_provenance_id, write_point_prior_known, certified_gain_sign)` for one channel."""
+    if ch.role == "direct_actuator":
+        return PRIOR_PROV_BARE_ACTUATOR, True, 0.0
+    if ch.role == "built_in_sp":
+        return PRIOR_PROV_PLANT_NATIVE_SP, True, 0.0
+    if ch.role == "outer_pi_sp":
+        if ch.prior_direction_certified:
+            assert ch.certified_gain_sign is not None
+            return PRIOR_PROV_OUTER_PI_CERTIFIED, True, float(ch.certified_gain_sign)
+        return PRIOR_PROV_OUTER_PI_UNVERIFIED, False, 0.0
+    return PRIOR_PROV_UNKNOWN, False, 0.0
+
 READBACK_ACTUATOR_POS: int = 0
 READBACK_SP_READBACK: int = 1
 READBACK_PID_OUTPUT: int = 2
@@ -712,6 +749,8 @@ class ChannelWiringSpec:
     zero_delta_policy: ZeroDeltaPolicy = "no_send"
     in_flight_policy: InFlightPolicy = "ordered_pipelined"
     ack_timeout_ticks: Optional[int] = None
+    prior_direction_certified: bool = False
+    certified_gain_sign: Optional[float] = None
 
     def __post_init__(self) -> None:
         if self.role not in ROLE_TO_ID:
@@ -774,6 +813,21 @@ class ChannelWiringSpec:
                 )
         if self.sp_lo is not None and self.sp_hi is not None and float(self.sp_lo) > float(self.sp_hi):
             raise ValueError(f"sp_lo ({self.sp_lo}) must be <= sp_hi ({self.sp_hi})")
+        if self.certified_gain_sign is not None:
+            cs = float(self.certified_gain_sign)
+            if (not math.isfinite(cs)) or (cs not in (-1.0, 0.0, 1.0)):
+                raise ValueError(
+                    f"certified_gain_sign must be None or one of (-1.0, 0.0, 1.0), got {self.certified_gain_sign!r}"
+                )
+        if self.prior_direction_certified:
+            if self.role == "unknown":
+                raise ValueError("Cannot certify write-point prior direction on role='unknown'")
+            if self.role == "outer_pi_sp":
+                if self.certified_gain_sign is None or float(self.certified_gain_sign) not in (-1.0, 1.0):
+                    raise ValueError(
+                        "prior_direction_certified=True on role='outer_pi_sp' requires explicit "
+                        f"certified_gain_sign in (-1.0, 1.0), got {self.certified_gain_sign!r}"
+                    )
 
 
 @dataclass(frozen=True)
@@ -1033,6 +1087,8 @@ class PublicWritePointDescriptor:
     active: bool = True
     in_flight_policy: InFlightPolicy = "ordered_pipelined"
     ack_timeout_ticks: int = 1
+    prior_provenance: PriorProvenance = "bare_actuator_source"
+    write_point_prior_known: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1850,6 +1906,9 @@ class CompiledWiring:
     zero_delta_policy_id: torch.Tensor     # (B, nmv) int64 (0=no_send, 1=hold_last_sent, 2=resend_effective)
     in_flight_policy_id: torch.Tensor      # (B, nmv) int64 (0=single_in_flight, 1=ordered_pipelined, 2=unconfirmed)
     ack_timeout_ticks: torch.Tensor        # (B, nmv) int64 (-1 when unset -> derives cleanly as delay_ticks + 1)
+    prior_provenance_id: torch.Tensor      # (B, nmv) int64 (index into PRIOR_PROVENANCE_NAMES)
+    write_point_prior_known: torch.Tensor  # (B, nmv) bool (False for uncertified outer_pi_sp & unknown)
+    certified_gain_sign: torch.Tensor      # (B, nmv) float (explicit certified ±1.0 for outer_pi_sp, else 0.0)
     # Per-unit metadata tuples of shape (B, nmv) + static per-instance PointTable
     physical_device_ids: tuple[tuple[str, ...], ...]
     write_tags: tuple[tuple[str, ...], ...]
@@ -1914,6 +1973,55 @@ class CompiledWiring:
                     "device_capability": str(cap.device_capability),
                     "upper_write_point": str(role_str),
                     "inner_loop_impl": str(il_impl),
+                }
+            )
+        return tuple(out)
+
+    def edge_prior_provenance(self, episode: int = 0) -> tuple[dict[str, Any], ...]:
+        """Return explicit per-channel write-point edge prior provenance for `episode`.
+
+        Declares origin, endpoint, unit, direction basis, timescale, and whether write-point
+        direction is verified (`write_point_prior_known`). Never conflates bare-actuator `psign`
+        with an unverified `outer_pi_sp` closed-loop setpoint direction.
+        """
+        ep = int(episode)
+        if ep < 0:
+            ep += self.batch_size
+        if ep < 0 or ep >= self.batch_size:
+            raise IndexError(f"episode={episode} out of range for batch_size={self.batch_size}")
+        r_ids = self.role_id[ep].detach().cpu().tolist()
+        p_ids = self.prior_provenance_id[ep].detach().cpu().tolist()
+        wp_k = self.write_point_prior_known[ep].detach().cpu().tolist()
+        c_sgn = self.certified_gain_sign[ep].detach().cpu().tolist()
+        pv_ids = self.inner_pv_idx[ep].detach().cpu().tolist()
+        out: list[dict[str, Any]] = []
+        for j in range(self.nmv):
+            role_str: WiringRole = ROLE_NAMES[int(r_ids[j])]  # type: ignore[assignment]
+            prov_str = PRIOR_PROVENANCE_NAMES[int(p_ids[j])]
+            known_j = bool(wp_k[j])
+            pv_j = int(pv_ids[j])
+            if role_str == "direct_actuator":
+                origin_s, end_s, ts_s = "bare_actuator", "actuator_drive", "open_loop_steady_state"
+            elif role_str == "built_in_sp":
+                origin_s, end_s, ts_s = "plant_native_sp", "plant_sp_port", "native_regulator_closed_loop"
+            elif role_str == "outer_pi_sp":
+                origin_s = "compiled_outer_pi"
+                end_s = f"inner_pv:{pv_j}" if pv_j >= 0 else "inner_pv:none"
+                ts_s = "outer_pi_closed_loop_certified" if known_j else "outer_pi_closed_loop_unverified"
+            else:
+                origin_s, end_s, ts_s = "unknown", "unknown", "unknown"
+            out.append(
+                {
+                    "mv_idx": int(j),
+                    "write_tag": str(self.write_tags[ep][j]),
+                    "role": str(role_str),
+                    "origin": origin_s,
+                    "endpoint": end_s,
+                    "unit": str(self.write_units[ep][j]),
+                    "direction_basis": str(prov_str),
+                    "timescale": ts_s,
+                    "write_point_prior_known": known_j,
+                    "certified_gain_sign": float(c_sgn[j]) if (known_j and role_str == "outer_pi_sp") else None,
                 }
             )
         return tuple(out)
@@ -2052,6 +2160,8 @@ class CompiledWiring:
                     active=is_act,
                     in_flight_policy=ifp_str,
                     ack_timeout_ticks=eff_ato_j,
+                    prior_provenance=PRIOR_PROVENANCE_NAMES[int(self.prior_provenance_id[ep, canon_j].item())],  # type: ignore[arg-type]
+                    write_point_prior_known=bool(self.write_point_prior_known[ep, canon_j].item()),
                 )
             )
         return tuple(out)
@@ -2236,7 +2346,15 @@ class CompiledWiring:
             "linked_group_id",
             "write_tag_id",
         }
-        optional_int_fields = {"active_point_id", "zero_delta_policy_id", "in_flight_policy_id", "ack_timeout_ticks"}
+        optional_int_fields = {
+            "active_point_id",
+            "zero_delta_policy_id",
+            "in_flight_policy_id",
+            "ack_timeout_ticks",
+            "prior_provenance_id",
+        }
+        optional_bool_fields = {"write_point_prior_known"}
+        optional_float_fields = {"certified_gain_sign"}
         float_fields = {
             "kp",
             "ti",
@@ -2252,7 +2370,7 @@ class CompiledWiring:
             raise ValueError(f"Incomplete CompiledWiring pack dict: missing tensor fields {missing_t}")
 
         kw: dict[str, Any] = {}
-        for fname in sorted(all_t_fields | optional_int_fields):
+        for fname in sorted(all_t_fields | optional_int_fields | optional_bool_fields | optional_float_fields):
             if fname not in raw_tensors:
                 if fname == "active_point_id":
                     kw[fname] = torch.arange(nmv, dtype=torch.long, device=dev)[None, :].expand(b_sz, nmv).clone()
@@ -2266,6 +2384,8 @@ class CompiledWiring:
                 if fname == "ack_timeout_ticks":
                     kw[fname] = torch.full((b_sz, nmv), -1, dtype=torch.long, device=dev)
                     continue
+                if fname in ("prior_provenance_id", "write_point_prior_known", "certified_gain_sign"):
+                    continue
                 raise ValueError(f"Incomplete CompiledWiring pack dict: missing tensor field {fname!r}")
             rv = raw_tensors[fname]
             if isinstance(rv, torch.Tensor):
@@ -2276,12 +2396,33 @@ class CompiledWiring:
                 raise ValueError(
                     f"CompiledWiring.{fname} shape mismatch: got {tuple(t_val.shape)}, expected {(b_sz, nmv)}"
                 )
-            if fname in bool_fields:
+            if fname in bool_fields or fname in optional_bool_fields:
                 kw[fname] = t_val.to(device=dev, dtype=torch.bool)
             elif fname in int_fields or fname in optional_int_fields:
                 kw[fname] = t_val.to(device=dev, dtype=torch.long)
             else:
                 kw[fname] = t_val.to(device=dev, dtype=flt_dt)
+
+        if "prior_provenance_id" not in kw:
+            r_id_t = kw["role_id"]
+            kw["prior_provenance_id"] = torch.where(
+                r_id_t == ROLE_DIRECT_ACTUATOR,
+                torch.full_like(r_id_t, PRIOR_PROV_BARE_ACTUATOR),
+                torch.where(
+                    r_id_t == ROLE_BUILT_IN_SP,
+                    torch.full_like(r_id_t, PRIOR_PROV_PLANT_NATIVE_SP),
+                    torch.where(
+                        r_id_t == ROLE_OUTER_PI_SP,
+                        torch.full_like(r_id_t, PRIOR_PROV_OUTER_PI_UNVERIFIED),
+                        torch.full_like(r_id_t, PRIOR_PROV_UNKNOWN),
+                    ),
+                ),
+            )
+        if "write_point_prior_known" not in kw:
+            r_id_t = kw["role_id"]
+            kw["write_point_prior_known"] = (r_id_t == ROLE_DIRECT_ACTUATOR) | (r_id_t == ROLE_BUILT_IN_SP)
+        if "certified_gain_sign" not in kw:
+            kw["certified_gain_sign"] = torch.zeros((b_sz, nmv), dtype=flt_dt, device=dev)
 
         def _check_grid(name: str, grid: Any) -> Sequence[Sequence[Any]]:
             if not isinstance(grid, (list, tuple)) or len(grid) != b_sz:
@@ -2787,6 +2928,9 @@ def compile_wiring_recipe(
     zero_delta_policy_id = torch.full((n, nmv), ZERO_DELTA_NO_SEND, dtype=torch.long, device=dev)
     in_flight_policy_id = torch.full((n, nmv), IN_FLIGHT_ORDERED_PIPELINED, dtype=torch.long, device=dev)
     ack_timeout_ticks = torch.full((n, nmv), -1, dtype=torch.long, device=dev)
+    prior_provenance_id = torch.full((n, nmv), PRIOR_PROV_BARE_ACTUATOR, dtype=torch.long, device=dev)
+    write_point_prior_known = torch.ones((n, nmv), dtype=torch.bool, device=dev)
+    certified_gain_sign = torch.zeros((n, nmv), dtype=dt, device=dev)
 
     phys_ids_all: list[tuple[str, ...]] = []
     tags_all: list[tuple[str, ...]] = []
@@ -2828,6 +2972,10 @@ def compile_wiring_recipe(
             zero_delta_policy_id[u, j] = ZERO_DELTA_TO_ID[ch.zero_delta_policy]
             in_flight_policy_id[u, j] = IN_FLIGHT_POLICY_TO_ID[ch.in_flight_policy]
             ack_timeout_ticks[u, j] = int(ch.ack_timeout_ticks) if ch.ack_timeout_ticks is not None else -1
+            prov_id_j, wp_known_j, cert_sgn_j = _resolve_channel_prior_provenance(ch)
+            prior_provenance_id[u, j] = prov_id_j
+            write_point_prior_known[u, j] = wp_known_j
+            certified_gain_sign[u, j] = cert_sgn_j
 
     active_point_id = torch.arange(nmv, dtype=torch.long, device=dev)[None, :].expand(n, nmv).clone()
     point_table = PointTable.from_channel_specs(unit_specs)
@@ -2875,6 +3023,9 @@ def compile_wiring_recipe(
         zero_delta_policy_id=zero_delta_policy_id,
         in_flight_policy_id=in_flight_policy_id,
         ack_timeout_ticks=ack_timeout_ticks,
+        prior_provenance_id=prior_provenance_id,
+        write_point_prior_known=write_point_prior_known,
+        certified_gain_sign=certified_gain_sign,
         physical_device_ids=tuple(phys_ids_all),
         write_tags=tuple(tags_all),
         write_units=tuple(units_all),
@@ -4546,6 +4697,10 @@ def switch_channel_write_point(
     w_new.ack_timeout_ticks[sel_t, j] = (
         int(new_spec.ack_timeout_ticks) if new_spec.ack_timeout_ticks is not None else -1
     )
+    prov_id_sw, wp_known_sw, cert_sgn_sw = _resolve_channel_prior_provenance(new_spec)
+    w_new.prior_provenance_id[sel_t, j] = prov_id_sw
+    w_new.write_point_prior_known[sel_t, j] = wp_known_sw
+    w_new.certified_gain_sign[sel_t, j] = cert_sgn_sw
 
     # Expand in-flight buffer depth if needed
     need_q = int(w_new.delay_ticks.max().item()) + 4
@@ -4725,6 +4880,7 @@ def step_wired(
 
         drv_lo = w.write_offset
         drv_hi = w.write_offset + w.write_scale
+        step_eng = batch.c["slew"].to(dev, phys_dtype) * w.write_scale
         if command_mode == "absolute":
             base_eng = base_eng_default
             raw_val = cmd_t
@@ -4734,6 +4890,15 @@ def step_wired(
             clamped_eff = torch.where(~is_outer, clamped.clamp(drv_lo, drv_hi), clamped)
             cmd_val = torch.where(fin_cmd, clamped_eff, raw_val)
             clipped_cand = fin_cmd & ((clamped_eff - raw_val).abs() > 1e-6 * w.write_scale.clamp_min(1.0))
+            if command_mask is not None:
+                is_zero_abs = fin_cmd & ((clamped_eff - base_eng).abs() <= 1e-7 * step_eng.clamp_min(1e-12))
+                suppress_self_abs = is_zero_abs & (w.zero_delta_policy_id == ZERO_DELTA_NO_SEND)
+                cand_send_abs = has_cmd & (~suppress_self_abs)
+                same_active_grp_abs = (w_gid_active[:, :, None] >= 0) & (
+                    w_gid_active[:, :, None] == w_gid_active[:, None, :]
+                )
+                grp_member_sending_abs = (same_active_grp_abs & cand_send_abs[:, None, :]).any(dim=-1)
+                has_cmd = torch.where(w_gid_active >= 0, has_cmd & grp_member_sending_abs, cand_send_abs)
         else:
             # Explicit zero_delta_policy handling:
             #   - "no_send" (default): zero delta suppresses packet send (unless co-member of an active linked group sends,
@@ -4752,7 +4917,6 @@ def step_wired(
             use_last_sent_eff = use_last_sent_base | (is_zero_delta & (w.zero_delta_policy_id == ZERO_DELTA_NO_SEND))
             base_norm_delta = torch.where(use_last_sent_eff, new_last_sent_target, base_eff_norm)
             base_eng = w.write_offset + base_norm_delta * w.write_scale
-            step_eng = batch.c["slew"].to(dev, phys_dtype) * w.write_scale
             raw_val = base_eng + cmd_t * step_eng
             # Clamp finite delta targets cleanly to declared bounds; preserve non-finite for atomic validation!
             fin_cmd = torch.isfinite(cmd_t)
@@ -5496,6 +5660,7 @@ def compute_wired_public_obs_fields(
     wp_sp_rb_out = torch.where(sp_curr_known_b, wp_sp_rb_val, zero_mv) * mvm
     sp_curr_known = sp_curr_known_b.to(out_dt) * mvm
     sp_prev_known = sp_prev_known_b.to(out_dt) * mvm
+    wp_prior_known = w.write_point_prior_known.to(device=dev, dtype=out_dt) * mvm
 
     if batch.mv_perm is not None:
         mp = batch.mv_perm.to(device=dev, dtype=torch.long)
@@ -5523,6 +5688,7 @@ def compute_wired_public_obs_fields(
         wp_ach_out = _perm(wp_ach_out)
         wp_prev_ach_out = _perm(wp_prev_ach_out)
         wp_sp_rb_out = _perm(wp_sp_rb_out)
+        wp_prior_known = _perm(wp_prior_known)
 
     return {
         "mv_write_auth": write_auth,
@@ -5545,6 +5711,7 @@ def compute_wired_public_obs_fields(
         "mv_write_point_achieved": wp_ach_out,
         "mv_write_point_prev_achieved": wp_prev_ach_out,
         "mv_write_point_sp_readback": wp_sp_rb_out,
+        "mv_write_point_prior_known": wp_prior_known,
     }
 
 
@@ -5644,9 +5811,17 @@ __all__ = [
     "InFlightQueue",
     "InnerLoopImpl",
     "POINT_TABLE_SCHEMA_VERSION",
+    "PRIOR_PROVENANCE_NAMES",
+    "PRIOR_PROVENANCE_TO_ID",
+    "PRIOR_PROV_BARE_ACTUATOR",
+    "PRIOR_PROV_OUTER_PI_CERTIFIED",
+    "PRIOR_PROV_OUTER_PI_UNVERIFIED",
+    "PRIOR_PROV_PLANT_NATIVE_SP",
+    "PRIOR_PROV_UNKNOWN",
     "PointEntry",
     "PointTable",
     "PortCapability",
+    "PriorProvenance",
     "PublicWritePointDescriptor",
     "READBACK_ACTUATOR_POS",
     "READBACK_DELAYED",

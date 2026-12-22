@@ -29,9 +29,7 @@ import torch
 
 from aio.m4.control_v1 import (
     INTERFACE_VERSION as CONTROL_V1_INTERFACE_VERSION,
-    apply_v1_move,
-    compute_v1_available_travel,
-    format_iso8601,
+    ControlV1Session,
     parse_iso8601,
 )
 from aio.m4.core_v5 import (
@@ -672,11 +670,413 @@ class AIOM5PublicController:
         self._tick += 1
 
 
-class M5ControlV1Adapter:
-    """Public `aio.control/v1` point-table session adapter wrapping deploy-only `M5Policy`.
+class _M5ControlV1PolicyBridge:
+    """Pure-neural `ObsV2` + `M5Policy.step_act` callback invoked directly by `ControlV1Session`.
 
-    Matches `ControlV1Session`'s public point-table lifecycle (`ingest`, `suggest`, `clear_context`,
-    `from_checkpoint`) while feeding `aio.m5.obs_contract/v2` strictly from causal site events.
+    Delegates 100% of `aio.control/v1` event ingestion, causal filtering, staleness/freshness,
+    authorization, write-window, in-flight/ack state, rate/direction limits, quantization,
+    `proposed = applied + delta`, and strict refusal logic to `ControlV1Session` — replacing ONLY
+    the model observation encoder (`build_obs_v2_step`, `units="physical"`) and neural forward pass!
+    """
+
+    def __init__(
+        self,
+        policy: M5Policy,
+        *,
+        device: Optional[Union[str, torch.device]] = None,
+    ) -> None:
+        if not isinstance(policy, M5Policy):
+            raise TypeError(f"M.5 ControlV1 session requires deployable M5Policy, got {type(policy).__name__}")
+        self.policy: M5Policy = policy.eval()
+        if device is not None:
+            self.device: torch.device = torch.device(device)
+            self.policy.to(self.device)
+        else:
+            self.device = next(self.policy.parameters()).device
+        self.m5_cfg: M5Config = self.policy.cfg
+        self._session: Optional[ControlV1Session] = None
+        self._obs_state: Optional[ObsV2State] = None
+        self._m5_state: Optional[M5State] = None
+        self._encoded_ticks: int = 0
+
+    def bind_session(self, session: ControlV1Session) -> None:
+        self._session = session
+
+    def reset(self) -> None:
+        self._obs_state = None
+        self._m5_state = None
+        self._encoded_ticks = 0
+
+    @staticmethod
+    def _finite_float(val: Any) -> Optional[float]:
+        if isinstance(val, bool) or val is None:
+            return None
+        try:
+            fv = float(val)
+        except (TypeError, ValueError):
+            return None
+        return fv if math.isfinite(fv) else None
+
+    def _encode_tick(
+        self,
+        session: ControlV1Session,
+        t_k: datetime,
+        row_enc_k: Sequence[Sequence[float]],
+        *,
+        mv_states_live: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, M5State]:
+        snap = session._causal_snapshot(t_k)
+        cv_ids = session._cv_ids
+        dv_ids = session._dv_ids
+        mv_ids = session._mv_ids
+        n_cv = len(cv_ids)
+        n_dv = len(dv_ids)
+        nc = n_cv + n_dv
+        nm = len(mv_ids)
+        dev = self.device
+        f64 = torch.float64
+
+        cv_val = torch.zeros((1, nc), device=dev, dtype=f64)
+        cv_ref = torch.zeros((1, nc), device=dev, dtype=f64)
+        cv_lo = torch.zeros((1, nc), device=dev, dtype=f64)
+        cv_hi = torch.zeros((1, nc), device=dev, dtype=f64)
+        cv_tol = torch.ones((1, nc), device=dev, dtype=f64)
+        cv_band = torch.ones((1, nc), device=dev, dtype=f64)
+        cv_ok = torch.zeros((1, nc), device=dev, dtype=f64)
+        cv_age = torch.zeros((1, nc), device=dev, dtype=f64)
+        is_zone = torch.zeros((1, nc), device=dev, dtype=f64)
+        is_dv = torch.zeros((1, nc), device=dev, dtype=f64)
+        cv_weight = torch.ones((1, nc), device=dev, dtype=f64)
+        lo_active = torch.full((1, nc), float("nan"), device=dev, dtype=f64)
+        hi_active = torch.full((1, nc), float("nan"), device=dev, dtype=f64)
+
+        for idx, cid in enumerate(cv_ids):
+            cs = session.cv_specs[cid]
+            max_age = float(cs.get("max_age_s", session.default_max_age_s))
+            rng = cs.get("range") or [0.0, 100.0]
+            r_lo, r_hi = float(rng[0]), float(rng[1])
+            span = max(1e-6, r_hi - r_lo)
+
+            pv_rec = snap.get(f"{cid}.pv")
+            pv_ok, pv_age, _ = session._is_good_fresh(pv_rec, t_k, max_age)
+            fv_pv = self._finite_float(pv_rec.value) if (pv_ok and pv_rec is not None) else None
+            if pv_ok and fv_pv is not None:
+                cv_val[0, idx] = fv_pv
+                cv_ok[0, idx] = 1.0
+                cv_age[0, idx] = max(0.0, float(pv_age))
+            else:
+                cv_val[0, idx] = 0.0
+                cv_ok[0, idx] = 0.0
+                cv_age[0, idx] = max(0.0, float(pv_age)) if pv_rec is not None else 0.0
+
+            zone_spec = cs.get("zone")
+            lims = cs.get("limits") or {}
+            z_lo_rec = snap.get(f"{cid}.zone_low")
+            z_hi_rec = snap.get(f"{cid}.zone_high")
+            is_zone_cv = isinstance(zone_spec, Mapping) or (z_lo_rec is not None) or (z_hi_rec is not None)
+            if is_zone_cv:
+                is_zone[0, idx] = 1.0
+                z_lo_raw = self._finite_float(zone_spec.get("low")) if isinstance(zone_spec, Mapping) else None
+                z_hi_raw = self._finite_float(zone_spec.get("high")) if isinstance(zone_spec, Mapping) else None
+                if z_lo_rec is not None:
+                    z_ok, _, _ = session._is_good_fresh(z_lo_rec, t_k, max_age)
+                    z_v = self._finite_float(z_lo_rec.value) if z_ok else None
+                    if z_v is not None:
+                        z_lo_raw = z_v
+                if z_hi_rec is not None:
+                    z_ok, _, _ = session._is_good_fresh(z_hi_rec, t_k, max_age)
+                    z_v = self._finite_float(z_hi_rec.value) if z_ok else None
+                    if z_v is not None:
+                        z_hi_raw = z_v
+
+                lo_act_v = 1.0 if (z_lo_raw is not None) else 0.0
+                hi_act_v = 1.0 if (z_hi_raw is not None) else 0.0
+                lo_v = z_lo_raw if z_lo_raw is not None else r_lo
+                hi_v = z_hi_raw if z_hi_raw is not None else r_hi
+
+                if lo_act_v > 0.5 and hi_act_v > 0.5:
+                    ref_v = 0.5 * (lo_v + hi_v)
+                    tol_default = max(1e-6, 0.05 * abs(hi_v - lo_v))
+                elif lo_act_v > 0.5:
+                    ref_v = lo_v
+                    tol_default = 1.0
+                elif hi_act_v > 0.5:
+                    ref_v = hi_v
+                    tol_default = 1.0
+                else:
+                    ref_v = 0.0
+                    tol_default = 1.0
+
+                tol_cfg = self._finite_float(cs.get("tolerance"))
+                tol_v = tol_cfg if (tol_cfg is not None and tol_cfg > 0.0) else tol_default
+                lo_active[0, idx] = lo_act_v
+                hi_active[0, idx] = hi_act_v
+            else:
+                lo_cfg = self._finite_float(lims.get("low"))
+                hi_cfg = self._finite_float(lims.get("high"))
+                has_lo = lo_cfg is not None
+                has_hi = hi_cfg is not None
+                lo_v = lo_cfg if lo_cfg is not None else r_lo
+                hi_v = hi_cfg if hi_cfg is not None else r_hi
+                ll_rec = snap.get(f"{cid}.limit_low")
+                if ll_rec is not None:
+                    ll_ok, _, _ = session._is_good_fresh(ll_rec, t_k, max_age)
+                    ll_v = self._finite_float(ll_rec.value) if ll_ok else None
+                    if ll_v is not None:
+                        lo_v = ll_v
+                        has_lo = True
+                lh_rec = snap.get(f"{cid}.limit_high")
+                if lh_rec is not None:
+                    lh_ok, _, _ = session._is_good_fresh(lh_rec, t_k, max_age)
+                    lh_v = self._finite_float(lh_rec.value) if lh_ok else None
+                    if lh_v is not None:
+                        hi_v = lh_v
+                        has_hi = True
+                if has_lo:
+                    lo_active[0, idx] = 1.0
+                if has_hi:
+                    hi_active[0, idx] = 1.0
+                tgt_rec = snap.get(f"{cid}.target")
+                tgt_v = None
+                if tgt_rec is not None:
+                    t_ok, _, _ = session._is_good_fresh(tgt_rec, t_k, max_age)
+                    if t_ok:
+                        tgt_v = self._finite_float(tgt_rec.value)
+                if tgt_v is None:
+                    tgt_v = self._finite_float(cs.get("target"))
+                ref_v = tgt_v if tgt_v is not None else 0.5 * (lo_v + hi_v)
+                tol_cfg = self._finite_float(cs.get("tolerance"))
+                tol_v = tol_cfg if (tol_cfg is not None and tol_cfg > 0.0) else max(1e-6, 0.05 * span)
+
+            cv_lo[0, idx] = lo_v
+            cv_hi[0, idx] = hi_v
+            cv_ref[0, idx] = ref_v
+            cv_tol[0, idx] = max(1e-9, tol_v)
+            cv_band[0, idx] = max(1e-9, tol_v)
+            cv_weight[0, idx] = max(0.0, float(cs.get("priority", 1.0)))
+
+        for offset, did in enumerate(dv_ids):
+            idx = n_cv + offset
+            ds = session.dv_specs[did]
+            max_age = float(ds.get("max_age_s", session.default_max_age_s))
+            rng = ds.get("range") or [0.0, 100.0]
+            r_lo, r_hi = float(rng[0]), float(rng[1])
+            half = max(1e-9, 0.5 * (r_hi - r_lo))
+            is_dv[0, idx] = 1.0
+            cv_lo[0, idx] = r_lo
+            cv_hi[0, idx] = r_hi
+            cv_ref[0, idx] = 0.5 * (r_lo + r_hi)
+            cv_band[0, idx] = half
+            cv_tol[0, idx] = max(1e-9, 0.02 * half)
+            cv_weight[0, idx] = 0.0
+            dv_rec = snap.get(f"{did}.pv")
+            dv_ok, dv_age, _ = session._is_good_fresh(dv_rec, t_k, max_age)
+            fv_dv = self._finite_float(dv_rec.value) if (dv_ok and dv_rec is not None) else None
+            if dv_ok and fv_dv is not None:
+                cv_val[0, idx] = fv_dv
+                cv_ok[0, idx] = 1.0
+                cv_age[0, idx] = max(0.0, float(dv_age))
+
+        mv_acc = torch.zeros((1, nm), device=dev, dtype=f64)
+        mv_lo = torch.zeros((1, nm), device=dev, dtype=f64)
+        mv_hi = torch.ones((1, nm), device=dev, dtype=f64)
+        mv_slew = torch.full((1, nm), 0.1, device=dev, dtype=f64)
+        mv_slew_nom = torch.full((1, nm), 0.1, device=dev, dtype=f64)
+        mv_req = torch.zeros((1, nm), device=dev, dtype=f64)
+        mv_ach = torch.zeros((1, nm), device=dev, dtype=f64)
+        mv_ach_ok = torch.zeros((1, nm), device=dev, dtype=f64)
+        mv_sat = torch.zeros((1, nm), device=dev, dtype=f64)
+        mv_auth = torch.zeros((1, nm), device=dev, dtype=f64)
+        mv_ack_pending = torch.zeros((1, nm), device=dev, dtype=f64)
+
+        for j, mid in enumerate(mv_ids):
+            ms = session.mv_specs[mid]
+            ch = session._mv_channels[mid]
+            pcap = session._mv_port_caps[mid]
+            rng = ms.get("range") or [0.0, 100.0]
+            lims = ms.get("limits") or {}
+            nom_step = max(1e-9, float(ch.step))
+            row_m = row_enc_k[nc + j]
+
+            # Causal previous normalized request strictly from ControlV1Session (`sent` > `advisory` > proxy > 0)
+            mv_req[0, j] = max(-1.0, min(1.0, float(row_m[3])))
+
+            if mv_states_live is not None and mid in mv_states_live:
+                st = mv_states_live[mid]
+                lo_v = float(st["low"]) if st["low"] is not None else float(rng[0])
+                hi_v = float(st["high"]) if st["high"] is not None else float(rng[1])
+                base_opt = st["base"]
+                base_v = float(base_opt) if base_opt is not None else 0.0
+                auth_ok = (
+                    (st["reason"] is None)
+                    and bool(st.get("write_window_open", True))
+                    and (not bool(st.get("in_flight_busy", False)))
+                )
+                conf_ok = bool(st.get("confirmed", True))
+                gap_sub = bool(pcap["gap_subtractable"])
+                act_v = st.get("actual")
+                if gap_sub and act_v is not None and base_opt is not None:
+                    scale_a = float(pcap["actual_to_cmd_scale"])
+                    ach_v = float(act_v) * scale_a
+                    ach_ok_f = 1.0
+                else:
+                    ach_v = base_v
+                    ach_ok_f = 0.0
+                sat_f = float(row_m[6]) if ach_ok_f > 0.5 else 0.0
+            else:
+                max_age = float(ms.get("max_age_s", session.default_max_age_s))
+                lo_v = float(lims["low"]) if lims.get("low") is not None else float(rng[0])
+                hi_v = float(lims["high"]) if lims.get("high") is not None else float(rng[1])
+                mlo = snap.get(f"{mid}.limit_low")
+                if mlo is not None and session._is_good_fresh(mlo, t_k, max_age)[0]:
+                    lv = self._finite_float(mlo.value)
+                    if lv is not None:
+                        lo_v = lv
+                mhi = snap.get(f"{mid}.limit_high")
+                if mhi is not None and session._is_good_fresh(mhi, t_k, max_age)[0]:
+                    hv = self._finite_float(mhi.value)
+                    if hv is not None:
+                        hi_v = hv
+                app_rec = snap.get(f"{mid}.applied")
+                app_ok, _, _ = session._is_good_fresh(app_rec, t_k, max_age)
+                fv_app = self._finite_float(app_rec.value) if (app_ok and app_rec is not None) else None
+                base_v = fv_app if fv_app is not None else 0.0
+                auth_ok = (fv_app is not None) and (float(row_m[8]) > 0.5)
+                conf_ok = float(row_m[7]) > 0.5
+                gap_sub = bool(pcap["gap_subtractable"])
+                act_rec = snap.get(f"{mid}.actual") if gap_sub else None
+                act_ok = (act_rec is not None) and session._is_good_fresh(act_rec, t_k, max_age)[0]
+                fv_act = self._finite_float(act_rec.value) if (act_ok and act_rec is not None) else None
+                if gap_sub and fv_act is not None and fv_app is not None:
+                    ach_v = fv_act * float(pcap["actual_to_cmd_scale"])
+                    ach_ok_f = 1.0
+                else:
+                    ach_v = base_v
+                    ach_ok_f = 0.0
+                sat_f = float(row_m[6]) if ach_ok_f > 0.5 else 0.0
+
+            mv_acc[0, j] = base_v
+            mv_lo[0, j] = lo_v
+            mv_hi[0, j] = hi_v
+            mv_slew_nom[0, j] = nom_step
+            mv_slew[0, j] = min(nom_step, max(0.0, hi_v - lo_v))
+            mv_ach[0, j] = ach_v
+            mv_ach_ok[0, j] = ach_ok_f
+            mv_sat[0, j] = sat_f
+            mv_auth[0, j] = 1.0 if auth_ok else 0.0
+            mv_ack_pending[0, j] = 0.0 if conf_ok else 1.0
+
+        dt_t = torch.tensor([session.period_s], device=dev, dtype=torch.float32)
+        obs_step, next_obs_state = build_obs_v2_step(
+            cv_val=cv_val,
+            cv_ref=cv_ref,
+            cv_lo=cv_lo,
+            cv_hi=cv_hi,
+            cv_tol=cv_tol,
+            cv_band=cv_band if n_dv > 0 else None,
+            cv_ok=cv_ok,
+            cv_age=cv_age,
+            is_zone=is_zone,
+            is_dv=is_dv,
+            cv_weight=cv_weight,
+            lo_active=lo_active,
+            hi_active=hi_active,
+            mv_acc=mv_acc,
+            mv_lo=mv_lo,
+            mv_hi=mv_hi,
+            mv_slew=mv_slew,
+            mv_slew_nom=mv_slew_nom,
+            mv_req=mv_req,
+            mv_ach=mv_ach,
+            mv_ach_ok=mv_ach_ok,
+            mv_sat=mv_sat,
+            mv_auth=mv_auth,
+            mv_ack_pending=mv_ack_pending,
+            dt=dt_t,
+            state=self._obs_state,
+            units="physical",
+        )
+        prior_t = session._causal_prior(t_k).to(device=dev, dtype=torch.float32).unsqueeze(0)
+        mu, log_std, next_m5_state = self.policy.step_act(obs_step, prior_t, dt_t, self._m5_state)
+        self._obs_state = next_obs_state.detach()
+        self._m5_state = next_m5_state.detach()
+        return mu, log_std, next_m5_state
+
+    @torch.no_grad()
+    def __call__(
+        self,
+        history_rows: list[list[list[float]]],
+        spec_enc: list[list[float]],
+        as_of: datetime,
+    ) -> list[float]:
+        _ = spec_enc  # M.5 uses its own `aio.m5.obs_contract/v2` encoder directly on causal session state.
+        session = self._session
+        if session is None:
+            raise RuntimeError("_M5ControlV1PolicyBridge is not bound to a ControlV1Session")
+
+        hist_ts = session._history_timestamps
+        n_hist = len(hist_ts)
+        if self._encoded_ticks > n_hist:
+            self.reset()
+
+        mu_last: Optional[torch.Tensor] = None
+        while self._encoded_ticks < n_hist:
+            idx = self._encoded_ticks
+            t_k = hist_ts[idx]
+            is_live = idx == (n_hist - 1)
+            mu_last, _, _ = self._encode_tick(
+                session,
+                t_k,
+                history_rows[idx],
+                mv_states_live=session._last_mv_states if is_live else None,
+            )
+            self._encoded_ticks += 1
+
+        nm = len(session._mv_ids)
+        if mu_last is None:
+            return [0.0] * nm
+
+        a_vec = torch.nan_to_num(mu_last[0], nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
+        # Convert M.5 normalized move (in `eff_slew` units, matching AIOM5PublicController) into
+        # exact `v1_move` fraction of `up_avail` / `down_avail` so ControlV1Session's `apply_v1_move`
+        # executes the EXACT same delta & quantization (`proposed = applied + delta`)!
+        out_moves: list[float] = []
+        for j, mid in enumerate(session._mv_ids):
+            st = session._last_mv_states.get(mid)
+            if (
+                st is None
+                or st["reason"] is not None
+                or (not bool(st.get("write_window_open", True)))
+                or bool(st.get("in_flight_busy", False))
+            ):
+                out_moves.append(0.0)
+                continue
+            nom_step = float(session._mv_channels[mid].step)
+            lo_v = st["low"]
+            hi_v = st["high"]
+            eff_slew = (
+                min(nom_step, max(0.0, float(hi_v) - float(lo_v)))
+                if (lo_v is not None and hi_v is not None)
+                else nom_step
+            )
+            raw_delta = float(a_vec[j].item()) * eff_slew
+            if raw_delta > 0.0:
+                up_av = float(st["up_avail"])
+                out_moves.append(min(1.0, raw_delta / up_av) if up_av > 1e-12 else 0.0)
+            elif raw_delta < 0.0:
+                dn_av = float(st["down_avail"])
+                out_moves.append(max(-1.0, raw_delta / dn_av) if dn_av > 1e-12 else 0.0)
+            else:
+                out_moves.append(0.0)
+        return out_moves
+
+
+class _M5ControlV1Session(ControlV1Session):
+    """`ControlV1Session` subclass bound to an M.5 pure-neural `_M5ControlV1PolicyBridge`.
+
+    Inherits 100% of verified `ControlV1Session` event parsing, staleness, authorization,
+    write-window, rate/direction limits, quantization, `proposed = applied + delta`,
+    in-flight/ack state, and refusal semantics without duplicating a single protocol rule.
     """
 
     PRIVILEGED: bool = False
@@ -689,60 +1089,163 @@ class M5ControlV1Adapter:
         device: Optional[Union[str, torch.device]] = None,
         model_name_str: Optional[str] = None,
         decision_mode: str = "shadow",
+        allow_independent_mv: bool = True,
     ) -> None:
-        if str(point_table.get("version", "")) != CONTROL_V1_INTERFACE_VERSION:
-            raise ValueError(
-                f"Unsupported point_table version={point_table.get('version')!r}; "
-                f"expected {CONTROL_V1_INTERFACE_VERSION!r}"
-            )
-        if decision_mode not in ("replay", "shadow", "advisory"):
-            raise ValueError(f"Unsupported decision_mode={decision_mode!r}")
-        if not isinstance(policy, M5Policy):
-            raise TypeError(f"M5ControlV1Adapter requires deployable M5Policy, got {type(policy).__name__}")
+        bridge = _M5ControlV1PolicyBridge(policy, device=device)
+        self._m5_bridge: _M5ControlV1PolicyBridge = bridge
+        self.m5_policy: M5Policy = bridge.policy
+        self.device: torch.device = bridge.device
+        self.cfg: M5Config = bridge.m5_cfg
+        super().__init__(
+            point_table,
+            policy=bridge,
+            model_name_str=model_name_str or m5_model_name(bridge.m5_cfg),
+            decision_mode=decision_mode,
+            allow_independent_mv=allow_independent_mv,
+            policy_output_kind="v1_move",
+            deadband=0.0,
+            refresh_every=int(bridge.m5_cfg.refresh),
+        )
+        bridge.bind_session(self)
 
-        self.policy = policy.eval()
-        if device is not None:
-            self.device = torch.device(device)
-            self.policy.to(self.device)
-        else:
-            self.device = next(self.policy.parameters()).device
-        self.cfg: M5Config = self.policy.cfg
-        self.model_name: str = model_name_str or m5_model_name(self.cfg)
-        self.decision_mode = str(decision_mode)
+    def clear_context(self) -> None:
+        super().clear_context()
+        self._m5_bridge.reset()
 
-        self.site_id = str(point_table["id"])
-        self.revision = str(point_table["revision"])
-        self.period_s = float(point_table["period_s"])
-        self.default_max_age_s = float(point_table["max_age_s"])
-        self.ttl_s = float(point_table.get("ttl_s", self.period_s))
-        if self.period_s <= 0.0 or self.default_max_age_s <= 0.0 or self.ttl_s <= 0.0:
-            raise ValueError("period_s, max_age_s, and ttl_s must be > 0")
+    def reset(self) -> None:
+        self.clear_context()
 
-        self.point_table = dict(point_table)
-        self.cv_specs: dict[str, dict[str, Any]] = {
-            str(k): dict(v) for k, v in (point_table.get("cv") or {}).items() if v.get("enabled", True)
-        }
-        self.dv_specs: dict[str, dict[str, Any]] = {
-            str(k): dict(v) for k, v in (point_table.get("dv") or {}).items() if v.get("enabled", True)
-        }
-        self.mv_specs: dict[str, dict[str, Any]] = {
-            str(k): dict(v) for k, v in (point_table.get("mv") or {}).items() if v.get("enabled", True)
-        }
-        if not self.cv_specs or not self.mv_specs:
-            raise ValueError("point_table must define at least one enabled CV and one enabled MV")
+    def suggest(
+        self,
+        as_of: str | datetime,
+        *,
+        decision_id: Optional[str] = None,
+        decision_timestamps: Optional[Sequence[str | datetime]] = None,
+    ) -> dict[str, Any]:
+        t_now = parse_iso8601(as_of)
+        out = super().suggest(
+            as_of,
+            decision_id=decision_id,
+            decision_timestamps=decision_timestamps,
+        )
+        out["adapter_version"] = M5_ADAPTER_VERSION
+        out["input_transform_version"] = OBS_CONTRACT_V2_VERSION
+        if t_now in self._cached_decisions:
+            self._cached_decisions[t_now]["adapter_version"] = M5_ADAPTER_VERSION
+            self._cached_decisions[t_now]["input_transform_version"] = OBS_CONTRACT_V2_VERSION
+        return out
 
-        self._cv_ids: tuple[str, ...] = tuple(self.cv_specs.keys())
-        self._dv_ids: tuple[str, ...] = tuple(self.dv_specs.keys())
-        self._mv_ids: tuple[str, ...] = tuple(self.mv_specs.keys())
-        self._links_raw: list[dict[str, Any]] = [dict(x) for x in (point_table.get("links") or ())]
 
-        self._events: list[tuple[datetime, datetime, int, str, Any, str]] = []
-        self._event_seq: int = 0
-        self._obs_state: Optional[ObsV2State] = None
-        self._m5_state: Optional[M5State] = None
-        self._prev_req: Optional[torch.Tensor] = None
-        self._cached_decisions: dict[datetime, dict[str, Any]] = {}
-        self._decision_seq: int = 0
+def make_m5_control_v1_session(
+    point_table: Mapping[str, Any],
+    policy: M5Policy,
+    *,
+    device: Optional[Union[str, torch.device]] = None,
+    model_name_str: Optional[str] = None,
+    decision_mode: str = "shadow",
+    allow_independent_mv: bool = True,
+) -> ControlV1Session:
+    """Create a verified `ControlV1Session` driven by a deploy-only pure-neural `M5Policy`.
+
+    Shares 100% of `aio.m4.control_v1.ControlV1Session` (event ingestion, staleness/freshness,
+    authorization, write-window, rate/direction limits, quantization, `proposed = applied + delta`,
+    in-flight/ack state, and strict refusal on missing/stale/unauthorized signals), substituting
+    only the pure-neural `ObsV2` encoder and `M5Policy.step_act` forward pass.
+    """
+    return _M5ControlV1Session(
+        point_table,
+        policy=policy,
+        device=device,
+        model_name_str=model_name_str,
+        decision_mode=decision_mode,
+        allow_independent_mv=allow_independent_mv,
+    )
+
+
+class M5ControlV1Adapter:
+    """Strict `aio.control/v1` delivery adapter delegating 100% of protocol semantics to `ControlV1Session`.
+
+    Zero duplicated event parsing, staleness, authorization, limit/quantization, or refusal logic:
+    wraps `make_m5_control_v1_session(point_table, policy, ...)` directly so every normal & abnormal
+    `aio.control/v1` contract rule matches `ControlV1Session` identically while running pure-neural
+    `ObsV2` + `M5Policy.step_act`.
+    """
+
+    PRIVILEGED: bool = False
+
+    def __init__(
+        self,
+        point_table: Mapping[str, Any],
+        *,
+        policy: M5Policy,
+        device: Optional[Union[str, torch.device]] = None,
+        model_name_str: Optional[str] = None,
+        decision_mode: str = "shadow",
+        allow_independent_mv: bool = True,
+    ) -> None:
+        self._session: _M5ControlV1Session = _M5ControlV1Session(
+            point_table,
+            policy=policy,
+            device=device,
+            model_name_str=model_name_str,
+            decision_mode=decision_mode,
+            allow_independent_mv=allow_independent_mv,
+        )
+        self.policy: M5Policy = self._session.m5_policy
+        self.device: torch.device = self._session.device
+        self.cfg: M5Config = self._session.cfg
+
+    @property
+    def session(self) -> ControlV1Session:
+        return self._session
+
+    @property
+    def capabilities(self) -> Any:
+        return self._session.capabilities
+
+    @property
+    def model_name(self) -> str:
+        return self._session.model_name
+
+    @property
+    def decision_mode(self) -> str:
+        return self._session.decision_mode
+
+    @property
+    def site_id(self) -> str:
+        return self._session.site_id
+
+    @property
+    def revision(self) -> str:
+        return self._session.revision
+
+    @property
+    def period_s(self) -> float:
+        return self._session.period_s
+
+    @property
+    def default_max_age_s(self) -> float:
+        return self._session.default_max_age_s
+
+    @property
+    def ttl_s(self) -> float:
+        return self._session.ttl_s
+
+    @property
+    def point_table(self) -> dict[str, Any]:
+        return self._session.point_table
+
+    @property
+    def cv_specs(self) -> dict[str, dict[str, Any]]:
+        return self._session.cv_specs
+
+    @property
+    def dv_specs(self) -> dict[str, dict[str, Any]]:
+        return self._session.dv_specs
+
+    @property
+    def mv_specs(self) -> dict[str, dict[str, Any]]:
+        return self._session.mv_specs
 
     @classmethod
     def from_checkpoint(
@@ -753,8 +1256,9 @@ class M5ControlV1Adapter:
         device: Union[str, torch.device] = "cpu",
         model_name_str: Optional[str] = None,
         decision_mode: str = "shadow",
+        allow_independent_mv: bool = True,
     ) -> "M5ControlV1Adapter":
-        """Load a deploy-only M.5 checkpoint into an `M5ControlV1Adapter` session."""
+        """Load a deploy-only M.5 checkpoint into a `ControlV1Session`-backed `M5ControlV1Adapter`."""
         policy, meta = load_m5_deploy_checkpoint(path, device=device)
         return cls(
             point_table,
@@ -762,509 +1266,42 @@ class M5ControlV1Adapter:
             device=device,
             model_name_str=model_name_str or str(meta.get("model_name") or m5_model_name(policy.cfg)),
             decision_mode=decision_mode,
+            allow_independent_mv=allow_independent_mv,
         )
 
     def clear_context(self) -> None:
         """Reset all ingested events, causal `ObsV2State`, `M5State`, and cached decisions."""
-        self._events.clear()
-        self._event_seq = 0
-        self._obs_state = None
-        self._m5_state = None
-        self._prev_req = None
-        self._cached_decisions.clear()
-        self._decision_seq = 0
+        self._session.clear_context()
 
     def reset(self) -> None:
-        self.clear_context()
+        self._session.clear_context()
+
+    def register_decision_timestamps(
+        self,
+        timestamps: Sequence[str | datetime],
+        *,
+        replace: bool = False,
+    ) -> None:
+        self._session.register_decision_timestamps(timestamps, replace=replace)
 
     def ingest(self, events: Sequence[Mapping[str, Any]]) -> None:
-        """Append causal `aio.control/v1` events (`signal`, `value`, `quality`, `sampled_at`, `available_at`)."""
-        for ev in events:
-            sig = str(ev["signal"])
-            t_samp = parse_iso8601(ev["sampled_at"])
-            t_avail = parse_iso8601(ev.get("available_at", ev["sampled_at"]))
-            if t_avail < t_samp:
-                t_avail = t_samp
-            qual = str(ev.get("quality", "good")).lower()
-            seq = int(ev.get("sequence", self._event_seq))
-            self._event_seq += 1
-            self._events.append((t_samp, t_avail, seq, sig, ev.get("value"), qual))
-
-    def _causal_snapshot(self, as_of: datetime) -> dict[str, tuple[datetime, Any, str]]:
-        """Return latest causal reading `(sampled_at, value, quality)` per signal with `available_at <= as_of`."""
-        best: dict[str, tuple[datetime, int, Any, str]] = {}
-        for t_samp, t_avail, seq, sig, val, qual in self._events:
-            if t_avail > as_of or t_samp > as_of:
-                continue
-            prev = best.get(sig)
-            if prev is None or (t_samp, seq) >= (prev[0], prev[1]):
-                best[sig] = (t_samp, seq, val, qual)
-        return {sig: (ts, val, q) for sig, (ts, _seq, val, q) in best.items()}
-
-    def _build_prior_tensor(self) -> torch.Tensor:
-        nc = len(self._cv_ids) + len(self._dv_ids)
-        nm = len(self._mv_ids)
-        cv_pos = {cid: i for i, cid in enumerate(self._cv_ids)}
-        mv_pos = {mid: j for j, mid in enumerate(self._mv_ids)}
-        possible = torch.zeros((1, nc, nm), device=self.device, dtype=torch.float32)
-        signed = torch.zeros((1, nc, nm), device=self.device, dtype=torch.float32)
-        known = torch.ones((1, nc, nm), device=self.device, dtype=torch.float32)
-        # Active controlled CV x MV pairs default to (1, 0, 0) (unknown link/direction); DVs stay (0, 0, 1).
-        if self._cv_ids and nm > 0:
-            possible[:, : len(self._cv_ids), :] = 1.0
-            known[:, : len(self._cv_ids), :] = 0.0
-        for lnk in self._links_raw:
-            f_id = str(lnk.get("from", ""))
-            t_id = str(lnk.get("to", ""))
-            if f_id not in mv_pos or t_id not in cv_pos:
-                continue
-            ci = cv_pos[t_id]
-            mj = mv_pos[f_id]
-            d_raw = str(lnk.get("direction", "unknown")).strip().lower()
-            if d_raw in ("positive", "pos", "+", "+1", "1"):
-                possible[0, ci, mj] = 1.0
-                signed[0, ci, mj] = 1.0
-                known[0, ci, mj] = 1.0
-            elif d_raw in ("negative", "neg", "-", "-1"):
-                possible[0, ci, mj] = 1.0
-                signed[0, ci, mj] = -1.0
-                known[0, ci, mj] = 1.0
-            elif d_raw in ("none", "no_link", "0"):
-                possible[0, ci, mj] = 0.0
-                signed[0, ci, mj] = 0.0
-                known[0, ci, mj] = 1.0
-        return torch.stack((possible, signed, known), dim=-1)
-
-    @staticmethod
-    def _num_val(val: Any, default: float) -> tuple[float, bool]:
-        if isinstance(val, bool) or val is None:
-            return float(default), False
-        try:
-            fv = float(val)
-        except (TypeError, ValueError):
-            return float(default), False
-        if not math.isfinite(fv):
-            return float(default), False
-        return fv, True
+        """Append causal `aio.control/v1` events via `ControlV1Session.ingest`."""
+        self._session.ingest(events)
 
     @torch.no_grad()
-    def suggest(self, as_of: str | datetime) -> dict[str, Any]:
+    def suggest(
+        self,
+        as_of: str | datetime,
+        *,
+        decision_id: Optional[str] = None,
+        decision_timestamps: Optional[Sequence[str | datetime]] = None,
+    ) -> dict[str, Any]:
         """Compute one idempotent `aio.control/v1` decision at causal timestamp `as_of`."""
-        t_now = parse_iso8601(as_of)
-        if t_now in self._cached_decisions:
-            return dict(self._cached_decisions[t_now])
-
-        snap = self._causal_snapshot(t_now)
-        all_rows = list(self._cv_ids) + list(self._dv_ids)
-        nc = len(all_rows)
-        nm = len(self._mv_ids)
-        dev = self.device
-        f64 = torch.float64
-
-        cv_val = torch.zeros((1, nc), device=dev, dtype=f64)
-        cv_ref = torch.zeros((1, nc), device=dev, dtype=f64)
-        cv_lo = torch.zeros((1, nc), device=dev, dtype=f64)
-        cv_hi = torch.zeros((1, nc), device=dev, dtype=f64)
-        cv_tol = torch.ones((1, nc), device=dev, dtype=f64)
-        cv_ok = torch.zeros((1, nc), device=dev, dtype=f64)
-        cv_age = torch.zeros((1, nc), device=dev, dtype=f64)
-        is_zone = torch.zeros((1, nc), device=dev, dtype=f64)
-        is_dv = torch.zeros((1, nc), device=dev, dtype=f64)
-        cv_weight = torch.ones((1, nc), device=dev, dtype=f64)
-        lo_active = torch.full((1, nc), float("nan"), device=dev, dtype=f64)
-        hi_active = torch.full((1, nc), float("nan"), device=dev, dtype=f64)
-
-        def _lookup_sig(*candidates: Any) -> Optional[tuple[datetime, Any, str]]:
-            for cand in candidates:
-                if isinstance(cand, str) and cand and cand in snap:
-                    return snap[cand]
-            return None
-
-        for idx, cid in enumerate(self._cv_ids):
-            sp = self.cv_specs[cid]
-            rng = sp.get("range") or [0.0, 100.0]
-            r_lo, r_hi = float(rng[0]), float(rng[1])
-            span = max(1e-6, r_hi - r_lo)
-            max_age = float(sp.get("max_age_s", self.default_max_age_s))
-            rec = _lookup_sig(f"{cid}.pv", sp.get("pv"), f"{cid}.PV")
-            if rec is not None:
-                ts_r, v_r, q_r = rec
-                age_s = max(0.0, (t_now - ts_r).total_seconds())
-                fv, ok_num = self._num_val(v_r, 0.0)
-                ok_flag = ok_num and (q_r == "good") and (age_s <= max_age)
-                cv_val[0, idx] = fv if ok_flag else 0.0
-                cv_ok[0, idx] = 1.0 if ok_flag else 0.0
-                cv_age[0, idx] = age_s
-            else:
-                cv_val[0, idx] = 0.0
-
-            zone_spec = sp.get("zone")
-            lims = sp.get("limits") or {}
-            z_lo_ev = snap.get(f"{cid}.zone_low")
-            z_hi_ev = snap.get(f"{cid}.zone_high")
-            is_zone_cv = isinstance(zone_spec, Mapping) or (z_lo_ev is not None) or (z_hi_ev is not None)
-            if is_zone_cv:
-                is_zone[0, idx] = 1.0
-                z_lo_raw: Optional[float] = None
-                z_hi_raw: Optional[float] = None
-                if isinstance(zone_spec, Mapping):
-                    if zone_spec.get("low") is not None:
-                        v_lo, ok_lo = self._num_val(zone_spec.get("low"), 0.0)
-                        if ok_lo:
-                            z_lo_raw = v_lo
-                    if zone_spec.get("high") is not None:
-                        v_hi, ok_hi = self._num_val(zone_spec.get("high"), 0.0)
-                        if ok_hi:
-                            z_hi_raw = v_hi
-                if z_lo_ev is not None:
-                    ts_z, v_z, q_z = z_lo_ev
-                    if q_z == "good" and max(0.0, (t_now - ts_z).total_seconds()) <= max_age:
-                        v_lo, ok_lo = self._num_val(v_z, 0.0)
-                        if ok_lo:
-                            z_lo_raw = v_lo
-                if z_hi_ev is not None:
-                    ts_z, v_z, q_z = z_hi_ev
-                    if q_z == "good" and max(0.0, (t_now - ts_z).total_seconds()) <= max_age:
-                        v_hi, ok_hi = self._num_val(v_z, 0.0)
-                        if ok_hi:
-                            z_hi_raw = v_hi
-
-                # Single-point public bound-activity contract: explicit override > zone bound presence (None = inactive!)
-                if "lo_active" in sp and sp["lo_active"] is not None:
-                    lo_act_v = parse_bound_active_scalar(sp["lo_active"])
-                elif isinstance(zone_spec, Mapping) and "lo_active" in zone_spec and zone_spec["lo_active"] is not None:
-                    lo_act_v = parse_bound_active_scalar(zone_spec["lo_active"])
-                else:
-                    lo_act_v = 1.0 if (z_lo_raw is not None) else 0.0
-
-                if "hi_active" in sp and sp["hi_active"] is not None:
-                    hi_act_v = parse_bound_active_scalar(sp["hi_active"])
-                elif isinstance(zone_spec, Mapping) and "hi_active" in zone_spec and zone_spec["hi_active"] is not None:
-                    hi_act_v = parse_bound_active_scalar(zone_spec["hi_active"])
-                else:
-                    hi_act_v = 1.0 if (z_hi_raw is not None) else 0.0
-
-                lo_en_c = (not math.isfinite(lo_act_v)) or (lo_act_v > 0.5)
-                hi_en_c = (not math.isfinite(hi_act_v)) or (hi_act_v > 0.5)
-                lo_v = z_lo_raw if z_lo_raw is not None else r_lo
-                hi_v = z_hi_raw if z_hi_raw is not None else r_hi
-
-                if lo_en_c and hi_en_c:
-                    ref_v = 0.5 * (lo_v + hi_v)
-                    tol_default = max(1e-6, 0.05 * abs(hi_v - lo_v))
-                elif lo_en_c:
-                    ref_v = lo_v
-                    tol_default = 1.0
-                elif hi_en_c:
-                    ref_v = hi_v
-                    tol_default = 1.0
-                else:
-                    ref_v = 0.0
-                    tol_default = 1.0
-
-                if sp.get("tolerance") is not None:
-                    tol_v, ok_t = self._num_val(sp.get("tolerance"), tol_default)
-                    if not ok_t:
-                        tol_v = tol_default
-                else:
-                    tol_v = tol_default
-                lo_active[0, idx] = lo_act_v
-                hi_active[0, idx] = hi_act_v
-            else:
-                has_lim_lo = lims.get("low") is not None
-                has_lim_hi = lims.get("high") is not None
-                lo_v = float(lims["low"]) if has_lim_lo else r_lo
-                hi_v = float(lims["high"]) if has_lim_hi else r_hi
-                lim_lo_ev = snap.get(f"{cid}.limit_low")
-                if lim_lo_ev is not None and lim_lo_ev[2] == "good":
-                    v_ll, ok_ll = self._num_val(lim_lo_ev[1], lo_v)
-                    if ok_ll:
-                        lo_v = v_ll
-                        has_lim_lo = True
-                lim_hi_ev = snap.get(f"{cid}.limit_high")
-                if lim_hi_ev is not None and lim_hi_ev[2] == "good":
-                    v_lh, ok_lh = self._num_val(lim_hi_ev[1], hi_v)
-                    if ok_lh:
-                        hi_v = v_lh
-                        has_lim_hi = True
-                if "lo_active" in sp and sp["lo_active"] is not None:
-                    lo_active[0, idx] = parse_bound_active_scalar(sp["lo_active"])
-                elif has_lim_lo:
-                    lo_active[0, idx] = 1.0
-                if "hi_active" in sp and sp["hi_active"] is not None:
-                    hi_active[0, idx] = parse_bound_active_scalar(sp["hi_active"])
-                elif has_lim_hi:
-                    hi_active[0, idx] = 1.0
-                tgt_raw = sp.get("target")
-                tgt_ev = _lookup_sig(f"{cid}.target", tgt_raw if isinstance(tgt_raw, str) else None)
-                if tgt_ev is not None and tgt_ev[2] == "good":
-                    ref_v, _ = self._num_val(tgt_ev[1], 0.5 * (lo_v + hi_v))
-                else:
-                    ref_v, _ = self._num_val(tgt_raw, 0.5 * (lo_v + hi_v))
-                tol_v = float(sp.get("tolerance", max(1e-6, 0.05 * span)))
-
-            cv_lo[0, idx] = lo_v
-            cv_hi[0, idx] = hi_v
-            cv_ref[0, idx] = ref_v
-            cv_tol[0, idx] = max(1e-9, tol_v)
-            cv_weight[0, idx] = max(0.0, float(sp.get("priority", 1.0)))
-
-        cv_band = torch.zeros((1, nc), device=dev, dtype=f64)
-        has_cv_band = False
-        for offset, did in enumerate(self._dv_ids):
-            idx = len(self._cv_ids) + offset
-            sp = self.dv_specs[did]
-            rng = sp.get("range") or [0.0, 100.0]
-            r_lo, r_hi = float(rng[0]), float(rng[1])
-            span = max(1e-6, r_hi - r_lo)
-            max_age = float(sp.get("max_age_s", self.default_max_age_s))
-            rec = _lookup_sig(f"{did}.pv", sp.get("pv"), f"{did}.PV")
-            is_dv[0, idx] = 1.0
-            cv_lo[0, idx] = r_lo
-            cv_hi[0, idx] = r_hi
-            cv_ref[0, idx] = 0.5 * (r_lo + r_hi)
-            if sp.get("tolerance") is not None:
-                tol_dv, ok_td = self._num_val(sp.get("tolerance"), max(1e-9, 0.1 * span))
-                cv_tol[0, idx] = max(1e-9, tol_dv if ok_td else 0.1 * span)
-            else:
-                cv_tol[0, idx] = max(1e-9, 0.1 * span)
-            cv_band[0, idx] = max(1e-9, 0.5 * span)
-            has_cv_band = True
-            cv_weight[0, idx] = 0.0
-            if rec is not None:
-                ts_r, v_r, q_r = rec
-                age_s = max(0.0, (t_now - ts_r).total_seconds())
-                fv, ok_num = self._num_val(v_r, 0.0)
-                ok_dv = ok_num and (q_r == "good") and (age_s <= max_age)
-                cv_val[0, idx] = fv if ok_dv else 0.0
-                cv_ok[0, idx] = 1.0 if ok_dv else 0.0
-                cv_age[0, idx] = age_s
-        if has_cv_band:
-            for idx in range(len(self._cv_ids)):
-                cv_band[0, idx] = cv_tol[0, idx]
-
-        mv_acc = torch.zeros((1, nm), device=dev, dtype=f64)
-        mv_lo = torch.zeros((1, nm), device=dev, dtype=f64)
-        mv_hi = torch.ones((1, nm), device=dev, dtype=f64)
-        mv_slew = torch.full((1, nm), 0.1, device=dev, dtype=f64)
-        mv_ach = torch.zeros((1, nm), device=dev, dtype=f64)
-        mv_ach_ok = torch.zeros((1, nm), device=dev, dtype=f64)
-        mv_auth = torch.ones((1, nm), device=dev, dtype=f64)
-        mv_meta: list[dict[str, Any]] = []
-
-        for j, mid in enumerate(self._mv_ids):
-            sp = self.mv_specs[mid]
-            rng = sp.get("range") or [0.0, 100.0]
-            lims = sp.get("limits") or {}
-            lo_v = float(lims["low"]) if lims.get("low") is not None else float(rng[0])
-            hi_v = float(lims["high"]) if lims.get("high") is not None else float(rng[1])
-            mv_llo_ev = snap.get(f"{mid}.limit_low")
-            if mv_llo_ev is not None and mv_llo_ev[2] == "good":
-                v_mll, ok_mll = self._num_val(mv_llo_ev[1], lo_v)
-                if ok_mll:
-                    lo_v = v_mll
-            mv_lhi_ev = snap.get(f"{mid}.limit_high")
-            if mv_lhi_ev is not None and mv_lhi_ev[2] == "good":
-                v_mlh, ok_mlh = self._num_val(mv_lhi_ev[1], hi_v)
-                if ok_mlh:
-                    hi_v = v_mlh
-            ms_raw = sp.get("max_step")
-            if isinstance(ms_raw, Mapping):
-                step_dn = float(ms_raw.get("down", ms_raw.get("up", 0.1 * max(1e-6, hi_v - lo_v))))
-                step_up = float(ms_raw.get("up", step_dn))
-            elif ms_raw is not None:
-                step_dn = step_up = float(ms_raw)
-            else:
-                step_dn = step_up = 0.1 * max(1e-6, hi_v - lo_v)
-            nom_step = max(1e-9, max(step_dn, step_up))
-
-            app_rec = _lookup_sig(f"{mid}.applied", sp.get("applied"), f"{mid}.APPLIED")
-            base_v = 0.5 * (lo_v + hi_v)
-            base_ok = False
-            if app_rec is not None:
-                fv, ok_n = self._num_val(app_rec[1], base_v)
-                if ok_n and app_rec[2] == "good":
-                    base_v = fv
-                    base_ok = True
-
-            auth_ok = base_ok
-            wa_rec = _lookup_sig(f"{mid}.write_allowed", sp.get("write_allowed"))
-            if wa_rec is not None:
-                wval = wa_rec[1]
-                if isinstance(wval, bool):
-                    auth_ok = auth_ok and wval
-                elif isinstance(wval, (int, float)):
-                    auth_ok = auth_ok and (float(wval) > 0.5)
-            win_rec = snap.get(f"{mid}.write_window_open")
-            if win_rec is not None:
-                win_val = win_rec[1]
-                if isinstance(win_val, bool):
-                    auth_ok = auth_ok and win_val
-                elif isinstance(win_val, (int, float)):
-                    auth_ok = auth_ok and (float(win_val) > 0.5)
-            mode_rec = _lookup_sig(f"{mid}.mode", sp.get("mode"))
-            if mode_rec is not None:
-                mval = str(mode_rec[1]).strip().lower()
-                if mval in ("manual", "local", "local_manual", "off", "inhibited"):
-                    auth_ok = False
-
-            ach_v = base_v
-            ach_ok_f = 0.0
-            if sp.get("actual_source") != "none_unobserved":
-                a_rec = _lookup_sig(f"{mid}.actual", sp.get("actual"))
-                if a_rec is not None:
-                    afv, a_ok_n = self._num_val(a_rec[1], base_v)
-                    if a_ok_n and a_rec[2] == "good":
-                        ach_v = afv
-                        ach_ok_f = 1.0
-
-            mv_acc[0, j] = base_v
-            mv_lo[0, j] = lo_v
-            mv_hi[0, j] = hi_v
-            mv_slew[0, j] = nom_step
-            mv_ach[0, j] = ach_v
-            mv_ach_ok[0, j] = ach_ok_f
-            mv_auth[0, j] = 1.0 if auth_ok else 0.0
-            mv_meta.append(
-                {
-                    "mid": mid,
-                    "base": base_v,
-                    "base_ok": base_ok,
-                    "auth_ok": auth_ok,
-                    "low": lo_v,
-                    "high": hi_v,
-                    "step_up": step_up,
-                    "step_down": step_dn,
-                    "nom_step": nom_step,
-                    "resolution": sp.get("resolution"),
-                    "unit": str(sp.get("unit", "eu")),
-                }
-            )
-
-        dt_t = torch.tensor([self.period_s], device=dev, dtype=torch.float32)
-        obs_step, next_obs_state = build_obs_v2_step(
-            cv_val=cv_val,
-            cv_ref=cv_ref,
-            cv_lo=cv_lo,
-            cv_hi=cv_hi,
-            cv_tol=cv_tol,
-            cv_band=cv_band if has_cv_band else None,
-            cv_ok=cv_ok,
-            cv_age=cv_age,
-            is_zone=is_zone,
-            is_dv=is_dv,
-            cv_weight=cv_weight,
-            lo_active=lo_active,
-            hi_active=hi_active,
-            mv_acc=mv_acc,
-            mv_lo=mv_lo,
-            mv_hi=mv_hi,
-            mv_slew=mv_slew,
-            mv_slew_nom=mv_slew,
-            mv_req=self._prev_req,
-            mv_ach=mv_ach,
-            mv_ach_ok=mv_ach_ok,
-            mv_auth=mv_auth,
-            dt=dt_t,
-            state=self._obs_state,
-            units="physical",
+        return self._session.suggest(
+            as_of,
+            decision_id=decision_id,
+            decision_timestamps=decision_timestamps,
         )
-        prior_t = self._build_prior_tensor()
-        mu, _log_std, next_m5_state = self.policy.step_act(obs_step, prior_t, dt_t, self._m5_state)
-        a_vec = torch.nan_to_num(mu[0], nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
-
-        self._obs_state = next_obs_state.detach()
-        self._m5_state = next_m5_state.detach()
-
-        req_next = torch.zeros((1, nm), device=dev, dtype=torch.float32)
-        moves_out: dict[str, dict[str, Any]] = {}
-        for j, st in enumerate(mv_meta):
-            mid = st["mid"]
-            if not st["base_ok"]:
-                moves_out[mid] = dict(
-                    status="hold",
-                    base=round(st["base"], 10),
-                    move=0.0,
-                    delta=0.0,
-                    proposed=round(st["base"], 10),
-                    unit=st["unit"],
-                    reason="missing_applied",
-                )
-                continue
-            if not st["auth_ok"]:
-                moves_out[mid] = dict(
-                    status="hold",
-                    base=round(st["base"], 10),
-                    move=0.0,
-                    delta=0.0,
-                    proposed=round(st["base"], 10),
-                    unit=st["unit"],
-                    reason="write_not_allowed",
-                )
-                continue
-            dn_avail, up_avail = compute_v1_available_travel(
-                base=st["base"],
-                low=st["low"],
-                high=st["high"],
-                max_step={"down": st["step_down"], "up": st["step_up"]},
-                max_rate=None,
-                elapsed_s=self.period_s,
-                allow_down=True,
-                allow_up=True,
-            )
-            a_j = float(a_vec[j].item())
-            proposed, delta, q_reason = apply_v1_move(
-                base=st["base"],
-                move=a_j,
-                down_avail=dn_avail,
-                up_avail=up_avail,
-                low=st["low"],
-                high=st["high"],
-                resolution=st["resolution"],
-            )
-            if abs(delta) <= 1e-12:
-                moves_out[mid] = dict(
-                    status="hold",
-                    base=round(st["base"], 10),
-                    move=0.0,
-                    delta=0.0,
-                    proposed=round(st["base"], 10),
-                    unit=st["unit"],
-                    reason=q_reason or "active_hold",
-                )
-            else:
-                eff_move = (delta / up_avail) if (delta > 0.0 and up_avail > 0.0) else (
-                    (delta / dn_avail) if (delta < 0.0 and dn_avail > 0.0) else 0.0
-                )
-                eff_move = round(max(-1.0, min(1.0, eff_move)), 8)
-                req_next[0, j] = max(-1.0, min(1.0, float(delta) / float(st["nom_step"])))
-                moves_out[mid] = dict(
-                    status="suggest",
-                    base=round(st["base"], 10),
-                    move=eff_move,
-                    delta=delta,
-                    proposed=proposed,
-                    unit=st["unit"],
-                )
-
-        self._prev_req = req_next.detach()
-        self._decision_seq += 1
-        dec_id = f"{self.site_id}-m5-{self._decision_seq:06d}"
-        out: dict[str, Any] = dict(
-            id=self.site_id,
-            revision=self.revision,
-            model=self.model_name,
-            interface_version=CONTROL_V1_INTERFACE_VERSION,
-            adapter_version=M5_ADAPTER_VERSION,
-            input_transform_version=OBS_CONTRACT_V2_VERSION,
-            decision_id=dec_id,
-            as_of=format_iso8601(t_now),
-            valid_until=format_iso8601(t_now + timedelta(seconds=self.ttl_s)),
-            decision_mode=self.decision_mode,
-            moves=moves_out,
-        )
-        self._cached_decisions[t_now] = out
-        return dict(out)
 
 
 def load_m5_controller(
@@ -1316,6 +1353,7 @@ __all__ = [
     "build_prior_v2_from_public_obs",
     "compute_public_write_auth_and_clip",
     "AIOM5PublicController",
+    "make_m5_control_v1_session",
     "M5ControlV1Adapter",
     "load_m5_controller",
     "policy",
