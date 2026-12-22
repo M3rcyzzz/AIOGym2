@@ -3083,8 +3083,10 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
     start_step = 0
     best_dev_score = -1e18
     best_step = -1
+    best_score_metric: Optional[str] = None
     best_full720_score = -1e18
     best_full720_step = -1
+    best_full720_metric: Optional[str] = None
     effective_control_steps = 0
     gpu_wall_s = 0.0
     ledger = init_coverage_ledger(train_cfg)
@@ -3097,8 +3099,10 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
         start_step = int(ck.get("step", 0))
         best_dev_score = float(ck.get("best_dev_score", -1e18))
         best_step = int(ck.get("best_step", -1))
+        best_score_metric = ck.get("best_score_metric")
         best_full720_score = float(ck.get("best_full720_score", -1e18))
         best_full720_step = int(ck.get("best_full720_step", -1))
+        best_full720_metric = ck.get("best_full720_metric")
         effective_control_steps = int(ck.get("effective_control_steps", 0))
         gpu_wall_s = float(ck.get("gpu_wall_s", 0.0))
         if isinstance(ck.get("ledger"), Mapping):
@@ -3316,8 +3320,10 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
                         "optimizer_state_dict": optimizer.state_dict(),
                         "best_dev_score": best_dev_score,
                         "best_step": best_step,
+                        "best_score_metric": best_score_metric,
                         "best_full720_score": best_full720_score,
                         "best_full720_step": best_full720_step,
+                        "best_full720_metric": best_full720_metric,
                         "effective_control_steps": effective_control_steps,
                         "gpu_wall_s": gpu_wall_s,
                         "ledger": ledger,
@@ -3370,6 +3376,7 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
                 b_sc = dev_res.get("bench_score")
                 b_safe = float(dev_res.get("safe_pct", dev_res.get("mean_safe_pct", 0.0)))
                 if b_sc is not None and math.isfinite(float(b_sc)):
+                    sel_metric = "bench_0_100"
                     sel_score = float(b_sc) - max(0.0, 100.0 - b_safe)
                     print(
                         f"[m5 dev-screen @ step {completed_step}] score={float(b_sc):.1f}/100 "
@@ -3377,12 +3384,19 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
                         flush=True,
                     )
                 else:
+                    sel_metric = "legacy_dev_score"
                     sel_score = float(dev_res["dev_score"])
                     print(
                         f"[m5 dev-screen @ step {completed_step}] safe={b_safe:.1f}% "
                         f"(loss={dev_res['mean_loss']:.2f}, steps={dev_res['steps']}, n_scale={dev_res['n_scale']})",
                         flush=True,
                     )
+                if (
+                    (best_score_metric is not None and best_score_metric != sel_metric)
+                    or (best_score_metric is None and best_step >= 0 and sel_metric == "bench_0_100")
+                ):
+                    best_dev_score = -1e18
+                best_score_metric = sel_metric
                 if sel_score > best_dev_score:
                     best_dev_score = sel_score
                     best_step = completed_step
@@ -3454,6 +3468,7 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
                 f_sc = full_res_raw.get("bench_score")
                 f_safe = float(full_res_raw.get("safe_pct", full_res_raw.get("mean_safe_pct", 0.0)))
                 if f_sc is not None and math.isfinite(float(f_sc)):
+                    f_metric = "bench_0_100"
                     f_sel = float(f_sc) - max(0.0, 100.0 - f_safe)
                     print(
                         f"[m5 dev-full720 @ step {completed_step}] score={float(f_sc):.1f}/100 "
@@ -3461,12 +3476,19 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
                         flush=True,
                     )
                 else:
+                    f_metric = "legacy_dev_score"
                     f_sel = float(full_res_raw["dev_score"])
                     print(
                         f"[m5 dev-full720 @ step {completed_step}] safe={f_safe:.1f}% "
                         f"(loss={full_res_raw['mean_loss']:.2f}) -> {full_json_path.name}",
                         flush=True,
                     )
+                if (
+                    (best_full720_metric is not None and best_full720_metric != f_metric)
+                    or (best_full720_metric is None and best_full720_step >= 0 and f_metric == "bench_0_100")
+                ):
+                    best_full720_score = -1e18
+                best_full720_metric = f_metric
                 if f_sel > best_full720_score:
                     best_full720_score = f_sel
                     best_full720_step = completed_step

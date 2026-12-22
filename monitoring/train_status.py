@@ -889,68 +889,32 @@ def _smooth_neg_floor(s):
 def _resolve_dev_bench_mode_key(mode=None, steps=None, n_scale=None):
     st = _safe_float(steps)
     ns = _safe_float(n_scale)
-    if st is not None and ns is not None:
-        if int(round(st)) == 720 and abs(ns - 1.0) <= 1e-6:
-            return 'full_720'
-        if int(round(st)) == 384 and abs(ns - 0.5) <= 1e-6:
-            return 'screen_384'
-        return None
     m = str(mode or '').strip().lower()
+    m_key = None
     if m in ('full_720', 'full720', 'full'):
-        return 'full_720'
-    if m in ('screen', 'screen_384', 'dev_screen', 'fast'):
-        return 'screen_384'
-    return None
+        m_key = 'full_720'
+    elif m in ('screen', 'screen_384', 'dev_screen', 'fast'):
+        m_key = 'screen_384'
+    if st is not None or ns is not None:
+        if st is None or ns is None:
+            return None
+        if int(round(st)) == 720 and abs(ns - 1.0) <= 1e-6:
+            cfg_key = 'full_720'
+        elif int(round(st)) == 384 and abs(ns - 0.5) <= 1e-6:
+            cfg_key = 'screen_384'
+        else:
+            return None
+        if m_key is not None and m_key != cfg_key:
+            return None
+        return cfg_key
+    return m_key
 
 
-def _retro_bench_score_from_suite_losses(suite_losses, mode=None, steps=None, n_scale=None, refs=None):
-    """Retroactively convert Pure-DEV `suite_losses` into unified 0-100 Hflash Bench score."""
-    if not isinstance(suite_losses, dict) or not suite_losses:
-        return None
-    ref_data = refs if isinstance(refs, dict) else _load_dev_bench_refs()
-    if not isinstance(ref_data, dict):
-        return None
-    mkey = _resolve_dev_bench_mode_key(mode=mode, steps=steps, n_scale=n_scale)
-    if mkey is None:
-        return None
-    mode_ref = (ref_data.get('modes') or {}).get(mkey)
-    if not isinstance(mode_ref, dict):
-        return None
-    ref_suites = mode_ref.get('suites') or {}
-    scores = []
-    for sname, raw_v in suite_losses.items():
-        lv = _safe_float(raw_v)
-        if lv is None:
-            continue
-        sref = ref_suites.get(str(sname))
-        if not isinstance(sref, dict) or not bool(sref.get('normalizable', False)):
-            continue
-        hv = _safe_float(sref.get('hold_mean_loss'))
-        ov = _safe_float(sref.get('oracle_mean_loss'))
-        if hv is None or ov is None:
-            continue
-        tf = max(0.1 * (hv - ov), _safe_float(sref.get('tau_floor')) or 1e-9, 1e-9)
-        denom = max(hv - ov, tf)
-        raw_s = 100.0 * (hv - lv) / denom
-        scores.append(_smooth_neg_floor(raw_s))
-    if not scores:
-        return None
-    return round(sum(scores) / float(len(scores)), 2)
-
-
-def _score_dev_report_per_unit_stdlib(report, refs=None):
-    """Exact stdlib-only per-unit 0-100 scoring for a full `dev_diag_720` report dict."""
+def _extract_unit_losses_payload(report):
+    """Extract compact per-unit scored losses payload from a full `dev_diag_720` report dict."""
     if not isinstance(report, dict) or not isinstance(report.get('suites'), dict):
         return None
-    cfg = report.get('config') or {}
-    mkey = _resolve_dev_bench_mode_key(steps=cfg.get('steps'), n_scale=cfg.get('n_scale'))
-    ref_data = refs if isinstance(refs, dict) else _load_dev_bench_refs()
-    if mkey is None or not isinstance(ref_data, dict):
-        return None
-    mode_ref = (ref_data.get('modes') or {}).get(mkey)
-    if not isinstance(mode_ref, dict):
-        return None
-    ref_suites = mode_ref.get('suites') or {}
+    cfg = report.get('config') if isinstance(report.get('config'), dict) else {}
 
     def _unit_losses(entry):
         units = entry.get('units')
@@ -975,6 +939,63 @@ def _score_dev_report_per_unit_stdlib(report, refs=None):
             out.append(v)
         return out
 
+    suites = {}
+    for sname, sres in report['suites'].items():
+        if not isinstance(sres, dict):
+            continue
+        if sres.get('kind') == 'blind_counterfactual' or 'arms' in sres:
+            arms = sres.get('arms') if isinstance(sres.get('arms'), dict) else {}
+            arm_out = {}
+            for aname in ('real_history', 'no_probe', 'allow_probe'):
+                ares = arms.get(aname)
+                if isinstance(ares, dict):
+                    ul = _unit_losses(ares)
+                    if ul is not None:
+                        arm_out[aname] = ul
+            if arm_out:
+                suites[str(sname)] = arm_out
+        else:
+            ul = _unit_losses(sres)
+            if ul is not None:
+                suites[str(sname)] = ul
+    if not suites:
+        return None
+    payload = {'suites': suites}
+    st = _safe_float(cfg.get('steps'))
+    ns = _safe_float(cfg.get('n_scale'))
+    if st is not None:
+        payload['steps'] = int(round(st))
+    if ns is not None:
+        payload['n_scale'] = float(ns)
+    return payload
+
+
+def _score_unit_losses_payload_stdlib(unit_payload, mode=None, steps=None, n_scale=None, refs=None):
+    """Exact stdlib-only per-unit 0-100 scoring from a compact `unit_scored_losses` payload."""
+    if not isinstance(unit_payload, dict) or not isinstance(unit_payload.get('suites'), dict):
+        return None
+    eff_steps = unit_payload.get('steps') if unit_payload.get('steps') is not None else steps
+    eff_n_scale = unit_payload.get('n_scale') if unit_payload.get('n_scale') is not None else n_scale
+    mkey = _resolve_dev_bench_mode_key(mode=mode, steps=eff_steps, n_scale=eff_n_scale)
+    ref_data = refs if isinstance(refs, dict) else _load_dev_bench_refs()
+    if mkey is None or not isinstance(ref_data, dict):
+        return None
+    mode_ref = (ref_data.get('modes') or {}).get(mkey)
+    if not isinstance(mode_ref, dict):
+        return None
+    ref_suites = mode_ref.get('suites') or {}
+
+    def _clean_vec(seq):
+        if not isinstance(seq, (list, tuple)) or not seq:
+            return None
+        out = []
+        for x in seq:
+            v = _safe_float(x)
+            if v is None:
+                return None
+            out.append(v)
+        return out
+
     def _vec_score(ul, hl, ol, tf):
         denom_f = max(_safe_float(tf) or 1e-9, 1e-9)
         tot = 0.0
@@ -984,37 +1005,43 @@ def _score_dev_report_per_unit_stdlib(report, refs=None):
         return tot / float(len(ul))
 
     suite_scores = []
-    for sname, sres in report['suites'].items():
-        if not isinstance(sres, dict):
-            continue
+    for sname, raw_s in unit_payload['suites'].items():
         sref = ref_suites.get(str(sname))
         if not isinstance(sref, dict) or not bool(sref.get('normalizable', False)):
             continue
-        if sres.get('kind') == 'blind_counterfactual' or 'arms' in sres:
-            arms = sres.get('arms') or {}
-            rarms = sref.get('arms') or {}
+        if isinstance(sref.get('arms'), dict):
+            if not isinstance(raw_s, dict):
+                continue
+            rarms = sref['arms']
             arm_vals = []
             for aname in ('real_history', 'no_probe', 'allow_probe'):
-                ares = arms.get(aname)
                 aref = rarms.get(aname)
-                if not isinstance(ares, dict) or not isinstance(aref, dict) or not aref.get('normalizable', False):
+                if not isinstance(aref, dict) or not aref.get('normalizable', False):
                     continue
-                ul = _unit_losses(ares)
+                ul = _clean_vec(raw_s.get(aname))
                 hl = aref.get('hold_losses')
                 ol = aref.get('oracle_losses')
                 if ul is not None and isinstance(hl, list) and isinstance(ol, list) and len(ul) == len(hl) == len(ol):
                     arm_vals.append(_vec_score(ul, hl, ol, aref.get('tau_floor')))
             if arm_vals:
-                suite_scores.append(sum(arm_vals) / float(len(arm_vals)))
+                suite_scores.append(round(sum(arm_vals) / float(len(arm_vals)), 4))
         else:
-            ul = _unit_losses(sres)
+            ul = _clean_vec(raw_s)
             hl = sref.get('hold_losses')
             ol = sref.get('oracle_losses')
             if ul is not None and isinstance(hl, list) and isinstance(ol, list) and len(ul) == len(hl) == len(ol):
-                suite_scores.append(_vec_score(ul, hl, ol, sref.get('tau_floor')))
+                suite_scores.append(round(_vec_score(ul, hl, ol, sref.get('tau_floor')), 4))
     if not suite_scores:
         return None
     return round(sum(suite_scores) / float(len(suite_scores)), 2)
+
+
+def _score_dev_report_per_unit_stdlib(report, refs=None):
+    """Exact stdlib-only per-unit 0-100 scoring for a full `dev_diag_720` report dict."""
+    payload = _extract_unit_losses_payload(report)
+    if payload is None:
+        return None
+    return _score_unit_losses_payload_stdlib(payload, refs=refs)
 
 
 def _bench_refs_payload(refs=None):
@@ -1040,54 +1067,106 @@ def _bench_refs_payload(refs=None):
     return {k: v for k, v in out.items() if v is not None}
 
 
-def _extract_dev_eval_metrics(rows, eval_rows=None, max_step=None):
-    """Extract latest M.4 / M.5 pure-DEV metrics (`bench_score`, `safe_pct`, plus raw diagnostic fields)."""
-    cand = None
-    for src in (rows or (), eval_rows or ()):
+def _resolve_eval_record_mode(r, default_mode=None):
+    raw_mode = str(r.get('mode') or r.get('eval_mode') or default_mode or '').strip().lower()
+    if raw_mode in ('full_720', 'full720', 'full'):
+        return 'full_720'
+    if raw_mode in ('screen', 'screen_384', 'dev_screen', 'fast'):
+        return 'screen'
+    if _safe_float(r.get('dev_full720_score')) is not None:
+        return 'full_720'
+    if (_safe_float(r.get('steps')) or 0) >= 720 and (_safe_float(r.get('n_scale')) or 1.0) >= 1.0:
+        return 'full_720'
+    return 'screen'
+
+
+def _extract_exact_bench_score(raw, r, mode=None):
+    """Return exact per-unit `bench_score` from explicit field, full report, or `unit_scored_losses` (NEVER suite means)."""
+    bs = _safe_float(r.get('bench_score'))
+    if bs is not None:
+        return bs
+    rep = (raw.get('report') if isinstance(raw, dict) else None) or r.get('report')
+    if isinstance(rep, dict):
+        bs = _score_dev_report_per_unit_stdlib(rep)
+        if bs is not None:
+            return bs
+    usl = (raw.get('unit_scored_losses') if isinstance(raw, dict) else None) or r.get('unit_scored_losses')
+    if isinstance(usl, dict):
+        bs = _score_unit_losses_payload_stdlib(
+            usl,
+            mode=mode,
+            steps=r.get('steps'),
+            n_scale=r.get('n_scale'),
+        )
+        if bs is not None:
+            return bs
+    return None
+
+
+def _extract_dev_eval_metrics(rows, eval_rows=None, max_step=None, eval_curve=None):
+    """Extract latest M.4 / M.5 pure-DEV metrics (`bench_score` strictly exact per-unit, `safe_pct`, raw diagnostics).
+
+    Never backfills `bench_score` from suite-level `suite_losses`, and never mixes exam modes when
+    selecting the top-level `bench_score` (prefers exact `full_720` over exact `screen`).
+    """
+    legacy_cand = None
+    safe_cand = None
+    bench_by_mode = {}
+    for is_curve, src in ((False, rows or ()), (False, eval_rows or ()), (True, eval_curve or ())):
         for raw in src:
             r = _unwrap_dev_eval(raw)
-            if not isinstance(r, dict):
-                continue
-            has_metric = any(
-                _finite(r.get(k)) for k in ('bench_score', 'dev_score', 'dev_hflash_score', 'dev_combined_score')
-            ) or isinstance(r.get('suite_losses'), dict)
-            if not has_metric:
+            if not isinstance(r, dict) or _is_tracks_eval_record(r):
                 continue
             st = _record_step(r)
             if max_step is not None and st is not None and st > int(max_step):
                 continue
-            if cand is None:
-                cand = r
-            else:
-                st_c = _record_step(cand)
-                if st is not None and (st_c is None or st >= st_c):
-                    cand = r
-    if cand is None:
+            if not is_curve:
+                has_legacy = any(_finite(r.get(k)) for k in ('dev_score', 'dev_hflash_score', 'dev_combined_score'))
+                if has_legacy:
+                    if legacy_cand is None:
+                        legacy_cand = r
+                    else:
+                        st_c = _record_step(legacy_cand)
+                        if st is not None and (st_c is None or st >= st_c):
+                            legacy_cand = r
+            sf = _safe_float(r.get('safe_pct'))
+            if sf is None:
+                sf = _safe_float(r.get('mean_safe_pct'))
+            if sf is not None and (not is_curve or safe_cand is None):
+                if safe_cand is None or (st is not None and (safe_cand[0] is None or st >= safe_cand[0])):
+                    safe_cand = (st, sf)
+            mode = _resolve_eval_record_mode(r)
+            bs = _extract_exact_bench_score(raw, r, mode=mode)
+            if bs is not None:
+                prev = bench_by_mode.get(mode)
+                if prev is None or (st is not None and (prev[0] is None or st >= prev[0])):
+                    bench_by_mode[mode] = (st, bs, sf)
+    if legacy_cand is None and safe_cand is None and not bench_by_mode:
         return {}
     out = {}
-    for k in ('dev_score', 'dev_hflash_score', 'dev_combined_score', 'best_dev', 'best_hflash'):
-        if _finite(cand.get(k)):
-            out[k] = round(float(cand[k]), 6)
-    bs = _safe_float(cand.get('bench_score'))
-    if bs is None and isinstance(cand.get('suite_losses'), dict):
-        raw_mode = str(cand.get('mode') or cand.get('eval_mode') or '').strip().lower()
-        bs = _retro_bench_score_from_suite_losses(
-            cand['suite_losses'],
-            mode=raw_mode or None,
-            steps=cand.get('steps'),
-            n_scale=cand.get('n_scale'),
-        )
-    if bs is not None:
-        out['bench_score'] = round(float(bs), 2)
-    sf = _safe_float(cand.get('safe_pct'))
-    if sf is None:
-        sf = _safe_float(cand.get('mean_safe_pct'))
-    if sf is not None:
-        out['safe_pct'] = round(float(sf), 2)
-    for k in ('best_step', 'best_hflash_step'):
-        if _finite(cand.get(k)):
-            out[k] = int(cand[k])
-    st_ev = _record_step(cand)
+    if legacy_cand is not None:
+        for k in ('dev_score', 'dev_hflash_score', 'dev_combined_score', 'best_dev', 'best_hflash'):
+            if _finite(legacy_cand.get(k)):
+                out[k] = round(float(legacy_cand[k]), 6)
+        for k in ('best_step', 'best_hflash_step'):
+            if _finite(legacy_cand.get(k)):
+                out[k] = int(legacy_cand[k])
+    chosen_mode = 'full_720' if 'full_720' in bench_by_mode else ('screen' if 'screen' in bench_by_mode else None)
+    chosen_bench = bench_by_mode.get(chosen_mode) if chosen_mode is not None else None
+    if chosen_bench is not None:
+        out['bench_score'] = round(float(chosen_bench[1]), 2)
+        out['bench_score_mode'] = chosen_mode
+        if chosen_bench[2] is not None:
+            out['safe_pct'] = round(float(chosen_bench[2]), 2)
+    if 'safe_pct' not in out and safe_cand is not None:
+        out['safe_pct'] = round(float(safe_cand[1]), 2)
+    st_ev = None
+    if chosen_bench is not None and chosen_bench[0] is not None:
+        st_ev = chosen_bench[0]
+    elif legacy_cand is not None:
+        st_ev = _record_step(legacy_cand)
+    elif safe_cand is not None:
+        st_ev = safe_cand[0]
     if st_ev is not None:
         out['dev_eval_step'] = int(st_ev)
     return out
@@ -1223,7 +1302,11 @@ def _downsample_train_metrics(rows, max_points=CURVE_MAX_TRAIN_POINTS, alpha=CUR
 
 
 def _extract_eval_point(rec, default_mode=None):
-    """Extract one normalized pure-DEV eval point with unified 0-100 `bench_score` and `safe_pct`."""
+    """Extract one normalized pure-DEV eval point with strictly exact per-unit `bench_score` and `safe_pct`.
+
+    Historical points containing only suite-level `suite_losses` keep their raw fields (`mean_loss`,
+    `safe_pct`, `dev_score`, etc.) with `bench_score=None` and are NEVER backfilled from suite means.
+    """
     r = _unwrap_dev_eval(rec)
     if not isinstance(r, dict):
         return None
@@ -1232,13 +1315,17 @@ def _extract_eval_point(rec, default_mode=None):
     st = _record_step(r)
     if st is None:
         return None
-    bench_score = _safe_float(r.get('bench_score'))
     dev_score = _safe_float(r.get('dev_score'))
     if dev_score is None:
         dev_score = _safe_float(r.get('dev_full720_score'))
     if dev_score is None:
         dev_score = _safe_float(r.get('dev_screen_score'))
     mean_loss = _safe_float(r.get('mean_loss'))
+    if mean_loss is None and isinstance(r.get('suite_losses'), dict):
+        l_vals = [_safe_float(v) for v in r['suite_losses'].values()]
+        l_clean = [v for v in l_vals if v is not None]
+        if l_clean:
+            mean_loss = sum(l_clean) / float(len(l_clean))
     mean_in_band_pct = _safe_float(r.get('mean_in_band_pct'))
     safe_pct = _safe_float(r.get('safe_pct'))
     if safe_pct is None:
@@ -1249,27 +1336,8 @@ def _extract_eval_point(rec, default_mode=None):
         if s_clean:
             safe_pct = sum(s_clean) / float(len(s_clean))
 
-    raw_mode = str(r.get('mode') or r.get('eval_mode') or default_mode or '').strip().lower()
-    if raw_mode in ('full_720', 'full720', 'full'):
-        mode = 'full_720'
-    elif raw_mode in ('screen', 'screen_384', 'dev_screen', 'fast'):
-        mode = 'screen'
-    elif _safe_float(r.get('dev_full720_score')) is not None:
-        mode = 'full_720'
-    elif (_safe_float(r.get('steps')) or 0) >= 720 and (_safe_float(r.get('n_scale')) or 1.0) >= 1.0:
-        mode = 'full_720'
-    else:
-        mode = 'screen'
-
-    if bench_score is None and isinstance(rec, dict) and isinstance(rec.get('report'), dict):
-        bench_score = _score_dev_report_per_unit_stdlib(rec['report'])
-    if bench_score is None and isinstance(r.get('suite_losses'), dict) and r['suite_losses']:
-        bench_score = _retro_bench_score_from_suite_losses(
-            r['suite_losses'],
-            mode=mode,
-            steps=r.get('steps'),
-            n_scale=r.get('n_scale'),
-        )
+    mode = _resolve_eval_record_mode(r, default_mode=default_mode)
+    bench_score = _extract_exact_bench_score(rec, r, mode=mode)
 
     if bench_score is None and dev_score is None and mean_loss is None and safe_pct is None:
         return None
@@ -1397,7 +1465,17 @@ def _read_m5_eval_curve_from_dir(run_dir, max_step=None):
     for fname in ('best_eval.json', 'best_full720_eval.json'):
         doc = _read_json_if_small(d / fname)
         if doc is not None:
-            best_docs.append(doc)
+            rep = doc.pop('report', None)
+            if isinstance(rep, dict):
+                ev_target = doc.get('dev_eval') if isinstance(doc.get('dev_eval'), dict) else doc
+                if _safe_float(ev_target.get('bench_score')) is None:
+                    exact_bs = _score_dev_report_per_unit_stdlib(rep)
+                    if exact_bs is not None:
+                        ev_target['bench_score'] = exact_bs
+            if fname == 'best_full720_eval.json':
+                full_docs.append(doc)
+            else:
+                best_docs.append(doc)
     log_text = ''
     for lfn in ('train.log', 'job.log'):
         if (d / lfn).is_file():
@@ -1619,12 +1697,13 @@ def run_status(job, sub, now, keep_h=24.):
     else:
         ev = eval_summary(d, max_step=max_ev_step)
         ev_rows = _read_eval_rows(d, max_step=max_ev_step)
+        eval_curve = _read_m5_eval_curve_from_dir(d, max_step=max_ev_step)
         dev_m = _extract_dev_eval_metrics(
             [] if metrics_pending else rows,
             eval_rows=ev_rows,
             max_step=max_ev_step,
+            eval_curve=eval_curve,
         )
-        eval_curve = _read_m5_eval_curve_from_dir(d, max_step=max_ev_step)
     is_m5 = _is_m5_run(name, cmd=cmd, rows=rows, config=cfg, ledger=ledger)
     lbl_en, lbl_zh = _parse_m5_label(name, cmd=cmd, config=cfg) if is_m5 else (None, None)
     job_gpu = job.get('gpu') or next((s.get('gpu') for s in reversed(starts) if s.get('gpu')), None)
@@ -1841,8 +1920,76 @@ def _build_train_curve(mp, max_points=120, alpha=0.10):
     out.append(_fmt(ordered[-1]))
     return out
 
+def _extract_unit_losses_payload(report):
+    if not isinstance(report, dict) or not isinstance(report.get('suites'), dict):
+        return None
+    cfg = report.get('config') if isinstance(report.get('config'), dict) else {}
+    def _ul(entry):
+        units = entry.get('units')
+        if not isinstance(units, list) or not units:
+            return None
+        flbl = entry.get('full_window_label')
+        out = []
+        for u in units:
+            uwins = u.get('windows') if isinstance(u, dict) else None
+            if not isinstance(uwins, dict):
+                return None
+            w = uwins.get(flbl) if isinstance(flbl, str) else None
+            if not isinstance(w, dict):
+                w = next((wv for wv in uwins.values() if isinstance(wv, dict) and wv.get('slot') == 'full'), None)
+            if not isinstance(w, dict):
+                return None
+            v = _sf(w.get('scored_loss'))
+            if v is None:
+                v = _sf(w.get('loss'))
+            if v is None:
+                return None
+            out.append(round(v, 6))
+        return out
+    suites = {}
+    for sname, sres in report['suites'].items():
+        if not isinstance(sres, dict):
+            continue
+        if sres.get('kind') == 'blind_counterfactual' or 'arms' in sres:
+            arms = sres.get('arms') if isinstance(sres.get('arms'), dict) else {}
+            arm_out = {}
+            for aname in ('real_history', 'no_probe', 'allow_probe'):
+                ares = arms.get(aname)
+                if isinstance(ares, dict):
+                    ul = _ul(ares)
+                    if ul is not None:
+                        arm_out[aname] = ul
+            if arm_out:
+                suites[str(sname)] = arm_out
+        else:
+            ul = _ul(sres)
+            if ul is not None:
+                suites[str(sname)] = ul
+    if not suites:
+        return None
+    out = {'suites': suites}
+    st = _sf(cfg.get('steps'))
+    ns = _sf(cfg.get('n_scale'))
+    if st is not None:
+        out['steps'] = int(round(st))
+    if ns is not None:
+        out['n_scale'] = float(ns)
+    return out
+
 def _build_eval_curve(d):
     by_key = {}
+    def _merge_pt(key, pt):
+        prev = by_key.get(key)
+        if prev is None:
+            by_key[key] = pt
+            return
+        merged = dict(prev)
+        for k, v in pt.items():
+            if v is not None:
+                merged[k] = v
+        if merged.get('bench_score') is not None:
+            merged.pop('unit_scored_losses', None)
+        by_key[key] = merged
     for lfn in ('train.log', 'job.log'):
         lp = d / lfn
         if lp.is_file():
@@ -1856,7 +2003,7 @@ def _build_eval_curve(d):
                     st = int(m.group(2))
                     ds, ml, ib, sf = _sf(m.group(3)), _sf(m.group(4)), _sf(m.group(5)), _sf(m.group(6))
                     if ds is not None or ml is not None:
-                        by_key[(st, mode)] = dict(
+                        _merge_pt((st, mode), dict(
                             step=st, mode=mode,
                             bench_score=None,
                             safe_pct=round(sf, 2) if sf is not None else None,
@@ -1864,13 +2011,13 @@ def _build_eval_curve(d):
                             mean_loss=round(ml, 3) if ml is not None else None,
                             mean_in_band_pct=round(ib, 2) if ib is not None else None,
                             mean_safe_pct=round(sf, 2) if sf is not None else None,
-                        )
+                        ))
                 for m in _DEV_BENCH_LOG_RE.finditer(txt):
                     mode = 'full_720' if m.group(1) == 'full720' else 'screen'
                     st = int(m.group(2))
                     bs, sf, ml = _sf(m.group(3)), _sf(m.group(4)), _sf(m.group(5))
                     if bs is not None or sf is not None:
-                        by_key[(st, mode)] = dict(
+                        _merge_pt((st, mode), dict(
                             step=st, mode=mode,
                             bench_score=round(bs, 2) if bs is not None else None,
                             safe_pct=round(sf, 2) if sf is not None else None,
@@ -1878,7 +2025,7 @@ def _build_eval_curve(d):
                             mean_loss=round(ml, 3) if ml is not None else None,
                             mean_in_band_pct=None,
                             mean_safe_pct=round(sf, 2) if sf is not None else None,
-                        )
+                        ))
             except OSError:
                 pass
     def _ingest(rec, def_mode=None):
@@ -1905,12 +2052,24 @@ def _build_eval_curve(d):
         if ds is None:
             ds = _sf(r.get('dev_screen_score'))
         ml = _sf(r.get('mean_loss'))
+        if ml is None and isinstance(r.get('suite_losses'), dict):
+            l_clean = [v for raw_v in r['suite_losses'].values() if (v := _sf(raw_v)) is not None]
+            if l_clean:
+                ml = sum(l_clean) / float(len(l_clean))
         ib = _sf(r.get('mean_in_band_pct'))
         sf = _sf(r.get('safe_pct'))
         if sf is None:
             sf = _sf(r.get('mean_safe_pct'))
-        sl = r.get('suite_losses') if isinstance(r.get('suite_losses'), dict) else None
-        if bs is None and ds is None and ml is None and sf is None and not sl:
+        if sf is None and isinstance(r.get('suite_safe_pct'), dict):
+            s_clean = [v for raw_v in r['suite_safe_pct'].values() if (v := _sf(raw_v)) is not None]
+            if s_clean:
+                sf = sum(s_clean) / float(len(s_clean))
+        usl = rec.get('unit_scored_losses') if isinstance(rec.get('unit_scored_losses'), dict) else (r.get('unit_scored_losses') if isinstance(r.get('unit_scored_losses'), dict) else None)
+        if bs is None and usl is None:
+            rep = rec.get('report') if isinstance(rec.get('report'), dict) else (r.get('report') if isinstance(r.get('report'), dict) else None)
+            if isinstance(rep, dict):
+                usl = _extract_unit_losses_payload(rep)
+        if bs is None and ds is None and ml is None and sf is None and usl is None:
             return
         rm = str(r.get('mode') or r.get('eval_mode') or def_mode or '').strip().lower()
         if rm in ('full_720', 'full720', 'full') or _sf(r.get('dev_full720_score')) is not None:
@@ -1930,13 +2089,9 @@ def _build_eval_curve(d):
             mean_in_band_pct=round(ib, 2) if ib is not None else None,
             mean_safe_pct=round(sf, 2) if sf is not None else None,
         )
-        if bs is None and sl:
-            pt['suite_losses'] = {str(k): round(v, 4) for k, raw_v in sl.items() if (v := _sf(raw_v)) is not None}
-            if _sf(r.get('steps')) is not None:
-                pt['steps'] = int(_sf(r.get('steps')))
-            if _sf(r.get('n_scale')) is not None:
-                pt['n_scale'] = float(_sf(r.get('n_scale')))
-        by_key[(st, mode)] = pt
+        if bs is None and usl is not None:
+            pt['unit_scored_losses'] = usl
+        _merge_pt((st, mode), pt)
     for fn in ('eval.jsonl', 'eval_history.jsonl'):
         ep = d / fn
         if ep.is_file():
@@ -1953,7 +2108,12 @@ def _build_eval_curve(d):
             if fp.stat().st_size <= 50 * 1024 * 1024:
                 doc = json.loads(fp.read_text(encoding='utf-8', errors='replace'))
                 if isinstance(doc, dict):
-                    doc.pop('report', None)
+                    rep = doc.pop('report', None)
+                    ev_t = doc.get('dev_eval') if isinstance(doc.get('dev_eval'), dict) else doc
+                    if _sf(ev_t.get('bench_score')) is None and isinstance(rep, dict):
+                        usl = _extract_unit_losses_payload(rep)
+                        if usl is not None:
+                            doc['unit_scored_losses'] = usl
                     _ingest(doc, def_mode='full_720')
         except Exception:
             pass
@@ -1962,7 +2122,15 @@ def _build_eval_curve(d):
         if bp.is_file():
             try:
                 if bp.stat().st_size <= 5 * 1024 * 1024:
-                    _ingest(json.loads(bp.read_text(encoding='utf-8', errors='replace')))
+                    doc = json.loads(bp.read_text(encoding='utf-8', errors='replace'))
+                    if isinstance(doc, dict):
+                        rep = doc.pop('report', None)
+                        ev_t = doc.get('dev_eval') if isinstance(doc.get('dev_eval'), dict) else doc
+                        if _sf(ev_t.get('bench_score')) is None and isinstance(rep, dict):
+                            usl = _extract_unit_losses_payload(rep)
+                            if usl is not None:
+                                doc['unit_scored_losses'] = usl
+                        _ingest(doc, def_mode=('full_720' if fn == 'best_full720_eval.json' else None))
             except Exception:
                 pass
     return [by_key[k] for k in sorted(by_key, key=lambda k: (k[0], 0 if k[1] == 'screen' else 1))]
@@ -2253,15 +2421,19 @@ def _worker_run_status(host, rec, keep_h, now):
         if left is not None:
             eta = round(seen + left*t_row)
     ev = summarize_eval_records(rec.get('eval_rows'), rec.get('best_eval'))
-    dev_m = _extract_dev_eval_metrics(rows, eval_rows=list(rec.get('eval_rows') or ()) + ([rec['best_eval']] if isinstance(rec.get('best_eval'), dict) else []))
-    hb = rec.get('heartbeat') if isinstance(rec.get('heartbeat'), dict) else {}
-    gpu_raw = hb.get('gpu') if isinstance(hb.get('gpu'), dict) else (rec.get('gpu_info') if isinstance(rec.get('gpu_info'), dict) else {})
-    gpu = {k: v for k, v in gpu_raw.items() if v is not None and (not isinstance(v, float) or math.isfinite(v))} or None
-    hw = _normalize_hardware(gpu_raw, running=bool(rec.get('running')), host=host)
     eval_curve = _normalize_eval_curve(
         eval_rows=list(rec.get('eval_curve') or ()) + list(rec.get('eval_rows') or ()),
         best_docs=[rec['best_eval']] if isinstance(rec.get('best_eval'), dict) else None,
     )
+    dev_m = _extract_dev_eval_metrics(
+        rows,
+        eval_rows=list(rec.get('eval_rows') or ()) + ([rec['best_eval']] if isinstance(rec.get('best_eval'), dict) else []),
+        eval_curve=eval_curve,
+    )
+    hb = rec.get('heartbeat') if isinstance(rec.get('heartbeat'), dict) else {}
+    gpu_raw = hb.get('gpu') if isinstance(hb.get('gpu'), dict) else (rec.get('gpu_info') if isinstance(rec.get('gpu_info'), dict) else {})
+    gpu = {k: v for k, v in gpu_raw.items() if v is not None and (not isinstance(v, float) or math.isfinite(v))} or None
+    hw = _normalize_hardware(gpu_raw, running=bool(rec.get('running')), host=host)
     train_curve = rec.get('train_curve') if isinstance(rec.get('train_curve'), list) else None
     curves = build_learning_curves(
         train_points=train_curve,
@@ -2766,15 +2938,16 @@ def _colab_run_status(session, rec, session_gpu, keep_h, now, hw_hint=None):
             eta = round(seen + left*t_row)
 
     ev = summarize_eval_records(rec.get('eval_rows'), rec.get('best_eval'))
-    dev_m = _extract_dev_eval_metrics(
-        rows,
-        eval_rows=list(rec.get('eval_rows') or ()) + ([rec['best_eval']] if isinstance(rec.get('best_eval'), dict) else []),
-    )
-    hw = _normalize_hardware(session_gpu, running=alive, session=session, job_gpu=hw_hint)
     eval_curve = _normalize_eval_curve(
         eval_rows=list(rec.get('eval_curve') or ()) + list(rec.get('eval_rows') or ()),
         best_docs=[rec['best_eval']] if isinstance(rec.get('best_eval'), dict) else None,
     )
+    dev_m = _extract_dev_eval_metrics(
+        rows,
+        eval_rows=list(rec.get('eval_rows') or ()) + ([rec['best_eval']] if isinstance(rec.get('best_eval'), dict) else []),
+        eval_curve=eval_curve,
+    )
+    hw = _normalize_hardware(session_gpu, running=alive, session=session, job_gpu=hw_hint)
     train_curve = rec.get('train_curve') if isinstance(rec.get('train_curve'), list) else None
     curves = build_learning_curves(
         train_points=train_curve,

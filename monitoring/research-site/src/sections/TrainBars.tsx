@@ -76,6 +76,7 @@ export type TrainRun = {
   rows: number; total?: number; cap_hours?: number; hours?: number; t_row?: number
   eta?: number; row_at?: number; started?: number; ended?: number; stale?: boolean; host?: string
   session?: string; trainer?: string; label?: string; label_zh?: string
+  bench_score?: number | null; bench_score_mode?: "full_720" | "screen" | null; safe_pct?: number | null
   hardware?: HardwareTelemetry | null
   curves?: RunCurves | null
 }
