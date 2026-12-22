@@ -33,15 +33,20 @@ from aio.m4.action_compare import (
     ActionComparisonReplayBuffer,
     ActionComparisonSample,
     BranchOutcome,
+    CausalPrefixHistory,
     compute_action_compare_aux_loss,
     compute_diverging_action_preference_loss,
     compute_fixed_physical_horizon_ticks,
+    compute_policy_fingerprint,
     generate_local_action_comparisons,
     rank_comparison_branches,
+    reconstruct_fork_policy_state,
+    rejudge_sample,
     rejudge_stale_samples,
     summarize_comparison_samples,
 )
 from aio.m4.core_v5 import M5Config, M5Policy
+from aio.m4.m5_trainer import M5TrainConfig, build_hflash_batch_for_ticket, sample_v50_ticket
 from hflash.core.step import observe as hflash_observe
 from hflash.core.step import reset as hflash_reset
 from hflash.core.step import step as hflash_step
@@ -807,9 +812,12 @@ def test_gate7_zero_deploy_leakage_and_audit_script_smoke(tmp_path: Path) -> Non
     )
     assert report["zero_update_verified"] is True
     assert report["max_param_diff_v0"] == 0.0
+    assert report["max_param_diff_gauge"] == 0.0
     assert report["max_param_diff_v1"] == 0.0
     assert report["max_fork_obs_diff"] == 0.0
     assert report["overall"]["self_rejudge_flip_rate"] == 0.0
+    assert report["overall"]["gauge_rejudge_flip_rate"] == 0.0
+    assert report["overall"]["gauge_rejudge_flip_count"] == 0
     assert set(report["scenarios"].keys()) == {s.name for s in smoke_scenarios}
     assert out_json.is_file()
     loaded = json.loads(out_json.read_text(encoding="utf-8"))
@@ -882,9 +890,10 @@ def test_extra_subset_mvs_fork_tick_offset_batch_parity_and_bounded_rejudge() ->
     expected_loss = sum(l * w for l, w in zip(single_losses, single_weights)) / sum(single_weights)
     assert float(batched_out["aux_compare_loss"].item()) == pytest.approx(expected_loss, rel=1e-5, abs=1e-5)
 
-    # 3. Verify 1 optimization step on aux_compare_loss strictly reduces aux_compare_loss!
+    # 3. Verify 1 bounded optimization step on aux_compare_loss strictly reduces aux_compare_loss!
+    #    (Use lr=1e-5 so step 1 moves mu toward the verified winner without jumping +1.0 past the bracket.)
     pol_opt = copy.deepcopy(pol).train()
-    opt = torch.optim.Adam(pol_opt.parameters(), lr=1e-3)
+    opt = torch.optim.Adam(pol_opt.parameters(), lr=1e-5)
     before = compute_action_compare_aux_loss(
         pol_opt, labeled, current_policy_version=2, max_version_lag=2, beta_pref=2.0, margin=0.1
     )
@@ -917,3 +926,438 @@ def test_extra_subset_mvs_fork_tick_offset_batch_parity_and_bounded_rejudge() ->
     assert versions_after.count(10) == 2
     assert 0 not in versions_after
     assert 1 not in versions_after
+
+
+# ==============================================================================
+# Bug 2A: Gauge-Symmetry Counterexample, Prefix Reconstruction & Legacy Guard
+# ==============================================================================
+def test_bug2a_gauge_symmetry_rejudge_and_aux_loss_47_samples() -> None:
+    """Exact #584 audit repro: sign-flipped ms_mem gauge produces 0/47 flips and bit-exact aux loss/grads."""
+    torch.manual_seed(41)
+    cfg = M5Config(size="tiny")
+    pol_a = M5Policy(cfg).eval()
+    pol_b = copy.deepcopy(pol_a).eval()
+    assert pol_b.ms_mem is not None
+    with torch.no_grad():
+        pol_b.ms_mem.in_proj.weight.mul_(-1.0)
+        pol_b.ms_mem.out_proj.weight.mul_(-1.0)
+
+    assert compute_policy_fingerprint(pol_a) != compute_policy_fingerprint(pol_b)
+
+    tcfg = M5TrainConfig(seed=5001, batch=8)
+    tickets = (0, 7, 14, 40, 49, 61)
+    all_sa: list[ActionComparisonSample] = []
+    flip_count = 0
+
+    for t_id in tickets:
+        tk = sample_v50_ticket(t_id, tcfg)
+        batch, state, _ = build_hflash_batch_for_ticket(tk, steps=256)
+        sa = generate_local_action_comparisons(
+            pol_a,
+            batch,
+            state,
+            prehistory_steps=32,
+            prehistory_mode="pi",
+            prior_mode="full",
+            delta=0.2,
+            min_horizon_ticks=32,
+            max_horizon_ticks=32,
+            seed=123,
+            policy_version=0,
+            store_sim_snapshot=True,
+        )
+        if t_id == 61:
+            sb = generate_local_action_comparisons(
+                pol_b,
+                batch,
+                state,
+                prehistory_steps=32,
+                prehistory_mode="pi",
+                prior_mode="full",
+                delta=0.2,
+                min_horizon_ticks=32,
+                max_horizon_ticks=32,
+                seed=123,
+                policy_version=0,
+                store_sim_snapshot=True,
+            )
+            # Exact ticket 61 item 3 reference values: 1061.21 / 1069.94 / 1050.39 (neg wins!)
+            costs_a3 = [o.cum_phys_cost for o in sa[3].branch_outcomes]
+            costs_b3 = [o.cum_phys_cost for o in sb[3].branch_outcomes]
+            assert costs_a3 == pytest.approx([1061.21, 1069.94, 1050.39], abs=0.05)
+            assert costs_b3 == pytest.approx([1061.21, 1069.94, 1050.39], abs=0.05)
+            assert sa[3].winner_idx == 2 and sb[3].winner_idx == 2
+
+        for idx_i, s_orig in enumerate(sa):
+            assert isinstance(s_orig.causal_prefix, CausalPrefixHistory)
+            assert s_orig.causal_prefix.prefix_steps == 32
+            s_aa = copy.deepcopy(s_orig)
+            s_ba = copy.deepcopy(s_orig)
+            info_aa = rejudge_sample(s_aa, pol_a, current_policy_version=1)
+            info_ba = rejudge_sample(s_ba, pol_b, current_policy_version=1)
+            assert info_aa["reconstructed_from_prefix"] is True
+            assert info_ba["reconstructed_from_prefix"] is True
+            assert info_aa["flipped"] is False
+            if info_ba["flipped"]:
+                flip_count += 1
+            assert s_ba.outcome_kind == s_orig.outcome_kind == s_aa.outcome_kind
+            assert s_ba.winner_idx == s_orig.winner_idx == s_aa.winner_idx
+            assert s_ba.loser_idxs == s_orig.loser_idxs == s_aa.loser_idxs
+            for o_ba, o_aa, o_orig in zip(s_ba.branch_outcomes, s_aa.branch_outcomes, s_orig.branch_outcomes):
+                assert o_ba.status == o_aa.status == o_orig.status
+                assert o_ba.survival_ticks == o_aa.survival_ticks == o_orig.survival_ticks
+                # B->A MUST be bit-exact with A->A and match generated orig!
+                assert abs(o_ba.cum_phys_cost - o_aa.cum_phys_cost) == 0.0
+                assert o_ba.cum_phys_cost == pytest.approx(o_orig.cum_phys_cost, rel=1e-4, abs=1e-3)
+            if t_id == 61 and idx_i == 3:
+                costs_ba3 = [o.cum_phys_cost for o in s_ba.branch_outcomes]
+                assert costs_ba3 == pytest.approx([1061.21, 1069.94, 1050.39], abs=0.05)
+                assert s_ba.winner_idx == 2
+                assert s_ba.outcome_kind == "perturbation_wins"
+        all_sa.extend(sa)
+
+    assert len(all_sa) == 47
+    assert flip_count == 0
+
+    # Verify compute_action_compare_aux_loss under B on A's 47 samples matches A's loss and mu_head grads (< 1e-5)!
+    pol_a.zero_grad(set_to_none=True)
+    aux_a = compute_action_compare_aux_loss(pol_a, all_sa, current_policy_version=0, max_version_lag=4)
+    aux_a["aux_compare_loss"].backward()
+    assert pol_a.mu_head.weight.grad is not None and pol_a.mu_head.bias.grad is not None
+    ga_w = pol_a.mu_head.weight.grad.detach().clone()
+    ga_b = pol_a.mu_head.bias.grad.detach().clone()
+
+    pol_b.zero_grad(set_to_none=True)
+    aux_b = compute_action_compare_aux_loss(pol_b, all_sa, current_policy_version=0, max_version_lag=4)
+    aux_b["aux_compare_loss"].backward()
+    assert pol_b.mu_head.weight.grad is not None and pol_b.mu_head.bias.grad is not None
+    gb_w = pol_b.mu_head.weight.grad.detach().clone()
+    gb_b = pol_b.mu_head.bias.grad.detach().clone()
+
+    assert aux_a["n_used"] == aux_b["n_used"] > 0
+    assert aux_b["n_reconstructed_from_prefix"] == aux_b["n_used"]
+    assert aux_b["n_approx_state_mismatch"] == 0
+    assert abs(float(aux_a["aux_compare_loss"].item()) - float(aux_b["aux_compare_loss"].item())) < 1e-5
+    assert float((ga_w - gb_w).abs().max().item()) < 1e-5
+    assert float((ga_b - gb_b).abs().max().item()) < 1e-5
+
+
+def test_bug2a_legacy_no_prefix_rejection_shared_prefix_and_four_arch_modes() -> None:
+    """Verify legacy no-prefix fingerprint guard, shared CausalPrefixHistory, and all 4 arch modes."""
+    pol_a = _make_tiny_policy(seed=41, refresh=4)
+    pol_b = copy.deepcopy(pol_a).eval()
+    assert pol_b.ms_mem is not None
+    with torch.no_grad():
+        pol_b.ms_mem.in_proj.weight.mul_(-1.0)
+        pol_b.ms_mem.out_proj.weight.mul_(-1.0)
+
+    batch = PR.build(2, seed=4401, dims=(12, 5, 2, 2), family="standard_v2", quiet=True)
+    batch.c["dt"].fill_(2.0)
+    state = hflash_reset(batch, calm=True)
+
+    # 1. Shared CausalPrefixHistory across sibling MV jobs on the same unit
+    samples = generate_local_action_comparisons(
+        pol_a,
+        batch,
+        state,
+        horizon_phys_s=16.0,
+        prehistory_steps=8,
+        delta=0.20,
+        mvs_per_unit=2,
+        policy_version=0,
+        store_sim_snapshot=True,
+        seed=4401,
+    )
+    by_unit: dict[int, list[ActionComparisonSample]] = {}
+    for s in samples:
+        by_unit.setdefault(int(s.metadata["unit_idx"]), []).append(s)
+    assert any(len(v) >= 2 for v in by_unit.values())
+    for unit_list in by_unit.values():
+        if len(unit_list) >= 2:
+            assert unit_list[0].causal_prefix is not None
+            assert unit_list[0].causal_prefix is unit_list[1].causal_prefix
+
+    # 2. Legacy / stripped sample (causal_prefix=None) strict same-policy fingerprint enforcement
+    legacy_s = copy.deepcopy(samples[0])
+    legacy_s.causal_prefix = None
+    legacy_s.outcome_kind = "perturbation_wins"
+    legacy_s.winner_idx = 1
+    legacy_s.loser_idxs = (0, 2)
+
+    # Same policy A allowed when allow_legacy_same_policy=True, rejected when False
+    st_same, diag_same = reconstruct_fork_policy_state(
+        pol_a, legacy_s, allow_legacy_same_policy=True, return_diagnostics=True
+    )
+    assert st_same.tick == legacy_s.fork_tick
+    assert diag_same["reconstructed_from_prefix"] is False
+    assert diag_same["same_policy_verified"] is True
+    assert diag_same["approx_state_mismatch"] is False
+    with pytest.raises(ValueError, match="allow_legacy_same_policy=False"):
+        reconstruct_fork_policy_state(pol_a, legacy_s, allow_legacy_same_policy=False)
+
+    # Different policy B MUST raise ValueError in reconstruct, rejudge_sample, and compute_action_compare_aux_loss!
+    with pytest.raises(ValueError, match="mismatched policy weights"):
+        reconstruct_fork_policy_state(pol_b, legacy_s)
+    with pytest.raises(ValueError, match="mismatched policy weights"):
+        rejudge_sample(copy.deepcopy(legacy_s), pol_b, current_policy_version=1)
+    with pytest.raises(ValueError, match="mismatched policy weights"):
+        compute_action_compare_aux_loss(pol_b, [legacy_s], current_policy_version=1, max_version_lag=4)
+
+    # Explicit diagnostic opt-in allow_approx_state_mismatch=True emits quantified RuntimeWarning
+    with pytest.warns(RuntimeWarning, match="approx_state_mismatch"):
+        _st_mis, diag_mis = reconstruct_fork_policy_state(
+            pol_b, legacy_s, allow_approx_state_mismatch=True, return_diagnostics=True
+        )
+    assert diag_mis["approx_state_mismatch"] is True
+    assert diag_mis["stale_latent_linf"] > 0.0
+    assert diag_mis["stale_latent_l2"] > 0.0
+    assert diag_mis["warning"] is not None
+
+    with pytest.warns(RuntimeWarning, match="approx_state_mismatch"):
+        rj_mis = rejudge_sample(
+            copy.deepcopy(legacy_s),
+            pol_b,
+            current_policy_version=1,
+            allow_approx_state_mismatch=True,
+        )
+    assert rj_mis["approx_state_mismatch"] is True
+    assert rj_mis["warmup_error_warning"] is not None
+
+    with pytest.warns(RuntimeWarning, match="approx_state_mismatch"):
+        aux_mis = compute_action_compare_aux_loss(
+            pol_b,
+            [legacy_s],
+            current_policy_version=1,
+            max_version_lag=4,
+            allow_approx_state_mismatch=True,
+        )
+    assert aux_mis["n_approx_state_mismatch"] == 1
+    assert len(aux_mis["warmup_error_warnings"]) == 1
+
+    # 3. All 4 temporal_mode x pair_mem_mode combinations work cleanly end-to-end!
+    for tm in ("gru_ms", "gated_linear"):
+        for pm in ("fixed_stats", "learned_gated"):
+            torch.manual_seed(77)
+            cfg_m = M5Config(size="tiny", refresh=4, window=32, patch=8, temporal_mode=tm, pair_mem_mode=pm)
+            pol_m = M5Policy(cfg_m).eval()
+            torch.manual_seed(88)
+            pol_m2 = M5Policy(cfg_m).eval()
+            s_m = generate_local_action_comparisons(
+                pol_m,
+                batch,
+                state,
+                horizon_phys_s=16.0,
+                prehistory_steps=6,
+                delta=0.20,
+                mvs_per_unit=1,
+                policy_version=0,
+                store_sim_snapshot=True,
+                seed=4401,
+            )
+            assert len(s_m) == 2
+            # Self-rejudge parity (0 flips)
+            s_self = copy.deepcopy(s_m[0])
+            info_self = rejudge_sample(s_self, pol_m, current_policy_version=1)
+            assert info_self["flipped"] is False
+            # Cross-policy rejudge via prefix reconstruction
+            s_x = copy.deepcopy(s_m[0])
+            info_x = rejudge_sample(s_x, pol_m2, current_policy_version=2)
+            assert info_x["reconstructed_from_prefix"] is True
+            # Aux loss + backward under pol_m2 with exact 0.0 grad on non-diverging MVs
+            s_sup = copy.deepcopy(s_m[0])
+            s_sup.outcome_kind = "perturbation_wins"
+            s_sup.winner_idx = 1
+            s_sup.loser_idxs = (0, 2)
+            pol_m2.train()
+            pol_m2.zero_grad(set_to_none=True)
+            out_m = compute_action_compare_aux_loss(
+                pol_m2, [s_sup], current_policy_version=1, max_version_lag=4, return_mu=True
+            )
+            assert out_m["n_used"] == 1
+            out_m["aux_compare_loss"].backward()
+            mu_g = out_m["mu_cur_by_sample_idx"][0].grad
+            assert mu_g is not None
+            assert float(mu_g[~s_sup.diverging_mv_mask].abs().max().item()) == 0.0
+
+
+# ==============================================================================
+# Bug 2B: Bounded-Bracket Preference Loss (Zero Extrapolation Past Verified +/- delta)
+# ==============================================================================
+def test_bug2b_bounded_bracket_preference_loss_no_extrapolation_and_ticket0_curve() -> None:
+    """Verify bounded-bracket loss & gradient guarantees + exact Ticket 0 item 0 non-monotonic cost curve."""
+    div_mask = torch.tensor([False, True, False, False, False])
+    auth_mask = torch.ones((5,), dtype=torch.bool)
+    std_ref = torch.full((5,), 0.25, dtype=torch.float32)
+
+    a0 = torch.zeros((5,), dtype=torch.float32)
+    a_pos = a0.clone()
+    a_pos[1] = 0.2
+    a_neg = a0.clone()
+    a_neg[1] = -0.2
+    cands = torch.stack((a0, a_pos, a_neg), dim=0)
+
+    def _eval_loss_and_grad(mu_val: float, win_idx: int, lose_idxs: tuple[int, ...]) -> tuple[float, float, torch.Tensor]:
+        mu = torch.tensor([0.13, mu_val, -0.27, 0.41, -0.09], dtype=torch.float32, requires_grad=True)
+        loss, n_p, _ = compute_diverging_action_preference_loss(
+            mu, std_ref, cands, winner_idx=win_idx, loser_idxs=lose_idxs,
+            diverging_mv_mask=div_mask, auth_mask=auth_mask, beta_pref=2.0, margin=0.0,
+        )
+        assert n_p == len(lose_idxs)
+        loss.backward()
+        assert mu.grad is not None
+        # Exact 0.0 gradient on ALL non-diverging MVs!
+        assert float(mu.grad[~div_mask].abs().max().item()) == 0.0
+        return float(loss.item()), float(mu.grad[1].item()), mu.grad.detach().clone()
+
+    # 1. Winner = +0.2, losers = (0.0, -0.2), sigma = 0.25, beta = 2.0
+    l_neg, g_neg, _ = _eval_loss_and_grad(-0.2, 1, (0, 2))
+    l_zero, g_zero, _ = _eval_loss_and_grad(0.0, 1, (0, 2))
+    l_mid, g_mid, _ = _eval_loss_and_grad(0.1, 1, (0, 2))
+    l_pos, g_pos, _ = _eval_loss_and_grad(0.2, 1, (0, 2))
+    l_over_s, g_over_s, _ = _eval_loss_and_grad(0.25, 1, (0, 2))
+    l_over, g_over, _ = _eval_loss_and_grad(0.65, 1, (0, 2))
+
+    # Strict preference ordering inside bracket + STRICTLY WORSE to overshoot to +0.65!
+    assert l_pos < l_mid < l_zero < l_neg
+    assert l_over > l_pos
+    assert l_over_s > l_pos
+    # Pulls toward +0.2 for mu in (0, +0.2), pulls BACK to +0.2 for mu > +0.2!
+    assert g_neg < 0.0 and g_zero < 0.0 and g_mid < 0.0
+    assert g_pos == 0.0
+    assert g_over_s > 0.0 and g_over > 0.0
+
+    # Unique global minimum on [-1, 1] lies strictly inside [0.0, +0.2] (right at +0.2)!
+    grid = torch.linspace(-1.0, 1.0, 2001)
+    vals_pos = [_eval_loss_and_grad(float(g.item()), 1, (0, 2))[0] for g in grid]
+    mu_star_pos = float(grid[int(torch.tensor(vals_pos).argmin().item())].item())
+    assert 0.0 <= mu_star_pos <= 0.2001
+    assert mu_star_pos == pytest.approx(0.2, abs=1e-3)
+
+    # 2. Symmetric case: Winner = -0.2, losers = (0.0, +0.2)
+    ln_pos, gn_pos, _ = _eval_loss_and_grad(0.2, 2, (0, 1))
+    ln_zero, gn_zero, _ = _eval_loss_and_grad(0.0, 2, (0, 1))
+    ln_mid, gn_mid, _ = _eval_loss_and_grad(-0.1, 2, (0, 1))
+    ln_neg, gn_neg, _ = _eval_loss_and_grad(-0.2, 2, (0, 1))
+    ln_over, gn_over, _ = _eval_loss_and_grad(-0.65, 2, (0, 1))
+    assert ln_neg < ln_mid < ln_zero < ln_pos
+    assert ln_over > ln_neg
+    assert gn_zero > 0.0 and gn_mid > 0.0 and gn_neg == 0.0 and gn_over < 0.0
+    vals_neg = [_eval_loss_and_grad(float(g.item()), 2, (0, 1))[0] for g in grid]
+    mu_star_neg = float(grid[int(torch.tensor(vals_neg).argmin().item())].item())
+    assert -0.2001 <= mu_star_neg <= 0.0
+    assert mu_star_neg == pytest.approx(-0.2, abs=1e-3)
+
+    # 3. Original wins: Winner = 0.0, losers = (+0.2, -0.2)
+    lo_0, go_0, _ = _eval_loss_and_grad(0.0, 0, (1, 2))
+    lo_p2, go_p2, _ = _eval_loss_and_grad(0.2, 0, (1, 2))
+    lo_n2, go_n2, _ = _eval_loss_and_grad(-0.2, 0, (1, 2))
+    lo_p65, go_p65, _ = _eval_loss_and_grad(0.65, 0, (1, 2))
+    lo_n65, go_n65, _ = _eval_loss_and_grad(-0.65, 0, (1, 2))
+    assert lo_0 < lo_p2 < lo_p65
+    assert lo_0 < lo_n2 < lo_n65
+    assert lo_p2 == pytest.approx(lo_n2, rel=1e-6, abs=1e-6)
+    assert lo_p65 == pytest.approx(lo_n65, rel=1e-6, abs=1e-6)
+    assert go_0 == 0.0 and go_p2 > 0.0 and go_p65 > 0.0 and go_n2 < 0.0 and go_n65 < 0.0
+    vals_orig = [_eval_loss_and_grad(float(g.item()), 0, (1, 2))[0] for g in grid]
+    mu_star_orig = float(grid[int(torch.tensor(vals_orig).argmin().item())].item())
+    assert mu_star_orig == pytest.approx(0.0, abs=1e-3)
+
+    # 4. Finite-difference gradient verification (interior & overshoot points + exact 0.0 on non-diverging MVs)
+    eps_fd = 1e-4
+    for test_mu_val in (-0.2, 0.0, 0.1, 0.35, 0.65):
+        mu_base = torch.tensor([0.13, test_mu_val, -0.27, 0.41, -0.09], dtype=torch.float32, requires_grad=True)
+        lv, _, _ = compute_diverging_action_preference_loss(
+            mu_base, std_ref, cands, winner_idx=1, loser_idxs=(0, 2),
+            diverging_mv_mask=div_mask, auth_mask=auth_mask, beta_pref=2.0, margin=0.0,
+        )
+        lv.backward()
+        assert mu_base.grad is not None
+        for m_i in range(5):
+            e_vec = torch.zeros_like(mu_base.detach())
+            e_vec[m_i] = eps_fd
+            lp_fd, _, _ = compute_diverging_action_preference_loss(
+                mu_base.detach() + e_vec, std_ref, cands, winner_idx=1, loser_idxs=(0, 2),
+                diverging_mv_mask=div_mask, auth_mask=auth_mask, beta_pref=2.0, margin=0.0,
+            )
+            lm_fd, _, _ = compute_diverging_action_preference_loss(
+                mu_base.detach() - e_vec, std_ref, cands, winner_idx=1, loser_idxs=(0, 2),
+                diverging_mv_mask=div_mask, auth_mask=auth_mask, beta_pref=2.0, margin=0.0,
+            )
+            fd_g = float((lp_fd - lm_fd).item()) / (2.0 * eps_fd)
+            if m_i != 1:
+                assert float(mu_base.grad[m_i].item()) == 0.0
+                assert fd_g == 0.0
+            else:
+                assert float(mu_base.grad[m_i].item()) == pytest.approx(fd_g, rel=1e-3, abs=1e-3)
+
+    # 5. Exact Ticket 0 item 0 non-monotonic cost curve: deltas=(0.2, 0.5, 0.65) -> 4067.97 / 3823.47 / 4286.69!
+    torch.manual_seed(41)
+    pol_a = M5Policy(M5Config(size="tiny")).eval()
+    tcfg = M5TrainConfig(seed=5001, batch=8)
+    tk0 = sample_v50_ticket(0, tcfg)
+    batch0, state0, _ = build_hflash_batch_for_ticket(tk0, steps=256)
+
+    s0_multi = generate_local_action_comparisons(
+        pol_a,
+        batch0,
+        state0,
+        prehistory_steps=32,
+        prehistory_mode="pi",
+        prior_mode="full",
+        deltas=(0.2, 0.5, 0.65),
+        min_horizon_ticks=32,
+        max_horizon_ticks=32,
+        seed=123,
+        policy_version=0,
+        store_sim_snapshot=False,
+    )
+    item0_m = s0_multi[0]
+    pos_costs = {
+        round(o.action_delta_linf, 2): o.cum_phys_cost
+        for o in item0_m.branch_outcomes
+        if o.perturb_sign == +1
+    }
+    assert pos_costs[0.2] == pytest.approx(4067.97, abs=0.05)
+    assert pos_costs[0.5] == pytest.approx(3823.47, abs=0.05)
+    assert pos_costs[0.65] == pytest.approx(4286.69, abs=0.05)
+    assert pos_costs[0.65] > pos_costs[0.2] > pos_costs[0.5]
+
+    # Single-delta (+0.2 wins) sample on ticket 0 item 0: bounded loss MUST NEVER extrapolate to +0.65!
+    s0_single = generate_local_action_comparisons(
+        pol_a,
+        batch0,
+        state0,
+        prehistory_steps=32,
+        prehistory_mode="pi",
+        prior_mode="full",
+        delta=0.2,
+        min_horizon_ticks=32,
+        max_horizon_ticks=32,
+        seed=123,
+        policy_version=0,
+        store_sim_snapshot=False,
+    )
+    item0 = s0_single[0]
+    assert item0.winner_idx == 1  # +0.2 wins over 0.0 and -0.2
+    mv_j = int(torch.nonzero(item0.diverging_mv_mask, as_tuple=False)[0].item())
+    std_u = torch.full_like(item0.a_orig, 0.25)
+
+    mu_at_win = item0.a_candidates[1].clone().requires_grad_(True)
+    mu_at_065 = item0.a_orig.clone()
+    mu_at_065[mv_j] = (mu_at_065[mv_j] + 0.65).clamp(-1.0, 1.0)
+    mu_at_065.requires_grad_(True)
+
+    loss_at_win, _, _ = compute_diverging_action_preference_loss(
+        mu_at_win, std_u, item0.a_candidates, item0.winner_idx, item0.loser_idxs,
+        item0.diverging_mv_mask, item0.auth_mask_fork, beta_pref=2.0,
+    )
+    loss_at_065, _, _ = compute_diverging_action_preference_loss(
+        mu_at_065, std_u, item0.a_candidates, item0.winner_idx, item0.loser_idxs,
+        item0.diverging_mv_mask, item0.auth_mask_fork, beta_pref=2.0,
+    )
+    loss_at_065.backward()
+    assert float(loss_at_065.item()) > float(loss_at_win.item())
+    assert mu_at_065.grad is not None
+    # Gradient at +0.65 MUST pull BACK (positive grad -> negative descent step) toward +0.2!
+    assert float(mu_at_065.grad[mv_j].item()) > 0.0
+    assert float(mu_at_065.grad[~item0.diverging_mv_mask].abs().max().item()) == 0.0
