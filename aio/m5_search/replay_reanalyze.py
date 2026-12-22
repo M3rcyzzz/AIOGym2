@@ -22,6 +22,7 @@ import numpy as np
 import torch
 
 from aio.m4.core_v5 import M5Policy, M5State
+from aio.m4.temporal_v5 import LearnedPairState
 from aio.m4.obs_v2 import (
     ObsV2State,
     ObsV2Step,
@@ -465,6 +466,55 @@ def _select_m5_state_unit(st: M5State, unit_idx: int) -> M5State:
     return out
 
 
+def _is_cpu_f32_detached_m5_state(st: M5State) -> bool:
+    if st.cached_edge_proj is not None:
+        return False
+    for f in fields(M5State):
+        val = getattr(st, f.name)
+        if isinstance(val, torch.Tensor):
+            if val.device.type != "cpu" or val.dtype != torch.float32 or val.requires_grad:
+                return False
+        elif isinstance(val, LearnedPairState):
+            for t_lp in val.to_tuple():
+                if t_lp.device.type != "cpu" or t_lp.dtype != torch.float32 or t_lp.requires_grad:
+                    return False
+    return True
+
+
+def m5_state_to_cpu(st: M5State, *, clone: bool = True) -> M5State:
+    """Return a detached float32 CPU copy of `st` with `cached_edge_proj=None`."""
+    if (not clone) and _is_cpu_f32_detached_m5_state(st):
+        return st
+    return st._transform_fields(
+        lambda t: _tensor_to_cpu_f32(t, clone=clone),
+        edge_proj_fn=lambda _ep: None,
+        learned_pair_fn=lambda lp: LearnedPairState.from_tuple(
+            tuple(_tensor_to_cpu_f32(t, clone=clone) for t in lp.to_tuple())
+        ),
+    )
+
+
+def select_m5_state_unit_cpu(st: M5State, unit_idx: int) -> M5State:
+    """Slice 1 batch unit from `st` into a detached contiguous float32 CPU `M5State` (`cached_edge_proj=None`)."""
+    b_sz = int(st.du_ring.shape[0])
+    i_norm = unit_idx if unit_idx >= 0 else b_sz + unit_idx
+    if i_norm < 0 or i_norm >= b_sz:
+        raise IndexError(f"select_m5_state_unit_cpu index {unit_idx} out of bounds for batch size {b_sz}")
+    sl = slice(i_norm, i_norm + 1)
+
+    def _sel(t: torch.Tensor) -> torch.Tensor:
+        s = t[sl].detach()
+        if s.device.type == "cpu" and s.dtype == torch.float32:
+            return s.clone(memory_format=torch.contiguous_format)
+        return s.to(device="cpu", dtype=torch.float32).contiguous()
+
+    return st._transform_fields(
+        _sel,
+        edge_proj_fn=lambda _ep: None,
+        learned_pair_fn=lambda lp: LearnedPairState.from_tuple(tuple(_sel(t) for t in lp.to_tuple())),
+    )
+
+
 # ==============================================================================
 # Replay Record (`SearchReplayItem`)
 # ==============================================================================
@@ -504,6 +554,7 @@ class SearchReplayItem:
     sim_state_unit: Optional[SimState] = None
     obs_state_unit: Optional[ObsV2State] = None
     prev_req_unit: Optional[torch.Tensor] = None
+    init_m5_state: Optional[M5State] = None
     fork_tick: int = 0
     unpaired_obs: bool = False
     domain: str = "hflash_linear"
@@ -583,6 +634,14 @@ class SearchReplayItem:
 
         if self.obs_state_unit is not None:
             self.obs_state_unit = obs_v2_state_to(self.obs_state_unit, "cpu", clone=do_copy)
+
+        if self.init_m5_state is not None:
+            if int(self.init_m5_state.du_ring.shape[0]) != 1:
+                raise ValueError(
+                    f"SearchReplayItem.init_m5_state must have batch size 1, got "
+                    f"{int(self.init_m5_state.du_ring.shape[0])}"
+                )
+            self.init_m5_state = m5_state_to_cpu(self.init_m5_state, clone=do_copy)
 
         self.dt = float(self.dt)
         self.sample_confidence = float(self.sample_confidence) if math.isfinite(float(self.sample_confidence)) else 0.0
@@ -676,6 +735,8 @@ class SearchReplayItem:
             c_keys,
             has_mech,
             self.obs_state_unit is not None,
+            self.init_m5_state is not None,
+            bool(self.init_m5_state.has_ctx) if self.init_m5_state is not None else False,
             int(len(self.obs_prefix)),
             int(self.prefix_exec_actions.shape[0]),
             int(self.elite_macro.shape[0]),
@@ -694,32 +755,57 @@ class PreparedPrefixGroup:
     obs_full: ObsV2Step
     prior: torch.Tensor
     dt: torch.Tensor
+    init_m5_state: Optional[M5State] = None
+
+
+def _prefix_group_key(
+    item: SearchReplayItem,
+    refresh_cadence: Optional[int],
+) -> tuple[int, bool, bool, int]:
+    """Group key guaranteeing identical `(prefix_len, has_init, has_ctx, refresh_phase)` for exact batching."""
+    plen = len(item.obs_prefix)
+    st = item.init_m5_state
+    if st is None:
+        return (plen, False, False, 0)
+    tick_val = int(st.tick)
+    tick_key = (tick_val % max(1, int(refresh_cadence))) if refresh_cadence is not None else tick_val
+    return (plen, True, bool(st.has_ctx), tick_key)
 
 
 def prepare_obs_prefix_groups(
     items: Sequence[SearchReplayItem],
     *,
     device: Union[str, torch.device],
-) -> dict[int, PreparedPrefixGroup]:
-    """Group shape-homogeneous `items` by `len(obs_prefix)` and upload each full sequence ONCE to `device`."""
+    refresh_cadence: Optional[int] = None,
+) -> dict[tuple[int, bool, bool, int], PreparedPrefixGroup]:
+    """Group shape-homogeneous `items` by `(len(obs_prefix), init_m5_state phase)` and upload ONCE to `device`."""
     if not items:
         return {}
     dev = torch.device(device)
-    raw_groups: dict[int, list[int]] = {}
+    raw_groups: dict[tuple[int, bool, bool, int], list[int]] = {}
     for idx, it in enumerate(items):
-        raw_groups.setdefault(len(it.obs_prefix), []).append(idx)
+        raw_groups.setdefault(_prefix_group_key(it, refresh_cadence), []).append(idx)
 
-    prepared: dict[int, PreparedPrefixGroup] = {}
-    for plen, idxs in raw_groups.items():
+    prepared: dict[tuple[int, bool, bool, int], PreparedPrefixGroup] = {}
+    for g_key, idxs in raw_groups.items():
+        plen, has_init, _has_ctx, _tick_key = g_key
         obs_full = cat_obs_v2_steps([items[i].get_obs_full_seq_cpu() for i in idxs], device=dev)
         prior_b = torch.stack([items[i].prior for i in idxs], dim=0).to(device=dev, dtype=torch.float32)
         dt_b = torch.tensor([items[i].dt for i in idxs], device=dev, dtype=torch.float32)
-        prepared[plen] = PreparedPrefixGroup(
+        init_st_dev: Optional[M5State] = None
+        if has_init:
+            init_units = [items[i].init_m5_state for i in idxs]
+            assert all(st is not None for st in init_units)
+            init_st_cpu = M5State.cat_batch(init_units, dim=0, strict_tick=False)  # type: ignore[arg-type]
+            init_st_dev = init_st_cpu.to(device=dev)
+            init_st_dev.cached_edge_proj = None
+        prepared[g_key] = PreparedPrefixGroup(
             prefix_len=plen,
             idxs=idxs,
             obs_full=obs_full,
             prior=prior_b,
             dt=dt_b,
+            init_m5_state=init_st_dev,
         )
     return prepared
 
@@ -734,34 +820,49 @@ def reconstruct_m5_states_for_items(
 ) -> list[M5State]:
     """Reconstruct exact zero-staleness `M5State` at fork tick `t_f` (BEFORE stepping `t_f`).
 
-    Groups items by `(ncv, nmv, len(obs_prefix))` so prefix replays run fully vectorized
-    through `policy.forward_sequence` under `torch.no_grad()`.
+    Starts each item from `item.init_m5_state` when present (preserving long-horizon recurrent
+    memory across ticks `> max_prefix_len`) or zero-init `policy.init_state(...)` otherwise,
+    grouping items by `(ncv, nmv, len(obs_prefix), has_init, has_ctx, tick % refresh)` so prefix
+    replays run fully vectorized through `policy.forward_sequence` under `torch.no_grad()`.
     """
     if not items:
         return []
     dev = torch.device(device)
     ac_type = dev.type if dev.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
     ac_enabled = bool(use_bf16 and dev.type == "cuda")
+    refresh_cadence = max(1, int(policy.cfg.refresh))
 
     out_states: list[Optional[M5State]] = [None] * len(items)
-    groups: dict[tuple[int, int, int], list[int]] = {}
+    groups: dict[tuple[int, int, int, bool, bool, int], list[int]] = {}
     for idx, it in enumerate(items):
         plen = len(it.obs_prefix)
         if plen <= 0:
-            out_states[idx] = policy.init_state(1, it.ncv, it.nmv, device=dev)
+            if it.init_m5_state is not None:
+                u_st = it.init_m5_state.detach().to(device=dev).clone()
+                u_st.cached_edge_proj = None
+                out_states[idx] = u_st
+            else:
+                out_states[idx] = policy.init_state(1, it.ncv, it.nmv, device=dev)
         else:
-            groups.setdefault((it.ncv, it.nmv, plen), []).append(idx)
+            _plen, has_init, has_ctx, tick_mod = _prefix_group_key(it, refresh_cadence)
+            groups.setdefault((it.ncv, it.nmv, plen, has_init, has_ctx, tick_mod), []).append(idx)
 
     if groups:
         was_training = policy.training
         policy.eval()
         try:
-            for (ncv, nmv, plen), idxs in groups.items():
+            for (ncv, nmv, plen, has_init, _has_ctx, _tick_mod), idxs in groups.items():
                 seqs = [_slice_obs_v2_time(items[i].get_obs_full_seq_cpu(), 0, plen) for i in idxs]
                 obs_seq_b = cat_obs_v2_steps(seqs, device=dev)
                 prior_b = torch.stack([items[i].prior for i in idxs], dim=0).to(device=dev, dtype=torch.float32)
                 dt_b = torch.tensor([items[i].dt for i in idxs], device=dev, dtype=torch.float32)
-                init_st = policy.init_state(len(idxs), ncv, nmv, device=dev)
+                if has_init:
+                    init_units = [items[i].init_m5_state for i in idxs]
+                    assert all(st is not None for st in init_units)
+                    init_st = M5State.cat_batch(init_units, dim=0, strict_tick=False).to(device=dev)  # type: ignore[arg-type]
+                    init_st.cached_edge_proj = None
+                else:
+                    init_st = policy.init_state(len(idxs), ncv, nmv, device=dev)
                 with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
                     _mu_pre, _ls_pre, end_st = policy.forward_sequence(
                         obs_seq_b,
@@ -770,7 +871,10 @@ def reconstruct_m5_states_for_items(
                         init_state=init_st,
                     )
                 for loc_j, orig_i in enumerate(idxs):
-                    out_states[orig_i] = _select_m5_state_unit(end_st, loc_j)
+                    u_st = _select_m5_state_unit(end_st, loc_j)
+                    st_init_i = items[orig_i].init_m5_state
+                    u_st.tick = (int(st_init_i.tick) if st_init_i is not None else 0) + plen
+                    out_states[orig_i] = u_st
         finally:
             policy.train(was_training)
 
@@ -786,12 +890,14 @@ def forward_items_with_prefix_grad(
     device: Union[str, torch.device],
     use_bf16: bool = False,
     prefix_grad_len: int = 16,
-    prepared_groups: Optional[Mapping[int, PreparedPrefixGroup]] = None,
+    prepared_groups: Optional[Mapping[Any, PreparedPrefixGroup]] = None,
 ) -> list[tuple[list[int], torch.Tensor, M5State, ObsV2Step]]:
     """Replay causal prefixes with detached warmup + differentiable tail through `obs_v2_at_fork`.
 
     All `items` MUST share the same `(ncv, nmv)` shape.
     For each item with prefix length `L`:
+      - Starts from `item.init_m5_state` when present (preserving exact long-horizon recurrent
+        memory across ticks `> max_prefix_len`), or zero-init `policy.init_state(...)` otherwise.
       - Early prefix `0 .. L - g - 1` (`g = min(L, prefix_grad_len)`) runs under `torch.no_grad()`
         to produce an exact, gauge-consistent detached `M5State` at `t_f - g`.
       - Differentiable tail `obs_prefix[L - g :] + [obs_v2_at_fork]` (length `g + 1`) runs
@@ -800,8 +906,8 @@ def forward_items_with_prefix_grad(
         from the fork-tick prediction!
 
     When `prepared_groups` (from `prepare_obs_prefix_groups`) is provided, reuses the
-    already-stacked & device-uploaded `(obs_full, prior, dt)` tensors directly with ZERO
-    duplicate CPU stacking or H2D transfers.
+    already-stacked & device-uploaded `(obs_full, prior, dt, init_m5_state)` tensors directly
+    with ZERO duplicate CPU stacking or H2D transfers.
 
     Returns:
         List of subgroup tuples `(item_indices, mu_fork, st_after_fork, obs_fork_batched)`
@@ -827,22 +933,28 @@ def forward_items_with_prefix_grad(
     groups = (
         prepared_groups
         if prepared_groups is not None
-        else prepare_obs_prefix_groups(items, device=dev)
+        else prepare_obs_prefix_groups(items, device=dev, refresh_cadence=refresh_cadence)
     )
 
-    # 1. Detached early-prefix warmup per `plen` group (reusing already-uploaded GPU tensors!)
-    st_by_plen: dict[int, M5State] = {}
-    tail_groups: dict[tuple[int, bool, int], list[PreparedPrefixGroup]] = {}
+    # 1. Detached early-prefix warmup per group (reusing already-uploaded GPU tensors!)
+    st_by_key: dict[Any, M5State] = {}
+    tail_groups: dict[tuple[int, bool, int], list[tuple[Any, PreparedPrefixGroup]]] = {}
 
-    for plen, grp in groups.items():
+    for g_key, grp in groups.items():
+        plen = int(grp.prefix_len)
         g_len = min(plen, p_grad)
         e_len = plen - g_len
+        init_st_e = (
+            grp.init_m5_state.detach()
+            if grp.init_m5_state is not None
+            else policy.init_state(len(grp.idxs), ncv, nmv, device=dev)
+        )
         if e_len <= 0:
-            st_e = policy.init_state(len(grp.idxs), ncv, nmv, device=dev)
+            st_e = init_st_e.clone() if grp.init_m5_state is not None else init_st_e
+            st_e.cached_edge_proj = None
         else:
             with torch.no_grad():
                 obs_seq_e = _slice_obs_v2_time(grp.obs_full, 0, e_len)
-                init_st_e = policy.init_state(len(grp.idxs), ncv, nmv, device=dev)
                 with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
                     _mu_e, _ls_e, end_st_e = policy.forward_sequence(
                         obs_seq_e,
@@ -852,31 +964,31 @@ def forward_items_with_prefix_grad(
                     )
             st_e = end_st_e.detach()
             st_e.cached_edge_proj = None
-        st_by_plen[plen] = st_e
-        key = (g_len, bool(st_e.has_ctx), int(st_e.tick) % refresh_cadence)
-        tail_groups.setdefault(key, []).append(grp)
+        st_by_key[g_key] = st_e
+        tail_key = (g_len, bool(st_e.has_ctx), int(st_e.tick) % refresh_cadence)
+        tail_groups.setdefault(tail_key, []).append((g_key, grp))
 
     # 2. Differentiable suffix + fork tick grouped by (g_len, has_ctx, tick % refresh)
     results: list[tuple[list[int], torch.Tensor, M5State, ObsV2Step]] = []
-    for (g_len, _has_ctx, _tick_mod), grp_list in tail_groups.items():
-        if len(grp_list) == 1:
-            g0 = grp_list[0]
+    for (g_len, _has_ctx, _tick_mod), entry_list in tail_groups.items():
+        if len(entry_list) == 1:
+            gk0, g0 = entry_list[0]
             idxs = list(g0.idxs)
             e0 = g0.prefix_len - g_len
             obs_tail_b = _slice_obs_v2_time(g0.obs_full, e0, g0.prefix_len + 1, contiguous=(e0 > 0))
             prior_g = g0.prior
             dt_g = g0.dt
-            st_in_g = st_by_plen[g0.prefix_len]
+            st_in_g = st_by_key[gk0]
         else:
-            idxs = [orig_i for g in grp_list for orig_i in g.idxs]
+            idxs = [orig_i for _gk, g in entry_list for orig_i in g.idxs]
             obs_tail_b = cat_obs_v2_steps(
-                [_slice_obs_v2_time(g.obs_full, g.prefix_len - g_len, g.prefix_len + 1) for g in grp_list],
+                [_slice_obs_v2_time(g.obs_full, g.prefix_len - g_len, g.prefix_len + 1) for _gk, g in entry_list],
                 device=dev,
             )
-            prior_g = torch.cat([g.prior for g in grp_list], dim=0)
-            dt_g = torch.cat([g.dt for g in grp_list], dim=0)
+            prior_g = torch.cat([g.prior for _gk, g in entry_list], dim=0)
+            dt_g = torch.cat([g.dt for _gk, g in entry_list], dim=0)
             st_in_g = M5State.cat_batch(
-                [st_by_plen[g.prefix_len] for g in grp_list],
+                [st_by_key[gk] for gk, _g in entry_list],
                 dim=0,
                 strict_tick=False,
             )
@@ -1556,6 +1668,8 @@ __all__ = [
     "select_obs_v2_state",
     "obs_v2_state_to",
     "cat_obs_v2_states",
+    "m5_state_to_cpu",
+    "select_m5_state_unit_cpu",
     "reconstruct_m5_states_for_items",
     "forward_items_with_prefix_grad",
     "invoke_search_at_fork",

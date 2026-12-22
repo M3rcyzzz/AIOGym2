@@ -110,7 +110,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         dest="episode_steps",
         type=int,
         default=192,
-        help="Closed-loop rollout ticks per collected episode (default: 192)",
+        help="Closed-loop rollout ticks per collected segment/episode (default: 192)",
+    )
+    ap.add_argument(
+        "--stream-segments",
+        type=int,
+        default=1,
+        help="Number of consecutive episode_steps segments per persistent streaming episode (e.g. 4 x 192 = 768 ticks)",
+    )
+    ap.add_argument(
+        "--stream-pool-size",
+        type=int,
+        default=4,
+        help="Round-robin pool size of persistent CPU-parked multi-segment streaming episodes",
     )
     ap.add_argument("--max-prehistory", type=int, default=96, help="Maximum warm handover prehistory ticks")
     ap.add_argument(
@@ -151,7 +163,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--shift-decay-rho", type=float, default=0.85, help="Exponential decay factor rho for persistent shift search")
     ap.add_argument("--shift-len", type=int, default=12, help="Persistent shift horizon length L_shift in ticks")
-    ap.add_argument("--guided-rollout-prob", type=float, default=0.75, help="Probability an episode executes search-guided persistent shift rollout")
+    ap.add_argument("--guided-rollout-prob", type=float, default=0.75, help="Probability an episode executes search-guided persistent shift rollout on seg 0")
+    ap.add_argument(
+        "--late-segment-guided-prob",
+        type=float,
+        default=0.0,
+        help="Probability of search-guided trajectory override on late segments seg_idx >= 1 (default: 0.0 = 100%% pure student side-branch DAgger)",
+    )
     ap.add_argument(
         "--belief-grad-proposal",
         "--use-belief-grad-proposal",
@@ -285,6 +303,8 @@ def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConf
         max_batch_comp=int(args.max_batch_comp),
         max_batch_mother=int(args.max_batch_mother),
         episode_steps=int(args.episode_steps),
+        stream_segments=int(args.stream_segments),
+        stream_pool_size=int(args.stream_pool_size),
         max_prehistory=int(args.max_prehistory),
         use_work_order=bool(args.use_work_order),
         use_mother_graph=bool(args.use_mother_graph),
@@ -302,6 +322,7 @@ def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConf
         shift_decay_rho=float(args.shift_decay_rho),
         shift_len=int(args.shift_len),
         guided_rollout_prob=float(args.guided_rollout_prob),
+        late_segment_guided_prob=float(args.late_segment_guided_prob),
         use_belief_grad_proposal=bool(args.use_belief_grad_proposal),
         diff_grad_horizon=int(args.diff_grad_horizon),
         diff_n_grad_steps=int(args.diff_n_grad_steps),

@@ -107,6 +107,7 @@ from hflash.core.types import (
     FAULT_STICK,
     HORIZON,
     L_FAIL,
+    NSEG,
     ProcessBatch,
     SimState,
 )
@@ -606,7 +607,7 @@ def _build_work_order_recipe(ticket: M5Ticket, *, steps: int) -> WorkOrderRecipe
         slow_sensor_period_s_range=(20.0, 90.0),
         plan_steps=int(steps),
         handover_tick=int(ticket.prehistory_steps),
-        fixed_nseg=min(8, max(2, (int(ticket.prehistory_steps) + int(steps)) // 80 + 2)),
+        fixed_nseg=min(NSEG, max(2, (int(ticket.prehistory_steps) + int(steps)) // 80 + 2)),
         paired_diagnostic=False,
         expose_role_to_policy=True,
     )
@@ -622,7 +623,7 @@ def build_hflash_batch_for_ticket(
     handover_tick = int(ticket.prehistory_steps)
     control_horizon = int(steps)
     total_h = handover_tick + control_horizon
-    nseg = 1 if ticket.quiet else min(8, max(4, total_h // 80 + 2))
+    nseg = 1 if ticket.quiet else min(NSEG, max(4, total_h // 80 + 2))
     build_dev = "cpu"  # Always construct cleanly on CPU, then transfer/pin to target device
     eff_phase_mode = "legacy" if (ticket.quiet or ticket.domain != "hflash_linear") else "five_regime"
 
