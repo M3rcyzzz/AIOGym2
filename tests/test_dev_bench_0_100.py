@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import json
 import math
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
 
+import aio.m4.dev_diag_720 as dev_diag_720
 from aio.m4.dev_diag_720 import (
     BLIND_PRIMARY_ARMS,
     DEFAULT_SUITE_ORDER,
@@ -18,9 +21,8 @@ from aio.m4.dev_diag_720 import (
     get_dev_bench_refs_summary,
     load_dev_bench_refs,
     score_dev_report_0_100,
-    score_suite_losses_0_100,
 )
-from hflash.bench.scale import FrozenScale, dumps_strict, smooth_negative_floor
+from hflash.bench.scale import FrozenScale, dumps_strict
 from hflash.bench.suites import SUITES as HFLASH_BENCH_SUITES
 from hflash.control.oracle import compute_batch_sha256
 from monitoring import train_status as ts
@@ -219,6 +221,7 @@ def test_exact_parity_with_hflash_bench_scoring_and_clamping() -> None:
         assert 0.0 < omni_sc["bench_score"] < 100.0
 
     # 4) Catastrophic worse-than-Hold clamping matches hflash.bench.scale.smooth_negative_floor identically
+    #    and preserves meaningful negative scores down to -100 without clamping to 0.
     lin_ref = refs["modes"]["full_720"]["suites"]["dev-linear-12x5"]
     huge_losses = [500.0] * len(lin_ref["hold_losses"])
     fs_lin = FrozenScale.from_anchors(lin_ref["hold_losses"], lin_ref["oracle_losses"], suite="dev-linear-12x5")
@@ -231,27 +234,99 @@ def test_exact_parity_with_hflash_bench_scoring_and_clamping() -> None:
     cat_sc = score_dev_report_0_100(cat_rep, refs=refs)
     assert cat_sc["suite_bench_scores"]["dev-linear-12x5"] == pytest.approx(expected_cat, abs=1e-3)
     assert -100.0 <= cat_sc["suite_bench_scores"]["dev-linear-12x5"] < 0.0
+    assert -100.0 <= cat_sc["bench_score"] < 0.0
 
-    # 5) Suite-level retroactive scoring obeys Hold -> 0.0, Oracle -> 100.0, smooth negative clamping, and RAW_ONLY
-    m720 = refs["modes"]["full_720"]
-    hold_sl = {s: m720["suites"][s]["hold_mean_loss"] for s in DEFAULT_SUITE_ORDER}
-    orac_sl = {s: m720["suites"][s]["oracle_mean_loss"] for s in DEFAULT_SUITE_ORDER}
-    assert score_suite_losses_0_100(hold_sl, steps=720, n_scale=1.0, refs=refs)["bench_score"] == pytest.approx(0.0, abs=1e-6)
-    assert score_suite_losses_0_100(orac_sl, steps=720, n_scale=1.0, refs=refs)["bench_score"] == pytest.approx(100.0, abs=1e-6)
-    bad_sl = {"dev-linear-12x5": 500.0, "dev-mech-train6": 500.0}
-    bad_res = score_suite_losses_0_100(bad_sl, steps=720, n_scale=1.0, refs=refs)
-    assert bad_res["suite_bench_scores"]["dev-mech-train6"] is None
-    assert bad_res["suite_bench_status"]["dev-mech-train6"] == "raw_only"
-    h_lin = m720["suites"]["dev-linear-12x5"]["hold_mean_loss"]
-    o_lin = m720["suites"]["dev-linear-12x5"]["oracle_mean_loss"]
-    tf_lin = max(0.1 * (h_lin - o_lin), m720["suites"]["dev-linear-12x5"]["tau_floor"], 1e-9)
-    exp_s = float(smooth_negative_floor(np.asarray([100.0 * (h_lin - 500.0) / max(h_lin - o_lin, tf_lin)]))[0])
-    assert bad_res["suite_bench_scores"]["dev-linear-12x5"] == pytest.approx(exp_s, abs=1e-3)
+    # Stdlib per-unit scorer and compact unit_scored_losses path preserve negative scores accurately
+    stdlib_cat = ts._score_dev_report_per_unit_stdlib(cat_rep, refs=refs)
+    assert stdlib_cat == pytest.approx(round(cat_sc["bench_score"], 2), abs=0.01)
+    assert -100.0 <= stdlib_cat < 0.0
+    usl_cat = ts._extract_unit_losses_payload(cat_rep)
+    assert usl_cat is not None
+    pt_cat = ts._extract_eval_point({"step": 100, "mode": "full_720", "unit_scored_losses": usl_cat, "safe_pct": 83.33})
+    assert pt_cat is not None
+    assert pt_cat["bench_score"] == pytest.approx(stdlib_cat, abs=0.01)
+    assert pt_cat["bench_score"] < 0.0
+    assert "unit_scored_losses" not in pt_cat
 
 
-def test_retroactive_train_status_conversion_and_payload_budget(tmp_path: Path) -> None:
-    refs = load_dev_bench_refs()
-    # Real-format legacy eval_history.jsonl records from G4 60M (NO bench_score field, only suite_losses + suite_safe_pct)
+def test_issue_603_no_suite_mean_backfill_and_exact_per_unit_recovery(tmp_path: Path) -> None:
+    """Issue #603 regression: suite-mean backfill is completely removed; only exact per-unit reports score."""
+    # Suite-mean approximate scorers must not exist anywhere in production modules
+    assert not hasattr(dev_diag_720, "score_suite_losses_0_100")
+    assert "score_suite_losses_0_100" not in dev_diag_720.__all__
+    assert not hasattr(ts, "_retro_bench_score_from_suite_losses")
+
+    refs = ts._load_dev_bench_refs()
+    assert refs is not None
+
+    # 1) Exact Issue #603 repro: suite_losses for omniplan & static_mpc in BOTH screen_384 & full_720
+    #    MUST yield bench_score=None (NEVER 77.23 / 80.03 / 66.05 / 51.19!) while preserving raw mean_loss / safe_pct.
+    expected_exact = {
+        ("screen_384", "omniplan"): 44.49,
+        ("screen_384", "static_mpc"): 71.88,
+        ("full_720", "omniplan"): 58.01,
+        ("full_720", "static_mpc"): 57.82,
+    }
+    for mode, ref in refs["modes"].items():
+        steps = int(ref["steps"])
+        n_scale = float(ref["n_scale"])
+        for model in ("omniplan", "static_mpc"):
+            losses = {k: round(s[model + "_mean_loss"], 4) for k, s in ref["suites"].items()}
+            safes = {k: round(s[model + "_safe_pct"], 2) for k, s in ref["suites"].items()}
+
+            # (a) Suite-mean-only record (exact Issue #603 snippet) -> bench_score MUST be None!
+            pt_suite_only = ts._extract_eval_point(
+                dict(step=1, mode=mode, steps=steps, n_scale=n_scale, suite_losses=losses, suite_safe_pct=safes)
+            )
+            assert pt_suite_only is not None
+            assert pt_suite_only["bench_score"] is None
+            assert pt_suite_only["mode"] == ("full_720" if mode == "full_720" else "screen")
+            assert pt_suite_only["mean_loss"] == pytest.approx(sum(losses.values()) / len(losses), abs=1e-2)
+            assert pt_suite_only["safe_pct"] == pytest.approx(sum(safes.values()) / len(safes), abs=1e-2)
+            assert "suite_losses" not in pt_suite_only
+
+            # Exact minimal snippet without suite_safe_pct also preserves raw record with bench_score=None
+            pt_min = ts._extract_eval_point(dict(step=1, mode=mode, suite_losses=losses))
+            assert pt_min is not None
+            assert pt_min["bench_score"] is None
+            assert pt_min["mean_loss"] is not None
+
+            # (b) Exact per-unit full report AND compact unit_scored_losses recover exact 44.49 / 71.88 / 58.01 / 57.82
+            rep = _make_fake_dev_report_from_refs(
+                ref, steps=steps, n_scale=n_scale, loss_key=f"{model}_losses", safe_key=f"{model}_safe_pct"
+            )
+            pt_report = ts._extract_eval_point(dict(step=1, mode=mode, report=rep, safe_pct=ref["summary"][f"{model}_safe_pct"]))
+            assert pt_report is not None
+            assert pt_report["bench_score"] == pytest.approx(expected_exact[(mode, model)], abs=0.01)
+
+            usl = ts._extract_unit_losses_payload(rep)
+            assert usl is not None
+            pt_usl = ts._extract_eval_point(
+                dict(step=1, mode=mode, unit_scored_losses=usl, safe_pct=ref["summary"][f"{model}_safe_pct"])
+            )
+            assert pt_usl is not None
+            assert pt_usl["bench_score"] == pytest.approx(expected_exact[(mode, model)], abs=0.01)
+            assert "unit_scored_losses" not in pt_usl
+
+    # 2) End-to-end remote probe (Colab + Linux worker) with pre-#602 legacy eval_history.jsonl (suite_losses only)
+    #    AND eval_full_720_step100.json (per-unit report, NO bench_score) + best_full720_eval.json (NO report, NO bench_score):
+    #    - screen @ step 75 (suite_losses only) MUST keep bench_score=None while preserving safe_pct / mean_loss
+    #    - full_720 @ step 100 MUST recover exact 58.01 via compact remote unit_scored_losses (not clobbered by best_full720_eval.json!)
+    #    - final train-status.json strips unit_scored_losses & suite_losses and stays strictly < 150 KB.
+    now = 1_797_950_000.0
+    runs_root = tmp_path / "runs"
+    rd = runs_root / "m5_search_v2_large60m_s5001"
+    rd.mkdir(parents=True)
+    (rd / "config.json").write_text(
+        json.dumps({"model_name": "AIO M.5.60M", "m5_cfg": {"size": "large"}, "train_cfg": {"iters": 400, "seed": 5001}}),
+        encoding="utf-8",
+    )
+    (rd / "metrics.jsonl").write_text(
+        json.dumps({"step": 100, "iter": 100, "mean_raw_op": 60.0, "distill_loss": 0.4, "trip_rate": 0.0, "step_s": 50.0, "elapsed_s": 5000.0}) + "\n",
+        encoding="utf-8",
+    )
+    scr_losses = {k: round(s["omniplan_mean_loss"], 4) for k, s in refs["modes"]["screen_384"]["suites"].items()}
+    full_losses = {k: round(s["omniplan_mean_loss"], 4) for k, s in refs["modes"]["full_720"]["suites"].items()}
     g4_screen_75 = {
         "step": 75,
         "mode": "screen",
@@ -261,18 +336,10 @@ def test_retroactive_train_status_conversion_and_payload_budget(tmp_path: Path) 
         "mean_loss": 48.431,
         "mean_in_band_pct": 57.44,
         "mean_safe_pct": 100.0,
-        "suite_losses": {
-            "dev-linear-12x5": 41.2434,
-            "dev-linear-24x10": 29.6372,
-            "dev-linear-48x20": 19.7347,
-            "dev-wired-normal-12x5": 65.1363,
-            "dev-fault-12x5": 69.4028,
-            "dev-mech-train6": 12.7793,
-            "dev-blind-12x5": 101.0802,
-        },
+        "suite_losses": scr_losses,
         "suite_safe_pct": {s: 100.0 for s in DEFAULT_SUITE_ORDER},
     }
-    g4_full_100 = {
+    g4_full_100_legacy = {
         "step": 100,
         "mode": "full_720",
         "steps": 720,
@@ -281,49 +348,101 @@ def test_retroactive_train_status_conversion_and_payload_budget(tmp_path: Path) 
         "mean_loss": 79.033,
         "mean_in_band_pct": 51.17,
         "mean_safe_pct": 97.62,
-        "suite_losses": {
-            "dev-linear-12x5": 63.7164,
-            "dev-linear-24x10": 41.2096,
-            "dev-linear-48x20": 60.4313,
-            "dev-wired-normal-12x5": 94.7047,
-            "dev-fault-12x5": 93.9696,
-            "dev-mech-train6": 80.2681,
-            "dev-blind-12x5": 118.9298,
-        },
+        "suite_losses": full_losses,
         "suite_safe_pct": {s: (83.33 if s == "dev-mech-train6" else 100.0) for s in DEFAULT_SUITE_ORDER},
     }
+    (rd / "eval_history.jsonl").write_text(
+        json.dumps(g4_screen_75) + "\n" + json.dumps(g4_full_100_legacy) + "\n",
+        encoding="utf-8",
+    )
+    omni_full_rep = _make_fake_dev_report_from_refs(
+        refs["modes"]["full_720"], steps=720, n_scale=1.0, loss_key="omniplan_losses", safe_key="omniplan_safe_pct"
+    )
+    (rd / "eval_full_720_step100.json").write_text(
+        json.dumps({"step": 100, "dev_eval": g4_full_100_legacy, "report": omni_full_rep}),
+        encoding="utf-8",
+    )
+    # best_full720_eval.json lacks report & bench_score; must NOT clobber unit_scored_losses from eval_full_720_step100.json!
+    (rd / "best_full720_eval.json").write_text(
+        json.dumps({"step": 100, "dev_eval": g4_full_100_legacy}),
+        encoding="utf-8",
+    )
+    (rd / "best_eval.json").write_text(
+        json.dumps({"step": 75, "dev_eval": g4_screen_75}),
+        encoding="utf-8",
+    )
 
-    # Simulate an older remote probe returning eval_curve WITHOUT bench_score alongside raw eval_rows WITH suite_losses
-    rec = {
-        "job": "m5_search_v2_large60m_s5001",
-        "spec": {"cmd": ["python3", "scripts/train_m5_search.py", "--size", "large", "--iters", "400"], "started": 1_797_940_000},
-        "running": True,
-        "proc_started": 1_797_940_000,
-        "metrics_mtime": 1_797_949_990,
-        "metrics": [{"step": 100, "iter": 100, "mean_raw_op": 60.0, "distill_loss": 0.4, "trip_rate": 0.0, "step_s": 50.0, "elapsed_s": 5000.0}],
-        "train_curve": [{"step": 100, "op_cost": 60.0, "op_ema": 60.0, "loss_total": 0.4, "trip_rate": 0.0, "step_s": 50.0}],
-        "eval_curve": [
-            {"step": 75, "mode": "screen", "dev_score": -3.1245, "mean_loss": 48.431, "mean_in_band_pct": 57.44, "mean_safe_pct": 100.0},
-            {"step": 100, "mode": "full_720", "dev_score": -3.8687, "mean_loss": 79.033, "mean_in_band_pct": 51.17, "mean_safe_pct": 97.62},
-        ],
-        "eval_rows": [g4_screen_75, g4_full_100],
-        "best_eval": {"step": 75, "dev_eval": g4_screen_75},
-    }
-    item = ts._colab_run_status("g4-main", rec, {"gpu_name": "NVIDIA RTX PRO 6000 Blackwell"}, keep_h=24.0, now=1_797_950_000.0)
+    # Execute actual Colab probe script in subprocess
+    c_script = ts._colab_probe_script(runs_roots=[str(runs_root)])
+    c_proc = subprocess.run([sys.executable, "-"], input=c_script, text=True, capture_output=True, check=True)
+    c_payload = ts.parse_colab_probe_output(c_proc.stdout)
+    assert len(c_payload["jobs"]) == 1
+    raw_rec = c_payload["jobs"][0]
+    # Remote eval_curve carries compact unit_scored_losses for step 100 full_720, NOT heavy report and NOT suite_losses
+    raw_ec = raw_rec["eval_curve"]
+    assert [(e["step"], e["mode"]) for e in raw_ec] == [(75, "screen"), (100, "full_720")]
+    assert "suite_losses" not in raw_ec[0] and raw_ec[0]["bench_score"] is None
+    assert "report" not in raw_ec[1] and "suite_losses" not in raw_ec[1]
+    assert isinstance(raw_ec[1].get("unit_scored_losses"), dict)
+    usl_wire_bytes = len(json.dumps(raw_ec[1]["unit_scored_losses"], separators=(",", ":")).encode("utf-8"))
+    assert usl_wire_bytes < 2000
+
+    # Mac aggregator recovers exact 58.01 for full_720 step 100, keeps screen step 75 bench_score=None, strips unit_scored_losses
+    rec_running = dict(raw_rec, running=True, proc_started=now - 5000, metrics_mtime=now - 10)
+    item = ts._colab_run_status("g4-main", rec_running, {"gpu_name": "NVIDIA RTX PRO 6000 Blackwell"}, keep_h=24.0, now=now)
     assert item is not None
     ev_pts = item["curves"]["eval"]
     assert [(p["step"], p["mode"]) for p in ev_pts] == [(75, "screen"), (100, "full_720")]
+    assert ev_pts[0]["bench_score"] is None
+    assert ev_pts[0]["safe_pct"] == 100.0 and ev_pts[0]["mean_loss"] == 48.431
+    assert ev_pts[1]["bench_score"] == pytest.approx(58.01, abs=0.01)
+    assert ev_pts[1]["safe_pct"] == 97.62
     for p in ev_pts:
-        assert p["bench_score"] is not None and math.isfinite(p["bench_score"])
-        assert -100.0 <= p["bench_score"] <= 120.0
-        assert p["safe_pct"] is not None
-        assert "suite_losses" not in p  # stripped to keep payload tiny
+        assert "suite_losses" not in p
+        assert "unit_scored_losses" not in p
+        assert "report" not in p
 
-    # Parity between train_status stdlib retro scorer and dev_diag_720.score_suite_losses_0_100
-    exp_75 = score_suite_losses_0_100(g4_screen_75["suite_losses"], steps=384, n_scale=0.5, refs=refs)["bench_score"]
-    exp_100 = score_suite_losses_0_100(g4_full_100["suite_losses"], steps=720, n_scale=1.0, refs=refs)["bench_score"]
-    assert ev_pts[0]["bench_score"] == pytest.approx(round(exp_75, 2), abs=1e-2)
-    assert ev_pts[1]["bench_score"] == pytest.approx(round(exp_100, 2), abs=1e-2)
+    # Top-level run bench_score recovers exact full_720 score (and never backfills suite_losses)
+    assert item["bench_score"] == pytest.approx(58.01, abs=0.01)
+    assert item["bench_score_mode"] == "full_720"
+
+    # When ONLY suite_losses exist (no per-unit report / no exact bench_score), _extract_dev_eval_metrics omits bench_score
+    legacy_only_dev = ts._extract_dev_eval_metrics([], eval_rows=[g4_screen_75, g4_full_100_legacy])
+    assert "bench_score" not in legacy_only_dev
+    assert "bench_score_mode" not in legacy_only_dev
+    assert legacy_only_dev["safe_pct"] == 97.62
+
+    # When BOTH exact screen and exact full_720 exist, _extract_dev_eval_metrics prefers full_720 without mixing modes
+    both_exact = ts._extract_dev_eval_metrics(
+        [],
+        eval_rows=[
+            {"step": 100, "mode": "full_720", "bench_score": 58.01, "safe_pct": 97.62},
+            {"step": 150, "mode": "screen", "bench_score": 44.49, "safe_pct": 100.0},
+        ],
+    )
+    assert both_exact["bench_score"] == pytest.approx(58.01, abs=1e-2)
+    assert both_exact["bench_score_mode"] == "full_720"
+    assert both_exact["safe_pct"] == 97.62
+
+    # Worker probe script (--worker-probe / bash -s) also extracts unit_scored_losses identically
+    w_script = ts._worker_probe_script(runs_roots=[str(runs_root)])
+    w_proc = subprocess.run(["bash", "-s"], input=w_script, text=True, capture_output=True, check=True)
+    w_payload = json.loads(w_proc.stdout.strip().splitlines()[-1])
+    w_rec = dict(w_payload["jobs"][0], running=True, proc_started=now - 5000, metrics_mtime=now - 10)
+    w_item = ts._worker_run_status("guomao", w_rec, keep_h=24.0, now=now)
+    assert w_item is not None
+    assert w_item["curves"]["eval"][0]["bench_score"] is None
+    assert w_item["curves"]["eval"][1]["bench_score"] == pytest.approx(58.01, abs=0.01)
+    assert w_item["bench_score"] == pytest.approx(58.01, abs=0.01)
+
+    # Local Mac directory reader (_read_m5_eval_curve_from_dir) recovers exact 58.01 and leaves suite-mean screen None
+    local_curve = ts._read_m5_eval_curve_from_dir(rd)
+    assert [(p["step"], p["mode"]) for p in local_curve] == [(75, "screen"), (100, "full_720")]
+    assert local_curve[0]["bench_score"] is None and local_curve[0]["safe_pct"] == 100.0
+    assert local_curve[1]["bench_score"] == pytest.approx(58.01, abs=0.01) and local_curve[1]["safe_pct"] == 97.62
+
+    # Windows probe compiles cleanly with _extract_unit_losses_payload
+    compile(ts._windows_probe_py([str(runs_root)]), "windows_probe_603.py", "exec")
 
     # New CLI log regex parses unified 0-100 lines cleanly
     log_txt = (
@@ -338,7 +457,7 @@ def test_retroactive_train_status_conversion_and_payload_budget(tmp_path: Path) 
 
     # Top-level collect() includes bench_refs and stays strictly < 150 KB
     payload = ts.collect(
-        now=1_797_950_000.0,
+        now=now,
         colab_sessions="g4-main",
         colab_poll_fn=lambda *a, **kw: [item],
         cache_path=tmp_path / "cache.json",

@@ -181,7 +181,7 @@ function MiniLineChart({
   const placedRefs = React.useMemo(() => {
     const list = (refLines ?? [])
       .filter((r) => Number.isFinite(r.value) && r.value >= lo - 1e-6 && r.value <= hi + 1e-6)
-      .map((r) => ({ ...r, yLine: Y(r.value), yLabel: Y(r.value) - 3 }))
+      .map((r) => ({ ...r, yLine: Y(r.value), yLabel: Math.max(T + 9, Y(r.value) - 3) }))
       .sort((a, b) => a.yLine - b.yLine)
     for (let i = 1; i < list.length; i++) {
       if (list[i].yLabel - list[i - 1].yLabel < 12) {
@@ -560,11 +560,73 @@ function HardwareStrip({ hw, run, now, age, tr }: { hw: HardwareTelemetry | null
   )
 }
 
+export type EvalExamScope = "full_720" | "screen"
+
 function benchScoreOf(e: EvalCurvePoint): number | null {
   for (const v of [e.bench_score, e.score_0_100, e.norm_score, e.h5_score, e.score]) {
     if (v != null && Number.isFinite(v)) return v
   }
   return null
+}
+
+function safePctOf(e: EvalCurvePoint): number | null {
+  const v = e.safe_pct ?? e.mean_safe_pct
+  return v != null && Number.isFinite(v) ? v : null
+}
+
+export function selectExamEvalPoints(
+  evalPoints: EvalCurvePoint[],
+  exam: EvalExamScope,
+  metric: "score" | "safe",
+): EvalCurvePoint[] {
+  return evalPoints.filter((e) => {
+    if (e.mode !== exam) return false
+    return metric === "score" ? benchScoreOf(e) != null : safePctOf(e) != null
+  })
+}
+
+export function buildExamRefLines(
+  exam: EvalExamScope,
+  benchRefs: BenchRefs | null | undefined,
+  tr: Tr,
+): ReferenceLine[] {
+  const out: ReferenceLine[] = [
+    {
+      key: "ref_oracle",
+      value: benchRefs?.oracle ?? 100,
+      label: tr("Causal Oracle · 100", "因果 Oracle · 100"),
+      color: "var(--fx-black)",
+      dash: "5 3",
+    },
+    {
+      key: "ref_hold",
+      value: benchRefs?.hold ?? 0,
+      label: tr("Hold · 0", "不动基准 · 0"),
+      color: "var(--fx-black-4)",
+      dash: "3 3",
+    },
+  ]
+  const mpcVal = exam === "full_720" ? benchRefs?.static_mpc_dev_full720 : benchRefs?.static_mpc_dev_screen384
+  const omniVal = exam === "full_720" ? benchRefs?.omniplan_dev_full720 : benchRefs?.omniplan_dev_screen384
+  if (mpcVal != null && Number.isFinite(mpcVal)) {
+    out.push({
+      key: "ref_static_mpc",
+      value: mpcVal,
+      label: tr(`Static-model MPC · ${mpcVal.toFixed(1)}`, `静态模型 MPC · ${mpcVal.toFixed(1)}`),
+      color: "var(--chart-2)",
+      dash: "4 3",
+    })
+  }
+  if (omniVal != null && Number.isFinite(omniVal)) {
+    out.push({
+      key: "ref_omniplan",
+      value: omniVal,
+      label: tr(`AIO M.2.30M · ${omniVal.toFixed(1)}`, `AIO M.2.30M · ${omniVal.toFixed(1)}`),
+      color: "var(--chart-3)",
+      dash: "2 2",
+    })
+  }
+  return out
 }
 
 function EvalPanel({
@@ -580,193 +642,180 @@ function EvalPanel({
   benchRefs?: BenchRefs | null
   tr: Tr
 }) {
+  const [exam, setExam] = React.useState<EvalExamScope>("full_720")
   const [view, setView] = React.useState<"score" | "safe">("score")
-  const hasBenchScore = evalPoints.some((e) => benchScoreOf(e) != null)
-  const hasSafe = evalPoints.some((e) => (e.safe_pct ?? e.mean_safe_pct) != null)
-  const hasFull720 = evalPoints.some((e) => e.mode === "full_720")
-  const hasScreen = evalPoints.some((e) => e.mode === "screen")
 
-  const options: { id: "score" | "safe"; label: string }[] = React.useMemo(
+  const examOptions: { id: EvalExamScope; label: string }[] = React.useMemo(
     () => [
-      ...(hasBenchScore ? [{ id: "score" as const, label: tr("Score (0–100)", "0–100 得分") }] : []),
-      ...(hasSafe ? [{ id: "safe" as const, label: tr("Safety %", "安全率") }] : []),
+      { id: "full_720", label: tr("720-step Full DEV", "720 拍完整卷") },
+      { id: "screen", label: tr("384-step Screen", "384 拍快评") },
     ],
-    [hasBenchScore, hasSafe, tr],
+    [tr],
   )
 
-  React.useEffect(() => {
-    if (options.length > 0 && !options.some((o) => o.id === view)) {
-      setView(options[0].id)
-    }
-  }, [view, options])
+  const metricOptions: { id: "score" | "safe"; label: string }[] = React.useMemo(
+    () => [
+      { id: "score", label: tr("Score (0–100)", "0–100 得分") },
+      { id: "safe", label: tr("Safety %", "安全率") },
+    ],
+    [tr],
+  )
+
+  const otherExam: EvalExamScope = exam === "full_720" ? "screen" : "full_720"
+  const activeExamRawPts = React.useMemo(
+    () => evalPoints.filter((e) => e.mode === exam),
+    [evalPoints, exam],
+  )
+  const activeScorePts = React.useMemo(
+    () => selectExamEvalPoints(evalPoints, exam, "score"),
+    [evalPoints, exam],
+  )
+  const activeSafePts = React.useMemo(
+    () => selectExamEvalPoints(evalPoints, exam, "safe"),
+    [evalPoints, exam],
+  )
+  const plottedPts = view === "score" ? activeScorePts : activeSafePts
+  const otherMetricPts = React.useMemo(
+    () => selectExamEvalPoints(evalPoints, otherExam, view),
+    [evalPoints, otherExam, view],
+  )
+
+  const latestScorePt = activeScorePts.length > 0 ? activeScorePts[activeScorePts.length - 1] : null
+  const latestSafePt = activeSafePts.length > 0 ? activeSafePts[activeSafePts.length - 1] : null
+  const latestBenchScore = latestScorePt ? benchScoreOf(latestScorePt) : null
+  const latestSafe = latestScorePt
+    ? (safePctOf(latestScorePt) ?? (latestSafePt ? safePctOf(latestSafePt) : null))
+    : (latestSafePt ? safePctOf(latestSafePt) : null)
 
   const xMaxHint = trainPoints.length > 0 ? trainPoints[trainPoints.length - 1].step : run.rows
-  const standardEvalPoints = React.useMemo(
-    () => evalPoints.filter((e) => benchScoreOf(e) != null || (e.safe_pct ?? e.mean_safe_pct) != null),
-    [evalPoints],
+
+  const refLines: ReferenceLine[] = React.useMemo(
+    () => (view === "score" ? buildExamRefLines(exam, benchRefs, tr) : []),
+    [view, exam, benchRefs, tr],
   )
-  const latestEval = standardEvalPoints.length > 0 ? standardEvalPoints[standardEvalPoints.length - 1] : null
-  const latestBenchScore = latestEval ? benchScoreOf(latestEval) : null
-  const latestSafe = latestEval ? (latestEval.safe_pct ?? latestEval.mean_safe_pct ?? null) : null
-
-  const screenPts = React.useMemo(() => standardEvalPoints.filter((e) => e.mode !== "full_720"), [standardEvalPoints])
-  const fullPts = React.useMemo(() => standardEvalPoints.filter((e) => e.mode === "full_720"), [standardEvalPoints])
-
-  const refLines: ReferenceLine[] = React.useMemo(() => {
-    if (view !== "score") return []
-    const out: ReferenceLine[] = [
-      {
-        key: "ref_oracle",
-        value: benchRefs?.oracle ?? 100,
-        label: tr("Causal Oracle · 100", "因果 Oracle · 100"),
-        color: "var(--fx-black)",
-        dash: "5 3",
-      },
-      {
-        key: "ref_hold",
-        value: benchRefs?.hold ?? 0,
-        label: tr("Hold · 0", "不动基准 · 0"),
-        color: "var(--fx-black-4)",
-        dash: "3 3",
-      },
-    ]
-    const useFullRef = hasFull720 || benchRefs?.omniplan_dev_screen384 == null
-    const omniVal = useFullRef
-      ? (benchRefs?.omniplan_dev_full720 ?? benchRefs?.omniplan_dev_screen384)
-      : (benchRefs?.omniplan_dev_screen384 ?? benchRefs?.omniplan_dev_full720)
-    const mpcVal = useFullRef
-      ? (benchRefs?.static_mpc_dev_full720 ?? benchRefs?.static_mpc_dev_screen384)
-      : (benchRefs?.static_mpc_dev_screen384 ?? benchRefs?.static_mpc_dev_full720)
-    if (mpcVal != null && Number.isFinite(mpcVal)) {
-      out.push({
-        key: "ref_static_mpc",
-        value: mpcVal,
-        label: tr(`Static-model MPC · ${mpcVal.toFixed(1)}`, `静态模型 MPC · ${mpcVal.toFixed(1)}`),
-        color: "var(--chart-2)",
-        dash: "4 3",
-      })
-    }
-    if (omniVal != null && Number.isFinite(omniVal)) {
-      out.push({
-        key: "ref_omniplan",
-        value: omniVal,
-        label: tr(`AIO M.2.30M · ${omniVal.toFixed(1)}`, `AIO M.2.30M · ${omniVal.toFixed(1)}`),
-        color: "var(--chart-3)",
-        dash: "2 2",
-      })
-    }
-    return out
-  }, [view, benchRefs, hasFull720, tr])
 
   const scoreBounds: [number, number] | undefined = React.useMemo(() => {
     if (view !== "score") return [0, 100]
-    const vals = standardEvalPoints.map((e) => benchScoreOf(e)).filter((v): v is number => v != null && Number.isFinite(v))
+    const vals = activeScorePts
+      .map((e) => benchScoreOf(e))
+      .filter((v): v is number => v != null && Number.isFinite(v))
     const minV = vals.length > 0 ? Math.min(0, ...vals) : 0
     const maxV = vals.length > 0 ? Math.max(100, ...vals) : 100
     const lo = minV < 0 ? Math.max(-100, Math.floor((minV - 5) / 20) * 20) : 0
     const hi = maxV > 100 ? Math.ceil((maxV + 5) / 20) * 20 : 100
     return [lo, hi]
-  }, [view, standardEvalPoints])
+  }, [view, activeScorePts])
 
   const series: ChartSeries[] = React.useMemo(() => {
+    if (plottedPts.length === 0) return []
     if (view === "safe") {
-      const out: ChartSeries[] = []
-      if (screenPts.length > 0) {
-        out.push({
-          key: "safe_screen",
-          label: fullPts.length > 0 ? tr("Safety % (384)", "安全率（384 步）") : tr("Safety %", "安全率"),
-          color: "var(--chart-3)",
-          width: 2.0,
+      return [
+        {
+          key: exam === "full_720" ? "safe_full" : "safe_screen",
+          label: exam === "full_720" ? tr("720-step safety %", "720 拍安全率") : tr("384-step safety %", "384 拍安全率"),
+          color: exam === "full_720" ? "var(--chart-4)" : "var(--chart-3)",
+          width: 2.1,
           marker: "eval",
           format: (v) => `${v.toFixed(1)}%`,
-          points: screenPts.map((e) => ({ step: e.step, value: e.safe_pct ?? e.mean_safe_pct ?? null, mode: "screen" })),
-        })
-      }
-      if (fullPts.length > 0) {
-        out.push({
-          key: "safe_full",
-          label: tr("Safety % (720)", "安全率（720 步）"),
-          color: "var(--chart-4)",
-          width: 2.0,
-          dash: "4 3",
-          marker: "eval",
-          format: (v) => `${v.toFixed(1)}%`,
-          points: fullPts.map((e) => ({ step: e.step, value: e.safe_pct ?? e.mean_safe_pct ?? null, mode: "full_720" })),
-        })
-      }
-      return out
+          points: plottedPts.map((e) => ({ step: e.step, value: safePctOf(e), mode: exam })),
+        },
+      ]
     }
-    const out: ChartSeries[] = []
-    if (screenPts.length > 0) {
-      out.push({
-        key: "bench_score_screen",
-        label: fullPts.length > 0 ? tr("Score ↑ (384)", "0–100 得分 ↑（384 步）") : tr("Score ↑ (0–100)", "0–100 得分 ↑"),
-        color: "var(--chart-1)",
+    return [
+      {
+        key: exam === "full_720" ? "bench_score_full" : "bench_score_screen",
+        label: exam === "full_720" ? tr("720-step score ↑", "720 拍得分 ↑") : tr("384-step score ↑", "384 拍得分 ↑"),
+        color: exam === "full_720" ? "var(--chart-4)" : "var(--chart-1)",
         width: 2.1,
         marker: "eval",
         format: (v) => v.toFixed(1),
-        points: screenPts.map((e) => ({ step: e.step, value: benchScoreOf(e), mode: "screen" })),
-      })
-    }
-    if (fullPts.length > 0) {
-      out.push({
-        key: "bench_score_full",
-        label: tr("Score ↑ (720)", "0–100 得分 ↑（720 步）"),
-        color: "var(--chart-4)",
-        width: 2.1,
-        dash: "4 3",
-        marker: "eval",
-        format: (v) => v.toFixed(1),
-        points: fullPts.map((e) => ({ step: e.step, value: benchScoreOf(e), mode: "full_720" })),
-      })
-    }
-    return out
-  }, [screenPts, fullPts, view, tr])
+        points: plottedPts.map((e) => ({ step: e.step, value: benchScoreOf(e), mode: exam })),
+      },
+    ]
+  }, [plottedPts, view, exam, tr])
+
+  const examNameEn = exam === "full_720" ? "720-step Full DEV" : "384-step Screen"
+  const examNameZh = exam === "full_720" ? "720 拍完整卷" : "384 拍快评"
+  const examShortEn = exam === "full_720" ? "720-step" : "384-step"
+  const examShortZh = exam === "full_720" ? "720 拍" : "384 拍"
+  const hasOmittedLegacyScore = view === "score" && activeExamRawPts.length > 0 && activeScorePts.length === 0
 
   return (
     <div className="flex flex-col justify-between rounded-[8px] border bg-background p-3">
       <div>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h5 className="text-[13.5px] font-semibold text-foreground">
-              {tr("Development validation (0–100)", "开发集验证（0–100 统一分）")}
-            </h5>
-            <p className="text-[12px] text-muted-foreground">
-              {tr(
-                "0 = Hold · 100 = Causal Oracle (internal dev suites, separate from the frozen 8-track AIOGym Bench).",
-                "0 = 不动基准 · 100 = 因果 Oracle（内部开发集，与冻结 8 赛道 AIOGym Bench 严格隔离）。",
-              )}
-            </p>
-          </div>
-          {standardEvalPoints.length > 0 && options.length > 1 && (
-            <TogglePills
-              options={options}
-              value={view}
-              onChange={setView}
-              ariaLabel={tr("Development validation metric", "开发集验证指标")}
-            />
-          )}
+        <div>
+          <h5 className="text-[13.5px] font-semibold text-foreground">
+            {tr("Development validation (0–100)", "开发集验证（0–100 统一分）")}
+          </h5>
+          <p className="text-[12px] text-muted-foreground">
+            {tr(
+              "0 = Hold · 100 = Causal Oracle (negative = below Hold). Internal dev suites, separate from the frozen 8-track AIOGym Bench.",
+              "0 = 不动基准 · 100 = 因果 Oracle（负分表示弱于不动基准）。内部开发集，与冻结 8 赛道 AIOGym Bench 严格隔离。",
+            )}
+          </p>
         </div>
 
-        {standardEvalPoints.length === 0 || series.length === 0 ? (
-          <div className="mt-4 flex min-h-[210px] flex-col items-center justify-center rounded-[6px] border border-dashed bg-[var(--surface)] px-4 py-6 text-center">
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+          <TogglePills
+            options={examOptions}
+            value={exam}
+            onChange={setExam}
+            ariaLabel={tr("Development validation exam scope", "开发集验证卷别")}
+          />
+          <TogglePills
+            options={metricOptions}
+            value={view}
+            onChange={setView}
+            ariaLabel={tr("Development validation metric", "开发集验证指标")}
+          />
+        </div>
+
+        {plottedPts.length === 0 || series.length === 0 ? (
+          <div className="mt-3 flex min-h-[210px] flex-col items-center justify-center rounded-[6px] border border-dashed bg-[var(--surface)] px-4 py-6 text-center">
             <p className="text-[13px] font-medium text-foreground/85">
-              {tr(
-                "Awaiting first validation checkpoint...",
-                "等待首个开发集验证检查点……",
-              )}
-            </p>
-            <p className="mt-1 text-[12px] text-muted-foreground">
-              {run.rows > 0
+              {hasOmittedLegacyScore
                 ? tr(
-                    `Currently at step ${fmtStep(run.rows)}; 384-step checks and 720-step full validation scores (0–100) will appear here automatically.`,
-                    `当前进度为第 ${fmtStep(run.rows)} 步；384 步快检与 720 步完整验证的 0–100 得分产出后将自动绘制于此。`,
+                    `No exact per-unit 0–100 scores for ${examNameEn} yet`,
+                    `${examNameZh}暂无精确逐台 0–100 得分`,
                   )
                 : tr(
-                    "384-step checks and 720-step full validation scores (0–100) will plot automatically as training progresses.",
-                    "384 步快检与 720 步完整验证的 0–100 得分将随训练推进自动绘制。",
+                    "Awaiting first validation checkpoint...",
+                    "等待首个开发集验证检查点……",
                   )}
             </p>
+            <p className="mt-1 max-w-[420px] text-[12px] text-muted-foreground">
+              {hasOmittedLegacyScore
+                ? tr(
+                    "Earlier logs only recorded suite averages without per-unit losses and are omitted to keep baselines comparable.",
+                    "较早的日志仅记录了各组均值而缺少逐台损失，为保持与基线严格可比已留空。",
+                  )
+                : run.rows > 0
+                  ? tr(
+                      `Currently at step ${fmtStep(run.rows)}; ${examNameEn} validation checkpoints will plot here automatically against its matching baselines.`,
+                      `当前进度为第 ${fmtStep(run.rows)} 步；${examNameZh}验证产出后将按对应基线自动绘制于此。`,
+                    )
+                  : tr(
+                      `${examNameEn} validation scores will plot automatically against its matching baselines as training progresses.`,
+                      `${examNameZh}验证得分将随训练推进按对应基线自动绘制于此。`,
+                    )}
+            </p>
+            {otherMetricPts.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setExam(otherExam)}
+                className="mt-3 rounded-[5px] border border-border bg-background px-2.5 py-1 text-[12px] font-medium text-foreground transition-colors hover:bg-accent"
+              >
+                {otherExam === "screen"
+                  ? tr(
+                      `Switch to 384-step screen (${otherMetricPts.length} ${otherMetricPts.length === 1 ? "pt" : "pts"})`,
+                      `切换到 384 拍快评（${otherMetricPts.length} 个点）`,
+                    )
+                  : tr(
+                      `Switch to 720-step full DEV (${otherMetricPts.length} ${otherMetricPts.length === 1 ? "pt" : "pts"})`,
+                      `切换到 720 拍完整卷（${otherMetricPts.length} 个点）`,
+                    )}
+              </button>
+            )}
           </div>
         ) : (
           <div className="mt-3">
@@ -776,9 +825,17 @@ function EvalPanel({
               height={220}
               fixedRange={scoreBounds}
               yUnit={view === "safe" ? "%" : undefined}
-              xDomain={xMaxHint > 0 ? [Math.min(standardEvalPoints[0].step, 1), Math.max(xMaxHint, standardEvalPoints[standardEvalPoints.length - 1].step)] : undefined}
+              xDomain={
+                xMaxHint > 0
+                  ? [Math.min(plottedPts[0].step, 1), Math.max(xMaxHint, plottedPts[plottedPts.length - 1].step)]
+                  : undefined
+              }
               tr={tr}
-              ariaLabel={tr("Development validation 0-100 score vs training step", "开发集 0–100 统一得分曲线（按训练步数）")}
+              ariaLabel={
+                exam === "full_720"
+                  ? tr("720-step Full DEV validation curve vs training step", "720 拍完整卷开发集验证曲线（按训练步数）")
+                  : tr("384-step Screen validation curve vs training step", "384 拍快评开发集验证曲线（按训练步数）")
+              }
             />
           </div>
         )}
@@ -786,31 +843,31 @@ function EvalPanel({
 
       <div className="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t pt-2 text-[12px] text-muted-foreground">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          {hasScreen && (
-            <span className="inline-flex items-center gap-1.5">
-              <svg width="10" height="10" aria-hidden>
-                <circle cx="5" cy="5" r="3.5" fill="var(--chart-1)" />
-              </svg>
-              {tr("384-step check", "384 步快检")}
-            </span>
-          )}
-          {hasFull720 && (
+          {exam === "full_720" ? (
             <span className="inline-flex items-center gap-1.5">
               <svg width="12" height="12" aria-hidden>
                 <polygon points="6,1 11,6 6,11 1,6" fill="var(--chart-4)" />
               </svg>
-              {tr("720-step full", "720 步完整验证")}
+              {tr("720-step Full DEV · exact per-unit baselines", "720 拍完整卷 · 对应 720 拍逐台基线")}
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5">
+              <svg width="10" height="10" aria-hidden>
+                <circle cx="5" cy="5" r="3.5" fill="var(--chart-1)" />
+              </svg>
+              {tr("384-step Screen · exact per-unit baselines", "384 拍快评 · 对应 384 拍逐台基线")}
             </span>
           )}
-          {!hasScreen && !hasFull720 && (
-            <span>{tr("Markers: circle = 384-step check · diamond = 720-step full", "标记：圆点 = 384 步快检 · 菱形 = 720 步完整验证")}</span>
-          )}
         </div>
-        {latestEval && (
+        {(latestBenchScore != null || latestSafe != null) && (
           <span className="num text-foreground/85">
-            {latestBenchScore != null && tr(`score ${latestBenchScore.toFixed(1)}/100`, `得分 ${latestBenchScore.toFixed(1)}/100`)}
+            {latestBenchScore != null &&
+              tr(`${examShortEn} score ${latestBenchScore.toFixed(1)}/100`, `${examShortZh}得分 ${latestBenchScore.toFixed(1)}/100`)}
             {latestBenchScore != null && latestSafe != null ? " · " : ""}
-            {latestSafe != null && tr(`safe ${latestSafe.toFixed(1)}%`, `安全 ${latestSafe.toFixed(1)}%`)}
+            {latestSafe != null &&
+              (latestBenchScore != null
+                ? tr(`safe ${latestSafe.toFixed(1)}%`, `安全 ${latestSafe.toFixed(1)}%`)
+                : tr(`${examShortEn} safe ${latestSafe.toFixed(1)}%`, `${examShortZh}安全 ${latestSafe.toFixed(1)}%`))}
           </span>
         )}
       </div>

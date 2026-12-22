@@ -3230,108 +3230,6 @@ def score_dev_report_0_100(
     }
 
 
-def score_suite_losses_0_100(
-    suite_losses: Mapping[str, float],
-    suite_safe_pct: Optional[Mapping[str, float]] = None,
-    *,
-    steps: Optional[int] = DEFAULT_STEPS,
-    n_scale: Optional[float] = 1.0,
-    mode: Optional[str] = None,
-    loss_kind: Literal["mean_loss", "scored_loss"] = "mean_loss",
-    refs: Optional[Mapping[str, Any]] = None,
-) -> dict[str, Any]:
-    """Retroactively score suite-level `suite_losses` on the unified 0-100 Hflash Bench ruler.
-
-    Uses the exact same `0 = Hold`, `100 = Causal Oracle`, `smooth_negative_floor` clamping, and
-    official `raw_only` exclusion when `Hold` trips on any unit, matching `eval_history.jsonl` rows
-    apples-to-apples (`mean_loss` vs `hold_mean_loss` / `oracle_mean_loss`).
-    """
-    mode_key = resolve_dev_bench_mode(steps=steps, n_scale=n_scale, mode=mode)
-    safe_vals = [
-        float(v)
-        for v in (suite_safe_pct or {}).values()
-        if v is not None and math.isfinite(float(v))
-    ]
-    mean_safe_val = round(sum(safe_vals) / len(safe_vals), 2) if safe_vals else None
-
-    ref_data: Optional[Mapping[str, Any]] = refs
-    if ref_data is None:
-        try:
-            ref_data = load_dev_bench_refs()
-        except OSError:
-            ref_data = None
-
-    mode_ref = (ref_data.get("modes") or {}).get(mode_key) if (ref_data is not None and mode_key is not None) else None
-    if not isinstance(mode_ref, Mapping):
-        return {
-            "mode": mode_key,
-            "bench_score": None,
-            "mean_safe_pct": mean_safe_val,
-            "suite_bench_scores": {str(k): None for k in suite_losses},
-            "suite_bench_status": {str(k): "unreferenced" for k in suite_losses},
-            "scored_suites": [],
-            "raw_only_suites": [],
-            "bench_refs": {"mode": mode_key, "hold": 0.0, "oracle": 100.0, "static_mpc": None, "omniplan": None},
-        }
-
-    ref_suites = mode_ref.get("suites") or {}
-    h_key = "hold_mean_scored_loss" if loss_kind == "scored_loss" else "hold_mean_loss"
-    o_key = "oracle_mean_scored_loss" if loss_kind == "scored_loss" else "oracle_mean_loss"
-
-    suite_bench_scores: dict[str, Optional[float]] = {}
-    suite_bench_status: dict[str, str] = {}
-    scored_suites: list[str] = []
-    raw_only_suites: list[str] = []
-
-    for sname, raw_loss in suite_losses.items():
-        s_str = str(sname)
-        sref = ref_suites.get(s_str)
-        if not isinstance(sref, Mapping):
-            suite_bench_scores[s_str] = None
-            suite_bench_status[s_str] = "unreferenced"
-            continue
-        if not bool(sref.get("normalizable", False)):
-            suite_bench_scores[s_str] = None
-            suite_bench_status[s_str] = "raw_only"
-            raw_only_suites.append(s_str)
-            continue
-        if raw_loss is None or not math.isfinite(float(raw_loss)):
-            suite_bench_scores[s_str] = None
-            suite_bench_status[s_str] = "unreferenced"
-            continue
-        h_val = float(sref[h_key])
-        o_val = float(sref[o_key])
-        tf = max(0.1 * (h_val - o_val), float(sref.get("tau_floor", 1e-9)), 1e-9)
-        denom = max(h_val - o_val, tf)
-        raw_s = 100.0 * (h_val - float(raw_loss)) / denom
-        shaped_s = float(smooth_negative_floor(np.asarray([raw_s], dtype=np.float64))[0])
-        suite_bench_scores[s_str] = round(shaped_s, 4)
-        suite_bench_status[s_str] = "scored"
-        scored_suites.append(s_str)
-
-    scored_vals = [float(suite_bench_scores[s]) for s in scored_suites if suite_bench_scores.get(s) is not None]
-    bench_score = round(float(np.mean(scored_vals)), 4) if scored_vals else None
-    mode_sum = mode_ref.get("summary") or {}
-    return {
-        "mode": mode_key,
-        "bench_score": bench_score,
-        "mean_safe_pct": mean_safe_val,
-        "suite_bench_scores": suite_bench_scores,
-        "suite_bench_status": suite_bench_status,
-        "scored_suites": scored_suites,
-        "raw_only_suites": raw_only_suites,
-        "bench_refs": {
-            "mode": mode_key,
-            "hold": 0.0,
-            "oracle": 100.0,
-            "static_mpc": _clean_float(mode_sum.get("static_mpc_score")),
-            "omniplan": _clean_float(mode_sum.get("omniplan_score")),
-            "scored_suites": list(mode_ref.get("scored_suites") or scored_suites),
-            "raw_only_suites": list(mode_ref.get("raw_only_suites") or raw_only_suites),
-        },
-    }
-
-
 def _fmt_f(val: Optional[float], width: int = 7, prec: int = 3) -> str:
     if val is None or not math.isfinite(float(val)):
         return f"{'n/a':>{width}}"
@@ -3506,7 +3404,6 @@ __all__ = [
     "resolve_dev_bench_mode",
     "get_dev_bench_refs_summary",
     "score_dev_report_0_100",
-    "score_suite_losses_0_100",
     "format_summary_table",
     "dumps_strict_json",
 ]

@@ -438,15 +438,27 @@ def test_research_site_live_curves_bilingual_and_dist_integrity():
     # Neutral development-validation distinction from frozen 8-track bench
     assert "frozen 8-track AIOGym Bench" in curves_src
     assert "冻结 8 赛道 AIOGym Bench" in curves_src
-    # Supports both screen and full_720 markers & awaiting-first-eval honest empty state
+    # Supports both screen and full_720 scopes with default full_720, synchronous baselines, & honest empty state
     assert "full_720" in curves_src and "Awaiting first validation checkpoint" in curves_src
+    assert 'React.useState<EvalExamScope>("full_720")' in curves_src
+    assert "720-step Full DEV" in curves_src and "720 拍完整卷" in curves_src
+    assert "384-step Screen" in curves_src and "384 拍快评" in curves_src
+    assert "selectExamEvalPoints" in curves_src and "buildExamRefLines" in curves_src
+    # Never mix 720-step and 384-step reference lines via cross-exam fallback
+    assert "omniplan_dev_full720 ?? benchRefs?.omniplan_dev_screen384" not in curves_src
+    assert "static_mpc_dev_full720 ?? benchRefs?.static_mpc_dev_screen384" not in curves_src
+    assert "omniplan_dev_screen384 ?? benchRefs?.omniplan_dev_full720" not in curves_src
+    assert "static_mpc_dev_screen384 ?? benchRefs?.static_mpc_dev_full720" not in curves_src
+    # Preserve negative scores meaning in plain bilingual prose
+    assert "negative = below Hold" in curves_src and "负分表示弱于不动基准" in curves_src
     # Standard unified 0-100 score + Safety % only (never plot opaque -3.xx dev_score, mean_loss, or in-band % clutter)
     assert "dev_score_screen" not in curves_src and "DEV score" not in curves_src
     assert "in_band_screen" not in curves_src and "In-band" not in curves_src
     assert "benchScoreOf" in curves_src and "benchRefs" in curves_src and "mean_safe_pct" in curves_src and "mean_loss" not in curves_src
-    # Zero hardcoded run names (100% dynamic from train-status.json)
+    # Zero hardcoded run names or internal issue/PR tags in UI prose
     assert "m5_arm2_small_glr_lg" not in curves_src
     assert "m5_arm2_small_glr_lg" not in bars_src
+    assert "#602" not in curves_src and "#603" not in curves_src
     assert "TrainCurves" in bars_src
 
     # Built dist/index.html exists and references existing built bundle files
