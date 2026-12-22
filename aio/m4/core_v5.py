@@ -3991,6 +3991,24 @@ class M5PrivilegedCritic(nn.Module):
         return self.val_head(torch.cat((cv_pool, mv_pool, pv), dim=-1)).squeeze(-1)
 
 
+def apply_small_gain_action_head_init(policy: M5Policy, gain: float = 0.02) -> None:
+    """Scale-invariant small-gain init (`std = gain / sqrt(d_ch)`) on action output heads.
+
+    Prevents width-dependent `tanh` rail-lock at initialization (`|mu| ~ 0.8` -> `sech^2 ~ 0.05`)
+    across `tiny/small/medium/large` so pure-RL rollouts start near bumpless Hold with full
+    unclipped counterfactual sibling spread and unsuppressed policy gradients.
+    """
+    std = float(gain) / math.sqrt(max(1, int(policy.d_ch)))
+    with torch.no_grad():
+        nn.init.normal_(policy.mu_head.weight, mean=0.0, std=std)
+        nn.init.zeros_(policy.mu_head.bias)
+        nn.init.normal_(policy.act_init_head.weight, mean=0.0, std=std)
+        nn.init.zeros_(policy.act_init_head.bias)
+        for ref_blk in policy.refine_steps:
+            nn.init.normal_(ref_blk.act_proj.weight, mean=0.0, std=std)
+            nn.init.zeros_(ref_blk.act_proj.bias)
+
+
 class M5TrainWrapper(nn.Module):
     """Training-only container bundling deployable `policy` with separable `aux_heads` and `critic`."""
 
