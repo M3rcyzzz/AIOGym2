@@ -901,3 +901,164 @@ def test_7_inflight_pad_depth_by_one_and_wired_belief_reanalyze_regression() -> 
     assert torch.isfinite(bw).all() and torch.isfinite(ent).all()
 
 
+# ==============================================================================
+# Test 8: Scale-Invariant Confidence, Calm Anchor, Noise Tie & Vectorized Parity
+# ==============================================================================
+def test_8_scale_invariant_confidence_calm_anchor_and_vectorized_parity() -> None:
+    """Verify delicate low-cost plants match high-cost plants in confidence & vectorized parity holds."""
+    from aio.m5_search.fork_search import _compute_weights_and_confidence, _lexicographic_order
+
+    # 5 synthetic units covering:
+    #   u=0: delicate low-cost plant (`orig_q=0.13 -> best_q=0.01`, -92.3% via Hold)
+    #   u=1: high-cost linear plant (`orig_q=1000.0 -> best_q=80.0`, -92.0%)
+    #   u=2: calm-Hold confirmation (`orig_q=0.02`, moving hurts -> `med_other=0.25`)
+    #   u=3: pure zero-signal noise tie (`orig_q=0.10`, all cands within tie_abs_tol=0.05)
+    #   u=4: survival rescue (`orig` tripped, cands 1..3 survived)
+    K = 8
+    cand_q = torch.tensor(
+        [
+            [0.13, 0.01, 0.04, 0.06, 0.08, 0.10, 0.20, 0.35],
+            [1000.0, 80.0, 310.0, 460.0, 620.0, 770.0, 1500.0, 2600.0],
+            [0.02, 0.02, 0.18, 0.22, 0.25, 0.28, 0.30, 0.40],
+            [0.10, 0.095, 0.102, 0.104, 0.105, 0.108, 0.110, 0.115],
+            [1.0e6, 0.20, 0.25, 0.40, 1.0e6, 1.0e6, 1.0e6, 1.0e6],
+        ],
+        dtype=torch.float64,
+    )
+    cand_surv = torch.tensor(
+        [
+            [True] * K,
+            [True] * K,
+            [True] * K,
+            [True] * K,
+            [False, True, True, True, False, False, False, False],
+        ],
+        dtype=torch.bool,
+    )
+    surv_prob = cand_surv.to(torch.float64)
+    cand_sticks = torch.where(cand_surv, torch.full((5, K), 48, dtype=torch.long), torch.full((5, K), 5, dtype=torch.long))
+
+    order_final = _lexicographic_order(cand_q, cand_surv, surv_prob, cand_sticks)
+    raw_best_idx = order_final[:, 0]
+    ar_b = torch.arange(5, dtype=torch.long)
+    orig_q = cand_q[:, 0]
+    raw_best_q = cand_q[ar_b, raw_best_idx]
+    any_surv = cand_surv.any(dim=1)
+    best_surv_tier_mask = torch.where(any_surv[:, None], cand_surv, torch.ones_like(cand_surv))
+    orig_in_best_tier = best_surv_tier_mask[:, 0]
+
+    cost_scale = torch.maximum(orig_q.abs(), raw_best_q.abs()).clamp_min(1e-12)
+    tie_thresh = torch.maximum(torch.full_like(cost_scale, 0.05), 0.01 * cost_scale)
+    beat_by_cost = (orig_q - raw_best_q) > tie_thresh
+    genuine_improve = (raw_best_idx != 0) & ((~orig_in_best_tier) | beat_by_cost)
+    best_idx = torch.where(genuine_improve, raw_best_idx, torch.where(orig_in_best_tier, torch.zeros_like(raw_best_idx), raw_best_idx))
+    best_q = cand_q[ar_b, best_idx]
+
+    w, conf = _compute_weights_and_confidence(
+        cand_q,
+        cand_surv,
+        best_surv_tier_mask,
+        order_final,
+        best_idx,
+        orig_q,
+        best_q,
+        tie_thresh,
+        genuine_improve,
+        beta=12.0,
+        top_k_cap=3,
+        orig_scale_floor=0.05,
+    )
+
+    # (a) Delicate low-cost plant (`0.13 -> 0.01`, -92%) gets high sample_confidence > 0.70, matching 1000 -> 80!
+    assert float(conf[0].item()) > 0.70, f"Delicate plant confidence crushed: {conf[0].item()}"
+    assert math.isclose(float(conf[0].item()), 0.12 / 0.13, rel_tol=1e-6)
+    assert math.isclose(float(conf[1].item()), 920.0 / 1000.0, rel_tol=1e-6)
+    assert abs(float(conf[0].item()) - float(conf[1].item())) < 0.01
+    # Top-k=3 capping enforced strictly (at most 3 nonzero weights, exact sum == 1.0, sharp concentration on best!)
+    assert int((w[0] > 0.0).sum().item()) == 3
+    assert int((w[1] > 0.0).sum().item()) == 3
+    assert float(w[0, 1].item()) > 0.90
+    assert float(w[1, 1].item()) > 0.90
+
+    # (b) Calm-Hold confirmation (`0.02 -> med 0.25`) gets strong confirmation in [0.40, 0.60], NOT crushed by 1.0!
+    assert 0.40 <= float(conf[2].item()) <= 0.60, f"Calm-Hold anchor crushed: {conf[2].item()}"
+    assert float(w[2, 0].item()) == 1.0
+
+    # (c) Pure noise tie gets EXACT sample_confidence == 0.0!
+    assert float(conf[3].item()) == 0.0
+    assert float(w[3, 0].item()) == 1.0
+
+    # (d) Survival rescue gets exact sample_confidence == 1.0 and zero weight on tripped candidates!
+    assert float(conf[4].item()) == 1.0
+    assert float(w[4, ~cand_surv[4]].abs().max().item()) == 0.0
+    assert float((w.sum(dim=-1) - 1.0).abs().max().item()) < 1e-12
+
+
+# ==============================================================================
+# Test 9: Surgical Fine-Scale Candidates Preserve All Structured Anchors
+# ==============================================================================
+@pytest.mark.parametrize("persistent_shift", [True, False])
+@pytest.mark.parametrize("n_candidates", [16, 24])
+def test_9_surgical_fine_scale_candidates_preserve_anchors(
+    persistent_shift: bool,
+    n_candidates: int,
+) -> None:
+    """Verify K>=16 includes surgical fine-scale shifts (`~0.25 * delta`) without moving slots 0..8."""
+    b, nmv = 3, 5
+    batch = PR.build(b, seed=9091, dims=(12, nmv, 2, 2), family="standard_v2", device="cpu", quiet=True)
+    st = hflash_reset(batch, calm=True)
+    obs = hflash_observe(batch, st, 0, units="normalized", unpaired=False)
+    prior = build_prior_v2_from_public_obs(obs, is_paired=True, device="cpu", unbatched=False)
+    obs_st = init_obs_v2_state(b, 12, nmv, device="cpu", dtype=torch.float32)
+    obs_v2, _ = build_obs_v2_from_public_obs(obs, mv_req=torch.zeros((b, nmv)), state=obs_st, units="normalized", device="cpu")
+    a_orig = torch.zeros((b, nmv), dtype=torch.float32)
+    auth_mask, a_orig_c = compute_public_write_auth_and_clip(obs, a_orig, device="cpu", unbatched=False)
+
+    cfg = SearchConfig(
+        n_candidates=n_candidates,
+        macro_len=4,
+        delta_scale=0.35,
+        persistent_shift=persistent_shift,
+        use_bf16=False,
+    )
+    elite_prev = torch.full((b, 4, nmv), 0.11, dtype=torch.float32)
+    cand_macro, cand_exec_len, cand_kinds = propose_structured_candidates(
+        a_orig=a_orig_c,
+        obs_fork=obs,
+        obs_v2_fork=obs_v2,
+        prior=prior,
+        auth_mask=auth_mask,
+        cfg=cfg,
+        elite_macro_prev=elite_prev,
+        search_seed=42,
+        fork_tick=12,
+    )
+
+    assert cand_macro.shape == (b, n_candidates, 4, nmv)
+    assert cand_exec_len.shape == (b, n_candidates)
+    assert len(cand_kinds) == n_candidates
+    # Exact canonical anchor slots 0, 1, 2, 3, 7, 8 preserved!
+    assert cand_kinds[0] == "original"
+    assert cand_kinds[1] == "hold"
+    assert cand_kinds[2] == "decel"
+    assert cand_kinds[3] == "feasible_inward"
+    assert cand_kinds[7] == "small_probe"
+    assert cand_kinds[8] == "elite_reuse"
+
+    # Non-anchor candidates (slots 9..K-1) must include surgical fine moves (`<= 0.12` L-inf shift)
+    # alongside wider moves (`>= 0.20`) so delicate plants & linear rescue plants are BOTH covered!
+    diffs_t0 = (cand_macro[:, 9:, 0, :] - a_orig_c[:, None, :]).abs().amax(dim=-1)  # (B, K-9)
+    has_fine = (diffs_t0 > 1e-4) & (diffs_t0 <= 0.12)
+    has_wide = diffs_t0 >= 0.20
+    assert bool(has_fine.any(dim=1).all().item()), f"Missing surgical fine-scale candidate: {diffs_t0}"
+    assert bool(has_wide.any(dim=1).all().item()), f"Missing full-scale rescue candidate: {diffs_t0}"
+
+    if persistent_shift:
+        assert "prior_shift_fine_neg" in cand_kinds
+        assert "coord_fine_pos" in cand_kinds and "coord_fine_neg" in cand_kinds
+        assert "coord_pos" in cand_kinds and "coord_neg" in cand_kinds
+        if n_candidates >= 18:
+            assert "prior_shift_0p08" in cand_kinds
+
+
+

@@ -66,21 +66,21 @@ def select_obs_v2_step(
 
     target_dev = torch.device(device) if device is not None else step.cv_feat.device
     return ObsV2Step(
-        cv_feat=step.cv_feat.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
-        mv_feat=step.mv_feat.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
-        dy_innov=step.dy_innov.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
-        d2y_innov=step.d2y_innov.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
-        du_innov=step.du_innov.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
-        cv_mask=step.cv_mask.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
-        mv_mask=step.mv_mask.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
-        is_dv=step.is_dv.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
-        is_flat=step.is_flat.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
-        err_eff=step.err_eff.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
-        viol_lo=step.viol_lo.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
-        viol_hi=step.viol_hi.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
-        log_stiff=step.log_stiff.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
-        cv_weight=step.cv_weight.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
-        mv_auth=step.mv_auth.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+        cv_feat=step.cv_feat.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
+        mv_feat=step.mv_feat.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
+        dy_innov=step.dy_innov.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
+        d2y_innov=step.d2y_innov.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
+        du_innov=step.du_innov.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
+        cv_mask=step.cv_mask.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
+        mv_mask=step.mv_mask.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
+        is_dv=step.is_dv.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
+        is_flat=step.is_flat.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
+        err_eff=step.err_eff.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
+        viol_lo=step.viol_lo.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
+        viol_hi=step.viol_hi.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
+        log_stiff=step.log_stiff.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
+        cv_weight=step.cv_weight.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
+        mv_auth=step.mv_auth.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
     )
 
 
@@ -145,15 +145,15 @@ def select_obs_v2_state(
 
     target_dev = torch.device(device) if device is not None else st.prev_cv.device
     return ObsV2State(
-        prev_cv=st.prev_cv.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
-        prev_cv_valid=st.prev_cv_valid.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
-        prev_ref=st.prev_ref.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
-        prev_dy_tol=st.prev_dy_tol.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
-        prev_dy_valid=st.prev_dy_valid.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
-        flat_run=st.flat_run.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
-        prev_mv_acc=st.prev_mv_acc.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
-        prev_mv_valid=st.prev_mv_valid.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
-        act_slip_ema=st.act_slip_ema.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+        prev_cv=st.prev_cv.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
+        prev_cv_valid=st.prev_cv_valid.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
+        prev_ref=st.prev_ref.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
+        prev_dy_tol=st.prev_dy_tol.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
+        prev_dy_valid=st.prev_dy_valid.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
+        flat_run=st.flat_run.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
+        prev_mv_acc=st.prev_mv_acc.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
+        prev_mv_valid=st.prev_mv_valid.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
+        act_slip_ema=st.act_slip_ema.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32),
     )
 
 
@@ -369,6 +369,17 @@ class SearchReplayItem:
     def domain_bucket(self) -> tuple[str, str, bool]:
         """Fine-grained domain bucket for balanced sampling & eviction."""
         return (self.domain, self.shape, self.prior_mode == "none")
+
+    @property
+    def rel_improvement(self) -> float:
+        """Scale-invariant relative improvement `max(0, improvement_over_orig) / max(|orig_q|, 0.05)`."""
+        imp = max(0.0, float(self.improvement_over_orig))
+        if imp <= 0.0 or not math.isfinite(imp):
+            return 0.0
+        oq = float(self.orig_q)
+        denom = max(abs(oq) if math.isfinite(oq) else 0.0, 0.05)
+        val = imp / denom
+        return val if math.isfinite(val) else 0.0
 
     def reanalyze_compat_key(self) -> tuple[Any, ...]:
         """Exact structural key guaranteeing safe vectorized `ProcessBatch` + `SimState` concat."""
@@ -812,22 +823,32 @@ def _run_reanalyze_subgroup(
     finally:
         policy.train(was_training)
 
+    # Batch-transfer all subgroup outputs to CPU once (eliminates O(N) per-item CUDA syncs)
+    orig_q_vals = res.orig_q.detach().to(device="cpu", dtype=torch.float32).tolist()
+    best_q_vals = res.best_q.detach().to(device="cpu", dtype=torch.float32).tolist()
+    improv_vals = res.improvement_over_orig.detach().to(device="cpu", dtype=torch.float32).tolist()
+    conf_vals = res.sample_confidence.detach().to(device="cpu", dtype=torch.float32).tolist()
+    tval_vals = res.target_value.detach().to(device="cpu", dtype=torch.float32).tolist()
+    cand_t0_cpu = res.cand_actions_t0.detach().to(device="cpu", dtype=torch.float32)
+    cand_w_cpu = res.cand_weights.detach().to(device="cpu", dtype=torch.float32)
+    elite_cpu = res.elite_macro.detach().to(device="cpu", dtype=torch.float32)
+
     improv_sum = 0.0
     improved_cnt = 0
     q_delta_sum = 0.0
     for loc_i, item in enumerate(items_sub):
         old_best_q = float(item.best_q)
-        new_orig_q = float(res.orig_q[loc_i].detach().item())
-        new_best_q = float(res.best_q[loc_i].detach().item())
-        new_improv = float(res.improvement_over_orig[loc_i].detach().item())
-        new_conf = float(res.sample_confidence[loc_i].detach().item())
-        new_val = float(res.target_value[loc_i].detach().item())
+        new_orig_q = float(orig_q_vals[loc_i])
+        new_best_q = float(best_q_vals[loc_i])
+        new_improv = float(improv_vals[loc_i])
+        new_conf = float(conf_vals[loc_i])
+        new_val = float(tval_vals[loc_i])
 
-        item.cand_actions_t0 = res.cand_actions_t0[loc_i].detach().to(device="cpu", dtype=torch.float32).contiguous()
-        item.cand_weights = res.cand_weights[loc_i].detach().to(device="cpu", dtype=torch.float32).contiguous()
+        item.cand_actions_t0 = cand_t0_cpu[loc_i].clone().contiguous()
+        item.cand_weights = cand_w_cpu[loc_i].clone().contiguous()
         item.sample_confidence = new_conf if math.isfinite(new_conf) else 0.0
         item.target_value = new_val if math.isfinite(new_val) else item.target_value
-        item.elite_macro = res.elite_macro[loc_i].detach().to(device="cpu", dtype=torch.float32).contiguous()
+        item.elite_macro = elite_cpu[loc_i].clone().contiguous()
         item.orig_q = new_orig_q if math.isfinite(new_orig_q) else item.orig_q
         item.best_q = new_best_q if math.isfinite(new_best_q) else item.best_q
         item.improvement_over_orig = new_improv if math.isfinite(new_improv) else 0.0
@@ -956,7 +977,8 @@ class SearchReplayBuffer:
         self,
         max_items: int = 2048,
         *,
-        priority_floor: float = 0.15,
+        priority_floor: float = 0.25,
+        orig_scale_floor: float = 0.05,
         improv_weight: float = 1.0,
         conf_weight: float = 0.5,
         freshness_weight: float = 0.25,
@@ -967,6 +989,7 @@ class SearchReplayBuffer:
             raise ValueError(f"max_items must be >= 1, got {max_items!r}")
         self.max_items = int(max_items)
         self.priority_floor = max(1e-4, float(priority_floor))
+        self.orig_scale_floor = max(1e-6, float(orig_scale_floor))
         self.improv_weight = max(0.0, float(improv_weight))
         self.conf_weight = max(0.0, float(conf_weight))
         self.freshness_weight = max(0.0, float(freshness_weight))
@@ -1040,11 +1063,21 @@ class SearchReplayBuffer:
     def reanalyzable_count(self) -> int:
         return sum(1 for it in self._items if it.has_reanalyze_snapshot)
 
+    def _rel_improvement(self, item: SearchReplayItem) -> float:
+        imp = max(0.0, float(item.improvement_over_orig))
+        if imp <= 0.0 or not math.isfinite(imp):
+            return 0.0
+        oq = float(item.orig_q)
+        denom = max(abs(oq) if math.isfinite(oq) else 0.0, self.orig_scale_floor)
+        val = imp / denom
+        return val if math.isfinite(val) else 0.0
+
     def item_priority(self, item: SearchReplayItem, current_iter: Optional[int] = None) -> float:
         cur_it = self._latest_iter if current_iter is None else int(current_iter)
         last_touch = max(int(item.created_iter), int(item.reanalyzed_iter))
         age = max(0, cur_it - last_touch)
-        improv_term = math.log1p(max(0.0, float(item.improvement_over_orig)))
+        rel_imp = self._rel_improvement(item)
+        improv_term = math.log1p(min(20.0, 4.0 * rel_imp))
         conf_term = max(0.0, min(1.0, float(item.sample_confidence)))
         fresh_term = 0.5 ** (float(age) / self.freshness_half_life)
         score = (
@@ -1150,9 +1183,10 @@ class SearchReplayBuffer:
             age = cur_it - last_touch
             if age < age_floor:
                 continue
+            rel_imp = self._rel_improvement(it)
             val_score = (
                 1.0
-                + math.log1p(max(0.0, float(it.improvement_over_orig)))
+                + math.log1p(min(20.0, 4.0 * rel_imp))
                 + max(0.0, min(1.0, float(it.sample_confidence)))
             ) * (1.0 + 0.1 * float(age))
             scored.append((val_score, it))

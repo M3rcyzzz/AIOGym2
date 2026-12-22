@@ -165,7 +165,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--reanalyze-every", type=int, default=10, help="Periodic Reanalyze cadence in iterations (0 disables)")
     ap.add_argument("--reanalyze-batch", type=int, default=24, help="Number of stale items to Reanalyze per cycle")
     ap.add_argument("--reanalyze-min-age", type=int, default=3, help="Minimum iteration age before item is eligible for Reanalyze")
-    ap.add_argument("--priority-floor", type=float, default=0.15, help="Floor sampling priority preserving calm/normal states")
+    ap.add_argument("--priority-floor", type=float, default=0.25, help="Floor sampling priority preserving calm/normal states")
 
     # Improvement-weighted self-distillation & optimization
     ap.add_argument("--distill-updates", type=int, default=12, help="Off-policy distillation gradient updates per iteration")
@@ -188,6 +188,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--device", type=str, default="auto", choices=("auto", "cpu", "cuda", "mps"), help="Compute device")
     ap.add_argument("--log-every", type=int, default=1, help="Console log cadence in iterations")
     ap.add_argument("--save-every", type=int, default=25, help="Checkpoint save cadence in iterations")
+    ap.add_argument(
+        "--save-milestones",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Auto-save lightweight deploy-only milestones/actor_iterXXXX.pt at every eval_every",
+    )
     ap.add_argument("--eval-every", type=int, default=25, help="Pure-DEV fast-screening cadence in iterations (0 disables)")
     ap.add_argument("--full-eval-every", type=int, default=100, help="Full 720-step pure-DEV eval cadence (0 disables)")
     ap.add_argument("--eval-steps", type=int, default=384, help="Horizon steps for in-training DEV fast screening")
@@ -291,6 +297,7 @@ def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConf
         device=str(args.device),
         log_every=int(args.log_every),
         save_every=int(args.save_every),
+        save_milestones=bool(args.save_milestones),
         eval_every=int(args.eval_every),
         eval_steps=int(args.eval_steps),
         eval_n_scale=float(args.eval_n_scale),

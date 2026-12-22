@@ -66,6 +66,7 @@ class SearchConfig:
     shift_len: int = 12
     tie_rel_tol: float = 0.01
     tie_abs_tol: float = 0.05
+    orig_scale_floor: float = 0.05
     guard_mode: str = "adaptive_fast"
     cost_field: str = "loss"
     use_bf16: bool = True
@@ -346,35 +347,75 @@ def propose_structured_candidates(
                 exec_lens.append(shift_L_b)
                 kinds.append("prior_shift_0p30")
 
+        # Surgical fine-scale prior-aligned shifts when K >= 16 (leaves slots 0..8 anchors intact!)
+        fine_delta = max(0.03, 0.25 * delta)
+        mid_delta = max(0.06, 0.50 * delta)
+        full_delta = max(0.12, delta)
+        if K >= 16 and K > len(macros):
+            fine_prior_neg = min(0.08, fine_delta)
+            m_fneg = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
+            m_fneg[:, 0, :] = (a_orig - dir_pub * fine_prior_neg).clamp(-1.0, 1.0) * auth_f
+            macros.append(m_fneg)
+            exec_lens.append(shift_blind_or_L)
+            kinds.append("prior_shift_fine_neg")
+        if K >= 18 and K > len(macros):
+            m_fpos = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
+            m_fpos[:, 0, :] = (a_orig + dir_pub * 0.08).clamp(-1.0, 1.0) * auth_f
+            macros.append(m_fpos)
+            exec_lens.append(shift_blind_or_L)
+            kinds.append("prior_shift_0p08")
+
         # Clean single-MV coordinate shifts (zero noise on other MVs!) + graded coordinated joint shifts
+        # Cover surgical fine-scale (`0.25 * delta_scale`) alongside medium (`0.5 * delta_scale`) and full (`1.0 * delta_scale`)
         n_rem = K - len(macros)
-        n_joint_reserve = min(4, max(2, n_rem // 3)) if n_rem >= 3 else n_rem
+        n_joint_reserve = min(5, max(2, n_rem // 3)) if n_rem >= 3 else n_rem
         n_coord_slots = max(0, n_rem - n_joint_reserve)
+        if n_coord_slots >= 2 and (n_coord_slots % 2 == 1) and (n_joint_reserve < n_rem):
+            n_coord_slots -= 1
+            n_joint_reserve += 1
         rot_offset = int((int(search_seed) + int(fork_tick) * 7 + int(cem_round) * 13) % max(1, m))
+        coord_mags = (fine_delta, full_delta, fine_delta, mid_delta)
         for ci in range(n_coord_slots):
             mv_j = (rot_offset + (ci // 2)) % max(1, m)
             sgn_base = torch.where(dir_pub[:, mv_j].abs() > 0.5, dir_pub[:, mv_j], torch.ones((b,), device=dev))
             step_dir = sgn_base if (ci % 2 == 0) else -sgn_base
-            step_mag = 0.08 if ((ci // 2) % 2 == 0) else 0.16
+            step_mag = coord_mags[(ci // 2) % len(coord_mags)]
+            is_fine_coord = step_mag <= (0.35 * delta + 1e-6)
             m_c = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
             a_c = a_orig.clone()
             a_c[:, mv_j] = (a_c[:, mv_j] + step_mag * step_dir * auth_f[:, mv_j]).clamp(-1.0, 1.0)
             m_c[:, 0, :] = a_c * auth_f
             macros.append(m_c)
             exec_lens.append(shift_blind_or_L if (ci % 2 == 0) else shift_L_b)
-            kinds.append("coord_pos" if (ci % 2 == 0) else "coord_neg")
+            if is_fine_coord:
+                kinds.append("coord_fine_pos" if (ci % 2 == 0) else "coord_fine_neg")
+            else:
+                kinds.append("coord_pos" if (ci % 2 == 0) else "coord_neg")
 
-        # Remaining slots: coordinated multi-MV joint shifts covering fine -> rescue scales
-        joint_scales = (0.08, 0.16, 0.28, 0.38)
+        # Remaining slots: coordinated multi-MV joint shifts covering surgical fine -> rescue scales
+        joint_scales = (
+            fine_delta,
+            full_delta,
+            mid_delta,
+            min(0.45, 1.40 * delta),
+            max(0.025, 0.15 * delta),
+        )
         n_rem_j = K - len(macros)
-        for ji in range(n_rem_j):
-            scale_j = joint_scales[ji % len(joint_scales)]
-            eps_j = torch.randn((b, m), generator=gen, device="cpu").to(dev) * scale_j * auth_f
-            m_j = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
-            m_j[:, 0, :] = (a_orig + eps_j).clamp(-1.0, 1.0) * auth_f
-            macros.append(m_j)
-            exec_lens.append(shift_blind_or_L if (ji == 0) else shift_L_b)
-            kinds.append("joint_shift_small" if scale_j <= 0.16 else "joint_shift_wide")
+        if n_rem_j > 0:
+            eps_joint_all = torch.randn((b, n_rem_j, m), generator=gen, device="cpu").to(dev)
+            for ji in range(n_rem_j):
+                scale_j = joint_scales[ji % len(joint_scales)]
+                eps_j = eps_joint_all[:, ji, :] * scale_j * auth_f
+                m_j = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
+                m_j[:, 0, :] = (a_orig + eps_j).clamp(-1.0, 1.0) * auth_f
+                macros.append(m_j)
+                exec_lens.append(shift_blind_or_L if (ji == 0) else shift_L_b)
+                if scale_j <= (0.35 * delta + 1e-6):
+                    kinds.append("joint_shift_fine")
+                elif scale_j <= (0.75 * delta + 1e-6):
+                    kinds.append("joint_shift_small")
+                else:
+                    kinds.append("joint_shift_wide")
     else:
         if K > len(macros):
             # c = 4: "pulse_then_hold_pos" — sustained +dir*delta for ceil(L/2) ticks then 0.0
@@ -441,10 +482,11 @@ def propose_structured_candidates(
             # Prefer writable MVs when picking sparse channels
             perm_scores = perm_scores * auth_f[:, None, :] + (auth_f[:, None, :] - 1.0) * 10.0
 
+            scale_mults = (0.25, 0.60, 1.0, 1.5)
             for j in range(n_rem):
                 mode = j % 4
-                # Vary scale across candidates so both fine local and wider joint moves are covered
-                scale_mult = 1.0 if (j % 3 == 0) else (1.5 if (j % 3 == 1) else 0.6)
+                # Vary scale across candidates so surgical fine (`0.25 * delta`) and wider joint moves are covered
+                scale_mult = scale_mults[j % len(scale_mults)]
                 step_eps = eps_all[:, j] * (delta * scale_mult)
                 if mode == 0:
                     # Dense correlated around a_orig
@@ -568,6 +610,16 @@ def _rollout_candidates_single_mc(
         exec_c = exec_len_flat[start:end]
         t0_c = None if t0_flat is None else t0_flat[start:end]
         k_idx_c = None if k_idx_flat is None else k_idx_flat[start:end]
+        if use_pshift and t0_c is not None and k_idx_c is not None:
+            k_is_0_c = (k_idx_c == 0)[:, None]
+            k_is_1_c = (k_idx_c == 1)[:, None]
+            k_is_2_c = (k_idx_c == 2)[:, None]
+            zero_act_c = torch.zeros_like(t0_c)
+        else:
+            k_is_0_c = None
+            k_is_1_c = None
+            k_is_2_c = None
+            zero_act_c = None
 
         stopped_sim = (sim_st.fail | sim_st.tripped).to(device=sim_dev, dtype=torch.bool)
         first_fail = sim_st.fail.to(device=device, dtype=torch.bool)
@@ -604,13 +656,13 @@ def _rollout_candidates_single_mc(
                     w_dec = rho_shift ** offset
                     blended = ((1.0 - w_dec) * mu_f + w_dec * t0_c).clamp(-1.0, 1.0)
                     shifted = torch.where(
-                        (k_idx_c == 0)[:, None],
+                        k_is_0_c,  # type: ignore[arg-type]
                         mu_f,
                         torch.where(
-                            (k_idx_c == 1)[:, None],
-                            torch.zeros_like(mu_f),
+                            k_is_1_c,  # type: ignore[arg-type]
+                            zero_act_c,  # type: ignore[arg-type]
                             torch.where(
-                                (k_idx_c == 2)[:, None],
+                                k_is_2_c,  # type: ignore[arg-type]
                                 0.5 * mu_f,
                                 blended,
                             ),
@@ -846,6 +898,92 @@ def _lexicographic_order(
     non_surv_key = surv_tier + prob_pen + ticks_pen
     key = torch.where(cand_survived, q_norm + idx_tie, non_surv_key + q_norm + idx_tie)
     return torch.argsort(key, dim=1)
+
+
+def _compute_weights_and_confidence(
+    cand_q_64: torch.Tensor,
+    cand_surv: torch.Tensor,
+    best_surv_tier_mask: torch.Tensor,
+    order_final: torch.Tensor,
+    best_idx: torch.Tensor,
+    orig_q_64: torch.Tensor,
+    best_q_64: torch.Tensor,
+    tie_thresh: torch.Tensor,
+    genuine_improve: torch.Tensor,
+    *,
+    beta: float,
+    top_k_cap: int,
+    orig_scale_floor: float = 0.05,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fully vectorized scale-invariant `cand_weights (B, K)` and `sample_confidence (B,)` (zero CPU-GPU syncs).
+
+    Uses `max(|orig_q|, orig_scale_floor)` (default `0.05`) instead of `1.0` so delicate low-cost
+    plants (e.g., `0.13 -> 0.01`, `-92%`) and calm-Hold confirmations (`0.02 -> 0.25`) receive the
+    same relative distillation confidence as high-cost linear plants (`1000 -> 80`, `-92%`), while
+    preserving exact `sample_confidence == 0.0` on pure noise ties.
+    """
+    b, K = cand_q_64.shape
+    dev = cand_q_64.device
+    scale_floor = max(1e-6, float(orig_scale_floor))
+    orig_surv = cand_surv[:, 0]
+    orig_in_best_tier = best_surv_tier_mask[:, 0]
+
+    # --- Branch A: genuine_improve == True ---
+    elig_orig_tier = best_surv_tier_mask & (cand_q_64 <= orig_q_64[:, None] + 1e-12)
+    elig = torch.where(orig_in_best_tier[:, None], elig_orig_tier, best_surv_tier_mask)
+
+    scale_orig = orig_q_64.abs().clamp_min(scale_floor)
+    scale_best = best_q_64.abs().clamp_min(scale_floor)
+    scale = torch.where(orig_in_best_tier, scale_orig, scale_best)
+    ref_q = torch.where(orig_in_best_tier, orig_q_64, best_q_64)
+    adv = torch.nan_to_num((ref_q[:, None] - cand_q_64) / scale[:, None], nan=0.0, posinf=0.0, neginf=0.0)
+
+    rel_improv = (orig_q_64 - best_q_64) / scale_orig
+    conf_improve = torch.where(
+        orig_in_best_tier,
+        rel_improv.clamp(min=0.05, max=1.0),
+        torch.ones((b,), device=dev, dtype=torch.float64),
+    )
+
+    # Sharpen to top-K strictly improving candidates in lexicographic order (fully vectorized)
+    cap = max(1, int(top_k_cap))
+    elig_ord = torch.gather(elig, 1, order_final)
+    elig_rank_ord = elig_ord.to(torch.long).cumsum(dim=1)
+    kept_ord = elig_ord & (elig_rank_ord <= cap)
+    elig_capped = torch.zeros_like(elig)
+    elig_capped.scatter_(1, order_final, kept_ord)
+
+    best_onehot_bool = F.one_hot(best_idx, num_classes=K).to(dtype=torch.bool)
+    has_any_elig = elig_capped.any(dim=1, keepdim=True)
+    elig_final = torch.where(has_any_elig, elig_capped, best_onehot_bool)
+
+    neg_inf = torch.full_like(adv, -float("inf"))
+    logits = torch.where(elig_final, float(beta) * adv, neg_inf)
+    w_improve = F.softmax(logits, dim=-1)
+    w_improve = torch.where(elig_final, w_improve, torch.zeros_like(w_improve))
+    w_improve = w_improve / w_improve.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+
+    # --- Branch B: genuine_improve == False (calm confirmation anchor vs pure noise tie) ---
+    w_tie = best_onehot_bool.to(dtype=torch.float64)
+    if K > 1:
+        other_q = cand_q_64[:, 1:]
+        med_other = torch.median(other_q, dim=1).values
+        margin_other = med_other - orig_q_64
+        med_beats_thr = margin_other > tie_thresh
+        any_other_trip = (~cand_surv[:, 1:]).any(dim=1)
+        rel_margin = (margin_other / med_other.abs().clamp_min(scale_floor)).clamp_min(0.0)
+        conf_calm = torch.where(
+            med_beats_thr,
+            rel_margin.clamp(min=0.15, max=0.50),
+            torch.where(any_other_trip, torch.full_like(rel_margin, 0.15), torch.zeros_like(rel_margin)),
+        )
+        conf_tie = torch.where(orig_surv, conf_calm, torch.zeros_like(conf_calm))
+    else:
+        conf_tie = torch.zeros((b,), device=dev, dtype=torch.float64)
+
+    cand_weights = torch.where(genuine_improve[:, None], w_improve, w_tie)
+    sample_confidence = torch.where(genuine_improve, conf_improve, conf_tie)
+    return cand_weights, sample_confidence
 
 
 @torch.no_grad()
@@ -1139,65 +1277,21 @@ def search_at_fork(
         best_q_64 = cand_q_64[ar_b, best_idx]
         improvement_64 = (orig_q_64 - best_q_64).clamp_min(0.0)
 
-        # Build improvement-weighted target distribution `cand_weights (B, K)` & `sample_confidence (B,)`
-        cand_weights = torch.zeros((b, K), device=dev, dtype=torch.float64)
-        sample_confidence = torch.zeros((b,), device=dev, dtype=torch.float64)
-        beta = float(cfg_use.temp_beta)
-
-        for u in range(b):
-            if bool(genuine_improve[u].item()):
-                if bool(orig_in_best_tier[u].item()):
-                    elig = best_surv_tier_mask[u] & (cand_q_64[u] <= orig_q_64[u] + 1e-12)
-                    scale_u = max(abs(float(orig_q_64[u].item())), 1.0)
-                    adv_u = (orig_q_64[u] - cand_q_64[u]) / scale_u
-                    conf_u = min(1.0, max(0.05, float((orig_q_64[u] - best_q_64[u]).item()) / scale_u))
-                else:
-                    elig = best_surv_tier_mask[u]
-                    scale_u = max(abs(float(best_q_64[u].item())), 1.0)
-                    adv_u = (best_q_64[u] - cand_q_64[u]) / scale_u
-                    conf_u = 1.0
-                # Sharpen to top-K strictly improving candidates so noisy suboptimal draws never dilute target
-                top_k_cap = max(1, int(getattr(cfg_use, "top_k_weights", 3)))
-                if int(elig.sum().item()) > top_k_cap:
-                    top_ord = order_final[u]
-                    kept_mask = torch.zeros((K,), device=dev, dtype=torch.bool)
-                    kept_n = 0
-                    for idx_c in top_ord.tolist():
-                        if bool(elig[idx_c].item()):
-                            kept_mask[idx_c] = True
-                            kept_n += 1
-                            if kept_n >= top_k_cap:
-                                break
-                    elig = kept_mask
-                if not bool(elig.any().item()):
-                    elig = torch.zeros((K,), device=dev, dtype=torch.bool)
-                    elig[int(best_idx[u].item())] = True
-                logits_u = torch.where(elig, beta * adv_u, torch.full_like(adv_u, -1e9))
-                w_u = F.softmax(logits_u, dim=-1)
-                # Ensure exact zero on ineligible entries and exact unit sum
-                w_u = torch.where(elig, w_u, torch.zeros_like(w_u))
-                w_u = w_u / w_u.sum().clamp_min(1e-12)
-                cand_weights[u] = w_u
-                sample_confidence[u] = conf_u
-            else:
-                # No candidate beat orig beyond tie_tol:
-                # Distinguish (A) calm/well-controlled state where orig strictly beats moving away
-                # vs (B) genuine uninformative noise tie where all candidates produce identical cost.
-                b_u = int(best_idx[u].item())
-                cand_weights[u, b_u] = 1.0
-                if bool(orig_surv[u].item()) and K > 1:
-                    other_q = cand_q_64[u, 1:]
-                    med_other = float(torch.median(other_q).item())
-                    orig_u_val = float(orig_q_64[u].item())
-                    thr_u = float(tie_thresh[u].item())
-                    any_other_trip = bool((~cand_surv[u, 1:]).any().item())
-                    if any_other_trip or ((med_other - orig_u_val) > thr_u):
-                        rel_margin = max(0.0, (med_other - orig_u_val) / max(abs(med_other), 1.0))
-                        sample_confidence[u] = min(0.50, max(0.15, rel_margin)) if (med_other - orig_u_val) > thr_u else 0.15
-                    else:
-                        sample_confidence[u] = 0.0
-                else:
-                    sample_confidence[u] = 0.0
+        # Build scale-invariant improvement-weighted target distribution `cand_weights (B, K)` & `sample_confidence (B,)`
+        cand_weights, sample_confidence = _compute_weights_and_confidence(
+            cand_q_64,
+            cand_surv,
+            best_surv_tier_mask,
+            order_final,
+            best_idx,
+            orig_q_64,
+            best_q_64,
+            tie_thresh,
+            genuine_improve,
+            beta=float(cfg_use.temp_beta),
+            top_k_cap=max(1, int(getattr(cfg_use, "top_k_weights", 3))),
+            orig_scale_floor=float(getattr(cfg_use, "orig_scale_floor", 0.05)),
+        )
 
         # Exact TwoHot Bellman value target:
         #   survived -> cand_rollout_cost[b, best] + gamma^H * cand_tail_raw[b, best]
@@ -1216,16 +1310,34 @@ def search_at_fork(
         best_action = cand_actions_t0[ar_b, best_idx].contiguous()
         elite_macro = cand_macro[ar_b, best_idx].contiguous()
 
+        stat_vals = (
+            torch.stack(
+                (
+                    orig_q_64.mean(),
+                    best_q_64.mean(),
+                    improvement_64.mean(),
+                    genuine_improve.to(torch.float64).mean(),
+                    (sample_confidence == 0.0).to(torch.float64).mean(),
+                    orig_surv.to(torch.float64).mean(),
+                    best_surv.to(torch.float64).mean(),
+                    sample_confidence.mean(),
+                    belief_entropy.to(device=dev, dtype=torch.float64).mean(),
+                )
+            )
+            .detach()
+            .cpu()
+            .tolist()
+        )
         stats: dict[str, float] = {
-            "mean_orig_q": float(orig_q_64.mean().item()),
-            "mean_best_q": float(best_q_64.mean().item()),
-            "mean_improvement": float(improvement_64.mean().item()),
-            "improved_frac": float(genuine_improve.float().mean().item()),
-            "tie_frac": float((sample_confidence == 0.0).float().mean().item()),
-            "orig_surv_frac": float(orig_surv.float().mean().item()),
-            "best_surv_frac": float(best_surv.float().mean().item()),
-            "mean_confidence": float(sample_confidence.mean().item()),
-            "mean_belief_entropy": float(belief_entropy.float().mean().item()),
+            "mean_orig_q": float(stat_vals[0]),
+            "mean_best_q": float(stat_vals[1]),
+            "mean_improvement": float(stat_vals[2]),
+            "improved_frac": float(stat_vals[3]),
+            "tie_frac": float(stat_vals[4]),
+            "orig_surv_frac": float(stat_vals[5]),
+            "best_surv_frac": float(stat_vals[6]),
+            "mean_confidence": float(stat_vals[7]),
+            "mean_belief_entropy": float(stat_vals[8]),
             "n_belief_worlds": float(w_cnt),
             "n_candidates": float(K),
             "cem_rounds": float(cem_rounds),
