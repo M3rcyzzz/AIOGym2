@@ -482,6 +482,25 @@ def observe(
                 torch.where(zon_b, (t["hi"] < 5e5).to(t["hi"].dtype), torch.zeros_like(t["hi"])),
             )
         )
+    gain_sign_pub = c["psign"]
+    if batch.wiring_spec is not None:
+        # Never expose bare-actuator `psign` as a verified write-point direction on uncertified
+        # `outer_pi_sp` / `unknown` write points (preserve `pairing` link provenance with unknown
+        # direction `0.0` unless explicitly certified on `CompiledWiring`; bit-exact for unwired,
+        # `direct_actuator`, and `built_in_sp`).
+        from hflash.wiring import ROLE_OUTER_PI_SP, ROLE_UNKNOWN
+
+        wspec = batch.wiring_spec
+        dev_gs = gain_sign_pub.device
+        r_id = wspec.role_id.to(dev_gs)
+        is_outer_or_unk = (r_id == ROLE_OUTER_PI_SP) | (r_id == ROLE_UNKNOWN)
+        wp_known = wspec.write_point_prior_known.to(dev_gs)
+        cert_sgn = wspec.certified_gain_sign.to(device=dev_gs, dtype=gain_sign_pub.dtype)
+        gain_sign_pub = torch.where(
+            is_outer_or_unk,
+            torch.where(wp_known, cert_sgn, torch.zeros_like(gain_sign_pub)),
+            gain_sign_pub,
+        )
     obs = build_obs(
         y=state.y,
         prev_y=state.prev_y,
@@ -508,7 +527,7 @@ def observe(
         slew=c["slew"],
         mv_mask=c["mvm"],
         pairing=c["link"],
-        gain_sign=c["psign"],
+        gain_sign=gain_sign_pub,
         dt=c["dt"],
         units=units,
         unpaired=unpaired,

@@ -1946,6 +1946,8 @@ def _build_cross_matrix_base_work_order(
                         period_ticks=1,
                         delay_ticks=0,
                         readback_source="actuator_pos",
+                        prior_direction_certified=True,
+                        certified_gain_sign=1.0,
                     )
                 )
     else:

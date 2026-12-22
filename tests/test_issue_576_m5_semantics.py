@@ -29,7 +29,7 @@ Covers BOTH Issue #576 bugs with exact reviewer reproducers and mathematical inv
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import math
 from pathlib import Path
 from typing import Any
@@ -37,6 +37,7 @@ from typing import Any
 import pytest
 import torch
 
+from aio.m4.control_v1 import ControlV1Session
 from aio.m4.core_v5 import M5Config, M5Policy, M5TrainWrapper
 from aio.m4.dev_diag_720 import (
     _generate_blind_prehistory,
@@ -51,17 +52,22 @@ from aio.m4.m5_controller import (
     M5ControlV1Adapter,
     build_prior_v2_from_public_obs,
     compute_public_write_auth_and_clip,
+    make_m5_control_v1_session,
 )
 from aio.m4.m5_trainer import (
     M5Ticket,
     M5TrainConfig,
+    build_hflash_batch_for_ticket,
+    extract_static_sysid_targets,
     ppo_update_m5,
     rollout_m5_batch,
+    sample_v50_ticket,
     save_m5_deploy_checkpoint,
 )
 from aio.m4.obs_v2 import (
     CV_IDX,
     F_CV_V2,
+    MV_IDX,
     ObsV2Step,
     build_obs_v2_from_public_obs,
     build_obs_v2_step,
@@ -69,14 +75,25 @@ from aio.m4.obs_v2 import (
     parse_bound_active_state,
     symlog,
 )
+from aio.m4.rl_v5 import gaussian_logp
 from aio.m4.wiring_v1_bridge import build_v1_events_from_wiring, build_v1_point_table_from_wiring
 from hflash.control.baselines import Hold
 from hflash.core.step import observe, reset, step
-from hflash.core.types import FaultSpec
+from hflash.core.types import FaultSpec, view_fields
 from hflash.plants import prior as PR
 from hflash.plants.mech_builder import build_mech
 from hflash.protocol.obs import Obs, PublicSpec, build_obs
-from hflash.wiring import ChannelWiringSpec, compile_wiring_recipe, inspect_batch_port_capabilities
+from hflash.wiring import (
+    PRIOR_PROVENANCE_NAMES,
+    PRIOR_PROV_BARE_ACTUATOR,
+    PRIOR_PROV_OUTER_PI_CERTIFIED,
+    PRIOR_PROV_OUTER_PI_UNVERIFIED,
+    PRIOR_PROV_PLANT_NATIVE_SP,
+    ROLE_OUTER_PI_SP,
+    ChannelWiringSpec,
+    compile_wiring_recipe,
+    inspect_batch_port_capabilities,
+)
 from hflash.work_order import WorkOrderRecipe, compile_work_order
 
 
@@ -413,16 +430,16 @@ def test_tri_state_contract_and_inactive_display_range_invariance() -> None:
             "max_age_s": 30.0,
             "ttl_s": 5.0,
             "cv": {
-                "cv0": {"pv": "cv0.PV", "unit": "K", "range": [r_lo_0, 10.0], "zone": {"low": None, "high": 10.0}, "tolerance": 2.0, "priority": 1.0},
-                "cv1": {"pv": "cv1.PV", "unit": "K", "range": [r_lo_0, 10.0], "zone": {"low": None, "high": 10.0}, "tolerance": 2.0, "priority": 1.0},
-                "cv2": {"pv": "cv2.PV", "unit": "K", "range": [2.0, r_hi_2], "zone": {"low": 2.0, "high": None}, "tolerance": 2.0, "priority": 1.0},
-                "cv3": {"pv": "cv3.PV", "unit": "K", "range": [-100.0, 100.0], "zone": {"low": -100.0, "high": 100.0}, "tolerance": 1.0, "priority": 1.0},
-                "cv4": {"pv": "cv4.PV", "unit": "K", "range": [r_lo_0, r_hi_2], "zone": {"low": None, "high": None}, "tolerance": 2.0, "priority": 1.0},
-                "cv5": {"pv": "cv5.PV", "unit": "K", "range": [r_lo_5, 10.0], "zone": {"low": None, "high": 10.0}, "tolerance": 2.0, "priority": 1.0},
+                "cv0": {"pv": "cv0.pv", "unit": "K", "range": [r_lo_0, 10.0], "zone": {"low": None, "high": 10.0}, "tolerance": 2.0, "priority": 1.0},
+                "cv1": {"pv": "cv1.pv", "unit": "K", "range": [r_lo_0, 10.0], "zone": {"low": None, "high": 10.0}, "tolerance": 2.0, "priority": 1.0},
+                "cv2": {"pv": "cv2.pv", "unit": "K", "range": [2.0, r_hi_2], "zone": {"low": 2.0, "high": None}, "tolerance": 2.0, "priority": 1.0},
+                "cv3": {"pv": "cv3.pv", "unit": "K", "range": [-100.0, 100.0], "zone": {"low": -100.0, "high": 100.0}, "tolerance": 1.0, "priority": 1.0},
+                "cv4": {"pv": "cv4.pv", "unit": "K", "range": [r_lo_0, r_hi_2], "zone": {"low": None, "high": None}, "tolerance": 2.0, "priority": 1.0},
+                "cv5": {"pv": "cv5.pv", "unit": "K", "range": [r_lo_5, 10.0], "zone": {"low": None, "high": 10.0}, "tolerance": 2.0, "priority": 1.0},
             },
             "mv": {
-                "mv0": {"applied": "mv0.APPLIED", "unit": "%", "range": [-1.0, 1.0], "limits": {"low": -1.0, "high": 1.0}, "max_step": 0.1},
-                "mv1": {"applied": "mv1.APPLIED", "unit": "%", "range": [-1.0, 1.0], "limits": {"low": -1.0, "high": 1.0}, "max_step": 0.1},
+                "mv0": {"kind": "direct", "applied": "mv0.applied", "unit": "%", "range": [-1.0, 1.0], "limits": {"low": -1.0, "high": 1.0}, "max_step": 0.1},
+                "mv1": {"kind": "direct", "applied": "mv1.applied", "unit": "%", "range": [-1.0, 1.0], "limits": {"low": -1.0, "high": 1.0}, "max_step": 0.1},
             },
             "links": [
                 {"from": "mv0", "to": "cv0", "direction": "positive"},
@@ -432,26 +449,38 @@ def test_tri_state_contract_and_inactive_display_range_invariance() -> None:
 
     t0 = datetime(2026, 6, 1, 0, 0, 0, tzinfo=timezone.utc)
     ts0 = t0.isoformat().replace("+00:00", "Z")
-    evs = [
-        {"signal": "cv0.PV", "value": -5.0, "quality": "good", "sampled_at": ts0},
-        {"signal": "cv1.PV", "value": 14.0, "quality": "good", "sampled_at": ts0},
-        {"signal": "cv2.PV", "value": 25.0, "quality": "good", "sampled_at": ts0},
-        {"signal": "cv3.PV", "value": 30.0, "quality": "good", "sampled_at": ts0},
-        {"signal": "cv4.PV", "value": 999.0, "quality": "good", "sampled_at": ts0},
-        # cv5.PV intentionally omitted (missing reading!)
-        {"signal": "mv0.APPLIED", "value": 0.2, "quality": "good", "sampled_at": ts0},
-        {"signal": "mv1.APPLIED", "value": -0.3, "quality": "good", "sampled_at": ts0},
+    evs_valid = [
+        {"signal": "cv0.pv", "value": -5.0, "quality": "good", "sampled_at": ts0, "available_at": ts0},
+        {"signal": "cv1.pv", "value": 14.0, "quality": "good", "sampled_at": ts0, "available_at": ts0},
+        {"signal": "cv2.pv", "value": 25.0, "quality": "good", "sampled_at": ts0, "available_at": ts0},
+        {"signal": "cv3.pv", "value": 30.0, "quality": "good", "sampled_at": ts0, "available_at": ts0},
+        {"signal": "cv4.pv", "value": 999.0, "quality": "good", "sampled_at": ts0, "available_at": ts0},
+        {"signal": "cv5.pv", "value": -50.0, "quality": "good", "sampled_at": ts0, "available_at": ts0},
+        {"signal": "mv0.applied", "value": 0.2, "quality": "good", "sampled_at": ts0, "available_at": ts0},
+        {"signal": "mv1.applied", "value": -0.3, "quality": "good", "sampled_at": ts0, "available_at": ts0},
     ]
     ad_a = M5ControlV1Adapter(_make_v1_pt(-1.0, 8.0, -1.0), policy=pol, device="cpu")
     ad_b = M5ControlV1Adapter(_make_v1_pt(-101.0, 108.0, -1e6), policy=pol, device="cpu")
-    ad_a.ingest(evs)
-    ad_b.ingest(evs)
+    ad_a.ingest(evs_valid)
+    ad_b.ingest(evs_valid)
     dec_a = ad_a.suggest(t0)
     dec_b = ad_b.suggest(t0)
     for mid in ("mv0", "mv1"):
+        assert dec_a["moves"][mid]["status"] == "suggest"
         assert dec_a["moves"][mid]["status"] == dec_b["moves"][mid]["status"]
         assert float(dec_a["moves"][mid]["move"]) == pytest.approx(float(dec_b["moves"][mid]["move"]), abs=1e-7)
         assert float(dec_a["moves"][mid]["delta"]) == pytest.approx(float(dec_b["moves"][mid]["delta"]), abs=1e-7)
+
+    # Missing enabled CV sensor must strictly refuse (ControlV1Session safety contract — never guess!)
+    evs_missing_cv5 = [e for e in evs_valid if e["signal"] != "cv5.pv"]
+    ad_miss = M5ControlV1Adapter(_make_v1_pt(-101.0, 108.0, -1e6), policy=pol, device="cpu")
+    ad_miss.ingest(evs_missing_cv5)
+    dec_miss = ad_miss.suggest(t0)
+    for mid in ("mv0", "mv1"):
+        assert dec_miss["moves"][mid]["status"] == "unavailable"
+        assert dec_miss["moves"][mid]["reason"] == "cv_invalid:cv5:missing"
+        assert dec_miss["moves"][mid]["move"] is None
+        assert dec_miss["moves"][mid]["proposed"] is None
 
 
 # ==============================================================================
@@ -646,8 +675,6 @@ def test_four_pipeline_parity_on_same_real_hflash_work_order(tmp_path: Path) -> 
                 "high": float(obs0_p["cv_hi"][0, i]) if ha_i else None,
             }
             pt["cv"][rname]["tolerance"] = float(obs0_p["cv_tol"][0, i])
-        elif "dv" in pt and rname in pt["dv"]:
-            pt["dv"][rname]["tolerance"] = float(obs0_p["cv_tol"][0, i])
 
     adapter = M5ControlV1Adapter.from_checkpoint(pt, ckpt_path, device="cpu", decision_mode="shadow")
     t0 = datetime(2026, 6, 1, 0, 0, 0, tzinfo=timezone.utc)
@@ -925,3 +952,403 @@ def test_unified_wiring_continuous_timeline_all_four_modes() -> None:
         )
         _ = dumps_strict_json(r_slice, indent=0)
         _ = dumps_strict_json(r_blind, indent=0)
+
+
+# ==============================================================================
+# 7. Issue #576 Part 2 (2026-12-22T03:29:59Z) — Repro 1: Zero Prior vs Aux Sign Conflict
+# ==============================================================================
+def test_part2_repro1_zero_prior_vs_aux_sign_conflict_across_all_wiring_modes() -> None:
+    def _perm_mv(t: torch.Tensor, mv_perm: Any) -> torch.Tensor:
+        return t if mv_perm is None else torch.gather(t, 1, mv_perm)
+
+    # A. Exact Reviewer Reproducer 1: Ticket 430 (turndown, full, cold_start)
+    t_cfg = M5TrainConfig(size="tiny", steps=32, use_work_order=True)
+    tk430 = sample_v50_ticket(430, t_cfg)
+    assert tk430.family == "turndown" and tk430.prior_mode == "full" and tk430.prehistory_mode == "cold_start"
+    b430, st430, _wo430 = build_hflash_batch_for_ticket(tk430, steps=32, device="cpu")
+    obs430 = observe(b430, st430, 0, units="physical")
+    prior430 = build_prior_v2_from_public_obs(obs430, is_paired=True)
+    tgt430 = extract_static_sysid_targets(b430, st430, k_handover=0, device=torch.device("cpu"))
+
+    assert b430.wiring_spec is not None
+    role_pub = _perm_mv(b430.wiring_spec.role_id, b430.mv_perm)
+    role_3d = role_pub[:, None, :].expand(-1, b430.ncv, -1)
+    p_dir = prior430[..., 1]
+    p_known = (prior430[..., 2] > 0.5) & (p_dir.abs() > 0.5)
+    aux_m = tgt430["coupled_mask"] > 0.5
+    aux_s = tgt430["sign_k"]
+    outer_m = role_3d == ROLE_OUTER_PI_SP
+    non_outer_m = ~outer_m
+
+    # Unverified outer_pi_sp write-points MUST NOT expose bare-actuator psign as verified prior direction!
+    assert int((role_pub == ROLE_OUTER_PI_SP).sum()) > 0
+    assert int((outer_m & p_known).sum()) == 0
+    # Zero prior-vs-aux sign conflicts on BOTH outer_pi_sp AND non-outer channels!
+    both_outer = outer_m & p_known & aux_m
+    both_non_outer = non_outer_m & p_known & aux_m
+    assert int((both_outer & (p_dir * aux_s < 0)).sum()) == 0
+    assert int(both_non_outer.sum()) > 0
+    assert int((both_non_outer & (p_dir * aux_s < 0)).sum()) == 0
+
+    # Provenance metadata on CompiledWiring (bare vs outer_pi_unverified vs outer_pi_certified vs native_sp)
+    provs = b430.wiring_spec.edge_prior_provenance(episode=0)
+    assert len(provs) > 0
+    for p in provs:
+        if p["role"] == "direct_actuator":
+            assert p["direction_basis"] == PRIOR_PROVENANCE_NAMES[PRIOR_PROV_BARE_ACTUATOR] and p["write_point_prior_known"] is True
+        elif p["role"] == "built_in_sp":
+            assert p["direction_basis"] == PRIOR_PROVENANCE_NAMES[PRIOR_PROV_PLANT_NATIVE_SP] and p["write_point_prior_known"] is True
+        elif p["role"] == "outer_pi_sp":
+            assert p["direction_basis"] == PRIOR_PROVENANCE_NAMES[PRIOR_PROV_OUTER_PI_UNVERIFIED] and p["write_point_prior_known"] is False
+
+    # B. All 4 wiring modes (`all_direct`, `native_only`, `all_sp`, `mixed_direct_sp`) -> 0 conflicts
+    for wmode in ("all_direct", "native_only", "all_sp", "mixed_direct_sp"):
+        b_raw = PR.build(6, seed=700, dims=(12, 5, 2, 2), family="standard_v2")
+        wo = compile_work_order(b_raw, WorkOrderRecipe(wiring_modes=(wmode,), plan_steps=16), seed=701)
+        o = observe(wo.batch, wo.initial_state, 0, units="physical")
+        pr = build_prior_v2_from_public_obs(o, is_paired=True)
+        tg = extract_static_sysid_targets(wo.batch, wo.initial_state, k_handover=0, device=torch.device("cpu"))
+        pk = (pr[..., 2] > 0.5) & (pr[..., 1].abs() > 0.5)
+        am = tg["coupled_mask"] > 0.5
+        bth = pk & am
+        assert int((bth & (pr[..., 1] * tg["sign_k"] < 0)).sum()) == 0, f"Conflict on mode={wmode}"
+
+    # C. Delay, RHP, and non-diagonally-dominant simultaneous multi-loop outer_pi_sp masking + certified outer_pi_sp
+    b_clean = PR.build(1, seed=8801, dims=(4, 2, 0, 0), family="standard_v2", permute_slots=False)
+    b_clean.c["mvm"][:] = 1.0
+    b_clean.c["rowm"][0, :2] = 1.0
+    b_clean.c["prc"][0, :2] = 1.0
+    b_clean.c["dvr"][:] = 0.0
+    b_clean.c["integ"][:] = 0.0
+    b_clean.c["link"][0, :, :] = 0.0
+    b_clean.c["link"][0, 0, 0] = 1.0
+    b_clean.c["link"][0, 1, 1] = 1.0
+    b_clean.c["psign"][0, 0] = -1.0
+    b_clean.c["psign"][0, 1] = 1.0
+    # Delay-free, RHP-free, diagonally dominant negative-gain inner loop on MV0 -> CV0, positive on MV1 -> CV1
+    P = view_fields(b_clean.P.reshape(-1, b_clean.P.shape[-1]), b_clean.lay)
+    P["K"][:, :, :] = 0.0
+    P["K"][:, 0, 0] = -2.0
+    P["K"][:, 1, 1] = 2.0
+    P["K"][:, 0, 1] = 0.1
+    P["K"][:, 1, 0] = -0.1
+    P["dead"][:] = 0.0
+    P["c0r"][:] = 1.0
+    P["c0i"][:] = 0.0
+    P["c1r"][:] = 0.0
+    P["c1i"][:] = 0.0
+    P["p1r"][:] = -0.5
+    P["p1i"][:] = 0.0
+    P["p2r"][:] = -0.5
+    P["p2i"][:] = 0.0
+    P["wa"][:] = 0.0
+
+    # 1. Clean delay-free diagonally dominant outer_pi_sp with explicit certified sign = +1.0
+    specs_cert = [
+        ChannelWiringSpec(
+            mv_idx=0, physical_device_id="u0.mv0", write_tag="sp0", write_unit="K",
+            role="outer_pi_sp", inner_pv_idx=0, kp=-0.5, ti=10.0,
+            prior_direction_certified=True, certified_gain_sign=1.0,
+        ),
+        ChannelWiringSpec(
+            mv_idx=1, physical_device_id="u0.mv1", write_tag="sp1", write_unit="K",
+            role="outer_pi_sp", inner_pv_idx=1, kp=0.5, ti=10.0,
+            prior_direction_certified=True, certified_gain_sign=1.0,
+        ),
+    ]
+    b_cert = compile_wiring_recipe(b_clean, [specs_cert])
+    st_cert = reset(b_cert, calm=True)
+    obs_cert = observe(b_cert, st_cert, 0, units="physical")
+    pr_cert = build_prior_v2_from_public_obs(obs_cert, is_paired=True)
+    tg_cert = extract_static_sysid_targets(b_cert, st_cert, k_handover=0, device=torch.device("cpu"))
+    assert b_cert.wiring_spec is not None
+    assert b_cert.wiring_spec.edge_prior_provenance(0)[0]["direction_basis"] == PRIOR_PROVENANCE_NAMES[PRIOR_PROV_OUTER_PI_CERTIFIED]
+    assert float(pr_cert[0, 0, 0, 1]) == 1.0 and float(pr_cert[0, 0, 0, 2]) == 1.0
+    assert float(tg_cert["coupled_mask"][0, 0, 0]) == 1.0 and float(tg_cert["sign_k"][0, 0, 0]) == 1.0
+
+    # 2. Large dead-time on MV0 -> cleanly masked out of aux supervision!
+    P_del = view_fields(b_cert.P.reshape(-1, b_cert.P.shape[-1]), b_cert.lay)
+    P_del["dead"][:, 0, 0] = 20.0
+    tg_del = extract_static_sysid_targets(b_cert, st_cert, k_handover=0, device=torch.device("cpu"))
+    assert float(tg_del["edge_mask_lin"][0, 0, 0]) == 0.0
+    P_del["dead"][:] = 0.0
+
+    # 3. RHP inverse response on MV0 (`init_slope < 0`) -> cleanly masked out!
+    P_del["c0r"][:, 0, 0] = -1.0
+    tg_rhp = extract_static_sysid_targets(b_cert, st_cert, k_handover=0, device=torch.device("cpu"))
+    assert float(tg_rhp["edge_mask_lin"][0, 0, 0]) == 0.0
+    P_del["c0r"][:, 0, 0] = 1.0
+
+    # 4. Non-diagonally-dominant simultaneous multi-loop coupling -> cleanly masked out!
+    P_del["K"][:, 0, 1] = 2.5
+    P_del["K"][:, 1, 0] = 2.5
+    tg_mimo = extract_static_sysid_targets(b_cert, st_cert, k_handover=0, device=torch.device("cpu"))
+    assert float(tg_mimo["edge_mask_lin"][0, 0, 0]) == 0.0
+    assert float(tg_mimo["edge_mask_lin"][0, 1, 1]) == 0.0
+
+
+# ==============================================================================
+# 8. Issue #576 Part 2 (2026-12-22T03:29:59Z) — Repro 2: M5ControlV1Adapter -> ControlV1Session
+# ==============================================================================
+def test_part2_repro2_m5_control_v1_adapter_shares_control_v1_session() -> None:
+    b_m = PR.build(1, seed=5762, dims=(8, 4, 0, 0), family="standard_v2")
+    b_m.c["mvm"][:] = 1.0
+    wo = compile_work_order(
+        b_m,
+        WorkOrderRecipe(
+            wiring_modes=("mixed_direct_sp",),
+            period_ticks_choices=(1,),
+            delay_ticks_choices=(0,),
+            in_flight_policies=("ordered_pipelined",),
+            auth_event_prob=0.0,
+            plan_steps=16,
+        ),
+        seed=5762,
+        calm_reset=True,
+    )
+    obs0 = observe(wo.batch, wo.initial_state, 0, units="physical")
+    pt = build_v1_point_table_from_wiring("repro2_site", wo.batch, obs0, episode=0, units="physical")
+    spec0 = wo.batch.public_spec(episode=0, units="physical", unpaired=False)
+    # Match exact one-sided zone & cv_tol semantics for apples-to-apples controller parity
+    for i, rname in enumerate(spec0.row_names):
+        if rname in pt["cv"] and float(obs0["cv_is_zone"][0, i]) > 0.5:
+            la_i = float(obs0["cv_lo_active"][0, i]) > 0.5
+            ha_i = float(obs0["cv_hi_active"][0, i]) > 0.5
+            pt["cv"][rname]["zone"] = {
+                "low": float(obs0["cv_lo"][0, i]) if la_i else None,
+                "high": float(obs0["cv_hi"][0, i]) if ha_i else None,
+            }
+            pt["cv"][rname]["tolerance"] = float(obs0["cv_tol"][0, i])
+
+    t0 = datetime(2026, 6, 1, 0, 0, 0, tzinfo=timezone.utc)
+    dt_s = float(obs0["dt"][0].item())
+    evs_raw = build_v1_events_from_wiring(wo.batch, obs0, wo.initial_state, episode=0, ts=t0, dt_s=dt_s)
+    inactive_sigs = set()
+    for rname, cspec in pt["cv"].items():
+        if isinstance(cspec.get("zone"), dict):
+            if cspec["zone"].get("low") is None:
+                inactive_sigs.add(f"{rname}.zone_low")
+            if cspec["zone"].get("high") is None:
+                inactive_sigs.add(f"{rname}.zone_high")
+    evs = [e for e in evs_raw if e["signal"] not in inactive_sigs]
+
+    torch.manual_seed(5762)
+    pol = M5Policy(M5Config(size="tiny", refresh=4, window=16, patch=4)).eval()
+    adapter = M5ControlV1Adapter(pt, policy=pol, device="cpu", decision_mode="shadow")
+    sess = make_m5_control_v1_session(pt, pol, device="cpu", decision_mode="shadow")
+    assert isinstance(adapter.session, ControlV1Session)
+    assert isinstance(sess, ControlV1Session)
+
+    adapter.ingest(evs)
+    sess.ingest(evs)
+    dec_ad = adapter.suggest(t0)
+    dec_se = sess.suggest(t0)
+    assert dec_ad["moves"] == dec_se["moves"]
+
+    # Mixed 2-SP + 2-direct valid events: 4/4 real `suggest`, `proposed == base + delta`, `< 1e-5` parity vs AIOM5PublicController!
+    kinds = [pt["mv"][m]["kind"] for m in pt["mv"]]
+    assert kinds.count("pid_sp") == 2 and kinds.count("direct") == 2
+
+    ctl = AIOM5PublicController(pol, device="cpu", units="physical")
+    ctl.reset(wo.batch.public_spec(units="physical", unpaired=False))
+    a_ctl = ctl.act(obs0)
+    for j, mid in enumerate(spec0.mv_names):
+        assert mid in dec_ad["moves"]
+        m_dec = dec_ad["moves"][mid]
+        assert m_dec["status"] == "suggest"
+        assert math.isclose(float(m_dec["proposed"]), float(m_dec["base"]) + float(m_dec["delta"]), abs_tol=1e-9)
+        a_ad = float(m_dec["delta"]) / float(pt["mv"][mid]["max_step"])
+        assert abs(a_ad - float(a_ctl[0, j])) < 1e-5
+
+    # Abnormal events: missing applied, stale applied, revoked write_allowed, manual mode -> STRICTLY REFUSED (never guess!)
+    ts_stale = (t0 - timedelta(seconds=600)).isoformat().replace("+00:00", "Z")
+    ts0 = t0.isoformat().replace("+00:00", "Z")
+    abnormal_cases = [
+        ("missing_applied", [e for e in evs if not e["signal"].endswith(".applied")], "applied_missing"),
+        (
+            "stale_applied",
+            [
+                ({**e, "sampled_at": ts_stale, "available_at": ts_stale} if e["signal"].endswith(".applied") else e)
+                for e in evs
+            ],
+            "applied_stale",
+        ),
+        (
+            "revoked_write_allowed",
+            [({**e, "value": False} if e["signal"].endswith(".write_allowed") else e) for e in evs]
+            + [
+                {"signal": f"{mid}.write_allowed", "value": False, "quality": "good", "sampled_at": ts0, "available_at": ts0, "sequence": 99}
+                for mid in pt["mv"]
+            ],
+            "write_not_allowed",
+        ),
+        (
+            "manual_mode",
+            [({**e, "value": "manual"} if e["signal"].endswith(".mode") else e) for e in evs]
+            + [
+                {"signal": f"{mid}.mode", "value": "manual", "quality": "good", "sampled_at": ts0, "available_at": ts0, "sequence": 99}
+                for mid in pt["mv"]
+            ],
+            "mode_manual",
+        ),
+    ]
+    for label, ev_ab, expected_reason in abnormal_cases:
+        ad_ab = M5ControlV1Adapter(pt, policy=pol, device="cpu", decision_mode="shadow")
+        ad_ab.ingest(ev_ab)
+        dec_ab = ad_ab.suggest(t0)
+        for mid in pt["mv"]:
+            md = dec_ab["moves"][mid]
+            assert md["status"] != "suggest", f"{label}: must refuse {mid}"
+            assert md["proposed"] is None, f"{label}: must NEVER guess midpoint/proposed on {mid}"
+            assert expected_reason in str(md.get("reason", "")), f"{label}: unexpected reason={md.get('reason')}"
+
+
+# ==============================================================================
+# 9. Issue #576 Part 2 (2026-12-22T03:29:59Z) — Repro 3: Exact logp, Pre-Action V(s_t), V(s_T), Chunk Invariance
+# ==============================================================================
+def test_part2_repro3_exact_logp_pre_action_critic_terminal_bootstrap_and_chunk_invariance() -> None:
+    torch.manual_seed(5763)
+    cfg = M5TrainConfig(
+        size="tiny",
+        refresh=4,
+        window=16,
+        patch=4,
+        steps=32,
+        groups=4,
+        batch=4,
+        micro_batch=16,
+        time_chunk=32,
+        max_prehistory=0,
+        use_critic=True,
+        use_aux_sysid=True,
+        use_work_order=True,
+        ppo_epochs=1,
+        device="cpu",
+    )
+    tk16 = sample_v50_ticket(16, cfg)
+    b16, st16, _wo16 = build_hflash_batch_for_ticket(tk16, steps=32, device="cpu")
+    wrapper = M5TrainWrapper(cfg.to_m5_config(), priv_dim=16, use_critic=True).eval()
+    buf = rollout_m5_batch(wrapper, b16, st16, tk16, cfg, device=torch.device("cpu"), use_bf16=False)
+
+    # 1. Exact behavioral logp_old on pre-clip raw_act with exact std_scale_beh (0/N mismatches!)
+    std_beh = buf.log_std_old.exp() * buf.std_scale_beh
+    lp_ref = gaussian_logp(buf.raw_act, buf.mu_old, std_beh, mask=buf.act_mask)
+    lp_diff = (lp_ref - buf.logp_old).abs()
+    assert int((lp_diff > 1e-6).sum()) == 0
+    assert float(lp_diff.max()) < 1e-6
+    assert bool(buf.ppo_update_mask.any()) and bool((~buf.ppo_update_mask).any())
+    assert float((buf.std_scale_beh[buf.ppo_update_mask] - 1.0).abs().max()) == 0.0
+
+    # 2. Strictly pre-action V(s_0) & priv_summary(s_0): identical across sibling forks!
+    v0 = buf.values_old.view(4, 4, 32)[:, :, 0]
+    p0 = buf.priv_summary.view(4, 4, 32, -1)[:, :, 0, :]
+    assert float((p0 - p0[:, :1]).abs().max()) == 0.0
+    assert float((v0 - v0[:, :1]).abs().max()) < 1e-6
+
+    # 3. True terminal V(s_T) bootstrap (distinct from V(s_{T-1})!)
+    assert float((buf.last_value - buf.values_old[:, -1]).abs().max()) > 1e-4
+
+    # 4. Exact `(micro_batch, time_chunk)` parameter gradient invariance (including non-multiples of batch & refresh!)
+    init_sd = {k: v.detach().clone() for k, v in wrapper.state_dict().items()}
+    ema = M5Policy(cfg.to_m5_config())
+    grads: dict[str, dict[str, torch.Tensor]] = {}
+    for label, mb, tc in (("full_16x32", 16, 32), ("chunk_4x8", 4, 8), ("chunk_5x10", 5, 10)):
+        wrapper.load_state_dict(init_sd, strict=True)
+        ema.load_state_dict(wrapper.policy.state_dict(), strict=True)
+        wrapper.train()
+        opt = torch.optim.SGD(wrapper.parameters(), lr=1.0)
+        cfg_sub = M5TrainConfig(**{**vars(cfg), "micro_batch": mb, "time_chunk": tc, "grad_clip": 1e9})
+        upd = ppo_update_m5(wrapper, ema, opt, buf, cfg_sub, device=torch.device("cpu"), use_bf16=False)
+        assert upd["replay_error"] < 1e-5
+        grads[label] = {n: (init_sd[n] - p.detach()).clone() for n, p in wrapper.named_parameters()}
+    for lbl in ("chunk_4x8", "chunk_5x10"):
+        max_gdiff = max(float((grads["full_16x32"][n] - grads[lbl][n]).abs().max()) for n in grads["full_16x32"])
+        assert max_gdiff < 1e-5, f"Chunk gradient mismatch full vs {lbl}: max_diff={max_gdiff:.3e}"
+
+
+# ==============================================================================
+# 10. Issue #576 Part 2 Item 4 — Warm-Prehistory Replay, Pair/Gram Cache & Segmented Readout Parity
+# ==============================================================================
+def test_part2_item4_warm_prehistory_replay_cached_pair_gram_and_segmented_readout_parity() -> None:
+    # A. Warm-prehistory (`pre=32` multiple of 8 AND `pre=37` non-multiple of 8) replay < 1e-5 & pair/gram cache 0.0 diff!
+    for pre_steps in (32, 37):
+        torch.manual_seed(5764 + pre_steps)
+        t_cfg = M5TrainConfig(
+            size="tiny", refresh=8, window=32, patch=8,
+            steps=24, groups=2, batch=2, micro_batch=4, time_chunk=12,
+            max_prehistory=pre_steps, use_critic=True, use_aux_sysid=True, use_work_order=True,
+            ppo_epochs=2, device="cpu",
+        )
+        tk = M5Ticket(
+            step_idx=1, domain="hflash_linear", domain_draw_idx=0, family="standard_v2",
+            shape="12x5", dims=(12, 5, 2, 2), comp_z=None, comp_topology=None,
+            prior_mode="full", prehistory_steps=pre_steps, prehistory_mode="warm_prehistory",
+            quiet=True, use_work_order=True, batch_size=2,
+            env_seed=10_000_001, wo_seed=20_000_001, action_seed=30_000_001,
+        )
+        b, st, _ = build_hflash_batch_for_ticket(tk, steps=t_cfg.steps + pre_steps, device="cpu")
+        w = M5TrainWrapper(t_cfg.to_m5_config(), priv_dim=16, use_critic=True).eval()
+        buf = rollout_m5_batch(w, b, st, tk, t_cfg, device=torch.device("cpu"), use_bf16=False)
+        ema = M5Policy(t_cfg.to_m5_config())
+        ema.load_state_dict(w.policy.state_dict(), strict=True)
+        opt = torch.optim.AdamW(w.parameters(), lr=1e-4)
+        w.train()
+        upd = ppo_update_m5(w, ema, opt, buf, t_cfg, device=torch.device("cpu"), use_bf16=False)
+        assert upd["replay_error"] < 1e-5, f"pre={pre_steps}: replay_error={upd['replay_error']:.3e}"
+
+        w.eval()
+        with torch.no_grad():
+            mu_c, ls_c, _ = w.policy.forward_sequence(
+                buf.obs_seq, buf.prior, buf.dt, buf.init_m5_state,
+                return_features=False, precomputed_pair_gram=(buf.ref_pair_stats, buf.ref_gram_raw),
+            )
+            mu_u, ls_u, _ = w.policy.forward_sequence(
+                buf.obs_seq, buf.prior, buf.dt, buf.init_m5_state,
+                return_features=False, precomputed_pair_gram=None,
+            )
+        assert float((mu_c - mu_u).abs().max()) == 0.0
+        assert float((ls_c - ls_u).abs().max()) == 0.0
+
+    # B. Apples-to-apples legacy `_fast_readout` vs `_precompute_edge_cache` + `_fast_readout_segmented` fwd & bwd parity!
+    torch.manual_seed(5765)
+    cfg = M5Config(size="tiny", refresh=4, window=16, patch=4)
+    pol = M5Policy(cfg).train()
+    B, R, L, C, M = 2, 3, 4, 8, 4
+    T = R * L
+    d_ch, d_e = cfg.d_ch, cfg.d_edge
+    h_cv = torch.randn(B, R, L, C, d_ch)
+    h_mv = torch.randn(B, R, L, M, d_ch)
+    ctx_cv = torch.randn(B, R, C, d_ch)
+    ctx_mv = torch.randn(B, R, M, d_ch)
+    edge = torch.randn(B, R, C, M, d_e)
+    u_pipe = torch.randn(B, R, L, M, 15)
+    urg = torch.randn(B, R, L, C, 8)
+    prior = torch.zeros(B, R, L, C, M, 3)
+    prior[..., 0] = 1.0
+    cm = torch.ones(B, R, L, C)
+    mm = torch.ones(B, R, L, M)
+    dv = torch.zeros(B, R, L, C)
+
+    edge_d = edge.unsqueeze(2).expand(B, R, L, C, M, d_e).reshape(B * T, C, M, d_e).detach().requires_grad_(True)
+    mu_o, ls_o, _, _ = pol._fast_readout(
+        h_cv=h_cv.reshape(B * T, C, d_ch), h_mv=h_mv.reshape(B * T, M, d_ch),
+        ctx_cv=ctx_cv.unsqueeze(2).expand(B, R, L, C, d_ch).reshape(B * T, C, d_ch),
+        ctx_mv=ctx_mv.unsqueeze(2).expand(B, R, L, M, d_ch).reshape(B * T, M, d_ch),
+        edge=edge_d, u_pipe=u_pipe.reshape(B * T, M, 15), urg_vec=urg.reshape(B * T, C, 8),
+        prior=prior.reshape(B * T, C, M, 3), cv_mask=cm.reshape(B * T, C), mv_mask=mm.reshape(B * T, M),
+        is_dv=dv.reshape(B * T, C),
+    )
+    (mu_o.pow(2).mean() + ls_o.pow(2).mean()).backward()
+    g_edge_ref = edge_d.grad.reshape(B, R, L, C, M, d_e).sum(dim=2).clone()
+
+    pol.zero_grad(set_to_none=True)
+    edge_s = edge.detach().clone().requires_grad_(True)
+    ec = pol._precompute_edge_cache(edge_s)
+    mu_n, ls_n, _, _ = pol._fast_readout_segmented(
+        h_cv=h_cv, h_mv=h_mv, ctx_cv=ctx_cv, ctx_mv=ctx_mv, edge_cache=ec,
+        u_pipe=u_pipe, urg_vec=urg, prior=prior, cv_mask=cm, mv_mask=mm, is_dv=dv,
+    )
+    (mu_n.pow(2).mean() + ls_n.pow(2).mean()).backward()
+    assert float((mu_o.detach().reshape(B, R, L, M) - mu_n.detach()).abs().max()) < 1e-5
+    assert float((ls_o.detach().reshape(B, R, L, M) - ls_n.detach()).abs().max()) < 1e-5
+    assert float((g_edge_ref - edge_s.grad).abs().max()) < 1e-5

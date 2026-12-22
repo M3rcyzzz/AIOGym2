@@ -20,7 +20,7 @@ Pure on-device tensor ops: ZERO `.item()`, `.nonzero()`, or CPU syncs in forward
 from __future__ import annotations
 
 import math
-from typing import Optional
+from typing import Optional, Union
 
 import torch
 from torch import nn
@@ -278,6 +278,9 @@ def ppo_dual_clip_ema_kl_loss(
     ema_std: torch.Tensor,
     *,
     mask: Optional[torch.Tensor] = None,
+    kl_mask: Optional[torch.Tensor] = None,
+    ppo_denom: Optional[Union[float, torch.Tensor]] = None,
+    kl_denom: Optional[Union[float, torch.Tensor]] = None,
     clip_eps: float = 0.15,
     dual_clip: float = 3.0,
     beta_kl: float = 0.05,
@@ -290,7 +293,9 @@ def ppo_dual_clip_ema_kl_loss(
     """Dual-clip PPO surrogate + exact Gaussian KL to EMA actor + entropy + optional aux/critic losses.
 
     Supports both per-MV `(NG, T, M)` and per-step `(NG, T)` shapes (broadcasting `adv` / `mask`
-    cleanly when `logp` has a trailing MV axis). Zero `.item()` / CPU syncs.
+    cleanly when `logp` has a trailing MV axis). When `ppo_denom` / `kl_denom` are provided,
+    normalizes by full-rollout global active counts so gradient accumulation is 100% invariant to
+    arbitrary `(micro_batch, time_chunk)` splits. Zero `.item()` / CPU syncs.
     """
     lp = logp.float()
     olp = old_logp.float().detach()
@@ -306,7 +311,14 @@ def ppo_dual_clip_ema_kl_loss(
         while w.ndim < lp.ndim:
             w = w.unsqueeze(-1)
         w = w.expand_as(lp)
-    w_sum = w.sum().clamp_min(1.0)
+    if ppo_denom is not None:
+        w_sum = (
+            ppo_denom.to(device=lp.device, dtype=torch.float32).clamp_min(1.0)
+            if isinstance(ppo_denom, torch.Tensor)
+            else lp.new_tensor(max(1.0, float(ppo_denom)))
+        )
+    else:
+        w_sum = w.sum().clamp_min(1.0)
 
     # 1. Dual-clip PPO surrogate (Ye et al., AAAI 2020)
     log_ratio = (lp - olp).clamp(-20.0, 20.0)
@@ -332,14 +344,22 @@ def ppo_dual_clip_ema_kl_loss(
         + (std_f.pow(2) + (mu_f - ema_mu_f).pow(2)) / (2.0 * ema_std_f.pow(2))
         - 0.5
     )
-    if mask is None:
+    eff_kl_mask = mask if kl_mask is None else kl_mask
+    if eff_kl_mask is None:
         w_act = torch.ones_like(kl_elem)
     else:
-        w_act = mask.to(device=kl_elem.device, dtype=torch.float32)
+        w_act = eff_kl_mask.to(device=kl_elem.device, dtype=torch.float32)
         while w_act.ndim < kl_elem.ndim:
             w_act = w_act.unsqueeze(-1)
         w_act = w_act.expand_as(kl_elem)
-    w_act_sum = w_act.sum().clamp_min(1.0)
+    if kl_denom is not None:
+        w_act_sum = (
+            kl_denom.to(device=kl_elem.device, dtype=torch.float32).clamp_min(1.0)
+            if isinstance(kl_denom, torch.Tensor)
+            else kl_elem.new_tensor(max(1.0, float(kl_denom)))
+        )
+    else:
+        w_act_sum = w_act.sum().clamp_min(1.0)
     kl_loss = (kl_elem * w_act).sum() / w_act_sum
 
     # 3. Gaussian differential entropy bonus
@@ -376,6 +396,7 @@ def critic_huber_loss(
     value_targets: torch.Tensor,
     *,
     mask: Optional[torch.Tensor] = None,
+    denom: Optional[Union[float, torch.Tensor]] = None,
     delta: float = 2.0,
 ) -> torch.Tensor:
     """Masked smooth Huber value-function regression loss for `M5PrivilegedCritic`."""
@@ -383,7 +404,15 @@ def critic_huber_loss(
     if mask is None:
         return loss_elem.mean()
     w = mask.to(device=loss_elem.device, dtype=torch.float32)
-    return (loss_elem * w).sum() / w.sum().clamp_min(1.0)
+    if denom is not None:
+        d_val = (
+            denom.to(device=loss_elem.device, dtype=torch.float32).clamp_min(1.0)
+            if isinstance(denom, torch.Tensor)
+            else loss_elem.new_tensor(max(1.0, float(denom)))
+        )
+    else:
+        d_val = w.sum().clamp_min(1.0)
+    return (loss_elem * w).sum() / d_val
 
 
 @torch.no_grad()

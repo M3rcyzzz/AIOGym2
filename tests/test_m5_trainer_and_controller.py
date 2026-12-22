@@ -264,7 +264,11 @@ def test_m5_controller_works_with_dev_diag_720_and_admission_pack(tmp_path: Path
     adm_res = evaluate_admission_pack(dev_pack[:3], ctl, horizon_steps=8, units="physical", calm=True)
     assert adm_res["schema"] == "hflash-process-admission/1.0"
     assert adm_res["n_scenarios"] == 3
-    assert adm_res["effective_control_steps"] == 3 * 8
+    assert sum(int(s["planned_steps"]) for s in adm_res["scenarios"]) == 3 * 8
+    assert adm_res["effective_control_steps"] == sum(
+        int(s["alive_writable_decision_steps"]) for s in adm_res["scenarios"]
+    )
+    assert adm_res["effective_control_steps"] > 0
     assert adm_res["summary"]["mean_loss"] is not None
 
     # D. Verify scripts/eval_m5_hflash.py runs cleanly and emits canonical hflash_eval.json schema

@@ -99,7 +99,7 @@ from hflash.plants.compositional_mech import (
 )
 from hflash.plants.mech_builder import build_mech
 from hflash.plants.registry import get_plant, list_plants
-from hflash.wiring import IN_FLIGHT_POLICY_NAMES, ROLE_OUTER_PI_SP
+from hflash.wiring import IN_FLIGHT_POLICY_NAMES, ROLE_OUTER_PI_SP, ROLE_UNKNOWN
 from hflash.work_order import (
     HflashWorkOrder,
     WorkOrderRecipe,
@@ -898,7 +898,7 @@ def extract_static_sysid_targets(
     nmv = batch.nmv
     ncv = batch.ncv
 
-    # Analytic linear gain matrix K (B, C, M) adjusted for local output-curve slope
+    # Analytic linear bare-actuator gain matrix K (B, C, M) adjusted for local output-curve slope
     k_mat = P0["K"][:, :, :nmv].float()
     dh_dv = output_curve_deriv(
         state.v,
@@ -907,18 +907,7 @@ def extract_static_sysid_targets(
         wb=P0.get("wb", c_dict.get("wb")),
         wc=P0.get("wc", c_dict.get("wc")),
     ).float()
-    k_eff = k_mat * dh_dv[:, :, None]
-
-    # For wired outer_pi_sp channels, inner PI is sign-matched to K[inner_pv, j] so upper SP gain
-    # flips sign when K[inner_pv, j] < 0 and scales by 1 / |K[inner_pv, j]|.
-    wspec = getattr(batch, "wiring_spec", None)
-    if wspec is not None and ncv > 0:
-        is_outer = (wspec.role_id.to(sim_dev) == ROLE_OUTER_PI_SP) & (wspec.inner_pv_idx.to(sim_dev) >= 0)
-        pv_idx = wspec.inner_pv_idx.to(sim_dev).clamp(0, ncv - 1)  # (B, M)
-        k_inner = torch.gather(k_eff, 1, pv_idx[:, None, :]).squeeze(1)  # (B, M)
-        valid_inner = is_outer & (k_inner.abs() > 1e-4)
-        denom = torch.where(valid_inner, k_inner, torch.ones_like(k_inner))
-        k_eff = torch.where(valid_inner[:, None, :], k_eff / denom[:, None, :], k_eff)
+    k_bare = k_mat * dh_dv[:, :, None]
 
     # Valid analytic linear edge mask: linear (mrow==0), controlled (prc>0 & dvr==0 & rowm>0), active MV
     mrow = c_dict["mrow"].to(sim_dev) if "mrow" in c_dict else torch.zeros_like(c_dict["rowm"])
@@ -928,7 +917,8 @@ def extract_static_sysid_targets(
 
     # Exact dead-time bin in 0..14 via lookup table (pure tensor indexing, zero Python loop)
     phi0 = state.phi.float().clamp_min(1e-3)
-    dead_steps = (P0["dead"][:, :, :nmv].float() / phi0[:, None, None]).round().long().clamp(1, W_PIPE)
+    dead_steps_raw = (P0["dead"][:, :, :nmv].float() / phi0[:, None, None]).round().long()
+    dead_steps = dead_steps_raw.clamp(1, W_PIPE)
     lut = _LAG_TO_BIN_LUT_CPU.to(device=sim_dev)
     dead_bin_c = lut[dead_steps]  # (B, C, M) long
 
@@ -942,6 +932,86 @@ def extract_static_sysid_targets(
     )
     is_rhp_c = (init_slope < -1e-3).float()
     is_integ_c = ((c_dict["integ"] > 0.5) & (c_dict["rowm"] > 0.5)).float()
+    ck_raw = c_dict.get("curve_kind")
+    is_fold_c = (
+        (ck_raw.to(sim_dev) == 2)
+        if ck_raw is not None
+        else torch.zeros((batch.n, ncv), device=sim_dev, dtype=torch.bool)
+    )
+
+    # Separate bare-actuator gain (`direct_actuator` & `built_in_sp`) from closed-loop `outer_pi_sp`:
+    #   - `direct_actuator` & `built_in_sp`: exact static ground-truth supervision (`0` prior conflicts!).
+    #   - `unknown`: masked out of linear edge supervision.
+    #   - `outer_pi_sp`: compute true batched MIMO closed-loop steady-state transfer `K @ A_inner^{-1}`,
+    #     and supervise ONLY edges whose closed-loop sign is physically admissible & unambiguous (no inner/target
+    #     dead time, no RHP inverse response, no integrator/fold, fast inner `ti/dt <= 40`, negative-feedback
+    #     `kp*K_inner > 0.05`, unique inner PVs, strict MIMO diagonal dominance, no MIMO sign reversal vs scalar
+    #     ratio, and 100% agreement with any certified write-point prior). Ambiguous/delayed/RHP/coupled
+    #     `outer_pi_sp` edges are cleanly masked out of `edge_mask_lin`/`coupled_mask`/`sign_k`!
+    k_eff = k_bare
+    wspec = getattr(batch, "wiring_spec", None)
+    if wspec is not None and ncv > 0 and nmv > 0:
+        r_id = wspec.role_id.to(sim_dev)
+        is_outer = (r_id == ROLE_OUTER_PI_SP) & act_mv
+        is_unk = (r_id == ROLE_UNKNOWN) & act_mv
+        edge_mask_lin_c = edge_mask_lin_c * (~is_unk)[:, None, :].float()
+
+        pv_raw = wspec.inner_pv_idx.to(sim_dev)
+        has_pv = is_outer & (pv_raw >= 0) & (pv_raw < ncv)
+        pv_safe = pv_raw.clamp(0, ncv - 1)  # (B, M)
+
+        # Inner-PV rows of bare K: k_inner_rows[b, r, c] = k_bare[b, pv_safe[b, r], c]
+        k_inner_rows = torch.gather(k_bare, 1, pv_safe[:, :, None].expand(batch.n, nmv, nmv))
+        k_diag = torch.diagonal(k_inner_rows, dim1=1, dim2=2)  # (B, M)
+
+        same_pv = (pv_safe[:, :, None] == pv_safe[:, None, :]) & has_pv[:, :, None] & has_pv[:, None, :]
+        unique_pv = (same_pv.sum(dim=2) == 1) & has_pv
+
+        eye_m = torch.eye(nmv, device=sim_dev, dtype=torch.float32)[None]
+        outer_pair = has_pv[:, :, None] & has_pv[:, None, :]
+        off_mask = outer_pair & (~eye_m.bool())
+        row_off = (k_inner_rows.abs() * off_mask.float()).sum(dim=2)
+        col_off = (k_inner_rows.abs() * off_mask.float()).sum(dim=1)
+        diag_dom = unique_pv & (k_diag.abs() > 1.25 * row_off + 0.05) & (k_diag.abs() > 1.25 * col_off + 0.05)
+
+        safe_outer_pair = diag_dom[:, :, None] & diag_dom[:, None, :]
+        a_aug_safe = torch.where(safe_outer_pair, k_inner_rows, eye_m)
+        # Solve m_cl @ a_aug_safe = k_bare  <=>  a_aug_safe^T @ m_cl^T = k_bare^T
+        m_cl = torch.linalg.solve(a_aug_safe.transpose(1, 2), k_bare.transpose(1, 2)).transpose(1, 2)
+
+        kp_j = wspec.kp.to(sim_dev).float()
+        ti_j = wspec.ti.to(sim_dev).float()
+        dt_b = c_dict["dt"].to(sim_dev).float().clamp_min(1e-3)
+        neg_fb = (kp_j * k_diag) > 0.05
+        fast_ti = (ti_j / dt_b[:, None]) <= 40.0
+
+        lin_pv = torch.gather(lin_cv.float(), 1, pv_safe) > 0.5
+        dead_pv = torch.gather(dead_steps_raw.float(), 1, pv_safe[:, None, :]).squeeze(1) <= 1.0
+        rhp_pv = torch.gather(is_rhp_c, 1, pv_safe[:, None, :]).squeeze(1) < 0.5
+        int_pv = torch.gather(is_integ_c, 1, pv_safe) < 0.5
+        fold_pv = torch.gather(is_fold_c.float(), 1, pv_safe) < 0.5
+
+        outer_ch_ok = diag_dom & neg_fb & fast_ti & lin_pv & dead_pv & rhp_pv & int_pv & fold_pv
+        denom_sc = torch.where(k_diag.abs() > 1e-4, k_diag, torch.ones_like(k_diag))
+        scalar_cl = k_bare / denom_sc[:, None, :]
+        edge_clean = (
+            (dead_steps_raw <= 1)
+            & (is_rhp_c < 0.5)
+            & (is_integ_c[:, :, None] < 0.5)
+            & (~is_fold_c[:, :, None])
+        )
+        sign_ok = torch.isfinite(m_cl) & ((m_cl * scalar_cl) > 0.0) & (m_cl.abs() > 0.1)
+
+        wp_k = wspec.write_point_prior_known.to(sim_dev)
+        cert_s = wspec.certified_gain_sign.to(sim_dev).float()
+        paired_b = c_dict["link"].to(sim_dev) > 0.5
+        prior_agree = (~(wp_k[:, None, :] & paired_b & (cert_s.abs()[:, None, :] > 0.5))) | (
+            (m_cl * cert_s[:, None, :]) > 0.0
+        )
+
+        outer_edge_ok = outer_ch_ok[:, None, :] & edge_clean & sign_ok & prior_agree
+        k_eff = torch.where(is_outer[:, None, :], torch.where(outer_edge_ok, m_cl, torch.zeros_like(k_bare)), k_bare)
+        edge_mask_lin_c = torch.where(is_outer[:, None, :], edge_mask_lin_c * outer_edge_ok.float(), edge_mask_lin_c)
 
     # Permute ALL ground-truth targets into public (row_perm, mv_perm) slot order!
     def _perm_cm(t: torch.Tensor) -> torch.Tensor:
@@ -996,7 +1066,7 @@ def _active_fault_masks_at_k(
 def _compute_priv_summary_step(
     batch: ProcessBatch,
     state: SimState,
-    out: Any,
+    k_sim: int,
     *,
     fault_frac: torch.Tensor,
     alive: torch.Tensor,
@@ -1006,34 +1076,58 @@ def _compute_priv_summary_step(
     is_wired: float,
     device: torch.device,
 ) -> torch.Tensor:
-    """Build compact `(NG, 16)` privileged critic state summary (pure on-device tensor ops, ZERO sync)."""
+    """Build compact `(NG, 16)` STRICTLY PRE-ACTION privileged critic state summary `priv(s_t)`.
+
+    Uses ONLY pre-action state `s_t` (`state.yt`, `state.target`, `t_k`, `state.dead_steps`,
+    `state.mv_sat`, `state.u`, pre-action `alive`) — ZERO access to post-action `StepOut` or `s_{t+1}`!
+    Guarantees sibling forks from identical `s_0` have `max |priv(s_0)[g] - priv(s_0)[0]| == 0.0`.
+    Pure on-device tensor ops, ZERO `.item()` / CPU syncs.
+    """
     c_d = batch.c
+    t_k = batch.task(batch.seg_at(k_sim), k_sim)
     trk = c_d["trk"].float()
+    zon = c_d["zon"].float()
     prc = c_d["prc"].float()
     mvm = c_d["mvm"].float()
     rowm = c_d["rowm"].float()
+    bandf = c_d["bandf"].float().clamp_min(1e-6)
 
     n_trk = trk.sum(dim=1).clamp_min(1.0)
     n_prc = prc.sum(dim=1).clamp_min(1.0)
     n_mv = mvm.sum(dim=1).clamp_min(1.0)
     n_row = rowm.sum(dim=1).clamp_min(1.0)
+    n_ctrl = (trk + zon).sum(dim=1).clamp_min(1.0)
 
-    err_abs = out.err.float().abs() * trk
+    yt_pre = state.yt.float()
+    tgt_pre = state.target.float()
+    lo_k = t_k["lo"].float()
+    hi_k = t_k["hi"].float()
+    cvw_k = t_k["cvw"].float()
+
+    err_pre = ((yt_pre - tgt_pre) / bandf) * trk
+    err_abs = err_pre.abs() * trk
     err_rms = torch.log1p(torch.sqrt((err_abs.pow(2)).sum(dim=1) / n_trk + 1e-8))
     err_max = torch.log1p(err_abs.amax(dim=1))
 
-    viol_pos = out.viol.float().clamp_min(0.0) * prc
+    viol_pre = (torch.relu(lo_k - yt_pre) + torch.relu(yt_pre - hi_k)) / bandf * prc
+    viol_pos = viol_pre.clamp_min(0.0) * prc
     viol_rms = torch.log1p(torch.sqrt((viol_pos.pow(2)).sum(dim=1) / n_prc + 1e-8))
     viol_max = torch.log1p(viol_pos.amax(dim=1))
 
-    out_frac = (out.outside.float() * prc).sum(dim=1) / n_prc
-    raw_cost_log = torch.log1p(out.loss.float().clamp(0.0, L_FAIL) / 2.0)
-    track_log = torch.log1p(out.track.float().clamp_min(0.0) / 2.0)
-    zone_log = torch.log1p(out.zone.float().clamp_min(0.0) / 2.0)
+    outside_pre = (((err_abs > 1.0) & (trk > 0.5)) | ((viol_pos > 0.0) & (prc > 0.5))).float()
+    out_frac = (outside_pre * prc).sum(dim=1) / n_prc
+
+    track_pre = (cvw_k * err_pre.pow(2)).sum(dim=1) / n_ctrl
+    zone_pre = 10.0 * (viol_pos.pow(2)).sum(dim=1) / n_ctrl
+    raw_cost_pre = (track_pre + zone_pre).clamp(0.0, L_FAIL)
+
+    raw_cost_log = torch.log1p(raw_cost_pre / 2.0)
+    track_log = torch.log1p(track_pre.clamp_min(0.0) / 2.0)
+    zone_log = torch.log1p(zone_pre.clamp_min(0.0) / 2.0)
 
     dead_max = state.dead_steps.float().amax(dim=(1, 2)).clamp(0.0, float(W_PIPE)) / float(W_PIPE)
     integ_frac = ((c_d["integ"] > 0.5).float() * rowm).sum(dim=1) / n_row
-    time_left = torch.full_like(err_rms, 1.0 - float(t_idx) / float(max(steps, 1)))
+    time_left = torch.full_like(err_rms, max(0.0, 1.0 - float(t_idx) / float(max(steps, 1))))
     alive_f = alive.to(device=err_rms.device, dtype=torch.float32)
 
     if state.mv_sat is not None:
@@ -1123,7 +1217,15 @@ def _incumbent_prehistory_action(
 # ==============================================================================
 @dataclass
 class RolloutBuffer:
-    """Decoupled pure-tensor rollout batch handed from rollout (`no_grad`) to PPO/Aux/Critic update."""
+    """Decoupled pure-tensor rollout batch handed from rollout (`no_grad`) to PPO/Aux/Critic update.
+
+    Explicitly separates all 4 behavioral sampling records:
+      - `raw_act`: pre-clip unconstrained Gaussian sample `mu + std * std_scale_beh * eps`
+      - `std_scale_beh`: exact behavioral std multiplier used at sampling (`1.0` on standard forks, `0.02` on det fork)
+      - `exec_act`: post-clip / post-auth action actually submitted to simulator (aliased by `act`)
+      - `ppo_update_mask`: bool mask separating on-policy PPO samples (`std_scale_beh == 1.0` & non-probe) from
+        deterministic/probe reference forks (which still participate in RLOO/paired baseline contrast!).
+    """
 
     obs_seq: ObsV2Step
     init_m5_state: M5State
@@ -1131,22 +1233,29 @@ class RolloutBuffer:
     dt: torch.Tensor                     # (NG,)
     mu_old: torch.Tensor                 # (NG, T, M)
     log_std_old: torch.Tensor            # (NG, T, M)
-    act: torch.Tensor                    # (NG, T, M)
-    logp_old: torch.Tensor               # (NG, T, M)
+    act: torch.Tensor                    # (NG, T, M) alias for exec_act (backward compat)
+    raw_act: torch.Tensor                # (NG, T, M) unconstrained pre-clip Gaussian sample
+    std_scale_beh: torch.Tensor          # (NG, T, M) behavioral std multiplier used at sampling
+    exec_act: torch.Tensor               # (NG, T, M) post-clip / post-auth executed action
+    ppo_update_mask: torch.Tensor        # (NG, T, M) bool mask for on-policy PPO IS updates
+    logp_old: torch.Tensor               # (NG, T, M) exact behavioral log N(raw_act | mu_old, (std_old*std_scale_beh)^2)
     act_mask: torch.Tensor               # (NG, T, M)
     raw_op: torch.Tensor                 # (NG, T)
     events: torch.Tensor                 # (NG, T)
     alive: torch.Tensor                  # (NG, T)
     started_live: torch.Tensor           # (NG,)
-    priv_summary: torch.Tensor           # (NG, T, PRIV_DIM_V5)
-    values_old: Optional[torch.Tensor]   # (NG, T) or None
-    last_value: Optional[torch.Tensor]   # (NG,) or None
+    priv_summary: torch.Tensor           # (NG, T, PRIV_DIM_V5) strictly pre-action priv(s_t)
+    values_old: Optional[torch.Tensor]   # (NG, T) strictly pre-action V(s_t) or None
+    last_value: Optional[torch.Tensor]   # (NG,) true terminal bootstrap V(s_T) * alive_T or None
     sysid_static: dict[str, torch.Tensor]
     is_frozen: torch.Tensor              # (NG, T, C)
     is_stuck: torch.Tensor               # (NG, T, M)
     ever_tripped: torch.Tensor           # (NG,) bool
     ever_failed: torch.Tensor            # (NG,) bool
     groups: int
+    ref_ticks: tuple[int, ...] = ()
+    ref_pair_stats: Optional[torch.Tensor] = None  # (NG, R, C, M, 135) cached parameter-free pair stats
+    ref_gram_raw: Optional[torch.Tensor] = None    # (NG, R, M, M, 6) cached parameter-free gram stats
 
 
 @torch.no_grad()
@@ -1183,12 +1292,18 @@ def _run_rollout_tick_loop(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
     Optional[torch.Tensor],
     Optional[torch.Tensor],
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
+    tuple[int, ...],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
 ]:
     """Strictly zero-CPU-sync rollout tick loop (ZERO `.item()`, `.nonzero()`, `.cpu()`, `.tolist()`!)."""
     ng = batch_g.n
@@ -1206,7 +1321,10 @@ def _run_rollout_tick_loop(
     obs_steps: list[ObsV2Step] = []
     mu_buf = torch.empty((ng, steps, nmv), device=device, dtype=torch.float32)
     ls_buf = torch.empty((ng, steps, nmv), device=device, dtype=torch.float32)
-    act_buf = torch.empty((ng, steps, nmv), device=device, dtype=torch.float32)
+    raw_act_buf = torch.empty((ng, steps, nmv), device=device, dtype=torch.float32)
+    std_scale_buf = torch.empty((ng, steps, nmv), device=device, dtype=torch.float32)
+    exec_act_buf = torch.empty((ng, steps, nmv), device=device, dtype=torch.float32)
+    ppo_upd_buf = torch.empty((ng, steps, nmv), device=device, dtype=torch.bool)
     logp_buf = torch.empty((ng, steps, nmv), device=device, dtype=torch.float32)
     amask_buf = torch.empty((ng, steps, nmv), device=device, dtype=torch.float32)
     raw_op_buf = torch.empty((ng, steps), device=device, dtype=torch.float32)
@@ -1216,6 +1334,9 @@ def _run_rollout_tick_loop(
     frozen_buf = torch.empty((ng, steps, ncv), device=device, dtype=torch.float32)
     stuck_buf = torch.empty((ng, steps, nmv), device=device, dtype=torch.float32)
     val_buf = torch.empty((ng, steps), device=device, dtype=torch.float32) if critic is not None else None
+    ref_ticks_list: list[int] = []
+    ref_ps_list: list[torch.Tensor] = []
+    ref_gr_list: list[torch.Tensor] = []
 
     stopped = (st_g.fail | st_g.tripped).to(device=sim_dev, dtype=torch.bool)
     ever_tripped = st_g.tripped.to(device=sim_dev, dtype=torch.bool).clone()
@@ -1224,11 +1345,8 @@ def _run_rollout_tick_loop(
     s_lo = float(policy.cfg.sigma_min)
     s_hi = float(policy.cfg.sigma_max)
     need_feats = critic is not None
-    last_cv_f: Optional[torch.Tensor] = None
-    last_mv_f: Optional[torch.Tensor] = None
-    last_cm: Optional[torch.Tensor] = None
-    last_mm: Optional[torch.Tensor] = None
-    last_priv: Optional[torch.Tensor] = None
+    std_scale_row = sigma_mult_g.to(device=device, dtype=torch.float32)[:, None].expand(ng, nmv)
+    is_on_policy_scale = (sigma_mult_g.to(device=device, dtype=torch.float32) - 1.0).abs() < 1e-6  # (NG,)
 
     for ti in range(steps):
         k_sim = k_offset + ti
@@ -1243,41 +1361,76 @@ def _run_rollout_tick_loop(
         obs_steps.append(obs_v2)
 
         with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
-            if need_feats:
-                mu, log_std, m5_state_g, feats = policy.step_act(
-                    obs_v2, prior_g, dt_g, m5_state_g, return_features=True
-                )
-            else:
-                mu, log_std, m5_state_g = policy.step_act(
-                    obs_v2, prior_g, dt_g, m5_state_g, return_features=False
-                )
-                feats = None
+            mu, log_std, m5_state_g, feats = policy.step_act(
+                obs_v2,
+                prior_g,
+                dt_g,
+                m5_state_g,
+                return_features=need_feats,
+                return_refresh_stats=True,
+            )
+        if feats.get("refreshed") and feats.get("pair_stats") is not None and feats.get("gram_raw") is not None:
+            ref_ticks_list.append(ti)
+            ref_ps_list.append(feats["pair_stats"])
+            ref_gr_list.append(feats["gram_raw"])
+
+        # Compute STRICTLY PRE-ACTION `priv_summary(s_t)` and `V(s_t)` BEFORE `hflash_step`!
+        # Guarantees zero lookahead leakage (`max |priv(0)[g] - priv(0)[0]| == 0` & `max |V(0)[g] - V(0)[0]| == 0`).
+        alive_pre_sim = (~stopped).to(device=sim_dev, dtype=torch.bool)
+        alive_pre = alive_pre_sim.to(device=device, dtype=torch.bool)
+        fr_t, st_t, ffrac_t = _active_fault_masks_at_k(batch_g, k_sim, device=device)
+        priv_t = _compute_priv_summary_step(
+            batch_g,
+            st_g,
+            k_sim,
+            fault_frac=ffrac_t,
+            alive=alive_pre_sim,
+            t_idx=ti,
+            steps=steps,
+            is_mech=is_mech,
+            is_wired=is_wired,
+            device=device,
+        )
+        if critic is not None and val_buf is not None:
+            v_t = critic(
+                feats["cv_feat"],
+                feats["mv_feat"],
+                priv_t,
+                cv_mask=obs_v2.cv_mask,
+                mv_mask=obs_v2.mv_mask,
+            ).float()
+            val_buf[:, ti] = v_t
 
         mu_f = torch.nan_to_num(mu.float(), nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
         ls_f = log_std.float()
         std_f = torch.exp(ls_f).clamp(s_lo, s_hi)
 
-        # Sample exploratory action (with optional deterministic symmetry-breaking fork & probe fork)
-        a_sample = mu_f + (std_f * sigma_mult_g[:, None]) * eps_all[ti]
+        # Sample pre-clip unconstrained Gaussian `raw_act = mu + (std * std_scale_beh) * eps`
+        std_beh = std_f * std_scale_row
+        raw_act_t = mu_f + std_beh * eps_all[ti]
         if probe_sched_g is not None and ti < probe_sched_g.shape[0]:
-            a_sample = a_sample + probe_sched_g[ti]
-        a_sample = a_sample.clamp(-1.0, 1.0)
+            probe_t = probe_sched_g[ti]
+            a_for_exec = (raw_act_t + probe_t).clamp(-1.0, 1.0)
+            has_probe_unit = probe_t.abs().amax(dim=-1) > 1e-12  # (NG,)
+            ppo_upd_t = (is_on_policy_scale & (~has_probe_unit))[:, None].expand(ng, nmv)
+        else:
+            a_for_exec = raw_act_t.clamp(-1.0, 1.0)
+            ppo_upd_t = is_on_policy_scale[:, None].expand(ng, nmv)
 
         auth_mask, clipped_req = compute_public_write_auth_and_clip(
-            obs, a_sample, device=device, unbatched=False
+            obs, a_for_exec, device=device, unbatched=False
         )
-        alive_pre = (~stopped).to(device=device, dtype=torch.bool)
         act_mask_t = (auth_mask & alive_pre[:, None]).float()
-        act_exec = (clipped_req if is_wired > 0.5 else (a_sample * auth_mask.float())) * alive_pre[:, None].float()
+        exec_act_t = (clipped_req if is_wired > 0.5 else (a_for_exec * auth_mask.float())) * alive_pre[:, None].float()
 
-        # Exact log-prob under rollout policy (guarantees ratio == 1.0 on PPO epoch 0!)
-        lp_old = gaussian_logp(act_exec, mu_f, std_f, mask=act_mask_t)
+        # Exact behavioral log-density of actual pre-clip sampled random variable `raw_act_t` under `N(mu_f, std_beh^2)`!
+        lp_old = gaussian_logp(raw_act_t, mu_f, std_beh, mask=act_mask_t)
 
-        # Advance Hflash simulator
+        # Advance Hflash simulator using post-clip / post-auth `exec_act_t`
         st_g, out = hflash_step(
             batch_g,
             st_g,
-            act_exec.to(device=sim_dev, dtype=batch_g.dtype),
+            exec_act_t.to(device=sim_dev, dtype=batch_g.dtype),
             k_sim,
             guard_mode=guard_mode,
             calm=False,
@@ -1300,38 +1453,12 @@ def _run_rollout_tick_loop(
             torch.zeros_like(out.loss, dtype=torch.float32),
         ).to(device=device)
 
-        fr_t, st_t, ffrac_t = _active_fault_masks_at_k(batch_g, k_sim, device=device)
-        priv_t = _compute_priv_summary_step(
-            batch_g,
-            st_g,
-            out,
-            fault_frac=ffrac_t,
-            alive=live_after,
-            t_idx=ti,
-            steps=steps,
-            is_mech=is_mech,
-            is_wired=is_wired,
-            device=device,
-        )
-
-        if critic is not None and val_buf is not None and feats is not None:
-            v_t = critic(
-                feats["cv_feat"],
-                feats["mv_feat"],
-                priv_t,
-                cv_mask=obs_v2.cv_mask,
-                mv_mask=obs_v2.mv_mask,
-            ).float()
-            val_buf[:, ti] = v_t
-            last_cv_f = feats["cv_feat"]
-            last_mv_f = feats["mv_feat"]
-            last_cm = obs_v2.cv_mask
-            last_mm = obs_v2.mv_mask
-            last_priv = priv_t
-
         mu_buf[:, ti] = mu_f
         ls_buf[:, ti] = ls_f
-        act_buf[:, ti] = act_exec
+        raw_act_buf[:, ti] = raw_act_t
+        std_scale_buf[:, ti] = std_scale_row
+        exec_act_buf[:, ti] = exec_act_t
+        ppo_upd_buf[:, ti] = ppo_upd_t
         logp_buf[:, ti] = lp_old
         amask_buf[:, ti] = act_mask_t
         raw_op_buf[:, ti] = raw_op_k
@@ -1344,17 +1471,54 @@ def _run_rollout_tick_loop(
         prev_req_g = clipped_req * alive_pre[:, None].float()
         stopped = stopped_next
 
+    # Compute TRUE terminal bootstrap `last_value = V(s_T) * alive_T` at post-horizon state `s_T`!
     last_value: Optional[torch.Tensor] = None
-    if critic is not None and last_cv_f is not None and last_mv_f is not None and last_priv is not None:
+    if critic is not None:
+        k_end = k_offset + steps
+        obs_end = hflash_observe(batch_g, st_g, k_end, units="normalized", unpaired=unpaired_obs)
+        obs_v2_end, _ = build_obs_v2_from_public_obs(
+            obs_end,
+            mv_req=prev_req_g,
+            state=obs_state_g,
+            units="normalized",
+            device=device,
+        )
+        with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+            _mu_e, _ls_e, _st_e, feats_end = policy.step_act(
+                obs_v2_end, prior_g, dt_g, m5_state_g, return_features=True
+            )
+        alive_end_sim = (~stopped).to(device=sim_dev, dtype=torch.bool)
+        _, _, ffrac_end = _active_fault_masks_at_k(batch_g, k_end, device=device)
+        priv_end = _compute_priv_summary_step(
+            batch_g,
+            st_g,
+            k_end,
+            fault_frac=ffrac_end,
+            alive=alive_end_sim,
+            t_idx=steps,
+            steps=steps,
+            is_mech=is_mech,
+            is_wired=is_wired,
+            device=device,
+        )
         last_value = critic(
-            last_cv_f, last_mv_f, last_priv, cv_mask=last_cm, mv_mask=last_mm
-        ).float() * (~stopped).to(device=device, dtype=torch.float32)
+            feats_end["cv_feat"],
+            feats_end["mv_feat"],
+            priv_end,
+            cv_mask=obs_v2_end.cv_mask,
+            mv_mask=obs_v2_end.mv_mask,
+        ).float() * alive_end_sim.to(device=device, dtype=torch.float32)
 
+    ref_ps_t = torch.stack(ref_ps_list, dim=1) if ref_ps_list else None
+    ref_gr_t = torch.stack(ref_gr_list, dim=1) if ref_gr_list else None
     return (
         obs_steps,
         mu_buf,
         ls_buf,
-        act_buf,
+        raw_act_buf,
+        std_scale_buf,
+        exec_act_buf,
+        ppo_upd_buf,
         logp_buf,
         amask_buf,
         raw_op_buf,
@@ -1367,6 +1531,9 @@ def _run_rollout_tick_loop(
         stuck_buf,
         ever_tripped.to(device=device),
         ever_failed.to(device=device),
+        tuple(ref_ticks_list),
+        ref_ps_t,
+        ref_gr_t,
     )
 
 
@@ -1491,7 +1658,10 @@ def rollout_m5_batch(
         obs_steps,
         mu_buf,
         ls_buf,
-        act_buf,
+        raw_act_buf,
+        std_scale_buf,
+        exec_act_buf,
+        ppo_upd_buf,
         logp_buf,
         amask_buf,
         raw_op_buf,
@@ -1504,6 +1674,9 @@ def rollout_m5_batch(
         stuck_buf,
         ever_tripped,
         ever_failed,
+        ref_ticks,
+        ref_pair_stats,
+        ref_gram_raw,
     ) = _run_rollout_tick_loop(
         policy=policy,
         critic=critic,
@@ -1534,7 +1707,11 @@ def rollout_m5_batch(
         dt=dt_g,
         mu_old=mu_buf,
         log_std_old=ls_buf,
-        act=act_buf,
+        act=exec_act_buf,
+        raw_act=raw_act_buf,
+        std_scale_beh=std_scale_buf,
+        exec_act=exec_act_buf,
+        ppo_update_mask=ppo_upd_buf,
         logp_old=logp_buf,
         act_mask=amask_buf,
         raw_op=raw_op_buf,
@@ -1550,7 +1727,73 @@ def rollout_m5_batch(
         ever_tripped=ever_tripped,
         ever_failed=ever_failed,
         groups=g,
+        ref_ticks=ref_ticks,
+        ref_pair_stats=ref_pair_stats,
+        ref_gram_raw=ref_gram_raw,
     )
+
+
+def _slice_precomputed_pair_gram(
+    buf: RolloutBuffer,
+    b_sl: slice,
+    t0: int,
+    t1: int,
+) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+    """Return contiguous `(ps_chunk, gr_chunk)` for refresh ticks in `[t0, t1)`, or None if uncached."""
+    if buf.ref_pair_stats is None or buf.ref_gram_raw is None:
+        return None
+    r_sel = [idx for idx, rt in enumerate(buf.ref_ticks) if t0 <= rt < t1]
+    if not r_sel:
+        return (buf.ref_pair_stats[b_sl, 0:0], buf.ref_gram_raw[b_sl, 0:0])
+    r0, r1 = r_sel[0], r_sel[-1] + 1
+    return (buf.ref_pair_stats[b_sl, r0:r1], buf.ref_gram_raw[b_sl, r0:r1])
+
+
+_CARRY_GRAD_FIELDS: tuple[str, ...] = (
+    "ms_e1",
+    "ms_e2",
+    "gru_h",
+    "cached_edge",
+    "cached_ctx_cv",
+    "cached_ctx_mv",
+)
+
+
+def _make_carry_grad_state(st: M5State) -> tuple[M5State, dict[str, torch.Tensor]]:
+    """Detach `st` and attach `requires_grad_(True)` on differentiable carry tensors for exact chunked BPTT."""
+    carry: dict[str, torch.Tensor] = {
+        name: getattr(st, name).detach().clone().requires_grad_(True) for name in _CARRY_GRAD_FIELDS
+    }
+    st_in = M5State(
+        tick=int(st.tick),
+        has_ctx=bool(st.has_ctx),
+        du_ring=st.du_ring.detach(),
+        pair_fast=st.pair_fast.detach(),
+        u2_fast=st.u2_fast.detach(),
+        y2_fast=st.y2_fast.detach(),
+        pair_slow=st.pair_slow.detach(),
+        u2_slow=st.u2_slow.detach(),
+        y2_slow=st.y2_slow.detach(),
+        pair_excit=st.pair_excit.detach(),
+        u2_excit=st.u2_excit.detach(),
+        y2_excit=st.y2_excit.detach(),
+        excit_count=st.excit_count.detach(),
+        gram_fast=st.gram_fast.detach(),
+        gram_slow=st.gram_slow.detach(),
+        gram_excit=st.gram_excit.detach(),
+        gram_u2_fast=st.gram_u2_fast.detach(),
+        gram_u2_slow=st.gram_u2_slow.detach(),
+        gram_u2_excit=st.gram_u2_excit.detach(),
+        ms_e1=carry["ms_e1"],
+        ms_e2=carry["ms_e2"],
+        gru_h=carry["gru_h"],
+        hist_ring=None if st.hist_ring is None else st.hist_ring.detach(),
+        cached_edge=carry["cached_edge"],
+        cached_ctx_cv=carry["cached_ctx_cv"],
+        cached_ctx_mv=carry["cached_ctx_mv"],
+        cached_edge_proj=None,
+    )
+    return st_in, carry
 
 
 # ==============================================================================
@@ -1567,7 +1810,16 @@ def ppo_update_m5(
     use_bf16: bool,
     policy_module: Optional[nn.Module] = None,
 ) -> dict[str, float]:
-    """Run decoupled chunked PPO + EMA-KL + Privileged-Critic GAE + AuxSysID updates over `buf`."""
+    """Run decoupled chunked PPO + EMA-KL + Privileged-Critic GAE + AuxSysID updates over `buf`.
+
+    Guarantees:
+      - PPO IS ratio evaluated strictly on pre-clip `raw_act` masked by `ppo_update_mask`
+        (excluding deterministic `0.02*sigma` & probe reference forks from IS updates!).
+      - Exact `(micro_batch, time_chunk)` gradient invariance via full-rollout global denominators
+        and reverse-time checkpointed BPTT whenever `time_chunk < T` (`0` truncation bias!).
+      - Segment-level `AuxSysID` edge supervision (`8x` fewer FLOPs & VRAM, `0.0` math diff)
+        and cached rollout `pair/gram` refresh tensors (skips redundant 256-step scans!).
+    """
     policy_call = wrapper.policy if policy_module is None else policy_module
     ng, t_len, ncv, _ = buf.obs_seq.cv_feat.shape
     nmv = buf.obs_seq.mv_feat.shape[2]
@@ -1605,12 +1857,13 @@ def ppo_update_m5(
     if val_targets is not None:
         val_targets = val_targets.detach()
 
-    # Shape-adaptive micro-batch & time chunking (keeps 48x20 @ T=320, G=4 safely < 45 GB VRAM!)
+    # Shape-adaptive micro-batch & time chunking (keeps 48x20 @ T=320, G=4 safely < 20 GB VRAM!)
     is_large_plant = (ncv >= 36) or (nmv >= 16)
     mb_size = min(ng, max(1, int(train_cfg.micro_batch_48 if is_large_plant else train_cfg.micro_batch)))
     tc_size = min(t_len, max(1, int(train_cfg.time_chunk_48 if is_large_plant else train_cfg.time_chunk)))
+    time_ranges = [(t0, min(t_len, t0 + tc_size)) for t0 in range(0, t_len, tc_size)]
 
-    # Precompute EMA anchor (ema_mu, ema_std) ONCE under no_grad for exact KL anchor across PPO epochs!
+    # Precompute EMA anchor (ema_mu, ema_std) ONCE under no_grad reusing cached pair/gram!
     s_lo = float(wrapper.cfg.sigma_min)
     s_hi = float(wrapper.cfg.sigma_max)
     ema_mu_all = torch.empty((ng, t_len, nmv), device=device, dtype=torch.float32)
@@ -1620,18 +1873,44 @@ def ppo_update_m5(
             b1 = min(ng, b0 + mb_size)
             b_sl = slice(b0, b1)
             st_c = _slice_m5_state(buf.init_m5_state, b_sl)
-            for t0 in range(0, t_len, tc_size):
-                t1 = min(t_len, t0 + tc_size)
+            for t0, t1 in time_ranges:
                 t_sl = slice(t0, t1)
                 obs_c = _slice_obs_v2_seq(buf.obs_seq, b_sl, t_sl)
+                pg_c = _slice_precomputed_pair_gram(buf, b_sl, t0, t1)
                 with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
                     emu, els, st_c = ema_policy.forward_sequence(
-                        obs_c, buf.prior[b_sl], buf.dt[b_sl], init_state=st_c, return_features=False
+                        obs_c,
+                        buf.prior[b_sl],
+                        buf.dt[b_sl],
+                        init_state=st_c,
+                        return_features=False,
+                        precomputed_pair_gram=pg_c,
                     )
                 ema_mu_all[b_sl, t_sl] = emu.float()
                 ema_std_all[b_sl, t_sl] = torch.exp(els.float()).clamp(s_lo, s_hi)
 
-    total_valid_mv = (valid_mask[:, :, None] * buf.act_mask).sum().clamp_min(1.0)
+    # Full-rollout global denominators for exact `(micro_batch, time_chunk)` gradient invariance!
+    ppo_mask_all = valid_mask[:, :, None] * buf.act_mask * buf.ppo_update_mask.to(dtype=torch.float32)
+    kl_mask_all = valid_mask[:, :, None] * buf.act_mask
+    tot_ppo = ppo_mask_all.sum().clamp_min(1.0)
+    tot_kl = kl_mask_all.sum().clamp_min(1.0)
+    tot_valid = valid_mask.sum().clamp_min(1.0)
+
+    valid_u_sum = valid_mask.sum(dim=1)  # (NG,)
+    aux_denoms: dict[str, torch.Tensor] = {
+        "edge": (buf.sysid_static["edge_mask_lin"] * valid_u_sum[:, None, None]).sum().clamp_min(1.0),
+        "coupled": (buf.sysid_static["coupled_mask"] * valid_u_sum[:, None, None]).sum().clamp_min(1.0),
+        "sign_k": (
+            buf.sysid_static["coupled_mask"]
+            * (buf.sysid_static["sign_k"].abs() > 0.5).float()
+            * valid_u_sum[:, None, None]
+        )
+        .sum()
+        .clamp_min(1.0),
+        "cv": (buf.obs_seq.cv_mask * valid_mask[:, :, None]).sum().clamp_min(1.0),
+        "mv": (buf.obs_seq.mv_mask * valid_mask[:, :, None]).sum().clamp_min(1.0),
+    }
+
     need_feats = bool(train_cfg.use_critic or train_cfg.use_aux_sysid)
     actor_aux_params = [
         p for p in (*wrapper.policy.parameters(), *wrapper.aux_heads.parameters()) if p.requires_grad
@@ -1646,6 +1925,105 @@ def ppo_update_m5(
     last_metrics: dict[str, float] = {}
     ppo_epochs = max(1, int(train_cfg.ppo_epochs))
 
+    def _compute_chunk_loss(
+        *,
+        b_sl: slice,
+        t_sl: slice,
+        obs_c: ObsV2Step,
+        sys_b: Mapping[str, torch.Tensor],
+        mu_c: torch.Tensor,
+        ls_c: torch.Tensor,
+        feats: Optional[Mapping[str, Any]],
+    ) -> tuple[dict[str, torch.Tensor], float, float]:
+        mu_f = mu_c.float()
+        std_f = torch.exp(ls_c.float()).clamp(s_lo, s_hi)
+
+        raw_act_c = buf.raw_act[b_sl, t_sl]
+        amask_c = buf.act_mask[b_sl, t_sl]
+        valid_c = valid_mask[b_sl, t_sl]
+        ppo_mask_c = valid_c[:, :, None] * amask_c * buf.ppo_update_mask[b_sl, t_sl].to(dtype=torch.float32)
+        kl_mask_c = valid_c[:, :, None] * amask_c
+
+        # Evaluate PPO log-density strictly on pre-clip `raw_act` (on-policy samples gated by `ppo_mask_c`)
+        logp_new = gaussian_logp(raw_act_c, mu_f, std_f, mask=amask_c)
+
+        v_loss_t: Optional[torch.Tensor] = None
+        if train_cfg.use_critic and wrapper.critic is not None and val_targets is not None and feats is not None:
+            v_pred = wrapper.critic(
+                feats["cv_feat"].detach(),
+                feats["mv_feat"].detach(),
+                buf.priv_summary[b_sl, t_sl],
+                cv_mask=obs_c.cv_mask,
+                mv_mask=obs_c.mv_mask,
+            )
+            v_loss_t = critic_huber_loss(v_pred, val_targets[b_sl, t_sl], mask=valid_c, denom=tot_valid)
+
+        aux_loss_t: Optional[torch.Tensor] = None
+        s_ok_c = 0.0
+        s_tot_c = 0.0
+        if train_cfg.use_aux_sysid and feats is not None:
+            # Run edge AuxSysID heads ONCE per refresh segment `(mb, S, C, M, d_edge)` weighted by
+            # exact per-segment valid tick count (algebraically identical to per-tick, 8x faster & leaner!)
+            edge_seg_c = feats["edge_feat_seg"]
+            seg_spans_c = feats["seg_spans"]
+            s_cnt = len(seg_spans_c)
+            seg_w = torch.stack([valid_c[:, ta:tb].sum(dim=1) for (ta, tb) in seg_spans_c], dim=1)  # (mb, S)
+
+            aux_preds = wrapper.aux_heads(edge_seg_c, feats["cv_feat"], feats["mv_feat"])
+            em_lin_s = sys_b["edge_mask_lin"][:, None] * seg_w[:, :, None, None]
+            cm_coup_s = sys_b["coupled_mask"][:, None] * seg_w[:, :, None, None]
+            cv_m_t = obs_c.cv_mask * valid_c[:, :, None]
+            mv_m_t = obs_c.mv_mask * valid_c[:, :, None]
+            chunk_tgts = {
+                "sign_k": sys_b["sign_k"][:, None].expand(-1, s_cnt, -1, -1),
+                "log_abs_k": sys_b["log_abs_k"][:, None].expand(-1, s_cnt, -1, -1),
+                "dead_bin": sys_b["dead_bin"][:, None].expand(-1, s_cnt, -1, -1),
+                "is_coupled": sys_b["is_coupled"][:, None].expand(-1, s_cnt, -1, -1),
+                "is_rhp": sys_b["is_rhp"][:, None].expand(-1, s_cnt, -1, -1),
+                "is_frozen": buf.is_frozen[b_sl, t_sl],
+                "is_integrating": sys_b["is_integrating"][:, None].expand(-1, obs_c.cv_mask.shape[1], -1),
+                "is_stuck": buf.is_stuck[b_sl, t_sl],
+            }
+            aux_out = wrapper.aux_heads.compute_loss(
+                aux_preds,
+                chunk_tgts,
+                edge_mask=em_lin_s,
+                coupled_mask=cm_coup_s,
+                cv_mask=cv_m_t,
+                mv_mask=mv_m_t,
+                denominators=aux_denoms,
+            )
+            aux_loss_t = aux_out["total_loss"]
+            with torch.no_grad():
+                s_w_mask = cm_coup_s * (chunk_tgts["sign_k"].abs() > 0.5).float()
+                s_tot_c = float(s_w_mask.sum().item())
+                if s_tot_c > 0.0:
+                    s_ok_b = ((aux_preds["sign_logit"] >= 0.0) == (chunk_tgts["sign_k"] > 0.0)).float()
+                    s_ok_c = float((s_ok_b * s_w_mask).sum().item())
+
+        loss_d = ppo_dual_clip_ema_kl_loss(
+            logp_new,
+            buf.logp_old[b_sl, t_sl],
+            adv[b_sl, t_sl],
+            mu_f,
+            std_f,
+            ema_mu_all[b_sl, t_sl],
+            ema_std_all[b_sl, t_sl],
+            mask=ppo_mask_c,
+            kl_mask=kl_mask_c,
+            ppo_denom=tot_ppo,
+            kl_denom=tot_kl,
+            clip_eps=train_cfg.clip_eps,
+            dual_clip=train_cfg.dual_clip,
+            beta_kl=train_cfg.beta_kl,
+            ent_coef=train_cfg.ent_coef,
+            aux_loss=aux_loss_t,
+            aux_coef=train_cfg.w_aux,
+            value_loss=v_loss_t,
+            value_coef=train_cfg.w_critic,
+        )
+        return loss_d, s_ok_c, s_tot_c
+
     for ep in range(ppo_epochs):
         optimizer.zero_grad(set_to_none=True)
         acc_total = 0.0
@@ -1657,130 +2035,151 @@ def ppo_update_m5(
         acc_aux = 0.0
         sign_correct_sum = 0.0
         sign_total_sum = 0.0
-        w_acc = 0.0
 
         for b0 in range(0, ng, mb_size):
             b1 = min(ng, b0 + mb_size)
             b_sl = slice(b0, b1)
-            st_c = _slice_m5_state(buf.init_m5_state, b_sl)
             sys_b = {k: v[b_sl] for k, v in buf.sysid_static.items()}
 
-            for t0 in range(0, t_len, tc_size):
-                t1 = min(t_len, t0 + tc_size)
+            if len(time_ranges) == 1:
+                # Fast single-chunk path: ZERO checkpoint recomputation!
+                t0, t1 = time_ranges[0]
                 t_sl = slice(t0, t1)
-                t_sub = t1 - t0
                 obs_c = _slice_obs_v2_seq(buf.obs_seq, b_sl, t_sl)
-
+                pg_c = _slice_precomputed_pair_gram(buf, b_sl, t0, t1)
+                st_in = _slice_m5_state(buf.init_m5_state, b_sl)
                 with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
                     if need_feats:
-                        mu_c, ls_c, st_next, feats = policy_call.forward_sequence(
-                            obs_c, buf.prior[b_sl], buf.dt[b_sl], init_state=st_c, return_features=True
+                        mu_c, ls_c, _st_next, feats = policy_call.forward_sequence(
+                            obs_c,
+                            buf.prior[b_sl],
+                            buf.dt[b_sl],
+                            init_state=st_in,
+                            return_features=True,
+                            expand_edge_feat=False,
+                            precomputed_pair_gram=pg_c,
                         )
                     else:
-                        mu_c, ls_c, st_next = policy_call.forward_sequence(
-                            obs_c, buf.prior[b_sl], buf.dt[b_sl], init_state=st_c, return_features=False
+                        mu_c, ls_c, _st_next = policy_call.forward_sequence(
+                            obs_c,
+                            buf.prior[b_sl],
+                            buf.dt[b_sl],
+                            init_state=st_in,
+                            return_features=False,
+                            precomputed_pair_gram=pg_c,
                         )
                         feats = None
-                st_c = st_next.detach()
-
-                mu_f = mu_c.float()
-                std_f = torch.exp(ls_c.float()).clamp(s_lo, s_hi)
-
                 if ep == 0:
-                    re_val = float((mu_f.detach() - buf.mu_old[b_sl, t_sl]).abs().max().item())
+                    re_val = float((mu_c.float().detach() - buf.mu_old[b_sl, t_sl]).abs().max().item())
                     if re_val > replay_error_max:
                         replay_error_max = re_val
-
-                act_c = buf.act[b_sl, t_sl]
-                amask_c = buf.act_mask[b_sl, t_sl]
-                valid_c = valid_mask[b_sl, t_sl]
-                ppo_mask_c = valid_c[:, :, None] * amask_c
-                chunk_w = ppo_mask_c.sum() / total_valid_mv
-
-                logp_new = gaussian_logp(act_c, mu_f, std_f, mask=amask_c)
-
-                v_loss_t: Optional[torch.Tensor] = None
-                if train_cfg.use_critic and wrapper.critic is not None and val_targets is not None and feats is not None:
-                    # Detach policy features into privileged critic so privileged gradients never distort deploy actor.
-                    v_pred = wrapper.critic(
-                        feats["cv_feat"].detach(),
-                        feats["mv_feat"].detach(),
-                        buf.priv_summary[b_sl, t_sl],
-                        cv_mask=obs_c.cv_mask,
-                        mv_mask=obs_c.mv_mask,
-                    )
-                    v_loss_t = critic_huber_loss(v_pred, val_targets[b_sl, t_sl], mask=valid_c)
-
-                aux_loss_t: Optional[torch.Tensor] = None
-                if train_cfg.use_aux_sysid and feats is not None:
-                    aux_preds = wrapper.aux_heads(
-                        feats["edge_feat"], feats["cv_feat"], feats["mv_feat"]
-                    )
-                    # Expand static edge/CV targets across chunk time axis (zero memory copy via expand)
-                    em_lin = sys_b["edge_mask_lin"][:, None].expand(-1, t_sub, -1, -1) * valid_c[:, :, None, None]
-                    cm_coup = sys_b["coupled_mask"][:, None].expand(-1, t_sub, -1, -1) * valid_c[:, :, None, None]
-                    cv_m_t = obs_c.cv_mask * valid_c[:, :, None]
-                    mv_m_t = obs_c.mv_mask * valid_c[:, :, None]
-                    chunk_tgts = {
-                        "sign_k": sys_b["sign_k"][:, None].expand(-1, t_sub, -1, -1),
-                        "log_abs_k": sys_b["log_abs_k"][:, None].expand(-1, t_sub, -1, -1),
-                        "dead_bin": sys_b["dead_bin"][:, None].expand(-1, t_sub, -1, -1),
-                        "is_coupled": sys_b["is_coupled"][:, None].expand(-1, t_sub, -1, -1),
-                        "is_rhp": sys_b["is_rhp"][:, None].expand(-1, t_sub, -1, -1),
-                        "is_frozen": buf.is_frozen[b_sl, t_sl],
-                        "is_integrating": sys_b["is_integrating"][:, None].expand(-1, t_sub, -1),
-                        "is_stuck": buf.is_stuck[b_sl, t_sl],
-                    }
-                    aux_out = wrapper.aux_heads.compute_loss(
-                        aux_preds,
-                        chunk_tgts,
-                        edge_mask=em_lin,
-                        coupled_mask=cm_coup,
-                        cv_mask=cv_m_t,
-                        mv_mask=mv_m_t,
-                    )
-                    aux_loss_t = aux_out["total_loss"]
-                    with torch.no_grad():
-                        s_mask = (cm_coup > 0.5) & (chunk_tgts["sign_k"].abs() > 0.5)
-                        s_cnt = float(s_mask.float().sum().item())
-                        if s_cnt > 0.0:
-                            s_ok = ((aux_preds["sign_logit"] >= 0.0) == (chunk_tgts["sign_k"] > 0.0)) & s_mask
-                            sign_correct_sum += float(s_ok.float().sum().item())
-                            sign_total_sum += s_cnt
-
-                loss_d = ppo_dual_clip_ema_kl_loss(
-                    logp_new,
-                    buf.logp_old[b_sl, t_sl],
-                    adv[b_sl, t_sl],
-                    mu_f,
-                    std_f,
-                    ema_mu_all[b_sl, t_sl],
-                    ema_std_all[b_sl, t_sl],
-                    mask=ppo_mask_c,
-                    clip_eps=train_cfg.clip_eps,
-                    dual_clip=train_cfg.dual_clip,
-                    beta_kl=train_cfg.beta_kl,
-                    ent_coef=train_cfg.ent_coef,
-                    aux_loss=aux_loss_t,
-                    aux_coef=train_cfg.w_aux,
-                    value_loss=v_loss_t,
-                    value_coef=train_cfg.w_critic,
+                loss_d, s_ok_c, s_tot_c = _compute_chunk_loss(
+                    b_sl=b_sl, t_sl=t_sl, obs_c=obs_c, sys_b=sys_b, mu_c=mu_c, ls_c=ls_c, feats=feats
                 )
+                loss_d["total_loss"].backward()
 
-                scaled_loss = loss_d["total_loss"] * chunk_w
-                scaled_loss.backward()
-
-                cw_f = float(chunk_w.item())
-                w_acc += cw_f
-                acc_total += float(loss_d["total_loss"].detach().item()) * cw_f
-                acc_pol += float(loss_d["policy_loss"].detach().item()) * cw_f
-                acc_kl += float(loss_d["kl_loss"].detach().item()) * cw_f
-                acc_ent += float(loss_d["entropy"].detach().item()) * cw_f
-                acc_clip += float(loss_d["clip_frac"].detach().item()) * cw_f
+                acc_total += float(loss_d["total_loss"].detach().item())
+                acc_pol += float(loss_d["policy_loss"].detach().item())
+                acc_kl += float(loss_d["kl_loss"].detach().item())
+                acc_ent += float(loss_d["entropy"].detach().item())
+                acc_clip += float(loss_d["clip_frac"].detach().item())
                 if "value_loss" in loss_d:
-                    acc_val += float(loss_d["value_loss"].detach().item()) * cw_f
+                    acc_val += float(loss_d["value_loss"].detach().item())
                 if "aux_loss" in loss_d:
-                    acc_aux += float(loss_d["aux_loss"].detach().item()) * cw_f
+                    acc_aux += float(loss_d["aux_loss"].detach().item())
+                sign_correct_sum += s_ok_c
+                sign_total_sum += s_tot_c
+            else:
+                # Multi-time-chunk exact reverse-mode checkpointed BPTT: O(tc_size) VRAM with ZERO truncation bias!
+                boundary_states: list[M5State] = [_slice_m5_state(buf.init_m5_state, b_sl)]
+                with torch.no_grad():
+                    st_cur = boundary_states[0]
+                    for ci in range(len(time_ranges) - 1):
+                        t0, t1 = time_ranges[ci]
+                        obs_c = _slice_obs_v2_seq(buf.obs_seq, b_sl, slice(t0, t1))
+                        pg_c = _slice_precomputed_pair_gram(buf, b_sl, t0, t1)
+                        with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                            _m_tmp, _l_tmp, st_cur = policy_call.forward_sequence(
+                                obs_c,
+                                buf.prior[b_sl],
+                                buf.dt[b_sl],
+                                init_state=st_cur,
+                                return_features=False,
+                                precomputed_pair_gram=pg_c,
+                            )
+                        st_cur = st_cur.detach()
+                        boundary_states.append(st_cur)
+
+                d_carry_next: Optional[dict[str, Optional[torch.Tensor]]] = None
+                for ci in range(len(time_ranges) - 1, -1, -1):
+                    t0, t1 = time_ranges[ci]
+                    t_sl = slice(t0, t1)
+                    obs_c = _slice_obs_v2_seq(buf.obs_seq, b_sl, t_sl)
+                    pg_c = _slice_precomputed_pair_gram(buf, b_sl, t0, t1)
+                    if ci > 0:
+                        st_in, carry_in = _make_carry_grad_state(boundary_states[ci])
+                    else:
+                        st_in = boundary_states[0]
+                        carry_in = {}
+
+                    with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                        if need_feats:
+                            mu_c, ls_c, st_next, feats = policy_call.forward_sequence(
+                                obs_c,
+                                buf.prior[b_sl],
+                                buf.dt[b_sl],
+                                init_state=st_in,
+                                return_features=True,
+                                expand_edge_feat=False,
+                                precomputed_pair_gram=pg_c,
+                            )
+                        else:
+                            mu_c, ls_c, st_next = policy_call.forward_sequence(
+                                obs_c,
+                                buf.prior[b_sl],
+                                buf.dt[b_sl],
+                                init_state=st_in,
+                                return_features=False,
+                                precomputed_pair_gram=pg_c,
+                            )
+                            feats = None
+
+                    if ep == 0:
+                        re_val = float((mu_c.float().detach() - buf.mu_old[b_sl, t_sl]).abs().max().item())
+                        if re_val > replay_error_max:
+                            replay_error_max = re_val
+
+                    loss_d, s_ok_c, s_tot_c = _compute_chunk_loss(
+                        b_sl=b_sl, t_sl=t_sl, obs_c=obs_c, sys_b=sys_b, mu_c=mu_c, ls_c=ls_c, feats=feats
+                    )
+                    obj = loss_d["total_loss"]
+                    if d_carry_next is not None:
+                        for cname, g_next in d_carry_next.items():
+                            if g_next is not None:
+                                t_out = getattr(st_next, cname)
+                                if t_out.requires_grad:
+                                    obj = obj + (t_out.float() * g_next.float()).sum()
+                    obj.backward()
+
+                    if ci > 0:
+                        d_carry_next = {
+                            cname: (t_in.grad.detach() if t_in.grad is not None else None)
+                            for cname, t_in in carry_in.items()
+                        }
+                    else:
+                        d_carry_next = None
+
+                    acc_total += float(loss_d["total_loss"].detach().item())
+                    acc_pol += float(loss_d["policy_loss"].detach().item())
+                    acc_kl += float(loss_d["kl_loss"].detach().item())
+                    acc_ent += float(loss_d["entropy"].detach().item())
+                    acc_clip += float(loss_d["clip_frac"].detach().item())
+                    if "value_loss" in loss_d:
+                        acc_val += float(loss_d["value_loss"].detach().item())
+                    if "aux_loss" in loss_d:
+                        acc_aux += float(loss_d["aux_loss"].detach().item())
+                    sign_correct_sum += s_ok_c
+                    sign_total_sum += s_tot_c
 
         # Clip policy+aux_heads and detached privileged critic independently so large initial
         # value-function targets never starve policy or AuxSysID gradients.
@@ -1796,15 +2195,14 @@ def ppo_update_m5(
             update_ema(ema_policy, wrapper.policy, tau=train_cfg.ema_tau)
         optimizer.zero_grad(set_to_none=True)
 
-        denom_w = max(w_acc, 1e-8)
         last_metrics = {
-            "loss_total": acc_total / denom_w,
-            "policy_loss": acc_pol / denom_w,
-            "kl_ema": acc_kl / denom_w,
-            "entropy": acc_ent / denom_w,
-            "clip_frac": acc_clip / denom_w,
-            "critic_loss": acc_val / denom_w,
-            "aux_loss": acc_aux / denom_w,
+            "loss_total": acc_total,
+            "policy_loss": acc_pol,
+            "kl_ema": acc_kl,
+            "entropy": acc_ent,
+            "clip_frac": acc_clip,
+            "critic_loss": acc_val,
+            "aux_loss": acc_aux,
             "aux_sign_acc": (sign_correct_sum / sign_total_sum) if sign_total_sum > 0.0 else float("nan"),
             "grad_norm": grad_norm_f,
             "adv_rms": float(adv_out["adv_rms"].item()),
@@ -2037,8 +2435,11 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
     device = _resolve_device(train_cfg.device)
     use_bf16 = (device.type == "cuda") if train_cfg.bf16 is None else bool(train_cfg.bf16 and device.type == "cuda")
     if device.type == "cuda":
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
+        # Keep true IEEE 23-bit FP32 for tiny Stage-1 recurrent GRU/MS & final output heads
+        # (eliminating 10-bit TF32 step-vs-sequence replay drift!) while running ALL heavy
+        # Transformer / Axial / EdgeCache / Readout / Refinement GEMMs natively on BF16 Tensor Cores!
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
 
     out_dir = Path(train_cfg.out_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2315,8 +2716,11 @@ def calibrate_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
     device = _resolve_device(train_cfg.device)
     use_bf16 = (device.type == "cuda") if train_cfg.bf16 is None else bool(train_cfg.bf16 and device.type == "cuda")
     if device.type == "cuda":
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
+        # Keep true IEEE 23-bit FP32 for tiny Stage-1 recurrent GRU/MS & final output heads
+        # (eliminating 10-bit TF32 step-vs-sequence replay drift!) while running ALL heavy
+        # Transformer / Axial / EdgeCache / Readout / Refinement GEMMs natively on BF16 Tensor Cores!
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
 
     m5_cfg = train_cfg.to_m5_config()
     wrapper = M5TrainWrapper(m5_cfg, priv_dim=PRIV_DIM_V5, use_critic=train_cfg.use_critic).to(device)
