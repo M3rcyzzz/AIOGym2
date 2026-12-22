@@ -81,13 +81,13 @@ function useNow(ms = 30_000) {
 }
 
 function labelHit(name: string, labels: TrainLabel[] | undefined) {
-  const base = name.replace(/-s\d+$/, "").replace(/^scr-/, "")
+  const base = name.replace(/[-_]s\d+$/, "").replace(/^scr-/, "")
   return (labels ?? []).filter((l) => base.startsWith(l.prefix.replace(/^scr-/, "")))
     .sort((a, b) => b.prefix.length - a.prefix.length)[0]
 }
 
 export function labelOf(name: string, labels: TrainLabel[] | undefined, tr: (en: string, zh: string) => string) {
-  const m = /^(.*?)-s(\d+)$/.exec(name)
+  const m = /^(.*?)[-_]s(\d+)$/.exec(name)
   const base = (m ? m[1] : name).replace(/^scr-/, "")
   const hit = labelHit(name, labels)
   const text = hit ? tr(hit.en, hit.zh) : base
