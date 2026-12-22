@@ -75,6 +75,7 @@ from aio.m4.scale_opt_v5 import (
 from aio.m4.dev_diag_720 import (
     DEFAULT_SUITE_ORDER as DEV_DIAG_SUITE_ORDER,
     run_dev_720_diagnostic,
+    score_dev_report_0_100,
 )
 from aio.m4.m5_controller import (
     AIOM5PublicController,
@@ -2803,14 +2804,17 @@ def run_m5_dev_eval(
     mean_pre = (sum(suite_pre_clip.values()) / len(suite_pre_clip)) if suite_pre_clip else None
     mean_post = (sum(suite_post_clip.values()) / len(suite_post_clip)) if suite_post_clip else None
     mean_eat = (sum(suite_clip_eat.values()) / len(suite_clip_eat)) if suite_clip_eat else None
-    # Higher is better: reward lower log-loss, higher in-band%, and penalize any trip/failure strongly.
-    dev_score = -mean_log_loss + 0.01 * mean_ib - 2.0 * (1.0 - mean_safe / 100.0)
+    # Unified 0-100 Hflash Bench ruler (0 = Hold, 100 = Causal Oracle) on isolated Pure-DEV suites.
+    bench_scored = score_dev_report_0_100(report)
+    bench_score_val = bench_scored.get("bench_score")
     resolved_mode: Literal["screen", "full_720"] = (
         eval_mode
         if eval_mode is not None
         else ("full_720" if (int(steps) >= 720 and float(n_scale) >= 1.0) else "screen")
     )
-    score_r = round(float(dev_score), 6)
+    # Legacy raw diagnostic fallback score (retained strictly in raw JSON for engineering debugging only).
+    legacy_dev_score = -mean_log_loss + 0.01 * mean_ib - 2.0 * (1.0 - mean_safe / 100.0)
+    score_r = round(float(legacy_dev_score), 6)
 
     out_eval: dict[str, Any] = {
         "pure_dev_only": True,
@@ -2818,6 +2822,11 @@ def run_m5_dev_eval(
         "eval_mode": resolved_mode,
         "steps": int(steps),
         "n_scale": float(n_scale),
+        "bench_score": round(float(bench_score_val), 4) if bench_score_val is not None else None,
+        "safe_pct": round(float(mean_safe), 2),
+        "suite_bench_scores": bench_scored.get("suite_bench_scores"),
+        "suite_bench_status": bench_scored.get("suite_bench_status"),
+        "bench_refs": bench_scored.get("bench_refs"),
         "dev_score": score_r,
         "dev_screen_score": score_r if resolved_mode == "screen" else None,
         "dev_full720_score": score_r if resolved_mode == "full_720" else None,
@@ -3358,25 +3367,24 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
                         )
                         + "\n"
                     )
-                po_s_str = (
-                    f"{dev_res['mean_boundary_push_out_rate_pct']:.1f}"
-                    if dev_res.get("mean_boundary_push_out_rate_pct") is not None
-                    else "n/a"
-                )
-                ce_s_str = (
-                    f"{dev_res['mean_clip_eat_frac_pct']:.1f}"
-                    if dev_res.get("mean_clip_eat_frac_pct") is not None
-                    else "n/a"
-                )
-                print(
-                    f"[m5 dev-screen @ step {completed_step}] dev_screen_score={dev_res['dev_screen_score']:.4f} "
-                    f"(steps={dev_res['steps']}, n_scale={dev_res['n_scale']}) "
-                    f"loss={dev_res['mean_loss']:.3f} in_band={dev_res['mean_in_band_pct']:.1f}% "
-                    f"safe={dev_res['mean_safe_pct']:.1f}% push_out={po_s_str}% clip_eat={ce_s_str}%",
-                    flush=True,
-                )
-                if float(dev_res["dev_score"]) > best_dev_score:
-                    best_dev_score = float(dev_res["dev_score"])
+                b_sc = dev_res.get("bench_score")
+                b_safe = float(dev_res.get("safe_pct", dev_res.get("mean_safe_pct", 0.0)))
+                if b_sc is not None and math.isfinite(float(b_sc)):
+                    sel_score = float(b_sc) - max(0.0, 100.0 - b_safe)
+                    print(
+                        f"[m5 dev-screen @ step {completed_step}] score={float(b_sc):.1f}/100 "
+                        f"safe={b_safe:.1f}% (loss={dev_res['mean_loss']:.2f})",
+                        flush=True,
+                    )
+                else:
+                    sel_score = float(dev_res["dev_score"])
+                    print(
+                        f"[m5 dev-screen @ step {completed_step}] safe={b_safe:.1f}% "
+                        f"(loss={dev_res['mean_loss']:.2f}, steps={dev_res['steps']}, n_scale={dev_res['n_scale']})",
+                        flush=True,
+                    )
+                if sel_score > best_dev_score:
+                    best_dev_score = sel_score
                     best_step = completed_step
                     save_m5_deploy_checkpoint(
                         best_ckpt_path,
@@ -3443,25 +3451,24 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
                     )
                     + "\n",
                 )
-                po_f_str = (
-                    f"{full_res_raw['mean_boundary_push_out_rate_pct']:.1f}"
-                    if full_res_raw.get("mean_boundary_push_out_rate_pct") is not None
-                    else "n/a"
-                )
-                ce_f_str = (
-                    f"{full_res_raw['mean_clip_eat_frac_pct']:.1f}"
-                    if full_res_raw.get("mean_clip_eat_frac_pct") is not None
-                    else "n/a"
-                )
-                print(
-                    f"[m5 dev-full720 @ step {completed_step}] dev_full720_score={full_res_raw['dev_full720_score']:.4f} "
-                    f"(steps={full_res_raw['steps']}, n_scale={full_res_raw['n_scale']}) "
-                    f"loss={full_res_raw['mean_loss']:.3f} in_band={full_res_raw['mean_in_band_pct']:.1f}% "
-                    f"safe={full_res_raw['mean_safe_pct']:.1f}% push_out={po_f_str}% clip_eat={ce_f_str}% -> {full_json_path.name}",
-                    flush=True,
-                )
-                if float(full_res_raw["dev_score"]) > best_full720_score:
-                    best_full720_score = float(full_res_raw["dev_score"])
+                f_sc = full_res_raw.get("bench_score")
+                f_safe = float(full_res_raw.get("safe_pct", full_res_raw.get("mean_safe_pct", 0.0)))
+                if f_sc is not None and math.isfinite(float(f_sc)):
+                    f_sel = float(f_sc) - max(0.0, 100.0 - f_safe)
+                    print(
+                        f"[m5 dev-full720 @ step {completed_step}] score={float(f_sc):.1f}/100 "
+                        f"safe={f_safe:.1f}% (loss={full_res_raw['mean_loss']:.2f}) -> {full_json_path.name}",
+                        flush=True,
+                    )
+                else:
+                    f_sel = float(full_res_raw["dev_score"])
+                    print(
+                        f"[m5 dev-full720 @ step {completed_step}] safe={f_safe:.1f}% "
+                        f"(loss={full_res_raw['mean_loss']:.2f}) -> {full_json_path.name}",
+                        flush=True,
+                    )
+                if f_sel > best_full720_score:
+                    best_full720_score = f_sel
                     best_full720_step = completed_step
                     save_m5_deploy_checkpoint(
                         best_full720_ckpt_path,

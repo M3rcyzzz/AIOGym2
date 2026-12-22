@@ -1368,8 +1368,10 @@ class M5SearchDistillEngine:
         self._recent_val_ce: float = 10.0  # Starts high so bootstrap_weight ramps smoothly from 0
         self.start_step: int = 0
         self.best_dev_score: float = -1e18
+        self.best_score_metric: Optional[str] = None
         self.best_step: int = -1
         self.best_full720_score: float = -1e18
+        self.best_full720_metric: Optional[str] = None
         self.best_full720_step: int = -1
         self.gpu_wall_s: float = 0.0
         self.ledger: dict[str, Any] = _init_search_coverage_ledger(cfg)
@@ -1449,8 +1451,10 @@ class M5SearchDistillEngine:
                             st["step"] = st["step"].to(device=target_step_dev, dtype=torch.float32)
         self.start_step = int(ck.get("step", 0))
         self.best_dev_score = float(ck.get("best_dev_score", -1e18))
+        self.best_score_metric = ck.get("best_score_metric")
         self.best_step = int(ck.get("best_step", -1))
         self.best_full720_score = float(ck.get("best_full720_score", -1e18))
+        self.best_full720_metric = ck.get("best_full720_metric")
         self.best_full720_step = int(ck.get("best_full720_step", -1))
         self.gpu_wall_s = float(ck.get("gpu_wall_s", 0.0))
         self._recent_val_ce = float(ck.get("recent_val_ce", self._recent_val_ce))
@@ -1480,8 +1484,10 @@ class M5SearchDistillEngine:
                 "ema_state_dict": self.ema_policy.state_dict(),
                 "optimizer_state_dict": self.optimizer.state_dict(),
                 "best_dev_score": float(self.best_dev_score),
+                "best_score_metric": self.best_score_metric,
                 "best_step": int(self.best_step),
                 "best_full720_score": float(self.best_full720_score),
+                "best_full720_metric": self.best_full720_metric,
                 "best_full720_step": int(self.best_full720_step),
                 "recent_val_ce": float(self._recent_val_ce),
                 "gpu_wall_s": float(self.gpu_wall_s),
@@ -2694,14 +2700,40 @@ class M5SearchDistillEngine:
                             )
                             + "\n"
                         )
-                    print(
-                        f"[m5_search dev-screen @ step {completed_step}] dev_score={dev_res['dev_score']:.4f} "
-                        f"loss={dev_res['mean_loss']:.3f} in_band={dev_res['mean_in_band_pct']:.1f}% "
-                        f"safe={dev_res['mean_safe_pct']:.1f}%",
-                        flush=True,
-                    )
-                    if float(dev_res["dev_score"]) > self.best_dev_score:
-                        self.best_dev_score = float(dev_res["dev_score"])
+                    b_sc = dev_res.get("bench_score")
+                    b_safe = float(dev_res.get("safe_pct", dev_res.get("mean_safe_pct", 0.0)))
+                    if b_sc is not None and math.isfinite(float(b_sc)):
+                        sel_metric = "bench_0_100"
+                        sel_score = float(b_sc) - max(0.0, 100.0 - b_safe)
+                        refs_d = dev_res.get("bench_refs") or {}
+                        sm_r = refs_d.get("static_mpc")
+                        op_r = refs_d.get("omniplan")
+                        ref_tail = (
+                            f" | refs: Hold=0.0 StaticMPC={float(sm_r):.1f} OmniPlan={float(op_r):.1f} Oracle=100.0"
+                            if (sm_r is not None and op_r is not None)
+                            else ""
+                        )
+                        print(
+                            f"[m5_search dev-screen @ step {completed_step}] score={float(b_sc):.1f}/100 "
+                            f"safe={b_safe:.1f}% (loss={dev_res['mean_loss']:.2f}){ref_tail}",
+                            flush=True,
+                        )
+                    else:
+                        sel_metric = "legacy_dev_score"
+                        sel_score = float(dev_res["dev_score"])
+                        print(
+                            f"[m5_search dev-screen @ step {completed_step}] safe={b_safe:.1f}% "
+                            f"(loss={dev_res['mean_loss']:.2f})",
+                            flush=True,
+                        )
+                    if (
+                        (self.best_score_metric is not None and self.best_score_metric != sel_metric)
+                        or (self.best_score_metric is None and self.best_step >= 0 and sel_metric == "bench_0_100")
+                    ):
+                        self.best_dev_score = -1e18
+                    self.best_score_metric = sel_metric
+                    if sel_score > self.best_dev_score:
+                        self.best_dev_score = sel_score
                         self.best_step = completed_step
                         _export_deploy_actor(
                             self.best_ckpt_path,
@@ -2762,8 +2794,40 @@ class M5SearchDistillEngine:
                         )
                         + "\n",
                     )
-                    if float(full_res_raw["dev_score"]) > self.best_full720_score:
-                        self.best_full720_score = float(full_res_raw["dev_score"])
+                    f_sc = full_res_raw.get("bench_score")
+                    f_safe = float(full_res_raw.get("safe_pct", full_res_raw.get("mean_safe_pct", 0.0)))
+                    if f_sc is not None and math.isfinite(float(f_sc)):
+                        f_metric = "bench_0_100"
+                        f_sel = float(f_sc) - max(0.0, 100.0 - f_safe)
+                        refs_f = full_res_raw.get("bench_refs") or {}
+                        sm_f = refs_f.get("static_mpc")
+                        op_f = refs_f.get("omniplan")
+                        ref_f_tail = (
+                            f" | refs: Hold=0.0 StaticMPC={float(sm_f):.1f} OmniPlan={float(op_f):.1f} Oracle=100.0"
+                            if (sm_f is not None and op_f is not None)
+                            else ""
+                        )
+                        print(
+                            f"[m5_search dev-full720 @ step {completed_step}] score={float(f_sc):.1f}/100 "
+                            f"safe={f_safe:.1f}% (loss={full_res_raw['mean_loss']:.2f}){ref_f_tail} -> {full_json_path.name}",
+                            flush=True,
+                        )
+                    else:
+                        f_metric = "legacy_dev_score"
+                        f_sel = float(full_res_raw["dev_score"])
+                        print(
+                            f"[m5_search dev-full720 @ step {completed_step}] safe={f_safe:.1f}% "
+                            f"(loss={full_res_raw['mean_loss']:.2f}) -> {full_json_path.name}",
+                            flush=True,
+                        )
+                    if (
+                        (self.best_full720_metric is not None and self.best_full720_metric != f_metric)
+                        or (self.best_full720_metric is None and self.best_full720_step >= 0 and f_metric == "bench_0_100")
+                    ):
+                        self.best_full720_score = -1e18
+                    self.best_full720_metric = f_metric
+                    if f_sel > self.best_full720_score:
+                        self.best_full720_score = f_sel
                         self.best_full720_step = completed_step
                         _export_deploy_actor(
                             self.best_full720_ckpt_path,

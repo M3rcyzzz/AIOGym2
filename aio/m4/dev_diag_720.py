@@ -27,9 +27,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import math
+from pathlib import Path
 import time
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence, Union
 
+import numpy as np
 import torch
 
 from aio.m4.arena import M4_DEV_SEED_BASE, M4_EVAL_SEED_BASE, M4_TRAIN_SEED_MAX, M4_TRAIN_SEED_MIN
@@ -38,6 +40,7 @@ from aio.m4.hflash_arena import FROZEN_EVAL_PLANTS
 from aio.m4.m5_controller import compute_public_write_auth_and_clip
 from aio.nodiff_env import DEV_VAL_SEED_RANGE, EVAL_SEED_RANGES
 from hflash.bench.runner import PublicController, _normalize_action
+from hflash.bench.scale import compute_tau_floor, per_unit_recovery, smooth_negative_floor
 from hflash.bench.suites import (
     MECH_HELDOUT_FAMILIES,
     MECH_INDUSTRIAL_FAMILIES,
@@ -2937,9 +2940,396 @@ def run_dev_720_diagnostic(
         "suites": results,
         "elapsed_total_s": _clean_float(time.perf_counter() - t_all0),
     }
+    scored = score_dev_report_0_100(report)
+    report["bench_score"] = scored["bench_score"]
+    report["mean_safe_pct"] = scored["mean_safe_pct"]
+    report["suite_bench_scores"] = scored["suite_bench_scores"]
+    report["suite_bench_status"] = scored["suite_bench_status"]
+    report["suite_safe_pct"] = scored["suite_safe_pct"]
+    report["bench_refs"] = scored["bench_refs"]
     # Validate strict RFC-8259 serialization before returning
     _ = dumps_strict_json(report, indent=0)
     return report
+
+
+# ==============================================================================
+# Unified 0-100 Hflash Bench Scoring Ruler for Pure-DEV Suites
+# ==============================================================================
+DEV_BENCH_REFS_PATH: Path = Path(__file__).with_name("dev_bench_refs.json")
+BLIND_PRIMARY_ARMS: tuple[str, ...] = ("real_history", "no_probe", "allow_probe")
+_DEV_BENCH_REFS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def load_dev_bench_refs(path: Optional[Union[Path, str]] = None) -> dict[str, Any]:
+    """Load cached exact Pure-DEV Hflash Bench reference baselines (`aio/m4/dev_bench_refs.json`)."""
+    p = Path(path) if path is not None else DEV_BENCH_REFS_PATH
+    key = str(p.resolve())
+    mtime = float(p.stat().st_mtime)
+    cached = _DEV_BENCH_REFS_CACHE.get(key)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or "modes" not in data:
+        raise ValueError(f"Malformed DEV bench reference file: {p}")
+    _DEV_BENCH_REFS_CACHE[key] = (mtime, data)
+    return data
+
+
+def resolve_dev_bench_mode(
+    steps: Optional[int] = None,
+    n_scale: Optional[float] = None,
+    mode: Optional[str] = None,
+) -> Optional[str]:
+    """Resolve Pure-DEV reference mode key (`'full_720'` or `'screen_384'`) without cross-mode mismatch."""
+    if mode is not None:
+        m = str(mode).strip().lower()
+        if m in ("full_720", "full720", "full"):
+            if steps is not None and int(steps) != 720:
+                return None
+            if n_scale is not None and abs(float(n_scale) - 1.0) > 1e-6:
+                return None
+            return "full_720"
+        if m in ("screen_384", "screen", "dev_screen", "fast"):
+            if steps is not None and int(steps) != 384:
+                return None
+            if n_scale is not None and abs(float(n_scale) - 0.5) > 1e-6:
+                return None
+            return "screen_384"
+    if steps is not None and n_scale is not None:
+        s_i = int(steps)
+        ns_f = float(n_scale)
+        if s_i == 720 and abs(ns_f - 1.0) <= 1e-6:
+            return "full_720"
+        if s_i == 384 and abs(ns_f - 0.5) <= 1e-6:
+            return "screen_384"
+    return None
+
+
+def get_dev_bench_refs_summary(refs: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
+    """Return compact top-level reference anchor scores for charts, logs, and `train-status.json`."""
+    try:
+        ref_data = dict(refs) if refs is not None else load_dev_bench_refs()
+    except OSError:
+        return {"hold": 0.0, "oracle": 100.0}
+    modes = ref_data.get("modes") or {}
+    full_sum = (modes.get("full_720") or {}).get("summary") or {}
+    scr_sum = (modes.get("screen_384") or {}).get("summary") or {}
+    return {
+        "hold": 0.0,
+        "oracle": 100.0,
+        "omniplan_dev_full720": _clean_float(full_sum.get("omniplan_score")),
+        "static_mpc_dev_full720": _clean_float(full_sum.get("static_mpc_score")),
+        "omniplan_dev_screen384": _clean_float(scr_sum.get("omniplan_score")),
+        "static_mpc_dev_screen384": _clean_float(scr_sum.get("static_mpc_score")),
+        "omniplan_safe_full720": _clean_float(full_sum.get("omniplan_safe_pct")),
+        "static_mpc_safe_full720": _clean_float(full_sum.get("static_mpc_safe_pct")),
+        "omniplan_safe_screen384": _clean_float(scr_sum.get("omniplan_safe_pct")),
+        "static_mpc_safe_screen384": _clean_float(scr_sum.get("static_mpc_safe_pct")),
+    }
+
+
+def _extract_full_window_dict(entry: Mapping[str, Any]) -> Mapping[str, Any]:
+    wins = entry.get("windows")
+    if not isinstance(wins, Mapping):
+        return {}
+    flbl = entry.get("full_window_label")
+    if isinstance(flbl, str) and flbl in wins and isinstance(wins[flbl], Mapping):
+        return wins[flbl]
+    for wv in wins.values():
+        if isinstance(wv, Mapping) and wv.get("slot") == "full":
+            return wv
+    return {}
+
+
+def _extract_unit_scored_losses(entry: Mapping[str, Any]) -> Optional[list[float]]:
+    units = entry.get("units")
+    if not isinstance(units, Sequence) or not units:
+        return None
+    flbl = entry.get("full_window_label")
+    out: list[float] = []
+    for u in units:
+        if not isinstance(u, Mapping):
+            return None
+        uwins = u.get("windows")
+        if not isinstance(uwins, Mapping):
+            return None
+        w = uwins.get(flbl) if isinstance(flbl, str) else None
+        if not isinstance(w, Mapping):
+            w = next((wv for wv in uwins.values() if isinstance(wv, Mapping) and wv.get("slot") == "full"), None)
+        if not isinstance(w, Mapping):
+            return None
+        val = w.get("scored_loss")
+        if val is None:
+            val = w.get("loss")
+        if val is None or not math.isfinite(float(val)):
+            return None
+        out.append(float(val))
+    return out
+
+
+def _score_per_unit_exact(
+    unit_losses: Sequence[float],
+    hold_losses: Sequence[float],
+    oracle_losses: Sequence[float],
+    *,
+    tau_floor: Optional[float] = None,
+) -> float:
+    """Exact `hflash.bench.scale` per-unit 0-100 scoring (`per_unit_recovery` + `smooth_negative_floor`)."""
+    tf = float(tau_floor) if tau_floor is not None else compute_tau_floor(hold_losses, oracle_losses)
+    _, shaped_s, _ = per_unit_recovery(unit_losses, hold_losses, oracle_losses, tau_floor=tf)
+    return float(np.mean(shaped_s))
+
+
+def score_dev_report_0_100(
+    report: Mapping[str, Any],
+    *,
+    refs: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """Score a `dev_diag_720` report on the exact `hflash.bench` 0-100 ruler (`0 = Hold`, `100 = Causal Oracle`).
+
+    Matches `hflash.bench.scale` (`per_unit_recovery` + `smooth_negative_floor`) and `aio.frozen_eval`
+    rules identically, including marking suites where `Hold` itself trips (`hold_tripped` non-empty,
+    such as `dev-mech-train6` on `full_720`) as `raw_only` while still tracking their `safe_pct`.
+    """
+    cfg = report.get("config") or {}
+    steps = cfg.get("steps")
+    n_scale = cfg.get("n_scale")
+    mode_key = resolve_dev_bench_mode(
+        steps=int(steps) if steps is not None else None,
+        n_scale=float(n_scale) if n_scale is not None else None,
+    )
+
+    suites_map = report.get("suites") or {}
+    suite_safe_pct: dict[str, Optional[float]] = {}
+    for sname, sres in suites_map.items():
+        if not isinstance(sres, Mapping):
+            continue
+        if sres.get("kind") == "blind_counterfactual" or "arms" in sres:
+            arms = sres.get("arms") or {}
+            arm_safes = [
+                _clean_float(_extract_full_window_dict(arms[a]).get("safe_pct"))
+                for a in BLIND_PRIMARY_ARMS
+                if isinstance(arms.get(a), Mapping)
+            ]
+            suite_safe_pct[str(sname)] = _clean_float(_mean_finite(arm_safes))
+        else:
+            suite_safe_pct[str(sname)] = _clean_float(_extract_full_window_dict(sres).get("safe_pct"))
+    mean_safe_val = _clean_float(_mean_finite(list(suite_safe_pct.values())))
+
+    ref_data: Optional[Mapping[str, Any]] = refs
+    if ref_data is None:
+        try:
+            ref_data = load_dev_bench_refs()
+        except OSError:
+            ref_data = None
+
+    mode_ref = (ref_data.get("modes") or {}).get(mode_key) if (ref_data is not None and mode_key is not None) else None
+    if not isinstance(mode_ref, Mapping):
+        return {
+            "mode": mode_key,
+            "bench_score": None,
+            "mean_safe_pct": round(mean_safe_val, 2) if mean_safe_val is not None else None,
+            "suite_bench_scores": {str(k): None for k in suites_map},
+            "suite_bench_status": {str(k): "unreferenced" for k in suites_map},
+            "suite_safe_pct": {k: (round(v, 2) if v is not None else None) for k, v in suite_safe_pct.items()},
+            "scored_suites": [],
+            "raw_only_suites": [],
+            "bench_refs": {"mode": mode_key, "hold": 0.0, "oracle": 100.0, "static_mpc": None, "omniplan": None},
+        }
+
+    ref_suites = mode_ref.get("suites") or {}
+    suite_bench_scores: dict[str, Optional[float]] = {}
+    suite_bench_status: dict[str, str] = {}
+    scored_suites: list[str] = []
+    raw_only_suites: list[str] = []
+
+    for sname, sres in suites_map.items():
+        s_str = str(sname)
+        sref = ref_suites.get(s_str)
+        if not isinstance(sref, Mapping):
+            suite_bench_scores[s_str] = None
+            suite_bench_status[s_str] = "unreferenced"
+            continue
+        if not bool(sref.get("normalizable", False)):
+            suite_bench_scores[s_str] = None
+            suite_bench_status[s_str] = "raw_only"
+            raw_only_suites.append(s_str)
+            continue
+
+        if sres.get("kind") == "blind_counterfactual" or "arms" in sres:
+            arms = sres.get("arms") or {}
+            ref_arms = sref.get("arms") or {}
+            arm_scores: list[float] = []
+            for aname in BLIND_PRIMARY_ARMS:
+                arm_res = arms.get(aname)
+                arm_ref = ref_arms.get(aname)
+                if not isinstance(arm_res, Mapping) or not isinstance(arm_ref, Mapping):
+                    continue
+                if not bool(arm_ref.get("normalizable", False)):
+                    continue
+                u_losses = _extract_unit_scored_losses(arm_res)
+                h_losses = arm_ref.get("hold_losses")
+                o_losses = arm_ref.get("oracle_losses")
+                if u_losses is None or not isinstance(h_losses, list) or not isinstance(o_losses, list):
+                    continue
+                if len(u_losses) != len(h_losses) or len(u_losses) != len(o_losses):
+                    continue
+                arm_scores.append(
+                    _score_per_unit_exact(u_losses, h_losses, o_losses, tau_floor=arm_ref.get("tau_floor"))
+                )
+            if arm_scores:
+                sc_val = round(float(np.mean(arm_scores)), 4)
+                suite_bench_scores[s_str] = sc_val
+                suite_bench_status[s_str] = "scored"
+                scored_suites.append(s_str)
+            else:
+                suite_bench_scores[s_str] = None
+                suite_bench_status[s_str] = "unreferenced"
+        else:
+            u_losses = _extract_unit_scored_losses(sres)
+            h_losses = sref.get("hold_losses")
+            o_losses = sref.get("oracle_losses")
+            if (
+                u_losses is not None
+                and isinstance(h_losses, list)
+                and isinstance(o_losses, list)
+                and len(u_losses) == len(h_losses) == len(o_losses)
+            ):
+                sc_val = round(
+                    _score_per_unit_exact(u_losses, h_losses, o_losses, tau_floor=sref.get("tau_floor")),
+                    4,
+                )
+                suite_bench_scores[s_str] = sc_val
+                suite_bench_status[s_str] = "scored"
+                scored_suites.append(s_str)
+            else:
+                suite_bench_scores[s_str] = None
+                suite_bench_status[s_str] = "unreferenced"
+
+    scored_vals = [float(suite_bench_scores[s]) for s in scored_suites if suite_bench_scores.get(s) is not None]
+    bench_score = round(float(np.mean(scored_vals)), 4) if scored_vals else None
+    mode_sum = mode_ref.get("summary") or {}
+    return {
+        "mode": mode_key,
+        "bench_score": bench_score,
+        "mean_safe_pct": round(mean_safe_val, 2) if mean_safe_val is not None else None,
+        "suite_bench_scores": suite_bench_scores,
+        "suite_bench_status": suite_bench_status,
+        "suite_safe_pct": {k: (round(v, 2) if v is not None else None) for k, v in suite_safe_pct.items()},
+        "scored_suites": scored_suites,
+        "raw_only_suites": raw_only_suites,
+        "bench_refs": {
+            "mode": mode_key,
+            "hold": 0.0,
+            "oracle": 100.0,
+            "static_mpc": _clean_float(mode_sum.get("static_mpc_score")),
+            "omniplan": _clean_float(mode_sum.get("omniplan_score")),
+            "scored_suites": list(mode_ref.get("scored_suites") or scored_suites),
+            "raw_only_suites": list(mode_ref.get("raw_only_suites") or raw_only_suites),
+        },
+    }
+
+
+def score_suite_losses_0_100(
+    suite_losses: Mapping[str, float],
+    suite_safe_pct: Optional[Mapping[str, float]] = None,
+    *,
+    steps: Optional[int] = DEFAULT_STEPS,
+    n_scale: Optional[float] = 1.0,
+    mode: Optional[str] = None,
+    loss_kind: Literal["mean_loss", "scored_loss"] = "mean_loss",
+    refs: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """Retroactively score suite-level `suite_losses` on the unified 0-100 Hflash Bench ruler.
+
+    Uses the exact same `0 = Hold`, `100 = Causal Oracle`, `smooth_negative_floor` clamping, and
+    official `raw_only` exclusion when `Hold` trips on any unit, matching `eval_history.jsonl` rows
+    apples-to-apples (`mean_loss` vs `hold_mean_loss` / `oracle_mean_loss`).
+    """
+    mode_key = resolve_dev_bench_mode(steps=steps, n_scale=n_scale, mode=mode)
+    safe_vals = [
+        float(v)
+        for v in (suite_safe_pct or {}).values()
+        if v is not None and math.isfinite(float(v))
+    ]
+    mean_safe_val = round(sum(safe_vals) / len(safe_vals), 2) if safe_vals else None
+
+    ref_data: Optional[Mapping[str, Any]] = refs
+    if ref_data is None:
+        try:
+            ref_data = load_dev_bench_refs()
+        except OSError:
+            ref_data = None
+
+    mode_ref = (ref_data.get("modes") or {}).get(mode_key) if (ref_data is not None and mode_key is not None) else None
+    if not isinstance(mode_ref, Mapping):
+        return {
+            "mode": mode_key,
+            "bench_score": None,
+            "mean_safe_pct": mean_safe_val,
+            "suite_bench_scores": {str(k): None for k in suite_losses},
+            "suite_bench_status": {str(k): "unreferenced" for k in suite_losses},
+            "scored_suites": [],
+            "raw_only_suites": [],
+            "bench_refs": {"mode": mode_key, "hold": 0.0, "oracle": 100.0, "static_mpc": None, "omniplan": None},
+        }
+
+    ref_suites = mode_ref.get("suites") or {}
+    h_key = "hold_mean_scored_loss" if loss_kind == "scored_loss" else "hold_mean_loss"
+    o_key = "oracle_mean_scored_loss" if loss_kind == "scored_loss" else "oracle_mean_loss"
+
+    suite_bench_scores: dict[str, Optional[float]] = {}
+    suite_bench_status: dict[str, str] = {}
+    scored_suites: list[str] = []
+    raw_only_suites: list[str] = []
+
+    for sname, raw_loss in suite_losses.items():
+        s_str = str(sname)
+        sref = ref_suites.get(s_str)
+        if not isinstance(sref, Mapping):
+            suite_bench_scores[s_str] = None
+            suite_bench_status[s_str] = "unreferenced"
+            continue
+        if not bool(sref.get("normalizable", False)):
+            suite_bench_scores[s_str] = None
+            suite_bench_status[s_str] = "raw_only"
+            raw_only_suites.append(s_str)
+            continue
+        if raw_loss is None or not math.isfinite(float(raw_loss)):
+            suite_bench_scores[s_str] = None
+            suite_bench_status[s_str] = "unreferenced"
+            continue
+        h_val = float(sref[h_key])
+        o_val = float(sref[o_key])
+        tf = max(0.1 * (h_val - o_val), float(sref.get("tau_floor", 1e-9)), 1e-9)
+        denom = max(h_val - o_val, tf)
+        raw_s = 100.0 * (h_val - float(raw_loss)) / denom
+        shaped_s = float(smooth_negative_floor(np.asarray([raw_s], dtype=np.float64))[0])
+        suite_bench_scores[s_str] = round(shaped_s, 4)
+        suite_bench_status[s_str] = "scored"
+        scored_suites.append(s_str)
+
+    scored_vals = [float(suite_bench_scores[s]) for s in scored_suites if suite_bench_scores.get(s) is not None]
+    bench_score = round(float(np.mean(scored_vals)), 4) if scored_vals else None
+    mode_sum = mode_ref.get("summary") or {}
+    return {
+        "mode": mode_key,
+        "bench_score": bench_score,
+        "mean_safe_pct": mean_safe_val,
+        "suite_bench_scores": suite_bench_scores,
+        "suite_bench_status": suite_bench_status,
+        "scored_suites": scored_suites,
+        "raw_only_suites": raw_only_suites,
+        "bench_refs": {
+            "mode": mode_key,
+            "hold": 0.0,
+            "oracle": 100.0,
+            "static_mpc": _clean_float(mode_sum.get("static_mpc_score")),
+            "omniplan": _clean_float(mode_sum.get("omniplan_score")),
+            "scored_suites": list(mode_ref.get("scored_suites") or scored_suites),
+            "raw_only_suites": list(mode_ref.get("raw_only_suites") or raw_only_suites),
+        },
+    }
 
 
 def _fmt_f(val: Optional[float], width: int = 7, prec: int = 3) -> str:
@@ -2949,14 +3339,29 @@ def _fmt_f(val: Optional[float], width: int = 7, prec: int = 3) -> str:
 
 
 def format_summary_table(report: Mapping[str, Any]) -> str:
-    """Format a crisp human-readable 4-window + motion + blind-counterfactual summary table."""
+    """Format a crisp human-readable DEV summary table leading with unified 0-100 Hflash Bench Score + Safety %."""
     lines: list[str] = []
     ctl = report.get("controller", {})
     cfg = report.get("config", {})
+    bscore = report.get("bench_score")
+    msafe = report.get("mean_safe_pct")
+    brefs = report.get("bench_refs") or {}
+    sbscores = report.get("suite_bench_scores") or {}
+    sbstatus = report.get("suite_bench_status") or {}
+
     lines.append(
         f"=== AIO DEV 720-Step Diagnostic ({report.get('schema', SCHEMA_VERSION)}) | "
         f"controller={ctl.get('name', ctl.get('class', 'unknown'))} | "
         f"steps={cfg.get('steps')} | n_scale={cfg.get('n_scale')} ==="
+    )
+    score_hdr = f"{float(bscore):.1f}/100" if (bscore is not None and math.isfinite(float(bscore))) else "n/a"
+    safe_hdr = f"{float(msafe):.1f}%" if (msafe is not None and math.isfinite(float(msafe))) else "n/a"
+    sm_ref = _fmt_f(brefs.get("static_mpc"), 5, 1).strip()
+    op_ref = _fmt_f(brefs.get("omniplan"), 5, 1).strip()
+    lines.append(
+        f"Hflash Bench Ruler (Pure-DEV, 0=Hold, 100=Causal Oracle): "
+        f"Score={score_hdr} | Safety={safe_hdr} | "
+        f"Refs: Hold=0.0  Static-model MPC={sm_ref}  OmniPlan={op_ref}  Oracle=100.0"
     )
     lines.append(
         "Anti-overfit: pure_dev_only=True | frozen_eval_touched=False | "
@@ -2970,26 +3375,28 @@ def format_summary_table(report: Mapping[str, Any]) -> str:
         sample_labels = std_suites[0][1]["window_labels"]
         full_lbl = std_suites[0][1]["full_window_label"]
         hdr = (
-            f"{'Suite':<22} {'N':>3}  "
+            f"{'Suite':<22} {'N':>3}  {'Score':>7}  {'Safe%':>5}  "
             + "  ".join(f"{lbl:>8}" for lbl in sample_labels)
-            + f"  {full_lbl:>8}  {'InBnd%':>6}  {'Safe%':>5}  {'cmd_tv':>7}  {'act_tv':>7}  {'PushOut%':>8}  {'ClipEat%':>8}  {'WorstWin':<8}"
+            + f"  {full_lbl:>8}  {'cmd_tv':>7}  {'act_tv':>7}  {'WorstWin':<8}"
         )
-        lines.append("4-Window Mean Loss, Motion Separation & Boundary Saturation (cmd_tv vs act_tv; push_out% / clip_eat%):")
+        lines.append("Unified 0-100 Score, Safety %, 4-Window Loss & Motion Separation (cmd_tv vs act_tv):")
         lines.append(hdr)
         lines.append("-" * len(hdr))
         for sname, sres in std_suites:
             ws = sres["windows"]
             fw = ws[sres["full_window_label"]]
+            sc_v = sbscores.get(sname)
+            sc_cell = (
+                f"{'RAW':>7}"
+                if sbstatus.get(sname) == "raw_only"
+                else _fmt_f(sc_v, 7, 1)
+            )
             row = (
-                f"{sname:<22} {sres['n_units']:>3}  "
+                f"{sname:<22} {sres['n_units']:>3}  {sc_cell}  {_fmt_f(fw['safe_pct'], 5, 1)}  "
                 + "  ".join(_fmt_f(ws[lbl]["mean_loss"], 8, 3) for lbl in sres["window_labels"])
                 + f"  {_fmt_f(fw['mean_loss'], 8, 3)}"
-                + f"  {_fmt_f(fw['in_band_pct'], 6, 1)}"
-                + f"  {_fmt_f(fw['safe_pct'], 5, 1)}"
                 + f"  {_fmt_f(fw['cmd_tv'], 7, 4)}"
                 + f"  {_fmt_f(fw['actuator_tv'], 7, 4)}"
-                + f"  {_fmt_f(fw.get('boundary_push_out_rate_pct'), 8, 2)}"
-                + f"  {_fmt_f(fw.get('clip_eat_frac_pct'), 8, 2)}"
                 + f"  {sres['worst_window']:<8}"
             )
             lines.append(row)
@@ -3035,13 +3442,15 @@ def format_summary_table(report: Mapping[str, Any]) -> str:
     if "dev-blind-12x5" in suites_map:
         bres = suites_map["dev-blind-12x5"]
         ebc = bres["equal_budget_check"]
+        b_sc = sbscores.get("dev-blind-12x5")
+        b_sc_str = f"{float(b_sc):.1f}/100" if (b_sc is not None and math.isfinite(float(b_sc))) else "n/a"
         lines.append(
-            f"Equal-Action-Budget Blind Counterfactual (dev-blind-12x5, n={bres['n_units']}, "
+            f"Equal-Action-Budget Blind Counterfactual (dev-blind-12x5, score={b_sc_str}, n={bres['n_units']}, "
             f"steps={bres['steps']}, prior=none, probe=0..{bres['probe_steps']}, pre={bres['prehistory_steps']}):"
         )
         bhdr = (
-            f"{'Arm':<26}  {'MeanLoss':>8}  {'CumCost':>9}  {'InBnd%':>6}  "
-            f"{'cmd_tv':>7}  {'act_tv':>7}  {'PushOut%':>8}  {'ClipEat%':>8}  {'PrbLoss':>7}  {'PostLoss':>8}  {'PreTV':>7}"
+            f"{'Arm':<26}  {'Safe%':>5}  {'MeanLoss':>8}  {'CumCost':>9}  "
+            f"{'cmd_tv':>7}  {'act_tv':>7}  {'PrbLoss':>7}  {'PostLoss':>8}  {'PreTV':>7}"
         )
         lines.append(bhdr)
         lines.append("-" * len(bhdr))
@@ -3049,13 +3458,11 @@ def format_summary_table(report: Mapping[str, Any]) -> str:
         for arm_name in arm_list:
             ar = ebc["arms"][arm_name]
             lines.append(
-                f"{arm_name:<26}  {_fmt_f(ar['full_horizon_mean_loss'], 8, 3)}"
+                f"{arm_name:<26}  {_fmt_f(ar.get('safe_pct'), 5, 1)}"
+                f"  {_fmt_f(ar['full_horizon_mean_loss'], 8, 3)}"
                 f"  {_fmt_f(ar['full_horizon_cumulative_cost'], 9, 1)}"
-                f"  {_fmt_f(ar['in_band_pct'], 6, 1)}"
                 f"  {_fmt_f(ar['cmd_tv'], 7, 4)}"
                 f"  {_fmt_f(ar['actuator_tv'], 7, 4)}"
-                f"  {_fmt_f(ar.get('boundary_push_out_rate_pct'), 8, 2)}"
-                f"  {_fmt_f(ar.get('clip_eat_frac_pct'), 8, 2)}"
                 f"  {_fmt_f(ar['probe_window_mean_loss'], 7, 3)}"
                 f"  {_fmt_f(ar['post_probe_mean_loss'], 8, 3)}"
                 f"  {_fmt_f(ar['prehistory_cmd_tv'], 7, 4)}"
@@ -3083,6 +3490,8 @@ __all__ = [
     "HFLASH_EVAL_MECH_PLANTS",
     "DEV_MECH_TRAIN6_PLANTS",
     "DEV_LINEAR_MIX_FAMILIES",
+    "DEV_BENCH_REFS_PATH",
+    "BLIND_PRIMARY_ARMS",
     "DevDiagSuiteSpec",
     "DEV_DIAG_SUITES",
     "DEFAULT_SUITE_ORDER",
@@ -3093,6 +3502,11 @@ __all__ = [
     "run_sliced_rollout",
     "run_blind_counterfactual_suite",
     "run_dev_720_diagnostic",
+    "load_dev_bench_refs",
+    "resolve_dev_bench_mode",
+    "get_dev_bench_refs_summary",
+    "score_dev_report_0_100",
+    "score_suite_losses_0_100",
     "format_summary_table",
     "dumps_strict_json",
 ]
