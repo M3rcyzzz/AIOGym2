@@ -5,6 +5,12 @@ from aio.m5_search.belief_forks import (
     build_belief_sister_worlds,
     make_causal_eval_batch,
 )
+from aio.m5_search.diff_proposal import (
+    DiffProposalConfig,
+    compute_belief_averaged_gradient,
+    is_differentiable_batch,
+    propose_belief_grad_candidates,
+)
 from aio.m5_search.engine import (
     M5SearchDistillEngine,
     SearchDistillConfig,
@@ -41,6 +47,7 @@ from aio.m5_search.twohot_critic import (
 
 __all__ = [
     "DEFAULT_SAFE_ACTION_INIT_GAIN",
+    "DiffProposalConfig",
     "ForkSearchResult",
     "M5SearchDistillEngine",
     "M5SearchTrainWrapper",
@@ -52,11 +59,14 @@ __all__ = [
     "SymlogTwoHotValueHead",
     "apply_safe_near_zero_action_init",
     "build_belief_sister_worlds",
+    "compute_belief_averaged_gradient",
     "compute_flywheel_verdict",
     "eval_search_augmented",
     "eval_student_pure_neural",
     "export_deploy_actor_checkpoint",
+    "is_differentiable_batch",
     "make_causal_eval_batch",
+    "propose_belief_grad_candidates",
     "propose_structured_candidates",
     "sample_search_ticket",
     "search_at_fork",

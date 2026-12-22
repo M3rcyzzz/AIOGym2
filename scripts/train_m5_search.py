@@ -152,6 +152,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--shift-decay-rho", type=float, default=0.85, help="Exponential decay factor rho for persistent shift search")
     ap.add_argument("--shift-len", type=int, default=12, help="Persistent shift horizon length L_shift in ticks")
     ap.add_argument("--guided-rollout-prob", type=float, default=0.75, help="Probability an episode executes search-guided persistent shift rollout")
+    ap.add_argument(
+        "--belief-grad-proposal",
+        "--use-belief-grad-proposal",
+        dest="use_belief_grad_proposal",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable training-only belief-averaged short-horizon differentiable Hflash gradient candidate proposals (default: False)",
+    )
+    ap.add_argument("--diff-grad-horizon", type=int, default=12, help="Short causal horizon H_grad for belief-averaged gradient proposals")
+    ap.add_argument("--diff-n-grad-steps", type=int, default=1, help="Number of local gradient refinement steps per belief-grad candidate")
+    ap.add_argument(
+        "--diff-step-scales",
+        type=str,
+        default="0.15,0.35,0.65",
+        help="Comma-separated step scales eta for belief-grad candidate slots (e.g. '0.15,0.35,0.65')",
+    )
 
     # Off-policy replay & periodic Reanalyze
     ap.add_argument("--replay-capacity", type=int, default=2048, help="Max items in prioritized SearchReplayBuffer")
@@ -226,6 +242,15 @@ def _parse_eval_suites(raw: str) -> tuple[str, ...]:
     return tuple(items)
 
 
+def _parse_step_scales(raw: str) -> tuple[float, ...]:
+    vals = [float(x.strip()) for x in str(raw).split(",") if x.strip()]
+    if not vals:
+        raise ValueError("diff-step-scales must contain at least one positive float")
+    if any(v <= 0.0 for v in vals):
+        raise ValueError(f"diff-step-scales values must be > 0, got {vals}")
+    return tuple(vals)
+
+
 def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConfig:
     return SearchDistillConfig(
         out_dir=str(args.out_dir),
@@ -265,6 +290,10 @@ def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConf
         shift_decay_rho=float(args.shift_decay_rho),
         shift_len=int(args.shift_len),
         guided_rollout_prob=float(args.guided_rollout_prob),
+        use_belief_grad_proposal=bool(args.use_belief_grad_proposal),
+        diff_grad_horizon=int(args.diff_grad_horizon),
+        diff_n_grad_steps=int(args.diff_n_grad_steps),
+        diff_step_scales=_parse_step_scales(args.diff_step_scales),
         replay_capacity=int(args.replay_capacity),
         max_prefix_len=int(args.max_prefix_len),
         reanalyze_store_frac=float(args.reanalyze_store_frac),
