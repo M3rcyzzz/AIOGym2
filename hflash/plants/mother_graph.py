@@ -389,8 +389,18 @@ class MotherGraphSpec:
                 raise ValueError(f"Connection source unit {conn.src_unit!r} not found in graph {self.name!r}")
             if conn.dst_unit not in unit_map:
                 raise ValueError(f"Connection destination unit {conn.dst_unit!r} not found in graph {self.name!r}")
-            sp = unit_map[conn.src_unit].port(conn.src_port)
-            dp = unit_map[conn.dst_unit].port(conn.dst_port)
+            try:
+                sp = unit_map[conn.src_unit].port(conn.src_port)
+            except KeyError as exc:
+                raise ValueError(
+                    f"Connection source port {conn.src_unit}.{conn.src_port} not found in graph {self.name!r}"
+                ) from exc
+            try:
+                dp = unit_map[conn.dst_unit].port(conn.dst_port)
+            except KeyError as exc:
+                raise ValueError(
+                    f"Connection destination port {conn.dst_unit}.{conn.dst_port} not found in graph {self.name!r}"
+                ) from exc
             validate_port_connection(sp, dp)
             if sp.kind != conn.kind:
                 raise TypeError(
@@ -431,13 +441,17 @@ class MotherGraphSpec:
         return tuple(edges)
 
     def topology_signature(self) -> str:
-        """Deterministic SHA-256 signature of unit kinds, typed port edges, and recycle flags."""
+        """Canonical order-invariant SHA-256 signature of units, typed port edges, and recycle flags.
+
+        Invariant under reordering `connections` or permuting `units` list order; distinct for
+        structurally distinct port wirings, unit kinds, or recycle loops.
+        """
         payload = {
-            "units": [(u.unit_id, u.unit_kind) for u in self.units],
-            "edges": [
+            "units": sorted((u.unit_id, u.unit_kind) for u in self.units),
+            "edges": sorted(
                 (c.src_unit, c.src_port, c.dst_unit, c.dst_port, c.kind.value, bool(c.is_recycle))
                 for c in self.connections
-            ],
+            ),
             "has_recycle_loop": self.has_recycle_loop,
             "has_shared_utility_bottleneck": self.has_shared_utility_bottleneck,
         }
@@ -549,13 +563,19 @@ def build_mother_graph_spec(
     if key == "series_train":
         units = (
             MotherUnitSpec("U0", "cstr_vessel", _vessel_ports("U0", include_recycle_in=False, include_util=False),
-                           params=dict(M_nom=240.0, k_rxn=0.0008, dH_rxn=-45.0, P_base=1.8, k_head=2.2, Cv=4.44, ua_amb=0.18)),
+                           params=dict(M_nom=240.0, k_rxn=0.0008, dH_rxn=-45.0, P_base=1.8, k_head=2.2, Cv=4.44, ua_amb=0.18,
+                                       external_feed="primary", out_valve_mv=("u_out_U0", 0.18, 0.92, 0.08, 0.52, 0.08),
+                                       x_guess=0.68, T_guess=326.0)),
             MotherUnitSpec("U1", "cstr_vessel", _vessel_ports("U1", include_recycle_in=False, include_util=True),
-                           params=dict(M_nom=260.0, k_rxn=0.0012, dH_rxn=-50.0, P_base=1.6, k_head=2.2, Cv=4.60, ua_amb=0.20)),
+                           params=dict(M_nom=260.0, k_rxn=0.0012, dH_rxn=-50.0, P_base=1.6, k_head=2.2, Cv=4.60, ua_amb=0.20,
+                                       external_feed=False, valve_nom=0.52, x_guess=0.58, T_guess=342.0)),
             MotherUnitSpec("U2", "cstr_vessel", _vessel_ports("U2", include_recycle_in=False, include_util=True),
-                           params=dict(M_nom=280.0, k_rxn=0.0015, dH_rxn=-55.0, P_base=1.5, k_head=2.2, Cv=4.68, ua_amb=0.22)),
+                           params=dict(M_nom=280.0, k_rxn=0.0015, dH_rxn=-55.0, P_base=1.5, k_head=2.2, Cv=4.68, ua_amb=0.22,
+                                       external_feed=False, valve_nom=0.52, x_guess=0.48, T_guess=358.0)),
             MotherUnitSpec("UTIL", "utility_header", _utility_header_ports("UTIL", ("U1", "U2")),
-                           params=dict(F_cap_nom=float(utility_cap_kg_s), P_src=6.5, P_ret=1.5, lambda_kj_kg=220.0, cv_list=(1.05, 1.05))),
+                           params=dict(F_cap_nom=float(utility_cap_kg_s), P_src=6.5, P_ret=1.5, lambda_kj_kg=220.0,
+                                       cv_list=(1.05, 1.05), mv_names=("u_util_0", "u_util_1"),
+                                       mv_bounds=((0.12, 0.92, 0.08, 0.50), (0.12, 0.92, 0.08, 0.50)))),
         )
         conns = (
             *_stream_connections("U0", "U1"),
@@ -584,11 +604,15 @@ def build_mother_graph_spec(
     if key == "parallel_header":
         units = (
             MotherUnitSpec("U0", "cstr_vessel", _vessel_ports("U0", include_recycle_in=False, include_util=True),
-                           params=dict(M_nom=240.0, k_rxn=0.0011, dH_rxn=-45.0, P_base=1.6, k_head=2.2, Cv=1.35, ua_amb=0.18)),
+                           params=dict(M_nom=240.0, k_rxn=0.0011, dH_rxn=-45.0, P_base=1.6, k_head=2.2, Cv=1.35, ua_amb=0.18,
+                                       external_feed="primary", valve_nom=0.90, x_guess=0.60, T_guess=348.0)),
             MotherUnitSpec("U1", "cstr_vessel", _vessel_ports("U1", include_recycle_in=False, include_util=True),
-                           params=dict(M_nom=260.0, k_rxn=0.0014, dH_rxn=-50.0, P_base=1.6, k_head=2.2, Cv=1.35, ua_amb=0.20)),
+                           params=dict(M_nom=260.0, k_rxn=0.0014, dH_rxn=-50.0, P_base=1.6, k_head=2.2, Cv=1.35, ua_amb=0.20,
+                                       external_feed="primary", valve_nom=0.90, x_guess=0.56, T_guess=350.0)),
             MotherUnitSpec("UTIL", "utility_header", _utility_header_ports("UTIL", ("U0", "U1")),
-                           params=dict(F_cap_nom=float(utility_cap_kg_s), P_src=6.5, P_ret=1.5, lambda_kj_kg=220.0, cv_list=(1.05, 1.05))),
+                           params=dict(F_cap_nom=float(utility_cap_kg_s), P_src=6.5, P_ret=1.5, lambda_kj_kg=220.0,
+                                       cv_list=(1.05, 1.05), mv_names=("u_util_0", "u_util_1"),
+                                       mv_bounds=((0.12, 0.92, 0.08, 0.50), (0.12, 0.92, 0.08, 0.50)))),
         )
         conns = (
             PortConnection("UTIL", "duty_U0", "U0", "util_duty", PortKind.DUTY_KW),
@@ -615,15 +639,22 @@ def build_mother_graph_spec(
     if key == "split_merge_train":
         units = (
             MotherUnitSpec("U0", "cstr_vessel", _vessel_ports("U0", include_recycle_in=False, include_util=False),
-                           params=dict(M_nom=220.0, k_rxn=0.0006, dH_rxn=-35.0, P_base=1.7, k_head=2.2, Cv=2.40, ua_amb=0.16)),
+                           params=dict(M_nom=220.0, k_rxn=0.0006, dH_rxn=-35.0, P_base=1.7, k_head=2.2, Cv=2.40, ua_amb=0.16,
+                                       external_feed="primary", valve_nom=0.96, split_mv=("u_split", 0.25, 0.75, 0.06, 0.55),
+                                       x_guess=0.69, T_guess=326.0)),
             MotherUnitSpec("U1", "cstr_vessel", _vessel_ports("U1", include_recycle_in=False, include_util=True),
-                           params=dict(M_nom=240.0, k_rxn=0.0014, dH_rxn=-50.0, P_base=1.6, k_head=2.2, Cv=1.40, ua_amb=0.18)),
+                           params=dict(M_nom=240.0, k_rxn=0.0014, dH_rxn=-50.0, P_base=1.6, k_head=2.2, Cv=1.40, ua_amb=0.18,
+                                       external_feed=False, valve_nom=0.94, x_guess=0.57, T_guess=348.0)),
             MotherUnitSpec("U2", "cstr_vessel", _vessel_ports("U2", include_recycle_in=False, include_util=True),
-                           params=dict(M_nom=210.0, k_rxn=0.0010, dH_rxn=-40.0, P_base=1.6, k_head=2.2, Cv=1.30, ua_amb=0.18)),
+                           params=dict(M_nom=210.0, k_rxn=0.0010, dH_rxn=-40.0, P_base=1.6, k_head=2.2, Cv=1.30, ua_amb=0.18,
+                                       external_feed=False, valve_nom=0.88, x_guess=0.61, T_guess=350.0)),
             MotherUnitSpec("U3", "cstr_vessel", _vessel_ports("U3", include_recycle_in=False, include_util=False),
-                           params=dict(M_nom=260.0, k_rxn=0.0005, dH_rxn=-30.0, P_base=1.5, k_head=2.2, Cv=2.45, ua_amb=0.20)),
+                           params=dict(M_nom=260.0, k_rxn=0.0005, dH_rxn=-30.0, P_base=1.5, k_head=2.2, Cv=2.45, ua_amb=0.20,
+                                       external_feed=False, valve_nom=0.98, x_guess=0.55, T_guess=349.0)),
             MotherUnitSpec("UTIL", "utility_header", _utility_header_ports("UTIL", ("U1", "U2")),
-                           params=dict(F_cap_nom=float(utility_cap_kg_s), P_src=6.5, P_ret=1.5, lambda_kj_kg=220.0, cv_list=(1.05, 1.05))),
+                           params=dict(F_cap_nom=float(utility_cap_kg_s), P_src=6.5, P_ret=1.5, lambda_kj_kg=220.0,
+                                       cv_list=(1.05, 1.05), mv_names=("u_util_0", "u_util_1"),
+                                       mv_bounds=((0.12, 0.92, 0.08, 0.50), (0.12, 0.92, 0.08, 0.50)))),
         )
         conns = (
             *_stream_connections("U0", "U1", split_frac=0.55),
@@ -659,17 +690,25 @@ def build_mother_graph_spec(
         cv_u0 = f0_nom / (0.92 * math.sqrt(2.9))
         cv_u1 = (0.65 * f0_nom) / (0.55 * math.sqrt(2.8))
         cv_u2 = (0.35 * f0_nom) / (0.85 * math.sqrt(2.8))
+        f_rec_nom = r_val * (0.65 * 4.0 / max(1.0 - 0.65 * r_val, 0.4))
         units = (
             MotherUnitSpec("U0", "cstr_vessel", _vessel_ports("U0", include_recycle_in=True, include_util=False),
-                           params=dict(M_nom=260.0, k_rxn=0.0007, dH_rxn=-40.0, P_base=1.7, k_head=2.2, Cv=cv_u0, ua_amb=0.18)),
+                           params=dict(M_nom=260.0, k_rxn=0.0007, dH_rxn=-40.0, P_base=1.7, k_head=2.2, Cv=cv_u0, ua_amb=0.18,
+                                       external_feed="primary", valve_nom=0.92, x_guess=0.64, T_guess=333.0)),
             MotherUnitSpec("U1", "cstr_vessel", _vessel_ports("U1", include_recycle_in=False, include_util=True),
-                           params=dict(M_nom=250.0, k_rxn=0.0014, dH_rxn=-55.0, P_base=1.6, k_head=2.2, Cv=cv_u1, ua_amb=0.20)),
+                           params=dict(M_nom=250.0, k_rxn=0.0014, dH_rxn=-55.0, P_base=1.6, k_head=2.2, Cv=cv_u1, ua_amb=0.20,
+                                       external_feed=False, out_valve_mv=("u_u1", 0.20, 0.92, 0.08, 0.55, 0.10),
+                                       x_guess=0.54, T_guess=351.0)),
             MotherUnitSpec("U2", "cstr_vessel", _vessel_ports("U2", include_recycle_in=False, include_util=True),
-                           params=dict(M_nom=220.0, k_rxn=0.0011, dH_rxn=-45.0, P_base=1.6, k_head=2.2, Cv=cv_u2, ua_amb=0.18)),
+                           params=dict(M_nom=220.0, k_rxn=0.0011, dH_rxn=-45.0, P_base=1.6, k_head=2.2, Cv=cv_u2, ua_amb=0.18,
+                                       external_feed=False, valve_nom=0.85, x_guess=0.54, T_guess=358.0)),
             MotherUnitSpec("REC", "recycle_pipe", _recycle_pipe_ports("REC"),
-                           params=dict(recycle_ratio=r_val, transport_delay_s=float(recycle_delay_s), n_cells=2)),
+                           params=dict(recycle_ratio=r_val, transport_delay_s=float(recycle_delay_s), n_cells=2,
+                                       F_rec_nom=f_rec_nom, x_guess=0.54, T_guess=351.0)),
             MotherUnitSpec("UTIL", "utility_header", _utility_header_ports("UTIL", ("U1", "U2")),
-                           params=dict(F_cap_nom=float(utility_cap_kg_s), P_src=6.5, P_ret=1.5, lambda_kj_kg=225.0, cv_list=(1.10, 1.05))),
+                           params=dict(F_cap_nom=float(utility_cap_kg_s), P_src=6.5, P_ret=1.5, lambda_kj_kg=225.0,
+                                       cv_list=(1.10, 1.05), mv_names=("u_util_0", "u_util_1"),
+                                       mv_bounds=((0.12, 0.92, 0.08, 0.50), (0.12, 0.92, 0.08, 0.50)))),
         )
         conns = (
             *_stream_connections("U0", "U1", split_frac=0.65),
@@ -705,18 +744,30 @@ def build_mother_graph_spec(
         cv_abs = f_circ / (0.55 * math.sqrt(3.2))
         cv_str = (3.2 / max(1.0 - r_val, 0.35)) / (0.90 * math.sqrt(2.8))
         cv_pre = 1.8 / (0.90 * math.sqrt(2.5))
+        f_rec_nom = r_val * 3.2 / max(1.0 - r_val, 0.4)
         units = (
             MotherUnitSpec("ABS", "absorber_stage", _vessel_ports("ABS", include_recycle_in=True, include_util=False),
                            params=dict(M_nom=300.0, k_abs=0.0022, k_side=0.0005, dH_abs=-75.0, dH_side=-95.0,
-                                       P_base=1.8, k_head=2.4, Cv=cv_abs, ua_cool=3.2, T_cool=305.0)),
+                                       P_base=1.8, k_head=2.4, Cv=cv_abs, ua_cool=3.2, T_cool=305.0,
+                                       external_feed="primary", feed_mv_name="F_mkup_sp", feed_state_name="F_mkup",
+                                       feed_bounds=(1.6, 5.4, 0.22, 3.2, 6.8), T_ext_fixed=315.0, x_ext_fixed=0.02,
+                                       out_valve_mv=("u_rich", 0.20, 0.92, 0.08, 0.55, 0.10),
+                                       x_guess=0.26, T_guess=330.0)),
             MotherUnitSpec("STR", "stripper_reboiler", _vessel_ports("STR", include_recycle_in=False, include_util=True),
-                           params=dict(M_nom=280.0, k_strip=0.0032, dH_vap=85.0, P_base=1.6, k_head=2.2, Cv=cv_str, ua_amb=0.25)),
+                           params=dict(M_nom=280.0, k_strip=0.0032, dH_vap=85.0, P_base=1.6, k_head=2.2, Cv=cv_str, ua_amb=0.25,
+                                       external_feed=False, valve_nom=0.90, x_guess=0.14, T_guess=368.0)),
             MotherUnitSpec("PRE", "cstr_vessel", _vessel_ports("PRE", include_recycle_in=False, include_util=True),
-                           params=dict(M_nom=210.0, k_rxn=0.0004, dH_rxn=-35.0, P_base=1.5, k_head=2.0, Cv=cv_pre, ua_amb=0.22)),
+                           params=dict(M_nom=210.0, k_rxn=0.0004, dH_rxn=-35.0, P_base=1.5, k_head=2.0, Cv=cv_pre, ua_amb=0.22,
+                                       external_feed="fixed", F_ext_fixed=1.8, T_ext_fixed=320.0, x_ext_fixed=0.55,
+                                       valve_nom=0.90, x_guess=0.50, T_guess=352.0)),
             MotherUnitSpec("SOLV_REC", "recycle_pipe", _recycle_pipe_ports("SOLV_REC"),
-                           params=dict(recycle_ratio=r_val, transport_delay_s=float(recycle_delay_s), n_cells=2)),
+                           params=dict(recycle_ratio=r_val, transport_delay_s=float(recycle_delay_s), n_cells=2,
+                                       F_rec_nom=f_rec_nom, x_guess=0.14, T_guess=368.0)),
             MotherUnitSpec("STEAM_HDR", "utility_header", _utility_header_ports("STEAM_HDR", ("STR", "PRE")),
-                           params=dict(F_cap_nom=float(utility_cap_kg_s), P_src=7.0, P_ret=1.5, lambda_kj_kg=400.0, cv_list=(1.25, 1.00))),
+                           params=dict(F_cap_nom=float(utility_cap_kg_s), P_src=7.0, P_ret=1.5, lambda_kj_kg=400.0,
+                                       cv_list=(1.25, 1.00), mv_names=("u_steam_reb", "u_steam_pre"),
+                                       mv_bounds=((0.14, 0.92, 0.08, 0.52), (0.14, 0.92, 0.08, 0.50)),
+                                       dip_load_name="d_steam_dip")),
         )
         conns = (
             *_stream_connections("ABS", "STR", split_frac=1.0),
@@ -914,12 +965,22 @@ def _settle_plant_operating_point(P: Plant) -> dict[str, Any]:
     x = M.x0.clone()
     w = M.wnom.clone()
     p = M.pnom.clone()
-    # Short warm-up + exact Newton polish
+    # Short warm-up + exact Newton polish to <= 1e-12 equilibrium residual
     for _ in range(12):
         x = M.advance(x, w, p, substeps=4, refresh=True)
-    xs, _, ok = M.steady(w, p, x0=x, tol=1e-11)
+    xs, _, ok = M.steady(w, p, x0=x, tol=1e-13)
     if bool(ok.all()) and bool(torch.isfinite(xs).all()):
         x = xs
+    # Extra high-precision Newton refinement if residual > 1e-12
+    rhs_abs = float(M.f(x, w, p).abs().max().item())
+    scaled_res = float((M.f(x, w, p) / M.xscale).abs().max().item())
+    if max(rhs_abs, scaled_res) > 1e-12:
+        xs2, _, ok2 = M.steady(w, p, x0=x, tol=1e-14)
+        if bool(ok2.all()) and bool(torch.isfinite(xs2).all()):
+            cand_scaled = float((M.f(xs2, w, p) / M.xscale).abs().max().item())
+            if cand_scaled <= scaled_res:
+                x = xs2
+                ok = ok2
     rhs_res = float(M.f(x, w, p).abs().max().item())
     scaled_res = float((M.f(x, w, p) / M.xscale).abs().max().item())
     y0 = M.y(x, w, p)[0].detach().cpu().tolist()
@@ -927,7 +988,7 @@ def _settle_plant_operating_point(P: Plant) -> dict[str, Any]:
     for s_dict, v in zip(P.xs, x0_list):
         s_dict["x0"] = float(v)
     return {
-        "steady_ok": bool(ok.all()) and (scaled_res < 1e-7),
+        "steady_ok": bool(ok.all()) and (scaled_res <= 1e-12),
         "max_rhs_abs": rhs_res,
         "max_rhs_scaled": scaled_res,
         "x0": {s_dict["name"]: float(v) for s_dict, v in zip(P.xs, x0_list)},
@@ -976,480 +1037,878 @@ def _stamp_port_capabilities(P: Plant, mv_specs: Sequence[tuple[str, str, bool]]
     return pcaps
 
 
+_UNIT_KIND_ORDER: dict[str, int] = {
+    "absorber_stage": 0,
+    "stripper_reboiler": 1,
+    "cstr_vessel": 2,
+    "recycle_pipe": 3,
+    "utility_header": 4,
+}
+_VESSEL_KINDS: frozenset[str] = frozenset({"cstr_vessel", "absorber_stage", "stripper_reboiler"})
+_STREAM_SUFFIX_KIND: dict[str, PortKind] = {
+    "flow": PortKind.FLOW_KG_S,
+    "temp": PortKind.TEMP_K,
+    "comp": PortKind.COMPOSITION_FRAC,
+}
+
+
+@dataclass(frozen=True)
+class _StreamBundle:
+    """Validated complete 3-port material stream `(flow, temp, comp)` compiled from `spec.connections`."""
+
+    src_unit: str
+    src_prefix: str
+    dst_unit: str
+    dst_prefix: str
+    split_frac: float
+    is_recycle: bool
+    recycle_ratio: float
+    transport_delay_s: float
+
+
+@dataclass(frozen=True)
+class _CompiledGraphTopology:
+    """Canonicalized, strictly validated graph wiring extracted solely from `spec.units` and `spec.connections`."""
+
+    ordered_units: tuple[MotherUnitSpec, ...]
+    ordered_conns: tuple[PortConnection, ...]
+    unit_map: dict[str, MotherUnitSpec]
+    vessels: tuple[MotherUnitSpec, ...]
+    recycle_pipes: tuple[MotherUnitSpec, ...]
+    utility_headers: tuple[MotherUnitSpec, ...]
+    stream_bundles: tuple[_StreamBundle, ...]
+    vessel_out_streams: dict[str, tuple[_StreamBundle, ...]]
+    vessel_in_streams: dict[str, tuple[_StreamBundle, ...]]
+    pipe_in_stream: dict[str, _StreamBundle]
+    pipe_out_stream: dict[str, _StreamBundle]
+    duty_in_map: dict[str, PortConnection]
+    press_in_map: dict[str, PortConnection]
+
+
+def _parse_stream_port(port_name: str, kind: PortKind) -> tuple[str, str]:
+    for suffix, expected_kind in _STREAM_SUFFIX_KIND.items():
+        token = f"_{suffix}"
+        if port_name.endswith(token):
+            prefix = port_name[: -len(token)]
+            if kind != expected_kind:
+                raise ValueError(f"Port {port_name!r} kind {kind.value} mismatches expected {expected_kind.value}")
+            return prefix, suffix
+    raise ValueError(f"Unsupported material stream port name {port_name!r} for kind {kind.value}")
+
+
+def validate_mother_graph_spec(spec: MotherGraphSpec) -> _CompiledGraphTopology:
+    """Strict compile-time validation of `spec.units`, `spec.ports`, and `spec.connections`.
+
+    Rejects unknown units/ports, mismatched PortKind/SI units, invalid directions,
+    unsupported port pairings, partial material stream bundles, conflicting duplicate
+    edges onto single-sink ports, split-fraction conservation violations (> 1.0), and
+    deleted mandatory edges (including `connections=()`).
+    """
+    if not isinstance(spec, MotherGraphSpec):
+        raise TypeError(f"Expected MotherGraphSpec, got {type(spec).__name__}")
+    if not spec.units:
+        raise ValueError(f"MotherGraphSpec {spec.name!r} contains no units")
+
+    ordered_units = tuple(sorted(spec.units, key=lambda u: (_UNIT_KIND_ORDER.get(u.unit_kind, 99), u.unit_id)))
+    unit_map = {u.unit_id: u for u in ordered_units}
+    vessels = tuple(u for u in ordered_units if u.unit_kind in _VESSEL_KINDS)
+    recycle_pipes = tuple(u for u in ordered_units if u.unit_kind == "recycle_pipe")
+    utility_headers = tuple(u for u in ordered_units if u.unit_kind == "utility_header")
+    if not vessels:
+        raise ValueError(f"MotherGraphSpec {spec.name!r} must contain at least one vessel unit")
+
+    ordered_conns = tuple(
+        sorted(
+            spec.connections,
+            key=lambda c: (c.src_unit, c.src_port, c.dst_unit, c.dst_port, c.kind.value),
+        )
+    )
+    if len(ordered_conns) == 0 and (len(vessels) > 1 or len(utility_headers) > 0 or len(recycle_pipes) > 0):
+        raise ValueError(
+            f"MotherGraphSpec {spec.name!r} has empty connections=(); mandatory process/utility edges are missing"
+        )
+
+    seen_exact: set[tuple[str, str, str, str]] = set()
+    duty_out_map: dict[tuple[str, str], PortConnection] = {}
+    duty_in_map: dict[str, PortConnection] = {}
+    press_in_map: dict[str, PortConnection] = {}
+    raw_streams: dict[tuple[str, str, str, str], dict[str, PortConnection]] = {}
+
+    for c in ordered_conns:
+        if c.src_unit not in unit_map:
+            raise ValueError(f"Unknown source unit {c.src_unit!r} in connection {c}")
+        if c.dst_unit not in unit_map:
+            raise ValueError(f"Unknown destination unit {c.dst_unit!r} in connection {c}")
+        src_u = unit_map[c.src_unit]
+        dst_u = unit_map[c.dst_unit]
+        try:
+            sp = src_u.port(c.src_port)
+        except KeyError as exc:
+            raise ValueError(f"Unknown source port {c.src_unit}.{c.src_port} in graph {spec.name!r}") from exc
+        try:
+            dp = dst_u.port(c.dst_port)
+        except KeyError as exc:
+            raise ValueError(f"Unknown destination port {c.dst_unit}.{c.dst_port} in graph {spec.name!r}") from exc
+
+        if sp.direction != "out" or dp.direction != "in":
+            raise ValueError(
+                f"Invalid connection direction: {sp.qualified_name} ({sp.direction}) -> {dp.qualified_name} ({dp.direction})"
+            )
+        if sp.kind != dp.kind or sp.kind != c.kind or sp.si_unit != dp.si_unit:
+            raise ValueError(
+                f"Mismatched port kind/SI unit: {sp.qualified_name} ({sp.kind.value},{sp.si_unit}) "
+                f"-> {dp.qualified_name} ({dp.kind.value},{dp.si_unit}) declared {c.kind.value}"
+            )
+
+        exact_key = (c.src_unit, c.src_port, c.dst_unit, c.dst_port)
+        if exact_key in seen_exact:
+            raise ValueError(f"Duplicate connection {c.src_unit}.{c.src_port} -> {c.dst_unit}.{c.dst_port}")
+        seen_exact.add(exact_key)
+
+        if c.kind == PortKind.INVENTORY_KG:
+            raise ValueError(
+                f"Unsupported port pairing {sp.qualified_name} -> {dp.qualified_name}: "
+                "INVENTORY_KG is a state readout and cannot be connected as a transport edge"
+            )
+        elif c.kind == PortKind.DUTY_KW:
+            if src_u.unit_kind != "utility_header" or not c.src_port.startswith("duty_"):
+                raise ValueError(
+                    f"Unsupported DUTY_KW source {sp.qualified_name}: expected utility_header.duty_*"
+                )
+            if dst_u.unit_kind not in _VESSEL_KINDS or c.dst_port != "util_duty":
+                raise ValueError(
+                    f"Unsupported DUTY_KW destination {dp.qualified_name}: expected vessel.util_duty"
+                )
+            src_key = (c.src_unit, c.src_port)
+            if src_key in duty_out_map:
+                raise ValueError(
+                    f"Conflicting fan-out on utility duty port {sp.qualified_name}: "
+                    f"already connected to {duty_out_map[src_key].dst_unit}.{duty_out_map[src_key].dst_port}"
+                )
+            if c.dst_unit in duty_in_map:
+                raise ValueError(
+                    f"Conflicting duplicate DUTY_KW edge onto single-sink port {dp.qualified_name}"
+                )
+            duty_out_map[src_key] = c
+            duty_in_map[c.dst_unit] = c
+        elif c.kind == PortKind.PRESSURE_BAR:
+            if src_u.unit_kind != "utility_header" or c.src_port != "header_pressure":
+                raise ValueError(
+                    f"Unsupported PRESSURE_BAR source {sp.qualified_name}: expected utility_header.header_pressure"
+                )
+            if dst_u.unit_kind not in _VESSEL_KINDS or c.dst_port != "util_pressure":
+                raise ValueError(
+                    f"Unsupported PRESSURE_BAR destination {dp.qualified_name}: expected vessel.util_pressure"
+                )
+            if c.dst_unit in press_in_map:
+                raise ValueError(
+                    f"Conflicting duplicate PRESSURE_BAR edge onto single-sink port {dp.qualified_name}"
+                )
+            press_in_map[c.dst_unit] = c
+        elif c.kind in (PortKind.FLOW_KG_S, PortKind.TEMP_K, PortKind.COMPOSITION_FRAC):
+            if src_u.unit_kind == "utility_header" or dst_u.unit_kind == "utility_header":
+                raise ValueError(
+                    f"Unsupported port pairing {sp.qualified_name} -> {dp.qualified_name}: "
+                    "utility_header ports cannot connect directly into process material streams"
+                )
+            if c.src_unit == c.dst_unit:
+                raise ValueError(
+                    f"Unsupported self-loop connection {sp.qualified_name} -> {dp.qualified_name}: "
+                    "material recycle must route through a recycle_pipe unit"
+                )
+            src_prefix, src_var = _parse_stream_port(c.src_port, c.kind)
+            dst_prefix, dst_var = _parse_stream_port(c.dst_port, c.kind)
+            if src_var != dst_var or src_prefix != "out" or dst_prefix not in ("in", "rec"):
+                raise ValueError(
+                    f"Unsupported material stream port pairing {sp.qualified_name} -> {dp.qualified_name}"
+                )
+            skey = (c.src_unit, src_prefix, c.dst_unit, dst_prefix)
+            bucket = raw_streams.setdefault(skey, {})
+            if src_var in bucket:
+                raise ValueError(f"Duplicate {src_var} edge on stream {skey}")
+            bucket[src_var] = c
+        else:
+            raise ValueError(f"Unsupported connection PortKind {c.kind!r}")
+
+    # Validate complete 3-port material stream bundles and endpoint unit-kind semantics
+    stream_bundles_list: list[_StreamBundle] = []
+    vessel_out_list: dict[str, list[_StreamBundle]] = {v.unit_id: [] for v in vessels}
+    vessel_in_list: dict[str, list[_StreamBundle]] = {v.unit_id: [] for v in vessels}
+    vessel_rec_in: dict[str, list[_StreamBundle]] = {v.unit_id: [] for v in vessels}
+    pipe_in_map: dict[str, _StreamBundle] = {}
+    pipe_out_map: dict[str, _StreamBundle] = {}
+
+    for skey in sorted(raw_streams.keys()):
+        src_uid, src_pre, dst_uid, dst_pre = skey
+        bucket = raw_streams[skey]
+        missing_vars = sorted({"flow", "temp", "comp"} - set(bucket.keys()))
+        if missing_vars:
+            raise ValueError(
+                f"Incomplete material stream {src_uid}.{src_pre}_* -> {dst_uid}.{dst_pre}_*: "
+                f"missing required stream components {missing_vars}"
+            )
+        cf, ct, cc = bucket["flow"], bucket["temp"], bucket["comp"]
+        for other in (ct, cc):
+            if (
+                abs(other.split_frac - cf.split_frac) > 1e-9
+                or bool(other.is_recycle) != bool(cf.is_recycle)
+                or abs(other.recycle_ratio - cf.recycle_ratio) > 1e-9
+                or abs(other.transport_delay_s - cf.transport_delay_s) > 1e-9
+            ):
+                raise ValueError(
+                    f"Inconsistent stream attributes across flow/temp/comp on {src_uid} -> {dst_uid}"
+                )
+
+        src_u = unit_map[src_uid]
+        dst_u = unit_map[dst_uid]
+        bundle = _StreamBundle(
+            src_unit=src_uid,
+            src_prefix=src_pre,
+            dst_unit=dst_uid,
+            dst_prefix=dst_pre,
+            split_frac=float(cf.split_frac),
+            is_recycle=bool(cf.is_recycle),
+            recycle_ratio=float(cf.recycle_ratio),
+            transport_delay_s=float(cf.transport_delay_s),
+        )
+        if dst_u.unit_kind == "recycle_pipe":
+            if src_u.unit_kind not in _VESSEL_KINDS or dst_pre != "in" or not bundle.is_recycle:
+                raise ValueError(f"Unsupported stream into recycle_pipe {dst_uid}: {bundle}")
+            if dst_uid in pipe_in_map:
+                raise ValueError(f"Conflicting duplicate incoming stream onto single-sink recycle_pipe {dst_uid}")
+            pipe_in_map[dst_uid] = bundle
+            vessel_out_list[src_uid].append(bundle)
+        elif src_u.unit_kind == "recycle_pipe":
+            if dst_u.unit_kind not in _VESSEL_KINDS or dst_pre != "rec" or not bundle.is_recycle:
+                raise ValueError(f"Unsupported stream out of recycle_pipe {src_uid}: {bundle}")
+            if abs(bundle.split_frac - 1.0) > 1e-9:
+                raise ValueError(
+                    f"Recycle pipe outlet {src_uid} -> {dst_uid} must conserve 100% flow (split_frac=1.0), got {bundle.split_frac}"
+                )
+            if src_uid in pipe_out_map:
+                raise ValueError(f"Conflicting fan-out on recycle_pipe {src_uid}: max 1 outgoing return stream")
+            pipe_out_map[src_uid] = bundle
+            vessel_rec_in[dst_uid].append(bundle)
+            vessel_in_list[dst_uid].append(bundle)
+        else:
+            if dst_pre != "in" or bundle.is_recycle:
+                raise ValueError(
+                    f"Unsupported direct vessel-to-vessel port pairing {src_uid}.{src_pre} -> {dst_uid}.{dst_pre} "
+                    f"(is_recycle={bundle.is_recycle})"
+                )
+            vessel_out_list[src_uid].append(bundle)
+            vessel_in_list[dst_uid].append(bundle)
+        stream_bundles_list.append(bundle)
+
+    # Mandatory port completeness & conservation checks
+    for hdr in utility_headers:
+        duty_ports = [p for p in hdr.ports if p.kind == PortKind.DUTY_KW and p.direction == "out"]
+        if not duty_ports:
+            raise ValueError(f"Utility header {hdr.unit_id!r} declares no DUTY_KW output ports")
+        for dp in duty_ports:
+            if (hdr.unit_id, dp.port_name) not in duty_out_map:
+                raise ValueError(
+                    f"Mandatory utility duty output port {hdr.unit_id}.{dp.port_name} is unconnected"
+                )
+        cvs = tuple(float(x) for x in hdr.params.get("cv_list", ()))
+        if len(cvs) < len(duty_ports):
+            raise ValueError(
+                f"Utility header {hdr.unit_id!r} cv_list length {len(cvs)} < duty port count {len(duty_ports)}"
+            )
+
+    for rp in recycle_pipes:
+        if rp.unit_id not in pipe_in_map:
+            raise ValueError(f"Mandatory recycle_pipe inlet {rp.unit_id}.in_flow is unconnected")
+        if rp.unit_id not in pipe_out_map:
+            raise ValueError(f"Mandatory recycle_pipe outlet {rp.unit_id}.out_flow is unconnected")
+
+    for v in vessels:
+        pnames = {p.port_name for p in v.ports}
+        if "util_duty" in pnames and v.unit_id not in duty_in_map:
+            raise ValueError(f"Mandatory utility duty input {v.unit_id}.util_duty is unconnected")
+        if "util_pressure" in pnames and v.unit_id not in press_in_map:
+            raise ValueError(f"Mandatory utility pressure input {v.unit_id}.util_pressure is unconnected")
+        if v.unit_id in duty_in_map and v.unit_id in press_in_map:
+            if duty_in_map[v.unit_id].src_unit != press_in_map[v.unit_id].src_unit:
+                raise ValueError(
+                    f"Vessel {v.unit_id!r} receives DUTY_KW from {duty_in_map[v.unit_id].src_unit!r} "
+                    f"but PRESSURE_BAR from {press_in_map[v.unit_id].src_unit!r}"
+                )
+        if "rec_flow" in pnames:
+            if len(vessel_rec_in[v.unit_id]) == 0:
+                raise ValueError(f"Mandatory recycle return input {v.unit_id}.rec_flow is unconnected")
+            if len(vessel_rec_in[v.unit_id]) > 1:
+                raise ValueError(f"Conflicting duplicate recycle return edges onto single-sink port {v.unit_id}.rec_flow")
+
+        ext_feed = v.params.get("external_feed", False)
+        in_main = [b for b in vessel_in_list[v.unit_id] if b.dst_prefix == "in"]
+        if not ext_feed and "in_flow" in pnames and len(in_main) == 0:
+            raise ValueError(
+                f"Vessel {v.unit_id!r} has no external feed and mandatory inlet {v.unit_id}.in_flow is unconnected"
+            )
+
+        out_b = vessel_out_list[v.unit_id]
+        if v.params.get("split_mv") is not None:
+            non_rec_out = [b for b in out_b if not b.is_recycle]
+            if len(non_rec_out) != 2:
+                raise ValueError(
+                    f"Splitter vessel {v.unit_id!r} requires exactly 2 non-recycle outgoing streams, found {len(non_rec_out)}"
+                )
+        tot_split = sum(b.split_frac for b in out_b)
+        if tot_split > 1.0 + 1e-9:
+            raise ValueError(
+                f"Mass conservation violation on {v.unit_id!r}: outgoing split_frac sum {tot_split:.6f} > 1.0"
+            )
+
+    return _CompiledGraphTopology(
+        ordered_units=ordered_units,
+        ordered_conns=ordered_conns,
+        unit_map=unit_map,
+        vessels=vessels,
+        recycle_pipes=recycle_pipes,
+        utility_headers=utility_headers,
+        stream_bundles=tuple(stream_bundles_list),
+        vessel_out_streams={uid: tuple(bl) for uid, bl in vessel_out_list.items()},
+        vessel_in_streams={uid: tuple(bl) for uid, bl in vessel_in_list.items()},
+        pipe_in_stream=pipe_in_map,
+        pipe_out_stream=pipe_out_map,
+        duty_in_map=duty_in_map,
+        press_in_map=press_in_map,
+    )
+
+
+def _sum_exprs(items: Sequence[Any]) -> Any:
+    if not items:
+        return 0.0
+    acc = items[0]
+    for it in items[1:]:
+        acc = acc + it
+    return acc
+
+
+def _register_mother_graph_outputs(
+    P: Plant,
+    spec: MotherGraphSpec,
+    topo: _CompiledGraphTopology,
+    *,
+    F_primary_expr: Any,
+    primary_state_name: str,
+    primary_feed_bounds: tuple[float, float, float, float, float],
+    vessel_vars: dict[str, dict[str, Any]],
+    hdr_vars: dict[str, dict[str, Any]],
+    load_exprs: dict[str, Any],
+    Y_clean_expr: Any = None,
+) -> None:
+    """Attach canonical CV/DV output channels from graph-compiled symbolic expressions."""
+    fam = spec.mother_family
+    t_name = spec.topology
+    first_hdr = topo.utility_headers[0].unit_id if topo.utility_headers else None
+    P_hdr = hdr_vars[first_hdr]["P_hdr"] if first_hdr is not None else None
+
+    if fam == "modular_rxn_thermal" and t_name == "series_train" and {"U0", "U1", "U2"} <= set(vessel_vars):
+        P.out("F_feed", F_primary_expr, range=(1.8, 6.4), band=0.15, track=True, target=(3.0, 5.0), lo=2.0, hi=6.0, trip=(0.5, 8.0), unit="kg/s")
+        P.out("M_U0", vessel_vars["U0"]["M"], range=(120.0, 420.0), band=8.0, track=True, target=(190.0, 310.0), lo=140.0, hi=390.0, trip=(50.0, 600.0), unit="kg")
+        P.out("T_U1", vessel_vars["U1"]["T"], range=(315.0, 395.0), band=1.8, track=True, target=(332.0, 362.0), lo=320.0, hi=388.0, trip=(295.0, 425.0), unit="K")
+        P.out("T_U2", vessel_vars["U2"]["T"], range=(325.0, 415.0), band=2.0, track=True, target=(345.0, 378.0), lo=330.0, hi=405.0, trip=(300.0, 445.0), unit="K")
+        P.out("P_hdr", P_hdr, range=(1.5, 6.8), band=0.15, lo=2.2, hi=6.4, trip=(1.7, INF), unit="bar")
+        P.out("x_U2", vessel_vars["U2"]["x"], range=(0.15, 0.85), band=0.02, lo=0.20, hi=0.80, unit="mol/mol")
+        P.out("d_util_dip_m", load_exprs["d_util_dip"], range=(-0.20, 0.45), band=0.03, dv=True, unit="frac")
+        P.out("T_feed_m", load_exprs["T_feed"], range=(305.0, 345.0), band=1.5, dv=True, unit="K")
+        return
+
+    if fam == "modular_rxn_thermal" and t_name == "parallel_header" and {"U0", "U1"} <= set(vessel_vars):
+        prod_num = _sum_exprs([vessel_vars[v.unit_id]["F_prod"] * vessel_vars[v.unit_id]["x"] for v in topo.vessels if vessel_vars[v.unit_id]["has_prod"]])
+        prod_den = maximum(_sum_exprs([vessel_vars[v.unit_id]["F_prod"] for v in topo.vessels if vessel_vars[v.unit_id]["has_prod"]]), 0.1)
+        x_mix = prod_num / prod_den
+        P.out("F_feed", F_primary_expr, range=(1.8, 6.4), band=0.15, track=True, target=(3.0, 5.0), lo=2.0, hi=6.0, trip=(0.5, 8.0), unit="kg/s")
+        P.out("M_U0", vessel_vars["U0"]["M"], range=(100.0, 440.0), band=9.0, track=True, target=(170.0, 320.0), lo=120.0, hi=400.0, trip=(45.0, 620.0), unit="kg")
+        P.out("T_U0", vessel_vars["U0"]["T"], range=(320.0, 415.0), band=2.0, track=True, target=(340.0, 378.0), lo=326.0, hi=405.0, trip=(295.0, 445.0), unit="K")
+        P.out("T_U1", vessel_vars["U1"]["T"], range=(320.0, 415.0), band=2.0, track=True, target=(340.0, 378.0), lo=326.0, hi=405.0, trip=(295.0, 445.0), unit="K")
+        P.out("P_hdr", P_hdr, range=(1.5, 6.8), band=0.15, lo=2.2, hi=6.4, trip=(1.7, INF), unit="bar")
+        P.out("x_mix", x_mix, range=(0.15, 0.88), band=0.02, lo=0.22, hi=0.82, unit="mol/mol")
+        P.out("d_util_dip_m", load_exprs["d_util_dip"], range=(-0.20, 0.45), band=0.03, dv=True, unit="frac")
+        P.out("T_feed_m", load_exprs["T_feed"], range=(305.0, 345.0), band=1.5, dv=True, unit="K")
+        return
+
+    if fam == "modular_rxn_thermal" and t_name == "split_merge_train" and {"U1", "U2", "U3"} <= set(vessel_vars):
+        P.out("F_feed", F_primary_expr, range=(1.8, 6.4), band=0.15, track=True, target=(3.0, 5.0), lo=2.0, hi=6.0, trip=(0.5, 8.0), unit="kg/s")
+        P.out("M_U1", vessel_vars["U1"]["M"], range=(100.0, 440.0), band=9.0, track=True, target=(170.0, 320.0), lo=120.0, hi=400.0, trip=(45.0, 620.0), unit="kg")
+        P.out("T_U1", vessel_vars["U1"]["T"], range=(320.0, 415.0), band=2.0, track=True, target=(338.0, 375.0), lo=325.0, hi=405.0, trip=(295.0, 445.0), unit="K")
+        P.out("T_U2", vessel_vars["U2"]["T"], range=(320.0, 415.0), band=2.0, track=True, target=(340.0, 380.0), lo=325.0, hi=405.0, trip=(295.0, 445.0), unit="K")
+        P.out("P_hdr", P_hdr, range=(1.5, 6.8), band=0.15, lo=2.2, hi=6.4, trip=(1.7, INF), unit="bar")
+        P.out("x_U3", vessel_vars["U3"]["x"], range=(0.15, 0.88), band=0.02, lo=0.20, hi=0.82, unit="mol/mol")
+        P.out("d_util_dip_m", load_exprs["d_util_dip"], range=(-0.20, 0.45), band=0.03, dv=True, unit="frac")
+        P.out("T_feed_m", load_exprs["T_feed"], range=(305.0, 345.0), band=1.5, dv=True, unit="K")
+        return
+
+    if fam == "modular_rxn_thermal" and t_name == "recycle_header_branch" and {"U0", "U1", "U2"} <= set(vessel_vars):
+        P.out("F_feed", F_primary_expr, range=(1.8, 6.4), band=0.15, track=True, target=(3.0, 5.0), lo=2.0, hi=6.0, trip=(0.5, 8.0), unit="kg/s")
+        P.out("M_U1", vessel_vars["U1"]["M"], range=(110.0, 440.0), band=9.0, track=True, target=(180.0, 320.0), lo=130.0, hi=400.0, trip=(45.0, 620.0), unit="kg")
+        P.out("T_U1", vessel_vars["U1"]["T"], range=(320.0, 420.0), band=2.0, track=True, target=(338.0, 378.0), lo=326.0, hi=408.0, trip=(295.0, 450.0), unit="K")
+        P.out("T_U2", vessel_vars["U2"]["T"], range=(325.0, 430.0), band=2.2, track=True, target=(345.0, 388.0), lo=330.0, hi=418.0, trip=(295.0, 460.0), unit="K")
+        P.out("P_hdr", P_hdr, range=(1.5, 6.8), band=0.15, lo=2.2, hi=6.4, trip=(1.7, INF), unit="bar")
+        P.out("T_U0", vessel_vars["U0"]["T"], range=(310.0, 390.0), band=1.8, lo=316.0, hi=380.0, unit="K")
+        P.out("x_U1", vessel_vars["U1"]["x"], range=(0.15, 0.85), band=0.02, lo=0.20, hi=0.80, unit="mol/mol")
+        P.out("d_util_dip_m", load_exprs["d_util_dip"], range=(-0.20, 0.45), band=0.03, dv=True, unit="frac")
+        P.out("T_feed_m", load_exprs["T_feed"], range=(305.0, 345.0), band=1.5, dv=True, unit="K")
+        return
+
+    if fam == "extractive_recycle_utility" and {"ABS", "STR", "PRE"} <= set(vessel_vars):
+        P.out("F_mkup", F_primary_expr, range=(1.4, 5.6), band=0.14, track=True, target=(2.4, 4.2), lo=1.6, hi=5.2, trip=(0.4, 7.2), unit="kg/s")
+        P.out("M_abs", vessel_vars["ABS"]["M"], range=(130.0, 500.0), band=10.0, track=True, target=(210.0, 390.0), lo=150.0, hi=460.0, trip=(55.0, 680.0), unit="kg")
+        P.out("T_str", vessel_vars["STR"]["T"], range=(325.0, 425.0), band=2.0, track=True, target=(342.0, 385.0), lo=330.0, hi=415.0, trip=(300.0, 455.0), unit="K")
+        P.out("T_pre", vessel_vars["PRE"]["T"], range=(325.0, 425.0), band=2.0, track=True, target=(342.0, 388.0), lo=330.0, hi=415.0, trip=(300.0, 455.0), unit="K")
+        P.out("P_stm_hdr", P_hdr, range=(1.5, 7.2), band=0.18, lo=2.3, hi=6.8, trip=(1.7, INF), unit="bar")
+        P.out("T_abs", vessel_vars["ABS"]["T"], range=(305.0, 385.0), band=1.8, lo=312.0, hi=372.0, trip=(285.0, 415.0), unit="K")
+        if Y_clean_expr is not None:
+            P.out("Y_clean", Y_clean_expr, range=(55.0, 102.0), band=1.5, lo=65.0, hi=99.0, unit="%")
+        P.out("x_str", vessel_vars["STR"]["x"], range=(0.01, 0.55), band=0.015, lo=0.02, hi=0.45, unit="mol/mol")
+        P.out("d_steam_dip_m", load_exprs["d_steam_dip"], range=(-0.20, 0.45), band=0.03, dv=True, unit="frac")
+        P.out("F_gas_m", load_exprs["F_gas"], range=(1.0, 3.0), band=0.10, dv=True, unit="kg/s")
+        return
+
+    # Generic fallback for arbitrary valid user-composed MotherGraphSpecs
+    f_lo, f_hi, _, f_nom, _ = primary_feed_bounds
+    P.out(primary_state_name, F_primary_expr, range=(f_lo * 0.9, f_hi * 1.05), band=0.15, track=True,
+          target=(f_nom * 0.75, f_nom * 1.25), lo=f_lo, hi=f_hi, trip=(0.4, f_hi * 1.3), unit="kg/s")
+    v0 = topo.vessels[0]
+    P.out(f"M_{v0.unit_id}", vessel_vars[v0.unit_id]["M"], range=(100.0, 460.0), band=9.0, track=True,
+          target=(170.0, 340.0), lo=120.0, hi=420.0, trip=(45.0, 650.0), unit="kg")
+    for v in topo.vessels:
+        if v.unit_id in topo.duty_in_map or len(topo.vessels) <= 2:
+            P.out(f"T_{v.unit_id}", vessel_vars[v.unit_id]["T"], range=(315.0, 425.0), band=2.0, track=True,
+                  target=(335.0, 385.0), lo=320.0, hi=415.0, trip=(290.0, 455.0), unit="K")
+    if P_hdr is not None:
+        P.out("P_hdr", P_hdr, range=(1.5, 7.2), band=0.15, lo=2.2, hi=6.8, trip=(1.7, INF), unit="bar")
+    v_last = topo.vessels[-1]
+    P.out(f"x_{v_last.unit_id}", vessel_vars[v_last.unit_id]["x"], range=(0.05, 0.90), band=0.02, lo=0.10, hi=0.85, unit="mol/mol")
+    for lname, lexpr in load_exprs.items():
+        if lname in ("d_util_dip", "d_steam_dip"):
+            P.out(f"{lname}_m", lexpr, range=(-0.20, 0.45), band=0.03, dv=True, unit="frac")
+        elif lname == "T_feed":
+            P.out("T_feed_m", lexpr, range=(305.0, 345.0), band=1.5, dv=True, unit="K")
+        elif lname == "F_gas":
+            P.out("F_gas_m", lexpr, range=(1.0, 3.0), band=0.10, dv=True, unit="kg/s")
+
+
 def compile_mother_graph_to_plant(spec: MotherGraphSpec) -> Plant:
-    """Compile a validated `MotherGraphSpec` into an exact-conservation symbolic `Plant` settled at t=0."""
+    """Compile a validated `MotherGraphSpec` into an exact-conservation symbolic `Plant` settled at t=0.
+
+    All mass, species, enthalpy, recycle-loop, and utility-duty/pressure couplings are compiled
+    directly by traversing `spec.units`, `spec.ports`, and `spec.connections` in canonical order
+    (zero hardcoded unit-index routing).
+    """
+    topo = validate_mother_graph_spec(spec)
     Cp = float(spec.cp_kj_kg_k)
     T_ref = float(spec.t_ref_k)
     P = Plant(spec.name, dt=float(spec.dt_s), time_unit=1.0, substeps=int(spec.substeps), refresh=True)
-    umap = spec.unit_map
-    topo = spec.topology
-    fam = spec.mother_family
 
-    # Common equipment health parameters (moderate range so Hold stays stable)
+    # Common equipment health parameters
     cap_eff = P.param("cap_eff", 1.0, 0.88, 1.12)
     k_rxn_eff = P.param("k_rxn_eff", 1.0, 0.86, 1.14)
     ua_eff = P.param("ua_eff", 1.0, 0.88, 1.12)
 
-    # Track conservation expressions for exact runtime conservation audit (attached to P._conservation_exprs)
+    # 1. Identify primary external-feed vessels & register MVs in canonical deterministic order
+    primary_feed_vessels = [v for v in topo.vessels if v.params.get("external_feed") == "primary"]
+    if not primary_feed_vessels:
+        # Fallback for custom specs without explicit tag: source vessels with zero incoming main streams
+        primary_feed_vessels = [
+            v for v in topo.vessels if not any(b.dst_prefix == "in" for b in topo.vessel_in_streams[v.unit_id])
+        ]
+    if not primary_feed_vessels:
+        raise ValueError(f"MotherGraphSpec {spec.name!r} has no external-feed vessel")
+
+    pf0_params = primary_feed_vessels[0].params
+    feed_mv_name = str(pf0_params.get("feed_mv_name", "F_feed_sp"))
+    feed_state_name = str(pf0_params.get("feed_state_name", "F_feed"))
+    feed_bounds = tuple(float(x) for x in pf0_params.get("feed_bounds", (2.0, 6.2, 0.25, 4.0, 8.0)))
+    f_lo, f_hi, f_slew, f_nom, f_max = feed_bounds
+
+    mv_specs_list: list[tuple[str, str, bool]] = []
+    F_primary_sp = P.mv(feed_mv_name, f_lo, f_hi, f_slew, f_nom)
+    mv_specs_list.append((feed_mv_name, "kg/s", True))
+
+    feed_split_mv: Any = None
+    if len(primary_feed_vessels) == 2:
+        feed_split_mv = P.mv("u_split", 0.25, 0.75, 0.06, 0.50)
+        mv_specs_list.append(("u_split", "frac", False))
+    elif len(primary_feed_vessels) > 2:
+        raise ValueError(f"Unsupported primary external_feed vessel count={len(primary_feed_vessels)} (expected 1 or 2)")
+
+    vessel_valve_mvs: dict[str, tuple[Any, float]] = {}
+    vessel_split_mvs: dict[str, Any] = {}
+    for v in topo.vessels:
+        ov = v.params.get("out_valve_mv")
+        if ov is not None:
+            mv_n, lo_v, hi_v, slew_v, nom_v, clamp_lo = ov
+            mv_expr = P.mv(str(mv_n), float(lo_v), float(hi_v), float(slew_v), float(nom_v))
+            vessel_valve_mvs[v.unit_id] = (mv_expr, float(clamp_lo))
+            mv_specs_list.append((str(mv_n), "frac", False))
+        smv = v.params.get("split_mv")
+        if smv is not None:
+            mv_n, lo_v, hi_v, slew_v, nom_v = smv
+            mv_expr = P.mv(str(mv_n), float(lo_v), float(hi_v), float(slew_v), float(nom_v))
+            vessel_split_mvs[v.unit_id] = mv_expr
+            mv_specs_list.append((str(mv_n), "frac", False))
+
+    hdr_mvs: dict[str, list[Any]] = {}
+    for hdr in topo.utility_headers:
+        duty_ports = [pt for pt in hdr.ports if pt.kind == PortKind.DUTY_KW and pt.direction == "out"]
+        mv_names = hdr.params.get("mv_names", tuple(f"u_util_{i}" for i in range(len(duty_ports))))
+        mv_bounds = hdr.params.get("mv_bounds", ((0.12, 0.92, 0.08, 0.50),) * len(duty_ports))
+        mvs_h: list[Any] = []
+        for i in range(len(duty_ports)):
+            lo_v, hi_v, slew_v, nom_v = mv_bounds[i]
+            mv_n = str(mv_names[i])
+            mvs_h.append(P.mv(mv_n, float(lo_v), float(hi_v), float(slew_v), float(nom_v)))
+            mv_specs_list.append((mv_n, "frac", False))
+        hdr_mvs[hdr.unit_id] = mvs_h
+
+    # 2. Register exogenous loads
+    has_absorber = any(v.unit_kind == "absorber_stage" for v in topo.vessels)
+    dip_name = (
+        str(topo.utility_headers[0].params.get("dip_load_name", "d_util_dip"))
+        if topo.utility_headers
+        else "d_util_dip"
+    )
+    load_exprs: dict[str, Any] = {}
+    d_util_dip = P.load(dip_name, 0.0, -0.15, 0.35, measured=True)
+    load_exprs[dip_name] = d_util_dip
+    if has_absorber:
+        F_gas = P.load("F_gas", 2.0, 1.3, 2.7, measured=True)
+        y_gas_in = P.load("y_gas_in", 0.42, 0.30, 0.54, measured=False)
+        load_exprs["F_gas"] = F_gas
+        load_exprs["y_gas_in"] = y_gas_in
+        T_feed_expr: Any = float(pf0_params.get("T_ext_fixed", 315.0))
+        x_feed_expr: Any = float(pf0_params.get("x_ext_fixed", 0.02))
+    else:
+        F_gas = None
+        y_gas_in = None
+        T_feed_expr = P.load("T_feed", 325.0, 310.0, 340.0, measured=True)
+        x_feed_expr = P.load("x_feed", 0.72, 0.58, 0.86, measured=False)
+        load_exprs["T_feed"] = T_feed_expr
+        load_exprs["x_feed"] = x_feed_expr
+
+    # 3. Built-in explicit PI primary flow loop
+    F_primary, _ = _build_builtin_flow_pi(
+        P, sp_expr=F_primary_sp, state_name=feed_state_name, F_nom=f_nom, F_max=f_max, ti_s=spec.inner_ti_s
+    )
+
+    # 4. Compile all utility headers and publish their output ports into `port_exprs`
+    port_exprs: dict[tuple[str, str], Any] = {}
+    hdr_vars: dict[str, dict[str, Any]] = {}
+    util_flows_all: list[Any] = []
+    util_tots_all: list[Any] = []
+    for hdr in topo.utility_headers:
+        duty_ports = [pt for pt in hdr.ports if pt.kind == PortKind.DUTY_KW and pt.direction == "out"]
+        P_hdr, F_u_tot, F_u_list, Q_u_list = _build_utility_header_exprs(
+            hdr, hdr_mvs[hdr.unit_id], d_util_dip, cap_eff
+        )
+        port_exprs[(hdr.unit_id, "header_pressure")] = P_hdr
+        port_exprs[(hdr.unit_id, "total_flow")] = F_u_tot
+        for i, dp in enumerate(duty_ports):
+            port_exprs[(hdr.unit_id, dp.port_name)] = Q_u_list[i]
+            flow_pname = "flow_" + dp.port_name[len("duty_") :]
+            port_exprs[(hdr.unit_id, flow_pname)] = F_u_list[i]
+        hdr_vars[hdr.unit_id] = {
+            "P_hdr": P_hdr,
+            "F_u_tot": F_u_tot,
+            "F_u_list": F_u_list,
+            "Q_u_list": Q_u_list,
+        }
+        util_flows_all.extend(F_u_list)
+        util_tots_all.append(F_u_tot)
+
+    # 5. Create extensive states (M, S, E) and hydraulic outlets for all vessels; publish vessel out-ports
+    vessel_vars: dict[str, dict[str, Any]] = {}
     mass_states: list[str] = []
     species_states: list[str] = []
     energy_states: list[str] = []
-    cons_exprs: dict[str, Any] = {}
 
-    if fam == "modular_rxn_thermal" and topo == "series_train":
-        F_feed_sp = P.mv("F_feed_sp", 2.0, 6.2, 0.25, 4.0)
-        u_out_U0 = P.mv("u_out_U0", 0.18, 0.92, 0.08, 0.52)
-        u_util_0 = P.mv("u_util_0", 0.12, 0.92, 0.08, 0.50)
-        u_util_1 = P.mv("u_util_1", 0.12, 0.92, 0.08, 0.50)
-
-        d_util_dip = P.load("d_util_dip", 0.0, -0.15, 0.35, measured=True)
-        T_feed = P.load("T_feed", 325.0, 310.0, 340.0, measured=True)
-        x_feed = P.load("x_feed", 0.72, 0.58, 0.86, measured=False)
-
-        F_feed, _ = _build_builtin_flow_pi(P, sp_expr=F_feed_sp, state_name="F_feed", F_nom=4.0, F_max=8.0, ti_s=spec.inner_ti_s)
-        P_hdr, F_u_tot, F_u_list, Q_u_list = _build_utility_header_exprs(umap["UTIL"], (u_util_0, u_util_1), d_util_dip, cap_eff)
-
-        M0, S0, E0, x0, T0, _ = _add_vessel_states(P, "U0", 240.0, 0.68, 326.0, Cp, T_ref)
-        M1, S1, E1, x1, T1, _ = _add_vessel_states(P, "U1", 260.0, 0.58, 342.0, Cp, T_ref)
-        M2, S2, E2, x2, T2, _ = _add_vessel_states(P, "U2", 280.0, 0.48, 358.0, Cp, T_ref)
-
-        p0, p1, p2 = umap["U0"].params, umap["U1"].params, umap["U2"].params
-        P_U0 = p0["P_base"] + p0["k_head"] * (M0 / p0["M_nom"])
-        P_U1 = p1["P_base"] + p1["k_head"] * (M1 / p1["M_nom"])
-        P_U2 = p2["P_base"] + p2["k_head"] * (M2 / p2["M_nom"])
-
-        F_01 = p0["Cv"] * clamp(u_out_U0, 0.08, 1.0) * sqrt(maximum(P_U0 - 1.0, 0.05))
-        F_12 = p1["Cv"] * 0.52 * sqrt(maximum(P_U1 - 1.0, 0.05))
-        F_2p = p2["Cv"] * 0.52 * sqrt(maximum(P_U2 - 1.0, 0.05))
-
-        R0, Qr0 = _reaction_terms(S0, T0, k_rxn=p0["k_rxn"], dH_rxn=p0["dH_rxn"], k_eff=k_rxn_eff)
-        R1, Qr1 = _reaction_terms(S1, T1, k_rxn=p1["k_rxn"], dH_rxn=p1["dH_rxn"], k_eff=k_rxn_eff)
-        R2, Qr2 = _reaction_terms(S2, T2, k_rxn=p2["k_rxn"], dH_rxn=p2["dH_rxn"], k_eff=k_rxn_eff)
-
-        Qa0 = p0["ua_amb"] * ua_eff * (T0 - T_AMB_K)
-        Qa1 = p1["ua_amb"] * ua_eff * (T1 - T_AMB_K)
-        Qa2 = p2["ua_amb"] * ua_eff * (T2 - T_AMB_K)
-
-        P.der(M0, F_feed - F_01)
-        P.der(S0, F_feed * x_feed - F_01 * x0 + R0)
-        P.der(E0, F_feed * Cp * (T_feed - T_ref) - F_01 * Cp * (T0 - T_ref) + Qr0 - Qa0)
-
-        P.der(M1, F_01 - F_12)
-        P.der(S1, F_01 * x0 - F_12 * x1 + R1)
-        P.der(E1, F_01 * Cp * (T0 - T_ref) - F_12 * Cp * (T1 - T_ref) + Q_u_list[0] + Qr1 - Qa1)
-
-        P.der(M2, F_12 - F_2p)
-        P.der(S2, F_12 * x1 - F_2p * x2 + R2)
-        P.der(E2, F_12 * Cp * (T1 - T_ref) - F_2p * Cp * (T2 - T_ref) + Q_u_list[1] + Qr2 - Qa2)
-
-        mass_states = ["M_U0", "M_U1", "M_U2"]
-        species_states = ["S_U0", "S_U1", "S_U2"]
-        energy_states = ["E_U0", "E_U1", "E_U2"]
-        cons_exprs = {
-            "F_ext_in": F_feed,
-            "F_ext_out": F_2p,
-            "S_ext_in": F_feed * x_feed,
-            "S_ext_out": F_2p * x2,
-            "R_tot": R0 + R1 + R2,
-            "E_ext_in": F_feed * Cp * (T_feed - T_ref),
-            "E_ext_out": F_2p * Cp * (T2 - T_ref),
-            "Q_tot": Q_u_list[0] + Q_u_list[1] + Qr0 + Qr1 + Qr2 - Qa0 - Qa1 - Qa2,
-            "F_util_sum": F_u_list[0] + F_u_list[1],
-            "F_util_tot": F_u_tot,
+    for v in topo.vessels:
+        pr = v.params
+        M_v, S_v, E_v, x_v, T_v, _ = _add_vessel_states(
+            P,
+            v.unit_id,
+            float(pr["M_nom"]),
+            float(pr.get("x_guess", 0.55)),
+            float(pr.get("T_guess", 345.0)),
+            Cp,
+            T_ref,
+        )
+        P_v = float(pr["P_base"]) + float(pr["k_head"]) * (M_v / float(pr["M_nom"]))
+        if v.unit_id in vessel_valve_mvs:
+            mv_e, cl_lo = vessel_valve_mvs[v.unit_id]
+            valve_open = clamp(mv_e, cl_lo, 1.0)
+        else:
+            valve_open = float(pr.get("valve_nom", 0.90))
+        F_out_v = float(pr["Cv"]) * valve_open * sqrt(maximum(P_v - 1.0, 0.05))
+        port_exprs[(v.unit_id, "out_flow")] = F_out_v
+        port_exprs[(v.unit_id, "out_temp")] = T_v
+        port_exprs[(v.unit_id, "out_comp")] = x_v
+        port_exprs[(v.unit_id, "inventory")] = M_v
+        port_exprs[(v.unit_id, "pressure")] = P_v
+        vessel_vars[v.unit_id] = {
+            "M": M_v,
+            "S": S_v,
+            "E": E_v,
+            "x": x_v,
+            "T": T_v,
+            "P": P_v,
+            "F_out": F_out_v,
+            "F_prod": 0.0,
+            "has_prod": False,
         }
+        mass_states.append(f"M_{v.unit_id}")
+        species_states.append(f"S_{v.unit_id}")
+        energy_states.append(f"E_{v.unit_id}")
 
-        P.out("F_feed", F_feed, range=(1.8, 6.4), band=0.15, track=True, target=(3.0, 5.0), lo=2.0, hi=6.0, trip=(0.5, 8.0), unit="kg/s")
-        P.out("M_U0", M0, range=(120.0, 420.0), band=8.0, track=True, target=(190.0, 310.0), lo=140.0, hi=390.0, trip=(50.0, 600.0), unit="kg")
-        P.out("T_U1", T1, range=(315.0, 395.0), band=1.8, track=True, target=(332.0, 362.0), lo=320.0, hi=388.0, trip=(295.0, 425.0), unit="K")
-        P.out("T_U2", T2, range=(325.0, 415.0), band=2.0, track=True, target=(345.0, 378.0), lo=330.0, hi=405.0, trip=(300.0, 445.0), unit="K")
-        P.out("P_hdr", P_hdr, range=(1.5, 6.8), band=0.15, lo=2.2, hi=6.4, trip=(1.7, INF), unit="bar")
-        P.out("x_U2", x2, range=(0.15, 0.85), band=0.02, lo=0.20, hi=0.80, unit="mol/mol")
-        P.out("d_util_dip_m", d_util_dip, range=(-0.20, 0.45), band=0.03, dv=True, unit="frac")
-        P.out("T_feed_m", T_feed, range=(305.0, 345.0), band=1.5, dv=True, unit="K")
+    # 6. Resolve every vessel-outgoing material stream bundle strictly from `topo.vessel_out_streams`
+    stream_flux: dict[_StreamBundle, tuple[Any, Any, Any]] = {}
+    for v in topo.vessels:
+        v_out_bundles = topo.vessel_out_streams[v.unit_id]
+        F_out_v = port_exprs[(v.unit_id, "out_flow")]
+        x_out_v = port_exprs[(v.unit_id, "out_comp")]
+        T_out_v = port_exprs[(v.unit_id, "out_temp")]
+        if v.unit_id in vessel_split_mvs:
+            sf_v = clamp(vessel_split_mvs[v.unit_id], 0.15, 0.85)
+            non_rec = [b for b in v_out_bundles if not b.is_recycle]
+            rec_out = [b for b in v_out_bundles if b.is_recycle]
+            rec_frac_sum = sum(b.split_frac for b in rec_out)
+            rem_main = max(0.0, 1.0 - rec_frac_sum)
+            stream_flux[non_rec[0]] = (sf_v * rem_main * F_out_v, x_out_v, T_out_v)
+            stream_flux[non_rec[1]] = ((1.0 - sf_v) * rem_main * F_out_v, x_out_v, T_out_v)
+            for rb in rec_out:
+                stream_flux[rb] = (rb.split_frac * F_out_v, x_out_v, T_out_v)
+            vessel_vars[v.unit_id]["F_prod"] = 0.0
+            vessel_vars[v.unit_id]["has_prod"] = False
+        else:
+            f_int = 0.0
+            for b in v_out_bundles:
+                stream_flux[b] = (b.split_frac * F_out_v, x_out_v, T_out_v)
+                f_int += b.split_frac
+            f_ext = max(0.0, 1.0 - f_int)
+            if f_ext > 1e-12:
+                vessel_vars[v.unit_id]["F_prod"] = (F_out_v if abs(f_ext - 1.0) <= 1e-12 else f_ext * F_out_v)
+                vessel_vars[v.unit_id]["has_prod"] = True
+            else:
+                vessel_vars[v.unit_id]["F_prod"] = 0.0
+                vessel_vars[v.unit_id]["has_prod"] = False
 
-        mv_specs = (("F_feed_sp", "kg/s", True), ("u_out_U0", "frac", False), ("u_util_0", "frac", False), ("u_util_1", "frac", False))
-
-    elif fam == "modular_rxn_thermal" and topo == "parallel_header":
-        F_feed_sp = P.mv("F_feed_sp", 2.0, 6.2, 0.25, 4.0)
-        u_split = P.mv("u_split", 0.25, 0.75, 0.06, 0.50)
-        u_util_0 = P.mv("u_util_0", 0.12, 0.92, 0.08, 0.50)
-        u_util_1 = P.mv("u_util_1", 0.12, 0.92, 0.08, 0.50)
-
-        d_util_dip = P.load("d_util_dip", 0.0, -0.15, 0.35, measured=True)
-        T_feed = P.load("T_feed", 325.0, 310.0, 340.0, measured=True)
-        x_feed = P.load("x_feed", 0.72, 0.58, 0.86, measured=False)
-
-        F_feed, _ = _build_builtin_flow_pi(P, sp_expr=F_feed_sp, state_name="F_feed", F_nom=4.0, F_max=8.0, ti_s=spec.inner_ti_s)
-        P_hdr, F_u_tot, F_u_list, Q_u_list = _build_utility_header_exprs(umap["UTIL"], (u_util_0, u_util_1), d_util_dip, cap_eff)
-
-        M0, S0, E0, x0, T0, _ = _add_vessel_states(P, "U0", 240.0, 0.60, 348.0, Cp, T_ref)
-        M1, S1, E1, x1, T1, _ = _add_vessel_states(P, "U1", 260.0, 0.56, 350.0, Cp, T_ref)
-
-        p0, p1 = umap["U0"].params, umap["U1"].params
-        P_U0 = p0["P_base"] + p0["k_head"] * (M0 / p0["M_nom"])
-        P_U1 = p1["P_base"] + p1["k_head"] * (M1 / p1["M_nom"])
-
-        sf = clamp(u_split, 0.15, 0.85)
-        F_in0 = sf * F_feed
-        F_in1 = (1.0 - sf) * F_feed
-        F_out0 = p0["Cv"] * 0.90 * sqrt(maximum(P_U0 - 1.0, 0.05))
-        F_out1 = p1["Cv"] * 0.90 * sqrt(maximum(P_U1 - 1.0, 0.05))
-
-        R0, Qr0 = _reaction_terms(S0, T0, k_rxn=p0["k_rxn"], dH_rxn=p0["dH_rxn"], k_eff=k_rxn_eff)
-        R1, Qr1 = _reaction_terms(S1, T1, k_rxn=p1["k_rxn"], dH_rxn=p1["dH_rxn"], k_eff=k_rxn_eff)
-        Qa0 = p0["ua_amb"] * ua_eff * (T0 - T_AMB_K)
-        Qa1 = p1["ua_amb"] * ua_eff * (T1 - T_AMB_K)
-
-        P.der(M0, F_in0 - F_out0)
-        P.der(S0, F_in0 * x_feed - F_out0 * x0 + R0)
-        P.der(E0, F_in0 * Cp * (T_feed - T_ref) - F_out0 * Cp * (T0 - T_ref) + Q_u_list[0] + Qr0 - Qa0)
-
-        P.der(M1, F_in1 - F_out1)
-        P.der(S1, F_in1 * x_feed - F_out1 * x1 + R1)
-        P.der(E1, F_in1 * Cp * (T_feed - T_ref) - F_out1 * Cp * (T1 - T_ref) + Q_u_list[1] + Qr1 - Qa1)
-
-        F_out_tot = maximum(F_out0 + F_out1, 0.1)
-        x_mix = (F_out0 * x0 + F_out1 * x1) / F_out_tot
-
-        mass_states = ["M_U0", "M_U1"]
-        species_states = ["S_U0", "S_U1"]
-        energy_states = ["E_U0", "E_U1"]
-        cons_exprs = {
-            "F_ext_in": F_feed,
-            "F_ext_out": F_out0 + F_out1,
-            "S_ext_in": F_feed * x_feed,
-            "S_ext_out": F_out0 * x0 + F_out1 * x1,
-            "R_tot": R0 + R1,
-            "E_ext_in": F_feed * Cp * (T_feed - T_ref),
-            "E_ext_out": F_out0 * Cp * (T0 - T_ref) + F_out1 * Cp * (T1 - T_ref),
-            "Q_tot": Q_u_list[0] + Q_u_list[1] + Qr0 + Qr1 - Qa0 - Qa1,
-            "F_util_sum": F_u_list[0] + F_u_list[1],
-            "F_util_tot": F_u_tot,
-        }
-
-        P.out("F_feed", F_feed, range=(1.8, 6.4), band=0.15, track=True, target=(3.0, 5.0), lo=2.0, hi=6.0, trip=(0.5, 8.0), unit="kg/s")
-        P.out("M_U0", M0, range=(100.0, 440.0), band=9.0, track=True, target=(170.0, 320.0), lo=120.0, hi=400.0, trip=(45.0, 620.0), unit="kg")
-        P.out("T_U0", T0, range=(320.0, 415.0), band=2.0, track=True, target=(340.0, 378.0), lo=326.0, hi=405.0, trip=(295.0, 445.0), unit="K")
-        P.out("T_U1", T1, range=(320.0, 415.0), band=2.0, track=True, target=(340.0, 378.0), lo=326.0, hi=405.0, trip=(295.0, 445.0), unit="K")
-        P.out("P_hdr", P_hdr, range=(1.5, 6.8), band=0.15, lo=2.2, hi=6.4, trip=(1.7, INF), unit="bar")
-        P.out("x_mix", x_mix, range=(0.15, 0.88), band=0.02, lo=0.22, hi=0.82, unit="mol/mol")
-        P.out("d_util_dip_m", d_util_dip, range=(-0.20, 0.45), band=0.03, dv=True, unit="frac")
-        P.out("T_feed_m", T_feed, range=(305.0, 345.0), band=1.5, dv=True, unit="K")
-
-        mv_specs = (("F_feed_sp", "kg/s", True), ("u_split", "frac", False), ("u_util_0", "frac", False), ("u_util_1", "frac", False))
-
-    elif fam == "modular_rxn_thermal" and topo == "split_merge_train":
-        F_feed_sp = P.mv("F_feed_sp", 2.0, 6.2, 0.25, 4.0)
-        u_split = P.mv("u_split", 0.25, 0.75, 0.06, 0.55)
-        u_util_0 = P.mv("u_util_0", 0.12, 0.92, 0.08, 0.50)
-        u_util_1 = P.mv("u_util_1", 0.12, 0.92, 0.08, 0.50)
-
-        d_util_dip = P.load("d_util_dip", 0.0, -0.15, 0.35, measured=True)
-        T_feed = P.load("T_feed", 325.0, 310.0, 340.0, measured=True)
-        x_feed = P.load("x_feed", 0.72, 0.58, 0.86, measured=False)
-
-        F_feed, _ = _build_builtin_flow_pi(P, sp_expr=F_feed_sp, state_name="F_feed", F_nom=4.0, F_max=8.0, ti_s=spec.inner_ti_s)
-        P_hdr, F_u_tot, F_u_list, Q_u_list = _build_utility_header_exprs(umap["UTIL"], (u_util_0, u_util_1), d_util_dip, cap_eff)
-
-        M0, S0, E0, x0, T0, _ = _add_vessel_states(P, "U0", 220.0, 0.69, 326.0, Cp, T_ref)
-        M1, S1, E1, x1, T1, _ = _add_vessel_states(P, "U1", 240.0, 0.57, 348.0, Cp, T_ref)
-        M2, S2, E2, x2, T2, _ = _add_vessel_states(P, "U2", 210.0, 0.61, 350.0, Cp, T_ref)
-        M3, S3, E3, x3, T3, _ = _add_vessel_states(P, "U3", 260.0, 0.55, 349.0, Cp, T_ref)
-
-        p0, p1, p2, p3 = umap["U0"].params, umap["U1"].params, umap["U2"].params, umap["U3"].params
-        P_U0 = p0["P_base"] + p0["k_head"] * (M0 / p0["M_nom"])
-        P_U1 = p1["P_base"] + p1["k_head"] * (M1 / p1["M_nom"])
-        P_U2 = p2["P_base"] + p2["k_head"] * (M2 / p2["M_nom"])
-        P_U3 = p3["P_base"] + p3["k_head"] * (M3 / p3["M_nom"])
-
-        sf = clamp(u_split, 0.15, 0.85)
-        F_0 = p0["Cv"] * 0.96 * sqrt(maximum(P_U0 - 1.0, 0.05))
-        F_01 = sf * F_0
-        F_02 = (1.0 - sf) * F_0
-        F_13 = p1["Cv"] * 0.94 * sqrt(maximum(P_U1 - 1.0, 0.05))
-        F_23 = p2["Cv"] * 0.88 * sqrt(maximum(P_U2 - 1.0, 0.05))
-        F_3p = p3["Cv"] * 0.98 * sqrt(maximum(P_U3 - 1.0, 0.05))
-
-        R0, Qr0 = _reaction_terms(S0, T0, k_rxn=p0["k_rxn"], dH_rxn=p0["dH_rxn"], k_eff=k_rxn_eff)
-        R1, Qr1 = _reaction_terms(S1, T1, k_rxn=p1["k_rxn"], dH_rxn=p1["dH_rxn"], k_eff=k_rxn_eff)
-        R2, Qr2 = _reaction_terms(S2, T2, k_rxn=p2["k_rxn"], dH_rxn=p2["dH_rxn"], k_eff=k_rxn_eff)
-        R3, Qr3 = _reaction_terms(S3, T3, k_rxn=p3["k_rxn"], dH_rxn=p3["dH_rxn"], k_eff=k_rxn_eff)
-
-        Qa0 = p0["ua_amb"] * ua_eff * (T0 - T_AMB_K)
-        Qa1 = p1["ua_amb"] * ua_eff * (T1 - T_AMB_K)
-        Qa2 = p2["ua_amb"] * ua_eff * (T2 - T_AMB_K)
-        Qa3 = p3["ua_amb"] * ua_eff * (T3 - T_AMB_K)
-
-        P.der(M0, F_feed - F_0)
-        P.der(S0, F_feed * x_feed - F_0 * x0 + R0)
-        P.der(E0, F_feed * Cp * (T_feed - T_ref) - F_0 * Cp * (T0 - T_ref) + Qr0 - Qa0)
-
-        P.der(M1, F_01 - F_13)
-        P.der(S1, F_01 * x0 - F_13 * x1 + R1)
-        P.der(E1, F_01 * Cp * (T0 - T_ref) - F_13 * Cp * (T1 - T_ref) + Q_u_list[0] + Qr1 - Qa1)
-
-        P.der(M2, F_02 - F_23)
-        P.der(S2, F_02 * x0 - F_23 * x2 + R2)
-        P.der(E2, F_02 * Cp * (T0 - T_ref) - F_23 * Cp * (T2 - T_ref) + Q_u_list[1] + Qr2 - Qa2)
-
-        P.der(M3, F_13 + F_23 - F_3p)
-        P.der(S3, F_13 * x1 + F_23 * x2 - F_3p * x3 + R3)
-        P.der(E3, F_13 * Cp * (T1 - T_ref) + F_23 * Cp * (T2 - T_ref) - F_3p * Cp * (T3 - T_ref) + Qr3 - Qa3)
-
-        mass_states = ["M_U0", "M_U1", "M_U2", "M_U3"]
-        species_states = ["S_U0", "S_U1", "S_U2", "S_U3"]
-        energy_states = ["E_U0", "E_U1", "E_U2", "E_U3"]
-        cons_exprs = {
-            "F_ext_in": F_feed,
-            "F_ext_out": F_3p,
-            "S_ext_in": F_feed * x_feed,
-            "S_ext_out": F_3p * x3,
-            "R_tot": R0 + R1 + R2 + R3,
-            "E_ext_in": F_feed * Cp * (T_feed - T_ref),
-            "E_ext_out": F_3p * Cp * (T3 - T_ref),
-            "Q_tot": Q_u_list[0] + Q_u_list[1] + Qr0 + Qr1 + Qr2 + Qr3 - Qa0 - Qa1 - Qa2 - Qa3,
-            "F_util_sum": F_u_list[0] + F_u_list[1],
-            "F_util_tot": F_u_tot,
-        }
-
-        P.out("F_feed", F_feed, range=(1.8, 6.4), band=0.15, track=True, target=(3.0, 5.0), lo=2.0, hi=6.0, trip=(0.5, 8.0), unit="kg/s")
-        P.out("M_U1", M1, range=(100.0, 440.0), band=9.0, track=True, target=(170.0, 320.0), lo=120.0, hi=400.0, trip=(45.0, 620.0), unit="kg")
-        P.out("T_U1", T1, range=(320.0, 415.0), band=2.0, track=True, target=(338.0, 375.0), lo=325.0, hi=405.0, trip=(295.0, 445.0), unit="K")
-        P.out("T_U2", T2, range=(320.0, 415.0), band=2.0, track=True, target=(340.0, 380.0), lo=325.0, hi=405.0, trip=(295.0, 445.0), unit="K")
-        P.out("P_hdr", P_hdr, range=(1.5, 6.8), band=0.15, lo=2.2, hi=6.4, trip=(1.7, INF), unit="bar")
-        P.out("x_U3", x3, range=(0.15, 0.88), band=0.02, lo=0.20, hi=0.82, unit="mol/mol")
-        P.out("d_util_dip_m", d_util_dip, range=(-0.20, 0.45), band=0.03, dv=True, unit="frac")
-        P.out("T_feed_m", T_feed, range=(305.0, 345.0), band=1.5, dv=True, unit="K")
-
-        mv_specs = (("F_feed_sp", "kg/s", True), ("u_split", "frac", False), ("u_util_0", "frac", False), ("u_util_1", "frac", False))
-
-    elif fam == "modular_rxn_thermal" and topo == "recycle_header_branch":
-        r_rec = float(spec.recycle_ratio)
-        delay_s = float(spec.recycle_delay_s)
-        n_cells = int(umap["REC"].params.get("n_cells", 2))
-
-        F_feed_sp = P.mv("F_feed_sp", 2.0, 6.2, 0.25, 4.0)
-        u_u1 = P.mv("u_u1", 0.20, 0.92, 0.08, 0.55)
-        u_util_0 = P.mv("u_util_0", 0.12, 0.92, 0.08, 0.50)
-        u_util_1 = P.mv("u_util_1", 0.12, 0.92, 0.08, 0.50)
-
-        d_util_dip = P.load("d_util_dip", 0.0, -0.15, 0.35, measured=True)
-        T_feed = P.load("T_feed", 325.0, 310.0, 340.0, measured=True)
-        x_feed = P.load("x_feed", 0.72, 0.58, 0.86, measured=False)
-
-        F_feed, _ = _build_builtin_flow_pi(P, sp_expr=F_feed_sp, state_name="F_feed", F_nom=4.0, F_max=8.0, ti_s=spec.inner_ti_s)
-        P_hdr, F_u_tot, F_u_list, Q_u_list = _build_utility_header_exprs(umap["UTIL"], (u_util_0, u_util_1), d_util_dip, cap_eff)
-
-        M0, S0, E0, x0, T0, _ = _add_vessel_states(P, "U0", 260.0, 0.64, 333.0, Cp, T_ref)
-        M1, S1, E1, x1, T1, _ = _add_vessel_states(P, "U1", 250.0, 0.54, 351.0, Cp, T_ref)
-        M2, S2, E2, x2, T2, _ = _add_vessel_states(P, "U2", 220.0, 0.54, 358.0, Cp, T_ref)
-
-        p0, p1, p2 = umap["U0"].params, umap["U1"].params, umap["U2"].params
-        P_U0 = p0["P_base"] + p0["k_head"] * (M0 / p0["M_nom"])
-        P_U1 = p1["P_base"] + p1["k_head"] * (M1 / p1["M_nom"])
-        P_U2 = p2["P_base"] + p2["k_head"] * (M2 / p2["M_nom"])
-
-        F_0 = p0["Cv"] * 0.92 * sqrt(maximum(P_U0 - 1.0, 0.05))
-        F_01 = 0.65 * F_0
-        F_02 = 0.35 * F_0
-        F_1_tot = p1["Cv"] * clamp(u_u1, 0.10, 1.0) * sqrt(maximum(P_U1 - 1.0, 0.05))
-        F_rec = r_rec * F_1_tot
-        F_1_prod = (1.0 - r_rec) * F_1_tot
-        F_2_prod = p2["Cv"] * 0.85 * sqrt(maximum(P_U2 - 1.0, 0.05))
-
-        # Conserving multi-stage material+thermal recycle pipe (exact flux conservation!)
-        F_rec_nom = r_rec * (0.65 * 4.0 / max(1.0 - 0.65 * r_rec, 0.4))
+    # 7. Compile every recycle_pipe strictly from its connected incoming/outgoing stream bundles
+    rec_diag: dict[str, Any] = {}
+    for rp in topo.recycle_pipes:
+        in_b = topo.pipe_in_stream[rp.unit_id]
+        out_b = topo.pipe_out_stream[rp.unit_id]
+        F_rec_in, x_rec_in, T_rec_in = stream_flux[in_b]
+        n_cells = int(rp.params.get("n_cells", 2))
+        delay_s = in_b.transport_delay_s if in_b.transport_delay_s > 0.0 else float(rp.params.get("transport_delay_s", spec.recycle_delay_s))
+        f_rec_nom = float(rp.params.get("F_rec_nom", max(0.4, in_b.split_frac * f_nom)))
+        x_g = float(rp.params.get("x_guess", 0.50))
+        T_g = float(rp.params.get("T_guess", 350.0))
         _, _, x_rec_out, T_rec_out, _ = _add_recycle_pipe_states(
-            P, "REC", F_rec, x1, T1,
-            F_rec_nom=F_rec_nom, delay_s=delay_s, n_cells=n_cells,
-            x_guess=0.54, T_guess=351.0, Cp=Cp, T_ref=T_ref,
+            P,
+            rp.unit_id,
+            F_rec_in,
+            x_rec_in,
+            T_rec_in,
+            F_rec_nom=f_rec_nom,
+            delay_s=delay_s,
+            n_cells=n_cells,
+            x_guess=x_g,
+            T_guess=T_g,
+            Cp=Cp,
+            T_ref=T_ref,
         )
+        port_exprs[(rp.unit_id, "out_flow")] = F_rec_in
+        port_exprs[(rp.unit_id, "out_temp")] = T_rec_out
+        port_exprs[(rp.unit_id, "out_comp")] = x_rec_out
+        stream_flux[out_b] = (F_rec_in, x_rec_out, T_rec_out)
+        species_states.extend(f"S_{rp.unit_id}_{c}" for c in range(n_cells))
+        energy_states.extend(f"E_{rp.unit_id}_{c}" for c in range(n_cells))
+        rec_diag["F_rec"] = F_rec_in
+        rec_diag["T_rec_out"] = T_rec_out
 
-        R0, Qr0 = _reaction_terms(S0, T0, k_rxn=p0["k_rxn"], dH_rxn=p0["dH_rxn"], k_eff=k_rxn_eff)
-        R1, Qr1 = _reaction_terms(S1, T1, k_rxn=p1["k_rxn"], dH_rxn=p1["dH_rxn"], k_eff=k_rxn_eff)
-        R2, Qr2 = _reaction_terms(S2, T2, k_rxn=p2["k_rxn"], dH_rxn=p2["dH_rxn"], k_eff=k_rxn_eff)
-        Qa0 = p0["ua_amb"] * ua_eff * (T0 - T_AMB_K)
-        Qa1 = p1["ua_amb"] * ua_eff * (T1 - T_AMB_K)
-        Qa2 = p2["ua_amb"] * ua_eff * (T2 - T_AMB_K)
-
-        P.der(M0, F_feed + F_rec - F_0)
-        P.der(S0, F_feed * x_feed + F_rec * x_rec_out - F_0 * x0 + R0)
-        P.der(E0, F_feed * Cp * (T_feed - T_ref) + F_rec * Cp * (T_rec_out - T_ref) - F_0 * Cp * (T0 - T_ref) + Qr0 - Qa0)
-
-        P.der(M1, F_01 - F_1_tot)
-        P.der(S1, F_01 * x0 - F_1_tot * x1 + R1)
-        P.der(E1, F_01 * Cp * (T0 - T_ref) - F_1_tot * Cp * (T1 - T_ref) + Q_u_list[0] + Qr1 - Qa1)
-
-        P.der(M2, F_02 - F_2_prod)
-        P.der(S2, F_02 * x0 - F_2_prod * x2 + R2)
-        P.der(E2, F_02 * Cp * (T0 - T_ref) - F_2_prod * Cp * (T2 - T_ref) + Q_u_list[1] + Qr2 - Qa2)
-
-        mass_states = ["M_U0", "M_U1", "M_U2"]
-        species_states = ["S_U0", "S_U1", "S_U2"] + [f"S_REC_{c}" for c in range(n_cells)]
-        energy_states = ["E_U0", "E_U1", "E_U2"] + [f"E_REC_{c}" for c in range(n_cells)]
-        cons_exprs = {
-            "F_ext_in": F_feed,
-            "F_ext_out": F_1_prod + F_2_prod,
-            "S_ext_in": F_feed * x_feed,
-            "S_ext_out": F_1_prod * x1 + F_2_prod * x2,
-            "R_tot": R0 + R1 + R2,
-            "E_ext_in": F_feed * Cp * (T_feed - T_ref),
-            "E_ext_out": F_1_prod * Cp * (T1 - T_ref) + F_2_prod * Cp * (T2 - T_ref),
-            "Q_tot": Q_u_list[0] + Q_u_list[1] + Qr0 + Qr1 + Qr2 - Qa0 - Qa1 - Qa2,
-            "F_util_sum": F_u_list[0] + F_u_list[1],
-            "F_util_tot": F_u_tot,
-            "F_rec": F_rec,
-            "T_rec_out": T_rec_out,
-        }
-
-        P.out("F_feed", F_feed, range=(1.8, 6.4), band=0.15, track=True, target=(3.0, 5.0), lo=2.0, hi=6.0, trip=(0.5, 8.0), unit="kg/s")
-        P.out("M_U1", M1, range=(110.0, 440.0), band=9.0, track=True, target=(180.0, 320.0), lo=130.0, hi=400.0, trip=(45.0, 620.0), unit="kg")
-        P.out("T_U1", T1, range=(320.0, 420.0), band=2.0, track=True, target=(338.0, 378.0), lo=326.0, hi=408.0, trip=(295.0, 450.0), unit="K")
-        P.out("T_U2", T2, range=(325.0, 430.0), band=2.2, track=True, target=(345.0, 388.0), lo=330.0, hi=418.0, trip=(295.0, 460.0), unit="K")
-        P.out("P_hdr", P_hdr, range=(1.5, 6.8), band=0.15, lo=2.2, hi=6.4, trip=(1.7, INF), unit="bar")
-        P.out("T_U0", T0, range=(310.0, 390.0), band=1.8, lo=316.0, hi=380.0, unit="K")
-        P.out("x_U1", x1, range=(0.15, 0.85), band=0.02, lo=0.20, hi=0.80, unit="mol/mol")
-        P.out("d_util_dip_m", d_util_dip, range=(-0.20, 0.45), band=0.03, dv=True, unit="frac")
-        P.out("T_feed_m", T_feed, range=(305.0, 345.0), band=1.5, dv=True, unit="K")
-
-        mv_specs = (("F_feed_sp", "kg/s", True), ("u_u1", "frac", False), ("u_util_0", "frac", False), ("u_util_1", "frac", False))
-
-    elif fam == "extractive_recycle_utility":
-        r_rec = float(spec.recycle_ratio)
-        delay_s = float(spec.recycle_delay_s)
-        n_cells = int(umap["SOLV_REC"].params.get("n_cells", 2))
-
-        F_mkup_sp = P.mv("F_mkup_sp", 1.6, 5.4, 0.22, 3.2)
-        u_rich = P.mv("u_rich", 0.20, 0.92, 0.08, 0.55)
-        u_steam_reb = P.mv("u_steam_reb", 0.14, 0.92, 0.08, 0.52)
-        u_steam_pre = P.mv("u_steam_pre", 0.14, 0.92, 0.08, 0.50)
-
-        d_steam_dip = P.load("d_steam_dip", 0.0, -0.15, 0.35, measured=True)
-        F_gas = P.load("F_gas", 2.0, 1.3, 2.7, measured=True)
-        y_gas_in = P.load("y_gas_in", 0.42, 0.30, 0.54, measured=False)
-
-        F_mkup, _ = _build_builtin_flow_pi(P, sp_expr=F_mkup_sp, state_name="F_mkup", F_nom=3.2, F_max=6.8, ti_s=spec.inner_ti_s)
-        P_stm, F_stm_tot, F_stm_list, Q_stm_list = _build_utility_header_exprs(
-            umap["STEAM_HDR"], (u_steam_reb, u_steam_pre), d_steam_dip, cap_eff
-        )
-
-        M_abs, S_abs, E_abs, x_abs, T_abs, _ = _add_vessel_states(P, "ABS", 300.0, 0.26, 330.0, Cp, T_ref)
-        M_str, S_str, E_str, x_str, T_str, _ = _add_vessel_states(P, "STR", 280.0, 0.14, 368.0, Cp, T_ref)
-        M_pre, S_pre, E_pre, x_pre, T_pre, _ = _add_vessel_states(P, "PRE", 210.0, 0.50, 352.0, Cp, T_ref)
-
-        pa, ps, pp = umap["ABS"].params, umap["STR"].params, umap["PRE"].params
-        P_abs = pa["P_base"] + pa["k_head"] * (M_abs / pa["M_nom"])
-        P_str = ps["P_base"] + ps["k_head"] * (M_str / ps["M_nom"])
-        P_pre = pp["P_base"] + pp["k_head"] * (M_pre / pp["M_nom"])
-
-        F_rich = pa["Cv"] * clamp(u_rich, 0.10, 1.0) * sqrt(maximum(P_abs - 1.0, 0.05))
-        F_lean_tot = ps["Cv"] * 0.90 * sqrt(maximum(P_str - 1.0, 0.05))
-        F_rec = r_rec * F_lean_tot
-        F_purge = (1.0 - r_rec) * F_lean_tot
-
-        # Auxiliary preheater stream (fed by fixed split of makeup/utility loop at steady flow)
-        F_pre_in = 1.8
-        T_pre_in = 320.0
-        x_pre_in = 0.55
-        F_pre_out = pp["Cv"] * 0.90 * sqrt(maximum(P_pre - 1.0, 0.05))
-
-        # Conserving solvent recycle pipe with transport delay
-        F_rec_nom = r_rec * 3.2 / max(1.0 - r_rec, 0.4)
-        _, _, x_rec_out, T_rec_out, _ = _add_recycle_pipe_states(
-            P, "SOLV_REC", F_rec, x_str, T_str,
-            F_rec_nom=F_rec_nom, delay_s=delay_s, n_cells=n_cells,
-            x_guess=0.14, T_guess=368.0, Cp=Cp, T_ref=T_ref,
-        )
-
-        # Gas-liquid Henry-law solute absorption + exothermic side reaction in ABS
-        x_eq_abs = clamp(0.18 + 0.65 * y_gas_in - 0.0022 * (T_abs - 325.0), 0.08, 0.85)
-        F_solute_abs = maximum(pa["k_abs"] * F_gas * M_abs * (x_eq_abs - x_abs), 0.0)
-        R_side, Q_side = _reaction_terms(S_abs, T_abs, k_rxn=pa["k_side"], dH_rxn=pa["dH_side"], k_eff=k_rxn_eff, T_rxn_ref=330.0)
-        Q_abs_exo = (-pa["dH_abs"]) * F_solute_abs + Q_side
-        Q_abs_cool = pa["ua_cool"] * ua_eff * (T_abs - pa["T_cool"])
-
-        # Thermal stripping desorption in STR (endothermic latent heat)
-        strip_t = exp(clamp(-2200.0 * (1.0 / maximum(T_str, 280.0) - 1.0 / 365.0), -3.5, 3.5))
-        F_solute_strip = ps["k_strip"] * k_rxn_eff * maximum(S_str, 0.0) * strip_t
-        Q_strip_lat = ps["dH_vap"] * F_solute_strip
-        Qa_str = ps["ua_amb"] * ua_eff * (T_str - T_AMB_K)
-
-        R_pre, Qr_pre = _reaction_terms(S_pre, T_pre, k_rxn=pp["k_rxn"], dH_rxn=pp["dH_rxn"], k_eff=k_rxn_eff)
-        Qa_pre = pp["ua_amb"] * ua_eff * (T_pre - T_AMB_K)
-
-        T_mkup = 315.0
-        x_mkup = 0.02
-
-        # Exact mass, species, and enthalpy balances for ABS, STR, PRE
-        # Note: absorbed solute enters ABS as pure solute mass (x=1) at T_abs; stripped solute leaves STR at x=1, T_str
-        P.der(M_abs, F_mkup + F_rec + F_solute_abs - F_rich)
-        P.der(S_abs, F_mkup * x_mkup + F_rec * x_rec_out + F_solute_abs - F_rich * x_abs + R_side)
-        P.der(
-            E_abs,
-            F_mkup * Cp * (T_mkup - T_ref)
-            + F_rec * Cp * (T_rec_out - T_ref)
-            + F_solute_abs * Cp * (T_abs - T_ref)
-            - F_rich * Cp * (T_abs - T_ref)
-            + Q_abs_exo
-            - Q_abs_cool,
-        )
-
-        P.der(M_str, F_rich - F_solute_strip - F_lean_tot)
-        P.der(S_str, F_rich * x_abs - F_solute_strip - F_lean_tot * x_str)
-        P.der(
-            E_str,
-            F_rich * Cp * (T_abs - T_ref)
-            - F_solute_strip * Cp * (T_str - T_ref)
-            - F_lean_tot * Cp * (T_str - T_ref)
-            + Q_stm_list[0]
-            - Q_strip_lat
-            - Qa_str,
-        )
-
-        P.der(M_pre, F_pre_in - F_pre_out)
-        P.der(S_pre, F_pre_in * x_pre_in - F_pre_out * x_pre + R_pre)
-        P.der(E_pre, F_pre_in * Cp * (T_pre_in - T_ref) - F_pre_out * Cp * (T_pre - T_ref) + Q_stm_list[1] + Qr_pre - Qa_pre)
-
-        # Physical non-minimum-phase gas recovery indicator (fast solvent surge dip vs slower absorption gain)
-        Y_lag = P.state("Y_recov_lag", 82.0, lo=30.0, hi=105.0, scale=10.0)
-        P.der(Y_lag, (82.0 + 30.0 * (x_eq_abs - x_abs) - 0.35 * (T_abs - 330.0) + 18.0 * (u_rich - 0.55) - Y_lag) / 55.0)
-        Y_clean = Y_lag - 7.5 * (u_rich - 0.55)
-
-        mass_states = ["M_ABS", "M_STR", "M_PRE"]
-        species_states = ["S_ABS", "S_STR", "S_PRE"] + [f"S_SOLV_REC_{c}" for c in range(n_cells)]
-        energy_states = ["E_ABS", "E_STR", "E_PRE"] + [f"E_SOLV_REC_{c}" for c in range(n_cells)]
-        cons_exprs = {
-            "F_ext_in": F_mkup + F_solute_abs + F_pre_in,
-            "F_ext_out": F_solute_strip + F_purge + F_pre_out,
-            "S_ext_in": F_mkup * x_mkup + F_solute_abs + F_pre_in * x_pre_in,
-            "S_ext_out": F_solute_strip + F_purge * x_str + F_pre_out * x_pre,
-            "R_tot": R_side + R_pre,
-            "E_ext_in": F_mkup * Cp * (T_mkup - T_ref) + F_solute_abs * Cp * (T_abs - T_ref) + F_pre_in * Cp * (T_pre_in - T_ref),
-            "E_ext_out": F_solute_strip * Cp * (T_str - T_ref) + F_purge * Cp * (T_str - T_ref) + F_pre_out * Cp * (T_pre - T_ref),
-            "Q_tot": Q_stm_list[0] + Q_stm_list[1] + Q_abs_exo - Q_abs_cool - Q_strip_lat - Qa_str + Qr_pre - Qa_pre,
-            "F_util_sum": F_stm_list[0] + F_stm_list[1],
-            "F_util_tot": F_stm_tot,
-            "F_rec": F_rec,
-            "T_rec_out": T_rec_out,
-        }
-
-        P.out("F_mkup", F_mkup, range=(1.4, 5.6), band=0.14, track=True, target=(2.4, 4.2), lo=1.6, hi=5.2, trip=(0.4, 7.2), unit="kg/s")
-        P.out("M_abs", M_abs, range=(130.0, 500.0), band=10.0, track=True, target=(210.0, 390.0), lo=150.0, hi=460.0, trip=(55.0, 680.0), unit="kg")
-        P.out("T_str", T_str, range=(325.0, 425.0), band=2.0, track=True, target=(342.0, 385.0), lo=330.0, hi=415.0, trip=(300.0, 455.0), unit="K")
-        P.out("T_pre", T_pre, range=(325.0, 425.0), band=2.0, track=True, target=(342.0, 388.0), lo=330.0, hi=415.0, trip=(300.0, 455.0), unit="K")
-        P.out("P_stm_hdr", P_stm, range=(1.5, 7.2), band=0.18, lo=2.3, hi=6.8, trip=(1.7, INF), unit="bar")
-        P.out("T_abs", T_abs, range=(305.0, 385.0), band=1.8, lo=312.0, hi=372.0, trip=(285.0, 415.0), unit="K")
-        P.out("Y_clean", Y_clean, range=(55.0, 102.0), band=1.5, lo=65.0, hi=99.0, unit="%")
-        P.out("x_str", x_str, range=(0.01, 0.55), band=0.015, lo=0.02, hi=0.45, unit="mol/mol")
-        P.out("d_steam_dip_m", d_steam_dip, range=(-0.20, 0.45), band=0.03, dv=True, unit="frac")
-        P.out("F_gas_m", F_gas, range=(1.0, 3.0), band=0.10, dv=True, unit="kg/s")
-
-        mv_specs = (("F_mkup_sp", "kg/s", True), ("u_rich", "frac", False), ("u_steam_reb", "frac", False), ("u_steam_pre", "frac", False))
-
+    # 8. Assemble external boundary feed expressions per vessel
+    ext_feed_map: dict[str, tuple[Any, Any, Any]] = {}
+    if len(primary_feed_vessels) == 2:
+        sf_feed = clamp(feed_split_mv, 0.15, 0.85)
+        ext_feed_map[primary_feed_vessels[0].unit_id] = (sf_feed * F_primary, x_feed_expr, T_feed_expr)
+        ext_feed_map[primary_feed_vessels[1].unit_id] = ((1.0 - sf_feed) * F_primary, x_feed_expr, T_feed_expr)
     else:
-        raise ValueError(f"Unsupported MotherGraphSpec (family={fam!r}, topology={topo!r})")
+        ext_feed_map[primary_feed_vessels[0].unit_id] = (F_primary, x_feed_expr, T_feed_expr)
 
-    pcaps = _stamp_port_capabilities(P, mv_specs)
+    for v in topo.vessels:
+        if v.params.get("external_feed") == "fixed":
+            ext_feed_map[v.unit_id] = (
+                float(v.params["F_ext_fixed"]),
+                float(v.params["x_ext_fixed"]),
+                float(v.params["T_ext_fixed"]),
+            )
+
+    # 9. Assemble exact Mass, Species, and Energy ODEs for EVERY vessel strictly from incoming connections!
+    F_ext_in_terms: list[Any] = []
+    F_ext_out_terms: list[Any] = []
+    S_ext_in_terms: list[Any] = []
+    S_ext_out_terms: list[Any] = []
+    R_tot_terms: list[Any] = []
+    E_ext_in_terms: list[Any] = []
+    E_ext_out_terms: list[Any] = []
+    Q_tot_terms: list[Any] = []
+    Y_clean_expr: Any = None
+
+    for v in topo.vessels:
+        uid = v.unit_id
+        pr = v.params
+        vv = vessel_vars[uid]
+        M_v, S_v, E_v, x_v, T_v, F_out_v = vv["M"], vv["S"], vv["E"], vv["x"], vv["T"], vv["F_out"]
+
+        m_in_terms: list[Any] = []
+        s_in_terms: list[Any] = []
+        e_in_terms: list[Any] = []
+
+        # External boundary feed (if any)
+        if uid in ext_feed_map:
+            F_ef, x_ef, T_ef = ext_feed_map[uid]
+            m_in_terms.append(F_ef)
+            s_in_terms.append(F_ef * x_ef)
+            e_in_terms.append(F_ef * Cp * (T_ef - T_ref))
+            F_ext_in_terms.append(F_ef)
+            S_ext_in_terms.append(F_ef * x_ef)
+            E_ext_in_terms.append(F_ef * Cp * (T_ef - T_ref))
+
+        # Incoming internal & recycle material streams traversed from `spec.connections`
+        for b in topo.vessel_in_streams[uid]:
+            F_b, x_b, T_b = stream_flux[b]
+            m_in_terms.append(F_b)
+            s_in_terms.append(F_b * x_b)
+            e_in_terms.append(F_b * Cp * (T_b - T_ref))
+
+        # Incoming utility DUTY_KW & PRESSURE_BAR traversed from `spec.connections`
+        if uid in topo.duty_in_map:
+            c_duty = topo.duty_in_map[uid]
+            Q_util_v: Any = port_exprs[(c_duty.src_unit, c_duty.src_port)]
+            if uid in topo.press_in_map:
+                c_press = topo.press_in_map[uid]
+                _ = port_exprs[(c_press.src_unit, c_press.src_port)]
+        else:
+            Q_util_v = None
+
+        dM_in = _sum_exprs(m_in_terms)
+        dS_in = _sum_exprs(s_in_terms)
+        dE_in = _sum_exprs(e_in_terms)
+
+        if v.unit_kind == "cstr_vessel":
+            R_v, Qr_v = _reaction_terms(S_v, T_v, k_rxn=float(pr["k_rxn"]), dH_rxn=float(pr["dH_rxn"]), k_eff=k_rxn_eff)
+            Qa_v = float(pr["ua_amb"]) * ua_eff * (T_v - T_AMB_K)
+            P.der(M_v, dM_in - F_out_v)
+            P.der(S_v, dS_in - F_out_v * x_v + R_v)
+            e_rhs = dE_in - F_out_v * Cp * (T_v - T_ref) + Qr_v - Qa_v
+            if Q_util_v is not None:
+                e_rhs = e_rhs + Q_util_v
+                Q_tot_terms.append(Q_util_v)
+            P.der(E_v, e_rhs)
+            R_tot_terms.append(R_v)
+            Q_tot_terms.append(Qr_v - Qa_v)
+
+        elif v.unit_kind == "absorber_stage":
+            assert F_gas is not None and y_gas_in is not None
+            x_eq_abs = clamp(0.18 + 0.65 * y_gas_in - 0.0022 * (T_v - 325.0), 0.08, 0.85)
+            F_solute_abs = maximum(float(pr["k_abs"]) * F_gas * M_v * (x_eq_abs - x_v), 0.0)
+            R_side, Q_side = _reaction_terms(
+                S_v, T_v, k_rxn=float(pr["k_side"]), dH_rxn=float(pr["dH_side"]), k_eff=k_rxn_eff, T_rxn_ref=330.0
+            )
+            Q_abs_exo = (-float(pr["dH_abs"])) * F_solute_abs + Q_side
+            Q_abs_cool = float(pr["ua_cool"]) * ua_eff * (T_v - float(pr["T_cool"]))
+
+            P.der(M_v, dM_in + F_solute_abs - F_out_v)
+            P.der(S_v, dS_in + F_solute_abs - F_out_v * x_v + R_side)
+            e_rhs = (
+                dE_in
+                + F_solute_abs * Cp * (T_v - T_ref)
+                - F_out_v * Cp * (T_v - T_ref)
+                + Q_abs_exo
+                - Q_abs_cool
+            )
+            if Q_util_v is not None:
+                e_rhs = e_rhs + Q_util_v
+                Q_tot_terms.append(Q_util_v)
+            P.der(E_v, e_rhs)
+
+            F_ext_in_terms.append(F_solute_abs)
+            S_ext_in_terms.append(F_solute_abs)
+            E_ext_in_terms.append(F_solute_abs * Cp * (T_v - T_ref))
+            R_tot_terms.append(R_side)
+            Q_tot_terms.append(Q_abs_exo - Q_abs_cool)
+
+            # Physical non-minimum-phase gas recovery indicator
+            u_rich_e = vessel_valve_mvs[uid][0] if uid in vessel_valve_mvs else 0.55
+            Y_lag = P.state("Y_recov_lag", 82.0, lo=30.0, hi=105.0, scale=10.0)
+            P.der(Y_lag, (82.0 + 30.0 * (x_eq_abs - x_v) - 0.35 * (T_v - 330.0) + 18.0 * (u_rich_e - 0.55) - Y_lag) / 55.0)
+            Y_clean_expr = Y_lag - 7.5 * (u_rich_e - 0.55)
+
+        elif v.unit_kind == "stripper_reboiler":
+            strip_t = exp(clamp(-2200.0 * (1.0 / maximum(T_v, 280.0) - 1.0 / 365.0), -3.5, 3.5))
+            F_solute_strip = float(pr["k_strip"]) * k_rxn_eff * maximum(S_v, 0.0) * strip_t
+            Q_strip_lat = float(pr["dH_vap"]) * F_solute_strip
+            Qa_str = float(pr["ua_amb"]) * ua_eff * (T_v - T_AMB_K)
+
+            P.der(M_v, dM_in - F_solute_strip - F_out_v)
+            P.der(S_v, dS_in - F_solute_strip - F_out_v * x_v)
+            e_rhs = (
+                dE_in
+                - F_solute_strip * Cp * (T_v - T_ref)
+                - F_out_v * Cp * (T_v - T_ref)
+                - Q_strip_lat
+                - Qa_str
+            )
+            if Q_util_v is not None:
+                e_rhs = e_rhs + Q_util_v
+                Q_tot_terms.append(Q_util_v)
+            P.der(E_v, e_rhs)
+
+            F_ext_out_terms.append(F_solute_strip)
+            S_ext_out_terms.append(F_solute_strip)
+            E_ext_out_terms.append(F_solute_strip * Cp * (T_v - T_ref))
+            Q_tot_terms.append(-Q_strip_lat - Qa_str)
+        else:
+            raise ValueError(f"Unsupported vessel unit_kind={v.unit_kind!r}")
+
+        # External product stream leaving this vessel (fraction not routed internally)
+        if vv["has_prod"]:
+            F_p = vv["F_prod"]
+            F_ext_out_terms.append(F_p)
+            S_ext_out_terms.append(F_p * x_v)
+            E_ext_out_terms.append(F_p * Cp * (T_v - T_ref))
+
+    cons_exprs: dict[str, Any] = {
+        "F_ext_in": _sum_exprs(F_ext_in_terms),
+        "F_ext_out": _sum_exprs(F_ext_out_terms),
+        "S_ext_in": _sum_exprs(S_ext_in_terms),
+        "S_ext_out": _sum_exprs(S_ext_out_terms),
+        "R_tot": _sum_exprs(R_tot_terms),
+        "E_ext_in": _sum_exprs(E_ext_in_terms),
+        "E_ext_out": _sum_exprs(E_ext_out_terms),
+        "Q_tot": _sum_exprs(Q_tot_terms),
+        "F_util_sum": _sum_exprs(util_flows_all),
+        "F_util_tot": _sum_exprs(util_tots_all),
+        **rec_diag,
+    }
+
+    _register_mother_graph_outputs(
+        P,
+        spec,
+        topo,
+        F_primary_expr=F_primary,
+        primary_state_name=feed_state_name,
+        primary_feed_bounds=feed_bounds,
+        vessel_vars=vessel_vars,
+        hdr_vars=hdr_vars,
+        load_exprs=load_exprs,
+        Y_clean_expr=Y_clean_expr,
+    )
+
+    pcaps = _stamp_port_capabilities(P, tuple(mv_specs_list))
     op_report = _settle_plant_operating_point(P)
 
     # Store conservation probe info on the Plant object (read-only metadata)
@@ -1473,8 +1932,8 @@ def compile_mother_graph_to_plant(spec: MotherGraphSpec) -> Plant:
         "has_shared_utility_bottleneck": spec.has_shared_utility_bottleneck,
         "utility_cap_kg_s": float(spec.utility_cap_kg_s),
         "dt_s": float(spec.dt_s),
-        "units": [u.unit_id for u in spec.units],
-        "unit_kinds": {u.unit_id: u.unit_kind for u in spec.units},
+        "units": [u.unit_id for u in topo.ordered_units],
+        "unit_kinds": {u.unit_id: u.unit_kind for u in topo.ordered_units},
         "dimensional_ports": [
             {
                 "unit_id": pt.unit_id,
@@ -1483,7 +1942,7 @@ def compile_mother_graph_to_plant(spec: MotherGraphSpec) -> Plant:
                 "direction": pt.direction,
                 "si_unit": pt.si_unit,
             }
-            for u in spec.units
+            for u in topo.ordered_units
             for pt in u.ports
         ],
         "connections": [
@@ -1495,7 +1954,7 @@ def compile_mother_graph_to_plant(spec: MotherGraphSpec) -> Plant:
                 "recycle_ratio": float(c.recycle_ratio),
                 "transport_delay_s": float(c.transport_delay_s),
             }
-            for c in spec.connections
+            for c in topo.ordered_conns
         ],
         "operating_point": op_report,
         "port_capabilities": pcaps,
@@ -2142,6 +2601,7 @@ __all__ = [
     "compile_mother_graph_batch",
     "compile_mother_graph_to_plant",
     "compile_mother_graph_work_order",
+    "validate_mother_graph_spec",
     "validate_port_connection",
     "verify_mother_graph_isolation",
 ]

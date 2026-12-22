@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import replace
 import io
 import math
 from pathlib import Path
@@ -21,9 +22,16 @@ import hflash
 from hflash.bench.data_audit import (
     DATA_AUDIT_SCHEMA,
     REJECTED_PROXY_METRICS,
+    REQUIRED_FACTUAL_METRICS,
     SUFFICIENCY_POLICY,
+    CrossConditionInversionReport,
+    _build_parallel_delay_condition_batch,
     audit_batch_data_value,
+    evaluate_cross_condition_strict_inversion,
+    format_cross_condition_inversion_table,
     format_data_audit_table,
+    run_cross_condition_inversion_benchmark_suite,
+    run_parallel_fast_slow_transport_delay_case,
     validate_data_sufficiency_evidence,
 )
 from hflash.core.step import observe, reset, step
@@ -50,6 +58,7 @@ from hflash.plants.mother_graph import (
     compile_mother_graph_batch,
     compile_mother_graph_to_plant,
     compile_mother_graph_work_order,
+    validate_mother_graph_spec,
     validate_port_connection,
     verify_mother_graph_isolation,
 )
@@ -170,7 +179,8 @@ def test_mother_graph_steady_init_and_exact_conservation(graph_name: str) -> Non
     cons = audit_mother_graph_conservation(graph_name, steps=40, substeps=8)
     assert cons["passed"] is True, f"Conservation audit failed for {graph_name}: {cons}"
     assert cons["zero_nonfinite"] is True
-    assert cons["init_rhs_scaled"] < 1e-6, f"Non-equilibrium t=0 init: {cons['init_rhs_scaled']}"
+    assert cons["init_rhs_scaled"] <= 1e-12, f"Non-equilibrium t=0 init: {cons['init_rhs_scaled']}"
+    assert cons["init_rhs_max_abs"] <= 1e-12, f"Non-equilibrium t=0 abs residual: {cons['init_rhs_max_abs']}"
     assert cons["mass_inst_rel_err"] < 1e-10
     assert cons["species_inst_rel_err"] < 1e-10
     assert cons["energy_inst_rel_err"] < 1e-10
@@ -252,6 +262,169 @@ def test_causal_shared_utility_bottleneck_and_recycle_feedback() -> None:
             xh = Ml.advance(xh, wh, Ml.pnom, substeps=4, refresh=True)
         dT_vals.append(float(Ml.y(xh, wh, Ml.pnom)[0, yn.index("T_U0")] - Ml.y(xb, wb, Ml.pnom)[0, yn.index("T_U0")]))
     assert dT_vals[1] > dT_vals[0] * 1.5, f"Expected stronger recycle coupling at r=0.45 vs 0.15, got {dT_vals}"
+
+
+# ---------------------------------------------------------------------------
+# 4B. Bug 3A: Connection-Driven Compilation, Strict Validation & Canonical Signature
+# ---------------------------------------------------------------------------
+def test_parallel_header_duty_swap_changes_vessel_physics_and_preserves_conservation() -> None:
+    """Exact reviewer repro: swapping ONLY `dst_unit` of the two DUTY_KW edges swaps vessel heating."""
+    spec_orig = build_mother_graph_spec("parallel_header")
+    swapped_conns = tuple(
+        replace(c, dst_unit=("U1" if c.dst_unit == "U0" else "U0")) if c.kind == PortKind.DUTY_KW else c
+        for c in spec_orig.connections
+    )
+    spec_swap = replace(spec_orig, connections=swapped_conns)
+
+    # Distinct wiring -> distinct topology_signature
+    assert spec_swap.topology_signature() != spec_orig.topology_signature()
+
+    def _run_24_tick_pulse(spec: MotherGraphSpec) -> tuple[list[str], torch.Tensor, torch.Tensor]:
+        batch = compile_mother_graph_batch(spec, n=1, seed=584, permute_slots=False, quiet=True)
+        mvs = list(batch.meta.get("unit_mv_names", [batch.mv_names])[0])
+        cvs = list(batch.row_names)
+        i0, i1 = mvs.index("u_util_0"), mvs.index("u_util_1")
+
+        def _roll(idx: int | None) -> torch.Tensor:
+            st = reset(batch, calm=True)
+            ys = []
+            for k in range(24):
+                a = torch.zeros((1, batch.nmv), dtype=batch.dtype)
+                if idx is not None and k < 2:
+                    a[0, idx] = 0.7
+                st, _ = step(batch, st, a, k, guard_mode="adaptive", calm=True, unpermute=False)
+                ys.append(st.y[0].clone())
+            return torch.stack(ys, dim=0)
+
+        y_zero = _roll(None)
+        return cvs, _roll(i0) - y_zero, _roll(i1) - y_zero
+
+    cvs, dy_u0_orig, dy_u1_orig = _run_24_tick_pulse(spec_orig)
+    _, dy_u0_swap, dy_u1_swap = _run_24_tick_pulse(spec_swap)
+    t0, t1 = cvs.index("T_U0"), cvs.index("T_U1")
+
+    # Unswapped: u_util_0 heats U0 (+), cools U1 (-); u_util_1 heats U1 (+), cools U0 (-)
+    assert float(dy_u0_orig[-1, t0]) > 0.005 and float(dy_u0_orig[-1, t1]) < -0.002
+    assert float(dy_u1_orig[-1, t1]) > 0.005 and float(dy_u1_orig[-1, t0]) < -0.002
+
+    # Swapped: u_util_0 MUST now heat U1 (+) and cool U0 (-); u_util_1 MUST heat U0 (+) and cool U1 (-)!
+    assert float(dy_u0_swap[-1, t1]) > 0.005 and float(dy_u0_swap[-1, t0]) < -0.002
+    assert float(dy_u1_swap[-1, t0]) > 0.005 and float(dy_u1_swap[-1, t1]) < -0.002
+    assert not torch.allclose(dy_u0_orig, dy_u0_swap, atol=1e-4)
+
+    # Legal rewiring preserves exact t=0 equilibrium (<= 1e-12) and mass/species/energy conservation (< 1e-4)
+    cons_swap = audit_mother_graph_conservation(spec_swap, steps=40, substeps=8)
+    assert cons_swap["passed"] is True, f"Conservation failed on swapped parallel_header: {cons_swap}"
+    assert cons_swap["init_rhs_scaled"] <= 1e-12
+    assert cons_swap["init_rhs_max_abs"] <= 1e-12
+    assert cons_swap["mass_int_rel_err"] < 1e-4
+    assert cons_swap["energy_int_rel_err"] < 1e-4
+
+
+def test_canonical_signature_and_bit_identical_physics_under_reordering() -> None:
+    """Reordering `connections` or `units` MUST preserve `topology_signature` AND produce bit-identical physics."""
+    for graph_name in ALL_MOTHER_GRAPHS:
+        spec = build_mother_graph_spec(graph_name)
+        spec_rev_conn = replace(spec, connections=tuple(reversed(spec.connections)))
+        spec_rev_unit = replace(spec, units=tuple(reversed(spec.units)))
+        spec_both = replace(spec, units=tuple(reversed(spec.units)), connections=tuple(reversed(spec.connections)))
+
+        sig = spec.topology_signature()
+        assert spec_rev_conn.topology_signature() == sig
+        assert spec_rev_unit.topology_signature() == sig
+        assert spec_both.topology_signature() == sig
+
+    # Verify bit-identical 24-tick trajectory under reversed connections & reversed units on parallel_header & recycle_header_branch
+    for gname in ("parallel_header", "recycle_header_branch"):
+        spec = build_mother_graph_spec(gname)
+        spec_perm = replace(spec, units=tuple(reversed(spec.units)), connections=tuple(reversed(spec.connections)))
+        b1 = compile_mother_graph_batch(spec, n=1, seed=584, permute_slots=False, quiet=True)
+        b2 = compile_mother_graph_batch(spec_perm, n=1, seed=584, permute_slots=False, quiet=True)
+        st1, st2 = reset(b1, calm=True), reset(b2, calm=True)
+        for k in range(16):
+            a = torch.full((1, b1.nmv), 0.35 if (k < 2) else 0.0, dtype=b1.dtype)
+            st1, _ = step(b1, st1, a, k, guard_mode="adaptive", calm=True, unpermute=False)
+            st2, _ = step(b2, st2, a, k, guard_mode="adaptive", calm=True, unpermute=False)
+            assert torch.equal(st1.y, st2.y), f"Trajectory diverged at tick {k} on reordered {gname}"
+
+
+def test_strict_compile_time_graph_validation_rejects_invalid_and_deleted_edges() -> None:
+    """Compile-time validation MUST reject `connections=()`, deleted mandatory edges, duplicate sinks, and invalid pairings."""
+    # 1. Empty connections=() rejected on every multi-unit graph
+    for gname in ("parallel_header", "series_train", "recycle_header_branch"):
+        spec = build_mother_graph_spec(gname)
+        empty = replace(spec, connections=())
+        with pytest.raises(ValueError, match="empty connections"):
+            compile_mother_graph_to_plant(empty)
+
+    # 2. Deleting a mandatory DUTY_KW edge on parallel_header raises ValueError
+    par = build_mother_graph_spec("parallel_header")
+    drop_duty = replace(par, connections=tuple(c for c in par.connections if not (c.kind == PortKind.DUTY_KW and c.dst_unit == "U0")))
+    with pytest.raises(ValueError, match="unconnected"):
+        compile_mother_graph_to_plant(drop_duty)
+
+    # 3. Deleting a mandatory PRESSURE_BAR edge raises ValueError
+    drop_p = replace(par, connections=tuple(c for c in par.connections if not (c.kind == PortKind.PRESSURE_BAR and c.dst_unit == "U1")))
+    with pytest.raises(ValueError, match="unconnected"):
+        compile_mother_graph_to_plant(drop_p)
+
+    # 4. Conflicting duplicate DUTY_KW edge onto single-sink U0.util_duty raises ValueError
+    dup_sink = replace(
+        par,
+        connections=tuple(
+            replace(c, dst_unit="U0") if c.kind == PortKind.DUTY_KW else c for c in par.connections
+        ),
+    )
+    with pytest.raises(ValueError, match="single-sink|Conflicting"):
+        compile_mother_graph_to_plant(dup_sink)
+
+    # 5. Deleting a mandatory FLOW_KG_S edge (partial stream OR full stream) on series_train raises ValueError
+    ser = build_mother_graph_spec("series_train")
+    drop_flow_only = replace(
+        ser,
+        connections=tuple(c for c in ser.connections if not (c.src_unit == "U0" and c.dst_unit == "U1" and c.kind == PortKind.FLOW_KG_S)),
+    )
+    with pytest.raises(ValueError, match="Incomplete material stream"):
+        compile_mother_graph_to_plant(drop_flow_only)
+
+    drop_full_stream = replace(
+        ser,
+        connections=tuple(c for c in ser.connections if not (c.src_unit == "U0" and c.dst_unit == "U1")),
+    )
+    with pytest.raises(ValueError, match="unconnected"):
+        compile_mother_graph_to_plant(drop_full_stream)
+
+    # 6. Deleting a mandatory recycle edge on recycle_header_branch raises ValueError
+    rec = build_mother_graph_spec("recycle_header_branch")
+    drop_rec_ret = replace(rec, connections=tuple(c for c in rec.connections if c.src_unit != "REC"))
+    with pytest.raises(ValueError, match="unconnected"):
+        compile_mother_graph_to_plant(drop_rec_ret)
+
+    # 7. Unsupported port pairings: utility flow into vessel process feed, or vessel pressure into util_pressure
+    bad_util_flow = replace(
+        par,
+        connections=par.connections + (PortConnection("UTIL", "flow_U0", "U0", "in_flow", PortKind.FLOW_KG_S),),
+    )
+    with pytest.raises(ValueError, match="Unsupported port pairing|utility_header"):
+        validate_mother_graph_spec(bad_util_flow)
+
+    bad_vessel_press = replace(
+        par,
+        connections=tuple(
+            PortConnection("U0", "pressure", "U1", "util_pressure", PortKind.PRESSURE_BAR)
+            if (c.kind == PortKind.PRESSURE_BAR and c.dst_unit == "U1")
+            else c
+            for c in par.connections
+        ),
+    )
+    with pytest.raises(ValueError, match="Unsupported PRESSURE_BAR"):
+        validate_mother_graph_spec(bad_vessel_press)
+
+    # 8. Unknown unit / unknown port name raises ValueError
+    with pytest.raises(ValueError, match="not found"):
+        replace(par, connections=par.connections + (PortConnection("UTIL", "nonexistent_port", "U0", "util_duty", PortKind.DUTY_KW),))
+    with pytest.raises(ValueError, match="not found"):
+        replace(par, connections=par.connections + (PortConnection("NO_UNIT", "duty_U0", "U0", "util_duty", PortKind.DUTY_KW),))
 
 
 # ---------------------------------------------------------------------------
@@ -373,8 +546,10 @@ def test_data_audit_exact_five_metrics_behavior() -> None:
     assert rep.recoverable_steps_median == pytest.approx(84.0, abs=1.0)
     assert rep.recoverable_frac_ge_threshold == 1.0
 
-    # Metric 5: real discriminative action signal on controllable plant
-    assert rep.action_rank_flip_rate > 0.5
+    # Metric 5: single-plant action discriminability (explicitly NOT cross-condition rank flip)
+    assert "action_discriminability_rate" in REQUIRED_FACTUAL_METRICS
+    assert "action_rank_flip_rate" not in REQUIRED_FACTUAL_METRICS
+    assert rep.action_discriminability_rate > 0.5
 
     # B. Unobservable fault (drift param=0.0) MUST report scheduled=N, exposed=0!
     b_clean = compile_mother_graph_batch("series_train", n=2, seed=5841)
@@ -409,7 +584,7 @@ def test_data_audit_exact_five_metrics_behavior() -> None:
     assert rep_dead.writable_mv_frac == 0.0
     assert rep_dead.effective_response_pair_count == 0
     assert rep_dead.unresponsive_pair_frac == 1.0
-    assert rep_dead.action_rank_flip_rate == 0.0
+    assert rep_dead.action_discriminability_rate == 0.0
 
     # F. Inverse-response (RHP) detection on vapor_recomp_flash & long_delay_rhp
     p_vrf = build_vapor_recomp_flash(rhp_gain=0.45)
@@ -417,10 +592,103 @@ def test_data_audit_exact_five_metrics_behavior() -> None:
     rep_vrf = audit_batch_data_value(b_vrf, handover_tick=0, horizon=96, n_action_probes=4, seed=584)
     assert rep_vrf.inverse_response_pair_count > 0, f"Expected RHP inverse-response detection on vapor_recomp_flash: {rep_vrf}"
 
-    # G. Table formatter produces valid Markdown table
+    # G. Table formatter produces valid Markdown table with Action Discrim label (never Action Rank Flip)
     tbl = format_data_audit_table([rep, rep_dead, rep_vrf])
     assert "| Dataset / Family |" in tbl
+    assert "Action Discrim" in tbl
+    assert "Action Rank Flip" not in tbl
     assert "748/768" in tbl
+
+
+# ---------------------------------------------------------------------------
+# 7B. Bug 3B: True Two-Condition Strict Rank Inversion (Positive + 3 Negative Controls)
+# ---------------------------------------------------------------------------
+def test_cross_condition_strict_inversion_positive_and_negative_controls() -> None:
+    """Verify exact positive (`400`-ago & `740`-ago) and 3 mandatory negative controls + infeasible denominator."""
+    reports = run_cross_condition_inversion_benchmark_suite(handover_tick=1024, eval_horizon=32, n_pairs=4, seed=584)
+    by_name = {r.case_name: r for r in reports}
+
+    # Exact disjoint partition invariant across every case
+    for r in reports:
+        assert isinstance(r, CrossConditionInversionReport)
+        assert r.comparable_pairs == r.strict_inversion_count + r.same_order_count
+        assert r.total_pairs == r.comparable_pairs + r.tie_count + r.infeasible_count
+
+    # Positive 1: excitation 400 ticks before handover -> 100% strict inversion, 0 ties/infeas, ident F/F/T/T
+    pos400 = by_name["pos:parallel_fast_slow_delay(exc=400)"]
+    assert pos400.strict_inversion_rate == 1.0
+    assert pos400.strict_inversion_over_all_pairs == 1.0
+    assert pos400.tie_count == 0
+    assert pos400.infeasible_count == 0
+    assert pos400.handover_state_max_diff is not None and pos400.handover_state_max_diff <= 1e-6
+    assert pos400.history_window_max_diff[256] <= 1e-6
+    assert pos400.history_identifiable == {64: False, 256: False, 512: True, 1024: True}
+    assert pos400.public_history_identifiable_inversion_by_window == {64: 0.0, 256: 0.0, 512: 1.0, 1024: 1.0}
+    assert pos400.public_history_identifiable_inversion_rate == 1.0
+    assert pos400.meta["static_prior_sign"] == ["+", "+"]
+    # Half positive-first, half negative-first excitation signs
+    assert sum(1 for s in pos400.meta["excitation_first_signs"] if s > 0) == 2
+    assert sum(1 for s in pos400.meta["excitation_first_signs"] if s < 0) == 2
+
+    # Positive 2: excitation 740 ticks before handover -> 100% strict inversion, ident F/F/F/T (512=False, 1024=True!)
+    pos740 = by_name["pos:parallel_fast_slow_delay(exc=740)"]
+    assert pos740.strict_inversion_rate == 1.0
+    assert pos740.strict_inversion_over_all_pairs == 1.0
+    assert pos740.tie_count == 0
+    assert pos740.infeasible_count == 0
+    assert pos740.handover_state_max_diff is not None and pos740.handover_state_max_diff <= 1e-6
+    assert pos740.history_window_max_diff[512] <= 1e-6
+    assert pos740.history_identifiable == {64: False, 256: False, 512: False, 1024: True}
+    assert pos740.public_history_identifiable_inversion_by_window == {64: 0.0, 256: 0.0, 512: 0.0, 1024: 1.0}
+    assert pos740.public_history_identifiable_inversion_rate == 1.0
+
+    # Negative Control 1: equal_speed_paths (10, 10) -> all ties, 0.0 strict_inversion_rate!
+    neg_eq = by_name["neg:equal_speed_paths(10,10)"]
+    assert neg_eq.strict_inversion_rate == 0.0
+    assert neg_eq.strict_inversion_over_all_pairs == 0.0
+    assert neg_eq.comparable_pairs == 0
+    assert neg_eq.tie_count == neg_eq.total_pairs
+    assert neg_eq.infeasible_count == 0
+
+    # Negative Control 2: no_history_excitation -> physical oracle 1.0, public-history identifiable 0.0 at ALL windows!
+    neg_noexc = by_name["neg:no_history_excitation(2,18_vs_18,2)"]
+    assert neg_noexc.strict_inversion_rate == 1.0  # physical oracle
+    assert neg_noexc.history_identifiable == {64: False, 256: False, 512: False, 1024: False}
+    assert neg_noexc.public_history_identifiable_inversion_rate == 0.0
+    assert all(v == 0.0 for v in neg_noexc.public_history_identifiable_inversion_by_window.values())
+
+    # Negative Control 3: duplicate_condition (cond_A vs cond_A) -> same order on all pairs, 0.0 strict_inversion_rate!
+    neg_dup = by_name["neg:duplicate_condition(2,18_vs_2,18)"]
+    assert neg_dup.strict_inversion_rate == 0.0
+    assert neg_dup.strict_inversion_over_all_pairs == 0.0
+    assert neg_dup.comparable_pairs == neg_dup.total_pairs
+    assert neg_dup.same_order_count == neg_dup.total_pairs
+    assert neg_dup.strict_inversion_count == 0
+
+    # Explicit infeasible denominator test: stuck MV 0 on cond_A makes every move on MV 0 infeasible
+    ba = _build_parallel_delay_condition_batch(n_units=2, delays=(2, 18), handover_tick=0)
+    bb = _build_parallel_delay_condition_batch(n_units=2, delays=(18, 2), handover_tick=0)
+    f_stick0 = FaultSpec.from_single(batch_size=2, ncv=ba.ncv, nmv=ba.nmv, kind="stick", k0=0, dur=64, mv_idx=0)
+    ba_stuck = ba.with_faults(f_stick0)
+    rep_infeas = evaluate_cross_condition_strict_inversion(
+        ba_stuck,
+        reset(ba_stuck, calm=True),
+        bb,
+        reset(bb, calm=True),
+        [(torch.tensor([+1.0, -1.0], dtype=torch.float64), torch.tensor([-1.0, +1.0], dtype=torch.float64))],
+        handover_tick=0,
+        eval_horizon=24,
+        case_name="infeasible_stuck_mv0",
+    )
+    assert rep_infeas.infeasible_count == rep_infeas.total_pairs == 2
+    assert rep_infeas.comparable_pairs == 0
+    assert rep_infeas.strict_inversion_rate == 0.0
+    assert rep_infeas.strict_inversion_over_all_pairs == 0.0
+
+    # Verify table formatting
+    tbl_inv = format_cross_condition_inversion_table(reports)
+    assert "pos:parallel_fast_slow_delay(exc=400)" in tbl_inv
+    assert "neg:no_history_excitation" in tbl_inv
 
 
 # ---------------------------------------------------------------------------
