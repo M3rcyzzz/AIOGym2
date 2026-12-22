@@ -1132,14 +1132,33 @@ class DMCSolver:
             d_clamped: torch.Tensor,
             d_raw: torch.Tensor,
         ) -> tuple[torch.Tensor, torch.Tensor]:
-            # Monotone 1D globalization: combine projected-arc backtracking along the unclamped
-            # Newton ray (prevents near-bound coordinates from collapsing the step) with
-            # safeguarded 1D Newton-bisection on the strictly convex feasible chord (breaks
-            # piecewise-quadratic active-set 2-cycles in 2 evals), with preconditioned projected
-            # gradient fallback whenever neither direction descends.
+            # Monotone 1D globalization: combine exact first-blocking-bound step along the
+            # unclamped Newton ray (prevents geometric-halving Zeno stalls on ill-conditioned
+            # faces), projected-arc backtracking (prevents near-bound coordinates from collapsing
+            # the step), and safeguarded 1D Newton-bisection (breaks piecewise-quadratic 2-cycles),
+            # with preconditioned projected gradient fallback whenever neither direction descends.
             lo_ls, hi_ls = lon[idx_ls], hin[idx_ls]
             best_x = x0_ls.clone()
             best_obj = obj0_ls.clone()
+
+            # 0. Exact feasible step to the first blocking box bound along the unclamped Newton ray
+            step_hi = torch.where(
+                d_raw > 1e-15,
+                (hi_ls - x0_ls).clamp_min(0.0) / d_raw.clamp_min(1e-15),
+                torch.ones_like(d_raw),
+            )
+            step_lo = torch.where(
+                d_raw < -1e-15,
+                (lo_ls - x0_ls).clamp_max(0.0) / d_raw.clamp_max(-1e-15),
+                torch.ones_like(d_raw),
+            )
+            alpha_box = torch.minimum(step_hi, step_lo).amin(-1).clamp(0.0, 1.0)
+            d_box = alpha_box[:, None] * d_raw
+            x_box = torch.minimum(torch.maximum(x0_ls + d_box, lo_ls), hi_ls)
+            obj_box = _steady_obj_grad(idx_ls, x_box)[0]
+            imp_box = (alpha_box > 1e-12) & (obj_box < best_obj)
+            best_x = torch.where(imp_box[:, None], x_box, best_x)
+            best_obj = torch.where(imp_box, obj_box, best_obj)
 
             # 1. Projected-arc geometric backtracking along unclamped Newton ray d_raw
             a_arc = 0.5
@@ -1151,11 +1170,14 @@ class DMCSolver:
                 best_obj = torch.where(imp, obja, best_obj)
                 a_arc *= 0.5
 
-            # 2. Exact 1D safeguarded Newton-bisection along feasible straight chord d_ls
-            d_ls = d_clamped
+            # 2. Exact 1D safeguarded Newton-bisection along the feasible Newton ray (when non-degenerate)
+            #    or clamped straight chord d_clamped
+            g_norm = g0_ls.norm(dim=-1)
+            slope_box = (g0_ls * d_box).sum(-1)
+            use_box = (alpha_box > 1e-9) & (slope_box < -1e-12 * (g_norm * d_box.norm(dim=-1) + 1e-15))
+            d_ls = torch.where(use_box[:, None], d_box, d_clamped)
             slope0 = (g0_ls * d_ls).sum(-1)
             d_norm = d_ls.norm(dim=-1)
-            g_norm = g0_ls.norm(dim=-1)
             bad_dir = slope0 >= -1e-12 * (g_norm * d_norm + 1e-15)
             if bool(bad_dir.any()):
                 hd = H0_ls.diagonal(dim1=-2, dim2=-1).clamp_min(1e-12)
@@ -1199,9 +1221,10 @@ class DMCSolver:
 
             _, _, _, g_best, tol_best, _, _ = _steady_obj_grad(idx_ls, best_x)
             mov_ls = movable[idx_ls]
+            # Include newly hit blocking walls where d_raw pushes outward and gradient is ~0 along the wall
             fix_best = mov_ls & (
-                ((best_x >= hi_ls - 1e-9) & (g_best < -tol_best))
-                | ((best_x <= lo_ls + 1e-9) & (g_best > tol_best))
+                ((best_x >= hi_ls - 1e-9) & ((g_best < -tol_best) | ((g_best <= tol_best) & (d_raw > 1e-12))))
+                | ((best_x <= lo_ls + 1e-9) & ((g_best > tol_best) | ((g_best >= -tol_best) & (d_raw < -1e-12))))
             )
             return best_x, fix_best
 
@@ -1611,6 +1634,7 @@ class DMCSolver:
                 Hx = (H_base @ xc_a.unsqueeze(-1)).squeeze(-1)
                 obj_a = 0.5 * (xc_a * Hx).sum(-1) - (g_base * xc_a).sum(-1)
                 Hc_a, gc_a = H_base, g_base
+                grad_a = Hx - g_base
                 if has_zone and Azn is not None and zln is not None and zhn is not None and zfn is not None and hzn is not None:
                     zln_a, zhn_a, zfn_a, hzn_a = zln[idx_a], zhn[idx_a], zfn[idx_a], hzn[idx_a]
                     if self._use_cuda_f32_gemm and Azn32 is not None:
@@ -1619,36 +1643,45 @@ class DMCSolver:
                     else:
                         Azn_a = Azn[idx_a]
                         pz_a = (Azn_a @ xc_a.unsqueeze(-1)).squeeze(-1)
-                    z_act = ((pz_a < zln_a) | (pz_a > zhn_a)) & zfn_a
-                    z_tgt = torch.where(pz_a < zln_a, zln_a, zhn_a)
-                    z_viol = torch.where(z_act, torch.where(pz_a < zln_a, zln_a - pz_a, pz_a - zhn_a).clamp_min(0.0), torch.zeros_like(pz_a))
-                    # Huber IRLS relaxation on zone violations exceeding per-lag huber_delta * sqrt(zone_weight * ZDT)
+                    z_lo_act = (pz_a < zln_a) & zfn_a
+                    z_hi_act = (pz_a > zhn_a) & zfn_a
+                    z_act = z_lo_act | z_hi_act
+                    z_tgt = torch.where(z_lo_act, zln_a, zhn_a)
+                    z_s = torch.where(
+                        z_lo_act,
+                        pz_a - zln_a,
+                        torch.where(z_hi_act, pz_a - zhn_a, torch.zeros_like(pz_a)),
+                    )
+                    z_viol = z_s.abs()
+                    # Exact semismooth Newton Hessian for Huber zone penalties (quadratic region has
+                    # unit curvature, linear tail has exact zero curvature & constant slope force).
                     if self.huber_delta > 0:
-                        hz = torch.where(
-                            z_viol > hzn_a,
-                            torch.sqrt(hzn_a / z_viol.clamp_min(1e-6)),
-                            torch.ones_like(z_viol),
-                        )
-                        za_w = z_act.double() * hz
                         z_pen = torch.where(
                             z_viol <= hzn_a,
                             0.5 * (z_viol ** 2),
                             hzn_a * (z_viol - 0.5 * hzn_a),
                         )
+                        z_d = torch.clamp(z_s, min=-hzn_a, max=hzn_a) * z_act.double()
+                        z_quad = (z_act & (z_viol <= hzn_a)).double()
+                        z_lin = (z_act & (z_viol > hzn_a)).double()
                     else:
-                        za_w = z_act.double()
                         z_pen = 0.5 * (z_viol ** 2)
+                        z_d = z_s
+                        z_quad = z_act.double()
+                        z_lin = torch.zeros_like(z_quad)
                     obj_a = obj_a + z_pen.sum(-1)
+                    rhs_z = z_quad * z_tgt - z_lin * z_d
                     if self._use_cuda_f32_gemm and Azn32 is not None:
-                        Aa32 = Azn32_a * za_w.float()[:, :, None]
-                        Hc_a = Hc_a + (Aa32.transpose(1, 2) @ Aa32).double()
-                        gc_a = gc_a + (Aa32.transpose(1, 2) @ (z_tgt * za_w).float().unsqueeze(-1)).squeeze(-1).double()
+                        Aq32 = Azn32_a * z_quad.float()[:, :, None]
+                        Hc_a = Hc_a + (Aq32.transpose(1, 2) @ Aq32).double()
+                        gc_a = gc_a + (Azn32_a.transpose(1, 2) @ rhs_z.float().unsqueeze(-1)).squeeze(-1).double()
+                        grad_a = grad_a + (Azn32_a.transpose(1, 2) @ z_d.float().unsqueeze(-1)).squeeze(-1).double()
                     else:
-                        Aa = Azn_a * za_w[:, :, None]
-                        Hc_a = Hc_a + Aa.transpose(1, 2) @ Aa
-                        gc_a = gc_a + (Aa.transpose(1, 2) @ (z_tgt * za_w).unsqueeze(-1)).squeeze(-1)
+                        Aq = Azn_a * z_quad[:, :, None]
+                        Hc_a = Hc_a + Aq.transpose(1, 2) @ Aq
+                        gc_a = gc_a + (Azn_a.transpose(1, 2) @ rhs_z.unsqueeze(-1)).squeeze(-1)
+                        grad_a = grad_a + (Azn_a.transpose(1, 2) @ z_d.unsqueeze(-1)).squeeze(-1)
 
-                grad_a = (Hc_a @ xc_a.unsqueeze(-1)).squeeze(-1) - gc_a
                 h_diag_a = Hc_a.diagonal(dim1=-2, dim2=-1).abs()
                 tol_a = tol_rel * (
                     gc_a.abs().amax(-1, keepdim=True) + (h_diag_a * xc_a.abs()).amax(-1, keepdim=True) + 1.0
@@ -1709,43 +1742,48 @@ class DMCSolver:
                     else:
                         Azn_a = Azn[idx_a]
                         pz_a = (Azn_a @ xc_a.unsqueeze(-1)).squeeze(-1)
-                    z_act = ((pz_a < zln_a) | (pz_a > zhn_a)) & zfn_a
-                    z_tgt = torch.where(pz_a < zln_a, zln_a, zhn_a)
-                    z_viol = torch.where(z_act, torch.where(pz_a < zln_a, zln_a - pz_a, pz_a - zhn_a).clamp_min(0.0), torch.zeros_like(pz_a))
+                    z_lo_act = (pz_a < zln_a) & zfn_a
+                    z_hi_act = (pz_a > zhn_a) & zfn_a
+                    z_act = z_lo_act | z_hi_act
+                    z_tgt = torch.where(z_lo_act, zln_a, zhn_a)
+                    z_s = torch.where(
+                        z_lo_act,
+                        pz_a - zln_a,
+                        torch.where(z_hi_act, pz_a - zhn_a, torch.zeros_like(pz_a)),
+                    )
+                    z_viol = z_s.abs()
                     if self.huber_delta > 0:
-                        hz = torch.where(
-                            z_viol > hzn_a,
-                            torch.sqrt(hzn_a / z_viol.clamp_min(1e-6)),
-                            torch.ones_like(z_viol),
-                        )
-                        za_w = z_act.double() * hz
                         z_pen = torch.where(
                             z_viol <= hzn_a,
                             0.5 * (z_viol ** 2),
                             hzn_a * (z_viol - 0.5 * hzn_a),
                         )
+                        z_d = torch.clamp(z_s, min=-hzn_a, max=hzn_a) * z_act.double()
+                        z_quad = (z_act & (z_viol <= hzn_a)).double()
+                        z_lin = (z_act & (z_viol > hzn_a)).double()
                     else:
-                        za_w = z_act.double()
                         z_pen = 0.5 * (z_viol ** 2)
+                        z_d = z_s
+                        z_quad = z_act.double()
+                        z_lin = torch.zeros_like(z_quad)
                     obj_a = obj_a + z_pen.sum(-1)
-                    w2 = za_w * za_w
-                    z_res = (pz_a - z_tgt) * w2
+                    rhs_z = z_quad * z_tgt - z_lin * z_d
                     if self._use_cuda_f32_gemm and Azn32 is not None:
-                        grad_a = grad_a + (Azn32_a.transpose(1, 2) @ z_res.float().unsqueeze(-1)).squeeze(-1).double()
+                        grad_a = grad_a + (Azn32_a.transpose(1, 2) @ z_d.float().unsqueeze(-1)).squeeze(-1).double()
                         if d_curv is not None and curv_a is not None:
-                            Ad = (Azn32_a @ d_curv.float().unsqueeze(-1)).squeeze(-1).double() * za_w
+                            Ad = (Azn32_a @ d_curv.float().unsqueeze(-1)).squeeze(-1).double() * z_quad
                             curv_a = curv_a + (Ad * Ad).sum(-1)
                         if need_tol and gc_a is not None and h_diag_a is not None:
-                            gc_a = gc_a + (Azn32_a.transpose(1, 2) @ (z_tgt * w2).float().unsqueeze(-1)).squeeze(-1).double()
-                            h_diag_a = h_diag_a + (Azn32_a.square().double() * w2[:, :, None]).sum(dim=1)
+                            gc_a = gc_a + (Azn32_a.transpose(1, 2) @ rhs_z.float().unsqueeze(-1)).squeeze(-1).double()
+                            h_diag_a = h_diag_a + (Azn32_a.square().double() * z_quad[:, :, None]).sum(dim=1)
                     else:
-                        grad_a = grad_a + (Azn_a.transpose(1, 2) @ z_res.unsqueeze(-1)).squeeze(-1)
+                        grad_a = grad_a + (Azn_a.transpose(1, 2) @ z_d.unsqueeze(-1)).squeeze(-1)
                         if d_curv is not None and curv_a is not None:
-                            Ad = (Azn_a @ d_curv.unsqueeze(-1)).squeeze(-1) * za_w
+                            Ad = (Azn_a @ d_curv.unsqueeze(-1)).squeeze(-1) * z_quad
                             curv_a = curv_a + (Ad * Ad).sum(-1)
                         if need_tol and gc_a is not None and h_diag_a is not None:
-                            gc_a = gc_a + (Azn_a.transpose(1, 2) @ (z_tgt * w2).unsqueeze(-1)).squeeze(-1)
-                            h_diag_a = h_diag_a + (Azn_a.square() * w2[:, :, None]).sum(dim=1)
+                            gc_a = gc_a + (Azn_a.transpose(1, 2) @ rhs_z.unsqueeze(-1)).squeeze(-1)
+                            h_diag_a = h_diag_a + (Azn_a.square() * z_quad[:, :, None]).sum(dim=1)
                 tol_a = (
                     tol_rel * (gc_a.abs().amax(-1, keepdim=True) + (h_diag_a.abs() * xc_a.abs()).amax(-1, keepdim=True) + 1.0)
                     if (need_tol and gc_a is not None and h_diag_a is not None)
@@ -1766,6 +1804,25 @@ class DMCSolver:
                 best_x = x0_ls.clone()
                 best_obj = obj0_ls.clone()
 
+                # 0. Exact feasible step to the first blocking box bound along the unclamped Newton ray
+                step_hi = torch.where(
+                    d_raw > 1e-15,
+                    (hi_ls - x0_ls).clamp_min(0.0) / d_raw.clamp_min(1e-15),
+                    torch.ones_like(d_raw),
+                )
+                step_lo = torch.where(
+                    d_raw < -1e-15,
+                    (lo_ls - x0_ls).clamp_max(0.0) / d_raw.clamp_max(-1e-15),
+                    torch.ones_like(d_raw),
+                )
+                alpha_box = torch.minimum(step_hi, step_lo).amin(-1).clamp(0.0, 1.0)
+                d_box = alpha_box[:, None] * d_raw
+                x_box = torch.minimum(torch.maximum(x0_ls + d_box, lo_ls), hi_ls)
+                obj_box = _qp_obj_only(idx_ls, x_box)
+                imp_box = (alpha_box > 1e-12) & (obj_box < best_obj)
+                best_x = torch.where(imp_box[:, None], x_box, best_x)
+                best_obj = torch.where(imp_box, obj_box, best_obj)
+
                 # 1. Projected-arc geometric backtracking along unclamped Newton ray d_raw (matrix-free O(n*m))
                 a_arc = 0.5
                 for _ in range(10):
@@ -1776,11 +1833,14 @@ class DMCSolver:
                     best_obj = torch.where(imp, obja, best_obj)
                     a_arc *= 0.5
 
-                # 2. Exact 1D safeguarded Newton-bisection along feasible straight chord d_ls (matrix-free O(n*m))
-                d_ls = d_clamped
+                # 2. Exact 1D safeguarded Newton-bisection along feasible Newton ray (when non-degenerate)
+                #    or clamped straight chord d_clamped (matrix-free O(n*m))
+                g_norm = g0_ls.norm(dim=-1)
+                slope_box = (g0_ls * d_box).sum(-1)
+                use_box = (alpha_box > 1e-9) & (slope_box < -1e-12 * (g_norm * d_box.norm(dim=-1) + 1e-15))
+                d_ls = torch.where(use_box[:, None], d_box, d_clamped)
                 slope0 = (g0_ls * d_ls).sum(-1)
                 d_norm = d_ls.norm(dim=-1)
-                g_norm = g0_ls.norm(dim=-1)
                 bad_dir = slope0 >= -1e-12 * (g_norm * d_norm + 1e-15)
                 if bool(bad_dir.any()):
                     hd = H0_ls.diagonal(dim1=-2, dim2=-1).clamp_min(1e-12)
@@ -1827,8 +1887,8 @@ class DMCSolver:
                 assert tol_best is not None
                 mov_ls = movable[idx_ls]
                 fix_best = mov_ls & (
-                    ((best_x >= hi_ls - 1e-9) & (g_best < -tol_best))
-                    | ((best_x <= lo_ls + 1e-9) & (g_best > tol_best))
+                    ((best_x >= hi_ls - 1e-9) & ((g_best < -tol_best) | ((g_best <= tol_best) & (d_raw > 1e-12))))
+                    | ((best_x <= lo_ls + 1e-9) & ((g_best > tol_best) | ((g_best >= -tol_best) & (d_raw < -1e-12))))
                 )
                 return best_x, fix_best
 

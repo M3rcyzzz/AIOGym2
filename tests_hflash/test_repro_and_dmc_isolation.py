@@ -1076,3 +1076,98 @@ def test_266_dmc_solver_per_unit_horizon_and_move_suppression_parity():
     finally:
         torch.set_num_threads(prev_threads)
 
+
+def test_dmc_blocking_bound_no_zeno_stall_and_huber_semismooth_newton_convergence():
+    """Regression for Hflash CI Linux Py3.12 failure:
+    1) Ill-conditioned steady-layer faces must hit the first blocking box bound directly via
+       `alpha_box` without geometric-halving Zeno stalls (stable across ±1e-7 perturbations).
+    2) Dynamic QP Huber zone tails must converge via exact semismooth Newton curvature rather
+       than slow linear IRLS iterations, preserving exact KKT optimality and batch isolation.
+    """
+    # 1. Near-rank-1 ill-conditioned steady problem matching shift-12x5 unit 20 geometry (cond ~ 7e5)
+    G_base = torch.tensor(
+        [
+            [8.1085, 1.3944, 1.4202, 16.4310, 5.4477],
+            [5.4960, 0.9460, 0.9132, 11.7760, 3.6512],
+            [2.3382, 0.4254, 0.4390, 5.2957, 1.6419],
+            [15.8790, 2.7332, 2.7818, 34.0220, 10.0950],
+            [5.4707, 0.8911, 0.9589, 11.7280, 3.6784],
+            [-0.079558, -0.024391, 0.0, 0.0, 0.17021],
+            [0.025797, 0.029785, -0.0068467, 0.0, 0.11264],
+        ],
+        dtype=torch.float64,
+    )
+    yf_base = torch.tensor([14.5, 9.8, 4.3, 28.6, 9.9, 0.35, -0.45], dtype=torch.float64)
+    trk = torch.tensor([[1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0]], dtype=torch.float64)
+    zon = 1.0 - trk
+    o_cv = torch.ones(1, 7, dtype=torch.float64)
+    o_mv = torch.ones(1, 5, dtype=torch.float64)
+    lo_u = torch.tensor([[-2.50815, -29.7733, -22.96101, -4.64849, -10.76915]], dtype=torch.float64)
+    hi_u = torch.tensor([[5.54518, 8.00292, 18.94067, 1.53406, 7.74767]], dtype=torch.float64)
+    z_lo = torch.full((1, 7), -0.25, dtype=torch.float64)
+    z_hi = torch.full((1, 7), 0.25, dtype=torch.float64)
+
+    for eps in (0.0, 1e-7, -1e-7, 1e-6, -1e-6):
+        S = torch.zeros(1, 3, 7, 5, dtype=torch.float64)
+        S[:, 1:] = G_base * (1.0 + eps)
+        sol = DMCSolver(S, horizon=2, zone_backoff=0.0, steady_iters=6, steady_retry_iters=18, on_unconverged="raise")
+        yf = yf_base.view(1, 1, 7).expand(1, 2, 7).clone()
+        sol._steady_targets(yf, 0.0 * o_cv, trk, zon, o_cv, o_cv, z_lo, z_hi, lo_u, hi_u, o_mv)
+        assert bool(sol.last_steady_converged.all())
+        assert int(sol.last_steady_iters.max().item()) <= 8
+        assert float(sol.last_steady_kkt_residual.max().item()) < 1e-9
+
+    # 2. Dynamic QP deep in Huber linear tail: exact semismooth Newton converges rapidly (< 8 iters) & batch-isolated
+    H = 12
+    S_hub = torch.zeros(2, H + 1, 3, 2, dtype=torch.float64)
+    G_hub = torch.tensor([[1.8, -0.9], [0.6, 1.4], [-2.5, 1.9]], dtype=torch.float64)
+    for t in range(1, H + 1):
+        S_hub[:, t] = G_hub * (1.0 - 0.55 ** t)
+    yf_hub = torch.stack(
+        [
+            torch.tensor([[2.0, -1.5, 45.0]], dtype=torch.float64).expand(H, 3),
+            torch.tensor([[0.1, -0.2, 0.0]], dtype=torch.float64).expand(H, 3),
+        ],
+        dim=0,
+    )
+    trk_h = torch.tensor([[1.0, 1.0, 0.0]] * 2, dtype=torch.float64)
+    zon_h = 1.0 - trk_h
+    o3 = torch.ones(2, 3, dtype=torch.float64)
+    o2 = torch.ones(2, 2, dtype=torch.float64)
+    sol_b = DMCSolver(
+        S_hub, horizon=H, use_steady_layer=False, zone_backoff=0.0, huber_delta=3.0, qp_iters=8, qp_retry_iters=16, on_unconverged="raise"
+    )
+    u_b = sol_b.solve(
+        yf_hub,
+        y_target=0.0 * o3,
+        cv_is_tracked=trk_h,
+        cv_is_zone=zon_h,
+        cv_priority=o3,
+        cv_mask=o3,
+        z_lo=-1.0 * o3,
+        z_hi=1.0 * o3,
+        u_lo_rel=-6.0 * o2,
+        u_hi_rel=6.0 * o2,
+        mv_mask=o2,
+    )
+    assert bool(sol_b.last_qp_converged.all())
+    assert int(sol_b.last_qp_iters.max().item()) <= 8
+    assert float(sol_b.last_qp_kkt_residual.max().item()) < 1e-9
+
+    sol_0 = DMCSolver(
+        S_hub[:1], horizon=H, use_steady_layer=False, zone_backoff=0.0, huber_delta=3.0, qp_iters=8, qp_retry_iters=16, on_unconverged="raise"
+    )
+    u_0 = sol_0.solve(
+        yf_hub[:1],
+        y_target=0.0 * o3[:1],
+        cv_is_tracked=trk_h[:1],
+        cv_is_zone=zon_h[:1],
+        cv_priority=o3[:1],
+        cv_mask=o3[:1],
+        z_lo=-1.0 * o3[:1],
+        z_hi=1.0 * o3[:1],
+        u_lo_rel=-6.0 * o2[:1],
+        u_hi_rel=6.0 * o2[:1],
+        mv_mask=o2[:1],
+    )
+    assert float((u_b[0] - u_0[0]).abs().max().item()) < 1e-12
