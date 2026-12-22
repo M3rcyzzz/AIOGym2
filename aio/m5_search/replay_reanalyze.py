@@ -1,0 +1,1215 @@
+"""Off-Policy Prioritized Replay Buffer & Periodic Reanalyze for M.5 Fork Search Distillation.
+
+Stores compact CPU-side causal fork records (`SearchReplayItem`) produced by real-Hflash
+Sampled-MuZero fork search, supports domain-balanced prioritized sampling grouped by
+compatible `(ncv, nmv)` plant shapes (zero padding waste on GPU), exact causal prefix
+reconstruction with configurable gradient tail (`prefix_grad_len`), and periodic
+vectorized Reanalyze from frozen 1-unit `(ProcessBatch, SimState)` snapshots under the
+latest policy & TwoHot value head.
+
+Training/simulation-only module (ZERO deploy imports or deploy-controller dependencies!).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field, fields, is_dataclass, replace as dc_replace
+import copy
+import inspect
+import math
+import random
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Sequence, Union
+
+import numpy as np
+import torch
+
+from aio.m4.core_v5 import M5Policy, M5State
+from aio.m4.obs_v2 import (
+    ObsV2State,
+    ObsV2Step,
+    init_obs_v2_state,
+    stack_obs_v2_steps,
+)
+from hflash.core.types import ProcessBatch, SimState
+from hflash.wiring import concat_sim_states, concat_wired_batches
+
+if TYPE_CHECKING:
+    from aio.m5_search.fork_search import ForkSearchResult, SearchConfig
+    from aio.m5_search.twohot_critic import SymlogTwoHotValueHead
+
+_NEXT_REPLAY_ITEM_ID: int = 1
+
+
+def _alloc_item_id() -> int:
+    global _NEXT_REPLAY_ITEM_ID
+    iid = _NEXT_REPLAY_ITEM_ID
+    _NEXT_REPLAY_ITEM_ID += 1
+    return iid
+
+
+# ==============================================================================
+# Pure-Tensor ObsV2Step / ObsV2State / M5State Manipulation Helpers
+# ==============================================================================
+def select_obs_v2_step(
+    step: ObsV2Step,
+    idx: Union[int, Sequence[int], torch.Tensor],
+    *,
+    device: Optional[Union[str, torch.device]] = None,
+) -> ObsV2Step:
+    """Slice batch indices from an `ObsV2Step` into a detached contiguous clone."""
+    if isinstance(idx, int):
+        idx_t = torch.tensor([idx], device=step.cv_feat.device, dtype=torch.long)
+    elif isinstance(idx, torch.Tensor):
+        idx_t = idx.to(device=step.cv_feat.device, dtype=torch.long)
+        if idx_t.ndim == 0:
+            idx_t = idx_t.unsqueeze(0)
+    else:
+        idx_t = torch.tensor([int(i) for i in idx], device=step.cv_feat.device, dtype=torch.long)
+
+    target_dev = torch.device(device) if device is not None else step.cv_feat.device
+    return ObsV2Step(
+        cv_feat=step.cv_feat.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+        mv_feat=step.mv_feat.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+        dy_innov=step.dy_innov.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+        d2y_innov=step.d2y_innov.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+        du_innov=step.du_innov.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+        cv_mask=step.cv_mask.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+        mv_mask=step.mv_mask.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+        is_dv=step.is_dv.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+        is_flat=step.is_flat.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+        err_eff=step.err_eff.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+        viol_lo=step.viol_lo.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+        viol_hi=step.viol_hi.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+        log_stiff=step.log_stiff.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+        cv_weight=step.cv_weight.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+        mv_auth=step.mv_auth.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+    )
+
+
+def obs_v2_step_to_cpu(step: ObsV2Step) -> ObsV2Step:
+    """Return a detached float32 CPU copy of `step`."""
+    return ObsV2Step(
+        cv_feat=step.cv_feat.detach().to(device="cpu", dtype=torch.float32).clone(),
+        mv_feat=step.mv_feat.detach().to(device="cpu", dtype=torch.float32).clone(),
+        dy_innov=step.dy_innov.detach().to(device="cpu", dtype=torch.float32).clone(),
+        d2y_innov=step.d2y_innov.detach().to(device="cpu", dtype=torch.float32).clone(),
+        du_innov=step.du_innov.detach().to(device="cpu", dtype=torch.float32).clone(),
+        cv_mask=step.cv_mask.detach().to(device="cpu", dtype=torch.float32).clone(),
+        mv_mask=step.mv_mask.detach().to(device="cpu", dtype=torch.float32).clone(),
+        is_dv=step.is_dv.detach().to(device="cpu", dtype=torch.float32).clone(),
+        is_flat=step.is_flat.detach().to(device="cpu", dtype=torch.float32).clone(),
+        err_eff=step.err_eff.detach().to(device="cpu", dtype=torch.float32).clone(),
+        viol_lo=step.viol_lo.detach().to(device="cpu", dtype=torch.float32).clone(),
+        viol_hi=step.viol_hi.detach().to(device="cpu", dtype=torch.float32).clone(),
+        log_stiff=step.log_stiff.detach().to(device="cpu", dtype=torch.float32).clone(),
+        cv_weight=step.cv_weight.detach().to(device="cpu", dtype=torch.float32).clone(),
+        mv_auth=step.mv_auth.detach().to(device="cpu", dtype=torch.float32).clone(),
+    )
+
+
+def cat_obs_v2_steps(steps: Sequence[ObsV2Step], device: Union[str, torch.device]) -> ObsV2Step:
+    """Concatenate a sequence of `ObsV2Step` objects along batch dim 0 on `device`."""
+    dev = torch.device(device)
+    return ObsV2Step(
+        cv_feat=torch.cat([s.cv_feat for s in steps], dim=0).to(device=dev, dtype=torch.float32),
+        mv_feat=torch.cat([s.mv_feat for s in steps], dim=0).to(device=dev, dtype=torch.float32),
+        dy_innov=torch.cat([s.dy_innov for s in steps], dim=0).to(device=dev, dtype=torch.float32),
+        d2y_innov=torch.cat([s.d2y_innov for s in steps], dim=0).to(device=dev, dtype=torch.float32),
+        du_innov=torch.cat([s.du_innov for s in steps], dim=0).to(device=dev, dtype=torch.float32),
+        cv_mask=torch.cat([s.cv_mask for s in steps], dim=0).to(device=dev, dtype=torch.float32),
+        mv_mask=torch.cat([s.mv_mask for s in steps], dim=0).to(device=dev, dtype=torch.float32),
+        is_dv=torch.cat([s.is_dv for s in steps], dim=0).to(device=dev, dtype=torch.float32),
+        is_flat=torch.cat([s.is_flat for s in steps], dim=0).to(device=dev, dtype=torch.float32),
+        err_eff=torch.cat([s.err_eff for s in steps], dim=0).to(device=dev, dtype=torch.float32),
+        viol_lo=torch.cat([s.viol_lo for s in steps], dim=0).to(device=dev, dtype=torch.float32),
+        viol_hi=torch.cat([s.viol_hi for s in steps], dim=0).to(device=dev, dtype=torch.float32),
+        log_stiff=torch.cat([s.log_stiff for s in steps], dim=0).to(device=dev, dtype=torch.float32),
+        cv_weight=torch.cat([s.cv_weight for s in steps], dim=0).to(device=dev, dtype=torch.float32),
+        mv_auth=torch.cat([s.mv_auth for s in steps], dim=0).to(device=dev, dtype=torch.float32),
+    )
+
+
+def select_obs_v2_state(
+    st: ObsV2State,
+    idx: Union[int, Sequence[int], torch.Tensor],
+    *,
+    device: Optional[Union[str, torch.device]] = None,
+) -> ObsV2State:
+    """Slice batch indices from an `ObsV2State` into a detached contiguous clone."""
+    if isinstance(idx, int):
+        idx_t = torch.tensor([idx], device=st.prev_cv.device, dtype=torch.long)
+    elif isinstance(idx, torch.Tensor):
+        idx_t = idx.to(device=st.prev_cv.device, dtype=torch.long)
+        if idx_t.ndim == 0:
+            idx_t = idx_t.unsqueeze(0)
+    else:
+        idx_t = torch.tensor([int(i) for i in idx], device=st.prev_cv.device, dtype=torch.long)
+
+    target_dev = torch.device(device) if device is not None else st.prev_cv.device
+    return ObsV2State(
+        prev_cv=st.prev_cv.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+        prev_cv_valid=st.prev_cv_valid.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+        prev_ref=st.prev_ref.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+        prev_dy_tol=st.prev_dy_tol.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+        prev_dy_valid=st.prev_dy_valid.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+        flat_run=st.flat_run.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+        prev_mv_acc=st.prev_mv_acc.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+        prev_mv_valid=st.prev_mv_valid.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+        act_slip_ema=st.act_slip_ema.index_select(0, idx_t).detach().to(device=target_dev, dtype=torch.float32).clone(),
+    )
+
+
+def obs_v2_state_to(st: ObsV2State, device: Union[str, torch.device]) -> ObsV2State:
+    dev = torch.device(device)
+    return ObsV2State(
+        prev_cv=st.prev_cv.detach().to(device=dev, dtype=torch.float32).clone(),
+        prev_cv_valid=st.prev_cv_valid.detach().to(device=dev, dtype=torch.float32).clone(),
+        prev_ref=st.prev_ref.detach().to(device=dev, dtype=torch.float32).clone(),
+        prev_dy_tol=st.prev_dy_tol.detach().to(device=dev, dtype=torch.float32).clone(),
+        prev_dy_valid=st.prev_dy_valid.detach().to(device=dev, dtype=torch.float32).clone(),
+        flat_run=st.flat_run.detach().to(device=dev, dtype=torch.float32).clone(),
+        prev_mv_acc=st.prev_mv_acc.detach().to(device=dev, dtype=torch.float32).clone(),
+        prev_mv_valid=st.prev_mv_valid.detach().to(device=dev, dtype=torch.float32).clone(),
+        act_slip_ema=st.act_slip_ema.detach().to(device=dev, dtype=torch.float32).clone(),
+    )
+
+
+def cat_obs_v2_states(states: Sequence[ObsV2State], device: Union[str, torch.device]) -> ObsV2State:
+    dev = torch.device(device)
+    return ObsV2State(
+        prev_cv=torch.cat([s.prev_cv for s in states], dim=0).to(device=dev, dtype=torch.float32),
+        prev_cv_valid=torch.cat([s.prev_cv_valid for s in states], dim=0).to(device=dev, dtype=torch.float32),
+        prev_ref=torch.cat([s.prev_ref for s in states], dim=0).to(device=dev, dtype=torch.float32),
+        prev_dy_tol=torch.cat([s.prev_dy_tol for s in states], dim=0).to(device=dev, dtype=torch.float32),
+        prev_dy_valid=torch.cat([s.prev_dy_valid for s in states], dim=0).to(device=dev, dtype=torch.float32),
+        flat_run=torch.cat([s.flat_run for s in states], dim=0).to(device=dev, dtype=torch.float32),
+        prev_mv_acc=torch.cat([s.prev_mv_acc for s in states], dim=0).to(device=dev, dtype=torch.float32),
+        prev_mv_valid=torch.cat([s.prev_mv_valid for s in states], dim=0).to(device=dev, dtype=torch.float32),
+        act_slip_ema=torch.cat([s.act_slip_ema for s in states], dim=0).to(device=dev, dtype=torch.float32),
+    )
+
+
+def _select_m5_state_unit(st: M5State, unit_idx: int) -> M5State:
+    out = st.detach().slice_batch(slice(unit_idx, unit_idx + 1)).clone()
+    out.cached_edge_proj = None
+    return out
+
+
+# ==============================================================================
+# Replay Record (`SearchReplayItem`)
+# ==============================================================================
+@dataclass
+class SearchReplayItem:
+    """Compact per-unit CPU replay record from a real-Hflash fork search decision.
+
+    Stores:
+      - Causal pure-public observation tail `obs_prefix` (`0 .. t_f - 1`, capped to compact window)
+        and exact fork observation `obs_v2_at_fork` so ANY future policy version can reconstruct
+        its exact gauge-consistent `M5State` with zero state staleness.
+      - Causal prefix execution & observation traces (`prefix_exec_actions`, `prefix_true_obs_y`,
+        `prefix_valid_cv`) for exact belief-set Reanalyze.
+      - Fork search outputs (`cand_actions_t0`, `cand_weights`, `sample_confidence`, `target_value`,
+        `elite_macro`, `orig_q`, `best_q`, `improvement_over_orig`).
+      - Optional frozen 1-unit CPU `(plant_batch_unit, sim_state_unit, obs_state_unit)` snapshot
+        enabling vectorized Reanalyze under improved future policies & value heads.
+    """
+
+    obs_prefix: list[ObsV2Step]
+    obs_v2_at_fork: ObsV2Step
+    prefix_exec_actions: torch.Tensor
+    prefix_true_obs_y: torch.Tensor
+    prefix_valid_cv: torch.Tensor
+    prior: torch.Tensor
+    dt: float
+    auth_mask: torch.Tensor
+    cand_actions_t0: torch.Tensor
+    cand_weights: torch.Tensor
+    sample_confidence: float
+    target_value: float
+    elite_macro: torch.Tensor
+    orig_q: float
+    best_q: float
+    improvement_over_orig: float
+    plant_batch_unit: Optional[ProcessBatch] = None
+    sim_state_unit: Optional[SimState] = None
+    obs_state_unit: Optional[ObsV2State] = None
+    prev_req_unit: Optional[torch.Tensor] = None
+    fork_tick: int = 0
+    unpaired_obs: bool = False
+    domain: str = "hflash_linear"
+    family: str = "standard_v2"
+    shape: str = "12x5"
+    prior_mode: str = "full"
+    created_iter: int = 0
+    reanalyzed_iter: int = 0
+    wired: bool = False
+    guard_mode: str = "adaptive_fast"
+    reanalyze_count: int = 0
+    item_id: int = field(default_factory=_alloc_item_id)
+
+    def __post_init__(self) -> None:
+        self.obs_v2_at_fork = obs_v2_step_to_cpu(self.obs_v2_at_fork)
+        if self.obs_v2_at_fork.cv_feat.ndim == 2:
+            self.obs_v2_at_fork = ObsV2Step(
+                cv_feat=self.obs_v2_at_fork.cv_feat.unsqueeze(0),
+                mv_feat=self.obs_v2_at_fork.mv_feat.unsqueeze(0),
+                dy_innov=self.obs_v2_at_fork.dy_innov.unsqueeze(0),
+                d2y_innov=self.obs_v2_at_fork.d2y_innov.unsqueeze(0),
+                du_innov=self.obs_v2_at_fork.du_innov.unsqueeze(0),
+                cv_mask=self.obs_v2_at_fork.cv_mask.unsqueeze(0),
+                mv_mask=self.obs_v2_at_fork.mv_mask.unsqueeze(0),
+                is_dv=self.obs_v2_at_fork.is_dv.unsqueeze(0),
+                is_flat=self.obs_v2_at_fork.is_flat.unsqueeze(0),
+                err_eff=self.obs_v2_at_fork.err_eff.unsqueeze(0),
+                viol_lo=self.obs_v2_at_fork.viol_lo.unsqueeze(0),
+                viol_hi=self.obs_v2_at_fork.viol_hi.unsqueeze(0),
+                log_stiff=self.obs_v2_at_fork.log_stiff.unsqueeze(0),
+                cv_weight=self.obs_v2_at_fork.cv_weight.unsqueeze(0),
+                mv_auth=self.obs_v2_at_fork.mv_auth.unsqueeze(0),
+            )
+
+        norm_prefix: list[ObsV2Step] = []
+        for s in self.obs_prefix:
+            sc = obs_v2_step_to_cpu(s)
+            if sc.cv_feat.ndim == 2:
+                sc = ObsV2Step(
+                    cv_feat=sc.cv_feat.unsqueeze(0),
+                    mv_feat=sc.mv_feat.unsqueeze(0),
+                    dy_innov=sc.dy_innov.unsqueeze(0),
+                    d2y_innov=sc.d2y_innov.unsqueeze(0),
+                    du_innov=sc.du_innov.unsqueeze(0),
+                    cv_mask=sc.cv_mask.unsqueeze(0),
+                    mv_mask=sc.mv_mask.unsqueeze(0),
+                    is_dv=sc.is_dv.unsqueeze(0),
+                    is_flat=sc.is_flat.unsqueeze(0),
+                    err_eff=sc.err_eff.unsqueeze(0),
+                    viol_lo=sc.viol_lo.unsqueeze(0),
+                    viol_hi=sc.viol_hi.unsqueeze(0),
+                    log_stiff=sc.log_stiff.unsqueeze(0),
+                    cv_weight=sc.cv_weight.unsqueeze(0),
+                    mv_auth=sc.mv_auth.unsqueeze(0),
+                )
+            norm_prefix.append(sc)
+        self.obs_prefix = norm_prefix
+
+        ncv = self.ncv
+        nmv = self.nmv
+
+        pr = self.prior.detach().to(device="cpu", dtype=torch.float32)
+        if pr.ndim == 4 and pr.shape[0] == 1:
+            pr = pr.squeeze(0)
+        self.prior = pr.contiguous()
+
+        am = self.auth_mask.detach().to(device="cpu", dtype=torch.bool)
+        if am.ndim == 2 and am.shape[0] == 1:
+            am = am.squeeze(0)
+        self.auth_mask = am.reshape(nmv).contiguous()
+
+        self.prefix_exec_actions = self.prefix_exec_actions.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        if self.prefix_exec_actions.ndim == 3 and self.prefix_exec_actions.shape[0] == 1:
+            self.prefix_exec_actions = self.prefix_exec_actions.squeeze(0)
+        self.prefix_true_obs_y = self.prefix_true_obs_y.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        if self.prefix_true_obs_y.ndim == 3 and self.prefix_true_obs_y.shape[0] == 1:
+            self.prefix_true_obs_y = self.prefix_true_obs_y.squeeze(0)
+        self.prefix_valid_cv = self.prefix_valid_cv.detach().to(device="cpu", dtype=torch.bool).contiguous()
+        if self.prefix_valid_cv.ndim == 3 and self.prefix_valid_cv.shape[0] == 1:
+            self.prefix_valid_cv = self.prefix_valid_cv.squeeze(0)
+
+        self.cand_actions_t0 = self.cand_actions_t0.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        self.cand_weights = self.cand_weights.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        self.elite_macro = self.elite_macro.detach().to(device="cpu", dtype=torch.float32).contiguous()
+
+        if self.prev_req_unit is None:
+            self.prev_req_unit = torch.zeros((nmv,), dtype=torch.float32)
+        else:
+            prq = self.prev_req_unit.detach().to(device="cpu", dtype=torch.float32)
+            if prq.ndim == 2 and prq.shape[0] == 1:
+                prq = prq.squeeze(0)
+            self.prev_req_unit = prq.reshape(nmv).contiguous()
+
+        if self.obs_state_unit is not None:
+            self.obs_state_unit = obs_v2_state_to(self.obs_state_unit, "cpu")
+
+        self.dt = float(self.dt)
+        self.sample_confidence = float(self.sample_confidence) if math.isfinite(float(self.sample_confidence)) else 0.0
+        self.target_value = float(self.target_value) if math.isfinite(float(self.target_value)) else 0.0
+        self.orig_q = float(self.orig_q) if math.isfinite(float(self.orig_q)) else 0.0
+        self.best_q = float(self.best_q) if math.isfinite(float(self.best_q)) else 0.0
+        self.improvement_over_orig = (
+            float(self.improvement_over_orig) if math.isfinite(float(self.improvement_over_orig)) else 0.0
+        )
+        self.fork_tick = int(self.fork_tick)
+        self.unpaired_obs = bool(self.unpaired_obs)
+        self.created_iter = int(self.created_iter)
+        self.reanalyzed_iter = int(self.reanalyzed_iter)
+        self.wired = bool(self.wired)
+        self.reanalyze_count = int(self.reanalyze_count)
+        if self.plant_batch_unit is not None and self.plant_batch_unit.wiring_spec is not None:
+            self.wired = True
+
+    @property
+    def ncv(self) -> int:
+        return int(self.obs_v2_at_fork.cv_feat.shape[-2])
+
+    @property
+    def nmv(self) -> int:
+        return int(self.obs_v2_at_fork.mv_feat.shape[-2])
+
+    @property
+    def shape_key(self) -> tuple[int, int]:
+        return (self.ncv, self.nmv)
+
+    @property
+    def prefix_len(self) -> int:
+        return len(self.obs_prefix)
+
+    @property
+    def has_reanalyze_snapshot(self) -> bool:
+        return (self.plant_batch_unit is not None) and (self.sim_state_unit is not None)
+
+    @property
+    def domain_bucket(self) -> tuple[str, str, bool]:
+        """Fine-grained domain bucket for balanced sampling & eviction."""
+        return (self.domain, self.shape, self.prior_mode == "none")
+
+    def reanalyze_compat_key(self) -> tuple[Any, ...]:
+        """Exact structural key guaranteeing safe vectorized `ProcessBatch` + `SimState` concat."""
+        if not self.has_reanalyze_snapshot:
+            return ("no_snapshot", self.ncv, self.nmv)
+        b = self.plant_batch_unit
+        s = self.sim_state_unit
+        assert b is not None and s is not None
+        opt_sig = tuple(getattr(s, f.name) is not None for f in fields(SimState))
+        mx_w = int(s.mx.shape[1]) if s.mx.ndim >= 2 else 0
+        c_keys = tuple(sorted(b.c.keys()))
+        has_mech = len(b.mech_groups) > 0
+        return (
+            int(b.ncv),
+            int(b.nmv),
+            int(b.nd),
+            int(b.nq),
+            int(b.nseg),
+            int(b.dmax),
+            tuple(b.P.shape[1:]),
+            tuple(b.T.shape[1:]),
+            bool(b.wiring_spec is not None),
+            bool(self.unpaired_obs),
+            int(self.fork_tick),
+            str(self.guard_mode),
+            mx_w,
+            opt_sig,
+            c_keys,
+            has_mech,
+            self.obs_state_unit is not None,
+            int(len(self.obs_prefix)),
+            int(self.prefix_exec_actions.shape[0]),
+            int(self.elite_macro.shape[0]),
+        )
+
+
+# ==============================================================================
+# Exact Causal Prefix Reconstruction (Detached & Differentiable Tail)
+# ==============================================================================
+@torch.no_grad()
+def reconstruct_m5_states_for_items(
+    policy: M5Policy,
+    items: Sequence[SearchReplayItem],
+    *,
+    device: Union[str, torch.device],
+    use_bf16: bool = False,
+) -> list[M5State]:
+    """Reconstruct exact zero-staleness `M5State` at fork tick `t_f` (BEFORE stepping `t_f`).
+
+    Groups items by `(ncv, nmv, len(obs_prefix))` so prefix replays run fully vectorized
+    through `policy.forward_sequence` under `torch.no_grad()`.
+    """
+    if not items:
+        return []
+    dev = torch.device(device)
+    ac_type = dev.type if dev.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
+    ac_enabled = bool(use_bf16 and dev.type == "cuda")
+
+    out_states: list[Optional[M5State]] = [None] * len(items)
+    groups: dict[tuple[int, int, int], list[int]] = {}
+    for idx, it in enumerate(items):
+        plen = len(it.obs_prefix)
+        if plen <= 0:
+            out_states[idx] = policy.init_state(1, it.ncv, it.nmv, device=dev)
+        else:
+            groups.setdefault((it.ncv, it.nmv, plen), []).append(idx)
+
+    if groups:
+        was_training = policy.training
+        policy.eval()
+        try:
+            for (ncv, nmv, plen), idxs in groups.items():
+                seqs = [stack_obs_v2_steps(items[i].obs_prefix, dim=1) for i in idxs]
+                obs_seq_b = cat_obs_v2_steps(seqs, device=dev)
+                prior_b = torch.stack([items[i].prior for i in idxs], dim=0).to(device=dev, dtype=torch.float32)
+                dt_b = torch.tensor([items[i].dt for i in idxs], device=dev, dtype=torch.float32)
+                init_st = policy.init_state(len(idxs), ncv, nmv, device=dev)
+                with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                    _mu_pre, _ls_pre, end_st = policy.forward_sequence(
+                        obs_seq_b,
+                        prior_b,
+                        dt_b,
+                        init_state=init_st,
+                    )
+                for loc_j, orig_i in enumerate(idxs):
+                    out_states[orig_i] = _select_m5_state_unit(end_st, loc_j)
+        finally:
+            policy.train(was_training)
+
+    final_states = [st for st in out_states if st is not None]
+    assert len(final_states) == len(items)
+    return final_states
+
+
+def forward_items_with_prefix_grad(
+    policy: M5Policy,
+    items: Sequence[SearchReplayItem],
+    *,
+    device: Union[str, torch.device],
+    use_bf16: bool = False,
+    prefix_grad_len: int = 16,
+) -> list[tuple[list[int], torch.Tensor, M5State, ObsV2Step]]:
+    """Replay causal prefixes with detached warmup + differentiable tail through `obs_v2_at_fork`.
+
+    All `items` MUST share the same `(ncv, nmv)` shape.
+    For each item with prefix length `L`:
+      - Early prefix `0 .. L - g - 1` (`g = min(L, prefix_grad_len)`) runs under `torch.no_grad()`
+        to produce an exact, gauge-consistent detached `M5State` at `t_f - g`.
+      - Differentiable tail `obs_prefix[L - g :] + [obs_v2_at_fork]` (length `g + 1`) runs
+        WITH gradients enabled through `policy.forward_sequence`, so temporal, channel,
+        pair-memory, Transformer, AxialPairMix, and readout parameters ALL receive gradient
+        from the fork-tick prediction!
+
+    Returns:
+        List of subgroup tuples `(item_indices, mu_fork, st_after_fork, obs_fork_batched)`
+        where every subgroup shares exact `(g_len, has_ctx, tick % refresh)` alignment.
+    """
+    if not items:
+        return []
+    ncv = items[0].ncv
+    nmv = items[0].nmv
+    for it in items[1:]:
+        if (it.ncv, it.nmv) != (ncv, nmv):
+            raise ValueError(
+                f"forward_items_with_prefix_grad requires homogeneous (ncv, nmv); "
+                f"expected {(ncv, nmv)}, got {(it.ncv, it.nmv)}"
+            )
+
+    dev = torch.device(device)
+    ac_type = dev.type if dev.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
+    ac_enabled = bool(use_bf16 and dev.type == "cuda")
+    p_grad = max(0, int(prefix_grad_len))
+    refresh_cadence = max(1, int(policy.cfg.refresh))
+
+    # 1. Detached early-prefix warmup grouped by early length `e_i`
+    st_before_grad: list[Optional[M5State]] = [None] * len(items)
+    early_groups: dict[int, list[int]] = {}
+    grad_lens: list[int] = [0] * len(items)
+
+    for idx, it in enumerate(items):
+        l_pre = len(it.obs_prefix)
+        g_i = min(l_pre, p_grad)
+        e_i = l_pre - g_i
+        grad_lens[idx] = g_i
+        if e_i <= 0:
+            st_before_grad[idx] = policy.init_state(1, ncv, nmv, device=dev)
+        else:
+            early_groups.setdefault(e_i, []).append(idx)
+
+    if early_groups:
+        with torch.no_grad():
+            for e_len, idxs in early_groups.items():
+                seqs = [stack_obs_v2_steps(items[i].obs_prefix[:e_len], dim=1) for i in idxs]
+                obs_seq_e = cat_obs_v2_steps(seqs, device=dev)
+                prior_e = torch.stack([items[i].prior for i in idxs], dim=0).to(device=dev, dtype=torch.float32)
+                dt_e = torch.tensor([items[i].dt for i in idxs], device=dev, dtype=torch.float32)
+                init_st_e = policy.init_state(len(idxs), ncv, nmv, device=dev)
+                with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                    _mu_e, _ls_e, end_st_e = policy.forward_sequence(
+                        obs_seq_e,
+                        prior_e,
+                        dt_e,
+                        init_state=init_st_e,
+                    )
+                for loc_j, orig_i in enumerate(idxs):
+                    st_before_grad[orig_i] = _select_m5_state_unit(end_st_e, loc_j)
+
+    # 2. Differentiable suffix + fork tick grouped by (g_len, has_ctx, tick % refresh)
+    tail_groups: dict[tuple[int, bool, int], list[int]] = {}
+    for idx in range(len(items)):
+        st_i = st_before_grad[idx]
+        assert st_i is not None
+        key = (grad_lens[idx], bool(st_i.has_ctx), int(st_i.tick) % refresh_cadence)
+        tail_groups.setdefault(key, []).append(idx)
+
+    results: list[tuple[list[int], torch.Tensor, M5State, ObsV2Step]] = []
+    for (g_len, _has_ctx, _tick_mod), idxs in tail_groups.items():
+        tail_seqs: list[ObsV2Step] = []
+        for orig_i in idxs:
+            it = items[orig_i]
+            e_i = len(it.obs_prefix) - g_len
+            steps_tail = list(it.obs_prefix[e_i:]) + [it.obs_v2_at_fork]
+            tail_seqs.append(stack_obs_v2_steps(steps_tail, dim=1))
+        obs_tail_b = cat_obs_v2_steps(tail_seqs, device=dev)
+        prior_g = torch.stack([items[i].prior for i in idxs], dim=0).to(device=dev, dtype=torch.float32)
+        dt_g = torch.tensor([items[i].dt for i in idxs], device=dev, dtype=torch.float32)
+        st_in_list = [st_before_grad[i] for i in idxs]
+        assert all(s is not None for s in st_in_list)
+        st_in_g = M5State.cat_batch(st_in_list, dim=0, strict_tick=False)  # type: ignore[arg-type]
+
+        with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+            mu_seq, _ls_seq, st_after_fork = policy.forward_sequence(
+                obs_tail_b,
+                prior_g,
+                dt_g,
+                init_state=st_in_g,
+            )
+
+        mu_fork_g = mu_seq[:, -1].float()
+        obs_fork_g = cat_obs_v2_steps([items[i].obs_v2_at_fork for i in idxs], device=dev)
+        results.append((idxs, mu_fork_g, st_after_fork, obs_fork_g))
+
+    return results
+
+
+# ==============================================================================
+# Signature-Safe Invocation Adapter for `search_at_fork`
+# ==============================================================================
+def invoke_search_at_fork(
+    search_fn: Callable[..., Any],
+    *,
+    policy: M5Policy,
+    value_head: Optional[Any],
+    batch: ProcessBatch,
+    sim_state: SimState,
+    obs_state: ObsV2State,
+    m5_state: M5State,
+    prev_req: torch.Tensor,
+    prior: torch.Tensor,
+    dt: torch.Tensor,
+    fork_tick: int,
+    search_cfg: Any,
+    unpaired_obs: bool,
+    prefix_exec_actions: Optional[torch.Tensor] = None,
+    prefix_true_obs_y: Optional[torch.Tensor] = None,
+    prefix_valid_cv: Optional[torch.Tensor] = None,
+    bootstrap_weight: float = 0.0,
+    elite_macro_prev: Optional[torch.Tensor] = None,
+    device: Union[str, torch.device] = "cpu",
+    use_bf16: bool = False,
+    seed: int = 0,
+    guard_mode: str = "adaptive_fast",
+) -> "ForkSearchResult":
+    """Invoke `search_at_fork` cleanly with exact signature-filtered keyword mapping.
+
+    Propagates `bootstrap_weight`, `use_bf16`, and `guard_mode` into a shallow copy of
+    `search_cfg` when those fields live on `SearchConfig` (matching `aio.m5_search.fork_search`),
+    while also forwarding them directly if a custom `search_fn` accepts them as keyword arguments.
+    """
+    sig = inspect.signature(search_fn)
+    params = sig.parameters
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+    eff_cfg = search_cfg
+    if search_cfg is not None:
+        updates: dict[str, Any] = {}
+        if hasattr(search_cfg, "bootstrap_weight"):
+            updates["bootstrap_weight"] = float(bootstrap_weight)
+        if hasattr(search_cfg, "use_bf16"):
+            updates["use_bf16"] = bool(use_bf16)
+        if hasattr(search_cfg, "guard_mode"):
+            updates["guard_mode"] = str(guard_mode)
+        if updates:
+            if is_dataclass(search_cfg) and not isinstance(search_cfg, type):
+                eff_cfg = dc_replace(search_cfg, **updates)
+            else:
+                eff_cfg = copy.copy(search_cfg)
+                for k_u, v_u in updates.items():
+                    setattr(eff_cfg, k_u, v_u)
+
+    canonical: dict[str, Any] = {
+        "policy": policy,
+        "value_head": value_head,
+        "batch": batch,
+        "sim_state": sim_state,
+        "obs_state": obs_state,
+        "m5_state": m5_state,
+        "prev_req": prev_req,
+        "prior": prior,
+        "dt": dt,
+        "fork_tick": int(fork_tick),
+        "cfg": eff_cfg,
+        "unpaired_obs": bool(unpaired_obs),
+        "prefix_exec_actions": prefix_exec_actions,
+        "prefix_true_obs_y": prefix_true_obs_y,
+        "prefix_valid_cv": prefix_valid_cv,
+        "bootstrap_weight": float(bootstrap_weight),
+        "elite_macro_prev": elite_macro_prev,
+        "device": torch.device(device),
+        "use_bf16": bool(use_bf16),
+        "search_seed": int(seed),
+        "guard_mode": str(guard_mode),
+    }
+
+    if has_varkw:
+        # Also honor explicit named parameter aliases if present alongside **kwargs
+        aliases: dict[str, str] = {
+            "search_cfg": "cfg",
+            "config": "cfg",
+            "plant_batch": "batch",
+            "process_batch": "batch",
+            "state": "sim_state",
+            "sim_state_fork": "sim_state",
+            "obs_v2_state": "obs_state",
+            "obs_state_fork": "obs_state",
+            "policy_state": "m5_state",
+            "m5_state_fork": "m5_state",
+            "prev_req_fork": "prev_req",
+            "k_fork": "fork_tick",
+            "k_sim": "fork_tick",
+            "tick": "fork_tick",
+            "k": "fork_tick",
+            "unpaired": "unpaired_obs",
+            "critic": "value_head",
+            "bf16": "use_bf16",
+            "seed": "search_seed",
+            "prev_elite_macro": "elite_macro_prev",
+            "warm_macro": "elite_macro_prev",
+            "exec_actions_prefix": "prefix_exec_actions",
+            "hist_exec_actions": "prefix_exec_actions",
+            "true_obs_y_prefix": "prefix_true_obs_y",
+            "hist_obs_y": "prefix_true_obs_y",
+            "valid_cv_prefix": "prefix_valid_cv",
+            "hist_valid_cv": "prefix_valid_cv",
+        }
+        call_kw = dict(canonical)
+        for alias_k, canon_k in aliases.items():
+            if alias_k in params and canon_k not in params:
+                call_kw[alias_k] = call_kw.pop(canon_k)
+        return search_fn(**call_kw)
+
+    # Strict parameter matching with alias resolution
+    alias_lookup: dict[str, tuple[str, ...]] = {
+        "policy": ("policy",),
+        "value_head": ("value_head", "critic"),
+        "batch": ("batch", "plant_batch", "process_batch"),
+        "sim_state": ("sim_state", "state", "sim_state_fork"),
+        "obs_state": ("obs_state", "obs_v2_state", "obs_state_fork"),
+        "m5_state": ("m5_state", "policy_state", "m5_state_fork"),
+        "prev_req": ("prev_req", "prev_req_fork"),
+        "prior": ("prior",),
+        "dt": ("dt",),
+        "fork_tick": ("fork_tick", "k_fork", "k_sim", "tick", "k"),
+        "cfg": ("cfg", "search_cfg", "config"),
+        "unpaired_obs": ("unpaired_obs", "unpaired"),
+        "prefix_exec_actions": ("prefix_exec_actions", "exec_actions_prefix", "hist_exec_actions", "prefix_actions"),
+        "prefix_true_obs_y": ("prefix_true_obs_y", "true_obs_y_prefix", "hist_obs_y", "prefix_obs_y"),
+        "prefix_valid_cv": ("prefix_valid_cv", "valid_cv_prefix", "hist_valid_cv"),
+        "bootstrap_weight": ("bootstrap_weight", "tail_bootstrap_weight"),
+        "elite_macro_prev": ("elite_macro_prev", "prev_elite_macro", "warm_macro"),
+        "device": ("device",),
+        "use_bf16": ("use_bf16", "bf16"),
+        "search_seed": ("search_seed", "seed"),
+        "guard_mode": ("guard_mode",),
+    }
+
+    filtered_kw: dict[str, Any] = {}
+    for canon_k, names in alias_lookup.items():
+        for nm in names:
+            if nm in params:
+                filtered_kw[nm] = canonical[canon_k]
+                break
+    return search_fn(**filtered_kw)
+
+
+# ==============================================================================
+# Vectorized Reanalyze Runner
+# ==============================================================================
+def _run_reanalyze_subgroup(
+    items_sub: Sequence[SearchReplayItem],
+    *,
+    policy: M5Policy,
+    value_head: Optional[Any],
+    search_fn: Callable[..., Any],
+    search_cfg: Any,
+    device: torch.device,
+    seed: int,
+    current_iter: Optional[int],
+    bootstrap_weight: float,
+    use_bf16: bool,
+) -> tuple[int, float, int, float]:
+    """Execute one structurally-compatible vectorized Reanalyze subgroup on `device`."""
+    n = len(items_sub)
+    if n == 0:
+        return 0, 0.0, 0, 0.0
+
+    sim_dev = device if device.type == "cuda" else torch.device("cpu")
+
+    # Reconstruct fresh zero-staleness M5State under the NEW policy weights
+    m5_units = reconstruct_m5_states_for_items(policy, items_sub, device=device, use_bf16=use_bf16)
+    m5_state_b = M5State.cat_batch(m5_units, dim=0, strict_tick=False)
+
+    # Concatenate ProcessBatch and SimState snapshots cleanly
+    if n == 1:
+        assert items_sub[0].plant_batch_unit is not None and items_sub[0].sim_state_unit is not None
+        batch_b = items_sub[0].plant_batch_unit.to(sim_dev)
+        sim_state_b = items_sub[0].sim_state_unit.to(sim_dev)
+    else:
+        batch_units = [it.plant_batch_unit for it in items_sub]
+        sim_units = [it.sim_state_unit for it in items_sub]
+        assert all(b is not None for b in batch_units) and all(s is not None for s in sim_units)
+        batch_b = concat_wired_batches(batch_units).to(sim_dev)  # type: ignore[arg-type]
+        sim_state_b = concat_sim_states(sim_units).to(sim_dev)  # type: ignore[arg-type]
+
+    if all(it.obs_state_unit is not None for it in items_sub):
+        obs_state_b = cat_obs_v2_states([it.obs_state_unit for it in items_sub], device=device)  # type: ignore[arg-type]
+    else:
+        obs_state_b = init_obs_v2_state(n, items_sub[0].ncv, items_sub[0].nmv, device=device, dtype=torch.float32)
+
+    prev_req_b = torch.stack([it.prev_req_unit for it in items_sub], dim=0).to(device=device, dtype=torch.float32)  # type: ignore[arg-type]
+    prior_b = torch.stack([it.prior for it in items_sub], dim=0).to(device=device, dtype=torch.float32)
+    dt_b = torch.tensor([it.dt for it in items_sub], device=device, dtype=torch.float32)
+
+    # Belief-set prefix history tensors `(B, T_pre, ...)`
+    prefix_act_b = torch.stack([it.prefix_exec_actions for it in items_sub], dim=0).to(device=device, dtype=torch.float32)
+    prefix_y_b = torch.stack([it.prefix_true_obs_y for it in items_sub], dim=0).to(device=device, dtype=torch.float32)
+    prefix_v_b = torch.stack([it.prefix_valid_cv for it in items_sub], dim=0).to(device=device, dtype=torch.bool)
+
+    elite_prev_b: Optional[torch.Tensor] = None
+    if items_sub[0].elite_macro.numel() > 0:
+        elite_prev_b = torch.stack([it.elite_macro for it in items_sub], dim=0).to(device=device, dtype=torch.float32)
+
+    was_training = policy.training
+    policy.eval()
+    try:
+        with torch.no_grad():
+            res = invoke_search_at_fork(
+                search_fn,
+                policy=policy,
+                value_head=value_head,
+                batch=batch_b,
+                sim_state=sim_state_b,
+                obs_state=obs_state_b,
+                m5_state=m5_state_b,
+                prev_req=prev_req_b,
+                prior=prior_b,
+                dt=dt_b,
+                fork_tick=int(items_sub[0].fork_tick),
+                search_cfg=search_cfg,
+                unpaired_obs=bool(items_sub[0].unpaired_obs),
+                prefix_exec_actions=prefix_act_b,
+                prefix_true_obs_y=prefix_y_b,
+                prefix_valid_cv=prefix_v_b,
+                bootstrap_weight=float(bootstrap_weight),
+                elite_macro_prev=elite_prev_b,
+                device=device,
+                use_bf16=use_bf16,
+                seed=int(seed),
+                guard_mode=str(items_sub[0].guard_mode),
+            )
+    finally:
+        policy.train(was_training)
+
+    improv_sum = 0.0
+    improved_cnt = 0
+    q_delta_sum = 0.0
+    for loc_i, item in enumerate(items_sub):
+        old_best_q = float(item.best_q)
+        new_orig_q = float(res.orig_q[loc_i].detach().item())
+        new_best_q = float(res.best_q[loc_i].detach().item())
+        new_improv = float(res.improvement_over_orig[loc_i].detach().item())
+        new_conf = float(res.sample_confidence[loc_i].detach().item())
+        new_val = float(res.target_value[loc_i].detach().item())
+
+        item.cand_actions_t0 = res.cand_actions_t0[loc_i].detach().to(device="cpu", dtype=torch.float32).contiguous()
+        item.cand_weights = res.cand_weights[loc_i].detach().to(device="cpu", dtype=torch.float32).contiguous()
+        item.sample_confidence = new_conf if math.isfinite(new_conf) else 0.0
+        item.target_value = new_val if math.isfinite(new_val) else item.target_value
+        item.elite_macro = res.elite_macro[loc_i].detach().to(device="cpu", dtype=torch.float32).contiguous()
+        item.orig_q = new_orig_q if math.isfinite(new_orig_q) else item.orig_q
+        item.best_q = new_best_q if math.isfinite(new_best_q) else item.best_q
+        item.improvement_over_orig = new_improv if math.isfinite(new_improv) else 0.0
+        item.reanalyzed_iter = int(current_iter) if current_iter is not None else (int(item.reanalyzed_iter) + 1)
+        item.reanalyze_count += 1
+
+        improv_sum += item.improvement_over_orig
+        if item.improvement_over_orig > 0.0:
+            improved_cnt += 1
+        q_delta_sum += (item.best_q - old_best_q)
+
+    return n, improv_sum, improved_cnt, q_delta_sum
+
+
+def reanalyze_items(
+    items: Union[Sequence[SearchReplayItem], Mapping[Any, Sequence[SearchReplayItem]]],
+    policy: M5Policy,
+    value_head: Optional[Any],
+    search_fn: Callable[..., Any],
+    search_cfg: Any,
+    device: Union[str, torch.device],
+    seed: int,
+    *,
+    current_iter: Optional[int] = None,
+    bootstrap_weight: float = 0.0,
+    use_bf16: bool = False,
+) -> dict[str, Any]:
+    """Re-run vectorized fork search on stale replay items under the NEW `policy` & `value_head`.
+
+    - Reconstructs exact `M5State` under the new `policy` from each item's `obs_prefix`
+      (zero opaque latent state staleness!).
+    - Concatenates structurally compatible 1-unit `(ProcessBatch, SimState)` snapshots into
+      vectorized batches, warm-starting CEM/search with `elite_macro_prev=old_elite_macro`.
+    - Updates each item's search targets in-place and returns summary telemetry.
+    """
+    if isinstance(items, Mapping):
+        flat_items: list[SearchReplayItem] = [it for grp in items.values() for it in grp]
+    else:
+        flat_items = list(items)
+
+    eligible = [it for it in flat_items if it.has_reanalyze_snapshot]
+    if not eligible:
+        return {
+            "reanalyze_n": 0,
+            "reanalyze_mean_improv": 0.0,
+            "reanalyze_improved_frac": 0.0,
+            "reanalyze_mean_q_delta": 0.0,
+        }
+
+    dev = torch.device(device)
+    subgroups: dict[tuple[Any, ...], list[SearchReplayItem]] = {}
+    for it in eligible:
+        subgroups.setdefault(it.reanalyze_compat_key(), []).append(it)
+
+    tot_n = 0
+    tot_improv = 0.0
+    tot_improved_cnt = 0
+    tot_q_delta = 0.0
+
+    for sub_idx, (_key, sub_items) in enumerate(subgroups.items()):
+        sub_seed = int(seed) + sub_idx * 9973
+        try:
+            n_s, imp_s, win_s, qd_s = _run_reanalyze_subgroup(
+                sub_items,
+                policy=policy,
+                value_head=value_head,
+                search_fn=search_fn,
+                search_cfg=search_cfg,
+                device=dev,
+                seed=sub_seed,
+                current_iter=current_iter,
+                bootstrap_weight=bootstrap_weight,
+                use_bf16=use_bf16,
+            )
+            tot_n += n_s
+            tot_improv += imp_s
+            tot_improved_cnt += win_s
+            tot_q_delta += qd_s
+        except (ValueError, RuntimeError):
+            # Safe fallback for exotic heterogeneous mechanistic batches: run unit-by-unit cleanly.
+            for u_idx, single_item in enumerate(sub_items):
+                n_s, imp_s, win_s, qd_s = _run_reanalyze_subgroup(
+                    [single_item],
+                    policy=policy,
+                    value_head=value_head,
+                    search_fn=search_fn,
+                    search_cfg=search_cfg,
+                    device=dev,
+                    seed=sub_seed + u_idx * 131,
+                    current_iter=current_iter,
+                    bootstrap_weight=bootstrap_weight,
+                    use_bf16=use_bf16,
+                )
+                tot_n += n_s
+                tot_improv += imp_s
+                tot_improved_cnt += win_s
+                tot_q_delta += qd_s
+
+    denom = float(max(1, tot_n))
+    return {
+        "reanalyze_n": int(tot_n),
+        "reanalyze_mean_improv": float(tot_improv / denom),
+        "reanalyze_improved_frac": float(tot_improved_cnt / denom),
+        "reanalyze_mean_q_delta": float(tot_q_delta / denom),
+    }
+
+
+# ==============================================================================
+# Bounded Domain-Balanced Prioritized Replay Buffer (`SearchReplayBuffer`)
+# ==============================================================================
+class SearchReplayBuffer:
+    """Bounded off-policy prioritized replay buffer with shape-grouped sampling & Reanalyze.
+
+    Design guarantees:
+      - Strictly bounded capacity (`max_items`) with domain-balanced eviction so rare domains
+        (e.g. `hflash_mech`, `48x20`, `blind`) are never silently crowded out.
+      - Priority score favors high `improvement_over_orig`, high `sample_confidence`, and
+        freshness, with a strictly positive `priority_floor` so calm/normal states stay
+        represented (preventing catastrophic forgetting of steady-state skills!).
+      - `sample_grouped_by_shape(batch_size, rng)` returns items grouped by `(ncv, nmv)` so
+        GPU distillation runs 100% vectorized without padding waste.
+      - `select_for_reanalyze` + `reanalyze_items` refresh high-value stale items cleanly.
+    """
+
+    def __init__(
+        self,
+        max_items: int = 2048,
+        *,
+        priority_floor: float = 0.15,
+        improv_weight: float = 1.0,
+        conf_weight: float = 0.5,
+        freshness_weight: float = 0.25,
+        freshness_half_life: float = 100.0,
+        domain_balance: bool = True,
+    ) -> None:
+        if int(max_items) < 1:
+            raise ValueError(f"max_items must be >= 1, got {max_items!r}")
+        self.max_items = int(max_items)
+        self.priority_floor = max(1e-4, float(priority_floor))
+        self.improv_weight = max(0.0, float(improv_weight))
+        self.conf_weight = max(0.0, float(conf_weight))
+        self.freshness_weight = max(0.0, float(freshness_weight))
+        self.freshness_half_life = max(1.0, float(freshness_half_life))
+        self.domain_balance = bool(domain_balance)
+        self._items: list[SearchReplayItem] = []
+        self._latest_iter: int = 0
+        self._total_added: int = 0
+        self._total_evicted: int = 0
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    @property
+    def items(self) -> list[SearchReplayItem]:
+        return self._items
+
+    def clear(self) -> None:
+        self._items.clear()
+
+    def _evict_one(self) -> None:
+        if not self._items:
+            return
+        if not self.domain_balance or len(self._items) == 1:
+            self._items.pop(0)
+            self._total_evicted += 1
+            return
+
+        # Evict the oldest item from the most over-represented domain bucket
+        bucket_counts: dict[tuple[str, str, bool], int] = {}
+        for it in self._items:
+            bk = it.domain_bucket
+            bucket_counts[bk] = bucket_counts.get(bk, 0) + 1
+        max_cnt = max(bucket_counts.values())
+        if max_cnt <= 1:
+            self._items.pop(0)
+            self._total_evicted += 1
+            return
+        for idx, it in enumerate(self._items):
+            if bucket_counts[it.domain_bucket] == max_cnt:
+                self._items.pop(idx)
+                self._total_evicted += 1
+                return
+        self._items.pop(0)
+        self._total_evicted += 1
+
+    def add(self, item: SearchReplayItem) -> None:
+        if len(self._items) >= self.max_items:
+            self._evict_one()
+        self._items.append(item)
+        self._total_added += 1
+        self._latest_iter = max(self._latest_iter, int(item.created_iter), int(item.reanalyzed_iter))
+
+    def add_many(self, items: Sequence[SearchReplayItem]) -> None:
+        for it in items:
+            self.add(it)
+
+    def domain_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for it in self._items:
+            counts[it.domain] = counts.get(it.domain, 0) + 1
+        return counts
+
+    def shape_counts(self) -> dict[tuple[int, int], int]:
+        counts: dict[tuple[int, int], int] = {}
+        for it in self._items:
+            sk = it.shape_key
+            counts[sk] = counts.get(sk, 0) + 1
+        return counts
+
+    def reanalyzable_count(self) -> int:
+        return sum(1 for it in self._items if it.has_reanalyze_snapshot)
+
+    def item_priority(self, item: SearchReplayItem, current_iter: Optional[int] = None) -> float:
+        cur_it = self._latest_iter if current_iter is None else int(current_iter)
+        last_touch = max(int(item.created_iter), int(item.reanalyzed_iter))
+        age = max(0, cur_it - last_touch)
+        improv_term = math.log1p(max(0.0, float(item.improvement_over_orig)))
+        conf_term = max(0.0, min(1.0, float(item.sample_confidence)))
+        fresh_term = 0.5 ** (float(age) / self.freshness_half_life)
+        score = (
+            self.priority_floor
+            + self.improv_weight * improv_term
+            + self.conf_weight * conf_term
+            + self.freshness_weight * fresh_term
+        )
+        return max(self.priority_floor, float(score)) if math.isfinite(score) else self.priority_floor
+
+    def _sampling_weights(self, current_iter: Optional[int] = None) -> list[float]:
+        if not self._items:
+            return []
+        cur_it = self._latest_iter if current_iter is None else int(current_iter)
+        if self.domain_balance:
+            bucket_counts: dict[tuple[str, str, bool], int] = {}
+            for it in self._items:
+                bk = it.domain_bucket
+                bucket_counts[bk] = bucket_counts.get(bk, 0) + 1
+            n_buckets = max(1, len(bucket_counts))
+            n_total = float(len(self._items))
+            weights: list[float] = []
+            for it in self._items:
+                base_p = self.item_priority(it, cur_it)
+                # Smooth inverse-frequency domain balance (capped so 1-item buckets don't explode)
+                cnt = float(bucket_counts[it.domain_bucket])
+                bal = min(4.0, math.sqrt((n_total / float(n_buckets)) / max(1.0, cnt)))
+                weights.append(max(1e-6, base_p * bal))
+            return weights
+        return [max(1e-6, self.item_priority(it, cur_it)) for it in self._items]
+
+    @staticmethod
+    def _rand_uniform(rng: Optional[Union[random.Random, np.random.Generator, int]]) -> Callable[[], float]:
+        if rng is None:
+            return random.random
+        if isinstance(rng, int):
+            r = random.Random(rng)
+            return r.random
+        if isinstance(rng, random.Random):
+            return rng.random
+        if isinstance(rng, np.random.Generator):
+            return lambda: float(rng.random())
+        if hasattr(rng, "random") and callable(rng.random):
+            return lambda: float(rng.random())
+        raise TypeError(f"Unsupported rng type: {type(rng).__name__}")
+
+    def sample_grouped_by_shape(
+        self,
+        batch_size: int,
+        rng: Optional[Union[random.Random, np.random.Generator, int]] = None,
+        *,
+        current_iter: Optional[int] = None,
+    ) -> dict[tuple[int, int], list[SearchReplayItem]]:
+        """Sample up to `batch_size` items via domain-balanced prioritized sampling, grouped by `(ncv, nmv)`.
+
+        Uses Efraimidis-Spirakis weighted sampling without replacement (`u^(1/w)`) so high-priority
+        items are drawn proportionally while preserving diversity within each distillation batch.
+        """
+        n_avail = len(self._items)
+        k = min(max(0, int(batch_size)), n_avail)
+        if k <= 0:
+            return {}
+
+        weights = self._sampling_weights(current_iter=current_iter)
+        rand_u = self._rand_uniform(rng)
+
+        if k == n_avail:
+            chosen_indices = list(range(n_avail))
+        else:
+            # Efraimidis-Spirakis A-Res key: log(u) / w (largest keys win)
+            scored: list[tuple[float, int]] = []
+            for idx, w in enumerate(weights):
+                u = max(1e-12, min(1.0 - 1e-12, rand_u()))
+                key = math.log(u) / max(1e-9, w)
+                scored.append((key, idx))
+            scored.sort(key=lambda x: x[0], reverse=True)
+            chosen_indices = [idx for _, idx in scored[:k]]
+
+        grouped: dict[tuple[int, int], list[SearchReplayItem]] = {}
+        for idx in chosen_indices:
+            it = self._items[idx]
+            grouped.setdefault(it.shape_key, []).append(it)
+        return grouped
+
+    def select_for_reanalyze(
+        self,
+        n_items: int,
+        current_iter: int,
+        min_age: int = 3,
+    ) -> dict[tuple[int, int], list[SearchReplayItem]]:
+        """Select up to `n_items` highest-value stale snapshot-bearing items, grouped by `(ncv, nmv)`."""
+        lim = max(0, int(n_items))
+        if lim <= 0 or not self._items:
+            return {}
+        cur_it = int(current_iter)
+        age_floor = max(0, int(min_age))
+
+        scored: list[tuple[float, SearchReplayItem]] = []
+        for it in self._items:
+            if not it.has_reanalyze_snapshot:
+                continue
+            last_touch = max(int(it.created_iter), int(it.reanalyzed_iter))
+            age = cur_it - last_touch
+            if age < age_floor:
+                continue
+            val_score = (
+                1.0
+                + math.log1p(max(0.0, float(it.improvement_over_orig)))
+                + max(0.0, min(1.0, float(it.sample_confidence)))
+            ) * (1.0 + 0.1 * float(age))
+            scored.append((val_score, it))
+
+        if not scored:
+            return {}
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        selected = [it for _, it in scored[:lim]]
+        grouped: dict[tuple[int, int], list[SearchReplayItem]] = {}
+        for it in selected:
+            grouped.setdefault(it.shape_key, []).append(it)
+        return grouped
+
+    def reanalyze_items(
+        self,
+        items: Union[Sequence[SearchReplayItem], Mapping[Any, Sequence[SearchReplayItem]]],
+        policy: M5Policy,
+        value_head: Optional[Any],
+        search_fn: Callable[..., Any],
+        search_cfg: Any,
+        device: Union[str, torch.device],
+        seed: int,
+        *,
+        current_iter: Optional[int] = None,
+        bootstrap_weight: float = 0.0,
+        use_bf16: bool = False,
+    ) -> dict[str, Any]:
+        """Reanalyze selected items under new `policy` & `value_head` and refresh buffer clock."""
+        eff_iter = self._latest_iter if current_iter is None else int(current_iter)
+        stats = reanalyze_items(
+            items,
+            policy=policy,
+            value_head=value_head,
+            search_fn=search_fn,
+            search_cfg=search_cfg,
+            device=device,
+            seed=seed,
+            current_iter=eff_iter,
+            bootstrap_weight=bootstrap_weight,
+            use_bf16=use_bf16,
+        )
+        self._latest_iter = max(self._latest_iter, eff_iter)
+        return stats
+
+
+__all__ = [
+    "SearchReplayItem",
+    "SearchReplayBuffer",
+    "select_obs_v2_step",
+    "obs_v2_step_to_cpu",
+    "cat_obs_v2_steps",
+    "select_obs_v2_state",
+    "obs_v2_state_to",
+    "cat_obs_v2_states",
+    "reconstruct_m5_states_for_items",
+    "forward_items_with_prefix_grad",
+    "invoke_search_at_fork",
+    "reanalyze_items",
+]
