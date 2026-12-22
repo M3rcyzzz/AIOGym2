@@ -2429,6 +2429,70 @@ def profile_catalog_spec(mix_profile: str) -> dict[str, Any]:
     raise ValueError(f"Unsupported mix_profile: {mix_profile!r}")
 
 
+def _build_v46_work_order_cfg(
+    *,
+    partition_family: str,
+    partition_topology: str,
+    quiet: bool,
+    seed: int,
+    step: int,
+) -> dict[str, Any]:
+    """Build a declarative, JSON-serializable `WorkOrderRecipe` dict for `v46_hflash100` (#558).
+
+    Partitioned by `(partition_family, partition_topology)` first, capability-driven across
+    `direct_actuator` / `built_in_sp` / `outer_pi_sp` / `mixed`, and enforces bumpless quiet
+    zero-drift (`auth_event_prob=0.0`, `delay=0`, `period=1`) whenever `quiet=True`.
+    Uses an isolated deterministic sub-RNG so upstream ticket selection draws stay bit-identical.
+    """
+    if quiet:
+        return dict(
+            partition_family=str(partition_family),
+            partition_topology=str(partition_topology),
+            split="train",
+            wiring_modes=["all_direct", "all_sp", "mixed_direct_sp"],
+            period_ticks_choices=[1],
+            delay_ticks_choices=[0],
+            in_flight_policies=["ordered_pipelined"],
+            zero_delta_policy="no_send",
+            ti_mult_range=[1.0, 1.0],
+            kp_gain_frac_range=[0.35, 0.55],
+            auth_event_prob=0.0,
+            auth_loss_dur_s_range=[30.0, 90.0],
+            slow_sensor_prob=0.0,
+            slow_sensor_period_s_range=[30.0, 120.0],
+            readback_modes=["normal"],
+            readback_delay_ticks_choices=[1],
+            readback_stale_period_ticks=0,
+            expose_role_to_policy=True,
+        )
+    rng_wo = random.Random(
+        ((int(seed) * 0x9E3779B97F4A7C15) ^ (int(step) * 0xBF58476D1CE4E5B9) ^ 0x558A1001)
+        & ((1 << 63) - 1)
+    )
+    period_choices = rng_wo.choices(([1], [1, 2], [1, 2, 4]), weights=(0.40, 0.35, 0.25), k=1)[0]
+    delay_choices = rng_wo.choices(([0], [0, 1], [0, 1, 2]), weights=(0.40, 0.35, 0.25), k=1)[0]
+    return dict(
+        partition_family=str(partition_family),
+        partition_topology=str(partition_topology),
+        split="train",
+        wiring_modes=["all_direct", "all_sp", "mixed_direct_sp"],
+        period_ticks_choices=list(period_choices),
+        delay_ticks_choices=list(delay_choices),
+        in_flight_policies=["ordered_pipelined", "single_in_flight"],
+        zero_delta_policy="no_send",
+        ti_mult_range=[0.7, 1.6],
+        kp_gain_frac_range=[0.30, 0.55],
+        auth_event_prob=0.20,
+        auth_loss_dur_s_range=[20.0, 60.0],
+        slow_sensor_prob=0.15,
+        slow_sensor_period_s_range=[20.0, 80.0],
+        readback_modes=["normal", "none", "stale", "delayed"],
+        readback_delay_ticks_choices=[1, 2, 3],
+        readback_stale_period_ticks=0,
+        expose_role_to_policy=True,
+    )
+
+
 def sample_ticket(
     seed: int,
     step: int,
@@ -2534,6 +2598,16 @@ def sample_ticket(
                     history="cold_start",
                     seed=env_seed,
                 )
+                if mix_profile == "v46_hflash100":
+                    desc["independent_readback"] = True
+                    desc["independent_readback_modes"] = ["normal", "none", "stale", "delayed"]
+                    desc["work_order_cfg"] = _build_v46_work_order_cfg(
+                        partition_family="linear:mix",
+                        partition_topology=f"{c}x{m}",
+                        quiet=False,
+                        seed=seed,
+                        step=step,
+                    )
                 return desc, action_seed
             if fam == "hflash":
                 plant_name = arg_str.strip()
@@ -2552,6 +2626,14 @@ def sample_ticket(
                     history="mixed",
                     seed=env_seed,
                 )
+                if mix_profile == "v46_hflash100":
+                    desc["work_order_cfg"] = _build_v46_work_order_cfg(
+                        partition_family=f"mech:{plant_name}",
+                        partition_topology=f"{c}x{m}",
+                        quiet=False,
+                        seed=seed,
+                        step=step,
+                    )
                 return desc, action_seed
             z = int(arg_str)
             if fam not in COMPOSITIONAL_FAMILIES:
@@ -2570,6 +2652,15 @@ def sample_ticket(
                 prior=_choose_prior(rng, progress),
                 history=("cold_start" if rng.random() < 0.38 else "mixed"),
                 exclude_families=(),
+                independent_readback=True,
+                independent_readback_modes=["normal", "none", "stale", "delayed"],
+                work_order_cfg=_build_v46_work_order_cfg(
+                    partition_family="linear:mix",
+                    partition_topology=f"{c}x{m}",
+                    quiet=False,
+                    seed=seed,
+                    step=step,
+                ),
                 seed=env_seed,
             )
             return desc, action_seed
@@ -2625,6 +2716,15 @@ def sample_ticket(
                         history="quiet",
                         mask_history=False,
                         exclude_families=(),
+                        independent_readback=True,
+                        independent_readback_modes=["normal"],
+                        work_order_cfg=_build_v46_work_order_cfg(
+                            partition_family=("linear:boundary_park" if is_bq else "linear:quiet"),
+                            partition_topology=f"{c_s}x{m_s}",
+                            quiet=True,
+                            seed=seed,
+                            step=step,
+                        ),
                         seed=env_seed,
                     ),
                     action_seed,
@@ -2644,6 +2744,15 @@ def sample_ticket(
                         mask_history=False,
                         wrong_archive_prob=0.10,
                         exclude_families=(),
+                        independent_readback=True,
+                        independent_readback_modes=["normal", "none", "stale", "delayed"],
+                        work_order_cfg=_build_v46_work_order_cfg(
+                            partition_family="linear:ff_timing",
+                            partition_topology="2x1",
+                            quiet=False,
+                            seed=seed,
+                            step=step,
+                        ),
                         seed=env_seed,
                     ),
                     action_seed,
@@ -2661,6 +2770,15 @@ def sample_ticket(
                     mask_history=(hist_s == "mixed" and 0.30 <= cold_u < 0.55),
                     wrong_archive_prob=(0.20 if s_mode == "confounded_pi" else 0.10),
                     exclude_families=(),
+                    independent_readback=True,
+                    independent_readback_modes=["normal", "none", "stale", "delayed"],
+                    work_order_cfg=_build_v46_work_order_cfg(
+                        partition_family=f"linear:{s_mode}",
+                        partition_topology=f"{c_s}x{m_s}",
+                        quiet=False,
+                        seed=seed,
+                        step=step,
+                    ),
                     seed=env_seed,
                 ),
                 action_seed,
@@ -2710,6 +2828,15 @@ def sample_ticket(
                         wrong_archive_prob=(0.12 if (lin_hist != "cold_start" and not lin_mask) else 0.0),
                         archive_regime_shift=(lin_hist == "mixed" and not lin_mask and rng_u.random() < 0.18),
                         exclude_families=(),
+                        independent_readback=True,
+                        independent_readback_modes=["normal", "none", "stale", "delayed"],
+                        work_order_cfg=_build_v46_work_order_cfg(
+                            partition_family="linear:mix",
+                            partition_topology=f"{c_lin}x{m_lin}",
+                            quiet=False,
+                            seed=seed,
+                            step=step,
+                        ),
                         seed=env_seed,
                     ),
                     action_seed,
@@ -2732,6 +2859,15 @@ def sample_ticket(
                         history="quiet",
                         mask_history=False,
                         exclude_families=(),
+                        independent_readback=True,
+                        independent_readback_modes=["normal"],
+                        work_order_cfg=_build_v46_work_order_cfg(
+                            partition_family=("linear:boundary_park" if is_bq else "linear:quiet"),
+                            partition_topology=f"{c_q}x{m_q}",
+                            quiet=True,
+                            seed=seed,
+                            step=step,
+                        ),
                         seed=env_seed,
                     ),
                     action_seed,
@@ -2752,6 +2888,15 @@ def sample_ticket(
                         mask_history=False,
                         wrong_archive_prob=0.22,
                         exclude_families=(),
+                        independent_readback=True,
+                        independent_readback_modes=["normal", "none", "stale", "delayed"],
+                        work_order_cfg=_build_v46_work_order_cfg(
+                            partition_family="linear:confound",
+                            partition_topology=f"{c_cf}x{m_cf}",
+                            quiet=False,
+                            seed=seed,
+                            step=step,
+                        ),
                         seed=env_seed,
                     ),
                     action_seed,
@@ -2774,6 +2919,15 @@ def sample_ticket(
                         mask_history=False,
                         wrong_archive_prob=0.10,
                         exclude_families=(),
+                        independent_readback=True,
+                        independent_readback_modes=["normal", "none", "stale", "delayed"],
+                        work_order_cfg=_build_v46_work_order_cfg(
+                            partition_family="linear:ff_timing",
+                            partition_topology=f"{c_ff}x{m_ff}",
+                            quiet=False,
+                            seed=seed,
+                            step=step,
+                        ),
                         seed=env_seed,
                     ),
                     action_seed,
@@ -2796,6 +2950,15 @@ def sample_ticket(
                     archive_regime_shift=True,
                     wrong_archive_prob=0.15,
                     exclude_families=(),
+                    independent_readback=True,
+                    independent_readback_modes=["normal", "none", "stale", "delayed"],
+                    work_order_cfg=_build_v46_work_order_cfg(
+                        partition_family="linear:sparse_header",
+                        partition_topology=f"{c_sh}x{m_sh}",
+                        quiet=False,
+                        seed=seed,
+                        step=step,
+                    ),
                     seed=env_seed,
                 ),
                 action_seed,
@@ -2828,6 +2991,13 @@ def sample_ticket(
                 wrong_archive_prob=(0.0 if is_q_mech else 0.10),
                 archive_regime_shift=(not is_q_mech and hist != "confounded_pi" and rng_u.random() < 0.15),
                 industrial_drift=(not is_q_mech and rng_u.random() < 0.45),
+                work_order_cfg=_build_v46_work_order_cfg(
+                    partition_family=f"mech:{plant_name}",
+                    partition_topology=f"{c_m}x{m_m}",
+                    quiet=is_q_mech,
+                    seed=seed,
+                    step=step,
+                ),
                 seed=env_seed,
             )
             if (not is_q_mech) and cold_u < 0.26:
@@ -2863,6 +3033,13 @@ def sample_ticket(
             wrong_archive_prob=(0.0 if (is_q_c or hist_c == "cold_start") else 0.10),
             archive_regime_shift=(not is_q_c and hist_c not in ("cold_start", "confounded_pi") and rng_u.random() < 0.15),
             industrial_drift=(not is_q_c and rng_u.random() < 0.40),
+            work_order_cfg=_build_v46_work_order_cfg(
+                partition_family=f"comp:{cfam}",
+                partition_topology=f"{z_c}z_{topo}",
+                quiet=is_q_c,
+                seed=seed,
+                step=step,
+            ),
             seed=env_seed,
         )
         if hist_c not in ("quiet", "cold_start") and cold_u < 0.18:
@@ -3634,6 +3811,9 @@ def build_env(
             wrong_archive_prob=float(desc.get("wrong_archive_prob", 0.0)),
             archive_regime_shift=bool(desc.get("archive_regime_shift", False)),
             exclude_families=tuple(desc.get("exclude_families", ())),
+            independent_readback=bool(desc.get("independent_readback", False)),
+            independent_readback_modes=desc.get("independent_readback_modes", None),
+            work_order_cfg=desc.get("work_order_cfg", None),
         )
         if req_prior == "primary_only":
             _apply_primary_only_prior(env, family)
@@ -3657,6 +3837,7 @@ def build_env(
             wrong_archive_prob=float(desc.get("wrong_archive_prob", 0.0)),
             archive_regime_shift=bool(desc.get("archive_regime_shift", False)),
             industrial_drift=bool(desc.get("industrial_drift", False)),
+            work_order_cfg=desc.get("work_order_cfg", None),
         )
         if req_prior == "primary_only":
             _apply_primary_only_prior(env, family)
@@ -3682,7 +3863,61 @@ def build_env(
             wrong_archive_prob=float(desc.get("wrong_archive_prob", 0.0)),
             archive_regime_shift=bool(desc.get("archive_regime_shift", False)),
             industrial_drift=bool(desc.get("industrial_drift", False)),
+            work_order_cfg=desc.get("work_order_cfg", None),
         )
+        if req_prior == "primary_only":
+            _apply_primary_only_prior(env, family)
+        return env
+    if family == "hflash_plant":
+        # Generic zero-plant-name-branching entry point for any Hflash Plant / HflashWorkOrder (#558).
+        req_prior = str(desc.get("prior", "full"))
+        init_prior = "full" if req_prior == "primary_only" else req_prior
+        wo_obj = desc.get("work_order", None)
+        if wo_obj is not None:
+            env = HflashPretrainArena.from_work_order(
+                cfg,
+                wo_obj,
+                steps=int(steps),
+                device=device,
+                prior=init_prior,
+                history=str(desc.get("history", "cold_start")),
+                mask_history=bool(desc.get("mask_history", False)),
+                archive_k=k_arc,
+                quiet=bool(desc.get("quiet", False)),
+                wrong_archive_prob=float(desc.get("wrong_archive_prob", 0.0)),
+                archive_regime_shift=bool(desc.get("archive_regime_shift", False)),
+                industrial_drift=bool(desc.get("industrial_drift", False)),
+                plant_name=desc.get("plant_name", None),
+            )
+        else:
+            plant_obj = desc.get("plant", None)
+            if plant_obj is None:
+                p_factory = desc.get("plant_factory", None)
+                if not callable(p_factory):
+                    raise ValueError(
+                        "family='hflash_plant' requires one of desc['work_order'], desc['plant'], or callable desc['plant_factory']"
+                    )
+                p_kwargs = dict(desc.get("plant_kwargs", {}) or {})
+                plant_obj = p_factory(**p_kwargs)
+            env = HflashPretrainArena(
+                cfg,
+                b=int(batch),
+                plant_name=desc.get("plant_name", None),
+                seed=int(desc.get("seed", 0)),
+                device=device,
+                steps=int(steps),
+                prior=init_prior,
+                history=str(desc.get("history", "mixed")),
+                mask_history=bool(desc.get("mask_history", False)),
+                archive_k=k_arc,
+                dv_delay_max=int(desc.get("dv_delay_max", 0)),
+                quiet=bool(desc.get("quiet", False)),
+                wrong_archive_prob=float(desc.get("wrong_archive_prob", 0.0)),
+                archive_regime_shift=bool(desc.get("archive_regime_shift", False)),
+                industrial_drift=bool(desc.get("industrial_drift", False)),
+                work_order_cfg=desc.get("work_order_cfg", None),
+                plant=plant_obj,
+            )
         if req_prior == "primary_only":
             _apply_primary_only_prior(env, family)
         return env
