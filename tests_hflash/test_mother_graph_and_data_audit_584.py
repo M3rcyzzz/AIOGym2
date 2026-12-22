@@ -88,16 +88,17 @@ def test_purity_zero_aio_imports_and_wheel_budget() -> None:
                         f"Forbidden aio import in {py_file}: {mod}"
                     )
 
-    # Check scripts/audit_584_hflash_data.py also has zero aio imports
+    # Check scripts/audit_584_hflash_data.py also has zero aio imports when present (omitted in standalone Hflash mirror)
     cli_path = REPO_ROOT / "scripts" / "audit_584_hflash_data.py"
-    cli_tree = ast.parse(cli_path.read_text(encoding="utf-8"), filename=str(cli_path))
-    for node in ast.walk(cli_tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert not (alias.name == "aio" or alias.name.startswith("aio."))
-        elif isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            assert not (mod == "aio" or mod.startswith("aio."))
+    if cli_path.is_file():
+        cli_tree = ast.parse(cli_path.read_text(encoding="utf-8"), filename=str(cli_path))
+        for node in ast.walk(cli_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not (alias.name == "aio" or alias.name.startswith("aio."))
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                assert not (mod == "aio" or mod.startswith("aio."))
 
     # Check compressed wheel payload stays strictly under 1024 KB
     buf = io.BytesIO()
