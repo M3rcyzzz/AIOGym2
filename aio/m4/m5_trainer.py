@@ -2077,10 +2077,20 @@ def ppo_update_m5(
         {k: v[::g_stride] for k, v in buf.sysid_static.items()},
     )
 
-    # Shape-adaptive micro-batch & time chunking (keeps 48x20 @ T=320, G=4 safely < 20 GB VRAM!)
-    is_large_plant = (ncv >= 36) or (nmv >= 16)
-    mb_size = min(ng, max(1, int(train_cfg.micro_batch_48 if is_large_plant else train_cfg.micro_batch)))
-    tc_size = min(t_len, max(1, int(train_cfg.time_chunk_48 if is_large_plant else train_cfg.time_chunk)))
+    # Shape-adaptive micro-batch & time chunking (3-tier edge budget: 12x5 <= 60, 24x10 ~ 240, 48x20 ~ 960)
+    edge_cnt = int(ncv) * int(nmv)
+    is_large_plant = (ncv >= 36) or (nmv >= 16) or (edge_cnt >= 500)
+    is_mid_plant = (not is_large_plant) and (edge_cnt >= 180)
+    if is_large_plant:
+        mb_size = min(ng, max(1, int(train_cfg.micro_batch_48)))
+        tc_size = min(t_len, max(1, int(train_cfg.time_chunk_48)))
+    elif is_mid_plant:
+        mb_mid = max(int(train_cfg.micro_batch_48) * 2, int(train_cfg.micro_batch) // 2)
+        mb_size = min(ng, max(1, min(int(train_cfg.micro_batch), mb_mid)))
+        tc_size = min(t_len, max(1, int(train_cfg.time_chunk)))
+    else:
+        mb_size = min(ng, max(1, int(train_cfg.micro_batch)))
+        tc_size = min(t_len, max(1, int(train_cfg.time_chunk)))
     time_ranges = [(t0, min(t_len, t0 + tc_size)) for t0 in range(0, t_len, tc_size)]
 
     # Precompute EMA anchor (ema_mu, ema_std) ONCE under no_grad reusing cached pair/gram!
@@ -2748,7 +2758,8 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
 
     policy_compiled: nn.Module = wrapper.policy
     if train_cfg.compile and hasattr(torch, "compile"):
-        policy_compiled = torch.compile(wrapper.policy)  # type: ignore[assignment]
+        wrapper.policy.compile_modules(mode="default", dynamic=True)
+        ema_policy.compile_modules(mode="default", dynamic=True)
 
     target_end = int(train_cfg.iters)
     if train_cfg.stop_after is not None:
@@ -3055,7 +3066,10 @@ def calibrate_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
     ema_policy = M5Policy(m5_cfg).to(device)
     ema_policy.load_state_dict(wrapper.policy.state_dict(), strict=True)
     optimizer = torch.optim.AdamW(wrapper.parameters(), lr=float(train_cfg.lr), weight_decay=float(train_cfg.weight_decay))
-    policy_compiled: nn.Module = torch.compile(wrapper.policy) if (train_cfg.compile and hasattr(torch, "compile")) else wrapper.policy  # type: ignore[assignment]
+    policy_compiled: nn.Module = wrapper.policy
+    if train_cfg.compile and hasattr(torch, "compile"):
+        wrapper.policy.compile_modules(mode="default", dynamic=True)
+        ema_policy.compile_modules(mode="default", dynamic=True)
 
     base_seed = int(train_cfg.seed)
     cap_pre = min(int(train_cfg.max_prehistory), max(0, int(train_cfg.steps) // 4))
