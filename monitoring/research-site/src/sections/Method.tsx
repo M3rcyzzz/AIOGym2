@@ -90,15 +90,15 @@ const SPEC_BLOCKS: Block[] = [
     ],
   },
   {
-    h: ["4 · Training pipeline (cloned-tree RL + hybrid DAgger)", "4 · 训练路线（克隆树强化学习 + 混合纠偏）"],
+    h: ["4 · Training pipeline (published M.2 & active M.5 Search-Distill)", "4 · 训练路线（公开版 M.2 与在研 M.5 搜索自蒸馏）"],
     items: [
       [
-        "Phase 1 warm-up mixes noisy causal-oracle rollouts, policy rollouts, and PRBS excitation to calibrate online identification, world prediction, and multi-size coordination.",
-        "阶段 1 热启混合含噪因果 oracle 示范、策略闭环采样与 PRBS 激励，校准在线辨识、世界预测与跨规模协同。",
+        "Published AIO M.2.30M.OmniPlan warm-up mixes noisy causal-oracle rollouts, policy rollouts, and PRBS excitation, followed by cloned-state multi-branch tree RL (PPO + AWR + KL trust region) directly on black-box Hflash rollouts.",
+        "公开版 AIO M.2.30M.OmniPlan 先混合含噪因果 oracle 示范、策略闭环采样与 PRBS 激励热启，再在黑盒 Hflash 闭环轨迹上用克隆状态多分叉树强化学习（PPO + AWR + KL 信任域）优化长程控制代价与零跳停安全。",
       ],
       [
-        "Phase 2 adds cloned-state multi-branch tree RL (PPO + AWR + KL trust region) directly on black-box Hflash closed-loop rollouts, optimizing long-horizon control loss, tail risk, and safety without differentiating through the simulator.",
-        "阶段 2 在黑盒 Hflash 闭环轨迹上引入克隆状态多分叉树强化学习（PPO + AWR + KL 信任域），不穿过仿真器求导，直接优化长程控制代价、尾部风险与零跳停安全。",
+        "Active AIO M.5 research retires pure-PPO (after diagnosing 81–89% step-0 boundary push-out and weak joint-action credit assignment) and transitions to Hflash Real-Fork Search + Iterative Self-Distillation: model-free structured local joint-action search on real Hflash, freeze_at + resampled shared-RN causal isolation, POMDP sister-plant belief evaluation, near-zero 3e-6 action-head init (0.000% 3-seed push-out), DreamerV3 Symlog TwoHot truncated value head, and periodic Reanalyze—gated on Pure-DEV by the Phase-1 Three-Metric Flywheel while preserving pure-neural zero-search deployment.",
+        "在研 AIO M.5 已退役纯 PPO（定位到第 0 步 81–89% 边界推出与联合动作信用分配薄弱），切换至 Hflash 真分叉搜索 + 迭代自蒸馏：直接在真实 Hflash 上做无学习型世界模型的结构化局部联合动作搜索，结合 freeze_at 与重采样共享随机种子杜绝未来泄漏、POMDP 历史一致姊妹装置信念评估、3e-6 近零动作头初始化（3 种子推出率 0.000%）、DreamerV3 Symlog TwoHot 截断价值头与周期性 Reanalyze，先通过 Pure-DEV 阶段 1 三指标飞轮验证，部署态仍保持纯神经、零搜索单次前向推理。",
       ],
     ],
   },

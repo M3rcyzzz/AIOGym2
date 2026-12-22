@@ -1,7 +1,7 @@
 import * as React from "react"
 import { useLang } from "@/lib/i18n"
 import type { Progress } from "@/lib/data"
-import { selectCurveRuns, TrainCurves } from "@/sections/TrainCurves"
+import { selectCurveRuns, TrainCurves, TrainStandby } from "@/sections/TrainCurves"
 
 /* Training progress bars & live learning curves (Mercy 11-15 + permanent G4 real-time curves).
    train-status.json is not part of a release: the Mac next to the Colab watchers writes it into the live release
@@ -111,6 +111,12 @@ function displayLabelOf(r: TrainRun, labels: TrainLabel[] | undefined, tr: (en: 
   return labelOf(r.name, labels, tr)
 }
 
+const M5_NAME_RE = /^(?:m5[_-]|aio[-_.]?m\.?5)/i
+
+export function isM5Run(r: TrainRun): boolean {
+  return r.trainer === "m5" || r.trainer === "m5_search" || M5_NAME_RE.test(r.name)
+}
+
 export function TrainBars({ p }: { p: Progress | null }) {
   const { tr, lang } = useLang()
   const s = useTrainStatus()
@@ -123,14 +129,14 @@ export function TrainBars({ p }: { p: Progress | null }) {
     const isFlagshipOrM5 =
       r.hardware?.host_tier === "flagship_g4" ||
       r.curves?.hardware?.host_tier === "flagship_g4" ||
-      r.trainer === "m5"
+      isM5Run(r)
     const autoShow = hit == null && isFlagshipOrM5
     if (r.stale || (!autoShow && !labelHit(r.name, labels)?.show)) return false
     if (r.state === "running") return true
     return r.state === "quiet" && (r.host != null || (r.row_at != null && now - r.row_at < 3600))
   })
   const curveRuns = s ? selectCurveRuns(s.runs, labels, now, labelHit) : []
-  if (!s || (runs.length === 0 && curveRuns.length === 0)) return null
+  if (!s) return null
   const age = Math.max(0, now - s.updated)
   const stale = age > STALE
   const running = stale ? 0 : runs.filter((r) => r.state === "running").length
@@ -144,6 +150,9 @@ export function TrainBars({ p }: { p: Progress | null }) {
         ? tr("GPU workers", "训练机")
         : "Colab"
   const displayLabel = (r: TrainRun) => displayLabelOf(r, labels, tr)
+  if (runs.length === 0 && curveRuns.length === 0) {
+    return <TrainStandby status={s} now={now} stale={stale} where={where} />
+  }
   return (
     <div className="flex flex-col gap-3">
       {curveRuns.length > 0 && (
