@@ -186,6 +186,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="0.15,0.35,0.65",
         help="Comma-separated step scales eta for belief-grad candidate slots (e.g. '0.15,0.35,0.65')",
     )
+    ap.add_argument(
+        "--diff-policy-continuation",
+        dest="diff_policy_continuation",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Roll frozen policy continuation mu_pi(j) inside belief-grad nominal causal rollout (default: False)",
+    )
 
     # Off-policy replay & periodic Reanalyze
     ap.add_argument("--replay-capacity", type=int, default=2048, help="Max items in prioritized SearchReplayBuffer")
@@ -327,6 +334,7 @@ def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConf
         diff_grad_horizon=int(args.diff_grad_horizon),
         diff_n_grad_steps=int(args.diff_n_grad_steps),
         diff_step_scales=_parse_step_scales(args.diff_step_scales),
+        diff_policy_continuation=bool(args.diff_policy_continuation),
         replay_capacity=int(args.replay_capacity),
         max_prefix_len=int(args.max_prefix_len),
         reanalyze_store_frac=float(args.reanalyze_store_frac),
