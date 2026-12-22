@@ -186,28 +186,6 @@ def _parse_m5_label(name, cmd=None, config=None):
         elif any(p in ('60m', '61m', '60.6m') for p in parts) or any(p in ('60m', '61m') for p in dot_parts):
             size = 'large'
 
-    temporal = str(_cfg_get(cfg, 'temporal_mode') or '').strip().lower() or None
-    if not temporal and toks:
-        t_flag = flag(toks, '--temporal-mode', str)
-        if t_flag:
-            temporal = t_flag.strip().lower()
-    if not temporal:
-        if 'gated_linear' in raw_name.lower() or 'glr' in parts:
-            temporal = 'gated_linear'
-        elif 'gru_ms' in raw_name.lower() or 'gru' in parts:
-            temporal = 'gru_ms'
-
-    pair_mem = str(_cfg_get(cfg, 'pair_mem_mode') or '').strip().lower() or None
-    if not pair_mem and toks:
-        p_flag = flag(toks, '--pair-mem-mode', str)
-        if p_flag:
-            pair_mem = p_flag.strip().lower()
-    if not pair_mem:
-        if 'learned_gated' in raw_name.lower() or 'lg' in parts:
-            pair_mem = 'learned_gated'
-        elif 'fixed_stats' in raw_name.lower() or 'fixed' in parts:
-            pair_mem = 'fixed_stats'
-
     seed = None
     cfg_seed = _cfg_get(cfg, 'seed')
     if _finite(cfg_seed):
@@ -225,8 +203,9 @@ def _parse_m5_label(name, cmd=None, config=None):
             seed = int(m_seed.group(1))
 
     if model_name:
-        base_en = model_name
-        base_zh = model_name
+        clean_name = re.sub(r'\.PureNeural$', '', model_name).strip()
+        base_en = clean_name
+        base_zh = clean_name
     elif size in M5_SIZE_PARAMS:
         sz_cap = size.capitalize()
         pm_str = M5_SIZE_PARAMS[size]
@@ -236,18 +215,8 @@ def _parse_m5_label(name, cmd=None, config=None):
         base_en = 'AIO M.5'
         base_zh = 'AIO M.5'
 
-    arch_parts = [x for x in (temporal, pair_mem) if x]
-    arch_str = ' + '.join(arch_parts) if arch_parts else None
-
-    arm_tag = next((p for p in parts if re.fullmatch(r'arm\d+', p)), None)
     en_bits = [base_en]
     zh_bits = [base_zh]
-    if arch_str:
-        en_bits.append(arch_str)
-        zh_bits.append(arch_str)
-    elif arm_tag:
-        en_bits.append(arm_tag)
-        zh_bits.append(arm_tag)
     if seed is not None:
         en_bits.append(f'seed {seed}')
         zh_bits.append(f'种子 {seed}')

@@ -86,12 +86,12 @@ function labelHit(name: string, labels: TrainLabel[] | undefined) {
     .sort((a, b) => b.prefix.length - a.prefix.length)[0]
 }
 
-export function labelOf(name: string, labels: TrainLabel[] | undefined, tr: (en: string, zh: string) => string) {
+export function labelOf(name: string, labels: TrainLabel[] | undefined, tr: (en: string, zh: string) => string, includeSeed = false) {
   const m = /^(.*?)[-_]s(\d+)$/.exec(name)
   const base = (m ? m[1] : name).replace(/^scr-/, "")
   const hit = labelHit(name, labels)
   const text = hit ? tr(hit.en, hit.zh) : base
-  return m ? `${text} · ${tr("seed", "种子")} ${m[2]}` : text
+  return (m && (includeSeed || !hit)) ? `${text} · ${tr("seed", "种子")} ${m[2]}` : text
 }
 
 function span(sec: number, tr: (en: string, zh: string) => string) {
@@ -105,10 +105,17 @@ function clock(t: number, lang: string) {
   return new Date(t * 1000).toLocaleString(lang === "zh" ? "zh-CN" : "en-GB", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "Asia/Shanghai" })
 }
 
-function displayLabelOf(r: TrainRun, labels: TrainLabel[] | undefined, tr: (en: string, zh: string) => string) {
-  if (labelHit(r.name, labels)) return labelOf(r.name, labels, tr)
-  if (r.label) return tr(r.label, r.label_zh ?? r.label)
-  return labelOf(r.name, labels, tr)
+function cleanFallbackLabel(raw: string): string {
+  return raw
+    .replace(/\.PureNeural\b/g, "")
+    .replace(/\s*·\s*(?:gated_linear|gru_ms|learned_gated|fixed_stats|arm\d+)(?:\s*\+\s*(?:gated_linear|gru_ms|learned_gated|fixed_stats|arm\d+))*/gi, "")
+    .trim()
+}
+
+function displayLabelOf(r: TrainRun, labels: TrainLabel[] | undefined, tr: (en: string, zh: string) => string, includeSeed = false) {
+  if (labelHit(r.name, labels)) return labelOf(r.name, labels, tr, includeSeed)
+  if (r.label) return cleanFallbackLabel(tr(r.label, r.label_zh ?? r.label))
+  return labelOf(r.name, labels, tr, includeSeed)
 }
 
 const M5_NAME_RE = /^(?:m5[_-]|aio[-_.]?m\.?5)/i
@@ -143,13 +150,25 @@ export function TrainBars({ p }: { p: Progress | null }) {
   const hasColab = Boolean(s.colab_sessions && Object.keys(s.colab_sessions).length > 0)
   const hasWorkers = s.source === "fleet" || Boolean(s.workers && Object.keys(s.workers).length > 0)
   const where = hasColab && hasWorkers
-    ? tr("Colab G4 & GPU workers", "Colab G4 与训练机")
+    ? tr("GPU cluster", "训练集群")
     : hasColab
-      ? tr("Colab G4", "Colab G4")
+      ? tr("Cloud GPU", "云端 GPU")
       : hasWorkers
-        ? tr("GPU workers", "训练机")
-        : "Colab"
-  const displayLabel = (r: TrainRun) => displayLabelOf(r, labels, tr)
+        ? tr("GPU servers", "训练服务器")
+        : tr("GPU cluster", "训练集群")
+  const seenKeys = new Set<string>()
+  const uniqueBaseCounts = new Map<string, number>()
+  for (const r of [...runs, ...curveRuns]) {
+    const k = `${r.job}/${r.name}`
+    if (seenKeys.has(k)) continue
+    seenKeys.add(k)
+    const baseLbl = displayLabelOf(r, labels, tr, false)
+    uniqueBaseCounts.set(baseLbl, (uniqueBaseCounts.get(baseLbl) ?? 0) + 1)
+  }
+  const displayLabel = (r: TrainRun) => {
+    const baseLbl = displayLabelOf(r, labels, tr, false)
+    return displayLabelOf(r, labels, tr, (uniqueBaseCounts.get(baseLbl) ?? 0) > 1)
+  }
   if (runs.length === 0 && curveRuns.length === 0) {
     return <TrainStandby status={s} now={now} stale={stale} where={where} />
   }

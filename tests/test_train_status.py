@@ -629,18 +629,22 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
         return hits[0] if hits else None
 
     labels = notes["train_labels"]
-    for active_name in ("aio-m461m-hflash100-g4-main", "aio-m461m-hflash100-g4-main-s871"):
-        hit_main = label_hit(active_name, labels)
-        assert hit_main is not None
-        assert hit_main.get("show") is True
-        assert "AIO M.4.61M.DirectRL" in hit_main["en"]
-        assert "v46_hflash100" in hit_main["en"]
-        assert "AIO M.4.61M.DirectRL" in hit_main["zh"]
-        assert "v46_hflash100" in hit_main["zh"]
+    # Active 3-scale M.5 runs match longest-prefix entries with clean readable labels (show=True)
+    for active_name, expected_scale in (
+        ("m5_search_v2_large60m_s5001", "AIO M.5.60M"),
+        ("AIO-M.5.25M.SearchDistill-V2-Medium-s5001", "AIO M.5.25M"),
+        ("AIO-M.5.8M.SearchDistill-V2-Small-s5001", "AIO M.5.8M"),
+    ):
+        hit_active = label_hit(active_name, labels)
+        assert hit_active is not None
+        assert hit_active.get("show") is True
+        assert expected_scale in hit_active["en"]
+        assert expected_scale in hit_active["zh"]
 
-    # Superseded prior G4 run must match its prefix (after -s<seed> strip) and stay hidden (show=False)
-    hit_old = label_hit("aio-m45-60m-g4-s871", labels)
-    assert hit_old is not None and hit_old.get("show") is False
+    # Retired M.4 runs match their prefixes and stay hidden (show=False)
+    for retired_name in ("aio-m461m-hflash100-g4-main", "aio-m45-60m-g4-s871"):
+        hit_old = label_hit(retired_name, labels)
+        assert hit_old is not None and hit_old.get("show") is False
 
     # Current public baseline remains AIO M.2.30M.OmniPlan and bilingual checks pass cleanly
     assert "AIO M.2.30M.OmniPlan" in notes["status"]["pill"]

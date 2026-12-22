@@ -18,15 +18,15 @@ def test_m5_command_detection_and_bilingual_labels():
     assert ts._is_train_cmd(["python3", "-m", "aio.m4.bench_suite", "eval-hflash"]) is False
 
     en, zh = ts._parse_m5_label("m5_arm2_small_glr_lg_s5001")
-    assert en == "AIO M.5 Small (7.8M) · gated_linear + learned_gated · seed 5001"
-    assert zh == "AIO M.5 Small（7.8M） · gated_linear + learned_gated · 种子 5001"
+    assert en == "AIO M.5 Small (7.8M) · seed 5001"
+    assert zh == "AIO M.5 Small（7.8M） · 种子 5001"
 
     en2, zh2 = ts._parse_m5_label(
         "m5_custom_run",
         cmd=["python3", "scripts/train_m5.py", "--size", "large", "--temporal-mode", "gru_ms", "--pair-mem-mode", "fixed_stats", "--seed", "777"],
     )
-    assert en2 == "AIO M.5 Large (60.6M) · gru_ms + fixed_stats · seed 777"
-    assert zh2 == "AIO M.5 Large（60.6M） · gru_ms + fixed_stats · 种子 777"
+    assert en2 == "AIO M.5 Large (60.6M) · seed 777"
+    assert zh2 == "AIO M.5 Large（60.6M） · 种子 777"
 
     en3, zh3 = ts._parse_m5_label(
         "m5_arm2_small_glr_lg_s5001",
@@ -37,8 +37,8 @@ def test_m5_command_detection_and_bilingual_labels():
             "seed": 5001,
         },
     )
-    assert en3 == "AIO M.5.8M.PureNeural · gated_linear + learned_gated · seed 5001"
-    assert zh3 == "AIO M.5.8M.PureNeural · gated_linear + learned_gated · 种子 5001"
+    assert en3 == "AIO M.5.8M · seed 5001"
+    assert zh3 == "AIO M.5.8M · 种子 5001"
 
 
 def test_m5_metrics_downsampling_ema_sparse_aux_and_strict_json():
@@ -245,8 +245,8 @@ def test_colab_probe_script_execution_banner_parsing_and_run_status(tmp_path):
     assert item["trainer"] == "m5"
     assert item["rows"] == 200 and item["total"] == 1200
     assert item["t_row"] == 20.0 and item["eta"] is not None
-    assert item["label"] == "AIO M.5.8M.PureNeural · gated_linear + learned_gated · seed 5001"
-    assert item["label_zh"] == "AIO M.5.8M.PureNeural · gated_linear + learned_gated · 种子 5001"
+    assert item["label"] == "AIO M.5.8M · seed 5001"
+    assert item["label_zh"] == "AIO M.5.8M · 种子 5001"
     assert item["hardware"]["host_tier"] == "flagship_g4"
     assert item["hardware"]["vram_used_gb"] == 48.0
     assert item["hardware"]["vram_total_gb"] == 95.6
@@ -435,11 +435,14 @@ def test_research_site_live_curves_bilingual_and_dist_integrity():
 
     curves_src = (src_dir / "sections" / "TrainCurves.tsx").read_text(encoding="utf-8")
     bars_src = (src_dir / "sections" / "TrainBars.tsx").read_text(encoding="utf-8")
-    # Neutral pure-DEV distinction from frozen 8-track bench
+    # Neutral development-validation distinction from frozen 8-track bench
     assert "frozen 8-track AIOGym Bench" in curves_src
     assert "冻结 8 赛道 AIOGym Bench" in curves_src
     # Supports both screen and full_720 markers & awaiting-first-eval honest empty state
-    assert "full_720" in curves_src and "Awaiting first pure-DEV validation checkpoint" in curves_src
+    assert "full_720" in curves_src and "Awaiting first validation checkpoint" in curves_src
+    # Standard project metrics only (never plot opaque internal negative dev_score)
+    assert "dev_score_screen" not in curves_src and "DEV score" not in curves_src
+    assert "mean_loss" in curves_src and "mean_in_band_pct" in curves_src and "mean_safe_pct" in curves_src
     # Zero hardcoded run names (100% dynamic from train-status.json)
     assert "m5_arm2_small_glr_lg" not in curves_src
     assert "m5_arm2_small_glr_lg" not in bars_src
@@ -527,8 +530,8 @@ def test_sanitize_json_and_all_probes_handle_nan_inf_strict_json(tmp_path):
     assert item is not None
     assert item["state"] == "running"
     assert item["rows"] == 2 and item["total"] == 1200
-    assert item["label"] == "AIO M.5.25M.PureNeural · gated_linear + learned_gated · seed 5001"
-    assert item["label_zh"] == "AIO M.5.25M.PureNeural · gated_linear + learned_gated · 种子 5001"
+    assert item["label"] == "AIO M.5.25M · seed 5001"
+    assert item["label_zh"] == "AIO M.5.25M · 种子 5001"
     assert item["hardware"]["host_tier"] == "worker"
     assert item["hardware"]["vram_total_gb"] == 23.9
     assert len(item["curves"]["train"]) == 2
@@ -650,7 +653,7 @@ def test_windows_worker_probe_uses_stdin_with_tiny_cmdline(monkeypatch):
     assert r["name"] == "AIO-M.5.8M.Arm1-gru-fixed-v2-s5001"
     assert r["state"] == "running"
     assert r["rows"] == 4 and r["total"] == 1200
-    assert r["label"] == "AIO M.5.8M.PureNeural · gru_ms + fixed_stats · seed 5001"
+    assert r["label"] == "AIO M.5.8M · seed 5001"
     assert r["hardware"]["gpu_name"] == "NVIDIA GeForce RTX 4090 Laptop GPU"
     assert r["hardware"]["host_tier"] == "worker"
     assert r["hardware"]["gpu_util_pct"] == 92.0

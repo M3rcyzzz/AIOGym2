@@ -1,7 +1,8 @@
 import { useLang } from "@/lib/i18n"
 
-/* Architecture diagrams matching live code on main:
-   - Current public checkpoint: AIO M.2.30M.OmniPlan (aio/m2_net.py, ~30.4M, 8-layer d=384, NeuralPairMemory 1..128, 3-iter LatentMPCPlanner). */
+/* Architecture and training diagrams:
+   - NetworkDiagram: single pure-neural control network deployed standalone (no PID, Smith predictor, QP/MPC, critic, or search).
+   - TrainingDiagram: fast vectorized Hflash plant simulation, multi-branch candidate action forking, evaluation under uncertainty, and self-distillation back into the single pure-neural policy. */
 
 type Item = [string, string]
 
@@ -24,7 +25,7 @@ function NetworkSvg() {
           viewBox="0 0 1020 442"
           className="mx-auto block h-auto min-w-[760px] w-full"
           role="img"
-          aria-label={tr("End-to-end control network architecture diagram", "端到端控制网络结构示意图")}
+          aria-label={tr("Pure-neural control network architecture diagram", "纯神经控制网络架构示意图")}
         >
           <defs>
             <marker id="arr-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
@@ -39,34 +40,34 @@ function NetworkSvg() {
           </defs>
 
           <rect x="8" y="8" width="1004" height="426" rx="10" fill="#ffffff" stroke="var(--fx-black)" strokeWidth="1.5" />
-          <rect x="20" y="18" width="328" height="24" rx="12" fill="var(--fx-black)" />
-          <text x="184" y="34" textAnchor="middle" fontSize="12" fontWeight="600" fill="#ffffff">
-            {tr("Deployed Runtime · One Standalone Neural Network", "上线部署态 · 单一独立神经网络（无公式与求解器）")}
+          <rect x="20" y="18" width="356" height="24" rx="12" fill="var(--fx-black)" />
+          <text x="198" y="34" textAnchor="middle" fontSize="12" fontWeight="600" fill="#ffffff">
+            {tr("Deployed Runtime · One Pure-Neural Policy", "部署运行态 · 单一纯神经网络（无求解器与搜索）")}
           </text>
           <text x="996" y="34" textAnchor="end" fontSize="12" fill="var(--fx-black-4)">
-            {tr("AIO M.2.30M.OmniPlan · 30.4M · any plant size", "AIO M.2.30M.OmniPlan · 3040 万参数 · 适配任意规模")}
+            {tr("Shared weights · any plant size (4×2 to 48×20)", "共享权重 · 适配任意规模（4×2 至 48×20）")}
           </text>
 
           <rect x="22" y="64" width="186" height="84" rx="7" fill="var(--surface)" stroke="var(--border)" strokeWidth="1.4" />
           <text x="115" y="88" textAnchor="middle" fontSize="13" fontWeight="600" fill="var(--fx-black)">
-            {tr("CV & DV Readings", "被控量与可测扰动")}
+            {tr("CV & DV Readings", "被控量与扰动读数")}
           </text>
           <text x="115" y="108" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("Normalized history", "无量纲历史读数")}
+            {tr("Rolling sensor history", "滚动仪表历史")}
           </text>
           <text x="115" y="128" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("Shared encoder → 384d (M.2)", "共享编码器 → 384 维（M.2）")}
+            {tr("Shared channel encoder", "共享通道编码器")}
           </text>
 
           <rect x="22" y="162" width="186" height="84" rx="7" fill="var(--surface)" stroke="var(--border)" strokeWidth="1.4" />
           <text x="115" y="186" textAnchor="middle" fontSize="13" fontWeight="600" fill="var(--fx-black)">
-            {tr("Valve States (MV)", "阀门状态与上步动作")}
+            {tr("MV States & Moves", "操纵量状态与历史")}
           </text>
           <text x="115" y="206" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("Position + rate limit", "阀位 + 速率限制 + 增量")}
+            {tr("Position + rate limits", "当前位置 + 速率限制")}
           </text>
           <text x="115" y="226" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("Shared encoder → 384d (M.2)", "共享编码器 → 384 维（M.2）")}
+            {tr("Shared channel encoder", "共享通道编码器")}
           </text>
 
           <rect x="22" y="262" width="186" height="50" rx="7" fill="#ffffff" stroke="var(--chart-1)" strokeWidth="1.3" strokeDasharray="4 3" />
@@ -74,7 +75,7 @@ function NetworkSvg() {
             {tr("Loop Pairing (optional)", "回路配对提示（可选）")}
           </text>
           <text x="115" y="301" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("Attention bias (hidden in 25%)", "仅作注意力偏置（25% 隐藏）")}
+            {tr("Hidden in ~25% of runs", "约 25% 训练回合隐藏")}
           </text>
 
           <circle cx="246" cy="155" r="15" fill="var(--ok-bg)" stroke="var(--chart-3)" strokeWidth="1.8" />
@@ -86,65 +87,65 @@ function NetworkSvg() {
 
           <rect x="292" y="60" width="326" height="248" rx="9" fill="var(--fx-black)" />
           <text x="455" y="84" textAnchor="middle" fontSize="13.5" fontWeight="600" fill="#ffffff">
-            {tr("8-Layer Spatio-Temporal Backbone (M.2 · ×8)", "8 层时空 Transformer 主干（M.2 · 重复 ×8）")}
+            {tr("Pure-Neural Spatio-Temporal Backbone", "纯神经时空交互主干")}
           </text>
           <text x="455" y="102" textAnchor="middle" fontSize="12" fill="var(--fx-lime)">
-            {tr("Width 384 · 8 heads · d_pair 48 · Pre-RMSNorm", "宽 384 · 8 注意力头 · 边宽 48 · Pre-RMSNorm")}
+            {tr("M.2 (30.4M public) · M.5 (8M / 25M / 60M)", "M.2（30.4M 公开版）· M.5（8M / 25M / 60M）")}
           </text>
 
           <rect x="308" y="114" width="294" height="39" rx="5" fill="#18202c" stroke="#364152" strokeWidth="1.2" />
-          <text x="320" y="131" fontSize="12.5" fontWeight="600" fill="#ffffff">{tr("A. Temporal Attention (past 256 steps)", "A. 时间注意力（回看自身过去 256 步）")}</text>
-          <text x="320" y="147" fontSize="12" fill="#cbd5e1">{tr("RoPE · QK-Norm · KV Cache at runtime", "RoPE 位置编码 · QK-Norm · 运行时 KV 缓存")}</text>
+          <text x="320" y="131" fontSize="12.5" fontWeight="600" fill="#ffffff">{tr("1. Per-Channel Temporal Memory", "1. 单通道时间记忆")}</text>
+          <text x="320" y="147" fontSize="12" fill="#cbd5e1">{tr("Tracks trends, oscillation, and slow drift", "捕捉趋势、振荡、积分液位与慢漂移")}</text>
 
           <rect x="308" y="161" width="294" height="39" rx="5" fill="#18202c" stroke="var(--chart-3)" strokeWidth="1.2" />
-          <text x="320" y="178" fontSize="12.5" fontWeight="600" fill="var(--fx-lime)">{tr("B. Multi-Lag Cross-Channel Attention", "B. 多滞后跨通道注意力（覆盖纯滞后）")}</text>
-          <text x="320" y="194" fontSize="12" fill="#cbd5e1">{tr("Direct lookback across lags 1..128 steps", "直接回看 1–128 步多档延迟通道")}</text>
+          <text x="320" y="178" fontSize="12.5" fontWeight="600" fill="var(--fx-lime)">{tr("2. Cross-Channel Interaction", "2. 跨通道交互")}</text>
+          <text x="320" y="194" fontSize="12" fill="#cbd5e1">{tr("Coordinates all CVs, DVs, and MVs together", "同步协调全部被控量、扰动与操纵量")}</text>
 
           <rect x="308" y="208" width="294" height="39" rx="5" fill="#18202c" stroke="var(--chart-3)" strokeWidth="1.3" />
-          <text x="320" y="225" fontSize="12.5" fontWeight="600" fill="#ffffff">{tr("C. Axial Pair-Edge & Cross-Channel Mix", "C. 轴向边特征与同刻多变量协同")}</text>
-          <text x="320" y="241" fontSize="12" fill="#cbd5e1">{tr("CV–MV edge tokens + optional pairing bias", "CV–MV 边表征交互 + 可选配对偏置")}</text>
+          <text x="320" y="225" fontSize="12.5" fontWeight="600" fill="#ffffff">{tr("3. Variable-Size CV–MV Pair Reasoning", "3. 可变规模 CV–MV 配对推理")}</text>
+          <text x="320" y="241" fontSize="12" fill="#cbd5e1">{tr("Infers coupling & dead times across any size", "跨任意维度推断通道耦合与纯滞后关系")}</text>
 
           <rect x="308" y="255" width="294" height="39" rx="5" fill="#18202c" stroke="#364152" strokeWidth="1.2" />
-          <text x="320" y="272" fontSize="12.5" fontWeight="600" fill="#ffffff">{tr("D. LatentMPCPlanner (3 neural iters)", "D. 隐空间规划头 LatentMPCPlanner（3 步）")}</text>
-          <text x="320" y="288" fontSize="12" fill="#cbd5e1">{tr("Multi-step neural coordination · zero solver", "纯神经隐空间多步推演协同 · 零数值求解器")}</text>
+          <text x="320" y="272" fontSize="12.5" fontWeight="600" fill="#ffffff">{tr("4. Direct Joint Coordination", "4. 直接多变量协同决策")}</text>
+          <text x="320" y="288" fontSize="12" fill="#cbd5e1">{tr("Single forward pass · no online solver", "单次前向推理完成协同 · 无在线求解器")}</text>
 
           <line x1="618" y1="155" x2="656" y2="155" stroke="var(--fx-black)" strokeWidth="1.8" markerEnd="url(#arr-ink)" />
 
           <rect x="660" y="64" width="308" height="106" rx="8" fill="#ffffff" stroke="var(--fx-black)" strokeWidth="2" />
           <text x="814" y="88" textAnchor="middle" fontSize="13.5" fontWeight="600" fill="var(--fx-black)">
-            {tr("Direct Valve Output Head", "阀门动作输出头（每阀独立输出）")}
+            {tr("Joint Action Output Head", "联合控制输出头")}
           </text>
           <text x="814" y="109" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("MV token + long memory + coupling message", "阀门特征 + 长时记忆 + 耦合协调信息")}
+            {tr("Reads MV state + temporal & pair memory", "融合通道状态、时间记忆与耦合信息")}
           </text>
           <text x="814" y="128" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("Learned step-size scale → tanh rate limit", "自适应步幅缩放 → tanh 单步速率限幅")}
+            {tr("Bounded by each MV's rate & travel limits", "严格遵守每台阀门的速率与上下限位")}
           </text>
           <rect x="678" y="139" width="272" height="22" rx="4" fill="var(--fx-black)" />
           <text x="814" y="154" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--fx-lime)">
-            {tr("Output: Direct Valve Move Δu_t", "输出：直接阀门控制增量 Δu_t")}
+            {tr("Output: Bounded Joint Move ΔMV", "输出：联合限幅控制增量 ΔMV")}
           </text>
 
           <rect x="660" y="190" width="308" height="66" rx="7" fill="var(--ok-bg)" stroke="var(--chart-3)" strokeWidth="1.5" />
           <text x="814" y="212" textAnchor="middle" fontSize="13" fontWeight="600" fill="var(--ok)">
-            {tr("Long-Term Channel Memory (EMA)", "通道长时记忆（多尺度指数移动平均）")}
+            {tr("Long-Horizon Channel Memory", "长时程通道记忆")}
           </text>
           <text x="814" y="231" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("4–2,048 steps · captures slow drift & levels", "4–2,048 步周期 · 捕捉慢漂移与液位趋势")}
+            {tr("Carries slow drift & in-transit valve moves", "记录慢漂移趋势与在途滞后动作")}
           </text>
           <text x="814" y="247" textAnchor="middle" fontSize="12" fill="var(--ok)">
-            {tr("Feeds back into Layer 0 on next step", "下一步经右侧回路直接送回第 0 层")}
+            {tr("Updates incrementally at every step", "每拍增量更新并送入下一步")}
           </text>
 
           <rect x="660" y="272" width="308" height="66" rx="7" fill="var(--ok-bg)" stroke="var(--chart-3)" strokeWidth="1.5" />
           <text x="814" y="294" textAnchor="middle" fontSize="13" fontWeight="600" fill="var(--ok)">
-            {tr("Online Coupling Memory", "在线耦合与延迟记忆")}
+            {tr("Online Pair & Delay Memory", "在线配对与滞后记忆")}
           </text>
           <text x="814" y="313" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("NeuralPairMemory (lags 1–128)", "纯神经多滞后记忆 NeuralPairMemory（1–128 步）")}
+            {tr("Learns CV–MV gain signs & lags from data", "从运行历史在线推断增益方向与延迟")}
           </text>
           <text x="814" y="329" textAnchor="middle" fontSize="12" fill="var(--ok)">
-            {tr("Multi-lag coupling ID → Backbone + Planner", "多滞后耦合辨识 → 注入主干与规划头")}
+            {tr("Guides coordination without step tests", "免阶跃测试引导多回路协同")}
           </text>
 
           <path d="M638 155 V223 H656" fill="none" stroke="var(--fx-black)" strokeWidth="1.6" markerEnd="url(#arr-ink)" />
@@ -161,7 +162,7 @@ function NetworkSvg() {
           />
           <rect x="318" y="395" width="344" height="24" rx="5" fill="#ffffff" stroke="var(--chart-3)" strokeWidth="1.1" />
           <text x="490" y="411" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--ok)">
-            {tr("Feedback ①: Long memory & delay summary → Layer 0", "跨步反馈 ①：长时记忆与在途延迟汇总 → 送入第 0 层")}
+            {tr("Step feedback ①: Channel memory → next step", "跨步反馈 ①：通道长时记忆 → 送入下一拍")}
           </text>
 
           <path
@@ -174,7 +175,7 @@ function NetworkSvg() {
           />
           <rect x="480" y="355" width="360" height="24" rx="5" fill="#ffffff" stroke="var(--chart-3)" strokeWidth="1.1" />
           <text x="660" y="371" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--ok)">
-            {tr("Feedback ②: Online coupling & belief memory → Backbone + Head", "跨步反馈 ②：在线耦合与信念记忆 → 引导主干与输出头")}
+            {tr("Step feedback ②: Pair & delay memory → backbone", "跨步反馈 ②：在线耦合与滞后记忆 → 引导主干")}
           </text>
         </svg>
       </div>
@@ -189,10 +190,10 @@ function TrainingSvg() {
     <div>
       <div className="overflow-x-auto rounded-[8px] border bg-[var(--surface)] p-2 sm:p-3">
         <svg
-          viewBox="0 0 1060 486"
+          viewBox="0 0 1060 468"
           className="mx-auto block h-auto min-w-[780px] w-full"
           role="img"
-          aria-label={tr("Black-box Hflash two-stage training architecture diagram", "基于 Hflash 黑盒仿真的两阶段训练架构示意图")}
+          aria-label={tr("Hflash multi-branch simulation and self-distillation training diagram", "基于 Hflash 多分叉仿真与自蒸馏的训练流程示意图")}
         >
           <defs>
             <marker id="t-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
@@ -212,162 +213,153 @@ function TrainingSvg() {
           <rect x="12" y="18" width="228" height="236" rx="10" fill="var(--fx-black)" />
           <rect x="26" y="32" width="174" height="22" rx="11" fill="var(--fx-lime)" />
           <text x="113" y="47" textAnchor="middle" fontSize="12" fontWeight="700" fill="var(--fx-black)">
-            {tr("Deployed Model", "上线唯一部署 · 模型")}
+            {tr("Deployed Alone", "部署唯一保留模块")}
           </text>
           <text x="126" y="80" textAnchor="middle" fontSize="14" fontWeight="600" fill="#ffffff">
-            {tr("Control Policy", "端到端控制网络")}
+            {tr("Pure-Neural Policy", "纯神经控制网络")}
           </text>
           <text x="126" y="100" textAnchor="middle" fontSize="12" fill="var(--fx-lime)">
-            {tr("AIO M.2.30M.OmniPlan (30.4M)", "AIO M.2.30M.OmniPlan（3040 万参数）")}
+            {tr("8M / 25M / 30.4M / 60M", "8M / 25M / 30.4M / 60M")}
           </text>
           <text x="126" y="128" textAnchor="middle" fontSize="12" fill="#e2e8f0">
-            {tr("Sees ONLY public noisy", "只看公开无量纲含噪仪表")}
+            {tr("Sees only public noisy", "只读取公开含噪仪表历史")}
           </text>
           <text x="126" y="146" textAnchor="middle" fontSize="12" fill="#e2e8f0">
-            {tr("instrument observations", "不接触方程与隐藏负荷")}
+            {tr("CV / DV / MV history", "不接触方程与隐藏负荷")}
           </text>
           <rect x="24" y="170" width="204" height="68" rx="6" fill="#18202c" stroke="#364152" />
           <text x="126" y="191" textAnchor="middle" fontSize="12" fontWeight="600" fill="#ffffff">
-            {tr("Decoupled Rollout & Learn", "采样与训练彻底解耦")}
+            {tr("Zero Search at Deploy", "部署态零搜索")}
           </text>
           <text x="126" y="210" textAnchor="middle" fontSize="12" fill="#cbd5e1">
-            {tr("Rollout: black-box closed-loop", "采样：黑盒闭环交互")}
+            {tr("No PID, MPC, or critic", "无 PID、MPC 或价值网络")}
           </text>
           <text x="126" y="227" textAnchor="middle" fontSize="12" fill="#cbd5e1">
-            {tr("Update: parallel Transformer", "更新：整段并行 Transformer 更新")}
+            {tr("Single forward pass / step", "每拍仅单次前向推理")}
           </text>
 
-          <rect x="306" y="10" width="740" height="332" rx="10" fill="#ffffff" stroke="var(--chart-1)" strokeWidth="1.8" strokeDasharray="7 5" />
+          <rect x="306" y="10" width="740" height="320" rx="10" fill="#ffffff" stroke="var(--chart-1)" strokeWidth="1.8" strokeDasharray="7 5" />
           <rect x="322" y="20" width="460" height="24" rx="12" fill="var(--surface)" stroke="var(--chart-1)" strokeWidth="1.2" />
           <text x="552" y="36" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--chart-1)">
-            {tr("Training & Exam Infrastructure (removed at deployment)", "训练与考场基础设施（模型部署上线时全部移除）")}
+            {tr("Training & Evaluation Only (stripped at deployment)", "仅训练与评测阶段使用（上线部署时全部移除）")}
           </text>
 
           <line x1="240" y1="88" x2="320" y2="88" stroke="var(--fx-black)" strokeWidth="1.8" markerEnd="url(#t-ink)" />
-          <text x="280" y="80" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--fx-black)">{tr("u_t", "阀门 u_t")}</text>
+          <text x="280" y="80" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--fx-black)">{tr("ΔMV", "控制量 ΔMV")}</text>
           <line x1="324" y1="128" x2="244" y2="128" stroke="var(--fx-black)" strokeWidth="1.8" markerEnd="url(#t-ink)" />
-          <text x="280" y="146" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--fx-black)">{tr("o_t", "读数 o_t")}</text>
+          <text x="280" y="146" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--fx-black)">{tr("readings", "实时读数")}</text>
           <rect x="247" y="160" width="52" height="34" rx="5" fill="var(--ok-bg)" stroke="var(--chart-3)" />
-          <text x="273" y="175" textAnchor="middle" fontSize="12" fontWeight="700" fill="var(--ok)">{tr("black-box", "黑盒")}</text>
-          <text x="273" y="189" textAnchor="middle" fontSize="12" fill="var(--ok)">{tr("closed-loop", "闭环")}</text>
+          <text x="273" y="175" textAnchor="middle" fontSize="12" fontWeight="700" fill="var(--ok)">{tr("closed", "闭环")}</text>
+          <text x="273" y="189" textAnchor="middle" fontSize="12" fill="var(--ok)">{tr("loop", "交互")}</text>
 
-          <rect x="324" y="56" width="346" height="272" rx="9" fill="#f0f7ff" stroke="var(--chart-1)" strokeWidth="2" />
+          <rect x="324" y="56" width="346" height="260" rx="9" fill="#f0f7ff" stroke="var(--chart-1)" strokeWidth="2" />
           <rect x="336" y="68" width="322" height="24" rx="5" fill="var(--chart-1)" />
           <text x="497" y="84" textAnchor="middle" fontSize="12.5" fontWeight="700" fill="#ffffff">
-            {tr("Hflash · Open-Source Simulator & Benchmark", "Hflash · 开源黑盒过程仿真与评测引擎")}
+            {tr("Hflash · Fast Vectorized Plant Simulator", "Hflash · 高速向量化过程仿真引擎")}
           </text>
 
           <rect x="336" y="102" width="322" height="96" rx="6" fill="#ffffff" stroke="var(--chart-3)" strokeWidth="1.4" />
           <text x="348" y="121" fontSize="12" fontWeight="700" fill="var(--ok)">
-            {tr("Training (forward-only black-box RL)", "训练（纯前向黑盒交互）")}
+            {tr("Training plant pool", "训练装置池")}
           </text>
           <text x="348" y="140" fontSize="12" fill="var(--fx-black)">
-            {tr("• Generated (14 + 60 specs): 4×2 to 48×20", "• 生成场景（14 类 + 60 规格）：4×2 至 48×20")}
+            {tr("• 14 generated families + 60 regimes (4×2–48×20)", "• 14 类生成装置 + 60 组合工况（4×2 至 48×20）")}
           </text>
           <text x="348" y="158" fontSize="12" fill="var(--fx-black-4)">
-            {tr("  load shocks, 128-step dead time, faults", "  含突发负荷冲击、128 步纯滞后与故障")}
+            {tr("  load shocks, 128-step dead time, faults", "  突发负荷冲击、128 步纯滞后与设备故障")}
           </text>
           <text x="348" y="176" fontSize="12" fill="var(--fx-black)">
-            {tr("• Mechanistic scenes (34): ODE/DAE physics", "• 机理场景（34 族）：微分方程物理模型")}
+            {tr("• 34 mechanistic ODE/DAE physics plants", "• 34 套一阶原理微分方程物理装置")}
           </text>
           <text x="348" y="191" fontSize="12" fill="var(--fx-black-4)">
-            {tr("  75%–78% told pairing · 22%–25% blind", "  75%–78% 告知配对 · 22%–25% 盲控")}
+            {tr("  ~75% paired · ~25% blind (no pairing hints)", "  约 75% 告知配对 · 约 25% 无提示盲控")}
           </text>
 
-          <rect x="336" y="208" width="322" height="108" rx="6" fill="#ffffff" stroke="var(--fx-black-4)" strokeWidth="1.3" strokeDasharray="4 3" />
+          <rect x="336" y="208" width="322" height="96" rx="6" fill="#ffffff" stroke="var(--fx-black-4)" strokeWidth="1.3" strokeDasharray="4 3" />
           <text x="348" y="227" fontSize="12" fontWeight="700" fill="var(--fx-black)">
-            {tr("Separated validation & test", "选模验证与冻结评测隔离")}
+            {tr("Strictly separated evaluation", "严格隔离的验证与正式跑分")}
           </text>
           <text x="348" y="246" fontSize="12" fill="var(--fx-black-4)">
-            {tr("1. 6-track dev-val for checkpoint selection", "1. 独立 6 赛道 dev-val 选模")}
+            {tr("1. Internal dev suites (loss, in-band %, safe %)", "1. 内部开发验证集（平均损失、带内率、安全率）")}
           </text>
           <text x="348" y="264" fontSize="12" fill="var(--fx-black-4)">
-            {tr("2. 8 frozen AIOGym Bench tracks (20 mech)", "2. 冻结 8 赛道 AIOGym Bench（含 20 机理）")}
+            {tr("2. Frozen 8-track AIOGym Bench (20 mech plants)", "2. 冻结 8 赛道 AIOGym Bench（含 20 套机理）")}
           </text>
           <text x="348" y="282" fontSize="12" fill="var(--chart-1)" fontWeight="600">
-            {tr("3. Closed blind release audit", "3. 独立封闭发布盲审")}
-          </text>
-          <text x="348" y="299" fontSize="12" fill="var(--fx-black-4)">
-            {tr("   3 unseen SciPy ODE + extreme MIMO (≤36×15)", "   3 套未见 SciPy ODE + 极端 MIMO（≤36×15）")}
+            {tr("3. Independent 900-step blind test (SciPy ODE)", "3. 独立 900 步盲测（外部 SciPy ODE 与大拓扑）")}
           </text>
 
-          <rect x="702" y="56" width="328" height="122" rx="8" fill="#ffffff" stroke="var(--fx-black)" strokeWidth="1.5" />
+          <rect x="702" y="56" width="328" height="118" rx="8" fill="#ffffff" stroke="var(--fx-black)" strokeWidth="1.5" />
           <text x="866" y="78" textAnchor="middle" fontSize="13" fontWeight="700" fill="var(--fx-black)">
-            {tr("Phase 1 · Hybrid DAgger & World Pretraining", "阶段 1 · 混合纠偏与世界模型预热")}
+            {tr("1 · Multi-Branch Candidate Forking", "1 · 同状态多分叉候选动作模拟")}
           </text>
           <text x="866" y="99" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("Policy rollouts + noisy causal-oracle + PRBS", "策略闭环采样 + 含噪因果 oracle + PRBS 激励")}
+            {tr("Fork multiple joint action candidates from the", "在决策点从同一装置状态分叉多组联合候选动作")}
           </text>
-          <text x="866" y="118" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("Calibrates multi-lag ID & multi-horizon world head", "校准多滞后辨识与多步世界预测头")}
+          <text x="866" y="117" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
+            {tr("exact same simulated plant state", "在向量化仿真中并行展开真实闭环轨迹")}
           </text>
           <text x="866" y="137" textAnchor="middle" fontSize="12" fill="var(--ok)">
-            {tr("Includes blind-pairing & delayed-analyzer scenes", "覆盖盲控与延迟分析仪场景")}
+            {tr("Includes short-horizon rollouts under", "增益方向未知时，结合不确定条件下的")}
           </text>
-          <text x="866" y="156" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("Training-only auxiliaries removed at deploy", "仅训练期辅助头在部署时全部移除")}
-          </text>
-
-          <line x1="670" y1="118" x2="698" y2="118" stroke="var(--fx-black)" strokeWidth="1.7" markerEnd="url(#t-ink)" />
-          <line x1="866" y1="178" x2="866" y2="196" stroke="var(--chart-3)" strokeWidth="2" markerEnd="url(#t-green)" />
-          <rect x="876" y="180" width="144" height="16" rx="3" fill="#ffffff" />
-          <text x="879" y="191" fontSize="12" fontWeight="600" fill="var(--ok)">{tr("Phase 2 transition", "切入阶段 2")}</text>
-
-          <rect x="702" y="200" width="328" height="128" rx="8" fill="var(--ok-bg)" stroke="var(--chart-3)" strokeWidth="1.7" />
-          <text x="866" y="222" textAnchor="middle" fontSize="13" fontWeight="700" fill="var(--ok)">
-            {tr("Phase 2 · Cloned-Tree Black-Box RL", "阶段 2 · 克隆状态分叉树黑盒强化学习")}
-          </text>
-          <text x="866" y="242" textAnchor="middle" fontSize="12" fill="var(--fx-black)">
-            {tr("Forks K=8 branches from identical live states", "从同一真实状态克隆 K=8 条分支并行试跑")}
-          </text>
-          <text x="866" y="261" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("Dual-Clip PPO + AWR + tail-risk weighting", "Dual-Clip PPO + AWR + 尾部风险加权")}
-          </text>
-          <text x="866" y="278" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("192–224 step horizons penetrate dead times", "192–224 步长程分叉穿透长纯滞后")}
-          </text>
-          <text x="866" y="298" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--ok)">
-            {tr("EMA trust region & target-std anchor", "EMA 信任域与目标标准差锚定")}
-          </text>
-          <text x="866" y="316" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("Optimizes control loss & zero-trip safety", "直接优化真实控制代价与零跳停安全")}
+          <text x="866" y="154" textAnchor="middle" fontSize="12" fill="var(--ok)">
+            {tr("uncertainty when gain signs are unknown", "短视距局部推演生成候选控制动作")}
           </text>
 
-          <line x1="670" y1="256" x2="698" y2="256" stroke="var(--chart-1)" strokeWidth="1.7" markerEnd="url(#t-blue)" />
+          <line x1="670" y1="115" x2="698" y2="115" stroke="var(--fx-black)" strokeWidth="1.7" markerEnd="url(#t-ink)" />
+          <line x1="866" y1="174" x2="866" y2="194" stroke="var(--chart-3)" strokeWidth="2" markerEnd="url(#t-green)" />
+
+          <rect x="702" y="198" width="328" height="118" rx="8" fill="var(--ok-bg)" stroke="var(--chart-3)" strokeWidth="1.7" />
+          <text x="866" y="220" textAnchor="middle" fontSize="13" fontWeight="700" fill="var(--ok)">
+            {tr("2 · Closed-Loop Trajectory Scoring", "2 · 闭环轨迹评估与优选")}
+          </text>
+          <text x="866" y="241" textAnchor="middle" fontSize="12" fill="var(--fx-black)">
+            {tr("Compare real multi-step control loss & safety", "直接比较各分支的真实多步控制损失与安全率")}
+          </text>
+          <text x="866" y="260" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
+            {tr("Training-only value head estimates tail cost", "辅助价值模块估计长程余留控制代价")}
+          </text>
+          <text x="866" y="279" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
+            {tr("Selects strictly better, trip-free control moves", "筛选出更稳、更低损失且零跳停的控制动作")}
+          </text>
+          <text x="866" y="299" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--ok)">
+            {tr("All search & critic modules removed at deploy", "搜索与价值模块仅用于训练，部署时全部剥离")}
+          </text>
+
+          <line x1="670" y1="254" x2="698" y2="254" stroke="var(--chart-1)" strokeWidth="1.7" markerEnd="url(#t-blue)" />
 
           <path
-            d="M1030 118 H1044 V422 H534"
+            d="M1030 256 H1044 V408 H534"
             fill="none"
             stroke="var(--chart-2)"
             strokeWidth="2.1"
             strokeDasharray="6 4"
             markerEnd="url(#t-orange)"
           />
-          <line x1="1030" y1="264" x2="1044" y2="264" stroke="var(--chart-2)" strokeWidth="2.1" strokeDasharray="6 4" />
 
-          <rect x="560" y="370" width="464" height="32" rx="6" fill="#ffffff" stroke="var(--chart-2)" strokeWidth="1.3" />
-          <text x="792" y="390" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--warn)">
-            {tr("Parallel Sequence Update (black-box RL)", "整段并行强化学习更新（黑盒闭环环境）")}
-          </text>
-
-          <rect x="12" y="366" width="518" height="104" rx="8" fill="var(--warn-bg)" stroke="var(--chart-2)" strokeWidth="1.6" />
-          <text x="271" y="390" textAnchor="middle" fontSize="13.5" fontWeight="600" fill="var(--warn)">
-            {tr("Parallel Sequence Update + Multi-GPU Sync (DiLoCo)", "整段并行更新 + 多卡分布式协同（DiLoCo）")}
-          </text>
-          <text x="271" y="412" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("Full (B × T) Transformer pass via FlashAttention / SDPA", "录下采样记忆后整段 B×T 并行前反向（FlashAttention / SDPA）")}
-          </text>
-          <text x="271" y="432" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("Muon (2D matrices) + AdamW (biases/norms) · periodic weight merge", "Muon（矩阵）+ AdamW（偏置/归一化）· 云地显卡周期合并权重")}
-          </text>
-          <text x="271" y="452" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("Audited directly on 720-step AIOGym Bench", "在经审计的 720 步 AIOGym Bench 上定期验收")}
+          <rect x="570" y="362" width="454" height="30" rx="6" fill="#ffffff" stroke="var(--chart-2)" strokeWidth="1.3" />
+          <text x="797" y="381" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--warn)">
+            {tr("Better simulated moves → supervised distillation targets", "仿真优选出的控制动作 → 作为神经网络自蒸馏目标")}
           </text>
 
-          <line x1="126" y1="366" x2="126" y2="258" stroke="var(--chart-2)" strokeWidth="2.1" strokeDasharray="6 4" markerEnd="url(#t-orange)" />
-          <rect x="17" y="294" width="218" height="32" rx="5" fill="#ffffff" stroke="var(--chart-2)" strokeWidth="1.1" />
-          <text x="126" y="314" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--warn)">
-            {tr("Weight update → Control Model", "参数更新 → 控制模型权重")}
+          <rect x="12" y="356" width="518" height="96" rx="8" fill="var(--warn-bg)" stroke="var(--chart-2)" strokeWidth="1.6" />
+          <text x="271" y="380" textAnchor="middle" fontSize="13.5" fontWeight="600" fill="var(--warn)">
+            {tr("3 · Self-Distillation into the Single Policy Network", "3 · 自蒸馏更新单一纯神经控制网络")}
+          </text>
+          <text x="271" y="402" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
+            {tr("Distills improved joint actions into the pure-neural policy", "将多分叉仿真找到的更优联合动作蒸馏回纯神经策略")}
+          </text>
+          <text x="271" y="422" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
+            {tr("Evaluated periodically on separate dev suites (loss, in-band %, safe %)", "定期在独立开发集核验平均控制损失、带内率与安全率")}
+          </text>
+          <text x="271" y="440" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
+            {tr("Frozen 8-track AIOGym Bench is run only after training completes", "仅在训练达标后才执行冻结 8 赛道 AIOGym Bench 正式跑分")}
+          </text>
+
+          <line x1="126" y1="356" x2="126" y2="258" stroke="var(--chart-2)" strokeWidth="2.1" strokeDasharray="6 4" markerEnd="url(#t-orange)" />
+          <rect x="17" y="292" width="218" height="32" rx="5" fill="#ffffff" stroke="var(--chart-2)" strokeWidth="1.1" />
+          <text x="126" y="312" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--warn)">
+            {tr("Updated weights → Policy", "权重更新 → 纯神经策略")}
           </text>
         </svg>
       </div>
@@ -378,48 +370,48 @@ function TrainingSvg() {
 
 const NET_NOTES: { h: Item; t: Item }[] = [
   {
-    h: ["Shared weights across sizes", "不同规模共用权重"],
+    h: ["One weight set across plant sizes", "一套权重适配任意规模"],
     t: [
-      "Shared encoders make the weights independent of loop count, so one model handles 12×5, 24×10, and 48×20 plants directly.",
-      "共享编码器不绑定回路数，同一套权重可直接控制 12×5、24×10 与 48×20 装置。",
+      "Shared per-channel encoders and variable-size pair reasoning let one network control 4×2, 12×5, 24×10, and 48×20 plants without retraining.",
+      "共享通道编码器与可变规模配对推理使同一套权重无需重训即可直接控制 4×2、12×5、24×10 与 48×20 装置。",
     ],
   },
   {
-    h: ["Handling long dead times", "直面几十步长纯滞后"],
+    h: ["Built for long dead times", "应对长纯滞后与大惯性"],
     t: [
-      "Multi-lag attention and in-transit move summaries let the model anticipate delayed sensor responses instead of over-correcting.",
-      "多滞后注意力与在途动作汇总让模型提前预判延迟响应，避免静默期反复过调。",
+      "Temporal memory and in-transit move tracking help the policy account for delayed sensor responses instead of over-correcting.",
+      "时间记忆与在途动作追踪让模型提前消化尚未显现的滞后响应，避免静默期内反复过调。",
     ],
   },
   {
-    h: ["Pure-neural latent planning", "纯神经隐空间规划"],
+    h: ["Pure-neural deployment", "部署态纯神经网络"],
     t: [
-      "AIO M.2.30M.OmniPlan combines multi-lag NeuralPairMemory (lags 1–128) with a 3-iteration LatentMPCPlanner in one forward pass, without any online solver.",
-      "AIO M.2.30M.OmniPlan 将多滞后 NeuralPairMemory（1–128 步）与 3 步隐空间规划头融入单次前向推理，部署态不含在线求解器。",
+      "At deployment, only a single neural forward pass runs per control step—no PID, Smith predictor, QP/MPC solver, critic, or tree search.",
+      "部署时每拍只运行一次神经网络前向推理，不含 PID、史密斯预估器、QP/MPC 求解器、价值网络或在线搜索。",
     ],
   },
 ]
 
 const TRAIN_NOTES: { h: Item; t: Item }[] = [
   {
-    h: ["Decoupled rollout & update", "采样与学习彻底解耦"],
+    h: ["Forking real closed-loop rollouts", "真实闭环多分叉模拟"],
     t: [
-      "Hflash runs forward-only in closed loop; GPUs then update the Transformer in parallel across full (B, T) sequences.",
-      "Hflash 纯前向闭环采样并记录快照，GPU 再整段 (B, T) 并行更新 Transformer。",
+      "At decision points in Hflash, the trainer forks multiple candidate joint actions from the exact same plant state and measures their actual closed-loop cost and safety.",
+      "在 Hflash 仿真决策点，训练器从同一状态分叉测试多组候选联合动作，直接测量各自的真实闭环控制损失与安全性。",
     ],
   },
   {
-    h: ["DAgger warm-up and RL", "DAgger 预训练与强化学习"],
+    h: ["Local rollouts under uncertainty", "未知增益下的局部推演"],
     t: [
-      "Stage A uses MPC demonstrations on paired episodes. Stage B uses black-box reinforcement learning.",
-      "阶段 A 在已知配对的回合中使用 MPC 示范。阶段 B 采用黑盒强化学习。",
+      "When loop pairing or valve gain signs are unknown, training also uses short-horizon local rollouts under uncertainty to propose safe, informative candidate moves.",
+      "当回路配对或阀门作用方向未知时，训练阶段还结合不确定条件下的短视距局部推演生成更稳健的候选动作。",
     ],
   },
   {
-    h: ["Penetrating slow dynamics", "穿透大惯性与防漂移"],
+    h: ["Distill and strip search", "自蒸馏后彻底移除搜索"],
     t: [
-      "Exploration lasts 1, 4 or 8 steps. A KL penalty limits policy changes relative to a moving average.",
-      "每次探索持续 1、4 或 8 步。KL 惩罚限制策略相对滑动平均值的变化。",
+      "The better moves are distilled back into the single policy network. All simulation lookahead and auxiliary value modules exist only during training.",
+      "更优的控制动作被蒸馏回单一策略网络；所有模拟前瞻搜索与辅助价值模块仅存在于训练期，部署时全部移除。",
     ],
   },
 ]
@@ -432,11 +424,11 @@ export function NetworkDiagram() {
     <figure className="rounded-[10px] border bg-card p-4 sm:p-5">
       <figcaption className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h4 className="text-base font-semibold">{tr("Network architecture: one standalone control model", "网络结构图：单一独立控制模型")}</h4>
+          <h4 className="text-base font-semibold">{tr("Network architecture: one standalone pure-neural policy", "网络架构：单一独立纯神经策略")}</h4>
           <p className="mt-0.5 text-sm text-muted-foreground">
             {tr(
-              "AIO M.2.30M.OmniPlan (30.4M) spatio-temporal Transformer with multi-lag coupling memory and 3-iter LatentMPCPlanner; no PID or MPC solver inside.",
-              "AIO M.2.30M.OmniPlan（3040 万参数）时空 Transformer，内置多滞后耦合记忆与 3 步隐空间规划头；内部无任何 PID 或优化求解器。",
+              "Reads rolling CV/DV/MV history through temporal memory, cross-channel interaction, and pair reasoning, outputting bounded ΔMV directly.",
+              "通过时间记忆、跨通道交互与配对推理读取滚动 CV/DV/MV 历史，直接输出限幅联合控制增量 ΔMV。",
             )}
           </p>
         </div>
@@ -463,17 +455,17 @@ export function TrainingDiagram() {
     <figure className="rounded-[10px] border bg-card p-4 sm:p-5">
       <figcaption className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h4 className="text-base font-semibold">{tr("Training architecture: Hflash black-box simulation + RL", "训练结构图：Hflash 黑盒仿真 + 两阶段黑盒强化学习")}</h4>
+          <h4 className="text-base font-semibold">{tr("Training method: Hflash multi-branch simulation & self-distillation", "训练方法：Hflash 多分叉闭环模拟与自蒸馏")}</h4>
           <p className="mt-0.5 text-sm text-muted-foreground">
             {tr(
-              "Hflash trains on 14 generated families + 60 compositional specs and 34 mechanistic units. Checkpoints are selected on dev-val and evaluated on 20 frozen mechanistic cases, frozen tracks, and a closed blind audit.",
-              "Hflash 训练池含 14 类生成场景与 60 项组合规格及 34 族机理装置。权重经独立 dev-val 选模，并在 20 族冻结机理、冻结赛道与独立封闭盲审上验收。",
+              "Forks candidate joint actions from the same plant state inside fast Hflash simulations, scores real trajectories, and distills the better moves into the pure-neural policy.",
+              "在高速 Hflash 仿真中从同一状态分叉测试多组候选联合动作，比较真实闭环表现，并将更优动作蒸馏回纯神经策略网络。",
             )}
           </p>
         </div>
         <div className="flex flex-wrap gap-1.5">
-          <Pill tone="train">{tr("Dashed box: training & exams only", "虚线框：仅训练与评测使用")}</Pill>
-          <Pill tone="grad">{tr("Orange: parallel RL update", "橙色：强化学习并行更新")}</Pill>
+          <Pill tone="train">{tr("Dashed box: training & eval only", "虚线框：仅训练与评测使用")}</Pill>
+          <Pill tone="grad">{tr("Orange: policy distillation", "橙色：策略自蒸馏更新")}</Pill>
         </div>
       </figcaption>
       <TrainingSvg />

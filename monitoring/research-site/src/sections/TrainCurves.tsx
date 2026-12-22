@@ -517,20 +517,18 @@ function EvalPanel({
   run: TrainRun
   tr: Tr
 }) {
-  const [view, setView] = React.useState<"score" | "rates" | "loss">("score")
-  const hasScore = evalPoints.some((e) => e.dev_score != null)
-  const hasRates = evalPoints.some((e) => e.mean_in_band_pct != null || e.mean_safe_pct != null)
+  const [view, setView] = React.useState<"loss" | "rates">("loss")
   const hasLoss = evalPoints.some((e) => e.mean_loss != null)
+  const hasRates = evalPoints.some((e) => e.mean_in_band_pct != null || e.mean_safe_pct != null)
   const hasFull720 = evalPoints.some((e) => e.mode === "full_720")
   const hasScreen = evalPoints.some((e) => e.mode === "screen")
 
-  const options: { id: "score" | "rates" | "loss"; label: string }[] = React.useMemo(
+  const options: { id: "loss" | "rates"; label: string }[] = React.useMemo(
     () => [
-      ...(hasScore ? [{ id: "score" as const, label: tr("DEV score", "DEV 分数") }] : []),
-      ...(hasRates ? [{ id: "rates" as const, label: tr("In-band & safe %", "带内与安全率") }] : []),
-      ...(hasLoss ? [{ id: "loss" as const, label: tr("Mean loss", "平均损失") }] : []),
+      ...(hasLoss ? [{ id: "loss" as const, label: tr("Mean loss ↓", "平均控制损失 ↓") }] : []),
+      ...(hasRates ? [{ id: "rates" as const, label: tr("In-band & safety %", "带内与安全率") }] : []),
     ],
-    [hasScore, hasRates, hasLoss, tr],
+    [hasLoss, hasRates, tr],
   )
 
   React.useEffect(() => {
@@ -540,10 +538,15 @@ function EvalPanel({
   }, [view, options])
 
   const xMaxHint = trainPoints.length > 0 ? trainPoints[trainPoints.length - 1].step : run.rows
-  const latestEval = evalPoints.length > 0 ? evalPoints[evalPoints.length - 1] : null
+  const standardEvalPoints = React.useMemo(
+    () => evalPoints.filter((e) => e.mean_loss != null || e.mean_in_band_pct != null || e.mean_safe_pct != null),
+    [evalPoints],
+  )
+  const latestEval = standardEvalPoints.length > 0 ? standardEvalPoints[standardEvalPoints.length - 1] : null
 
-  const screenPts = React.useMemo(() => evalPoints.filter((e) => e.mode !== "full_720"), [evalPoints])
-  const fullPts = React.useMemo(() => evalPoints.filter((e) => e.mode === "full_720"), [evalPoints])
+  const screenPts = React.useMemo(() => standardEvalPoints.filter((e) => e.mode !== "full_720"), [standardEvalPoints])
+  const fullPts = React.useMemo(() => standardEvalPoints.filter((e) => e.mode === "full_720"), [standardEvalPoints])
+  const fmtLoss = (v: number) => (Math.abs(v) >= 10 ? v.toFixed(1) : v.toFixed(2))
 
   const series: ChartSeries[] = React.useMemo(() => {
     if (view === "rates") {
@@ -552,7 +555,7 @@ function EvalPanel({
         out.push(
           {
             key: "safe_screen",
-            label: fullPts.length > 0 ? tr("Safe % (screen)", "安全率（筛查）") : tr("Safe %", "安全率"),
+            label: fullPts.length > 0 ? tr("Safety % (384)", "安全率（384 步）") : tr("Safety %", "安全率"),
             color: "var(--chart-1)",
             width: 1.8,
             marker: "eval",
@@ -561,7 +564,7 @@ function EvalPanel({
           },
           {
             key: "in_band_screen",
-            label: fullPts.length > 0 ? tr("In-band % (screen)", "带内率（筛查）") : tr("In-band %", "带内率"),
+            label: fullPts.length > 0 ? tr("In-band % (384)", "带内率（384 步）") : tr("In-band %", "带内率"),
             color: "var(--chart-3)",
             width: 2.0,
             marker: "eval",
@@ -574,7 +577,7 @@ function EvalPanel({
         out.push(
           {
             key: "safe_full",
-            label: tr("Safe % (720)", "安全率（720 步）"),
+            label: tr("Safety % (720)", "安全率（720 步）"),
             color: "var(--chart-1)",
             width: 1.8,
             dash: "4 3",
@@ -596,55 +599,28 @@ function EvalPanel({
       }
       return out
     }
-    if (view === "loss") {
-      const out: ChartSeries[] = []
-      if (screenPts.length > 0) {
-        out.push({
-          key: "loss_screen",
-          label: fullPts.length > 0 ? tr("Mean loss ↓ (screen)", "平均损失 ↓（筛查）") : tr("DEV mean loss ↓", "DEV 平均损失 ↓"),
-          color: "var(--chart-2)",
-          width: 2.0,
-          marker: "eval",
-          format: (v) => v.toFixed(3),
-          points: screenPts.map((e) => ({ step: e.step, value: e.mean_loss ?? null, mode: "screen" })),
-        })
-      }
-      if (fullPts.length > 0) {
-        out.push({
-          key: "loss_full",
-          label: tr("Mean loss ↓ (720)", "平均损失 ↓（720 步）"),
-          color: "var(--chart-4)",
-          width: 2.0,
-          dash: "4 3",
-          marker: "eval",
-          format: (v) => v.toFixed(3),
-          points: fullPts.map((e) => ({ step: e.step, value: e.mean_loss ?? null, mode: "full_720" })),
-        })
-      }
-      return out
-    }
     const out: ChartSeries[] = []
     if (screenPts.length > 0) {
       out.push({
-        key: "dev_score_screen",
-        label: fullPts.length > 0 ? tr("DEV screen ↑", "DEV 筛查 ↑") : tr("DEV score ↑", "DEV 分数 ↑"),
+        key: "loss_screen",
+        label: fullPts.length > 0 ? tr("Mean loss ↓ (384)", "平均控制损失 ↓（384 步）") : tr("Mean control loss ↓", "平均控制损失 ↓"),
         color: "var(--chart-1)",
         width: 2.1,
         marker: "eval",
-        format: (v) => v.toFixed(3),
-        points: screenPts.map((e) => ({ step: e.step, value: e.dev_score ?? null, mode: "screen" })),
+        format: fmtLoss,
+        points: screenPts.map((e) => ({ step: e.step, value: e.mean_loss ?? null, mode: "screen" })),
       })
     }
     if (fullPts.length > 0) {
       out.push({
-        key: "dev_score_full",
-        label: tr("DEV 720-step ↑", "DEV 720 步 ↑"),
+        key: "loss_full",
+        label: tr("Mean loss ↓ (720)", "平均控制损失 ↓（720 步）"),
         color: "var(--chart-4)",
         width: 2.1,
         dash: "4 3",
         marker: "eval",
-        format: (v) => v.toFixed(3),
-        points: fullPts.map((e) => ({ step: e.step, value: e.dev_score ?? null, mode: "full_720" })),
+        format: fmtLoss,
+        points: fullPts.map((e) => ({ step: e.step, value: e.mean_loss ?? null, mode: "full_720" })),
       })
     }
     return out
@@ -656,42 +632,42 @@ function EvalPanel({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h5 className="text-[13.5px] font-semibold text-foreground">
-              {tr("Pure-DEV validation curve", "独立 DEV 验证曲线")}
+              {tr("Development validation", "开发集验证曲线")}
             </h5>
             <p className="text-[12px] text-muted-foreground">
               {tr(
-                "In-training pure-DEV suites only (separate from the frozen 8-track AIOGym Bench).",
-                "仅限训练期独立 DEV 诊断套件（与冻结 8 赛道 AIOGym Bench 严格隔离）。",
+                "Internal development suites only — strictly separate from the frozen 8-track AIOGym Bench.",
+                "仅限内部开发验证集，与冻结 8 赛道 AIOGym Bench 严格隔离。",
               )}
             </p>
           </div>
-          {evalPoints.length > 0 && options.length > 1 && (
+          {standardEvalPoints.length > 0 && options.length > 1 && (
             <TogglePills
               options={options}
               value={view}
               onChange={setView}
-              ariaLabel={tr("Pure-DEV metric", "DEV 验证指标")}
+              ariaLabel={tr("Development validation metric", "开发集验证指标")}
             />
           )}
         </div>
 
-        {evalPoints.length === 0 || series.length === 0 ? (
+        {standardEvalPoints.length === 0 || series.length === 0 ? (
           <div className="mt-4 flex min-h-[210px] flex-col items-center justify-center rounded-[6px] border border-dashed bg-[var(--surface)] px-4 py-6 text-center">
             <p className="text-[13px] font-medium text-foreground/85">
               {tr(
-                "Awaiting first pure-DEV validation checkpoint...",
-                "等待首个独立 DEV 验证检查点……",
+                "Awaiting first validation checkpoint...",
+                "等待首个开发集验证检查点……",
               )}
             </p>
             <p className="mt-1 text-[12px] text-muted-foreground">
               {run.rows > 0
                 ? tr(
-                    `Currently at step ${fmtStep(run.rows)}; both 384-step DEV screening and 720-step full DEV checkpoints will appear here automatically.`,
-                    `当前进度为第 ${fmtStep(run.rows)} 步；384 步 DEV 筛查与 720 步完整 DEV 检查点产出后将自动绘制于此。`,
+                    `Currently at step ${fmtStep(run.rows)}; 384-step checks and 720-step full validation checkpoints will appear here automatically.`,
+                    `当前进度为第 ${fmtStep(run.rows)} 步；384 步快检与 720 步完整验证结果产出后将自动绘制于此。`,
                   )
                 : tr(
-                    "384-step DEV screening and 720-step full DEV checkpoints will plot automatically as training progresses.",
-                    "384 步 DEV 筛查与 720 步完整 DEV 检查点将随训练推进自动绘制。",
+                    "384-step checks and 720-step full validation checkpoints will plot automatically as training progresses.",
+                    "384 步快检与 720 步完整验证结果将随训练推进自动绘制。",
                   )}
             </p>
           </div>
@@ -702,9 +678,9 @@ function EvalPanel({
               height={210}
               fixedRange={view === "rates" ? [0, 100] : undefined}
               yUnit={view === "rates" ? "%" : undefined}
-              xDomain={xMaxHint > 0 ? [Math.min(evalPoints[0].step, 1), Math.max(xMaxHint, evalPoints[evalPoints.length - 1].step)] : undefined}
+              xDomain={xMaxHint > 0 ? [Math.min(standardEvalPoints[0].step, 1), Math.max(xMaxHint, standardEvalPoints[standardEvalPoints.length - 1].step)] : undefined}
               tr={tr}
-              ariaLabel={tr("Pure-DEV validation curve vs training step", "独立 DEV 验证曲线（按训练步数）")}
+              ariaLabel={tr("Development validation curve vs training step", "开发集验证曲线（按训练步数）")}
             />
           </div>
         )}
@@ -717,7 +693,7 @@ function EvalPanel({
               <svg width="10" height="10" aria-hidden>
                 <circle cx="5" cy="5" r="3.5" fill="var(--chart-1)" />
               </svg>
-              {tr("384-step screen", "384 步筛查")}
+              {tr("384-step check", "384 步快检")}
             </span>
           )}
           {hasFull720 && (
@@ -725,18 +701,20 @@ function EvalPanel({
               <svg width="12" height="12" aria-hidden>
                 <polygon points="6,1 11,6 6,11 1,6" fill="var(--chart-4)" />
               </svg>
-              {tr("720-step full DEV", "720 步完整 DEV")}
+              {tr("720-step full", "720 步完整验证")}
             </span>
           )}
           {!hasScreen && !hasFull720 && (
-            <span>{tr("Markers: circle = 384-step screen · diamond = 720-step full DEV", "标记：圆点 = 384 步筛查 · 菱形 = 720 步完整 DEV")}</span>
+            <span>{tr("Markers: circle = 384-step check · diamond = 720-step full", "标记：圆点 = 384 步快检 · 菱形 = 720 步完整验证")}</span>
           )}
         </div>
         {latestEval && (
           <span className="num text-foreground/85">
-            {latestEval.mean_in_band_pct != null && tr(`in-band ${latestEval.mean_in_band_pct.toFixed(1)}%`, `带内 ${latestEval.mean_in_band_pct.toFixed(1)}%`)}
-            {latestEval.mean_in_band_pct != null && latestEval.mean_safe_pct != null ? " · " : ""}
-            {latestEval.mean_safe_pct != null && tr(`safe ${latestEval.mean_safe_pct.toFixed(1)}%`, `安全 ${latestEval.mean_safe_pct.toFixed(1)}%`)}
+            {[
+              latestEval.mean_loss != null ? tr(`loss ${fmtLoss(latestEval.mean_loss)}`, `损失 ${fmtLoss(latestEval.mean_loss)}`) : null,
+              latestEval.mean_in_band_pct != null ? tr(`in-band ${latestEval.mean_in_band_pct.toFixed(1)}%`, `带内 ${latestEval.mean_in_band_pct.toFixed(1)}%`) : null,
+              latestEval.mean_safe_pct != null ? tr(`safe ${latestEval.mean_safe_pct.toFixed(1)}%`, `安全 ${latestEval.mean_safe_pct.toFixed(1)}%`) : null,
+            ].filter(Boolean).join(" · ")}
           </span>
         )}
       </div>
@@ -756,9 +734,9 @@ function DynamicsPanel({ trainPoints, run, tr }: { trainPoints: TrainCurvePoint[
 
   const optOptions: { id: "op" | "loss" | "kl" | "grad"; label: string }[] = React.useMemo(
     () => [
-      ...(hasOp ? [{ id: "op" as const, label: tr("Op cost (EMA)", "运行代价 (EMA)") }] : []),
-      ...(hasLoss ? [{ id: "loss" as const, label: tr("Total loss", "总损失") }] : []),
-      ...(hasKl ? [{ id: "kl" as const, label: tr("EMA anchor / KL", "EMA 锚定 / KL") }] : []),
+      ...(hasOp ? [{ id: "op" as const, label: tr("Control cost", "控制代价") }] : []),
+      ...(hasLoss ? [{ id: "loss" as const, label: tr("Training loss", "训练损失") }] : []),
+      ...(hasKl ? [{ id: "kl" as const, label: tr("Policy KL", "策略 KL") }] : []),
       ...(hasGrad ? [{ id: "grad" as const, label: tr("Grad norm", "梯度范数") }] : []),
     ],
     [hasOp, hasLoss, hasKl, hasGrad, tr],
@@ -775,7 +753,7 @@ function DynamicsPanel({ trainPoints, run, tr }: { trainPoints: TrainCurvePoint[
     if (hasAux) {
       out.push({
         key: "aux_sign_acc",
-        label: tr("Aux SysID sign acc", "辅助辨识符号准确率"),
+        label: tr("Gain-sign acc", "增益方向准确率"),
         color: "var(--chart-3)",
         width: 2.0,
         marker: "dot",
@@ -807,7 +785,7 @@ function DynamicsPanel({ trainPoints, run, tr }: { trainPoints: TrainCurvePoint[
       return [
         {
           key: "loss_total",
-          label: tr("Total loss", "总损失"),
+          label: tr("Training loss", "训练损失"),
           color: "var(--chart-4)",
           width: 1.9,
           format: (v) => v.toFixed(2),
@@ -819,7 +797,7 @@ function DynamicsPanel({ trainPoints, run, tr }: { trainPoints: TrainCurvePoint[
       return [
         {
           key: "kl_ema",
-          label: tr("EMA anchor / KL", "EMA 锚定 / KL"),
+          label: tr("Policy KL", "策略 KL"),
           color: "var(--chart-1)",
           width: 1.9,
           format: (v) => v.toFixed(4),
@@ -842,7 +820,7 @@ function DynamicsPanel({ trainPoints, run, tr }: { trainPoints: TrainCurvePoint[
     return [
       {
         key: "op_cost",
-        label: tr("Raw batch op", "原始批次代价"),
+        label: tr("Batch cost", "单步代价"),
         color: "var(--fx-black-2)",
         width: 1.1,
         opacity: 0.45,
@@ -852,7 +830,7 @@ function DynamicsPanel({ trainPoints, run, tr }: { trainPoints: TrainCurvePoint[
       },
       {
         key: "op_ema",
-        label: tr("Op cost EMA", "运行代价 EMA"),
+        label: tr("Smoothed cost (EMA)", "平滑代价 (EMA)"),
         color: "var(--chart-1)",
         width: 2.1,
         format: (v) => v.toFixed(1),
@@ -869,12 +847,12 @@ function DynamicsPanel({ trainPoints, run, tr }: { trainPoints: TrainCurvePoint[
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h5 className="text-[13.5px] font-semibold text-foreground">
-            {tr("Live training dynamics", "实时训练动态")}
+            {tr("Live training metrics", "实时训练指标")}
           </h5>
           <p className="text-[12px] text-muted-foreground">
             {tr(
-              "Online rollout & optimization telemetry from metrics.jsonl (downsampled with EMA smoothing).",
-              "来自 metrics.jsonl 的在线采样与优化遥测（经降采样与 EMA 平滑）。",
+              "Online control cost, safety, and optimizer metrics across training steps.",
+              "随训练步数变化的在线控制代价、安全率与优化指标。",
             )}
           </p>
         </div>
@@ -892,13 +870,13 @@ function DynamicsPanel({ trainPoints, run, tr }: { trainPoints: TrainCurvePoint[
         <div className="mt-1 flex min-h-[210px] flex-col items-center justify-center rounded-[6px] border border-dashed bg-[var(--surface)] px-4 py-6 text-center">
           <p className="text-[13px] font-medium text-foreground/85">
             {run.state === "running" || run.state === "quiet"
-              ? tr("Waiting for the first logged training step...", "等待首个训练步指标写入……")
+              ? tr("Waiting for the first training step...", "等待首个训练步指标写入……")
               : tr("No step-level training metrics recorded yet.", "暂无步级训练指标记录。")}
           </p>
           <p className="mt-1 text-[12px] text-muted-foreground">
             {tr(
-              "Operating cost, optimization loss, and trip-rate telemetry from metrics.jsonl will plot automatically once step 1 completes.",
-              "第 1 步完成后，来自 metrics.jsonl 的运行代价、优化损失与跳停率遥测将自动绘制于此。",
+              "Control cost, training loss, and trip rate will plot automatically once step 1 completes.",
+              "第 1 步完成后，控制代价、训练损失与跳停率将自动绘制于此。",
             )}
           </p>
         </div>
@@ -912,7 +890,7 @@ function DynamicsPanel({ trainPoints, run, tr }: { trainPoints: TrainCurvePoint[
               yUnit="%"
               xDomain={[xMin, xMax]}
               tr={tr}
-              ariaLabel={tr("Auxiliary SysID sign accuracy and trip rate vs training step", "辅助辨识符号准确率与跳停率（按训练步数）")}
+              ariaLabel={tr("Gain-sign accuracy and trip rate vs training step", "增益方向准确率与跳停率（按训练步数）")}
             />
           )}
 
@@ -923,7 +901,7 @@ function DynamicsPanel({ trainPoints, run, tr }: { trainPoints: TrainCurvePoint[
                 height={sysidSeries.length > 0 ? 112 : 210}
                 xDomain={[xMin, xMax]}
                 tr={tr}
-                ariaLabel={tr("Training operating cost and optimization curve vs training step", "训练运行代价与优化指标曲线（按训练步数）")}
+                ariaLabel={tr("Training control cost and loss curve vs training step", "训练控制代价与损失曲线（按训练步数）")}
               />
             </div>
           )}
@@ -1006,9 +984,9 @@ export function TrainStandby({
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
         <div className="flex flex-wrap items-center gap-2">
           <h4 className="text-sm font-semibold text-foreground">
-            {tr("Live learning curves", "实时学习曲线")}
+            {tr("Live training curves", "实时训练曲线")}
           </h4>
-          <StatusBadge running={false}>{tr("Standby / cutover", "待命 / 切换中")}</StatusBadge>
+          <StatusBadge running={false}>{tr("Standby", "待命中")}</StatusBadge>
         </div>
         <span className="num text-[12.5px] text-muted-foreground">
           {tr(`${where} · synced ${spanTime(age, tr)} ago`, `${where} · ${spanTime(age, tr)}前同步`)}
@@ -1017,12 +995,12 @@ export function TrainStandby({
       <p className="mt-2 text-[13px] leading-relaxed text-muted-foreground">
         {stale
           ? tr(
-              "Live telemetry is temporarily delayed during worker or G4 cutover. Pure-DEV validation and training dynamics curves will resume automatically on the next sync.",
-              "训练机或 G4 主卡切换期间实时遥测暂时延迟。下次同步后，独立 DEV 验证曲线与训练动态将自动恢复显示。",
+              "Live telemetry is temporarily delayed while a training server restarts. Validation and training curves will resume automatically on the next sync.",
+              "训练服务器切换期间实时状态暂时延迟，下次同步后验证与训练曲线将自动恢复显示。",
             )
           : tr(
-              "No active training run is streaming curve telemetry right now (brief G4 cutover or between scheduled runs). Pure-DEV validation and step-level optimization curves will appear automatically once the next run logs step 1.",
-              "当前暂无在跑训练任务推送曲线遥测（G4 主卡切换间隙或任务待命中）。下一轮训练启动并写入第 1 步后，独立 DEV 验证曲线与步级优化动态将自动绘制于此。",
+              "No active training run is reporting right now (between scheduled runs). Validation and training curves will appear automatically once the next run logs step 1.",
+              "当前暂无正在上报的训练任务（任务切换间隙）。下一轮训练写入第 1 步后，验证与训练曲线将自动绘制于此。",
             )}
       </p>
     </div>
@@ -1064,16 +1042,16 @@ export function TrainCurves({
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
         <div className="flex flex-wrap items-center gap-2">
           <h4 className="text-sm font-semibold text-foreground">
-            {tr("Live learning curves", "实时学习曲线")}
+            {tr("Live training curves", "实时训练曲线")}
           </h4>
           {isFlagship && (
             <Badge variant="outline" className="border-[var(--fx-deep-green)]/40 bg-accent/70 text-[12px] font-normal text-foreground">
-              {tr("Flagship G4", "主力 G4 大卡")}
+              {tr("Blackwell GPU", "Blackwell GPU")}
             </Badge>
           )}
         </div>
         <span className="text-[12.5px] text-muted-foreground">
-          {tr("Auto-refreshes every 60 s from live telemetry", "每 60 秒从实时遥测自动刷新")}
+          {tr("Auto-refreshes every 60 s", "每 60 秒自动刷新")}
         </span>
       </div>
 
@@ -1086,7 +1064,6 @@ export function TrainCurves({
           {runs.map((r) => {
             const k = keyOf(r)
             const selected = k === keyOf(activeRun)
-            const rFlagship = r.hardware?.host_tier === "flagship_g4" || r.curves?.hardware?.host_tier === "flagship_g4"
             return (
               <button
                 key={k}
@@ -1109,8 +1086,7 @@ export function TrainCurves({
                       : "bg-muted-foreground/50",
                   )}
                 />
-                {rFlagship && <span className="num text-[11px] opacity-80">G4</span>}
-                <span className="max-w-[260px] truncate">{displayLabel(r)}</span>
+                <span className="max-w-[280px] truncate">{displayLabel(r)}</span>
               </button>
             )
           })}
@@ -1120,14 +1096,13 @@ export function TrainCurves({
       <div className="mt-2.5 rounded-[8px] bg-[var(--surface)] px-3 py-2">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <p className="text-[13.5px] font-medium text-foreground">{displayLabel(activeRun)}</p>
-          <span className="num text-[12px] text-muted-foreground">{activeRun.name}</span>
         </div>
         <HardwareStrip hw={hw} run={activeRun} now={now} age={age} tr={tr} />
         {(stale || activeRun.stale) && (
           <p className="mt-1.5 text-[12px] text-warn">
             {tr(
-              "Live telemetry is temporarily delayed; displaying the last cached curve snapshot.",
-              "实时遥测暂时延迟，当前展示最近一次缓存的学习曲线快照。",
+              "Live telemetry is temporarily delayed; displaying the last cached snapshot.",
+              "实时状态暂时延迟，当前展示最近一次缓存的曲线快照。",
             )}
           </p>
         )}
