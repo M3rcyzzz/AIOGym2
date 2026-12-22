@@ -97,12 +97,12 @@ function CompareDots({ t }: { t: ExamTable }) {
         ))}
         <li className="flex items-center gap-1.5">
           <i className="inline-block h-3.5 border-l border-dashed border-[var(--fx-black-4)]" />
-          <span>{tr("100: frozen oracle reference", "100 分冻结 oracle 基准")}</span>
+          <span>{tr("100: causal oracle MPC", "100：因果 oracle MPC")}</span>
         </li>
       </ul>
       <div className="mt-3 hidden items-center gap-x-3 pb-1 text-[13px] text-muted-foreground sm:grid sm:grid-cols-[15rem_1fr_3.5rem]">
         <span>{tr("Benchmark (tap row for scores)", "评测项（点击行展开精确分）")}</span>
-        <span className="text-right">{tr("← Clamped at −40 · 0 Frozen · 100 oracle MPC", "← 低于 −40 贴左截断 · 0 阀门不动 · 100 oracle MPC")}</span>
+        <span className="text-right">{tr("← Clamped at −40 · 0 Hold · 100 causal oracle MPC", "← 低于 −40 贴左截断 · 0 不动基准 · 100 因果 oracle MPC")}</span>
         <span className="text-right font-medium text-foreground">{tr("Model", "模型")}</span>
       </div>
       <div className="flex flex-col">
@@ -168,7 +168,7 @@ function CompareDots({ t }: { t: ExamTable }) {
       <div className="relative mt-1.5 h-5 text-[12px] text-muted-foreground sm:ml-[calc(15rem+0.75rem)] sm:mr-[calc(3.5rem+0.75rem)]" aria-hidden>
         <span className="num absolute left-0">≤{xmin}</span>
         <span className="num absolute -translate-x-1/2 whitespace-nowrap" style={{ left: `${pct(0)}%` }}>
-          <span className="hidden sm:inline">{tr("0 Frozen", "0 阀门不动")}</span>
+          <span className="hidden sm:inline">{tr("0 Hold", "0 不动基准")}</span>
           <span className="sm:hidden">0</span>
         </span>
         <span className="num absolute -translate-x-1/2" style={{ left: `${pct(50)}%` }}>50</span>
@@ -211,7 +211,7 @@ function Bars({ t }: { t: ExamTable }) {
         {hasNeg && (
           <li className="flex items-center gap-1.5">
             <i className="inline-block size-2.5 rounded-[2px] bg-[var(--alarm)]" />
-            {tr("Negative (< 0 = worse than frozen)", "负分（< 0 逊于阀门不动）")}
+            {tr("Negative (< 0 = worse than Hold)", "负分（< 0 逊于不动基准）")}
           </li>
         )}
       </ul>
@@ -287,7 +287,7 @@ function Dots({ t }: { t: ExamTable }) {
         {cand && <li className="flex items-center gap-1.5"><i className="inline-block size-2.5 rounded-full ring-2 ring-white" style={{ background: COLOUR.neon }} />{pick(cand, "name")}</li>}
         {pi && <li className="flex items-center gap-1.5"><i className="inline-block h-3 w-[3px] rounded-full" style={{ background: COLOUR.pi }} />{pick(pi, "name")}</li>}
         {hasNeg && <li className="flex items-center gap-1.5"><i className="inline-block size-3 rounded-full bg-[var(--alarm)] ring-2 ring-white" />{tr("Negative score", "负分")}</li>}
-        <li className="flex items-center gap-1.5"><i className="inline-block h-3.5 border-l border-dashed border-[var(--fx-black-4)]" />{tr("100: frozen oracle reference", "100 分冻结 oracle 基准")}</li>
+        <li className="flex items-center gap-1.5"><i className="inline-block h-3.5 border-l border-dashed border-[var(--fx-black-4)]" />{tr("100: causal oracle MPC", "100：因果 oracle MPC")}</li>
       </ul>
       <div className="mt-3 flex flex-col">
         {items.map(({ c, n, d, m, p }, i) => {
@@ -473,11 +473,11 @@ export function Exam({ p }: { p: Progress | null }) {
   const hasLineage = Boolean(curveList.length || summaryTables.length)
 
   return (
-    <Section id="exam" index="03" title={tr("Exam scores", "考试成绩")}>
+    <Section id="exam" index="03" title={tr("Benchmark scores", "模型跑分")}>
       <p className="mb-4 max-w-[900px] text-sm leading-relaxed text-foreground/80">
         {p.exam_note
           ? tr(p.exam_note.en, p.exam_note.zh)
-          : tr("AIOGym Bench uses frozen Hold and oracle losses as scoring references.", "AIOGym Bench 以冻结的不动和 oracle 代价为计分基准。")}
+          : tr("AIOGym Bench scales scores against Hold (0) and causal oracle MPC (100).", "AIOGym Bench 以不动基准（0 分）和因果 oracle MPC（100 分）为计分标准。")}
       </p>
 
       <div className="flex flex-col gap-4">
@@ -487,10 +487,10 @@ export function Exam({ p }: { p: Progress | null }) {
         {(hasMech || hasLineage) && (
           <Tabs defaultValue={hasLineage ? "lineage" : "mech"} className="w-full">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-base font-semibold">{tr("Full 8-track scoreboard & mechanistic breakdown", "8 赛道同卷全表与机理分装置明细")}</h3>
+              <h3 className="text-base font-semibold">{tr("Full 8-track summary & mechanistic plants", "8 赛道完整跑分与机理装置明细")}</h3>
               <TabsList className="no-scrollbar max-w-full overflow-x-auto">
-                {hasLineage && <TabsTrigger value="lineage">{tr("Full 8-track table & dev-val curve", "8 赛道同卷全表与选模曲线")}</TabsTrigger>}
-                {hasMech && <TabsTrigger value="mech">{tr("Mechanistic breakdown (6 scored + 14 raw)", "机理分装置明细（6 计分 + 14 原始损失）")}</TabsTrigger>}
+                {hasLineage && <TabsTrigger value="lineage">{tr("Full 8-track table & validation curve", "8 赛道明细表与验证曲线")}</TabsTrigger>}
+                {hasMech && <TabsTrigger value="mech">{tr("Mechanistic plants (6 scored + 14 mean loss)", "机理装置明细（6 套计分 + 14 套平均损失）")}</TabsTrigger>}
               </TabsList>
             </div>
             {hasLineage && (

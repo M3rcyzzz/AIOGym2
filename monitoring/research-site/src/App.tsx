@@ -49,7 +49,7 @@ function HeroScoreboard({ p, tr }: { p: Progress | null; tr: Tr }) {
   const tMain = tables.find((t) => t.chart && !t.dots && !t.compare && t.cols.length >= 5)
   const tLineage = tables.find((t) => !t.chart && t.rows.some((r) => r.name.toLowerCase().includes("unpaired")))
   const iInd = findCol(tMain, "industrial")
-  const iShift = findCol(tMain, "shift")
+  const iShift = findCol(tMain, "drift") >= 0 ? findCol(tMain, "drift") : findCol(tMain, "shift")
 
   const indNet = iInd >= 0 ? rowVal(tMain, "net", iInd) : null
   const indMpc = iInd >= 0 ? rowVal(tMain, "dmc", iInd) : null
@@ -58,8 +58,8 @@ function HeroScoreboard({ p, tr }: { p: Progress | null; tr: Tr }) {
   const meanNet = rowMean(tMain, "net")
   const meanMpc = rowMean(tMain, "dmc")
 
-  const blindRow = tLineage?.rows.find((r) => r.name.toLowerCase().includes("unpaired"))
-  const iPub = tLineage ? tLineage.cols.findIndex(([en]) => en.toLowerCase().includes("public")) : -1
+  const blindRow = tLineage?.rows.find((r) => /unpaired|blind/i.test(r.name))
+  const iPub = tLineage ? tLineage.cols.findIndex(([en]) => /public|m\.2\.30m/i.test(en)) : -1
   const blindNet = blindRow && iPub >= 0 ? parseScore(blindRow.v[iPub]) : null
 
   if (indNet == null && shiftNet == null && meanNet == null && blindNet == null) return null
@@ -68,8 +68,8 @@ function HeroScoreboard({ p, tr }: { p: Progress | null; tr: Tr }) {
     <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
       {meanNet != null && (
         <Stat
-          value={meanNet.toFixed(1)}
-          unit={meanMpc != null ? `vs ${meanMpc.toFixed(1)}` : undefined}
+          value={meanNet.toFixed(2)}
+          unit={meanMpc != null ? `vs ${meanMpc.toFixed(2)}` : undefined}
           label={tr(
             "6/7 scored AIOGym Bench mean (vs. Static-model MPC)",
             "6/7 可计分主赛道均分（对照静态模型 MPC）",
@@ -78,31 +78,31 @@ function HeroScoreboard({ p, tr }: { p: Progress | null; tr: Tr }) {
       )}
       {indNet != null && (
         <Stat
-          value={indNet.toFixed(1)}
+          value={indNet.toFixed(2)}
           unit="/ 100"
           label={tr(
-            `6 industrial simulation cases (Static-model MPC ${indMpc?.toFixed(1) ?? "—"})`,
-            `6 个工业仿真案例（静态模型 MPC ${indMpc?.toFixed(1) ?? "—"}）`,
+            `6 industrial mechanistic plants (Static-model MPC ${indMpc?.toFixed(2) ?? "—"})`,
+            `6 套工业机理装置（静态模型 MPC ${indMpc?.toFixed(2) ?? "—"}）`,
           )}
         />
       )}
       {shiftNet != null && (
         <Stat
-          value={shiftNet.toFixed(1)}
-          unit={shiftMpc != null ? `vs ${shiftMpc.toFixed(1)}` : undefined}
+          value={shiftNet.toFixed(2)}
+          unit={shiftMpc != null ? `vs ${shiftMpc.toFixed(2)}` : undefined}
           label={tr(
-            `Permanent drift 12×5 (Static-model MPC ${shiftMpc?.toFixed(1) ?? "—"})`,
-            `永久漂移 12×5（静态模型 MPC ${shiftMpc?.toFixed(1) ?? "—"}）`,
+            `Permanent drift 12×5 (Static-model MPC ${shiftMpc?.toFixed(2) ?? "—"})`,
+            `永久漂移 12×5（静态模型 MPC ${shiftMpc?.toFixed(2) ?? "—"}）`,
           )}
         />
       )}
       {blindNet != null && (
         <Stat
-          value={blindNet.toFixed(1)}
-          unit={tr("100% safe", "零跳停")}
+          value={blindNet.toFixed(2)}
+          unit={tr("100% safe", "100% 安全")}
           label={tr(
-            "Blind pairing 12×5 · no pairing hints",
-            "隐藏配对盲控 12×5 · 零配对提示",
+            "Blind control 12×5 · no pairing hints",
+            "隐藏配对盲控 12×5 · 无配对提示",
           )}
         />
       )}
@@ -127,28 +127,28 @@ export function App() {
 
           <div className="max-w-[920px]">
             <h1 className="text-xl font-semibold tracking-tight sm:text-2xl">
-              {tr("One pretrained neural network for plantwide process control", "单一预训练神经网络做通用先进过程控制（APC）")}
+              {tr("One pure-neural controller for unfamiliar industrial plants", "一个通用纯神经网络，直接控制陌生工业装置")}
             </h1>
             <p className="mt-1.5 text-sm leading-relaxed text-foreground/80">
               {tr(
-                "The network uses instrument history to adjust manipulated variables. These can be valve commands or setpoints for existing control loops. AIOGym Bench compares the network with MPC using a fixed initial model.",
-                "模型根据仪表历史输出操纵量增量。操纵量可以是阀门指令，也可以是已有调节回路的设定值。AIOGym Bench 将它与采用固定初始模型的 MPC 比较。",
+                "One shared neural network controls multivariable industrial processes directly from operating history and real-time readings—without step tests, system identification, or an online MPC solver. Below are live training progress, network architecture, training method, and AIOGym Bench scores compared against static-model MPC.",
+                "单一共享神经网络直接根据运行历史与实时仪表读数调节多变量工业过程，无需阶跃测试、系统辨识或在线 MPC 求解器。下方展示实时训练进展、网络架构、训练方法，以及在 AIOGym Bench 上与静态模型 MPC 的跑分对照。",
               )}
             </p>
           </div>
 
           <dl className="grid gap-2 text-[13px] text-foreground/85 sm:grid-cols-3">
             <div className="rounded-[8px] border bg-card px-3 py-2">
-              <dt className="font-semibold text-foreground">{tr("Public model · AIO M.2.30M.OmniPlan", "公开模型 · AIO M.2.30M.OmniPlan")}</dt>
-              <dd className="mt-0.5 text-muted-foreground">{tr("One 30.4M pure-neural checkpoint (zero deploy formulas) evaluated at 12×5, 24×10 and 48×20.", "单一 3040 万参数纯神经网络权重（部署零公式），直接评测于 12×5、24×10 与 48×20。")}</dd>
+              <dt className="font-semibold text-foreground">{tr("Research direction", "研究方向")}</dt>
+              <dd className="mt-0.5 text-muted-foreground">{tr("Universal pure-neural APC: one shared network across plant sizes (4×2 to 48×20) outputting bounded joint MV moves directly.", "通用纯神经先进过程控制（APC）：一套共享权重跨规模适配 4×2 至 48×20 装置，直接输出限幅操纵量增量。")}</dd>
             </div>
             <div className="rounded-[8px] border bg-card px-3 py-2">
-              <dt className="font-semibold text-foreground">{tr("Score anchors", "计分基准")}</dt>
-              <dd className="mt-0.5 text-muted-foreground">{tr("Hold defines zero. Causal oracle MPC sets the nominal 100-point mark. Scores can be negative or exceed 100.", "不动基准为 0 分，因果 oracle MPC 为名义 100 分基准。得分可为负，也可略超 100。")}</dd>
+              <dt className="font-semibold text-foreground">{tr("Public release · AIO M.2.30M.OmniPlan", "公开模型 · AIO M.2.30M.OmniPlan")}</dt>
+              <dd className="mt-0.5 text-muted-foreground">{tr("30.4M pure-neural checkpoint (no online solver at deploy), 100% safe across all 8 official benchmark tracks.", "3040 万参数纯神经权重（部署态无在线求解器），在全部 8 条正式基准赛道保持 100% 安全。")}</dd>
             </div>
             <div className="rounded-[8px] border bg-card px-3 py-2">
-              <dt className="font-semibold text-foreground">{tr("Separated validation & blind audit", "选模隔离与盲审")}</dt>
-              <dd className="mt-0.5 text-muted-foreground">{tr("Checkpoints are selected on dev-val, tested on 8 frozen AIOGym Bench tracks, and verified on unseen SciPy ODE & extreme MIMO audits.", "权重由 dev-val 选模，再经冻结 8 赛道与未见外部 SciPy ODE / 极端 MIMO 盲审验收。")}</dd>
+              <dt className="font-semibold text-foreground">{tr("Benchmark & separation", "跑分标准与隔离")}</dt>
+              <dd className="mt-0.5 text-muted-foreground">{tr("Official 720-step AIOGym Bench sets 0 = Hold and 100 = causal oracle MPC. Development checks stay strictly separate from frozen benchmarks.", "正式 720 步 AIOGym Bench 以 0 = 不动基准、100 = 因果 oracle MPC 计分；内部开发验证与冻结基准严格隔离。")}</dd>
             </div>
           </dl>
 
@@ -187,7 +187,7 @@ export function App() {
 
 function Header({ p }: { p: Progress | null }) {
   const { tr, pick, lang, setLang } = useLang()
-  const nav: [string, string][] = [["#tasks", tr("Training", "训练")], ["#method", tr("Method", "方法")], ["#exam", tr("Scores", "成绩")], ["#insights", tr("Findings", "结论")]]
+  const nav: [string, string][] = [["#tasks", tr("Training", "训练")], ["#method", tr("Method", "方法")], ["#exam", tr("Benchmarks", "跑分")], ["#insights", tr("Findings", "结论")]]
   return (
     <header className="sticky top-0 z-40 border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/80">
       <div className="mx-auto flex h-14 max-w-[1200px] items-center gap-4 px-4 sm:px-6">

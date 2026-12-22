@@ -4,10 +4,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useLang } from "@/lib/i18n"
 import { NetworkDiagram, TrainingDiagram } from "@/sections/SeqDiagram"
 
-/* 02 · How the controller works, interface boundary, Hflash split, and black-box RL pipeline.
-   Unified naming: AIO M.<ver>.<params>.<feature>.
-   - Current public release: AIO M.2.30M.OmniPlan (aio/m2_net.py, ~30.4M, 8-layer d=384, NeuralPairMemory 1..128, 3-iter LatentMPCPlanner).
-   - Simulator & benchmark: Hflash (https://github.com/M3rcyzzz/Hflash), strictly forward-only. */
+/* 02 · Research direction, pure-neural architecture, interface boundary, and Hflash training method. */
 
 type Item = [string, string]
 type Block = { h: Item; items: Item[] }
@@ -17,88 +14,88 @@ const HFLASH_URL = "https://github.com/M3rcyzzz/Hflash"
 const SCENARIO: { step: string; h: Item; t: Item }[] = [
   {
     step: "01",
-    h: ["Connect without step tests", "免阶跃接入装置"],
+    h: ["Connect without step tests", "免阶跃测试接入"],
     t: [
-      "Provide only public tag specs: targets, allowed bands, limits, valve ranges, and rate limits (pairing optional).",
-      "只填公开位号配置：目标值、允许带宽、限位、阀门范围与速率限制（回路配对可选）。",
+      "Provide only public tag specs: targets, allowed bands, limits, valve ranges, and rate limits (loop pairing optional).",
+      "只需提供公开位号配置：目标值、允许带宽、限位、阀门范围与速率限制（回路配对可选）。",
     ],
   },
   {
     step: "02",
-    h: ["Read dimensionless history", "只看历史无量纲仪表"],
+    h: ["Read operating history", "读取运行历史"],
     t: [
-      "Each step, the model sees past sensor (CV), disturbance (DV), and manipulated variable (MV) readings—never equations or unit names.",
-      "每拍只读被控量（CV）、可测扰动（DV）与操纵量（MV）历史，不接触方程或设备身份。",
+      "At each control step, the network reads rolling sensor (CV), measured disturbance (DV), and manipulated variable (MV) history—never plant equations or unit identities.",
+      "每拍只读被控量（CV）、可测扰动（DV）与操纵量（MV）的历史读数，不接触装置方程或设备名称。",
     ],
   },
   {
     step: "03",
-    h: ["Adjust manipulated variables", "调整操纵量"],
+    h: ["Output bounded ΔMV directly", "直接输出限幅控制增量"],
     t: [
-      "The network outputs rate-limited increments for valves or setpoints. The network itself runs without an online MPC solver.",
-      "网络输出受速率限制的阀位或设定值增量，网络内部无需在线求解 MPC。",
+      "One forward pass outputs rate-limited joint increments for valves or loop setpoints. No PID, Smith predictor, QP/MPC solver, critic, or search runs at deployment.",
+      "单次前向推理直接输出各阀门或底层回路设定值的联合限幅增量（ΔMV）；部署态不含 PID、史密斯预估器、QP/MPC 求解器、价值网络或在线搜索。",
     ],
   },
   {
     step: "04",
-    h: ["Compare simulated runs", "对比仿真结果"],
+    h: ["Evaluate on frozen benchmarks", "冻结基准与盲测评测"],
     t: [
-      "The reported evaluations cover 8 frozen AIOGym Bench tracks (including 20 Hflash mechanistic cases) plus an independent closed blind audit on unseen SciPy ODE plants and unseen extreme MIMO sizes.",
-      "评测覆盖 8 条冻结 AIOGym Bench 赛道（含 20 个 Hflash 机理案例），以及未见外部 SciPy ODE 装置与未见极端规模 MIMO 的独立封闭盲审。",
+      "Models are evaluated on 8 frozen 720-step AIOGym Bench tracks (including 20 held-out Hflash mechanistic plants) plus independent 900-step blind tests on unseen topologies and external SciPy ODE plants.",
+      "模型在 8 条冻结 720 步 AIOGym Bench 赛道（含 20 套留出机理装置）及未见极端拓扑、外部 SciPy ODE 装置的独立 900 步盲测上接受评测。",
     ],
   },
 ]
 
 const SPEC_BLOCKS: Block[] = [
   {
-    h: ["1 · Training pool in Hflash (black-box forward-only)", "1 · Hflash 训练池（纯黑盒闭环采样）"],
+    h: ["1 · Simulation training pool (Hflash)", "1 · Hflash 仿真训练池"],
     items: [
       [
-        "Generated scenes across 4×2 to 48×20 (14 generated families + 60 compositional specs: wide time constants, dead times up to 128 steps, inverse response, integrating levels, nonlinearity, load shocks, and faults) with randomized wear and drift envelopes.",
-        "跨 4×2 至 48×20 的 14 类生成场景与 60 项组合规格（宽跨度惯性、最高 128 步纯滞后、反向响应、积分液位、非线性、突发负荷冲击与故障），配合宽区间随机磨损与漂移分布。",
+        "Vectorized generated plants from 4×2 to 48×20 (14 plant families and 60 compositional regimes covering wide time constants, dead times up to 128 steps, inverse response, integrating levels, nonlinearity, load shocks, and faults) with randomized wear and drift.",
+        "覆盖 4×2 至 48×20 规模的 14 类生成装置与 60 种组合工况（宽跨度惯性、最高 128 步纯滞后、反向响应、积分液位、非线性、突发负荷冲击与故障），并叠加随机磨损与漂移。",
       ],
       [
-        "34 mechanistic ODE/DAE training units in Hflash; ~22%–25% of training episodes hide loop pairing and valve direction completely (blind pairing), and delayed analyzer readings carry explicit sample ages.",
-        "34 族 Hflash 一阶原理微分方程训练装置；约 22%–25% 回合完全隐藏配对与作用方向（盲控），延迟分析仪带显式采样滞后时间。",
+        "34 first-principles ODE/DAE training plants in Hflash; roughly 25% of training episodes hide loop pairing and valve gain signs completely (blind control), and delayed analyzers carry explicit sample ages.",
+        "包含 34 套一阶原理微分方程训练装置；约 25% 训练回合完全隐藏回路配对与作用方向（盲控），延迟分析仪附带显式采样延迟时间。",
       ],
     ],
   },
   {
-    h: ["2 · Separated selection, benchmark, and blind audit", "2 · 选模隔离、冻结基准与独立盲审"],
+    h: ["2 · Separated validation, frozen benchmark, and blind testing", "2 · 开发验证、冻结基准与独立盲测隔离"],
     items: [
       [
-        "Checkpoint selection uses a separate 6-track dev-val suite; the 8 frozen AIOGym Bench tracks (including 20 held-out mechanistic cases) are reserved for post-selection evaluation.",
-        "训练选模使用独立的 6 赛道 dev-val 验证集；冻结的 8 条 AIOGym Bench 赛道（含 20 族留出机理案例）仅作选模后检验。",
+        "In-training checkpoint checks use strictly separate development suites; the 8 frozen AIOGym Bench tracks (including 20 held-out mechanistic plants) are reserved strictly for post-training evaluation.",
+        "训练期间的日常验证只使用独立开发集；8 条冻结 AIOGym Bench 赛道（含 20 套留出机理装置）严格保留给训练结束后的正式评测。",
       ],
       [
-        "Before public release, candidates pass an independent blind audit (blind-release-audit-v3) covering 3 external SciPy ODE plants (StaticLinearMPC calibrated via matched-time central differences) and 4 unseen extreme MIMO topologies (up to 36×15, 900 steps), plus a multi-stage simulator-object isolation check (no direct ProcessBatch/SimState/ExternalPlantSpec references at init, reset, or step; control-law provenance is audited separately).",
-        "公开发布前须通过独立封闭盲审（blind-release-audit-v3）：覆盖 3 套未见外部 SciPy ODE 装置（静态模型 MPC 采用同拍名义中心差分校准）与 4 组未见极端 MIMO 拓扑（最大 36×15、900 步），并在初始化、重置与执行后检查控制器未直接持有仿真内部对象（ProcessBatch / SimState / ExternalPlantSpec；控制律纯神经来源需另行独立审阅）。",
+        "Before public release, checkpoints also pass a 900-step independent blind test covering 3 unseen external SciPy ODE plants (compared against static-model MPC calibrated on each plant) and 4 unseen extreme MIMO sizes up to 36×15, verifying that the controller reads only public measurements.",
+        "公开发布前，模型还需通过 900 步独立盲测：涵盖 3 套未见外部 SciPy ODE 装置（对照同装置标定的静态模型 MPC）及最大 36×15 的 4 组未见极端 MIMO 拓扑，并核验控制器仅读取公开仪表数据。",
       ],
     ],
   },
   {
-    h: ["3 · Network architecture (AIO M.2.30M.OmniPlan)", "3 · 网络结构（AIO M.2.30M.OmniPlan）"],
+    h: ["3 · Pure-neural network architecture", "3 · 纯神经网络架构"],
     items: [
       [
-        "AIO M.2.30M.OmniPlan (30.4M): shared channel encoders (d=384, 8 layers, 8 heads, d_pair=48), pure-neural multi-lag NeuralPairMemory (lags 1–128), and a 3-iteration LatentMPCPlanner outputting rate-limited increments directly.",
-        "AIO M.2.30M.OmniPlan（3040 万参数）：共享通道编码器（d=384、8 层、8 头、d_pair=48）、纯神经多滞后 NeuralPairMemory（1–128 步）与 3 步迭代 LatentMPCPlanner，直接输出限幅增量。",
+        "A single shared policy network encodes rolling CV, DV, and MV history with shared per-channel encoders, temporal memory, cross-channel interaction, and variable-size CV–MV pair reasoning, then directly outputs bounded joint increments ΔMV for any plant dimension (4×2 to 48×20).",
+        "单一共享策略网络通过共享通道编码器读取滚动的 CV、DV 与 MV 历史，经由时间记忆、跨通道交互与可变规模 CV–MV 配对推理，直接输出适配任意维度（4×2 至 48×20）的联合限幅控制增量 ΔMV。",
       ],
       [
-        "Shared channel weights and KV caching run a single O(1) pure-neural forward pass per control step across variable plant dimensions (4×2 to 48×20), with zero online MPC solvers or hand-coded formulas at deployment.",
-        "共享通道权重配合 KV 缓存，在任意装置规模（4×2 至 48×20）下每拍仅做单次 O(1) 纯神经前向推理，部署态不含在线 MPC 求解器或手工控制公式。",
+        "The published AIO M.2.30M.OmniPlan (30.4M) uses an 8-layer spatio-temporal backbone (d=384) with multi-lag pair memory (1–128 steps) and 3-step latent planning; our active AIO M.5 series scales the pure-neural design across 8M, 25M, and 60M parameters with zero PID, Smith predictor, QP/MPC, critic, or search at deployment.",
+        "公开版 AIO M.2.30M.OmniPlan（3040 万参数）采用 8 层时空主干（宽 384）、多滞后配对记忆（1–128 步）与 3 步隐空间协同；在研 AIO M.5 系列在 8M、25M 与 60M 三个规模上延续纯神经架构，部署态零 PID、零史密斯预估器、零 QP/MPC、零价值网络、零搜索。",
       ],
     ],
   },
   {
-    h: ["4 · Training pipeline (published M.2 & active M.5 Search-Distill)", "4 · 训练路线（公开版 M.2 与在研 M.5 搜索自蒸馏）"],
+    h: ["4 · Training method (Hflash multi-branch simulation & distillation)", "4 · 训练方法（Hflash 多分叉模拟与自蒸馏）"],
     items: [
       [
-        "Published AIO M.2.30M.OmniPlan warm-up mixes noisy causal-oracle rollouts, policy rollouts, and PRBS excitation, followed by cloned-state multi-branch tree RL (PPO + AWR + KL trust region) directly on black-box Hflash rollouts.",
-        "公开版 AIO M.2.30M.OmniPlan 先混合含噪因果 oracle 示范、策略闭环采样与 PRBS 激励热启，再在黑盒 Hflash 闭环轨迹上用克隆状态多分叉树强化学习（PPO + AWR + KL 信任域）优化长程控制代价与零跳停安全。",
+        "Published AIO M.2.30M.OmniPlan started with noisy causal-oracle demonstrations, closed-loop policy rollouts, and excitation data, then trained with closed-loop reinforcement learning over cloned simulation branches to lower control loss while keeping zero trips.",
+        "公开版 AIO M.2.30M.OmniPlan 先通过含噪因果示范、策略闭环采样与激励数据热启，再在克隆分叉的闭环仿真轨迹上做强化学习，持续降低控制损失并保持零跳停。",
       ],
       [
-        "Active AIO M.5 research retired pure-PPO and passed the Pure-DEV Phase-1 Flywheel gate with Hflash Real-Fork Search + Self-Distillation (Small 7.8M V1 monotonic 4-round improvement on full 720-step dev-linear-12x5, 88.56 → 54.62 vs. Hold 63.45, 100% safe, 1.76% push-out; still behind public M.2.30M 26.50). Training has now promoted to Search-Distill V2 across 8M / 25M / 60M (flagship 60.43M on Blackwell G4), adding scale-invariant calm/delicate confidence and replay priority plus training-only POMDP belief-averaged short-horizon differentiable Hflash candidate proposals (Art. 3, zero blind or future leakage, 100% stripped at deploy) while preserving pure-neural zero-search deployment.",
-        "在研 AIO M.5 已退役纯 PPO，并以 Hflash 真分叉搜索 + 自蒸馏通过 Pure-DEV 阶段 1 飞轮门槛（Small 7.8M V1 在完整 720 步 dev-linear-12x5 跨 4 轮单调降损 88.56 → 54.62，优于 Hold 63.45，100% 安全、1.76% 推出率，但仍落后公开版 M.2.30M 的 26.50）。当前训练已升级至搜索自蒸馏 V2 并在 8M / 25M / 60M（Blackwell G4 主力 60.43M）三档并行放量，引入尺度不变平稳/精细置信度与回放优先级、仅训练期使用的 POMDP 信念平均短视距可微 Hflash 候选提议（第 3 条款，零盲控/未来泄漏，部署态 100% 移除），部署态仍保持纯神经、零搜索单次前向推理。",
+        "Active AIO M.5 training runs directly inside fast vectorized Hflash plant simulations: at decision points, the trainer forks multiple candidate joint actions from the same state, evaluates their real closed-loop trajectories (including short-horizon local rollouts under uncertainty when plant gain signs are unknown), and distills the better control moves back into the single pure-neural network. All training-time search and auxiliary value modules are removed at deployment.",
+        "在研 AIO M.5 直接在高速向量化的 Hflash 仿真中训练：在关键决策点，训练器从同一真实状态分叉出多组候选联合动作，评估各自的真实闭环轨迹（在装置增益方向未知时，也结合不确定条件下的短视距局部推演），再将更优的控制动作蒸馏回单一纯神经网络。所有训练期搜索与辅助价值模块在部署时全部移除。",
       ],
     ],
   },
@@ -106,18 +103,18 @@ const SPEC_BLOCKS: Block[] = [
 
 const MECH_LIST: [Item, Item, string][] = [
   [
-    ["Training · Mechanistic scenes", "训练 · 机理场景"],
+    ["Training · Mechanistic plants", "训练 · 机理装置"],
     [
-      "34 ODE/DAE training units inside Hflash (quadruple tank, pH neutralizer, exothermic CSTR, Van de Vusse reactor, evaporator, distillation columns, compressor, heat-exchanger train, plantwide dual-train & utility islands, Petlyuk dividing-wall column, microgrid BESS/HX, etc.), combined with 14 generated families and 60 compositional specs.",
-      "34 族 Hflash 微分方程训练装置（四容水箱、pH 中和、放热 CSTR、Van de Vusse 反应器、蒸发器、多类精馏塔、压缩机、换热网络、全厂双列与公用工程岛、Petlyuk 隔壁塔、微网储能换热等），与 14 类生成场景及 60 项组合规格共同组成训练池。",
+      "34 ODE/DAE training plants in Hflash (quadruple tank, pH neutralizer, exothermic CSTR, Van de Vusse reactor, evaporator, distillation columns, compressor, heat-exchanger train, plantwide dual-train & utility islands, dividing-wall column, microgrid storage/cooling, etc.), combined with 14 generated plant families and 60 compositional regimes.",
+      "34 套 Hflash 微分方程训练装置（四容水箱、pH 中和、放热反应釜、Van de Vusse 反应器、蒸发器、多类精馏塔、压缩机、换热网络、全厂双列与公用工程岛、隔壁塔、微网储能换热等），与 14 类生成装置及 60 种组合工况共同构成训练池。",
     ],
     "34",
   ],
   [
-    ["Evaluation · Mechanistic & blind external cases", "评测 · 机理与独立外部盲审案例"],
+    ["Evaluation · Held-out mechanistic & external blind plants", "评测 · 留出机理与外部盲测装置"],
     [
-      "20 frozen Hflash eval cases (14 MIT: boilers, BSM1 wastewater, debutanizer, methanol & benzene–toluene columns, FCCU, fed-batch bioreactor, crystallizer, Williams–Otto, MMA, chiller, PEM, headbox; + 6 industrial: TEP 4-MV/9-MV, VAM, GasLib-24, refrigeration, Badgwell) + 3 unseen SciPy ODE blind-audit plants.",
-      "20 族冻结 Hflash 评测案例（14 族 MIT：双/三回路汽包锅炉、BSM1、脱丁烷塔、甲醇/苯-甲苯塔、FCCU、补料生物反应、结晶器、Williams–Otto、MMA、冷机、PEM、流浆箱；+ 6 族工业：TEP 两档、VAM、GasLib-24、制冷、Badgwell）+ 3 套未见 SciPy ODE 盲审装置。",
+      "20 frozen Hflash evaluation plants (14 held-out cases: 2/3-loop drum boilers, BSM1 wastewater, debutanizer, methanol & benzene–toluene columns, FCCU, fed-batch bioreactor, crystallizer, Williams–Otto, MMA, chiller, PEM electrolyzer, paper headbox; plus 6 industrial cases: TEP 4-MV/9-MV, VAM, GasLib-24, refrigeration, Badgwell) and 3 unseen external SciPy ODE plants.",
+      "20 套冻结 Hflash 评测装置（14 套留出机理：双/三回路汽包锅炉、BSM1 污水处理、脱丁烷塔、甲醇与苯–甲苯精馏塔、FCCU、补料生物反应器、结晶器、Williams–Otto、MMA、数据中心冷机、PEM 电解槽、流浆箱；以及 6 套工业装置：TEP 两档、VAM、GasLib-24、工业制冷、Badgwell）与 3 套未见外部 SciPy ODE 装置。",
     ],
     "20 + 3",
   ],
@@ -128,16 +125,16 @@ export function Method() {
   const L = (t: Item) => tr(t[0], t[1])
 
   return (
-    <Section id="method" index="02" title={tr("How it works", "做法与结构")}>
+    <Section id="method" index="02" title={tr("Method & architecture", "架构与训练方法")}>
       <p className="mb-4 max-w-[860px] text-sm leading-relaxed text-foreground/85">
         {tr(
-          "The public AIO M.2.30M.OmniPlan model accepts engineering-unit or normalized instrument histories and outputs rate-limited manipulated-variable increments. TEP and VAM retain their regulatory loops; GasLib exposes compressor pressure setpoints.",
-          "公开版 AIO M.2.30M.OmniPlan 接收工程单位或归一化仪表历史，输出限幅操纵量增量。TEP 与 VAM 保留底层调节回路，GasLib 的操纵量包含压缩机出口压力设定值。",
+          "Our goal is universal pure-neural industrial APC: one shared model that controls unfamiliar multivariable plants directly from operating history and real-time readings, without step testing, system identification, or online MPC solvers. In multi-layer plants such as TEP and VAM, the model adjusts setpoints on top of regulatory loops; in GasLib, it commands compressor pressure setpoints directly.",
+          "我们的研究方向是通用纯神经先进过程控制（APC）：用一个共享神经网络直接根据运行历史与实时仪表读数控制陌生多变量装置，无需阶跃测试、系统辨识或在线 MPC 求解器。在 TEP 与 VAM 等装置上，模型调节底层基础回路的设定值；在 GasLib 管网中，模型直接给出压缩机出口压力设定值。",
         )}
       </p>
 
       <div className="flex flex-col gap-4">
-        {/* 1. Concrete 4-step scenario */}
+        {/* 1. Concrete 4-step workflow */}
         <ol className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
           {SCENARIO.map((s) => (
             <li key={s.step} className="rounded-[10px] border bg-card p-3.5">
@@ -148,17 +145,17 @@ export function Method() {
           ))}
         </ol>
 
-        {/* 2. System boundary + Hflash two-way split */}
+        {/* 2. Interface boundary + Hflash split */}
         <div className="grid gap-3 lg:grid-cols-2">
           <div className="rounded-[10px] border bg-card p-4">
-            <h3 className="text-base font-semibold">{tr("Interface boundary per control step", "控制接口边界（每步输入与禁区）")}</h3>
+            <h3 className="text-base font-semibold">{tr("Interface boundary per control step", "每拍控制接口边界")}</h3>
             <dl className="mt-3 space-y-2.5 text-sm">
               <div className="rounded-[8px] border bg-surface p-3">
-                <dt className="font-semibold text-foreground">{tr("Reads (public instruments only)", "输入（仅公开仪表数据）")}</dt>
+                <dt className="font-semibold text-foreground">{tr("Inputs (public instruments only)", "输入（仅公开仪表读数）")}</dt>
                 <dd className="mt-1 text-[13px] leading-relaxed text-foreground/80">
                   {tr(
-                    "Controlled variables (CV) & disturbances (DV): deviation in allowed bands, step change, limits, mode/priority, sample age. MVs: normalized value, last move, rate limit, optional pairing & direction (hidden in 25% of training).",
-                    "被控量（CV）与可测扰动（DV）：按带宽归一化的偏差、变化量、约束限位、模式与权重、样本延迟；操纵量（MV）：归一化数值、上步动作、速率限制，以及可选配对和方向（25% 训练回合完全隐藏）。",
+                    "Controlled variables (CV) & measured disturbances (DV): deviation relative to allowed band, step change, limits, mode/priority, and analyzer age. Manipulated variables (MV): current value, last move, rate limit, plus optional pairing & gain direction (hidden in ~25% of training episodes).",
+                    "被控量（CV）与可测扰动（DV）：按允许带宽归一化的偏差、变化量、限位、模式与优先级以及分析仪延迟；操纵量（MV）：当前位置、上步动作、速率限制，以及可选配对和作用方向（约 25% 训练回合完全隐藏）。",
                   )}
                 </dd>
               </div>
@@ -166,17 +163,17 @@ export function Method() {
                 <dt className="font-semibold text-foreground">{tr("Outputs directly", "直接输出")}</dt>
                 <dd className="mt-1 text-[13px] leading-relaxed text-foreground/80">
                   {tr(
-                    "One rate-limited increment Δu_t per exposed manipulated variable.",
-                    "每个开放的操纵量对应一个单步限幅增量 Δu_t。",
+                    "One bounded joint increment ΔMV per manipulated variable, ready for direct actuation or supervisory setpoint updates.",
+                    "每个操纵量对应一个限幅后的联合控制增量 ΔMV，可直接驱动阀门或更新底层回路设定值。",
                   )}
                 </dd>
               </div>
               <div className="rounded-[8px] border border-dashed p-3">
-                <dt className="font-semibold text-foreground">{tr("Explicitly never given", "明确不给的信息")}</dt>
+                <dt className="font-semibold text-foreground">{tr("Never provided", "绝不提供")}</dt>
                 <dd className="mt-1 text-[13px] leading-relaxed text-muted-foreground">
                   {tr(
-                    "Plant equations, step-test curves, equipment names/units, or any future setpoints, disturbances, or faults.",
-                    "装置数学方程、阶跃响应曲线、设备名称与物理量纲，以及任何未来设定值、扰动或故障。",
+                    "Plant differential equations, step-test response curves, equipment names or physical units, or any future setpoints, disturbances, or faults.",
+                    "装置微分方程、阶跃响应曲线、设备名称或物理量纲，以及任何未来设定值、扰动或故障信息。",
                   )}
                 </dd>
               </div>
@@ -186,7 +183,7 @@ export function Method() {
           <div className="flex flex-col justify-between rounded-[10px] border border-[var(--chart-1)]/40 bg-card p-4">
             <div>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-base font-semibold">{tr("Hflash · simulation & evaluation split", "Hflash · 训练与评测隔离架构")}</h3>
+                <h3 className="text-base font-semibold">{tr("Hflash · training & evaluation split", "Hflash · 训练与评测隔离")}</h3>
                 <a
                   href={HFLASH_URL}
                   target="_blank"
@@ -199,17 +196,17 @@ export function Method() {
               </div>
               <div className="mt-3 space-y-2.5">
                 <div className="rounded-[8px] border bg-surface p-3">
-                  <span className="text-[13px] font-semibold text-[var(--ok)]">{tr("Training pool · forward-only black-box RL", "训练池 · 纯前向黑盒强化学习")}</span>
-                  <p className="mt-1 text-sm font-semibold">{tr("14 generated families + 60 compositional specs + 34 mechanistic units", "14 类生成场景与 60 项组合规格 + 34 族机理场景")}</p>
+                  <span className="text-[13px] font-semibold text-[var(--ok)]">{tr("Training pool · vectorized plant simulation", "训练池 · 向量化闭环仿真")}</span>
+                  <p className="mt-1 text-sm font-semibold">{tr("14 generated plant families + 60 compositional regimes + 34 mechanistic units", "14 类生成装置 + 60 种组合工况 + 34 套机理装置")}</p>
                   <p className="mt-0.5 text-[13px] leading-relaxed text-foreground/80">
-                    {tr("Covers 4×2 to 48×20 scales, dead times up to 128 steps, nonlinearity, unmeasured load shocks, hard limits, and faults.", "覆盖 4×2 至 48×20 规模、最高 128 步纯滞后、非线性、突发负荷冲击、硬约束与并发故障。")}
+                    {tr("Covers 4×2 to 48×20 plant sizes, dead times up to 128 steps, nonlinearity, unmeasured load shocks, hard limits, and faults.", "覆盖 4×2 至 48×20 规模、最高 128 步纯滞后、非线性、未测负荷冲击、硬约束与并发故障。")}
                   </p>
                 </div>
                 <div className="rounded-[8px] border bg-surface p-3">
-                  <span className="text-[13px] font-semibold text-[var(--chart-1)]">{tr("Validation & frozen evaluation", "选模验证与冻结评测")}</span>
-                  <p className="mt-1 text-sm font-semibold">{tr("dev-val selection · 20 frozen mech cases · closed blind audit", "dev-val 选模 · 20 族冻结机理 · 独立封闭盲审")}</p>
+                  <span className="text-[13px] font-semibold text-[var(--chart-1)]">{tr("Separated validation & frozen benchmarks", "独立验证与冻结基准")}</span>
+                  <p className="mt-1 text-sm font-semibold">{tr("Internal dev suites · 20 frozen mechanistic plants · 900-step blind test", "内部开发集 · 20 套冻结机理装置 · 900 步独立盲测")}</p>
                   <p className="mt-0.5 text-[13px] leading-relaxed text-foreground/80">
-                    {tr("Includes 14 MIT + 6 industrial ODE/DAE cases (TEP, VAM, GasLib, Badgwell, Refrig), 3 unseen SciPy ODE blind plants, and unseen extreme MIMO topologies up to 36×15.", "含 14 族 MIT 与 6 族工业机理（TEP、VAM、GasLib、Badgwell、制冷）、3 套未见 SciPy ODE 盲审装置，以及最大 36×15 的未见极端 MIMO 拓扑。")}
+                    {tr("Includes 14 held-out and 6 industrial ODE/DAE plants (TEP, VAM, GasLib, Badgwell, refrigeration), 3 unseen external SciPy ODE plants, and unseen MIMO sizes up to 36×15.", "含 14 套留出与 6 套工业机理装置（TEP、VAM、GasLib、Badgwell、制冷）、3 套未见外部 SciPy ODE 装置，以及最大 36×15 的未见极端 MIMO 拓扑。")}
                   </p>
                 </div>
               </div>
@@ -220,10 +217,10 @@ export function Method() {
         {/* 3. Tabbed architecture & training diagrams */}
         <Tabs defaultValue="network" className="w-full">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-base font-semibold">{tr("Architecture & training diagrams", "网络结构与训练流程")}</h3>
+            <h3 className="text-base font-semibold">{tr("Architecture & training diagrams", "网络架构与训练流程")}</h3>
             <TabsList className="no-scrollbar max-w-full overflow-x-auto">
-              <TabsTrigger value="network">{tr("Model architecture", "控制网络结构")}</TabsTrigger>
-              <TabsTrigger value="training">{tr("Black-box RL training", "黑盒 RL 训练流程")}</TabsTrigger>
+              <TabsTrigger value="network">{tr("Network architecture", "网络架构")}</TabsTrigger>
+              <TabsTrigger value="training">{tr("Training method", "训练方法")}</TabsTrigger>
             </TabsList>
           </div>
           <TabsContent value="network" className="mt-2">
@@ -238,12 +235,12 @@ export function Method() {
       {/* 4. Collapsible technical specification */}
       <details className="group mt-4 rounded-[10px] border px-4 py-3">
         <summary className="cursor-pointer text-sm font-semibold">
-          {tr("Technical details and examples of simulation cases", "展开技术细则与仿真案例示例")}
+          {tr("Technical details and plant list", "展开技术细节与装置清单")}
         </summary>
         <p className="mt-3 mb-3 max-w-[900px] text-[13px] leading-relaxed text-muted-foreground">
           {tr(
-            "Glossary: CV = controlled reading (temperature, level, pressure, composition); MV = manipulated variable; DV = measured upstream load; Dead time = transport delay before a valve move reaches a sensor; Online DAgger = teacher correction on the model's own closed-loop rollouts; GRPO = group comparison across 4 rollouts on the same seed without a value network.",
-            "术语速览：CV = 被控读数（温度、液位、压力、成分等）；MV = 操纵量；DV = 可测上游扰动；纯滞后 = 阀门动作后读数尚未反应的传输延迟；在线 DAgger = 在模型自己跑出的闭环轨迹上按老师建议纠偏；同批多试 GRPO = 同一装置与噪声种子并行试跑 4 次做组内对比。",
+            "Glossary: CV = controlled variable (temperature, level, pressure, composition); MV = manipulated variable; DV = measured disturbance; Dead time = delay before a valve move reaches a sensor; Hold = zero-move baseline (0 points on AIOGym Bench); Causal Oracle = ideal model-based reference using past data only (100 points); Self-distillation = training the single deployed network to match better moves found by multi-branch simulation during training.",
+            "术语说明：CV = 被控量（温度、液位、压力、成分等）；MV = 操纵量；DV = 可测上游扰动；纯滞后 = 阀门动作后传感器开始反应的延迟时间；Hold = 阀门不动的基线（AIOGym Bench 0 分）；因果 Oracle = 仅用历史信息的理想参考控制器（100 分）；自蒸馏 = 训练期用多分叉仿真找出更优动作，再教给部署时单独运行的纯神经网络。",
           )}
         </p>
         <div className="grid gap-3 lg:grid-cols-2">
@@ -257,7 +254,7 @@ export function Method() {
           ))}
         </div>
         <article className="mt-3 rounded-[10px] border bg-card p-4">
-          <h4 className="mb-2 text-sm font-semibold">{tr("Mechanistic plants (34 Training · 20 Frozen Eval + 3 Blind SciPy ODE)", "机理场景清单（训练 34 族 · 冻结评测 20 族 + 外部盲审 3 套）")}</h4>
+          <h4 className="mb-2 text-sm font-semibold">{tr("Mechanistic plants (34 Training · 20 Frozen Eval + 3 External SciPy ODE)", "机理装置清单（训练 34 套 · 冻结评测 20 套 + 外部 SciPy ODE 3 套）")}</h4>
           <ul className="space-y-2">
             {MECH_LIST.map(([h, t, c], i) => (
               <li key={i} className="border-t pt-2 text-sm first:border-t-0 first:pt-0">

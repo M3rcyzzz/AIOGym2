@@ -232,7 +232,6 @@ function SuiteView({ data }: { data: Data }) {
       {(pick(run, "note") || legacy) && <p className="text-sm text-muted-foreground">{[pick(run, "note"), legacy].filter(Boolean).join(tr(". ", "。"))}</p>}
       <SummaryChips items={run.h5_score != null ? [
         { text: tr(`AIOGym Bench ${run.h5_score.toFixed(1)}`, `AIOGym Bench ${run.h5_score.toFixed(1)}`), tone: run.h5_score >= 50 ? "ok" : "warn", strong: true },
-        ...(run.in_spec_pct != null ? [{ text: `${tr("In-spec", "达标率")} ${run.in_spec_pct.toFixed(1)}%`, tone: (run.in_spec_pct >= 80 ? "ok" : "warn") as "ok" | "warn" }] : []),
         ...(run.mean_loss != null ? [{ text: `${tr("Loss", "控制代价")} ${run.mean_loss.toFixed(3)}` }] : []),
         { text: `${tr("Outside", "带外")} ${dur(run.total_s, h, tr)}`, tone: run.total_s > 0 ? "warn" : "ok" },
         ...(run.failed ? [{ text: tr("Failed / tripped", "跳停或失效"), tone: "warn" as const }] : []),
