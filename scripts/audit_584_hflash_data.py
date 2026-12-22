@@ -19,9 +19,12 @@ from typing import Any
 
 from hflash.bench.data_audit import (
     SUFFICIENCY_POLICY,
+    CrossConditionInversionReport,
     DataValueAuditReport,
     audit_batch_data_value,
+    format_cross_condition_inversion_table,
     format_data_audit_table,
+    run_cross_condition_inversion_benchmark_suite,
 )
 from hflash.plants.mech_builder import build_mech
 from hflash.plants.mother_graph import (
@@ -132,6 +135,10 @@ def run_584_data_audit(
         )
     )
 
+    inversion_reports: list[CrossConditionInversionReport] = run_cross_condition_inversion_benchmark_suite(
+        seed=int(seed),
+    )
+
     meta = {
         "policy": SUFFICIENCY_POLICY,
         "isolation": verify_mother_graph_isolation(),
@@ -139,6 +146,8 @@ def run_584_data_audit(
             name: audit_mother_graph_conservation(name, steps=40)
             for name in ("series_train", "parallel_header", "split_merge_train", "recycle_header_branch", "extractive_recycle_utility")
         },
+        "cross_condition_inversion": [r.to_dict() for r in inversion_reports],
+        "_inversion_reports": inversion_reports,
     }
     return reports, meta
 
@@ -162,7 +171,13 @@ def main() -> None:
     )
     print(f"# Hflash #584 Factual 5-Metric Data-Value Audit (policy={SUFFICIENCY_POLICY})")
     print()
+    print("## 1. Single-Dataset Factual 5-Metric Audit (with Single-Plant Action Discriminability)")
+    print()
     print(format_data_audit_table(reports))
+    print()
+    print("## 2. True Two-Condition Cross-Condition Strict Rank Inversion Audit (Positive & Negative Controls)")
+    print()
+    print(format_cross_condition_inversion_table(meta["_inversion_reports"]))
     print()
     print("Mother-Graph Isolation:", "PASS" if meta["isolation"]["passed"] else "FAIL")
     for gname, cres in meta["conservation"].items():
@@ -176,10 +191,11 @@ def main() -> None:
     if args.json_out:
         out_p = Path(args.json_out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
+        meta_json = {k: v for k, v in meta.items() if not k.startswith("_")}
         payload = {
             "policy": SUFFICIENCY_POLICY,
             "reports": [r.to_dict() for r in reports],
-            "meta": meta,
+            "meta": meta_json,
         }
         out_p.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         print(f"\nWrote JSON audit report to {out_p}")
