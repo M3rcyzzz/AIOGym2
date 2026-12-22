@@ -54,6 +54,7 @@ from aio.m4.core_v5 import (
     M5TrainWrapper,
     PairGramBoundaryState,
     PolicyCacheFingerprint,
+    apply_small_gain_action_head_init,
     export_deploy_state_dict,
     lag_to_bin_index,
     m5_model_name,
@@ -314,14 +315,16 @@ class M5TrainConfig:
     det_blind_fork: bool = True
     probe_fork: bool = False
     compile: bool = False
+    small_gain_init: bool = True
+    normalize_critic_targets: bool = True
 
     # Pure-RL optimization hyperparameters (RL V5)
-    lr: float = 3e-4
+    lr: float = 1e-4
     lr_min_ratio: float = 0.15
     warmup_frac: float = 0.04
     weight_decay: float = 0.01
     grad_clip: float = 1.0
-    ema_tau: float = 0.02
+    ema_tau: float = 0.05
     cost_scale: float = 2.0
     gamma: float = 0.992
     gae_lambda: float = 0.95
@@ -335,10 +338,10 @@ class M5TrainConfig:
     adv_clip: float = 3.0
     clip_eps: float = 0.15
     dual_clip: float = 3.0
-    beta_kl: float = 0.05
-    ent_coef: float = 0.005
+    beta_kl: float = 0.01
+    ent_coef: float = 0.001
     w_critic: float = 0.5
-    w_aux: float = 0.30
+    w_aux: float = 0.08
 
     # Execution, prefetch, logging, checkpointing, and pure-DEV selection
     iters: int = 2000
@@ -2112,14 +2115,36 @@ def ppo_update_m5(
         else {k: v for k, v in _extra_adv_raw.items() if k in _adv_params}
     )
 
+    # Horizon-normalized critic value scale so `M5PrivilegedCritic` operates in O(1) per-step cost units
+    # instead of raw discounted sums `[-450, 0]` (where Huber(delta=1) saturates and stalls for thousands of steps).
+    if bool(train_cfg.normalize_critic_targets):
+        g_f = float(train_cfg.gamma)
+        if abs(1.0 - g_f) < 1e-6:
+            v_scale = float(max(1, t_len))
+        else:
+            v_scale = max(1.0, (1.0 - (g_f ** max(1, t_len))) / (1.0 - g_f))
+    else:
+        v_scale = 1.0
+
+    values_for_gae = (
+        (buf.values_old * v_scale)
+        if (train_cfg.use_critic and buf.values_old is not None)
+        else None
+    )
+    last_val_for_gae = (
+        (buf.last_value * v_scale)
+        if (train_cfg.use_critic and buf.last_value is not None)
+        else None
+    )
+
     adv_out = compute_separated_rloo_gae_advantages(
         buf.raw_op,
         buf.events,
         buf.alive,
         groups=buf.groups,
         started_live=buf.started_live,
-        values=buf.values_old if train_cfg.use_critic else None,
-        last_value=buf.last_value if train_cfg.use_critic else None,
+        values=values_for_gae,
+        last_value=last_val_for_gae,
         cost_scale=train_cfg.cost_scale,
         gamma=train_cfg.gamma,
         gae_lambda=train_cfg.gae_lambda,
@@ -2245,7 +2270,12 @@ def ppo_update_m5(
                     cv_mask=obs_c.cv_mask,
                     mv_mask=obs_c.mv_mask,
                 )
-                v_loss_t = critic_huber_loss(v_pred, val_targets[b_sl, t_sl], mask=valid_c, denom=tot_valid)
+                v_loss_t = critic_huber_loss(
+                    v_pred,
+                    val_targets[b_sl, t_sl] / v_scale,
+                    mask=valid_c,
+                    denom=tot_valid,
+                )
 
             aux_loss_t: Optional[torch.Tensor] = None
             s_ok_c = 0.0
@@ -2799,6 +2829,8 @@ def train_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
         + "\n",
     )
     wrapper = M5TrainWrapper(m5_cfg, priv_dim=PRIV_DIM_V5, use_critic=train_cfg.use_critic).to(device)
+    if bool(train_cfg.small_gain_init):
+        apply_small_gain_action_head_init(wrapper.policy, gain=0.02)
     ema_policy = M5Policy(m5_cfg).to(device)
     ema_policy.load_state_dict(wrapper.policy.state_dict(), strict=True)
     ema_policy.eval()
@@ -3206,6 +3238,8 @@ def calibrate_m5(train_cfg: M5TrainConfig) -> dict[str, Any]:
         + "\n",
     )
     wrapper = M5TrainWrapper(m5_cfg, priv_dim=PRIV_DIM_V5, use_critic=train_cfg.use_critic).to(device)
+    if bool(train_cfg.small_gain_init):
+        apply_small_gain_action_head_init(wrapper.policy, gain=0.02)
     ema_policy = M5Policy(m5_cfg).to(device)
     ema_policy.load_state_dict(wrapper.policy.state_dict(), strict=True)
     wrapper.policy._cache_ema_tag = "online"  # type: ignore[attr-defined]

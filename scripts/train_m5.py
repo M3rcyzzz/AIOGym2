@@ -170,16 +170,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Force CUDA BF16 autocast on/off (default: auto True on CUDA, False on CPU)",
     )
 
+    ap.add_argument(
+        "--small-gain-init",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Apply width-invariant 0.02/sqrt(d_ch) small-gain init to action heads to prevent step-0 rail-lock",
+    )
+    ap.add_argument(
+        "--normalize-critic-targets",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Normalize privileged critic targets by discounted horizon scale so Huber critic converges in O(1) space",
+    )
+
     # Optimization & RL V5 hyperparameters
     ap.add_argument("--iters", type=int, default=2000, help="Total training iterations")
     ap.add_argument("--seed", type=int, default=5001, help="Base deterministic seed")
     ap.add_argument("--device", type=str, default="auto", choices=("auto", "cpu", "cuda", "mps"), help="Compute device")
-    ap.add_argument("--lr", type=float, default=3e-4, help="Peak AdamW learning rate")
+    ap.add_argument("--lr", type=float, default=1e-4, help="Peak AdamW learning rate")
     ap.add_argument("--lr-min-ratio", type=float, default=0.15, help="Cosine final LR ratio")
     ap.add_argument("--warmup-frac", type=float, default=0.04, help="Linear LR warmup fraction")
     ap.add_argument("--weight-decay", type=float, default=0.01, help="AdamW weight decay")
     ap.add_argument("--grad-clip", type=float, default=1.0, help="Global gradient norm clip")
-    ap.add_argument("--ema-tau", type=float, default=0.02, help="EMA deploy actor smoothing rate")
+    ap.add_argument("--ema-tau", type=float, default=0.05, help="EMA deploy actor smoothing rate")
     ap.add_argument("--cost-scale", type=float, default=2.0, help="Tail-preserving log1p(raw_op / cost_scale)")
     ap.add_argument("--gamma", type=float, default=0.992, help="Discount factor")
     ap.add_argument("--gae-lambda", type=float, default=0.95, help="GAE lambda")
@@ -201,10 +214,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--cvar-weight", type=float, default=0.25, help="Worst-25%% CVaR unit upweight")
     ap.add_argument("--clip-eps", type=float, default=0.15, help="PPO ratio clip epsilon")
     ap.add_argument("--dual-clip", type=float, default=3.0, help="Dual-clip PPO bound for negative advantages")
-    ap.add_argument("--beta-kl", type=float, default=0.05, help="Exact Gaussian KL anchor weight to EMA actor")
-    ap.add_argument("--ent-coef", type=float, default=0.005, help="Gaussian differential entropy bonus")
+    ap.add_argument("--beta-kl", type=float, default=0.01, help="Exact Gaussian KL anchor weight to EMA actor")
+    ap.add_argument("--ent-coef", type=float, default=0.001, help="Gaussian differential entropy bonus")
     ap.add_argument("--w-critic", type=float, default=0.5, help="Privileged critic Huber loss weight")
-    ap.add_argument("--w-aux", type=float, default=0.30, help="Auxiliary SysID representation loss weight")
+    ap.add_argument("--w-aux", type=float, default=0.08, help="Auxiliary SysID representation loss weight")
 
     # CPU prefetcher, logging, checkpointing, DEV eval, resume & calibration
     ap.add_argument("--env-workers", type=int, default=0, help="Async CPU ProcessPool prefetcher workers (e.g. 8 on G4)")
@@ -296,6 +309,8 @@ def args_to_train_config(args: argparse.Namespace) -> M5TrainConfig:
         det_blind_fork=bool(args.det_blind_fork),
         probe_fork=bool(args.probe_fork),
         compile=bool(args.compile),
+        small_gain_init=bool(args.small_gain_init),
+        normalize_critic_targets=bool(args.normalize_critic_targets),
         bf16=args.bf16,
         lr=float(args.lr),
         lr_min_ratio=float(args.lr_min_ratio),
