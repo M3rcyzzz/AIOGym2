@@ -12,7 +12,7 @@ entries if a host is temporarily unreachable. --push writes the file into the li
 a temporary name, then a rename), so the page shows it without a new release; a deploy carries the live copy into the
 new release.
 """
-import argparse, base64, json, math, os, re, shlex, subprocess, sys, time
+import argparse, base64, json, math, os, re, shlex, shutil, subprocess, sys, time
 from datetime import datetime
 from pathlib import Path
 
@@ -23,7 +23,7 @@ DEST = '/home/ubuntu/decks/aio/train-status.json'
 # Match the default --hours of each trainer unless the launcher overrides it.
 TRAIN_HOURS = {'aio.train': 2., 'aio.nodiff_train': 24., 'aio.dense_train': 2.5,
                'aio.dense_v3_train': 36., 'aio.m2_train': 48., 'aio.m3_train': 72.}
-TRAIN_MODULES = tuple(TRAIN_HOURS) + ('aio.m4.train',)
+TRAIN_MODULES = tuple(TRAIN_HOURS) + ('aio.m4.train', 'scripts.train_m5')
 # Match aio.dense_train's frozen suites without importing the GPU training stack.
 CANARY_SUITES = {'synth-12x5', 'shift-12x5', 'fault-12x5', 'unpaired-12x5', 'mech-heldout'}
 MAIN_7_SUITES = (
@@ -34,6 +34,18 @@ BLIND_UNPAIRED_SUITE = 'unpaired-12x5'
 CANONICAL_8_SUITES = MAIN_7_SUITES + (BLIND_UNPAIRED_SUITE,)
 FULL_SUITES = set(CANONICAL_8_SUITES)
 WORKER_TIMEOUT = 15.0
+COLAB_TIMEOUT = 20.0
+COLAB_PROBE_MARK = '@@AIO_COLAB_PROBE@@'
+COLAB_RUNS_ROOTS = ('/content/runs', '/content/AIOGym2/runs', '/content/aio')
+CURVE_MAX_TRAIN_POINTS = 120
+CURVE_OP_EMA_ALPHA = 0.10
+PAYLOAD_BUDGET_BYTES = 145_000
+M5_SIZE_PARAMS = {'tiny': '0.9M', 'small': '7.8M', 'medium': '25.2M', 'large': '60.6M'}
+DEV_LOG_RE = re.compile(
+    r'\[m5 dev-(screen|full720) @ step (\d+)\]\s+'
+    r'dev_(?:screen|full720)_score=([^\s]+).*?'
+    r'loss=([^\s]+)\s+in_band=([^\s%]+)%\s+safe=([^\s%]+)%'
+)
 WORKER_SSH_OPTS = (
     '-o', 'KexAlgorithms=curve25519-sha256',
     '-o', 'Ciphers=aes128-gcm@openssh.com',
@@ -54,6 +66,26 @@ def _finite(x):
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
 
 
+def _safe_float(x):
+    if _finite(x):
+        return float(x)
+    if isinstance(x, str):
+        s = x.strip()
+        if not s or s.startswith('[') or s.lower() in ('n/a', 'na', 'nan', 'inf', '-inf', 'none', 'null'):
+            return None
+        try:
+            v = float(s)
+            return v if math.isfinite(v) else None
+        except ValueError:
+            return None
+    return None
+
+
+def _rfloat(x, ndigits=4):
+    v = _safe_float(x)
+    return round(v, ndigits) if v is not None else None
+
+
 def _is_train_cmd(cmd):
     toks = words(cmd) if isinstance(cmd, str) else [str(t) for t in (cmd or ())]
     cleaned = [t.strip('\'"`;|&') for t in toks]
@@ -62,11 +94,182 @@ def _is_train_cmd(cmd):
     for i, tok in enumerate(cleaned):
         if tok == '-m' and i + 1 < len(cleaned) and cleaned[i + 1] in TRAIN_MODULES:
             return True
-        if re.search(r'(?:^|/)aio/(?:m[234]/)?train\.py$', tok):
+        if re.search(r'(?:^|[/\\])aio[/\\](?:m[2345][/\\])?train\.py$', tok):
             return True
-        if re.search(r'(?:^|/)run_m[234][^/]*\.py$', tok):
+        if re.search(r'(?:^|[/\\])run_m[2345][^/\\]*\.py$', tok):
+            return True
+        if re.search(r'(?:^|[/\\])train_m5\.py$', tok):
             return True
     return False
+
+
+def _is_m5_cmd(cmd):
+    toks = words(cmd) if isinstance(cmd, str) else [str(t) for t in (cmd or ())]
+    cleaned = [t.strip('\'"`;|&') for t in toks]
+    for i, tok in enumerate(cleaned):
+        if tok == 'scripts.train_m5' or (tok == '-m' and i + 1 < len(cleaned) and cleaned[i + 1] == 'scripts.train_m5'):
+            return True
+        if re.search(r'(?:^|[/\\])train_m5\.py$', tok):
+            return True
+    return False
+
+
+def _is_m5_run(name, cmd=None, rows=None, config=None, ledger=None):
+    if cmd and _is_m5_cmd(cmd):
+        return True
+    if isinstance(config, dict) and any(
+        k in config for k in ('temporal_mode', 'pair_mem_mode', 'use_aux_sysid', 'use_work_order', 'eval_suites')
+    ):
+        return True
+    if isinstance(ledger, dict) and str(ledger.get('schema') or '').startswith('aio-m5-'):
+        return True
+    for r in (rows or ()):
+        if isinstance(r, dict) and ('mean_raw_op' in r or 'aux_sign_acc' in r or ('replay_error' in r and 'wired' in r)):
+            return True
+    if isinstance(name, str) and re.match(r'^(?:m5[_-]|aio[-_.]?m\.?5)', name.strip(), re.I):
+        return True
+    return False
+
+
+def _parse_m5_label(name, cmd=None, config=None):
+    """Build clean neutral EN/ZH display labels for M.5 runs from config, cmd flags, or dir name."""
+    cfg = config if isinstance(config, dict) else {}
+    toks = words(cmd) if cmd else []
+    raw_name = str(name or '').strip()
+    parts = [p.lower() for p in re.split(r'[_\-]+', raw_name) if p]
+
+    model_name = cfg.get('model_name') if isinstance(cfg.get('model_name'), str) and cfg.get('model_name').strip() else None
+
+    size = str(cfg.get('size') or '').strip().lower() or None
+    if not size and toks:
+        s_flag = flag(toks, '--size', str)
+        if s_flag:
+            size = s_flag.strip().lower()
+    if not size:
+        for sz in ('tiny', 'small', 'medium', 'large'):
+            if sz in parts:
+                size = sz
+                break
+    if not size:
+        if any(p in ('8m', '7.8m') for p in parts):
+            size = 'small'
+        elif any(p in ('25m', '25.2m') for p in parts):
+            size = 'medium'
+        elif any(p in ('60m', '61m', '60.6m') for p in parts):
+            size = 'large'
+
+    temporal = str(cfg.get('temporal_mode') or '').strip().lower() or None
+    if not temporal and toks:
+        t_flag = flag(toks, '--temporal-mode', str)
+        if t_flag:
+            temporal = t_flag.strip().lower()
+    if not temporal:
+        if 'gated_linear' in raw_name.lower() or 'glr' in parts:
+            temporal = 'gated_linear'
+        elif 'gru_ms' in raw_name.lower() or 'gru' in parts:
+            temporal = 'gru_ms'
+
+    pair_mem = str(cfg.get('pair_mem_mode') or '').strip().lower() or None
+    if not pair_mem and toks:
+        p_flag = flag(toks, '--pair-mem-mode', str)
+        if p_flag:
+            pair_mem = p_flag.strip().lower()
+    if not pair_mem:
+        if 'learned_gated' in raw_name.lower() or 'lg' in parts:
+            pair_mem = 'learned_gated'
+        elif 'fixed_stats' in raw_name.lower() or 'fixed' in parts:
+            pair_mem = 'fixed_stats'
+
+    seed = None
+    if _finite(cfg.get('seed')):
+        seed = int(cfg['seed'])
+    elif toks:
+        try:
+            sf = flag(toks, '--seed', int)
+            if sf is not None:
+                seed = sf
+        except (TypeError, ValueError):
+            pass
+    if seed is None:
+        m_seed = re.search(r'(?:^|[_\-])s(\d+)$', raw_name, re.I)
+        if m_seed:
+            seed = int(m_seed.group(1))
+
+    if model_name:
+        base_en = model_name
+        base_zh = model_name
+    elif size in M5_SIZE_PARAMS:
+        sz_cap = size.capitalize()
+        pm_str = M5_SIZE_PARAMS[size]
+        base_en = f'AIO M.5 {sz_cap} ({pm_str})'
+        base_zh = f'AIO M.5 {sz_cap}（{pm_str}）'
+    else:
+        base_en = 'AIO M.5'
+        base_zh = 'AIO M.5'
+
+    arch_parts = [x for x in (temporal, pair_mem) if x]
+    arch_str = ' + '.join(arch_parts) if arch_parts else None
+
+    arm_tag = next((p for p in parts if re.fullmatch(r'arm\d+', p)), None)
+    en_bits = [base_en]
+    zh_bits = [base_zh]
+    if arch_str:
+        en_bits.append(arch_str)
+        zh_bits.append(arch_str)
+    elif arm_tag:
+        en_bits.append(arm_tag)
+        zh_bits.append(arm_tag)
+    if seed is not None:
+        en_bits.append(f'seed {seed}')
+        zh_bits.append(f'种子 {seed}')
+    return ' · '.join(en_bits), ' · '.join(zh_bits)
+
+
+def _classify_host_tier(gpu_name=None, session=None, host=None, job_gpu=None):
+    gn = str(gpu_name or '').lower()
+    if gn:
+        if any(k in gn for k in ('blackwell', 'rtx pro 6000', 'b200', 'h100', 'h200')):
+            return 'flagship_g4'
+        if any(k in gn for k in ('4090', '5090', '3090', 'l4', 't4', 'v100', 'a10g')):
+            return 'worker'
+    if str(job_gpu or '').strip().upper() == 'G4':
+        return 'flagship_g4'
+    sn = str(session or '').lower()
+    if sn and ('g4' in sn):
+        return 'flagship_g4'
+    return 'worker'
+
+
+def _normalize_hardware(gpu_raw, *, running=True, session=None, host=None, job_gpu=None):
+    g = gpu_raw if isinstance(gpu_raw, dict) else {}
+    gpu_name = str(g.get('gpu_name') or g.get('name') or '').strip() or None
+    if not gpu_name and str(job_gpu or '').strip():
+        jg = str(job_gpu).strip()
+        gpu_name = 'RTX PRO 6000 Blackwell (G4)' if jg.upper() == 'G4' else jg
+    vram_total_gb = _safe_float(g.get('vram_total_gb'))
+    if vram_total_gb is None and _safe_float(g.get('mem_total_mb')) is not None:
+        vram_total_gb = _safe_float(g.get('mem_total_mb')) / 1024.0
+    vram_used_gb = _safe_float(g.get('vram_used_gb'))
+    if vram_used_gb is None and _safe_float(g.get('mem_used_mb')) is not None:
+        vram_used_gb = _safe_float(g.get('mem_used_mb')) / 1024.0
+    gpu_util_pct = _safe_float(g.get('gpu_util_pct'))
+    if gpu_util_pct is None:
+        gpu_util_pct = _safe_float(g.get('util_pct'))
+    power_w = _safe_float(g.get('power_w'))
+    temp_c = _safe_float(g.get('temp_c'))
+    host_tier = _classify_host_tier(gpu_name=gpu_name, session=session, host=host, job_gpu=job_gpu)
+
+    if not any(v is not None for v in (gpu_name, vram_total_gb, vram_used_gb, gpu_util_pct, power_w, temp_c)) and host_tier == 'worker':
+        return None
+    return {
+        'gpu_name': gpu_name,
+        'gpu_util_pct': round(gpu_util_pct, 1) if (running and gpu_util_pct is not None) else None,
+        'vram_used_gb': round(vram_used_gb, 2) if (running and vram_used_gb is not None) else None,
+        'vram_total_gb': round(vram_total_gb, 1) if vram_total_gb is not None else None,
+        'power_w': round(power_w, 1) if (running and power_w is not None) else None,
+        'temp_c': round(temp_c, 1) if (running and temp_c is not None) else None,
+        'host_tier': host_tier,
+    }
 
 
 def _hours_limit(cmd):
@@ -76,7 +279,7 @@ def _hours_limit(cmd):
     h = next((v for m, v in TRAIN_HOURS.items() if m in cmd), None)
     if h is not None:
         return h
-    if any(re.search(r'(?:^|/)run_m[23][^/]*\.py$', str(tok)) for tok in cmd):
+    if any(re.search(r'(?:^|[/\\])run_m[23][^/\\]*\.py$', str(tok)) for tok in cmd):
         return 72.
     return None
 
@@ -86,6 +289,8 @@ def _row_t_row(r):
         return None
     if _finite(r.get('t_row')):
         return float(r['t_row'])
+    if _finite(r.get('step_s')):
+        return float(r['step_s'])
     dr, du = r.get('dt_roll'), r.get('dt_upd')
     if _finite(dr) and _finite(du):
         return float(dr) + float(du)
@@ -171,11 +376,16 @@ def _estimate_t_row(rows):
     return (sum(dts) / len(dts)) if dts else None
 
 
-def _total_rows(cmd):
+def _total_rows(cmd, config=None):
     for opt in ('--rows', '--iters', '--max-iters'):
         v = flag(cmd, opt, int)
         if v is not None:
             return None if v >= 10**8 else v
+    if isinstance(config, dict):
+        for k in ('iters', 'rows', 'max_iters'):
+            v = config.get(k)
+            if _finite(v) and 0 < int(v) < 10**8:
+                return int(v)
     return None
 
 
@@ -635,11 +845,24 @@ def _load_sync_attempt(job_dir):
         return None
 
 
+def _unwrap_dev_eval(r):
+    if not isinstance(r, dict):
+        return None
+    if isinstance(r.get('dev_eval'), dict):
+        merged = dict(r['dev_eval'])
+        for k in ('step', 'iter', 'checkpoint_step', 'row'):
+            if k not in merged and r.get(k) is not None:
+                merged[k] = r[k]
+        return merged
+    return r
+
+
 def _extract_dev_eval_metrics(rows, eval_rows=None, max_step=None):
-    """Extract latest M.4 dev-val selection metrics (`dev_score`, `dev_hflash_score`, etc.)."""
+    """Extract latest M.4 / M.5 dev-val selection metrics (`dev_score`, `dev_hflash_score`, etc.)."""
     cand = None
     for src in (rows or (), eval_rows or ()):
-        for r in src:
+        for raw in src:
+            r = _unwrap_dev_eval(raw)
             if not isinstance(r, dict):
                 continue
             if not any(_finite(r.get(k)) for k in ('dev_score', 'dev_hflash_score', 'dev_combined_score')):
@@ -666,6 +889,336 @@ def _extract_dev_eval_metrics(rows, eval_rows=None, max_step=None):
     if st_ev is not None:
         out['dev_eval_step'] = int(st_ev)
     return out
+
+
+def _read_all_metrics(path, max_step=None):
+    """Stream all valid metric rows from metrics.jsonl (skipping malformed/final lines)."""
+    rows = []
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(r, dict) or 'final' in r:
+                    continue
+                st = _row_step(r)
+                if st is None:
+                    continue
+                if max_step is not None and st > int(max_step):
+                    continue
+                rows.append(r)
+    except OSError:
+        return []
+    return rows
+
+
+def _downsample_train_metrics(rows, max_points=CURVE_MAX_TRAIN_POINTS, alpha=CURVE_OP_EMA_ALPHA):
+    """Build compact, strictly finite learning-curve train points with EMA-smoothed op_cost.
+
+    Preserves the first step and the latest step, computes sequential `op_ema` over all raw rows
+    prior to downsampling, and averages non-null values inside interior bins so sparse fields such
+    as `aux_sign_acc` (null on mechanistic batches) plot cleanly without NaNs.
+    """
+    by_step = {}
+    for r in rows or ():
+        if not isinstance(r, dict):
+            continue
+        st = _row_step(r)
+        if st is None:
+            continue
+        op_cost = _safe_float(r.get('op_cost'))
+        if op_cost is None:
+            op_cost = _safe_float(r.get('mean_raw_op'))
+        if op_cost is None:
+            op_cost = _safe_float(r.get('raw_op'))
+        loss_total = _safe_float(r.get('loss_total'))
+        if loss_total is None:
+            loss_total = _safe_float(r.get('loss'))
+        trip_rate = _safe_float(r.get('trip_rate'))
+        aux_sign_acc = _safe_float(r.get('aux_sign_acc'))
+        kl_ema = _safe_float(r.get('kl_ema'))
+        if kl_ema is None:
+            kl_ema = _safe_float(r.get('kl'))
+        grad_norm = _safe_float(r.get('grad_norm'))
+        step_s = _safe_float(r.get('step_s'))
+        if step_s is None:
+            step_s = _row_t_row(r)
+        # Skip rows that have no plottable training dynamics at all.
+        if all(v is None for v in (op_cost, loss_total, trip_rate, aux_sign_acc, kl_ema, grad_norm, step_s)):
+            continue
+        by_step[int(st)] = {
+            'step': int(st),
+            'op_cost': op_cost,
+            'loss_total': loss_total,
+            'trip_rate': trip_rate,
+            'aux_sign_acc': aux_sign_acc,
+            'kl_ema': kl_ema,
+            'grad_norm': grad_norm,
+            'step_s': step_s,
+        }
+    if not by_step:
+        return []
+    ordered = [by_step[k] for k in sorted(by_step)]
+
+    # Compute exact sequential EMA over all raw steps before any downsampling.
+    ema = None
+    a = float(alpha)
+    for pt in ordered:
+        op = pt['op_cost']
+        if op is not None:
+            ema = op if ema is None else (1.0 - a) * ema + a * op
+        pt['op_ema'] = ema
+
+    def _fmt(pt):
+        return {
+            'step': int(pt['step']),
+            'op_cost': round(pt['op_cost'], 3) if pt['op_cost'] is not None else None,
+            'op_ema': round(pt['op_ema'], 3) if pt['op_ema'] is not None else None,
+            'loss_total': round(pt['loss_total'], 3) if pt['loss_total'] is not None else None,
+            'trip_rate': round(pt['trip_rate'], 4) if pt['trip_rate'] is not None else None,
+            'aux_sign_acc': round(pt['aux_sign_acc'], 4) if pt['aux_sign_acc'] is not None else None,
+            'kl_ema': round(pt['kl_ema'], 4) if pt['kl_ema'] is not None else None,
+            'grad_norm': round(pt['grad_norm'], 3) if pt['grad_norm'] is not None else None,
+            'step_s': round(pt['step_s'], 2) if pt['step_s'] is not None else None,
+        }
+
+    cap = max(3, int(max_points))
+    if len(ordered) <= cap:
+        return [_fmt(p) for p in ordered]
+
+    out = [_fmt(ordered[0])]
+    interior = ordered[1:-1]
+    n_bins = cap - 2
+    m = len(interior)
+
+    def _mean(bucket, key):
+        vals = [b[key] for b in bucket if b[key] is not None]
+        return (sum(vals) / len(vals)) if vals else None
+
+    for i in range(n_bins):
+        lo = (i * m) // n_bins
+        hi = ((i + 1) * m) // n_bins
+        if hi <= lo:
+            continue
+        bucket = interior[lo:hi]
+        out.append(_fmt({
+            'step': bucket[-1]['step'],
+            'op_cost': _mean(bucket, 'op_cost'),
+            'op_ema': bucket[-1]['op_ema'],
+            'loss_total': _mean(bucket, 'loss_total'),
+            'trip_rate': _mean(bucket, 'trip_rate'),
+            'aux_sign_acc': _mean(bucket, 'aux_sign_acc'),
+            'kl_ema': _mean(bucket, 'kl_ema'),
+            'grad_norm': _mean(bucket, 'grad_norm'),
+            'step_s': _mean(bucket, 'step_s'),
+        }))
+    out.append(_fmt(ordered[-1]))
+    return out
+
+
+def _extract_eval_point(rec, default_mode=None):
+    """Extract one normalized pure-DEV eval point from an M.5 / M.4 eval record."""
+    r = _unwrap_dev_eval(rec)
+    if not isinstance(r, dict):
+        return None
+    if _is_tracks_eval_record(r):
+        return None
+    st = _record_step(r)
+    if st is None:
+        return None
+    dev_score = _safe_float(r.get('dev_score'))
+    if dev_score is None:
+        dev_score = _safe_float(r.get('dev_full720_score'))
+    if dev_score is None:
+        dev_score = _safe_float(r.get('dev_screen_score'))
+    mean_loss = _safe_float(r.get('mean_loss'))
+    mean_in_band_pct = _safe_float(r.get('mean_in_band_pct'))
+    mean_safe_pct = _safe_float(r.get('mean_safe_pct'))
+    if dev_score is None and mean_loss is None:
+        return None
+
+    raw_mode = str(r.get('mode') or r.get('eval_mode') or default_mode or '').strip().lower()
+    if raw_mode in ('full_720', 'full720', 'full'):
+        mode = 'full_720'
+    elif raw_mode in ('screen', 'dev_screen', 'fast'):
+        mode = 'screen'
+    elif _safe_float(r.get('dev_full720_score')) is not None:
+        mode = 'full_720'
+    elif (_safe_float(r.get('steps')) or 0) >= 720 and (_safe_float(r.get('n_scale')) or 1.0) >= 1.0:
+        mode = 'full_720'
+    else:
+        mode = 'screen'
+
+    return {
+        'step': int(st),
+        'mode': mode,
+        'dev_score': round(dev_score, 4) if dev_score is not None else None,
+        'mean_loss': round(mean_loss, 3) if mean_loss is not None else None,
+        'mean_in_band_pct': round(mean_in_band_pct, 2) if mean_in_band_pct is not None else None,
+        'mean_safe_pct': round(mean_safe_pct, 2) if mean_safe_pct is not None else None,
+    }
+
+
+def _normalize_eval_curve(eval_rows=None, full_eval_docs=None, best_docs=None, log_text=None, max_step=None):
+    """Merge, deduplicate, and sort all pure-DEV eval points (screen & full_720)."""
+    by_key = {}
+    if isinstance(log_text, str) and log_text:
+        for m in DEV_LOG_RE.finditer(log_text):
+            mode = 'full_720' if m.group(1) == 'full720' else 'screen'
+            st = int(m.group(2))
+            if max_step is not None and st > int(max_step):
+                continue
+            ds = _safe_float(m.group(3))
+            ml = _safe_float(m.group(4))
+            ib = _safe_float(m.group(5))
+            sf = _safe_float(m.group(6))
+            if ds is None and ml is None:
+                continue
+            by_key[(st, mode)] = {
+                'step': st,
+                'mode': mode,
+                'dev_score': round(ds, 4) if ds is not None else None,
+                'mean_loss': round(ml, 3) if ml is not None else None,
+                'mean_in_band_pct': round(ib, 2) if ib is not None else None,
+                'mean_safe_pct': round(sf, 2) if sf is not None else None,
+            }
+    for src, def_mode in ((eval_rows or (), None), (full_eval_docs or (), 'full_720'), (best_docs or (), None)):
+        for rec in src:
+            pt = _extract_eval_point(rec, default_mode=def_mode)
+            if pt is None:
+                continue
+            if max_step is not None and pt['step'] > int(max_step):
+                continue
+            by_key[(pt['step'], pt['mode'])] = pt
+    keys = sorted(by_key, key=lambda k: (k[0], 0 if k[1] == 'screen' else 1))
+    return [by_key[k] for k in keys]
+
+
+def _read_json_if_small(path, max_bytes=50 * 1024 * 1024):
+    try:
+        p = Path(path)
+        if not p.is_file() or p.stat().st_size > max_bytes:
+            return None
+        obj = json.loads(p.read_text(encoding='utf-8', errors='replace'))
+        return obj if isinstance(obj, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _read_tail_text(path, max_bytes=256 * 1024):
+    try:
+        with open(path, 'rb') as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            fh.seek(max(0, size - max_bytes))
+            return fh.read().decode('utf-8', 'replace')
+    except OSError:
+        return ''
+
+
+def _read_m5_eval_curve_from_dir(run_dir, max_step=None):
+    d = Path(run_dir)
+    eval_rows = _read_eval_rows(d, max_step=max_step)
+    full_docs = []
+    for fp in sorted(d.glob('eval_full_720_step*.json')):
+        doc = _read_json_if_small(fp)
+        if doc is not None:
+            # Strip heavy full report immediately.
+            doc.pop('report', None)
+            full_docs.append(doc)
+    best_docs = []
+    for fname in ('best_eval.json', 'best_full720_eval.json'):
+        doc = _read_json_if_small(d / fname)
+        if doc is not None:
+            best_docs.append(doc)
+    log_text = ''
+    for lfn in ('train.log', 'job.log'):
+        if (d / lfn).is_file():
+            log_text += '\n' + _read_tail_text(d / lfn)
+    return _normalize_eval_curve(
+        eval_rows=eval_rows,
+        full_eval_docs=full_docs,
+        best_docs=best_docs,
+        log_text=log_text,
+        max_step=max_step,
+    )
+
+
+def _sanitize_curve_point(pt):
+    if not isinstance(pt, dict):
+        return None
+    st = _row_step(pt)
+    if st is None:
+        return None
+    return {
+        'step': int(st),
+        'op_cost': _rfloat(pt.get('op_cost'), 3),
+        'op_ema': _rfloat(pt.get('op_ema'), 3),
+        'loss_total': _rfloat(pt.get('loss_total'), 3),
+        'trip_rate': _rfloat(pt.get('trip_rate'), 4),
+        'aux_sign_acc': _rfloat(pt.get('aux_sign_acc'), 4),
+        'kl_ema': _rfloat(pt.get('kl_ema'), 4),
+        'grad_norm': _rfloat(pt.get('grad_norm'), 3),
+        'step_s': _rfloat(pt.get('step_s'), 2),
+    }
+
+
+def build_learning_curves(train_points=None, raw_metrics=None, eval_points=None, hardware=None):
+    """Assemble the compact, strict-JSON `curves` object (`train`, `eval`, `hardware`)."""
+    if train_points is not None:
+        train = [p for raw in train_points if (p := _sanitize_curve_point(raw)) is not None]
+    elif raw_metrics:
+        train = _downsample_train_metrics(raw_metrics)
+    else:
+        train = []
+    ev = _normalize_eval_curve(eval_rows=eval_points or ())
+    if not train and not ev:
+        return None
+    out = {'train': train, 'eval': ev}
+    if hardware is not None:
+        out['hardware'] = hardware
+    return out
+
+
+def _thin_train_curve(pts, max_points):
+    """Thin an already-downsampled train curve to at most `max_points`, keeping first & last."""
+    if not isinstance(pts, list) or len(pts) <= max_points or max_points < 3:
+        return pts
+    out = [pts[0]]
+    interior = pts[1:-1]
+    n_keep = max_points - 2
+    step = len(interior) / float(n_keep)
+    for i in range(n_keep):
+        out.append(interior[min(len(interior) - 1, int(round(i * step)))])
+    out.append(pts[-1])
+    return out
+
+
+def _enforce_payload_budget(data, max_bytes=PAYLOAD_BUDGET_BYTES):
+    """Guarantee strict-JSON payload stays compact (< 150 KB) even with many concurrent runs."""
+    def _size():
+        return len(json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8'))
+
+    if _size() <= max_bytes:
+        return data
+    runs = data.get('runs') or []
+    for target_non_run in (60, 36, 20):
+        for r in runs:
+            if r.get('state') != 'running' and isinstance(r.get('curves'), dict):
+                r['curves']['train'] = _thin_train_curve(r['curves'].get('train') or [], target_non_run)
+        if _size() <= max_bytes:
+            return data
+    for target_all in (80, 50, 30):
+        for r in runs:
+            if isinstance(r.get('curves'), dict):
+                r['curves']['train'] = _thin_train_curve(r['curves'].get('train') or [], target_all)
+        if _size() <= max_bytes:
+            return data
+    return data
 
 
 def _read_eval_rows(run_dir, max_step=None):
@@ -789,10 +1342,15 @@ def run_status(job, sub, now, keep_h=24.):
     resumed = bool((attempt or 0) > 1 or (sa is not None and (sa.get('attempt') or 0) > 1))
     prior_eval = None
     max_ev_step = (done_rows if (resumed and done_rows > 0 and not metrics_pending) else None)
+    cfg = _read_json_if_small(d / 'config.json') or _read_json_if_small(d / 'recipe.json')
+    ledger = _read_json_if_small(d / 'coverage_ledger.json')
+    if total is None:
+        total = _total_rows(cmd, config=cfg)
     if eval_pending:
         prior_eval = eval_summary(d)
         ev = None
         dev_m = {}
+        eval_curve = []
     else:
         ev = eval_summary(d, max_step=max_ev_step)
         ev_rows = _read_eval_rows(d, max_step=max_ev_step)
@@ -801,6 +1359,13 @@ def run_status(job, sub, now, keep_h=24.):
             eval_rows=ev_rows,
             max_step=max_ev_step,
         )
+        eval_curve = _read_m5_eval_curve_from_dir(d, max_step=max_ev_step)
+    is_m5 = _is_m5_run(name, cmd=cmd, rows=rows, config=cfg, ledger=ledger)
+    lbl_en, lbl_zh = _parse_m5_label(name, cmd=cmd, config=cfg) if is_m5 else (None, None)
+    job_gpu = job.get('gpu') or next((s.get('gpu') for s in reversed(starts) if s.get('gpu')), None)
+    hw = _normalize_hardware(None, running=(state == 'running'), job_gpu=job_gpu)
+    all_rows = [] if metrics_pending else (_read_all_metrics(mp, max_step=max_ev_step) if mp.exists() else [])
+    curves = build_learning_curves(raw_metrics=all_rows, eval_points=eval_curve, hardware=hw)
     out = dict(name=name, job=job['name'], state=state,
                rows=(0 if metrics_pending else done_rows),
                prior_attempt_rows=(done_rows if metrics_pending else None),
@@ -818,10 +1383,295 @@ def run_status(job, sub, now, keep_h=24.):
                progress_time=(None if metrics_pending else progress_time),
                started=round(starts[0]['time']) if starts else None,
                ended=round(end['time']) if end and end.get('time') else None,
+               trainer=('m5' if is_m5 else None),
+               label=lbl_en,
+               label_zh=lbl_zh,
+               hardware=hw,
+               curves=curves,
                eval=ev,
                prior_attempt_eval=prior_eval,
                **dev_m)
     return {k: v for k, v in out.items() if v is not None and not (isinstance(v, float) and not math.isfinite(v))}
+
+
+_REMOTE_CURVE_HELPERS = r'''
+import math as _math
+import re as _re
+
+_DEV_LOG_RE = _re.compile(
+    r'\[m5 dev-(screen|full720) @ step (\d+)\]\s+'
+    r'dev_(?:screen|full720)_score=([^\s]+).*?'
+    r'loss=([^\s]+)\s+in_band=([^\s%]+)%\s+safe=([^\s%]+)%'
+)
+
+def _sf(x):
+    if isinstance(x, (int, float)) and not isinstance(x, bool) and _math.isfinite(x):
+        return float(x)
+    if isinstance(x, str):
+        s = x.strip()
+        if not s or s.startswith('[') or s.lower() in ('n/a', 'na', 'nan', 'inf', '-inf', 'none', 'null'):
+            return None
+        try:
+            v = float(s)
+            return v if _math.isfinite(v) else None
+        except ValueError:
+            return None
+    return None
+
+def _is_train_toks(toks, train_mods):
+    cleaned = [str(t).strip('\'"`;|&') for t in (toks or ())]
+    if any(m in cleaned for m in train_mods):
+        return True
+    for i, tok in enumerate(cleaned):
+        if tok == '-m' and i + 1 < len(cleaned) and cleaned[i + 1] in train_mods:
+            return True
+        if _re.search(r'(?:^|[/\\])aio[/\\](?:m[2345][/\\])?train\.py$', tok):
+            return True
+        if _re.search(r'(?:^|[/\\])run_m[2345][^/\\]*\.py$', tok):
+            return True
+        if _re.search(r'(?:^|[/\\])train_m5\.py$', tok):
+            return True
+    return False
+
+def _extract_out_flags(toks):
+    vals = []
+    for i, tok in enumerate(toks or ()):
+        if tok in ('--out', '--out-dir') and i + 1 < len(toks):
+            vals.append(toks[i + 1])
+        elif tok.startswith('--out='):
+            vals.append(tok.split('=', 1)[1])
+        elif tok.startswith('--out-dir='):
+            vals.append(tok.split('=', 1)[1])
+    if not vals and any(_re.search(r'(?:^|[/\\])train_m5\.py$', str(t)) or t == 'scripts.train_m5' for t in (toks or ())):
+        vals.append('runs/m5_pure_rl')
+    return vals
+
+def _looks_m5_dir(d, tail_rows, cfg, ledger):
+    if isinstance(cfg, dict) and any(k in cfg for k in ('temporal_mode', 'pair_mem_mode', 'use_aux_sysid', 'use_work_order')):
+        return True
+    if isinstance(ledger, dict) and str(ledger.get('schema') or '').startswith('aio-m5-'):
+        return True
+    for r in tail_rows or ():
+        if isinstance(r, dict) and ('mean_raw_op' in r or 'aux_sign_acc' in r or ('replay_error' in r and 'wired' in r)):
+            return True
+    return bool(_re.match(r'^(?:m5[_-]|aio[-_.]?m\.?5)', d.name, _re.I))
+
+def _build_train_curve(mp, max_points=120, alpha=0.10):
+    by_step = {}
+    try:
+        with open(mp, 'r', encoding='utf-8', errors='replace') as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(r, dict) or 'final' in r:
+                    continue
+                st = None
+                for k in ('iter', 'step', 'row'):
+                    v = _sf(r.get(k))
+                    if v is not None:
+                        st = int(v)
+                        break
+                if st is None:
+                    continue
+                op = _sf(r.get('op_cost'))
+                if op is None:
+                    op = _sf(r.get('mean_raw_op'))
+                if op is None:
+                    op = _sf(r.get('raw_op'))
+                loss = _sf(r.get('loss_total'))
+                if loss is None:
+                    loss = _sf(r.get('loss'))
+                trip = _sf(r.get('trip_rate'))
+                aux = _sf(r.get('aux_sign_acc'))
+                kl = _sf(r.get('kl_ema'))
+                if kl is None:
+                    kl = _sf(r.get('kl'))
+                gn = _sf(r.get('grad_norm'))
+                ss = _sf(r.get('step_s'))
+                if ss is None:
+                    ss = _sf(r.get('t_row'))
+                if ss is None:
+                    dr, du = _sf(r.get('dt_roll')), _sf(r.get('dt_upd'))
+                    if dr is not None and du is not None:
+                        ss = dr + du
+                if all(v is None for v in (op, loss, trip, aux, kl, gn, ss)):
+                    continue
+                by_step[st] = dict(step=st, op_cost=op, loss_total=loss, trip_rate=trip, aux_sign_acc=aux, kl_ema=kl, grad_norm=gn, step_s=ss)
+    except OSError:
+        return []
+    if not by_step:
+        return []
+    ordered = [by_step[k] for k in sorted(by_step)]
+    ema = None
+    for pt in ordered:
+        if pt['op_cost'] is not None:
+            ema = pt['op_cost'] if ema is None else (1.0 - alpha) * ema + alpha * pt['op_cost']
+        pt['op_ema'] = ema
+    def _fmt(pt):
+        return dict(
+            step=int(pt['step']),
+            op_cost=round(pt['op_cost'], 3) if pt['op_cost'] is not None else None,
+            op_ema=round(pt['op_ema'], 3) if pt['op_ema'] is not None else None,
+            loss_total=round(pt['loss_total'], 3) if pt['loss_total'] is not None else None,
+            trip_rate=round(pt['trip_rate'], 4) if pt['trip_rate'] is not None else None,
+            aux_sign_acc=round(pt['aux_sign_acc'], 4) if pt['aux_sign_acc'] is not None else None,
+            kl_ema=round(pt['kl_ema'], 4) if pt['kl_ema'] is not None else None,
+            grad_norm=round(pt['grad_norm'], 3) if pt['grad_norm'] is not None else None,
+            step_s=round(pt['step_s'], 2) if pt['step_s'] is not None else None,
+        )
+    cap = max(3, int(max_points))
+    if len(ordered) <= cap:
+        return [_fmt(p) for p in ordered]
+    out = [_fmt(ordered[0])]
+    interior = ordered[1:-1]
+    n_bins = cap - 2
+    m = len(interior)
+    def _avg(b, k):
+        vs = [x[k] for x in b if x[k] is not None]
+        return (sum(vs) / len(vs)) if vs else None
+    for i in range(n_bins):
+        lo = (i * m) // n_bins
+        hi = ((i + 1) * m) // n_bins
+        if hi <= lo:
+            continue
+        bk = interior[lo:hi]
+        out.append(_fmt(dict(
+            step=bk[-1]['step'],
+            op_cost=_avg(bk, 'op_cost'),
+            op_ema=bk[-1]['op_ema'],
+            loss_total=_avg(bk, 'loss_total'),
+            trip_rate=_avg(bk, 'trip_rate'),
+            aux_sign_acc=_avg(bk, 'aux_sign_acc'),
+            kl_ema=_avg(bk, 'kl_ema'),
+            grad_norm=_avg(bk, 'grad_norm'),
+            step_s=_avg(bk, 'step_s'),
+        )))
+    out.append(_fmt(ordered[-1]))
+    return out
+
+def _build_eval_curve(d):
+    by_key = {}
+    for lfn in ('train.log', 'job.log'):
+        lp = d / lfn
+        if lp.is_file():
+            try:
+                with open(lp, 'rb') as fh:
+                    fh.seek(0, 2)
+                    fh.seek(max(0, fh.tell() - 256 * 1024))
+                    txt = fh.read().decode('utf-8', 'replace')
+                for m in _DEV_LOG_RE.finditer(txt):
+                    mode = 'full_720' if m.group(1) == 'full720' else 'screen'
+                    st = int(m.group(2))
+                    ds, ml, ib, sf = _sf(m.group(3)), _sf(m.group(4)), _sf(m.group(5)), _sf(m.group(6))
+                    if ds is not None or ml is not None:
+                        by_key[(st, mode)] = dict(
+                            step=st, mode=mode,
+                            dev_score=round(ds, 4) if ds is not None else None,
+                            mean_loss=round(ml, 3) if ml is not None else None,
+                            mean_in_band_pct=round(ib, 2) if ib is not None else None,
+                            mean_safe_pct=round(sf, 2) if sf is not None else None,
+                        )
+            except OSError:
+                pass
+    def _ingest(rec, def_mode=None):
+        if not isinstance(rec, dict):
+            return
+        if isinstance(rec.get('tracks'), dict) and rec['tracks']:
+            return
+        r = dict(rec['dev_eval']) if isinstance(rec.get('dev_eval'), dict) else dict(rec)
+        for k in ('step', 'iter', 'checkpoint_step', 'row'):
+            if k not in r and rec.get(k) is not None:
+                r[k] = rec[k]
+        st = None
+        for k in ('iter', 'step', 'checkpoint_step', 'row'):
+            v = _sf(r.get(k))
+            if v is not None:
+                st = int(v)
+                break
+        if st is None:
+            return
+        ds = _sf(r.get('dev_score'))
+        if ds is None:
+            ds = _sf(r.get('dev_full720_score'))
+        if ds is None:
+            ds = _sf(r.get('dev_screen_score'))
+        ml = _sf(r.get('mean_loss'))
+        ib = _sf(r.get('mean_in_band_pct'))
+        sf = _sf(r.get('mean_safe_pct'))
+        if ds is None and ml is None:
+            return
+        rm = str(r.get('mode') or r.get('eval_mode') or def_mode or '').strip().lower()
+        if rm in ('full_720', 'full720', 'full') or _sf(r.get('dev_full720_score')) is not None:
+            mode = 'full_720'
+        elif rm in ('screen', 'dev_screen', 'fast'):
+            mode = 'screen'
+        elif (_sf(r.get('steps')) or 0) >= 720 and (_sf(r.get('n_scale')) or 1.0) >= 1.0:
+            mode = 'full_720'
+        else:
+            mode = 'screen'
+        by_key[(st, mode)] = dict(
+            step=st, mode=mode,
+            dev_score=round(ds, 4) if ds is not None else None,
+            mean_loss=round(ml, 3) if ml is not None else None,
+            mean_in_band_pct=round(ib, 2) if ib is not None else None,
+            mean_safe_pct=round(sf, 2) if sf is not None else None,
+        )
+    for fn in ('eval.jsonl', 'eval_history.jsonl'):
+        ep = d / fn
+        if ep.is_file():
+            try:
+                for line in ep.read_text(encoding='utf-8', errors='replace').splitlines():
+                    try:
+                        _ingest(json.loads(line))
+                    except ValueError:
+                        pass
+            except OSError:
+                pass
+    for fp in sorted(d.glob('eval_full_720_step*.json')):
+        try:
+            if fp.stat().st_size <= 50 * 1024 * 1024:
+                doc = json.loads(fp.read_text(encoding='utf-8', errors='replace'))
+                if isinstance(doc, dict):
+                    doc.pop('report', None)
+                    _ingest(doc, def_mode='full_720')
+        except Exception:
+            pass
+    for fn in ('best_eval.json', 'best_full720_eval.json'):
+        bp = d / fn
+        if bp.is_file():
+            try:
+                if bp.stat().st_size <= 5 * 1024 * 1024:
+                    _ingest(json.loads(bp.read_text(encoding='utf-8', errors='replace')))
+            except Exception:
+                pass
+    return [by_key[k] for k in sorted(by_key, key=lambda k: (k[0], 0 if k[1] == 'screen' else 1))]
+
+def _probe_gpu_full():
+    try:
+        r = subprocess.run(
+            ['nvidia-smi', '--query-gpu=name,temperature.gpu,power.draw,utilization.gpu,memory.used,memory.total', '--format=csv,noheader,nounits'],
+            capture_output=True, text=True, timeout=3,
+        )
+        if r.returncode != 0 or not (r.stdout or '').strip():
+            return None
+        parts = [x.strip() for x in r.stdout.strip().splitlines()[0].split(',')]
+        if len(parts) >= 6:
+            return dict(
+                gpu_name=parts[0] or None,
+                temp_c=_sf(parts[1]),
+                power_w=_sf(parts[2]),
+                util_pct=_sf(parts[3]),
+                mem_used_mb=_sf(parts[4]),
+                mem_total_mb=_sf(parts[5]),
+            )
+    except Exception:
+        return None
+    return None
+'''
 
 
 def _worker_probe_script(runs_root=WORKER_RUNS_ROOT, runs_roots=None):
@@ -829,12 +1679,13 @@ def _worker_probe_script(runs_root=WORKER_RUNS_ROOT, runs_roots=None):
         roots = list(WORKER_RUNS_ROOTS) if runs_root == WORKER_RUNS_ROOT else [runs_root]
     else:
         roots = list(runs_roots)
-    return f'''python3 - <<'PY'
+    body = r'''python3 - <<'PY'
 import json, os, shlex, subprocess, time
 from pathlib import Path
 
-roots = [Path(r) for r in {roots!r}]
-train_mods = {list(TRAIN_MODULES)!r}
+roots = [Path(r) for r in __ROOTS__]
+train_mods = __TRAIN_MODS__
+__CURVE_HELPERS__
 
 def rj(path):
     try:
@@ -875,18 +1726,18 @@ def parse_run_sh(path):
         raw = path.read_text(encoding='utf-8', errors='replace')
     except OSError:
         return None
-    joined = raw.replace('\\\\\\n', ' ')
+    joined = raw.replace('\\\n', ' ')
     for line in joined.splitlines():
         s = line.strip()
         if not s or s.startswith('#'):
             continue
-        if any(m in s for m in train_mods):
-            if s.startswith('exec '):
-                s = s[5:].strip()
-            try:
-                toks = shlex.split(s)
-            except ValueError:
-                toks = s.split()
+        if s.startswith('exec '):
+            s = s[5:].strip()
+        try:
+            toks = shlex.split(s)
+        except ValueError:
+            toks = s.split()
+        if _is_train_toks(toks, train_mods):
             return toks
     return None
 
@@ -903,60 +1754,33 @@ def live_proc_cmds():
             if st.rsplit(')', 1)[1].split()[0] in 'ZX':
                 continue
             raw = (p / 'cmdline').read_bytes().decode('utf-8', 'replace')
-            toks = [x for x in raw.split('\\x00') if x]
-            if any(m in toks for m in train_mods):
+            toks = [x for x in raw.split('\x00') if x]
+            if _is_train_toks(toks, train_mods):
                 out.append((toks, p.stat().st_mtime, (p / 'cwd').resolve()))
         except OSError:
             continue
     return out
 
 def match_live_cmd(d, procs):
-    targets = {{str(d)}}
+    targets = {str(d)}
     try:
         targets.add(str(d.resolve()))
     except OSError:
         pass
     for toks, p_start, cwd in procs:
-        for i, tok in enumerate(toks):
-            val = None
-            if tok == '--out' and i + 1 < len(toks):
-                val = toks[i + 1]
-            elif tok.startswith('--out='):
-                val = tok.split('=', 1)[1]
-            if val is not None:
-                cands = {{val.rstrip('/')}}
-                try:
-                    cands.add(str((cwd / val).resolve()))
-                except OSError:
-                    pass
-                if targets & cands:
-                    return toks, p_start
+        for val in _extract_out_flags(toks):
+            cands = {val.rstrip('/')}
+            try:
+                cands.add(str((cwd / val).resolve()))
+            except OSError:
+                pass
+            if targets & cands:
+                return toks, p_start
     return None, None
 
-def probe_gpu():
-    try:
-        r = subprocess.run(
-            ['nvidia-smi', '--query-gpu=temperature.gpu,power.draw,utilization.gpu,memory.used,memory.total', '--format=csv,noheader,nounits'],
-            capture_output=True, text=True, timeout=3,
-        )
-        if r.returncode != 0:
-            return None
-        parts = [x.strip() for x in r.stdout.strip().splitlines()[0].split(',')]
-        if len(parts) >= 5:
-            return dict(
-                temp_c=float(parts[0]),
-                power_w=float(parts[1]),
-                util_pct=float(parts[2]),
-                mem_used_mb=float(parts[3]),
-                mem_total_mb=float(parts[4]),
-            )
-    except Exception:
-        return None
-    return None
-
 procs = live_proc_cmds()
-gpu_cache = None
-by_name = {{}}
+gpu_cache = _probe_gpu_full() or {}
+by_name = {}
 
 for root in roots:
     if not root.exists():
@@ -965,23 +1789,33 @@ for root in roots:
     for p in sorted(root.glob('*/job.json')):
         d = p.parent
         seen_dirs.add(d)
-        # WSL recycles PIDs after restarts. Require a trainer whose --out
-        # belongs to the job, including local_job.py's nested run directory.
         live_cmd, proc_started = match_live_cmd(d / 'run', procs)
         if live_cmd is None:
             live_cmd, proc_started = match_live_cmd(d, procs)
         alive = live_cmd is not None
-        mp = (d/'run'/'metrics.jsonl') if (d/'run'/'metrics.jsonl').exists() else (d/'metrics.jsonl')
+        rdir = (d / 'run') if (d / 'run' / 'metrics.jsonl').exists() else d
+        mp = rdir / 'metrics.jsonl'
         ev_rows = tjl(d/'run'/'eval.jsonl', 64, require_iter=False) + tjl(d/'run'/'eval_history.jsonl', 64, require_iter=False) + tjl(d/'eval_history.jsonl', 64, require_iter=False)
+        hb = rj(d/'heartbeat.json')
+        if alive and gpu_cache:
+            if hb is None:
+                hb = dict(gpu=gpu_cache)
+            elif isinstance(hb.get('gpu'), dict) and not hb['gpu'].get('gpu_name') and gpu_cache.get('gpu_name'):
+                hb = dict(hb, gpu=dict(gpu_cache, **hb['gpu']))
         rec = dict(
             job=d.name,
             spec=rj(p),
             running=alive,
             proc_started=proc_started,
             exit=rj(d/'exit'),
-            heartbeat=rj(d/'heartbeat.json'),
+            heartbeat=hb,
+            gpu_info=gpu_cache or None,
+            config=rj(rdir/'config.json') or rj(rdir/'recipe.json'),
+            ledger=rj(rdir/'coverage_ledger.json'),
             metrics=tjl(mp, 20, require_iter=True),
             metrics_mtime=mp.stat().st_mtime if mp.exists() else None,
+            train_curve=_build_train_curve(mp, __MAX_PTS__, __ALPHA__) if mp.exists() else [],
+            eval_curve=_build_eval_curve(rdir),
             quiet_hours=is_quiet_log(d / 'train.log'),
             eval_rows=ev_rows[-64:],
             best_eval=rj(d/'run'/'best_eval.json') or rj(d/'run'/'hflash_eval.json') or rj(d/'best_eval.json') or rj(d/'hflash_eval.json'),
@@ -996,30 +1830,37 @@ for root in roots:
         live_cmd, proc_started = match_live_cmd(d, procs)
         sh_cmd = parse_run_sh(d / 'run.sh')
         cmd = live_cmd or sh_cmd
-        if not cmd:
+        cfg = rj(d / 'config.json') or rj(d / 'recipe.json')
+        ledger = rj(d / 'coverage_ledger.json')
+        tail_m = tjl(mp, 20, require_iter=True)
+        if not cmd and not _looks_m5_dir(d, tail_m, cfg, ledger):
             continue
         alive = live_cmd is not None
         hb = rj(d / 'heartbeat.json')
-        if hb is None and alive:
-            if gpu_cache is None:
-                gpu_cache = probe_gpu() or {{}}
-            if gpu_cache:
-                hb = dict(gpu=gpu_cache)
+        if hb is None and alive and gpu_cache:
+            hb = dict(gpu=gpu_cache)
+        elif alive and isinstance(hb, dict) and isinstance(hb.get('gpu'), dict) and not hb['gpu'].get('gpu_name') and gpu_cache.get('gpu_name'):
+            hb = dict(hb, gpu=dict(gpu_cache, **hb['gpu']))
         try:
-            started = proc_started or (d / 'run.sh').stat().st_mtime
+            started = proc_started or ((d / 'run.sh').stat().st_mtime if (d / 'run.sh').exists() else mp.stat().st_ctime)
         except OSError:
             started = None
         ev_rows = tjl(d/'eval.jsonl', 64, require_iter=False) + tjl(d/'eval_history.jsonl', 64, require_iter=False)
         rec = dict(
             job=d.name,
-            spec=dict(cmd=cmd, started=started),
+            spec=dict(cmd=cmd or [], started=started),
             standalone=True,
             running=alive,
             proc_started=proc_started,
             exit=rj(d/'exit'),
             heartbeat=hb,
-            metrics=tjl(mp, 20, require_iter=True),
+            gpu_info=gpu_cache or None,
+            config=cfg,
+            ledger=ledger,
+            metrics=tail_m,
             metrics_mtime=mp.stat().st_mtime if mp.exists() else None,
+            train_curve=_build_train_curve(mp, __MAX_PTS__, __ALPHA__),
+            eval_curve=_build_eval_curve(d),
             quiet_hours=is_quiet_log(d / 'train.log'),
             eval_rows=ev_rows[-64:],
             best_eval=rj(d/'best_eval.json') or rj(d/'hflash_eval.json'),
@@ -1028,25 +1869,36 @@ for root in roots:
         if prev is None or (rec['running'], rec['metrics_mtime'] or 0) > (prev['running'], prev['metrics_mtime'] or 0):
             by_name[d.name] = rec
 
-print(json.dumps(dict(now=time.time(), train_modules=train_mods, jobs=list(by_name.values()))))
+print(json.dumps(dict(now=time.time(), train_modules=train_mods, gpu=gpu_cache or None, jobs=list(by_name.values())), allow_nan=False))
 PY
 '''
+    return (
+        body
+        .replace('__ROOTS__', repr(roots))
+        .replace('__TRAIN_MODS__', repr(list(TRAIN_MODULES)))
+        .replace('__CURVE_HELPERS__', _REMOTE_CURVE_HELPERS)
+        .replace('__MAX_PTS__', repr(CURVE_MAX_TRAIN_POINTS))
+        .replace('__ALPHA__', repr(CURVE_OP_EMA_ALPHA))
+    )
 
 
 def _worker_run_status(host, rec, keep_h, now):
     spec = rec.get('spec') or {}
     cmd = words(spec.get('cmd') or [])
     is_train = _is_train_cmd(cmd)
-    if cmd and not is_train:
+    rows = rec.get('metrics') or []
+    cfg = rec.get('config') if isinstance(rec.get('config'), dict) else None
+    ledger = rec.get('ledger') if isinstance(rec.get('ledger'), dict) else None
+    is_m5 = _is_m5_run(rec.get('job'), cmd=cmd, rows=rows, config=cfg, ledger=ledger)
+    if cmd and not is_train and not is_m5:
         return None
     end = rec.get('exit')
     if rec.get('running'):
         end = None  # a resumed process supersedes the previous exit
     elif isinstance(end, dict) and _finite(end.get('time')) and now - end['time'] > keep_h * 3600:
         return None
-    rows = rec.get('metrics') or []
     last = rows[-1] if rows else {}
-    total = _total_rows(cmd) if cmd else None
+    total = _total_rows(cmd, config=cfg) if (cmd or cfg) else None
     cap_h = _hours_limit(cmd) if is_train else None
     t_row = _estimate_t_row(rows)
     done_rows = _row_step(last) or 0
@@ -1084,10 +1936,23 @@ def _worker_run_status(host, rec, keep_h, now):
         if left is not None:
             eta = round(seen + left*t_row)
     ev = summarize_eval_records(rec.get('eval_rows'), rec.get('best_eval'))
-    dev_m = _extract_dev_eval_metrics(rows, eval_rows=rec.get('eval_rows'))
+    dev_m = _extract_dev_eval_metrics(rows, eval_rows=list(rec.get('eval_rows') or ()) + ([rec['best_eval']] if isinstance(rec.get('best_eval'), dict) else []))
     hb = rec.get('heartbeat') if isinstance(rec.get('heartbeat'), dict) else {}
-    gpu_raw = hb.get('gpu') if isinstance(hb.get('gpu'), dict) else {}
+    gpu_raw = hb.get('gpu') if isinstance(hb.get('gpu'), dict) else (rec.get('gpu_info') if isinstance(rec.get('gpu_info'), dict) else {})
     gpu = {k: v for k, v in gpu_raw.items() if v is not None and (not isinstance(v, float) or math.isfinite(v))} or None
+    hw = _normalize_hardware(gpu_raw, running=bool(rec.get('running')), host=host)
+    eval_curve = rec.get('eval_curve') if isinstance(rec.get('eval_curve'), list) else _normalize_eval_curve(
+        eval_rows=rec.get('eval_rows'),
+        best_docs=[rec['best_eval']] if isinstance(rec.get('best_eval'), dict) else None,
+    )
+    train_curve = rec.get('train_curve') if isinstance(rec.get('train_curve'), list) else None
+    curves = build_learning_curves(
+        train_points=train_curve,
+        raw_metrics=None if train_curve is not None else rows,
+        eval_points=eval_curve,
+        hardware=hw,
+    )
+    lbl_en, lbl_zh = _parse_m5_label(rec['job'], cmd=cmd, config=cfg) if is_m5 else (None, None)
     out = dict(
         name=rec['job'], job=f'{host}:{rec["job"]}', host=host, state=state,
         rows=done_rows, total=total, cap_hours=cap_h, hours=hours, elapsed_s=elapsed_s,
@@ -1097,6 +1962,11 @@ def _worker_run_status(host, rec, keep_h, now):
         progress_time=progress_time,
         started=round(spec['started']) if _finite(spec.get('started')) else None,
         ended=round(end['time']) if isinstance(end, dict) and _finite(end.get('time')) else None,
+        trainer=('m5' if is_m5 else None),
+        label=lbl_en,
+        label_zh=lbl_zh,
+        hardware=hw,
+        curves=curves,
         eval=ev,
         gpu=gpu if rec.get('running') else None,
         thermal_warning=True if hb.get('thermal_warning') else None,
@@ -1106,11 +1976,12 @@ def _worker_run_status(host, rec, keep_h, now):
 
 
 def _windows_probe_py(runs_roots):
-    return f'''import json, os, re, shlex, subprocess, time
+    body = r'''import json, os, re, shlex, subprocess, time
 from pathlib import Path
 
-roots = [Path(r) for r in {list(runs_roots)!r}]
-train_mods = {list(TRAIN_MODULES)!r}
+roots = [Path(r) for r in __ROOTS__]
+train_mods = __TRAIN_MODS__
+__CURVE_HELPERS__
 
 def rj(path):
     try:
@@ -1141,7 +2012,7 @@ def live_proc_cmds():
     try:
         r = subprocess.run(
             ['powershell', '-NoProfile', '-Command',
-             "Get-CimInstance Win32_Process -Filter \\"Name='python.exe'\\" | Select-Object CommandLine | ConvertTo-Json -Compress"],
+             "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Select-Object CommandLine | ConvertTo-Json -Compress"],
             capture_output=True, text=True, timeout=6,
         )
         raw = (r.stdout or '').strip()
@@ -1151,13 +2022,13 @@ def live_proc_cmds():
         if isinstance(items, dict):
             items = [items]
         for it in items:
-            cl = (it or {{}}).get('CommandLine') or ''
-            if any(m in cl for m in train_mods):
-                try:
-                    toks = shlex.split(cl, posix=False)
-                except ValueError:
-                    toks = cl.split()
-                toks = [t.strip('"').strip("'") for t in toks]
+            cl = (it or {}).get('CommandLine') or ''
+            try:
+                toks = shlex.split(cl, posix=False)
+            except ValueError:
+                toks = cl.split()
+            toks = [t.strip('"').strip("'") for t in toks]
+            if _is_train_toks(toks, train_mods):
                 out.append((toks, time.time()))
     except Exception:
         pass
@@ -1169,13 +2040,8 @@ def norm_p(p):
 def match_live_cmd(d, procs):
     target = norm_p(d)
     for toks, p_start in procs:
-        for i, tok in enumerate(toks):
-            val = None
-            if tok == '--out' and i + 1 < len(toks):
-                val = toks[i + 1]
-            elif tok.startswith('--out='):
-                val = tok.split('=', 1)[1]
-            if val is not None and norm_p(val) == target:
+        for val in _extract_out_flags(toks):
+            if norm_p(val) == target:
                 return toks, p_start
     return None, None
 
@@ -1184,39 +2050,22 @@ def parse_launch_cmd(path):
         raw = path.read_text(encoding='utf-8', errors='replace')
     except OSError:
         return None
-    joined = re.sub(r'\\^\\r?\\n', ' ', raw)
+    joined = re.sub(r'\^\r?\n', ' ', raw)
     for line in joined.splitlines():
         s = line.strip()
-        if any(m in s for m in train_mods):
-            s = re.sub(r'>>.*$', '', s).strip()
-            try:
-                toks = shlex.split(s, posix=False)
-            except ValueError:
-                toks = s.split()
-            return [t.strip('"').strip("'") for t in toks]
-    return None
-
-def probe_gpu():
-    try:
-        r = subprocess.run(
-            ['nvidia-smi', '--query-gpu=temperature.gpu,power.draw,utilization.gpu,memory.used,memory.total', '--format=csv,noheader,nounits'],
-            capture_output=True, text=True, timeout=3,
-        )
-        if r.returncode != 0:
-            return None
-        parts = [x.strip() for x in r.stdout.strip().splitlines()[0].split(',')]
-        if len(parts) >= 5:
-            return dict(
-                temp_c=float(parts[0]), power_w=float(parts[1]),
-                util_pct=float(parts[2]), mem_used_mb=float(parts[3]), mem_total_mb=float(parts[4]),
-            )
-    except Exception:
-        return None
+        s = re.sub(r'>>.*$', '', s).strip()
+        try:
+            toks = shlex.split(s, posix=False)
+        except ValueError:
+            toks = s.split()
+        toks = [t.strip('"').strip("'") for t in toks]
+        if _is_train_toks(toks, train_mods):
+            return toks
     return None
 
 procs = live_proc_cmds()
-gpu_cache = None
-by_name = {{}}
+gpu_cache = _probe_gpu_full() or {}
+by_name = {}
 for root in roots:
     if not root.exists():
         continue
@@ -1225,15 +2074,15 @@ for root in roots:
         live_cmd, proc_started = match_live_cmd(d, procs)
         sh_cmd = parse_launch_cmd(d / 'launch.cmd')
         cmd = live_cmd or sh_cmd
-        if not cmd:
+        cfg = rj(d / 'config.json') or rj(d / 'recipe.json')
+        ledger = rj(d / 'coverage_ledger.json')
+        tail_m = tjl(mp, 20, require_iter=True)
+        if not cmd and not _looks_m5_dir(d, tail_m, cfg, ledger):
             continue
         alive = live_cmd is not None
         hb = rj(d / 'heartbeat.json')
-        if hb is None and alive:
-            if gpu_cache is None:
-                gpu_cache = probe_gpu() or {{}}
-            if gpu_cache:
-                hb = dict(gpu=gpu_cache)
+        if hb is None and alive and gpu_cache:
+            hb = dict(gpu=gpu_cache)
         try:
             started = (d / 'recipe.json').stat().st_mtime if (d / 'recipe.json').exists() else mp.stat().st_ctime
         except OSError:
@@ -1241,14 +2090,435 @@ for root in roots:
         eff_proc_started = started if alive else None
         ev_rows = tjl(d/'eval.jsonl', 64, require_iter=False) + tjl(d/'eval_history.jsonl', 64, require_iter=False)
         by_name[d.name] = dict(
-            job=d.name, spec=dict(cmd=cmd, started=started), standalone=True,
+            job=d.name, spec=dict(cmd=cmd or [], started=started), standalone=True,
             running=alive, proc_started=eff_proc_started, exit=rj(d/'exit'),
-            heartbeat=hb, metrics=tjl(mp, 20, require_iter=True),
+            heartbeat=hb, gpu_info=gpu_cache or None, config=cfg, ledger=ledger,
+            metrics=tail_m,
             metrics_mtime=mp.stat().st_mtime if mp.exists() else None,
+            train_curve=_build_train_curve(mp, __MAX_PTS__, __ALPHA__),
+            eval_curve=_build_eval_curve(d),
             eval_rows=ev_rows[-64:], best_eval=rj(d/'best_eval.json') or rj(d/'hflash_eval.json'),
         )
-print(json.dumps(dict(now=time.time(), train_modules=train_mods, jobs=list(by_name.values()))))
+print(json.dumps(dict(now=time.time(), train_modules=train_mods, gpu=gpu_cache or None, jobs=list(by_name.values())), allow_nan=False))
 '''
+    return (
+        body
+        .replace('__ROOTS__', repr(list(runs_roots)))
+        .replace('__TRAIN_MODS__', repr(list(TRAIN_MODULES)))
+        .replace('__CURVE_HELPERS__', _REMOTE_CURVE_HELPERS)
+        .replace('__MAX_PTS__', repr(CURVE_MAX_TRAIN_POINTS))
+        .replace('__ALPHA__', repr(CURVE_OP_EMA_ALPHA))
+    )
+
+
+def _colab_bin():
+    found = shutil.which('colab')
+    if found:
+        return found
+    local = Path.home() / '.local' / 'bin' / 'colab'
+    if local.is_file() and os.access(local, os.X_OK):
+        return str(local)
+    return 'colab'
+
+
+def _colab_env():
+    env = dict(os.environ)
+    if not shutil.which('scutil'):
+        return env
+    try:
+        out = subprocess.run(['scutil', '--proxy'], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return env
+    vals = dict(re.findall(r'^\s*(\w+)\s*:\s*(\S+)\s*$', out, re.M))
+    if vals.get('HTTPSEnable') == '1' and vals.get('HTTPSProxy') and vals.get('HTTPSPort'):
+        url = f'http://{vals["HTTPSProxy"]}:{vals["HTTPSPort"]}'
+        for k in ('HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy'):
+            env[k] = url
+    return env
+
+
+def discover_colab_sessions(timeout=15.0):
+    """Discover active Colab GPU sessions via `colab sessions`, with sessions.json fallback on CLI failure."""
+    sessions = []
+    try:
+        p = subprocess.run(
+            [_colab_bin(), 'sessions'],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=timeout,
+            env=_colab_env(),
+        )
+        if p.returncode == 0:
+            for m in re.finditer(
+                r'^\[([^\]]+)\]\s+(\S+)\s+\|\s+Hardware:\s*([^\s|]+)(?:.*?Variant:\s*([^\s|]+))?',
+                p.stdout or '',
+                re.M,
+            ):
+                sessions.append(dict(
+                    name=m.group(1).strip(),
+                    endpoint=m.group(2).strip(),
+                    hardware=m.group(3).strip(),
+                    variant=(m.group(4) or '').strip(),
+                ))
+            sessions.sort(key=lambda s: (0 if ('g4' in s['hardware'].lower() or 'g4' in s['name'].lower()) else 1, s['name']))
+            return sessions
+    except Exception:
+        pass
+    # Fallback: known persistent sessions from ~/.config/colab-cli/sessions.json
+    cfg_path = Path.home() / '.config' / 'colab-cli' / 'sessions.json'
+    if cfg_path.is_file():
+        try:
+            raw = json.loads(cfg_path.read_text(encoding='utf-8', errors='replace'))
+            if isinstance(raw, dict):
+                for name, meta in raw.items():
+                    if not isinstance(meta, dict):
+                        continue
+                    hw = str(meta.get('accelerator') or meta.get('hardware') or '')
+                    sessions.append(dict(
+                        name=str(meta.get('name') or name),
+                        endpoint=str(meta.get('endpoint') or ''),
+                        hardware=hw,
+                        variant=str(meta.get('variant') or ''),
+                    ))
+        except (OSError, ValueError):
+            pass
+    sessions.sort(key=lambda s: (0 if ('g4' in s['hardware'].lower() or 'g4' in s['name'].lower()) else 1, s['name']))
+    return sessions
+
+
+def _colab_probe_script(runs_roots=COLAB_RUNS_ROOTS, max_points=CURVE_MAX_TRAIN_POINTS, alpha=CURVE_OP_EMA_ALPHA):
+    """Pure-stdlib read-only Colab VM probe (ZERO torch/cuda imports, never interferes with training)."""
+    body = r'''import json, os, shlex, subprocess, time
+from pathlib import Path
+
+roots = [Path(r) for r in __ROOTS__]
+train_mods = __TRAIN_MODS__
+MARK = __MARK__
+__CURVE_HELPERS__
+
+def rj(path):
+    try:
+        return json.loads(path.read_text(encoding='utf-8', errors='replace'))
+    except Exception:
+        return None
+
+def tjl(path, n=20, require_iter=False):
+    try:
+        with open(path, 'rb') as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 256 * 1024))
+            lines = f.read().decode('utf-8', 'replace').splitlines()
+    except OSError:
+        return []
+    out = []
+    for x in lines:
+        try:
+            r = json.loads(x)
+        except ValueError:
+            continue
+        if isinstance(r, dict) and (not require_iter or (any(k in r for k in ('iter', 'step', 'row')) and 'final' not in r)):
+            out.append(r)
+    return out[-n:]
+
+def live_proc_cmds():
+    out = []
+    proc = Path('/proc')
+    if proc.exists():
+        for p in proc.iterdir():
+            if not p.name.isdigit():
+                continue
+            try:
+                st = (p / 'stat').read_text()
+                if st.rsplit(')', 1)[1].split()[0] in 'ZX':
+                    continue
+                raw = (p / 'cmdline').read_bytes().decode('utf-8', 'replace')
+                toks = [x for x in raw.split('\x00') if x]
+                if _is_train_toks(toks, train_mods):
+                    try:
+                        cwd = (p / 'cwd').resolve()
+                    except OSError:
+                        cwd = Path('/content')
+                    out.append((toks, p.stat().st_mtime, cwd))
+            except OSError:
+                continue
+    if not out:
+        try:
+            r = subprocess.run(['ps', '-eo', 'pid,etimes,args'], capture_output=True, text=True, timeout=3)
+            now_t = time.time()
+            for ln in (r.stdout or '').splitlines()[1:]:
+                parts = ln.strip().split(None, 2)
+                if len(parts) < 3:
+                    continue
+                try:
+                    et = float(parts[1])
+                except ValueError:
+                    et = 0.0
+                try:
+                    toks = shlex.split(parts[2])
+                except ValueError:
+                    toks = parts[2].split()
+                if _is_train_toks(toks, train_mods):
+                    out.append((toks, now_t - et, Path('/content')))
+        except Exception:
+            pass
+    return out
+
+def match_live_cmd(d, procs):
+    targets = {str(d)}
+    try:
+        targets.add(str(d.resolve()))
+    except OSError:
+        pass
+    for toks, p_start, cwd in procs:
+        for val in _extract_out_flags(toks):
+            cands = {val.rstrip('/')}
+            try:
+                cands.add(str((cwd / val).resolve()))
+            except OSError:
+                pass
+            if targets & cands:
+                return toks, p_start
+            if val.rstrip('/').endswith('/' + d.name) and d.parent.name == 'runs':
+                return toks, p_start
+    return None, None
+
+def parse_run_sh(path):
+    try:
+        raw = path.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return None
+    joined = raw.replace('\\\n', ' ')
+    for line in joined.splitlines():
+        s = line.strip()
+        if not s or s.startswith('#'):
+            continue
+        if s.startswith('exec '):
+            s = s[5:].strip()
+        try:
+            toks = shlex.split(s)
+        except ValueError:
+            toks = s.split()
+        if _is_train_toks(toks, train_mods):
+            return toks
+    return None
+
+procs = live_proc_cmds()
+gpu = _probe_gpu_full()
+seen_real = set()
+by_name = {}
+
+def _inspect_dir(d, job_json_path=None):
+    try:
+        real = str(d.resolve())
+    except OSError:
+        real = str(d)
+    if real in seen_real:
+        return
+    seen_real.add(real)
+    mp = d / 'metrics.jsonl'
+    if not mp.is_file() and job_json_path is None:
+        return
+    spec = rj(job_json_path) if job_json_path is not None else None
+    live_cmd, proc_started = match_live_cmd(d, procs)
+    sh_cmd = parse_run_sh(d / 'run.sh')
+    cmd = live_cmd or (spec.get('cmd') if isinstance(spec, dict) else None) or sh_cmd or []
+    cfg = rj(d / 'config.json') or rj(d / 'recipe.json')
+    ledger = rj(d / 'coverage_ledger.json')
+    tail_m = tjl(mp, 20, require_iter=True) if mp.is_file() else []
+    if not cmd and not _looks_m5_dir(d, tail_m, cfg, ledger) and not tail_m:
+        return
+    alive = live_cmd is not None
+    run_name = d.parent.name if (d.name == 'run' and job_json_path is not None) else d.name
+    try:
+        mtime = mp.stat().st_mtime if mp.is_file() else None
+        ctime = mp.stat().st_ctime if mp.is_file() else None
+    except OSError:
+        mtime, ctime = None, None
+    started = proc_started or (spec.get('started') if isinstance(spec, dict) else None) or ctime
+    ev_rows = tjl(d/'eval.jsonl', 64, require_iter=False) + tjl(d/'eval_history.jsonl', 64, require_iter=False)
+    ex = rj(d/'exit') or (rj(d.parent/'exit') if d.name == 'run' else None)
+    rec = dict(
+        job=run_name,
+        run_dir=str(d),
+        spec=dict(cmd=cmd, started=started),
+        running=alive,
+        proc_started=proc_started,
+        exit=ex,
+        config=cfg,
+        ledger=ledger,
+        metrics=tail_m,
+        metrics_mtime=mtime,
+        train_curve=_build_train_curve(mp, __MAX_PTS__, __ALPHA__) if mp.is_file() else [],
+        eval_curve=_build_eval_curve(d),
+        eval_rows=ev_rows[-64:],
+        best_eval=rj(d/'best_eval.json') or rj(d/'hflash_eval.json'),
+    )
+    prev = by_name.get(run_name)
+    if prev is None or (rec['running'], rec['metrics_mtime'] or 0) > (prev['running'], prev['metrics_mtime'] or 0):
+        by_name[run_name] = rec
+
+for root in roots:
+    if not root.exists():
+        continue
+    for jp in sorted(root.glob('*/job.json')):
+        rdir = (jp.parent / 'run') if (jp.parent / 'run' / 'metrics.jsonl').is_file() else jp.parent
+        _inspect_dir(rdir, job_json_path=jp)
+    for mp in sorted(root.glob('*/metrics.jsonl')):
+        _inspect_dir(mp.parent)
+
+print(MARK + json.dumps(dict(now=time.time(), gpu=gpu, jobs=list(by_name.values())), allow_nan=False))
+'''
+    return (
+        body
+        .replace('__ROOTS__', repr(list(runs_roots)))
+        .replace('__TRAIN_MODS__', repr(list(TRAIN_MODULES)))
+        .replace('__MARK__', repr(COLAB_PROBE_MARK))
+        .replace('__CURVE_HELPERS__', _REMOTE_CURVE_HELPERS)
+        .replace('__MAX_PTS__', repr(max_points))
+        .replace('__ALPHA__', repr(alpha))
+    )
+
+
+def parse_colab_probe_output(stdout):
+    """Extract the strict-JSON probe payload from `colab exec` stdout, ignoring CLI banners."""
+    hits = [ln[len(COLAB_PROBE_MARK):] for ln in (stdout or '').splitlines() if ln.startswith(COLAB_PROBE_MARK)]
+    if not hits:
+        raise ValueError('colab probe produced no marked JSON payload')
+    return json.loads(hits[-1])
+
+
+def _colab_run_status(session, rec, session_gpu, keep_h, now, hw_hint=None):
+    """Convert one Colab probe job record into a normalized TrainRun dict with live learning curves."""
+    spec = rec.get('spec') or {}
+    cmd = words(spec.get('cmd') or [])
+    is_train = _is_train_cmd(cmd)
+    rows = rec.get('metrics') or []
+    cfg = rec.get('config') if isinstance(rec.get('config'), dict) else None
+    ledger = rec.get('ledger') if isinstance(rec.get('ledger'), dict) else None
+    is_m5 = _is_m5_run(rec.get('job'), cmd=cmd, rows=rows, config=cfg, ledger=ledger)
+    if cmd and not is_train and not is_m5:
+        return None
+    end = rec.get('exit')
+    alive = bool(rec.get('running'))
+    if alive:
+        end = None
+    elif isinstance(end, dict) and _finite(end.get('time')) and now - end['time'] > keep_h * 3600:
+        return None
+
+    last = rows[-1] if rows else {}
+    total = _total_rows(cmd, config=cfg) if (cmd or cfg) else None
+    cap_h = _hours_limit(cmd) if is_train else None
+    t_row = _estimate_t_row(rows)
+    done_rows = _row_step(last) or 0
+    hours = _row_hours(last)
+    elapsed_s = _row_elapsed_s(last)
+    seen = rec.get('metrics_mtime')
+    proc_started = rec.get('proc_started')
+    w_start = proc_started if _finite(proc_started) else spec.get('started')
+    progress_time = _row_progress_time(last, latest_start=w_start)
+    sync_time = round(seen) if _finite(seen) else None
+    fresh_at = max([x for x in (seen, proc_started) if _finite(x)], default=None)
+
+    if not alive and not (isinstance(end, dict) and _finite(end.get('time'))):
+        last_activity = seen if _finite(seen) else spec.get('started')
+        if not _finite(last_activity) or now - last_activity > keep_h * 3600:
+            return None
+
+    code = end.get('code') if isinstance(end, dict) else None
+    if total and done_rows >= total:
+        state = 'done'
+    elif code is not None:
+        state = 'done' if code == 0 else 'stopped'
+    elif not alive:
+        state = 'stopped'
+    elif fresh_at and now - fresh_at > max(4*(t_row or 0), 1800) + 900:
+        state = 'quiet'
+    else:
+        state = 'running'
+
+    eta = None
+    if state == 'running' and t_row and seen and seen >= (proc_started or 0):
+        left = (total - done_rows) if total else None
+        if cap_h is not None and _finite(hours):
+            by_time = max(0., cap_h - hours)*3600/t_row
+            left = by_time if left is None else min(left, by_time)
+        if left is not None:
+            eta = round(seen + left*t_row)
+
+    ev = summarize_eval_records(rec.get('eval_rows'), rec.get('best_eval'))
+    dev_m = _extract_dev_eval_metrics(
+        rows,
+        eval_rows=list(rec.get('eval_rows') or ()) + ([rec['best_eval']] if isinstance(rec.get('best_eval'), dict) else []),
+    )
+    hw = _normalize_hardware(session_gpu, running=alive, session=session, job_gpu=hw_hint)
+    eval_curve = rec.get('eval_curve') if isinstance(rec.get('eval_curve'), list) else _normalize_eval_curve(
+        eval_rows=rec.get('eval_rows'),
+        best_docs=[rec['best_eval']] if isinstance(rec.get('best_eval'), dict) else None,
+    )
+    train_curve = rec.get('train_curve') if isinstance(rec.get('train_curve'), list) else None
+    curves = build_learning_curves(
+        train_points=train_curve,
+        raw_metrics=None if train_curve is not None else rows,
+        eval_points=eval_curve,
+        hardware=hw,
+    )
+    lbl_en, lbl_zh = _parse_m5_label(rec['job'], cmd=cmd, config=cfg) if is_m5 else (None, None)
+    gpu_clean = {k: v for k, v in (session_gpu or {}).items() if v is not None and (not isinstance(v, float) or math.isfinite(v))} or None
+    out = dict(
+        name=rec['job'],
+        job=f'colab:{session}:{rec["job"]}',
+        host=f'colab:{session}',
+        session=session,
+        state=state,
+        rows=done_rows,
+        total=total,
+        cap_hours=cap_h,
+        hours=hours,
+        elapsed_s=elapsed_s,
+        t_row=round(t_row, 1) if t_row else None,
+        eta=eta,
+        row_at=sync_time,
+        sync_time=sync_time,
+        progress_time=progress_time,
+        started=round(spec['started']) if _finite(spec.get('started')) else None,
+        ended=round(end['time']) if isinstance(end, dict) and _finite(end.get('time')) else None,
+        trainer=('m5' if is_m5 else None),
+        label=lbl_en,
+        label_zh=lbl_zh,
+        hardware=hw,
+        curves=curves,
+        eval=ev,
+        gpu=gpu_clean if alive else None,
+        **dev_m,
+    )
+    return {k: v for k, v in out.items() if v is not None and not (isinstance(v, float) and not math.isfinite(v))}
+
+
+def poll_colab_session(session, keep_h=24., now=None, timeout=COLAB_TIMEOUT, hw_hint=None):
+    """Poll one live Colab VM via non-blocking read-only `colab exec` -> list of TrainRun dicts."""
+    now = now or time.time()
+    p = subprocess.run(
+        [_colab_bin(), 'exec', '-s', session, '--timeout', str(max(1, int(timeout)))],
+        input=_colab_probe_script(),
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+        capture_output=True,
+        timeout=float(timeout) + 15.0,
+        check=True,
+        env=_colab_env(),
+    )
+    payload = parse_colab_probe_output(p.stdout)
+    session_gpu = payload.get('gpu') if isinstance(payload.get('gpu'), dict) else None
+    runs = []
+    for rec in payload.get('jobs') or ():
+        item = _colab_run_status(session, rec, session_gpu, keep_h, now, hw_hint=hw_hint)
+        if item is not None:
+            runs.append(item)
+    return runs
 
 
 def poll_worker(host, keep_h=24., now=None, timeout=WORKER_TIMEOUT):
@@ -1333,7 +2603,48 @@ def _save_worker_cache(path, cache):
         pass
 
 
-def collect(keep_h=24., now=None, workers=None, worker_timeout=WORKER_TIMEOUT, cache_path=None, poll_fn=None):
+def _is_flagship_g4_run(r):
+    if not isinstance(r, dict):
+        return False
+    hw = r.get('hardware') or (r.get('curves') or {}).get('hardware')
+    if isinstance(hw, dict) and hw.get('host_tier') == 'flagship_g4':
+        return True
+    return False
+
+
+def _dedupe_runs(runs):
+    """Deduplicate identical run names when both local ~/colab-runs and live Colab sessions report them."""
+    best = {}
+    order = []
+    for r in runs:
+        key = (r.get('name'), r.get('host') if r.get('host') and not str(r.get('host')).startswith('colab:') else 'colab')
+        score = (
+            0 if r.get('stale') else 1,
+            1 if r.get('session') else 0,
+            1 if r.get('curves') else 0,
+            int(r.get('rows') or 0),
+            int(r.get('sync_time') or 0),
+        )
+        if key not in best:
+            best[key] = (score, r)
+            order.append(key)
+        elif score > best[key][0]:
+            best[key] = (score, r)
+    return [best[k][1] for k in order]
+
+
+def collect(
+    keep_h=24.,
+    now=None,
+    workers=None,
+    worker_timeout=WORKER_TIMEOUT,
+    cache_path=None,
+    poll_fn=None,
+    colab_sessions=None,
+    colab_timeout=COLAB_TIMEOUT,
+    colab_poll_fn=None,
+    colab_discover_fn=None,
+):
     now = now or time.time()
     runs = []
     for p in sorted(ROOT.glob('*/job.json')):
@@ -1357,10 +2668,13 @@ def collect(keep_h=24., now=None, workers=None, worker_timeout=WORKER_TIMEOUT, c
                 print(f'{p.parent.name}/{s.get("name")}: {type(e).__name__}: {e}', file=sys.stderr)
 
     worker_list = [w.strip() for w in (workers.split(',') if isinstance(workers, str) else (workers or ())) if w.strip()]
+    colab_raw = [c.strip() for c in (colab_sessions.split(',') if isinstance(colab_sessions, str) else (colab_sessions or ())) if c.strip()]
+
+    cpath = cache_path if cache_path is not None else (ROOT/'.worker-status-cache.json')
+    cache = _load_worker_cache(cpath) if (worker_list or colab_raw) else None
+
     worker_meta = None
     if worker_list:
-        cpath = cache_path if cache_path is not None else (ROOT/'.worker-status-cache.json')
-        cache = _load_worker_cache(cpath)
         poller = poll_fn or poll_worker
         worker_meta = {}
         for host in worker_list:
@@ -1382,14 +2696,81 @@ def collect(keep_h=24., now=None, workers=None, worker_timeout=WORKER_TIMEOUT, c
                     ok=False, stale=True, updated=cached.get('updated'),
                     runs=len(stale_runs), error=type(e).__name__,
                 )
+
+    colab_meta = None
+    if colab_raw:
+        colab_meta = {}
+        resolved_sessions = []  # list of (session_name, hw_hint)
+        seen_s = set()
+        for tok in colab_raw:
+            if tok.lower() == 'auto':
+                disc_fn = colab_discover_fn or discover_colab_sessions
+                try:
+                    found = disc_fn(timeout=min(15.0, float(colab_timeout))) or ()
+                except Exception:
+                    found = ()
+                for entry in found:
+                    if isinstance(entry, dict):
+                        sname = str(entry.get('name') or '').strip()
+                        hw_hint = entry.get('hardware') or None
+                    else:
+                        sname = str(entry).strip()
+                        hw_hint = None
+                    if sname and sname not in seen_s:
+                        seen_s.add(sname)
+                        resolved_sessions.append((sname, hw_hint))
+                # If auto-discovery returned nothing, recover any recent cached Colab sessions as stale candidates.
+                if not resolved_sessions and isinstance(cache, dict):
+                    for ck, cv in cache.items():
+                        if ck.startswith('colab:') and isinstance(cv, dict) and now - (cv.get('updated') or 0) <= keep_h * 3600:
+                            sname = ck[len('colab:'):]
+                            if sname and sname not in seen_s:
+                                seen_s.add(sname)
+                                resolved_sessions.append((sname, None))
+            else:
+                if tok not in seen_s:
+                    seen_s.add(tok)
+                    resolved_sessions.append((tok, None))
+
+        c_poller = colab_poll_fn or poll_colab_session
+        for sname, hw_hint in resolved_sessions:
+            ckey = f'colab:{sname}'
+            try:
+                cruns = c_poller(sname, keep_h=keep_h, now=now, timeout=colab_timeout, hw_hint=hw_hint)
+                runs.extend(cruns)
+                cache[ckey] = dict(updated=round(now), runs=cruns)
+                colab_meta[sname] = dict(ok=True, stale=False, updated=round(now), runs=len(cruns))
+            except Exception as e:
+                cached = cache.get(ckey) or {}
+                stale_runs = []
+                if now - (cached.get('updated') or 0) <= keep_h * 3600:
+                    stale_runs = [dict(r, stale=True) for r in cached.get('runs') or ()]
+                for copy in stale_runs:
+                    if copy.get('state') == 'running':
+                        copy['state'] = 'quiet'
+                runs.extend(stale_runs)
+                colab_meta[sname] = dict(
+                    ok=False, stale=True, updated=cached.get('updated'),
+                    runs=len(stale_runs), error=type(e).__name__,
+                )
+
+    if cache is not None:
         _save_worker_cache(cpath, cache)
 
+    runs = _dedupe_runs(runs)
     order = dict(running=0, quiet=0, stopped=1, done=1)
-    runs.sort(key=lambda r: (order.get(r['state'], 2), -(r.get('started') or 0), r['name']))
+    runs.sort(key=lambda r: (
+        order.get(r['state'], 2),
+        0 if _is_flagship_g4_run(r) else 1,
+        -(r.get('started') or r.get('sync_time') or 0),
+        r['name'],
+    ))
     out = dict(updated=round(now), source='fleet' if worker_list else 'colab', runs=runs)
     if worker_meta is not None:
         out['workers'] = worker_meta
-    return out
+    if colab_meta is not None:
+        out['colab_sessions'] = colab_meta
+    return _enforce_payload_budget(out, max_bytes=PAYLOAD_BUDGET_BYTES)
 
 
 def push(host, dest, data):
@@ -1407,15 +2788,24 @@ def main():
     ap.add_argument('--every', type=int, default=0, help='seconds between pushes (0: once)')
     ap.add_argument('--keep', type=float, default=24., help='hours a finished job stays listed')
     ap.add_argument('--workers', default='', help='comma-separated WSL2 worker hosts to poll (e.g. guomao,baolong)')
-    ap.add_argument('--worker-timeout', type=float, default=WORKER_TIMEOUT, help='per-worker SSH timeout in seconds (default 10)')
-    ap.add_argument('--worker-cache', type=Path, default=None, help='path for graceful stale worker cache fallback')
+    ap.add_argument('--worker-timeout', type=float, default=WORKER_TIMEOUT, help='per-worker SSH timeout in seconds (default 15)')
+    ap.add_argument('--colab-sessions', default='', help='comma-separated Colab session names or "auto" for live G4 discovery')
+    ap.add_argument('--colab-timeout', type=float, default=COLAB_TIMEOUT, help='per-Colab-session exec timeout in seconds (default 20)')
+    ap.add_argument('--worker-cache', type=Path, default=None, help='path for graceful stale worker/Colab cache fallback')
     ap.add_argument('--worker-probe', action='store_true', help='run local worker probe and print JSON (MTU-safe zero-stdin path)')
     a = ap.parse_args()
     if a.worker_probe:
         subprocess.run(['bash', '-s'], input=_worker_probe_script(), text=True, check=True)
         return
     while True:
-        data = collect(a.keep, workers=a.workers, worker_timeout=a.worker_timeout, cache_path=a.worker_cache)
+        data = collect(
+            a.keep,
+            workers=a.workers,
+            worker_timeout=a.worker_timeout,
+            cache_path=a.worker_cache,
+            colab_sessions=a.colab_sessions,
+            colab_timeout=a.colab_timeout,
+        )
         if a.push:
             try:
                 push(a.push, a.dest, data)
@@ -1423,7 +2813,7 @@ def main():
             except Exception as e:                                # the network: tried again next round
                 print(time.strftime('%H:%M:%S'), f'push failed: {type(e).__name__}: {e}', flush=True)
         else:
-            print(json.dumps(data, ensure_ascii=False, indent=1))
+            print(json.dumps(data, ensure_ascii=False, allow_nan=False, indent=1))
         if not a.every:
             return
         time.sleep(a.every)

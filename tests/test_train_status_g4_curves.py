@@ -1,0 +1,453 @@
+"""Unit tests for M.5 telemetry, live Colab G4 polling, downsampled learning curves, and site parity."""
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from experiments.shared_rl_view import site_i18n
+from monitoring import train_status as ts
+
+
+def test_m5_command_detection_and_bilingual_labels():
+    assert ts._is_train_cmd(["python3", "scripts/train_m5.py", "--out", "/content/runs/m5_run", "--iters", "2000"]) is True
+    assert ts._is_train_cmd(["python3", "/content/AIOGym2/scripts/train_m5.py", "--size", "large"]) is True
+    assert ts._is_train_cmd(r"D:\codebase\AIOGym2\.venv\Scripts\python.exe D:\codebase\AIOGym2\scripts\train_m5.py --out D:\runs\m5") is True
+    assert ts._is_train_cmd(["python3", "-m", "scripts.train_m5", "--iters", "1200"]) is True
+    assert ts._is_train_cmd(["python3", "-m", "aio.m4.bench_suite", "eval-hflash"]) is False
+
+    en, zh = ts._parse_m5_label("m5_arm2_small_glr_lg_s5001")
+    assert en == "AIO M.5 Small (7.8M) · gated_linear + learned_gated · seed 5001"
+    assert zh == "AIO M.5 Small（7.8M） · gated_linear + learned_gated · 种子 5001"
+
+    en2, zh2 = ts._parse_m5_label(
+        "m5_custom_run",
+        cmd=["python3", "scripts/train_m5.py", "--size", "large", "--temporal-mode", "gru_ms", "--pair-mem-mode", "fixed_stats", "--seed", "777"],
+    )
+    assert en2 == "AIO M.5 Large (60.6M) · gru_ms + fixed_stats · seed 777"
+    assert zh2 == "AIO M.5 Large（60.6M） · gru_ms + fixed_stats · 种子 777"
+
+    en3, zh3 = ts._parse_m5_label(
+        "m5_arm2_small_glr_lg_s5001",
+        config={
+            "model_name": "AIO M.5.8M.PureNeural",
+            "temporal_mode": "gated_linear",
+            "pair_mem_mode": "learned_gated",
+            "seed": 5001,
+        },
+    )
+    assert en3 == "AIO M.5.8M.PureNeural · gated_linear + learned_gated · seed 5001"
+    assert zh3 == "AIO M.5.8M.PureNeural · gated_linear + learned_gated · 种子 5001"
+
+
+def test_m5_metrics_downsampling_ema_sparse_aux_and_strict_json():
+    raw_rows = []
+    for step in range(1, 501):
+        is_mech = (step % 3 == 0)
+        # Noisy batch-to-batch linear/mech jumps on mean_raw_op
+        op = 240.0 - 0.25 * step + (90.0 if is_mech else -30.0)
+        aux = None if is_mech else min(0.98, 0.45 + 0.001 * step)
+        row = {
+            "step": step,
+            "iter": step,
+            "domain": "hflash_mech" if is_mech else "hflash_linear",
+            "family": "semicon_rtp" if is_mech else "standard_v2",
+            "shape": "mech" if is_mech else "12x5",
+            "mean_raw_op": float("nan") if step == 250 else op,
+            "loss_total": float("inf") if step == 251 else (50.0 / (1.0 + 0.01 * step)),
+            "trip_rate": max(0.0, 0.20 - 0.0003 * step),
+            "aux_sign_acc": aux,
+            "kl_ema": 0.02 + 0.001 * math.sin(step),
+            "grad_norm": 1.2 + 0.3 * math.cos(step),
+            "step_s": 18.5,
+            "elapsed_s": step * 18.5,
+            "peak_vram_gb": 22.4,
+        }
+        raw_rows.append(row)
+
+    pts = ts._downsample_train_metrics(raw_rows, max_points=120, alpha=0.10)
+    assert len(pts) == 120
+    assert pts[0]["step"] == 1
+    assert pts[-1]["step"] == 500
+    steps = [p["step"] for p in pts]
+    assert steps == sorted(set(steps))
+
+    # Every interior bin spans multiple steps including linear steps -> aux_sign_acc is finite and rising!
+    aux_vals = [p["aux_sign_acc"] for p in pts if p["aux_sign_acc"] is not None]
+    assert len(aux_vals) >= 115
+    assert aux_vals[-1] > aux_vals[0] + 0.30
+
+    # op_ema must be strictly smoother than noisy raw op_cost
+    raw_ops = [p["op_cost"] for p in pts if p["op_cost"] is not None]
+    ema_ops = [p["op_ema"] for p in pts if p["op_ema"] is not None]
+    raw_jumps = sum(abs(b - a) for a, b in zip(raw_ops, raw_ops[1:]))
+    ema_jumps = sum(abs(b - a) for a, b in zip(ema_ops, ema_ops[1:]))
+    assert ema_jumps < raw_jumps
+    assert ema_ops[-1] < ema_ops[0]
+
+    # Strict RFC-8259 JSON serialization (zero NaN / Infinity)
+    serialized = json.dumps(pts, allow_nan=False)
+    assert "NaN" not in serialized and "Infinity" not in serialized
+
+
+def test_m5_eval_curve_merging_screen_full720_best_and_log_fallback(tmp_path):
+    run_dir = tmp_path / "m5_arm2_small_glr_lg_s5001"
+    run_dir.mkdir()
+
+    # eval_history.jsonl with flat screen records
+    (run_dir / "eval_history.jsonl").write_text(
+        json.dumps({
+            "step": 200, "eval_mode": "screen", "dev_score": -1.85,
+            "mean_loss": 7.12, "mean_in_band_pct": 58.4, "mean_safe_pct": 97.5,
+        }) + "\n"
+        + json.dumps({
+            "step": 400, "eval_mode": "screen", "dev_score": -1.32,
+            "mean_loss": 4.91, "mean_in_band_pct": 71.2, "mean_safe_pct": 99.1,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    # Full-720 checkpoint file with heavy report payload (must be stripped, not pollute curve!)
+    (run_dir / "eval_full_720_step400.json").write_text(
+        json.dumps({
+            "step": 400,
+            "dev_eval": {
+                "eval_mode": "full_720",
+                "steps": 720,
+                "n_scale": 1.0,
+                "dev_score": -1.48,
+                "dev_full720_score": -1.48,
+                "mean_loss": 5.34,
+                "mean_in_band_pct": 68.7,
+                "mean_safe_pct": 98.8,
+            },
+            "report": {"huge_blob": "x" * 50000},
+        }),
+        encoding="utf-8",
+    )
+    # best_eval.json at step 400 (duplicate of eval_history step 400 screen -> deduped)
+    (run_dir / "best_eval.json").write_text(
+        json.dumps({
+            "step": 400,
+            "dev_eval": {
+                "eval_mode": "screen",
+                "dev_score": -1.32,
+                "mean_loss": 4.91,
+                "mean_in_band_pct": 71.2,
+                "mean_safe_pct": 99.1,
+            },
+        }),
+        encoding="utf-8",
+    )
+    # Log fallback adds step 100 screen that wasn't in eval_history.jsonl
+    (run_dir / "train.log").write_text(
+        "[m5 dev-screen @ step 100] dev_screen_score=-2.4100 (steps=384, n_scale=0.5) loss=11.500 in_band=45.2% safe=95.0%\n",
+        encoding="utf-8",
+    )
+
+    curve = ts._read_m5_eval_curve_from_dir(run_dir)
+    assert [(p["step"], p["mode"]) for p in curve] == [
+        (100, "screen"),
+        (200, "screen"),
+        (400, "screen"),
+        (400, "full_720"),
+    ]
+    assert curve[0]["dev_score"] == -2.41
+    assert curve[0]["mean_in_band_pct"] == 45.2
+    assert curve[3]["mode"] == "full_720"
+    assert curve[3]["dev_score"] == -1.48
+    assert curve[3]["mean_safe_pct"] == 98.8
+    # Pure-DEV eval must NEVER masquerade as official frozen 8-track benchmark score
+    assert ts.eval_summary(run_dir) is None
+    json.dumps(curve, allow_nan=False)
+
+
+def test_colab_probe_script_execution_banner_parsing_and_run_status(tmp_path):
+    now = 1_797_930_000.0
+    runs_root = tmp_path / "runs"
+    rd = runs_root / "m5_arm2_small_glr_lg_s5001"
+    rd.mkdir(parents=True)
+    (rd / "config.json").write_text(
+        json.dumps({
+            "model_name": "AIO M.5.8M.PureNeural",
+            "size": "small",
+            "temporal_mode": "gated_linear",
+            "pair_mem_mode": "learned_gated",
+            "iters": 1200,
+            "seed": 5001,
+        }),
+        encoding="utf-8",
+    )
+    lines = []
+    for st in range(1, 201):
+        lines.append(json.dumps({
+            "step": st,
+            "iter": st,
+            "domain": "hflash_linear" if st % 2 else "hflash_mech",
+            "mean_raw_op": 200.0 - 0.4 * st,
+            "loss_total": 40.0 - 0.1 * st,
+            "trip_rate": 0.05,
+            "aux_sign_acc": (0.50 + 0.002 * st) if st % 2 else None,
+            "kl_ema": 0.03,
+            "grad_norm": 1.5,
+            "step_s": 20.0,
+            "elapsed_s": st * 20.0,
+            "peak_vram_gb": 21.5,
+        }))
+    mp = rd / "metrics.jsonl"
+    mp.write_text("\n".join(lines) + "\n{\"step\": 201, \"broken", encoding="utf-8")
+    os.utime(mp, (now - 15, now - 15))
+    (rd / "eval_history.jsonl").write_text(
+        json.dumps({"step": 100, "eval_mode": "screen", "dev_score": -1.75, "mean_loss": 6.4, "mean_in_band_pct": 61.0, "mean_safe_pct": 98.0}) + "\n"
+        + json.dumps({"step": 200, "eval_mode": "screen", "dev_score": -1.25, "mean_loss": 4.2, "mean_in_band_pct": 74.5, "mean_safe_pct": 99.5}) + "\n",
+        encoding="utf-8",
+    )
+    (rd / "eval_full_720_step200.json").write_text(
+        json.dumps({
+            "step": 200,
+            "dev_eval": {"eval_mode": "full_720", "dev_score": -1.35, "mean_loss": 4.6, "mean_in_band_pct": 72.0, "mean_safe_pct": 99.0},
+            "report": {"dummy": True},
+        }),
+        encoding="utf-8",
+    )
+
+    script = ts._colab_probe_script(runs_roots=[str(runs_root)])
+    proc = subprocess.run([sys.executable, "-"], input=script, text=True, capture_output=True, check=True)
+
+    # Simulate Colab CLI version update banner prepended to stdout
+    wrapped_stdout = (
+        "\n[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)\n"
+        "[colab] Run 'colab update' to update.\n\n"
+        + proc.stdout
+    )
+    payload = ts.parse_colab_probe_output(wrapped_stdout)
+    assert len(payload["jobs"]) == 1
+    rec = payload["jobs"][0]
+    assert rec["job"] == "m5_arm2_small_glr_lg_s5001"
+    assert len(rec["train_curve"]) == 120
+    assert rec["train_curve"][0]["step"] == 1
+    assert rec["train_curve"][-1]["step"] == 200
+    assert [(e["step"], e["mode"]) for e in rec["eval_curve"]] == [(100, "screen"), (200, "screen"), (200, "full_720")]
+
+    # Simulate active G4 Blackwell telemetry (and verify _colab_run_status output)
+    rec_running = dict(rec, running=True, proc_started=now - 4000)
+    gpu_g4 = {
+        "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "util_pct": 94.0,
+        "mem_used_mb": 49152.0,
+        "mem_total_mb": 97887.0,
+        "power_w": 395.5,
+        "temp_c": 63.0,
+    }
+    item = ts._colab_run_status("aio-m45-60m-full34-g4-main", rec_running, gpu_g4, keep_h=24.0, now=now, hw_hint="G4")
+    assert item is not None
+    assert item["state"] == "running"
+    assert item["trainer"] == "m5"
+    assert item["rows"] == 200 and item["total"] == 1200
+    assert item["t_row"] == 20.0 and item["eta"] is not None
+    assert item["label"] == "AIO M.5.8M.PureNeural · gated_linear + learned_gated · seed 5001"
+    assert item["label_zh"] == "AIO M.5.8M.PureNeural · gated_linear + learned_gated · 种子 5001"
+    assert item["hardware"]["host_tier"] == "flagship_g4"
+    assert item["hardware"]["vram_used_gb"] == 48.0
+    assert item["hardware"]["vram_total_gb"] == 95.6
+    assert item["hardware"]["gpu_util_pct"] == 94.0
+    assert item["curves"]["hardware"] == item["hardware"]
+    assert len(item["curves"]["train"]) == 120
+    assert len(item["curves"]["eval"]) == 3
+    assert item["dev_score"] == -1.25
+    assert site_i18n.missing_zh(item, "train-status.json") == []
+    json.dumps(item, allow_nan=False)
+
+    # Graceful handling of [N/A] GPU fields (strict RFC-8259 JSON, no crash)
+    hw_na = ts._normalize_hardware(
+        {"gpu_name": "NVIDIA RTX PRO 6000 Blackwell", "util_pct": "[N/A]", "power_w": "[Not Supported]", "mem_total_mb": "97887"},
+        running=True,
+        session="g4-sess",
+    )
+    assert hw_na["host_tier"] == "flagship_g4"
+    assert hw_na["gpu_util_pct"] is None and hw_na["power_w"] is None and hw_na["vram_total_gb"] == 95.6
+    json.dumps(hw_na, allow_nan=False)
+
+
+def test_collect_colab_sessions_auto_stale_fallback_and_payload_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr(ts, "ROOT", tmp_path)
+    cache_path = tmp_path / "cache.json"
+    now = 1_797_940_000.0
+
+    # Verify discover_colab_sessions parses CLI output with banner and prioritizes G4
+    sample_sessions_out = (
+        "\n[colab] A new version of Colab CLI is available: 0.8.1\n\n"
+        "[other-l4-sess] gpu-l4-abc | Hardware: L4 | Shape: Standard | Variant: GPU\n"
+        "[aio-m45-60m-full34-g4-main] gpu-g4-xyz | Hardware: G4 | Shape: Standard | Variant: GPU\n"
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout=sample_sessions_out, stderr=""),
+    )
+    discovered = ts.discover_colab_sessions()
+    assert [s["name"] for s in discovered] == ["aio-m45-60m-full34-g4-main", "other-l4-sess"]
+    assert discovered[0]["hardware"] == "G4"
+
+    # Build one active G4 run + one active worker run via mocked pollers
+    g4_run = {
+        "name": "m5_arm2_small_glr_lg_s5001",
+        "job": "colab:aio-m45-60m-full34-g4-main:m5_arm2_small_glr_lg_s5001",
+        "host": "colab:aio-m45-60m-full34-g4-main",
+        "session": "aio-m45-60m-full34-g4-main",
+        "state": "running",
+        "rows": 80,
+        "total": 1200,
+        "started": int(now - 1600),
+        "trainer": "m5",
+        "label": "AIO M.5 Small (7.8M) · gated_linear + learned_gated · seed 5001",
+        "label_zh": "AIO M.5 Small（7.8M）· gated_linear + learned_gated · 种子 5001",
+        "hardware": {"gpu_name": "NVIDIA RTX PRO 6000 Blackwell", "gpu_util_pct": 91.0, "vram_used_gb": 42.0, "vram_total_gb": 95.6, "power_w": 360.0, "temp_c": 60.0, "host_tier": "flagship_g4"},
+        "curves": {
+            "train": [{"step": i, "op_cost": 150.0, "op_ema": 150.0, "loss_total": 30.0, "trip_rate": 0.0, "aux_sign_acc": 0.72, "kl_ema": 0.02, "grad_norm": 1.1, "step_s": 20.0} for i in range(1, 81)],
+            "eval": [],
+            "hardware": {"gpu_name": "NVIDIA RTX PRO 6000 Blackwell", "gpu_util_pct": 91.0, "vram_used_gb": 42.0, "vram_total_gb": 95.6, "power_w": 360.0, "temp_c": 60.0, "host_tier": "flagship_g4"},
+        },
+    }
+    worker_run = {
+        "name": "m5_worker_small_s5002",
+        "job": "guomao:m5_worker_small_s5002",
+        "host": "guomao",
+        "state": "running",
+        "rows": 50,
+        "total": 1200,
+        "started": int(now - 900),
+        "trainer": "m5",
+        "hardware": {"gpu_name": "NVIDIA GeForce RTX 5090", "gpu_util_pct": 88.0, "vram_used_gb": 19.0, "vram_total_gb": 32.0, "power_w": 410.0, "temp_c": 67.0, "host_tier": "worker"},
+        "curves": {
+            "train": [{"step": i, "op_cost": 160.0, "op_ema": 160.0, "loss_total": 35.0, "trip_rate": 0.02, "aux_sign_acc": 0.65, "kl_ema": 0.03, "grad_norm": 1.3, "step_s": 25.0} for i in range(1, 51)],
+            "eval": [],
+            "hardware": {"gpu_name": "NVIDIA GeForce RTX 5090", "gpu_util_pct": 88.0, "vram_used_gb": 19.0, "vram_total_gb": 32.0, "power_w": 410.0, "temp_c": 67.0, "host_tier": "worker"},
+        },
+    }
+
+    res_ok = ts.collect(
+        now=now,
+        workers="guomao",
+        colab_sessions="auto",
+        cache_path=cache_path,
+        poll_fn=lambda host, **kw: [worker_run],
+        colab_discover_fn=lambda **kw: [{"name": "aio-m45-60m-full34-g4-main", "hardware": "G4"}],
+        colab_poll_fn=lambda sess, **kw: [g4_run],
+    )
+    assert res_ok["colab_sessions"]["aio-m45-60m-full34-g4-main"]["ok"] is True
+    assert res_ok["colab_sessions"]["aio-m45-60m-full34-g4-main"]["stale"] is False
+    # Flagship G4 run is sorted BEFORE worker run even though worker started later!
+    assert [r["name"] for r in res_ok["runs"]] == ["m5_arm2_small_glr_lg_s5001", "m5_worker_small_s5002"]
+
+    # Next poll: Colab times out -> graceful stale fallback, never crashes!
+    def _boom(sess, **kw):
+        raise subprocess.TimeoutExpired(cmd=["colab", "exec"], timeout=20)
+
+    res_stale = ts.collect(
+        now=now + 120,
+        workers="guomao",
+        colab_sessions="aio-m45-60m-full34-g4-main",
+        cache_path=cache_path,
+        poll_fn=lambda host, **kw: [worker_run],
+        colab_poll_fn=_boom,
+    )
+    cm = res_stale["colab_sessions"]["aio-m45-60m-full34-g4-main"]
+    assert cm["ok"] is False and cm["stale"] is True and cm["error"] == "TimeoutExpired" and cm["runs"] == 1
+    stale_g4 = next(r for r in res_stale["runs"] if r["name"] == "m5_arm2_small_glr_lg_s5001")
+    assert stale_g4["stale"] is True
+    assert stale_g4["state"] == "quiet"
+    assert len(stale_g4["curves"]["train"]) == 80
+
+    # Payload budget enforcement: 12 concurrent 120-point runs must compact strictly < 150 KB
+    big_runs = []
+    for k in range(12):
+        big_runs.append({
+            "name": f"m5_run_{k}",
+            "job": f"worker:m5_run_{k}",
+            "state": "running" if k < 2 else "done",
+            "rows": 1200,
+            "curves": {
+                "train": [
+                    {
+                        "step": i * 10,
+                        "op_cost": 123.456,
+                        "op_ema": 120.123,
+                        "loss_total": 45.678,
+                        "trip_rate": 0.0123,
+                        "aux_sign_acc": 0.8765,
+                        "kl_ema": 0.0145,
+                        "grad_norm": 1.234,
+                        "step_s": 19.45,
+                    }
+                    for i in range(1, 121)
+                ],
+                "eval": [],
+            },
+        })
+    budgeted = ts._enforce_payload_budget({"updated": int(now), "source": "fleet", "runs": big_runs})
+    encoded = json.dumps(budgeted, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    assert len(encoded) < 150_000
+    for r in budgeted["runs"]:
+        pts = r["curves"]["train"]
+        assert pts[0]["step"] == 10 and pts[-1]["step"] == 1200
+
+
+def test_worker_probes_support_standalone_m5_and_compile_cleanly(tmp_path):
+    now = 1_797_950_000.0
+    rd = tmp_path / "m5_worker_small_glr_s5002"
+    rd.mkdir()
+    mp = rd / "metrics.jsonl"
+    mp.write_text(
+        json.dumps({"step": 1, "iter": 1, "mean_raw_op": 180.0, "loss_total": 55.0, "trip_rate": 0.0, "aux_sign_acc": 0.48, "kl_ema": 0.1, "grad_norm": 8.0, "step_s": 24.0, "elapsed_s": 24.0}) + "\n"
+        + json.dumps({"step": 2, "iter": 2, "mean_raw_op": 170.0, "loss_total": 50.0, "trip_rate": 0.0, "aux_sign_acc": 0.54, "kl_ema": 0.08, "grad_norm": 6.0, "step_s": 22.0, "elapsed_s": 46.0}) + "\n",
+        encoding="utf-8",
+    )
+    os.utime(mp, (now - 30, now - 30))
+
+    # Linux/WSL worker probe discovers M.5 run even without run.sh and produces curves
+    probe = ts._worker_probe_script(runs_roots=[str(tmp_path)])
+    res = subprocess.run(["bash", "-s"], input=probe, text=True, capture_output=True, check=True)
+    payload = json.loads(res.stdout.strip().splitlines()[-1])
+    assert "scripts.train_m5" in payload["train_modules"]
+    by_name = {j["job"]: j for j in payload["jobs"]}
+    assert "m5_worker_small_glr_s5002" in by_name
+    rec = dict(by_name["m5_worker_small_glr_s5002"], running=True, proc_started=now - 60)
+    item = ts._worker_run_status("guomao", rec, keep_h=24.0, now=now)
+    assert item is not None
+    assert item["trainer"] == "m5"
+    assert item["rows"] == 2
+    assert len(item["curves"]["train"]) == 2
+    assert item["label"].startswith("AIO M.5 Small (7.8M)")
+    assert site_i18n.missing_zh(item, "train-status.json") == []
+
+    # Windows probe compiles cleanly with zero syntax/escape errors
+    compile(ts._windows_probe_py([r"D:\aiogym2-runs"]), "windows_probe.py", "exec")
+
+
+def test_research_site_live_curves_bilingual_and_dist_integrity():
+    repo_root = Path(__file__).resolve().parents[1]
+    site_dir = repo_root / "monitoring" / "research-site"
+    src_dir = site_dir / "src"
+
+    # Zero empty Chinese strings in tr(en, zh) across the entire research site
+    assert site_i18n.missing_tr(src_dir) == []
+
+    curves_src = (src_dir / "sections" / "TrainCurves.tsx").read_text(encoding="utf-8")
+    bars_src = (src_dir / "sections" / "TrainBars.tsx").read_text(encoding="utf-8")
+    # Neutral pure-DEV distinction from frozen 8-track bench
+    assert "frozen 8-track AIOGym Bench" in curves_src
+    assert "冻结 8 赛道 AIOGym Bench" in curves_src
+    # Supports both screen and full_720 markers & awaiting-first-eval honest empty state
+    assert "full_720" in curves_src and "Awaiting first pure-DEV validation checkpoint" in curves_src
+    # Zero hardcoded run names (100% dynamic from train-status.json)
+    assert "m5_arm2_small_glr_lg" not in curves_src
+    assert "m5_arm2_small_glr_lg" not in bars_src
+    assert "TrainCurves" in bars_src
+
+    # Built dist/index.html exists and references existing built bundle files
+    dist_dir = site_dir / "dist"
+    index_html = (dist_dir / "index.html").read_text(encoding="utf-8")
+    import re
+    for asset_ref in re.findall(r'(?:src|href)="\./(assets/[^"]+)"', index_html):
+        assert (dist_dir / asset_ref).is_file(), f"Missing built asset: {asset_ref}"

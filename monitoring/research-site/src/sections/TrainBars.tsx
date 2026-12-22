@@ -1,18 +1,60 @@
 import * as React from "react"
 import { useLang } from "@/lib/i18n"
 import type { Progress } from "@/lib/data"
+import { selectCurveRuns, TrainCurves } from "@/sections/TrainCurves"
 
-/* Training progress bars (Mercy 11-15: "在网站上做个训练时间进度条"; only the running runs whose train_labels entry has show). train-status.json is not part of a release: the
-   Mac next to the Colab watchers writes it into the live release every 10 minutes (monitoring/train_status.py), so the
-   bars move without a new release. Missing file (a fresh deploy before the next push): no card. Run names are codes;
-   the notes' train_labels give each a plain name (longest matching prefix, "scr-" ignored), the seed is added. */
+/* Training progress bars & live learning curves (Mercy 11-15 + permanent G4 real-time curves).
+   train-status.json is not part of a release: the Mac next to the Colab watchers writes it into the live release
+   periodically (monitoring/train_status.py), so both progress bars and learning curves move without a new release.
+   Missing file (a fresh deploy before the next push): no card. Run names are codes; notes' train_labels give curated
+   names (longest matching prefix, "scr-" ignored), while M.5 / flagship G4 runs also carry bilingual backend labels. */
 
+export type TrainCurvePoint = {
+  step: number
+  op_cost?: number | null
+  op_ema?: number | null
+  loss_total?: number | null
+  trip_rate?: number | null
+  aux_sign_acc?: number | null
+  kl_ema?: number | null
+  grad_norm?: number | null
+  step_s?: number | null
+}
+export type EvalCurvePoint = {
+  step: number
+  mode: "screen" | "full_720"
+  dev_score?: number | null
+  mean_loss?: number | null
+  mean_in_band_pct?: number | null
+  mean_safe_pct?: number | null
+}
+export type HardwareTelemetry = {
+  gpu_name?: string | null
+  gpu_util_pct?: number | null
+  vram_used_gb?: number | null
+  vram_total_gb?: number | null
+  power_w?: number | null
+  temp_c?: number | null
+  host_tier?: "flagship_g4" | "worker" | string
+}
+export type RunCurves = {
+  train: TrainCurvePoint[]
+  eval: EvalCurvePoint[]
+  hardware?: HardwareTelemetry | null
+}
 export type TrainRun = {
   name: string; job: string; state: "running" | "quiet" | "done" | "stopped"
   rows: number; total?: number; cap_hours?: number; hours?: number; t_row?: number
   eta?: number; row_at?: number; started?: number; ended?: number; stale?: boolean; host?: string
+  session?: string; trainer?: string; label?: string; label_zh?: string
+  hardware?: HardwareTelemetry | null
+  curves?: RunCurves | null
 }
-export type TrainStatus = { updated: number; source: string; runs: TrainRun[] }
+export type TrainStatus = {
+  updated: number; source: string; runs: TrainRun[]
+  workers?: Record<string, { ok: boolean; stale: boolean; updated?: number | null; runs: number; error?: string }>
+  colab_sessions?: Record<string, { ok: boolean; stale: boolean; updated?: number | null; runs: number; error?: string }>
+}
 export type TrainLabel = { prefix: string; en: string; zh: string; show?: boolean }
 
 const URL_ = "train-status.json"
@@ -63,71 +105,107 @@ function clock(t: number, lang: string) {
   return new Date(t * 1000).toLocaleString(lang === "zh" ? "zh-CN" : "en-GB", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "Asia/Shanghai" })
 }
 
+function displayLabelOf(r: TrainRun, labels: TrainLabel[] | undefined, tr: (en: string, zh: string) => string) {
+  if (labelHit(r.name, labels)) return labelOf(r.name, labels, tr)
+  if (r.label) return tr(r.label, r.label_zh ?? r.label)
+  return labelOf(r.name, labels, tr)
+}
+
 export function TrainBars({ p }: { p: Progress | null }) {
   const { tr, lang } = useLang()
   const s = useTrainStatus()
   const now = useNow()
   const labels = p?.train_labels ?? undefined
-  // Mercy 11-15: only the main runs while they run; finished, stopped and stale quiet runs stay off the page
+  // Mercy 11-15: only the main runs while they run; finished, stopped and stale quiet runs stay off the progress bars.
+  // Flagship G4 and M.5 runs without an explicit train_labels hide entry auto-appear with zero maintenance.
   const runs = (s?.runs ?? []).filter((r) => {
-    if (r.stale || !labelHit(r.name, labels)?.show) return false
+    const hit = labelHit(r.name, labels)
+    const isFlagshipOrM5 =
+      r.hardware?.host_tier === "flagship_g4" ||
+      r.curves?.hardware?.host_tier === "flagship_g4" ||
+      r.trainer === "m5"
+    const autoShow = hit == null && isFlagshipOrM5
+    if (r.stale || (!autoShow && !labelHit(r.name, labels)?.show)) return false
     if (r.state === "running") return true
     return r.state === "quiet" && (r.host != null || (r.row_at != null && now - r.row_at < 3600))
   })
-  if (!s || runs.length === 0) return null
-  const age = now - s.updated
+  const curveRuns = s ? selectCurveRuns(s.runs, labels, now, labelHit) : []
+  if (!s || (runs.length === 0 && curveRuns.length === 0)) return null
+  const age = Math.max(0, now - s.updated)
   const stale = age > STALE
   const running = stale ? 0 : runs.filter((r) => r.state === "running").length
-  const where = s.source === "fleet" ? tr("GPU workers", "训练机") : "Colab"
+  const hasColab = Boolean(s.colab_sessions && Object.keys(s.colab_sessions).length > 0)
+  const hasWorkers = s.source === "fleet" || Boolean(s.workers && Object.keys(s.workers).length > 0)
+  const where = hasColab && hasWorkers
+    ? tr("Colab G4 & GPU workers", "Colab G4 与训练机")
+    : hasColab
+      ? tr("Colab G4", "Colab G4")
+      : hasWorkers
+        ? tr("GPU workers", "训练机")
+        : "Colab"
+  const displayLabel = (r: TrainRun) => displayLabelOf(r, labels, tr)
   return (
-    <div className="rounded-[10px] border px-4 py-3" aria-live="polite">
-      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
-        <h4 className="text-sm font-semibold">{tr("Training progress", "训练进度")}{running > 0 && <span className="ml-2 font-normal text-muted-foreground">{tr(`${running} running`, `${running} 条在跑`)}</span>}</h4>
-        <p className="text-[13px] text-muted-foreground">
-          {tr(`${where} · updated ${span(age, tr)} ago`, `${where} · ${span(age, tr)}前更新`)}
-        </p>
-      </div>
-      {stale && (
-        <p className="mt-1 text-[13px] text-warn">
-          {tr("Status updates have stopped. Showing the last reported metrics.",
-              "状态已过期，以下为最后一次上报的进度。")}
-        </p>
+    <div className="flex flex-col gap-3">
+      {curveRuns.length > 0 && (
+        <TrainCurves
+          status={s}
+          runs={curveRuns}
+          now={now}
+          stale={stale}
+          displayLabel={displayLabel}
+        />
       )}
-      <ul className="mt-3 flex flex-col gap-3">
-        {runs.map((r) => {
-          const timeCapped = r.cap_hours != null && r.hours != null && (r.total == null || r.total >= 50000)
-          const total = timeCapped ? null : (r.total ?? null)
-          // Only ETA is an estimate. Rows and hours are observed values.
-          const { rows, hours } = r
-          const frac = timeCapped && hours != null && r.cap_hours
-            ? Math.min(1, hours / r.cap_hours)
-            : (total ? Math.min(1, rows / total) : null)
-          const left = r.eta ? r.eta - now : null
-          let what: string
-          if (stale || r.state === "quiet") what = r.row_at
-            ? tr(`last round ${clock(r.row_at, lang)} UTC+8`, `上次更新 ${clock(r.row_at, lang)}（北京时间）`)
-            : tr("no recent updates", "暂无新进度")
-          else if (left == null || left <= 0) what = r.rows === 0 ? tr("waiting for the first round", "等待第一轮") : tr("running", "运行中")
-          else what = tr(`about ${span(left, tr)} left`, `预计剩余 ${span(left, tr)}`)
-          const colour = !stale && r.state === "running" ? "var(--chart-3)" : "var(--warn)"
-          const progressText = timeCapped && hours != null && r.cap_hours != null
-            ? tr(`round ${rows} · ${hours.toFixed(1)} / ${r.cap_hours} h`, `第 ${rows} 轮 · ${hours.toFixed(1)} / ${r.cap_hours} 小时`)
-            : (total ? tr(`round ${rows} of ${total}`, `第 ${rows} / ${total} 轮`) : tr(`round ${rows}`, `第 ${rows} 轮`))
-          return (
-            <li key={`${r.job}/${r.name}`}>
-              <div className="mb-1 flex flex-wrap items-baseline justify-between gap-x-3 text-sm">
-                <span className="min-w-0 font-medium">{labelOf(r.name, labels, tr)}</span>
-                <span className="num text-[13px] text-muted-foreground">
-                  {progressText} · {what}
-                </span>
-              </div>
-              <div className="relative h-2.5 rounded-full bg-[var(--surface)]" role="progressbar" aria-valuemin={0} aria-valuemax={timeCapped ? (r.cap_hours ?? undefined) : (total ?? undefined)} aria-valuenow={timeCapped && hours != null ? Number(hours.toFixed(1)) : rows}>
-                {frac != null && <div className="absolute inset-y-0 left-0 rounded-full transition-[width] duration-700" style={{ width: `${frac * 100}%`, background: colour }} />}
-              </div>
-            </li>
-          )
-        })}
-      </ul>
+      {runs.length > 0 && (
+        <div className="rounded-[10px] border bg-card px-4 py-3" aria-live="polite">
+          <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
+            <h4 className="text-sm font-semibold">{tr("Training progress", "训练进度")}{running > 0 && <span className="ml-2 font-normal text-muted-foreground">{tr(`${running} running`, `${running} 条在跑`)}</span>}</h4>
+            <p className="text-[13px] text-muted-foreground">
+              {tr(`${where} · updated ${span(age, tr)} ago`, `${where} · ${span(age, tr)}前更新`)}
+            </p>
+          </div>
+          {stale && (
+            <p className="mt-1 text-[13px] text-warn">
+              {tr("Status updates have stopped. Showing the last reported metrics.",
+                  "状态已过期，以下为最后一次上报的进度。")}
+            </p>
+          )}
+          <ul className="mt-3 flex flex-col gap-3">
+            {runs.map((r) => {
+              const timeCapped = r.cap_hours != null && r.hours != null && (r.total == null || r.total >= 50000)
+              const total = timeCapped ? null : (r.total ?? null)
+              // Only ETA is an estimate. Rows and hours are observed values.
+              const { rows, hours } = r
+              const frac = timeCapped && hours != null && r.cap_hours
+                ? Math.min(1, hours / r.cap_hours)
+                : (total ? Math.min(1, rows / total) : null)
+              const left = r.eta ? r.eta - now : null
+              let what: string
+              if (stale || r.state === "quiet") what = r.row_at
+                ? tr(`last round ${clock(r.row_at, lang)} UTC+8`, `上次更新 ${clock(r.row_at, lang)}（北京时间）`)
+                : tr("no recent updates", "暂无新进度")
+              else if (left == null || left <= 0) what = r.rows === 0 ? tr("waiting for the first round", "等待第一轮") : tr("running", "运行中")
+              else what = tr(`about ${span(left, tr)} left`, `预计剩余 ${span(left, tr)}`)
+              const colour = !stale && r.state === "running" ? "var(--chart-3)" : "var(--warn)"
+              const progressText = timeCapped && hours != null && r.cap_hours != null
+                ? tr(`round ${rows} · ${hours.toFixed(1)} / ${r.cap_hours} h`, `第 ${rows} 轮 · ${hours.toFixed(1)} / ${r.cap_hours} 小时`)
+                : (total ? tr(`step ${rows} of ${total}`, `第 ${rows} / ${total} 步`) : tr(`step ${rows}`, `第 ${rows} 步`))
+              return (
+                <li key={`${r.job}/${r.name}`}>
+                  <div className="mb-1 flex flex-wrap items-baseline justify-between gap-x-3 text-sm">
+                    <span className="min-w-0 font-medium">{displayLabel(r)}</span>
+                    <span className="num text-[13px] text-muted-foreground">
+                      {progressText} · {what}
+                    </span>
+                  </div>
+                  <div className="relative h-2.5 rounded-full bg-[var(--surface)]" role="progressbar" aria-valuemin={0} aria-valuemax={timeCapped ? (r.cap_hours ?? undefined) : (total ?? undefined)} aria-valuenow={timeCapped && hours != null ? Number(hours.toFixed(1)) : rows}>
+                    {frac != null && <div className="absolute inset-y-0 left-0 rounded-full transition-[width] duration-700" style={{ width: `${frac * 100}%`, background: colour }} />}
+                  </div>
+                </li>
+              )
+            })}
+          </ul>
+        </div>
+      )}
     </div>
   )
 }
