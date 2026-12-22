@@ -3122,14 +3122,19 @@ class InFlightQueue:
         return InFlightQueue(**{f.name: getattr(self, f.name)[idx].clone() for f in fields(self)})
 
     def pad_depth(self, new_depth: int) -> "InFlightQueue":
-        if new_depth <= self.depth:
+        target = int(new_depth)
+        if target <= self.depth:
             return self.clone()
-        extra = new_depth - self.depth
+        extra = target - self.depth
+        # `InFlightQueue.empty()` clamps depth >= 2; slice exact `extra` slots so `depth + 1` works!
         pad_q = InFlightQueue.empty(
-            self.batch_size, extra, self.nmv, device=self.valid.device, dtype=self.value.dtype
+            self.batch_size, max(extra, 2), self.nmv, device=self.valid.device, dtype=self.value.dtype
         )
         return InFlightQueue(
-            **{f.name: torch.cat([getattr(self, f.name), getattr(pad_q, f.name)], dim=1) for f in fields(self)}
+            **{
+                f.name: torch.cat([getattr(self, f.name), getattr(pad_q, f.name)[:, :extra, :]], dim=1)
+                for f in fields(self)
+            }
         )
 
     def state_dict(self) -> dict[str, torch.Tensor]:

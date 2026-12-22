@@ -845,3 +845,59 @@ def test_6_partial_unknown_prior_respects_mv_perm() -> None:
     # On unit 1: ALL columns unchanged!
     assert float((K_bw[1, 1] - K_bw[1, 0]).abs().max().item()) == 0.0
 
+
+def test_7_inflight_pad_depth_by_one_and_wired_belief_reanalyze_regression() -> None:
+    """Regression for G4 step-10 crash: InFlightQueue.pad_depth(depth + 1) used to pad by 2."""
+    from hflash.wiring import InFlightQueue, WiringSimState, concat_wiring_states
+
+    # 1. Exact depth increment by +1 across depths 2..5 (InFlightQueue.empty clamps >= 2)
+    for d in (2, 3, 4, 5):
+        q = InFlightQueue.empty(2, d, 3, device=torch.device("cpu"), dtype=torch.float32)
+        q.valid[:, 0, 0] = True
+        q.value[:, 0, 0] = 0.42
+        qp = q.pad_depth(d + 1)
+        assert qp.depth == d + 1, f"Expected depth {d + 1}, got {qp.depth}"
+        assert bool(qp.valid[:, 0, 0].all().item())
+        assert not bool(qp.valid[:, -1, :].any().item())
+        assert float((qp.value[:, 0, 0] - 0.42).abs().max().item()) == 0.0
+
+    # 2. WiringSimState.where & concat_wiring_states with mismatched depths (5 vs 4)
+    batch_wired = build_dev_diag_batch("dev-wired-normal-12x5", n_units=2, device="cpu")
+    st_a = hflash_reset(batch_wired, calm=True)
+    st_b = hflash_reset(batch_wired, calm=True)
+    assert st_a.wiring_state is not None and st_b.wiring_state is not None
+    base_d = st_a.wiring_state.in_flight.depth
+    st_a.wiring_state.in_flight = st_a.wiring_state.in_flight.pad_depth(base_d + 1)
+    assert st_a.wiring_state.in_flight.depth == base_d + 1
+    assert st_b.wiring_state.in_flight.depth == base_d
+
+    mask = torch.tensor([True, False], dtype=torch.bool)
+    merged = WiringSimState.where(mask, st_a.wiring_state, st_b.wiring_state)
+    assert merged.in_flight.depth == base_d + 1
+    cat_ws = concat_wiring_states([st_a.wiring_state, st_b.wiring_state])
+    assert cat_ws.in_flight.depth == base_d + 1
+
+    # 3. Wired build_belief_sister_worlds when sim_state has depth = replayed_depth + 1
+    pol = _make_tiny_policy(seed=909, temporal_mode="gated_linear", pair_mem_mode="learned_gated")
+    st_w, obs_w, m5_w, req_w, prior_w, dt_w, pa_w, py_w, pv_w = _warmup_episode(
+        pol, batch_wired, 16, unpaired_obs=False, calm=False
+    )
+    assert st_w.wiring_state is not None
+    st_w.wiring_state.in_flight = st_w.wiring_state.in_flight.pad_depth(st_w.wiring_state.in_flight.depth + 1)
+    sis_b, sis_st, bw, ent = build_belief_sister_worlds(
+        batch_wired,
+        st_w,
+        fork_tick=16,
+        prior=prior_w,
+        unpaired_obs=False,
+        n_worlds=2,
+        prefix_exec_actions=pa_w,
+        prefix_true_obs_y=py_w,
+        prefix_valid_cv=pv_w,
+        search_seed=919,
+    )
+    assert sis_st.wiring_state is not None
+    assert sis_st.wiring_state.in_flight.depth == st_w.wiring_state.in_flight.depth
+    assert torch.isfinite(bw).all() and torch.isfinite(ent).all()
+
+
