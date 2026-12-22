@@ -54,6 +54,7 @@ from aio.m4.core_v5 import (
     M5_SIZES,
     M5Config,
     M5Policy,
+    M5State,
     m5_model_name,
     m5_model_size,
 )
@@ -100,9 +101,11 @@ from aio.m5_search.replay_reanalyze import (
     SearchReplayItem,
     forward_items_with_prefix_grad,
     invoke_search_at_fork,
+    m5_state_to_cpu,
     obs_v2_state_to,
     obs_v2_step_to_cpu,
     prepare_obs_prefix_groups,
+    select_m5_state_unit_cpu,
     select_obs_v2_state,
     select_obs_v2_step,
     split_obs_v2_full_seq,
@@ -110,7 +113,7 @@ from aio.m5_search.replay_reanalyze import (
 from hflash.core.step import observe as hflash_observe
 from hflash.core.step import reset as hflash_reset
 from hflash.core.step import step as hflash_step
-from hflash.core.types import DMAX, L_FAIL, ProcessBatch, SimState
+from hflash.core.types import DMAX, L_FAIL, NSEG, ProcessBatch, SimState
 from hflash.work_order import HflashWorkOrder, compile_work_order
 
 try:
@@ -298,6 +301,8 @@ class SearchDistillConfig:
     max_batch_comp: int = 16
     max_batch_mother: int = 12
     episode_steps: int = 192
+    stream_segments: int = 1
+    stream_pool_size: int = 4
     max_prehistory: int = 96
     use_work_order: bool = True
     use_mother_graph: bool = True
@@ -318,6 +323,7 @@ class SearchDistillConfig:
     shift_len: int = 12
     orig_scale_floor: float = 0.05
     guided_rollout_prob: float = 0.75
+    late_segment_guided_prob: float = 0.0
     use_belief_grad_proposal: bool = False
     diff_grad_horizon: int = 12
     diff_n_grad_steps: int = 1
@@ -379,6 +385,14 @@ class SearchDistillConfig:
             raise ValueError(f"batch_size must be >= 1, got {self.batch_size!r}")
         if int(self.episode_steps) < 1:
             raise ValueError(f"episode_steps must be >= 1, got {self.episode_steps!r}")
+        if int(self.stream_segments) < 1:
+            raise ValueError(f"stream_segments must be >= 1, got {self.stream_segments!r}")
+        if int(self.stream_pool_size) < 1:
+            raise ValueError(f"stream_pool_size must be >= 1, got {self.stream_pool_size!r}")
+        if not (0.0 <= float(self.late_segment_guided_prob) <= 1.0):
+            raise ValueError(
+                f"late_segment_guided_prob must be in [0, 1], got {self.late_segment_guided_prob!r}"
+            )
         if int(self.n_forks_per_ep) < 1:
             raise ValueError(f"n_forks_per_ep must be >= 1, got {self.n_forks_per_ep!r}")
         if int(self.replay_capacity) < 1:
@@ -642,7 +656,7 @@ def build_batch_for_search_ticket(
     handover_tick = int(ticket.prehistory_steps)
     control_horizon = int(steps)
     total_h = handover_tick + control_horizon
-    nseg = 1 if ticket.quiet else min(8, max(4, total_h // 80 + 2))
+    nseg = 1 if ticket.quiet else min(NSEG, max(4, total_h // 80 + 2))
     batch = compile_mother_graph_batch(
         topo,
         n=int(ticket.batch_size),
@@ -1130,6 +1144,90 @@ def _flush_pending_obs_to_cpu_ring(
     pending_obs.clear()
 
 
+@dataclass
+class _StreamingEpisodeSlot:
+    """CPU-parked persistent state for one active multi-segment streaming episode (0 MiB GPU VRAM)."""
+
+    ticket: SearchTicket
+    wo_meta: dict[str, Any]
+    batch: ProcessBatch
+    state: SimState
+    obs_state: ObsV2State
+    m5_state: M5State
+    prev_req: torch.Tensor
+    prior_b: torch.Tensor
+    dt_b: torch.Tensor
+    obs_v2_ring: deque[ObsV2Step]
+    saved_m5_by_tick: dict[int, M5State]
+    needed_m5_refcounts: dict[int, int]
+    seg_anchors: list[list[int]]
+    hist_exec_act_cpu: torch.Tensor
+    hist_true_obs_y_cpu: torch.Tensor
+    hist_valid_cv_cpu: torch.Tensor
+    stopped: torch.Tensor
+    ever_tripped: torch.Tensor
+    ever_failed: torch.Tensor
+    elite_macro_prev: Optional[torch.Tensor]
+    guided_shift: torch.Tensor
+    guided_age: torch.Tensor
+    k_offset: int
+    seg_idx: int
+
+
+def _episode_control_horizon(cfg: SearchDistillConfig) -> int:
+    """Return total control horizon passed to Hflash batch builders for single or multi-segment episodes."""
+    if int(cfg.stream_segments) <= 1:
+        return int(cfg.episode_steps)
+    return (
+        max(0, int(cfg.max_prehistory))
+        + int(cfg.stream_segments) * int(cfg.episode_steps)
+        + int(cfg.horizon_ticks)
+        + 16
+    )
+
+
+def _plan_episode_segment_anchors(
+    *,
+    episode_steps: int,
+    n_forks_per_ep: int,
+    stream_segments: int,
+    search_seed: int,
+    horizon_ticks: int,
+    align: int,
+) -> list[list[int]]:
+    """Pre-compute deterministic per-segment fork anchor offsets for all segments of an episode."""
+    out: list[list[int]] = []
+    for seg_i in range(max(1, int(stream_segments))):
+        seg_seed = (
+            int(search_seed)
+            if seg_i == 0
+            else int(_mix_hash(search_seed, seg_i, "stream_seg_anchors") & 0x7FFFFFFF)
+        )
+        out.append(
+            select_fork_anchor_ticks(
+                episode_steps,
+                n_forks_per_ep,
+                seed=seg_seed,
+                horizon_ticks=horizon_ticks,
+                align=align,
+            )
+        )
+    return out
+
+
+def _concat_prefix_hist(
+    base_dev: torch.Tensor,
+    seg_steps: Sequence[torch.Tensor],
+) -> torch.Tensor:
+    """Concatenate carried previous-segment history `(B, T_prev, ...)` with current-segment step tensors."""
+    if not seg_steps:
+        return base_dev
+    seg_stack = torch.stack(list(seg_steps), dim=1)
+    if int(base_dev.shape[1]) <= 0:
+        return seg_stack
+    return torch.cat((base_dev, seg_stack), dim=1)
+
+
 @torch.no_grad()
 def _compute_ema_mu_at_fork(
     ema_policy: M5Policy,
@@ -1137,7 +1235,7 @@ def _compute_ema_mu_at_fork(
     *,
     device: torch.device,
     use_bf16: bool,
-    prepared_groups: Optional[Mapping[int, PreparedPrefixGroup]] = None,
+    prepared_groups: Optional[Mapping[Any, PreparedPrefixGroup]] = None,
 ) -> torch.Tensor:
     """Compute exact gauge-consistent `mu_ema` at fork tick for shape-homogeneous `items`."""
     if not items:
@@ -1146,11 +1244,12 @@ def _compute_ema_mu_at_fork(
     nmv = items[0].nmv
     ac_type = device.type if device.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
     ac_enabled = bool(use_bf16 and device.type == "cuda")
+    refresh_cadence = max(1, int(ema_policy.cfg.refresh))
 
     groups = (
         prepared_groups
         if prepared_groups is not None
-        else prepare_obs_prefix_groups(items, device=device)
+        else prepare_obs_prefix_groups(items, device=device, refresh_cadence=refresh_cadence)
     )
 
     out_mu = torch.empty((len(items), nmv), device=device, dtype=torch.float32)
@@ -1158,7 +1257,11 @@ def _compute_ema_mu_at_fork(
     ema_policy.eval()
     try:
         for grp in groups.values():
-            init_st = ema_policy.init_state(len(grp.idxs), ncv, nmv, device=device)
+            init_st = (
+                grp.init_m5_state.detach()
+                if grp.init_m5_state is not None
+                else ema_policy.init_state(len(grp.idxs), ncv, nmv, device=device)
+            )
             with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
                 mu_seq, _ls_seq, _end_st = ema_policy.forward_sequence(
                     grp.obs_full, grp.prior, grp.dt, init_state=init_st
@@ -1268,6 +1371,11 @@ class M5SearchDistillEngine:
         self.best_full720_step: int = -1
         self.gpu_wall_s: float = 0.0
         self.ledger: dict[str, Any] = _init_search_coverage_ledger(cfg)
+        # Round-robin persistent CPU-parked streaming rollout pool (0 MiB GPU VRAM when parked)
+        self._stream_pool_size: int = max(1, int(cfg.stream_pool_size))
+        self._stream_pool: list[Optional[_StreamingEpisodeSlot]] = [None] * self._stream_pool_size
+        self._stream_cursor: int = 0
+        self._next_episode_ticket_idx: int = 0
 
     def _trainable_params(self) -> list[torch.nn.Parameter]:
         """Collect trainable parameters of online `policy` and `value_head` (excluding frozen EMA)."""
@@ -1348,6 +1456,10 @@ class M5SearchDistillEngine:
             self.ledger = copy.deepcopy(dict(ck["ledger"]))
         if ck.get("torch_rng_state") is not None:
             torch.set_rng_state(ck["torch_rng_state"])
+        # Streaming pool slots cleanly re-seed on --resume without bloating last.pt!
+        self._stream_pool = [None] * self._stream_pool_size
+        self._stream_cursor = int(ck.get("stream_cursor", self.start_step % self._stream_pool_size))
+        self._next_episode_ticket_idx = int(ck.get("next_episode_ticket_idx", self.start_step))
 
     def save_checkpoint(self, completed_step: int) -> None:
         """Save resumable `last.pt`, clean deploy `actor.pt`, and `coverage_ledger.json`."""
@@ -1373,6 +1485,8 @@ class M5SearchDistillEngine:
                 "gpu_wall_s": float(self.gpu_wall_s),
                 "ledger": self.ledger,
                 "torch_rng_state": torch.get_rng_state(),
+                "stream_cursor": int(self._stream_cursor),
+                "next_episode_ticket_idx": int(self._next_episode_ticket_idx),
             },
         )
         write_text_atomic(
@@ -1410,147 +1524,241 @@ class M5SearchDistillEngine:
         ticket: Optional[SearchTicket] = None,
         batch_override: Optional[tuple[ProcessBatch, SimState, dict[str, Any]]] = None,
         prefetcher: Optional[SearchBatchPrefetcher] = None,
+        return_end_state: bool = False,
     ) -> dict[str, Any]:
-        """Sample multi-domain Hflash episode, roll out under frozen policy, search at fork anchors."""
+        """Collect one rollout segment (starting a fresh episode or continuing a parked streaming slot)."""
         cfg = self.cfg
         dev = self.device
         ac_type = dev.type if dev.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
         ac_enabled = bool(self.use_bf16 and dev.type == "cuda")
 
-        tkt = ticket if ticket is not None else sample_search_ticket(iter_idx, cfg)
-        if batch_override is not None:
-            batch, state, wo_meta = batch_override
-        elif prefetcher is not None:
-            batch, state, wo_meta = prefetcher.get(tkt, device=dev)
-        else:
-            batch, state, wo_meta = build_batch_for_search_ticket(tkt, steps=int(cfg.episode_steps), device=dev)
+        n_stream_segs = max(1, int(cfg.stream_segments))
+        use_stream_pool = n_stream_segs > 1
+        ep_steps = int(cfg.episode_steps)
+        max_pre_buf = max(1, int(cfg.max_prefix_len))
 
-        b = int(batch.n)
-        ncv = int(batch.ncv)
-        nmv = int(batch.nmv)
-        sim_dev = batch.device
-        unpaired_obs = tkt.prior_mode == "none"
-        is_wired = batch.wiring_spec is not None
+        slot_idx = 0
+        resumed_slot: Optional[_StreamingEpisodeSlot] = None
+        if use_stream_pool:
+            slot_idx = self._stream_cursor % self._stream_pool_size
+            self._stream_cursor += 1
+            if batch_override is None and self._stream_pool[slot_idx] is not None:
+                resumed_slot = self._stream_pool[slot_idx]
+                self._stream_pool[slot_idx] = None
 
         policy = self.wrapper.policy
         value_head = getattr(self.wrapper, "value_head", None)
         was_training = policy.training
         policy.eval()
 
-        max_pre_buf = max(1, int(cfg.max_prefix_len))
-        obs_v2_ring: deque[ObsV2Step] = deque(maxlen=max_pre_buf)
         pending_obs_gpu: list[ObsV2Step] = []
-        # Keep exact t=0..k_sim-1 traces on `dev` during rollout and batch-copy to CPU only at fork anchors!
-        exec_act_hist: list[torch.Tensor] = []
-        true_obs_y_hist: list[torch.Tensor] = []
-        valid_cv_hist: list[torch.Tensor] = []
+        seg_exec_act_hist: list[torch.Tensor] = []
+        seg_true_obs_y_hist: list[torch.Tensor] = []
+        seg_valid_cv_hist: list[torch.Tensor] = []
 
         try:
-            obs0 = hflash_observe(batch, state, 0, units="normalized", unpaired=unpaired_obs)
-            prior_b = _build_training_prior(obs0, prior_mode=tkt.prior_mode, seed=tkt.env_seed, device=dev)
-            dt_b = obs0["dt"].to(device=dev, dtype=torch.float32).reshape(b)
-            obs_state = init_obs_v2_state(b, ncv, nmv, device=dev, dtype=torch.float32)
-            m5_state = policy.init_state(b, ncv, nmv, device=dev)
-            prev_req = torch.zeros((b, nmv), device=dev, dtype=torch.float32)
+            if resumed_slot is not None:
+                tkt = resumed_slot.ticket
+                wo_meta = resumed_slot.wo_meta
+                seg_idx = int(resumed_slot.seg_idx)
+                k_offset = int(resumed_slot.k_offset)
+                batch_cpu_cache: Optional[ProcessBatch] = resumed_slot.batch
+                if dev.type == "cuda":
+                    batch = resumed_slot.batch.pin_memory().to(dev)
+                    state = resumed_slot.state.to(dev)
+                else:
+                    batch = resumed_slot.batch
+                    state = resumed_slot.state
+                b = int(batch.n)
+                ncv = int(batch.ncv)
+                nmv = int(batch.nmv)
+                sim_dev = batch.device
+                unpaired_obs = tkt.prior_mode == "none"
+                is_wired = batch.wiring_spec is not None
+                obs_state = obs_v2_state_to(resumed_slot.obs_state, dev)
+                m5_state = resumed_slot.m5_state.to(device=dev)
+                m5_state.cached_edge_proj = None
+                prev_req = resumed_slot.prev_req.to(device=dev, dtype=torch.float32)
+                prior_b = resumed_slot.prior_b.to(device=dev, dtype=torch.float32)
+                dt_b = resumed_slot.dt_b.to(device=dev, dtype=torch.float32)
+                obs_v2_ring = resumed_slot.obs_v2_ring
+                saved_m5_by_tick = resumed_slot.saved_m5_by_tick
+                needed_m5_refcounts = resumed_slot.needed_m5_refcounts
+                seg_anchors = resumed_slot.seg_anchors
+                hist_exec_act_dev = resumed_slot.hist_exec_act_cpu.to(device=dev, dtype=torch.float32)
+                hist_true_obs_y_dev = resumed_slot.hist_true_obs_y_cpu.to(device=dev, dtype=torch.float32)
+                hist_valid_cv_dev = resumed_slot.hist_valid_cv_cpu.to(device=dev, dtype=torch.bool)
+                stopped = resumed_slot.stopped.to(device=sim_dev, dtype=torch.bool)
+                ever_tripped = resumed_slot.ever_tripped.to(device=sim_dev, dtype=torch.bool)
+                ever_failed = resumed_slot.ever_failed.to(device=sim_dev, dtype=torch.bool)
+                elite_macro_prev: Optional[torch.Tensor] = (
+                    resumed_slot.elite_macro_prev.to(device=dev, dtype=torch.float32)
+                    if resumed_slot.elite_macro_prev is not None
+                    else None
+                )
+                guided_shift = resumed_slot.guided_shift.to(device=dev, dtype=torch.float32)
+                guided_age = resumed_slot.guided_age.to(device=dev, dtype=torch.long)
+            else:
+                if ticket is not None:
+                    tkt = ticket
+                    if use_stream_pool:
+                        self._next_episode_ticket_idx = max(self._next_episode_ticket_idx, int(tkt.iter_idx) + 1)
+                elif use_stream_pool:
+                    tkt = sample_search_ticket(self._next_episode_ticket_idx, cfg)
+                    self._next_episode_ticket_idx += 1
+                else:
+                    tkt = sample_search_ticket(iter_idx, cfg)
 
-            # 1. Causal Prehistory before Handover
-            pre_steps = int(tkt.prehistory_steps)
-            if pre_steps > 0:
-                pre_gen = torch.Generator(device="cpu").manual_seed(int(tkt.env_seed ^ 0x5A5A5A5A) & 0x7FFFFFFF)
-                pi_int = torch.zeros((b, nmv), device=dev, dtype=torch.float32)
-                for k_pre in range(pre_steps):
-                    obs_p = hflash_observe(batch, state, k_pre, units="normalized", unpaired=unpaired_obs)
-                    obs_v2_p, obs_state = build_obs_v2_from_public_obs(
-                        obs_p, mv_req=prev_req, state=obs_state, units="normalized", device=dev
-                    )
-                    with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
-                        _mu_p, _ls_p, m5_state = policy.step_act(obs_v2_p, prior_b, dt_b, m5_state)
-                    a_inc, pi_int = _incumbent_prehistory_action(
-                        obs_p,
-                        mode=tkt.prehistory_mode,
-                        k=k_pre,
-                        b=b,
-                        m=nmv,
-                        gen=pre_gen,
-                        pi_int=pi_int,
-                        device=dev,
-                    )
-                    auth_p, clip_p = compute_public_write_auth_and_clip(obs_p, a_inc, device=dev, unbatched=False)
-                    a_send = clip_p if is_wired else (a_inc * auth_p.float())
-                    state, _ = hflash_step(
-                        batch,
-                        state,
-                        a_send.to(device=sim_dev, dtype=batch.dtype),
-                        k_pre,
-                        guard_mode=cfg.guard_mode,
-                        calm=False,
-                        unpermute=True,
-                    )
-                    pending_obs_gpu.append(obs_v2_p)
-                    exec_act_hist.append(a_send.detach().to(device=dev, dtype=torch.float32))
-                    true_obs_y_hist.append(obs_p["cv_value"].detach().to(device=dev, dtype=torch.float32))
-                    cv_dv_p = obs_p.get("cv_is_dv")
-                    non_dv_p = (
-                        (cv_dv_p.detach().to(device=dev) <= 0.5)
-                        if isinstance(cv_dv_p, torch.Tensor)
-                        else torch.ones((b, ncv), device=dev, dtype=torch.bool)
-                    )
-                    valid_cv_p = (
-                        (obs_p["cv_known"].detach().to(device=dev) > 0.5)
-                        & (obs_p["cv_mask"].detach().to(device=dev) > 0.5)
-                        & non_dv_p
-                    )
-                    valid_cv_hist.append(valid_cv_p.to(dtype=torch.bool))
-                    prev_req = clip_p
+                ep_horizon = _episode_control_horizon(cfg)
+                if batch_override is not None:
+                    batch, state, wo_meta = batch_override
+                elif prefetcher is not None:
+                    batch, state, wo_meta = prefetcher.get(tkt, device=dev)
+                else:
+                    batch, state, wo_meta = build_batch_for_search_ticket(tkt, steps=ep_horizon, device=dev)
 
-            # 2. Roll out `episode_steps` under frozen policy + search at diverse anchor ticks
-            ep_steps = int(cfg.episode_steps)
-            anchor_ticks = select_fork_anchor_ticks(
-                ep_steps,
-                int(cfg.n_forks_per_ep),
-                seed=tkt.search_seed,
-                horizon_ticks=int(cfg.horizon_ticks),
-                align=max(1, int(cfg.refresh)),
-            )
+                b = int(batch.n)
+                ncv = int(batch.ncv)
+                nmv = int(batch.nmv)
+                sim_dev = batch.device
+                unpaired_obs = tkt.prior_mode == "none"
+                is_wired = batch.wiring_spec is not None
+                seg_idx = 0
+                pre_steps = int(tkt.prehistory_steps)
+                k_offset = pre_steps
+                batch_cpu_cache = None
+
+                obs_v2_ring = deque(maxlen=max_pre_buf)
+                seg_anchors = _plan_episode_segment_anchors(
+                    episode_steps=ep_steps,
+                    n_forks_per_ep=int(cfg.n_forks_per_ep),
+                    stream_segments=n_stream_segs,
+                    search_seed=tkt.search_seed,
+                    horizon_ticks=int(cfg.horizon_ticks),
+                    align=max(1, int(cfg.refresh)),
+                )
+                needed_m5_refcounts = {}
+                for s_i, anchors_s in enumerate(seg_anchors):
+                    k_off_s = pre_steps + s_i * ep_steps
+                    for ti_a in anchors_s:
+                        t_need = (k_off_s + ti_a) - max_pre_buf
+                        if t_need > 0:
+                            needed_m5_refcounts[t_need] = needed_m5_refcounts.get(t_need, 0) + 1
+                saved_m5_by_tick = {}
+
+                obs0 = hflash_observe(batch, state, 0, units="normalized", unpaired=unpaired_obs)
+                prior_b = _build_training_prior(obs0, prior_mode=tkt.prior_mode, seed=tkt.env_seed, device=dev)
+                dt_b = obs0["dt"].to(device=dev, dtype=torch.float32).reshape(b)
+                obs_state = init_obs_v2_state(b, ncv, nmv, device=dev, dtype=torch.float32)
+                m5_state = policy.init_state(b, ncv, nmv, device=dev)
+                prev_req = torch.zeros((b, nmv), device=dev, dtype=torch.float32)
+
+                hist_exec_act_dev = torch.zeros((b, 0, nmv), device=dev, dtype=torch.float32)
+                hist_true_obs_y_dev = torch.zeros((b, 0, ncv), device=dev, dtype=torch.float32)
+                hist_valid_cv_dev = torch.zeros((b, 0, ncv), device=dev, dtype=torch.bool)
+
+                # 1. Causal Prehistory before Handover (seg_idx == 0 only)
+                if pre_steps > 0:
+                    pre_gen = torch.Generator(device="cpu").manual_seed(int(tkt.env_seed ^ 0x5A5A5A5A) & 0x7FFFFFFF)
+                    pi_int = torch.zeros((b, nmv), device=dev, dtype=torch.float32)
+                    for k_pre in range(pre_steps):
+                        obs_p = hflash_observe(batch, state, k_pre, units="normalized", unpaired=unpaired_obs)
+                        obs_v2_p, obs_state = build_obs_v2_from_public_obs(
+                            obs_p, mv_req=prev_req, state=obs_state, units="normalized", device=dev
+                        )
+                        if needed_m5_refcounts.get(k_pre, 0) > 0:
+                            saved_m5_by_tick[k_pre] = m5_state_to_cpu(m5_state, clone=True)
+                        with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                            _mu_p, _ls_p, m5_state = policy.step_act(obs_v2_p, prior_b, dt_b, m5_state)
+                        a_inc, pi_int = _incumbent_prehistory_action(
+                            obs_p,
+                            mode=tkt.prehistory_mode,
+                            k=k_pre,
+                            b=b,
+                            m=nmv,
+                            gen=pre_gen,
+                            pi_int=pi_int,
+                            device=dev,
+                        )
+                        auth_p, clip_p = compute_public_write_auth_and_clip(obs_p, a_inc, device=dev, unbatched=False)
+                        a_send = clip_p if is_wired else (a_inc * auth_p.float())
+                        state, _ = hflash_step(
+                            batch,
+                            state,
+                            a_send.to(device=sim_dev, dtype=batch.dtype),
+                            k_pre,
+                            guard_mode=cfg.guard_mode,
+                            calm=False,
+                            unpermute=True,
+                        )
+                        pending_obs_gpu.append(obs_v2_p)
+                        seg_exec_act_hist.append(a_send.detach().to(device=dev, dtype=torch.float32))
+                        seg_true_obs_y_hist.append(obs_p["cv_value"].detach().to(device=dev, dtype=torch.float32))
+                        cv_dv_p = obs_p.get("cv_is_dv")
+                        non_dv_p = (
+                            (cv_dv_p.detach().to(device=dev) <= 0.5)
+                            if isinstance(cv_dv_p, torch.Tensor)
+                            else torch.ones((b, ncv), device=dev, dtype=torch.bool)
+                        )
+                        valid_cv_p = (
+                            (obs_p["cv_known"].detach().to(device=dev) > 0.5)
+                            & (obs_p["cv_mask"].detach().to(device=dev) > 0.5)
+                            & non_dv_p
+                        )
+                        seg_valid_cv_hist.append(valid_cv_p.to(dtype=torch.bool))
+                        prev_req = clip_p
+
+                stopped = (state.fail | state.tripped).to(device=sim_dev, dtype=torch.bool)
+                ever_tripped = state.tripped.to(device=sim_dev, dtype=torch.bool).clone()
+                ever_failed = state.fail.to(device=sim_dev, dtype=torch.bool).clone()
+                elite_macro_prev = None
+                guided_shift = torch.zeros((b, nmv), device=dev, dtype=torch.float32)
+                guided_age = torch.full((b,), 999999, device=dev, dtype=torch.long)
+
+            # 2. Roll out `episode_steps` ticks for current segment `seg_idx` + side-branch fork search
+            anchor_ticks = seg_anchors[seg_idx]
             anchor_set = set(anchor_ticks)
-
-            stopped = (state.fail | state.tripped).to(device=sim_dev, dtype=torch.bool)
-            ever_tripped = state.tripped.to(device=sim_dev, dtype=torch.bool).clone()
-            ever_failed = state.fail.to(device=sim_dev, dtype=torch.bool).clone()
 
             raw_op_sum_t = torch.zeros((), device=sim_dev, dtype=torch.float64)
             live_step_cnt_t = torch.zeros((), device=sim_dev, dtype=torch.long)
 
-            elite_macro_prev: Optional[torch.Tensor] = None
             bw = _call_bootstrap_weight(self.wrapper, self._recent_val_ce, float(cfg.max_bootstrap_weight))
-            use_guided = (
-                float(cfg.guided_rollout_prob) > 0.0
-                and _u64_float(_mix_hash(cfg.seed, iter_idx, "guided_rollout")) < float(cfg.guided_rollout_prob)
+            eff_guided_prob = (
+                float(cfg.guided_rollout_prob) if seg_idx == 0 else float(cfg.late_segment_guided_prob)
             )
-            guided_shift = torch.zeros((b, nmv), device=dev, dtype=torch.float32)
-            guided_age = torch.full((b,), 999999, device=dev, dtype=torch.long)
+            use_guided = (
+                eff_guided_prob > 0.0
+                and _u64_float(_mix_hash(cfg.seed, iter_idx, "guided_rollout")) < eff_guided_prob
+            )
+            pure_student_rollout = not use_guided
             shift_rho = float(getattr(cfg, "shift_decay_rho", 0.85))
             shift_len_ep = max(1, int(getattr(cfg, "shift_len", 12)))
 
             orig_q_vals: list[float] = []
             best_q_vals: list[float] = []
             improv_vals: list[float] = []
+            fork_tick_vals: list[float] = []
             win_cnt = 0
             total_searched = 0
             belief_ent_vals: list[float] = []
             n_items_added = 0
             n_snapshots_stored = 0
 
-            # Pre-cache CPU batch once if any reanalyze snapshots will be stored on this episode
-            batch_cpu_cache: Optional[ProcessBatch] = None
-
             for ti in range(ep_steps):
-                k_sim = pre_steps + ti
+                k_sim = k_offset + ti
                 obs = hflash_observe(batch, state, k_sim, units="normalized", unpaired=unpaired_obs)
                 obs_state_pre = obs_state.clone() if (ti in anchor_set) else None
                 obs_v2, obs_state_next = build_obs_v2_from_public_obs(
                     obs, mv_req=prev_req, state=obs_state, units="normalized", device=dev
                 )
+
+                # Snapshot detached CPU M5State ONLY on ticks required as `init_m5_state` by upcoming forks
+                if needed_m5_refcounts.get(k_sim, 0) > 0:
+                    saved_m5_by_tick[k_sim] = m5_state_to_cpu(m5_state, clone=True)
+
+                fork_res: Optional[Any] = None
+                alive_indices = torch.empty((0,), device=sim_dev, dtype=torch.long)
+                all_alive = False
 
                 # Fork search at anchor ticks using exact pre-step causal state
                 if ti in anchor_set:
@@ -1583,22 +1791,26 @@ class M5SearchDistillEngine:
                             )
 
                         # Build full t=0..k_sim-1 prefix tensors `(B_a, T_pre, ...)` on `dev` for exact belief-set weighting
-                        if len(exec_act_hist) > 0:
+                        full_act_dev = _concat_prefix_hist(hist_exec_act_dev, seg_exec_act_hist)
+                        full_y_dev = _concat_prefix_hist(hist_true_obs_y_dev, seg_true_obs_y_hist)
+                        full_v_dev = _concat_prefix_hist(hist_valid_cv_dev, seg_valid_cv_hist)
+                        if int(full_act_dev.shape[1]) > 0:
                             if all_alive:
-                                p_act_dev = torch.stack(exec_act_hist, dim=1)
-                                p_y_dev = torch.stack(true_obs_y_hist, dim=1)
-                                p_v_dev = torch.stack(valid_cv_hist, dim=1)
+                                p_act_dev = full_act_dev
+                                p_y_dev = full_y_dev
+                                p_v_dev = full_v_dev
                             else:
                                 idx_dev_p = alive_indices.to(device=dev, dtype=torch.long)
-                                p_act_dev = torch.stack(exec_act_hist, dim=1).index_select(0, idx_dev_p)
-                                p_y_dev = torch.stack(true_obs_y_hist, dim=1).index_select(0, idx_dev_p)
-                                p_v_dev = torch.stack(valid_cv_hist, dim=1).index_select(0, idx_dev_p)
+                                p_act_dev = full_act_dev.index_select(0, idx_dev_p)
+                                p_y_dev = full_y_dev.index_select(0, idx_dev_p)
+                                p_v_dev = full_v_dev.index_select(0, idx_dev_p)
                         else:
                             p_act_dev = torch.zeros((len(alive_list), 0, nmv), device=dev, dtype=torch.float32)
                             p_y_dev = torch.zeros((len(alive_list), 0, ncv), device=dev, dtype=torch.float32)
                             p_v_dev = torch.zeros((len(alive_list), 0, ncv), device=dev, dtype=torch.bool)
 
-                        fork_seed = int(_mix_hash(tkt.search_seed, iter_idx, ti, "fork_search") & 0x7FFFFFFF)
+                        fork_tick_key = ti if seg_idx == 0 else k_sim
+                        fork_seed = int(_mix_hash(tkt.search_seed, iter_idx, fork_tick_key, "fork_search") & 0x7FFFFFFF)
                         res = invoke_search_at_fork(
                             self.search_fn,
                             policy=policy,
@@ -1623,6 +1835,7 @@ class M5SearchDistillEngine:
                             seed=fork_seed,
                             guard_mode=cfg.guard_mode,
                         )
+                        fork_res = res
 
                         # Carry elite macro warm-start to subsequent forks in this episode
                         em_out = res.elite_macro.detach().to(device=dev, dtype=torch.float32)
@@ -1638,6 +1851,17 @@ class M5SearchDistillEngine:
                         p_act = p_act_dev.detach().to(device="cpu", dtype=torch.float32)
                         p_y = p_y_dev.detach().to(device="cpu", dtype=torch.float32)
                         p_v = p_v_dev.detach().to(device="cpu", dtype=torch.bool)
+
+                        # Resolve exact long-horizon `init_m5_state` entering `obs_v2_ring[0]` (None when t_start == 0)
+                        t_start = k_sim - len(obs_v2_ring)
+                        init_m5_batch_cpu: Optional[M5State] = None
+                        if t_start > 0:
+                            init_m5_batch_cpu = saved_m5_by_tick.get(t_start)
+                            if init_m5_batch_cpu is not None and int(init_m5_batch_cpu.tick) != t_start:
+                                raise RuntimeError(
+                                    f"Streaming M5State tick mismatch at fork_tick={k_sim}: "
+                                    f"expected init tick={t_start}, got {int(init_m5_batch_cpu.tick)}"
+                                )
 
                         # Public write-authority mask at fork tick `t_f`
                         auth_fork_all, _ = compute_public_write_auth_and_clip(
@@ -1679,11 +1903,12 @@ class M5SearchDistillEngine:
                                     win_cnt += 1
                             if math.isfinite(b_ent):
                                 belief_ent_vals.append(b_ent)
+                            fork_tick_vals.append(float(k_sim))
                             total_searched += 1
 
                             store_snap = (
                                 float(cfg.reanalyze_store_frac) > 0.0
-                                and _u64_float(_mix_hash(cfg.seed, iter_idx, ti, orig_u, "store_snap"))
+                                and _u64_float(_mix_hash(cfg.seed, iter_idx, fork_tick_key, orig_u, "store_snap"))
                                 < float(cfg.reanalyze_store_frac)
                             )
                             pb_u: Optional[ProcessBatch] = None
@@ -1707,6 +1932,11 @@ class M5SearchDistillEngine:
 
                             u_full_seq_cpu = select_obs_v2_step(full_seq_batch_cpu, orig_u, device="cpu")
                             u_obs_prefix, u_obs_fork = split_obs_v2_full_seq(u_full_seq_cpu)
+                            init_m5_u = (
+                                select_m5_state_unit_cpu(init_m5_batch_cpu, orig_u)
+                                if init_m5_batch_cpu is not None
+                                else None
+                            )
                             item = SearchReplayItem(
                                 obs_prefix=u_obs_prefix,
                                 obs_v2_at_fork=u_obs_fork,
@@ -1728,6 +1958,7 @@ class M5SearchDistillEngine:
                                 sim_state_unit=ss_u,
                                 obs_state_unit=os_u,
                                 prev_req_unit=prev_req_cpu[orig_u].clone(),
+                                init_m5_state=init_m5_u,
                                 fork_tick=int(k_sim),
                                 unpaired_obs=unpaired_obs,
                                 domain=tkt.domain,
@@ -1743,12 +1974,25 @@ class M5SearchDistillEngine:
                             self.replay_buffer.add(item)
                             n_items_added += 1
 
+                        if t_start > 0 and t_start in needed_m5_refcounts:
+                            needed_m5_refcounts[t_start] -= 1
+                            if needed_m5_refcounts[t_start] <= 0:
+                                needed_m5_refcounts.pop(t_start, None)
+                                saved_m5_by_tick.pop(t_start, None)
+                    else:
+                        t_start_dead = k_sim - min(k_sim, max_pre_buf)
+                        if t_start_dead > 0 and t_start_dead in needed_m5_refcounts:
+                            needed_m5_refcounts[t_start_dead] -= 1
+                            if needed_m5_refcounts[t_start_dead] <= 0:
+                                needed_m5_refcounts.pop(t_start_dead, None)
+                                saved_m5_by_tick.pop(t_start_dead, None)
+
                 # Advance episode under frozen current policy (or search-guided persistent shift when active)
                 with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
                     mu, _log_std, m5_state = policy.step_act(obs_v2, prior_b, dt_b, m5_state)
                 mu_f = torch.nan_to_num(mu.float(), nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
-                if use_guided and ti in anchor_set and "res" in locals() and int(alive_indices.numel()) > 0:
-                    ba_dev = res.best_action.detach().to(device=dev, dtype=torch.float32)
+                if use_guided and ti in anchor_set and fork_res is not None and int(alive_indices.numel()) > 0:
+                    ba_dev = fork_res.best_action.detach().to(device=dev, dtype=torch.float32)
                     if all_alive:
                         guided_shift = ba_dev - mu_f
                         guided_age.zero_()
@@ -1804,8 +2048,8 @@ class M5SearchDistillEngine:
                 live_step_cnt_t = live_step_cnt_t + alive_pre_sim.to(torch.long).sum()
 
                 pending_obs_gpu.append(obs_v2)
-                exec_act_hist.append(exec_act.detach().to(device=dev, dtype=torch.float32))
-                true_obs_y_hist.append(obs["cv_value"].detach().to(device=dev, dtype=torch.float32))
+                seg_exec_act_hist.append(exec_act.detach().to(device=dev, dtype=torch.float32))
+                seg_true_obs_y_hist.append(obs["cv_value"].detach().to(device=dev, dtype=torch.float32))
                 cv_dv_t = obs.get("cv_is_dv")
                 non_dv_t = (
                     (cv_dv_t.detach().to(device=dev) <= 0.5)
@@ -1817,11 +2061,64 @@ class M5SearchDistillEngine:
                     & (obs["cv_mask"].detach().to(device=dev) > 0.5)
                     & non_dv_t
                 )
-                valid_cv_hist.append(valid_cv_t.to(dtype=torch.bool))
+                seg_valid_cv_hist.append(valid_cv_t.to(dtype=torch.bool))
 
                 obs_state = obs_state_next
                 prev_req = clipped_req * alive_pre_dev[:, None]
                 stopped = stopped_next
+
+            # 3. Park streaming episode slot cleanly on CPU (0 MiB GPU VRAM) if more segments remain & alive
+            if use_stream_pool and (seg_idx < n_stream_segs - 1) and bool((~stopped).any().item()):
+                _flush_pending_obs_to_cpu_ring(pending_obs_gpu, obs_v2_ring, max_pre_buf)
+                hist_act_cpu = (
+                    _concat_prefix_hist(hist_exec_act_dev, seg_exec_act_hist)
+                    .detach()
+                    .to(device="cpu", dtype=torch.float32)
+                    .contiguous()
+                )
+                hist_y_cpu = (
+                    _concat_prefix_hist(hist_true_obs_y_dev, seg_true_obs_y_hist)
+                    .detach()
+                    .to(device="cpu", dtype=torch.float32)
+                    .contiguous()
+                )
+                hist_v_cpu = (
+                    _concat_prefix_hist(hist_valid_cv_dev, seg_valid_cv_hist)
+                    .detach()
+                    .to(device="cpu", dtype=torch.bool)
+                    .contiguous()
+                )
+                batch_park_cpu = batch_cpu_cache if batch_cpu_cache is not None else batch.to("cpu")
+                self._stream_pool[slot_idx] = _StreamingEpisodeSlot(
+                    ticket=tkt,
+                    wo_meta=wo_meta,
+                    batch=batch_park_cpu,
+                    state=state.to("cpu"),
+                    obs_state=obs_v2_state_to(obs_state, "cpu"),
+                    m5_state=m5_state_to_cpu(m5_state, clone=True),
+                    prev_req=prev_req.detach().to(device="cpu", dtype=torch.float32).clone(),
+                    prior_b=prior_b.detach().to(device="cpu", dtype=torch.float32).clone(),
+                    dt_b=dt_b.detach().to(device="cpu", dtype=torch.float32).clone(),
+                    obs_v2_ring=obs_v2_ring,
+                    saved_m5_by_tick=saved_m5_by_tick,
+                    needed_m5_refcounts=needed_m5_refcounts,
+                    seg_anchors=seg_anchors,
+                    hist_exec_act_cpu=hist_act_cpu,
+                    hist_true_obs_y_cpu=hist_y_cpu,
+                    hist_valid_cv_cpu=hist_v_cpu,
+                    stopped=stopped.detach().to(device="cpu", dtype=torch.bool).clone(),
+                    ever_tripped=ever_tripped.detach().to(device="cpu", dtype=torch.bool).clone(),
+                    ever_failed=ever_failed.detach().to(device="cpu", dtype=torch.bool).clone(),
+                    elite_macro_prev=(
+                        elite_macro_prev.detach().to(device="cpu", dtype=torch.float32).clone()
+                        if elite_macro_prev is not None
+                        else None
+                    ),
+                    guided_shift=guided_shift.detach().to(device="cpu", dtype=torch.float32).clone(),
+                    guided_age=guided_age.detach().to(device="cpu", dtype=torch.long).clone(),
+                    k_offset=int(k_offset + ep_steps),
+                    seg_idx=int(seg_idx + 1),
+                )
         finally:
             policy.train(was_training)
 
@@ -1849,10 +2146,14 @@ class M5SearchDistillEngine:
         search_improv_pct = 100.0 * mean_improv / max(abs(mean_orig_q), 1e-4)
         search_win_rate = float(win_cnt) / float(max(1, total_searched))
         mean_belief_ent = sum(belief_ent_vals) / float(len(belief_ent_vals)) if belief_ent_vals else 0.0
+        mean_fork_tick = (
+            sum(fork_tick_vals) / float(len(fork_tick_vals)) if fork_tick_vals else float(k_offset)
+        )
+        late_improv_mean = float(mean_improv) if seg_idx >= 1 else 0.0
 
         _update_search_coverage_ledger(self.ledger, tkt, wo_meta)
 
-        return {
+        out_dict: dict[str, Any] = {
             "ticket": tkt,
             "wo_meta": wo_meta,
             "domain": tkt.domain,
@@ -1860,6 +2161,11 @@ class M5SearchDistillEngine:
             "shape": tkt.shape,
             "prior": tkt.prior_mode,
             "wired": bool(wo_meta.get("wired", is_wired)),
+            "seg_idx": int(seg_idx),
+            "stream_slot": int(slot_idx),
+            "mean_fork_tick": float(mean_fork_tick),
+            "pure_student_rollout": bool(pure_student_rollout),
+            "late_improv_mean": float(late_improv_mean),
             "mean_raw_op": mean_raw_op,
             "trip_rate": trip_rate,
             "fail_rate": fail_rate,
@@ -1873,6 +2179,11 @@ class M5SearchDistillEngine:
             "n_forks_added": n_items_added,
             "n_snapshots_stored": n_snapshots_stored,
         }
+        if return_end_state:
+            out_dict["end_state"] = state.to("cpu")
+            out_dict["end_obs_state"] = obs_v2_state_to(obs_state, "cpu")
+            out_dict["end_m5_state"] = m5_state_to_cpu(m5_state, clone=True)
+        return out_dict
 
     # ------------------------------------------------------------------
     # Phase 2: Unified Improvement-Weighted Self-Distillation Update
@@ -1947,7 +2258,9 @@ class M5SearchDistillEngine:
 
         for _shape_key, grp_items in shape_groups.items():
             # Upload each prefix-length group ONCE to `dev` and share across EMA + early warmup + grad tail!
-            prepared_groups = prepare_obs_prefix_groups(grp_items, device=dev)
+            prepared_groups = prepare_obs_prefix_groups(
+                grp_items, device=dev, refresh_cadence=max(1, int(self.m5_cfg.refresh))
+            )
 
             mu_ema_grp: Optional[torch.Tensor] = None
             if need_ema:
@@ -2168,29 +2481,37 @@ class M5SearchDistillEngine:
         prefetcher = SearchBatchPrefetcher(
             workers=int(cfg.env_workers),
             max_prefetch=int(cfg.env_prefetch),
-            steps=int(cfg.episode_steps),
+            steps=_episode_control_horizon(cfg),
         )
 
         t_run_start = time.perf_counter()
         last_row: dict[str, Any] = {}
         last_dev_eval: Optional[dict[str, Any]] = None
         last_full720_eval: Optional[dict[str, Any]] = None
+        use_stream_pool = int(cfg.stream_segments) > 1
+        prefetched_up_to = int(self._next_episode_ticket_idx) if use_stream_pool else int(self.start_step)
 
         try:
             if prefetcher.workers > 0:
-                for pre_i in range(self.start_step, min(target_end, self.start_step + prefetcher.max_prefetch)):
-                    prefetcher.submit(sample_search_ticket(pre_i, cfg))
+                max_init_pre = min(target_end - self.start_step, prefetcher.max_prefetch)
+                for _ in range(max(0, max_init_pre)):
+                    prefetcher.submit(sample_search_ticket(prefetched_up_to, cfg))
+                    prefetched_up_to += 1
 
             for iter_idx in range(self.start_step, target_end):
                 t_step0 = time.perf_counter()
                 if self.device.type == "cuda":
                     torch.cuda.reset_peak_memory_stats(self.device)
 
-                tkt = sample_search_ticket(iter_idx, cfg)
                 if prefetcher.workers > 0:
-                    next_sub = iter_idx + prefetcher.max_prefetch
-                    if next_sub < target_end:
-                        prefetcher.submit(sample_search_ticket(next_sub, cfg))
+                    rem_iters = target_end - iter_idx
+                    cur_tkt_base = int(self._next_episode_ticket_idx) if use_stream_pool else int(iter_idx)
+                    while (
+                        len(prefetcher._pending) < prefetcher.max_prefetch
+                        and (prefetched_up_to - cur_tkt_base) < rem_iters
+                    ):
+                        prefetcher.submit(sample_search_ticket(prefetched_up_to, cfg))
+                        prefetched_up_to += 1
 
                 cur_lr = _cosine_lr(
                     iter_idx,
@@ -2203,7 +2524,9 @@ class M5SearchDistillEngine:
                     pg["lr"] = cur_lr
 
                 t_gpu0 = time.perf_counter()
-                col = self.collect_search_step(iter_idx, ticket=tkt, prefetcher=prefetcher)
+                tkt_in = None if use_stream_pool else sample_search_ticket(iter_idx, cfg)
+                col = self.collect_search_step(iter_idx, ticket=tkt_in, prefetcher=prefetcher)
+                tkt = col["ticket"]
                 completed_step = iter_idx + 1
 
                 # Run K off-policy shape-grouped distillation updates
@@ -2260,6 +2583,10 @@ class M5SearchDistillEngine:
                         "prior": col["prior"],
                         "wired": bool(col["wired"]),
                         "batch_size": int(tkt.batch_size),
+                        "seg_idx": int(col["seg_idx"]),
+                        "mean_fork_tick": round(float(col["mean_fork_tick"]), 2),
+                        "pure_student_rollout": bool(col["pure_student_rollout"]),
+                        "late_improv_mean": float(col["late_improv_mean"]),
                         "lr": float(cur_lr),
                         "mean_raw_op": float(col["mean_raw_op"]),
                         "search_orig_q": float(col["search_orig_q"]),
@@ -2292,9 +2619,15 @@ class M5SearchDistillEngine:
                     fh.write(json.dumps(row, allow_nan=False) + "\n")
 
                 if (completed_step % max(1, int(cfg.log_every)) == 0) or (completed_step == target_end):
+                    seg_tag = (
+                        f" seg={row['seg_idx']}/{int(cfg.stream_segments) - 1} fk={row['mean_fork_tick']:.0f} "
+                        f"pure={int(row['pure_student_rollout'])}"
+                        if int(cfg.stream_segments) > 1
+                        else ""
+                    )
                     print(
                         f"[m5_search {completed_step}/{cfg.iters}] {tkt.domain}:{tkt.family} "
-                        f"({tkt.shape}, prior={tkt.prior_mode}, wired={row['wired']}) "
+                        f"({tkt.shape}, prior={tkt.prior_mode}, wired={row['wired']}){seg_tag} "
                         f"op={col['mean_raw_op']:.3f} trip={col['trip_rate']:.3f} "
                         f"improv={col['search_improv_pct']:+.1f}% win={col['search_win_rate']:.2f} "
                         f"L={distill_loss:.4f} (pi={policy_loss:.4f} v={val_twohot_ce:.3f} ema={ema_loss:.4f}) "
