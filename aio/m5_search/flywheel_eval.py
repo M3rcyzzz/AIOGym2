@@ -1,4 +1,4 @@
-"""Automated Phase-1 "Three-Metric Flywheel" Gate for AIO M.5 Search + Iterative Self-Distillation.
+"""Automated Phase-1 Flywheel Evaluation Gate for AIO M.5 Search + Iterative Self-Distillation.
 
 Evaluates a sequence of checkpoints `[ckpt_r0, ckpt_r1, ckpt_r2, ...]` strictly on Pure-DEV
 720-step suites (ZERO frozen-bench peeking; enforces `verify_dev_diag_disjointness()`) on the
@@ -7,10 +7,10 @@ EXACT same `ProcessBatch` instances in two strictly comparable closed-loop modes
   1. **Pure-Neural Deploy Student (`eval_student_pure_neural`)**:
      - Executes `AIOM5PublicController(policy, units="physical")` — ZERO search, ZERO critic,
        ZERO analytical formulas, `PRIVILEGED = False`.
-     - Measures `mean_loss`, `in_band_pct`, `safe_rate_pct`, `cmd_tv`, `#584`
-       `boundary_push_out_rate_pct` (alive writable channel-ticks where
-       `(z < 1e-5 & a < -1e-5) | (z > 1 - 1e-5 & a > 1e-5)` over both `384..720` and `full`),
-       `pre_clip_mean_abs`, `post_clip_mean_abs`, and `clip_eat_frac_pct`.
+     - Measures `mean_loss`, `worst10_loss`, `p90_loss`, `in_band_pct`, `safe_rate_pct`,
+       `trip_rate_pct`, `cmd_tv`, `#584` `boundary_push_out_rate_pct` (alive writable
+       channel-ticks where `(z < 1e-5 & a < -1e-5) | (z > 1 - 1e-5 & a > 1e-5)` over both
+       `384..720` and `full`), `pre_clip_mean_abs`, `post_clip_mean_abs`, and `clip_eat_frac_pct`.
 
   2. **Causal Real-Hflash Search-Augmented Policy (`eval_search_augmented`)**:
      - Runs closed-loop control calling `search_at_fork(...)` every `search_stride` ticks
@@ -21,13 +21,30 @@ EXACT same `ProcessBatch` instances in two strictly comparable closed-loop modes
      - Measures the exact same operational & boundary metrics plus `mean_search_gain_per_fork`
        and `mean_belief_entropy`.
 
-  3. **Three-Metric Flywheel Gate (`compute_flywheel_verdict`)**:
-     - Metric 1 (`search_gain`): Search strictly reduces loss without reducing `safe_rate_pct`.
-     - Metric 2 (`distill_retention`): Pure-neural `pi_{k+1}` retains a clear positive fraction
-       (`>= 20%`) of search gains WITHOUT running search at deploy.
-     - Metric 3 (`compounding_progress`): BOTH student AND search strictly improve from round `0`
-       to round `last` with an improving student trend AND controlled `boundary_push_out_rate_pct`
-       (`< 15%`).
+  3. **Three Cleanly Separated Verdicts (`compute_flywheel_verdict`)**:
+     - **(A) `search_improves_control`**: Whether causal fork search strictly reduces loss over
+       the current policy without degrading `safe_rate_pct`, under unseen future disturbances
+       (`batch.freeze_at(k)` + `resample_future_disturbances=True`).
+     - **(B) `student_independent_progress`**: Search-OFF student progression across rounds
+       (`mean_loss`, `worst10_loss`, `trip_rate_pct`, `boundary_push_out_rate_pct < 15%`), plus
+       the descriptive trend ratio
+       `retention_trend_ratio = (loss(pi_k) - loss(pi_{k+1})) / (loss(pi_k) - loss(Search(pi_k)))`.
+       IMPORTANT: `retention_trend_ratio` is a descriptive trend statistic, NOT standalone causal
+       proof that the student improvement came solely from search self-distillation (conclusive
+       causal attribution requires a matched-compute no-search / pure-RL / replay ablation).
+     - **(C) `vs_public_omniplan`**: Strictly protocol-gated apples-to-apples comparison against
+       live public `AIO M.2.30M.OmniPlan` (`M3rcyzzz/AIO1 @ 4eee8807456bc75cdd08a19050b1fedbe7ca795e`,
+       iter 1080 policy EMA, `AIOM2Controller`, CPU FP32 `amp=False`; `26.4990` on exact 720-step
+       `n_scale=1.0` `dev-linear-12x5`) or a protocol-matched `dev_diag_720` baseline JSON.
+       Shrunk (`n_scale != 1.0`), shortened (`steps != 720`), non-physical, calm, different-seed,
+       or multi-suite-averaged evaluations are NEVER compared against a single-suite constant.
+
+  4. **Blind-Control Attribution Boundaries (`dev-blind-12x5`)**:
+     - Flywheel evaluation on `dev-blind-12x5` executes cold-start unpaired control (no external
+       prehistory and no external probe schedule) and explicitly distinguishes three mechanisms:
+       (1) utilizing passive/existing history,
+       (2) utilizing externally provided excitation/probing, and
+       (3) self-initiated active probing verified via masked/swapped-response ablation.
 """
 from __future__ import annotations
 
@@ -96,9 +113,44 @@ DEFAULT_FAST_FLYWHEEL_SUITES: tuple[str, ...] = (
 )
 FULL_DEV_FLYWHEEL_SUITES: tuple[str, ...] = DEFAULT_SUITE_ORDER
 
-DEFAULT_HOLD_REF_LINEAR_12X5: float = 63.45
-DEFAULT_OMNIPLAN_REF_LINEAR_12X5: float = 44.77
+# Verified canonical `dev-linear-12x5` single-suite reference constants:
+#   Protocol: suite="dev-linear-12x5", seed=920720101, steps=720, n_scale=1.0 (n_units=16),
+#             units="physical", calm=False.
+#   - Hold (`hflash.control.baselines.Hold`): 63.4517
+#   - Live public `AIO M.2.30M.OmniPlan`:
+#       M3rcyzzz/AIO1 @ 4eee8807456bc75cdd08a19050b1fedbe7ca795e
+#       iter 1080 policy EMA (`AIOM2Controller`, CPU FP32 `amp=False`) -> 26.4990
+# STRICT GUARD: These single-suite constants are ONLY comparable when `ref_suite == "dev-linear-12x5"`,
+# `steps == 720`, `abs(n_scale - 1.0) < 1e-9`, `units == "physical"`, `calm == False`, and `seed == 920720101`.
+DEFAULT_HOLD_REF_LINEAR_12X5: float = 63.4517
+DEFAULT_OMNIPLAN_REF_LINEAR_12X5: float = 26.4990
 PRIMARY_REF_SUITE: str = "dev-linear-12x5"
+DEFAULT_REF_PROTOCOL_SEED_LINEAR_12X5: int = int(DEV_DIAG_SUITES[PRIMARY_REF_SUITE].seed)  # 920720101
+DEFAULT_REF_PROTOCOL_N_UNITS_LINEAR_12X5: int = int(DEV_DIAG_SUITES[PRIMARY_REF_SUITE].n_units)  # 16
+
+DEFAULT_HOLD_PROVENANCE: str = (
+    "Hold (hflash.control.baselines.Hold; dev-linear-12x5, seed=920720101, "
+    "steps=720, n_scale=1.0, units='physical', calm=False)"
+)
+DEFAULT_OMNIPLAN_PROVENANCE: str = (
+    "M3rcyzzz/AIO1 @ 4eee8807456bc75cdd08a19050b1fedbe7ca795e "
+    "(iter 1080 policy EMA, AIOM2Controller, CPU FP32 amp=False; "
+    "dev-linear-12x5, seed=920720101, steps=720, n_scale=1.0, units='physical', calm=False)"
+)
+
+DISTILLATION_ATTRIBUTION_CAVEAT: str = (
+    "retention_trend_ratio = (loss(pi_k) - loss(pi_{k+1})) / (loss(pi_k) - loss(Search(pi_k))) "
+    "is a descriptive trend ratio summarizing search-OFF student progress relative to the current "
+    "search gap; it is NOT standalone causal proof that the improvement came solely from "
+    "self-distillation (causal attribution requires a matched-compute no-search / pure-RL / replay ablation)."
+)
+BLIND_CONTROL_ATTRIBUTION_NOTE: str = (
+    "dev-blind-12x5 flywheel runs evaluate cold-start unpaired control without external prehistory "
+    "or external probe injection and must strictly distinguish three blind-control mechanisms: "
+    "(1) utilizing passive/existing history (e.g. real_history vs permuted_history handover), "
+    "(2) utilizing externally provided excitation/probing (allow_probe vs equal_budget_uninformative), "
+    "and (3) self-initiated active probing verified via masked/swapped-response ablation."
+)
 
 DEFAULT_MIN_RETENTION_RATIO: float = 0.20
 DEFAULT_MAX_BOUNDARY_PUSH_OUT_PCT: float = 15.0
@@ -137,6 +189,16 @@ def _quantile_finite(vals: Sequence[Optional[float]], q: float) -> Optional[floa
     hi = min(len(clean) - 1, lo + 1)
     frac = pos - float(lo)
     return clean[lo] * (1.0 - frac) + clean[hi] * frac
+
+
+def _worst_tail_mean_finite(vals: Sequence[Optional[float]], tail_frac: float = 0.10) -> Optional[float]:
+    """Mean of the worst (highest-loss) `tail_frac` fraction of finite values (at least 1)."""
+    clean = sorted(float(v) for v in vals if v is not None and math.isfinite(float(v)))
+    if not clean:
+        return None
+    k = max(1, int(math.ceil(max(1e-6, min(1.0, float(tail_frac))) * float(len(clean)))))
+    tail = clean[-k:]
+    return sum(tail) / float(len(tail))
 
 
 def _obs_to_2d_f64(val: Any, device: torch.device) -> torch.Tensor:
@@ -788,6 +850,7 @@ def _summarize_rollout_traces(
     a_post_t: torch.Tensor,
     alive_writable_t: torch.Tensor,
     elapsed_s: float,
+    calm: Optional[bool] = None,
     extra: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """Summarize rollout traces matching `dev_diag_720` + exact `#584` boundary/clip metrics."""
@@ -845,8 +908,10 @@ def _summarize_rollout_traces(
             "mean_loss": _clean_float(_mean_finite(u_losses)),
             "median_loss": _clean_float(_quantile_finite(u_losses, 0.5)),
             "p90_loss": _clean_float(_quantile_finite(u_losses, 0.9)),
+            "worst10_loss": _clean_float(_worst_tail_mean_finite(u_losses, 0.10)),
             "in_band_pct": _clean_float(_mean_finite(u_ibs)),
             "safe_rate_pct": _clean_float(100.0 * (1.0 - float(term_cnt) / float(max(n, 1)))),
+            "trip_rate_pct": _clean_float(100.0 * float(trip_cnt) / float(max(n, 1))),
             "terminated_units": int(term_cnt),
             "tripped_units": int(trip_cnt),
             "cmd_tv": _clean_float(_mean_finite(u_tvs)),
@@ -864,20 +929,26 @@ def _summarize_rollout_traces(
     fw = windows_out[full_label]
     lw = windows_out[w4_label]
 
+    suite_name = str(batch.meta.get("dev_diag_suite", "custom"))
+    raw_seed = batch.meta.get("dev_diag_seed")
     out: dict[str, Any] = {
         "mode": mode,
-        "suite": str(batch.meta.get("dev_diag_suite", "custom")),
+        "suite": suite_name,
         "n_units": n,
         "dims": list(batch.dims[:4]),
         "steps": int(steps),
         "units_mode": units,
+        "calm": bool(calm) if calm is not None else None,
+        "seed": int(raw_seed) if raw_seed is not None else None,
         "unpaired": bool(unpaired),
         "wired": bool(batch.wiring_spec is not None),
         "mean_loss": fw["mean_loss"],
         "median_loss": fw["median_loss"],
         "p90_loss": fw["p90_loss"],
+        "worst10_loss": fw["worst10_loss"],
         "in_band_pct": fw["in_band_pct"],
         "safe_rate_pct": fw["safe_rate_pct"],
+        "trip_rate_pct": fw["trip_rate_pct"],
         "terminated_units": fw["terminated_units"],
         "tripped_units": fw["tripped_units"],
         "cmd_tv": fw["cmd_tv"],
@@ -898,6 +969,8 @@ def _summarize_rollout_traces(
         "windows": windows_out,
         "elapsed_s": _clean_float(elapsed_s),
     }
+    if bool(unpaired) or suite_name == "dev-blind-12x5":
+        out["blind_attribution_note"] = BLIND_CONTROL_ATTRIBUTION_NOTE
     if extra:
         out.update(extra)
     return out
@@ -1066,6 +1139,7 @@ def eval_student_pure_neural(
         a_post_t=a_post_t,
         alive_writable_t=alive_writable_t,
         elapsed_s=time.perf_counter() - t0,
+        calm=calm,
         extra={
             "privileged": False,
             "controller_class": type(ctl).__name__,
@@ -1447,6 +1521,7 @@ def eval_search_augmented(
         a_post_t=a_post_t,
         alive_writable_t=alive_writable_t,
         elapsed_s=time.perf_counter() - t0,
+        calm=calm,
         extra={
             "search_used": True,
             "critic_used": critic is not None,
@@ -1469,14 +1544,240 @@ def eval_search_augmented(
 
 
 # ==============================================================================
-# Exact Three-Metric Flywheel Verdict Calculator
+# Verified Baseline JSON Loader & Strict Protocol-Matching Guard
+# ==============================================================================
+def _extract_dev_diag_suite_loss(sdata: Mapping[str, Any]) -> Optional[float]:
+    """Extract comparable full-horizon mean loss from one `dev_diag_720` suite entry.
+
+    For `dev-blind-12x5` (`kind == "blind_counterfactual"` / `"arms"`), uses the cold-start
+    `no_probe` arm because flywheel evaluation executes cold-start unpaired rollouts without
+    external prehistory or externally injected probes.
+    """
+    if not isinstance(sdata, Mapping):
+        return None
+    if sdata.get("kind") == "blind_counterfactual" or "arms" in sdata or "equal_budget_check" in sdata:
+        arms_top = sdata.get("arms")
+        if isinstance(arms_top, Mapping) and isinstance(arms_top.get("no_probe"), Mapping):
+            arm_np = arms_top["no_probe"]
+            val = arm_np.get("full_horizon_mean_loss")
+            if val is None:
+                wins = arm_np.get("windows")
+                full_lbl = str(arm_np.get("full_window_label") or "full")
+                if isinstance(wins, Mapping) and isinstance(wins.get(full_lbl), Mapping):
+                    val = wins[full_lbl].get("mean_loss")
+            return _clean_float(val)
+        ebc = sdata.get("equal_budget_check")
+        if isinstance(ebc, Mapping) and isinstance(ebc.get("arms"), Mapping):
+            arm_np = ebc["arms"].get("no_probe")
+            if isinstance(arm_np, Mapping):
+                return _clean_float(arm_np.get("full_horizon_mean_loss"))
+        return None
+
+    val = sdata.get("full_horizon_mean_loss")
+    if val is None:
+        val = sdata.get("mean_loss")
+    if val is None:
+        wins = sdata.get("windows")
+        full_lbl = str(sdata.get("full_window_label") or "full")
+        if isinstance(wins, Mapping) and isinstance(wins.get(full_lbl), Mapping):
+            val = wins[full_lbl].get("mean_loss")
+    return _clean_float(val)
+
+
+def _parse_single_dev_diag_baseline(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Parse one `aio-dev-720-diag/1.0` JSON payload into suite refs + exact protocol."""
+    cfg = payload.get("config") if isinstance(payload.get("config"), Mapping) else {}
+    suites_raw = payload.get("suites")
+    if not isinstance(suites_raw, Mapping) or not suites_raw:
+        raise ValueError("dev_diag_720 baseline JSON must contain a non-empty 'suites' mapping")
+
+    suite_refs: dict[str, float] = {}
+    seeds: dict[str, int] = {}
+    n_units_map: dict[str, int] = {}
+    steps_seen: Optional[int] = int(cfg["steps"]) if cfg.get("steps") is not None else None
+    units_seen: Optional[str] = str(cfg["units"]) if cfg.get("units") is not None else None
+    n_scale_seen: Optional[float] = float(cfg["n_scale"]) if cfg.get("n_scale") is not None else None
+    calm_seen: Optional[bool] = bool(cfg["calm"]) if cfg.get("calm") is not None else None
+
+    for sname, sdata in suites_raw.items():
+        if not isinstance(sdata, Mapping):
+            continue
+        loss_val = _extract_dev_diag_suite_loss(sdata)
+        if loss_val is not None:
+            suite_refs[str(sname)] = float(loss_val)
+        if sdata.get("seed") is not None:
+            seeds[str(sname)] = int(sdata["seed"])
+        if sdata.get("n_units") is not None:
+            n_units_map[str(sname)] = int(sdata["n_units"])
+        if steps_seen is None and sdata.get("steps") is not None:
+            steps_seen = int(sdata["steps"])
+        if units_seen is None and sdata.get("units_mode") is not None:
+            units_seen = str(sdata["units_mode"])
+
+    if not suite_refs:
+        raise ValueError("No finite per-suite mean losses found in dev_diag_720 baseline JSON")
+
+    ctl = payload.get("controller") if isinstance(payload.get("controller"), Mapping) else {}
+    ctl_name = str(ctl.get("name") or ctl.get("class") or "AIO M.2.30M.OmniPlan")
+    ctl_cls = str(ctl.get("class") or "")
+    ctl_src = ctl.get("source")
+    is_hold = ctl_cls.strip().lower() == "hold" or ctl_name.strip().lower() == "hold"
+    provenance = f"{ctl_name} ({ctl_src})" if ctl_src else ctl_name
+
+    protocol: dict[str, Any] = {
+        "suites": list(suite_refs.keys()),
+        "steps": steps_seen,
+        "n_scale": n_scale_seen,
+        "units": units_seen,
+        "calm": calm_seen,
+        "seeds": seeds,
+        "n_units": n_units_map,
+    }
+    return {
+        "suite_refs": suite_refs,
+        "protocol": protocol,
+        "label": ctl_name,
+        "provenance": provenance,
+        "is_hold": is_hold,
+    }
+
+
+def _extract_numeric_suite_map(mapping: Mapping[str, Any]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for k, v in mapping.items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+            out[str(k)] = float(v)
+    return out
+
+
+def load_baseline_references_from_json(
+    source: Union[str, Path, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Load verified per-suite baseline references + protocol metadata from a `dev_diag_720` JSON.
+
+    Supports:
+      1. A single `aio-dev-720-diag/1.0` report (auto-routes `Hold` vs OmniPlan/reference controller).
+      2. A combined bundle JSON with keys `"omniplan"` / `"hold"` (each either a `dev_diag_720`
+         report or a `{suite: loss}` dict) or `"omniplan_suite_refs"` / `"hold_suite_refs"` plus
+         optional `"protocol"`.
+      3. A flat `{suite_name: loss}` mapping (loaded as `omniplan_suite_refs`).
+    """
+    source_path: Optional[str] = None
+    if isinstance(source, (str, Path)):
+        p = Path(source).expanduser()
+        if not p.is_file():
+            raise FileNotFoundError(f"Baseline JSON file not found: {p}")
+        source_path = str(p)
+        payload = json.loads(p.read_text(encoding="utf-8"))
+    elif isinstance(source, Mapping):
+        payload = source
+    else:
+        raise TypeError(f"Expected path or Mapping for baseline JSON, got {type(source).__name__}")
+
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"Baseline JSON root must be an object/mapping, got {type(payload).__name__}")
+
+    out: dict[str, Any] = {
+        "omniplan_suite_refs": None,
+        "hold_suite_refs": None,
+        "omniplan_protocol": None,
+        "hold_protocol": None,
+        "omniplan_label": "AIO M.2.30M.OmniPlan",
+        "omniplan_provenance": None,
+        "hold_label": "Hold",
+        "hold_provenance": None,
+        "source_path": source_path,
+    }
+
+    # Case 1: Direct `dev_diag_720` report
+    if "suites" in payload and isinstance(payload.get("suites"), Mapping):
+        parsed = _parse_single_dev_diag_baseline(payload)
+        prov = parsed["provenance"]
+        if source_path:
+            prov = f"{prov} [baseline_json={source_path}]"
+        if parsed["is_hold"]:
+            out["hold_suite_refs"] = parsed["suite_refs"]
+            out["hold_protocol"] = parsed["protocol"]
+            out["hold_label"] = parsed["label"]
+            out["hold_provenance"] = prov
+        else:
+            out["omniplan_suite_refs"] = parsed["suite_refs"]
+            out["omniplan_protocol"] = parsed["protocol"]
+            out["omniplan_label"] = parsed["label"]
+            out["omniplan_provenance"] = prov
+        return out
+
+    # Case 2: Combined bundle JSON
+    shared_proto = dict(payload["protocol"]) if isinstance(payload.get("protocol"), Mapping) else None
+    handled_bundle = False
+    for side_key, refs_key in (("omniplan", "omniplan_suite_refs"), ("hold", "hold_suite_refs")):
+        entry = payload.get(side_key)
+        explicit_map = payload.get(refs_key)
+        if isinstance(entry, Mapping):
+            handled_bundle = True
+            if "suites" in entry and isinstance(entry.get("suites"), Mapping):
+                parsed = _parse_single_dev_diag_baseline(entry)
+                out[f"{side_key}_suite_refs"] = parsed["suite_refs"]
+                out[f"{side_key}_protocol"] = parsed["protocol"]
+                out[f"{side_key}_label"] = parsed["label"]
+                out[f"{side_key}_provenance"] = (
+                    f"{parsed['provenance']} [baseline_json={source_path}]"
+                    if source_path
+                    else parsed["provenance"]
+                )
+            else:
+                smap = _extract_numeric_suite_map(entry)
+                if smap:
+                    out[f"{side_key}_suite_refs"] = smap
+                    out[f"{side_key}_protocol"] = shared_proto
+                    if source_path:
+                        out[f"{side_key}_provenance"] = f"baseline_json={source_path}"
+        elif isinstance(explicit_map, Mapping):
+            handled_bundle = True
+            smap = _extract_numeric_suite_map(explicit_map)
+            if smap:
+                out[f"{side_key}_suite_refs"] = smap
+                out[f"{side_key}_protocol"] = shared_proto
+                if source_path:
+                    out[f"{side_key}_provenance"] = f"baseline_json={source_path}"
+
+    if handled_bundle:
+        if payload.get("omniplan_provenance"):
+            out["omniplan_provenance"] = str(payload["omniplan_provenance"])
+        if payload.get("omniplan_label"):
+            out["omniplan_label"] = str(payload["omniplan_label"])
+        if payload.get("hold_label"):
+            out["hold_label"] = str(payload["hold_label"])
+        return out
+
+    # Case 3: Flat `{suite_name: loss}` mapping
+    flat = _extract_numeric_suite_map(payload)
+    if flat:
+        out["omniplan_suite_refs"] = flat
+        out["omniplan_protocol"] = shared_proto
+        if source_path:
+            out["omniplan_provenance"] = f"baseline_json={source_path}"
+        return out
+
+    raise ValueError(
+        "Unrecognized baseline JSON format; expected an aio-dev-720-diag/1.0 report, "
+        "a {'omniplan': ..., 'hold': ...} bundle, or a {suite_name: loss} mapping"
+    )
+
+
+# ==============================================================================
+# Exact Three-Metric Flywheel Verdict & Separated Three-Verdict Calculator
 # ==============================================================================
 def _aggregate_suite_mode_metrics(suite_mode_dicts: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Equal-weight aggregate across DEV suites for one mode (`student` or `search`)."""
     keys = (
         "mean_loss",
+        "median_loss",
+        "p90_loss",
+        "worst10_loss",
         "in_band_pct",
         "safe_rate_pct",
+        "trip_rate_pct",
         "cmd_tv",
         "boundary_push_out_rate_pct",
         "boundary_push_out_rate_full_pct",
@@ -1523,21 +1824,36 @@ def _extract_round_summary(round_report: Mapping[str, Any], idx: int) -> dict[st
     if st_m.get("mean_loss") is None or se_m.get("mean_loss") is None:
         raise ValueError(f"Round report {idx} ({label!r}) is missing finite student/search 'mean_loss'")
 
-    ref_suite_used = "aggregate"
-    ref_student_loss = float(st_m["mean_loss"])
-    ref_search_loss = float(se_m["mean_loss"])
-    if isinstance(suites_map, Mapping) and PRIMARY_REF_SUITE in suites_map:
-        prim = suites_map[PRIMARY_REF_SUITE]
-        if (
-            isinstance(prim, Mapping)
-            and isinstance(prim.get("student"), Mapping)
-            and isinstance(prim.get("search"), Mapping)
-            and prim["student"].get("mean_loss") is not None
-            and prim["search"].get("mean_loss") is not None
-        ):
-            ref_suite_used = PRIMARY_REF_SUITE
-            ref_student_loss = float(prim["student"]["mean_loss"])
-            ref_search_loss = float(prim["search"]["mean_loss"])
+    suite_losses: dict[str, dict[str, float]] = {}
+    suite_raw: dict[str, Mapping[str, Any]] = {}
+    if isinstance(suites_map, Mapping):
+        for sname, sdict in suites_map.items():
+            if (
+                isinstance(sdict, Mapping)
+                and isinstance(sdict.get("student"), Mapping)
+                and isinstance(sdict.get("search"), Mapping)
+                and sdict["student"].get("mean_loss") is not None
+                and sdict["search"].get("mean_loss") is not None
+            ):
+                suite_losses[str(sname)] = {
+                    "student": float(sdict["student"]["mean_loss"]),
+                    "search": float(sdict["search"]["mean_loss"]),
+                }
+                suite_raw[str(sname)] = sdict
+
+    if PRIMARY_REF_SUITE in suite_losses:
+        ref_suite_used = PRIMARY_REF_SUITE
+        ref_student_loss = suite_losses[PRIMARY_REF_SUITE]["student"]
+        ref_search_loss = suite_losses[PRIMARY_REF_SUITE]["search"]
+    elif len(suite_losses) == 1:
+        sole = next(iter(suite_losses.keys()))
+        ref_suite_used = sole
+        ref_student_loss = suite_losses[sole]["student"]
+        ref_search_loss = suite_losses[sole]["search"]
+    else:
+        ref_suite_used = "aggregate"
+        ref_student_loss = float(st_m["mean_loss"])
+        ref_search_loss = float(se_m["mean_loss"])
 
     return {
         "round_idx": idx,
@@ -1545,28 +1861,679 @@ def _extract_round_summary(round_report: Mapping[str, Any], idx: int) -> dict[st
         "checkpoint_step": ckpt_step,
         "student": st_m,
         "search": se_m,
+        "suite_losses": suite_losses,
+        "suite_raw": suite_raw,
+        "protocol": round_report.get("protocol") if isinstance(round_report.get("protocol"), Mapping) else None,
         "ref_suite": ref_suite_used,
         "ref_student_loss": ref_student_loss,
         "ref_search_loss": ref_search_loss,
     }
 
 
-def _resolve_ref_value(
-    ref: Optional[Union[float, Mapping[str, float]]],
-    *,
-    default_linear_12x5: float,
+def _extract_suite_eval_protocol(
+    rd: Mapping[str, Any],
+    suite_name: Optional[str],
+    eval_protocol: Optional[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Assemble effective protocol fields (`steps, n_scale, n_units, units, calm, seed`) for one suite."""
+    sources: list[Mapping[str, Any]] = []
+    if isinstance(eval_protocol, Mapping):
+        sources.append(eval_protocol)
+    if isinstance(rd.get("protocol"), Mapping):
+        sources.append(rd["protocol"])
+    suite_raw = rd.get("suite_raw")
+    if suite_name is not None and isinstance(suite_raw, Mapping) and suite_name in suite_raw:
+        sdict = suite_raw[suite_name]
+        if isinstance(sdict.get("student"), Mapping):
+            sources.append(sdict["student"])
+        if isinstance(sdict.get("search"), Mapping):
+            sources.append(sdict["search"])
+    if isinstance(rd.get("student"), Mapping):
+        sources.append(rd["student"])
+
+    def _first(keys: Sequence[str]) -> Any:
+        for src in sources:
+            for k in keys:
+                if k in src and src[k] is not None:
+                    return src[k]
+        return None
+
+    steps_raw = _first(("steps",))
+    steps_val = int(steps_raw) if steps_raw is not None else None
+
+    units_raw = _first(("units", "units_mode"))
+    units_val = str(units_raw) if units_raw is not None else None
+
+    calm_raw = _first(("calm",))
+    calm_val = bool(calm_raw) if calm_raw is not None else None
+
+    n_units_val: Optional[int] = None
+    for src in sources:
+        nu_map = src.get("n_units")
+        if isinstance(nu_map, Mapping) and suite_name is not None and nu_map.get(suite_name) is not None:
+            n_units_val = int(nu_map[suite_name])
+            break
+        if isinstance(nu_map, (int, float)) and not isinstance(nu_map, bool):
+            n_units_val = int(nu_map)
+            break
+
+    n_scale_raw = _first(("n_scale",))
+    n_scale_val: Optional[float] = float(n_scale_raw) if n_scale_raw is not None else None
+    if n_scale_val is None and n_units_val is not None and suite_name in DEV_DIAG_SUITES:
+        base_n = int(DEV_DIAG_SUITES[suite_name].n_units)
+        if base_n > 0:
+            n_scale_val = float(n_units_val) / float(base_n)
+
+    seed_val: Optional[int] = None
+    for src in sources:
+        sd_map = src.get("seeds")
+        if isinstance(sd_map, Mapping) and suite_name is not None and sd_map.get(suite_name) is not None:
+            seed_val = int(sd_map[suite_name])
+            break
+        sd_scalar = src.get("seed")
+        if isinstance(sd_scalar, (int, float)) and not isinstance(sd_scalar, bool):
+            seed_val = int(sd_scalar)
+            break
+
+    return {
+        "suite": suite_name,
+        "steps": steps_val,
+        "n_scale": _clean_float(n_scale_val),
+        "n_units": n_units_val,
+        "units": units_val,
+        "calm": calm_val,
+        "seed": seed_val,
+    }
+
+
+def _check_canonical_linear_12x5_protocol(
     suite_name: str,
-) -> float:
-    if ref is None:
-        return float(default_linear_12x5)
-    if isinstance(ref, Mapping):
-        if suite_name in ref and ref[suite_name] is not None:
-            return float(ref[suite_name])
-        if PRIMARY_REF_SUITE in ref and ref[PRIMARY_REF_SUITE] is not None:
-            return float(ref[PRIMARY_REF_SUITE])
-        vals = [float(v) for v in ref.values() if v is not None and math.isfinite(float(v))]
-        return (sum(vals) / float(len(vals))) if vals else float(default_linear_12x5)
-    return float(ref)
+    proto: Mapping[str, Any],
+) -> tuple[bool, list[str]]:
+    """Strict guard for comparing against canonical single-suite `dev-linear-12x5` constants."""
+    mismatches: list[str] = []
+    if suite_name != PRIMARY_REF_SUITE:
+        mismatches.append(
+            f"ref_suite={suite_name!r} != {PRIMARY_REF_SUITE!r} "
+            "(cannot compare non-linear suite or multi-suite average against a single-suite constant)"
+        )
+    steps_v = proto.get("steps")
+    if steps_v is None:
+        mismatches.append(f"steps unknown (required {DEFAULT_STEPS})")
+    elif int(steps_v) != DEFAULT_STEPS:
+        mismatches.append(f"steps={int(steps_v)} != {DEFAULT_STEPS}")
+
+    n_scale_v = proto.get("n_scale")
+    if n_scale_v is None:
+        mismatches.append("n_scale unknown (required 1.0)")
+    elif abs(float(n_scale_v) - 1.0) >= 1e-9:
+        mismatches.append(f"n_scale={float(n_scale_v):g} != 1.0")
+
+    n_units_v = proto.get("n_units")
+    if suite_name == PRIMARY_REF_SUITE and n_units_v is not None and int(n_units_v) != DEFAULT_REF_PROTOCOL_N_UNITS_LINEAR_12X5:
+        mismatches.append(f"n_units={int(n_units_v)} != {DEFAULT_REF_PROTOCOL_N_UNITS_LINEAR_12X5}")
+
+    units_v = proto.get("units")
+    if units_v is None:
+        mismatches.append("units unknown (required 'physical')")
+    elif str(units_v) != "physical":
+        mismatches.append(f"units={units_v!r} != 'physical'")
+
+    calm_v = proto.get("calm")
+    if calm_v is None:
+        mismatches.append("calm unknown (required False)")
+    elif bool(calm_v) is not False:
+        mismatches.append("calm=True != False")
+
+    seed_v = proto.get("seed")
+    if seed_v is not None and int(seed_v) != DEFAULT_REF_PROTOCOL_SEED_LINEAR_12X5:
+        mismatches.append(f"seed={int(seed_v)} != {DEFAULT_REF_PROTOCOL_SEED_LINEAR_12X5}")
+
+    return len(mismatches) == 0, mismatches
+
+
+def _extract_baseline_suite_protocol(
+    suite_name: str,
+    base_proto: Mapping[str, Any],
+) -> dict[str, Any]:
+    steps_v = int(base_proto["steps"]) if base_proto.get("steps") is not None else None
+    units_v = (
+        str(base_proto["units"])
+        if base_proto.get("units") is not None
+        else (str(base_proto["units_mode"]) if base_proto.get("units_mode") is not None else None)
+    )
+    calm_v = bool(base_proto["calm"]) if base_proto.get("calm") is not None else None
+
+    nu_raw = base_proto.get("n_units")
+    if isinstance(nu_raw, Mapping):
+        n_units_v = int(nu_raw[suite_name]) if nu_raw.get(suite_name) is not None else None
+    elif isinstance(nu_raw, (int, float)) and not isinstance(nu_raw, bool):
+        n_units_v = int(nu_raw)
+    else:
+        n_units_v = None
+
+    n_scale_v = float(base_proto["n_scale"]) if base_proto.get("n_scale") is not None else None
+    if n_scale_v is None and n_units_v is not None and suite_name in DEV_DIAG_SUITES:
+        base_n = int(DEV_DIAG_SUITES[suite_name].n_units)
+        if base_n > 0:
+            n_scale_v = float(n_units_v) / float(base_n)
+
+    sd_raw = base_proto.get("seeds")
+    if isinstance(sd_raw, Mapping) and sd_raw.get(suite_name) is not None:
+        seed_v: Optional[int] = int(sd_raw[suite_name])
+    elif isinstance(base_proto.get("seed"), (int, float)) and not isinstance(base_proto.get("seed"), bool):
+        seed_v = int(base_proto["seed"])
+    else:
+        seed_v = None
+
+    return {
+        "steps": steps_v,
+        "n_scale": _clean_float(n_scale_v),
+        "n_units": n_units_v,
+        "units": units_v,
+        "calm": calm_v,
+        "seed": seed_v,
+    }
+
+
+def _check_protocol_match_vs_baseline(
+    suite_name: str,
+    eval_p: Mapping[str, Any],
+    base_proto: Mapping[str, Any],
+) -> tuple[bool, list[str]]:
+    """Verify exact apples-to-apples protocol match between flywheel eval and a baseline JSON."""
+    bp = _extract_baseline_suite_protocol(suite_name, base_proto)
+    mismatches: list[str] = []
+
+    if bp["steps"] is not None:
+        if eval_p.get("steps") is None:
+            mismatches.append(f"eval steps unknown vs baseline steps={bp['steps']}")
+        elif int(eval_p["steps"]) != int(bp["steps"]):
+            mismatches.append(f"steps={int(eval_p['steps'])} != baseline steps={int(bp['steps'])}")
+
+    if bp["n_scale"] is not None:
+        if eval_p.get("n_scale") is None:
+            mismatches.append(f"eval n_scale unknown vs baseline n_scale={bp['n_scale']:g}")
+        elif abs(float(eval_p["n_scale"]) - float(bp["n_scale"])) >= 1e-9:
+            mismatches.append(
+                f"n_scale={float(eval_p['n_scale']):g} != baseline n_scale={float(bp['n_scale']):g}"
+            )
+
+    if bp["n_units"] is not None and eval_p.get("n_units") is not None:
+        if int(eval_p["n_units"]) != int(bp["n_units"]):
+            mismatches.append(f"n_units={int(eval_p['n_units'])} != baseline n_units={int(bp['n_units'])}")
+
+    if bp["units"] is not None:
+        if eval_p.get("units") is None:
+            mismatches.append(f"eval units unknown vs baseline units={bp['units']!r}")
+        elif str(eval_p["units"]) != str(bp["units"]):
+            mismatches.append(f"units={eval_p['units']!r} != baseline units={bp['units']!r}")
+
+    if bp["calm"] is not None:
+        if eval_p.get("calm") is None:
+            mismatches.append(f"eval calm unknown vs baseline calm={bp['calm']}")
+        elif bool(eval_p["calm"]) != bool(bp["calm"]):
+            mismatches.append(f"calm={bool(eval_p['calm'])} != baseline calm={bool(bp['calm'])}")
+
+    if bp["seed"] is not None and eval_p.get("seed") is not None:
+        if int(eval_p["seed"]) != int(bp["seed"]):
+            mismatches.append(f"seed={int(eval_p['seed'])} != baseline seed={int(bp['seed'])}")
+
+    return len(mismatches) == 0, mismatches
+
+
+def _evaluate_baseline_side_for_round(
+    *,
+    side_name: Literal["omniplan", "hold"],
+    default_linear_12x5: float,
+    default_provenance: str,
+    scalar_or_map_ref: Optional[Union[float, Mapping[str, float]]],
+    suite_refs: Optional[Mapping[str, float]],
+    base_protocol: Optional[Mapping[str, Any]],
+    provenance_override: Optional[str],
+    rd: Mapping[str, Any],
+    eval_protocol: Optional[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Evaluate one baseline side (`omniplan` or `hold`) with strict protocol-matching guards."""
+    suite_losses: Mapping[str, Mapping[str, float]] = rd["suite_losses"]
+    agg_st = float(rd["student"]["mean_loss"])
+    agg_se = float(rd["search"]["mean_loss"])
+
+    merged_suite_refs: Optional[dict[str, float]] = None
+    if isinstance(scalar_or_map_ref, Mapping) or suite_refs is not None:
+        merged_suite_refs = {}
+        if isinstance(scalar_or_map_ref, Mapping):
+            for k, v in scalar_or_map_ref.items():
+                if v is not None and math.isfinite(float(v)):
+                    merged_suite_refs[str(k)] = float(v)
+        if suite_refs is not None:
+            for k, v in suite_refs.items():
+                if v is not None and math.isfinite(float(v)):
+                    merged_suite_refs[str(k)] = float(v)
+
+    scalar_override: Optional[float] = (
+        float(scalar_or_map_ref)
+        if (scalar_or_map_ref is not None and not isinstance(scalar_or_map_ref, Mapping))
+        else None
+    )
+
+    per_suite: dict[str, dict[str, Any]] = {}
+    matched_suites: list[str] = []
+    unmatched_suites: list[str] = []
+
+    # Check canonical 720-step dev-linear-12x5 status regardless of ref source for full transparency
+    canon_suite_target = PRIMARY_REF_SUITE if PRIMARY_REF_SUITE in suite_losses else str(rd["ref_suite"])
+    canon_eval_p = _extract_suite_eval_protocol(rd, canon_suite_target, eval_protocol)
+    canonical_720_ok, canonical_mismatches = _check_canonical_linear_12x5_protocol(
+        canon_suite_target, canon_eval_p
+    )
+
+    # ------------------------------------------------------------------
+    # Mode 1: Per-suite baseline refs (`--baseline-json` or `*_suite_refs`)
+    # ------------------------------------------------------------------
+    if merged_suite_refs is not None:
+        ref_source = "baseline_json" if base_protocol is not None else "explicit_suite_refs"
+        provenance = provenance_override or (
+            f"verified {ref_source}" if base_protocol is not None else f"user-supplied {side_name}_suite_refs"
+        )
+        all_reasons: list[str] = []
+        if not suite_losses:
+            return {
+                "ref_source": ref_source,
+                "provenance": provenance,
+                "ref_suite": str(rd["ref_suite"]),
+                "matched_suites": [],
+                "unmatched_suites": [],
+                "protocol_exact_match": False,
+                "canonical_720_protocol_match": canonical_720_ok,
+                "explicit_override_used": False,
+                "comparable": False,
+                "incomparable_reason": (
+                    f"{ref_source} requires per-suite losses in round report to match apples-to-apples"
+                ),
+                "ref_val": None,
+                "student_loss_ref_suite": None,
+                "search_loss_ref_suite": None,
+                "student_delta": None,
+                "student_gain_pct": None,
+                "search_delta": None,
+                "student_beats": None,
+                "search_beats": None,
+                "per_suite": {},
+            }
+
+        for sname, sl in suite_losses.items():
+            st_s = float(sl["student"])
+            se_s = float(sl["search"])
+            ref_s = merged_suite_refs.get(sname)
+            if ref_s is None:
+                reason_s = f"suite {sname!r} not present in {side_name} {ref_source}"
+                unmatched_suites.append(sname)
+                all_reasons.append(reason_s)
+                per_suite[sname] = {
+                    "ref": None,
+                    "student_loss": _clean_float(st_s),
+                    "search_loss": _clean_float(se_s),
+                    "protocol_exact_match": False,
+                    "comparable": False,
+                    "incomparable_reason": reason_s,
+                    "student_delta": None,
+                    "student_gain_pct": None,
+                    "search_delta": None,
+                    "student_beats": None,
+                    "search_beats": None,
+                }
+                continue
+
+            if base_protocol is not None:
+                eval_p_s = _extract_suite_eval_protocol(rd, sname, eval_protocol)
+                ok_s, mism_s = _check_protocol_match_vs_baseline(sname, eval_p_s, base_protocol)
+            else:
+                ok_s, mism_s = True, []
+
+            if ok_s:
+                matched_suites.append(sname)
+                per_suite[sname] = {
+                    "ref": _clean_float(ref_s),
+                    "student_loss": _clean_float(st_s),
+                    "search_loss": _clean_float(se_s),
+                    "protocol_exact_match": True,
+                    "comparable": True,
+                    "incomparable_reason": None,
+                    "student_delta": _clean_float(st_s - ref_s),
+                    "student_gain_pct": _clean_float(100.0 * (ref_s - st_s) / max(ref_s, 1e-6)),
+                    "search_delta": _clean_float(se_s - ref_s),
+                    "student_beats": bool(st_s < ref_s),
+                    "search_beats": bool(se_s < ref_s),
+                }
+            else:
+                reason_s = f"suite {sname!r} protocol mismatch vs {side_name} baseline JSON: " + "; ".join(mism_s)
+                unmatched_suites.append(sname)
+                all_reasons.append(reason_s)
+                per_suite[sname] = {
+                    "ref": _clean_float(ref_s),
+                    "student_loss": _clean_float(st_s),
+                    "search_loss": _clean_float(se_s),
+                    "protocol_exact_match": False,
+                    "comparable": False,
+                    "incomparable_reason": reason_s,
+                    "student_delta": None,
+                    "student_gain_pct": None,
+                    "search_delta": None,
+                    "student_beats": None,
+                    "search_beats": None,
+                }
+
+        if matched_suites:
+            ref_suite_lbl = (
+                matched_suites[0]
+                if len(matched_suites) == 1
+                else f"matched_suites_mean({len(matched_suites)})"
+            )
+            ref_mean = sum(float(merged_suite_refs[s]) for s in matched_suites) / float(len(matched_suites))
+            st_mean = sum(float(suite_losses[s]["student"]) for s in matched_suites) / float(len(matched_suites))
+            se_mean = sum(float(suite_losses[s]["search"]) for s in matched_suites) / float(len(matched_suites))
+            return {
+                "ref_source": ref_source,
+                "provenance": provenance,
+                "ref_suite": ref_suite_lbl,
+                "matched_suites": matched_suites,
+                "unmatched_suites": unmatched_suites,
+                "protocol_exact_match": True,
+                "canonical_720_protocol_match": canonical_720_ok,
+                "explicit_override_used": False,
+                "comparable": True,
+                "incomparable_reason": None,
+                "ref_val": _clean_float(ref_mean),
+                "student_loss_ref_suite": _clean_float(st_mean),
+                "search_loss_ref_suite": _clean_float(se_mean),
+                "student_delta": _clean_float(st_mean - ref_mean),
+                "student_gain_pct": _clean_float(100.0 * (ref_mean - st_mean) / max(ref_mean, 1e-6)),
+                "search_delta": _clean_float(se_mean - ref_mean),
+                "student_beats": bool(st_mean < ref_mean),
+                "search_beats": bool(se_mean < ref_mean),
+                "per_suite": per_suite,
+            }
+
+        return {
+            "ref_source": ref_source,
+            "provenance": provenance,
+            "ref_suite": str(rd["ref_suite"]),
+            "matched_suites": [],
+            "unmatched_suites": unmatched_suites,
+            "protocol_exact_match": False,
+            "canonical_720_protocol_match": canonical_720_ok,
+            "explicit_override_used": False,
+            "comparable": False,
+            "incomparable_reason": "; ".join(all_reasons) if all_reasons else f"no suites matched {ref_source}",
+            "ref_val": None,
+            "student_loss_ref_suite": _clean_float(rd["ref_student_loss"]),
+            "search_loss_ref_suite": _clean_float(rd["ref_search_loss"]),
+            "student_delta": None,
+            "student_gain_pct": None,
+            "search_delta": None,
+            "student_beats": None,
+            "search_beats": None,
+            "per_suite": per_suite,
+        }
+
+    # ------------------------------------------------------------------
+    # Mode 2: Explicit user-calibrated scalar override (`--omniplan-ref` / `--hold-ref`)
+    # ------------------------------------------------------------------
+    if scalar_override is not None:
+        ref_source = "explicit_scalar_override"
+        provenance = provenance_override or f"user-calibrated scalar override ({side_name}_ref={scalar_override:.4f})"
+        target_suite: Optional[str]
+        if PRIMARY_REF_SUITE in suite_losses:
+            target_suite = PRIMARY_REF_SUITE
+        elif len(suite_losses) == 1:
+            target_suite = next(iter(suite_losses.keys()))
+        elif len(suite_losses) == 0 and int(rd["student"].get("n_suites") or 1) <= 1:
+            target_suite = "aggregate"
+        else:
+            target_suite = None
+
+        if target_suite is None:
+            reason = (
+                f"scalar {side_name}_ref ({scalar_override:.4f}) cannot be compared against multi-suite "
+                f"aggregate ({list(suite_losses.keys())}); pass {side_name}_suite_refs or --baseline-json"
+            )
+            for sname, sl in suite_losses.items():
+                unmatched_suites.append(sname)
+                per_suite[sname] = {
+                    "ref": None,
+                    "student_loss": _clean_float(sl["student"]),
+                    "search_loss": _clean_float(sl["search"]),
+                    "protocol_exact_match": False,
+                    "comparable": False,
+                    "incomparable_reason": reason,
+                    "student_delta": None,
+                    "student_gain_pct": None,
+                    "search_delta": None,
+                    "student_beats": None,
+                    "search_beats": None,
+                }
+            return {
+                "ref_source": ref_source,
+                "provenance": provenance,
+                "ref_suite": "aggregate",
+                "matched_suites": [],
+                "unmatched_suites": unmatched_suites,
+                "protocol_exact_match": False,
+                "canonical_720_protocol_match": False,
+                "explicit_override_used": True,
+                "comparable": False,
+                "incomparable_reason": reason,
+                "ref_val": _clean_float(scalar_override),
+                "student_loss_ref_suite": _clean_float(agg_st),
+                "search_loss_ref_suite": _clean_float(agg_se),
+                "student_delta": None,
+                "student_gain_pct": None,
+                "search_delta": None,
+                "student_beats": None,
+                "search_beats": None,
+                "per_suite": per_suite,
+            }
+
+        st_t = float(suite_losses[target_suite]["student"]) if target_suite in suite_losses else agg_st
+        se_t = float(suite_losses[target_suite]["search"]) if target_suite in suite_losses else agg_se
+        for sname, sl in suite_losses.items():
+            if sname == target_suite:
+                matched_suites.append(sname)
+                per_suite[sname] = {
+                    "ref": _clean_float(scalar_override),
+                    "student_loss": _clean_float(sl["student"]),
+                    "search_loss": _clean_float(sl["search"]),
+                    "protocol_exact_match": canonical_720_ok if sname == PRIMARY_REF_SUITE else False,
+                    "comparable": True,
+                    "incomparable_reason": None,
+                    "student_delta": _clean_float(sl["student"] - scalar_override),
+                    "student_gain_pct": _clean_float(
+                        100.0 * (scalar_override - sl["student"]) / max(scalar_override, 1e-6)
+                    ),
+                    "search_delta": _clean_float(sl["search"] - scalar_override),
+                    "student_beats": bool(sl["student"] < scalar_override),
+                    "search_beats": bool(sl["search"] < scalar_override),
+                }
+            else:
+                unmatched_suites.append(sname)
+                per_suite[sname] = {
+                    "ref": None,
+                    "student_loss": _clean_float(sl["student"]),
+                    "search_loss": _clean_float(sl["search"]),
+                    "protocol_exact_match": False,
+                    "comparable": False,
+                    "incomparable_reason": (
+                        f"scalar {side_name}_ref applies only to {target_suite!r}; "
+                        f"pass {side_name}_suite_refs or --baseline-json for {sname!r}"
+                    ),
+                    "student_delta": None,
+                    "student_gain_pct": None,
+                    "search_delta": None,
+                    "student_beats": None,
+                    "search_beats": None,
+                }
+        return {
+            "ref_source": ref_source,
+            "provenance": provenance,
+            "ref_suite": target_suite,
+            "matched_suites": matched_suites if matched_suites else ([target_suite] if target_suite != "aggregate" else []),
+            "unmatched_suites": unmatched_suites,
+            "protocol_exact_match": canonical_720_ok if target_suite == PRIMARY_REF_SUITE else False,
+            "canonical_720_protocol_match": canonical_720_ok,
+            "explicit_override_used": True,
+            "comparable": True,
+            "incomparable_reason": None,
+            "ref_val": _clean_float(scalar_override),
+            "student_loss_ref_suite": _clean_float(st_t),
+            "search_loss_ref_suite": _clean_float(se_t),
+            "student_delta": _clean_float(st_t - scalar_override),
+            "student_gain_pct": _clean_float(100.0 * (scalar_override - st_t) / max(scalar_override, 1e-6)),
+            "search_delta": _clean_float(se_t - scalar_override),
+            "student_beats": bool(st_t < scalar_override),
+            "search_beats": bool(se_t < scalar_override),
+            "per_suite": per_suite,
+        }
+
+    # ------------------------------------------------------------------
+    # Mode 3: Default single-suite canonical constant (`dev-linear-12x5`, 720, n_scale=1.0)
+    # ------------------------------------------------------------------
+    ref_source = "default_linear_12x5_constant"
+    provenance = provenance_override or default_provenance
+    ref_const = float(default_linear_12x5)
+
+    for sname, sl in suite_losses.items():
+        st_s = float(sl["student"])
+        se_s = float(sl["search"])
+        eval_p_s = _extract_suite_eval_protocol(rd, sname, eval_protocol)
+        ok_s, mism_s = _check_canonical_linear_12x5_protocol(sname, eval_p_s)
+        if ok_s:
+            matched_suites.append(sname)
+            per_suite[sname] = {
+                "ref": _clean_float(ref_const),
+                "student_loss": _clean_float(st_s),
+                "search_loss": _clean_float(se_s),
+                "protocol_exact_match": True,
+                "comparable": True,
+                "incomparable_reason": None,
+                "student_delta": _clean_float(st_s - ref_const),
+                "student_gain_pct": _clean_float(100.0 * (ref_const - st_s) / max(ref_const, 1e-6)),
+                "search_delta": _clean_float(se_s - ref_const),
+                "student_beats": bool(st_s < ref_const),
+                "search_beats": bool(se_s < ref_const),
+            }
+        else:
+            unmatched_suites.append(sname)
+            reason_s = (
+                f"default {side_name} constant ({ref_const:.4f} on {PRIMARY_REF_SUITE}) incomparable: "
+                + "; ".join(mism_s)
+            )
+            per_suite[sname] = {
+                "ref": _clean_float(ref_const) if sname == PRIMARY_REF_SUITE else None,
+                "student_loss": _clean_float(st_s),
+                "search_loss": _clean_float(se_s),
+                "protocol_exact_match": False,
+                "comparable": False,
+                "incomparable_reason": reason_s,
+                "student_delta": None,
+                "student_gain_pct": None,
+                "search_delta": None,
+                "student_beats": None,
+                "search_beats": None,
+            }
+
+    if canonical_720_ok and PRIMARY_REF_SUITE in suite_losses:
+        st_p = float(suite_losses[PRIMARY_REF_SUITE]["student"])
+        se_p = float(suite_losses[PRIMARY_REF_SUITE]["search"])
+        return {
+            "ref_source": ref_source,
+            "provenance": provenance,
+            "ref_suite": PRIMARY_REF_SUITE,
+            "matched_suites": matched_suites,
+            "unmatched_suites": unmatched_suites,
+            "protocol_exact_match": True,
+            "canonical_720_protocol_match": True,
+            "explicit_override_used": False,
+            "comparable": True,
+            "incomparable_reason": None,
+            "ref_val": _clean_float(ref_const),
+            "student_loss_ref_suite": _clean_float(st_p),
+            "search_loss_ref_suite": _clean_float(se_p),
+            "student_delta": _clean_float(st_p - ref_const),
+            "student_gain_pct": _clean_float(100.0 * (ref_const - st_p) / max(ref_const, 1e-6)),
+            "search_delta": _clean_float(se_p - ref_const),
+            "student_beats": bool(st_p < ref_const),
+            "search_beats": bool(se_p < ref_const),
+            "per_suite": per_suite,
+        }
+
+    incomp_reason = (
+        f"default {side_name} constant ({ref_const:.4f} on {PRIMARY_REF_SUITE} @ "
+        f"steps=720, n_scale=1.0, units='physical', calm=False, seed={DEFAULT_REF_PROTOCOL_SEED_LINEAR_12X5}) "
+        f"is incomparable: {'; '.join(canonical_mismatches)}"
+    )
+    return {
+        "ref_source": ref_source,
+        "provenance": provenance,
+        "ref_suite": canon_suite_target,
+        "matched_suites": [],
+        "unmatched_suites": unmatched_suites,
+        "protocol_exact_match": False,
+        "canonical_720_protocol_match": False,
+        "explicit_override_used": False,
+        "comparable": False,
+        "incomparable_reason": incomp_reason,
+        "ref_val": _clean_float(ref_const),
+        "student_loss_ref_suite": _clean_float(rd["ref_student_loss"]),
+        "search_loss_ref_suite": _clean_float(rd["ref_search_loss"]),
+        "student_delta": None,
+        "student_gain_pct": None,
+        "search_delta": None,
+        "student_beats": None,
+        "search_beats": None,
+        "per_suite": per_suite,
+    }
+
+
+def _merge_per_suite_references(
+    omni_side: Mapping[str, Any],
+    hold_side: Mapping[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """Combine OmniPlan and Hold per-suite reference entries into one clean per-suite map."""
+    o_ps: Mapping[str, Mapping[str, Any]] = omni_side.get("per_suite") or {}
+    h_ps: Mapping[str, Mapping[str, Any]] = hold_side.get("per_suite") or {}
+    suites_ordered: list[str] = list(o_ps.keys())
+    for s in h_ps.keys():
+        if s not in suites_ordered:
+            suites_ordered.append(s)
+
+    merged: dict[str, dict[str, Any]] = {}
+    for s in suites_ordered:
+        oe = o_ps.get(s) or {}
+        he = h_ps.get(s) or {}
+        merged[s] = {
+            "suite": s,
+            "student_loss": oe.get("student_loss", he.get("student_loss")),
+            "search_loss": oe.get("search_loss", he.get("search_loss")),
+            "protocol_exact_match": bool(oe.get("protocol_exact_match", False)),
+            "incomparable_reason": oe.get("incomparable_reason"),
+            "omniplan_ref": oe.get("ref"),
+            "omniplan_comparable": bool(oe.get("comparable", False)),
+            "student_vs_omniplan_delta": oe.get("student_delta"),
+            "student_vs_omniplan_gain_pct": oe.get("student_gain_pct"),
+            "search_vs_omniplan_delta": oe.get("search_delta"),
+            "student_beats_omniplan": oe.get("student_beats"),
+            "search_beats_omniplan": oe.get("search_beats"),
+            "hold_ref": he.get("ref"),
+            "hold_comparable": bool(he.get("comparable", False)),
+            "hold_incomparable_reason": he.get("incomparable_reason"),
+            "student_vs_hold_delta": he.get("student_delta"),
+            "student_vs_hold_gain_pct": he.get("student_gain_pct"),
+            "search_vs_hold_delta": he.get("search_delta"),
+            "student_beats_hold": he.get("student_beats"),
+            "search_beats_hold": he.get("search_beats"),
+        }
+    return merged
 
 
 def compute_flywheel_verdict(
@@ -1574,16 +2541,49 @@ def compute_flywheel_verdict(
     hold_ref: Optional[Union[float, Mapping[str, float]]] = None,
     omniplan_ref: Optional[Union[float, Mapping[str, float]]] = None,
     *,
+    hold_suite_refs: Optional[Mapping[str, float]] = None,
+    omniplan_suite_refs: Optional[Mapping[str, float]] = None,
+    baseline_protocol: Optional[Mapping[str, Any]] = None,
+    hold_baseline_protocol: Optional[Mapping[str, Any]] = None,
+    eval_protocol: Optional[Mapping[str, Any]] = None,
+    omniplan_label: str = "AIO M.2.30M.OmniPlan",
+    omniplan_provenance: Optional[str] = None,
+    hold_label: str = "Hold",
+    hold_provenance: Optional[str] = None,
     min_retention_ratio: float = DEFAULT_MIN_RETENTION_RATIO,
     max_boundary_push_out_pct: float = DEFAULT_MAX_BOUNDARY_PUSH_OUT_PCT,
 ) -> dict[str, Any]:
-    """Compute the exact Phase-1 Three-Metric Flywheel Gate verdict across rounds `r0 .. r_last`.
+    """Compute the Phase-1 Flywheel Verdict with THREE cleanly separated verdicts across `r0 .. r_last`.
+
+    Separates:
+      (A) `verdicts.search_improves_control`:
+          Whether causal fork search strictly improves over the current policy without safe-rate
+          regression under unseen future disturbances (`freeze_at(k)` + `resample_future_disturbances=True`).
+      (B) `verdicts.student_independent_progress`:
+          Search-OFF student progression across rounds (loss, worst-10% tail, trip rate, boundary
+          push-out) plus descriptive `retention_trend_ratio = (loss(pi_k) - loss(pi_{k+1})) /
+          (loss(pi_k) - loss(Search(pi_k)))`. NOTE: `retention_trend_ratio` is a descriptive trend
+          ratio and is NOT standalone causal proof that the improvement came solely from
+          self-distillation (see `attribution_caveat`).
+      (C) `verdicts.vs_public_omniplan`:
+          Strictly protocol-gated apples-to-apples comparison against live public
+          `AIO M.2.30M.OmniPlan` (`M3rcyzzz/AIO1 @ 4eee8807456bc75cdd08a19050b1fedbe7ca795e`,
+          `26.4990` on exact 720-step `n_scale=1.0` `dev-linear-12x5`) or a protocol-matched
+          `dev_diag_720` baseline JSON. Never emits `student_beats_omniplan=True` on shrunk,
+          shortened, non-physical, calm, different-seed, or mismatched multi-suite evaluations.
 
     Args:
         round_reports: Ordered sequence of per-round evaluation dicts (`r0, r1, ..., r_last`).
-        hold_ref: Optional Hold baseline loss (scalar or `{suite: loss}`; default `63.45` on `dev-linear-12x5`).
-        omniplan_ref: Optional `AIO M.2.30M.OmniPlan` baseline loss (default `44.77` on `dev-linear-12x5`).
-        min_retention_ratio: Minimum distillation retention ratio (default `0.20`, i.e., `20%`).
+        hold_ref: Optional Hold baseline loss (calibrated scalar or `{suite: loss}`; omit for canonical
+            `63.4517` on exact 720-step `dev-linear-12x5` with strict protocol guard).
+        omniplan_ref: Optional `AIO M.2.30M.OmniPlan` baseline loss (calibrated scalar or `{suite: loss}`;
+            omit for canonical `26.4990` on exact 720-step `dev-linear-12x5` with strict protocol guard).
+        hold_suite_refs: Optional per-suite Hold reference dict `{suite_name: mean_loss}`.
+        omniplan_suite_refs: Optional per-suite OmniPlan reference dict `{suite_name: mean_loss}`.
+        baseline_protocol: Optional protocol metadata dict from a verified OmniPlan `dev_diag_720` JSON.
+        hold_baseline_protocol: Optional protocol metadata dict from a verified Hold `dev_diag_720` JSON.
+        eval_protocol: Optional evaluation protocol dict (`steps, n_scale, units, calm, seeds, n_units`).
+        min_retention_ratio: Threshold for descriptive `retention_trend_ratio` (default `0.20`).
         max_boundary_push_out_pct: Maximum permitted final-student boundary push-out rate % (default `15.0%`).
     """
     if not round_reports:
@@ -1592,11 +2592,40 @@ def compute_flywheel_verdict(
     rounds = [_extract_round_summary(r, i) for i, r in enumerate(round_reports)]
     n_rounds = len(rounds)
 
+    # Detect blind/unpaired suites & causal unseen-future-disturbance flags across rounds
+    blind_suite_evaluated = False
+    causal_frozen_flags: list[bool] = []
+    resample_flags: list[bool] = []
+    blind_bw_flags: list[bool] = []
+    for rd in rounds:
+        for sname, sdict in rd["suite_raw"].items():
+            se_s = sdict.get("search") if isinstance(sdict, Mapping) else None
+            st_s = sdict.get("student") if isinstance(sdict, Mapping) else None
+            is_blind_s = (
+                sname == "dev-blind-12x5"
+                or bool((st_s or {}).get("unpaired", False))
+                or bool((se_s or {}).get("unpaired", False))
+            )
+            if is_blind_s:
+                blind_suite_evaluated = True
+                if isinstance(se_s, Mapping) and se_s.get("n_belief_worlds") is not None:
+                    blind_bw_flags.append(int(se_s["n_belief_worlds"]) >= 2)
+            if isinstance(se_s, Mapping):
+                if se_s.get("causal_frozen_verified") is not None:
+                    causal_frozen_flags.append(bool(se_s["causal_frozen_verified"]))
+                if se_s.get("resample_future_disturbances") is not None:
+                    resample_flags.append(bool(se_s["resample_future_disturbances"]))
+        if rd["search"].get("causal_frozen_verified") is not None:
+            causal_frozen_flags.append(bool(rd["search"]["causal_frozen_verified"]))
+        if rd["search"].get("resample_future_disturbances") is not None:
+            resample_flags.append(bool(rd["search"]["resample_future_disturbances"]))
+
     # ------------------------------------------------------------------
     # Metric 1: search_gain (per round k)
     # ------------------------------------------------------------------
     per_round_metrics: list[dict[str, Any]] = []
     m1_fail_reasons: list[str] = []
+    safe_preserved_all = True
 
     for rd in rounds:
         st_m = rd["student"]
@@ -1616,6 +2645,9 @@ def compute_flywheel_verdict(
             safe_delta = None
             safe_preserved = True
 
+        if not safe_preserved:
+            safe_preserved_all = False
+
         loss_reduced = search_delta < -1e-9
         round_m1_pass = bool(loss_reduced and safe_preserved)
         if not loss_reduced:
@@ -1629,18 +2661,72 @@ def compute_flywheel_verdict(
                 f"(search={se_safe:.2f}% vs student={st_safe:.2f}%)"
             )
 
-        ref_suite = rd["ref_suite"]
-        h_ref_val = _resolve_ref_value(hold_ref, default_linear_12x5=DEFAULT_HOLD_REF_LINEAR_12X5, suite_name=ref_suite)
-        o_ref_val = _resolve_ref_value(
-            omniplan_ref, default_linear_12x5=DEFAULT_OMNIPLAN_REF_LINEAR_12X5, suite_name=ref_suite
+        omni_eval = _evaluate_baseline_side_for_round(
+            side_name="omniplan",
+            default_linear_12x5=DEFAULT_OMNIPLAN_REF_LINEAR_12X5,
+            default_provenance=DEFAULT_OMNIPLAN_PROVENANCE,
+            scalar_or_map_ref=omniplan_ref,
+            suite_refs=omniplan_suite_refs,
+            base_protocol=baseline_protocol,
+            provenance_override=omniplan_provenance,
+            rd=rd,
+            eval_protocol=eval_protocol,
         )
-        ref_st_loss = float(rd["ref_student_loss"])
-        ref_se_loss = float(rd["ref_search_loss"])
+        hold_eval = _evaluate_baseline_side_for_round(
+            side_name="hold",
+            default_linear_12x5=DEFAULT_HOLD_REF_LINEAR_12X5,
+            default_provenance=DEFAULT_HOLD_PROVENANCE,
+            scalar_or_map_ref=hold_ref,
+            suite_refs=hold_suite_refs,
+            base_protocol=hold_baseline_protocol,
+            provenance_override=hold_provenance,
+            rd=rd,
+            eval_protocol=eval_protocol,
+        )
+        per_suite_refs = _merge_per_suite_references(omni_eval, hold_eval)
 
         st_po_full = _clean_float(st_m.get("boundary_push_out_rate_pct"))
         st_po_late = _clean_float(st_m.get("boundary_push_out_rate_384_720_pct"))
         se_po_full = _clean_float(se_m.get("boundary_push_out_rate_pct"))
         se_po_late = _clean_float(se_m.get("boundary_push_out_rate_384_720_pct"))
+
+        vs_ref_dict: dict[str, Any] = {
+            "ref_suite": omni_eval["ref_suite"],
+            "hold_ref_suite": hold_eval["ref_suite"],
+            "matched_suites": list(omni_eval["matched_suites"]),
+            "unmatched_suites": list(omni_eval["unmatched_suites"]),
+            "protocol_exact_match": bool(omni_eval["protocol_exact_match"]),
+            "canonical_720_protocol_match": bool(omni_eval["canonical_720_protocol_match"]),
+            "incomparable_reason": omni_eval["incomparable_reason"],
+            "omniplan_protocol_exact_match": bool(omni_eval["protocol_exact_match"]),
+            "omniplan_comparable": bool(omni_eval["comparable"]),
+            "omniplan_incomparable_reason": omni_eval["incomparable_reason"],
+            "omniplan_ref_source": omni_eval["ref_source"],
+            "omniplan_provenance": omni_eval["provenance"],
+            "omniplan_explicit_override": bool(omni_eval["explicit_override_used"]),
+            "hold_protocol_exact_match": bool(hold_eval["protocol_exact_match"]),
+            "hold_comparable": bool(hold_eval["comparable"]),
+            "hold_incomparable_reason": hold_eval["incomparable_reason"],
+            "hold_ref_source": hold_eval["ref_source"],
+            "hold_explicit_override": bool(hold_eval["explicit_override_used"]),
+            "hold_ref": hold_eval["ref_val"],
+            "omniplan_ref": omni_eval["ref_val"],
+            "student_loss_ref_suite": omni_eval["student_loss_ref_suite"],
+            "search_loss_ref_suite": omni_eval["search_loss_ref_suite"],
+            "student_loss_hold_ref_suite": hold_eval["student_loss_ref_suite"],
+            "search_loss_hold_ref_suite": hold_eval["search_loss_ref_suite"],
+            "student_vs_hold_delta": hold_eval["student_delta"],
+            "student_vs_hold_gain_pct": hold_eval["student_gain_pct"],
+            "search_vs_hold_delta": hold_eval["search_delta"],
+            "student_vs_omniplan_delta": omni_eval["student_delta"],
+            "student_vs_omniplan_gain_pct": omni_eval["student_gain_pct"],
+            "search_vs_omniplan_delta": omni_eval["search_delta"],
+            "student_beats_hold": hold_eval["student_beats"],
+            "search_beats_hold": hold_eval["search_beats"],
+            "student_beats_omniplan": omni_eval["student_beats"],
+            "search_beats_omniplan": omni_eval["search_beats"],
+            "per_suite": per_suite_refs,
+        }
 
         per_round_metrics.append(
             {
@@ -1649,6 +2735,10 @@ def compute_flywheel_verdict(
                 "checkpoint_step": rd["checkpoint_step"],
                 "student_loss": _clean_float(s_loss),
                 "search_loss": _clean_float(q_loss),
+                "student_worst10_loss": _clean_float(st_m.get("worst10_loss")),
+                "search_worst10_loss": _clean_float(se_m.get("worst10_loss")),
+                "student_p90_loss": _clean_float(st_m.get("p90_loss")),
+                "search_p90_loss": _clean_float(se_m.get("p90_loss")),
                 "search_delta": _clean_float(search_delta),
                 "search_gain_abs": _clean_float(search_gain_abs),
                 "search_gain_pct": _clean_float(search_gain_pct),
@@ -1657,6 +2747,8 @@ def compute_flywheel_verdict(
                 "student_safe_rate_pct": st_safe,
                 "search_safe_rate_pct": se_safe,
                 "safe_delta_pct": _clean_float(safe_delta),
+                "student_trip_rate_pct": _clean_float(st_m.get("trip_rate_pct")),
+                "search_trip_rate_pct": _clean_float(se_m.get("trip_rate_pct")),
                 "student_cmd_tv": _clean_float(st_m.get("cmd_tv")),
                 "search_cmd_tv": _clean_float(se_m.get("cmd_tv")),
                 "student_boundary_push_out_rate_pct": st_po_full,
@@ -1669,25 +2761,7 @@ def compute_flywheel_verdict(
                 "mean_search_gain_per_fork": _clean_float(se_m.get("mean_search_gain_per_fork")),
                 "mean_belief_entropy": _clean_float(se_m.get("mean_belief_entropy")),
                 "metric1_round_pass": round_m1_pass,
-                "vs_references": {
-                    "ref_suite": ref_suite,
-                    "hold_ref": _clean_float(h_ref_val),
-                    "omniplan_ref": _clean_float(o_ref_val),
-                    "student_loss_ref_suite": _clean_float(ref_st_loss),
-                    "search_loss_ref_suite": _clean_float(ref_se_loss),
-                    "student_vs_hold_delta": _clean_float(ref_st_loss - h_ref_val),
-                    "student_vs_hold_gain_pct": _clean_float(100.0 * (h_ref_val - ref_st_loss) / max(h_ref_val, 1e-6)),
-                    "search_vs_hold_delta": _clean_float(ref_se_loss - h_ref_val),
-                    "student_vs_omniplan_delta": _clean_float(ref_st_loss - o_ref_val),
-                    "student_vs_omniplan_gain_pct": _clean_float(
-                        100.0 * (o_ref_val - ref_st_loss) / max(o_ref_val, 1e-6)
-                    ),
-                    "search_vs_omniplan_delta": _clean_float(ref_se_loss - o_ref_val),
-                    "student_beats_hold": bool(ref_st_loss < h_ref_val),
-                    "search_beats_hold": bool(ref_se_loss < h_ref_val),
-                    "student_beats_omniplan": bool(ref_st_loss < o_ref_val),
-                    "search_beats_omniplan": bool(ref_se_loss < o_ref_val),
-                },
+                "vs_references": vs_ref_dict,
             }
         )
 
@@ -1695,14 +2769,16 @@ def compute_flywheel_verdict(
     metric1_pass = bool(n_rounds >= 1 and m1_rounds_passed == n_rounds)
 
     # ------------------------------------------------------------------
-    # Metric 2: distill_retention (per transition k -> k+1)
+    # Metric 2: descriptive retention_trend_ratio (per transition k -> k+1)
     # ------------------------------------------------------------------
     transitions: list[dict[str, Any]] = []
     valid_retentions: list[float] = []
     m2_fail_reasons: list[str] = []
 
     if n_rounds < 2:
-        m2_fail_reasons.append("requires at least 2 checkpoints/rounds to measure distillation retention")
+        m2_fail_reasons.append(
+            "requires at least 2 checkpoints/rounds to measure search-OFF student progression and retention_trend_ratio"
+        )
         metric2_pass = False
         overall_student_delta: Optional[float] = None
         mean_retention_ratio: Optional[float] = None
@@ -1744,6 +2820,8 @@ def compute_flywheel_verdict(
                     "search_gap_from": _clean_float(search_gap_k),
                     "retention_ratio": _clean_float(retention_ratio),
                     "retention_pct": _clean_float(100.0 * retention_ratio),
+                    "retention_trend_ratio": _clean_float(retention_ratio),
+                    "retention_trend_pct": _clean_float(100.0 * retention_ratio),
                     "search_gap_positive": search_gap_positive,
                     "transition_retention_pass": trans_pass,
                 }
@@ -1763,7 +2841,7 @@ def compute_flywheel_verdict(
             )
         if mean_retention_ratio is None or mean_retention_ratio < float(min_retention_ratio):
             m2_fail_reasons.append(
-                f"mean retention ratio {0.0 if mean_retention_ratio is None else 100.0 * mean_retention_ratio:.1f}% "
+                f"mean retention_trend_ratio {0.0 if mean_retention_ratio is None else 100.0 * mean_retention_ratio:.1f}% "
                 f"< required {100.0 * float(min_retention_ratio):.1f}%"
             )
         if min_student_delta < -1e-6:
@@ -1786,6 +2864,7 @@ def compute_flywheel_verdict(
     # Metric 3: compounding_progress (overall r0 -> r_last + trend + boundary)
     # ------------------------------------------------------------------
     m3_fail_reasons: list[str] = []
+    student_prog_fail_reasons: list[str] = list(m2_fail_reasons)
     if n_rounds < 2:
         student_compounding = False
         search_compounding = False
@@ -1805,7 +2884,6 @@ def compute_flywheel_verdict(
         search_overall_improved = se_losses[-1] < se_losses[0] - 1e-9
         student_monotonic = all(st_losses[k + 1] < st_losses[k] - 1e-9 for k in range(n_rounds - 1))
         search_monotonic = all(se_losses[k + 1] < se_losses[k] - 1e-9 for k in range(n_rounds - 1))
-        # Ensure student did not improve once and then stall on the final transition
         student_not_stalled = st_losses[-1] < st_losses[-2] - 1e-9
         student_compounding = bool(student_overall_improved and student_not_stalled)
         search_compounding = bool(search_overall_improved)
@@ -1817,54 +2895,224 @@ def compute_flywheel_verdict(
         boundary_controlled = bool(po_full_ok and po_late_ok)
 
         if not student_overall_improved:
-            m3_fail_reasons.append(
-                f"student did not improve overall from r0 ({st_losses[0]:.4f}) to r_last ({st_losses[-1]:.4f})"
-            )
+            msg = f"student did not improve overall from r0 ({st_losses[0]:.4f}) to r_last ({st_losses[-1]:.4f})"
+            m3_fail_reasons.append(msg)
+            if msg not in student_prog_fail_reasons:
+                student_prog_fail_reasons.append(msg)
         elif not student_not_stalled:
-            m3_fail_reasons.append(
-                f"student stalled on final transition ({st_losses[-2]:.4f} -> {st_losses[-1]:.4f})"
-            )
+            msg = f"student stalled on final transition ({st_losses[-2]:.4f} -> {st_losses[-1]:.4f})"
+            m3_fail_reasons.append(msg)
+            student_prog_fail_reasons.append(msg)
         if not search_overall_improved:
             m3_fail_reasons.append(
                 f"search did not improve overall from r0 ({se_losses[0]:.4f}) to r_last ({se_losses[-1]:.4f})"
             )
         if not po_full_ok:
-            m3_fail_reasons.append(
-                f"final student full boundary_push_out_rate_pct={last_po_full:.2f}% >= {max_boundary_push_out_pct:.1f}%"
-            )
+            msg = f"final student full boundary_push_out_rate_pct={last_po_full:.2f}% >= {max_boundary_push_out_pct:.1f}%"
+            m3_fail_reasons.append(msg)
+            student_prog_fail_reasons.append(msg)
         if not po_late_ok:
-            m3_fail_reasons.append(
-                f"final student 384-720 boundary_push_out_rate_pct={last_po_late:.2f}% >= {max_boundary_push_out_pct:.1f}%"
+            msg = (
+                f"final student 384-720 boundary_push_out_rate_pct={last_po_late:.2f}% "
+                f">= {max_boundary_push_out_pct:.1f}%"
             )
+            m3_fail_reasons.append(msg)
+            student_prog_fail_reasons.append(msg)
 
         metric3_pass = bool(student_compounding and search_compounding and boundary_controlled)
 
     flywheel_pass = bool(metric1_pass and metric2_pass and metric3_pass)
 
-    ref_suite_primary = per_round_metrics[0]["vs_references"]["ref_suite"]
-    hold_ref_resolved = _resolve_ref_value(
-        hold_ref, default_linear_12x5=DEFAULT_HOLD_REF_LINEAR_12X5, suite_name=ref_suite_primary
+    # ------------------------------------------------------------------
+    # Separated Verdict A, Verdict B, Verdict C
+    # ------------------------------------------------------------------
+    r0_m = per_round_metrics[0]
+    r_last_m = per_round_metrics[-1]
+    vr_last = r_last_m["vs_references"]
+
+    def _opt_diff(a: Optional[float], b: Optional[float]) -> Optional[float]:
+        if a is None or b is None:
+            return None
+        return _clean_float(float(a) - float(b))
+
+    # (A) search_improves_control
+    causal_verified: Optional[bool] = (
+        all(causal_frozen_flags) if causal_frozen_flags else None
     )
-    omni_ref_resolved = _resolve_ref_value(
-        omniplan_ref, default_linear_12x5=DEFAULT_OMNIPLAN_REF_LINEAR_12X5, suite_name=ref_suite_primary
+    resample_verified: Optional[bool] = (
+        all(resample_flags) if resample_flags else None
     )
+    blind_bw_verified: Optional[bool] = (
+        all(blind_bw_flags) if blind_bw_flags else None
+    )
+    verdict_a_search: dict[str, Any] = {
+        "pass": metric1_pass,
+        "status": "PASS" if metric1_pass else "FAIL",
+        "rounds_passed": int(m1_rounds_passed),
+        "n_rounds": n_rounds,
+        "mean_search_gain_pct": _clean_float(_mean_finite([r["search_gain_pct"] for r in per_round_metrics])),
+        "min_search_gain_pct": _clean_float(min(float(r["search_gain_pct"]) for r in per_round_metrics)),
+        "mean_search_delta": _clean_float(_mean_finite([r["search_delta"] for r in per_round_metrics])),
+        "safe_rate_preserved_all_rounds": bool(safe_preserved_all),
+        "causal_zero_future_leakage_verified": causal_verified,
+        "unseen_future_disturbance_robustness": {
+            "resample_future_disturbances_enforced": resample_verified,
+            "blind_pomdp_belief_worlds_enforced": blind_bw_verified,
+            "note": (
+                "Fork search evaluates candidate actions on batch.freeze_at(k) with "
+                "resample_future_disturbances=True so gains must survive unseen future disturbances."
+            ),
+        },
+        "failure_reasons": list(m1_fail_reasons),
+    }
+
+    # (B) student_independent_progress (search-OFF progression + descriptive retention_trend_ratio)
+    st_loss_r0 = float(r0_m["student_loss"])
+    st_loss_last = float(r_last_m["student_loss"])
+    st_loss_delta = st_loss_r0 - st_loss_last
+    st_loss_gain_pct = 100.0 * st_loss_delta / max(st_loss_r0, 1e-6)
+    student_prog_pass = bool(n_rounds >= 2 and student_compounding and boundary_controlled and metric2_pass)
+    student_prog_status = (
+        "PASS"
+        if student_prog_pass
+        else ("INSUFFICIENT_ROUNDS" if n_rounds < 2 else "FAIL")
+    )
+    verdict_b_student: dict[str, Any] = {
+        "pass": student_prog_pass,
+        "status": student_prog_status,
+        "search_off_deploy_only": True,
+        "n_rounds": n_rounds,
+        "student_loss_r0": _clean_float(st_loss_r0),
+        "student_loss_last": _clean_float(st_loss_last),
+        "student_loss_delta": _clean_float(st_loss_delta),
+        "student_loss_gain_pct": _clean_float(st_loss_gain_pct),
+        "student_monotonic_improving": student_monotonic,
+        "student_not_stalled": student_not_stalled,
+        "student_compounding": student_compounding,
+        "search_compounding": search_compounding,
+        "student_worst10_loss_r0": r0_m["student_worst10_loss"],
+        "student_worst10_loss_last": r_last_m["student_worst10_loss"],
+        "student_worst10_loss_delta": _opt_diff(r0_m["student_worst10_loss"], r_last_m["student_worst10_loss"]),
+        "student_p90_loss_r0": r0_m["student_p90_loss"],
+        "student_p90_loss_last": r_last_m["student_p90_loss"],
+        "student_p90_loss_delta": _opt_diff(r0_m["student_p90_loss"], r_last_m["student_p90_loss"]),
+        "student_trip_rate_r0_pct": r0_m["student_trip_rate_pct"],
+        "student_trip_rate_last_pct": r_last_m["student_trip_rate_pct"],
+        "student_trip_rate_delta_pct": _opt_diff(r_last_m["student_trip_rate_pct"], r0_m["student_trip_rate_pct"]),
+        "student_safe_rate_r0_pct": r0_m["student_safe_rate_pct"],
+        "student_safe_rate_last_pct": r_last_m["student_safe_rate_pct"],
+        "student_safe_rate_delta_pct": _opt_diff(r_last_m["student_safe_rate_pct"], r0_m["student_safe_rate_pct"]),
+        "student_boundary_push_out_full_r0_pct": r0_m["student_boundary_push_out_rate_pct"],
+        "student_boundary_push_out_full_last_pct": last_po_full,
+        "student_boundary_push_out_late_r0_pct": r0_m["student_boundary_push_out_rate_384_720_pct"],
+        "student_boundary_push_out_late_last_pct": last_po_late,
+        "boundary_controlled": boundary_controlled,
+        "max_boundary_push_out_pct": float(max_boundary_push_out_pct),
+        "retention_trend_ratio_mean": _clean_float(mean_retention_ratio),
+        "retention_trend_ratio_min": _clean_float(min_retention_observed),
+        "retention_trend_pct_mean": _clean_float(
+            100.0 * mean_retention_ratio if mean_retention_ratio is not None else None
+        ),
+        "retention_trend_threshold": float(min_retention_ratio),
+        "retention_trend_meets_threshold": bool(metric2_pass),
+        "attribution_caveat": DISTILLATION_ATTRIBUTION_CAVEAT,
+        "failure_reasons": student_prog_fail_reasons,
+    }
+
+    # (C) vs_public_omniplan (strictly gated apples-to-apples comparison)
+    omni_comp = bool(vr_last["omniplan_comparable"])
+    final_st_beats_omni = vr_last["student_beats_omniplan"]
+    final_se_beats_omni = vr_last["search_beats_omniplan"]
+    if not omni_comp:
+        vs_omni_status = "INCOMPARABLE"
+    elif final_st_beats_omni is True:
+        vs_omni_status = "STUDENT_BEATS_OMNIPLAN"
+    elif final_se_beats_omni is True:
+        vs_omni_status = "SEARCH_ONLY_BEATS_OMNIPLAN"
+    else:
+        vs_omni_status = "BELOW_OMNIPLAN"
+
+    per_suite_final = vr_last["per_suite"]
+    comparable_suite_entries = [e for e in per_suite_final.values() if e.get("omniplan_comparable")]
+    suites_st_beats = [e["suite"] for e in comparable_suite_entries if e.get("student_beats_omniplan") is True]
+    suites_se_beats = [e["suite"] for e in comparable_suite_entries if e.get("search_beats_omniplan") is True]
+
+    verdict_c_omniplan: dict[str, Any] = {
+        "comparable": omni_comp,
+        "protocol_exact_match": bool(vr_last["protocol_exact_match"]),
+        "canonical_720_protocol_match": bool(vr_last["canonical_720_protocol_match"]),
+        "incomparable_reason": vr_last["incomparable_reason"],
+        "status": vs_omni_status,
+        "baseline_label": omniplan_label,
+        "baseline_provenance": vr_last["omniplan_provenance"],
+        "ref_source": vr_last["omniplan_ref_source"],
+        "ref_suite": vr_last["ref_suite"],
+        "matched_suites": list(vr_last["matched_suites"]),
+        "unmatched_suites": list(vr_last["unmatched_suites"]),
+        "n_comparable_suites": len(comparable_suite_entries),
+        "suites_student_beats_omniplan": suites_st_beats,
+        "suites_search_beats_omniplan": suites_se_beats,
+        "all_comparable_suites_student_beats_omniplan": (
+            bool(len(suites_st_beats) == len(comparable_suite_entries))
+            if comparable_suite_entries
+            else None
+        ),
+        "omniplan_ref": vr_last["omniplan_ref"],
+        "hold_ref": vr_last["hold_ref"],
+        "hold_comparable": bool(vr_last["hold_comparable"]),
+        "hold_incomparable_reason": vr_last["hold_incomparable_reason"],
+        "final_round_label": r_last_m["label"],
+        "final_student_loss": vr_last["student_loss_ref_suite"],
+        "final_search_loss": vr_last["search_loss_ref_suite"],
+        "final_student_vs_omniplan_delta": vr_last["student_vs_omniplan_delta"],
+        "final_student_vs_omniplan_gain_pct": vr_last["student_vs_omniplan_gain_pct"],
+        "final_search_vs_omniplan_delta": vr_last["search_vs_omniplan_delta"],
+        "final_student_beats_omniplan": final_st_beats_omni,
+        "final_search_beats_omniplan": final_se_beats_omni,
+        "final_student_beats_hold": vr_last["student_beats_hold"],
+        "final_search_beats_hold": vr_last["search_beats_hold"],
+        "per_suite_final": per_suite_final,
+    }
+
+    eval_proto_summary = _extract_suite_eval_protocol(rounds[0], vr_last["ref_suite"], eval_protocol)
 
     verdict: dict[str, Any] = {
         "schema": SCHEMA_VERSION,
         "flywheel_pass": flywheel_pass,
         "status": "PASS" if flywheel_pass else "FAIL",
         "n_rounds": n_rounds,
+        "eval_protocol": eval_proto_summary,
         "thresholds": {
             "min_retention_ratio": float(min_retention_ratio),
             "max_boundary_push_out_pct": float(max_boundary_push_out_pct),
         },
         "references": {
-            "ref_suite": ref_suite_primary,
-            "hold_ref": _clean_float(hold_ref_resolved),
-            "omniplan_ref": _clean_float(omni_ref_resolved),
-            "hold_label": "Hold",
-            "omniplan_label": "AIO M.2.30M.OmniPlan",
+            "ref_suite": vr_last["ref_suite"],
+            "hold_ref_suite": vr_last["hold_ref_suite"],
+            "matched_suites": list(vr_last["matched_suites"]),
+            "unmatched_suites": list(vr_last["unmatched_suites"]),
+            "protocol_exact_match": bool(vr_last["protocol_exact_match"]),
+            "canonical_720_protocol_match": bool(vr_last["canonical_720_protocol_match"]),
+            "incomparable_reason": vr_last["incomparable_reason"],
+            "omniplan_comparable": bool(vr_last["omniplan_comparable"]),
+            "omniplan_ref_source": vr_last["omniplan_ref_source"],
+            "omniplan_provenance": vr_last["omniplan_provenance"],
+            "hold_comparable": bool(vr_last["hold_comparable"]),
+            "hold_incomparable_reason": vr_last["hold_incomparable_reason"],
+            "hold_ref_source": vr_last["hold_ref_source"],
+            "hold_ref": vr_last["hold_ref"],
+            "omniplan_ref": vr_last["omniplan_ref"],
+            "hold_label": hold_label,
+            "omniplan_label": omniplan_label,
         },
+        "verdicts": {
+            "search_improves_control": verdict_a_search,
+            "student_independent_progress": verdict_b_student,
+            "vs_public_omniplan": verdict_c_omniplan,
+        },
+        "attribution_caveat": DISTILLATION_ATTRIBUTION_CAVEAT,
+        "blind_suite_evaluated": bool(blind_suite_evaluated),
+        "blind_attribution_note": BLIND_CONTROL_ATTRIBUTION_NOTE,
         "metric1_search_gain": {
             "pass": metric1_pass,
             "rounds_passed": int(m1_rounds_passed),
@@ -1883,6 +3131,12 @@ def compute_flywheel_verdict(
                 100.0 * mean_retention_ratio if mean_retention_ratio is not None else None
             ),
             "min_retention_ratio": _clean_float(min_retention_observed),
+            "mean_retention_trend_ratio": _clean_float(mean_retention_ratio),
+            "mean_retention_trend_pct": _clean_float(
+                100.0 * mean_retention_ratio if mean_retention_ratio is not None else None
+            ),
+            "min_retention_trend_ratio": _clean_float(min_retention_observed),
+            "attribution_caveat": DISTILLATION_ATTRIBUTION_CAVEAT,
             "transitions_passed": sum(1 for t in transitions if t["transition_retention_pass"]),
             "n_transitions": len(transitions),
             "failure_reasons": m2_fail_reasons,
@@ -1894,9 +3148,7 @@ def compute_flywheel_verdict(
             "student_monotonic_improving": student_monotonic,
             "search_monotonic_improving": search_monotonic,
             "student_not_stalled": student_not_stalled,
-            "student_overall_delta": _clean_float(
-                float(per_round_metrics[0]["student_loss"]) - float(per_round_metrics[-1]["student_loss"])
-            ),
+            "student_overall_delta": _clean_float(st_loss_delta),
             "search_overall_delta": _clean_float(
                 float(per_round_metrics[0]["search_loss"]) - float(per_round_metrics[-1]["search_loss"])
             ),
@@ -1937,6 +3189,10 @@ def evaluate_flywheel_checkpoints(
     calm: bool = False,
     hold_ref: Optional[Union[float, Mapping[str, float]]] = None,
     omniplan_ref: Optional[Union[float, Mapping[str, float]]] = None,
+    hold_suite_refs: Optional[Mapping[str, float]] = None,
+    omniplan_suite_refs: Optional[Mapping[str, float]] = None,
+    baseline_json: Optional[Union[str, Path, Mapping[str, Any]]] = None,
+    hold_baseline_json: Optional[Union[str, Path, Mapping[str, Any]]] = None,
     min_retention_ratio: float = DEFAULT_MIN_RETENTION_RATIO,
     max_boundary_push_out_pct: float = DEFAULT_MAX_BOUNDARY_PUSH_OUT_PCT,
 ) -> dict[str, Any]:
@@ -1953,6 +3209,52 @@ def evaluate_flywheel_checkpoints(
     for sname in suite_list:
         if sname not in DEV_DIAG_SUITES:
             raise KeyError(f"Unknown DEV suite {sname!r}; available: {', '.join(DEV_DIAG_SUITES)}")
+
+    # Optional verified dev_diag_720 baseline JSON loading
+    eff_omni_suite_refs: Optional[dict[str, float]] = (
+        dict(omniplan_suite_refs) if omniplan_suite_refs is not None else None
+    )
+    eff_hold_suite_refs: Optional[dict[str, float]] = (
+        dict(hold_suite_refs) if hold_suite_refs is not None else None
+    )
+    eff_omni_proto: Optional[Mapping[str, Any]] = None
+    eff_hold_proto: Optional[Mapping[str, Any]] = None
+    eff_omni_label = "AIO M.2.30M.OmniPlan"
+    eff_omni_prov: Optional[str] = None
+    eff_hold_label = "Hold"
+    eff_hold_prov: Optional[str] = None
+
+    if baseline_json is not None:
+        loaded_base = load_baseline_references_from_json(baseline_json)
+        if loaded_base["omniplan_suite_refs"] is not None:
+            merged_o = dict(loaded_base["omniplan_suite_refs"])
+            if eff_omni_suite_refs is not None:
+                merged_o.update(eff_omni_suite_refs)
+            eff_omni_suite_refs = merged_o
+            eff_omni_proto = loaded_base["omniplan_protocol"]
+            eff_omni_label = str(loaded_base["omniplan_label"])
+            eff_omni_prov = loaded_base["omniplan_provenance"]
+        if loaded_base["hold_suite_refs"] is not None:
+            merged_h = dict(loaded_base["hold_suite_refs"])
+            if eff_hold_suite_refs is not None:
+                merged_h.update(eff_hold_suite_refs)
+            eff_hold_suite_refs = merged_h
+            eff_hold_proto = loaded_base["hold_protocol"]
+            eff_hold_label = str(loaded_base["hold_label"])
+            eff_hold_prov = loaded_base["hold_provenance"]
+
+    if hold_baseline_json is not None:
+        loaded_hold = load_baseline_references_from_json(hold_baseline_json)
+        h_refs_loaded = loaded_hold["hold_suite_refs"] or loaded_hold["omniplan_suite_refs"]
+        h_proto_loaded = loaded_hold["hold_protocol"] or loaded_hold["omniplan_protocol"]
+        if h_refs_loaded is not None:
+            merged_h2 = dict(h_refs_loaded)
+            if eff_hold_suite_refs is not None:
+                merged_h2.update(eff_hold_suite_refs)
+            eff_hold_suite_refs = merged_h2
+            eff_hold_proto = h_proto_loaded
+            eff_hold_label = str(loaded_hold["hold_label"])
+            eff_hold_prov = loaded_hold["hold_provenance"] or loaded_hold["omniplan_provenance"]
 
     dev_obj = torch.device(device)
     dev_str = dev_obj.type
@@ -1984,6 +3286,16 @@ def evaluate_flywheel_checkpoints(
             "wired": bool(b.wiring_spec is not None),
             "sim_device": sim_dev,
         }
+
+    eval_protocol: dict[str, Any] = {
+        "suites": list(suite_list),
+        "steps": int(steps),
+        "n_scale": float(n_scale),
+        "units": str(units),
+        "calm": bool(calm),
+        "seeds": {sname: int(DEV_DIAG_SUITES[sname].seed) for sname in suite_list},
+        "n_units": {sname: int(batches[sname].n) for sname in suite_list},
+    }
 
     eff_search_cfg = search_cfg or FlywheelSearchEvalConfig(
         search_candidates=int(search_candidates),
@@ -2024,7 +3336,12 @@ def evaluate_flywheel_checkpoints(
                 device=dev_obj,
                 calm=calm,
             )
-            per_suite[sname] = {"student": st_res, "search": se_res}
+            st_res["n_scale"] = float(n_scale)
+            se_res["n_scale"] = float(n_scale)
+            suite_entry: dict[str, Any] = {"student": st_res, "search": se_res}
+            if spec.unpaired or sname == "dev-blind-12x5":
+                suite_entry["blind_attribution_note"] = BLIND_CONTROL_ATTRIBUTION_NOTE
+            per_suite[sname] = suite_entry
             st_suite_list.append(st_res)
             se_suite_list.append(se_res)
 
@@ -2037,6 +3354,7 @@ def evaluate_flywheel_checkpoints(
                 "model_name": loaded.meta.get("model_name"),
                 "params": loaded.meta.get("params"),
                 "has_critic": bool(loaded.meta.get("has_critic", False)),
+                "protocol": dict(eval_protocol),
                 "aggregate": {
                     "student": _aggregate_suite_mode_metrics(st_suite_list),
                     "search": _aggregate_suite_mode_metrics(se_suite_list),
@@ -2050,6 +3368,15 @@ def evaluate_flywheel_checkpoints(
         round_reports,
         hold_ref=hold_ref,
         omniplan_ref=omniplan_ref,
+        hold_suite_refs=eff_hold_suite_refs,
+        omniplan_suite_refs=eff_omni_suite_refs,
+        baseline_protocol=eff_omni_proto,
+        hold_baseline_protocol=eff_hold_proto,
+        eval_protocol=eval_protocol,
+        omniplan_label=eff_omni_label,
+        omniplan_provenance=eff_omni_prov,
+        hold_label=eff_hold_label,
+        hold_provenance=eff_hold_prov,
         min_retention_ratio=min_retention_ratio,
         max_boundary_push_out_pct=max_boundary_push_out_pct,
     )
@@ -2073,11 +3400,16 @@ def evaluate_flywheel_checkpoints(
             "macro_len": eff_search_cfg.macro_len,
             "n_belief_worlds_override": n_belief_worlds,
             "resample_future_disturbances": True,
+            "baseline_json": str(baseline_json) if isinstance(baseline_json, (str, Path)) else None,
+            "hold_baseline_json": str(hold_baseline_json) if isinstance(hold_baseline_json, (str, Path)) else None,
             "min_retention_ratio": float(min_retention_ratio),
             "max_boundary_push_out_pct": float(max_boundary_push_out_pct),
         },
         "rounds": round_reports,
         "verdict": verdict,
+        "verdicts": verdict["verdicts"],
+        "attribution_caveat": DISTILLATION_ATTRIBUTION_CAVEAT,
+        "blind_attribution_note": BLIND_CONTROL_ATTRIBUTION_NOTE,
         "elapsed_total_s": _clean_float(time.perf_counter() - t_all0),
     }
     report["markdown_table"] = format_flywheel_markdown(report)
@@ -2096,8 +3428,14 @@ def _fmt_opt(val: Optional[float], prec: int = 2, suffix: str = "", signed: bool
     return fmt.format(float(val)) + suffix
 
 
+def _fmt_ref_delta(val: Optional[float], comparable: bool, prec: int = 2) -> str:
+    if not comparable:
+        return "incomp."
+    return _fmt_opt(val, prec, "", signed=True)
+
+
 def format_flywheel_markdown(report_or_verdict: Mapping[str, Any]) -> str:
-    """Emit a crisp Markdown verdict report comparing every round vs Hold & AIO M.2.30M.OmniPlan."""
+    """Emit a crisp Markdown report separating Verdicts A/B/C with strict baseline protocol guards."""
     is_full = "verdict" in report_or_verdict and isinstance(report_or_verdict["verdict"], Mapping)
     verdict: Mapping[str, Any] = report_or_verdict["verdict"] if is_full else report_or_verdict
     rounds_full: Optional[Sequence[Mapping[str, Any]]] = (
@@ -2105,9 +3443,16 @@ def format_flywheel_markdown(report_or_verdict: Mapping[str, Any]) -> str:
     )
 
     refs = verdict["references"]
-    h_ref = float(refs["hold_ref"])
-    o_ref = float(refs["omniplan_ref"])
+    h_ref_str = _fmt_opt(refs.get("hold_ref"), 4)
+    o_ref_str = _fmt_opt(refs.get("omniplan_ref"), 4)
     ref_suite = str(refs["ref_suite"])
+    omni_label = str(refs.get("omniplan_label") or "AIO M.2.30M.OmniPlan")
+    hold_label = str(refs.get("hold_label") or "Hold")
+
+    verdicts_sep = verdict["verdicts"]
+    va = verdicts_sep["search_improves_control"]
+    vb = verdicts_sep["student_independent_progress"]
+    vc = verdicts_sep["vs_public_omniplan"]
 
     m1 = verdict["metric1_search_gain"]
     m2 = verdict["metric2_distill_retention"]
@@ -2122,48 +3467,74 @@ def format_flywheel_markdown(report_or_verdict: Mapping[str, Any]) -> str:
             f"- **Pure-DEV Only**: `pure_dev_only=True`, `frozen_eval_touched=False` | "
             f"**Suites**: `{', '.join(cfg.get('suites', []))}` | "
             f"**Steps**: `{cfg.get('steps')}` | **n_scale**: `{cfg.get('n_scale')}` | "
+            f"**Units**: `{cfg.get('units')}` | **calm**: `{cfg.get('calm')}` | "
             f"**Search**: `K={cfg.get('search_candidates')}, H={cfg.get('search_horizon')}, stride={cfg.get('search_stride')}`"
         )
     lines.append(
-        f"- **Baselines (`{ref_suite}`)**: `Hold = {h_ref:.2f}` | `AIO M.2.30M.OmniPlan = {o_ref:.2f}`"
+        f"- **Baselines (`{ref_suite}`)**: `{hold_label} = {h_ref_str}` | "
+        f"`{omni_label} = {o_ref_str}` | "
+        f"`protocol_exact_match={refs.get('protocol_exact_match')}`"
     )
+    if refs.get("omniplan_provenance"):
+        lines.append(f"- **OmniPlan Provenance**: {refs['omniplan_provenance']}")
+    if not refs.get("omniplan_comparable") and refs.get("incomparable_reason"):
+        lines.append(f"- **Baseline Guard (`INCOMPARABLE`)**: {refs['incomparable_reason']}")
     lines.append("")
 
-    # Gate summary table
-    lines.append("### Three-Metric Gate Summary")
+    # Three cleanly separated verdicts
+    lines.append("### Separated Scientific Verdicts")
     lines.append("")
-    lines.append("| Gate | Status | Key Telemetry | Details |")
+    lines.append("| Verdict | Status | Key Evidence | Scope / Caveat |")
     lines.append("| :--- | :---: | :--- | :--- |")
+    unseen_res = va["unseen_future_disturbance_robustness"].get("resample_future_disturbances_enforced")
     lines.append(
-        f"| **Metric 1: `search_gain`** | **{'PASS' if m1['pass'] else 'FAIL'}** | "
-        f"mean gain `{_fmt_opt(m1['mean_search_gain_pct'], 2, '%', signed=True)}` "
-        f"(min `{_fmt_opt(m1['min_search_gain_pct'], 2, '%', signed=True)}`) | "
-        f"`{m1['rounds_passed']}/{m1['n_rounds']}` rounds beat student without safe regression |"
+        f"| **(A) `search_improves_control`** | **{va['status']}** | "
+        f"mean gain `{_fmt_opt(va['mean_search_gain_pct'], 2, '%', signed=True)}` "
+        f"(min `{_fmt_opt(va['min_search_gain_pct'], 2, '%', signed=True)}`), "
+        f"`{va['rounds_passed']}/{va['n_rounds']}` rounds | "
+        f"safe_preserved=`{va['safe_rate_preserved_all_rounds']}`, "
+        f"resample_future_disturbances=`{unseen_res}` |"
     )
     lines.append(
-        f"| **Metric 2: `distill_retention`** | **{'PASS' if m2['pass'] else 'FAIL'}** | "
-        f"mean retention `{_fmt_opt(m2['mean_retention_pct'], 1, '%')}` "
-        f"(student Δ `{_fmt_opt(m2['overall_student_delta'], 3, '', signed=True)}`) | "
-        f"threshold `>= {100.0 * float(m2['min_retention_ratio_required']):.0f}%` pure-neural deploy retention |"
+        f"| **(B) `student_independent_progress` (Search-OFF)** | **{vb['status']}** | "
+        f"loss `{_fmt_opt(vb['student_loss_r0'], 3)}` -> `{_fmt_opt(vb['student_loss_last'], 3)}` "
+        f"(Δ `{_fmt_opt(vb['student_loss_delta'], 3, '', signed=True)}`), "
+        f"worst10 `{_fmt_opt(vb['student_worst10_loss_r0'], 2)}` -> `{_fmt_opt(vb['student_worst10_loss_last'], 2)}`, "
+        f"trip `{_fmt_opt(vb['student_trip_rate_last_pct'], 1, '%')}`, "
+        f"push_out `{_fmt_opt(vb['student_boundary_push_out_full_last_pct'], 2, '%')}` / "
+        f"`{_fmt_opt(vb['student_boundary_push_out_late_last_pct'], 2, '%')}` | "
+        f"descriptive `retention_trend_ratio` mean `{_fmt_opt(vb['retention_trend_pct_mean'], 1, '%')}` "
+        f"(threshold `>= {100.0 * float(vb['retention_trend_threshold']):.0f}%`; NOT standalone causal proof) |"
     )
+    if vc["comparable"]:
+        vc_evidence = (
+            f"`{vc['ref_suite']}` student `{_fmt_opt(vc['final_student_loss'], 3)}` vs "
+            f"`{o_ref_str}` (Δ `{_fmt_opt(vc['final_student_vs_omniplan_delta'], 3, '', signed=True)}`), "
+            f"search Δ `{_fmt_opt(vc['final_search_vs_omniplan_delta'], 3, '', signed=True)}`"
+        )
+        vc_scope = (
+            f"matched suites: `{', '.join(vc['matched_suites']) or vc['ref_suite']}` | "
+            f"student_beats=`{vc['final_student_beats_omniplan']}`, search_beats=`{vc['final_search_beats_omniplan']}`"
+        )
+    else:
+        vc_evidence = f"student_beats=`None`, search_beats=`None` (strict protocol guard)"
+        vc_scope = str(vc.get("incomparable_reason") or "eval protocol does not match baseline")
     lines.append(
-        f"| **Metric 3: `compounding_progress`** | **{'PASS' if m3['pass'] else 'FAIL'}** | "
-        f"student Δ `{_fmt_opt(m3['student_overall_delta'], 3, '', signed=True)}`, "
-        f"search Δ `{_fmt_opt(m3['search_overall_delta'], 3, '', signed=True)}` | "
-        f"student_comp=`{m3['student_compounding']}`, search_comp=`{m3['search_compounding']}`, "
-        f"push_out=`{_fmt_opt(m3['final_student_boundary_push_out_full_pct'], 2, '%')}` / "
-        f"`{_fmt_opt(m3['final_student_boundary_push_out_384_720_pct'], 2, '%')}` (`< {m3['max_boundary_push_out_pct']:.0f}%`) |"
+        f"| **(C) `vs_public_omniplan`** | **{vc['status']}** | {vc_evidence} | {vc_scope} |"
     )
+    lines.append("")
+    lines.append(f"> **Attribution Caveat**: {vb['attribution_caveat']}")
     lines.append("")
 
     # Round-by-round table
-    lines.append("### Round-by-Round Comparison vs `Hold` & `AIO M.2.30M.OmniPlan`")
+    lines.append(f"### Round-by-Round Progression & Reference Check (`{ref_suite}`)")
     lines.append("")
     lines.append(
-        f"| Round | Student Loss | Search Loss | Search Gain | Safe% (St / Se) | InBand% (St / Se) | "
-        f"PushOut% (Full / 384-720) | ClipEat% | vs Hold ({h_ref:.2f}) | vs OmniPlan ({o_ref:.2f}) |"
+        f"| Round | Student Loss | Search Loss | Search Gain | Worst10 (St) | Safe% (St / Se) | Trip% (St) | "
+        f"InBand% (St / Se) | PushOut% (Full / 384-720) | ClipEat% | vs {hold_label} ({h_ref_str}) | "
+        f"vs {omni_label} ({o_ref_str}) |"
     )
-    lines.append("| :--- | ---: | ---: | ---: | :---: | :---: | :---: | ---: | ---: | ---: |")
+    lines.append("| :--- | ---: | ---: | ---: | ---: | :---: | ---: | :---: | :---: | ---: | ---: | ---: |")
     for r in verdict["rounds"]:
         vr = r["vs_references"]
         safe_pair = f"{_fmt_opt(r['student_safe_rate_pct'], 1)} / {_fmt_opt(r['search_safe_rate_pct'], 1)}"
@@ -2172,28 +3543,33 @@ def format_flywheel_markdown(report_or_verdict: Mapping[str, Any]) -> str:
             f"{_fmt_opt(r['student_boundary_push_out_rate_pct'], 2)} / "
             f"{_fmt_opt(r['student_boundary_push_out_rate_384_720_pct'], 2)}"
         )
+        vs_h = _fmt_ref_delta(vr["student_vs_hold_delta"], bool(vr["hold_comparable"]), 2)
+        vs_o = _fmt_ref_delta(vr["student_vs_omniplan_delta"], bool(vr["omniplan_comparable"]), 2)
         lines.append(
             f"| `{r['label']}` | {_fmt_opt(r['student_loss'], 3)} | {_fmt_opt(r['search_loss'], 3)} | "
-            f"{_fmt_opt(r['search_gain_pct'], 2, '%', signed=True)} | {safe_pair} | {ib_pair} | "
+            f"{_fmt_opt(r['search_gain_pct'], 2, '%', signed=True)} | "
+            f"{_fmt_opt(r.get('student_worst10_loss'), 3)} | {safe_pair} | "
+            f"{_fmt_opt(r.get('student_trip_rate_pct'), 1, '%')} | {ib_pair} | "
             f"{po_pair} | {_fmt_opt(r['student_clip_eat_frac_pct'], 1, '%')} | "
-            f"{_fmt_opt(vr['student_vs_hold_delta'], 2, '', signed=True)} | "
-            f"{_fmt_opt(vr['student_vs_omniplan_delta'], 2, '', signed=True)} |"
+            f"{vs_h} | {vs_o} |"
         )
     lines.append("")
 
     # Transition table
     transitions = verdict.get("transitions") or []
     if transitions:
-        lines.append("### Distillation Transitions (`r_k -> r_{k+1}`)")
+        lines.append("### Round-to-Round Descriptive Retention Trend (`r_k -> r_{k+1}`)")
         lines.append("")
-        lines.append("| Transition | Student ΔLoss | Search Gap @ `r_k` | Retention % | Search ΔLoss | Status |")
+        lines.append(
+            "| Transition | Student ΔLoss | Search Gap @ `r_k` | Retention Trend % (descriptive) | Search ΔLoss | Status |"
+        )
         lines.append("| :--- | ---: | ---: | ---: | ---: | :---: |")
         for tr in transitions:
             lines.append(
                 f"| `{tr['from_label']}` -> `{tr['to_label']}` | "
                 f"{_fmt_opt(tr['student_delta'], 3, '', signed=True)} | "
                 f"{_fmt_opt(tr['search_gap_from'], 3)} | "
-                f"{_fmt_opt(tr['retention_pct'], 1, '%')} | "
+                f"{_fmt_opt(tr.get('retention_trend_pct', tr['retention_pct']), 1, '%')} | "
                 f"{_fmt_opt(tr['search_delta_across_rounds'], 3, '', signed=True)} | "
                 f"{'PASS' if tr['transition_retention_pass'] else 'WARN'} |"
             )
@@ -2202,7 +3578,7 @@ def format_flywheel_markdown(report_or_verdict: Mapping[str, Any]) -> str:
     # Optional per-suite breakdown when full report is available
     if rounds_full:
         suite_names = list(rounds_full[0].get("suites", {}).keys())
-        if len(suite_names) > 1:
+        if len(suite_names) > 1 or (vc.get("per_suite_final") and len(vc["per_suite_final"]) >= 1):
             lines.append("### Per-Suite Breakdown (Student / Search Mean Loss)")
             lines.append("")
             hdr = "| Round | " + " | ".join(f"`{s}`" for s in suite_names) + " |"
@@ -2218,6 +3594,31 @@ def format_flywheel_markdown(report_or_verdict: Mapping[str, Any]) -> str:
                     )
                 lines.append(f"| `{rr['label']}` | " + " | ".join(cells) + " |")
             lines.append("")
+
+    # Per-suite final apples-to-apples OmniPlan comparison if >1 suites have per-suite entries
+    per_suite_final = vc.get("per_suite_final") or {}
+    if len(per_suite_final) > 1:
+        lines.append(f"### Final-Round Per-Suite Comparison vs `{omni_label}`")
+        lines.append("")
+        lines.append("| Suite | Student Loss | Search Loss | OmniPlan Ref | vs OmniPlan (St) | Beats OmniPlan? | Protocol Match |")
+        lines.append("| :--- | ---: | ---: | ---: | ---: | :---: | :---: |")
+        for sname, entry in per_suite_final.items():
+            comp_s = bool(entry.get("omniplan_comparable"))
+            beats_str = str(entry["student_beats_omniplan"]) if comp_s else "None (incomp.)"
+            lines.append(
+                f"| `{sname}` | {_fmt_opt(entry.get('student_loss'), 3)} | "
+                f"{_fmt_opt(entry.get('search_loss'), 3)} | {_fmt_opt(entry.get('omniplan_ref'), 4)} | "
+                f"{_fmt_ref_delta(entry.get('student_vs_omniplan_delta'), comp_s, 2)} | "
+                f"{beats_str} | `{entry.get('protocol_exact_match')}` |"
+            )
+        lines.append("")
+
+    # Blind-control attribution boundaries (`dev-blind-12x5`)
+    if verdict.get("blind_suite_evaluated") or verdict.get("blind_attribution_note"):
+        lines.append("### Blind-Control Attribution Boundary (`dev-blind-12x5`)")
+        lines.append("")
+        lines.append(f"> {verdict.get('blind_attribution_note', BLIND_CONTROL_ATTRIBUTION_NOTE)}")
+        lines.append("")
 
     # List any failure reasons explicitly
     all_fails = (
@@ -2236,70 +3637,105 @@ def format_flywheel_markdown(report_or_verdict: Mapping[str, Any]) -> str:
 
 
 def format_flywheel_terminal_table(report_or_verdict: Mapping[str, Any]) -> str:
-    """Format a compact monospace terminal summary table for `scripts/eval_m5_flywheel.py`."""
+    """Format a compact monospace terminal summary separating Verdicts A/B/C cleanly."""
     is_full = "verdict" in report_or_verdict and isinstance(report_or_verdict["verdict"], Mapping)
     verdict: Mapping[str, Any] = report_or_verdict["verdict"] if is_full else report_or_verdict
     refs = verdict["references"]
-    h_ref = float(refs["hold_ref"])
-    o_ref = float(refs["omniplan_ref"])
+    h_ref_str = _fmt_opt(refs.get("hold_ref"), 4)
+    o_ref_str = _fmt_opt(refs.get("omniplan_ref"), 4)
+    verdicts_sep = verdict["verdicts"]
+    va = verdicts_sep["search_improves_control"]
+    vb = verdicts_sep["student_independent_progress"]
+    vc = verdicts_sep["vs_public_omniplan"]
 
     lines: list[str] = []
-    header_info = (
+    lines.append(
         f"=== AIO M.5 Three-Metric Flywheel Gate ({verdict.get('schema', SCHEMA_VERSION)}) | "
-        f"VERDICT: {verdict['status']} ==="
+        f"FLYWHEEL GATE: {verdict['status']} ==="
     )
-    lines.append(header_info)
     if is_full:
         cfg = report_or_verdict.get("config", {})
         lines.append(
             f"Pure-DEV Only (frozen_eval_touched=False) | suites={','.join(cfg.get('suites', []))} | "
-            f"steps={cfg.get('steps')} | n_scale={cfg.get('n_scale')} | "
-            f"K={cfg.get('search_candidates')} H={cfg.get('search_horizon')} stride={cfg.get('search_stride')}"
+            f"steps={cfg.get('steps')} | n_scale={cfg.get('n_scale')} | units={cfg.get('units')} | "
+            f"calm={cfg.get('calm')} | K={cfg.get('search_candidates')} H={cfg.get('search_horizon')} "
+            f"stride={cfg.get('search_stride')}"
         )
     lines.append(
-        f"Gates: M1(search_gain)={'PASS' if verdict['metric1_pass'] else 'FAIL'} | "
-        f"M2(distill_retention)={'PASS' if verdict['metric2_pass'] else 'FAIL'} | "
-        f"M3(compounding)={'PASS' if verdict['metric3_pass'] else 'FAIL'} | "
-        f"Refs({refs['ref_suite']}): Hold={h_ref:.2f}, OmniPlan={o_ref:.2f}"
+        f"Verdict A (search_improves_control):       {va['status']} "
+        f"(mean_gain={_fmt_opt(va['mean_search_gain_pct'], 2, '%', signed=True)}, "
+        f"rounds={va['rounds_passed']}/{va['n_rounds']})"
+    )
+    lines.append(
+        f"Verdict B (student_independent_progress):  {vb['status']} "
+        f"(search-OFF loss {_fmt_opt(vb['student_loss_r0'], 3)}->{_fmt_opt(vb['student_loss_last'], 3)}, "
+        f"worst10={_fmt_opt(vb['student_worst10_loss_last'], 2)}, "
+        f"trip={_fmt_opt(vb['student_trip_rate_last_pct'], 1, '%')}, "
+        f"retention_trend={_fmt_opt(vb['retention_trend_pct_mean'], 1, '%')})"
+    )
+    if vc["comparable"]:
+        lines.append(
+            f"Verdict C (vs_public_omniplan):            {vc['status']} "
+            f"(ref={vc['ref_suite']} OmniPlan={o_ref_str}, "
+            f"st_delta={_fmt_opt(vc['final_student_vs_omniplan_delta'], 3, '', signed=True)}, "
+            f"student_beats={vc['final_student_beats_omniplan']})"
+        )
+    else:
+        lines.append(
+            f"Verdict C (vs_public_omniplan):            INCOMPARABLE "
+            f"(student_beats=None | {vc.get('incomparable_reason')})"
+        )
+    lines.append(
+        f"Refs({refs['ref_suite']}): Hold={h_ref_str}, OmniPlan={o_ref_str} | "
+        f"protocol_exact_match={refs.get('protocol_exact_match')}"
     )
     lines.append("")
 
     tbl_hdr = (
-        f"{'Round':<16} {'StLoss':>8} {'SeLoss':>8} {'Gain%':>7} "
-        f"{'StSafe':>6} {'SeSafe':>6} {'InBnd%':>6} {'PO_Full':>7} {'PO_Late':>7} "
+        f"{'Round':<16} {'StLoss':>8} {'SeLoss':>8} {'Gain%':>7} {'W10St':>7} "
+        f"{'StSafe':>6} {'SeSafe':>6} {'Trip%':>6} {'InBnd%':>6} {'PO_Full':>7} {'PO_Late':>7} "
         f"{'ClipEat':>7} {'vsHold':>8} {'vsOmni':>8}"
     )
     lines.append(tbl_hdr)
     lines.append("-" * len(tbl_hdr))
     for r in verdict["rounds"]:
         vr = r["vs_references"]
+        vs_h = _fmt_ref_delta(vr["student_vs_hold_delta"], bool(vr["hold_comparable"]), 2)
+        vs_o = _fmt_ref_delta(vr["student_vs_omniplan_delta"], bool(vr["omniplan_comparable"]), 2)
         lines.append(
             f"{str(r['label']):<16} "
             f"{_fmt_opt(r['student_loss'], 3):>8} "
             f"{_fmt_opt(r['search_loss'], 3):>8} "
             f"{_fmt_opt(r['search_gain_pct'], 2, '%', signed=True):>7} "
+            f"{_fmt_opt(r.get('student_worst10_loss'), 2):>7} "
             f"{_fmt_opt(r['student_safe_rate_pct'], 1):>6} "
             f"{_fmt_opt(r['search_safe_rate_pct'], 1):>6} "
+            f"{_fmt_opt(r.get('student_trip_rate_pct'), 1):>6} "
             f"{_fmt_opt(r['student_in_band_pct'], 1):>6} "
             f"{_fmt_opt(r['student_boundary_push_out_rate_pct'], 2, '%'):>7} "
             f"{_fmt_opt(r['student_boundary_push_out_rate_384_720_pct'], 2, '%'):>7} "
             f"{_fmt_opt(r['student_clip_eat_frac_pct'], 1, '%'):>7} "
-            f"{_fmt_opt(vr['student_vs_hold_delta'], 2, '', signed=True):>8} "
-            f"{_fmt_opt(vr['student_vs_omniplan_delta'], 2, '', signed=True):>8}"
+            f"{vs_h:>8} "
+            f"{vs_o:>8}"
         )
 
     transitions = verdict.get("transitions") or []
     if transitions:
         lines.append("")
-        lines.append("Distillation Retention Transitions:")
+        lines.append("Round-to-Round Descriptive Retention Trend (NOT standalone causal distillation proof):")
         for tr in transitions:
             lines.append(
                 f"  {tr['from_label']} -> {tr['to_label']}: "
                 f"student_delta={_fmt_opt(tr['student_delta'], 3, '', signed=True)} | "
                 f"search_gap={_fmt_opt(tr['search_gap_from'], 3)} | "
-                f"retention={_fmt_opt(tr['retention_pct'], 1, '%')} | "
+                f"retention_trend={_fmt_opt(tr.get('retention_trend_pct', tr['retention_pct']), 1, '%')} | "
                 f"search_delta={_fmt_opt(tr['search_delta_across_rounds'], 3, '', signed=True)}"
             )
+
+    lines.append("")
+    lines.append(f"Attribution Caveat: {vb['attribution_caveat']}")
+    if verdict.get("blind_suite_evaluated"):
+        lines.append(f"Blind-Control Boundary: {verdict.get('blind_attribution_note', BLIND_CONTROL_ATTRIBUTION_NOTE)}")
 
     all_fails = (
         list(verdict["metric1_search_gain"].get("failure_reasons") or [])
@@ -2321,12 +3757,19 @@ __all__ = [
     "FULL_DEV_FLYWHEEL_SUITES",
     "DEFAULT_HOLD_REF_LINEAR_12X5",
     "DEFAULT_OMNIPLAN_REF_LINEAR_12X5",
+    "DEFAULT_REF_PROTOCOL_SEED_LINEAR_12X5",
+    "DEFAULT_REF_PROTOCOL_N_UNITS_LINEAR_12X5",
+    "DEFAULT_HOLD_PROVENANCE",
+    "DEFAULT_OMNIPLAN_PROVENANCE",
+    "DISTILLATION_ATTRIBUTION_CAVEAT",
+    "BLIND_CONTROL_ATTRIBUTION_NOTE",
     "DEFAULT_MIN_RETENTION_RATIO",
     "DEFAULT_MAX_BOUNDARY_PUSH_OUT_PCT",
     "BOUNDARY_Z_EPS",
     "BOUNDARY_A_EPS",
     "FlywheelSearchEvalConfig",
     "LoadedFlywheelCheckpoint",
+    "load_baseline_references_from_json",
     "discover_run_checkpoints",
     "load_flywheel_checkpoint",
     "compute_obs_mv_normalized_pos",
