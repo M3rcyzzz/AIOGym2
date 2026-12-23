@@ -501,6 +501,310 @@ def test_compile_modules_bf16_tf32_multishape_lazy_and_deploy_export(
         torch.set_float32_matmul_precision(prev_prec)
 
 
+@pytest.mark.parametrize(
+    "mode_kw",
+    [
+        dict(temporal_mode="gru_ms", pair_mem_mode="fixed_stats"),
+        dict(temporal_mode="gated_linear", pair_mem_mode="learned_gated"),
+    ],
+)
+def test_compile_modules_inference_only_dispatch_guard_all_7_hooks(
+    mode_kw: dict[str, str],
+) -> None:
+    """Verify `inference_only=True` (default) vs `False` dispatch guard across ALL 7 compiled hooks & grad_ckpt=True."""
+    torch.manual_seed(850 + int(mode_kw["temporal_mode"] == "gated_linear"))
+    cfg = M5Config(
+        size="tiny",
+        refresh=4,
+        window=16,
+        patch=4,
+        use_temporal_transformer=True,
+        grad_ckpt=True,
+        **mode_kw,
+    )
+    net_eager = M5Policy(cfg)
+    assert net_eager._compile_inference_only is True
+
+    net_comp = copy.deepcopy(net_eager)
+    net_comp.compile_modules(mode="default", dynamic=True, backend="aot_eager")
+    assert net_comp._compile_inference_only is True
+
+    # Build exact underlying eager callables for every key populated on this config
+    impl_map: dict[str, Any] = {
+        "slow_context": net_comp._compute_slow_context_impl,
+        "precompute_edge": net_comp._precompute_edge_cache_flat_impl,
+        "fast_readout": net_comp._fast_readout_segmented_flat_impl,
+    }
+    if cfg.pair_mem_mode == "learned_gated":
+        assert net_comp.pair_mem is not None
+        impl_map["learned_pair_step"] = net_comp.pair_mem.step_tensors
+        impl_map["learned_pair_assemble"] = net_comp.pair_mem.assemble_features
+    else:
+        impl_map["update_pair_gram"] = net_comp._update_pair_and_gram_step_impl
+    if cfg.temporal_mode == "gated_linear":
+        assert net_comp.glr is not None
+        impl_map["glr_step"] = net_comp.glr.step
+
+    assert set(net_comp._compiled_fns.keys()) == set(impl_map.keys())
+
+    # Replace compiled fns with exact-delegating call counters to prove dispatch gating on EVERY hook
+    call_counts: dict[str, int] = {k: 0 for k in impl_map}
+
+    def _make_counter(k: str, fn: Any) -> Any:
+        def _wrapped(*args: Any, **kwargs: Any) -> Any:
+            call_counts[k] += 1
+            return fn(*args, **kwargs)
+
+        return _wrapped
+
+    net_comp._compiled_fns = {k: _make_counter(k, fn) for k, fn in impl_map.items()}
+
+    def _reset_counts() -> None:
+        for k in call_counts:
+            call_counts[k] = 0
+
+    obs_seq, prior, dt = _make_random_obs_v2_seq(2, 8, 8, 4, seed=851, with_dv=True, with_zone=True)
+
+    # A. inference_only=True + eval() + torch.no_grad() -> ALL hooks MUST be called + bit-exact parity
+    _reset_counts()
+    net_eager.eval()
+    net_comp.eval()
+    with torch.no_grad():
+        ste, stc = None, None
+        for ti in range(5):
+            obs_t = slice_obs_v2_step(obs_seq, ti)
+            mu_e, ls_e, ste = net_eager.step_act(obs_t, prior, dt, ste)
+            mu_c, ls_c, stc = net_comp.step_act(obs_t, prior, dt, stc)
+            assert torch.equal(mu_e, mu_c)
+            assert torch.equal(ls_e, ls_c)
+        mu_se, ls_se, _ = net_eager.forward_sequence(obs_seq, prior, dt)
+        mu_sc, ls_sc, _ = net_comp.forward_sequence(obs_seq, prior, dt)
+        assert torch.equal(mu_se, mu_sc)
+        assert torch.equal(ls_se, ls_sc)
+    for k, cnt in call_counts.items():
+        assert cnt > 0, f"Expected compiled hook '{k}' to be called under eval()+no_grad(), got 0"
+
+    # B. inference_only=True + eval() + torch.inference_mode() -> hooks MUST be called
+    _reset_counts()
+    with torch.inference_mode():
+        net_comp.step_act(slice_obs_v2_step(obs_seq, 0), prior, dt, None)
+    for k, cnt in call_counts.items():
+        assert cnt > 0, f"Expected compiled hook '{k}' to be called under eval()+inference_mode(), got 0"
+
+    # C. inference_only=True + eval() + grad enabled -> ZERO compiled hooks called in grad-enabled paths
+    _reset_counts()
+    mu_es_eg, ls_es_eg, _ = net_eager.step_act(slice_obs_v2_step(obs_seq, 0), prior, dt, None)
+    mu_cs_eg, ls_cs_eg, _ = net_comp.step_act(slice_obs_v2_step(obs_seq, 0), prior, dt, None)
+    assert all(c == 0 for c in call_counts.values()), (
+        f"Expected eager fallback for step_act under eval()+grad_enabled, got calls: {call_counts}"
+    )
+    assert torch.equal(mu_es_eg.detach(), mu_cs_eg.detach())
+    assert torch.equal(ls_es_eg.detach(), ls_cs_eg.detach())
+
+    _reset_counts()
+    mu_e_eg, ls_e_eg, _ = net_eager.forward_sequence(obs_seq, prior, dt)
+    mu_c_eg, ls_c_eg, _ = net_comp.forward_sequence(obs_seq, prior, dt)
+    # Note: in fixed_stats mode, forward_sequence runs parameter-free update_pair_gram inside
+    # an internal `with torch.no_grad():` block, so under eval() that inner no_grad scan is
+    # legitimately inference-eligible; all grad-enabled hooks must remain strictly 0.
+    for k, cnt in call_counts.items():
+        if k == "update_pair_gram":
+            continue
+        assert cnt == 0, f"Expected eager fallback for '{k}' under eval()+grad_enabled, got {cnt}"
+    assert torch.equal(mu_e_eg.detach(), mu_c_eg.detach())
+    assert torch.equal(ls_e_eg.detach(), ls_c_eg.detach())
+
+    # D. inference_only=True + train() + torch.no_grad() (e.g. detached warmup) -> ZERO compiled hooks called
+    _reset_counts()
+    net_eager.train()
+    net_comp.train()
+    with torch.no_grad():
+        net_comp.step_act(slice_obs_v2_step(obs_seq, 0), prior, dt, None)
+        net_comp.forward_sequence(obs_seq, prior, dt)
+    assert all(c == 0 for c in call_counts.values()), (
+        f"Expected eager fallback under train()+no_grad(), got calls: {call_counts}"
+    )
+
+    # E. inference_only=True + train() + grad_ckpt=True + forward_sequence + backward -> ZERO compiled hooks called!
+    _reset_counts()
+    net_eager.train()
+    net_comp.train()
+    net_eager.zero_grad()
+    net_comp.zero_grad()
+    mu_et, ls_et, _ = net_eager.forward_sequence(obs_seq, prior, dt)
+    mu_ct, ls_ct, _ = net_comp.forward_sequence(obs_seq, prior, dt)
+    assert torch.equal(mu_et.detach(), mu_ct.detach())
+    assert torch.equal(ls_et.detach(), ls_ct.detach())
+    (mu_et.pow(2).mean() + ls_et.pow(2).mean()).backward()
+    (mu_ct.pow(2).mean() + ls_ct.pow(2).mean()).backward()
+    assert all(c == 0 for c in call_counts.values()), (
+        f"Expected eager fallback during train()+grad_ckpt backward, got calls: {call_counts}"
+    )
+    for (name, pe), (_, pc) in zip(net_eager.named_parameters(), net_comp.named_parameters()):
+        if pe.grad is not None:
+            assert pc.grad is not None, f"Missing grad on {name}"
+            assert torch.equal(pe.grad, pc.grad), f"Grad mismatch on {name}"
+
+    # F. inference_only=False -> compiled hooks ARE called in train() + grad_enabled (step_act + forward_sequence + backward)
+    net_comp._compile_inference_only = False
+    _reset_counts()
+    net_eager.zero_grad()
+    net_comp.zero_grad()
+    mu_es, _, _ = net_eager.step_act(slice_obs_v2_step(obs_seq, 0), prior, dt, None)
+    mu_cs, _, _ = net_comp.step_act(slice_obs_v2_step(obs_seq, 0), prior, dt, None)
+    mu_ef, ls_ef, _ = net_eager.forward_sequence(obs_seq, prior, dt)
+    mu_cf, ls_cf, _ = net_comp.forward_sequence(obs_seq, prior, dt)
+    (mu_es.pow(2).mean() + mu_ef.pow(2).mean() + ls_ef.pow(2).mean()).backward()
+    (mu_cs.pow(2).mean() + mu_cf.pow(2).mean() + ls_cf.pow(2).mean()).backward()
+    for k, cnt in call_counts.items():
+        assert cnt > 0, f"Expected compiled hook '{k}' to be called when inference_only=False in train(), got 0"
+    assert torch.equal(mu_ef.detach(), mu_cf.detach())
+    assert torch.equal(ls_ef.detach(), ls_cf.detach())
+
+    # G. deepcopy, export_deploy_state_dict (0 _orig_mod keys), and uncompile_modules reset cleanly
+    dup = copy.deepcopy(net_comp)
+    assert len(dup._compiled_fns) == 0
+    assert dup._compile_inference_only is True
+    assert len(net_comp._compiled_fns) == len(impl_map)
+    assert net_comp._compile_inference_only is False
+
+    sd_deploy = export_deploy_state_dict(net_comp)
+    assert all("_orig_mod" not in k for k in sd_deploy)
+    assert set(sd_deploy.keys()) == set(net_eager.state_dict().keys())
+
+    net_comp.uncompile_modules()
+    assert len(net_comp._compiled_fns) == 0
+    assert net_comp._compile_inference_only is True
+
+
+@pytest.mark.parametrize(
+    "mode_kw",
+    [
+        dict(temporal_mode="gru_ms", pair_mem_mode="fixed_stats"),
+        dict(temporal_mode="gated_linear", pair_mem_mode="learned_gated"),
+    ],
+)
+def test_compile_modules_inference_only_real_aot_eager_grad_ckpt_and_cache_limit(
+    mode_kw: dict[str, str],
+) -> None:
+    """Verify real `aot_eager` compile with `grad_ckpt=True` skips Dynamo during train backward & raises cache limit."""
+    orig_limit = int(torch._dynamo.config.cache_size_limit)
+    try:
+        # 1. Verify cache_size_limit is safely raised to >= 32 (and never lowered if already > 32)
+        torch._dynamo.config.cache_size_limit = 8
+        torch._dynamo.reset()
+        torch._dynamo.utils.counters.clear()
+
+        torch.manual_seed(860 + int(mode_kw["temporal_mode"] == "gated_linear"))
+        cfg = M5Config(
+            size="tiny",
+            refresh=4,
+            window=16,
+            patch=4,
+            use_temporal_transformer=True,
+            grad_ckpt=True,
+            **mode_kw,
+        )
+        net_eager = M5Policy(cfg)
+        net_comp = copy.deepcopy(net_eager).compile_modules(
+            mode="default", dynamic=True, backend="aot_eager"
+        )
+        assert net_comp._compile_inference_only is True
+        assert int(torch._dynamo.config.cache_size_limit) >= 32
+
+        torch._dynamo.config.cache_size_limit = 64
+        net_comp.compile_modules(mode="default", dynamic=True, backend="aot_eager")
+        assert int(torch._dynamo.config.cache_size_limit) == 64
+
+        # 2. Variable-length training chunks with grad_ckpt=True + backward -> ZERO Dynamo compilations!
+        net_eager.train()
+        net_comp.train()
+        for t_len in (4, 6, 8, 12):
+            obs_seq, prior, dt = _make_random_obs_v2_seq(2, t_len, 10, 4, seed=870 + t_len, with_dv=True, with_zone=True)
+            net_eager.zero_grad()
+            net_comp.zero_grad()
+            mu_e, ls_e, _ = net_eager.forward_sequence(obs_seq, prior, dt)
+            mu_c, ls_c, _ = net_comp.forward_sequence(obs_seq, prior, dt)
+            assert torch.equal(mu_e.detach(), mu_c.detach()), f"Train output mismatch at T={t_len}"
+            assert torch.equal(ls_e.detach(), ls_c.detach()), f"Train log_std mismatch at T={t_len}"
+            (mu_e.pow(2).mean() + ls_e.pow(2).mean()).backward()
+            (mu_c.pow(2).mean() + ls_c.pow(2).mean()).backward()
+            max_g = max(
+                float((pe.grad - pc.grad).abs().max())
+                for pe, pc in zip(net_eager.parameters(), net_comp.parameters())
+                if pe.grad is not None and pc.grad is not None
+            )
+            assert max_g == 0.0, f"Train grad mismatch at T={t_len}: {max_g:.3e}"
+
+        frames_after_train = int(torch._dynamo.utils.counters["frames"].get("total", 0))
+        assert frames_after_train == 0, (
+            f"Expected 0 Dynamo frames compiled during training with inference_only=True, got {frames_after_train}"
+        )
+
+        # 3. Switch to eval() + no_grad() -> compiled fns DO execute with 0 graph breaks & exact parity
+        net_eager.eval()
+        net_comp.eval()
+        with torch.no_grad():
+            for c, m in ((10, 4), (16, 6)):
+                obs_seq, prior, dt = _make_random_obs_v2_seq(2, 8, c, m, seed=880 + c, with_dv=True, with_zone=True)
+                mu_e, ls_e, _ = net_eager.forward_sequence(obs_seq, prior, dt)
+                mu_c, ls_c, _ = net_comp.forward_sequence(obs_seq, prior, dt)
+                assert float((mu_e - mu_c).abs().max()) < 1e-5
+                assert float((ls_e - ls_c).abs().max()) < 1e-5
+
+                ste, stc = None, None
+                for ti in range(5):
+                    obs_t = slice_obs_v2_step(obs_seq, ti)
+                    ae, _, ste = net_eager.step_act(obs_t, prior, dt, ste)
+                    ac, _, stc = net_comp.step_act(obs_t, prior, dt, stc)
+                    assert float((ae - ac).abs().max()) < 1e-5
+
+        frames_after_eval = int(torch._dynamo.utils.counters["frames"].get("total", 0))
+        graph_breaks = dict(torch._dynamo.utils.counters["graph_break"])
+        assert frames_after_eval > 0, "Expected compiled frames to execute under eval()+no_grad()"
+        assert len(graph_breaks) == 0, f"Unexpected graph breaks under eval()+no_grad(): {graph_breaks}"
+
+        # 4. export_deploy_state_dict has ZERO _orig_mod keys
+        sd = export_deploy_state_dict(net_comp)
+        assert all("_orig_mod" not in k for k in sd)
+        assert set(sd.keys()) == set(net_eager.state_dict().keys())
+
+        # 5. Explicit inference_only=False compiles & matches in training mode too (without grad_ckpt)
+        torch._dynamo.reset()
+        torch._dynamo.utils.counters.clear()
+        cfg_nockpt = M5Config(
+            size="tiny",
+            refresh=4,
+            window=16,
+            patch=4,
+            use_temporal_transformer=True,
+            grad_ckpt=False,
+            **mode_kw,
+        )
+        net_e2 = M5Policy(cfg_nockpt).train()
+        net_c2 = copy.deepcopy(net_e2).train().compile_modules(
+            mode="default", dynamic=True, backend="aot_eager", inference_only=False
+        )
+        assert net_c2._compile_inference_only is False
+        obs_seq, prior, dt = _make_random_obs_v2_seq(2, 8, 8, 4, seed=890, with_dv=True, with_zone=True)
+        mu_e2, ls_e2, _ = net_e2.forward_sequence(obs_seq, prior, dt)
+        mu_c2, ls_c2, _ = net_c2.forward_sequence(obs_seq, prior, dt)
+        assert float((mu_e2 - mu_c2).detach().abs().max()) < 1e-5
+        assert float((ls_e2 - ls_c2).detach().abs().max()) < 1e-5
+        (mu_e2.pow(2).mean() + ls_e2.pow(2).mean()).backward()
+        (mu_c2.pow(2).mean() + ls_c2.pow(2).mean()).backward()
+        max_g2 = max(
+            float((pe.grad - pc.grad).abs().max())
+            for pe, pc in zip(net_e2.parameters(), net_c2.parameters())
+            if pe.grad is not None and pc.grad is not None
+        )
+        assert max_g2 < 1e-4
+        assert int(torch._dynamo.utils.counters["frames"].get("total", 0)) > 0
+        assert len(dict(torch._dynamo.utils.counters["graph_break"])) == 0
+    finally:
+        torch._dynamo.config.cache_size_limit = orig_limit
+
+
 # ==============================================================================
 # 3. Opt-In FP32 Fast Path in compute_public_write_auth_and_clip
 # ==============================================================================

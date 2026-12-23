@@ -1424,9 +1424,9 @@ class M5SearchDistillEngine:
 
         if bool(getattr(cfg, "compile_policy", False)) and self.device.type == "cuda":
             if hasattr(self.wrapper.policy, "compile_modules"):
-                self.wrapper.policy.compile_modules(mode="default", dynamic=True)
+                self.wrapper.policy.compile_modules(mode="default", dynamic=True, inference_only=True)
             if self.ema_policy is not self.wrapper.policy and hasattr(self.ema_policy, "compile_modules"):
-                self.ema_policy.compile_modules(mode="default", dynamic=True)
+                self.ema_policy.compile_modules(mode="default", dynamic=True, inference_only=True)
 
         trainable_params = self._trainable_params()
         adamw_kw: dict[str, Any] = {

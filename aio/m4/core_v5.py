@@ -1901,6 +1901,7 @@ class M5Policy(nn.Module):
         self.route_heads = 4 if (d_ch % 4 == 0) else 2
         self.route_dh = d_ch // self.route_heads
         self._compiled_fns: dict[str, Any] = {}
+        self._compile_inference_only: bool = True
 
         self.register_buffer("lag_bin_mat", _build_lag_bin_matrix(), persistent=False)
 
@@ -2062,15 +2063,30 @@ class M5Policy(nn.Module):
         dynamic: bool = True,
         fullgraph: bool = False,
         backend: str = "inductor",
+        inference_only: bool = True,
     ) -> M5Policy:
         """Opt-in `torch.compile` on pure-tensor hot paths (zero dataclass mutation or state_dict pollution).
 
         Compiles `_compute_slow_context`, `_precompute_edge_cache`, `_fast_readout_segmented`, and
-        `_update_pair_and_gram_step` with `dynamic=True` so varying `(C, M)` plant shapes (`12x5`,
+        pair/temporal step kernels with `dynamic=True` so varying `(C, M)` plant shapes (`12x5`,
         `24x10`, `48x20`, mech, comp) reuse compiled kernels without recompilation thrash.
+
+        When `inference_only=True` (default), compiled kernels are dispatched ONLY during eval +
+        no-grad inference (`not self.training and not torch.is_grad_enabled()`) and fall back to
+        eager execution during training / autograd backward (preventing TorchInductor recompilation
+        storms from variable distillation chunks and `torch.utils.checkpoint.checkpoint` when
+        `grad_ckpt=True`).
         """
+        self._compile_inference_only = bool(inference_only)
         if not hasattr(torch, "compile"):
             return self
+        try:
+            import torch._dynamo as _dynamo
+
+            if int(getattr(_dynamo.config, "cache_size_limit", 0)) < 32:
+                _dynamo.config.cache_size_limit = 32
+        except Exception:
+            pass
         kw: dict[str, Any] = dict(backend=backend, dynamic=dynamic, fullgraph=fullgraph)
         if backend == "inductor":
             kw["mode"] = mode
@@ -2091,9 +2107,18 @@ class M5Policy(nn.Module):
         self._compiled_fns = fns
         return self
 
+    def _get_compiled(self, key: str, fallback: Any) -> Any:
+        """Return compiled fast-path callable when eligible, or eager `fallback`."""
+        if not self._compiled_fns:
+            return fallback
+        if self._compile_inference_only and (self.training or torch.is_grad_enabled()):
+            return fallback
+        return self._compiled_fns.get(key, fallback)
+
     def uncompile_modules(self) -> M5Policy:
         """Clear compiled fast-path wrappers (returns `self` to eager execution)."""
         self._compiled_fns.clear()
+        self._compile_inference_only = True
         return self
 
     def __deepcopy__(self, memo: dict[int, Any]) -> M5Policy:
@@ -2106,6 +2131,7 @@ class M5Policy(nn.Module):
             for k, v in self.__dict__.items():
                 setattr(dup, k, copy.deepcopy(v, memo))
             dup._compiled_fns = {}
+            dup._compile_inference_only = True
             return dup
         finally:
             self._compiled_fns = saved
@@ -2347,7 +2373,7 @@ class M5Policy(nn.Module):
         gram_u2_slow: torch.Tensor,
         gram_u2_excit: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
-        fn = self._compiled_fns.get("update_pair_gram", self._update_pair_and_gram_step_impl)
+        fn = self._get_compiled("update_pair_gram", self._update_pair_and_gram_step_impl)
         return fn(
             dy_innov,
             d2y_innov,
@@ -2615,7 +2641,7 @@ class M5Policy(nn.Module):
         mv_mask: torch.Tensor,
         hist_window: Optional[torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        fn = self._compiled_fns.get("slow_context", self._compute_slow_context_impl)
+        fn = self._get_compiled("slow_context", self._compute_slow_context_impl)
         return fn(h_cv, h_mv, pair_stats, gram_raw, prior, dt, cv_mask, mv_mask, hist_window)
 
     def _precompute_edge_cache_flat_impl(self, edge_seg: torch.Tensor) -> tuple[torch.Tensor, ...]:
@@ -2654,7 +2680,7 @@ class M5Policy(nn.Module):
         Eliminates `8x` redundant `(B*T, C, M, d_edge -> d_ch)` GEMMs and `(B*T, C, M, d_edge + pipe_k)`
         concat allocations in `forward_sequence` AND skips edge GEMMs on fast ticks of `step_act`!
         """
-        fn = self._compiled_fns.get("precompute_edge", self._precompute_edge_cache_flat_impl)
+        fn = self._get_compiled("precompute_edge", self._precompute_edge_cache_flat_impl)
         return _EdgeReadoutCache.from_flat_tensors(fn(edge_seg), len(self.refine_steps))
 
     def _fast_readout_segmented_flat_impl(
@@ -2823,7 +2849,7 @@ class M5Policy(nn.Module):
         mv_mask: torch.Tensor,       # (B, S, L, M)
         is_dv: torch.Tensor,         # (B, S, L, C)
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        fn = self._compiled_fns.get("fast_readout", self._fast_readout_segmented_flat_impl)
+        fn = self._get_compiled("fast_readout", self._fast_readout_segmented_flat_impl)
         return fn(
             h_cv,
             h_mv,
@@ -3057,7 +3083,7 @@ class M5Policy(nn.Module):
 
             if self.cfg.pair_mem_mode == "learned_gated":
                 assert self.pair_mem is not None and st.learned_pair_state is not None
-                fn_lp_step = self._compiled_fns.get("learned_pair_step", self.pair_mem.step_tensors)
+                fn_lp_step = self._get_compiled("learned_pair_step", self.pair_mem.step_tensors)
                 lp_next_t = fn_lp_step(
                     obs.dy_innov,
                     obs.d2y_innov,
@@ -3124,7 +3150,7 @@ class M5Policy(nn.Module):
             )
             if self.cfg.temporal_mode == "gated_linear":
                 assert self.glr is not None and st.glr_h is not None
-                fn_glr_step = self._compiled_fns.get("glr_step", self.glr.step)
+                fn_glr_step = self._get_compiled("glr_step", self.glr.step)
                 h_all, glr_h_next = fn_glr_step(x_in, st.glr_h.float(), full_mask)
                 h_cv = h_all[:, :c]
                 h_mv = h_all[:, c:]
@@ -3228,7 +3254,7 @@ class M5Policy(nn.Module):
             with torch.autocast(ac_type, enabled=False):
                 if self.cfg.pair_mem_mode == "learned_gated":
                     assert self.pair_mem is not None and learned_pair_next is not None
-                    fn_lp_asm = self._compiled_fns.get("learned_pair_assemble", self.pair_mem.assemble_features)
+                    fn_lp_asm = self._get_compiled("learned_pair_assemble", self.pair_mem.assemble_features)
                     pair_stats, gram_raw = fn_lp_asm(
                         learned_pair_next.pair_mem,
                         learned_pair_next.pair_u2,
