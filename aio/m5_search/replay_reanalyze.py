@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from aio.m5_search.twohot_critic import SymlogTwoHotValueHead
 
 _NEXT_REPLAY_ITEM_ID: int = 1
+_SHOCK_WAKE_Y_STEP_ID: int = 4
 
 
 def _alloc_item_id() -> int:
@@ -822,6 +823,10 @@ class SearchReplayItem:
             and int(self.rev_shock_tau) >= 1
             and float(self.rev_confidence) > 0.0
         )
+
+    @property
+    def is_wakeup_branch(self) -> bool:
+        return self.has_revise_branch and int(self.rev_shock_kind) >= _SHOCK_WAKE_Y_STEP_ID
 
     @property
     def ncv(self) -> int:

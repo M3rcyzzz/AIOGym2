@@ -61,6 +61,8 @@ from aio.m4.core_v5 import (
 from aio.m4.dev_diag_720 import (
     DEFAULT_SUITE_ORDER as DEV_DIAG_SUITE_ORDER,
     DEV_MECH_TRAIN6_PLANTS,
+    format_hold_window_split_line,
+    summarize_hold_window_split,
 )
 from aio.m4.m5_controller import compute_public_write_auth_and_clip
 from aio.m4.m5_trainer import (
@@ -357,6 +359,7 @@ class SearchDistillConfig:
     persist_long_delay_chunk_len: int = 10
     persist_midpoint_check: bool = True
     revise_counterfactual_prob: float = 1.0
+    wakeup_counterfactual_prob: float = 0.0
     revise_tail_len: int = 3
     lambda_revise: float = 0.40
     persist_omega_decay: float = 0.85
@@ -376,6 +379,7 @@ class SearchDistillConfig:
     max_policy_age_iters: int = 35
     fresh_mix_frac: float = 0.0
     long_stream_prob: float = 1.0
+    prioritize_long_cross: bool = False
     jitter_wired_fork_parity: bool = False
     allow_tf32: bool = False
     compile_policy: bool = False
@@ -494,6 +498,10 @@ class SearchDistillConfig:
             raise ValueError(
                 f"revise_counterfactual_prob must be in [0, 1], got {self.revise_counterfactual_prob!r}"
             )
+        if not (0.0 <= float(self.wakeup_counterfactual_prob) <= 1.0):
+            raise ValueError(
+                f"wakeup_counterfactual_prob must be in [0, 1], got {self.wakeup_counterfactual_prob!r}"
+            )
         if int(self.revise_tail_len) < 1:
             raise ValueError(f"revise_tail_len must be >= 1, got {self.revise_tail_len!r}")
         if float(self.lambda_revise) < 0.0:
@@ -563,6 +571,52 @@ def _search_slot_domain_and_index(iter_idx: int, base_seed: int, *, enable_mothe
     return dom, ep * quota + prior_in_ep
 
 
+_HIGH_PRIORITY_LONG_FAMILIES: frozenset[str] = frozenset(
+    (
+        "long_delay_rhp",
+        "multi_fault_stress",
+        "constraint_conflict_cascade",
+        "safety_trip_unstable",
+        "grade_transition",
+    )
+)
+
+
+def _effective_long_stream_prob(tkt: SearchTicket, cfg: SearchDistillConfig) -> float:
+    """Return effective long-stream probability for `tkt` (budget-neutral priority reallocation when enabled)."""
+    lsp = float(getattr(cfg, "long_stream_prob", 1.0))
+    if lsp <= 0.0:
+        return 0.0
+    if lsp >= 1.0:
+        return 1.0
+    if not bool(getattr(cfg, "prioritize_long_cross", False)):
+        return lsp
+    if bool(tkt.quiet):
+        return min(lsp, 0.10)
+    is_high_prio = (
+        (tkt.shape in ("24x10", "48x20"))
+        or (tkt.family in _HIGH_PRIORITY_LONG_FAMILIES)
+        or (tkt.domain == "hflash_mother")
+        or (bool(tkt.use_work_order) and (tkt.domain in ("hflash_mech", "hflash_mother")))
+    )
+    if is_high_prio:
+        return min(0.70, 2.0 * lsp)
+    return max(0.10, 0.45 * lsp)
+
+
+def _linear_shape_and_draw_index(dom_idx: int, base_seed: int) -> tuple[str, int]:
+    """Deterministically pick linear shape from `_SEARCH_LINEAR_SHAPE_SLOTS_20` and its O(1) per-shape draw index."""
+    n_slots = len(_SEARCH_LINEAR_SHAPE_SLOTS_20)
+    ep_s, pos_s = divmod(int(dom_idx), n_slots)
+    rng_s = random.Random(_mix_hash(base_seed, ep_s, "m5_search_lin_shape_v1"))
+    order_s = list(range(n_slots))
+    rng_s.shuffle(order_s)
+    shape = str(_SEARCH_LINEAR_SHAPE_SLOTS_20[order_s[pos_s]])
+    quota_s = _SEARCH_LINEAR_SHAPE_SLOTS_20.count(shape)
+    prior_in_ep = sum(1 for idx_p in order_s[:pos_s] if _SEARCH_LINEAR_SHAPE_SLOTS_20[idx_p] == shape)
+    return shape, ep_s * quota_s + prior_in_ep
+
+
 def sample_search_ticket(iter_idx: int, cfg: SearchDistillConfig) -> SearchTicket:
     """Statelessly sample one multi-domain Hflash ticket at `iter_idx` (strictly train seed band)."""
     base_seed = int(cfg.seed)
@@ -597,14 +651,25 @@ def sample_search_ticket(iter_idx: int, cfg: SearchDistillConfig) -> SearchTicke
     h_wired = _u64_float(_mix_hash(base_seed, iter_idx, "m5_search_wired_v1"))
 
     if dom == "hflash_linear":
-        shape = str(_deck_pick(_SEARCH_LINEAR_SHAPE_SLOTS_20, dom_idx, base_seed, "m5_search_lin_shape_v1"))
-        dims = _SEARCH_LINEAR_SHAPE_DIMS[shape]
-        family = str(_deck_pick(_SEARCH_LINEAR_FAMILY_DECK, dom_idx, base_seed, "m5_search_lin_fam_v1"))
-        quiet = (h_quiet < 0.08) and (
-            family not in ("multi_fault_stress", "safety_trip_unstable", "grade_transition")
-        )
-        # Mix wired & unwired cleanly so BOTH dev-linear-* (unwired) AND dev-wired-normal / dev-fault improve!
-        wired_prob = 0.65 if family == "multi_fault_stress" else (0.50 if shape == "12x5" else 0.35)
+        if bool(getattr(cfg, "prioritize_long_cross", False)):
+            shape, shape_draw_idx = _linear_shape_and_draw_index(dom_idx, base_seed)
+            dims = _SEARCH_LINEAR_SHAPE_DIMS[shape]
+            family = str(
+                _deck_pick(_SEARCH_LINEAR_FAMILY_DECK, shape_draw_idx, base_seed, f"m5_search_lin_fam_{shape}_v2")
+            )
+            quiet = (h_quiet < 0.08) and (
+                family not in ("multi_fault_stress", "safety_trip_unstable", "grade_transition")
+            )
+            wired_prob = 0.65 if family == "multi_fault_stress" else 0.50
+        else:
+            shape = str(_deck_pick(_SEARCH_LINEAR_SHAPE_SLOTS_20, dom_idx, base_seed, "m5_search_lin_shape_v1"))
+            dims = _SEARCH_LINEAR_SHAPE_DIMS[shape]
+            family = str(_deck_pick(_SEARCH_LINEAR_FAMILY_DECK, dom_idx, base_seed, "m5_search_lin_fam_v1"))
+            quiet = (h_quiet < 0.08) and (
+                family not in ("multi_fault_stress", "safety_trip_unstable", "grade_transition")
+            )
+            # Mix wired & unwired cleanly so BOTH dev-linear-* (unwired) AND dev-wired-normal / dev-fault improve!
+            wired_prob = 0.65 if family == "multi_fault_stress" else (0.50 if shape == "12x5" else 0.35)
         wired = bool(cfg.use_work_order) and (h_wired < wired_prob)
         if shape == "48x20":
             bsz = min(int(cfg.batch_size), int(cfg.max_batch_48))
@@ -958,6 +1023,7 @@ def _build_search_config(cfg: SearchDistillConfig, *, use_bf16: bool = False) ->
         "persist_long_delay_chunk_len": int(getattr(cfg, "persist_long_delay_chunk_len", 10)),
         "persist_midpoint_check": bool(getattr(cfg, "persist_midpoint_check", True)),
         "revise_counterfactual_prob": float(getattr(cfg, "revise_counterfactual_prob", 1.0)),
+        "wakeup_counterfactual_prob": float(getattr(cfg, "wakeup_counterfactual_prob", 0.0)),
         "revise_tail_len": int(getattr(cfg, "revise_tail_len", 3)),
     }
     try:
@@ -1825,15 +1891,16 @@ class M5SearchDistillEngine:
                     tkt = sample_search_ticket(iter_idx, cfg)
 
                 # Issue #591 Mixed Short-and-Long Trajectories: deterministically draw slot length
+                # (with Comment #15 budget-neutral priority cross-combination allocation when enabled!)
                 if use_stream_pool:
-                    lsp = float(getattr(cfg, "long_stream_prob", 1.0))
-                    if lsp >= 1.0:
+                    eff_lsp = _effective_long_stream_prob(tkt, cfg)
+                    if eff_lsp >= 1.0:
                         target_segments = n_stream_segs
-                    elif lsp <= 0.0:
+                    elif eff_lsp <= 0.0:
                         target_segments = 1
                     else:
                         u_long = _u64_float(_mix_hash(cfg.seed, tkt.iter_idx, "long_stream_slot"))
-                        target_segments = n_stream_segs if (u_long < lsp) else 1
+                        target_segments = n_stream_segs if (u_long < eff_lsp) else 1
                 else:
                     target_segments = 1
                 self._total_slots_opened += 1
@@ -1999,6 +2066,9 @@ class M5SearchDistillEngine:
             persist_mid_rev_vals: list[float] = []
             revise_trig_vals: list[float] = []
             revise_win_vals: list[float] = []
+            wakeup_trig_vals: list[float] = []
+            wakeup_win_vals: list[float] = []
+            wakeup_mag_vals: list[float] = []
             ep_cand_win_counts: dict[str, int] = {}
             win_cnt = 0
             total_searched = 0
@@ -2189,6 +2259,12 @@ class M5SearchDistillEngine:
                             revise_trig_vals.append(float(res_stats["revise_trigger_frac"]))
                         if "revise_win_frac" in res_stats:
                             revise_win_vals.append(float(res_stats["revise_win_frac"]))
+                        if "wakeup_trigger_frac" in res_stats:
+                            wakeup_trig_vals.append(float(res_stats["wakeup_trigger_frac"]))
+                        if "wakeup_win_frac" in res_stats:
+                            wakeup_win_vals.append(float(res_stats["wakeup_win_frac"]))
+                        if "wakeup_mag_mean" in res_stats and float(res_stats["wakeup_mag_mean"]) > 0.0:
+                            wakeup_mag_vals.append(float(res_stats["wakeup_mag_mean"]))
                         cw_counts_f = res_stats.get("cand_win_counts_by_kind")
                         if isinstance(cw_counts_f, Mapping):
                             for k_nm, k_cnt_v in cw_counts_f.items():
@@ -2647,6 +2723,9 @@ class M5SearchDistillEngine:
         )
         revise_trig_mean = sum(revise_trig_vals) / float(len(revise_trig_vals)) if revise_trig_vals else 0.0
         revise_win_mean = sum(revise_win_vals) / float(len(revise_win_vals)) if revise_win_vals else 0.0
+        wakeup_trig_mean = sum(wakeup_trig_vals) / float(len(wakeup_trig_vals)) if wakeup_trig_vals else 0.0
+        wakeup_win_mean = sum(wakeup_win_vals) / float(len(wakeup_win_vals)) if wakeup_win_vals else 0.0
+        wakeup_mag_mean = sum(wakeup_mag_vals) / float(len(wakeup_mag_vals)) if wakeup_mag_vals else 0.0
         long_slots_frac = float(self._long_slots_opened) / float(max(1, self._total_slots_opened))
         late_improv_mean = float(mean_improv) if seg_idx >= 1 else 0.0
 
@@ -2671,6 +2750,9 @@ class M5SearchDistillEngine:
             "persist_midpoint_revised_frac": float(persist_mid_rev_mean),
             "revise_trigger_frac": float(revise_trig_mean),
             "revise_win_frac": float(revise_win_mean),
+            "wakeup_trigger_frac": float(wakeup_trig_mean),
+            "wakeup_win_frac": float(wakeup_win_mean),
+            "wakeup_mag_mean": float(wakeup_mag_mean),
             "long_slots_frac": float(long_slots_frac),
             "pure_student_rollout": bool(pure_student_rollout),
             "late_improv_mean": float(late_improv_mean),
@@ -2774,7 +2856,9 @@ class M5SearchDistillEngine:
                 "loss_pi_root": 0.0,
                 "loss_pi_persist": 0.0,
                 "loss_pi_revise": 0.0,
+                "loss_pi_wakeup": 0.0,
                 "revise_frac": 0.0,
+                "wakeup_frac": 0.0,
                 "val_twohot_ce": 0.0,
                 "ema_loss": 0.0,
                 "grad_norm": 0.0,
@@ -2796,6 +2880,7 @@ class M5SearchDistillEngine:
         total_conf = 0.0
         total_rev_conf = 0.0
         total_rev_items = 0
+        total_wake_items = 0
         total_has_auth = 0
         active_conf_n = 0
         age_decay_by_obj: dict[int, float] = {}
@@ -2831,6 +2916,8 @@ class M5SearchDistillEngine:
                 if r_auth_ok:
                     total_rev_items += 1
                     total_rev_conf += max(0.0, float(it.rev_confidence)) * decay_i
+                    if it.is_wakeup_branch:
+                        total_wake_items += 1
 
         self.wrapper.policy.train()
         value_head = getattr(self.wrapper, "value_head", None)
@@ -2846,6 +2933,7 @@ class M5SearchDistillEngine:
         acc_pi_root_t = torch.zeros((), device=dev, dtype=torch.float64)
         acc_pi_persist_t = torch.zeros((), device=dev, dtype=torch.float64)
         acc_pi_revise_t = torch.zeros((), device=dev, dtype=torch.float64)
+        acc_pi_wakeup_t = torch.zeros((), device=dev, dtype=torch.float64)
         acc_val_t = torch.zeros((), device=dev, dtype=torch.float64)
         acc_ema_t = torch.zeros((), device=dev, dtype=torch.float64)
         any_grad_term = False
@@ -3065,6 +3153,13 @@ class M5SearchDistillEngine:
                             loss_pi_revise_sub = lambda_revise * (eff_rev_w * per_item_rev).sum() / rev_denom_global
                             acc_pi_revise_t = acc_pi_revise_t + loss_pi_revise_sub.detach().to(torch.float64)
                             acc_pi_t = acc_pi_t + loss_pi_revise_sub.detach().to(torch.float64)
+                            wake_flags_sub = [bool(ord_items[row_i].is_wakeup_branch) for row_i in pg.has_rev_idx]
+                            if any(wake_flags_sub):
+                                wake_mask_t = torch.tensor(wake_flags_sub, device=dev, dtype=torch.float32)
+                                wake_contrib = (
+                                    lambda_revise * (eff_rev_w * per_item_rev * wake_mask_t).sum() / rev_denom_global
+                                )
+                                acc_pi_wakeup_t = acc_pi_wakeup_t + wake_contrib.detach().to(torch.float64)
 
                     # 2. Tail-Only EMA Trust-Region Anchor on Branch P (starts directly at tau = 0 when `st_before_t0` available!)
                     loss_ema_sub: Optional[torch.Tensor] = None
@@ -3327,7 +3422,16 @@ class M5SearchDistillEngine:
 
         acc_vals = (
             torch.stack(
-                (acc_total_t, acc_pi_t, acc_pi_root_t, acc_pi_persist_t, acc_pi_revise_t, acc_val_t, acc_ema_t)
+                (
+                    acc_total_t,
+                    acc_pi_t,
+                    acc_pi_root_t,
+                    acc_pi_persist_t,
+                    acc_pi_revise_t,
+                    acc_pi_wakeup_t,
+                    acc_val_t,
+                    acc_ema_t,
+                )
             )
             .detach()
             .cpu()
@@ -3338,8 +3442,9 @@ class M5SearchDistillEngine:
         acc_pi_root = float(acc_vals[2])
         acc_pi_persist = float(acc_vals[3])
         acc_pi_revise = float(acc_vals[4])
-        acc_val = float(acc_vals[5])
-        acc_ema = float(acc_vals[6])
+        acc_pi_wakeup = float(acc_vals[5])
+        acc_val = float(acc_vals[6])
+        acc_ema = float(acc_vals[7])
 
         trainable = self._trainable_params()
         params_with_grad = [p for p in trainable if p.grad is not None]
@@ -3372,7 +3477,9 @@ class M5SearchDistillEngine:
             "loss_pi_root": float(acc_pi_root),
             "loss_pi_persist": float(acc_pi_persist),
             "loss_pi_revise": float(acc_pi_revise),
+            "loss_pi_wakeup": float(acc_pi_wakeup),
             "revise_frac": float(total_rev_items) / float(max(1, total_n)),
+            "wakeup_frac": float(total_wake_items) / float(max(1, total_n)),
             "val_twohot_ce": float(acc_val),
             "ema_loss": float(acc_ema),
             "grad_norm": float(grad_norm_f),
@@ -3601,7 +3708,9 @@ class M5SearchDistillEngine:
                 loss_pi_root = _avg_upd("loss_pi_root")
                 loss_pi_persist = _avg_upd("loss_pi_persist")
                 loss_pi_revise = _avg_upd("loss_pi_revise")
+                loss_pi_wakeup = _avg_upd("loss_pi_wakeup")
                 revise_frac = _avg_upd("revise_frac")
+                wakeup_frac = _avg_upd("wakeup_frac")
                 val_twohot_ce = _avg_upd("val_twohot_ce")
                 ema_loss = _avg_upd("ema_loss")
                 grad_norm = _avg_upd("grad_norm")
@@ -3646,6 +3755,9 @@ class M5SearchDistillEngine:
                         "persist_midpoint_revised_frac": round(float(col.get("persist_midpoint_revised_frac", 0.0)), 4),
                         "revise_trigger_frac": round(float(col.get("revise_trigger_frac", 0.0)), 4),
                         "revise_win_frac": round(float(col.get("revise_win_frac", 0.0)), 4),
+                        "wakeup_trigger_frac": round(float(col.get("wakeup_trigger_frac", 0.0)), 4),
+                        "wakeup_win_frac": round(float(col.get("wakeup_win_frac", 0.0)), 4),
+                        "wakeup_mag_mean": round(float(col.get("wakeup_mag_mean", 0.0)), 4),
                         "long_slots_frac": round(float(col.get("long_slots_frac", 1.0)), 3),
                         "pure_student_rollout": bool(col["pure_student_rollout"]),
                         "late_improv_mean": float(col["late_improv_mean"]),
@@ -3661,7 +3773,9 @@ class M5SearchDistillEngine:
                         "loss_pi_root": float(loss_pi_root),
                         "loss_pi_persist": float(loss_pi_persist),
                         "loss_pi_revise": float(loss_pi_revise),
+                        "loss_pi_wakeup": float(loss_pi_wakeup),
                         "revise_frac": float(revise_frac),
+                        "wakeup_frac": float(wakeup_frac),
                         "val_twohot_ce": float(val_twohot_ce),
                         "ema_loss": float(ema_loss),
                         "kl_ema": float(ema_loss),
@@ -3856,10 +3970,11 @@ class M5SearchDistillEngine:
                             + "\n"
                         )
                     full_json_path = self.out_dir / f"eval_full_720_step{completed_step}.json"
+                    eval_payload = {"step": completed_step, "dev_eval": full_res_raw, "report": full_report}
                     write_text_atomic(
                         full_json_path,
                         json.dumps(
-                            {"step": completed_step, "dev_eval": full_res_raw, "report": full_report},
+                            eval_payload,
                             indent=2,
                             allow_nan=False,
                         )
@@ -3891,6 +4006,18 @@ class M5SearchDistillEngine:
                             f"(loss={full_res_raw['mean_loss']:.2f}) -> {full_json_path.name}",
                             flush=True,
                         )
+                    try:
+                        if full_report is not None:
+                            hw_summary = summarize_hold_window_split(eval_payload)
+                            print(
+                                format_hold_window_split_line(
+                                    hw_summary,
+                                    prefix=f"[m5_search dev-full720 @ step {completed_step}]",
+                                ),
+                                flush=True,
+                            )
+                    except Exception:
+                        pass
                     if (
                         (self.best_full720_metric is not None and self.best_full720_metric != f_metric)
                         or (self.best_full720_metric is None and self.best_full720_step >= 0 and f_metric == "bench_0_100")

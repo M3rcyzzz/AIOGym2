@@ -82,7 +82,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "PR-3 (IntentWorkingMemory in M5Policy), and "
             "PR-4 (same-prefix paired persist-vs-revise counterfactual distillation: "
             "closed-loop midpoint-verified Branch P M=6/10 + 4-shock readback surprise Branch R, "
-            "lambda_revise=0.40); any explicit CLI flag overrides the preset"
+            "lambda_revise=0.40), and PR-5 (symmetric hold-to-act wakeup counterfactual Branch W "
+            "at 0.50/0.50 revise/wakeup split + cross-combination stratified long-horizon allocation); "
+            "any explicit CLI flag overrides the preset"
         ),
     )
 
@@ -327,7 +329,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--revise-counterfactual-prob",
         type=float,
         default=None,
-        help="Probability of generating Branch R counterfactual readback surprise on eligible active forks (default: 1.0)",
+        help="Probability of generating Branch R counterfactual readback surprise on eligible active forks (default: 1.0; --v43-flagship: 0.50)",
+    )
+    ap.add_argument(
+        "--wakeup-counterfactual-prob",
+        type=float,
+        default=None,
+        help="Probability of generating Branch W hold-to-act wakeup counterfactuals on eligible hold/calm forks (default: 0.0; --v43-flagship: 0.50)",
     )
     ap.add_argument(
         "--revise-tail-len",
@@ -436,6 +444,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Probability a newly opened streaming slot runs full stream_segments vs 1 segment (default: 1.0; --v4-flagship: 0.333)",
+    )
+    ap.add_argument(
+        "--prioritize-long-cross",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable per-shape stratified linear family deck and budget-neutral priority long-horizon allocation for large/delay/fault/wired cross-combinations (default: False; --v43-flagship: True)",
     )
     ap.add_argument(
         "--jitter-wired-fork-parity",
@@ -659,7 +673,8 @@ def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConf
         persist_chunk_len=int(_pick(getattr(args, "persist_chunk_len", None), 6, 6, 6, 6)),
         persist_long_delay_chunk_len=int(_pick(getattr(args, "persist_long_delay_chunk_len", None), 10, 10, 10, 10)),
         persist_midpoint_check=bool(_pick(getattr(args, "persist_midpoint_check", None), True, True, True, True)),
-        revise_counterfactual_prob=float(_pick(getattr(args, "revise_counterfactual_prob", None), 1.0, 1.0, 1.0, 1.0)),
+        revise_counterfactual_prob=float(_pick(getattr(args, "revise_counterfactual_prob", None), 1.0, 1.0, 1.0, 0.50)),
+        wakeup_counterfactual_prob=float(_pick(getattr(args, "wakeup_counterfactual_prob", None), 0.0, 0.0, 0.0, 0.50)),
         revise_tail_len=int(_pick(getattr(args, "revise_tail_len", None), 3, 3, 3, 3)),
         lambda_revise=float(_pick(getattr(args, "lambda_revise", None), 0.40, 0.40, 0.40, 0.40)),
         adaptive_horizon=bool(_pick(getattr(args, "adaptive_horizon", None), False, True)),
@@ -678,6 +693,7 @@ def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConf
         max_policy_age_iters=int(_pick(getattr(args, "max_policy_age_iters", None), 35, 35)),
         fresh_mix_frac=float(_pick(getattr(args, "fresh_mix_frac", None), 0.0, 0.0)),
         long_stream_prob=float(_pick(getattr(args, "long_stream_prob", None), 1.0, 0.333)),
+        prioritize_long_cross=bool(_pick(getattr(args, "prioritize_long_cross", None), False, False, False, True)),
         jitter_wired_fork_parity=bool(_pick(getattr(args, "jitter_wired_fork_parity", None), False, True)),
         allow_tf32=bool(_pick(getattr(args, "allow_tf32", None), False, True)),
         compile_policy=bool(_pick(getattr(args, "compile_policy", None), False, False)),
