@@ -48,6 +48,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Run output directory for config.json, metrics.jsonl, eval_history.jsonl, and checkpoints",
     )
 
+    ap.add_argument(
+        "--v4-flagship",
+        action="store_true",
+        default=False,
+        help=(
+            "Enable full V4 Search-Distill flagship suite (best-winner dense chunks, adaptive delay/RHP "
+            "horizon, 4-knot diff proposal, pruned worlds, lazy hist_ring, FP32 clip, offset0 reuse, "
+            "tail refresh x2, 1x/iter EMA, age decay, 40%% fresh mix, mixed 1/4-seg streams, wired parity "
+            "jitter, TF32, compile); any explicit CLI flag overrides the preset"
+        ),
+    )
+
     # Architecture (Blackwell G4 flagship defaults)
     ap.add_argument("--size", type=str, default="small", choices=tuple(M5_SIZES.keys()), help="M.5 model tier")
     ap.add_argument(
@@ -115,8 +127,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--stream-segments",
         type=int,
-        default=1,
-        help="Number of consecutive episode_steps segments per persistent streaming episode (e.g. 4 x 192 = 768 ticks)",
+        default=None,
+        help="Number of consecutive episode_steps segments per persistent streaming episode (default: 1; --v4-flagship: 4)",
     )
     ap.add_argument(
         "--stream-pool-size",
@@ -175,10 +187,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--use-belief-grad-proposal",
         dest="use_belief_grad_proposal",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Enable training-only belief-averaged short-horizon differentiable Hflash gradient candidate proposals (default: False)",
+        default=None,
+        help="Enable training-only belief-averaged short-horizon differentiable Hflash gradient candidate proposals (default: False; --v4-flagship: True)",
     )
-    ap.add_argument("--diff-grad-horizon", type=int, default=12, help="Short causal horizon H_grad for belief-averaged gradient proposals")
+    ap.add_argument(
+        "--diff-grad-horizon",
+        type=int,
+        default=None,
+        help="Base causal horizon H_grad for belief-averaged gradient proposals (default: 12; --v4-flagship: 20)",
+    )
     ap.add_argument("--diff-n-grad-steps", type=int, default=1, help="Number of local gradient refinement steps per belief-grad candidate")
     ap.add_argument(
         "--diff-step-scales",
@@ -190,8 +207,132 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--diff-policy-continuation",
         dest="diff_policy_continuation",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Roll frozen policy continuation mu_pi(j) inside belief-grad nominal causal rollout (default: False)",
+        default=None,
+        help="Roll frozen policy continuation mu_pi(j) inside belief-grad nominal causal rollout (default: False; --v4-flagship: True)",
+    )
+
+    # V4 Search & Distillation Upgrades (all legacy defaults 100% backward-compatible; --v4-flagship enables full suite)
+    ap.add_argument(
+        "--distill-target-mode",
+        type=str,
+        default=None,
+        choices=("mixture", "best", "expected_target"),
+        help="Policy distillation target mode: legacy 'mixture', V4 zero-cancellation 'best', or 'expected_target' (default: 'mixture'; --v4-flagship: 'best')",
+    )
+    ap.add_argument(
+        "--dense-chunk-len",
+        type=int,
+        default=None,
+        help="Winner mini-replay dense closed-loop trajectory chunk length M (default: 1; --v4-flagship: 8, scales to 12 on long_delay)",
+    )
+    ap.add_argument(
+        "--adaptive-horizon",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable strictly causal Art. 3 blind-invariant delay/RHP adaptive horizon sizing (default: False; --v4-flagship: True)",
+    )
+    ap.add_argument(
+        "--max-adaptive-horizon",
+        type=int,
+        default=None,
+        help="Upper bound on adaptive rollout horizon H_roll_eff (default: 144)",
+    )
+    ap.add_argument(
+        "--max-adaptive-diff-horizon",
+        type=int,
+        default=None,
+        help="Upper bound on adaptive differentiable proposal horizon H_diff_eff (default: 136)",
+    )
+    ap.add_argument(
+        "--diff-multi-knot",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable V4 4-knot shared lead-lag differentiable proposal plans (default: False; --v4-flagship: True)",
+    )
+    ap.add_argument(
+        "--diff-shared-path-steps",
+        type=int,
+        default=None,
+        help="Shared optimization steps for multi-knot lead-lag proposal (default: 3)",
+    )
+    ap.add_argument(
+        "--prune-collapsed-worlds",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Safely prune collapsed sister worlds W -> 1 when every unit has collapsed onto w=0 (default: False; --v4-flagship: True)",
+    )
+    ap.add_argument(
+        "--lazy-hist-ring",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable bit-exact lazy circular hist_ring staging in rollout step_act (default: False; --v4-flagship: True)",
+    )
+    ap.add_argument(
+        "--fast-fp32-clip",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use FP32 fast path for normalized search write-auth clipping (default: False; --v4-flagship: True)",
+    )
+    ap.add_argument(
+        "--reuse-offset0-state",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Reuse offset=0 policy step & state across candidates in search rollouts (default: False; --v4-flagship: True)",
+    )
+    ap.add_argument(
+        "--search-tail-refresh-mult",
+        type=int,
+        default=None,
+        help="Refresh cadence multiplier strictly on long rollout tails offset >= plan_len when H_eff >= 80 (default: 1; --v4-flagship: 2)",
+    )
+    ap.add_argument(
+        "--ema-step-per-iter",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Step EMA deploy policy ONCE per iteration instead of once per distill update (default: False; --v4-flagship: True)",
+    )
+    ap.add_argument(
+        "--policy-age-half-life",
+        type=float,
+        default=None,
+        help="Policy staleness half-life in iterations for un-reanalyzed replay targets (default: 0.0=disabled; --v4-flagship: 15.0)",
+    )
+    ap.add_argument(
+        "--max-policy-age-iters",
+        type=int,
+        default=None,
+        help="Age threshold in iterations beyond which un-reanalyzed policy targets are heavily damped (default: 35)",
+    )
+    ap.add_argument(
+        "--fresh-mix-frac",
+        type=float,
+        default=None,
+        help="Fraction of each distillation update drawn from current-iteration fresh trajectories (default: 0.0; --v4-flagship: 0.4)",
+    )
+    ap.add_argument(
+        "--long-stream-prob",
+        type=float,
+        default=None,
+        help="Probability a newly opened streaming slot runs full stream_segments vs 1 segment (default: 1.0; --v4-flagship: 0.333)",
+    )
+    ap.add_argument(
+        "--jitter-wired-fork-parity",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Add deterministic {0, +1} parity jitter on wired batches so period_ticks=2 closed ticks are trained (default: False; --v4-flagship: True)",
+    )
+    ap.add_argument(
+        "--allow-tf32",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Allow CUDA TF32 matmul/cuDNN Tensor Cores when BF16 is enabled (default: False; --v4-flagship: True)",
+    )
+    ap.add_argument(
+        "--compile",
+        dest="compile_policy",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable policy.compile_modules(mode='default', dynamic=True) on CUDA (default: False; --v4-flagship: True)",
     )
 
     # Off-policy replay & periodic Reanalyze
@@ -289,6 +430,13 @@ def _parse_step_scales(raw: str) -> tuple[float, ...]:
 
 
 def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConfig:
+    v4 = bool(getattr(args, "v4_flagship", False))
+
+    def _pick(val: object, legacy_def: object, v4_def: object) -> object:
+        if val is not None:
+            return val
+        return v4_def if v4 else legacy_def
+
     return SearchDistillConfig(
         out_dir=str(args.out_dir),
         size=str(args.size),
@@ -310,7 +458,7 @@ def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConf
         max_batch_comp=int(args.max_batch_comp),
         max_batch_mother=int(args.max_batch_mother),
         episode_steps=int(args.episode_steps),
-        stream_segments=int(args.stream_segments),
+        stream_segments=int(_pick(getattr(args, "stream_segments", None), 1, 4)),
         stream_pool_size=int(args.stream_pool_size),
         max_prehistory=int(args.max_prehistory),
         use_work_order=bool(args.use_work_order),
@@ -330,11 +478,31 @@ def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConf
         shift_len=int(args.shift_len),
         guided_rollout_prob=float(args.guided_rollout_prob),
         late_segment_guided_prob=float(args.late_segment_guided_prob),
-        use_belief_grad_proposal=bool(args.use_belief_grad_proposal),
-        diff_grad_horizon=int(args.diff_grad_horizon),
+        use_belief_grad_proposal=bool(_pick(getattr(args, "use_belief_grad_proposal", None), False, True)),
+        diff_grad_horizon=int(_pick(getattr(args, "diff_grad_horizon", None), 12, 20)),
         diff_n_grad_steps=int(args.diff_n_grad_steps),
         diff_step_scales=_parse_step_scales(args.diff_step_scales),
-        diff_policy_continuation=bool(args.diff_policy_continuation),
+        diff_policy_continuation=bool(_pick(getattr(args, "diff_policy_continuation", None), False, True)),
+        distill_target_mode=str(_pick(getattr(args, "distill_target_mode", None), "mixture", "best")),  # type: ignore[arg-type]
+        dense_chunk_len=int(_pick(getattr(args, "dense_chunk_len", None), 1, 8)),
+        adaptive_horizon=bool(_pick(getattr(args, "adaptive_horizon", None), False, True)),
+        max_adaptive_horizon=int(_pick(getattr(args, "max_adaptive_horizon", None), 144, 144)),
+        max_adaptive_diff_horizon=int(_pick(getattr(args, "max_adaptive_diff_horizon", None), 136, 136)),
+        diff_multi_knot=bool(_pick(getattr(args, "diff_multi_knot", None), False, True)),
+        diff_shared_path_steps=int(_pick(getattr(args, "diff_shared_path_steps", None), 3, 3)),
+        prune_collapsed_worlds=bool(_pick(getattr(args, "prune_collapsed_worlds", None), False, True)),
+        lazy_hist_ring=bool(_pick(getattr(args, "lazy_hist_ring", None), False, True)),
+        fast_fp32_clip=bool(_pick(getattr(args, "fast_fp32_clip", None), False, True)),
+        reuse_offset0_state=bool(_pick(getattr(args, "reuse_offset0_state", None), False, True)),
+        search_tail_refresh_mult=int(_pick(getattr(args, "search_tail_refresh_mult", None), 1, 2)),
+        ema_step_per_iter=bool(_pick(getattr(args, "ema_step_per_iter", None), False, True)),
+        policy_age_half_life=float(_pick(getattr(args, "policy_age_half_life", None), 0.0, 15.0)),
+        max_policy_age_iters=int(_pick(getattr(args, "max_policy_age_iters", None), 35, 35)),
+        fresh_mix_frac=float(_pick(getattr(args, "fresh_mix_frac", None), 0.0, 0.4)),
+        long_stream_prob=float(_pick(getattr(args, "long_stream_prob", None), 1.0, 0.333)),
+        jitter_wired_fork_parity=bool(_pick(getattr(args, "jitter_wired_fork_parity", None), False, True)),
+        allow_tf32=bool(_pick(getattr(args, "allow_tf32", None), False, True)),
+        compile_policy=bool(_pick(getattr(args, "compile_policy", None), False, True)),
         replay_capacity=int(args.replay_capacity),
         max_prefix_len=int(args.max_prefix_len),
         reanalyze_store_frac=float(args.reanalyze_store_frac),
