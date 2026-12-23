@@ -41,9 +41,11 @@ from aio.m5_search.policy_init import (
 )
 from aio.m5_search.replay_reanalyze import (
     ChunkForwardGroup,
+    PairedPersistReviseGroup,
     SearchReplayBuffer,
     SearchReplayItem,
     forward_items_chunk_with_prefix_grad,
+    forward_items_paired_persist_revise,
 )
 from aio.m5_search.twohot_critic import (
     M5SearchTrainWrapper,
@@ -55,6 +57,7 @@ from aio.m5_search.twohot_critic import (
 
 __all__ = [
     "ChunkForwardGroup",
+    "PairedPersistReviseGroup",
     "DEFAULT_SAFE_ACTION_INIT_GAIN",
     "DelayHorizonProfile",
     "DiffProposalConfig",
@@ -77,6 +80,7 @@ __all__ = [
     "eval_student_pure_neural",
     "export_deploy_actor_checkpoint",
     "forward_items_chunk_with_prefix_grad",
+    "forward_items_paired_persist_revise",
     "is_differentiable_batch",
     "make_causal_eval_batch",
     "propose_belief_grad_candidates",

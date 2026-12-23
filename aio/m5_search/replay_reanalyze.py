@@ -628,6 +628,12 @@ class SearchReplayItem:
     chunk_value_targets: Optional[torch.Tensor] = None
     chunk_valid_mask: Optional[torch.Tensor] = None
     chunk_len: int = 1
+    rev_obs_v2: Optional[ObsV2Step] = None
+    rev_actions: Optional[torch.Tensor] = None
+    rev_auth_mask: Optional[torch.Tensor] = None
+    rev_shock_tau: int = 0
+    rev_shock_kind: int = 0
+    rev_confidence: float = 0.0
     is_pre_frozen: bool = False
     top2_margin_rel: float = 1.0
     unchanged_streak: int = 0
@@ -772,6 +778,50 @@ class SearchReplayItem:
             if cvm.ndim == 2 and cvm.shape[0] == 1:
                 cvm = cvm.squeeze(0)
             self.chunk_valid_mask = cvm.contiguous()
+
+        # Optional V4.3 same-prefix contradictory readback counterfactual (`Branch R`)
+        self.rev_shock_tau = max(0, int(self.rev_shock_tau))
+        self.rev_shock_kind = int(self.rev_shock_kind)
+        rc_raw = float(self.rev_confidence)
+        self.rev_confidence = max(0.0, rc_raw) if math.isfinite(rc_raw) else 0.0
+        if self.rev_obs_v2 is not None:
+            if isinstance(self.rev_obs_v2, ObsV2Step):
+                if self.rev_obs_v2.cv_feat.ndim == 3:
+                    # Single-step (1, C, F) -> promote to (1, 1, C, F)
+                    self.rev_obs_v2 = stack_obs_v2_steps([_ensure_cpu_1b_step(self.rev_obs_v2, clone=do_copy)], dim=1)
+                elif int(self.rev_obs_v2.cv_feat.shape[1]) == 0:
+                    self.rev_obs_v2 = None
+                else:
+                    self.rev_obs_v2 = _ensure_cpu_1b_seq(self.rev_obs_v2, clone=do_copy)
+            else:
+                steps_r = [_ensure_cpu_1b_step(s, clone=do_copy) for s in self.rev_obs_v2]
+                self.rev_obs_v2 = stack_obs_v2_steps(steps_r, dim=1) if steps_r else None
+        if self.rev_actions is not None:
+            ra = self.rev_actions.detach().to(device="cpu", dtype=torch.float32)
+            if ra.ndim == 3 and ra.shape[0] == 1:
+                ra = ra.squeeze(0)
+            elif ra.ndim == 1:
+                ra = ra.unsqueeze(0)
+            self.rev_actions = ra.contiguous() if int(ra.shape[0]) > 0 else None
+        if self.rev_auth_mask is not None:
+            ram = self.rev_auth_mask.detach().to(device="cpu")
+            ram = (ram > 0.5) if ram.is_floating_point() else ram.to(dtype=torch.bool)
+            if ram.ndim == 3 and ram.shape[0] == 1:
+                ram = ram.squeeze(0)
+            elif ram.ndim == 1:
+                ram = ram.unsqueeze(0)
+            self.rev_auth_mask = ram.contiguous() if int(ram.shape[0]) > 0 else None
+
+    @property
+    def has_revise_branch(self) -> bool:
+        return (
+            self.rev_obs_v2 is not None
+            and self.rev_actions is not None
+            and int(self.rev_obs_v2.cv_feat.shape[1]) > 0
+            and int(self.rev_actions.shape[0]) > 0
+            and int(self.rev_shock_tau) >= 1
+            and float(self.rev_confidence) > 0.0
+        )
 
     @property
     def ncv(self) -> int:
@@ -1259,6 +1309,27 @@ class ChunkForwardGroup:
     st_after_warmup: M5State                      # detached M5State right BEFORE grad tail (5x faster EMA!)
     g_len: int                                    # prefix grad tail length before tau = 0
     chunk_len: int                                # M_max_g >= 1
+
+
+@dataclass
+class PairedPersistReviseGroup:
+    """Shared-prefix paired forward outputs for Branch P (verified persist) & Branch R (readback revise)."""
+
+    idxs: list[int]
+    mu_root: torch.Tensor                         # (B_g, M) FP32 (with grad!)
+    mu_p_tail: Optional[torch.Tensor]             # (B_g, max_t_p, M) FP32 (tau = 1..max_t_p) or None
+    mu_r_tail: Optional[torch.Tensor]             # (N_rev, max_t_r, M) FP32 (tau = 1..max_t_r) or None
+    has_rev_idx: list[int]                        # row indices in 0..B_g-1 having Branch R
+    val_logits_p: Optional[torch.Tensor]          # (B_g, 1 + max_t_p, num_bins) FP32 or None
+    st_after_t0: M5State                          # M5State right after tau = 0 (with autograd into intent_h!)
+    st_after_warmup: M5State                      # detached M5State right BEFORE grad tail
+    obs_pre_root: ObsV2Step                       # (B_g, g_len + 1, ...) on device
+    obs_p_tail: Optional[ObsV2Step]               # (B_g, max_t_p, ...) on device or None
+    prior: torch.Tensor                           # (B_g, C, M, 3) on device
+    dt: torch.Tensor                              # (B_g,) on device
+    g_len: int
+    max_t_p: int
+    max_t_r: int
 
 
 def _prefix_group_key(
@@ -1847,6 +1918,262 @@ def forward_items_chunk_with_prefix_grad(
     return results
 
 
+def forward_items_paired_persist_revise(
+    policy: M5Policy,
+    items: Sequence[SearchReplayItem],
+    *,
+    device: Union[str, torch.device],
+    use_bf16: bool = False,
+    prefix_grad_len: int = 16,
+    value_head: Optional[Any] = None,
+    compute_value: bool = False,
+    prepared_groups: Optional[Mapping[Any, PreparedPrefixGroup]] = None,
+) -> list[PairedPersistReviseGroup]:
+    """Shared-prefix paired forward pass for V4.3 Persist-vs-Revise counterfactual distillation.
+
+    Exact 3-step zero-duplication execution per aligned subgroup:
+      1. Detached early warmup (`0 .. L - g - 1`) **ONCE** -> `st_after_warmup`.
+      2. Differentiable prefix + root tick (`L - g .. L`, ending at `tau = 0`) **ONCE**
+         -> `mu_root` AND `st_after_t0` (with autograd cleanly connected into `st_after_t0.intent_h`!).
+      3. **ONE** batched tail `forward_sequence` call for BOTH `Branch P` (`tau = 1 .. M_P - 1`)
+         AND `Branch R` (`tau = 1 .. tau_s + M_R_tail - 1` for items with `has_revise_branch`)
+         starting from `M5State.cat_batch([st_after_t0, st_after_t0[has_rev_idx]])`!
+    """
+    if not items:
+        return []
+    ncv = items[0].ncv
+    nmv = items[0].nmv
+    for it in items[1:]:
+        if (it.ncv, it.nmv) != (ncv, nmv):
+            raise ValueError(
+                f"forward_items_paired_persist_revise requires homogeneous (ncv, nmv); "
+                f"expected {(ncv, nmv)}, got {(it.ncv, it.nmv)}"
+            )
+
+    dev = torch.device(device)
+    ac_type = dev.type if dev.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
+    ac_enabled = bool(use_bf16 and dev.type == "cuda")
+    p_grad = max(0, int(prefix_grad_len))
+    refresh_cadence = max(1, int(policy.cfg.refresh))
+    want_val = (value_head is not None) and bool(compute_value)
+
+    groups = (
+        prepared_groups
+        if prepared_groups is not None
+        else prepare_obs_prefix_groups(
+            items, device=dev, refresh_cadence=refresh_cadence, include_chunks=False
+        )
+    )
+
+    # Step 1: Detached early warmup (0 .. L - g - 1) ONCE per group
+    st_by_key: dict[Any, M5State] = {}
+    tail_groups: dict[tuple[int, bool, int], list[tuple[Any, PreparedPrefixGroup]]] = {}
+
+    for g_key, grp in groups.items():
+        plen = int(grp.prefix_len)
+        g_len = min(plen, p_grad)
+        e_len = plen - g_len
+        init_st_e = (
+            grp.init_m5_state.detach()
+            if grp.init_m5_state is not None
+            else policy.init_state(len(grp.idxs), ncv, nmv, device=dev)
+        )
+        if e_len <= 0:
+            st_e = init_st_e.clone() if grp.init_m5_state is not None else init_st_e
+            st_e.cached_edge_proj = None
+        else:
+            with torch.no_grad():
+                obs_seq_e = _slice_obs_v2_time(grp.obs_full, 0, e_len)
+                with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                    _mu_e, _ls_e, end_st_e = policy.forward_sequence(
+                        obs_seq_e,
+                        grp.prior,
+                        grp.dt,
+                        init_state=init_st_e,
+                    )
+            st_e = end_st_e.detach()
+            st_e.cached_edge_proj = None
+        st_by_key[g_key] = st_e
+        tail_key = (g_len, bool(st_e.has_ctx), int(st_e.tick) % refresh_cadence)
+        tail_groups.setdefault(tail_key, []).append((g_key, grp))
+
+    results: list[PairedPersistReviseGroup] = []
+    for (g_len, _has_ctx, _tick_mod), entry_list in tail_groups.items():
+        if len(entry_list) == 1:
+            gk0, g0 = entry_list[0]
+            idxs = list(g0.idxs)
+            e0 = g0.prefix_len - g_len
+            obs_pre_root = _slice_obs_v2_time(g0.obs_full, e0, g0.prefix_len + 1, contiguous=(e0 > 0))
+            prior_g = g0.prior
+            dt_g = g0.dt
+            st_warmup = st_by_key[gk0]
+        else:
+            idxs = [orig_i for _gk, g in entry_list for orig_i in g.idxs]
+            obs_pre_root = cat_obs_v2_steps(
+                [_slice_obs_v2_time(g.obs_full, g.prefix_len - g_len, g.prefix_len + 1) for _gk, g in entry_list],
+                device=dev,
+            )
+            prior_g = torch.cat([g.prior for _gk, g in entry_list], dim=0)
+            dt_g = torch.cat([g.dt for _gk, g in entry_list], dim=0)
+            st_warmup = M5State.cat_batch(
+                [st_by_key[gk] for gk, _g in entry_list],
+                dim=0,
+                strict_tick=False,
+            )
+
+        ord_items = [items[i] for i in idxs]
+        b_g = len(ord_items)
+
+        # Step 2: Differentiable prefix + root tick (L - g .. L, ending at tau = 0) ONCE
+        with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+            mu_pre_root, _ls_pre_root, st_after_t0 = policy.forward_sequence(
+                obs_pre_root,
+                prior_g,
+                dt_g,
+                init_state=st_warmup,
+            )
+        mu_root = mu_pre_root[:, -1].float()  # (B_g, M)
+
+        # Step 3: ONE batched tail forward_sequence call for BOTH Branch P & Branch R
+        has_rev_idx = [row_i for row_i, it in enumerate(ord_items) if it.has_revise_branch]
+        max_t_p = max(
+            (
+                int(it.chunk_obs_v2.cv_feat.shape[1])
+                if (it.chunk_obs_v2 is not None and int(it.chunk_len) > 1 and int(it.chunk_obs_v2.cv_feat.shape[1]) > 0)
+                else 0
+            )
+            for it in ord_items
+        )
+        max_t_r = max(
+            (
+                int(ord_items[r_i].rev_obs_v2.cv_feat.shape[1])  # type: ignore[union-attr]
+                for r_i in has_rev_idx
+            ),
+            default=0,
+        )
+        t_tail_max = max(max_t_p, max_t_r)
+
+        mu_p_tail: Optional[torch.Tensor] = None
+        mu_r_tail: Optional[torch.Tensor] = None
+        obs_p_tail_dev: Optional[ObsV2Step] = None
+
+        if t_tail_max > 0:
+            tail_obs_parts: list[ObsV2Step] = []
+            if max_t_p > 0:
+                p_obs_cpu: list[ObsV2Step] = []
+                for it in ord_items:
+                    if it.chunk_obs_v2 is not None and int(it.chunk_len) > 1 and int(it.chunk_obs_v2.cv_feat.shape[1]) > 0:
+                        seq_p = it.chunk_obs_v2
+                    else:
+                        seq_p = stack_obs_v2_steps([it.obs_v2_at_fork], dim=1)
+                    p_obs_cpu.append(_pad_obs_v2_time_to(seq_p, t_tail_max))
+                obs_p_padded_dev = cat_obs_v2_steps(p_obs_cpu, device=dev)
+                obs_p_tail_dev = (
+                    obs_p_padded_dev
+                    if max_t_p == t_tail_max
+                    else _slice_obs_v2_time(obs_p_padded_dev, 0, max_t_p, contiguous=True)
+                )
+                tail_obs_parts.append(obs_p_padded_dev)
+
+            if max_t_r > 0 and has_rev_idx:
+                r_obs_cpu: list[ObsV2Step] = []
+                for r_i in has_rev_idx:
+                    seq_r = ord_items[r_i].rev_obs_v2
+                    assert seq_r is not None
+                    r_obs_cpu.append(_pad_obs_v2_time_to(seq_r, t_tail_max))
+                obs_r_padded_dev = cat_obs_v2_steps(r_obs_cpu, device=dev)
+                tail_obs_parts.append(obs_r_padded_dev)
+
+            if max_t_p > 0 and max_t_r > 0 and has_rev_idx:
+                rev_idx_t = torch.tensor(has_rev_idx, device=dev, dtype=torch.long)
+                obs_tail_combined = cat_obs_v2_steps(tail_obs_parts, device=dev)
+                st_tail_in = M5State.cat_batch(
+                    [st_after_t0, st_after_t0.index_select(rev_idx_t, dim=0)],
+                    dim=0,
+                    strict_tick=False,
+                )
+                prior_tail = torch.cat((prior_g, prior_g.index_select(0, rev_idx_t)), dim=0)
+                dt_tail = torch.cat((dt_g, dt_g.index_select(0, rev_idx_t)), dim=0)
+                with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                    mu_tail_all, _ls_tail_all, _st_tail_end = policy.forward_sequence(
+                        obs_tail_combined,
+                        prior_tail,
+                        dt_tail,
+                        init_state=st_tail_in,
+                    )
+                mu_p_tail = mu_tail_all[:b_g, :max_t_p].float()
+                mu_r_tail = mu_tail_all[b_g:, :max_t_r].float()
+            elif max_t_p > 0:
+                with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                    mu_tail_all, _ls_tail_all, _st_tail_end = policy.forward_sequence(
+                        tail_obs_parts[0],
+                        prior_g,
+                        dt_g,
+                        init_state=st_after_t0,
+                    )
+                mu_p_tail = mu_tail_all[:, :max_t_p].float()
+            elif max_t_r > 0 and has_rev_idx:
+                rev_idx_t = torch.tensor(has_rev_idx, device=dev, dtype=torch.long)
+                st_r_in = st_after_t0.index_select(rev_idx_t, dim=0)
+                with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                    mu_tail_all, _ls_tail_all, _st_tail_end = policy.forward_sequence(
+                        tail_obs_parts[0],
+                        prior_g.index_select(0, rev_idx_t),
+                        dt_g.index_select(0, rev_idx_t),
+                        init_state=st_r_in,
+                    )
+                mu_r_tail = mu_tail_all[:, :max_t_r].float()
+
+        # Value head features strictly on detached Branch P states (zero policy trunk distortion!)
+        v_logits_p: Optional[torch.Tensor] = None
+        if want_val:
+            assert value_head is not None
+            obs_root_step = slice_obs_v2_step(obs_pre_root, -1)
+            with torch.no_grad():
+                st_v = st_after_t0.detach()
+                st_v.cached_edge_proj = None
+                feats_list: list[torch.Tensor] = [
+                    value_head.extract_features(policy, st_v, obs_root_step).detach()
+                ]
+                if max_t_p > 0 and obs_p_tail_dev is not None:
+                    for tau_idx in range(max_t_p):
+                        obs_tau = slice_obs_v2_step(obs_p_tail_dev, tau_idx)
+                        with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                            _mv, _lsv, st_v = policy.step_act(
+                                obs_tau,
+                                prior_g,
+                                dt_g,
+                                st_v,
+                                lazy_hist_ring=True,
+                            )
+                        feats_list.append(value_head.extract_features(policy, st_v, obs_tau).detach())
+                feats_bm = torch.stack(feats_list, dim=1)  # (B_g, 1 + max_t_p, feat_dim)
+            with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                v_logits_p = value_head(feats_bm).float()
+
+        results.append(
+            PairedPersistReviseGroup(
+                idxs=idxs,
+                mu_root=mu_root,
+                mu_p_tail=mu_p_tail,
+                mu_r_tail=mu_r_tail,
+                has_rev_idx=has_rev_idx,
+                val_logits_p=v_logits_p,
+                st_after_t0=st_after_t0,
+                st_after_warmup=st_warmup,
+                obs_pre_root=obs_pre_root,
+                obs_p_tail=obs_p_tail_dev,
+                prior=prior_g,
+                dt=dt_g,
+                g_len=g_len,
+                max_t_p=max_t_p,
+                max_t_r=max_t_r,
+            )
+        )
+
+    return results
+
+
 # ==============================================================================
 # Signature-Safe Invocation Adapter for `search_at_fork`
 # ==============================================================================
@@ -2187,6 +2514,29 @@ def _run_reanalyze_subgroup(
         else None
     )
 
+    res_ra = getattr(res, "rev_actions", None)
+    res_ram = getattr(res, "rev_auth_mask", None)
+    res_rvm = getattr(res, "rev_valid_mask", None)
+    res_robs = getattr(res, "rev_obs_v2", None)
+    res_rtau = getattr(res, "rev_shock_tau", None)
+    res_rkind = getattr(res, "rev_shock_kind", None)
+    res_rconf = getattr(res, "rev_confidence", None)
+    has_res_rev = (
+        res_ra is not None
+        and res_rvm is not None
+        and res_robs is not None
+        and len(res_robs) > 0
+        and res_rtau is not None
+        and res_rconf is not None
+    )
+    ra_cpu = res_ra.detach().to(device="cpu", dtype=torch.float32) if has_res_rev else None
+    ram_cpu = res_ram.detach().to(device="cpu", dtype=torch.bool) if (has_res_rev and res_ram is not None) else None
+    rvm_cpu = res_rvm.detach().to(device="cpu", dtype=torch.bool) if has_res_rev else None
+    rtau_list = res_rtau.detach().to(device="cpu", dtype=torch.long).tolist() if has_res_rev else None
+    rkind_list = res_rkind.detach().to(device="cpu", dtype=torch.long).tolist() if (has_res_rev and res_rkind is not None) else None
+    rconf_list = res_rconf.detach().to(device="cpu", dtype=torch.float32).tolist() if has_res_rev else None
+    robs_seq_cpu = obs_v2_step_to_cpu(stack_obs_v2_steps(res_robs, dim=1)) if has_res_rev else None
+
     improv_sum = 0.0
     improved_cnt = 0
     q_delta_sum = 0.0
@@ -2270,6 +2620,42 @@ def _run_reanalyze_subgroup(
             item.chunk_auth_mask = None
             item.chunk_value_targets = None
             item.chunk_valid_mask = None
+
+        if (
+            has_res_rev
+            and ra_cpu is not None
+            and rvm_cpu is not None
+            and rtau_list is not None
+            and rconf_list is not None
+            and robs_seq_cpu is not None
+        ):
+            r_tau_i = int(rtau_list[loc_i])
+            r_conf_i = float(rconf_list[loc_i])
+            m_r_i = int(rvm_cpu[loc_i].sum().item())
+            obs_r_len_i = r_tau_i + m_r_i - 1
+            if r_tau_i >= 1 and r_conf_i > 0.0 and m_r_i >= 1 and int(robs_seq_cpu.cv_feat.shape[1]) >= obs_r_len_i:
+                item.rev_obs_v2 = _slice_obs_v2_time(
+                    select_obs_v2_step(robs_seq_cpu, loc_i, device="cpu"), 0, obs_r_len_i, contiguous=True
+                )
+                item.rev_actions = ra_cpu[loc_i, :m_r_i].clone().contiguous()
+                item.rev_auth_mask = ram_cpu[loc_i, :m_r_i].clone().contiguous() if ram_cpu is not None else None
+                item.rev_shock_tau = r_tau_i
+                item.rev_shock_kind = int(rkind_list[loc_i]) if rkind_list is not None else 0
+                item.rev_confidence = r_conf_i
+            else:
+                item.rev_obs_v2 = None
+                item.rev_actions = None
+                item.rev_auth_mask = None
+                item.rev_shock_tau = 0
+                item.rev_shock_kind = 0
+                item.rev_confidence = 0.0
+        else:
+            item.rev_obs_v2 = None
+            item.rev_actions = None
+            item.rev_auth_mask = None
+            item.rev_shock_tau = 0
+            item.rev_shock_kind = 0
+            item.rev_confidence = 0.0
 
         improv_sum += item.improvement_over_orig
         if item.improvement_over_orig > 0.0:
@@ -3078,6 +3464,7 @@ __all__ = [
     "SearchReplayBuffer",
     "PreparedPrefixGroup",
     "ChunkForwardGroup",
+    "PairedPersistReviseGroup",
     "ReanalyzeResult",
     "PrescreenResult",
     "TargetedReanalyzeSelection",
@@ -3099,6 +3486,7 @@ __all__ = [
     "reconstruct_m5_states_for_items",
     "forward_items_with_prefix_grad",
     "forward_items_chunk_with_prefix_grad",
+    "forward_items_paired_persist_revise",
     "invoke_search_at_fork",
     "reanalyze_items",
 ]

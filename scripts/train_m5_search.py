@@ -71,6 +71,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "chunk_omega_decay=0.40 when --dense-chunk-len > 1); any explicit CLI flag overrides the preset"
         ),
     )
+    ap.add_argument(
+        "--v43-flagship",
+        action="store_true",
+        default=False,
+        help=(
+            "Enable complete V4.3 pure-neural flagship suite combining ALL V4.2 wins PLUS "
+            "PR-1 (compact candidate bank, urgency coord, physics-safe adaptive compute alloc), "
+            "PR-2 (targeted Reanalyze + 20%% random audit + adaptive cadence), "
+            "PR-3 (IntentWorkingMemory in M5Policy), and "
+            "PR-4 (same-prefix paired persist-vs-revise counterfactual distillation: "
+            "closed-loop midpoint-verified Branch P M=6/10 + 4-shock readback surprise Branch R, "
+            "lambda_revise=0.40); any explicit CLI flag overrides the preset"
+        ),
+    )
 
     # Architecture (Blackwell G4 flagship defaults)
     ap.add_argument("--size", type=str, default="small", choices=tuple(M5_SIZES.keys()), help="M.5 model tier")
@@ -87,6 +101,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="learned_gated",
         choices=("fixed_stats", "learned_gated"),
         help="Pair memory representation (default: 'learned_gated')",
+    )
+    ap.add_argument(
+        "--use-intent-memory",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable V4.3 per-MV IntentWorkingMemory inside M5Policy (default: False; --v43-flagship: True)",
     )
     ap.add_argument("--window", type=int, default=128, help="Temporal history window length")
     ap.add_argument("--patch", type=int, default=8, help="Temporal patch size (divides window)")
@@ -277,7 +297,49 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--adaptive-compute-alloc",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Enable V4.3 physics-safe adaptive horizon allocation (Tier 0 calm K=4 at full H_phys_settle, Tier 1 fast linear H in [32,48], Tier 2 post-H_no_prune tail narrowing, fast/slow split, dead-branch early exit; default: False)",
+        help="Enable V4.3 physics-safe adaptive horizon allocation (Tier 0 calm K=4 at full H_phys_settle, Tier 1 fast linear H in [32,48], Tier 2 post-H_no_prune tail narrowing, fast/slow split, dead-branch early exit; default: False; --v43-flagship: True)",
+    )
+    ap.add_argument(
+        "--persist-revise-distill",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable V4.3 same-prefix paired Persist-vs-Revise counterfactual distillation (closed-loop midpoint-verified Branch P + 4-shock readback surprise Branch R; default: False; --v43-flagship: True)",
+    )
+    ap.add_argument(
+        "--persist-chunk-len",
+        type=int,
+        default=None,
+        help="Compact Branch P verified persist chunk length on nominal plants (default: 6)",
+    )
+    ap.add_argument(
+        "--persist-long-delay-chunk-len",
+        type=int,
+        default=None,
+        help="Branch P verified persist chunk length on long-delay plants (default: 10)",
+    )
+    ap.add_argument(
+        "--persist-midpoint-check",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable closed-loop midpoint re-decision verification at tau_r=min(4, M_P//2) on Branch P (default: True)",
+    )
+    ap.add_argument(
+        "--revise-counterfactual-prob",
+        type=float,
+        default=None,
+        help="Probability of generating Branch R counterfactual readback surprise on eligible active forks (default: 1.0)",
+    )
+    ap.add_argument(
+        "--revise-tail-len",
+        type=int,
+        default=None,
+        help="Branch R post-shock corrective rollout tail length M_R_tail (default: 3)",
+    )
+    ap.add_argument(
+        "--lambda-revise",
+        type=float,
+        default=None,
+        help="Contrastive Branch R revision loss weight lambda_revise (default: 0.40)",
     )
     ap.add_argument(
         "--adaptive-horizon",
@@ -410,20 +472,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--targeted-reanalyze",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Enable V4.3 zero-simulator pre-screened decision-flip Targeted Reanalyze + disjoint Random Audit slice (default: False)",
+        default=None,
+        help="Enable V4.3 zero-simulator pre-screened decision-flip Targeted Reanalyze + disjoint Random Audit slice (default: False; --v43-flagship: True)",
     )
     ap.add_argument(
         "--reanalyze-audit-frac",
         type=float,
-        default=0.20,
+        default=None,
         help="Disjoint Random Audit fraction of reanalyze-batch for unbiased missed-correction rate telemetry (default: 0.20)",
     )
     ap.add_argument(
         "--reanalyze-adaptive-cadence",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="Enable self-regulating Reanalyze cadence backoff/snap-back based on targeted decision-change rate (default: False)",
+        default=None,
+        help="Enable self-regulating Reanalyze cadence backoff/snap-back based on targeted decision-change rate (default: False; --v43-flagship: True)",
     )
     ap.add_argument("--priority-floor", type=float, default=0.25, help="Floor sampling priority preserving calm/normal states")
 
@@ -518,10 +580,21 @@ _UNSET = object()
 def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConfig:
     v4 = bool(getattr(args, "v4_flagship", False))
     v42 = bool(getattr(args, "v42_flagship", False))
+    v43 = bool(getattr(args, "v43_flagship", False))
 
-    def _pick(val: object, legacy_def: object, v4_def: object, v42_def: object = _UNSET) -> object:
+    def _pick(
+        val: object,
+        legacy_def: object,
+        v4_def: object,
+        v42_def: object = _UNSET,
+        v43_def: object = _UNSET,
+    ) -> object:
         if val is not None:
             return val
+        if v43:
+            if v43_def is not _UNSET:
+                return v43_def
+            return v4_def if v42_def is _UNSET else v42_def
         if v42:
             return v4_def if v42_def is _UNSET else v42_def
         return v4_def if v4 else legacy_def
@@ -539,6 +612,7 @@ def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConf
         grad_ckpt=bool(args.grad_ckpt),
         temporal_mode=str(args.temporal_mode),  # type: ignore[arg-type]
         pair_mem_mode=str(args.pair_mem_mode),  # type: ignore[arg-type]
+        use_intent_memory=bool(_pick(getattr(args, "use_intent_memory", None), False, False, False, True)),
         batch_size=int(args.batch_size),
         max_batch_24=int(args.max_batch_24),
         max_batch_48=int(args.max_batch_48),
@@ -573,14 +647,21 @@ def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConf
         diff_step_scales=_parse_step_scales(args.diff_step_scales),
         diff_policy_continuation=bool(_pick(getattr(args, "diff_policy_continuation", None), False, True)),
         distill_target_mode=str(_pick(getattr(args, "distill_target_mode", None), "mixture", "best", "mixture")),  # type: ignore[arg-type]
-        dense_chunk_len=int(_pick(getattr(args, "dense_chunk_len", None), 1, 8, 1)),
+        dense_chunk_len=int(_pick(getattr(args, "dense_chunk_len", None), 1, 8, 1, 10)),
         chunk_omega_decay=float(_pick(getattr(args, "chunk_omega_decay", None), 0.92, 0.92, 0.40)),
         full_horizon_hold=bool(_pick(getattr(args, "full_horizon_hold", None), False, False, True)),
         calm_hold_zero_mixture=bool(_pick(getattr(args, "calm_hold_zero_mixture", None), False, False, True)),
         diff_calm_guard=bool(_pick(getattr(args, "diff_calm_guard", None), False, False, True)),
-        compact_candidate_bank=bool(_pick(getattr(args, "compact_candidate_bank", None), False, False, False)),
-        urgency_coord=getattr(args, "urgency_coord", None),
-        adaptive_compute_alloc=bool(_pick(getattr(args, "adaptive_compute_alloc", None), False, False, False)),
+        compact_candidate_bank=bool(_pick(getattr(args, "compact_candidate_bank", None), False, False, False, True)),
+        urgency_coord=_pick(getattr(args, "urgency_coord", None), None, None, None, True),  # type: ignore[arg-type]
+        adaptive_compute_alloc=bool(_pick(getattr(args, "adaptive_compute_alloc", None), False, False, False, True)),
+        persist_revise_distill=bool(_pick(getattr(args, "persist_revise_distill", None), False, False, False, True)),
+        persist_chunk_len=int(_pick(getattr(args, "persist_chunk_len", None), 6, 6, 6, 6)),
+        persist_long_delay_chunk_len=int(_pick(getattr(args, "persist_long_delay_chunk_len", None), 10, 10, 10, 10)),
+        persist_midpoint_check=bool(_pick(getattr(args, "persist_midpoint_check", None), True, True, True, True)),
+        revise_counterfactual_prob=float(_pick(getattr(args, "revise_counterfactual_prob", None), 1.0, 1.0, 1.0, 1.0)),
+        revise_tail_len=int(_pick(getattr(args, "revise_tail_len", None), 3, 3, 3, 3)),
+        lambda_revise=float(_pick(getattr(args, "lambda_revise", None), 0.40, 0.40, 0.40, 0.40)),
         adaptive_horizon=bool(_pick(getattr(args, "adaptive_horizon", None), False, True)),
         max_adaptive_horizon=int(_pick(getattr(args, "max_adaptive_horizon", None), 144, 144)),
         max_adaptive_diff_horizon=int(_pick(getattr(args, "max_adaptive_diff_horizon", None), 136, 136)),
@@ -606,9 +687,9 @@ def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConf
         reanalyze_every=int(args.reanalyze_every),
         reanalyze_batch_size=int(args.reanalyze_batch),
         reanalyze_min_age=int(args.reanalyze_min_age),
-        targeted_reanalyze=bool(getattr(args, "targeted_reanalyze", False)),
-        reanalyze_audit_frac=float(getattr(args, "reanalyze_audit_frac", 0.20)),
-        reanalyze_adaptive_cadence=bool(getattr(args, "reanalyze_adaptive_cadence", False)),
+        targeted_reanalyze=bool(_pick(getattr(args, "targeted_reanalyze", None), False, False, False, True)),
+        reanalyze_audit_frac=float(_pick(getattr(args, "reanalyze_audit_frac", None), 0.20, 0.20, 0.20, 0.20)),
+        reanalyze_adaptive_cadence=bool(_pick(getattr(args, "reanalyze_adaptive_cadence", None), False, False, False, True)),
         priority_floor=float(args.priority_floor),
         distill_updates=int(args.distill_updates),
         distill_batch_size=int(args.distill_batch_size),

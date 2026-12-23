@@ -98,14 +98,17 @@ from aio.m4.obs_v2 import (
 from aio.m5_search.horizon_adapt import compute_causal_delay_horizon
 from aio.m5_search.replay_reanalyze import (
     ChunkForwardGroup,
+    PairedPersistReviseGroup,
     PreparedPrefixGroup,
     ReanalyzeResult,
     SearchReplayBuffer,
     SearchReplayItem,
+    _cat_obs_v2_time,
     _slice_obs_v2_time,
     can_pre_freeze_snapshot,
     compute_top2_margin_rel,
     forward_items_chunk_with_prefix_grad,
+    forward_items_paired_persist_revise,
     forward_items_with_prefix_grad,
     invoke_search_at_fork,
     m5_state_to_cpu,
@@ -299,6 +302,7 @@ class SearchDistillConfig:
     grad_ckpt: bool = False
     temporal_mode: Literal["gru_ms", "gated_linear"] = "gated_linear"
     pair_mem_mode: Literal["fixed_stats", "learned_gated"] = "learned_gated"
+    use_intent_memory: bool = False
 
     # Multi-domain Hflash episode & VRAM-safe shape scaling (Blackwell G4 defaults)
     batch_size: int = 48
@@ -348,6 +352,14 @@ class SearchDistillConfig:
     compact_candidate_bank: bool = False
     urgency_coord: Optional[bool] = None
     adaptive_compute_alloc: bool = False
+    persist_revise_distill: bool = False
+    persist_chunk_len: int = 6
+    persist_long_delay_chunk_len: int = 10
+    persist_midpoint_check: bool = True
+    revise_counterfactual_prob: float = 1.0
+    revise_tail_len: int = 3
+    lambda_revise: float = 0.40
+    persist_omega_decay: float = 0.85
     adaptive_horizon: bool = False
     max_adaptive_horizon: int = 144
     max_adaptive_diff_horizon: int = 136
@@ -472,6 +484,22 @@ class SearchDistillConfig:
             raise ValueError(f"fresh_mix_frac must be in [0, 1], got {self.fresh_mix_frac!r}")
         if not (0.0 <= float(self.long_stream_prob) <= 1.0):
             raise ValueError(f"long_stream_prob must be in [0, 1], got {self.long_stream_prob!r}")
+        if int(self.persist_chunk_len) < 1:
+            raise ValueError(f"persist_chunk_len must be >= 1, got {self.persist_chunk_len!r}")
+        if int(self.persist_long_delay_chunk_len) < 1:
+            raise ValueError(
+                f"persist_long_delay_chunk_len must be >= 1, got {self.persist_long_delay_chunk_len!r}"
+            )
+        if not (0.0 <= float(self.revise_counterfactual_prob) <= 1.0):
+            raise ValueError(
+                f"revise_counterfactual_prob must be in [0, 1], got {self.revise_counterfactual_prob!r}"
+            )
+        if int(self.revise_tail_len) < 1:
+            raise ValueError(f"revise_tail_len must be >= 1, got {self.revise_tail_len!r}")
+        if float(self.lambda_revise) < 0.0:
+            raise ValueError(f"lambda_revise must be >= 0, got {self.lambda_revise!r}")
+        if not (0.0 < float(self.persist_omega_decay) <= 1.0):
+            raise ValueError(f"persist_omega_decay must be in (0, 1], got {self.persist_omega_decay!r}")
 
     def to_m5_config(self) -> M5Config:
         return M5Config(
@@ -486,6 +514,7 @@ class SearchDistillConfig:
             grad_ckpt=bool(self.grad_ckpt),
             temporal_mode=self.temporal_mode,
             pair_mem_mode=self.pair_mem_mode,
+            use_intent_memory=bool(self.use_intent_memory),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -924,6 +953,12 @@ def _build_search_config(cfg: SearchDistillConfig, *, use_bf16: bool = False) ->
         "compact_candidate_bank": bool(getattr(cfg, "compact_candidate_bank", False)),
         "urgency_coord": getattr(cfg, "urgency_coord", None),
         "adaptive_compute_alloc": bool(getattr(cfg, "adaptive_compute_alloc", False)),
+        "persist_revise_distill": bool(getattr(cfg, "persist_revise_distill", False)),
+        "persist_chunk_len": int(getattr(cfg, "persist_chunk_len", 6)),
+        "persist_long_delay_chunk_len": int(getattr(cfg, "persist_long_delay_chunk_len", 10)),
+        "persist_midpoint_check": bool(getattr(cfg, "persist_midpoint_check", True)),
+        "revise_counterfactual_prob": float(getattr(cfg, "revise_counterfactual_prob", 1.0)),
+        "revise_tail_len": int(getattr(cfg, "revise_tail_len", 3)),
     }
     try:
         accepted = {f.name for f in dc_fields(SearchConfig)}
@@ -1961,6 +1996,9 @@ class M5SearchDistillEngine:
             fork_tick_vals: list[float] = []
             h_eff_vals: list[float] = []
             chunk_len_vals: list[float] = []
+            persist_mid_rev_vals: list[float] = []
+            revise_trig_vals: list[float] = []
+            revise_win_vals: list[float] = []
             ep_cand_win_counts: dict[str, int] = {}
             win_cnt = 0
             total_searched = 0
@@ -2145,6 +2183,12 @@ class M5SearchDistillEngine:
 
                         res_stats = getattr(res, "stats", None) or {}
                         h_eff_vals.append(float(res_stats.get("h_roll_eff", h_roll_ep)))
+                        if "persist_midpoint_revised_frac" in res_stats:
+                            persist_mid_rev_vals.append(float(res_stats["persist_midpoint_revised_frac"]))
+                        if "revise_trigger_frac" in res_stats:
+                            revise_trig_vals.append(float(res_stats["revise_trigger_frac"]))
+                        if "revise_win_frac" in res_stats:
+                            revise_win_vals.append(float(res_stats["revise_win_frac"]))
                         cw_counts_f = res_stats.get("cand_win_counts_by_kind")
                         if isinstance(cw_counts_f, Mapping):
                             for k_nm, k_cnt_v in cw_counts_f.items():
@@ -2184,6 +2228,38 @@ class M5SearchDistillEngine:
                             if (has_res_chunks and res_cobs is not None and len(res_cobs) > 0)
                             else None
                         )
+
+                        # Optional V4.3 same-prefix contradictory readback counterfactual (`Branch R`)
+                        res_ra = getattr(res, "rev_actions", None)
+                        res_ram = getattr(res, "rev_auth_mask", None)
+                        res_rvm = getattr(res, "rev_valid_mask", None)
+                        res_robs = getattr(res, "rev_obs_v2", None)
+                        res_rtau = getattr(res, "rev_shock_tau", None)
+                        res_rkind = getattr(res, "rev_shock_kind", None)
+                        res_rconf = getattr(res, "rev_confidence", None)
+                        has_res_rev = (
+                            res_ra is not None
+                            and res_rvm is not None
+                            and res_robs is not None
+                            and len(res_robs) > 0
+                            and res_rtau is not None
+                            and res_rconf is not None
+                        )
+                        ra_cpu = res_ra.detach().to(device="cpu", dtype=torch.float32) if has_res_rev else None
+                        ram_cpu = (
+                            res_ram.detach().to(device="cpu", dtype=torch.bool)
+                            if (has_res_rev and res_ram is not None)
+                            else None
+                        )
+                        rvm_cpu = res_rvm.detach().to(device="cpu", dtype=torch.bool) if has_res_rev else None
+                        rtau_list = res_rtau.detach().to(device="cpu", dtype=torch.long).tolist() if has_res_rev else None
+                        rkind_list = (
+                            res_rkind.detach().to(device="cpu", dtype=torch.long).tolist()
+                            if (has_res_rev and res_rkind is not None)
+                            else None
+                        )
+                        rconf_list = res_rconf.detach().to(device="cpu", dtype=torch.float32).tolist() if has_res_rev else None
+                        robs_seq_cpu = obs_v2_step_to_cpu(stack_obs_v2_steps(res_robs, dim=1)) if has_res_rev else None
 
                         for loc_i, orig_u in enumerate(alive_list):
                             o_q = float(orig_q_list[loc_i])
@@ -2289,6 +2365,42 @@ class M5SearchDistillEngine:
                                     u_chunk_valid = cvm_cpu[loc_i, :m_i].clone()
                             chunk_len_vals.append(float(u_chunk_len))
 
+                            u_rev_obs: Optional[ObsV2Step] = None
+                            u_rev_act: Optional[torch.Tensor] = None
+                            u_rev_auth: Optional[torch.Tensor] = None
+                            u_rev_tau = 0
+                            u_rev_kind = 0
+                            u_rev_conf = 0.0
+                            if (
+                                has_res_rev
+                                and ra_cpu is not None
+                                and rvm_cpu is not None
+                                and rtau_list is not None
+                                and rconf_list is not None
+                                and robs_seq_cpu is not None
+                            ):
+                                r_tau_i = int(rtau_list[loc_i])
+                                r_conf_i = float(rconf_list[loc_i])
+                                m_r_i = int(rvm_cpu[loc_i].sum().item())
+                                obs_r_len_i = r_tau_i + m_r_i - 1
+                                if (
+                                    r_tau_i >= 1
+                                    and r_conf_i > 0.0
+                                    and m_r_i >= 1
+                                    and int(robs_seq_cpu.cv_feat.shape[1]) >= obs_r_len_i
+                                ):
+                                    u_rev_obs = _slice_obs_v2_time(
+                                        select_obs_v2_step(robs_seq_cpu, loc_i, device="cpu"),
+                                        0,
+                                        obs_r_len_i,
+                                        contiguous=True,
+                                    )
+                                    u_rev_act = ra_cpu[loc_i, :m_r_i].clone()
+                                    u_rev_auth = ram_cpu[loc_i, :m_r_i].clone() if ram_cpu is not None else None
+                                    u_rev_tau = r_tau_i
+                                    u_rev_kind = int(rkind_list[loc_i]) if rkind_list is not None else 0
+                                    u_rev_conf = r_conf_i
+
                             item = SearchReplayItem(
                                 obs_prefix=u_obs_prefix,
                                 obs_v2_at_fork=u_obs_fork,
@@ -2329,6 +2441,12 @@ class M5SearchDistillEngine:
                                 chunk_value_targets=u_chunk_val,
                                 chunk_valid_mask=u_chunk_valid,
                                 chunk_len=u_chunk_len,
+                                rev_obs_v2=u_rev_obs,
+                                rev_actions=u_rev_act,
+                                rev_auth_mask=u_rev_auth,
+                                rev_shock_tau=u_rev_tau,
+                                rev_shock_kind=u_rev_kind,
+                                rev_confidence=u_rev_conf,
                                 is_pre_frozen=item_is_pre_frozen,
                                 top2_margin_rel=float(top2_margin_list[loc_i]) if loc_i < len(top2_margin_list) else 1.0,
                                 best_survived=bool(best_surv_list[loc_i]),
@@ -2524,6 +2642,11 @@ class M5SearchDistillEngine:
         )
         h_roll_eff_mean = sum(h_eff_vals) / float(len(h_eff_vals)) if h_eff_vals else float(h_roll_ep)
         mean_chunk_len = sum(chunk_len_vals) / float(len(chunk_len_vals)) if chunk_len_vals else 1.0
+        persist_mid_rev_mean = (
+            sum(persist_mid_rev_vals) / float(len(persist_mid_rev_vals)) if persist_mid_rev_vals else 0.0
+        )
+        revise_trig_mean = sum(revise_trig_vals) / float(len(revise_trig_vals)) if revise_trig_vals else 0.0
+        revise_win_mean = sum(revise_win_vals) / float(len(revise_win_vals)) if revise_win_vals else 0.0
         long_slots_frac = float(self._long_slots_opened) / float(max(1, self._total_slots_opened))
         late_improv_mean = float(mean_improv) if seg_idx >= 1 else 0.0
 
@@ -2545,6 +2668,9 @@ class M5SearchDistillEngine:
             "mean_fork_tick": float(mean_fork_tick),
             "h_roll_eff": float(h_roll_eff_mean),
             "mean_chunk_len": float(mean_chunk_len),
+            "persist_midpoint_revised_frac": float(persist_mid_rev_mean),
+            "revise_trigger_frac": float(revise_trig_mean),
+            "revise_win_frac": float(revise_win_mean),
             "long_slots_frac": float(long_slots_frac),
             "pure_student_rollout": bool(pure_student_rollout),
             "late_improv_mean": float(late_improv_mean),
@@ -2645,6 +2771,10 @@ class M5SearchDistillEngine:
             return {
                 "distill_loss": 0.0,
                 "policy_loss": 0.0,
+                "loss_pi_root": 0.0,
+                "loss_pi_persist": 0.0,
+                "loss_pi_revise": 0.0,
+                "revise_frac": 0.0,
                 "val_twohot_ce": 0.0,
                 "ema_loss": 0.0,
                 "grad_norm": 0.0,
@@ -2658,9 +2788,14 @@ class M5SearchDistillEngine:
         ac_enabled = bool(self.use_bf16 and dev.type == "cuda")
         target_mode = str(getattr(cfg, "distill_target_mode", "mixture"))
         use_age_decay = float(getattr(cfg, "policy_age_half_life", 0.0)) > 0.0
+        use_pr_distill = bool(getattr(cfg, "persist_revise_distill", False))
+        lambda_revise = float(getattr(cfg, "lambda_revise", 0.40))
+        persist_omega = float(getattr(cfg, "persist_omega_decay", 0.85))
 
         # Global denominators across all shape groups for exact gradient invariance
         total_conf = 0.0
+        total_rev_conf = 0.0
+        total_rev_items = 0
         total_has_auth = 0
         active_conf_n = 0
         age_decay_by_obj: dict[int, float] = {}
@@ -2687,6 +2822,15 @@ class M5SearchDistillEngine:
                 total_conf += c_val
                 if c_val > 0.0:
                     active_conf_n += 1
+            if use_pr_distill and it.has_revise_branch:
+                r_auth_ok = (
+                    bool(it.rev_auth_mask.any().item())
+                    if it.rev_auth_mask is not None
+                    else bool(it.auth_mask.any().item())
+                )
+                if r_auth_ok:
+                    total_rev_items += 1
+                    total_rev_conf += max(0.0, float(it.rev_confidence)) * decay_i
 
         self.wrapper.policy.train()
         value_head = getattr(self.wrapper, "value_head", None)
@@ -2699,202 +2843,493 @@ class M5SearchDistillEngine:
 
         acc_total_t = torch.zeros((), device=dev, dtype=torch.float64)
         acc_pi_t = torch.zeros((), device=dev, dtype=torch.float64)
+        acc_pi_root_t = torch.zeros((), device=dev, dtype=torch.float64)
+        acc_pi_persist_t = torch.zeros((), device=dev, dtype=torch.float64)
+        acc_pi_revise_t = torch.zeros((), device=dev, dtype=torch.float64)
         acc_val_t = torch.zeros((), device=dev, dtype=torch.float64)
         acc_ema_t = torch.zeros((), device=dev, dtype=torch.float64)
         any_grad_term = False
 
         need_ema = float(cfg.beta_ema) > 0.0 and total_has_auth > 0 and total_conf > 1e-8
 
-        for _shape_key, grp_items in shape_groups.items():
-            chunk_groups: list[ChunkForwardGroup] = forward_items_chunk_with_prefix_grad(
-                self.wrapper.policy,
-                grp_items,
-                device=dev,
-                use_bf16=self.use_bf16,
-                prefix_grad_len=int(cfg.prefix_grad_len),
-                value_head=value_head,
-                compute_value=want_val,
-            )
+        if use_pr_distill:
+            rev_denom_global = max(total_conf, total_rev_conf, 1e-6)
+            for _shape_key, grp_items in shape_groups.items():
+                pr_groups: list[PairedPersistReviseGroup] = forward_items_paired_persist_revise(
+                    self.wrapper.policy,
+                    grp_items,
+                    device=dev,
+                    use_bf16=self.use_bf16,
+                    prefix_grad_len=int(cfg.prefix_grad_len),
+                    value_head=value_head,
+                    compute_value=want_val,
+                )
 
-            for cg in chunk_groups:
-                ord_items = [grp_items[i] for i in cg.idxs]
-                mu_chunk = cg.mu_chunk  # (B_g, M_g, M) FP32 with grad!
-                b_g, m_g, nmv = mu_chunk.shape
+                for pg in pr_groups:
+                    ord_items = [grp_items[i] for i in pg.idxs]
+                    mu_root = pg.mu_root                  # (B_g, M) FP32 with grad!
+                    mu_p_tail = pg.mu_p_tail              # (B_g, max_t_p, M) or None
+                    mu_r_tail = pg.mu_r_tail              # (N_rev, max_t_r, M) or None
+                    b_g, nmv = mu_root.shape
+                    m_p_g = 1 + int(pg.max_t_p)
 
-                # Assemble chunk targets on CPU once, then ONE H2D transfer per subgroup
-                tgt_act_cpu = torch.zeros((b_g, m_g, nmv), dtype=torch.float32)
-                tgt_auth_cpu = torch.zeros((b_g, m_g, nmv), dtype=torch.float32)
-                tgt_valid_cpu = torch.zeros((b_g, m_g), dtype=torch.bool)
-                tgt_val_cpu = torch.zeros((b_g, m_g), dtype=torch.float32)
-                conf_list: list[float] = []
-                decay_list: list[float] = []
+                    # Assemble Branch P targets on CPU once, then ONE H2D transfer per subgroup
+                    tgt_act_cpu = torch.zeros((b_g, m_p_g, nmv), dtype=torch.float32)
+                    tgt_auth_cpu = torch.zeros((b_g, m_p_g, nmv), dtype=torch.float32)
+                    tgt_valid_cpu = torch.zeros((b_g, m_p_g), dtype=torch.bool)
+                    tgt_val_cpu = torch.zeros((b_g, m_p_g), dtype=torch.float32)
+                    conf_list: list[float] = []
+                    decay_list: list[float] = []
 
-                if target_mode == "mixture":
-                    k_max = max(int(it.cand_actions_t0.shape[0]) for it in ord_items)
-                    cand_act_cpu: Optional[torch.Tensor] = torch.zeros((b_g, k_max, nmv), dtype=torch.float32)
-                    cand_w_cpu: Optional[torch.Tensor] = torch.zeros((b_g, k_max), dtype=torch.float32)
-                else:
-                    cand_act_cpu = None
-                    cand_w_cpu = None
-
-                sub_has_active_conf = False
-                for row_i, it in enumerate(ord_items):
-                    c_i = max(0.0, float(it.sample_confidence))
-                    d_i = float(age_decay_by_obj.get(id(it), 1.0))
-                    conf_list.append(c_i)
-                    decay_list.append(d_i)
-
-                    if cand_act_cpu is not None and cand_w_cpu is not None:
-                        ki = int(it.cand_actions_t0.shape[0])
-                        cand_act_cpu[row_i, :ki] = it.cand_actions_t0
-                        cand_w_cpu[row_i, :ki] = it.cand_weights
-
-                    if target_mode == "expected_target":
-                        w_sum = it.cand_weights.sum().clamp_min(1e-12)
-                        a0_tgt = ((it.cand_weights / w_sum)[:, None] * it.cand_actions_t0).sum(dim=0)
+                    if target_mode == "mixture":
+                        k_max = max(int(it.cand_actions_t0.shape[0]) for it in ord_items)
+                        cand_act_cpu: Optional[torch.Tensor] = torch.zeros((b_g, k_max, nmv), dtype=torch.float32)
+                        cand_w_cpu: Optional[torch.Tensor] = torch.zeros((b_g, k_max), dtype=torch.float32)
                     else:
-                        if it.chunk_actions is not None and int(it.chunk_actions.shape[0]) >= 1:
+                        cand_act_cpu = None
+                        cand_w_cpu = None
+
+                    sub_has_active_conf = False
+                    for row_i, it in enumerate(ord_items):
+                        c_i = max(0.0, float(it.sample_confidence))
+                        d_i = float(age_decay_by_obj.get(id(it), 1.0))
+                        conf_list.append(c_i)
+                        decay_list.append(d_i)
+
+                        if cand_act_cpu is not None and cand_w_cpu is not None:
+                            ki = int(it.cand_actions_t0.shape[0])
+                            cand_act_cpu[row_i, :ki] = it.cand_actions_t0
+                            cand_w_cpu[row_i, :ki] = it.cand_weights
+
+                        if target_mode == "expected_target":
+                            w_sum = it.cand_weights.sum().clamp_min(1e-12)
+                            a0_tgt = ((it.cand_weights / w_sum)[:, None] * it.cand_actions_t0).sum(dim=0)
+                        elif it.chunk_actions is not None and int(it.chunk_actions.shape[0]) >= 1:
                             a0_tgt = it.chunk_actions[0]
                         else:
                             best_k = int(it.cand_weights.argmax().item())
                             a0_tgt = it.cand_actions_t0[best_k]
 
-                    if it.chunk_actions is not None and it.chunk_len > 1 and m_g > 1:
-                        m_i = min(m_g, int(it.chunk_len), int(it.chunk_actions.shape[0]))
-                        tgt_act_cpu[row_i, :m_i] = it.chunk_actions[:m_i]
-                        if target_mode == "expected_target":
+                        if it.chunk_actions is not None and it.chunk_len > 1 and m_p_g > 1:
+                            m_i = min(m_p_g, int(it.chunk_len), int(it.chunk_actions.shape[0]))
+                            tgt_act_cpu[row_i, :m_i] = it.chunk_actions[:m_i]
+                            if target_mode == "expected_target":
+                                tgt_act_cpu[row_i, 0] = a0_tgt
+                            if it.chunk_auth_mask is not None and int(it.chunk_auth_mask.shape[0]) >= m_i:
+                                tgt_auth_cpu[row_i, :m_i] = it.chunk_auth_mask[:m_i].float()
+                            else:
+                                tgt_auth_cpu[row_i, :m_i] = it.auth_mask[None, :].expand(m_i, nmv).float()
+                            if it.chunk_valid_mask is not None and int(it.chunk_valid_mask.shape[0]) >= m_i:
+                                tgt_valid_cpu[row_i, :m_i] = it.chunk_valid_mask[:m_i]
+                            else:
+                                tgt_valid_cpu[row_i, :m_i] = True
+                            if it.chunk_value_targets is not None and int(it.chunk_value_targets.shape[0]) >= m_i:
+                                tgt_val_cpu[row_i, :m_i] = it.chunk_value_targets[:m_i]
+                            else:
+                                tgt_val_cpu[row_i, :m_i] = float(it.target_value)
+                        else:
                             tgt_act_cpu[row_i, 0] = a0_tgt
-                        if it.chunk_auth_mask is not None and int(it.chunk_auth_mask.shape[0]) >= m_i:
-                            tgt_auth_cpu[row_i, :m_i] = it.chunk_auth_mask[:m_i].float()
-                        else:
-                            tgt_auth_cpu[row_i, :m_i] = it.auth_mask[None, :].expand(m_i, nmv).float()
-                        if it.chunk_valid_mask is not None and int(it.chunk_valid_mask.shape[0]) >= m_i:
-                            tgt_valid_cpu[row_i, :m_i] = it.chunk_valid_mask[:m_i]
-                        else:
-                            tgt_valid_cpu[row_i, :m_i] = True
-                        if it.chunk_value_targets is not None and int(it.chunk_value_targets.shape[0]) >= m_i:
-                            tgt_val_cpu[row_i, :m_i] = it.chunk_value_targets[:m_i]
-                        else:
-                            tgt_val_cpu[row_i, :m_i] = float(it.target_value)
-                    else:
-                        tgt_act_cpu[row_i, 0] = a0_tgt
-                        tgt_auth_cpu[row_i, 0] = it.auth_mask.float()
-                        tgt_valid_cpu[row_i, 0] = True
-                        tgt_val_cpu[row_i, 0] = float(it.target_value)
+                            tgt_auth_cpu[row_i, 0] = it.auth_mask.float()
+                            tgt_valid_cpu[row_i, 0] = True
+                            tgt_val_cpu[row_i, 0] = float(it.target_value)
 
-                    if c_i * d_i > 0.0 and bool(
-                        (tgt_auth_cpu[row_i].sum(dim=-1) > 0.5).logical_and(tgt_valid_cpu[row_i]).any().item()
-                    ):
-                        sub_has_active_conf = True
+                        if c_i * d_i > 0.0 and bool(
+                            (tgt_auth_cpu[row_i].sum(dim=-1) > 0.5).logical_and(tgt_valid_cpu[row_i]).any().item()
+                        ):
+                            sub_has_active_conf = True
 
-                tgt_act = tgt_act_cpu.to(device=dev, dtype=torch.float32)
-                tgt_auth = tgt_auth_cpu.to(device=dev, dtype=torch.float32)
-                tgt_valid = tgt_valid_cpu.to(device=dev, dtype=torch.bool)
-                tgt_val = tgt_val_cpu.to(device=dev, dtype=torch.float32)
-                conf_t = torch.tensor(conf_list, device=dev, dtype=torch.float32)
-                decay_t = torch.tensor(decay_list, device=dev, dtype=torch.float32)
+                    tgt_act = tgt_act_cpu.to(device=dev, dtype=torch.float32)
+                    tgt_auth = tgt_auth_cpu.to(device=dev, dtype=torch.float32)
+                    tgt_valid = tgt_valid_cpu.to(device=dev, dtype=torch.bool)
+                    tgt_val = tgt_val_cpu.to(device=dev, dtype=torch.float32)
+                    conf_t = torch.tensor(conf_list, device=dev, dtype=torch.float32)
+                    decay_t = torch.tensor(decay_list, device=dev, dtype=torch.float32)
 
-                auth_denom_bm = tgt_auth.sum(dim=-1).clamp_min(1.0)  # (B_g, M_g)
-                has_auth_bm = tgt_auth.sum(dim=-1) > 0.5  # (B_g, M_g)
-                tick_active = tgt_valid & has_auth_bm  # (B_g, M_g)
-                has_auth_any = tick_active.any(dim=-1).to(dtype=torch.float32)  # (B_g,)
-                eff_conf = conf_t * decay_t * has_auth_any  # (B_g,)
-
-                # Normalized temporal chunk weights omega_tau = chunk_omega_decay^tau (identical scale for M=1 & M>1!)
-                if m_g == 1:
-                    w_tau_norm = tick_active.to(dtype=torch.float32)
-                else:
-                    omega_base = float(getattr(cfg, "chunk_omega_decay", 0.92))
-                    omega_tau = torch.pow(
-                        torch.full((m_g,), omega_base, device=dev, dtype=torch.float32),
-                        torch.arange(m_g, device=dev, dtype=torch.float32),
+                    auth_denom_bm = tgt_auth.sum(dim=-1).clamp_min(1.0)
+                    has_auth_bm = tgt_auth.sum(dim=-1) > 0.5
+                    tick_active_p = tgt_valid & has_auth_bm
+                    has_auth_root = tick_active_p[:, 0]
+                    has_auth_tail = (
+                        tick_active_p[:, 1:].any(dim=-1)
+                        if m_p_g > 1
+                        else torch.zeros((b_g,), device=dev, dtype=torch.bool)
                     )
-                    w_tau_raw = omega_tau[None, :] * tick_active.to(dtype=torch.float32)
-                    w_tau_norm = w_tau_raw / w_tau_raw.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+                    has_auth_any = tick_active_p.any(dim=-1).to(dtype=torch.float32)
+                    eff_conf = conf_t * decay_t * has_auth_any
 
-                # 1. Unified Policy Loss (FP32 SmoothL1): "best" / "expected_target" / legacy "mixture"
-                loss_pi_sub: Optional[torch.Tensor] = None
-                if total_conf > 1e-8 and sub_has_active_conf:
-                    if target_mode == "mixture":
-                        assert cand_act_cpu is not None and cand_w_cpu is not None
-                        cand_act = cand_act_cpu.to(device=dev, dtype=torch.float32)
-                        cand_w = cand_w_cpu.to(device=dev, dtype=torch.float32)
-                        mu0_exp = mu_chunk[:, 0, :].unsqueeze(1).expand_as(cand_act)
-                        elem_h0 = F.smooth_l1_loss(
-                            mu0_exp, cand_act, reduction="none", beta=float(cfg.huber_beta)
-                        )
-                        d_bk0 = (elem_h0 * tgt_auth[:, 0:1, :]).sum(dim=-1) / auth_denom_bm[:, 0:1]
-                        d_0 = (cand_w * d_bk0).sum(dim=-1)  # (B_g,)
-                        if m_g == 1:
-                            per_item_pi = d_0
+                    # Balance L_root & L_persist cleanly: (0.50, 0.50) when M_P > 1; (1.0, 0.0) when M_P == 1
+                    w_root = torch.where(
+                        has_auth_root,
+                        torch.where(has_auth_tail, torch.full_like(eff_conf, 0.50), torch.ones_like(eff_conf)),
+                        torch.zeros_like(eff_conf),
+                    )
+                    w_persist = torch.where(
+                        has_auth_tail,
+                        torch.where(has_auth_root, torch.full_like(eff_conf, 0.50), torch.ones_like(eff_conf)),
+                        torch.zeros_like(eff_conf),
+                    )
+
+                    loss_pi_root_sub: Optional[torch.Tensor] = None
+                    loss_pi_persist_sub: Optional[torch.Tensor] = None
+                    loss_pi_revise_sub: Optional[torch.Tensor] = None
+
+                    # 1a. Root tau = 0 (soft top-K "mixture" with calm_hold_zero_mixture, or best/expected)
+                    if total_conf > 1e-8 and sub_has_active_conf:
+                        if target_mode == "mixture":
+                            assert cand_act_cpu is not None and cand_w_cpu is not None
+                            cand_act = cand_act_cpu.to(device=dev, dtype=torch.float32)
+                            cand_w = cand_w_cpu.to(device=dev, dtype=torch.float32)
+                            mu0_exp = mu_root.unsqueeze(1).expand_as(cand_act)
+                            elem_h0 = F.smooth_l1_loss(
+                                mu0_exp, cand_act, reduction="none", beta=float(cfg.huber_beta)
+                            )
+                            d_bk0 = (elem_h0 * tgt_auth[:, 0:1, :]).sum(dim=-1) / auth_denom_bm[:, 0:1]
+                            d_0 = (cand_w * d_bk0).sum(dim=-1)
                         else:
-                            elem_h_rest = F.smooth_l1_loss(
-                                mu_chunk[:, 1:, :],
-                                tgt_act[:, 1:, :],
-                                reduction="none",
-                                beta=float(cfg.huber_beta),
+                            elem_h0 = F.smooth_l1_loss(
+                                mu_root, tgt_act[:, 0, :], reduction="none", beta=float(cfg.huber_beta)
                             )
-                            d_rest = (elem_h_rest * tgt_auth[:, 1:, :]).sum(dim=-1) / auth_denom_bm[:, 1:]
-                            d_bm = torch.cat((d_0.unsqueeze(1), d_rest), dim=1)
-                            per_item_pi = (w_tau_norm * d_bm).sum(dim=-1)
-                    else:
-                        elem_huber = F.smooth_l1_loss(
-                            mu_chunk, tgt_act, reduction="none", beta=float(cfg.huber_beta)
+                            d_0 = (elem_h0 * tgt_auth[:, 0, :]).sum(dim=-1) / auth_denom_bm[:, 0]
+                        loss_pi_root_sub = (eff_conf * w_root * d_0).sum() / max(total_conf, 1e-6)
+                        acc_pi_root_t = acc_pi_root_t + loss_pi_root_sub.detach().to(torch.float64)
+                        acc_pi_t = acc_pi_t + loss_pi_root_sub.detach().to(torch.float64)
+
+                        # 1b. Verified Persist Tail tau = 1 .. M_P - 1 (weighted by omega_tau = 0.85^tau * eff_conf)
+                        if m_p_g > 1 and mu_p_tail is not None and bool(has_auth_tail.any().item()):
+                            omega_p = torch.pow(
+                                torch.full((m_p_g - 1,), persist_omega, device=dev, dtype=torch.float32),
+                                torch.arange(1, m_p_g, device=dev, dtype=torch.float32),
+                            )
+                            w_p_raw = omega_p[None, :] * tick_active_p[:, 1:].to(dtype=torch.float32)
+                            w_p_norm = w_p_raw / w_p_raw.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+                            elem_p = F.smooth_l1_loss(
+                                mu_p_tail, tgt_act[:, 1:, :], reduction="none", beta=float(cfg.huber_beta)
+                            )
+                            d_p_tail = (elem_p * tgt_auth[:, 1:, :]).sum(dim=-1) / auth_denom_bm[:, 1:]
+                            per_item_p = (w_p_norm * d_p_tail).sum(dim=-1)
+                            loss_pi_persist_sub = (eff_conf * w_persist * per_item_p).sum() / max(total_conf, 1e-6)
+                            acc_pi_persist_t = acc_pi_persist_t + loss_pi_persist_sub.detach().to(torch.float64)
+                            acc_pi_t = acc_pi_t + loss_pi_persist_sub.detach().to(torch.float64)
+
+                    # 1c. Contrastive Revise Tail tau = tau_s .. tau_s + M_R_tail - 1
+                    #     STRICTLY masked to ticks >= rev_shock_tau where readback surprise is causally visible!
+                    if (
+                        mu_r_tail is not None
+                        and len(pg.has_rev_idx) > 0
+                        and lambda_revise > 0.0
+                        and total_rev_conf > 1e-8
+                    ):
+                        n_r = len(pg.has_rev_idx)
+                        max_t_r = int(pg.max_t_r)
+                        rev_act_cpu = torch.zeros((n_r, max_t_r, nmv), dtype=torch.float32)
+                        rev_auth_cpu = torch.zeros((n_r, max_t_r, nmv), dtype=torch.float32)
+                        rev_valid_cpu = torch.zeros((n_r, max_t_r), dtype=torch.bool)
+                        rev_conf_list: list[float] = []
+                        rev_decay_list: list[float] = []
+
+                        for r_pos, row_i in enumerate(pg.has_rev_idx):
+                            it_r = ord_items[row_i]
+                            assert it_r.rev_actions is not None
+                            tau_s_i = int(it_r.rev_shock_tau)
+                            start_t = max(0, tau_s_i - 1)
+                            m_r_i = min(int(it_r.rev_actions.shape[0]), max(0, max_t_r - start_t))
+                            if m_r_i > 0:
+                                rev_act_cpu[r_pos, start_t : start_t + m_r_i] = it_r.rev_actions[:m_r_i]
+                                if it_r.rev_auth_mask is not None and int(it_r.rev_auth_mask.shape[0]) >= m_r_i:
+                                    rev_auth_cpu[r_pos, start_t : start_t + m_r_i] = it_r.rev_auth_mask[:m_r_i].float()
+                                else:
+                                    rev_auth_cpu[r_pos, start_t : start_t + m_r_i] = (
+                                        it_r.auth_mask[None, :].expand(m_r_i, nmv).float()
+                                    )
+                                rev_valid_cpu[r_pos, start_t : start_t + m_r_i] = True
+                            rev_conf_list.append(max(0.0, float(it_r.rev_confidence)))
+                            rev_decay_list.append(float(age_decay_by_obj.get(id(it_r), 1.0)))
+
+                        rev_act = rev_act_cpu.to(device=dev, dtype=torch.float32)
+                        rev_auth = rev_auth_cpu.to(device=dev, dtype=torch.float32)
+                        rev_valid = rev_valid_cpu.to(device=dev, dtype=torch.bool)
+                        rev_conf_t = torch.tensor(rev_conf_list, device=dev, dtype=torch.float32)
+                        rev_decay_t = torch.tensor(rev_decay_list, device=dev, dtype=torch.float32)
+
+                        rev_auth_denom = rev_auth.sum(dim=-1).clamp_min(1.0)
+                        rev_tick_active = rev_valid & (rev_auth.sum(dim=-1) > 0.5)
+                        has_rev_auth = rev_tick_active.any(dim=-1).to(dtype=torch.float32)
+                        if bool(rev_tick_active.any().item()):
+                            elem_r = F.smooth_l1_loss(
+                                mu_r_tail, rev_act, reduction="none", beta=float(cfg.huber_beta)
+                            )
+                            d_r = (elem_r * rev_auth).sum(dim=-1) / rev_auth_denom
+                            rev_f = rev_tick_active.to(dtype=torch.float32)
+                            per_item_rev = (d_r * rev_f).sum(dim=-1) / rev_f.sum(dim=-1).clamp_min(1.0)
+                            eff_rev_w = rev_conf_t * rev_decay_t * has_rev_auth
+                            loss_pi_revise_sub = lambda_revise * (eff_rev_w * per_item_rev).sum() / rev_denom_global
+                            acc_pi_revise_t = acc_pi_revise_t + loss_pi_revise_sub.detach().to(torch.float64)
+                            acc_pi_t = acc_pi_t + loss_pi_revise_sub.detach().to(torch.float64)
+
+                    # 2. Tail-Only EMA Trust-Region Anchor on Branch P
+                    loss_ema_sub: Optional[torch.Tensor] = None
+                    if need_ema:
+                        mu_p_all = (
+                            torch.cat((mu_root.unsqueeze(1), mu_p_tail), dim=1)
+                            if (m_p_g > 1 and mu_p_tail is not None)
+                            else mu_root.unsqueeze(1)
                         )
-                        d_bm = (elem_huber * tgt_auth).sum(dim=-1) / auth_denom_bm  # (B_g, M_g)
-                        per_item_pi = (w_tau_norm * d_bm).sum(dim=-1)  # (B_g,)
-                    loss_pi_sub = (eff_conf * per_item_pi).sum() / max(total_conf, 1e-6)
-                    acc_pi_t = acc_pi_t + loss_pi_sub.detach().to(torch.float64)
+                        obs_ema_p = (
+                            _cat_obs_v2_time((pg.obs_pre_root, pg.obs_p_tail))
+                            if pg.obs_p_tail is not None
+                            else pg.obs_pre_root
+                        )
+                        with torch.no_grad():
+                            with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                                mu_ema_seq, _ls_ema, _end_ema = self.ema_policy.forward_sequence(
+                                    obs_ema_p,
+                                    pg.prior,
+                                    pg.dt,
+                                    init_state=pg.st_after_warmup.detach(),
+                                )
+                            mu_ema_p = mu_ema_seq[:, -m_p_g:].float()
+                        omega_ema = torch.pow(
+                            torch.full((m_p_g,), persist_omega, device=dev, dtype=torch.float32),
+                            torch.arange(m_p_g, device=dev, dtype=torch.float32),
+                        )
+                        w_ema_raw = omega_ema[None, :] * tick_active_p.to(dtype=torch.float32)
+                        w_ema_norm = w_ema_raw / w_ema_raw.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+                        ema_sq_bm = ((mu_p_all - mu_ema_p.detach()).pow(2) * tgt_auth).sum(dim=-1) / auth_denom_bm
+                        ema_per_item = (w_ema_norm * ema_sq_bm).sum(dim=-1)
+                        loss_ema_sub = (ema_per_item * has_auth_any).sum() / float(max(1, total_has_auth))
+                        acc_ema_t = acc_ema_t + loss_ema_sub.detach().to(torch.float64)
 
-                # 2. 5x Faster Tail-Only EMA Trust-Region Anchor (starts from detached `st_after_warmup`!)
-                loss_ema_sub: Optional[torch.Tensor] = None
-                if need_ema:
-                    with torch.no_grad():
-                        with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
-                            mu_ema_seq, _ls_ema, _end_ema = self.ema_policy.forward_sequence(
-                                cg.obs_tail,
-                                cg.prior,
-                                cg.dt,
-                                init_state=cg.st_after_warmup.detach(),
+                    # 3. Dense DreamerV3 Symlog TwoHot Value Loss across Branch P ticks
+                    loss_v_sub: Optional[torch.Tensor] = None
+                    if want_val and value_head is not None and pg.val_logits_p is not None:
+                        lv_bm = value_head.loss(pg.val_logits_p, tgt_val, reduction="none")
+                        valid_f = tgt_valid.to(dtype=torch.float32)
+                        lv_per_item = (lv_bm * valid_f).sum(dim=-1) / valid_f.sum(dim=-1).clamp_min(1.0)
+                        loss_v_sub = lv_per_item.sum() / float(max(1, total_n))
+                        acc_val_t = acc_val_t + loss_v_sub.detach().to(torch.float64)
+
+                    terms: list[torch.Tensor] = []
+                    if loss_pi_root_sub is not None:
+                        terms.append(loss_pi_root_sub)
+                    if loss_pi_persist_sub is not None:
+                        terms.append(loss_pi_persist_sub)
+                    if loss_pi_revise_sub is not None:
+                        terms.append(loss_pi_revise_sub)
+                    if loss_v_sub is not None:
+                        terms.append(float(cfg.w_val) * loss_v_sub)
+                    if loss_ema_sub is not None:
+                        terms.append(float(cfg.beta_ema) * loss_ema_sub)
+
+                    if terms:
+                        sub_total = terms[0]
+                        for t_extra in terms[1:]:
+                            sub_total = sub_total + t_extra
+                        acc_total_t = acc_total_t + sub_total.detach().to(torch.float64)
+                        if sub_total.requires_grad:
+                            sub_total.backward()
+                            any_grad_term = True
+        else:
+            for _shape_key, grp_items in shape_groups.items():
+                chunk_groups: list[ChunkForwardGroup] = forward_items_chunk_with_prefix_grad(
+                    self.wrapper.policy,
+                    grp_items,
+                    device=dev,
+                    use_bf16=self.use_bf16,
+                    prefix_grad_len=int(cfg.prefix_grad_len),
+                    value_head=value_head,
+                    compute_value=want_val,
+                )
+
+                for cg in chunk_groups:
+                    ord_items = [grp_items[i] for i in cg.idxs]
+                    mu_chunk = cg.mu_chunk  # (B_g, M_g, M) FP32 with grad!
+                    b_g, m_g, nmv = mu_chunk.shape
+
+                    # Assemble chunk targets on CPU once, then ONE H2D transfer per subgroup
+                    tgt_act_cpu = torch.zeros((b_g, m_g, nmv), dtype=torch.float32)
+                    tgt_auth_cpu = torch.zeros((b_g, m_g, nmv), dtype=torch.float32)
+                    tgt_valid_cpu = torch.zeros((b_g, m_g), dtype=torch.bool)
+                    tgt_val_cpu = torch.zeros((b_g, m_g), dtype=torch.float32)
+                    conf_list = []
+                    decay_list = []
+
+                    if target_mode == "mixture":
+                        k_max = max(int(it.cand_actions_t0.shape[0]) for it in ord_items)
+                        cand_act_cpu = torch.zeros((b_g, k_max, nmv), dtype=torch.float32)
+                        cand_w_cpu = torch.zeros((b_g, k_max), dtype=torch.float32)
+                    else:
+                        cand_act_cpu = None
+                        cand_w_cpu = None
+
+                    sub_has_active_conf = False
+                    for row_i, it in enumerate(ord_items):
+                        c_i = max(0.0, float(it.sample_confidence))
+                        d_i = float(age_decay_by_obj.get(id(it), 1.0))
+                        conf_list.append(c_i)
+                        decay_list.append(d_i)
+
+                        if cand_act_cpu is not None and cand_w_cpu is not None:
+                            ki = int(it.cand_actions_t0.shape[0])
+                            cand_act_cpu[row_i, :ki] = it.cand_actions_t0
+                            cand_w_cpu[row_i, :ki] = it.cand_weights
+
+                        if target_mode == "expected_target":
+                            w_sum = it.cand_weights.sum().clamp_min(1e-12)
+                            a0_tgt = ((it.cand_weights / w_sum)[:, None] * it.cand_actions_t0).sum(dim=0)
+                        else:
+                            if it.chunk_actions is not None and int(it.chunk_actions.shape[0]) >= 1:
+                                a0_tgt = it.chunk_actions[0]
+                            else:
+                                best_k = int(it.cand_weights.argmax().item())
+                                a0_tgt = it.cand_actions_t0[best_k]
+
+                        if it.chunk_actions is not None and it.chunk_len > 1 and m_g > 1:
+                            m_i = min(m_g, int(it.chunk_len), int(it.chunk_actions.shape[0]))
+                            tgt_act_cpu[row_i, :m_i] = it.chunk_actions[:m_i]
+                            if target_mode == "expected_target":
+                                tgt_act_cpu[row_i, 0] = a0_tgt
+                            if it.chunk_auth_mask is not None and int(it.chunk_auth_mask.shape[0]) >= m_i:
+                                tgt_auth_cpu[row_i, :m_i] = it.chunk_auth_mask[:m_i].float()
+                            else:
+                                tgt_auth_cpu[row_i, :m_i] = it.auth_mask[None, :].expand(m_i, nmv).float()
+                            if it.chunk_valid_mask is not None and int(it.chunk_valid_mask.shape[0]) >= m_i:
+                                tgt_valid_cpu[row_i, :m_i] = it.chunk_valid_mask[:m_i]
+                            else:
+                                tgt_valid_cpu[row_i, :m_i] = True
+                            if it.chunk_value_targets is not None and int(it.chunk_value_targets.shape[0]) >= m_i:
+                                tgt_val_cpu[row_i, :m_i] = it.chunk_value_targets[:m_i]
+                            else:
+                                tgt_val_cpu[row_i, :m_i] = float(it.target_value)
+                        else:
+                            tgt_act_cpu[row_i, 0] = a0_tgt
+                            tgt_auth_cpu[row_i, 0] = it.auth_mask.float()
+                            tgt_valid_cpu[row_i, 0] = True
+                            tgt_val_cpu[row_i, 0] = float(it.target_value)
+
+                        if c_i * d_i > 0.0 and bool(
+                            (tgt_auth_cpu[row_i].sum(dim=-1) > 0.5).logical_and(tgt_valid_cpu[row_i]).any().item()
+                        ):
+                            sub_has_active_conf = True
+
+                    tgt_act = tgt_act_cpu.to(device=dev, dtype=torch.float32)
+                    tgt_auth = tgt_auth_cpu.to(device=dev, dtype=torch.float32)
+                    tgt_valid = tgt_valid_cpu.to(device=dev, dtype=torch.bool)
+                    tgt_val = tgt_val_cpu.to(device=dev, dtype=torch.float32)
+                    conf_t = torch.tensor(conf_list, device=dev, dtype=torch.float32)
+                    decay_t = torch.tensor(decay_list, device=dev, dtype=torch.float32)
+
+                    auth_denom_bm = tgt_auth.sum(dim=-1).clamp_min(1.0)  # (B_g, M_g)
+                    has_auth_bm = tgt_auth.sum(dim=-1) > 0.5  # (B_g, M_g)
+                    tick_active = tgt_valid & has_auth_bm  # (B_g, M_g)
+                    has_auth_any = tick_active.any(dim=-1).to(dtype=torch.float32)  # (B_g,)
+                    eff_conf = conf_t * decay_t * has_auth_any  # (B_g,)
+
+                    # Normalized temporal chunk weights omega_tau = chunk_omega_decay^tau (identical scale for M=1 & M>1!)
+                    if m_g == 1:
+                        w_tau_norm = tick_active.to(dtype=torch.float32)
+                    else:
+                        omega_base = float(getattr(cfg, "chunk_omega_decay", 0.92))
+                        omega_tau = torch.pow(
+                            torch.full((m_g,), omega_base, device=dev, dtype=torch.float32),
+                            torch.arange(m_g, device=dev, dtype=torch.float32),
+                        )
+                        w_tau_raw = omega_tau[None, :] * tick_active.to(dtype=torch.float32)
+                        w_tau_norm = w_tau_raw / w_tau_raw.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+
+                    # 1. Unified Policy Loss (FP32 SmoothL1): "best" / "expected_target" / legacy "mixture"
+                    loss_pi_sub: Optional[torch.Tensor] = None
+                    if total_conf > 1e-8 and sub_has_active_conf:
+                        if target_mode == "mixture":
+                            assert cand_act_cpu is not None and cand_w_cpu is not None
+                            cand_act = cand_act_cpu.to(device=dev, dtype=torch.float32)
+                            cand_w = cand_w_cpu.to(device=dev, dtype=torch.float32)
+                            mu0_exp = mu_chunk[:, 0, :].unsqueeze(1).expand_as(cand_act)
+                            elem_h0 = F.smooth_l1_loss(
+                                mu0_exp, cand_act, reduction="none", beta=float(cfg.huber_beta)
                             )
-                        mu_ema_chunk = mu_ema_seq[:, -m_g:].float()
-                    ema_sq_bm = ((mu_chunk - mu_ema_chunk.detach()).pow(2) * tgt_auth).sum(dim=-1) / auth_denom_bm
-                    ema_per_item = (w_tau_norm * ema_sq_bm).sum(dim=-1)
-                    loss_ema_sub = (ema_per_item * has_auth_any).sum() / float(max(1, total_has_auth))
-                    acc_ema_t = acc_ema_t + loss_ema_sub.detach().to(torch.float64)
+                            d_bk0 = (elem_h0 * tgt_auth[:, 0:1, :]).sum(dim=-1) / auth_denom_bm[:, 0:1]
+                            d_0 = (cand_w * d_bk0).sum(dim=-1)  # (B_g,)
+                            if m_g == 1:
+                                per_item_pi = d_0
+                            else:
+                                elem_h_rest = F.smooth_l1_loss(
+                                    mu_chunk[:, 1:, :],
+                                    tgt_act[:, 1:, :],
+                                    reduction="none",
+                                    beta=float(cfg.huber_beta),
+                                )
+                                d_rest = (elem_h_rest * tgt_auth[:, 1:, :]).sum(dim=-1) / auth_denom_bm[:, 1:]
+                                d_bm = torch.cat((d_0.unsqueeze(1), d_rest), dim=1)
+                                per_item_pi = (w_tau_norm * d_bm).sum(dim=-1)
+                        else:
+                            elem_huber = F.smooth_l1_loss(
+                                mu_chunk, tgt_act, reduction="none", beta=float(cfg.huber_beta)
+                            )
+                            d_bm = (elem_huber * tgt_auth).sum(dim=-1) / auth_denom_bm  # (B_g, M_g)
+                            per_item_pi = (w_tau_norm * d_bm).sum(dim=-1)  # (B_g,)
+                        loss_pi_sub = (eff_conf * per_item_pi).sum() / max(total_conf, 1e-6)
+                        acc_pi_t = acc_pi_t + loss_pi_sub.detach().to(torch.float64)
+                        acc_pi_root_t = acc_pi_root_t + loss_pi_sub.detach().to(torch.float64)
 
-                # 3. Dense DreamerV3 Symlog TwoHot Value Loss across ALL valid chunk ticks (FP32)
-                loss_v_sub: Optional[torch.Tensor] = None
-                if want_val and value_head is not None and cg.val_logits_chunk is not None:
-                    lv_bm = value_head.loss(cg.val_logits_chunk, tgt_val, reduction="none")  # (B_g, M_g)
-                    valid_f = tgt_valid.to(dtype=torch.float32)
-                    lv_per_item = (lv_bm * valid_f).sum(dim=-1) / valid_f.sum(dim=-1).clamp_min(1.0)
-                    loss_v_sub = lv_per_item.sum() / float(max(1, total_n))
-                    acc_val_t = acc_val_t + loss_v_sub.detach().to(torch.float64)
+                    # 2. 5x Faster Tail-Only EMA Trust-Region Anchor (starts from detached `st_after_warmup`!)
+                    loss_ema_sub = None
+                    if need_ema:
+                        with torch.no_grad():
+                            with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                                mu_ema_seq, _ls_ema, _end_ema = self.ema_policy.forward_sequence(
+                                    cg.obs_tail,
+                                    cg.prior,
+                                    cg.dt,
+                                    init_state=cg.st_after_warmup.detach(),
+                                )
+                            mu_ema_chunk = mu_ema_seq[:, -m_g:].float()
+                        ema_sq_bm = ((mu_chunk - mu_ema_chunk.detach()).pow(2) * tgt_auth).sum(dim=-1) / auth_denom_bm
+                        ema_per_item = (w_tau_norm * ema_sq_bm).sum(dim=-1)
+                        loss_ema_sub = (ema_per_item * has_auth_any).sum() / float(max(1, total_has_auth))
+                        acc_ema_t = acc_ema_t + loss_ema_sub.detach().to(torch.float64)
 
-                # Combine active loss terms strictly in FP32
-                terms: list[torch.Tensor] = []
-                if loss_pi_sub is not None:
-                    terms.append(loss_pi_sub)
-                if loss_v_sub is not None:
-                    terms.append(float(cfg.w_val) * loss_v_sub)
-                if loss_ema_sub is not None:
-                    terms.append(float(cfg.beta_ema) * loss_ema_sub)
+                    # 3. Dense DreamerV3 Symlog TwoHot Value Loss across ALL valid chunk ticks (FP32)
+                    loss_v_sub = None
+                    if want_val and value_head is not None and cg.val_logits_chunk is not None:
+                        lv_bm = value_head.loss(cg.val_logits_chunk, tgt_val, reduction="none")  # (B_g, M_g)
+                        valid_f = tgt_valid.to(dtype=torch.float32)
+                        lv_per_item = (lv_bm * valid_f).sum(dim=-1) / valid_f.sum(dim=-1).clamp_min(1.0)
+                        loss_v_sub = lv_per_item.sum() / float(max(1, total_n))
+                        acc_val_t = acc_val_t + loss_v_sub.detach().to(torch.float64)
 
-                if terms:
-                    sub_total = terms[0]
-                    for t_extra in terms[1:]:
-                        sub_total = sub_total + t_extra
-                    acc_total_t = acc_total_t + sub_total.detach().to(torch.float64)
-                    if sub_total.requires_grad:
-                        sub_total.backward()
-                        any_grad_term = True
+                    # Combine active loss terms strictly in FP32
+                    terms = []
+                    if loss_pi_sub is not None:
+                        terms.append(loss_pi_sub)
+                    if loss_v_sub is not None:
+                        terms.append(float(cfg.w_val) * loss_v_sub)
+                    if loss_ema_sub is not None:
+                        terms.append(float(cfg.beta_ema) * loss_ema_sub)
 
-        acc_vals = torch.stack((acc_total_t, acc_pi_t, acc_val_t, acc_ema_t)).detach().cpu().tolist()
+                    if terms:
+                        sub_total = terms[0]
+                        for t_extra in terms[1:]:
+                            sub_total = sub_total + t_extra
+                        acc_total_t = acc_total_t + sub_total.detach().to(torch.float64)
+                        if sub_total.requires_grad:
+                            sub_total.backward()
+                            any_grad_term = True
+
+        acc_vals = (
+            torch.stack(
+                (acc_total_t, acc_pi_t, acc_pi_root_t, acc_pi_persist_t, acc_pi_revise_t, acc_val_t, acc_ema_t)
+            )
+            .detach()
+            .cpu()
+            .tolist()
+        )
         acc_total = float(acc_vals[0])
         acc_pi = float(acc_vals[1])
-        acc_val = float(acc_vals[2])
-        acc_ema = float(acc_vals[3])
+        acc_pi_root = float(acc_vals[2])
+        acc_pi_persist = float(acc_vals[3])
+        acc_pi_revise = float(acc_vals[4])
+        acc_val = float(acc_vals[5])
+        acc_ema = float(acc_vals[6])
 
         trainable = self._trainable_params()
         params_with_grad = [p for p in trainable if p.grad is not None]
@@ -2924,6 +3359,10 @@ class M5SearchDistillEngine:
         return {
             "distill_loss": float(acc_total),
             "policy_loss": float(acc_pi),
+            "loss_pi_root": float(acc_pi_root),
+            "loss_pi_persist": float(acc_pi_persist),
+            "loss_pi_revise": float(acc_pi_revise),
+            "revise_frac": float(total_rev_items) / float(max(1, total_n)),
             "val_twohot_ce": float(acc_val),
             "ema_loss": float(acc_ema),
             "grad_norm": float(grad_norm_f),
@@ -3149,6 +3588,10 @@ class M5SearchDistillEngine:
 
                 distill_loss = _avg_upd("distill_loss")
                 policy_loss = _avg_upd("policy_loss")
+                loss_pi_root = _avg_upd("loss_pi_root")
+                loss_pi_persist = _avg_upd("loss_pi_persist")
+                loss_pi_revise = _avg_upd("loss_pi_revise")
+                revise_frac = _avg_upd("revise_frac")
                 val_twohot_ce = _avg_upd("val_twohot_ce")
                 ema_loss = _avg_upd("ema_loss")
                 grad_norm = _avg_upd("grad_norm")
@@ -3190,6 +3633,9 @@ class M5SearchDistillEngine:
                         "mean_fork_tick": round(float(col["mean_fork_tick"]), 2),
                         "h_roll_eff": round(float(col.get("h_roll_eff", cfg.horizon_ticks)), 1),
                         "mean_chunk_len": round(float(col.get("mean_chunk_len", 1.0)), 2),
+                        "persist_midpoint_revised_frac": round(float(col.get("persist_midpoint_revised_frac", 0.0)), 4),
+                        "revise_trigger_frac": round(float(col.get("revise_trigger_frac", 0.0)), 4),
+                        "revise_win_frac": round(float(col.get("revise_win_frac", 0.0)), 4),
                         "long_slots_frac": round(float(col.get("long_slots_frac", 1.0)), 3),
                         "pure_student_rollout": bool(col["pure_student_rollout"]),
                         "late_improv_mean": float(col["late_improv_mean"]),
@@ -3202,6 +3648,10 @@ class M5SearchDistillEngine:
                         "distill_loss": float(distill_loss),
                         "loss_total": float(distill_loss),
                         "policy_loss": float(policy_loss),
+                        "loss_pi_root": float(loss_pi_root),
+                        "loss_pi_persist": float(loss_pi_persist),
+                        "loss_pi_revise": float(loss_pi_revise),
+                        "revise_frac": float(revise_frac),
                         "val_twohot_ce": float(val_twohot_ce),
                         "ema_loss": float(ema_loss),
                         "kl_ema": float(ema_loss),
