@@ -40,6 +40,7 @@ from typing import Any, Literal, Mapping, Optional, Sequence, Union
 
 import torch
 from torch import nn
+import torch.nn.functional as F
 
 from aio.m4.action_compare import (
     ActionComparisonReplayBuffer,
@@ -297,6 +298,7 @@ class M5TrainConfig:
     grad_ckpt: bool = False
     temporal_mode: Literal["gru_ms", "gated_linear"] = "gru_ms"
     pair_mem_mode: Literal["fixed_stats", "learned_gated"] = "fixed_stats"
+    use_intent_memory: bool = False
     refresh_cache_policy: RefreshCachePolicy = "fp32"
     tile_axial_c: int = 0
 
@@ -391,6 +393,8 @@ class M5TrainConfig:
             raise ValueError(f"Unsupported temporal_mode={self.temporal_mode!r}; expected 'gru_ms' or 'gated_linear'")
         if self.pair_mem_mode not in ("fixed_stats", "learned_gated"):
             raise ValueError(f"Unsupported pair_mem_mode={self.pair_mem_mode!r}; expected 'fixed_stats' or 'learned_gated'")
+        if not isinstance(self.use_intent_memory, bool):
+            raise ValueError(f"use_intent_memory must be bool, got {self.use_intent_memory!r}")
         if self.refresh_cache_policy not in ("fp32", "bf16", "recompute"):
             raise ValueError(
                 f"Unsupported refresh_cache_policy={self.refresh_cache_policy!r}; expected 'fp32', 'bf16', or 'recompute'"
@@ -421,6 +425,7 @@ class M5TrainConfig:
             grad_ckpt=self.grad_ckpt,
             temporal_mode=self.temporal_mode,
             pair_mem_mode=self.pair_mem_mode,
+            use_intent_memory=bool(self.use_intent_memory),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1494,6 +1499,7 @@ class RolloutBuffer:
     ref_pair_stats: Optional[torch.Tensor] = None  # (NG, R, C, M, D_ps) cached refresh pair stats
     ref_gram_raw: Optional[torch.Tensor] = None    # (NG, R, M, M, 6) cached refresh gram stats
     refresh_cache: Optional[RefreshStatsCache] = None
+    rollout_source: str = "autonomous_student"
 
 
 def _resolve_micro_batch_and_time_chunk(
@@ -2088,6 +2094,7 @@ def rollout_m5_batch(
         ref_pair_stats=ref_pair_stats,
         ref_gram_raw=ref_gram_raw,
         refresh_cache=refresh_cache,
+        rollout_source="autonomous_student",
     )
 
 
@@ -2159,17 +2166,42 @@ def ppo_update_m5(
     use_bf16: bool,
     policy_module: Optional[nn.Module] = None,
     step_optimizer: bool = True,
+    kickstart_act: Optional[torch.Tensor] = None,
+    kickstart_mask: Optional[torch.Tensor] = None,
+    kickstart_alpha: float = 0.0,
+    kickstart_huber_beta: float = 0.08,
 ) -> dict[str, float]:
     """Run decoupled chunked PPO + EMA-KL + Privileged-Critic GAE + AuxSysID updates over `buf`.
 
     Guarantees:
+      - Strict on-policy PPO isolation: `buf.rollout_source` MUST equal `"autonomous_student"`
+        (raises `ValueError` on any non-autonomous / teacher / demo rollout).
       - PPO IS ratio evaluated strictly on pre-clip `raw_act` masked by `ppo_update_mask`
         (excluding deterministic `0.02*sigma` & probe reference forks from IS updates!).
+      - Optional additive kickstart/DAgger auxiliary Huber term (`kickstart_alpha > 0.0` and
+        `kickstart_act is not None`) evaluated inside the existing chunked `forward_sequence`
+        pass (zero extra BPTT forward passes!) strictly on `mu_c`, NEVER touching `raw_act`,
+        `logp_old`, `logp_new`, `ratio`, `adv`, `ppo_mask`, or `val_targets`.
       - Exact `(micro_batch, time_chunk)` gradient invariance via full-rollout global denominators
         and reverse-time checkpointed BPTT whenever `time_chunk < T` (`0` truncation bias!).
       - Segment-level `AuxSysID` edge supervision (`8x` fewer FLOPs & VRAM, `0.0` math diff)
         and cached rollout `pair/gram` refresh tensors (skips redundant 256-step scans!).
     """
+    rollout_src = getattr(buf, "rollout_source", "autonomous_student")
+    if rollout_src != "autonomous_student":
+        raise ValueError(
+            f"Strict on-policy PPO guard: ppo_update_m5 requires "
+            f"buf.rollout_source == 'autonomous_student', got {rollout_src!r}"
+        )
+
+    ks_alpha = float(kickstart_alpha)
+    ks_beta = float(kickstart_huber_beta)
+    if not math.isfinite(ks_alpha) or ks_alpha < 0.0:
+        raise ValueError(f"kickstart_alpha must be finite and >= 0, got {kickstart_alpha!r}")
+    if not math.isfinite(ks_beta) or ks_beta <= 0.0:
+        raise ValueError(f"kickstart_huber_beta must be finite and > 0, got {kickstart_huber_beta!r}")
+    ks_active = (ks_alpha > 0.0) and (kickstart_act is not None)
+
     policy_call = wrapper.policy if policy_module is None else policy_module
     ng, t_len, ncv, _ = buf.obs_seq.cv_feat.shape
     nmv = buf.obs_seq.mv_feat.shape[2]
@@ -2294,6 +2326,31 @@ def ppo_update_m5(
         tot_ppo = ppo_mask_all.sum().clamp_min(1.0)
         tot_kl = kl_mask_all.sum().clamp_min(1.0)
         tot_valid = valid_mask.sum().clamp_min(1.0)
+
+        ks_act_all: Optional[torch.Tensor] = None
+        ks_mask_all: Optional[torch.Tensor] = None
+        tot_ks_denom: Optional[torch.Tensor] = None
+        if ks_active and kickstart_act is not None:
+            if tuple(kickstart_act.shape) != (ng, t_len, nmv):
+                raise ValueError(
+                    f"kickstart_act shape mismatch: expected {(ng, t_len, nmv)}, "
+                    f"got {tuple(kickstart_act.shape)}"
+                )
+            ks_act_raw = kickstart_act.detach().to(device=device, dtype=torch.float32)
+            ks_finite = torch.isfinite(ks_act_raw).float()
+            ks_act_all = torch.nan_to_num(ks_act_raw, nan=0.0, posinf=0.0, neginf=0.0)
+            if kickstart_mask is not None:
+                if tuple(kickstart_mask.shape) != (ng, t_len, nmv):
+                    raise ValueError(
+                        f"kickstart_mask shape mismatch: expected {(ng, t_len, nmv)}, "
+                        f"got {tuple(kickstart_mask.shape)}"
+                    )
+                ks_mask_all = (
+                    kickstart_mask.detach().to(device=device, dtype=torch.float32).clamp_min(0.0) * ks_finite
+                )
+            else:
+                ks_mask_all = valid_mask[:, :, None] * buf.act_mask * ks_finite
+            tot_ks_denom = ks_mask_all.sum().clamp_min(1.0)
 
         valid_u_sum = valid_mask.sum(dim=1)  # (NG,)
         aux_denoms: dict[str, torch.Tensor] = {
@@ -2426,6 +2483,16 @@ def ppo_update_m5(
                 value_loss=v_loss_t,
                 value_coef=train_cfg.w_critic,
             )
+            if ks_active and ks_act_all is not None and ks_mask_all is not None and tot_ks_denom is not None:
+                ks_elem = F.smooth_l1_loss(
+                    mu_f,
+                    ks_act_all[b_sl, t_sl],
+                    reduction="none",
+                    beta=ks_beta,
+                )
+                ks_loss_t = (ks_elem * ks_mask_all[b_sl, t_sl]).sum() / tot_ks_denom
+                loss_d["kickstart_loss"] = ks_loss_t
+                loss_d["total_loss"] = loss_d["total_loss"] + ks_alpha * ks_loss_t
             return loss_d, s_ok_c, s_tot_c
 
         for ep in range(ppo_epochs):
@@ -2437,6 +2504,7 @@ def ppo_update_m5(
             acc_clip = 0.0
             acc_val = 0.0
             acc_aux = 0.0
+            acc_ks = 0.0
             sign_correct_sum = 0.0
             sign_total_sum = 0.0
 
@@ -2491,6 +2559,8 @@ def ppo_update_m5(
                         acc_val += float(loss_d["value_loss"].detach().item())
                     if "aux_loss" in loss_d:
                         acc_aux += float(loss_d["aux_loss"].detach().item())
+                    if "kickstart_loss" in loss_d:
+                        acc_ks += float(loss_d["kickstart_loss"].detach().item())
                     sign_correct_sum += s_ok_c
                     sign_total_sum += s_tot_c
                 else:
@@ -2582,6 +2652,8 @@ def ppo_update_m5(
                             acc_val += float(loss_d["value_loss"].detach().item())
                         if "aux_loss" in loss_d:
                             acc_aux += float(loss_d["aux_loss"].detach().item())
+                        if "kickstart_loss" in loss_d:
+                            acc_ks += float(loss_d["kickstart_loss"].detach().item())
                         sign_correct_sum += s_ok_c
                         sign_total_sum += s_tot_c
 
@@ -2611,6 +2683,8 @@ def ppo_update_m5(
                 "clip_frac": acc_clip,
                 "critic_loss": acc_val,
                 "aux_loss": acc_aux,
+                "kickstart_loss": acc_ks,
+                "kickstart_alpha": ks_alpha if ks_active else 0.0,
                 "aux_sign_acc": (sign_correct_sum / sign_total_sum) if sign_total_sum > 0.0 else float("nan"),
                 "prior_known_rate": float(prior_aux_diag["prior_known_rate"]),
                 "aux_supervisable_rate": float(prior_aux_diag["aux_supervisable_rate"]),
