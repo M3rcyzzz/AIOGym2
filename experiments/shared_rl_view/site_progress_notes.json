@@ -1,8 +1,8 @@
 {
-  "as_of": "2026-12-23T18:05:00+08:00",
+  "as_of": "2026-12-23T22:25:00+08:00",
   "status": {
-    "pill": "Public release · AIO M.2.30M.OmniPlan (30.4M) · Active training: AIO M.5 (8M / 25M / 60M)",
-    "pill_zh": "公开版本 · AIO M.2.30M.OmniPlan（3040 万参数）· 当前训练：AIO M.5（8M / 25M / 60M）"
+    "pill": "Public release · AIO M.2.30M.OmniPlan (30.4M) · Active training: AIO M.5 (8M / 25M / 61M)",
+    "pill_zh": "公开版本 · AIO M.2.30M.OmniPlan（3040 万参数）· 当前训练：AIO M.5（8M / 25M / 61M）"
   },
   "model": {
     "repo": "M3rcyzzz/AIO1",
@@ -34,12 +34,12 @@
   },
   "sim_rl": {
     "state": "active",
-    "pill": "Active training · AIO M.5 (8M / 25M / 60M)",
-    "pill_zh": "正在训练 · AIO M.5（8M / 25M / 60M）",
+    "pill": "Active training · AIO M.5 (8M / 25M / 61M)",
+    "pill_zh": "正在训练 · AIO M.5（8M / 25M / 61M）",
     "title": "Public weights stay AIO M.2.30M.OmniPlan while AIO M.5 scales across three model sizes",
     "title_zh": "公开权重维持 AIO M.2.30M.OmniPlan；AIO M.5 正在三个规模上并行训练",
-    "text": "The published model remains AIO M.2.30M.OmniPlan (30.4M parameters). Our GPU cluster is running pure-neural AIO M.5 training in parallel across three model scales—60M on a Blackwell GPU, 25M on an RTX 5090, and 8M on an RTX 4090—using multi-branch plant simulation and self-distillation in Hflash. The active 60M run passed step 100 and continues toward step 200, improving on the isolated 384-step development screen from −36.62 at step 25 to −21.46 at step 100 (100.0% safe) and recording −28.35 (97.62% safe) on the isolated 720-step development suite at step 100. In parallel, updated 25M and 8M research runs have launched to test full-horizon hold reference and soft top-k distillation. All development validation curves use the exact per-unit 0–100 Hflash Bench scale (0 = Hold, 100 = causal Oracle) plus safety % and per-unit breadth against Hold, with Static-model MPC (57.8) and public AIO M.2.30M.OmniPlan (58.0) shown directly as reference lines on the isolated 720-step development suite.",
-    "text_zh": "当前公开权重仍为 AIO M.2.30M.OmniPlan（3040 万参数）。训练集群正在三个参数规模上并行运行新一代纯神经控制器 AIO M.5 训练——Blackwell GPU 上的 60M、RTX 5090 上的 25M 与 RTX 4090 上的 8M——采用 Hflash 中的多分叉闭环模拟与自蒸馏方法。当前 60M 主力训练已越过第 100 步并继续向第 200 步推进，在隔离 384 步开发快检上由第 25 步的 −36.62 提升至第 100 步的 −21.46（100.0% 安全），并在第 100 步隔离 720 步开发全检上录得 −28.35（97.62% 安全）。与此同时，25M 与 8M 已启动新一轮研究训练，用于验证全时程保持参照与软 top-k 蒸馏方案。全部开发验证曲线统一采用精确逐装置 0–100 标准分（0 = 不动基准，100 = 因果 Oracle）、安全率及相对不动基准的逐装置覆盖度，并在隔离 720 步开发集上直接标出静态模型 MPC（57.8）与公开版 AIO M.2.30M.OmniPlan（58.0）参照线。"
+    "text": "The published model remains AIO M.2.30M.OmniPlan (30.4M parameters). Our GPU cluster is running pure-neural AIO M.5 training in parallel across three model scales—61M on a Blackwell G4 GPU, 25M on an RTX 5090, and 8M on an RTX 4090—using multi-branch plant simulation and self-distillation in Hflash. Following the earlier 60M run's 200-step development baseline (−42.94 on the isolated 720-step development suite, 97.62% safe), the latest 61M Blackwell G4 run and an updated 8M run have started with paired hold-and-wakeup closed-loop training, faster search throughput, and balanced long-horizon large-plant coverage, while the active 25M run continues in parallel (−29.66 on the 720-step development suite at step 100, 97.62% safe). All development validation curves use the exact per-unit 0–100 Hflash Bench scale (0 = Hold, 100 = causal Oracle) plus safety % and per-unit breadth against Hold, with Static-model MPC (57.8) and public AIO M.2.30M.OmniPlan (58.0) shown directly as reference lines on the isolated 720-step development suite.",
+    "text_zh": "当前公开权重仍为 AIO M.2.30M.OmniPlan（3040 万参数）。训练集群正在三个参数规模上并行运行新一代纯神经控制器 AIO M.5 训练——Blackwell G4 上的 61M、RTX 5090 上的 25M 与 RTX 4090 上的 8M——采用 Hflash 中的多分叉闭环模拟与自蒸馏方法。在前序 60M 轮次完成第 200 步隔离 720 步开发全检基线（−42.94，安全率 97.62%）后，最新 61M Blackwell G4 主力训练与更新后的 8M 训练已启动，采用成对稳态保持与唤醒闭环训练、更高吞吐的多分支搜索以及更均衡的长时程大装置覆盖；与此同时，RTX 5090 上的 25M 轮次继续并行推进（第 100 步隔离 720 步开发全检 −29.66，安全率 97.62%）。全部开发验证曲线统一采用精确逐装置 0–100 标准分（0 = 不动基准，100 = 因果 Oracle）、安全率及相对不动基准的逐装置覆盖度，并在隔离 720 步开发集上直接标出静态模型 MPC（57.8）与公开版 AIO M.2.30M.OmniPlan（58.0）参照线。"
   },
   "exam_note": {
     "en": "All benchmark charts and tables below come from the latest official 720-step AIOGym Bench evaluation (physical units; 0 = Hold, 100 = causal oracle MPC) for the published AIO M.2.30M.OmniPlan (30.4M) model alongside Static-model MPC. On the 14 held-out mechanistic plants, Hold trips on 2 plants (drum boiler and benzene–toluene column), so that track is reported directly as mean control loss (lower is better) and the 7-track and 8-track normalized averages are left blank. The independent 900-step blind test on unseen topologies and external SciPy ODE plants also evaluates the published AIO M.2.30M.OmniPlan checkpoint.",
@@ -50,23 +50,23 @@
     "finding": "On the official 720-step AIOGym Bench, AIO M.2.30M.OmniPlan remains 100.0% safe across all 8 tracks and averages 69.84 across the 6 scored main tracks (vs. 77.11 for Static-model MPC, which is given the initial plant model). It leads Static-model MPC on permanent drift 12×5 (77.71 vs. 61.74) and standard 12×5 (83.46 vs. 82.69), reaches 93.77 across the 6 industrial mechanistic plants, stays 100.0% safe on all 14 held-out mechanistic plants (mean control loss 15.00), and scores 50.12 (100.0% safe) on blind 12×5 control without any plant model or pairing hints. On the independent 900-step blind evaluation, it averages 82.0 vs. Static-model MPC across 4 unseen extreme MIMO topologies (97.9% safe) and 91.4% recovery (3/3 safe) on paired external SciPy ODE plants.",
     "bottleneck_title": "Trails Static-model MPC on large MIMO plants, fed-batch bioreactor, and zero-prior blind starts",
     "bottleneck": "Compared with Static-model MPC (77.11 average across the 6 scored main tracks), AIO M.2.30M.OmniPlan trails on larger MIMO plants—24×10 (60.35 vs. 87.48) and 48×20 (44.19 vs. 68.77)—and on concurrent faults (59.55 vs. 63.68). Across the 14 held-out mechanistic plants (mean control loss 15.00 vs. 2.56 for Static-model MPC and 1.44 for causal Oracle), 13 of 14 plants stay low-loss (0.23–10.89) while the fed-batch bioreactor accounts for most of the gap (167.32 vs. 9.37). On 3 unseen external SciPy ODE blind episodes starting at strictly centered states with zero directional prior, the controller makes near-zero moves (−3.8% vs. Static-model MPC, 2/3 safe).",
-    "next_title": "Next-generation AIO M.5 training (8M / 25M / 60M) under the exact per-unit 0–100 score",
-    "next": "AIO M.2.30M.OmniPlan remains our sole published checkpoint while AIO M.5 trains in parallel across three model scales: 60M (Blackwell GPU), 25M (RTX 5090), and 8M (RTX 4090). The active 60M run has reached step 100 (−21.46 on the 384-step development screen at 100.0% safety; −28.35 on the 720-step development suite at 97.62% safety) and continues uninterrupted toward step 200, while updated 25M and 8M research runs test full-horizon hold reference and soft top-k distillation. All runs are tracked on the isolated 720-step development suite by exact per-unit 0–100 score, safety %, and per-unit breadth against Hold—aiming to reliably match and surpass public AIO M.2.30M.OmniPlan (58.0) and Static-model MPC (57.8) before any frozen benchmark evaluation."
+    "next_title": "Next-generation AIO M.5 training (8M / 25M / 61M) under the exact per-unit 0–100 score",
+    "next": "AIO M.2.30M.OmniPlan remains our sole published checkpoint while AIO M.5 trains in parallel across three model scales: 61M (Blackwell G4), 25M (RTX 5090), and 8M (RTX 4090). After completing the earlier 60M 200-step development baseline (−42.94 on the isolated 720-step development suite, 97.62% safe), the latest 61M Blackwell G4 run and updated 8M run have started with paired hold-and-wakeup closed-loop training, faster search throughput, and balanced long-horizon large-plant coverage, alongside the active 25M run (−29.66 on the 720-step suite at step 100, 97.62% safe). All runs are tracked on the isolated 720-step development suite by exact per-unit 0–100 score, safety %, and per-unit breadth against Hold—aiming to reliably match and surpass public AIO M.2.30M.OmniPlan (58.0) and Static-model MPC (57.8) before any frozen benchmark evaluation."
   },
   "insights_zh": {
     "finding_title": "公开版 30.4M 模型在 6 条可计分主赛道均分 69.84，全 8 赛道 100% 安全",
     "finding": "在正式 720 步 AIOGym Bench 上，AIO M.2.30M.OmniPlan 在全部 8 条赛道保持 100.0% 安全率，6 条可计分主赛道均分 69.84（对照已知初始模型的静态模型 MPC 为 77.11）：永久漂移 12×5 领先静态模型 MPC（77.71 对 61.74），标准 12×5 略高于静态模型 MPC（83.46 对 82.69），6 套工业机理装置均分 93.77，14 套留出机理装置零跳停（平均控制损失 15.00），无模型、无配对提示的盲控 12×5 得 50.12（100.0% 安全）。在独立 900 步盲测中，公开版在 4 组未见极端 MIMO 拓扑相对静态模型 MPC 均分 82.0（安全率 97.9%），3 套配对外部 SciPy ODE 装置平均恢复率 91.4%（3/3 安全）。",
     "bottleneck_title": "大规模 MIMO、补料生物反应器与零先验盲控初态仍有差距",
     "bottleneck": "对照拥有初始线性模型的静态模型 MPC（6 条可计分主赛道均分 77.11），公开版 AIO M.2.30M.OmniPlan 在大规模装置 24×10（60.35 对 87.48）、超大规模 48×20（44.19 对 68.77）以及并发故障 12×5（59.55 对 63.68）上仍有差距。14 套留出机理装置（平均控制损失 15.00，对照静态模型 MPC 2.56 与因果 Oracle 1.44）中，13/14 套装置损失较低（0.23–10.89），差距主要集中在补料分批生物反应器（167.32 对 9.37）。在 3 个完全居中且无方向先验的外部 SciPy ODE 盲控回合中，控制器几乎不动（相对静态模型 MPC −3.8%，2/3 安全）。",
-    "next_title": "在精确逐装置 0–100 标尺下推进新一代 AIO M.5（8M / 25M / 60M）训练",
-    "next": "公开权重继续维持 AIO M.2.30M.OmniPlan；AIO M.5 正在 60M（Blackwell GPU）、25M（RTX 5090）与 8M（RTX 4090）三个规模上并行训练。当前 60M 主力训练已完成第 100 步评估（384 步开发快检 −21.46、安全率 100.0%；720 步开发全检 −28.35、安全率 97.62%）并继续不间断推进至第 200 步，25M 与 8M 新研究轮次同步验证全时程保持参照与软 top-k 蒸馏。全部训练均在隔离 720 步开发集上统一跟踪精确逐装置 0–100 标准分、安全率以及相对不动基准的逐装置覆盖度，目标是先稳步逼近并超越公开版 AIO M.2.30M.OmniPlan（58.0）与静态模型 MPC（57.8），达标后再做冻结基准评测。"
+    "next_title": "在精确逐装置 0–100 标尺下推进新一代 AIO M.5（8M / 25M / 61M）训练",
+    "next": "公开权重继续维持 AIO M.2.30M.OmniPlan；AIO M.5 正在 61M（Blackwell G4）、25M（RTX 5090）与 8M（RTX 4090）三个规模上并行训练。前序 60M 轮次已完成第 200 步隔离 720 步开发全检基线（−42.94，安全率 97.62%）；最新 61M Blackwell G4 主力训练与更新后的 8M 训练已启动，采用成对稳态保持与唤醒闭环训练、更高吞吐的多分支搜索以及更均衡的长时程大装置覆盖，同时 25M 轮次继续并行推进（第 100 步 720 步开发全检 −29.66，安全率 97.62%）。全部训练均在隔离 720 步开发集上统一跟踪精确逐装置 0–100 标准分、安全率以及相对不动基准的逐装置覆盖度，目标是先稳步逼近并超越公开版 AIO M.2.30M.OmniPlan（58.0）与静态模型 MPC（57.8），达标后再做冻结基准评测。"
   },
   "timeline": [
     {
-      "date": "2026-12-23 18:05",
+      "date": "2026-12-23 22:25",
       "tone": "good",
-      "text": "Active AIO M.5 60M training on the Blackwell GPU passed step 100 and continues toward step 200. On the isolated 384-step development screen, it progressed from −36.62 (step 25) and −26.48 (step 50) to −29.96 (step 75) and −21.46 at step 100 (100.0% safe); on the isolated 720-step development suite at step 100, it scored −28.35 (97.62% safe, mean loss 101.26). Alongside the active 60M run, updated 25M (RTX 5090) and 8M (RTX 4090) research runs are now underway testing full-horizon hold reference and soft top-k distillation after completing their earlier checkpoints (−60.32 on the 720-step suite at step 100 for 25M; −43.72 on the 384-step screen at step 25 for 8M). Published weights remain AIO M.2.30M.OmniPlan.",
-      "text_zh": "Blackwell GPU 上的 AIO M.5 60M 主力训练已越过第 100 步并继续向第 200 步推进：在隔离 384 步开发快检上，分数由第 25 步的 −36.62、第 50 步的 −26.48、第 75 步的 −29.96 提升至第 100 步的 −21.46（安全率 100.0%）；在第 100 步隔离 720 步开发全检上得 −28.35（安全率 97.62%，平均控制损失 101.26）。在 60M 主力继续训练的同时，25M（RTX 5090，前序轮次第 100 步 720 步开发集 −60.32）与 8M（RTX 4090，前序轮次第 25 步 384 步快检 −43.72）已切换至新研究轮次，测试全时程保持参照与软 top-k 蒸馏方案。公开权重维持 AIO M.2.30M.OmniPlan。"
+      "text": "Launched the latest AIO M.5 61M run on Blackwell G4 alongside an updated 8M run on RTX 4090, incorporating paired hold-and-wakeup closed-loop training, faster multi-branch search throughput, and balanced long-horizon large-plant coverage. This follows completion of the earlier 60M run's 200-step isolated 720-step development baseline (−42.94, 97.62% safe), while the active 25M run on RTX 5090 continues running (−29.66 on the 720-step development suite at step 100, 97.62% safe). Published weights remain AIO M.2.30M.OmniPlan.",
+      "text_zh": "已在 Blackwell G4 上启动最新 AIO M.5 61M 主力训练，并在 RTX 4090 上同步启动更新后的 8M 训练，引入成对稳态保持与唤醒闭环训练、更高吞吐的多分支搜索以及更均衡的长时程大装置覆盖。此前前序 60M 轮次已完成第 200 步隔离 720 步开发全检基线（−42.94，安全率 97.62%）；RTX 5090 上的 25M 轮次继续并行推进（第 100 步 720 步开发全检 −29.66，安全率 97.62%）。公开权重维持 AIO M.2.30M.OmniPlan。"
     },
     {
       "date": "2026-12-22 23:25",
@@ -84,21 +84,39 @@
   "runs": [],
   "train_labels": [
     {
-      "prefix": "m5_search_v41_large60m",
-      "en": "AIO M.5.60M (60M · Blackwell GPU)",
-      "zh": "AIO M.5.60M（60M · Blackwell GPU）",
+      "prefix": "m5_search_v43_large61m",
+      "en": "AIO M.5.61M (61M · Blackwell G4 · active)",
+      "zh": "AIO M.5.61M（6100 万参数 · Blackwell G4 · 训练中）",
+      "show": true
+    },
+    {
+      "prefix": "AIO-M.5.25M.V43",
+      "en": "AIO M.5.25M (25M · RTX 5090 · active)",
+      "zh": "AIO M.5.25M（2500 万参数 · RTX 5090 · 训练中）",
+      "show": true
+    },
+    {
+      "prefix": "AIO-M.5.8M.V43",
+      "en": "AIO M.5.8M (8M · RTX 4090 · active)",
+      "zh": "AIO M.5.8M（800 万参数 · RTX 4090 · 训练中）",
       "show": true
     },
     {
       "prefix": "AIO-M.5.25M.V42",
-      "en": "AIO M.5.25M (25M · RTX 5090)",
-      "zh": "AIO M.5.25M（25M · RTX 5090）",
+      "en": "AIO M.5.25M (25M · RTX 5090 · active)",
+      "zh": "AIO M.5.25M（2500 万参数 · RTX 5090 · 训练中）",
+      "show": true
+    },
+    {
+      "prefix": "m5_search_v41_large60m",
+      "en": "AIO M.5.60M (60M · Blackwell G4 · earlier run)",
+      "zh": "AIO M.5.60M（6000 万参数 · Blackwell G4 · 前序轮次）",
       "show": true
     },
     {
       "prefix": "AIO-M.5.8M.V42",
-      "en": "AIO M.5.8M (8M · RTX 4090)",
-      "zh": "AIO M.5.8M（8M · RTX 4090）",
+      "en": "AIO M.5.8M (8M · RTX 4090 · earlier run)",
+      "zh": "AIO M.5.8M（800 万参数 · RTX 4090 · 前序轮次）",
       "show": true
     },
     {

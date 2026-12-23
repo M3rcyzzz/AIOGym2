@@ -629,11 +629,21 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
         return hits[0] if hits else None
 
     labels = notes["train_labels"]
+    # Newest V4.3 prefixes are prepended before earlier prefix entries
+    assert [l["prefix"] for l in labels[:3]] == [
+        "m5_search_v43_large61m",
+        "AIO-M.5.25M.V43",
+        "AIO-M.5.8M.V43",
+    ]
+
     # Active 3-scale M.5 runs match longest-prefix entries with clean readable labels (show=True)
     for active_name, expected_en, expected_zh in (
-        ("m5_search_v41_large60m_s5001", "AIO M.5.60M (60M · Blackwell GPU)", "AIO M.5.60M（60M · Blackwell GPU）"),
-        ("AIO-M.5.25M.V42-Medium-s5001", "AIO M.5.25M (25M · RTX 5090)", "AIO M.5.25M（25M · RTX 5090）"),
-        ("AIO-M.5.8M.V42-Small-s5001", "AIO M.5.8M (8M · RTX 4090)", "AIO M.5.8M（8M · RTX 4090）"),
+        ("m5_search_v43_large61m_s5001", "AIO M.5.61M (61M · Blackwell G4 · active)", "AIO M.5.61M（6100 万参数 · Blackwell G4 · 训练中）"),
+        ("AIO-M.5.25M.V43-Medium-s5001", "AIO M.5.25M (25M · RTX 5090 · active)", "AIO M.5.25M（2500 万参数 · RTX 5090 · 训练中）"),
+        ("AIO-M.5.8M.V43-Small-s5001", "AIO M.5.8M (8M · RTX 4090 · active)", "AIO M.5.8M（800 万参数 · RTX 4090 · 训练中）"),
+        ("AIO-M.5.25M.V42-Medium-s5001", "AIO M.5.25M (25M · RTX 5090 · active)", "AIO M.5.25M（2500 万参数 · RTX 5090 · 训练中）"),
+        ("m5_search_v41_large60m_s5001", "AIO M.5.60M (60M · Blackwell G4 · earlier run)", "AIO M.5.60M（6000 万参数 · Blackwell G4 · 前序轮次）"),
+        ("AIO-M.5.8M.V42-Small-s5001", "AIO M.5.8M (8M · RTX 4090 · earlier run)", "AIO M.5.8M（800 万参数 · RTX 4090 · 前序轮次）"),
         ("AIO-M.5.25M.V41-Medium-s5001", "AIO M.5.25M (25M · earlier run)", "AIO M.5.25M（25M · 前序轮次）"),
         ("AIO-M.5.8M.V41-Small-s5001", "AIO M.5.8M (8M · earlier run)", "AIO M.5.8M（8M · 前序轮次）"),
         ("m5_search_v4_large60m_s5001", "AIO M.5.60M (60M · Blackwell GPU · earlier run)", "AIO M.5.60M（60M · Blackwell GPU · 早期轮次）"),
@@ -651,15 +661,22 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
         assert expected_zh in hit_active["zh"]
 
     # Ensure active run labels are distinct from earlier run labels in both EN and ZH
-    assert label_hit("m5_search_v41_large60m_s5001", labels)["en"] != label_hit("m5_search_v4_large60m_s5001", labels)["en"]
-    for scale_names in (
-        ("AIO-M.5.25M.V42-Medium-s5001", "AIO-M.5.25M.V41-Medium-s5001", "AIO-M.5.25M.V4-Medium-s5001"),
-        ("AIO-M.5.8M.V42-Small-s5001", "AIO-M.5.8M.V41-Small-s5001", "AIO-M.5.8M.V4-Small-s5001"),
+    assert len({
+        label_hit(n, labels)["en"]
+        for n in ("m5_search_v43_large61m_s5001", "m5_search_v41_large60m_s5001", "m5_search_v4_large60m_s5001")
+    }) == 3
+    assert len({
+        label_hit(n, labels)["zh"]
+        for n in ("m5_search_v43_large61m_s5001", "m5_search_v41_large60m_s5001", "m5_search_v4_large60m_s5001")
+    }) == 3
+    for active_n, earlier_n in (
+        ("AIO-M.5.25M.V43-Medium-s5001", "AIO-M.5.25M.V41-Medium-s5001"),
+        ("AIO-M.5.25M.V42-Medium-s5001", "AIO-M.5.25M.V41-Medium-s5001"),
+        ("AIO-M.5.8M.V43-Small-s5001", "AIO-M.5.8M.V42-Small-s5001"),
+        ("AIO-M.5.8M.V43-Small-s5001", "AIO-M.5.8M.V41-Small-s5001"),
     ):
-        en_vals = [label_hit(n, labels)["en"] for n in scale_names]
-        zh_vals = [label_hit(n, labels)["zh"] for n in scale_names]
-        assert len(set(en_vals)) == 3
-        assert len(set(zh_vals)) == 3
+        assert label_hit(active_n, labels)["en"] != label_hit(earlier_n, labels)["en"]
+        assert label_hit(active_n, labels)["zh"] != label_hit(earlier_n, labels)["zh"]
 
     # Retired M.4 runs match their prefixes and stay hidden (show=False)
     for retired_name in ("aio-m461m-hflash100-g4-main", "aio-m45-60m-g4-s871"):
@@ -670,14 +687,27 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
     assert "AIO M.2.30M.OmniPlan" in notes["status"]["pill"]
     assert "AIO M.2.30M.OmniPlan" in notes["sim_rl"]["title"]
     assert site_i18n.missing_zh(notes, "site_progress_notes.json") == []
+    assert site_i18n.missing_tr(repo_root / "monitoring" / "research-site" / "src") == []
 
-    # Public prose keeps zero internal hostnames, version codenames, or PR/SHA tags
+    # Public prose and visible train_labels keep zero internal hostnames, codenames, or PR/SHA tags
+    visible_labels = [{"en": l["en"], "zh": l["zh"]} for l in labels]
     public_prose = json.dumps(
-        {k: notes[k] for k in ("status", "sim_rl", "exam_note", "insights", "insights_zh", "timeline")},
+        {
+            **{k: notes[k] for k in ("status", "sim_rl", "exam_note", "insights", "insights_zh", "timeline")},
+            "train_labels_visible": visible_labels,
+        },
         ensure_ascii=False,
     )
-    for forbidden in ("guomao", "baolong", "V4.1", "V4.2", "full_720", "m5_search_", "PR #"):
+    for forbidden in (
+        "guomao", "baolong", "aio52", "g4-main",
+        "V41", "V42", "V43", "V4.1", "V4.2", "V4.3",
+        "Branch W", "Branch R", "Branch P",
+        "SearchDistill", "HoldSplit", "PR-5", "PR #",
+        "screen384", "full720", "full_720", "m5_search_",
+    ):
         assert forbidden not in public_prose, f"Internal tag {forbidden!r} leaked into public prose"
+    assert not re.search(r"#\d{2,}", public_prose), "PR/issue number leaked into public prose"
+    assert not re.search(r"\b[0-9a-f]{7,40}\b", public_prose), "Commit SHA leaked into public prose"
 
 
 
