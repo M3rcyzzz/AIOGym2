@@ -11,7 +11,7 @@ ap.add_argument("--run", required=True); ap.add_argument("--here", required=True
 ap.add_argument("--minutes", type=float, default=180); ap.add_argument("--marks", default="60,120,180")
 ap.add_argument("--arms", default="base:0:0,base:0:1,base:1:0,base:1:1,expert:0:0,expert:0:1,expert:1:0,expert:1:1,dense:1:1")
 ap.add_argument("--seed", type=int, default=5001); ap.add_argument("--size", default="small"); ap.add_argument("--batch", type=int, default=16)
-ap.add_argument("--profile", type=int, default=1); ap.add_argument("--extra", default="")
+ap.add_argument("--profile", type=int, default=1); ap.add_argument("--extra", default=""); ap.add_argument("--merge-timeout", type=float, default=900)
 a = ap.parse_args()
 os.makedirs(a.run, exist_ok=True)
 if os.path.exists(f"{a.run}/started.txt"):             # a replacement VM gets the small files back: never pay for the run twice
@@ -28,8 +28,11 @@ if a.profile:
     with open(f"{a.run}/merge.log", "w") as f:
         for size, batch, shape in (("small", 16, "12x5"), ("medium", 16, "12x5"), ("large", 64, "12x5"), ("large", 8, "48x20")):
             for fam in ("standard_v2", "long_delay_rhp"):
-                subprocess.run([py, f"{here}/m5_merge.py", "--out", f"{a.run}/merge.jsonl", "--size", size, "--batch", str(batch), "--shape", shape,
-                                "--family", fam, "--preset=--v43-flagship"], stdout=f, stderr=subprocess.STDOUT, env=env, timeout=900)
+                try:                                       # one slow or broken case must not cost the arms their machine
+                    subprocess.run([py, f"{here}/m5_merge.py", "--out", f"{a.run}/merge.jsonl", "--size", size, "--batch", str(batch), "--shape", shape,
+                                    "--family", fam, "--preset=--v43-flagship"], stdout=f, stderr=subprocess.STDOUT, env=env, timeout=a.merge_timeout)
+                except subprocess.TimeoutExpired:
+                    print("merge bench timed out:", size, batch, shape, fam, flush=True)
     print("merge bench done", flush=True)
 
 procs, t0 = [], time.time()
