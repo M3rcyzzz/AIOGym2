@@ -345,6 +345,9 @@ class SearchDistillConfig:
     full_horizon_hold: bool = False
     calm_hold_zero_mixture: bool = False
     diff_calm_guard: bool = False
+    compact_candidate_bank: bool = False
+    urgency_coord: Optional[bool] = None
+    adaptive_compute_alloc: bool = False
     adaptive_horizon: bool = False
     max_adaptive_horizon: int = 144
     max_adaptive_diff_horizon: int = 136
@@ -918,6 +921,9 @@ def _build_search_config(cfg: SearchDistillConfig, *, use_bf16: bool = False) ->
         "full_horizon_hold": bool(getattr(cfg, "full_horizon_hold", False)),
         "calm_hold_zero_mixture": bool(getattr(cfg, "calm_hold_zero_mixture", False)),
         "diff_calm_guard": bool(getattr(cfg, "diff_calm_guard", False)),
+        "compact_candidate_bank": bool(getattr(cfg, "compact_candidate_bank", False)),
+        "urgency_coord": getattr(cfg, "urgency_coord", None),
+        "adaptive_compute_alloc": bool(getattr(cfg, "adaptive_compute_alloc", False)),
     }
     try:
         accepted = {f.name for f in dc_fields(SearchConfig)}
@@ -1155,11 +1161,18 @@ def _init_search_coverage_ledger(cfg: SearchDistillConfig) -> dict[str, Any]:
         "cold_blind_count": 0,
         "wired_batch_count": 0,
         "unwired_batch_count": 0,
+        "cand_win_counts_by_kind": {},
+        "cand_win_total_units": 0,
+        "cand_win_by_kind": {},
     }
 
 
 def _update_search_coverage_ledger(
-    ledger: dict[str, Any], ticket: SearchTicket, wo_meta: Mapping[str, Any]
+    ledger: dict[str, Any],
+    ticket: SearchTicket,
+    wo_meta: Mapping[str, Any],
+    *,
+    cand_win_counts: Optional[Mapping[str, int]] = None,
 ) -> None:
     ledger["total_steps"] = int(ledger["total_steps"]) + 1
     ledger["domain_counts"][ticket.domain] = int(ledger["domain_counts"].get(ticket.domain, 0)) + 1
@@ -1184,9 +1197,32 @@ def _update_search_coverage_ledger(
     else:
         ledger["unwired_batch_count"] = int(ledger["unwired_batch_count"]) + 1
 
+    if cand_win_counts:
+        cwk = ledger.setdefault("cand_win_counts_by_kind", {})
+        added_tot = 0
+        for kind_k, cnt_v in cand_win_counts.items():
+            iv = int(cnt_v)
+            if iv > 0:
+                cwk[str(kind_k)] = int(cwk.get(str(kind_k), 0)) + iv
+                added_tot += iv
+        tot_u = int(ledger.get("cand_win_total_units", 0)) + added_tot
+        ledger["cand_win_total_units"] = tot_u
+        if tot_u > 0:
+            ledger["cand_win_by_kind"] = {
+                k_nm: round(float(v_cnt) / float(tot_u), 6) for k_nm, v_cnt in sorted(cwk.items())
+            }
+
 
 def _finalize_search_ledger(ledger: Mapping[str, Any]) -> dict[str, Any]:
     snap = copy.deepcopy(dict(ledger))
+    cwk = snap.setdefault("cand_win_counts_by_kind", {})
+    tot_u = int(snap.get("cand_win_total_units", sum(int(v) for v in cwk.values())))
+    snap["cand_win_total_units"] = tot_u
+    snap["cand_win_by_kind"] = (
+        {k_nm: round(float(v_cnt) / float(tot_u), 6) for k_nm, v_cnt in sorted(cwk.items())}
+        if tot_u > 0
+        else {}
+    )
     mech_seen = sum(1 for v in snap.get("mech_plant_counts", {}).values() if int(v) > 0)
     lin_seen = sum(1 for v in snap.get("linear_family_counts", {}).values() if int(v) > 0)
     comp_seen = sum(1 for v in snap.get("comp_combo_counts", {}).values() if int(v) > 0)
@@ -1925,6 +1961,7 @@ class M5SearchDistillEngine:
             fork_tick_vals: list[float] = []
             h_eff_vals: list[float] = []
             chunk_len_vals: list[float] = []
+            ep_cand_win_counts: dict[str, int] = {}
             win_cnt = 0
             total_searched = 0
             belief_ent_vals: list[float] = []
@@ -2108,6 +2145,20 @@ class M5SearchDistillEngine:
 
                         res_stats = getattr(res, "stats", None) or {}
                         h_eff_vals.append(float(res_stats.get("h_roll_eff", h_roll_ep)))
+                        cw_counts_f = res_stats.get("cand_win_counts_by_kind")
+                        if isinstance(cw_counts_f, Mapping):
+                            for k_nm, k_cnt_v in cw_counts_f.items():
+                                iv_k = int(k_cnt_v)
+                                if iv_k > 0:
+                                    ep_cand_win_counts[str(k_nm)] = ep_cand_win_counts.get(str(k_nm), 0) + iv_k
+                        else:
+                            cw_rates_f = res_stats.get("cand_win_by_kind")
+                            if isinstance(cw_rates_f, Mapping):
+                                n_al_f = len(alive_list)
+                                for k_nm, k_rate_v in cw_rates_f.items():
+                                    iv_k = int(round(float(k_rate_v) * float(n_al_f)))
+                                    if iv_k > 0:
+                                        ep_cand_win_counts[str(k_nm)] = ep_cand_win_counts.get(str(k_nm), 0) + iv_k
 
                         # Optional dense winner chunk outputs (ONE batched D2H transfer per fork anchor!)
                         res_ca = getattr(res, "chunk_actions", None)
@@ -2476,7 +2527,7 @@ class M5SearchDistillEngine:
         long_slots_frac = float(self._long_slots_opened) / float(max(1, self._total_slots_opened))
         late_improv_mean = float(mean_improv) if seg_idx >= 1 else 0.0
 
-        _update_search_coverage_ledger(self.ledger, tkt, wo_meta)
+        _update_search_coverage_ledger(self.ledger, tkt, wo_meta, cand_win_counts=ep_cand_win_counts)
 
         out_dict: dict[str, Any] = {
             "ticket": tkt,

@@ -32,6 +32,9 @@ import torch
 from hflash.core.types import ProcessBatch, SimState
 
 
+H_MECH_FLOOR: int = 48
+
+
 @dataclass
 class DelayHorizonProfile:
     """Causally computed delay, RHP-reversal, and lag-adaptive horizon profile."""
@@ -47,11 +50,39 @@ class DelayHorizonProfile:
     plan_len: int
     knot_edges: tuple[int, ...]
     is_long_delay: bool
+    # Per-unit strictly causal physics profile & inviolable non-pruning barrier (V4.3)
+    dd_p90_u: tuple[float, ...] = ()
+    rev_p90_u: tuple[float, ...] = ()
+    tau_p90_u: tuple[float, ...] = ()
+    wire_extra_u: tuple[float, ...] = ()
+    is_mech_u: tuple[bool, ...] = ()
+    h_no_prune_u: tuple[int, ...] = ()
+    h_phys_settle_u: tuple[int, ...] = ()
 
 
 def _align_up(val: float, step: int) -> int:
     s = max(1, int(step))
     return int(math.ceil(max(0.0, float(val)) / float(s))) * s
+
+
+def _batched_masked_quantile(x: torch.Tensor, mask: torch.Tensor, q: float = 0.90) -> torch.Tensor:
+    """Vectorized per-row masked linear-interpolation quantile `(B, N) -> (B,)` (zero CPU syncs)."""
+    b = int(x.shape[0])
+    dev = x.device
+    if int(x.shape[1]) == 0:
+        return torch.zeros((b,), device=dev, dtype=torch.float64)
+    big = torch.full_like(x, float("inf"))
+    x_s, _ = torch.sort(torch.where(mask, x, big), dim=1)
+    cnt = mask.sum(dim=1)  # (B,) long
+    has_any = cnt > 0
+    pos = (cnt.clamp_min(1).to(dtype=torch.float64) - 1.0) * float(q)
+    lo_i = pos.floor().to(dtype=torch.long)
+    hi_i = pos.ceil().to(dtype=torch.long)
+    frac = pos - lo_i.to(dtype=torch.float64)
+    v_lo = x_s.gather(1, lo_i[:, None]).squeeze(1)
+    v_hi = x_s.gather(1, hi_i[:, None]).squeeze(1)
+    out = v_lo + frac * (v_hi - v_lo)
+    return torch.where(has_any, out, torch.zeros_like(out))
 
 
 def _extract_phi_for_batch(
@@ -78,25 +109,75 @@ def _extract_phi_for_batch(
     return torch.ones((n,), device=dev, dtype=torch.float64)
 
 
-def _compute_wire_delay_max(frozen_b: ProcessBatch) -> float:
-    """Return max active `delay_ticks + period_ticks` across wired MVs, or `0.0` if unwired."""
+def _compute_wire_delay_max_per_unit(frozen_b: ProcessBatch) -> torch.Tensor:
+    """Return per-unit max active `delay_ticks + period_ticks` across wired MVs, shape `(B,)` float64."""
+    dev = frozen_b.device
+    n = int(frozen_b.n)
+    zeros = torch.zeros((n,), device=dev, dtype=torch.float64)
     ws = frozen_b.wiring_spec
-    if ws is None:
-        return 0.0
+    if ws is None or n == 0:
+        return zeros
     delay_t = getattr(ws, "delay_ticks", None)
     period_t = getattr(ws, "period_ticks", None)
     if delay_t is None or period_t is None:
-        return 0.0
-    tot = delay_t.detach().to(dtype=torch.float64).clamp_min(0.0) + period_t.detach().to(dtype=torch.float64).clamp_min(1.0)
+        return zeros
+    tot = (
+        delay_t.detach().to(device=dev, dtype=torch.float64).clamp_min(0.0)
+        + period_t.detach().to(device=dev, dtype=torch.float64).clamp_min(1.0)
+    )
+    if tot.numel() == 0:
+        return zeros
+    if tot.ndim == 1:
+        tot = tot[None, :].expand(n, -1)
+    elif int(tot.shape[0]) != n:
+        return torch.full((n,), float(tot.max().item()), device=dev, dtype=torch.float64)
     mvm = frozen_b.c.get("mvm")
     if isinstance(mvm, torch.Tensor) and tuple(mvm.shape) == tuple(tot.shape):
-        mv_act = mvm.to(device=tot.device) > 0
-        if bool(mv_act.any().item()):
-            return float(tot[mv_act].max().item())
+        mv_act = mvm.to(device=dev) > 0
+        masked = torch.where(mv_act, tot, torch.zeros_like(tot))
+        return masked.amax(dim=1)
+    return tot.amax(dim=1)
+
+
+def _compute_wire_delay_max(frozen_b: ProcessBatch) -> float:
+    """Return max active `delay_ticks + period_ticks` across wired MVs, or `0.0` if unwired."""
+    per_u = _compute_wire_delay_max_per_unit(frozen_b)
+    if per_u.numel() == 0:
         return 0.0
-    if tot.numel() == 0:
-        return 0.0
-    return float(tot.max().item())
+    return float(per_u.max().item())
+
+
+def _extract_mech_din_per_unit(frozen_b: ProcessBatch) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return strictly causal `(is_mech_u: (B,) bool, mech_din_max_u: (B,) float64)` from `frozen_b.mech_groups`."""
+    dev = frozen_b.device
+    n = int(frozen_b.n)
+    is_mech_u = torch.zeros((n,), device=dev, dtype=torch.bool)
+    mech_din_u = torch.zeros((n,), device=dev, dtype=torch.float64)
+    if n == 0:
+        return is_mech_u, mech_din_u
+    if frozen_b._has_all_mech is True or ("K" not in frozen_b.lay):
+        is_mech_u.fill_(True)
+    if "mrow" in frozen_b.c:
+        is_mech_u = is_mech_u | (frozen_b.c["mrow"].to(device=dev) > 0).any(dim=-1)
+    if frozen_b.mech_groups:
+        nmv = int(frozen_b.nmv)
+        nu = int(frozen_b.nu)
+        dmax_f = float(frozen_b.dmax)
+        for g in frozen_b.mech_groups:
+            idx_g = g.idx.detach().to(device=dev, dtype=torch.long)
+            if idx_g.numel() == 0:
+                continue
+            is_mech_u[idx_g] = True
+            din_g = g.din.detach().to(device=dev, dtype=torch.float64).clamp(0.0, dmax_f)
+            if din_g.ndim == 2 and din_g.shape[1] > 0:
+                chan_g = g.chan.detach().to(device=dev, dtype=torch.long)
+                mv_ch = chan_g < nmv
+                has_mv_row = mv_ch.any(dim=1, keepdim=True)
+                use_ch = torch.where(has_mv_row, mv_ch, chan_g < nu)
+                din_masked = torch.where(use_ch, din_g, torch.zeros_like(din_g))
+                din_row_max = din_masked.amax(dim=1)
+                mech_din_u.scatter_reduce_(0, idx_g, din_row_max, reduce="amax", include_self=True)
+    return is_mech_u, mech_din_u
 
 
 def _has_linear_dynamics(frozen_b: ProcessBatch) -> bool:
@@ -273,8 +354,16 @@ def compute_causal_delay_horizon(
     # 1. Strict causal freeze at fork_tick (strips ALL seg_k > fork_tick, future faults/caps/wiring)
     frozen_b = batch.freeze_at(k_fork)
     dev = frozen_b.device
-    wire_delay_max = _compute_wire_delay_max(frozen_b)
+    n_u = int(frozen_b.n)
+    wire_delay_max_u = _compute_wire_delay_max_per_unit(frozen_b)  # (B,) float64
+    wire_extra_u_t = (wire_delay_max_u - 1.0).clamp_min(0.0)
+    wire_delay_max = float(wire_delay_max_u.max().item()) if n_u > 0 else 0.0
     wire_extra = max(0.0, wire_delay_max - 1.0)
+
+    is_mech_u_t, mech_din_u_t = _extract_mech_din_per_unit(frozen_b)
+    dd_p90_u_t = torch.zeros((n_u,), device=dev, dtype=torch.float64)
+    rev_p90_u_t = torch.zeros((n_u,), device=dev, dtype=torch.float64)
+    tau_p90_u_t = torch.zeros((n_u,), device=dev, dtype=torch.float64)
 
     dd_p90 = 0.0
     rev_p90 = 0.0
@@ -336,6 +425,64 @@ def compute_causal_delay_horizon(
             rev_p90 = float(torch.quantile(rev_vals, 0.90).item())
             tau_p90 = float(torch.quantile(tau_vals, 0.90).item())
 
+            # Per-unit vectorized 90th percentiles (zero per-unit GPU syncs!)
+            has_sig_u = pair_sig.any(dim=(1, 2))[:, None, None]
+            pair_mask_u = torch.where(has_sig_u, pair_sig, pair_base)
+            dd_p90_u_t = _batched_masked_quantile(dd_eff.reshape(n_u, -1), pair_mask_u.reshape(n_u, -1), 0.90)
+            rev_p90_u_t = _batched_masked_quantile(rev_ticks.reshape(n_u, -1), pair_mask_u.reshape(n_u, -1), 0.90)
+            tau_p90_u_t = _batched_masked_quantile(tau_ticks.reshape(n_u, -1), pair_mask_u.reshape(n_u, -1), 0.90)
+
+    # Mechanistic units inherit causal `din` transport delays from `frozen_b.mech_groups`
+    dd_p90_u_t = torch.where(is_mech_u_t, torch.maximum(dd_p90_u_t, mech_din_u_t), dd_p90_u_t)
+
+    # Single stacked transfer of per-unit physics stats to CPU (ZERO per-unit GPU syncs)
+    if n_u > 0:
+        packed_u = (
+            torch.stack(
+                (
+                    dd_p90_u_t,
+                    rev_p90_u_t,
+                    tau_p90_u_t,
+                    wire_extra_u_t,
+                    is_mech_u_t.to(dtype=torch.float64),
+                ),
+                dim=0,
+            )
+            .detach()
+            .cpu()
+            .tolist()
+        )
+        dd_u_tup = tuple(float(x) for x in packed_u[0])
+        rev_u_tup = tuple(float(x) for x in packed_u[1])
+        tau_u_tup = tuple(float(x) for x in packed_u[2])
+        wire_u_tup = tuple(float(x) for x in packed_u[3])
+        mech_u_tup = tuple(bool(x > 0.5) for x in packed_u[4])
+        h_no_prune_list: list[int] = []
+        h_phys_settle_list: list[int] = []
+        mech_floor_eff = min(max_h, max(base_h, H_MECH_FLOOR))
+        for u_i in range(n_u):
+            dd_i = dd_u_tup[u_i]
+            rev_i = rev_u_tup[u_i]
+            tau_i = tau_u_tup[u_i]
+            wire_i = wire_u_tup[u_i]
+            is_m_i = mech_u_tup[u_i]
+            h_np_i = _align_up(dd_i + 1.5 * rev_i + 0.5 * tau_i + wire_i + 8.0, ref)
+            h_no_prune_list.append(h_np_i)
+            tau_m_i = min(0.25 * tau_i, 8.0)
+            raw_r_i = dd_i + 1.5 * rev_i + 16.0 + tau_m_i + wire_i
+            h_fl_i = mech_floor_eff if is_m_i else base_h
+            h_phys_settle_list.append(max(h_fl_i, min(max_h, _align_up(raw_r_i, ref))))
+        h_no_prune_u_tup = tuple(h_no_prune_list)
+        h_phys_settle_u_tup = tuple(h_phys_settle_list)
+    else:
+        dd_u_tup = ()
+        rev_u_tup = ()
+        tau_u_tup = ()
+        wire_u_tup = ()
+        mech_u_tup = ()
+        h_no_prune_u_tup = ()
+        h_phys_settle_u_tup = ()
+
     # 3. Adaptive rollout & differentiable horizons covering dead-time + RHP reversal + settling
     tau_margin = min(0.25 * tau_p90, 8.0)
     settling_roll = 16.0 + tau_margin
@@ -372,4 +519,11 @@ def compute_causal_delay_horizon(
         plan_len=plan_len,
         knot_edges=knot_edges,
         is_long_delay=is_long_delay,
+        dd_p90_u=dd_u_tup,
+        rev_p90_u=rev_u_tup,
+        tau_p90_u=tau_u_tup,
+        wire_extra_u=wire_u_tup,
+        is_mech_u=mech_u_tup,
+        h_no_prune_u=h_no_prune_u_tup,
+        h_phys_settle_u=h_phys_settle_u_tup,
     )
