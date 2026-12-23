@@ -78,6 +78,8 @@ class DiffProposalConfig:
     knot_edges: tuple[int, ...] = (0, 2, 4, 8, 12)
     shared_path_steps: int = 3
     per_mv_partial_prior: bool = True
+    calm_guard: bool = False
+    calm_guard_q_thresh: float = 0.05
 
 
 @dataclass
@@ -367,6 +369,115 @@ def _prepare_causal_grad_batch(
             search_seed=int(search_seed),
         )
     return grad_batch
+
+
+@torch.no_grad()
+def _compute_calm_hold_mask(
+    *,
+    grad_batch: ProcessBatch,
+    sister_state_bw: SimState,
+    belief_weights: torch.Tensor,
+    n_units: int,
+    n_worlds: int,
+    fork_tick: int,
+    grad_horizon: int,
+    gamma: float,
+    cost_field: str,
+    guard_mode: str,
+    calm: bool,
+    calm_q_thresh: float,
+    out_dev: torch.device,
+) -> torch.Tensor:
+    """Detect strictly calm units (`(B,)` bool) that survive with belief-averaged zero-action cost <= `calm_q_thresh`.
+
+    100% Art. 3 compliant: evaluated over the exact frozen causal `grad_batch` and belief worlds
+    `(sister_state_bw, belief_weights)` under `a == 0` (exact `(+K, -K)` symmetry on blind plants).
+    """
+    b = int(n_units)
+    w = int(n_worlds)
+    bw = b * w
+    sim_dev = grad_batch.device
+    st_h = sister_state_bw.clone()
+    zero_a = torch.zeros((bw, int(grad_batch.nmv)), device=sim_dev, dtype=grad_batch.dtype)
+    had_ev = (st_h.fail | st_h.tripped).to(device=sim_dev, dtype=torch.bool)
+    rc = torch.zeros((bw,), device=sim_dev, dtype=torch.float64)
+    zero_f64 = torch.zeros((bw,), device=sim_dev, dtype=torch.float64)
+    disc = 1.0
+
+    for j in range(max(1, int(grad_horizon))):
+        k_sim = int(fork_tick) + j
+        st_h, out_j = hflash_step(
+            grad_batch,
+            st_h,
+            zero_a,
+            k_sim,
+            guard_mode=guard_mode,  # type: ignore[arg-type]
+            calm=calm,
+            unpermute=True,
+        )
+        raw_m = out_j.loss if cost_field == "loss" else out_j.cost
+        nf = ~torch.isfinite(raw_m)
+        ev_j = (out_j.fail | out_j.trip | nf).to(device=sim_dev, dtype=torch.bool)
+        live_j = (~had_ev) & (~ev_j)
+        had_ev = had_ev | ev_j
+        step_c = (
+            raw_m.to(device=sim_dev, dtype=torch.float64)
+            .nan_to_num(nan=1e9, posinf=1e9, neginf=0.0)
+            .clamp_min(0.0)
+        )
+        rc = rc + torch.where(live_j, disc * step_c, zero_f64)
+        disc *= float(gamma)
+
+    bw_w = belief_weights.detach().to(device=sim_dev, dtype=torch.float64)  # (B, W)
+    q_hold = (bw_w * rc.view(b, w)).sum(dim=1)  # (B,)
+    surv_prob = (bw_w * (~had_ev).to(dtype=torch.float64).view(b, w)).sum(dim=1)
+    is_calm = (surv_prob >= (1.0 - 0.05)) & (q_hold <= float(calm_q_thresh))
+    return is_calm.to(device=out_dev, dtype=torch.bool)
+
+
+def _apply_calm_guard_to_result(
+    res: DiffProposalResult,
+    calm_mask_b: torch.Tensor,
+) -> DiffProposalResult:
+    """Zero out diff proposals & clear `active_grad_mask` strictly on calm-guarded units."""
+    if not bool(calm_mask_b.any().item()):
+        return res
+    cm = calm_mask_b.to(device=res.cand_actions.device, dtype=torch.bool)
+    cand_actions = torch.where(cm[:, None, None], torch.zeros_like(res.cand_actions), res.cand_actions).contiguous()
+    cand_macro = torch.where(cm[:, None, None, None], torch.zeros_like(res.cand_macro), res.cand_macro).contiguous()
+    cand_plans = (
+        None
+        if res.cand_plans is None
+        else torch.where(cm[:, None, None, None], torch.zeros_like(res.cand_plans), res.cand_plans).contiguous()
+    )
+    cand_plan_deltas = (
+        None
+        if res.cand_plan_deltas is None
+        else torch.where(
+            cm[:, None, None, None], torch.zeros_like(res.cand_plan_deltas), res.cand_plan_deltas
+        ).contiguous()
+    )
+    cand_knots = (
+        None
+        if res.cand_knots is None
+        else torch.where(cm[:, None, None, None], torch.zeros_like(res.cand_knots), res.cand_knots).contiguous()
+    )
+    g_cm = cm.view((cm.shape[0],) + (1,) * (res.grad.ndim - 1))
+    grad = torch.where(g_cm, torch.zeros_like(res.grad), res.grad).contiguous()
+    active_grad_mask = (res.active_grad_mask & (~cm)).contiguous()
+    return DiffProposalResult(
+        cand_actions=cand_actions,
+        cand_macro=cand_macro,
+        cand_plans=cand_plans,
+        cand_plan_deltas=cand_plan_deltas,
+        cand_knots=cand_knots,
+        knot_edges=res.knot_edges,
+        grad=grad,
+        valid_unit_mask=res.valid_unit_mask,
+        active_grad_mask=active_grad_mask,
+        cand_labels=res.cand_labels,
+        step_scales=res.step_scales,
+    )
 
 
 @torch.no_grad()
@@ -1748,6 +1859,67 @@ def propose_belief_grad_result(
         if not bool(lin_mask_b.any().item()):
             return None
 
+        calm_hold_mask_b: Optional[torch.Tensor] = None
+        if bool(dcfg.calm_guard):
+            calm_hold_mask_b = _compute_calm_hold_mask(
+                grad_batch=grad_batch,
+                sister_state_bw=sister_state_bw,
+                belief_weights=belief_weights,
+                n_units=b,
+                n_worlds=w,
+                fork_tick=int(fork_tick),
+                grad_horizon=h_grad,
+                gamma=float(dcfg.gamma),
+                cost_field=str(dcfg.cost_field),
+                guard_mode=str(guard_mode),
+                calm=bool(calm),
+                calm_q_thresh=float(dcfg.calm_guard_q_thresh),
+                out_dev=out_dev,
+            )
+            valid_u_dev = lin_mask_b.to(device=out_dev, dtype=torch.bool)
+            if not bool((valid_u_dev & (~calm_hold_mask_b)).any().item()):
+                if use_mk:
+                    edges = _validate_knot_edges(dcfg.knot_edges)
+                    k_knots = len(edges) - 1
+                    plan_len = int(edges[-1])
+                    n_path_steps = max(1, int(dcfg.shared_path_steps))
+                    k_diff = n_path_steps + 1
+                    base_scale_labels = (0.14, 0.45, 0.85)
+                    cum_scales = [
+                        base_scale_labels[i] if i < len(base_scale_labels) else round(0.85 + 0.1 * (i - 2), 2)
+                        for i in range(n_path_steps)
+                    ]
+                    cum_scales.append(round(0.5 * cum_scales[-1], 4))
+                    cand_labels = tuple(f"mk_s{i + 1}" for i in range(n_path_steps)) + ("mk_half",)
+                    return DiffProposalResult(
+                        cand_actions=torch.zeros((b, k_diff, m), device=out_dev, dtype=torch.float32),
+                        cand_macro=torch.zeros((b, k_diff, L, m), device=out_dev, dtype=torch.float32),
+                        cand_plans=torch.zeros((b, k_diff, plan_len, m), device=out_dev, dtype=torch.float32),
+                        cand_plan_deltas=torch.zeros((b, k_diff, plan_len, m), device=out_dev, dtype=torch.float32),
+                        cand_knots=torch.zeros((b, k_diff, k_knots, m), device=out_dev, dtype=torch.float32),
+                        knot_edges=edges,
+                        grad=torch.zeros((b, k_knots, m), device=out_dev, dtype=torch.float32),
+                        valid_unit_mask=valid_u_dev,
+                        active_grad_mask=torch.zeros((b,), device=out_dev, dtype=torch.bool),
+                        cand_labels=cand_labels,
+                        step_scales=tuple(cum_scales),
+                    )
+                n_prop = len(step_scales)
+                cand_labels = tuple(f"{float(s):.2f}".replace(".", "p") for s in step_scales)
+                return DiffProposalResult(
+                    cand_actions=torch.zeros((b, n_prop, m), device=out_dev, dtype=torch.float32),
+                    cand_macro=torch.zeros((b, n_prop, L, m), device=out_dev, dtype=torch.float32),
+                    cand_plans=None,
+                    cand_plan_deltas=None,
+                    cand_knots=None,
+                    knot_edges=None,
+                    grad=torch.zeros((b, m), device=out_dev, dtype=torch.float32),
+                    valid_unit_mask=valid_u_dev,
+                    active_grad_mask=torch.zeros((b,), device=out_dev, dtype=torch.bool),
+                    cand_labels=cand_labels,
+                    step_scales=step_scales,
+                )
+
         mu_det_list, auth_pub_list, exog_list = _collect_nominal_causal_context(
             grad_batch=grad_batch,
             sister_state_bw=sister_state_bw,
@@ -1771,7 +1943,7 @@ def propose_belief_grad_result(
         )
 
         if use_mk:
-            return _propose_multi_knot_result(
+            mk_res = _propose_multi_knot_result(
                 grad_batch=grad_batch,
                 sister_state_bw=sister_state_bw,
                 belief_weights=belief_weights,
@@ -1790,6 +1962,7 @@ def propose_belief_grad_result(
                 dcfg=dcfg,
                 out_dev=out_dev,
             )
+            return _apply_calm_guard_to_result(mk_res, calm_hold_mask_b) if calm_hold_mask_b is not None else mk_res
 
         # Single-parameter path (100% bit-exact backward compatibility when multi_knot=False)
         grad0 = _differentiable_belief_grad_at(
@@ -1886,7 +2059,7 @@ def propose_belief_grad_result(
                 )
         cand_macro = cand_macro.contiguous()
         cand_labels = tuple(f"{float(s):.2f}".replace(".", "p") for s in step_scales)
-        return DiffProposalResult(
+        sp_res = DiffProposalResult(
             cand_actions=prop_t0,
             cand_macro=cand_macro,
             cand_plans=None,
@@ -1899,6 +2072,7 @@ def propose_belief_grad_result(
             cand_labels=cand_labels,
             step_scales=step_scales,
         )
+        return _apply_calm_guard_to_result(sp_res, calm_hold_mask_b) if calm_hold_mask_b is not None else sp_res
     except Exception:
         return None
 

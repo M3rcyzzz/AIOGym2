@@ -96,6 +96,10 @@ class SearchConfig:
     fast_fp32_clip: bool = False
     reuse_offset0_state: bool = False
     search_tail_refresh_mult: int = 1
+    full_horizon_hold: bool = False
+    calm_hold_zero_mixture: bool = False
+    calm_hold_q_thresh: float = 1.0
+    diff_calm_guard: bool = False
 
 
 @dataclass
@@ -294,6 +298,7 @@ def _build_plans_from_macros(
     rho: float,
     cand_kinds: Optional[Sequence[str]] = None,
     lead_lag_plans: Optional[Mapping[int, torch.Tensor]] = None,
+    full_horizon_hold: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Construct unified `(cand_plan: (B, K, L_plan, M), cand_blend: (B, K, L_plan))` tensors.
 
@@ -325,9 +330,14 @@ def _build_plans_from_macros(
             if kind_i == "original":
                 cand_plan[:, k_i, 0, :] = a_orig
                 cand_blend[:, k_i, :] = 0.0
-            elif kind_i == "hold":
+            elif kind_i in ("hold", "hold_full"):
                 cand_plan[:, k_i, :, :] = 0.0
                 cand_blend[:, k_i, :] = 1.0
+            elif kind_i == "hold_1step":
+                cand_plan[:, k_i, :, :] = 0.0
+                cand_blend[:, k_i, 0] = 1.0
+                if L_plan > 1:
+                    cand_blend[:, k_i, 1:] = 0.0
             elif kind_i == "decel":
                 cand_plan[:, k_i, 0, :] = cand_macro[:, k_i, 0, :]
                 cand_blend[:, k_i, 0] = 1.0
@@ -350,6 +360,14 @@ def _build_plans_from_macros(
             for k_i, kind_i in enumerate(cand_kinds):
                 if kind_i == "original":
                     cand_blend[:, k_i, :] = 0.0
+                elif kind_i == "hold_1step":
+                    cand_plan[:, k_i, :, :] = 0.0
+                    cand_blend[:, k_i, 0] = 1.0
+                    if L_plan > 1:
+                        cand_blend[:, k_i, 1:] = 0.0
+                elif full_horizon_hold and kind_i in ("hold", "hold_full"):
+                    cand_plan[:, k_i, :, :] = 0.0
+                    cand_blend[:, k_i, :] = 1.0
 
     return cand_plan.contiguous(), cand_blend.contiguous()
 
@@ -368,6 +386,7 @@ def propose_structured_candidates(
     fork_tick: int = 0,
     cem_round: int = 0,
     plan_len: Optional[int] = None,
+    h_roll_eff: Optional[int] = None,
     return_plans: bool = False,
 ) -> Any:
     """Propose `(B, K, L, M)` structured + iCEM AR(1) macro-action candidates & per-candidate exec lengths.
@@ -409,6 +428,10 @@ def propose_structured_candidates(
     ones_b = torch.ones((b,), device=dev, dtype=torch.long)
     full_L_b = torch.full((b,), L, device=dev, dtype=torch.long)
     blind_or_L = torch.where(blind_b, ones_b, full_L_b)
+    use_fhh = bool(getattr(cfg, "full_horizon_hold", False))
+    hold_len = max(1, int(h_roll_eff) if h_roll_eff is not None else int(cfg.horizon_ticks))
+    hold_len_b = torch.full((b,), hold_len, device=dev, dtype=torch.long)
+    hold_exec_b = torch.where(blind_b, ones_b, hold_len_b)
 
     # c = 0: "original" — exact unmodified frozen student rollout (exec_len = 1)
     m_orig = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
@@ -417,11 +440,13 @@ def propose_structured_candidates(
     exec_lens.append(ones_b)
     kinds.append("original")
 
-    # c = 1: "hold" — zero move for L ticks (or 1 tick under blind POMDP ambiguity)
+    # c = 1: "hold_full" (when full_horizon_hold=True: zero move for full h_roll_eff on non-blind
+    # units, strictly exec_len = 1 on blind POMDP units; tests "is it worth intervening at all?")
+    # or legacy "hold" (zero move for L / shift_len ticks).
     m_hold = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
     macros.append(m_hold)
-    exec_lens.append(blind_or_L)
-    kinds.append("hold")
+    exec_lens.append(hold_exec_b if use_fhh else blind_or_L)
+    kinds.append("hold_full" if use_fhh else "hold")
 
     if K > len(macros):
         # c = 2: "decel" — 0.5*a_0 at offset 0, 0.25*a_0 at offset 1, 0.0 afterward
@@ -458,19 +483,49 @@ def propose_structured_candidates(
     if use_ps:
         shift_L_b = torch.full((b,), shift_L, device=dev, dtype=torch.long)
         shift_blind_or_L = torch.where(blind_b, ones_b, shift_L_b)
-        # Re-anchor exec_lens for hold/decel/inward to shift_len (still 1 under blind POMDP ambiguity)
+        # Re-anchor exec_lens for hold/decel/inward to shift_len (still 1 under blind POMDP ambiguity);
+        # preserve Full-Horizon Hold STRICTLY on Candidate 1 ("hold") when full_horizon_hold=True!
         for idx_r in range(1, len(exec_lens)):
-            exec_lens[idx_r] = shift_blind_or_L
+            exec_lens[idx_r] = hold_exec_b if (idx_r == 1 and use_fhh) else shift_blind_or_L
 
         # Graded public prior-aligned persistent shifts around a_orig (slots 4, 5, 6)
         # Note: dir_pub uses ONLY publicly-known signed links, so persistent shift_L_b is strictly causal!
-        for g_scale, g_name in ((0.06, "prior_shift_0p06"), (0.16, "prior_shift_0p16"), (-0.12, "prior_shift_neg0p12")):
+        # When full_horizon_hold=True, include an explicit 1-step hold ("hold_1step": a_0=0, exec_len=1,
+        # hand back to pi_old at tick 1) side-by-side with "hold_full" (Slot 1) at zero extra K cost:
+        #   - K >= 18 (incl. flagship K=24): replaces near-duplicate `prior_shift_0p08` at Slot 10
+        #   - 10 <= K < 18: placed cleanly right after Slot 8 / Slot 9
+        #   - 6 <= K < 10: placed at Slot 6 (keeping Slot 7 = `small_probe` intact!)
+        #   - 4 <= K < 6: placed right after `feasible_inward` / `decel`
+        hold_1step_added = False
+        if use_fhh and K == 4 and len(macros) == 4:
+            macros[3] = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
+            exec_lens[3] = ones_b
+            kinds[3] = "hold_1step"
+            hold_1step_added = True
+        elif use_fhh and K == 5 and K > len(macros):
+            macros.append(torch.zeros((b, L, m), device=dev, dtype=torch.float32))
+            exec_lens.append(ones_b)
+            kinds.append("hold_1step")
+            hold_1step_added = True
+
+        prior_specs = (
+            ((0.06, "prior_shift_0p06"), (0.16, "prior_shift_0p16"))
+            if (use_fhh and 6 <= K < 10)
+            else ((0.06, "prior_shift_0p06"), (0.16, "prior_shift_0p16"), (-0.12, "prior_shift_neg0p12"))
+        )
+        for g_scale, g_name in prior_specs:
             if K > len(macros):
                 m_g = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
                 m_g[:, 0, :] = (a_orig + dir_pub * g_scale).clamp(-1.0, 1.0) * auth_f
                 macros.append(m_g)
                 exec_lens.append(shift_L_b)
                 kinds.append(g_name)
+
+        if use_fhh and (not hold_1step_added) and (6 <= K < 10) and K > len(macros):
+            macros.append(torch.zeros((b, L, m), device=dev, dtype=torch.float32))
+            exec_lens.append(ones_b)
+            kinds.append("hold_1step")
+            hold_1step_added = True
 
         # Slot 7: gentle single-tick probe for blind POMDP dual-control discovery (exec_len=1!)
         if K > len(macros):
@@ -507,7 +562,13 @@ def propose_structured_candidates(
             macros.append(m_fneg)
             exec_lens.append(shift_blind_or_L)
             kinds.append("prior_shift_fine_neg")
-        if K >= 18 and K > len(macros):
+        if use_fhh and (not hold_1step_added) and K > len(macros):
+            # Slot 10 on K >= 18 (replacing near-duplicate prior_shift_0p08) or Slot 9/10 on 10 <= K < 18
+            macros.append(torch.zeros((b, L, m), device=dev, dtype=torch.float32))
+            exec_lens.append(ones_b)
+            kinds.append("hold_1step")
+            hold_1step_added = True
+        elif K >= 18 and K > len(macros):
             m_fpos = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
             m_fpos[:, 0, :] = (a_orig + dir_pub * 0.08).clamp(-1.0, 1.0) * auth_f
             macros.append(m_fpos)
@@ -606,6 +667,18 @@ def propose_structured_candidates(
                 else:
                     kinds.append("joint_shift_wide")
     else:
+        hold_1step_added_np = False
+        if use_fhh and K == 4 and len(macros) == 4:
+            macros[3] = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
+            exec_lens[3] = ones_b
+            kinds[3] = "hold_1step"
+            hold_1step_added_np = True
+        elif use_fhh and 5 <= K < 10 and K > len(macros):
+            macros.append(torch.zeros((b, L, m), device=dev, dtype=torch.float32))
+            exec_lens.append(ones_b)
+            kinds.append("hold_1step")
+            hold_1step_added_np = True
+
         if K > len(macros):
             # c = 4: "pulse_then_hold_pos" — sustained +dir*delta for ceil(L/2) ticks then 0.0
             m_ppos = torch.zeros((b, L, m), device=dev, dtype=torch.float32)
@@ -661,6 +734,12 @@ def propose_structured_candidates(
                 macros.append(m_boost)
                 exec_lens.append(full_L_b)
                 kinds.append("pulse_strong")
+
+        if use_fhh and (not hold_1step_added_np) and K > len(macros):
+            macros.append(torch.zeros((b, L, m), device=dev, dtype=torch.float32))
+            exec_lens.append(ones_b)
+            kinds.append("hold_1step")
+            hold_1step_added_np = True
 
         # c = 9..K-1: iCEM temporally-correlated colored-noise multi-MV joint perturbations (AR(1) rho=0.7)
         n_rem = K - len(macros)
@@ -730,6 +809,7 @@ def propose_structured_candidates(
         rho=float(getattr(cfg, "shift_decay_rho", 0.85)),
         cand_kinds=kinds_tup,
         lead_lag_plans=lead_lag_plans,
+        full_horizon_hold=use_fhh,
     )
     return cand_macro, cand_exec_len, kinds_tup, cand_plan, cand_blend
 
@@ -779,6 +859,7 @@ def _rollout_candidates_single_mc(
     lazy_hr = bool(getattr(cfg, "lazy_hist_ring", False))
     tail_ref_mult = max(1, int(getattr(cfg, "search_tail_refresh_mult", 1)))
     ref_cad = max(1, int(policy.cfg.refresh))
+    use_fhh = bool(getattr(cfg, "full_horizon_hold", False))
 
     # Expand per-branch static tensors into flat (B * W * K) layout: i = ((b * W) + w) * K + k
     idx_bw_to_bwk = torch.arange(b * w, device=sim_dev, dtype=torch.long).repeat_interleave(k_cnt)
@@ -868,6 +949,9 @@ def _rollout_candidates_single_mc(
         rc = torch.zeros((c_n,), device=device, dtype=torch.float64)
         zero_f64 = torch.zeros((c_n,), device=device, dtype=torch.float64)
         zero_f32 = torch.zeros((c_n,), device=device, dtype=torch.float32)
+        zero_act_u: Optional[torch.Tensor] = (
+            torch.zeros((c_n, m), device=device, dtype=torch.float32) if use_fhh else None
+        )
 
         disc = 1.0
         guard_mode: Any = cfg.guard_mode
@@ -927,6 +1011,9 @@ def _rollout_candidates_single_mc(
                         mu_f,
                         torch.where(w_b[:, None] >= 1.0, p_t, blended),
                     )
+                elif use_fhh and zero_act_u is not None:
+                    use_tail_hold = offset < exec_c
+                    action_raw = torch.where(use_tail_hold[:, None], zero_act_u, mu_f)
                 else:
                     action_raw = mu_f
             elif use_pshift and t0_c is not None and k_idx_c is not None and macro_c is not None:
@@ -951,11 +1038,17 @@ def _rollout_candidates_single_mc(
                         ),
                     )
                     action_raw = torch.where(use_shift[:, None], shifted, mu_f)
+                elif use_fhh and k_is_1_c is not None and zero_act_c is not None:
+                    use_tail_hold = k_is_1_c & (offset < exec_c)[:, None]
+                    action_raw = torch.where(use_tail_hold, zero_act_c, mu_f)
                 else:
                     action_raw = mu_f
             elif macro_c is not None and offset < L:
                 use_macro = offset < exec_c
                 action_raw = torch.where(use_macro[:, None], macro_c[:, offset, :], mu_f)
+            elif use_fhh and zero_act_u is not None:
+                use_tail_hold = offset < exec_c
+                action_raw = torch.where(use_tail_hold[:, None], zero_act_u, mu_f)
             else:
                 action_raw = mu_f
 
@@ -1207,6 +1300,8 @@ def _compute_weights_and_confidence(
     beta: float,
     top_k_cap: int,
     orig_scale_floor: float = 0.05,
+    calm_hold_zero_mixture: bool = False,
+    calm_hold_q_thresh: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fully vectorized scale-invariant `cand_weights (B, K)` and `sample_confidence (B,)` (zero CPU-GPU syncs).
 
@@ -1255,6 +1350,33 @@ def _compute_weights_and_confidence(
     w_improve = F.softmax(logits, dim=-1)
     w_improve = torch.where(elig_final, w_improve, torch.zeros_like(w_improve))
     w_improve = w_improve / w_improve.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+
+    # V4.2 Calm-Hold Mixture Concentration: when Full-H Hold (k=1) wins cleanly on a calm plant
+    # (`best_q <= calm_hold_q_thresh`) OR dominates the runner-up by a large margin (`>= max(thresh, 0.5*|best_q|)`),
+    # concentrate mixture weight 100% onto Candidate 1 (`a = 0`) so noisy/counter-shove top-2/3
+    # candidates cannot leak weight onto a zero-error calm plant!
+    if calm_hold_zero_mixture and K >= 2:
+        ar_b_w = torch.arange(b, device=dev, dtype=torch.long)
+        best_surv_w = cand_surv[ar_b_w, best_idx]
+        second_idx_w = order_final[:, 1]
+        second_q_w = torch.nan_to_num(
+            cand_q_64[ar_b_w, second_idx_w], nan=1e18, posinf=1e18, neginf=-1e18
+        )
+        second_surv_w = cand_surv[ar_b_w, second_idx_w]
+        is_hold_win_w = (best_idx == 1) & best_surv_w
+        thresh_f = max(0.0, float(calm_hold_q_thresh))
+        is_calm_hold_w = is_hold_win_w & (best_q_64 <= thresh_f)
+        dom_margin_w = torch.maximum(
+            torch.full_like(best_q_64, thresh_f),
+            0.5 * best_q_64.abs(),
+        )
+        is_dom_hold_w = is_hold_win_w & ((~second_surv_w) | ((second_q_w - best_q_64) >= dom_margin_w))
+        concentrate_hold = is_calm_hold_w | is_dom_hold_w
+        w_improve = torch.where(
+            concentrate_hold[:, None],
+            best_onehot_bool.to(dtype=torch.float64),
+            w_improve,
+        )
 
     # --- Branch B: genuine_improve == False (calm confirmation anchor vs pure noise tie) ---
     w_tie = best_onehot_bool.to(dtype=torch.float64)
@@ -1419,6 +1541,9 @@ def _replay_winner_dense_chunk(
                     mu_f,
                     torch.where(w_bt[:, None] >= 1.0, p_t, blended_t),
                 )
+            elif bool(getattr(cfg, "full_horizon_hold", False)):
+                use_tail_hold_t = tau < best_exec_b
+                action_raw_t = torch.where(use_tail_hold_t[:, None], torch.zeros_like(mu_f), mu_f)
             else:
                 action_raw_t = mu_f
 
@@ -1665,6 +1790,7 @@ def search_at_fork(
             fork_tick=k_fork,
             cem_round=0,
             plan_len=plan_len_eff,
+            h_roll_eff=h_roll_eff,
             return_plans=True,
         )
         L_plan = int(cand_plan.shape[2])
@@ -1695,6 +1821,7 @@ def search_at_fork(
                 knot_edges=knot_edges_eff,
                 shared_path_steps=max(1, int(getattr(cfg_use, "diff_shared_path_steps", 3))),
                 per_mv_partial_prior=True,
+                calm_guard=bool(getattr(cfg_use, "diff_calm_guard", False)),
             )
             prop_res: Optional[DiffProposalResult] = propose_belief_grad_result(
                 sister_batch_bw=sister_batch_bw,
@@ -1723,7 +1850,7 @@ def search_at_fork(
             if prop_res is not None:
                 protected = {0, 1}
                 for idx_k, kind_k in enumerate(cand_kinds):
-                    if kind_k in ("small_probe", "elite_reuse"):
+                    if kind_k in ("small_probe", "elite_reuse", "hold_1step"):
                         protected.add(idx_k)
                 avail_slots = [idx_k for idx_k in range(K - 1, 1, -1) if idx_k not in protected]
                 n_prop = int(prop_res.cand_macro.shape[1])
@@ -1749,6 +1876,8 @@ def search_at_fork(
                             cand_blend = torch.cat(
                                 (cand_blend, torch.zeros((b, K, pad_t), device=dev, dtype=cand_blend.dtype)), dim=2
                             )
+                            if bool(getattr(cfg_use, "full_horizon_hold", False)) and K > 1:
+                                cand_blend[:, 1, L_plan:l_diff] = 1.0
                             L_plan = l_diff
                         full_diff_b = torch.full((b,), l_diff, device=dev, dtype=torch.long)
                         # Known/identified/partial-prior active units execute full multi-knot plan;
@@ -1970,7 +2099,8 @@ def search_at_fork(
                 cand_blend = pool_blend[ar_b[:, None], keep_idx].contiguous()
                 cand_exec_len = pool_exec[ar_b[:, None], keep_idx].contiguous()
                 ev = {key: val[ar_b[:, None], keep_idx].contiguous() for key, val in pool_ev.items()}
-                cand_kinds = ("original", "hold", "cem_best") + tuple("cem_sample" for _ in range(K - 3))
+                hold_lbl = "hold_full" if bool(getattr(cfg_use, "full_horizon_hold", False)) else "hold"
+                cand_kinds = ("original", hold_lbl, "cem_best") + tuple("cem_sample" for _ in range(K - 3))
 
         # 5. Strict Lexicographic Best Selection, Tie Gate, Improvement Weights & TwoHot Value Target
         cand_q_64 = ev["cand_q"]                    # (B, K) float64
@@ -2025,6 +2155,8 @@ def search_at_fork(
             beta=float(cfg_use.temp_beta),
             top_k_cap=max(1, int(getattr(cfg_use, "top_k_weights", 3))),
             orig_scale_floor=float(getattr(cfg_use, "orig_scale_floor", 0.05)),
+            calm_hold_zero_mixture=bool(getattr(cfg_use, "calm_hold_zero_mixture", False)),
+            calm_hold_q_thresh=float(getattr(cfg_use, "calm_hold_q_thresh", 1.0)),
         )
 
         # Exact TwoHot Bellman value target:
@@ -2122,6 +2254,12 @@ def search_at_fork(
                 device=dev,
             )
 
+        hold_1step_idx = cand_kinds.index("hold_1step") if "hold_1step" in cand_kinds else -1
+        hold_1step_win_t = (
+            (best_idx == hold_1step_idx).to(torch.float64).mean()
+            if hold_1step_idx >= 0
+            else torch.zeros((), device=dev, dtype=torch.float64)
+        )
         stat_vals = (
             torch.stack(
                 (
@@ -2134,6 +2272,8 @@ def search_at_fork(
                     best_surv.to(torch.float64).mean(),
                     sample_confidence.mean(),
                     belief_entropy.to(device=dev, dtype=torch.float64).mean(),
+                    (best_idx == 1).to(torch.float64).mean(),
+                    hold_1step_win_t,
                 )
             )
             .detach()
@@ -2150,6 +2290,8 @@ def search_at_fork(
             "best_surv_frac": float(stat_vals[6]),
             "mean_confidence": float(stat_vals[7]),
             "mean_belief_entropy": float(stat_vals[8]),
+            "hold_win_frac": float(stat_vals[9]),
+            "hold_1step_win_frac": float(stat_vals[10]),
             "n_belief_worlds": float(w_cnt),
             "n_candidates": float(K),
             "cem_rounds": float(cem_rounds),
