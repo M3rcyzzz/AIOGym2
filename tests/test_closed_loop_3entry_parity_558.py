@@ -321,7 +321,7 @@ def _unwired_obs_to_v1_events(
     for i, rname in enumerate(spec_phys.row_names):
         if float(obs_p["cv_mask"][u_idx, i].item()) <= 0.5:
             continue
-        age_s = max(0.0, float(obs_p["cv_age"][u_idx, i].item()) * dt_s)
+        age_s = max(0.0, float(obs_p["cv_age"][u_idx, i].item()))
         t_samp = format_iso8601(t_now - timedelta(seconds=age_s))
         known = float(obs_p["cv_known"][u_idx, i].item()) > 0.5
         evs.extend(

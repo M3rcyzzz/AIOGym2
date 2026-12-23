@@ -55,15 +55,15 @@ def hrsg_steam_net():
     P = Plant('hrsg_steam_net', dt=10.0, time_unit=60.0, substeps=4, refresh=True)
 
     # ---- Manipulated variables (5)
-    F_fw_hp = P.mv('F_fw_hp', 10.0, 40.0, 2.2, 22.3)      # HP feedwater flow, kg/s
-    F_fw_lp = P.mv('F_fw_lp', 2.0, 18.0, 1.0, 5.8)        # LP feedwater flow, kg/s
-    F_spray = P.mv('F_spray', 0.0, 6.0, 0.4, 1.6)         # attemperator spray water, kg/s
-    u_hp = P.mv('u_hp', 0.20, 1.00, 0.06, 0.65)           # HP turbine admission valve
-    u_byp = P.mv('u_byp', 0.05, 0.90, 0.06, 0.30)         # HP-to-LP letdown bypass valve
+    F_fw_hp = P.mv('F_fw_hp', 10.0, 40.0, 2.2, 22.3, unit='kg/s')      # HP feedwater flow, kg/s
+    F_fw_lp = P.mv('F_fw_lp', 2.0, 18.0, 1.0, 5.8, unit='kg/s')        # LP feedwater flow, kg/s
+    F_spray = P.mv('F_spray', 0.0, 6.0, 0.4, 1.6, unit='kg/s')         # attemperator spray water, kg/s
+    u_hp = P.mv('u_hp', 0.20, 1.00, 0.06, 0.65, unit='frac')           # HP turbine admission valve
+    u_byp = P.mv('u_byp', 0.05, 0.90, 0.06, 0.30, unit='frac')         # HP-to-LP letdown bypass valve
 
     # ---- Loads / disturbances (2)
-    Q_gt = P.load('Q_gt', 95.0, 65.0, 130.0, measured=True)  # gas turbine exhaust heat load, MW
-    dT_exh = P.load('dT_exh', 0.0, -35.0, 35.0)              # exhaust gas temperature offset, degC
+    Q_gt = P.load('Q_gt', 95.0, 65.0, 130.0, measured=True, unit='MW')  # gas turbine exhaust heat load, MW
+    dT_exh = P.load('dT_exh', 0.0, -35.0, 35.0, unit='degC')              # exhaust gas temperature offset, degC
 
     # ---- Equipment parameters (3)
     ua_hp = P.param('ua_hp', 1.0, 0.80, 1.15)             # HP evaporator heat-transfer factor
@@ -143,17 +143,17 @@ def hrsg_steam_net():
 
     # ---- Outputs & safety interlocks (8 non-dv CVs + 1 DV = 9 outputs)
     P.out('P_hp', P_hp, range=(42.0, 108.0), band=1.0, track=True, target=(58.0, 88.0),
-          lo=48.0, hi=98.0, trip=(34.0, 114.0))
+          lo=48.0, hi=98.0, trip=(34.0, 114.0), unit='bar')
     P.out('L_hp', L_hp, range=(0.5, 4.2), band=0.08, track=True, target=(1.5, 3.0),
-          lo=1.0, hi=3.5, trip=(0.45, 4.15))
+          lo=1.0, hi=3.5, trip=(0.45, 4.15), unit='m')
     P.out('T_sh2', T_sh2, range=(380.0, 610.0), band=3.0, track=True, target=(455.0, 555.0),
-          lo=410.0, hi=575.0, trip=(340.0, 615.0))
+          lo=410.0, hi=575.0, trip=(340.0, 615.0), unit='degC')
     P.out('P_lp', P_lp, range=(5.0, 22.0), band=0.35, track=True, target=(8.0, 15.5),
-          lo=6.0, hi=19.0, trip=(4.0, 23.5))
+          lo=6.0, hi=19.0, trip=(4.0, 23.5), unit='bar')
     P.out('L_lp', L_lp, range=(0.4, 3.6), band=0.08, track=True, target=(1.1, 2.5),
-          lo=0.7, hi=3.0, trip=(0.30, 3.7))
-    P.out('T_sh1', T_sh1, range=(310.0, 560.0), band=3.0, hi=520.0)
-    P.out('P_hdr', P_hdr, range=(4.5, 19.0), band=0.35, lo=5.5, hi=16.5)
-    P.out('F_steam', F_steam_tot, range=(15.0, 85.0), band=1.5)
-    P.out('Q_gt', Q_gt, range=(60.0, 135.0), band=2.0, dv=True)
+          lo=0.7, hi=3.0, trip=(0.30, 3.7), unit='m')
+    P.out('T_sh1', T_sh1, range=(310.0, 560.0), band=3.0, hi=520.0, unit='degC')
+    P.out('P_hdr', P_hdr, range=(4.5, 19.0), band=0.35, lo=5.5, hi=16.5, unit='bar')
+    P.out('F_steam', F_steam_tot, range=(15.0, 85.0), band=1.5, unit='kg/s')
+    P.out('Q_gt', Q_gt, range=(60.0, 135.0), band=2.0, dv=True, unit='MW')
     return P

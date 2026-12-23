@@ -29,6 +29,8 @@ from typing import Any, Mapping, Optional
 import torch
 import torch.nn.functional as F
 
+from aio.m4.obs_contract import DEFAULT_MAX_AGE_DT_MULT, DEFAULT_MAX_AGE_MIN_S
+
 OBS_CONTRACT_V2_VERSION: str = "aio.m5.obs_contract/v2"
 
 CV_V2_FIELDS: tuple[str, ...] = (
@@ -811,6 +813,18 @@ def build_obs_v2_from_public_obs(
         mv_ach_ok = _as_t(mv_ach_ok_raw)
     else:
         mv_ach_ok = None
+    if mv_ach_ok is not None and obs.get("mv_actual_age") is not None:
+        dt_val_raw = obs["dt"]
+        dt_b = (
+            dt_val_raw.to(device=dev, dtype=torch.float64)
+            if isinstance(dt_val_raw, torch.Tensor)
+            else torch.as_tensor(dt_val_raw, device=dev, dtype=torch.float64)
+        )
+        dt_b = dt_b.reshape(-1, 1) if dt_b.ndim >= 1 else dt_b.reshape(1, 1)
+        mv_act_age = _as_t(obs["mv_actual_age"]).to(dtype=torch.float64)
+        rb_age_s = (mv_act_age * dt_b) if str(units).lower() == "normalized" else mv_act_age
+        rb_max_age_s = (DEFAULT_MAX_AGE_DT_MULT * dt_b).clamp_min(DEFAULT_MAX_AGE_MIN_S)
+        mv_ach_ok = mv_ach_ok * (rb_age_s <= rb_max_age_s + 1e-9).to(dtype=mv_ach_ok.dtype)
 
     mv_auth_raw = obs.get("mv_issue_eligible")
     if mv_auth_raw is None:

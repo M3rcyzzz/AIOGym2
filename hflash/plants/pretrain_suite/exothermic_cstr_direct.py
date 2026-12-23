@@ -47,14 +47,14 @@ def exothermic_cstr_direct():
     # local holdup pole -0.06 /min from Torricelli gravity outflow sqrt(V / V_NOM).
 
     # ---- Manipulated variables (4: direct coolant flow, feed flow, effluent flow, reactant A trim injection)
-    F_cw = P.mv('F_cw', 1.2, 22.0, 1.4, 7.5134)         # direct jacket cooling water flow, m3/h
-    F_in = P.mv('F_in', 4.5, 14.0, 0.7, 9.0)            # bulk feed flow, m3/h
-    F_out = P.mv('F_out', 4.5, 14.0, 0.7, 9.0)          # reactor effluent flow, m3/h
-    F_trim = P.mv('F_trim', 0.0, 0.12, 0.01, 0.04)      # concentrated reactant-A trim injection, kmol/min
+    F_cw = P.mv('F_cw', 1.2, 22.0, 1.4, 7.5134, unit='m3/h')         # direct jacket cooling water flow, m3/h
+    F_in = P.mv('F_in', 4.5, 14.0, 0.7, 9.0, unit='m3/h')            # bulk feed flow, m3/h
+    F_out = P.mv('F_out', 4.5, 14.0, 0.7, 9.0, unit='m3/h')          # reactor effluent flow, m3/h
+    F_trim = P.mv('F_trim', 0.0, 0.12, 0.01, 0.04, unit='kmol/min')      # concentrated reactant-A trim injection, kmol/min
 
     # ---- Loads / disturbances (2)
-    T_f = P.load('T_f', 320.0, 312.0, 328.0, measured=True)  # feed temperature, K
-    C_Af = P.load('C_Af', 2.20, 1.95, 2.45)                  # feed concentration, kmol/m3
+    T_f = P.load('T_f', 320.0, 312.0, 328.0, measured=True, unit='K')  # feed temperature, K
+    C_Af = P.load('C_Af', 2.20, 1.95, 2.45, unit='kmol/m3')                  # feed concentration, kmol/m3
 
     # ---- Equipment & kinetic parameters (2)
     act = P.param('act', 1.0, 0.88, 1.12)               # catalyst activity factor
@@ -89,12 +89,12 @@ def exothermic_cstr_direct():
     P.der(T_meas, (T_r - T_meas) / 0.15)  # 9s thermocouple lag
 
     # ---- Outputs & safety interlocks (5 CVs + 1 measured DV = 6; >=4 tracked for 4 MVs)
-    P.out('C_A', C_A, range=(0.40, 1.70), band=0.03, track=True, target=(0.82, 1.22))
-    P.out('F_out', f_out_eff, range=(4.5, 14.0), band=0.25, track=True, target=(7.5, 10.8))
+    P.out('C_A', C_A, range=(0.40, 1.70), band=0.03, track=True, target=(0.82, 1.22), unit='kmol/m3')
+    P.out('F_out', f_out_eff, range=(4.5, 14.0), band=0.25, track=True, target=(7.5, 10.8), unit='m3/h')
     P.out('T_r', T_meas, range=(330.0, 385.0), band=1.2, track=True, target=(351.0, 359.0),
-          lo=349.0, hi=361.0, trip=(332.0, 382.0))
+          lo=349.0, hi=361.0, trip=(332.0, 382.0), unit='K')
     P.out('V', V, range=(0.35, 2.20), band=0.05, track=True, target=(1.10, 1.40),
-          lo=1.00, hi=1.50, trip=(0.40, 2.10))
-    P.out('T_j', T_j, range=(295.0, 365.0), band=2.0, track=True, target=(312.0, 338.0), lo=300.0, hi=350.0)
-    P.out('T_f', T_f, range=(310.0, 330.0), band=2.0, dv=True)
+          lo=1.00, hi=1.50, trip=(0.40, 2.10), unit='m3')
+    P.out('T_j', T_j, range=(295.0, 365.0), band=2.0, track=True, target=(312.0, 338.0), lo=300.0, hi=350.0, unit='K')
+    P.out('T_f', T_f, range=(310.0, 330.0), band=2.0, dv=True, unit='K')
     return P

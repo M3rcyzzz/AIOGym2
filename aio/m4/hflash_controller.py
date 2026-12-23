@@ -22,7 +22,13 @@ import numpy as np
 import torch
 
 from aio.m4.core import DirectPolicy, F_REC, F_SPEC, F_SPEC_V3, decode, fast_inputs, load_m4_actor, model_name
-from aio.m4.obs_contract import ObsContract, build_obs_contract, parse_obs_contract
+from aio.m4.obs_contract import (
+    DEFAULT_MAX_AGE_DT_MULT,
+    DEFAULT_MAX_AGE_MIN_S,
+    ObsContract,
+    build_obs_contract,
+    parse_obs_contract,
+)
 from hflash.protocol.obs import Obs, PublicSpec
 
 WIRED_PUBLIC_OBS_REQUIRED_KEYS: tuple[str, ...] = (
@@ -724,6 +730,13 @@ class AIOM4PublicController:
                 # `mv_pos`; mark cross-dimensional / missing readbacks as missing (`0.0`, #558).
                 read_ok = read_ok * same_dim_b.to(f64)
                 ach_norm = torch.where(same_dim_b, ach_norm, q_norm)
+            mv_act_age_raw = obs.get("mv_actual_age")
+            if mv_act_age_raw is not None:
+                # Gate stale execution readbacks identically to `aio.control/v1` (`max(2*dt, 30s)`).
+                mv_act_age = _to_tensor(mv_act_age_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+                rb_age_s = (mv_act_age * dt_vec[:, None]) if is_norm else mv_act_age
+                rb_max_age_s = (DEFAULT_MAX_AGE_DT_MULT * dt_vec[:, None]).clamp_min(DEFAULT_MAX_AGE_MIN_S)
+                read_ok = read_ok * (rb_age_s <= rb_max_age_s + 1e-9).to(f64)
             gap = (q_norm - ach_norm) * read_ok
             mv_sat_raw = obs.get("mv_sat")
             if mv_sat_raw is not None:

@@ -67,18 +67,18 @@ def plantwide_rxn_col():
     P = Plant('plantwide_rxn_col', dt=30.0, time_unit=60.0, substeps=4, refresh=True)
 
     # ---- Manipulated variables (8)
-    F_A = P.mv('F_A', 0.60, 3.20, 0.16, 1.80)             # fresh reactant A feed, kmol/min
-    F_B = P.mv('F_B', 0.60, 3.20, 0.16, 1.80)             # fresh reactant B feed, kmol/min
-    F_cw_r = P.mv('F_cw_r', 0.40, 3.60, 0.20, 1.80)       # reactor jacket coolant, m3/min
-    F_cw_s = P.mv('F_cw_s', 0.30, 3.20, 0.18, 1.40)       # separator condenser coolant, m3/min
-    u_purge = P.mv('u_purge', 0.04, 0.65, 0.04, 0.16)     # inert gas purge valve
-    u_rec = P.mv('u_rec', 0.20, 1.00, 0.06, 0.60)         # gas recycle compressor valve
-    Q_reb = P.mv('Q_reb', 250.0, 1650.0, 75.0, 900.0)     # column reboiler duty, kJ/min
-    F_ref = P.mv('F_ref', 0.30, 2.80, 0.15, 1.20)         # column reflux flow, kmol/min
+    F_A = P.mv('F_A', 0.60, 3.20, 0.16, 1.80, unit='kmol/min')             # fresh reactant A feed, kmol/min
+    F_B = P.mv('F_B', 0.60, 3.20, 0.16, 1.80, unit='kmol/min')             # fresh reactant B feed, kmol/min
+    F_cw_r = P.mv('F_cw_r', 0.40, 3.60, 0.20, 1.80, unit='m3/min')       # reactor jacket coolant, m3/min
+    F_cw_s = P.mv('F_cw_s', 0.30, 3.20, 0.18, 1.40, unit='m3/min')       # separator condenser coolant, m3/min
+    u_purge = P.mv('u_purge', 0.04, 0.65, 0.04, 0.16, unit='frac')     # inert gas purge valve
+    u_rec = P.mv('u_rec', 0.20, 1.00, 0.06, 0.60, unit='frac')         # gas recycle compressor valve
+    Q_reb = P.mv('Q_reb', 250.0, 1650.0, 75.0, 900.0, unit='kJ/min')     # column reboiler duty, kJ/min
+    F_ref = P.mv('F_ref', 0.30, 2.80, 0.15, 1.20, unit='kmol/min')         # column reflux flow, kmol/min
 
     # ---- Loads / disturbances (2)
-    F_dem = P.load('F_dem', 1.00, 0.75, 1.25, measured=True)   # downstream draw demand factor
-    y_I0 = P.load('y_I0', 0.030, 0.012, 0.060)                 # fresh feed inert fraction
+    F_dem = P.load('F_dem', 1.00, 0.75, 1.25, measured=True, unit='1')   # downstream draw demand factor
+    y_I0 = P.load('y_I0', 0.030, 0.012, 0.060, unit='frac')                 # fresh feed inert fraction
 
     # ---- Equipment & kinetic parameters (3)
     k_cat = P.param('k_cat', 1.0, 0.82, 1.18)             # catalyst activity multiplier
@@ -172,24 +172,24 @@ def plantwide_rxn_col():
 
     # ---- Outputs & safety interlocks (12 non-dv CVs + 1 measured DV = 13 outputs)
     P.out('T_r', T_r, range=(345.0, 460.0), band=1.5, track=True, target=(372.0, 418.0),
-          lo=355.0, hi=438.0, trip=(338.0, 462.0))
+          lo=355.0, hi=438.0, trip=(338.0, 462.0), unit='K')
     P.out('P_r', P_r, range=(9.0, 29.0), band=0.4, track=True, target=(13.5, 22.0),
-          lo=11.0, hi=25.0, trip=(7.0, 30.0))
+          lo=11.0, hi=25.0, trip=(7.0, 30.0), unit='bar')
     P.out('P_s', P_s, range=(6.0, 23.0), band=0.35, track=True, target=(10.0, 17.5),
-          lo=8.0, hi=20.0, trip=(4.5, 24.5))
+          lo=8.0, hi=20.0, trip=(4.5, 24.5), unit='bar')
     P.out('L_s', L_s, range=(0.4, 4.0), band=0.10, track=True, target=(1.2, 2.9),
-          lo=0.7, hi=3.4, trip=(0.25, 4.2))
+          lo=0.7, hi=3.4, trip=(0.25, 4.2), unit='m')
     P.out('L_b', L_b, range=(0.4, 4.0), band=0.10, track=True, target=(1.2, 2.9),
-          lo=0.7, hi=3.4, trip=(0.25, 4.2))
+          lo=0.7, hi=3.4, trip=(0.25, 4.2), unit='m')
     P.out('y_Is', y_Is, range=(0.02, 0.50), band=0.012, track=True, target=(0.08, 0.28),
-          lo=0.04, hi=0.36)
+          lo=0.04, hi=0.36, unit='frac')
     P.out('x_bot', x_bot, range=(0.70, 0.99), band=0.008, track=True, target=(0.82, 0.96),
-          lo=0.76, hi=0.985)
+          lo=0.76, hi=0.985, unit='frac')
     P.out('y_Ar', y_Ar, range=(0.08, 0.65), band=0.012, track=True, target=(0.18, 0.48),
-          lo=0.12, hi=0.58)
-    P.out('T_s', T_s, range=(305.0, 395.0), band=1.5, lo=308.0, hi=380.0)
-    P.out('x_top', x_top, range=(0.01, 0.45), band=0.01, hi=0.32)
-    P.out('T_b', T_b, range=(335.0, 425.0), band=1.5, lo=345.0, hi=412.0)
-    P.out('F_prod', F_prod, range=(0.5, 3.5), band=0.08)
-    P.out('F_dem', F_dem, range=(0.70, 1.30), band=0.02, dv=True)
+          lo=0.12, hi=0.58, unit='frac')
+    P.out('T_s', T_s, range=(305.0, 395.0), band=1.5, lo=308.0, hi=380.0, unit='K')
+    P.out('x_top', x_top, range=(0.01, 0.45), band=0.01, hi=0.32, unit='frac')
+    P.out('T_b', T_b, range=(335.0, 425.0), band=1.5, lo=345.0, hi=412.0, unit='K')
+    P.out('F_prod', F_prod, range=(0.5, 3.5), band=0.08, unit='kmol/min')
+    P.out('F_dem', F_dem, range=(0.70, 1.30), band=0.02, dv=True, unit='1')
     return P

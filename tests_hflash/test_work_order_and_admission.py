@@ -1241,3 +1241,149 @@ def test_repro3_admission_writable_pairs_4meters_matched_continuation_and_untrun
     assert s_sp["sustained_in_band_recovery"] is True
     assert s_sp["end_of_shift_stable"] is False
     json.dumps(rep_split, allow_nan=False)
+
+
+# ---------------------------------------------------------------------------
+# 10. Issue #558 Physical Coordinate Parity & Single-Source Unit Provenance
+# ---------------------------------------------------------------------------
+def test_issue_558_cross_matrix_physical_coordinates_and_unit_provenance() -> None:
+    """Verify #558 Defect #1 & #2 purely within standalone hflash (zero aio imports)."""
+    from hflash.admission import WIRING_CROSS_MODES, _build_cross_matrix_base_work_order
+    from hflash.plants.pretrain_suite.mixing_tank_cascade import mixing_tank_cascade
+    from hflash.wiring import DIMENSIONLESS_UNIT
+    from hflash.work_order import resolve_mv_physical_write_point
+
+    # A. Defect #1: `_build_cross_matrix_base_work_order` derives P_sp (2 + 4*u bar) & all MV/PV
+    # write-point transforms directly from the plant's physical spec across all 5 wiring modes.
+    for wm in WIRING_CROSS_MODES:
+        wo, _, _ = _build_cross_matrix_base_work_order(
+            wm, n_units=1, horizon_steps=12, seed=558, substeps=4
+        )
+        b = wo.batch
+        spec_p = b.public_spec(episode=0, units="physical", unpaired=False)
+        descs = {
+            d.mv_name: d
+            for d in b.wiring_spec.public_write_point_descriptors(b, episode=0, units="physical", k=0)
+        }
+        if wm in ("native_sp", "mixed_1", "mixed_2"):
+            # P_sp is ALWAYS 2..6 bar (offset=2.0, scale=4.0), slew=0.25 bar
+            j_p = spec_p.mv_names.index("P_sp")
+            st = wo.initial_state.clone()
+            obs0 = observe(b, st, 0, units="physical")
+            assert spec_p.mv_units[j_p] == "bar"
+            assert descs["P_sp"].write_unit == "bar"
+            assert descs["P_sp"].write_offset == pytest.approx(2.0, abs=1e-6)
+            assert descs["P_sp"].write_scale == pytest.approx(4.0, abs=1e-6)
+            assert descs["P_sp"].write_lo == pytest.approx(float(obs0["mv_lo"][0, j_p].item()), abs=1e-5)
+            assert descs["P_sp"].write_hi == pytest.approx(float(obs0["mv_hi"][0, j_p].item()), abs=1e-5)
+            assert descs["P_sp"].write_slew == pytest.approx(0.25, abs=1e-5)
+
+            p0_mv = float(obs0["mv_pos"][0, j_p].item())
+            p0_wp = float(obs0["mv_write_point_pos"][0, j_p].item())
+            assert p0_wp == pytest.approx(p0_mv, abs=1e-5)
+
+            # +1 step on P_sp -> exact +0.25 bar delta on BOTH mv_pos and mv_write_point_pos!
+            a_up = torch.zeros((1, b.nmv), dtype=b.dtype)
+            a_up[0, j_p] = 1.0
+            st1, _ = step(b, st, a_up, 0, calm=True)
+            obs1 = observe(b, st1, 1, units="physical")
+            p1_mv = float(obs1["mv_pos"][0, j_p].item())
+            p1_wp = float(obs1["mv_write_point_pos"][0, j_p].item())
+            assert p1_wp == pytest.approx(p1_mv, abs=1e-5)
+            assert (p1_mv - p0_mv) == pytest.approx(0.25, abs=1e-5)
+            assert (p1_wp - p0_wp) == pytest.approx(0.25, abs=1e-5)
+
+            # -1 step on P_sp -> exact -0.25 bar return to initial coordinate!
+            a_dn = torch.zeros((1, b.nmv), dtype=b.dtype)
+            a_dn[0, j_p] = -1.0
+            st2, _ = step(b, st1, a_dn, 1, calm=True)
+            obs2 = observe(b, st2, 2, units="physical")
+            p2_mv = float(obs2["mv_pos"][0, j_p].item())
+            p2_wp = float(obs2["mv_write_point_pos"][0, j_p].item())
+            assert p2_wp == pytest.approx(p2_mv, abs=1e-5)
+            assert (p2_mv - p1_mv) == pytest.approx(-0.25, abs=1e-5)
+            assert (p2_wp - p1_wp) == pytest.approx(-0.25, abs=1e-5)
+        elif wm == "direct_actuator":
+            st = wo.initial_state.clone()
+            obs0 = observe(b, st, 0, units="physical")
+            for j_m, m_nm in enumerate(spec_p.mv_names):
+                assert descs[m_nm].write_unit == spec_p.mv_units[j_m]
+                assert float(obs0["mv_write_point_pos"][0, j_m].item()) == pytest.approx(
+                    float(obs0["mv_pos"][0, j_m].item()), abs=1e-5
+                )
+
+        # In ALL modes, no channel fabricates "" or "eu"; outer_pi_sp carries its inner PV's physical unit
+        for d in descs.values():
+            assert d.write_unit not in ("", "eu")
+            if d.role == "outer_pi_sp":
+                assert d.inner_pv_idx is not None
+                assert d.write_unit == spec_p.cv_units[d.inner_pv_idx]
+
+    # B. Defect #2: `mixing_tank_cascade` propagates real engineering units (`Q_coil` -> `kW`,
+    # flows -> `m3/h`), NEVER fabricating `%`!
+    b_mix = build_mech(
+        2,
+        plants=[mixing_tank_cascade()],
+        seed=55802,
+        dims="compact",
+        nseg=2,
+        fast_train=True,
+        permute_slots=False,
+        quiet=True,
+    )
+    sp_mix = b_mix.public_spec(episode=0, units="physical", unpaired=False)
+    unit_by_mv = dict(zip(sp_mix.mv_names, sp_mix.mv_units))
+    assert unit_by_mv["Q_coil"] == "kW"
+    assert unit_by_mv["F_hot_sp"] == "m3/h"
+    assert unit_by_mv["F_cold_sp"] == "m3/h"
+    assert unit_by_mv["F_out_sp"] == "m3/h"
+
+    wo_mix = compile_work_order(
+        b_mix,
+        WorkOrderRecipe(
+            partition_family="mixing_tank_cascade",
+            partition_topology="cascade",
+            wiring_modes=("all_direct",),
+            period_ticks_choices=(1,),
+            delay_ticks_choices=(0,),
+            plan_steps=8,
+        ),
+        seed=55802,
+    )
+    mix_descs = {
+        d.mv_name: d
+        for d in wo_mix.batch.wiring_spec.public_write_point_descriptors(
+            wo_mix.batch, episode=0, units="physical", k=0
+        )
+    }
+    assert mix_descs["Q_coil"].write_unit == "kW"
+    assert 100.0 <= mix_descs["Q_coil"].write_lo < mix_descs["Q_coil"].write_hi <= 2000.0
+    assert mix_descs["F_cold_sp"].write_unit == "m3/h"
+
+    # C. Dimensionless linear simulation without phys_map or unit declarations MUST yield
+    # explicit `DIMENSIONLESS_UNIT` ("dimensionless") and `(0.0, 1.0)` — NEVER `"%"` or `100.0`!
+    b_lin = build_prior(1, seed=55803, dims=(4, 2), quiet=True, permute_slots=False)
+    for j in range(b_lin.nmv):
+        u_j, off_j, sc_j = resolve_mv_physical_write_point(b_lin, 0, j)
+        assert u_j == DIMENSIONLESS_UNIT
+        assert u_j != "%"
+        assert off_j == pytest.approx(0.0)
+        assert sc_j == pytest.approx(1.0)
+    wo_lin = compile_work_order(
+        b_lin,
+        WorkOrderRecipe(
+            partition_family="linear_dimless",
+            partition_topology="standard_v2",
+            wiring_modes=("all_direct",),
+            period_ticks_choices=(1,),
+            delay_ticks_choices=(0,),
+            plan_steps=8,
+        ),
+        seed=55803,
+    )
+    for d in wo_lin.batch.wiring_spec.public_write_point_descriptors(
+        wo_lin.batch, episode=0, units="physical", k=0
+    ):
+        assert d.write_unit == DIMENSIONLESS_UNIT
+        assert d.write_unit != "%"
+        assert d.write_scale == pytest.approx(1.0)

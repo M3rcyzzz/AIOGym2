@@ -52,14 +52,14 @@ def headbox():
     P = Plant('headbox', dt=2.0, time_unit=1.0, substeps=6, refresh=True)
 
     # ---- Manipulated variables (3)
-    u_pump = P.mv('u_pump', 0.10, 1.00, 0.08, 0.55)         # thick-stock fan-pump command
-    u_air = P.mv('u_air', 0.05, 0.95, 0.10, 0.48)           # air-pad bleed valve opening
-    u_dil = P.mv('u_dil', 0.05, 0.95, 0.08, 0.55)           # white-water dilution valve
+    u_pump = P.mv('u_pump', 0.10, 1.00, 0.08, 0.55, unit='frac')         # thick-stock fan-pump command
+    u_air = P.mv('u_air', 0.05, 0.95, 0.10, 0.48, unit='frac')           # air-pad bleed valve opening
+    u_dil = P.mv('u_dil', 0.05, 0.95, 0.08, 0.55, unit='frac')           # white-water dilution valve
 
     # ---- Loads / disturbances (3)
-    c_thick = P.load('c_thick', 3.20, 2.70, 3.70)                     # thick-stock consistency, %
-    v_wire = P.load('v_wire', 8.00, 7.00, 9.00, measured=True)        # machine wire speed, m/s
-    b_slice = P.load('b_slice', 0.015, 0.012, 0.018)                  # slice lip opening, m
+    c_thick = P.load('c_thick', 3.20, 2.70, 3.70, unit='%')                     # thick-stock consistency, %
+    v_wire = P.load('v_wire', 8.00, 7.00, 9.00, measured=True, unit='m/s')        # machine wire speed, m/s
+    b_slice = P.load('b_slice', 0.015, 0.012, 0.018, unit='m')                  # slice lip opening, m
 
     # ---- Equipment & process parameters (3)
     r_ret = P.param('r_ret', 0.82, 0.72, 0.90)              # first-pass wire fiber retention
@@ -110,12 +110,12 @@ def headbox():
 
     # ---- Outputs & safety interlocks
     P.out('P_tot', P_tot, range=(15.0, 62.0), band=0.5, track=True, target=(28.0, 46.0),
-          lo=20.0, hi=55.0, trip=(8.0, 68.0))
+          lo=20.0, hi=55.0, trip=(8.0, 68.0), unit='kPa')
     P.out('H', H, range=(0.15, 0.95), band=0.015, track=True, target=(0.35, 0.75),
-          lo=0.25, hi=0.85, trip=(0.10, 0.98))
+          lo=0.25, hi=0.85, trip=(0.10, 0.98), unit='m')
     P.out('BW', bw_dry, range=(55.0, 155.0), band=1.5, track=True, target=(78.0, 128.0),
-          lo=65.0, hi=145.0)
-    P.out('jet_wire', v_jet / maximum(v_wire, 1.0), range=(0.75, 1.25), band=0.015, lo=0.90, hi=1.10)
-    P.out('c_hb', c_hb, range=(0.35, 1.60), band=0.02)
-    P.out('v_wire', v_wire, range=(6.8, 9.2), band=0.1, dv=True)
+          lo=65.0, hi=145.0, unit='g/m2')
+    P.out('jet_wire', v_jet / maximum(v_wire, 1.0), range=(0.75, 1.25), band=0.015, lo=0.90, hi=1.10, unit='1')
+    P.out('c_hb', c_hb, range=(0.35, 1.60), band=0.02, unit='%')
+    P.out('v_wire', v_wire, range=(6.8, 9.2), band=0.1, dv=True, unit='m/s')
     return P

@@ -60,14 +60,14 @@ def heat_rxn():
     P = Plant('heat_rxn', dt=15.0, time_unit=60.0, substeps=4, refresh=True)
 
     # ---- Manipulated variables (3)
-    u_byp = P.mv('u_byp', 0.0, 0.85, 0.05, 0.30)            # FEHE cold-side bypass fraction
-    Q_pre = P.mv('Q_pre', 0.0, 260000.0, 8000.0, 115000.0)  # trim preheater duty, kJ/min
-    F_cw = P.mv('F_cw', 0.15, 3.50, 0.15, 1.10)             # CSTR jacket coolant flow, m3/min
+    u_byp = P.mv('u_byp', 0.0, 0.85, 0.05, 0.30, unit='frac')            # FEHE cold-side bypass fraction
+    Q_pre = P.mv('Q_pre', 0.0, 260000.0, 8000.0, 115000.0, unit='kJ/min')  # trim preheater duty, kJ/min
+    F_cw = P.mv('F_cw', 0.15, 3.50, 0.15, 1.10, unit='m3/min')             # CSTR jacket coolant flow, m3/min
 
     # ---- Loads / disturbances (3)
-    F_feed = P.load('F_feed', 1.0, 0.75, 1.25, measured=True)  # fresh feed flow, m3/min
-    C_A0 = P.load('C_A0', 2.0, 1.70, 2.30)                     # feed conc of A, kmol/m3
-    T_f0 = P.load('T_f0', 310.0, 295.0, 328.0)                 # cold feed temperature, K
+    F_feed = P.load('F_feed', 1.0, 0.75, 1.25, measured=True, unit='m3/min')  # fresh feed flow, m3/min
+    C_A0 = P.load('C_A0', 2.0, 1.70, 2.30, unit='kmol/m3')                     # feed conc of A, kmol/m3
+    T_f0 = P.load('T_f0', 310.0, 295.0, 328.0, unit='K')                 # cold feed temperature, K
 
     # ---- Parameters (3)
     ua_hex = P.param('ua_hex', 1.0, 0.70, 1.15)             # FEHE fouling factor
@@ -118,12 +118,12 @@ def heat_rxn():
 
     # ---- Outputs & safety interlocks
     P.out('T_r', T_r, range=(330.0, 455.0), band=1.0, track=True, target=(352.0, 422.0),
-          lo=342.0, hi=438.0, trip=(334.0, 455.0))
+          lo=342.0, hi=438.0, trip=(334.0, 455.0), unit='K')
     P.out('T_in', T_in, range=(325.0, 415.0), band=1.0, track=True, target=(345.0, 395.0),
-          lo=330.0, hi=408.0)
+          lo=330.0, hi=408.0, unit='K')
     P.out('Th_out', Th[0], range=(315.0, 415.0), band=1.5, track=True, target=(330.0, 385.0),
-          hi=400.0)
-    P.out('C_B', C_B, range=(0.15, 0.95), band=0.015, lo=0.20)
-    P.out('C_A', C_A, range=(0.05, 1.90), band=0.03)
-    P.out('F_feed', F_feed, range=(0.70, 1.30), band=0.02, dv=True)
+          hi=400.0, unit='K')
+    P.out('C_B', C_B, range=(0.15, 0.95), band=0.015, lo=0.20, unit='kmol/m3')
+    P.out('C_A', C_A, range=(0.05, 1.90), band=0.03, unit='kmol/m3')
+    P.out('F_feed', F_feed, range=(0.70, 1.30), band=0.02, dv=True, unit='m3/min')
     return P

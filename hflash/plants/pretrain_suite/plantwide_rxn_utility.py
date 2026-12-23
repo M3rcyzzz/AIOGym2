@@ -65,23 +65,23 @@ def plantwide_rxn_utility():
     P = Plant('plantwide_rxn_utility', dt=30.0, time_unit=60.0, substeps=4, refresh=True)
 
     # ---- Manipulated variables (12)
-    F_A = P.mv('F_A', 0.60, 3.20, 0.16, 1.80)             # fresh reactant A feed, kmol/min
-    F_B = P.mv('F_B', 0.60, 3.20, 0.16, 1.80)             # fresh reactant B feed, kmol/min
-    F_cw_r = P.mv('F_cw_r', 0.40, 3.60, 0.20, 1.80)       # reactor jacket coolant flow, m3/min
-    F_cw_s = P.mv('F_cw_s', 0.30, 3.20, 0.18, 1.40)       # separator condenser coolant flow, m3/min
-    u_purge = P.mv('u_purge', 0.04, 0.65, 0.04, 0.16)     # inert gas purge valve
-    u_rec = P.mv('u_rec', 0.20, 1.00, 0.06, 0.60)         # gas recycle compressor valve
-    u_reb1 = P.mv('u_reb1', 0.20, 1.80, 0.10, 0.90)       # column 1 reboiler steam valve
-    F_ref1 = P.mv('F_ref1', 0.30, 2.80, 0.15, 1.20)       # column 1 reflux flow, kmol/min
-    u_reb2 = P.mv('u_reb2', 0.20, 1.80, 0.10, 0.85)       # column 2 reboiler steam valve
-    F_ref2 = P.mv('F_ref2', 0.25, 2.60, 0.14, 1.10)       # column 2 reflux flow, kmol/min
-    F_fuel_u = P.mv('F_fuel_u', 0.50, 3.80, 0.18, 1.95)   # shared utility boiler fuel firing
-    F_fan_cw = P.mv('F_fan_cw', 0.40, 3.60, 0.20, 1.70)   # shared cooling-tower fan/air flow
+    F_A = P.mv('F_A', 0.60, 3.20, 0.16, 1.80, unit='kmol/min')             # fresh reactant A feed, kmol/min
+    F_B = P.mv('F_B', 0.60, 3.20, 0.16, 1.80, unit='kmol/min')             # fresh reactant B feed, kmol/min
+    F_cw_r = P.mv('F_cw_r', 0.40, 3.60, 0.20, 1.80, unit='m3/min')       # reactor jacket coolant flow, m3/min
+    F_cw_s = P.mv('F_cw_s', 0.30, 3.20, 0.18, 1.40, unit='m3/min')       # separator condenser coolant flow, m3/min
+    u_purge = P.mv('u_purge', 0.04, 0.65, 0.04, 0.16, unit='frac')     # inert gas purge valve
+    u_rec = P.mv('u_rec', 0.20, 1.00, 0.06, 0.60, unit='frac')         # gas recycle compressor valve
+    u_reb1 = P.mv('u_reb1', 0.20, 1.80, 0.10, 0.90, unit='1')       # column 1 reboiler steam valve
+    F_ref1 = P.mv('F_ref1', 0.30, 2.80, 0.15, 1.20, unit='kmol/min')       # column 1 reflux flow, kmol/min
+    u_reb2 = P.mv('u_reb2', 0.20, 1.80, 0.10, 0.85, unit='1')       # column 2 reboiler steam valve
+    F_ref2 = P.mv('F_ref2', 0.25, 2.60, 0.14, 1.10, unit='kmol/min')       # column 2 reflux flow, kmol/min
+    F_fuel_u = P.mv('F_fuel_u', 0.50, 3.80, 0.18, 1.95, unit='kmol/min')   # shared utility boiler fuel firing
+    F_fan_cw = P.mv('F_fan_cw', 0.40, 3.60, 0.20, 1.70, unit='m3/min')   # shared cooling-tower fan/air flow
 
     # ---- Loads / disturbances (2 measured, 1 unmeasured)
-    F_dem = P.load('F_dem', 1.00, 0.78, 1.22, measured=True)       # downstream product draw factor
-    Q_ext_stm = P.load('Q_ext_stm', 260.0, 120.0, 440.0, measured=True)  # external site steam header draw
-    y_I0 = P.load('y_I0', 0.030, 0.012, 0.058)                     # fresh feed inert fraction
+    F_dem = P.load('F_dem', 1.00, 0.78, 1.22, measured=True, unit='1')       # downstream product draw factor
+    Q_ext_stm = P.load('Q_ext_stm', 260.0, 120.0, 440.0, measured=True, unit='kJ/min')  # external site steam header draw
+    y_I0 = P.load('y_I0', 0.030, 0.012, 0.058, unit='frac')                     # fresh feed inert fraction
 
     # ---- Equipment & kinetic parameters (3)
     k_cat = P.param('k_cat', 1.0, 0.84, 1.16)
@@ -190,33 +190,33 @@ def plantwide_rxn_utility():
 
     # ---- Outputs & safety interlocks (12 tracked + 4 zone + 2 measured DV = 18 outputs)
     P.out('T_r', T_r, range=(345.0, 465.0), band=1.5, track=True, target=(372.0, 428.0),
-          lo=355.0, hi=445.0, trip=(338.0, 468.0))
+          lo=355.0, hi=445.0, trip=(338.0, 468.0), unit='K')
     P.out('P_r', P_r, range=(7.0, 29.0), band=0.4, track=True, target=(10.0, 22.0),
-          lo=8.5, hi=25.0, trip=(6.0, 30.0))
+          lo=8.5, hi=25.0, trip=(6.0, 30.0), unit='bar')
     P.out('P_s', P_s, range=(5.0, 23.0), band=0.35, track=True, target=(8.0, 17.5),
-          lo=6.5, hi=20.0, trip=(4.0, 24.5))
+          lo=6.5, hi=20.0, trip=(4.0, 24.5), unit='bar')
     P.out('L_s', L_s, range=(0.4, 4.0), band=0.10, track=True, target=(1.2, 2.9),
-          lo=0.7, hi=3.4, trip=(0.25, 4.2))
+          lo=0.7, hi=3.4, trip=(0.25, 4.2), unit='m')
     P.out('y_Ar', y_Ar, range=(0.08, 0.65), band=0.012, track=True, target=(0.16, 0.48),
-          lo=0.10, hi=0.58)
+          lo=0.10, hi=0.58, unit='frac')
     P.out('y_Ir', y_Ir, range=(0.02, 0.50), band=0.012, track=True, target=(0.05, 0.28),
-          lo=0.03, hi=0.38)
+          lo=0.03, hi=0.38, unit='frac')
     P.out('L_b1', L_b1, range=(0.4, 4.0), band=0.10, track=True, target=(1.2, 2.9),
-          lo=0.7, hi=3.4, trip=(0.25, 4.2))
+          lo=0.7, hi=3.4, trip=(0.25, 4.2), unit='m')
     P.out('x_bot1', x_bot1, range=(0.62, 0.99), band=0.008, track=True, target=(0.74, 0.95),
-          lo=0.68, hi=0.98)
+          lo=0.68, hi=0.98, unit='frac')
     P.out('L_b2', L_b2, range=(0.4, 4.0), band=0.10, track=True, target=(1.0, 3.0),
-          lo=0.6, hi=3.5, trip=(0.25, 4.2))
+          lo=0.6, hi=3.5, trip=(0.25, 4.2), unit='m')
     P.out('x_bot2', x_bot2, range=(0.72, 0.998), band=0.006, track=True, target=(0.82, 0.985),
-          lo=0.76, hi=0.994)
+          lo=0.76, hi=0.994, unit='frac')
     P.out('P_stm', P_stm, range=(9.0, 29.0), band=0.40, track=True, target=(14.0, 23.0),
-          lo=11.0, hi=26.0, trip=(7.5, 30.0))
+          lo=11.0, hi=26.0, trip=(7.5, 30.0), unit='bar')
     P.out('T_cw_hdr', T_cw_hdr, range=(297.0, 338.0), band=0.60, track=True, target=(300.0, 316.0),
-          lo=298.0, hi=325.0, trip=(296.2, 340.0))
-    P.out('T_s', T_s, range=(302.0, 395.0), band=1.5, lo=305.0, hi=380.0)
-    P.out('x_top2', x_top2, range=(0.002, 0.45), band=0.010, lo=0.005, hi=0.35)
-    P.out('T_j', T_j, range=(298.0, 395.0), band=1.5, lo=300.0, hi=370.0)
-    P.out('F_prod2', F_prod2, range=(0.3, 3.2), band=0.08, lo=0.5, hi=2.8)
-    P.out('F_dem', F_dem, range=(0.70, 1.30), band=0.02, dv=True)
-    P.out('Q_ext_stm', Q_ext_stm, range=(100.0, 460.0), band=10.0, dv=True)
+          lo=298.0, hi=325.0, trip=(296.2, 340.0), unit='K')
+    P.out('T_s', T_s, range=(302.0, 395.0), band=1.5, lo=305.0, hi=380.0, unit='K')
+    P.out('x_top2', x_top2, range=(0.002, 0.45), band=0.010, lo=0.005, hi=0.35, unit='frac')
+    P.out('T_j', T_j, range=(298.0, 395.0), band=1.5, lo=300.0, hi=370.0, unit='K')
+    P.out('F_prod2', F_prod2, range=(0.3, 3.2), band=0.08, lo=0.5, hi=2.8, unit='kmol/min')
+    P.out('F_dem', F_dem, range=(0.70, 1.30), band=0.02, dv=True, unit='1')
+    P.out('Q_ext_stm', Q_ext_stm, range=(100.0, 460.0), band=10.0, dv=True, unit='kJ/min')
     return P

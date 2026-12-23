@@ -60,6 +60,8 @@ from hflash.work_order import (
     WorkOrderRecipe,
     clone_paired_work_order,
     compile_work_order,
+    resolve_mv_physical_write_point,
+    resolve_pv_physical_write_point,
 )
 
 ADMISSION_SCHEMA: str = "hflash-process-admission/1.0"
@@ -1890,177 +1892,208 @@ def _build_cross_matrix_base_work_order(
     seed: int,
     substeps: int,
 ) -> tuple[HflashWorkOrder, str, str]:
-    """Build one clean, Law-1/2/3-compliant base work order for a given `wiring_mode` split."""
-    from hflash.wiring import ChannelWiringSpec, compile_wiring_recipe
+    """Build one clean, Law-1/2/3-compliant base work order for a given `wiring_mode` split.
+
+    Derives every write-point unit, affine offset/scale, and inner-PV setpoint bound strictly
+    from the plant's single-source declaration (`resolve_mv_physical_write_point` /
+    `resolve_pv_physical_write_point`) rather than hardcoding scales or units.
+    """
+    from hflash.wiring import ChannelWiringSpec
 
     if wiring_mode in ("direct_actuator", "outer_pi_sp"):
         plant = build_compositional_plant("header", 3, "line")
         mother_family = "header"
         topology = "3z_line"
-        b_raw = build_mech(
-            int(n_units),
-            plants=[plant],
-            seed=int(seed),
-            dims="compact",
-            nseg=1,
-            canonical_order=False,
-            permute_slots=False,
-            quiet=True,
-            add_delay=False,
-            pace_range=(1.0, 1.0),
-            fast_train=False,
-        )
-        for g in b_raw.mech_groups:
-            g.m.substeps = int(substeps)
-        caps = inspect_plant_port_capabilities(b_raw, episode=0)
-        specs: list[ChannelWiringSpec] = []
-        for c in caps:
-            j = int(c.port_idx)
-            if wiring_mode == "direct_actuator":
-                specs.append(
-                    ChannelWiringSpec(
-                        mv_idx=j,
-                        physical_device_id=f"XMAT_{wiring_mode}_DEV_{j}",
-                        write_tag=f"XMAT_{wiring_mode}.MV{j}.CMD",
-                        write_unit="%",
-                        role="direct_actuator",
-                        write_scale=100.0,
-                        period_ticks=1,
-                        delay_ticks=0,
-                        readback_source="actuator_pos",
-                    )
-                )
-            else:
-                pv_j = int(c.eligible_inner_pvs[0])
-                specs.append(
-                    ChannelWiringSpec(
-                        mv_idx=j,
-                        physical_device_id=f"XMAT_{wiring_mode}_DEV_{j}",
-                        write_tag=f"XMAT_{wiring_mode}.MV{j}.SP",
-                        write_unit="eu",
-                        role="outer_pi_sp",
-                        inner_pv_idx=pv_j,
-                        kp=0.35,
-                        ti=45.0,
-                        write_scale=1.0,
-                        period_ticks=1,
-                        delay_ticks=0,
-                        readback_source="actuator_pos",
-                        prior_direction_certified=True,
-                        certified_gain_sign=1.0,
-                    )
-                )
     else:
         plant = build_vapor_recomp_flash(substeps=int(substeps), rhp_gain=0.25, bottleneck_scale=0.90, inner_ti_s=40.0)
         mother_family = "vapor_recomp_flash"
         topology = "flash_mvr"
-        b_raw = build_mech(
-            int(n_units),
-            plants=[plant],
-            seed=int(seed),
-            dims="compact",
-            nseg=1,
-            canonical_order=False,
-            permute_slots=False,
-            quiet=True,
-            add_delay=False,
-            pace_range=(1.0, 1.0),
-            fast_train=False,
-        )
-        for g in b_raw.mech_groups:
-            g.m.substeps = int(substeps)
-        caps = inspect_plant_port_capabilities(b_raw, episode=0)
-        native_ports = [c for c in caps if c.has_builtin_regulator and c.has_write_auth]
-        direct_ports = [c for c in caps if (not c.has_builtin_regulator) and c.has_write_auth and c.eligible_inner_pvs]
-        assert native_ports and len(direct_ports) >= 2
-        specs = []
-        if wiring_mode == "native_sp":
-            # Pure native SP split: ONLY native_sp_explicit_pi port(s) active as built_in_sp.
-            # Fold nominal steady-state drive of inactive ports into wbase & zero wscale so
-            # masking them in mvm preserves exact steady state f(x0, w_nom) == 0!
-            native_set = {int(c.port_idx) for c in native_ports}
-            ue0 = b_raw.start["ue"].detach().cpu()
-            for g in b_raw.mech_groups:
-                idx_list = g.idx.detach().cpu().tolist()
-                chan_list = g.chan.detach().cpu().tolist()
-                pid_list = g.m.pid.detach().cpu().tolist() if hasattr(g.m, "pid") else [0] * len(idx_list)
-                for loc_i, u_i in enumerate(idx_list):
-                    p_obj = g.m.plants[int(pid_list[loc_i])]
-                    for w_i, ch_slot in enumerate(chan_list[loc_i]):
-                        ch_i = int(ch_slot)
-                        if ch_i >= 0 and ch_i not in native_set and w_i < len(p_obj.ws) and p_obj.ws[w_i].get("kind") == "mv":
-                            ue_val = float(ue0[int(u_i), ch_i].item())
-                            g.wbase[loc_i, w_i] = g.wbase[loc_i, w_i] + ue_val * g.wscale[loc_i, w_i]
-                            g.wscale[loc_i, w_i] = 0.0
-            for c in caps:
+
+    b_raw = build_mech(
+        int(n_units),
+        plants=[plant],
+        seed=int(seed),
+        dims="compact",
+        nseg=1,
+        canonical_order=False,
+        permute_slots=False,
+        quiet=True,
+        add_delay=False,
+        pace_range=(1.0, 1.0),
+        fast_train=False,
+    )
+    for g in b_raw.mech_groups:
+        g.m.substeps = int(substeps)
+
+    pm = b_raw.meta.get("phys_map")
+    t0 = b_raw.task(b_raw.seg_at(0), 0)
+    st0_raw = reset(b_raw, calm=True)
+    yt0_cpu = st0_raw.yt.detach().cpu()
+
+    if wiring_mode == "native_sp":
+        # Pure native SP split: ONLY native_sp_explicit_pi port(s) active as built_in_sp.
+        # Fold nominal steady-state drive of inactive ports into wbase & zero wscale per episode
+        # so masking them in mvm preserves exact steady state f(x0, w_nom) == 0!
+        ue0 = b_raw.start["ue"].detach().cpu()
+        native_sets_by_u: list[set[int]] = []
+        for u in range(b_raw.n):
+            caps_u = inspect_plant_port_capabilities(b_raw, episode=u)
+            n_set = {int(c.port_idx) for c in caps_u if c.has_builtin_regulator and c.has_write_auth}
+            assert n_set, f"native_sp split requires at least one native regulator port on episode {u}"
+            native_sets_by_u.append(n_set)
+            for c in caps_u:
                 j = int(c.port_idx)
-                if j not in native_set:
-                    b_raw.c["mvm"][:, j] = 0.0
-                else:
-                    specs.append(
+                if j not in n_set:
+                    b_raw.c["mvm"][u, j] = 0.0
+        for g in b_raw.mech_groups:
+            idx_list = g.idx.detach().cpu().tolist()
+            chan_list = g.chan.detach().cpu().tolist()
+            pid_list = g.m.pid.detach().cpu().tolist() if hasattr(g.m, "pid") else [0] * len(idx_list)
+            for loc_i, u_i in enumerate(idx_list):
+                p_obj = g.m.plants[int(pid_list[loc_i])]
+                n_set_u = native_sets_by_u[int(u_i)]
+                for w_i, ch_slot in enumerate(chan_list[loc_i]):
+                    ch_i = int(ch_slot)
+                    if ch_i >= 0 and ch_i not in n_set_u and w_i < len(p_obj.ws) and p_obj.ws[w_i].get("kind") == "mv":
+                        ue_val = float(ue0[int(u_i), ch_i].item())
+                        g.wbase[loc_i, w_i] = g.wbase[loc_i, w_i] + ue_val * g.wscale[loc_i, w_i]
+                        g.wscale[loc_i, w_i] = 0.0
+
+    per_unit_specs: list[list[ChannelWiringSpec]] = []
+    for u in range(b_raw.n):
+        caps_u = inspect_plant_port_capabilities(b_raw, episode=u)
+        specs_u: list[ChannelWiringSpec] = []
+        if wiring_mode in ("direct_actuator", "outer_pi_sp"):
+            for c in caps_u:
+                j = int(c.port_idx)
+                if wiring_mode == "direct_actuator":
+                    mv_unit, mv_off, mv_sc = resolve_mv_physical_write_point(b_raw, u, j, cap=c, pm=pm)
+                    specs_u.append(
                         ChannelWiringSpec(
                             mv_idx=j,
-                            physical_device_id=f"XMAT_native_sp_DEV_{j}",
-                            write_tag=f"XMAT_native_sp.{c.port_name}.SP",
-                            write_unit="bar",
-                            role="built_in_sp",
-                            write_scale=10.0,
+                            physical_device_id=f"XMAT_{wiring_mode}_DEV_{j}",
+                            write_tag=f"XMAT_{wiring_mode}.MV{j}.CMD",
+                            write_unit=mv_unit,
+                            role="direct_actuator",
+                            write_offset=mv_off,
+                            write_scale=mv_sc,
                             period_ticks=1,
                             delay_ticks=0,
                             readback_source="actuator_pos",
                         )
                     )
+                else:
+                    pv_j = int(c.eligible_inner_pvs[0])
+                    pv_unit, pv_off, pv_sc, sp_lo, sp_hi = resolve_pv_physical_write_point(
+                        b_raw, u, pv_j, pm=pm, t0=t0, yt0_u=yt0_cpu[u]
+                    )
+                    specs_u.append(
+                        ChannelWiringSpec(
+                            mv_idx=j,
+                            physical_device_id=f"XMAT_{wiring_mode}_DEV_{j}",
+                            write_tag=f"XMAT_{wiring_mode}.MV{j}.SP",
+                            write_unit=pv_unit,
+                            role="outer_pi_sp",
+                            inner_pv_idx=pv_j,
+                            kp=0.35,
+                            ti=45.0,
+                            sp_lo=sp_lo,
+                            sp_hi=sp_hi,
+                            write_offset=pv_off,
+                            write_scale=pv_sc,
+                            period_ticks=1,
+                            delay_ticks=0,
+                            readback_source="actuator_pos",
+                            prior_direction_certified=True,
+                            certified_gain_sign=1.0,
+                        )
+                    )
+        elif wiring_mode == "native_sp":
+            for c in caps_u:
+                j = int(c.port_idx)
+                if not c.active:
+                    continue
+                mv_unit, mv_off, mv_sc = resolve_mv_physical_write_point(b_raw, u, j, cap=c, pm=pm)
+                specs_u.append(
+                    ChannelWiringSpec(
+                        mv_idx=j,
+                        physical_device_id=f"XMAT_native_sp_DEV_{j}",
+                        write_tag=f"XMAT_native_sp.{c.port_name}.SP",
+                        write_unit=mv_unit,
+                        role="built_in_sp",
+                        write_offset=mv_off,
+                        write_scale=mv_sc,
+                        period_ticks=1,
+                        delay_ticks=0,
+                        readback_source="actuator_pos",
+                    )
+                )
         else:
+            native_ports = [c for c in caps_u if c.has_builtin_regulator and c.has_write_auth]
+            direct_ports = [c for c in caps_u if (not c.has_builtin_regulator) and c.has_write_auth and c.eligible_inner_pvs]
+            assert native_ports and len(direct_ports) >= 2
             # mixed_1: direct_ports[0]=direct_actuator, direct_ports[1]=outer_pi_sp
             # mixed_2: direct_ports[0]=outer_pi_sp,     direct_ports[1]=direct_actuator
             outer_port_idx = int(direct_ports[1].port_idx) if wiring_mode == "mixed_1" else int(direct_ports[0].port_idx)
-            for c in caps:
+            for c in caps_u:
                 j = int(c.port_idx)
                 if c.has_builtin_regulator:
-                    specs.append(
+                    mv_unit, mv_off, mv_sc = resolve_mv_physical_write_point(b_raw, u, j, cap=c, pm=pm)
+                    specs_u.append(
                         ChannelWiringSpec(
                             mv_idx=j,
                             physical_device_id=f"XMAT_{wiring_mode}_DEV_{j}",
                             write_tag=f"XMAT_{wiring_mode}.{c.port_name}.SP",
-                            write_unit="bar",
+                            write_unit=mv_unit,
                             role="built_in_sp",
-                            write_scale=10.0,
+                            write_offset=mv_off,
+                            write_scale=mv_sc,
                             period_ticks=1,
                             delay_ticks=0,
                             readback_source="actuator_pos",
                         )
                     )
                 elif j == outer_port_idx:
-                    specs.append(
+                    pv_j = int(c.eligible_inner_pvs[0])
+                    pv_unit, pv_off, pv_sc, sp_lo, sp_hi = resolve_pv_physical_write_point(
+                        b_raw, u, pv_j, pm=pm, t0=t0, yt0_u=yt0_cpu[u]
+                    )
+                    specs_u.append(
                         ChannelWiringSpec(
                             mv_idx=j,
                             physical_device_id=f"XMAT_{wiring_mode}_DEV_{j}",
                             write_tag=f"XMAT_{wiring_mode}.{c.port_name}.SP",
-                            write_unit="eu",
+                            write_unit=pv_unit,
                             role="outer_pi_sp",
-                            inner_pv_idx=int(c.eligible_inner_pvs[0]),
+                            inner_pv_idx=pv_j,
                             kp=0.35,
                             ti=40.0,
-                            write_scale=1.0,
+                            sp_lo=sp_lo,
+                            sp_hi=sp_hi,
+                            write_offset=pv_off,
+                            write_scale=pv_sc,
                             period_ticks=1,
                             delay_ticks=0,
                             readback_source="actuator_pos",
                         )
                     )
                 else:
-                    specs.append(
+                    mv_unit, mv_off, mv_sc = resolve_mv_physical_write_point(b_raw, u, j, cap=c, pm=pm)
+                    specs_u.append(
                         ChannelWiringSpec(
                             mv_idx=j,
                             physical_device_id=f"XMAT_{wiring_mode}_DEV_{j}",
                             write_tag=f"XMAT_{wiring_mode}.{c.port_name}.CMD",
-                            write_unit="%",
+                            write_unit=mv_unit,
                             role="direct_actuator",
-                            write_scale=100.0,
+                            write_offset=mv_off,
+                            write_scale=mv_sc,
                             period_ticks=1,
                             delay_ticks=0,
                             readback_source="actuator_pos",
                         )
                     )
+        per_unit_specs.append(specs_u)
 
     recipe = WorkOrderRecipe(
         partition_family=mother_family,
@@ -2087,7 +2120,7 @@ def _build_cross_matrix_base_work_order(
     # Recompile exact split channels onto immutable work order cleanly
     wo_exact = clone_paired_work_order(
         wo,
-        channels=specs,
+        channels=per_unit_specs,
         readback_mode="normal",
         calm_reset=True,
     )

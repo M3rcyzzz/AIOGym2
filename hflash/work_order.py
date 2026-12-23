@@ -35,6 +35,7 @@ from hflash.core.types import ProcessBatch, SimState
 from hflash.wiring import (
     AUTH_EV_LOCAL_MANUAL,
     AUTH_EV_REVOKE,
+    DIMENSIONLESS_UNIT,
     IN_FLIGHT_POLICY_TO_ID,
     READBACK_MODE_DELAYED,
     READBACK_MODE_NAMES,
@@ -532,23 +533,108 @@ def build_auth_schedule_from_seconds(
 # ---------------------------------------------------------------------------
 # Capability-Valid Wiring Template Enumeration (ZERO plant-name branching)
 # ---------------------------------------------------------------------------
-def _extract_unit_pv_info(
+def resolve_mv_physical_write_point(
     batch: ProcessBatch,
-    u: int,
+    episode: int,
+    mv_idx: int,
+    *,
+    cap: Optional[PortCapability] = None,
+    pm: Optional[Mapping[str, Any]] = None,
+) -> tuple[str, float, float]:
+    """Single-source resolver returning `(write_unit, write_offset, write_scale)` for canonical MV `mv_idx`.
+
+    Traces engineering units and affine physical bounds strictly to the plant/batch source
+    declaration (`PortCapability.unit`, `batch.meta['unit_mv_units']` / `mv_units` backing
+    `public_spec(units='physical').mv_units`, attached `MechGroup` `plant.ws[j]['unit']`, and
+    `batch.meta['phys_map']`). NEVER fabricates `"%"` or `100.0` when source unit metadata is absent;
+    explicitly returns `DIMENSIONLESS_UNIT` (`"dimensionless"`) and `(0.0, 1.0)` for dimensionless
+    simulations without a physical map.
+    """
+    u = int(episode)
+    if u < 0:
+        u += batch.n
+    if u < 0 or u >= batch.n:
+        raise IndexError(f"episode={episode} out of range for batch.n={batch.n}")
+    j = int(mv_idx)
+    if j < 0 or j >= batch.nmv:
+        raise IndexError(f"mv_idx={mv_idx} out of range for batch.nmv={batch.nmv}")
+
+    mv_unit = ""
+    if cap is not None and cap.unit and str(cap.unit).strip():
+        mv_unit = str(cap.unit).strip()
+    if not mv_unit:
+        u_munits = batch.meta.get("unit_mv_units")
+        shared_mu = batch.meta.get("mv_units")
+        if isinstance(u_munits, (list, tuple)) and len(u_munits) == batch.n and j < len(u_munits[u]):
+            mv_unit = str(u_munits[u][j]).strip()
+        elif isinstance(shared_mu, (list, tuple)) and j < len(shared_mu):
+            mv_unit = str(shared_mu[j]).strip()
+    if not mv_unit:
+        for g in batch.mech_groups:
+            idx_list = g.idx.detach().cpu().tolist()
+            if u in idx_list:
+                loc_i = idx_list.index(u)
+                pid_i = int(g.m.pid[loc_i].item()) if hasattr(g.m, "pid") else 0
+                chan_l = g.chan[loc_i].detach().cpu().tolist()
+                p_obj = g.m.plants[pid_i]
+                for w_i, ch_slot in enumerate(chan_l):
+                    if int(ch_slot) == j and w_i < len(p_obj.ws) and p_obj.ws[w_i].get("kind") == "mv":
+                        u_cand = str(p_obj.ws[w_i].get("unit", "")).strip()
+                        if u_cand:
+                            mv_unit = u_cand
+                            break
+                break
+    if not mv_unit:
+        mv_unit = DIMENSIONLESS_UNIT
+
+    pm_eff = pm if pm is not None else batch.meta.get("phys_map")
+    if pm_eff is not None and "mv_offset" in pm_eff and "mv_scale" in pm_eff:
+        mv_off = float(pm_eff["mv_offset"][u, j].detach().cpu().item())
+        mv_sc = float(pm_eff["mv_scale"][u, j].detach().cpu().item())
+        if not (math.isfinite(mv_sc) and mv_sc > 1e-9):
+            mv_sc = 1.0
+        if not math.isfinite(mv_off):
+            mv_off = 0.0
+    else:
+        mv_off = 0.0
+        mv_sc = 1.0
+    return mv_unit, mv_off, mv_sc
+
+
+def resolve_pv_physical_write_point(
+    batch: ProcessBatch,
+    episode: int,
     pv_idx: int,
     *,
-    pm: Optional[Mapping[str, Any]],
-    t0: Mapping[str, torch.Tensor],
-    yt0_u: torch.Tensor,
+    pm: Optional[Mapping[str, Any]] = None,
+    t0: Optional[Mapping[str, torch.Tensor]] = None,
+    yt0_u: Optional[torch.Tensor] = None,
 ) -> tuple[str, float, float, float, float]:
-    """Return `(write_unit, write_offset, write_scale, sp_lo, sp_hi)` for inner PV `pv_idx` of episode `u`."""
+    """Single-source resolver returning `(write_unit, write_offset, write_scale, sp_lo, sp_hi)` for inner PV `pv_idx`."""
+    u = int(episode)
+    if u < 0:
+        u += batch.n
+    if u < 0 or u >= batch.n:
+        raise IndexError(f"episode={episode} out of range for batch.n={batch.n}")
+    pv_i = int(pv_idx)
+    if pv_i < 0 or pv_i >= batch.ncv:
+        raise IndexError(f"pv_idx={pv_idx} out of range for batch.ncv={batch.ncv}")
+
+    pm_eff = pm if pm is not None else batch.meta.get("phys_map")
+    t0_eff = t0 if t0 is not None else batch.task(batch.seg_at(0), 0)
+    if yt0_u is None:
+        st0_base = reset(batch.select_units([u]), calm=True)
+        yt0_eff = st0_base.yt[0].detach().cpu()
+    else:
+        yt0_eff = yt0_u
+
     u_runits = batch.meta.get("unit_row_units")
     shared_ru = batch.meta.get("row_units") or batch.meta.get("cv_units")
     pv_unit = ""
-    if isinstance(u_runits, (list, tuple)) and len(u_runits) == batch.n and pv_idx < len(u_runits[u]):
-        pv_unit = str(u_runits[u][pv_idx]).strip()
-    elif isinstance(shared_ru, (list, tuple)) and pv_idx < len(shared_ru):
-        pv_unit = str(shared_ru[pv_idx]).strip()
+    if isinstance(u_runits, (list, tuple)) and len(u_runits) == batch.n and pv_i < len(u_runits[u]):
+        pv_unit = str(u_runits[u][pv_i]).strip()
+    elif isinstance(shared_ru, (list, tuple)) and pv_i < len(shared_ru):
+        pv_unit = str(shared_ru[pv_i]).strip()
     if not pv_unit:
         # Check attached MechGroup plant output metadata directly (zero plant-name branching)
         for g in batch.mech_groups:
@@ -559,18 +645,18 @@ def _extract_unit_pv_info(
                 orow_l = g.orow[loc_i].detach().cpu().tolist()
                 p_obj = g.m.plants[pid_i]
                 for y_i, row_slot in enumerate(orow_l):
-                    if int(row_slot) == pv_idx and y_i < len(p_obj.ys):
+                    if int(row_slot) == pv_i and y_i < len(p_obj.ys):
                         u_cand = str(p_obj.ys[y_i].get("unit", "")).strip()
                         if u_cand:
                             pv_unit = u_cand
                             break
                 break
     if not pv_unit:
-        pv_unit = "eu"
+        pv_unit = DIMENSIONLESS_UNIT
 
-    if pm is not None and "cv_offset" in pm and "cv_scale" in pm:
-        pv_off = float(pm["cv_offset"][u, pv_idx].detach().cpu().item())
-        pv_sc = float(pm["cv_scale"][u, pv_idx].detach().cpu().item())
+    if pm_eff is not None and "cv_offset" in pm_eff and "cv_scale" in pm_eff:
+        pv_off = float(pm_eff["cv_offset"][u, pv_i].detach().cpu().item())
+        pv_sc = float(pm_eff["cv_scale"][u, pv_i].detach().cpu().item())
         if not (math.isfinite(pv_sc) and pv_sc > 1e-9):
             pv_sc = 1.0
         if not math.isfinite(pv_off):
@@ -579,11 +665,11 @@ def _extract_unit_pv_info(
         pv_off = 0.0
         pv_sc = 1.0
 
-    pv0_n = float(yt0_u[pv_idx].item())
+    pv0_n = float(yt0_eff[pv_i].item())
     if not math.isfinite(pv0_n):
         pv0_n = 0.5
-    plo_n = float(t0["plo"][u, pv_idx].detach().cpu().item()) if "plo" in t0 else 0.0
-    phi_n = float(t0["phi"][u, pv_idx].detach().cpu().item()) if "phi" in t0 else 1.0
+    plo_n = float(t0_eff["plo"][u, pv_i].detach().cpu().item()) if "plo" in t0_eff else 0.0
+    phi_n = float(t0_eff["phi"][u, pv_i].detach().cpu().item()) if "phi" in t0_eff else 1.0
     if math.isfinite(plo_n) and math.isfinite(phi_n) and (phi_n > plo_n + 1e-4) and abs(plo_n) < 1e3 and abs(phi_n) < 1e3:
         lo_n = min(plo_n, pv0_n - 0.15)
         hi_n = max(phi_n, pv0_n + 0.15)
@@ -595,6 +681,19 @@ def _extract_unit_pv_info(
     sp_lo = pv_off + lo_n * pv_sc
     sp_hi = pv_off + hi_n * pv_sc
     return pv_unit, pv_off, pv_sc, sp_lo, sp_hi
+
+
+def _extract_unit_pv_info(
+    batch: ProcessBatch,
+    u: int,
+    pv_idx: int,
+    *,
+    pm: Optional[Mapping[str, Any]],
+    t0: Mapping[str, torch.Tensor],
+    yt0_u: torch.Tensor,
+) -> tuple[str, float, float, float, float]:
+    """Backwards-compatible alias delegating to `resolve_pv_physical_write_point`."""
+    return resolve_pv_physical_write_point(batch, u, pv_idx, pm=pm, t0=t0, yt0_u=yt0_u)
 
 
 def _derive_inner_pi_params(
@@ -692,17 +791,7 @@ def enumerate_valid_wiring_templates_for_unit(
     for j in range(batch.nmv):
         cap = caps_u[j]
         dev_id = f"{u_tag}:mv{j}:{cap.port_name}"
-        if pm is not None and "mv_offset" in pm and "mv_scale" in pm:
-            mv_off = float(pm["mv_offset"][u, j].detach().cpu().item())
-            mv_sc = float(pm["mv_scale"][u, j].detach().cpu().item())
-            if not (math.isfinite(mv_sc) and mv_sc > 1e-9):
-                mv_sc = 1.0
-            if not math.isfinite(mv_off):
-                mv_off = 0.0
-        else:
-            mv_off = 0.0
-            mv_sc = 100.0
-        mv_unit = cap.unit.strip() if cap.unit and cap.unit.strip() else ("eu" if cap.has_builtin_regulator else "%")
+        mv_unit, mv_off, mv_sc = resolve_mv_physical_write_point(batch, u, j, cap=cap, pm=pm)
 
         if cap.has_builtin_regulator:
             direct_specs[j] = ChannelWiringSpec(
@@ -2527,6 +2616,7 @@ def clone_paired_work_order(
 
 
 __all__ = [
+    "DIMENSIONLESS_UNIT",
     "WORK_ORDER_FACT_FIELDS",
     "WORK_ORDER_SCHEMA",
     "FactLayer",
@@ -2538,6 +2628,8 @@ __all__ = [
     "clone_paired_work_order",
     "compile_work_order",
     "enumerate_valid_wiring_templates_for_unit",
+    "resolve_mv_physical_write_point",
+    "resolve_pv_physical_write_point",
     "sample_single_wiring_per_instance",
     "splitmix64_u64",
 ]

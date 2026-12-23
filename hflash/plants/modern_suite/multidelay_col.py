@@ -84,13 +84,13 @@ def multidelay_col():
     P = Plant('multidelay_col', dt=12.0, time_unit=60.0, substeps=2, refresh=True)
 
     # ---- Manipulated variables (3)
-    u_ref = P.mv('reflux', 0.04, 0.36, 0.015, U_NOM[0])       # reflux flow command, gpm
-    u_side = P.mv('side_draw', 0.005, 0.11, 0.006, U_NOM[1])  # side-stream flow command, gpm
-    u_stm = P.mv('steam', 10.0, 34.0, 1.0, U_NOM[2])          # reboiler steam pressure, psig
+    u_ref = P.mv('reflux', 0.04, 0.36, 0.015, U_NOM[0], unit='gpm')       # reflux flow command, gpm
+    u_side = P.mv('side_draw', 0.005, 0.11, 0.006, U_NOM[1], unit='gpm')  # side-stream flow command, gpm
+    u_stm = P.mv('steam', 10.0, 34.0, 1.0, U_NOM[2], unit='psig')          # reboiler steam pressure, psig
 
     # ---- Loads / disturbances (2)
-    F_feed = P.load('F_feed', F_NOM, 0.50, 0.82, measured=True)  # feed flow rate, gpm
-    T_feed = P.load('T_feed', TF_NOM, 68.0, 88.0)                # feed temperature, degC
+    F_feed = P.load('F_feed', F_NOM, 0.50, 0.82, measured=True, unit='gpm')  # feed flow rate, gpm
+    T_feed = P.load('T_feed', TF_NOM, 68.0, 88.0, unit='degC')                # feed temperature, degC
 
     # ---- Process parameters (3)
     k_gain = P.param('gain_scale', 1.0, 0.85, 1.15)           # thermodynamic volatility/gain shift
@@ -164,11 +164,11 @@ def multidelay_col():
 
     # ---- Outputs & safety interlocks
     P.out('xD', xD, range=(0.45, 0.92), band=0.01, track=True, target=(0.60, 0.80),
-          lo=0.52, hi=0.88, trip=(0.35, 0.985))
+          lo=0.52, hi=0.88, trip=(0.35, 0.985), unit='frac')
     P.out('xS', xS, range=(0.25, 0.80), band=0.01, track=True, target=(0.42, 0.64),
-          lo=0.32, hi=0.74, trip=(0.15, 0.96))
+          lo=0.32, hi=0.74, trip=(0.15, 0.96), unit='frac')
     P.out('T19', T19, range=(76.0, 108.0), band=0.6, track=True, target=(85.0, 99.0),
-          lo=80.0, hi=104.0, trip=(68.0, 115.0))
-    P.out('sep_gap', xD - xS, range=(0.0, 0.50), band=0.01, lo=0.06)
-    P.out('F_feed', F_feed, range=(0.45, 0.85), band=0.01, dv=True)
+          lo=80.0, hi=104.0, trip=(68.0, 115.0), unit='degC')
+    P.out('sep_gap', xD - xS, range=(0.0, 0.50), band=0.01, lo=0.06, unit='frac')
+    P.out('F_feed', F_feed, range=(0.45, 0.85), band=0.01, dv=True, unit='gpm')
     return P

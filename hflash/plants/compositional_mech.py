@@ -421,12 +421,12 @@ def _build_thermal_net(n_zones: int, topology: str) -> Plant:
     edges = _topology_edges(Z, topology)
     P = Plant(f"comp_thermal_{topology}_{Z}z", dt=20.0, time_unit=60.0, substeps=4, refresh=True)
 
-    u_hdr = P.mv("u_hdr", 0.20, 1.00, 0.08, 0.58)
-    u_chw = [P.mv(f"u_chw_{i + 1}", 0.12, 1.00, 0.09, 0.52) for i in range(Z)]
-    u_trim = [P.mv(f"u_trim_{i + 1}", -0.90, 0.90, 0.12, 0.00) for i in range(Z)]
+    u_hdr = P.mv("u_hdr", 0.20, 1.00, 0.08, 0.58, unit="frac")
+    u_chw = [P.mv(f"u_chw_{i + 1}", 0.12, 1.00, 0.09, 0.52, unit="frac") for i in range(Z)]
+    u_trim = [P.mv(f"u_trim_{i + 1}", -0.90, 0.90, 0.12, 0.00, unit="frac") for i in range(Z)]
 
-    T_amb = P.load("T_amb", 31.0, 22.0, 41.0, measured=True)
-    q_occ = P.load("q_occ", 1.00, 0.68, 1.38)
+    T_amb = P.load("T_amb", 31.0, 22.0, 41.0, measured=True, unit="degC")
+    q_occ = P.load("q_occ", 1.00, 0.68, 1.38, unit="1")
     ua_f = P.param("ua_f", 1.00, 0.82, 1.18)
 
     T_sup = P.state("T_sup", 7.8, lo=1.5, hi=22.0, scale=2.0)
@@ -458,14 +458,14 @@ def _build_thermal_net(n_zones: int, topology: str) -> Plant:
         q_trims.append(q_tr)
         P.der(T_zone[i], (q_ext - q_cool - q_tr + exch[i] + 0.28 * (T_amb - T_zone[i])) / 7.5)
 
-    P.out("P_hdr", P_hdr, range=(0.50, 7.20), band=0.45, track=True, target=(1.60, 4.60), lo=0.80, hi=6.20, trip=(0.30, 8.80))
+    P.out("P_hdr", P_hdr, range=(0.50, 7.20), band=0.45, track=True, target=(1.60, 4.60), lo=0.80, hi=6.20, trip=(0.30, 8.80), unit="bar")
     for i in range(Z):
         k = i + 1
-        P.out(f"T_zone_{k}", T_zone[i], range=(15.0, 35.0), band=0.80, track=True, target=(19.5, 26.5), lo=17.5, hi=29.0, trip=(13.5, 36.0))
-        P.out(f"Q_trim_{k}", q_trims[i] + 0.15 * (T_zone[i] - 22.5), range=(-6.0, 6.0), band=0.75, track=True, target=(-2.5, 2.5), lo=-5.0, hi=5.0)
-    P.out("T_sup", T_sup, range=(2.0, 19.0), band=0.80, lo=4.0, hi=14.5, trip=(2.0, 19.5))
-    P.out("E_tes", E_tes, range=(5.0, 96.0), band=6.0, lo=15.0, hi=88.0, trip=(4.0, 97.5))
-    P.out("T_amb_m", T_amb, range=(18.0, 45.0), band=3.0, dv=True)
+        P.out(f"T_zone_{k}", T_zone[i], range=(15.0, 35.0), band=0.80, track=True, target=(19.5, 26.5), lo=17.5, hi=29.0, trip=(13.5, 36.0), unit="degC")
+        P.out(f"Q_trim_{k}", q_trims[i] + 0.15 * (T_zone[i] - 22.5), range=(-6.0, 6.0), band=0.75, track=True, target=(-2.5, 2.5), lo=-5.0, hi=5.0, unit="kW")
+    P.out("T_sup", T_sup, range=(2.0, 19.0), band=0.80, lo=4.0, hi=14.5, trip=(2.0, 19.5), unit="degC")
+    P.out("E_tes", E_tes, range=(5.0, 96.0), band=6.0, lo=15.0, hi=88.0, trip=(4.0, 97.5), unit="%")
+    P.out("T_amb_m", T_amb, range=(18.0, 45.0), band=3.0, dv=True, unit="degC")
     return P
 
 
@@ -475,12 +475,12 @@ def _build_header_buffer_net(n_zones: int, topology: str) -> Plant:
     edges = _topology_edges(Z, topology)
     P = Plant(f"comp_header_{topology}_{Z}z", dt=15.0, time_unit=60.0, substeps=4, refresh=True)
 
-    u_hdr = P.mv("u_hdr", 0.12, 1.00, 0.08, 0.46)
-    u_in = [P.mv(f"u_in_{i + 1}", 0.08, 1.00, 0.09, 0.44) for i in range(Z)]
-    u_out = [P.mv(f"u_out_{i + 1}", 0.08, 1.00, 0.09, 0.48) for i in range(Z)]
+    u_hdr = P.mv("u_hdr", 0.12, 1.00, 0.08, 0.46, unit="frac")
+    u_in = [P.mv(f"u_in_{i + 1}", 0.08, 1.00, 0.09, 0.44, unit="frac") for i in range(Z)]
+    u_out = [P.mv(f"u_out_{i + 1}", 0.08, 1.00, 0.09, 0.48, unit="frac") for i in range(Z)]
 
-    P_feed = P.load("P_feed", 4.8, 3.4, 6.2, measured=True)
-    d_dem = P.load("d_dem", 1.00, 0.76, 1.24)
+    P_feed = P.load("P_feed", 4.8, 3.4, 6.2, measured=True, unit="bar")
+    d_dem = P.load("d_dem", 1.00, 0.76, 1.24, unit="1")
     cv_f = P.param("cv_f", 1.00, 0.86, 1.16)
 
     P_hdr = P.state("P_hdr", 3.6, lo=0.5, hi=8.5, scale=0.8)
@@ -500,12 +500,12 @@ def _build_header_buffer_net(n_zones: int, topology: str) -> Plant:
         f_outs.append(f_out)
         P.der(L_tk[i], (f_ins[i] - f_out) * 5.0 + exch[i] - 0.035 * (L_tk[i] - 50.0))
 
-    P.out("P_hdr", P_hdr, range=(0.8, 7.5), band=0.35, track=True, target=(2.4, 5.0), lo=1.4, hi=6.4, trip=(0.6, 8.0))
+    P.out("P_hdr", P_hdr, range=(0.8, 7.5), band=0.35, track=True, target=(2.4, 5.0), lo=1.4, hi=6.4, trip=(0.6, 8.0), unit="bar")
     for i in range(Z):
         k = i + 1
-        P.out(f"L_tk_{k}", L_tk[i], range=(8.0, 92.0), band=4.0, track=True, target=(32.0, 68.0), lo=20.0, hi=80.0, trip=(6.0, 94.0))
-        P.out(f"F_out_{k}", f_outs[i], range=(0.2, 4.5), band=0.22, track=True, target=(0.85, 1.85), lo=0.35, hi=3.8)
-    P.out("P_feed_m", P_feed, range=(2.5, 7.0), band=0.5, dv=True)
+        P.out(f"L_tk_{k}", L_tk[i], range=(8.0, 92.0), band=4.0, track=True, target=(32.0, 68.0), lo=20.0, hi=80.0, trip=(6.0, 94.0), unit="%")
+        P.out(f"F_out_{k}", f_outs[i], range=(0.2, 4.5), band=0.22, track=True, target=(0.85, 1.85), lo=0.35, hi=3.8, unit="m3/min")
+    P.out("P_feed_m", P_feed, range=(2.5, 7.0), band=0.5, dv=True, unit="bar")
     return P
 
 
@@ -515,12 +515,12 @@ def _build_hx_recycle_net(n_zones: int, topology: str) -> Plant:
     edges = _topology_edges(Z, topology)
     P = Plant(f"comp_hx_recycle_{topology}_{Z}z", dt=15.0, time_unit=60.0, substeps=4, refresh=True)
 
-    u_hdr = P.mv("u_hdr", 0.18, 1.00, 0.08, 0.56)
-    u_util = [P.mv(f"u_util_{i + 1}", 0.08, 1.00, 0.09, 0.45) for i in range(Z)]
-    u_byp = [P.mv(f"u_byp_{i + 1}", 0.04, 0.96, 0.10, 0.54) for i in range(Z)]
+    u_hdr = P.mv("u_hdr", 0.18, 1.00, 0.08, 0.56, unit="frac")
+    u_util = [P.mv(f"u_util_{i + 1}", 0.08, 1.00, 0.09, 0.45, unit="frac") for i in range(Z)]
+    u_byp = [P.mv(f"u_byp_{i + 1}", 0.04, 0.96, 0.10, 0.54, unit="frac") for i in range(Z)]
 
-    T_feed = P.load("T_feed", 142.0, 126.0, 158.0, measured=True)
-    f_load = P.load("f_load", 1.00, 0.78, 1.22)
+    T_feed = P.load("T_feed", 142.0, 126.0, 158.0, measured=True, unit="degC")
+    f_load = P.load("f_load", 1.00, 0.78, 1.22, unit="1")
     ua_f = P.param("ua_f", 1.00, 0.84, 1.16)  # fouling conductance factor
 
     T_rec = P.state("T_rec", 82.0, lo=40.0, hi=160.0, scale=12.0)
@@ -548,13 +548,13 @@ def _build_hx_recycle_net(n_zones: int, topology: str) -> Plant:
     T_out_avg = sum(T_outs[1:], T_outs[0]) / float(Z)
     P.der(T_rec, (T_out_avg - T_rec) / 5.5)
 
-    P.out("P_util", P_util, range=(0.5, 7.0), band=0.40, track=True, target=(1.7, 3.8), lo=0.8, hi=5.8, trip=(0.3, 8.2))
+    P.out("P_util", P_util, range=(0.5, 7.0), band=0.40, track=True, target=(1.7, 3.8), lo=0.8, hi=5.8, trip=(0.3, 8.2), unit="bar")
     for i in range(Z):
         k = i + 1
-        P.out(f"T_out_{k}", T_outs[i], range=(45.0, 145.0), band=2.2, track=True, target=(78.0, 88.0), lo=55.0, hi=125.0, trip=(40.0, 148.0))
-        P.out(f"T_sh_{k}", T_sh[i], range=(25.0, 120.0), band=2.0, track=True, target=(49.0, 57.0), lo=30.0, hi=96.0, trip=(22.0, 124.0))
-    P.out("T_rec", T_rec, range=(45.0, 145.0), band=2.8, lo=56.0, hi=120.0, trip=(42.0, 146.0))
-    P.out("T_feed_m", T_feed, range=(110.0, 170.0), band=4.0, dv=True)
+        P.out(f"T_out_{k}", T_outs[i], range=(45.0, 145.0), band=2.2, track=True, target=(78.0, 88.0), lo=55.0, hi=125.0, trip=(40.0, 148.0), unit="degC")
+        P.out(f"T_sh_{k}", T_sh[i], range=(25.0, 120.0), band=2.0, track=True, target=(49.0, 57.0), lo=30.0, hi=96.0, trip=(22.0, 124.0), unit="degC")
+    P.out("T_rec", T_rec, range=(45.0, 145.0), band=2.8, lo=56.0, hi=120.0, trip=(42.0, 146.0), unit="degC")
+    P.out("T_feed_m", T_feed, range=(110.0, 170.0), band=4.0, dv=True, unit="degC")
     return P
 
 
@@ -564,12 +564,12 @@ def _build_parallel_utility_net(n_zones: int, topology: str) -> Plant:
     edges = _topology_edges(Z, topology)
     P = Plant(f"comp_parallel_utility_{topology}_{Z}z", dt=5.0, time_unit=60.0, substeps=4, refresh=True)
 
-    u_let = P.mv("u_let", 0.08, 0.96, 0.09, 0.50)
-    u_spd = [P.mv(f"u_spd_{i + 1}", 0.22, 1.00, 0.08, 0.60) for i in range(Z)]
-    u_rec = [P.mv(f"u_rec_{i + 1}", 0.05, 0.95, 0.11, 0.45) for i in range(Z)]
+    u_let = P.mv("u_let", 0.08, 0.96, 0.09, 0.50, unit="frac")
+    u_spd = [P.mv(f"u_spd_{i + 1}", 0.22, 1.00, 0.08, 0.60, unit="frac") for i in range(Z)]
+    u_rec = [P.mv(f"u_rec_{i + 1}", 0.05, 0.95, 0.11, 0.45, unit="frac") for i in range(Z)]
 
-    F_dem = P.load("F_dem", 1.00, 0.72, 1.28, measured=True)
-    T_suc = P.load("T_suc", 28.0, 18.0, 40.0)
+    F_dem = P.load("F_dem", 1.00, 0.72, 1.28, measured=True, unit="1")
+    T_suc = P.load("T_suc", 28.0, 18.0, 40.0, unit="degC")
     eff_f = P.param("eff_f", 1.00, 0.86, 1.14)
 
     P_hdr = P.state("P_hdr", 6.2, lo=1.5, hi=12.5, scale=1.2)
@@ -602,16 +602,16 @@ def _build_parallel_utility_net(n_zones: int, topology: str) -> Plant:
     P.der(P_hdr, (f_net_sum - f_out) / (1.8 * float(Z)))
     P.der(T_bus, (heat_sum / float(Z) - 0.26 * (T_bus - T_suc)) / 4.5)
 
-    P.out("P_hdr", P_hdr, range=(2.0, 11.5), band=0.35, track=True, target=(4.8, 7.6), lo=3.0, hi=9.8, trip=(1.8, 11.8))
+    P.out("P_hdr", P_hdr, range=(2.0, 11.5), band=0.35, track=True, target=(4.8, 7.6), lo=3.0, hi=9.8, trip=(1.8, 11.8), unit="bar")
     for i in range(Z):
         k = i + 1
-        P.out(f"F_net_{k}", f_nets[i], range=(0.2, 4.8), band=0.22, track=True, target=(1.35, 2.20), lo=0.45, hi=4.2)
-        P.out(f"F_rec_{k}", f_recs[i], range=(0.0, 1.6), band=0.12, track=True, target=(0.35, 0.85), lo=0.10, hi=1.35)
+        P.out(f"F_net_{k}", f_nets[i], range=(0.2, 4.8), band=0.22, track=True, target=(1.35, 2.20), lo=0.45, hi=4.2, unit="m3/min")
+        P.out(f"F_rec_{k}", f_recs[i], range=(0.0, 1.6), band=0.12, track=True, target=(0.35, 0.85), lo=0.10, hi=1.35, unit="m3/min")
     for i in range(Z):
         k = i + 1
-        P.out(f"SM_{k}", surge_margins[i], range=(-0.5, 4.5), band=0.22, lo=0.18, hi=3.8, trip=(0.02, INF))
-    P.out("T_bus", T_bus, range=(30.0, 110.0), band=3.5, lo=36.0, hi=92.0, trip=(25.0, 110.0))
-    P.out("F_dem_m", F_dem, range=(0.5, 1.5), band=0.12, dv=True)
+        P.out(f"SM_{k}", surge_margins[i], range=(-0.5, 4.5), band=0.22, lo=0.18, hi=3.8, trip=(0.02, INF), unit="m3/min")
+    P.out("T_bus", T_bus, range=(30.0, 110.0), band=3.5, lo=36.0, hi=92.0, trip=(25.0, 110.0), unit="degC")
+    P.out("F_dem_m", F_dem, range=(0.5, 1.5), band=0.12, dv=True, unit="1")
     return P
 
 
@@ -627,12 +627,12 @@ def _build_quality_inventory_net(n_zones: int, topology: str) -> Plant:
     edges = _topology_edges(Z, topology)
     P = Plant(f"comp_quality_inv_{topology}_{Z}z", dt=20.0, time_unit=60.0, substeps=4, refresh=True)
 
-    u_draw = P.mv("u_draw", 0.12, 0.96, 0.08, 0.52)
-    u_hi = [P.mv(f"u_hi_{i + 1}", 0.06, 0.96, 0.09, 0.48) for i in range(Z)]
-    u_lo = [P.mv(f"u_lo_{i + 1}", 0.06, 0.96, 0.09, 0.48) for i in range(Z)]
+    u_draw = P.mv("u_draw", 0.12, 0.96, 0.08, 0.52, unit="frac")
+    u_hi = [P.mv(f"u_hi_{i + 1}", 0.06, 0.96, 0.09, 0.48, unit="frac") for i in range(Z)]
+    u_lo = [P.mv(f"u_lo_{i + 1}", 0.06, 0.96, 0.09, 0.48, unit="frac") for i in range(Z)]
 
-    C_feed = P.load("C_feed", 0.28, 0.16, 0.40, measured=True)
-    d_pull = P.load("d_pull", 1.00, 0.78, 1.22)
+    C_feed = P.load("C_feed", 0.28, 0.16, 0.40, measured=True, unit="frac")
+    d_pull = P.load("d_pull", 1.00, 0.78, 1.22, unit="1")
     k_mix = P.param("k_mix", 1.00, 0.86, 1.14)
 
     P_blend = P.state("P_blend", 3.5, lo=0.6, hi=8.0, scale=0.8)
@@ -655,12 +655,12 @@ def _build_quality_inventory_net(n_zones: int, topology: str) -> Plant:
         P.der(H_tk[i], q_in - q_out + dh_int[i] - 0.03 * (H_tk[i] - 52.0))
         P.der(C_tk[i], (q_in * (c_in - C_tk[i]) + dc_num_int[i]) / h_safe)
 
-    P.out("P_blend", P_blend, range=(0.8, 7.2), band=0.35, track=True, target=(2.2, 4.8), lo=1.3, hi=6.4, trip=(0.6, 7.8))
+    P.out("P_blend", P_blend, range=(0.8, 7.2), band=0.35, track=True, target=(2.2, 4.8), lo=1.3, hi=6.4, trip=(0.6, 7.8), unit="bar")
     for i in range(Z):
         k = i + 1
-        P.out(f"H_tk_{k}", H_tk[i], range=(10.0, 90.0), band=4.0, track=True, target=(34.0, 68.0), lo=22.0, hi=80.0, trip=(8.0, 92.0))
-        P.out(f"C_tk_{k}", C_tk[i], range=(0.15, 0.95), band=0.035, track=True, target=(0.48, 0.76), lo=0.30, hi=0.88, trip=(0.12, 0.96))
-    P.out("C_feed_m", C_feed, range=(0.10, 0.50), band=0.05, dv=True)
+        P.out(f"H_tk_{k}", H_tk[i], range=(10.0, 90.0), band=4.0, track=True, target=(34.0, 68.0), lo=22.0, hi=80.0, trip=(8.0, 92.0), unit="%")
+        P.out(f"C_tk_{k}", C_tk[i], range=(0.15, 0.95), band=0.035, track=True, target=(0.48, 0.76), lo=0.30, hi=0.88, trip=(0.12, 0.96), unit="frac")
+    P.out("C_feed_m", C_feed, range=(0.10, 0.50), band=0.05, dv=True, unit="frac")
     return P
 
 

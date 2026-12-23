@@ -34,19 +34,19 @@ def build_district_cooling_net(n_zones: int, name: str | None = None) -> Plant:
     P = Plant(plant_name, dt=20.0, time_unit=60.0, substeps=4, refresh=True)
 
     # ---- Manipulated variables (3*Z + 1: shared pump + per-zone chilled water, air fan, TES valve)
-    u_pump = P.mv("u_pump", 0.25, 1.00, 0.08, 0.62)  # shared central pump & chiller speed
+    u_pump = P.mv("u_pump", 0.25, 1.00, 0.08, 0.62, unit="frac")  # shared central pump & chiller speed
     u_chw = []
     u_air = []
     u_tes = []
     for i in range(Z):
         k = i + 1
-        u_chw.append(P.mv(f"u_chw_{k}", 0.12, 1.00, 0.09, 0.55))
-        u_air.append(P.mv(f"u_air_{k}", 0.18, 1.00, 0.09, 0.58))
-        u_tes.append(P.mv(f"u_tes_{k}", -0.90, 0.90, 0.14, 0.00))
+        u_chw.append(P.mv(f"u_chw_{k}", 0.12, 1.00, 0.09, 0.55, unit="frac"))
+        u_air.append(P.mv(f"u_air_{k}", 0.18, 1.00, 0.09, 0.58, unit="frac"))
+        u_tes.append(P.mv(f"u_tes_{k}", -0.90, 0.90, 0.14, 0.00, unit="frac"))
 
     # ---- Loads / disturbances (2: ambient temperature [measured] & solar/occupancy load factor)
-    T_amb = P.load("T_amb", 32.0, 24.0, 41.0, measured=True)   # outdoor dry-bulb temp, degC
-    q_occ = P.load("q_occ", 1.00, 0.65, 1.40)                  # building occupancy/solar load mult
+    T_amb = P.load("T_amb", 32.0, 24.0, 41.0, measured=True, unit="degC")   # outdoor dry-bulb temp, degC
+    q_occ = P.load("q_occ", 1.00, 0.65, 1.40, unit="1")                  # building occupancy/solar load mult
 
     # ---- Equipment & heat-transfer parameters (2)
     cop_f = P.param("cop_f", 1.00, 0.80, 1.18)                 # chiller effectiveness multiplier
@@ -126,20 +126,20 @@ def build_district_cooling_net(n_zones: int, name: str | None = None) -> Plant:
         P.der(T_zone[i], (q_ext_i - q_air_i - 0.50 * q_tes_i + q_adj_i + 0.35 * (T_amb - T_zone[i])) / 7.8)
 
     # ---- Measured outputs: tracked CVs (`3*Z + 1`, full-rank paired with MVs) + 3 shared safety zone CVs
-    P.out("P_hdr", P_hdr, range=(0.50, 7.50), band=0.45, track=True, target=(1.50, 4.80), lo=0.80, hi=6.20, trip=(0.35, 8.80))
+    P.out("P_hdr", P_hdr, range=(0.50, 7.50), band=0.45, track=True, target=(1.50, 4.80), lo=0.80, hi=6.20, trip=(0.35, 8.80), unit="bar")
     for i in range(Z):
         k = i + 1
-        P.out(f"T_zone_{k}", T_zone[i], range=(16.0, 34.0), band=0.80, track=True, target=(20.0, 26.5), lo=18.5, hi=28.5, trip=(14.5, 34.5))
-        P.out(f"T_coil_{k}", T_coil[i], range=(4.0, 26.0), band=1.00, track=True, target=(8.0, 19.5), lo=5.5, hi=21.5, trip=(2.5, 27.5))
+        P.out(f"T_zone_{k}", T_zone[i], range=(16.0, 34.0), band=0.80, track=True, target=(20.0, 26.5), lo=18.5, hi=28.5, trip=(14.5, 34.5), unit="degC")
+        P.out(f"T_coil_{k}", T_coil[i], range=(4.0, 26.0), band=1.00, track=True, target=(8.0, 19.5), lo=5.5, hi=21.5, trip=(2.5, 27.5), unit="degC")
         # Net local TES thermal dispatch readout (kW equiv), directly controllable via u_tes_k
         q_tes_meas = q_tes_effs[i] + 0.12 * (T_coil[i] - 12.0)
-        P.out(f"Q_tes_{k}", q_tes_meas, range=(-6.5, 6.5), band=0.80, track=True, target=(-3.0, 3.0), lo=-5.5, hi=5.5)
+        P.out(f"Q_tes_{k}", q_tes_meas, range=(-6.5, 6.5), band=0.80, track=True, target=(-3.0, 3.0), lo=-5.5, hi=5.5, unit="kW")
 
     # Shared bottleneck zone CVs with real physical shutdown trips
-    P.out("T_sup", T_sup, range=(2.0, 19.0), band=0.80, lo=4.0, hi=14.0, trip=(2.2, 18.0))
-    P.out("E_tes", E_tes, range=(5.0, 96.0), band=6.0, lo=15.0, hi=88.0, trip=(4.0, 97.5))
-    P.out("W_pump", W_pump, range=(0.0, 32.0), band=2.5, lo=0.0, hi=22.0, trip=(-INF, 28.0))
-    P.out("T_amb_m", T_amb, range=(20.0, 45.0), band=3.0, dv=True)
+    P.out("T_sup", T_sup, range=(2.0, 19.0), band=0.80, lo=4.0, hi=14.0, trip=(2.2, 18.0), unit="degC")
+    P.out("E_tes", E_tes, range=(5.0, 96.0), band=6.0, lo=15.0, hi=88.0, trip=(4.0, 97.5), unit="%")
+    P.out("W_pump", W_pump, range=(0.0, 32.0), band=2.5, lo=0.0, hi=22.0, trip=(-INF, 28.0), unit="kW")
+    P.out("T_amb_m", T_amb, range=(20.0, 45.0), band=3.0, dv=True, unit="degC")
     return P
 
 

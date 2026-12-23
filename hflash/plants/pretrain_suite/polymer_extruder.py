@@ -47,14 +47,14 @@ def polymer_extruder():
     P = Plant('polymer_extruder', dt=5.0, time_unit=1.0, substeps=4, refresh=True)
 
     # ---- Manipulated variables (4)
-    N_scr = P.mv('N_screw', 60.0, 320.0, 18.0, 180.0)     # screw rotation speed, rpm
-    F_feed = P.mv('F_feed', 1.20, 5.40, 0.35, 3.00)       # starve-fed resin rate, kg/min
-    Q_z1 = P.mv('Q_z1', -12.0, 32.0, 3.0, 10.0)           # zone-1 barrel heating/cooling duty, kW
-    Q_z2 = P.mv('Q_z2', -12.0, 32.0, 3.0, 6.0)            # zone-2/die heating/cooling duty, kW
+    N_scr = P.mv('N_screw', 60.0, 320.0, 18.0, 180.0, unit='rpm')     # screw rotation speed, rpm
+    F_feed = P.mv('F_feed', 1.20, 5.40, 0.35, 3.00, unit='kg/min')       # starve-fed resin rate, kg/min
+    Q_z1 = P.mv('Q_z1', -12.0, 32.0, 3.0, 10.0, unit='kW')           # zone-1 barrel heating/cooling duty, kW
+    Q_z2 = P.mv('Q_z2', -12.0, 32.0, 3.0, 6.0, unit='kW')            # zone-2/die heating/cooling duty, kW
 
     # ---- Loads / disturbances (2)
-    visc_in = P.load('visc_in', 1.00, 0.72, 1.32, measured=True)  # feed resin viscosity grade
-    c_init = P.load('c_init', 1.00, 0.65, 1.45)                   # initiator concentration drift
+    visc_in = P.load('visc_in', 1.00, 0.72, 1.32, measured=True, unit='1')  # feed resin viscosity grade
+    c_init = P.load('c_init', 1.00, 0.65, 1.45, unit='1')                   # initiator concentration drift
 
     # ---- Equipment & kinetic parameters (3)
     k_visc = P.param('k_visc', 1.0, 0.84, 1.18)           # baseline melt viscosity factor
@@ -117,15 +117,15 @@ def polymer_extruder():
 
     # ---- Outputs & safety interlocks (7 non-dv CVs + 1 DV = 8 outputs)
     P.out('T_m2', T_m2, range=(440.0, 545.0), band=1.5, track=True, target=(460.0, 512.0),
-          lo=448.0, hi=526.0, trip=(430.0, 538.0))
+          lo=448.0, hi=526.0, trip=(430.0, 538.0), unit='K')
     P.out('P_die', P_die, range=(30.0, 215.0), band=3.0, track=True, target=(70.0, 155.0),
-          lo=45.0, hi=180.0, trip=(18.0, 205.0))
+          lo=45.0, hi=180.0, trip=(18.0, 205.0), unit='bar')
     P.out('Mw_n', Mw_n, range=(0.40, 1.05), band=0.015, track=True, target=(0.62, 0.92),
-          lo=0.48, hi=1.00)
+          lo=0.48, hi=1.00, unit='1')
     P.out('T_m1', T_m1, range=(415.0, 530.0), band=1.5, track=True, target=(445.0, 492.0),
-          lo=425.0, hi=515.0)
-    P.out('tau_trq', tau_trq, range=(10.0, 120.0), band=2.0, hi=95.0, trip=(-INF, 114.0))
-    P.out('F_die', F_die, range=(0.8, 6.0), band=0.12)
-    P.out('T_b2', T_b2, range=(420.0, 560.0), band=2.0, hi=545.0)
-    P.out('visc_in', visc_in, range=(0.68, 1.36), band=0.02, dv=True)
+          lo=425.0, hi=515.0, unit='K')
+    P.out('tau_trq', tau_trq, range=(10.0, 120.0), band=2.0, hi=95.0, trip=(-INF, 114.0), unit='%')
+    P.out('F_die', F_die, range=(0.8, 6.0), band=0.12, unit='kg/min')
+    P.out('T_b2', T_b2, range=(420.0, 560.0), band=2.0, hi=545.0, unit='K')
+    P.out('visc_in', visc_in, range=(0.68, 1.36), band=0.02, dv=True, unit='1')
     return P

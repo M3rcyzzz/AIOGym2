@@ -58,15 +58,15 @@ def microgrid_bess_hx():
     P = Plant('microgrid_bess_hx', dt=5.0, time_unit=1.0, substeps=4, refresh=True)
 
     # ---- Manipulated variables (5)
-    P_bess = P.mv('P_bess', -220.0, 220.0, 35.0, 45.0)    # BESS active power (+discharge/-charge), kW
-    u_chp = P.mv('u_chp', 0.15, 1.00, 0.08, 0.58)         # CHP fuel throttle command
-    u_boil = P.mv('u_boil', 0.00, 1.00, 0.10, 0.35)       # auxiliary thermal heater duty
-    u_cool = P.mv('u_cool', 0.15, 1.00, 0.10, 0.50)       # BESS liquid cooling pump speed
-    P_grid = P.mv('P_grid', -80.0, 360.0, 30.0, 85.0)     # grid tie-line import power, kW
+    P_bess = P.mv('P_bess', -220.0, 220.0, 35.0, 45.0, unit='kW')    # BESS active power (+discharge/-charge), kW
+    u_chp = P.mv('u_chp', 0.15, 1.00, 0.08, 0.58, unit='frac')         # CHP fuel throttle command
+    u_boil = P.mv('u_boil', 0.00, 1.00, 0.10, 0.35, unit='frac')       # auxiliary thermal heater duty
+    u_cool = P.mv('u_cool', 0.15, 1.00, 0.10, 0.50, unit='frac')       # BESS liquid cooling pump speed
+    P_grid = P.mv('P_grid', -80.0, 360.0, 30.0, 85.0, unit='kW')     # grid tie-line import power, kW
 
     # ---- Loads / disturbances (2)
-    P_load = P.load('P_load', 370.0, 180.0, 560.0, measured=True)  # net electric demand (load - PV), kW
-    Q_th_d = P.load('Q_th_load', 235.0, 120.0, 360.0)              # facility heating demand, kW
+    P_load = P.load('P_load', 370.0, 180.0, 560.0, measured=True, unit='kW')  # net electric demand (load - PV), kW
+    Q_th_d = P.load('Q_th_load', 235.0, 120.0, 360.0, unit='kW')              # facility heating demand, kW
 
     # ---- Equipment & aging parameters (3)
     r_bat = P.param('r_bat_fac', 1.0, 0.85, 1.35)         # BESS ESR aging multiplier
@@ -120,19 +120,19 @@ def microgrid_bess_hx():
 
     # ---- Outputs & safety interlocks (8 non-dv CVs + 1 DV = 9 outputs)
     P.out('df_Hz', df_Hz, range=(-1.6, 1.6), band=0.05, track=True, target=(-0.25, 0.25),
-          lo=-0.50, hi=0.50, trip=(-1.65, 1.65))
+          lo=-0.50, hi=0.50, trip=(-1.65, 1.65), unit='Hz')
     P.out('SOC', SOC, range=(0.08, 0.96), band=0.015, track=True, target=(0.30, 0.80),
-          lo=0.18, hi=0.88, trip=(0.08, 0.96))
+          lo=0.18, hi=0.88, trip=(0.08, 0.96), unit='frac')
     P.out('T_cell', T_cell, range=(10.0, 58.0), band=0.6, track=True, target=(22.0, 38.0),
-          lo=16.0, hi=45.0, trip=(6.0, 56.0))
+          lo=16.0, hi=45.0, trip=(6.0, 56.0), unit='degC')
     P.out('T_th_s', T_th_s, range=(50.0, 102.0), band=1.0, track=True, target=(66.0, 88.0),
-          lo=58.0, hi=94.0, trip=(42.0, 106.0))
+          lo=58.0, hi=94.0, trip=(42.0, 106.0), unit='degC')
     P.out('P_chp', P_chp, range=(50.0, 440.0), band=6.0, track=True, target=(140.0, 350.0),
-          lo=75.0, hi=405.0)
-    P.out('T_th_r', T_th_r, range=(42.0, 92.0), band=1.0, lo=48.0, hi=84.0)
-    P.out('P_loss', P_ohmic_kW, range=(0.0, 35.0), band=0.5, hi=22.0)
-    P.out('T_chp_x', T_chp_x, range=(90.0, 420.0), band=4.0, hi=370.0)
-    P.out('P_load', P_load, range=(160.0, 580.0), band=8.0, dv=True)
+          lo=75.0, hi=405.0, unit='kW')
+    P.out('T_th_r', T_th_r, range=(42.0, 92.0), band=1.0, lo=48.0, hi=84.0, unit='degC')
+    P.out('P_loss', P_ohmic_kW, range=(0.0, 35.0), band=0.5, hi=22.0, unit='kW')
+    P.out('T_chp_x', T_chp_x, range=(90.0, 420.0), band=4.0, hi=370.0, unit='degC')
+    P.out('P_load', P_load, range=(160.0, 580.0), band=8.0, dv=True, unit='kW')
     return P
 
 

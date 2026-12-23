@@ -39,14 +39,14 @@ def mixing_tank_cascade():
     # T_coil_nom = 333.0 + 48487.83 / 42.0 = 1487.47 -> scale UA_COIL higher (420 kJ/min K) -> T_coil = 448.45 K
 
     # ---- Manipulated variables (4: regulatory flow SPs in m3/h + steam duty in kW)
-    F_hot_sp = P.mv('F_hot_sp', 1.5, 18.0, 0.9, 7.0)
-    F_cold_sp = P.mv('F_cold_sp', 1.5, 30.0, 1.5, 13.0)
-    F_out_sp = P.mv('F_out_sp', 4.0, 32.0, 1.5, 20.0)
-    Q_coil = P.mv('Q_coil', 100.0, 1600.0, 70.0, 808.13)
+    F_hot_sp = P.mv('F_hot_sp', 1.5, 18.0, 0.9, 7.0, unit='m3/h')
+    F_cold_sp = P.mv('F_cold_sp', 1.5, 30.0, 1.5, 13.0, unit='m3/h')
+    F_out_sp = P.mv('F_out_sp', 4.0, 32.0, 1.5, 20.0, unit='m3/h')
+    Q_coil = P.mv('Q_coil', 100.0, 1600.0, 70.0, 808.13, unit='kW')
 
     # ---- Loads / disturbances (2)
-    P_hdr = P.load('P_hdr', 1.00, 0.55, 1.25, measured=True)  # cold supply header pressure ratio
-    T_cold_in = P.load('T_cold_in', 293.0, 286.0, 301.0)      # cold inlet temperature, K
+    P_hdr = P.load('P_hdr', 1.00, 0.55, 1.25, measured=True, unit='1')  # cold supply header pressure ratio
+    T_cold_in = P.load('T_cold_in', 293.0, 286.0, 301.0, unit='K')      # cold inlet temperature, K
 
     # ---- Parameters (2)
     ua_c = P.param('ua_c', 1.0, 0.80, 1.15)                   # coil fouling factor
@@ -86,11 +86,11 @@ def mixing_tank_cascade():
     hdr_margin = f_cold_cap - f_cold
 
     # ---- Outputs & safety interlocks (5 CVs + 1 measured DV = 6; 4 tracked for 4 MVs)
-    P.out('T_m', T_m, range=(305.0, 360.0), band=0.8, track=True, target=(324.0, 342.0))
-    P.out('C_s', C_s, range=(8.0, 40.0), band=0.6, track=True, target=(16.0, 26.0))
-    P.out('F_out', f_out_eff, range=(4.0, 32.0), band=0.4, track=True, target=(15.0, 24.0))
+    P.out('T_m', T_m, range=(305.0, 360.0), band=0.8, track=True, target=(324.0, 342.0), unit='K')
+    P.out('C_s', C_s, range=(8.0, 40.0), band=0.6, track=True, target=(16.0, 26.0), unit='kg/m3')
+    P.out('F_out', f_out_eff, range=(4.0, 32.0), band=0.4, track=True, target=(15.0, 24.0), unit='m3/h')
     P.out('L', L, range=(0.15, 3.10), band=0.06, track=True, target=(1.40, 1.80),
-          lo=1.25, hi=1.95, trip=(0.25, 2.95))
-    P.out('hdr_margin', hdr_margin, range=(-2.0, 24.0), band=0.5, lo=0.2, hi=24.0)
-    P.out('P_hdr', P_hdr, range=(0.20, 1.30), band=0.10, dv=True)
+          lo=1.25, hi=1.95, trip=(0.25, 2.95), unit='m')
+    P.out('hdr_margin', hdr_margin, range=(-2.0, 24.0), band=0.5, lo=0.2, hi=24.0, unit='m3/h')
+    P.out('P_hdr', P_hdr, range=(0.20, 1.30), band=0.10, dv=True, unit='1')
     return P

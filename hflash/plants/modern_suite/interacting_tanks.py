@@ -89,14 +89,14 @@ def interacting_tanks():
     P = Plant('interacting_tanks', dt=30.0, time_unit=60.0, substeps=4, refresh=True)
 
     # ---- Manipulated variables (4)
-    u1 = P.mv('u1_in', 0.05, 1.00, 0.08, 0.55)              # supply valve to Tank 1
-    u2 = P.mv('u2_in', 0.05, 1.00, 0.08, 0.55)              # supply valve to Tank 2
-    u3 = P.mv('u3_xfer', 0.05, 1.00, 0.08, 0.55)            # pumped transfer valve Tank 1 -> 3
-    u4 = P.mv('u4_del', 0.05, 1.00, 0.08, 0.55)             # main delivery pump valve Tank 4
+    u1 = P.mv('u1_in', 0.05, 1.00, 0.08, 0.55, unit='frac')              # supply valve to Tank 1
+    u2 = P.mv('u2_in', 0.05, 1.00, 0.08, 0.55, unit='frac')              # supply valve to Tank 2
+    u3 = P.mv('u3_xfer', 0.05, 1.00, 0.08, 0.55, unit='frac')            # pumped transfer valve Tank 1 -> 3
+    u4 = P.mv('u4_del', 0.05, 1.00, 0.08, 0.55, unit='frac')             # main delivery pump valve Tank 4
 
     # ---- Loads / disturbances (2)
-    P_sup = P.load('P_sup', 195.0, 132.0, 225.0, measured=True)  # upstream supply header, kPa
-    P_out = P.load('P_out', 130.0, 112.0, 152.0)                 # downstream backpressure, kPa
+    P_sup = P.load('P_sup', 195.0, 132.0, 225.0, measured=True, unit='kPa')  # upstream supply header, kPa
+    P_out = P.load('P_out', 130.0, 112.0, 152.0, unit='kPa')                 # downstream backpressure, kPa
 
     # ---- Equipment & hydraulic parameters (3)
     p_head = P.param('pump_head', 1.0, 0.85, 1.10)          # pump impeller head factor
@@ -144,14 +144,14 @@ def interacting_tanks():
 
     # ---- Outputs & safety interlocks (overflow & pump cavitation run-dry trips)
     P.out('h1', h1, range=(0.3, 3.7), band=0.05, track=True, target=(1.1, 2.9),
-          lo=0.6, hi=3.3, trip=(0.15, 3.85))
+          lo=0.6, hi=3.3, trip=(0.15, 3.85), unit='m')
     P.out('h2', h2, range=(0.3, 3.7), band=0.05, track=True, target=(1.1, 2.9),
-          lo=0.6, hi=3.3, trip=(0.15, 3.85))
+          lo=0.6, hi=3.3, trip=(0.15, 3.85), unit='m')
     P.out('h3', h3, range=(0.3, 3.7), band=0.05, track=True, target=(1.1, 2.9),
-          lo=0.6, hi=3.3, trip=(0.15, 3.85))
+          lo=0.6, hi=3.3, trip=(0.15, 3.85), unit='m')
     P.out('Q_del', Q_del, range=(1.0, 4.2), band=0.05, track=True, target=(1.9, 3.3),
-          lo=1.3, hi=3.9)
-    P.out('h4', h4, range=(0.3, 3.7), band=0.05, lo=0.6, hi=3.3, trip=(0.15, 3.85))
-    P.out('P_hdr', P_hdr, range=(110.0, 225.0), band=2.0, lo=122.0)
-    P.out('P_sup', P_sup, range=(125.0, 230.0), band=2.0, dv=True)
+          lo=1.3, hi=3.9, unit='m3/min')
+    P.out('h4', h4, range=(0.3, 3.7), band=0.05, lo=0.6, hi=3.3, trip=(0.15, 3.85), unit='m')
+    P.out('P_hdr', P_hdr, range=(110.0, 225.0), band=2.0, lo=122.0, unit='kPa')
+    P.out('P_sup', P_sup, range=(125.0, 230.0), band=2.0, dv=True, unit='kPa')
     return P
