@@ -630,20 +630,28 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
 
     labels = notes["train_labels"]
     # Active 3-scale M.5 runs match longest-prefix entries with clean readable labels (show=True)
-    for active_name, expected_scale in (
-        ("m5_search_v4_large60m_s5001", "AIO M.5.60M (60M · Blackwell GPU)"),
-        ("AIO-M.5.25M.V4-Medium-s5001", "AIO M.5.25M (25M · RTX 5090)"),
-        ("AIO-M.5.8M.V4-Small-s5001", "AIO M.5.8M (8M · RTX 4090)"),
-        ("m5_search_v3_large60m_s5001", "AIO M.5.60M (60M · Blackwell GPU)"),
-        ("m5_search_v2_large60m_s5001", "AIO M.5.60M"),
-        ("AIO-M.5.25M.SearchDistill-V2-Medium-s5001", "AIO M.5.25M"),
-        ("AIO-M.5.8M.SearchDistill-V2-Small-s5001", "AIO M.5.8M"),
+    for active_name, expected_en, expected_zh in (
+        ("m5_search_v41_large60m_s5001", "AIO M.5.60M (60M · Blackwell GPU)", "AIO M.5.60M（60M · Blackwell GPU）"),
+        ("AIO-M.5.25M.V41-Medium-s5001", "AIO M.5.25M (25M · RTX 5090)", "AIO M.5.25M（25M · RTX 5090）"),
+        ("AIO-M.5.8M.V41-Small-s5001", "AIO M.5.8M (8M · RTX 4090)", "AIO M.5.8M（8M · RTX 4090）"),
+        ("m5_search_v4_large60m_s5001", "AIO M.5.60M (60M · Blackwell GPU · earlier run)", "AIO M.5.60M（60M · Blackwell GPU · 早期轮次）"),
+        ("AIO-M.5.25M.V4-Medium-s5001", "AIO M.5.25M (25M · RTX 5090 · earlier run)", "AIO M.5.25M（25M · RTX 5090 · 早期轮次）"),
+        ("AIO-M.5.8M.V4-Small-s5001", "AIO M.5.8M (8M · RTX 4090 · earlier run)", "AIO M.5.8M（8M · RTX 4090 · 早期轮次）"),
+        ("m5_search_v3_large60m_s5001", "AIO M.5.60M (60M · Blackwell GPU)", "AIO M.5.60M"),
+        ("m5_search_v2_large60m_s5001", "AIO M.5.60M", "AIO M.5.60M"),
+        ("AIO-M.5.25M.SearchDistill-V2-Medium-s5001", "AIO M.5.25M", "AIO M.5.25M"),
+        ("AIO-M.5.8M.SearchDistill-V2-Small-s5001", "AIO M.5.8M", "AIO M.5.8M"),
     ):
         hit_active = label_hit(active_name, labels)
         assert hit_active is not None
         assert hit_active.get("show") is True
-        assert expected_scale in hit_active["en"]
-        assert expected_scale.split(" (")[0] in hit_active["zh"]
+        assert expected_en in hit_active["en"]
+        assert expected_zh in hit_active["zh"]
+
+    # Ensure active V4.1 labels are distinct from previous V4 run labels
+    assert label_hit("m5_search_v41_large60m_s5001", labels)["en"] != label_hit("m5_search_v4_large60m_s5001", labels)["en"]
+    assert label_hit("AIO-M.5.25M.V41-Medium-s5001", labels)["en"] != label_hit("AIO-M.5.25M.V4-Medium-s5001", labels)["en"]
+    assert label_hit("AIO-M.5.8M.V41-Small-s5001", labels)["en"] != label_hit("AIO-M.5.8M.V4-Small-s5001", labels)["en"]
 
     # Retired M.4 runs match their prefixes and stay hidden (show=False)
     for retired_name in ("aio-m461m-hflash100-g4-main", "aio-m45-60m-g4-s871"):
