@@ -334,9 +334,13 @@ class SearchDistillConfig:
     diff_step_scales: tuple[float, ...] = (0.15, 0.35, 0.65)
     diff_policy_continuation: bool = False
 
-    # V4 Search & Distillation Upgrades (100% backward-compatible legacy defaults!)
+    # V4 / V4.1 / V4.2 Search & Distillation Upgrades (100% backward-compatible legacy defaults!)
     distill_target_mode: Literal["mixture", "best", "expected_target"] = "mixture"
     dense_chunk_len: int = 1
+    chunk_omega_decay: float = 0.92
+    full_horizon_hold: bool = False
+    calm_hold_zero_mixture: bool = False
+    diff_calm_guard: bool = False
     adaptive_horizon: bool = False
     max_adaptive_horizon: int = 144
     max_adaptive_diff_horizon: int = 136
@@ -438,6 +442,8 @@ class SearchDistillConfig:
             )
         if int(self.dense_chunk_len) < 1:
             raise ValueError(f"dense_chunk_len must be >= 1, got {self.dense_chunk_len!r}")
+        if not (0.0 < float(self.chunk_omega_decay) <= 1.0):
+            raise ValueError(f"chunk_omega_decay must be in (0, 1], got {self.chunk_omega_decay!r}")
         if int(self.max_adaptive_horizon) < 1:
             raise ValueError(f"max_adaptive_horizon must be >= 1, got {self.max_adaptive_horizon!r}")
         if int(self.max_adaptive_diff_horizon) < 1:
@@ -900,6 +906,9 @@ def _build_search_config(cfg: SearchDistillConfig, *, use_bf16: bool = False) ->
         "fast_fp32_clip": bool(getattr(cfg, "fast_fp32_clip", False)),
         "reuse_offset0_state": bool(getattr(cfg, "reuse_offset0_state", False)),
         "search_tail_refresh_mult": int(getattr(cfg, "search_tail_refresh_mult", 1)),
+        "full_horizon_hold": bool(getattr(cfg, "full_horizon_hold", False)),
+        "calm_hold_zero_mixture": bool(getattr(cfg, "calm_hold_zero_mixture", False)),
+        "diff_calm_guard": bool(getattr(cfg, "diff_calm_guard", False)),
     }
     try:
         accepted = {f.name for f in dc_fields(SearchConfig)}
@@ -2681,12 +2690,13 @@ class M5SearchDistillEngine:
                 has_auth_any = tick_active.any(dim=-1).to(dtype=torch.float32)  # (B_g,)
                 eff_conf = conf_t * decay_t * has_auth_any  # (B_g,)
 
-                # Normalized temporal chunk weights omega_tau = 0.92^tau (identical scale for M=1 & M=8/12!)
+                # Normalized temporal chunk weights omega_tau = chunk_omega_decay^tau (identical scale for M=1 & M>1!)
                 if m_g == 1:
                     w_tau_norm = tick_active.to(dtype=torch.float32)
                 else:
+                    omega_base = float(getattr(cfg, "chunk_omega_decay", 0.92))
                     omega_tau = torch.pow(
-                        torch.full((m_g,), 0.92, device=dev, dtype=torch.float32),
+                        torch.full((m_g,), omega_base, device=dev, dtype=torch.float32),
                         torch.arange(m_g, device=dev, dtype=torch.float32),
                     )
                     w_tau_raw = omega_tau[None, :] * tick_active.to(dtype=torch.float32)

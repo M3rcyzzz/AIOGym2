@@ -60,6 +60,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "streams, wired parity jitter, TF32); any explicit CLI flag overrides the preset"
         ),
     )
+    ap.add_argument(
+        "--v42-flagship",
+        action="store_true",
+        default=False,
+        help=(
+            "Enable full V4.2 Search-Distill flagship suite (all V4.1 EMA/stabilization/speed wins PLUS "
+            "Full-Horizon Hold strictly on Candidate 1, calm-hold zero-mixture concentration, "
+            "diff-proposal calm guard, soft top-3 'mixture' distillation at pure tau=0 M=1, and "
+            "chunk_omega_decay=0.40 when --dense-chunk-len > 1); any explicit CLI flag overrides the preset"
+        ),
+    )
 
     # Architecture (Blackwell G4 flagship defaults)
     ap.add_argument("--size", type=str, default="small", choices=tuple(M5_SIZES.keys()), help="M.5 model tier")
@@ -212,19 +223,43 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Roll frozen policy continuation mu_pi(j) inside belief-grad nominal causal rollout (default: False; --v4-flagship: True)",
     )
 
-    # V4 Search & Distillation Upgrades (all legacy defaults 100% backward-compatible; --v4-flagship enables full suite)
+    # V4 / V4.1 / V4.2 Search & Distillation Upgrades (all legacy defaults 100% backward-compatible)
     ap.add_argument(
         "--distill-target-mode",
         type=str,
         default=None,
         choices=("mixture", "best", "expected_target"),
-        help="Policy distillation target mode: legacy 'mixture', V4 zero-cancellation 'best', or 'expected_target' (default: 'mixture'; --v4-flagship: 'best')",
+        help="Policy distillation target mode: soft top-3 'mixture', V4.1 'best', or 'expected_target' (default: 'mixture'; --v4-flagship: 'best'; --v42-flagship: 'mixture')",
     )
     ap.add_argument(
         "--dense-chunk-len",
         type=int,
         default=None,
-        help="Winner mini-replay dense closed-loop trajectory chunk length M (default: 1; --v4-flagship: 8, scales to 12 on long_delay)",
+        help="Winner mini-replay dense closed-loop trajectory chunk length M (default: 1; --v4-flagship: 8, scales to 12 on long_delay; --v42-flagship: 1)",
+    )
+    ap.add_argument(
+        "--chunk-omega-decay",
+        type=float,
+        default=None,
+        help="Exponential temporal decay omega^tau across dense chunk ticks M > 1 (default: 0.92; --v4-flagship: 0.92; --v42-flagship: 0.40)",
+    )
+    ap.add_argument(
+        "--full-horizon-hold",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Evaluate side-by-side Full-Horizon Hold ('hold_full', Candidate 1, exec_len=h_roll_eff on non-blind, exec_len=1 on blind) and 1-Step Hold ('hold_1step', exec_len=1 then hand back to pi_old) at zero extra K cost while keeping pi_old continuation on active candidates (default: False; --v42-flagship: True)",
+    )
+    ap.add_argument(
+        "--calm-hold-zero-mixture",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Concentrate soft 'mixture' weights 100%% onto Candidate 1 (a=0) when Full-H Hold wins a calm plant or dominates the runner-up (default: False; --v42-flagship: True)",
+    )
+    ap.add_argument(
+        "--diff-calm-guard",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Guard diff_proposal against fabricating tail-drift counter-shoves on already-calm units while preserving active-error multi-knot search (default: False; --v42-flagship: True)",
     )
     ap.add_argument(
         "--adaptive-horizon",
@@ -441,12 +476,18 @@ def _parse_step_scales(raw: str) -> tuple[float, ...]:
     return tuple(vals)
 
 
+_UNSET = object()
+
+
 def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConfig:
     v4 = bool(getattr(args, "v4_flagship", False))
+    v42 = bool(getattr(args, "v42_flagship", False))
 
-    def _pick(val: object, legacy_def: object, v4_def: object) -> object:
+    def _pick(val: object, legacy_def: object, v4_def: object, v42_def: object = _UNSET) -> object:
         if val is not None:
             return val
+        if v42:
+            return v4_def if v42_def is _UNSET else v42_def
         return v4_def if v4 else legacy_def
 
     return SearchDistillConfig(
@@ -495,8 +536,12 @@ def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConf
         diff_n_grad_steps=int(args.diff_n_grad_steps),
         diff_step_scales=_parse_step_scales(args.diff_step_scales),
         diff_policy_continuation=bool(_pick(getattr(args, "diff_policy_continuation", None), False, True)),
-        distill_target_mode=str(_pick(getattr(args, "distill_target_mode", None), "mixture", "best")),  # type: ignore[arg-type]
-        dense_chunk_len=int(_pick(getattr(args, "dense_chunk_len", None), 1, 8)),
+        distill_target_mode=str(_pick(getattr(args, "distill_target_mode", None), "mixture", "best", "mixture")),  # type: ignore[arg-type]
+        dense_chunk_len=int(_pick(getattr(args, "dense_chunk_len", None), 1, 8, 1)),
+        chunk_omega_decay=float(_pick(getattr(args, "chunk_omega_decay", None), 0.92, 0.92, 0.40)),
+        full_horizon_hold=bool(_pick(getattr(args, "full_horizon_hold", None), False, False, True)),
+        calm_hold_zero_mixture=bool(_pick(getattr(args, "calm_hold_zero_mixture", None), False, False, True)),
+        diff_calm_guard=bool(_pick(getattr(args, "diff_calm_guard", None), False, False, True)),
         adaptive_horizon=bool(_pick(getattr(args, "adaptive_horizon", None), False, True)),
         max_adaptive_horizon=int(_pick(getattr(args, "max_adaptive_horizon", None), 144, 144)),
         max_adaptive_diff_horizon=int(_pick(getattr(args, "max_adaptive_diff_horizon", None), 136, 136)),
