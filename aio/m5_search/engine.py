@@ -3066,7 +3066,7 @@ class M5SearchDistillEngine:
                             acc_pi_revise_t = acc_pi_revise_t + loss_pi_revise_sub.detach().to(torch.float64)
                             acc_pi_t = acc_pi_t + loss_pi_revise_sub.detach().to(torch.float64)
 
-                    # 2. Tail-Only EMA Trust-Region Anchor on Branch P
+                    # 2. Tail-Only EMA Trust-Region Anchor on Branch P (starts directly at tau = 0 when `st_before_t0` available!)
                     loss_ema_sub: Optional[torch.Tensor] = None
                     if need_ema:
                         mu_p_all = (
@@ -3074,18 +3074,28 @@ class M5SearchDistillEngine:
                             if (m_p_g > 1 and mu_p_tail is not None)
                             else mu_root.unsqueeze(1)
                         )
-                        obs_ema_p = (
-                            _cat_obs_v2_time((pg.obs_pre_root, pg.obs_p_tail))
-                            if pg.obs_p_tail is not None
-                            else pg.obs_pre_root
-                        )
+                        if pg.st_before_t0 is not None:
+                            obs_root_1 = _slice_obs_v2_time(pg.obs_pre_root, pg.g_len, pg.g_len + 1)
+                            obs_ema_p = (
+                                _cat_obs_v2_time((obs_root_1, pg.obs_p_tail))
+                                if pg.obs_p_tail is not None
+                                else obs_root_1
+                            )
+                            ema_init_st = pg.st_before_t0.detach()
+                        else:
+                            obs_ema_p = (
+                                _cat_obs_v2_time((pg.obs_pre_root, pg.obs_p_tail))
+                                if pg.obs_p_tail is not None
+                                else pg.obs_pre_root
+                            )
+                            ema_init_st = pg.st_after_warmup.detach()
                         with torch.no_grad():
                             with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
                                 mu_ema_seq, _ls_ema, _end_ema = self.ema_policy.forward_sequence(
                                     obs_ema_p,
                                     pg.prior,
                                     pg.dt,
-                                    init_state=pg.st_after_warmup.detach(),
+                                    init_state=ema_init_st,
                                 )
                             mu_ema_p = mu_ema_seq[:, -m_p_g:].float()
                         omega_ema = torch.pow(
