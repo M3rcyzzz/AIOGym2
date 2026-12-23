@@ -559,6 +559,7 @@ class SearchReplayItem:
     unpaired_obs: bool = False
     domain: str = "hflash_linear"
     family: str = "standard_v2"
+    family_tag: str = ""
     shape: str = "12x5"
     prior_mode: str = "full"
     created_iter: int = 0
@@ -566,6 +567,11 @@ class SearchReplayItem:
     wired: bool = False
     guard_mode: str = "adaptive_fast"
     reanalyze_count: int = 0
+    chunk_actions: Optional[torch.Tensor] = None
+    chunk_auth_mask: Optional[torch.Tensor] = None
+    chunk_value_targets: Optional[torch.Tensor] = None
+    chunk_valid_mask: Optional[torch.Tensor] = None
+    chunk_len: int = 1
     item_id: int = field(default_factory=_alloc_item_id)
     copy_obs: InitVar[bool] = True
     _obs_seq_cpu: Optional[ObsV2Step] = field(default=None, init=False, repr=False, compare=False)
@@ -653,12 +659,41 @@ class SearchReplayItem:
         )
         self.fork_tick = int(self.fork_tick)
         self.unpaired_obs = bool(self.unpaired_obs)
+        self.family = str(self.family or "")
+        self.family_tag = str(self.family_tag).strip() if self.family_tag else self.family.strip()
         self.created_iter = int(self.created_iter)
         self.reanalyzed_iter = int(self.reanalyzed_iter)
         self.wired = bool(self.wired)
         self.reanalyze_count = int(self.reanalyze_count)
         if self.plant_batch_unit is not None and self.plant_batch_unit.wiring_spec is not None:
             self.wired = True
+
+        # Optional chunk-ready closed-loop trajectory targets (100% no-op when None / chunk_len == 1)
+        self.chunk_len = max(1, int(self.chunk_len))
+        if self.chunk_actions is not None:
+            ca = self.chunk_actions.detach().to(device="cpu", dtype=torch.float32)
+            if ca.ndim == 3 and ca.shape[0] == 1:
+                ca = ca.squeeze(0)
+            self.chunk_actions = ca.contiguous()
+            if self.chunk_len == 1 and self.chunk_actions.ndim >= 2 and int(self.chunk_actions.shape[0]) > 1:
+                self.chunk_len = int(self.chunk_actions.shape[0])
+        if self.chunk_auth_mask is not None:
+            cam = self.chunk_auth_mask.detach().to(device="cpu")
+            cam = (cam > 0.5) if cam.is_floating_point() else cam.to(dtype=torch.bool)
+            if cam.ndim == 3 and cam.shape[0] == 1:
+                cam = cam.squeeze(0)
+            self.chunk_auth_mask = cam.contiguous()
+        if self.chunk_value_targets is not None:
+            cvt = self.chunk_value_targets.detach().to(device="cpu", dtype=torch.float32)
+            if cvt.ndim == 2 and cvt.shape[0] == 1:
+                cvt = cvt.squeeze(0)
+            self.chunk_value_targets = cvt.contiguous()
+        if self.chunk_valid_mask is not None:
+            cvm = self.chunk_valid_mask.detach().to(device="cpu")
+            cvm = (cvm > 0.5) if cvm.is_floating_point() else cvm.to(dtype=torch.bool)
+            if cvm.ndim == 2 and cvm.shape[0] == 1:
+                cvm = cvm.squeeze(0)
+            self.chunk_valid_mask = cvm.contiguous()
 
     @property
     def ncv(self) -> int:
@@ -691,9 +726,10 @@ class SearchReplayItem:
         return (self.plant_batch_unit is not None) and (self.sim_state_unit is not None)
 
     @property
-    def domain_bucket(self) -> tuple[str, str, bool]:
-        """Fine-grained domain bucket for balanced sampling & eviction."""
-        return (self.domain, self.shape, self.prior_mode == "none")
+    def domain_bucket(self) -> tuple[str, str, bool, str, bool]:
+        """Granular domain bucket `(domain, shape, is_blind, family_tag, wired)` for balanced sampling & eviction."""
+        ftag = str(getattr(self, "family_tag", "") or getattr(self, "family", "") or "")
+        return (self.domain, self.shape, self.prior_mode == "none", ftag, bool(self.wired))
 
     @property
     def rel_improvement(self) -> float:
@@ -1398,14 +1434,16 @@ class SearchReplayBuffer:
 
     def __init__(
         self,
-        max_items: int = 2048,
+        max_items: int = 4096,
         *,
         priority_floor: float = 0.25,
         orig_scale_floor: float = 0.05,
         improv_weight: float = 1.0,
         conf_weight: float = 0.5,
         freshness_weight: float = 0.25,
-        freshness_half_life: float = 100.0,
+        freshness_half_life: float = 15.0,
+        max_policy_age_iters: int = 35,
+        policy_age_half_life: float = 15.0,
         domain_balance: bool = True,
     ) -> None:
         if int(max_items) < 1:
@@ -1417,11 +1455,16 @@ class SearchReplayBuffer:
         self.conf_weight = max(0.0, float(conf_weight))
         self.freshness_weight = max(0.0, float(freshness_weight))
         self.freshness_half_life = max(1.0, float(freshness_half_life))
+        self.max_policy_age_iters = int(max_policy_age_iters)
+        self.policy_age_half_life = max(1.0, float(policy_age_half_life))
         self.domain_balance = bool(domain_balance)
         self._items: list[SearchReplayItem] = []
+        self._bucket_items: dict[tuple[str, str, bool, str, bool], list[SearchReplayItem]] = {}
+        self._bucket_index_total: int = 0
         self._latest_iter: int = 0
         self._total_added: int = 0
         self._total_evicted: int = 0
+        self._same_iter_evictions: int = 0
 
     def __len__(self) -> int:
         return len(self._items)
@@ -1430,45 +1473,167 @@ class SearchReplayBuffer:
     def items(self) -> list[SearchReplayItem]:
         return self._items
 
+    def _ensure_bucket_index(self) -> None:
+        if self._bucket_index_total == len(self._items):
+            return
+        self._bucket_items.clear()
+        for it in self._items:
+            self._bucket_items.setdefault(it.domain_bucket, []).append(it)
+        self._bucket_index_total = len(self._items)
+
     def clear(self) -> None:
         self._items.clear()
+        self._bucket_items.clear()
+        self._bucket_index_total = 0
 
-    def _evict_one(self) -> None:
+    def _remove_item_ref(self, victim: SearchReplayItem, *, incoming_iter: Optional[int] = None) -> None:
+        bk = victim.domain_bucket
+        b_list = self._bucket_items.get(bk)
+        if b_list is not None:
+            for j, cand in enumerate(b_list):
+                if cand is victim:
+                    b_list.pop(j)
+                    break
+            if not b_list:
+                self._bucket_items.pop(bk, None)
+        for i, cand in enumerate(self._items):
+            if cand is victim:
+                self._items.pop(i)
+                break
+        self._bucket_index_total = len(self._items)
+        self._total_evicted += 1
+        if incoming_iter is not None and int(victim.created_iter) == int(incoming_iter):
+            self._same_iter_evictions += 1
+
+    def _evict_one(self, *, incoming_iter: Optional[int] = None) -> None:
         if not self._items:
             return
-        if not self.domain_balance or len(self._items) == 1:
-            self._items.pop(0)
-            self._total_evicted += 1
+        self._ensure_bucket_index()
+        cur_iter = (
+            self._latest_iter
+            if incoming_iter is None
+            else max(self._latest_iter, int(incoming_iter))
+        )
+
+        if (not self.domain_balance) or len(self._items) == 1:
+            # Protect current-iteration insertions unless buffer holds ONLY current-iter items.
+            victim = None
+            for it in self._items:
+                if int(it.created_iter) < cur_iter:
+                    victim = it
+                    break
+            if victim is None:
+                victim = self._items[0]
+            self._remove_item_ref(victim, incoming_iter=incoming_iter)
             return
 
-        # Evict the oldest item from the most over-represented domain bucket
-        bucket_counts: dict[tuple[str, str, bool], int] = {}
-        for it in self._items:
-            bk = it.domain_bucket
-            bucket_counts[bk] = bucket_counts.get(bk, 0) + 1
-        max_cnt = max(bucket_counts.values())
-        if max_cnt <= 1:
-            self._items.pop(0)
-            self._total_evicted += 1
-            return
-        for idx, it in enumerate(self._items):
-            if bucket_counts[it.domain_bucket] == max_cnt:
-                self._items.pop(idx)
-                self._total_evicted += 1
-                return
-        self._items.pop(0)
-        self._total_evicted += 1
+        # Phase 1 (Zero Same-Iter Self-Eviction + Fork-Tick-Balanced Trimming):
+        # Strictly prefer evicting from prior iterations (`created_iter < cur_iter`) in the
+        # most over-represented granular `domain_bucket`. Within the chosen bucket, evict the
+        # stalest episode (`last_touch`) first and trim from the most over-represented `fork_tick`
+        # (`-tick_counts[fork_tick]`), breaking ties by `-fork_tick` so early handover forks
+        # (`fork 0 & 1`) AND mid/late episode forks are all preserved evenly!
+        best_bucket_cnt = -1
+        best_victim: Optional[SearchReplayItem] = None
+        best_key: Optional[tuple[int, int, int, int]] = None
+
+        for _bk, b_list in self._bucket_items.items():
+            cnt = len(b_list)
+            if cnt < best_bucket_cnt:
+                continue
+            has_prior = False
+            for it in b_list:
+                if int(it.created_iter) < cur_iter:
+                    has_prior = True
+                    break
+            if not has_prior:
+                continue
+            tick_counts: dict[int, int] = {}
+            for it in b_list:
+                ft = int(it.fork_tick)
+                tick_counts[ft] = tick_counts.get(ft, 0) + 1
+            cand_v: Optional[SearchReplayItem] = None
+            cand_k: Optional[tuple[int, int, int, int]] = None
+            for it in b_list:
+                c_it = int(it.created_iter)
+                if c_it >= cur_iter:
+                    continue
+                lt = max(c_it, int(it.reanalyzed_iter))
+                ft = int(it.fork_tick)
+                k = (lt, -tick_counts[ft], c_it, -ft)
+                if cand_k is None or k < cand_k:
+                    cand_k = k
+                    cand_v = it
+            if cand_v is None or cand_k is None:
+                continue
+            if cnt > best_bucket_cnt or best_key is None or cand_k < best_key:
+                best_bucket_cnt = cnt
+                best_victim = cand_v
+                best_key = cand_k
+
+        # Phase 2 (Fallback ONLY when EVERY item in the buffer is from `cur_iter`):
+        # still balance across granular buckets and across `fork_tick`s.
+        if best_victim is None:
+            for _bk, b_list in self._bucket_items.items():
+                cnt = len(b_list)
+                if cnt < best_bucket_cnt:
+                    continue
+                tick_counts = {}
+                for it in b_list:
+                    ft = int(it.fork_tick)
+                    tick_counts[ft] = tick_counts.get(ft, 0) + 1
+                cand_v = None
+                cand_k = None
+                for it in b_list:
+                    c_it = int(it.created_iter)
+                    lt = max(c_it, int(it.reanalyzed_iter))
+                    ft = int(it.fork_tick)
+                    k = (lt, -tick_counts[ft], c_it, -ft)
+                    if cand_k is None or k < cand_k:
+                        cand_k = k
+                        cand_v = it
+                if cand_v is not None and cand_k is not None:
+                    if cnt > best_bucket_cnt or best_key is None or cand_k < best_key:
+                        best_bucket_cnt = cnt
+                        best_victim = cand_v
+                        best_key = cand_k
+
+        if best_victim is None:
+            best_victim = self._items[0]
+        self._remove_item_ref(best_victim, incoming_iter=incoming_iter)
 
     def add(self, item: SearchReplayItem) -> None:
+        self._ensure_bucket_index()
+        in_iter = int(item.created_iter)
+        self._latest_iter = max(self._latest_iter, in_iter, int(item.reanalyzed_iter))
         if len(self._items) >= self.max_items:
-            self._evict_one()
+            self._evict_one(incoming_iter=in_iter)
         self._items.append(item)
+        self._bucket_items.setdefault(item.domain_bucket, []).append(item)
+        self._bucket_index_total = len(self._items)
         self._total_added += 1
-        self._latest_iter = max(self._latest_iter, int(item.created_iter), int(item.reanalyzed_iter))
 
     def add_many(self, items: Sequence[SearchReplayItem]) -> None:
         for it in items:
             self.add(it)
+
+    def eviction_stats(self) -> dict[str, Any]:
+        """Return cumulative insertion, eviction, and same-iteration self-eviction telemetry."""
+        self._ensure_bucket_index()
+        denom = float(max(1, self._total_added))
+        return {
+            "size": len(self._items),
+            "max_items": self.max_items,
+            "n_buckets": len(self._bucket_items),
+            "total_added": int(self._total_added),
+            "total_evicted": int(self._total_evicted),
+            "same_iter_evictions": int(self._same_iter_evictions),
+            "same_iter_eviction_rate": float(self._same_iter_evictions / denom),
+        }
+
+    def bucket_counts(self) -> dict[tuple[str, str, bool, str, bool], int]:
+        self._ensure_bucket_index()
+        return {bk: len(v) for bk, v in self._bucket_items.items()}
 
     def domain_counts(self) -> dict[str, int]:
         counts: dict[str, int] = {}
@@ -1495,38 +1660,51 @@ class SearchReplayBuffer:
         val = imp / denom
         return val if math.isfinite(val) else 0.0
 
-    def item_priority(self, item: SearchReplayItem, current_iter: Optional[int] = None) -> float:
+    def item_policy_age(self, item: SearchReplayItem, current_iter: Optional[int] = None) -> int:
+        """Iterations elapsed since `item`'s search targets were last computed or reanalyzed."""
         cur_it = self._latest_iter if current_iter is None else int(current_iter)
         last_touch = max(int(item.created_iter), int(item.reanalyzed_iter))
-        age = max(0, cur_it - last_touch)
+        return max(0, cur_it - last_touch)
+
+    def policy_age_decay(self, age: int) -> float:
+        """Smooth staleness decay factor for un-reanalyzed items (attenuates items past `max_policy_age_iters`)."""
+        age_f = float(max(0, int(age)))
+        decay = 0.5 ** (age_f / self.policy_age_half_life)
+        if self.max_policy_age_iters > 0 and age_f > float(self.max_policy_age_iters):
+            decay *= 0.1
+        return max(1e-3, float(decay))
+
+    def item_priority(self, item: SearchReplayItem, current_iter: Optional[int] = None) -> float:
+        age = self.item_policy_age(item, current_iter=current_iter)
         rel_imp = self._rel_improvement(item)
         improv_term = math.log1p(min(20.0, 4.0 * rel_imp))
         conf_term = max(0.0, min(1.0, float(item.sample_confidence)))
         fresh_term = 0.5 ** (float(age) / self.freshness_half_life)
-        score = (
+        raw_score = (
             self.priority_floor
             + self.improv_weight * improv_term
             + self.conf_weight * conf_term
             + self.freshness_weight * fresh_term
         )
-        return max(self.priority_floor, float(score)) if math.isfinite(score) else self.priority_floor
+        age_mult = self.policy_age_decay(age)
+        score = raw_score * age_mult
+        is_stale = self.max_policy_age_iters > 0 and age > self.max_policy_age_iters
+        min_floor = self.priority_floor * (0.05 if is_stale else 0.25)
+        return max(min_floor, float(score)) if math.isfinite(score) else self.priority_floor
 
     def _sampling_weights(self, current_iter: Optional[int] = None) -> list[float]:
         if not self._items:
             return []
+        self._ensure_bucket_index()
         cur_it = self._latest_iter if current_iter is None else int(current_iter)
         if self.domain_balance:
-            bucket_counts: dict[tuple[str, str, bool], int] = {}
-            for it in self._items:
-                bk = it.domain_bucket
-                bucket_counts[bk] = bucket_counts.get(bk, 0) + 1
-            n_buckets = max(1, len(bucket_counts))
+            n_buckets = max(1, len(self._bucket_items))
             n_total = float(len(self._items))
             weights: list[float] = []
             for it in self._items:
                 base_p = self.item_priority(it, cur_it)
-                # Smooth inverse-frequency domain balance (capped so 1-item buckets don't explode)
-                cnt = float(bucket_counts[it.domain_bucket])
+                # Smooth inverse-frequency granular bucket balance (capped so 1-item buckets don't explode)
+                cnt = float(len(self._bucket_items.get(it.domain_bucket, ())))
                 bal = min(4.0, math.sqrt((n_total / float(n_buckets)) / max(1.0, cnt)))
                 weights.append(max(1e-6, base_p * bal))
             return weights
@@ -1591,27 +1769,35 @@ class SearchReplayBuffer:
         current_iter: int,
         min_age: int = 3,
     ) -> dict[tuple[int, int], list[SearchReplayItem]]:
-        """Select up to `n_items` highest-value stale snapshot-bearing items, grouped by `(ncv, nmv)`."""
+        """Select up to `n_items` highest-value high-age rare-bucket snapshots, grouped by `(ncv, nmv)`."""
         lim = max(0, int(n_items))
         if lim <= 0 or not self._items:
             return {}
+        self._ensure_bucket_index()
         cur_it = int(current_iter)
         age_floor = max(0, int(min_age))
+        n_buckets = max(1, len(self._bucket_items))
+        n_total = float(len(self._items))
 
         scored: list[tuple[float, SearchReplayItem]] = []
         for it in self._items:
             if not it.has_reanalyze_snapshot:
                 continue
-            last_touch = max(int(it.created_iter), int(it.reanalyzed_iter))
-            age = cur_it - last_touch
+            age = self.item_policy_age(it, current_iter=cur_it)
             if age < age_floor:
                 continue
             rel_imp = self._rel_improvement(it)
-            val_score = (
+            base_val = (
                 1.0
                 + math.log1p(min(20.0, 4.0 * rel_imp))
                 + max(0.0, min(1.0, float(it.sample_confidence)))
-            ) * (1.0 + 0.1 * float(age))
+            )
+            cnt = float(len(self._bucket_items.get(it.domain_bucket, ())))
+            rarity = min(4.0, math.sqrt((n_total / float(n_buckets)) / max(1.0, cnt)))
+            age_urgency = 1.0 + 0.25 * float(age)
+            if self.max_policy_age_iters > 0 and age >= self.max_policy_age_iters:
+                age_urgency *= 2.0
+            val_score = base_val * age_urgency * rarity
             scored.append((val_score, it))
 
         if not scored:

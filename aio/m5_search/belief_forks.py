@@ -52,6 +52,7 @@ from hflash.core.step import reset as hflash_reset
 from hflash.core.step import step as hflash_step
 from hflash.core.types import BIG, CapSpec, FaultSpec, ProcessBatch, SimState
 from hflash.protocol.obs import unpermute_action
+from hflash.wiring import ROLE_OUTER_PI_SP
 
 # Domain-separation salt guaranteeing search PRNG streams are statistically independent
 # of environment `batch.seed` even if a caller passes `search_seed == batch.seed`.
@@ -541,6 +542,43 @@ def _apply_sister_world_gain_mods(
     K_mv_new = torch.where(unk_m & w_gt0, K_mv_rot, K_mv_orig)
     K_view[:, :, :, :, :nmv] = K_mv_new
 
+    # Joint `(K, kp)` reflection / negative-feedback stability on wired `outer_pi_sp` channels:
+    # Any physically valid inner DCS PI loop regulating `c_in = inner_pv_idx` via bare valve `m`
+    # satisfies `kp * K[c_in, m] > 0` (negative feedback). Flipping `K[:, m] -> -K[:, m]` without
+    # reflecting `kp` turns the inner loop into runaway positive feedback even under Hold!
+    # Adjusting `kp` jointly preserves exact nominal inner-loop gain `kp_new * K_new[c_in, m] == kp_0 * K_0[c_in, m]`
+    # (reducing to exact `kp_new = -kp_0` on sign flips) while leaving `w = 0`, known MVs,
+    # `direct_actuator`, and `built_in_sp` channels bit-exact untouched.
+    if batch_bw.wiring_spec is not None and w > 1 and ncv > 0 and nmv > 0:
+        wspec = batch_bw.wiring_spec.clone()
+        role_bw = wspec.role_id.to(device=dev).view(b, w, nmv)
+        pv_bw = wspec.inner_pv_idx.to(device=dev, dtype=torch.long).view(b, w, nmv)
+        kp_bw = wspec.kp.to(device=dev, dtype=torch.float64).view(b, w, nmv)
+        is_outer = (role_bw == ROLE_OUTER_PI_SP) & (pv_bw >= 0) & (pv_bw < ncv)
+        if "mvm" in batch_bw.c:
+            is_outer = is_outer & (batch_bw.c["mvm"].to(device=dev).view(b, w, nmv) > 0.5)
+        unk_bw = unk_canon_mv.to(device=dev, dtype=torch.bool)[:, None, :].expand(b, w, nmv)
+        w_gt0_bw = (torch.arange(w, device=dev) > 0)[None, :, None]
+        mod_kp_mask = is_outer & unk_bw & w_gt0_bw
+        if bool(mod_kp_mask.any().item()):
+            seg0 = max(0, min(int(batch_bw.s0), nseg - 1))
+            pv_safe = pv_bw.clamp(0, ncv - 1)[:, :, None, :]  # (B, W, 1, nmv)
+            k_old_in = torch.gather(K_mv_f64[:, :, seg0, :, :], 2, pv_safe).squeeze(2)  # (B, W, nmv)
+            k_new_in = torch.gather(K_mv_new.to(dtype=torch.float64)[:, :, seg0, :, :], 2, pv_safe).squeeze(2)
+            loop_gain_0 = kp_bw * k_old_in
+            valid_old = k_old_in.abs() > 1e-6
+            valid_new = k_new_in.abs() > 1e-6
+            kp_cap = torch.maximum(torch.full_like(kp_bw, 2.0), 2.5 * kp_bw.abs())
+            k_new_safe = torch.where(valid_new, k_new_in, torch.ones_like(k_new_in))
+            kp_raw = (loop_gain_0 / k_new_safe).clamp(-kp_cap, kp_cap)
+            kp_upd = torch.where(valid_old, torch.where(valid_new, kp_raw, torch.zeros_like(kp_bw)), kp_bw)
+            wspec.kp = (
+                torch.where(mod_kp_mask, kp_upd, kp_bw)
+                .to(device=wspec.kp.device, dtype=wspec.kp.dtype)
+                .reshape(b * w, nmv)
+            )
+            batch_bw.wiring_spec = wspec
+
     anchor = u_anchor_mv.to(device=dev, dtype=torch.float64)
     if anchor.ndim == 2:
         anchor = anchor[:, None, :]  # (B, 1, nmv)
@@ -758,18 +796,64 @@ def _anchor_world0_and_superpose(
     )
 
 
-def _snap_ulp_tied_world_preds(y_pred: torch.Tensor, tol: float = 1e-5) -> torch.Tensor:
+def _snap_ulp_tied_world_preds(y_pred: torch.Tensor, tol: float = 1e-4) -> torch.Tensor:
     """Symmetrically snap FP32 ULP-identical world predictions `(B, W, C)` to their cluster mean.
 
-    Prevents observation noise (`calm=False`) from amplifying 1-ULP FP32 arithmetic differences
-    between mathematically identical sister worlds (e.g., `(+K*u - bias)` vs `(-K*u + bias)`)
-    into `~1e-6` posterior weight skew via the `2 * noise * ULP` cross term in squared error.
+    Prevents observation noise (`calm=False`) and normalized-CV scaling (`1/scale` up to ~50x)
+    from amplifying few-ULP FP32 arithmetic differences between mathematically identical sister
+    worlds (e.g., `(+K*u - bias)` vs `(-K*u + bias)`) into `~1e-7` posterior weight skew that
+    multiplies large single-world gradients into `~1e-5` blind leakage.
     """
     if int(y_pred.shape[1]) <= 1:
         return y_pred
     same_w = (y_pred[:, :, None, :] - y_pred[:, None, :, :]).abs() <= float(tol)
     same_f = same_w.to(dtype=y_pred.dtype)
     return (y_pred[:, None, :, :] * same_f).sum(dim=2) / same_f.sum(dim=2).clamp_min(1.0)
+
+
+@torch.no_grad()
+def prune_collapsed_sister_worlds(
+    sister_batch_bw: ProcessBatch,
+    sister_state_bw: SimState,
+    belief_weights: torch.Tensor,
+    belief_entropy: torch.Tensor,
+    *,
+    w0_threshold: float = 0.995,
+    max_entropy: float = 0.04,
+) -> tuple[ProcessBatch, SimState, torch.Tensor, torch.Tensor, bool]:
+    """Safely drop dead sister worlds (`W -> 1`) ONLY when EVERY unit in the batch has collapsed onto `w = 0`.
+
+    Triggers iff `W >= 2`, `all(belief_weights[:, 0] >= w0_threshold)`, and
+    `all(belief_entropy < max_entropy)`. NEVER triggers if ANY unit retains uncertainty
+    (`w_0 < w0_threshold` or `belief_entropy >= max_entropy`), guaranteeing strict Art. 3
+    POMDP invariance on partially-identified or blind units while giving a clean ~2x speedup
+    once historical excitation has fully resolved gain signs across the batch.
+    """
+    b = int(belief_weights.shape[0])
+    w = int(belief_weights.shape[1]) if belief_weights.ndim >= 2 else 1
+    if w <= 1 or b <= 0:
+        return sister_batch_bw, sister_state_bw, belief_weights, belief_entropy, False
+
+    w0 = belief_weights[:, 0]
+    all_collapsed = bool(
+        (
+            torch.isfinite(w0)
+            & torch.isfinite(belief_entropy)
+            & (w0 >= float(w0_threshold))
+            & (belief_entropy < float(max_entropy))
+        )
+        .all()
+        .item()
+    )
+    if not all_collapsed:
+        return sister_batch_bw, sister_state_bw, belief_weights, belief_entropy, False
+
+    idx_w0 = torch.arange(0, b * w, w, device=sister_batch_bw.device, dtype=torch.long)
+    pruned_batch = sister_batch_bw.select_units(idx_w0)
+    pruned_state = sister_state_bw.select_units(idx_w0)
+    pruned_weights = torch.ones((b, 1), device=belief_weights.device, dtype=belief_weights.dtype)
+    pruned_entropy = torch.zeros((b,), device=belief_entropy.device, dtype=belief_entropy.dtype)
+    return pruned_batch, pruned_state, pruned_weights, pruned_entropy, True
 
 
 @torch.no_grad()
@@ -788,6 +872,9 @@ def build_belief_sister_worlds(
     guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast",
     device: Optional[Union[str, torch.device]] = None,
     search_seed: Optional[int] = None,
+    prune_collapsed_worlds: bool = False,
+    prune_w0_threshold: float = 0.995,
+    prune_max_entropy: float = 0.04,
 ) -> tuple[ProcessBatch, SimState, torch.Tensor, torch.Tensor]:
     """Build vectorized POMDP sister-plant belief worlds `(B * W)` & exact Bayesian posterior weights.
 
@@ -910,17 +997,59 @@ def build_belief_sister_worlds(
             u_anchor_mv=u_anchor_mv,
         )
         sister_state = st_cur.select_units(idx_bw)
+        if sister_frozen.wiring_spec is not None and sister_state.wiring_state is not None and w > 1:
+            # Bumplessly re-anchor inner-PI integrator on cold-start forks where `kp_w != kp_0` and `err != 0`.
+            wspec_c = sister_frozen.wiring_spec
+            ws_c = sister_state.wiring_state
+            nmv_c = sister_frozen.nmv
+            ncv_c = sister_frozen.ncv
+            if nmv_c > 0 and ncv_c > 0:
+                kp_bw = wspec_c.kp.to(device=ws_c.integrator.device, dtype=ws_c.integrator.dtype).view(b, w, nmv_c)
+                dkp = (kp_bw[:, :1, :] - kp_bw).reshape(b * w, nmv_c)
+                is_outer_c = (
+                    (wspec_c.role_id.to(ws_c.integrator.device) == ROLE_OUTER_PI_SP)
+                    & (wspec_c.inner_pv_idx.to(ws_c.integrator.device) >= 0)
+                    & (wspec_c.inner_pv_idx.to(ws_c.integrator.device) < ncv_c)
+                )
+                if bool((is_outer_c & (dkp.abs() > 1e-12)).any().item()):
+                    pv_idx_c = wspec_c.inner_pv_idx.to(ws_c.integrator.device).clamp(0, ncv_c - 1)
+                    pv_cur = torch.gather(
+                        sister_state.yt.to(device=ws_c.integrator.device, dtype=ws_c.integrator.dtype),
+                        1,
+                        pv_idx_c,
+                    )
+                    err_c = ws_c.effective_sp.to(ws_c.integrator.dtype) - pv_cur
+                    t_f = sister_frozen.task(torch.zeros((b * w,), dtype=torch.long, device=sim_dev))
+                    u_lo_c = t_f["ulo"].to(device=ws_c.integrator.device, dtype=ws_c.integrator.dtype).clamp(0.0, 1.0)
+                    u_hi_c = t_f["uhi"].to(device=ws_c.integrator.device, dtype=ws_c.integrator.dtype).clamp(0.0, 1.0)
+                    int_adj = (ws_c.integrator + dkp * err_c).clamp(u_lo_c, u_hi_c)
+                    is_w0_c = (torch.arange(b * w, device=ws_c.integrator.device) % w) == 0
+                    upd_m = is_outer_c & (~is_w0_c[:, None])
+                    sister_state = sister_state.replace(
+                        wiring_state=replace(ws_c, integrator=torch.where(upd_m, int_adj, ws_c.integrator))
+                    )
 
         w_unif = torch.full((b, w), 1.0 / float(w), device=sim_dev, dtype=torch.float64)
         w_det = torch.zeros((b, w), device=sim_dev, dtype=torch.float64)
         w_det[:, 0] = 1.0
         w_post = torch.where(unit_has_unknown[:, None], w_unif, w_det)
         entropy = -(w_post * torch.log(w_post.clamp_min(1e-12))).sum(dim=-1)
+        bw_out = w_post.to(device=out_dev, dtype=torch.float32)
+        ent_out = entropy.to(device=out_dev, dtype=torch.float32)
+        if prune_collapsed_worlds:
+            sister_frozen, sister_state, bw_out, ent_out, _ = prune_collapsed_sister_worlds(
+                sister_frozen,
+                sister_state,
+                bw_out,
+                ent_out,
+                w0_threshold=prune_w0_threshold,
+                max_entropy=prune_max_entropy,
+            )
         return (
             sister_frozen,
             sister_state,
-            w_post.to(device=out_dev, dtype=torch.float32),
-            entropy.to(device=out_dev, dtype=torch.float32),
+            bw_out,
+            ent_out,
         )
 
     # Prefix history replay (T_pre > 0): strictly causal, zero future leakage, calm noise-free likelihoods
@@ -1025,8 +1154,24 @@ def build_belief_sister_worlds(
 
     sigma2 = max(float(obs_sigma), 1e-4) ** 2
     has_obs = valid_count > 0.0
-    sse_w = sq_err_sum / valid_count.clamp_min(1.0)
-    log_w = torch.where(has_obs, -0.5 * sse_w / sigma2, torch.zeros_like(sse_w))
+    # Calibrated symmetric Bayesian log-likelihood using total SSE (NOT MSE divided by valid_count!)
+    # with Empirical-Bayes residual variance floor `max(obs_sigma^2, mse_min)` and autocorrelation
+    # divisor `tau_corr = 4.0`:
+    #   - Eliminates ~1000x MSE under-confidence on larger plants (12x5/24x10/48x20) & long prefixes.
+    #   - Strictly permutation-invariant over the unordered world set (zero Art. 3 leakage; exact
+    #     [0.5, 0.5] & ln(2) entropy on unexcited/collinear histories).
+    #   - Prevents temporally correlated calm=False disturbances from falsely collapsing onto a wrong world.
+    sq_min = sq_err_sum.amin(dim=-1, keepdim=True)
+    delta_sq = (sq_err_sum - sq_min).clamp_min(0.0)
+    delta_sq = torch.where(delta_sq <= 1e-10 * valid_count.clamp_min(1.0), torch.zeros_like(delta_sq), delta_sq)
+    mse_min = sq_min / valid_count.clamp_min(1.0)
+    sigma_eff2 = torch.maximum(torch.full_like(mse_min, sigma2), mse_min)
+    corr_factor = 4.0
+    log_w = torch.where(
+        has_obs,
+        (-0.5 * delta_sq / (corr_factor * sigma_eff2)).clamp(min=-60.0, max=0.0),
+        torch.zeros_like(delta_sq),
+    )
     w_post = F.softmax(log_w, dim=-1)
 
     w_det = torch.zeros((b, w), device=sim_dev, dtype=torch.float64)
@@ -1041,9 +1186,20 @@ def build_belief_sister_worlds(
         n_units=b,
         n_worlds=w,
     )
+    bw_out = w_post.to(device=out_dev, dtype=torch.float32)
+    ent_out = entropy.to(device=out_dev, dtype=torch.float32)
+    if prune_collapsed_worlds:
+        sister_frozen, sister_state, bw_out, ent_out, _ = prune_collapsed_sister_worlds(
+            sister_frozen,
+            sister_state,
+            bw_out,
+            ent_out,
+            w0_threshold=prune_w0_threshold,
+            max_entropy=prune_max_entropy,
+        )
     return (
         sister_frozen,
         sister_state,
-        w_post.to(device=out_dev, dtype=torch.float32),
-        entropy.to(device=out_dev, dtype=torch.float32),
+        bw_out,
+        ent_out,
     )

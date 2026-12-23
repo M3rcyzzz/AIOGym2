@@ -502,31 +502,42 @@ def test_prior_known_aux_supervisable_comparable_and_conflict_denominators() -> 
     diag = compute_prior_aux_diagnostics(pr430, sys430)
 
     r_dir = diag["by_role"]["direct_actuator"]
+    r_bi = diag["by_role"]["built_in_sp"]
     r_opi = diag["by_role"]["outer_pi_sp"]
 
-    assert r_dir["links"] == 97
-    assert r_dir["known"] == 97
-    assert r_dir["labels"] == 365
-    assert r_dir["comparable"] == 97
+    assert r_dir["links"] == 53
+    assert r_dir["known"] == 53
+    assert r_dir["labels"] == 182
+    assert r_dir["comparable"] == 53
     assert r_dir["conflicts"] == 0
     assert r_dir["prior_known_rate"] == pytest.approx(1.0)
     assert r_dir["aux_supervisable_rate"] == pytest.approx(1.0)
     assert r_dir["aux_prior_conflict_rate"] == pytest.approx(0.0)
 
-    assert r_opi["links"] == 110
+    assert r_bi["links"] == 76
+    assert r_bi["known"] == 76
+    assert r_bi["labels"] == 334
+    assert r_bi["comparable"] == 76
+    assert r_bi["conflicts"] == 0
+    assert r_bi["prior_known_rate"] == pytest.approx(1.0)
+    assert r_bi["aux_supervisable_rate"] == pytest.approx(1.0)
+    assert r_bi["aux_prior_conflict_rate"] == pytest.approx(0.0)
+
+    assert r_opi["links"] == 78
     assert r_opi["known"] == 0
     assert r_opi["labels"] == 5
     assert r_opi["comparable"] == 0
     assert r_opi["conflicts"] == 0
     assert r_opi["prior_known_rate"] == pytest.approx(0.0)
-    assert r_opi["aux_supervisable_rate"] == pytest.approx(5.0 / 559.0)
+    assert r_opi["aux_supervisable_rate"] == pytest.approx(5.0 / 383.0)
     assert math.isnan(r_opi["aux_prior_conflict_rate"]), "0 comparable edges MUST yield NaN (N/A), NEVER 0.0!"
     assert _clean_metric_json(r_opi)["aux_prior_conflict_rate"] is None
 
-    assert diag["aux_comparable_edges"] == 97
+    assert r_dir["links"] + r_bi["links"] + r_opi["links"] == 207
+    assert diag["aux_comparable_edges"] == 129
     assert diag["aux_prior_conflict_rate"] == pytest.approx(0.0)
-    assert diag["prior_known_rate"] == pytest.approx(97.0 / 207.0)
-    assert diag["aux_supervisable_rate"] == pytest.approx(509.0 / 1063.0)
+    assert diag["prior_known_rate"] == pytest.approx(129.0 / 207.0)
+    assert diag["aux_supervisable_rate"] == pytest.approx(685.0 / 1063.0)
 
     # B. Synthetic cases: 0 comparable -> NaN/None; 4 comparable with 1 conflict -> exact 0.25!
     prior_zero = torch.zeros((1, 2, 2, 3))

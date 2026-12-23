@@ -614,6 +614,54 @@ def _build_work_order_recipe(ticket: M5Ticket, *, steps: int) -> WorkOrderRecipe
     )
 
 
+def _sample_linear_builtin_regulators(
+    batch: ProcessBatch,
+    *,
+    seed: int,
+) -> Optional[dict[tuple[int, int], str]]:
+    """Deterministically sample native `built_in_sp` regulator ports for wired linear training batches.
+
+    Closes the linear-training `built_in_sp` coverage gap (previously 0.0% vs ~27.4% in real
+    heterogeneous DCS suites) using stateless SplitMix64 hashes independent of dev seeds:
+      - ~22% of units: pure `built_in_sp` (all active MVs carry built-in native SP regulators).
+      - ~20% of units (with >= 2 active MVs): heterogeneous partial `built_in_sp`, leaving at least
+        2 wrap-eligible ports whenever `len(act_ports) >= 3` so `mixed_direct_sp` generates true
+        3-way mixed (`built_in_sp` + `direct_actuator` + `outer_pi_sp`) units.
+      - ~58% of units: no built-in regulators (`direct_actuator`, `outer_pi_sp`, 2-way `mixed`).
+    Yields ~28-31% `built_in_sp` active ports across 12x5, 24x10, and 48x20 linear batches.
+    """
+    if "mvm" not in batch.c or batch.n <= 0 or batch.nmv <= 0:
+        return None
+    mvm_cpu = (batch.c["mvm"] > 0.5).detach().cpu()
+    builtin_reg: dict[tuple[int, int], str] = {}
+    s_i = int(seed)
+    for u in range(int(batch.n)):
+        act_ports = [p for p in range(int(batch.nmv)) if bool(mvm_cpu[u, p].item())]
+        n_act = len(act_ports)
+        if n_act == 0:
+            continue
+        r_mode = _u64_float(_mix_hash(s_i, u, "m5_lin_builtin_sp_mode_v1"))
+        if r_mode < 0.22:
+            # Pure built_in_sp unit
+            for p_idx in act_ports:
+                builtin_reg[(u, p_idx)] = "explicit_inner_pi"
+        elif r_mode < 0.42 and n_act >= 2:
+            # Partial built_in_sp unit -> enables 2-way & 3-way mixed (built_in_sp + direct + outer_pi)
+            if n_act == 2:
+                k_bi = 1
+            else:
+                max_bi = max(1, n_act - 2)
+                target_bi = max(1, int(round(0.38 * n_act)))
+                k_bi = min(max_bi, target_bi)
+            ranked = sorted(
+                act_ports,
+                key=lambda p_idx: _mix_hash(s_i, u, p_idx, "m5_lin_builtin_sp_port_v1"),
+            )
+            for p_idx in ranked[:k_bi]:
+                builtin_reg[(u, p_idx)] = "explicit_inner_pi"
+    return builtin_reg if builtin_reg else None
+
+
 def build_hflash_batch_for_ticket(
     ticket: M5Ticket,
     *,
@@ -687,10 +735,16 @@ def build_hflash_batch_for_ticket(
     work_order_id: Optional[str] = None
     if ticket.use_work_order:
         recipe = _build_work_order_recipe(ticket, steps=control_horizon)
+        lin_builtin_reg = (
+            _sample_linear_builtin_regulators(batch, seed=ticket.wo_seed)
+            if ticket.domain == "hflash_linear"
+            else None
+        )
         wo: HflashWorkOrder = compile_work_order(
             batch,
             recipe,
             seed=ticket.wo_seed,
+            builtin_regulators=lin_builtin_reg,
             calm_reset=ticket.quiet,
         )
         batch = wo.batch
