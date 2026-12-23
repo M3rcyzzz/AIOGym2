@@ -32,7 +32,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Any, Optional, Sequence
+from typing import Any, Optional, Sequence, Union
 
 import torch
 from torch import nn
@@ -492,13 +492,20 @@ class GatedLinearLayer(nn.Module):
         x_seq: torch.Tensor,
         h0: torch.Tensor,
         mask_seq: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Exact O(log T) parallel scan sequence forward `(B, T, N, d_ch)` -> `(y_seq, h_end)`."""
+        *,
+        return_h_seq: bool = False,
+    ) -> Union[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """Exact O(log T) parallel scan sequence forward `(B, T, N, d_ch)` -> `(y_seq, h_end[, h_seq])`."""
         b, t_len, n, d = x_seq.shape
         if t_len == 0:
-            return x_seq.new_empty((b, 0, n, d), dtype=torch.float32), h0.float()
+            empty = x_seq.new_empty((b, 0, n, d), dtype=torch.float32)
+            if return_h_seq:
+                return empty, h0.float(), empty
+            return empty, h0.float()
         if t_len == 1:
             y0, h1 = self.step(x_seq[:, 0], h0, mask_seq[:, 0])
+            if return_h_seq:
+                return y0.unsqueeze(1), h1, h1.unsqueeze(1)
             return y0.unsqueeze(1), h1
         xf = x_seq.float()
         mf = mask_seq.float()[..., None]
@@ -509,6 +516,8 @@ class GatedLinearLayer(nn.Module):
         b_t = (1.0 - a_sig) * b_raw * mf
         h_seq = parallel_gated_linear_scan(a_t, b_t, h0.float())
         y_seq = (xf + self.out_proj(F.silu(g_raw) * self.h_norm(h_seq)).float()) * mf
+        if return_h_seq:
+            return y_seq, h_seq[:, -1], h_seq
         return y_seq, h_seq[:, -1]
 
 
@@ -567,16 +576,28 @@ class SharedGatedLinearRecurrence(nn.Module):
         x_seq: torch.Tensor,
         h0: torch.Tensor,
         mask_seq: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Exact O(log T) parallel scan sequence forward: `(B, T, N, d_ch)` -> `(y_seq, end_h)`."""
+        *,
+        return_h_seq: bool = False,
+    ) -> Union[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """Exact O(log T) parallel scan sequence forward: `(B, T, N, d_ch)` -> `(y_seq, end_h[, h_seq])`."""
         b, t_len, n, d = x_seq.shape
         if t_len == 0:
-            return x_seq.new_empty((b, 0, n, d), dtype=torch.float32), h0.float()
+            empty_y = x_seq.new_empty((b, 0, n, d), dtype=torch.float32)
+            if return_h_seq:
+                return empty_y, h0.float(), x_seq.new_empty((b, 0, n, self.n_layers, d), dtype=torch.float32)
+            return empty_y, h0.float()
         cur = x_seq.float() * mask_seq.float()[..., None]
         end_hs: list[torch.Tensor] = []
+        seq_hs: list[torch.Tensor] = []
         for li, layer in enumerate(self.layers):
-            cur, h_end_i = layer.forward_sequence(cur, h0[:, :, li], mask_seq)
+            if return_h_seq:
+                cur, h_end_i, h_seq_i = layer.forward_sequence(cur, h0[:, :, li], mask_seq, return_h_seq=True)
+                seq_hs.append(h_seq_i)
+            else:
+                cur, h_end_i = layer.forward_sequence(cur, h0[:, :, li], mask_seq)
             end_hs.append(h_end_i)
+        if return_h_seq:
+            return cur, torch.stack(end_hs, dim=2), torch.stack(seq_hs, dim=3)
         return cur, torch.stack(end_hs, dim=2)
 
 
@@ -1026,21 +1047,35 @@ class LearnedGatedPairMemory(nn.Module):
         mv_mask_seq: torch.Tensor,
         init_state: LearnedPairState,
         refresh_ticks: Sequence[int],
-    ) -> tuple[torch.Tensor, torch.Tensor, LearnedPairState]:
+        *,
+        snapshot_tick: Optional[int] = None,
+        val_start_tick: Optional[int] = None,
+        extra_snap_tick: Optional[int] = None,
+    ) -> Union[
+        tuple[torch.Tensor, torch.Tensor, LearnedPairState],
+        tuple[torch.Tensor, torch.Tensor, LearnedPairState, Optional[LearnedPairState], Optional[torch.Tensor]],
+        tuple[torch.Tensor, torch.Tensor, LearnedPairState, Optional[LearnedPairState], Optional[torch.Tensor], Optional[LearnedPairState]],
+    ]:
         """Exact parallel-scan sequence update with ZERO O(T) Python loop & compact `(B, R, C, M, 32)` output.
 
         Matches sequential `step_tensors` to `< 1e-6` FP32 on outputs AND parameter gradients across
         arbitrary chunk boundaries, warmup states, and long horizons (`T = 256 / 512 / 1024+`).
+        When `snapshot_tick` or `val_start_tick` is provided, also returns `(snap_state, val_pair_corr_abs)`.
         """
         b, t_len, c = dy_seq.shape
         m = int(du_seq.shape[2])
         k_mem = self.k_mem
         dev = dy_seq.device
         ref_list = [int(rt) for rt in refresh_ticks]
+        want_extra = (snapshot_tick is not None) or (val_start_tick is not None) or (extra_snap_tick is not None)
 
         if t_len == 0:
             empty_ps = dy_seq.new_empty((b, 0, c, m, self.summary_dim), dtype=torch.float32)
             empty_gr = dy_seq.new_empty((b, 0, m, m, LEARNED_GRAM_DIM), dtype=torch.float32)
+            if extra_snap_tick is not None:
+                return empty_ps, empty_gr, init_state, None, None, None
+            if want_extra:
+                return empty_ps, empty_gr, init_state, None, None
             return empty_ps, empty_gr, init_state
 
         cm = cv_mask_seq.float()  # (B, T, C)
@@ -1097,8 +1132,23 @@ class LearnedGatedPairMemory(nn.Module):
 
         # 3. Exact refresh-segment batched GEMM collapse + O(log S) parallel scan for P
         #    NEVER materializes (B, T, C, M, 2, K)! Only materializes (B, S, C, M, 2, K) with S <= R + 1!
-        need_end = (len(ref_list) == 0) or (ref_list[-1] != (t_len - 1))
-        target_ticks = ref_list + ([t_len - 1] if need_end else [])
+        if not want_extra:
+            need_end = (len(ref_list) == 0) or (ref_list[-1] != (t_len - 1))
+            target_ticks = ref_list + ([t_len - 1] if need_end else [])
+        else:
+            tick_set = set(ref_list)
+            tick_set.add(t_len - 1)
+            if snapshot_tick is not None:
+                s_tk_clamped = max(0, min(t_len - 1, int(snapshot_tick)))
+                tick_set.add(s_tk_clamped)
+            if extra_snap_tick is not None:
+                es_tk_clamped = max(0, min(t_len - 1, int(extra_snap_tick)))
+                tick_set.add(es_tk_clamped)
+            if val_start_tick is not None:
+                v_st_clamped = max(0, min(t_len - 1, int(val_start_tick)))
+                tick_set.update(range(v_st_clamped, t_len))
+            target_ticks = sorted(tick_set)
+            need_end = False
         intervals: list[tuple[int, int]] = []
         prev_t = 0
         for tk in target_ticks:
@@ -1153,7 +1203,16 @@ class LearnedGatedPairMemory(nn.Module):
         a_seg_exp = a_seg[:, :, None, :, None, :].expand(b, n_segs, c, m, 2, k_mem)
         p_seg = parallel_gated_linear_scan(a_seg_exp, b_seg, init_state.pair_mem.float())  # (B, S, C, M, 2, K)
         pair_mem_end = p_seg[:, -1]
-        p_ref = p_seg[:, :-1] if need_end else p_seg
+        if not want_extra:
+            p_ref = p_seg[:, :-1] if need_end else p_seg
+            tick_to_seg: Optional[dict[int, int]] = None
+        else:
+            tick_to_seg = {tk: pos for pos, tk in enumerate(target_ticks)}
+            if ref_list:
+                ref_pos_t = torch.tensor([tick_to_seg[rt] for rt in ref_list], device=dev, dtype=torch.long)
+                p_ref = p_seg[:, ref_pos_t]
+            else:
+                p_ref = p_seg[:, :0]
 
         # 4. Exact O(log T) parallel scans for compact M x M MV-Gram traces
         gf, gs = self._gram_gammas()
@@ -1218,7 +1277,55 @@ class LearnedGatedPairMemory(nn.Module):
             gram_u2_slow=gram_u2_slow_seq[:, -1],
             gram_u2_excit=gram_u2_excit_seq[:, -1],
         )
-        return pair_summary_r, gram_raw_r, end_state
+        if not want_extra:
+            return pair_summary_r, gram_raw_r, end_state
+
+        assert tick_to_seg is not None
+        snap_state: Optional[LearnedPairState] = None
+        if snapshot_tick is not None:
+            s_tk = max(0, min(t_len - 1, int(snapshot_tick)))
+            snap_state = LearnedPairState(
+                z_u=z_u_seq[:, s_tk],
+                pair_mem=p_seg[:, tick_to_seg[s_tk]],
+                pair_u2=u2_seq[:, s_tk],
+                pair_y2=y2_seq[:, s_tk],
+                gram_fast=gram_fast_seq[:, s_tk],
+                gram_slow=gram_slow_seq[:, s_tk],
+                gram_excit=gram_excit_seq[:, s_tk],
+                gram_u2_fast=gram_u2_fast_seq[:, s_tk],
+                gram_u2_slow=gram_u2_slow_seq[:, s_tk],
+                gram_u2_excit=gram_u2_excit_seq[:, s_tk],
+            )
+        val_pair_corr_abs: Optional[torch.Tensor] = None
+        if val_start_tick is not None:
+            v_st = max(0, min(t_len - 1, int(val_start_tick)))
+            v_pos_t = torch.tensor([tick_to_seg[tk] for tk in range(v_st, t_len)], device=dev, dtype=torch.long)
+            with torch.no_grad():
+                p_val = p_seg[:, v_pos_t].detach()
+                u2_val = u2_seq[:, v_st:].detach()
+                y2_val = y2_seq[:, v_st:].detach()
+                denom_v = torch.sqrt(
+                    (y2_val.clamp_min(0.0)[:, :, :, None, :, None] + 0.002)
+                    * (u2_val.clamp_min(0.0)[:, :, None, :, None, :] + 0.002)
+                )
+                val_pair_corr_abs = (p_val / denom_v).clamp(-1.0, 1.0).abs()
+        if extra_snap_tick is not None:
+            es_tk = max(0, min(t_len - 1, int(extra_snap_tick)))
+            with torch.no_grad():
+                extra_snap_state = LearnedPairState(
+                    z_u=z_u_seq[:, es_tk].detach(),
+                    pair_mem=p_seg[:, tick_to_seg[es_tk]].detach(),
+                    pair_u2=u2_seq[:, es_tk].detach(),
+                    pair_y2=y2_seq[:, es_tk].detach(),
+                    gram_fast=gram_fast_seq[:, es_tk].detach(),
+                    gram_slow=gram_slow_seq[:, es_tk].detach(),
+                    gram_excit=gram_excit_seq[:, es_tk].detach(),
+                    gram_u2_fast=gram_u2_fast_seq[:, es_tk].detach(),
+                    gram_u2_slow=gram_u2_slow_seq[:, es_tk].detach(),
+                    gram_u2_excit=gram_u2_excit_seq[:, es_tk].detach(),
+                )
+            return pair_summary_r, gram_raw_r, end_state, snap_state, val_pair_corr_abs, extra_snap_state
+        return pair_summary_r, gram_raw_r, end_state, snap_state, val_pair_corr_abs
 
 
 class LearnedBasisPoolEncoder(nn.Module):
@@ -1454,11 +1561,23 @@ class IntentWorkingMemory(nn.Module):
         plant_alarm_seq: torch.Tensor,
         mv_mask_seq: torch.Tensor,
         h_init: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Exact O(log T) FP32 parallel scan over `(B, T, M, d_ch)` -> `(z_mv_final_seq, h_last)`."""
+        *,
+        snapshot_tick: Optional[int] = None,
+        extra_snap_tick: Optional[int] = None,
+    ) -> Union[
+        tuple[torch.Tensor, torch.Tensor],
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]],
+    ]:
+        """Exact O(log T) FP32 parallel scan over `(B, T, M, d_ch)` -> `(z_mv_final_seq, h_last[, h_snap[, h_extra]])`."""
         b, t_len, m, _ = z_mv_seq.shape
         if t_len == 0:
-            return z_mv_seq.new_empty((b, 0, m, self.d_ch), dtype=torch.float32), h_init.float()
+            empty = z_mv_seq.new_empty((b, 0, m, self.d_ch), dtype=torch.float32)
+            if extra_snap_tick is not None:
+                return empty, h_init.float(), (h_init.float() if snapshot_tick is not None else None), h_init.float()
+            if snapshot_tick is not None:
+                return empty, h_init.float(), h_init.float()
+            return empty, h_init.float()
         if t_len == 1:
             z0, h1 = self.step(
                 z_mv_seq[:, 0],
@@ -1467,6 +1586,10 @@ class IntentWorkingMemory(nn.Module):
                 mv_mask_seq[:, 0],
                 h_init,
             )
+            if extra_snap_tick is not None:
+                return z0.unsqueeze(1), h1, (h1 if snapshot_tick is not None else None), h1.detach()
+            if snapshot_tick is not None:
+                return z0.unsqueeze(1), h1, h1
             return z0.unsqueeze(1), h1
 
         zf = z_mv_seq.float()
@@ -1512,6 +1635,18 @@ class IntentWorkingMemory(nn.Module):
         gate = F.silu(_linear_fp32(self.gate_proj, x_int))
         z_mv_final_seq = zf + _linear_fp32(self.out_proj, gate * h_cat) * mf
         h_last = torch.cat((h_r_seq[:, -1], h_re_seq[:, -1], h_im_seq[:, -1]), dim=-1)
+        if extra_snap_tick is not None:
+            h_snap_opt: Optional[torch.Tensor] = None
+            if snapshot_tick is not None:
+                s_tk = max(0, min(t_len - 1, int(snapshot_tick)))
+                h_snap_opt = torch.cat((h_r_seq[:, s_tk], h_re_seq[:, s_tk], h_im_seq[:, s_tk]), dim=-1)
+            es_tk = max(0, min(t_len - 1, int(extra_snap_tick)))
+            h_extra = torch.cat((h_r_seq[:, es_tk], h_re_seq[:, es_tk], h_im_seq[:, es_tk]), dim=-1).detach()
+            return z_mv_final_seq, h_last, h_snap_opt, h_extra
+        if snapshot_tick is not None:
+            s_tk = max(0, min(t_len - 1, int(snapshot_tick)))
+            h_snap = torch.cat((h_r_seq[:, s_tk], h_re_seq[:, s_tk], h_im_seq[:, s_tk]), dim=-1)
+            return z_mv_final_seq, h_last, h_snap
         return z_mv_final_seq, h_last
 
 

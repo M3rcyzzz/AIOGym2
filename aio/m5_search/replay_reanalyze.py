@@ -1330,6 +1330,7 @@ class PairedPersistReviseGroup:
     g_len: int
     max_t_p: int
     max_t_r: int
+    st_before_t0: Optional[M5State] = None
 
 
 def _prefix_group_key(
@@ -1663,6 +1664,8 @@ def forward_items_with_prefix_grad(
                         grp.prior,
                         grp.dt,
                         init_state=init_st_e,
+                        state_only=True,
+                        intent_warmup_window=16,
                     )
             st_e = end_st_e.detach()
             st_e.cached_edge_proj = None
@@ -1787,6 +1790,8 @@ def forward_items_chunk_with_prefix_grad(
                         grp.prior,
                         grp.dt,
                         init_state=init_st_e,
+                        state_only=True,
+                        intent_warmup_window=16,
                     )
             st_e = end_st_e.detach()
             st_e.cached_edge_proj = None
@@ -1844,6 +1849,28 @@ def forward_items_chunk_with_prefix_grad(
                 with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
                     v_log_0 = value_head.forward_from_state(policy, st_val_in, obs_fork_g)
                 v_logits_chunk = v_log_0.float().unsqueeze(1)
+        elif want_val and hasattr(value_head, "extract_features_sequence"):
+            assert value_head is not None
+            with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                mu_seq, _ls_seq, st_end, aux_c = policy.forward_sequence(
+                    obs_tail_b,
+                    prior_g,
+                    dt_g,
+                    init_state=st_in_g,
+                    return_paired_aux=True,
+                    val_start_tick=g_len,
+                )
+            mu_chunk = mu_seq[:, -m_max_t:].float()
+            obs_chunk_b = _slice_obs_v2_time(obs_tail_b, g_len, g_len + m_max_t)
+            feats_bm = value_head.extract_features_sequence(
+                aux_c["val_h_all"],
+                aux_c["val_ctx_cv"],
+                aux_c["val_ctx_mv"],
+                aux_c["val_pair_corr_abs"],
+                obs_v2_seq=obs_chunk_b,
+            )
+            with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                v_logits_chunk = value_head(feats_bm).float()
         elif want_val:
             assert value_head is not None
             # Split cleanly at tau=0 (exact forward & backward parity!) to obtain detached
@@ -1990,6 +2017,8 @@ def forward_items_paired_persist_revise(
                         grp.prior,
                         grp.dt,
                         init_state=init_st_e,
+                        state_only=True,
+                        intent_warmup_window=16,
                     )
             st_e = end_st_e.detach()
             st_e.cached_edge_proj = None
@@ -2001,64 +2030,86 @@ def forward_items_paired_persist_revise(
     for (g_len, _has_ctx, _tick_mod), entry_list in tail_groups.items():
         if len(entry_list) == 1:
             gk0, g0 = entry_list[0]
-            idxs = list(g0.idxs)
+            idxs_all = list(g0.idxs)
             e0 = g0.prefix_len - g_len
-            obs_pre_root = _slice_obs_v2_time(g0.obs_full, e0, g0.prefix_len + 1, contiguous=(e0 > 0))
-            prior_g = g0.prior
-            dt_g = g0.dt
-            st_warmup = st_by_key[gk0]
+            obs_pre_root_all = _slice_obs_v2_time(g0.obs_full, e0, g0.prefix_len + 1, contiguous=(e0 > 0))
+            prior_all = g0.prior
+            dt_all = g0.dt
+            st_warmup_all = st_by_key[gk0]
         else:
-            idxs = [orig_i for _gk, g in entry_list for orig_i in g.idxs]
-            obs_pre_root = cat_obs_v2_steps(
+            idxs_all = [orig_i for _gk, g in entry_list for orig_i in g.idxs]
+            obs_pre_root_all = cat_obs_v2_steps(
                 [_slice_obs_v2_time(g.obs_full, g.prefix_len - g_len, g.prefix_len + 1) for _gk, g in entry_list],
                 device=dev,
             )
-            prior_g = torch.cat([g.prior for _gk, g in entry_list], dim=0)
-            dt_g = torch.cat([g.dt for _gk, g in entry_list], dim=0)
-            st_warmup = M5State.cat_batch(
+            prior_all = torch.cat([g.prior for _gk, g in entry_list], dim=0)
+            dt_all = torch.cat([g.dt for _gk, g in entry_list], dim=0)
+            st_warmup_all = M5State.cat_batch(
                 [st_by_key[gk] for gk, _g in entry_list],
                 dim=0,
                 strict_tick=False,
             )
 
-        ord_items = [items[i] for i in idxs]
-        b_g = len(ord_items)
-
-        # Step 2: Differentiable prefix + root tick (L - g .. L, ending at tau = 0) ONCE
-        with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
-            mu_pre_root, _ls_pre_root, st_after_t0 = policy.forward_sequence(
-                obs_pre_root,
-                prior_g,
-                dt_g,
-                init_state=st_warmup,
-            )
-        mu_root = mu_pre_root[:, -1].float()  # (B_g, M)
-
-        # Step 3: ONE batched tail forward_sequence call for BOTH Branch P & Branch R
-        has_rev_idx = [row_i for row_i, it in enumerate(ord_items) if it.has_revise_branch]
-        max_t_p = max(
+        # Only split nominal (M_P <= 6) vs long-delay (M_P > 6) when BOTH sides have >= 2 items
+        # (prevents micro-fragmentation while keeping nominal items from paying an extra slow refresh!)
+        p_lens_all = [
             (
-                int(it.chunk_obs_v2.cv_feat.shape[1])
-                if (it.chunk_obs_v2 is not None and int(it.chunk_len) > 1 and int(it.chunk_obs_v2.cv_feat.shape[1]) > 0)
+                int(items[i].chunk_obs_v2.cv_feat.shape[1])  # type: ignore[union-attr]
+                if (
+                    items[i].chunk_obs_v2 is not None
+                    and int(items[i].chunk_len) > 1
+                    and int(items[i].chunk_obs_v2.cv_feat.shape[1]) > 0  # type: ignore[union-attr]
+                )
                 else 0
             )
-            for it in ord_items
-        )
-        max_t_r = max(
-            (
-                int(ord_items[r_i].rev_obs_v2.cv_feat.shape[1])  # type: ignore[union-attr]
-                for r_i in has_rev_idx
-            ),
-            default=0,
-        )
-        t_tail_max = max(max_t_p, max_t_r)
+            for i in idxs_all
+        ]
+        nom_pos = [pos_i for pos_i, pl_i in enumerate(p_lens_all) if pl_i <= 5]
+        ld_pos = [pos_i for pos_i, pl_i in enumerate(p_lens_all) if pl_i > 5]
+        if len(nom_pos) >= 2 and len(ld_pos) >= 2:
+            sub_pos_lists = [nom_pos, ld_pos]
+        else:
+            sub_pos_lists = [list(range(len(idxs_all)))]
 
-        mu_p_tail: Optional[torch.Tensor] = None
-        mu_r_tail: Optional[torch.Tensor] = None
-        obs_p_tail_dev: Optional[ObsV2Step] = None
+        can_fuse_snap = (getattr(policy.cfg, "temporal_mode", "gated_linear") == "gated_linear")
+        use_vec_val = want_val and hasattr(value_head, "extract_features_sequence")
 
-        if t_tail_max > 0:
-            tail_obs_parts: list[ObsV2Step] = []
+        for sub_pos in sub_pos_lists:
+            if len(sub_pos) == len(idxs_all):
+                idxs = idxs_all
+                obs_pre_root = obs_pre_root_all
+                prior_g = prior_all
+                dt_g = dt_all
+                st_warmup = st_warmup_all
+            else:
+                sub_t = torch.tensor(sub_pos, device=dev, dtype=torch.long)
+                idxs = [idxs_all[p] for p in sub_pos]
+                obs_pre_root = select_obs_v2_step(obs_pre_root_all, sub_t, device=dev)
+                prior_g = prior_all.index_select(0, sub_t)
+                dt_g = dt_all.index_select(0, sub_t)
+                st_warmup = st_warmup_all.index_select(sub_t, dim=0)
+
+            ord_items = [items[i] for i in idxs]
+            b_g = len(ord_items)
+            has_rev_idx = [row_i for row_i, it in enumerate(ord_items) if it.has_revise_branch]
+            max_t_p = max(
+                (
+                    int(it.chunk_obs_v2.cv_feat.shape[1])  # type: ignore[union-attr]
+                    if (
+                        it.chunk_obs_v2 is not None
+                        and int(it.chunk_len) > 1
+                        and int(it.chunk_obs_v2.cv_feat.shape[1]) > 0  # type: ignore[union-attr]
+                    )
+                    else 0
+                )
+                for it in ord_items
+            )
+            max_t_r = max(
+                (int(ord_items[r_i].rev_obs_v2.cv_feat.shape[1]) for r_i in has_rev_idx),  # type: ignore[union-attr]
+                default=0,
+            )
+
+            obs_p_tail_dev: Optional[ObsV2Step] = None
             if max_t_p > 0:
                 p_obs_cpu: list[ObsV2Step] = []
                 for it in ord_items:
@@ -2066,110 +2117,187 @@ def forward_items_paired_persist_revise(
                         seq_p = it.chunk_obs_v2
                     else:
                         seq_p = stack_obs_v2_steps([it.obs_v2_at_fork], dim=1)
-                    p_obs_cpu.append(_pad_obs_v2_time_to(seq_p, t_tail_max))
-                obs_p_padded_dev = cat_obs_v2_steps(p_obs_cpu, device=dev)
-                obs_p_tail_dev = (
-                    obs_p_padded_dev
-                    if max_t_p == t_tail_max
-                    else _slice_obs_v2_time(obs_p_padded_dev, 0, max_t_p, contiguous=True)
-                )
-                tail_obs_parts.append(obs_p_padded_dev)
+                    p_obs_cpu.append(_pad_obs_v2_time_to(seq_p, max_t_p))
+                obs_p_tail_dev = cat_obs_v2_steps(p_obs_cpu, device=dev)
 
+            obs_r_tail_dev: Optional[ObsV2Step] = None
             if max_t_r > 0 and has_rev_idx:
                 r_obs_cpu: list[ObsV2Step] = []
                 for r_i in has_rev_idx:
                     seq_r = ord_items[r_i].rev_obs_v2
                     assert seq_r is not None
-                    r_obs_cpu.append(_pad_obs_v2_time_to(seq_r, t_tail_max))
-                obs_r_padded_dev = cat_obs_v2_steps(r_obs_cpu, device=dev)
-                tail_obs_parts.append(obs_r_padded_dev)
+                    r_obs_cpu.append(_pad_obs_v2_time_to(seq_r, max_t_r))
+                obs_r_tail_dev = cat_obs_v2_steps(r_obs_cpu, device=dev)
 
-            if max_t_p > 0 and max_t_r > 0 and has_rev_idx:
-                rev_idx_t = torch.tensor(has_rev_idx, device=dev, dtype=torch.long)
-                obs_tail_combined = cat_obs_v2_steps(tail_obs_parts, device=dev)
-                st_tail_in = M5State.cat_batch(
-                    [st_after_t0, st_after_t0.index_select(rev_idx_t, dim=0)],
-                    dim=0,
-                    strict_tick=False,
+            mu_p_tail: Optional[torch.Tensor] = None
+            mu_r_tail: Optional[torch.Tensor] = None
+            v_logits_p: Optional[torch.Tensor] = None
+            st_before_t0: Optional[M5State] = None
+
+            if can_fuse_snap or (not has_rev_idx) or (max_t_p == 0):
+                # FUSED SINGLE-PASS BRANCH P (obs_pre_root + obs_p_tail in ONE forward_sequence call!)
+                # Extracts exact autograd-connected `st_after_t0` at tick `g_len` AND vectorized value features
+                # with ZERO `policy.step_act` loop, followed by tiny unpadded Branch R ONLY on `has_rev_idx`!
+                obs_p_full = (
+                    _cat_obs_v2_time((obs_pre_root, obs_p_tail_dev))
+                    if (max_t_p > 0 and obs_p_tail_dev is not None)
+                    else obs_pre_root
                 )
-                prior_tail = torch.cat((prior_g, prior_g.index_select(0, rev_idx_t)), dim=0)
-                dt_tail = torch.cat((dt_g, dt_g.index_select(0, rev_idx_t)), dim=0)
+                ema_snap_tk = (g_len - 1) if g_len >= 1 else None
                 with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
-                    mu_tail_all, _ls_tail_all, _st_tail_end = policy.forward_sequence(
-                        obs_tail_combined,
-                        prior_tail,
-                        dt_tail,
-                        init_state=st_tail_in,
-                    )
-                mu_p_tail = mu_tail_all[:b_g, :max_t_p].float()
-                mu_r_tail = mu_tail_all[b_g:, :max_t_r].float()
-            elif max_t_p > 0:
-                with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
-                    mu_tail_all, _ls_tail_all, _st_tail_end = policy.forward_sequence(
-                        tail_obs_parts[0],
+                    mu_p_all, _ls_p_all, _st_p_end, aux_p = policy.forward_sequence(
+                        obs_p_full,
                         prior_g,
                         dt_g,
-                        init_state=st_after_t0,
+                        init_state=st_warmup,
+                        return_paired_aux=True,
+                        snapshot_tick=g_len,
+                        val_start_tick=(g_len if use_vec_val else None),
+                        ema_snapshot_tick=ema_snap_tk,
                     )
-                mu_p_tail = mu_tail_all[:, :max_t_p].float()
-            elif max_t_r > 0 and has_rev_idx:
-                rev_idx_t = torch.tensor(has_rev_idx, device=dev, dtype=torch.long)
-                st_r_in = st_after_t0.index_select(rev_idx_t, dim=0)
-                with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
-                    mu_tail_all, _ls_tail_all, _st_tail_end = policy.forward_sequence(
-                        tail_obs_parts[0],
-                        prior_g.index_select(0, rev_idx_t),
-                        dt_g.index_select(0, rev_idx_t),
-                        init_state=st_r_in,
-                    )
-                mu_r_tail = mu_tail_all[:, :max_t_r].float()
+                mu_root = mu_p_all[:, g_len].float()
+                if max_t_p > 0:
+                    mu_p_tail = mu_p_all[:, g_len + 1 :].float()
+                st_after_t0 = aux_p["snapshot_state"]
+                st_before_t0 = (
+                    st_warmup.detach() if g_len == 0 else aux_p.get("ema_snapshot_state")
+                )
 
-        # Value head features strictly on detached Branch P states (zero policy trunk distortion!)
-        v_logits_p: Optional[torch.Tensor] = None
-        if want_val:
-            assert value_head is not None
-            obs_root_step = slice_obs_v2_step(obs_pre_root, -1)
-            with torch.no_grad():
-                st_v = st_after_t0.detach()
-                st_v.cached_edge_proj = None
-                feats_list: list[torch.Tensor] = [
-                    value_head.extract_features(policy, st_v, obs_root_step).detach()
-                ]
-                if max_t_p > 0 and obs_p_tail_dev is not None:
-                    for tau_idx in range(max_t_p):
-                        obs_tau = slice_obs_v2_step(obs_p_tail_dev, tau_idx)
+                if obs_r_tail_dev is not None and has_rev_idx:
+                    rev_idx_t = torch.tensor(has_rev_idx, device=dev, dtype=torch.long)
+                    st_r_in = st_after_t0.index_select(rev_idx_t, dim=0)
+                    with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                        mu_r_all, _ls_r_all, _st_r_end = policy.forward_sequence(
+                            obs_r_tail_dev,
+                            prior_g.index_select(0, rev_idx_t),
+                            dt_g.index_select(0, rev_idx_t),
+                            init_state=st_r_in,
+                        )
+                    mu_r_tail = mu_r_all.float()
+
+                if want_val:
+                    assert value_head is not None
+                    if use_vec_val and "val_h_all" in aux_p:
+                        obs_val_seq = _slice_obs_v2_time(obs_p_full, g_len, g_len + 1 + max_t_p)
+                        feats_bm = value_head.extract_features_sequence(
+                            aux_p["val_h_all"],
+                            aux_p["val_ctx_cv"],
+                            aux_p["val_ctx_mv"],
+                            aux_p["val_pair_corr_abs"],
+                            obs_v2_seq=obs_val_seq,
+                        )
                         with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
-                            _mv, _lsv, st_v = policy.step_act(
-                                obs_tau,
+                            v_logits_p = value_head(feats_bm).float()
+                    else:
+                        obs_root_step = slice_obs_v2_step(obs_pre_root, -1)
+                        with torch.no_grad():
+                            st_v = st_after_t0.detach()
+                            st_v.cached_edge_proj = None
+                            feats_list: list[torch.Tensor] = [
+                                value_head.extract_features(policy, st_v, obs_root_step).detach()
+                            ]
+                            if max_t_p > 0 and obs_p_tail_dev is not None:
+                                for tau_idx in range(max_t_p):
+                                    obs_tau = slice_obs_v2_step(obs_p_tail_dev, tau_idx)
+                                    with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                                        _mv, _lsv, st_v = policy.step_act(
+                                            obs_tau, prior_g, dt_g, st_v, lazy_hist_ring=True
+                                        )
+                                    feats_list.append(value_head.extract_features(policy, st_v, obs_tau).detach())
+                            feats_bm = torch.stack(feats_list, dim=1)
+                        with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                            v_logits_p = value_head(feats_bm).float()
+            else:
+                # Legacy gru_ms fallback when both Branch P tail and Branch R tail are active
+                with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                    mu_pre_root, _ls_pre_root, st_after_t0 = policy.forward_sequence(
+                        obs_pre_root,
+                        prior_g,
+                        dt_g,
+                        init_state=st_warmup,
+                    )
+                mu_root = mu_pre_root[:, -1].float()
+                aux_tail_p: Optional[dict[str, Any]] = None
+                if max_t_p > 0 and obs_p_tail_dev is not None:
+                    with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                        if use_vec_val:
+                            mu_p_raw, _ls_p, _st_p, aux_tail_p = policy.forward_sequence(
+                                obs_p_tail_dev,
                                 prior_g,
                                 dt_g,
-                                st_v,
-                                lazy_hist_ring=True,
+                                init_state=st_after_t0,
+                                return_paired_aux=True,
+                                val_start_tick=0,
                             )
-                        feats_list.append(value_head.extract_features(policy, st_v, obs_tau).detach())
-                feats_bm = torch.stack(feats_list, dim=1)  # (B_g, 1 + max_t_p, feat_dim)
-            with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
-                v_logits_p = value_head(feats_bm).float()
+                        else:
+                            mu_p_raw, _ls_p, _st_p = policy.forward_sequence(
+                                obs_p_tail_dev,
+                                prior_g,
+                                dt_g,
+                                init_state=st_after_t0,
+                            )
+                    mu_p_tail = mu_p_raw.float()
+                if obs_r_tail_dev is not None and has_rev_idx:
+                    rev_idx_t = torch.tensor(has_rev_idx, device=dev, dtype=torch.long)
+                    st_r_in = st_after_t0.index_select(rev_idx_t, dim=0)
+                    with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                        mu_r_raw, _ls_r, _st_r = policy.forward_sequence(
+                            obs_r_tail_dev,
+                            prior_g.index_select(0, rev_idx_t),
+                            dt_g.index_select(0, rev_idx_t),
+                            init_state=st_r_in,
+                        )
+                    mu_r_tail = mu_r_raw.float()
+                if want_val:
+                    assert value_head is not None
+                    obs_root_step = slice_obs_v2_step(obs_pre_root, -1)
+                    with torch.no_grad():
+                        f_root = value_head.extract_features(policy, st_after_t0.detach(), obs_root_step).detach()
+                        if max_t_p > 0 and obs_p_tail_dev is not None and aux_tail_p is not None and use_vec_val:
+                            f_tail = value_head.extract_features_sequence(
+                                aux_tail_p["val_h_all"],
+                                aux_tail_p["val_ctx_cv"],
+                                aux_tail_p["val_ctx_mv"],
+                                aux_tail_p["val_pair_corr_abs"],
+                                obs_v2_seq=obs_p_tail_dev,
+                            )
+                            feats_bm = torch.cat((f_root.unsqueeze(1), f_tail), dim=1)
+                        else:
+                            st_v = st_after_t0.detach()
+                            st_v.cached_edge_proj = None
+                            feats_list = [f_root]
+                            if max_t_p > 0 and obs_p_tail_dev is not None:
+                                for tau_idx in range(max_t_p):
+                                    obs_tau = slice_obs_v2_step(obs_p_tail_dev, tau_idx)
+                                    with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                                        _mv, _lsv, st_v = policy.step_act(
+                                            obs_tau, prior_g, dt_g, st_v, lazy_hist_ring=True
+                                        )
+                                    feats_list.append(value_head.extract_features(policy, st_v, obs_tau).detach())
+                            feats_bm = torch.stack(feats_list, dim=1)
+                    with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                        v_logits_p = value_head(feats_bm).float()
 
-        results.append(
-            PairedPersistReviseGroup(
-                idxs=idxs,
-                mu_root=mu_root,
-                mu_p_tail=mu_p_tail,
-                mu_r_tail=mu_r_tail,
-                has_rev_idx=has_rev_idx,
-                val_logits_p=v_logits_p,
-                st_after_t0=st_after_t0,
-                st_after_warmup=st_warmup,
-                obs_pre_root=obs_pre_root,
-                obs_p_tail=obs_p_tail_dev,
-                prior=prior_g,
-                dt=dt_g,
-                g_len=g_len,
-                max_t_p=max_t_p,
-                max_t_r=max_t_r,
+            results.append(
+                PairedPersistReviseGroup(
+                    idxs=idxs,
+                    mu_root=mu_root,
+                    mu_p_tail=mu_p_tail,
+                    mu_r_tail=mu_r_tail,
+                    has_rev_idx=has_rev_idx,
+                    val_logits_p=v_logits_p,
+                    st_after_t0=st_after_t0,
+                    st_after_warmup=st_warmup,
+                    obs_pre_root=obs_pre_root,
+                    obs_p_tail=obs_p_tail_dev,
+                    prior=prior_g,
+                    dt=dt_g,
+                    g_len=g_len,
+                    max_t_p=max_t_p,
+                    max_t_r=max_t_r,
+                    st_before_t0=st_before_t0,
+                )
             )
-        )
 
     return results
 
