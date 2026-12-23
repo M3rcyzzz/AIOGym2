@@ -347,6 +347,7 @@ class SearchDistillConfig:
     fast_fp32_clip: bool = False
     reuse_offset0_state: bool = False
     search_tail_refresh_mult: int = 1
+    collect_with_ema: bool = False
     ema_step_per_iter: bool = False
     policy_age_half_life: float = 0.0
     max_policy_age_iters: int = 35
@@ -1244,6 +1245,7 @@ class _StreamingEpisodeSlot:
     seg_idx: int
     target_segments: int = 1
     h_roll_ep: int = 48
+    quiet: bool = False
 
 
 def _episode_control_horizon(cfg: SearchDistillConfig) -> int:
@@ -1444,13 +1446,18 @@ class M5SearchDistillEngine:
         else:
             self.optimizer = torch.optim.AdamW(trainable_params, **adamw_kw)
 
-        age_hl_buf = float(cfg.policy_age_half_life) if float(getattr(cfg, "policy_age_half_life", 0.0)) > 0.0 else 15.0
+        use_loss_age_decay = float(getattr(cfg, "policy_age_half_life", 0.0)) > 0.0
+        age_hl_buf = float(cfg.policy_age_half_life) if use_loss_age_decay else 15.0
         self.replay_buffer = SearchReplayBuffer(
             max_items=int(cfg.replay_capacity),
             priority_floor=float(cfg.priority_floor),
             orig_scale_floor=float(cfg.orig_scale_floor),
             max_policy_age_iters=int(getattr(cfg, "max_policy_age_iters", 35)),
             policy_age_half_life=age_hl_buf,
+            # Single-application policy_age_decay: apply in distill_update loss weight when
+            # cfg.policy_age_half_life > 0 (never double-counted in sampling priority!), or
+            # in sampling priority only when legacy loss age decay is disabled.
+            apply_age_decay_in_priority=(not use_loss_age_decay),
         )
         self._py_rng = random.Random(int(cfg.seed) ^ 0x5EED1234)
         self._recent_val_ce: float = 10.0  # Starts high so bootstrap_weight ramps smoothly from 0
@@ -1649,7 +1656,8 @@ class M5SearchDistillEngine:
                 resumed_slot = self._stream_pool[slot_idx]
                 self._stream_pool[slot_idx] = None
 
-        policy = self.wrapper.policy
+        use_ema_collect = bool(getattr(cfg, "collect_with_ema", False))
+        policy = self.ema_policy if use_ema_collect else self.wrapper.policy
         value_head = getattr(self.wrapper, "value_head", None)
         was_training = policy.training
         policy.eval()
@@ -1665,6 +1673,7 @@ class M5SearchDistillEngine:
         try:
             if resumed_slot is not None:
                 tkt = resumed_slot.ticket
+                ep_calm = bool(getattr(resumed_slot, "quiet", tkt.quiet))
                 wo_meta = resumed_slot.wo_meta
                 seg_idx = int(resumed_slot.seg_idx)
                 target_segments = max(1, int(getattr(resumed_slot, "target_segments", n_stream_segs)))
@@ -1746,6 +1755,7 @@ class M5SearchDistillEngine:
                 nmv = int(batch.nmv)
                 sim_dev = batch.device
                 unpaired_obs = tkt.prior_mode == "none"
+                ep_calm = bool(tkt.quiet)
                 is_wired = batch.wiring_spec is not None
                 seg_idx = 0
                 pre_steps = int(tkt.prehistory_steps)
@@ -1836,7 +1846,7 @@ class M5SearchDistillEngine:
                             a_send.to(device=sim_dev, dtype=batch.dtype),
                             k_pre,
                             guard_mode=cfg.guard_mode,
-                            calm=False,
+                            calm=ep_calm,
                             unpermute=True,
                         )
                         pending_obs_gpu.append(obs_v2_p)
@@ -1987,6 +1997,7 @@ class M5SearchDistillEngine:
                             use_bf16=self.use_bf16,
                             seed=fork_seed,
                             guard_mode=cfg.guard_mode,
+                            calm=ep_calm,
                         )
                         fork_res = res
 
@@ -2194,6 +2205,7 @@ class M5SearchDistillEngine:
                                 created_iter=int(iter_idx) + 1,
                                 reanalyzed_iter=int(iter_idx) + 1,
                                 wired=is_wired,
+                                quiet=ep_calm,
                                 guard_mode=cfg.guard_mode,
                                 chunk_obs_v2=u_chunk_obs,
                                 chunk_actions=u_chunk_act,
@@ -2263,7 +2275,7 @@ class M5SearchDistillEngine:
                     exec_act.to(device=sim_dev, dtype=batch.dtype),
                     k_sim,
                     guard_mode=cfg.guard_mode,
-                    calm=False,
+                    calm=ep_calm,
                     unpermute=True,
                 )
 
@@ -2355,9 +2367,13 @@ class M5SearchDistillEngine:
                     seg_idx=int(seg_idx + 1),
                     target_segments=int(target_segments),
                     h_roll_ep=int(h_roll_ep),
+                    quiet=bool(ep_calm),
                 )
         finally:
-            policy.train(was_training)
+            if use_ema_collect and (self.ema_policy is not self.wrapper.policy):
+                self.ema_policy.eval()
+            else:
+                policy.train(was_training)
 
         self._last_fresh_items = fresh_items
         ep_summary_vals = (
@@ -2403,6 +2419,7 @@ class M5SearchDistillEngine:
             "shape": tkt.shape,
             "prior": tkt.prior_mode,
             "wired": bool(wo_meta.get("wired", is_wired)),
+            "quiet": bool(ep_calm),
             "seg_idx": int(seg_idx),
             "target_segments": int(target_segments),
             "stream_slot": int(slot_idx),
@@ -2824,9 +2841,11 @@ class M5SearchDistillEngine:
             }
         bw = _call_bootstrap_weight(self.wrapper, self._recent_val_ce, float(cfg.max_bootstrap_weight))
         re_seed = int(_mix_hash(cfg.seed, completed_step, "reanalyze") & 0x7FFFFFFF)
-        return self.replay_buffer.reanalyze_items(
+        use_ema_collect = bool(getattr(cfg, "collect_with_ema", False))
+        re_policy = self.ema_policy if use_ema_collect else self.wrapper.policy
+        res_re = self.replay_buffer.reanalyze_items(
             stale_groups,
-            policy=self.wrapper.policy,
+            policy=re_policy,
             value_head=getattr(self.wrapper, "value_head", None),
             search_fn=self.search_fn,
             search_cfg=self.search_cfg,
@@ -2836,6 +2855,9 @@ class M5SearchDistillEngine:
             bootstrap_weight=bw,
             use_bf16=self.use_bf16,
         )
+        if use_ema_collect and (self.ema_policy is not self.wrapper.policy):
+            self.ema_policy.eval()
+        return res_re
 
     # ------------------------------------------------------------------
     # Main Training Loop
