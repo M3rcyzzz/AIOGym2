@@ -43,30 +43,21 @@ print(u_next)
 
 ## 输入输出结构规范
 
-控制器仅消费严格因果的公开装置仪表与操作约束信号，支持任意规模（`N_cv × N_mv × N_dv`，从 `1×1` 单回路到 `48×20+` 全厂装置）及混合执行层级（`direct_actuator`、`built_in_sp`、`outer_pi_sp` / `pid_sp` 与 `direct`）。严禁输入装置机理方程、传递函数、真实增益/纯滞后、隐藏干扰、仿真器内部对象及商业价格/工单字段。
+AIO 以纯**工程量单位**（`°C`、`MPa`、`t/h`、`m³/h`、`%`、`rpm`）与工厂 DCS/SCADA 对接，**无需装置机理模型**（不要求传递函数、增益、时间常数或纯滞后）；现有安全联锁（SIS/ESD）、DCS 限幅与操作员权限始终保持独立。
 
-### 公开输入
-
-| 通道 / 分组 | 必需 / 可选公开字段 | 说明 |
+| 方向 | 接口分组 | 工厂 / DCS 工程信号 |
 |---|---|---|
-| **CV**（受控变量） | 实测值 `pv`、目标值 `target` 或区间 `[lo, hi]`、容差/带宽 `tol` / `band`、优先级/权重 `priority` / `zone_weight`、有效标志 `cv_known`、延时 `cv_age`、上下限启用标志 `lo_active` / `hi_active` | 支持工程量（`units="physical"`，`cv_age` 为秒）与 `units="normalized"`；无效量测置 `0` 屏蔽 |
-| **MV**（严格区分三信号） | **请求指令**（`command` / `sent` / `mv_req`）、**DCS 接受/生效值**（`applied` / `mv_pos`）、**实际执行反馈**（`actual` / `mv_achieved`，可选）；以及上下限 `[u_lo, u_hi]`、单步限幅 `Δu_max`、饱和标志 `mv_sat` | 下一步动作始终锚定在 **DCS 接受值** `u_accepted`；仅当与写入点同量纲（`mv_ach_same_dim`）时计算 `actual` 差值，`pid_output` 独立存放 |
-| **DV**（可测干扰） | 实测值 `pv`、有效标志 `cv_known`、延时 `cv_age`（可选） | 只读输入（`is_dv = 1`、控制权重为 `0`、关系先验 `[0, 0, 1]`） |
-| **CV–MV 关系先验** | 可选 `(C, M, 3)` 三元组 `[possible_link, signed_dir, dir_known]`（`[1, ±1, 1]` 已知方向，`[1, 0, 0]` 方向未知，`[0, 0, 1]` 无耦合 / DV） | 仅需粗粒度定性方向，无需传递函数、增益幅值或纯滞后；未知方向由闭环历史在线推断 |
-| **写权与时序元数据** | 周期 `dt`（`period_s`）、写权 `mv_write_auth`（`write_allowed`, `mode`）、写窗 `mv_write_window_open`（`period_ticks`）、确认状态 `mv_confirmed` / `ack`、发文资格 `mv_issue_eligible`、`in_flight_policy` | 统一编码为单位不变的 `ObsV2` 张量（`25` 维 CV、`16` 维 MV、`3` 维通道对先验） |
-
-### 控制输出与安全门控
-
-- **策略输出**：对每个 MV 输出联合归一化增量 `a_j ∈ [-1, 1]`，由单个纯神经权重文件（`actor.pt` / `best.pt`，`weights_only=True`，不含 critic/aux/search 键、无部署公式）直接前向推理产生。
-- **目标执行公式**（始终锚定在 DCS 接受值 `u_{j,t-1}^{accepted}`，绝不在未确认请求上盲目叠加）：
-
-$$u_{j,t} = \operatorname{clip}\!\left(u_{j,t-1}^{\text{accepted}} + a_j \cdot \Delta u_{j,\max},\; u_{j,\text{lo}},\; u_{j,\text{hi}}\right)$$
-
-- **确定性失效安全门控**：写权撤销、就地/手动模式、在途指令未确认或阻塞、写窗关闭、上下限冲突、非有限输入/输出，或关键量测缺失/超龄时，强制归零（`a_j = 0`）或拒绝写入（`status="unavailable"` / `"hold"`）。独立装置安全联锁（SIS/ESD）与 DCS 底层回退机制保持强制独立。
+| **输入** | **CV**（受控变量） | 位号、工程单位、实测值（`PV`）、单点设定值或允许区间 `[lo, hi]`、容差/死区、优先级、时间戳与化验延时、数据有效性/质量 |
+| **输入** | **MV**（操作变量） | 位号、单位、执行方式（PID 设定值、直控阀门/执行机构、变频器，支持同装置混用）、操作上下限 `[u_lo, u_hi]`、单周期最大步长 `Δu_max`、控制权/手自动、饱和状态，以及**严格分离的三类信号**：请求值 `requested`、DCS 实际接受值 `accepted`、实到反馈值 `actual` |
+| **输入** | **DV**（可测扰动，可选） | 只读可测扰动：位号、单位、`PV`、时间戳/延时、有效性 |
+| **输入** | **工厂历史数据** | 交接时按位号拉取的因果闭环历史（含有效性、时间戳、权限、限幅命中与指令接受记录），无需现场阶跃测试 |
+| **输入** | **极简 CV–MV 关系表**（可选） | 每对仅 3 个字段：`may_couple`（是否可能关联）、`direction`（`+`/`−`/`unknown`）、`direction_known`（方向是否已知）；未知方向留空由闭环历史推断 |
+| **输出** | **联合 MV 调整建议** | 受限步长 `Δu_j ∈ [-Δu_{j,max}, +Δu_{j,max}]` 与目标建议值，严格锚定在上一次 **DCS 实际接受值**上：$u_{j,t}^{\text{suggest}} = \operatorname{clip}(u_{j,t-1}^{\text{accepted}} + \Delta u_j,\; u_{j,\text{lo}},\; u_{j,\text{hi}})$ |
+| **输出** | **失效安全拒绝（`Δu = 0`）** | 前次指令未获 DCS 确认（`in-flight unconfirmed`）、控制权撤销或就地/手动、关键 CV 过期或坏点、写窗关闭或执行机构硬阻塞、输入非有限或畸形时，强制归零并拒绝写入 |
 
 完整规范文档：
-- 端到端输入输出与 `ObsV2` 张量规范：[docs/io-spec.zh-CN.md](docs/io-spec.zh-CN.md) · [English](docs/io-spec.md)
-- 现场接入协议与 JSON Schema：[docs/aio-control-v1.md](docs/aio-control-v1.md) · [docs/aio-control-v1.schema.json](docs/aio-control-v1.schema.json)
+- 工业工程输入输出规范：[docs/io-spec.zh-CN.md](docs/io-spec.zh-CN.md) · [English](docs/io-spec.md)
+- 现场通信协议与 JSON Schema（`aio.control/v1`）：[docs/aio-control-v1.md](docs/aio-control-v1.md) · [docs/aio-control-v1.schema.json](docs/aio-control-v1.schema.json)
 
 ## 本地运行
 
