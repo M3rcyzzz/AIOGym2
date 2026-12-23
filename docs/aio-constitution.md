@@ -57,6 +57,9 @@ This document codifies the non-negotiable north star, hard red lines, engineerin
      - **Pre-24h VM Recycle Backup & Seamless Resume (24 小时回收前远端备份铁律)**: Before Colab's 24-hour VM recycle line, always back up resumable training state (`last.pt`) and best deployable weights to persistent remote storage so fresh sessions can `--resume` seamlessly without losing progress, while never accumulating checkpoints on the local machine (per Local Mac Disk Hygiene).
 3. **Acceleration Without Accuracy Loss**: Every speedup must preserve or improve sample quality, numerical parity, and gradient fidelity.
 4. **Honest Go/No-Go Science**: Report raw data directly; never publish until decisively beating the incumbent open model without tail regressions.
+5. **Unlimited Token Budget & Aggressive Subagent Parallelism Law (无限 Token 额度与高并发 Subagent 铁律)**:
+   - The Chief Controller operates with an **unlimited token budget**. Actively and liberally spawn high-reasoning, specialized subagents (parallel engineering swarms, independent diagnostic scientists, code/math auditors, async benchmark evaluators, website maintainers) to dramatically accelerate execution speed and multiply research & engineering output — never artificially throttle subagent concurrency, depth of reasoning, or parallel workstreams to conserve tokens.
+   - Maintain strict isolation across parallel subagents: one clean temporary git worktree (`/tmp/wt-*`) per write subagent, zero edits to `/Users/mercy/codebase/AIOGym2`, zero interference with active GPU training jobs, and zero persistent multi-GB files left on the local Mac.
 
 ---
 
