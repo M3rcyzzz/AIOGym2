@@ -1379,7 +1379,25 @@
           ],
           "omniplan_mean_scored_loss": 28.001887,
           "omniplan_mean_loss": 26.499002,
-          "omniplan_safe_pct": 100.0
+          "omniplan_safe_pct": 100.0,
+          "hold_pre32_in_band": [
+            false,
+            false,
+            true,
+            false,
+            true,
+            true,
+            true,
+            true,
+            false,
+            true,
+            false,
+            false,
+            true,
+            true,
+            false,
+            true
+          ]
         },
         "dev-linear-24x10": {
           "status": "scored",
@@ -1517,7 +1535,17 @@
           ],
           "omniplan_mean_scored_loss": 5.753549,
           "omniplan_mean_loss": 5.48905,
-          "omniplan_safe_pct": 100.0
+          "omniplan_safe_pct": 100.0,
+          "hold_pre32_in_band": [
+            false,
+            true,
+            false,
+            true,
+            false,
+            true,
+            true,
+            false
+          ]
         },
         "dev-linear-48x20": {
           "status": "scored",
@@ -1613,7 +1641,13 @@
           ],
           "omniplan_mean_scored_loss": 4.278386,
           "omniplan_mean_loss": 4.319351,
-          "omniplan_safe_pct": 100.0
+          "omniplan_safe_pct": 100.0,
+          "hold_pre32_in_band": [
+            false,
+            true,
+            false,
+            false
+          ]
         },
         "dev-wired-normal-12x5": {
           "status": "scored",
@@ -1834,7 +1868,25 @@
           ],
           "omniplan_mean_scored_loss": 81.450535,
           "omniplan_mean_loss": 76.956833,
-          "omniplan_safe_pct": 100.0
+          "omniplan_safe_pct": 100.0,
+          "hold_pre32_in_band": [
+            true,
+            true,
+            true,
+            true,
+            false,
+            true,
+            true,
+            true,
+            false,
+            true,
+            true,
+            false,
+            true,
+            false,
+            true,
+            false
+          ]
         },
         "dev-fault-12x5": {
           "status": "scored",
@@ -1972,7 +2024,17 @@
           ],
           "omniplan_mean_scored_loss": 48.556418,
           "omniplan_mean_loss": 45.646893,
-          "omniplan_safe_pct": 100.0
+          "omniplan_safe_pct": 100.0,
+          "hold_pre32_in_band": [
+            false,
+            true,
+            false,
+            false,
+            false,
+            true,
+            true,
+            false
+          ]
         },
         "dev-mech-train6": {
           "status": "raw_only",
@@ -2093,7 +2155,15 @@
           ],
           "omniplan_mean_scored_loss": 74.677516,
           "omniplan_mean_loss": 69.283954,
-          "omniplan_safe_pct": 83.33
+          "omniplan_safe_pct": 83.33,
+          "hold_pre32_in_band": [
+            true,
+            true,
+            true,
+            false,
+            true,
+            true
+          ]
         },
         "dev-blind-12x5": {
           "status": "scored",

@@ -3236,6 +3236,322 @@ def score_dev_report_0_100(
     }
 
 
+# ==============================================================================
+# 33-Quiet / 25-Active Hold-Window Split Diagnostic (Issue #591 Comment #14)
+# ==============================================================================
+HOLD_WINDOW_SPLIT_SUITES: tuple[str, ...] = (
+    "dev-linear-12x5",
+    "dev-linear-24x10",
+    "dev-linear-48x20",
+    "dev-wired-normal-12x5",
+    "dev-fault-12x5",
+    "dev-mech-train6",
+)
+HOLD_PRE32_IN_BAND_THRESHOLD: float = 99.9999
+
+
+def load_hold_pre32_mask(refs_path: Optional[Union[Path, str]] = None) -> dict[str, list[bool]]:
+    """Load the cached 58-unit Hold `pre_32` in-band boolean mask from `dev_bench_refs.json`.
+
+    Returns `{suite_name: [bool, ...]}` across the 6 standard non-blind `full_720` suites
+    (33 True = Quiet-33 where Hold stays 100% in-band in `first_disturbance.pre_32`;
+     25 False = Active-25 where Hold is already out-of-band before `first_disturbance`).
+    """
+    refs = load_dev_bench_refs(refs_path)
+    modes = refs.get("modes")
+    full_mode = modes.get("full_720") if isinstance(modes, Mapping) else None
+    full_suites = full_mode.get("suites") if isinstance(full_mode, Mapping) else None
+    if not isinstance(full_suites, Mapping):
+        raise ValueError("dev_bench_refs.json is missing modes['full_720']['suites']")
+
+    out: dict[str, list[bool]] = {}
+    for sname in HOLD_WINDOW_SPLIT_SUITES:
+        sref = full_suites.get(sname)
+        if not isinstance(sref, Mapping):
+            raise KeyError(f"Missing suite {sname!r} in modes['full_720']['suites']")
+        raw_mask = sref.get("hold_pre32_in_band")
+        if not isinstance(raw_mask, list) or not all(isinstance(v, bool) for v in raw_mask):
+            raise ValueError(
+                f"Suite {sname!r} in modes['full_720']['suites'] is missing a boolean list 'hold_pre32_in_band'"
+            )
+        expected_n = sref.get("n_units")
+        if expected_n is not None and len(raw_mask) != int(expected_n):
+            raise ValueError(
+                f"Suite {sname!r} hold_pre32_in_band length {len(raw_mask)} != n_units {int(expected_n)}"
+            )
+        out[sname] = list(raw_mask)
+    return out
+
+
+def _unwrap_dev_720_report(obj: Mapping[str, Any]) -> tuple[Mapping[str, Any], Optional[Mapping[str, Any]]]:
+    """Accept either a raw `dev_diag_720` report (`{'suites': ...}`) or a wrapper (`{'report': {'suites': ...}}`)."""
+    if not isinstance(obj, Mapping):
+        raise TypeError(f"Expected a mapping for dev_diag_720 report, got {type(obj).__name__}")
+    if isinstance(obj.get("suites"), Mapping):
+        return obj, None
+    for key in ("report", "full_report"):
+        inner = obj.get(key)
+        if isinstance(inner, Mapping) and isinstance(inner.get("suites"), Mapping):
+            return inner, obj
+    raise ValueError(
+        "Report mapping must contain a 'suites' dict (or wrap one under 'report' / 'full_report')"
+    )
+
+
+def summarize_hold_window_split(
+    report: Mapping[str, Any],
+    hold_mask: Optional[Mapping[str, Sequence[bool]]] = None,
+    ref_report: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """Compute the exact equal-weighted 33-Quiet / 25-Active Hold-Window diagnostic (zero re-simulation).
+
+    Partitions the 58 non-blind `full_720` units by Hold's `first_disturbance.pre_32.in_band_pct >= 99.9999`
+    mask (cached in `aio/m4/dev_bench_refs.json`) and aggregates per-unit event-window metrics equally
+    across units, matching Issue #591 Comment #14.
+
+    Accepts either raw `dev_diag_720` report dicts (`{'suites': ...}`) or saved `eval_full_720_step*.json`
+    wrappers (`{'report': {'suites': ...}}`). Optionally computes pairwise `active25` deltas against
+    `ref_report` (`lower_pre32_cmd_tv_count`, `post96_in_band_improved/worse/tied`,
+    `pre32_in_band_improved/worse/tied`).
+    """
+    rep, _ = _unwrap_dev_720_report(report)
+    ref_rep, _ = _unwrap_dev_720_report(ref_report) if ref_report is not None else (None, None)
+
+    mask_src: Mapping[str, Sequence[bool]] = hold_mask if hold_mask is not None else load_hold_pre32_mask()
+    suite_order: list[str] = [s for s in HOLD_WINDOW_SPLIT_SUITES if s in mask_src]
+    suite_order.extend(s for s in mask_src if s not in suite_order)
+    if not suite_order:
+        raise ValueError("hold_mask must contain at least one suite")
+
+    suites_map = rep["suites"]
+    ref_suites_map = ref_rep["suites"] if ref_rep is not None else None
+
+    q_n = 0
+    q_knocked_out = 0
+    q_pre32_ib: list[Optional[float]] = []
+    q_pre32_tv: list[Optional[float]] = []
+    q_pre32_loss: list[Optional[float]] = []
+    q_post96_ib: list[Optional[float]] = []
+    q_post96_tv: list[Optional[float]] = []
+    q_post96_loss: list[Optional[float]] = []
+
+    a_n = 0
+    a_pre32_ib: list[Optional[float]] = []
+    a_pre32_tv: list[Optional[float]] = []
+    a_pre32_loss: list[Optional[float]] = []
+    a_post32_ib: list[Optional[float]] = []
+    a_post32_loss: list[Optional[float]] = []
+    a_post96_ib: list[Optional[float]] = []
+    a_post96_tv: list[Optional[float]] = []
+    a_post96_loss: list[Optional[float]] = []
+    a_rec_flags: list[bool] = []
+    a_rec_ticks: list[float] = []
+
+    cmp_lower_pre32_tv = 0
+    cmp_post96_imp = 0
+    cmp_post96_worse = 0
+    cmp_post96_tied = 0
+    cmp_pre32_imp = 0
+    cmp_pre32_worse = 0
+    cmp_pre32_tied = 0
+
+    per_suite: dict[str, dict[str, int]] = {}
+
+    for sname in suite_order:
+        m_list = [bool(v) for v in mask_src[sname]]
+        sres = suites_map.get(sname)
+        if not isinstance(sres, Mapping) or not isinstance(sres.get("units"), Sequence):
+            raise ValueError(f"Report is missing suite {sname!r} with per-unit 'units' records")
+        units = sres["units"]
+        if len(units) != len(m_list):
+            raise ValueError(
+                f"Suite {sname!r} unit count mismatch: report has {len(units)}, hold_mask has {len(m_list)}"
+            )
+
+        ref_units: Optional[Sequence[Any]] = None
+        if ref_suites_map is not None:
+            ref_sres = ref_suites_map.get(sname)
+            if not isinstance(ref_sres, Mapping) or not isinstance(ref_sres.get("units"), Sequence):
+                raise ValueError(f"Reference report is missing suite {sname!r} with per-unit 'units' records")
+            ref_units = ref_sres["units"]
+            if len(ref_units) != len(m_list):
+                raise ValueError(
+                    f"Reference report suite {sname!r} unit count mismatch: "
+                    f"ref has {len(ref_units)}, hold_mask has {len(m_list)}"
+                )
+
+        s_q_n = 0
+        s_q_ko = 0
+        s_a_n = 0
+
+        for idx, is_quiet in enumerate(m_list):
+            u = units[idx]
+            ev = (u.get("events") or {}).get("first_disturbance") or {} if isinstance(u, Mapping) else {}
+            pre32 = ev.get("pre_32") if isinstance(ev.get("pre_32"), Mapping) else {}
+            post32 = ev.get("post_32") if isinstance(ev.get("post_32"), Mapping) else {}
+            post96 = ev.get("post_96") if isinstance(ev.get("post_96"), Mapping) else {}
+
+            pre_ib = _clean_float(pre32.get("in_band_pct"))
+            pre_tv = _clean_float(pre32.get("cmd_tv"))
+            pre_loss = _clean_float(pre32.get("loss"))
+            p32_ib = _clean_float(post32.get("in_band_pct"))
+            p32_loss = _clean_float(post32.get("loss"))
+            p96_ib = _clean_float(post96.get("in_band_pct"))
+            p96_tv = _clean_float(post96.get("cmd_tv"))
+            p96_loss = _clean_float(post96.get("loss"))
+
+            if is_quiet:
+                q_n += 1
+                s_q_n += 1
+                if pre_ib is not None and pre_ib < HOLD_PRE32_IN_BAND_THRESHOLD:
+                    q_knocked_out += 1
+                    s_q_ko += 1
+                q_pre32_ib.append(pre_ib)
+                q_pre32_tv.append(pre_tv)
+                q_pre32_loss.append(pre_loss)
+                q_post96_ib.append(p96_ib)
+                q_post96_tv.append(p96_tv)
+                q_post96_loss.append(p96_loss)
+            else:
+                a_n += 1
+                s_a_n += 1
+                a_pre32_ib.append(pre_ib)
+                a_pre32_tv.append(pre_tv)
+                a_pre32_loss.append(pre_loss)
+                a_post32_ib.append(p32_ib)
+                a_post32_loss.append(p32_loss)
+                a_post96_ib.append(p96_ib)
+                a_post96_tv.append(p96_tv)
+                a_post96_loss.append(p96_loss)
+                if ev.get("recovered") is not None:
+                    a_rec_flags.append(bool(ev["recovered"]))
+                if ev.get("recovery_ticks") is not None:
+                    rt_f = _clean_float(ev["recovery_ticks"])
+                    if rt_f is not None:
+                        a_rec_ticks.append(rt_f)
+
+                if ref_units is not None:
+                    ru = ref_units[idx]
+                    rev = (ru.get("events") or {}).get("first_disturbance") or {} if isinstance(ru, Mapping) else {}
+                    r_pre32 = rev.get("pre_32") if isinstance(rev.get("pre_32"), Mapping) else {}
+                    r_post96 = rev.get("post_96") if isinstance(rev.get("post_96"), Mapping) else {}
+
+                    r_pre_tv = _clean_float(r_pre32.get("cmd_tv"))
+                    if pre_tv is not None and r_pre_tv is not None and pre_tv < r_pre_tv - 1e-12:
+                        cmp_lower_pre32_tv += 1
+
+                    r_p96_ib = _clean_float(r_post96.get("in_band_pct"))
+                    if p96_ib is not None and r_p96_ib is not None:
+                        d_p96 = p96_ib - r_p96_ib
+                        if d_p96 > 1e-6:
+                            cmp_post96_imp += 1
+                        elif d_p96 < -1e-6:
+                            cmp_post96_worse += 1
+                        else:
+                            cmp_post96_tied += 1
+
+                    r_pre_ib = _clean_float(r_pre32.get("in_band_pct"))
+                    if pre_ib is not None and r_pre_ib is not None:
+                        d_pre = pre_ib - r_pre_ib
+                        if d_pre > 1e-6:
+                            cmp_pre32_imp += 1
+                        elif d_pre < -1e-6:
+                            cmp_pre32_worse += 1
+                        else:
+                            cmp_pre32_tied += 1
+
+        per_suite[sname] = {
+            "n": len(m_list),
+            "quiet_n": s_q_n,
+            "quiet_knocked_out": s_q_ko,
+            "active_n": s_a_n,
+        }
+
+    quiet_out: dict[str, Any] = {
+        "n": int(q_n),
+        "knocked_out": int(q_knocked_out),
+        "pre32_in_band_pct": _clean_float(_mean_finite(q_pre32_ib)),
+        "pre32_cmd_tv": _clean_float(_mean_finite(q_pre32_tv)),
+        "pre32_loss": _clean_float(_mean_finite(q_pre32_loss)),
+        "post96_in_band_pct": _clean_float(_mean_finite(q_post96_ib)),
+        "post96_cmd_tv": _clean_float(_mean_finite(q_post96_tv)),
+        "post96_loss": _clean_float(_mean_finite(q_post96_loss)),
+    }
+    active_out: dict[str, Any] = {
+        "n": int(a_n),
+        "pre32_in_band_pct": _clean_float(_mean_finite(a_pre32_ib)),
+        "pre32_cmd_tv": _clean_float(_mean_finite(a_pre32_tv)),
+        "pre32_loss": _clean_float(_mean_finite(a_pre32_loss)),
+        "post32_in_band_pct": _clean_float(_mean_finite(a_post32_ib)),
+        "post32_loss": _clean_float(_mean_finite(a_post32_loss)),
+        "post96_in_band_pct": _clean_float(_mean_finite(a_post96_ib)),
+        "post96_cmd_tv": _clean_float(_mean_finite(a_post96_tv)),
+        "post96_loss": _clean_float(_mean_finite(a_post96_loss)),
+        "recovery_rate_pct": _clean_float(
+            100.0 * sum(1.0 for r in a_rec_flags if r) / float(len(a_rec_flags))
+            if a_rec_flags
+            else None
+        ),
+        "median_recovery_ticks": _clean_float(_quantile_finite(a_rec_ticks, 0.5)),
+    }
+    if ref_rep is not None:
+        active_out["lower_pre32_cmd_tv_count"] = int(cmp_lower_pre32_tv)
+        active_out["post96_in_band_improved"] = int(cmp_post96_imp)
+        active_out["post96_in_band_worse"] = int(cmp_post96_worse)
+        active_out["post96_in_band_tied"] = int(cmp_post96_tied)
+        active_out["pre32_in_band_improved"] = int(cmp_pre32_imp)
+        active_out["pre32_in_band_worse"] = int(cmp_pre32_worse)
+        active_out["pre32_in_band_tied"] = int(cmp_pre32_tied)
+
+    return {
+        "n_total": int(q_n + a_n),
+        "suites": suite_order,
+        "has_ref": bool(ref_rep is not None),
+        "quiet33": quiet_out,
+        "active25": active_out,
+        "per_suite": per_suite,
+    }
+
+
+def format_hold_window_split_line(summary: Mapping[str, Any], prefix: str = "") -> str:
+    """Format a compact one-line log summary for `summarize_hold_window_split`."""
+    q = summary.get("quiet33") or {}
+    a = summary.get("active25") or {}
+    q_n = int(q.get("n", 0))
+    a_n = int(a.get("n", 0))
+    n_tot = int(summary.get("n_total", q_n + a_n))
+    ko = q.get("knocked_out")
+    ko_s = f"{int(ko)}/{q_n}" if ko is not None else "n/a"
+
+    def _fp(val: Any, prec: int = 2, suffix: str = "") -> str:
+        if val is None or not math.isfinite(float(val)):
+            return "n/a"
+        return f"{float(val):.{prec}f}{suffix}"
+
+    rec_pct = _fp(a.get("recovery_rate_pct"), 1, "%")
+    rec_t = _fp(a.get("median_recovery_ticks"), 1, "t")
+    body = (
+        f"HoldSplit({n_tot}): "
+        f"quiet{q_n} ko={ko_s} pre32_ib={_fp(q.get('pre32_in_band_pct'), 2, '%')} "
+        f"pre32_tv={_fp(q.get('pre32_cmd_tv'), 4)} | "
+        f"active{a_n} pre32_ib={_fp(a.get('pre32_in_band_pct'), 2, '%')} "
+        f"post96_ib={_fp(a.get('post96_in_band_pct'), 2, '%')} "
+        f"pre32_tv={_fp(a.get('pre32_cmd_tv'), 4)} "
+        f"rec={rec_pct}({rec_t})"
+    )
+    if a.get("lower_pre32_cmd_tv_count") is not None:
+        body += (
+            f" | vs_ref: tv_down={int(a['lower_pre32_cmd_tv_count'])}/{a_n} "
+            f"post96_ib=+{int(a.get('post96_in_band_improved', 0))}"
+            f"/-{int(a.get('post96_in_band_worse', 0))}"
+            f"/={int(a.get('post96_in_band_tied', 0))}"
+        )
+    pfx = str(prefix)
+    if not pfx:
+        return body
+    return f"{pfx.rstrip()} {body}"
+
+
 def _fmt_f(val: Optional[float], width: int = 7, prec: int = 3) -> str:
     if val is None or not math.isfinite(float(val)):
         return f"{'n/a':>{width}}"
@@ -3396,6 +3712,8 @@ __all__ = [
     "DEV_LINEAR_MIX_FAMILIES",
     "DEV_BENCH_REFS_PATH",
     "BLIND_PRIMARY_ARMS",
+    "HOLD_WINDOW_SPLIT_SUITES",
+    "HOLD_PRE32_IN_BAND_THRESHOLD",
     "DevDiagSuiteSpec",
     "DEV_DIAG_SUITES",
     "DEFAULT_SUITE_ORDER",
@@ -3407,9 +3725,12 @@ __all__ = [
     "run_blind_counterfactual_suite",
     "run_dev_720_diagnostic",
     "load_dev_bench_refs",
+    "load_hold_pre32_mask",
     "resolve_dev_bench_mode",
     "get_dev_bench_refs_summary",
     "score_dev_report_0_100",
+    "summarize_hold_window_split",
+    "format_hold_window_split_line",
     "format_summary_table",
     "dumps_strict_json",
 ]
