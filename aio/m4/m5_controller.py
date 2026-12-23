@@ -279,12 +279,23 @@ def compute_public_write_auth_and_clip(
     *,
     device: torch.device,
     unbatched: bool,
+    use_fp64: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute scale-invariant write-authority mask and bound-clipped normalized move in `[-1, 1]`.
 
     Pure public tensor ops (ZERO `.item()` / CPU syncs, 100% invariant between physical and normalized).
+
+    Args:
+        obs: Public observation mapping (`mv_pos`/`mv_lo`/`mv_hi`/`mv_slew` or wired write-point keys).
+        action: Proposed normalized move tensor in `[-1, 1]`.
+        device: Target compute device.
+        unbatched: Whether `obs` inputs are unbatched 1D tensors/arrays.
+        use_fp64: If `True` (default, keeps physical-unit deployment 100% bit-identical in FP64),
+            run bound-clipping arithmetic in `torch.float64`. If `False`, opt-in FP32 fast path
+            matching FP64 to `< 1e-6` on normalized `[0, 1]` bounds while avoiding 1:64 FP64
+            throttling on Blackwell GB202 during batched search rollouts.
     """
-    f64 = torch.float64
+    work_dtype = torch.float64 if use_fp64 else torch.float32
     use_wp = (
         obs.get("mv_write_point_pos") is not None
         and obs.get("mv_write_point_lo") is not None
@@ -292,29 +303,29 @@ def compute_public_write_auth_and_clip(
         and obs.get("mv_write_point_slew_nom") is not None
     )
     if use_wp:
-        mv_pos = _as_2d_tensor(obs["mv_write_point_pos"], device, f64, unbatched=unbatched)
-        mv_lo = _as_2d_tensor(obs["mv_write_point_lo"], device, f64, unbatched=unbatched)
-        mv_hi = _as_2d_tensor(obs["mv_write_point_hi"], device, f64, unbatched=unbatched)
-        mv_slew_nom = _as_2d_tensor(obs["mv_write_point_slew_nom"], device, f64, unbatched=unbatched)
+        mv_pos = _as_2d_tensor(obs["mv_write_point_pos"], device, work_dtype, unbatched=unbatched)
+        mv_lo = _as_2d_tensor(obs["mv_write_point_lo"], device, work_dtype, unbatched=unbatched)
+        mv_hi = _as_2d_tensor(obs["mv_write_point_hi"], device, work_dtype, unbatched=unbatched)
+        mv_slew_nom = _as_2d_tensor(obs["mv_write_point_slew_nom"], device, work_dtype, unbatched=unbatched)
         mv_slew_raw = obs.get("mv_write_point_slew")
         mv_slew = (
-            _as_2d_tensor(mv_slew_raw, device, f64, unbatched=unbatched)
+            _as_2d_tensor(mv_slew_raw, device, work_dtype, unbatched=unbatched)
             if mv_slew_raw is not None
             else mv_slew_nom
         )
     else:
-        mv_pos = _as_2d_tensor(obs["mv_pos"], device, f64, unbatched=unbatched)
-        mv_lo = _as_2d_tensor(obs["mv_lo"], device, f64, unbatched=unbatched)
-        mv_hi = _as_2d_tensor(obs["mv_hi"], device, f64, unbatched=unbatched)
-        mv_slew = _as_2d_tensor(obs["mv_slew"], device, f64, unbatched=unbatched)
+        mv_pos = _as_2d_tensor(obs["mv_pos"], device, work_dtype, unbatched=unbatched)
+        mv_lo = _as_2d_tensor(obs["mv_lo"], device, work_dtype, unbatched=unbatched)
+        mv_hi = _as_2d_tensor(obs["mv_hi"], device, work_dtype, unbatched=unbatched)
+        mv_slew = _as_2d_tensor(obs["mv_slew"], device, work_dtype, unbatched=unbatched)
         mv_slew_nom_raw = obs.get("mv_slew_nom")
         mv_slew_nom = (
-            _as_2d_tensor(mv_slew_nom_raw, device, f64, unbatched=unbatched)
+            _as_2d_tensor(mv_slew_nom_raw, device, work_dtype, unbatched=unbatched)
             if mv_slew_nom_raw is not None
             else mv_slew
         )
 
-    mv_mask = _as_2d_tensor(obs["mv_mask"], device, f64, unbatched=unbatched)
+    mv_mask = _as_2d_tensor(obs["mv_mask"], device, work_dtype, unbatched=unbatched)
     active_mv = mv_mask > 0.5
     # Scale-invariant pinned check relative to nominal slew (never hardcoded in raw units!)
     slew_scale = mv_slew_nom.clamp_min(1e-12)
@@ -323,27 +334,29 @@ def compute_public_write_auth_and_clip(
 
     lim_raw = obs.get("mv_lim_conflict")
     lim_conflict = (
-        _as_2d_tensor(lim_raw, device, f64, unbatched=unbatched).clamp(0.0, 1.0)
+        _as_2d_tensor(lim_raw, device, work_dtype, unbatched=unbatched).clamp(0.0, 1.0)
         if lim_raw is not None
         else torch.zeros_like(mv_mask)
     )
-    write_auth = mv_movable.to(f64) * (1.0 - lim_conflict).clamp(0.0, 1.0)
+    write_auth = mv_movable.to(work_dtype) * (1.0 - lim_conflict).clamp(0.0, 1.0)
 
     w_auth_raw = obs.get("mv_write_auth")
     if w_auth_raw is not None:
-        write_auth = write_auth * _as_2d_tensor(w_auth_raw, device, f64, unbatched=unbatched).clamp(0.0, 1.0)
+        write_auth = write_auth * _as_2d_tensor(w_auth_raw, device, work_dtype, unbatched=unbatched).clamp(0.0, 1.0)
 
     write_auth_mask = write_auth > 0.5
     issue_raw = obs.get("mv_issue_eligible")
     if issue_raw is not None:
-        write_auth_mask = write_auth_mask & (_as_2d_tensor(issue_raw, device, f64, unbatched=unbatched) > 0.5)
+        write_auth_mask = write_auth_mask & (_as_2d_tensor(issue_raw, device, work_dtype, unbatched=unbatched) > 0.5)
     else:
         win_raw = obs.get("mv_write_window_open")
         if win_raw is not None:
-            write_auth_mask = write_auth_mask & (_as_2d_tensor(win_raw, device, f64, unbatched=unbatched) > 0.5)
+            write_auth_mask = write_auth_mask & (_as_2d_tensor(win_raw, device, work_dtype, unbatched=unbatched) > 0.5)
 
-    a_f64 = torch.nan_to_num(action.to(device=device, dtype=f64), nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
-    a_auth = a_f64 * write_auth_mask.to(f64)
+    a_work = torch.nan_to_num(action.to(device=device, dtype=work_dtype), nan=0.0, posinf=1.0, neginf=-1.0).clamp(
+        -1.0, 1.0
+    )
+    a_auth = a_work * write_auth_mask.to(work_dtype)
     raw_delta = a_auth * mv_slew
     if use_wp:
         up_avail = torch.minimum((mv_hi - mv_pos).clamp_min(0.0), mv_slew)
