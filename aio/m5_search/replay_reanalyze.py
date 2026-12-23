@@ -259,6 +259,59 @@ def _ensure_cpu_1b_seq(seq: ObsV2Step, *, clone: bool = True) -> ObsV2Step:
     )
 
 
+def _cat_obs_v2_time(parts: Sequence[ObsV2Step]) -> ObsV2Step:
+    """Concatenate `(B, T_k, ...)` `ObsV2Step` tensors along time dim 1."""
+    if len(parts) == 1:
+        return parts[0]
+    return ObsV2Step(
+        cv_feat=torch.cat([s.cv_feat for s in parts], dim=1),
+        mv_feat=torch.cat([s.mv_feat for s in parts], dim=1),
+        dy_innov=torch.cat([s.dy_innov for s in parts], dim=1),
+        d2y_innov=torch.cat([s.d2y_innov for s in parts], dim=1),
+        du_innov=torch.cat([s.du_innov for s in parts], dim=1),
+        cv_mask=torch.cat([s.cv_mask for s in parts], dim=1),
+        mv_mask=torch.cat([s.mv_mask for s in parts], dim=1),
+        is_dv=torch.cat([s.is_dv for s in parts], dim=1),
+        is_flat=torch.cat([s.is_flat for s in parts], dim=1),
+        err_eff=torch.cat([s.err_eff for s in parts], dim=1),
+        viol_lo=torch.cat([s.viol_lo for s in parts], dim=1),
+        viol_hi=torch.cat([s.viol_hi for s in parts], dim=1),
+        log_stiff=torch.cat([s.log_stiff for s in parts], dim=1),
+        cv_weight=torch.cat([s.cv_weight for s in parts], dim=1),
+        mv_auth=torch.cat([s.mv_auth for s in parts], dim=1),
+    )
+
+
+def _pad_obs_v2_time_to(seq: ObsV2Step, target_t: int) -> ObsV2Step:
+    """Pad a `(B, T, ...)` `ObsV2Step` up to `target_t` along dim 1 by repeating the last tick (causal no-op)."""
+    t_cur = int(seq.cv_feat.shape[1])
+    pad = int(target_t) - t_cur
+    if pad <= 0:
+        return seq
+
+    def _pad(t: torch.Tensor) -> torch.Tensor:
+        tail = t[:, -1:].expand(-1, pad, *t.shape[2:])
+        return torch.cat((t, tail), dim=1)
+
+    return ObsV2Step(
+        cv_feat=_pad(seq.cv_feat),
+        mv_feat=_pad(seq.mv_feat),
+        dy_innov=_pad(seq.dy_innov),
+        d2y_innov=_pad(seq.d2y_innov),
+        du_innov=_pad(seq.du_innov),
+        cv_mask=_pad(seq.cv_mask),
+        mv_mask=_pad(seq.mv_mask),
+        is_dv=_pad(seq.is_dv),
+        is_flat=_pad(seq.is_flat),
+        err_eff=_pad(seq.err_eff),
+        viol_lo=_pad(seq.viol_lo),
+        viol_hi=_pad(seq.viol_hi),
+        log_stiff=_pad(seq.log_stiff),
+        cv_weight=_pad(seq.cv_weight),
+        mv_auth=_pad(seq.mv_auth),
+    )
+
+
 def _slice_obs_v2_time(
     seq: ObsV2Step,
     start: int,
@@ -482,10 +535,11 @@ def _is_cpu_f32_detached_m5_state(st: M5State) -> bool:
 
 
 def m5_state_to_cpu(st: M5State, *, clone: bool = True) -> M5State:
-    """Return a detached float32 CPU copy of `st` with `cached_edge_proj=None`."""
-    if (not clone) and _is_cpu_f32_detached_m5_state(st):
-        return st
-    return st._transform_fields(
+    """Return a detached float32 CPU copy of `st` with `cached_edge_proj=None` and flushed `hist_ring`."""
+    st_use = st.flush_hist_ring() if int(getattr(st, "_hist_stage_len", 0)) > 0 else st
+    if (not clone) and _is_cpu_f32_detached_m5_state(st_use):
+        return st_use
+    return st_use._transform_fields(
         lambda t: _tensor_to_cpu_f32(t, clone=clone),
         edge_proj_fn=lambda _ep: None,
         learned_pair_fn=lambda lp: LearnedPairState.from_tuple(
@@ -567,6 +621,7 @@ class SearchReplayItem:
     wired: bool = False
     guard_mode: str = "adaptive_fast"
     reanalyze_count: int = 0
+    chunk_obs_v2: Optional[ObsV2Step] = None
     chunk_actions: Optional[torch.Tensor] = None
     chunk_auth_mask: Optional[torch.Tensor] = None
     chunk_value_targets: Optional[torch.Tensor] = None
@@ -670,6 +725,15 @@ class SearchReplayItem:
 
         # Optional chunk-ready closed-loop trajectory targets (100% no-op when None / chunk_len == 1)
         self.chunk_len = max(1, int(self.chunk_len))
+        if self.chunk_obs_v2 is not None:
+            if isinstance(self.chunk_obs_v2, ObsV2Step):
+                if int(self.chunk_obs_v2.cv_feat.shape[1]) == 0:
+                    self.chunk_obs_v2 = None
+                else:
+                    self.chunk_obs_v2 = _ensure_cpu_1b_seq(self.chunk_obs_v2, clone=do_copy)
+            else:
+                steps_c = [_ensure_cpu_1b_step(s, clone=do_copy) for s in self.chunk_obs_v2]
+                self.chunk_obs_v2 = stack_obs_v2_steps(steps_c, dim=1) if steps_c else None
         if self.chunk_actions is not None:
             ca = self.chunk_actions.detach().to(device="cpu", dtype=torch.float32)
             if ca.ndim == 3 and ca.shape[0] == 1:
@@ -720,6 +784,14 @@ class SearchReplayItem:
         self._obs_seq_cpu = seq
         self._obs_seq_sig = sig
         return seq
+
+    def get_obs_full_chunk_seq_cpu(self) -> tuple[ObsV2Step, int]:
+        """Return `(obs_seq_cpu, chunk_len_eff)` of shape `(1, len(obs_prefix) + chunk_len_eff, ...)`."""
+        base = self.get_obs_full_seq_cpu()
+        if self.chunk_obs_v2 is None or int(self.chunk_obs_v2.cv_feat.shape[1]) == 0:
+            return base, 1
+        m_eff = 1 + int(self.chunk_obs_v2.cv_feat.shape[1])
+        return _cat_obs_v2_time((base, self.chunk_obs_v2)), m_eff
 
     @property
     def has_reanalyze_snapshot(self) -> bool:
@@ -784,7 +856,7 @@ class SearchReplayItem:
 # ==============================================================================
 @dataclass
 class PreparedPrefixGroup:
-    """Pre-stacked & device-uploaded causal sequence bundle `(B_g, prefix_len + 1, ...)`."""
+    """Pre-stacked & device-uploaded causal sequence bundle `(B_g, prefix_len + chunk_len, ...)`."""
 
     prefix_len: int
     idxs: list[int]
@@ -792,6 +864,23 @@ class PreparedPrefixGroup:
     prior: torch.Tensor
     dt: torch.Tensor
     init_m5_state: Optional[M5State] = None
+    chunk_len: int = 1
+
+
+@dataclass
+class ChunkForwardGroup:
+    """Differentiable suffix + dense chunk forward output for one aligned subgroup."""
+
+    idxs: list[int]
+    mu_chunk: torch.Tensor                        # (B_g, M_max_g, M) FP32 (with grad!)
+    val_logits_chunk: Optional[torch.Tensor]      # (B_g, M_max_g, num_bins) FP32 or None
+    st_after_fork: M5State                        # M5State after final chunk tick (or fork when M_max_g == 1)
+    obs_tail: ObsV2Step                           # (B_g, g_len + M_max_g, ...) on device
+    prior: torch.Tensor                           # (B_g, C, M, 3) on device
+    dt: torch.Tensor                              # (B_g,) on device
+    st_after_warmup: M5State                      # detached M5State right BEFORE grad tail (5x faster EMA!)
+    g_len: int                                    # prefix grad tail length before tau = 0
+    chunk_len: int                                # M_max_g >= 1
 
 
 def _prefix_group_key(
@@ -813,6 +902,7 @@ def prepare_obs_prefix_groups(
     *,
     device: Union[str, torch.device],
     refresh_cadence: Optional[int] = None,
+    include_chunks: bool = False,
 ) -> dict[tuple[int, bool, bool, int], PreparedPrefixGroup]:
     """Group shape-homogeneous `items` by `(len(obs_prefix), init_m5_state phase)` and upload ONCE to `device`."""
     if not items:
@@ -825,7 +915,19 @@ def prepare_obs_prefix_groups(
     prepared: dict[tuple[int, bool, bool, int], PreparedPrefixGroup] = {}
     for g_key, idxs in raw_groups.items():
         plen, has_init, _has_ctx, _tick_key = g_key
-        obs_full = cat_obs_v2_steps([items[i].get_obs_full_seq_cpu() for i in idxs], device=dev)
+        if include_chunks:
+            seq_pairs = [items[i].get_obs_full_chunk_seq_cpu() for i in idxs]
+            m_max_g = max(m_i for _s, m_i in seq_pairs)
+            if m_max_g > 1:
+                target_t = plen + m_max_g
+                obs_full = cat_obs_v2_steps(
+                    [_pad_obs_v2_time_to(s, target_t) for s, _m_i in seq_pairs], device=dev
+                )
+            else:
+                obs_full = cat_obs_v2_steps([s for s, _m_i in seq_pairs], device=dev)
+        else:
+            m_max_g = 1
+            obs_full = cat_obs_v2_steps([items[i].get_obs_full_seq_cpu() for i in idxs], device=dev)
         prior_b = torch.stack([items[i].prior for i in idxs], dim=0).to(device=dev, dtype=torch.float32)
         dt_b = torch.tensor([items[i].dt for i in idxs], device=dev, dtype=torch.float32)
         init_st_dev: Optional[M5State] = None
@@ -842,6 +944,7 @@ def prepare_obs_prefix_groups(
             prior=prior_b,
             dt=dt_b,
             init_m5_state=init_st_dev,
+            chunk_len=m_max_g,
         )
     return prepared
 
@@ -1040,6 +1143,214 @@ def forward_items_with_prefix_grad(
         mu_fork_g = mu_seq[:, -1].float()
         obs_fork_g = slice_obs_v2_step(obs_tail_b, -1)
         results.append((idxs, mu_fork_g, st_after_fork, obs_fork_g))
+
+    return results
+
+
+def forward_items_chunk_with_prefix_grad(
+    policy: M5Policy,
+    items: Sequence[SearchReplayItem],
+    *,
+    device: Union[str, torch.device],
+    use_bf16: bool = False,
+    prefix_grad_len: int = 16,
+    value_head: Optional[Any] = None,
+    compute_value: bool = False,
+    prepared_groups: Optional[Mapping[Any, PreparedPrefixGroup]] = None,
+) -> list[ChunkForwardGroup]:
+    """Replay causal prefixes + dense winner chunks (`M_max >= 1`) with detached warmup & differentiable tail.
+
+    For each item with prefix length `L` and chunk length `M_i >= 1`:
+      - Detached early warmup runs on `0 .. L - g - 1` (`g = min(L, prefix_grad_len)`) starting
+        from `init_m5_state` (preserving exact long-horizon memory) to produce detached `st_after_warmup`.
+      - Differentiable tail runs `policy.forward_sequence` WITH gradients over `g + M_max` ticks
+        (`obs_prefix[L - g:] + [obs_v2_at_fork] + chunk_obs_v2`), so `pipe_edge_w`, `glr`/`gru`,
+        `pair_mem`, `axial_blocks`, `refine_steps`, and `mu_head` ALL receive dense gradients across
+        every valid chunk tick `tau = 0 .. M_i - 1`.
+      - When `value_head is not None and compute_value`, computes detached-state DreamerV3 TwoHot
+        `val_logits_chunk: (B_g, M_max, num_bins)` across ALL `M_max` chunk ticks without distorting
+        policy trunk gradients.
+      - Exposes `st_after_warmup` and `obs_tail` on every returned `ChunkForwardGroup` so `engine.py`
+        can compute the EMA trust-region anchor over ONLY the `16..24` tail ticks (`5x` faster!).
+    """
+    if not items:
+        return []
+    ncv = items[0].ncv
+    nmv = items[0].nmv
+    for it in items[1:]:
+        if (it.ncv, it.nmv) != (ncv, nmv):
+            raise ValueError(
+                f"forward_items_chunk_with_prefix_grad requires homogeneous (ncv, nmv); "
+                f"expected {(ncv, nmv)}, got {(it.ncv, it.nmv)}"
+            )
+
+    dev = torch.device(device)
+    ac_type = dev.type if dev.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
+    ac_enabled = bool(use_bf16 and dev.type == "cuda")
+    p_grad = max(0, int(prefix_grad_len))
+    refresh_cadence = max(1, int(policy.cfg.refresh))
+    want_val = (value_head is not None) and bool(compute_value)
+
+    groups = (
+        prepared_groups
+        if prepared_groups is not None
+        else prepare_obs_prefix_groups(
+            items, device=dev, refresh_cadence=refresh_cadence, include_chunks=True
+        )
+    )
+
+    # 1. Detached early-prefix warmup per group (`0 .. e_len - 1`)
+    st_by_key: dict[Any, M5State] = {}
+    tail_groups: dict[tuple[int, bool, int], list[tuple[Any, PreparedPrefixGroup]]] = {}
+
+    for g_key, grp in groups.items():
+        plen = int(grp.prefix_len)
+        g_len = min(plen, p_grad)
+        e_len = plen - g_len
+        init_st_e = (
+            grp.init_m5_state.detach()
+            if grp.init_m5_state is not None
+            else policy.init_state(len(grp.idxs), ncv, nmv, device=dev)
+        )
+        if e_len <= 0:
+            st_e = init_st_e.clone() if grp.init_m5_state is not None else init_st_e
+            st_e.cached_edge_proj = None
+        else:
+            with torch.no_grad():
+                obs_seq_e = _slice_obs_v2_time(grp.obs_full, 0, e_len)
+                with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                    _mu_e, _ls_e, end_st_e = policy.forward_sequence(
+                        obs_seq_e,
+                        grp.prior,
+                        grp.dt,
+                        init_state=init_st_e,
+                    )
+            st_e = end_st_e.detach()
+            st_e.cached_edge_proj = None
+        st_by_key[g_key] = st_e
+        tail_key = (g_len, bool(st_e.has_ctx), int(st_e.tick) % refresh_cadence)
+        tail_groups.setdefault(tail_key, []).append((g_key, grp))
+
+    # 2. Differentiable suffix + dense chunk forward grouped by `(g_len, has_ctx, tick % refresh)`
+    results: list[ChunkForwardGroup] = []
+    for (g_len, _has_ctx, _tick_mod), entry_list in tail_groups.items():
+        m_max_t = max(max(1, int(g.chunk_len)) for _gk, g in entry_list)
+        if len(entry_list) == 1:
+            gk0, g0 = entry_list[0]
+            idxs = list(g0.idxs)
+            e0 = g0.prefix_len - g_len
+            obs_tail_b = _slice_obs_v2_time(
+                g0.obs_full, e0, g0.prefix_len + m_max_t, contiguous=(e0 > 0)
+            )
+            prior_g = g0.prior
+            dt_g = g0.dt
+            st_in_g = st_by_key[gk0]
+        else:
+            idxs = [orig_i for _gk, g in entry_list for orig_i in g.idxs]
+            tail_slices: list[ObsV2Step] = []
+            target_tail_len = g_len + m_max_t
+            for _gk, g in entry_list:
+                e_i = g.prefix_len - g_len
+                sl_i = _slice_obs_v2_time(g.obs_full, e_i, g.prefix_len + max(1, int(g.chunk_len)))
+                if int(sl_i.cv_feat.shape[1]) < target_tail_len:
+                    sl_i = _pad_obs_v2_time_to(sl_i, target_tail_len)
+                tail_slices.append(sl_i)
+            obs_tail_b = cat_obs_v2_steps(tail_slices, device=dev)
+            prior_g = torch.cat([g.prior for _gk, g in entry_list], dim=0)
+            dt_g = torch.cat([g.dt for _gk, g in entry_list], dim=0)
+            st_in_g = M5State.cat_batch(
+                [st_by_key[gk] for gk, _g in entry_list],
+                dim=0,
+                strict_tick=False,
+            )
+
+        v_logits_chunk: Optional[torch.Tensor] = None
+        if m_max_t == 1:
+            with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                mu_seq, _ls_seq, st_end = policy.forward_sequence(
+                    obs_tail_b,
+                    prior_g,
+                    dt_g,
+                    init_state=st_in_g,
+                )
+            mu_chunk = mu_seq[:, -1:].float()
+            if want_val:
+                assert value_head is not None
+                st_val_in = st_end.detach() if hasattr(st_end, "detach") else st_end
+                obs_fork_g = slice_obs_v2_step(obs_tail_b, -1)
+                with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                    v_log_0 = value_head.forward_from_state(policy, st_val_in, obs_fork_g)
+                v_logits_chunk = v_log_0.float().unsqueeze(1)
+        elif want_val:
+            assert value_head is not None
+            # Split cleanly at tau=0 (exact forward & backward parity!) to obtain detached
+            # `st_before_fork` with ZERO extra prefix compute, then extract per-tick value features!
+            with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                if g_len > 0:
+                    obs_pre_tail = _slice_obs_v2_time(obs_tail_b, 0, g_len)
+                    _mu_pre, _ls_pre, st_before_fork = policy.forward_sequence(
+                        obs_pre_tail,
+                        prior_g,
+                        dt_g,
+                        init_state=st_in_g,
+                    )
+                else:
+                    st_before_fork = st_in_g
+                obs_chunk_b = _slice_obs_v2_time(obs_tail_b, g_len, g_len + m_max_t, contiguous=True)
+                mu_chunk_raw, _ls_chunk, st_end = policy.forward_sequence(
+                    obs_chunk_b,
+                    prior_g,
+                    dt_g,
+                    init_state=st_before_fork,
+                )
+            mu_chunk = mu_chunk_raw.float()
+
+            feats_list: list[torch.Tensor] = []
+            with torch.no_grad():
+                st_v = st_before_fork.detach()
+                st_v.cached_edge_proj = None
+                for tau in range(m_max_t):
+                    obs_tau = slice_obs_v2_step(obs_chunk_b, tau)
+                    if tau < m_max_t - 1:
+                        with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                            _mv, _lsv, st_v = policy.step_act(
+                                obs_tau,
+                                prior_g,
+                                dt_g,
+                                st_v,
+                                lazy_hist_ring=True,
+                            )
+                        st_v_feat = st_v
+                    else:
+                        st_v_feat = st_end.detach()
+                    feats_list.append(value_head.extract_features(policy, st_v_feat, obs_tau).detach())
+                feats_bm = torch.stack(feats_list, dim=1)  # (B_g, M_max_t, feat_dim)
+            with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                v_logits_chunk = value_head(feats_bm).float()  # (B_g, M_max_t, num_bins)
+        else:
+            with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                mu_seq, _ls_seq, st_end = policy.forward_sequence(
+                    obs_tail_b,
+                    prior_g,
+                    dt_g,
+                    init_state=st_in_g,
+                )
+            mu_chunk = mu_seq[:, -m_max_t:].float()
+
+        results.append(
+            ChunkForwardGroup(
+                idxs=idxs,
+                mu_chunk=mu_chunk,
+                val_logits_chunk=v_logits_chunk,
+                st_after_fork=st_end,
+                obs_tail=obs_tail_b,
+                prior=prior_g,
+                dt=dt_g,
+                st_after_warmup=st_in_g,
+                g_len=g_len,
+                chunk_len=m_max_t,
+            )
+        )
 
     return results
 
@@ -1292,6 +1603,22 @@ def _run_reanalyze_subgroup(
     cand_w_cpu = res.cand_weights.detach().to(device="cpu", dtype=torch.float32)
     elite_cpu = res.elite_macro.detach().to(device="cpu", dtype=torch.float32)
 
+    res_ca = getattr(res, "chunk_actions", None)
+    res_cam = getattr(res, "chunk_auth_mask", None)
+    res_cvt = getattr(res, "chunk_value_targets", None)
+    res_cvm = getattr(res, "chunk_valid_mask", None)
+    res_cobs = getattr(res, "chunk_obs_v2", None)
+    has_res_chunks = res_ca is not None and res_cvm is not None
+    ca_cpu = res_ca.detach().to(device="cpu", dtype=torch.float32) if has_res_chunks else None
+    cam_cpu = res_cam.detach().to(device="cpu", dtype=torch.bool) if (has_res_chunks and res_cam is not None) else None
+    cvt_cpu = res_cvt.detach().to(device="cpu", dtype=torch.float32) if (has_res_chunks and res_cvt is not None) else None
+    cvm_cpu = res_cvm.detach().to(device="cpu", dtype=torch.bool) if has_res_chunks else None
+    cobs_seq_cpu = (
+        obs_v2_step_to_cpu(stack_obs_v2_steps(res_cobs, dim=1))
+        if (has_res_chunks and res_cobs is not None and len(res_cobs) > 0)
+        else None
+    )
+
     improv_sum = 0.0
     improved_cnt = 0
     q_delta_sum = 0.0
@@ -1313,6 +1640,32 @@ def _run_reanalyze_subgroup(
         item.improvement_over_orig = new_improv if math.isfinite(new_improv) else 0.0
         item.reanalyzed_iter = int(current_iter) if current_iter is not None else (int(item.reanalyzed_iter) + 1)
         item.reanalyze_count += 1
+
+        if has_res_chunks and ca_cpu is not None and cvm_cpu is not None:
+            m_i = max(1, int(cvm_cpu[loc_i].sum().item()))
+            if m_i > 1 and cobs_seq_cpu is not None and int(cobs_seq_cpu.cv_feat.shape[1]) >= (m_i - 1):
+                item.chunk_len = m_i
+                item.chunk_obs_v2 = _slice_obs_v2_time(
+                    select_obs_v2_step(cobs_seq_cpu, loc_i, device="cpu"), 0, m_i - 1, contiguous=True
+                )
+                item.chunk_actions = ca_cpu[loc_i, :m_i].clone().contiguous()
+                item.chunk_auth_mask = cam_cpu[loc_i, :m_i].clone().contiguous() if cam_cpu is not None else None
+                item.chunk_value_targets = cvt_cpu[loc_i, :m_i].clone().contiguous() if cvt_cpu is not None else None
+                item.chunk_valid_mask = cvm_cpu[loc_i, :m_i].clone().contiguous()
+            else:
+                item.chunk_len = 1
+                item.chunk_obs_v2 = None
+                item.chunk_actions = None
+                item.chunk_auth_mask = None
+                item.chunk_value_targets = None
+                item.chunk_valid_mask = None
+        else:
+            item.chunk_len = 1
+            item.chunk_obs_v2 = None
+            item.chunk_actions = None
+            item.chunk_auth_mask = None
+            item.chunk_value_targets = None
+            item.chunk_valid_mask = None
 
         improv_sum += item.improvement_over_orig
         if item.improvement_over_orig > 0.0:
@@ -1731,6 +2084,7 @@ class SearchReplayBuffer:
         rng: Optional[Union[random.Random, np.random.Generator, int]] = None,
         *,
         current_iter: Optional[int] = None,
+        exclude_ids: Optional[set[int]] = None,
     ) -> dict[tuple[int, int], list[SearchReplayItem]]:
         """Sample up to `batch_size` items via domain-balanced prioritized sampling, grouped by `(ncv, nmv)`.
 
@@ -1738,19 +2092,29 @@ class SearchReplayBuffer:
         items are drawn proportionally while preserving diversity within each distillation batch.
         """
         n_avail = len(self._items)
-        k = min(max(0, int(batch_size)), n_avail)
-        if k <= 0:
+        req_k = max(0, int(batch_size))
+        if req_k <= 0 or n_avail == 0:
             return {}
 
         weights = self._sampling_weights(current_iter=current_iter)
         rand_u = self._rand_uniform(rng)
 
-        if k == n_avail:
-            chosen_indices = list(range(n_avail))
+        if exclude_ids:
+            elig_indices = [idx for idx, it in enumerate(self._items) if it.item_id not in exclude_ids]
+        else:
+            elig_indices = list(range(n_avail))
+
+        k = min(req_k, len(elig_indices))
+        if k <= 0:
+            return {}
+
+        if k == len(elig_indices):
+            chosen_indices = elig_indices
         else:
             # Efraimidis-Spirakis A-Res key: log(u) / w (largest keys win)
             scored: list[tuple[float, int]] = []
-            for idx, w in enumerate(weights):
+            for idx in elig_indices:
+                w = weights[idx]
                 u = max(1e-12, min(1.0 - 1e-12, rand_u()))
                 key = math.log(u) / max(1e-9, w)
                 scored.append((key, idx))
@@ -1846,6 +2210,7 @@ __all__ = [
     "SearchReplayItem",
     "SearchReplayBuffer",
     "PreparedPrefixGroup",
+    "ChunkForwardGroup",
     "prepare_obs_prefix_groups",
     "split_obs_v2_full_seq",
     "select_obs_v2_step",
@@ -1858,6 +2223,7 @@ __all__ = [
     "select_m5_state_unit_cpu",
     "reconstruct_m5_states_for_items",
     "forward_items_with_prefix_grad",
+    "forward_items_chunk_with_prefix_grad",
     "invoke_search_at_fork",
     "reanalyze_items",
 ]

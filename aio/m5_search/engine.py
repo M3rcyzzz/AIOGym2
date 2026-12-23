@@ -95,10 +95,14 @@ from aio.m4.obs_v2 import (
     init_obs_v2_state,
     stack_obs_v2_steps,
 )
+from aio.m5_search.horizon_adapt import compute_causal_delay_horizon
 from aio.m5_search.replay_reanalyze import (
+    ChunkForwardGroup,
     PreparedPrefixGroup,
     SearchReplayBuffer,
     SearchReplayItem,
+    _slice_obs_v2_time,
+    forward_items_chunk_with_prefix_grad,
     forward_items_with_prefix_grad,
     invoke_search_at_fork,
     m5_state_to_cpu,
@@ -330,6 +334,28 @@ class SearchDistillConfig:
     diff_step_scales: tuple[float, ...] = (0.15, 0.35, 0.65)
     diff_policy_continuation: bool = False
 
+    # V4 Search & Distillation Upgrades (100% backward-compatible legacy defaults!)
+    distill_target_mode: Literal["mixture", "best", "expected_target"] = "mixture"
+    dense_chunk_len: int = 1
+    adaptive_horizon: bool = False
+    max_adaptive_horizon: int = 144
+    max_adaptive_diff_horizon: int = 136
+    diff_multi_knot: bool = False
+    diff_shared_path_steps: int = 3
+    prune_collapsed_worlds: bool = False
+    lazy_hist_ring: bool = False
+    fast_fp32_clip: bool = False
+    reuse_offset0_state: bool = False
+    search_tail_refresh_mult: int = 1
+    ema_step_per_iter: bool = False
+    policy_age_half_life: float = 0.0
+    max_policy_age_iters: int = 35
+    fresh_mix_frac: float = 0.0
+    long_stream_prob: float = 1.0
+    jitter_wired_fork_parity: bool = False
+    allow_tf32: bool = False
+    compile_policy: bool = False
+
     # Off-Policy Replay & Periodic Reanalyze
     replay_capacity: int = 2048
     max_prefix_len: int = 128
@@ -404,6 +430,29 @@ class SearchDistillConfig:
             raise ValueError(
                 f"cuda_empty_cache_every must be >= 0, got {self.cuda_empty_cache_every!r}"
             )
+        if self.distill_target_mode not in ("mixture", "best", "expected_target"):
+            raise ValueError(
+                f"Unsupported distill_target_mode={self.distill_target_mode!r}; "
+                "expected 'mixture', 'best', or 'expected_target'"
+            )
+        if int(self.dense_chunk_len) < 1:
+            raise ValueError(f"dense_chunk_len must be >= 1, got {self.dense_chunk_len!r}")
+        if int(self.max_adaptive_horizon) < 1:
+            raise ValueError(f"max_adaptive_horizon must be >= 1, got {self.max_adaptive_horizon!r}")
+        if int(self.max_adaptive_diff_horizon) < 1:
+            raise ValueError(f"max_adaptive_diff_horizon must be >= 1, got {self.max_adaptive_diff_horizon!r}")
+        if int(self.diff_shared_path_steps) < 1:
+            raise ValueError(f"diff_shared_path_steps must be >= 1, got {self.diff_shared_path_steps!r}")
+        if int(self.search_tail_refresh_mult) < 1:
+            raise ValueError(f"search_tail_refresh_mult must be >= 1, got {self.search_tail_refresh_mult!r}")
+        if float(self.policy_age_half_life) < 0.0:
+            raise ValueError(f"policy_age_half_life must be >= 0, got {self.policy_age_half_life!r}")
+        if int(self.max_policy_age_iters) < 0:
+            raise ValueError(f"max_policy_age_iters must be >= 0, got {self.max_policy_age_iters!r}")
+        if not (0.0 <= float(self.fresh_mix_frac) <= 1.0):
+            raise ValueError(f"fresh_mix_frac must be in [0, 1], got {self.fresh_mix_frac!r}")
+        if not (0.0 <= float(self.long_stream_prob) <= 1.0):
+            raise ValueError(f"long_stream_prob must be in [0, 1], got {self.long_stream_prob!r}")
 
     def to_m5_config(self) -> M5Config:
         return M5Config(
@@ -839,6 +888,17 @@ def _build_search_config(cfg: SearchDistillConfig, *, use_bf16: bool = False) ->
         "diff_n_grad_steps": int(cfg.diff_n_grad_steps),
         "diff_step_scales": tuple(float(x) for x in cfg.diff_step_scales),
         "diff_policy_continuation": bool(getattr(cfg, "diff_policy_continuation", False)),
+        "adaptive_horizon": bool(getattr(cfg, "adaptive_horizon", False)),
+        "max_adaptive_horizon": int(getattr(cfg, "max_adaptive_horizon", 144)),
+        "max_adaptive_diff_horizon": int(getattr(cfg, "max_adaptive_diff_horizon", 136)),
+        "diff_multi_knot": bool(getattr(cfg, "diff_multi_knot", False)),
+        "diff_shared_path_steps": int(getattr(cfg, "diff_shared_path_steps", 3)),
+        "dense_chunk_len": int(getattr(cfg, "dense_chunk_len", 1)),
+        "prune_collapsed_worlds": bool(getattr(cfg, "prune_collapsed_worlds", False)),
+        "lazy_hist_ring": bool(getattr(cfg, "lazy_hist_ring", False)),
+        "fast_fp32_clip": bool(getattr(cfg, "fast_fp32_clip", False)),
+        "reuse_offset0_state": bool(getattr(cfg, "reuse_offset0_state", False)),
+        "search_tail_refresh_mult": int(getattr(cfg, "search_tail_refresh_mult", 1)),
     }
     try:
         accepted = {f.name for f in dc_fields(SearchConfig)}
@@ -984,6 +1044,7 @@ def select_fork_anchor_ticks(
     seed: int,
     horizon_ticks: int = 48,
     align: int = 8,
+    parity_jitter: bool = False,
 ) -> list[int]:
     """Select `n_forks` diverse anchor ticks across `[0, episode_steps)` covering handover/disturbance/late.
 
@@ -992,13 +1053,17 @@ def select_fork_anchor_ticks(
     and increasing GPU distillation micro-batch size cleanly without sacrificing temporal diversity.
     Anchor `0` remains near handover (`[0, min(8, steps // 16)]`), stepping by `max(1, align // 2)`
     so both exact handover (`0`), mid-refresh (`4`), and first-patch (`8`) phases stay represented.
+    When `parity_jitter=True` (for wired batches with `period_ticks=2`), adds deterministic `{0, +1}`
+    parity jitter per anchor so both even (open) and odd (closed-gate) ticks are covered!
     """
     steps = max(1, int(episode_steps))
     k = max(1, min(int(n_forks), steps))
     if k == 1:
-        if steps <= 4:
-            return [0]
         rng = random.Random(int(seed) & 0x7FFFFFFF)
+        if steps <= 4:
+            if parity_jitter and steps >= 2:
+                return [rng.randint(0, 1)]
+            return [0]
         hi = max(1, min(steps - 1, max(1, steps - max(4, horizon_ticks // 2))))
         return [rng.randint(0, hi)]
 
@@ -1042,6 +1107,9 @@ def select_fork_anchor_ticks(
                         cand = raw
             else:
                 cand = raw
+        if parity_jitter and steps >= 2:
+            if rng.randint(0, 1) == 1 and (cand + 1) < steps and (cand + 1) not in used:
+                cand += 1
         while cand in used and cand + 1 < steps:
             cand += 1
         while cand in used and cand - 1 >= 0:
@@ -1174,16 +1242,24 @@ class _StreamingEpisodeSlot:
     guided_age: torch.Tensor
     k_offset: int
     seg_idx: int
+    target_segments: int = 1
+    h_roll_ep: int = 48
 
 
 def _episode_control_horizon(cfg: SearchDistillConfig) -> int:
     """Return total control horizon passed to Hflash batch builders for single or multi-segment episodes."""
+    h_runway = max(
+        int(cfg.horizon_ticks),
+        int(cfg.max_adaptive_horizon) if bool(getattr(cfg, "adaptive_horizon", False)) else int(cfg.horizon_ticks),
+    )
     if int(cfg.stream_segments) <= 1:
+        if bool(getattr(cfg, "adaptive_horizon", False)):
+            return int(cfg.episode_steps) + h_runway + 16
         return int(cfg.episode_steps)
     return (
         max(0, int(cfg.max_prehistory))
         + int(cfg.stream_segments) * int(cfg.episode_steps)
-        + int(cfg.horizon_ticks)
+        + h_runway
         + 16
     )
 
@@ -1196,6 +1272,7 @@ def _plan_episode_segment_anchors(
     search_seed: int,
     horizon_ticks: int,
     align: int,
+    parity_jitter: bool = False,
 ) -> list[list[int]]:
     """Pre-compute deterministic per-segment fork anchor offsets for all segments of an episode."""
     out: list[list[int]] = []
@@ -1212,6 +1289,7 @@ def _plan_episode_segment_anchors(
                 seed=seg_seed,
                 horizon_ticks=horizon_ticks,
                 align=align,
+                parity_jitter=parity_jitter,
             )
         )
     return out
@@ -1301,8 +1379,9 @@ class M5SearchDistillEngine:
             (self.device.type == "cuda") if cfg.bf16 is None else bool(cfg.bf16 and self.device.type == "cuda")
         )
         if self.device.type == "cuda":
-            torch.backends.cuda.matmul.allow_tf32 = False
-            torch.backends.cudnn.allow_tf32 = False
+            enable_tf32 = bool(getattr(cfg, "allow_tf32", False) and self.use_bf16)
+            torch.backends.cuda.matmul.allow_tf32 = enable_tf32
+            torch.backends.cudnn.allow_tf32 = enable_tf32
 
         self.out_dir = Path(cfg.out_dir).expanduser()
         self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -1343,6 +1422,12 @@ class M5SearchDistillEngine:
         self.ema_policy: M5Policy = _get_ema_policy(self.wrapper)
         self.ema_policy.eval()
 
+        if bool(getattr(cfg, "compile_policy", False)) and self.device.type == "cuda":
+            if hasattr(self.wrapper.policy, "compile_modules"):
+                self.wrapper.policy.compile_modules(mode="default", dynamic=True)
+            if self.ema_policy is not self.wrapper.policy and hasattr(self.ema_policy, "compile_modules"):
+                self.ema_policy.compile_modules(mode="default", dynamic=True)
+
         trainable_params = self._trainable_params()
         adamw_kw: dict[str, Any] = {
             "lr": float(cfg.lr),
@@ -1359,10 +1444,13 @@ class M5SearchDistillEngine:
         else:
             self.optimizer = torch.optim.AdamW(trainable_params, **adamw_kw)
 
+        age_hl_buf = float(cfg.policy_age_half_life) if float(getattr(cfg, "policy_age_half_life", 0.0)) > 0.0 else 15.0
         self.replay_buffer = SearchReplayBuffer(
             max_items=int(cfg.replay_capacity),
             priority_floor=float(cfg.priority_floor),
             orig_scale_floor=float(cfg.orig_scale_floor),
+            max_policy_age_iters=int(getattr(cfg, "max_policy_age_iters", 35)),
+            policy_age_half_life=age_hl_buf,
         )
         self._py_rng = random.Random(int(cfg.seed) ^ 0x5EED1234)
         self._recent_val_ce: float = 10.0  # Starts high so bootstrap_weight ramps smoothly from 0
@@ -1380,6 +1468,9 @@ class M5SearchDistillEngine:
         self._stream_pool: list[Optional[_StreamingEpisodeSlot]] = [None] * self._stream_pool_size
         self._stream_cursor: int = 0
         self._next_episode_ticket_idx: int = 0
+        self._last_fresh_items: list[SearchReplayItem] = []
+        self._long_slots_opened: int = 0
+        self._total_slots_opened: int = 0
 
     def _trainable_params(self) -> list[torch.nn.Parameter]:
         """Collect trainable parameters of online `policy` and `value_head` (excluding frozen EMA)."""
@@ -1466,6 +1557,8 @@ class M5SearchDistillEngine:
         self._stream_pool = [None] * self._stream_pool_size
         self._stream_cursor = int(ck.get("stream_cursor", self.start_step % self._stream_pool_size))
         self._next_episode_ticket_idx = int(ck.get("next_episode_ticket_idx", self.start_step))
+        self._long_slots_opened = int(ck.get("long_slots_opened", 0))
+        self._total_slots_opened = int(ck.get("total_slots_opened", 0))
 
     def save_checkpoint(self, completed_step: int) -> None:
         """Save resumable `last.pt`, clean deploy `actor.pt`, and `coverage_ledger.json`."""
@@ -1495,6 +1588,8 @@ class M5SearchDistillEngine:
                 "torch_rng_state": torch.get_rng_state(),
                 "stream_cursor": int(self._stream_cursor),
                 "next_episode_ticket_idx": int(self._next_episode_ticket_idx),
+                "long_slots_opened": int(self._long_slots_opened),
+                "total_slots_opened": int(self._total_slots_opened),
             },
         )
         write_text_atomic(
@@ -1563,12 +1658,17 @@ class M5SearchDistillEngine:
         seg_exec_act_hist: list[torch.Tensor] = []
         seg_true_obs_y_hist: list[torch.Tensor] = []
         seg_valid_cv_hist: list[torch.Tensor] = []
+        fresh_items: list[SearchReplayItem] = []
+        lazy_hr = bool(getattr(cfg, "lazy_hist_ring", False))
+        use_fp64_clip = not bool(getattr(cfg, "fast_fp32_clip", False))
 
         try:
             if resumed_slot is not None:
                 tkt = resumed_slot.ticket
                 wo_meta = resumed_slot.wo_meta
                 seg_idx = int(resumed_slot.seg_idx)
+                target_segments = max(1, int(getattr(resumed_slot, "target_segments", n_stream_segs)))
+                h_roll_ep = max(1, int(getattr(resumed_slot, "h_roll_ep", int(cfg.horizon_ticks))))
                 k_offset = int(resumed_slot.k_offset)
                 batch_cpu_cache: Optional[ProcessBatch] = resumed_slot.batch
                 if dev.type == "cuda":
@@ -1617,6 +1717,22 @@ class M5SearchDistillEngine:
                 else:
                     tkt = sample_search_ticket(iter_idx, cfg)
 
+                # Issue #591 Mixed Short-and-Long Trajectories: deterministically draw slot length
+                if use_stream_pool:
+                    lsp = float(getattr(cfg, "long_stream_prob", 1.0))
+                    if lsp >= 1.0:
+                        target_segments = n_stream_segs
+                    elif lsp <= 0.0:
+                        target_segments = 1
+                    else:
+                        u_long = _u64_float(_mix_hash(cfg.seed, tkt.iter_idx, "long_stream_slot"))
+                        target_segments = n_stream_segs if (u_long < lsp) else 1
+                else:
+                    target_segments = 1
+                self._total_slots_opened += 1
+                if target_segments > 1:
+                    self._long_slots_opened += 1
+
                 ep_horizon = _episode_control_horizon(cfg)
                 if batch_override is not None:
                     batch, state, wo_meta = batch_override
@@ -1636,14 +1752,34 @@ class M5SearchDistillEngine:
                 k_offset = pre_steps
                 batch_cpu_cache = None
 
+                # Adaptive n_forks_eff via strictly causal DelayHorizonProfile (compute-neutral on long-delay!)
+                n_forks_ep = int(cfg.n_forks_per_ep)
+                h_roll_ep = int(cfg.horizon_ticks)
+                if bool(getattr(cfg, "adaptive_horizon", False)):
+                    ep_prof = compute_causal_delay_horizon(
+                        batch,
+                        state,
+                        fork_tick=pre_steps,
+                        base_horizon=max(1, int(cfg.horizon_ticks)),
+                        max_horizon=max(1, int(getattr(cfg, "max_adaptive_horizon", 144))),
+                        base_diff_horizon=max(1, int(getattr(cfg, "diff_grad_horizon", 12))),
+                        max_diff_horizon=max(1, int(getattr(cfg, "max_adaptive_diff_horizon", 136))),
+                        base_forks=max(1, int(cfg.n_forks_per_ep)),
+                        min_forks=min(3, max(1, int(cfg.n_forks_per_ep))),
+                        refresh=max(1, int(cfg.refresh)),
+                    )
+                    n_forks_ep = int(ep_prof.n_forks_eff)
+                    h_roll_ep = int(ep_prof.h_roll_eff)
+
                 obs_v2_ring = deque(maxlen=max_pre_buf)
                 seg_anchors = _plan_episode_segment_anchors(
                     episode_steps=ep_steps,
-                    n_forks_per_ep=int(cfg.n_forks_per_ep),
-                    stream_segments=n_stream_segs,
+                    n_forks_per_ep=n_forks_ep,
+                    stream_segments=target_segments,
                     search_seed=tkt.search_seed,
-                    horizon_ticks=int(cfg.horizon_ticks),
+                    horizon_ticks=h_roll_ep,
                     align=max(1, int(cfg.refresh)),
+                    parity_jitter=bool(getattr(cfg, "jitter_wired_fork_parity", False) and is_wired),
                 )
                 needed_m5_refcounts = {}
                 for s_i, anchors_s in enumerate(seg_anchors):
@@ -1677,7 +1813,9 @@ class M5SearchDistillEngine:
                         if needed_m5_refcounts.get(k_pre, 0) > 0:
                             saved_m5_by_tick[k_pre] = m5_state_to_cpu(m5_state, clone=True)
                         with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
-                            _mu_p, _ls_p, m5_state = policy.step_act(obs_v2_p, prior_b, dt_b, m5_state)
+                            _mu_p, _ls_p, m5_state = policy.step_act(
+                                obs_v2_p, prior_b, dt_b, m5_state, lazy_hist_ring=lazy_hr
+                            )
                         a_inc, pi_int = _incumbent_prehistory_action(
                             obs_p,
                             mode=tkt.prehistory_mode,
@@ -1688,7 +1826,9 @@ class M5SearchDistillEngine:
                             pi_int=pi_int,
                             device=dev,
                         )
-                        auth_p, clip_p = compute_public_write_auth_and_clip(obs_p, a_inc, device=dev, unbatched=False)
+                        auth_p, clip_p = compute_public_write_auth_and_clip(
+                            obs_p, a_inc, device=dev, unbatched=False, use_fp64=use_fp64_clip
+                        )
                         a_send = clip_p if is_wired else (a_inc * auth_p.float())
                         state, _ = hflash_step(
                             batch,
@@ -1746,11 +1886,16 @@ class M5SearchDistillEngine:
             best_q_vals: list[float] = []
             improv_vals: list[float] = []
             fork_tick_vals: list[float] = []
+            h_eff_vals: list[float] = []
+            chunk_len_vals: list[float] = []
             win_cnt = 0
             total_searched = 0
             belief_ent_vals: list[float] = []
             n_items_added = 0
             n_snapshots_stored = 0
+            empty_p_act_cpu = torch.zeros((0, nmv), dtype=torch.float32)
+            empty_p_y_cpu = torch.zeros((0, ncv), dtype=torch.float32)
+            empty_p_v_cpu = torch.zeros((0, ncv), dtype=torch.bool)
 
             for ti in range(ep_steps):
                 k_sim = k_offset + ti
@@ -1856,9 +2001,10 @@ class M5SearchDistillEngine:
 
                         # Flush buffered GPU obs steps in ONE batched D2H transfer per fork anchor
                         _flush_pending_obs_to_cpu_ring(pending_obs_gpu, obs_v2_ring, max_pre_buf)
-                        p_act = p_act_dev.detach().to(device="cpu", dtype=torch.float32)
-                        p_y = p_y_dev.detach().to(device="cpu", dtype=torch.float32)
-                        p_v = p_v_dev.detach().to(device="cpu", dtype=torch.bool)
+                        # Lazily transfer full prefix traces to CPU ONLY if at least one unit stores a snapshot!
+                        p_act_cpu: Optional[torch.Tensor] = None
+                        p_y_cpu: Optional[torch.Tensor] = None
+                        p_v_cpu: Optional[torch.Tensor] = None
 
                         # Resolve exact long-horizon `init_m5_state` entering `obs_v2_ring[0]` (None when t_start == 0)
                         t_start = k_sim - len(obs_v2_ring)
@@ -1873,7 +2019,11 @@ class M5SearchDistillEngine:
 
                         # Public write-authority mask at fork tick `t_f`
                         auth_fork_all, _ = compute_public_write_auth_and_clip(
-                            obs, torch.zeros((b, nmv), device=dev, dtype=torch.float32), device=dev, unbatched=False
+                            obs,
+                            torch.zeros((b, nmv), device=dev, dtype=torch.float32),
+                            device=dev,
+                            unbatched=False,
+                            use_fp64=use_fp64_clip,
                         )
                         auth_fork_cpu = auth_fork_all.detach().to(device="cpu", dtype=torch.bool)
                         prior_cpu = prior_b.detach().to(device="cpu", dtype=torch.float32)
@@ -1895,6 +2045,34 @@ class M5SearchDistillEngine:
                         best_q_list = res.best_q.detach().to(device="cpu", dtype=torch.float32).tolist()
                         improv_list = res.improvement_over_orig.detach().to(device="cpu", dtype=torch.float32).tolist()
                         bent_list = res.belief_entropy.detach().to(device="cpu", dtype=torch.float32).tolist()
+
+                        res_stats = getattr(res, "stats", None) or {}
+                        h_eff_vals.append(float(res_stats.get("h_roll_eff", h_roll_ep)))
+
+                        # Optional dense winner chunk outputs (ONE batched D2H transfer per fork anchor!)
+                        res_ca = getattr(res, "chunk_actions", None)
+                        res_cam = getattr(res, "chunk_auth_mask", None)
+                        res_cvt = getattr(res, "chunk_value_targets", None)
+                        res_cvm = getattr(res, "chunk_valid_mask", None)
+                        res_cobs = getattr(res, "chunk_obs_v2", None)
+                        has_res_chunks = res_ca is not None and res_cvm is not None
+                        ca_cpu = res_ca.detach().to(device="cpu", dtype=torch.float32) if has_res_chunks else None
+                        cam_cpu = (
+                            res_cam.detach().to(device="cpu", dtype=torch.bool)
+                            if (has_res_chunks and res_cam is not None)
+                            else None
+                        )
+                        cvt_cpu = (
+                            res_cvt.detach().to(device="cpu", dtype=torch.float32)
+                            if (has_res_chunks and res_cvt is not None)
+                            else None
+                        )
+                        cvm_cpu = res_cvm.detach().to(device="cpu", dtype=torch.bool) if has_res_chunks else None
+                        cobs_seq_cpu = (
+                            obs_v2_step_to_cpu(stack_obs_v2_steps(res_cobs, dim=1))
+                            if (has_res_chunks and res_cobs is not None and len(res_cobs) > 0)
+                            else None
+                        )
 
                         for loc_i, orig_u in enumerate(alive_list):
                             o_q = float(orig_q_list[loc_i])
@@ -1923,6 +2101,10 @@ class M5SearchDistillEngine:
                             ss_u: Optional[SimState] = None
                             os_u: Optional[ObsV2State] = None
                             if store_snap:
+                                if p_act_cpu is None:
+                                    p_act_cpu = p_act_dev.detach().to(device="cpu", dtype=torch.float32)
+                                    p_y_cpu = p_y_dev.detach().to(device="cpu", dtype=torch.float32)
+                                    p_v_cpu = p_v_dev.detach().to(device="cpu", dtype=torch.bool)
                                 if batch_cpu_cache is None:
                                     batch_cpu_cache = batch.to("cpu")
                                 if sim_state_cpu is None:
@@ -1937,6 +2119,14 @@ class M5SearchDistillEngine:
                                     else None
                                 )
                                 n_snapshots_stored += 1
+                                assert p_act_cpu is not None and p_y_cpu is not None and p_v_cpu is not None
+                                item_p_act = p_act_cpu[loc_i].clone()
+                                item_p_y = p_y_cpu[loc_i].clone()
+                                item_p_v = p_v_cpu[loc_i].clone()
+                            else:
+                                item_p_act = empty_p_act_cpu
+                                item_p_y = empty_p_y_cpu
+                                item_p_v = empty_p_v_cpu
 
                             u_full_seq_cpu = select_obs_v2_step(full_seq_batch_cpu, orig_u, device="cpu")
                             u_obs_prefix, u_obs_fork = split_obs_v2_full_seq(u_full_seq_cpu)
@@ -1945,12 +2135,39 @@ class M5SearchDistillEngine:
                                 if init_m5_batch_cpu is not None
                                 else None
                             )
+
+                            u_chunk_obs: Optional[ObsV2Step] = None
+                            u_chunk_act: Optional[torch.Tensor] = None
+                            u_chunk_auth: Optional[torch.Tensor] = None
+                            u_chunk_val: Optional[torch.Tensor] = None
+                            u_chunk_valid: Optional[torch.Tensor] = None
+                            u_chunk_len = 1
+                            if has_res_chunks and ca_cpu is not None and cvm_cpu is not None:
+                                m_i = max(1, int(cvm_cpu[loc_i].sum().item()))
+                                if (
+                                    m_i > 1
+                                    and cobs_seq_cpu is not None
+                                    and int(cobs_seq_cpu.cv_feat.shape[1]) >= (m_i - 1)
+                                ):
+                                    u_chunk_len = m_i
+                                    u_chunk_obs = _slice_obs_v2_time(
+                                        select_obs_v2_step(cobs_seq_cpu, loc_i, device="cpu"),
+                                        0,
+                                        m_i - 1,
+                                        contiguous=True,
+                                    )
+                                    u_chunk_act = ca_cpu[loc_i, :m_i].clone()
+                                    u_chunk_auth = cam_cpu[loc_i, :m_i].clone() if cam_cpu is not None else None
+                                    u_chunk_val = cvt_cpu[loc_i, :m_i].clone() if cvt_cpu is not None else None
+                                    u_chunk_valid = cvm_cpu[loc_i, :m_i].clone()
+                            chunk_len_vals.append(float(u_chunk_len))
+
                             item = SearchReplayItem(
                                 obs_prefix=u_obs_prefix,
                                 obs_v2_at_fork=u_obs_fork,
-                                prefix_exec_actions=p_act[loc_i].clone(),
-                                prefix_true_obs_y=p_y[loc_i].clone(),
-                                prefix_valid_cv=p_v[loc_i].clone(),
+                                prefix_exec_actions=item_p_act,
+                                prefix_true_obs_y=item_p_y,
+                                prefix_valid_cv=item_p_v,
                                 prior=prior_cpu[orig_u].clone(),
                                 dt=float(dt_vals[orig_u]),
                                 auth_mask=auth_fork_cpu[orig_u].clone(),
@@ -1971,15 +2188,23 @@ class M5SearchDistillEngine:
                                 unpaired_obs=unpaired_obs,
                                 domain=tkt.domain,
                                 family=tkt.family,
+                                family_tag=tkt.family,
                                 shape=tkt.shape,
                                 prior_mode=tkt.prior_mode,
                                 created_iter=int(iter_idx) + 1,
                                 reanalyzed_iter=int(iter_idx) + 1,
                                 wired=is_wired,
                                 guard_mode=cfg.guard_mode,
+                                chunk_obs_v2=u_chunk_obs,
+                                chunk_actions=u_chunk_act,
+                                chunk_auth_mask=u_chunk_auth,
+                                chunk_value_targets=u_chunk_val,
+                                chunk_valid_mask=u_chunk_valid,
+                                chunk_len=u_chunk_len,
                                 copy_obs=False,
                             )
                             self.replay_buffer.add(item)
+                            fresh_items.append(item)
                             n_items_added += 1
 
                         if t_start > 0 and t_start in needed_m5_refcounts:
@@ -1997,7 +2222,9 @@ class M5SearchDistillEngine:
 
                 # Advance episode under frozen current policy (or search-guided persistent shift when active)
                 with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
-                    mu, _log_std, m5_state = policy.step_act(obs_v2, prior_b, dt_b, m5_state)
+                    mu, _log_std, m5_state = policy.step_act(
+                        obs_v2, prior_b, dt_b, m5_state, lazy_hist_ring=lazy_hr
+                    )
                 mu_f = torch.nan_to_num(mu.float(), nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
                 if use_guided and ti in anchor_set and fork_res is not None and int(alive_indices.numel()) > 0:
                     ba_dev = fork_res.best_action.detach().to(device=dev, dtype=torch.float32)
@@ -2026,7 +2253,7 @@ class M5SearchDistillEngine:
                 alive_pre_dev = alive_pre_sim.to(device=dev, dtype=torch.float32)
 
                 auth_mask, clipped_req = compute_public_write_auth_and_clip(
-                    obs, cmd_raw, device=dev, unbatched=False
+                    obs, cmd_raw, device=dev, unbatched=False, use_fp64=use_fp64_clip
                 )
                 exec_act = (clipped_req if is_wired else (cmd_raw * auth_mask.float())) * alive_pre_dev[:, None]
 
@@ -2076,7 +2303,7 @@ class M5SearchDistillEngine:
                 stopped = stopped_next
 
             # 3. Park streaming episode slot cleanly on CPU (0 MiB GPU VRAM) if more segments remain & alive
-            if use_stream_pool and (seg_idx < n_stream_segs - 1) and bool((~stopped).any().item()):
+            if use_stream_pool and (seg_idx < target_segments - 1) and bool((~stopped).any().item()):
                 _flush_pending_obs_to_cpu_ring(pending_obs_gpu, obs_v2_ring, max_pre_buf)
                 hist_act_cpu = (
                     _concat_prefix_hist(hist_exec_act_dev, seg_exec_act_hist)
@@ -2126,10 +2353,13 @@ class M5SearchDistillEngine:
                     guided_age=guided_age.detach().to(device="cpu", dtype=torch.long).clone(),
                     k_offset=int(k_offset + ep_steps),
                     seg_idx=int(seg_idx + 1),
+                    target_segments=int(target_segments),
+                    h_roll_ep=int(h_roll_ep),
                 )
         finally:
             policy.train(was_training)
 
+        self._last_fresh_items = fresh_items
         ep_summary_vals = (
             torch.stack(
                 (
@@ -2157,6 +2387,9 @@ class M5SearchDistillEngine:
         mean_fork_tick = (
             sum(fork_tick_vals) / float(len(fork_tick_vals)) if fork_tick_vals else float(k_offset)
         )
+        h_roll_eff_mean = sum(h_eff_vals) / float(len(h_eff_vals)) if h_eff_vals else float(h_roll_ep)
+        mean_chunk_len = sum(chunk_len_vals) / float(len(chunk_len_vals)) if chunk_len_vals else 1.0
+        long_slots_frac = float(self._long_slots_opened) / float(max(1, self._total_slots_opened))
         late_improv_mean = float(mean_improv) if seg_idx >= 1 else 0.0
 
         _update_search_coverage_ledger(self.ledger, tkt, wo_meta)
@@ -2166,12 +2399,17 @@ class M5SearchDistillEngine:
             "wo_meta": wo_meta,
             "domain": tkt.domain,
             "family": tkt.family,
+            "family_tag": tkt.family,
             "shape": tkt.shape,
             "prior": tkt.prior_mode,
             "wired": bool(wo_meta.get("wired", is_wired)),
             "seg_idx": int(seg_idx),
+            "target_segments": int(target_segments),
             "stream_slot": int(slot_idx),
             "mean_fork_tick": float(mean_fork_tick),
+            "h_roll_eff": float(h_roll_eff_mean),
+            "mean_chunk_len": float(mean_chunk_len),
+            "long_slots_frac": float(long_slots_frac),
             "pure_student_rollout": bool(pure_student_rollout),
             "late_improv_mean": float(late_improv_mean),
             "mean_raw_op": mean_raw_op,
@@ -2196,17 +2434,65 @@ class M5SearchDistillEngine:
     # ------------------------------------------------------------------
     # Phase 2: Unified Improvement-Weighted Self-Distillation Update
     # ------------------------------------------------------------------
+    def _sample_distill_batch(self, completed_step: int) -> dict[tuple[int, int], list[SearchReplayItem]]:
+        """Sample one shape-grouped distillation batch with optional `fresh_mix_frac` current-iter mix."""
+        cfg = self.cfg
+        bsz = int(cfg.distill_batch_size)
+        f_frac = float(getattr(cfg, "fresh_mix_frac", 0.0))
+        fresh = self._last_fresh_items
+        if f_frac <= 0.0 or not fresh or len(self.replay_buffer) == 0:
+            return self.replay_buffer.sample_grouped_by_shape(
+                bsz, rng=self._py_rng, current_iter=completed_step
+            )
+
+        n_fresh_target = min(len(fresh), max(1, int(round(f_frac * float(bsz)))))
+        if n_fresh_target >= len(fresh):
+            chosen_fresh = list(fresh)
+        else:
+            chosen_fresh = self._py_rng.sample(fresh, n_fresh_target)
+        fresh_ids = {it.item_id for it in chosen_fresh}
+        n_buf_req = max(0, bsz - len(chosen_fresh))
+
+        grouped: dict[tuple[int, int], list[SearchReplayItem]] = {}
+        for it in chosen_fresh:
+            grouped.setdefault(it.shape_key, []).append(it)
+
+        if n_buf_req > 0:
+            buf_grp = self.replay_buffer.sample_grouped_by_shape(
+                n_buf_req,
+                rng=self._py_rng,
+                current_iter=completed_step,
+                exclude_ids=fresh_ids,
+            )
+            n_got = 0
+            for sk, items_sk in buf_grp.items():
+                grouped.setdefault(sk, []).extend(items_sk)
+                n_got += len(items_sk)
+            rem_need = n_buf_req - n_got
+            if rem_need > 0 and len(fresh) > len(chosen_fresh):
+                rem_fresh = [it for it in fresh if it.item_id not in fresh_ids]
+                extra = rem_fresh if len(rem_fresh) <= rem_need else self._py_rng.sample(rem_fresh, rem_need)
+                for it in extra:
+                    grouped.setdefault(it.shape_key, []).append(it)
+        return grouped
+
     def distill_update(
         self,
         batch_items: Union[Sequence[SearchReplayItem], Mapping[tuple[int, int], Sequence[SearchReplayItem]]],
         *,
         step_optimizer: bool = True,
+        update_ema: Optional[bool] = None,
+        current_iter: Optional[int] = None,
     ) -> dict[str, float]:
         """Run one unified improvement-weighted distillation + TwoHot value + EMA anchor update.
 
-        Accepts either a flat sequence of `SearchReplayItem`s or a shape-grouped dict returned by
-        `SearchReplayBuffer.sample_grouped_by_shape`. Exact global denominators ensure multi-shape
-        gradient accumulation is algebraically identical to a single full batch!
+        Supports:
+          - Legacy `"mixture"`, V4 zero-cancellation `"best"`, and `"expected_target"` modes.
+          - Dense closed-loop winner trajectory chunks (`chunk_len >= 1`) with normalized temporal
+            weights `omega_tau = 0.92^tau` so `M=1`, `M=8`, and `M=12` share exact gradient scale.
+          - Smooth `policy_age_decay` attenuating stale un-reanalyzed policy targets while training
+            `value_head` at full weight across all valid chunk ticks.
+          - 5x faster tail-only EMA trust-region anchor starting from detached `st_after_warmup`.
         """
         if isinstance(batch_items, Mapping):
             shape_groups: dict[tuple[int, int], list[SearchReplayItem]] = {
@@ -2234,22 +2520,41 @@ class M5SearchDistillEngine:
         dev = self.device
         ac_type = dev.type if dev.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
         ac_enabled = bool(self.use_bf16 and dev.type == "cuda")
+        target_mode = str(getattr(cfg, "distill_target_mode", "mixture"))
+        use_age_decay = float(getattr(cfg, "policy_age_half_life", 0.0)) > 0.0
 
         # Global denominators across all shape groups for exact gradient invariance
         total_conf = 0.0
         total_has_auth = 0
         active_conf_n = 0
+        age_decay_by_obj: dict[int, float] = {}
         for it in all_items:
-            has_a = bool(it.auth_mask.any().item())
+            if (
+                it.chunk_actions is not None
+                and it.chunk_len > 1
+                and it.chunk_auth_mask is not None
+                and it.chunk_valid_mask is not None
+            ):
+                m_c = min(int(it.chunk_len), int(it.chunk_auth_mask.shape[0]), int(it.chunk_valid_mask.shape[0]))
+                has_a = bool((it.chunk_auth_mask[:m_c].any(dim=-1) & it.chunk_valid_mask[:m_c]).any().item())
+            else:
+                has_a = bool(it.auth_mask.any().item())
+            if use_age_decay:
+                age_i = self.replay_buffer.item_policy_age(it, current_iter=current_iter)
+                decay_i = float(self.replay_buffer.policy_age_decay(age_i))
+            else:
+                decay_i = 1.0
+            age_decay_by_obj[id(it)] = decay_i
             if has_a:
                 total_has_auth += 1
-                c_val = max(0.0, float(it.sample_confidence))
+                c_val = max(0.0, float(it.sample_confidence)) * decay_i
                 total_conf += c_val
                 if c_val > 0.0:
                     active_conf_n += 1
 
         self.wrapper.policy.train()
         value_head = getattr(self.wrapper, "value_head", None)
+        want_val = (value_head is not None) and (float(cfg.w_val) > 0.0)
         if value_head is not None:
             value_head.train()
         self.ema_policy.eval()
@@ -2265,123 +2570,188 @@ class M5SearchDistillEngine:
         need_ema = float(cfg.beta_ema) > 0.0 and total_has_auth > 0 and total_conf > 1e-8
 
         for _shape_key, grp_items in shape_groups.items():
-            # Upload each prefix-length group ONCE to `dev` and share across EMA + early warmup + grad tail!
-            prepared_groups = prepare_obs_prefix_groups(
-                grp_items, device=dev, refresh_cadence=max(1, int(self.m5_cfg.refresh))
-            )
-
-            mu_ema_grp: Optional[torch.Tensor] = None
-            if need_ema:
-                mu_ema_grp = _compute_ema_mu_at_fork(
-                    self.ema_policy,
-                    grp_items,
-                    device=dev,
-                    use_bf16=self.use_bf16,
-                    prepared_groups=prepared_groups,
-                )
-
-            subgroups = forward_items_with_prefix_grad(
+            chunk_groups: list[ChunkForwardGroup] = forward_items_chunk_with_prefix_grad(
                 self.wrapper.policy,
                 grp_items,
                 device=dev,
                 use_bf16=self.use_bf16,
                 prefix_grad_len=int(cfg.prefix_grad_len),
-                prepared_groups=prepared_groups,
-            )
-            del prepared_groups
-            ordered_idxs: list[int] = []
-            mu_parts: list[torch.Tensor] = []
-            v_logits_parts: list[torch.Tensor] = []
-
-            for idxs, mu_g, st_after_g, obs_fork_g in subgroups:
-                ordered_idxs.extend(idxs)
-                mu_parts.append(mu_g)
-                if value_head is not None and float(cfg.w_val) > 0.0:
-                    # Detach policy latent state so unconverged TwoHot value gradients never distort policy trunk!
-                    st_val_in = st_after_g.detach() if hasattr(st_after_g, "detach") else st_after_g
-                    with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
-                        v_log_g = value_head.forward_from_state(self.wrapper.policy, st_val_in, obs_fork_g)
-                    v_logits_parts.append(v_log_g.float())
-
-            mu_pred = torch.cat(mu_parts, dim=0)  # (B_grp, M) FP32
-            ord_items = [grp_items[i] for i in ordered_idxs]
-            b_grp, nmv = mu_pred.shape
-
-            # Pad candidate dim cleanly on CPU then perform ONE H2D transfer per group
-            k_max = max(int(it.cand_actions_t0.shape[0]) for it in ord_items)
-            cand_act_cpu = torch.zeros((b_grp, k_max, nmv), dtype=torch.float32)
-            cand_w_cpu = torch.zeros((b_grp, k_max), dtype=torch.float32)
-            grp_has_active_conf = False
-            for row_i, it in enumerate(ord_items):
-                ki = int(it.cand_actions_t0.shape[0])
-                cand_act_cpu[row_i, :ki] = it.cand_actions_t0
-                cand_w_cpu[row_i, :ki] = it.cand_weights
-                if float(it.sample_confidence) > 0.0 and bool(it.auth_mask.any().item()):
-                    grp_has_active_conf = True
-            cand_act = cand_act_cpu.to(device=dev, dtype=torch.float32)
-            cand_w = cand_w_cpu.to(device=dev, dtype=torch.float32)
-
-            auth_f = torch.stack([it.auth_mask for it in ord_items], dim=0).to(device=dev, dtype=torch.float32)
-            auth_denom = auth_f.sum(dim=-1).clamp_min(1.0)
-            has_auth = (auth_f.sum(dim=-1) > 0.5).to(dtype=torch.float32)
-            conf_t = torch.tensor(
-                [max(0.0, float(it.sample_confidence)) for it in ord_items], device=dev, dtype=torch.float32
-            )
-            eff_conf = conf_t * has_auth
-            target_val = torch.tensor(
-                [float(it.target_value) for it in ord_items], device=dev, dtype=torch.float32
+                value_head=value_head,
+                compute_value=want_val,
             )
 
-            # 1. Unified Improvement-Weighted Policy Loss (FP32 SmoothL1)
-            loss_pi_grp: Optional[torch.Tensor] = None
-            if total_conf > 1e-8 and grp_has_active_conf:
-                mu_exp = mu_pred.unsqueeze(1).expand_as(cand_act)
-                elem_huber = F.smooth_l1_loss(
-                    mu_exp, cand_act, reduction="none", beta=float(cfg.huber_beta)
-                )
-                d_bk = (elem_huber * auth_f[:, None, :]).sum(dim=-1) / auth_denom[:, None]  # (B_grp, K)
-                weighted_d = (cand_w * d_bk).sum(dim=-1)  # (B_grp,)
-                loss_pi_grp = (eff_conf * weighted_d).sum() / max(total_conf, 1e-6)
-                acc_pi_t = acc_pi_t + loss_pi_grp.detach().to(torch.float64)
+            for cg in chunk_groups:
+                ord_items = [grp_items[i] for i in cg.idxs]
+                mu_chunk = cg.mu_chunk  # (B_g, M_g, M) FP32 with grad!
+                b_g, m_g, nmv = mu_chunk.shape
 
-            # 2. Gentle EMA Trust-Region Anchor (FP32, active whenever policy loss has nonzero confidence)
-            loss_ema_grp: Optional[torch.Tensor] = None
-            if mu_ema_grp is not None:
-                if ordered_idxs == list(range(b_grp)):
-                    mu_ema = mu_ema_grp
+                # Assemble chunk targets on CPU once, then ONE H2D transfer per subgroup
+                tgt_act_cpu = torch.zeros((b_g, m_g, nmv), dtype=torch.float32)
+                tgt_auth_cpu = torch.zeros((b_g, m_g, nmv), dtype=torch.float32)
+                tgt_valid_cpu = torch.zeros((b_g, m_g), dtype=torch.bool)
+                tgt_val_cpu = torch.zeros((b_g, m_g), dtype=torch.float32)
+                conf_list: list[float] = []
+                decay_list: list[float] = []
+
+                if target_mode == "mixture":
+                    k_max = max(int(it.cand_actions_t0.shape[0]) for it in ord_items)
+                    cand_act_cpu: Optional[torch.Tensor] = torch.zeros((b_g, k_max, nmv), dtype=torch.float32)
+                    cand_w_cpu: Optional[torch.Tensor] = torch.zeros((b_g, k_max), dtype=torch.float32)
                 else:
-                    ord_idx_t = torch.tensor(ordered_idxs, device=dev, dtype=torch.long)
-                    mu_ema = mu_ema_grp.index_select(0, ord_idx_t)
-                ema_sq = ((mu_pred - mu_ema.detach()).pow(2) * auth_f).sum(dim=-1) / auth_denom
-                loss_ema_grp = (ema_sq * has_auth).sum() / float(max(1, total_has_auth))
-                acc_ema_t = acc_ema_t + loss_ema_grp.detach().to(torch.float64)
+                    cand_act_cpu = None
+                    cand_w_cpu = None
 
-            # 3. DreamerV3 Symlog TwoHot Value Loss (FP32)
-            loss_v_grp: Optional[torch.Tensor] = None
-            if value_head is not None and float(cfg.w_val) > 0.0 and v_logits_parts:
-                v_logits = torch.cat(v_logits_parts, dim=0)
-                lv_raw = value_head.loss(v_logits, target_val)
-                scale = float(b_grp) / float(max(1, total_n))
-                loss_v_grp = lv_raw * scale
-                acc_val_t = acc_val_t + loss_v_grp.detach().to(torch.float64)
+                sub_has_active_conf = False
+                for row_i, it in enumerate(ord_items):
+                    c_i = max(0.0, float(it.sample_confidence))
+                    d_i = float(age_decay_by_obj.get(id(it), 1.0))
+                    conf_list.append(c_i)
+                    decay_list.append(d_i)
 
-            # Combine active loss terms strictly in FP32
-            terms: list[torch.Tensor] = []
-            if loss_pi_grp is not None:
-                terms.append(loss_pi_grp)
-            if loss_v_grp is not None:
-                terms.append(float(cfg.w_val) * loss_v_grp)
-            if loss_ema_grp is not None:
-                terms.append(float(cfg.beta_ema) * loss_ema_grp)
+                    if cand_act_cpu is not None and cand_w_cpu is not None:
+                        ki = int(it.cand_actions_t0.shape[0])
+                        cand_act_cpu[row_i, :ki] = it.cand_actions_t0
+                        cand_w_cpu[row_i, :ki] = it.cand_weights
 
-            if terms:
-                grp_total = terms[0]
-                for t_extra in terms[1:]:
-                    grp_total = grp_total + t_extra
-                acc_total_t = acc_total_t + grp_total.detach().to(torch.float64)
-                if grp_total.requires_grad:
-                    grp_total.backward()
-                    any_grad_term = True
+                    if target_mode == "expected_target":
+                        w_sum = it.cand_weights.sum().clamp_min(1e-12)
+                        a0_tgt = ((it.cand_weights / w_sum)[:, None] * it.cand_actions_t0).sum(dim=0)
+                    else:
+                        if it.chunk_actions is not None and int(it.chunk_actions.shape[0]) >= 1:
+                            a0_tgt = it.chunk_actions[0]
+                        else:
+                            best_k = int(it.cand_weights.argmax().item())
+                            a0_tgt = it.cand_actions_t0[best_k]
+
+                    if it.chunk_actions is not None and it.chunk_len > 1 and m_g > 1:
+                        m_i = min(m_g, int(it.chunk_len), int(it.chunk_actions.shape[0]))
+                        tgt_act_cpu[row_i, :m_i] = it.chunk_actions[:m_i]
+                        if target_mode == "expected_target":
+                            tgt_act_cpu[row_i, 0] = a0_tgt
+                        if it.chunk_auth_mask is not None and int(it.chunk_auth_mask.shape[0]) >= m_i:
+                            tgt_auth_cpu[row_i, :m_i] = it.chunk_auth_mask[:m_i].float()
+                        else:
+                            tgt_auth_cpu[row_i, :m_i] = it.auth_mask[None, :].expand(m_i, nmv).float()
+                        if it.chunk_valid_mask is not None and int(it.chunk_valid_mask.shape[0]) >= m_i:
+                            tgt_valid_cpu[row_i, :m_i] = it.chunk_valid_mask[:m_i]
+                        else:
+                            tgt_valid_cpu[row_i, :m_i] = True
+                        if it.chunk_value_targets is not None and int(it.chunk_value_targets.shape[0]) >= m_i:
+                            tgt_val_cpu[row_i, :m_i] = it.chunk_value_targets[:m_i]
+                        else:
+                            tgt_val_cpu[row_i, :m_i] = float(it.target_value)
+                    else:
+                        tgt_act_cpu[row_i, 0] = a0_tgt
+                        tgt_auth_cpu[row_i, 0] = it.auth_mask.float()
+                        tgt_valid_cpu[row_i, 0] = True
+                        tgt_val_cpu[row_i, 0] = float(it.target_value)
+
+                    if c_i * d_i > 0.0 and bool(
+                        (tgt_auth_cpu[row_i].sum(dim=-1) > 0.5).logical_and(tgt_valid_cpu[row_i]).any().item()
+                    ):
+                        sub_has_active_conf = True
+
+                tgt_act = tgt_act_cpu.to(device=dev, dtype=torch.float32)
+                tgt_auth = tgt_auth_cpu.to(device=dev, dtype=torch.float32)
+                tgt_valid = tgt_valid_cpu.to(device=dev, dtype=torch.bool)
+                tgt_val = tgt_val_cpu.to(device=dev, dtype=torch.float32)
+                conf_t = torch.tensor(conf_list, device=dev, dtype=torch.float32)
+                decay_t = torch.tensor(decay_list, device=dev, dtype=torch.float32)
+
+                auth_denom_bm = tgt_auth.sum(dim=-1).clamp_min(1.0)  # (B_g, M_g)
+                has_auth_bm = tgt_auth.sum(dim=-1) > 0.5  # (B_g, M_g)
+                tick_active = tgt_valid & has_auth_bm  # (B_g, M_g)
+                has_auth_any = tick_active.any(dim=-1).to(dtype=torch.float32)  # (B_g,)
+                eff_conf = conf_t * decay_t * has_auth_any  # (B_g,)
+
+                # Normalized temporal chunk weights omega_tau = 0.92^tau (identical scale for M=1 & M=8/12!)
+                if m_g == 1:
+                    w_tau_norm = tick_active.to(dtype=torch.float32)
+                else:
+                    omega_tau = torch.pow(
+                        torch.full((m_g,), 0.92, device=dev, dtype=torch.float32),
+                        torch.arange(m_g, device=dev, dtype=torch.float32),
+                    )
+                    w_tau_raw = omega_tau[None, :] * tick_active.to(dtype=torch.float32)
+                    w_tau_norm = w_tau_raw / w_tau_raw.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+
+                # 1. Unified Policy Loss (FP32 SmoothL1): "best" / "expected_target" / legacy "mixture"
+                loss_pi_sub: Optional[torch.Tensor] = None
+                if total_conf > 1e-8 and sub_has_active_conf:
+                    if target_mode == "mixture":
+                        assert cand_act_cpu is not None and cand_w_cpu is not None
+                        cand_act = cand_act_cpu.to(device=dev, dtype=torch.float32)
+                        cand_w = cand_w_cpu.to(device=dev, dtype=torch.float32)
+                        mu0_exp = mu_chunk[:, 0, :].unsqueeze(1).expand_as(cand_act)
+                        elem_h0 = F.smooth_l1_loss(
+                            mu0_exp, cand_act, reduction="none", beta=float(cfg.huber_beta)
+                        )
+                        d_bk0 = (elem_h0 * tgt_auth[:, 0:1, :]).sum(dim=-1) / auth_denom_bm[:, 0:1]
+                        d_0 = (cand_w * d_bk0).sum(dim=-1)  # (B_g,)
+                        if m_g == 1:
+                            per_item_pi = d_0
+                        else:
+                            elem_h_rest = F.smooth_l1_loss(
+                                mu_chunk[:, 1:, :],
+                                tgt_act[:, 1:, :],
+                                reduction="none",
+                                beta=float(cfg.huber_beta),
+                            )
+                            d_rest = (elem_h_rest * tgt_auth[:, 1:, :]).sum(dim=-1) / auth_denom_bm[:, 1:]
+                            d_bm = torch.cat((d_0.unsqueeze(1), d_rest), dim=1)
+                            per_item_pi = (w_tau_norm * d_bm).sum(dim=-1)
+                    else:
+                        elem_huber = F.smooth_l1_loss(
+                            mu_chunk, tgt_act, reduction="none", beta=float(cfg.huber_beta)
+                        )
+                        d_bm = (elem_huber * tgt_auth).sum(dim=-1) / auth_denom_bm  # (B_g, M_g)
+                        per_item_pi = (w_tau_norm * d_bm).sum(dim=-1)  # (B_g,)
+                    loss_pi_sub = (eff_conf * per_item_pi).sum() / max(total_conf, 1e-6)
+                    acc_pi_t = acc_pi_t + loss_pi_sub.detach().to(torch.float64)
+
+                # 2. 5x Faster Tail-Only EMA Trust-Region Anchor (starts from detached `st_after_warmup`!)
+                loss_ema_sub: Optional[torch.Tensor] = None
+                if need_ema:
+                    with torch.no_grad():
+                        with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                            mu_ema_seq, _ls_ema, _end_ema = self.ema_policy.forward_sequence(
+                                cg.obs_tail,
+                                cg.prior,
+                                cg.dt,
+                                init_state=cg.st_after_warmup.detach(),
+                            )
+                        mu_ema_chunk = mu_ema_seq[:, -m_g:].float()
+                    ema_sq_bm = ((mu_chunk - mu_ema_chunk.detach()).pow(2) * tgt_auth).sum(dim=-1) / auth_denom_bm
+                    ema_per_item = (w_tau_norm * ema_sq_bm).sum(dim=-1)
+                    loss_ema_sub = (ema_per_item * has_auth_any).sum() / float(max(1, total_has_auth))
+                    acc_ema_t = acc_ema_t + loss_ema_sub.detach().to(torch.float64)
+
+                # 3. Dense DreamerV3 Symlog TwoHot Value Loss across ALL valid chunk ticks (FP32)
+                loss_v_sub: Optional[torch.Tensor] = None
+                if want_val and value_head is not None and cg.val_logits_chunk is not None:
+                    lv_bm = value_head.loss(cg.val_logits_chunk, tgt_val, reduction="none")  # (B_g, M_g)
+                    valid_f = tgt_valid.to(dtype=torch.float32)
+                    lv_per_item = (lv_bm * valid_f).sum(dim=-1) / valid_f.sum(dim=-1).clamp_min(1.0)
+                    loss_v_sub = lv_per_item.sum() / float(max(1, total_n))
+                    acc_val_t = acc_val_t + loss_v_sub.detach().to(torch.float64)
+
+                # Combine active loss terms strictly in FP32
+                terms: list[torch.Tensor] = []
+                if loss_pi_sub is not None:
+                    terms.append(loss_pi_sub)
+                if loss_v_sub is not None:
+                    terms.append(float(cfg.w_val) * loss_v_sub)
+                if loss_ema_sub is not None:
+                    terms.append(float(cfg.beta_ema) * loss_ema_sub)
+
+                if terms:
+                    sub_total = terms[0]
+                    for t_extra in terms[1:]:
+                        sub_total = sub_total + t_extra
+                    acc_total_t = acc_total_t + sub_total.detach().to(torch.float64)
+                    if sub_total.requires_grad:
+                        sub_total.backward()
+                        any_grad_term = True
 
         acc_vals = torch.stack((acc_total_t, acc_pi_t, acc_val_t, acc_ema_t)).detach().cpu().tolist()
         acc_total = float(acc_vals[0])
@@ -2393,6 +2763,7 @@ class M5SearchDistillEngine:
         params_with_grad = [p for p in trainable if p.grad is not None]
         grad_norm_f = 0.0
         stepped = 0.0
+        do_ema = (not bool(getattr(cfg, "ema_step_per_iter", False))) if update_ema is None else bool(update_ema)
 
         if any_grad_term and params_with_grad:
             if step_optimizer:
@@ -2400,7 +2771,8 @@ class M5SearchDistillEngine:
                 grad_norm_f = float(gn_t.item()) if isinstance(gn_t, torch.Tensor) else float(gn_t)
                 if math.isfinite(grad_norm_f) and grad_norm_f > 0.0 and math.isfinite(acc_total):
                     self.optimizer.step()
-                    _call_update_ema(self.wrapper, float(cfg.ema_tau))
+                    if do_ema:
+                        _call_update_ema(self.wrapper, float(cfg.ema_tau))
                     stepped = 1.0
                 self.optimizer.zero_grad(set_to_none=True)
             else:
@@ -2409,7 +2781,7 @@ class M5SearchDistillEngine:
         elif step_optimizer:
             self.optimizer.zero_grad(set_to_none=True)
 
-        if value_head is not None and float(cfg.w_val) > 0.0 and math.isfinite(acc_val) and acc_val > 0.0:
+        if want_val and math.isfinite(acc_val) and acc_val > 0.0:
             self._recent_val_ce = 0.8 * self._recent_val_ce + 0.2 * acc_val
 
         return {
@@ -2542,12 +2914,18 @@ class M5SearchDistillEngine:
                 upd_rows: list[dict[str, float]] = []
                 if len(self.replay_buffer) > 0:
                     for _ in range(n_upd):
-                        sampled_groups = self.replay_buffer.sample_grouped_by_shape(
-                            int(cfg.distill_batch_size),
-                            rng=self._py_rng,
-                            current_iter=completed_step,
+                        sampled_groups = self._sample_distill_batch(completed_step)
+                        upd_rows.append(
+                            self.distill_update(
+                                sampled_groups,
+                                step_optimizer=True,
+                                current_iter=completed_step,
+                            )
                         )
-                        upd_rows.append(self.distill_update(sampled_groups, step_optimizer=True))
+                    if bool(getattr(cfg, "ema_step_per_iter", False)) and any(
+                        float(u.get("stepped", 0.0)) > 0.5 for u in upd_rows
+                    ):
+                        _call_update_ema(self.wrapper, float(cfg.ema_tau))
 
                 def _avg_upd(key: str) -> float:
                     if not upd_rows:
@@ -2587,12 +2965,17 @@ class M5SearchDistillEngine:
                         "iter": completed_step,
                         "domain": col["domain"],
                         "family": col["family"],
+                        "family_tag": col.get("family_tag", col["family"]),
                         "shape": col["shape"],
                         "prior": col["prior"],
                         "wired": bool(col["wired"]),
                         "batch_size": int(tkt.batch_size),
                         "seg_idx": int(col["seg_idx"]),
+                        "target_segments": int(col.get("target_segments", 1)),
                         "mean_fork_tick": round(float(col["mean_fork_tick"]), 2),
+                        "h_roll_eff": round(float(col.get("h_roll_eff", cfg.horizon_ticks)), 1),
+                        "mean_chunk_len": round(float(col.get("mean_chunk_len", 1.0)), 2),
+                        "long_slots_frac": round(float(col.get("long_slots_frac", 1.0)), 3),
                         "pure_student_rollout": bool(col["pure_student_rollout"]),
                         "late_improv_mean": float(col["late_improv_mean"]),
                         "lr": float(cur_lr),
@@ -2628,14 +3011,18 @@ class M5SearchDistillEngine:
 
                 if (completed_step % max(1, int(cfg.log_every)) == 0) or (completed_step == target_end):
                     seg_tag = (
-                        f" seg={row['seg_idx']}/{int(cfg.stream_segments) - 1} fk={row['mean_fork_tick']:.0f} "
+                        f" seg={row['seg_idx']}/{max(0, int(row['target_segments']) - 1)} fk={row['mean_fork_tick']:.0f} "
                         f"pure={int(row['pure_student_rollout'])}"
                         if int(cfg.stream_segments) > 1
                         else ""
                     )
+                    v4_tag = (
+                        f" H={int(round(row['h_roll_eff']))} M={row['mean_chunk_len']:.1f}"
+                        + (f" lslot={row['long_slots_frac']:.2f}" if int(cfg.stream_segments) > 1 else "")
+                    )
                     print(
                         f"[m5_search {completed_step}/{cfg.iters}] {tkt.domain}:{tkt.family} "
-                        f"({tkt.shape}, prior={tkt.prior_mode}, wired={row['wired']}){seg_tag} "
+                        f"({tkt.shape}, prior={tkt.prior_mode}, wired={row['wired']}){seg_tag}{v4_tag} "
                         f"op={col['mean_raw_op']:.3f} trip={col['trip_rate']:.3f} "
                         f"improv={col['search_improv_pct']:+.1f}% win={col['search_win_rate']:.2f} "
                         f"L={distill_loss:.4f} (pi={policy_loss:.4f} v={val_twohot_ce:.3f} ema={ema_loss:.4f}) "
