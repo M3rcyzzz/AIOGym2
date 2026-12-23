@@ -25,7 +25,7 @@ STRICT CONSTITUTIONAL ARTICLE 3 COMPLIANCE:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal, Mapping, Optional
+from typing import Any, Literal, Mapping, Optional, Sequence
 
 import torch
 
@@ -74,6 +74,44 @@ class DiffProposalConfig:
     grad_tol: float = 1e-4
     norm_mode: Literal["signed_rms", "rms", "linf"] = "signed_rms"
     use_policy_continuation: bool = False
+    multi_knot: bool = False
+    knot_edges: tuple[int, ...] = (0, 2, 4, 8, 12)
+    shared_path_steps: int = 3
+    per_mv_partial_prior: bool = True
+
+
+@dataclass
+class DiffProposalResult:
+    """Structured result returned by belief-averaged differentiable Hflash proposal.
+
+    Attributes:
+        cand_actions: `(B, K_diff, nmv)` `t=0` public actions (strictly auth-masked & rail-clipped).
+        cand_macro: `(B, K_diff, L_macro, nmv)` backward-compatible macro-horizon action tensor
+            (`cand_macro[:, :, 0, :] == cand_actions`).
+        cand_plans: `(B, K_diff, L_plan, nmv)` full multi-knot lead-lag action sequences when
+            `multi_knot=True`, else `None`.
+        cand_plan_deltas: `(B, K_diff, L_plan, nmv)` per-tick action deltas relative to nominal
+            plan when `multi_knot=True`, else `None`.
+        cand_knots: `(B, K_diff, K_knots, nmv)` optimized knot deltas when `multi_knot=True`, else `None`.
+        knot_edges: `tuple[int, ...]` knot edge boundaries when `multi_knot=True`, else `None`.
+        grad: Initial belief-averaged gradient `(B, nmv)` (single-param) or `(B, K_knots, nmv)` (multi-knot).
+        valid_unit_mask: `(B,)` bool mask of differentiable linear units.
+        active_grad_mask: `(B,)` bool mask of units with non-trivial gradient (`> grad_tol`).
+        cand_labels: `tuple[str, ...]` of length `K_diff`.
+        step_scales: `tuple[float, ...]` of length `K_diff`.
+    """
+
+    cand_actions: torch.Tensor
+    cand_macro: torch.Tensor
+    cand_plans: Optional[torch.Tensor]
+    cand_plan_deltas: Optional[torch.Tensor]
+    cand_knots: Optional[torch.Tensor]
+    knot_edges: Optional[tuple[int, ...]]
+    grad: torch.Tensor
+    valid_unit_mask: torch.Tensor
+    active_grad_mask: torch.Tensor
+    cand_labels: tuple[str, ...]
+    step_scales: tuple[float, ...]
 
 
 def is_differentiable_batch(batch: ProcessBatch) -> bool:
@@ -176,6 +214,136 @@ def _normalize_gradient_direction(
 
     d = torch.nan_to_num(d, nan=0.0, posinf=0.0, neginf=0.0) * auth_f
     return d, active.squeeze(-1)
+
+
+def _validate_knot_edges(knot_edges: Sequence[int]) -> tuple[int, ...]:
+    """Validate strictly increasing knot boundaries starting at 0."""
+    edges = tuple(int(e) for e in knot_edges)
+    if len(edges) < 2 or edges[0] != 0:
+        raise ValueError(f"knot_edges must start at 0 and have >= 2 boundaries, got {knot_edges!r}")
+    for i in range(1, len(edges)):
+        if edges[i] <= edges[i - 1]:
+            raise ValueError(f"knot_edges must be strictly increasing, got {knot_edges!r}")
+    return edges
+
+
+def _knot_tick_mapping(knot_edges: tuple[int, ...]) -> tuple[list[int], list[int], int]:
+    """Return `(tick_to_knot, knot_dts, plan_len)` for piecewise-constant knot boundaries."""
+    tick_to_knot: list[int] = []
+    knot_dts: list[int] = []
+    for k in range(len(knot_edges) - 1):
+        dt_k = knot_edges[k + 1] - knot_edges[k]
+        knot_dts.append(dt_k)
+        tick_to_knot.extend([k] * dt_k)
+    return tick_to_knot, knot_dts, int(knot_edges[-1])
+
+
+def _expand_knots_to_plan(knots: torch.Tensor, knot_edges: tuple[int, ...]) -> torch.Tensor:
+    """Piecewise-constantly expand `(..., K_knots, M)` knots to `(..., L_plan, M)` per-tick deltas."""
+    dts = torch.tensor(
+        [knot_edges[k + 1] - knot_edges[k] for k in range(len(knot_edges) - 1)],
+        device=knots.device,
+        dtype=torch.long,
+    )
+    return torch.repeat_interleave(knots, repeats=dts, dim=-2)
+
+
+def _compute_per_mv_exec_len_b(
+    grad_batch: ProcessBatch,
+    *,
+    n_units: int,
+    n_worlds: int,
+    plan_len: int,
+    exec_len_b: Optional[torch.Tensor],
+    per_mv_partial_prior: bool,
+) -> torch.Tensor:
+    """Compute `(B, M)` public-MV execution lengths supporting per-MV partial-prior horizons.
+
+    When `exec_len_b` is `None`, every MV gets full `plan_len` ticks (on partial-prior or blind
+    units, unknown unexcited MVs naturally cancel to exact `0.000` gradient across all knots via
+    FP64 belief averaging!). When `exec_len_b` is provided (e.g. `1` on units with non-zero belief
+    entropy) and `per_mv_partial_prior=True`, any unit with a MIX of world-agreeing (known-prior)
+    and world-disagreeing (unknown-prior) MVs grants full `plan_len` to its known MVs while
+    preserving `exec_len_b` on its unknown MVs. Fully-known (`W==1` or all agree) and fully-blind
+    (none agree) units strictly respect `exec_len_b`.
+    """
+    b = int(n_units)
+    w = int(n_worlds)
+    m = int(grad_batch.nmv)
+    dev = grad_batch.device
+    if exec_len_b is None:
+        return torch.full((b, m), int(plan_len), device=dev, dtype=torch.long)
+
+    base_b = exec_len_b.detach().to(device=dev, dtype=torch.long).reshape(b).clamp(1, int(plan_len))
+    eff_len_b_mv = base_b[:, None].expand(b, m).clone()
+    if not per_mv_partial_prior or w < 2 or "K" not in grad_batch.lay or m == 0:
+        return eff_len_b_mv
+
+    k_s, k_e, k_sh = grad_batch.lay["K"]
+    ncv, nu = int(k_sh[0]), int(k_sh[1])
+    K_mv = grad_batch.P[:, 0, k_s:k_e].detach().view(b, w, ncv, nu)[:, :, :, :m]
+    # Purely public-prior/public-excitation-determined agreement across sister worlds;
+    # 100% symmetric under swapping worlds (+K <-> -K)!
+    mv_agree_canon = (K_mv - K_mv[:, :1, :, :]).abs().amax(dim=(1, 2)) <= 1e-6  # (B, M) bool
+    if grad_batch.mv_perm is not None:
+        mp_d = grad_batch.mv_perm.to(device=dev, dtype=torch.long)
+        if mp_d.ndim == 1:
+            mv_agree_pub = mv_agree_canon.index_select(-1, mp_d)
+        else:
+            # grad_batch has shape B*W; take first world per unit (mv_perm is identical across worlds)
+            mp_b = mp_d.view(b, w, m)[:, 0, :]
+            mv_agree_pub = torch.gather(mv_agree_canon, -1, mp_b)
+    else:
+        mv_agree_pub = mv_agree_canon
+
+    is_partial_unit = mv_agree_pub.any(dim=-1) & (~mv_agree_pub).any(dim=-1)  # (B,)
+    full_plan = torch.full_like(eff_len_b_mv, int(plan_len))
+    return torch.where(is_partial_unit[:, None] & mv_agree_pub, full_plan, eff_len_b_mv)
+
+
+def _normalize_knot_gradient_direction(
+    grad_knots: torch.Tensor,
+    dt_eff_bkm: torch.Tensor,
+    knot_valid_bkm: torch.Tensor,
+    *,
+    norm_mode: Literal["signed_rms", "rms", "linf"] = "signed_rms",
+    grad_tol: float = 1e-4,
+    ref_scale: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Convert raw `(B, K_knots, M)` knot gradients to bounded descent direction `(B, K_knots, M)`.
+
+    Applies L2-Riesz knot-duration scaling `g_k / sqrt(dt_k)` followed by GLOBAL per-unit
+    `(K_knots, M)` RMS / L-inf normalization (NEVER independent per-knot normalization, so
+    invisible knots and unknown unexcited MVs stay at exact `0.0` with zero noise amplification!).
+    """
+    valid_f = knot_valid_bkm.to(device=grad_knots.device, dtype=grad_knots.dtype)
+    g = torch.nan_to_num(grad_knots, nan=0.0, posinf=0.0, neginf=0.0) * valid_f
+    dt_f = dt_eff_bkm.to(device=grad_knots.device, dtype=grad_knots.dtype).clamp_min(1.0)
+    g_riesz = torch.where(knot_valid_bkm, g / torch.sqrt(dt_f), torch.zeros_like(g))
+
+    n_act = valid_f.sum(dim=(-2, -1), keepdim=True).clamp_min(1.0)  # (B, 1, 1)
+    rms = torch.sqrt((g_riesz * g_riesz).sum(dim=(-2, -1), keepdim=True) / n_act)  # (B, 1, 1)
+    g_inf = g_riesz.abs().amax(dim=(-2, -1), keepdim=True)  # (B, 1, 1)
+    tol = max(float(grad_tol), 1e-12)
+
+    if norm_mode == "signed_rms":
+        active = (rms > tol) & (g_inf > tol)
+        denom = rms if ref_scale is None else torch.maximum(rms, 0.25 * ref_scale)
+        d = torch.where(active, -torch.tanh(g_riesz / denom.clamp_min(1e-8)), torch.zeros_like(g_riesz))
+        scale_out = rms
+    elif norm_mode == "linf":
+        active = g_inf > tol
+        denom = g_inf if ref_scale is None else torch.maximum(g_inf, 0.25 * ref_scale)
+        d = torch.where(active, -g_riesz / denom.clamp_min(1e-8), torch.zeros_like(g_riesz))
+        scale_out = g_inf
+    else:
+        active = rms > tol
+        denom = rms if ref_scale is None else torch.maximum(rms, 0.25 * ref_scale)
+        d = torch.where(active, -g_riesz / denom.clamp_min(1e-8), torch.zeros_like(g_riesz))
+        scale_out = rms
+
+    d = torch.nan_to_num(d, nan=0.0, posinf=0.0, neginf=0.0) * valid_f
+    return d, active.squeeze(-1).squeeze(-1), scale_out
 
 
 def _prepare_causal_grad_batch(
@@ -383,8 +551,11 @@ def _differentiable_belief_grad_at(
     gamma: float,
     cost_field: str,
     out_dev: torch.device,
+    delta_knots_point: Optional[torch.Tensor] = None,
+    knot_edges: Optional[tuple[int, ...]] = None,
+    eff_len_bw_mv: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Compute exact `∇_{a_0} sum_w belief_weights[b, w] * J_short(b, w, a_0)` at `a0_point`.
+    """Compute exact belief-averaged gradient wrt `a_0` (`(B, M)`) or `delta_knots` (`(B, K_knots, M)`).
 
     Supports both unwired linear plants and compiled wired linear plants (`ROLE_DIRECT_ACTUATOR`,
     `ROLE_BUILT_IN_SP`, and `ROLE_OUTER_PI_SP` with inner PI, anti-windup, delayed command queue,
@@ -396,6 +567,17 @@ def _differentiable_belief_grad_at(
     sim_dev = grad_batch.device
     phys_dtype = sister_state_bw.u.dtype if sister_state_bw.u.dtype in (torch.float32, torch.float64) else torch.float32
     dev_type = sim_dev.type if sim_dev.type in ("cuda", "cpu", "mps", "xpu", "hpu") else "cpu"
+
+    is_multi_knot = delta_knots_point is not None and knot_edges is not None
+    if is_multi_knot:
+        assert knot_edges is not None and delta_knots_point is not None
+        edges_valid = _validate_knot_edges(knot_edges)
+        tick_to_knot, _knot_dts, plan_len = _knot_tick_mapping(edges_valid)
+        k_knots = len(edges_valid) - 1
+    else:
+        tick_to_knot = []
+        plan_len = 0
+        k_knots = 0
 
     ncv, nmv, nd, _nq, ndq, nu = grad_batch.dims
     c, dmax = grad_batch.c, grad_batch.dmax
@@ -462,6 +644,22 @@ def _differentiable_belief_grad_at(
         eff_len_bw = eff_len_b.repeat_interleave(w)[:, None]  # (bw, 1)
     else:
         eff_len_bw = torch.full((bw, 1), base_len, device=sim_dev, dtype=torch.long)
+    if is_multi_knot:
+        if eff_len_bw_mv is not None:
+            eff_len_mv = eff_len_bw_mv.detach().to(device=sim_dev, dtype=torch.long)
+        elif exec_len_b is not None:
+            eff_len_mv = (
+                exec_len_b.detach()
+                .to(device=sim_dev, dtype=torch.long)
+                .reshape(b)
+                .clamp(1, plan_len)
+                .repeat_interleave(w)[:, None]
+                .expand(bw, m)
+            )
+        else:
+            eff_len_mv = torch.full((bw, m), plan_len, device=sim_dev, dtype=torch.long)
+    else:
+        eff_len_mv = eff_len_bw
     rho = float(shift_decay_rho)
 
     # Wired protocol setup (zero overhead on unwired batches)
@@ -536,18 +734,32 @@ def _differentiable_belief_grad_at(
             eligible0_pub = eligible0_canon
 
     with torch.enable_grad(), torch.amp.autocast(device_type=dev_type, enabled=False):
-        # Differentiate per-world `(B*W, M)` independently BEFORE belief-weighting in FP64 so
+        # Differentiate per-world leaf independently BEFORE belief-weighting in FP64 so
         # symmetric opposite worlds `(+K, -K)` cancel to exact 0.0 without FP32 cross-world drift.
-        a0_bw_var = (
-            a0_point.detach()
-            .to(device=sim_dev, dtype=phys_dtype)[:, None, :]
-            .expand(b, w, m)
-            .reshape(bw, m)
-            .clone()
-            .requires_grad_(True)
-        )
         a_orig_bw = a_orig_point.detach().to(device=sim_dev, dtype=phys_dtype)[:, None, :].expand(b, w, m).reshape(bw, m)
-        a0_bw_eff = torch.where(eligible0_pub, a0_bw_var, a0_bw_var.detach()) if is_wired else a0_bw_var
+        if is_multi_knot:
+            assert delta_knots_point is not None
+            delta_knots_bw_var = (
+                delta_knots_point.detach()
+                .to(device=sim_dev, dtype=phys_dtype)[:, None, :, :]
+                .expand(b, w, k_knots, m)
+                .reshape(bw, k_knots, m)
+                .clone()
+                .requires_grad_(True)
+            )
+            a0_bw_var = None
+            a0_bw_eff = None
+        else:
+            delta_knots_bw_var = None
+            a0_bw_var = (
+                a0_point.detach()
+                .to(device=sim_dev, dtype=phys_dtype)[:, None, :]
+                .expand(b, w, m)
+                .reshape(bw, m)
+                .clone()
+                .requires_grad_(True)
+            )
+            a0_bw_eff = torch.where(eligible0_pub, a0_bw_var, a0_bw_var.detach()) if is_wired else a0_bw_var
 
         u = sister_state_bw.u.detach().to(dtype=phys_dtype)
         ua = sister_state_bw.ua.detach().to(dtype=phys_dtype)
@@ -581,21 +793,37 @@ def _differentiable_belief_grad_at(
 
         j_bw = torch.zeros((bw,), device=sim_dev, dtype=phys_dtype)
         zero_cv = torch.zeros((bw, ncv), device=sim_dev, dtype=phys_dtype)
+        zero_canon_bool = torch.zeros((bw, nmv), device=sim_dev, dtype=torch.bool)
         disc = 1.0
 
         for j in range(grad_horizon):
             k_sim = int(fork_tick) + j
             ex = exog_list[j]
-            if j == 0:
-                a_raw = a0_bw_eff
+            use_knot_j: Optional[torch.Tensor] = None
+            if is_multi_knot:
+                assert delta_knots_bw_var is not None
+                if j < plan_len:
+                    k_idx = tick_to_knot[j]
+                    use_knot_j = j < eff_len_mv
+                    a_base_j = mu_det_list[j] if persistent_shift else a_orig_bw
+                    a_plan_unclamped = a_base_j + delta_knots_bw_var[:, k_idx, :]
+                    a_plan_clamped = a_plan_unclamped.clamp(-1.0, 1.0)
+                    a_plan = a_plan_clamped.detach() + (a_plan_unclamped - a_plan_unclamped.detach())
+                    a_raw = torch.where(use_knot_j, a_plan, mu_det_list[j])
+                else:
+                    a_raw = mu_det_list[j]
             else:
-                use_shift_j = j < eff_len_bw
-                w_dec = rho ** j
-                a_base_j = mu_det_list[j] if persistent_shift else a_orig_bw
-                a_shift_unclamped = a_base_j + w_dec * (a0_bw_eff - a_orig_bw)
-                a_shift_clamped = a_shift_unclamped.clamp(-1.0, 1.0)
-                a_shift = a_shift_clamped.detach() + (a_shift_unclamped - a_shift_unclamped.detach())
-                a_raw = torch.where(use_shift_j, a_shift, mu_det_list[j])
+                assert a0_bw_eff is not None
+                if j == 0:
+                    a_raw = a0_bw_eff
+                else:
+                    use_shift_j = j < eff_len_bw
+                    w_dec = rho ** j
+                    a_base_j = mu_det_list[j] if persistent_shift else a_orig_bw
+                    a_shift_unclamped = a_base_j + w_dec * (a0_bw_eff - a_orig_bw)
+                    a_shift_clamped = a_shift_unclamped.clamp(-1.0, 1.0)
+                    a_shift = a_shift_clamped.detach() + (a_shift_unclamped - a_shift_unclamped.detach())
+                    a_raw = torch.where(use_shift_j, a_shift, mu_det_list[j])
 
             a_pub = a_raw * auth_pub_list[j]
             a_in = _unpermute_action_diff(a_pub, grad_batch)
@@ -622,9 +850,19 @@ def _differentiable_belief_grad_at(
                 enqueue_blocked = sif_blocked | unconf_mask
                 has_cmd_base = write_window_open & (~enqueue_blocked)
 
-                # On a0-dependent eligible ticks, never suppress ZERO_DELTA_NO_SEND at a0 == 0 so
-                # autograd matches the central finite difference at ±eps (> 1e-7)!
-                depends_on_a0 = eligible0_canon if j == 0 else (eligible0_canon & (j < eff_len_bw))
+                # On decision-variable-dependent eligible ticks, never suppress ZERO_DELTA_NO_SEND
+                # at nominal zero so autograd matches central finite differences at ±eps (> 1e-7)!
+                if is_multi_knot:
+                    if use_knot_j is not None:
+                        knot_act_canon_j = _unpermute_action_diff(use_knot_j.to(dtype=phys_dtype), grad_batch) > 0.5
+                        auth_pub_canon_j = _unpermute_action_diff(auth_pub_list[j], grad_batch) > 0.5
+                        depends_on_a0 = (
+                            knot_act_canon_j & auth_pub_canon_j & write_window_open & auth_ok_pre & (~enqueue_blocked)
+                        )
+                    else:
+                        depends_on_a0 = zero_canon_bool
+                else:
+                    depends_on_a0 = eligible0_canon if j == 0 else (eligible0_canon & (j < eff_len_bw))
                 is_zero_delta_nom = torch.isfinite(a_in.detach()) & (a_in.detach().abs() <= 1e-7)
                 suppress_self = is_zero_delta_nom & is_no_send_pol & (~depends_on_a0)
                 cand_send = has_cmd_base & (~suppress_self)
@@ -898,10 +1136,24 @@ def _differentiable_belief_grad_at(
             u, ua, xv = u_next, ua_next, xv_next
 
         # Per-world gradients followed by FP64 belief-weighted average:
-        # J_belief(a_0) = sum_w belief_weights[b, w] * J_short(b, w, a_0)
+        # J_belief(theta) = sum_w belief_weights[b, w] * J_short(b, w, theta)
         lin_bw = linear_mask_b.to(device=sim_dev)[:, None].expand(b, w).reshape(bw)
         j_bw_masked = torch.where(lin_bw, j_bw, torch.zeros_like(j_bw))
-        (grad_bw,) = torch.autograd.grad(j_bw_masked.sum(), a0_bw_var, create_graph=False)
+        leaf_var = delta_knots_bw_var if is_multi_knot else a0_bw_var
+        assert leaf_var is not None
+        (grad_bw,) = torch.autograd.grad(j_bw_masked.sum(), leaf_var, create_graph=False)
+
+    if is_multi_knot:
+        bw_w64 = belief_weights.detach().to(device=sim_dev, dtype=torch.float64)[:, :, None, None]  # (B, W, 1, 1)
+        grad_bw64 = (
+            torch.nan_to_num(grad_bw.detach(), nan=0.0, posinf=0.0, neginf=0.0)
+            .view(b, w, k_knots, m)
+            .to(dtype=torch.float64)
+        )
+        grad_out = (bw_w64 * grad_bw64).sum(dim=1)  # (B, K_knots, M) float64
+        grad_out = torch.nan_to_num(grad_out, nan=0.0, posinf=0.0, neginf=0.0)
+        grad_out = grad_out * linear_mask_b.to(device=grad_out.device, dtype=grad_out.dtype)[:, None, None]
+        return grad_out.to(device=out_dev, dtype=torch.float32)
 
     bw_w64 = belief_weights.detach().to(device=sim_dev, dtype=torch.float64)[:, :, None]  # (B, W, 1)
     grad_bw64 = (
@@ -1021,7 +1273,414 @@ def compute_belief_averaged_gradient(
         return None
 
 
-def propose_belief_grad_candidates(
+def compute_belief_averaged_knot_gradient(
+    sister_batch_bw: ProcessBatch,
+    sister_state_bw: SimState,
+    belief_weights: torch.Tensor,
+    a_orig: torch.Tensor,
+    auth_mask: torch.Tensor,
+    *,
+    delta_knots: Optional[torch.Tensor] = None,
+    fork_tick: int = 0,
+    search_seed: int = 0,
+    cfg: Optional[DiffProposalConfig] = None,
+    macro_len: int = 4,
+    persistent_shift: bool = True,
+    exec_len_b: Optional[torch.Tensor] = None,
+    resample_future_disturbances: bool = True,
+    guard_mode: str = "adaptive_fast",
+    calm: bool = False,
+    unpaired_obs: bool = False,
+    policy: Optional[Any] = None,
+    obs_state: Optional[ObsV2State] = None,
+    m5_state: Optional[Any] = None,
+    prev_req: Optional[torch.Tensor] = None,
+    prior: Optional[torch.Tensor] = None,
+    dt: Optional[torch.Tensor] = None,
+) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+    """Compute exact belief-averaged multi-knot gradient `(grad_knots, valid_unit_mask)` or `None`.
+
+    Returns:
+        `(grad_knots, valid_unit_mask)` where `grad_knots` has shape `(B, K_knots, M)` in PUBLIC MV
+        coordinates and `valid_unit_mask` has shape `(B,)` bool, OR `None` if non-differentiable.
+    """
+    if not is_differentiable_batch(sister_batch_bw):
+        return None
+    dcfg = DiffProposalConfig(enabled=True, multi_knot=True) if cfg is None else cfg
+    edges = _validate_knot_edges(dcfg.knot_edges)
+    k_knots = len(edges) - 1
+    plan_len = int(edges[-1])
+    h_grad = max(1, int(dcfg.grad_horizon))
+    b, m = int(a_orig.shape[0]), int(a_orig.shape[1])
+    w = int(belief_weights.shape[1])
+    if b * w != sister_batch_bw.n:
+        raise ValueError(
+            f"Belief batch size mismatch: n_units ({b}) * n_worlds ({w}) != sister_batch_bw.n ({sister_batch_bw.n})"
+        )
+    out_dev = a_orig.device
+    if delta_knots is None:
+        dk_pt = torch.zeros((b, k_knots, m), device=out_dev, dtype=torch.float32)
+    else:
+        dk_pt = delta_knots.detach().to(device=out_dev, dtype=torch.float32)
+        if tuple(dk_pt.shape) != (b, k_knots, m):
+            raise ValueError(
+                f"delta_knots shape mismatch: expected {(b, k_knots, m)}, got {tuple(dk_pt.shape)}"
+            )
+
+    try:
+        grad_batch = _prepare_causal_grad_batch(
+            sister_batch_bw,
+            n_units=b,
+            n_worlds=w,
+            fork_tick=int(fork_tick),
+            search_seed=int(search_seed),
+            resample_future_disturbances=bool(resample_future_disturbances),
+        )
+        lin_mask_b = _linear_unit_mask(grad_batch, b, w)
+        if not bool(lin_mask_b.any().item()):
+            return None
+
+        mu_det_list, auth_pub_list, exog_list = _collect_nominal_causal_context(
+            grad_batch=grad_batch,
+            sister_state_bw=sister_state_bw,
+            a_orig=a_orig,
+            auth_mask=auth_mask,
+            n_units=b,
+            n_worlds=w,
+            fork_tick=int(fork_tick),
+            grad_horizon=h_grad,
+            guard_mode=str(guard_mode),
+            calm=bool(calm),
+            unpaired_obs=bool(unpaired_obs),
+            use_policy_continuation=bool(dcfg.use_policy_continuation),
+            policy=policy,
+            obs_state=obs_state,
+            m5_state=m5_state,
+            prev_req=prev_req,
+            prior=prior,
+            dt=dt,
+            out_dev=out_dev,
+        )
+
+        eff_len_b_mv = _compute_per_mv_exec_len_b(
+            grad_batch,
+            n_units=b,
+            n_worlds=w,
+            plan_len=plan_len,
+            exec_len_b=exec_len_b,
+            per_mv_partial_prior=bool(dcfg.per_mv_partial_prior),
+        )
+        eff_len_bw_mv = eff_len_b_mv.repeat_interleave(w, dim=0)
+
+        grad_k = _differentiable_belief_grad_at(
+            a0_point=a_orig,
+            a_orig_point=a_orig,
+            grad_batch=grad_batch,
+            sister_state_bw=sister_state_bw,
+            belief_weights=belief_weights,
+            mu_det_list=mu_det_list,
+            auth_pub_list=auth_pub_list,
+            exog_list=exog_list,
+            linear_mask_b=lin_mask_b,
+            fork_tick=int(fork_tick),
+            grad_horizon=h_grad,
+            shift_decay_rho=float(dcfg.shift_decay_rho),
+            shift_len=int(dcfg.shift_len),
+            persistent_shift=bool(persistent_shift),
+            macro_len=int(macro_len),
+            exec_len_b=exec_len_b,
+            gamma=float(dcfg.gamma),
+            cost_field=str(dcfg.cost_field),
+            out_dev=out_dev,
+            delta_knots_point=dk_pt,
+            knot_edges=edges,
+            eff_len_bw_mv=eff_len_bw_mv,
+        )
+        auth_f = auth_mask.detach().to(device=out_dev, dtype=torch.float32)
+        grad_k = torch.nan_to_num(grad_k, nan=0.0, posinf=0.0, neginf=0.0) * auth_f[:, None, :]
+        return grad_k, lin_mask_b.to(device=out_dev, dtype=torch.bool)
+    except Exception:
+        return None
+
+
+def _propose_multi_knot_result(
+    *,
+    grad_batch: ProcessBatch,
+    sister_state_bw: SimState,
+    belief_weights: torch.Tensor,
+    a0_base: torch.Tensor,
+    auth_f: torch.Tensor,
+    obs_fork: Optional[Mapping[str, Any]],
+    mu_det_list: list[torch.Tensor],
+    auth_pub_list: list[torch.Tensor],
+    exog_list: list[dict[str, torch.Tensor]],
+    lin_mask_b: torch.Tensor,
+    fork_tick: int,
+    h_grad: int,
+    macro_len: int,
+    persistent_shift: bool,
+    exec_len_b: Optional[torch.Tensor],
+    dcfg: DiffProposalConfig,
+    out_dev: torch.device,
+) -> DiffProposalResult:
+    """Shared-trajectory multi-knot lead-lag plan optimizer (unwired & wired linear)."""
+    b, m = int(a0_base.shape[0]), int(a0_base.shape[1])
+    w = int(belief_weights.shape[1])
+    L = max(1, int(macro_len))
+
+    edges = _validate_knot_edges(dcfg.knot_edges)
+    k_knots = len(edges) - 1
+    plan_len = int(edges[-1])
+    n_path_steps = max(1, int(dcfg.shared_path_steps))
+
+    eff_len_b_mv = _compute_per_mv_exec_len_b(
+        grad_batch,
+        n_units=b,
+        n_worlds=w,
+        plan_len=plan_len,
+        exec_len_b=exec_len_b,
+        per_mv_partial_prior=bool(dcfg.per_mv_partial_prior),
+    )
+    eff_len_bw_mv = eff_len_b_mv.repeat_interleave(w, dim=0)
+
+    edges_t = torch.tensor(edges, device=out_dev, dtype=torch.long)
+    eff_len_out = eff_len_b_mv.to(device=out_dev, dtype=torch.long)
+    cap_hi = torch.minimum(eff_len_out[:, None, :], torch.full((b, 1, m), h_grad, device=out_dev, dtype=torch.long))
+    dt_eff_bkm = (torch.minimum(edges_t[1:][None, :, None], cap_hi) - edges_t[:-1][None, :, None]).clamp_min(0)
+    knot_valid_bkm = (dt_eff_bkm > 0) & (auth_f[:, None, :] > 0.5)
+    knot_valid_f = knot_valid_bkm.to(device=out_dev, dtype=torch.float32)
+
+    # Build belief-symmetric nominal plan base `(B, L_plan, M)`
+    if persistent_shift and bool(dcfg.use_policy_continuation) and len(mu_det_list) > 0:
+        bw_w_out = belief_weights.detach().to(device=out_dev, dtype=torch.float64)[:, :, None]
+        plan_base_ticks: list[torch.Tensor] = []
+        for j in range(plan_len):
+            if j < len(mu_det_list):
+                mu_j = mu_det_list[j].detach().to(device=out_dev, dtype=torch.float64).view(b, w, m)
+                plan_base_ticks.append((bw_w_out * mu_j).sum(dim=1).to(dtype=torch.float32))
+            else:
+                plan_base_ticks.append(a0_base)
+        plan_base = torch.stack(plan_base_ticks, dim=1)  # (B, L_plan, M)
+    else:
+        plan_base = a0_base[:, None, :].expand(b, plan_len, m).clone()
+
+    # Feasible knot delta box relative to knot mean nominal action (guarantees 0 in [lo, hi])
+    ref_k_list = [plan_base[:, edges[k] : edges[k + 1], :].mean(dim=1) for k in range(k_knots)]
+    a_ref_k = torch.stack(ref_k_list, dim=1)  # (B, K_knots, M)
+    delta_lo = (-1.0 - a_ref_k).clamp(-2.0, 0.0)
+    delta_hi = (1.0 - a_ref_k).clamp(0.0, 2.0)
+
+    # L2-Riesz knot-duration weights sqrt(dt_k): maps knot deltas `delta` <-> Riesz space `delta_r = delta * sqrt_dt`
+    # with dual gradient `g_r = g / sqrt_dt` so inner product <delta_r, g_r> == <delta, g> is preserved!
+    sqrt_dt = torch.where(
+        knot_valid_bkm,
+        torch.sqrt(dt_eff_bkm.to(device=out_dev, dtype=torch.float32).clamp_min(1.0)),
+        torch.ones_like(knot_valid_f),
+    )
+    inv_sqrt_dt = torch.where(knot_valid_bkm, 1.0 / sqrt_dt, torch.zeros_like(knot_valid_f))
+    n_act_global = knot_valid_f.sum(dim=(-2, -1), keepdim=True).clamp_min(1.0)
+    tol = max(float(dcfg.grad_tol), 1e-12)
+
+    eta0 = 0.14
+    eta_orth = 0.45
+    delta_cur = torch.zeros((b, k_knots, m), device=out_dev, dtype=torch.float32)
+    anchor_delta = torch.zeros_like(delta_cur)
+    anchor_g_r = torch.zeros_like(delta_cur)
+    prev_delta = torch.zeros_like(delta_cur)
+    prev_g_r = torch.zeros_like(delta_cur)
+
+    knot_cands_list: list[torch.Tensor] = []
+    grad0: Optional[torch.Tensor] = None
+    active0: Optional[torch.Tensor] = None
+    scale0: Optional[torch.Tensor] = None
+
+    for s_idx in range(n_path_steps):
+        g_s = _differentiable_belief_grad_at(
+            a0_point=a0_base,
+            a_orig_point=a0_base,
+            grad_batch=grad_batch,
+            sister_state_bw=sister_state_bw,
+            belief_weights=belief_weights,
+            mu_det_list=mu_det_list,
+            auth_pub_list=auth_pub_list,
+            exog_list=exog_list,
+            linear_mask_b=lin_mask_b,
+            fork_tick=int(fork_tick),
+            grad_horizon=h_grad,
+            shift_decay_rho=float(dcfg.shift_decay_rho),
+            shift_len=int(dcfg.shift_len),
+            persistent_shift=bool(persistent_shift),
+            macro_len=L,
+            exec_len_b=exec_len_b,
+            gamma=float(dcfg.gamma),
+            cost_field=str(dcfg.cost_field),
+            out_dev=out_dev,
+            delta_knots_point=delta_cur,
+            knot_edges=edges,
+            eff_len_bw_mv=eff_len_bw_mv,
+        )
+        g_s = torch.nan_to_num(g_s, nan=0.0, posinf=0.0, neginf=0.0) * knot_valid_f
+        g_r = g_s * inv_sqrt_dt  # L2-Riesz scaled gradient (0 on invalid/unknown slots)
+        d_norm, active_s, scale_s = _normalize_knot_gradient_direction(
+            g_s,
+            dt_eff_bkm,
+            knot_valid_bkm,
+            norm_mode=dcfg.norm_mode,
+            grad_tol=tol,
+            ref_scale=None,
+        )
+        rms_s = torch.sqrt((g_r * g_r).sum(dim=(-2, -1), keepdim=True) / n_act_global)
+
+        if s_idx == 0:
+            grad0 = g_s
+            active0 = active_s
+            scale0 = scale_s
+            step_d = eta0 * d_norm
+            anchor_delta = delta_cur.clone()
+            anchor_g_r = g_r.clone()
+        else:
+            assert active0 is not None and scale0 is not None
+            # Bracketed secant partner: if current gradient still has the same sign as `prev_g_r`
+            # (e.g., Huber linear plateau) while `anchor_g_r` has opposite sign, secant against
+            # the bracket anchor so curvature never collapses on flat Huber tails.
+            dot_prev = (g_r * prev_g_r).sum(dim=(-2, -1), keepdim=True)
+            dot_anch = (g_r * anchor_g_r).sum(dim=(-2, -1), keepdim=True)
+            use_anch = (dot_prev > 0.0) & (dot_anch < 0.0)
+            ref_d = torch.where(use_anch, anchor_delta, prev_delta)
+            ref_g = torch.where(use_anch, anchor_g_r, prev_g_r)
+
+            s_r = (delta_cur - ref_d) * sqrt_dt * knot_valid_f
+            y_r = (g_r - ref_g) * knot_valid_f
+            sy = (s_r * y_r).sum(dim=(-2, -1), keepdim=True)
+            yy = (y_r * y_r).sum(dim=(-2, -1), keepdim=True)
+            has_curv = (sy > 1e-12) & (yy > 1e-12)
+
+            if (s_idx % 2) == 1:
+                # Odd steps (s=1, ...): Barzilai-Borwein minimum-residual (BB2) step in Riesz space.
+                # Automatically pulls back stiff/integrating overshoots and accelerates slow plants.
+                alpha_bb2 = torch.where(has_curv, sy / yy.clamp_min(1e-12), torch.zeros_like(sy))
+                raw_bb2 = -alpha_bb2 * (g_r * inv_sqrt_dt)
+                raw_step = torch.where(has_curv, raw_bb2, 0.20 * d_norm)
+                step_inf = raw_step.abs().amax(dim=(-2, -1), keepdim=True).clamp_min(1e-8)
+                cap_scale = torch.minimum(torch.ones_like(step_inf), 0.65 / step_inf)
+                step_d = raw_step * cap_scale
+            else:
+                # Even steps (s=2, ...): Exact H-conjugate split in L2-Riesz space!
+                #   (a) BB2 along observed curvature direction `y_r` finishes centering the stiff sum mode.
+                #   (b) Linear orthogonal step along `g_orth _|_ y_r` (`s^T H v_orth == y_r^T g_orth == 0`)
+                #       unleashes full lead-lag push-then-brake `(+, +, -, -)` without distorting conjugacy.
+                proj_coeff = (g_r * y_r).sum(dim=(-2, -1), keepdim=True) / yy.clamp_min(1e-12)
+                g_par = torch.where(has_curv, proj_coeff * y_r, torch.zeros_like(g_r))
+                g_orth = (g_r - g_par) * knot_valid_f
+
+                alpha_bb2 = torch.where(has_curv, sy / yy.clamp_min(1e-12), torch.zeros_like(sy))
+                step_par = -alpha_bb2 * (g_par * inv_sqrt_dt)
+                par_inf = step_par.abs().amax(dim=(-2, -1), keepdim=True).clamp_min(1e-8)
+                step_par = step_par * torch.minimum(torch.ones_like(par_inf), 0.50 / par_inf)
+
+                v_orth = g_orth * inv_sqrt_dt
+                v_inf = v_orth.abs().amax(dim=(-2, -1), keepdim=True)
+                g_orth_rms = torch.sqrt((g_orth * g_orth).sum(dim=(-2, -1), keepdim=True) / n_act_global)
+                orth_ok = (g_orth_rms > tol) & (v_inf > 1e-8)
+                orth_ratio = (g_orth_rms / rms_s.clamp_min(1e-8)).clamp(0.0, 1.0)
+                orth_gain = torch.sqrt(orth_ratio).clamp(0.0, 1.0)
+                step_orth = torch.where(
+                    orth_ok,
+                    -(eta_orth * orth_gain) * (v_orth / v_inf.clamp_min(1e-8)),
+                    torch.zeros_like(v_orth),
+                )
+
+                raw_step = torch.where(has_curv, step_par + step_orth, 0.25 * d_norm)
+                step_inf = raw_step.abs().amax(dim=(-2, -1), keepdim=True).clamp_min(1e-8)
+                cap_scale = torch.minimum(torch.ones_like(step_inf), 0.80 / step_inf)
+                step_d = raw_step * cap_scale
+
+            # Preserve opposite-sign bracket anchor whenever gradient crossed zero
+            anchor_delta = torch.where(dot_prev < 0.0, prev_delta, anchor_delta)
+            anchor_g_r = torch.where(dot_prev < 0.0, prev_g_r, anchor_g_r)
+
+        assert active0 is not None
+        prev_delta = delta_cur.clone()
+        prev_g_r = g_r.clone()
+        step_d = torch.nan_to_num(step_d, nan=0.0, posinf=0.0, neginf=0.0) * knot_valid_f
+        delta_next = torch.minimum(torch.maximum(delta_cur + step_d, delta_lo), delta_hi) * knot_valid_f
+        # Exact zero preservation on inactive/blind units by induction across all steps!
+        delta_cur = torch.where(active0[:, None, None], delta_next, torch.zeros_like(delta_next))
+        knot_cands_list.append(delta_cur.clone())
+
+    # Harvest 0.5 * plan_s{S} damped lead-lag candidate (zero extra physics pass!)
+    knot_cands_list.append(0.5 * delta_cur)
+    base_scale_labels = (0.14, 0.45, 0.85)
+    cum_scales = [
+        base_scale_labels[i] if i < len(base_scale_labels) else round(0.85 + 0.1 * (i - 2), 2)
+        for i in range(n_path_steps)
+    ]
+    cum_scales.append(round(0.5 * cum_scales[-1], 4))
+
+    assert grad0 is not None and active0 is not None
+    cand_knots_raw = torch.stack(knot_cands_list, dim=1)  # (B, K_diff, K_knots, M)
+    k_diff = int(cand_knots_raw.shape[1])
+
+    # Expand piecewise-constantly to per-tick deltas `(B, K_diff, L_plan, M)` & mask ticks >= eff_len
+    plan_deltas_exp = _expand_knots_to_plan(cand_knots_raw, edges)  # (B, K_diff, L_plan, M)
+    tick_idx = torch.arange(plan_len, device=out_dev, dtype=torch.long)[None, :, None]  # (1, L_plan, 1)
+    tick_active_blm = (tick_idx < eff_len_out[:, None, :]) & (auth_f[:, None, :] > 0.5)
+    plan_deltas_masked = plan_deltas_exp * tick_active_blm[:, None, :, :].to(dtype=torch.float32)
+
+    cand_plans_raw = (plan_base[:, None, :, :] + plan_deltas_masked).clamp(-1.0, 1.0) * auth_f[:, None, None, :]
+    cand_t0_clipped = _clip_t0_with_public_obs(obs_fork, cand_plans_raw[:, :, 0, :], auth_f, device=out_dev)
+
+    valid_u = lin_mask_b.to(device=out_dev, dtype=torch.bool)
+    valid_active = valid_u & active0
+    cand_actions = torch.where(
+        valid_active[:, None, None],
+        cand_t0_clipped,
+        a0_base[:, None, :].expand_as(cand_t0_clipped),
+    ).contiguous()
+
+    cand_plans = torch.where(
+        valid_active[:, None, None, None],
+        cand_plans_raw,
+        plan_base[:, None, :, :].expand_as(cand_plans_raw),
+    ).clone()
+    cand_plans[:, :, 0, :] = cand_actions
+    cand_plans = cand_plans.contiguous()
+
+    cand_plan_deltas = torch.where(
+        valid_active[:, None, None, None],
+        cand_plans - plan_base[:, None, :, :],
+        torch.zeros_like(cand_plans),
+    ).contiguous()
+    cand_knots = torch.where(
+        valid_active[:, None, None, None],
+        cand_knots_raw,
+        torch.zeros_like(cand_knots_raw),
+    ).contiguous()
+
+    cand_macro = torch.zeros((b, k_diff, L, m), device=out_dev, dtype=torch.float32)
+    copy_len = min(L, plan_len)
+    cand_macro[:, :, :copy_len, :] = cand_plans[:, :, :copy_len, :]
+    if L > plan_len:
+        cand_macro[:, :, plan_len:, :] = a0_base[:, None, None, :].expand(b, k_diff, L - plan_len, m)
+    cand_macro = cand_macro.contiguous()
+
+    cand_labels = tuple(f"mk_s{i + 1}" for i in range(n_path_steps)) + ("mk_half",)
+    return DiffProposalResult(
+        cand_actions=cand_actions,
+        cand_macro=cand_macro,
+        cand_plans=cand_plans,
+        cand_plan_deltas=cand_plan_deltas,
+        cand_knots=cand_knots,
+        knot_edges=edges,
+        grad=grad0,
+        valid_unit_mask=valid_u,
+        active_grad_mask=valid_active,
+        cand_labels=cand_labels,
+        step_scales=tuple(cum_scales),
+    )
+
+
+def propose_belief_grad_result(
     sister_batch_bw: ProcessBatch,
     sister_state_bw: SimState,
     belief_weights: torch.Tensor,
@@ -1045,22 +1704,22 @@ def propose_belief_grad_candidates(
     prev_req: Optional[torch.Tensor] = None,
     prior: Optional[torch.Tensor] = None,
     dt: Optional[torch.Tensor] = None,
-    return_info: bool = False,
-) -> Any:
-    """Propose `(B, N_prop, L, M)` belief-averaged short-horizon differentiable Hflash candidates.
+) -> Optional[DiffProposalResult]:
+    """Propose belief-averaged differentiable candidates as a structured `DiffProposalResult`.
 
-    Strictly clamped to `[-1, 1]`, public write-auth masked, and rail-box clipped via `obs_fork`.
-    Returns `None` (or `(None, None)` when `return_info=True`) cleanly on disabled config or
-    non-differentiable batches (pure `mech` or autograd fallback).
+    Returns BOTH backward-compatible `cand_actions: (B, K_diff, nmv)` (t=0 knot actions) and
+    `cand_plans: Optional[(B, K_diff, L_plan, nmv)]` (`None` when `cfg.multi_knot=False`, full
+    multi-knot lead-lag action sequences when `cfg.multi_knot=True`).
     """
     dcfg = DiffProposalConfig(enabled=True) if cfg is None else cfg
     if not bool(dcfg.enabled):
-        return (None, None) if return_info else None
+        return None
+    use_mk = bool(dcfg.multi_knot)
     step_scales = tuple(float(s) for s in dcfg.step_scales if float(s) > 0.0)
-    if not step_scales:
-        return (None, None) if return_info else None
+    if (not use_mk) and (not step_scales):
+        return None
     if not is_differentiable_batch(sister_batch_bw):
-        return (None, None) if return_info else None
+        return None
 
     b, m = int(a_orig.shape[0]), int(a_orig.shape[1])
     w = int(belief_weights.shape[1])
@@ -1087,7 +1746,7 @@ def propose_belief_grad_candidates(
         )
         lin_mask_b = _linear_unit_mask(grad_batch, b, w)
         if not bool(lin_mask_b.any().item()):
-            return (None, None) if return_info else None
+            return None
 
         mu_det_list, auth_pub_list, exog_list = _collect_nominal_causal_context(
             grad_batch=grad_batch,
@@ -1111,7 +1770,28 @@ def propose_belief_grad_candidates(
             out_dev=out_dev,
         )
 
-        # Step 0 gradient at `a_orig` (shared across all step_scales!)
+        if use_mk:
+            return _propose_multi_knot_result(
+                grad_batch=grad_batch,
+                sister_state_bw=sister_state_bw,
+                belief_weights=belief_weights,
+                a0_base=a0_base,
+                auth_f=auth_f,
+                obs_fork=obs_fork,
+                mu_det_list=mu_det_list,
+                auth_pub_list=auth_pub_list,
+                exog_list=exog_list,
+                lin_mask_b=lin_mask_b,
+                fork_tick=int(fork_tick),
+                h_grad=h_grad,
+                macro_len=L,
+                persistent_shift=bool(persistent_shift),
+                exec_len_b=exec_len_b,
+                dcfg=dcfg,
+                out_dev=out_dev,
+            )
+
+        # Single-parameter path (100% bit-exact backward compatibility when multi_knot=False)
         grad0 = _differentiable_belief_grad_at(
             a0_point=a0_base,
             a_orig_point=a0_base,
@@ -1184,12 +1864,13 @@ def propose_belief_grad_candidates(
         prop_t0_raw = torch.stack(prop_t0_list, dim=1)  # (B, N_prop, M)
         prop_t0_clipped = _clip_t0_with_public_obs(obs_fork, prop_t0_raw, auth_f, device=out_dev)
         # Preserve exact `a_orig` on inactive/zero-gradient units (zero roundtrip drift on symmetric blind plants!)
-        valid_active = lin_mask_b.to(device=out_dev, dtype=torch.bool) & active0
+        valid_u = lin_mask_b.to(device=out_dev, dtype=torch.bool)
+        valid_active = valid_u & active0
         prop_t0 = torch.where(
             valid_active[:, None, None],
             prop_t0_clipped,
             a0_base[:, None, :].expand_as(prop_t0_clipped),
-        )
+        ).contiguous()
 
         n_prop = len(step_scales)
         cand_macro = torch.zeros((b, n_prop, L, m), device=out_dev, dtype=torch.float32)
@@ -1204,15 +1885,102 @@ def propose_belief_grad_candidates(
                     ((1.0 - w_dec) * a0_base[:, None, :] + w_dec * prop_t0).clamp(-1.0, 1.0) * auth_f[:, None, :]
                 )
         cand_macro = cand_macro.contiguous()
-
-        if return_info:
-            info = {
-                "grad": grad0,
-                "valid_unit_mask": lin_mask_b.to(device=out_dev, dtype=torch.bool),
-                "active_grad_mask": valid_active,
-                "step_scales": step_scales,
-            }
-            return cand_macro, info
-        return cand_macro
+        cand_labels = tuple(f"{float(s):.2f}".replace(".", "p") for s in step_scales)
+        return DiffProposalResult(
+            cand_actions=prop_t0,
+            cand_macro=cand_macro,
+            cand_plans=None,
+            cand_plan_deltas=None,
+            cand_knots=None,
+            knot_edges=None,
+            grad=grad0,
+            valid_unit_mask=valid_u,
+            active_grad_mask=valid_active,
+            cand_labels=cand_labels,
+            step_scales=step_scales,
+        )
     except Exception:
+        return None
+
+
+def propose_belief_grad_candidates(
+    sister_batch_bw: ProcessBatch,
+    sister_state_bw: SimState,
+    belief_weights: torch.Tensor,
+    a_orig: torch.Tensor,
+    auth_mask: torch.Tensor,
+    *,
+    obs_fork: Optional[Mapping[str, Any]] = None,
+    fork_tick: int = 0,
+    search_seed: int = 0,
+    cfg: Optional[DiffProposalConfig] = None,
+    macro_len: int = 4,
+    persistent_shift: bool = True,
+    exec_len_b: Optional[torch.Tensor] = None,
+    resample_future_disturbances: bool = True,
+    guard_mode: str = "adaptive_fast",
+    calm: bool = False,
+    unpaired_obs: bool = False,
+    policy: Optional[Any] = None,
+    obs_state: Optional[ObsV2State] = None,
+    m5_state: Optional[Any] = None,
+    prev_req: Optional[torch.Tensor] = None,
+    prior: Optional[torch.Tensor] = None,
+    dt: Optional[torch.Tensor] = None,
+    return_info: bool = False,
+    return_result: bool = False,
+) -> Any:
+    """Propose `(B, N_prop, L, M)` belief-averaged short-horizon differentiable Hflash candidates.
+
+    Strictly clamped to `[-1, 1]`, public write-auth masked, and rail-box clipped via `obs_fork`.
+    When `return_result=True`, returns `Optional[DiffProposalResult]` directly (containing BOTH
+    `cand_actions: (B, K_diff, M)` and `cand_plans: Optional[(B, K_diff, L_plan, M)]`).
+    When `return_info=True`, returns `(cand_macro, info)` with `info["result"]`,
+    `info["cand_actions"]`, and `info["cand_plans"]` populated alongside backward-compatible keys.
+    Returns `None` (or `(None, None)` when `return_info=True`) cleanly on disabled config or
+    non-differentiable batches (pure `mech` or autograd fallback).
+    """
+    res = propose_belief_grad_result(
+        sister_batch_bw=sister_batch_bw,
+        sister_state_bw=sister_state_bw,
+        belief_weights=belief_weights,
+        a_orig=a_orig,
+        auth_mask=auth_mask,
+        obs_fork=obs_fork,
+        fork_tick=fork_tick,
+        search_seed=search_seed,
+        cfg=cfg,
+        macro_len=macro_len,
+        persistent_shift=persistent_shift,
+        exec_len_b=exec_len_b,
+        resample_future_disturbances=resample_future_disturbances,
+        guard_mode=guard_mode,
+        calm=calm,
+        unpaired_obs=unpaired_obs,
+        policy=policy,
+        obs_state=obs_state,
+        m5_state=m5_state,
+        prev_req=prev_req,
+        prior=prior,
+        dt=dt,
+    )
+    if return_result:
+        return res
+    if res is None:
         return (None, None) if return_info else None
+    if return_info:
+        info = {
+            "grad": res.grad,
+            "valid_unit_mask": res.valid_unit_mask,
+            "active_grad_mask": res.active_grad_mask,
+            "step_scales": res.step_scales,
+            "cand_actions": res.cand_actions,
+            "cand_plans": res.cand_plans,
+            "cand_plan_deltas": res.cand_plan_deltas,
+            "cand_knots": res.cand_knots,
+            "knot_edges": res.knot_edges,
+            "cand_labels": res.cand_labels,
+            "result": res,
+        }
+        return res.cand_macro, info
+    return res.cand_macro
