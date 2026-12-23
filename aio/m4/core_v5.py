@@ -42,10 +42,12 @@ from aio.m4.obs_v2 import F_CV_V2, F_MV_V2, F_PRIOR_V2, ObsV2Step, symlog
 from aio.m4.temporal_v5 import (
     LEARNED_PAIR_K,
     LEARNED_PAIR_SUMMARY_DIM,
+    IntentWorkingMemory,
     LearnedBasisPoolEncoder,
     LearnedGatedPairMemory,
     LearnedPairState,
     SharedGatedLinearRecurrence,
+    intent_memory_dim,
 )
 
 # Gapless 15-bin log-spaced causal lag partition covering EVERY integer lag 1..128 (zero blind gaps!).
@@ -176,6 +178,7 @@ class M5Config:
     n_refine_steps: Optional[int] = None
     temporal_mode: Literal["gru_ms", "gated_linear"] = "gru_ms"
     pair_mem_mode: Literal["fixed_stats", "learned_gated"] = "fixed_stats"
+    use_intent_memory: bool = False
 
     def __post_init__(self) -> None:
         if self.size not in M5_SIZES:
@@ -201,6 +204,8 @@ class M5Config:
             raise ValueError(f"Unsupported temporal_mode={self.temporal_mode!r}; expected 'gru_ms' or 'gated_linear'")
         if self.pair_mem_mode not in ("fixed_stats", "learned_gated"):
             raise ValueError(f"Unsupported pair_mem_mode={self.pair_mem_mode!r}; expected 'fixed_stats' or 'learned_gated'")
+        if not isinstance(self.use_intent_memory, bool):
+            raise ValueError(f"use_intent_memory must be bool, got {self.use_intent_memory!r}")
 
     @property
     def dims(self) -> tuple[int, int, int, int, int, int, int, int]:
@@ -219,6 +224,10 @@ class M5Config:
     @property
     def d_gram(self) -> int:
         return self.dims[6]
+
+    @property
+    def d_int(self) -> int:
+        return intent_memory_dim(self.d_ch)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -247,6 +256,7 @@ class M5Config:
             n_refine_steps=None if raw_nr is None else int(raw_nr),
             temporal_mode=str(data.get("temporal_mode", cls.temporal_mode)),  # type: ignore[arg-type]
             pair_mem_mode=str(data.get("pair_mem_mode", cls.pair_mem_mode)),  # type: ignore[arg-type]
+            use_intent_memory=bool(data.get("use_intent_memory", cls.use_intent_memory)),
         )
 
 
@@ -586,6 +596,8 @@ class M5State:
     # Opt-in #584 Pillar 1 state fields (strictly None in default gru_ms + fixed_stats mode)
     glr_h: Optional[torch.Tensor] = None
     learned_pair_state: Optional[LearnedPairState] = None
+    # Opt-in M.5 V4.3 Pillar 1 per-MV closed-loop intent working memory ((B, M, d_int) FP32 or None)
+    intent_h: Optional[torch.Tensor] = None
     # True ONLY if produced by a non-continuable cache replay lacking terminal pair/gram state
     pair_state_stale: bool = False
     # Opt-in lazy circular hist_ring staging buffer (zero DRAM copy on non-refresh ticks; None/0 when idle)
@@ -817,6 +829,7 @@ class M5State:
             "gru_h",
             "hist_ring",
             "glr_h",
+            "intent_h",
             "cached_edge",
             "cached_ctx_cv",
             "cached_ctx_mv",
@@ -947,6 +960,32 @@ class M5State:
                     f"got {tuple(self._hist_stage.shape)}"
                 )
 
+        if cfg.use_intent_memory:
+            if self.intent_h is None:
+                raise ValueError(
+                    "M5State.intent_h is None for use_intent_memory=True "
+                    "(state was likely constructed/forked/sliced without canonical M5State methods)"
+                )
+            if self.intent_h.ndim != 3:
+                raise ValueError(
+                    f"M5State.intent_h must be 3D (B, M, d_int), got shape {tuple(self.intent_h.shape)}"
+                )
+            if self.intent_h.dtype != torch.float32:
+                raise ValueError(f"M5State.intent_h must be torch.float32, got {self.intent_h.dtype}")
+            if self.intent_h.device != self.du_ring.device:
+                raise ValueError(
+                    f"M5State.intent_h device mismatch: expected {self.du_ring.device}, got {self.intent_h.device}"
+                )
+            exp_d_int = cfg.d_int
+            if int(self.intent_h.shape[2]) != exp_d_int:
+                raise ValueError(
+                    f"M5State.intent_h dim mismatch: expected {exp_d_int}, got {tuple(self.intent_h.shape)}"
+                )
+            if nm is not None and int(self.intent_h.shape[1]) != int(nm):
+                raise ValueError(
+                    f"M5State.intent_h MV dim mismatch: expected {int(nm)}, got {tuple(self.intent_h.shape)}"
+                )
+
         if nc is not None and nm is not None:
             if tuple(self.cached_edge.shape[:3]) != (b_ref, int(nc), int(nm)):
                 raise ValueError(
@@ -1020,6 +1059,11 @@ class M5State:
             t_glr = _leaf(base.glr_h)
             carry["glr_h"] = t_glr
             updates["glr_h"] = t_glr
+
+        if base.intent_h is not None:
+            t_int = _leaf(base.intent_h)
+            carry["intent_h"] = t_int
+            updates["intent_h"] = t_int
 
         if base.learned_pair_state is not None:
             lp_kw: dict[str, torch.Tensor] = {}
@@ -2083,6 +2127,18 @@ class M5Policy(nn.Module):
             [ActionRefinementStep(d_ch, d_edge, 2 * self.d_alarm) for _ in range(n_refine)]
         )
 
+        # ---- 6.5. Optional Closed-Loop Intent Working Memory (M.5 V4.3 Pillar 1) ----
+        self.d_int = intent_memory_dim(d_ch)
+        if cfg.use_intent_memory:
+            self.intent_mem: Optional[IntentWorkingMemory] = IntentWorkingMemory(
+                d_ch=d_ch,
+                d_mv_obs=F_MV_V2,
+                d_alarm=2 * self.d_alarm,
+                d_int=self.d_int,
+            )
+        else:
+            self.intent_mem = None
+
         self.mu_norm = RMSNorm(d_ch)
         self.mu_head = nn.Linear(d_ch, 1)
         nn.init.normal_(self.mu_head.weight, std=0.12)
@@ -2139,8 +2195,14 @@ class M5Policy(nn.Module):
         fns: dict[str, Any] = {
             "slow_context": torch.compile(self._compute_slow_context_impl, **kw),
             "precompute_edge": torch.compile(self._precompute_edge_cache_flat_impl, **kw),
-            "fast_readout": torch.compile(self._fast_readout_segmented_flat_impl, **kw),
         }
+        if self.cfg.use_intent_memory:
+            assert self.intent_mem is not None
+            fns["fast_readout_trunk"] = torch.compile(self._fast_readout_trunk_segmented_flat_impl, **kw)
+            fns["intent_mem_step"] = torch.compile(self.intent_mem.step, **kw)
+            fns["action_heads"] = torch.compile(self._apply_action_heads, **kw)
+        else:
+            fns["fast_readout"] = torch.compile(self._fast_readout_segmented_flat_impl, **kw)
         if self.cfg.pair_mem_mode == "learned_gated":
             assert self.pair_mem is not None
             fns["learned_pair_step"] = torch.compile(self.pair_mem.step_tensors, **kw)
@@ -2249,6 +2311,12 @@ class M5Policy(nn.Module):
             ms_e2 = torch.zeros((batch, n_tot, 3, self.d_ms), device=dev, dtype=f32)
             gru_h = torch.zeros((batch, n_tot, self.d_ch), device=dev, dtype=f32)
 
+        if self.cfg.use_intent_memory:
+            assert self.intent_mem is not None
+            intent_h: Optional[torch.Tensor] = self.intent_mem.init_state(batch, nm, dev)
+        else:
+            intent_h = None
+
         return M5State(
             tick=0,
             has_ctx=False,
@@ -2278,6 +2346,7 @@ class M5Policy(nn.Module):
             cached_ctx_mv=torch.zeros((batch, nm, self.d_ch), device=dev, dtype=f32),
             glr_h=glr_h,
             learned_pair_state=learned_pair_state,
+            intent_h=intent_h,
         )
 
     @staticmethod
@@ -2862,7 +2931,53 @@ class M5Policy(nn.Module):
         fn = self._get_compiled("precompute_edge", self._precompute_edge_cache_flat_impl)
         return _EdgeReadoutCache.from_flat_tensors(fn(edge_seg), len(self.refine_steps))
 
-    def _fast_readout_segmented_flat_impl(
+    def _apply_action_heads(
+        self,
+        z_mv: torch.Tensor,
+        a_cur: torch.Tensor,
+        plant_alarm: torch.Tensor,
+        mv_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Stage 7: final action head (`mu_norm -> mu_head`), smooth learned amplitude brake, and bounded `log_std`."""
+        ac_type = self._ac_type(z_mv.device)
+        mm_f = mv_mask.float()
+        z_mv_f = z_mv.float()
+        a_cur_f = a_cur.float()
+        pa_f = plant_alarm.float()
+        if pa_f.ndim == z_mv_f.ndim - 1:
+            pa_f = pa_f.unsqueeze(-2).expand(*z_mv_f.shape[:-1], 2 * self.d_alarm)
+
+        if self.mu_head.weight.dtype == torch.float32:
+            with torch.autocast(ac_type, enabled=False):
+                z_out = self.mu_norm(z_mv_f)
+                raw_mu = self.mu_head(z_out).squeeze(-1) + a_cur_f
+                gate_amp = torch.sigmoid(self.amp_brake(torch.cat((z_mv_f, pa_f), dim=-1))).squeeze(-1)
+                mu = torch.tanh(raw_mu) * gate_amp * mm_f
+                if self.cfg.deadband > 0.0:
+                    db = float(self.cfg.deadband)
+                    mu = mu.sign() * (mu.abs() - db).relu() / (1.0 - db)
+
+                s_lo = float(self.cfg.sigma_min)
+                s_hi = float(self.cfg.sigma_max)
+                std = s_lo + (s_hi - s_lo) * torch.sigmoid(self.log_std_head(z_out).squeeze(-1))
+                log_std = torch.log(std)
+                return mu, log_std
+
+        wdt = self.mu_head.weight.dtype
+        z_out = self.mu_norm(z_mv_f.to(wdt))
+        raw_mu = self.mu_head(z_out).float().squeeze(-1) + a_cur_f
+        gate_amp = torch.sigmoid(self.amp_brake(torch.cat((z_mv_f, pa_f), dim=-1).to(wdt)).float()).squeeze(-1)
+        mu = torch.tanh(raw_mu) * gate_amp * mm_f
+        if self.cfg.deadband > 0.0:
+            db = float(self.cfg.deadband)
+            mu = mu.sign() * (mu.abs() - db).relu() / (1.0 - db)
+        s_lo = float(self.cfg.sigma_min)
+        s_hi = float(self.cfg.sigma_max)
+        std = s_lo + (s_hi - s_lo) * torch.sigmoid(self.log_std_head(z_out).float().squeeze(-1))
+        log_std = torch.log(std)
+        return mu, log_std
+
+    def _fast_readout_trunk_segmented_flat_impl(
         self,
         h_cv: torch.Tensor,
         h_mv: torch.Tensor,
@@ -2876,11 +2991,10 @@ class M5Policy(nn.Module):
         is_dv: torch.Tensor,
         *ec_flat: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Pure-tensor segment-grouped Blackwell BF16 readout (`torch.compile` friendly).
+        """Pure-tensor Stages 1-6 segment-grouped readout trunk (`torch.compile` friendly).
 
-        All heavy CV/edge Linear GEMMs execute in active autocast dtype (BF16 Tensor Cores on CUDA);
-        softmax weights, edge/pipeline reductions, RMSNorms, residual accumulations, tiny logit/action
-        heads, and the lightweight per-MV final action stream (`M <= 20`) execute in FP32.
+        Returns `(z_mv_f, a_cur_f, plant_alarm_vec, cv_node)` strictly right AFTER Stage 6
+        (`refine_steps`) and BEFORE optional `IntentWorkingMemory` and Stage 7 (`_apply_action_heads`).
         """
         edge_cache = _EdgeReadoutCache.from_flat_tensors(ec_flat, len(self.refine_steps))
         b, s, l_len, c, _ = h_cv.shape
@@ -2981,36 +3095,67 @@ class M5Policy(nn.Module):
                 mm_f,
             )
 
-        # 7. Final smooth learned amplitude brake + bounded per-MV log_std strictly in FP32
-        if self.mu_head.weight.dtype == torch.float32:
-            with torch.autocast(ac_type, enabled=False):
-                z_mv_f = z_mv.float()
-                z_out = self.mu_norm(z_mv_f)
-                raw_mu = self.mu_head(z_out).squeeze(-1) + a_cur.float()
-                gate_amp = torch.sigmoid(self.amp_brake(torch.cat((z_mv_f, plant_alarm.float()), dim=-1))).squeeze(-1)
-                mu = torch.tanh(raw_mu) * gate_amp * mm_f
-                if self.cfg.deadband > 0.0:
-                    db = float(self.cfg.deadband)
-                    mu = mu.sign() * (mu.abs() - db).relu() / (1.0 - db)
+        return z_mv.float(), a_cur.float(), plant_alarm_vec, cv_node
 
-                s_lo = float(self.cfg.sigma_min)
-                s_hi = float(self.cfg.sigma_max)
-                std = s_lo + (s_hi - s_lo) * torch.sigmoid(self.log_std_head(z_out).squeeze(-1))
-                log_std = torch.log(std)
-                return mu, log_std, cv_node, z_mv_f
-        wdt = self.mu_head.weight.dtype
-        z_mv_f = z_mv.float()
-        z_out = self.mu_norm(z_mv_f.to(wdt))
-        raw_mu = self.mu_head(z_out).float().squeeze(-1) + a_cur.float()
-        gate_amp = torch.sigmoid(self.amp_brake(torch.cat((z_mv_f, plant_alarm.float()), dim=-1).to(wdt)).float()).squeeze(-1)
-        mu = torch.tanh(raw_mu) * gate_amp * mm_f
-        if self.cfg.deadband > 0.0:
-            db = float(self.cfg.deadband)
-            mu = mu.sign() * (mu.abs() - db).relu() / (1.0 - db)
-        s_lo = float(self.cfg.sigma_min)
-        s_hi = float(self.cfg.sigma_max)
-        std = s_lo + (s_hi - s_lo) * torch.sigmoid(self.log_std_head(z_out).float().squeeze(-1))
-        log_std = torch.log(std)
+    def _fast_readout_trunk_segmented(
+        self,
+        *,
+        h_cv: torch.Tensor,          # (B, S, L, C, d_ch)
+        h_mv: torch.Tensor,          # (B, S, L, M, d_ch)
+        ctx_cv: torch.Tensor,        # (B, S, C, d_ch)
+        ctx_mv: torch.Tensor,        # (B, S, M, d_ch)
+        edge_cache: _EdgeReadoutCache,
+        u_pipe: torch.Tensor,        # (B, S, L, M, N_LAG_BINS)
+        urg_vec: torch.Tensor,       # (B, S, L, C, _URG_FEAT_DIM)
+        prior: torch.Tensor,         # (B, S, L, C, M, 3)
+        cv_mask: torch.Tensor,       # (B, S, L, C)
+        mv_mask: torch.Tensor,       # (B, S, L, M)
+        is_dv: torch.Tensor,         # (B, S, L, C)
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        fn = self._get_compiled("fast_readout_trunk", self._fast_readout_trunk_segmented_flat_impl)
+        return fn(
+            h_cv,
+            h_mv,
+            ctx_cv,
+            ctx_mv,
+            u_pipe,
+            urg_vec,
+            prior,
+            cv_mask,
+            mv_mask,
+            is_dv,
+            *edge_cache.to_flat_tensors(),
+        )
+
+    def _fast_readout_segmented_flat_impl(
+        self,
+        h_cv: torch.Tensor,
+        h_mv: torch.Tensor,
+        ctx_cv: torch.Tensor,
+        ctx_mv: torch.Tensor,
+        u_pipe: torch.Tensor,
+        urg_vec: torch.Tensor,
+        prior: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mv_mask: torch.Tensor,
+        is_dv: torch.Tensor,
+        *ec_flat: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Pure-tensor segment-grouped Blackwell BF16 readout (`torch.compile` friendly)."""
+        z_mv_f, a_cur_f, plant_alarm_vec, cv_node = self._fast_readout_trunk_segmented_flat_impl(
+            h_cv,
+            h_mv,
+            ctx_cv,
+            ctx_mv,
+            u_pipe,
+            urg_vec,
+            prior,
+            cv_mask,
+            mv_mask,
+            is_dv,
+            *ec_flat,
+        )
+        mu, log_std = self._apply_action_heads(z_mv_f, a_cur_f, plant_alarm_vec, mv_mask)
         return mu, log_std, cv_node, z_mv_f
 
     def _fast_readout_segmented(
@@ -3147,18 +3292,7 @@ class M5Policy(nn.Module):
                 )
 
             # 7. Final smooth learned amplitude brake (NO hard deadband=0.10!) + bounded per-MV log_std
-            z_out = self.mu_norm(z_mv)
-            raw_mu = self.mu_head(z_out).squeeze(-1) + a_cur
-            gate_amp = torch.sigmoid(self.amp_brake(torch.cat((z_mv, plant_alarm), dim=-1))).squeeze(-1)
-            mu = torch.tanh(raw_mu) * gate_amp * mm
-            if self.cfg.deadband > 0.0:
-                db = float(self.cfg.deadband)
-                mu = mu.sign() * (mu.abs() - db).relu() / (1.0 - db)
-
-            s_lo = float(self.cfg.sigma_min)
-            s_hi = float(self.cfg.sigma_max)
-            std = s_lo + (s_hi - s_lo) * torch.sigmoid(self.log_std_head(z_out).squeeze(-1))
-            log_std = torch.log(std)
+            mu, log_std = self._apply_action_heads(z_mv, a_cur, plant_alarm, mm)
             return mu, log_std, cv_node, z_mv
 
     @staticmethod
@@ -3499,23 +3633,52 @@ class M5Policy(nn.Module):
                 cached_edge_proj = self._precompute_edge_cache(cached_edge.unsqueeze(1))
 
         # 4. Per-tick fast readout + 2-step refinement reusing precomputed edge projections!
-        mu_seg, ls_seg, cv_seg, mv_seg = self._fast_readout_segmented(
-            h_cv=h_cv[:, None, None],
-            h_mv=h_mv[:, None, None],
-            ctx_cv=cached_ctx_cv[:, None],
-            ctx_mv=cached_ctx_mv[:, None],
-            edge_cache=cached_edge_proj,
-            u_pipe=u_pipe[:, None, None],
-            urg_vec=self._urg_tensor(obs)[:, None, None],
-            prior=prior[:, None, None],
-            cv_mask=obs.cv_mask[:, None, None],
-            mv_mask=obs.mv_mask[:, None, None],
-            is_dv=obs.is_dv[:, None, None],
-        )
-        mu = mu_seg[:, 0, 0]
-        log_std = ls_seg[:, 0, 0]
-        cv_node = cv_seg[:, 0, 0]
-        mv_node = mv_seg[:, 0, 0]
+        if self.cfg.use_intent_memory:
+            assert self.intent_mem is not None and st.intent_h is not None
+            z_mv_seg, a_cur_seg, pa_seg, cv_seg = self._fast_readout_trunk_segmented(
+                h_cv=h_cv[:, None, None],
+                h_mv=h_mv[:, None, None],
+                ctx_cv=cached_ctx_cv[:, None],
+                ctx_mv=cached_ctx_mv[:, None],
+                edge_cache=cached_edge_proj,
+                u_pipe=u_pipe[:, None, None],
+                urg_vec=self._urg_tensor(obs)[:, None, None],
+                prior=prior[:, None, None],
+                cv_mask=obs.cv_mask[:, None, None],
+                mv_mask=obs.mv_mask[:, None, None],
+                is_dv=obs.is_dv[:, None, None],
+            )
+            fn_int_step = self._get_compiled("intent_mem_step", self.intent_mem.step)
+            z_mv_final, intent_h_next = fn_int_step(
+                z_mv_seg[:, 0, 0],
+                obs.mv_feat,
+                pa_seg[:, 0, 0],
+                obs.mv_mask,
+                st.intent_h,
+            )
+            fn_heads = self._get_compiled("action_heads", self._apply_action_heads)
+            mu, log_std = fn_heads(z_mv_final, a_cur_seg[:, 0, 0], pa_seg[:, 0, 0], obs.mv_mask)
+            cv_node = cv_seg[:, 0, 0]
+            mv_node = z_mv_final
+        else:
+            mu_seg, ls_seg, cv_seg, mv_seg = self._fast_readout_segmented(
+                h_cv=h_cv[:, None, None],
+                h_mv=h_mv[:, None, None],
+                ctx_cv=cached_ctx_cv[:, None],
+                ctx_mv=cached_ctx_mv[:, None],
+                edge_cache=cached_edge_proj,
+                u_pipe=u_pipe[:, None, None],
+                urg_vec=self._urg_tensor(obs)[:, None, None],
+                prior=prior[:, None, None],
+                cv_mask=obs.cv_mask[:, None, None],
+                mv_mask=obs.mv_mask[:, None, None],
+                is_dv=obs.is_dv[:, None, None],
+            )
+            mu = mu_seg[:, 0, 0]
+            log_std = ls_seg[:, 0, 0]
+            cv_node = cv_seg[:, 0, 0]
+            mv_node = mv_seg[:, 0, 0]
+            intent_h_next = None
 
         next_state = M5State(
             tick=st.tick + 1,
@@ -3547,6 +3710,7 @@ class M5Policy(nn.Module):
             cached_edge_proj=cached_edge_proj,
             glr_h=glr_h_next,
             learned_pair_state=learned_pair_next,
+            intent_h=intent_h_next,
             _hist_stage=hist_stage_next,
             _hist_stage_len=hist_stage_len_next,
         )
@@ -3987,51 +4151,115 @@ class M5Policy(nn.Module):
 
         # Group contiguous segments sharing identical span length (1 group in standard T % refresh == 0 runs,
         # at most 3 groups [lead, bulk, tail] when st.tick or t_len is non-aligned!)
-        mu_parts: list[torch.Tensor] = []
-        ls_parts: list[torch.Tensor] = []
-        cv_parts: list[torch.Tensor] = []
-        mv_parts: list[torch.Tensor] = []
-        n_segs = len(seg_spans)
-        s_i = 0
-        while s_i < n_segs:
-            span_len = seg_spans[s_i][1] - seg_spans[s_i][0]
-            s_j = s_i + 1
-            while s_j < n_segs and (seg_spans[s_j][1] - seg_spans[s_j][0]) == span_len:
-                s_j += 1
-            n_grp = s_j - s_i
-            t_start_g = seg_spans[s_i][0]
-            t_end_g = seg_spans[s_j - 1][1]
-            t_sl = slice(t_start_g, t_end_g)
-            s_sl = slice(s_i, s_j)
-            ec_g = edge_cache_all if (s_i == 0 and s_j == n_segs) else edge_cache_all.slice_segments(s_sl)
+        if self.cfg.use_intent_memory:
+            assert self.intent_mem is not None and st.intent_h is not None
+            z_mv_parts: list[torch.Tensor] = []
+            a_cur_parts: list[torch.Tensor] = []
+            pa_parts: list[torch.Tensor] = []
+            cv_parts: list[torch.Tensor] = []
+            n_segs = len(seg_spans)
+            s_i = 0
+            while s_i < n_segs:
+                span_len = seg_spans[s_i][1] - seg_spans[s_i][0]
+                s_j = s_i + 1
+                while s_j < n_segs and (seg_spans[s_j][1] - seg_spans[s_j][0]) == span_len:
+                    s_j += 1
+                n_grp = s_j - s_i
+                t_start_g = seg_spans[s_i][0]
+                t_end_g = seg_spans[s_j - 1][1]
+                t_sl = slice(t_start_g, t_end_g)
+                s_sl = slice(s_i, s_j)
+                ec_g = edge_cache_all if (s_i == 0 and s_j == n_segs) else edge_cache_all.slice_segments(s_sl)
 
-            mu_g, ls_g, cv_g, mv_g = self._fast_readout_segmented(
-                h_cv=h_cv_seq[:, t_sl].view(b, n_grp, span_len, c, self.d_ch),
-                h_mv=h_mv_seq[:, t_sl].view(b, n_grp, span_len, m, self.d_ch),
-                ctx_cv=ctx_cv_seg[:, s_sl],
-                ctx_mv=ctx_mv_seg[:, s_sl],
-                edge_cache=ec_g,
-                u_pipe=u_pipe_seq[:, t_sl].view(b, n_grp, span_len, m, N_LAG_BINS),
-                urg_vec=urg_seq[:, t_sl].view(b, n_grp, span_len, c, _URG_FEAT_DIM),
-                prior=prior_t[:, t_sl].view(b, n_grp, span_len, c, m, F_PRIOR_V2),
-                cv_mask=obs_seq.cv_mask[:, t_sl].view(b, n_grp, span_len, c),
-                mv_mask=obs_seq.mv_mask[:, t_sl].view(b, n_grp, span_len, m),
-                is_dv=obs_seq.is_dv[:, t_sl].view(b, n_grp, span_len, c),
+                z_mv_g, a_cur_g, pa_g, cv_g = self._fast_readout_trunk_segmented(
+                    h_cv=h_cv_seq[:, t_sl].view(b, n_grp, span_len, c, self.d_ch),
+                    h_mv=h_mv_seq[:, t_sl].view(b, n_grp, span_len, m, self.d_ch),
+                    ctx_cv=ctx_cv_seg[:, s_sl],
+                    ctx_mv=ctx_mv_seg[:, s_sl],
+                    edge_cache=ec_g,
+                    u_pipe=u_pipe_seq[:, t_sl].view(b, n_grp, span_len, m, N_LAG_BINS),
+                    urg_vec=urg_seq[:, t_sl].view(b, n_grp, span_len, c, _URG_FEAT_DIM),
+                    prior=prior_t[:, t_sl].view(b, n_grp, span_len, c, m, F_PRIOR_V2),
+                    cv_mask=obs_seq.cv_mask[:, t_sl].view(b, n_grp, span_len, c),
+                    mv_mask=obs_seq.mv_mask[:, t_sl].view(b, n_grp, span_len, m),
+                    is_dv=obs_seq.is_dv[:, t_sl].view(b, n_grp, span_len, c),
+                )
+                t_grp = n_grp * span_len
+                z_mv_parts.append(z_mv_g.reshape(b, t_grp, m, self.d_ch))
+                a_cur_parts.append(a_cur_g.reshape(b, t_grp, m))
+                pa_parts.append(pa_g.reshape(b, t_grp, 2 * self.d_alarm))
+                cv_parts.append(cv_g.reshape(b, t_grp, c, self.d_ch))
+                s_i = s_j
+
+            if len(z_mv_parts) == 1:
+                z_mv_seq, a_cur_seq, pa_seq, cv_node_seq = (
+                    z_mv_parts[0],
+                    a_cur_parts[0],
+                    pa_parts[0],
+                    cv_parts[0],
+                )
+            else:
+                z_mv_seq = torch.cat(z_mv_parts, dim=1)
+                a_cur_seq = torch.cat(a_cur_parts, dim=1)
+                pa_seq = torch.cat(pa_parts, dim=1)
+                cv_node_seq = torch.cat(cv_parts, dim=1)
+
+            mv_node_seq, intent_h_end = self.intent_mem.forward_sequence(
+                z_mv_seq,
+                obs_seq.mv_feat,
+                pa_seq,
+                obs_seq.mv_mask,
+                st.intent_h,
             )
-            t_grp = n_grp * span_len
-            mu_parts.append(mu_g.reshape(b, t_grp, m))
-            ls_parts.append(ls_g.reshape(b, t_grp, m))
-            cv_parts.append(cv_g.reshape(b, t_grp, c, self.d_ch))
-            mv_parts.append(mv_g.reshape(b, t_grp, m, self.d_ch))
-            s_i = s_j
-
-        if len(mu_parts) == 1:
-            mu_seq, log_std_seq, cv_node_seq, mv_node_seq = mu_parts[0], ls_parts[0], cv_parts[0], mv_parts[0]
+            fn_heads = self._get_compiled("action_heads", self._apply_action_heads)
+            mu_seq, log_std_seq = fn_heads(mv_node_seq, a_cur_seq, pa_seq, obs_seq.mv_mask)
         else:
-            mu_seq = torch.cat(mu_parts, dim=1)
-            log_std_seq = torch.cat(ls_parts, dim=1)
-            cv_node_seq = torch.cat(cv_parts, dim=1)
-            mv_node_seq = torch.cat(mv_parts, dim=1)
+            mu_parts: list[torch.Tensor] = []
+            ls_parts: list[torch.Tensor] = []
+            cv_parts = []
+            mv_parts: list[torch.Tensor] = []
+            n_segs = len(seg_spans)
+            s_i = 0
+            while s_i < n_segs:
+                span_len = seg_spans[s_i][1] - seg_spans[s_i][0]
+                s_j = s_i + 1
+                while s_j < n_segs and (seg_spans[s_j][1] - seg_spans[s_j][0]) == span_len:
+                    s_j += 1
+                n_grp = s_j - s_i
+                t_start_g = seg_spans[s_i][0]
+                t_end_g = seg_spans[s_j - 1][1]
+                t_sl = slice(t_start_g, t_end_g)
+                s_sl = slice(s_i, s_j)
+                ec_g = edge_cache_all if (s_i == 0 and s_j == n_segs) else edge_cache_all.slice_segments(s_sl)
+
+                mu_g, ls_g, cv_g, mv_g = self._fast_readout_segmented(
+                    h_cv=h_cv_seq[:, t_sl].view(b, n_grp, span_len, c, self.d_ch),
+                    h_mv=h_mv_seq[:, t_sl].view(b, n_grp, span_len, m, self.d_ch),
+                    ctx_cv=ctx_cv_seg[:, s_sl],
+                    ctx_mv=ctx_mv_seg[:, s_sl],
+                    edge_cache=ec_g,
+                    u_pipe=u_pipe_seq[:, t_sl].view(b, n_grp, span_len, m, N_LAG_BINS),
+                    urg_vec=urg_seq[:, t_sl].view(b, n_grp, span_len, c, _URG_FEAT_DIM),
+                    prior=prior_t[:, t_sl].view(b, n_grp, span_len, c, m, F_PRIOR_V2),
+                    cv_mask=obs_seq.cv_mask[:, t_sl].view(b, n_grp, span_len, c),
+                    mv_mask=obs_seq.mv_mask[:, t_sl].view(b, n_grp, span_len, m),
+                    is_dv=obs_seq.is_dv[:, t_sl].view(b, n_grp, span_len, c),
+                )
+                t_grp = n_grp * span_len
+                mu_parts.append(mu_g.reshape(b, t_grp, m))
+                ls_parts.append(ls_g.reshape(b, t_grp, m))
+                cv_parts.append(cv_g.reshape(b, t_grp, c, self.d_ch))
+                mv_parts.append(mv_g.reshape(b, t_grp, m, self.d_ch))
+                s_i = s_j
+
+            if len(mu_parts) == 1:
+                mu_seq, log_std_seq, cv_node_seq, mv_node_seq = mu_parts[0], ls_parts[0], cv_parts[0], mv_parts[0]
+            else:
+                mu_seq = torch.cat(mu_parts, dim=1)
+                log_std_seq = torch.cat(ls_parts, dim=1)
+                cv_node_seq = torch.cat(cv_parts, dim=1)
+                mv_node_seq = torch.cat(mv_parts, dim=1)
+            intent_h_end = None
 
         end_state = M5State(
             tick=st.tick + t_len,
@@ -4063,6 +4291,7 @@ class M5Policy(nn.Module):
             cached_edge_proj=None,
             glr_h=glr_h_end,
             learned_pair_state=learned_pair_end,
+            intent_h=intent_h_end,
             pair_state_stale=end_pair_state_stale,
         )
         if return_features:
@@ -4481,6 +4710,8 @@ __all__ = [
     "LearnedPairState",
     "LearnedGatedPairMemory",
     "LearnedBasisPoolEncoder",
+    "intent_memory_dim",
+    "IntentWorkingMemory",
     "LagPoolEncoder",
     "AxialPairMix",
     "ActionRefinementStep",

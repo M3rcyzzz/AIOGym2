@@ -1291,6 +1291,230 @@ class LearnedBasisPoolEncoder(nn.Module):
         return torch.cat(chunks, dim=0).view(b, c, m, self.d_edge)
 
 
+# ==============================================================================
+# 4. IntentWorkingMemory (M.5 V4.3 Pillar 1 Closed-Loop Intent Continuity)
+# ==============================================================================
+def intent_memory_dim(d_ch: int) -> int:
+    """Canonical FP32 per-MV intent state width `d_int = max(16, ((d_ch // 2) // 4) * 4)`."""
+    return max(16, ((int(d_ch) // 2) // 4) * 4)
+
+
+class IntentWorkingMemory(nn.Module):
+    """Per-MV `S_M`-equivariant readback-gated real persist-vs-revise + complex lead-lag working memory.
+
+    Maintains an FP32 per-MV recurrent intent state `intent_h (B, M, d_int)` split into:
+      - `[:, :, :d_r]` (`d_r = d_int // 2`): real multi-timescale persist-vs-revise state `h_r`
+        initialized across log-spaced timescales `tau in [2, 24]` ticks (`parallel_gated_linear_scan`).
+      - `[:, :, d_r:d_r+k_c]` & `[:, :, d_r+k_c:]` (`k_c = d_int // 4`): complex phase-advancing
+        lead-lag state `(h_re, h_im)` initialized across half-periods `pi / omega in [4, 24]` ticks
+        with `omega in [0.05, 1.2]` rad/tick (`parallel_complex_linear_scan`).
+
+    Constitutional guarantees:
+      - 100% pure neural network: ZERO PID, ZERO MPC, ZERO Smith predictor, ZERO hand-coded rules.
+      - Strictly `S_M`-equivariant (pointwise shared across MVs; zero MV index embeddings).
+      - Exact `< 1e-5` FP32 parity between O(1) `step(...)` and O(log T) `forward_sequence(...)`.
+      - ZERO `.item()`, `.nonzero()`, `.cpu()`, `.tolist()`, or data-dependent control flow
+        (`torch.compile(dynamic=True)` & meta-device friendly).
+    """
+
+    def __init__(
+        self,
+        d_ch: int,
+        d_mv_obs: int,
+        d_alarm: int,
+        *,
+        d_int: Optional[int] = None,
+        tau_min: float = 2.0,
+        tau_max: float = 24.0,
+        half_period_min: float = 4.0,
+        half_period_max: float = 24.0,
+        omega_min: float = 0.05,
+        omega_max: float = 1.2,
+    ) -> None:
+        super().__init__()
+        self.d_ch = int(d_ch)
+        self.d_mv_obs = int(d_mv_obs)
+        self.d_alarm = int(d_alarm)
+        self.d_int = intent_memory_dim(self.d_ch) if d_int is None else int(d_int)
+        if self.d_int < 4 or (self.d_int % 4) != 0:
+            raise ValueError(f"d_int must be a multiple of 4 and >= 4, got {self.d_int!r}")
+        self.d_r = self.d_int // 2
+        self.k_c = self.d_int // 4
+        self.omega_min = float(omega_min)
+        self.omega_max = float(omega_max)
+        if not (0.0 < self.omega_min < self.omega_max):
+            raise ValueError(f"Expected 0 < omega_min < omega_max, got ({omega_min!r}, {omega_max!r})")
+
+        d_in = self.d_ch + self.d_mv_obs + self.d_alarm
+        self.in_proj = nn.Linear(d_in, self.d_int, bias=True)
+        self.in_norm = _TemporalRMSNorm(self.d_int)
+
+        # Real persist-vs-revise branch: log-spaced tau in [tau_min, tau_max] (meta-safe!)
+        self.real_proj = nn.Linear(self.d_int, 2 * self.d_r, bias=True)
+        taus_r = torch.exp(
+            torch.linspace(math.log(float(tau_min)), math.log(float(tau_max)), self.d_r, dtype=torch.float32)
+        )
+        a0 = torch.exp(-1.0 / taus_r).clamp(1e-4, 1.0 - 1e-5)
+        self.log_a0 = nn.Parameter(torch.log(a0 / (1.0 - a0)))
+
+        # Complex phase-advancing lead-lag branch: half-period pi/omega in [4, 24] ticks (meta-safe!)
+        self.cplx_proj = nn.Linear(self.d_int, 4 * self.k_c, bias=True)
+        half_periods = torch.exp(
+            torch.linspace(
+                math.log(float(half_period_min)),
+                math.log(float(half_period_max)),
+                self.k_c,
+                dtype=torch.float32,
+            )
+        )
+        r0 = torch.exp(-1.0 / half_periods).clamp(1e-4, 1.0 - 1e-5)
+        self.log_r0 = nn.Parameter(torch.log(r0 / (1.0 - r0)))
+        # At w_raw = 0, (0.5 + 0.5 * tanh(0)) = 0.5, so softplus(log_w0) = 2 * pi / half_period
+        # places initial omega_t = pi / half_period strictly inside (omega_min, omega_max).
+        w0_double = (2.0 * math.pi) / half_periods
+        self.log_w0 = nn.Parameter(torch.log(torch.expm1(w0_double).clamp_min(1e-6)))
+
+        with torch.no_grad():
+            self.real_proj.weight[: self.d_r].mul_(0.25)
+            self.real_proj.bias[: self.d_r].zero_()
+            self.cplx_proj.weight[: 2 * self.k_c].mul_(0.25)
+            self.cplx_proj.bias[: 2 * self.k_c].zero_()
+
+        self.norm_r = _TemporalRMSNorm(self.d_r)
+        self.norm_c = _TemporalRMSNorm(2 * self.k_c)
+        self.gate_proj = nn.Linear(self.d_int, self.d_int, bias=True)
+        self.out_proj = nn.Linear(self.d_int, self.d_ch, bias=False)
+        nn.init.normal_(self.out_proj.weight, std=0.02)
+
+    def init_state(
+        self,
+        batch: int,
+        nm: int,
+        device: Optional[torch.device | str] = None,
+    ) -> torch.Tensor:
+        """Return zero-initialized FP32 intent state `(batch, nm, d_int)`."""
+        dev = next(self.parameters()).device if device is None else torch.device(device)
+        return torch.zeros((batch, nm, self.d_int), device=dev, dtype=torch.float32)
+
+    def step(
+        self,
+        z_mv: torch.Tensor,
+        obs_mv_feat: torch.Tensor,
+        plant_alarm: torch.Tensor,
+        mv_mask: torch.Tensor,
+        h_prev: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Exact O(1) FP32 single-tick intent update `(B, M, d_ch)` -> `(z_mv_final, h_next)`."""
+        zf = z_mv.float()
+        of = obs_mv_feat.float()
+        paf = plant_alarm.float()
+        if paf.ndim == zf.ndim - 1:
+            paf = paf.unsqueeze(-2).expand(*zf.shape[:-1], self.d_alarm)
+        mf = mv_mask.float()[..., None]
+
+        inp = torch.cat((zf, of, paf), dim=-1)
+        x_int = self.in_norm(_linear_fp32(self.in_proj, inp)) * mf
+
+        # Real persist-vs-revise branch
+        a_raw, b_raw = _linear_fp32(self.real_proj, x_int).chunk(2, dim=-1)
+        a_t = torch.sigmoid(self.log_a0.float() + a_raw) * mf
+        b_t = (1.0 - a_t) * b_raw * mf
+        hf = h_prev.float()
+        h_r_prev = hf[..., : self.d_r]
+        h_r_next = a_t * h_r_prev + b_t
+
+        # Complex phase-advancing lead-lag branch
+        r_raw, w_raw, br_raw, bi_raw = _linear_fp32(self.cplx_proj, x_int).chunk(4, dim=-1)
+        r_t = torch.sigmoid(self.log_r0.float() + r_raw) * mf
+        omega_t = (F.softplus(self.log_w0.float()) * (0.5 + 0.5 * torch.tanh(w_raw))).clamp(
+            self.omega_min, self.omega_max
+        )
+        a_re = r_t * torch.cos(omega_t)
+        a_im = r_t * torch.sin(omega_t)
+        b_re = (1.0 - r_t) * br_raw * mf
+        b_im = (1.0 - r_t) * bi_raw * mf
+        h_re_prev = hf[..., self.d_r : self.d_r + self.k_c]
+        h_im_prev = hf[..., self.d_r + self.k_c :]
+        h_re_next = a_re * h_re_prev - a_im * h_im_prev + b_re
+        h_im_next = a_re * h_im_prev + a_im * h_re_prev + b_im
+
+        h_next = torch.cat((h_r_next, h_re_next, h_im_next), dim=-1)
+        h_cat = torch.cat(
+            (self.norm_r(h_r_next), self.norm_c(torch.cat((h_re_next, h_im_next), dim=-1))),
+            dim=-1,
+        )
+        gate = F.silu(_linear_fp32(self.gate_proj, x_int))
+        z_mv_final = zf + _linear_fp32(self.out_proj, gate * h_cat) * mf
+        return z_mv_final, h_next
+
+    def forward_sequence(
+        self,
+        z_mv_seq: torch.Tensor,
+        obs_mv_feat_seq: torch.Tensor,
+        plant_alarm_seq: torch.Tensor,
+        mv_mask_seq: torch.Tensor,
+        h_init: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Exact O(log T) FP32 parallel scan over `(B, T, M, d_ch)` -> `(z_mv_final_seq, h_last)`."""
+        b, t_len, m, _ = z_mv_seq.shape
+        if t_len == 0:
+            return z_mv_seq.new_empty((b, 0, m, self.d_ch), dtype=torch.float32), h_init.float()
+        if t_len == 1:
+            z0, h1 = self.step(
+                z_mv_seq[:, 0],
+                obs_mv_feat_seq[:, 0],
+                plant_alarm_seq[:, 0],
+                mv_mask_seq[:, 0],
+                h_init,
+            )
+            return z0.unsqueeze(1), h1
+
+        zf = z_mv_seq.float()
+        of = obs_mv_feat_seq.float()
+        paf = plant_alarm_seq.float()
+        if paf.ndim == zf.ndim - 1:
+            paf = paf.unsqueeze(-2).expand(*zf.shape[:-1], self.d_alarm)
+        mf = mv_mask_seq.float()[..., None]
+
+        inp = torch.cat((zf, of, paf), dim=-1)
+        x_int = self.in_norm(_linear_fp32(self.in_proj, inp)) * mf
+
+        # Real persist-vs-revise O(log T) parallel scan
+        a_raw, b_raw = _linear_fp32(self.real_proj, x_int).chunk(2, dim=-1)
+        a_t = torch.sigmoid(self.log_a0.float() + a_raw) * mf
+        b_t = (1.0 - a_t) * b_raw * mf
+        hf = h_init.float()
+        h_r_seq = parallel_gated_linear_scan(a_t, b_t, hf[..., : self.d_r])
+
+        # Complex phase-advancing lead-lag O(log T) parallel scan
+        r_raw, w_raw, br_raw, bi_raw = _linear_fp32(self.cplx_proj, x_int).chunk(4, dim=-1)
+        r_t = torch.sigmoid(self.log_r0.float() + r_raw) * mf
+        omega_t = (F.softplus(self.log_w0.float()) * (0.5 + 0.5 * torch.tanh(w_raw))).clamp(
+            self.omega_min, self.omega_max
+        )
+        a_re = r_t * torch.cos(omega_t)
+        a_im = r_t * torch.sin(omega_t)
+        b_re = (1.0 - r_t) * br_raw * mf
+        b_im = (1.0 - r_t) * bi_raw * mf
+        h_re_seq, h_im_seq = parallel_complex_linear_scan(
+            a_re,
+            a_im,
+            b_re,
+            b_im,
+            hf[..., self.d_r : self.d_r + self.k_c],
+            hf[..., self.d_r + self.k_c :],
+        )
+
+        h_cat = torch.cat(
+            (self.norm_r(h_r_seq), self.norm_c(torch.cat((h_re_seq, h_im_seq), dim=-1))),
+            dim=-1,
+        )
+        gate = F.silu(_linear_fp32(self.gate_proj, x_int))
+        z_mv_final_seq = zf + _linear_fp32(self.out_proj, gate * h_cat) * mf
+        h_last = torch.cat((h_r_seq[:, -1], h_re_seq[:, -1], h_im_seq[:, -1]), dim=-1)
+        return z_mv_final_seq, h_last
+
+
 __all__ = [
     "LEARNED_PAIR_K",
     "LEARNED_PAIR_SUMMARY_DIM",
@@ -1302,4 +1526,6 @@ __all__ = [
     "LearnedPairState",
     "LearnedGatedPairMemory",
     "LearnedBasisPoolEncoder",
+    "intent_memory_dim",
+    "IntentWorkingMemory",
 ]
