@@ -66,5 +66,7 @@ This document codifies the non-negotiable north star, hard red lines, engineerin
 ## 4. Governance & Public Communication
 - **Unified Naming**: `AIO M.<version>.<params>.<feature>` (e.g., `AIO M.2.30M.OmniPlan`, `AIO M.4.60M.DirectRL`).
 - **`zhuxinji` First-Class Collaborator**: Always inspect and respect `zhuxinji`'s branches, PRs, issues (`#409`–`#414`), and files (`aio/m2_net.py`, `aio/m2_train.py`).
-- **Zero-Open-Issues**: Triage, fix/verify/merge, or clearly reject and close every non-WIP issue in `M3rcyzzz/AIOGym2` and `M3rcyzzz/Hflash`.
+- **Zero-Open-Issues & External-Agent Issue Message Board (GitHub Issue 外部 Agent 留言板与防爆炸纪律)**:
+  - GitHub Issues may be used as a structured asynchronous **message board** to communicate training progress, raw diagnostics, architectural trade-offs, and research direction with external agents and reviewers.
+  - **Prevent Issue explosion (严防 Issue 爆炸，该关即关)**: consolidate ongoing discussion for a research track into one active thread rather than opening fragmented issues per run/milestone; triage every non-WIP issue in `M3rcyzzz/AIOGym2` and `M3rcyzzz/Hflash` promptly, and **close** issues immediately once resolved, superseded, duplicated, converged, or rejected with a clear factual summary.
 - **Public Surface**: Minimal, restrained READMEs; neutral, EN/ZH-synchronized website (`https://m3rcyzzz.club/aio/`) retaining only the single latest audited public evaluation record and strict valid JSON.
