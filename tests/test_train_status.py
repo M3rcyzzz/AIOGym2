@@ -632,8 +632,10 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
     # Active 3-scale M.5 runs match longest-prefix entries with clean readable labels (show=True)
     for active_name, expected_en, expected_zh in (
         ("m5_search_v41_large60m_s5001", "AIO M.5.60M (60M · Blackwell GPU)", "AIO M.5.60M（60M · Blackwell GPU）"),
-        ("AIO-M.5.25M.V41-Medium-s5001", "AIO M.5.25M (25M · RTX 5090)", "AIO M.5.25M（25M · RTX 5090）"),
-        ("AIO-M.5.8M.V41-Small-s5001", "AIO M.5.8M (8M · RTX 4090)", "AIO M.5.8M（8M · RTX 4090）"),
+        ("AIO-M.5.25M.V42-Medium-s5001", "AIO M.5.25M (25M · RTX 5090)", "AIO M.5.25M（25M · RTX 5090）"),
+        ("AIO-M.5.8M.V42-Small-s5001", "AIO M.5.8M (8M · RTX 4090)", "AIO M.5.8M（8M · RTX 4090）"),
+        ("AIO-M.5.25M.V41-Medium-s5001", "AIO M.5.25M (25M · earlier run)", "AIO M.5.25M（25M · 前序轮次）"),
+        ("AIO-M.5.8M.V41-Small-s5001", "AIO M.5.8M (8M · earlier run)", "AIO M.5.8M（8M · 前序轮次）"),
         ("m5_search_v4_large60m_s5001", "AIO M.5.60M (60M · Blackwell GPU · earlier run)", "AIO M.5.60M（60M · Blackwell GPU · 早期轮次）"),
         ("AIO-M.5.25M.V4-Medium-s5001", "AIO M.5.25M (25M · RTX 5090 · earlier run)", "AIO M.5.25M（25M · RTX 5090 · 早期轮次）"),
         ("AIO-M.5.8M.V4-Small-s5001", "AIO M.5.8M (8M · RTX 4090 · earlier run)", "AIO M.5.8M（8M · RTX 4090 · 早期轮次）"),
@@ -648,10 +650,16 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
         assert expected_en in hit_active["en"]
         assert expected_zh in hit_active["zh"]
 
-    # Ensure active V4.1 labels are distinct from previous V4 run labels
+    # Ensure active run labels are distinct from earlier run labels in both EN and ZH
     assert label_hit("m5_search_v41_large60m_s5001", labels)["en"] != label_hit("m5_search_v4_large60m_s5001", labels)["en"]
-    assert label_hit("AIO-M.5.25M.V41-Medium-s5001", labels)["en"] != label_hit("AIO-M.5.25M.V4-Medium-s5001", labels)["en"]
-    assert label_hit("AIO-M.5.8M.V41-Small-s5001", labels)["en"] != label_hit("AIO-M.5.8M.V4-Small-s5001", labels)["en"]
+    for scale_names in (
+        ("AIO-M.5.25M.V42-Medium-s5001", "AIO-M.5.25M.V41-Medium-s5001", "AIO-M.5.25M.V4-Medium-s5001"),
+        ("AIO-M.5.8M.V42-Small-s5001", "AIO-M.5.8M.V41-Small-s5001", "AIO-M.5.8M.V4-Small-s5001"),
+    ):
+        en_vals = [label_hit(n, labels)["en"] for n in scale_names]
+        zh_vals = [label_hit(n, labels)["zh"] for n in scale_names]
+        assert len(set(en_vals)) == 3
+        assert len(set(zh_vals)) == 3
 
     # Retired M.4 runs match their prefixes and stay hidden (show=False)
     for retired_name in ("aio-m461m-hflash100-g4-main", "aio-m45-60m-g4-s871"):
@@ -662,6 +670,14 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
     assert "AIO M.2.30M.OmniPlan" in notes["status"]["pill"]
     assert "AIO M.2.30M.OmniPlan" in notes["sim_rl"]["title"]
     assert site_i18n.missing_zh(notes, "site_progress_notes.json") == []
+
+    # Public prose keeps zero internal hostnames, version codenames, or PR/SHA tags
+    public_prose = json.dumps(
+        {k: notes[k] for k in ("status", "sim_rl", "exam_note", "insights", "insights_zh", "timeline")},
+        ensure_ascii=False,
+    )
+    for forbidden in ("guomao", "baolong", "V4.1", "V4.2", "full_720", "m5_search_", "PR #"):
+        assert forbidden not in public_prose, f"Internal tag {forbidden!r} leaked into public prose"
 
 
 
