@@ -530,6 +530,16 @@ class MechGroup:
             r = orow_e[j]
             if r < NCV:
                 runits[r] = str(o.get("unit", ""))
+        # Map load leaf index -> optional unit declared on a `dv=True` output referencing that load
+        dv_out_unit_by_w: dict[int, str] = {}
+        nodes = getattr(getattr(plant_e, "g", None), "nodes", ())
+        for o in plant_e.ys:
+            if o.get("dv") and o.get("unit"):
+                nid = o.get("node")
+                if isinstance(nid, int) and 0 <= nid < len(nodes):
+                    nd = nodes[nid]
+                    if nd[0] == "in" and nd[1] == "w":
+                        dv_out_unit_by_w[int(nd[2])] = str(o.get("unit", ""))
         for j, w in enumerate(plant_e.ws):
             c_idx = chan_e[j]
             if w["kind"] == "mv" and c_idx < NMV:
@@ -537,7 +547,8 @@ class MechGroup:
             elif w["kind"] == "load" and w.get("measured") and NMV <= c_idx < NMV + ND:
                 dv_slot = int(self.t["nm"][ep]) + int(self.t["nz"][ep]) + (c_idx - NMV)
                 if dv_slot < NCV:
-                    runits[dv_slot] = str(w.get("unit", ""))
+                    u_load = str(w.get("unit", "")).strip()
+                    runits[dv_slot] = u_load if u_load else dv_out_unit_by_w.get(j, "")
         return tuple(runits), tuple(munits)
 
     def declared_cv_limits(self) -> tuple[torch.Tensor, torch.Tensor]:

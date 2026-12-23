@@ -29,6 +29,7 @@ import torch
 
 from aio.m4.core import F_REC, F_SPEC, F_SPEC_V3
 from aio.m4.hflash_controller import _build_prior
+from aio.m4.obs_contract import DEFAULT_MAX_AGE_DT_MULT, DEFAULT_MAX_AGE_MIN_S
 from hflash.bench.suites import (
     MECH_DEV_FAMILIES,
     MECH_HELDOUT_FAMILIES,
@@ -67,6 +68,7 @@ from hflash.plants.prior import (
 from hflash.plants.prior import build as build_linear
 from hflash.plants.registry import get_plant, list_plants
 from hflash.wiring import (
+    DIMENSIONLESS_UNIT as HFLASH_DIMENSIONLESS_UNIT,
     ROLE_NAMES as HFLASH_ROLE_NAMES,
     PortCapability,
     compute_wired_readback_same_dim,
@@ -652,7 +654,7 @@ def _permute_cv(y_canon: torch.Tensor, row_perm: Optional[torch.Tensor]) -> torc
     return torch.gather(y_canon, -1, perm)
 
 
-_NEUTRAL_DIM_UNITS: frozenset[str] = frozenset({"", "norm", "normalized", "unitless", "1"})
+_NEUTRAL_DIM_UNITS: frozenset[str] = frozenset({"", "norm", "normalized", "unitless", "1", "dimensionless"})
 
 
 def _wiring_same_dim_readback_mask_pub(
@@ -3083,7 +3085,7 @@ class HflashPretrainArena:
                                 mv_idx=j,
                                 physical_device_id=str(c_j.physical_device_id),
                                 write_tag=f"{c_j.port_name}.{'SP' if c_j.has_builtin_regulator else 'CMD'}",
-                                write_unit=str(c_j.unit or "eu"),
+                                write_unit=str(c_j.unit or HFLASH_DIMENSIONLESS_UNIT),
                                 device_capability=str(c_j.device_capability),
                                 upper_write_point=uwp,
                                 inner_loop_impl=str(c_j.inner_loop_impl),
@@ -3095,7 +3097,7 @@ class HflashPretrainArena:
                                 mv_idx=j,
                                 physical_device_id=f"mv_{j}",
                                 write_tag=f"mv_{j}",
-                                write_unit="eu",
+                                write_unit=HFLASH_DIMENSIONLESS_UNIT,
                                 device_capability="unknown",
                                 upper_write_point="unknown",
                                 inner_loop_impl="none",
@@ -3433,6 +3435,13 @@ class HflashPretrainArena:
                 # `mv_pos`; mark cross-dimensional / missing readbacks as missing (`0.0`, #558).
                 read_ok = read_ok * same_dim_pub.to(f64)
                 ach_norm = torch.where(same_dim_pub, ach_norm, q_norm)
+            mv_act_age_raw = obs.get("mv_actual_age")
+            if mv_act_age_raw is not None:
+                # Normalized Hflash `obs["mv_actual_age"]` is in decision ticks; gate stale readbacks
+                # identically to `AIOM4PublicController` and `aio.control/v1` (`max(2*dt, 30s)`).
+                rb_age_s = mv_act_age_raw.to(device=dev, dtype=f64) * dt_vec[:, None]
+                rb_max_age_s = (DEFAULT_MAX_AGE_DT_MULT * dt_vec[:, None]).clamp_min(DEFAULT_MAX_AGE_MIN_S)
+                read_ok = read_ok * (rb_age_s <= rb_max_age_s + 1e-9).to(f64)
             gap = (q_norm - ach_norm) * read_ok
             mv_sat_raw = obs.get("mv_sat")
             if mv_sat_raw is not None:

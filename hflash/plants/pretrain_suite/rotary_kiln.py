@@ -55,14 +55,14 @@ def rotary_kiln():
     P = Plant('rotary_kiln', dt=30.0, time_unit=60.0, substeps=4, refresh=True)
 
     # ---- Manipulated variables (4)
-    F_fuel = P.mv('F_fuel', 4.0, 15.0, 0.65, 9.0)         # main burner fuel flow, kg/min
-    F_air = P.mv('F_air', 55.0, 185.0, 8.0, 118.0)        # ID fan combustion air flow, kg/min
-    N_kiln = P.mv('N_kiln', 1.2, 4.5, 0.22, 2.6)          # kiln rotation speed, rpm
-    F_raw = P.mv('F_raw', 35.0, 115.0, 5.0, 72.0)         # raw meal solid feed rate, kg/min
+    F_fuel = P.mv('F_fuel', 4.0, 15.0, 0.65, 9.0, unit='kg/min')         # main burner fuel flow, kg/min
+    F_air = P.mv('F_air', 55.0, 185.0, 8.0, 118.0, unit='kg/min')        # ID fan combustion air flow, kg/min
+    N_kiln = P.mv('N_kiln', 1.2, 4.5, 0.22, 2.6, unit='rpm')          # kiln rotation speed, rpm
+    F_raw = P.mv('F_raw', 35.0, 115.0, 5.0, 72.0, unit='kg/min')         # raw meal solid feed rate, kg/min
 
     # ---- Loads / disturbances (2)
-    w_moist = P.load('w_moist', 0.06, 0.02, 0.12, measured=True)  # raw meal moisture mass frac
-    h_fuel = P.load('h_fuel', 1.00, 0.85, 1.15)                   # fuel heating value drift
+    w_moist = P.load('w_moist', 0.06, 0.02, 0.12, measured=True, unit='frac')  # raw meal moisture mass frac
+    h_fuel = P.load('h_fuel', 1.00, 0.85, 1.15, unit='1')                   # fuel heating value drift
 
     # ---- Equipment & kinetic parameters (3)
     k_calc = P.param('k_calc', 1.0, 0.82, 1.18)           # limestone calcination reactivity
@@ -127,15 +127,15 @@ def rotary_kiln():
 
     # ---- Outputs & safety interlocks (7 non-dv CVs + 1 DV = 8 outputs)
     P.out('T_s3', T_s3, range=(1180.0, 1740.0), band=12.0, track=True, target=(1350.0, 1610.0),
-          lo=1240.0, hi=1680.0, trip=(1100.0, 1760.0))
+          lo=1240.0, hi=1680.0, trip=(1100.0, 1760.0), unit='K')
     P.out('x_c3', x_c3, range=(0.60, 0.995), band=0.012, track=True, target=(0.82, 0.97),
-          lo=0.72, hi=0.992)
+          lo=0.72, hi=0.992, unit='frac')
     P.out('O2_pct', O2_pct, range=(0.2, 12.0), band=0.25, track=True, target=(2.0, 6.8),
-          lo=1.2, hi=9.0, trip=(0.45, 13.5))
+          lo=1.2, hi=9.0, trip=(0.45, 13.5), unit='%')
     P.out('T_g1', T_g1, range=(680.0, 1180.0), band=10.0, track=True, target=(790.0, 1060.0),
-          lo=720.0, hi=1110.0, trip=(620.0, 1190.0))
-    P.out('T_s2', T_s2, range=(850.0, 1450.0), band=12.0, lo=920.0, hi=1380.0)
-    P.out('T_shell', T_shl, range=(420.0, 920.0), band=8.0, hi=840.0, trip=(-INF, 920.0))
-    P.out('T_g2', T_g2, range=(1150.0, 2050.0), band=18.0, hi=1950.0)
-    P.out('w_moist', w_moist, range=(0.015, 0.13), band=0.004, dv=True)
+          lo=720.0, hi=1110.0, trip=(620.0, 1190.0), unit='K')
+    P.out('T_s2', T_s2, range=(850.0, 1450.0), band=12.0, lo=920.0, hi=1380.0, unit='K')
+    P.out('T_shell', T_shl, range=(420.0, 920.0), band=8.0, hi=840.0, trip=(-INF, 920.0), unit='K')
+    P.out('T_g2', T_g2, range=(1150.0, 2050.0), band=18.0, hi=1950.0, unit='K')
+    P.out('w_moist', w_moist, range=(0.015, 0.13), band=0.004, dv=True, unit='frac')
     return P

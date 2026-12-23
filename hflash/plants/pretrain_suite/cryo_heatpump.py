@@ -49,14 +49,14 @@ def cryo_heatpump():
     P = Plant('cryo_heatpump', dt=5.0, time_unit=1.0, substeps=4, refresh=True)
 
     # ---- Manipulated variables (4)
-    u_comp = P.mv('u_comp', 0.15, 1.00, 0.08, 0.58)       # compressor VFD speed command
-    u_eev = P.mv('u_eev', 0.12, 1.00, 0.08, 0.52)         # electronic expansion valve opening
-    u_cond = P.mv('u_cond', 0.15, 1.00, 0.10, 0.55)       # condenser coolant pump/fan speed
-    u_brine = P.mv('u_brine', 0.20, 1.00, 0.10, 0.60)     # cold brine circulation pump speed
+    u_comp = P.mv('u_comp', 0.15, 1.00, 0.08, 0.58, unit='frac')       # compressor VFD speed command
+    u_eev = P.mv('u_eev', 0.12, 1.00, 0.08, 0.52, unit='frac')         # electronic expansion valve opening
+    u_cond = P.mv('u_cond', 0.15, 1.00, 0.10, 0.55, unit='frac')       # condenser coolant pump/fan speed
+    u_brine = P.mv('u_brine', 0.20, 1.00, 0.10, 0.60, unit='frac')     # cold brine circulation pump speed
 
     # ---- Loads / disturbances (2)
-    Q_load = P.load('Q_load', 110.0, 50.0, 185.0, measured=True)  # process cooling load, kW
-    T_sink = P.load('T_sink', 302.0, 290.0, 316.0)                # condenser water inlet temp, K
+    Q_load = P.load('Q_load', 110.0, 50.0, 185.0, measured=True, unit='kW')  # process cooling load, kW
+    T_sink = P.load('T_sink', 302.0, 290.0, 316.0, unit='K')                # condenser water inlet temp, K
 
     # ---- Equipment parameters (3)
     eta_v = P.param('eta_v', 1.0, 0.84, 1.12)             # compressor volumetric efficiency factor
@@ -134,15 +134,15 @@ def cryo_heatpump():
 
     # ---- Outputs & safety interlocks (7 non-dv CVs + 1 DV = 8 outputs)
     P.out('T_brine_s', T_br_s, range=(244.0, 282.0), band=0.5, track=True, target=(252.0, 270.0),
-          lo=247.0, hi=276.0, trip=(242.0, 286.0))
+          lo=247.0, hi=276.0, trip=(242.0, 286.0), unit='K')
     P.out('T_sh', T_sh, range=(1.0, 22.0), band=0.4, track=True, target=(4.5, 13.0),
-          lo=3.0, hi=18.0, trip=(1.5, 28.0))
+          lo=3.0, hi=18.0, trip=(1.5, 28.0), unit='K')
     P.out('P_cd', P_cd, range=(9.0, 26.5), band=0.35, track=True, target=(12.0, 20.5),
-          lo=10.5, hi=23.5, trip=(7.5, 27.0))
+          lo=10.5, hi=23.5, trip=(7.5, 27.0), unit='bar')
     P.out('dT_brine', dT_brine, range=(1.0, 12.0), band=0.20, track=True, target=(2.2, 6.5),
-          lo=1.4, hi=9.5)
-    P.out('P_ev', P_ev, range=(1.5, 7.5), band=0.15, lo=1.8, hi=6.5, trip=(1.2, 8.5))
-    P.out('T_sc', T_sc, range=(1.0, 18.0), band=0.4, lo=2.0, hi=15.0)
-    P.out('COP', cop, range=(1.0, 8.0), band=0.12)
-    P.out('Q_load', Q_load, range=(45.0, 195.0), band=3.0, dv=True)
+          lo=1.4, hi=9.5, unit='K')
+    P.out('P_ev', P_ev, range=(1.5, 7.5), band=0.15, lo=1.8, hi=6.5, trip=(1.2, 8.5), unit='bar')
+    P.out('T_sc', T_sc, range=(1.0, 18.0), band=0.4, lo=2.0, hi=15.0, unit='K')
+    P.out('COP', cop, range=(1.0, 8.0), band=0.12, unit='1')
+    P.out('Q_load', Q_load, range=(45.0, 195.0), band=3.0, dv=True, unit='kW')
     return P

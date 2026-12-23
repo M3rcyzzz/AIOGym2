@@ -54,14 +54,14 @@ def semicon_rtp():
 
     # ---- Manipulated variables (6)
     u_l = [
-        P.mv(f'u_lamp{i + 1}', 0.05, 1.00, 0.10, 0.55)
+        P.mv(f'u_lamp{i + 1}', 0.05, 1.00, 0.10, 0.55, unit='frac')
         for i in range(5)
     ]
-    F_gas = P.mv('F_gas', 0.15, 1.60, 0.15, 0.60)         # N2/Ar purge gas flow, slm scaled
+    F_gas = P.mv('F_gas', 0.15, 1.60, 0.15, 0.60, unit='slm')         # N2/Ar purge gas flow, slm scaled
 
     # ---- Loads / disturbances (2)
-    T_cool = P.load('T_cool', 300.0, 288.0, 318.0, measured=True)  # chamber coolant temp, K
-    eps_fac = P.load('eps_w', 1.00, 0.80, 1.20)                    # wafer backside emissivity shift
+    T_cool = P.load('T_cool', 300.0, 288.0, 318.0, measured=True, unit='K')  # chamber coolant temp, K
+    eps_fac = P.load('eps_w', 1.00, 0.80, 1.20, unit='1')                    # wafer backside emissivity shift
 
     # ---- Equipment parameters (3)
     k_rad = P.param('k_rad', 1.0, 0.85, 1.15)             # lamp optical efficiency factor
@@ -145,18 +145,18 @@ def semicon_rtp():
 
     # ---- Outputs & safety interlocks (8 non-dv CVs + 1 DV = 9 outputs)
     P.out('T_w1', Tw[0], range=(620.0, 1280.0), band=3.0, track=True, target=(780.0, 1100.0),
-          lo=680.0, hi=1210.0, trip=(500.0, 1275.0))
+          lo=680.0, hi=1210.0, trip=(500.0, 1275.0), unit='K')
     P.out('T_w2', Tw[1], range=(620.0, 1280.0), band=3.0, track=True, target=(780.0, 1100.0),
-          lo=680.0, hi=1210.0, trip=(500.0, 1275.0))
+          lo=680.0, hi=1210.0, trip=(500.0, 1275.0), unit='K')
     P.out('T_w3', Tw[2], range=(620.0, 1280.0), band=3.0, track=True, target=(780.0, 1100.0),
-          lo=680.0, hi=1210.0, trip=(500.0, 1275.0))
+          lo=680.0, hi=1210.0, trip=(500.0, 1275.0), unit='K')
     P.out('T_w4', Tw[3], range=(620.0, 1280.0), band=3.0, track=True, target=(780.0, 1100.0),
-          lo=680.0, hi=1210.0, trip=(500.0, 1275.0))
+          lo=680.0, hi=1210.0, trip=(500.0, 1275.0), unit='K')
     P.out('T_w5', Tw[4], range=(620.0, 1280.0), band=3.0, track=True, target=(780.0, 1100.0),
-          lo=680.0, hi=1210.0, trip=(500.0, 1275.0))
+          lo=680.0, hi=1210.0, trip=(500.0, 1275.0), unit='K')
     P.out('T_q', T_q, range=(350.0, 880.0), band=4.0, track=True, target=(460.0, 720.0),
-          lo=380.0, hi=820.0, trip=(310.0, 900.0))
-    P.out('dT_rad', dT_rad, range=(-90.0, 90.0), band=2.5, lo=-38.0, hi=38.0, trip=(-72.0, 72.0))
-    P.out('T_w_mean', T_w_mean, range=(620.0, 1280.0), band=3.0)
-    P.out('T_cool', T_cool, range=(285.0, 322.0), band=0.5, dv=True)
+          lo=380.0, hi=820.0, trip=(310.0, 900.0), unit='K')
+    P.out('dT_rad', dT_rad, range=(-90.0, 90.0), band=2.5, lo=-38.0, hi=38.0, trip=(-72.0, 72.0), unit='K')
+    P.out('T_w_mean', T_w_mean, range=(620.0, 1280.0), band=3.0, unit='K')
+    P.out('T_cool', T_cool, range=(285.0, 322.0), band=0.5, dv=True, unit='K')
     return P

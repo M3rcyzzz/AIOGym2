@@ -72,6 +72,7 @@ from hflash.work_order import (
     _derive_inner_pi_params,
     _extract_unit_pv_info,
     compile_work_order,
+    resolve_mv_physical_write_point,
 )
 
 # ==============================================================================
@@ -601,14 +602,19 @@ def _attach_dev_fault_wiring(
                 )
                 outer_assigned = True
             else:
+                mv_unit, mv_off, mv_sc = resolve_mv_physical_write_point(
+                    batch, u, cap.port_idx, cap=cap, pm=pm
+                )
                 u_specs.append(
                     ChannelWiringSpec(
                         mv_idx=cap.port_idx,
                         physical_device_id=cap.physical_device_id,
                         write_tag=f"dev_fault.u{u}.mv_{cap.port_idx}",
-                        write_unit=cap.unit,
+                        write_unit=mv_unit,
                         role="direct_actuator",
                         readback_source="actuator_pos",
+                        write_offset=mv_off,
+                        write_scale=mv_sc,
                     )
                 )
         per_unit_specs.append(u_specs)

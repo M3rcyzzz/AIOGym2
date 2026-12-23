@@ -63,13 +63,13 @@ def dc_chiller():
     P = Plant('dc_chiller', dt=15.0, time_unit=1.0, substeps=4, refresh=True)
 
     # ---- Manipulated variables (3)
-    u_comp = P.mv('u_comp', 0.0, 1.0, 0.08, 0.50)         # chiller compressor command (0 = off)
-    u_sec = P.mv('u_sec', 0.15, 1.0, 0.10, 0.55)          # secondary CDU pump speed
-    u_pri = P.mv('u_pri', 0.15, 1.0, 0.10, 0.55)          # primary pump + tower fan command
+    u_comp = P.mv('u_comp', 0.0, 1.0, 0.08, 0.50, unit='frac')         # chiller compressor command (0 = off)
+    u_sec = P.mv('u_sec', 0.15, 1.0, 0.10, 0.55, unit='frac')          # secondary CDU pump speed
+    u_pri = P.mv('u_pri', 0.15, 1.0, 0.10, 0.55, unit='frac')          # primary pump + tower fan command
 
     # ---- Loads / disturbances (2)
-    Q_it = P.load('Q_it', 600.0, 150.0, 1050.0, measured=True)  # IT compute heat load, kW
-    T_wb = P.load('T_wb', 20.0, 6.0, 30.0, measured=True)       # outdoor wet-bulb temp, degC
+    Q_it = P.load('Q_it', 600.0, 150.0, 1050.0, measured=True, unit='kW')  # IT compute heat load, kW
+    T_wb = P.load('T_wb', 20.0, 6.0, 30.0, measured=True, unit='degC')       # outdoor wet-bulb temp, degC
 
     # ---- Equipment parameters (3)
     ua_cdu = P.param('ua_cdu', 1.0, 0.72, 1.12)           # CDU plate HX fouling factor
@@ -136,14 +136,14 @@ def dc_chiller():
 
     # ---- Outputs & safety interlocks
     P.out('T_sec_s', T_sec_s, range=(14.0, 44.0), band=0.4, track=True, target=(22.0, 35.0),
-          lo=16.0, hi=40.0, trip=(8.0, 48.0))
+          lo=16.0, hi=40.0, trip=(8.0, 48.0), unit='degC')
     P.out('dT_sec', T_sec_r - T_sec_s, range=(2.0, 20.0), band=0.4, track=True, target=(6.5, 13.5),
-          lo=3.0, hi=17.0)
+          lo=3.0, hi=17.0, unit='degC')
     P.out('T_pri_s', T_pri_s, range=(6.0, 34.0), band=0.4, track=True, target=(12.0, 25.0),
-          lo=8.0, hi=32.0, trip=(3.0, 44.0))
-    P.out('T_die', T_die, range=(35.0, 95.0), band=1.0, hi=80.0, trip=(-INF, 92.0))
-    P.out('P_tot', P_tot, range=(10.0, 320.0), band=5.0, hi=260.0)
-    P.out('COP', cop, range=(1.5, 10.0), band=0.1)
-    P.out('Q_it', Q_it, range=(100.0, 1100.0), band=15.0, dv=True)
-    P.out('T_wb', T_wb, range=(4.0, 32.0), band=0.5, dv=True)
+          lo=8.0, hi=32.0, trip=(3.0, 44.0), unit='degC')
+    P.out('T_die', T_die, range=(35.0, 95.0), band=1.0, hi=80.0, trip=(-INF, 92.0), unit='degC')
+    P.out('P_tot', P_tot, range=(10.0, 320.0), band=5.0, hi=260.0, unit='kW')
+    P.out('COP', cop, range=(1.5, 10.0), band=0.1, unit='1')
+    P.out('Q_it', Q_it, range=(100.0, 1100.0), band=15.0, dv=True, unit='kW')
+    P.out('T_wb', T_wb, range=(4.0, 32.0), band=0.5, dv=True, unit='degC')
     return P

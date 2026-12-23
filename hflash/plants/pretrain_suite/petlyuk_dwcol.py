@@ -52,15 +52,15 @@ def petlyuk_dwcol():
     P = Plant('petlyuk_dwcol', dt=60.0, time_unit=60.0, substeps=4, refresh=True)
 
     # ---- Manipulated variables (5)
-    L_ref = P.mv('L_ref', 1.20, 4.50, 0.22, 2.55)         # top reflux flow, kmol/min
-    V_reb = P.mv('V_reb', 1.50, 4.90, 0.24, 2.88)         # bottom reboiler vapor boilup, kmol/min
-    F_side = P.mv('F_side', 0.12, 0.72, 0.05, 0.34)       # intermediate B side-draw flow, kmol/min
-    beta_L = P.mv('beta_L', 0.15, 0.70, 0.05, 0.38)       # liquid split fraction to prefractionator
-    beta_V = P.mv('beta_V', 0.15, 0.70, 0.05, 0.42)       # vapor split fraction to prefractionator
+    L_ref = P.mv('L_ref', 1.20, 4.50, 0.22, 2.55, unit='kmol/min')         # top reflux flow, kmol/min
+    V_reb = P.mv('V_reb', 1.50, 4.90, 0.24, 2.88, unit='kmol/min')         # bottom reboiler vapor boilup, kmol/min
+    F_side = P.mv('F_side', 0.12, 0.72, 0.05, 0.34, unit='kmol/min')       # intermediate B side-draw flow, kmol/min
+    beta_L = P.mv('beta_L', 0.15, 0.70, 0.05, 0.38, unit='frac')       # liquid split fraction to prefractionator
+    beta_V = P.mv('beta_V', 0.15, 0.70, 0.05, 0.42, unit='frac')       # vapor split fraction to prefractionator
 
     # ---- Loads / disturbances (2)
-    F_feed = P.load('F_feed', 1.00, 0.72, 1.28, measured=True)  # ternary feed molar rate, kmol/min
-    z_A = P.load('z_A', 0.33, 0.24, 0.42)                       # light-key feed mole fraction
+    F_feed = P.load('F_feed', 1.00, 0.72, 1.28, measured=True, unit='kmol/min')  # ternary feed molar rate, kmol/min
+    z_A = P.load('z_A', 0.33, 0.24, 0.42, unit='frac')                       # light-key feed mole fraction
 
     # ---- Equipment & thermodynamic parameters (3)
     aA_f = P.param('alpha_A_fac', 1.0, 0.88, 1.12)        # A/C relative volatility factor
@@ -154,17 +154,17 @@ def petlyuk_dwcol():
 
     # ---- Outputs & safety interlocks (8 non-dv CVs + 1 DV = 9 outputs)
     P.out('x_D_A', x_D_A, range=(0.60, 0.995), band=0.008, track=True, target=(0.76, 0.96),
-          lo=0.68, hi=0.992, trip=(0.48, INF))
+          lo=0.68, hi=0.992, trip=(0.48, INF), unit='frac')
     P.out('x_S_B', x_S_B, range=(0.40, 0.96), band=0.010, track=True, target=(0.56, 0.88),
-          lo=0.48, hi=0.94, trip=(0.28, INF))
+          lo=0.48, hi=0.94, trip=(0.28, INF), unit='frac')
     P.out('x_B_C', x_B_C, range=(0.55, 0.995), band=0.008, track=True, target=(0.74, 0.96),
-          lo=0.64, hi=0.992, trip=(0.45, INF))
+          lo=0.64, hi=0.992, trip=(0.45, INF), unit='frac')
     P.out('T_mid', T_mid, range=(350.0, 390.0), band=0.8, track=True, target=(360.0, 380.0),
-          lo=354.0, hi=385.0)
+          lo=354.0, hi=385.0, unit='K')
     P.out('xB_pft', xB_pt, range=(0.15, 0.85), band=0.015, track=True, target=(0.35, 0.75),
-          lo=0.20, hi=0.80)
-    P.out('dP_col', dP_col, range=(2.0, 15.0), band=0.4, lo=2.5, hi=11.5, trip=(1.2, 13.0))
-    P.out('xA_side', xA_u, range=(0.01, 0.45), band=0.01, hi=0.30)
-    P.out('F_dist', F_dist, range=(0.10, 2.20), band=0.05)
-    P.out('F_feed', F_feed, range=(0.68, 1.32), band=0.02, dv=True)
+          lo=0.20, hi=0.80, unit='frac')
+    P.out('dP_col', dP_col, range=(2.0, 15.0), band=0.4, lo=2.5, hi=11.5, trip=(1.2, 13.0), unit='kPa')
+    P.out('xA_side', xA_u, range=(0.01, 0.45), band=0.01, hi=0.30, unit='frac')
+    P.out('F_dist', F_dist, range=(0.10, 2.20), band=0.05, unit='kmol/min')
+    P.out('F_feed', F_feed, range=(0.68, 1.32), band=0.02, dv=True, unit='kmol/min')
     return P

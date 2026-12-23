@@ -84,14 +84,14 @@ def fccu():
     P = Plant('fccu', dt=30.0, time_unit=60.0, substeps=4, refresh=True)
 
     # ---- Manipulated variables (3)
-    u_sv = P.mv('u_sv', 0.15, 0.95, 0.04, 0.55)          # regenerated catalyst slide valve
-    F_air = P.mv('F_air', 24.0, 65.0, 2.0, 46.0)         # combustion air mass flow, kg/s
-    u_fg = P.mv('u_fg', 0.15, 0.95, 0.04, 0.55)          # flue-gas slide valve
+    u_sv = P.mv('u_sv', 0.15, 0.95, 0.04, 0.55, unit='frac')          # regenerated catalyst slide valve
+    F_air = P.mv('F_air', 24.0, 65.0, 2.0, 46.0, unit='kg/s')         # combustion air mass flow, kg/s
+    u_fg = P.mv('u_fg', 0.15, 0.95, 0.04, 0.55, unit='frac')          # flue-gas slide valve
 
     # ---- Loads / disturbances (3)
-    F_oil = P.load('F_oil', 60.0, 48.0, 72.0, measured=True)  # fresh gas-oil feed, kg/s
-    T_oil = P.load('T_oil', 510.0, 475.0, 545.0)              # feed preheat temperature, K
-    c_fac = P.load('coke_fac', 1.0, 0.82, 1.22)               # feed coking propensity
+    F_oil = P.load('F_oil', 60.0, 48.0, 72.0, measured=True, unit='kg/s')  # fresh gas-oil feed, kg/s
+    T_oil = P.load('T_oil', 510.0, 475.0, 545.0, unit='K')              # feed preheat temperature, K
+    c_fac = P.load('coke_fac', 1.0, 0.82, 1.22, unit='1')               # feed coking propensity
 
     # ---- Equipment & kinetic parameters (3)
     k_crack = P.param('k_crack', 1.0, 0.82, 1.18)        # catalyst cracking activity
@@ -166,14 +166,14 @@ def fccu():
 
     # ---- Outputs & safety interlocks
     P.out('Trx', Trx, range=(770.0, 880.0), band=2.0, track=True, target=(805.0, 850.0),
-          lo=785.0, hi=862.0, trip=(740.0, 890.0))
+          lo=785.0, hi=862.0, trip=(740.0, 890.0), unit='K')
     P.out('Treg', Treg, range=(950.0, 1075.0), band=3.0, track=True, target=(985.0, 1040.0),
-          lo=965.0, hi=1052.0, trip=(860.0, 1075.0))
+          lo=965.0, hi=1052.0, trip=(860.0, 1075.0), unit='K')
     P.out('dP', dP_rg_rx, range=(5.0, 52.0), band=1.0, track=True, target=(15.0, 36.0),
-          lo=10.0, hi=45.0, trip=(4.0, 65.0))
-    P.out('Tcyc', Tcyc, range=(950.0, 1100.0), band=3.0, hi=1060.0, trip=(-INF, 1090.0))
-    P.out('O2_pct', 100.0 * yO2, range=(0.0, 8.0), band=0.25, lo=0.5, hi=5.0)
-    P.out('Y_gaso', Y_gaso, range=(0.30, 0.85), band=0.01)
-    P.out('F_s', F_s, range=(150.0, 700.0), band=10.0)
-    P.out('F_oil', F_oil, range=(45.0, 75.0), band=1.0, dv=True)
+          lo=10.0, hi=45.0, trip=(4.0, 65.0), unit='kPa')
+    P.out('Tcyc', Tcyc, range=(950.0, 1100.0), band=3.0, hi=1060.0, trip=(-INF, 1090.0), unit='K')
+    P.out('O2_pct', 100.0 * yO2, range=(0.0, 8.0), band=0.25, lo=0.5, hi=5.0, unit='%')
+    P.out('Y_gaso', Y_gaso, range=(0.30, 0.85), band=0.01, unit='frac')
+    P.out('F_s', F_s, range=(150.0, 700.0), band=10.0, unit='kg/s')
+    P.out('F_oil', F_oil, range=(45.0, 75.0), band=1.0, dv=True, unit='kg/s')
     return P

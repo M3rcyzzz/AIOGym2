@@ -161,6 +161,7 @@ SETTLE_STATUS_NAMES: tuple[str, ...] = (
 
 BUILTIN_REGULATOR_KINDS: tuple[str, ...] = ("none", "explicit_inner_pi")
 POINT_TABLE_SCHEMA_VERSION: str = "hflash-point-table/1.0"
+DIMENSIONLESS_UNIT: str = "dimensionless"
 
 
 def _move_tensor(v: Any, device: Optional[torch.device], dtype: Optional[torch.dtype]) -> Any:
@@ -2118,11 +2119,12 @@ class CompiledWiring:
                 drv_slew = 2.0 * d_sl_n / d_sp
 
             cap_u = self.port_capabilities[ep][canon_j]
-            drv_unit = (
-                str(spec_u.mv_units[pub_j])
-                if (spec_u.mv_units and pub_j < len(spec_u.mv_units) and str(spec_u.mv_units[pub_j]))
-                else str(cap_u.unit)
+            raw_drv_unit = (
+                str(spec_u.mv_units[pub_j]).strip()
+                if (spec_u.mv_units and pub_j < len(spec_u.mv_units) and str(spec_u.mv_units[pub_j]).strip())
+                else str(cap_u.unit).strip()
             )
+            drv_unit = raw_drv_unit if raw_drv_unit else DIMENSIONLESS_UNIT
             pv_c = int(self.inner_pv_idx[ep, canon_j].item())
             if pv_c >= 0 and pv_c < batch.ncv:
                 pv_pub = rperm_inv[pv_c] if rperm_inv is not None else pv_c
@@ -5800,6 +5802,7 @@ __all__ = [
     "ChannelWiringSpec",
     "CompiledWiring",
     "DEVICE_CAPABILITIES",
+    "DIMENSIONLESS_UNIT",
     "DenseWiringHistory",
     "DeviceCapability",
     "FALLBACK_FIELD_LOCAL_MANUAL",

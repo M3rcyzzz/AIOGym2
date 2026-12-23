@@ -60,35 +60,35 @@ def plantwide_dual_train():
 
     # ---- Manipulated variables (16)
     # Train A (5)
-    F_A1 = P.mv('F_A1', 0.50, 2.80, 0.14, 1.50)
-    F_B1 = P.mv('F_B1', 0.50, 2.80, 0.14, 1.50)
-    F_cw1 = P.mv('F_cw1', 0.35, 3.40, 0.18, 1.60)
-    u_rec1 = P.mv('u_rec1', 0.18, 1.00, 0.06, 0.55)
-    u_liq1 = P.mv('u_liq1', 0.25, 1.40, 0.08, 0.78)
+    F_A1 = P.mv('F_A1', 0.50, 2.80, 0.14, 1.50, unit='kmol/min')
+    F_B1 = P.mv('F_B1', 0.50, 2.80, 0.14, 1.50, unit='kmol/min')
+    F_cw1 = P.mv('F_cw1', 0.35, 3.40, 0.18, 1.60, unit='m3/min')
+    u_rec1 = P.mv('u_rec1', 0.18, 1.00, 0.06, 0.55, unit='frac')
+    u_liq1 = P.mv('u_liq1', 0.25, 1.40, 0.08, 0.78, unit='1')
 
     # Train B (5, distinct nominal sizing)
-    F_A2 = P.mv('F_A2', 0.60, 3.20, 0.16, 1.85)
-    F_B2 = P.mv('F_B2', 0.60, 3.20, 0.16, 1.85)
-    F_cw2 = P.mv('F_cw2', 0.40, 3.80, 0.20, 1.95)
-    u_rec2 = P.mv('u_rec2', 0.18, 1.00, 0.06, 0.62)
-    u_liq2 = P.mv('u_liq2', 0.25, 1.40, 0.08, 0.85)
+    F_A2 = P.mv('F_A2', 0.60, 3.20, 0.16, 1.85, unit='kmol/min')
+    F_B2 = P.mv('F_B2', 0.60, 3.20, 0.16, 1.85, unit='kmol/min')
+    F_cw2 = P.mv('F_cw2', 0.40, 3.80, 0.20, 1.95, unit='m3/min')
+    u_rec2 = P.mv('u_rec2', 0.18, 1.00, 0.06, 0.62, unit='frac')
+    u_liq2 = P.mv('u_liq2', 0.25, 1.40, 0.08, 0.85, unit='1')
 
     # Shared recycle/purge gas header (2)
-    u_purge_h = P.mv('u_purge_h', 0.05, 0.70, 0.04, 0.22)
-    u_comp_h = P.mv('u_comp_h', 0.25, 1.20, 0.07, 0.70)
+    u_purge_h = P.mv('u_purge_h', 0.05, 0.70, 0.04, 0.22, unit='frac')
+    u_comp_h = P.mv('u_comp_h', 0.25, 1.20, 0.07, 0.70, unit='1')
 
     # Common downstream purification & blending column (2)
-    u_reb_c = P.mv('u_reb_c', 0.25, 1.90, 0.10, 1.05)
-    F_ref_c = P.mv('F_ref_c', 0.40, 3.60, 0.18, 1.65)
+    u_reb_c = P.mv('u_reb_c', 0.25, 1.90, 0.10, 1.05, unit='1')
+    F_ref_c = P.mv('F_ref_c', 0.40, 3.60, 0.18, 1.65, unit='kmol/min')
 
     # Shared site steam & cooling-water utility island (2)
-    F_fuel_s = P.mv('F_fuel_s', 0.55, 4.00, 0.20, 2.05)
-    F_ct_air = P.mv('F_ct_air', 0.45, 4.00, 0.22, 1.95)
+    F_fuel_s = P.mv('F_fuel_s', 0.55, 4.00, 0.20, 2.05, unit='kmol/min')
+    F_ct_air = P.mv('F_ct_air', 0.45, 4.00, 0.22, 1.95, unit='m3/min')
 
     # ---- Loads / disturbances (2 measured, 1 unmeasured)
-    F_dem = P.load('F_dem', 1.00, 0.80, 1.20, measured=True)
-    Q_site_stm = P.load('Q_site_stm', 340.0, 160.0, 560.0, measured=True)
-    y_I0 = P.load('y_I0', 0.032, 0.014, 0.060)
+    F_dem = P.load('F_dem', 1.00, 0.80, 1.20, measured=True, unit='1')
+    Q_site_stm = P.load('Q_site_stm', 340.0, 160.0, 560.0, measured=True, unit='kJ/min')
+    y_I0 = P.load('y_I0', 0.032, 0.014, 0.060, unit='frac')
 
     # ---- Equipment parameters (3)
     k_cat1 = P.param('k_cat1', 1.0, 0.84, 1.16)
@@ -223,43 +223,43 @@ def plantwide_dual_train():
 
     # ---- Outputs & safety interlocks (16 tracked + 3 zone + 2 measured DV = 21 outputs)
     P.out('T_r1', T_r1, range=(345.0, 460.0), band=1.5, track=True, target=(370.0, 422.0),
-          lo=355.0, hi=440.0, trip=(338.0, 462.0))
+          lo=355.0, hi=440.0, trip=(338.0, 462.0), unit='K')
     P.out('P_r1', P_r1, range=(8.0, 29.0), band=0.4, track=True, target=(11.0, 22.0),
-          lo=9.5, hi=25.0, trip=(6.5, 30.0))
+          lo=9.5, hi=25.0, trip=(6.5, 30.0), unit='bar')
     P.out('y_A1', y_A1, range=(0.08, 0.65), band=0.012, track=True, target=(0.18, 0.48),
-          lo=0.12, hi=0.58)
+          lo=0.12, hi=0.58, unit='frac')
     P.out('y_B1', y_B1, range=(0.08, 0.65), band=0.012, track=True, target=(0.18, 0.48),
-          lo=0.12, hi=0.58)
+          lo=0.12, hi=0.58, unit='frac')
     P.out('L_s1', L_s1, range=(0.4, 4.0), band=0.10, track=True, target=(1.1, 3.0),
-          lo=0.65, hi=3.5, trip=(0.25, 4.2))
+          lo=0.65, hi=3.5, trip=(0.25, 4.2), unit='m')
 
     P.out('T_r2', T_r2, range=(345.0, 465.0), band=1.5, track=True, target=(372.0, 428.0),
-          lo=355.0, hi=444.0, trip=(338.0, 468.0))
+          lo=355.0, hi=444.0, trip=(338.0, 468.0), unit='K')
     P.out('P_r2', P_r2, range=(8.0, 29.5), band=0.4, track=True, target=(11.5, 23.0),
-          lo=9.5, hi=25.5, trip=(6.5, 30.5))
+          lo=9.5, hi=25.5, trip=(6.5, 30.5), unit='bar')
     P.out('y_A2', y_A2, range=(0.08, 0.65), band=0.012, track=True, target=(0.18, 0.48),
-          lo=0.12, hi=0.58)
+          lo=0.12, hi=0.58, unit='frac')
     P.out('y_B2', y_B2, range=(0.08, 0.65), band=0.012, track=True, target=(0.18, 0.48),
-          lo=0.12, hi=0.58)
+          lo=0.12, hi=0.58, unit='frac')
     P.out('L_s2', L_s2, range=(0.4, 4.2), band=0.10, track=True, target=(1.2, 3.2),
-          lo=0.65, hi=3.6, trip=(0.25, 4.3))
+          lo=0.65, hi=3.6, trip=(0.25, 4.3), unit='m')
 
     P.out('P_hdr', P_hdr, range=(5.0, 23.0), band=0.35, track=True, target=(8.0, 17.5),
-          lo=6.5, hi=20.0, trip=(4.0, 24.5))
+          lo=6.5, hi=20.0, trip=(4.0, 24.5), unit='bar')
     P.out('T_hdr', T_hdr, range=(305.0, 410.0), band=1.5, track=True, target=(315.0, 375.0),
-          lo=308.0, hi=395.0)
+          lo=308.0, hi=395.0, unit='K')
     P.out('L_col', L_col, range=(0.4, 4.4), band=0.10, track=True, target=(1.2, 3.3),
-          lo=0.65, hi=3.8, trip=(0.25, 4.6))
+          lo=0.65, hi=3.8, trip=(0.25, 4.6), unit='m')
     P.out('x_bot_c', x_bot_c, range=(0.72, 0.995), band=0.007, track=True, target=(0.84, 0.97),
-          lo=0.78, hi=0.990)
+          lo=0.78, hi=0.990, unit='frac')
     P.out('P_stm', P_stm, range=(9.0, 29.0), band=0.40, track=True, target=(14.0, 23.5),
-          lo=11.0, hi=26.0, trip=(7.5, 30.0))
+          lo=11.0, hi=26.0, trip=(7.5, 30.0), unit='bar')
     P.out('T_cw', T_cw, range=(297.0, 338.0), band=0.60, track=True, target=(300.0, 316.0),
-          lo=298.0, hi=325.0, trip=(296.2, 340.0))
+          lo=298.0, hi=325.0, trip=(296.2, 340.0), unit='K')
 
-    P.out('y_Ihdr', y_Ihdr, range=(0.02, 0.50), band=0.012, lo=0.03, hi=0.38)
-    P.out('x_top_c', x_top_c, range=(0.005, 0.48), band=0.010, lo=0.008, hi=0.36)
-    P.out('T_col', T_col, range=(335.0, 428.0), band=1.5, lo=345.0, hi=415.0)
-    P.out('F_dem', F_dem, range=(0.70, 1.30), band=0.02, dv=True)
-    P.out('Q_site_stm', Q_site_stm, range=(140.0, 580.0), band=12.0, dv=True)
+    P.out('y_Ihdr', y_Ihdr, range=(0.02, 0.50), band=0.012, lo=0.03, hi=0.38, unit='frac')
+    P.out('x_top_c', x_top_c, range=(0.005, 0.48), band=0.010, lo=0.008, hi=0.36, unit='frac')
+    P.out('T_col', T_col, range=(335.0, 428.0), band=1.5, lo=345.0, hi=415.0, unit='K')
+    P.out('F_dem', F_dem, range=(0.70, 1.30), band=0.02, dv=True, unit='1')
+    P.out('Q_site_stm', Q_site_stm, range=(140.0, 580.0), band=12.0, dv=True, unit='kJ/min')
     return P

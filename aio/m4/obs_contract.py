@@ -36,6 +36,13 @@ ACTUAL_SOURCES: tuple[str, ...] = (
     "setpoint_channel_readback",
     "none_unobserved",
 )
+DEFAULT_MAX_AGE_MIN_S: float = 30.0
+DEFAULT_MAX_AGE_DT_MULT: float = 2.0
+
+
+def default_max_age_s(dt_s: float) -> float:
+    """Single-source default observation freshness window (`max(2 * dt_s, 30.0)`) shared across v1 & public obs."""
+    return max(DEFAULT_MAX_AGE_DT_MULT * float(dt_s), DEFAULT_MAX_AGE_MIN_S)
 
 
 def validate_actual_source(source: str, *, context: str = "actual_source") -> str:

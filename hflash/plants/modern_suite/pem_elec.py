@@ -76,14 +76,14 @@ def pem_elec():
     P = Plant('pem_elec', dt=5.0, time_unit=1.0, substeps=4, refresh=True)
 
     # ---- Manipulated variables (4)
-    I_st = P.mv('I_stack', 60.0, 600.0, 40.0, 300.0)        # stack DC current, A
-    F_cool = P.mv('F_cool', 0.05, 1.00, 0.08, 0.25)         # cooling water mass flow, kg/s
-    u_cat = P.mv('u_cat', 0.08, 1.00, 0.08, 0.50)           # cathode H2 backpressure valve
-    u_an = P.mv('u_an', 0.08, 1.00, 0.08, 0.50)             # anode O2 backpressure valve
+    I_st = P.mv('I_stack', 60.0, 600.0, 40.0, 300.0, unit='A')        # stack DC current, A
+    F_cool = P.mv('F_cool', 0.05, 1.00, 0.08, 0.25, unit='kg/s')         # cooling water mass flow, kg/s
+    u_cat = P.mv('u_cat', 0.08, 1.00, 0.08, 0.50, unit='frac')           # cathode H2 backpressure valve
+    u_an = P.mv('u_an', 0.08, 1.00, 0.08, 0.50, unit='frac')             # anode O2 backpressure valve
 
     # ---- Loads / disturbances (2)
-    T_cw_in = P.load('T_cw_in', 303.15, 293.15, 313.15, measured=True)  # coolant inlet temp, K
-    P_grid = P.load('P_grid_h2', 10.0, 7.5, 12.5)                       # H2 grid header, bar
+    T_cw_in = P.load('T_cw_in', 303.15, 293.15, 313.15, measured=True, unit='K')  # coolant inlet temp, K
+    P_grid = P.load('P_grid_h2', 10.0, 7.5, 12.5, unit='bar')                       # H2 grid header, bar
 
     # ---- Equipment & aging parameters (3)
     r_mem = P.param('r_mem_fac', 1.0, 0.85, 1.35)           # membrane ohmic aging multiplier
@@ -142,15 +142,15 @@ def pem_elec():
     T_st_C = T_st - 273.15
     H2_nm3h = NM3H_PER_MOLS * n_H2_del
     P.out('H2_flow', H2_nm3h, range=(1.0, 12.0), band=0.15, track=True, target=(3.0, 8.5),
-          lo=1.5, hi=10.5)
+          lo=1.5, hi=10.5, unit='Nm3/h')
     P.out('T_st_C', T_st_C, range=(35.0, 88.0), band=0.5, track=True, target=(52.0, 72.0),
-          lo=40.0, hi=78.0, trip=(22.0, 86.0))
+          lo=40.0, hi=78.0, trip=(22.0, 86.0), unit='degC')
     P.out('p_H2', p_H2, range=(9.0, 26.0), band=0.25, track=True, target=(12.5, 19.5),
-          lo=10.5, hi=23.5, trip=(5.0, 29.0))
+          lo=10.5, hi=23.5, trip=(5.0, 29.0), unit='bar')
     P.out('dP_mem', dP_mem, range=(-3.5, 4.5), band=0.15, track=True, target=(-0.6, 1.4),
-          lo=-1.5, hi=2.5, trip=(-3.5, 4.5))
-    P.out('p_O2', p_O2, range=(9.0, 26.0), band=0.25, lo=10.0, hi=23.5, trip=(5.0, 29.0))
-    P.out('V_cell', V_cell, range=(1.4, 2.5), band=0.02, hi=2.30)
-    P.out('P_elec', P_elec_kW, range=(3.0, 60.0), band=0.5)
-    P.out('T_cw_in', T_cw_in, range=(290.0, 316.0), band=0.5, dv=True)
+          lo=-1.5, hi=2.5, trip=(-3.5, 4.5), unit='bar')
+    P.out('p_O2', p_O2, range=(9.0, 26.0), band=0.25, lo=10.0, hi=23.5, trip=(5.0, 29.0), unit='bar')
+    P.out('V_cell', V_cell, range=(1.4, 2.5), band=0.02, hi=2.30, unit='V')
+    P.out('P_elec', P_elec_kW, range=(3.0, 60.0), band=0.5, unit='kW')
+    P.out('T_cw_in', T_cw_in, range=(290.0, 316.0), band=0.5, dv=True, unit='K')
     return P

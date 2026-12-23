@@ -25,14 +25,32 @@ from typing import Any, Literal, Mapping, Optional
 import torch
 
 from aio.m4.control_v1 import format_iso8601, parse_iso8601
+from aio.m4.obs_contract import default_max_age_s
 from hflash.core.types import ProcessBatch, SimState
 from hflash.wiring import (
+    DIMENSIONLESS_UNIT,
     IN_FLIGHT_POLICY_NAMES,
+    READBACK_MODE_NONE,
     SETTLE_ADOPTED,
     SETTLE_EXPIRED,
     SETTLE_NONE,
     PublicWritePointDescriptor,
 )
+
+# Physical units that explicitly represent valve / mechanical actuator position or opening.
+# Non-position direct MVs (e.g. kW thermal duty, m3/h flow, A current, dimensionless) MUST NOT
+# be falsely labeled `actual_source="valve_position"` just because `kind == "direct"`.
+_POSITION_ACTUATOR_UNITS: frozenset[str] = frozenset({"%", "frac", "deg", "mm"})
+
+
+def _age_to_seconds(raw_age: float, dt_s: float, units: Literal["physical", "normalized"]) -> float:
+    """Convert a public observation age tensor element to physical seconds without double-scaling."""
+    val = float(raw_age)
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0
+    if units == "physical":
+        return val
+    return val * max(0.0, float(dt_s))
 
 REQUIRED_WIRED_OBS_KEYS: tuple[str, ...] = (
     "mv_write_auth",
@@ -165,7 +183,11 @@ def build_v1_point_table_from_wiring(
         is_zone = float(obs["cv_is_zone"][ep, i].item()) > 0.5
         lo_i = float(obs["cv_lo"][ep, i].item())
         hi_i = float(obs["cv_hi"][ep, i].item())
-        unit_i = str(cv_units[i]) if (cv_units and i < len(cv_units) and str(cv_units[i]).strip()) else "eu"
+        unit_i = (
+            str(cv_units[i]).strip()
+            if (cv_units and i < len(cv_units) and str(cv_units[i]).strip())
+            else DIMENSIONLESS_UNIT
+        )
         if is_dv:
             if hi_i <= lo_i + 1e-9:
                 lo_i, hi_i = lo_i - 1.0, hi_i + 1.0
@@ -192,6 +214,7 @@ def build_v1_point_table_from_wiring(
             }
 
     mv_tbl: dict[str, dict[str, Any]] = {}
+    rb_spec = getattr(batch.wiring_spec, "readback_spec", None)
     for desc in descriptors:
         if descriptor_overrides and desc.mv_name in descriptor_overrides:
             ov = descriptor_overrides[desc.mv_name]
@@ -200,10 +223,19 @@ def build_v1_point_table_from_wiring(
 
         mname = desc.mv_name
         v1_kind = "pid_sp" if desc.role in ("outer_pi_sp", "built_in_sp") else "direct"
-        if desc.ach_same_dim:
-            actual_source = "valve_position" if v1_kind == "direct" else "setpoint_channel_readback"
-        else:
+        rb_mode_none = bool(
+            rb_spec is not None
+            and int(rb_spec.mode[ep, desc.canonical_mv_idx].item()) == READBACK_MODE_NONE
+        )
+        has_actual_rb = bool(desc.ach_same_dim and desc.readback_source != "none" and (not rb_mode_none))
+        if not has_actual_rb:
             actual_source = "none_unobserved"
+        elif desc.readback_source == "sp_readback" or v1_kind == "pid_sp":
+            actual_source = "setpoint_channel_readback"
+        elif str(desc.write_unit).strip() in _POSITION_ACTUATOR_UNITS:
+            actual_source = "valve_position"
+        else:
+            actual_source = "setpoint_channel_readback"
 
         mv_entry: dict[str, Any] = {
             "kind": v1_kind,
@@ -227,14 +259,14 @@ def build_v1_point_table_from_wiring(
                 "lo": float(desc.drive_lo),
                 "hi": float(desc.drive_hi),
                 "max_delta": float(desc.drive_slew),
-                "unit": str(desc.drive_unit),
+                "unit": str(desc.drive_unit).strip() or DIMENSIONLESS_UNIT,
             },
         }
-        if desc.ach_same_dim:
+        if has_actual_rb:
             mv_entry["actual"] = f"{mname}.ACTUAL"
             mv_entry["actual_unit"] = desc.write_unit
             mv_entry["actual_range"] = [float(desc.write_lo), float(desc.write_hi)]
-        if desc.has_sp_readback:
+        if desc.has_sp_readback and not rb_mode_none:
             mv_entry["sp_readback"] = f"{mname}.SP_RB"
         mv_tbl[mname] = mv_entry
 
@@ -263,7 +295,7 @@ def build_v1_point_table_from_wiring(
         "id": f"{plant_id}_u{ep}",
         "revision": "1",
         "period_s": dt_s,
-        "max_age_s": max(2.0 * dt_s, 30.0),
+        "max_age_s": default_max_age_s(dt_s),
         "ttl_s": dt_s,
         "cv": cv_tbl,
         "mv": mv_tbl,
@@ -318,6 +350,7 @@ def build_v1_events_from_wiring(
     *,
     dt_s: float,
     prev_step_transport: Optional[Mapping[str, StepTransportReceipt | Mapping[str, Any]]] = None,
+    units: Literal["physical", "normalized"] = "physical",
 ) -> list[dict[str, Any]]:
     """Build strictly causal `aio.control/v1` events from already-arrived public facts ONLY.
 
@@ -352,7 +385,7 @@ def build_v1_events_from_wiring(
     for i, rname in enumerate(spec.row_names):
         if float(obs["cv_mask"][ep, i].item()) <= 0.5:
             continue
-        age_s = max(0.0, float(obs["cv_age"][ep, i].item()) * float(dt_s))
+        age_s = _age_to_seconds(float(obs["cv_age"][ep, i].item()), float(dt_s), units)
         t_samp = format_iso8601(t_now - timedelta(seconds=age_s))
         known = float(obs["cv_known"][ep, i].item()) > 0.5
         evs.append(
@@ -382,6 +415,7 @@ def build_v1_events_from_wiring(
     wp_hi_t = obs["mv_write_point_hi"]
     wp_ach_t = obs.get("mv_write_point_achieved")
     ach_known_t = obs.get("mv_ach_known")
+    rb_age_t = obs.get("mv_actual_age")
     sat_t = obs.get("mv_sat")
     same_dim_t = obs["mv_ach_same_dim"]
     w_auth_t = obs["mv_write_auth"]
@@ -396,6 +430,12 @@ def build_v1_events_from_wiring(
         w_auth_j = float(w_auth_t[ep, j].item()) > 0.5
         w_win_j = float(w_win_t[ep, j].item()) > 0.5
         same_dim_j = float(same_dim_t[ep, j].item()) > 0.5
+        rb_age_s = (
+            _age_to_seconds(float(rb_age_t[ep, j].item()), float(dt_s), units)
+            if rb_age_t is not None
+            else 0.0
+        )
+        t_rb_samp = format_iso8601(t_now - timedelta(seconds=rb_age_s))
 
         evs.extend(
             [
@@ -409,6 +449,8 @@ def build_v1_events_from_wiring(
         )
 
         # Same-dimension execution readback ONLY (never cross-dimensional valve position on an SP channel!)
+        # Preserve the true physical observation age (`sampled_at = t_now - rb_age_s`, `available_at = ts_iso`)
+        # so held/stale/delayed readbacks are NEVER refreshed with the suggestion timestamp.
         if (
             same_dim_j
             and wp_ach_t is not None
@@ -419,7 +461,7 @@ def build_v1_events_from_wiring(
                 {
                     "signal": f"{mname}.actual",
                     "value": float(wp_ach_t[ep, j].item()),
-                    "sampled_at": ts_iso,
+                    "sampled_at": t_rb_samp,
                     "available_at": ts_iso,
                     "quality": "good",
                 }
@@ -429,13 +471,13 @@ def build_v1_events_from_wiring(
                     {
                         "signal": f"{mname}.sat",
                         "value": float(sat_t[ep, j].item()),
-                        "sampled_at": ts_iso,
+                        "sampled_at": t_rb_samp,
                         "available_at": ts_iso,
                         "quality": "good",
                     }
                 )
 
-        # Upper-layer SP confirmation readback in write-point engineering coordinates
+        # Upper-layer SP confirmation readback in write-point engineering coordinates (same true sample age)
         if (
             sp_rb_t is not None
             and sp_rb_known_t is not None
@@ -445,7 +487,7 @@ def build_v1_events_from_wiring(
                 {
                     "signal": f"{mname}.sp_readback",
                     "value": float(sp_rb_t[ep, j].item()),
-                    "sampled_at": ts_iso,
+                    "sampled_at": t_rb_samp,
                     "available_at": ts_iso,
                     "quality": "good",
                 }

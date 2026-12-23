@@ -66,14 +66,14 @@ def fedbatch_bio():
     P = Plant('fedbatch_bio', dt=300.0, time_unit=3600.0, substeps=4, refresh=True)
 
     # ---- Manipulated variables (3)
-    F_feed = P.mv('F_feed', 10.0, 140.0, 6.0, 60.0)         # substrate feed rate, L/h
-    Q_air = P.mv('Q_air', 25.0, 280.0, 15.0, Q_AIR_NOM)     # sparged air flow, L/min
-    F_cw = P.mv('F_cw', 25.0, 650.0, 35.0, 250.0)           # cooling water flow, L/h
+    F_feed = P.mv('F_feed', 10.0, 140.0, 6.0, 60.0, unit='L/h')         # substrate feed rate, L/h
+    Q_air = P.mv('Q_air', 25.0, 280.0, 15.0, Q_AIR_NOM, unit='L/min')     # sparged air flow, L/min
+    F_cw = P.mv('F_cw', 25.0, 650.0, 35.0, 250.0, unit='L/h')           # cooling water flow, L/h
 
     # ---- Loads / disturbances (3)
-    S_f = P.load('S_f', 50.0, 38.0, 62.0, measured=True)    # feed glucose conc, g/L
-    F_harv = P.load('F_harv', 60.0, 42.0, 78.0)             # base harvest draw rate, L/h
-    T_cw = P.load('T_cw', 288.15, 282.15, 294.15)           # cooling water inlet temp, K
+    S_f = P.load('S_f', 50.0, 38.0, 62.0, measured=True, unit='g/L')    # feed glucose conc, g/L
+    F_harv = P.load('F_harv', 60.0, 42.0, 78.0, unit='L/h')             # base harvest draw rate, L/h
+    T_cw = P.load('T_cw', 288.15, 282.15, 294.15, unit='K')           # cooling water inlet temp, K
 
     # ---- Parameters (3)
     mu_max = P.param('mu_max', 0.45, 0.36, 0.54)            # max specific growth rate, 1/h
@@ -132,13 +132,13 @@ def fedbatch_bio():
     # ---- Outputs & safety interlocks
     T_C = T - 273.15
     P.out('S', S, range=(0.05, 4.5), band=0.05, track=True, target=(0.20, 1.50),
-          lo=0.08, hi=2.80)
+          lo=0.08, hi=2.80, unit='g/L')
     P.out('DO', C, range=(0.5, 7.5), band=0.15, track=True, target=(2.5, 5.5),
-          lo=1.5, hi=7.0, trip=(0.40, INF))
+          lo=1.5, hi=7.0, trip=(0.40, INF), unit='mg/L')
     P.out('T_C', T_C, range=(22.0, 40.0), band=0.3, track=True, target=(27.5, 33.5),
-          lo=24.0, hi=36.0, trip=(18.0, 41.0))
-    P.out('V', V, range=(200.0, 950.0), band=15.0, lo=280.0, hi=850.0, trip=(150.0, 960.0))
-    P.out('X', X, range=(2.0, 40.0), band=0.5, lo=5.0)
-    P.out('P', Pr, range=(1.0, 25.0), band=0.3)
-    P.out('S_f', S_f, range=(35.0, 65.0), band=1.0, dv=True)
+          lo=24.0, hi=36.0, trip=(18.0, 41.0), unit='degC')
+    P.out('V', V, range=(200.0, 950.0), band=15.0, lo=280.0, hi=850.0, trip=(150.0, 960.0), unit='L')
+    P.out('X', X, range=(2.0, 40.0), band=0.5, lo=5.0, unit='g/L')
+    P.out('P', Pr, range=(1.0, 25.0), band=0.3, unit='g/L')
+    P.out('S_f', S_f, range=(35.0, 65.0), band=1.0, dv=True, unit='g/L')
     return P

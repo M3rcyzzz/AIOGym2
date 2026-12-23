@@ -340,32 +340,38 @@ class Plant:
         )
         return E(self.g, self.g.leaf("x", len(self.xs) - 1))
 
-    def mv(self, name, lo, hi, slew, nom=None):
-        """A manipulated input in physical units: range, largest move per decision, nominal value."""
-        self.ws.append(
-            dict(
-                name=name,
-                kind="mv",
-                lo=float(lo),
-                hi=float(hi),
-                slew=float(slew),
-                nom=float((lo + hi) / 2 if nom is None else nom),
-            )
+    def mv(self, name, lo, hi, slew, nom=None, unit="", **meta):
+        """A manipulated input in physical units: range, largest move per decision, nominal value, optional unit & port metadata."""
+        entry = dict(
+            name=name,
+            kind="mv",
+            lo=float(lo),
+            hi=float(hi),
+            slew=float(slew),
+            nom=float((lo + hi) / 2 if nom is None else nom),
         )
+        if unit:
+            entry["unit"] = str(unit)
+        if meta:
+            entry.update(meta)
+        self.ws.append(entry)
         return E(self.g, self.g.leaf("w", len(self.ws) - 1))
 
-    def load(self, name, nom, lo, hi, measured=False):
-        """A load (disturbance) input: nominal value and range."""
-        self.ws.append(
-            dict(
-                name=name,
-                kind="load",
-                lo=float(lo),
-                hi=float(hi),
-                nom=float(nom),
-                measured=bool(measured),
-            )
+    def load(self, name, nom, lo, hi, measured=False, unit="", **meta):
+        """A load (disturbance) input: nominal value, range, and optional physical unit."""
+        entry = dict(
+            name=name,
+            kind="load",
+            lo=float(lo),
+            hi=float(hi),
+            nom=float(nom),
+            measured=bool(measured),
         )
+        if unit:
+            entry["unit"] = str(unit)
+        if meta:
+            entry.update(meta)
+        self.ws.append(entry)
         return E(self.g, self.g.leaf("w", len(self.ws) - 1))
 
     def param(self, name, nom, lo=None, hi=None, event=True):

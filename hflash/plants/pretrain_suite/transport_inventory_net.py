@@ -33,18 +33,18 @@ def transport_inventory_net() -> Plant:
     P = Plant("transport_inventory_net", dt=15.0, time_unit=60.0, substeps=4, refresh=True)
 
     # ---- Manipulated variables (8)
-    F_in1 = P.mv("F_in1", 0.15, 1.00, 0.08, 0.56)      # feed train 1 valve (high-conc stream)
-    F_in2 = P.mv("F_in2", 0.15, 1.00, 0.08, 0.54)      # feed train 2 valve (low-conc stream)
-    u_xfr = P.mv("u_xfr", -0.80, 0.80, 0.12, 0.05)     # inter-tank transfer pump/valve (tank1 -> tank2)
-    u_rec = P.mv("u_rec", 0.05, 0.90, 0.07, 0.30)      # downstream recycle return valve
-    u_bst = P.mv("u_bst", 0.25, 1.00, 0.08, 0.60)      # shared pipeline booster pump speed
-    F_del1 = P.mv("F_del1", 0.15, 1.00, 0.08, 0.55)    # delivery customer branch 1 valve
-    F_del2 = P.mv("F_del2", 0.15, 1.00, 0.08, 0.52)    # delivery customer branch 2 valve
-    u_trim = P.mv("u_trim", 0.02, 0.95, 0.09, 0.42)    # outlet quality trim injection valve
+    F_in1 = P.mv("F_in1", 0.15, 1.00, 0.08, 0.56, unit="frac")      # feed train 1 valve (high-conc stream)
+    F_in2 = P.mv("F_in2", 0.15, 1.00, 0.08, 0.54, unit="frac")      # feed train 2 valve (low-conc stream)
+    u_xfr = P.mv("u_xfr", -0.80, 0.80, 0.12, 0.05, unit="frac")     # inter-tank transfer pump/valve (tank1 -> tank2)
+    u_rec = P.mv("u_rec", 0.05, 0.90, 0.07, 0.30, unit="frac")      # downstream recycle return valve
+    u_bst = P.mv("u_bst", 0.25, 1.00, 0.08, 0.60, unit="frac")      # shared pipeline booster pump speed
+    F_del1 = P.mv("F_del1", 0.15, 1.00, 0.08, 0.55, unit="frac")    # delivery customer branch 1 valve
+    F_del2 = P.mv("F_del2", 0.15, 1.00, 0.08, 0.52, unit="frac")    # delivery customer branch 2 valve
+    u_trim = P.mv("u_trim", 0.02, 0.95, 0.09, 0.42, unit="frac")    # outlet quality trim injection valve
 
     # ---- Loads / disturbances (2: shared upstream feed header pressure [measured] & feed conc shift)
-    P_feed = P.load("P_feed", 1.00, 0.65, 1.35, measured=True)  # upstream feed header pressure factor
-    c_f1 = P.load("c_f1", 0.78, 0.66, 0.88)                     # feed 1 solute mass fraction
+    P_feed = P.load("P_feed", 1.00, 0.65, 1.35, measured=True, unit="1")  # upstream feed header pressure factor
+    c_f1 = P.load("c_f1", 0.78, 0.66, 0.88, unit="frac")                     # feed 1 solute mass fraction
 
     # ---- Equipment parameters (2)
     k_pipe = P.param("k_pipe", 1.00, 0.80, 1.18)                # pipeline hydraulic conductance mult
@@ -143,18 +143,18 @@ def transport_inventory_net() -> Plant:
     P.der(P_del, (p_del_eq - P_del) / 0.75)
 
     # ---- Tracked CVs (8, full-rank paired with all 8 MVs)
-    P.out("L_1", L_1, range=(0.15, 0.90), band=0.06, track=True, target=(0.30, 0.75), lo=0.20, hi=0.84, trip=(0.08, 0.94))
-    P.out("L_2", L_2, range=(0.15, 0.90), band=0.06, track=True, target=(0.30, 0.75), lo=0.20, hi=0.84, trip=(0.08, 0.94))
-    P.out("Q_xfr", q_xfr, range=(-0.30, 0.30), band=0.03, track=True, target=(-0.12, 0.14), lo=-0.24, hi=0.24)
-    P.out("Q_rec", q_rec, range=(0.01, 0.40), band=0.025, track=True, target=(0.03, 0.18), lo=0.01, hi=0.30)
-    P.out("P_del", P_del, range=(0.80, 5.50), band=0.25, track=True, target=(1.40, 3.60), lo=1.10, hi=4.80, trip=(0.55, 6.20))
-    P.out("Q_del1", q_del1, range=(0.08, 0.95), band=0.04, track=True, target=(0.24, 0.62), lo=0.12, hi=0.85)
-    P.out("Q_del2", q_del2, range=(0.08, 0.95), band=0.04, track=True, target=(0.22, 0.60), lo=0.12, hi=0.85)
-    P.out("C_out", C_out, range=(0.25, 0.85), band=0.03, track=True, target=(0.44, 0.72), lo=0.35, hi=0.80, trip=(0.22, 0.88))
+    P.out("L_1", L_1, range=(0.15, 0.90), band=0.06, track=True, target=(0.30, 0.75), lo=0.20, hi=0.84, trip=(0.08, 0.94), unit="frac")
+    P.out("L_2", L_2, range=(0.15, 0.90), band=0.06, track=True, target=(0.30, 0.75), lo=0.20, hi=0.84, trip=(0.08, 0.94), unit="frac")
+    P.out("Q_xfr", q_xfr, range=(-0.30, 0.30), band=0.03, track=True, target=(-0.12, 0.14), lo=-0.24, hi=0.24, unit="m3/min")
+    P.out("Q_rec", q_rec, range=(0.01, 0.40), band=0.025, track=True, target=(0.03, 0.18), lo=0.01, hi=0.30, unit="m3/min")
+    P.out("P_del", P_del, range=(0.80, 5.50), band=0.25, track=True, target=(1.40, 3.60), lo=1.10, hi=4.80, trip=(0.55, 6.20), unit="bar")
+    P.out("Q_del1", q_del1, range=(0.08, 0.95), band=0.04, track=True, target=(0.24, 0.62), lo=0.12, hi=0.85, unit="m3/min")
+    P.out("Q_del2", q_del2, range=(0.08, 0.95), band=0.04, track=True, target=(0.22, 0.60), lo=0.12, hi=0.85, unit="m3/min")
+    P.out("C_out", C_out, range=(0.25, 0.85), band=0.03, track=True, target=(0.44, 0.72), lo=0.35, hi=0.80, trip=(0.22, 0.88), unit="frac")
 
     # ---- Zone CVs with physical interlocks + measured disturbance
-    P.out("L_3", L_3, range=(0.15, 0.90), band=0.06, lo=0.20, hi=0.84, trip=(0.08, 0.94))
-    P.out("F_pipe", F_pipe, range=(0.20, 2.20), band=0.12, lo=0.30, hi=1.80, trip=(0.14, 2.40))
-    P.out("C_1", C_1, range=(0.20, 0.90), band=0.05, lo=0.28, hi=0.86)
-    P.out("P_feed_m", P_feed, range=(0.55, 1.45), band=0.10, dv=True)
+    P.out("L_3", L_3, range=(0.15, 0.90), band=0.06, lo=0.20, hi=0.84, trip=(0.08, 0.94), unit="frac")
+    P.out("F_pipe", F_pipe, range=(0.20, 2.20), band=0.12, lo=0.30, hi=1.80, trip=(0.14, 2.40), unit="m3/min")
+    P.out("C_1", C_1, range=(0.20, 0.90), band=0.05, lo=0.28, hi=0.86, unit="frac")
+    P.out("P_feed_m", P_feed, range=(0.55, 1.45), band=0.10, dv=True, unit="1")
     return P

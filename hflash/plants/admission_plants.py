@@ -76,7 +76,7 @@ def build_vapor_recomp_flash(
     u_reboil = P.mv("u_reboil", 0.15, 0.95, 0.08, 0.50)
 
     # Measured & unmeasured disturbances + equipment parameters
-    F_in = P.load("F_in", 10.0, 7.0, 13.0, measured=True)
+    F_in = P.load("F_in", 10.0, 7.0, 13.0, measured=True, unit="t/h")
     z_feed = P.load("z_feed", 0.50, 0.40, 0.60)
     ua_eff = P.param("ua_eff", 1.0, 0.84, 1.16)
     comp_eff = P.param("comp_eff", 1.0, 0.86, 1.14)
@@ -218,7 +218,7 @@ def build_split_range_absorber(
     u_gas = P.mv("u_gas", 0.15, 0.95, 0.08, 0.55)
 
     # Measured & unmeasured disturbances + mass-transfer parameter
-    C_gas_in = P.load("C_gas_in", 12.0, 8.0, 16.0, measured=True)
+    C_gas_in = P.load("C_gas_in", 12.0, 8.0, 16.0, measured=True, unit="mol%")
     T_solv = P.load("T_solv", 35.0, 28.0, 42.0)
     k_mass = P.param("k_mass", 1.0, 0.84, 1.16)
 
@@ -318,7 +318,7 @@ def build_admission_single_loop(
     P = Plant("admission_single_loop", dt=10.0, time_unit=1.0, substeps=n_sub, refresh=True)
 
     u_valve = P.mv("u_valve", 0.05, 0.95, 0.10, 0.50)
-    d_load = P.load("d_load", 0.0, -1.0, 1.0, measured=True)
+    d_load = P.load("d_load", 0.0, -1.0, 1.0, measured=True, unit="dimensionless")
     k_proc = P.param("k_proc", 1.0, 0.85, 1.15)
 
     y_slow = P.state("y_slow", 50.0, lo=0.0, hi=100.0, scale=15.0)
@@ -335,7 +335,7 @@ def build_admission_single_loop(
 
     P.out("y_pv", y_pv, range=(20.0, 80.0), band=1.5, track=True, target=(38.0, 62.0), lo=26.0, hi=74.0, trip=(12.0, 88.0), unit="%")
     P.out("u_headroom", u_headroom, range=(-10.0, 90.0), band=2.0, lo=5.0, hi=85.0, unit="%")
-    P.out("d_load_m", d_load, range=(-1.5, 1.5), band=0.2, dv=True, unit="eu")
+    P.out("d_load_m", d_load, range=(-1.5, 1.5), band=0.2, dv=True, unit="dimensionless")
 
     P.ws[0].update(
         unit="frac",
