@@ -99,15 +99,19 @@ from aio.m5_search.horizon_adapt import compute_causal_delay_horizon
 from aio.m5_search.replay_reanalyze import (
     ChunkForwardGroup,
     PreparedPrefixGroup,
+    ReanalyzeResult,
     SearchReplayBuffer,
     SearchReplayItem,
     _slice_obs_v2_time,
+    can_pre_freeze_snapshot,
+    compute_top2_margin_rel,
     forward_items_chunk_with_prefix_grad,
     forward_items_with_prefix_grad,
     invoke_search_at_fork,
     m5_state_to_cpu,
     obs_v2_state_to,
     obs_v2_step_to_cpu,
+    pre_freeze_snapshot_batch,
     prepare_obs_prefix_groups,
     select_m5_state_unit_cpu,
     select_obs_v2_state,
@@ -368,6 +372,9 @@ class SearchDistillConfig:
     reanalyze_every: int = 10
     reanalyze_batch_size: int = 24
     reanalyze_min_age: int = 3
+    targeted_reanalyze: bool = False
+    reanalyze_audit_frac: float = 0.20
+    reanalyze_adaptive_cadence: bool = False
     priority_floor: float = 0.25
 
     # Improvement-Weighted Self-Distillation + TwoHot Value Loss + EMA Trust Region
@@ -431,6 +438,8 @@ class SearchDistillConfig:
             raise ValueError(f"replay_capacity must be >= 1, got {self.replay_capacity!r}")
         if not (0.0 <= float(self.reanalyze_store_frac) <= 1.0):
             raise ValueError(f"reanalyze_store_frac must be in [0, 1], got {self.reanalyze_store_frac!r}")
+        if not (0.0 <= float(self.reanalyze_audit_frac) <= 1.0):
+            raise ValueError(f"reanalyze_audit_frac must be in [0, 1], got {self.reanalyze_audit_frac!r}")
         if int(self.cuda_empty_cache_every) < 0:
             raise ValueError(
                 f"cuda_empty_cache_every must be >= 0, got {self.cuda_empty_cache_every!r}"
@@ -1487,6 +1496,9 @@ class M5SearchDistillEngine:
         self._last_fresh_items: list[SearchReplayItem] = []
         self._long_slots_opened: int = 0
         self._total_slots_opened: int = 0
+        self._reanalyze_cadence_level: int = 0
+        self._reanalyze_low_change_streak: int = 0
+        self._last_reanalyze_step: int = 0
 
     def _trainable_params(self) -> list[torch.nn.Parameter]:
         """Collect trainable parameters of online `policy` and `value_head` (excluding frozen EMA)."""
@@ -1575,6 +1587,9 @@ class M5SearchDistillEngine:
         self._next_episode_ticket_idx = int(ck.get("next_episode_ticket_idx", self.start_step))
         self._long_slots_opened = int(ck.get("long_slots_opened", 0))
         self._total_slots_opened = int(ck.get("total_slots_opened", 0))
+        self._reanalyze_cadence_level = int(ck.get("reanalyze_cadence_level", 0))
+        self._reanalyze_low_change_streak = int(ck.get("reanalyze_low_change_streak", 0))
+        self._last_reanalyze_step = int(ck.get("last_reanalyze_step", 0))
 
     def save_checkpoint(self, completed_step: int) -> None:
         """Save resumable `last.pt`, clean deploy `actor.pt`, and `coverage_ledger.json`."""
@@ -1606,6 +1621,9 @@ class M5SearchDistillEngine:
                 "next_episode_ticket_idx": int(self._next_episode_ticket_idx),
                 "long_slots_opened": int(self._long_slots_opened),
                 "total_slots_opened": int(self._total_slots_opened),
+                "reanalyze_cadence_level": int(self._reanalyze_cadence_level),
+                "reanalyze_low_change_streak": int(self._reanalyze_low_change_streak),
+                "last_reanalyze_step": int(self._last_reanalyze_step),
             },
         )
         write_text_atomic(
@@ -2065,6 +2083,28 @@ class M5SearchDistillEngine:
                         best_q_list = res.best_q.detach().to(device="cpu", dtype=torch.float32).tolist()
                         improv_list = res.improvement_over_orig.detach().to(device="cpu", dtype=torch.float32).tolist()
                         bent_list = res.belief_entropy.detach().to(device="cpu", dtype=torch.float32).tolist()
+                        top2_margin_list = compute_top2_margin_rel(
+                            res, orig_scale_floor=float(cfg.orig_scale_floor)
+                        )
+                        res_cand_surv = getattr(res, "cand_survived", None)
+                        res_best_idx = getattr(res, "best_idx", None)
+                        n_alive_cur = len(alive_list)
+                        if (
+                            isinstance(res_cand_surv, torch.Tensor)
+                            and isinstance(res_best_idx, torch.Tensor)
+                            and res_cand_surv.ndim == 2
+                            and int(res_cand_surv.shape[0]) == n_alive_cur
+                            and int(res_best_idx.numel()) == n_alive_cur
+                        ):
+                            cs_cpu_f = res_cand_surv.detach().to(device="cpu", dtype=torch.bool)
+                            bi_cpu_f = res_best_idx.detach().to(device="cpu", dtype=torch.long).reshape(n_alive_cur)
+                            k_cs_f = int(cs_cpu_f.shape[1])
+                            bi_safe_f = bi_cpu_f.clamp(0, max(0, k_cs_f - 1))
+                            best_surv_list = [
+                                bool(cs_cpu_f[j, int(bi_safe_f[j].item())].item()) for j in range(n_alive_cur)
+                            ]
+                        else:
+                            best_surv_list = [True] * n_alive_cur
 
                         res_stats = getattr(res, "stats", None) or {}
                         h_eff_vals.append(float(res_stats.get("h_roll_eff", h_roll_ep)))
@@ -2120,18 +2160,15 @@ class M5SearchDistillEngine:
                             pb_u: Optional[ProcessBatch] = None
                             ss_u: Optional[SimState] = None
                             os_u: Optional[ObsV2State] = None
+                            item_is_pre_frozen = False
                             if store_snap:
-                                if p_act_cpu is None:
-                                    p_act_cpu = p_act_dev.detach().to(device="cpu", dtype=torch.float32)
-                                    p_y_cpu = p_y_dev.detach().to(device="cpu", dtype=torch.float32)
-                                    p_v_cpu = p_v_dev.detach().to(device="cpu", dtype=torch.bool)
                                 if batch_cpu_cache is None:
                                     batch_cpu_cache = batch.to("cpu")
                                 if sim_state_cpu is None:
                                     sim_state_cpu = state.to("cpu")
                                 if obs_state_pre_cpu is None and obs_state_pre is not None:
                                     obs_state_pre_cpu = obs_v2_state_to(obs_state_pre, "cpu")
-                                pb_u = batch_cpu_cache.select_units([orig_u])
+                                pb_u_raw = batch_cpu_cache.select_units([orig_u])
                                 ss_u = sim_state_cpu.select_units([orig_u])
                                 os_u = (
                                     select_obs_v2_state(obs_state_pre_cpu, orig_u, device="cpu")
@@ -2139,10 +2176,29 @@ class M5SearchDistillEngine:
                                     else None
                                 )
                                 n_snapshots_stored += 1
-                                assert p_act_cpu is not None and p_y_cpu is not None and p_v_cpu is not None
-                                item_p_act = p_act_cpu[loc_i].clone()
-                                item_p_y = p_y_cpu[loc_i].clone()
-                                item_p_v = p_v_cpu[loc_i].clone()
+                                if can_pre_freeze_snapshot(
+                                    pb_u_raw,
+                                    k_sim,
+                                    wired=is_wired,
+                                    prior_mode=tkt.prior_mode,
+                                    unpaired_obs=unpaired_obs,
+                                    prior=prior_cpu[orig_u],
+                                ):
+                                    pb_u = pre_freeze_snapshot_batch(pb_u_raw, k_sim)
+                                    item_is_pre_frozen = True
+                                    item_p_act = empty_p_act_cpu
+                                    item_p_y = empty_p_y_cpu
+                                    item_p_v = empty_p_v_cpu
+                                else:
+                                    pb_u = pb_u_raw
+                                    if p_act_cpu is None:
+                                        p_act_cpu = p_act_dev.detach().to(device="cpu", dtype=torch.float32)
+                                        p_y_cpu = p_y_dev.detach().to(device="cpu", dtype=torch.float32)
+                                        p_v_cpu = p_v_dev.detach().to(device="cpu", dtype=torch.bool)
+                                    assert p_act_cpu is not None and p_y_cpu is not None and p_v_cpu is not None
+                                    item_p_act = p_act_cpu[loc_i].clone()
+                                    item_p_y = p_y_cpu[loc_i].clone()
+                                    item_p_v = p_v_cpu[loc_i].clone()
                             else:
                                 item_p_act = empty_p_act_cpu
                                 item_p_y = empty_p_y_cpu
@@ -2222,6 +2278,9 @@ class M5SearchDistillEngine:
                                 chunk_value_targets=u_chunk_val,
                                 chunk_valid_mask=u_chunk_valid,
                                 chunk_len=u_chunk_len,
+                                is_pre_frozen=item_is_pre_frozen,
+                                top2_margin_rel=float(top2_margin_list[loc_i]) if loc_i < len(top2_margin_list) else 1.0,
+                                best_survived=bool(best_surv_list[loc_i]),
                                 copy_obs=False,
                             )
                             self.replay_buffer.add(item)
@@ -2822,51 +2881,124 @@ class M5SearchDistillEngine:
         }
 
     # ------------------------------------------------------------------
-    # Phase 3: Periodic Reanalyze
+    # Phase 3: Periodic / Targeted Reanalyze
     # ------------------------------------------------------------------
-    def maybe_reanalyze(self, completed_step: int) -> dict[str, Any]:
+    @property
+    def effective_reanalyze_every(self) -> int:
+        base = int(self.cfg.reanalyze_every)
+        if base <= 0 or (not bool(getattr(self.cfg, "reanalyze_adaptive_cadence", False))):
+            return base
+        lvl = max(0, min(2, int(self._reanalyze_cadence_level)))
+        if lvl == 0:
+            return base
+        if lvl == 1:
+            return max(1, int(1.6 * base))
+        return max(1, int(2.4 * base))
+
+    def _update_reanalyze_cadence(self, change_rate: float) -> None:
+        if not bool(getattr(self.cfg, "reanalyze_adaptive_cadence", False)):
+            return
+        rate = float(change_rate)
+        if not math.isfinite(rate):
+            return
+        if rate >= 0.25:
+            self._reanalyze_cadence_level = 0
+            self._reanalyze_low_change_streak = 0
+        elif rate < 0.10:
+            self._reanalyze_low_change_streak += 1
+            if self._reanalyze_low_change_streak >= 3:
+                self._reanalyze_cadence_level = min(2, self._reanalyze_cadence_level + 1)
+                self._reanalyze_low_change_streak = 0
+        else:
+            self._reanalyze_low_change_streak = 0
+
+    def maybe_reanalyze(self, completed_step: int) -> ReanalyzeResult:
         cfg = self.cfg
-        if (
-            int(cfg.reanalyze_every) <= 0
-            or (completed_step % int(cfg.reanalyze_every) != 0)
-            or len(self.replay_buffer) == 0
-        ):
-            return {
-                "reanalyze_n": 0,
-                "reanalyze_mean_improv": 0.0,
-                "reanalyze_improved_frac": 0.0,
-                "reanalyze_mean_q_delta": 0.0,
-            }
-        stale_groups = self.replay_buffer.select_for_reanalyze(
-            int(cfg.reanalyze_batch_size),
-            current_iter=completed_step,
-            min_age=int(cfg.reanalyze_min_age),
-        )
-        if not stale_groups:
-            return {
-                "reanalyze_n": 0,
-                "reanalyze_mean_improv": 0.0,
-                "reanalyze_improved_frac": 0.0,
-                "reanalyze_mean_q_delta": 0.0,
-            }
+        base_every = int(cfg.reanalyze_every)
+        eff_every = self.effective_reanalyze_every
+        if base_every <= 0 or len(self.replay_buffer) == 0:
+            return ReanalyzeResult(reanalyze_effective_every=eff_every)
+
+        if bool(getattr(cfg, "reanalyze_adaptive_cadence", False)):
+            if self._last_reanalyze_step > 0:
+                due = (int(completed_step) - int(self._last_reanalyze_step)) >= eff_every
+            else:
+                due = (int(completed_step) > 0) and (int(completed_step) % eff_every == 0)
+        else:
+            due = (int(completed_step) % base_every) == 0
+        if not due:
+            return ReanalyzeResult(reanalyze_effective_every=eff_every)
+
         bw = _call_bootstrap_weight(self.wrapper, self._recent_val_ce, float(cfg.max_bootstrap_weight))
         re_seed = int(_mix_hash(cfg.seed, completed_step, "reanalyze") & 0x7FFFFFFF)
         use_ema_collect = bool(getattr(cfg, "collect_with_ema", False))
         re_policy = self.ema_policy if use_ema_collect else self.wrapper.policy
-        res_re = self.replay_buffer.reanalyze_items(
-            stale_groups,
-            policy=re_policy,
-            value_head=getattr(self.wrapper, "value_head", None),
-            search_fn=self.search_fn,
-            search_cfg=self.search_cfg,
-            device=self.device,
-            seed=re_seed,
-            current_iter=completed_step,
-            bootstrap_weight=bw,
-            use_bf16=self.use_bf16,
-        )
+        val_head = getattr(self.wrapper, "value_head", None)
+
+        if bool(getattr(cfg, "targeted_reanalyze", False)):
+            sel = self.replay_buffer.select_targeted_for_reanalyze(
+                int(cfg.reanalyze_batch_size),
+                current_iter=completed_step,
+                policy=re_policy,
+                value_head=val_head,
+                device=self.device,
+                min_age=int(cfg.reanalyze_min_age),
+                audit_frac=float(getattr(cfg, "reanalyze_audit_frac", 0.20)),
+                use_bf16=self.use_bf16,
+                rng=re_seed,
+            )
+            if not sel.selected_items:
+                if use_ema_collect and (self.ema_policy is not self.wrapper.policy):
+                    self.ema_policy.eval()
+                return ReanalyzeResult(reanalyze_effective_every=eff_every)
+            res_re = self.replay_buffer.reanalyze_items(
+                sel.selected_items,
+                policy=re_policy,
+                value_head=val_head,
+                search_fn=self.search_fn,
+                search_cfg=self.search_cfg,
+                device=self.device,
+                seed=re_seed,
+                current_iter=completed_step,
+                bootstrap_weight=bw,
+                use_bf16=self.use_bf16,
+                cached_m5_states=sel.cached_m5_states,
+                item_roles=sel.item_roles,
+            )
+        else:
+            stale_groups = self.replay_buffer.select_for_reanalyze(
+                int(cfg.reanalyze_batch_size),
+                current_iter=completed_step,
+                min_age=int(cfg.reanalyze_min_age),
+            )
+            if not stale_groups:
+                return ReanalyzeResult(reanalyze_effective_every=eff_every)
+            res_re = self.replay_buffer.reanalyze_items(
+                stale_groups,
+                policy=re_policy,
+                value_head=val_head,
+                search_fn=self.search_fn,
+                search_cfg=self.search_cfg,
+                device=self.device,
+                seed=re_seed,
+                current_iter=completed_step,
+                bootstrap_weight=bw,
+                use_bf16=self.use_bf16,
+            )
+
         if use_ema_collect and (self.ema_policy is not self.wrapper.policy):
             self.ema_policy.eval()
+
+        if int(res_re["reanalyze_n"]) > 0:
+            self._last_reanalyze_step = int(completed_step)
+            if bool(getattr(cfg, "reanalyze_adaptive_cadence", False)):
+                rate_for_cadence = (
+                    float(res_re["reanalyze_tgt_change_rate"])
+                    if int(res_re["reanalyze_tgt_n"]) > 0
+                    else float(res_re["reanalyze_change_rate"])
+                )
+                self._update_reanalyze_cadence(rate_for_cadence)
+        res_re["reanalyze_effective_every"] = int(self.effective_reanalyze_every)
         return res_re
 
     # ------------------------------------------------------------------
@@ -3032,6 +3164,15 @@ class M5SearchDistillEngine:
                         "reanalyze_improv": float(re_stats["reanalyze_mean_improv"]),
                         "reanalyze_n": int(re_stats["reanalyze_n"]),
                         "reanalyze_improved_frac": float(re_stats["reanalyze_improved_frac"]),
+                        "reanalyze_tgt_change_rate": float(re_stats.get("reanalyze_tgt_change_rate", 0.0)),
+                        "reanalyze_audit_change_rate": float(re_stats.get("reanalyze_audit_change_rate", 0.0)),
+                        "reanalyze_targeting_lift": float(re_stats.get("reanalyze_targeting_lift", 0.0)),
+                        "reanalyze_tgt_improv": float(re_stats.get("reanalyze_tgt_improv", 0.0)),
+                        "reanalyze_audit_improv": float(re_stats.get("reanalyze_audit_improv", 0.0)),
+                        "reanalyze_subgroups_count": int(re_stats.get("reanalyze_subgroups_count", 0)),
+                        "reanalyze_effective_every": int(
+                            re_stats.get("reanalyze_effective_every", self.effective_reanalyze_every)
+                        ),
                         "step_s": round(step_s, 4),
                         "peak_vram_gb": round(peak_vram_gb, 3),
                         "elapsed_s": round(time.perf_counter() - t_run_start, 3),

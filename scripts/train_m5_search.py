@@ -389,6 +389,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--reanalyze-every", type=int, default=10, help="Periodic Reanalyze cadence in iterations (0 disables)")
     ap.add_argument("--reanalyze-batch", type=int, default=24, help="Number of stale items to Reanalyze per cycle")
     ap.add_argument("--reanalyze-min-age", type=int, default=3, help="Minimum iteration age before item is eligible for Reanalyze")
+    ap.add_argument(
+        "--targeted-reanalyze",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable V4.3 zero-simulator pre-screened decision-flip Targeted Reanalyze + disjoint Random Audit slice (default: False)",
+    )
+    ap.add_argument(
+        "--reanalyze-audit-frac",
+        type=float,
+        default=0.20,
+        help="Disjoint Random Audit fraction of reanalyze-batch for unbiased missed-correction rate telemetry (default: 0.20)",
+    )
+    ap.add_argument(
+        "--reanalyze-adaptive-cadence",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable self-regulating Reanalyze cadence backoff/snap-back based on targeted decision-change rate (default: False)",
+    )
     ap.add_argument("--priority-floor", type=float, default=0.25, help="Floor sampling priority preserving calm/normal states")
 
     # Improvement-weighted self-distillation & optimization
@@ -567,6 +585,9 @@ def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConf
         reanalyze_every=int(args.reanalyze_every),
         reanalyze_batch_size=int(args.reanalyze_batch),
         reanalyze_min_age=int(args.reanalyze_min_age),
+        targeted_reanalyze=bool(getattr(args, "targeted_reanalyze", False)),
+        reanalyze_audit_frac=float(getattr(args, "reanalyze_audit_frac", 0.20)),
+        reanalyze_adaptive_cadence=bool(getattr(args, "reanalyze_adaptive_cadence", False)),
         priority_floor=float(args.priority_floor),
         distill_updates=int(args.distill_updates),
         distill_batch_size=int(args.distill_batch_size),
