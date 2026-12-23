@@ -2069,16 +2069,24 @@ def search_at_fork(
             )
             m_target = max(1, min(dense_chunk_eff, h_roll_eff))
             # STRICT ART. 3 WORLD-BRANCHING GATE:
-            # Units with unresolved POMDP belief entropy (`W >= 2 and H > 0.05`), no genuine improvement,
-            # or non-surviving winner are STRICTLY locked to `M_b = 1` (root tick tau=0 only!).
+            # Units with unresolved POMDP belief entropy (`W >= 2 and H > 0.05`) or non-surviving winner
+            # are STRICTLY locked to `M_b = 1` (root tick tau=0 only!).
+            # Active-improvement forks AND calm-hold confirmations (`best_idx == 1` hold winner, or
+            # `best_idx == 0` calm low-cost confirmation with `orig_q <= 1.0 & best_q <= orig_q + 1e-6`)
+            # receive equal dense-chunk supervision (`M_b = min(dense_chunk_eff, h_roll_eff, best_sticks_b)`).
             blind_chunk_gate = (w_cnt >= 2) & (belief_entropy.to(device=dev) > 0.05)
-            allow_chunk = (~blind_chunk_gate) & genuine_improve & best_surv
+            is_hold_win = best_idx == 1
+            is_calm_confirm = (best_idx == 0) & (orig_q_64 <= 1.0) & (best_q_64 <= orig_q_64 + 1e-6)
+            allow_chunk = (~blind_chunk_gate) & best_surv & (genuine_improve | is_hold_win | is_calm_confirm)
             best_exec_b = cand_exec_len[ar_b, best_idx]
             best_sticks_b = cand_sticks[ar_b, best_idx]
-            raw_m_b = torch.minimum(
-                torch.full_like(best_exec_b, m_target),
-                torch.minimum(best_exec_b, best_sticks_b),
-            ).clamp_min(1)
+            m_target_t = torch.full_like(best_exec_b, m_target)
+            eff_chunk_cap_b = torch.where(
+                is_hold_win | is_calm_confirm,
+                m_target_t,
+                torch.minimum(m_target_t, best_exec_b),
+            )
+            raw_m_b = torch.minimum(eff_chunk_cap_b, best_sticks_b).clamp_min(1)
             m_b = torch.where(allow_chunk, raw_m_b, torch.ones_like(raw_m_b))
             mean_chunk_len = float(m_b.to(torch.float64).mean().item())
 

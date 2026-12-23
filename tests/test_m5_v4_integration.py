@@ -37,6 +37,7 @@ Verifies all 7 mandatory V4 integration contracts:
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import math
 from pathlib import Path
@@ -852,8 +853,20 @@ def test_7_end_to_end_v4_flagship_smoke_train_eval_deploy_and_resume(
 ) -> None:
     import aio.m5_search.engine as eng_mod
 
-    # 7A. Verify CLI `--v4-flagship` preset AND explicit flag override semantics
+    # 7A. Verify CLI `--v4-flagship` V4.1 preset, legacy defaults, AND explicit flag override semantics
     ap = build_arg_parser()
+    cfg_leg = args_to_search_distill_config(ap.parse_args([]))
+    assert cfg_leg.collect_with_ema is False
+    assert cfg_leg.ema_step_per_iter is False
+    assert math.isclose(cfg_leg.policy_age_half_life, 0.0)
+    assert math.isclose(cfg_leg.fresh_mix_frac, 0.0)
+    assert math.isclose(cfg_leg.beta_ema, 0.02)
+    assert cfg_leg.compile_policy is False
+    assert cfg_leg.distill_target_mode == "mixture"
+    assert cfg_leg.dense_chunk_len == 1
+    assert cfg_leg.stream_segments == 1
+    assert math.isclose(cfg_leg.long_stream_prob, 1.0)
+
     cfg_v4 = args_to_search_distill_config(ap.parse_args(["--v4-flagship"]))
     assert cfg_v4.distill_target_mode == "best"
     assert cfg_v4.dense_chunk_len == 8
@@ -861,6 +874,8 @@ def test_7_end_to_end_v4_flagship_smoke_train_eval_deploy_and_resume(
     assert cfg_v4.max_adaptive_horizon == 144
     assert cfg_v4.max_adaptive_diff_horizon == 136
     assert cfg_v4.use_belief_grad_proposal is True
+    assert cfg_v4.diff_grad_horizon == 20
+    assert cfg_v4.diff_policy_continuation is True
     assert cfg_v4.diff_multi_knot is True
     assert cfg_v4.diff_shared_path_steps == 3
     assert cfg_v4.prune_collapsed_worlds is True
@@ -868,33 +883,45 @@ def test_7_end_to_end_v4_flagship_smoke_train_eval_deploy_and_resume(
     assert cfg_v4.fast_fp32_clip is True
     assert cfg_v4.reuse_offset0_state is True
     assert cfg_v4.search_tail_refresh_mult == 2
-    assert cfg_v4.ema_step_per_iter is True
-    assert math.isclose(cfg_v4.policy_age_half_life, 15.0)
+    assert cfg_v4.collect_with_ema is True
+    assert cfg_v4.ema_step_per_iter is False
+    assert math.isclose(cfg_v4.policy_age_half_life, 40.0)
     assert cfg_v4.max_policy_age_iters == 35
-    assert math.isclose(cfg_v4.fresh_mix_frac, 0.4)
+    assert math.isclose(cfg_v4.fresh_mix_frac, 0.0)
+    assert math.isclose(cfg_v4.beta_ema, 0.05)
     assert math.isclose(cfg_v4.long_stream_prob, 0.333)
     assert cfg_v4.stream_segments == 4
     assert cfg_v4.jitter_wired_fork_parity is True
     assert cfg_v4.allow_tf32 is True
-    assert cfg_v4.compile_policy is True
+    assert cfg_v4.compile_policy is False
 
-    # Explicit overrides beat `--v4-flagship` cleanly!
+    # Explicit overrides beat `--v4-flagship` cleanly in both directions!
     cfg_ovr = args_to_search_distill_config(
         ap.parse_args([
             "--v4-flagship",
             "--distill-target-mode", "expected_target",
             "--dense-chunk-len", "4",
-            "--no-compile",
+            "--no-collect-with-ema",
+            "--ema-step-per-iter",
+            "--fresh-mix-frac", "0.25",
+            "--policy-age-half-life", "20.0",
+            "--beta-ema", "0.08",
+            "--compile",
             "--no-adaptive-horizon",
             "--stream-segments", "1",
         ])
     )
     assert cfg_ovr.distill_target_mode == "expected_target"
     assert cfg_ovr.dense_chunk_len == 4
-    assert cfg_ovr.compile_policy is False
+    assert cfg_ovr.collect_with_ema is False
+    assert cfg_ovr.ema_step_per_iter is True
+    assert math.isclose(cfg_ovr.fresh_mix_frac, 0.25)
+    assert math.isclose(cfg_ovr.policy_age_half_life, 20.0)
+    assert math.isclose(cfg_ovr.beta_ema, 0.08)
+    assert cfg_ovr.compile_policy is True
     assert cfg_ovr.adaptive_horizon is False
     assert cfg_ovr.stream_segments == 1
-    assert cfg_ovr.ema_step_per_iter is True  # Un-overridden V4 flags stay enabled!
+    assert cfg_ovr.diff_multi_knot is True  # Un-overridden V4.1 flags stay enabled!
 
     # 7B. End-to-end 3-iteration V4 smoke run (+ 1-iter --resume!) covering linear, wired, long_delay_rhp, mech!
     out_dir = tmp_path / "v4_smoke_run"
@@ -1029,3 +1056,399 @@ def test_7_end_to_end_v4_flagship_smoke_train_eval_deploy_and_resume(
     assert len(metrics_rows_after) == 4
     assert [int(r["step"]) for r in metrics_rows_after] == [1, 2, 3, 4]
     assert math.isfinite(float(metrics_rows_after[-1]["distill_loss"]))
+
+
+# ==============================================================================
+# Test 8: `collect_with_ema` Uses `self.ema_policy` for Rollout, Search & Reanalyze
+# ==============================================================================
+def _zero_action_heads(pol: M5Policy, *, bias: float = 0.0) -> None:
+    with torch.no_grad():
+        pol.mu_head.weight.zero_()
+        pol.mu_head.bias.fill_(float(bias))
+        if hasattr(pol, "act_init_head") and pol.act_init_head is not None:
+            pol.act_init_head.weight.zero_()
+            if pol.act_init_head.bias is not None:
+                pol.act_init_head.bias.zero_()
+        for rs in getattr(pol, "refine_steps", ()):
+            if hasattr(rs, "act_proj") and rs.act_proj is not None:
+                rs.act_proj.weight.zero_()
+                if rs.act_proj.bias is not None:
+                    rs.act_proj.bias.zero_()
+
+
+@pytest.mark.parametrize("collect_with_ema", [True, False])
+def test_8_collect_with_ema_uses_ema_policy_for_rollout_search_and_reanalyze(
+    tmp_path: Path,
+    collect_with_ema: bool,
+) -> None:
+    seen_policies: list[M5Policy] = []
+
+    @functools.wraps(search_at_fork)
+    def _spy_search_fn(policy: M5Policy, batch: Any, *args: Any, **kwargs: Any) -> ForkSearchResult:
+        seen_policies.append(policy)
+        assert not policy.training, "Policy passed to search_at_fork must be in eval() mode!"
+        return search_at_fork(policy, batch, *args, **kwargs)
+
+    cfg = SearchDistillConfig(
+        out_dir=str(tmp_path / f"ema_collect_{collect_with_ema}"),
+        size="tiny",
+        window=16,
+        patch=4,
+        refresh=4,
+        batch_size=2,
+        episode_steps=8,
+        max_prehistory=0,
+        use_work_order=False,
+        use_mother_graph=False,
+        n_candidates=6,
+        macro_len=2,
+        horizon_ticks=8,
+        n_forks_per_ep=1,
+        n_belief_worlds=1,
+        guided_rollout_prob=0.0,
+        collect_with_ema=collect_with_ema,
+        reanalyze_store_frac=1.0,
+        reanalyze_every=1,
+        reanalyze_batch_size=2,
+        reanalyze_min_age=0,
+        replay_capacity=32,
+        device="cpu",
+        seed=8080,
+    )
+    eng = M5SearchDistillEngine(cfg, search_fn=_spy_search_fn)
+    assert eng.ema_policy is not eng.wrapper.policy
+
+    # Diverge online policy from EMA policy cleanly so actions & identities are unmistakably distinct
+    _zero_action_heads(eng.wrapper.policy, bias=0.85)
+    _zero_action_heads(eng.ema_policy, bias=0.0)
+
+    eng.wrapper.policy.train(True)
+    eng.ema_policy.eval()
+
+    tkt = SearchTicket(
+        iter_idx=0,
+        domain="hflash_linear",
+        domain_draw_idx=0,
+        family="standard_v2",
+        shape="12x5",
+        dims=(12, 5, 2, 2),
+        comp_z=None,
+        comp_topology=None,
+        mother_topology=None,
+        prior_mode="full",
+        prehistory_steps=0,
+        prehistory_mode="cold_start",
+        quiet=True,
+        use_work_order=False,
+        batch_size=2,
+        env_seed=80_001,
+        wo_seed=80_101,
+        search_seed=80_201,
+    )
+    eng.collect_search_step(0, ticket=tkt)
+    assert len(seen_policies) == 1
+    expected_pol = eng.ema_policy if collect_with_ema else eng.wrapper.policy
+    assert seen_policies[0] is expected_pol
+    assert eng.wrapper.policy.training is True, "Online policy training mode must be preserved!"
+    assert eng.ema_policy.training is False, "EMA policy must remain strictly in eval() mode!"
+    assert all(p.grad is None for p in eng.ema_policy.parameters())
+
+    # Verify stored cand_actions_t0[:, 0] (a_orig) reflects the exact policy used for collection
+    assert len(eng.replay_buffer) == 2
+    a0_mag = float(eng.replay_buffer.items[0].cand_actions_t0[0].abs().max().item())
+    if collect_with_ema:
+        assert a0_mag < 1e-6, f"Expected EMA exact-zero action, got {a0_mag}"
+    else:
+        assert a0_mag > 0.30, f"Expected online +0.85 action, got {a0_mag}"
+
+    # Verify Reanalyze ALSO uses `self.ema_policy` when `collect_with_ema=True`
+    seen_policies.clear()
+    re_stats = eng.maybe_reanalyze(completed_step=5)
+    assert re_stats["reanalyze_n"] == 2
+    assert len(seen_policies) >= 1
+    assert all(p is expected_pol for p in seen_policies)
+    assert eng.ema_policy.training is False
+    assert all(p.grad is None for p in eng.ema_policy.parameters())
+
+
+# ==============================================================================
+# Test 9: `ticket.quiet=True` Propagates `calm=True` End-to-End (Incl. Streaming & Reanalyze)
+# ==============================================================================
+def test_9_quiet_ticket_propagates_calm_true_end_to_end_including_streaming(tmp_path: Path) -> None:
+    seen_calm: list[bool] = []
+
+    @functools.wraps(search_at_fork)
+    def _spy_search_fn(policy: M5Policy, batch: Any, *args: Any, **kwargs: Any) -> ForkSearchResult:
+        seen_calm.append(bool(kwargs.get("calm", False)))
+        return search_at_fork(policy, batch, *args, **kwargs)
+
+    def _run_quiet_flag(is_quiet: bool) -> tuple[list[bool], list[float], list[bool]]:
+        seen_calm.clear()
+        cfg = SearchDistillConfig(
+            out_dir=str(tmp_path / f"quiet_{is_quiet}"),
+            size="tiny",
+            window=16,
+            patch=4,
+            refresh=4,
+            batch_size=2,
+            episode_steps=8,
+            stream_segments=2,
+            stream_pool_size=1,
+            long_stream_prob=1.0,
+            max_prehistory=4,
+            use_work_order=False,
+            use_mother_graph=False,
+            n_candidates=4,
+            macro_len=2,
+            horizon_ticks=8,
+            n_forks_per_ep=1,
+            n_belief_worlds=1,
+            guided_rollout_prob=0.0,
+            late_segment_guided_prob=0.0,
+            reanalyze_store_frac=1.0,
+            reanalyze_every=1,
+            reanalyze_batch_size=4,
+            reanalyze_min_age=0,
+            replay_capacity=32,
+            device="cpu",
+            seed=9090,
+        )
+        eng = M5SearchDistillEngine(cfg, search_fn=_spy_search_fn)
+        # Exact zero-action policy so a calm equilibrium plant suffers ZERO disturbance & ZERO loss!
+        _zero_action_heads(eng.wrapper.policy, bias=0.0)
+        _zero_action_heads(eng.ema_policy, bias=0.0)
+
+        # Build a batch at exact steady-state equilibrium WITH nonzero noise params (`nw/cn_s/od_s > 0`):
+        # calm=True zeroes stochastic noise/disturbances (exact 0.0 op loss), while calm=False fires them!
+        batch = PR.build(2, seed=91_001, dims=(12, 5, 2, 2), family="standard_v2", device="cpu", nseg=1, quiet=True)
+        batch.c["nw"].fill_(0.08)
+        batch.c["cn_s"].fill_(0.05)
+        batch.c["od_s"].fill_(0.05)
+        batch.c["dact"].fill_(1.0)
+        st0 = hflash_reset(batch, calm=is_quiet)
+
+        tkt = SearchTicket(
+            iter_idx=0,
+            domain="hflash_linear",
+            domain_draw_idx=0,
+            family="standard_v2",
+            shape="12x5",
+            dims=(12, 5, 2, 2),
+            comp_z=None,
+            comp_topology=None,
+            mother_topology=None,
+            prior_mode="full",
+            prehistory_steps=4,
+            prehistory_mode="hold",
+            quiet=is_quiet,
+            use_work_order=False,
+            batch_size=2,
+            env_seed=91_001,
+            wo_seed=91_101,
+            search_seed=91_201,
+        )
+
+        # Segment 0 (prehistory + rollout + park streaming slot)
+        col0 = eng.collect_search_step(0, ticket=tkt, batch_override=(batch, st0, {"wired": False}))
+        assert col0["seg_idx"] == 0
+        assert col0["quiet"] is is_quiet
+        assert eng._stream_pool[0] is not None
+        assert eng._stream_pool[0].quiet is is_quiet
+
+        # Segment 1 (resumed from parked streaming slot)
+        col1 = eng.collect_search_step(1)
+        assert col1["seg_idx"] == 1
+        assert col1["quiet"] is is_quiet
+
+        item_quiets = [it.quiet for it in eng.replay_buffer.items]
+        re_stats = eng.maybe_reanalyze(completed_step=5)
+        assert re_stats["reanalyze_n"] > 0
+        return list(seen_calm), [float(col0["mean_raw_op"]), float(col1["mean_raw_op"])], item_quiets
+
+    calm_true_seen, op_quiet, items_q_true = _run_quiet_flag(True)
+    calm_false_seen, op_noisy, items_q_false = _run_quiet_flag(False)
+
+    assert len(calm_true_seen) >= 3 and all(c is True for c in calm_true_seen), f"Expected all calm=True, got {calm_true_seen}"
+    assert all(q is True for q in items_q_true)
+    assert max(op_quiet) < 1e-7, f"Expected exact zero-disturbance op loss on quiet=True episode, got {op_quiet}"
+
+    assert len(calm_false_seen) >= 3 and all(c is False for c in calm_false_seen)
+    assert all(q is False for q in items_q_false)
+    assert max(op_noisy) > 1e-3, f"Expected nonzero disturbance op loss on quiet=False noisy episode, got {op_noisy}"
+
+
+# ==============================================================================
+# Test 10: Equal M=8 Dense-Chunk Supervision for Calm-Hold Confirmations + Art. 3 Blind Gate
+# ==============================================================================
+def test_10_calm_hold_confirmations_dense_chunks_and_art3_blind_gate() -> None:
+    # Quiet equilibrium plant at exact setpoint (`orig_q == 0.0` under zero action, moving hurts!)
+    b_eq = PR.build(2, seed=101_001, dims=(12, 5, 2, 2), family="standard_v2", device="cpu", nseg=1, quiet=True)
+    st_eq = hflash_reset(b_eq, calm=True)
+
+    cfg_chunk = SearchConfig(
+        n_candidates=16,
+        cem_rounds=1,
+        macro_len=4,
+        horizon_ticks=24,
+        n_belief_worlds=2,
+        dense_chunk_len=8,
+        use_bf16=False,
+        lazy_hist_ring=True,
+        fast_fp32_clip=True,
+        reuse_offset0_state=True,
+    )
+
+    # 10A. `best_idx == 0` calm-hold confirmation (zero policy on equilibrium plant -> orig_q <= 1.0, best_idx == 0)
+    pol_calm = _make_tiny_policy(seed=1001, safe_init=True)
+    _zero_action_heads(pol_calm, bias=0.0)
+    res_confirm = search_at_fork(
+        pol_calm, b_eq, st_eq, fork_tick=0, cfg=cfg_chunk, unpaired_obs=False, search_seed=1001, calm=True, device="cpu"
+    )
+    assert res_confirm.best_idx.tolist() == [0, 0]
+    assert bool((res_confirm.orig_q <= 1.0).all().item())
+    assert res_confirm.chunk_valid_mask is not None
+    assert res_confirm.chunk_actions is not None
+    assert res_confirm.chunk_obs_v2 is not None
+    assert res_confirm.chunk_valid_mask.sum(dim=1).tolist() == [8, 8], (
+        f"Expected M=8 dense chunks for calm-hold confirmation (best_idx==0, orig_q<=1.0), "
+        f"got {res_confirm.chunk_valid_mask.sum(dim=1).tolist()}"
+    )
+    assert len(res_confirm.chunk_obs_v2) == 7
+    assert float(res_confirm.chunk_actions.abs().max().item()) < 1e-6
+
+    # 10B. `best_idx == 1` hold winner (reckless biased policy pushing off equilibrium -> hold slot 1 wins!)
+    pol_push = _make_tiny_policy(seed=1002, safe_init=False)
+    _zero_action_heads(pol_push, bias=0.50)
+    res_hold = search_at_fork(
+        pol_push, b_eq, st_eq, fork_tick=0, cfg=cfg_chunk, unpaired_obs=False, search_seed=1002, calm=True, device="cpu"
+    )
+    assert res_hold.best_idx.tolist() == [1, 1], f"Expected hold winner (best_idx==1), got {res_hold.best_idx.tolist()}"
+    assert res_hold.chunk_valid_mask is not None
+    assert res_hold.chunk_actions is not None
+    assert res_hold.chunk_obs_v2 is not None
+    assert res_hold.chunk_valid_mask.sum(dim=1).tolist() == [8, 8], (
+        f"Expected M=8 dense chunks for hold winner (best_idx==1), got {res_hold.chunk_valid_mask.sum(dim=1).tolist()}"
+    )
+    assert len(res_hold.chunk_obs_v2) == 7
+    assert float(res_hold.chunk_actions.abs().max().item()) < 1e-6
+
+    # 10C. Strict Art. 3 blind-entropy gate: even on quiet equilibrium plant with orig_q==0.0,
+    #      unresolved POMDP entropy (W=2, H > 0.05) MUST strictly lock M_b == 1!
+    res_blind_calm = search_at_fork(
+        pol_calm, b_eq, st_eq, fork_tick=0, cfg=cfg_chunk, unpaired_obs=True, search_seed=1003, calm=True, device="cpu"
+    )
+    assert res_blind_calm.belief_weights.shape[1] == 2
+    assert bool((res_blind_calm.belief_entropy > 0.5).all().item())
+    assert res_blind_calm.chunk_valid_mask is not None
+    assert res_blind_calm.chunk_valid_mask.sum(dim=1).tolist() == [1, 1]
+    assert res_blind_calm.chunk_obs_v2 is not None and len(res_blind_calm.chunk_obs_v2) == 0
+
+    # 10D. Mixed-batch per-unit gate: unit 0 is a high-cost tie (`orig_q >> 1.0`, must stay M_b == 1)
+    #      while unit 1 is a calm confirmation (`orig_q <= 1.0`, gets M_b == 8) in the SAME batch!
+    b_hi = build_dev_diag_batch("dev-linear-12x5", device="cpu", n_units=2)
+    st_hi = hflash_reset(b_hi, calm=True)
+    cfg_hi = SearchConfig(
+        n_candidates=2,  # Only slot 0=orig and slot 1=hold -> both tie with best_idx == 0!
+        cem_rounds=1,
+        macro_len=4,
+        horizon_ticks=24,
+        n_belief_worlds=1,
+        dense_chunk_len=8,
+        use_bf16=False,
+    )
+    res_hi_tie = search_at_fork(
+        pol_calm, b_hi, st_hi, fork_tick=0, cfg=cfg_hi, unpaired_obs=False, search_seed=1004, calm=True, device="cpu"
+    )
+    assert res_hi_tie.best_idx.tolist() == [0, 0]
+    assert float(res_hi_tie.orig_q[0].item()) > 1.0
+    assert float(res_hi_tie.orig_q[1].item()) <= 1.0
+    assert res_hi_tie.chunk_valid_mask is not None
+    assert res_hi_tie.chunk_valid_mask.sum(dim=1).tolist() == [1, 8], (
+        f"Expected [1, 8] for [high-cost tie, calm confirmation] (orig_q={res_hi_tie.orig_q.tolist()}), "
+        f"got {res_hi_tie.chunk_valid_mask.sum(dim=1).tolist()}"
+    )
+
+
+# ==============================================================================
+# Test 11: Single-Application of `policy_age_decay` (Zero Double-Counting!)
+# ==============================================================================
+def test_11_single_application_of_policy_age_decay(tmp_path: Path) -> None:
+    fresh_items = _build_orthogonal_winner_replay_items(n_units=1, prefix_ticks=8, seed=77_001, created_iter=60)
+    stale_items = _build_orthogonal_winner_replay_items(n_units=1, prefix_ticks=8, seed=77_001, created_iter=10)
+    stale_items[0].cand_actions_t0[0] = torch.tensor([-0.60, 0.0, 0.0, 0.0, 0.0])
+
+    # 11A. V4.1 mode (`policy_age_half_life=40.0 > 0`): applied ONCE in distill_update, NOT in sampling priority!
+    cfg_v41 = SearchDistillConfig(
+        out_dir=str(tmp_path / "age_v41"),
+        size="tiny",
+        window=16,
+        patch=4,
+        refresh=4,
+        distill_target_mode="best",
+        policy_age_half_life=40.0,
+        max_policy_age_iters=35,
+        prefix_grad_len=8,
+        lr=1e-3,
+        w_val=0.25,
+        beta_ema=0.0,
+        device="cpu",
+        seed=1101,
+    )
+    eng_v41 = M5SearchDistillEngine(cfg_v41)
+    assert eng_v41.replay_buffer.apply_age_decay_in_priority is False
+    assert math.isclose(eng_v41.replay_buffer.policy_age_decay(20), 0.5 ** 0.5, rel_tol=1e-6)
+    assert math.isclose(eng_v41.replay_buffer.policy_age_decay(40), 0.5 * 0.1, rel_tol=1e-6)
+
+    # Sampling priority does NOT double-count policy_age_decay (stale item stays well-sampled for value_head!)
+    p_fresh_v41 = eng_v41.replay_buffer.item_priority(fresh_items[0], current_iter=60)
+    p_stale_v41 = eng_v41.replay_buffer.item_priority(stale_items[0], current_iter=60)
+    assert p_fresh_v41 / p_stale_v41 < 1.5, (
+        f"Sampling priority must NOT double-count policy_age_decay: fresh={p_fresh_v41:.4f}, stale={p_stale_v41:.4f}"
+    )
+
+    # Value head still trains at full strength on stale items
+    st_stale_only = eng_v41.distill_update(stale_items, step_optimizer=False, current_iter=60)
+    assert _module_grad_norm(eng_v41.wrapper.value_head) > 0.0 and math.isfinite(st_stale_only["val_twohot_ce"])
+
+    # Yet distill_update applies policy_age_decay ONCE cleanly so fresh (+0.6) dominates stale (-0.6)!
+    for _ in range(45):
+        eng_v41.distill_update(fresh_items + stale_items, step_optimizer=True, current_iter=60)
+    eng_v41.wrapper.policy.eval()
+    with torch.no_grad():
+        seq_f = stack_obs_v2_steps(list(fresh_items[0].obs_prefix) + [fresh_items[0].obs_v2_at_fork], dim=1)
+        mu_v41 = eng_v41.wrapper.policy.forward_sequence(
+            seq_f, fresh_items[0].prior.unsqueeze(0), torch.tensor([fresh_items[0].dt])
+        )[0][0, -1]
+    assert float(mu_v41[0].item()) > 0.35, f"Expected single-applied loss age decay to favor fresh, got {mu_v41}"
+
+    # 11B. Legacy mode (`policy_age_half_life=0.0`): applied ONCE in sampling priority, NOT in distill_update!
+    cfg_leg = SearchDistillConfig(
+        out_dir=str(tmp_path / "age_leg"),
+        size="tiny",
+        window=16,
+        patch=4,
+        refresh=4,
+        distill_target_mode="best",
+        policy_age_half_life=0.0,
+        max_policy_age_iters=35,
+        prefix_grad_len=8,
+        lr=1e-3,
+        w_val=0.25,
+        beta_ema=0.0,
+        device="cpu",
+        seed=1101,
+    )
+    eng_leg = M5SearchDistillEngine(cfg_leg)
+    assert eng_leg.replay_buffer.apply_age_decay_in_priority is True
+    p_fresh_leg = eng_leg.replay_buffer.item_priority(fresh_items[0], current_iter=60)
+    p_stale_leg = eng_leg.replay_buffer.item_priority(stale_items[0], current_iter=60)
+    assert p_fresh_leg > p_stale_leg * 20.0
+    # In legacy distill_update, opposite equal-confidence fresh (+0.6) & stale (-0.6) get equal weight (~0 net move)!
+    for _ in range(45):
+        eng_leg.distill_update(fresh_items + stale_items, step_optimizer=True, current_iter=60)
+    eng_leg.wrapper.policy.eval()
+    with torch.no_grad():
+        mu_leg = eng_leg.wrapper.policy.forward_sequence(
+            seq_f, fresh_items[0].prior.unsqueeze(0), torch.tensor([fresh_items[0].dt])
+        )[0][0, -1]
+    assert abs(float(mu_leg[0].item())) < 0.08, f"Expected legacy distill_update not to apply loss age decay, got {mu_leg}"

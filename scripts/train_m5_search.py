@@ -53,10 +53,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help=(
-            "Enable full V4 Search-Distill flagship suite (best-winner dense chunks, adaptive delay/RHP "
-            "horizon, 4-knot diff proposal, pruned worlds, lazy hist_ring, FP32 clip, offset0 reuse, "
-            "tail refresh x2, 1x/iter EMA, age decay, 40%% fresh mix, mixed 1/4-seg streams, wired parity "
-            "jitter, TF32, compile); any explicit CLI flag overrides the preset"
+            "Enable full V4.1 Search-Distill flagship suite (EMA collection/reanalyze, per-update EMA, "
+            "beta_ema=0.05, zero fresh-mix whiplash, single-applied gentle age decay hl=40, best-winner "
+            "dense chunks incl. calm-hold parity, adaptive delay/RHP horizon, 4-knot diff proposal, "
+            "pruned worlds, lazy hist_ring, FP32 clip, offset0 reuse, tail refresh x2, mixed 1/4-seg "
+            "streams, wired parity jitter, TF32); any explicit CLI flag overrides the preset"
         ),
     )
 
@@ -286,16 +287,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Refresh cadence multiplier strictly on long rollout tails offset >= plan_len when H_eff >= 80 (default: 1; --v4-flagship: 2)",
     )
     ap.add_argument(
+        "--collect-with-ema",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use EMA deploy policy (self.ema_policy) for rollout collection, fork search, and Reanalyze (default: False; --v4-flagship: True)",
+    )
+    ap.add_argument(
         "--ema-step-per-iter",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Step EMA deploy policy ONCE per iteration instead of once per distill update (default: False; --v4-flagship: True)",
+        help="Step EMA deploy policy ONCE per iteration instead of once per distill update (default: False; --v4-flagship: False)",
     )
     ap.add_argument(
         "--policy-age-half-life",
         type=float,
         default=None,
-        help="Policy staleness half-life in iterations for un-reanalyzed replay targets (default: 0.0=disabled; --v4-flagship: 15.0)",
+        help="Policy staleness half-life in iterations for un-reanalyzed replay targets (default: 0.0=disabled; --v4-flagship: 40.0)",
     )
     ap.add_argument(
         "--max-policy-age-iters",
@@ -307,7 +314,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--fresh-mix-frac",
         type=float,
         default=None,
-        help="Fraction of each distillation update drawn from current-iteration fresh trajectories (default: 0.0; --v4-flagship: 0.4)",
+        help="Fraction of each distillation update drawn from current-iteration fresh trajectories (default: 0.0; --v4-flagship: 0.0)",
     )
     ap.add_argument(
         "--long-stream-prob",
@@ -332,7 +339,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         dest="compile_policy",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Enable policy.compile_modules(mode='default', dynamic=True) on CUDA (default: False; --v4-flagship: True)",
+        help="Enable policy.compile_modules(mode='default', dynamic=True) on CUDA (default: False; --v4-flagship: False)",
     )
 
     # Off-policy replay & periodic Reanalyze
@@ -360,7 +367,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--grad-clip", type=float, default=1.0, help="Global gradient norm clip")
     ap.add_argument("--ema-tau", type=float, default=0.05, help="EMA deploy actor smoothing rate")
     ap.add_argument("--w-val", type=float, default=0.25, help="DreamerV3 TwoHot value loss weight")
-    ap.add_argument("--beta-ema", type=float, default=0.02, help="Gentle EMA trust-region anchor weight")
+    ap.add_argument(
+        "--beta-ema",
+        type=float,
+        default=None,
+        help="Gentle EMA trust-region anchor weight (default: 0.02; --v4-flagship: 0.05)",
+    )
     ap.add_argument("--huber-beta", type=float, default=0.05, help="SmoothL1 beta for action distillation loss")
     ap.add_argument("--safe-init-gain", type=float, default=3e-6, help="Safe near-zero action-head initialization gain (3-seed 0.000%% push-out)")
 
@@ -495,14 +507,15 @@ def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConf
         fast_fp32_clip=bool(_pick(getattr(args, "fast_fp32_clip", None), False, True)),
         reuse_offset0_state=bool(_pick(getattr(args, "reuse_offset0_state", None), False, True)),
         search_tail_refresh_mult=int(_pick(getattr(args, "search_tail_refresh_mult", None), 1, 2)),
-        ema_step_per_iter=bool(_pick(getattr(args, "ema_step_per_iter", None), False, True)),
-        policy_age_half_life=float(_pick(getattr(args, "policy_age_half_life", None), 0.0, 15.0)),
+        collect_with_ema=bool(_pick(getattr(args, "collect_with_ema", None), False, True)),
+        ema_step_per_iter=bool(_pick(getattr(args, "ema_step_per_iter", None), False, False)),
+        policy_age_half_life=float(_pick(getattr(args, "policy_age_half_life", None), 0.0, 40.0)),
         max_policy_age_iters=int(_pick(getattr(args, "max_policy_age_iters", None), 35, 35)),
-        fresh_mix_frac=float(_pick(getattr(args, "fresh_mix_frac", None), 0.0, 0.4)),
+        fresh_mix_frac=float(_pick(getattr(args, "fresh_mix_frac", None), 0.0, 0.0)),
         long_stream_prob=float(_pick(getattr(args, "long_stream_prob", None), 1.0, 0.333)),
         jitter_wired_fork_parity=bool(_pick(getattr(args, "jitter_wired_fork_parity", None), False, True)),
         allow_tf32=bool(_pick(getattr(args, "allow_tf32", None), False, True)),
-        compile_policy=bool(_pick(getattr(args, "compile_policy", None), False, True)),
+        compile_policy=bool(_pick(getattr(args, "compile_policy", None), False, False)),
         replay_capacity=int(args.replay_capacity),
         max_prefix_len=int(args.max_prefix_len),
         reanalyze_store_frac=float(args.reanalyze_store_frac),
@@ -520,7 +533,7 @@ def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConf
         grad_clip=float(args.grad_clip),
         ema_tau=float(args.ema_tau),
         w_val=float(args.w_val),
-        beta_ema=float(args.beta_ema),
+        beta_ema=float(_pick(getattr(args, "beta_ema", None), 0.02, 0.05)),
         huber_beta=float(args.huber_beta),
         safe_init_gain=float(args.safe_init_gain),
         bf16=args.bf16,

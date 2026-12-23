@@ -619,6 +619,7 @@ class SearchReplayItem:
     created_iter: int = 0
     reanalyzed_iter: int = 0
     wired: bool = False
+    quiet: bool = False
     guard_mode: str = "adaptive_fast"
     reanalyze_count: int = 0
     chunk_obs_v2: Optional[ObsV2Step] = None
@@ -719,6 +720,7 @@ class SearchReplayItem:
         self.created_iter = int(self.created_iter)
         self.reanalyzed_iter = int(self.reanalyzed_iter)
         self.wired = bool(self.wired)
+        self.quiet = bool(self.quiet)
         self.reanalyze_count = int(self.reanalyze_count)
         if self.plant_batch_unit is not None and self.plant_batch_unit.wiring_spec is not None:
             self.wired = True
@@ -836,6 +838,7 @@ class SearchReplayItem:
             tuple(b.T.shape[1:]),
             bool(b.wiring_spec is not None),
             bool(self.unpaired_obs),
+            bool(self.quiet),
             int(self.fork_tick),
             str(self.guard_mode),
             mx_w,
@@ -1382,6 +1385,7 @@ def invoke_search_at_fork(
     use_bf16: bool = False,
     seed: int = 0,
     guard_mode: str = "adaptive_fast",
+    calm: bool = False,
 ) -> "ForkSearchResult":
     """Invoke `search_at_fork` cleanly with exact signature-filtered keyword mapping.
 
@@ -1432,6 +1436,7 @@ def invoke_search_at_fork(
         "use_bf16": bool(use_bf16),
         "search_seed": int(seed),
         "guard_mode": str(guard_mode),
+        "calm": bool(calm),
     }
 
     if has_varkw:
@@ -1494,6 +1499,7 @@ def invoke_search_at_fork(
         "use_bf16": ("use_bf16", "bf16"),
         "search_seed": ("search_seed", "seed"),
         "guard_mode": ("guard_mode",),
+        "calm": ("calm",),
     }
 
     filtered_kw: dict[str, Any] = {}
@@ -1589,6 +1595,7 @@ def _run_reanalyze_subgroup(
                 use_bf16=use_bf16,
                 seed=int(seed),
                 guard_mode=str(items_sub[0].guard_mode),
+                calm=bool(items_sub[0].quiet),
             )
     finally:
         policy.train(was_training)
@@ -1798,6 +1805,7 @@ class SearchReplayBuffer:
         max_policy_age_iters: int = 35,
         policy_age_half_life: float = 15.0,
         domain_balance: bool = True,
+        apply_age_decay_in_priority: bool = True,
     ) -> None:
         if int(max_items) < 1:
             raise ValueError(f"max_items must be >= 1, got {max_items!r}")
@@ -1811,6 +1819,7 @@ class SearchReplayBuffer:
         self.max_policy_age_iters = int(max_policy_age_iters)
         self.policy_age_half_life = max(1.0, float(policy_age_half_life))
         self.domain_balance = bool(domain_balance)
+        self.apply_age_decay_in_priority = bool(apply_age_decay_in_priority)
         self._items: list[SearchReplayItem] = []
         self._bucket_items: dict[tuple[str, str, bool, str, bool], list[SearchReplayItem]] = {}
         self._bucket_index_total: int = 0
@@ -2039,11 +2048,13 @@ class SearchReplayBuffer:
             + self.conf_weight * conf_term
             + self.freshness_weight * fresh_term
         )
-        age_mult = self.policy_age_decay(age)
-        score = raw_score * age_mult
-        is_stale = self.max_policy_age_iters > 0 and age > self.max_policy_age_iters
-        min_floor = self.priority_floor * (0.05 if is_stale else 0.25)
-        return max(min_floor, float(score)) if math.isfinite(score) else self.priority_floor
+        if self.apply_age_decay_in_priority:
+            age_mult = self.policy_age_decay(age)
+            score = raw_score * age_mult
+            is_stale = self.max_policy_age_iters > 0 and age > self.max_policy_age_iters
+            min_floor = self.priority_floor * (0.05 if is_stale else 0.25)
+            return max(min_floor, float(score)) if math.isfinite(score) else self.priority_floor
+        return max(self.priority_floor, float(raw_score)) if math.isfinite(raw_score) else self.priority_floor
 
     def _sampling_weights(self, current_iter: Optional[int] = None) -> list[float]:
         if not self._items:
