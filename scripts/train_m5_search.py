@@ -262,6 +262,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Guard diff_proposal against fabricating tail-drift counter-shoves on already-calm units while preserving active-error multi-knot search (default: False; --v42-flagship: True)",
     )
     ap.add_argument(
+        "--compact-candidate-bank",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable V4.3 domain-aware compact candidate bank (K_lin=12, K_lin_wired=14, K_ndiff=16) preserving all anchors + urgency-targeted coord MV selection (default: False)",
+    )
+    ap.add_argument(
+        "--urgency-coord",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable V4.3 urgency-targeted single-MV coord selection using public |prior|*|err_eff|*(cv_weight+0.5)*auth (default: auto True with --compact-candidate-bank, else False)",
+    )
+    ap.add_argument(
+        "--adaptive-compute-alloc",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable V4.3 physics-safe adaptive horizon allocation (Tier 0 calm K=4 at full H_phys_settle, Tier 1 fast linear H in [32,48], Tier 2 post-H_no_prune tail narrowing, fast/slow split, dead-branch early exit; default: False)",
+    )
+    ap.add_argument(
         "--adaptive-horizon",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -542,6 +560,9 @@ def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConf
         full_horizon_hold=bool(_pick(getattr(args, "full_horizon_hold", None), False, False, True)),
         calm_hold_zero_mixture=bool(_pick(getattr(args, "calm_hold_zero_mixture", None), False, False, True)),
         diff_calm_guard=bool(_pick(getattr(args, "diff_calm_guard", None), False, False, True)),
+        compact_candidate_bank=bool(_pick(getattr(args, "compact_candidate_bank", None), False, False, False)),
+        urgency_coord=getattr(args, "urgency_coord", None),
+        adaptive_compute_alloc=bool(_pick(getattr(args, "adaptive_compute_alloc", None), False, False, False)),
         adaptive_horizon=bool(_pick(getattr(args, "adaptive_horizon", None), False, True)),
         max_adaptive_horizon=int(_pick(getattr(args, "max_adaptive_horizon", None), 144, 144)),
         max_adaptive_diff_horizon=int(_pick(getattr(args, "max_adaptive_diff_horizon", None), 136, 136)),
