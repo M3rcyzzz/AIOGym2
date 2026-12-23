@@ -492,7 +492,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # Improvement-weighted self-distillation & optimization
     ap.add_argument("--distill-updates", type=int, default=12, help="Off-policy distillation gradient updates per iteration")
     ap.add_argument("--distill-batch-size", type=int, default=32, help="Replay batch size per distillation update")
-    ap.add_argument("--prefix-grad-len", type=int, default=16, help="Causal prefix ticks carrying gradient into encoders")
+    ap.add_argument("--prefix-grad-len", type=int, default=None, help="Causal prefix ticks carrying gradient into encoders (default: 16; --v43-flagship: 8)")
     ap.add_argument("--lr", type=float, default=2e-4, help="Peak AdamW learning rate")
     ap.add_argument("--lr-min-ratio", type=float, default=0.15, help="Cosine final LR ratio")
     ap.add_argument("--warmup-frac", type=float, default=0.04, help="Linear LR warmup fraction")
@@ -693,7 +693,7 @@ def args_to_search_distill_config(args: argparse.Namespace) -> SearchDistillConf
         priority_floor=float(args.priority_floor),
         distill_updates=int(args.distill_updates),
         distill_batch_size=int(args.distill_batch_size),
-        prefix_grad_len=int(args.prefix_grad_len),
+        prefix_grad_len=int(_pick(getattr(args, "prefix_grad_len", None), 16, 16, 16, 8)),
         lr=float(args.lr),
         lr_min_ratio=float(args.lr_min_ratio),
         warmup_frac=float(args.warmup_frac),

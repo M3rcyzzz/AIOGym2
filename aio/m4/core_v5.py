@@ -3734,6 +3734,12 @@ class M5Policy(nn.Module):
         expand_edge_feat: bool = True,
         precomputed_pair_gram: Optional[Any] = None,
         cached_refresh_stats: Optional[Any] = None,
+        return_paired_aux: bool = False,
+        snapshot_tick: Optional[int] = None,
+        val_start_tick: Optional[int] = None,
+        ema_snapshot_tick: Optional[int] = None,
+        state_only: bool = False,
+        intent_warmup_window: int = 16,
     ) -> Union[
         tuple[torch.Tensor, torch.Tensor, M5State],
         tuple[torch.Tensor, torch.Tensor, M5State, dict[str, Any]],
@@ -3842,10 +3848,20 @@ class M5Policy(nn.Module):
             du_seq = obs_seq.du_innov.float() * obs_seq.mv_mask.float()  # (B, T, M)
             du_hist_chron = st.du_ring.float().flip(-1).transpose(1, 2)  # (B, W_PIPE, M) oldest -> newest
             full_du = torch.cat((du_hist_chron, du_seq), dim=1)  # (B, W_PIPE + T, M)
-            # Windows of length W_PIPE ending at t-1, flipped so index 0 = lag 1 (exact match to step_act!)
-            du_wins = full_du[:, : t_len + W_PIPE - 1].unfold(1, W_PIPE, 1).flip(-1)  # (B, T, M, W_PIPE)
-            u_pipe_seq = torch.einsum("btml,lk->btmk", du_wins, self.lag_bin_mat.float())  # (B, T, M, 15)
             du_ring_end = full_du[:, -W_PIPE:].transpose(1, 2).flip(-1).contiguous()
+            # In state_only + learned_gated mode, u_pipe_seq is ONLY used in Stage 3 tail (not Stage 1/2!)
+            u_pipe_offset: int = 0
+            if state_only and self.cfg.pair_mem_mode == "learned_gated":
+                if self.cfg.use_intent_memory:
+                    u_pipe_offset = max(0, t_len - max(1, int(intent_warmup_window)))
+                    du_wins = full_du[:, u_pipe_offset : t_len + W_PIPE - 1].unfold(1, W_PIPE, 1).flip(-1)
+                    u_pipe_seq: Optional[torch.Tensor] = torch.einsum("btml,lk->btmk", du_wins, self.lag_bin_mat.float())
+                else:
+                    u_pipe_seq = None
+            else:
+                # Windows of length W_PIPE ending at t-1, flipped so index 0 = lag 1 (exact match to step_act!)
+                du_wins = full_du[:, : t_len + W_PIPE - 1].unfold(1, W_PIPE, 1).flip(-1)  # (B, T, M, W_PIPE)
+                u_pipe_seq = torch.einsum("btml,lk->btmk", du_wins, self.lag_bin_mat.float())  # (B, T, M, 15)
 
             full_mask_seq = torch.cat((obs_seq.cv_mask.float(), obs_seq.mv_mask.float()), dim=2)  # (B, T, C+M)
             x_in_seq = self._channel_embed(
@@ -3862,6 +3878,23 @@ class M5Policy(nn.Module):
                 has_c = st.has_ctx or (ti > 0)
                 if (not has_c) or (((st.tick + ti) % self.cfg.refresh) == 0):
                     refresh_ticks.append(ti)
+
+            # Fast detached warmup (`state_only=True`):
+            # Stage 1 (du_ring, hist_ring, glr_h/gru_h, pair_mem) ALWAYS runs over 100% of ticks (exact!).
+            # Stage 2/3 only evaluate the tail refresh ticks required for `end_state` (`cached_edge/ctx`
+            # and optional `intent_h` over `intent_warmup_window` ticks), skipping `_apply_action_heads`!
+            state_only_tail_start: int = 0
+            if state_only and t_len > 0:
+                if self.cfg.use_intent_memory:
+                    iw = max(1, int(intent_warmup_window))
+                    state_only_tail_start = max(0, t_len - iw)
+                    if refresh_ticks:
+                        before_tail = [rt for rt in refresh_ticks if rt <= state_only_tail_start]
+                        in_tail = [rt for rt in refresh_ticks if rt > state_only_tail_start]
+                        refresh_ticks = (before_tail[-1:] if before_tail else []) + in_tail
+                else:
+                    state_only_tail_start = t_len
+                    refresh_ticks = refresh_ticks[-1:] if refresh_ticks else []
             refresh_set = set(refresh_ticks)
 
             # Pre-allocate full temporal history buffer if Temporal Transformer is enabled
@@ -3877,6 +3910,26 @@ class M5Policy(nn.Module):
             ps_r_pre: Optional[torch.Tensor] = None
             gr_r_pre: Optional[torch.Tensor] = None
             end_pair_state_stale = False
+            s_tk_use: Optional[int] = (
+                max(0, min(t_len - 1, int(snapshot_tick)))
+                if (return_paired_aux and snapshot_tick is not None and t_len > 0)
+                else None
+            )
+            v_st_use: Optional[int] = (
+                max(0, min(t_len - 1, int(val_start_tick)))
+                if (return_paired_aux and val_start_tick is not None and t_len > 0)
+                else None
+            )
+            e_tk_use: Optional[int] = (
+                max(0, min(t_len - 1, int(ema_snapshot_tick)))
+                if (return_paired_aux and ema_snapshot_tick is not None and t_len > 0)
+                else None
+            )
+            snap_lp_state: Optional[LearnedPairState] = None
+            ema_snap_lp_state: Optional[LearnedPairState] = None
+            snap_fixed_pair: Optional[tuple[torch.Tensor, ...]] = None
+            ema_snap_fixed_pair: Optional[tuple[torch.Tensor, ...]] = None
+            val_pair_corr_abs: Optional[torch.Tensor] = None
             if self.cfg.pair_mem_mode == "learned_gated":
                 assert self.pair_mem is not None and st.learned_pair_state is not None
                 pair_fast, u2_fast, y2_fast = st.pair_fast, st.u2_fast, st.y2_fast
@@ -3925,15 +3978,45 @@ class M5Policy(nn.Module):
                             "Cannot run learned_gated pair_mem.forward_sequence from a stale M5State "
                             "(pair_state_stale=True)"
                         )
-                    ps_r_pre, gr_r_pre, learned_pair_end = self.pair_mem.forward_sequence(
-                        obs_seq.dy_innov,
-                        obs_seq.d2y_innov,
-                        obs_seq.du_innov,
-                        obs_seq.cv_mask,
-                        obs_seq.mv_mask,
-                        st.learned_pair_state,
-                        refresh_ticks,
-                    )
+                    if e_tk_use is not None:
+                        ps_r_pre, gr_r_pre, learned_pair_end, snap_lp_state, val_pair_corr_abs, ema_snap_lp_state = (
+                            self.pair_mem.forward_sequence(
+                                obs_seq.dy_innov,
+                                obs_seq.d2y_innov,
+                                obs_seq.du_innov,
+                                obs_seq.cv_mask,
+                                obs_seq.mv_mask,
+                                st.learned_pair_state,
+                                refresh_ticks,
+                                snapshot_tick=s_tk_use,
+                                val_start_tick=v_st_use,
+                                extra_snap_tick=e_tk_use,
+                            )
+                        )
+                    elif s_tk_use is not None or v_st_use is not None:
+                        ps_r_pre, gr_r_pre, learned_pair_end, snap_lp_state, val_pair_corr_abs = (
+                            self.pair_mem.forward_sequence(
+                                obs_seq.dy_innov,
+                                obs_seq.d2y_innov,
+                                obs_seq.du_innov,
+                                obs_seq.cv_mask,
+                                obs_seq.mv_mask,
+                                st.learned_pair_state,
+                                refresh_ticks,
+                                snapshot_tick=s_tk_use,
+                                val_start_tick=v_st_use,
+                            )
+                        )
+                    else:
+                        ps_r_pre, gr_r_pre, learned_pair_end = self.pair_mem.forward_sequence(
+                            obs_seq.dy_innov,
+                            obs_seq.d2y_innov,
+                            obs_seq.du_innov,
+                            obs_seq.cv_mask,
+                            obs_seq.mv_mask,
+                            st.learned_pair_state,
+                            refresh_ticks,
+                        )
                     end_pair_state_stale = False
             else:
                 learned_pair_end = None
@@ -3992,6 +4075,7 @@ class M5Policy(nn.Module):
                 else:
                     ref_pair_stats: list[torch.Tensor] = []
                     ref_gram_raw: list[torch.Tensor] = []
+                    val_pair_corr_list: list[torch.Tensor] = []
                     with torch.no_grad():
                         for ti in range(t_len):
                             (
@@ -4035,6 +4119,31 @@ class M5Policy(nn.Module):
                                 gram_u2_slow=gram_u2_slow,
                                 gram_u2_excit=gram_u2_excit,
                             )
+                            if s_tk_use is not None and ti == s_tk_use:
+                                snap_fixed_pair = (
+                                    pair_fast.clone(),
+                                    u2_fast.clone(),
+                                    y2_fast.clone(),
+                                    pair_slow.clone(),
+                                    u2_slow.clone(),
+                                    y2_slow.clone(),
+                                    pair_excit.clone(),
+                                    u2_excit.clone(),
+                                    y2_excit.clone(),
+                                    excit_count.clone(),
+                                    gram_fast.clone(),
+                                    gram_slow.clone(),
+                                    gram_excit.clone(),
+                                    gram_u2_fast.clone(),
+                                    gram_u2_slow.clone(),
+                                    gram_u2_excit.clone(),
+                                )
+                            if v_st_use is not None and ti >= v_st_use:
+                                denom_e = torch.sqrt(
+                                    (y2_excit.clamp_min(0.0)[:, :, None, :, None] + 0.002)
+                                    * (u2_excit.clamp_min(0.0)[:, None, :, None, :] + 0.002)
+                                )
+                                val_pair_corr_list.append((pair_excit / denom_e).clamp(-1.0, 1.0).abs())
                             if ti in refresh_set:
                                 ps_t, gr_t = self._assemble_pair_and_gram_features(
                                     pair_fast,
@@ -4061,11 +4170,27 @@ class M5Policy(nn.Module):
                     if refresh_ticks:
                         ps_r_pre = torch.stack(ref_pair_stats, dim=1)
                         gr_r_pre = torch.stack(ref_gram_raw, dim=1)
+                    if val_pair_corr_list:
+                        val_pair_corr_abs = torch.stack(val_pair_corr_list, dim=1)
 
             # Temporal sequence backbone: either exact O(log T) parallel scan GLR or MS + fused GRU
+            snap_glr_h: Optional[torch.Tensor] = None
+            ema_snap_glr_h: Optional[torch.Tensor] = None
+            val_h_all_seq: Optional[torch.Tensor] = None
             if self.cfg.temporal_mode == "gated_linear":
                 assert self.glr is not None and st.glr_h is not None
-                h_all_seq, glr_h_end = self.glr.forward_sequence(x_in_seq, st.glr_h.float(), full_mask_seq)
+                if s_tk_use is not None or v_st_use is not None or e_tk_use is not None:
+                    h_all_seq, glr_h_end, glr_h_seq = self.glr.forward_sequence(
+                        x_in_seq, st.glr_h.float(), full_mask_seq, return_h_seq=True
+                    )
+                    if s_tk_use is not None:
+                        snap_glr_h = glr_h_seq[:, s_tk_use]
+                    if e_tk_use is not None:
+                        ema_snap_glr_h = glr_h_seq[:, e_tk_use].detach()
+                    if v_st_use is not None:
+                        val_h_all_seq = glr_h_seq[:, v_st_use:].detach().mean(dim=3)
+                else:
+                    h_all_seq, glr_h_end = self.glr.forward_sequence(x_in_seq, st.glr_h.float(), full_mask_seq)
                 h_cv_seq = h_all_seq[:, :, :c]
                 h_mv_seq = h_all_seq[:, :, c:]
                 ms_e1, ms_e2, gru_h = st.ms_e1, st.ms_e2, st.gru_h
@@ -4078,6 +4203,8 @@ class M5Policy(nn.Module):
                 # Batch MS out_proj + fused C++/cuDNN GRU across ALL T ticks (ZERO 128-step Python loop!)
                 x_ms_seq = x_in_seq + F.linear(ms_feat_seq, self.ms_mem.out_proj.weight.float()) * full_mask_seq[..., None]
                 gru_seq, gru_h = self.gru.forward_sequence(x_ms_seq, gru_h, full_mask_seq)  # (B, T, N, d_ch)
+                if v_st_use is not None:
+                    val_h_all_seq = gru_seq[:, v_st_use:].detach()
                 h_cv_seq = gru_seq[:, :, :c]
                 h_mv_seq = gru_seq[:, :, c:]
                 glr_h_end = None
@@ -4146,120 +4273,178 @@ class M5Policy(nn.Module):
             cached_ctx_mv_end = st.cached_ctx_mv.float()
 
         # ---- Stage 3: Precompute Edge Cache ONCE on (B, S, C, M, d_edge) & Run Grouped BF16 Readout! ----
-        edge_cache_all = self._precompute_edge_cache(edge_seg)
-        urg_seq = self._urg_tensor(obs_seq)  # (B, T, C, _URG_FEAT_DIM)
-
-        # Group contiguous segments sharing identical span length (1 group in standard T % refresh == 0 runs,
-        # at most 3 groups [lead, bulk, tail] when st.tick or t_len is non-aligned!)
-        if self.cfg.use_intent_memory:
-            assert self.intent_mem is not None and st.intent_h is not None
-            z_mv_parts: list[torch.Tensor] = []
-            a_cur_parts: list[torch.Tensor] = []
-            pa_parts: list[torch.Tensor] = []
-            cv_parts: list[torch.Tensor] = []
-            n_segs = len(seg_spans)
-            s_i = 0
-            while s_i < n_segs:
-                span_len = seg_spans[s_i][1] - seg_spans[s_i][0]
-                s_j = s_i + 1
-                while s_j < n_segs and (seg_spans[s_j][1] - seg_spans[s_j][0]) == span_len:
-                    s_j += 1
-                n_grp = s_j - s_i
-                t_start_g = seg_spans[s_i][0]
-                t_end_g = seg_spans[s_j - 1][1]
-                t_sl = slice(t_start_g, t_end_g)
-                s_sl = slice(s_i, s_j)
-                ec_g = edge_cache_all if (s_i == 0 and s_j == n_segs) else edge_cache_all.slice_segments(s_sl)
-
-                z_mv_g, a_cur_g, pa_g, cv_g = self._fast_readout_trunk_segmented(
-                    h_cv=h_cv_seq[:, t_sl].view(b, n_grp, span_len, c, self.d_ch),
-                    h_mv=h_mv_seq[:, t_sl].view(b, n_grp, span_len, m, self.d_ch),
-                    ctx_cv=ctx_cv_seg[:, s_sl],
-                    ctx_mv=ctx_mv_seg[:, s_sl],
-                    edge_cache=ec_g,
-                    u_pipe=u_pipe_seq[:, t_sl].view(b, n_grp, span_len, m, N_LAG_BINS),
-                    urg_vec=urg_seq[:, t_sl].view(b, n_grp, span_len, c, _URG_FEAT_DIM),
-                    prior=prior_t[:, t_sl].view(b, n_grp, span_len, c, m, F_PRIOR_V2),
-                    cv_mask=obs_seq.cv_mask[:, t_sl].view(b, n_grp, span_len, c),
-                    mv_mask=obs_seq.mv_mask[:, t_sl].view(b, n_grp, span_len, m),
-                    is_dv=obs_seq.is_dv[:, t_sl].view(b, n_grp, span_len, c),
-                )
-                t_grp = n_grp * span_len
-                z_mv_parts.append(z_mv_g.reshape(b, t_grp, m, self.d_ch))
-                a_cur_parts.append(a_cur_g.reshape(b, t_grp, m))
-                pa_parts.append(pa_g.reshape(b, t_grp, 2 * self.d_alarm))
-                cv_parts.append(cv_g.reshape(b, t_grp, c, self.d_ch))
-                s_i = s_j
-
-            if len(z_mv_parts) == 1:
-                z_mv_seq, a_cur_seq, pa_seq, cv_node_seq = (
-                    z_mv_parts[0],
-                    a_cur_parts[0],
-                    pa_parts[0],
-                    cv_parts[0],
-                )
-            else:
-                z_mv_seq = torch.cat(z_mv_parts, dim=1)
-                a_cur_seq = torch.cat(a_cur_parts, dim=1)
-                pa_seq = torch.cat(pa_parts, dim=1)
-                cv_node_seq = torch.cat(cv_parts, dim=1)
-
-            mv_node_seq, intent_h_end = self.intent_mem.forward_sequence(
-                z_mv_seq,
-                obs_seq.mv_feat,
-                pa_seq,
-                obs_seq.mv_mask,
-                st.intent_h,
-            )
-            fn_heads = self._get_compiled("action_heads", self._apply_action_heads)
-            mu_seq, log_std_seq = fn_heads(mv_node_seq, a_cur_seq, pa_seq, obs_seq.mv_mask)
-        else:
-            mu_parts: list[torch.Tensor] = []
-            ls_parts: list[torch.Tensor] = []
-            cv_parts = []
-            mv_parts: list[torch.Tensor] = []
-            n_segs = len(seg_spans)
-            s_i = 0
-            while s_i < n_segs:
-                span_len = seg_spans[s_i][1] - seg_spans[s_i][0]
-                s_j = s_i + 1
-                while s_j < n_segs and (seg_spans[s_j][1] - seg_spans[s_j][0]) == span_len:
-                    s_j += 1
-                n_grp = s_j - s_i
-                t_start_g = seg_spans[s_i][0]
-                t_end_g = seg_spans[s_j - 1][1]
-                t_sl = slice(t_start_g, t_end_g)
-                s_sl = slice(s_i, s_j)
-                ec_g = edge_cache_all if (s_i == 0 and s_j == n_segs) else edge_cache_all.slice_segments(s_sl)
-
-                mu_g, ls_g, cv_g, mv_g = self._fast_readout_segmented(
-                    h_cv=h_cv_seq[:, t_sl].view(b, n_grp, span_len, c, self.d_ch),
-                    h_mv=h_mv_seq[:, t_sl].view(b, n_grp, span_len, m, self.d_ch),
-                    ctx_cv=ctx_cv_seg[:, s_sl],
-                    ctx_mv=ctx_mv_seg[:, s_sl],
-                    edge_cache=ec_g,
-                    u_pipe=u_pipe_seq[:, t_sl].view(b, n_grp, span_len, m, N_LAG_BINS),
-                    urg_vec=urg_seq[:, t_sl].view(b, n_grp, span_len, c, _URG_FEAT_DIM),
-                    prior=prior_t[:, t_sl].view(b, n_grp, span_len, c, m, F_PRIOR_V2),
-                    cv_mask=obs_seq.cv_mask[:, t_sl].view(b, n_grp, span_len, c),
-                    mv_mask=obs_seq.mv_mask[:, t_sl].view(b, n_grp, span_len, m),
-                    is_dv=obs_seq.is_dv[:, t_sl].view(b, n_grp, span_len, c),
-                )
-                t_grp = n_grp * span_len
-                mu_parts.append(mu_g.reshape(b, t_grp, m))
-                ls_parts.append(ls_g.reshape(b, t_grp, m))
-                cv_parts.append(cv_g.reshape(b, t_grp, c, self.d_ch))
-                mv_parts.append(mv_g.reshape(b, t_grp, m, self.d_ch))
-                s_i = s_j
-
-            if len(mu_parts) == 1:
-                mu_seq, log_std_seq, cv_node_seq, mv_node_seq = mu_parts[0], ls_parts[0], cv_parts[0], mv_parts[0]
-            else:
-                mu_seq = torch.cat(mu_parts, dim=1)
-                log_std_seq = torch.cat(ls_parts, dim=1)
-                cv_node_seq = torch.cat(cv_parts, dim=1)
-                mv_node_seq = torch.cat(mv_parts, dim=1)
+        if state_only and (not self.cfg.use_intent_memory):
+            # When `use_intent_memory=False`, Stage 3 readout has ZERO effect on `end_state` (100% bit-exact!)
+            mu_seq = obs_seq.cv_feat.new_empty((b, 0, m), dtype=torch.float32)
+            log_std_seq = obs_seq.cv_feat.new_empty((b, 0, m), dtype=torch.float32)
+            cv_node_seq = obs_seq.cv_feat.new_empty((b, 0, c, self.d_ch), dtype=torch.float32)
+            mv_node_seq = obs_seq.cv_feat.new_empty((b, 0, m, self.d_ch), dtype=torch.float32)
             intent_h_end = None
+            intent_h_snap = None
+            ema_intent_h_snap = None
+        else:
+            if state_only and state_only_tail_start > 0:
+                # Trim seg_spans to cover ONLY `[state_only_tail_start, t_len)` for fast `intent_h` warmup
+                trimmed_spans: list[tuple[int, int]] = []
+                keep_seg_idxs: list[int] = []
+                for s_i_tr, (ta_tr, tb_tr) in enumerate(seg_spans):
+                    if tb_tr <= state_only_tail_start:
+                        continue
+                    trimmed_spans.append((max(ta_tr, state_only_tail_start), tb_tr))
+                    keep_seg_idxs.append(s_i_tr)
+                if keep_seg_idxs:
+                    if len(keep_seg_idxs) < len(seg_spans):
+                        ks_t = torch.tensor(keep_seg_idxs, device=dev, dtype=torch.long)
+                        edge_seg = edge_seg[:, ks_t]
+                        ctx_cv_seg = ctx_cv_seg[:, ks_t]
+                        ctx_mv_seg = ctx_mv_seg[:, ks_t]
+                    seg_spans = trimmed_spans
+
+            edge_cache_all = self._precompute_edge_cache(edge_seg)
+            urg_seq = self._urg_tensor(obs_seq)  # (B, T, C, _URG_FEAT_DIM)
+
+            # Group contiguous segments sharing identical span length (1 group in standard T % refresh == 0 runs,
+            # at most 3 groups [lead, bulk, tail] when st.tick or t_len is non-aligned!)
+            if self.cfg.use_intent_memory:
+                assert self.intent_mem is not None and st.intent_h is not None
+                z_mv_parts: list[torch.Tensor] = []
+                a_cur_parts: list[torch.Tensor] = []
+                pa_parts: list[torch.Tensor] = []
+                cv_parts: list[torch.Tensor] = []
+                n_segs = len(seg_spans)
+                s_i = 0
+                while s_i < n_segs:
+                    span_len = seg_spans[s_i][1] - seg_spans[s_i][0]
+                    s_j = s_i + 1
+                    while s_j < n_segs and (seg_spans[s_j][1] - seg_spans[s_j][0]) == span_len:
+                        s_j += 1
+                    n_grp = s_j - s_i
+                    t_start_g = seg_spans[s_i][0]
+                    t_end_g = seg_spans[s_j - 1][1]
+                    t_sl = slice(t_start_g, t_end_g)
+                    s_sl = slice(s_i, s_j)
+                    ec_g = edge_cache_all if (s_i == 0 and s_j == n_segs) else edge_cache_all.slice_segments(s_sl)
+
+                    t_grp = n_grp * span_len
+                    assert u_pipe_seq is not None
+                    u_sl = slice(t_start_g - u_pipe_offset, t_end_g - u_pipe_offset)
+                    z_mv_g, a_cur_g, pa_g, cv_g = self._fast_readout_trunk_segmented(
+                        h_cv=h_cv_seq[:, t_sl].view(b, n_grp, span_len, c, self.d_ch),
+                        h_mv=h_mv_seq[:, t_sl].view(b, n_grp, span_len, m, self.d_ch),
+                        ctx_cv=ctx_cv_seg[:, s_sl],
+                        ctx_mv=ctx_mv_seg[:, s_sl],
+                        edge_cache=ec_g,
+                        u_pipe=u_pipe_seq[:, u_sl].view(b, n_grp, span_len, m, N_LAG_BINS),
+                        urg_vec=urg_seq[:, t_sl].view(b, n_grp, span_len, c, _URG_FEAT_DIM),
+                        prior=prior_t[:, t_sl].view(b, n_grp, span_len, c, m, F_PRIOR_V2),
+                        cv_mask=obs_seq.cv_mask[:, t_sl].view(b, n_grp, span_len, c),
+                        mv_mask=obs_seq.mv_mask[:, t_sl].view(b, n_grp, span_len, m),
+                        is_dv=obs_seq.is_dv[:, t_sl].view(b, n_grp, span_len, c),
+                    )
+                    z_mv_parts.append(z_mv_g.reshape(b, t_grp, m, self.d_ch))
+                    a_cur_parts.append(a_cur_g.reshape(b, t_grp, m))
+                    pa_parts.append(pa_g.reshape(b, t_grp, 2 * self.d_alarm))
+                    cv_parts.append(cv_g.reshape(b, t_grp, c, self.d_ch))
+                    s_i = s_j
+
+                if len(z_mv_parts) == 1:
+                    z_mv_seq, a_cur_seq, pa_seq, cv_node_seq = (
+                        z_mv_parts[0],
+                        a_cur_parts[0],
+                        pa_parts[0],
+                        cv_parts[0],
+                    )
+                else:
+                    z_mv_seq = torch.cat(z_mv_parts, dim=1)
+                    a_cur_seq = torch.cat(a_cur_parts, dim=1)
+                    pa_seq = torch.cat(pa_parts, dim=1)
+                    cv_node_seq = torch.cat(cv_parts, dim=1)
+
+                t_im_sl = slice(state_only_tail_start, t_len) if (state_only and state_only_tail_start > 0) else slice(None)
+                intent_h_snap: Optional[torch.Tensor] = None
+                ema_intent_h_snap: Optional[torch.Tensor] = None
+                if e_tk_use is not None and not state_only:
+                    mv_node_seq, intent_h_end, intent_h_snap, ema_intent_h_snap = self.intent_mem.forward_sequence(
+                        z_mv_seq,
+                        obs_seq.mv_feat[:, t_im_sl],
+                        pa_seq,
+                        obs_seq.mv_mask[:, t_im_sl],
+                        st.intent_h,
+                        snapshot_tick=s_tk_use,
+                        extra_snap_tick=e_tk_use,
+                    )
+                elif s_tk_use is not None and not state_only:
+                    mv_node_seq, intent_h_end, intent_h_snap = self.intent_mem.forward_sequence(
+                        z_mv_seq,
+                        obs_seq.mv_feat[:, t_im_sl],
+                        pa_seq,
+                        obs_seq.mv_mask[:, t_im_sl],
+                        st.intent_h,
+                        snapshot_tick=s_tk_use,
+                    )
+                else:
+                    mv_node_seq, intent_h_end = self.intent_mem.forward_sequence(
+                        z_mv_seq,
+                        obs_seq.mv_feat[:, t_im_sl],
+                        pa_seq,
+                        obs_seq.mv_mask[:, t_im_sl],
+                        st.intent_h,
+                    )
+                if state_only:
+                    mu_seq = obs_seq.cv_feat.new_empty((b, 0, m), dtype=torch.float32)
+                    log_std_seq = obs_seq.cv_feat.new_empty((b, 0, m), dtype=torch.float32)
+                else:
+                    fn_heads = self._get_compiled("action_heads", self._apply_action_heads)
+                    mu_seq, log_std_seq = fn_heads(mv_node_seq, a_cur_seq, pa_seq, obs_seq.mv_mask)
+            else:
+                intent_h_snap = None
+                ema_intent_h_snap = None
+                mu_parts: list[torch.Tensor] = []
+                ls_parts: list[torch.Tensor] = []
+                cv_parts = []
+                mv_parts: list[torch.Tensor] = []
+                n_segs = len(seg_spans)
+                s_i = 0
+                while s_i < n_segs:
+                    span_len = seg_spans[s_i][1] - seg_spans[s_i][0]
+                    s_j = s_i + 1
+                    while s_j < n_segs and (seg_spans[s_j][1] - seg_spans[s_j][0]) == span_len:
+                        s_j += 1
+                    n_grp = s_j - s_i
+                    t_start_g = seg_spans[s_i][0]
+                    t_end_g = seg_spans[s_j - 1][1]
+                    t_sl = slice(t_start_g, t_end_g)
+                    s_sl = slice(s_i, s_j)
+                    ec_g = edge_cache_all if (s_i == 0 and s_j == n_segs) else edge_cache_all.slice_segments(s_sl)
+
+                    mu_g, ls_g, cv_g, mv_g = self._fast_readout_segmented(
+                        h_cv=h_cv_seq[:, t_sl].view(b, n_grp, span_len, c, self.d_ch),
+                        h_mv=h_mv_seq[:, t_sl].view(b, n_grp, span_len, m, self.d_ch),
+                        ctx_cv=ctx_cv_seg[:, s_sl],
+                        ctx_mv=ctx_mv_seg[:, s_sl],
+                        edge_cache=ec_g,
+                        u_pipe=u_pipe_seq[:, t_sl].view(b, n_grp, span_len, m, N_LAG_BINS),
+                        urg_vec=urg_seq[:, t_sl].view(b, n_grp, span_len, c, _URG_FEAT_DIM),
+                        prior=prior_t[:, t_sl].view(b, n_grp, span_len, c, m, F_PRIOR_V2),
+                        cv_mask=obs_seq.cv_mask[:, t_sl].view(b, n_grp, span_len, c),
+                        mv_mask=obs_seq.mv_mask[:, t_sl].view(b, n_grp, span_len, m),
+                        is_dv=obs_seq.is_dv[:, t_sl].view(b, n_grp, span_len, c),
+                    )
+                    t_grp = n_grp * span_len
+                    mu_parts.append(mu_g.reshape(b, t_grp, m))
+                    ls_parts.append(ls_g.reshape(b, t_grp, m))
+                    cv_parts.append(cv_g.reshape(b, t_grp, c, self.d_ch))
+                    mv_parts.append(mv_g.reshape(b, t_grp, m, self.d_ch))
+                    s_i = s_j
+
+                if len(mu_parts) == 1:
+                    mu_seq, log_std_seq, cv_node_seq, mv_node_seq = mu_parts[0], ls_parts[0], cv_parts[0], mv_parts[0]
+                else:
+                    mu_seq = torch.cat(mu_parts, dim=1)
+                    log_std_seq = torch.cat(ls_parts, dim=1)
+                    cv_node_seq = torch.cat(cv_parts, dim=1)
+                    mv_node_seq = torch.cat(mv_parts, dim=1)
+                intent_h_end = None
 
         end_state = M5State(
             tick=st.tick + t_len,
@@ -4294,20 +4479,124 @@ class M5Policy(nn.Module):
             intent_h=intent_h_end,
             pair_state_stale=end_pair_state_stale,
         )
-        if return_features:
+        if return_features or return_paired_aux:
             seg_tick_list: list[int] = []
             for s_idx, (t_a, t_b) in enumerate(seg_spans):
                 seg_tick_list.extend([s_idx] * (t_b - t_a))
             seg_tick_idx = torch.tensor(seg_tick_list, device=dev, dtype=torch.long)
-            feats_out: dict[str, Any] = dict(
-                edge_feat_seg=edge_seg,
-                seg_tick_idx=seg_tick_idx,
-                seg_spans=tuple(seg_spans),
-                cv_feat=cv_node_seq,
-                mv_feat=mv_node_seq,
-            )
-            if expand_edge_feat:
-                feats_out["edge_feat"] = edge_seg[:, seg_tick_idx]
+            feats_out: dict[str, Any] = {}
+            if return_features:
+                feats_out.update(
+                    dict(
+                        edge_feat_seg=edge_seg,
+                        seg_tick_idx=seg_tick_idx,
+                        seg_spans=tuple(seg_spans),
+                        cv_feat=cv_node_seq,
+                        mv_feat=mv_node_seq,
+                    )
+                )
+                if expand_edge_feat:
+                    feats_out["edge_feat"] = edge_seg[:, seg_tick_idx]
+            if return_paired_aux:
+                if s_tk_use is not None:
+                    snap_seg_i = seg_tick_list[s_tk_use]
+                    du_ring_snap = full_du[:, s_tk_use + 1 : s_tk_use + 1 + W_PIPE].transpose(1, 2).flip(-1).contiguous()
+                    hist_ring_snap = (
+                        full_hist[:, :, s_tk_use + 1 : s_tk_use + 1 + self.cfg.window, :].contiguous()
+                        if full_hist is not None
+                        else None
+                    )
+                    if snap_fixed_pair is not None:
+                        (
+                            pf_s, u2f_s, y2f_s, ps_s, u2s_s, y2s_s, pe_s, u2e_s, y2e_s, ec_s,
+                            gf_s, gs_s, ge_s, gu2f_s, gu2s_s, gu2e_s,
+                        ) = snap_fixed_pair
+                    else:
+                        pf_s, u2f_s, y2f_s = pair_fast, u2_fast, y2_fast
+                        ps_s, u2s_s, y2s_s = pair_slow, u2_slow, y2_slow
+                        pe_s, u2e_s, y2e_s, ec_s = pair_excit, u2_excit, y2_excit, excit_count
+                        gf_s, gs_s, ge_s = gram_fast, gram_slow, gram_excit
+                        gu2f_s, gu2s_s, gu2e_s = gram_u2_fast, gram_u2_slow, gram_u2_excit
+                    feats_out["snapshot_state"] = M5State(
+                        tick=st.tick + s_tk_use + 1,
+                        has_ctx=True,
+                        du_ring=du_ring_snap,
+                        pair_fast=pf_s,
+                        u2_fast=u2f_s,
+                        y2_fast=y2f_s,
+                        pair_slow=ps_s,
+                        u2_slow=u2s_s,
+                        y2_slow=y2s_s,
+                        pair_excit=pe_s,
+                        u2_excit=u2e_s,
+                        y2_excit=y2e_s,
+                        excit_count=ec_s,
+                        gram_fast=gf_s,
+                        gram_slow=gs_s,
+                        gram_excit=ge_s,
+                        gram_u2_fast=gu2f_s,
+                        gram_u2_slow=gu2s_s,
+                        gram_u2_excit=gu2e_s,
+                        ms_e1=ms_e1,
+                        ms_e2=ms_e2,
+                        gru_h=gru_h,
+                        hist_ring=hist_ring_snap,
+                        cached_edge=edge_seg[:, snap_seg_i],
+                        cached_ctx_cv=ctx_cv_seg[:, snap_seg_i],
+                        cached_ctx_mv=ctx_mv_seg[:, snap_seg_i],
+                        cached_edge_proj=None,
+                        glr_h=snap_glr_h,
+                        learned_pair_state=snap_lp_state,
+                        intent_h=intent_h_snap,
+                        pair_state_stale=end_pair_state_stale,
+                    )
+                if e_tk_use is not None and self.cfg.temporal_mode == "gated_linear" and self.cfg.pair_mem_mode == "learned_gated":
+                    ema_seg_i = seg_tick_list[e_tk_use]
+                    du_ring_ema = full_du[:, e_tk_use + 1 : e_tk_use + 1 + W_PIPE].transpose(1, 2).flip(-1).detach().contiguous()
+                    hist_ring_ema = (
+                        full_hist[:, :, e_tk_use + 1 : e_tk_use + 1 + self.cfg.window, :].detach().contiguous()
+                        if full_hist is not None
+                        else None
+                    )
+                    feats_out["ema_snapshot_state"] = M5State(
+                        tick=st.tick + e_tk_use + 1,
+                        has_ctx=True,
+                        du_ring=du_ring_ema,
+                        pair_fast=pair_fast.detach(),
+                        u2_fast=u2_fast.detach(),
+                        y2_fast=y2_fast.detach(),
+                        pair_slow=pair_slow.detach(),
+                        u2_slow=u2_slow.detach(),
+                        y2_slow=y2_slow.detach(),
+                        pair_excit=pair_excit.detach(),
+                        u2_excit=u2_excit.detach(),
+                        y2_excit=y2_excit.detach(),
+                        excit_count=excit_count.detach(),
+                        gram_fast=gram_fast.detach(),
+                        gram_slow=gram_slow.detach(),
+                        gram_excit=gram_excit.detach(),
+                        gram_u2_fast=gram_u2_fast.detach(),
+                        gram_u2_slow=gram_u2_slow.detach(),
+                        gram_u2_excit=gram_u2_excit.detach(),
+                        ms_e1=ms_e1.detach(),
+                        ms_e2=ms_e2.detach(),
+                        gru_h=gru_h.detach(),
+                        hist_ring=hist_ring_ema,
+                        cached_edge=edge_seg[:, ema_seg_i].detach(),
+                        cached_ctx_cv=ctx_cv_seg[:, ema_seg_i].detach(),
+                        cached_ctx_mv=ctx_mv_seg[:, ema_seg_i].detach(),
+                        cached_edge_proj=None,
+                        glr_h=ema_snap_glr_h,
+                        learned_pair_state=ema_snap_lp_state,
+                        intent_h=ema_intent_h_snap,
+                        pair_state_stale=end_pair_state_stale,
+                    )
+                if v_st_use is not None and val_h_all_seq is not None and val_pair_corr_abs is not None:
+                    v_seg_idx = seg_tick_idx[v_st_use:]
+                    feats_out["val_h_all"] = val_h_all_seq
+                    feats_out["val_ctx_cv"] = ctx_cv_seg.detach()[:, v_seg_idx]
+                    feats_out["val_ctx_mv"] = ctx_mv_seg.detach()[:, v_seg_idx]
+                    feats_out["val_pair_corr_abs"] = val_pair_corr_abs
             return mu_seq, log_std_seq, end_state, feats_out
         return mu_seq, log_std_seq, end_state
 

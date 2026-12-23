@@ -290,6 +290,63 @@ class SymlogTwoHotValueHead(nn.Module):
 
         return torch.cat((cv_pool, mv_pool, pair_summary, obs_summary), dim=-1)
 
+    @torch.no_grad()
+    def extract_features_sequence(
+        self,
+        h_all_seq: torch.Tensor,
+        ctx_cv_seq: torch.Tensor,
+        ctx_mv_seq: torch.Tensor,
+        pair_corr_abs_seq: torch.Tensor,
+        obs_v2_seq: Optional[ObsV2Step] = None,
+    ) -> torch.Tensor:
+        """Vectorized sequence extraction `(B, T, feat_dim)` matching `extract_features` to `< 1e-6` with ZERO step loops."""
+        b, t_len, c, d_ch_state = ctx_cv_seq.shape
+        m = int(ctx_mv_seq.shape[2])
+        if int(d_ch_state) != self.d_ch:
+            raise ValueError(
+                f"ctx_cv_seq channel width d_ch={d_ch_state} does not match SymlogTwoHotValueHead.d_ch={self.d_ch}"
+            )
+        bt = b * t_len
+        dev = ctx_cv_seq.device
+        h_all_bt = h_all_seq.float().reshape(bt, c + m, self.d_ch)
+        cv_h = h_all_bt[:, :c, :] + 0.25 * ctx_cv_seq.float().reshape(bt, c, self.d_ch)
+        mv_h = h_all_bt[:, c : c + m, :] + 0.25 * ctx_mv_seq.float().reshape(bt, m, self.d_ch)
+
+        cv_mask: Optional[torch.Tensor] = None
+        mv_mask: Optional[torch.Tensor] = None
+        if obs_v2_seq is not None:
+            cv_mask = obs_v2_seq.cv_mask.to(device=dev).reshape(bt, c)
+            mv_mask = obs_v2_seq.mv_mask.to(device=dev).reshape(bt, m)
+
+        cv_pool = _masked_pool_mean_max_std(cv_h, cv_mask)  # (B*T, 3 * d_ch)
+        mv_pool = _masked_pool_mean_max_std(mv_h, mv_mask)  # (B*T, 3 * d_ch)
+
+        p_abs = pair_corr_abs_seq.float().reshape(bt, c, m, -1)
+        pair_cell_mean = p_abs.mean(dim=-1).reshape(bt, c * m)
+        pair_cell_max = p_abs.amax(dim=-1).reshape(bt, c * m)
+        if cv_mask is not None and mv_mask is not None:
+            pm_flat = ((cv_mask > 0.5)[:, :, None] & (mv_mask > 0.5)[:, None, :]).reshape(bt, c * m)
+        else:
+            pm_flat = None
+        pair_mean, _ = _masked_scalar_mean_max(pair_cell_mean, pm_flat)
+        _, pair_max = _masked_scalar_mean_max(pair_cell_max, pm_flat)
+        pair_summary = torch.cat((pair_mean, pair_max), dim=-1)
+
+        if obs_v2_seq is not None:
+            err_mean, err_max = _masked_scalar_mean_max(obs_v2_seq.err_eff.to(device=dev).reshape(bt, c).abs(), cv_mask)
+            vlo_mean, vlo_max = _masked_scalar_mean_max(obs_v2_seq.viol_lo.to(device=dev).reshape(bt, c).clamp_min(0.0), cv_mask)
+            vhi_mean, vhi_max = _masked_scalar_mean_max(obs_v2_seq.viol_hi.to(device=dev).reshape(bt, c).clamp_min(0.0), cv_mask)
+            dy_mean, dy_max = _masked_scalar_mean_max(obs_v2_seq.dy_innov.to(device=dev).reshape(bt, c).abs(), cv_mask)
+            du_mean, du_max = _masked_scalar_mean_max(obs_v2_seq.du_innov.to(device=dev).reshape(bt, m).abs(), mv_mask)
+            obs_summary = torch.cat(
+                (err_mean, err_max, vlo_mean, vlo_max, vhi_mean, vhi_max, dy_mean, dy_max, du_mean, du_max),
+                dim=-1,
+            )
+        else:
+            obs_summary = cv_h.new_zeros((bt, self._OBS_SUMMARY_DIM))
+
+        return torch.cat((cv_pool, mv_pool, pair_summary, obs_summary), dim=-1).view(b, t_len, self.feat_dim)
+
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         """Map public pooled features `(..., feat_dim)` -> TwoHot bin logits `(..., num_bins)` in FP32."""
         ac_type = _autocast_device_type(features.device)
