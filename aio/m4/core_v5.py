@@ -583,6 +583,36 @@ class M5State:
     learned_pair_state: Optional[LearnedPairState] = None
     # True ONLY if produced by a non-continuable cache replay lacking terminal pair/gram state
     pair_state_stale: bool = False
+    # Opt-in lazy circular hist_ring staging buffer (zero DRAM copy on non-refresh ticks; None/0 when idle)
+    _hist_stage: Optional[torch.Tensor] = None  # (B, C + M, cap, _HIST_TOKEN_DIM) FP32 or None
+    _hist_stage_len: int = 0
+
+    def __post_init__(self) -> None:
+        self._hist_stage_ver: int = (
+            int(self._hist_stage._version) if self._hist_stage is not None else -1
+        )
+
+    def flush_hist_ring(self) -> M5State:
+        """Materialize any pending lazy-staged tokens into `hist_ring` in one `torch.cat` (bit-exact)."""
+        k = int(self._hist_stage_len)
+        if k <= 0:
+            if self._hist_stage is None:
+                return self
+            return replace(self, _hist_stage=None, _hist_stage_len=0)
+        if self.hist_ring is None or self._hist_stage is None:
+            raise ValueError(
+                f"M5State.flush_hist_ring inconsistent staging state: "
+                f"_hist_stage_len={k}, hist_ring_is_none={self.hist_ring is None}, "
+                f"_hist_stage_is_none={self._hist_stage is None}"
+            )
+        hist = self.hist_ring.float()
+        w = int(hist.shape[2])
+        stage_valid = self._hist_stage.to(device=hist.device, dtype=torch.float32)[:, :, :k, :]
+        if k >= w:
+            flushed = stage_valid[:, :, -w:, :].contiguous()
+        else:
+            flushed = torch.cat((hist[:, :, k:, :], stage_valid), dim=2)
+        return replace(self, hist_ring=flushed, _hist_stage=None, _hist_stage_len=0)
 
     def _transform_fields(
         self,
@@ -607,7 +637,17 @@ class M5State:
                 kw[f.name] = int(val)
             else:
                 kw[f.name] = val
-        return M5State(**kw)
+        out = M5State(**kw)
+        if (
+            self._hist_stage is not None
+            and out._hist_stage is not None
+            and out._hist_stage.device == self._hist_stage.device
+            and out._hist_stage.device.type != "meta"
+            and out._hist_stage.untyped_storage().data_ptr()
+            == self._hist_stage.untyped_storage().data_ptr()
+        ):
+            out._hist_stage_ver = int(getattr(self, "_hist_stage_ver", -1))
+        return out
 
     def clone(self) -> M5State:
         return self._transform_fields(
@@ -661,11 +701,15 @@ class M5State:
             return self.index_select(sl, dim=0)
         if isinstance(sl, (list, tuple)):
             return self.index_select(torch.as_tensor(sl, dtype=torch.long), dim=0)
-        return self._transform_fields(
+        out = self._transform_fields(
             lambda t: t[sl],
             edge_proj_fn=lambda ep: ep.slice_batch(sl),
             learned_pair_fn=lambda lp: lp.slice_batch(sl),
         )
+        if out._hist_stage is not None:
+            out._hist_stage = out._hist_stage.clone()
+            out._hist_stage_ver = int(out._hist_stage._version)
+        return out
 
     @classmethod
     def cat_batch(cls, states: Sequence[M5State], dim: int = 0, *, strict_tick: bool = True) -> M5State:
@@ -681,6 +725,24 @@ class M5State:
                     f"M5State.cat_batch metadata mismatch at index {i}: "
                     f"(tick={s.tick}, has_ctx={s.has_ctx}) != ({tick0}, {has_ctx0})"
                 )
+        stage_lens = [int(s._hist_stage_len) for s in states]
+        has_any_stage = any((l > 0) or (s._hist_stage is not None) for s, l in zip(states, stage_lens))
+        if has_any_stage:
+            same_len = (stage_lens[0] > 0) and all(l == stage_lens[0] for l in stage_lens)
+            same_cap = (
+                same_len
+                and all(s._hist_stage is not None for s in states)
+                and all(
+                    int(s._hist_stage.shape[2]) == int(states[0]._hist_stage.shape[2])  # type: ignore[union-attr]
+                    for s in states
+                )
+            )
+            if not same_cap:
+                states = [
+                    s.flush_hist_ring() if (s._hist_stage_len > 0 or s._hist_stage is not None) else s
+                    for s in states
+                ]
+                stage_lens = [0] * len(states)
         kw: dict[str, Any] = {}
         for f in fields(cls):
             name = f.name
@@ -691,6 +753,8 @@ class M5State:
                 kw[name] = has_ctx0
             elif name == "pair_state_stale":
                 kw[name] = any(bool(v) for v in vals)
+            elif name == "_hist_stage_len":
+                kw[name] = int(stage_lens[0])
             elif name == "cached_edge_proj":
                 if all(isinstance(v, _EdgeReadoutCache) for v in vals):
                     kw[name] = _EdgeReadoutCache.cat_batch(vals, dim=dim)
@@ -762,6 +826,10 @@ class M5State:
                 kw[name] = False
             elif name == "cached_edge_proj":
                 kw[name] = None
+            elif name == "_hist_stage":
+                kw[name] = None
+            elif name == "_hist_stage_len":
+                kw[name] = 0
             elif name == "pair_state_stale":
                 kw[name] = bool(val) if keep_plant_memory else False
             elif name == "learned_pair_state":
@@ -856,6 +924,24 @@ class M5State:
                     f"M5State.hist_ring window mismatch: expected {cfg.window}, got {tuple(self.hist_ring.shape)}"
                 )
 
+        if int(self._hist_stage_len) < 0:
+            raise ValueError(f"M5State._hist_stage_len must be >= 0, got {self._hist_stage_len}")
+        if int(self._hist_stage_len) > 0:
+            if self.hist_ring is None or self._hist_stage is None:
+                raise ValueError(
+                    f"M5State._hist_stage_len={self._hist_stage_len} requires non-None hist_ring and _hist_stage"
+                )
+            if int(self._hist_stage.shape[2]) < int(self._hist_stage_len):
+                raise ValueError(
+                    f"M5State._hist_stage capacity {int(self._hist_stage.shape[2])} < "
+                    f"_hist_stage_len={self._hist_stage_len}"
+                )
+            if nc is not None and nm is not None and int(self._hist_stage.shape[1]) != (int(nc) + int(nm)):
+                raise ValueError(
+                    f"M5State._hist_stage channel dim mismatch: expected {int(nc) + int(nm)}, "
+                    f"got {tuple(self._hist_stage.shape)}"
+                )
+
         if nc is not None and nm is not None:
             if tuple(self.cached_edge.shape[:3]) != (b_ref, int(nc), int(nm)):
                 raise ValueError(
@@ -907,7 +993,7 @@ class M5State:
         Covers `ms_e1`, `ms_e2`, `gru_h` (`gru_ms`), `glr_h` (`gated_linear`), all 10 tensors of
         `learned_pair_state` (`learned_gated`), and `cached_edge`, `cached_ctx_cv`, `cached_ctx_mv`.
         """
-        base = self.detach()
+        base = self.detach().flush_hist_ring()
         carry: dict[str, torch.Tensor] = {}
 
         def _leaf(t: torch.Tensor) -> torch.Tensor:
@@ -2923,6 +3009,7 @@ class M5Policy(nn.Module):
         *,
         return_features: bool = False,
         return_refresh_stats: bool = False,
+        lazy_hist_ring: bool = False,
     ) -> Union[
         tuple[torch.Tensor, torch.Tensor, M5State],
         tuple[torch.Tensor, torch.Tensor, M5State, dict[str, Any]],
@@ -2935,6 +3022,9 @@ class M5Policy(nn.Module):
             dt: `(B,)` or scalar physical period in seconds.
             state: Previous `M5State` (auto-initialized if None).
             return_features: If True (training only!), also return dict with `edge_feat`, `cv_feat`, `mv_feat`.
+            lazy_hist_ring: If True, stage `tok_cur` into a tiny `(B, N, refresh, 25)` buffer on
+                non-refresh ticks instead of copying the full `hist_ring`, flushing bit-exact right
+                before slow refresh (or on `flush_hist_ring()` / `lazy_hist_ring=False`). Default False.
 
         Returns:
             `(mu, log_std, next_state)` (or 4-tuple with `features` when `return_features=True`).
@@ -3051,15 +3141,87 @@ class M5Policy(nn.Module):
                 h_mv = gru_h_next[:, c:]
                 glr_h_next = None
 
+            need_refresh = (not st.has_ctx) or ((st.tick % self.cfg.refresh) == 0)
             if self.cfg.use_temporal_transformer:
                 assert st.hist_ring is not None
                 tok_cur = self._pack_hist_token(obs.cv_feat.float(), obs.mv_feat.float()).unsqueeze(2)
-                hist_ring_next: Optional[torch.Tensor] = torch.cat((st.hist_ring.float()[:, :, 1:, :], tok_cur), dim=2)
+                k_pending = int(st._hist_stage_len)
+                w_hist = int(st.hist_ring.shape[2])
+                if (not lazy_hist_ring) or need_refresh:
+                    if k_pending > 0:
+                        assert st._hist_stage is not None
+                        stage_valid = st._hist_stage.to(device=dev, dtype=torch.float32)[:, :, :k_pending, :]
+                        total_new = k_pending + 1
+                        if total_new >= w_hist:
+                            hist_ring_next: Optional[torch.Tensor] = torch.cat(
+                                (stage_valid, tok_cur), dim=2
+                            )[:, :, -w_hist:, :].contiguous()
+                        else:
+                            hist_ring_next = torch.cat(
+                                (st.hist_ring.float()[:, :, total_new:, :], stage_valid, tok_cur), dim=2
+                            )
+                    else:
+                        hist_ring_next = torch.cat((st.hist_ring.float()[:, :, 1:, :], tok_cur), dim=2)
+                    hist_stage_next: Optional[torch.Tensor] = None
+                    hist_stage_len_next: int = 0
+                else:
+                    cap = max(1, int(self.cfg.refresh))
+                    base_hist = st.hist_ring
+                    stage = st._hist_stage
+                    if k_pending >= cap:
+                        assert stage is not None
+                        stage_valid = stage.to(device=dev, dtype=torch.float32)[:, :, :k_pending, :]
+                        if k_pending >= w_hist:
+                            base_hist = stage_valid[:, :, -w_hist:, :].contiguous()
+                        else:
+                            base_hist = torch.cat((base_hist.float()[:, :, k_pending:, :], stage_valid), dim=2)
+                        k_pending = 0
+                        stage = None
+                    hist_ring_next = base_hist
+                    can_inplace = (
+                        stage is not None
+                        and k_pending > 0
+                        and (not torch.is_grad_enabled())
+                        and (not stage.requires_grad)
+                        and (not tok_cur.requires_grad)
+                        and (int(stage._version) == int(getattr(st, "_hist_stage_ver", -1)))
+                        and int(stage.shape[0]) == b
+                        and int(stage.shape[1]) == (c + m)
+                        and int(stage.shape[2]) > k_pending
+                        and int(stage.shape[3]) == _HIST_TOKEN_DIM
+                        and stage.dtype == torch.float32
+                        and stage.device == dev
+                    )
+                    if can_inplace:
+                        assert stage is not None
+                        stage[:, :, k_pending : k_pending + 1, :] = tok_cur
+                        hist_stage_next = stage
+                        hist_stage_len_next = k_pending + 1
+                    elif torch.is_grad_enabled() or tok_cur.requires_grad or (stage is not None and stage.requires_grad):
+                        if k_pending > 0:
+                            assert stage is not None
+                            hist_stage_next = torch.cat((stage.float()[:, :, :k_pending, :], tok_cur), dim=2)
+                        else:
+                            hist_stage_next = tok_cur
+                        hist_stage_len_next = k_pending + 1
+                    else:
+                        stage_new = torch.zeros(
+                            (b, c + m, cap, _HIST_TOKEN_DIM), device=dev, dtype=torch.float32
+                        )
+                        if k_pending > 0:
+                            assert stage is not None
+                            stage_new[:, :, :k_pending, :] = stage.to(device=dev, dtype=torch.float32)[
+                                :, :, :k_pending, :
+                            ]
+                        stage_new[:, :, k_pending : k_pending + 1, :] = tok_cur
+                        hist_stage_next = stage_new
+                        hist_stage_len_next = k_pending + 1
             else:
                 hist_ring_next = None
+                hist_stage_next = None
+                hist_stage_len_next = 0
 
         # 3. Refresh slow blocks on cadence ticks or cold start (BF16 allowed on heavy Transformer/Axial!)
-        need_refresh = (not st.has_ctx) or ((st.tick % self.cfg.refresh) == 0)
         ref_ps_out: Optional[torch.Tensor] = None
         ref_gr_out: Optional[torch.Tensor] = None
         if need_refresh:
@@ -3180,6 +3342,8 @@ class M5Policy(nn.Module):
             cached_edge_proj=cached_edge_proj,
             glr_h=glr_h_next,
             learned_pair_state=learned_pair_next,
+            _hist_stage=hist_stage_next,
+            _hist_stage_len=hist_stage_len_next,
         )
         if return_features or return_refresh_stats:
             feats: dict[str, Any] = dict(edge_feat=cached_edge, cv_feat=cv_node, mv_feat=mv_node)
@@ -3231,6 +3395,8 @@ class M5Policy(nn.Module):
         dev = obs_seq.cv_feat.device
         st = self.init_state(b, c, m, device=dev) if init_state is None else init_state
         st.validate_for_config(self.cfg, batch=b, nc=c, nm=m)
+        if st._hist_stage_len > 0:
+            st = st.flush_hist_ring()
 
         if cache_in is None and st.pair_state_stale:
             raise RuntimeError(
@@ -4028,26 +4194,34 @@ def _strip_prefix(key: str, prefix: str) -> str:
     return key[len(prefix) :] if key.startswith(prefix) else key
 
 
+def _strip_orig_mod_segments(key: str) -> str:
+    parts = [p for p in str(key).split(".") if p != "_orig_mod"]
+    return ".".join(parts)
+
+
 def export_deploy_state_dict(
     model_or_state: Union[M5Policy, M5TrainWrapper, Mapping[str, torch.Tensor]],
 ) -> dict[str, torch.Tensor]:
     """Strip 100% of training-only `aux_heads` & `critic` weights and verify zero forbidden keys remain."""
-    if isinstance(model_or_state, M5TrainWrapper):
-        raw_sd: Mapping[str, torch.Tensor] = model_or_state.state_dict()
-    elif isinstance(model_or_state, M5Policy):
-        raw_sd = model_or_state.state_dict()
-    elif isinstance(model_or_state, Mapping):
-        raw_sd = model_or_state
+    cur: Any = model_or_state
+    while hasattr(cur, "_orig_mod"):
+        cur = cur._orig_mod
+    if isinstance(cur, M5TrainWrapper):
+        raw_sd: Mapping[str, torch.Tensor] = cur.state_dict()
+    elif isinstance(cur, M5Policy):
+        raw_sd = cur.state_dict()
+    elif isinstance(cur, Mapping):
+        raw_sd = cur
     else:
         raise TypeError(f"Expected M5Policy, M5TrainWrapper, or state_dict Mapping; got {type(model_or_state).__name__}")
 
     clean: dict[str, torch.Tensor] = {}
     for k, v in raw_sd.items():
-        nk = _strip_prefix(str(k), "_orig_mod.")
+        nk = _strip_orig_mod_segments(str(k))
         if nk.startswith("aux_heads.") or nk.startswith("critic."):
             continue
         nk = _strip_prefix(nk, "policy.")
-        nk = _strip_prefix(nk, "_orig_mod.")
+        nk = _strip_orig_mod_segments(nk)
         lower_k = nk.lower()
         for frag in _FORBIDDEN_DEPLOY_FRAGMENTS:
             if frag in lower_k:
