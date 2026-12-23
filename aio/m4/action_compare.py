@@ -288,6 +288,8 @@ def _opaque_latent_state_norms(st: M5State) -> tuple[float, float]:
     ]
     if st.glr_h is not None:
         tensors.append(st.glr_h)
+    if st.intent_h is not None:
+        tensors.append(st.intent_h)
     if st.learned_pair_state is not None:
         tensors.extend(st.learned_pair_state.to_tuple())
     linf = 0.0
@@ -1972,10 +1974,10 @@ def compute_action_compare_aux_loss(
     n_approx_mismatch = sum(1 for d in recon_diags if d["approx_state_mismatch"])
     warmup_warnings = [str(d["warning"]) for d in recon_diags if d.get("warning") is not None]
 
-    # Group active samples by exact (C, M, has_ctx, need_refresh, has_hist_ring, has_glr, has_lp) for bit-exact batched step_act!
+    # Group active samples by exact (C, M, has_ctx, need_refresh, has_hist_ring, has_glr, has_lp, has_intent) for bit-exact batched step_act!
     refresh = int(policy.cfg.refresh)
     groups: dict[
-        tuple[int, int, bool, bool, bool, bool, bool],
+        tuple[int, int, bool, bool, bool, bool, bool, bool],
         list[tuple[int, ActionComparisonSample, M5State, int, float]],
     ] = {}
     for item, st_f in zip(active_items, recon_states):
@@ -1991,6 +1993,7 @@ def compute_action_compare_aux_loss(
             st_f.hist_ring is not None,
             st_f.glr_h is not None,
             st_f.learned_pair_state is not None,
+            st_f.intent_h is not None,
         )
         groups.setdefault(gkey, []).append((orig_idx, s, st_f, eff_lag, w_s))
 
