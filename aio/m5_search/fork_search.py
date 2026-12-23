@@ -18,7 +18,7 @@ Implements Endgame Sampled-MuZero Real-Hflash Fork Search:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dc_replace
 import math
 import statistics
 from typing import Any, Literal, Mapping, Optional, Sequence, Union
@@ -59,7 +59,21 @@ from aio.m5_search.horizon_adapt import (
 from hflash.core.rng import compute_row_key
 from hflash.core.step import observe as hflash_observe
 from hflash.core.step import step as hflash_step
-from hflash.core.types import L_FAIL, ProcessBatch, SimState
+from hflash.core.types import (
+    BIG,
+    FAULT_SLEW_DEGRADE,
+    L_FAIL,
+    CapSpec,
+    FaultSpec,
+    ProcessBatch,
+    SimState,
+)
+
+SHOCK_Y_STEP: int = 0
+SHOCK_CLIP_OR_SLIP: int = 1
+SHOCK_AUTH_FLIP: int = 2
+SHOCK_SP_REV: int = 3
+SHOCK_KIND_NAMES: tuple[str, ...] = ("y_step", "clip_or_slip", "auth_flip", "sp_rev")
 
 
 @dataclass
@@ -109,6 +123,12 @@ class SearchConfig:
     compact_candidate_bank: bool = False
     urgency_coord: Optional[bool] = None
     adaptive_compute_alloc: bool = False
+    persist_revise_distill: bool = False
+    persist_chunk_len: int = 6
+    persist_long_delay_chunk_len: int = 10
+    persist_midpoint_check: bool = True
+    revise_counterfactual_prob: float = 1.0
+    revise_tail_len: int = 3
 
 
 @dataclass
@@ -139,6 +159,13 @@ class ForkSearchResult:
     chunk_auth_mask: Optional[torch.Tensor] = None       # (B, M_max, M) bool or None
     chunk_value_targets: Optional[torch.Tensor] = None   # (B, M_max) float32 or None
     chunk_valid_mask: Optional[torch.Tensor] = None      # (B, M_max) bool or None
+    rev_obs_v2: Optional[list[ObsV2Step]] = None         # list of L_R_max ObsV2Step (tau=1..L_R_max)
+    rev_actions: Optional[torch.Tensor] = None           # (B, M_R_max, M) float32 or None
+    rev_auth_mask: Optional[torch.Tensor] = None         # (B, M_R_max, M) bool or None
+    rev_valid_mask: Optional[torch.Tensor] = None        # (B, M_R_max) bool or None
+    rev_shock_tau: Optional[torch.Tensor] = None         # (B,) long (0 if absent, else tau_s in {1, 2})
+    rev_shock_kind: Optional[torch.Tensor] = None        # (B,) long (0..3)
+    rev_confidence: Optional[torch.Tensor] = None        # (B,) float32 (0.0 if absent, else [0.1, 1.0])
 
 
 def _select_obs_v2_state(st: ObsV2State, idx: torch.Tensor) -> ObsV2State:
@@ -2900,6 +2927,1517 @@ def _replay_winner_dense_chunk(
     )
 
 
+def _scatter_obs_v2_step(dst: ObsV2Step, idx: torch.Tensor, src: ObsV2Step) -> ObsV2Step:
+    """Return a cloned `ObsV2Step` with rows at `idx` replaced by `src` (zero CPU sync)."""
+    idx_l = idx.to(device=dst.cv_feat.device, dtype=torch.long)
+
+    def _put(d: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+        out = d.clone()
+        out[idx_l] = s.to(device=d.device, dtype=d.dtype)
+        return out
+
+    return ObsV2Step(
+        cv_feat=_put(dst.cv_feat, src.cv_feat),
+        mv_feat=_put(dst.mv_feat, src.mv_feat),
+        dy_innov=_put(dst.dy_innov, src.dy_innov),
+        d2y_innov=_put(dst.d2y_innov, src.d2y_innov),
+        du_innov=_put(dst.du_innov, src.du_innov),
+        cv_mask=_put(dst.cv_mask, src.cv_mask),
+        mv_mask=_put(dst.mv_mask, src.mv_mask),
+        is_dv=_put(dst.is_dv, src.is_dv),
+        is_flat=_put(dst.is_flat, src.is_flat),
+        err_eff=_put(dst.err_eff, src.err_eff),
+        viol_lo=_put(dst.viol_lo, src.viol_lo),
+        viol_hi=_put(dst.viol_hi, src.viol_hi),
+        log_stiff=_put(dst.log_stiff, src.log_stiff),
+        cv_weight=_put(dst.cv_weight, src.cv_weight),
+        mv_auth=_put(dst.mv_auth, src.mv_auth),
+    )
+
+
+def _pub_to_int_cv_idx(batch: ProcessBatch, u_idx: int, c_pub: int) -> int:
+    if batch.row_perm is None:
+        return int(c_pub)
+    rp = batch.row_perm
+    return int(rp[c_pub].item()) if rp.ndim == 1 else int(rp[u_idx, c_pub].item())
+
+
+def _pub_to_int_mv_idx(batch: ProcessBatch, u_idx: int, m_pub: int) -> int:
+    if batch.mv_perm is None:
+        return int(m_pub)
+    mp = batch.mv_perm
+    return int(mp[m_pub].item()) if mp.ndim == 1 else int(mp[u_idx, m_pub].item())
+
+
+def _select_primary_cv_internal(batch: ProcessBatch, sim_st: SimState, u_idx: int) -> int:
+    """Pick the highest-error controlled CV in internal (unpermuted) row coordinates."""
+    c = batch.c
+    ctrl = (c["rowm"][u_idx] > 0) & (c["dvr"][u_idx] <= 0)
+    if not bool(ctrl.any().item()):
+        return 0
+    band = c["bandf"][u_idx].clamp_min(1e-12)
+    err_abs = (sim_st.y[u_idx] - sim_st.target[u_idx]).abs() / band
+    # Add tiny tie-breaker preferring tracked CVs with higher cvw
+    seg0 = batch.seg_at(0)[u_idx : u_idx + 1]
+    t0 = batch.task(seg0)
+    cvw = t0["cvw"][0] if "cvw" in t0 else torch.ones_like(err_abs)
+    score = err_abs + 1e-3 * cvw + 1e-4 * (c["trk"][u_idx] > 0).to(err_abs.dtype)
+    score = torch.where(ctrl, score, torch.full_like(score, -1e9))
+    return int(torch.argmax(score).item())
+
+
+def _select_primary_mv_public(
+    plan_ref: torch.Tensor,
+    auth_mask: torch.Tensor,
+    u_idx: int,
+) -> int:
+    """Pick the primary active writable MV in public (permuted) coordinates."""
+    auth_u = auth_mask[u_idx].to(dtype=torch.bool)
+    mag = plan_ref[u_idx].abs()
+    if bool(auth_u.any().item()):
+        score = torch.where(auth_u, mag, torch.full_like(mag, -1e9))
+        return int(torch.argmax(score).item())
+    return int(torch.argmax(mag).item())
+
+
+@torch.no_grad()
+def _run_midpoint_micro_check(
+    *,
+    policy: M5Policy,
+    batch_chk: ProcessBatch,
+    sim_st_chk: SimState,
+    obs_t_chk: Mapping[str, Any],
+    obs_st_pre_chk: ObsV2State,
+    obs_st_post_chk: ObsV2State,
+    m5_st_pre_chk: M5State,
+    m5_st_post_chk: M5State,
+    mu_chk: torch.Tensor,
+    prev_req_chk: torch.Tensor,
+    prior_chk: torch.Tensor,
+    dt_chk: torch.Tensor,
+    plan_rem_chk: torch.Tensor,
+    blend_rem_chk: torch.Tensor,
+    exec_rem_chk: torch.Tensor,
+    plan_act_chk: torch.Tensor,
+    plan_t0_chk: torch.Tensor,
+    h_chk_u: list[int],
+    gamma_chk_u: list[float],
+    k_chk: int,
+    search_seed: int,
+    cfg: SearchConfig,
+    unpaired_obs: bool,
+    calm: bool,
+    value_head: Optional[Any],
+    device: torch.device,
+    max_parallel_envs: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compact `K_chk = 4, W = 1, H_chk <= 48` closed-loop midpoint verification micro-search.
+
+    Candidates:
+      0: `continue_p*`           (continue remaining winning plan)
+      1: `pi_old`                (hand control back to frozen student policy)
+      2: `hold_full`             (zero move across `H_chk`)
+      3: `brake(-0.5 * p*[tau])` (2-tick counter-brake then hold zero across `H_chk`)
+
+    Returns:
+      `(strict_switch, win_k, brake_act, v_target_win)` on `device`.
+    """
+    b_c, l_rem, nmv = plan_rem_chk.shape
+    sim_dev = batch_chk.device
+    k_cnt = 4
+    h_chk_max = max(1, max(h_chk_u))
+    l_plan_c = max(2, l_rem)
+    use_fp64_clip = not bool(getattr(cfg, "fast_fp32_clip", False))
+
+    cand_plan = torch.zeros((b_c, k_cnt, l_plan_c, nmv), device=device, dtype=torch.float32)
+    cand_blend = torch.zeros((b_c, k_cnt, l_plan_c), device=device, dtype=torch.float32)
+    cand_exec = torch.ones((b_c, k_cnt), device=device, dtype=torch.long)
+
+    h_chk_t = torch.tensor(h_chk_u, device=device, dtype=torch.long)
+
+    # k = 0: continue_p*
+    cand_plan[:, 0, :l_rem, :] = plan_rem_chk
+    cand_blend[:, 0, :l_rem] = blend_rem_chk
+    cand_exec[:, 0] = exec_rem_chk.clamp_min(0)
+
+    # k = 1: pi_old (blend = 0.0, exec_len = 1)
+    cand_plan[:, 1, 0, :] = mu_chk
+    cand_blend[:, 1, :] = 0.0
+    cand_exec[:, 1] = 1
+
+    # k = 2: hold_full (plan = 0.0, blend = 1.0, exec_len = H_chk)
+    cand_plan[:, 2, :, :] = 0.0
+    cand_blend[:, 2, :] = 1.0
+    cand_exec[:, 2] = h_chk_t
+
+    # k = 3: brake(-0.5 * p*[tau_r]) for 2 ticks then hold 0.0 across H_chk
+    p_ref = torch.where(plan_act_chk.abs() > 1e-3, plan_act_chk, plan_t0_chk)
+    brake_raw = (-0.5 * p_ref).clamp(-1.0, 1.0)
+    _auth_b, brake_clipped = compute_public_write_auth_and_clip(
+        obs_t_chk, brake_raw, device=device, unbatched=False, use_fp64=use_fp64_clip
+    )
+    cand_plan[:, 3, 0, :] = brake_clipped
+    if l_plan_c >= 2:
+        cand_plan[:, 3, 1, :] = brake_clipped
+    cand_blend[:, 3, :] = 1.0
+    cand_exec[:, 3] = h_chk_t
+
+    cand_macro = cand_plan[:, :, :1, :].contiguous()
+
+    # Build W = 1 eval batch with fresh CRN seed strictly independent of future episode events
+    idx_bk = torch.arange(b_c, device=sim_dev, dtype=torch.long).repeat_interleave(k_cnt)
+    eval_batch_bk = batch_chk.select_units(idx_bk)
+    if cfg.resample_future_disturbances:
+        mid_seed = ((int(search_seed) ^ 0x4D494450) + int(k_chk) * 131) & 0x7FFFFFFFFFFFFFFF
+        assign_crn_search_seeds(eval_batch_bk, n_units=b_c, group_size=k_cnt, search_seed=mid_seed)
+
+    res_chk = _rollout_candidates_single_mc(
+        policy=policy,
+        eval_batch_bwk=eval_batch_bk,
+        sim_state_bw=sim_st_chk,
+        obs_state=obs_st_pre_chk,
+        m5_state=m5_st_pre_chk,
+        prev_req=prev_req_chk,
+        prior=prior_chk,
+        dt=dt_chk,
+        cand_macro=cand_macro,
+        cand_exec_len=cand_exec,
+        n_units=b_c,
+        n_worlds=1,
+        fork_tick=int(k_chk),
+        cfg=cfg,
+        unpaired_obs=unpaired_obs,
+        calm=calm,
+        value_head=value_head,
+        device=device,
+        max_parallel_envs=max_parallel_envs,
+        cand_plan=cand_plan,
+        cand_blend=cand_blend,
+        h_roll_eff=h_chk_max,
+        gamma_eff=float(gamma_chk_u[0]),
+        offset0_cache=(obs_t_chk, mu_chk, obs_st_post_chk, m5_st_post_chk),
+        h_roll_u=h_chk_u,
+        gamma_u=gamma_chk_u,
+        enable_tier2_narrowing=False,
+        enable_dead_early_exit=True,
+        has_tail_hold=True,
+    )
+
+    rc = res_chk["rollout_cost"][:, 0, :]       # (b_c, 4) float64
+    tv = res_chk["tail_val"][:, 0, :]           # (b_c, 4) float64
+    tr = res_chk["tail_raw"][:, 0, :]           # (b_c, 4) float64
+    surv = res_chk["survived"][:, 0, :]         # (b_c, 4) bool
+    sticks = res_chk["survival_ticks"][:, 0, :] # (b_c, 4) long
+
+    h_f64 = torch.tensor([float(x) for x in h_chk_u], device=device, dtype=torch.float64)[:, None]
+    g_f64 = torch.tensor([float(x) for x in gamma_chk_u], device=device, dtype=torch.float64)
+    surv_f = surv.to(torch.float64)
+    sticks_f = sticks.to(torch.float64)
+    trip_pen = (1.0 - surv_f) * (float(L_FAIL) * (h_f64 - sticks_f + 1.0))
+    q_chk = rc + tv + trip_pen
+
+    order = _lexicographic_order(q_chk, surv, surv_f, sticks)
+    win_k = order[:, 0]
+    ar_c = torch.arange(b_c, device=device, dtype=torch.long)
+    q_cont = q_chk[:, 0]
+    q_win = q_chk[ar_c, win_k]
+    surv_cont = surv[:, 0]
+    surv_win = surv[ar_c, win_k]
+    sticks_cont = sticks[:, 0]
+    sticks_win = sticks[ar_c, win_k]
+
+    cost_sc = torch.maximum(q_cont.abs(), q_win.abs()).clamp_min(1e-12)
+    tie_thr = torch.maximum(
+        torch.full_like(cost_sc, float(cfg.tie_abs_tol)),
+        float(cfg.tie_rel_tol) * cost_sc,
+    )
+    better_surv = (~surv_cont) & (surv_win | (sticks_win > sticks_cont))
+    better_cost = (surv_win == surv_cont) & ((q_cont - q_win) > tie_thr)
+    strict_switch = (win_k != 0) & (better_surv | better_cost)
+
+    g_pow_h = torch.pow(g_f64, h_f64.squeeze(1))
+    one_m_g = 1.0 - g_f64
+    eff_h = torch.where(one_m_g.abs() > 1e-9, (1.0 - g_pow_h) / one_m_g.clamp_min(1e-9), h_f64.squeeze(1))
+    win_rc = rc[ar_c, win_k]
+    win_tr = tr[ar_c, win_k]
+    v_target_win = torch.where(surv_win, win_rc + g_pow_h * win_tr, float(L_FAIL) * eff_h)
+
+    return strict_switch, win_k, brake_clipped, v_target_win
+
+
+@torch.no_grad()
+def _replay_winner_persist_branch(
+    *,
+    policy: M5Policy,
+    frozen_b: ProcessBatch,
+    sim_state_0: SimState,
+    obs_fork: Mapping[str, Any],
+    obs_st_after_0: ObsV2State,
+    m5_after_0: M5State,
+    mu_fork: torch.Tensor,
+    prior_b: torch.Tensor,
+    dt_b: torch.Tensor,
+    best_plan_b: torch.Tensor,
+    best_blend_b: torch.Tensor,
+    best_exec_b: torch.Tensor,
+    target_value_64: torch.Tensor,
+    allow_pr: torch.Tensor,
+    m_b: torch.Tensor,
+    fork_tick: int,
+    search_seed: int,
+    h_roll_eff: int,
+    gamma_eff: float,
+    cfg: SearchConfig,
+    unpaired_obs: bool,
+    calm: bool,
+    value_head: Optional[Any],
+    device: torch.device,
+    max_parallel_envs: int,
+    h_roll_u_list: Optional[list[int]] = None,
+    gamma_u_64: Optional[torch.Tensor] = None,
+) -> tuple[
+    list[ObsV2Step],
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    float,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    """Roll closed-loop verified Persist trajectory (`Branch P`) with midpoint check at `tau_r = min(4, M_P // 2)`.
+
+    Strictly frozen on `frozen_b` (`w = 0`, `mc_i = 0` CRN — ZERO future episode events!).
+    When `cfg.persist_midpoint_check=True`, verifies `continue_p*` vs `{pi_old, hold_full, brake}`
+    at `tau_r`: switches `Branch P` at `tau >= tau_r` to `hold_full`/`brake` (or truncates at `tau_r`
+    if `pi_old` wins), catching open-loop overshoot BEFORE it enters replay.
+    """
+    b, L_plan, nmv = best_plan_b.shape
+    sim_dev = frozen_b.device
+    m_max = max(1, int(m_b.amax().item()))
+    ac_type = device.type if device.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
+    ac_enabled = bool(cfg.use_bf16 and device.type == "cuda")
+    use_fp64_clip = not bool(getattr(cfg, "fast_fp32_clip", False))
+    lazy_hr = bool(getattr(cfg, "lazy_hist_ring", False))
+    guard_mode: Any = cfg.guard_mode
+    cost_field = str(cfg.cost_field)
+    do_mid_check = bool(getattr(cfg, "persist_midpoint_check", True)) and (m_max >= 2)
+
+    # Extend working plan/blend buffers to cover at least m_max ticks so midpoint switches apply seamlessly
+    l_ext = max(L_plan, m_max)
+    plan_work = torch.zeros((b, l_ext, nmv), device=device, dtype=torch.float32)
+    blend_work = torch.zeros((b, l_ext), device=device, dtype=torch.float32)
+    plan_work[:, :L_plan, :] = best_plan_b
+    blend_work[:, :L_plan] = best_blend_b
+    if l_ext > L_plan and (
+        bool(getattr(cfg, "full_horizon_hold", False)) or bool(getattr(cfg, "adaptive_compute_alloc", False))
+    ):
+        tail_hold_mask = best_exec_b > L_plan
+        blend_work[:, L_plan:] = torch.where(
+            tail_hold_mask[:, None],
+            torch.ones((b, l_ext - L_plan), device=device, dtype=torch.float32),
+            blend_work[:, L_plan:],
+        )
+    exec_work = best_exec_b.clone()
+    m_b_work = m_b.clone()
+
+    # Midpoint tick tau_r = min(4, M_P // 2) strictly for allow_pr units with M_P >= 2
+    tau_r_u = torch.where(
+        allow_pr & (m_b_work >= 2),
+        (m_b_work // 2).clamp(min=1, max=4),
+        torch.full_like(m_b_work, -1),
+    )
+
+    chunk_actions = torch.zeros((b, m_max, nmv), device=device, dtype=torch.float32)
+    chunk_auth_mask = torch.zeros((b, m_max, nmv), device=device, dtype=torch.bool)
+    chunk_value_targets = torch.zeros((b, m_max), device=device, dtype=torch.float32)
+    alive_track = torch.zeros((b, m_max), device=device, dtype=torch.bool)
+    chunk_obs_v2: list[ObsV2Step] = []
+
+    zero_f32 = torch.zeros((b,), device=device, dtype=torch.float32)
+    zero_f64 = torch.zeros((b,), device=device, dtype=torch.float64)
+
+    sim_st_r = sim_state_0.clone()
+    stopped_sim_r = (sim_st_r.fail | sim_st_r.tripped).to(device=sim_dev, dtype=torch.bool)
+    had_ev_r = (sim_st_r.fail | sim_st_r.tripped).to(device=device, dtype=torch.bool)
+
+    # tau = 0: reuse exact pre-computed offset=0 policy outputs & obs_fork
+    use_p0 = exec_work > 0
+    w_b0 = torch.where(use_p0, blend_work[:, 0], zero_f32)
+    p_0 = plan_work[:, 0, :]
+    blended_0 = ((1.0 - w_b0[:, None]) * mu_fork + w_b0[:, None] * p_0).clamp(-1.0, 1.0)
+    action_raw_0 = torch.where(
+        w_b0[:, None] <= 0.0,
+        mu_fork,
+        torch.where(w_b0[:, None] >= 1.0, p_0, blended_0),
+    )
+    alive_pre_0 = (~stopped_sim_r).to(device=device, dtype=torch.bool)
+    auth_0, clipped_0 = compute_public_write_auth_and_clip(
+        obs_fork, action_raw_0, device=device, unbatched=False, use_fp64=use_fp64_clip
+    )
+    exec_act_0 = clipped_0 * alive_pre_0[:, None].float()
+
+    chunk_actions[:, 0, :] = exec_act_0
+    chunk_auth_mask[:, 0, :] = auth_0
+    chunk_value_targets[:, 0] = target_value_64.to(dtype=torch.float32)
+    alive_track[:, 0] = True
+
+    n_mid_checked = 0
+    n_mid_revised = 0
+
+    if m_max > 1:
+        replay_batch_b = frozen_b.select_units(torch.arange(b, device=sim_dev, dtype=torch.long))
+        if cfg.resample_future_disturbances:
+            mc0_seed = int(search_seed) & 0x7FFFFFFFFFFFFFFF
+            assign_crn_search_seeds(replay_batch_b, n_units=b, group_size=1, search_seed=mc0_seed)
+
+        sim_st_r, out_0 = hflash_step(
+            replay_batch_b,
+            sim_st_r,
+            exec_act_0.to(device=sim_dev, dtype=replay_batch_b.dtype),
+            int(fork_tick),
+            guard_mode=guard_mode,
+            calm=calm,
+            unpermute=True,
+        )
+        raw_m0 = out_0.loss if cost_field == "loss" else out_0.cost
+        nf_0 = ~torch.isfinite(raw_m0)
+        ev_0 = (out_0.fail | out_0.trip | nf_0).to(device=device, dtype=torch.bool)
+        live_0 = (~had_ev_r) & (~ev_0)
+        had_ev_r = had_ev_r | ev_0
+        step_c0 = (
+            raw_m0.to(device=device, dtype=torch.float64)
+            .nan_to_num(nan=float(L_FAIL), posinf=float(L_FAIL), neginf=0.0)
+            .clamp(0.0, float(L_FAIL))
+        )
+        v_anchor = target_value_64.clone()
+        cum_cost = torch.where(live_0, step_c0, zero_f64)
+        g_step_64 = (
+            torch.full((b,), float(gamma_eff), device=device, dtype=torch.float64)
+            if gamma_u_64 is None
+            else gamma_u_64.to(device=device, dtype=torch.float64).reshape(b)
+        )
+        disc_pow = g_step_64.clone()
+        stopped_sim_r = stopped_sim_r | ev_0.to(device=sim_dev)
+        prev_req_r = exec_act_0
+        obs_st_r = obs_st_after_0.clone()
+        m5_st_r = m5_after_0.detach().clone()
+
+        for tau in range(1, m_max):
+            k_sim = int(fork_tick) + tau
+            alive_pre_t = (~stopped_sim_r).to(device=device, dtype=torch.bool)
+            chk_mask_t = (
+                (tau_r_u == tau) & alive_pre_t
+                if do_mid_check
+                else torch.zeros((b,), device=device, dtype=torch.bool)
+            )
+            has_mid_chk_t = bool(chk_mask_t.any().item())
+            if has_mid_chk_t:
+                obs_st_pre_t: Optional[ObsV2State] = obs_st_r.clone()
+                m5_st_pre_t: Optional[M5State] = m5_st_r.detach().clone()
+                sim_st_pre_t: Optional[SimState] = sim_st_r.clone()
+            else:
+                obs_st_pre_t = None
+                m5_st_pre_t = None
+                sim_st_pre_t = None
+
+            obs_t = hflash_observe(replay_batch_b, sim_st_r, k_sim, units="normalized", unpaired=unpaired_obs)
+            obs_v2_t, obs_st_r = build_obs_v2_from_public_obs(
+                obs_t,
+                mv_req=prev_req_r,
+                state=obs_st_r,
+                units="normalized",
+                device=device,
+            )
+            chunk_obs_v2.append(obs_v2_t)
+
+            with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                mu_t, _ls_t, m5_st_r = policy.step_act(
+                    obs_v2_t,
+                    prior_b,
+                    dt_b,
+                    m5_st_r,
+                    lazy_hist_ring=lazy_hr,
+                )
+            mu_f = torch.nan_to_num(mu_t.float(), nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
+
+            def _planned_action(tau_cur: int) -> torch.Tensor:
+                use_pt = tau_cur < exec_work
+                w_bt = torch.where(use_pt, blend_work[:, tau_cur], zero_f32)
+                p_t = plan_work[:, tau_cur, :]
+                blended_t = ((1.0 - w_bt[:, None]) * mu_f + w_bt[:, None] * p_t).clamp(-1.0, 1.0)
+                return torch.where(
+                    w_bt[:, None] <= 0.0,
+                    mu_f,
+                    torch.where(w_bt[:, None] >= 1.0, p_t, blended_t),
+                )
+
+            action_raw_t = _planned_action(tau)
+
+            # Closed-Loop Re-Decision Verification at midpoint tau_r = min(4, M_P // 2)
+            if has_mid_chk_t and obs_st_pre_t is not None and m5_st_pre_t is not None and sim_st_pre_t is not None:
+                chk_idx_dev = torch.nonzero(chk_mask_t, as_tuple=False).squeeze(-1)
+                chk_idx_sim = chk_idx_dev.to(device=sim_dev, dtype=torch.long)
+                chk_list = chk_idx_dev.detach().cpu().tolist()
+                n_mid_checked += len(chk_list)
+
+                h_chk_sub = [
+                    max(1, min(48, int(h_roll_u_list[u] if h_roll_u_list is not None else h_roll_eff)))
+                    for u in chk_list
+                ]
+                g_chk_sub = [float(g_step_64[u].item()) for u in chk_list]
+
+                strict_sw, win_k, brake_act, v_win_chk = _run_midpoint_micro_check(
+                    policy=policy,
+                    batch_chk=replay_batch_b.select_units(chk_idx_sim),
+                    sim_st_chk=sim_st_pre_t.select_units(chk_idx_sim),
+                    obs_t_chk=_select_obs_dict(obs_t, chk_idx_sim),
+                    obs_st_pre_chk=_select_obs_v2_state(obs_st_pre_t, chk_idx_dev),
+                    obs_st_post_chk=_select_obs_v2_state(obs_st_r, chk_idx_dev),
+                    m5_st_pre_chk=_select_m5_state(m5_st_pre_t, chk_idx_dev),
+                    m5_st_post_chk=_select_m5_state(m5_st_r, chk_idx_dev, keep_edge_proj=True),
+                    mu_chk=mu_f[chk_idx_dev],
+                    prev_req_chk=prev_req_r[chk_idx_dev],
+                    prior_chk=prior_b[chk_idx_dev],
+                    dt_chk=dt_b[chk_idx_dev],
+                    plan_rem_chk=plan_work[chk_idx_dev, tau:, :],
+                    blend_rem_chk=blend_work[chk_idx_dev, tau:],
+                    exec_rem_chk=(exec_work[chk_idx_dev] - tau).clamp_min(0),
+                    plan_act_chk=action_raw_t[chk_idx_dev],
+                    plan_t0_chk=plan_work[chk_idx_dev, 0, :],
+                    h_chk_u=h_chk_sub,
+                    gamma_chk_u=g_chk_sub,
+                    k_chk=k_sim,
+                    search_seed=search_seed,
+                    cfg=cfg,
+                    unpaired_obs=unpaired_obs,
+                    calm=calm,
+                    value_head=value_head,
+                    device=device,
+                    max_parallel_envs=max_parallel_envs,
+                )
+
+                sw_flags = strict_sw.detach().cpu().tolist()
+                win_k_vals = win_k.detach().cpu().tolist()
+                any_sw = False
+                for loc_j, u_orig in enumerate(chk_list):
+                    if not sw_flags[loc_j]:
+                        continue
+                    any_sw = True
+                    n_mid_revised += 1
+                    wk = int(win_k_vals[loc_j])
+                    if wk == 1:
+                        # pi_old beat continue_p*: truncate Branch P cleanly at tau_r
+                        m_b_work[u_orig] = tau
+                    elif wk == 2:
+                        # hold_full beat continue_p*: switch Branch P at tau >= tau_r to zero hold
+                        plan_work[u_orig, tau:, :] = 0.0
+                        blend_work[u_orig, tau:] = 1.0
+                        exec_work[u_orig] = m_max
+                        v_anchor[u_orig] = v_win_chk[loc_j]
+                        cum_cost[u_orig] = 0.0
+                        disc_pow[u_orig] = 1.0
+                    elif wk == 3:
+                        # brake beat continue_p*: apply counter-brake for 2 ticks then hold 0.0
+                        plan_work[u_orig, tau:, :] = 0.0
+                        plan_work[u_orig, tau : min(tau + 2, l_ext), :] = brake_act[loc_j][None, :]
+                        blend_work[u_orig, tau:] = 1.0
+                        exec_work[u_orig] = m_max
+                        v_anchor[u_orig] = v_win_chk[loc_j]
+                        cum_cost[u_orig] = 0.0
+                        disc_pow[u_orig] = 1.0
+                if any_sw:
+                    action_raw_t = _planned_action(tau)
+
+            auth_t, clipped_t = compute_public_write_auth_and_clip(
+                obs_t, action_raw_t, device=device, unbatched=False, use_fp64=use_fp64_clip
+            )
+            exec_act_t = clipped_t * alive_pre_t[:, None].float()
+
+            v_tau = ((v_anchor - cum_cost) / disc_pow.clamp_min(1e-12)).clamp_min(0.0)
+            chunk_actions[:, tau, :] = exec_act_t
+            chunk_auth_mask[:, tau, :] = auth_t
+            chunk_value_targets[:, tau] = v_tau.to(dtype=torch.float32)
+            alive_track[:, tau] = alive_pre_t
+
+            if tau < m_max - 1:
+                sim_st_r, out_t = hflash_step(
+                    replay_batch_b,
+                    sim_st_r,
+                    exec_act_t.to(device=sim_dev, dtype=replay_batch_b.dtype),
+                    k_sim,
+                    guard_mode=guard_mode,
+                    calm=calm,
+                    unpermute=True,
+                )
+                raw_mt = out_t.loss if cost_field == "loss" else out_t.cost
+                nf_t = ~torch.isfinite(raw_mt)
+                ev_t = (out_t.fail | out_t.trip | nf_t).to(device=device, dtype=torch.bool)
+                live_t = (~had_ev_r) & (~ev_t)
+                had_ev_r = had_ev_r | ev_t
+                step_ct = (
+                    raw_mt.to(device=device, dtype=torch.float64)
+                    .nan_to_num(nan=float(L_FAIL), posinf=float(L_FAIL), neginf=0.0)
+                    .clamp(0.0, float(L_FAIL))
+                )
+                cum_cost = cum_cost + torch.where(live_t, disc_pow * step_ct, zero_f64)
+                disc_pow = disc_pow * g_step_64
+                stopped_sim_r = stopped_sim_r | ev_t.to(device=sim_dev)
+                prev_req_r = exec_act_t
+
+    tau_ar = torch.arange(m_max, device=device, dtype=torch.long)[None, :]
+    chunk_valid_mask = (tau_ar < m_b_work[:, None]) & alive_track
+    chunk_valid_mask[:, 0] = True
+    mid_rev_frac = float(n_mid_revised) / float(max(1, n_mid_checked)) if n_mid_checked > 0 else 0.0
+    return (
+        chunk_obs_v2,
+        chunk_actions.contiguous(),
+        chunk_auth_mask.contiguous(),
+        chunk_value_targets.contiguous(),
+        chunk_valid_mask.contiguous(),
+        mid_rev_frac,
+        exec_act_0.contiguous(),
+        m_b_work.contiguous(),
+    )
+
+
+@torch.no_grad()
+def _apply_counterfactual_pre_step_shocks(
+    *,
+    batch_r: ProcessBatch,
+    act_intended: torch.Tensor,
+    auth_ref: torch.Tensor,
+    plan_ref: torch.Tensor,
+    shock_kinds: Sequence[int],
+    k_step: int,
+    search_seed: int,
+) -> tuple[ProcessBatch, torch.Tensor, Optional[torch.Tensor]]:
+    """Apply pre-step causal shocks (`auth_flip` override / `clip_or_slip` slew degrade) on cloned `batch_r`.
+
+    Returns `(batch_r_mod, act_to_step, command_mask_opt)`. NEVER mutates caller's `frozen_b`.
+    """
+    n_sub = int(batch_r.n)
+    sim_dev = batch_r.device
+    act_step = act_intended.clone()
+    cmd_mask: Optional[torch.Tensor] = None
+    is_wired = batch_r.wiring_spec is not None
+
+    # 1. auth_flip (kind == 2): override executed move at tau_s - 1 to 0.0 or -0.5 * p*[tau_s - 1]
+    has_auth_drop_wired = False
+    for loc_i, sk in enumerate(shock_kinds):
+        if int(sk) != SHOCK_AUTH_FLIP:
+            continue
+        flip_mode = ((int(search_seed) + loc_i + int(k_step)) & 1)
+        if flip_mode == 0:
+            act_step[loc_i] = 0.0
+            if is_wired:
+                has_auth_drop_wired = True
+        else:
+            act_step[loc_i] = (-0.5 * act_intended[loc_i]).clamp(-1.0, 1.0)
+
+    if has_auth_drop_wired:
+        cmd_mask = torch.ones((n_sub, batch_r.nmv), device=sim_dev, dtype=torch.bool)
+        for loc_i, sk in enumerate(shock_kinds):
+            if int(sk) == SHOCK_AUTH_FLIP and (((int(search_seed) + loc_i + int(k_step)) & 1) == 0):
+                cmd_mask[loc_i] = False
+
+    # 2. clip_or_slip (kind == 1, odd units): FaultSpec(FAULT_SLEW_DEGRADE, param=0.15) at k_step
+    slip_units: list[tuple[int, int]] = []
+    for loc_i, sk in enumerate(shock_kinds):
+        if int(sk) == SHOCK_CLIP_OR_SLIP and (((int(search_seed) + loc_i) & 1) == 1):
+            m_pub = _select_primary_mv_public(plan_ref, auth_ref, loc_i)
+            m_int = _pub_to_int_mv_idx(batch_r, loc_i, m_pub)
+            slip_units.append((loc_i, m_int))
+
+    if slip_units:
+        act_f = torch.zeros((n_sub, 1), device=sim_dev, dtype=torch.bool)
+        mv_m = torch.zeros((n_sub, 1, batch_r.nmv), device=sim_dev, dtype=torch.bool)
+        for loc_i, m_int in slip_units:
+            act_f[loc_i, 0] = True
+            mv_m[loc_i, 0, m_int] = True
+        slip_fault = FaultSpec(
+            active=act_f,
+            kind=torch.full((n_sub, 1), FAULT_SLEW_DEGRADE, device=sim_dev, dtype=torch.long),
+            row_mask=torch.zeros((n_sub, 1, batch_r.ncv), device=sim_dev, dtype=torch.bool),
+            mv_mask=mv_m,
+            k0=torch.full((n_sub, 1), int(k_step), device=sim_dev, dtype=torch.long),
+            dur=torch.full((n_sub, 1), BIG, device=sim_dev, dtype=torch.long),
+            param=torch.full((n_sub, 1), 0.15, device=sim_dev, dtype=batch_r.dtype),
+            flagged=torch.zeros((n_sub, 1), device=sim_dev, dtype=torch.bool),
+        )
+        new_faults = (
+            FaultSpec.combine([batch_r.faults.clone(), slip_fault])
+            if batch_r.faults is not None
+            else slip_fault
+        )
+        batch_r = batch_r.with_faults(new_faults)
+
+        # Expose achieved readback on slip units so act_slip is causally visible at obs_R[tau_s]
+        if batch_r.cap is None:
+            exp_obs = torch.zeros((n_sub,), device=sim_dev, dtype=torch.bool)
+            for loc_i, _ in slip_units:
+                exp_obs[loc_i] = True
+            cap_exp = CapSpec(
+                active=torch.zeros((n_sub, batch_r.nmv), device=sim_dev, dtype=torch.bool),
+                k0=torch.zeros((n_sub, batch_r.nmv), device=sim_dev, dtype=torch.long),
+                dur=torch.full((n_sub, batch_r.nmv), BIG, device=sim_dev, dtype=torch.long),
+                cap_lo=torch.zeros((n_sub, batch_r.nmv), device=sim_dev, dtype=batch_r.dtype),
+                cap_hi=torch.ones((n_sub, batch_r.nmv), device=sim_dev, dtype=batch_r.dtype),
+                expose_obs=exp_obs,
+                narrow_lim=torch.zeros((n_sub,), device=sim_dev, dtype=torch.bool),
+            )
+            batch_r = batch_r.with_cap(cap_exp)
+        else:
+            cap_c = batch_r.cap.clone()
+            for loc_i, _ in slip_units:
+                cap_c.expose_obs[loc_i] = True
+            batch_r = batch_r.with_cap(cap_c)
+
+    return batch_r, act_step, cmd_mask
+
+
+@torch.no_grad()
+def _apply_counterfactual_shock_at_tau_s(
+    *,
+    batch_r: ProcessBatch,
+    sim_st_r: SimState,
+    plan_ref: torch.Tensor,
+    auth_ref: torch.Tensor,
+    shock_kinds: Sequence[int],
+    k_s: int,
+    search_seed: int,
+) -> tuple[ProcessBatch, SimState]:
+    """Apply post-step / pre-observe causal physical surprises at `tau_s` on cloned `(batch_r, sim_st_r)`.
+
+    Covers:
+      - `SHOCK_Y_STEP (0)`: inject `±2.5 * tol` output/load jump on highest-error controlled CV
+        into `sim_st_r.od` (+ state & mech `rlo` offset so shock is immediately visible and persistent).
+      - `SHOCK_CLIP_OR_SLIP (1)` (even units): attach causal `CapSpec(expose_obs=True, narrow_lim=True)`
+        tightening `[cap_lo, cap_hi]` around current `u` in direction of `p*` on primary active MV
+        (keeping >= 0.05 inward margin so reversing/braking stays legal).
+      - `SHOCK_SP_REV (3)`: shift `tgt`/`rtgt` by `±2.0 * tol` (or tighten zone `[lo, hi]`) in cloned
+        `batch_r.T` and `sim_st_r.{target, thist, rhist, lo, hi}`.
+      - `SHOCK_AUTH_FLIP (2)`: already applied via pre-step execution override; authority restored at `k_s`.
+
+    NEVER mutates `frozen_b` or caller's `sim_state`.
+    """
+    n_sub = int(batch_r.n)
+    sim_dev = batch_r.device
+    dt_p = batch_r.dtype
+    st_r = sim_st_r.clone()
+
+    is_wired = batch_r.wiring_spec is not None
+    need_y_step = any(int(sk) == SHOCK_Y_STEP for sk in shock_kinds)
+    need_cap = any(
+        int(sk) == SHOCK_CLIP_OR_SLIP and (is_wired or (((int(search_seed) + i) & 1) == 0))
+        for i, sk in enumerate(shock_kinds)
+    )
+    need_sp = any(int(sk) == SHOCK_SP_REV for sk in shock_kinds)
+
+    # ---- 1. y_step (Unseen Load / Output Jump) ----
+    if need_y_step:
+        c_mut = {k: v.clone() for k, v in batch_r.c.items()}
+        batch_r = batch_r.with_faults(batch_r.faults)  # shallow copy so we replace .c / .mech_groups safely
+        batch_r.c = c_mut
+        mg_cloned = [dc_replace(g, rlo=g.rlo.clone()) for g in batch_r.mech_groups] if batch_r.mech_groups else []
+        batch_r.mech_groups = mg_cloned
+
+        has_trip_b = ("trip_lo" in c_mut) and ("trip_hi" in c_mut)
+        has_mrow = "mrow" in c_mut
+
+        for loc_i, sk in enumerate(shock_kinds):
+            if int(sk) != SHOCK_Y_STEP:
+                continue
+            c_int = _select_primary_cv_internal(batch_r, st_r, loc_i)
+            tol_c = float(c_mut["bandf"][loc_i, c_int].clamp_min(1e-6).item())
+            err_cur = float((st_r.y[loc_i, c_int] - st_r.target[loc_i, c_int]).item())
+            # Alternate early arrival/overshoot vs opposing load across units
+            base_dir = 1.0 if err_cur >= 0.0 else -1.0
+            alt_sgn = 1.0 if (((int(search_seed) + loc_i) & 1) == 0) else -1.0
+            delta_y = alt_sgn * base_dir * 2.5 * tol_c
+
+            if has_trip_b:
+                yt_cur = float(st_r.yt[loc_i, c_int].item())
+                t_lo = float(c_mut["trip_lo"][loc_i, c_int].item()) + 0.5 * tol_c
+                t_hi = float(c_mut["trip_hi"][loc_i, c_int].item()) - 0.5 * tol_c
+                if t_lo < t_hi:
+                    yt_clamped = max(t_lo, min(t_hi, yt_cur + delta_y))
+                    delta_y = yt_clamped - yt_cur
+
+            is_mech_row = bool(has_mrow and float(c_mut["mrow"][loc_i, c_int].item()) > 0.5)
+            is_integ = bool(float(c_mut["integ"][loc_i, c_int].item()) > 0.5)
+            od_delta = (0.35 * delta_y) if is_integ else delta_y
+
+            st_r.od[loc_i, c_int] = st_r.od[loc_i, c_int] + od_delta
+            st_r.odr[loc_i, c_int] = st_r.odr[loc_i, c_int] + od_delta
+            st_r.y[loc_i, c_int] = st_r.y[loc_i, c_int] + delta_y
+            st_r.yt[loc_i, c_int] = st_r.yt[loc_i, c_int] + delta_y
+            st_r.ys[loc_i, c_int] = st_r.ys[loc_i, c_int] + delta_y
+            st_r.last[loc_i, c_int] = st_r.last[loc_i, c_int] + delta_y
+            st_r.held[loc_i, c_int] = st_r.held[loc_i, c_int] + delta_y
+            st_r.pend[loc_i, c_int] = st_r.pend[loc_i, c_int] + delta_y
+            st_r.v[loc_i, c_int] = st_r.v[loc_i, c_int] + delta_y
+
+            if is_mech_row:
+                for g in batch_r.mech_groups:
+                    g_idx_list = g.idx.detach().cpu().tolist()
+                    for g_loc, orig_u in enumerate(g_idx_list):
+                        if int(orig_u) != loc_i:
+                            continue
+                        orow_list = g.orow[g_loc].detach().cpu().tolist()
+                        for y_j, r_id in enumerate(orow_list):
+                            if int(r_id) == c_int:
+                                g.rlo[g_loc, y_j] = g.rlo[g_loc, y_j] - delta_y * g.rspan[g_loc, y_j]
+            else:
+                st_r.l1[loc_i, c_int] = st_r.l1[loc_i, c_int] + od_delta
+                st_r.l2[loc_i, c_int] = st_r.l2[loc_i, c_int] + od_delta
+                st_r.fl[loc_i, c_int] = st_r.fl[loc_i, c_int] + od_delta
+                if not is_integ:
+                    c_mut["od_l"][loc_i, c_int] = 1.0
+                    c_mut["od_a"][loc_i, c_int] = 1.0
+
+    # ---- 2. clip_or_slip (Causal CapSpec Rail Cap at tau_s) ----
+    if need_cap:
+        seg0 = batch_r.seg_at(int(k_s))
+        t_cur = batch_r.task(seg0, int(k_s))
+        u_lo_all = t_cur["ulo"]
+        u_hi_all = t_cur["uhi"]
+        if batch_r.cap is None:
+            cap_new = CapSpec(
+                active=torch.zeros((n_sub, batch_r.nmv), device=sim_dev, dtype=torch.bool),
+                k0=torch.zeros((n_sub, batch_r.nmv), device=sim_dev, dtype=torch.long),
+                dur=torch.full((n_sub, batch_r.nmv), BIG, device=sim_dev, dtype=torch.long),
+                cap_lo=u_lo_all.clone(),
+                cap_hi=u_hi_all.clone(),
+                expose_obs=torch.zeros((n_sub,), device=sim_dev, dtype=torch.bool),
+                narrow_lim=torch.zeros((n_sub,), device=sim_dev, dtype=torch.bool),
+            )
+        else:
+            cap_new = batch_r.cap.clone()
+
+        if st_r.mv_sat is None:
+            st_r.mv_sat = torch.zeros_like(st_r.u)
+
+        w_cloned = batch_r.wiring_spec.clone() if batch_r.wiring_spec is not None else None
+        geom_wp: Optional[dict[str, torch.Tensor]] = None
+        role_outer_id: int = -1
+        if w_cloned is not None:
+            from hflash.wiring import ROLE_OUTER_PI_SP, compute_write_point_geometry
+
+            geom_wp = compute_write_point_geometry(batch_r, k=int(k_s), dtype=torch.float64)
+            role_outer_id = int(ROLE_OUTER_PI_SP)
+
+        for loc_i, sk in enumerate(shock_kinds):
+            if int(sk) != SHOCK_CLIP_OR_SLIP or ((not is_wired) and (((int(search_seed) + loc_i) & 1) != 0)):
+                continue
+            m_pub = _select_primary_mv_public(plan_ref, auth_ref, loc_i)
+            m_int = _pub_to_int_mv_idx(batch_r, loc_i, m_pub)
+            p_val = float(plan_ref[loc_i, m_pub].item())
+            p_dir = 1.0 if p_val >= 0.0 else -1.0
+            u_cur = float(st_r.u[loc_i, m_int].item())
+            u_lo_i = float(u_lo_all[loc_i, m_int].item())
+            u_hi_i = float(u_hi_all[loc_i, m_int].item())
+            min_span = min(0.05, max(1e-3, 0.25 * (u_hi_i - u_lo_i)))
+
+            if p_dir >= 0.0:
+                c_lo = u_lo_i
+                c_hi = max(u_lo_i + min_span, min(u_hi_i, u_cur))
+                sat_sgn = 1.0
+            else:
+                c_lo = min(u_hi_i - min_span, max(u_lo_i, u_cur))
+                c_hi = u_hi_i
+                sat_sgn = -1.0
+
+            cap_new.active[loc_i, m_int] = True
+            cap_new.k0[loc_i, m_int] = int(k_s)
+            cap_new.dur[loc_i, m_int] = BIG
+            cap_new.cap_lo[loc_i, m_int] = c_lo
+            cap_new.cap_hi[loc_i, m_int] = c_hi
+            cap_new.expose_obs[loc_i] = True
+            cap_new.narrow_lim[loc_i] = True
+            st_r.mv_sat[loc_i, m_int] = sat_sgn
+            st_r.xv[loc_i, m_int] = st_r.xv[loc_i, m_int].clamp(c_lo, c_hi)
+
+            if w_cloned is not None and geom_wp is not None:
+                # Mirror causal rail cap onto wired write-point limits around actual write-point coordinate
+                wo_v = float(w_cloned.write_offset[loc_i, m_int].item())
+                ws_v = float(w_cloned.write_scale[loc_i, m_int].item())
+                if ws_v > 0.0:
+                    wp_lo_i = float(geom_wp["wp_lo_norm"][loc_i, m_int].item())
+                    wp_hi_i = float(geom_wp["wp_hi_norm"][loc_i, m_int].item())
+                    is_outer_i = int(w_cloned.role_id[loc_i, m_int].item()) == role_outer_id
+                    if st_r.wiring_state is not None:
+                        wp_cur = float(
+                            (
+                                st_r.wiring_state.effective_sp[loc_i, m_int]
+                                if is_outer_i
+                                else st_r.wiring_state.drive_cmd[loc_i, m_int]
+                            ).item()
+                        )
+                    else:
+                        wp_cur = u_cur
+                    wp_min_span = min(0.05, max(1e-3, 0.25 * max(1e-3, wp_hi_i - wp_lo_i)))
+                    if p_dir >= 0.0:
+                        wp_c_lo = wp_lo_i
+                        wp_c_hi = max(wp_lo_i + wp_min_span, min(wp_hi_i - wp_min_span, wp_cur))
+                    else:
+                        wp_c_lo = min(wp_hi_i - wp_min_span, max(wp_lo_i + wp_min_span, wp_cur))
+                        wp_c_hi = wp_hi_i
+                    w_cloned.has_sp_lo[loc_i, m_int] = True
+                    w_cloned.has_sp_hi[loc_i, m_int] = True
+                    w_cloned.sp_lo[loc_i, m_int] = wo_v + wp_c_lo * ws_v
+                    w_cloned.sp_hi[loc_i, m_int] = wo_v + wp_c_hi * ws_v
+                    if st_r.wiring_state is not None:
+                        if is_outer_i:
+                            st_r.wiring_state.effective_sp[loc_i, m_int] = (
+                                st_r.wiring_state.effective_sp[loc_i, m_int].clamp(wp_c_lo, wp_c_hi)
+                            )
+                        else:
+                            st_r.wiring_state.drive_cmd[loc_i, m_int] = (
+                                st_r.wiring_state.drive_cmd[loc_i, m_int].clamp(wp_c_lo, wp_c_hi)
+                            )
+
+        batch_r = batch_r.with_cap(cap_new)
+        if w_cloned is not None:
+            batch_r = batch_r.with_wiring(w_cloned)
+
+    # ---- 3. sp_rev (Operator Setpoint / Zone Tightening) ----
+    if need_sp:
+        t_flat = batch_r.T.clone()
+        tlay = batch_r.tlay
+        batch_r = batch_r.with_faults(batch_r.faults)
+        batch_r.T = t_flat
+        c_dict = batch_r.c
+
+        def _get_tf(key: str, u_i: int, c_i: int) -> Optional[float]:
+            if key not in tlay:
+                return None
+            a, _b, _s = tlay[key]
+            return float(t_flat[u_i, 0, a + c_i].item())
+
+        def _set_tf(key: str, u_i: int, c_i: int, val: float) -> None:
+            if key not in tlay:
+                return
+            a, _b, _s = tlay[key]
+            t_flat[u_i, :, a + c_i] = float(val)
+
+        for loc_i, sk in enumerate(shock_kinds):
+            if int(sk) != SHOCK_SP_REV:
+                continue
+            c_int = _select_primary_cv_internal(batch_r, st_r, loc_i)
+            tol_c = float(c_dict["bandf"][loc_i, c_int].clamp_min(1e-6).item())
+            is_trk = float(c_dict["trk"][loc_i, c_int].item()) > 0.5
+            is_zon = float(c_dict["zon"][loc_i, c_int].item()) > 0.5
+            y_cur = float(st_r.y[loc_i, c_int].item())
+            tgt_cur = float(st_r.target[loc_i, c_int].item())
+
+            if is_trk or (not is_zon):
+                # Flip setpoint across y_cur by ±2.0*tol so continuing p* contradicts the new public target
+                err_cur = y_cur - tgt_cur
+                if abs(err_cur) > 0.25 * tol_c:
+                    sp_dir = 1.0 if err_cur > 0.0 else -1.0
+                else:
+                    sp_dir = 1.0 if (((int(search_seed) + loc_i) & 1) == 0) else -1.0
+                new_tgt = max(0.05, min(0.95, tgt_cur + sp_dir * 2.0 * tol_c))
+                if abs(new_tgt - tgt_cur) < 0.5 * tol_c:
+                    new_tgt = max(0.05, min(0.95, tgt_cur - sp_dir * 2.0 * tol_c))
+                _set_tf("tgt", loc_i, c_int, new_tgt)
+                _set_tf("rtgt", loc_i, c_int, new_tgt)
+                # Keep finite bounds consistent with new_tgt
+                lo_v = _get_tf("lo", loc_i, c_int)
+                hi_v = _get_tf("hi", loc_i, c_int)
+                if lo_v is not None and lo_v > -5e5 and new_tgt < lo_v + 0.5 * tol_c:
+                    nlo = new_tgt - tol_c
+                    _set_tf("lo", loc_i, c_int, nlo)
+                    _set_tf("plo", loc_i, c_int, nlo)
+                    st_r.lo[loc_i, :, c_int] = nlo
+                if hi_v is not None and hi_v < 5e5 and new_tgt > hi_v - 0.5 * tol_c:
+                    nhi = new_tgt + tol_c
+                    _set_tf("hi", loc_i, c_int, nhi)
+                    _set_tf("phi", loc_i, c_int, nhi)
+                    st_r.hi[loc_i, :, c_int] = nhi
+                st_r.target[loc_i, c_int] = new_tgt
+                st_r.thist[loc_i, :, c_int] = new_tgt
+                st_r.rhist[loc_i, :, c_int] = new_tgt
+            else:
+                # Zone CV: tighten [lo, hi] across y_cur by 2.0*tol so continuing p* breaches the tightened zone
+                lo_v = _get_tf("lo", loc_i, c_int)
+                hi_v = _get_tf("hi", loc_i, c_int)
+                lo_eff = lo_v if (lo_v is not None and lo_v > -5e5) else (y_cur - 4.0 * tol_c)
+                hi_eff = hi_v if (hi_v is not None and hi_v < 5e5) else (y_cur + 4.0 * tol_c)
+                mid_z = 0.5 * (lo_eff + hi_eff)
+                if y_cur >= mid_z:
+                    # Tighten upper bound below y_cur
+                    new_hi = y_cur - 1.5 * tol_c
+                    new_lo = min(lo_eff, new_hi - 2.5 * tol_c)
+                else:
+                    # Tighten lower bound above y_cur
+                    new_lo = y_cur + 1.5 * tol_c
+                    new_hi = max(hi_eff, new_lo + 2.5 * tol_c)
+                new_mid = 0.5 * (new_lo + new_hi)
+                _set_tf("lo", loc_i, c_int, new_lo)
+                _set_tf("hi", loc_i, c_int, new_hi)
+                _set_tf("plo", loc_i, c_int, new_lo)
+                _set_tf("phi", loc_i, c_int, new_hi)
+                _set_tf("tgt", loc_i, c_int, new_mid)
+                _set_tf("rtgt", loc_i, c_int, new_mid)
+                st_r.lo[loc_i, :, c_int] = new_lo
+                st_r.hi[loc_i, :, c_int] = new_hi
+                st_r.target[loc_i, c_int] = new_mid
+                st_r.thist[loc_i, :, c_int] = new_mid
+                st_r.rhist[loc_i, :, c_int] = new_mid
+
+    return batch_r, st_r
+
+
+@torch.no_grad()
+def _generate_revise_counterfactual_branch(
+    *,
+    policy: M5Policy,
+    frozen_b: ProcessBatch,
+    sim_state_0: SimState,
+    obs_v2_fork: ObsV2Step,
+    obs_st_after_0: ObsV2State,
+    m5_after_0: M5State,
+    prior_b: torch.Tensor,
+    dt_b: torch.Tensor,
+    best_plan_b: torch.Tensor,
+    best_blend_b: torch.Tensor,
+    best_exec_b: torch.Tensor,
+    exec_act_0: torch.Tensor,
+    auth_fork: torch.Tensor,
+    allow_rev: torch.Tensor,
+    fork_tick: int,
+    search_seed: int,
+    h_roll_eff: int,
+    gamma_eff: float,
+    cfg: SearchConfig,
+    unpaired_obs: bool,
+    calm: bool,
+    value_head: Optional[Any],
+    device: torch.device,
+    max_parallel_envs: int,
+    h_roll_u_list: Optional[list[int]] = None,
+    gamma_u_64: Optional[torch.Tensor] = None,
+    forced_shock_kinds: Optional[Sequence[int]] = None,
+    forced_tau_s: Optional[Sequence[int]] = None,
+) -> tuple[
+    Optional[list[ObsV2Step]],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    float,
+    float,
+]:
+    """Generate same-prefix contradictory readback counterfactuals (`Branch R`) on `allow_rev` units.
+
+    Starts from the EXACT same `sim_state_0`, `obs_prefix[0..t_f]`, `obs_v2_at_fork`, and `tau = 0`
+    `st_after_t0` (`m5_after_0` with bit-identical `intent_h`!) as `Branch P`.
+    Stratifies the 4 canonical Hflash physical readback surprises (`y_step`, `clip_or_slip`,
+    `auth_flip`, `sp_rev`) 25% each across eligible units on cloned `frozen_b` / `sim_state_R`
+    (ZERO future episode leakage!), runs a compact `K_rev = 6, W = 1, H_rev <= 48` micro revision
+    search at `tau_s in {1, 2}`, and rolls winning revisions (`k_rev != 0`, `Q_rev < Q_cont - tie_thresh`)
+    for `M_R_tail = min(revise_tail_len, 3)` ticks.
+    """
+    b, L_plan, nmv = best_plan_b.shape
+    sim_dev = frozen_b.device
+    ac_type = device.type if device.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
+    ac_enabled = bool(cfg.use_bf16 and device.type == "cuda")
+    use_fp64_clip = not bool(getattr(cfg, "fast_fp32_clip", False))
+    lazy_hr = bool(getattr(cfg, "lazy_hist_ring", False))
+    guard_mode: Any = cfg.guard_mode
+    m_r_tail = max(1, min(3, int(getattr(cfg, "revise_tail_len", 3))))
+    rev_prob = float(getattr(cfg, "revise_counterfactual_prob", 1.0))
+
+    raw_rev_list = torch.nonzero(allow_rev, as_tuple=False).squeeze(-1).detach().cpu().tolist()
+    if rev_prob <= 0.0 or not raw_rev_list:
+        return None, None, None, None, None, None, None, 0.0, 0.0
+
+    if rev_prob < 1.0:
+        rev_units: list[int] = []
+        for u_orig in raw_rev_list:
+            h_u = (((int(search_seed) * 1000003) ^ (int(fork_tick) * 9176) ^ (int(u_orig) * 65537)) & 0x7FFFFFFF)
+            if (float(h_u) / float(0x80000000)) < rev_prob:
+                rev_units.append(int(u_orig))
+    else:
+        rev_units = [int(u) for u in raw_rev_list]
+
+    n_trig = len(rev_units)
+    if n_trig == 0:
+        return None, None, None, None, None, None, None, 0.0, 0.0
+
+    trigger_frac = float(n_trig) / float(max(1, b))
+
+    # Stratify 4 shock kinds 25% each across eligible units & pick deterministic tau_s in {1, 2}
+    kind_off = int(((int(search_seed) * 131) ^ (int(fork_tick) * 17)) & 3)
+    tau_off = int(((int(search_seed) * 31) ^ (int(fork_tick) * 7)) & 1)
+    unit_shock_kind: dict[int, int] = {}
+    unit_tau_s: dict[int, int] = {}
+    for pos_i, u_orig in enumerate(rev_units):
+        sk_i = (
+            int(forced_shock_kinds[pos_i]) % 4
+            if (forced_shock_kinds is not None and pos_i < len(forced_shock_kinds))
+            else ((kind_off + pos_i) & 3)
+        )
+        ts_i = (
+            max(1, min(2, int(forced_tau_s[pos_i])))
+            if (forced_tau_s is not None and pos_i < len(forced_tau_s))
+            else (1 + ((tau_off + pos_i) & 1))
+        )
+        unit_shock_kind[u_orig] = sk_i
+        unit_tau_s[u_orig] = ts_i
+
+    # Group triggered units by tau_s in {1, 2} -> at most 2 compact vectorized sub-batches!
+    by_tau: dict[int, list[int]] = {}
+    for u_orig in rev_units:
+        by_tau.setdefault(unit_tau_s[u_orig], []).append(u_orig)
+
+    max_obs_len = max(ts + m_r_tail - 1 for ts in by_tau.keys())
+    rev_obs_steps: list[ObsV2Step] = [obs_v2_fork for _ in range(max_obs_len)]
+    rev_actions_out = torch.zeros((b, m_r_tail, nmv), device=device, dtype=torch.float32)
+    rev_auth_out = torch.zeros((b, m_r_tail, nmv), device=device, dtype=torch.bool)
+    rev_valid_out = torch.zeros((b, m_r_tail), device=device, dtype=torch.bool)
+    rev_shock_tau_out = torch.zeros((b,), device=device, dtype=torch.long)
+    rev_shock_kind_out = torch.zeros((b,), device=device, dtype=torch.long)
+    rev_conf_out = torch.zeros((b,), device=device, dtype=torch.float32)
+
+    n_won_tot = 0
+    g_step_all = (
+        torch.full((b,), float(gamma_eff), device=device, dtype=torch.float64)
+        if gamma_u_64 is None
+        else gamma_u_64.to(device=device, dtype=torch.float64).reshape(b)
+    )
+    delta_s = float(cfg.delta_scale)
+    full_delta = max(0.12, delta_s)
+
+    for tau_s, sub_units in sorted(by_tau.items()):
+        n_sub = len(sub_units)
+        sub_dev = torch.tensor(sub_units, device=device, dtype=torch.long)
+        sub_sim = torch.tensor(sub_units, device=sim_dev, dtype=torch.long)
+        sub_kinds = [unit_shock_kind[u] for u in sub_units]
+
+        # Clone frozen_b strictly for sub_units with mc0 CRN seed (ZERO future episode leakage!)
+        batch_r = frozen_b.select_units(sub_sim)
+        if cfg.resample_future_disturbances:
+            mc0_seed = int(search_seed) & 0x7FFFFFFFFFFFFFFF
+            u_seeds_mc0 = _search_unit_seeds(mc0_seed, b, sim_dev)
+            _assign_subset_crn_seeds(batch_r, u_seeds_mc0, sub_units, 1)
+
+        sim_st_r = sim_state_0.select_units(sub_sim)
+        obs_st_r = _select_obs_v2_state(obs_st_after_0, sub_dev)
+        m5_st_r = _select_m5_state(m5_after_0, sub_dev)
+        prior_sub = prior_b[sub_dev]
+        dt_sub = dt_b[sub_dev]
+        plan_sub = best_plan_b[sub_dev]
+        blend_sub = best_blend_b[sub_dev]
+        exec_sub = best_exec_b[sub_dev]
+        auth_sub0 = auth_fork[sub_dev]
+        prev_req_r = exec_act_0[sub_dev].clone()
+
+        # Step tau = 0 -> 1 (apply pre-step shocks here iff tau_s == 1)
+        act_step_0 = prev_req_r
+        cmd_mask_0: Optional[torch.Tensor] = None
+        if tau_s == 1:
+            batch_r, act_step_0, cmd_mask_0 = _apply_counterfactual_pre_step_shocks(
+                batch_r=batch_r,
+                act_intended=prev_req_r,
+                auth_ref=auth_sub0,
+                plan_ref=plan_sub[:, 0, :],
+                shock_kinds=sub_kinds,
+                k_step=int(fork_tick),
+                search_seed=search_seed,
+            )
+        step_kw0: dict[str, Any] = dict(guard_mode=guard_mode, calm=calm, unpermute=True)
+        if cmd_mask_0 is not None and batch_r.wiring_spec is not None:
+            step_kw0["command_mask"] = cmd_mask_0
+        sim_st_r, _out0 = hflash_step(
+            batch_r,
+            sim_st_r,
+            act_step_0.to(device=sim_dev, dtype=batch_r.dtype),
+            int(fork_tick),
+            **step_kw0,
+        )
+
+        obs_pre_shock_list: list[ObsV2Step] = []
+        # If tau_s == 2, step tau = 1 -> 2 identically to Branch P (except pre-step shocks for tau_s == 2!)
+        if tau_s == 2:
+            k_1 = int(fork_tick) + 1
+            obs_1 = hflash_observe(batch_r, sim_st_r, k_1, units="normalized", unpaired=unpaired_obs)
+            obs_v2_1, obs_st_r = build_obs_v2_from_public_obs(
+                obs_1, mv_req=prev_req_r, state=obs_st_r, units="normalized", device=device
+            )
+            obs_pre_shock_list.append(obs_v2_1)
+            with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                mu_1, _ls_1, m5_st_r = policy.step_act(
+                    obs_v2_1, prior_sub, dt_sub, m5_st_r, lazy_hist_ring=lazy_hr
+                )
+            mu_1_f = torch.nan_to_num(mu_1.float(), nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
+            if 1 < L_plan:
+                use_p1 = 1 < exec_sub
+                w_b1 = torch.where(use_p1, blend_sub[:, 1], torch.zeros((n_sub,), device=device, dtype=torch.float32))
+                p_1 = plan_sub[:, 1, :]
+                bl_1 = ((1.0 - w_b1[:, None]) * mu_1_f + w_b1[:, None] * p_1).clamp(-1.0, 1.0)
+                raw_1 = torch.where(w_b1[:, None] <= 0.0, mu_1_f, torch.where(w_b1[:, None] >= 1.0, p_1, bl_1))
+            else:
+                raw_1 = mu_1_f
+            alive_1 = (~(sim_st_r.fail | sim_st_r.tripped)).to(device=device, dtype=torch.bool)
+            auth_1, clip_1 = compute_public_write_auth_and_clip(
+                obs_1, raw_1, device=device, unbatched=False, use_fp64=use_fp64_clip
+            )
+            intended_1 = clip_1 * alive_1[:, None].float()
+            prev_req_r = intended_1
+
+            batch_r, act_step_1, cmd_mask_1 = _apply_counterfactual_pre_step_shocks(
+                batch_r=batch_r,
+                act_intended=intended_1,
+                auth_ref=auth_1,
+                plan_ref=plan_sub[:, min(1, L_plan - 1), :],
+                shock_kinds=sub_kinds,
+                k_step=k_1,
+                search_seed=search_seed,
+            )
+            step_kw1: dict[str, Any] = dict(guard_mode=guard_mode, calm=calm, unpermute=True)
+            if cmd_mask_1 is not None and batch_r.wiring_spec is not None:
+                step_kw1["command_mask"] = cmd_mask_1
+            sim_st_r, _out1 = hflash_step(
+                batch_r,
+                sim_st_r,
+                act_step_1.to(device=sim_dev, dtype=batch_r.dtype),
+                k_1,
+                **step_kw1,
+            )
+
+        # Apply post-step / pre-observe physical readback surprises at tau_s
+        k_s = int(fork_tick) + tau_s
+        plan_at_s = plan_sub[:, min(tau_s, L_plan - 1), :]
+        batch_r, sim_st_r = _apply_counterfactual_shock_at_tau_s(
+            batch_r=batch_r,
+            sim_st_r=sim_st_r,
+            plan_ref=plan_at_s,
+            auth_ref=auth_sub0,
+            shock_kinds=sub_kinds,
+            k_s=k_s,
+            search_seed=search_seed,
+        )
+
+        # Observe post-shock state at tau_s (saving pre-tau_s obs_st/m5_st for offset0_cache parity)
+        obs_st_pre_s = obs_st_r.clone()
+        m5_st_pre_s = m5_st_r.detach().clone()
+        obs_s = hflash_observe(batch_r, sim_st_r, k_s, units="normalized", unpaired=unpaired_obs)
+        obs_v2_s, obs_st_post_s = build_obs_v2_from_public_obs(
+            obs_s, mv_req=prev_req_r, state=obs_st_r, units="normalized", device=device
+        )
+        with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+            mu_s, _ls_s, m5_st_post_s = policy.step_act(
+                obs_v2_s, prior_sub, dt_sub, m5_st_r, lazy_hist_ring=lazy_hr
+            )
+        mu_s_f = torch.nan_to_num(mu_s.float(), nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
+        auth_s, _ = compute_public_write_auth_and_clip(
+            obs_s, mu_s_f, device=device, unbatched=False, use_fp64=use_fp64_clip
+        )
+        auth_s_f = auth_s.to(device=device, dtype=torch.float32)
+
+        # Build K_rev = 6 micro revision candidates at tau_s:
+        #   0: continue_prior_plan
+        #   1: hold_full
+        #   2: brake_reverse (-0.5 * p* for 2 ticks then 0)
+        #   3: feasible_inward
+        #   4: pi_old
+        #   5: reverse_pulse / gradient correction
+        k_rev = 6
+        h_rev_u = [
+            max(1, min(48, int(h_roll_u_list[u] if h_roll_u_list is not None else h_roll_eff)))
+            for u in sub_units
+        ]
+        g_rev_u = [float(g_step_all[u].item()) for u in sub_units]
+        h_rev_max = max(1, max(h_rev_u))
+        h_rev_t = torch.tensor(h_rev_u, device=device, dtype=torch.long)
+
+        l_rem = max(0, L_plan - tau_s)
+        l_rev_plan = max(6, l_rem, m_r_tail + 2)
+        rev_plan = torch.zeros((n_sub, k_rev, l_rev_plan, nmv), device=device, dtype=torch.float32)
+        rev_blend = torch.zeros((n_sub, k_rev, l_rev_plan), device=device, dtype=torch.float32)
+        rev_exec = torch.ones((n_sub, k_rev), device=device, dtype=torch.long)
+
+        # k = 0: continue_prior_plan
+        if l_rem > 0:
+            rev_plan[:, 0, :l_rem, :] = plan_sub[:, tau_s:, :]
+            rev_blend[:, 0, :l_rem] = blend_sub[:, tau_s:]
+        rev_exec[:, 0] = (exec_sub - tau_s).clamp_min(1)
+
+        # k = 1: hold_full
+        rev_plan[:, 1, :, :] = 0.0
+        rev_blend[:, 1, :] = 1.0
+        rev_exec[:, 1] = h_rev_t
+
+        # k = 2: brake_reverse (-0.5 * p* for 2 ticks then 0)
+        p_cur = torch.where(plan_at_s.abs() > 1e-3, plan_at_s, plan_sub[:, 0, :])
+        brk_raw = (-0.5 * p_cur).clamp(-1.0, 1.0) * auth_s_f
+        rev_plan[:, 2, 0:2, :] = brk_raw[:, None, :]
+        rev_blend[:, 2, :] = 1.0
+        rev_exec[:, 2] = torch.minimum(h_rev_t, torch.full_like(h_rev_t, l_rev_plan))
+
+        # k = 3: feasible_inward
+        z_rail = _public_mv_rail_fraction(obs_s, device)
+        inw_0 = torch.where(
+            z_rail < 0.05,
+            torch.full_like(p_cur, delta_s),
+            torch.where(z_rail > 0.95, torch.full_like(p_cur, -delta_s), -0.5 * p_cur),
+        ) * auth_s_f
+        l_inw = min(4, l_rev_plan)
+        for ti_w in range(l_inw):
+            dec_w = 1.0 if l_inw == 1 else max(0.0, 1.0 - float(ti_w) / float(l_inw - 1))
+            rev_plan[:, 3, ti_w, :] = inw_0 * dec_w
+        rev_blend[:, 3, :l_inw] = 1.0
+        rev_exec[:, 3] = torch.minimum(h_rev_t, torch.full_like(h_rev_t, l_inw))
+
+        # k = 4: pi_old
+        rev_plan[:, 4, 0, :] = mu_s_f
+        rev_blend[:, 4, :] = 0.0
+        rev_exec[:, 4] = 1
+
+        # k = 5: reverse_pulse / public-direction corrective push from post-shock obs_v2_s
+        rev_gen = torch.Generator(device="cpu").manual_seed(
+            ((int(search_seed) * 1000003) ^ (k_s * 9176) ^ 0x52455650) & 0x7FFFFFFF
+        )
+        dir_rev = _public_direction_hint(obs_v2_s, prior_sub, -p_cur, auth_s_f, rev_gen, device)
+        rev_pulse = torch.where(
+            dir_rev.abs() > 1e-4,
+            (dir_rev * full_delta).clamp(-1.0, 1.0),
+            (-p_cur).clamp(-1.0, 1.0),
+        ) * auth_s_f
+        p1_rev = min(l_rev_plan, max(2, m_r_tail))
+        rev_plan[:, 5, :p1_rev, :] = rev_pulse[:, None, :]
+        rev_blend[:, 5, : min(l_rev_plan, p1_rev + 2)] = 1.0
+        rev_exec[:, 5] = torch.minimum(h_rev_t, torch.full_like(h_rev_t, min(l_rev_plan, p1_rev + 2)))
+
+        # Strictly clip offset=0 of all 6 candidates via post-shock public write-auth & bounds
+        rev_plan[:, :, 0, :] = _clip_candidates_at_t0(
+            obs_s, rev_plan[:, :, 0, :], device=device, use_fp64=use_fp64_clip
+        )
+        rev_macro = rev_plan[:, :, :1, :].contiguous()
+
+        idx_bk_r = torch.arange(n_sub, device=sim_dev, dtype=torch.long).repeat_interleave(k_rev)
+        eval_batch_r = batch_r.select_units(idx_bk_r)
+        if cfg.resample_future_disturbances:
+            rev_crn_seed = ((int(search_seed) ^ 0x52455653) + k_s * 257) & 0x7FFFFFFFFFFFFFFF
+            assign_crn_search_seeds(eval_batch_r, n_units=n_sub, group_size=k_rev, search_seed=rev_crn_seed)
+
+        res_rev = _rollout_candidates_single_mc(
+            policy=policy,
+            eval_batch_bwk=eval_batch_r,
+            sim_state_bw=sim_st_r,
+            obs_state=obs_st_pre_s,
+            m5_state=m5_st_pre_s,
+            prev_req=prev_req_r,
+            prior=prior_sub,
+            dt=dt_sub,
+            cand_macro=rev_macro,
+            cand_exec_len=rev_exec,
+            n_units=n_sub,
+            n_worlds=1,
+            fork_tick=k_s,
+            cfg=cfg,
+            unpaired_obs=unpaired_obs,
+            calm=calm,
+            value_head=value_head,
+            device=device,
+            max_parallel_envs=max_parallel_envs,
+            cand_plan=rev_plan,
+            cand_blend=rev_blend,
+            h_roll_eff=h_rev_max,
+            gamma_eff=float(g_rev_u[0]),
+            offset0_cache=(obs_s, mu_s_f, obs_st_post_s, m5_st_post_s),
+            h_roll_u=h_rev_u,
+            gamma_u=g_rev_u,
+            enable_tier2_narrowing=False,
+            enable_dead_early_exit=True,
+            has_tail_hold=True,
+        )
+
+        rc_r = res_rev["rollout_cost"][:, 0, :]       # (n_sub, 6)
+        tv_r = res_rev["tail_val"][:, 0, :]
+        surv_r = res_rev["survived"][:, 0, :]
+        sticks_r = res_rev["survival_ticks"][:, 0, :]
+        h_r_f64 = torch.tensor([float(x) for x in h_rev_u], device=device, dtype=torch.float64)[:, None]
+        surv_r_f = surv_r.to(torch.float64)
+        sticks_r_f = sticks_r.to(torch.float64)
+        q_r = rc_r + tv_r + (1.0 - surv_r_f) * (float(L_FAIL) * (h_r_f64 - sticks_r_f + 1.0))
+
+        ord_r = _lexicographic_order(q_r, surv_r, surv_r_f, sticks_r)
+        win_k_r = ord_r[:, 0]
+        ar_s = torch.arange(n_sub, device=device, dtype=torch.long)
+        q_cont_r = q_r[:, 0]
+        q_win_r = q_r[ar_s, win_k_r]
+        surv_cont_r = surv_r[:, 0]
+        surv_win_r = surv_r[ar_s, win_k_r]
+
+        cost_sc_r = torch.maximum(q_cont_r.abs(), q_win_r.abs()).clamp_min(1e-12)
+        tie_thr_r = torch.maximum(
+            torch.full_like(cost_sc_r, float(cfg.tie_abs_tol)),
+            float(cfg.tie_rel_tol) * cost_sc_r,
+        )
+        # Strictly beats continue_prior_plan (Q_rev < Q_cont - tie_thresh or rescues from trip!)
+        rev_won_mask = (win_k_r != 0) & surv_win_r & ((~surv_cont_r) | ((q_cont_r - q_win_r) > tie_thr_r))
+        if not bool(rev_won_mask.any().item()):
+            continue
+
+        won_local = torch.nonzero(rev_won_mask, as_tuple=False).squeeze(-1)
+        won_local_list = won_local.detach().cpu().tolist()
+        n_won_sub = len(won_local_list)
+        n_won_tot += n_won_sub
+
+        won_orig_dev = sub_dev[won_local]
+        won_local_sim = won_local.to(device=sim_dev, dtype=torch.long)
+
+        # Confidence: clamp((Q_cont - Q_rev) / max(|Q_cont|, 0.05), 0.1, 1.0) (1.0 on survival rescue)
+        raw_rconf = ((q_cont_r[won_local] - q_win_r[won_local]) / q_cont_r[won_local].abs().clamp_min(0.05)).clamp(0.1, 1.0)
+        rconf_won = torch.where(surv_cont_r[won_local], raw_rconf, torch.ones_like(raw_rconf)).to(dtype=torch.float32)
+
+        rev_shock_tau_out[won_orig_dev] = int(tau_s)
+        rev_shock_kind_out[won_orig_dev] = torch.tensor(
+            [sub_kinds[i] for i in won_local_list], device=device, dtype=torch.long
+        )
+        rev_conf_out[won_orig_dev] = rconf_won
+
+        # Scatter pre-shock obs (tau = 1 when tau_s == 2) for won units
+        for pre_j, obs_pre_j in enumerate(obs_pre_shock_list):
+            obs_pre_won = ObsV2Step(
+                cv_feat=obs_pre_j.cv_feat[won_local],
+                mv_feat=obs_pre_j.mv_feat[won_local],
+                dy_innov=obs_pre_j.dy_innov[won_local],
+                d2y_innov=obs_pre_j.d2y_innov[won_local],
+                du_innov=obs_pre_j.du_innov[won_local],
+                cv_mask=obs_pre_j.cv_mask[won_local],
+                mv_mask=obs_pre_j.mv_mask[won_local],
+                is_dv=obs_pre_j.is_dv[won_local],
+                is_flat=obs_pre_j.is_flat[won_local],
+                err_eff=obs_pre_j.err_eff[won_local],
+                viol_lo=obs_pre_j.viol_lo[won_local],
+                viol_hi=obs_pre_j.viol_hi[won_local],
+                log_stiff=obs_pre_j.log_stiff[won_local],
+                cv_weight=obs_pre_j.cv_weight[won_local],
+                mv_auth=obs_pre_j.mv_auth[won_local],
+            )
+            rev_obs_steps[pre_j] = _scatter_obs_v2_step(rev_obs_steps[pre_j], won_orig_dev, obs_pre_won)
+
+        # Roll winning revision plan for M_R_tail ticks (tau = tau_s .. tau_s + M_R_tail - 1) on won units ONLY!
+        batch_w = batch_r.select_units(won_local_sim)
+        if cfg.resample_future_disturbances:
+            rev_crn_seed = ((int(search_seed) ^ 0x52455653) + k_s * 257) & 0x7FFFFFFFFFFFFFFF
+            u_seeds_rev = _search_unit_seeds(rev_crn_seed, n_sub, sim_dev)
+            _assign_subset_crn_seeds(batch_w, u_seeds_rev, won_local_list, 1)
+
+        sim_w = sim_st_r.select_units(won_local_sim)
+        obs_st_w = _select_obs_v2_state(obs_st_post_s, won_local)
+        m5_st_w = _select_m5_state(m5_st_post_s, won_local)
+        prior_w = prior_sub[won_local]
+        dt_w = dt_sub[won_local]
+        win_k_w = win_k_r[won_local]
+        ar_w = torch.arange(n_won_sub, device=device, dtype=torch.long)
+        win_plan_w = rev_plan[won_local][ar_w, win_k_w]    # (n_won, l_rev_plan, nmv)
+        win_blend_w = rev_blend[won_local][ar_w, win_k_w]  # (n_won, l_rev_plan)
+        win_exec_w = rev_exec[won_local][ar_w, win_k_w]    # (n_won,)
+        mu_w_0 = mu_s_f[won_local]
+        obs_w_0 = _select_obs_dict(obs_s, won_local_sim)
+        obs_v2_w_0 = ObsV2Step(
+            cv_feat=obs_v2_s.cv_feat[won_local],
+            mv_feat=obs_v2_s.mv_feat[won_local],
+            dy_innov=obs_v2_s.dy_innov[won_local],
+            d2y_innov=obs_v2_s.d2y_innov[won_local],
+            du_innov=obs_v2_s.du_innov[won_local],
+            cv_mask=obs_v2_s.cv_mask[won_local],
+            mv_mask=obs_v2_s.mv_mask[won_local],
+            is_dv=obs_v2_s.is_dv[won_local],
+            is_flat=obs_v2_s.is_flat[won_local],
+            err_eff=obs_v2_s.err_eff[won_local],
+            viol_lo=obs_v2_s.viol_lo[won_local],
+            viol_hi=obs_v2_s.viol_hi[won_local],
+            log_stiff=obs_v2_s.log_stiff[won_local],
+            cv_weight=obs_v2_s.cv_weight[won_local],
+            mv_auth=obs_v2_s.mv_auth[won_local],
+        )
+
+        stopped_w = (sim_w.fail | sim_w.tripped).to(device=sim_dev, dtype=torch.bool)
+        zero_w = torch.zeros((n_won_sub,), device=device, dtype=torch.float32)
+
+        for t_r in range(m_r_tail):
+            obs_slot = (tau_s - 1) + t_r
+            k_cur = k_s + t_r
+            if t_r == 0:
+                obs_cur = obs_w_0
+                obs_v2_cur = obs_v2_w_0
+                mu_cur = mu_w_0
+            else:
+                obs_cur = hflash_observe(batch_w, sim_w, k_cur, units="normalized", unpaired=unpaired_obs)
+                obs_v2_cur, obs_st_w = build_obs_v2_from_public_obs(
+                    obs_cur, mv_req=prev_req_w, state=obs_st_w, units="normalized", device=device
+                )
+                with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                    mu_t_w, _ls_t_w, m5_st_w = policy.step_act(
+                        obs_v2_cur, prior_w, dt_w, m5_st_w, lazy_hist_ring=lazy_hr
+                    )
+                mu_cur = torch.nan_to_num(mu_t_w.float(), nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
+
+            rev_obs_steps[obs_slot] = _scatter_obs_v2_step(rev_obs_steps[obs_slot], won_orig_dev, obs_v2_cur)
+
+            if t_r < l_rev_plan:
+                use_pw = t_r < win_exec_w
+                w_bw = torch.where(use_pw, win_blend_w[:, t_r], zero_w)
+                p_w = win_plan_w[:, t_r, :]
+                bl_w = ((1.0 - w_bw[:, None]) * mu_cur + w_bw[:, None] * p_w).clamp(-1.0, 1.0)
+                raw_w = torch.where(w_bw[:, None] <= 0.0, mu_cur, torch.where(w_bw[:, None] >= 1.0, p_w, bl_w))
+            else:
+                use_th_w = t_r < win_exec_w
+                raw_w = torch.where(use_th_w[:, None], torch.zeros_like(mu_cur), mu_cur)
+
+            alive_w = (~stopped_w).to(device=device, dtype=torch.bool)
+            auth_w, clip_w = compute_public_write_auth_and_clip(
+                obs_cur, raw_w, device=device, unbatched=False, use_fp64=use_fp64_clip
+            )
+            exec_w = clip_w * alive_w[:, None].float()
+
+            rev_actions_out[won_orig_dev, t_r, :] = exec_w
+            rev_auth_out[won_orig_dev, t_r, :] = auth_w
+            rev_valid_out[won_orig_dev, t_r] = alive_w
+            prev_req_w = exec_w
+
+            if t_r < m_r_tail - 1:
+                sim_w, out_w = hflash_step(
+                    batch_w,
+                    sim_w,
+                    exec_w.to(device=sim_dev, dtype=batch_w.dtype),
+                    k_cur,
+                    guard_mode=guard_mode,
+                    calm=calm,
+                    unpermute=True,
+                )
+                ev_w = out_w.fail | out_w.trip | (~torch.isfinite(out_w.loss))
+                stopped_w = stopped_w | ev_w.to(device=sim_dev)
+
+    win_frac = float(n_won_tot) / float(max(1, n_trig))
+    if n_won_tot == 0:
+        return None, None, None, None, None, None, None, trigger_frac, 0.0
+
+    # Trim rev_obs_steps cleanly to actual maximum length needed across winning units
+    actual_max_tau_s = int(rev_shock_tau_out.amax().item())
+    actual_obs_len = min(len(rev_obs_steps), max(1, actual_max_tau_s + m_r_tail - 1))
+    return (
+        rev_obs_steps[:actual_obs_len],
+        rev_actions_out.contiguous(),
+        rev_auth_out.contiguous(),
+        rev_valid_out.contiguous(),
+        rev_shock_tau_out.contiguous(),
+        rev_shock_kind_out.contiguous(),
+        rev_conf_out.contiguous(),
+        trigger_frac,
+        win_frac,
+    )
+
+
 @torch.no_grad()
 def search_at_fork(
     policy: M5Policy,
@@ -3780,21 +5318,153 @@ def search_at_fork(
         best_action = cand_actions_t0[ar_b, best_idx].contiguous()
         elite_macro = cand_macro[ar_b, best_idx].contiguous()
 
-        # 6. Optional 0.3%-compute Winner Mini-Replay Dense Chunk Trajectory Extraction (`dense_chunk_len > 1`)
+        # 6. Optional Winner Trajectory Extraction:
+        #    - V4.3 Persist-vs-Revise Paired Counterfactual Distillation (`persist_revise_distill=True`):
+        #      Closed-loop midpoint-verified Branch P + same-prefix physical readback surprise Branch R!
+        #    - Legacy V4 Dense Winner Chunk (`dense_chunk_len > 1`, `persist_revise_distill=False`):
+        #      100% backward-compatible winner mini-replay.
+        use_pr_distill = bool(getattr(cfg_use, "persist_revise_distill", False))
         dense_chunk_cfg = max(1, int(getattr(cfg_use, "dense_chunk_len", 1)))
         chunk_obs_v2_out: Optional[list[ObsV2Step]] = None
         chunk_actions_out: Optional[torch.Tensor] = None
         chunk_auth_mask_out: Optional[torch.Tensor] = None
         chunk_value_targets_out: Optional[torch.Tensor] = None
         chunk_valid_mask_out: Optional[torch.Tensor] = None
+        rev_obs_v2_out: Optional[list[ObsV2Step]] = None
+        rev_actions_out: Optional[torch.Tensor] = None
+        rev_auth_mask_out: Optional[torch.Tensor] = None
+        rev_valid_mask_out: Optional[torch.Tensor] = None
+        rev_shock_tau_out: Optional[torch.Tensor] = None
+        rev_shock_kind_out: Optional[torch.Tensor] = None
+        rev_confidence_out: Optional[torch.Tensor] = None
+        persist_midpoint_revised_frac = 0.0
+        revise_trigger_frac = 0.0
+        revise_win_frac = 0.0
         best_plan_out: Optional[torch.Tensor] = (
             cand_plan[ar_b, best_idx].contiguous().to(dtype=torch.float32)
-            if (dense_chunk_cfg > 1 or bool(getattr(cfg_use, "diff_multi_knot", False)))
+            if (use_pr_distill or dense_chunk_cfg > 1 or bool(getattr(cfg_use, "diff_multi_knot", False)))
             else None
         )
         mean_chunk_len = 1.0
 
-        if dense_chunk_cfg > 1:
+        if use_pr_distill:
+            p_len_cfg = (
+                max(1, int(getattr(cfg_use, "persist_long_delay_chunk_len", 10)))
+                if is_long_delay
+                else max(1, int(getattr(cfg_use, "persist_chunk_len", 6)))
+            )
+            h_eff_chunk_cap = max(h_roll_u_list) if h_roll_u_list is not None else h_roll_eff
+            m_target = max(1, min(p_len_cfg, h_eff_chunk_cap))
+            # STRICT ART. 3 WORLD-BRANCHING LOCK:
+            # When `W >= 2 and belief_entropy > 0.05`, force `M_P = 1` and ZERO `Branch R`!
+            blind_chunk_gate = (w_cnt >= 2) & (belief_entropy.to(device=dev) > 0.05)
+            is_hold_win = best_idx == 1
+            is_calm_confirm = (best_idx == 0) & (orig_q_64 <= 1.0) & (best_q_64 <= orig_q_64 + 1e-6)
+            allow_pr = (~blind_chunk_gate) & best_surv & (genuine_improve | is_hold_win | is_calm_confirm)
+
+            best_exec_b = cand_exec_len[ar_b, best_idx]
+            best_sticks_b = cand_sticks[ar_b, best_idx]
+            if h_roll_u_list is not None:
+                m_target_t = torch.tensor(
+                    [max(1, min(p_len_cfg, int(x))) for x in h_roll_u_list],
+                    device=dev,
+                    dtype=torch.long,
+                )
+            else:
+                m_target_t = torch.full_like(best_exec_b, m_target)
+            eff_chunk_cap_b = torch.where(
+                is_hold_win | is_calm_confirm,
+                m_target_t,
+                torch.minimum(m_target_t, best_exec_b),
+            )
+            raw_m_b = torch.minimum(eff_chunk_cap_b, best_sticks_b).clamp_min(1)
+            m_b = torch.where(allow_pr, raw_m_b, torch.ones_like(raw_m_b))
+
+            best_plan_b = cand_plan[ar_b, best_idx].contiguous()
+            best_blend_b = cand_blend[ar_b, best_idx].contiguous()
+            (
+                chunk_obs_v2_out,
+                chunk_actions_out,
+                chunk_auth_mask_out,
+                chunk_value_targets_out,
+                chunk_valid_mask_out,
+                persist_midpoint_revised_frac,
+                exec_act_0,
+                m_b_final,
+            ) = _replay_winner_persist_branch(
+                policy=policy,
+                frozen_b=frozen_b,
+                sim_state_0=st_clone,
+                obs_fork=obs_fork,
+                obs_st_after_0=obs_st_after_0,
+                m5_after_0=m5_after_0,
+                mu_fork=mu_fork,
+                prior_b=prior_b,
+                dt_b=dt_b,
+                best_plan_b=best_plan_b,
+                best_blend_b=best_blend_b,
+                best_exec_b=best_exec_b,
+                target_value_64=target_value_64,
+                allow_pr=allow_pr,
+                m_b=m_b,
+                fork_tick=k_fork,
+                search_seed=int(search_seed),
+                h_roll_eff=h_roll_eff,
+                gamma_eff=gamma_eff,
+                cfg=cfg_use,
+                unpaired_obs=unpaired_obs,
+                calm=calm,
+                value_head=value_head,
+                device=dev,
+                max_parallel_envs=max_parallel_envs,
+                h_roll_u_list=h_roll_u_list,
+                gamma_u_64=gamma_u_replay,
+            )
+            mean_chunk_len = float(m_b_final.to(torch.float64).mean().item())
+
+            # Same-Prefix Contradictory Readback Counterfactual (`Branch R`):
+            # Strictly on active non-hold maneuvers (`genuine_improve & ~blind_chunk_gate & best_surv & best_idx != 1`)
+            # with `M_P >= 3`!
+            allow_rev = genuine_improve & (~blind_chunk_gate) & best_surv & (best_idx != 1) & (m_b >= 3)
+            (
+                rev_obs_v2_out,
+                rev_actions_out,
+                rev_auth_mask_out,
+                rev_valid_mask_out,
+                rev_shock_tau_out,
+                rev_shock_kind_out,
+                rev_confidence_out,
+                revise_trigger_frac,
+                revise_win_frac,
+            ) = _generate_revise_counterfactual_branch(
+                policy=policy,
+                frozen_b=frozen_b,
+                sim_state_0=st_clone,
+                obs_v2_fork=obs_v2_fork,
+                obs_st_after_0=obs_st_after_0,
+                m5_after_0=m5_after_0,
+                prior_b=prior_b,
+                dt_b=dt_b,
+                best_plan_b=best_plan_b,
+                best_blend_b=best_blend_b,
+                best_exec_b=best_exec_b,
+                exec_act_0=exec_act_0,
+                auth_fork=auth_fork,
+                allow_rev=allow_rev,
+                fork_tick=k_fork,
+                search_seed=int(search_seed),
+                h_roll_eff=h_roll_eff,
+                gamma_eff=gamma_eff,
+                cfg=cfg_use,
+                unpaired_obs=unpaired_obs,
+                calm=calm,
+                value_head=value_head,
+                device=dev,
+                max_parallel_envs=max_parallel_envs,
+                h_roll_u_list=h_roll_u_list,
+                gamma_u_64=gamma_u_replay,
+            )
+        elif dense_chunk_cfg > 1:
             dense_chunk_eff = (
                 12
                 if (use_adapt_h and is_long_delay and dense_chunk_cfg >= 8)
@@ -3934,6 +5604,9 @@ def search_at_fork(
             "tier2_narrow_frac": float(int(ev.get("n_narrowed_units", 0))) / float(max(1, b)),
             "dead_early_exit_ticks": float(int(ev.get("dead_early_exit_ticks", 0))),
             "n_split_buckets": float(int(ev.get("n_split_buckets", 1))),
+            "persist_midpoint_revised_frac": float(persist_midpoint_revised_frac),
+            "revise_trigger_frac": float(revise_trigger_frac),
+            "revise_win_frac": float(revise_win_frac),
         }
 
         return ForkSearchResult(
@@ -3963,6 +5636,13 @@ def search_at_fork(
             chunk_auth_mask=chunk_auth_mask_out,
             chunk_value_targets=chunk_value_targets_out,
             chunk_valid_mask=chunk_valid_mask_out,
+            rev_obs_v2=rev_obs_v2_out,
+            rev_actions=rev_actions_out,
+            rev_auth_mask=rev_auth_mask_out,
+            rev_valid_mask=rev_valid_mask_out,
+            rev_shock_tau=rev_shock_tau_out,
+            rev_shock_kind=rev_shock_kind_out,
+            rev_confidence=rev_confidence_out,
         )
     finally:
         policy.train(was_training)
