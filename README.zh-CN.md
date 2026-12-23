@@ -41,6 +41,33 @@ u_next = np.clip(u + move[:len(u)] * du_max, 0.0, 1.0)
 print(u_next)
 ```
 
+## 输入输出结构规范
+
+控制器仅消费严格因果的公开装置仪表与操作约束信号，支持任意规模（`N_cv × N_mv × N_dv`，从 `1×1` 单回路到 `48×20+` 全厂装置）及混合执行层级（`direct_actuator`、`built_in_sp`、`outer_pi_sp` / `pid_sp` 与 `direct`）。严禁输入装置机理方程、传递函数、真实增益/纯滞后、隐藏干扰、仿真器内部对象及商业价格/工单字段。
+
+### 公开输入
+
+| 通道 / 分组 | 必需 / 可选公开字段 | 说明 |
+|---|---|---|
+| **CV**（受控变量） | 实测值 `pv`、目标值 `target` 或区间 `[lo, hi]`、容差/带宽 `tol` / `band`、优先级/权重 `priority` / `zone_weight`、有效标志 `cv_known`、延时 `cv_age`、上下限启用标志 `lo_active` / `hi_active` | 支持工程量（`units="physical"`，`cv_age` 为秒）与 `units="normalized"`；无效量测置 `0` 屏蔽 |
+| **MV**（严格区分三信号） | **请求指令**（`command` / `sent` / `mv_req`）、**DCS 接受/生效值**（`applied` / `mv_pos`）、**实际执行反馈**（`actual` / `mv_achieved`，可选）；以及上下限 `[u_lo, u_hi]`、单步限幅 `Δu_max`、饱和标志 `mv_sat` | 下一步动作始终锚定在 **DCS 接受值** `u_accepted`；仅当与写入点同量纲（`mv_ach_same_dim`）时计算 `actual` 差值，`pid_output` 独立存放 |
+| **DV**（可测干扰） | 实测值 `pv`、有效标志 `cv_known`、延时 `cv_age`（可选） | 只读输入（`is_dv = 1`、控制权重为 `0`、关系先验 `[0, 0, 1]`） |
+| **CV–MV 关系先验** | 可选 `(C, M, 3)` 三元组 `[possible_link, signed_dir, dir_known]`（`[1, ±1, 1]` 已知方向，`[1, 0, 0]` 方向未知，`[0, 0, 1]` 无耦合 / DV） | 仅需粗粒度定性方向，无需传递函数、增益幅值或纯滞后；未知方向由闭环历史在线推断 |
+| **写权与时序元数据** | 周期 `dt`（`period_s`）、写权 `mv_write_auth`（`write_allowed`, `mode`）、写窗 `mv_write_window_open`（`period_ticks`）、确认状态 `mv_confirmed` / `ack`、发文资格 `mv_issue_eligible`、`in_flight_policy` | 统一编码为单位不变的 `ObsV2` 张量（`25` 维 CV、`16` 维 MV、`3` 维通道对先验） |
+
+### 控制输出与安全门控
+
+- **策略输出**：对每个 MV 输出联合归一化增量 `a_j ∈ [-1, 1]`，由单个纯神经权重文件（`actor.pt` / `best.pt`，`weights_only=True`，不含 critic/aux/search 键、无部署公式）直接前向推理产生。
+- **目标执行公式**（始终锚定在 DCS 接受值 `u_{j,t-1}^{accepted}`，绝不在未确认请求上盲目叠加）：
+
+$$u_{j,t} = \operatorname{clip}\!\left(u_{j,t-1}^{\text{accepted}} + a_j \cdot \Delta u_{j,\max},\; u_{j,\text{lo}},\; u_{j,\text{hi}}\right)$$
+
+- **确定性失效安全门控**：写权撤销、就地/手动模式、在途指令未确认或阻塞、写窗关闭、上下限冲突、非有限输入/输出，或关键量测缺失/超龄时，强制归零（`a_j = 0`）或拒绝写入（`status="unavailable"` / `"hold"`）。独立装置安全联锁（SIS/ESD）与 DCS 底层回退机制保持强制独立。
+
+完整规范文档：
+- 端到端输入输出与 `ObsV2` 张量规范：[docs/io-spec.zh-CN.md](docs/io-spec.zh-CN.md) · [English](docs/io-spec.md)
+- 现场接入协议与 JSON Schema：[docs/aio-control-v1.md](docs/aio-control-v1.md) · [docs/aio-control-v1.schema.json](docs/aio-control-v1.schema.json)
+
 ## 本地运行
 
 按设备安装 [PyTorch](https://pytorch.org/get-started/locally/)，在仓库根目录执行 `python -m pip install -e ".[test]"`，再用 `python -m hflash.bench check` 检查仿真器。

@@ -54,6 +54,7 @@ This document codifies the non-negotiable north star, hard red lines, engineerin
      - **Overlap heavy environment construction (`hflash_linear`, `hflash_mech`) with GPU training** using multi-process CPU prefetch workers (`--env-workers`, `--env-prefetch`) across the 48-core EPYC host so the GPU never stalls at `0%` waiting for env builds.
      - **Scale `--batch`, `--micro`, and `--max-batch-*` / `--max-micro-*`** to saturate Blackwell SMs and utilize ~35–70 GB of VRAM with verified 0 OOM on worst-case shapes (`48x20`) and `<1e-5` BF16 replay parity.
      - **Hot-switch on the fly** when upgrading configs on an active G4 VM — never release an acquired G4 VM unnecessarily.
+     - **Pre-24h VM Recycle Backup & Seamless Resume (24 小时回收前远端备份铁律)**: Before Colab's 24-hour VM recycle line, always back up resumable training state (`last.pt`) and best deployable weights to persistent remote storage so fresh sessions can `--resume` seamlessly without losing progress, while never accumulating checkpoints on the local machine (per Local Mac Disk Hygiene).
 3. **Acceleration Without Accuracy Loss**: Every speedup must preserve or improve sample quality, numerical parity, and gradient fidelity.
 4. **Honest Go/No-Go Science**: Report raw data directly; never publish until decisively beating the incumbent open model without tail regressions.
 
