@@ -41,6 +41,9 @@ import torch.nn.functional as F
 LEARNED_PAIR_K: int = 16
 LEARNED_PAIR_SUMMARY_DIM: int = 2 * LEARNED_PAIR_K  # 32
 LEARNED_GRAM_DIM: int = 6
+# L2-friendly per-chunk edge budget for 5D basis-pooling encoders; only triggers on huge
+# `(B, C, M)` batches (e.g. `48x20` search/rollout), keeping small batches single-kernel.
+_EDGE_POOL_CHUNK_EDGES: int = 32768
 
 
 def _symlog(x: torch.Tensor) -> torch.Tensor:
@@ -1236,16 +1239,56 @@ class LearnedBasisPoolEncoder(nn.Module):
         self.basis_att = nn.Linear(self.d_edge, self.heads)
         self.basis_val = nn.Linear(self.d_edge, self.d_edge, bias=False)
 
+    def _encode_chunk(self, ps: torch.Tensor) -> torch.Tensor:
+        # ps: (..., 2 * K_mem) -> (..., d_edge) FP32
+        prefix = ps.shape[:-1]
+        per_k = ps.reshape(*prefix, 2, self.k_mem).transpose(-2, -1)  # (..., K, 2)
+        x_in = torch.cat((per_k, per_k.abs()), dim=-1)                # (..., K, 4)
+        pos = self.basis_pos.float().view(*([1] * len(prefix)), self.k_mem, self.d_edge)
+        h = self.basis_mlp(x_in).float() + pos                        # (..., K, d_edge) FP32
+        logits = _linear_fp32(self.basis_att, h)                      # (..., K, H) FP32
+        w = torch.softmax(logits, dim=-2)                             # (..., K, H) FP32
+        # Exact linear associativity (basis_val has bias=False):
+        #   sum_k w[..., k, h] * (h[..., k] @ W_h^T) == (sum_k w[..., k, h] * h[..., k]) @ W_h^T
+        # Eliminates BOTH 5D `v` (..., K, H, dh) AND 5D `v * w` broadcast product allocations
+        # while keeping the softmax weighted reduction in FP32 and cutting basis_val GEMM by K_mem.
+        ac_type = _autocast_device_type(h.device)
+        if torch.is_autocast_enabled(ac_type):
+            with torch.autocast(ac_type, enabled=False):
+                h_pool = torch.einsum("...kh,...kd->...hd", w, h)     # (..., H, d_edge) FP32
+        else:
+            h_pool = torch.einsum("...kh,...kd->...hd", w, h)         # (..., H, d_edge) FP32
+        w_val = self.basis_val.weight.view(self.heads, self.dh, self.d_edge)
+        if w_val.dtype != torch.float32:
+            out = torch.einsum("...hi,hdi->...hd", h_pool.to(w_val.dtype), w_val).float()
+        else:
+            out = torch.einsum("...hi,hdi->...hd", h_pool, w_val).float()
+        out = out.reshape(*prefix, self.d_edge)
+        if self.basis_val.bias is not None:
+            out = out + self.basis_val.bias.float()
+        return out
+
     def forward(self, pair_summary: torch.Tensor) -> torch.Tensor:
         # pair_summary: (B, C, M, 2 * K_mem) -> (B, C, M, d_edge)
         b, c, m, _ = pair_summary.shape
-        per_k = pair_summary.view(b, c, m, 2, self.k_mem).transpose(-2, -1)  # (B, C, M, K, 2)
-        x_in = torch.cat((per_k, per_k.abs()), dim=-1)                       # (B, C, M, K, 4)
-        h = self.basis_mlp(x_in).float() + self.basis_pos.float()
-        logits = _linear_fp32(self.basis_att, h)                             # (B, C, M, K, H)
-        w = torch.softmax(logits, dim=-2)
-        v = self.basis_val(h).float().view(b, c, m, self.k_mem, self.heads, self.dh)
-        return (v * w.unsqueeze(-1)).sum(dim=3).reshape(b, c, m, self.d_edge)
+        n_edges = b * c * m
+        chunk_edges = max(1, int(_EDGE_POOL_CHUNK_EDGES))
+        if n_edges <= chunk_edges:
+            return self._encode_chunk(pair_summary)
+
+        ps_flat = pair_summary.reshape(n_edges, 2 * self.k_mem)
+        if not torch.is_grad_enabled():
+            out = torch.empty((n_edges, self.d_edge), device=pair_summary.device, dtype=torch.float32)
+            for s0 in range(0, n_edges, chunk_edges):
+                s1 = min(n_edges, s0 + chunk_edges)
+                out[s0:s1] = self._encode_chunk(ps_flat[s0:s1])
+            return out.view(b, c, m, self.d_edge)
+
+        chunks: list[torch.Tensor] = []
+        for s0 in range(0, n_edges, chunk_edges):
+            s1 = min(n_edges, s0 + chunk_edges)
+            chunks.append(self._encode_chunk(ps_flat[s0:s1]))
+        return torch.cat(chunks, dim=0).view(b, c, m, self.d_edge)
 
 
 __all__ = [

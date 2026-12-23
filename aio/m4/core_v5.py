@@ -95,6 +95,11 @@ _FORBIDDEN_DEPLOY_FRAGMENTS: tuple[str, ...] = (
 # Chunking triggers ONLY when effective batch exceeds _SDPA_MAX_BATCH (zero overhead otherwise).
 _SDPA_MAX_BATCH: int = 32768
 _MS_SCAN_CHUNK_SIZE: int = 32
+# L2-friendly edge chunking thresholds for large `(B, C, M)` batches (e.g. `48x20` search/rollout).
+# Small batches (`12x5`, `24x10`, low-B `48x20`) stay single-kernel with zero loop overhead.
+_EDGE_POOL_CHUNK_EDGES: int = 32768
+_EDGE_INIT_MAX_EDGES: int = 65536
+_EDGE_INIT_CHUNK_EDGES: int = 32768
 
 
 def _autocast_device_type(device: torch.device) -> str:
@@ -1608,15 +1613,56 @@ class LagPoolEncoder(nn.Module):
         self.bin_att = nn.Linear(self.d_edge, self.heads)
         self.bin_val = nn.Linear(self.d_edge, self.d_edge, bias=False)
 
+    def _encode_chunk(self, bs: torch.Tensor) -> torch.Tensor:
+        # bs: (..., L, 9) -> (..., d_edge) FP32
+        prefix = bs.shape[:-2]
+        l_bins = bs.shape[-2]
+        x_in = torch.cat((bs, bs[..., :8].abs()), dim=-1)             # (..., L, 17)
+        pos = self.lag_pos.float().view(*([1] * len(prefix)), l_bins, self.d_edge)
+        h = self.bin_mlp(x_in).float() + pos                          # (..., L, d_edge) FP32
+        logits = _linear_fp32(self.bin_att, h)                        # (..., L, H) FP32
+        w = torch.softmax(logits, dim=-2)                             # (..., L, H) FP32
+        # Exact linear associativity (bin_val has bias=False):
+        #   sum_l w[..., l, h] * (h[..., l] @ W_h^T) == (sum_l w[..., l, h] * h[..., l]) @ W_h^T
+        # Eliminates BOTH 5D `v` (..., L, H, dh) AND 5D `v * w` broadcast product allocations
+        # while keeping the softmax weighted reduction in FP32 and cutting bin_val GEMM by N_LAG_BINS.
+        ac_type = _autocast_device_type(h.device)
+        if torch.is_autocast_enabled(ac_type):
+            with torch.autocast(ac_type, enabled=False):
+                h_pool = torch.einsum("...kh,...kd->...hd", w, h)     # (..., H, d_edge) FP32
+        else:
+            h_pool = torch.einsum("...kh,...kd->...hd", w, h)         # (..., H, d_edge) FP32
+        w_val = self.bin_val.weight.view(self.heads, self.dh, self.d_edge)
+        if w_val.dtype != torch.float32:
+            out = torch.einsum("...hi,hdi->...hd", h_pool.to(w_val.dtype), w_val).float()
+        else:
+            out = torch.einsum("...hi,hdi->...hd", h_pool, w_val).float()
+        out = out.reshape(*prefix, self.d_edge)
+        if self.bin_val.bias is not None:
+            out = out + self.bin_val.bias.float()
+        return out
+
     def forward(self, bin_stats: torch.Tensor) -> torch.Tensor:
         # bin_stats: (B, C, M, 15, 9) -> (B, C, M, d_edge)
-        b, c, m, l_bins, _ = bin_stats.shape
-        x_in = torch.cat((bin_stats, bin_stats[..., :8].abs()), dim=-1)
-        h = self.bin_mlp(x_in).float() + self.lag_pos.float()
-        logits = _linear_fp32(self.bin_att, h)  # (B, C, M, 15, H)
-        w = torch.softmax(logits, dim=-2)
-        v = self.bin_val(h).float().view(b, c, m, l_bins, self.heads, self.dh)
-        return (v * w.unsqueeze(-1)).sum(dim=3).reshape(b, c, m, self.d_edge)
+        b, c, m, l_bins, feat_dim = bin_stats.shape
+        n_edges = b * c * m
+        chunk_edges = max(1, int(_EDGE_POOL_CHUNK_EDGES))
+        if n_edges <= chunk_edges:
+            return self._encode_chunk(bin_stats)
+
+        bs_flat = bin_stats.reshape(n_edges, l_bins, feat_dim)
+        if not torch.is_grad_enabled():
+            out = torch.empty((n_edges, self.d_edge), device=bin_stats.device, dtype=torch.float32)
+            for s0 in range(0, n_edges, chunk_edges):
+                s1 = min(n_edges, s0 + chunk_edges)
+                out[s0:s1] = self._encode_chunk(bs_flat[s0:s1])
+            return out.view(b, c, m, self.d_edge)
+
+        chunks: list[torch.Tensor] = []
+        for s0 in range(0, n_edges, chunk_edges):
+            s1 = min(n_edges, s0 + chunk_edges)
+            chunks.append(self._encode_chunk(bs_flat[s0:s1]))
+        return torch.cat(chunks, dim=0).view(b, c, m, self.d_edge)
 
 
 class AxialPairMix(nn.Module):
@@ -2574,36 +2620,72 @@ class M5Policy(nn.Module):
         ac_type = _autocast_device_type(hc.device)
         if self.edge_cv_proj[0].weight.dtype == torch.float32:
             with torch.autocast(ac_type, enabled=False):
-                ec_proj = self.edge_cv_proj(hc)[:, :, None, :].expand(b, c, m, self.d_edge)
-                em_proj = self.edge_mv_proj(hm)[:, None, :, :].expand(b, c, m, self.d_edge)
-                eg_proj = self.edge_gram_proj(gram_mv_sum)[:, None, :, :].expand(b, c, m, self.d_edge)
+                ec_c = self.edge_cv_proj(hc)
+                em_m = self.edge_mv_proj(hm)
+                eg_m = self.edge_gram_proj(gram_mv_sum)
         else:
-            ec_proj = self.edge_cv_proj(hc.to(self.edge_cv_proj[0].weight.dtype)).float()[:, :, None, :].expand(b, c, m, self.d_edge)
-            em_proj = self.edge_mv_proj(hm.to(self.edge_mv_proj[0].weight.dtype)).float()[:, None, :, :].expand(b, c, m, self.d_edge)
-            eg_proj = self.edge_gram_proj(gram_mv_sum.to(self.edge_gram_proj[0].weight.dtype)).float()[:, None, :, :].expand(b, c, m, self.d_edge)
-        ps_f = pair_stats.float()
-        if self.cfg.pair_mem_mode == "learned_gated":
-            assert self.edge_learned_pool is not None
-            el_proj = self.edge_learned_pool(ps_f)
-        else:
-            assert self.edge_lag_pool is not None
-            el_proj = self.edge_lag_pool(ps_f.view(b, c, m, N_LAG_BINS, LagPoolEncoder.BIN_FEAT_DIM))
-        ep_proj = self.edge_pair_proj(ps_f).float()
-        pr_f = prior.float()
+            wdt = self.edge_cv_proj[0].weight.dtype
+            ec_c = self.edge_cv_proj(hc.to(wdt)).float()
+            em_m = self.edge_mv_proj(hm.to(wdt)).float()
+            eg_m = self.edge_gram_proj(gram_mv_sum.to(wdt)).float()
 
-        e = (
-            self.edge_mlp(torch.cat((ec_proj, em_proj, el_proj, ep_proj, eg_proj, pr_f), dim=-1)).float()
-            + el_proj
-            + self.prior_skip(pr_f).float()
-            + self.pair_skip(ps_f).float()
-        )
+        edge_max = max(1, int(_EDGE_INIT_MAX_EDGES))
+        edge_chunk = max(1, int(_EDGE_INIT_CHUNK_EDGES))
         pm = (cm_f[:, :, None] * mm_f[:, None, :])[..., None]
-        e = e * pm
+        if (b * c * m) <= edge_max or b <= 1:
+            e = (
+                checkpoint(
+                    self._edge_init_chunk,
+                    ec_c,
+                    em_m,
+                    eg_m,
+                    pair_stats,
+                    prior,
+                    cm_f,
+                    mm_f,
+                    use_reentrant=False,
+                )
+                if use_ckpt
+                else self._edge_init_chunk(ec_c, em_m, eg_m, pair_stats, prior, cm_f, mm_f)
+            )
+        else:
+            b_step = max(1, edge_chunk // max(1, c * m))
+            if not torch.is_grad_enabled():
+                e = torch.empty((b, c, m, self.d_edge), device=hc.device, dtype=torch.float32)
+                for s0 in range(0, b, b_step):
+                    s1 = min(b, s0 + b_step)
+                    e[s0:s1] = self._edge_init_chunk(
+                        ec_c[s0:s1],
+                        em_m[s0:s1],
+                        eg_m[s0:s1],
+                        pair_stats[s0:s1],
+                        prior[s0:s1],
+                        cm_f[s0:s1],
+                        mm_f[s0:s1],
+                    )
+            else:
+                e_chunks: list[torch.Tensor] = []
+                for s0 in range(0, b, b_step):
+                    s1 = min(b, s0 + b_step)
+                    e_args = (
+                        ec_c[s0:s1],
+                        em_m[s0:s1],
+                        eg_m[s0:s1],
+                        pair_stats[s0:s1],
+                        prior[s0:s1],
+                        cm_f[s0:s1],
+                        mm_f[s0:s1],
+                    )
+                    if use_ckpt:
+                        e_chunks.append(checkpoint(self._edge_init_chunk, *e_args, use_reentrant=False))
+                    else:
+                        e_chunks.append(self._edge_init_chunk(*e_args))
+                e = torch.cat(e_chunks, dim=0)
 
         # 3. Pairformer AxialPairMix blocks (row + column + MV-Gram decorrelation) with batch-overflow guard
         ax_heads = self.axial_blocks[0].heads if len(self.axial_blocks) > 0 else 1
         ax_factor = max(1, c, m, ax_heads)
-        if b * ax_factor <= max_sdpa:
+        if b * ax_factor <= max_sdpa and ((b * c * m) <= edge_max or b <= 1):
             for ax in self.axial_blocks:
                 if use_ckpt:
                     e = checkpoint(ax, e, z_gram, cm_f, mm_f, use_reentrant=False)
@@ -2611,22 +2693,69 @@ class M5Policy(nn.Module):
                     e = ax(e, z_gram, cm_f, mm_f)
         else:
             ax_step = max(1, max_sdpa // ax_factor)
-            ax_chunks: list[torch.Tensor] = []
-            for s0 in range(0, b, ax_step):
-                s1 = min(b, s0 + ax_step)
-                ec_i = e[s0:s1]
-                zg_i = z_gram[s0:s1]
-                cm_i = cm_f[s0:s1]
-                mm_i = mm_f[s0:s1]
-                for ax in self.axial_blocks:
-                    if use_ckpt:
-                        ec_i = checkpoint(ax, ec_i, zg_i, cm_i, mm_i, use_reentrant=False)
-                    else:
+            if (b * c * m) > edge_max:
+                ax_step = min(ax_step, max(1, edge_chunk // max(1, c * m)))
+            if not torch.is_grad_enabled():
+                for s0 in range(0, b, ax_step):
+                    s1 = min(b, s0 + ax_step)
+                    ec_i = e[s0:s1]
+                    zg_i = z_gram[s0:s1]
+                    cm_i = cm_f[s0:s1]
+                    mm_i = mm_f[s0:s1]
+                    for ax in self.axial_blocks:
                         ec_i = ax(ec_i, zg_i, cm_i, mm_i)
-                ax_chunks.append(ec_i)
-            e = torch.cat(ax_chunks, dim=0)
+                    e[s0:s1] = ec_i
+            else:
+                ax_chunks: list[torch.Tensor] = []
+                for s0 in range(0, b, ax_step):
+                    s1 = min(b, s0 + ax_step)
+                    ec_i = e[s0:s1]
+                    zg_i = z_gram[s0:s1]
+                    cm_i = cm_f[s0:s1]
+                    mm_i = mm_f[s0:s1]
+                    for ax in self.axial_blocks:
+                        if use_ckpt:
+                            ec_i = checkpoint(ax, ec_i, zg_i, cm_i, mm_i, use_reentrant=False)
+                        else:
+                            ec_i = ax(ec_i, zg_i, cm_i, mm_i)
+                    ax_chunks.append(ec_i)
+                e = torch.cat(ax_chunks, dim=0)
         e = self.edge_out_norm(e).float() * pm
         return e, ctx_cv, ctx_mv
+
+    def _edge_init_chunk(
+        self,
+        ec_c: torch.Tensor,
+        em_m: torch.Tensor,
+        eg_m: torch.Tensor,
+        pair_stats: torch.Tensor,
+        prior: torch.Tensor,
+        cm_f: torch.Tensor,
+        mm_f: torch.Tensor,
+    ) -> torch.Tensor:
+        """Per-batch-slice edge initialization (`el_proj + ep_proj + edge_mlp + prior_skip + pair_skip`)."""
+        b_i, c, _ = ec_c.shape
+        m = em_m.shape[1]
+        ec_proj = ec_c[:, :, None, :].expand(b_i, c, m, self.d_edge)
+        em_proj = em_m[:, None, :, :].expand(b_i, c, m, self.d_edge)
+        eg_proj = eg_m[:, None, :, :].expand(b_i, c, m, self.d_edge)
+        ps_f = pair_stats.float()
+        if self.cfg.pair_mem_mode == "learned_gated":
+            assert self.edge_learned_pool is not None
+            el_proj = self.edge_learned_pool(ps_f)
+        else:
+            assert self.edge_lag_pool is not None
+            el_proj = self.edge_lag_pool(ps_f.reshape(b_i, c, m, N_LAG_BINS, LagPoolEncoder.BIN_FEAT_DIM))
+        ep_proj = self.edge_pair_proj(ps_f).float()
+        pr_f = prior.float()
+        e_i = (
+            self.edge_mlp(torch.cat((ec_proj, em_proj, el_proj, ep_proj, eg_proj, pr_f), dim=-1)).float()
+            + el_proj
+            + self.prior_skip(pr_f).float()
+            + self.pair_skip(ps_f).float()
+        )
+        pm_i = (cm_f[:, :, None] * mm_f[:, None, :])[..., None]
+        return e_i * pm_i
 
     def _compute_slow_context(
         self,
@@ -2642,6 +2771,56 @@ class M5Policy(nn.Module):
         hist_window: Optional[torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         fn = self._get_compiled("slow_context", self._compute_slow_context_impl)
+        b, c, _ = h_cv.shape
+        m = h_mv.shape[1]
+        edge_max = max(1, int(_EDGE_INIT_MAX_EDGES))
+        # When `slow_context` is torch.compiled (dynamic=True), slice huge batches OUTSIDE the
+        # compiled graph so Dynamo never specializes/unrolls `range(0, SymInt(b), b_step)` and
+        # every chunk reuses the single compiled dynamic graph with bounded peak VRAM.
+        if fn is not self._compute_slow_context_impl and b > 1 and (b * c * m) > edge_max:
+            edge_chunk = max(1, int(_EDGE_INIT_CHUNK_EDGES))
+            b_step = max(1, edge_chunk // max(1, c * m))
+            if not torch.is_grad_enabled():
+                e_out = torch.empty((b, c, m, self.d_edge), device=h_cv.device, dtype=torch.float32)
+                cc_out = torch.empty((b, c, self.d_ch), device=h_cv.device, dtype=torch.float32)
+                cm_out = torch.empty((b, m, self.d_ch), device=h_cv.device, dtype=torch.float32)
+                for s0 in range(0, b, b_step):
+                    s1 = min(b, s0 + b_step)
+                    e_i, cc_i, cm_i = fn(
+                        h_cv[s0:s1],
+                        h_mv[s0:s1],
+                        pair_stats[s0:s1],
+                        gram_raw[s0:s1],
+                        prior[s0:s1],
+                        dt[s0:s1],
+                        cv_mask[s0:s1],
+                        mv_mask[s0:s1],
+                        None if hist_window is None else hist_window[s0:s1],
+                    )
+                    e_out[s0:s1] = e_i
+                    cc_out[s0:s1] = cc_i
+                    cm_out[s0:s1] = cm_i
+                return e_out, cc_out, cm_out
+            e_list: list[torch.Tensor] = []
+            cc_list: list[torch.Tensor] = []
+            cm_list: list[torch.Tensor] = []
+            for s0 in range(0, b, b_step):
+                s1 = min(b, s0 + b_step)
+                e_i, cc_i, cm_i = fn(
+                    h_cv[s0:s1],
+                    h_mv[s0:s1],
+                    pair_stats[s0:s1],
+                    gram_raw[s0:s1],
+                    prior[s0:s1],
+                    dt[s0:s1],
+                    cv_mask[s0:s1],
+                    mv_mask[s0:s1],
+                    None if hist_window is None else hist_window[s0:s1],
+                )
+                e_list.append(e_i)
+                cc_list.append(cc_i)
+                cm_list.append(cm_i)
+            return torch.cat(e_list, dim=0), torch.cat(cc_list, dim=0), torch.cat(cm_list, dim=0)
         return fn(h_cv, h_mv, pair_stats, gram_raw, prior, dt, cv_mask, mv_mask, hist_window)
 
     def _precompute_edge_cache_flat_impl(self, edge_seg: torch.Tensor) -> tuple[torch.Tensor, ...]:

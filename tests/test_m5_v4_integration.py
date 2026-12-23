@@ -622,7 +622,10 @@ def test_3_offset0_state_reuse_parity_and_lead_lag_candidates(unpaired_obs: bool
     w_diff = float((res_on.cand_weights - res_off.cand_weights).abs().max().item())
     assert torch.equal(res_on.best_idx, res_off.best_idx)
     assert act_diff <= 1e-6, f"offset=0 reuse action diff {act_diff:.3e}"
-    assert q_diff <= 1e-4, f"offset=0 reuse Q diff {q_diff:.3e}"
+    # Scale-aware FP32 ULP guard: |Q| ~ 600 has 1 ULP = 6.1e-5, so check rtol <= 1e-6 (<= ~10 ULPs)
+    assert torch.allclose(res_on.cand_q, res_off.cand_q, atol=1e-4, rtol=1e-6), (
+        f"offset=0 reuse Q diff {q_diff:.3e} (max |Q|={float(res_off.cand_q.abs().max().item()):.2f})"
+    )
     assert w_diff <= 1e-5, f"offset=0 reuse weights diff {w_diff:.3e}"
 
     # Verify structured lead-lag brake candidates exist in persistent_shift=True at K=24

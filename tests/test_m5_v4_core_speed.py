@@ -44,11 +44,17 @@ import pytest
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
+import aio.m4.core_v5 as core_v5
+import aio.m4.temporal_v5 as temporal_v5
 from aio.m4.core_v5 import (
+    LagPoolEncoder,
+    LearnedBasisPoolEncoder,
     M5Config,
     M5Policy,
     M5State,
     M5TrainWrapper,
+    N_LAG_BINS,
+    _PAIR_STAT_DIM,
     export_deploy_state_dict,
 )
 from aio.m4.m5_controller import (
@@ -56,7 +62,8 @@ from aio.m4.m5_controller import (
     compute_public_write_auth_and_clip,
     load_m5_deploy_checkpoint,
 )
-from aio.m4.obs_v2 import slice_obs_v2_step
+from aio.m4.obs_v2 import F_PRIOR_V2, slice_obs_v2_step
+from aio.m4.temporal_v5 import LEARNED_PAIR_SUMMARY_DIM
 from aio.m5_search.policy_init import (
     export_deploy_actor_checkpoint,
     validate_deploy_state_dict,
@@ -971,3 +978,408 @@ def test_compute_public_write_auth_and_clip_fp32_on_hflash_wired_normalized(
         assert diff_k < 1e-6, f"Wired normalized tick {k}: max_diff={diff_k:.3e} >= 1e-6"
         sim_st, _ = step(batch, sim_st, clip_64, k, calm=True, unpermute=True)
     assert max_diff_all < 1e-6
+
+
+# ==============================================================================
+# 4. Chunked Zero-Bloat Basis/Lag Pooling & Slow-Context Edge Init (`48x20` VRAM Fix)
+# ==============================================================================
+class _PeakTensorByteTracker(TorchDispatchMode):
+    """Track largest single non-view tensor allocation and total materialized bytes."""
+
+    _VIEW_OPS = (
+        "view",
+        "permute",
+        "transpose",
+        "unsqueeze",
+        "squeeze",
+        "expand",
+        "slice",
+        "alias",
+        "reshape",
+        "select",
+        "detach",
+    )
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.max_tensor_bytes: int = 0
+        self.max_tensor_op: str = ""
+        self.total_bytes: int = 0
+
+    def __torch_dispatch__(self, func: Any, types: Any, args: Any = (), kwargs: Any = None) -> Any:
+        out = func(*args, **(kwargs or {}))
+        name = str(func)
+        if not any(tok in name for tok in self._VIEW_OPS):
+            tensors = [out] if isinstance(out, torch.Tensor) else (list(out) if isinstance(out, (tuple, list)) else [])
+            for t in tensors:
+                if isinstance(t, torch.Tensor):
+                    nb = int(t.numel() * t.element_size())
+                    self.total_bytes += nb
+                    if nb > self.max_tensor_bytes:
+                        self.max_tensor_bytes = nb
+                        self.max_tensor_op = f"{name}{tuple(t.shape)}"
+        return out
+
+
+def _naive_learned_basis_pool_ref(mod: LearnedBasisPoolEncoder, pair_summary: torch.Tensor) -> torch.Tensor:
+    """Original unchunked 5D reference implementation of `LearnedBasisPoolEncoder.forward`."""
+    b, c, m, _ = pair_summary.shape
+    per_k = pair_summary.reshape(b, c, m, 2, mod.k_mem).transpose(-2, -1)
+    x_in = torch.cat((per_k, per_k.abs()), dim=-1)
+    h = mod.basis_mlp(x_in).float() + mod.basis_pos.float()
+    logits = temporal_v5._linear_fp32(mod.basis_att, h)
+    w = torch.softmax(logits, dim=-2)
+    v = mod.basis_val(h).float().view(b, c, m, mod.k_mem, mod.heads, mod.dh)
+    return (v * w.unsqueeze(-1)).sum(dim=3).reshape(b, c, m, mod.d_edge)
+
+
+def _naive_lag_pool_ref(mod: LagPoolEncoder, bin_stats: torch.Tensor) -> torch.Tensor:
+    """Original unchunked 5D reference implementation of `LagPoolEncoder.forward`."""
+    b, c, m, l_bins, _ = bin_stats.shape
+    x_in = torch.cat((bin_stats, bin_stats[..., :8].abs()), dim=-1)
+    h = mod.bin_mlp(x_in).float() + mod.lag_pos.float()
+    logits = core_v5._linear_fp32(mod.bin_att, h)
+    w = torch.softmax(logits, dim=-2)
+    v = mod.bin_val(h).float().view(b, c, m, l_bins, mod.heads, mod.dh)
+    return (v * w.unsqueeze(-1)).sum(dim=3).reshape(b, c, m, mod.d_edge)
+
+
+def test_learned_basis_pool_and_lag_pool_chunked_parity_and_vram_cut(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prove exact forward+backward parity (<= 1e-5) & 5D VRAM cut on real `n_edges > 65536` (`48x20`)."""
+    # 1. LearnedBasisPoolEncoder on REAL 48x20 with b*c*m = 70*48*20 = 67,200 > 65,536 (3 chunks: 32768, 32768, 1664!)
+    torch.manual_seed(48201)
+    b_lg, c_lg, m_lg, d_e = 70, 48, 20, 32
+    assert b_lg * c_lg * m_lg > 65_536
+    enc_ref = LearnedBasisPoolEncoder(d_edge=d_e).train()
+    enc_opt = copy.deepcopy(enc_ref).train()
+    ps_raw = torch.randn(b_lg, c_lg, m_lg, LEARNED_PAIR_SUMMARY_DIM)
+
+    # 1A. Inference (no_grad preallocated chunk path) parity + peak allocation reduction + zero CPU sync
+    def _forbid(self: Any, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("Forbidden CPU sync inside chunked pool encoder!")
+
+    with torch.no_grad():
+        with _PeakTensorByteTracker() as tr_naive:
+            y_naive = _naive_learned_basis_pool_ref(enc_ref, ps_raw)
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.Tensor, "item", _forbid)
+            mp.setattr(torch.Tensor, "cpu", _forbid)
+            mp.setattr(torch.Tensor, "tolist", _forbid)
+            mp.setattr(torch.Tensor, "nonzero", _forbid)
+            with _PeakTensorByteTracker() as tr_opt:
+                y_opt = enc_opt(ps_raw)
+
+    fwd_diff_lb = float((y_naive - y_opt).abs().max().item())
+    assert fwd_diff_lb <= 1e-5, f"LearnedBasisPoolEncoder 48x20 b=70 fwd diff={fwd_diff_lb:.3e}"
+    # Naive peak holds (67200, 16, 32) = 137.6 MB per tensor (x3 = 413 MB); chunked peak <= (32768, 16, 32) = 67.1 MB
+    assert tr_opt.max_tensor_bytes * 2 <= tr_naive.max_tensor_bytes, (
+        f"Expected >=2x peak tensor cut at b=70 (67200 edges), got naive={tr_naive.max_tensor_bytes / 1e6:.1f} MB "
+        f"({tr_naive.max_tensor_op}) vs opt={tr_opt.max_tensor_bytes / 1e6:.1f} MB ({tr_opt.max_tensor_op})"
+    )
+    # Eliminating 5D `v` + `v*w` (while `basis_mlp` total bytes stay spread sequentially across chunks)
+    # cuts total materialized bytes by ~1.32x and cuts peak single-tensor size by >= 2x at b=70 (>33x at b=1152)!
+    assert tr_opt.total_bytes * 1.25 <= tr_naive.total_bytes, (
+        f"Expected total alloc reduction from eliminating v & v*w: naive={tr_naive.total_bytes / 1e6:.1f} MB "
+        f"vs opt={tr_opt.total_bytes / 1e6:.1f} MB"
+    )
+
+    # 1B. Autograd backward parity on non-contiguous sliced input + prime chunk size AND real > 65536 edges
+    ps1 = ps_raw.clone().requires_grad_(True)
+    ps2 = ps_raw.clone().requires_grad_(True)
+    y1 = _naive_learned_basis_pool_ref(enc_ref, ps1)
+    y2 = enc_opt(ps2)
+    assert float((y1 - y2).detach().abs().max().item()) <= 1e-5
+    y1.pow(2).mean().backward()
+    y2.pow(2).mean().backward()
+    assert ps1.grad is not None and ps2.grad is not None
+    assert float((ps1.grad - ps2.grad).abs().max().item()) <= 1e-5
+    for (nm, p1), (_, p2) in zip(enc_ref.named_parameters(), enc_opt.named_parameters()):
+        assert p1.grad is not None and p2.grad is not None
+        g_diff = float((p1.grad - p2.grad).abs().max().item())
+        assert g_diff <= 1e-5, f"LearnedBasisPoolEncoder grad diff on {nm}: {g_diff:.3e}"
+
+    # Non-contiguous slice + prime chunk threshold (tests .reshape() safety)
+    enc_ref.zero_grad(set_to_none=True)
+    enc_opt.zero_grad(set_to_none=True)
+    ps_nc_base = torch.randn(3, 14, 7, LEARNED_PAIR_SUMMARY_DIM)
+    ps_nc1 = ps_nc_base[:, 2:11, 1:6].clone().requires_grad_(True)
+    ps_nc2 = ps_nc_base.clone().requires_grad_(True)
+    with monkeypatch.context() as mp:
+        mp.setattr(temporal_v5, "_EDGE_POOL_CHUNK_EDGES", 37)
+        y_nc1 = _naive_learned_basis_pool_ref(enc_ref, ps_nc1)
+        y_nc2 = enc_opt(ps_nc2[:, 2:11, 1:6])
+        y_nc1.pow(2).mean().backward()
+        y_nc2.pow(2).mean().backward()
+    assert float((y_nc1 - y_nc2).detach().abs().max().item()) <= 1e-5
+    assert ps_nc1.grad is not None and ps_nc2.grad is not None
+    assert float((ps_nc1.grad - ps_nc2.grad[:, 2:11, 1:6]).abs().max().item()) <= 1e-5
+
+    # 2. LagPoolEncoder on REAL 48x20 with b*c*m = 70*48*20 = 67,200 > 65,536
+    torch.manual_seed(48202)
+    lag_ref = LagPoolEncoder(d_edge=d_e).train()
+    lag_opt = copy.deepcopy(lag_ref).train()
+    bs_raw = torch.randn(b_lg, c_lg, m_lg, N_LAG_BINS, LagPoolEncoder.BIN_FEAT_DIM)
+
+    with torch.no_grad():
+        with _PeakTensorByteTracker() as tr_lag_naive:
+            yl_naive = _naive_lag_pool_ref(lag_ref, bs_raw)
+        with _PeakTensorByteTracker() as tr_lag_opt:
+            yl_opt = lag_opt(bs_raw)
+
+    fwd_diff_lag = float((yl_naive - yl_opt).abs().max().item())
+    assert fwd_diff_lag <= 1e-5, f"LagPoolEncoder 48x20 b=70 fwd diff={fwd_diff_lag:.3e}"
+    assert tr_lag_opt.max_tensor_bytes * 2 <= tr_lag_naive.max_tensor_bytes, (
+        f"Expected >=2x peak tensor cut in LagPoolEncoder at b=70, got "
+        f"naive={tr_lag_naive.max_tensor_bytes / 1e6:.1f} MB vs opt={tr_lag_opt.max_tensor_bytes / 1e6:.1f} MB"
+    )
+
+    # Autograd backward parity on LagPoolEncoder at real > 65536 edges AND non-contiguous slice
+    bs1 = bs_raw.clone().requires_grad_(True)
+    bs2 = bs_raw.clone().requires_grad_(True)
+    yl1 = _naive_lag_pool_ref(lag_ref, bs1)
+    yl2 = lag_opt(bs2)
+    assert float((yl1 - yl2).detach().abs().max().item()) <= 1e-5
+    yl1.pow(2).mean().backward()
+    yl2.pow(2).mean().backward()
+    assert bs1.grad is not None and bs2.grad is not None
+    assert float((bs1.grad - bs2.grad).abs().max().item()) <= 1e-5
+    for (nm, p1), (_, p2) in zip(lag_ref.named_parameters(), lag_opt.named_parameters()):
+        assert p1.grad is not None and p2.grad is not None
+        g_diff = float((p1.grad - p2.grad).abs().max().item())
+        assert g_diff <= 1e-5, f"LagPoolEncoder grad diff on {nm}: {g_diff:.3e}"
+
+    lag_ref.zero_grad(set_to_none=True)
+    lag_opt.zero_grad(set_to_none=True)
+    bs_nc = torch.randn(3, 14, 7, N_LAG_BINS, LagPoolEncoder.BIN_FEAT_DIM)
+    with monkeypatch.context() as mp:
+        mp.setattr(core_v5, "_EDGE_POOL_CHUNK_EDGES", 37)
+        with torch.no_grad():
+            assert float((_naive_lag_pool_ref(lag_ref, bs_nc[:, 1:10]) - lag_opt(bs_nc[:, 1:10])).abs().max().item()) <= 1e-5
+
+
+@pytest.mark.parametrize("pair_mem_mode", ["learned_gated", "fixed_stats"])
+@pytest.mark.parametrize("grad_ckpt", [False, True])
+def test_slow_context_chunked_edge_init_large_bcm_parity_and_vram_cut(
+    pair_mem_mode: str,
+    grad_ckpt: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prove `_compute_slow_context_impl` forward+backward parity (<= 1e-5) & VRAM cut at `b*c*m > 65536` (`48x20`)."""
+    c, m = 48, 20
+    ps_dim = LEARNED_PAIR_SUMMARY_DIM if pair_mem_mode == "learned_gated" else _PAIR_STAT_DIM
+
+    # 1. REAL b*c*m > 65,536 (b=70, c=48, m=20 -> 67,200 edges, b_step=34 -> 3 chunks: 34, 34, 2)
+    if not grad_ckpt:
+        torch.manual_seed(48210 + int(pair_mem_mode == "fixed_stats"))
+        cfg_lg = M5Config(
+            size="tiny",
+            refresh=8,
+            window=16,
+            patch=4,
+            use_temporal_transformer=False,
+            pair_mem_mode=pair_mem_mode,
+        )
+        pol_lg = M5Policy(cfg_lg).eval()
+        b_lg = 70
+        assert b_lg * c * m > core_v5._EDGE_INIT_MAX_EDGES
+
+        h_cv = torch.randn(b_lg, c, pol_lg.d_ch)
+        h_mv = torch.randn(b_lg, m, pol_lg.d_ch)
+        ps = torch.randn(b_lg, c, m, ps_dim)
+        gr = torch.randn(b_lg, m, m, 6)
+        pr = torch.zeros(b_lg, c, m, F_PRIOR_V2)
+        pr[..., 0] = 1.0
+        dt = torch.ones(b_lg)
+        cm = torch.ones(b_lg, c)
+        mm = torch.ones(b_lg, m)
+        cm[1::3, -3:] = 0.0
+        mm[2::3, -2:] = 0.0
+
+        with torch.no_grad():
+            with monkeypatch.context() as mp:
+                mp.setattr(core_v5, "_EDGE_INIT_MAX_EDGES", 10_000_000)
+                mp.setattr(core_v5, "_EDGE_POOL_CHUNK_EDGES", 10_000_000)
+                mp.setattr(temporal_v5, "_EDGE_POOL_CHUNK_EDGES", 10_000_000)
+                with _PeakTensorByteTracker() as tr_unchk:
+                    e_ref, cc_ref, cm_ref = pol_lg._compute_slow_context_impl(
+                        h_cv, h_mv, ps, gr, pr, dt, cm, mm, None
+                    )
+            with _PeakTensorByteTracker() as tr_chk:
+                e_chk, cc_chk, cm_chk = pol_lg._compute_slow_context_impl(
+                    h_cv, h_mv, ps, gr, pr, dt, cm, mm, None
+                )
+
+        diff_e = float((e_ref - e_chk).abs().max().item())
+        assert diff_e <= 1e-5, f"slow_context {pair_mem_mode} 48x20 b=70 e diff={diff_e:.3e}"
+        assert torch.equal(cc_ref, cc_chk) and torch.equal(cm_ref, cm_chk)
+        # Chunking cuts the giant edge_mlp torch.cat((ec,em,el,ep,eg,pr)) & 5D pool tensors by >= 2x even at b=70!
+        assert tr_chk.max_tensor_bytes * 1.9 <= tr_unchk.max_tensor_bytes, (
+            f"Expected >=1.9x peak tensor cut in slow_context ({pair_mem_mode}) at b=70, got "
+            f"unchk={tr_unchk.max_tensor_bytes / 1e6:.1f} MB ({tr_unchk.max_tensor_op}) vs "
+            f"chk={tr_chk.max_tensor_bytes / 1e6:.1f} MB ({tr_chk.max_tensor_op})"
+        )
+
+    # 2. Full forward + backward gradient parity (both grad_ckpt=False and grad_ckpt=True) on 48x20 with Temporal+Spatial Transformer!
+    torch.manual_seed(48220 + int(pair_mem_mode == "fixed_stats") * 10 + int(grad_ckpt))
+    cfg = M5Config(
+        size="tiny",
+        refresh=4,
+        window=16,
+        patch=4,
+        use_temporal_transformer=True,
+        pair_mem_mode=pair_mem_mode,
+        grad_ckpt=grad_ckpt,
+    )
+    pol_ref = M5Policy(cfg).train()
+    pol_chk = copy.deepcopy(pol_ref).train()
+
+    b_tr = 5  # b*c*m = 4800; chunk threshold 2048 -> b_step = 2 -> 3 chunks (2, 2, 1)
+    h_cv_0 = torch.randn(b_tr, c, pol_ref.d_ch)
+    h_mv_0 = torch.randn(b_tr, m, pol_ref.d_ch)
+    ps_0 = torch.randn(b_tr, c, m, ps_dim)
+    gr_0 = torch.randn(b_tr, m, m, 6)
+    pr_0 = torch.zeros(b_tr, c, m, F_PRIOR_V2)
+    pr_0[..., 0] = 1.0
+    dt_0 = torch.ones(b_tr)
+    cm_0 = torch.ones(b_tr, c)
+    mm_0 = torch.ones(b_tr, m)
+    cm_0[1::2, -2:] = 0.0
+    mm_0[1::2, -1:] = 0.0
+    hw_0 = torch.randn(b_tr, c + m, cfg.window, core_v5._HIST_TOKEN_DIM)
+
+    hc1, hm1, ps1, gr1 = (t.clone().requires_grad_(True) for t in (h_cv_0, h_mv_0, ps_0, gr_0))
+    hc2, hm2, ps2, gr2 = (t.clone().requires_grad_(True) for t in (h_cv_0, h_mv_0, ps_0, gr_0))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(core_v5, "_EDGE_INIT_MAX_EDGES", 10_000_000)
+        mp.setattr(core_v5, "_EDGE_POOL_CHUNK_EDGES", 10_000_000)
+        mp.setattr(temporal_v5, "_EDGE_POOL_CHUNK_EDGES", 10_000_000)
+        e1, cc1, cm1 = pol_ref._compute_slow_context_impl(hc1, hm1, ps1, gr1, pr_0, dt_0, cm_0, mm_0, hw_0)
+        (e1.pow(2).mean() + cc1.pow(2).mean() + cm1.pow(2).mean()).backward()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(core_v5, "_EDGE_INIT_MAX_EDGES", 2048)
+        mp.setattr(core_v5, "_EDGE_INIT_CHUNK_EDGES", 2048)
+        mp.setattr(core_v5, "_EDGE_POOL_CHUNK_EDGES", 2048)
+        mp.setattr(temporal_v5, "_EDGE_POOL_CHUNK_EDGES", 2048)
+        e2, cc2, cm2 = pol_chk._compute_slow_context_impl(hc2, hm2, ps2, gr2, pr_0, dt_0, cm_0, mm_0, hw_0)
+        (e2.pow(2).mean() + cc2.pow(2).mean() + cm2.pow(2).mean()).backward()
+
+    assert float((e1 - e2).detach().abs().max().item()) <= 1e-5
+    assert float((cc1 - cc2).detach().abs().max().item()) <= 1e-5
+    assert float((cm1 - cm2).detach().abs().max().item()) <= 1e-5
+    for nm_in, g1, g2 in (
+        ("h_cv", hc1.grad, hc2.grad),
+        ("h_mv", hm1.grad, hm2.grad),
+        ("pair_stats", ps1.grad, ps2.grad),
+        ("gram_raw", gr1.grad, gr2.grad),
+    ):
+        assert g1 is not None and g2 is not None
+        assert float((g1 - g2).abs().max().item()) <= 1e-5, f"Input grad diff on {nm_in}"
+    for (nm, p1), (_, p2) in zip(pol_ref.named_parameters(), pol_chk.named_parameters()):
+        if p1.grad is not None:
+            assert p2.grad is not None, f"Missing grad on {nm}"
+            gd = float((p1.grad - p2.grad).abs().max().item())
+            assert gd <= 1e-5, f"slow_context grad diff on {nm} ({pair_mem_mode}, grad_ckpt={grad_ckpt}): {gd:.3e}"
+
+
+@pytest.mark.parametrize(
+    "mode_kw",
+    [
+        dict(temporal_mode="gated_linear", pair_mem_mode="learned_gated"),
+        dict(temporal_mode="gru_ms", pair_mem_mode="fixed_stats"),
+    ],
+)
+def test_m5_policy_48x20_forward_backward_compile_and_export(
+    tmp_path: Path,
+    mode_kw: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify full `M5Policy` forward+backward parity at `48x20`, chunked `compile_modules`, and deploy export."""
+    torch.manual_seed(48230 + int(mode_kw["pair_mem_mode"] == "fixed_stats"))
+    c, m = 48, 20
+    cfg = M5Config(
+        size="tiny",
+        refresh=4,
+        window=16,
+        patch=4,
+        use_temporal_transformer=True,
+        **mode_kw,
+    )
+    pol_ref = M5Policy(cfg).train()
+    pol_chk = copy.deepcopy(pol_ref).train()
+
+    # 1. Full M5Policy forward_sequence + backward parity at 48x20 with chunked edge init active
+    obs_seq, prior, dt = _make_random_obs_v2_seq(2, 8, c, m, seed=48232, with_dv=True, with_zone=True)
+    obs_seq.cv_mask[1, :, -3:] = 0.0
+    obs_seq.mv_mask[1, :, -2:] = 0.0
+
+    with monkeypatch.context() as mp:
+        mp.setattr(core_v5, "_EDGE_INIT_MAX_EDGES", 10_000_000)
+        mp.setattr(core_v5, "_EDGE_POOL_CHUNK_EDGES", 10_000_000)
+        mp.setattr(temporal_v5, "_EDGE_POOL_CHUNK_EDGES", 10_000_000)
+        mu1, ls1, st1 = pol_ref.forward_sequence(obs_seq, prior, dt)
+        (mu1.pow(2).mean() + ls1.pow(2).mean()).backward()
+
+    # B*R = 2*2 = 4 refresh batches -> 4*960 = 3840 edges > 2048 -> b_step = 2 -> 2 chunks
+    with monkeypatch.context() as mp:
+        mp.setattr(core_v5, "_EDGE_INIT_MAX_EDGES", 2048)
+        mp.setattr(core_v5, "_EDGE_INIT_CHUNK_EDGES", 2048)
+        mp.setattr(core_v5, "_EDGE_POOL_CHUNK_EDGES", 2048)
+        mp.setattr(temporal_v5, "_EDGE_POOL_CHUNK_EDGES", 2048)
+        mu2, ls2, st2 = pol_chk.forward_sequence(obs_seq, prior, dt)
+        (mu2.pow(2).mean() + ls2.pow(2).mean()).backward()
+
+    assert float((mu1 - mu2).detach().abs().max().item()) <= 1e-5
+    assert float((ls1 - ls2).detach().abs().max().item()) <= 1e-5
+    assert float((st1.cached_edge - st2.cached_edge).detach().abs().max().item()) <= 1e-5
+    for (nm, p1), (_, p2) in zip(pol_ref.named_parameters(), pol_chk.named_parameters()):
+        if p1.grad is not None:
+            assert p2.grad is not None, f"Missing grad on {nm}"
+            gd = float((p1.grad - p2.grad).abs().max().item())
+            assert gd <= 1e-5, f"M5Policy 48x20 grad diff on {nm}: {gd:.3e}"
+
+    # 2. compile_modules(dynamic=True) + chunked outer batch slicing at 48x20 (ZERO graph breaks, NO recompile storm!)
+    torch._dynamo.reset()
+    torch._dynamo.utils.counters.clear()
+
+    pol_eval = copy.deepcopy(pol_ref).eval()
+    pol_comp = copy.deepcopy(pol_ref).eval()
+    pol_comp.compile_modules(mode="default", dynamic=True, backend="aot_eager")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(core_v5, "_EDGE_INIT_MAX_EDGES", 2048)
+        mp.setattr(core_v5, "_EDGE_INIT_CHUNK_EDGES", 2048)
+        with torch.no_grad():
+            # Varying large batch sizes (b=4, b=6, b=8 -> 3840, 5760, 7680 > 2048; b_step=2) must all
+            # reuse the SAME compiled dynamic slow_context graph with ZERO graph breaks!
+            for b_var in (4, 6, 8):
+                obs_v, pr_v, dt_v = _make_random_obs_v2_seq(b_var, 4, c, m, seed=48240 + b_var, with_dv=True)
+                obs_0 = slice_obs_v2_step(obs_v, 0)
+                mu_e, ls_e, st_e = pol_eval.step_act(obs_0, pr_v, dt_v, None, lazy_hist_ring=True)
+                mu_c, ls_c, st_c = pol_comp.step_act(obs_0, pr_v, dt_v, None, lazy_hist_ring=True)
+                assert float((mu_e - mu_c).abs().max().item()) <= 1e-5
+                assert float((ls_e - ls_c).abs().max().item()) <= 1e-5
+                assert float((st_e.cached_edge - st_c.cached_edge).abs().max().item()) <= 1e-5
+
+    graph_breaks = dict(torch._dynamo.utils.counters["graph_break"])
+    frames_total = int(torch._dynamo.utils.counters["frames"].get("total", 0))
+    assert len(graph_breaks) == 0, f"Unexpected graph breaks in compiled chunked 48x20: {graph_breaks}"
+    assert frames_total <= 12, f"Unexpected recompilation storm across b=4,6,8: frames={frames_total}"
+
+    # 3. export_deploy_state_dict + validate_deploy_state_dict + fresh load parity
+    clean_sd = export_deploy_state_dict(pol_comp)
+    val_sd = validate_deploy_state_dict(pol_comp.state_dict())
+    assert all("_orig_mod" not in k for k in clean_sd)
+    assert all("_orig_mod" not in k for k in val_sd)
+    assert set(clean_sd.keys()) == set(pol_ref.state_dict().keys())
+
+    ckpt_path = export_deploy_actor_checkpoint(pol_comp, tmp_path / f"m5_48x20_{mode_kw['pair_mem_mode']}.pt")
+    pol_loaded, _meta = load_m5_deploy_checkpoint(ckpt_path, device="cpu")
+    with torch.no_grad():
+        mu_l, ls_l, _ = pol_loaded.forward_sequence(obs_seq, prior, dt)
+        mu_r, ls_r, _ = pol_eval.forward_sequence(obs_seq, prior, dt)
+    assert float((mu_l - mu_r).abs().max().item()) == 0.0
+    assert float((ls_l - ls_r).abs().max().item()) == 0.0
