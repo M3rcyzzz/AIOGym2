@@ -9,6 +9,8 @@
            (public observations only). The better expert is imitated only where it really beat the student.
   dense    paired experts only, no fork search.
 
+--sig 1 swaps the action head for the signal-gated one (sig_head.py): the network emits coefficients, the move is their
+product with odd public signals, so no error and no motion means exactly zero move.
 --curriculum 1 changes only which tickets come first: 12x5 unwired linear plants, then every shape and mechanistic
 plants without wiring, then the full official mix for the last 40 % of the time.
 
@@ -38,6 +40,7 @@ ap.add_argument("--dense-upd", type=int, default=6)
 ap.add_argument("--dense-anchor", type=float, default=0.25)
 ap.add_argument("--dense-buffer", type=int, default=16)
 ap.add_argument("--pair-ticks", type=int, default=61440, help="units x edges x ticks with gradient per dense update")
+ap.add_argument("--sig", type=int, default=0, help="1: signal-gated action head")
 ap.add_argument("--curriculum", type=int, default=0, help="1: easy tickets first, by training clock")
 ap.add_argument("--stages", default="0.3,0.6", help="fractions of the budget at which the curriculum widens")
 ap.add_argument("--hashfix", type=int, default=0, help="1: independent quiet / wired draws in the ticket sampler")
@@ -67,6 +70,11 @@ def say(**kw):
     with open(os.path.join(a.out, "arms.jsonl"), "a") as fh:
         fh.write(line + "\n")
 
+
+if a.sig:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import sig_head
+    sig_head.apply()
 
 if a.hashfix:
     _mh = E._mix_hash
@@ -314,7 +322,7 @@ def fresh_sets():
 
 def evaluate(tag, it, train_min):
     t = time.time()
-    out = dict(arm=a.arm, curriculum=a.curriculum, seed=a.seed, tag=tag, iter=it, train_min=train_min, size=cfg.size, fresh={}, official=None)
+    out = dict(arm=a.arm, sig=a.sig, curriculum=a.curriculum, seed=a.seed, tag=tag, iter=it, train_min=train_min, size=cfg.size, fresh={}, official=None)
     ema.eval()
     if a.official_eval and it > 0:
         try:
@@ -327,7 +335,11 @@ def evaluate(tag, it, train_min):
                     units[s] = {k: DD._extract_unit_scored_losses(v) for k, v in e["arms"].items()}
                 else:
                     units[s] = DD._extract_unit_scored_losses(e)
-            out["official"] = dict(score=r.get("bench_score"), safe=r.get("safe_pct", r.get("mean_safe_pct")), mean_loss=r.get("mean_loss"), units=units)
+            try:
+                split = DD.summarize_hold_window_split(rep) if hasattr(DD, "summarize_hold_window_split") else None
+            except Exception as e:
+                split = dict(err=repr(e)[:200])
+            out["official"] = dict(split=split, score=r.get("bench_score"), safe=r.get("safe_pct", r.get("mean_safe_pct")), mean_loss=r.get("mean_loss"), units=units)
         except Exception as e:
             out["official"] = dict(err=repr(e)[:500])
     logs, win, n = [], 0, 0
@@ -341,10 +353,10 @@ def evaluate(tag, it, train_min):
     json.dump({k: v for k, v in fresh_sets().items()}, open(os.path.join(a.out, "fresh_hold.json"), "w"))
     if it > 0 and train_min >= a.minutes:                 # one small deployable file per arm, at the end only
         torch.save(dict(ema={k: (v.half() if v.is_floating_point() else v) for k, v in ema.state_dict().items()}, iter=it, arm=a.arm,
-                        curriculum=a.curriculum, seed=a.seed, size=cfg.size, train_min=train_min), os.path.join(a.out, "ema_final.pt"))
+                        sig=a.sig, curriculum=a.curriculum, seed=a.seed, size=cfg.size, train_min=train_min), os.path.join(a.out, "ema_final.pt"))
     off = out["official"] or {}
     cut = {k: round(100 * (1 - math.exp(v)), 1) for k, v in zip(out["fresh"], logs)}
-    say(ev="eval", arm=a.arm, cur=a.curriculum, seed=a.seed, tag=tag, iter=it, train_min=round(train_min, 1), official=off.get("score"), safe=off.get("safe"),
+    say(ev="eval", arm=a.arm, sig=a.sig, cur=a.curriculum, seed=a.seed, tag=tag, iter=it, train_min=round(train_min, 1), official=off.get("score"), safe=off.get("safe"),
         mean_loss=off.get("mean_loss"), fresh_cut_vs_hold_pct=round(100 * (1 - math.exp(sum(logs) / max(1, len(logs)))), 1), fresh_by_suite=cut,
         fresh_better=f"{win}/{n}", err=off.get("err"), eval_s=round(time.time() - t, 1))
 
@@ -394,7 +406,7 @@ def tick(it, lr, k_upd):
         raise Done
 
 
-say(ev="start", arm=a.arm, cur=a.curriculum, seed=a.seed, size=cfg.size, params=sum(p.numel() for p in pol.parameters()), device=str(dev), torch=torch.__version__,
+say(ev="start", arm=a.arm, sig=a.sig, cur=a.curriculum, seed=a.seed, size=cfg.size, params=sum(p.numel() for p in pol.parameters()), device=str(dev), torch=torch.__version__,
     gpu=torch.cuda.get_device_name() if dev.type == "cuda" else None, flags=flags)
 evaluate("m0000", 0, 0.0)
 state["t0"], state["ev"] = time.time(), 0.0

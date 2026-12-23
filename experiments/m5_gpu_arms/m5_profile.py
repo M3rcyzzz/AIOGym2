@@ -19,9 +19,9 @@ ap.add_argument("--rows", default="16,64,256,1024,2048,4096,8192")
 ap.add_argument("--shapes", default="12x5,24x10,48x20")
 ap.add_argument("--ticks", type=int, default=24)
 ap.add_argument("--device", default="cuda")
-ap.add_argument("--iters", type=int, default=6, help="official iterations per size for part B")
+ap.add_argument("--iters", type=int, default=5, help="official iterations per size for part B")
 ap.add_argument("--batch", default="small:32,medium:16,large:64", help="episode batch per size, as in the live runs")
-ap.add_argument("--preset", default="--v42-flagship")
+ap.add_argument("--presets", default="v42,v43", help="flagship presets for part B")
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 
@@ -160,9 +160,9 @@ def sa(self, *x, **k):
 
 M5Policy.step_act = sa
 bs = dict(x.split(":") for x in a.batch.split(","))
-for size in a.sizes.split(","):
+for size, preset in [(s_, p_) for s_ in a.sizes.split(",") for p_ in a.presets.split(",")]:
     try:
-        fl = ["--out", os.path.join(a.out, "tmp_" + size), "--size", size, a.preset, "--device", a.device, "--batch-size", bs[size],
+        fl = ["--out", os.path.join(a.out, "tmp_" + size + preset), "--size", size, f"--{preset}-flagship", "--device", a.device, "--batch-size", bs[size],
               "--eval-every", "0", "--full-eval-every", "0", "--no-final-full-eval", "--save-every", "1000000", "--seed", "5001"]
         eng = E.M5SearchDistillEngine(TR.args_to_search_distill_config(TR.build_arg_parser().parse_args(fl)))
         f0 = eng.search_fn
@@ -184,13 +184,13 @@ for size in a.sizes.split(","):
                     if g:
                         eng.distill_update(g, current_iter=it + 1)
                 sync(); t2 = time.perf_counter()
-            r = dict(size=size, it=it, family=c["family"], shape=c["shape"], wired=bool(c["wired"]), h=float(c.get("h_roll_eff", 0)),
+            r = dict(size=size, preset=preset, it=it, family=c["family"], shape=c["shape"], wired=bool(c["wired"]), h=float(c.get("h_roll_eff", 0)),
                      forks=int(c["n_forks_added"]), collect_s=t1 - t0, distill_s=t2 - t1, **u.get(),
                      ticks={"/".join(k): v for k, v in cnt.items()}, rows={"/".join(k): row[k] / v for k, v in cnt.items()})
             R["B"].append(r); print(json.dumps(r, default=float), flush=True); dump()
         del eng
     except Exception as e:
-        R["B"].append(dict(size=size, err=repr(e)[:400])); print(size, repr(e)[:400], flush=True)
+        R["B"].append(dict(size=size, preset=preset, err=repr(e)[:400])); print(size, repr(e)[:400], flush=True)
     if cuda:
         torch.cuda.empty_cache()
 dump()

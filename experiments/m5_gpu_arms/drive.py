@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""One Colab GPU, everything in order: profile first (alone), then the 2 x 4 arms side by side, then one table.
+"""One Colab GPU, everything in order: profile and fork-merge bench first (alone), then the arms side by side, then one table.
 
-  python drive.py --run OUT --here DIR_WITH_THE_SCRIPTS --minutes 180 [--arms base,twin,expert,dense] [--cur 0,1] [--seed 5001]
+Arms: full factorial head (sig) x ticket order (cur) x paired experts (expert vs base), all with fork search, plus one dense
+arm without search. An arm is written KIND:SIG:CUR, for example expert:1:1.
 """
 import argparse, glob, json, math, os, subprocess, sys, time
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--run", required=True); ap.add_argument("--here", required=True)
 ap.add_argument("--minutes", type=float, default=180); ap.add_argument("--marks", default="60,120,180")
-ap.add_argument("--arms", default="base,twin,expert,dense"); ap.add_argument("--cur", default="0,1")
-ap.add_argument("--seed", type=int, default=5001); ap.add_argument("--size", default="small"); ap.add_argument("--batch", type=int, default=32)
+ap.add_argument("--arms", default="base:0:0,base:0:1,base:1:0,base:1:1,expert:0:0,expert:0:1,expert:1:0,expert:1:1,dense:1:1")
+ap.add_argument("--seed", type=int, default=5001); ap.add_argument("--size", default="small"); ap.add_argument("--batch", type=int, default=16)
 ap.add_argument("--profile", type=int, default=1); ap.add_argument("--extra", default="")
 a = ap.parse_args()
 os.makedirs(a.run, exist_ok=True)
@@ -24,13 +25,20 @@ if a.profile:
     with open(f"{a.run}/profile.log", "w") as f:
         rc = subprocess.run([py, f"{here}/m5_profile.py", "--out", f"{a.run}/profile"], stdout=f, stderr=subprocess.STDOUT, env=env).returncode
     print("profile exit", rc, flush=True)
+    with open(f"{a.run}/merge.log", "w") as f:
+        for size, batch, shape in (("small", 16, "12x5"), ("medium", 16, "12x5"), ("large", 64, "12x5"), ("large", 8, "48x20")):
+            for fam in ("standard_v2", "long_delay_rhp"):
+                subprocess.run([py, f"{here}/m5_merge.py", "--out", f"{a.run}/merge.jsonl", "--size", size, "--batch", str(batch), "--shape", shape,
+                                "--family", fam, "--preset=--v43-flagship"], stdout=f, stderr=subprocess.STDOUT, env=env, timeout=900)
+    print("merge bench done", flush=True)
 
 procs, t0 = [], time.time()
-for arm in a.arms.split(","):
-    for cur in a.cur.split(","):
-        name = f"{arm}_c{cur}_s{a.seed}"
+for spec in a.arms.split(","):
+    if spec:
+        arm, sig, cur = spec.split(":")
+        name = f"{arm}_h{sig}_c{cur}_s{a.seed}"
         out = f"{a.run}/{name}"
-        cmd = [py, f"{here}/m5_arms.py", "--arm", arm, "--curriculum", cur, "--seed", str(a.seed), "--out", out, "--minutes", str(a.minutes),
+        cmd = [py, f"{here}/m5_arms.py", "--arm", arm, "--sig", sig, "--curriculum", cur, "--seed", str(a.seed), "--out", out, "--minutes", str(a.minutes),
                "--marks", a.marks, *a.extra.split(), "--", "--size", a.size, "--batch-size", str(a.batch), "--max-batch-24", str(a.batch // 2),
                "--max-batch-48", str(max(4, a.batch // 4)), "--max-batch-mech", str(a.batch // 2), "--max-batch-mech-heavy", "8",
                "--max-batch-comp", str(a.batch // 2), "--max-batch-mother", "8", "--replay-capacity", "4096", "--stream-pool-size", "8",
