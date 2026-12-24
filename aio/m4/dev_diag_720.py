@@ -2962,6 +2962,8 @@ def run_dev_720_diagnostic(
 # Unified 0-100 Hflash Bench Scoring Ruler for Pure-DEV Suites
 # ==============================================================================
 DEV_BENCH_REFS_PATH: Path = Path(__file__).with_name("dev_bench_refs.json")
+DEV_BENCH_SCORE_MIN: float = -100.0
+DEV_BENCH_SCORE_MAX: float = 120.0
 BLIND_PRIMARY_ARMS: tuple[str, ...] = ("real_history", "no_probe", "allow_probe")
 _DEV_BENCH_REFS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
@@ -3080,10 +3082,18 @@ def _score_per_unit_exact(
     *,
     tau_floor: Optional[float] = None,
 ) -> float:
-    """Exact `hflash.bench.scale` per-unit 0-100 scoring (`per_unit_recovery` + `smooth_negative_floor`)."""
+    """Exact per-unit 0-100 DEV scoring (`per_unit_recovery` + `smooth_negative_floor`) with `[-100, 120]` cap.
+
+    Matches `aio.dev_val` (`DEV_VAL_SCORE_MIN = -100.0`, `DEV_VAL_SCORE_MAX = 120.0`): each unit's
+    shaped recovery score is clipped to `[DEV_BENCH_SCORE_MIN, DEV_BENCH_SCORE_MAX]` before averaging.
+    On degenerate fault or wired DEV units where the causal oracle falls back to Hold
+    (`oracle_loss == hold_loss`), the denominator `max(hold_loss - oracle_loss, tau_floor)` collapses
+    to `tau_floor`; capping positive per-unit scores at `120.0` prevents a single outlier unit (e.g.
+    +572 or +606) from distorting the suite mean and overall DEV benchmark score.
+    """
     tf = float(tau_floor) if tau_floor is not None else compute_tau_floor(hold_losses, oracle_losses)
     _, shaped_s, _ = per_unit_recovery(unit_losses, hold_losses, oracle_losses, tau_floor=tf)
-    return float(np.mean(shaped_s))
+    return float(np.mean(np.clip(shaped_s, DEV_BENCH_SCORE_MIN, DEV_BENCH_SCORE_MAX)))
 
 
 def score_dev_report_0_100(
@@ -3093,9 +3103,10 @@ def score_dev_report_0_100(
 ) -> dict[str, Any]:
     """Score a `dev_diag_720` report on the exact `hflash.bench` 0-100 ruler (`0 = Hold`, `100 = Causal Oracle`).
 
-    Matches `hflash.bench.scale` (`per_unit_recovery` + `smooth_negative_floor`) and `aio.frozen_eval`
-    rules identically, including marking suites where `Hold` itself trips (`hold_tripped` non-empty,
-    such as `dev-mech-train6` on `full_720`) as `raw_only` while still tracking their `safe_pct`.
+    Matches `hflash.bench.scale` (`per_unit_recovery` + `smooth_negative_floor`) with per-unit
+    `[DEV_BENCH_SCORE_MIN, DEV_BENCH_SCORE_MAX]` (`[-100, 120]`) clipping (matching `aio.dev_val`)
+    and `aio.frozen_eval` rules, including marking suites where `Hold` itself trips (`hold_tripped`
+    non-empty, such as `dev-mech-train6` on `full_720`) as `raw_only` while still tracking their `safe_pct`.
     """
     cfg = report.get("config") or {}
     steps = cfg.get("steps")
@@ -3711,6 +3722,8 @@ __all__ = [
     "DEV_MECH_TRAIN6_PLANTS",
     "DEV_LINEAR_MIX_FAMILIES",
     "DEV_BENCH_REFS_PATH",
+    "DEV_BENCH_SCORE_MIN",
+    "DEV_BENCH_SCORE_MAX",
     "BLIND_PRIMARY_ARMS",
     "HOLD_WINDOW_SPLIT_SUITES",
     "HOLD_PRE32_IN_BAND_THRESHOLD",

@@ -41,13 +41,14 @@ from aio.m4.dev_diag_720 import (
     DEV_DIAG_SUITES,
     _build_orthogonal_probe_schedule,
     _generate_blind_prehistory,
+    _score_per_unit_exact,
     build_dev_diag_batch,
     evaluate_suite_720,
     verify_dev_diag_disjointness,
 )
 from hflash.bench.audit import audit_suite_anchors
 from hflash.bench.runner import _normalize_action
-from hflash.bench.scale import BENCH_VERSION, FrozenScale, compute_tau_floor, dumps_strict
+from hflash.bench.scale import BENCH_VERSION, compute_tau_floor, dumps_strict
 from hflash.control.baselines import Hold, StaticMPC
 from hflash.control.dmc import DMCSolver, effective_horizon
 from hflash.control.oracle import (
@@ -477,9 +478,8 @@ def _score_vector(
 ) -> Optional[float]:
     if not normalizable:
         return None
-    sc = FrozenScale.from_anchors(hold_losses, oracle_losses, suite=suite, strict_anchors=False)
-    card = sc.scorecard(losses, safe_pct=100.0, in_spec_pct=None, n_bootstrap=10)
-    return round(float(card["aiogym_score"]), 4)
+    del suite
+    return round(_score_per_unit_exact(losses, hold_losses, oracle_losses), 4)
 
 
 def _assemble_single_suite_ref(

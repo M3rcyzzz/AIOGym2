@@ -57,6 +57,8 @@ DEV_BENCH_LOG_RE = re.compile(
     r'score=([^\s/]+)/100\s+safe=([^\s%]+)%(?:\s+\(loss=([^\s)]+)\))?'
 )
 DEV_BENCH_REFS_PATH = Path(__file__).resolve().parents[1] / 'aio' / 'm4' / 'dev_bench_refs.json'
+DEV_BENCH_SCORE_MIN = -100.0
+DEV_BENCH_SCORE_MAX = 120.0
 _DEV_BENCH_REFS_CACHE = {}
 WORKER_SSH_OPTS = (
     '-o', 'KexAlgorithms=curve25519-sha256',
@@ -1147,7 +1149,12 @@ def _score_unit_losses_payload_stdlib(unit_payload, mode=None, steps=None, n_sca
         tot = 0.0
         for j, h, o in zip(ul, hl, ol):
             raw_s = 100.0 * (float(h) - float(j)) / max(float(h) - float(o), denom_f)
-            tot += _smooth_neg_floor(raw_s)
+            shaped = _smooth_neg_floor(raw_s)
+            if shaped > DEV_BENCH_SCORE_MAX:
+                shaped = DEV_BENCH_SCORE_MAX
+            elif shaped < DEV_BENCH_SCORE_MIN:
+                shaped = DEV_BENCH_SCORE_MIN
+            tot += shaped
         return tot / float(len(ul))
 
     suite_scores = []
@@ -1226,16 +1233,18 @@ def _resolve_eval_record_mode(r, default_mode=None):
     return 'screen'
 
 
-def _extract_exact_bench_score(raw, r, mode=None):
-    """Return exact per-unit `bench_score` from explicit field, full report, or `unit_scored_losses` (NEVER suite means)."""
-    bs = _safe_float(r.get('bench_score'))
-    if bs is not None:
-        return bs
+def _extract_exact_bench_score_with_source(raw, r, mode=None):
+    """Return `(bench_score, is_recomputed)` preferring live per-unit recomputation over a stored scalar.
+
+    Whenever a full `report` or compact `unit_scored_losses` payload is attached, recomputes via the
+    current capped per-unit scorer (`[-100, 120]`) instead of trusting a potentially stale pre-fix
+    scalar `bench_score` from `eval_history.jsonl`. NEVER backfills from suite-level means.
+    """
     rep = (raw.get('report') if isinstance(raw, dict) else None) or r.get('report')
     if isinstance(rep, dict):
         bs = _score_dev_report_per_unit_stdlib(rep)
         if bs is not None:
-            return bs
+            return bs, True
     usl = (raw.get('unit_scored_losses') if isinstance(raw, dict) else None) or r.get('unit_scored_losses')
     if isinstance(usl, dict):
         bs = _score_unit_losses_payload_stdlib(
@@ -1245,8 +1254,21 @@ def _extract_exact_bench_score(raw, r, mode=None):
             n_scale=r.get('n_scale'),
         )
         if bs is not None:
-            return bs
-    return None
+            return bs, True
+    bs = _safe_float(r.get('bench_score'))
+    if bs is not None:
+        recomp = bool(
+            (raw.get('_bench_score_recomputed') if isinstance(raw, dict) else False)
+            or r.get('_bench_score_recomputed')
+        )
+        return bs, recomp
+    return None, False
+
+
+def _extract_exact_bench_score(raw, r, mode=None):
+    """Return exact per-unit `bench_score` preferring `report` / `unit_scored_losses` over stored scalar (NEVER suite means)."""
+    bs, _ = _extract_exact_bench_score_with_source(raw, r, mode=mode)
+    return bs
 
 
 def _extract_dev_eval_metrics(rows, eval_rows=None, max_step=None, eval_curve=None):
@@ -1254,6 +1276,7 @@ def _extract_dev_eval_metrics(rows, eval_rows=None, max_step=None, eval_curve=No
 
     Never backfills `bench_score` from suite-level `suite_losses`, and never mixes exam modes when
     selecting the top-level `bench_score` (prefers exact `full_720` over exact `screen`).
+    Prefers recomputed per-unit scores over stale scalar `bench_score` entries at the same step.
     """
     legacy_cand = None
     safe_cand = None
@@ -1282,11 +1305,18 @@ def _extract_dev_eval_metrics(rows, eval_rows=None, max_step=None, eval_curve=No
                 if safe_cand is None or (st is not None and (safe_cand[0] is None or st >= safe_cand[0])):
                     safe_cand = (st, sf)
             mode = _resolve_eval_record_mode(r)
-            bs = _extract_exact_bench_score(raw, r, mode=mode)
+            bs, is_recomp = _extract_exact_bench_score_with_source(raw, r, mode=mode)
             if bs is not None:
                 prev = bench_by_mode.get(mode)
-                if prev is None or (st is not None and (prev[0] is None or st >= prev[0])):
-                    bench_by_mode[mode] = (st, bs, sf)
+                if prev is None:
+                    bench_by_mode[mode] = (st, is_recomp, bs, sf)
+                else:
+                    prev_st, prev_recomp = prev[0], prev[1]
+                    if st is not None and (prev_st is None or st > prev_st):
+                        bench_by_mode[mode] = (st, is_recomp, bs, sf)
+                    elif st == prev_st:
+                        if is_recomp or is_curve or not prev_recomp:
+                            bench_by_mode[mode] = (st, is_recomp or (is_curve and prev_recomp), bs, sf if sf is not None else prev[3])
     if legacy_cand is None and safe_cand is None and not bench_by_mode:
         return {}
     out = {}
@@ -1300,10 +1330,10 @@ def _extract_dev_eval_metrics(rows, eval_rows=None, max_step=None, eval_curve=No
     chosen_mode = 'full_720' if 'full_720' in bench_by_mode else ('screen' if 'screen' in bench_by_mode else None)
     chosen_bench = bench_by_mode.get(chosen_mode) if chosen_mode is not None else None
     if chosen_bench is not None:
-        out['bench_score'] = round(float(chosen_bench[1]), 2)
+        out['bench_score'] = round(float(chosen_bench[2]), 2)
         out['bench_score_mode'] = chosen_mode
-        if chosen_bench[2] is not None:
-            out['safe_pct'] = round(float(chosen_bench[2]), 2)
+        if chosen_bench[3] is not None:
+            out['safe_pct'] = round(float(chosen_bench[3]), 2)
     if 'safe_pct' not in out and safe_cand is not None:
         out['safe_pct'] = round(float(safe_cand[1]), 2)
     st_ev = None
@@ -1447,20 +1477,20 @@ def _downsample_train_metrics(rows, max_points=CURVE_MAX_TRAIN_POINTS, alpha=CUR
     return out
 
 
-def _extract_eval_point(rec, default_mode=None):
-    """Extract one normalized pure-DEV eval point with strictly exact per-unit `bench_score` and `safe_pct`.
+def _extract_eval_point_with_prov(rec, default_mode=None):
+    """Extract `(point, bench_score_recomputed)` for one pure-DEV eval record.
 
     Historical points containing only suite-level `suite_losses` keep their raw fields (`mean_loss`,
     `safe_pct`, `dev_score`, etc.) with `bench_score=None` and are NEVER backfilled from suite means.
     """
     r = _unwrap_dev_eval(rec)
     if not isinstance(r, dict):
-        return None
+        return None, False
     if _is_tracks_eval_record(r):
-        return None
+        return None, False
     st = _record_step(r)
     if st is None:
-        return None
+        return None, False
     dev_score = _safe_float(r.get('dev_score'))
     if dev_score is None:
         dev_score = _safe_float(r.get('dev_full720_score'))
@@ -1483,10 +1513,10 @@ def _extract_eval_point(rec, default_mode=None):
             safe_pct = sum(s_clean) / float(len(s_clean))
 
     mode = _resolve_eval_record_mode(r, default_mode=default_mode)
-    bench_score = _extract_exact_bench_score(rec, r, mode=mode)
+    bench_score, is_recomp = _extract_exact_bench_score_with_source(rec, r, mode=mode)
 
     if bench_score is None and dev_score is None and mean_loss is None and safe_pct is None:
-        return None
+        return None, False
 
     return {
         'step': int(st),
@@ -1497,15 +1527,27 @@ def _extract_eval_point(rec, default_mode=None):
         'mean_loss': round(mean_loss, 3) if mean_loss is not None else None,
         'mean_in_band_pct': round(mean_in_band_pct, 2) if mean_in_band_pct is not None else None,
         'mean_safe_pct': round(safe_pct, 2) if safe_pct is not None else None,
-    }
+    }, is_recomp
 
 
-def _merge_eval_point(prev, curr):
-    """Merge duplicate `(step, mode)` eval points without losing richer `bench_score` or `safe_pct`."""
+def _extract_eval_point(rec, default_mode=None):
+    """Extract one normalized pure-DEV eval point with strictly exact per-unit `bench_score` and `safe_pct`.
+
+    Historical points containing only suite-level `suite_losses` keep their raw fields (`mean_loss`,
+    `safe_pct`, `dev_score`, etc.) with `bench_score=None` and are NEVER backfilled from suite means.
+    """
+    pt, _ = _extract_eval_point_with_prov(rec, default_mode=default_mode)
+    return pt
+
+
+def _merge_eval_point(prev, curr, *, preserve_bench_score=False):
+    """Merge duplicate `(step, mode)` eval points without losing richer or recomputed `bench_score` / `safe_pct`."""
     if prev is None:
         return curr
     merged = dict(prev)
     for k, v in curr.items():
+        if k == 'bench_score' and preserve_bench_score and merged.get('bench_score') is not None:
+            continue
         if v is not None:
             merged[k] = v
     return merged
@@ -1514,6 +1556,7 @@ def _merge_eval_point(prev, curr):
 def _normalize_eval_curve(eval_rows=None, full_eval_docs=None, best_docs=None, log_text=None, max_step=None):
     """Merge, deduplicate, and sort all pure-DEV eval points (screen & full_720)."""
     by_key = {}
+    recomputed_keys = set()
     if isinstance(log_text, str) and log_text:
         for m in DEV_LOG_RE.finditer(log_text):
             mode = 'full_720' if m.group(1) == 'full720' else 'screen'
@@ -1558,13 +1601,16 @@ def _normalize_eval_curve(eval_rows=None, full_eval_docs=None, best_docs=None, l
             })
     for src, def_mode in ((eval_rows or (), None), (full_eval_docs or (), 'full_720'), (best_docs or (), None)):
         for rec in src:
-            pt = _extract_eval_point(rec, default_mode=def_mode)
+            pt, is_recomp = _extract_eval_point_with_prov(rec, default_mode=def_mode)
             if pt is None:
                 continue
             if max_step is not None and pt['step'] > int(max_step):
                 continue
             key = (pt['step'], pt['mode'])
-            by_key[key] = _merge_eval_point(by_key.get(key), pt)
+            preserve = (key in recomputed_keys) and not is_recomp
+            by_key[key] = _merge_eval_point(by_key.get(key), pt, preserve_bench_score=preserve)
+            if is_recomp and pt.get('bench_score') is not None:
+                recomputed_keys.add(key)
     keys = sorted(by_key, key=lambda k: (k[0], 0 if k[1] == 'screen' else 1))
     return [by_key[k] for k in keys]
 
@@ -1598,14 +1644,14 @@ def _read_m5_eval_curve_from_dir(run_dir, max_step=None):
     for fp in sorted(d.glob('eval_full_720_step*.json')):
         doc = _read_json_if_small(fp)
         if doc is not None:
-            # Compute exact per-unit 0-100 bench_score from report if absent, then strip heavy report immediately.
+            # Always recompute exact capped per-unit 0-100 bench_score from report when present, then strip heavy report.
             rep = doc.pop('report', None)
             if isinstance(rep, dict):
                 ev_target = doc.get('dev_eval') if isinstance(doc.get('dev_eval'), dict) else doc
-                if _safe_float(ev_target.get('bench_score')) is None:
-                    exact_bs = _score_dev_report_per_unit_stdlib(rep)
-                    if exact_bs is not None:
-                        ev_target['bench_score'] = exact_bs
+                exact_bs = _score_dev_report_per_unit_stdlib(rep)
+                if exact_bs is not None:
+                    ev_target['bench_score'] = exact_bs
+                    ev_target['_bench_score_recomputed'] = True
             full_docs.append(doc)
     best_docs = []
     for fname in ('best_eval.json', 'best_full720_eval.json'):
@@ -1614,10 +1660,10 @@ def _read_m5_eval_curve_from_dir(run_dir, max_step=None):
             rep = doc.pop('report', None)
             if isinstance(rep, dict):
                 ev_target = doc.get('dev_eval') if isinstance(doc.get('dev_eval'), dict) else doc
-                if _safe_float(ev_target.get('bench_score')) is None:
-                    exact_bs = _score_dev_report_per_unit_stdlib(rep)
-                    if exact_bs is not None:
-                        ev_target['bench_score'] = exact_bs
+                exact_bs = _score_dev_report_per_unit_stdlib(rep)
+                if exact_bs is not None:
+                    ev_target['bench_score'] = exact_bs
+                    ev_target['_bench_score_recomputed'] = True
             if fname == 'best_full720_eval.json':
                 full_docs.append(doc)
             else:
@@ -2149,8 +2195,6 @@ def _build_eval_curve(d):
         for k, v in pt.items():
             if v is not None:
                 merged[k] = v
-        if merged.get('bench_score') is not None:
-            merged.pop('unit_scored_losses', None)
         by_key[key] = merged
     for lfn in ('train.log', 'job.log'):
         lp = d / lfn
@@ -2227,7 +2271,7 @@ def _build_eval_curve(d):
             if s_clean:
                 sf = sum(s_clean) / float(len(s_clean))
         usl = rec.get('unit_scored_losses') if isinstance(rec.get('unit_scored_losses'), dict) else (r.get('unit_scored_losses') if isinstance(r.get('unit_scored_losses'), dict) else None)
-        if bs is None and usl is None:
+        if usl is None:
             rep = rec.get('report') if isinstance(rec.get('report'), dict) else (r.get('report') if isinstance(r.get('report'), dict) else None)
             if isinstance(rep, dict):
                 usl = _extract_unit_losses_payload(rep)
@@ -2251,7 +2295,7 @@ def _build_eval_curve(d):
             mean_in_band_pct=round(ib, 2) if ib is not None else None,
             mean_safe_pct=round(sf, 2) if sf is not None else None,
         )
-        if bs is None and usl is not None:
+        if usl is not None:
             pt['unit_scored_losses'] = usl
         _merge_pt((st, mode), pt)
     for fn in ('eval.jsonl', 'eval_history.jsonl'):
@@ -2271,8 +2315,7 @@ def _build_eval_curve(d):
                 doc = json.loads(fp.read_text(encoding='utf-8', errors='replace'))
                 if isinstance(doc, dict):
                     rep = doc.pop('report', None)
-                    ev_t = doc.get('dev_eval') if isinstance(doc.get('dev_eval'), dict) else doc
-                    if _sf(ev_t.get('bench_score')) is None and isinstance(rep, dict):
+                    if isinstance(rep, dict):
                         usl = _extract_unit_losses_payload(rep)
                         if usl is not None:
                             doc['unit_scored_losses'] = usl
@@ -2287,8 +2330,7 @@ def _build_eval_curve(d):
                     doc = json.loads(bp.read_text(encoding='utf-8', errors='replace'))
                     if isinstance(doc, dict):
                         rep = doc.pop('report', None)
-                        ev_t = doc.get('dev_eval') if isinstance(doc.get('dev_eval'), dict) else doc
-                        if _sf(ev_t.get('bench_score')) is None and isinstance(rep, dict):
+                        if isinstance(rep, dict):
                             usl = _extract_unit_losses_payload(rep)
                             if usl is not None:
                                 doc['unit_scored_losses'] = usl
