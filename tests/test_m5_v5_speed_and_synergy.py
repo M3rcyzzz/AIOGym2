@@ -460,8 +460,11 @@ def test_stage1_and_stage3_env_prefetch_bit_exact_parity(tmp_path: Path) -> None
         out_async["res"]["last_metrics"]["disagreement_rms"], abs=1e-7
     )
     for k in out_sync["sd"]:
-        diff = float((out_sync["sd"][k] - out_async["sd"][k]).abs().max().item())
-        assert diff == 0.0, f"Stage 1 env_prefetch mismatch on param {k}: max_diff={diff:.3e}"
+        if out_sync["sd"][k].dtype == torch.bool:
+            assert torch.equal(out_sync["sd"][k], out_async["sd"][k]), f"Stage 1 env_prefetch bool mismatch on {k}"
+        else:
+            diff = float((out_sync["sd"][k] - out_async["sd"][k]).abs().max().item())
+            assert diff == 0.0, f"Stage 1 env_prefetch mismatch on param {k}: max_diff={diff:.3e}"
 
     # Stage 3 parity (1 iter)
     def _run_s3(prefetch: bool) -> dict[str, Any]:
@@ -505,8 +508,11 @@ def test_stage1_and_stage3_env_prefetch_bit_exact_parity(tmp_path: Path) -> None
     s3_sync = _run_s3(False)
     s3_async = _run_s3(True)
     for k in s3_sync["sd"]:
-        diff = float((s3_sync["sd"][k] - s3_async["sd"][k]).abs().max().item())
-        assert diff == 0.0, f"Stage 3 env_prefetch mismatch on param {k}: max_diff={diff:.3e}"
+        if s3_sync["sd"][k].dtype == torch.bool:
+            assert torch.equal(s3_sync["sd"][k], s3_async["sd"][k]), f"Stage 3 env_prefetch bool mismatch on {k}"
+        else:
+            diff = float((s3_sync["sd"][k] - s3_async["sd"][k]).abs().max().item())
+            assert diff == 0.0, f"Stage 3 env_prefetch mismatch on param {k}: max_diff={diff:.3e}"
 
 
 # ==============================================================================

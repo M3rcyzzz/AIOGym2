@@ -158,6 +158,72 @@ class RMSNorm(nn.Module):
         return out if self.weight.dtype == torch.float32 else out.to(x.dtype)
 
 
+class RunningStandardize(nn.Module):
+    """Mask-aware running zero-mean / unit-variance standardization (frozen constant buffers in .eval())."""
+
+    def __init__(
+        self,
+        dim: int,
+        *,
+        scale_inv_sqrt: bool = False,
+        momentum: float = 0.05,
+        eps: float = 1e-4,
+    ) -> None:
+        super().__init__()
+        self.dim: int = int(dim)
+        self.scale_inv_sqrt: bool = bool(scale_inv_sqrt)
+        self.momentum: float = float(momentum)
+        self.eps: float = float(eps)
+        self.freeze_stats: bool = False
+        self.register_buffer("running_mean", torch.zeros(self.dim, dtype=torch.float32))
+        self.register_buffer("running_var", torch.ones(self.dim, dtype=torch.float32))
+        self.register_buffer("inited", torch.tensor(False, dtype=torch.bool))
+
+    def forward(self, x: torch.Tensor, mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+        xf = x.float()
+        do_upd = self.training and (not self.freeze_stats) and (xf.numel() > 0)
+        bm: Optional[torch.Tensor] = None
+        bv: Optional[torch.Tensor] = None
+        has_valid: Optional[torch.Tensor] = None
+        first_init: Optional[torch.Tensor] = None
+        if do_upd:
+            with torch.no_grad():
+                red_dims = tuple(range(xf.ndim - 1))
+                if mask is not None:
+                    mf = (mask.to(device=xf.device) > 0.5).float().unsqueeze(-1)
+                    cnt = mf.sum(dim=red_dims)
+                    has_valid = cnt.reshape(()) > 0.5
+                    cnt_s = cnt.clamp_min(1.0)
+                    bm = (xf * mf).sum(dim=red_dims) / cnt_s
+                    bv = ((xf - bm).pow(2) * mf).sum(dim=red_dims) / cnt_s
+                else:
+                    has_valid = torch.tensor(True, device=xf.device, dtype=torch.bool)
+                    bm = xf.mean(dim=red_dims)
+                    bv = (xf - bm).pow(2).mean(dim=red_dims)
+                bv = bv.clamp_min(self.eps)
+                first_init = (~self.inited) & has_valid
+                self.running_mean.copy_(torch.where(first_init, bm, self.running_mean))
+                self.running_var.copy_(torch.where(first_init, bv, self.running_var))
+                self.inited.copy_(self.inited | has_valid)
+            mean_use = self.running_mean.detach().clone()
+            var_use = self.running_var.detach().clone()
+        else:
+            mean_use = self.running_mean
+            var_use = self.running_var
+
+        y = (xf - mean_use) / torch.sqrt(var_use + self.eps)
+        if self.scale_inv_sqrt:
+            y = y / math.sqrt(float(self.dim))
+
+        if do_upd and bm is not None and bv is not None and has_valid is not None and first_init is not None:
+            with torch.no_grad():
+                upd = (~first_init) & has_valid
+                m_f = self.momentum
+                self.running_mean.copy_(torch.where(upd, (1.0 - m_f) * self.running_mean + m_f * bm, self.running_mean))
+                self.running_var.copy_(torch.where(upd, (1.0 - m_f) * self.running_var + m_f * bv, self.running_var))
+        return y.to(x.dtype)
+
+
 @dataclass(frozen=True)
 class M5Config:
     """Immutable architectural configuration for AIO M.5 (`M5Policy`)."""
@@ -179,6 +245,7 @@ class M5Config:
     temporal_mode: Literal["gru_ms", "gated_linear"] = "gru_ms"
     pair_mem_mode: Literal["fixed_stats", "learned_gated"] = "fixed_stats"
     use_intent_memory: bool = False
+    clean_readout: bool = False
 
     def __post_init__(self) -> None:
         if self.size not in M5_SIZES:
@@ -197,9 +264,12 @@ class M5Config:
             raise ValueError(f"gamma_fast/gamma_slow must be in (0, 1), got ({self.gamma_fast}, {self.gamma_slow})")
         if not (0.0 < self.excit_alpha <= 0.5 and self.excit_ref > 0.0):
             raise ValueError(f"Invalid excit params ({self.excit_alpha}, {self.excit_ref})")
+        if not isinstance(self.clean_readout, bool):
+            raise ValueError(f"clean_readout must be bool, got {self.clean_readout!r}")
         if self.n_refine_steps is not None:
-            if not isinstance(self.n_refine_steps, int) or isinstance(self.n_refine_steps, bool) or self.n_refine_steps < 1:
-                raise ValueError(f"n_refine_steps must be None or int >= 1, got {self.n_refine_steps!r}")
+            min_ref = 0 if self.clean_readout else 1
+            if not isinstance(self.n_refine_steps, int) or isinstance(self.n_refine_steps, bool) or self.n_refine_steps < min_ref:
+                raise ValueError(f"n_refine_steps must be None or int >= {min_ref}, got {self.n_refine_steps!r}")
         if self.temporal_mode not in ("gru_ms", "gated_linear"):
             raise ValueError(f"Unsupported temporal_mode={self.temporal_mode!r}; expected 'gru_ms' or 'gated_linear'")
         if self.pair_mem_mode not in ("fixed_stats", "learned_gated"):
@@ -210,7 +280,10 @@ class M5Config:
     @property
     def dims(self) -> tuple[int, int, int, int, int, int, int, int]:
         d_ch, d_edge, n_temp, n_space, n_axial, heads, d_gram, n_ref = M5_SIZES[self.size]
-        eff_ref = n_ref if self.n_refine_steps is None else self.n_refine_steps
+        if self.n_refine_steps is None:
+            eff_ref = 0 if self.clean_readout else n_ref
+        else:
+            eff_ref = self.n_refine_steps
         return d_ch, d_edge, n_temp, n_space, n_axial, heads, d_gram, eff_ref
 
     @property
@@ -257,6 +330,7 @@ class M5Config:
             temporal_mode=str(data.get("temporal_mode", cls.temporal_mode)),  # type: ignore[arg-type]
             pair_mem_mode=str(data.get("pair_mem_mode", cls.pair_mem_mode)),  # type: ignore[arg-type]
             use_intent_memory=bool(data.get("use_intent_memory", cls.use_intent_memory)),
+            clean_readout=bool(data.get("clean_readout", cls.clean_readout)),
         )
 
 
@@ -1996,6 +2070,12 @@ class M5Policy(nn.Module):
         self.register_buffer("lag_bin_mat", _build_lag_bin_matrix(), persistent=False)
 
         # ---- 1. Per-tick channel embeddings + CascadedMultiScale + GRUCell ----
+        if cfg.clean_readout:
+            self.cv_in_norm: Optional[RunningStandardize] = RunningStandardize(F_CV_V2)
+            self.mv_in_norm: Optional[RunningStandardize] = RunningStandardize(F_MV_V2)
+        else:
+            self.cv_in_norm = None
+            self.mv_in_norm = None
         self.cv_in = nn.Sequential(
             nn.Linear(F_CV_V2, d_ch),
             RMSNorm(d_ch),
@@ -2112,20 +2192,23 @@ class M5Policy(nn.Module):
         self.dv_val_e = nn.Linear(d_edge, d_ch, bias=False)
         self.dv_norm = RMSNorm(d_ch)
 
-        # ---- 6. 2-Step Pure-Neural Action Refinement + Smooth Amplitude Brake + Bounded Log-Std ----
+        # ---- 6. Action Head (+ optional Pure-Neural Action Refinement / Amplitude Brake) ----
         self.mv_init = nn.Sequential(
             nn.Linear(3 * d_ch + 2 * self.d_alarm, d_ch),
             RMSNorm(d_ch),
             nn.SiLU(),
             nn.Linear(d_ch, d_ch),
         )
-        self.act_init_head = nn.Linear(d_ch, 1)
-        nn.init.normal_(self.act_init_head.weight, std=0.05)
-        nn.init.zeros_(self.act_init_head.bias)
-
-        self.refine_steps = nn.ModuleList(
-            [ActionRefinementStep(d_ch, d_edge, 2 * self.d_alarm) for _ in range(n_refine)]
-        )
+        if cfg.clean_readout and n_refine == 0:
+            self.act_init_head: Optional[nn.Linear] = None
+            self.refine_steps = nn.ModuleList([])
+        else:
+            self.act_init_head = nn.Linear(d_ch, 1)
+            nn.init.normal_(self.act_init_head.weight, std=0.05)
+            nn.init.zeros_(self.act_init_head.bias)
+            self.refine_steps = nn.ModuleList(
+                [ActionRefinementStep(d_ch, d_edge, 2 * self.d_alarm) for _ in range(n_refine)]
+            )
 
         # ---- 6.5. Optional Closed-Loop Intent Working Memory (M.5 V4.3 Pillar 1) ----
         self.d_int = intent_memory_dim(d_ch)
@@ -2139,24 +2222,39 @@ class M5Policy(nn.Module):
         else:
             self.intent_mem = None
 
-        self.mu_norm = RMSNorm(d_ch)
-        self.mu_head = nn.Linear(d_ch, 1)
-        nn.init.normal_(self.mu_head.weight, std=0.12)
-        nn.init.zeros_(self.mu_head.bias)
-
-        # Smooth learned amplitude brake (NO hard deadband=0.10 paralysis!)
-        self.amp_brake = nn.Sequential(
-            nn.Linear(d_ch + 2 * self.d_alarm, max(32, d_ch // 2)),
-            nn.SiLU(),
-            nn.Linear(max(32, d_ch // 2), 1),
-        )
-        nn.init.normal_(self.amp_brake[-1].weight, std=0.02)
-        nn.init.constant_(self.amp_brake[-1].bias, 1.5)  # sigmoid(1.5) = 0.82 -> zero cold-start paralysis
+        if cfg.clean_readout:
+            self.mu_norm: Optional[RMSNorm] = None
+            self.mu_center: Optional[RunningStandardize] = RunningStandardize(d_ch, scale_inv_sqrt=True)
+            self.mu_head = nn.Linear(d_ch, 1)
+            nn.init.normal_(self.mu_head.weight, mean=0.0, std=0.02)
+            nn.init.zeros_(self.mu_head.bias)
+            self.amp_brake: Optional[nn.Sequential] = None
+        else:
+            self.mu_norm = RMSNorm(d_ch)
+            self.mu_center = None
+            self.mu_head = nn.Linear(d_ch, 1)
+            nn.init.normal_(self.mu_head.weight, std=0.12)
+            nn.init.zeros_(self.mu_head.bias)
+            # Smooth learned amplitude brake (NO hard deadband=0.10 paralysis!)
+            self.amp_brake = nn.Sequential(
+                nn.Linear(d_ch + 2 * self.d_alarm, max(32, d_ch // 2)),
+                nn.SiLU(),
+                nn.Linear(max(32, d_ch // 2), 1),
+            )
+            nn.init.normal_(self.amp_brake[-1].weight, std=0.02)
+            nn.init.constant_(self.amp_brake[-1].bias, 1.5)  # sigmoid(1.5) = 0.82 -> zero cold-start paralysis
 
         # Bounded per-MV log_std head (maps strictly to [sigma_min, sigma_max] = [0.15, 0.35])
         self.log_std_head = nn.Linear(d_ch, 1)
         nn.init.zeros_(self.log_std_head.weight)
         nn.init.zeros_(self.log_std_head.bias)  # sigmoid(0) = 0.5 -> midpoint sigma = 0.25
+
+    def set_running_stats_frozen(self, frozen: bool) -> None:
+        """Toggle `freeze_stats` on all `RunningStandardize` submodules (e.g. during PPO epochs)."""
+        flag = bool(frozen)
+        for mod in self.modules():
+            if isinstance(mod, RunningStandardize):
+                mod.freeze_stats = flag
 
     def compile_modules(
         self,
@@ -2949,31 +3047,53 @@ class M5Policy(nn.Module):
 
         if self.mu_head.weight.dtype == torch.float32:
             with torch.autocast(ac_type, enabled=False):
-                z_out = self.mu_norm(z_mv_f)
-                raw_mu = self.mu_head(z_out).squeeze(-1) + a_cur_f
-                gate_amp = torch.sigmoid(self.amp_brake(torch.cat((z_mv_f, pa_f), dim=-1))).squeeze(-1)
-                mu = torch.tanh(raw_mu) * gate_amp * mm_f
+                if self.cfg.clean_readout:
+                    assert self.mu_center is not None
+                    z_c = self.mu_center(z_mv_f, mask=mm_f)
+                    raw_mu = self.mu_head(z_c).squeeze(-1)
+                    if self.act_init_head is not None:
+                        raw_mu = raw_mu + a_cur_f
+                    mu = torch.tanh(raw_mu) * mm_f
+                    z_std = z_c
+                else:
+                    assert self.mu_norm is not None and self.amp_brake is not None
+                    z_out = self.mu_norm(z_mv_f)
+                    raw_mu = self.mu_head(z_out).squeeze(-1) + a_cur_f
+                    gate_amp = torch.sigmoid(self.amp_brake(torch.cat((z_mv_f, pa_f), dim=-1))).squeeze(-1)
+                    mu = torch.tanh(raw_mu) * gate_amp * mm_f
+                    z_std = z_out
                 if self.cfg.deadband > 0.0:
                     db = float(self.cfg.deadband)
                     mu = mu.sign() * (mu.abs() - db).relu() / (1.0 - db)
 
                 s_lo = float(self.cfg.sigma_min)
                 s_hi = float(self.cfg.sigma_max)
-                std = s_lo + (s_hi - s_lo) * torch.sigmoid(self.log_std_head(z_out).squeeze(-1))
+                std = s_lo + (s_hi - s_lo) * torch.sigmoid(self.log_std_head(z_std).squeeze(-1))
                 log_std = torch.log(std)
                 return mu, log_std
 
         wdt = self.mu_head.weight.dtype
-        z_out = self.mu_norm(z_mv_f.to(wdt))
-        raw_mu = self.mu_head(z_out).float().squeeze(-1) + a_cur_f
-        gate_amp = torch.sigmoid(self.amp_brake(torch.cat((z_mv_f, pa_f), dim=-1).to(wdt)).float()).squeeze(-1)
-        mu = torch.tanh(raw_mu) * gate_amp * mm_f
+        if self.cfg.clean_readout:
+            assert self.mu_center is not None
+            z_c = self.mu_center(z_mv_f, mask=mm_f)
+            raw_mu = self.mu_head(z_c.to(wdt)).float().squeeze(-1)
+            if self.act_init_head is not None:
+                raw_mu = raw_mu + a_cur_f
+            mu = torch.tanh(raw_mu) * mm_f
+            z_std_w = z_c.to(wdt)
+        else:
+            assert self.mu_norm is not None and self.amp_brake is not None
+            z_out = self.mu_norm(z_mv_f.to(wdt))
+            raw_mu = self.mu_head(z_out).float().squeeze(-1) + a_cur_f
+            gate_amp = torch.sigmoid(self.amp_brake(torch.cat((z_mv_f, pa_f), dim=-1).to(wdt)).float()).squeeze(-1)
+            mu = torch.tanh(raw_mu) * gate_amp * mm_f
+            z_std_w = z_out
         if self.cfg.deadband > 0.0:
             db = float(self.cfg.deadband)
             mu = mu.sign() * (mu.abs() - db).relu() / (1.0 - db)
         s_lo = float(self.cfg.sigma_min)
         s_hi = float(self.cfg.sigma_max)
-        std = s_lo + (s_hi - s_lo) * torch.sigmoid(self.log_std_head(z_out).float().squeeze(-1))
+        std = s_lo + (s_hi - s_lo) * torch.sigmoid(self.log_std_head(z_std_w).float().squeeze(-1))
         log_std = torch.log(std)
         return mu, log_std
 
@@ -3074,15 +3194,21 @@ class M5Policy(nn.Module):
         has_dv_mv = (dv_edge_mask.sum(dim=3, keepdim=True).transpose(3, 4) > 0.5).float()
         msg_dv = self.dv_norm(msg_dv_h.reshape(b, s, l_len, m, self.d_ch)).float() * has_dv_mv
 
-        # 6. Initial MV proposal + 2-Step Pure-Neural Action Refinement (per-MV final stream in FP32)
-        if self.act_init_head.weight.dtype == torch.float32:
+        # 6. Initial MV proposal + optional Pure-Neural Action Refinement (per-MV final stream in FP32)
+        mv_init_wdt = self.mv_init[0].weight.dtype
+        if mv_init_wdt == torch.float32:
             with torch.autocast(ac_type, enabled=False):
                 z_mv = self.mv_init(torch.cat((mv_node, msg_c2m, msg_dv, plant_alarm), dim=-1)) * mm_f[..., None]
-                a_cur = torch.tanh(self.act_init_head(z_mv).squeeze(-1)) * mm_f
+                if self.act_init_head is not None:
+                    a_cur = torch.tanh(self.act_init_head(z_mv).squeeze(-1)) * mm_f
+                else:
+                    a_cur = z_mv.new_zeros(mm_f.shape)
         else:
-            wdt = self.act_init_head.weight.dtype
-            z_mv = self.mv_init(torch.cat((mv_node, msg_c2m, msg_dv, plant_alarm), dim=-1).to(wdt)).float() * mm_f[..., None]
-            a_cur = torch.tanh(self.act_init_head(z_mv.to(wdt)).float().squeeze(-1)) * mm_f
+            z_mv = self.mv_init(torch.cat((mv_node, msg_c2m, msg_dv, plant_alarm), dim=-1).to(mv_init_wdt)).float() * mm_f[..., None]
+            if self.act_init_head is not None:
+                a_cur = torch.tanh(self.act_init_head(z_mv.to(mv_init_wdt)).float().squeeze(-1)) * mm_f
+            else:
+                a_cur = z_mv.new_zeros(mm_f.shape)
         for ref_blk, ref_ec in zip(self.refine_steps, edge_cache.refine):
             z_mv, a_cur = ref_blk.forward_segmented(
                 z_mv,
@@ -3276,9 +3402,12 @@ class M5Policy(nn.Module):
             has_dv_mv = (dv_edge_mask.sum(dim=1, keepdim=True).transpose(1, 2) > 0.5).float()
             msg_dv = self.dv_norm((val_dv * w_dv.unsqueeze(-1)).sum(dim=1).reshape(b, m, self.d_ch)) * has_dv_mv
 
-            # 6. Initial MV proposal + 2-Step Pure-Neural Action Refinement
+            # 6. Initial MV proposal + optional Pure-Neural Action Refinement
             z_mv = self.mv_init(torch.cat((mv_node, msg_c2m, msg_dv, plant_alarm), dim=-1)) * mm[..., None]
-            a_cur = torch.tanh(self.act_init_head(z_mv).squeeze(-1)) * mm
+            if self.act_init_head is not None:
+                a_cur = torch.tanh(self.act_init_head(z_mv).squeeze(-1)) * mm
+            else:
+                a_cur = z_mv.new_zeros(mm.shape)
             for ref_blk in self.refine_steps:
                 z_mv, a_cur = ref_blk(
                     z_mv,
@@ -3335,6 +3464,10 @@ class M5Policy(nn.Module):
             clk_m = clk[:, :, None, :]
             r0 = self.role_emb[0][None, None, None, :]
             r1 = self.role_emb[1][None, None, None, :]
+        if self.cv_in_norm is not None:
+            cv_feat = self.cv_in_norm(cv_feat, mask=cv_mask)
+        if self.mv_in_norm is not None:
+            mv_feat = self.mv_in_norm(mv_feat, mask=mv_mask)
         hc = (self.cv_in(cv_feat) + r0 + clk_c) * cv_mask[..., None].to(cv_feat.dtype)
         hm = (self.mv_in(mv_feat) + r1 + clk_m) * mv_mask[..., None].to(mv_feat.dtype)
         return torch.cat((hc, hm), dim=-2)
@@ -4887,12 +5020,26 @@ def apply_small_gain_action_head_init(policy: M5Policy, gain: float = 0.02) -> N
     across `tiny/small/medium/large` so pure-RL rollouts start near bumpless Hold with full
     unclipped counterfactual sibling spread and unsuppressed policy gradients.
     """
+    if getattr(policy.cfg, "clean_readout", False):
+        # `mu_center` already scales features by `1/sqrt(d_ch)`; keep gentle O(0.02) head std.
+        std_clean = min(max(float(gain), 0.01), 0.1)
+        with torch.no_grad():
+            nn.init.normal_(policy.mu_head.weight, mean=0.0, std=std_clean)
+            nn.init.zeros_(policy.mu_head.bias)
+            if policy.act_init_head is not None:
+                nn.init.normal_(policy.act_init_head.weight, mean=0.0, std=std_clean / math.sqrt(max(1, int(policy.d_ch))))
+                nn.init.zeros_(policy.act_init_head.bias)
+            for ref_blk in policy.refine_steps:
+                nn.init.normal_(ref_blk.act_proj.weight, mean=0.0, std=std_clean / math.sqrt(max(1, int(policy.d_ch))))
+                nn.init.zeros_(ref_blk.act_proj.bias)
+        return
     std = float(gain) / math.sqrt(max(1, int(policy.d_ch)))
     with torch.no_grad():
         nn.init.normal_(policy.mu_head.weight, mean=0.0, std=std)
         nn.init.zeros_(policy.mu_head.bias)
-        nn.init.normal_(policy.act_init_head.weight, mean=0.0, std=std)
-        nn.init.zeros_(policy.act_init_head.bias)
+        if policy.act_init_head is not None:
+            nn.init.normal_(policy.act_init_head.weight, mean=0.0, std=std)
+            nn.init.zeros_(policy.act_init_head.bias)
         for ref_blk in policy.refine_steps:
             nn.init.normal_(ref_blk.act_proj.weight, mean=0.0, std=std)
             nn.init.zeros_(ref_blk.act_proj.bias)
@@ -4986,6 +5133,7 @@ __all__ = [
     "M5_SIZES",
     "lag_to_bin_index",
     "RMSNorm",
+    "RunningStandardize",
     "M5Config",
     "M5State",
     "PolicyCacheFingerprint",

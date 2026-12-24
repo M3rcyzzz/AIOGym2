@@ -91,6 +91,7 @@ from aio.m5_search.teacher_bank import (
     TeacherKind,
     compute_art3_identifiable_mask,
     compute_obs_clean_mask,
+    compute_outer_pi_sp_mask,
 )
 from aio.m5_search.twohot_critic import M5SearchTrainWrapper, SymlogTwoHotValueHead
 from hflash.core.step import observe as hflash_observe
@@ -139,6 +140,47 @@ def _slice_obs_v2_time_stage1(seq: ObsV2Step, t0: int, t1: int) -> ObsV2Step:
     )
 
 
+def _slice_obs_v2_batch_stage1(seq: ObsV2Step, b_sl: slice) -> ObsV2Step:
+    return ObsV2Step(
+        cv_feat=seq.cv_feat[b_sl],
+        mv_feat=seq.mv_feat[b_sl],
+        dy_innov=seq.dy_innov[b_sl],
+        d2y_innov=seq.d2y_innov[b_sl],
+        du_innov=seq.du_innov[b_sl],
+        cv_mask=seq.cv_mask[b_sl],
+        mv_mask=seq.mv_mask[b_sl],
+        is_dv=seq.is_dv[b_sl],
+        is_flat=seq.is_flat[b_sl],
+        err_eff=seq.err_eff[b_sl],
+        viol_lo=seq.viol_lo[b_sl],
+        viol_hi=seq.viol_hi[b_sl],
+        log_stiff=seq.log_stiff[b_sl],
+        cv_weight=seq.cv_weight[b_sl],
+        mv_auth=seq.mv_auth[b_sl],
+    )
+
+
+def _slice_obs_dict_stage1(obs: Mapping[str, Any], b_sl: slice, b: int) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in obs.items():
+        if isinstance(v, torch.Tensor) and v.ndim >= 1 and int(v.shape[0]) == b:
+            out[k] = v[b_sl]
+        else:
+            out[k] = v
+    return out
+
+
+def _resolve_stage1_chunk_units(ncv: int, explicit: Optional[int] = None) -> int:
+    """Shape-adaptive unit chunk size preventing OOM on large `24x10`/`48x20` batches."""
+    if explicit is not None:
+        return max(1, int(explicit))
+    if int(ncv) >= 36:
+        return 4
+    if int(ncv) >= 20:
+        return 8
+    return 16
+
+
 def _compute_realized_discounted_returns(
     step_costs: torch.Tensor,
     alive_pre: torch.Tensor,
@@ -167,11 +209,13 @@ class Stage1DaggerConfig:
 
     out_dir: str = "runs/m5_v5_stage1"
 
-    # Architecture (default: medium + intent_memory = 25.65M `AIO M.5.26M.PureNeural`)
+    # Architecture (V5.1 default: medium + clean_readout=True, use_intent_memory=False, n_refine_steps=0)
     size: str = "medium"
     temporal_mode: Literal["gru_ms", "gated_linear"] = "gated_linear"
     pair_mem_mode: Literal["fixed_stats", "learned_gated"] = "learned_gated"
-    use_intent_memory: bool = True
+    use_intent_memory: bool = False
+    clean_readout: bool = True
+    n_refine_steps: Optional[int] = None
     window: int = 128
     patch: int = 8
     refresh: int = 8
@@ -193,6 +237,15 @@ class Stage1DaggerConfig:
     fast_fp32_clip: bool = False
     env_prefetch: bool = False
     env_workers: int = 2
+
+    # Trustworthy Stage 1 Supervision, Memory-Safe Chunking & Optional Offline Demo Cache
+    filter_teacher_vs_hold: bool = True
+    teacher_exec_noise_std: float = 0.12
+    teacher_exec_noise_prob: float = 0.50
+    relabel_chunk_units: Optional[int] = None
+    update_micro_batch: Optional[int] = None
+    demo_cache_dir: Optional[str] = None
+    demo_cache_mode: Literal["off", "save", "load"] = "off"
 
     # Phase 1a / Phase 1b Schedule & Multi-Domain Episode Settings
     stage1a_iters: int = 200
@@ -265,6 +318,18 @@ class Stage1DaggerConfig:
             raise ValueError(f"dagger_sigma_scale must be >= 0, got {self.dagger_sigma_scale!r}")
         if int(self.env_workers) < 1:
             raise ValueError(f"env_workers must be >= 1, got {self.env_workers!r}")
+        if float(self.teacher_exec_noise_std) < 0.0 or not math.isfinite(float(self.teacher_exec_noise_std)):
+            raise ValueError(f"teacher_exec_noise_std must be finite and >= 0, got {self.teacher_exec_noise_std!r}")
+        if not (0.0 <= float(self.teacher_exec_noise_prob) <= 1.0):
+            raise ValueError(f"teacher_exec_noise_prob must be in [0, 1], got {self.teacher_exec_noise_prob!r}")
+        if self.relabel_chunk_units is not None and int(self.relabel_chunk_units) < 1:
+            raise ValueError(f"relabel_chunk_units must be None or >= 1, got {self.relabel_chunk_units!r}")
+        if self.update_micro_batch is not None and int(self.update_micro_batch) < 1:
+            raise ValueError(f"update_micro_batch must be None or >= 1, got {self.update_micro_batch!r}")
+        if self.demo_cache_mode not in ("off", "save", "load"):
+            raise ValueError(
+                f"demo_cache_mode must be 'off', 'save', or 'load', got {self.demo_cache_mode!r}"
+            )
         self.full_eval_milestones = tuple(sorted({int(m) for m in self.full_eval_milestones if int(m) > 0}))
 
     @property
@@ -282,9 +347,11 @@ class Stage1DaggerConfig:
             sigma_max=float(self.sigma_max),
             use_temporal_transformer=bool(self.use_temporal_transformer),
             grad_ckpt=bool(self.grad_ckpt),
+            n_refine_steps=self.n_refine_steps,
             temporal_mode=self.temporal_mode,
             pair_mem_mode=self.pair_mem_mode,
             use_intent_memory=bool(self.use_intent_memory),
+            clean_readout=bool(self.clean_readout),
         )
 
     def to_ticket_config(self) -> SearchDistillConfig:
@@ -334,6 +401,7 @@ class Stage1Trajectory:
     sysid_static: Optional[dict[str, torch.Tensor]] = None
     is_frozen_seq: Optional[torch.Tensor] = None  # (B, T, C) float32 on CPU
     is_stuck_seq: Optional[torch.Tensor] = None   # (B, T, M) float32 on CPU
+    prev_exec_seq: Optional[torch.Tensor] = None  # (B, T, M) float32 on CPU (exact executed prev_act)
 
 
 class Stage1ReplayRing:
@@ -670,6 +738,9 @@ class M5Stage1DaggerTrainer:
                     prev_exec = exec_p
 
             # 4. Extract static SysID targets right at handover (`k_handover = pre_steps`)
+            state_after_pre: Optional[SimState] = (
+                state.clone() if (phase == "1a" and bool(cfg.filter_teacher_vs_hold)) else None
+            )
             sysid_static = (
                 extract_static_sysid_targets(batch, state, k_handover=pre_steps, device=torch.device("cpu"))
                 if self.aux_heads is not None
@@ -678,10 +749,12 @@ class M5Stage1DaggerTrainer:
             art3_mask_bm = compute_art3_identifiable_mask(
                 prior_b, teacher_kind=tkind, prior_mode=tkt.prior_mode, device=dev
             )  # (B, M) bool
+            outer_pi_mask_bm = compute_outer_pi_sp_mask(batch, device=dev)  # (B, M) bool
 
             # 5. Control Rollout (`t = 0 .. T - 1`, `k_sim = pre_steps + t`)
             obs_ctrl_v2_list: list[ObsV2Step] = []
             teacher_act_list: list[torch.Tensor] = []
+            prev_exec_list: list[torch.Tensor] = []
             student_mu_list: list[torch.Tensor] = []
             auth_mask_list: list[torch.Tensor] = []
             alive_pre_list: list[torch.Tensor] = []
@@ -689,6 +762,27 @@ class M5Stage1DaggerTrainer:
             step_cost_list: list[torch.Tensor] = []
             is_frozen_list: list[torch.Tensor] = []
             is_stuck_list: list[torch.Tensor] = []
+            tea_trip_u = torch.zeros((b,), device=dev, dtype=torch.bool)
+
+            # Anti-shortcut noisy execution in Stage 1a (clean target_actions preserved!)
+            tea_noise_mask_seq: Optional[torch.Tensor] = None
+            tea_noise_val_seq: Optional[torch.Tensor] = None
+            if (
+                phase == "1a"
+                and float(cfg.teacher_exec_noise_std) > 0.0
+                and float(cfg.teacher_exec_noise_prob) > 0.0
+            ):
+                tn_gen = torch.Generator(device="cpu").manual_seed(
+                    ((int(cfg.seed) * 1000003) ^ (int(iter_idx) * 7919) ^ 0x7EA0015E) & 0x7FFFFFFF
+                )
+                tea_noise_mask_seq = (
+                    torch.rand((t_ctrl, b, nmv), generator=tn_gen, device="cpu")
+                    < float(cfg.teacher_exec_noise_prob)
+                ).to(device=dev)
+                tea_noise_val_seq = (
+                    torch.randn((t_ctrl, b, nmv), generator=tn_gen, device="cpu")
+                    * float(cfg.teacher_exec_noise_std)
+                ).to(device=dev)
 
             dagger_sig = float(cfg.dagger_sigma_scale)
             eps_seq: Optional[torch.Tensor] = None
@@ -709,6 +803,7 @@ class M5Stage1DaggerTrainer:
                     obs_t, mv_req=prev_exec, state=obs_st, units="normalized", device=dev
                 )
                 obs_ctrl_v2_list.append(obs_v2_t)
+                prev_exec_list.append(prev_exec.detach().clone())
                 alive_pre_t = (~(state.fail | state.tripped)).to(device=dev, dtype=torch.bool)
                 alive_pre_list.append(alive_pre_t)
 
@@ -737,6 +832,8 @@ class M5Stage1DaggerTrainer:
                                 use_fp64_clip=use_fp64_clip,
                             )
                         self.ledger.add_teacher_ticks("omniplan", b)
+                        # Hold untrusted `ROLE_OUTER_PI_SP` ports when OmniPlan drives (never teach 0!)
+                        a_tea_t = a_tea_t.masked_fill(outer_pi_mask_bm, 0.0)
                     elif tkind == "oracle_m2":
                         assert oracle_adapter is not None
                         with roll_timer.section("t_teacher_hflash_s"):
@@ -752,9 +849,25 @@ class M5Stage1DaggerTrainer:
                             )
                         self.ledger.add_teacher_ticks("static_mpc", b)
 
-                    exec_act_t = a_tea_t * alive_pre_t[:, None].float()
+                    # Keep clean `a_tea_t` as supervision target; optionally perturb executed action!
                     teacher_act_list.append(a_tea_t.detach())
                     auth_mask_list.append(auth_t.detach())
+                    if tea_noise_mask_seq is not None and tea_noise_val_seq is not None:
+                        a_noisy_raw = torch.where(
+                            tea_noise_mask_seq[t_i],
+                            (a_tea_t + tea_noise_val_seq[t_i]).clamp(-1.0, 1.0),
+                            a_tea_t,
+                        )
+                        if tkind == "omniplan":
+                            a_noisy_raw = a_noisy_raw.masked_fill(outer_pi_mask_bm, 0.0)
+                        _auth_n, a_exec_n = compute_public_write_auth_and_clip(
+                            obs_t, a_noisy_raw, device=dev, unbatched=False, use_fp64=use_fp64_clip
+                        )
+                        if tkind == "omniplan":
+                            a_exec_n = a_exec_n.masked_fill(outer_pi_mask_bm, 0.0)
+                        exec_act_t = a_exec_n * alive_pre_t[:, None].float()
+                    else:
+                        exec_act_t = a_tea_t * alive_pre_t[:, None].float()
                 else:
                     # Phase 1b (DAgger): Student drives the rollout strictly via student's real executed `exec_act`!
                     assert m5_st is not None
@@ -813,6 +926,7 @@ class M5Stage1DaggerTrainer:
                 )
                 raw_loss = out_t.loss.to(device=dev, dtype=torch.float32)
                 ev_t = (out_t.fail | out_t.trip | (~torch.isfinite(out_t.loss))).to(device=dev, dtype=torch.bool)
+                tea_trip_u = tea_trip_u | ev_t
                 cost_t = torch.where(
                     ev_t,
                     torch.full_like(raw_loss, float(L_FAIL)),
@@ -821,39 +935,101 @@ class M5Stage1DaggerTrainer:
                 step_cost_list.append(cost_t)
                 prev_exec = exec_act_t
 
-            # 6. Phase 1b One-Shot Parallel OmniPlan Sequence Relabeling!
+            # 6. Phase 1b Memory-Safe Chunked Parallel OmniPlan Sequence Relabeling!
             if phase == "1b" and tkind == "omniplan":
                 t_tot_omni = len(all_obs_for_omni)
                 win_omni = int(self.teacher_bank.omniplan.net.window)
                 s_warm = max(0, min(pre_steps, t_tot_omni - win_omni)) if t_tot_omni > win_omni else 0
+                chunk_b = _resolve_stage1_chunk_units(ncv, cfg.relabel_chunk_units)
                 with roll_timer.section("t_teacher_omniplan_s"):
-                    a_tea_all, _auth_all = self.teacher_bank.omniplan.relabel_sequence(
-                        all_obs_for_omni,
-                        all_prev_exec_for_omni,
-                        prior=prior_b,
-                        prior_mode=tkt.prior_mode,
-                        units="normalized",
-                        warmup_len=s_warm,
-                        use_fp64_clip=use_fp64_clip,
-                    )
+                    if chunk_b >= b:
+                        a_tea_all, _auth_all = self.teacher_bank.omniplan.relabel_sequence(
+                            all_obs_for_omni,
+                            all_prev_exec_for_omni,
+                            prior=prior_b,
+                            prior_mode=tkt.prior_mode,
+                            units="normalized",
+                            warmup_len=s_warm,
+                            use_fp64_clip=use_fp64_clip,
+                        )
+                    else:
+                        chunks_out: list[torch.Tensor] = []
+                        for b0 in range(0, b, chunk_b):
+                            b1 = min(b, b0 + chunk_b)
+                            sl_b = slice(b0, b1)
+                            a_ch, _ = self.teacher_bank.omniplan.relabel_sequence(
+                                [_slice_obs_dict_stage1(o, sl_b, b) for o in all_obs_for_omni],
+                                [pe[sl_b] for pe in all_prev_exec_for_omni],
+                                prior=prior_b[sl_b],
+                                prior_mode=tkt.prior_mode,
+                                units="normalized",
+                                warmup_len=s_warm,
+                                use_fp64_clip=use_fp64_clip,
+                            )
+                            chunks_out.append(a_ch)
+                        a_tea_all = torch.cat(chunks_out, dim=0)
                 self.ledger.add_teacher_ticks("omniplan", b * t_tot_omni)
                 target_actions = a_tea_all[:, -t_ctrl:, :].contiguous()
             else:
                 target_actions = torch.stack(teacher_act_list, dim=1).contiguous()
 
+            # 7. Stage 1a Teacher-vs-Hold Unit Quality Filter (Comment #22)
+            tea_beats_hold_u: Optional[torch.Tensor] = None
+            if phase == "1a" and bool(cfg.filter_teacher_vs_hold) and state_after_pre is not None:
+                with roll_timer.section("t_teacher_hflash_s"):
+                    hold_st = state_after_pre.clone()
+                    a_zero_sim = torch.zeros((b, nmv), device=sim_dev, dtype=batch.dtype)
+                    hold_trip_u = (hold_st.fail | hold_st.tripped).to(device=dev, dtype=torch.bool)
+                    hold_loss_sum = torch.zeros((b,), device=dev, dtype=torch.float32)
+                    for t_h in range(t_ctrl):
+                        k_h = pre_steps + t_h
+                        hold_st, out_h = hflash_step(
+                            batch,
+                            hold_st,
+                            a_zero_sim,
+                            k_h,
+                            guard_mode=cfg.guard_mode,
+                            calm=bool(tkt.quiet),
+                            unpermute=True,
+                        )
+                        raw_lh = out_h.loss.to(device=dev, dtype=torch.float32)
+                        ev_h = (out_h.fail | out_h.trip | (~torch.isfinite(out_h.loss))).to(
+                            device=dev, dtype=torch.bool
+                        )
+                        hold_trip_u = hold_trip_u | ev_h
+                        cost_h = torch.where(
+                            ev_h,
+                            torch.full_like(raw_lh, float(L_FAIL)),
+                            raw_lh.nan_to_num(nan=float(L_FAIL), posinf=float(L_FAIL), neginf=0.0).clamp(
+                                0.0, float(L_FAIL)
+                            ),
+                        )
+                        hold_loss_sum = hold_loss_sum + cost_h
+                    hold_loss_u = hold_loss_sum / float(max(1, t_ctrl))
+                    tea_loss_u = torch.stack(step_cost_list, dim=1).mean(dim=1)
+                    tea_beats_hold_u = (~tea_trip_u & hold_trip_u) | ((~tea_trip_u) & (tea_loss_u < hold_loss_u))
+
         auth_mask_seq = torch.stack(auth_mask_list, dim=1)       # (B, T, M) bool
         alive_pre_seq = torch.stack(alive_pre_list, dim=1)       # (B, T) bool
         obs_clean_seq = torch.stack(obs_clean_list, dim=1)       # (B, T) bool
         step_costs_seq = torch.stack(step_cost_list, dim=1)      # (B, T) float32
+        prev_exec_seq = torch.stack(prev_exec_list, dim=1)       # (B, T, M) float32
         returns_seq = _compute_realized_discounted_returns(step_costs_seq, alive_pre_seq, gamma=float(cfg.gamma))
 
-        # Exact Art. 3 + Observability + Authority Loss Mask
+        # Exact Art. 3 + Observability + Authority + Untrusted Outer-PI + Quality Loss Mask
         loss_mask_seq = (
             auth_mask_seq
             & alive_pre_seq[:, :, None]
             & art3_mask_bm[:, None, :]
             & obs_clean_seq[:, :, None]
         )
+        if tkind == "omniplan":
+            loss_mask_seq = loss_mask_seq & (~outer_pi_mask_bm[:, None, :])
+        if tea_beats_hold_u is not None:
+            loss_mask_seq = loss_mask_seq & tea_beats_hold_u[:, None, None]
+            teacher_beats_hold_frac = float(tea_beats_hold_u.float().mean().item())
+        else:
+            teacher_beats_hold_frac = 1.0
 
         # Compute DAgger disagreement metrics when phase == "1b"
         disagreement_rms = 0.0
@@ -898,6 +1074,7 @@ class M5Stage1DaggerTrainer:
             sysid_static=sysid_static,
             is_frozen_seq=(torch.stack(is_frozen_list, dim=1).detach().to("cpu") if is_frozen_list else None),
             is_stuck_seq=(torch.stack(is_stuck_list, dim=1).detach().to("cpu") if is_stuck_list else None),
+            prev_exec_seq=prev_exec_seq.detach().to("cpu"),
         )
 
         trip_frac = float((~alive_pre_seq[:, -1]).float().mean().item())
@@ -914,6 +1091,7 @@ class M5Stage1DaggerTrainer:
             "rollout_trip_frac": trip_frac,
             "loss_mask_frac": float(loss_mask_seq.float().mean().item()),
             "obs_clean_frac": float(obs_clean_seq.float().mean().item()),
+            "teacher_beats_hold_frac": float(teacher_beats_hold_frac),
             "disagreement_rms": float(disagreement_rms),
             "disagreement_max": float(disagreement_max),
         }
@@ -928,6 +1106,7 @@ class M5Stage1DaggerTrainer:
         *,
         lr_now: float,
         step_timers: Optional[dict[str, float]] = None,
+        step_optimizer: bool = True,
     ) -> dict[str, float]:
         cfg = self.cfg
         dev = self.device
@@ -937,21 +1116,29 @@ class M5Stage1DaggerTrainer:
         for pg in self.optimizer.param_groups:
             pg["lr"] = float(lr_now)
 
+        # Safe skip when all units were filtered out (e.g. Teacher-vs-Hold or all-masked)
+        if not bool(traj.loss_mask.any().item()):
+            return {
+                "loss_total": 0.0,
+                "loss_pi": 0.0,
+                "loss_val": 0.0,
+                "loss_aux": 0.0,
+                "grad_norm": 0.0,
+                "loss_zero": 0.0,
+                "loss_copy": 0.0,
+                "pi_over_zero": 1.0,
+                "pi_over_copy": 1.0,
+                "sign_agree_big": 0.0,
+                "amp_ratio": 0.0,
+            }
+
         self.policy.train()
         self.value_head.train()
         if self.aux_heads is not None:
             self.aux_heads.train()
 
-        prior_b = traj.prior.to(device=dev)
-        dt_b = traj.dt.to(device=dev)
-        obs_ctrl = _obs_v2_to_device(traj.obs_ctrl_seq, dev)
-        tgt_act = traj.target_actions.to(device=dev)
-        loss_mask = traj.loss_mask.to(device=dev)
-        alive_pre = traj.alive_pre.to(device=dev)
-        ret_gt = traj.returns_to_go.to(device=dev)
-
-        b, t_len, c, _ = obs_ctrl.cv_feat.shape
-        m = int(obs_ctrl.mv_feat.shape[2])
+        b, t_len, c, _ = traj.obs_ctrl_seq.cv_feat.shape
+        m = int(traj.obs_ctrl_seq.mv_feat.shape[2])
 
         want_aux = (
             self.aux_heads is not None
@@ -962,145 +1149,236 @@ class M5Stage1DaggerTrainer:
         )
         want_val = float(cfg.w_val) > 0.0
         chunk_len = max(1, min(int(cfg.seq_chunk_len), t_len))
+        mb_units = min(b, _resolve_stage1_chunk_units(c, cfg.update_micro_batch))
+
+        prev_exec_cpu = (
+            traj.prev_exec_seq
+            if traj.prev_exec_seq is not None
+            else torch.cat((torch.zeros_like(traj.target_actions[:, :1]), traj.target_actions[:, :-1]), dim=1)
+        )
 
         acc_total = 0.0
         acc_pi = 0.0
         acc_val = 0.0
         acc_aux = 0.0
+        acc_zero = 0.0
+        acc_copy = 0.0
+        big_agree_sum = 0.0
+        big_cnt_sum = 0.0
+        mu_abs_sum = 0.0
+        tgt_abs_sum = 0.0
         grad_norm_f = 0.0
-        n_chunks = 0
 
         with self.ledger.time_section("t_student_update_s", device=dev, step_accum=step_timers):
-            # Detached warmup over prehistory `obs_pre_seq`
-            with torch.no_grad():
-                m5_st = self.policy.init_state(b, c, m, device=dev)
-                if traj.obs_pre_seq is not None and int(traj.obs_pre_seq.cv_feat.shape[1]) > 0:
-                    obs_pre = _obs_v2_to_device(traj.obs_pre_seq, dev)
-                    with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
-                        _mp, _lsp, m5_st = self.policy.forward_sequence(
-                            obs_pre, prior_b, dt_b, m5_st, state_only=True
-                        )
-                    m5_st = m5_st.detach()
-
             self.optimizer.zero_grad(set_to_none=True)
-            sys_dev = (
-                {k: v.to(device=dev) for k, v in traj.sysid_static.items()}
-                if (want_aux and traj.sysid_static is not None)
-                else None
-            )
-            frozen_dev = traj.is_frozen_seq.to(device=dev) if (want_aux and traj.is_frozen_seq is not None) else None
-            stuck_dev = traj.is_stuck_seq.to(device=dev) if (want_aux and traj.is_stuck_seq is not None) else None
 
-            # Global masks for chunk-invariant normalization
-            total_pi_denom = loss_mask.float().sum().clamp_min(1.0)
-            total_val_denom = alive_pre.float().sum().clamp_min(1.0)
+            # Global full-batch denominators for exact `(update_micro_batch, seq_chunk_len)` gradient parity!
+            total_pi_denom = traj.loss_mask.float().sum().clamp_min(1.0).to(device=dev)
+            total_val_denom = traj.alive_pre.float().sum().clamp_min(1.0).to(device=dev)
+            aux_denoms: Optional[dict[str, torch.Tensor]] = None
+            if want_aux and traj.sysid_static is not None:
+                valid_u_sum_cpu = traj.alive_pre.float().sum(dim=1)  # (B,)
+                aux_denoms = {
+                    "edge": (traj.sysid_static["edge_mask_lin"] * valid_u_sum_cpu[:, None, None])
+                    .sum()
+                    .clamp_min(1.0)
+                    .to(device=dev),
+                    "coupled": (traj.sysid_static["coupled_mask"] * valid_u_sum_cpu[:, None, None])
+                    .sum()
+                    .clamp_min(1.0)
+                    .to(device=dev),
+                    "sign_k": (
+                        traj.sysid_static["coupled_mask"]
+                        * (traj.sysid_static["sign_k"].abs() > 0.5).float()
+                        * valid_u_sum_cpu[:, None, None]
+                    )
+                    .sum()
+                    .clamp_min(1.0)
+                    .to(device=dev),
+                    "cv": (traj.obs_ctrl_seq.cv_mask * traj.alive_pre.float()[:, :, None])
+                    .sum()
+                    .clamp_min(1.0)
+                    .to(device=dev),
+                    "mv": (traj.obs_ctrl_seq.mv_mask * traj.alive_pre.float()[:, :, None])
+                    .sum()
+                    .clamp_min(1.0)
+                    .to(device=dev),
+                }
+
             any_grad = False
+            for b0 in range(0, b, mb_units):
+                b1 = min(b, b0 + mb_units)
+                b_sl = slice(b0, b1)
+                b_mb = b1 - b0
 
-            for t0 in range(0, t_len, chunk_len):
-                t1 = min(t_len, t0 + chunk_len)
-                obs_c = _slice_obs_v2_time_stage1(obs_ctrl, t0, t1)
-                tgt_c = tgt_act[:, t0:t1]
-                lm_c = loss_mask[:, t0:t1]
-                al_c = alive_pre[:, t0:t1]
-                ret_c = ret_gt[:, t0:t1]
+                prior_mb = traj.prior[b_sl].to(device=dev)
+                dt_mb = traj.dt[b_sl].to(device=dev)
+                obs_ctrl_mb = _obs_v2_to_device(_slice_obs_v2_batch_stage1(traj.obs_ctrl_seq, b_sl), dev)
+                tgt_mb = traj.target_actions[b_sl].to(device=dev)
+                prev_exec_mb = prev_exec_cpu[b_sl].to(device=dev)
+                lm_mb = traj.loss_mask[b_sl].to(device=dev)
+                al_mb = traj.alive_pre[b_sl].to(device=dev)
+                ret_mb = traj.returns_to_go[b_sl].to(device=dev)
+                sys_mb = (
+                    {k: v[b_sl].to(device=dev) for k, v in traj.sysid_static.items()}
+                    if (want_aux and traj.sysid_static is not None)
+                    else None
+                )
+                frozen_mb = (
+                    traj.is_frozen_seq[b_sl].to(device=dev)
+                    if (want_aux and traj.is_frozen_seq is not None)
+                    else None
+                )
+                stuck_mb = (
+                    traj.is_stuck_seq[b_sl].to(device=dev)
+                    if (want_aux and traj.is_stuck_seq is not None)
+                    else None
+                )
 
-                with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
-                    fwd_out = self.policy.forward_sequence(
-                        obs_c,
-                        prior_b,
-                        dt_b,
-                        m5_st.detach(),
-                        return_features=want_aux,
-                        expand_edge_feat=False,
-                        return_paired_aux=want_val,
-                        val_start_tick=(0 if want_val else None),
-                    )
-                mu_c, _ls_c, m5_st = fwd_out[0], fwd_out[1], fwd_out[2]
-                feats_c: Optional[dict[str, Any]] = fwd_out[3] if len(fwd_out) >= 4 else None
+                # Detached warmup over prehistory `obs_pre_seq` (freeze RunningStandardize stats during detached warmup)
+                with torch.no_grad():
+                    m5_st = self.policy.init_state(b_mb, c, m, device=dev)
+                    if traj.obs_pre_seq is not None and int(traj.obs_pre_seq.cv_feat.shape[1]) > 0:
+                        prev_rs = [
+                            (_m, bool(_m.freeze_stats))
+                            for _m in self.policy.modules()
+                            if hasattr(_m, "freeze_stats")
+                        ]
+                        self.policy.set_running_stats_frozen(True)
+                        try:
+                            obs_pre_mb = _obs_v2_to_device(_slice_obs_v2_batch_stage1(traj.obs_pre_seq, b_sl), dev)
+                            with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                                _mp, _lsp, m5_st = self.policy.forward_sequence(
+                                    obs_pre_mb, prior_mb, dt_mb, m5_st, state_only=True
+                                )
+                            m5_st = m5_st.detach()
+                        finally:
+                            for _m, _wf in prev_rs:
+                                _m.freeze_stats = _wf
 
-                terms: list[torch.Tensor] = []
+                for t0 in range(0, t_len, chunk_len):
+                    t1 = min(t_len, t0 + chunk_len)
+                    obs_c = _slice_obs_v2_time_stage1(obs_ctrl_mb, t0, t1)
+                    tgt_c = tgt_mb[:, t0:t1]
+                    pe_c = prev_exec_mb[:, t0:t1]
+                    lm_c = lm_mb[:, t0:t1]
+                    al_c = al_mb[:, t0:t1]
+                    ret_c = ret_mb[:, t0:t1]
 
-                # 1. Policy SmoothL1 imitation loss strictly on masked writable clean identifiable entries
-                lm_f = lm_c.float()
-                if bool((lm_f > 0.5).any().item()):
-                    pi_elem = F.smooth_l1_loss(
-                        mu_c.float(), tgt_c.float(), beta=float(cfg.huber_beta), reduction="none"
-                    )
-                    loss_pi_c = (pi_elem * lm_f).sum() / total_pi_denom
-                    terms.append(loss_pi_c)
-                    acc_pi += float(loss_pi_c.detach().item())
+                    with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                        fwd_out = self.policy.forward_sequence(
+                            obs_c,
+                            prior_mb,
+                            dt_mb,
+                            m5_st.detach(),
+                            return_features=want_aux,
+                            expand_edge_feat=False,
+                            return_paired_aux=want_val,
+                            val_start_tick=(0 if want_val else None),
+                        )
+                    mu_c, _ls_c, m5_st = fwd_out[0], fwd_out[1], fwd_out[2]
+                    feats_c: Optional[dict[str, Any]] = fwd_out[3] if len(fwd_out) >= 4 else None
 
-                # 2. DreamerV3 Symlog TwoHot Value Head warmup from realized episode discounted returns
-                if (
-                    want_val
-                    and feats_c is not None
-                    and "val_h_all" in feats_c
-                    and bool(al_c.any().item())
-                ):
-                    v_feats = self.value_head.extract_features_sequence(
-                        feats_c["val_h_all"],
-                        feats_c["val_ctx_cv"],
-                        feats_c["val_ctx_mv"],
-                        feats_c["val_pair_corr_abs"],
-                        obs_v2_seq=obs_c,
-                    )
-                    v_logits = self.value_head(v_feats)
-                    v_elem = self.value_head.loss(v_logits, ret_c, reduction="none")
-                    loss_val_c = (v_elem * al_c.float()).sum() / total_val_denom
-                    terms.append(float(cfg.w_val) * loss_val_c)
-                    acc_val += float(loss_val_c.detach().item())
+                    terms: list[torch.Tensor] = []
 
-                # 3. Optional training-only M5AuxSysIDHeads supervision (`w_aux = 0.05`)
-                if (
-                    want_aux
-                    and self.aux_heads is not None
-                    and feats_c is not None
-                    and sys_dev is not None
-                    and frozen_dev is not None
-                    and stuck_dev is not None
-                ):
-                    edge_seg_c = feats_c["edge_feat_seg"]
-                    seg_spans_c = feats_c["seg_spans"]
-                    s_cnt = len(seg_spans_c)
-                    al_f = al_c.float()
-                    seg_w = torch.stack([al_f[:, ta:tb].sum(dim=1) for (ta, tb) in seg_spans_c], dim=1)
-                    aux_preds = self.aux_heads(edge_seg_c, feats_c["cv_feat"], feats_c["mv_feat"])
-                    em_lin_s = sys_dev["edge_mask_lin"][:, None] * seg_w[:, :, None, None]
-                    cm_coup_s = sys_dev["coupled_mask"][:, None] * seg_w[:, :, None, None]
-                    cv_m_t = obs_c.cv_mask * al_f[:, :, None]
-                    mv_m_t = obs_c.mv_mask * al_f[:, :, None]
-                    chunk_tgts = {
-                        "sign_k": sys_dev["sign_k"][:, None].expand(-1, s_cnt, -1, -1),
-                        "log_abs_k": sys_dev["log_abs_k"][:, None].expand(-1, s_cnt, -1, -1),
-                        "dead_bin": sys_dev["dead_bin"][:, None].expand(-1, s_cnt, -1, -1),
-                        "is_coupled": sys_dev["is_coupled"][:, None].expand(-1, s_cnt, -1, -1),
-                        "is_rhp": sys_dev["is_rhp"][:, None].expand(-1, s_cnt, -1, -1),
-                        "is_frozen": frozen_dev[:, t0:t1],
-                        "is_integrating": sys_dev["is_integrating"][:, None].expand(-1, t1 - t0, -1),
-                        "is_stuck": stuck_dev[:, t0:t1],
-                    }
-                    aux_out = self.aux_heads.compute_loss(
-                        aux_preds,
-                        chunk_tgts,
-                        edge_mask=em_lin_s,
-                        coupled_mask=cm_coup_s,
-                        cv_mask=cv_m_t,
-                        mv_mask=mv_m_t,
-                    )
-                    chunk_frac = float(t1 - t0) / float(max(1, t_len))
-                    loss_aux_c = aux_out["total_loss"] * chunk_frac
-                    terms.append(float(cfg.w_aux) * loss_aux_c)
-                    acc_aux += float(loss_aux_c.detach().item())
+                    # 1. Policy SmoothL1 imitation loss + exact anti-delusion diagnostics
+                    lm_f = lm_c.float()
+                    if bool((lm_f > 0.5).any().item()):
+                        pi_elem = F.smooth_l1_loss(
+                            mu_c.float(), tgt_c.float(), beta=float(cfg.huber_beta), reduction="none"
+                        )
+                        loss_pi_c = (pi_elem * lm_f).sum() / total_pi_denom
+                        terms.append(loss_pi_c)
+                        acc_pi += float(loss_pi_c.detach().item())
 
-                if terms:
-                    sub_loss = terms[0]
-                    for te in terms[1:]:
-                        sub_loss = sub_loss + te
-                    if sub_loss.requires_grad:
-                        sub_loss.backward()
-                        any_grad = True
-                    acc_total += float(sub_loss.detach().item())
-                n_chunks += 1
+                        with torch.no_grad():
+                            mu_d = mu_c.detach().float()
+                            tgt_d = tgt_c.detach().float()
+                            pe_d = pe_c.detach().float()
+                            zero_elem = F.smooth_l1_loss(
+                                torch.zeros_like(tgt_d), tgt_d, beta=float(cfg.huber_beta), reduction="none"
+                            )
+                            copy_elem = F.smooth_l1_loss(
+                                pe_d, tgt_d, beta=float(cfg.huber_beta), reduction="none"
+                            )
+                            acc_zero += float(((zero_elem * lm_f).sum() / total_pi_denom).item())
+                            acc_copy += float(((copy_elem * lm_f).sum() / total_pi_denom).item())
+                            big_m = lm_c & (tgt_d.abs() > 0.1)
+                            big_cnt_sum += float(big_m.float().sum().item())
+                            big_agree_sum += float((((mu_d * tgt_d) > 0.0) & big_m).float().sum().item())
+                            mu_abs_sum += float((mu_d.abs() * lm_f).sum().item())
+                            tgt_abs_sum += float((tgt_d.abs() * lm_f).sum().item())
+
+                    # 2. DreamerV3 Symlog TwoHot Value Head warmup from realized episode discounted returns
+                    if (
+                        want_val
+                        and feats_c is not None
+                        and "val_h_all" in feats_c
+                        and bool(al_c.any().item())
+                    ):
+                        v_feats = self.value_head.extract_features_sequence(
+                            feats_c["val_h_all"],
+                            feats_c["val_ctx_cv"],
+                            feats_c["val_ctx_mv"],
+                            feats_c["val_pair_corr_abs"],
+                            obs_v2_seq=obs_c,
+                        )
+                        v_logits = self.value_head(v_feats)
+                        v_elem = self.value_head.loss(v_logits, ret_c, reduction="none")
+                        loss_val_c = (v_elem * al_c.float()).sum() / total_val_denom
+                        terms.append(float(cfg.w_val) * loss_val_c)
+                        acc_val += float(loss_val_c.detach().item())
+
+                    # 3. Optional training-only M5AuxSysIDHeads supervision (`w_aux = 0.05`)
+                    if (
+                        want_aux
+                        and self.aux_heads is not None
+                        and feats_c is not None
+                        and sys_mb is not None
+                        and frozen_mb is not None
+                        and stuck_mb is not None
+                    ):
+                        edge_seg_c = feats_c["edge_feat_seg"]
+                        seg_spans_c = feats_c["seg_spans"]
+                        s_cnt = len(seg_spans_c)
+                        al_f = al_c.float()
+                        seg_w = torch.stack([al_f[:, ta:tb].sum(dim=1) for (ta, tb) in seg_spans_c], dim=1)
+                        aux_preds = self.aux_heads(edge_seg_c, feats_c["cv_feat"], feats_c["mv_feat"])
+                        em_lin_s = sys_mb["edge_mask_lin"][:, None] * seg_w[:, :, None, None]
+                        cm_coup_s = sys_mb["coupled_mask"][:, None] * seg_w[:, :, None, None]
+                        cv_m_t = obs_c.cv_mask * al_f[:, :, None]
+                        mv_m_t = obs_c.mv_mask * al_f[:, :, None]
+                        chunk_tgts = {
+                            "sign_k": sys_mb["sign_k"][:, None].expand(-1, s_cnt, -1, -1),
+                            "log_abs_k": sys_mb["log_abs_k"][:, None].expand(-1, s_cnt, -1, -1),
+                            "dead_bin": sys_mb["dead_bin"][:, None].expand(-1, s_cnt, -1, -1),
+                            "is_coupled": sys_mb["is_coupled"][:, None].expand(-1, s_cnt, -1, -1),
+                            "is_rhp": sys_mb["is_rhp"][:, None].expand(-1, s_cnt, -1, -1),
+                            "is_frozen": frozen_mb[:, t0:t1],
+                            "is_integrating": sys_mb["is_integrating"][:, None].expand(-1, t1 - t0, -1),
+                            "is_stuck": stuck_mb[:, t0:t1],
+                        }
+                        aux_out = self.aux_heads.compute_loss(
+                            aux_preds,
+                            chunk_tgts,
+                            edge_mask=em_lin_s,
+                            coupled_mask=cm_coup_s,
+                            cv_mask=cv_m_t,
+                            mv_mask=mv_m_t,
+                            denominators=aux_denoms,
+                        )
+                        loss_aux_c = aux_out["total_loss"]
+                        terms.append(float(cfg.w_aux) * loss_aux_c)
+                        acc_aux += float(loss_aux_c.detach().item())
+
+                    if terms:
+                        sub_loss = terms[0]
+                        for te in terms[1:]:
+                            sub_loss = sub_loss + te
+                        if sub_loss.requires_grad:
+                            sub_loss.backward()
+                            any_grad = True
+                        acc_total += float(sub_loss.detach().item())
 
             pol_aux_params = [
                 p
@@ -1111,22 +1389,33 @@ class M5Stage1DaggerTrainer:
             val_params = [
                 p for p in self.value_head.parameters() if p.requires_grad and p.grad is not None
             ]
-            if any_grad and (pol_aux_params or val_params):
-                gn_pol = (
-                    float(torch.nn.utils.clip_grad_norm_(pol_aux_params, float(cfg.grad_clip)).item())
-                    if pol_aux_params
-                    else 0.0
+            if step_optimizer:
+                if any_grad and (pol_aux_params or val_params):
+                    gn_pol = (
+                        float(torch.nn.utils.clip_grad_norm_(pol_aux_params, float(cfg.grad_clip)).item())
+                        if pol_aux_params
+                        else 0.0
+                    )
+                    gn_val = (
+                        float(torch.nn.utils.clip_grad_norm_(val_params, float(cfg.grad_clip)).item())
+                        if val_params
+                        else 0.0
+                    )
+                    grad_norm_f = math.hypot(gn_pol, gn_val)
+                    if math.isfinite(grad_norm_f) and grad_norm_f > 0.0 and math.isfinite(acc_total):
+                        self.optimizer.step()
+                        self.wrapper.update_ema(float(cfg.ema_tau))
+                self.optimizer.zero_grad(set_to_none=True)
+            else:
+                all_p = pol_aux_params + val_params
+                grad_norm_f = math.sqrt(
+                    sum(float(p.grad.detach().float().pow(2).sum().item()) for p in all_p if p.grad is not None)
                 )
-                gn_val = (
-                    float(torch.nn.utils.clip_grad_norm_(val_params, float(cfg.grad_clip)).item())
-                    if val_params
-                    else 0.0
-                )
-                grad_norm_f = math.hypot(gn_pol, gn_val)
-                if math.isfinite(grad_norm_f) and grad_norm_f > 0.0 and math.isfinite(acc_total):
-                    self.optimizer.step()
-                    self.wrapper.update_ema(float(cfg.ema_tau))
-            self.optimizer.zero_grad(set_to_none=True)
+
+        pi_over_zero = float(acc_pi / max(acc_zero, 1e-8))
+        pi_over_copy = float(acc_pi / max(acc_copy, 1e-8))
+        sign_agree_big = float(big_agree_sum / big_cnt_sum) if big_cnt_sum > 0.0 else 0.0
+        amp_ratio = float(mu_abs_sum / max(tgt_abs_sum, 1e-8))
 
         return {
             "loss_total": float(acc_total),
@@ -1134,6 +1423,12 @@ class M5Stage1DaggerTrainer:
             "loss_val": float(acc_val),
             "loss_aux": float(acc_aux),
             "grad_norm": float(grad_norm_f),
+            "loss_zero": float(acc_zero),
+            "loss_copy": float(acc_copy),
+            "pi_over_zero": float(pi_over_zero),
+            "pi_over_copy": float(pi_over_copy),
+            "sign_agree_big": float(sign_agree_big),
+            "amp_ratio": float(amp_ratio),
         }
 
     # ------------------------------------------------------------------
@@ -1255,12 +1550,25 @@ class M5Stage1DaggerTrainer:
                 steps=int(cfg.episode_steps),
             )
 
+        def _is_cached_1a(idx_check: int) -> bool:
+            if (
+                idx_check < int(cfg.stage1a_iters)
+                and cfg.demo_cache_mode == "load"
+                and cfg.demo_cache_dir is not None
+                and str(cfg.demo_cache_dir).strip() != ""
+            ):
+                return (Path(cfg.demo_cache_dir).expanduser() / f"traj_{idx_check:04d}.pt").is_file()
+            return False
+
         prefetched_up_to = int(self.start_step)
         try:
             if prefetcher is not None:
-                init_n = min(stop_step - self.start_step, prefetcher.max_prefetch)
-                for _ in range(max(0, init_n)):
-                    prefetcher.submit(self.ticket_sampler(prefetched_up_to, self.ticket_cfg))
+                while (
+                    len(prefetcher._pending) < prefetcher.max_prefetch
+                    and prefetched_up_to < stop_step
+                ):
+                    if not _is_cached_1a(prefetched_up_to):
+                        prefetcher.submit(self.ticket_sampler(prefetched_up_to, self.ticket_cfg))
                     prefetched_up_to += 1
 
             for iter_idx in range(self.start_step, stop_step):
@@ -1273,12 +1581,61 @@ class M5Stage1DaggerTrainer:
                         len(prefetcher._pending) < prefetcher.max_prefetch
                         and prefetched_up_to < stop_step
                     ):
-                        prefetcher.submit(self.ticket_sampler(prefetched_up_to, self.ticket_cfg))
+                        if not _is_cached_1a(prefetched_up_to):
+                            prefetcher.submit(self.ticket_sampler(prefetched_up_to, self.ticket_cfg))
                         prefetched_up_to += 1
 
-                traj, collect_info = self.collect_trajectory(
-                    iter_idx, phase=phase, step_timers=step_timers, prefetcher=prefetcher
+                cache_path: Optional[Path] = (
+                    Path(cfg.demo_cache_dir).expanduser() / f"traj_{iter_idx:04d}.pt"
+                    if (
+                        phase == "1a"
+                        and cfg.demo_cache_dir is not None
+                        and str(cfg.demo_cache_dir).strip() != ""
+                        and cfg.demo_cache_mode in ("save", "load")
+                    )
+                    else None
                 )
+                loaded_cached = False
+                if cache_path is not None and cfg.demo_cache_mode == "load" and cache_path.is_file():
+                    cached_obj = torch.load(cache_path, map_location="cpu", weights_only=False)
+                    if isinstance(cached_obj, Stage1Trajectory):
+                        traj = cached_obj
+                        collect_info = {
+                            "phase": phase,
+                            "teacher_kind": traj.teacher_kind,
+                            "teacher_reason": "demo_cache_load",
+                            "domain": traj.domain,
+                            "family": traj.family,
+                            "prior_mode": traj.prior_mode,
+                            "batch_size": int(traj.target_actions.shape[0]),
+                            "prehistory_steps": (
+                                int(traj.obs_pre_seq.cv_feat.shape[1]) if traj.obs_pre_seq is not None else 0
+                            ),
+                            "rollout_mean_loss": 0.0,
+                            "rollout_trip_frac": float((~traj.alive_pre[:, -1]).float().mean().item()),
+                            "loss_mask_frac": float(traj.loss_mask.float().mean().item()),
+                            "obs_clean_frac": 1.0,
+                            "teacher_beats_hold_frac": 1.0,
+                            "disagreement_rms": 0.0,
+                            "disagreement_max": 0.0,
+                            "demo_cache_hit": True,
+                        }
+                        loaded_cached = True
+                    elif isinstance(cached_obj, Mapping) and isinstance(cached_obj.get("traj"), Stage1Trajectory):
+                        traj = cached_obj["traj"]
+                        collect_info = dict(cached_obj.get("collect_info") or {})
+                        collect_info.setdefault("teacher_beats_hold_frac", 1.0)
+                        collect_info.setdefault("disagreement_rms", 0.0)
+                        collect_info.setdefault("disagreement_max", 0.0)
+                        collect_info["demo_cache_hit"] = True
+                        loaded_cached = True
+                if not loaded_cached:
+                    traj, collect_info = self.collect_trajectory(
+                        iter_idx, phase=phase, step_timers=step_timers, prefetcher=prefetcher
+                    )
+                    if cache_path is not None and cfg.demo_cache_mode == "save":
+                        cache_path.parent.mkdir(parents=True, exist_ok=True)
+                        save_torch_atomic(cache_path, {"traj": traj, "collect_info": collect_info})
                 self.replay.add(traj)
 
                 lr_now = _cosine_lr(
@@ -1353,7 +1710,10 @@ class M5Stage1DaggerTrainer:
                         f"[stage1:{phase} step={completed_step}/{total_iters}] "
                         f"teacher={collect_info['teacher_kind']} dom={collect_info['domain']}:{collect_info['family']} "
                         f"prior={collect_info['prior_mode']} "
-                        f"pi={mean_upd['loss_pi']:.4f} val={mean_upd['loss_val']:.4f} aux={mean_upd['loss_aux']:.4f} "
+                        f"pi={mean_upd['loss_pi']:.4f} pi/z={mean_upd['pi_over_zero']:.3f} "
+                        f"pi/cp={mean_upd['pi_over_copy']:.3f} sign={mean_upd['sign_agree_big']:.1%} "
+                        f"amp={mean_upd['amp_ratio']:.1%} tbh={collect_info.get('teacher_beats_hold_frac', 1.0):.1%} "
+                        f"val={mean_upd['loss_val']:.4f} aux={mean_upd['loss_aux']:.4f} "
                         f"dis_rms={collect_info['disagreement_rms']:.4f} "
                         f"gpu_h_train={self.ledger.gpu_hours_train:.4f} (tea={self.ledger.teacher_compute_frac:.2%})",
                         flush=True,

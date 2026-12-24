@@ -1204,6 +1204,33 @@ def compute_obs_clean_mask(
 
 
 @torch.no_grad()
+def compute_outer_pi_sp_mask(
+    batch: ProcessBatch,
+    device: Optional[Union[str, torch.device]] = None,
+) -> torch.Tensor:
+    """Return `(B, M)` bool mask in public MV slot order marking untrusted `ROLE_OUTER_PI_SP` ports.
+
+    Returns all `False` when `batch.wiring_spec is None`. Strictly marks ONLY `ROLE_OUTER_PI_SP`
+    (NEVER `ROLE_BUILT_IN_SP` or `ROLE_DIRECT_ACTUATOR`).
+    """
+    dev = torch.device(device) if device is not None else batch.device
+    b, m = int(batch.n), int(batch.nmv)
+    wspec = getattr(batch, "wiring_spec", None)
+    if wspec is None:
+        return torch.zeros((b, m), device=dev, dtype=torch.bool)
+    mask_c = (wspec.role_id.to(device=dev) == ROLE_OUTER_PI_SP)  # (B, M) canonical order
+    if batch.mv_perm is not None:
+        mp = batch.mv_perm.to(device=dev, dtype=torch.long)
+        if mp.ndim == 1:
+            mask_pub = mask_c.index_select(1, mp)
+        else:
+            mask_pub = torch.gather(mask_c, 1, mp)
+    else:
+        mask_pub = mask_c
+    return mask_pub.to(device=dev, dtype=torch.bool)
+
+
+@torch.no_grad()
 def compute_art3_identifiable_mask(
     prior: torch.Tensor,
     *,
@@ -1696,6 +1723,7 @@ __all__ = [
     "TeacherAssignment",
     "CausalTeacherBank",
     "compute_obs_clean_mask",
+    "compute_outer_pi_sp_mask",
     "compute_art3_identifiable_mask",
     "inspect_batch_wiring_complexity",
     "resolve_omniplan_snapshot_dir",

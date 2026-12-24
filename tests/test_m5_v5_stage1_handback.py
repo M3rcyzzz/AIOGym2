@@ -893,11 +893,18 @@ def test_v43_bit_exact_compat_and_deploy_export(tmp_path: Path) -> None:
     assert sc_def.handback_consistent_eval is False
     assert sc_def.handback_t0_trip_veto is True
 
-    # Stage 1 default architecture check: medium + use_intent_memory = 25.65M `AIO M.5.26M.PureNeural`
+    # Stage 1 V5.1 default architecture check: medium + clean_readout=True + no intent/refine = 21.42M
     s1_def = Stage1DaggerConfig()
     m5_def = s1_def.to_m5_config()
-    assert m5_model_name(m5_def) == "AIO M.5.26M.PureNeural"
-    assert 25_000_000 <= m5_model_size(m5_def) <= 26_500_000
+    assert m5_def.clean_readout is True
+    assert m5_def.use_intent_memory is False
+    assert m5_def.dims[-1] == 0
+    assert m5_model_name(m5_def) == "AIO M.5.21M.PureNeural"
+    assert 20_500_000 <= m5_model_size(m5_def) <= 22_000_000
+    # Legacy architecture remains 100% preserved via clean_readout=False + use_intent_memory=True
+    m5_legacy = Stage1DaggerConfig(clean_readout=False, use_intent_memory=True).to_m5_config()
+    assert m5_model_name(m5_legacy) == "AIO M.5.26M.PureNeural"
+    assert m5_model_size(m5_legacy) == 25_649_796
 
     # Bit-exact compat check on legacy V4.3 path (handback_consistent_eval=False)
     batch, st = _make_clean_linear_batch(n=2, ncv=4, nmv=2, seed=5601, sp_step=0.6, quiet=True)

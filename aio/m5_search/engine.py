@@ -945,13 +945,14 @@ class SearchBatchPrefetcher:
                 initializer=_search_prefetch_worker_init,
             )
 
-    def submit(self, ticket: SearchTicket) -> None:
+    def submit(self, ticket: SearchTicket, *, steps: Optional[int] = None) -> None:
         if self._executor is None or ticket.iter_idx in self._pending:
             return
         if len(self._pending) >= self.max_prefetch:
             return
+        eff_steps = self.steps if steps is None else int(steps)
         try:
-            fut = self._executor.submit(_search_prefetch_build_bytes, ticket, self.steps)
+            fut = self._executor.submit(_search_prefetch_build_bytes, ticket, eff_steps)
             self._pending[ticket.iter_idx] = (ticket, fut)
         except (BrokenProcessPool, OSError, RuntimeError):
             self._recover_pool()
@@ -977,7 +978,9 @@ class SearchBatchPrefetcher:
         ticket: SearchTicket,
         *,
         device: Union[str, torch.device],
+        steps: Optional[int] = None,
     ) -> tuple[ProcessBatch, SimState, dict[str, Any]]:
+        eff_steps = self.steps if steps is None else int(steps)
         if ticket.iter_idx in self._pending:
             _t, fut = self._pending.pop(ticket.iter_idx)
             try:
@@ -990,7 +993,7 @@ class SearchBatchPrefetcher:
                 return batch, state, wo_meta
             except (BrokenProcessPool, OSError, EOFError, RuntimeError):
                 self._recover_pool()
-        return build_batch_for_search_ticket(ticket, steps=self.steps, device=device)
+        return build_batch_for_search_ticket(ticket, steps=eff_steps, device=device)
 
     def close(self) -> None:
         self._pending.clear()

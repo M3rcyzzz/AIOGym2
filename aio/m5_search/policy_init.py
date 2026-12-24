@@ -139,17 +139,35 @@ def apply_safe_near_zero_action_init(
     if not math.isfinite(ils):
         raise ValueError(f"init_log_std must be finite, got {init_log_std!r}")
 
-    action_heads: list[nn.Linear] = [unwrapped.mu_head, unwrapped.act_init_head]
+    is_clean_readout = bool(getattr(unwrapped.cfg, "clean_readout", False))
+    action_heads: list[nn.Linear] = [unwrapped.mu_head]
+    if unwrapped.act_init_head is not None:
+        action_heads.append(unwrapped.act_init_head)
     for ref_blk in unwrapped.refine_steps:
         action_heads.append(ref_blk.act_proj)
 
     with torch.no_grad():
-        for head in action_heads:
-            d_in_h = max(1, int(head.in_features))
-            std_h = g / math.sqrt(float(d_in_h))
-            nn.init.normal_(head.weight, mean=0.0, std=std_h)
-            if head.bias is not None:
-                nn.init.zeros_(head.bias)
+        if is_clean_readout:
+            # In `clean_readout=True`, `mu_center` already scales features by `1/sqrt(d_ch)`.
+            # Keep gentle O(0.02) head init rather than crushing to 3e-6 / sqrt(d_ch)!
+            clean_std = min(max(g, 0.01), 0.1)
+            nn.init.normal_(unwrapped.mu_head.weight, mean=0.0, std=clean_std)
+            if unwrapped.mu_head.bias is not None:
+                nn.init.zeros_(unwrapped.mu_head.bias)
+            for head in action_heads[1:]:
+                d_in_h = max(1, int(head.in_features))
+                nn.init.normal_(head.weight, mean=0.0, std=clean_std / math.sqrt(float(d_in_h)))
+                if head.bias is not None:
+                    nn.init.zeros_(head.bias)
+            eff_weight_std = clean_std
+        else:
+            for head in action_heads:
+                d_in_h = max(1, int(head.in_features))
+                std_h = g / math.sqrt(float(d_in_h))
+                nn.init.normal_(head.weight, mean=0.0, std=std_h)
+                if head.bias is not None:
+                    nn.init.zeros_(head.bias)
+            eff_weight_std = g / math.sqrt(float(max(1, int(unwrapped.mu_head.in_features))))
 
         # Configure bounded `log_std_head` -> std = sigma_min + (sigma_max - sigma_min) * sigmoid(bias)
         nn.init.zeros_(unwrapped.log_std_head.weight)
@@ -171,7 +189,7 @@ def apply_safe_near_zero_action_init(
     return {
         "gain": g,
         "d_in": float(d_in_ref),
-        "weight_std": g / math.sqrt(float(d_in_ref)),
+        "weight_std": eff_weight_std,
         "init_log_std": ils,
         "achieved_log_std": achieved_log_std,
         "achieved_std": achieved_std,
