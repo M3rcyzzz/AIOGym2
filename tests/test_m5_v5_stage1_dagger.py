@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import importlib.util
+import json
 import math
 from pathlib import Path
 
@@ -766,3 +767,121 @@ def test_stage1a_quiet_ticket_no_exec_noise_and_calm_hold_filter(
         actual_kept = [bool(traj_b.loss_mask[u].any().item()) for u in range(6)]
         assert actual_kept == expected_kept, f"quiet={is_quiet}: expected {expected_kept}, got {actual_kept}"
         assert info_b["teacher_beats_hold_frac"] == pytest.approx(sum(expected_kept) / 6.0)
+
+
+def test_stage1_interleave_1a_every_schedule_and_replay_refresh(tmp_path: Path) -> None:
+    """Verify `interleave_1a_every`:
+    - validation rejects negative values and defaults to `0`.
+    - `interleave_1a_every=0` follows exact `[1a, 1a, 1b, 1b, 1b, 1b, 1b, 1b]` schedule with `buf_1a`
+      frozen at `[0, 1]`.
+    - `interleave_1a_every=3` with `stage1a_iters=2, stage1b_iters=6` collects exact
+      `[1a, 1a, 1b, 1b, 1a, 1b, 1b, 1a]`, continuously refreshes `buf_1a` with newer `iter_idx`
+      trajectories (`[4, 7]`), passes `current_phase='1b'` to `replay.sample` throughout Stage 1b
+      (including interleaved 1a steps), and samples both `1a` and `1b` trajectories.
+    """
+    assert Stage1DaggerConfig().interleave_1a_every == 0
+    with pytest.raises(ValueError, match="interleave_1a_every"):
+        Stage1DaggerConfig(interleave_1a_every=-1)
+
+    def _run_case(interleave_1a_every: int, tag: str):
+        cfg = Stage1DaggerConfig(
+            out_dir=str(tmp_path / tag),
+            size="tiny",
+            window=32,
+            patch=8,
+            refresh=4,
+            stage1a_iters=2,
+            stage1b_iters=6,
+            interleave_1a_every=interleave_1a_every,
+            batch_size=2,
+            episode_steps=4,
+            max_prehistory=0,
+            replay_capacity_trajs=4,  # buf_1a.maxlen == 2, buf_1b.maxlen == 2
+            updates_per_iter=8,
+            replay_mix_1a_frac=0.5,
+            filter_teacher_vs_hold=False,
+            teacher_exec_noise_std=0.0,
+            use_aux_sysid=False,
+            w_val=0.0,
+            eval_every=0,
+            full_eval_every=0,
+            save_every=0,
+            log_every=0,
+            device="cpu",
+            seed=6510,
+        )
+        trainer = M5Stage1DaggerTrainer(
+            cfg,
+            teacher_bank=_make_tiny_bank(seed=6510),
+            ticket_sampler=_fixed_linear_ticket,
+        )
+
+        collected: list[tuple[int, str]] = []
+        sampled: list[tuple[int, str, str, int]] = []
+        cur_iter = {"idx": -1}
+
+        orig_collect = trainer.collect_trajectory
+        orig_sample = trainer.replay.sample
+
+        def _spy_collect(iter_idx: int, *, phase: str, **kwargs):
+            cur_iter["idx"] = int(iter_idx)
+            collected.append((int(iter_idx), phase))
+            return orig_collect(iter_idx, phase=phase, **kwargs)
+
+        def _spy_sample(*, current_phase: str, mix_1a_frac: float, rng):
+            traj = orig_sample(current_phase=current_phase, mix_1a_frac=mix_1a_frac, rng=rng)
+            sampled.append((cur_iter["idx"], current_phase, traj.phase, int(traj.iter_idx)))
+            return traj
+
+        def _fast_update(_traj, *, lr_now: float, step_timers=None):
+            return {
+                "loss_total": 0.0,
+                "loss_pi": 0.0,
+                "loss_val": 0.0,
+                "loss_aux": 0.0,
+                "grad_norm": 0.0,
+                "loss_zero": 0.0,
+                "loss_copy": 0.0,
+                "pi_over_zero": 0.0,
+                "pi_over_copy": 0.0,
+                "sign_agree_big": 0.0,
+                "amp_ratio": 0.0,
+            }
+
+        trainer.collect_trajectory = _spy_collect  # type: ignore[method-assign]
+        trainer.replay.sample = _spy_sample  # type: ignore[method-assign]
+        trainer.update_on_trajectory = _fast_update  # type: ignore[method-assign]
+
+        trainer.train()
+        metrics_rows = [
+            json.loads(line)
+            for line in (Path(cfg.out_dir) / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        return trainer, collected, sampled, metrics_rows
+
+    # Case 1: interleave_1a_every=0 (default, backward-compatible)
+    tr0, col0, smp0, rows0 = _run_case(0, "interleave_0")
+    exp0 = ["1a", "1a", "1b", "1b", "1b", "1b", "1b", "1b"]
+    assert [ph for _, ph in col0] == exp0
+    assert [r["phase"] for r in rows0] == exp0
+    assert [int(t.iter_idx) for t in tr0.replay.buf_1a] == [0, 1]
+    assert [int(t.iter_idx) for t in tr0.replay.buf_1b] == [6, 7]
+    assert all(cph == ("1a" if it < 2 else "1b") for it, cph, _, _ in smp0)
+
+    # Case 2: interleave_1a_every=3 -> refreshes buf_1a at iters 4 & 7 while keeping sample_phase='1b'
+    tr3, col3, smp3, rows3 = _run_case(3, "interleave_3")
+    exp3 = ["1a", "1a", "1b", "1b", "1a", "1b", "1b", "1a"]
+    assert [ph for _, ph in col3] == exp3
+    assert [r["phase"] for r in rows3] == exp3
+    assert [int(t.iter_idx) for t in tr3.replay.buf_1a] == [4, 7]
+    assert [int(t.iter_idx) for t in tr3.replay.buf_1b] == [5, 6]
+    assert all(cph == ("1a" if it < 2 else "1b") for it, cph, _, _ in smp3)
+
+    # During Stage 1b regime (iter >= 2), replay sampling mixes both 1a (including refreshed trajectories) and 1b
+    in_1b_samples = [(tph, tit) for it, _, tph, tit in smp3 if it >= 2]
+    assert {tph for tph, _ in in_1b_samples} == {"1a", "1b"}
+    assert any(tph == "1a" and tit in (4, 7) for tph, tit in in_1b_samples)
+    # Specifically on interleaved 1a steps (iters 4 & 7), sample_phase stays "1b" so buf_1b is still sampled
+    interleaved_step_samples = [tph for it, cph, tph, _ in smp3 if it in (4, 7) and cph == "1b"]
+    assert "1a" in interleaved_step_samples and "1b" in interleaved_step_samples

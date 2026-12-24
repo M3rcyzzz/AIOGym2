@@ -542,6 +542,78 @@ def test_v5_cli_flagship_preset() -> None:
     assert s1_over.env_prefetch is False and s3_over.env_prefetch is False
 
 
+def test_v5_cli_stage1_interleave_and_dynamic_handoff_milestones() -> None:
+    """Verify `--stage1-interleave-1a-every` CLI wiring & validation, plus dynamic
+    `--full-eval-at-handoffs` milestones for non-default `stage1a/1b` schedules."""
+    cli = _load_cli_module()
+    ap = cli.build_arg_parser()
+
+    # Default & --v5-flagship keep interleave_1a_every == 0 (backward-compatible)
+    _, s1_def, _ = cli.build_v5_configs_from_args(ap.parse_args([]))
+    assert s1_def is not None and s1_def.interleave_1a_every == 0
+
+    _, s1_flag, _ = cli.build_v5_configs_from_args(ap.parse_args(["--v5-flagship"]))
+    assert s1_flag is not None and s1_flag.interleave_1a_every == 0
+
+    # Explicit --stage1-interleave-1a-every + non-default Stage 1a/1b lengths with --v5-flagship
+    _, s1_dyn, s3_dyn = cli.build_v5_configs_from_args(
+        ap.parse_args(
+            [
+                "--v5-flagship",
+                "--stage1a-iters", "24",
+                "--stage1b-iters", "216",
+                "--stage3a-iters", "140",
+                "--stage3b-iters", "100",
+                "--stage1-interleave-1a-every", "3",
+            ]
+        )
+    )
+    assert s1_dyn is not None and s3_dyn is not None
+    assert s1_dyn.interleave_1a_every == 3
+    assert s1_dyn.full_eval_every == 0 and s3_dyn.full_eval_every == 0
+    assert s1_dyn.full_eval_milestones == (24, 240, 380, 480)
+    assert s3_dyn.full_eval_milestones == (24, 240, 380, 480)
+    assert s3_dyn.total_planned_steps == 480
+
+    # Non-flagship explicit --full-eval-at-handoffs on both --stage all and --stage 1
+    _, s1_all, s3_all = cli.build_v5_configs_from_args(
+        ap.parse_args(
+            [
+                "--stage", "all",
+                "--stage1a-iters", "24",
+                "--stage1b-iters", "216",
+                "--stage3a-iters", "140",
+                "--stage3b-iters", "100",
+                "--full-eval-at-handoffs",
+                "--stage1-interleave-1a-every", "4",
+            ]
+        )
+    )
+    assert s1_all is not None and s3_all is not None
+    assert s1_all.interleave_1a_every == 4
+    assert s1_all.full_eval_milestones == (24, 240, 380, 480)
+    assert s3_all.full_eval_milestones == (24, 240, 380, 480)
+
+    _, s1_only, s3_only = cli.build_v5_configs_from_args(
+        ap.parse_args(
+            [
+                "--stage", "1",
+                "--stage1a-iters", "24",
+                "--stage1b-iters", "216",
+                "--full-eval-at-handoffs",
+                "--stage1-interleave-1a-every", "3",
+            ]
+        )
+    )
+    assert s1_only is not None and s3_only is None
+    assert s1_only.interleave_1a_every == 3
+    assert s1_only.full_eval_milestones == (24, 240)
+
+    # Reject negative --stage1-interleave-1a-every
+    with pytest.raises(ValueError, match="interleave_1a_every"):
+        cli.build_v5_configs_from_args(ap.parse_args(["--stage1-interleave-1a-every", "-1"]))
+
+
 # ==============================================================================
 # 4. Handback Search Aux Step, Withdrawn Zero-Teacher Fast Path & Stage 3b Standalone
 # ==============================================================================
