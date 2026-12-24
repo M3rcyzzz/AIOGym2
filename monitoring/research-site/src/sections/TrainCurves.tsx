@@ -137,6 +137,9 @@ function MiniLineChart({
   const [W, setW] = React.useState(480)
   const [hoverStep, setHoverStep] = React.useState<number | null>(null)
 
+  const allPts = series.flatMap((s) => s.points.filter((p) => p.value != null && Number.isFinite(p.value)))
+  const hasPts = allPts.length > 0
+
   React.useEffect(() => {
     const el = boxRef.current
     if (!el) return
@@ -144,13 +147,13 @@ function MiniLineChart({
       if (el.clientWidth > 0) setW(Math.max(260, Math.round(el.clientWidth)))
     }
     update()
+    if (typeof ResizeObserver === "undefined") return
     const ro = new ResizeObserver(update)
     ro.observe(el)
     return () => ro.disconnect()
-  }, [])
+  }, [hasPts])
 
-  const allPts = series.flatMap((s) => s.points.filter((p) => p.value != null && Number.isFinite(p.value)))
-  if (allPts.length === 0) return null
+  if (!hasPts) return null
 
   const allSteps = Array.from(new Set(allPts.map((p) => p.step))).sort((a, b) => a - b)
   const xMin = xDomain ? Math.min(xDomain[0], allSteps[0]) : allSteps[0]
@@ -178,21 +181,19 @@ function MiniLineChart({
   }
 
   // Spread reference-line labels vertically if two anchors sit close together on Y.
-  const placedRefs = React.useMemo(() => {
-    const list = (refLines ?? [])
-      .filter((r) => Number.isFinite(r.value) && r.value >= lo - 1e-6 && r.value <= hi + 1e-6)
-      .map((r) => ({ ...r, yLine: Y(r.value), yLabel: Math.max(T + 9, Y(r.value) - 3) }))
-      .sort((a, b) => a.yLine - b.yLine)
-    for (let i = 1; i < list.length; i++) {
-      if (list[i].yLabel - list[i - 1].yLabel < 12) {
-        list[i].yLabel = list[i - 1].yLabel + 12
-      }
+  const rawPlacedRefs = (refLines ?? [])
+    .filter((r) => Number.isFinite(r.value) && r.value >= lo - 1e-6 && r.value <= hi + 1e-6)
+    .map((r) => ({ ...r, yLine: Y(r.value), yLabel: Math.max(T + 9, Y(r.value) - 3) }))
+    .sort((a, b) => a.yLine - b.yLine)
+  for (let i = 1; i < rawPlacedRefs.length; i++) {
+    if (rawPlacedRefs[i].yLabel - rawPlacedRefs[i - 1].yLabel < 12) {
+      rawPlacedRefs[i].yLabel = rawPlacedRefs[i - 1].yLabel + 12
     }
-    return list.map((r) => ({
-      ...r,
-      yLabel: Math.max(T + 9, Math.min(H - B - 3, r.yLabel)),
-    }))
-  }, [refLines, lo, hi, H, B, plotH])
+  }
+  const placedRefs = rawPlacedRefs.map((r) => ({
+    ...r,
+    yLabel: Math.max(T + 9, Math.min(H - B - 3, r.yLabel)),
+  }))
 
   const xTicks = singleX
     ? [xMin]
@@ -895,11 +896,9 @@ function DynamicsPanel({ trainPoints, run, tr }: { trainPoints: TrainCurvePoint[
     [hasOp, hasLoss, hasKl, hasGrad, tr],
   )
 
-  React.useEffect(() => {
-    if (optOptions.length > 0 && !optOptions.some((o) => o.id === optMetric)) {
-      setOptMetric(optOptions[0].id)
-    }
-  }, [optMetric, optOptions])
+  const activeOptMetric = optOptions.some((o) => o.id === optMetric)
+    ? optMetric
+    : (optOptions[0]?.id ?? optMetric)
 
   const sysidSeries: ChartSeries[] = React.useMemo(() => {
     const out: ChartSeries[] = []
@@ -934,7 +933,7 @@ function DynamicsPanel({ trainPoints, run, tr }: { trainPoints: TrainCurvePoint[
   }, [trainPoints, hasAux, hasTrip, tr])
 
   const optSeries: ChartSeries[] = React.useMemo(() => {
-    if (optMetric === "loss") {
+    if (activeOptMetric === "loss") {
       return [
         {
           key: "loss_total",
@@ -946,7 +945,7 @@ function DynamicsPanel({ trainPoints, run, tr }: { trainPoints: TrainCurvePoint[
         },
       ]
     }
-    if (optMetric === "kl") {
+    if (activeOptMetric === "kl") {
       return [
         {
           key: "kl_ema",
@@ -958,7 +957,7 @@ function DynamicsPanel({ trainPoints, run, tr }: { trainPoints: TrainCurvePoint[
         },
       ]
     }
-    if (optMetric === "grad") {
+    if (activeOptMetric === "grad") {
       return [
         {
           key: "grad_norm",
@@ -990,7 +989,7 @@ function DynamicsPanel({ trainPoints, run, tr }: { trainPoints: TrainCurvePoint[
         points: trainPoints.map((p) => ({ step: p.step, value: p.op_ema ?? null })),
       },
     ]
-  }, [trainPoints, optMetric, tr])
+  }, [trainPoints, activeOptMetric, tr])
 
   const xMin = trainPoints[0]?.step ?? 1
   const xMax = trainPoints[trainPoints.length - 1]?.step ?? 1
@@ -1012,7 +1011,7 @@ function DynamicsPanel({ trainPoints, run, tr }: { trainPoints: TrainCurvePoint[
         {optOptions.length > 1 && (
           <TogglePills
             options={optOptions}
-            value={optMetric}
+            value={activeOptMetric}
             onChange={setOptMetric}
             ariaLabel={tr("Training optimization metric", "训练优化指标")}
           />
