@@ -157,7 +157,7 @@ def _is_m5_run(name, cmd=None, rows=None, config=None, ledger=None):
     if cmd and _is_m5_cmd(cmd):
         return True
     if isinstance(config, dict):
-        if 'm5_cfg' in config or 'search_cfg' in config or any(
+        if 'm5_cfg' in config or 'search_cfg' in config or str(config.get('trainer') or '').startswith('m5_') or any(
             _cfg_get(config, k) is not None for k in ('temporal_mode', 'pair_mem_mode', 'use_aux_sysid', 'use_work_order', 'eval_suites', 'n_candidates')
         ):
             return True
@@ -305,6 +305,13 @@ def _row_t_row(r):
     dr, du = r.get('dt_roll'), r.get('dt_upd')
     if _finite(dr) and _finite(du):
         return float(dr) + float(du)
+    st = r.get('step_timers')
+    if isinstance(st, dict):
+        vals = [float(v) for k, v in st.items() if k != 't_eval_s' and _finite(v) and float(v) >= 0.0]
+        if vals:
+            tot = sum(vals)
+            if tot > 0.0:
+                return tot
     return None
 
 
@@ -387,16 +394,144 @@ def _estimate_t_row(rows):
     return (sum(dts) / len(dts)) if dts else None
 
 
+def _int_flag(toks, name):
+    raw = flag(toks, name, str)
+    if raw is None:
+        return None
+    try:
+        return int(str(raw).strip('\'"'))
+    except (TypeError, ValueError):
+        return None
+
+
+def _m5_v5_cmd_total(toks):
+    """Resolve planned total steps from M.5 V5 CLI flags (`train_m5_v5.py` / `train_m5_v5_stage1.py`)."""
+    cleaned = [str(t).strip('\'"`;|&') for t in (toks or ())]
+    is_v5_unified = False
+    is_v5_stage1 = False
+    for i, tok in enumerate(cleaned):
+        if tok == 'scripts.train_m5_v5' or (tok == '-m' and i + 1 < len(cleaned) and cleaned[i + 1] == 'scripts.train_m5_v5'):
+            is_v5_unified = True
+        elif tok == 'scripts.train_m5_v5_stage1' or (tok == '-m' and i + 1 < len(cleaned) and cleaned[i + 1] == 'scripts.train_m5_v5_stage1'):
+            is_v5_stage1 = True
+        elif re.search(r'(?:^|[/\\])train_m5_v5\.py$', tok):
+            is_v5_unified = True
+        elif re.search(r'(?:^|[/\\])train_m5_v5_stage1\.py$', tok):
+            is_v5_stage1 = True
+
+    has_flagship = '--v5-flagship' in cleaned
+    raw_stage = flag(cleaned, '--stage', str)
+    stage = str(raw_stage).strip('\'"').strip().lower() if raw_stage is not None else None
+    s1a = _int_flag(cleaned, '--stage1a-iters')
+    s1b = _int_flag(cleaned, '--stage1b-iters')
+    s3a = _int_flag(cleaned, '--stage3a-iters')
+    s3b = _int_flag(cleaned, '--stage3b-iters')
+    stop_after = _int_flag(cleaned, '--stop-after')
+
+    has_v5_flags = (
+        has_flagship
+        or (stage in ('1', '3a', '3b', 'all'))
+        or any(v is not None for v in (s1a, s1b, s3a, s3b))
+    )
+    if not (is_v5_unified or is_v5_stage1 or has_v5_flags):
+        return None
+
+    if is_v5_stage1 and not is_v5_unified:
+        tot = max(0, 200 if s1a is None else s1a) + max(0, 100 if s1b is None else s1b)
+    elif is_v5_unified or has_flagship or stage in ('1', '3a', '3b', 'all') or s3a is not None or s3b is not None:
+        eff_stage = stage if stage in ('1', '3a', '3b', 'all') else 'all'
+        v_s1a = max(0, 80 if s1a is None else s1a)
+        v_s1b = max(0, 80 if s1b is None else s1b)
+        v_s3a = max(0, 180 if s3a is None else s3a)
+        v_s3b = max(0, 100 if s3b is None else s3b)
+        if eff_stage == '1':
+            tot = v_s1a + v_s1b
+        elif eff_stage == '3a':
+            tot = v_s3a
+        elif eff_stage == '3b':
+            tot = v_s3b
+        else:
+            tot = v_s1a + v_s1b + v_s3a + v_s3b
+    else:
+        tot = max(0, 0 if s1a is None else s1a) + max(0, 0 if s1b is None else s1b)
+
+    if stop_after is not None and stop_after > 0:
+        tot = min(tot, stop_after)
+    return tot if 0 < tot < 10**8 else None
+
+
+def _m5_v5_config_total(config):
+    """Resolve planned total steps from an M.5 V5 `config.json`."""
+    if not isinstance(config, dict):
+        return None
+    pts = _cfg_get(config, 'planned_total_steps')
+    if _finite(pts) and 0 < int(pts) < 10**8:
+        tot = int(pts)
+        sa = _cfg_get(config, 'stop_after')
+        if _finite(sa) and 0 < int(sa) < tot:
+            tot = int(sa)
+        return tot
+
+    trainer = str(config.get('trainer') or '').strip().lower()
+    stage = str(_cfg_get(config, 'stage') or '').strip().lower()
+    s1a = _cfg_get(config, 'stage1a_iters')
+    s1b = _cfg_get(config, 'stage1b_iters')
+    s3a = _cfg_get(config, 'stage3a_iters')
+    s3b = _cfg_get(config, 'stage3b_iters')
+    has_s1 = _finite(s1a) or _finite(s1b)
+    has_s3 = _finite(s3a) or _finite(s3b)
+    if not (has_s1 or has_s3):
+        return None
+
+    v_s1a = max(0, int(s1a)) if _finite(s1a) else 0
+    v_s1b = max(0, int(s1b)) if _finite(s1b) else 0
+    v_s3a = max(0, int(s3a)) if _finite(s3a) else 0
+    v_s3b = max(0, int(s3b)) if _finite(s3b) else 0
+
+    if stage == '1' or (trainer == 'm5_v5_stage1_dagger' and not has_s3):
+        tot = v_s1a + v_s1b
+    elif stage == '3a':
+        tot = v_s3a
+    elif stage == '3b':
+        tot = v_s3b
+    elif has_s1 and has_s3:
+        tot = v_s1a + v_s1b + v_s3a + v_s3b
+    elif has_s3:
+        step_off = _cfg_get(config, 'step_offset')
+        tot = (max(0, int(step_off)) if _finite(step_off) else 0) + v_s3a + v_s3b
+    else:
+        tot = v_s1a + v_s1b
+
+    sa = _cfg_get(config, 'stop_after')
+    if _finite(sa) and 0 < int(sa) < tot:
+        tot = int(sa)
+    return tot if 0 < tot < 10**8 else None
+
+
 def _total_rows(cmd, config=None):
+    toks = words(cmd) if cmd else []
     for opt in ('--rows', '--iters', '--max-iters'):
-        v = flag(cmd, opt, int)
+        v = _int_flag(toks, opt)
         if v is not None:
             return None if v >= 10**8 else v
+    v5_cmd_tot = _m5_v5_cmd_total(toks)
+    if v5_cmd_tot is not None:
+        return v5_cmd_tot
     if isinstance(config, dict):
+        pts = _cfg_get(config, 'planned_total_steps')
+        if _finite(pts) and 0 < int(pts) < 10**8:
+            tot = int(pts)
+            sa = _cfg_get(config, 'stop_after')
+            if _finite(sa) and 0 < int(sa) < tot:
+                tot = int(sa)
+            return tot
         for k in ('iters', 'rows', 'max_iters'):
             v = _cfg_get(config, k)
             if _finite(v) and 0 < int(v) < 10**8:
                 return int(v)
+        v5_cfg_tot = _m5_v5_config_total(config)
+        if v5_cfg_tot is not None:
+            return v5_cfg_tot
     return None
 
 
@@ -1644,7 +1779,9 @@ def run_status(job, sub, now, keep_h=24.):
         mp = job_dir/'metrics.jsonl'
     rows = tail(mp)
     last = rows[-1] if rows else {}
-    total = _total_rows(cmd)
+    cfg = _read_json_if_small(d / 'config.json') or _read_json_if_small(d / 'recipe.json')
+    ledger = _read_json_if_small(d / 'coverage_ledger.json')
+    total = _total_rows(cmd, config=cfg)
     cap_h = _hours_limit(cmd)
     t_row = _estimate_t_row(rows)
     done_rows = _row_step(last) or 0
@@ -1692,10 +1829,6 @@ def run_status(job, sub, now, keep_h=24.):
     resumed = bool((attempt or 0) > 1 or (sa is not None and (sa.get('attempt') or 0) > 1))
     prior_eval = None
     max_ev_step = (done_rows if (resumed and done_rows > 0 and not metrics_pending) else None)
-    cfg = _read_json_if_small(d / 'config.json') or _read_json_if_small(d / 'recipe.json')
-    ledger = _read_json_if_small(d / 'coverage_ledger.json')
-    if total is None:
-        total = _total_rows(cmd, config=cfg)
     if eval_pending:
         prior_eval = eval_summary(d)
         ev = None
@@ -1818,7 +1951,7 @@ def _extract_out_flags(toks):
 
 def _looks_m5_dir(d, tail_rows, cfg, ledger):
     if isinstance(cfg, dict):
-        if 'm5_cfg' in cfg or 'search_cfg' in cfg or any(k in cfg for k in ('temporal_mode', 'pair_mem_mode', 'use_aux_sysid', 'use_work_order', 'n_candidates')):
+        if 'm5_cfg' in cfg or 'search_cfg' in cfg or str(cfg.get('trainer') or '').startswith('m5_') or any(k in cfg for k in ('temporal_mode', 'pair_mem_mode', 'use_aux_sysid', 'use_work_order', 'n_candidates')):
             return True
         tc = cfg.get('train_cfg')
         if isinstance(tc, dict) and any(k in tc for k in ('temporal_mode', 'pair_mem_mode', 'use_aux_sysid', 'use_work_order', 'n_candidates')):
@@ -1876,6 +2009,20 @@ def _build_train_curve(mp, max_points=120, alpha=0.10):
                     dr, du = _sf(r.get('dt_roll')), _sf(r.get('dt_upd'))
                     if dr is not None and du is not None:
                         ss = dr + du
+                if ss is None and isinstance(r.get('step_timers'), dict):
+                    st_vals = [
+                        float(raw_v)
+                        for k, raw_v in r['step_timers'].items()
+                        if k != 't_eval_s'
+                        and isinstance(raw_v, (int, float))
+                        and not isinstance(raw_v, bool)
+                        and _math.isfinite(raw_v)
+                        and float(raw_v) >= 0.0
+                    ]
+                    if st_vals:
+                        st_tot = sum(st_vals)
+                        if st_tot > 0.0:
+                            ss = st_tot
                 if all(v is None for v in (op, loss, trip, aux, kl, gn, ss)):
                     continue
                 by_step[st] = dict(step=st, op_cost=op, loss_total=loss, trip_rate=trip, aux_sign_acc=aux, kl_ema=kl, grad_norm=gn, step_s=ss)
