@@ -159,21 +159,25 @@ class RMSNorm(nn.Module):
 
 
 class RunningStandardize(nn.Module):
-    """Mask-aware running zero-mean / unit-variance standardization (frozen constant buffers in .eval())."""
+    """Mask-aware running zero-mean / variance-floored standardization (frozen constant buffers in .eval())."""
 
     def __init__(
         self,
         dim: int,
         *,
         scale_inv_sqrt: bool = False,
-        momentum: float = 0.05,
+        momentum: float = 0.002,
         eps: float = 1e-4,
+        min_var: float = 1.0,
+        isotropic: bool = False,
     ) -> None:
         super().__init__()
         self.dim: int = int(dim)
         self.scale_inv_sqrt: bool = bool(scale_inv_sqrt)
         self.momentum: float = float(momentum)
         self.eps: float = float(eps)
+        self.min_var: float = float(min_var)
+        self.isotropic: bool = bool(isotropic)
         self.freeze_stats: bool = False
         self.register_buffer("running_mean", torch.zeros(self.dim, dtype=torch.float32))
         self.register_buffer("running_var", torch.ones(self.dim, dtype=torch.float32))
@@ -211,7 +215,12 @@ class RunningStandardize(nn.Module):
             mean_use = self.running_mean
             var_use = self.running_var
 
-        y = (xf - mean_use) / torch.sqrt(var_use + self.eps)
+        var_floor = max(self.min_var, self.eps)
+        if self.isotropic:
+            denom = torch.sqrt(var_use.mean().clamp_min(var_floor))
+        else:
+            denom = torch.sqrt(var_use.clamp_min(var_floor))
+        y = (xf - mean_use) / denom
         if self.scale_inv_sqrt:
             y = y / math.sqrt(float(self.dim))
 
@@ -2071,8 +2080,12 @@ class M5Policy(nn.Module):
 
         # ---- 1. Per-tick channel embeddings + CascadedMultiScale + GRUCell ----
         if cfg.clean_readout:
-            self.cv_in_norm: Optional[RunningStandardize] = RunningStandardize(F_CV_V2)
-            self.mv_in_norm: Optional[RunningStandardize] = RunningStandardize(F_MV_V2)
+            self.cv_in_norm: Optional[RunningStandardize] = RunningStandardize(
+                F_CV_V2, momentum=0.002, min_var=1.0, isotropic=False
+            )
+            self.mv_in_norm: Optional[RunningStandardize] = RunningStandardize(
+                F_MV_V2, momentum=0.002, min_var=1.0, isotropic=False
+            )
         else:
             self.cv_in_norm = None
             self.mv_in_norm = None
@@ -2224,7 +2237,9 @@ class M5Policy(nn.Module):
 
         if cfg.clean_readout:
             self.mu_norm: Optional[RMSNorm] = None
-            self.mu_center: Optional[RunningStandardize] = RunningStandardize(d_ch, scale_inv_sqrt=True)
+            self.mu_center: Optional[RunningStandardize] = RunningStandardize(
+                d_ch, scale_inv_sqrt=True, momentum=0.002, min_var=0.05, isotropic=True
+            )
             self.mu_head = nn.Linear(d_ch, 1)
             nn.init.normal_(self.mu_head.weight, mean=0.0, std=0.02)
             nn.init.zeros_(self.mu_head.bias)
