@@ -694,22 +694,32 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
         hit_old = label_hit(retired_name, labels)
         assert hit_old is not None and hit_old.get("show") is False
 
-    # Current public baseline remains AIO M.2.30M.OmniPlan, notes timestamp is updated, and bilingual checks pass
-    assert notes["as_of"] == "2026-12-24T22:08+08:00"
+    # Current public baseline remains AIO M.2.30M.OmniPlan, active flagship is AIO M.6.250M,
+    # notes timestamp is updated, and bilingual checks pass
+    assert notes["as_of"] == "2026-12-24T23:50+08:00"
     assert "AIO M.2.30M.OmniPlan" in notes["status"]["pill"]
+    assert "AIO M.6.250M" in notes["status"]["pill"]
     assert "AIO M.2.30M.OmniPlan" in notes["sim_rl"]["title"]
+    assert "AIO M.6.250M" in notes["sim_rl"]["title"]
+    assert notes["timeline"][0]["date"] == "2026-12-24 23:46"
+    assert "AIO M.6.250M" in notes["timeline"][0]["text"]
+    assert "AIO M.6.250M" in notes["timeline"][0]["text_zh"]
+    hit_m6 = label_hit("m6_flagship250m_s6001", labels)
+    assert hit_m6 is not None and hit_m6.get("show") is True
+    assert hit_m6["en"] == "AIO M.6.250M (250M, flagship)"
+    assert hit_m6["zh"] == "AIO M.6.250M（2.5 亿参数 · 旗舰）"
     assert site_i18n.missing_zh(notes, "site_progress_notes.json") == []
     assert site_i18n.missing_tr(repo_root / "monitoring" / "research-site" / "src") == []
 
     # Rebuilt progress.json passes strict RFC-8259 JSON, bilingual checks, and freshness with zero errors
     progress = sp.build(remote={"runs": {}})
-    assert progress["notes_as_of"] == "2026-12-24T22:08+08:00"
+    assert progress["notes_as_of"] == "2026-12-24T23:50+08:00"
     assert not [p for p in progress["freshness"]["problems"] if p["level"] == "error"]
     assert site_i18n.missing_zh(progress, "progress.json") == []
     json.dumps(progress, ensure_ascii=False, allow_nan=False)
 
     # Public prose, visible train_labels, and Method/SeqDiagram UI copy keep zero internal hostnames,
-    # run tags, jargon, PR numbers, or commit SHAs (Chapter V compliance)
+    # run tags, jargon, optimizer names, PR numbers, or commit SHAs (Chapter V compliance)
     visible_labels = [{"en": l["en"], "zh": l["zh"]} for l in labels]
     public_prose = json.dumps(
         {
@@ -725,9 +735,10 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
             "V51", "V5", "V41", "V42", "V43", "V4.1", "V4.2", "V4.3",
             "Branch W", "Branch R", "Branch P",
             "SearchDistill", "HoldSplit", "PR-5", "PR #",
-            "s5001", "pre628", "flywheel", "dev-screen",
+            "s5001", "s6001", "pre628", "flywheel", "dev-screen",
             "RunningStandardize", "ROLE_OUTER_PI_SP", "amp_brake", "clean_readout",
-            "screen384", "full720", "full_720", "m5_search_", "m5_v51_",
+            "screen384", "full720", "full_720", "m5_search_", "m5_v51_", "m6_flagship",
+            "Muon", "AdamW",
         ):
             assert forbidden not in text, f"Internal tag {forbidden!r} leaked into {label_scope}"
     assert "58.01" not in public_prose, "Stale uncapped 58.01 OmniPlan DEV ref leaked into public prose"
