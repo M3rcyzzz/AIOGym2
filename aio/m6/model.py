@@ -49,11 +49,21 @@ M6_SIZES: dict[str, tuple[int, int, int, int]] = {
     "xl": (768, 192, 6, 12),
     "flagship": (1536, 320, 8, 24),
 }
-M6_SIZE_DFF: dict[str, int] = {"flagship": 3760}
+M6_SIZE_DFF: dict[str, int] = {"flagship": 3104}
+M6_SIZE_DFF_NO_TEMPORAL: dict[str, int] = {"flagship": 3760}
 
 
-def _default_d_ff(d_ch: int) -> int:
-    return max(64, ((int(round(3.2 * d_ch)) + 32) // 64) * 64)
+def _resolve_n_kv_heads(n_heads: int) -> int:
+    target = max(1, int(n_heads) // 4)
+    for h in range(max(2, target), 0, -1):
+        if int(n_heads) % h == 0:
+            return h
+    return 1
+
+
+def _default_d_ff(d_ch: int, *, use_temporal: bool = True) -> int:
+    mult = 2.8 if use_temporal else 3.2
+    return max(64, ((int(round(mult * d_ch)) + 32) // 64) * 64)
 
 
 @dataclass(frozen=True)
@@ -70,6 +80,8 @@ class M6Config:
     fast_gamma: float = 0.88
     slow_gamma: float = 0.985
     use_nominal_slew: bool = True
+    use_temporal: bool = True
+    temp_window: int = 128
 
     def __post_init__(self) -> None:
         if self.size in M6_SIZES:
@@ -82,13 +94,26 @@ class M6Config:
         n_layers, n_heads = (self.n_layers or sl), (self.n_heads or sh)
         if d_ch % n_heads != 0:
             raise ValueError(f"d_ch={d_ch} must be divisible by n_heads={n_heads}")
-        d_ff = self.d_ff if self.d_ff > 0 else M6_SIZE_DFF.get(self.size, _default_d_ff(d_ch))
-        for k, v in (("d_ch", d_ch), ("d_edge", d_edge), ("n_layers", n_layers), ("n_heads", n_heads), ("d_ff", d_ff)):
+        if (d_ch // n_heads) % 2 != 0:
+            raise ValueError(f"head_dim={d_ch // n_heads} must be even for 1D RoPE")
+        use_t = bool(self.use_temporal)
+        dff_map = M6_SIZE_DFF if use_t else M6_SIZE_DFF_NO_TEMPORAL
+        d_ff = self.d_ff if self.d_ff > 0 else dff_map.get(self.size, _default_d_ff(d_ch, use_temporal=use_t))
+        for k, v in (("d_ch", d_ch), ("d_edge", d_edge), ("n_layers", n_layers), ("n_heads", n_heads), ("d_ff", d_ff), ("temp_window", max(1, int(self.temp_window)))):
             object.__setattr__(self, k, int(v))
+        object.__setattr__(self, "use_temporal", use_t)
 
     @property
     def head_dim(self) -> int:
         return self.d_ch // self.n_heads
+
+    @property
+    def n_kv_heads(self) -> int:
+        return _resolve_n_kv_heads(self.n_heads)
+
+    @property
+    def n_temp_layers(self) -> int:
+        return (self.n_layers // 2) if self.use_temporal else 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -231,24 +256,32 @@ def _expand_m6_dual_slots(
 
 
 # ==============================================================================
-# 2. Recurrent State (`M6State`) — Strictly 5 Batch-First Tensors + 1 Bool Mask
+# 2. Recurrent State (`M6State`) — Batch-First Tensors + Sliding-Window KV Cache
 # ==============================================================================
 @dataclass
 class M6State:
-    gru_h: torch.Tensor      # (B, C + M_slots, d_ch)
-    prev_h: torch.Tensor     # (B, C + M_slots, d_ch)
-    edge_ema: torch.Tensor   # (B, C, M_slots, c_ema)
-    k_ring: torch.Tensor     # (B, M_slots, max_lag + 1, k_per_bin)
-    pipe_ring: torch.Tensor  # (B, M_slots, max_lag + 1, k_pipe)
-    has_prev: torch.Tensor   # (B,) bool
+    gru_h: torch.Tensor                        # (B, C + M_slots, d_ch)
+    prev_h: torch.Tensor                       # (B, C + M_slots, d_ch)
+    edge_ema: torch.Tensor                     # (B, C, M_slots, c_ema)
+    k_ring: torch.Tensor                       # (B, M_slots, max_lag + 1, k_per_bin)
+    pipe_ring: torch.Tensor                    # (B, M_slots, max_lag + 1, k_pipe)
+    has_prev: torch.Tensor                     # (B,) bool
     ptr: int
     filled: int
     step_count: int = 0
+    t_k_ring: Optional[torch.Tensor] = None    # (B, n_temp, N, W_temp, n_kv_heads, head_dim)
+    t_v_ring: Optional[torch.Tensor] = None    # (B, n_temp, N, W_temp, n_kv_heads, head_dim)
+    t_filled: Optional[torch.Tensor] = None    # (B,) long in [0, W_temp]
+    t_ptr: int = 0
 
     def _map(self, fn: Callable[[torch.Tensor], torch.Tensor], has_prev: Optional[torch.Tensor] = None) -> "M6State":
         return M6State(
             fn(self.gru_h), fn(self.prev_h), fn(self.edge_ema), fn(self.k_ring), fn(self.pipe_ring),
             fn(self.has_prev) if has_prev is None else has_prev, self.ptr, self.filled, self.step_count,
+            fn(self.t_k_ring) if self.t_k_ring is not None else None,
+            fn(self.t_v_ring) if self.t_v_ring is not None else None,
+            fn(self.t_filled) if self.t_filled is not None else None,
+            self.t_ptr,
         )
 
     def detach(self) -> "M6State":
@@ -260,6 +293,10 @@ class M6State:
             self.edge_ema.detach().clone() if keep_plant_memory else torch.zeros_like(self.edge_ema),
             torch.zeros_like(self.k_ring), torch.zeros_like(self.pipe_ring),
             torch.zeros_like(self.has_prev), 0, 0, 0,
+            torch.zeros_like(self.t_k_ring) if self.t_k_ring is not None else None,
+            torch.zeros_like(self.t_v_ring) if self.t_v_ring is not None else None,
+            torch.zeros_like(self.t_filled) if self.t_filled is not None else None,
+            0,
         )
 
 
@@ -299,7 +336,7 @@ class GaplessEdgePipeM6(nn.Module):
             nn.SiLU(),
             nn.Linear(self.d_edge, self.d_edge),
         )
-        nn.init.normal_(self.axial_mix[-1].weight, std=0.02)
+        nn.init.zeros_(self.axial_mix[-1].weight)
         nn.init.zeros_(self.axial_mix[-1].bias)
         self.edge_out_norm = RMSNorm(self.d_edge)
 
@@ -309,7 +346,7 @@ class GaplessEdgePipeM6(nn.Module):
         self.pipe_edge_kern = nn.Linear(self.d_edge, self.d_pipe, bias=False)
         nn.init.normal_(self.pipe_edge_kern.weight, std=0.05)
         self.pipe_out = nn.Sequential(nn.Linear(self.d_pipe, self.d_ch), RMSNorm(self.d_ch), nn.SiLU(), nn.Linear(self.d_ch, self.d_ch))
-        nn.init.normal_(self.pipe_out[-1].weight, std=0.01 / math.sqrt(max(1.0, float(self.d_ch) / 256.0)))
+        nn.init.normal_(self.pipe_out[-1].weight, std=0.005 / math.sqrt(max(1.0, float(self.d_ch) / 256.0)))
         nn.init.zeros_(self.pipe_out[-1].bias)
 
         self.register_buffer("_lo_t", torch.tensor([a for a, _ in self.lag_bins], dtype=torch.long), persistent=False)
@@ -346,14 +383,14 @@ class GaplessEdgePipeM6(nn.Module):
         pm = (cv_mask[..., :, None] * mm_slot[..., None, :]).to(dt)[..., None]
         e_cm = self.edge_proj(torch.cat((ema.to(dt), pair_prior_slot.to(dt)), dim=-1)) * pm
         e_f = e_cm.float()
-        inv_c = cv_mask.float().sum(dim=-1).clamp_min(1.0).rsqrt()[..., None, None, None]
-        inv_m = w_slot.float().sum(dim=-1).clamp_min(1.0).rsqrt()[..., None, None, None]
+        inv_c = cv_mask.float().sum(dim=-1).clamp_min(1.0).reciprocal()[..., None, None, None]
+        inv_m = w_slot.float().sum(dim=-1).clamp_min(1.0).reciprocal()[..., None, None, None]
         e_cv_ctx = ((e_f * cv_mask.float()[..., :, None, None]).sum(dim=-3, keepdim=True) * inv_c).to(dt)
         e_mv_ctx = ((e_f * w_slot.float()[..., None, :, None]).sum(dim=-2, keepdim=True) * inv_m).to(dt)
         e_cm = (e_cm + self.axial_mix(torch.cat((e_cm, e_cv_ctx.expand_as(e_cm), e_mv_ctx.expand_as(e_cm)), dim=-1))) * pm
         e_cm = self.edge_out_norm(e_cm) * pm
         w_kern = self.pipe_edge_kern(self.pipe_edge_norm(e_cm)).to(dt) * pm
-        pipe_raw = torch.einsum("...ijd,...jd->...id", w_kern.float(), (m_bins.to(dt) * w_slot.to(dt)[..., None]).float())
+        pipe_raw = torch.einsum("...ijd,...jd->...id", w_kern.float(), (m_bins.to(dt) * w_slot.to(dt)[..., None]).float()) * inv_m[..., 0]
         return e_cm, self.pipe_out(symlog(pipe_raw).to(dt)) * cv_mask[..., None]
 
     def forward_seq(
@@ -437,17 +474,163 @@ class GaplessEdgePipeM6(nn.Module):
 
 
 # ==============================================================================
-# 4. Per-Tick Coupled Graph Attention Block (`CV<->MV` + `MV<->MV` + `CV<->CV`)
+# 4. Interleaved Causal RoPE Sliding-Window Temporal Attn & Coupled Graph Block
 # ==============================================================================
-class CoupledGraphBlock(nn.Module):
-    """Pre-RMSNorm Edge-Biased Full Self-Attention + Bipartite Edge-Value Injection + SwiGLU FFN."""
+def _apply_rope_1d(t: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    t1, t2 = t.chunk(2, dim=-1)
+    return torch.cat((t1 * cos - t2 * sin, t1 * sin + t2 * cos), dim=-1)
 
-    def __init__(self, d_ch: int, d_edge: int, n_heads: int, d_ff: int, *, n_layers: int = 1) -> None:
+
+class CausalTemporalAttn(nn.Module):
+    """Per-node causal sliding-window 1D-RoPE GQA self-attention with exact seq==step KV cache."""
+
+    def __init__(self, d_ch: int, n_heads: int, window: int = 128, *, n_layers: int = 1) -> None:
+        super().__init__()
+        self.d_ch, self.n_heads, self.head_dim = d_ch, n_heads, d_ch // n_heads
+        self.n_kv_heads = _resolve_n_kv_heads(n_heads)
+        self.n_rep = self.n_heads // self.n_kv_heads
+        self.window = max(1, int(window))
+        res_scale = 1.0 / math.sqrt(2.0 * max(1, int(n_layers)))
+
+        self.norm = RMSNorm(d_ch)
+        self.q_proj = nn.Linear(d_ch, d_ch, bias=False)
+        self.k_proj = nn.Linear(d_ch, self.n_kv_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(d_ch, self.n_kv_heads * self.head_dim, bias=False)
+        self.q_norm, self.k_norm = RMSNorm(self.head_dim), RMSNorm(self.head_dim)
+        self.out_proj = nn.Linear(d_ch, d_ch, bias=False)
+        with torch.no_grad():
+            self.out_proj.weight.mul_(res_scale)
+        inv_freq = 1.0 / (10000.0 ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32) / float(self.head_dim)))
+        self.register_buffer("_inv_freq", inv_freq, persistent=False)
+
+    def _rope_cos_sin(self, pos: torch.Tensor, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        ang = pos.to(device=self._inv_freq.device, dtype=torch.float32)[:, None] * self._inv_freq[None, :]
+        return ang.cos().to(dtype), ang.sin().to(dtype)
+
+    def forward_seq(
+        self,
+        x: torch.Tensor,
+        on: torch.Tensor,
+        k_pref: Optional[torch.Tensor] = None,
+        v_pref: Optional[torch.Tensor] = None,
+        pref_filled: Optional[torch.Tensor] = None,
+        t0: int = 0,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        B, T, N, _ = x.shape
+        H, H_kv, dh, W = self.n_heads, self.n_kv_heads, self.head_dim, self.window
+        dev, dt = x.device, x.dtype
+
+        xn = self.norm(x)
+        q = self.q_norm(self.q_proj(xn).reshape(B, T, N, H, dh)).permute(0, 2, 3, 1, 4)
+        k = self.k_norm(self.k_proj(xn).reshape(B, T, N, H_kv, dh)).permute(0, 2, 3, 1, 4)
+        v = self.v_proj(xn).reshape(B, T, N, H_kv, dh).permute(0, 2, 3, 1, 4)
+
+        cos, sin = self._rope_cos_sin(torch.arange(t0, t0 + T, device=dev, dtype=torch.long), dt)
+        q = _apply_rope_1d(q, cos[None, None, None], sin[None, None, None])
+        k = _apply_rope_1d(k, cos[None, None, None], sin[None, None, None])
+
+        if k_pref is not None and v_pref is not None and k_pref.shape[2] > 0:
+            L_p = int(k_pref.shape[2])
+            k_all = torch.cat((k_pref.to(device=dev, dtype=dt).permute(0, 1, 3, 2, 4), k), dim=3)
+            v_all = torch.cat((v_pref.to(device=dev, dtype=dt).permute(0, 1, 3, 2, 4), v), dim=3)
+        else:
+            L_p = 0
+            k_all, v_all = k, v
+
+        L_k = L_p + T
+        q_idx = torch.arange(T, device=dev, dtype=torch.long)[:, None] + L_p
+        k_idx = torch.arange(L_k, device=dev, dtype=torch.long)[None, :]
+        diff = q_idx - k_idx
+        win_ok = (diff >= 0) & (diff < W)
+        if L_p > 0 and pref_filled is not None and bool((pref_filled < L_p).any().item()):
+            pf = pref_filled.to(device=dev, dtype=torch.long).clamp_max(L_p)
+            k_valid = k_idx >= (L_p - pf[:, None])
+            attn_mask = (win_ok[None, None, None] & k_valid[:, None, None, None, :]).expand(B, N, 1, T, L_k).reshape(B * N, 1, T, L_k)
+        else:
+            attn_mask = win_ok
+
+        y = F.scaled_dot_product_attention(
+            q.reshape(B * N, H, T, dh),
+            k_all.reshape(B * N, H_kv, L_k, dh),
+            v_all.reshape(B * N, H_kv, L_k, dh),
+            attn_mask=attn_mask,
+            enable_gqa=(self.n_rep > 1),
+        )
+        y = y.reshape(B, N, H, T, dh).permute(0, 3, 1, 2, 4).reshape(B, T, N, self.d_ch)
+        x_out = x + self.out_proj(y) * on[..., None]
+
+        # Pack last min(W, L_k) rotated keys/values chronologically into detached ring buffer of size W
+        n_keep = min(W, L_k)
+        k_ring = k_all.new_zeros(B, N, W, H_kv, dh)
+        v_ring = v_all.new_zeros(B, N, W, H_kv, dh)
+        k_ring[:, :, :n_keep] = k_all[:, :, :, -n_keep:].permute(0, 1, 3, 2, 4).detach()
+        v_ring[:, :, :n_keep] = v_all[:, :, :, -n_keep:].permute(0, 1, 3, 2, 4).detach()
+        return x_out, k_ring, v_ring
+
+    def forward_step(
+        self,
+        x: torch.Tensor,
+        on: torch.Tensor,
+        k_ring: torch.Tensor,
+        v_ring: torch.Tensor,
+        t_ptr: int,
+        t_filled: torch.Tensor,
+        t0: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        B, N, _ = x.shape
+        H, H_kv, dh, W = self.n_heads, self.n_kv_heads, self.head_dim, self.window
+        dev, dt = x.device, x.dtype
+
+        xn = self.norm(x)
+        q = self.q_norm(self.q_proj(xn).reshape(B, N, H, dh)).unsqueeze(-2)
+        k_cur = self.k_norm(self.k_proj(xn).reshape(B, N, H_kv, dh)).unsqueeze(-2)
+        v_cur = self.v_proj(xn).reshape(B, N, H_kv, dh).unsqueeze(-2)
+
+        cos, sin = self._rope_cos_sin(torch.tensor([t0], device=dev, dtype=torch.long), dt)
+        q = _apply_rope_1d(q, cos[None, None, None], sin[None, None, None])
+        k_cur = _apply_rope_1d(k_cur, cos[None, None, None], sin[None, None, None])
+
+        k_ring_n = k_ring.to(device=dev, dtype=dt).clone()
+        v_ring_n = v_ring.to(device=dev, dtype=dt).clone()
+        k_ring_n[:, :, t_ptr] = k_cur.squeeze(-2)
+        v_ring_n[:, :, t_ptr] = v_cur.squeeze(-2)
+
+        filled_n = (t_filled.to(device=dev, dtype=torch.long) + 1).clamp_max(W)
+        if bool((filled_n == W).all().item()):
+            attn_mask = None
+        else:
+            slot_age = (int(t_ptr) - torch.arange(W, device=dev, dtype=torch.long)) % W
+            valid = slot_age[None, :] < filled_n[:, None]
+            attn_mask = valid[:, None, None, None, :].expand(B, N, 1, 1, W).reshape(B * N, 1, 1, W)
+
+        y = F.scaled_dot_product_attention(
+            q.reshape(B * N, H, 1, dh),
+            k_ring_n.permute(0, 1, 3, 2, 4).reshape(B * N, H_kv, W, dh),
+            v_ring_n.permute(0, 1, 3, 2, 4).reshape(B * N, H_kv, W, dh),
+            attn_mask=attn_mask,
+            enable_gqa=(self.n_rep > 1),
+        )
+        y = y.reshape(B, N, self.d_ch)
+        return x + self.out_proj(y) * on[..., None], k_ring_n.detach(), v_ring_n.detach()
+
+
+class CoupledGraphBlock(nn.Module):
+    """Optional Interleaved Causal Temporal Attn + Pre-RMSNorm Edge-Biased Coupled Graph Attn + SwiGLU."""
+
+    def __init__(
+        self, d_ch: int, d_edge: int, n_heads: int, d_ff: int, *,
+        n_layers: int = 1, use_temporal: bool = False, temp_window: int = 128,
+    ) -> None:
         super().__init__()
         self.d_ch, self.n_heads, self.head_dim = d_ch, n_heads, d_ch // n_heads
         res_scale = 1.0 / math.sqrt(2.0 * max(1, int(n_layers)))
+        self.temp_attn: Optional[CausalTemporalAttn] = (
+            CausalTemporalAttn(d_ch, n_heads, window=temp_window, n_layers=n_layers) if use_temporal else None
+        )
         self.norm_attn, self.norm_edge = RMSNorm(d_ch), RMSNorm(d_edge)
         self.qkv_proj, self.out_proj = nn.Linear(d_ch, 3 * d_ch, bias=False), nn.Linear(d_ch, d_ch, bias=False)
+        self.q_norm, self.k_norm = RMSNorm(self.head_dim), RMSNorm(self.head_dim)
+        self.log_n_alpha = nn.Parameter(torch.full((n_heads,), 0.2))
         self.edge_to_bias_c2m = nn.Linear(d_edge, n_heads, bias=False)
         self.edge_to_bias_m2c = nn.Linear(d_edge, n_heads, bias=False)
         nn.init.normal_(self.edge_to_bias_c2m.weight, std=0.01)
@@ -468,16 +651,19 @@ class CoupledGraphBlock(nn.Module):
             self.out_proj.weight.mul_(res_scale)
             self.ffn_down.weight.mul_(res_scale)
 
-    def forward(
+    def _spatial_and_ffn(
         self, x: torch.Tensor, e_cm: torch.Tensor, has_prior_slot: torch.Tensor,
         cv_mask: torch.Tensor, mm_slot: torch.Tensor, w_slot: torch.Tensor, on: torch.Tensor,
-        key_log_mask: torch.Tensor, inv_sqrt_ncv: torch.Tensor, inv_sqrt_nmv: torch.Tensor,
+        key_log_mask: torch.Tensor, inv_ncv: torch.Tensor, inv_nmv: torch.Tensor, log_n: torch.Tensor,
     ) -> torch.Tensor:
         N_bt, C, Ms, _ = e_cm.shape
         N, H, dh = C + Ms, self.n_heads, self.head_dim
 
         qkv = self.qkv_proj(self.norm_attn(x)).reshape(N_bt, N, 3, H, dh)
         q, k, v = (qkv[:, :, i].transpose(1, 2) for i in range(3))
+        q_scale = (1.0 + F.softplus(self.log_n_alpha.float())[None, :, None, None] * log_n[:, None, None, None]).to(q.dtype)
+        q, k = self.q_norm(q) * q_scale, self.k_norm(k)
+
         en = self.norm_edge(e_cm)
         hp = has_prior_slot.to(en.dtype)
         b_c2m = self.edge_to_bias_c2m(en).permute(0, 3, 1, 2) + self.prior_bias_c2m.to(en.dtype)[None, :, None, None] * hp[:, None, :, :]
@@ -489,12 +675,42 @@ class CoupledGraphBlock(nn.Module):
         x = x + self.out_proj(F.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias).transpose(1, 2).reshape(N_bt, N, self.d_ch)) * on[..., None]
 
         xb = self.norm_bi(x)
-        msg_c2m = torch.einsum("ncmd,ncd->nmd", en, self.v_cv_proj(xb[:, :C]) * cv_mask[..., None]) * inv_sqrt_ncv
-        msg_m2c = torch.einsum("ncmd,nmd->ncd", en, self.v_mv_proj(xb[:, C:]) * w_slot[..., None]) * inv_sqrt_nmv
+        msg_c2m = torch.einsum("ncmd,ncd->nmd", en, self.v_cv_proj(xb[:, :C]) * cv_mask[..., None]) * inv_ncv
+        msg_m2c = torch.einsum("ncmd,nmd->ncd", en, self.v_mv_proj(xb[:, C:]) * w_slot[..., None]) * inv_nmv
         x = x + torch.cat((self.msg_m2c_out(msg_m2c) * cv_mask[..., None], self.msg_c2m_out(msg_c2m) * mm_slot[..., None]), dim=1)
 
         gate, up = self.ffn_gate_up(self.norm_ffn(x)).chunk(2, dim=-1)
         return x + self.ffn_down(F.silu(gate) * up) * on[..., None]
+
+    def forward(
+        self, x: torch.Tensor, e_cm: torch.Tensor, has_prior_slot: torch.Tensor,
+        cv_mask: torch.Tensor, mm_slot: torch.Tensor, w_slot: torch.Tensor, on: torch.Tensor,
+        key_log_mask: torch.Tensor, inv_ncv: torch.Tensor, inv_nmv: torch.Tensor, log_n: torch.Tensor,
+        k_pref: Optional[torch.Tensor] = None, v_pref: Optional[torch.Tensor] = None,
+        pref_filled: Optional[torch.Tensor] = None, t0: int = 0,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        B, T, N, _ = x.shape
+        k_r = v_r = None
+        if self.temp_attn is not None:
+            x, k_r, v_r = self.temp_attn.forward_seq(x, on, k_pref, v_pref, pref_filled, t0)
+        x_sp = self._spatial_and_ffn(
+            x.reshape(B * T, N, self.d_ch), e_cm, has_prior_slot, cv_mask, mm_slot, w_slot,
+            on.reshape(B * T, N), key_log_mask, inv_ncv, inv_nmv, log_n,
+        )
+        return x_sp.reshape(B, T, N, self.d_ch), k_r, v_r
+
+    def forward_step(
+        self, x: torch.Tensor, e_cm: torch.Tensor, has_prior_slot: torch.Tensor,
+        cv_mask: torch.Tensor, mm_slot: torch.Tensor, w_slot: torch.Tensor, on: torch.Tensor,
+        key_log_mask: torch.Tensor, inv_ncv: torch.Tensor, inv_nmv: torch.Tensor, log_n: torch.Tensor,
+        k_ring: Optional[torch.Tensor] = None, v_ring: Optional[torch.Tensor] = None,
+        t_ptr: int = 0, t_filled: Optional[torch.Tensor] = None, t0: int = 0,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        k_r = v_r = None
+        if self.temp_attn is not None:
+            assert k_ring is not None and v_ring is not None and t_filled is not None
+            x, k_r, v_r = self.temp_attn.forward_step(x, on, k_ring, v_ring, t_ptr, t_filled, t0)
+        return self._spatial_and_ffn(x, e_cm, has_prior_slot, cv_mask, mm_slot, w_slot, on, key_log_mask, inv_ncv, inv_nmv, log_n), k_r, v_r
 
 
 # ==============================================================================
@@ -519,7 +735,15 @@ class M6Policy(nn.Module):
 
         self.edge_pipe = GaplessEdgePipeM6(self.cfg)
         self.blocks = nn.ModuleList(
-            [CoupledGraphBlock(d, self.cfg.d_edge, self.cfg.n_heads, self.cfg.d_ff, n_layers=self.cfg.n_layers) for _ in range(self.cfg.n_layers)]
+            [
+                CoupledGraphBlock(
+                    d, self.cfg.d_edge, self.cfg.n_heads, self.cfg.d_ff,
+                    n_layers=self.cfg.n_layers,
+                    use_temporal=(self.cfg.use_temporal and (layer_idx % 2 == 1)),
+                    temp_window=self.cfg.temp_window,
+                )
+                for layer_idx in range(self.cfg.n_layers)
+            ]
         )
         self.final_norm = RMSNorm(d)
         d_ro = min(256, d)
@@ -530,7 +754,7 @@ class M6Policy(nn.Module):
             nn.Linear(d_ro, 1),
         )
         nn.init.normal_(self.mu_head[0].weight, std=1.0 / math.sqrt(float(d)))
-        nn.init.normal_(self.mu_head[3].weight, std=0.02)
+        nn.init.normal_(self.mu_head[3].weight, std=0.02 / math.sqrt(float(d_ro)))
         nn.init.zeros_(self.mu_head[3].bias)
         self.log_std_head = nn.Linear(d, 1)
         ls_init_std = 0.02 / math.sqrt(float(d))
@@ -539,13 +763,17 @@ class M6Policy(nn.Module):
 
     def init_state(self, B: int, C: int, M_slots: int, device: Union[str, torch.device], dtype: torch.dtype = torch.float32) -> M6State:
         dev, w_p = torch.device(device), self.edge_pipe.max_lag + 1
+        n_t = self.cfg.n_temp_layers
+        t_k = torch.zeros(B, n_t, C + M_slots, self.cfg.temp_window, self.cfg.n_kv_heads, self.cfg.head_dim, device=dev, dtype=dtype) if n_t > 0 else None
+        t_v = torch.zeros(B, n_t, C + M_slots, self.cfg.temp_window, self.cfg.n_kv_heads, self.cfg.head_dim, device=dev, dtype=dtype) if n_t > 0 else None
+        t_f = torch.zeros(B, device=dev, dtype=torch.long) if n_t > 0 else None
         return M6State(
             torch.zeros(B, C + M_slots, self.cfg.d_ch, device=dev, dtype=dtype),
             torch.zeros(B, C + M_slots, self.cfg.d_ch, device=dev, dtype=dtype),
             torch.zeros(B, C, M_slots, self.edge_pipe.c_ema, device=dev, dtype=dtype),
             torch.zeros(B, M_slots, w_p, self.edge_pipe.k_p, device=dev, dtype=dtype),
             torch.zeros(B, M_slots, w_p, self.edge_pipe.k_pipe, device=dev, dtype=dtype),
-            torch.zeros(B, device=dev, dtype=torch.bool), 0, 0, 0,
+            torch.zeros(B, device=dev, dtype=torch.bool), 0, 0, 0, t_k, t_v, t_f, 0,
         )
 
     @staticmethod
@@ -568,27 +796,114 @@ class M6Policy(nn.Module):
         x0 = torch.cat(((self.cv_proj(cv_feat) + self.role_cv) * cv_mask[..., None], (self.mv_proj(mv_slot) + self.role_mv) * mm_slot[..., None]), dim=-2)
         return x0, torch.cat((cv_mask, mm_slot), dim=-1)
 
-    def _run_graph_blocks(
-        self, h_cv: torch.Tensor, h_mv: torch.Tensor, e_cm: torch.Tensor, has_prior_slot: torch.Tensor,
-        cv_mask: torch.Tensor, mm_slot: torch.Tensor, w_slot: torch.Tensor,
-        *, grad_ckpt: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        C = h_cv.shape[1]
-        x, on, w_all = torch.cat((h_cv, h_mv), dim=1), torch.cat((cv_mask, mm_slot), dim=1), torch.cat((cv_mask, w_slot), dim=1)
-        neg = -1e4 if x.dtype == torch.float16 else -1e9
+    @staticmethod
+    def _graph_aux_inputs(
+        cv_mask: torch.Tensor, mm_slot: torch.Tensor, w_slot: torch.Tensor, dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        on = torch.cat((cv_mask, mm_slot), dim=-1)
+        w_all = torch.cat((cv_mask, w_slot), dim=-1)
+        neg = -1e4 if dtype == torch.float16 else -1e9
         key_log_mask = torch.where((on > 0.5) & (w_all > 0.0), torch.log(w_all.float().clamp_min(1e-6)), torch.full_like(w_all.float(), neg))[:, None, None, :]
-        inv_c = cv_mask.sum(dim=-1).clamp_min(1.0).rsqrt().to(x.dtype)[:, None, None]
-        inv_m = w_slot.sum(dim=-1).clamp_min(1.0).rsqrt().to(x.dtype)[:, None, None]
+        inv_c = cv_mask.float().sum(dim=-1).clamp_min(1.0).reciprocal().to(dtype)[:, None, None]
+        inv_m = w_slot.float().sum(dim=-1).clamp_min(1.0).reciprocal().to(dtype)[:, None, None]
+        log_n = torch.log(on.float().sum(dim=-1).clamp_min(1.0) / 16.0).clamp_min(0.0)
+        return on, key_log_mask, inv_c, inv_m, log_n
+
+    def _extract_temp_prefix(
+        self, state: Optional[M6State], dev: torch.device
+    ) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], int]:
+        if state is None or state.t_k_ring is None or state.t_v_ring is None or state.t_filled is None:
+            return None, None, None, 0
+        pf = state.t_filled.to(device=dev, dtype=torch.long)
+        W = self.cfg.temp_window
+        L_p = min(W - 1, int(pf.max().item())) if pf.numel() > 0 else 0
+        if L_p <= 0:
+            return None, None, pf, 0
+        slots = (int(state.t_ptr) - torch.arange(L_p, 0, -1, device=dev, dtype=torch.long)) % W
+        return state.t_k_ring.to(dev).index_select(3, slots), state.t_v_ring.to(dev).index_select(3, slots), pf, L_p
+
+    def _run_graph_blocks_seq(
+        self, h_cv: torch.Tensor, h_mv: torch.Tensor, e_cm: torch.Tensor, has_prior_slot: torch.Tensor,
+        cv_mask: torch.Tensor, mm_slot: torch.Tensor, w_slot: torch.Tensor, state: Optional[M6State],
+        *, grad_ckpt: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], int]:
+        B, T, C, _ = h_cv.shape
+        Ms = h_mv.shape[2]
+        dev, dt = h_cv.device, h_cv.dtype
+        x = torch.cat((h_cv, h_mv), dim=2)
+        cm_f, mm_f, ws_f = cv_mask.reshape(B * T, C), mm_slot.reshape(B * T, Ms), w_slot.reshape(B * T, Ms)
+        e_f, hp_f = e_cm.reshape(B * T, C, Ms, self.cfg.d_edge), has_prior_slot.reshape(B * T, C, Ms)
+        on_f, key_log_mask, inv_c, inv_m, log_n = self._graph_aux_inputs(cm_f, mm_f, ws_f, dt)
+        on_seq = on_f.reshape(B, T, C + Ms)
+
+        t0 = int(state.step_count) if state is not None else 0
+        kp_all, vp_all, pf, L_p = self._extract_temp_prefix(state, dev) if self.cfg.n_temp_layers > 0 else (None, None, None, 0)
         use_ckpt = bool(grad_ckpt) and self.training and torch.is_grad_enabled()
+        tk_list, tv_list, ti = [], [], 0
         for blk in self.blocks:
+            has_t = blk.temp_attn is not None
+            kp_l = kp_all[:, ti] if (has_t and kp_all is not None) else None
+            vp_l = vp_all[:, ti] if (has_t and vp_all is not None) else None
             if use_ckpt:
-                x = torch.utils.checkpoint.checkpoint(
-                    blk, x, e_cm, has_prior_slot, cv_mask, mm_slot, w_slot, on, key_log_mask, inv_c, inv_m, use_reentrant=False
+                x, kr, vr = torch.utils.checkpoint.checkpoint(
+                    blk, x, e_f, hp_f, cm_f, mm_f, ws_f, on_seq, key_log_mask, inv_c, inv_m, log_n,
+                    kp_l, vp_l, pf, t0, use_reentrant=False,
                 )
             else:
-                x = blk(x, e_cm, has_prior_slot, cv_mask, mm_slot, w_slot, on, key_log_mask, inv_c, inv_m)
+                x, kr, vr = blk(
+                    x, e_f, hp_f, cm_f, mm_f, ws_f, on_seq, key_log_mask, inv_c, inv_m, log_n,
+                    kp_l, vp_l, pf, t0,
+                )
+            if has_t:
+                assert kr is not None and vr is not None
+                tk_list.append(kr)
+                tv_list.append(vr)
+                ti += 1
+
+        x = self.final_norm(x) * on_seq[..., None]
+        if tk_list:
+            W = self.cfg.temp_window
+            prev_f = state.t_filled.to(device=dev, dtype=torch.long) if (state is not None and state.t_filled is not None) else torch.zeros(B, device=dev, dtype=torch.long)
+            t_k_n, t_v_n = torch.stack(tk_list, dim=1).detach(), torch.stack(tv_list, dim=1).detach()
+            t_f_n = (prev_f + T).clamp_max(W)
+            t_ptr_n = min(W, L_p + T) % W
+        else:
+            t_k_n = t_v_n = t_f_n = None
+            t_ptr_n = 0
+        return x[:, :, :C], x[:, :, C:], t_k_n, t_v_n, t_f_n, t_ptr_n
+
+    def _run_graph_blocks_step(
+        self, h_cv: torch.Tensor, h_mv: torch.Tensor, e_cm: torch.Tensor, has_prior_slot: torch.Tensor,
+        cv_mask: torch.Tensor, mm_slot: torch.Tensor, w_slot: torch.Tensor, state: M6State,
+    ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], int]:
+        C = h_cv.shape[1]
+        x = torch.cat((h_cv, h_mv), dim=1)
+        on, key_log_mask, inv_c, inv_m, log_n = self._graph_aux_inputs(cv_mask, mm_slot, w_slot, x.dtype)
+        tk_list, tv_list, ti = [], [], 0
+        for blk in self.blocks:
+            if blk.temp_attn is not None:
+                assert state.t_k_ring is not None and state.t_v_ring is not None and state.t_filled is not None
+                x, kr, vr = blk.forward_step(
+                    x, e_cm, has_prior_slot, cv_mask, mm_slot, w_slot, on, key_log_mask, inv_c, inv_m, log_n,
+                    state.t_k_ring[:, ti], state.t_v_ring[:, ti], state.t_ptr, state.t_filled, state.step_count,
+                )
+                assert kr is not None and vr is not None
+                tk_list.append(kr)
+                tv_list.append(vr)
+                ti += 1
+            else:
+                x, _, _ = blk.forward_step(x, e_cm, has_prior_slot, cv_mask, mm_slot, w_slot, on, key_log_mask, inv_c, inv_m, log_n)
         x = self.final_norm(x) * on[..., None]
-        return x[:, :C], x[:, C:]
+        if tk_list:
+            W = self.cfg.temp_window
+            assert state.t_filled is not None
+            t_k_n, t_v_n = torch.stack(tk_list, dim=1).detach(), torch.stack(tv_list, dim=1).detach()
+            t_f_n = (state.t_filled.to(device=x.device, dtype=torch.long) + 1).clamp_max(W)
+            t_ptr_n = (int(state.t_ptr) + 1) % W
+        else:
+            t_k_n = t_v_n = t_f_n = None
+            t_ptr_n = 0
+        return x[:, :C], x[:, C:], t_k_n, t_v_n, t_f_n, t_ptr_n
 
     def _readout(
         self, h_mv: torch.Tensor, mv_mask: torch.Tensor, s_sign: torch.Tensor, dual_mv: torch.Tensor, mm_slot: torch.Tensor
@@ -624,15 +939,15 @@ class M6Policy(nn.Module):
         e_cm, d_cv, ema_end, k_r, p_r, ptr_n, fill_n = self.edge_pipe.forward_seq(
             h[:, :, :C], dh[:, :, :C], h[:, :, C:], dh[:, :, C:], mv_slot, prior_slot, cv_mask, mm_slot, w_slot, state
         )
-        h_cv_o, h_mv_o = self._run_graph_blocks(
-            (h[:, :, :C] + d_cv).reshape(B * T, C, self.cfg.d_ch), h[:, :, C:].reshape(B * T, Ms, self.cfg.d_ch),
-            e_cm.reshape(B * T, C, Ms, self.cfg.d_edge), prior_slot[..., 2].reshape(B * T, C, Ms),
-            cv_mask.reshape(B * T, C), mm_slot.reshape(B * T, Ms), w_slot.reshape(B * T, Ms),
-            grad_ckpt=grad_ckpt,
+        h_cv_o, h_mv_o, t_k_n, t_v_n, t_f_n, t_ptr_n = self._run_graph_blocks_seq(
+            h[:, :, :C] + d_cv, h[:, :, C:], e_cm, prior_slot[..., 2], cv_mask, mm_slot, w_slot, state, grad_ckpt=grad_ckpt
         )
-        h_cv_o, h_mv_o = h_cv_o.reshape(B, T, C, self.cfg.d_ch), h_mv_o.reshape(B, T, Ms, self.cfg.d_ch)
         mu_p, ls_p, a_can, a_pub = self._readout(h_mv_o, mv_mask, s_sign, dual_mv, mm_slot)
-        st_n = M6State(h_n.reshape(B, N, self.cfg.d_ch).detach(), h[:, -1].float().detach(), ema_end.detach(), k_r.detach(), p_r.detach(), torch.ones(B, device=dev, dtype=torch.bool), ptr_n, fill_n, (state.step_count if state is not None else 0) + T)
+        st_n = M6State(
+            h_n.reshape(B, N, self.cfg.d_ch).detach(), h[:, -1].float().detach(), ema_end.detach(), k_r.detach(), p_r.detach(),
+            torch.ones(B, device=dev, dtype=torch.bool), ptr_n, fill_n, (state.step_count if state is not None else 0) + T,
+            t_k_n, t_v_n, t_f_n, t_ptr_n,
+        )
         out: dict[str, Any] = {"mu_phys": mu_p, "log_std_phys": ls_p, "a_can": a_can, "a_pub": a_pub, "state": st_n}
         if return_features:
             h_mv_can = _swap_mv_slots(h_mv_o, s_sign, -2)
@@ -662,9 +977,15 @@ class M6Policy(nn.Module):
         e_cm, d_cv, ema_n, k_r, p_r, ptr_n, fill_n = self.edge_pipe.forward_step(
             h[:, :C], dh[:, :C], h[:, C:], dh[:, C:], mv_slot, prior_slot, cv_mask, mm_slot, w_slot, st
         )
-        _, h_mv_o = self._run_graph_blocks(h[:, :C] + d_cv, h[:, C:], e_cm, prior_slot[..., 2], cv_mask, mm_slot, w_slot)
+        _, h_mv_o, t_k_n, t_v_n, t_f_n, t_ptr_n = self._run_graph_blocks_step(
+            h[:, :C] + d_cv, h[:, C:], e_cm, prior_slot[..., 2], cv_mask, mm_slot, w_slot, st
+        )
         mu_p, ls_p, a_can, a_pub = self._readout(h_mv_o, mv_mask, s_sign, dual_mv, mm_slot)
-        st_n = M6State(h_n.reshape(B, N, self.cfg.d_ch).detach(), h.float().detach(), ema_n.detach(), k_r.detach(), p_r.detach(), torch.ones(B, device=dev, dtype=torch.bool), ptr_n, fill_n, st.step_count + 1)
+        st_n = M6State(
+            h_n.reshape(B, N, self.cfg.d_ch).detach(), h.float().detach(), ema_n.detach(), k_r.detach(), p_r.detach(),
+            torch.ones(B, device=dev, dtype=torch.bool), ptr_n, fill_n, st.step_count + 1,
+            t_k_n, t_v_n, t_f_n, t_ptr_n,
+        )
         return {"mu_phys": mu_p, "log_std_phys": ls_p, "a_can": a_can, "a_pub": a_pub, "state": st_n}
 
     def export_deploy_state_dict(self) -> dict[str, torch.Tensor]:
@@ -835,6 +1156,6 @@ def compute_aux_physics_loss(
 __all__ = [
     "CF_M6", "FORBIDDEN_DEPLOY_KEY_FRAGMENTS", "LOG_STD_INIT_BIAS", "LOG_STD_MAX", "LOG_STD_MIN",
     "M6AuxPhysicsHeads", "M6Config", "M6ObsTracker", "M6Policy", "M6State", "M6_ARCH_VERSION", "M6_SIZES", "MF_M6",
-    "CoupledGraphBlock", "GaplessEdgePipeM6", "compute_aux_physics_loss", "export_deploy_state_dict",
+    "CausalTemporalAttn", "CoupledGraphBlock", "GaplessEdgePipeM6", "compute_aux_physics_loss", "export_deploy_state_dict",
     "extract_m6_step_features", "load_deploy_checkpoint", "m6_model_name", "m6_param_count", "save_deploy_checkpoint",
 ]

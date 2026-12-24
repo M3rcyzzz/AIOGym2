@@ -68,7 +68,7 @@ from hflash.core.types import (
     SimState,
 )
 from hflash.plants.prior import FAMILY_IDS
-from hflash.protocol.obs import PublicSpec, permute_action
+from hflash.protocol.obs import PublicSpec, permute_action, unpermute_action
 
 # Globally balanced Universal Pretrained APC mixture covering all 14 H-Flash physics families:
 # everyday industrial MIMO/SISO operation (~52%) + high-realism industrial pathologies (~48%,
@@ -771,6 +771,7 @@ class AdaptiveCausalOracleM2:
         self._unstab_u: Optional[torch.Tensor] = None
         self._prev_cap_on: Optional[torch.Tensor] = None
         self._cap_seen_mask: Optional[torch.Tensor] = None
+        self._prev_mm_mask: Optional[torch.Tensor] = None
         self._S_sh: Optional[torch.Tensor] = None
         self._Sdq_sh: Optional[torch.Tensor] = None
         self._yf: Optional[torch.Tensor] = None
@@ -819,6 +820,7 @@ class AdaptiveCausalOracleM2:
         self._unstab_u = unstab_u
         self._prev_cap_on = None
         self._cap_seen_mask = None
+        self._prev_mm_mask = None
         ms_vec = torch.where(unstab_u, torch.full_like(ms_vec, float(self.unstable_move_suppression)), ms_vec)
         self._is_nonlinear = bool(nl_u.any().item())
         self._eff_ms_vec = ms_vec
@@ -1452,6 +1454,13 @@ class AdaptiveCausalOracleM2:
             self._prev_cap_on = cap_sig
             if bool(cap_changed.any().item()):
                 unit_need_solve = unit_need_solve | cap_changed
+        mm_pub_t = mv_mask_pub.to(device=dev, dtype=batch.dtype)
+        mm_plant_b = (unpermute_action(mm_pub_t, batch.mv_perm) if batch.mv_perm is not None else mm_pub_t) > 0.5
+        if self._prev_mm_mask is not None and self._prev_mm_mask.shape == mm_plant_b.shape:
+            mm_changed = (mm_plant_b != self._prev_mm_mask).any(dim=-1)
+            if bool(mm_changed.any().item()):
+                unit_need_solve = unit_need_solve | mm_changed
+        self._prev_mm_mask = mm_plant_b.clone()
         if bool(unit_need_solve.any().item()):
             fz = fz if fz is not None else batch.freeze_at(k)
             c = fz.c
@@ -1479,7 +1488,7 @@ class AdaptiveCausalOracleM2:
                     )
             u_lo_rel = (ulo_eff - state.u) / slew
             u_hi_rel = (uhi_eff - state.u) / slew
-            mvm_eff = c["mvm"] * (~stick_mv).to(fz.dtype)
+            mvm_eff = c["mvm"] * (~stick_mv).to(fz.dtype) * mm_plant_b.to(fz.dtype)
 
             plan_new = torch.zeros((self._h_plan, batch.n, batch.nmv), dtype=state.u.dtype, device=dev)
             for s_i, (idx_g, slv_g) in enumerate(self._solvers):
@@ -1539,7 +1548,7 @@ class AdaptiveCausalOracleM2:
         off_vec = (int(k) - self._last_plan_k_vec).clamp(0, max_off)
         c = batch.c
         slew_eff = (c["slew"] * slew_mult).clamp_min(1e-12)
-        mvm_eff = c["mvm"] * (~stick_mv).to(batch.dtype)
+        mvm_eff = c["mvm"] * (~stick_mv).to(batch.dtype) * mm_plant_b.to(batch.dtype)
 
         u_now = self._plan_u[off_vec, ar_b]
         a_plant_0 = ((u_now - state.u) / slew_eff).clamp(-1.0, 1.0) * mvm_eff

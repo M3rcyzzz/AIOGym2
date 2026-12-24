@@ -56,6 +56,8 @@ _READOUT_MU_PFX = ("mu_head.3.",)
 _READOUT_LS_PFX = ("log_std_head.",)
 _ROUTING_MUON_TOKENS = ("edge_pipe.edge_proj.", "edge_pipe.axial_", "edge_pipe.pipe_edge_kern.", "edge_pipe.pipe_out.", ".edge_to_bias_")
 _ROUTING_ADAM_TOKENS = ("edge_pipe.k_cur.", "edge_pipe.k_dif.", "edge_pipe.decay_logits", "edge_pipe.cv_gate.", ".prior_bias_")
+_NON_QUIET_LINEAR_FAMILIES: frozenset[str] = frozenset(("multi_fault_stress", "safety_trip_unstable", "grade_transition"))
+PHASE1_QUIET_PROB: float = 0.16
 BLIND_START, BLIND_WEIGHT = 40, 0.5  # Unknown-sign MVs: PRBS + zero action labels for k_sim < 40, 0.5 weight for k_sim >= 40
 _SEQ_KEYS = ("cv_feat", "mv_feat", "pair_prior", "cv_mask", "mv_mask", "s_sign", "dual_mv")
 
@@ -191,11 +193,11 @@ class M6TrainConfig:
 
 
 def phase1_student_prob(step: int) -> float:
-    """Smooth DAgger `p_student`: 0 for 1..20 or every 3rd step, linear 0->0.65 over 21..140, hold 0.65."""
+    """Smooth DAgger `p_student`: 0 for 1..10 or every 4th step, linear 0->0.60 over 11..80, hold 0.60."""
     s = int(step)
-    if s <= 20 or (s % 3 == 0):
+    if s <= 10 or (s % 4 == 0):
         return 0.0
-    return (0.65 * float(s - 20) / 120.0) if s <= 140 else 0.65
+    return (0.60 * float(s - 10) / 70.0) if s <= 80 else 0.60
 
 
 def phase1_lr_at(step: int, total_steps: int, base_lr: float, warmup_steps: int = 10, min_ratio: float = 0.15) -> float:
@@ -293,7 +295,7 @@ def build_m6_optimizer(
         dict(params=adam_route_wd_ps, kind="adamw", lr=float(lr) * float(routing_lr_mult), lr_mult=float(routing_lr_mult), weight_decay=float(weight_decay), betas=(0.9, 0.95)),
         dict(params=adam_route_fanin_wd_ps, kind="adamw", lr=float(lr) * route_fanin_mult, lr_mult=route_fanin_mult, weight_decay=float(weight_decay), betas=(0.9, 0.95)),
         dict(params=adam_route_no_wd_ps, kind="adamw", lr=float(lr) * float(routing_lr_mult), lr_mult=float(routing_lr_mult), weight_decay=0.0, betas=(0.9, 0.95)),
-        dict(params=readout_mu_ps, kind="adamw", lr=float(lr), lr_mult=1.0, weight_decay=0.0, betas=(0.9, 0.95), is_readout=True),
+        dict(params=readout_mu_ps, kind="adamw", lr=float(lr) * 0.5, lr_mult=0.5, weight_decay=0.0, betas=(0.9, 0.95), is_readout=True),
         dict(params=readout_ls_ps, kind="adamw", lr=float(lr) * ls_lr_mult, lr_mult=ls_lr_mult, weight_decay=0.0, betas=(0.9, 0.95), is_readout=True),
     ]
     return MuonAdamW([g for g in groups if g["params"]], lr=float(lr))
@@ -317,7 +319,7 @@ def build_phase2_optimizer(policy: M6Policy, *, lr: float = 3e-5, weight_decay: 
     groups = [
         dict(params=wd_ps, lr=float(lr), lr_mult=1.0, weight_decay=float(weight_decay)),
         dict(params=no_wd_ps, lr=float(lr), lr_mult=1.0, weight_decay=0.0),
-        dict(params=readout_mu_ps, lr=float(lr), lr_mult=1.0, weight_decay=0.0, is_readout=True),
+        dict(params=readout_mu_ps, lr=float(lr) * 0.5, lr_mult=0.5, weight_decay=0.0, is_readout=True),
         dict(params=readout_ls_ps, lr=float(lr) * ls_lr_mult, lr_mult=ls_lr_mult, weight_decay=0.0, is_readout=True),
     ]
     return torch.optim.AdamW([g for g in groups if g["params"]], lr=float(lr), betas=(0.9, 0.99))
@@ -679,17 +681,25 @@ class M6Trainer:
     # ------------------------------------------------------------------
     # Phase 1: Causal Oracle + Edge Physics Aux Heads + Smooth DAgger
     # ------------------------------------------------------------------
+    def _sample_phase1_ticket(self, iter_idx: int) -> SearchTicket:
+        tkt = self.ticket_sampler(iter_idx, self.p1_ticket_cfg)
+        if self.ticket_sampler is sample_search_ticket and (not tkt.quiet):
+            h_q = _u64_float(_mix_hash(int(self.p1_ticket_cfg.seed), int(iter_idx), "m5_search_quiet_v1"))
+            if (h_q < PHASE1_QUIET_PROB) and (tkt.domain != "hflash_linear" or tkt.family not in _NON_QUIET_LINEAR_FAMILIES):
+                tkt = SearchTicket(**{**asdict(tkt), "quiet": True})
+        return tkt
+
     @torch.no_grad()
     def phase1_collect(
         self, step_idx: int, p_student: float, prefetcher: Optional[SearchBatchPrefetcher] = None
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         cfg, dev, t_ctrl = self.cfg, self.device, int(self.cfg.episode_steps)
-        fp64 = dev.type != "cuda"
+        fp64 = dev.type == "cpu"
         was_train = self.policy.training
         self.policy.eval()
 
         t0 = time.perf_counter()
-        tkt = self.ticket_sampler(step_idx - 1, self.p1_ticket_cfg)
+        tkt = self._sample_phase1_ticket(step_idx - 1)
         batch, state, _ = (
             prefetcher.get(tkt, device=dev)
             if (prefetcher is not None and self.batch_builder is build_batch_for_search_ticket)
@@ -710,7 +720,8 @@ class M6Trainer:
         need_stu = bool(is_stu_u.any().item())
         stu_blind_prbs_u = (torch.rand(B, generator=gen) < 0.5).to(dev) if (unpaired and need_stu) else torch.zeros(B, device=dev, dtype=torch.bool)
 
-        oracle = AdaptiveCausalOracleM2(horizon=int(cfg.oracle_horizon), replan_every=int(cfg.oracle_replan_every), fast_linear_kernels=True)
+        replan_eff = 1 if need_stu else int(cfg.oracle_replan_every)
+        oracle = AdaptiveCausalOracleM2(horizon=int(cfg.oracle_horizon), replan_every=replan_eff, fast_linear_kernels=True)
         oracle.reset(batch)
         obs_tr: Optional[M6ObsTracker] = None
         pol_st: Optional[M6State] = None
@@ -770,7 +781,13 @@ class M6Trainer:
                 a_o_plan = torch.zeros((B, M, 5), device=dev, dtype=torch.float32)
                 auth_t, _ = compute_public_write_auth_and_clip(obs_t, a_o_pub, device=dev, unbatched=False, use_fp64=fp64)
             else:
-                a_oc_r, a_op_r = oracle.query(batch, state, k_sim, s_sign, mm)
+                mv_conf_raw = obs_t.get("mv_confirmed")
+                mv_conf_t = (
+                    (mv_conf_raw.to(dev) > 0.5) if isinstance(mv_conf_raw, torch.Tensor)
+                    else (torch.as_tensor(mv_conf_raw, device=dev) > 0.5)
+                ) if mv_conf_raw is not None else torch.ones((B, M), device=dev, dtype=torch.bool)
+                mm_oracle = mm * mv_conf_t.float() * (~outer_pi_bm).float()
+                a_oc_r, a_op_r = oracle.query(batch, state, k_sim, s_sign, mm_oracle)
                 a_pub_r = (a_oc_r.to(dev) * s_sign).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0).masked_fill(outer_pi_bm, 0.0)
                 auth_t, a_o_pub = compute_public_write_auth_and_clip(obs_t, a_pub_r, device=dev, unbatched=False, use_fp64=fp64)
                 a_o_pub = a_o_pub.masked_fill(outer_pi_bm, 0.0)
@@ -794,7 +811,11 @@ class M6Trainer:
                 with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
                     out_s = self.policy.step(*feats[:7], pol_st)
                 pol_st = out_s["state"]
-                _, a_stu = compute_public_write_auth_and_clip(obs_t, out_s["a_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0), device=dev, unbatched=False, use_fp64=fp64)
+                _, a_stu = compute_public_write_auth_and_clip(
+                    obs_t, out_s["a_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0).masked_fill(outer_pi_bm, 0.0),
+                    device=dev, unbatched=False, use_fp64=fp64,
+                )
+                a_stu = a_stu.masked_fill(outer_pi_bm, 0.0)
             else:
                 a_stu = a_o_pub
 
@@ -814,8 +835,10 @@ class M6Trainer:
             if unpaired and k_sim < BLIND_START and need_stu:
                 b_noise = torch.randn((B, M), generator=gen, dtype=torch.float32).to(dev)
                 _, a_stu_probe = compute_public_write_auth_and_clip(
-                    obs_t, (a_stu + 0.22 * b_noise).clamp(-1.0, 1.0), device=dev, unbatched=False, use_fp64=fp64
+                    obs_t, (a_stu + 0.22 * b_noise).clamp(-1.0, 1.0).masked_fill(outer_pi_bm, 0.0),
+                    device=dev, unbatched=False, use_fp64=fp64,
                 )
+                a_stu_probe = a_stu_probe.masked_fill(outer_pi_bm, 0.0)
                 a_stu_exec = torch.where(stu_blind_prbs_u[:, None], a_orc, a_stu_probe)
             else:
                 a_stu_exec = a_stu
@@ -918,12 +941,13 @@ class M6Trainer:
                 if mu_c.numel() > 0:
                     mu_abs_max = max(mu_abs_max, float(mu_c.detach().abs().max().item()))
                 am_s = am.float().sum()
-                am_f = am.float() * torch.where(traj["dir_known"][sl].to(dev)[:, None, :], 1.0, BLIND_WEIGHT)
+                quiet_w = torch.where(ora.abs() < 0.02, 1.5, 1.0)
+                am_f = am.float() * torch.where(traj["dir_known"][sl].to(dev)[:, None, :], 1.0, BLIND_WEIGHT) * quiet_w
                 if float(am_s.item()) > 0.5:
-                    l_pi = (F.smooth_l1_loss(a_can, ora.float(), beta=0.10, reduction="none") * am_f).sum() / am_s
+                    l_pi = (F.smooth_l1_loss(a_can, ora.float(), beta=0.03, reduction="none") * am_f).sum() / am_s
                     l_rail = 1e-3 * ((mu_c.abs() - 3.0).clamp_min(0.0).pow(2) * am_f).sum() / am_s
                     with torch.no_grad():
-                        l_z = (F.smooth_l1_loss(torch.zeros_like(ora), ora.float(), beta=0.10, reduction="none") * am_f).sum() / am_s
+                        l_z = (F.smooth_l1_loss(torch.zeros_like(ora), ora.float(), beta=0.03, reduction="none") * am_f).sum() / am_s
                         big = am & (ora.abs() > 0.05)
                         if bool(big.any().item()):
                             agree_s += float(((a_can * ora) > 0)[big].float().sum().item())
@@ -981,7 +1005,7 @@ class M6Trainer:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         assert self.aux_heads is None and self.anchor_policy is not None
         cfg, dev, G, H = self.cfg, self.device, int(self.cfg.phase2_groups), int(self.cfg.phase2_horizon)
-        fp64 = dev.type != "cuda"
+        fp64 = dev.type == "cpu"
         was_train = self.policy.training
         self.policy.eval()
 
@@ -1259,7 +1283,7 @@ class M6Trainer:
                         if nxt > target_end:
                             break
                         if (cfg.stage == "phase1") or (cfg.stage == "all" and nxt <= p1_end):
-                            prefetcher.submit(self.ticket_sampler(nxt - 1, self.p1_ticket_cfg), steps=int(cfg.episode_steps))
+                            prefetcher.submit(self._sample_phase1_ticket(nxt - 1), steps=int(cfg.episode_steps))
                         else:
                             tk2 = self.phase2_ticket_sampler((nxt - p1_end - 1) if cfg.stage == "all" else (nxt - 1), cfg)
                             prefetcher.submit(SearchTicket(**{**asdict(tk2), "prehistory_steps": 0}), steps=int(tk2.prehistory_steps) + int(cfg.phase2_horizon))

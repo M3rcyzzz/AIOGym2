@@ -243,7 +243,7 @@ def test_build_m6_optimizer_four_disjoint_groups_and_up_readout_scaling(size_nam
             assert g["kind"] == "adamw" and g["weight_decay"] == 0.0 and not g.get("is_readout")
         elif name.startswith("mu_head.3."):
             assert g["kind"] == "adamw" and g.get("is_readout") is True
-            assert g["lr_mult"] == pytest.approx(1.0) and g["weight_decay"] == 0.0
+            assert g["lr_mult"] == pytest.approx(0.5) and g["weight_decay"] == 0.0
         elif name.startswith("log_std_head."):
             assert g["kind"] == "adamw" and g.get("is_readout") is True
             assert g["lr_mult"] == pytest.approx(exp_ls_mult) and g["weight_decay"] == 0.0
@@ -297,7 +297,7 @@ def test_build_m6_optimizer_four_disjoint_groups_and_up_readout_scaling(size_nam
     for name, p in pol.named_parameters():
         g = p2_by_pid[id(p)]
         if name.startswith("mu_head.3."):
-            assert g.get("is_readout") is True and g["lr_mult"] == pytest.approx(1.0) and g["weight_decay"] == 0.0
+            assert g.get("is_readout") is True and g["lr_mult"] == pytest.approx(0.5) and g["weight_decay"] == 0.0
         elif name.startswith("log_std_head."):
             assert g.get("is_readout") is True and g["lr_mult"] == pytest.approx(exp_ls_mult) and g["weight_decay"] == 0.0
         assert g["lr"] == pytest.approx(p2_lr * g["lr_mult"])
@@ -307,16 +307,16 @@ def test_build_m6_optimizer_four_disjoint_groups_and_up_readout_scaling(size_nam
 # 3. Smooth DAgger Schedule, RLOO Math & Phase 1 Art. 3 / Outer-PI Mask Gates
 # ==============================================================================
 def test_smooth_dagger_schedule_and_rloo_math() -> None:
-    for s in range(1, 21):
+    for s in range(1, 11):
         assert phase1_student_prob(s) == 0.0
-    assert phase1_student_prob(21) == 0.0  # every 3rd step forces fresh pure Oracle
-    assert math.isclose(phase1_student_prob(22), 0.65 * 2.0 / 120.0, rel_tol=1e-9)
-    assert phase1_student_prob(24) == 0.0
-    assert math.isclose(phase1_student_prob(80), 0.65 * 60.0 / 120.0, rel_tol=1e-9)
-    assert math.isclose(phase1_student_prob(140), 0.65, rel_tol=1e-9)
-    assert phase1_student_prob(141) == 0.0
-    assert math.isclose(phase1_student_prob(199), 0.65, rel_tol=1e-9)
-    assert phase1_student_prob(201) == 0.0
+    assert math.isclose(phase1_student_prob(11), 0.60 * 1.0 / 70.0, rel_tol=1e-9)
+    assert phase1_student_prob(12) == 0.0  # every 4th step forces fresh pure Oracle
+    assert math.isclose(phase1_student_prob(45), 0.60 * 35.0 / 70.0, rel_tol=1e-9)
+    assert math.isclose(phase1_student_prob(79), 0.60 * 69.0 / 70.0, rel_tol=1e-9)
+    assert phase1_student_prob(80) == 0.0  # 80 % 4 == 0
+    assert math.isclose(phase1_student_prob(81), 0.60, rel_tol=1e-9)
+    assert math.isclose(phase1_student_prob(199), 0.60, rel_tol=1e-9)
+    assert phase1_student_prob(200) == 0.0
 
     # RLOO advantages: exact LOO baseline, zero-spread zeroing, dead masking, [-5, 5] clipping
     # Unit 0: 2 forks with different costs; Unit 1: 2 identical forks (zero spread -> adv == 0)
@@ -699,7 +699,7 @@ def test_m6_end_to_end_two_phase_resume_deploy_and_train_status(
     assert math.isfinite(res3["last_metrics"]["loss_total"])
     # Phase 2 updates MUST keep the exact μP readout lr_mult relative to base LR
     p2_ls_mult = min(1.0, 256.0 / float(t3.m6_cfg.d_ch))
-    assert t3.optimizer.param_groups[2]["lr"] == pytest.approx(res3["last_metrics"]["lr"] * 1.0)
+    assert t3.optimizer.param_groups[2]["lr"] == pytest.approx(res3["last_metrics"]["lr"] * 0.5)
     assert t3.optimizer.param_groups[3]["lr"] == pytest.approx(res3["last_metrics"]["lr"] * p2_ls_mult)
     captured_out = capsys.readouterr().out
     assert "mu=" in captured_out and "ticks=" in captured_out
@@ -1039,3 +1039,90 @@ def test_phase1_student_only_skips_hold_gate_and_logs_nan_tbh(
     rows = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     assert len(rows) == 1 and rows[0]["tbh"] is None
     json.dumps(rows[0], allow_nan=False)
+
+
+# ==============================================================================
+# 8. V3 Fixes: Student `replan_every=1`, 16% Quiet Override, Quiet Weight & Wiring Oracle
+# ==============================================================================
+def test_m6_v3_replan_quiet_override_quiet_weight_and_wiring_oracle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import aio.m6.trainer as m6_tr
+    from aio.m4.dev_diag_720 import build_dev_diag_batch
+    from aio.m4.m5_controller import compute_public_write_auth_and_clip
+    from aio.m2_env import AdaptiveCausalOracleM2
+    from hflash.core.step import reset as hflash_reset
+
+    cfg = M6TrainConfig(
+        size="small", out_dir=str(tmp_path / "m6_v3_checks"), seed=6051, device="cpu", bf16=False,
+        stage="phase1", phase1_iters=2, phase2_iters=0, phase1_batch_size=2,
+        episode_steps=12, max_prehistory=0, updates_per_iter=1, update_micro_batch=2,
+        oracle_replan_every=2, oracle_horizon=32, eval_every=0, full_eval_steps=(), save_every=0,
+        env_workers=0, resume="",
+    )
+
+    # A. Default Phase 1 ticket sampler boosts quiet fraction to ~16% on compatible families
+    tr_def = M6Trainer(cfg)
+    tkts = [tr_def._sample_phase1_ticket(i) for i in range(400)]
+    non_quiet_fams = {"multi_fault_stress", "safety_trip_unstable", "grade_transition"}
+    compat = [t for t in tkts if t.domain != "hflash_linear" or t.family not in non_quiet_fams]
+    incompat = [t for t in tkts if t.domain == "hflash_linear" and t.family in non_quiet_fams]
+    assert all(not t.quiet for t in incompat), "Incompatible linear families MUST stay non-quiet"
+    q_frac = sum(1 for t in compat if t.quiet) / float(len(compat))
+    assert 0.11 <= q_frac <= 0.22, f"Expected ~16% quiet fraction on compatible families, got {q_frac:.3f}"
+
+    # B. `replan_every=1` when `need_stu=True`, `replan_every=cfg.oracle_replan_every` when `need_stu=False`
+    seen_replans: list[int] = []
+    orig_orc_cls = m6_tr.AdaptiveCausalOracleM2
+
+    def _spy_orc(*args: Any, **kwargs: Any) -> Any:
+        seen_replans.append(int(kwargs.get("replan_every", 2)))
+        return orig_orc_cls(*args, **kwargs)
+
+    monkeypatch.setattr(m6_tr, "AdaptiveCausalOracleM2", _spy_orc)
+    tr_rep = M6Trainer(
+        cfg,
+        ticket_sampler=lambda idx, _tc: _fast_linear_ticket(idx, prior_mode="full", prehistory_steps=0, batch_size=2),
+    )
+    tr_rep.phase1_collect(1, p_student=0.0)
+    tr_rep.phase1_collect(2, p_student=1.0)
+    assert seen_replans == [2, 1], f"Expected replan_every=[2, 1] for p_student=[0.0, 1.0], got {seen_replans}"
+    monkeypatch.setattr(m6_tr, "AdaptiveCausalOracleM2", orig_orc_cls)
+
+    # C. `phase1_update` applies 1.5x weight on quiet ticks (|ora| < 0.02)
+    traj_q, _ = tr_rep.phase1_collect(1, p_student=0.0)
+    with torch.no_grad():
+        tr_rep.policy.mu_head[3].weight.zero_()
+        tr_rep.policy.mu_head[3].bias.fill_(0.1)  # constant a_can = tanh(0.1)
+    traj_zero_ora = {**traj_q, "oracle_a_can": torch.zeros_like(traj_q["oracle_a_can"]), "dir_known": torch.ones_like(traj_q["dir_known"])}
+    tr_rep.recent_ring.clear()
+    tr_rep.recent_ring.append(traj_zero_ora)
+    upd_q = tr_rep.phase1_update(lr_now=0.0)
+    expected_l_pi = 1.5 * float(torch.nn.functional.smooth_l1_loss(torch.tensor(math.tanh(0.1)), torch.tensor(0.0), beta=0.03).item())
+    assert upd_q["loss_pi"] == pytest.approx(expected_l_pi, rel=1e-4)
+
+    # D. Wiring-aware `OracleM2` with `mm_oracle = mm * mv_confirmed * (~outer_pi_bm)` beats Hold on `u=13 (built_in_sp)`!
+    b_wn = build_dev_diag_batch("dev-wired-normal-12x5", n_scale=1.0, steps=192, device="cpu")
+    u13 = b_wn.select_units(torch.tensor([13]))
+    st0 = hflash_reset(u13, calm=False)
+    opi13 = compute_outer_pi_sp_mask(u13, device="cpu")
+    sth = st0.clone()
+    h_loss = 0.0
+    for k in range(192):
+        sth, oh = hflash_step(u13, sth, torch.zeros(1, 5), k, guard_mode="fixed", unpermute=True)
+        h_loss += float(oh.loss.item())
+    orc13 = AdaptiveCausalOracleM2(horizon=80, replan_every=2, fast_linear_kernels=True)
+    orc13.reset(u13)
+    sto = st0.clone()
+    o_loss = 0.0
+    for k in range(192):
+        obs_k = hflash_observe(u13, sto, k, units="normalized")
+        mm_k = obs_k["mv_mask"].float()
+        ss_k = torch.where(obs_k["gain_sign"].abs() > 0.5, obs_k["gain_sign"].sign(), torch.ones_like(mm_k))
+        mc_k = (obs_k["mv_confirmed"] > 0.5).float()
+        a_oc, _ = orc13.query(u13, sto, k, ss_k, mm_k * mc_k * (~opi13).float())
+        _, a_ex = compute_public_write_auth_and_clip(obs_k, (a_oc * ss_k).clamp(-1, 1).masked_fill(opi13, 0.0), device=torch.device("cpu"), unbatched=False, use_fp64=True)
+        sto, oo = hflash_step(u13, sto, a_ex.masked_fill(opi13, 0.0), k, guard_mode="fixed", unpermute=True)
+        o_loss += float(oo.loss.item())
+    assert o_loss < 0.90 * h_loss, f"Wiring-aware OracleM2 MUST beat Hold cleanly on built_in_sp u=13: {o_loss:.2f} vs Hold {h_loss:.2f}"
+

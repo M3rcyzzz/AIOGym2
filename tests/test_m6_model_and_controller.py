@@ -60,6 +60,7 @@ def _make_fast_policy(seed: int = 7, *, activate_zero_inits: bool = True) -> M6P
     pol = M6Policy(cfg)
     if activate_zero_inits:
         with torch.no_grad():
+            pol.edge_pipe.axial_mix[-1].weight.normal_(0.0, 0.05)
             pol.edge_pipe.pipe_out[-1].weight.normal_(0.0, 0.05)
             pol.edge_pipe.pipe_out[-1].bias.normal_(0.0, 0.02)
             for blk in pol.blocks:
@@ -103,9 +104,15 @@ def test_m6_flagship_up_readout_init_scale_invariance() -> None:
     assert pol.mu_head[0].bias is None
     assert tuple(pol.mu_head[3].weight.shape) == (1, 256)
     assert float(pol.mu_head[0].weight.std().item()) == pytest.approx(1.0 / math.sqrt(float(d_ch)), rel=0.10)
-    assert float(pol.mu_head[3].weight.std().item()) == pytest.approx(0.02, rel=0.20)
-    assert float(pol.mu_head[3].weight.norm().item()) == pytest.approx(0.02 * math.sqrt(256.0), rel=0.20)
+    assert float(pol.mu_head[3].weight.std().item()) == pytest.approx(0.02 / math.sqrt(256.0), rel=0.20)
+    assert float(pol.mu_head[3].weight.norm().item()) == pytest.approx(0.02, rel=0.20)
     assert float(pol.mu_head[3].bias.abs().max().item()) == 0.0
+
+    # Zero-init axial_mix identity residual, interleaved temporal layers (1,3,5,7), GQA n_kv_heads=6
+    assert float(pol.edge_pipe.axial_mix[-1].weight.abs().max().item()) == 0.0
+    assert float(pol.edge_pipe.axial_mix[-1].bias.abs().max().item()) == 0.0
+    assert pol.cfg.use_temporal is True and pol.cfg.n_temp_layers == 4 and pol.cfg.n_kv_heads == 6
+    assert [blk.temp_attn is not None for blk in pol.blocks] == [False, True, False, True, False, True, False, True]
 
     # Scaled gru_out init & log_std_head init
     expected_gru_out_std = 0.02 / math.sqrt(float(d_ch) / 256.0)
@@ -123,7 +130,7 @@ def test_m6_flagship_up_readout_init_scale_invariance() -> None:
         g = torch.Generator().manual_seed(6002)
         h_rand = pol.final_norm(torch.randn(128, d_ch, generator=g))
         mu_rms_direct = float(pol.mu_head(h_rand).pow(2).mean().sqrt().item())
-        assert 0.01 < mu_rms_direct < 0.30
+        assert 0.002 < mu_rms_direct < 0.04
 
         B, C, M = 2, 4, 4
         cv_f = torch.randn(B, C, CF_M6, generator=g)
@@ -134,7 +141,7 @@ def test_m6_flagship_up_readout_init_scale_invariance() -> None:
         dual_mv = torch.zeros(B, M, dtype=torch.bool)
         out = pol.step(cv_f, mv_f, pair_prior, cm, mm, s_sign, dual_mv)
         mu_rms_step = float(out["mu_phys"].pow(2).mean().sqrt().item())
-        assert mu_rms_step < 0.30
+        assert mu_rms_step <= 0.04
     del pol
 
 
@@ -262,21 +269,40 @@ def test_m6_bit_exact_forward_seq_equals_step(shape_cm: tuple[int, int], mode: s
         assert float(st_rst.gru_h[0].abs().max().item()) == 0.0
         assert not bool(st_rst.has_prev[0].item()) and bool(st_rst.has_prev[1].item())
         assert torch.equal(st_rst.edge_ema[1], o1["state"].edge_ema[1])
+        assert st_rst.t_k_ring is not None and st_rst.t_filled is not None
+        assert float(st_rst.t_k_ring[0].abs().max().item()) == 0.0
+        assert int(st_rst.t_filled[0].item()) == 0 and int(st_rst.t_filled[1].item()) == t_split
+
+        # Continuation parity AFTER per-row reset_state_rows (row 0 reset, row 1 intact)!
+        o_rst_seq = pol.forward_seq(
+            cv_f[:, t_split:], mv_f[:, t_split:], pair_prior[:, t_split:],
+            cm[:, t_split:], mm[:, t_split:], s_sign[:, t_split:], dual_mv[:, t_split:], state=st_rst,
+        )
+        st_rs = st_rst
+        rs_steps = []
+        for t in range(t_split, T):
+            so = pol.step(cv_f[:, t], mv_f[:, t], pair_prior[:, t], cm[:, t], mm[:, t], s_sign[:, t], dual_mv[:, t], st_rs)
+            st_rs = so["state"]
+            rs_steps.append(so["a_pub"])
+        diff_rst = float((o_rst_seq["a_pub"] - torch.stack(rs_steps, dim=1)).abs().max().item())
+        assert diff_rst < 1e-4, f"post-reset seq==step mismatch: {diff_rst:.2e}"
 
 
 def test_m6_full_15bin_wraparound_and_multichunk_ema_parity() -> None:
-    """Exercise all 15 gapless lag bins (1..128), ring-buffer wraparound (T=140 > 128), and multi-chunk EMA."""
+    """Exercise 15 gapless lag bins + RoPE temporal KV-cache ring wraparound (T=160 > W=128) & multi-chunk."""
     torch.manual_seed(19)
-    cfg = M6Config(size="custom", d_ch=64, d_edge=16, n_layers=2, n_heads=1, d_ff=128, max_lag=128)
+    cfg = M6Config(size="custom", d_ch=128, d_edge=16, n_layers=4, n_heads=2, d_ff=256, max_lag=128, temp_window=128)
     pol = M6Policy(cfg).eval()
     assert pol.edge_pipe.n_bins == 15 and pol.edge_pipe.max_lag == 128
+    assert pol.cfg.n_temp_layers == 2 and pol.cfg.temp_window == 128
     with torch.no_grad():
+        pol.edge_pipe.axial_mix[-1].weight.normal_(0.0, 0.05)
         pol.edge_pipe.pipe_out[-1].weight.normal_(0.0, 0.05)
         for blk in pol.blocks:
             blk.edge_to_bias_c2m.weight.normal_(0.0, 0.05)
             blk.edge_to_bias_m2c.weight.normal_(0.0, 0.05)
 
-    B, T, C, M = 1, 140, 4, 2
+    B, T, C, M = 1, 160, 4, 2
     g = torch.Generator().manual_seed(202)
     cv_f = torch.randn(B, T, C, CF_M6, generator=g)
     mv_f = torch.randn(B, T, M, MF_M6, generator=g)
@@ -295,8 +321,15 @@ def test_m6_full_15bin_wraparound_and_multichunk_ema_parity() -> None:
             st = so["state"]
             step_pub.append(so["a_pub"])
         diff = float((seq_out["a_pub"] - torch.stack(step_pub, dim=1)).abs().max().item())
-        assert diff < 1e-4, f"15-bin T=140 wraparound seq==step diff={diff:.3e} >= 1e-4"
+        assert diff < 1e-4, f"15-bin + RoPE T=160 > W=128 wraparound seq==step diff={diff:.3e} >= 1e-4"
         assert st.filled == 128 and st.step_count == T
+        assert st.t_filled is not None and int(st.t_filled[0].item()) == 128
+
+        # Multi-chunk forward_seq continuation across wraparound boundary (90 + 70 = 160 > 128)!
+        c1 = pol.forward_seq(cv_f[:, :90], mv_f[:, :90], pair_prior[:, :90], cm[:, :90], mm[:, :90], s_sign[:, :90], dual_mv[:, :90])
+        c2 = pol.forward_seq(cv_f[:, 90:], mv_f[:, 90:], pair_prior[:, 90:], cm[:, 90:], mm[:, 90:], s_sign[:, 90:], dual_mv[:, 90:], state=c1["state"])
+        diff_c = float((c2["a_pub"] - seq_out["a_pub"][:, 90:]).abs().max().item())
+        assert diff_c < 1e-4, f"T=160 multi-chunk wraparound seq diff={diff_c:.3e} >= 1e-4"
 
 
 # ==============================================================================
@@ -689,3 +722,70 @@ def test_m6_aux_physics_heads_forward_and_loss_gradients() -> None:
     for name, p in list(pol.named_parameters()) + list(aux.named_parameters()):
         assert p.grad is not None, f"Missing gradient on {name}"
         assert torch.isfinite(p.grad).all(), f"Non-finite gradient on {name}"
+
+
+# ==============================================================================
+# 8. V3 Scale-Invariance (12x5 / 24x10 / 48x20) & `use_temporal=False` Toggle
+# ==============================================================================
+def test_m6_v3_scale_invariance_and_temporal_toggle() -> None:
+    import hflash
+    from aio.m6.model import _expand_m6_dual_slots
+
+    # Clean `use_temporal=False` toggle for backward-compatible differentiation
+    cfg_not = M6Config(size="small", use_temporal=False)
+    pol_not = M6Policy(cfg_not).eval()
+    assert cfg_not.n_temp_layers == 0 and all(blk.temp_attn is None for blk in pol_not.blocks)
+    st_not = pol_not.init_state(2, 4, 4, "cpu")
+    assert st_not.t_k_ring is None and st_not.t_v_ring is None and st_not.t_filled is None
+
+    torch.manual_seed(6001)
+    pol = M6Policy(M6Config(size="small")).eval()
+    stats: dict[str, tuple[float, float, float, float]] = {}
+    for shape_str in ("12x5", "24x10", "48x20"):
+        b = hflash.build(2, seed=6001, dims=shape_str, family="standard_v2", device="cpu", permute_slots=True)
+        st = reset(b, calm=False)
+        obs = observe(b, st, 0, units="normalized")
+        cv_f, mv_f, pair_prior, cm, mm, s_sign, dual_mv, _ = extract_m6_step_features(obs, None, units="normalized")
+        B, C, _ = cv_f.shape
+        M = mv_f.shape[1]
+        Ms = 2 * M
+        with torch.no_grad():
+            mv_slot, prior_slot, mm_slot, w_slot = _expand_m6_dual_slots(mv_f, pair_prior, mm, dual_mv, s_sign)
+            x0, on = pol._embed_nodes(cv_f, mv_slot, cm, mm_slot)
+            ep = pol.edge_pipe
+            pm = (cm[..., :, None] * mm_slot[..., None, :])[..., None]
+            ema0 = torch.zeros(B, C, Ms, ep.c_ema)
+            e_cm0 = ep.edge_proj(torch.cat((ema0, prior_slot), dim=-1)) * pm
+            inv_c = cm.sum(dim=-1).clamp_min(1.0).reciprocal()[..., None, None, None]
+            inv_m = w_slot.sum(dim=-1).clamp_min(1.0).reciprocal()[..., None, None, None]
+            e_cv_ctx = (e_cm0 * cm[..., :, None, None]).sum(dim=-3, keepdim=True) * inv_c
+            e_mv_ctx = (e_cm0 * w_slot[..., None, :, None]).sum(dim=-2, keepdim=True) * inv_m
+            act_e = pm.squeeze(-1) > 0.5
+            s0 = float(e_cm0[act_e].pow(2).mean().item())
+            sc = float(e_cv_ctx.expand_as(e_cm0)[act_e].pow(2).mean().item())
+            sm = float(e_mv_ctx.expand_as(e_cm0)[act_e].pow(2).mean().item())
+            self_share = 100.0 * s0 / max(1e-12, s0 + sc + sm)
+
+            m_bins = torch.randn(B, Ms, ep.d_pipe, generator=torch.Generator().manual_seed(7))
+            e_cm, _ = ep._finish_edge_pipe(ema0, prior_slot, m_bins, cm, mm_slot, w_slot, torch.float32)
+            w_kern = ep.pipe_edge_kern(ep.pipe_edge_norm(e_cm)) * pm
+            pipe_raw = torch.einsum("...ijd,...jd->...id", w_kern, m_bins * w_slot[..., None]) * inv_m[..., 0]
+            pipe_rms = float(pipe_raw[cm > 0.5].pow(2).mean().sqrt().item())
+
+            blk = pol.blocks[0]
+            _, _, ic, im, _ = pol._graph_aux_inputs(cm, mm_slot, w_slot, torch.float32)
+            en = blk.norm_edge(e_cm)
+            xb = blk.norm_bi(x0)
+            msg_c2m = torch.einsum("ncmd,ncd->nmd", en, blk.v_cv_proj(xb[:, :C]) * cm[..., None]) * ic
+            msg_m2c = torch.einsum("ncmd,nmd->ncd", en, blk.v_mv_proj(xb[:, C:]) * w_slot[..., None]) * im
+            c2m_rms = float(msg_c2m[mm_slot > 0.5].pow(2).mean().sqrt().item())
+            m2c_rms = float(msg_m2c[cm > 0.5].pow(2).mean().sqrt().item())
+            stats[shape_str] = (self_share, c2m_rms, m2c_rms, pipe_rms)
+
+    for sh, (ss, _, _, _) in stats.items():
+        assert 30.0 <= ss <= 42.0, f"{sh}: self-edge share {ss:.1f}% outside [30%, 42%]"
+    for idx, label in ((1, "msg_c2m"), (2, "msg_m2c")):
+        vals = [stats[sh][idx] for sh in ("12x5", "24x10", "48x20")]
+        assert max(vals) / max(min(vals), 1e-8) < 1.25, f"{label} drifted across sizes: {vals}"
+    assert stats["48x20"][3] <= 1.25 * stats["12x5"][3], f"pipe_raw blew up on 48x20: {stats}"
+
