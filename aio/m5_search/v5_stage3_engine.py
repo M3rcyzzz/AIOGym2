@@ -87,7 +87,14 @@ from aio.m4.obs_v2 import (
     init_obs_v2_state,
 )
 from aio.m4.rl_v5 import update_ema
+from aio.m5_search.disagreement_roots import (
+    DisagreementRootConfig,
+    DisagreementRootScorer,
+    ROOT_SOURCE_DISAGREEMENT,
+    ROOT_SOURCE_RANDOM_FLOOR,
+)
 from aio.m5_search.engine import (
+    SearchBatchPrefetcher,
     SearchDistillConfig,
     SearchTicket,
     build_batch_for_search_ticket,
@@ -116,6 +123,8 @@ from aio.m5_search.teacher_bank import (
     TeacherKind,
     compute_art3_identifiable_mask,
     compute_obs_clean_mask,
+    splitmix64_float,
+    splitmix64_key,
 )
 from hflash.core.step import observe as hflash_observe
 from hflash.core.step import step as hflash_step
@@ -364,6 +373,10 @@ class V5Stage3Config:
     oracle_prob: float = 0.50
     fault_static_mpc_prob: float = 0.20
     oracle_replan_every: int = 2
+    compile_omniplan_step: bool = False
+    fast_fp32_clip: bool = False
+    env_prefetch: bool = False
+    env_workers: int = 2
     alpha_max: float = 0.25
     kickstart_huber_beta: float = 0.08
     probe_every: int = 4
@@ -381,6 +394,10 @@ class V5Stage3Config:
     handback_search_candidates: int = 12
     handback_search_horizon: int = 48
     handback_search_huber_beta: float = 0.08
+    handback_random_floor_frac: float = 0.20
+    handback_refractory_ticks: int = 16
+    handback_enable_qgap_screen: bool = True
+    stage3b_disable_handback_search: bool = False
 
     # On-Policy PPO + Privileged Critic + AuxSysID Hyperparameters
     use_critic: bool = True
@@ -425,6 +442,7 @@ class V5Stage3Config:
     eval_n_scale: float = 0.5
     eval_suites: tuple[str, ...] = DEV_DIAG_SUITE_ORDER
     full_eval_every: int = 100
+    full_eval_milestones: tuple[int, ...] = ()
     full_eval_steps: int = 720
     full_eval_n_scale: float = 1.0
     final_full_eval: bool = False
@@ -470,6 +488,17 @@ class V5Stage3Config:
             )
         if int(self.step_offset) < 0:
             raise ValueError(f"step_offset must be >= 0, got {self.step_offset!r}")
+        if int(self.env_workers) < 1:
+            raise ValueError(f"env_workers must be >= 1, got {self.env_workers!r}")
+        if not (0.0 <= float(self.handback_random_floor_frac) <= 1.0):
+            raise ValueError(
+                f"handback_random_floor_frac must be in [0, 1], got {self.handback_random_floor_frac!r}"
+            )
+        if int(self.handback_refractory_ticks) < 0:
+            raise ValueError(
+                f"handback_refractory_ticks must be >= 0, got {self.handback_refractory_ticks!r}"
+            )
+        self.full_eval_milestones = tuple(sorted({int(m) for m in self.full_eval_milestones if int(m) > 0}))
 
     @property
     def total_iters(self) -> int:
@@ -611,6 +640,7 @@ class V5Stage3Config:
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["eval_suites"] = list(self.eval_suites)
+        d["full_eval_milestones"] = list(self.full_eval_milestones)
         d["iters"] = int(self.total_planned_steps)
         d["stage3b_start_iter"] = self.effective_stage3b_start_iter
         return d
@@ -725,12 +755,26 @@ class V5Stage3Engine:
                 omniplan_dir=cfg.omniplan_dir,
                 device=self.device,
                 use_bf16=self.use_bf16,
+                compile_omniplan_step=bool(cfg.compile_omniplan_step),
+                fast_fp32_clip=bool(cfg.fast_fp32_clip),
                 seed=int(cfg.seed),
                 oracle_prob=float(cfg.oracle_prob),
                 allow_partial_oracle=bool(cfg.allow_partial_oracle),
                 fault_static_mpc_prob=float(cfg.fault_static_mpc_prob),
                 oracle_replan_every=int(cfg.oracle_replan_every),
             )
+
+        self.handback_root_scorer = DisagreementRootScorer(
+            DisagreementRootConfig(
+                refresh=max(1, int(cfg.refresh)),
+                random_fork_floor_frac=float(cfg.handback_random_floor_frac),
+                refractory_ticks=int(cfg.handback_refractory_ticks),
+                gamma=float(cfg.gamma),
+                guard_mode=str(cfg.guard_mode),
+                enable_qgap_screen=bool(cfg.handback_enable_qgap_screen),
+                qgap_micro_horizon=max(4, min(16, int(cfg.episode_steps) // 2)),
+            )
+        )
 
         self.optimizer = torch.optim.AdamW(
             self.wrapper.parameters(),
@@ -753,6 +797,14 @@ class V5Stage3Engine:
         self.step_offset: int = int(cfg.step_offset)
         self.start_stage3_iter: int = 0
         self.stage3b_entered: bool = False
+
+        # Comment #19: Stage 3a kickstart_alpha bucket counters & exact handoff full_720 dedup
+        self.s3a_alpha_max_steps: int = 0
+        self.s3a_alpha_partial_steps: int = 0
+        self.s3a_alpha_zero_steps: int = 0
+        self._full_eval_milestone_set: frozenset[int] = frozenset(int(m) for m in cfg.full_eval_milestones)
+        self._full_eval_completed_steps: set[int] = set()
+        self._last_full_eval_cache: Optional[tuple[int, dict[str, Any]]] = None
 
         self.best_dev_score: float = -1e18
         self.best_step: int = -1
@@ -796,6 +848,14 @@ class V5Stage3Engine:
         if self.device.type == "cuda" and torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+    def stage3a_alpha_buckets(self) -> dict[str, int]:
+        """Return empirical Stage 3a `kickstart_alpha` bucket step counts (Comment #19)."""
+        return {
+            "s3a_alpha_max_steps": int(self.s3a_alpha_max_steps),
+            "s3a_alpha_partial_steps": int(self.s3a_alpha_partial_steps),
+            "s3a_alpha_zero_steps": int(self.s3a_alpha_zero_steps),
+        }
+
     def enter_explicit_stage3b(self, completed_global_step: int) -> dict[str, Any]:
         """Execute explicit Stage 3b transition: permanent teacher-free lock + GPU release + entry eval."""
         self.tracker.enter_teacher_free_phase()
@@ -808,27 +868,61 @@ class V5Stage3Engine:
             extra_meta={
                 "stage": "3b_entry",
                 "force_teacher_free": True,
+                "stage3b_handback_search_disabled": bool(self.cfg.stage3b_disable_handback_search),
             },
         )
 
-        # Run Pure-DEV baseline evaluation at Stage 3b entry
+        # Run Pure-DEV baseline evaluation at Stage 3b entry:
+        #   - If `completed_global_step` is an exact handoff `full_720` milestone, run `full_720=True`
+        #     ONCE here (reusing cached result if already run before a `--stop-after`/`--resume` split!).
         step_timers: dict[str, float] = {}
-        entry_ev = self.run_dev_eval(
-            completed_global_step,
-            full_720=False,
-            stage_tag="3b_entry",
-            step_timers=step_timers,
-        )
+        is_full_milestone = int(completed_global_step) in self._full_eval_milestone_set
+        cached_dev_eval: Optional[dict[str, Any]] = None
+        if is_full_milestone:
+            if (
+                int(completed_global_step) in self._full_eval_completed_steps
+                and self._last_full_eval_cache is not None
+                and self._last_full_eval_cache[0] == int(completed_global_step)
+            ):
+                cached_dev_eval = dict(self._last_full_eval_cache[1])
+            else:
+                prior_full_json = self.out_dir / f"eval_full_720_step{int(completed_global_step)}.json"
+                if prior_full_json.is_file():
+                    try:
+                        prior_doc = json.loads(prior_full_json.read_text(encoding="utf-8"))
+                        if isinstance(prior_doc, Mapping) and isinstance(prior_doc.get("dev_eval"), Mapping):
+                            cached_dev_eval = dict(prior_doc["dev_eval"])
+                            self._full_eval_completed_steps.add(int(completed_global_step))
+                    except Exception:
+                        cached_dev_eval = None
+
+        if cached_dev_eval is not None:
+            entry_dev_eval = cached_dev_eval
+            entry_eval_mode = "full_720"
+        else:
+            entry_ev = self.run_dev_eval(
+                completed_global_step,
+                full_720=bool(is_full_milestone),
+                stage_tag="3b_entry",
+                step_timers=step_timers,
+            )
+            entry_dev_eval = entry_ev["dev_eval"]
+            entry_eval_mode = "full_720" if is_full_milestone else "screen"
+
+        alpha_buckets = self.stage3a_alpha_buckets()
         entry_payload = _sanitize_json_tree(
             {
                 "step": int(completed_global_step),
                 "iter": int(completed_global_step),
                 "stage": "3b_entry",
+                "eval_mode": entry_eval_mode,
                 "force_teacher_free": True,
+                "stage3b_handback_search_disabled": bool(self.cfg.stage3b_disable_handback_search),
                 "actor_stage3b_start": str(self.actor_stage3b_start_path),
-                "dev_eval": entry_ev["dev_eval"],
+                "dev_eval": entry_dev_eval,
                 "tracker_summary": self.tracker.summary_dict(),
                 "compute_ledger": self.ledger.to_dict(),
+                **alpha_buckets,
             }
         )
         write_text_atomic(
@@ -838,7 +932,11 @@ class V5Stage3Engine:
         self.stage3b_entry_eval = entry_payload
         print(
             f"[m5-v5 explicit Stage 3b transition @ step {completed_global_step}] "
-            f"force_teacher_free=True teacher_bank=None "
+            f"force_teacher_free=True teacher_bank=None eval_mode={entry_eval_mode} "
+            f"s3b_hs_disabled={bool(self.cfg.stage3b_disable_handback_search)} "
+            f"s3a_alpha_buckets=(max={alpha_buckets['s3a_alpha_max_steps']}, "
+            f"partial={alpha_buckets['s3a_alpha_partial_steps']}, "
+            f"zero={alpha_buckets['s3a_alpha_zero_steps']}) "
             f"exported={self.actor_stage3b_start_path.name} "
             f"entry_eval={self.stage3b_entry_eval_path.name}",
             flush=True,
@@ -879,6 +977,8 @@ class V5Stage3Engine:
                 "size": self.cfg.size,
                 "seed": int(self.cfg.seed),
                 "iters": int(self.cfg.total_planned_steps),
+                "stage3b_handback_search_disabled": bool(self.cfg.stage3b_disable_handback_search),
+                "full_eval_milestones": list(self.cfg.full_eval_milestones),
                 "m5_cfg": self.m5_cfg.to_dict(),
                 "train_cfg": self.cfg.to_dict(),
                 "withdrawal_cfg": wcfg,
@@ -926,6 +1026,14 @@ class V5Stage3Engine:
         self.best_full720_score = float(ck.get("best_full720_score", -1e18))
         self.best_full720_step = int(ck.get("best_full720_step", -1))
         self.best_full720_metric = ck.get("best_full720_metric")
+        self.s3a_alpha_max_steps = int(ck.get("s3a_alpha_max_steps", 0))
+        self.s3a_alpha_partial_steps = int(ck.get("s3a_alpha_partial_steps", 0))
+        self.s3a_alpha_zero_steps = int(ck.get("s3a_alpha_zero_steps", 0))
+        self._full_eval_completed_steps = set(int(s) for s in ck.get("full_eval_completed_steps", ()))
+        if isinstance(ck.get("last_full_eval_cache"), Mapping):
+            lfe = ck["last_full_eval_cache"]
+            if lfe.get("step") is not None and isinstance(lfe.get("dev_eval"), Mapping):
+                self._last_full_eval_cache = (int(lfe["step"]), dict(lfe["dev_eval"]))
         if ck.get("torch_rng_state") is not None:
             torch.set_rng_state(ck["torch_rng_state"])
         if ck.get("py_rng_state") is not None:
@@ -961,6 +1069,15 @@ class V5Stage3Engine:
             "best_full720_score": float(self.best_full720_score),
             "best_full720_step": int(self.best_full720_step),
             "best_full720_metric": self.best_full720_metric,
+            "s3a_alpha_max_steps": int(self.s3a_alpha_max_steps),
+            "s3a_alpha_partial_steps": int(self.s3a_alpha_partial_steps),
+            "s3a_alpha_zero_steps": int(self.s3a_alpha_zero_steps),
+            "full_eval_completed_steps": sorted(int(s) for s in self._full_eval_completed_steps),
+            "last_full_eval_cache": (
+                {"step": int(self._last_full_eval_cache[0]), "dev_eval": dict(self._last_full_eval_cache[1])}
+                if self._last_full_eval_cache is not None
+                else None
+            ),
             "torch_rng_state": torch.get_rng_state(),
             "py_rng_state": self._rng.getstate(),
         }
@@ -1116,6 +1233,7 @@ class V5Stage3Engine:
         tea_act_list: list[torch.Tensor] = []
         all_obs_omni: list[Mapping[str, Any]] = []
         all_prev_exec_omni: list[torch.Tensor] = []
+        use_fp64_clip = not bool(self.cfg.fast_fp32_clip)
 
         with self.ledger.time_section(timer_field, device=dev, step_accum=step_timers):
             oracle_adapter = None
@@ -1125,7 +1243,9 @@ class V5Stage3Engine:
             elif tkind == "static_mpc":
                 static_mpc_adapter = self.teacher_bank.make_static_mpc_adapter(batch_g)
                 for obs_p in pre_obs_list:
-                    _ = static_mpc_adapter.step(_fork_obs_dict(obs_p, g, b), device=dev)
+                    _ = static_mpc_adapter.step(
+                        _fork_obs_dict(obs_p, g, b), device=dev, use_fp64_clip=use_fp64_clip
+                    )
                 if pre_steps > 0:
                     self.ledger.add_teacher_ticks("static_mpc", ng * pre_steps)
             else:
@@ -1148,11 +1268,15 @@ class V5Stage3Engine:
                     all_prev_exec_omni.append(prev_ex_t)
                 elif tkind == "oracle_m2":
                     assert oracle_adapter is not None
-                    a_tea_t, _auth_t = oracle_adapter.step(batch_g, st_g, obs_t, k_sim, device=dev)
+                    a_tea_t, _auth_t = oracle_adapter.step(
+                        batch_g, st_g, obs_t, k_sim, device=dev, use_fp64_clip=use_fp64_clip
+                    )
                     tea_act_list.append(a_tea_t.detach())
                 else:
                     assert static_mpc_adapter is not None
-                    a_tea_t, _auth_t = static_mpc_adapter.step(obs_t, device=dev)
+                    a_tea_t, _auth_t = static_mpc_adapter.step(
+                        obs_t, device=dev, use_fp64_clip=use_fp64_clip
+                    )
                     tea_act_list.append(a_tea_t.detach())
 
                 # Step physics using student's EXACT real executed action from `buf`
@@ -1180,6 +1304,7 @@ class V5Stage3Engine:
                         prior_mode=tkt.prior_mode,
                         units="normalized",
                         warmup_len=s_warm,
+                        use_fp64_clip=use_fp64_clip,
                     )
                 else:
                     chunks_out: list[torch.Tensor] = []
@@ -1193,6 +1318,7 @@ class V5Stage3Engine:
                             prior_mode=tkt.prior_mode,
                             units="normalized",
                             warmup_len=s_warm,
+                            use_fp64_clip=use_fp64_clip,
                         )
                         chunks_out.append(a_ch)
                     a_tea_all = torch.cat(chunks_out, dim=0)
@@ -1249,28 +1375,39 @@ class V5Stage3Engine:
 
         pre_obs_list: list[Mapping[str, Any]] = pre_info["pre_obs_list"]
         pre_prev_exec_list: list[torch.Tensor] = pre_info["pre_prev_exec_list"]
+        use_fp64_clip = not bool(self.cfg.fast_fp32_clip)
 
         teacher_state_init: Any = None
-        if tkind == "omniplan":
-            # Warm OmniPlan recurrent state across prehistory on the `n_probe` probe units
-            with self.ledger.time_section("t_teacher_omniplan_s", device=dev, step_accum=step_timers):
+        if tkind == "omniplan" and pre_steps > 0:
+            # Warm OmniPlan recurrent state across prehistory using BatchedSectionTimer (<= 1 sync!).
+            with self.ledger.batched_timer(device=dev, step_accum=step_timers) as pre_timer:
                 omni_st = None
                 sl_p = slice(0, n_probe)
-                for obs_p, pe_p in zip(pre_obs_list, pre_prev_exec_list):
-                    _a_o, _au_o, omni_st = self.teacher_bank.omniplan.step(
-                        _slice_obs_dict(obs_p, sl_p, b),
-                        prev_act=pe_p[sl_p],
-                        state=omni_st,
-                        prior=prior_b[sl_p],
-                        prior_mode=tkt.prior_mode,
-                        units="normalized",
-                    )
-                if pre_steps > 0:
-                    self.ledger.add_teacher_ticks("omniplan", n_probe * pre_steps)
+                with pre_timer.section("t_teacher_omniplan_s"):
+                    for obs_p, pe_p in zip(pre_obs_list, pre_prev_exec_list):
+                        _a_o, _au_o, omni_st = self.teacher_bank.omniplan.step(
+                            _slice_obs_dict(obs_p, sl_p, b),
+                            prev_act=pe_p[sl_p],
+                            state=omni_st,
+                            prior=prior_b[sl_p],
+                            prior_mode=tkt.prior_mode,
+                            units="normalized",
+                            use_fp64_clip=use_fp64_clip,
+                        )
+                self.ledger.add_teacher_ticks("omniplan", n_probe * pre_steps)
                 teacher_state_init = omni_st
 
-            def _teacher_step(obs: Mapping[str, Any], teacher_state: Any, prev_req: torch.Tensor, prior: torch.Tensor) -> tuple[torch.Tensor, Any]:
-                with self.ledger.time_section("t_teacher_omniplan_s", device=dev, step_accum=step_timers):
+        # Zero per-tick CUDA syncs inside `_teacher_step`: record CUDA events and flush ONCE after probe!
+        probe_timer = self.ledger.batched_timer(device=dev, step_accum=step_timers)
+
+        if tkind == "omniplan":
+            def _teacher_step(
+                obs: Mapping[str, Any],
+                teacher_state: Any,
+                prev_req: torch.Tensor,
+                prior: torch.Tensor,
+            ) -> tuple[torch.Tensor, Any]:
+                with probe_timer.section("t_teacher_omniplan_s"):
                     a_exec, _auth, next_st = self.teacher_bank.omniplan.step(  # type: ignore[union-attr]
                         obs,
                         prev_act=prev_req,
@@ -1278,30 +1415,47 @@ class V5Stage3Engine:
                         prior=prior,
                         prior_mode=tkt.prior_mode,
                         units="normalized",
+                        use_fp64_clip=use_fp64_clip,
                     )
                 self.ledger.add_teacher_ticks("omniplan", n_probe)
                 return a_exec, next_st
 
         elif tkind == "oracle_m2":
-            def _teacher_step(obs: Mapping[str, Any], k: int, state: SimState, batch: ProcessBatch, teacher_state: Any) -> tuple[torch.Tensor, Any]:
-                with self.ledger.time_section("t_teacher_hflash_s", device=dev, step_accum=step_timers):
+            def _teacher_step(
+                obs: Mapping[str, Any],
+                k: int,
+                state: SimState,
+                batch: ProcessBatch,
+                teacher_state: Any,
+            ) -> tuple[torch.Tensor, Any]:
+                with probe_timer.section("t_teacher_hflash_s"):
                     if teacher_state is None:
                         teacher_state = self.teacher_bank.make_oracle_adapter(batch)  # type: ignore[union-attr]
-                    a_exec, _auth = teacher_state.step(batch, state, obs, k, device=dev)
+                    a_exec, _auth = teacher_state.step(
+                        batch, state, obs, k, device=dev, use_fp64_clip=use_fp64_clip
+                    )
                 self.ledger.add_teacher_ticks("oracle_m2", int(batch.n))
                 return a_exec, teacher_state
 
         else:
-            def _teacher_step(obs: Mapping[str, Any], batch: ProcessBatch, teacher_state: Any) -> tuple[torch.Tensor, Any]:
-                with self.ledger.time_section("t_teacher_hflash_s", device=dev, step_accum=step_timers):
+            def _teacher_step(
+                obs: Mapping[str, Any],
+                batch: ProcessBatch,
+                teacher_state: Any,
+            ) -> tuple[torch.Tensor, Any]:
+                with probe_timer.section("t_teacher_hflash_s"):
                     if teacher_state is None:
                         teacher_state = self.teacher_bank.make_static_mpc_adapter(batch)  # type: ignore[union-attr]
                         sl_p = slice(0, int(batch.n))
                         for obs_p in pre_obs_list:
-                            _ = teacher_state.step(_slice_obs_dict(obs_p, sl_p, b), device=dev)
+                            _ = teacher_state.step(
+                                _slice_obs_dict(obs_p, sl_p, b),
+                                device=dev,
+                                use_fp64_clip=use_fp64_clip,
+                            )
                         if pre_steps > 0:
                             self.ledger.add_teacher_ticks("static_mpc", int(batch.n) * pre_steps)
-                    a_exec, _auth = teacher_state.step(obs, device=dev)
+                    a_exec, _auth = teacher_state.step(obs, device=dev, use_fp64_clip=use_fp64_clip)
                 self.ledger.add_teacher_ticks("static_mpc", int(batch.n))
                 return a_exec, teacher_state
 
@@ -1328,6 +1482,8 @@ class V5Stage3Engine:
             use_bf16=self.use_bf16,
             teacher_state_init=teacher_state_init,
         )
+        # Single end-of-probe CUDA sync flushes ALL teacher events cleanly before measuring wall total!
+        probe_timer.flush(sync_if_empty=True)
         probe_total_dt = max(0.0, time.perf_counter() - t_probe0)
         tea_probe_dt = max(0.0, self.ledger.t_teacher_s - tea_before)
         stu_probe_dt = max(0.0, probe_total_dt - tea_probe_dt)
@@ -1342,72 +1498,105 @@ class V5Stage3Engine:
 
     # ------------------------------------------------------------------
     # Optional Handback-Consistent Fork Search Aux Step (`beta_search > 0`)
+    #   PR #635 x #634 Synergy: DisagreementRootScorer (`D_act` Art. 3 masked
+    #   + teacher-free `D_Q` + public urgency `U` + 16-tick cooldown + 15-20%
+    #   random full-length floor with `force_full_eval=True`).
     # ------------------------------------------------------------------
-    def _run_handback_search_aux_step(
+    @torch.no_grad()
+    def _select_handback_root_with_scorer(
         self,
         *,
         tkt: SearchTicket,
-        batch: ProcessBatch,
-        buf: RolloutBuffer,
-        pre_info: Mapping[str, Any],
-        prior_b: torch.Tensor,
-        dt_b: torch.Tensor,
-        ks_act: Optional[torch.Tensor],
-        ks_mask: Optional[torch.Tensor],
-        obs_clean_seq: Optional[torch.Tensor],
-        use_teacher_candidates: bool,
-        step_timers: dict[str, float],
-    ) -> dict[str, float]:
-        """Run compact `search_at_fork(handback_consistent_eval=True)` on a student-visited root
-        and apply an isolated SmoothL1 update (`beta_search > 0`).
+        batch_sub: ProcessBatch,
+        st_after_pre: SimState,
+        obs_st_after_pre: ObsV2State,
+        m5_st_after_pre: M5State,
+        prev_req_after_pre: torch.Tensor,
+        prior_sub: torch.Tensor,
+        dt_sub: torch.Tensor,
+        exec_sub: torch.Tensor,
+        alive_sub: torch.Tensor,
+        teacher_act_seq: Optional[torch.Tensor],
+        teacher_active_seq: Optional[torch.Tensor],
+        force_random_floor: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        """Select handback fork root on student-visited trajectory via PR #635 `DisagreementRootScorer`.
 
-        Strictly drops ALL teacher candidates whenever `use_teacher_candidates == False`
-        (i.e. whenever `alpha_r == 0.0` or `tracker.force_teacher_free == True`).
+        Constitutional guarantees:
+          - When `teacher_act_seq is None` (Stage 3b or withdrawn regime `alpha_r == 0.0`), runs
+            100% teacher-free (`D_act == 0.0`, purely student `D_Q` + public `U` + random floor).
+          - When `prior_mode == "none"` or blind/partial-unidentified MVs exist, sets Art. 3
+            `blind_ent_gate` so privileged teacher actions contribute strictly `0.0` to `D_act`.
+          - Preserves 15-20% random full-length floor (`force_full_eval=True`) and 16-tick
+            refractory cooldown on the refresh-aligned scan grid.
         """
         cfg = self.cfg
         dev = self.device
-        sim_dev = batch.device
-        b = int(batch.n)
-        g = max(1, int(buf.groups))
-        t_len = int(buf.exec_act.shape[1])
+        sim_dev = batch_sub.device
+        n_hs = int(batch_sub.n)
+        t_len = int(exec_sub.shape[1])
+        t_max_fork = max(1, t_len - 2)
         pre_steps = int(tkt.prehistory_steps)
         unpaired_obs = tkt.prior_mode == "none"
-
-        n_hs = max(1, min(int(cfg.handback_search_units), b))
-        idx_sim = torch.arange(n_hs, device=sim_dev, dtype=torch.long)
-        idx_g_dev = torch.arange(n_hs, device=dev, dtype=torch.long) * g
-
-        # Pick student-visited fork tick `t_f`:
-        #   - When teacher kickstart actions exist (`use_teacher_candidates`), pick highest student-vs-teacher disagreement root!
-        #   - Otherwise (alpha == 0 or Stage 3b), pick highest live operational cost tick (ZERO teacher calls!).
-        t_max_fork = max(1, t_len - 2)
-        with torch.no_grad():
-            if use_teacher_candidates and ks_act is not None and ks_mask is not None:
-                dis = (buf.mu_old[idx_g_dev, :t_max_fork] - ks_act[idx_g_dev, :t_max_fork]).abs() * ks_mask[idx_g_dev, :t_max_fork]
-                score_t = dis.mean(dim=(0, 2))
-            else:
-                score_t = (buf.raw_op[idx_g_dev, :t_max_fork] * buf.alive[idx_g_dev, :t_max_fork]).mean(dim=0)
-            t_f = int(torch.argmax(score_t).item()) if score_t.numel() > 0 else 0
-
-        # Deterministically replay fork-0 student actions from `k = pre_steps` to `k_fork = pre_steps + t_f`
-        batch_sub = batch.select_units(idx_sim)
-        st_sub = pre_info["state_after_pre"].select_units(idx_sim)
-        obs_st_sub = _select_obs_v2_state(pre_info["obs_state_after_pre"], slice(0, n_hs))
-        prev_req_sub = pre_info["prev_req_after_pre"][:n_hs].detach().clone()
-        prior_sub = prior_b[:n_hs].detach().clone()
-        dt_sub = dt_b[:n_hs].detach().clone()
-
+        is_wired = batch_sub.wiring_spec is not None
+        use_fp64_clip = not bool(cfg.fast_fp32_clip)
         ac_type = dev.type if dev.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
         ac_enabled = bool(self.use_bf16 and dev.type == "cuda")
 
-        # Advance `ema_policy` state to `t_f` (using `ema_state_after_pre` when prehistory ran)
-        with torch.no_grad():
-            m5_st_sub: M5State = (
-                pre_info["ema_state_after_pre"].slice_batch(slice(0, n_hs)).detach().clone()
-                if pre_info.get("ema_state_after_pre") is not None
-                else self.ema_policy.init_state(n_hs, int(batch_sub.ncv), int(batch_sub.nmv), device=dev)
+        # Strict Art. 3 blind gate (identical to PR #635 `engine.py`!)
+        if unpaired_obs or bool(batch_sub.blind):
+            blind_gate_u = torch.ones((n_hs,), device=dev, dtype=torch.bool)
+        elif tkt.prior_mode != "full":
+            p_poss = prior_sub[..., 0] > 0.5
+            p_sgn = prior_sub[..., 1].abs() > 0.5
+            p_kn = prior_sub[..., 2] > 0.5
+            mv_kn = (p_poss & p_sgn & p_kn).any(dim=1)
+            obs0_tmp = hflash_observe(batch_sub, st_after_pre, pre_steps, units="normalized", unpaired=unpaired_obs)
+            mv_act_b = torch.as_tensor(obs0_tmp["mv_mask"], device=dev, dtype=torch.float32) > 0.5
+            if mv_act_b.ndim == 1:
+                mv_act_b = mv_act_b.unsqueeze(0)
+            blind_gate_u = (mv_act_b & (~mv_kn)).any(dim=1)
+        else:
+            blind_gate_u = torch.zeros((n_hs,), device=dev, dtype=torch.bool)
+
+        # 15-20% Random Full-Length Floor (`force_full_eval=True`)
+        rand_floor_frac = float(cfg.handback_random_floor_frac)
+        if force_random_floor is not None:
+            use_random_floor = bool(force_random_floor)
+        elif rand_floor_frac <= 0.0:
+            use_random_floor = False
+        elif rand_floor_frac >= 1.0:
+            use_random_floor = True
+        else:
+            u_rf = splitmix64_float(
+                int(cfg.seed),
+                int(tkt.search_seed),
+                int(tkt.iter_idx),
+                "v5_stage3_handback_random_floor_v1",
             )
-            exec_sub = buf.exec_act[idx_g_dev]  # (n_hs, T, M)
+            use_random_floor = u_rf < rand_floor_frac
+
+        st_sub = st_after_pre.clone()
+        obs_st_sub = obs_st_after_pre.clone()
+        m5_st_sub = m5_st_after_pre.detach().clone()
+        prev_req_sub = prev_req_after_pre.detach().clone()
+
+        if use_random_floor:
+            rf_budget = self.handback_root_scorer.plan_segment_budget(
+                episode_steps=t_max_fork,
+                n_forks_ep=max(1, min(5, t_max_fork)),
+                seed=int(tkt.search_seed),
+                horizon_ticks=int(cfg.handback_search_horizon),
+                k_offset=pre_steps,
+                parity_jitter=is_wired,
+            )
+            if rf_budget.random_ticks:
+                t_f = int(rf_budget.random_ticks[0])
+            else:
+                g_ticks = rf_budget.scan_grid_ticks or [0]
+                t_f = int(g_ticks[int(splitmix64_key(int(tkt.search_seed), int(tkt.iter_idx), "rf_fb")) % len(g_ticks)])
+            t_f = max(0, min(t_max_fork - 1, t_f))
+
             for ti in range(t_f):
                 k_sim = pre_steps + ti
                 obs_ti = hflash_observe(batch_sub, st_sub, k_sim, units="normalized", unpaired=unpaired_obs)
@@ -1428,40 +1617,313 @@ class V5Stage3Engine:
                 )
                 prev_req_sub = act_ti
 
-        k_fork = pre_steps + t_f
-        s_cfg = SearchConfig(
-            n_candidates=max(6, int(cfg.handback_search_candidates)),
-            cem_rounds=1,
-            macro_len=4,
-            horizon_ticks=max(8, min(int(cfg.handback_search_horizon), max(8, t_len // 2))),
-            gamma=float(cfg.gamma),
-            n_belief_worlds=2,
-            guard_mode=cfg.guard_mode,
-            use_bf16=self.use_bf16,
-            compact_candidate_bank=True,
-            handback_consistent_eval=True,
-            handback_t0_trip_veto=True,
-            full_horizon_hold=True,
-            calm_hold_zero_mixture=True,
-            prune_collapsed_worlds=True,
-            lazy_hist_ring=True,
-            fast_fp32_clip=True,
-            reuse_offset0_state=True,
+            return {
+                "t_f": int(t_f),
+                "k_fork": int(pre_steps + t_f),
+                "root_source": ROOT_SOURCE_RANDOM_FLOOR,
+                "disagree_score": 0.0,
+                "d_act_mean": 0.0,
+                "d_q_mean": 0.0,
+                "urgency_mean": 0.0,
+                "force_full_eval": True,
+                "state_at_fork": st_sub,
+                "obs_state_at_fork": obs_st_sub,
+                "m5_state_at_fork": m5_st_sub,
+                "prev_req_at_fork": prev_req_sub,
+                "triggered_ticks": [],
+            }
+
+        # ~80% Disagreement-Focused Root Scan using PR #635 `DisagreementRootScorer` (`D_act` + `D_Q` + `U` + cooldown)
+        base_dcfg = self.handback_root_scorer.cfg
+        scan_cfg = DisagreementRootConfig(
+            refresh=int(base_dcfg.refresh),
+            disagree_l2_thresh=float(base_dcfg.disagree_l2_thresh),
+            disagree_inf_thresh=float(base_dcfg.disagree_inf_thresh),
+            qgap_abs_thresh=float(base_dcfg.qgap_abs_thresh),
+            qgap_rel_thresh=float(base_dcfg.qgap_rel_thresh),
+            qgap_bootstrap_thresh=float(base_dcfg.qgap_bootstrap_thresh),
+            qgap_micro_horizon=max(4, min(int(base_dcfg.qgap_micro_horizon), max(4, t_len // 2))),
+            gamma=float(base_dcfg.gamma),
+            enable_qgap_screen=bool(base_dcfg.enable_qgap_screen),
+            random_fork_floor_frac=0.0,
+            refractory_ticks=int(base_dcfg.refractory_ticks),
+            batch_trigger_frac=float(base_dcfg.batch_trigger_frac),
+            urgent_score_trigger=float(base_dcfg.urgent_score_trigger),
+            fallback_start_frac=1.0,
+            guard_mode=str(cfg.guard_mode),
+        )
+        scan_scorer = DisagreementRootScorer(scan_cfg)
+        scan_budget = scan_scorer.plan_segment_budget(
+            episode_steps=t_max_fork,
+            n_forks_ep=max(1, min(6, t_max_fork)),
+            seed=int(tkt.search_seed),
+            horizon_ticks=int(cfg.handback_search_horizon),
+            k_offset=pre_steps,
+            parity_jitter=is_wired,
+        )
+        scan_scorer.reset_segment(n_hs, budget=scan_budget, device=dev)
+        grid_tick_set = set(scan_budget.scan_grid_ticks)
+
+        best_triggered: Optional[dict[str, Any]] = None
+        best_scored: Optional[dict[str, Any]] = None
+        triggered_ticks: list[int] = []
+
+        for ti in range(t_max_fork):
+            k_sim = pre_steps + ti
+            obs_ti = hflash_observe(batch_sub, st_sub, k_sim, units="normalized", unpaired=unpaired_obs)
+            is_grid = ti in grid_tick_set
+            obs_st_pre = obs_st_sub.clone() if is_grid else None
+            m5_st_pre = m5_st_sub.detach().clone() if is_grid else None
+
+            obs_v2_ti, obs_st_next = build_obs_v2_from_public_obs(
+                obs_ti, mv_req=prev_req_sub, state=obs_st_sub, units="normalized", device=dev
+            )
+            with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                mu_ti, _l_ti, m5_st_next = self.ema_policy.step_act(obs_v2_ti, prior_sub, dt_sub, m5_st_sub)
+
+            if is_grid:
+                assert obs_st_pre is not None and m5_st_pre is not None
+                mu_ti_f = torch.nan_to_num(mu_ti.float(), nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
+                auth_ti, a_stu_ti = compute_public_write_auth_and_clip(
+                    obs_ti, mu_ti_f, device=dev, unbatched=False, use_fp64=use_fp64_clip
+                )
+                a_tea_ti = teacher_act_seq[:, ti] if teacher_act_seq is not None else None
+                tea_act_u = (
+                    teacher_active_seq[:, ti].to(device=dev, dtype=torch.bool)
+                    if (teacher_act_seq is not None and teacher_active_seq is not None)
+                    else None
+                )
+                alive_ti = alive_sub[:, ti].to(device=dev, dtype=torch.bool)
+                scr_seed = int(splitmix64_key(int(tkt.search_seed), int(tkt.iter_idx), k_sim, "hs_qgap") & 0x7FFFFFFF)
+                dec = scan_scorer.decide_at_tick(
+                    ti=ti,
+                    k_sim=k_sim,
+                    alive_mask=alive_ti,
+                    obs_v2=obs_v2_ti,
+                    a_stu=a_stu_ti,
+                    auth_mask=auth_ti,
+                    obs_raw=obs_ti,
+                    a_tea=a_tea_ti,
+                    teacher_active_u=tea_act_u,
+                    blind_ent_gate=blind_gate_u,
+                    unpaired_obs=unpaired_obs,
+                    policy=self.ema_policy,
+                    value_head=None,
+                    batch=batch_sub,
+                    sim_state=st_sub,
+                    obs_state_after_0=obs_st_next,
+                    m5_state_after_0=m5_st_next,
+                    prior=prior_sub,
+                    dt=dt_sub,
+                    bootstrap_weight=0.0,
+                    calm=False,
+                    use_bf16=self.use_bf16,
+                    search_seed=scr_seed,
+                    lazy_hist_ring=True,
+                    use_fp64_clip=use_fp64_clip,
+                )
+                sr = dec.score_result
+                if sr is not None:
+                    s_mean = float(sr.s_root.float().mean().item())
+                    d_act_m = float(sr.d_act.float().mean().item())
+                    d_q_m = float(sr.d_q.float().mean().item())
+                    urg_m = float(sr.urgency.float().mean().item())
+                    if dec.should_fork and any(src == ROOT_SOURCE_DISAGREEMENT for src in dec.root_sources):
+                        triggered_ticks.append(int(ti))
+                        dis_scores = [
+                            float(sc)
+                            for sc, src in zip(dec.disagree_scores, dec.root_sources)
+                            if src == ROOT_SOURCE_DISAGREEMENT
+                        ]
+                        trig_score = sum(dis_scores) / float(max(1, len(dis_scores)))
+                        if best_triggered is None or trig_score > float(best_triggered["disagree_score"]):
+                            best_triggered = {
+                                "t_f": int(ti),
+                                "k_fork": int(k_sim),
+                                "root_source": ROOT_SOURCE_DISAGREEMENT,
+                                "disagree_score": float(trig_score),
+                                "d_act_mean": float(d_act_m),
+                                "d_q_mean": float(d_q_m),
+                                "urgency_mean": float(urg_m),
+                                "force_full_eval": False,
+                                "state_at_fork": st_sub.clone(),
+                                "obs_state_at_fork": obs_st_pre,
+                                "m5_state_at_fork": m5_st_pre,
+                                "prev_req_at_fork": prev_req_sub.detach().clone(),
+                            }
+                    if best_scored is None or s_mean > float(best_scored["disagree_score"]):
+                        best_scored = {
+                            "t_f": int(ti),
+                            "k_fork": int(k_sim),
+                            "root_source": ROOT_SOURCE_DISAGREEMENT,
+                            "disagree_score": float(s_mean),
+                            "d_act_mean": float(d_act_m),
+                            "d_q_mean": float(d_q_m),
+                            "urgency_mean": float(urg_m),
+                            "force_full_eval": True,
+                            "state_at_fork": st_sub.clone(),
+                            "obs_state_at_fork": obs_st_pre,
+                            "m5_state_at_fork": m5_st_pre,
+                            "prev_req_at_fork": prev_req_sub.detach().clone(),
+                        }
+
+            scan_scorer.observe_tick(obs_v2_ti, obs_raw=obs_ti)
+
+            act_ti = exec_sub[:, ti]
+            st_sub, _ = hflash_step(
+                batch_sub,
+                st_sub,
+                act_ti.to(device=sim_dev, dtype=batch_sub.dtype),
+                k_sim,
+                guard_mode=cfg.guard_mode,
+                calm=False,
+                unpermute=True,
+            )
+            obs_st_sub = obs_st_next
+            m5_st_sub = m5_st_next
+            prev_req_sub = act_ti
+
+        chosen = best_triggered if best_triggered is not None else best_scored
+        if chosen is None:
+            chosen = {
+                "t_f": 0,
+                "k_fork": int(pre_steps),
+                "root_source": ROOT_SOURCE_DISAGREEMENT,
+                "disagree_score": 0.0,
+                "d_act_mean": 0.0,
+                "d_q_mean": 0.0,
+                "urgency_mean": 0.0,
+                "force_full_eval": True,
+                "state_at_fork": st_after_pre.clone(),
+                "obs_state_at_fork": obs_st_after_pre.clone(),
+                "m5_state_at_fork": m5_st_after_pre.detach().clone(),
+                "prev_req_at_fork": prev_req_after_pre.detach().clone(),
+            }
+        chosen["triggered_ticks"] = triggered_ticks
+        return chosen
+
+    def _run_handback_search_aux_step(
+        self,
+        *,
+        tkt: SearchTicket,
+        batch: ProcessBatch,
+        buf: RolloutBuffer,
+        pre_info: Mapping[str, Any],
+        prior_b: torch.Tensor,
+        dt_b: torch.Tensor,
+        ks_act: Optional[torch.Tensor],
+        ks_mask: Optional[torch.Tensor],
+        obs_clean_seq: Optional[torch.Tensor],
+        use_teacher_candidates: bool,
+        step_timers: dict[str, float],
+        force_random_floor: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        """Run compact `search_at_fork(handback_consistent_eval=True)` on a `DisagreementRootScorer`-
+        selected student-visited root and apply an isolated SmoothL1 update (`beta_search > 0`).
+
+        Strictly drops ALL teacher signals (`teacher_act_seq=None`, `teacher_act_0=None`) whenever
+        `use_teacher_candidates == False` (i.e. whenever `alpha_r == 0.0` or
+        `tracker.force_teacher_free == True`).
+        """
+        cfg = self.cfg
+        dev = self.device
+        sim_dev = batch.device
+        b = int(batch.n)
+        g = max(1, int(buf.groups))
+        t_len = int(buf.exec_act.shape[1])
+        pre_steps = int(tkt.prehistory_steps)
+        unpaired_obs = tkt.prior_mode == "none"
+
+        n_hs = max(1, min(int(cfg.handback_search_units), b))
+        idx_sim = torch.arange(n_hs, device=sim_dev, dtype=torch.long)
+        idx_g_dev = torch.arange(n_hs, device=dev, dtype=torch.long) * g
+
+        batch_sub = batch.select_units(idx_sim)
+        st_after_pre = pre_info["state_after_pre"].select_units(idx_sim)
+        obs_st_after_pre = _select_obs_v2_state(pre_info["obs_state_after_pre"], slice(0, n_hs))
+        prev_req_after_pre = pre_info["prev_req_after_pre"][:n_hs].detach().clone()
+        prior_sub = prior_b[:n_hs].detach().clone()
+        dt_sub = dt_b[:n_hs].detach().clone()
+        m5_st_after_pre: M5State = (
+            pre_info["ema_state_after_pre"].slice_batch(slice(0, n_hs)).detach().clone()
+            if pre_info.get("ema_state_after_pre") is not None
+            else self.ema_policy.init_state(n_hs, int(batch_sub.ncv), int(batch_sub.nmv), device=dev)
+        )
+        exec_sub = buf.exec_act[idx_g_dev]  # (n_hs, T, M)
+        alive_sub = (buf.alive[idx_g_dev] > 0.5)  # (n_hs, T) bool
+
+        # Constitutional invariant: strictly pass teacher_act_seq=None whenever alpha_r == 0 or Stage 3b!
+        allow_teacher = bool(use_teacher_candidates) and (not self.tracker.force_teacher_free) and (ks_act is not None)
+        teacher_act_seq: Optional[torch.Tensor] = (
+            ks_act[idx_g_dev].detach() if (allow_teacher and ks_act is not None) else None
+        )
+        teacher_active_seq: Optional[torch.Tensor] = (
+            obs_clean_seq[idx_g_dev].detach().to(device=dev, dtype=torch.bool)
+            if (allow_teacher and obs_clean_seq is not None)
+            else None
         )
 
-        # Strictly drop teacher candidates whenever `not use_teacher_candidates` or `force_teacher_free`!
-        tea_a0: Optional[torch.Tensor] = None
-        tea_val_u: Optional[torch.Tensor] = None
-        if use_teacher_candidates and (not self.tracker.force_teacher_free) and ks_act is not None:
-            tea_a0 = ks_act[idx_g_dev, t_f].detach()
-            if obs_clean_seq is not None:
-                tea_val_u = obs_clean_seq[idx_g_dev, t_f].detach().to(device=dev, dtype=torch.bool)
-            else:
-                tea_val_u = torch.ones((n_hs,), device=dev, dtype=torch.bool)
-            if tkt.prior_mode == "none":
-                tea_val_u = torch.zeros((n_hs,), device=dev, dtype=torch.bool)
+        ac_type = dev.type if dev.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
+        ac_enabled = bool(self.use_bf16 and dev.type == "cuda")
 
         with self.ledger.time_section("t_fork_search_s", device=dev, step_accum=step_timers):
+            sel = self._select_handback_root_with_scorer(
+                tkt=tkt,
+                batch_sub=batch_sub,
+                st_after_pre=st_after_pre,
+                obs_st_after_pre=obs_st_after_pre,
+                m5_st_after_pre=m5_st_after_pre,
+                prev_req_after_pre=prev_req_after_pre,
+                prior_sub=prior_sub,
+                dt_sub=dt_sub,
+                exec_sub=exec_sub,
+                alive_sub=alive_sub,
+                teacher_act_seq=teacher_act_seq,
+                teacher_active_seq=teacher_active_seq,
+                force_random_floor=force_random_floor,
+            )
+            t_f = int(sel["t_f"])
+            k_fork = int(sel["k_fork"])
+            st_sub: SimState = sel["state_at_fork"]
+            obs_st_sub: ObsV2State = sel["obs_state_at_fork"]
+            m5_st_sub: M5State = sel["m5_state_at_fork"]
+            prev_req_sub: torch.Tensor = sel["prev_req_at_fork"]
+            root_source: str = str(sel["root_source"])
+            disagree_score: float = float(sel["disagree_score"])
+            force_full_eval: bool = bool(sel["force_full_eval"])
+
+            s_cfg = SearchConfig(
+                n_candidates=max(6, int(cfg.handback_search_candidates)),
+                cem_rounds=1,
+                macro_len=4,
+                horizon_ticks=max(8, min(int(cfg.handback_search_horizon), max(8, t_len // 2))),
+                gamma=float(cfg.gamma),
+                n_belief_worlds=2,
+                guard_mode=cfg.guard_mode,
+                use_bf16=self.use_bf16,
+                compact_candidate_bank=True,
+                handback_consistent_eval=True,
+                handback_t0_trip_veto=True,
+                full_horizon_hold=True,
+                calm_hold_zero_mixture=True,
+                prune_collapsed_worlds=True,
+                lazy_hist_ring=True,
+                fast_fp32_clip=True,
+                reuse_offset0_state=True,
+            )
+
+            # Strictly drop teacher candidates whenever `not use_teacher_candidates` or `force_teacher_free`!
+            tea_a0: Optional[torch.Tensor] = None
+            tea_val_u: Optional[torch.Tensor] = None
+            if allow_teacher and teacher_act_seq is not None:
+                tea_a0 = teacher_act_seq[:, t_f].detach()
+                if teacher_active_seq is not None:
+                    tea_val_u = teacher_active_seq[:, t_f].detach().to(device=dev, dtype=torch.bool)
+                else:
+                    tea_val_u = torch.ones((n_hs,), device=dev, dtype=torch.bool)
+                if tkt.prior_mode == "none":
+                    tea_val_u = torch.zeros((n_hs,), device=dev, dtype=torch.bool)
+
             res = search_at_fork(
                 self.ema_policy,
                 batch_sub,
@@ -1479,6 +1941,7 @@ class V5Stage3Engine:
                 teacher_act_0=tea_a0,
                 teacher_plan=None,
                 teacher_valid_u=tea_val_u,
+                force_full_eval=force_full_eval,
                 device=dev,
             )
 
@@ -1493,7 +1956,11 @@ class V5Stage3Engine:
                     obs_fork, mv_req=prev_req_sub, state=obs_st_sub.clone(), units="normalized", device=dev
                 )
                 auth_fork, _ = compute_public_write_auth_and_clip(
-                    obs_fork, res.best_action.detach(), device=dev, unbatched=False
+                    obs_fork,
+                    res.best_action.detach(),
+                    device=dev,
+                    unbatched=False,
+                    use_fp64=(not bool(cfg.fast_fp32_clip)),
                 )
                 w_u = (res.sample_confidence.float() * improv_gate.float()).detach()
                 w_um = w_u[:, None] * auth_fork.float()
@@ -1527,6 +1994,13 @@ class V5Stage3Engine:
             "handback_search_loss": float(hs_loss_f),
             "handback_search_improv": float(hs_improv_f),
             "handback_search_fork_tick": float(k_fork),
+            "handback_root_source": root_source,
+            "handback_disagree_score": float(disagree_score),
+            "handback_force_full_eval": bool(force_full_eval),
+            "handback_d_act_mean": float(sel["d_act_mean"]),
+            "handback_d_q_mean": float(sel["d_q_mean"]),
+            "handback_urgency_mean": float(sel["urgency_mean"]),
+            "handback_triggered_ticks": list(sel["triggered_ticks"]),
         }
 
     # ------------------------------------------------------------------
@@ -1589,6 +2063,8 @@ class V5Stage3Engine:
         clean_res = _sanitize_json_tree(res)
 
         if full_720:
+            self._full_eval_completed_steps.add(int(completed_step))
+            self._last_full_eval_cache = (int(completed_step), dict(clean_res))
             if (
                 (self.best_full720_metric is not None and self.best_full720_metric != sel_metric)
                 or (self.best_full720_metric is None and self.best_full720_step >= 0 and sel_metric == "bench_0_100")
@@ -1733,323 +2209,403 @@ class V5Stage3Engine:
         completed_local = self.start_stage3_iter
         completed_global = self.step_offset + completed_local
 
-        for local_iter in range(self.start_stage3_iter, stop_local):
-            t_step0 = time.perf_counter()
-            step_timers: dict[str, float] = {}
-            if dev.type == "cuda":
-                torch.cuda.reset_peak_memory_stats(dev)
+        prefetcher: Optional[SearchBatchPrefetcher] = None
+        if bool(cfg.env_prefetch) and (self.batch_builder is build_batch_for_search_ticket):
+            prefetcher = SearchBatchPrefetcher(
+                workers=max(1, int(cfg.env_workers)),
+                max_prefetch=2,
+                steps=int(cfg.episode_steps),
+            )
 
-            # 1. Explicit Stage 3b Transition (triggered strictly at `stage3b_start_iter`)
-            if (
-                self.stage3b_start_iter is not None
-                and local_iter >= self.stage3b_start_iter
-                and not self.stage3b_entered
-            ):
-                self.enter_explicit_stage3b(completed_global_step=self.step_offset + local_iter)
+        prefetched_local_up_to = int(self.start_stage3_iter)
+        try:
+            if prefetcher is not None:
+                init_n = min(stop_local - self.start_stage3_iter, prefetcher.max_prefetch)
+                for _ in range(max(0, init_n)):
+                    g_idx_pre = self.step_offset + prefetched_local_up_to
+                    t_pre = self.ticket_sampler(g_idx_pre, self.ticket_cfg)
+                    if M5_TRAIN_SEED_MIN <= int(t_pre.env_seed) <= M5_TRAIN_SEED_MAX:
+                        prefetcher.submit(t_pre)
+                    prefetched_local_up_to += 1
 
-            stage_tag: Literal["3a", "3b"] = "3b" if self.tracker.force_teacher_free else "3a"
-            if stage_tag == "3b":
-                assert self.tracker.force_teacher_free
-                assert self.teacher_bank is None
+            for local_iter in range(self.start_stage3_iter, stop_local):
+                t_step0 = time.perf_counter()
+                step_timers: dict[str, float] = {}
+                if dev.type == "cuda":
+                    torch.cuda.reset_peak_memory_stats(dev)
 
-            global_iter_idx = self.step_offset + local_iter
-            completed_local = local_iter + 1
-            completed_global = global_iter_idx + 1
+                # 1. Explicit Stage 3b Transition (triggered strictly at `stage3b_start_iter`)
+                if (
+                    self.stage3b_start_iter is not None
+                    and local_iter >= self.stage3b_start_iter
+                    and not self.stage3b_entered
+                ):
+                    self.enter_explicit_stage3b(completed_global_step=self.step_offset + local_iter)
 
-            # 2. Sample fresh training ticket (strictly within M5_TRAIN_SEED_MIN..MAX) & build batch
-            with self.ledger.time_section("t_env_build_s", device=dev, step_accum=step_timers):
-                tkt = self.ticket_sampler(global_iter_idx, self.ticket_cfg)
-                if not (M5_TRAIN_SEED_MIN <= int(tkt.env_seed) <= M5_TRAIN_SEED_MAX):
-                    raise ValueError(
-                        f"ZERO-LEAKAGE VIOLATION: ticket env_seed={tkt.env_seed} outside "
-                        f"[{M5_TRAIN_SEED_MIN}, {M5_TRAIN_SEED_MAX}]"
+                stage_tag: Literal["3a", "3b"] = "3b" if self.tracker.force_teacher_free else "3a"
+                if stage_tag == "3b":
+                    assert self.tracker.force_teacher_free
+                    assert self.teacher_bank is None
+
+                global_iter_idx = self.step_offset + local_iter
+                completed_local = local_iter + 1
+                completed_global = global_iter_idx + 1
+
+                if prefetcher is not None:
+                    while (
+                        len(prefetcher._pending) < prefetcher.max_prefetch
+                        and prefetched_local_up_to < stop_local
+                    ):
+                        g_idx_pre = self.step_offset + prefetched_local_up_to
+                        t_pre = self.ticket_sampler(g_idx_pre, self.ticket_cfg)
+                        if M5_TRAIN_SEED_MIN <= int(t_pre.env_seed) <= M5_TRAIN_SEED_MAX:
+                            prefetcher.submit(t_pre)
+                        prefetched_local_up_to += 1
+
+                # 2. Sample fresh training ticket (strictly within M5_TRAIN_SEED_MIN..MAX) & build batch
+                with self.ledger.time_section("t_env_build_s", device=dev, step_accum=step_timers):
+                    tkt = self.ticket_sampler(global_iter_idx, self.ticket_cfg)
+                    if not (M5_TRAIN_SEED_MIN <= int(tkt.env_seed) <= M5_TRAIN_SEED_MAX):
+                        raise ValueError(
+                            f"ZERO-LEAKAGE VIOLATION: ticket env_seed={tkt.env_seed} outside "
+                            f"[{M5_TRAIN_SEED_MIN}, {M5_TRAIN_SEED_MAX}]"
+                        )
+                    if prefetcher is not None:
+                        batch, state_init, wo_meta = prefetcher.get(tkt, device=dev)
+                    else:
+                        batch, state_init, wo_meta = self.batch_builder(
+                            tkt, steps=int(cfg.episode_steps), device=dev
+                        )
+
+                is_wired = bool(wo_meta.get("wired", False)) or (batch.wiring_spec is not None)
+                regime = regime_key_from_ticket(tkt, wired=is_wired)
+                m5_ticket = _search_ticket_to_m5_ticket(tkt)
+
+                # 3. 100% Autonomous Student On-Policy Rollout (`groups=4`, `rollout_source="autonomous_student"`)
+                with self.ledger.time_section("t_student_rollout_s", device=dev, step_accum=step_timers):
+                    self.wrapper.eval()
+                    buf = rollout_m5_batch(
+                        self.wrapper,
+                        batch,
+                        state_init.clone(),
+                        m5_ticket,
+                        self.m5_train_cfg,
+                        device=dev,
+                        use_bf16=self.use_bf16,
                     )
-                batch, state_init, wo_meta = self.batch_builder(
-                    tkt, steps=int(cfg.episode_steps), device=dev
+                assert buf.rollout_source == "autonomous_student"
+                live_steps_step = int(buf.alive.sum().item())
+                self.ledger.add_student_env_ticks(live_steps_step + int(batch.n) * int(tkt.prehistory_steps))
+
+                # 4. Determine per-regime alpha, probe cadence, and optional handback-search cadence
+                alpha_r = float(self.tracker.get_alpha(regime))
+                if stage_tag == "3b":
+                    assert alpha_r == 0.0
+
+                need_kickstart = (
+                    (not self.tracker.force_teacher_free)
+                    and (alpha_r > 0.0)
+                    and (self.teacher_bank is not None)
                 )
 
-            is_wired = bool(wo_meta.get("wired", False)) or (batch.wiring_spec is not None)
-            regime = regime_key_from_ticket(tkt, wired=is_wired)
-            m5_ticket = _search_ticket_to_m5_ticket(tkt)
+                need_probe = False
+                if (
+                    (not self.tracker.force_teacher_free)
+                    and (self.teacher_bank is not None)
+                    and int(cfg.probe_every) > 0
+                    and (completed_local % int(cfg.probe_every) == 0)
+                ):
+                    st_r = self.tracker.get_state(regime)
+                    is_withdrawn_r = bool(st_r is not None and st_r.withdrawn)
+                    if not is_withdrawn_r:
+                        need_probe = True
+                    else:
+                        probe_slot = completed_local // int(cfg.probe_every)
+                        need_probe = (probe_slot % int(cfg.probe_withdrawn_audit_every) == 0)
 
-            # 3. 100% Autonomous Student On-Policy Rollout (`groups=4`, `rollout_source="autonomous_student"`)
-            with self.ledger.time_section("t_student_rollout_s", device=dev, step_accum=step_timers):
-                self.wrapper.eval()
-                buf = rollout_m5_batch(
-                    self.wrapper,
-                    batch,
-                    state_init.clone(),
-                    m5_ticket,
-                    self.m5_train_cfg,
-                    device=dev,
-                    use_bf16=self.use_bf16,
+                stage3b_hs_disabled = bool(cfg.stage3b_disable_handback_search) and bool(
+                    self.tracker.force_teacher_free
                 )
-            assert buf.rollout_source == "autonomous_student"
-            live_steps_step = int(buf.alive.sum().item())
-            self.ledger.add_student_env_ticks(live_steps_step + int(batch.n) * int(tkt.prehistory_steps))
+                need_handback_search = (
+                    (not stage3b_hs_disabled)
+                    and float(cfg.beta_search) > 0.0
+                    and int(cfg.handback_search_every) > 0
+                    and (completed_local % int(cfg.handback_search_every) == 0)
+                )
 
-            # 4. Determine per-regime alpha, probe cadence, and optional handback-search cadence
-            alpha_r = float(self.tracker.get_alpha(regime))
-            if stage_tag == "3b":
-                assert alpha_r == 0.0
+                # 5. Replay deterministic base prehistory ONLY when kickstart, probe, or handback search runs
+                g_eff = max(1, int(buf.groups))
+                prior_b = buf.prior[::g_eff]
+                dt_b = buf.dt[::g_eff]
+                pre_info: Optional[dict[str, Any]] = None
+                if need_kickstart or need_probe or need_handback_search:
+                    n_ema_warm = 0
+                    if need_probe:
+                        n_ema_warm = max(n_ema_warm, min(int(cfg.probe_max_units), int(batch.n)))
+                    if need_handback_search:
+                        n_ema_warm = max(n_ema_warm, min(int(cfg.handback_search_units), int(batch.n)))
+                    pre_info = self._replay_prehistory_base(
+                        batch,
+                        state_init,
+                        m5_ticket,
+                        prior_b=prior_b,
+                        dt_b=dt_b,
+                        warm_ema_policy=(n_ema_warm > 0),
+                        n_ema_units=n_ema_warm,
+                    )
 
-            need_kickstart = (
-                (not self.tracker.force_teacher_free)
-                and (alpha_r > 0.0)
-                and (self.teacher_bank is not None)
-            )
+                # 6. Query CausalTeacherBank on student-visited states ONLY when Stage 3a & alpha_r > 0.0
+                teacher_calls_step = 0
+                teacher_kind_used: Optional[str] = None
+                ks_act: Optional[torch.Tensor] = None
+                ks_mask: Optional[torch.Tensor] = None
+                obs_clean_seq: Optional[torch.Tensor] = None
 
-            need_probe = False
-            if (
-                (not self.tracker.force_teacher_free)
-                and (self.teacher_bank is not None)
-                and int(cfg.probe_every) > 0
-                and (completed_local % int(cfg.probe_every) == 0)
-            ):
-                st_r = self.tracker.get_state(regime)
-                is_withdrawn_r = bool(st_r is not None and st_r.withdrawn)
-                if not is_withdrawn_r:
-                    need_probe = True
-                else:
-                    probe_slot = completed_local // int(cfg.probe_every)
-                    need_probe = (probe_slot % int(cfg.probe_withdrawn_audit_every) == 0)
+                if need_kickstart:
+                    assert pre_info is not None
+                    ks_act, ks_mask, obs_clean_seq, assignment = self._query_teacher_on_student_rollout(
+                        tkt=tkt,
+                        batch=batch,
+                        wo_meta=wo_meta,
+                        buf=buf,
+                        pre_info=pre_info,
+                        step_timers=step_timers,
+                    )
+                    teacher_calls_step += 1
+                    teacher_kind_used = assignment.teacher_kind
 
-            need_handback_search = (
-                float(cfg.beta_search) > 0.0
-                and int(cfg.handback_search_every) > 0
-                and (completed_local % int(cfg.handback_search_every) == 0)
-            )
+                # 7. On-Policy PPO + Optional Detached Kickstart Update
+                cur_lr = float(self.optimizer.param_groups[0]["lr"])
+                eff_alpha = alpha_r if need_kickstart else 0.0
+                if stage_tag == "3a":
+                    a_max_f = float(cfg.alpha_max)
+                    if a_max_f <= 1e-6 or eff_alpha <= 1e-6:
+                        self.s3a_alpha_zero_steps += 1
+                    elif eff_alpha >= a_max_f - 1e-6:
+                        self.s3a_alpha_max_steps += 1
+                    else:
+                        self.s3a_alpha_partial_steps += 1
+                with self.ledger.time_section("t_student_update_s", device=dev, step_accum=step_timers):
+                    self.wrapper.train()
+                    upd = ppo_update_m5(
+                        self.wrapper,
+                        self.ema_policy,
+                        self.optimizer,
+                        buf,
+                        self.m5_train_cfg,
+                        device=dev,
+                        use_bf16=self.use_bf16,
+                        kickstart_act=ks_act,
+                        kickstart_mask=ks_mask,
+                        kickstart_alpha=eff_alpha,
+                        kickstart_huber_beta=float(cfg.kickstart_huber_beta),
+                    )
+                self.scheduler.step()
 
-            # 5. Replay deterministic base prehistory ONLY when kickstart, probe, or handback search runs
-            g_eff = max(1, int(buf.groups))
-            prior_b = buf.prior[::g_eff]
-            dt_b = buf.dt[::g_eff]
-            pre_info: Optional[dict[str, Any]] = None
-            if need_kickstart or need_probe or need_handback_search:
-                n_ema_warm = 0
-                if need_probe:
-                    n_ema_warm = max(n_ema_warm, min(int(cfg.probe_max_units), int(batch.n)))
+                # 8. Optional Handback-Consistent Fork Search Aux Step (ZERO teacher candidates when alpha == 0 or 3b!)
+                hs_loss = 0.0
+                hs_improv = 0.0
+                hs_root_source: Optional[str] = None
+                hs_disagree_score = 0.0
                 if need_handback_search:
-                    n_ema_warm = max(n_ema_warm, min(int(cfg.handback_search_units), int(batch.n)))
-                pre_info = self._replay_prehistory_base(
-                    batch,
-                    state_init,
-                    m5_ticket,
-                    prior_b=prior_b,
-                    dt_b=dt_b,
-                    warm_ema_policy=(n_ema_warm > 0),
-                    n_ema_units=n_ema_warm,
+                    assert pre_info is not None
+                    hs_out = self._run_handback_search_aux_step(
+                        tkt=tkt,
+                        batch=batch,
+                        buf=buf,
+                        pre_info=pre_info,
+                        prior_b=prior_b,
+                        dt_b=dt_b,
+                        ks_act=ks_act,
+                        ks_mask=ks_mask,
+                        obs_clean_seq=obs_clean_seq,
+                        use_teacher_candidates=need_kickstart,
+                        step_timers=step_timers,
+                    )
+                    hs_loss = float(hs_out["handback_search_loss"])
+                    hs_improv = float(hs_out["handback_search_improv"])
+                    hs_root_source = str(hs_out["handback_root_source"])
+                    hs_disagree_score = float(hs_out["handback_disagree_score"])
+
+                # 9. Paired CRN Fresh-Train Probe (Stage 3a only; skipped on withdrawn regimes except 1-in-16 audit)
+                probe_ran = False
+                probe_margin: Optional[float] = None
+                if need_probe:
+                    assert pre_info is not None
+                    probe_rec = self._run_regime_probe(
+                        tkt=tkt,
+                        regime=regime,
+                        batch=batch,
+                        wo_meta=wo_meta,
+                        pre_info=pre_info,
+                        prior_b=prior_b,
+                        dt_b=dt_b,
+                        step_timers=step_timers,
+                    )
+                    probe_ran = True
+                    probe_margin = float(probe_rec["margin"])
+                    teacher_calls_step += 1
+                    if teacher_kind_used is None:
+                        teacher_kind_used = str(probe_rec.get("teacher_kind"))
+
+                # Hard Stage 3b verification invariant: ZERO teacher calls!
+                if stage_tag == "3b":
+                    assert teacher_calls_step == 0, (
+                        f"Constitutional Stage 3b violation: teacher_calls_step={teacher_calls_step} != 0"
+                    )
+                    assert eff_alpha == 0.0
+
+                if dev.type == "cuda":
+                    torch.cuda.synchronize(dev)
+                step_s = max(0.0, time.perf_counter() - t_step0)
+                peak_vram_gb = (
+                    float(torch.cuda.max_memory_allocated(dev)) / (1024.0**3) if dev.type == "cuda" else 0.0
                 )
+                trip_rate = float(buf.ever_tripped.float().mean().item())
+                fail_rate = float(buf.ever_failed.float().mean().item())
+                mean_raw_op = float((buf.raw_op * buf.alive).sum().item() / max(live_steps_step, 1))
+                tracker_sum = self.tracker.summary_dict()
 
-            # 6. Query CausalTeacherBank on student-visited states ONLY when Stage 3a & alpha_r > 0.0
-            teacher_calls_step = 0
-            teacher_kind_used: Optional[str] = None
-            ks_act: Optional[torch.Tensor] = None
-            ks_mask: Optional[torch.Tensor] = None
-            obs_clean_seq: Optional[torch.Tensor] = None
-
-            if need_kickstart:
-                assert pre_info is not None
-                ks_act, ks_mask, obs_clean_seq, assignment = self._query_teacher_on_student_rollout(
-                    tkt=tkt,
-                    batch=batch,
-                    wo_meta=wo_meta,
-                    buf=buf,
-                    pre_info=pre_info,
-                    step_timers=step_timers,
+                # 10. Periodic Checkpoint Save (BEFORE evals so interruptions never lose training steps)
+                need_save = (
+                    int(cfg.save_every) > 0
+                    and (completed_global % int(cfg.save_every) == 0 or completed_local == stop_local)
                 )
-                teacher_calls_step += 1
-                teacher_kind_used = assignment.teacher_kind
+                if need_save:
+                    self.save_checkpoint(completed_global, completed_local)
 
-            # 7. On-Policy PPO + Optional Detached Kickstart Update
-            cur_lr = float(self.optimizer.param_groups[0]["lr"])
-            eff_alpha = alpha_r if need_kickstart else 0.0
-            with self.ledger.time_section("t_student_update_s", device=dev, step_accum=step_timers):
-                self.wrapper.train()
-                upd = ppo_update_m5(
-                    self.wrapper,
-                    self.ema_policy,
-                    self.optimizer,
-                    buf,
-                    self.m5_train_cfg,
-                    device=dev,
-                    use_bf16=self.use_bf16,
-                    kickstart_act=ks_act,
-                    kickstart_mask=ks_mask,
-                    kickstart_alpha=eff_alpha,
-                    kickstart_huber_beta=float(cfg.kickstart_huber_beta),
+                # 11. Pure-DEV Evaluations (screen & full_720, incl. exact Comment #19 handoff milestones)
+                did_eval = False
+                eval_bench_score: Optional[float] = None
+                eval_mode_step: Optional[str] = None
+                if int(cfg.eval_every) > 0 and (completed_global % int(cfg.eval_every) == 0):
+                    ev_s = self.run_dev_eval(
+                        completed_global, full_720=False, stage_tag=stage_tag, step_timers=step_timers
+                    )
+                    eval_bench_score = ev_s["dev_eval"].get("bench_score")
+                    eval_mode_step = "screen"
+                    did_eval = True
+                # If `completed_global` is the exact Stage 3a -> 3b handoff step AND Stage 3b starts on the
+                # immediately following iteration, defer `full_720` to `enter_explicit_stage3b()` so it runs
+                # ONCE (populating `stage3b_entry_eval.json` without duplicating a second `full_720`!).
+                defer_full_to_s3b_entry = (
+                    self.stage3b_start_iter is not None
+                    and (not self.stage3b_entered)
+                    and (completed_local == int(self.stage3b_start_iter))
+                    and (int(self.stage3b_start_iter) < stop_local)
+                    and (int(completed_global) in self._full_eval_milestone_set)
                 )
-            self.scheduler.step()
-
-            # 8. Optional Handback-Consistent Fork Search Aux Step (ZERO teacher candidates when alpha == 0 or 3b!)
-            hs_loss = 0.0
-            hs_improv = 0.0
-            if need_handback_search:
-                assert pre_info is not None
-                hs_out = self._run_handback_search_aux_step(
-                    tkt=tkt,
-                    batch=batch,
-                    buf=buf,
-                    pre_info=pre_info,
-                    prior_b=prior_b,
-                    dt_b=dt_b,
-                    ks_act=ks_act,
-                    ks_mask=ks_mask,
-                    obs_clean_seq=obs_clean_seq,
-                    use_teacher_candidates=need_kickstart,
-                    step_timers=step_timers,
+                want_full_eval = (
+                    (int(cfg.full_eval_every) > 0 and (completed_global % int(cfg.full_eval_every) == 0))
+                    or (int(completed_global) in self._full_eval_milestone_set)
                 )
-                hs_loss = float(hs_out["handback_search_loss"])
-                hs_improv = float(hs_out["handback_search_improv"])
+                if (
+                    want_full_eval
+                    and (not defer_full_to_s3b_entry)
+                    and (int(completed_global) not in self._full_eval_completed_steps)
+                ):
+                    ev_f = self.run_dev_eval(
+                        completed_global, full_720=True, stage_tag=stage_tag, step_timers=step_timers
+                    )
+                    eval_bench_score = ev_f["dev_eval"].get("bench_score")
+                    eval_mode_step = "full_720"
+                    did_eval = True
+                if need_save and did_eval:
+                    self.save_checkpoint(completed_global, completed_local)
 
-            # 9. Paired CRN Fresh-Train Probe (Stage 3a only; skipped on withdrawn regimes except 1-in-16 audit)
-            probe_ran = False
-            probe_margin: Optional[float] = None
-            if need_probe:
-                assert pre_info is not None
-                probe_rec = self._run_regime_probe(
-                    tkt=tkt,
-                    regime=regime,
-                    batch=batch,
-                    wo_meta=wo_meta,
-                    pre_info=pre_info,
-                    prior_b=prior_b,
-                    dt_b=dt_b,
-                    step_timers=step_timers,
+                # 12. Strict RFC-8259 Metrics Logging
+                row = _sanitize_json_tree(
+                    {
+                        "step": int(completed_global),
+                        "iter": int(completed_global),
+                        "stage3_iter": int(completed_local),
+                        "stage": stage_tag,
+                        "domain": str(tkt.domain),
+                        "family": str(tkt.family),
+                        "shape": str(tkt.shape),
+                        "prior": str(tkt.prior_mode),
+                        "wired": bool(is_wired),
+                        "regime": _format_regime_key(regime),
+                        "batch_size": int(tkt.batch_size),
+                        "groups": int(buf.groups),
+                        "steps": int(cfg.episode_steps),
+                        "lr": float(cur_lr),
+                        "step_s": round(step_s, 4),
+                        "elapsed_s": round(float(self.ledger.t_total_s), 3),
+                        "peak_vram_gb": round(peak_vram_gb, 3),
+                        "op_cost": round(mean_raw_op, 4),
+                        "mean_raw_op": round(mean_raw_op, 4),
+                        "loss_total": float(upd["loss_total"]),
+                        "ppo_loss": float(upd["policy_loss"]),
+                        "policy_loss": float(upd["policy_loss"]),
+                        "kl_ema": float(upd["kl_ema"]),
+                        "entropy": float(upd["entropy"]),
+                        "critic_loss": float(upd["critic_loss"]),
+                        "aux_loss": float(upd["aux_loss"]),
+                        "aux_sign_acc": upd["aux_sign_acc"],
+                        "kickstart_alpha": float(eff_alpha),
+                        "kickstart_loss": float(upd["kickstart_loss"]),
+                        "handback_search_loss": float(hs_loss),
+                        "handback_search_improv": float(hs_improv),
+                        "handback_root_source": hs_root_source,
+                        "handback_disagree_score": float(hs_disagree_score),
+                        "grad_norm": float(upd["grad_norm"]),
+                        "adv_rms": float(upd["adv_rms"]),
+                        "clip_frac": float(upd["clip_frac"]),
+                        "replay_error": float(upd["replay_error"]),
+                        "trip_rate": float(trip_rate),
+                        "fail_rate": float(fail_rate),
+                        "gpu_hours_teacher": float(self.ledger.gpu_hours_teacher),
+                        "gpu_hours_student": float(self.ledger.gpu_hours_student),
+                        "gpu_hours_train": float(self.ledger.gpu_hours_train),
+                        "gpu_hours_total": float(self.ledger.gpu_hours_total),
+                        "teacher_compute_frac": float(self.ledger.teacher_compute_frac),
+                        "cum_teacher_ticks_omniplan": int(self.ledger.cum_teacher_ticks_omniplan),
+                        "cum_teacher_ticks_hflash": int(self.ledger.cum_teacher_ticks_hflash),
+                        "cum_student_env_ticks": int(self.ledger.cum_student_env_ticks),
+                        "regime_withdrawn_count": int(tracker_sum["n_regimes_withdrawn"]),
+                        "regime_seen_count": int(tracker_sum["n_regimes_seen"]),
+                        "weighted_mean_alpha": float(tracker_sum["weighted_mean_alpha"]),
+                        "force_teacher_free": bool(self.tracker.force_teacher_free),
+                        "stage3b_handback_search_disabled": bool(cfg.stage3b_disable_handback_search),
+                        "s3a_alpha_max_steps": int(self.s3a_alpha_max_steps),
+                        "s3a_alpha_partial_steps": int(self.s3a_alpha_partial_steps),
+                        "s3a_alpha_zero_steps": int(self.s3a_alpha_zero_steps),
+                        "teacher_calls_step": int(teacher_calls_step),
+                        "teacher_kind": teacher_kind_used,
+                        "probe_ran": bool(probe_ran),
+                        "probe_margin": probe_margin,
+                        "eval_bench_score": eval_bench_score,
+                        "eval_mode": eval_mode_step,
+                        "step_timers": step_timers,
+                    }
                 )
-                probe_ran = True
-                probe_margin = float(probe_rec["margin"])
-                teacher_calls_step += 1
-                if teacher_kind_used is None:
-                    teacher_kind_used = str(probe_rec.get("teacher_kind"))
+                last_row = row
+                with self.metrics_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(row, allow_nan=False) + "\n")
 
-            # Hard Stage 3b verification invariant: ZERO teacher calls!
-            if stage_tag == "3b":
-                assert teacher_calls_step == 0, (
-                    f"Constitutional Stage 3b violation: teacher_calls_step={teacher_calls_step} != 0"
-                )
-                assert eff_alpha == 0.0
+                if int(cfg.log_every) > 0 and (
+                    completed_global % int(cfg.log_every) == 0 or completed_local == stop_local
+                ):
+                    print(
+                        f"[m5-v5:{stage_tag} step={completed_global}/{cfg.total_planned_steps}] "
+                        f"{tkt.domain}:{tkt.family} ({tkt.shape}, prior={tkt.prior_mode}, wired={is_wired}) "
+                        f"op={mean_raw_op:.3f} trip={trip_rate:.3f} ppo={upd['policy_loss']:.4f} "
+                        f"ks={upd['kickstart_loss']:.4f} (a={eff_alpha:.3f}) "
+                        f"t_calls={teacher_calls_step} wd={tracker_sum['n_regimes_withdrawn']} "
+                        f"tfree={int(self.tracker.force_teacher_free)} "
+                        f"gpu_h_tr={self.ledger.gpu_hours_train:.4f} (tea={self.ledger.teacher_compute_frac:.2%})",
+                        flush=True,
+                    )
+        finally:
+            if prefetcher is not None:
+                prefetcher.close()
 
-            if dev.type == "cuda":
-                torch.cuda.synchronize(dev)
-            step_s = max(0.0, time.perf_counter() - t_step0)
-            peak_vram_gb = (
-                float(torch.cuda.max_memory_allocated(dev)) / (1024.0**3) if dev.type == "cuda" else 0.0
-            )
-            trip_rate = float(buf.ever_tripped.float().mean().item())
-            fail_rate = float(buf.ever_failed.float().mean().item())
-            mean_raw_op = float((buf.raw_op * buf.alive).sum().item() / max(live_steps_step, 1))
-            tracker_sum = self.tracker.summary_dict()
-
-            # 10. Periodic Checkpoint Save (BEFORE evals so interruptions never lose training steps)
-            need_save = (
-                int(cfg.save_every) > 0
-                and (completed_global % int(cfg.save_every) == 0 or completed_local == stop_local)
-            )
-            if need_save:
-                self.save_checkpoint(completed_global, completed_local)
-
-            # 11. Pure-DEV Evaluations (screen & full_720)
-            did_eval = False
-            eval_bench_score: Optional[float] = None
-            eval_mode_step: Optional[str] = None
-            if int(cfg.eval_every) > 0 and (completed_global % int(cfg.eval_every) == 0):
-                ev_s = self.run_dev_eval(
-                    completed_global, full_720=False, stage_tag=stage_tag, step_timers=step_timers
-                )
-                eval_bench_score = ev_s["dev_eval"].get("bench_score")
-                eval_mode_step = "screen"
-                did_eval = True
-            if int(cfg.full_eval_every) > 0 and (completed_global % int(cfg.full_eval_every) == 0):
-                ev_f = self.run_dev_eval(
-                    completed_global, full_720=True, stage_tag=stage_tag, step_timers=step_timers
-                )
-                eval_bench_score = ev_f["dev_eval"].get("bench_score")
-                eval_mode_step = "full_720"
-                did_eval = True
-            if need_save and did_eval:
-                self.save_checkpoint(completed_global, completed_local)
-
-            # 12. Strict RFC-8259 Metrics Logging
-            row = _sanitize_json_tree(
-                {
-                    "step": int(completed_global),
-                    "iter": int(completed_global),
-                    "stage3_iter": int(completed_local),
-                    "stage": stage_tag,
-                    "domain": str(tkt.domain),
-                    "family": str(tkt.family),
-                    "shape": str(tkt.shape),
-                    "prior": str(tkt.prior_mode),
-                    "wired": bool(is_wired),
-                    "regime": _format_regime_key(regime),
-                    "batch_size": int(tkt.batch_size),
-                    "groups": int(buf.groups),
-                    "steps": int(cfg.episode_steps),
-                    "lr": float(cur_lr),
-                    "step_s": round(step_s, 4),
-                    "elapsed_s": round(float(self.ledger.t_total_s), 3),
-                    "peak_vram_gb": round(peak_vram_gb, 3),
-                    "op_cost": round(mean_raw_op, 4),
-                    "mean_raw_op": round(mean_raw_op, 4),
-                    "loss_total": float(upd["loss_total"]),
-                    "ppo_loss": float(upd["policy_loss"]),
-                    "policy_loss": float(upd["policy_loss"]),
-                    "kl_ema": float(upd["kl_ema"]),
-                    "entropy": float(upd["entropy"]),
-                    "critic_loss": float(upd["critic_loss"]),
-                    "aux_loss": float(upd["aux_loss"]),
-                    "aux_sign_acc": upd["aux_sign_acc"],
-                    "kickstart_alpha": float(eff_alpha),
-                    "kickstart_loss": float(upd["kickstart_loss"]),
-                    "handback_search_loss": float(hs_loss),
-                    "handback_search_improv": float(hs_improv),
-                    "grad_norm": float(upd["grad_norm"]),
-                    "adv_rms": float(upd["adv_rms"]),
-                    "clip_frac": float(upd["clip_frac"]),
-                    "replay_error": float(upd["replay_error"]),
-                    "trip_rate": float(trip_rate),
-                    "fail_rate": float(fail_rate),
-                    "gpu_hours_teacher": float(self.ledger.gpu_hours_teacher),
-                    "gpu_hours_student": float(self.ledger.gpu_hours_student),
-                    "gpu_hours_train": float(self.ledger.gpu_hours_train),
-                    "gpu_hours_total": float(self.ledger.gpu_hours_total),
-                    "teacher_compute_frac": float(self.ledger.teacher_compute_frac),
-                    "cum_teacher_ticks_omniplan": int(self.ledger.cum_teacher_ticks_omniplan),
-                    "cum_teacher_ticks_hflash": int(self.ledger.cum_teacher_ticks_hflash),
-                    "cum_student_env_ticks": int(self.ledger.cum_student_env_ticks),
-                    "regime_withdrawn_count": int(tracker_sum["n_regimes_withdrawn"]),
-                    "regime_seen_count": int(tracker_sum["n_regimes_seen"]),
-                    "weighted_mean_alpha": float(tracker_sum["weighted_mean_alpha"]),
-                    "force_teacher_free": bool(self.tracker.force_teacher_free),
-                    "teacher_calls_step": int(teacher_calls_step),
-                    "teacher_kind": teacher_kind_used,
-                    "probe_ran": bool(probe_ran),
-                    "probe_margin": probe_margin,
-                    "eval_bench_score": eval_bench_score,
-                    "eval_mode": eval_mode_step,
-                    "step_timers": step_timers,
-                }
-            )
-            last_row = row
-            with self.metrics_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(row, allow_nan=False) + "\n")
-
-            if int(cfg.log_every) > 0 and (
-                completed_global % int(cfg.log_every) == 0 or completed_local == stop_local
-            ):
-                print(
-                    f"[m5-v5:{stage_tag} step={completed_global}/{cfg.total_planned_steps}] "
-                    f"{tkt.domain}:{tkt.family} ({tkt.shape}, prior={tkt.prior_mode}, wired={is_wired}) "
-                    f"op={mean_raw_op:.3f} trip={trip_rate:.3f} ppo={upd['policy_loss']:.4f} "
-                    f"ks={upd['kickstart_loss']:.4f} (a={eff_alpha:.3f}) "
-                    f"t_calls={teacher_calls_step} wd={tracker_sum['n_regimes_withdrawn']} "
-                    f"tfree={int(self.tracker.force_teacher_free)} "
-                    f"gpu_h_tr={self.ledger.gpu_hours_train:.4f} (tea={self.ledger.teacher_compute_frac:.2%})",
-                    flush=True,
-                )
-
-        if bool(cfg.final_full_eval) and completed_local == total_stage3:
+        if (
+            bool(cfg.final_full_eval)
+            and completed_local == total_stage3
+            and (int(completed_global) not in self._full_eval_completed_steps)
+        ):
             self.run_dev_eval(completed_global, full_720=True)
 
         self.save_checkpoint(completed_global, completed_local)
@@ -2061,6 +2617,9 @@ class V5Stage3Engine:
             "stage": "3b" if self.tracker.force_teacher_free else "3a",
             "force_teacher_free": bool(self.tracker.force_teacher_free),
             "stage3b_entered": bool(self.stage3b_entered),
+            "stage3b_handback_search_disabled": bool(cfg.stage3b_disable_handback_search),
+            **self.stage3a_alpha_buckets(),
+            "full_eval_completed_steps": sorted(int(s) for s in self._full_eval_completed_steps),
             "actor_ckpt": str(self.actor_ckpt_path),
             "best_actor_ckpt": str(self.best_actor_ckpt_path),
             "best_full720_ckpt": (

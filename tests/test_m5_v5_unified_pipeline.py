@@ -471,7 +471,13 @@ def test_v5_cli_flagship_preset() -> None:
     assert s3_cfg.effective_stage3b_start_iter == 180
     assert s3_cfg.total_planned_steps == 440
     assert s1_cfg.eval_every == 25 and s3_cfg.eval_every == 25
-    assert s1_cfg.full_eval_every == 100 and s3_cfg.full_eval_every == 100
+    # Issue #591 Comment #19: --v5-flagship places exact 4 full_720 evals at stage handoffs (80, 160, 340, 440)
+    assert s1_cfg.full_eval_every == 0 and s3_cfg.full_eval_every == 0
+    assert s1_cfg.full_eval_milestones == (80, 160, 340, 440)
+    assert s3_cfg.full_eval_milestones == (80, 160, 340, 440)
+    assert s1_cfg.compile_omniplan_step is True and s3_cfg.compile_omniplan_step is True
+    assert s1_cfg.fast_fp32_clip is True and s3_cfg.fast_fp32_clip is True
+    assert s1_cfg.env_prefetch is True and s3_cfg.env_prefetch is True
     # Strict Comment #18 default: NEVER auto-lock global Stage 3b prematurely!
     assert s3_cfg.auto_lock_stage3b is False
     assert s3_cfg.to_withdrawal_config().auto_lock_stage3b is False
@@ -485,6 +491,10 @@ def test_v5_cli_flagship_preset() -> None:
             "--no-bf16",
             "--grad-ckpt",
             "--beta-search", "0.0",
+            "--no-full-eval-at-handoffs",
+            "--no-compile-omniplan-step",
+            "--no-fast-fp32-clip",
+            "--no-env-prefetch",
         ]
     )
     _st2, s1_over, s3_over = cli.build_v5_configs_from_args(args_over)
@@ -496,6 +506,11 @@ def test_v5_cli_flagship_preset() -> None:
     assert s3_over.grad_ckpt is True
     assert s3_over.beta_search == 0.0
     assert s3_over.auto_lock_stage3b is False
+    assert s1_over.full_eval_every == 100 and s3_over.full_eval_every == 100
+    assert s1_over.full_eval_milestones == () and s3_over.full_eval_milestones == ()
+    assert s1_over.compile_omniplan_step is False and s3_over.compile_omniplan_step is False
+    assert s1_over.fast_fp32_clip is False and s3_over.fast_fp32_clip is False
+    assert s1_over.env_prefetch is False and s3_over.env_prefetch is False
 
 
 # ==============================================================================

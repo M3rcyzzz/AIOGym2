@@ -43,14 +43,18 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import inspect
 import json
+import logging
 import os
 from pathlib import Path
+import sys
 import time
 from typing import Any, Iterator, Literal, Mapping, Optional, Sequence, Union
 
 from safetensors.torch import load_file as load_safetensors
 import torch
 from torch import nn
+
+_LOG = logging.getLogger(__name__)
 
 from aio.m2_env import AdaptiveCausalOracleM2
 from aio.m2_net import (
@@ -138,6 +142,116 @@ def _sync_device(device: Optional[Union[str, torch.device]]) -> None:
     dev = torch.device(device)
     if dev.type == "cuda" and torch.cuda.is_available():
         torch.cuda.synchronize(dev)
+
+
+def _cuda_triton_compile_available() -> tuple[bool, str]:
+    """Check whether CUDA + Linux + Triton/Inductor compilation is available without raising."""
+    if not sys.platform.startswith("linux"):
+        return False, f"platform={sys.platform!r} (Inductor/Triton step compile requires Linux CUDA)"
+    if not torch.cuda.is_available():
+        return False, "torch.cuda.is_available() is False"
+    try:
+        import triton  # noqa: F401
+    except Exception as exc:
+        return False, f"triton unavailable ({type(exc).__name__}: {exc})"
+    return True, "ok"
+
+
+class BatchedSectionTimer:
+    """Zero-per-tick-sync section timer flushing elapsed seconds into `ComputeLedger` once on `flush()`.
+
+    - On CUDA (`device.type == "cuda"` and `torch.cuda.is_available()`): records non-blocking
+      `(start_event, end_event)` CUDA events per section alongside host `time.perf_counter()`,
+      then issues ONE `torch.cuda.synchronize(device)` on `flush()` / `__exit__` and commits
+      `max(gpu_elapsed_s, cpu_elapsed_s)` per section into `ComputeLedger` (and optional `step_accum`).
+      This eliminates 500-1,100+ per-tick pipeline stalls per episode while accurately capturing both
+      GPU-bound kernels and CPU-bound teacher solvers (e.g. `OracleM2` / `StaticMPC`).
+    - On CPU (or non-CUDA devices): accumulates `time.perf_counter()` directly with zero CUDA calls.
+    """
+
+    def __init__(
+        self,
+        ledger: "ComputeLedger",
+        *,
+        device: Optional[Union[str, torch.device]] = None,
+        step_accum: Optional[dict[str, float]] = None,
+        sync_on_enter: bool = False,
+    ) -> None:
+        self.ledger: ComputeLedger = ledger
+        self.device: Optional[torch.device] = torch.device(device) if device is not None else None
+        self.step_accum: Optional[dict[str, float]] = step_accum
+        self._sync_on_enter: bool = bool(sync_on_enter)
+        self._use_cuda_events: bool = bool(
+            self.device is not None and self.device.type == "cuda" and torch.cuda.is_available()
+        )
+        self._cuda_records: list[tuple[str, Any, Any, float]] = []
+        self._cpu_accum: dict[str, float] = {}
+        self._flushed_totals: dict[str, float] = {}
+
+    def __enter__(self) -> "BatchedSectionTimer":
+        if self._sync_on_enter and self._use_cuda_events:
+            _sync_device(self.device)
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.flush()
+
+    @contextmanager
+    def section(self, field_name: str) -> Iterator[None]:
+        """Time one code section without synchronizing CUDA inside the tick loop."""
+        if field_name not in _VALID_LEDGER_TIMER_FIELDS:
+            raise ValueError(
+                f"Unknown ComputeLedger timer field {field_name!r}; "
+                f"expected one of {sorted(_VALID_LEDGER_TIMER_FIELDS)}"
+            )
+        if self._use_cuda_events:
+            start_ev = torch.cuda.Event(enable_timing=True)
+            end_ev = torch.cuda.Event(enable_timing=True)
+            stream = torch.cuda.current_stream(self.device)
+            start_ev.record(stream)
+            t0 = time.perf_counter()
+            try:
+                yield
+            finally:
+                dt_cpu = max(0.0, time.perf_counter() - t0)
+                end_ev.record(stream)
+                self._cuda_records.append((field_name, start_ev, end_ev, dt_cpu))
+        else:
+            t0 = time.perf_counter()
+            try:
+                yield
+            finally:
+                dt = max(0.0, time.perf_counter() - t0)
+                self._cpu_accum[field_name] = float(self._cpu_accum.get(field_name, 0.0)) + dt
+
+    def flush(self, *, sync_if_empty: bool = False) -> dict[str, float]:
+        """Synchronize CUDA ONCE (if any CUDA events are pending or `sync_if_empty=True`) and commit."""
+        flushed: dict[str, float] = {}
+        if self._cuda_records:
+            _sync_device(self.device)
+            for field_name, start_ev, end_ev, dt_cpu in self._cuda_records:
+                dt_gpu = max(0.0, float(start_ev.elapsed_time(end_ev)) / 1000.0)
+                dt = max(dt_gpu, dt_cpu)
+                flushed[field_name] = float(flushed.get(field_name, 0.0)) + dt
+            self._cuda_records.clear()
+        elif sync_if_empty and self._use_cuda_events:
+            _sync_device(self.device)
+
+        if self._cpu_accum:
+            for field_name, dt in self._cpu_accum.items():
+                flushed[field_name] = float(flushed.get(field_name, 0.0)) + float(dt)
+            self._cpu_accum.clear()
+
+        for field_name, dt in flushed.items():
+            self.ledger.add_time(field_name, dt)
+            if self.step_accum is not None:
+                self.step_accum[field_name] = float(self.step_accum.get(field_name, 0.0)) + dt
+            self._flushed_totals[field_name] = float(self._flushed_totals.get(field_name, 0.0)) + dt
+        return flushed
+
+    @property
+    def flushed_totals(self) -> dict[str, float]:
+        return dict(self._flushed_totals)
 
 
 @dataclass
@@ -233,23 +347,45 @@ class ComputeLedger:
         *,
         device: Optional[Union[str, torch.device]] = None,
         step_accum: Optional[dict[str, float]] = None,
+        sync: bool = True,
     ) -> Iterator[None]:
-        """Synchronized wall-clock context manager accumulating into `self` and optional `step_accum`."""
+        """Synchronized wall-clock context manager accumulating into `self` and optional `step_accum`.
+
+        Pass `sync=False` to skip device synchronization for host-only sections, or use
+        `batched_timer(device=..., step_accum=...)` for zero-per-tick-sync GPU loops.
+        """
         if field_name not in _VALID_LEDGER_TIMER_FIELDS:
             raise ValueError(
                 f"Unknown ComputeLedger timer field {field_name!r}; "
                 f"expected one of {sorted(_VALID_LEDGER_TIMER_FIELDS)}"
             )
-        _sync_device(device)
+        if sync:
+            _sync_device(device)
         t0 = time.perf_counter()
         try:
             yield
         finally:
-            _sync_device(device)
+            if sync:
+                _sync_device(device)
             dt = max(0.0, time.perf_counter() - t0)
             self.add_time(field_name, dt)
             if step_accum is not None:
                 step_accum[field_name] = float(step_accum.get(field_name, 0.0)) + dt
+
+    def batched_timer(
+        self,
+        *,
+        device: Optional[Union[str, torch.device]] = None,
+        step_accum: Optional[dict[str, float]] = None,
+        sync_on_enter: bool = False,
+    ) -> BatchedSectionTimer:
+        """Create a `BatchedSectionTimer` recording CUDA events per tick with one flush sync."""
+        return BatchedSectionTimer(
+            self,
+            device=device,
+            step_accum=step_accum,
+            sync_on_enter=sync_on_enter,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         raw = asdict(self)
@@ -366,10 +502,27 @@ def resolve_omniplan_snapshot_dir(
     return resolved
 
 
+@dataclass
+class _PrecomputedOmniPlanPriorMask:
+    """Cached per-episode static prior mask avoiding redundant per-tick boolean reductions."""
+
+    prior_ref: torch.Tensor
+    prior_version: int
+    prior_mode: str
+    device: torch.device
+    dtype: torch.dtype
+    known_edge: Optional[torch.Tensor] = None
+    mv_has_known: Optional[torch.Tensor] = None
+    zero_pairing: Optional[torch.Tensor] = None
+    zero_gain_sign: Optional[torch.Tensor] = None
+
+
 def _mask_obs_for_omniplan_prior(
     obs: Mapping[str, Any],
     prior: Optional[torch.Tensor],
     prior_mode: str = "full",
+    *,
+    precomputed: Optional[_PrecomputedOmniPlanPriorMask] = None,
 ) -> Mapping[str, Any]:
     """Ensure FrozenOmniPlan NEVER observes any prior edge masked out of student's `prior`.
 
@@ -388,17 +541,48 @@ def _mask_obs_for_omniplan_prior(
     is_t = isinstance(ref_p, torch.Tensor)
     dev_p = ref_p.device if is_t else torch.device("cpu")
     dt_p = ref_p.dtype if is_t else torch.float32
-    pr_t = prior.detach().to(device=dev_p, dtype=torch.float32)
 
     if prior_mode == "none":
-        out["pairing"] = torch.zeros_like(ref_p) if is_t else torch.zeros_like(torch.as_tensor(ref_p, dtype=dt_p))
-        gs = obs["gain_sign"]
-        out["gain_sign"] = torch.zeros_like(gs) if isinstance(gs, torch.Tensor) else torch.zeros_like(torch.as_tensor(gs, dtype=dt_p))
+        if (
+            precomputed is not None
+            and precomputed.zero_pairing is not None
+            and precomputed.zero_gain_sign is not None
+            and is_t
+            and precomputed.zero_pairing.shape == ref_p.shape
+            and precomputed.zero_pairing.device == dev_p
+            and precomputed.zero_pairing.dtype == dt_p
+            and isinstance(obs["gain_sign"], torch.Tensor)
+            and precomputed.zero_gain_sign.shape == obs["gain_sign"].shape
+            and precomputed.zero_gain_sign.device == obs["gain_sign"].device
+            and precomputed.zero_gain_sign.dtype == obs["gain_sign"].dtype
+        ):
+            out["pairing"] = precomputed.zero_pairing
+            out["gain_sign"] = precomputed.zero_gain_sign
+        else:
+            out["pairing"] = (
+                torch.zeros_like(ref_p) if is_t else torch.zeros_like(torch.as_tensor(ref_p, dtype=dt_p))
+            )
+            gs = obs["gain_sign"]
+            out["gain_sign"] = (
+                torch.zeros_like(gs)
+                if isinstance(gs, torch.Tensor)
+                else torch.zeros_like(torch.as_tensor(gs, dtype=dt_p))
+            )
         out.pop("pair_sign", None)
         return out
 
-    known_edge = (pr_t[..., 0] > 0.5) & (pr_t[..., 2] > 0.5) & (pr_t[..., 1].abs() > 0.5)
-    mv_has_known = known_edge.any(dim=-2)
+    if (
+        precomputed is not None
+        and precomputed.known_edge is not None
+        and precomputed.mv_has_known is not None
+        and precomputed.device == dev_p
+    ):
+        known_edge = precomputed.known_edge
+        mv_has_known = precomputed.mv_has_known
+    else:
+        pr_t = prior.detach().to(device=dev_p, dtype=torch.float32)
+        known_edge = (pr_t[..., 0] > 0.5) & (pr_t[..., 2] > 0.5) & (pr_t[..., 1].abs() > 0.5)
+        mv_has_known = known_edge.any(dim=-2)
 
     p_cur = ref_p if is_t else torch.as_tensor(ref_p, device=dev_p, dtype=dt_p)
     if p_cur.ndim == 2 and known_edge.ndim == 3:
@@ -443,6 +627,8 @@ class FrozenOmniPlanTeacher:
         *,
         device: Optional[Union[str, torch.device]] = None,
         use_bf16: bool = False,
+        compile_step: bool = False,
+        use_fp64_clip: bool = True,
         snapshot_dir: Optional[Path] = None,
         config_meta: Optional[Mapping[str, Any]] = None,
     ) -> None:
@@ -456,9 +642,131 @@ class FrozenOmniPlanTeacher:
         for p in self.net.parameters():
             p.requires_grad_(False)
         self.use_bf16: bool = bool(use_bf16 and dev.type == "cuda")
+        self.use_fp64_clip: bool = bool(use_fp64_clip)
+        self.compile_step_requested: bool = bool(compile_step)
+        self.compile_step_active: bool = False
+        self.compile_step_fallback_reason: Optional[str] = None
+        self._compile_fallback_logged: bool = False
         self.snapshot_dir: Optional[Path] = snapshot_dir
         self.config_meta: dict[str, Any] = dict(config_meta) if config_meta is not None else {}
         self._state: Optional[PolicyStateM2] = None
+        self._prior_mask_cache: Optional[_PrecomputedOmniPlanPriorMask] = None
+        if self.compile_step_requested:
+            self.enable_compile_step()
+
+    def _log_compile_fallback_once(self, reason: str) -> None:
+        self.compile_step_fallback_reason = str(reason)
+        if not self._compile_fallback_logged:
+            self._compile_fallback_logged = True
+            _LOG.warning(
+                "FrozenOmniPlanTeacher(compile_step=True): falling back to eager forward_step (%s)",
+                reason,
+            )
+
+    def enable_compile_step(self) -> bool:
+        """Attempt `AIOM2Net.compile_modules(seq=False, step=True, step_mode='default')` on Linux CUDA.
+
+        Gracefully logs once and falls back to eager mode with zero crash whenever CUDA/Linux/Triton
+        or Inductor compilation is unavailable.
+        """
+        self.compile_step_requested = True
+        if self.device.type != "cuda":
+            self.compile_step_active = False
+            self._log_compile_fallback_once(f"device={self.device} is not CUDA")
+            return False
+        ok, reason = _cuda_triton_compile_available()
+        if not ok:
+            self.compile_step_active = False
+            self._log_compile_fallback_once(reason)
+            return False
+        try:
+            self.net.compile_modules(seq=False, step=True, step_mode="default")
+            self.compile_step_active = True
+            self.compile_step_fallback_reason = None
+            return True
+        except Exception as exc:
+            try:
+                self.net.clear_compiled_modules()
+            except Exception:
+                pass
+            self.compile_step_active = False
+            self._log_compile_fallback_once(f"compile_modules failed: {type(exc).__name__}: {exc}")
+            return False
+
+    def disable_compile_step(self) -> None:
+        if self.compile_step_active:
+            try:
+                self.net.clear_compiled_modules()
+            except Exception:
+                pass
+        self.compile_step_active = False
+
+    def _get_prior_mask_cache(
+        self,
+        obs: Mapping[str, Any],
+        prior: Optional[torch.Tensor],
+        prior_mode: str,
+    ) -> Optional[_PrecomputedOmniPlanPriorMask]:
+        if prior is None or prior_mode == "full":
+            return None
+        ref_p = obs["pairing"]
+        is_t = isinstance(ref_p, torch.Tensor)
+        dev_p = ref_p.device if is_t else torch.device("cpu")
+        dt_p = ref_p.dtype if is_t else torch.float32
+        ver = int(getattr(prior, "_version", -1))
+        c = self._prior_mask_cache
+        if (
+            c is not None
+            and c.prior_ref is prior
+            and c.prior_version == ver
+            and c.prior_mode == prior_mode
+            and c.device == dev_p
+            and c.dtype == dt_p
+        ):
+            if prior_mode != "none":
+                return c
+            if (
+                is_t
+                and c.zero_pairing is not None
+                and c.zero_pairing.shape == ref_p.shape
+                and isinstance(obs["gain_sign"], torch.Tensor)
+                and c.zero_gain_sign is not None
+                and c.zero_gain_sign.shape == obs["gain_sign"].shape
+            ):
+                return c
+
+        if prior_mode == "none":
+            zp = torch.zeros_like(ref_p) if is_t else torch.zeros_like(torch.as_tensor(ref_p, dtype=dt_p))
+            gs = obs["gain_sign"]
+            zg = (
+                torch.zeros_like(gs)
+                if isinstance(gs, torch.Tensor)
+                else torch.zeros_like(torch.as_tensor(gs, dtype=dt_p))
+            )
+            c = _PrecomputedOmniPlanPriorMask(
+                prior_ref=prior,
+                prior_version=ver,
+                prior_mode=prior_mode,
+                device=dev_p,
+                dtype=dt_p,
+                zero_pairing=zp,
+                zero_gain_sign=zg,
+            )
+        else:
+            pr_t = prior.detach().to(device=dev_p, dtype=torch.float32)
+            known_edge = (pr_t[..., 0] > 0.5) & (pr_t[..., 2] > 0.5) & (pr_t[..., 1].abs() > 0.5)
+            mv_has_known = known_edge.any(dim=-2)
+            c = _PrecomputedOmniPlanPriorMask(
+                prior_ref=prior,
+                prior_version=ver,
+                prior_mode=prior_mode,
+                device=dev_p,
+                dtype=dt_p,
+                known_edge=known_edge,
+                mv_has_known=mv_has_known,
+            )
+        self._prior_mask_cache = c
+        return c
 
     @classmethod
     def from_net(
@@ -467,9 +775,17 @@ class FrozenOmniPlanTeacher:
         *,
         device: Optional[Union[str, torch.device]] = None,
         use_bf16: bool = False,
+        compile_step: bool = False,
+        use_fp64_clip: bool = True,
     ) -> "FrozenOmniPlanTeacher":
         """Wrap an injected `AIOM2Net` (e.g. tiny mock net for fast CPU unit tests)."""
-        return cls(net, device=device, use_bf16=use_bf16)
+        return cls(
+            net,
+            device=device,
+            use_bf16=use_bf16,
+            compile_step=compile_step,
+            use_fp64_clip=use_fp64_clip,
+        )
 
     @classmethod
     def from_pretrained(
@@ -478,6 +794,8 @@ class FrozenOmniPlanTeacher:
         *,
         device: Union[str, torch.device] = "cpu",
         use_bf16: bool = False,
+        compile_step: bool = False,
+        use_fp64_clip: bool = True,
         repo_id: str = OMNIPLAN_HF_REPO_ID,
         revision: str = OMNIPLAN_HF_REVISION,
         allow_download: bool = True,
@@ -505,6 +823,8 @@ class FrozenOmniPlanTeacher:
             net,
             device=dev,
             use_bf16=use_bf16,
+            compile_step=compile_step,
+            use_fp64_clip=use_fp64_clip,
             snapshot_dir=snap_dir,
             config_meta=cfg_file,
         )
@@ -512,6 +832,7 @@ class FrozenOmniPlanTeacher:
     def reset(self) -> None:
         """Reset stateful single-step cache for a fresh episode."""
         self._state = None
+        self._prior_mask_cache = None
 
     @torch.no_grad()
     def step(
@@ -523,7 +844,7 @@ class FrozenOmniPlanTeacher:
         prior: Optional[torch.Tensor] = None,
         prior_mode: str = "full",
         units: str = "normalized",
-        use_fp64_clip: bool = True,
+        use_fp64_clip: Optional[bool] = None,
         return_raw: bool = False,
     ) -> Any:
         """Exact single-step nodual forward advancing strictly via real executed `prev_act`.
@@ -531,7 +852,12 @@ class FrozenOmniPlanTeacher:
         Returns `(a_exec, auth_mask, next_state)` (or `(a_exec, auth_mask, next_state, a_raw)`
         when `return_raw=True`).
         """
-        obs_eff = _mask_obs_for_omniplan_prior(obs, prior, prior_mode=prior_mode)
+        eff_fp64 = self.use_fp64_clip if use_fp64_clip is None else bool(use_fp64_clip)
+        if prior is None or prior_mode == "full":
+            obs_eff = obs
+        else:
+            p_cache = self._get_prior_mask_cache(obs, prior, prior_mode)
+            obs_eff = _mask_obs_for_omniplan_prior(obs, prior, prior_mode=prior_mode, precomputed=p_cache)
         ref_u = obs["mv_pos"]
         unbatched = (isinstance(ref_u, torch.Tensor) and ref_u.ndim == 1) or (
             not isinstance(ref_u, torch.Tensor) and torch.as_tensor(ref_u).ndim == 1
@@ -544,7 +870,9 @@ class FrozenOmniPlanTeacher:
                 sh = ref_u.shape if isinstance(ref_u, torch.Tensor) else torch.as_tensor(ref_u).shape
                 pa = torch.zeros((int(sh[0]), int(sh[1])), device=self.device, dtype=torch.float32)
         else:
-            pa = prev_act.detach().to(device=self.device, dtype=torch.float32)
+            pa = prev_act.detach()
+            if pa.device != self.device or pa.dtype != torch.float32:
+                pa = pa.to(device=self.device, dtype=torch.float32)
 
         cv_f, mv_f, pair, cm, mm, s_sign = encode_public_obs_m2(
             obs_eff,
@@ -566,16 +894,44 @@ class FrozenOmniPlanTeacher:
 
         ac_type = self.device.type if self.device.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
         with torch.amp.autocast(device_type=ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
-            mu, _ls, _hcv, _hmv, _zp, next_state = self.net.forward_step(
-                cv_f,
-                mv_f,
-                pair,
-                cm,
-                mm,
-                state,
-                dual_mv=None,
-                known_no_dual=True,
-            )
+            if self.compile_step_active:
+                try:
+                    mu, _ls, _hcv, _hmv, _zp, next_state = self.net.forward_step(
+                        cv_f,
+                        mv_f,
+                        pair,
+                        cm,
+                        mm,
+                        state,
+                        dual_mv=None,
+                        known_no_dual=True,
+                    )
+                except Exception as exc:
+                    self.disable_compile_step()
+                    self._log_compile_fallback_once(
+                        f"runtime compiled forward_step failed: {type(exc).__name__}: {exc}"
+                    )
+                    mu, _ls, _hcv, _hmv, _zp, next_state = self.net.forward_step(
+                        cv_f,
+                        mv_f,
+                        pair,
+                        cm,
+                        mm,
+                        state,
+                        dual_mv=None,
+                        known_no_dual=True,
+                    )
+            else:
+                mu, _ls, _hcv, _hmv, _zp, next_state = self.net.forward_step(
+                    cv_f,
+                    mv_f,
+                    pair,
+                    cm,
+                    mm,
+                    state,
+                    dual_mv=None,
+                    known_no_dual=True,
+                )
 
         a_can = torch.tanh(mu.float()) * mm
         a_raw_b = (a_can * s_sign).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
@@ -585,7 +941,7 @@ class FrozenOmniPlanTeacher:
             a_raw,
             device=self.device,
             unbatched=unbatched,
-            use_fp64=use_fp64_clip,
+            use_fp64=eff_fp64,
         )
         if return_raw:
             return a_exec, auth_mask, next_state, a_raw
@@ -600,7 +956,7 @@ class FrozenOmniPlanTeacher:
         prior: Optional[torch.Tensor] = None,
         prior_mode: str = "full",
         units: str = "normalized",
-        use_fp64_clip: bool = True,
+        use_fp64_clip: Optional[bool] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Stateful convenience wrapper around `step()` advancing internal `PolicyStateM2`."""
         a_exec, auth_mask, next_state = self.step(
@@ -626,7 +982,7 @@ class FrozenOmniPlanTeacher:
         units: str = "normalized",
         warmup_len: int = 0,
         warmup_chunk_len: int = 128,
-        use_fp64_clip: bool = True,
+        use_fp64_clip: Optional[bool] = None,
         return_raw: bool = False,
     ) -> Any:
         """One-shot parallel nodual sequence relabeling via `warmup_prefix_state` + `forward_seq`.
@@ -651,6 +1007,7 @@ class FrozenOmniPlanTeacher:
             raise ValueError(
                 f"prev_exec_acts length ({len(prev_exec_acts)}) != obs_list length ({t_tot})"
             )
+        eff_fp64 = self.use_fp64_clip if use_fp64_clip is None else bool(use_fp64_clip)
         s_warm = max(0, min(int(warmup_len), t_tot - 1))
 
         cv_l: list[torch.Tensor] = []
@@ -660,16 +1017,27 @@ class FrozenOmniPlanTeacher:
         mm_l: list[torch.Tensor] = []
         ss_l: list[torch.Tensor] = []
 
+        p_cache = (
+            self._get_prior_mask_cache(obs_list[0], prior, prior_mode)
+            if (prior is not None and prior_mode != "full")
+            else None
+        )
         for t_i in range(t_tot):
             obs_t = obs_list[t_i]
-            obs_eff = _mask_obs_for_omniplan_prior(obs_t, prior, prior_mode=prior_mode)
+            obs_eff = (
+                obs_t
+                if (prior is None or prior_mode == "full")
+                else _mask_obs_for_omniplan_prior(obs_t, prior, prior_mode=prior_mode, precomputed=p_cache)
+            )
             pa_raw = prev_exec_acts[t_i]
             if pa_raw is None:
                 ref_u = obs_t["mv_pos"]
                 sh = ref_u.shape if isinstance(ref_u, torch.Tensor) else torch.as_tensor(ref_u).shape
                 pa_t = torch.zeros(tuple(int(x) for x in sh), device=self.device, dtype=torch.float32)
             else:
-                pa_t = pa_raw.detach().to(device=self.device, dtype=torch.float32)
+                pa_t = pa_raw.detach()
+                if pa_t.device != self.device or pa_t.dtype != torch.float32:
+                    pa_t = pa_t.to(device=self.device, dtype=torch.float32)
             cv_f, mv_f, pair, cm, mm, s_sign = encode_public_obs_m2(
                 obs_eff,
                 pa_t,
@@ -744,7 +1112,7 @@ class FrozenOmniPlanTeacher:
                 a_raw_seq[:, idx_o],
                 device=self.device,
                 unbatched=False,
-                use_fp64=use_fp64_clip,
+                use_fp64=eff_fp64,
             )
             exec_l.append(exec_o)
             auth_l.append(auth_o)
@@ -811,9 +1179,7 @@ def compute_obs_clean_mask(
         | ((fspec.kind == FAULT_DROPOUT) & (~fspec.flagged))
     )
     silent_slot = on & is_silent_kind  # (B, F)
-    if not bool(silent_slot.any().item()):
-        return torch.ones((b,), device=dev, dtype=torch.bool)
-
+    # Zero `.item()` syncs on CUDA: pure tensor boolean ops preserve exact bit-identical mask.
     silent_row_c = (silent_slot[:, :, None] & fspec.row_mask).any(dim=1)  # (B, ncv) canonical order
     silent_row_pub = _apply_row_perm_local(silent_row_c.to(dtype=torch.float32), batch.row_perm) > 0.5
 
@@ -878,12 +1244,14 @@ class OracleM2TeacherAdapter:
         replan_every: int = 2,
         horizon: int = 80,
         fast_linear_kernels: bool = True,
+        use_fp64_clip: bool = True,
     ) -> None:
         self._oracle = AdaptiveCausalOracleM2(
             horizon=int(horizon),
             replan_every=max(1, int(replan_every)),
             fast_linear_kernels=bool(fast_linear_kernels),
         )
+        self.use_fp64_clip: bool = bool(use_fp64_clip)
         self._reset_done = False
 
     def reset(self, batch: ProcessBatch) -> None:
@@ -899,7 +1267,7 @@ class OracleM2TeacherAdapter:
         k: int,
         *,
         device: Optional[Union[str, torch.device]] = None,
-        use_fp64_clip: bool = True,
+        use_fp64_clip: Optional[bool] = None,
         plan_len: int = 0,
     ) -> Any:
         """Query `AdaptiveCausalOracleM2` at `(batch, state, k)` in public MV frame.
@@ -908,6 +1276,7 @@ class OracleM2TeacherAdapter:
         """
         if not self._reset_done:
             self.reset(batch)
+        eff_fp64 = self.use_fp64_clip if use_fp64_clip is None else bool(use_fp64_clip)
         sim_dev = batch.device
         out_dev = torch.device(device) if device is not None else sim_dev
         b, nmv = int(batch.n), int(batch.nmv)
@@ -924,7 +1293,7 @@ class OracleM2TeacherAdapter:
             a_pub_raw,
             device=out_dev,
             unbatched=False,
-            use_fp64=use_fp64_clip,
+            use_fp64=eff_fp64,
         )
         if plan_len <= 0:
             return a_exec, auth_mask
@@ -959,8 +1328,9 @@ class StaticMPCTeacherAdapter:
 
     PRIVILEGED: bool = False
 
-    def __init__(self, mpc: StaticMPC) -> None:
+    def __init__(self, mpc: StaticMPC, *, use_fp64_clip: bool = True) -> None:
         self._mpc = mpc
+        self.use_fp64_clip: bool = bool(use_fp64_clip)
 
     @classmethod
     def from_batch(
@@ -969,6 +1339,7 @@ class StaticMPCTeacherAdapter:
         *,
         robust: bool = True,
         fast_cuda_f32: bool = True,
+        use_fp64_clip: bool = True,
     ) -> "StaticMPCTeacherAdapter":
         # Check if StaticMPC accepts fast_cuda_f32 natively; otherwise configure its DMCSolver cleanly
         # without mutating hflash/ source files!
@@ -1000,7 +1371,7 @@ class StaticMPCTeacherAdapter:
                 fast_cuda_f32=True,
             )
             mpc._rebuild_shift_caches()
-        return cls(mpc)
+        return cls(mpc, use_fp64_clip=use_fp64_clip)
 
     @torch.no_grad()
     def step(
@@ -1008,8 +1379,9 @@ class StaticMPCTeacherAdapter:
         obs: Mapping[str, Any],
         *,
         device: Optional[Union[str, torch.device]] = None,
-        use_fp64_clip: bool = True,
+        use_fp64_clip: Optional[bool] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        eff_fp64 = self.use_fp64_clip if use_fp64_clip is None else bool(use_fp64_clip)
         out_dev = torch.device(device) if device is not None else self._mpc._S_pub.device
         a_raw = self._mpc.act(obs).to(device=out_dev, dtype=torch.float32).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
         auth_mask, a_exec = compute_public_write_auth_and_clip(
@@ -1017,7 +1389,7 @@ class StaticMPCTeacherAdapter:
             a_raw,
             device=out_dev,
             unbatched=False,
-            use_fp64=use_fp64_clip,
+            use_fp64=eff_fp64,
         )
         return a_exec, auth_mask
 
@@ -1107,6 +1479,8 @@ class CausalTeacherBank:
         omniplan_dir: Optional[Union[str, Path]] = None,
         device: Union[str, torch.device] = "cpu",
         use_bf16: bool = False,
+        compile_omniplan_step: bool = False,
+        fast_fp32_clip: bool = False,
         seed: int = 5001,
         oracle_prob: float = 0.50,
         allow_partial_oracle: bool = False,
@@ -1116,6 +1490,8 @@ class CausalTeacherBank:
     ) -> None:
         self.device: torch.device = torch.device(device)
         self.use_bf16: bool = bool(use_bf16 and self.device.type == "cuda")
+        self.compile_omniplan_step: bool = bool(compile_omniplan_step)
+        self.fast_fp32_clip: bool = bool(fast_fp32_clip)
         self.seed: int = int(seed)
         self.oracle_prob: float = max(0.0, min(1.0, float(oracle_prob)))
         self.allow_partial_oracle: bool = bool(allow_partial_oracle)
@@ -1124,6 +1500,8 @@ class CausalTeacherBank:
         self._omniplan: Optional[FrozenOmniPlanTeacher] = omniplan
         self._omniplan_dir = omniplan_dir
         self._allow_download = bool(allow_download)
+        if self._omniplan is not None and self.compile_omniplan_step and not self._omniplan.compile_step_active:
+            self._omniplan.enable_compile_step()
 
     @property
     def omniplan(self) -> FrozenOmniPlanTeacher:
@@ -1132,9 +1510,21 @@ class CausalTeacherBank:
                 self._omniplan_dir,
                 device=self.device,
                 use_bf16=self.use_bf16,
+                compile_step=self.compile_omniplan_step,
+                use_fp64_clip=(not self.fast_fp32_clip),
                 allow_download=self._allow_download,
             )
         return self._omniplan
+
+    def release_gpu(self) -> None:
+        """Release cached OmniPlan weights & compiled hooks from GPU memory (Stage 3b transition)."""
+        if self._omniplan is not None:
+            self._omniplan.disable_compile_step()
+            self._omniplan.reset()
+            net = getattr(self._omniplan, "net", None)
+            if isinstance(net, nn.Module):
+                net.to("cpu")
+            self._omniplan = None
 
     def route_apriori(
         self,
@@ -1278,18 +1668,27 @@ class CausalTeacherBank:
         )
 
     def make_oracle_adapter(self, batch: ProcessBatch) -> OracleM2TeacherAdapter:
-        adapter = OracleM2TeacherAdapter(replan_every=self.oracle_replan_every)
+        adapter = OracleM2TeacherAdapter(
+            replan_every=self.oracle_replan_every,
+            use_fp64_clip=(not self.fast_fp32_clip),
+        )
         adapter.reset(batch)
         return adapter
 
     def make_static_mpc_adapter(self, batch: ProcessBatch) -> StaticMPCTeacherAdapter:
-        return StaticMPCTeacherAdapter.from_batch(batch, robust=True, fast_cuda_f32=True)
+        return StaticMPCTeacherAdapter.from_batch(
+            batch,
+            robust=True,
+            fast_cuda_f32=True,
+            use_fp64_clip=(not self.fast_fp32_clip),
+        )
 
 
 __all__ = [
     "OMNIPLAN_HF_REPO_ID",
     "OMNIPLAN_HF_REVISION",
     "TeacherKind",
+    "BatchedSectionTimer",
     "ComputeLedger",
     "FrozenOmniPlanTeacher",
     "OracleM2TeacherAdapter",

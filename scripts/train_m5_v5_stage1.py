@@ -64,6 +64,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--oracle-prob", type=float, default=0.50)
     ap.add_argument("--fault-static-mpc-prob", type=float, default=0.20)
     ap.add_argument("--oracle-replan-every", type=int, default=2)
+    ap.add_argument("--compile-omniplan-step", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--fast-fp32-clip", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--env-prefetch", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--env-workers", type=int, default=2)
 
     # Phase 1a / Phase 1b Schedule & Episodes
     ap.add_argument("--stage1a-iters", type=int, default=200)
@@ -119,7 +123,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=",".join(DEV_DIAG_SUITE_ORDER),
         help="Comma-separated Pure-DEV suite names",
     )
-    ap.add_argument("--full-eval-every", type=int, default=100)
+    ap.add_argument("--full-eval-every", type=int, default=None)
+    ap.add_argument("--full-eval-at-handoffs", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--full-eval-milestones", type=str, default=None)
     ap.add_argument("--full-eval-steps", type=int, default=720)
     ap.add_argument("--full-eval-n-scale", type=float, default=1.0)
     ap.add_argument("--final-full-eval", action=argparse.BooleanOptionalAction, default=False)
@@ -133,6 +139,21 @@ def config_from_args(args: argparse.Namespace) -> Stage1DaggerConfig:
     for s in suites_raw:
         if s not in DEV_DIAG_SUITES:
             raise ValueError(f"Unknown --eval-suites entry {s!r}; valid: {tuple(DEV_DIAG_SUITES.keys())}")
+    milestones: tuple[int, ...] = ()
+    if args.full_eval_milestones is not None and str(args.full_eval_milestones).strip() != "":
+        ms_vals = [int(tok.strip()) for tok in str(args.full_eval_milestones).split(",") if tok.strip()]
+        if any(v <= 0 for v in ms_vals):
+            raise ValueError("--full-eval-milestones entries must be positive ints")
+        milestones = tuple(sorted(set(ms_vals)))
+    elif bool(args.full_eval_at_handoffs):
+        pts = [int(args.stage1a_iters), int(args.stage1a_iters) + int(args.stage1b_iters)]
+        milestones = tuple(sorted({p for p in pts if p > 0}))
+    if args.full_eval_every is not None:
+        full_eval_every = int(args.full_eval_every)
+    elif len(milestones) > 0:
+        full_eval_every = 0
+    else:
+        full_eval_every = 100
     return Stage1DaggerConfig(
         out_dir=str(args.out_dir),
         size=str(args.size),
@@ -154,6 +175,10 @@ def config_from_args(args: argparse.Namespace) -> Stage1DaggerConfig:
         oracle_prob=float(args.oracle_prob),
         fault_static_mpc_prob=float(args.fault_static_mpc_prob),
         oracle_replan_every=int(args.oracle_replan_every),
+        compile_omniplan_step=bool(args.compile_omniplan_step),
+        fast_fp32_clip=bool(args.fast_fp32_clip),
+        env_prefetch=bool(args.env_prefetch),
+        env_workers=int(args.env_workers),
         stage1a_iters=int(args.stage1a_iters),
         stage1b_iters=int(args.stage1b_iters),
         batch_size=int(args.batch_size),
@@ -193,7 +218,8 @@ def config_from_args(args: argparse.Namespace) -> Stage1DaggerConfig:
         eval_steps=int(args.eval_steps),
         eval_n_scale=float(args.eval_n_scale),
         eval_suites=tuple(suites_raw) if suites_raw else DEV_DIAG_SUITE_ORDER,
-        full_eval_every=int(args.full_eval_every),
+        full_eval_every=full_eval_every,
+        full_eval_milestones=milestones,
         full_eval_steps=int(args.full_eval_steps),
         full_eval_n_scale=float(args.full_eval_n_scale),
         final_full_eval=bool(args.final_full_eval),
