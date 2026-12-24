@@ -551,7 +551,7 @@ def test_sanitize_json_and_all_probes_handle_nan_inf_strict_json(tmp_path):
     assert len(item["curves"]["eval"]) == 1
     json.dumps(item, allow_nan=False)
 
-    # (b) Windows probe executed directly via Python stdin (same transport as poll_worker('baolong'))
+    # (b) Windows probe executed directly via Python stdin (same transport as WORKER_WINDOWS hosts)
     win_script = ts._windows_probe_py([str(tmp_path)])
     win_res = subprocess.run([sys.executable, "-"], input=win_script, text=True, capture_output=True, check=True)
     win_line = win_res.stdout.strip().splitlines()[-1]
@@ -573,9 +573,14 @@ def test_sanitize_json_and_all_probes_handle_nan_inf_strict_json(tmp_path):
 
 
 def test_windows_worker_probe_uses_stdin_with_tiny_cmdline(monkeypatch):
-    """poll_worker('baolong') sends _windows_probe_py over stdin via '<win_py> -' so cmdline stays < 512 chars."""
+    """poll_worker for a WORKER_WINDOWS host sends _windows_probe_py over stdin via '<win_py> -' (< 512 chars)."""
     now = 1_797_960_000.0
     captured = []
+    monkeypatch.setitem(
+        ts.WORKER_WINDOWS,
+        "winbox",
+        (r"D:\codebase\AIOGym2\.venv\Scripts\python.exe", (r"D:\aiogym2-runs",)),
+    )
 
     fake_payload = {
         "now": now,
@@ -641,7 +646,7 @@ def test_windows_worker_probe_uses_stdin_with_tiny_cmdline(monkeypatch):
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(fake_payload, allow_nan=False) + "\n", stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    runs = ts.poll_worker("baolong", keep_h=24.0, now=now)
+    runs = ts.poll_worker("winbox", keep_h=24.0, now=now)
     assert len(captured) == 1
     cmd, kwargs = captured[0]
 
@@ -673,6 +678,127 @@ def test_windows_worker_probe_uses_stdin_with_tiny_cmdline(monkeypatch):
     assert r["hardware"]["vram_total_gb"] == 16.0
     assert len(r["curves"]["train"]) == 2
     json.dumps(runs, allow_nan=False)
+
+
+def test_poll_worker_baolong_uses_wsl_ubuntu_probe(monkeypatch):
+    """baolong uses WSL2 Ubuntu probe (/root/AIOGym2 + /mnt/d/aiogym2-runs) rather than WORKER_WINDOWS."""
+    assert ts.WORKER_WSL["baolong"] == ("Ubuntu", "root")
+    assert "baolong" not in ts.WORKER_WINDOWS
+
+    now = 1_798_200_000.0
+    gpu_4090 = {
+        "gpu_name": "NVIDIA GeForce RTX 4090 Laptop GPU",
+        "temp_c": 58.0,
+        "power_w": 135.0,
+        "util_pct": 96.0,
+        "mem_used_mb": 10240.0,
+        "mem_total_mb": 16376.0,
+    }
+    wsl_payload = {
+        "now": now,
+        "train_modules": list(ts.TRAIN_MODULES),
+        "gpu": gpu_4090,
+        "jobs": [
+            {
+                "job": "AIO-M.5.6M.V51-Small-s5001",
+                "spec": {"cmd": ["python3", "scripts/train_m5_v5.py", "--v5-flagship"], "started": now - 600},
+                "standalone": True,
+                "running": True,
+                "proc_started": now - 600,
+                "exit": None,
+                "heartbeat": {"gpu": gpu_4090},
+                "gpu_info": gpu_4090,
+                "config": {
+                    "trainer": "m5_v5_stage1_dagger",
+                    "model_name": "AIO M.5.6M.PureNeural",
+                    "m5_cfg": {"size": "small"},
+                    "train_cfg": {"stage1a_iters": 80, "stage1b_iters": 80, "seed": 5001},
+                },
+                "ledger": None,
+                "metrics": [
+                    {"step": 10, "step_s": 14.0, "elapsed_s": 140.0, "loss_total": 0.41},
+                    {"step": 11, "step_s": 13.8, "elapsed_s": 153.8, "loss_total": 0.39},
+                ],
+                "metrics_mtime": now - 10,
+                "train_curve": [
+                    {"step": 10, "loss_total": 0.41, "step_s": 14.0},
+                    {"step": 11, "loss_total": 0.39, "step_s": 13.8},
+                ],
+                "eval_curve": [],
+                "eval_rows": [],
+                "best_eval": None,
+            },
+            {
+                "job": "AIO-M.5.21M.V51-Medium-s5001",
+                "spec": {"cmd": ["python3", "scripts/train_m5_v5.py", "--v5-flagship"], "started": now - 900},
+                "standalone": True,
+                "running": True,
+                "proc_started": now - 900,
+                "exit": None,
+                "heartbeat": {"gpu": gpu_4090},
+                "gpu_info": gpu_4090,
+                "config": {
+                    "trainer": "m5_v5_stage1_dagger",
+                    "model_name": "AIO M.5.21M.PureNeural",
+                    "m5_cfg": {"size": "medium"},
+                    "train_cfg": {"stage1a_iters": 80, "stage1b_iters": 80, "seed": 5001},
+                },
+                "ledger": None,
+                "metrics": [{"step": 5, "step_s": 25.0, "elapsed_s": 125.0, "loss_total": 0.50}],
+                "metrics_mtime": now - 12,
+                "train_curve": [{"step": 5, "loss_total": 0.50, "step_s": 25.0}],
+                "eval_curve": [],
+                "eval_rows": [],
+                "best_eval": None,
+            },
+        ],
+    }
+
+    # 1. Fast path: zero-stdin MTU-safe WSL2 Ubuntu --worker-probe
+    fast_calls = []
+
+    def fake_fast(cmd, **kwargs):
+        fast_calls.append((cmd, kwargs))
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps(wsl_payload, allow_nan=False) + "\n", stderr=""
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_fast)
+    runs = ts.poll_worker("baolong", keep_h=24.0, now=now)
+    assert len(fast_calls) == 1
+    cmd0, kw0 = fast_calls[0]
+    assert "baolong" in cmd0
+    assert cmd0[-1] == "wsl -d Ubuntu -u root -- PYTHONPATH=/root/AIOGym2 python3 -m monitoring.train_status --worker-probe"
+    assert kw0.get("stdin") == subprocess.DEVNULL
+    assert kw0.get("encoding") == "utf-8" and kw0.get("errors") == "replace"
+    assert len(runs) == 2
+    by_name = {r["name"]: r for r in runs}
+    assert by_name["AIO-M.5.6M.V51-Small-s5001"]["label"] == "AIO M.5.6M · seed 5001"
+    assert by_name["AIO-M.5.6M.V51-Small-s5001"]["label_zh"] == "AIO M.5.6M · 种子 5001"
+    assert by_name["AIO-M.5.21M.V51-Medium-s5001"]["label"] == "AIO M.5.21M · seed 5001"
+    assert by_name["AIO-M.5.21M.V51-Medium-s5001"]["label_zh"] == "AIO M.5.21M · 种子 5001"
+    assert by_name["AIO-M.5.6M.V51-Small-s5001"]["hardware"]["gpu_name"] == "NVIDIA GeForce RTX 4090 Laptop GPU"
+    json.dumps(runs, allow_nan=False)
+
+    # 2. Fallback path when remote --worker-probe fails: uses WSL2 Ubuntu `bash -s` with `/mnt/d/aiogym2-runs`
+    fb_calls = []
+
+    def fake_fallback(cmd, **kwargs):
+        fb_calls.append((cmd, kwargs))
+        if len(fb_calls) == 1:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="probe error")
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps(wsl_payload, allow_nan=False) + "\n", stderr=""
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_fallback)
+    runs_fb = ts.poll_worker("baolong", keep_h=24.0, now=now)
+    assert len(fb_calls) == 2
+    assert fb_calls[0][0][-1] == "wsl -d Ubuntu -u root -- PYTHONPATH=/root/AIOGym2 python3 -m monitoring.train_status --worker-probe"
+    assert fb_calls[1][0][-1] == "wsl -d Ubuntu -u root -- bash -s"
+    assert "/mnt/d/aiogym2-runs" in (fb_calls[1][1].get("input") or "")
+    assert "/root/aio-runs" in (fb_calls[1][1].get("input") or "")
+    assert len(runs_fb) == 2
 
 
 def test_guomao_stale_worker_probe_fallback_sanitizes_and_preserves_g4_priority(tmp_path, monkeypatch):

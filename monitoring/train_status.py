@@ -66,10 +66,9 @@ WORKER_SSH_OPTS = (
 )
 WORKER_WSL = {
     'guomao': ('Ubuntu-24.04', 'root'),
+    'baolong': ('Ubuntu', 'root'),
 }
-WORKER_WINDOWS = {
-    'baolong': (r'D:\codebase\AIOGym2\.venv\Scripts\python.exe', (r'D:\aiogym2-runs',)),
-}
+WORKER_WINDOWS = {}
 WORKER_RUNS_ROOT = '/root/aio-runs'
 WORKER_RUNS_ROOTS = ('/root/aio-runs', '/mnt/d/aiogym2-runs')
 
