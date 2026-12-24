@@ -40,7 +40,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="AIO M.6 Clean Two-Phase Trainer CLI")
     ap.add_argument(
         "--m6-flagship", action="store_true", default=False,
-        help="Blackwell G4 flagship preset (size=flagship ~250M, p1=200 lr=1.5e-4 muon=1.5 aux=0.08, p2=160 lr=2e-5, bs=64, mb=16/8/4, grad_ckpt=True, eval=25, full=50,120,200,280,360, bf16, workers=4, resume=AUTO)",
+        help="Blackwell G4 flagship preset (size=flagship ~250M, p1=500 lr=1.5e-4 muon=1.5 aux=0.08, p2=160 lr=2e-5, bs=64, mb=16/8/4, grad_ckpt=True, eval=25, full=50,120,200,350,500,580,660, p2_prefix=0,32,64,128, bf16, workers=4, resume=AUTO)",
     )
     ap.add_argument("--stage", type=str, default="all", choices=("all", "phase1", "phase2"))
     ap.add_argument("--size", type=str, default=None, choices=tuple(M6_SIZES.keys()))
@@ -99,7 +99,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--phase2-ent-coef", type=float, default=1e-3)
     ap.add_argument("--phase2-std-min", type=float, default=0.04)
     ap.add_argument("--phase2-std-max", type=float, default=0.15)
-    ap.add_argument("--phase2-prefix-choices", type=str, default="32,64,128")
+    ap.add_argument("--phase2-prefix-choices", type=str, default="0,32,64,128")
 
     # Eval, Checkpointing & Workers
     ap.add_argument("--eval-every", type=int, default=None)
@@ -122,15 +122,15 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
     for s in suites:
         if s not in DEV_DIAG_SUITES:
             raise ValueError(f"Unknown --eval-suites entry {s!r}; valid: {tuple(DEV_DIAG_SUITES.keys())}")
-    full_steps = _parse_int_csv(args.full_eval_steps, flag_name="--full-eval-steps") if args.full_eval_steps is not None else (50, 120, 200, 280, 360)
-    prefixes = _parse_int_csv(args.phase2_prefix_choices, flag_name="--phase2-prefix-choices", allow_zero=True) or (32, 64, 128)
+    full_steps = _parse_int_csv(args.full_eval_steps, flag_name="--full-eval-steps") if args.full_eval_steps is not None else (50, 120, 200, 350, 500, 580, 660)
+    prefixes = _parse_int_csv(args.phase2_prefix_choices, flag_name="--phase2-prefix-choices", allow_zero=True) or (0, 32, 64, 128)
 
     return M6TrainConfig(
         size=str(_pick(args.size, "flagship", "flagship", flagship=fl)), out_dir=str(args.out_dir), seed=int(args.seed),
         device=str(args.device), bf16=bool(_pick(args.bf16, True, True, flagship=fl)), compile_model=bool(args.compile_model),
         grad_ckpt=_pick(args.grad_ckpt, True, True, flagship=fl), grad_ckpt_min_nodes=int(args.grad_ckpt_min_nodes),
         stage=str(args.stage), init_from=args.init_from,  # type: ignore[arg-type]
-        phase1_iters=int(_pick(args.phase1_iters, 200, 200, flagship=fl)),
+        phase1_iters=int(_pick(args.phase1_iters, 500, 500, flagship=fl)),
         phase1_lr=float(_pick(args.phase1_lr, 1.5e-4, 1.5e-4, flagship=fl)),
         muon_lr_mult=float(_pick(args.muon_lr_mult, 1.5, 1.5, flagship=fl)),
         lr_warmup_steps=int(args.lr_warmup_steps),

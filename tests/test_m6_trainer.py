@@ -26,6 +26,7 @@ from typing import Any
 import pytest
 import torch
 
+from aio.m4.m5_trainer import M5Ticket, build_hflash_batch_for_ticket
 from aio.m5_search.engine import SearchDistillConfig, SearchTicket, build_batch_for_search_ticket
 from aio.m5_search.teacher_bank import compute_outer_pi_sp_mask
 from aio.m6 import (
@@ -37,6 +38,8 @@ from aio.m6 import (
     load_m6_controller,
 )
 from aio.m6.trainer import (
+    BLIND_START,
+    BLIND_WEIGHT,
     M6TrainConfig,
     M6Trainer,
     _compute_rloo_returns_and_advantages,
@@ -45,7 +48,9 @@ from aio.m6.trainer import (
     build_phase2_optimizer,
     phase1_lr_at,
     phase1_student_prob,
+    phase2_ema_tau,
     resolve_micro_batch,
+    sample_phase2_ticket,
     should_use_grad_ckpt,
 )
 from aio.train import MuonAdamW
@@ -97,11 +102,12 @@ def test_m6_cli_flagship_preset_and_explicit_overrides() -> None:
 
     # Pure flagship preset (`~250M` Constitution §3.7 baseline)
     cfg = build_m6_train_config_from_args(ap.parse_args(["--m6-flagship", "--out", "runs/m6_flagship250m_s6001"]))
+    cfg_default = M6TrainConfig()
     assert cfg.size == "flagship"
     assert cfg.stage == "all"
-    assert cfg.phase1_iters == 200
-    assert cfg.phase2_iters == 160
-    assert cfg.planned_total_steps == 360
+    assert cfg.phase1_iters == 500 and cfg_default.phase1_iters == 500
+    assert cfg.phase2_iters == 160 and cfg_default.phase2_iters == 160
+    assert cfg.planned_total_steps == 660 and cfg_default.planned_total_steps == 660
     assert math.isclose(cfg.phase1_lr, 1.5e-4, rel_tol=1e-9)
     assert math.isclose(cfg.muon_lr_mult, 1.5, rel_tol=1e-9)
     assert math.isclose(cfg.aux_coef, 0.08, rel_tol=1e-9)
@@ -120,11 +126,21 @@ def test_m6_cli_flagship_preset_and_explicit_overrides() -> None:
     assert should_use_grad_ckpt(12, 5, cfg_auto_gc) is False
     assert should_use_grad_ckpt(24, 10, cfg_auto_gc) is False
     assert should_use_grad_ckpt(48, 20, cfg_auto_gc) is True
-    assert math.isclose(phase1_lr_at(1, 200, 1.5e-4, 10), 1.5e-5, rel_tol=1e-9)
-    assert math.isclose(phase1_lr_at(10, 200, 1.5e-4, 10), 1.5e-4, rel_tol=1e-9)
-    assert math.isclose(phase1_lr_at(200, 200, 1.5e-4, 10), 1.5e-4 * 0.15, rel_tol=1e-9)
+    assert math.isclose(phase1_lr_at(1, 500, 1.5e-4, 10), 1.5e-5, rel_tol=1e-9)
+    assert math.isclose(phase1_lr_at(10, 500, 1.5e-4, 10), 1.5e-4, rel_tol=1e-9)
+    assert math.isclose(phase1_lr_at(500, 500, 1.5e-4, 10), 1.5e-4 * 0.15, rel_tol=1e-9)
+    assert math.isclose(phase2_ema_tau(0.015, 6), 1.0 - (1.0 - 0.015) ** 6, rel_tol=1e-12)
+    assert math.isclose(phase2_ema_tau(0.015, 1), 0.015, rel_tol=1e-12)
     assert cfg.eval_every == 25
-    assert cfg.full_eval_steps == (50, 120, 200, 280, 360)
+    assert cfg.full_eval_steps == (50, 120, 200, 350, 500, 580, 660)
+    assert cfg_default.full_eval_steps == (50, 120, 200, 350, 500, 580, 660)
+    assert cfg.phase2_prefix_choices == (0, 32, 64, 128) and cfg_default.phase2_prefix_choices == (0, 32, 64, 128)
+    assert 0 in cfg.phase2_prefix_choices
+    p2_blind_zero = [
+        t for t in (sample_phase2_ticket(i, cfg) for i in range(cfg.phase2_iters))
+        if t.prior_mode == "none" and t.prehistory_steps == 0
+    ]
+    assert len(p2_blind_zero) > 0, "Default Phase 2 schedule MUST include cold-start (k0=0) blind rollouts"
     assert cfg.bf16 is True
     assert cfg.env_workers == 4
     assert cfg.resume == "AUTO"
@@ -299,18 +315,58 @@ def test_phase1_art3_blind_and_outer_pi_sp_mask_gates(tmp_path: Path) -> None:
         oracle_horizon=32, eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
     )
 
-    # A. Blind ticket (`prior_mode == "none"`): action_mask ALL False, aux physics still trains cleanly!
+    # A1. Blind ticket (`prior_mode == "none"`) with k_sim < 40 everywhere: 100% masked False, aux still trains!
+    assert BLIND_START == 40 and math.isclose(BLIND_WEIGHT, 0.5, rel_tol=1e-12)
     trainer_blind = M6Trainer(
         cfg,
         ticket_sampler=lambda idx, _tc: _fast_linear_ticket(idx, prior_mode="none", prehistory_steps=0, batch_size=2),
     )
-    traj_b, stats_b = trainer_blind.phase1_collect(1, p_student=0.0)
-    assert not bool(traj_b["action_mask"].any().item()), "Blind ticket MUST mask out 100% of direct Oracle actions"
+    traj_b, _ = trainer_blind.phase1_collect(1, p_student=0.0)
+    assert not bool(traj_b["dir_known"].any().item())
+    assert not bool(traj_b["action_mask"].any().item()), "Blind ticket MUST mask out 100% of actions for k_sim < 40"
     trainer_blind.recent_ring.append(traj_b)
     upd_b = trainer_blind.phase1_update(lr_now=3e-4)
     assert math.isfinite(upd_b["loss_total"]) and upd_b["loss_aux"] > 0.0 and upd_b["loss_pi"] == 0.0
     assert math.isfinite(upd_b["mu_abs_max"]) and upd_b["mu_abs_max"] >= 0.0
     assert upd_b["grad_norm"] > 0.0 and math.isfinite(upd_b["grad_norm"])
+
+    # A2. Blind ticket crossing `BLIND_START = 40` (`pre=32, episode_steps=16` -> `k_sim=32..47`):
+    #     `k_sim < 40` (t_i < 8) MUST be strictly False; `k_sim >= 40` (t_i >= 8) supervises with `BLIND_WEIGHT = 0.5`!
+    trainer_b40 = M6Trainer(
+        cfg,
+        ticket_sampler=lambda idx, _tc: _fast_linear_ticket(idx, prior_mode="none", prehistory_steps=32, batch_size=2),
+    )
+    traj_b40, _ = trainer_b40.phase1_collect(1, p_student=0.0)
+    assert not bool(traj_b40["dir_known"].any().item())
+    assert not bool(traj_b40["action_mask"][:, :8].any().item()), "k_sim < 40 MUST stay strictly masked False"
+    assert bool(traj_b40["action_mask"][:, 8:].any().item()), "k_sim >= 40 MUST unlock blind supervision"
+    trainer_b40.recent_ring.clear()
+    trainer_b40.recent_ring.append(traj_b40)
+    upd_blind_w = trainer_b40.phase1_update(lr_now=0.0)
+    traj_b40_known = {**traj_b40, "dir_known": torch.ones_like(traj_b40["dir_known"])}
+    trainer_b40.recent_ring.clear()
+    trainer_b40.recent_ring.append(traj_b40_known)
+    upd_known_w = trainer_b40.phase1_update(lr_now=0.0)
+    assert upd_blind_w["loss_pi"] > 0.0 and upd_known_w["loss_pi"] > 0.0
+    assert upd_blind_w["loss_pi"] == pytest.approx(BLIND_WEIGHT * upd_known_w["loss_pi"], rel=1e-5)
+    assert upd_blind_w["pi_over_z"] == pytest.approx(upd_known_w["pi_over_z"], rel=1e-5)
+    trainer_b40.recent_ring.clear()
+    trainer_b40.recent_ring.append(traj_b40)
+    upd_b40 = trainer_b40.phase1_update(lr_now=3e-4)
+    assert math.isfinite(upd_b40["loss_total"]) and upd_b40["loss_pi"] > 0.0 and upd_b40["grad_norm"] > 0.0
+
+    # A3. Mixed-prior ticket (`pre=32, episode_steps=16`): unknown MVs masked False for `k_sim < 40` and unlocked at `k_sim >= 40`
+    trainer_mix = M6Trainer(
+        cfg,
+        ticket_sampler=lambda idx, _tc: _fast_linear_ticket(idx + 5, prior_mode="mixed", prehistory_steps=32, batch_size=4),
+    )
+    traj_m, _ = trainer_mix.phase1_collect(1, p_student=0.0)
+    dk_m = traj_m["dir_known"]
+    if bool((~dk_m).any().item()):
+        unk_pre40 = (~dk_m)[:, None, :].expand_as(traj_m["action_mask"][:, :8])
+        assert not bool(traj_m["action_mask"][:, :8][unk_pre40].any().item())
+        unk_post40 = (~dk_m)[:, None, :].expand_as(traj_m["action_mask"][:, 8:])
+        assert bool(traj_m["action_mask"][:, 8:][unk_post40].any().item())
 
     # B. Wired ticket with `ROLE_OUTER_PI_SP` ports: ALL `outer_pi_sp` ports masked out of `action_mask`!
     def _build_outer_pi_batch(tkt: SearchTicket, *, steps: int, device: Any) -> tuple[Any, Any, dict[str, Any]]:
@@ -410,7 +466,7 @@ def test_m6_end_to_end_two_phase_resume_deploy_and_train_status(
             100 + p2_idx,
             prior_mode=("none" if p2_idx == 0 else "mixed"),
             use_work_order=(p2_idx == 1),
-            prehistory_steps=4,
+            prehistory_steps=(0 if p2_idx == 0 else 4),
             batch_size=4,
         )
 
@@ -435,7 +491,7 @@ def test_m6_end_to_end_two_phase_resume_deploy_and_train_status(
             phase2_batch_units=4,
             phase2_horizon=16,
             phase2_ppo_epochs=2,
-            phase2_prefix_choices=(4,),
+            phase2_prefix_choices=(0, 4),
             eval_every=2,
             eval_steps=16,
             eval_n_scale=0.25,
@@ -587,3 +643,89 @@ def test_m6_end_to_end_two_phase_resume_deploy_and_train_status(
     assert item["bench_score"] == expected_capped
     assert item["bench_score_mode"] == "full_720"
     json.dumps(item, allow_nan=False)
+
+
+# ==============================================================================
+# 6. Phase 2 EMA Timescale & Mech/Comp Constitutional Drift/Fault Injection
+# ==============================================================================
+def test_phase2_update_scales_ema_tau_by_updates_per_iter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import aio.m6.trainer as m6_tr
+
+    cfg = M6TrainConfig(
+        size="small", out_dir=str(tmp_path / "m6_p2_ema"), seed=6031, device="cpu", bf16=False,
+        stage="phase2", phase1_iters=0, phase2_iters=1, ema_tau=0.05, updates_per_iter=6,
+        phase2_groups=2, phase2_batch_units=2, phase2_horizon=8, phase2_ppo_epochs=1,
+        phase2_prefix_choices=(0,), eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+    )
+    trainer = M6Trainer(
+        cfg,
+        phase2_ticket_sampler=lambda idx, _c: _fast_linear_ticket(idx, prior_mode="none", prehistory_steps=0, batch_size=2),
+    )
+    rollout, _ = trainer.phase2_collect(0)
+    ema_before = [p.detach().clone() for p in trainer.ema_policy.parameters()]
+    trainer.phase2_update(rollout, lr_now=1e-3)
+    tau_expected = phase2_ema_tau(cfg.ema_tau, cfg.updates_per_iter)
+    assert math.isclose(tau_expected, 1.0 - (1.0 - 0.05) ** 6, rel_tol=1e-12)
+    max_err = 0.0
+    any_moved = False
+    for eb, ea, pa in zip(ema_before, trainer.ema_policy.parameters(), trainer.policy.parameters()):
+        if float((pa.detach() - eb).abs().max().item()) > 1e-7:
+            any_moved = True
+        expected = torch.lerp(eb, pa.detach(), tau_expected)
+        max_err = max(max_err, float((ea.detach() - expected).abs().max().item()))
+    assert any_moved, "Phase 2 policy step MUST move parameters so EMA lerp is verified"
+    assert max_err < 1e-6, f"Phase 2 EMA MUST use scaled tau_p2={tau_expected}, max_err={max_err}"
+
+    # Verify Phase 1 still uses raw `cfg.ema_tau` per update even when `updates_per_iter > 1`!
+    seen_p1_taus: list[float] = []
+    orig_upd_ema = m6_tr._update_ema
+
+    def _spy_ema(ema_pol: M6Policy, pol: M6Policy, tau: float) -> None:
+        seen_p1_taus.append(float(tau))
+        orig_upd_ema(ema_pol, pol, tau)
+
+    monkeypatch.setattr(m6_tr, "_update_ema", _spy_ema)
+    cfg_p1 = M6TrainConfig(
+        size="small", out_dir=str(tmp_path / "m6_p1_ema"), seed=6032, device="cpu", bf16=False,
+        stage="phase1", phase1_iters=1, phase2_iters=0, ema_tau=0.05, updates_per_iter=2,
+        phase1_batch_size=2, episode_steps=8, max_prehistory=0, update_micro_batch=2, oracle_horizon=16,
+        eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+    )
+    tr_p1 = M6Trainer(
+        cfg_p1,
+        ticket_sampler=lambda idx, _tc: _fast_linear_ticket(idx, prior_mode="full", prehistory_steps=0, batch_size=2),
+    )
+    traj_p1, _ = tr_p1.phase1_collect(1, p_student=0.0)
+    tr_p1.recent_ring.append(traj_p1)
+    tr_p1.phase1_update(lr_now=1e-3)
+    assert len(seen_p1_taus) == 2 and all(math.isclose(t, 0.05, rel_tol=1e-12) for t in seen_p1_taus)
+
+
+def test_build_hflash_batch_for_ticket_mech_and_comp_drift_and_faults() -> None:
+    def _mk(domain: str, family: str, seed: int, *, quiet: bool, comp_z: int | None = None, comp_topology: str | None = None) -> M5Ticket:
+        return M5Ticket(
+            step_idx=0, domain=domain, domain_draw_idx=0, family=family,
+            shape=("mech" if domain == "hflash_mech" else "comp_2z"),
+            dims=None, comp_z=comp_z, comp_topology=comp_topology,
+            prior_mode="full", prehistory_steps=0, prehistory_mode="pi",
+            quiet=quiet, use_work_order=False, batch_size=6,
+            env_seed=seed, wo_seed=seed + 1000, action_seed=seed + 2000,
+        )
+
+    # Deterministic non-quiet seed (`10_000_111` draws `< 0.55` drift gate) MUST inject faults on mech & comp
+    seed_drift = 10_000_111
+    b_mech, _, _ = build_hflash_batch_for_ticket(_mk("hflash_mech", "qtank", seed_drift, quiet=False), steps=64, device="cpu")
+    assert b_mech.faults is not None and bool(b_mech.faults.active.any().item()), "Non-quiet mech ticket MUST receive drift/faults"
+
+    b_mech_q, _, _ = build_hflash_batch_for_ticket(_mk("hflash_mech", "qtank", seed_drift, quiet=True), steps=64, device="cpu")
+    assert b_mech_q.faults is None or not bool(b_mech_q.faults.active.any().item()), "Quiet mech ticket MUST stay fault-free"
+
+    b_comp, _, _ = build_hflash_batch_for_ticket(
+        _mk("hflash_comp", "thermal:2z:line", seed_drift, quiet=False, comp_z=2, comp_topology="line"), steps=64, device="cpu"
+    )
+    assert b_comp.faults is not None and bool(b_comp.faults.active.any().item()), "Non-quiet comp ticket MUST receive drift/faults"
+
+    b_comp_q, _, _ = build_hflash_batch_for_ticket(
+        _mk("hflash_comp", "thermal:2z:line", seed_drift, quiet=True, comp_z=2, comp_topology="line"), steps=64, device="cpu"
+    )
+    assert b_comp_q.faults is None or not bool(b_comp_q.faults.active.any().item()), "Quiet comp ticket MUST stay fault-free"

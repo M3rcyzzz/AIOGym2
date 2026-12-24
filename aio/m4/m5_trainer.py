@@ -98,6 +98,7 @@ from aio.m4.rl_v5 import (
     ppo_dual_clip_ema_kl_loss,
     update_ema,
 )
+from aio.nodiff_env import sample_train_mech_drift_config
 from hflash.bench.suites import MECH_HELDOUT_FAMILIES, MECH_INDUSTRIAL_FAMILIES
 from hflash.core.linear_kernel import output_curve_deriv
 from hflash.core.step import observe as hflash_observe
@@ -706,6 +707,8 @@ def build_hflash_batch_for_ticket(
     elif ticket.domain == "hflash_mech":
         if ticket.family in M5_FROZEN_EVAL_MECH_PLANTS:
             raise ValueError(f"ZERO-LEAKAGE VIOLATION: forbidden frozen eval plant {ticket.family!r}")
+        g_d = torch.Generator().manual_seed(int(ticket.env_seed) ^ 0x5D21F7)
+        drift = sample_train_mech_drift_config(g_d) if (not ticket.quiet and float(torch.rand(1, generator=g_d).item()) < 0.55) else {}
         batch = build_mech(
             ticket.batch_size,
             seed=ticket.env_seed,
@@ -719,10 +722,13 @@ def build_hflash_batch_for_ticket(
             include_contrib=False,
             quiet=ticket.quiet,
             fast_train=True,
+            **drift,
         )
     elif ticket.domain == "hflash_comp":
         c_fam = ticket.family.split(":")[0]
         assert ticket.comp_z is not None and ticket.comp_topology is not None
+        g_d = torch.Generator().manual_seed(int(ticket.env_seed) ^ 0x5D21F7)
+        drift = sample_train_mech_drift_config(g_d) if (not ticket.quiet and float(torch.rand(1, generator=g_d).item()) < 0.55) else {}
         batch = build_compositional_batch(
             ticket.batch_size,
             family=c_fam,
@@ -736,6 +742,7 @@ def build_hflash_batch_for_ticket(
             permute_slots=True,
             quiet=ticket.quiet,
             fast_train=True,
+            **{k: v for k, v in drift.items() if k in ("menu", "actuator_fault_prob", "faults_prob")},
         )
     else:
         raise ValueError(f"Unsupported domain={ticket.domain!r}")
