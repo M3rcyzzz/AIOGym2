@@ -53,6 +53,7 @@ from monitoring.train_status import _extract_unit_losses_payload
 
 _MUON_EXCLUDE = ("mu_head", "log_std_head", "cv_proj", "mv_proj", "role_emb", "role_cv", "role_mv", "gru")
 _READOUT_PFX = ("mu_head", "log_std_head")
+BLIND_START, BLIND_WEIGHT = 40, 0.5  # Unknown-sign MVs: PRBS + zero action labels for k_sim < 40, 0.5 weight for k_sim >= 40
 _SEQ_KEYS = ("cv_feat", "mv_feat", "pair_prior", "cv_mask", "mv_mask", "s_sign", "dual_mv")
 
 _P2_DOM_20 = ("hflash_linear",) * 9 + ("hflash_mech",) * 6 + ("hflash_comp",) * 3 + ("hflash_mother",) * 2
@@ -82,7 +83,7 @@ class M6TrainConfig:
     init_from: Optional[str] = None
 
     # Phase 1: Causal Oracle + Edge Physics Aux Heads + Smooth DAgger + MuonAdamW (250M native defaults)
-    phase1_iters: int = 200
+    phase1_iters: int = 500
     phase1_lr: float = 1.5e-4
     muon_lr_mult: float = 1.5
     lr_warmup_steps: int = 10
@@ -127,14 +128,14 @@ class M6TrainConfig:
     phase2_ent_coef: float = 1e-3
     phase2_std_min: float = 0.04
     phase2_std_max: float = 0.15
-    phase2_prefix_choices: tuple[int, ...] = (32, 64, 128)
+    phase2_prefix_choices: tuple[int, ...] = (0, 32, 64, 128)
 
     # Pure-DEV Evaluation, Artifacts & Checkpointing
     eval_every: int = 25
     eval_steps: int = 384
     eval_n_scale: float = 0.5
     eval_suites: tuple[str, ...] = DEV_DIAG_SUITE_ORDER
-    full_eval_steps: tuple[int, ...] = (50, 120, 200, 280, 360)
+    full_eval_steps: tuple[int, ...] = (50, 120, 200, 350, 500, 580, 660)
     full_eval_horizon: int = 720
     full_eval_n_scale: float = 1.0
     save_every: int = 25
@@ -153,7 +154,7 @@ class M6TrainConfig:
         if float(self.phase2_std_min) <= 0.0 or float(self.phase2_std_min) >= float(self.phase2_std_max):
             raise ValueError(f"Invalid phase2_std bounds: [{self.phase2_std_min}, {self.phase2_std_max}]")
         self.full_eval_steps = tuple(sorted({int(s) for s in self.full_eval_steps if int(s) > 0}))
-        self.phase2_prefix_choices = tuple(max(0, int(k)) for k in self.phase2_prefix_choices) or (32, 64, 128)
+        self.phase2_prefix_choices = tuple(max(0, int(k)) for k in self.phase2_prefix_choices) or (0, 32, 64, 128)
 
     @property
     def planned_total_steps(self) -> int:
@@ -295,6 +296,11 @@ def _clip_m6_grads(opt: torch.optim.Optimizer, clip: float) -> float:
         return math.hypot(gm, ga)
     ps = [p for g in opt.param_groups for p in g["params"] if p.grad is not None]
     return float(torch.nn.utils.clip_grad_norm_(ps, float(clip)).item()) if ps else 0.0
+
+
+def phase2_ema_tau(ema_tau: float, updates_per_iter: int) -> float:
+    """Scale single per-iter Phase 2 EMA tau to match Phase 1's `updates_per_iter` EMA updates per step."""
+    return 1.0 - (1.0 - float(ema_tau)) ** max(1, int(updates_per_iter))
 
 
 @torch.no_grad()
@@ -708,7 +714,7 @@ class M6Trainer:
             else:
                 cap_unobs = torch.zeros((B, M), device=dev, dtype=torch.bool)
 
-            if unpaired:
+            if unpaired and k_sim < BLIND_START:
                 oracle.ensure_linearized(batch, state, k_sim)
                 a_o_can = torch.zeros((B, M), device=dev, dtype=torch.float32)
                 a_o_pub = torch.zeros((B, M), device=dev, dtype=torch.float32)
@@ -744,7 +750,10 @@ class M6Trainer:
                 a_stu = a_o_pub
 
             if unpaired:
-                a_exc, pi_int = _incumbent_prehistory_action(obs_t, mode="prbs", k=k_sim, b=B, m=M, gen=gen, pi_int=pi_int, device=dev)
+                if k_sim >= BLIND_START:
+                    a_exc = 0.85 * a_o_pub
+                else:
+                    a_exc, pi_int = _incumbent_prehistory_action(obs_t, mode="prbs", k=k_sim, b=B, m=M, gen=gen, pi_int=pi_int, device=dev)
                 _, a_orc = compute_public_write_auth_and_clip(obs_t, a_exc, device=dev, unbatched=False, use_fp64=fp64)
             elif n_mask is not None and n_val is not None:
                 a_nsy = torch.where(n_mask[t_i], (a_o_pub + n_val[t_i]).clamp(-1.0, 1.0), a_o_pub).masked_fill(outer_pi_bm, 0.0)
@@ -781,14 +790,15 @@ class M6Trainer:
 
         mm_full = torch.stack(seq_buf["mv_mask"], dim=1)
         alive_c = torch.stack(alive_l, dim=1)
+        known = art3_bm[:, None, :] | (torch.arange(pre, pre + t_ctrl, device=dev)[None, :, None] >= BLIND_START)
         act_mask = (
             torch.stack(auth_l, dim=1) & (mm_full[:, pre:] > 0.5) & alive_c[:, :, None]
-            & torch.stack(clean_l, dim=1)[:, :, None] & art3_bm[:, None, :]
+            & torch.stack(clean_l, dim=1)[:, :, None] & known
             & (~outer_pi_bm[:, None, :]) & (~torch.stack(ucap_l, dim=1)) & hold_ok[:, None, None]
         )
         traj: dict[str, Any] = {k: torch.stack(v, dim=1).detach().cpu() for k, v in seq_buf.items()}
         traj.update({
-            "pre_steps": int(pre), "oracle_a_can": torch.stack(ora_l, dim=1).detach().cpu(),
+            "pre_steps": int(pre), "dir_known": art3_bm.detach().cpu(), "oracle_a_can": torch.stack(ora_l, dim=1).detach().cpu(),
             "action_mask": act_mask.detach().cpu(), "alive_ctrl": alive_c.detach().cpu(),
             "has_linear": (has_lin if has_lin is not None else torch.ones(B)).detach().cpu(),
             "aux_targets": {**{k: torch.stack(v, dim=1).half().cpu() for k, v in aux_buf.items()}, "a_fut": torch.stack(fut_l, dim=1).half().cpu()},
@@ -843,8 +853,8 @@ class M6Trainer:
 
                 if mu_c.numel() > 0:
                     mu_abs_max = max(mu_abs_max, float(mu_c.detach().abs().max().item()))
-                am_f = am.float()
-                am_s = am_f.sum()
+                am_s = am.float().sum()
+                am_f = am.float() * torch.where(traj["dir_known"][sl].to(dev)[:, None, :], 1.0, BLIND_WEIGHT)
                 if float(am_s.item()) > 0.5:
                     l_pi = (F.smooth_l1_loss(a_can, ora.float(), beta=0.10, reduction="none") * am_f).sum() / am_s
                     l_rail = 1e-3 * ((mu_c.abs() - 3.0).clamp_min(0.0).pow(2) * am_f).sum() / am_s
@@ -1088,7 +1098,7 @@ class M6Trainer:
             self.optimizer.zero_grad(set_to_none=True)
             ppo_a += ep_ppo; kl_a += ep_kl; ent_a += ep_ent; tot_a += ep_tot; gn_a += gn
 
-        _update_ema(self.ema_policy, self.policy, float(cfg.ema_tau))
+        _update_ema(self.ema_policy, self.policy, phase2_ema_tau(cfg.ema_tau, cfg.updates_per_iter))
         d = float(n_ep)
         return {
             "loss_total": tot_a / d, "loss_ppo": ppo_a / d, "kl_ema": kl_a / d,
@@ -1280,7 +1290,7 @@ class M6Trainer:
 
 
 __all__ = [
-    "M6TrainConfig", "M6Trainer", "build_m6_optimizer", "build_phase2_optimizer",
-    "phase1_lr_at", "phase1_student_prob", "resolve_micro_batch", "run_m6_dev_eval",
+    "BLIND_START", "BLIND_WEIGHT", "M6TrainConfig", "M6Trainer", "build_m6_optimizer", "build_phase2_optimizer",
+    "phase1_lr_at", "phase1_student_prob", "phase2_ema_tau", "resolve_micro_batch", "run_m6_dev_eval",
     "sample_phase2_ticket", "should_use_grad_ckpt",
 ]
