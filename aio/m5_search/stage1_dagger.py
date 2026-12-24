@@ -74,6 +74,7 @@ from aio.m4.obs_v2 import (
     stack_obs_v2_steps,
 )
 from aio.m5_search.engine import (
+    SearchBatchPrefetcher,
     SearchDistillConfig,
     SearchTicket,
     build_batch_for_search_ticket,
@@ -182,12 +183,16 @@ class Stage1DaggerConfig:
     bf16: Optional[bool] = None
     safe_init_gain: float = 0.02
 
-    # Causal Teacher Bank
+    # Causal Teacher Bank & Zero-Effect-Loss Throughput Controls
     omniplan_dir: Optional[str] = None
     allow_partial_oracle: bool = False
     oracle_prob: float = 0.50
     fault_static_mpc_prob: float = 0.20
     oracle_replan_every: int = 2
+    compile_omniplan_step: bool = False
+    fast_fp32_clip: bool = False
+    env_prefetch: bool = False
+    env_workers: int = 2
 
     # Phase 1a / Phase 1b Schedule & Multi-Domain Episode Settings
     stage1a_iters: int = 200
@@ -234,6 +239,7 @@ class Stage1DaggerConfig:
     eval_n_scale: float = 0.5
     eval_suites: tuple[str, ...] = DEV_DIAG_SUITE_ORDER
     full_eval_every: int = 100
+    full_eval_milestones: tuple[int, ...] = ()
     full_eval_steps: int = 720
     full_eval_n_scale: float = 1.0
     final_full_eval: bool = False
@@ -257,6 +263,9 @@ class Stage1DaggerConfig:
             raise ValueError(f"batch_size must be >= 1, got {self.batch_size!r}")
         if float(self.dagger_sigma_scale) < 0.0:
             raise ValueError(f"dagger_sigma_scale must be >= 0, got {self.dagger_sigma_scale!r}")
+        if int(self.env_workers) < 1:
+            raise ValueError(f"env_workers must be >= 1, got {self.env_workers!r}")
+        self.full_eval_milestones = tuple(sorted({int(m) for m in self.full_eval_milestones if int(m) > 0}))
 
     @property
     def total_iters(self) -> int:
@@ -300,6 +309,7 @@ class Stage1DaggerConfig:
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["eval_suites"] = list(self.eval_suites)
+        d["full_eval_milestones"] = list(self.full_eval_milestones)
         return d
 
 
@@ -409,6 +419,8 @@ class M5Stage1DaggerTrainer:
                 omniplan_dir=cfg.omniplan_dir,
                 device=self.device,
                 use_bf16=self.use_bf16,
+                compile_omniplan_step=bool(cfg.compile_omniplan_step),
+                fast_fp32_clip=bool(cfg.fast_fp32_clip),
                 seed=int(cfg.seed),
                 oracle_prob=float(cfg.oracle_prob),
                 allow_partial_oracle=bool(cfg.allow_partial_oracle),
@@ -432,6 +444,8 @@ class M5Stage1DaggerTrainer:
         self.best_step: int = -1
         self.best_full720_score: float = -1e18
         self.best_full720_step: int = -1
+        self._full_eval_milestone_set: frozenset[int] = frozenset(int(m) for m in cfg.full_eval_milestones)
+        self._full_eval_completed_steps: set[int] = set()
 
     def _trainable_params(self) -> list[torch.nn.Parameter]:
         seen: set[int] = set()
@@ -501,6 +515,7 @@ class M5Stage1DaggerTrainer:
         self.best_step = int(ck.get("best_step", -1))
         self.best_full720_score = float(ck.get("best_full720_score", -1e18))
         self.best_full720_step = int(ck.get("best_full720_step", -1))
+        self._full_eval_completed_steps = set(int(s) for s in ck.get("full_eval_completed_steps", ()))
         if ck.get("torch_rng_state") is not None:
             torch.set_rng_state(ck["torch_rng_state"])
 
@@ -520,6 +535,7 @@ class M5Stage1DaggerTrainer:
             "best_step": int(self.best_step),
             "best_full720_score": float(self.best_full720_score),
             "best_full720_step": int(self.best_full720_step),
+            "full_eval_completed_steps": sorted(int(s) for s in self._full_eval_completed_steps),
             "torch_rng_state": torch.get_rng_state(),
         }
         save_torch_atomic(self.last_ckpt_path, payload)
@@ -534,269 +550,296 @@ class M5Stage1DaggerTrainer:
         *,
         phase: Literal["1a", "1b"],
         step_timers: Optional[dict[str, float]] = None,
+        prefetcher: Optional[SearchBatchPrefetcher] = None,
     ) -> tuple[Stage1Trajectory, dict[str, Any]]:
         cfg = self.cfg
         dev = self.device
         ac_type = dev.type if dev.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
         ac_enabled = bool(self.use_bf16 and dev.type == "cuda")
+        use_fp64_clip = not bool(cfg.fast_fp32_clip)
         t_ctrl = int(cfg.episode_steps)
-
-        # 1. Sample ticket & build fresh Hflash episode
-        with self.ledger.time_section("t_env_build_s", device=dev, step_accum=step_timers):
-            tkt = self.ticket_sampler(iter_idx, self.ticket_cfg)
-            batch, state, wo_meta = self.batch_builder(tkt, steps=t_ctrl, device=dev)
-
-        sim_dev = batch.device
-        b, ncv, nmv = int(batch.n), int(batch.ncv), int(batch.nmv)
-        unpaired_obs = tkt.prior_mode == "none"
-        pre_steps = int(tkt.prehistory_steps)
-
-        # 2. Strict A Priori Teacher Routing BEFORE running episode!
-        assignment: TeacherAssignment = self.teacher_bank.assign_for_ticket(tkt, batch=batch, wo_meta=wo_meta)
-        tkind: TeacherKind = assignment.teacher_kind
-
-        obs_init = hflash_observe(batch, state, 0, units="normalized", unpaired=unpaired_obs)
-        prior_b = _build_training_prior(obs_init, prior_mode=tkt.prior_mode, seed=tkt.env_seed, device=dev)
-        dt_b = obs_init["dt"].to(device=dev, dtype=torch.float32).reshape(b)
-
-        obs_st: ObsV2State = init_obs_v2_state(b, ncv, nmv, device=dev, dtype=torch.float32)
-        prev_exec = torch.zeros((b, nmv), device=dev, dtype=torch.float32)
-
-        # Initialize assigned teacher & (for Phase 1b) student state
-        omni_state = None
-        oracle_adapter = None
-        static_mpc_adapter = None
-        if tkind == "oracle_m2":
-            with self.ledger.time_section("t_teacher_hflash_s", device=dev, step_accum=step_timers):
-                oracle_adapter = self.teacher_bank.make_oracle_adapter(batch)
-        elif tkind == "static_mpc":
-            with self.ledger.time_section("t_teacher_hflash_s", device=dev, step_accum=step_timers):
-                static_mpc_adapter = self.teacher_bank.make_static_mpc_adapter(batch)
 
         was_train = self.policy.training
         self.policy.eval()
-        m5_st: Optional[M5State] = self.policy.init_state(b, ncv, nmv, device=dev) if phase == "1b" else None
 
-        obs_pre_v2_list: list[ObsV2Step] = []
-        all_obs_for_omni: list[Mapping[str, Any]] = []
-        all_prev_exec_for_omni: list[torch.Tensor] = []
+        # Single BatchedSectionTimer across the full episode -> ZERO per-tick torch.cuda.synchronize()
+        # stalls inside prehistory/control loops (flushes with <= 1 CUDA sync at episode exit!).
+        with self.ledger.batched_timer(device=dev, step_accum=step_timers) as roll_timer:
+            # 1. Sample ticket & build (or fetch prefetched) fresh Hflash episode
+            with roll_timer.section("t_env_build_s"):
+                tkt = self.ticket_sampler(iter_idx, self.ticket_cfg)
+                if prefetcher is not None and self.batch_builder is build_batch_for_search_ticket:
+                    batch, state, wo_meta = prefetcher.get(tkt, device=dev)
+                else:
+                    batch, state, wo_meta = self.batch_builder(tkt, steps=t_ctrl, device=dev)
 
-        # 3. Prehistory rollout (`0 .. T_pre - 1`) advancing strictly via real executed `exec_act`
-        if pre_steps > 0:
-            pre_gen = torch.Generator(device="cpu").manual_seed((int(tkt.env_seed) ^ 0x50524548) & 0x7FFFFFFF)
-            pi_int = torch.zeros((b, nmv), device=dev, dtype=torch.float32)
-            for k_pre in range(pre_steps):
-                obs_p = hflash_observe(batch, state, k_pre, units="normalized", unpaired=unpaired_obs)
-                obs_v2_p, obs_st = build_obs_v2_from_public_obs(
-                    obs_p, mv_req=prev_exec, state=obs_st, units="normalized", device=dev
+            sim_dev = batch.device
+            b, ncv, nmv = int(batch.n), int(batch.ncv), int(batch.nmv)
+            unpaired_obs = tkt.prior_mode == "none"
+            pre_steps = int(tkt.prehistory_steps)
+
+            # 2. Strict A Priori Teacher Routing BEFORE running episode!
+            assignment: TeacherAssignment = self.teacher_bank.assign_for_ticket(tkt, batch=batch, wo_meta=wo_meta)
+            tkind: TeacherKind = assignment.teacher_kind
+
+            obs_init = hflash_observe(batch, state, 0, units="normalized", unpaired=unpaired_obs)
+            prior_b = _build_training_prior(obs_init, prior_mode=tkt.prior_mode, seed=tkt.env_seed, device=dev)
+            dt_b = obs_init["dt"].to(device=dev, dtype=torch.float32).reshape(b)
+
+            obs_st: ObsV2State = init_obs_v2_state(b, ncv, nmv, device=dev, dtype=torch.float32)
+            prev_exec = torch.zeros((b, nmv), device=dev, dtype=torch.float32)
+
+            # Initialize assigned teacher & (for Phase 1b) student state
+            omni_state = None
+            oracle_adapter = None
+            static_mpc_adapter = None
+            if tkind == "oracle_m2":
+                with roll_timer.section("t_teacher_hflash_s"):
+                    oracle_adapter = self.teacher_bank.make_oracle_adapter(batch)
+            elif tkind == "static_mpc":
+                with roll_timer.section("t_teacher_hflash_s"):
+                    static_mpc_adapter = self.teacher_bank.make_static_mpc_adapter(batch)
+
+            m5_st: Optional[M5State] = self.policy.init_state(b, ncv, nmv, device=dev) if phase == "1b" else None
+
+            obs_pre_v2_list: list[ObsV2Step] = []
+            all_obs_for_omni: list[Mapping[str, Any]] = []
+            all_prev_exec_for_omni: list[torch.Tensor] = []
+
+            # 3. Prehistory rollout (`0 .. T_pre - 1`) advancing strictly via real executed `exec_act`
+            if pre_steps > 0:
+                pre_gen = torch.Generator(device="cpu").manual_seed((int(tkt.env_seed) ^ 0x50524548) & 0x7FFFFFFF)
+                pi_int = torch.zeros((b, nmv), device=dev, dtype=torch.float32)
+                for k_pre in range(pre_steps):
+                    obs_p = hflash_observe(batch, state, k_pre, units="normalized", unpaired=unpaired_obs)
+                    obs_v2_p, obs_st = build_obs_v2_from_public_obs(
+                        obs_p, mv_req=prev_exec, state=obs_st, units="normalized", device=dev
+                    )
+                    obs_pre_v2_list.append(obs_v2_p)
+
+                    if phase == "1b":
+                        assert m5_st is not None
+                        with roll_timer.section("t_student_rollout_s"):
+                            with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                                _mu_p, _ls_p, m5_st = self.policy.step_act(obs_v2_p, prior_b, dt_b, m5_st)
+                        if tkind == "omniplan":
+                            all_obs_for_omni.append(obs_p)
+                            all_prev_exec_for_omni.append(prev_exec.detach().clone())
+                    elif tkind == "omniplan":
+                        with roll_timer.section("t_teacher_omniplan_s"):
+                            _a_op, _auth_op, omni_state = self.teacher_bank.omniplan.step(
+                                obs_p,
+                                prev_act=prev_exec,
+                                state=omni_state,
+                                prior=prior_b,
+                                prior_mode=tkt.prior_mode,
+                                units="normalized",
+                                use_fp64_clip=use_fp64_clip,
+                            )
+                        self.ledger.add_teacher_ticks("omniplan", b)
+
+                    if tkind == "static_mpc" and static_mpc_adapter is not None:
+                        with roll_timer.section("t_teacher_hflash_s"):
+                            _ = static_mpc_adapter.step(obs_p, device=dev, use_fp64_clip=use_fp64_clip)
+                        self.ledger.add_teacher_ticks("static_mpc", b)
+
+                    a_inc, pi_int = _incumbent_prehistory_action(
+                        obs_p,
+                        mode=tkt.prehistory_mode,
+                        k=k_pre,
+                        b=b,
+                        m=nmv,
+                        gen=pre_gen,
+                        pi_int=pi_int,
+                        device=dev,
+                    )
+                    _auth_p, clip_p = compute_public_write_auth_and_clip(
+                        obs_p, a_inc, device=dev, unbatched=False, use_fp64=use_fp64_clip
+                    )
+                    alive_pre_p = ~(state.fail | state.tripped).to(device=dev, dtype=torch.bool)
+                    exec_p = clip_p * alive_pre_p[:, None].float()
+                    state, _out_p = hflash_step(
+                        batch,
+                        state,
+                        exec_p.to(device=sim_dev, dtype=batch.dtype),
+                        k_pre,
+                        guard_mode=cfg.guard_mode,
+                        calm=bool(tkt.quiet),
+                        unpermute=True,
+                    )
+                    prev_exec = exec_p
+
+            # 4. Extract static SysID targets right at handover (`k_handover = pre_steps`)
+            sysid_static = (
+                extract_static_sysid_targets(batch, state, k_handover=pre_steps, device=torch.device("cpu"))
+                if self.aux_heads is not None
+                else None
+            )
+            art3_mask_bm = compute_art3_identifiable_mask(
+                prior_b, teacher_kind=tkind, prior_mode=tkt.prior_mode, device=dev
+            )  # (B, M) bool
+
+            # 5. Control Rollout (`t = 0 .. T - 1`, `k_sim = pre_steps + t`)
+            obs_ctrl_v2_list: list[ObsV2Step] = []
+            teacher_act_list: list[torch.Tensor] = []
+            student_mu_list: list[torch.Tensor] = []
+            auth_mask_list: list[torch.Tensor] = []
+            alive_pre_list: list[torch.Tensor] = []
+            obs_clean_list: list[torch.Tensor] = []
+            step_cost_list: list[torch.Tensor] = []
+            is_frozen_list: list[torch.Tensor] = []
+            is_stuck_list: list[torch.Tensor] = []
+
+            dagger_sig = float(cfg.dagger_sigma_scale)
+            eps_seq: Optional[torch.Tensor] = None
+            if phase == "1b" and dagger_sig > 0.0:
+                exp_gen = torch.Generator(device="cpu").manual_seed(
+                    ((int(cfg.seed) * 1000003) ^ (int(iter_idx) * 9176) ^ 0xDA66E201) & 0x7FFFFFFF
                 )
-                obs_pre_v2_list.append(obs_v2_p)
+                # Pre-generate on CPU in identical per-tick order and transfer once (zero per-tick H2D!).
+                eps_seq = torch.stack(
+                    [torch.randn((b, nmv), generator=exp_gen, device="cpu") for _ in range(t_ctrl)],
+                    dim=0,
+                ).to(device=dev)
 
-                if phase == "1b":
-                    assert m5_st is not None
-                    with self.ledger.time_section("t_student_rollout_s", device=dev, step_accum=step_timers):
-                        with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
-                            _mu_p, _ls_p, m5_st = self.policy.step_act(obs_v2_p, prior_b, dt_b, m5_st)
+            for t_i in range(t_ctrl):
+                k_sim = pre_steps + t_i
+                obs_t = hflash_observe(batch, state, k_sim, units="normalized", unpaired=unpaired_obs)
+                obs_v2_t, obs_st = build_obs_v2_from_public_obs(
+                    obs_t, mv_req=prev_exec, state=obs_st, units="normalized", device=dev
+                )
+                obs_ctrl_v2_list.append(obs_v2_t)
+                alive_pre_t = (~(state.fail | state.tripped)).to(device=dev, dtype=torch.bool)
+                alive_pre_list.append(alive_pre_t)
+
+                obs_clean_t = compute_obs_clean_mask(
+                    batch, state, obs_t, k_sim, teacher_kind=tkind, device=dev
+                )
+                obs_clean_list.append(obs_clean_t)
+
+                if self.aux_heads is not None:
+                    # Keep fault masks on `dev` during the tick loop and transfer ONCE after the episode!
+                    fr_t, st_t, _ff_t = _active_fault_masks_at_k(batch, k_sim, device=dev)
+                    is_frozen_list.append(fr_t)
+                    is_stuck_list.append(st_t)
+
+                if phase == "1a":
+                    # Phase 1a: Teacher drives the rollout strictly via real executed `exec_act`!
                     if tkind == "omniplan":
-                        all_obs_for_omni.append(obs_p)
-                        all_prev_exec_for_omni.append(prev_exec.detach().clone())
-                elif tkind == "omniplan":
-                    with self.ledger.time_section("t_teacher_omniplan_s", device=dev, step_accum=step_timers):
-                        _a_op, _auth_op, omni_state = self.teacher_bank.omniplan.step(
-                            obs_p,
-                            prev_act=prev_exec,
-                            state=omni_state,
-                            prior=prior_b,
-                            prior_mode=tkt.prior_mode,
-                            units="normalized",
+                        with roll_timer.section("t_teacher_omniplan_s"):
+                            a_tea_t, auth_t, omni_state = self.teacher_bank.omniplan.step(
+                                obs_t,
+                                prev_act=prev_exec,
+                                state=omni_state,
+                                prior=prior_b,
+                                prior_mode=tkt.prior_mode,
+                                units="normalized",
+                                use_fp64_clip=use_fp64_clip,
+                            )
+                        self.ledger.add_teacher_ticks("omniplan", b)
+                    elif tkind == "oracle_m2":
+                        assert oracle_adapter is not None
+                        with roll_timer.section("t_teacher_hflash_s"):
+                            a_tea_t, auth_t = oracle_adapter.step(
+                                batch, state, obs_t, k_sim, device=dev, use_fp64_clip=use_fp64_clip
+                            )
+                        self.ledger.add_teacher_ticks("oracle_m2", b)
+                    else:
+                        assert static_mpc_adapter is not None
+                        with roll_timer.section("t_teacher_hflash_s"):
+                            a_tea_t, auth_t = static_mpc_adapter.step(
+                                obs_t, device=dev, use_fp64_clip=use_fp64_clip
+                            )
+                        self.ledger.add_teacher_ticks("static_mpc", b)
+
+                    exec_act_t = a_tea_t * alive_pre_t[:, None].float()
+                    teacher_act_list.append(a_tea_t.detach())
+                    auth_mask_list.append(auth_t.detach())
+                else:
+                    # Phase 1b (DAgger): Student drives the rollout strictly via student's real executed `exec_act`!
+                    assert m5_st is not None
+                    with roll_timer.section("t_student_rollout_s"):
+                        with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                            mu_t, ls_t, m5_st = self.policy.step_act(obs_v2_t, prior_b, dt_b, m5_st)
+                        mu_f = torch.nan_to_num(mu_t.float(), nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
+                        auth_t, mu_clip_t = compute_public_write_auth_and_clip(
+                            obs_t, mu_f, device=dev, unbatched=False, use_fp64=use_fp64_clip
                         )
-                    self.ledger.add_teacher_ticks("omniplan", b)
+                        if dagger_sig > 0.0 and eps_seq is not None:
+                            std_f = torch.exp(ls_t.float().clamp(-6.0, 1.0))
+                            a_stu_raw = (mu_f + dagger_sig * std_f * eps_seq[t_i]).clamp(-1.0, 1.0)
+                            _auth_e, a_stu_clip = compute_public_write_auth_and_clip(
+                                obs_t, a_stu_raw, device=dev, unbatched=False, use_fp64=use_fp64_clip
+                            )
+                        else:
+                            a_stu_clip = mu_clip_t
+                        exec_act_t = a_stu_clip * alive_pre_t[:, None].float()
 
-                if tkind == "static_mpc" and static_mpc_adapter is not None:
-                    with self.ledger.time_section("t_teacher_hflash_s", device=dev, step_accum=step_timers):
-                        _ = static_mpc_adapter.step(obs_p, device=dev)
-                    self.ledger.add_teacher_ticks("static_mpc", b)
+                    student_mu_list.append(mu_clip_t.detach())
+                    auth_mask_list.append(auth_t.detach())
+                    self.ledger.add_student_env_ticks(b)
 
-                a_inc, pi_int = _incumbent_prehistory_action(
-                    obs_p,
-                    mode=tkt.prehistory_mode,
-                    k=k_pre,
-                    b=b,
-                    m=nmv,
-                    gen=pre_gen,
-                    pi_int=pi_int,
-                    device=dev,
-                )
-                _auth_p, clip_p = compute_public_write_auth_and_clip(
-                    obs_p, a_inc, device=dev, unbatched=False
-                )
-                alive_pre_p = ~(state.fail | state.tripped).to(device=dev, dtype=torch.bool)
-                exec_p = clip_p * alive_pre_p[:, None].float()
-                state, _out_p = hflash_step(
+                    # Query teacher on student's LIVE visited state!
+                    if tkind == "omniplan":
+                        # Record for one-shot parallel `warmup_prefix_state` + `forward_seq` relabeling below!
+                        all_obs_for_omni.append(obs_t)
+                        all_prev_exec_for_omni.append(prev_exec.detach().clone())
+                    elif tkind == "oracle_m2":
+                        assert oracle_adapter is not None
+                        with roll_timer.section("t_teacher_hflash_s"):
+                            a_tea_t, _auth_tea = oracle_adapter.step(
+                                batch, state, obs_t, k_sim, device=dev, use_fp64_clip=use_fp64_clip
+                            )
+                        self.ledger.add_teacher_ticks("oracle_m2", b)
+                        teacher_act_list.append(a_tea_t.detach())
+                    else:
+                        assert static_mpc_adapter is not None
+                        with roll_timer.section("t_teacher_hflash_s"):
+                            a_tea_t, _auth_tea = static_mpc_adapter.step(
+                                obs_t, device=dev, use_fp64_clip=use_fp64_clip
+                            )
+                        self.ledger.add_teacher_ticks("static_mpc", b)
+                        teacher_act_list.append(a_tea_t.detach())
+
+                # Step real Hflash physics
+                state, out_t = hflash_step(
                     batch,
                     state,
-                    exec_p.to(device=sim_dev, dtype=batch.dtype),
-                    k_pre,
+                    exec_act_t.to(device=sim_dev, dtype=batch.dtype),
+                    k_sim,
                     guard_mode=cfg.guard_mode,
                     calm=bool(tkt.quiet),
                     unpermute=True,
                 )
-                prev_exec = exec_p
-
-        # 4. Extract static SysID targets right at handover (`k_handover = pre_steps`)
-        sysid_static = (
-            extract_static_sysid_targets(batch, state, k_handover=pre_steps, device=torch.device("cpu"))
-            if self.aux_heads is not None
-            else None
-        )
-        art3_mask_bm = compute_art3_identifiable_mask(
-            prior_b, teacher_kind=tkind, prior_mode=tkt.prior_mode, device=dev
-        )  # (B, M) bool
-
-        # 5. Control Rollout (`t = 0 .. T - 1`, `k_sim = pre_steps + t`)
-        obs_ctrl_v2_list: list[ObsV2Step] = []
-        teacher_act_list: list[torch.Tensor] = []
-        student_mu_list: list[torch.Tensor] = []
-        auth_mask_list: list[torch.Tensor] = []
-        alive_pre_list: list[torch.Tensor] = []
-        obs_clean_list: list[torch.Tensor] = []
-        step_cost_list: list[torch.Tensor] = []
-        is_frozen_list: list[torch.Tensor] = []
-        is_stuck_list: list[torch.Tensor] = []
-
-        exp_gen = torch.Generator(device="cpu").manual_seed(
-            ((int(cfg.seed) * 1000003) ^ (int(iter_idx) * 9176) ^ 0xDA66E201) & 0x7FFFFFFF
-        )
-        dagger_sig = float(cfg.dagger_sigma_scale)
-
-        for t_i in range(t_ctrl):
-            k_sim = pre_steps + t_i
-            obs_t = hflash_observe(batch, state, k_sim, units="normalized", unpaired=unpaired_obs)
-            obs_v2_t, obs_st = build_obs_v2_from_public_obs(
-                obs_t, mv_req=prev_exec, state=obs_st, units="normalized", device=dev
-            )
-            obs_ctrl_v2_list.append(obs_v2_t)
-            alive_pre_t = (~(state.fail | state.tripped)).to(device=dev, dtype=torch.bool)
-            alive_pre_list.append(alive_pre_t)
-
-            obs_clean_t = compute_obs_clean_mask(
-                batch, state, obs_t, k_sim, teacher_kind=tkind, device=dev
-            )
-            obs_clean_list.append(obs_clean_t)
-
-            if self.aux_heads is not None:
-                fr_t, st_t, _ff_t = _active_fault_masks_at_k(batch, k_sim, device=torch.device("cpu"))
-                is_frozen_list.append(fr_t)
-                is_stuck_list.append(st_t)
-
-            if phase == "1a":
-                # Phase 1a: Teacher drives the rollout strictly via real executed `exec_act`!
-                if tkind == "omniplan":
-                    with self.ledger.time_section("t_teacher_omniplan_s", device=dev, step_accum=step_timers):
-                        a_tea_t, auth_t, omni_state = self.teacher_bank.omniplan.step(
-                            obs_t,
-                            prev_act=prev_exec,
-                            state=omni_state,
-                            prior=prior_b,
-                            prior_mode=tkt.prior_mode,
-                            units="normalized",
-                        )
-                    self.ledger.add_teacher_ticks("omniplan", b)
-                elif tkind == "oracle_m2":
-                    assert oracle_adapter is not None
-                    with self.ledger.time_section("t_teacher_hflash_s", device=dev, step_accum=step_timers):
-                        a_tea_t, auth_t = oracle_adapter.step(batch, state, obs_t, k_sim, device=dev)
-                    self.ledger.add_teacher_ticks("oracle_m2", b)
-                else:
-                    assert static_mpc_adapter is not None
-                    with self.ledger.time_section("t_teacher_hflash_s", device=dev, step_accum=step_timers):
-                        a_tea_t, auth_t = static_mpc_adapter.step(obs_t, device=dev)
-                    self.ledger.add_teacher_ticks("static_mpc", b)
-
-                exec_act_t = a_tea_t * alive_pre_t[:, None].float()
-                teacher_act_list.append(a_tea_t.detach())
-                auth_mask_list.append(auth_t.detach())
-            else:
-                # Phase 1b (DAgger): Student drives the rollout strictly via student's real executed `exec_act`!
-                assert m5_st is not None
-                with self.ledger.time_section("t_student_rollout_s", device=dev, step_accum=step_timers):
-                    with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
-                        mu_t, ls_t, m5_st = self.policy.step_act(obs_v2_t, prior_b, dt_b, m5_st)
-                    mu_f = torch.nan_to_num(mu_t.float(), nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
-                    auth_t, mu_clip_t = compute_public_write_auth_and_clip(
-                        obs_t, mu_f, device=dev, unbatched=False
-                    )
-                    if dagger_sig > 0.0:
-                        std_f = torch.exp(ls_t.float().clamp(-6.0, 1.0))
-                        eps_t = torch.randn((b, nmv), generator=exp_gen, device="cpu").to(device=dev)
-                        a_stu_raw = (mu_f + dagger_sig * std_f * eps_t).clamp(-1.0, 1.0)
-                        _auth_e, a_stu_clip = compute_public_write_auth_and_clip(
-                            obs_t, a_stu_raw, device=dev, unbatched=False
-                        )
-                    else:
-                        a_stu_clip = mu_clip_t
-                    exec_act_t = a_stu_clip * alive_pre_t[:, None].float()
-
-                student_mu_list.append(mu_clip_t.detach())
-                auth_mask_list.append(auth_t.detach())
-                self.ledger.add_student_env_ticks(b)
-
-                # Query teacher on student's LIVE visited state!
-                if tkind == "omniplan":
-                    # Record for one-shot parallel `warmup_prefix_state` + `forward_seq` relabeling below!
-                    all_obs_for_omni.append(obs_t)
-                    all_prev_exec_for_omni.append(prev_exec.detach().clone())
-                elif tkind == "oracle_m2":
-                    assert oracle_adapter is not None
-                    with self.ledger.time_section("t_teacher_hflash_s", device=dev, step_accum=step_timers):
-                        a_tea_t, _auth_tea = oracle_adapter.step(batch, state, obs_t, k_sim, device=dev)
-                    self.ledger.add_teacher_ticks("oracle_m2", b)
-                    teacher_act_list.append(a_tea_t.detach())
-                else:
-                    assert static_mpc_adapter is not None
-                    with self.ledger.time_section("t_teacher_hflash_s", device=dev, step_accum=step_timers):
-                        a_tea_t, _auth_tea = static_mpc_adapter.step(obs_t, device=dev)
-                    self.ledger.add_teacher_ticks("static_mpc", b)
-                    teacher_act_list.append(a_tea_t.detach())
-
-            # Step real Hflash physics
-            state, out_t = hflash_step(
-                batch,
-                state,
-                exec_act_t.to(device=sim_dev, dtype=batch.dtype),
-                k_sim,
-                guard_mode=cfg.guard_mode,
-                calm=bool(tkt.quiet),
-                unpermute=True,
-            )
-            raw_loss = out_t.loss.to(device=dev, dtype=torch.float32)
-            ev_t = (out_t.fail | out_t.trip | (~torch.isfinite(out_t.loss))).to(device=dev, dtype=torch.bool)
-            cost_t = torch.where(
-                ev_t,
-                torch.full_like(raw_loss, float(L_FAIL)),
-                raw_loss.nan_to_num(nan=float(L_FAIL), posinf=float(L_FAIL), neginf=0.0).clamp(0.0, float(L_FAIL)),
-            )
-            step_cost_list.append(cost_t)
-            prev_exec = exec_act_t
-
-        # 6. Phase 1b One-Shot Parallel OmniPlan Sequence Relabeling!
-        if phase == "1b" and tkind == "omniplan":
-            t_tot_omni = len(all_obs_for_omni)
-            win_omni = int(self.teacher_bank.omniplan.net.window)
-            s_warm = max(0, min(pre_steps, t_tot_omni - win_omni)) if t_tot_omni > win_omni else 0
-            with self.ledger.time_section("t_teacher_omniplan_s", device=dev, step_accum=step_timers):
-                a_tea_all, _auth_all = self.teacher_bank.omniplan.relabel_sequence(
-                    all_obs_for_omni,
-                    all_prev_exec_for_omni,
-                    prior=prior_b,
-                    prior_mode=tkt.prior_mode,
-                    units="normalized",
-                    warmup_len=s_warm,
+                raw_loss = out_t.loss.to(device=dev, dtype=torch.float32)
+                ev_t = (out_t.fail | out_t.trip | (~torch.isfinite(out_t.loss))).to(device=dev, dtype=torch.bool)
+                cost_t = torch.where(
+                    ev_t,
+                    torch.full_like(raw_loss, float(L_FAIL)),
+                    raw_loss.nan_to_num(nan=float(L_FAIL), posinf=float(L_FAIL), neginf=0.0).clamp(0.0, float(L_FAIL)),
                 )
-            self.ledger.add_teacher_ticks("omniplan", b * t_tot_omni)
-            target_actions = a_tea_all[:, -t_ctrl:, :].contiguous()
-        else:
-            target_actions = torch.stack(teacher_act_list, dim=1).contiguous()
+                step_cost_list.append(cost_t)
+                prev_exec = exec_act_t
+
+            # 6. Phase 1b One-Shot Parallel OmniPlan Sequence Relabeling!
+            if phase == "1b" and tkind == "omniplan":
+                t_tot_omni = len(all_obs_for_omni)
+                win_omni = int(self.teacher_bank.omniplan.net.window)
+                s_warm = max(0, min(pre_steps, t_tot_omni - win_omni)) if t_tot_omni > win_omni else 0
+                with roll_timer.section("t_teacher_omniplan_s"):
+                    a_tea_all, _auth_all = self.teacher_bank.omniplan.relabel_sequence(
+                        all_obs_for_omni,
+                        all_prev_exec_for_omni,
+                        prior=prior_b,
+                        prior_mode=tkt.prior_mode,
+                        units="normalized",
+                        warmup_len=s_warm,
+                        use_fp64_clip=use_fp64_clip,
+                    )
+                self.ledger.add_teacher_ticks("omniplan", b * t_tot_omni)
+                target_actions = a_tea_all[:, -t_ctrl:, :].contiguous()
+            else:
+                target_actions = torch.stack(teacher_act_list, dim=1).contiguous()
 
         auth_mask_seq = torch.stack(auth_mask_list, dim=1)       # (B, T, M) bool
         alive_pre_seq = torch.stack(alive_pre_list, dim=1)       # (B, T) bool
@@ -853,8 +896,8 @@ class M5Stage1DaggerTrainer:
             alive_pre=alive_pre_seq.detach().to("cpu"),
             returns_to_go=returns_seq.detach().to("cpu"),
             sysid_static=sysid_static,
-            is_frozen_seq=(torch.stack(is_frozen_list, dim=1) if is_frozen_list else None),
-            is_stuck_seq=(torch.stack(is_stuck_list, dim=1) if is_stuck_list else None),
+            is_frozen_seq=(torch.stack(is_frozen_list, dim=1).detach().to("cpu") if is_frozen_list else None),
+            is_stuck_seq=(torch.stack(is_stuck_list, dim=1).detach().to("cpu") if is_stuck_list else None),
         )
 
         trip_frac = float((~alive_pre_seq[:, -1]).float().mean().item())
@@ -1133,6 +1176,7 @@ class M5Stage1DaggerTrainer:
         score_val = res.get("bench_score")
         eff_score = float(score_val) if (score_val is not None and math.isfinite(float(score_val))) else float(res["dev_score"])
         if full_720:
+            self._full_eval_completed_steps.add(int(completed_step))
             if eff_score > self.best_full720_score:
                 self.best_full720_score = eff_score
                 self.best_full720_step = int(completed_step)
@@ -1202,89 +1246,127 @@ class M5Stage1DaggerTrainer:
         stop_step = total_iters if cfg.stop_after is None else min(total_iters, int(cfg.stop_after))
         last_row: dict[str, Any] = {}
 
-        for iter_idx in range(self.start_step, stop_step):
-            completed_step = iter_idx + 1
-            phase: Literal["1a", "1b"] = "1a" if iter_idx < int(cfg.stage1a_iters) else "1b"
-            step_timers: dict[str, float] = {}
-
-            traj, collect_info = self.collect_trajectory(iter_idx, phase=phase, step_timers=step_timers)
-            self.replay.add(traj)
-
-            lr_now = _cosine_lr(
-                iter_idx,
-                total_iters,
-                base_lr=float(cfg.lr),
-                min_ratio=float(cfg.lr_min_ratio),
-                warmup_frac=float(cfg.warmup_frac),
+        # Optional zero-SHM async ProcessPool prefetcher (100% isolated from main-thread RNG & CUDA).
+        prefetcher: Optional[SearchBatchPrefetcher] = None
+        if bool(cfg.env_prefetch) and (self.batch_builder is build_batch_for_search_ticket):
+            prefetcher = SearchBatchPrefetcher(
+                workers=max(1, int(cfg.env_workers)),
+                max_prefetch=2,
+                steps=int(cfg.episode_steps),
             )
 
-            upd_metrics_list: list[dict[str, float]] = []
-            n_upd = max(1, int(cfg.updates_per_iter))
-            for u_i in range(n_upd):
-                if u_i == 0:
-                    chosen_traj = traj
-                else:
-                    chosen_traj = self.replay.sample(
-                        current_phase=phase,
-                        mix_1a_frac=float(cfg.replay_mix_1a_frac),
-                        rng=self._rng,
+        prefetched_up_to = int(self.start_step)
+        try:
+            if prefetcher is not None:
+                init_n = min(stop_step - self.start_step, prefetcher.max_prefetch)
+                for _ in range(max(0, init_n)):
+                    prefetcher.submit(self.ticket_sampler(prefetched_up_to, self.ticket_cfg))
+                    prefetched_up_to += 1
+
+            for iter_idx in range(self.start_step, stop_step):
+                completed_step = iter_idx + 1
+                phase: Literal["1a", "1b"] = "1a" if iter_idx < int(cfg.stage1a_iters) else "1b"
+                step_timers: dict[str, float] = {}
+
+                if prefetcher is not None:
+                    while (
+                        len(prefetcher._pending) < prefetcher.max_prefetch
+                        and prefetched_up_to < stop_step
+                    ):
+                        prefetcher.submit(self.ticket_sampler(prefetched_up_to, self.ticket_cfg))
+                        prefetched_up_to += 1
+
+                traj, collect_info = self.collect_trajectory(
+                    iter_idx, phase=phase, step_timers=step_timers, prefetcher=prefetcher
+                )
+                self.replay.add(traj)
+
+                lr_now = _cosine_lr(
+                    iter_idx,
+                    total_iters,
+                    base_lr=float(cfg.lr),
+                    min_ratio=float(cfg.lr_min_ratio),
+                    warmup_frac=float(cfg.warmup_frac),
+                )
+
+                upd_metrics_list: list[dict[str, float]] = []
+                n_upd = max(1, int(cfg.updates_per_iter))
+                for u_i in range(n_upd):
+                    if u_i == 0:
+                        chosen_traj = traj
+                    else:
+                        chosen_traj = self.replay.sample(
+                            current_phase=phase,
+                            mix_1a_frac=float(cfg.replay_mix_1a_frac),
+                            rng=self._rng,
+                        )
+                    upd_metrics_list.append(
+                        self.update_on_trajectory(chosen_traj, lr_now=lr_now, step_timers=step_timers)
                     )
-                upd_metrics_list.append(
-                    self.update_on_trajectory(chosen_traj, lr_now=lr_now, step_timers=step_timers)
+
+                mean_upd = {
+                    k: sum(m[k] for m in upd_metrics_list) / float(len(upd_metrics_list))
+                    for k in upd_metrics_list[0].keys()
+                }
+
+                if int(cfg.save_every) > 0 and (completed_step % int(cfg.save_every) == 0 or completed_step == stop_step):
+                    self.save_checkpoint(completed_step)
+
+                eval_out: Optional[dict[str, Any]] = None
+                if int(cfg.eval_every) > 0 and (completed_step % int(cfg.eval_every) == 0):
+                    eval_out = self.run_dev_eval(completed_step, full_720=False, step_timers=step_timers)
+                want_full_eval = (
+                    (int(cfg.full_eval_every) > 0 and (completed_step % int(cfg.full_eval_every) == 0))
+                    or (int(completed_step) in self._full_eval_milestone_set)
                 )
+                if want_full_eval and (int(completed_step) not in self._full_eval_completed_steps):
+                    eval_out = self.run_dev_eval(completed_step, full_720=True, step_timers=step_timers)
 
-            mean_upd = {
-                k: sum(m[k] for m in upd_metrics_list) / float(len(upd_metrics_list))
-                for k in upd_metrics_list[0].keys()
-            }
+                row: dict[str, Any] = {
+                    "step": int(completed_step),
+                    "phase": phase,
+                    "lr": float(lr_now),
+                    "replay_size_1a": len(self.replay.buf_1a),
+                    "replay_size_1b": len(self.replay.buf_1b),
+                    **collect_info,
+                    **mean_upd,
+                    "step_timers": step_timers,
+                    "gpu_hours_teacher": float(self.ledger.gpu_hours_teacher),
+                    "gpu_hours_student": float(self.ledger.gpu_hours_student),
+                    "gpu_hours_train": float(self.ledger.gpu_hours_train),
+                    "gpu_hours_total": float(self.ledger.gpu_hours_total),
+                    "teacher_compute_frac": float(self.ledger.teacher_compute_frac),
+                    "cum_teacher_ticks_omniplan": int(self.ledger.cum_teacher_ticks_omniplan),
+                    "cum_teacher_ticks_hflash": int(self.ledger.cum_teacher_ticks_hflash),
+                    "cum_student_env_ticks": int(self.ledger.cum_student_env_ticks),
+                }
+                if eval_out is not None:
+                    row["eval_bench_score"] = eval_out.get("bench_score")
+                    row["eval_mode"] = eval_out.get("eval_mode")
+                last_row = row
 
-            if int(cfg.save_every) > 0 and (completed_step % int(cfg.save_every) == 0 or completed_step == stop_step):
-                self.save_checkpoint(completed_step)
+                with self.metrics_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(_clean_metric_json(row), allow_nan=False) + "\n")
 
-            eval_out: Optional[dict[str, Any]] = None
-            if int(cfg.eval_every) > 0 and (completed_step % int(cfg.eval_every) == 0):
-                eval_out = self.run_dev_eval(completed_step, full_720=False, step_timers=step_timers)
-            if int(cfg.full_eval_every) > 0 and (completed_step % int(cfg.full_eval_every) == 0):
-                eval_out = self.run_dev_eval(completed_step, full_720=True, step_timers=step_timers)
+                if int(cfg.log_every) > 0 and (completed_step % int(cfg.log_every) == 0 or completed_step == stop_step):
+                    print(
+                        f"[stage1:{phase} step={completed_step}/{total_iters}] "
+                        f"teacher={collect_info['teacher_kind']} dom={collect_info['domain']}:{collect_info['family']} "
+                        f"prior={collect_info['prior_mode']} "
+                        f"pi={mean_upd['loss_pi']:.4f} val={mean_upd['loss_val']:.4f} aux={mean_upd['loss_aux']:.4f} "
+                        f"dis_rms={collect_info['disagreement_rms']:.4f} "
+                        f"gpu_h_train={self.ledger.gpu_hours_train:.4f} (tea={self.ledger.teacher_compute_frac:.2%})",
+                        flush=True,
+                    )
+        finally:
+            if prefetcher is not None:
+                prefetcher.close()
 
-            row: dict[str, Any] = {
-                "step": int(completed_step),
-                "phase": phase,
-                "lr": float(lr_now),
-                "replay_size_1a": len(self.replay.buf_1a),
-                "replay_size_1b": len(self.replay.buf_1b),
-                **collect_info,
-                **mean_upd,
-                "step_timers": step_timers,
-                "gpu_hours_teacher": float(self.ledger.gpu_hours_teacher),
-                "gpu_hours_student": float(self.ledger.gpu_hours_student),
-                "gpu_hours_train": float(self.ledger.gpu_hours_train),
-                "gpu_hours_total": float(self.ledger.gpu_hours_total),
-                "teacher_compute_frac": float(self.ledger.teacher_compute_frac),
-                "cum_teacher_ticks_omniplan": int(self.ledger.cum_teacher_ticks_omniplan),
-                "cum_teacher_ticks_hflash": int(self.ledger.cum_teacher_ticks_hflash),
-                "cum_student_env_ticks": int(self.ledger.cum_student_env_ticks),
-            }
-            if eval_out is not None:
-                row["eval_bench_score"] = eval_out.get("bench_score")
-                row["eval_mode"] = eval_out.get("eval_mode")
-            last_row = row
-
-            with self.metrics_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(_clean_metric_json(row), allow_nan=False) + "\n")
-
-            if int(cfg.log_every) > 0 and (completed_step % int(cfg.log_every) == 0 or completed_step == stop_step):
-                print(
-                    f"[stage1:{phase} step={completed_step}/{total_iters}] "
-                    f"teacher={collect_info['teacher_kind']} dom={collect_info['domain']}:{collect_info['family']} "
-                    f"prior={collect_info['prior_mode']} "
-                    f"pi={mean_upd['loss_pi']:.4f} val={mean_upd['loss_val']:.4f} aux={mean_upd['loss_aux']:.4f} "
-                    f"dis_rms={collect_info['disagreement_rms']:.4f} "
-                    f"gpu_h_train={self.ledger.gpu_hours_train:.4f} (tea={self.ledger.teacher_compute_frac:.2%})",
-                    flush=True,
-                )
-
-        if bool(cfg.final_full_eval) and stop_step == total_iters:
+        if (
+            bool(cfg.final_full_eval)
+            and stop_step == total_iters
+            and (int(stop_step) not in self._full_eval_completed_steps)
+        ):
             self.run_dev_eval(stop_step, full_720=True)
 
         self.save_checkpoint(stop_step)

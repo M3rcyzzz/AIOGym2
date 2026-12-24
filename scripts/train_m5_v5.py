@@ -42,6 +42,66 @@ def _pick(explicit: Any, flagship_val: Any, standard_val: Any, *, flagship: bool
     return flagship_val if flagship else standard_val
 
 
+def _parse_milestones_csv(raw: Optional[str]) -> tuple[int, ...]:
+    if raw is None or str(raw).strip() == "":
+        return ()
+    out: list[int] = []
+    for tok in str(raw).split(","):
+        s = tok.strip()
+        if not s:
+            continue
+        v = int(s)
+        if v <= 0:
+            raise ValueError(f"--full-eval-milestones entries must be positive ints, got {v!r}")
+        out.append(v)
+    return tuple(sorted(set(out)))
+
+
+def _compute_handoff_milestones(
+    *,
+    stage: str,
+    stage1a_iters: int,
+    stage1b_iters: int,
+    stage3a_iters: int,
+    stage3b_iters: int,
+    stage3b_start_iter: Optional[int],
+) -> tuple[int, ...]:
+    """Compute exact global stage-handoff steps for `full_720` evaluation (Issue #591 Comment #19)."""
+    pts: list[int] = []
+    if stage == "1":
+        if stage1a_iters > 0:
+            pts.append(int(stage1a_iters))
+        if stage1a_iters + stage1b_iters > 0:
+            pts.append(int(stage1a_iters + stage1b_iters))
+    elif stage == "3a":
+        if stage3a_iters > 0:
+            pts.append(int(stage3a_iters))
+    elif stage == "3b":
+        if stage3b_iters > 0:
+            pts.append(int(stage3b_iters))
+    elif stage == "all":
+        s1_a = max(0, int(stage1a_iters))
+        s1_b = max(0, int(stage1b_iters))
+        s1_tot = s1_a + s1_b
+        s3_a = max(0, int(stage3a_iters))
+        s3_b = max(0, int(stage3b_iters))
+        s3_tot = s3_a + s3_b
+        if s1_a > 0:
+            pts.append(s1_a)
+        if s1_tot > 0:
+            pts.append(s1_tot)
+        s3b_start = (
+            int(stage3b_start_iter)
+            if stage3b_start_iter is not None
+            else (s3_a if s3_b > 0 else None)
+        )
+        if s3b_start is not None and s3b_start > 0:
+            pts.append(s1_tot + s3b_start)
+        if s3_tot > 0:
+            pts.append(s1_tot + s3_tot)
+    return tuple(sorted({p for p in pts if p > 0}))
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description=(
@@ -71,8 +131,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Blackwell G4 flagship preset: medium (25.65M, 25,649,796 params), "
             "gated_linear + learned_gated + use_intent_memory=True, bf16, no_grad_ckpt, "
-            "stage1a=80, stage1b=80, stage3a=180, stage3b=100, eval_every=25, full_eval_every=100, "
-            "auto_lock_stage3b=False; any explicit CLI flag overrides the preset"
+            "stage1a=80, stage1b=80, stage3a=180, stage3b=100, eval_every=25, "
+            "full_eval_at_handoffs=(80,160,340,440), compile_omniplan_step=True, "
+            "fast_fp32_clip=True, env_prefetch=True, auto_lock_stage3b=False; "
+            "any explicit CLI flag overrides the preset"
         ),
     )
 
@@ -103,6 +165,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--oracle-prob", type=float, default=0.50)
     ap.add_argument("--fault-static-mpc-prob", type=float, default=0.20)
     ap.add_argument("--oracle-replan-every", type=int, default=2)
+    ap.add_argument(
+        "--compile-omniplan-step",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable AIOM2Net.compile_modules(seq=False, step=True, step_mode='default') on CUDA Linux (graceful eager fallback)",
+    )
+    ap.add_argument(
+        "--fast-fp32-clip",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use FP32 bound clipping during training rollouts to avoid 1:64 FP64 throttling on Blackwell",
+    )
+    ap.add_argument(
+        "--env-prefetch",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable zero-SHM async ProcessPool next-ticket Hflash batch prefetching (enabled in --v5-flagship)",
+    )
+    ap.add_argument("--env-workers", type=int, default=2, help="Worker count when --env-prefetch is enabled (default: 2)")
     ap.add_argument(
         "--init-from",
         type=str,
@@ -167,6 +248,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--handback-search-units", type=int, default=4)
     ap.add_argument("--handback-search-candidates", type=int, default=12)
     ap.add_argument("--handback-search-horizon", type=int, default=48)
+    ap.add_argument("--handback-random-floor-frac", type=float, default=0.20)
+    ap.add_argument("--handback-refractory-ticks", type=int, default=16)
+    ap.add_argument(
+        "--stage3b-disable-handback-search",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="When True, disable handback fork search during Stage 3b for 100% pure on-policy PPO verification",
+    )
 
     # Pure-DEV Eval, Checkpoints & Runtime
     ap.add_argument("--eval-every", type=int, default=None)
@@ -179,6 +268,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Comma-separated Pure-DEV suite names",
     )
     ap.add_argument("--full-eval-every", type=int, default=None)
+    ap.add_argument(
+        "--full-eval-at-handoffs",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Place full_720 evals cleanly at exact stage handoff steps (enabled automatically in --v5-flagship)",
+    )
+    ap.add_argument(
+        "--full-eval-milestones",
+        type=str,
+        default=None,
+        help="Optional comma-separated global completed steps at which to run full_720 eval (e.g. '80,160,340,440')",
+    )
     ap.add_argument("--full-eval-steps", type=int, default=720)
     ap.add_argument("--full-eval-n-scale", type=float, default=1.0)
     ap.add_argument("--final-full-eval", action=argparse.BooleanOptionalAction, default=False)
@@ -224,8 +325,32 @@ def build_v5_configs_from_args(
     probe_every = int(_pick(args.probe_every, 4, 4, flagship=flagship))
     beta_search = float(_pick(args.beta_search, 0.05, 0.0, flagship=flagship))
     eval_every = int(_pick(args.eval_every, 25, 25, flagship=flagship))
-    full_eval_every = int(_pick(args.full_eval_every, 100, 100, flagship=flagship))
     save_every = int(_pick(args.save_every, 25, 25, flagship=flagship))
+    compile_omniplan_step = bool(_pick(args.compile_omniplan_step, True, False, flagship=flagship))
+    fast_fp32_clip = bool(_pick(args.fast_fp32_clip, True, False, flagship=flagship))
+    env_prefetch = bool(_pick(args.env_prefetch, True, False, flagship=flagship))
+
+    full_eval_at_handoffs = bool(_pick(args.full_eval_at_handoffs, True, False, flagship=flagship))
+    if args.full_eval_milestones is not None:
+        full_eval_milestones = _parse_milestones_csv(args.full_eval_milestones)
+    elif full_eval_at_handoffs:
+        full_eval_milestones = _compute_handoff_milestones(
+            stage=stage,
+            stage1a_iters=stage1a_iters,
+            stage1b_iters=stage1b_iters,
+            stage3a_iters=stage3a_iters_raw,
+            stage3b_iters=stage3b_iters_raw,
+            stage3b_start_iter=args.stage3b_start_iter,
+        )
+    else:
+        full_eval_milestones = ()
+
+    if args.full_eval_every is not None:
+        full_eval_every = int(args.full_eval_every)
+    elif len(full_eval_milestones) > 0:
+        full_eval_every = 0
+    else:
+        full_eval_every = 100
 
     stage1_cfg: Optional[Stage1DaggerConfig] = None
     if stage in ("1", "all"):
@@ -250,6 +375,10 @@ def build_v5_configs_from_args(
             oracle_prob=float(args.oracle_prob),
             fault_static_mpc_prob=float(args.fault_static_mpc_prob),
             oracle_replan_every=int(args.oracle_replan_every),
+            compile_omniplan_step=compile_omniplan_step,
+            fast_fp32_clip=fast_fp32_clip,
+            env_prefetch=env_prefetch,
+            env_workers=int(args.env_workers),
             stage1a_iters=stage1a_iters,
             stage1b_iters=stage1b_iters,
             batch_size=int(args.batch_size),
@@ -278,6 +407,7 @@ def build_v5_configs_from_args(
             eval_n_scale=float(args.eval_n_scale),
             eval_suites=eval_suites,
             full_eval_every=full_eval_every,
+            full_eval_milestones=full_eval_milestones,
             full_eval_steps=int(args.full_eval_steps),
             full_eval_n_scale=float(args.full_eval_n_scale),
             final_full_eval=(bool(args.final_full_eval) if stage == "1" else False),
@@ -345,6 +475,10 @@ def build_v5_configs_from_args(
             oracle_prob=float(args.oracle_prob),
             fault_static_mpc_prob=float(args.fault_static_mpc_prob),
             oracle_replan_every=int(args.oracle_replan_every),
+            compile_omniplan_step=compile_omniplan_step,
+            fast_fp32_clip=fast_fp32_clip,
+            env_prefetch=env_prefetch,
+            env_workers=int(args.env_workers),
             alpha_max=alpha_max,
             probe_every=probe_every,
             probe_max_units=int(args.probe_max_units),
@@ -355,6 +489,9 @@ def build_v5_configs_from_args(
             handback_search_units=int(args.handback_search_units),
             handback_search_candidates=int(args.handback_search_candidates),
             handback_search_horizon=int(args.handback_search_horizon),
+            handback_random_floor_frac=float(args.handback_random_floor_frac),
+            handback_refractory_ticks=int(args.handback_refractory_ticks),
+            stage3b_disable_handback_search=bool(args.stage3b_disable_handback_search),
             use_critic=bool(args.use_critic),
             use_aux_sysid=bool(args.use_aux_sysid),
             ppo_epochs=int(args.ppo_epochs),
@@ -369,6 +506,7 @@ def build_v5_configs_from_args(
             eval_n_scale=float(args.eval_n_scale),
             eval_suites=eval_suites,
             full_eval_every=full_eval_every,
+            full_eval_milestones=full_eval_milestones,
             full_eval_steps=int(args.full_eval_steps),
             full_eval_n_scale=float(args.full_eval_n_scale),
             final_full_eval=bool(args.final_full_eval),
