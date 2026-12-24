@@ -1647,6 +1647,7 @@ class M5Stage1DaggerTrainer:
                 )
 
                 upd_metrics_list: list[dict[str, float]] = []
+                upd_valid_list: list[dict[str, float]] = []
                 n_upd = max(1, int(cfg.updates_per_iter))
                 for u_i in range(n_upd):
                     if u_i == 0:
@@ -1657,13 +1658,16 @@ class M5Stage1DaggerTrainer:
                             mix_1a_frac=float(cfg.replay_mix_1a_frac),
                             rng=self._rng,
                         )
-                    upd_metrics_list.append(
-                        self.update_on_trajectory(chosen_traj, lr_now=lr_now, step_timers=step_timers)
-                    )
+                    has_valid = bool(chosen_traj.loss_mask.any().item())
+                    upd_m = self.update_on_trajectory(chosen_traj, lr_now=lr_now, step_timers=step_timers)
+                    upd_metrics_list.append(upd_m)
+                    if has_valid:
+                        upd_valid_list.append(upd_m)
 
+                upd_src = upd_valid_list if upd_valid_list else upd_metrics_list
                 mean_upd = {
-                    k: sum(m[k] for m in upd_metrics_list) / float(len(upd_metrics_list))
-                    for k in upd_metrics_list[0].keys()
+                    k: sum(m[k] for m in upd_src) / float(len(upd_src))
+                    for k in upd_src[0].keys()
                 }
 
                 if int(cfg.save_every) > 0 and (completed_step % int(cfg.save_every) == 0 or completed_step == stop_step):

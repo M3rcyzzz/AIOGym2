@@ -503,7 +503,7 @@ def test_clean_readout_real_learning_smoke_and_demo_cache(tmp_path: Path) -> Non
             "eval_suites": tuple(cfg_save.eval_suites),
             "full_eval_milestones": (),
             "demo_cache_mode": "load",
-            "updates_per_iter": 40,
+            "updates_per_iter": 80,
             "lr": 5e-4,
             "lr_min_ratio": 1.0,
             "warmup_frac": 0.0,
@@ -1152,3 +1152,204 @@ def test_stage3_smooth_ceiling_late_warmup_all_4_domains_and_readiness_gate(
     assert res_passed["stage"] == "3a"
     assert res_passed["completed_step"] == 2
     assert "stage3_skipped_reason" not in res_passed
+
+
+# ==============================================================================
+# TEST 7: RunningStandardize Stability (Sparse-Channel Floor, Isotropic mu_center,
+#         Slow-EMA Anti-Whiplash & Non-Skipped Update Metric Averaging)
+# ==============================================================================
+def test_running_standardize_sparse_floor_isotropic_mu_center_and_slow_ema() -> None:
+    """Verify the Blackwell G4 Step 50 forensic fixes on `RunningStandardize`:
+      (a) `cv_in_norm` / `mv_in_norm` NEVER amplify sparse/quiet channels (`var = 1e-6` -> scale <= 1.0,
+          NOT 70.7x!), while still compressing large-variance channels (`var > 1.0`).
+      (b) `mu_center` uses isotropic scalar RMS (`min_var=0.05`, `isotropic=True`, `scale_inv_sqrt=True`):
+          - zero DC component after centering,
+          - identical scalar scaling across quiet (`var=1e-6`) and active channels (NO 70.7x blowup!),
+          - exact `1 / (sqrt(mean_var.clamp_min(0.05)) * sqrt(d_ch))` scaling.
+      (c) Slow EMA (`momentum=0.002`) resists single-domain whiplash: 30 consecutive chunks of a
+          shifted batch move `running_mean` by `< 10%` (NOT `85%`!).
+    """
+    cfg_clean = M5Config(
+        size="tiny",
+        window=32,
+        patch=8,
+        refresh=4,
+        temporal_mode="gated_linear",
+        pair_mem_mode="learned_gated",
+        use_intent_memory=False,
+        clean_readout=True,
+    )
+    pol = M5Policy(cfg_clean)
+    assert pol.cv_in_norm is not None and pol.mv_in_norm is not None and pol.mu_center is not None
+
+    # Config contract check
+    for norm in (pol.cv_in_norm, pol.mv_in_norm):
+        assert norm.momentum == pytest.approx(0.002)
+        assert norm.min_var == pytest.approx(1.0)
+        assert norm.isotropic is False
+    assert pol.mu_center.momentum == pytest.approx(0.002)
+    assert pol.mu_center.min_var == pytest.approx(0.05)
+    assert pol.mu_center.isotropic is True
+    assert pol.mu_center.scale_inv_sqrt is True
+
+    # (a) Sparse channels (var = 1e-6) MUST NEVER be amplified > 1.0x in cv_in_norm / mv_in_norm!
+    for norm in (pol.cv_in_norm, pol.mv_in_norm):
+        d = norm.dim
+        norm.eval()
+        with torch.no_grad():
+            norm.running_mean.zero_()
+            norm.running_var.fill_(1e-6)
+            norm.running_var[0] = 9.0  # large-variance channel MUST still be compressed by 3.0x
+            norm.inited.fill_(True)
+
+            # Rare event fires (+1.0) on sparse channel -1 and active channel 0
+            x_event = torch.zeros((2, 4, d), dtype=torch.float32)
+            x_event[..., -1] = 1.0
+            x_event[..., 0] = 3.0
+            y_event = norm(x_event)
+
+            # Sparse channel scale factor MUST be <= 1.0 (exact 1.0, NEVER 70.7x!)
+            sparse_scale = float(y_event[..., -1].abs().max().item())
+            assert sparse_scale <= 1.0 + 1e-6, f"Sparse channel amplified by {sparse_scale:.2f}x!"
+            assert sparse_scale == pytest.approx(1.0, abs=1e-6)
+            # Large-variance channel (var=9.0 -> std=3.0) compresses 3.0 -> 1.0
+            assert float(y_event[..., 0].mean().item()) == pytest.approx(1.0, abs=1e-6)
+
+    # (b) mu_center isotropic scalar RMS (min_var=0.05), zero DC, zero 70x quiet-channel amplification
+    mc = pol.mu_center
+    d_ch = pol.d_ch
+    torch.manual_seed(8701)
+    mc.train()
+    mc.inited.fill_(False)
+    # Build latent batch with huge DC offset (+4.0), active channels, and near-dead quiet channels
+    base_z = torch.randn((4, 8, d_ch), dtype=torch.float32) * 0.5 + 4.0
+    base_z[..., : d_ch // 2] = 4.0 + torch.randn((4, 8, d_ch // 2), dtype=torch.float32) * 1e-3  # var ~ 1e-6
+    y_mc = mc(base_z)
+    # Exact zero DC component after centering!
+    assert float(y_mc.mean(dim=(0, 1)).abs().max().item()) < 1e-5
+
+    # Verify exact isotropic scalar RMS formula on both above-floor and below-floor mean_var!
+    mc.eval()
+    with torch.no_grad():
+        # Case 1: tiny mean_var (0.00032, Blackwell Step 50 regime) -> floored at min_var=0.05
+        mc.running_mean.zero_()
+        mc.running_var.fill_(0.00032)
+        mc.running_var[0] = 1e-6
+        unit_in = torch.eye(d_ch, dtype=torch.float32)
+        y_tiny = mc(unit_in)
+        expected_tiny_scale = 1.0 / (math.sqrt(0.05) * math.sqrt(float(d_ch)))
+        scales_tiny = y_tiny.diagonal()
+        assert torch.allclose(scales_tiny, torch.full_like(scales_tiny, expected_tiny_scale), atol=1e-6)
+        assert float(scales_tiny.max().item()) * math.sqrt(float(d_ch)) <= (1.0 / math.sqrt(0.05)) + 1e-5
+
+        # Case 2: healthy mean_var (0.25 > 0.05) with dead channel (var=1e-6) -> scalar 1/(0.5*sqrt(d_ch))
+        mc.running_var.fill_(0.25)
+        mc.running_var[0] = 1e-6
+        mean_v = float(mc.running_var.mean().item())
+        expected_hi_scale = 1.0 / (math.sqrt(mean_v) * math.sqrt(float(d_ch)))
+        y_hi = mc(unit_in)
+        scales_hi = y_hi.diagonal()
+        assert torch.allclose(scales_hi, torch.full_like(scales_hi, expected_hi_scale), atol=1e-6)
+        # Quiet channel 0 gets exact same isotropic scale as active channel 1 (ratio == 1.0!)
+        assert float(scales_hi[0].item()) == pytest.approx(float(scales_hi[1].item()), rel=1e-6)
+
+    # (c) Slow-EMA anti-whiplash: 30 consecutive chunks of a shifted single-domain batch move
+    # running_mean by < 10% (exact 1 - 0.998^30 = 5.83%, NOT 85%!)
+    mc_ema = RunningStandardize(d_ch, scale_inv_sqrt=True, momentum=0.002, min_var=0.05, isotropic=True)
+    mc_ema.train()
+    z_base = torch.zeros((2, 4, d_ch), dtype=torch.float32)
+    _ = mc_ema(z_base)  # Step 1 initializes running_mean = 0.0
+    assert float(mc_ema.running_mean.abs().max().item()) == 0.0
+
+    z_shifted = torch.full((2, 4, d_ch), 10.0, dtype=torch.float32)
+    for _ in range(30):
+        _ = mc_ema(z_shifted)
+    shift_frac = float(mc_ema.running_mean.mean().item()) / 10.0
+    expected_frac = 1.0 - (1.0 - 0.002) ** 30
+    assert shift_frac == pytest.approx(expected_frac, abs=1e-4)
+    assert shift_frac < 0.10, f"Single-domain whiplash too high: {shift_frac:.1%}"
+
+
+def test_stage1_skipped_tbh_zero_update_excluded_from_logged_metrics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Stage 1 averages `sign_agree_big`, `amp_ratio`, `pi_over_zero`, `pi_over_copy`
+    strictly over non-skipped updates when `u_i == 0` has `tbh == 0%` (all-False `loss_mask`)."""
+    tkt = _fixed_linear_ticket(0, batch_size=2, prehistory_steps=0, prior_mode="full", use_work_order=False)
+    batch, st_init, wo_meta = build_batch_for_search_ticket(tkt, steps=8, device="cpu")
+    cfg = Stage1DaggerConfig(
+        out_dir=str(tmp_path / "s1_skip_metric"),
+        size="tiny",
+        window=32,
+        patch=8,
+        refresh=4,
+        stage1a_iters=2,
+        stage1b_iters=0,
+        batch_size=2,
+        episode_steps=8,
+        max_prehistory=0,
+        filter_teacher_vs_hold=False,
+        updates_per_iter=4,
+        use_aux_sysid=False,
+        w_val=0.0,
+        eval_every=0,
+        full_eval_every=0,
+        save_every=2,
+        device="cpu",
+        seed=8702,
+    )
+    trainer = M5Stage1DaggerTrainer(
+        cfg,
+        teacher_bank=_make_tiny_omniplan_bank(seed=8702, oracle_prob=0.0),
+        ticket_sampler=lambda _idx, _tc: tkt,
+        batch_builder=lambda _tkt, steps=8, device="cpu": (batch, st_init.clone(), wo_meta),
+    )
+
+    # Collect one real valid trajectory, then make iter 1 have all-False loss_mask (tbh == 0%)
+    valid_traj, valid_info = trainer.collect_trajectory(0, phase="1a")
+    assert bool(valid_traj.loss_mask.any().item())
+    empty_traj = copy.deepcopy(valid_traj)
+    empty_traj.loss_mask = torch.zeros_like(empty_traj.loss_mask)
+    empty_info = dict(valid_info, teacher_beats_hold_frac=0.0, loss_mask_frac=0.0)
+
+    def _fake_collect(iter_idx: int, **_kw):
+        return (valid_traj, valid_info) if iter_idx == 0 else (empty_traj, empty_info)
+
+    # Force replay.sample to always pick valid_traj on iter 1 (so u_i=0 is skipped, u_i=1..3 are valid!)
+    monkeypatch.setattr(trainer, "collect_trajectory", _fake_collect)
+    monkeypatch.setattr(trainer.replay, "sample", lambda **_kw: valid_traj)
+
+    valid_ret = {
+        "loss_total": 0.12,
+        "loss_pi": 0.12,
+        "loss_val": 0.0,
+        "loss_aux": 0.0,
+        "grad_norm": 0.5,
+        "loss_zero": 0.24,
+        "loss_copy": 0.20,
+        "pi_over_zero": 0.50,
+        "pi_over_copy": 0.60,
+        "sign_agree_big": 0.88,
+        "amp_ratio": 0.92,
+    }
+    orig_upd = trainer.update_on_trajectory
+
+    def _mock_upd(tr, **kw):
+        if not bool(tr.loss_mask.any().item()):
+            return orig_upd(tr, **kw)  # real skipped path returning sign=0.0, amp=0.0, pi/z=1.0
+        return dict(valid_ret)
+
+    monkeypatch.setattr(trainer, "update_on_trajectory", _mock_upd)
+    trainer.train()
+
+    rows = [json.loads(l) for l in (Path(cfg.out_dir) / "metrics.jsonl").read_text().splitlines() if l.strip()]
+    assert len(rows) == 2
+    row_skip = rows[1]
+    assert row_skip["teacher_beats_hold_frac"] == 0.0
+    # Must match valid_ret EXACTLY (NOT diluted by 0.0 / 1.0 from skipped u_i=0!)
+    assert row_skip["sign_agree_big"] == pytest.approx(0.88, abs=1e-6)
+    assert row_skip["amp_ratio"] == pytest.approx(0.92, abs=1e-6)
+    assert row_skip["pi_over_zero"] == pytest.approx(0.50, abs=1e-6)
+    assert row_skip["pi_over_copy"] == pytest.approx(0.60, abs=1e-6)
+    assert row_skip["loss_pi"] == pytest.approx(0.12, abs=1e-6)
