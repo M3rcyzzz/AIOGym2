@@ -350,19 +350,25 @@ function Curve({ c }: { c: ScoreCurve }) {
   const { tr, pick } = useLang()
   const box = React.useRef<HTMLDivElement>(null)
   const [W, setW] = React.useState(720)
-  React.useEffect(() => {
-    const el = box.current
-    if (!el) return
-    const ro = new ResizeObserver(() => setW(Math.max(280, Math.round(el.clientWidth))))
-    ro.observe(el)
-    return () => ro.disconnect()
-  }, [])
-  const isPct = c.unit === "%"
-  const H = Math.round(Math.max(240, Math.min(340, W * .46))), L = isPct ? 42 : 34, R = 16, T = 22, B = 26
   const xs = c.points.map((p) => p[0] as number)
   const refs = c.refs || []
   const vals = [...c.points.flatMap((p) => p.slice(1)).filter((v): v is number => v != null), ...refs.map((r) => r.v)]
-  if (!xs.length || !vals.length) return null
+  const hasData = xs.length > 0 && vals.length > 0
+  React.useEffect(() => {
+    const el = box.current
+    if (!el) return
+    const update = () => {
+      if (el.clientWidth > 0) setW(Math.max(280, Math.round(el.clientWidth)))
+    }
+    update()
+    if (typeof ResizeObserver === "undefined") return
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [hasData])
+  if (!hasData) return null
+  const isPct = c.unit === "%"
+  const H = Math.round(Math.max(240, Math.min(340, W * .46))), L = isPct ? 42 : 34, R = 16, T = 22, B = 26
   const x0 = Math.min(...xs), x1 = Math.max(...xs)
   const spanY = Math.max(...vals) - Math.min(...vals)
   const st = isPct ? 5 : (spanY > 60 ? 20 : 10)

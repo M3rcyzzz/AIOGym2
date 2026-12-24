@@ -3,6 +3,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -461,10 +462,24 @@ def test_research_site_live_curves_bilingual_and_dist_integrity():
     assert "#602" not in curves_src and "#603" not in curves_src
     assert "TrainCurves" in bars_src
 
+    # Regression guard against React Error #310 in MiniLineChart:
+    # ResizeObserver effect depends on [hasPts], and zero React hooks occur after the early return.
+    mini_start = curves_src.index("function MiniLineChart(")
+    mini_end = curves_src.index("function TogglePills", mini_start)
+    mini_src = curves_src[mini_start:mini_end]
+    assert "if (!hasPts) return null" in mini_src
+    assert "}, [hasPts])" in mini_src
+    after_early_return = mini_src.split("if (!hasPts) return null", 1)[1]
+    assert not re.search(r"\b(?:React\.)?use[A-Z]\w*\s*\(", after_early_return), (
+        "React hook called after early return in MiniLineChart (would trigger React Error #310)"
+    )
+
+    main_src = (src_dir / "main.tsx").read_text(encoding="utf-8")
+    assert "class ErrorBoundary" in main_src and "<ErrorBoundary>" in main_src
+
     # Built dist/index.html exists and references existing built bundle files
     dist_dir = site_dir / "dist"
     index_html = (dist_dir / "index.html").read_text(encoding="utf-8")
-    import re
     for asset_ref in re.findall(r'(?:src|href)="\./(assets/[^"]+)"', index_html):
         assert (dist_dir / asset_ref).is_file(), f"Missing built asset: {asset_ref}"
 

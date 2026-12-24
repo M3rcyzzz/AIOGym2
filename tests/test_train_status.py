@@ -642,7 +642,9 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
     for active_name, expected_en, expected_zh in (
         ("m5_v51_medium21m_s5001", "AIO M.5.21M (21M, flagship)", "AIO M.5.21M（2100 万参数 · 旗舰）"),
         ("AIO-M.5.21M.V51-Medium-s5001", "AIO M.5.21M (21M)", "AIO M.5.21M（2100 万参数）"),
+        ("AIO-M.5.21M.V51-Medium-muon-s5001", "AIO M.5.21M (21M)", "AIO M.5.21M（2100 万参数）"),
         ("AIO-M.5.6M.V51-Small-s5001", "AIO M.5.6M (6M)", "AIO M.5.6M（600 万参数）"),
+        ("AIO-M.5.6M.V51-Small-muon-s5001", "AIO M.5.6M (6M)", "AIO M.5.6M（600 万参数）"),
     ):
         hit_active = label_hit(active_name, labels)
         assert hit_active is not None

@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "lint": "oxlint src vite.config.ts",
+    "lint": "oxlint --react-plugin -D react-hooks/rules-of-hooks src vite.config.ts",
     "preview": "vite preview"
   },
   "dependencies": {
