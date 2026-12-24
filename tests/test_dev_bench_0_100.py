@@ -15,14 +15,17 @@ import aio.m4.dev_diag_720 as dev_diag_720
 from aio.m4.dev_diag_720 import (
     BLIND_PRIMARY_ARMS,
     DEFAULT_SUITE_ORDER,
+    DEV_BENCH_SCORE_MAX,
+    DEV_BENCH_SCORE_MIN,
     HFLASH_EVAL_MECH_PLANTS,
+    _score_per_unit_exact,
     build_dev_diag_batch,
     format_summary_table,
     get_dev_bench_refs_summary,
     load_dev_bench_refs,
     score_dev_report_0_100,
 )
-from hflash.bench.scale import FrozenScale, dumps_strict
+from hflash.bench.scale import FrozenScale, dumps_strict, per_unit_recovery, smooth_negative_floor
 from hflash.bench.suites import SUITES as HFLASH_BENCH_SUITES
 from hflash.control.oracle import compute_batch_sha256
 from monitoring import train_status as ts
@@ -264,9 +267,14 @@ def test_issue_603_no_suite_mean_backfill_and_exact_per_unit_recovery(tmp_path: 
     expected_exact = {
         ("screen_384", "omniplan"): 44.49,
         ("screen_384", "static_mpc"): 71.88,
-        ("full_720", "omniplan"): 58.01,
+        ("full_720", "omniplan"): 53.01,
         ("full_720", "static_mpc"): 57.82,
     }
+    assert refs["modes"]["full_720"]["suites"]["dev-wired-normal-12x5"]["scores"]["omniplan"] == pytest.approx(
+        37.6013, abs=1e-4
+    )
+    assert refs["modes"]["full_720"]["summary"]["oracle_eval_score"] == pytest.approx(91.67, abs=1e-2)
+    assert refs["modes"]["screen_384"]["summary"]["oracle_eval_score"] == pytest.approx(89.12, abs=1e-2)
     for mode, ref in refs["modes"].items():
         steps = int(ref["steps"])
         n_scale = float(ref["n_scale"])
@@ -291,7 +299,7 @@ def test_issue_603_no_suite_mean_backfill_and_exact_per_unit_recovery(tmp_path: 
             assert pt_min["bench_score"] is None
             assert pt_min["mean_loss"] is not None
 
-            # (b) Exact per-unit full report AND compact unit_scored_losses recover exact 44.49 / 71.88 / 58.01 / 57.82
+            # (b) Exact per-unit full report AND compact unit_scored_losses recover exact 44.49 / 71.88 / 53.01 / 57.82
             rep = _make_fake_dev_report_from_refs(
                 ref, steps=steps, n_scale=n_scale, loss_key=f"{model}_losses", safe_key=f"{model}_safe_pct"
             )
@@ -311,7 +319,7 @@ def test_issue_603_no_suite_mean_backfill_and_exact_per_unit_recovery(tmp_path: 
     # 2) End-to-end remote probe (Colab + Linux worker) with pre-#602 legacy eval_history.jsonl (suite_losses only)
     #    AND eval_full_720_step100.json (per-unit report, NO bench_score) + best_full720_eval.json (NO report, NO bench_score):
     #    - screen @ step 75 (suite_losses only) MUST keep bench_score=None while preserving safe_pct / mean_loss
-    #    - full_720 @ step 100 MUST recover exact 58.01 via compact remote unit_scored_losses (not clobbered by best_full720_eval.json!)
+    #    - full_720 @ step 100 MUST recover exact 53.01 via compact remote unit_scored_losses (not clobbered by best_full720_eval.json!)
     #    - final train-status.json strips unit_scored_losses & suite_losses and stays strictly < 150 KB.
     now = 1_797_950_000.0
     runs_root = tmp_path / "runs"
@@ -387,7 +395,7 @@ def test_issue_603_no_suite_mean_backfill_and_exact_per_unit_recovery(tmp_path: 
     usl_wire_bytes = len(json.dumps(raw_ec[1]["unit_scored_losses"], separators=(",", ":")).encode("utf-8"))
     assert usl_wire_bytes < 2000
 
-    # Mac aggregator recovers exact 58.01 for full_720 step 100, keeps screen step 75 bench_score=None, strips unit_scored_losses
+    # Mac aggregator recovers exact 53.01 for full_720 step 100, keeps screen step 75 bench_score=None, strips unit_scored_losses
     rec_running = dict(raw_rec, running=True, proc_started=now - 5000, metrics_mtime=now - 10)
     item = ts._colab_run_status("g4-main", rec_running, {"gpu_name": "NVIDIA RTX PRO 6000 Blackwell"}, keep_h=24.0, now=now)
     assert item is not None
@@ -395,7 +403,7 @@ def test_issue_603_no_suite_mean_backfill_and_exact_per_unit_recovery(tmp_path: 
     assert [(p["step"], p["mode"]) for p in ev_pts] == [(75, "screen"), (100, "full_720")]
     assert ev_pts[0]["bench_score"] is None
     assert ev_pts[0]["safe_pct"] == 100.0 and ev_pts[0]["mean_loss"] == 48.431
-    assert ev_pts[1]["bench_score"] == pytest.approx(58.01, abs=0.01)
+    assert ev_pts[1]["bench_score"] == pytest.approx(53.01, abs=0.01)
     assert ev_pts[1]["safe_pct"] == 97.62
     for p in ev_pts:
         assert "suite_losses" not in p
@@ -403,7 +411,7 @@ def test_issue_603_no_suite_mean_backfill_and_exact_per_unit_recovery(tmp_path: 
         assert "report" not in p
 
     # Top-level run bench_score recovers exact full_720 score (and never backfills suite_losses)
-    assert item["bench_score"] == pytest.approx(58.01, abs=0.01)
+    assert item["bench_score"] == pytest.approx(53.01, abs=0.01)
     assert item["bench_score_mode"] == "full_720"
 
     # When ONLY suite_losses exist (no per-unit report / no exact bench_score), _extract_dev_eval_metrics omits bench_score
@@ -416,11 +424,11 @@ def test_issue_603_no_suite_mean_backfill_and_exact_per_unit_recovery(tmp_path: 
     both_exact = ts._extract_dev_eval_metrics(
         [],
         eval_rows=[
-            {"step": 100, "mode": "full_720", "bench_score": 58.01, "safe_pct": 97.62},
+            {"step": 100, "mode": "full_720", "bench_score": 53.01, "safe_pct": 97.62},
             {"step": 150, "mode": "screen", "bench_score": 44.49, "safe_pct": 100.0},
         ],
     )
-    assert both_exact["bench_score"] == pytest.approx(58.01, abs=1e-2)
+    assert both_exact["bench_score"] == pytest.approx(53.01, abs=1e-2)
     assert both_exact["bench_score_mode"] == "full_720"
     assert both_exact["safe_pct"] == 97.62
 
@@ -432,14 +440,14 @@ def test_issue_603_no_suite_mean_backfill_and_exact_per_unit_recovery(tmp_path: 
     w_item = ts._worker_run_status("guomao", w_rec, keep_h=24.0, now=now)
     assert w_item is not None
     assert w_item["curves"]["eval"][0]["bench_score"] is None
-    assert w_item["curves"]["eval"][1]["bench_score"] == pytest.approx(58.01, abs=0.01)
-    assert w_item["bench_score"] == pytest.approx(58.01, abs=0.01)
+    assert w_item["curves"]["eval"][1]["bench_score"] == pytest.approx(53.01, abs=0.01)
+    assert w_item["bench_score"] == pytest.approx(53.01, abs=0.01)
 
-    # Local Mac directory reader (_read_m5_eval_curve_from_dir) recovers exact 58.01 and leaves suite-mean screen None
+    # Local Mac directory reader (_read_m5_eval_curve_from_dir) recovers exact 53.01 and leaves suite-mean screen None
     local_curve = ts._read_m5_eval_curve_from_dir(rd)
     assert [(p["step"], p["mode"]) for p in local_curve] == [(75, "screen"), (100, "full_720")]
     assert local_curve[0]["bench_score"] is None and local_curve[0]["safe_pct"] == 100.0
-    assert local_curve[1]["bench_score"] == pytest.approx(58.01, abs=0.01) and local_curve[1]["safe_pct"] == 97.62
+    assert local_curve[1]["bench_score"] == pytest.approx(53.01, abs=0.01) and local_curve[1]["safe_pct"] == 97.62
 
     # Windows probe compiles cleanly with _extract_unit_losses_payload
     compile(ts._windows_probe_py([str(runs_root)]), "windows_probe_603.py", "exec")
@@ -490,3 +498,157 @@ def test_format_summary_table_primary_surface_no_inband_or_pushout_clutter() -> 
     assert "ClipEat%" not in table
     assert "dev_score" not in table
     assert get_dev_bench_refs_summary(refs)["oracle"] == 100.0
+
+
+def test_degenerate_positive_outlier_capped_at_120() -> None:
+    """Issue #591 Comment #35: degenerate units (`oracle_loss == hold_loss`) must be clipped to 120.0."""
+    assert DEV_BENCH_SCORE_MIN == -100.0
+    assert DEV_BENCH_SCORE_MAX == 120.0
+    assert ts.DEV_BENCH_SCORE_MIN == -100.0
+    assert ts.DEV_BENCH_SCORE_MAX == 120.0
+
+    # Degenerate fault unit: oracle_loss == hold_loss == 66.1, tau_floor = 4.37, unit_loss = 39.6
+    # Uncapped per_unit_recovery produces 100 * (66.1 - 39.6) / 4.37 = +606.41.
+    _, uncapped_s, _ = per_unit_recovery([39.6], [66.1], [66.1], tau_floor=4.37)
+    assert float(uncapped_s[0]) > 600.0
+
+    # _score_per_unit_exact strictly caps the positive outlier at 120.0
+    capped_single = _score_per_unit_exact([39.6], [66.1], [66.1], tau_floor=4.37)
+    assert capped_single == pytest.approx(120.0, abs=1e-9)
+
+    # Multi-unit mix: only the >120 outlier is clipped; normal positive and smooth negative units stay exact
+    neg_raw = 100.0 * (10.0 - 500.0) / 10.0
+    neg_shaped = float(smooth_negative_floor(np.array([neg_raw]))[0])
+    mixed = _score_per_unit_exact(
+        [39.6, 5.0, 500.0],
+        [66.1, 10.0, 10.0],
+        [66.1, 0.0, 0.0],
+        tau_floor=4.37,
+    )
+    assert mixed == pytest.approx((120.0 + 50.0 + neg_shaped) / 3.0, abs=1e-9)
+
+    # End-to-end parity between score_dev_report_0_100 and stdlib train_status scorer on full_720 dev-fault-12x5 unit 6
+    refs = load_dev_bench_refs()
+    rep = _make_fake_dev_report_from_refs(
+        refs["modes"]["full_720"], steps=720, n_scale=1.0, loss_key="hold_losses", safe_key="hold_safe_pct"
+    )
+    # Unit 6 of dev-fault-12x5 has oracle_loss == hold_loss == 66.135585, tau_floor = 4.367058
+    rep["suites"]["dev-fault-12x5"]["units"][6]["windows"]["0-720"]["scored_loss"] = 39.6
+    sc = score_dev_report_0_100(rep, refs=refs)
+    # 7 units at Hold (0.0) + 1 degenerate outlier unit capped at 120.0 -> 120.0 / 8 = 15.0 (NOT 607.6 / 8 = 75.95!)
+    assert sc["suite_bench_scores"]["dev-fault-12x5"] == pytest.approx(15.0, abs=1e-4)
+    # Across 6 scored suites (5 at 0.0 + 1 at 15.0) -> 2.50
+    assert sc["bench_score"] == pytest.approx(2.5, abs=1e-4)
+    stdlib_sc = ts._score_dev_report_per_unit_stdlib(rep, refs=refs)
+    assert stdlib_sc == pytest.approx(2.5, abs=1e-2)
+
+
+def test_train_status_prefers_recomputed_capped_score_over_stale_scalar(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pre-fix runs with stale uncapped `bench_score` (58.01) auto-recompute capped `53.01` when per-unit report exists."""
+    refs = load_dev_bench_refs()
+    omni_full_rep = _make_fake_dev_report_from_refs(
+        refs["modes"]["full_720"], steps=720, n_scale=1.0, loss_key="omniplan_losses", safe_key="omniplan_safe_pct"
+    )
+    usl = ts._extract_unit_losses_payload(omni_full_rep)
+    assert usl is not None
+
+    # Direct _extract_eval_point prefers recomputed 53.01 over stale 58.01 scalar
+    pt_direct = ts._extract_eval_point(
+        {"step": 100, "mode": "full_720", "bench_score": 58.01, "unit_scored_losses": usl, "safe_pct": 97.62}
+    )
+    assert pt_direct is not None
+    assert pt_direct["bench_score"] == pytest.approx(53.01, abs=0.01)
+    assert "unit_scored_losses" not in pt_direct
+
+    now = 1_798_200_000.0
+    runs_root = tmp_path / "runs"
+    rd = runs_root / "m5_v51_medium21m_s5001"
+    rd.mkdir(parents=True)
+    (rd / "config.json").write_text(
+        json.dumps({"model_name": "AIO M.5.21M.PureNeural", "m5_cfg": {"size": "medium"}, "train_cfg": {"iters": 440, "seed": 5001}}),
+        encoding="utf-8",
+    )
+    (rd / "metrics.jsonl").write_text(
+        json.dumps({"step": 100, "iter": 100, "loss_total": 0.35, "step_s": 25.0, "elapsed_s": 2500.0}) + "\n",
+        encoding="utf-8",
+    )
+    stale_full_eval = {
+        "step": 100,
+        "mode": "full_720",
+        "steps": 720,
+        "n_scale": 1.0,
+        "bench_score": 58.01,  # stale pre-fix uncapped scalar
+        "safe_pct": 97.62,
+        "mean_loss": 79.033,
+    }
+    screen_eval = {
+        "step": 75,
+        "mode": "screen",
+        "steps": 384,
+        "n_scale": 0.5,
+        "bench_score": 44.49,
+        "safe_pct": 100.0,
+        "mean_loss": 48.431,
+    }
+    (rd / "eval_history.jsonl").write_text(
+        json.dumps(screen_eval) + "\n" + json.dumps(stale_full_eval) + "\n",
+        encoding="utf-8",
+    )
+    # Pre-fix eval_full_720_step100.json carries stale dev_eval.bench_score=58.01 AND the exact per-unit report
+    (rd / "eval_full_720_step100.json").write_text(
+        json.dumps({"step": 100, "dev_eval": stale_full_eval, "report": omni_full_rep}),
+        encoding="utf-8",
+    )
+    # best_full720_eval.json has stale 58.01 and NO report — must NOT overwrite recomputed 53.01!
+    (rd / "best_full720_eval.json").write_text(
+        json.dumps({"step": 100, "dev_eval": stale_full_eval}),
+        encoding="utf-8",
+    )
+    (rd / "train.log").write_text(
+        "[m5_search dev-full720 @ step 100] score=58.01/100 safe=97.6% (loss=79.03) -> eval_full_720_step100.json\n",
+        encoding="utf-8",
+    )
+
+    # 1) Local Mac reader + collect()
+    local_curve = ts._read_m5_eval_curve_from_dir(rd)
+    assert [(p["step"], p["mode"]) for p in local_curve] == [(75, "screen"), (100, "full_720")]
+    assert local_curve[0]["bench_score"] == pytest.approx(44.49, abs=0.01)
+    assert local_curve[1]["bench_score"] == pytest.approx(53.01, abs=0.01)
+    assert "_bench_score_recomputed" not in local_curve[1]
+
+    colab_root = tmp_path / "colab_runs"
+    jdir = colab_root / "m5_v51_medium21m_s5001"
+    jdir.mkdir(parents=True)
+    (jdir / "run").symlink_to(rd)
+    (jdir / "job.json").write_text(
+        json.dumps({"name": "m5_v51_medium21m_s5001", "gpu": "G4", "cmd": ["python3", "scripts/train_m5_v5.py"], "starts": [{"time": now - 2500, "gpu": "G4"}]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ts, "ROOT", colab_root)
+    local_payload = ts.collect(now=now)
+    assert local_payload["bench_refs"]["omniplan_dev_full720"] == pytest.approx(53.01, abs=0.01)
+    assert local_payload["bench_refs"]["static_mpc_dev_full720"] == pytest.approx(57.82, abs=0.01)
+    assert local_payload["runs"][0]["bench_score"] == pytest.approx(53.01, abs=0.01)
+    assert local_payload["runs"][0]["curves"]["eval"][1]["bench_score"] == pytest.approx(53.01, abs=0.01)
+
+    # 2) Colab probe -> _colab_run_status
+    c_script = ts._colab_probe_script(runs_roots=[str(runs_root)])
+    c_proc = subprocess.run([sys.executable, "-"], input=c_script, text=True, capture_output=True, check=True)
+    c_payload = ts.parse_colab_probe_output(c_proc.stdout)
+    c_rec = dict(c_payload["jobs"][0], running=True, proc_started=now - 2500, metrics_mtime=now - 10)
+    c_item = ts._colab_run_status("g4-main", c_rec, {"gpu_name": "NVIDIA RTX PRO 6000 Blackwell"}, keep_h=24.0, now=now)
+    assert c_item is not None
+    assert c_item["bench_score"] == pytest.approx(53.01, abs=0.01)
+    assert c_item["curves"]["eval"][1]["bench_score"] == pytest.approx(53.01, abs=0.01)
+    assert "unit_scored_losses" not in c_item["curves"]["eval"][1]
+
+    # 3) Worker probe -> _worker_run_status
+    w_script = ts._worker_probe_script(runs_roots=[str(runs_root)])
+    w_proc = subprocess.run(["bash", "-s"], input=w_script, text=True, capture_output=True, check=True)
+    w_payload = json.loads(w_proc.stdout.strip().splitlines()[-1])
+    w_rec = dict(w_payload["jobs"][0], running=True, proc_started=now - 2500, metrics_mtime=now - 10)
+    w_item = ts._worker_run_status("guomao", w_rec, keep_h=24.0, now=now)
+    assert w_item is not None
+    assert w_item["bench_score"] == pytest.approx(53.01, abs=0.01)
+    assert w_item["curves"]["eval"][1]["bench_score"] == pytest.approx(53.01, abs=0.01)
+    assert "unit_scored_losses" not in w_item["curves"]["eval"][1]

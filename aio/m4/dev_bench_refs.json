@@ -1156,7 +1156,7 @@
         "oracle_anchor": 100.0,
         "oracle_eval_score": 91.67,
         "static_mpc_score": 57.82,
-        "omniplan_score": 58.01,
+        "omniplan_score": 53.01,
         "hold_safe_pct": 97.62,
         "oracle_safe_pct": 100.0,
         "static_mpc_safe_pct": 97.62,
@@ -1828,7 +1828,7 @@
             "hold": 0.0,
             "oracle": 87.5,
             "static_mpc": 0.1532,
-            "omniplan": 67.5998
+            "omniplan": 37.6013
           },
           "omniplan_losses": [
             0.582079,
