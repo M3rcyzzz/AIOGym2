@@ -6,6 +6,7 @@ Runs 100% on CPU.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import importlib.util
 import math
 from pathlib import Path
@@ -15,7 +16,8 @@ import torch
 
 from aio.m2_net import AIOM2Net, SLEW_COORD_CAPPED_V1
 from aio.m4.core_v5 import M5AuxSysIDHeads, M5Config, M5Policy
-from aio.m5_search.engine import SearchDistillConfig, SearchTicket
+from aio.m5_search import stage1_dagger as s1_mod
+from aio.m5_search.engine import SearchDistillConfig, SearchTicket, build_batch_for_search_ticket
 from aio.m5_search.stage1_dagger import (
     M5Stage1DaggerTrainer,
     Stage1DaggerConfig,
@@ -476,3 +478,291 @@ def test_stage1_adamw_default_bit_exact_and_cli_parsing(tmp_path: Path) -> None:
     # Stage 3 PPO engine optimizer stays strictly AdamW untouched
     s3_eng = V5Stage3Engine(s3_muon, teacher_bank=_make_tiny_bank(seed=6424))
     assert type(s3_eng.optimizer) is torch.optim.AdamW
+
+
+@pytest.mark.parametrize("relabel_chunk_units", [4, 1])
+def test_stage1b_omniplan_relabel_uses_zero_warmup_len_beyond_window(
+    tmp_path: Path,
+    relabel_chunk_units: int,
+) -> None:
+    """Regression test (Bug #1): Stage 1b OmniPlan `relabel_sequence` MUST always pass
+    `warmup_len=0` even when `pre_steps + episode_steps > net.window` (both unchunked and chunked)."""
+    bank = _make_tiny_bank(seed=6501)
+    win_omni = int(bank.omniplan.net.window)  # 32
+    pre_steps = 12
+    episode_steps = win_omni - pre_steps + 10  # total 42 > window 32
+    assert pre_steps + episode_steps > win_omni
+
+    relabel_calls: list[tuple[int, int]] = []
+    orig_relabel = bank.omniplan.relabel_sequence
+
+    def _spy_relabel(*args, **kwargs):
+        obs_list = args[0] if len(args) > 0 else kwargs["obs_list"]
+        relabel_calls.append((len(obs_list), int(kwargs.get("warmup_len", 0))))
+        return orig_relabel(*args, **kwargs)
+
+    bank.omniplan.relabel_sequence = _spy_relabel  # type: ignore[method-assign]
+
+    def _long_pre_ticket(iter_idx: int, _tcfg: SearchDistillConfig) -> SearchTicket:
+        return SearchTicket(
+            iter_idx=int(iter_idx),
+            domain="hflash_linear",
+            domain_draw_idx=int(iter_idx),
+            family="standard_v2",
+            shape="6x3",
+            dims=(6, 3, 1, 1),
+            comp_z=None,
+            comp_topology=None,
+            mother_topology=None,
+            prior_mode="full",
+            prehistory_steps=pre_steps,
+            prehistory_mode="prbs",
+            quiet=False,
+            use_work_order=False,
+            batch_size=2,
+            env_seed=10_650_000 + int(iter_idx) * 17,
+            wo_seed=20_650_000 + int(iter_idx) * 19,
+            search_seed=30_650_000 + int(iter_idx) * 23,
+        )
+
+    cfg = Stage1DaggerConfig(
+        out_dir=str(tmp_path / f"s1b_warm0_c{relabel_chunk_units}"),
+        size="tiny",
+        window=32,
+        patch=8,
+        refresh=4,
+        stage1a_iters=0,
+        stage1b_iters=1,
+        batch_size=2,
+        episode_steps=episode_steps,
+        max_prehistory=pre_steps,
+        relabel_chunk_units=relabel_chunk_units,
+        use_aux_sysid=False,
+        w_val=0.0,
+        eval_every=0,
+        full_eval_every=0,
+        save_every=0,
+        device="cpu",
+        seed=6501,
+    )
+    trainer = M5Stage1DaggerTrainer(
+        cfg,
+        teacher_bank=bank,
+        ticket_sampler=_long_pre_ticket,
+    )
+    traj, info = trainer.collect_trajectory(0, phase="1b")
+    assert info["teacher_kind"] == "omniplan"
+    expected_calls = 1 if relabel_chunk_units >= 2 else 2
+    assert len(relabel_calls) == expected_calls
+    for seq_len, wlen in relabel_calls:
+        assert seq_len == pre_steps + episode_steps
+        assert seq_len > win_omni
+        assert wlen == 0, f"Stage 1b relabel_sequence must pass warmup_len=0, got {wlen}"
+    assert traj.target_actions.shape == (2, episode_steps, 3)
+    assert torch.isfinite(traj.target_actions).all()
+
+
+def test_stage1a_quiet_ticket_no_exec_noise_and_calm_hold_filter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test (Bug #2):
+    - On `quiet=True` tickets, Stage 1a does NOT inject `teacher_exec_noise`, and preserves
+      non-tripped calm units matching Hold (`tea_loss <= hold_loss * 1.15 + 0.5`) while
+      still rejecting tripped or runaway teacher units.
+    - On `quiet=False` tickets, Stage 1a still injects `teacher_exec_noise` and retains the
+      strict `tea_loss < hold_loss` filter criterion.
+    """
+    base_bank = _make_tiny_bank(seed=6502)
+
+    class _PerUnitConstTeacher(FrozenOmniPlanTeacher):
+        def __init__(self, net, unit_vals: tuple[float, ...]):
+            super().__init__(net, device="cpu")
+            self.unit_vals = torch.tensor(unit_vals, dtype=torch.float32)
+
+        @torch.no_grad()
+        def step(
+            self,
+            obs,
+            *,
+            prev_act=None,
+            state=None,
+            prior=None,
+            prior_mode="full",
+            units="normalized",
+            use_fp64_clip=None,
+            return_raw=False,
+        ):
+            b_sz, nmv = int(obs["mv_pos"].shape[0]), int(obs["mv_pos"].shape[1])
+            auth = torch.as_tensor(obs["mv_mask"], dtype=torch.float32) > 0.5
+            a_raw = self.unit_vals[:b_sz, None].expand(b_sz, nmv).clone()
+            return a_raw * auth.float(), auth, None
+
+    def _make_ticket(quiet: bool, batch_size: int) -> SearchTicket:
+        return SearchTicket(
+            iter_idx=0,
+            domain="hflash_linear",
+            domain_draw_idx=0,
+            family="standard_v2",
+            shape="6x3",
+            dims=(6, 3, 1, 1),
+            comp_z=None,
+            comp_topology=None,
+            mother_topology=None,
+            prior_mode="full",
+            prehistory_steps=0,
+            prehistory_mode="cold_start",
+            quiet=bool(quiet),
+            use_work_order=False,
+            batch_size=int(batch_size),
+            env_seed=10_652_001,
+            wo_seed=20_652_001,
+            search_seed=30_652_001,
+        )
+
+    # Part 1: Real Hflash physics — no exec noise on quiet=True; exact Hold & near-Hold kept, runaway rejected
+    tkt_q3 = _make_ticket(quiet=True, batch_size=3)
+    batch_3, st_3, wo_3 = build_batch_for_search_ticket(tkt_q3, steps=24, device="cpu")
+    tea_3 = _PerUnitConstTeacher(base_bank.omniplan.net, (0.0, 0.002, 1.0))
+    bank_3 = CausalTeacherBank(
+        omniplan=tea_3,
+        device="cpu",
+        use_bf16=False,
+        seed=6502,
+        oracle_prob=0.0,
+        fault_static_mpc_prob=0.0,
+        allow_download=False,
+    )
+    cfg_real = Stage1DaggerConfig(
+        out_dir=str(tmp_path / "s1a_quiet_real"),
+        size="tiny",
+        window=32,
+        patch=8,
+        refresh=4,
+        stage1a_iters=1,
+        stage1b_iters=0,
+        batch_size=3,
+        episode_steps=24,
+        max_prehistory=0,
+        filter_teacher_vs_hold=True,
+        teacher_exec_noise_std=0.25,
+        teacher_exec_noise_prob=1.0,
+        use_aux_sysid=False,
+        w_val=0.0,
+        eval_every=0,
+        full_eval_every=0,
+        save_every=0,
+        device="cpu",
+        seed=6502,
+    )
+    tr_quiet = M5Stage1DaggerTrainer(
+        cfg_real,
+        teacher_bank=bank_3,
+        ticket_sampler=lambda _idx, _tc: tkt_q3,
+        batch_builder=lambda _tkt, steps=24, device="cpu": (batch_3, st_3.clone(), wo_3),
+    )
+    traj_q, info_q = tr_quiet.collect_trajectory(0, phase="1a")
+    assert traj_q.prev_exec_seq is not None
+    # Zero teacher_exec_noise on quiet=True: executed actions equal clean targets on every alive step!
+    alive_prev = traj_q.alive_pre[:, :-1, None]
+    exec_diff_q = (traj_q.prev_exec_seq[:, 1:] - traj_q.target_actions[:, :-1]).abs()
+    assert float(exec_diff_q.masked_select(alive_prev).max().item()) == 0.0
+    # Unit 0 (exact Hold) & Unit 1 (gentle near-Hold) kept; Unit 2 (runaway +1.0) rejected!
+    assert bool(traj_q.loss_mask[0].any().item()) is True
+    assert bool(traj_q.loss_mask[1].any().item()) is True
+    assert bool(traj_q.loss_mask[2].any().item()) is False
+    assert info_q["teacher_beats_hold_frac"] == pytest.approx(2.0 / 3.0)
+
+    # Contrast: identical config with quiet=False MUST inject teacher_exec_noise!
+    tkt_a3 = _make_ticket(quiet=False, batch_size=3)
+    tr_active = M5Stage1DaggerTrainer(
+        cfg_real,
+        teacher_bank=bank_3,
+        ticket_sampler=lambda _idx, _tc: tkt_a3,
+        batch_builder=lambda _tkt, steps=24, device="cpu": (batch_3, st_3.clone(), wo_3),
+    )
+    traj_a, _info_a = tr_active.collect_trajectory(0, phase="1a")
+    assert traj_a.prev_exec_seq is not None
+    exec_diff_a = (traj_a.prev_exec_seq[:, 1:] - traj_a.target_actions[:, :-1]).abs()
+    assert float(exec_diff_a.max().item()) > 1e-2
+
+    # Part 2: Exact 6-unit decision-boundary verification (`quiet=True` vs `quiet=False`):
+    #   u0: tea=0.0,  hold=0.0,  trips=(F, F) -> exact match        -> quiet=T KEEP,   quiet=F REJECT
+    #   u1: tea=1.64, hold=1.0,  trips=(F, F) -> <= 1.15*1.0 + 0.5  -> quiet=T KEEP,   quiet=F REJECT
+    #   u2: tea=1.66, hold=1.0,  trips=(F, F) -> >  1.15*1.0 + 0.5  -> quiet=T REJECT, quiet=F REJECT
+    #   u3: tea=0.1,  hold=1.0,  trips=(T, T) -> tripped teacher    -> quiet=T REJECT, quiet=F REJECT
+    #   u4: tea=0.9,  hold=1.0,  trips=(F, F) -> strict tea < hold  -> quiet=T KEEP,   quiet=F KEEP
+    #   u5: tea=5.0,  hold=5.0,  trips=(F, T) -> hold trips only    -> quiet=T KEEP,   quiet=F KEEP
+    t_ctrl = 4
+    tkt_b6 = _make_ticket(quiet=True, batch_size=6)
+    batch_6, st_6, wo_6 = build_batch_for_search_ticket(tkt_b6, steps=t_ctrl, device="cpu")
+    tea_6 = _PerUnitConstTeacher(base_bank.omniplan.net, (0.0,) * 6)
+    bank_6 = CausalTeacherBank(
+        omniplan=tea_6,
+        device="cpu",
+        use_bf16=False,
+        seed=6503,
+        oracle_prob=0.0,
+        fault_static_mpc_prob=0.0,
+        allow_download=False,
+    )
+    orig_hflash_step = s1_mod.hflash_step
+    tea_losses = torch.tensor([0.0, 1.64, 1.66, 0.1, 0.9, 5.0], dtype=torch.float32)
+    hold_losses = torch.tensor([0.0, 1.0, 1.0, 1.0, 1.0, 5.0], dtype=torch.float32)
+
+    for is_quiet, expected_kept in (
+        (True, [True, True, False, False, True, True]),
+        (False, [False, False, False, False, True, True]),
+    ):
+        step_counter = {"n": 0}
+
+        def _controlled_step(b_arg, st_arg, act_arg, k_arg, **kw):
+            idx = step_counter["n"]
+            step_counter["n"] += 1
+            nxt, out = orig_hflash_step(b_arg, st_arg, act_arg, k_arg, **kw)
+            is_hold_pass = idx >= t_ctrl
+            tick_in_pass = idx - t_ctrl if is_hold_pass else idx
+            loss_vec = (hold_losses if is_hold_pass else tea_losses).to(device=out.loss.device, dtype=out.loss.dtype)
+            trip_vec = torch.zeros_like(out.trip)
+            fail_vec = torch.zeros_like(out.fail)
+            if tick_in_pass == t_ctrl - 1:
+                if is_hold_pass:
+                    trip_vec[3] = True
+                    trip_vec[5] = True
+                else:
+                    trip_vec[3] = True
+            return nxt, replace(out, loss=loss_vec, trip=trip_vec, fail=fail_vec)
+
+        monkeypatch.setattr(s1_mod, "hflash_step", _controlled_step)
+        cfg_b6 = Stage1DaggerConfig(
+            out_dir=str(tmp_path / f"s1a_boundary_q{int(is_quiet)}"),
+            size="tiny",
+            window=32,
+            patch=8,
+            refresh=4,
+            stage1a_iters=1,
+            stage1b_iters=0,
+            batch_size=6,
+            episode_steps=t_ctrl,
+            max_prehistory=0,
+            filter_teacher_vs_hold=True,
+            teacher_exec_noise_std=0.0,
+            use_aux_sysid=False,
+            w_val=0.0,
+            eval_every=0,
+            full_eval_every=0,
+            save_every=0,
+            device="cpu",
+            seed=6503,
+        )
+        tkt_cur = _make_ticket(quiet=is_quiet, batch_size=6)
+        tr_b6 = M5Stage1DaggerTrainer(
+            cfg_b6,
+            teacher_bank=bank_6,
+            ticket_sampler=lambda _idx, _tc, t=tkt_cur: t,
+            batch_builder=lambda _tkt, steps=t_ctrl, device="cpu": (batch_6, st_6.clone(), wo_6),
+        )
+        traj_b, info_b = tr_b6.collect_trajectory(0, phase="1a")
+        actual_kept = [bool(traj_b.loss_mask[u].any().item()) for u in range(6)]
+        assert actual_kept == expected_kept, f"quiet={is_quiet}: expected {expected_kept}, got {actual_kept}"
+        assert info_b["teacher_beats_hold_frac"] == pytest.approx(sum(expected_kept) / 6.0)

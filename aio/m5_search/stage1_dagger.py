@@ -822,10 +822,12 @@ class M5Stage1DaggerTrainer:
             tea_trip_u = torch.zeros((b,), device=dev, dtype=torch.bool)
 
             # Anti-shortcut noisy execution in Stage 1a (clean target_actions preserved!)
+            # Skip noise on quiet/calm equilibrium plants so teacher stays calm instead of jiggling valves.
             tea_noise_mask_seq: Optional[torch.Tensor] = None
             tea_noise_val_seq: Optional[torch.Tensor] = None
             if (
                 phase == "1a"
+                and not bool(tkt.quiet)
                 and float(cfg.teacher_exec_noise_std) > 0.0
                 and float(cfg.teacher_exec_noise_prob) > 0.0
             ):
@@ -995,8 +997,9 @@ class M5Stage1DaggerTrainer:
             # 6. Phase 1b Memory-Safe Chunked Parallel OmniPlan Sequence Relabeling!
             if phase == "1b" and tkind == "omniplan":
                 t_tot_omni = len(all_obs_for_omni)
-                win_omni = int(self.teacher_bank.omniplan.net.window)
-                s_warm = max(0, min(pre_steps, t_tot_omni - win_omni)) if t_tot_omni > win_omni else 0
+                # Always pass warmup_len=0: `warmup_prefix_state` skips Transformer blocks & `pair_mid`,
+                # corrupting relabeled targets when > 0; VRAM is already bounded by `relabel_chunk_units`.
+                s_warm = 0
                 chunk_b = _resolve_stage1_chunk_units(ncv, cfg.relabel_chunk_units)
                 with roll_timer.section("t_teacher_omniplan_s"):
                     if chunk_b >= b:
@@ -1064,7 +1067,12 @@ class M5Stage1DaggerTrainer:
                         hold_loss_sum = hold_loss_sum + cost_h
                     hold_loss_u = hold_loss_sum / float(max(1, t_ctrl))
                     tea_loss_u = torch.stack(step_cost_list, dim=1).mean(dim=1)
-                    tea_beats_hold_u = (~tea_trip_u & hold_trip_u) | ((~tea_trip_u) & (tea_loss_u < hold_loss_u))
+                    if bool(tkt.quiet):
+                        tea_beats_hold_u = (~tea_trip_u & hold_trip_u) | (
+                            (~tea_trip_u) & (tea_loss_u <= hold_loss_u * 1.15 + 0.5)
+                        )
+                    else:
+                        tea_beats_hold_u = (~tea_trip_u & hold_trip_u) | ((~tea_trip_u) & (tea_loss_u < hold_loss_u))
 
         auth_mask_seq = torch.stack(auth_mask_list, dim=1)       # (B, T, M) bool
         alive_pre_seq = torch.stack(alive_pre_list, dim=1)       # (B, T) bool
