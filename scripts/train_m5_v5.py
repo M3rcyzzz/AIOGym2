@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""Unified End-to-End CLI for AIO M.5 V5 Training:
+  Stage 1a (Causal Teacher Bank Bulk Imitation)
+  -> Stage 1b (Student-Rollout DAgger)
+  -> Stage 3a (Performance-Gated Autonomous On-Policy PPO + Per-Regime Teacher Withdrawal + Optional Handback Search)
+  -> Explicit Stage 3b (100% Teacher-Free Pure Closed-Loop RL Verification)
+
+Exports deploy-only pure-neural `actor.pt` / `best_actor.pt` / `best_full720.pt` /
+`actor_stage3b_start.pt` strictly via `export_deploy_actor_checkpoint` (ZERO teacher/oracle/critic keys).
+
+Examples:
+  # Blackwell G4 flagship end-to-end run (`AIO M.5.26M.PureNeural`, 25,649,796 params):
+  python scripts/train_m5_v5.py --out runs/m5_v5_g4 --v5-flagship --device cuda
+
+  # Stage 3a -> explicit Stage 3b starting from a Stage 1 / Stage 2 checkpoint:
+  python scripts/train_m5_v5.py --stage 3a --out runs/m5_v5_s3 --init-from runs/m5_v5_stage1/best_actor.pt --device cuda
+
+  # Seamless pre-24h Blackwell G4 resume from <out>/last.pt:
+  python scripts/train_m5_v5.py --out runs/m5_v5_g4 --v5-flagship --resume --device cuda
+"""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import sys
+from typing import Any, Optional, Sequence
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from aio.m4.core_v5 import M5_SIZES
+from aio.m4.dev_diag_720 import DEFAULT_SUITE_ORDER as DEV_DIAG_SUITE_ORDER, DEV_DIAG_SUITES
+from aio.m5_search.stage1_dagger import Stage1DaggerConfig
+from aio.m5_search.teacher_bank import CausalTeacherBank
+from aio.m5_search.v5_stage3_engine import V5Stage3Config, run_v5_unified_pipeline
+
+
+def _pick(explicit: Any, flagship_val: Any, standard_val: Any, *, flagship: bool) -> Any:
+    if explicit is not None:
+        return explicit
+    return flagship_val if flagship else standard_val
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description=(
+            "AIO M.5 V5 Unified End-to-End Orchestrator: Stage 1 DAgger -> "
+            "Stage 3a Performance-Gated On-Policy PPO -> Explicit Stage 3b Pure Teacher-Free RL"
+        )
+    )
+    ap.add_argument(
+        "--stage",
+        type=str,
+        default="all",
+        choices=("1", "3a", "3b", "all"),
+        help="Pipeline stage(s) to execute: '1', '3a', '3b', or 'all' (default: 'all')",
+    )
+    ap.add_argument(
+        "--out",
+        "--out-dir",
+        dest="out_dir",
+        type=str,
+        default="runs/m5_v5",
+        help="Output run directory for config.json, metrics.jsonl, eval_history.jsonl, and checkpoints",
+    )
+    ap.add_argument(
+        "--v5-flagship",
+        action="store_true",
+        default=False,
+        help=(
+            "Blackwell G4 flagship preset: medium (25.65M, 25,649,796 params), "
+            "gated_linear + learned_gated + use_intent_memory=True, bf16, no_grad_ckpt, "
+            "stage1a=80, stage1b=80, stage3a=180, stage3b=100, eval_every=25, full_eval_every=100, "
+            "auto_lock_stage3b=False; any explicit CLI flag overrides the preset"
+        ),
+    )
+
+    # Model Architecture (default: medium + use_intent_memory = 25.65M `AIO M.5.26M.PureNeural`)
+    ap.add_argument("--size", type=str, default=None, choices=tuple(M5_SIZES.keys()))
+    ap.add_argument("--temporal-mode", type=str, default=None, choices=("gru_ms", "gated_linear"))
+    ap.add_argument("--pair-mem-mode", type=str, default=None, choices=("fixed_stats", "learned_gated"))
+    ap.add_argument("--use-intent-memory", action=argparse.BooleanOptionalAction, default=None)
+    ap.add_argument("--window", type=int, default=128)
+    ap.add_argument("--patch", type=int, default=8)
+    ap.add_argument("--refresh", type=int, default=8)
+    ap.add_argument("--deadband", type=float, default=0.0)
+    ap.add_argument("--sigma-min", type=float, default=0.15)
+    ap.add_argument("--sigma-max", type=float, default=0.35)
+    ap.add_argument("--temporal-transformer", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--grad-ckpt", action=argparse.BooleanOptionalAction, default=None)
+    ap.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=None)
+    ap.add_argument("--safe-init-gain", type=float, default=0.02)
+
+    # Causal Teacher Bank & Initial / Resume Checkpoints
+    ap.add_argument(
+        "--omniplan-dir",
+        type=str,
+        default=None,
+        help="Optional local path to M3rcyzzz/AIO1 @ 4eee8807... snapshot (defaults to HF cache / Hub)",
+    )
+    ap.add_argument("--allow-partial-oracle", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--oracle-prob", type=float, default=0.50)
+    ap.add_argument("--fault-static-mpc-prob", type=float, default=0.20)
+    ap.add_argument("--oracle-replan-every", type=int, default=2)
+    ap.add_argument(
+        "--init-from",
+        type=str,
+        default=None,
+        help="Optional Stage 1 / Stage 2 / actor checkpoint path to initialize Stage 3 weights",
+    )
+    ap.add_argument(
+        "--resume",
+        nargs="?",
+        const="AUTO",
+        default=None,
+        help="Resume from <out>/last.pt (pass --resume or --resume AUTO) or an explicit checkpoint path",
+    )
+
+    # Stage Schedules
+    ap.add_argument("--stage1a-iters", type=int, default=None)
+    ap.add_argument("--stage1b-iters", type=int, default=None)
+    ap.add_argument("--stage3a-iters", type=int, default=None)
+    ap.add_argument("--stage3b-iters", type=int, default=None)
+    ap.add_argument("--stage3b-start-iter", type=int, default=None)
+
+    # Multi-Domain Episodes & Shape-Adaptive Batch Budgets
+    ap.add_argument("--batch-size", "--batch", dest="batch_size", type=int, default=32)
+    ap.add_argument("--max-batch-24", type=int, default=24)
+    ap.add_argument("--max-batch-48", type=int, default=12)
+    ap.add_argument("--max-batch-mech", type=int, default=16)
+    ap.add_argument("--max-batch-mech-heavy", type=int, default=8)
+    ap.add_argument("--max-batch-comp", type=int, default=12)
+    ap.add_argument("--max-batch-mother", type=int, default=8)
+    ap.add_argument("--micro-batch", type=int, default=64)
+    ap.add_argument("--micro-batch-48", type=int, default=16)
+    ap.add_argument("--time-chunk", type=int, default=128)
+    ap.add_argument("--time-chunk-48", type=int, default=64)
+    ap.add_argument("--episode-steps", "--steps", dest="episode_steps", type=int, default=192)
+    ap.add_argument("--max-prehistory", type=int, default=96)
+    ap.add_argument("--groups", type=int, default=4)
+    ap.add_argument("--use-work-order", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--use-mother-graph", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--prioritize-long-cross", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument(
+        "--guard-mode",
+        type=str,
+        default="adaptive_fast",
+        choices=("adaptive", "adaptive_fast", "static_guarded", "fixed"),
+    )
+
+    # Optimization, Withdrawal & Optional Handback Search
+    ap.add_argument("--lr", type=float, default=1e-4, help="Stage 3 PPO base learning rate (default: 1e-4)")
+    ap.add_argument("--stage1-lr", type=float, default=3e-4, help="Stage 1 DAgger base learning rate (default: 3e-4)")
+    ap.add_argument("--stage1-updates-per-iter", type=int, default=4)
+    ap.add_argument("--ppo-epochs", type=int, default=2)
+    ap.add_argument("--use-critic", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--use-aux-sysid", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--ema-tau", type=float, default=0.05)
+    ap.add_argument("--alpha-max", type=float, default=None)
+    ap.add_argument("--probe-every", type=int, default=None)
+    ap.add_argument("--probe-max-units", type=int, default=8)
+    ap.add_argument("--probe-max-steps", type=int, default=256)
+    ap.add_argument("--auto-lock-stage3b", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--beta-search", type=float, default=None)
+    ap.add_argument("--handback-search-every", type=int, default=8)
+    ap.add_argument("--handback-search-units", type=int, default=4)
+    ap.add_argument("--handback-search-candidates", type=int, default=12)
+    ap.add_argument("--handback-search-horizon", type=int, default=48)
+
+    # Pure-DEV Eval, Checkpoints & Runtime
+    ap.add_argument("--eval-every", type=int, default=None)
+    ap.add_argument("--eval-steps", type=int, default=384)
+    ap.add_argument("--eval-n-scale", type=float, default=0.5)
+    ap.add_argument(
+        "--eval-suites",
+        type=str,
+        default=",".join(DEV_DIAG_SUITE_ORDER),
+        help="Comma-separated Pure-DEV suite names",
+    )
+    ap.add_argument("--full-eval-every", type=int, default=None)
+    ap.add_argument("--full-eval-steps", type=int, default=720)
+    ap.add_argument("--full-eval-n-scale", type=float, default=1.0)
+    ap.add_argument("--final-full-eval", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--save-every", type=int, default=None)
+    ap.add_argument("--log-every", type=int, default=1)
+    ap.add_argument("--seed", type=int, default=5001)
+    ap.add_argument("--device", type=str, default="auto")
+    ap.add_argument(
+        "--stop-after",
+        type=int,
+        default=None,
+        help="Optional global step cap for clean mid-run checkpointing & resume",
+    )
+    return ap
+
+
+def build_v5_configs_from_args(
+    args: argparse.Namespace,
+) -> tuple[str, Optional[Stage1DaggerConfig], Optional[V5Stage3Config]]:
+    """Build resolved `(stage, stage1_cfg, stage3_cfg)` applying `--v5-flagship` with explicit flag overrides."""
+    flagship = bool(args.v5_flagship)
+    stage = str(args.stage)
+
+    suites_raw = [s.strip() for s in str(args.eval_suites).split(",") if s.strip()]
+    for s in suites_raw:
+        if s not in DEV_DIAG_SUITES:
+            raise ValueError(f"Unknown --eval-suites entry {s!r}; valid: {tuple(DEV_DIAG_SUITES.keys())}")
+    eval_suites = tuple(suites_raw) if suites_raw else DEV_DIAG_SUITE_ORDER
+
+    size = str(_pick(args.size, "medium", "medium", flagship=flagship))
+    temporal_mode = _pick(args.temporal_mode, "gated_linear", "gated_linear", flagship=flagship)
+    pair_mem_mode = _pick(args.pair_mem_mode, "learned_gated", "learned_gated", flagship=flagship)
+    use_intent_memory = bool(_pick(args.use_intent_memory, True, True, flagship=flagship))
+    bf16 = _pick(args.bf16, True, None, flagship=flagship)
+    grad_ckpt = bool(_pick(args.grad_ckpt, False, False, flagship=flagship))
+
+    stage1a_iters = int(_pick(args.stage1a_iters, 80, 80, flagship=flagship))
+    stage1b_iters = int(_pick(args.stage1b_iters, 80, 80, flagship=flagship))
+    stage3a_iters_raw = int(_pick(args.stage3a_iters, 180, 180, flagship=flagship))
+    stage3b_iters_raw = int(_pick(args.stage3b_iters, 100, 100, flagship=flagship))
+
+    alpha_max = float(_pick(args.alpha_max, 0.25, 0.25, flagship=flagship))
+    probe_every = int(_pick(args.probe_every, 4, 4, flagship=flagship))
+    beta_search = float(_pick(args.beta_search, 0.05, 0.0, flagship=flagship))
+    eval_every = int(_pick(args.eval_every, 25, 25, flagship=flagship))
+    full_eval_every = int(_pick(args.full_eval_every, 100, 100, flagship=flagship))
+    save_every = int(_pick(args.save_every, 25, 25, flagship=flagship))
+
+    stage1_cfg: Optional[Stage1DaggerConfig] = None
+    if stage in ("1", "all"):
+        stage1_cfg = Stage1DaggerConfig(
+            out_dir=str(args.out_dir),
+            size=size,
+            temporal_mode=temporal_mode,
+            pair_mem_mode=pair_mem_mode,
+            use_intent_memory=use_intent_memory,
+            window=int(args.window),
+            patch=int(args.patch),
+            refresh=int(args.refresh),
+            deadband=float(args.deadband),
+            sigma_min=float(args.sigma_min),
+            sigma_max=float(args.sigma_max),
+            use_temporal_transformer=bool(args.temporal_transformer),
+            grad_ckpt=grad_ckpt,
+            bf16=bf16,
+            safe_init_gain=float(args.safe_init_gain),
+            omniplan_dir=args.omniplan_dir,
+            allow_partial_oracle=bool(args.allow_partial_oracle),
+            oracle_prob=float(args.oracle_prob),
+            fault_static_mpc_prob=float(args.fault_static_mpc_prob),
+            oracle_replan_every=int(args.oracle_replan_every),
+            stage1a_iters=stage1a_iters,
+            stage1b_iters=stage1b_iters,
+            batch_size=int(args.batch_size),
+            max_batch_24=int(args.max_batch_24),
+            max_batch_48=int(args.max_batch_48),
+            max_batch_mech=int(args.max_batch_mech),
+            max_batch_mech_heavy=int(args.max_batch_mech_heavy),
+            max_batch_comp=int(args.max_batch_comp),
+            max_batch_mother=int(args.max_batch_mother),
+            episode_steps=int(args.episode_steps),
+            max_prehistory=int(args.max_prehistory),
+            use_work_order=bool(args.use_work_order),
+            use_mother_graph=bool(args.use_mother_graph),
+            prioritize_long_cross=bool(args.prioritize_long_cross),
+            guard_mode=args.guard_mode,
+            updates_per_iter=int(args.stage1_updates_per_iter),
+            use_aux_sysid=bool(args.use_aux_sysid),
+            lr=float(args.stage1_lr),
+            ema_tau=float(args.ema_tau),
+            seed=int(args.seed),
+            device=str(args.device),
+            log_every=int(args.log_every),
+            save_every=save_every,
+            eval_every=eval_every,
+            eval_steps=int(args.eval_steps),
+            eval_n_scale=float(args.eval_n_scale),
+            eval_suites=eval_suites,
+            full_eval_every=full_eval_every,
+            full_eval_steps=int(args.full_eval_steps),
+            full_eval_n_scale=float(args.full_eval_n_scale),
+            final_full_eval=(bool(args.final_full_eval) if stage == "1" else False),
+            resume=args.resume,
+            stop_after=args.stop_after,
+        )
+
+    stage3_cfg: Optional[V5Stage3Config] = None
+    if stage in ("3a", "3b", "all"):
+        if stage == "3a":
+            s3a_n = stage3a_iters_raw
+            s3b_n = 0
+            s3b_start = None
+        elif stage == "3b":
+            s3a_n = 0
+            s3b_n = stage3b_iters_raw
+            s3b_start = 0
+        else:
+            s3a_n = stage3a_iters_raw
+            s3b_n = stage3b_iters_raw
+            s3b_start = args.stage3b_start_iter
+
+        planned_total = (
+            (stage1a_iters + stage1b_iters + s3a_n + s3b_n) if stage == "all" else (s3a_n + s3b_n)
+        )
+        stage3_cfg = V5Stage3Config(
+            out_dir=str(args.out_dir),
+            size=size,
+            temporal_mode=temporal_mode,
+            pair_mem_mode=pair_mem_mode,
+            use_intent_memory=use_intent_memory,
+            window=int(args.window),
+            patch=int(args.patch),
+            refresh=int(args.refresh),
+            deadband=float(args.deadband),
+            sigma_min=float(args.sigma_min),
+            sigma_max=float(args.sigma_max),
+            use_temporal_transformer=bool(args.temporal_transformer),
+            grad_ckpt=grad_ckpt,
+            bf16=bf16,
+            safe_init_gain=float(args.safe_init_gain),
+            stage3a_iters=s3a_n,
+            stage3b_iters=s3b_n,
+            stage3b_start_iter=s3b_start,
+            batch_size=int(args.batch_size),
+            max_batch_24=int(args.max_batch_24),
+            max_batch_48=int(args.max_batch_48),
+            max_batch_mech=int(args.max_batch_mech),
+            max_batch_mech_heavy=int(args.max_batch_mech_heavy),
+            max_batch_comp=int(args.max_batch_comp),
+            max_batch_mother=int(args.max_batch_mother),
+            micro_batch=int(args.micro_batch),
+            micro_batch_48=int(args.micro_batch_48),
+            time_chunk=int(args.time_chunk),
+            time_chunk_48=int(args.time_chunk_48),
+            episode_steps=int(args.episode_steps),
+            max_prehistory=int(args.max_prehistory),
+            groups=int(args.groups),
+            use_work_order=bool(args.use_work_order),
+            use_mother_graph=bool(args.use_mother_graph),
+            prioritize_long_cross=bool(args.prioritize_long_cross),
+            guard_mode=args.guard_mode,
+            omniplan_dir=args.omniplan_dir,
+            allow_partial_oracle=bool(args.allow_partial_oracle),
+            oracle_prob=float(args.oracle_prob),
+            fault_static_mpc_prob=float(args.fault_static_mpc_prob),
+            oracle_replan_every=int(args.oracle_replan_every),
+            alpha_max=alpha_max,
+            probe_every=probe_every,
+            probe_max_units=int(args.probe_max_units),
+            probe_max_steps=int(args.probe_max_steps),
+            auto_lock_stage3b=bool(args.auto_lock_stage3b),
+            beta_search=beta_search,
+            handback_search_every=int(args.handback_search_every),
+            handback_search_units=int(args.handback_search_units),
+            handback_search_candidates=int(args.handback_search_candidates),
+            handback_search_horizon=int(args.handback_search_horizon),
+            use_critic=bool(args.use_critic),
+            use_aux_sysid=bool(args.use_aux_sysid),
+            ppo_epochs=int(args.ppo_epochs),
+            lr=float(args.lr),
+            ema_tau=float(args.ema_tau),
+            seed=int(args.seed),
+            device=str(args.device),
+            log_every=int(args.log_every),
+            save_every=save_every,
+            eval_every=eval_every,
+            eval_steps=int(args.eval_steps),
+            eval_n_scale=float(args.eval_n_scale),
+            eval_suites=eval_suites,
+            full_eval_every=full_eval_every,
+            full_eval_steps=int(args.full_eval_steps),
+            full_eval_n_scale=float(args.full_eval_n_scale),
+            final_full_eval=bool(args.final_full_eval),
+            init_from=args.init_from,
+            resume=args.resume,
+            stop_after=args.stop_after,
+            planned_total_steps=int(planned_total),
+        )
+
+    return stage, stage1_cfg, stage3_cfg
+
+
+def run_cli(
+    argv: Optional[Sequence[str]] = None,
+    *,
+    teacher_bank: Optional[CausalTeacherBank] = None,
+) -> dict[str, Any]:
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
+    stage, stage1_cfg, stage3_cfg = build_v5_configs_from_args(args)
+    return run_v5_unified_pipeline(
+        stage=stage,  # type: ignore[arg-type]
+        stage1_cfg=stage1_cfg,
+        stage3_cfg=stage3_cfg,
+        teacher_bank=teacher_bank,
+    )
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    run_cli(argv)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
