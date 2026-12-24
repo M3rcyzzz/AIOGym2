@@ -91,26 +91,39 @@ def test_m6_sizes_param_counts_on_meta_device() -> None:
 
 
 def test_m6_flagship_up_readout_init_scale_invariance() -> None:
-    """Verify exact scale-invariant `0.02 / sqrt(d_ch)` readout init on flagship (`d_ch=1536`)."""
+    """Verify exact 2-layer width-invariant μP readout init (`mu_head` + `log_std_head`) on flagship (`d_ch=1536`)."""
     torch.manual_seed(6001)
     pol = M6Policy(M6Config(size="flagship")).eval()
     d_ch = pol.cfg.d_ch
     assert d_ch == 1536
 
-    expected_std = 0.02 / math.sqrt(float(d_ch))
-    mu_w_std = float(pol.mu_head.weight.std().item())
-    ls_w_std = float(pol.log_std_head.weight.std().item())
-    assert mu_w_std == pytest.approx(expected_std, rel=0.15)
-    assert ls_w_std == pytest.approx(expected_std, rel=0.15)
-    assert mu_w_std < 0.002  # NOT the buggy 0.0115 from `0.02 * sqrt(512 / d_ch)`
-    assert float(pol.mu_head.bias.abs().max().item()) == 0.0
+    # 2-layer mu_head: Linear(d, 256, bias=False) -> RMSNorm(256) -> SiLU -> Linear(256, 1)
+    assert isinstance(pol.mu_head, torch.nn.Sequential) and len(pol.mu_head) == 4
+    assert tuple(pol.mu_head[0].weight.shape) == (256, d_ch)
+    assert pol.mu_head[0].bias is None
+    assert tuple(pol.mu_head[3].weight.shape) == (1, 256)
+    assert float(pol.mu_head[0].weight.std().item()) == pytest.approx(1.0 / math.sqrt(float(d_ch)), rel=0.10)
+    assert float(pol.mu_head[3].weight.std().item()) == pytest.approx(0.02, rel=0.20)
+    assert float(pol.mu_head[3].weight.norm().item()) == pytest.approx(0.02 * math.sqrt(256.0), rel=0.20)
+    assert float(pol.mu_head[3].bias.abs().max().item()) == 0.0
+
+    # Scaled gru_out init & log_std_head init
+    expected_gru_out_std = 0.02 / math.sqrt(float(d_ch) / 256.0)
+    assert float(pol.gru_out.weight.std().item()) == pytest.approx(expected_gru_out_std, rel=0.10)
+    expected_ls_std = 0.02 / math.sqrt(float(d_ch))
+    assert float(pol.log_std_head.weight.std().item()) == pytest.approx(expected_ls_std, rel=0.15)
     assert float(pol.log_std_head.bias.item()) == pytest.approx(LOG_STD_INIT_BIAS, abs=1e-6)
+
+    # Non-zero step-1 init for pipe_out, edge_to_bias, and learnable prior_bias
+    assert float(pol.edge_pipe.pipe_out[-1].weight.std().item()) > 0.0
+    assert float(pol.blocks[0].edge_to_bias_c2m.weight.std().item()) > 0.0
+    assert float(pol.blocks[0].prior_bias_c2m.mean().item()) == pytest.approx(0.5, abs=1e-6)
 
     with torch.no_grad():
         g = torch.Generator().manual_seed(6002)
         h_rand = pol.final_norm(torch.randn(128, d_ch, generator=g))
         mu_rms_direct = float(pol.mu_head(h_rand).pow(2).mean().sqrt().item())
-        assert mu_rms_direct < 0.10
+        assert 0.01 < mu_rms_direct < 0.30
 
         B, C, M = 2, 4, 4
         cv_f = torch.randn(B, C, CF_M6, generator=g)
@@ -121,7 +134,7 @@ def test_m6_flagship_up_readout_init_scale_invariance() -> None:
         dual_mv = torch.zeros(B, M, dtype=torch.bool)
         out = pol.step(cv_f, mv_f, pair_prior, cm, mm, s_sign, dual_mv)
         mu_rms_step = float(out["mu_phys"].pow(2).mean().sqrt().item())
-        assert mu_rms_step < 0.10
+        assert mu_rms_step < 0.30
     del pol
 
 
@@ -142,6 +155,7 @@ def test_m6_grad_ckpt_forward_and_backward_parity() -> None:
     dual_mv = torch.zeros(B, T, M, dtype=torch.bool)
     dual_mv[:, :, -1] = True
     pair_prior = torch.zeros(B, T, C, M, 3)
+    pair_prior[:, :, 0, 0] = torch.tensor([1.0, 1.0, 1.0])
 
     oa = pol_a.forward_seq(cv_f, mv_f, pair_prior, cm, mm, s_sign, dual_mv, return_features=True, grad_ckpt=False)
     ob = pol_b.forward_seq(cv_f, mv_f, pair_prior, cm, mm, s_sign, dual_mv, return_features=True, grad_ckpt=True)
@@ -628,9 +642,19 @@ def test_m6_aux_physics_heads_forward_and_loss_gradients() -> None:
     dual_mv = torch.zeros(B, T, M, dtype=torch.bool)
     dual_mv[:, :, -1] = True
     pair_prior = torch.zeros(B, T, C, M, 3)
+    pair_prior[:, :, 0, 0] = torch.tensor([1.0, 1.0, 1.0])
 
     out = pol.forward_seq(cv_f, mv_f, pair_prior, cm, mm, s_sign, dual_mv, return_features=True)
+    # e_cm_phys has clean O(1) RMS from step 0 via edge_out_norm
+    e_rms = float(out["e_cm_phys"].pow(2).mean().sqrt().item())
+    assert 0.5 < e_rms < 1.5, f"Expected O(1) e_cm_phys RMS, got {e_rms:.3f}"
+
+    # pair_pred MUST depend strictly on e_cm_phys (ZERO (h_cv, h_mv) short-circuit!)
     preds = aux(out["h_cv"], out["h_mv_phys"], out["e_cm_phys"])
+    preds_perturbed_nodes = aux(out["h_cv"] + 5.0, out["h_mv_phys"] - 5.0, out["e_cm_phys"])
+    assert torch.equal(preds["pair_pred"], preds_perturbed_nodes["pair_pred"]), (
+        "M6AuxPhysicsHeads.pair_pred MUST depend strictly on e_cm_phys (zero h_cv/h_mv bypass)"
+    )
     assert preds["pair_pred"].shape == (B, T, C, M, 9)
     assert preds["cv_pred"].shape == (B, T, C, 4)
     assert preds["mv_pred"].shape == (B, T, M, 6)

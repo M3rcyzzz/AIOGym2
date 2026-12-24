@@ -40,7 +40,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="AIO M.6 Clean Two-Phase Trainer CLI")
     ap.add_argument(
         "--m6-flagship", action="store_true", default=False,
-        help="Blackwell G4 flagship preset (size=flagship ~250M, p1=500 lr=1.5e-4 muon=1.5 aux=0.08, p2=160 lr=2e-5, bs=64, mb=16/8/4, grad_ckpt=True, eval=25, full=50,120,200,350,500,580,660, p2_prefix=0,32,64,128, bf16, workers=4, resume=AUTO)",
+        help="Blackwell G4 flagship preset (size=flagship ~250M, p1=500 lr=1.5e-4 muon=2.0 route=3.0 aux=0.20 ring=12, p2=160 lr=2e-5, bs=64, mb=16/8/4, grad_ckpt=True, eval=25, full=50,120,200,350,500,580,660, p2_prefix=0,32,64,128, bf16, workers=4, resume=AUTO)",
     )
     ap.add_argument("--stage", type=str, default="all", choices=("all", "phase1", "phase2"))
     ap.add_argument("--size", type=str, default=None, choices=tuple(M6_SIZES.keys()))
@@ -59,6 +59,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--phase1-iters", type=int, default=None)
     ap.add_argument("--phase1-lr", type=float, default=None)
     ap.add_argument("--muon-lr-mult", type=float, default=None)
+    ap.add_argument("--routing-lr-mult", type=float, default=None)
     ap.add_argument("--lr-warmup-steps", type=int, default=10)
     ap.add_argument("--weight-decay", type=float, default=1e-2)
     ap.add_argument("--grad-clip", type=float, default=1.0)
@@ -76,7 +77,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--update-micro-batch", type=int, default=16)
     ap.add_argument("--update-micro-batch-24", type=int, default=8)
     ap.add_argument("--update-micro-batch-48", type=int, default=4)
-    ap.add_argument("--recent-ring-size", type=int, default=4)
+    ap.add_argument("--recent-ring-size", type=int, default=12)
     ap.add_argument("--aux-coef", type=float, default=None)
     ap.add_argument("--oracle-replan-every", type=int, default=2)
     ap.add_argument("--oracle-horizon", type=int, default=80)
@@ -132,7 +133,8 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         stage=str(args.stage), init_from=args.init_from,  # type: ignore[arg-type]
         phase1_iters=int(_pick(args.phase1_iters, 500, 500, flagship=fl)),
         phase1_lr=float(_pick(args.phase1_lr, 1.5e-4, 1.5e-4, flagship=fl)),
-        muon_lr_mult=float(_pick(args.muon_lr_mult, 1.5, 1.5, flagship=fl)),
+        muon_lr_mult=float(_pick(args.muon_lr_mult, 2.0, 2.0, flagship=fl)),
+        routing_lr_mult=float(_pick(args.routing_lr_mult, 3.0, 3.0, flagship=fl)),
         lr_warmup_steps=int(args.lr_warmup_steps),
         weight_decay=float(args.weight_decay), grad_clip=float(args.grad_clip),
         ema_tau=float(args.ema_tau), phase1_batch_size=int(_pick(args.phase1_batch_size, 64, 64, flagship=fl)),
@@ -142,7 +144,7 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         max_prehistory=int(args.max_prehistory), updates_per_iter=int(args.updates_per_iter),
         update_micro_batch=int(args.update_micro_batch), update_micro_batch_24=int(args.update_micro_batch_24),
         update_micro_batch_48=int(args.update_micro_batch_48), recent_ring_size=int(args.recent_ring_size),
-        aux_coef=float(_pick(args.aux_coef, 0.08, 0.08, flagship=fl)), oracle_replan_every=int(args.oracle_replan_every),
+        aux_coef=float(_pick(args.aux_coef, 0.20, 0.20, flagship=fl)), oracle_replan_every=int(args.oracle_replan_every),
         oracle_horizon=int(args.oracle_horizon), use_work_order=bool(args.use_work_order),
         use_mother_graph=bool(args.use_mother_graph), guard_mode=str(args.guard_mode),  # type: ignore[arg-type]
         phase2_iters=int(_pick(args.phase2_iters, 160, 160, flagship=fl)),
