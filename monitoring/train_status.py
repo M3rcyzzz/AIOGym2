@@ -23,7 +23,13 @@ DEST = '/home/ubuntu/decks/aio/train-status.json'
 # Match the default --hours of each trainer unless the launcher overrides it.
 TRAIN_HOURS = {'aio.train': 2., 'aio.nodiff_train': 24., 'aio.dense_train': 2.5,
                'aio.dense_v3_train': 36., 'aio.m2_train': 48., 'aio.m3_train': 72.}
-TRAIN_MODULES = tuple(TRAIN_HOURS) + ('aio.m4.train', 'scripts.train_m5', 'scripts.train_m5_search')
+TRAIN_MODULES = tuple(TRAIN_HOURS) + (
+    'aio.m4.train',
+    'scripts.train_m5',
+    'scripts.train_m5_search',
+    'scripts.train_m5_v5',
+    'scripts.train_m5_v5_stage1',
+)
 # Match aio.dense_train's frozen suites without importing the GPU training stack.
 CANARY_SUITES = {'synth-12x5', 'shift-12x5', 'fault-12x5', 'unpaired-12x5', 'mech-heldout'}
 MAIN_7_SUITES = (
@@ -128,7 +134,7 @@ def _is_train_cmd(cmd):
             return True
         if re.search(r'(?:^|[/\\])run_m[2345][^/\\]*\.py$', tok):
             return True
-        if re.search(r'(?:^|[/\\])train_m5(?:_search)?\.py$', tok):
+        if re.search(r'(?:^|[/\\])train_m5(?:_search|_v5(?:_stage1)?)?\.py$', tok):
             return True
     return False
 
@@ -136,12 +142,13 @@ def _is_train_cmd(cmd):
 def _is_m5_cmd(cmd):
     toks = words(cmd) if isinstance(cmd, str) else [str(t) for t in (cmd or ())]
     cleaned = [t.strip('\'"`;|&') for t in toks]
+    m5_mods = ('scripts.train_m5', 'scripts.train_m5_search', 'scripts.train_m5_v5', 'scripts.train_m5_v5_stage1')
     for i, tok in enumerate(cleaned):
-        if tok in ('scripts.train_m5', 'scripts.train_m5_search') or (
-            tok == '-m' and i + 1 < len(cleaned) and cleaned[i + 1] in ('scripts.train_m5', 'scripts.train_m5_search')
+        if tok in m5_mods or (
+            tok == '-m' and i + 1 < len(cleaned) and cleaned[i + 1] in m5_mods
         ):
             return True
-        if re.search(r'(?:^|[/\\])train_m5(?:_search)?\.py$', tok):
+        if re.search(r'(?:^|[/\\])train_m5(?:_search|_v5(?:_stage1)?)?\.py$', tok):
             return True
     return False
 
@@ -1786,7 +1793,7 @@ def _is_train_toks(toks, train_mods):
             return True
         if _re.search(r'(?:^|[/\\])run_m[2345][^/\\]*\.py$', tok):
             return True
-        if _re.search(r'(?:^|[/\\])train_m5(?:_search)?\.py$', tok):
+        if _re.search(r'(?:^|[/\\])train_m5(?:_search|_v5(?:_stage1)?)?\.py$', tok):
             return True
     return False
 
@@ -1799,7 +1806,11 @@ def _extract_out_flags(toks):
             vals.append(tok.split('=', 1)[1])
         elif tok.startswith('--out-dir='):
             vals.append(tok.split('=', 1)[1])
-    if not vals and any(_re.search(r'(?:^|[/\\])train_m5_search\.py$', str(t)) or t == 'scripts.train_m5_search' for t in (toks or ())):
+    if not vals and any(_re.search(r'(?:^|[/\\])train_m5_v5\.py$', str(t)) or t == 'scripts.train_m5_v5' for t in (toks or ())):
+        vals.append('runs/m5_v5')
+    elif not vals and any(_re.search(r'(?:^|[/\\])train_m5_v5_stage1\.py$', str(t)) or t == 'scripts.train_m5_v5_stage1' for t in (toks or ())):
+        vals.append('runs/m5_v5_stage1')
+    elif not vals and any(_re.search(r'(?:^|[/\\])train_m5_search\.py$', str(t)) or t == 'scripts.train_m5_search' for t in (toks or ())):
         vals.append('runs/m5_search_distill')
     elif not vals and any(_re.search(r'(?:^|[/\\])train_m5\.py$', str(t)) or t == 'scripts.train_m5' for t in (toks or ())):
         vals.append('runs/m5_pure_rl')
