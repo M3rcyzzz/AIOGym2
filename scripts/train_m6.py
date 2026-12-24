@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Clean CLI for Two-Phase AIO M.6 Training:
+  Phase 1 (Causal Oracle + Edge Physics Aux Heads + Smooth DAgger + MuonAdamW)
+  -> Phase 2 (100% Teacher-Free, 100% Aux-Free Black-Box Cloned-Fork-Tree RLOO)
+
+Example (Blackwell G4 flagship `AIO M.6.250M`, 250.12M params):
+  python scripts/train_m6.py --m6-flagship --out runs/m6_flagship250m_s6001 --seed 6001 --device cuda
+"""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import sys
+from typing import Any, Optional, Sequence
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from aio.m4.dev_diag_720 import DEFAULT_SUITE_ORDER as DEV_DIAG_SUITE_ORDER, DEV_DIAG_SUITES
+from aio.m6.model import M6_SIZES
+from aio.m6.trainer import M6TrainConfig, M6Trainer
+
+
+def _pick(explicit: Any, flagship_val: Any, default_val: Any, *, flagship: bool) -> Any:
+    return explicit if explicit is not None else (flagship_val if flagship else default_val)
+
+
+def _parse_int_csv(raw: Optional[str], *, flag_name: str, allow_zero: bool = False) -> tuple[int, ...]:
+    if raw is None or str(raw).strip() == "":
+        return ()
+    out = [int(tok.strip()) for tok in str(raw).split(",") if tok.strip()]
+    for v in out:
+        if v < 0 or ((not allow_zero) and v == 0):
+            raise ValueError(f"{flag_name} entries must be {'>= 0' if allow_zero else '> 0'}, got {v!r}")
+    return tuple(out)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="AIO M.6 Clean Two-Phase Trainer CLI")
+    ap.add_argument(
+        "--m6-flagship", action="store_true", default=False,
+        help="Blackwell G4 flagship preset (size=flagship ~250M, p1=200 lr=1.8e-4 muon=3.0, p2=160 lr=2e-5, bs=64, mb=16/8/4, auto grad_ckpt>=48 nodes, eval=25, full=50,120,200,280,360, bf16, workers=4, resume=AUTO)",
+    )
+    ap.add_argument("--stage", type=str, default="all", choices=("all", "phase1", "phase2"))
+    ap.add_argument("--size", type=str, default=None, choices=tuple(M6_SIZES.keys()))
+    ap.add_argument("--out", "--out-dir", dest="out_dir", type=str, default="runs/m6")
+    ap.add_argument("--seed", type=int, default=6001)
+    ap.add_argument("--device", type=str, default="auto")
+    ap.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=None)
+    ap.add_argument("--compile", dest="compile_model", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--grad-ckpt", action=argparse.BooleanOptionalAction, default=None)
+    ap.add_argument("--grad-ckpt-min-nodes", type=int, default=48)
+    ap.add_argument("--init-from", type=str, default=None)
+    ap.add_argument("--resume", nargs="?", const="AUTO", default=None)
+    ap.add_argument("--stop-after", type=int, default=None)
+
+    # Phase 1
+    ap.add_argument("--phase1-iters", type=int, default=None)
+    ap.add_argument("--phase1-lr", type=float, default=None)
+    ap.add_argument("--muon-lr-mult", type=float, default=None)
+    ap.add_argument("--lr-warmup-steps", type=int, default=10)
+    ap.add_argument("--weight-decay", type=float, default=1e-2)
+    ap.add_argument("--grad-clip", type=float, default=1.0)
+    ap.add_argument("--ema-tau", type=float, default=0.015)
+    ap.add_argument("--phase1-batch-size", type=int, default=None)
+    ap.add_argument("--max-batch-24", type=int, default=32)
+    ap.add_argument("--max-batch-48", type=int, default=16)
+    ap.add_argument("--max-batch-mech", type=int, default=32)
+    ap.add_argument("--max-batch-mech-heavy", type=int, default=16)
+    ap.add_argument("--max-batch-comp", type=int, default=24)
+    ap.add_argument("--max-batch-mother", type=int, default=16)
+    ap.add_argument("--episode-steps", type=int, default=192)
+    ap.add_argument("--max-prehistory", type=int, default=96)
+    ap.add_argument("--updates-per-iter", type=int, default=6)
+    ap.add_argument("--update-micro-batch", type=int, default=16)
+    ap.add_argument("--update-micro-batch-24", type=int, default=8)
+    ap.add_argument("--update-micro-batch-48", type=int, default=4)
+    ap.add_argument("--recent-ring-size", type=int, default=4)
+    ap.add_argument("--aux-coef", type=float, default=0.35)
+    ap.add_argument("--oracle-replan-every", type=int, default=2)
+    ap.add_argument("--oracle-horizon", type=int, default=80)
+    ap.add_argument("--use-work-order", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--use-mother-graph", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--guard-mode", type=str, default="adaptive_fast", choices=("adaptive", "adaptive_fast", "static_guarded", "fixed"))
+
+    # Phase 2
+    ap.add_argument("--phase2-iters", type=int, default=None)
+    ap.add_argument("--phase2-lr", type=float, default=None)
+    ap.add_argument("--phase2-kl-coef", type=float, default=0.02)
+    ap.add_argument("--phase2-ppo-clip", type=float, default=0.15)
+    ap.add_argument("--phase2-ppo-epochs", type=int, default=2)
+    ap.add_argument("--phase2-groups", type=int, default=4)
+    ap.add_argument("--phase2-batch-units", type=int, default=16)
+    ap.add_argument("--phase2-max-units-48", type=int, default=4)
+    ap.add_argument("--phase2-max-units-mech", type=int, default=8)
+    ap.add_argument("--phase2-horizon", type=int, default=192)
+    ap.add_argument("--phase2-gamma", type=float, default=0.99)
+    ap.add_argument("--phase2-ent-coef", type=float, default=1e-3)
+    ap.add_argument("--phase2-std-min", type=float, default=0.04)
+    ap.add_argument("--phase2-std-max", type=float, default=0.15)
+    ap.add_argument("--phase2-prefix-choices", type=str, default="32,64,128")
+
+    # Eval, Checkpointing & Workers
+    ap.add_argument("--eval-every", type=int, default=None)
+    ap.add_argument("--eval-steps", type=int, default=384)
+    ap.add_argument("--eval-n-scale", type=float, default=0.5)
+    ap.add_argument("--eval-suites", type=str, default=",".join(DEV_DIAG_SUITE_ORDER))
+    ap.add_argument("--full-eval-steps", type=str, default=None)
+    ap.add_argument("--full-eval-horizon", type=int, default=720)
+    ap.add_argument("--full-eval-n-scale", type=float, default=1.0)
+    ap.add_argument("--save-every", type=int, default=25)
+    ap.add_argument("--env-workers", type=int, default=None)
+    ap.add_argument("--env-prefetch", type=int, default=8)
+    return ap
+
+
+def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
+    """Resolve `M6TrainConfig` applying `--m6-flagship` with any explicit CLI flag overriding."""
+    fl = bool(args.m6_flagship)
+    suites = tuple(s.strip() for s in str(args.eval_suites).split(",") if s.strip())
+    for s in suites:
+        if s not in DEV_DIAG_SUITES:
+            raise ValueError(f"Unknown --eval-suites entry {s!r}; valid: {tuple(DEV_DIAG_SUITES.keys())}")
+    full_steps = _parse_int_csv(args.full_eval_steps, flag_name="--full-eval-steps") if args.full_eval_steps is not None else (50, 120, 200, 280, 360)
+    prefixes = _parse_int_csv(args.phase2_prefix_choices, flag_name="--phase2-prefix-choices", allow_zero=True) or (32, 64, 128)
+
+    return M6TrainConfig(
+        size=str(_pick(args.size, "flagship", "flagship", flagship=fl)), out_dir=str(args.out_dir), seed=int(args.seed),
+        device=str(args.device), bf16=bool(_pick(args.bf16, True, True, flagship=fl)), compile_model=bool(args.compile_model),
+        grad_ckpt=args.grad_ckpt, grad_ckpt_min_nodes=int(args.grad_ckpt_min_nodes),
+        stage=str(args.stage), init_from=args.init_from,  # type: ignore[arg-type]
+        phase1_iters=int(_pick(args.phase1_iters, 200, 200, flagship=fl)),
+        phase1_lr=float(_pick(args.phase1_lr, 1.8e-4, 1.8e-4, flagship=fl)),
+        muon_lr_mult=float(_pick(args.muon_lr_mult, 3.0, 3.0, flagship=fl)),
+        lr_warmup_steps=int(args.lr_warmup_steps),
+        weight_decay=float(args.weight_decay), grad_clip=float(args.grad_clip),
+        ema_tau=float(args.ema_tau), phase1_batch_size=int(_pick(args.phase1_batch_size, 64, 64, flagship=fl)),
+        max_batch_24=int(args.max_batch_24), max_batch_48=int(args.max_batch_48), max_batch_mech=int(args.max_batch_mech),
+        max_batch_mech_heavy=int(args.max_batch_mech_heavy), max_batch_comp=int(args.max_batch_comp),
+        max_batch_mother=int(args.max_batch_mother), episode_steps=int(args.episode_steps),
+        max_prehistory=int(args.max_prehistory), updates_per_iter=int(args.updates_per_iter),
+        update_micro_batch=int(args.update_micro_batch), update_micro_batch_24=int(args.update_micro_batch_24),
+        update_micro_batch_48=int(args.update_micro_batch_48), recent_ring_size=int(args.recent_ring_size),
+        aux_coef=float(args.aux_coef), oracle_replan_every=int(args.oracle_replan_every),
+        oracle_horizon=int(args.oracle_horizon), use_work_order=bool(args.use_work_order),
+        use_mother_graph=bool(args.use_mother_graph), guard_mode=str(args.guard_mode),  # type: ignore[arg-type]
+        phase2_iters=int(_pick(args.phase2_iters, 160, 160, flagship=fl)),
+        phase2_lr=float(_pick(args.phase2_lr, 2e-5, 2e-5, flagship=fl)),
+        phase2_kl_coef=float(args.phase2_kl_coef), phase2_ppo_clip=float(args.phase2_ppo_clip),
+        phase2_ppo_epochs=int(args.phase2_ppo_epochs), phase2_groups=int(args.phase2_groups),
+        phase2_batch_units=int(args.phase2_batch_units), phase2_max_units_48=int(args.phase2_max_units_48),
+        phase2_max_units_mech=int(args.phase2_max_units_mech), phase2_horizon=int(args.phase2_horizon),
+        phase2_gamma=float(args.phase2_gamma), phase2_ent_coef=float(args.phase2_ent_coef),
+        phase2_std_min=float(args.phase2_std_min), phase2_std_max=float(args.phase2_std_max),
+        phase2_prefix_choices=prefixes, eval_every=int(_pick(args.eval_every, 25, 25, flagship=fl)),
+        eval_steps=int(args.eval_steps), eval_n_scale=float(args.eval_n_scale), eval_suites=suites or DEV_DIAG_SUITE_ORDER,
+        full_eval_steps=full_steps, full_eval_horizon=int(args.full_eval_horizon),
+        full_eval_n_scale=float(args.full_eval_n_scale), save_every=int(args.save_every),
+        env_workers=int(_pick(args.env_workers, 4, 4, flagship=fl)), env_prefetch=int(args.env_prefetch),
+        resume=_pick(args.resume, "AUTO", "AUTO", flagship=fl), stop_after=args.stop_after,
+    )
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    summary = M6Trainer(build_m6_train_config_from_args(args)).train()
+    print(
+        f"[m6] done: step={summary['completed_step']} phase={summary['phase']} "
+        f"best_screen={summary['best_screen_score']}@{summary['best_screen_step']} "
+        f"best_full720={summary['best_full720_score']}@{summary['best_full720_step']}",
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

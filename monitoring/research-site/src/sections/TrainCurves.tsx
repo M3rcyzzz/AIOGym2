@@ -1063,7 +1063,7 @@ function DynamicsPanel({ trainPoints, run, tr }: { trainPoints: TrainCurvePoint[
   )
 }
 
-const M5_NAME_RE = /^(?:m5[_-]|aio[-_.]?m\.?5)/i
+const MODERN_NAME_RE = /^(?:m[56][_-]|aio[-_.]?m\.?[56])/i
 
 export function selectCurveRuns(
   runs: TrainRun[],
@@ -1074,8 +1074,8 @@ export function selectCurveRuns(
   const isFlagship = (r: TrainRun) =>
     r.hardware?.host_tier === "flagship_g4" || r.curves?.hardware?.host_tier === "flagship_g4"
 
-  const isM5 = (r: TrainRun) =>
-    r.trainer === "m5" || r.trainer === "m5_search" || M5_NAME_RE.test(r.name)
+  const isModern = (r: TrainRun) =>
+    r.trainer === "m5" || r.trainer === "m5_search" || r.trainer === "m6" || MODERN_NAME_RE.test(r.name)
 
   const hasCurveData = (r: TrainRun) =>
     Boolean(r.curves && ((r.curves.train?.length ?? 0) > 0 || (r.curves.eval?.length ?? 0) > 0))
@@ -1094,9 +1094,9 @@ export function selectCurveRuns(
     return false
   }
 
-  // Include any active run with curves, PLUS active flagship G4 / M.5 runs even at step 0 before first metric arrives.
+  // Include any active run with curves, PLUS active flagship G4 / M.5 / M.6 runs even at step 0 before first metric arrives.
   const active = runs.filter(
-    (r) => !isHidden(r) && isActive(r) && (hasCurveData(r) || isFlagship(r) || isM5(r)),
+    (r) => !isHidden(r) && isActive(r) && (hasCurveData(r) || isFlagship(r) || isModern(r)),
   )
 
   if (active.length > 0) {

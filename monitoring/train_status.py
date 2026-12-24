@@ -29,6 +29,8 @@ TRAIN_MODULES = tuple(TRAIN_HOURS) + (
     'scripts.train_m5_search',
     'scripts.train_m5_v5',
     'scripts.train_m5_v5_stage1',
+    'scripts.train_m6',
+    'aio.m6.trainer',
 )
 # Match aio.dense_train's frozen suites without importing the GPU training stack.
 CANARY_SUITES = {'synth-12x5', 'shift-12x5', 'fault-12x5', 'unpaired-12x5', 'mech-heldout'}
@@ -47,13 +49,14 @@ CURVE_MAX_TRAIN_POINTS = 120
 CURVE_OP_EMA_ALPHA = 0.10
 PAYLOAD_BUDGET_BYTES = 145_000
 M5_SIZE_PARAMS = {'tiny': '0.9M', 'small': '7.8M', 'medium': '25.2M', 'large': '60.6M', 'xl100m': '100.6M'}
+M6_SIZE_PARAMS = {'small': '7M', 'base': '26M', 'large': '39M', 'xl': '56M', 'flagship': '250M'}
 DEV_LOG_RE = re.compile(
-    r'\[m5(?:_search)? dev-(screen|full720) @ step (\d+)\]\s+'
+    r'\[m[56](?:_search)? dev-(screen|full720) @ step (\d+)\]\s+'
     r'dev_(?:screen|full720)_score=([^\s]+).*?'
     r'loss=([^\s]+)\s+in_band=([^\s%]+)%\s+safe=([^\s%]+)%'
 )
 DEV_BENCH_LOG_RE = re.compile(
-    r'\[m5(?:_search)? dev-(screen|full720) @ step (\d+)\]\s+'
+    r'\[m[56](?:_search)? dev-(screen|full720) @ step (\d+)\]\s+'
     r'score=([^\s/]+)/100\s+safe=([^\s%]+)%(?:\s+\(loss=([^\s)]+)\))?'
 )
 DEV_BENCH_REFS_PATH = Path(__file__).resolve().parents[1] / 'aio' / 'm4' / 'dev_bench_refs.json'
@@ -111,12 +114,12 @@ def _sanitize_json(obj):
 
 
 def _cfg_get(cfg, key):
-    """Read a config key from top-level config.json or nested M.5 train_cfg/m5_cfg blocks."""
+    """Read a config key from top-level config.json or nested M.5/M.6 train_cfg/m5_cfg/m6_cfg blocks."""
     if not isinstance(cfg, dict):
         return None
     if cfg.get(key) is not None:
         return cfg.get(key)
-    for sub in ('train_cfg', 'm5_cfg'):
+    for sub in ('train_cfg', 'm5_cfg', 'm6_cfg'):
         sc = cfg.get(sub)
         if isinstance(sc, dict) and sc.get(key) is not None:
             return sc.get(key)
@@ -131,12 +134,48 @@ def _is_train_cmd(cmd):
     for i, tok in enumerate(cleaned):
         if tok == '-m' and i + 1 < len(cleaned) and cleaned[i + 1] in TRAIN_MODULES:
             return True
-        if re.search(r'(?:^|[/\\])aio[/\\](?:m[2345][/\\])?train\.py$', tok):
+        if re.search(r'(?:^|[/\\])aio[/\\](?:m[23456][/\\])?train\.py$', tok):
             return True
-        if re.search(r'(?:^|[/\\])run_m[2345][^/\\]*\.py$', tok):
+        if re.search(r'(?:^|[/\\])aio[/\\]m6[/\\]trainer\.py$', tok):
+            return True
+        if re.search(r'(?:^|[/\\])run_m[23456][^/\\]*\.py$', tok):
             return True
         if re.search(r'(?:^|[/\\])train_m5(?:_search|_v5(?:_stage1)?)?\.py$', tok):
             return True
+        if re.search(r'(?:^|[/\\])train_m6(?:_[^/\\]*)?\.py$', tok):
+            return True
+    return False
+
+
+def _is_m6_cmd(cmd):
+    toks = words(cmd) if isinstance(cmd, str) else [str(t) for t in (cmd or ())]
+    cleaned = [t.strip('\'"`;|&') for t in toks]
+    m6_mods = ('scripts.train_m6', 'aio.m6.trainer')
+    for i, tok in enumerate(cleaned):
+        if tok in m6_mods or (
+            tok == '-m' and i + 1 < len(cleaned) and cleaned[i + 1] in m6_mods
+        ):
+            return True
+        if re.search(r'(?:^|[/\\])train_m6(?:_[^/\\]*)?\.py$', tok):
+            return True
+        if re.search(r'(?:^|[/\\])aio[/\\]m6[/\\]train(?:er)?\.py$', tok):
+            return True
+    return False
+
+
+def _is_m6_run(name, cmd=None, rows=None, config=None, ledger=None):
+    if cmd and _is_m6_cmd(cmd):
+        return True
+    if isinstance(config, dict):
+        if 'm6_cfg' in config or str(config.get('trainer') or '').strip().lower().startswith('m6'):
+            return True
+        mn = str(config.get('model_name') or '').strip()
+        if re.match(r'^aio[\s._-]*m\.?6(?:\b|[._-])', mn, re.I):
+            return True
+    if isinstance(ledger, dict) and str(ledger.get('schema') or '').strip().lower().startswith('aio-m6-'):
+        return True
+    if isinstance(name, str) and re.match(r'^(?:m6[_-]|aio[-_.]?m\.?6)', name.strip(), re.I):
+        return True
     return False
 
 
@@ -233,6 +272,95 @@ def _parse_m5_label(name, cmd=None, config=None):
     else:
         base_en = 'AIO M.5'
         base_zh = 'AIO M.5'
+
+    en_bits = [base_en]
+    zh_bits = [base_zh]
+    if seed is not None:
+        en_bits.append(f'seed {seed}')
+        zh_bits.append(f'种子 {seed}')
+    return ' · '.join(en_bits), ' · '.join(zh_bits)
+
+
+def _format_m6_params_tag(raw_params):
+    if _finite(raw_params) and float(raw_params) > 0:
+        val = float(raw_params)
+        pm = val / 1e6 if val >= 100_000.0 else val
+        return f'{int(round(pm))}M' if pm >= 0.95 else f'{pm:.1f}M'
+    if isinstance(raw_params, str):
+        m = re.match(r'^\s*(\d+(?:\.\d+)?)\s*m\s*$', raw_params, re.I)
+        if m:
+            pm = float(m.group(1))
+            return f'{int(round(pm))}M' if abs(pm - round(pm)) < 1e-6 else f'{pm:g}M'
+    return None
+
+
+def _parse_m6_label(name, cmd=None, config=None):
+    """Build canonical neutral EN/ZH display labels for M.6 runs from config, cmd flags, or dir name."""
+    cfg = config if isinstance(config, dict) else {}
+    toks = words(cmd) if cmd else []
+    raw_name = str(name or '').strip()
+    parts = [p.lower() for p in re.split(r'[_\-]+', raw_name) if p]
+    dot_parts = [p.lower() for p in re.split(r'[._\-]+', raw_name) if p]
+
+    model_name = cfg.get('model_name') if isinstance(cfg.get('model_name'), str) and cfg.get('model_name').strip() else None
+
+    param_tag = _format_m6_params_tag(_cfg_get(cfg, 'params'))
+    if not param_tag:
+        param_tag = _format_m6_params_tag(_cfg_get(cfg, 'n_params'))
+
+    if not param_tag and raw_name:
+        tail_name = re.sub(r'^(?:aio[-_.\s]*)?m\.?6(?:[._\-]+|$)', '', raw_name, flags=re.I)
+        m_pm = re.search(r'(?:^|[._\-a-z])(\d+(?:\.\d+)?)m(?=$|[._\-])', tail_name, re.I)
+        if m_pm:
+            pm = float(m_pm.group(1))
+            param_tag = f'{int(round(pm))}M' if abs(pm - round(pm)) < 1e-6 else f'{pm:g}M'
+
+    if not param_tag:
+        size = str(_cfg_get(cfg, 'size') or '').strip().lower() or None
+        if not size and toks:
+            s_flag = flag(toks, '--size', str)
+            if s_flag:
+                size = s_flag.strip().lower()
+        if not size:
+            for sz in ('small', 'base', 'large', 'xl', 'flagship'):
+                if sz in parts or sz in dot_parts:
+                    size = sz
+                    break
+        if size in M6_SIZE_PARAMS:
+            param_tag = M6_SIZE_PARAMS[size]
+        elif size:
+            m_sz = re.search(r'(?:^|[a-z])(\d+(?:\.\d+)?)m$', size, re.I)
+            if m_sz:
+                pm = float(m_sz.group(1))
+                param_tag = f'{int(round(pm))}M' if abs(pm - round(pm)) < 1e-6 else f'{pm:g}M'
+
+    seed = None
+    cfg_seed = _cfg_get(cfg, 'seed')
+    if _finite(cfg_seed):
+        seed = int(cfg_seed)
+    elif toks:
+        try:
+            sf = flag(toks, '--seed', int)
+            if sf is not None:
+                seed = sf
+        except (TypeError, ValueError):
+            pass
+    if seed is None:
+        m_seed = re.search(r'(?:^|[_\-])s(\d+)$', raw_name, re.I)
+        if m_seed:
+            seed = int(m_seed.group(1))
+
+    if model_name:
+        clean_name = re.sub(r'\.PureNeural$', '', model_name).strip()
+        clean_name = re.sub(r'^AIO[-_]M\.?6(?=[.\s]|$)', 'AIO M.6', clean_name, flags=re.I)
+        base_en = clean_name
+        base_zh = clean_name
+    elif param_tag:
+        base_en = f'AIO M.6.{param_tag}'
+        base_zh = f'AIO M.6.{param_tag}'
+    else:
+        base_en = 'AIO M.6'
+        base_zh = 'AIO M.6'
 
     en_bits = [base_en]
     zh_bits = [base_zh]
@@ -1894,8 +2022,14 @@ def run_status(job, sub, now, keep_h=24.):
             max_step=max_ev_step,
             eval_curve=eval_curve,
         )
-    is_m5 = _is_m5_run(name, cmd=cmd, rows=rows, config=cfg, ledger=ledger)
-    lbl_en, lbl_zh = _parse_m5_label(name, cmd=cmd, config=cfg) if is_m5 else (None, None)
+    is_m6 = _is_m6_run(name, cmd=cmd, rows=rows, config=cfg, ledger=ledger)
+    is_m5 = (not is_m6) and _is_m5_run(name, cmd=cmd, rows=rows, config=cfg, ledger=ledger)
+    if is_m6:
+        lbl_en, lbl_zh = _parse_m6_label(name, cmd=cmd, config=cfg)
+    elif is_m5:
+        lbl_en, lbl_zh = _parse_m5_label(name, cmd=cmd, config=cfg)
+    else:
+        lbl_en, lbl_zh = None, None
     job_gpu = job.get('gpu') or next((s.get('gpu') for s in reversed(starts) if s.get('gpu')), None)
     hw = _normalize_hardware(None, running=(state == 'running'), job_gpu=job_gpu)
     all_rows = [] if metrics_pending else (_read_all_metrics(mp, max_step=max_ev_step) if mp.exists() else [])
@@ -1917,7 +2051,7 @@ def run_status(job, sub, now, keep_h=24.):
                progress_time=(None if metrics_pending else progress_time),
                started=round(starts[0]['time']) if starts else None,
                ended=round(end['time']) if end and end.get('time') else None,
-               trainer=('m5' if is_m5 else None),
+               trainer=('m6' if is_m6 else ('m5' if is_m5 else None)),
                label=lbl_en,
                label_zh=lbl_zh,
                hardware=hw,
@@ -1933,12 +2067,12 @@ import math as _math
 import re as _re
 
 _DEV_LOG_RE = _re.compile(
-    r'\[m5(?:_search)? dev-(screen|full720) @ step (\d+)\]\s+'
+    r'\[m[56](?:_search)? dev-(screen|full720) @ step (\d+)\]\s+'
     r'dev_(?:screen|full720)_score=([^\s]+).*?'
     r'loss=([^\s]+)\s+in_band=([^\s%]+)%\s+safe=([^\s%]+)%'
 )
 _DEV_BENCH_LOG_RE = _re.compile(
-    r'\[m5(?:_search)? dev-(screen|full720) @ step (\d+)\]\s+'
+    r'\[m[56](?:_search)? dev-(screen|full720) @ step (\d+)\]\s+'
     r'score=([^\s/]+)/100\s+safe=([^\s%]+)%(?:\s+\(loss=([^\s)]+)\))?'
 )
 
@@ -1972,11 +2106,15 @@ def _is_train_toks(toks, train_mods):
     for i, tok in enumerate(cleaned):
         if tok == '-m' and i + 1 < len(cleaned) and cleaned[i + 1] in train_mods:
             return True
-        if _re.search(r'(?:^|[/\\])aio[/\\](?:m[2345][/\\])?train\.py$', tok):
+        if _re.search(r'(?:^|[/\\])aio[/\\](?:m[23456][/\\])?train\.py$', tok):
             return True
-        if _re.search(r'(?:^|[/\\])run_m[2345][^/\\]*\.py$', tok):
+        if _re.search(r'(?:^|[/\\])aio[/\\]m6[/\\]trainer\.py$', tok):
+            return True
+        if _re.search(r'(?:^|[/\\])run_m[23456][^/\\]*\.py$', tok):
             return True
         if _re.search(r'(?:^|[/\\])train_m5(?:_search|_v5(?:_stage1)?)?\.py$', tok):
+            return True
+        if _re.search(r'(?:^|[/\\])train_m6(?:_[^/\\]*)?\.py$', tok):
             return True
     return False
 
@@ -1997,21 +2135,30 @@ def _extract_out_flags(toks):
         vals.append('runs/m5_search_distill')
     elif not vals and any(_re.search(r'(?:^|[/\\])train_m5\.py$', str(t)) or t == 'scripts.train_m5' for t in (toks or ())):
         vals.append('runs/m5_pure_rl')
+    elif not vals and any(_re.search(r'(?:^|[/\\])train_m6(?:_[^/\\]*)?\.py$', str(t)) or t in ('scripts.train_m6', 'aio.m6.trainer') for t in (toks or ())):
+        vals.append('runs/m6')
     return vals
 
 def _looks_m5_dir(d, tail_rows, cfg, ledger):
     if isinstance(cfg, dict):
-        if 'm5_cfg' in cfg or 'search_cfg' in cfg or str(cfg.get('trainer') or '').startswith('m5_') or any(k in cfg for k in ('temporal_mode', 'pair_mem_mode', 'use_aux_sysid', 'use_work_order', 'n_candidates')):
+        if (
+            'm5_cfg' in cfg
+            or 'm6_cfg' in cfg
+            or 'search_cfg' in cfg
+            or str(cfg.get('trainer') or '').strip().lower().startswith(('m5_', 'm6'))
+            or _re.match(r'^aio[\s._-]*m\.?6(?:\b|[._-])', str(cfg.get('model_name') or '').strip(), _re.I)
+            or any(k in cfg for k in ('temporal_mode', 'pair_mem_mode', 'use_aux_sysid', 'use_work_order', 'n_candidates'))
+        ):
             return True
         tc = cfg.get('train_cfg')
         if isinstance(tc, dict) and any(k in tc for k in ('temporal_mode', 'pair_mem_mode', 'use_aux_sysid', 'use_work_order', 'n_candidates')):
             return True
-    if isinstance(ledger, dict) and str(ledger.get('schema') or '').startswith('aio-m5-'):
+    if isinstance(ledger, dict) and str(ledger.get('schema') or '').strip().lower().startswith(('aio-m5-', 'aio-m6-')):
         return True
     for r in tail_rows or ():
         if isinstance(r, dict) and ('mean_raw_op' in r or 'aux_sign_acc' in r or 'search_improv_pct' in r or 'distill_loss' in r or ('replay_error' in r and 'wired' in r)):
             return True
-    return bool(_re.match(r'^(?:m5[_-]|aio[-_.]?m\.?5)', d.name, _re.I))
+    return bool(_re.match(r'^(?:m[56][_-]|aio[-_.]?m\.?[56])', d.name, _re.I))
 
 def _build_train_curve(mp, max_points=120, alpha=0.10):
     by_step = {}
@@ -2578,8 +2725,9 @@ def _worker_run_status(host, rec, keep_h, now):
     rows = rec.get('metrics') or []
     cfg = rec.get('config') if isinstance(rec.get('config'), dict) else None
     ledger = rec.get('ledger') if isinstance(rec.get('ledger'), dict) else None
-    is_m5 = _is_m5_run(rec.get('job'), cmd=cmd, rows=rows, config=cfg, ledger=ledger)
-    if cmd and not is_train and not is_m5:
+    is_m6 = _is_m6_run(rec.get('job'), cmd=cmd, rows=rows, config=cfg, ledger=ledger)
+    is_m5 = (not is_m6) and _is_m5_run(rec.get('job'), cmd=cmd, rows=rows, config=cfg, ledger=ledger)
+    if cmd and not is_train and not is_m6 and not is_m5:
         return None
     end = rec.get('exit')
     if rec.get('running'):
@@ -2645,7 +2793,12 @@ def _worker_run_status(host, rec, keep_h, now):
         eval_points=eval_curve,
         hardware=hw,
     )
-    lbl_en, lbl_zh = _parse_m5_label(rec['job'], cmd=cmd, config=cfg) if is_m5 else (None, None)
+    if is_m6:
+        lbl_en, lbl_zh = _parse_m6_label(rec['job'], cmd=cmd, config=cfg)
+    elif is_m5:
+        lbl_en, lbl_zh = _parse_m5_label(rec['job'], cmd=cmd, config=cfg)
+    else:
+        lbl_en, lbl_zh = None, None
     out = dict(
         name=rec['job'], job=f'{host}:{rec["job"]}', host=host, state=state,
         rows=done_rows, total=total, cap_hours=cap_h, hours=hours, elapsed_s=elapsed_s,
@@ -2655,7 +2808,7 @@ def _worker_run_status(host, rec, keep_h, now):
         progress_time=progress_time,
         started=round(spec['started']) if _finite(spec.get('started')) else None,
         ended=round(end['time']) if isinstance(end, dict) and _finite(end.get('time')) else None,
-        trainer=('m5' if is_m5 else None),
+        trainer=('m6' if is_m6 else ('m5' if is_m5 else None)),
         label=lbl_en,
         label_zh=lbl_zh,
         hardware=hw,
@@ -3091,8 +3244,9 @@ def _colab_run_status(session, rec, session_gpu, keep_h, now, hw_hint=None):
     rows = rec.get('metrics') or []
     cfg = rec.get('config') if isinstance(rec.get('config'), dict) else None
     ledger = rec.get('ledger') if isinstance(rec.get('ledger'), dict) else None
-    is_m5 = _is_m5_run(rec.get('job'), cmd=cmd, rows=rows, config=cfg, ledger=ledger)
-    if cmd and not is_train and not is_m5:
+    is_m6 = _is_m6_run(rec.get('job'), cmd=cmd, rows=rows, config=cfg, ledger=ledger)
+    is_m5 = (not is_m6) and _is_m5_run(rec.get('job'), cmd=cmd, rows=rows, config=cfg, ledger=ledger)
+    if cmd and not is_train and not is_m6 and not is_m5:
         return None
     end = rec.get('exit')
     alive = bool(rec.get('running'))
@@ -3159,7 +3313,12 @@ def _colab_run_status(session, rec, session_gpu, keep_h, now, hw_hint=None):
         eval_points=eval_curve,
         hardware=hw,
     )
-    lbl_en, lbl_zh = _parse_m5_label(rec['job'], cmd=cmd, config=cfg) if is_m5 else (None, None)
+    if is_m6:
+        lbl_en, lbl_zh = _parse_m6_label(rec['job'], cmd=cmd, config=cfg)
+    elif is_m5:
+        lbl_en, lbl_zh = _parse_m5_label(rec['job'], cmd=cmd, config=cfg)
+    else:
+        lbl_en, lbl_zh = None, None
     gpu_clean = {k: v for k, v in (session_gpu or {}).items() if v is not None and (not isinstance(v, float) or math.isfinite(v))} or None
     out = dict(
         name=rec['job'],
@@ -3179,7 +3338,7 @@ def _colab_run_status(session, rec, session_gpu, keep_h, now, hw_hint=None):
         progress_time=progress_time,
         started=round(spec['started']) if _finite(spec.get('started')) else None,
         ended=round(end['time']) if isinstance(end, dict) and _finite(end.get('time')) else None,
-        trainer=('m5' if is_m5 else None),
+        trainer=('m6' if is_m6 else ('m5' if is_m5 else None)),
         label=lbl_en,
         label_zh=lbl_zh,
         hardware=hw,
