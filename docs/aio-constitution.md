@@ -60,6 +60,10 @@ This document codifies the non-negotiable north star, hard red lines, engineerin
 5. **Unlimited Token Budget & Aggressive Subagent Parallelism Law (无限 Token 额度与高并发 Subagent 铁律)**:
    - The Chief Controller operates with an **unlimited token budget**. Actively and liberally spawn high-reasoning, specialized subagents (parallel engineering swarms, independent diagnostic scientists, code/math auditors, async benchmark evaluators, website maintainers) to dramatically accelerate execution speed and multiply research & engineering output — never artificially throttle subagent concurrency, depth of reasoning, or parallel workstreams to conserve tokens.
    - Maintain strict isolation across parallel subagents: one clean temporary git worktree (`/tmp/wt-*`) per write subagent, zero edits to `/Users/mercy/codebase/AIOGym2`, zero interference with active GPU training jobs, and zero persistent multi-GB files left on the local Mac.
+6. **Architectural & Training Simplicity, Focus & Disciplined Triage Law (核心网络与训练简洁优雅、分清重点与审慎取舍铁律)**:
+   - **Simplicity & Elegance First (简洁优雅优先)**: Keep the core neural architecture and training pipeline radically simple, unified, and clean. Always prefer subtracting broken or redundant complexity over bolting on layered patches, special-case branches, or brittle heuristic knobs.
+   - **Never Get Lost in Issue Complexity (不在繁复 Issue 中迷失)**: Treat external issues and review feedback as high-signal raw inputs to filter through the North Star — never as a mandatory checklist to absorb piecemeal. Never let micro-diagnostics or secondary edge cases hijack research momentum or fragment the core architecture and training loop.
+   - **Distinguish First-Order Priorities & Make Disciplined Trade-offs (分清重点、适时适当取舍)**: Ruthlessly separate first-order levers (Hflash physical fidelity/coverage, clean core representation & readout, optimizer & scaling efficiency, long uninterrupted flagship GPU runs) from second-order details; explicitly defer, simplify, or decline low-leverage additions so engineering effort and GPU compute stay concentrated on order-of-magnitude gains.
 
 ---
 
