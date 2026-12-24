@@ -2,7 +2,7 @@ import { useLang } from "@/lib/i18n"
 
 /* Architecture and training diagrams:
    - NetworkDiagram: single pure-neural control network deployed standalone (no PID, Smith predictor, QP/MPC, critic, or search).
-   - TrainingDiagram: fast vectorized Hflash plant simulation, multi-branch candidate action forking, evaluation under uncertainty, and self-distillation back into the single pure-neural policy. */
+   - TrainingDiagram: fast vectorized Hflash plant simulation, causal teacher warm-start, closed-loop adaptation, and teacher-free on-policy RL into the single pure-neural policy. */
 
 type Item = [string, string]
 
@@ -90,7 +90,7 @@ function NetworkSvg() {
             {tr("Pure-Neural Spatio-Temporal Backbone", "纯神经时空交互主干")}
           </text>
           <text x="455" y="102" textAnchor="middle" fontSize="12" fill="var(--fx-lime)">
-            {tr("M.2 (30.4M public) · M.5 (8M / 25M / 60M)", "M.2（30.4M 公开版）· M.5（8M / 25M / 60M）")}
+            {tr("M.2 (30.4M public) · M.5 (6M / 21M)", "M.2（30.4M 公开版）· M.5（6M / 21M）")}
           </text>
 
           <rect x="308" y="114" width="294" height="39" rx="5" fill="#18202c" stroke="#364152" strokeWidth="1.2" />
@@ -193,7 +193,7 @@ function TrainingSvg() {
           viewBox="0 0 1060 468"
           className="mx-auto block h-auto min-w-[780px] w-full"
           role="img"
-          aria-label={tr("Hflash multi-branch simulation and self-distillation training diagram", "基于 Hflash 多分叉仿真与自蒸馏的训练流程示意图")}
+          aria-label={tr("Hflash multi-stage pure-neural training diagram", "基于 Hflash 的多阶段纯神经训练流程示意图")}
         >
           <defs>
             <marker id="t-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
@@ -219,7 +219,7 @@ function TrainingSvg() {
             {tr("Pure-Neural Policy", "纯神经控制网络")}
           </text>
           <text x="126" y="100" textAnchor="middle" fontSize="12" fill="var(--fx-lime)">
-            {tr("8M / 25M / 30.4M / 60M", "8M / 25M / 30.4M / 60M")}
+            {tr("6M / 21M / 30.4M", "6M / 21M / 30.4M")}
           </text>
           <text x="126" y="128" textAnchor="middle" fontSize="12" fill="#e2e8f0">
             {tr("Sees only public noisy", "只读取公开含噪仪表历史")}
@@ -291,19 +291,19 @@ function TrainingSvg() {
 
           <rect x="702" y="56" width="328" height="118" rx="8" fill="#ffffff" stroke="var(--fx-black)" strokeWidth="1.5" />
           <text x="866" y="78" textAnchor="middle" fontSize="13" fontWeight="700" fill="var(--fx-black)">
-            {tr("1 · Multi-Branch Candidate Forking", "1 · 同状态多分叉候选动作模拟")}
+            {tr("1 · Causal Teacher Warm-Start", "1 · 因果教师热启")}
           </text>
           <text x="866" y="99" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("Fork multiple joint action candidates from the", "在决策点从同一装置状态分叉多组联合候选动作")}
+            {tr("Warm-start from causal model-based moves", "从因果模型参考动作冷启动")}
           </text>
           <text x="866" y="117" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("exact same simulated plant state", "在向量化仿真中并行展开真实闭环轨迹")}
+            {tr("across diverse plants & operating regimes", "覆盖多样装置与全工况分布")}
           </text>
           <text x="866" y="137" textAnchor="middle" fontSize="12" fill="var(--ok)">
-            {tr("Includes short-horizon rollouts under", "增益方向未知时，结合不确定条件下的")}
+            {tr("Filtered for valid supervision across both", "筛选高质量示范样本，兼顾告知配对")}
           </text>
           <text x="866" y="154" textAnchor="middle" fontSize="12" fill="var(--ok)">
-            {tr("uncertainty when gain signs are unknown", "短视距局部推演生成候选控制动作")}
+            {tr("paired and blind control episodes", "与无提示盲控两类训练回合")}
           </text>
 
           <line x1="670" y1="115" x2="698" y2="115" stroke="var(--fx-black)" strokeWidth="1.7" markerEnd="url(#t-ink)" />
@@ -311,19 +311,19 @@ function TrainingSvg() {
 
           <rect x="702" y="198" width="328" height="118" rx="8" fill="var(--ok-bg)" stroke="var(--chart-3)" strokeWidth="1.7" />
           <text x="866" y="220" textAnchor="middle" fontSize="13" fontWeight="700" fill="var(--ok)">
-            {tr("2 · Closed-Loop Trajectory Scoring", "2 · 闭环轨迹评估与优选")}
+            {tr("2 · Closed-Loop Adaptation", "2 · 闭环交互适应")}
           </text>
           <text x="866" y="241" textAnchor="middle" fontSize="12" fill="var(--fx-black)">
-            {tr("Compare real multi-step control loss & safety", "直接比较各分支的真实多步控制损失与安全率")}
+            {tr("Roll out the student policy in closed loop", "由纯神经策略自主闭环运行并采样")}
           </text>
           <text x="866" y="260" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("Training-only value head estimates tail cost", "辅助价值模块估计长程余留控制代价")}
+            {tr("Correct drift and compounding errors", "纠正状态分布偏移与长时程累积误差")}
           </text>
           <text x="866" y="279" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("Selects strictly better, trip-free control moves", "筛选出更稳、更低损失且零跳停的控制动作")}
+            {tr("Maintain safety under shocks & delays", "在扰动冲击与长滞后下保持稳定安全")}
           </text>
           <text x="866" y="299" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--ok)">
-            {tr("All search & critic modules removed at deploy", "搜索与价值模块仅用于训练，部署时全部剥离")}
+            {tr("Teachers & critics removed at deployment", "教师与价值模块仅用于训练，部署时全部剥离")}
           </text>
 
           <line x1="670" y1="254" x2="698" y2="254" stroke="var(--chart-1)" strokeWidth="1.7" markerEnd="url(#t-blue)" />
@@ -339,18 +339,18 @@ function TrainingSvg() {
 
           <rect x="570" y="362" width="454" height="30" rx="6" fill="#ffffff" stroke="var(--chart-2)" strokeWidth="1.3" />
           <text x="797" y="381" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--warn)">
-            {tr("Better simulated moves → supervised distillation targets", "仿真优选出的控制动作 → 作为神经网络自蒸馏目标")}
+            {tr("Stage handoffs → direct closed-loop RL optimization", "分阶段衔接 → 直接优化闭环控制目标")}
           </text>
 
           <rect x="12" y="356" width="518" height="96" rx="8" fill="var(--warn-bg)" stroke="var(--chart-2)" strokeWidth="1.6" />
           <text x="271" y="380" textAnchor="middle" fontSize="13.5" fontWeight="600" fill="var(--warn)">
-            {tr("3 · Self-Distillation into the Single Policy Network", "3 · 自蒸馏更新单一纯神经控制网络")}
+            {tr("3 · Teacher-Free On-Policy RL", "3 · 去教师在策略强化学习")}
           </text>
           <text x="271" y="402" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("Distills improved joint actions into the pure-neural policy", "将多分叉仿真找到的更优联合动作蒸馏回纯神经策略")}
+            {tr("Directly minimizes multi-step control loss & trips without a teacher", "脱离教师监督，直接最小化真实多步控制损失与跳停风险")}
           </text>
           <text x="271" y="422" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("Evaluated periodically on separate dev suites (0–100 score & safety %)", "定期在独立开发集核验统一 0–100 得分与安全率")}
+            {tr("Aligned 720-step Full DEV checks at each stage handoff (0–100 score)", "各阶段衔接点对齐执行 720 步完整开发集核验（0–100 得分）")}
           </text>
           <text x="271" y="440" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
             {tr("Frozen 8-track AIOGym Bench is run only after training completes", "仅在训练达标后才执行冻结 8 赛道 AIOGym Bench 正式跑分")}
@@ -394,24 +394,24 @@ const NET_NOTES: { h: Item; t: Item }[] = [
 
 const TRAIN_NOTES: { h: Item; t: Item }[] = [
   {
-    h: ["Forking real closed-loop rollouts", "真实闭环多分叉模拟"],
+    h: ["Causal teacher warm-start", "因果教师热启"],
     t: [
-      "At decision points in Hflash, the trainer forks multiple candidate joint actions from the exact same plant state and measures their actual closed-loop cost and safety.",
-      "在 Hflash 仿真决策点，训练器从同一状态分叉测试多组候选联合动作，直接测量各自的真实闭环控制损失与安全性。",
+      "Warm-starts the single policy network from filtered causal reference moves across diverse Hflash plants, long delays, and paired or blind regimes.",
+      "在 Hflash 多样装置、长纯滞后及告知配对/盲控工况下，用经过筛选的因果参考动作完成单一纯神经策略热启。",
     ],
   },
   {
-    h: ["Local rollouts under uncertainty", "未知增益下的局部推演"],
+    h: ["Closed-loop adaptation", "闭环交互适应"],
     t: [
-      "When loop pairing or valve gain signs are unknown, training also uses short-horizon local rollouts under uncertainty to propose safe, informative candidate moves.",
-      "当回路配对或阀门作用方向未知时，训练阶段还结合不确定条件下的短视距局部推演生成更稳健的候选动作。",
+      "Transitions to student-driven closed-loop rollouts so the network learns to recover from its own trajectories and prevent compounding drift.",
+      "切换为纯神经策略自主闭环滚动采样，让网络在自身轨迹上纠正状态漂移并抑制长时程误差累积。",
     ],
   },
   {
-    h: ["Distill and strip search", "自蒸馏后彻底移除搜索"],
+    h: ["Teacher-free on-policy RL", "去教师在策略强化学习"],
     t: [
-      "The better moves are distilled back into the single policy network. All simulation lookahead and auxiliary value modules exist only during training.",
-      "更优的控制动作被蒸馏回单一策略网络；所有模拟前瞻搜索与辅助价值模块仅存在于训练期，部署时全部移除。",
+      "Withdraws teacher guidance and optimizes real closed-loop control loss and safety directly. All training-only teachers and value modules are removed at deployment.",
+      "撤除教师监督，直接优化真实闭环控制损失与安全性；所有训练期教师与辅助价值模块在部署时全部移除。",
     ],
   },
 ]
@@ -455,17 +455,17 @@ export function TrainingDiagram() {
     <figure className="rounded-[10px] border bg-card p-4 sm:p-5">
       <figcaption className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h4 className="text-base font-semibold">{tr("Training method: Hflash multi-branch simulation & self-distillation", "训练方法：Hflash 多分叉闭环模拟与自蒸馏")}</h4>
+          <h4 className="text-base font-semibold">{tr("Training method: multi-stage warm-start, adaptation & on-policy RL", "训练方法：多阶段热启、闭环适应与在策略强化学习")}</h4>
           <p className="mt-0.5 text-sm text-muted-foreground">
             {tr(
-              "Forks candidate joint actions from the same plant state inside fast Hflash simulations, scores real trajectories, and distills the better moves into the pure-neural policy.",
-              "在高速 Hflash 仿真中从同一状态分叉测试多组候选联合动作，比较真实闭环表现，并将更优动作蒸馏回纯神经策略网络。",
+              "Trains the pure-neural policy inside fast Hflash simulations from causal teacher warm-start through closed-loop adaptation to teacher-free on-policy RL.",
+              "在高速 Hflash 仿真中，依次通过因果教师热启、闭环交互适应与去教师在策略强化学习训练单一纯神经策略。",
             )}
           </p>
         </div>
         <div className="flex flex-wrap gap-1.5">
           <Pill tone="train">{tr("Dashed box: training & eval only", "虚线框：仅训练与评测使用")}</Pill>
-          <Pill tone="grad">{tr("Orange: policy distillation", "橙色：策略自蒸馏更新")}</Pill>
+          <Pill tone="grad">{tr("Orange: policy updates", "橙色：策略参数更新")}</Pill>
         </div>
       </figcaption>
       <TrainingSvg />
