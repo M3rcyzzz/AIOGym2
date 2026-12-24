@@ -6304,6 +6304,7 @@ def search_at_fork(
     teacher_act_0: Optional[torch.Tensor] = None,
     teacher_plan: Optional[torch.Tensor] = None,
     teacher_valid_u: Optional[torch.Tensor] = None,
+    force_full_eval: bool = False,
     device: Optional[Union[str, torch.device]] = None,
     max_parallel_envs: int = 4096,
 ) -> ForkSearchResult:
@@ -6331,7 +6332,7 @@ def search_at_fork(
 
     # 0. Optional strictly causal, Art. 3 blind-invariant delay/RHP adaptive horizon sizing
     use_adapt_h = bool(getattr(cfg_use, "adaptive_horizon", False))
-    use_alloc = bool(getattr(cfg_use, "adaptive_compute_alloc", False))
+    use_alloc = bool(getattr(cfg_use, "adaptive_compute_alloc", False)) and (not bool(force_full_eval))
     use_compact = bool(getattr(cfg_use, "compact_candidate_bank", False))
     horizon_profile: Optional[DelayHorizonProfile] = None
     if use_adapt_h or use_alloc:
@@ -7822,6 +7823,8 @@ def search_at_fork(
             "wakeup_win_frac": float(wakeup_win_frac),
             "wakeup_mag_mean": float(wakeup_mag_mean),
         }
+        if bool(force_full_eval):
+            stats["force_full_eval"] = 1.0
         if use_handback and hb_cand_tier is not None:
             best_tier_u = hb_cand_tier[best_idx]
             best_exec_u = cand_exec_len[ar_b, best_idx]
