@@ -81,21 +81,21 @@ const SPEC_BLOCKS: Block[] = [
         "单一共享策略网络通过共享通道编码器读取滚动的 CV、DV 与 MV 历史，经由时间记忆、跨通道交互与可变规模 CV–MV 配对推理，直接输出适配任意维度（4×2 至 48×20）的联合限幅控制增量 ΔMV。",
       ],
       [
-        "The published AIO M.2.30M.OmniPlan (30.4M) uses an 8-layer spatio-temporal backbone (d=384) with multi-lag pair memory (1–128 steps) and 3-step latent planning; our active AIO M.5 series scales the pure-neural design across 8M, 25M, and 60M parameters with zero PID, Smith predictor, QP/MPC, critic, or search at deployment.",
-        "公开版 AIO M.2.30M.OmniPlan（3040 万参数）采用 8 层时空主干（宽 384）、多滞后配对记忆（1–128 步）与 3 步隐空间协同；在研 AIO M.5 系列在 8M、25M 与 60M 三个规模上延续纯神经架构，部署态零 PID、零史密斯预估器、零 QP/MPC、零价值网络、零搜索。",
+        "The published AIO M.2.30M.OmniPlan (30.4M) uses an 8-layer spatio-temporal backbone (d=384) with multi-lag pair memory (1–128 steps) and 3-step latent planning; the current streamlined AIO M.5 generation trains 6M and 21M pure-neural architectures with zero PID, Smith predictor, QP/MPC, critic, or search at deployment.",
+        "公开版 AIO M.2.30M.OmniPlan（3040 万参数）采用 8 层时空主干（宽 384）、多滞后配对记忆（1–128 步）与 3 步隐空间协同；当前一代精简纯神经 AIO M.5 系列在 6M 与 21M 两个规模上训练，部署态零 PID、零史密斯预估器、零 QP/MPC、零价值网络、零搜索。",
       ],
     ],
   },
   {
-    h: ["4 · Training method (Hflash multi-branch simulation & distillation)", "4 · 训练方法（Hflash 多分叉模拟与自蒸馏）"],
+    h: ["4 · Training method (multi-stage warm-start, closed-loop adaptation & on-policy RL)", "4 · 训练方法（多阶段热启、闭环适应与在策略强化学习）"],
     items: [
       [
         "Published AIO M.2.30M.OmniPlan started with noisy causal-oracle demonstrations, closed-loop policy rollouts, and excitation data, then trained with closed-loop reinforcement learning over cloned simulation branches to lower control loss while keeping zero trips.",
         "公开版 AIO M.2.30M.OmniPlan 先通过含噪因果示范、策略闭环采样与激励数据热启，再在克隆分叉的闭环仿真轨迹上做强化学习，持续降低控制损失并保持零跳停。",
       ],
       [
-        "Active AIO M.5 training runs directly inside fast vectorized Hflash plant simulations: at decision points, the trainer forks multiple candidate joint actions from the same state, evaluates their real closed-loop trajectories (including short-horizon local rollouts under uncertainty when plant gain signs are unknown), and distills the better control moves back into the single pure-neural network. All training-time search and auxiliary value modules are removed at deployment.",
-        "在研 AIO M.5 直接在高速向量化的 Hflash 仿真中训练：在关键决策点，训练器从同一真实状态分叉出多组候选联合动作，评估各自的真实闭环轨迹（在装置增益方向未知时，也结合不确定条件下的短视距局部推演），再将更优的控制动作蒸馏回单一纯神经网络。所有训练期搜索与辅助价值模块在部署时全部移除。",
+        "Current AIO M.5 training runs inside fast vectorized Hflash plant simulations through three aligned stages: causal teacher warm-start, closed-loop adaptation under student rollouts, and teacher-free on-policy reinforcement learning to directly optimize multi-step control loss and safety. All training-time teachers and auxiliary value modules are removed at deployment.",
+        "当前 AIO M.5 在高速向量化 Hflash 仿真中依次经过三个衔接阶段：因果教师热启、策略闭环交互适应，以及去教师在策略强化学习，直接优化多步控制损失与安全性。全部训练期教师模型与辅助价值模块在部署时彻底移除。",
       ],
     ],
   },
@@ -239,8 +239,8 @@ export function Method() {
         </summary>
         <p className="mt-3 mb-3 max-w-[900px] text-[13px] leading-relaxed text-muted-foreground">
           {tr(
-            "Glossary: CV = controlled variable (temperature, level, pressure, composition); MV = manipulated variable; DV = measured disturbance; Dead time = delay before a valve move reaches a sensor; Hold = zero-move baseline (0 points on AIOGym Bench); Causal Oracle = ideal model-based reference using past data only (100 points); Self-distillation = training the single deployed network to match better moves found by multi-branch simulation during training.",
-            "术语说明：CV = 被控量（温度、液位、压力、成分等）；MV = 操纵量；DV = 可测上游扰动；纯滞后 = 阀门动作后传感器开始反应的延迟时间；Hold = 阀门不动的基线（AIOGym Bench 0 分）；因果 Oracle = 仅用历史信息的理想参考控制器（100 分）；自蒸馏 = 训练期用多分叉仿真找出更优动作，再教给部署时单独运行的纯神经网络。",
+            "Glossary: CV = controlled variable (temperature, level, pressure, composition); MV = manipulated variable; DV = measured disturbance; Dead time = delay before a valve move reaches a sensor; Hold = zero-move baseline (0 points on AIOGym Bench); Causal Oracle = ideal model-based reference using past data only (100 points); Multi-stage training = causal teacher warm-start followed by closed-loop adaptation and teacher-free on-policy RL inside Hflash, with all training-only modules removed at deployment.",
+            "术语说明：CV = 被控量（温度、液位、压力、成分等）；MV = 操纵量；DV = 可测上游扰动；纯滞后 = 阀门动作后传感器开始反应的延迟时间；Hold = 阀门不动的基线（AIOGym Bench 0 分）；因果 Oracle = 仅用历史信息的理想参考控制器（100 分）；多阶段训练 = 在 Hflash 中依次进行因果教师热启、闭环交互适应与去教师在策略强化学习，部署时移除全部仅训练模块。",
           )}
         </p>
         <div className="grid gap-3 lg:grid-cols-2">

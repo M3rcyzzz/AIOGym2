@@ -606,15 +606,17 @@ def test_issue_554_manifest_identity_gate_positive_locked_and_negative_rejection
 
 
 def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
-    """#554: site_progress_notes.json train_labels matches active flagship `aio-m461m-hflash100-g4-main`
-    using TrainBars.tsx's exact longest-prefix selection logic, with bilingual ZH/EN completeness."""
+    """Verify site_progress_notes.json train_labels, active streamlined M.5 labels, demoted earlier runs,
+    bilingual EN/ZH completeness, strict RFC-8259 progress.json build, and zero internal leaks."""
     import re
     from pathlib import Path
-    from experiments.shared_rl_view import site_i18n
+    from experiments.shared_rl_view import site_i18n, site_progress as sp
 
     repo_root = Path(__file__).resolve().parents[1]
     notes_path = repo_root / "experiments" / "shared_rl_view" / "site_progress_notes.json"
     tsx_path = repo_root / "monitoring" / "research-site" / "src" / "sections" / "TrainBars.tsx"
+    method_path = repo_root / "monitoring" / "research-site" / "src" / "sections" / "Method.tsx"
+    diagram_path = repo_root / "monitoring" / "research-site" / "src" / "sections" / "SeqDiagram.tsx"
     notes = json.loads(notes_path.read_text(encoding="utf-8"))
     tsx_src = tsx_path.read_text(encoding="utf-8")
 
@@ -629,67 +631,81 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
         return hits[0] if hits else None
 
     labels = notes["train_labels"]
-    # Newest V4.3 prefixes are prepended before earlier prefix entries
+    # Most-specific active streamlined M.5 prefixes come first
     assert [l["prefix"] for l in labels[:3]] == [
-        "m5_search_v43_large61m",
-        "AIO-M.5.25M.V43",
-        "AIO-M.5.8M.V43",
+        "m5_v51_medium21m",
+        "AIO-M.5.21M.V51",
+        "AIO-M.5.6M.V51",
     ]
 
-    # Active 3-scale M.5 runs match longest-prefix entries with clean readable labels (show=True)
+    # Active streamlined M.5 runs match longest-prefix entries with exact EN/ZH labels (show=True)
     for active_name, expected_en, expected_zh in (
-        ("m5_search_v43_large61m_s5001", "AIO M.5.61M (61M · Blackwell G4 · active)", "AIO M.5.61M（6100 万参数 · Blackwell G4 · 训练中）"),
-        ("AIO-M.5.25M.V43-Medium-s5001", "AIO M.5.25M (25M · RTX 5090 · active)", "AIO M.5.25M（2500 万参数 · RTX 5090 · 训练中）"),
-        ("AIO-M.5.8M.V43-Small-s5001", "AIO M.5.8M (8M · RTX 4090 · active)", "AIO M.5.8M（800 万参数 · RTX 4090 · 训练中）"),
-        ("AIO-M.5.25M.V42-Medium-s5001", "AIO M.5.25M (25M · RTX 5090 · active)", "AIO M.5.25M（2500 万参数 · RTX 5090 · 训练中）"),
-        ("m5_search_v41_large60m_s5001", "AIO M.5.60M (60M · Blackwell G4 · earlier run)", "AIO M.5.60M（6000 万参数 · Blackwell G4 · 前序轮次）"),
-        ("AIO-M.5.8M.V42-Small-s5001", "AIO M.5.8M (8M · RTX 4090 · earlier run)", "AIO M.5.8M（800 万参数 · RTX 4090 · 前序轮次）"),
-        ("AIO-M.5.25M.V41-Medium-s5001", "AIO M.5.25M (25M · earlier run)", "AIO M.5.25M（25M · 前序轮次）"),
-        ("AIO-M.5.8M.V41-Small-s5001", "AIO M.5.8M (8M · earlier run)", "AIO M.5.8M（8M · 前序轮次）"),
-        ("m5_search_v4_large60m_s5001", "AIO M.5.60M (60M · Blackwell GPU · earlier run)", "AIO M.5.60M（60M · Blackwell GPU · 早期轮次）"),
-        ("AIO-M.5.25M.V4-Medium-s5001", "AIO M.5.25M (25M · RTX 5090 · earlier run)", "AIO M.5.25M（25M · RTX 5090 · 早期轮次）"),
-        ("AIO-M.5.8M.V4-Small-s5001", "AIO M.5.8M (8M · RTX 4090 · earlier run)", "AIO M.5.8M（8M · RTX 4090 · 早期轮次）"),
-        ("m5_search_v3_large60m_s5001", "AIO M.5.60M (60M · Blackwell GPU)", "AIO M.5.60M"),
-        ("m5_search_v2_large60m_s5001", "AIO M.5.60M", "AIO M.5.60M"),
-        ("AIO-M.5.25M.SearchDistill-V2-Medium-s5001", "AIO M.5.25M", "AIO M.5.25M"),
-        ("AIO-M.5.8M.SearchDistill-V2-Small-s5001", "AIO M.5.8M", "AIO M.5.8M"),
+        ("m5_v51_medium21m_s5001", "AIO M.5.21M (21M, flagship)", "AIO M.5.21M（2100 万参数 · 旗舰）"),
+        ("AIO-M.5.21M.V51-Medium-s5001", "AIO M.5.21M (21M)", "AIO M.5.21M（2100 万参数）"),
+        ("AIO-M.5.6M.V51-Small-s5001", "AIO M.5.6M (6M)", "AIO M.5.6M（600 万参数）"),
     ):
         hit_active = label_hit(active_name, labels)
         assert hit_active is not None
         assert hit_active.get("show") is True
-        assert expected_en in hit_active["en"]
-        assert expected_zh in hit_active["zh"]
+        assert hit_active["en"] == expected_en
+        assert hit_active["zh"] == expected_zh
 
-    # Ensure active run labels are distinct from earlier run labels in both EN and ZH
-    assert len({
-        label_hit(n, labels)["en"]
-        for n in ("m5_search_v43_large61m_s5001", "m5_search_v41_large60m_s5001", "m5_search_v4_large60m_s5001")
-    }) == 3
-    assert len({
-        label_hit(n, labels)["zh"]
-        for n in ("m5_search_v43_large61m_s5001", "m5_search_v41_large60m_s5001", "m5_search_v4_large60m_s5001")
-    }) == 3
-    for active_n, earlier_n in (
-        ("AIO-M.5.25M.V43-Medium-s5001", "AIO-M.5.25M.V41-Medium-s5001"),
-        ("AIO-M.5.25M.V42-Medium-s5001", "AIO-M.5.25M.V41-Medium-s5001"),
-        ("AIO-M.5.8M.V43-Small-s5001", "AIO-M.5.8M.V42-Small-s5001"),
-        ("AIO-M.5.8M.V43-Small-s5001", "AIO-M.5.8M.V41-Small-s5001"),
+    # Flagship 21M and parallel 21M worker labels stay distinct in both EN and ZH
+    assert label_hit("m5_v51_medium21m_s5001", labels)["en"] != label_hit("AIO-M.5.21M.V51-Medium-s5001", labels)["en"]
+    assert label_hit("m5_v51_medium21m_s5001", labels)["zh"] != label_hit("AIO-M.5.21M.V51-Medium-s5001", labels)["zh"]
+
+    # Retired earlier M.5 runs are cleanly marked as earlier run / 早期实验 (never active / 训练中),
+    # and 61M prefixes accurately display 61M (fixing earlier 60M typo)
+    for retired_m5, expected_en, expected_zh in (
+        ("m5_search_v43_large61m_s5001", "AIO M.5.61M (61M · earlier run)", "AIO M.5.61M（6100 万参数 · 早期实验）"),
+        ("AIO-M.5.61M-Large-s5001", "AIO M.5.61M (61M · earlier run)", "AIO M.5.61M（6100 万参数 · 早期实验）"),
+        ("aio-m5-61m-g4", "AIO M.5.61M (61M · earlier run)", "AIO M.5.61M（6100 万参数 · 早期实验）"),
+        ("AIO-M.5.25M.V43-Medium-s5001", "AIO M.5.25M (25M · earlier run)", "AIO M.5.25M（2500 万参数 · 早期实验）"),
+        ("AIO-M.5.25M.V42-Medium-s5001", "AIO M.5.25M (25M · earlier run)", "AIO M.5.25M（2500 万参数 · 早期实验）"),
+        ("AIO-M.5.8M.V5-Small-s5001", "AIO M.5.8M (8M · earlier run)", "AIO M.5.8M（800 万参数 · 早期实验）"),
+        ("AIO-M.5.8M.V43-Small-s5001", "AIO M.5.8M (8M · earlier run)", "AIO M.5.8M（800 万参数 · 早期实验）"),
+        ("AIO-M.5.8M.V43-Small-s5001-pre628", "AIO M.5.8M (8M · earlier run)", "AIO M.5.8M（800 万参数 · 早期实验）"),
+        ("AIO-M.5.8M.V42-Small-s5001", "AIO M.5.8M (8M · earlier run)", "AIO M.5.8M（800 万参数 · 早期实验）"),
+        ("m5_search_v41_large60m_s5001", "AIO M.5.60M (60M · earlier run)", "AIO M.5.60M（6000 万参数 · 早期实验）"),
+        ("AIO-M.5.25M.V41-Medium-s5001", "AIO M.5.25M (25M · earlier run)", "AIO M.5.25M（2500 万参数 · 早期实验）"),
+        ("AIO-M.5.8M.V41-Small-s5001", "AIO M.5.8M (8M · earlier run)", "AIO M.5.8M（800 万参数 · 早期实验）"),
+        ("m5_search_v4_large60m_s5001", "AIO M.5.60M (60M · earlier run)", "AIO M.5.60M（6000 万参数 · 早期实验）"),
+        ("AIO-M.5.25M.V4-Medium-s5001", "AIO M.5.25M (25M · earlier run)", "AIO M.5.25M（2500 万参数 · 早期实验）"),
+        ("AIO-M.5.8M.V4-Small-s5001", "AIO M.5.8M (8M · earlier run)", "AIO M.5.8M（800 万参数 · 早期实验）"),
+        ("m5_search_v3_large60m_s5001", "AIO M.5.60M (60M · earlier run)", "AIO M.5.60M（6000 万参数 · 早期实验）"),
+        ("m5_search_v2_large60m_s5001", "AIO M.5.60M (60M · earlier run)", "AIO M.5.60M（6000 万参数 · 早期实验）"),
+        ("AIO-M.5.25M.SearchDistill-V2-Medium-s5001", "AIO M.5.25M (25M · earlier run)", "AIO M.5.25M（2500 万参数 · 早期实验）"),
+        ("AIO-M.5.8M.SearchDistill-V2-Small-s5001", "AIO M.5.8M (8M · earlier run)", "AIO M.5.8M（800 万参数 · 早期实验）"),
     ):
-        assert label_hit(active_n, labels)["en"] != label_hit(earlier_n, labels)["en"]
-        assert label_hit(active_n, labels)["zh"] != label_hit(earlier_n, labels)["zh"]
+        hit_ret = label_hit(retired_m5, labels)
+        assert hit_ret is not None
+        assert hit_ret.get("show") is True
+        assert hit_ret["en"] == expected_en
+        assert hit_ret["zh"] == expected_zh
+        assert "active" not in hit_ret["en"].lower()
+        assert "训练中" not in hit_ret["zh"]
 
     # Retired M.4 runs match their prefixes and stay hidden (show=False)
     for retired_name in ("aio-m461m-hflash100-g4-main", "aio-m45-60m-g4-s871"):
         hit_old = label_hit(retired_name, labels)
         assert hit_old is not None and hit_old.get("show") is False
 
-    # Current public baseline remains AIO M.2.30M.OmniPlan and bilingual checks pass cleanly
+    # Current public baseline remains AIO M.2.30M.OmniPlan, notes timestamp is updated, and bilingual checks pass
+    assert notes["as_of"] == "2026-12-24T18:12+08:00"
     assert "AIO M.2.30M.OmniPlan" in notes["status"]["pill"]
     assert "AIO M.2.30M.OmniPlan" in notes["sim_rl"]["title"]
     assert site_i18n.missing_zh(notes, "site_progress_notes.json") == []
     assert site_i18n.missing_tr(repo_root / "monitoring" / "research-site" / "src") == []
 
-    # Public prose and visible train_labels keep zero internal hostnames, codenames, or PR/SHA tags
+    # Rebuilt progress.json passes strict RFC-8259 JSON, bilingual checks, and freshness with zero errors
+    progress = sp.build(remote={"runs": {}})
+    assert progress["notes_as_of"] == "2026-12-24T18:12+08:00"
+    assert not [p for p in progress["freshness"]["problems"] if p["level"] == "error"]
+    assert site_i18n.missing_zh(progress, "progress.json") == []
+    json.dumps(progress, ensure_ascii=False, allow_nan=False)
+
+    # Public prose, visible train_labels, and Method/SeqDiagram UI copy keep zero internal hostnames,
+    # run tags, jargon, PR numbers, or commit SHAs (Chapter V compliance)
     visible_labels = [{"en": l["en"], "zh": l["zh"]} for l in labels]
     public_prose = json.dumps(
         {
@@ -698,16 +714,21 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
         },
         ensure_ascii=False,
     )
-    for forbidden in (
-        "guomao", "baolong", "aio52", "g4-main",
-        "V41", "V42", "V43", "V4.1", "V4.2", "V4.3",
-        "Branch W", "Branch R", "Branch P",
-        "SearchDistill", "HoldSplit", "PR-5", "PR #",
-        "screen384", "full720", "full_720", "m5_search_",
-    ):
-        assert forbidden not in public_prose, f"Internal tag {forbidden!r} leaked into public prose"
+    frontend_prose = method_path.read_text(encoding="utf-8") + "\n" + diagram_path.read_text(encoding="utf-8")
+    for label_scope, text in (("public_prose", public_prose), ("frontend_method_diagram", frontend_prose)):
+        for forbidden in (
+            "guomao", "baolong", "aio52", "colab", "g4-main",
+            "V51", "V5", "V41", "V42", "V43", "V4.1", "V4.2", "V4.3",
+            "Branch W", "Branch R", "Branch P",
+            "SearchDistill", "HoldSplit", "PR-5", "PR #",
+            "s5001", "pre628", "flywheel", "dev-screen",
+            "RunningStandardize", "ROLE_OUTER_PI_SP", "amp_brake", "clean_readout",
+            "screen384", "full720", "full_720", "m5_search_", "m5_v51_",
+        ):
+            assert forbidden not in text, f"Internal tag {forbidden!r} leaked into {label_scope}"
     assert not re.search(r"#\d{2,}", public_prose), "PR/issue number leaked into public prose"
     assert not re.search(r"\b[0-9a-f]{7,40}\b", public_prose), "Commit SHA leaked into public prose"
+
 
 
 
