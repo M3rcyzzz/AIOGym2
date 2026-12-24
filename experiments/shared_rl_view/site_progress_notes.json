@@ -108,6 +108,48 @@
       "show": true
     },
     {
+      "prefix": "m6_flagship250m",
+      "en": "AIO M.6.250M (250M, flagship)",
+      "zh": "AIO M.6.250M（2.5 亿参数 · 旗舰）",
+      "show": true
+    },
+    {
+      "prefix": "m6_flagship",
+      "en": "AIO M.6.250M (250M, flagship)",
+      "zh": "AIO M.6.250M（2.5 亿参数 · 旗舰）",
+      "show": true
+    },
+    {
+      "prefix": "m6_large39m",
+      "en": "AIO M.6.39M (39M, flagship)",
+      "zh": "AIO M.6.39M（3900 万参数 · 旗舰）",
+      "show": true
+    },
+    {
+      "prefix": "m6_large",
+      "en": "AIO M.6.39M (39M, flagship)",
+      "zh": "AIO M.6.39M（3900 万参数 · 旗舰）",
+      "show": true
+    },
+    {
+      "prefix": "m6_xl56m",
+      "en": "AIO M.6.56M (56M, flagship)",
+      "zh": "AIO M.6.56M（5600 万参数 · 旗舰）",
+      "show": true
+    },
+    {
+      "prefix": "m6_base26m",
+      "en": "AIO M.6.26M (26M)",
+      "zh": "AIO M.6.26M（2600 万参数）",
+      "show": true
+    },
+    {
+      "prefix": "m6_small",
+      "en": "AIO M.6.7M (7M)",
+      "zh": "AIO M.6.7M（700 万参数）",
+      "show": true
+    },
+    {
       "prefix": "m5_search_v43_large61m",
       "en": "AIO M.5.61M (61M · earlier run)",
       "zh": "AIO M.5.61M（6100 万参数 · 早期实验）",

@@ -1,0 +1,467 @@
+"""Unit tests for AIO M.6 telemetry, auto-discovery, canonical labels, capped [-100, 120] DEV curves, and site recognition."""
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+from experiments.shared_rl_view import site_i18n
+from monitoring import train_status as ts
+
+
+def _capped_suite_score(unit_losses, hold_losses, oracle_losses, tau_floor):
+    """Independent reference calculation of bounded [-100, 120] per-unit DEV score."""
+    denom_f = max(float(tau_floor or 1e-9), 1e-9)
+    vals = []
+    for j, h, o in zip(unit_losses, hold_losses, oracle_losses):
+        raw = 100.0 * (float(h) - float(j)) / max(float(h) - float(o), denom_f)
+        shaped = raw if raw >= 0.0 else -100.0 * math.tanh(-raw / 100.0)
+        vals.append(max(-100.0, min(120.0, shaped)))
+    return round(sum(vals) / float(len(vals)), 4)
+
+
+def _build_full720_test_losses_and_expected():
+    """Construct realistic per-unit full_720 losses testing +120 positive capping and negative floor."""
+    refs = ts._load_dev_bench_refs()
+    assert refs is not None and "full_720" in refs["modes"]
+    sref = refs["modes"]["full_720"]["suites"]["dev-linear-12x5"]
+    hold = sref["hold_losses"]
+    oracle = sref["oracle_losses"]
+    tau_floor = sref["tau_floor"]
+    n = len(hold)
+    assert n == len(oracle) and n >= 4
+
+    # Unit 0: huge super-oracle outlier -> raw score >> +120, MUST cap at +120.0
+    # Unit 1: worse than Hold -> negative score smoothed into [-100, 0)
+    # Unit 2..n-1: halfway between Hold and Oracle (~50.0)
+    unit_losses = []
+    for idx in range(n):
+        h, o = float(hold[idx]), float(oracle[idx])
+        gap = max(h - o, float(tau_floor))
+        if idx == 0:
+            unit_losses.append(o - 5.0 * gap)  # raw score ~ +600 -> capped at +120
+        elif idx == 1:
+            unit_losses.append(h + 2.0 * gap)  # raw score ~ -200 -> smooth_neg_floor(-200)
+        else:
+            unit_losses.append(0.5 * (h + o))
+
+    expected_capped = round(_capped_suite_score(unit_losses, hold, oracle, tau_floor), 2)
+
+    # Confirm the outlier unit really would inflate an uncapped average well above expected_capped
+    raw_uncapped_vals = []
+    for j, h, o in zip(unit_losses, hold, oracle):
+        raw = 100.0 * (float(h) - float(j)) / max(float(h) - float(o), float(tau_floor))
+        raw_uncapped_vals.append(raw if raw >= 0.0 else -100.0 * math.tanh(-raw / 100.0))
+    uncapped_mean = round(sum(raw_uncapped_vals) / float(n), 2)
+    assert uncapped_mean > expected_capped + 15.0
+
+    report = {
+        "config": {"steps": 720, "n_scale": 1.0},
+        "suites": {
+            "dev-linear-12x5": {
+                "full_window_label": "full_720",
+                "units": [
+                    {"windows": {"full_720": {"slot": "full", "scored_loss": v}}}
+                    for v in unit_losses
+                ],
+            }
+        },
+    }
+    unit_payload = {
+        "steps": 720,
+        "n_scale": 1.0,
+        "suites": {"dev-linear-12x5": unit_losses},
+    }
+    return report, unit_payload, expected_capped, uncapped_mean
+
+
+def test_m6_command_detection_cfg_get_and_canonical_labels():
+    assert "scripts.train_m6" in ts.TRAIN_MODULES
+    assert "aio.m6.trainer" in ts.TRAIN_MODULES
+
+    # Process / CLI detection
+    for cmd in (
+        ["python3", "scripts/train_m6.py", "--out", "/content/runs/m6_large39m_s6001", "--iters", "360"],
+        ["python3", "/content/AIOGym2/scripts/train_m6_v2.py", "--size", "xl"],
+        r"D:\codebase\AIOGym2\.venv\Scripts\python.exe D:\codebase\AIOGym2\scripts\train_m6.py --out D:\runs\m6",
+        ["python3", "-u", "-m", "scripts.train_m6", "--iters", "500"],
+        ["python3", "-m", "aio.m6.trainer", "--size", "base"],
+        ["python3", "aio/m6/train.py", "--iters", "300"],
+        ["python3", "aio/m6/trainer.py", "--iters", "300"],
+        ["python3", "run_m6_flagship.py", "--iters", "300"],
+    ):
+        assert ts._is_train_cmd(cmd) is True
+        if "run_m6_" not in " ".join(cmd if isinstance(cmd, list) else [cmd]):
+            assert ts._is_m6_cmd(cmd) is True
+
+    # Non-M.6 commands stay cleanly separated
+    assert ts._is_m6_cmd(["python3", "scripts/train_m5.py", "--iters", "400"]) is False
+    assert ts._is_m6_cmd(["python3", "-m", "scripts.train_m5_v5", "--v5-flagship"]) is False
+    assert ts._is_train_cmd(["python3", "-m", "aio.m4.bench_suite", "eval-hflash"]) is False
+    assert ts._is_m6_cmd(["python3", "-m", "aio.m4.bench_suite", "eval-hflash"]) is False
+
+    # `_cfg_get` reads nested `m6_cfg` alongside `train_cfg` and `m5_cfg`
+    nested_cfg = {"m6_cfg": {"size": "large", "d_model": 512}, "train_cfg": {"seed": 6001, "iters": 400}}
+    assert ts._cfg_get(nested_cfg, "size") == "large"
+    assert ts._cfg_get(nested_cfg, "d_model") == 512
+    assert ts._cfg_get(nested_cfg, "seed") == 6001
+    assert ts._cfg_get(nested_cfg, "iters") == 400
+
+    # `_is_m6_run` detection via cmd, config (`m6_cfg`, `trainer`, `model_name`), ledger, and dir name
+    assert ts._is_m6_run("m6_large39m_s6001") is True
+    assert ts._is_m6_run("m6-small-s6001") is True
+    assert ts._is_m6_run("AIO-M.6.39M-s6001") is True
+    assert ts._is_m6_run("aio-m6-56m-s6002") is True
+    assert ts._is_m6_run("custom_dir", config={"m6_cfg": {"size": "large"}}) is True
+    assert ts._is_m6_run("custom_dir", config={"trainer": "m6_v1"}) is True
+    assert ts._is_m6_run("custom_dir", config={"model_name": "AIO M.6.39M"}) is True
+    assert ts._is_m6_run("custom_dir", ledger={"schema": "aio-m6-v1"}) is True
+    assert ts._is_m6_run("custom_dir", cmd=["python3", "-m", "scripts.train_m6"]) is True
+
+    # Existing M.5 runs MUST NOT be misclassified as M.6
+    assert ts._is_m6_run("m5_v51_medium21m_s5001") is False
+    assert ts._is_m6_run("AIO-M.5.21M.V51-Medium-s5001", config={"trainer": "m5_v5_stage1_dagger"}) is False
+    assert ts._is_m5_run("m5_v51_medium21m_s5001") is True
+
+    # Canonical `_parse_m6_label` across dir names, size presets, params, model_name, and CLI flags
+    cases = [
+        ("m6_flagship250m_s6001", {}, "AIO M.6.250M · seed 6001", "AIO M.6.250M · 种子 6001"),
+        ("m6_flagship_s6001", {}, "AIO M.6.250M · seed 6001", "AIO M.6.250M · 种子 6001"),
+        ("m6_large39m_s6001", {}, "AIO M.6.39M · seed 6001", "AIO M.6.39M · 种子 6001"),
+        ("m6_xl56m_s6002", {}, "AIO M.6.56M · seed 6002", "AIO M.6.56M · 种子 6002"),
+        ("m6_base26m_s6003", {}, "AIO M.6.26M · seed 6003", "AIO M.6.26M · 种子 6003"),
+        ("m6_small_s6004", {}, "AIO M.6.7M · seed 6004", "AIO M.6.7M · 种子 6004"),
+        ("m6_large_s6001", {}, "AIO M.6.39M · seed 6001", "AIO M.6.39M · 种子 6001"),
+        ("m6_base_s6001", {}, "AIO M.6.26M · seed 6001", "AIO M.6.26M · 种子 6001"),
+        ("m6_xl_s6001", {}, "AIO M.6.56M · seed 6001", "AIO M.6.56M · 种子 6001"),
+        ("AIO-M.6.39M-s6001", {}, "AIO M.6.39M · seed 6001", "AIO M.6.39M · 种子 6001"),
+        ("m6_large39m", {}, "AIO M.6.39M", "AIO M.6.39M"),
+        ("m6_exp", {}, "AIO M.6", "AIO M.6"),
+        (
+            "m6_custom_run",
+            {"config": {"model_name": "AIO M.6.39M", "seed": 6001}},
+            "AIO M.6.39M · seed 6001",
+            "AIO M.6.39M · 种子 6001",
+        ),
+        (
+            "m6_custom_run",
+            {"config": {"model_name": "AIO M.6.56M.PureNeural", "m6_cfg": {"size": "xl"}, "train_cfg": {"seed": 6005}}},
+            "AIO M.6.56M · seed 6005",
+            "AIO M.6.56M · 种子 6005",
+        ),
+        (
+            "m6_custom_run",
+            {"config": {"params": 39_453_227, "m6_cfg": {"size": "large"}, "train_cfg": {"seed": 6001}}},
+            "AIO M.6.39M · seed 6001",
+            "AIO M.6.39M · 种子 6001",
+        ),
+        (
+            "m6_custom_run",
+            {"config": {"params": 7_021_739, "seed": 6009}},
+            "AIO M.6.7M · seed 6009",
+            "AIO M.6.7M · 种子 6009",
+        ),
+        (
+            "m6_custom_run",
+            {"cmd": ["python3", "-m", "scripts.train_m6", "--size", "large", "--seed", "6001"]},
+            "AIO M.6.39M · seed 6001",
+            "AIO M.6.39M · 种子 6001",
+        ),
+    ]
+    for run_name, kw, exp_en, exp_zh in cases:
+        en, zh = ts._parse_m6_label(run_name, **kw)
+        assert en == exp_en, f"{run_name} {kw}: {en!r} != {exp_en!r}"
+        assert zh == exp_zh, f"{run_name} {kw}: {zh!r} != {exp_zh!r}"
+
+
+def test_m6_capped_full720_scoring_eval_curve_and_log_fallback(tmp_path):
+    report, unit_payload, expected_capped, uncapped_mean = _build_full720_test_losses_and_expected()
+
+    # Direct per-unit scoring helper matches independent [-100, 120] reference calculation
+    assert ts._score_dev_report_per_unit_stdlib(report) == expected_capped
+    assert ts._score_unit_losses_payload_stdlib(unit_payload, mode="full_720") == expected_capped
+
+    rd = tmp_path / "m6_large39m_s6001"
+    rd.mkdir()
+
+    # Step 100 in eval_history.jsonl has a stale uncapped scalar, plus step 200 uses compact unit_scored_losses
+    (rd / "eval_history.jsonl").write_text(
+        json.dumps({
+            "step": 100,
+            "eval_mode": "full_720",
+            "bench_score": uncapped_mean,
+            "safe_pct": 98.5,
+            "mean_loss": 12.4,
+        }) + "\n"
+        + json.dumps({
+            "step": 200,
+            "eval_mode": "full_720",
+            "bench_score": uncapped_mean,
+            "safe_pct": 99.2,
+            "unit_scored_losses": unit_payload,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    # Full-720 checkpoint JSON at step 100 carries full `report` -> MUST override stale uncapped scalar with capped score
+    (rd / "eval_full_720_step100.json").write_text(
+        json.dumps({
+            "step": 100,
+            "dev_eval": {
+                "eval_mode": "full_720",
+                "steps": 720,
+                "n_scale": 1.0,
+                "bench_score": uncapped_mean,
+                "safe_pct": 98.5,
+            },
+            "report": report,
+        }),
+        encoding="utf-8",
+    )
+    # Log fallback parses `[m6 dev-screen @ step ...]` lines cleanly
+    (rd / "train.log").write_text(
+        "[m6 dev-screen @ step 25] dev_screen_score=-1.4500 (steps=384, n_scale=0.5) loss=8.200 in_band=61.0% safe=97.5%\n"
+        "[m6 dev-screen @ step 50] score=24.5/100 safe=99.0% (loss=14.2)\n",
+        encoding="utf-8",
+    )
+
+    curve = ts._read_m5_eval_curve_from_dir(rd)
+    assert [(p["step"], p["mode"]) for p in curve] == [
+        (25, "screen"),
+        (50, "screen"),
+        (100, "full_720"),
+        (200, "full_720"),
+    ]
+    assert curve[0]["dev_score"] == -1.45 and curve[0]["safe_pct"] == 97.5
+    assert curve[1]["bench_score"] == 24.5 and curve[1]["safe_pct"] == 99.0 and curve[1]["mean_loss"] == 14.2
+    assert curve[2]["bench_score"] == expected_capped and curve[2]["bench_score"] != uncapped_mean
+    assert curve[3]["bench_score"] == expected_capped and curve[3]["safe_pct"] == 99.2
+    assert ts.eval_summary(rd) is None  # Pure-DEV never masquerades as frozen 8-track Bench
+    json.dumps(curve, allow_nan=False)
+
+
+def test_m6_auto_discovery_across_colab_worker_and_local_collect(tmp_path, monkeypatch):
+    now = 1_798_300_000.0
+    start_t = now - 2400.0
+    seen_t = now - 15.0
+    report, unit_payload, expected_capped, uncapped_mean = _build_full720_test_losses_and_expected()
+
+    def _populate_m6_dir(run_dir: Path):
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "config.json").write_text(
+            json.dumps({
+                "trainer": "m6",
+                "params": 39_453_227,
+                "m6_cfg": {"size": "large", "d_ch": 640},
+                "train_cfg": {"iters": 360, "seed": 6001},
+            }),
+            encoding="utf-8",
+        )
+        # Include M.5-style metric keys (`mean_raw_op`, `aux_sign_acc`, `step_timers`) to ensure M.6 still wins as trainer="m6"
+        metric_lines = []
+        for st in range(1, 101):
+            metric_lines.append(json.dumps({
+                "step": st,
+                "iter": st,
+                "mean_raw_op": round(190.0 - 0.5 * st, 3),
+                "loss_total": round(1.5 / (1.0 + 0.02 * st), 4),
+                "trip_rate": 0.01,
+                "aux_sign_acc": round(0.55 + 0.003 * st, 4),
+                "kl_ema": 0.015,
+                "grad_norm": 1.1,
+                "step_timers": {"t_rollout_s": 12.0, "t_update_s": 8.0, "t_eval_s": 95.0 if st == 100 else 0.0},
+                "elapsed_s": st * 20.0,
+            }))
+        mp = run_dir / "metrics.jsonl"
+        mp.write_text("\n".join(metric_lines) + "\n", encoding="utf-8")
+        os.utime(mp, (seen_t, seen_t))
+        (run_dir / "eval_history.jsonl").write_text(
+            json.dumps({
+                "step": 50,
+                "eval_mode": "screen",
+                "bench_score": 21.4,
+                "safe_pct": 99.5,
+                "mean_loss": 16.3,
+            }) + "\n"
+            + json.dumps({
+                "step": 100,
+                "eval_mode": "full_720",
+                "bench_score": uncapped_mean,
+                "safe_pct": 99.0,
+            }) + "\n",
+            encoding="utf-8",
+        )
+        (run_dir / "eval_full_720_step100.json").write_text(
+            json.dumps({
+                "step": 100,
+                "dev_eval": {"eval_mode": "full_720", "steps": 720, "n_scale": 1.0, "bench_score": uncapped_mean, "safe_pct": 99.0},
+                "report": report,
+            }),
+            encoding="utf-8",
+        )
+        (run_dir / "train.log").write_text(
+            "[m6 dev-screen @ step 25] score=11.2/100 safe=98.0% (loss=22.4)\n",
+            encoding="utf-8",
+        )
+
+    # 1. Colab G4 probe auto-discovers standalone `m6_large39m_s6001` (no job.json, no run.sh)
+    remote_root = tmp_path / "remote_runs"
+    _populate_m6_dir(remote_root / "m6_large39m_s6001")
+
+    c_script = ts._colab_probe_script(runs_roots=[str(remote_root)])
+    c_proc = subprocess.run([sys.executable, "-"], input=c_script, text=True, capture_output=True, check=True)
+    c_payload = ts.parse_colab_probe_output(c_proc.stdout)
+    assert len(c_payload["jobs"]) == 1
+    c_rec = dict(c_payload["jobs"][0], running=True, proc_started=start_t)
+    gpu_g4 = {
+        "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "util_pct": 95.0,
+        "mem_used_mb": 40960.0,
+        "mem_total_mb": 97887.0,
+        "power_w": 380.0,
+        "temp_c": 62.0,
+    }
+    c_item = ts._colab_run_status("aio-m6-g4-main", c_rec, gpu_g4, keep_h=24.0, now=now, hw_hint="G4")
+    assert c_item is not None
+    assert c_item["trainer"] == "m6"
+    assert c_item["state"] == "running"
+    assert c_item["rows"] == 100 and c_item["total"] == 360
+    assert c_item["t_row"] == 20.0
+    assert c_item["label"] == "AIO M.6.39M · seed 6001"
+    assert c_item["label_zh"] == "AIO M.6.39M · 种子 6001"
+    assert c_item["hardware"]["host_tier"] == "flagship_g4"
+    assert c_item["bench_score"] == expected_capped
+    assert c_item["bench_score_mode"] == "full_720"
+    assert c_item["safe_pct"] == 99.0
+    assert len(c_item["curves"]["train"]) == 100
+    assert [(e["step"], e["mode"]) for e in c_item["curves"]["eval"]] == [
+        (25, "screen"),
+        (50, "screen"),
+        (100, "full_720"),
+    ]
+    assert c_item["curves"]["eval"][0]["bench_score"] == 11.2
+    assert c_item["curves"]["eval"][1]["bench_score"] == 21.4
+    assert c_item["curves"]["eval"][2]["bench_score"] == expected_capped
+    assert site_i18n.missing_zh(c_item, "train-status.json") == []
+    json.dumps(c_item, allow_nan=False)
+
+    # 2. WSL/Linux worker probe auto-discovers standalone `m6_large39m_s6001` (no run.sh)
+    w_script = ts._worker_probe_script(runs_roots=[str(remote_root)])
+    w_proc = subprocess.run(["bash", "-s"], input=w_script, text=True, capture_output=True, check=True)
+    w_payload = json.loads(w_proc.stdout.strip().splitlines()[-1])
+    assert "scripts.train_m6" in w_payload["train_modules"]
+    assert "aio.m6.trainer" in w_payload["train_modules"]
+    w_by = {j["job"]: j for j in w_payload["jobs"]}
+    assert "m6_large39m_s6001" in w_by
+    w_rec = dict(w_by["m6_large39m_s6001"], running=True, proc_started=start_t)
+    w_item = ts._worker_run_status("guomao", w_rec, keep_h=24.0, now=now)
+    assert w_item is not None
+    assert w_item["trainer"] == "m6"
+    assert w_item["label"] == "AIO M.6.39M · seed 6001"
+    assert w_item["label_zh"] == "AIO M.6.39M · 种子 6001"
+    assert w_item["bench_score"] == expected_capped
+    assert w_item["bench_score_mode"] == "full_720"
+    assert len(w_item["curves"]["train"]) == 100
+    assert len(w_item["curves"]["eval"]) == 3
+    json.dumps(w_item, allow_nan=False)
+
+    # 3. Local `ts.collect` / `run_status`: M.6 gets `trainer="m6"` while sibling M.5 keeps `trainer="m5"`
+    local_root = tmp_path / "colab_runs"
+    m6_job = local_root / "m6_large39m_s6001"
+    _populate_m6_dir(m6_job / "run")
+    (m6_job / "job.json").write_text(
+        json.dumps({
+            "name": "m6_large39m_s6001",
+            "gpu": "G4",
+            "cmd": ["python3", "scripts/train_m6.py", "--out", "{run}", "--iters", "360", "--seed", "6001"],
+            "starts": [{"time": start_t, "gpu": "G4"}],
+        }),
+        encoding="utf-8",
+    )
+    # Also test compact unit_scored_losses path directly in eval_full_720_step200.json
+    (m6_job / "run" / "eval_full_720_step200.json").write_text(
+        json.dumps({
+            "step": 100,
+            "eval_mode": "full_720",
+            "safe_pct": 99.0,
+            "unit_scored_losses": unit_payload,
+        }),
+        encoding="utf-8",
+    )
+
+    m5_job = local_root / "m5_v51_medium21m_s5001"
+    (m5_job / "run").mkdir(parents=True)
+    (m5_job / "job.json").write_text(
+        json.dumps({
+            "name": "m5_v51_medium21m_s5001",
+            "cmd": ["python3", "scripts/train_m5_v5.py", "--v5-flagship", "--out", "{run}"],
+            "starts": [{"time": start_t}],
+        }),
+        encoding="utf-8",
+    )
+    (m5_job / "run" / "config.json").write_text(
+        json.dumps({"model_name": "AIO M.5.21M.PureNeural", "m5_cfg": {"size": "medium"}, "train_cfg": {"seed": 5001}}),
+        encoding="utf-8",
+    )
+    m5_mp = m5_job / "run" / "metrics.jsonl"
+    m5_mp.write_text(json.dumps({"step": 10, "step_s": 15.0, "loss_total": 0.4}) + "\n", encoding="utf-8")
+    os.utime(m5_mp, (seen_t, seen_t))
+
+    monkeypatch.setattr(ts, "ROOT", local_root)
+    collected = ts.collect(now=now)
+    by_name = {r["name"]: r for r in collected["runs"]}
+    assert set(by_name) == {"m6_large39m_s6001", "m5_v51_medium21m_s5001"}
+    assert by_name["m6_large39m_s6001"]["trainer"] == "m6"
+    assert by_name["m6_large39m_s6001"]["label"] == "AIO M.6.39M · seed 6001"
+    assert by_name["m6_large39m_s6001"]["label_zh"] == "AIO M.6.39M · 种子 6001"
+    assert by_name["m6_large39m_s6001"]["bench_score"] == expected_capped
+    assert by_name["m6_large39m_s6001"]["bench_score_mode"] == "full_720"
+    assert by_name["m5_v51_medium21m_s5001"]["trainer"] == "m5"
+    assert by_name["m5_v51_medium21m_s5001"]["label"] == "AIO M.5.21M · seed 5001"
+    json.dumps(collected, allow_nan=False)
+
+    # 4. Windows probe compiles cleanly with M.6 updates
+    compile(ts._windows_probe_py([r"D:\aiogym2-runs"]), "windows_probe_m6.py", "exec")
+
+
+def test_m6_research_site_recognition_and_train_labels():
+    repo_root = Path(__file__).resolve().parents[1]
+    notes_path = repo_root / "experiments" / "shared_rl_view" / "site_progress_notes.json"
+    bars_path = repo_root / "monitoring" / "research-site" / "src" / "sections" / "TrainBars.tsx"
+    curves_path = repo_root / "monitoring" / "research-site" / "src" / "sections" / "TrainCurves.tsx"
+
+    notes = json.loads(notes_path.read_text(encoding="utf-8"))
+    labels = notes["train_labels"]
+
+    def label_hit(name: str):
+        base = re.sub(r"^scr-", "", re.sub(r"[-_]s\d+$", "", name))
+        hits = [l for l in labels if base.startswith(re.sub(r"^scr-", "", l["prefix"]))]
+        hits.sort(key=lambda l: len(l["prefix"]), reverse=True)
+        return hits[0] if hits else None
+
+    for run_name, exp_en, exp_zh in (
+        ("m6_flagship250m_s6001", "AIO M.6.250M (250M, flagship)", "AIO M.6.250M（2.5 亿参数 · 旗舰）"),
+        ("m6_flagship_s6001", "AIO M.6.250M (250M, flagship)", "AIO M.6.250M（2.5 亿参数 · 旗舰）"),
+        ("m6_large39m_s6001", "AIO M.6.39M (39M, flagship)", "AIO M.6.39M（3900 万参数 · 旗舰）"),
+        ("m6_large_s6001", "AIO M.6.39M (39M, flagship)", "AIO M.6.39M（3900 万参数 · 旗舰）"),
+        ("m6_xl56m_s6001", "AIO M.6.56M (56M, flagship)", "AIO M.6.56M（5600 万参数 · 旗舰）"),
+        ("m6_base26m_s6001", "AIO M.6.26M (26M)", "AIO M.6.26M（2600 万参数）"),
+        ("m6_small_s6001", "AIO M.6.7M (7M)", "AIO M.6.7M（700 万参数）"),
+    ):
+        hit = label_hit(run_name)
+        assert hit is not None and hit.get("show") is True
+        assert hit["en"] == exp_en
+        assert hit["zh"] == exp_zh
+
+    assert site_i18n.missing_zh(notes, "site_progress_notes.json") == []
+    assert site_i18n.missing_tr(repo_root / "monitoring" / "research-site" / "src") == []
+
+    bars_src = bars_path.read_text(encoding="utf-8")
+    curves_src = curves_path.read_text(encoding="utf-8")
+    assert 'r.trainer === "m6"' in bars_src
+    assert "/^(?:m[56][_-]|aio[-_.]?m\\.?[56])/i" in bars_src
+    assert "export function isM5Run(" in bars_src
+    assert "export function isM6Run(" in bars_src
+    assert 'r.trainer === "m6"' in curves_src
+    assert "/^(?:m[56][_-]|aio[-_.]?m\\.?[56])/i" in curves_src

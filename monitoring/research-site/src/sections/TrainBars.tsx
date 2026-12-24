@@ -150,9 +150,19 @@ function displayLabelOf(r: TrainRun, labels: TrainLabel[] | undefined, tr: (en: 
 }
 
 const M5_NAME_RE = /^(?:m5[_-]|aio[-_.]?m\.?5)/i
+const M6_NAME_RE = /^(?:m6[_-]|aio[-_.]?m\.?6)/i
+const MODERN_NAME_RE = /^(?:m[56][_-]|aio[-_.]?m\.?[56])/i
 
 export function isM5Run(r: TrainRun): boolean {
   return r.trainer === "m5" || r.trainer === "m5_search" || M5_NAME_RE.test(r.name)
+}
+
+export function isM6Run(r: TrainRun): boolean {
+  return r.trainer === "m6" || M6_NAME_RE.test(r.name)
+}
+
+export function isModernRun(r: TrainRun): boolean {
+  return isM5Run(r) || isM6Run(r) || MODERN_NAME_RE.test(r.name)
 }
 
 export function TrainBars({ p }: { p: Progress | null }) {
@@ -161,14 +171,14 @@ export function TrainBars({ p }: { p: Progress | null }) {
   const now = useNow()
   const labels = p?.train_labels ?? undefined
   // Mercy 11-15: only the main runs while they run; finished, stopped and stale quiet runs stay off the progress bars.
-  // Flagship G4 and M.5 runs without an explicit train_labels hide entry auto-appear with zero maintenance.
+  // Flagship G4 and M.5 / M.6 runs without an explicit train_labels hide entry auto-appear with zero maintenance.
   const runs = (s?.runs ?? []).filter((r) => {
     const hit = labelHit(r.name, labels)
-    const isFlagshipOrM5 =
+    const isFlagshipOrModern =
       r.hardware?.host_tier === "flagship_g4" ||
       r.curves?.hardware?.host_tier === "flagship_g4" ||
-      isM5Run(r)
-    const autoShow = hit == null && isFlagshipOrM5
+      isModernRun(r)
+    const autoShow = hit == null && isFlagshipOrModern
     if (r.stale || (!autoShow && !labelHit(r.name, labels)?.show)) return false
     if (r.state === "running") return true
     return r.state === "quiet" && (r.host != null || (r.row_at != null && now - r.row_at < 3600))
