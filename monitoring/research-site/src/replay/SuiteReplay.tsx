@@ -1,5 +1,5 @@
 import * as React from "react"
-import { useLang, type Tr } from "@/lib/i18n"
+import { useLang, type Lang, type Tr } from "@/lib/i18n"
 import { useJSON } from "@/lib/data"
 import { fx, hhmm, number, short } from "@/lib/format"
 import { cleanEvents, currentEvent, eventLines, type ReplayEvent } from "./events"
@@ -44,6 +44,49 @@ const DAY = 86400
 /* held-out families (5e4ec9eb:docs/heldout.md): never trained, references PI and no action only; the literature columns (lit) also
    show the formula PI and the step-test DMC, on the scenario with the median formula-PI score */
 const HELD_OUT = ["boiler", "wo", "mma", "cryst"]
+
+function cleanReplayCaption(text: string, lang: Lang): string {
+  if (!text) return text
+  const s = text
+    .replace(/,\s*seed\s+[\d,]+/gi, "")
+    .replace(/，种子\s*[\d,]+/g, "")
+    .replace(/\b(TEP|BSM1)-v1\b/g, "$1")
+  if (lang === "zh") {
+    return s
+      .replace(/回放\s*synth-12x5\s*/g, "回放 12×5 合成线性装置")
+      .replace(/赛道\s*synth-12x5/g, "12×5 合成线性装置赛道")
+      .replace(/synth-12x5/g, "12×5 合成线性装置")
+      .replace(/回放\s*shift-12x5\s*/g, "回放 12×5 永久漂移装置")
+      .replace(/赛道\s*shift-12x5/g, "12×5 永久漂移装置赛道")
+      .replace(/shift-12x5/g, "12×5 永久漂移装置")
+      .replace(/回放\s*fault-12x5\s*/g, "回放 12×5 并发故障装置")
+      .replace(/赛道\s*fault-12x5/g, "12×5 并发故障装置赛道")
+      .replace(/fault-12x5/g, "12×5 并发故障装置")
+      .replace(/回放\s*mech-industrial\s*/g, "回放工业机理赛道")
+      .replace(/赛道\s*mech-industrial/g, "工业机理赛道")
+      .replace(/mech-industrial/g, "工业机理赛道")
+      .replace(/回放\s*mech-heldout\s*/g, "回放留出机理赛道")
+      .replace(/赛道\s*mech-heldout/g, "留出机理赛道")
+      .replace(/mech-heldout/g, "留出机理赛道")
+  }
+  return s
+    .replace(/from\s+synth-12x5\b/g, "on a 12×5 synthetic linear plant")
+    .replace(/suite\s+synth-12x5\b/g, "12×5 synthetic linear plant track")
+    .replace(/\bsynth-12x5\s+suite\b/g, "12×5 synthetic linear plant track")
+    .replace(/\bsynth-12x5\b/g, "12×5 synthetic linear plant")
+    .replace(/from\s+shift-12x5\b/g, "on a 12×5 permanent-drift plant")
+    .replace(/suite\s+shift-12x5\b/g, "12×5 permanent-drift plant track")
+    .replace(/\bshift-12x5\s+permanent-drift\s+suite\b/g, "12×5 permanent-drift plant track")
+    .replace(/\bshift-12x5\b/g, "12×5 permanent-drift plant")
+    .replace(/from\s+fault-12x5\b/g, "on a 12×5 concurrent-fault plant")
+    .replace(/\bfault-12x5\b/g, "12×5 concurrent-fault plant")
+    .replace(/from\s+mech-industrial\b/g, "from the industrial mechanistic track")
+    .replace(/suite\s+mech-industrial\b/g, "industrial mechanistic track")
+    .replace(/\bmech-industrial\b/g, "industrial mechanistic track")
+    .replace(/from\s+mech-heldout\b/g, "from the held-out mechanistic track")
+    .replace(/suite\s+mech-heldout\b/g, "held-out mechanistic track")
+    .replace(/\bmech-heldout\b/g, "held-out mechanistic track")
+}
 
 function clock(h: number, tr: Tr) {
   if (h <= 2 * DAY) return hhmm
@@ -137,7 +180,7 @@ export default function SuiteReplay({ plant, file }: { plant: string; file?: str
 }
 
 function SuiteView({ data }: { data: Data }) {
-  const { tr, pick } = useLang()
+  const { tr, pick, lang } = useLang()
   const sc = SCREENS[data.process] || ZOO[data.process]
   const evs = React.useMemo(() => cleanEvents(data.events), [data])
   const runs = React.useMemo(() => data.runs.map((r) => prepare(r, data)), [data])
@@ -229,7 +272,7 @@ function SuiteView({ data }: { data: Data }) {
           options={[{ value: "none", label: tr("None", "无") }, ...runs.filter((r) => r !== run).map((r) => ({ value: r.controller, label: pick(r, "label") }))]} />
         <StaleTags items={[run.stale, run.previous]} />
       </div>
-      {(pick(run, "note") || legacy) && <p className="text-sm text-muted-foreground">{[pick(run, "note"), legacy].filter(Boolean).join(tr(". ", "。"))}</p>}
+      {(pick(run, "note") || legacy) && <p className="text-sm text-muted-foreground">{[cleanReplayCaption(pick(run, "note"), lang), legacy].filter(Boolean).join(tr(". ", "。"))}</p>}
       <SummaryChips items={run.h5_score != null ? [
         { text: tr(`AIOGym Bench ${run.h5_score.toFixed(1)}`, `AIOGym Bench ${run.h5_score.toFixed(1)}`), tone: run.h5_score >= 50 ? "ok" : "warn", strong: true },
         ...(run.mean_loss != null ? [{ text: `${tr("Loss", "控制代价")} ${run.mean_loss.toFixed(3)}` }] : []),
@@ -282,7 +325,7 @@ function SuiteView({ data }: { data: Data }) {
         : data.process === "net" ? tr("Every controller runs the same test scenario and events: one whose static-model MPC score is near the test-set median.", "所有控制器跑同一个测试场景和事件：静态模型MPC 成绩接近测试集中位数的那个。")
         : HELD_OUT.includes(data.process) || data.process === "proc2" || data.process === "mimo" ? tr("Every controller runs the same test scenario and events: the one with the median static-model MPC score.", "所有控制器跑同一个测试场景和事件：取静态模型MPC 成绩居中的那个。")
         : data.process === "proc" ? tr("Every controller runs the same test scenario and events: the one with the median static-model MPC score.", "所有控制器跑同一个测试场景和事件：取静态模型MPC 成绩居中的那个。")
-        : tr("Every controller runs the same test scenario and events: the one with the median static-model MPC score.", "所有控制器跑同一个测试场景和事件：取静态模型MPC 成绩居中的那个。")} full={pick(data, "footnote") || undefined} />
+        : tr("Every controller runs the same test scenario and events: the one with the median static-model MPC score.", "所有控制器跑同一个测试场景和事件：取静态模型MPC 成绩居中的那个。")} full={pick(data, "footnote") ? cleanReplayCaption(pick(data, "footnote"), lang) : undefined} />
     </div>
   )
 }

@@ -696,27 +696,44 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
 
     # Current public baseline remains AIO M.2.30M.OmniPlan, active flagship is AIO M.6.250M,
     # notes timestamp is updated, and bilingual checks pass
-    assert notes["as_of"] == "2026-12-24T23:50+08:00"
+    assert notes["as_of"] == "2026-12-25T06:20+08:00"
     assert "AIO M.2.30M.OmniPlan" in notes["status"]["pill"]
     assert "AIO M.6.250M" in notes["status"]["pill"]
     assert "AIO M.2.30M.OmniPlan" in notes["sim_rl"]["title"]
     assert "AIO M.6.250M" in notes["sim_rl"]["title"]
-    assert notes["timeline"][0]["date"] == "2026-12-24 23:46"
+    assert notes["timeline"][0]["date"] == "2026-12-25 06:20"
     assert "AIO M.6.250M" in notes["timeline"][0]["text"]
     assert "AIO M.6.250M" in notes["timeline"][0]["text_zh"]
-    hit_m6 = label_hit("m6_flagship250m_s6001", labels)
-    assert hit_m6 is not None and hit_m6.get("show") is True
-    assert hit_m6["en"] == "AIO M.6.250M (250M, flagship)"
-    assert hit_m6["zh"] == "AIO M.6.250M（2.5 亿参数 · 旗舰）"
+    for m6_name in ("m6_flagship250m_s6001", "m6_flagship250m_v2_s6001"):
+        hit_m6 = label_hit(m6_name, labels)
+        assert hit_m6 is not None and hit_m6.get("show") is True
+        assert hit_m6["en"] == "AIO M.6.250M (250M, flagship)"
+        assert hit_m6["zh"] == "AIO M.6.250M（2.5 亿参数 · 旗舰）"
     assert site_i18n.missing_zh(notes, "site_progress_notes.json") == []
     assert site_i18n.missing_tr(repo_root / "monitoring" / "research-site" / "src") == []
 
     # Rebuilt progress.json passes strict RFC-8259 JSON, bilingual checks, and freshness with zero errors
     progress = sp.build(remote={"runs": {}})
-    assert progress["notes_as_of"] == "2026-12-24T23:50+08:00"
+    assert progress["notes_as_of"] == "2026-12-25T06:20+08:00"
     assert not [p for p in progress["freshness"]["problems"] if p["level"] == "error"]
     assert site_i18n.missing_zh(progress, "progress.json") == []
     json.dumps(progress, ensure_ascii=False, allow_nan=False)
+
+    # ZH 8-track summary & held-out mechanistic table cells are fully localized via v_zh
+    summary_table = next(t for t in notes["tables"] if t.get("group") == "summary")
+    summary_zh_cells = " | ".join(
+        cell for row in summary_table["rows"] for cell in (row.get("v_zh") or row["v"])
+    )
+    for en_only in ("held-out uses loss", "loss 15.00", "loss 2.56", "0 trips"):
+        assert en_only not in summary_zh_cells
+    for zh_expected in ("留出赛道报损失", "损失 15.00", "损失 2.56", "0 跳停"):
+        assert zh_expected in summary_zh_cells
+
+    # Section 02 architecture diagram reflects active AIO M.6 (250M) and drops stale M.5 sub-label
+    diagram_src = diagram_path.read_text(encoding="utf-8")
+    assert "M.2 (30.4M public) · M.6 (250M active)" in diagram_src
+    assert "M.2（30.4M 公开版）· M.6（250M 在训）" in diagram_src
+    assert "M.5 (6M / 21M)" not in diagram_src
 
     # Public prose, visible train_labels, and Method/SeqDiagram UI copy keep zero internal hostnames,
     # run tags, jargon, optimizer names, PR numbers, or commit SHAs (Chapter V compliance)
@@ -728,7 +745,7 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
         },
         ensure_ascii=False,
     )
-    frontend_prose = method_path.read_text(encoding="utf-8") + "\n" + diagram_path.read_text(encoding="utf-8")
+    frontend_prose = method_path.read_text(encoding="utf-8") + "\n" + diagram_src
     for label_scope, text in (("public_prose", public_prose), ("frontend_method_diagram", frontend_prose)):
         for forbidden in (
             "guomao", "baolong", "aio52", "colab", "g4-main",
@@ -739,6 +756,8 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
             "RunningStandardize", "ROLE_OUTER_PI_SP", "amp_brake", "clean_readout",
             "screen384", "full720", "full_720", "m5_search_", "m5_v51_", "m6_flagship",
             "Muon", "AdamW",
+            "dual-orientation blind slots", "15-bin gapless",
+            "The active 21M", "当前在训的 21M", "synth-12x5",
         ):
             assert forbidden not in text, f"Internal tag {forbidden!r} leaked into {label_scope}"
     assert "58.01" not in public_prose, "Stale uncapped 58.01 OmniPlan DEV ref leaked into public prose"

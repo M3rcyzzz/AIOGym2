@@ -186,8 +186,8 @@ function MiniLineChart({
     .map((r) => ({ ...r, yLine: Y(r.value), yLabel: Math.max(T + 9, Y(r.value) - 3) }))
     .sort((a, b) => a.yLine - b.yLine)
   for (let i = 1; i < rawPlacedRefs.length; i++) {
-    if (rawPlacedRefs[i].yLabel - rawPlacedRefs[i - 1].yLabel < 12) {
-      rawPlacedRefs[i].yLabel = rawPlacedRefs[i - 1].yLabel + 12
+    if (rawPlacedRefs[i].yLabel - rawPlacedRefs[i - 1].yLabel < 14) {
+      rawPlacedRefs[i].yLabel = Math.max(rawPlacedRefs[i - 1].yLabel + 14, rawPlacedRefs[i].yLine + 11)
     }
   }
   const placedRefs = rawPlacedRefs.map((r) => ({
