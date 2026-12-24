@@ -299,6 +299,8 @@ class M5TrainConfig:
     temporal_mode: Literal["gru_ms", "gated_linear"] = "gru_ms"
     pair_mem_mode: Literal["fixed_stats", "learned_gated"] = "fixed_stats"
     use_intent_memory: bool = False
+    clean_readout: bool = False
+    n_refine_steps: Optional[int] = None
     refresh_cache_policy: RefreshCachePolicy = "fp32"
     tile_axial_c: int = 0
 
@@ -426,6 +428,8 @@ class M5TrainConfig:
             temporal_mode=self.temporal_mode,
             pair_mem_mode=self.pair_mem_mode,
             use_intent_memory=bool(self.use_intent_memory),
+            clean_readout=bool(self.clean_readout),
+            n_refine_steps=self.n_refine_steps,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -1863,6 +1867,12 @@ def rollout_m5_batch(
     *,
     device: torch.device,
     use_bf16: bool,
+    k_offset_override: Optional[int] = None,
+    obs_state_init: Optional[ObsV2State] = None,
+    m5_state_init: Optional[M5State] = None,
+    prev_req_init: Optional[torch.Tensor] = None,
+    prior_init: Optional[torch.Tensor] = None,
+    dt_init: Optional[torch.Tensor] = None,
 ) -> RolloutBuffer:
     """Run causal prehistory (on base B units), fork to B*G siblings, and execute zero-sync rollout."""
     policy = wrapper.policy
@@ -1874,55 +1884,83 @@ def rollout_m5_batch(
     sim_dev = batch.device
     unpaired_obs = ticket.prior_mode == "none"
 
-    obs0 = hflash_observe(batch, state, 0, units="normalized", unpaired=unpaired_obs)
-    prior_b = _build_training_prior(obs0, prior_mode=ticket.prior_mode, seed=ticket.env_seed, device=device)
-    dt_b = obs0["dt"].to(device=device, dtype=torch.float32).reshape(b)
+    if prior_init is not None and dt_init is not None:
+        prior_b = prior_init.to(device=device, dtype=torch.float32)
+        dt_b = dt_init.to(device=device, dtype=torch.float32).reshape(b)
+    else:
+        obs0 = hflash_observe(batch, state, 0, units="normalized", unpaired=unpaired_obs)
+        prior_b = (
+            prior_init.to(device=device, dtype=torch.float32)
+            if prior_init is not None
+            else _build_training_prior(obs0, prior_mode=ticket.prior_mode, seed=ticket.env_seed, device=device)
+        )
+        dt_b = (
+            dt_init.to(device=device, dtype=torch.float32).reshape(b)
+            if dt_init is not None
+            else obs0["dt"].to(device=device, dtype=torch.float32).reshape(b)
+        )
 
-    obs_state = init_obs_v2_state(b, ncv, nmv, device=device, dtype=torch.float32)
-    m5_state = policy.init_state(b, ncv, nmv, device=device)
-    prev_req = torch.zeros((b, nmv), device=device, dtype=torch.float32)
+    obs_state = (
+        obs_state_init.clone()
+        if obs_state_init is not None
+        else init_obs_v2_state(b, ncv, nmv, device=device, dtype=torch.float32)
+    )
+    m5_state = (
+        m5_state_init.detach().clone()
+        if m5_state_init is not None
+        else policy.init_state(b, ncv, nmv, device=device)
+    )
+    prev_req = (
+        prev_req_init.detach().to(device=device, dtype=torch.float32).clone()
+        if prev_req_init is not None
+        else torch.zeros((b, nmv), device=device, dtype=torch.float32)
+    )
 
     # ---- 1. Causal Prehistory on Base B Units (before forking -> exact shared start!) ----
-    pre_steps = int(ticket.prehistory_steps)
-    if pre_steps > 0:
-        pre_gen = torch.Generator(device="cpu").manual_seed(int(ticket.env_seed ^ 0x5A5A5A5A) & 0x7FFFFFFF)
-        pi_int = torch.zeros((b, nmv), device=device, dtype=torch.float32)
-        ac_type = device.type if device.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
-        ac_enabled = bool(use_bf16 and device.type == "cuda")
-        for k_pre in range(pre_steps):
-            obs_p = hflash_observe(batch, state, k_pre, units="normalized", unpaired=unpaired_obs)
-            obs_v2_p, obs_state = build_obs_v2_from_public_obs(
-                obs_p, mv_req=prev_req, state=obs_state, units="normalized", device=device
-            )
-            with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
-                _mu_p, _ls_p, m5_state = policy.step_act(obs_v2_p, prior_b, dt_b, m5_state)
-            a_inc, pi_int = _incumbent_prehistory_action(
-                obs_p,
-                mode=ticket.prehistory_mode,
-                k=k_pre,
-                b=b,
-                m=nmv,
-                gen=pre_gen,
-                pi_int=pi_int,
-                device=device,
-            )
-            auth_p, clip_p = compute_public_write_auth_and_clip(obs_p, a_inc, device=device, unbatched=False)
-            a_send = clip_p if (batch.wiring_spec is not None) else (a_inc * auth_p.float())
-            state, _ = hflash_step(
-                batch,
-                state,
-                a_send.to(device=sim_dev, dtype=batch.dtype),
-                k_pre,
-                guard_mode=train_cfg.guard_mode,
-                calm=False,
-                unpermute=True,
-            )
-            prev_req = clip_p
+    if k_offset_override is not None:
+        k_handover = int(k_offset_override)
+    else:
+        pre_steps = int(ticket.prehistory_steps)
+        k_handover = pre_steps
+        if pre_steps > 0:
+            pre_gen = torch.Generator(device="cpu").manual_seed(int(ticket.env_seed ^ 0x5A5A5A5A) & 0x7FFFFFFF)
+            pi_int = torch.zeros((b, nmv), device=device, dtype=torch.float32)
+            ac_type = device.type if device.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
+            ac_enabled = bool(use_bf16 and device.type == "cuda")
+            for k_pre in range(pre_steps):
+                obs_p = hflash_observe(batch, state, k_pre, units="normalized", unpaired=unpaired_obs)
+                obs_v2_p, obs_state = build_obs_v2_from_public_obs(
+                    obs_p, mv_req=prev_req, state=obs_state, units="normalized", device=device
+                )
+                with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                    _mu_p, _ls_p, m5_state = policy.step_act(obs_v2_p, prior_b, dt_b, m5_state)
+                a_inc, pi_int = _incumbent_prehistory_action(
+                    obs_p,
+                    mode=ticket.prehistory_mode,
+                    k=k_pre,
+                    b=b,
+                    m=nmv,
+                    gen=pre_gen,
+                    pi_int=pi_int,
+                    device=device,
+                )
+                auth_p, clip_p = compute_public_write_auth_and_clip(obs_p, a_inc, device=device, unbatched=False)
+                a_send = clip_p if (batch.wiring_spec is not None) else (a_inc * auth_p.float())
+                state, _ = hflash_step(
+                    batch,
+                    state,
+                    a_send.to(device=sim_dev, dtype=batch.dtype),
+                    k_pre,
+                    guard_mode=train_cfg.guard_mode,
+                    calm=False,
+                    unpermute=True,
+                )
+                prev_req = clip_p
 
     started_live_b = (~(state.fail | state.tripped)).to(device=device, dtype=torch.float32)
 
     # Extract training-only static ground-truth SysID targets ONCE at handover (before fork)
-    sysid_b = extract_static_sysid_targets(batch, state, k_handover=pre_steps, device=device)
+    sysid_b = extract_static_sysid_targets(batch, state, k_handover=k_handover, device=device)
 
     # ---- 2. Fork Base B Units into NG = B * G Identical Siblings ----
     if g > 1:
@@ -1953,10 +1991,10 @@ def rollout_m5_batch(
         train_cfg, ng, int(train_cfg.steps), ncv, nmv
     )
 
-    # Deterministic Symmetry-Breaking Sibling Fork on cold-start blind (`prior='none'` & `pre_steps==0`)
+    # Deterministic Symmetry-Breaking Sibling Fork on cold-start blind (`prior='none'` & `k_handover==0`)
     sigma_mult_g = torch.ones((ng,), device=device, dtype=torch.float32)
     probe_sched_g: Optional[torch.Tensor] = None
-    is_cold_blind = (ticket.prior_mode == "none") and (pre_steps == 0)
+    is_cold_blind = (ticket.prior_mode == "none") and (k_handover == 0)
     if is_cold_blind and train_cfg.det_blind_fork and g >= 2:
         fork_ids = torch.arange(ng, device=device) % g
         sigma_mult_g = torch.where(fork_ids == 0, torch.full_like(sigma_mult_g, 0.02), sigma_mult_g)
@@ -2018,7 +2056,7 @@ def rollout_m5_batch(
             sigma_mult_g=sigma_mult_g,
             probe_sched_g=probe_sched_g,
             steps=int(train_cfg.steps),
-            k_offset=pre_steps,
+            k_offset=k_handover,
             unpaired_obs=unpaired_obs,
             guard_mode=train_cfg.guard_mode,
             is_mech=is_mech_f,
@@ -2296,6 +2334,20 @@ def ppo_update_m5(
     ema_std_all = torch.empty((ng, t_len, nmv), device=device, dtype=torch.float32)
     tile_c = int(train_cfg.tile_axial_c)
     with ExitStack() as ppo_stack:
+        # Freeze `RunningStandardize` stats during PPO epochs so epoch-0 `logp_new` matches
+        # `logp_old` with exact `ratio == 1.000000`, restoring prior state on exit.
+        _prev_rs_frozen: list[tuple[Any, bool]] = [
+            (_mod, bool(_mod.freeze_stats))
+            for _mod in wrapper.policy.modules()
+            if hasattr(_mod, "freeze_stats")
+        ]
+        wrapper.policy.set_running_stats_frozen(True)
+
+        def _restore_rs_frozen() -> None:
+            for _mod, _was_fr in _prev_rs_frozen:
+                _mod.freeze_stats = _was_fr
+
+        ppo_stack.callback(_restore_rs_frozen)
         if tile_c > 0:
             ppo_stack.enter_context(tiled_policy_context(ema_policy, c_tile=tile_c, checkpoint_tiles=False))
             ppo_stack.enter_context(tiled_policy_context(wrapper.policy, c_tile=tile_c))

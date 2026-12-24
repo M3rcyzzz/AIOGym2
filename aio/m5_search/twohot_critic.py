@@ -457,7 +457,7 @@ class M5SearchTrainWrapper(nn.Module):
             for pe, pc in zip(ema_params, cur_params):
                 pe.lerp_(pc.to(device=pe.device, dtype=pe.dtype), t)
         for b_ema, b_cur in zip(self.ema_policy.buffers(), self.policy.buffers()):
-            b_ema.data.copy_(b_cur.data.to(device=b_ema.device, dtype=b_ema.dtype))
+            b_ema.copy_(b_cur.detach().to(device=b_ema.device, dtype=b_ema.dtype))
         self.ema_policy.eval()
 
     def bootstrap_weight(

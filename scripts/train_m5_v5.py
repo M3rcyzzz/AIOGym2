@@ -57,6 +57,21 @@ def _parse_milestones_csv(raw: Optional[str]) -> tuple[int, ...]:
     return tuple(sorted(set(out)))
 
 
+def _parse_nonneg_int_csv(raw: Optional[str], *, flag_name: str) -> tuple[int, ...]:
+    if raw is None or str(raw).strip() == "":
+        return ()
+    out: list[int] = []
+    for tok in str(raw).split(","):
+        s = tok.strip()
+        if not s:
+            continue
+        v = int(s)
+        if v < 0:
+            raise ValueError(f"{flag_name} entries must be non-negative ints, got {v!r}")
+        out.append(v)
+    return tuple(out)
+
+
 def _compute_handoff_milestones(
     *,
     stage: str,
@@ -129,20 +144,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help=(
-            "Blackwell G4 flagship preset: medium (25.65M, 25,649,796 params), "
-            "gated_linear + learned_gated + use_intent_memory=True, bf16, no_grad_ckpt, "
-            "stage1a=80, stage1b=80, stage3a=180, stage3b=100, eval_every=25, "
-            "full_eval_at_handoffs=(80,160,340,440), compile_omniplan_step=True, "
-            "fast_fp32_clip=True, env_prefetch=True, auto_lock_stage3b=False; "
-            "any explicit CLI flag overrides the preset"
+            "Blackwell G4 flagship V5.1 preset: medium + clean_readout=True, "
+            "use_intent_memory=False, n_refine_steps=0, gated_linear + learned_gated, "
+            "bf16, no_grad_ckpt, stage1a=80, stage1b=80 (stage1_batch_size=96), "
+            "stage3a=180, stage3b=100 (batch_size=32), filter_teacher_vs_hold=True, "
+            "smooth_alpha_ceiling=True, eval_every=25, full_eval_at_handoffs=(80,160,340,440), "
+            "compile_omniplan_step=True, fast_fp32_clip=True, env_prefetch=True, "
+            "auto_lock_stage3b=False; any explicit CLI flag overrides the preset"
         ),
     )
 
-    # Model Architecture (default: medium + use_intent_memory = 25.65M `AIO M.5.26M.PureNeural`)
+    # Model Architecture (V5.1 default: medium + clean_readout=True, use_intent_memory=False, n_refine_steps=0)
     ap.add_argument("--size", type=str, default=None, choices=tuple(M5_SIZES.keys()))
     ap.add_argument("--temporal-mode", type=str, default=None, choices=("gru_ms", "gated_linear"))
     ap.add_argument("--pair-mem-mode", type=str, default=None, choices=("fixed_stats", "learned_gated"))
+    ap.add_argument("--clean-readout", action=argparse.BooleanOptionalAction, default=None)
     ap.add_argument("--use-intent-memory", action=argparse.BooleanOptionalAction, default=None)
+    ap.add_argument("--n-refine-steps", type=int, default=None)
     ap.add_argument("--window", type=int, default=128)
     ap.add_argument("--patch", type=int, default=8)
     ap.add_argument("--refresh", type=int, default=8)
@@ -206,13 +224,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--stage3b-start-iter", type=int, default=None)
 
     # Multi-Domain Episodes & Shape-Adaptive Batch Budgets
-    ap.add_argument("--batch-size", "--batch", dest="batch_size", type=int, default=32)
-    ap.add_argument("--max-batch-24", type=int, default=24)
-    ap.add_argument("--max-batch-48", type=int, default=12)
-    ap.add_argument("--max-batch-mech", type=int, default=16)
-    ap.add_argument("--max-batch-mech-heavy", type=int, default=8)
-    ap.add_argument("--max-batch-comp", type=int, default=12)
-    ap.add_argument("--max-batch-mother", type=int, default=8)
+    ap.add_argument("--batch-size", "--batch", dest="batch_size", type=int, default=None)
+    ap.add_argument("--stage1-batch-size", type=int, default=None)
+    ap.add_argument("--max-batch-24", type=int, default=None)
+    ap.add_argument("--max-batch-48", type=int, default=None)
+    ap.add_argument("--max-batch-mech", type=int, default=None)
+    ap.add_argument("--max-batch-mech-heavy", type=int, default=None)
+    ap.add_argument("--max-batch-comp", type=int, default=None)
+    ap.add_argument("--max-batch-mother", type=int, default=None)
+    ap.add_argument("--stage1-max-batch-24", type=int, default=None)
+    ap.add_argument("--stage1-max-batch-48", type=int, default=None)
+    ap.add_argument("--stage1-max-batch-mech", type=int, default=None)
+    ap.add_argument("--stage1-max-batch-mech-heavy", type=int, default=None)
+    ap.add_argument("--stage1-max-batch-comp", type=int, default=None)
+    ap.add_argument("--stage1-max-batch-mother", type=int, default=None)
+    ap.add_argument("--relabel-chunk-units", type=int, default=None)
+    ap.add_argument("--update-micro-batch", type=int, default=None)
+    ap.add_argument("--filter-teacher-vs-hold", action=argparse.BooleanOptionalAction, default=None)
+    ap.add_argument("--teacher-exec-noise-std", type=float, default=0.12)
+    ap.add_argument("--teacher-exec-noise-prob", type=float, default=0.50)
+    ap.add_argument("--demo-cache-dir", type=str, default=None)
+    ap.add_argument("--demo-cache-mode", type=str, default="off", choices=("off", "save", "load"))
     ap.add_argument("--micro-batch", type=int, default=64)
     ap.add_argument("--micro-batch-48", type=int, default=16)
     ap.add_argument("--time-chunk", type=int, default=128)
@@ -239,6 +271,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--use-aux-sysid", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--ema-tau", type=float, default=0.05)
     ap.add_argument("--alpha-max", type=float, default=None)
+    ap.add_argument("--smooth-alpha-ceiling", action=argparse.BooleanOptionalAction, default=None)
+    ap.add_argument(
+        "--late-warmup-choices",
+        type=str,
+        default=None,
+        help="Comma-separated late-horizon student warmup tick offsets before PPO collection (default: '0,96,224,352')",
+    )
+    ap.add_argument(
+        "--min-stage1-full720-score",
+        type=float,
+        default=None,
+        help="Optional Stage 1 -> Stage 3 readiness gate on Stage 1 best full_720 bench score",
+    )
     ap.add_argument("--probe-every", type=int, default=None)
     ap.add_argument("--probe-max-units", type=int, default=8)
     ap.add_argument("--probe-max-steps", type=int, default=256)
@@ -312,7 +357,9 @@ def build_v5_configs_from_args(
     size = str(_pick(args.size, "medium", "medium", flagship=flagship))
     temporal_mode = _pick(args.temporal_mode, "gated_linear", "gated_linear", flagship=flagship)
     pair_mem_mode = _pick(args.pair_mem_mode, "learned_gated", "learned_gated", flagship=flagship)
-    use_intent_memory = bool(_pick(args.use_intent_memory, True, True, flagship=flagship))
+    clean_readout = bool(_pick(args.clean_readout, True, True, flagship=flagship))
+    use_intent_memory = bool(_pick(args.use_intent_memory, False, False, flagship=flagship))
+    n_refine_steps = args.n_refine_steps
     bf16 = _pick(args.bf16, True, None, flagship=flagship)
     grad_ckpt = bool(_pick(args.grad_ckpt, False, False, flagship=flagship))
 
@@ -320,6 +367,38 @@ def build_v5_configs_from_args(
     stage1b_iters = int(_pick(args.stage1b_iters, 80, 80, flagship=flagship))
     stage3a_iters_raw = int(_pick(args.stage3a_iters, 180, 180, flagship=flagship))
     stage3b_iters_raw = int(_pick(args.stage3b_iters, 100, 100, flagship=flagship))
+
+    # Stage 3 PPO batches stay calibrated at 32; --v5-flagship boosts Stage 1 collection batches (96/64/32/...)
+    s3_batch_size = int(args.batch_size) if args.batch_size is not None else 32
+    s3_mb24 = int(args.max_batch_24) if args.max_batch_24 is not None else 24
+    s3_mb48 = int(args.max_batch_48) if args.max_batch_48 is not None else 12
+    s3_mbm = int(args.max_batch_mech) if args.max_batch_mech is not None else 16
+    s3_mbmh = int(args.max_batch_mech_heavy) if args.max_batch_mech_heavy is not None else 8
+    s3_mbc = int(args.max_batch_comp) if args.max_batch_comp is not None else 12
+    s3_mbmo = int(args.max_batch_mother) if args.max_batch_mother is not None else 8
+
+    def _s1_bs(s1_exp: Optional[int], shared_exp: Optional[int], flag_v: int, std_v: int) -> int:
+        if s1_exp is not None:
+            return int(s1_exp)
+        if shared_exp is not None:
+            return int(shared_exp)
+        return int(flag_v if flagship else std_v)
+
+    s1_batch_size = _s1_bs(args.stage1_batch_size, args.batch_size, 96, 32)
+    s1_mb24 = _s1_bs(args.stage1_max_batch_24, args.max_batch_24, 64, 24)
+    s1_mb48 = _s1_bs(args.stage1_max_batch_48, args.max_batch_48, 32, 12)
+    s1_mbm = _s1_bs(args.stage1_max_batch_mech, args.max_batch_mech, 48, 16)
+    s1_mbmh = _s1_bs(args.stage1_max_batch_mech_heavy, args.max_batch_mech_heavy, 24, 8)
+    s1_mbc = _s1_bs(args.stage1_max_batch_comp, args.max_batch_comp, 32, 12)
+    s1_mbmo = _s1_bs(args.stage1_max_batch_mother, args.max_batch_mother, 24, 8)
+
+    filter_teacher_vs_hold = bool(_pick(args.filter_teacher_vs_hold, True, True, flagship=flagship))
+    smooth_alpha_ceiling = bool(_pick(args.smooth_alpha_ceiling, True, True, flagship=flagship))
+    late_warmup_choices = (
+        _parse_nonneg_int_csv(args.late_warmup_choices, flag_name="--late-warmup-choices")
+        if args.late_warmup_choices is not None
+        else (0, 96, 224, 352)
+    )
 
     alpha_max = float(_pick(args.alpha_max, 0.25, 0.25, flagship=flagship))
     probe_every = int(_pick(args.probe_every, 4, 4, flagship=flagship))
@@ -360,6 +439,8 @@ def build_v5_configs_from_args(
             temporal_mode=temporal_mode,
             pair_mem_mode=pair_mem_mode,
             use_intent_memory=use_intent_memory,
+            clean_readout=clean_readout,
+            n_refine_steps=n_refine_steps,
             window=int(args.window),
             patch=int(args.patch),
             refresh=int(args.refresh),
@@ -379,15 +460,22 @@ def build_v5_configs_from_args(
             fast_fp32_clip=fast_fp32_clip,
             env_prefetch=env_prefetch,
             env_workers=int(args.env_workers),
+            filter_teacher_vs_hold=filter_teacher_vs_hold,
+            teacher_exec_noise_std=float(args.teacher_exec_noise_std),
+            teacher_exec_noise_prob=float(args.teacher_exec_noise_prob),
+            relabel_chunk_units=args.relabel_chunk_units,
+            update_micro_batch=args.update_micro_batch,
+            demo_cache_dir=args.demo_cache_dir,
+            demo_cache_mode=args.demo_cache_mode,
             stage1a_iters=stage1a_iters,
             stage1b_iters=stage1b_iters,
-            batch_size=int(args.batch_size),
-            max_batch_24=int(args.max_batch_24),
-            max_batch_48=int(args.max_batch_48),
-            max_batch_mech=int(args.max_batch_mech),
-            max_batch_mech_heavy=int(args.max_batch_mech_heavy),
-            max_batch_comp=int(args.max_batch_comp),
-            max_batch_mother=int(args.max_batch_mother),
+            batch_size=s1_batch_size,
+            max_batch_24=s1_mb24,
+            max_batch_48=s1_mb48,
+            max_batch_mech=s1_mbm,
+            max_batch_mech_heavy=s1_mbmh,
+            max_batch_comp=s1_mbc,
+            max_batch_mother=s1_mbmo,
             episode_steps=int(args.episode_steps),
             max_prehistory=int(args.max_prehistory),
             use_work_order=bool(args.use_work_order),
@@ -439,6 +527,8 @@ def build_v5_configs_from_args(
             temporal_mode=temporal_mode,
             pair_mem_mode=pair_mem_mode,
             use_intent_memory=use_intent_memory,
+            clean_readout=clean_readout,
+            n_refine_steps=n_refine_steps,
             window=int(args.window),
             patch=int(args.patch),
             refresh=int(args.refresh),
@@ -452,13 +542,13 @@ def build_v5_configs_from_args(
             stage3a_iters=s3a_n,
             stage3b_iters=s3b_n,
             stage3b_start_iter=s3b_start,
-            batch_size=int(args.batch_size),
-            max_batch_24=int(args.max_batch_24),
-            max_batch_48=int(args.max_batch_48),
-            max_batch_mech=int(args.max_batch_mech),
-            max_batch_mech_heavy=int(args.max_batch_mech_heavy),
-            max_batch_comp=int(args.max_batch_comp),
-            max_batch_mother=int(args.max_batch_mother),
+            batch_size=s3_batch_size,
+            max_batch_24=s3_mb24,
+            max_batch_48=s3_mb48,
+            max_batch_mech=s3_mbm,
+            max_batch_mech_heavy=s3_mbmh,
+            max_batch_comp=s3_mbc,
+            max_batch_mother=s3_mbmo,
             micro_batch=int(args.micro_batch),
             micro_batch_48=int(args.micro_batch_48),
             time_chunk=int(args.time_chunk),
@@ -479,7 +569,11 @@ def build_v5_configs_from_args(
             fast_fp32_clip=fast_fp32_clip,
             env_prefetch=env_prefetch,
             env_workers=int(args.env_workers),
+            relabel_chunk_units=args.relabel_chunk_units,
             alpha_max=alpha_max,
+            smooth_alpha_ceiling=smooth_alpha_ceiling,
+            late_warmup_choices=late_warmup_choices,
+            min_stage1_full720_score=args.min_stage1_full720_score,
             probe_every=probe_every,
             probe_max_units=int(args.probe_max_units),
             probe_max_steps=int(args.probe_max_steps),

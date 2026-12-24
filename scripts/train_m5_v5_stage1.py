@@ -37,11 +37,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--out", "--out-dir", dest="out_dir", type=str, default="runs/m5_v5_stage1")
 
-    # Model architecture (default: medium + use_intent_memory = 25.65M `AIO M.5.26M.PureNeural`)
+    # Model architecture (V5.1 default: medium + clean_readout=True, use_intent_memory=False, n_refine_steps=0)
     ap.add_argument("--size", type=str, default="medium", choices=tuple(M5_SIZES.keys()))
     ap.add_argument("--temporal-mode", type=str, default="gated_linear", choices=("gru_ms", "gated_linear"))
     ap.add_argument("--pair-mem-mode", type=str, default="learned_gated", choices=("fixed_stats", "learned_gated"))
-    ap.add_argument("--use-intent-memory", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--clean-readout", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--use-intent-memory", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--n-refine-steps", type=int, default=None)
     ap.add_argument("--window", type=int, default=128)
     ap.add_argument("--patch", type=int, default=8)
     ap.add_argument("--refresh", type=int, default=8)
@@ -68,6 +70,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--fast-fp32-clip", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--env-prefetch", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--env-workers", type=int, default=2)
+    ap.add_argument("--filter-teacher-vs-hold", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--teacher-exec-noise-std", type=float, default=0.12)
+    ap.add_argument("--teacher-exec-noise-prob", type=float, default=0.50)
+    ap.add_argument("--relabel-chunk-units", type=int, default=None)
+    ap.add_argument("--update-micro-batch", type=int, default=None)
+    ap.add_argument("--demo-cache-dir", type=str, default=None)
+    ap.add_argument("--demo-cache-mode", type=str, default="off", choices=("off", "save", "load"))
 
     # Phase 1a / Phase 1b Schedule & Episodes
     ap.add_argument("--stage1a-iters", type=int, default=200)
@@ -160,6 +169,8 @@ def config_from_args(args: argparse.Namespace) -> Stage1DaggerConfig:
         temporal_mode=args.temporal_mode,
         pair_mem_mode=args.pair_mem_mode,
         use_intent_memory=bool(args.use_intent_memory),
+        clean_readout=bool(args.clean_readout),
+        n_refine_steps=args.n_refine_steps,
         window=int(args.window),
         patch=int(args.patch),
         refresh=int(args.refresh),
@@ -179,6 +190,13 @@ def config_from_args(args: argparse.Namespace) -> Stage1DaggerConfig:
         fast_fp32_clip=bool(args.fast_fp32_clip),
         env_prefetch=bool(args.env_prefetch),
         env_workers=int(args.env_workers),
+        filter_teacher_vs_hold=bool(args.filter_teacher_vs_hold),
+        teacher_exec_noise_std=float(args.teacher_exec_noise_std),
+        teacher_exec_noise_prob=float(args.teacher_exec_noise_prob),
+        relabel_chunk_units=args.relabel_chunk_units,
+        update_micro_batch=args.update_micro_batch,
+        demo_cache_dir=args.demo_cache_dir,
+        demo_cache_mode=args.demo_cache_mode,
         stage1a_iters=int(args.stage1a_iters),
         stage1b_iters=int(args.stage1b_iters),
         batch_size=int(args.batch_size),

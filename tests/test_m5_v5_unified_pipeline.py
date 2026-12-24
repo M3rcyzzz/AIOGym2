@@ -441,8 +441,10 @@ def test_v5_train_status_parser_compatibility(tmp_path: Path, monkeypatch: pytes
 # 3. `scripts/train_m5_v5.py --v5-flagship` Preset Verification
 # ==============================================================================
 def test_v5_cli_flagship_preset() -> None:
-    """Verify `scripts/train_m5_v5.py --v5-flagship` builds exact `medium` (`25,649,796` params,
-    `AIO M.5.26M.PureNeural`) config with `auto_lock_stage3b == False` and supports overrides."""
+    """Verify `scripts/train_m5_v5.py --v5-flagship` builds V5.1 clean `medium` (`21,419,164` params,
+    `AIO M.5.21M.PureNeural`, `clean_readout=True`, `use_intent_memory=False`, `n_refine_steps=0`,
+    high-throughput Stage 1 batches=96, `filter_teacher_vs_hold=True`, `smooth_alpha_ceiling=True`,
+    `auto_lock_stage3b=False`), while preserving exact legacy `25,649,796` params via overrides."""
     cli = _load_cli_module()
     ap = cli.build_arg_parser()
 
@@ -458,14 +460,20 @@ def test_v5_cli_flagship_preset() -> None:
     assert m5_cfg_s3.size == "medium"
     assert m5_cfg_s3.temporal_mode == "gated_linear"
     assert m5_cfg_s3.pair_mem_mode == "learned_gated"
-    assert m5_cfg_s3.use_intent_memory is True
-    assert m5_model_size(m5_cfg_s3) == 25_649_796
-    assert m5_model_name(m5_cfg_s3) == "AIO M.5.26M.PureNeural"
+    assert m5_cfg_s3.clean_readout is True
+    assert m5_cfg_s3.use_intent_memory is False
+    assert m5_cfg_s3.dims[-1] == 0
+    assert m5_model_size(m5_cfg_s3) == 21_419_164
+    assert m5_model_name(m5_cfg_s3) == "AIO M.5.21M.PureNeural"
 
     assert s1_cfg.bf16 is True and s3_cfg.bf16 is True
     assert s1_cfg.grad_ckpt is False and s3_cfg.grad_ckpt is False
     assert s1_cfg.stage1a_iters == 80
     assert s1_cfg.stage1b_iters == 80
+    assert s1_cfg.batch_size == 96 and s3_cfg.batch_size == 32
+    assert s1_cfg.filter_teacher_vs_hold is True
+    assert s3_cfg.smooth_alpha_ceiling is True
+    assert s3_cfg.late_warmup_choices == (0, 96, 224, 352)
     assert s3_cfg.stage3a_iters == 180
     assert s3_cfg.stage3b_iters == 100
     assert s3_cfg.effective_stage3b_start_iter == 180
@@ -482,6 +490,13 @@ def test_v5_cli_flagship_preset() -> None:
     assert s3_cfg.auto_lock_stage3b is False
     assert s3_cfg.to_withdrawal_config().auto_lock_stage3b is False
 
+    # Verify legacy path remains 100% preserved via --no-clean-readout --use-intent-memory!
+    args_leg = ap.parse_args(["--v5-flagship", "--no-clean-readout", "--use-intent-memory"])
+    _, _, s3_leg = cli.build_v5_configs_from_args(args_leg)
+    assert s3_leg is not None
+    assert m5_model_size(s3_leg.to_m5_config()) == 25_649_796
+    assert m5_model_name(s3_leg.to_m5_config()) == "AIO M.5.26M.PureNeural"
+
     # Verify explicit CLI flags override --v5-flagship cleanly
     args_over = ap.parse_args(
         [
@@ -495,11 +510,21 @@ def test_v5_cli_flagship_preset() -> None:
             "--no-compile-omniplan-step",
             "--no-fast-fp32-clip",
             "--no-env-prefetch",
+            "--no-filter-teacher-vs-hold",
+            "--no-smooth-alpha-ceiling",
+            "--stage1-batch-size", "48",
+            "--late-warmup-choices", "0,64",
+            "--min-stage1-full720-score", "55.0",
         ]
     )
     _st2, s1_over, s3_over = cli.build_v5_configs_from_args(args_over)
     assert s1_over is not None and s3_over is not None
     assert s1_over.size == "small" and s3_over.size == "small"
+    assert s1_over.batch_size == 48 and s3_over.batch_size == 32
+    assert s1_over.filter_teacher_vs_hold is False
+    assert s3_over.smooth_alpha_ceiling is False
+    assert s3_over.late_warmup_choices == (0, 64)
+    assert s3_over.min_stage1_full720_score == pytest.approx(55.0)
     assert s3_over.stage3a_iters == 180
     assert s3_over.stage3b_iters == 50
     assert s3_over.bf16 is False
