@@ -41,6 +41,30 @@ def test_m5_command_detection_and_bilingual_labels():
     assert en3 == "AIO M.5.8M · seed 5001"
     assert zh3 == "AIO M.5.8M · 种子 5001"
 
+    # xl100m / 101m / 100m runs follow canonical `AIO M.5.101M` naming across name, CLI, and config
+    assert ts._is_m5_run("m5_v51_xl100m_muon_s5001") is True
+    for run_name, kw, exp_en, exp_zh in (
+        ("m5_v51_xl100m_muon_s5001", {}, "AIO M.5.101M · seed 5001", "AIO M.5.101M · 种子 5001"),
+        ("m5_v51_101m_muon_s5001", {}, "AIO M.5.101M · seed 5001", "AIO M.5.101M · 种子 5001"),
+        ("m5_v51_100m_s5001", {}, "AIO M.5.101M · seed 5001", "AIO M.5.101M · 种子 5001"),
+        ("m5_v51_xl100m_muon", {}, "AIO M.5.101M", "AIO M.5.101M"),
+        (
+            "m5_custom_run",
+            {"cmd": ["python3", "scripts/train_m5_v5.py", "--v5-flagship", "--size", "xl100m", "--seed", "5001"]},
+            "AIO M.5.101M · seed 5001",
+            "AIO M.5.101M · 种子 5001",
+        ),
+        (
+            "m5_v51_xl100m_muon_s5001",
+            {"config": {"model_name": "AIO M.5.101M.PureNeural", "m5_cfg": {"size": "xl100m"}, "train_cfg": {"seed": 5001}}},
+            "AIO M.5.101M · seed 5001",
+            "AIO M.5.101M · 种子 5001",
+        ),
+    ):
+        en_xl, zh_xl = ts._parse_m5_label(run_name, **kw)
+        assert en_xl == exp_en
+        assert zh_xl == exp_zh
+
 
 def test_m5_metrics_downsampling_ema_sparse_aux_and_strict_json():
     raw_rows = []

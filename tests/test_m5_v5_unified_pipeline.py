@@ -29,7 +29,7 @@ import pytest
 import torch
 
 from aio.m2_net import AIOM2Net, SLEW_COORD_CAPPED_V1
-from aio.m4.core_v5 import M5Config, M5Policy, m5_model_name, m5_model_size
+from aio.m4.core_v5 import M5_SIZES, M5Config, M5Policy, M5TrainWrapper, m5_model_name, m5_model_size
 from aio.m4.m5_controller import (
     M5ControlV1Adapter,
     load_m5_deploy_checkpoint,
@@ -540,6 +540,53 @@ def test_v5_cli_flagship_preset() -> None:
     assert s1_over.compile_omniplan_step is False and s3_over.compile_omniplan_step is False
     assert s1_over.fast_fp32_clip is False and s3_over.fast_fp32_clip is False
     assert s1_over.env_prefetch is False and s3_over.env_prefetch is False
+
+
+def test_v5_xl100m_preset_meta_params_and_flagship_cli() -> None:
+    """Verify Issue #591 Comment #34 `xl100m` scaling preset: exact `M5_SIZES` entry (leaving
+    `tiny/small/medium/large` untouched), meta-device Actor (~100.61M) & Critic (~2.11M) counts,
+    and `--v5-flagship --size xl100m` CLI resolution."""
+    assert M5_SIZES["tiny"] == (104, 48, 1, 1, 2, 4, 16, 2)
+    assert M5_SIZES["small"] == (272, 128, 2, 2, 2, 8, 32, 2)
+    assert M5_SIZES["medium"] == (448, 192, 3, 3, 2, 7, 32, 2)
+    assert M5_SIZES["large"] == (640, 256, 4, 4, 2, 10, 48, 2)
+    assert M5_SIZES["xl100m"] == (1024, 192, 3, 3, 2, 16, 32, 2)
+
+    cfg_xl = M5Config(
+        size="xl100m",
+        temporal_mode="gated_linear",
+        pair_mem_mode="learned_gated",
+        use_intent_memory=False,
+        clean_readout=True,
+        n_refine_steps=0,
+    )
+    with torch.device("meta"):
+        wrap = M5TrainWrapper(cfg_xl, priv_dim=16, use_critic=True)
+    n_actor = sum(p.numel() for p in wrap.policy.parameters())
+    assert wrap.critic is not None
+    n_critic = sum(p.numel() for p in wrap.critic.parameters())
+
+    assert n_actor == m5_model_size(cfg_xl) == 100_610_812
+    assert 100_000_000 <= n_actor <= 101_500_000
+    assert n_critic == 2_113_537
+    assert 2_050_000 <= n_critic <= 2_180_000
+    assert m5_model_name(cfg_xl) == "AIO M.5.101M.PureNeural"
+
+    cli = _load_cli_module()
+    ap = cli.build_arg_parser()
+    stage, s1_xl, s3_xl = cli.build_v5_configs_from_args(ap.parse_args(["--v5-flagship", "--size", "xl100m"]))
+    assert stage == "all"
+    assert s1_xl is not None and s3_xl is not None
+    assert s1_xl.to_m5_config() == s3_xl.to_m5_config()
+    m5_xl = s3_xl.to_m5_config()
+    assert m5_xl.size == "xl100m"
+    assert m5_xl.dims == (1024, 192, 3, 3, 2, 16, 32, 0)
+    assert m5_xl.clean_readout is True
+    assert m5_xl.use_intent_memory is False
+    assert m5_xl.temporal_mode == "gated_linear"
+    assert m5_xl.pair_mem_mode == "learned_gated"
+    assert m5_model_size(m5_xl) == 100_610_812
+    assert m5_model_name(m5_xl) == "AIO M.5.101M.PureNeural"
 
 
 def test_v5_cli_stage1_interleave_and_dynamic_handoff_milestones() -> None:
