@@ -28,9 +28,17 @@ Constitutional & statistical guarantees:
        `safe_delta_ema >= -0.005`, `stu_safe_ema >= 0.98`, and `beat_streak >= 3`
        (re-enables during Stage 3a ONLY on catastrophic regression `margin_ema < -0.10` or
        `safe_delta_ema < -0.03`).
-     - Stage 3b hard teacher-free lock (`force_teacher_free = True`): once
-       `weighted_mean_alpha <= 0.05` (or `enter_teacher_free_phase()` called), permanently locks
-       `get_alpha(...) == 0.0` and `is_teacher_needed(...) == False` across ALL regimes.
+     - Stage 3b hard teacher-free lock (`force_teacher_free = True`): by default
+       (`auto_lock_stage3b = False`), global permanent teacher-off is reserved strictly for the
+       explicit Stage 3b pure-RL phase transition via `enter_teacher_free_phase()`, permanently
+       locking `get_alpha(...) == 0.0` and `is_teacher_needed(...) == False` across ALL regimes.
+       Even when a caller explicitly opts into `auto_lock_stage3b = True`, auto-lock requires
+       BOTH `min_observed_regimes_for_auto_lock` (default `8`) mature regimes (`n_probes >= min_probes`)
+       AND cross-regime bucket coverage (`required_auto_lock_buckets`: `large_scale`, `nonlinear`,
+       `wired`, `blind`, when `require_cross_regime_coverage_for_auto_lock = True`), zero
+       safety-vetoed mature regimes, and both weighted and unweighted mature mean
+       `alpha <= teacher_free_alpha_thresh`, preventing a few high-frequency `12x5` regimes from
+       prematurely turning off teachers for the entire fleet.
 """
 from __future__ import annotations
 
@@ -57,6 +65,11 @@ from hflash.core.types import L_FAIL, ProcessBatch, SimState
 
 VALID_SHAPE_BUCKETS: tuple[str, ...] = ("12x5", "24x10", "48x20", "mech", "comp", "mother")
 _VALID_SHAPE_BUCKET_SET: frozenset[str] = frozenset(VALID_SHAPE_BUCKETS)
+
+LARGE_SCALE_SHAPE_BUCKETS: frozenset[str] = frozenset({"24x10", "48x20"})
+NONLINEAR_DOMAINS: frozenset[str] = frozenset({"hflash_mech", "hflash_comp", "hflash_mother"})
+VALID_AUTO_LOCK_BUCKETS: tuple[str, ...] = ("large_scale", "nonlinear", "wired", "blind")
+_VALID_AUTO_LOCK_BUCKET_SET: frozenset[str] = frozenset(VALID_AUTO_LOCK_BUCKETS)
 
 RegimeKey = tuple[str, str, bool, bool]
 ParentRegimeKey = tuple[str, str, bool]
@@ -274,8 +287,10 @@ class RegimeWithdrawalConfig:
     re_enable_margin: float = -0.10
     re_enable_safe_delta: float = -0.03
     teacher_free_alpha_thresh: float = 0.05
-    auto_lock_teacher_free: bool = True
-    min_regimes_for_auto_lock: int = 1
+    auto_lock_stage3b: bool = False
+    min_observed_regimes_for_auto_lock: int = 8
+    require_cross_regime_coverage_for_auto_lock: bool = True
+    required_auto_lock_buckets: tuple[str, ...] = VALID_AUTO_LOCK_BUCKETS
     loss_floor: float = 0.05
 
     def __post_init__(self) -> None:
@@ -297,10 +312,24 @@ class RegimeWithdrawalConfig:
             raise ValueError(
                 f"teacher_free_alpha_thresh must be finite and >= 0, got {self.teacher_free_alpha_thresh!r}"
             )
-        if int(self.min_regimes_for_auto_lock) < 1:
+        if int(self.min_observed_regimes_for_auto_lock) < 1:
             raise ValueError(
-                f"min_regimes_for_auto_lock must be >= 1, got {self.min_regimes_for_auto_lock!r}"
+                f"min_observed_regimes_for_auto_lock must be >= 1, got {self.min_observed_regimes_for_auto_lock!r}"
             )
+        if isinstance(self.required_auto_lock_buckets, str):
+            raise ValueError(
+                f"required_auto_lock_buckets must be a sequence of bucket names, got {self.required_auto_lock_buckets!r}"
+            )
+        norm_buckets: list[str] = []
+        for bucket in self.required_auto_lock_buckets:
+            b_str = str(bucket).strip().lower()
+            if b_str not in _VALID_AUTO_LOCK_BUCKET_SET:
+                raise ValueError(
+                    f"Unsupported auto-lock bucket {bucket!r}; expected subset of {VALID_AUTO_LOCK_BUCKETS}"
+                )
+            if b_str not in norm_buckets:
+                norm_buckets.append(b_str)
+        self.required_auto_lock_buckets = tuple(norm_buckets)
         if not math.isfinite(float(self.loss_floor)) or float(self.loss_floor) <= 0.0:
             raise ValueError(f"loss_floor must be finite and > 0, got {self.loss_floor!r}")
 
@@ -480,13 +509,7 @@ class RegimeWithdrawalTracker:
         )
         self.total_probes += 1
 
-        if (
-            (not self.force_teacher_free)
-            and bool(self.cfg.auto_lock_teacher_free)
-            and len(self._states) >= int(self.cfg.min_regimes_for_auto_lock)
-            and self.total_probes >= int(self.cfg.min_probes)
-            and self.weighted_mean_alpha() <= float(self.cfg.teacher_free_alpha_thresh)
-        ):
+        if self._can_auto_lock_stage3b():
             self.enter_teacher_free_phase()
 
         eff_alpha = self.get_alpha(key)
@@ -544,13 +567,15 @@ class RegimeWithdrawalTracker:
         return float(self.cfg.alpha_max)
 
     def is_teacher_needed(self, regime: Optional[Union[RegimeKey, Sequence[Any]]] = None) -> bool:
-        """Return `False` if Stage 3b hard-locked or `alpha == 0.0` for `regime`."""
+        """Return whether teacher guidance is needed for `regime`, or globally when `regime is None`.
+
+        When `regime is None`, returns `False` ONLY when Stage 3b hard-locked (`force_teacher_free`)
+        or `alpha_max <= 0.0`, since unobserved regimes continue receiving `alpha_max` during Stage 3a.
+        """
         if self.force_teacher_free:
             return False
         if regime is None:
-            if not self._states:
-                return float(self.cfg.alpha_max) > 0.0
-            return any(float(st.alpha) > 0.0 for st in self._states.values())
+            return float(self.cfg.alpha_max) > 0.0
         return self.get_alpha(regime) > 0.0
 
     def weighted_mean_alpha(self) -> float:
@@ -567,6 +592,68 @@ class RegimeWithdrawalTracker:
             a_sum += w * float(st.alpha)
         return (a_sum / w_sum) if w_sum > 0.0 else float(self.cfg.alpha_max)
 
+    def mature_regimes(self) -> list[RegimeKey]:
+        """Return distinct primary regimes that have exited warmup (`n_probes >= min_probes`)."""
+        min_p = int(self.cfg.min_probes)
+        return [k for k, st in sorted(self._states.items()) if int(st.n_probes) >= min_p]
+
+    @staticmethod
+    def _regime_matches_bucket(key: RegimeKey, bucket: str) -> bool:
+        dom, shape_bucket, wired, is_blind = key
+        if bucket == "large_scale":
+            return shape_bucket in LARGE_SCALE_SHAPE_BUCKETS
+        if bucket == "nonlinear":
+            return dom in NONLINEAR_DOMAINS
+        if bucket == "wired":
+            return bool(wired)
+        if bucket == "blind":
+            return bool(is_blind)
+        raise ValueError(f"Unsupported auto-lock bucket {bucket!r}")
+
+    def auto_lock_coverage(self, *, require_below_thresh: bool = False) -> dict[str, bool]:
+        """Return cross-regime coverage across `VALID_AUTO_LOCK_BUCKETS` over mature regimes."""
+        mature = self.mature_regimes()
+        if require_below_thresh:
+            thresh = float(self.cfg.teacher_free_alpha_thresh)
+            eligible = [
+                k
+                for k in mature
+                if (not self._is_safety_vetoed(self._states[k]))
+                and float(self._states[k].alpha) <= thresh
+            ]
+        else:
+            eligible = mature
+        return {
+            bucket: any(self._regime_matches_bucket(k, bucket) for k in eligible)
+            for bucket in VALID_AUTO_LOCK_BUCKETS
+        }
+
+    def missing_auto_lock_buckets(self, *, require_below_thresh: bool = True) -> tuple[str, ...]:
+        """Return required cross-regime buckets not yet satisfied for opt-in Stage 3b auto-lock."""
+        if not bool(self.cfg.require_cross_regime_coverage_for_auto_lock):
+            return ()
+        cov = self.auto_lock_coverage(require_below_thresh=require_below_thresh)
+        return tuple(b for b in self.cfg.required_auto_lock_buckets if not cov.get(b, False))
+
+    def _can_auto_lock_stage3b(self) -> bool:
+        """Check whether opt-in global Stage 3b auto-lock is permitted under all coverage & safety guards."""
+        if self.force_teacher_free or (not bool(self.cfg.auto_lock_stage3b)):
+            return False
+        mature = self.mature_regimes()
+        if len(mature) < int(self.cfg.min_observed_regimes_for_auto_lock):
+            return False
+        if any(self._is_safety_vetoed(self._states[k]) for k in mature):
+            return False
+        if bool(self.cfg.require_cross_regime_coverage_for_auto_lock):
+            if self.missing_auto_lock_buckets(require_below_thresh=True):
+                return False
+        thresh = float(self.cfg.teacher_free_alpha_thresh)
+        unweighted_mature_alpha = sum(float(self._states[k].alpha) for k in mature) / float(len(mature))
+        return (
+            self.weighted_mean_alpha() <= thresh
+            and unweighted_mature_alpha <= thresh
+        )
+
     def enter_teacher_free_phase(self) -> None:
         """Permanently lock Stage 3b teacher-free mode (`alpha == 0.0` for all regimes)."""
         self.force_teacher_free = True
@@ -579,9 +666,11 @@ class RegimeWithdrawalTracker:
 
     def state_dict(self) -> dict[str, Any]:
         """Serialize complete tracker state into a JSON- and `torch.save`-safe dict for bit-exact resume."""
+        cfg_dict = asdict(self.cfg)
+        cfg_dict["required_auto_lock_buckets"] = list(self.cfg.required_auto_lock_buckets)
         return {
             "version": int(self.STATE_DICT_VERSION),
-            "config": asdict(self.cfg),
+            "config": cfg_dict,
             "force_teacher_free": bool(self.force_teacher_free),
             "total_probes": int(self.total_probes),
             "states": [
@@ -651,7 +740,15 @@ class RegimeWithdrawalTracker:
     def from_state_dict(cls, state_dict: Mapping[str, Any]) -> "RegimeWithdrawalTracker":
         """Reconstruct a `RegimeWithdrawalTracker` (config + state) from `state_dict()`."""
         cfg_raw = state_dict.get("config")
-        cfg = RegimeWithdrawalConfig(**dict(cfg_raw)) if isinstance(cfg_raw, Mapping) else RegimeWithdrawalConfig()
+        if isinstance(cfg_raw, Mapping):
+            cfg_kw = dict(cfg_raw)
+            # Legacy #631 checkpoints stored premature auto-lock fields; strip them so
+            # resumed checkpoints inherit the safe default (`auto_lock_stage3b=False`).
+            cfg_kw.pop("auto_lock_teacher_free", None)
+            cfg_kw.pop("min_regimes_for_auto_lock", None)
+            cfg = RegimeWithdrawalConfig(**cfg_kw)
+        else:
+            cfg = RegimeWithdrawalConfig()
         tracker = cls(cfg)
         tracker.load_state_dict(state_dict)
         return tracker
@@ -669,6 +766,7 @@ class RegimeWithdrawalTracker:
             min_a = float(self.cfg.alpha_max)
             max_a = float(self.cfg.alpha_max)
 
+        mature = self.mature_regimes()
         n_withdrawn = sum(1 for st in self._states.values() if bool(st.withdrawn) or self.force_teacher_free)
         n_vetoed = sum(
             1
@@ -690,11 +788,15 @@ class RegimeWithdrawalTracker:
         }
         return {
             "force_teacher_free": bool(self.force_teacher_free),
+            "auto_lock_stage3b": bool(self.cfg.auto_lock_stage3b),
             "weighted_mean_alpha": float(self.weighted_mean_alpha()),
             "total_probes": int(self.total_probes),
             "n_regimes_seen": len(self._states),
+            "n_regimes_mature": len(mature),
             "n_regimes_withdrawn": int(n_withdrawn),
             "n_regimes_vetoed": int(n_vetoed),
+            "auto_lock_coverage": self.auto_lock_coverage(require_below_thresh=False),
+            "missing_auto_lock_buckets": list(self.missing_auto_lock_buckets(require_below_thresh=True)),
             "min_alpha": float(min_a),
             "max_alpha": float(max_a),
             "per_regime": per_regime,
@@ -1020,6 +1122,9 @@ def run_paired_fresh_train_probe(
 
 __all__ = [
     "VALID_SHAPE_BUCKETS",
+    "LARGE_SCALE_SHAPE_BUCKETS",
+    "NONLINEAR_DOMAINS",
+    "VALID_AUTO_LOCK_BUCKETS",
     "RegimeKey",
     "ParentRegimeKey",
     "normalize_shape_bucket",
