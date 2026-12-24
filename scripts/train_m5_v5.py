@@ -219,6 +219,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # Stage Schedules
     ap.add_argument("--stage1a-iters", type=int, default=None)
     ap.add_argument("--stage1b-iters", type=int, default=None)
+    ap.add_argument(
+        "--stage1-interleave-1a-every",
+        type=int,
+        default=0,
+        help="During Stage 1b, collect 1 fresh Stage 1a teacher trajectory every N iters to keep buf_1a fresh (0=off)",
+    )
     ap.add_argument("--stage3a-iters", type=int, default=None)
     ap.add_argument("--stage3b-iters", type=int, default=None)
     ap.add_argument("--stage3b-start-iter", type=int, default=None)
@@ -482,6 +488,7 @@ def build_v5_configs_from_args(
             demo_cache_mode=args.demo_cache_mode,
             stage1a_iters=stage1a_iters,
             stage1b_iters=stage1b_iters,
+            interleave_1a_every=int(args.stage1_interleave_1a_every),
             batch_size=s1_batch_size,
             max_batch_24=s1_mb24,
             max_batch_48=s1_mb48,

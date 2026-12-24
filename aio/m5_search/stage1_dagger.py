@@ -250,6 +250,7 @@ class Stage1DaggerConfig:
     # Phase 1a / Phase 1b Schedule & Multi-Domain Episode Settings
     stage1a_iters: int = 200
     stage1b_iters: int = 100
+    interleave_1a_every: int = 0
     batch_size: int = 32
     max_batch_24: int = 24
     max_batch_48: int = 12
@@ -312,6 +313,8 @@ class Stage1DaggerConfig:
             raise ValueError("stage1a_iters and stage1b_iters must be >= 0")
         if int(self.stage1a_iters) + int(self.stage1b_iters) < 1:
             raise ValueError("Total Stage 1 iterations (stage1a_iters + stage1b_iters) must be >= 1")
+        if int(self.interleave_1a_every) < 0:
+            raise ValueError(f"interleave_1a_every must be >= 0, got {self.interleave_1a_every!r}")
         if int(self.episode_steps) < 1:
             raise ValueError(f"episode_steps must be >= 1, got {self.episode_steps!r}")
         if int(self.batch_size) < 1:
@@ -1615,9 +1618,15 @@ class M5Stage1DaggerTrainer:
                 steps=int(cfg.episode_steps),
             )
 
+        def _collect_phase(idx_check: int) -> Literal["1a", "1b"]:
+            if idx_check < int(cfg.stage1a_iters):
+                return "1a"
+            k_1a = int(cfg.interleave_1a_every)
+            return "1a" if (k_1a > 0 and ((idx_check - int(cfg.stage1a_iters)) % k_1a == (k_1a - 1))) else "1b"
+
         def _is_cached_1a(idx_check: int) -> bool:
             if (
-                idx_check < int(cfg.stage1a_iters)
+                _collect_phase(idx_check) == "1a"
                 and cfg.demo_cache_mode == "load"
                 and cfg.demo_cache_dir is not None
                 and str(cfg.demo_cache_dir).strip() != ""
@@ -1638,7 +1647,9 @@ class M5Stage1DaggerTrainer:
 
             for iter_idx in range(self.start_step, stop_step):
                 completed_step = iter_idx + 1
-                phase: Literal["1a", "1b"] = "1a" if iter_idx < int(cfg.stage1a_iters) else "1b"
+                in_1b_regime = iter_idx >= int(cfg.stage1a_iters)
+                collect_phase: Literal["1a", "1b"] = _collect_phase(iter_idx)
+                sample_phase: Literal["1a", "1b"] = "1b" if in_1b_regime else "1a"
                 step_timers: dict[str, float] = {}
 
                 if prefetcher is not None:
@@ -1653,7 +1664,7 @@ class M5Stage1DaggerTrainer:
                 cache_path: Optional[Path] = (
                     Path(cfg.demo_cache_dir).expanduser() / f"traj_{iter_idx:04d}.pt"
                     if (
-                        phase == "1a"
+                        collect_phase == "1a"
                         and cfg.demo_cache_dir is not None
                         and str(cfg.demo_cache_dir).strip() != ""
                         and cfg.demo_cache_mode in ("save", "load")
@@ -1666,7 +1677,7 @@ class M5Stage1DaggerTrainer:
                     if isinstance(cached_obj, Stage1Trajectory):
                         traj = cached_obj
                         collect_info = {
-                            "phase": phase,
+                            "phase": collect_phase,
                             "teacher_kind": traj.teacher_kind,
                             "teacher_reason": "demo_cache_load",
                             "domain": traj.domain,
@@ -1696,7 +1707,7 @@ class M5Stage1DaggerTrainer:
                         loaded_cached = True
                 if not loaded_cached:
                     traj, collect_info = self.collect_trajectory(
-                        iter_idx, phase=phase, step_timers=step_timers, prefetcher=prefetcher
+                        iter_idx, phase=collect_phase, step_timers=step_timers, prefetcher=prefetcher
                     )
                     if cache_path is not None and cfg.demo_cache_mode == "save":
                         cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1719,7 +1730,7 @@ class M5Stage1DaggerTrainer:
                         chosen_traj = traj
                     else:
                         chosen_traj = self.replay.sample(
-                            current_phase=phase,
+                            current_phase=sample_phase,
                             mix_1a_frac=float(cfg.replay_mix_1a_frac),
                             rng=self._rng,
                         )
@@ -1750,7 +1761,7 @@ class M5Stage1DaggerTrainer:
 
                 row: dict[str, Any] = {
                     "step": int(completed_step),
-                    "phase": phase,
+                    "phase": collect_phase,
                     "lr": float(lr_now),
                     "replay_size_1a": len(self.replay.buf_1a),
                     "replay_size_1b": len(self.replay.buf_1b),
@@ -1776,7 +1787,7 @@ class M5Stage1DaggerTrainer:
 
                 if int(cfg.log_every) > 0 and (completed_step % int(cfg.log_every) == 0 or completed_step == stop_step):
                     print(
-                        f"[stage1:{phase} step={completed_step}/{total_iters}] "
+                        f"[stage1:{collect_phase} step={completed_step}/{total_iters}] "
                         f"teacher={collect_info['teacher_kind']} dom={collect_info['domain']}:{collect_info['family']} "
                         f"prior={collect_info['prior_mode']} "
                         f"pi={mean_upd['loss_pi']:.4f} pi/z={mean_upd['pi_over_zero']:.3f} "
