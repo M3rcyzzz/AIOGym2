@@ -84,6 +84,7 @@ M5_SIZES: dict[str, tuple[int, int, int, int, int, int, int, int]] = {
     "small": (272, 128, 2, 2, 2, 8, 32, 2),
     "medium": (448, 192, 3, 3, 2, 7, 32, 2),
     "large": (640, 256, 4, 4, 2, 10, 48, 2),
+    "xl100m": (1024, 192, 3, 3, 2, 16, 32, 2),
 }
 
 _FORBIDDEN_DEPLOY_FRAGMENTS: tuple[str, ...] = (

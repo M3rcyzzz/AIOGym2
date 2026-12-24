@@ -46,7 +46,7 @@ COLAB_RUNS_ROOTS = ('/content/runs', '/content/AIOGym2/runs', '/content/aio')
 CURVE_MAX_TRAIN_POINTS = 120
 CURVE_OP_EMA_ALPHA = 0.10
 PAYLOAD_BUDGET_BYTES = 145_000
-M5_SIZE_PARAMS = {'tiny': '0.9M', 'small': '7.8M', 'medium': '25.2M', 'large': '60.6M'}
+M5_SIZE_PARAMS = {'tiny': '0.9M', 'small': '7.8M', 'medium': '25.2M', 'large': '60.6M', 'xl100m': '100.6M'}
 DEV_LOG_RE = re.compile(
     r'\[m5(?:_search)? dev-(screen|full720) @ step (\d+)\]\s+'
     r'dev_(?:screen|full720)_score=([^\s]+).*?'
@@ -186,7 +186,7 @@ def _parse_m5_label(name, cmd=None, config=None):
         if s_flag:
             size = s_flag.strip().lower()
     if not size:
-        for sz in ('tiny', 'small', 'medium', 'large'):
+        for sz in ('tiny', 'small', 'medium', 'large', 'xl100m'):
             if sz in parts or sz in dot_parts:
                 size = sz
                 break
@@ -197,6 +197,8 @@ def _parse_m5_label(name, cmd=None, config=None):
             size = 'medium'
         elif any(p in ('60m', '61m', '60.6m') for p in parts) or any(p in ('60m', '61m') for p in dot_parts):
             size = 'large'
+        elif any(p in ('100m', '101m', '100.6m') for p in parts) or any(p in ('100m', '101m') for p in dot_parts):
+            size = 'xl100m'
 
     seed = None
     cfg_seed = _cfg_get(cfg, 'seed')
@@ -218,6 +220,9 @@ def _parse_m5_label(name, cmd=None, config=None):
         clean_name = re.sub(r'\.PureNeural$', '', model_name).strip()
         base_en = clean_name
         base_zh = clean_name
+    elif size == 'xl100m':
+        base_en = 'AIO M.5.101M'
+        base_zh = 'AIO M.5.101M'
     elif size in M5_SIZE_PARAMS:
         sz_cap = size.capitalize()
         pm_str = M5_SIZE_PARAMS[size]
