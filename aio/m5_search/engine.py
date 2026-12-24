@@ -97,6 +97,17 @@ from aio.m4.obs_v2 import (
     init_obs_v2_state,
     stack_obs_v2_steps,
 )
+from aio.m5_search.disagreement_roots import (
+    DisagreementRootConfig,
+    DisagreementRootScorer,
+    ROOT_SOURCE_DISAGREEMENT,
+    ROOT_SOURCE_FALLBACK,
+    ROOT_SOURCE_FIXED,
+    ROOT_SOURCE_RANDOM_FLOOR,
+    default_m5_ring_slots,
+    lookup_m5_state_ring,
+    push_m5_state_ring,
+)
 from aio.m5_search.horizon_adapt import compute_causal_delay_horizon
 from aio.m5_search.replay_reanalyze import (
     ChunkForwardGroup,
@@ -384,6 +395,12 @@ class SearchDistillConfig:
     allow_tf32: bool = False
     compile_policy: bool = False
 
+    # V5 Stage 2 Disagreement-Focused Root Scheduler + Handback-Consistent Search (opt-in!)
+    disagreement_roots: bool = False
+    random_fork_floor_frac: float = 0.20
+    disagree_refractory_ticks: int = 16
+    handback_consistent_eval: bool = False
+
     # Off-Policy Replay & Periodic Reanalyze
     replay_capacity: int = 2048
     max_prefix_len: int = 128
@@ -508,6 +525,14 @@ class SearchDistillConfig:
             raise ValueError(f"lambda_revise must be >= 0, got {self.lambda_revise!r}")
         if not (0.0 < float(self.persist_omega_decay) <= 1.0):
             raise ValueError(f"persist_omega_decay must be in (0, 1], got {self.persist_omega_decay!r}")
+        if not (0.0 <= float(self.random_fork_floor_frac) <= 1.0):
+            raise ValueError(
+                f"random_fork_floor_frac must be in [0, 1], got {self.random_fork_floor_frac!r}"
+            )
+        if int(self.disagree_refractory_ticks) < 0:
+            raise ValueError(
+                f"disagree_refractory_ticks must be >= 0, got {self.disagree_refractory_ticks!r}"
+            )
 
     def to_m5_config(self) -> M5Config:
         return M5Config(
@@ -1025,6 +1050,7 @@ def _build_search_config(cfg: SearchDistillConfig, *, use_bf16: bool = False) ->
         "revise_counterfactual_prob": float(getattr(cfg, "revise_counterfactual_prob", 1.0)),
         "wakeup_counterfactual_prob": float(getattr(cfg, "wakeup_counterfactual_prob", 0.0)),
         "revise_tail_len": int(getattr(cfg, "revise_tail_len", 3)),
+        "handback_consistent_eval": bool(getattr(cfg, "handback_consistent_eval", False)),
     }
     try:
         accepted = {f.name for f in dc_fields(SearchConfig)}
@@ -1401,6 +1427,11 @@ class _StreamingEpisodeSlot:
     target_segments: int = 1
     h_roll_ep: int = 48
     quiet: bool = False
+    n_forks_ep: int = 6
+    saved_m5_ring: Optional[deque[tuple[int, M5State]]] = None
+    last_fork_tick_cpu: Optional[torch.Tensor] = None
+    prev_err_abs_cpu: Optional[torch.Tensor] = None
+    prev_auth_mask_cpu: Optional[torch.Tensor] = None
 
 
 def _episode_control_horizon(cfg: SearchDistillConfig) -> int:
@@ -1799,6 +1830,8 @@ class M5SearchDistillEngine:
         batch_override: Optional[tuple[ProcessBatch, SimState, dict[str, Any]]] = None,
         prefetcher: Optional[SearchBatchPrefetcher] = None,
         return_end_state: bool = False,
+        disagreement_cfg: Optional[DisagreementRootConfig] = None,
+        teacher_act_fn: Optional[Callable[..., tuple[torch.Tensor, torch.Tensor]]] = None,
     ) -> dict[str, Any]:
         """Collect one rollout segment (starting a fresh episode or continuing a parked streaming slot)."""
         cfg = self.cfg
@@ -1833,6 +1866,28 @@ class M5SearchDistillEngine:
         fresh_items: list[SearchReplayItem] = []
         lazy_hr = bool(getattr(cfg, "lazy_hist_ring", False))
         use_fp64_clip = not bool(getattr(cfg, "fast_fp32_clip", False))
+        use_disagree = bool(getattr(cfg, "disagreement_roots", False))
+        refresh_cadence = max(1, int(cfg.refresh))
+        m5_ring_slots = default_m5_ring_slots(max_pre_buf, refresh_cadence)
+        root_scorer: Optional[DisagreementRootScorer] = None
+        if use_disagree:
+            d_cfg = (
+                disagreement_cfg
+                if disagreement_cfg is not None
+                else DisagreementRootConfig(
+                    refresh=refresh_cadence,
+                    random_fork_floor_frac=float(getattr(cfg, "random_fork_floor_frac", 0.20)),
+                    refractory_ticks=int(getattr(cfg, "disagree_refractory_ticks", 16)),
+                    gamma=float(getattr(self.search_cfg, "gamma", 0.985)),
+                    guard_mode=str(cfg.guard_mode),
+                    cost_field=str(getattr(self.search_cfg, "cost_field", "loss")),
+                )
+            )
+            root_scorer = DisagreementRootScorer(d_cfg)
+        saved_m5_ring: deque[tuple[int, M5State]] = deque(maxlen=m5_ring_slots)
+        carry_last_fork_tick: Optional[torch.Tensor] = None
+        carry_prev_err_abs: Optional[torch.Tensor] = None
+        carry_prev_auth_mask: Optional[torch.Tensor] = None
 
         try:
             if resumed_slot is not None:
@@ -1842,6 +1897,7 @@ class M5SearchDistillEngine:
                 seg_idx = int(resumed_slot.seg_idx)
                 target_segments = max(1, int(getattr(resumed_slot, "target_segments", n_stream_segs)))
                 h_roll_ep = max(1, int(getattr(resumed_slot, "h_roll_ep", int(cfg.horizon_ticks))))
+                n_forks_ep = max(1, int(getattr(resumed_slot, "n_forks_ep", int(cfg.n_forks_per_ep))))
                 k_offset = int(resumed_slot.k_offset)
                 batch_cpu_cache: Optional[ProcessBatch] = resumed_slot.batch
                 if dev.type == "cuda":
@@ -1866,6 +1922,11 @@ class M5SearchDistillEngine:
                 saved_m5_by_tick = resumed_slot.saved_m5_by_tick
                 needed_m5_refcounts = resumed_slot.needed_m5_refcounts
                 seg_anchors = resumed_slot.seg_anchors
+                if resumed_slot.saved_m5_ring is not None:
+                    saved_m5_ring = resumed_slot.saved_m5_ring
+                carry_last_fork_tick = resumed_slot.last_fork_tick_cpu
+                carry_prev_err_abs = resumed_slot.prev_err_abs_cpu
+                carry_prev_auth_mask = resumed_slot.prev_auth_mask_cpu
                 hist_exec_act_dev = resumed_slot.hist_exec_act_cpu.to(device=dev, dtype=torch.float32)
                 hist_true_obs_y_dev = resumed_slot.hist_true_obs_y_cpu.to(device=dev, dtype=torch.float32)
                 hist_valid_cv_dev = resumed_slot.hist_valid_cv_cpu.to(device=dev, dtype=torch.bool)
@@ -1947,23 +2008,27 @@ class M5SearchDistillEngine:
                     h_roll_ep = int(ep_prof.h_roll_eff)
 
                 obs_v2_ring = deque(maxlen=max_pre_buf)
-                seg_anchors = _plan_episode_segment_anchors(
-                    episode_steps=ep_steps,
-                    n_forks_per_ep=n_forks_ep,
-                    stream_segments=target_segments,
-                    search_seed=tkt.search_seed,
-                    horizon_ticks=h_roll_ep,
-                    align=max(1, int(cfg.refresh)),
-                    parity_jitter=bool(getattr(cfg, "jitter_wired_fork_parity", False) and is_wired),
-                )
-                needed_m5_refcounts = {}
-                for s_i, anchors_s in enumerate(seg_anchors):
-                    k_off_s = pre_steps + s_i * ep_steps
-                    for ti_a in anchors_s:
-                        t_need = (k_off_s + ti_a) - max_pre_buf
-                        if t_need > 0:
-                            needed_m5_refcounts[t_need] = needed_m5_refcounts.get(t_need, 0) + 1
                 saved_m5_by_tick = {}
+                needed_m5_refcounts = {}
+                if use_disagree:
+                    seg_anchors = [[] for _ in range(max(1, target_segments))]
+                    saved_m5_ring = deque(maxlen=m5_ring_slots)
+                else:
+                    seg_anchors = _plan_episode_segment_anchors(
+                        episode_steps=ep_steps,
+                        n_forks_per_ep=n_forks_ep,
+                        stream_segments=target_segments,
+                        search_seed=tkt.search_seed,
+                        horizon_ticks=h_roll_ep,
+                        align=refresh_cadence,
+                        parity_jitter=bool(getattr(cfg, "jitter_wired_fork_parity", False) and is_wired),
+                    )
+                    for s_i, anchors_s in enumerate(seg_anchors):
+                        k_off_s = pre_steps + s_i * ep_steps
+                        for ti_a in anchors_s:
+                            t_need = (k_off_s + ti_a) - max_pre_buf
+                            if t_need > 0:
+                                needed_m5_refcounts[t_need] = needed_m5_refcounts.get(t_need, 0) + 1
 
                 obs0 = hflash_observe(batch, state, 0, units="normalized", unpaired=unpaired_obs)
                 prior_b = _build_training_prior(obs0, prior_mode=tkt.prior_mode, seed=tkt.env_seed, device=dev)
@@ -1985,7 +2050,9 @@ class M5SearchDistillEngine:
                         obs_v2_p, obs_state = build_obs_v2_from_public_obs(
                             obs_p, mv_req=prev_req, state=obs_state, units="normalized", device=dev
                         )
-                        if needed_m5_refcounts.get(k_pre, 0) > 0:
+                        if use_disagree:
+                            push_m5_state_ring(saved_m5_ring, k_pre, m5_state, refresh=refresh_cadence)
+                        elif needed_m5_refcounts.get(k_pre, 0) > 0:
                             saved_m5_by_tick[k_pre] = m5_state_to_cpu(m5_state, clone=True)
                         with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
                             _mu_p, _ls_p, m5_state = policy.step_act(
@@ -2014,6 +2081,8 @@ class M5SearchDistillEngine:
                             calm=ep_calm,
                             unpermute=True,
                         )
+                        if use_disagree and root_scorer is not None:
+                            root_scorer.observe_tick(obs_v2_p, obs_raw=obs_p)
                         pending_obs_gpu.append(obs_v2_p)
                         seg_exec_act_hist.append(a_send.detach().to(device=dev, dtype=torch.float32))
                         seg_true_obs_y_hist.append(obs_p["cv_value"].detach().to(device=dev, dtype=torch.float32))
@@ -2030,6 +2099,9 @@ class M5SearchDistillEngine:
                         )
                         seg_valid_cv_hist.append(valid_cv_p.to(dtype=torch.bool))
                         prev_req = clip_p
+                    if use_disagree and root_scorer is not None:
+                        carry_prev_err_abs = root_scorer.prev_err_abs
+                        carry_prev_auth_mask = root_scorer.prev_auth_mask
 
                 stopped = (state.fail | state.tripped).to(device=sim_dev, dtype=torch.bool)
                 ever_tripped = state.tripped.to(device=sim_dev, dtype=torch.bool).clone()
@@ -2039,8 +2111,31 @@ class M5SearchDistillEngine:
                 guided_age = torch.full((b,), 999999, device=dev, dtype=torch.long)
 
             # 2. Roll out `episode_steps` ticks for current segment `seg_idx` + side-branch fork search
-            anchor_ticks = seg_anchors[seg_idx]
+            anchor_ticks = seg_anchors[seg_idx] if not use_disagree else []
             anchor_set = set(anchor_ticks)
+            if use_disagree and root_scorer is not None:
+                seg_budget_seed = (
+                    int(tkt.search_seed)
+                    if seg_idx == 0
+                    else int(_mix_hash(tkt.search_seed, seg_idx, "disagree_seg_budget") & 0x7FFFFFFF)
+                )
+                seg_budget = root_scorer.plan_segment_budget(
+                    episode_steps=ep_steps,
+                    n_forks_ep=n_forks_ep,
+                    seed=seg_budget_seed,
+                    horizon_ticks=h_roll_ep,
+                    k_offset=k_offset,
+                    parity_jitter=bool(getattr(cfg, "jitter_wired_fork_parity", False) and is_wired),
+                    anchor_fn=select_fork_anchor_ticks,
+                )
+                root_scorer.reset_segment(
+                    b,
+                    budget=seg_budget,
+                    device=dev,
+                    carry_last_fork_tick=carry_last_fork_tick,
+                    carry_prev_err_abs=carry_prev_err_abs,
+                    carry_prev_auth_mask=carry_prev_auth_mask,
+                )
 
             raw_op_sum_t = torch.zeros((), device=sim_dev, dtype=torch.float64)
             live_step_cnt_t = torch.zeros((), device=sim_dev, dtype=torch.long)
@@ -2075,6 +2170,10 @@ class M5SearchDistillEngine:
             belief_ent_vals: list[float] = []
             n_items_added = 0
             n_snapshots_stored = 0
+            n_root_disagree = 0
+            n_root_rand_floor = 0
+            n_root_fallback = 0
+            disagree_score_vals: list[float] = []
             empty_p_act_cpu = torch.zeros((0, nmv), dtype=torch.float32)
             empty_p_y_cpu = torch.zeros((0, ncv), dtype=torch.float32)
             empty_p_v_cpu = torch.zeros((0, ncv), dtype=torch.bool)
@@ -2082,461 +2181,116 @@ class M5SearchDistillEngine:
             for ti in range(ep_steps):
                 k_sim = k_offset + ti
                 obs = hflash_observe(batch, state, k_sim, units="normalized", unpaired=unpaired_obs)
-                obs_state_pre = obs_state.clone() if (ti in anchor_set) else None
+                is_cand_tick = (
+                    (root_scorer is not None and root_scorer.is_candidate_tick(ti))
+                    if use_disagree
+                    else (ti in anchor_set)
+                )
+                obs_state_pre = obs_state.clone() if is_cand_tick else None
                 obs_v2, obs_state_next = build_obs_v2_from_public_obs(
                     obs, mv_req=prev_req, state=obs_state, units="normalized", device=dev
                 )
 
-                # Snapshot detached CPU M5State ONLY on ticks required as `init_m5_state` by upcoming forks
-                if needed_m5_refcounts.get(k_sim, 0) > 0:
+                # Snapshot detached CPU M5State: 18-slot refresh-aligned ring (disagreement mode) or static refcounts
+                if use_disagree:
+                    push_m5_state_ring(saved_m5_ring, k_sim, m5_state, refresh=refresh_cadence)
+                elif needed_m5_refcounts.get(k_sim, 0) > 0:
                     saved_m5_by_tick[k_sim] = m5_state_to_cpu(m5_state, clone=True)
 
                 fork_res: Optional[Any] = None
                 alive_indices = torch.empty((0,), device=sim_dev, dtype=torch.long)
                 all_alive = False
+                did_fork_tick = False
+                fork_unit_list: list[int] = []
+                fork_root_sources: list[str] = []
+                fork_disagree_scores: list[float] = []
+                fork_force_full_eval = False
+                m5_state_pre_for_fork: M5State = m5_state
+                precomputed_step_act: Optional[tuple[torch.Tensor, M5State]] = None
 
-                # Fork search at anchor ticks using exact pre-step causal state
-                if ti in anchor_set:
+                if use_disagree and root_scorer is not None and is_cand_tick:
+                    m5_state_pre_for_fork = m5_state.clone()
+                    with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                        mu_pre, _ls_pre, m5_state_after_0 = policy.step_act(
+                            obs_v2, prior_b, dt_b, m5_state, lazy_hist_ring=lazy_hr
+                        )
+                    mu_pre_f = torch.nan_to_num(mu_pre.float(), nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
+                    precomputed_step_act = (mu_pre_f, m5_state_after_0)
+                    auth_cur, a_stu_cur = compute_public_write_auth_and_clip(
+                        obs, mu_pre_f, device=dev, unbatched=False, use_fp64=use_fp64_clip
+                    )
+
+                    a_tea_cur: Optional[torch.Tensor] = None
+                    tea_active_cur: Optional[torch.Tensor] = None
+                    if teacher_act_fn is not None:
+                        a_tea_cur, tea_active_cur = teacher_act_fn(
+                            obs=obs,
+                            obs_v2=obs_v2,
+                            batch=batch,
+                            sim_state=state,
+                            k_sim=k_sim,
+                            prior=prior_b,
+                            unpaired_obs=unpaired_obs,
+                        )
+                    # Strictly causal blind gate for teacher disagreement masking (Art. 3)
+                    if unpaired_obs or bool(batch.blind):
+                        blind_gate_u = torch.ones((b,), device=dev, dtype=torch.bool)
+                    elif tkt.prior_mode != "full":
+                        p_poss = prior_b[..., 0] > 0.5
+                        p_sgn = prior_b[..., 1].abs() > 0.5
+                        p_kn = prior_b[..., 2] > 0.5
+                        mv_kn = (p_poss & p_sgn & p_kn).any(dim=1)
+                        mv_act_b = obs_v2.mv_mask > 0.5
+                        blind_gate_u = (mv_act_b & (~mv_kn)).any(dim=1)
+                    else:
+                        blind_gate_u = torch.zeros((b,), device=dev, dtype=torch.bool)
+
+                    screen_seed = int(
+                        _mix_hash(tkt.search_seed, iter_idx, k_sim, "disagree_qgap_screen") & 0x7FFFFFFF
+                    )
+                    decision = root_scorer.decide_at_tick(
+                        ti=ti,
+                        k_sim=k_sim,
+                        alive_mask=(~stopped),
+                        obs_v2=obs_v2,
+                        a_stu=a_stu_cur,
+                        auth_mask=auth_cur,
+                        obs_raw=obs,
+                        a_tea=a_tea_cur,
+                        teacher_active_u=tea_active_cur,
+                        blind_ent_gate=blind_gate_u,
+                        unpaired_obs=unpaired_obs,
+                        policy=policy,
+                        value_head=value_head,
+                        batch=batch,
+                        sim_state=state,
+                        obs_state_after_0=obs_state_next,
+                        m5_state_after_0=m5_state_after_0,
+                        prior=prior_b,
+                        dt=dt_b,
+                        bootstrap_weight=bw,
+                        calm=ep_calm,
+                        use_bf16=self.use_bf16,
+                        search_seed=screen_seed,
+                        lazy_hist_ring=lazy_hr,
+                        use_fp64_clip=use_fp64_clip,
+                    )
+                    if decision.should_fork and len(decision.unit_indices) > 0:
+                        did_fork_tick = True
+                        fork_unit_list = list(decision.unit_indices)
+                        fork_root_sources = list(decision.root_sources)
+                        fork_disagree_scores = list(decision.disagree_scores)
+                        fork_force_full_eval = bool(decision.force_full_eval)
+                        alive_indices = torch.tensor(fork_unit_list, device=sim_dev, dtype=torch.long)
+                elif (not use_disagree) and (ti in anchor_set):
                     alive_mask_sim = ~stopped
                     alive_indices = torch.nonzero(alive_mask_sim, as_tuple=False).squeeze(-1)
                     if int(alive_indices.numel()) > 0:
-                        alive_list = alive_indices.detach().cpu().tolist()
-                        all_alive = len(alive_list) == b
-                        if all_alive:
-                            b_srch = batch
-                            st_srch = state
-                            os_srch = obs_state_pre
-                            m5_srch = m5_state
-                            prq_srch = prev_req
-                            pri_srch = prior_b
-                            dt_srch = dt_b
-                            em_prev_srch = elite_macro_prev
-                        else:
-                            idx_dev = alive_indices.to(device=dev, dtype=torch.long)
-                            b_srch = batch.select_units(alive_indices)
-                            st_srch = state.select_units(alive_indices)
-                            os_srch = select_obs_v2_state(obs_state_pre, idx_dev, device=dev)  # type: ignore[arg-type]
-                            m5_srch = m5_state.detach().index_select(idx_dev, dim=0).clone()
-                            m5_srch.cached_edge_proj = None
-                            prq_srch = prev_req.index_select(0, idx_dev)
-                            pri_srch = prior_b.index_select(0, idx_dev)
-                            dt_srch = dt_b.index_select(0, idx_dev)
-                            em_prev_srch = (
-                                elite_macro_prev.index_select(0, idx_dev) if elite_macro_prev is not None else None
-                            )
-
-                        # Build full t=0..k_sim-1 prefix tensors `(B_a, T_pre, ...)` on `dev` for exact belief-set weighting
-                        full_act_dev = _concat_prefix_hist(hist_exec_act_dev, seg_exec_act_hist)
-                        full_y_dev = _concat_prefix_hist(hist_true_obs_y_dev, seg_true_obs_y_hist)
-                        full_v_dev = _concat_prefix_hist(hist_valid_cv_dev, seg_valid_cv_hist)
-                        if int(full_act_dev.shape[1]) > 0:
-                            if all_alive:
-                                p_act_dev = full_act_dev
-                                p_y_dev = full_y_dev
-                                p_v_dev = full_v_dev
-                            else:
-                                idx_dev_p = alive_indices.to(device=dev, dtype=torch.long)
-                                p_act_dev = full_act_dev.index_select(0, idx_dev_p)
-                                p_y_dev = full_y_dev.index_select(0, idx_dev_p)
-                                p_v_dev = full_v_dev.index_select(0, idx_dev_p)
-                        else:
-                            p_act_dev = torch.zeros((len(alive_list), 0, nmv), device=dev, dtype=torch.float32)
-                            p_y_dev = torch.zeros((len(alive_list), 0, ncv), device=dev, dtype=torch.float32)
-                            p_v_dev = torch.zeros((len(alive_list), 0, ncv), device=dev, dtype=torch.bool)
-
-                        fork_tick_key = ti if seg_idx == 0 else k_sim
-                        fork_seed = int(_mix_hash(tkt.search_seed, iter_idx, fork_tick_key, "fork_search") & 0x7FFFFFFF)
-                        res = invoke_search_at_fork(
-                            self.search_fn,
-                            policy=policy,
-                            value_head=value_head,
-                            batch=b_srch,
-                            sim_state=st_srch,
-                            obs_state=os_srch,  # type: ignore[arg-type]
-                            m5_state=m5_srch,
-                            prev_req=prq_srch,
-                            prior=pri_srch,
-                            dt=dt_srch,
-                            fork_tick=k_sim,
-                            search_cfg=self.search_cfg,
-                            unpaired_obs=unpaired_obs,
-                            prefix_exec_actions=p_act_dev,
-                            prefix_true_obs_y=p_y_dev,
-                            prefix_valid_cv=p_v_dev,
-                            bootstrap_weight=bw,
-                            elite_macro_prev=em_prev_srch,
-                            device=dev,
-                            use_bf16=self.use_bf16,
-                            seed=fork_seed,
-                            guard_mode=cfg.guard_mode,
-                            calm=ep_calm,
-                        )
-                        fork_res = res
-
-                        # Carry elite macro warm-start to subsequent forks in this episode
-                        em_out = res.elite_macro.detach().to(device=dev, dtype=torch.float32)
-                        if elite_macro_prev is None or elite_macro_prev.shape[1:] != em_out.shape[1:]:
-                            elite_macro_prev = torch.zeros((b, *em_out.shape[1:]), device=dev, dtype=torch.float32)
-                        if all_alive:
-                            elite_macro_prev = em_out.clone()
-                        else:
-                            elite_macro_prev[alive_indices.to(device=dev, dtype=torch.long)] = em_out
-
-                        # Flush buffered GPU obs steps in ONE batched D2H transfer per fork anchor
-                        _flush_pending_obs_to_cpu_ring(pending_obs_gpu, obs_v2_ring, max_pre_buf)
-                        # Lazily transfer full prefix traces to CPU ONLY if at least one unit stores a snapshot!
-                        p_act_cpu: Optional[torch.Tensor] = None
-                        p_y_cpu: Optional[torch.Tensor] = None
-                        p_v_cpu: Optional[torch.Tensor] = None
-
-                        # Resolve exact long-horizon `init_m5_state` entering `obs_v2_ring[0]` (None when t_start == 0)
-                        t_start = k_sim - len(obs_v2_ring)
-                        init_m5_batch_cpu: Optional[M5State] = None
-                        if t_start > 0:
-                            init_m5_batch_cpu = saved_m5_by_tick.get(t_start)
-                            if init_m5_batch_cpu is not None and int(init_m5_batch_cpu.tick) != t_start:
-                                raise RuntimeError(
-                                    f"Streaming M5State tick mismatch at fork_tick={k_sim}: "
-                                    f"expected init tick={t_start}, got {int(init_m5_batch_cpu.tick)}"
-                                )
-
-                        # Public write-authority mask at fork tick `t_f`
-                        auth_fork_all, _ = compute_public_write_auth_and_clip(
-                            obs,
-                            torch.zeros((b, nmv), device=dev, dtype=torch.float32),
-                            device=dev,
-                            unbatched=False,
-                            use_fp64=use_fp64_clip,
-                        )
-                        auth_fork_cpu = auth_fork_all.detach().to(device="cpu", dtype=torch.bool)
-                        prior_cpu = prior_b.detach().to(device="cpu", dtype=torch.float32)
-                        dt_vals = dt_b.detach().to(device="cpu", dtype=torch.float32).tolist()
-                        prev_req_cpu = prev_req.detach().to(device="cpu", dtype=torch.float32)
-                        obs_v2_fork_cpu = obs_v2_step_to_cpu(obs_v2)
-
-                        obs_ring_list = list(obs_v2_ring)
-                        full_seq_batch_cpu = stack_obs_v2_steps(obs_ring_list + [obs_v2_fork_cpu], dim=1)
-                        sim_state_cpu: Optional[SimState] = None
-                        obs_state_pre_cpu: Optional[ObsV2State] = None
-
-                        cand_t0_cpu = res.cand_actions_t0.detach().to(device="cpu", dtype=torch.float32)
-                        cand_w_cpu = res.cand_weights.detach().to(device="cpu", dtype=torch.float32)
-                        conf_vals = res.sample_confidence.detach().to(device="cpu", dtype=torch.float32).tolist()
-                        tval_vals = res.target_value.detach().to(device="cpu", dtype=torch.float32).tolist()
-                        elite_cpu = res.elite_macro.detach().to(device="cpu", dtype=torch.float32)
-                        orig_q_list = res.orig_q.detach().to(device="cpu", dtype=torch.float32).tolist()
-                        best_q_list = res.best_q.detach().to(device="cpu", dtype=torch.float32).tolist()
-                        improv_list = res.improvement_over_orig.detach().to(device="cpu", dtype=torch.float32).tolist()
-                        bent_list = res.belief_entropy.detach().to(device="cpu", dtype=torch.float32).tolist()
-                        top2_margin_list = compute_top2_margin_rel(
-                            res, orig_scale_floor=float(cfg.orig_scale_floor)
-                        )
-                        res_cand_surv = getattr(res, "cand_survived", None)
-                        res_best_idx = getattr(res, "best_idx", None)
-                        n_alive_cur = len(alive_list)
-                        if (
-                            isinstance(res_cand_surv, torch.Tensor)
-                            and isinstance(res_best_idx, torch.Tensor)
-                            and res_cand_surv.ndim == 2
-                            and int(res_cand_surv.shape[0]) == n_alive_cur
-                            and int(res_best_idx.numel()) == n_alive_cur
-                        ):
-                            cs_cpu_f = res_cand_surv.detach().to(device="cpu", dtype=torch.bool)
-                            bi_cpu_f = res_best_idx.detach().to(device="cpu", dtype=torch.long).reshape(n_alive_cur)
-                            k_cs_f = int(cs_cpu_f.shape[1])
-                            bi_safe_f = bi_cpu_f.clamp(0, max(0, k_cs_f - 1))
-                            best_surv_list = [
-                                bool(cs_cpu_f[j, int(bi_safe_f[j].item())].item()) for j in range(n_alive_cur)
-                            ]
-                        else:
-                            best_surv_list = [True] * n_alive_cur
-
-                        res_stats = getattr(res, "stats", None) or {}
-                        h_eff_vals.append(float(res_stats.get("h_roll_eff", h_roll_ep)))
-                        if "persist_midpoint_revised_frac" in res_stats:
-                            persist_mid_rev_vals.append(float(res_stats["persist_midpoint_revised_frac"]))
-                        if "revise_trigger_frac" in res_stats:
-                            revise_trig_vals.append(float(res_stats["revise_trigger_frac"]))
-                        if "revise_win_frac" in res_stats:
-                            revise_win_vals.append(float(res_stats["revise_win_frac"]))
-                        if "wakeup_trigger_frac" in res_stats:
-                            wakeup_trig_vals.append(float(res_stats["wakeup_trigger_frac"]))
-                        if "wakeup_win_frac" in res_stats:
-                            wakeup_win_vals.append(float(res_stats["wakeup_win_frac"]))
-                        if "wakeup_mag_mean" in res_stats and float(res_stats["wakeup_mag_mean"]) > 0.0:
-                            wakeup_mag_vals.append(float(res_stats["wakeup_mag_mean"]))
-                        cw_counts_f = res_stats.get("cand_win_counts_by_kind")
-                        if isinstance(cw_counts_f, Mapping):
-                            for k_nm, k_cnt_v in cw_counts_f.items():
-                                iv_k = int(k_cnt_v)
-                                if iv_k > 0:
-                                    ep_cand_win_counts[str(k_nm)] = ep_cand_win_counts.get(str(k_nm), 0) + iv_k
-                        else:
-                            cw_rates_f = res_stats.get("cand_win_by_kind")
-                            if isinstance(cw_rates_f, Mapping):
-                                n_al_f = len(alive_list)
-                                for k_nm, k_rate_v in cw_rates_f.items():
-                                    iv_k = int(round(float(k_rate_v) * float(n_al_f)))
-                                    if iv_k > 0:
-                                        ep_cand_win_counts[str(k_nm)] = ep_cand_win_counts.get(str(k_nm), 0) + iv_k
-
-                        # Optional dense winner chunk outputs (ONE batched D2H transfer per fork anchor!)
-                        res_ca = getattr(res, "chunk_actions", None)
-                        res_cam = getattr(res, "chunk_auth_mask", None)
-                        res_cvt = getattr(res, "chunk_value_targets", None)
-                        res_cvm = getattr(res, "chunk_valid_mask", None)
-                        res_cobs = getattr(res, "chunk_obs_v2", None)
-                        has_res_chunks = res_ca is not None and res_cvm is not None
-                        ca_cpu = res_ca.detach().to(device="cpu", dtype=torch.float32) if has_res_chunks else None
-                        cam_cpu = (
-                            res_cam.detach().to(device="cpu", dtype=torch.bool)
-                            if (has_res_chunks and res_cam is not None)
-                            else None
-                        )
-                        cvt_cpu = (
-                            res_cvt.detach().to(device="cpu", dtype=torch.float32)
-                            if (has_res_chunks and res_cvt is not None)
-                            else None
-                        )
-                        cvm_cpu = res_cvm.detach().to(device="cpu", dtype=torch.bool) if has_res_chunks else None
-                        cobs_seq_cpu = (
-                            obs_v2_step_to_cpu(stack_obs_v2_steps(res_cobs, dim=1))
-                            if (has_res_chunks and res_cobs is not None and len(res_cobs) > 0)
-                            else None
-                        )
-
-                        # Optional V4.3 same-prefix contradictory readback counterfactual (`Branch R`)
-                        res_ra = getattr(res, "rev_actions", None)
-                        res_ram = getattr(res, "rev_auth_mask", None)
-                        res_rvm = getattr(res, "rev_valid_mask", None)
-                        res_robs = getattr(res, "rev_obs_v2", None)
-                        res_rtau = getattr(res, "rev_shock_tau", None)
-                        res_rkind = getattr(res, "rev_shock_kind", None)
-                        res_rconf = getattr(res, "rev_confidence", None)
-                        has_res_rev = (
-                            res_ra is not None
-                            and res_rvm is not None
-                            and res_robs is not None
-                            and len(res_robs) > 0
-                            and res_rtau is not None
-                            and res_rconf is not None
-                        )
-                        ra_cpu = res_ra.detach().to(device="cpu", dtype=torch.float32) if has_res_rev else None
-                        ram_cpu = (
-                            res_ram.detach().to(device="cpu", dtype=torch.bool)
-                            if (has_res_rev and res_ram is not None)
-                            else None
-                        )
-                        rvm_cpu = res_rvm.detach().to(device="cpu", dtype=torch.bool) if has_res_rev else None
-                        rtau_list = res_rtau.detach().to(device="cpu", dtype=torch.long).tolist() if has_res_rev else None
-                        rkind_list = (
-                            res_rkind.detach().to(device="cpu", dtype=torch.long).tolist()
-                            if (has_res_rev and res_rkind is not None)
-                            else None
-                        )
-                        rconf_list = res_rconf.detach().to(device="cpu", dtype=torch.float32).tolist() if has_res_rev else None
-                        robs_seq_cpu = obs_v2_step_to_cpu(stack_obs_v2_steps(res_robs, dim=1)) if has_res_rev else None
-
-                        for loc_i, orig_u in enumerate(alive_list):
-                            o_q = float(orig_q_list[loc_i])
-                            b_q = float(best_q_list[loc_i])
-                            imp = float(improv_list[loc_i])
-                            b_ent = float(bent_list[loc_i])
-                            if math.isfinite(o_q):
-                                orig_q_vals.append(o_q)
-                            if math.isfinite(b_q):
-                                best_q_vals.append(b_q)
-                            if math.isfinite(imp):
-                                improv_vals.append(imp)
-                                if imp > 0.0:
-                                    win_cnt += 1
-                            if math.isfinite(b_ent):
-                                belief_ent_vals.append(b_ent)
-                            fork_tick_vals.append(float(k_sim))
-                            total_searched += 1
-
-                            store_snap = (
-                                float(cfg.reanalyze_store_frac) > 0.0
-                                and _u64_float(_mix_hash(cfg.seed, iter_idx, fork_tick_key, orig_u, "store_snap"))
-                                < float(cfg.reanalyze_store_frac)
-                            )
-                            pb_u: Optional[ProcessBatch] = None
-                            ss_u: Optional[SimState] = None
-                            os_u: Optional[ObsV2State] = None
-                            item_is_pre_frozen = False
-                            if store_snap:
-                                if batch_cpu_cache is None:
-                                    batch_cpu_cache = batch.to("cpu")
-                                if sim_state_cpu is None:
-                                    sim_state_cpu = state.to("cpu")
-                                if obs_state_pre_cpu is None and obs_state_pre is not None:
-                                    obs_state_pre_cpu = obs_v2_state_to(obs_state_pre, "cpu")
-                                pb_u_raw = batch_cpu_cache.select_units([orig_u])
-                                ss_u = sim_state_cpu.select_units([orig_u])
-                                os_u = (
-                                    select_obs_v2_state(obs_state_pre_cpu, orig_u, device="cpu")
-                                    if obs_state_pre_cpu is not None
-                                    else None
-                                )
-                                n_snapshots_stored += 1
-                                if can_pre_freeze_snapshot(
-                                    pb_u_raw,
-                                    k_sim,
-                                    wired=is_wired,
-                                    prior_mode=tkt.prior_mode,
-                                    unpaired_obs=unpaired_obs,
-                                    prior=prior_cpu[orig_u],
-                                ):
-                                    pb_u = pre_freeze_snapshot_batch(pb_u_raw, k_sim)
-                                    item_is_pre_frozen = True
-                                    item_p_act = empty_p_act_cpu
-                                    item_p_y = empty_p_y_cpu
-                                    item_p_v = empty_p_v_cpu
-                                else:
-                                    pb_u = pb_u_raw
-                                    if p_act_cpu is None:
-                                        p_act_cpu = p_act_dev.detach().to(device="cpu", dtype=torch.float32)
-                                        p_y_cpu = p_y_dev.detach().to(device="cpu", dtype=torch.float32)
-                                        p_v_cpu = p_v_dev.detach().to(device="cpu", dtype=torch.bool)
-                                    assert p_act_cpu is not None and p_y_cpu is not None and p_v_cpu is not None
-                                    item_p_act = p_act_cpu[loc_i].clone()
-                                    item_p_y = p_y_cpu[loc_i].clone()
-                                    item_p_v = p_v_cpu[loc_i].clone()
-                            else:
-                                item_p_act = empty_p_act_cpu
-                                item_p_y = empty_p_y_cpu
-                                item_p_v = empty_p_v_cpu
-
-                            u_full_seq_cpu = select_obs_v2_step(full_seq_batch_cpu, orig_u, device="cpu")
-                            u_obs_prefix, u_obs_fork = split_obs_v2_full_seq(u_full_seq_cpu)
-                            init_m5_u = (
-                                select_m5_state_unit_cpu(init_m5_batch_cpu, orig_u)
-                                if init_m5_batch_cpu is not None
-                                else None
-                            )
-
-                            u_chunk_obs: Optional[ObsV2Step] = None
-                            u_chunk_act: Optional[torch.Tensor] = None
-                            u_chunk_auth: Optional[torch.Tensor] = None
-                            u_chunk_val: Optional[torch.Tensor] = None
-                            u_chunk_valid: Optional[torch.Tensor] = None
-                            u_chunk_len = 1
-                            if has_res_chunks and ca_cpu is not None and cvm_cpu is not None:
-                                m_i = max(1, int(cvm_cpu[loc_i].sum().item()))
-                                if (
-                                    m_i > 1
-                                    and cobs_seq_cpu is not None
-                                    and int(cobs_seq_cpu.cv_feat.shape[1]) >= (m_i - 1)
-                                ):
-                                    u_chunk_len = m_i
-                                    u_chunk_obs = _slice_obs_v2_time(
-                                        select_obs_v2_step(cobs_seq_cpu, loc_i, device="cpu"),
-                                        0,
-                                        m_i - 1,
-                                        contiguous=True,
-                                    )
-                                    u_chunk_act = ca_cpu[loc_i, :m_i].clone()
-                                    u_chunk_auth = cam_cpu[loc_i, :m_i].clone() if cam_cpu is not None else None
-                                    u_chunk_val = cvt_cpu[loc_i, :m_i].clone() if cvt_cpu is not None else None
-                                    u_chunk_valid = cvm_cpu[loc_i, :m_i].clone()
-                            chunk_len_vals.append(float(u_chunk_len))
-
-                            u_rev_obs: Optional[ObsV2Step] = None
-                            u_rev_act: Optional[torch.Tensor] = None
-                            u_rev_auth: Optional[torch.Tensor] = None
-                            u_rev_tau = 0
-                            u_rev_kind = 0
-                            u_rev_conf = 0.0
-                            if (
-                                has_res_rev
-                                and ra_cpu is not None
-                                and rvm_cpu is not None
-                                and rtau_list is not None
-                                and rconf_list is not None
-                                and robs_seq_cpu is not None
-                            ):
-                                r_tau_i = int(rtau_list[loc_i])
-                                r_conf_i = float(rconf_list[loc_i])
-                                m_r_i = int(rvm_cpu[loc_i].sum().item())
-                                obs_r_len_i = r_tau_i + m_r_i - 1
-                                if (
-                                    r_tau_i >= 1
-                                    and r_conf_i > 0.0
-                                    and m_r_i >= 1
-                                    and int(robs_seq_cpu.cv_feat.shape[1]) >= obs_r_len_i
-                                ):
-                                    u_rev_obs = _slice_obs_v2_time(
-                                        select_obs_v2_step(robs_seq_cpu, loc_i, device="cpu"),
-                                        0,
-                                        obs_r_len_i,
-                                        contiguous=True,
-                                    )
-                                    u_rev_act = ra_cpu[loc_i, :m_r_i].clone()
-                                    u_rev_auth = ram_cpu[loc_i, :m_r_i].clone() if ram_cpu is not None else None
-                                    u_rev_tau = r_tau_i
-                                    u_rev_kind = int(rkind_list[loc_i]) if rkind_list is not None else 0
-                                    u_rev_conf = r_conf_i
-
-                            item = SearchReplayItem(
-                                obs_prefix=u_obs_prefix,
-                                obs_v2_at_fork=u_obs_fork,
-                                prefix_exec_actions=item_p_act,
-                                prefix_true_obs_y=item_p_y,
-                                prefix_valid_cv=item_p_v,
-                                prior=prior_cpu[orig_u].clone(),
-                                dt=float(dt_vals[orig_u]),
-                                auth_mask=auth_fork_cpu[orig_u].clone(),
-                                cand_actions_t0=cand_t0_cpu[loc_i].clone(),
-                                cand_weights=cand_w_cpu[loc_i].clone(),
-                                sample_confidence=float(conf_vals[loc_i]),
-                                target_value=float(tval_vals[loc_i]),
-                                elite_macro=elite_cpu[loc_i].clone(),
-                                orig_q=o_q,
-                                best_q=b_q,
-                                improvement_over_orig=imp,
-                                plant_batch_unit=pb_u,
-                                sim_state_unit=ss_u,
-                                obs_state_unit=os_u,
-                                prev_req_unit=prev_req_cpu[orig_u].clone(),
-                                init_m5_state=init_m5_u,
-                                fork_tick=int(k_sim),
-                                unpaired_obs=unpaired_obs,
-                                domain=tkt.domain,
-                                family=tkt.family,
-                                family_tag=tkt.family,
-                                shape=tkt.shape,
-                                prior_mode=tkt.prior_mode,
-                                created_iter=int(iter_idx) + 1,
-                                reanalyzed_iter=int(iter_idx) + 1,
-                                wired=is_wired,
-                                quiet=ep_calm,
-                                guard_mode=cfg.guard_mode,
-                                chunk_obs_v2=u_chunk_obs,
-                                chunk_actions=u_chunk_act,
-                                chunk_auth_mask=u_chunk_auth,
-                                chunk_value_targets=u_chunk_val,
-                                chunk_valid_mask=u_chunk_valid,
-                                chunk_len=u_chunk_len,
-                                rev_obs_v2=u_rev_obs,
-                                rev_actions=u_rev_act,
-                                rev_auth_mask=u_rev_auth,
-                                rev_shock_tau=u_rev_tau,
-                                rev_shock_kind=u_rev_kind,
-                                rev_confidence=u_rev_conf,
-                                is_pre_frozen=item_is_pre_frozen,
-                                top2_margin_rel=float(top2_margin_list[loc_i]) if loc_i < len(top2_margin_list) else 1.0,
-                                best_survived=bool(best_surv_list[loc_i]),
-                                copy_obs=False,
-                            )
-                            self.replay_buffer.add(item)
-                            fresh_items.append(item)
-                            n_items_added += 1
-
-                        if t_start > 0 and t_start in needed_m5_refcounts:
-                            needed_m5_refcounts[t_start] -= 1
-                            if needed_m5_refcounts[t_start] <= 0:
-                                needed_m5_refcounts.pop(t_start, None)
-                                saved_m5_by_tick.pop(t_start, None)
+                        did_fork_tick = True
+                        fork_unit_list = alive_indices.detach().cpu().tolist()
+                        fork_root_sources = [ROOT_SOURCE_FIXED] * len(fork_unit_list)
+                        fork_disagree_scores = [0.0] * len(fork_unit_list)
+                        fork_force_full_eval = False
                     else:
                         t_start_dead = k_sim - min(k_sim, max_pre_buf)
                         if t_start_dead > 0 and t_start_dead in needed_m5_refcounts:
@@ -2545,13 +2299,487 @@ class M5SearchDistillEngine:
                                 needed_m5_refcounts.pop(t_start_dead, None)
                                 saved_m5_by_tick.pop(t_start_dead, None)
 
-                # Advance episode under frozen current policy (or search-guided persistent shift when active)
-                with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
-                    mu, _log_std, m5_state = policy.step_act(
-                        obs_v2, prior_b, dt_b, m5_state, lazy_hist_ring=lazy_hr
+                # Fork search on selected units using exact pre-step causal state
+                if did_fork_tick and len(fork_unit_list) > 0:
+                    alive_list = fork_unit_list
+                    all_alive = len(alive_list) == b
+                    if all_alive:
+                        b_srch = batch
+                        st_srch = state
+                        os_srch = obs_state_pre
+                        m5_srch = m5_state_pre_for_fork
+                        prq_srch = prev_req
+                        pri_srch = prior_b
+                        dt_srch = dt_b
+                        em_prev_srch = elite_macro_prev
+                    else:
+                        idx_dev = alive_indices.to(device=dev, dtype=torch.long)
+                        b_srch = batch.select_units(alive_indices)
+                        st_srch = state.select_units(alive_indices)
+                        os_srch = select_obs_v2_state(obs_state_pre, idx_dev, device=dev)  # type: ignore[arg-type]
+                        m5_srch = m5_state_pre_for_fork.detach().index_select(idx_dev, dim=0).clone()
+                        m5_srch.cached_edge_proj = None
+                        prq_srch = prev_req.index_select(0, idx_dev)
+                        pri_srch = prior_b.index_select(0, idx_dev)
+                        dt_srch = dt_b.index_select(0, idx_dev)
+                        em_prev_srch = (
+                            elite_macro_prev.index_select(0, idx_dev) if elite_macro_prev is not None else None
+                        )
+
+                    # Build full t=0..k_sim-1 prefix tensors `(B_a, T_pre, ...)` on `dev` for exact belief-set weighting
+                    full_act_dev = _concat_prefix_hist(hist_exec_act_dev, seg_exec_act_hist)
+                    full_y_dev = _concat_prefix_hist(hist_true_obs_y_dev, seg_true_obs_y_hist)
+                    full_v_dev = _concat_prefix_hist(hist_valid_cv_dev, seg_valid_cv_hist)
+                    if int(full_act_dev.shape[1]) > 0:
+                        if all_alive:
+                            p_act_dev = full_act_dev
+                            p_y_dev = full_y_dev
+                            p_v_dev = full_v_dev
+                        else:
+                            idx_dev_p = alive_indices.to(device=dev, dtype=torch.long)
+                            p_act_dev = full_act_dev.index_select(0, idx_dev_p)
+                            p_y_dev = full_y_dev.index_select(0, idx_dev_p)
+                            p_v_dev = full_v_dev.index_select(0, idx_dev_p)
+                    else:
+                        p_act_dev = torch.zeros((len(alive_list), 0, nmv), device=dev, dtype=torch.float32)
+                        p_y_dev = torch.zeros((len(alive_list), 0, ncv), device=dev, dtype=torch.float32)
+                        p_v_dev = torch.zeros((len(alive_list), 0, ncv), device=dev, dtype=torch.bool)
+
+                    fork_tick_key = ti if seg_idx == 0 else k_sim
+                    fork_seed = int(_mix_hash(tkt.search_seed, iter_idx, fork_tick_key, "fork_search") & 0x7FFFFFFF)
+                    res = invoke_search_at_fork(
+                        self.search_fn,
+                        policy=policy,
+                        value_head=value_head,
+                        batch=b_srch,
+                        sim_state=st_srch,
+                        obs_state=os_srch,  # type: ignore[arg-type]
+                        m5_state=m5_srch,
+                        prev_req=prq_srch,
+                        prior=pri_srch,
+                        dt=dt_srch,
+                        fork_tick=k_sim,
+                        search_cfg=self.search_cfg,
+                        unpaired_obs=unpaired_obs,
+                        prefix_exec_actions=p_act_dev,
+                        prefix_true_obs_y=p_y_dev,
+                        prefix_valid_cv=p_v_dev,
+                        bootstrap_weight=bw,
+                        elite_macro_prev=em_prev_srch,
+                        device=dev,
+                        use_bf16=self.use_bf16,
+                        seed=fork_seed,
+                        guard_mode=cfg.guard_mode,
+                        calm=ep_calm,
+                        force_full_eval=fork_force_full_eval,
                     )
-                mu_f = torch.nan_to_num(mu.float(), nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
-                if use_guided and ti in anchor_set and fork_res is not None and int(alive_indices.numel()) > 0:
+                    fork_res = res
+
+                    # Carry elite macro warm-start to subsequent forks in this episode
+                    em_out = res.elite_macro.detach().to(device=dev, dtype=torch.float32)
+                    if elite_macro_prev is None or elite_macro_prev.shape[1:] != em_out.shape[1:]:
+                        elite_macro_prev = torch.zeros((b, *em_out.shape[1:]), device=dev, dtype=torch.float32)
+                    if all_alive:
+                        elite_macro_prev = em_out.clone()
+                    else:
+                        elite_macro_prev[alive_indices.to(device=dev, dtype=torch.long)] = em_out
+
+                    # Flush buffered GPU obs steps in ONE batched D2H transfer per fork anchor
+                    _flush_pending_obs_to_cpu_ring(pending_obs_gpu, obs_v2_ring, max_pre_buf)
+                    # Lazily transfer full prefix traces to CPU ONLY if at least one unit stores a snapshot!
+                    p_act_cpu: Optional[torch.Tensor] = None
+                    p_y_cpu: Optional[torch.Tensor] = None
+                    p_v_cpu: Optional[torch.Tensor] = None
+
+                    # Resolve exact long-horizon `init_m5_state` entering `obs_prefix[0]`
+                    obs_slice_offset = 0
+                    t_start = k_sim - len(obs_v2_ring)
+                    init_m5_batch_cpu: Optional[M5State] = None
+                    if use_disagree:
+                        init_m5_batch_cpu, obs_slice_offset = lookup_m5_state_ring(
+                            saved_m5_ring,
+                            fork_tick=k_sim,
+                            obs_ring_len=len(obs_v2_ring),
+                        )
+                    elif t_start > 0:
+                        init_m5_batch_cpu = saved_m5_by_tick.get(t_start)
+                        if init_m5_batch_cpu is not None and int(init_m5_batch_cpu.tick) != t_start:
+                            raise RuntimeError(
+                                f"Streaming M5State tick mismatch at fork_tick={k_sim}: "
+                                f"expected init tick={t_start}, got {int(init_m5_batch_cpu.tick)}"
+                            )
+
+                    # Public write-authority mask at fork tick `t_f`
+                    auth_fork_all, _ = compute_public_write_auth_and_clip(
+                        obs,
+                        torch.zeros((b, nmv), device=dev, dtype=torch.float32),
+                        device=dev,
+                        unbatched=False,
+                        use_fp64=use_fp64_clip,
+                    )
+                    auth_fork_cpu = auth_fork_all.detach().to(device="cpu", dtype=torch.bool)
+                    prior_cpu = prior_b.detach().to(device="cpu", dtype=torch.float32)
+                    dt_vals = dt_b.detach().to(device="cpu", dtype=torch.float32).tolist()
+                    prev_req_cpu = prev_req.detach().to(device="cpu", dtype=torch.float32)
+                    obs_v2_fork_cpu = obs_v2_step_to_cpu(obs_v2)
+
+                    obs_ring_list = list(obs_v2_ring)
+                    if obs_slice_offset > 0:
+                        obs_ring_list = obs_ring_list[obs_slice_offset:]
+                    full_seq_batch_cpu = stack_obs_v2_steps(obs_ring_list + [obs_v2_fork_cpu], dim=1)
+                    sim_state_cpu: Optional[SimState] = None
+                    obs_state_pre_cpu: Optional[ObsV2State] = None
+
+                    cand_t0_cpu = res.cand_actions_t0.detach().to(device="cpu", dtype=torch.float32)
+                    cand_w_cpu = res.cand_weights.detach().to(device="cpu", dtype=torch.float32)
+                    conf_vals = res.sample_confidence.detach().to(device="cpu", dtype=torch.float32).tolist()
+                    tval_vals = res.target_value.detach().to(device="cpu", dtype=torch.float32).tolist()
+                    elite_cpu = res.elite_macro.detach().to(device="cpu", dtype=torch.float32)
+                    orig_q_list = res.orig_q.detach().to(device="cpu", dtype=torch.float32).tolist()
+                    best_q_list = res.best_q.detach().to(device="cpu", dtype=torch.float32).tolist()
+                    improv_list = res.improvement_over_orig.detach().to(device="cpu", dtype=torch.float32).tolist()
+                    bent_list = res.belief_entropy.detach().to(device="cpu", dtype=torch.float32).tolist()
+                    top2_margin_list = compute_top2_margin_rel(
+                        res, orig_scale_floor=float(cfg.orig_scale_floor)
+                    )
+                    res_cand_surv = getattr(res, "cand_survived", None)
+                    res_best_idx = getattr(res, "best_idx", None)
+                    n_alive_cur = len(alive_list)
+                    if (
+                        isinstance(res_cand_surv, torch.Tensor)
+                        and isinstance(res_best_idx, torch.Tensor)
+                        and res_cand_surv.ndim == 2
+                        and int(res_cand_surv.shape[0]) == n_alive_cur
+                        and int(res_best_idx.numel()) == n_alive_cur
+                    ):
+                        cs_cpu_f = res_cand_surv.detach().to(device="cpu", dtype=torch.bool)
+                        bi_cpu_f = res_best_idx.detach().to(device="cpu", dtype=torch.long).reshape(n_alive_cur)
+                        k_cs_f = int(cs_cpu_f.shape[1])
+                        bi_safe_f = bi_cpu_f.clamp(0, max(0, k_cs_f - 1))
+                        best_surv_list = [
+                            bool(cs_cpu_f[j, int(bi_safe_f[j].item())].item()) for j in range(n_alive_cur)
+                        ]
+                    else:
+                        best_surv_list = [True] * n_alive_cur
+
+                    res_stats = getattr(res, "stats", None) or {}
+                    h_eff_vals.append(float(res_stats.get("h_roll_eff", h_roll_ep)))
+                    if "persist_midpoint_revised_frac" in res_stats:
+                        persist_mid_rev_vals.append(float(res_stats["persist_midpoint_revised_frac"]))
+                    if "revise_trigger_frac" in res_stats:
+                        revise_trig_vals.append(float(res_stats["revise_trigger_frac"]))
+                    if "revise_win_frac" in res_stats:
+                        revise_win_vals.append(float(res_stats["revise_win_frac"]))
+                    if "wakeup_trigger_frac" in res_stats:
+                        wakeup_trig_vals.append(float(res_stats["wakeup_trigger_frac"]))
+                    if "wakeup_win_frac" in res_stats:
+                        wakeup_win_vals.append(float(res_stats["wakeup_win_frac"]))
+                    if "wakeup_mag_mean" in res_stats and float(res_stats["wakeup_mag_mean"]) > 0.0:
+                        wakeup_mag_vals.append(float(res_stats["wakeup_mag_mean"]))
+                    cw_counts_f = res_stats.get("cand_win_counts_by_kind")
+                    if isinstance(cw_counts_f, Mapping):
+                        for k_nm, k_cnt_v in cw_counts_f.items():
+                            iv_k = int(k_cnt_v)
+                            if iv_k > 0:
+                                ep_cand_win_counts[str(k_nm)] = ep_cand_win_counts.get(str(k_nm), 0) + iv_k
+                    else:
+                        cw_rates_f = res_stats.get("cand_win_by_kind")
+                        if isinstance(cw_rates_f, Mapping):
+                            n_al_f = len(alive_list)
+                            for k_nm, k_rate_v in cw_rates_f.items():
+                                iv_k = int(round(float(k_rate_v) * float(n_al_f)))
+                                if iv_k > 0:
+                                    ep_cand_win_counts[str(k_nm)] = ep_cand_win_counts.get(str(k_nm), 0) + iv_k
+
+                    # Optional dense winner chunk outputs (ONE batched D2H transfer per fork anchor!)
+                    res_ca = getattr(res, "chunk_actions", None)
+                    res_cam = getattr(res, "chunk_auth_mask", None)
+                    res_cvt = getattr(res, "chunk_value_targets", None)
+                    res_cvm = getattr(res, "chunk_valid_mask", None)
+                    res_cobs = getattr(res, "chunk_obs_v2", None)
+                    has_res_chunks = res_ca is not None and res_cvm is not None
+                    ca_cpu = res_ca.detach().to(device="cpu", dtype=torch.float32) if has_res_chunks else None
+                    cam_cpu = (
+                        res_cam.detach().to(device="cpu", dtype=torch.bool)
+                        if (has_res_chunks and res_cam is not None)
+                        else None
+                    )
+                    cvt_cpu = (
+                        res_cvt.detach().to(device="cpu", dtype=torch.float32)
+                        if (has_res_chunks and res_cvt is not None)
+                        else None
+                    )
+                    cvm_cpu = res_cvm.detach().to(device="cpu", dtype=torch.bool) if has_res_chunks else None
+                    cobs_seq_cpu = (
+                        obs_v2_step_to_cpu(stack_obs_v2_steps(res_cobs, dim=1))
+                        if (has_res_chunks and res_cobs is not None and len(res_cobs) > 0)
+                        else None
+                    )
+
+                    # Optional V4.3 same-prefix contradictory readback counterfactual (`Branch R`)
+                    res_ra = getattr(res, "rev_actions", None)
+                    res_ram = getattr(res, "rev_auth_mask", None)
+                    res_rvm = getattr(res, "rev_valid_mask", None)
+                    res_robs = getattr(res, "rev_obs_v2", None)
+                    res_rtau = getattr(res, "rev_shock_tau", None)
+                    res_rkind = getattr(res, "rev_shock_kind", None)
+                    res_rconf = getattr(res, "rev_confidence", None)
+                    has_res_rev = (
+                        res_ra is not None
+                        and res_rvm is not None
+                        and res_robs is not None
+                        and len(res_robs) > 0
+                        and res_rtau is not None
+                        and res_rconf is not None
+                    )
+                    ra_cpu = res_ra.detach().to(device="cpu", dtype=torch.float32) if has_res_rev else None
+                    ram_cpu = (
+                        res_ram.detach().to(device="cpu", dtype=torch.bool)
+                        if (has_res_rev and res_ram is not None)
+                        else None
+                    )
+                    rvm_cpu = res_rvm.detach().to(device="cpu", dtype=torch.bool) if has_res_rev else None
+                    rtau_list = res_rtau.detach().to(device="cpu", dtype=torch.long).tolist() if has_res_rev else None
+                    rkind_list = (
+                        res_rkind.detach().to(device="cpu", dtype=torch.long).tolist()
+                        if (has_res_rev and res_rkind is not None)
+                        else None
+                    )
+                    rconf_list = res_rconf.detach().to(device="cpu", dtype=torch.float32).tolist() if has_res_rev else None
+                    robs_seq_cpu = obs_v2_step_to_cpu(stack_obs_v2_steps(res_robs, dim=1)) if has_res_rev else None
+
+                    for loc_i, orig_u in enumerate(alive_list):
+                        o_q = float(orig_q_list[loc_i])
+                        b_q = float(best_q_list[loc_i])
+                        imp = float(improv_list[loc_i])
+                        b_ent = float(bent_list[loc_i])
+                        if math.isfinite(o_q):
+                            orig_q_vals.append(o_q)
+                        if math.isfinite(b_q):
+                            best_q_vals.append(b_q)
+                        if math.isfinite(imp):
+                            improv_vals.append(imp)
+                            if imp > 0.0:
+                                win_cnt += 1
+                        if math.isfinite(b_ent):
+                            belief_ent_vals.append(b_ent)
+                        fork_tick_vals.append(float(k_sim))
+                        total_searched += 1
+
+                        r_src_i = (
+                            str(fork_root_sources[loc_i])
+                            if loc_i < len(fork_root_sources)
+                            else ROOT_SOURCE_FIXED
+                        )
+                        d_sc_i = (
+                            float(fork_disagree_scores[loc_i])
+                            if loc_i < len(fork_disagree_scores)
+                            else 0.0
+                        )
+                        if r_src_i == ROOT_SOURCE_DISAGREEMENT:
+                            n_root_disagree += 1
+                        elif r_src_i == ROOT_SOURCE_RANDOM_FLOOR:
+                            n_root_rand_floor += 1
+                        elif r_src_i == ROOT_SOURCE_FALLBACK:
+                            n_root_fallback += 1
+                        if use_disagree and math.isfinite(d_sc_i):
+                            disagree_score_vals.append(d_sc_i)
+
+                        store_snap = (
+                            float(cfg.reanalyze_store_frac) > 0.0
+                            and _u64_float(_mix_hash(cfg.seed, iter_idx, fork_tick_key, orig_u, "store_snap"))
+                            < float(cfg.reanalyze_store_frac)
+                        )
+                        pb_u: Optional[ProcessBatch] = None
+                        ss_u: Optional[SimState] = None
+                        os_u: Optional[ObsV2State] = None
+                        item_is_pre_frozen = False
+                        if store_snap:
+                            if batch_cpu_cache is None:
+                                batch_cpu_cache = batch.to("cpu")
+                            if sim_state_cpu is None:
+                                sim_state_cpu = state.to("cpu")
+                            if obs_state_pre_cpu is None and obs_state_pre is not None:
+                                obs_state_pre_cpu = obs_v2_state_to(obs_state_pre, "cpu")
+                            pb_u_raw = batch_cpu_cache.select_units([orig_u])
+                            ss_u = sim_state_cpu.select_units([orig_u])
+                            os_u = (
+                                select_obs_v2_state(obs_state_pre_cpu, orig_u, device="cpu")
+                                if obs_state_pre_cpu is not None
+                                else None
+                            )
+                            n_snapshots_stored += 1
+                            if can_pre_freeze_snapshot(
+                                pb_u_raw,
+                                k_sim,
+                                wired=is_wired,
+                                prior_mode=tkt.prior_mode,
+                                unpaired_obs=unpaired_obs,
+                                prior=prior_cpu[orig_u],
+                            ):
+                                pb_u = pre_freeze_snapshot_batch(pb_u_raw, k_sim)
+                                item_is_pre_frozen = True
+                                item_p_act = empty_p_act_cpu
+                                item_p_y = empty_p_y_cpu
+                                item_p_v = empty_p_v_cpu
+                            else:
+                                pb_u = pb_u_raw
+                                if p_act_cpu is None:
+                                    p_act_cpu = p_act_dev.detach().to(device="cpu", dtype=torch.float32)
+                                    p_y_cpu = p_y_dev.detach().to(device="cpu", dtype=torch.float32)
+                                    p_v_cpu = p_v_dev.detach().to(device="cpu", dtype=torch.bool)
+                                assert p_act_cpu is not None and p_y_cpu is not None and p_v_cpu is not None
+                                item_p_act = p_act_cpu[loc_i].clone()
+                                item_p_y = p_y_cpu[loc_i].clone()
+                                item_p_v = p_v_cpu[loc_i].clone()
+                        else:
+                            item_p_act = empty_p_act_cpu
+                            item_p_y = empty_p_y_cpu
+                            item_p_v = empty_p_v_cpu
+
+                        u_full_seq_cpu = select_obs_v2_step(full_seq_batch_cpu, orig_u, device="cpu")
+                        u_obs_prefix, u_obs_fork = split_obs_v2_full_seq(u_full_seq_cpu)
+                        init_m5_u = (
+                            select_m5_state_unit_cpu(init_m5_batch_cpu, orig_u)
+                            if init_m5_batch_cpu is not None
+                            else None
+                        )
+
+                        u_chunk_obs: Optional[ObsV2Step] = None
+                        u_chunk_act: Optional[torch.Tensor] = None
+                        u_chunk_auth: Optional[torch.Tensor] = None
+                        u_chunk_val: Optional[torch.Tensor] = None
+                        u_chunk_valid: Optional[torch.Tensor] = None
+                        u_chunk_len = 1
+                        if has_res_chunks and ca_cpu is not None and cvm_cpu is not None:
+                            m_i = max(1, int(cvm_cpu[loc_i].sum().item()))
+                            if (
+                                m_i > 1
+                                and cobs_seq_cpu is not None
+                                and int(cobs_seq_cpu.cv_feat.shape[1]) >= (m_i - 1)
+                            ):
+                                u_chunk_len = m_i
+                                u_chunk_obs = _slice_obs_v2_time(
+                                    select_obs_v2_step(cobs_seq_cpu, loc_i, device="cpu"),
+                                    0,
+                                    m_i - 1,
+                                    contiguous=True,
+                                )
+                                u_chunk_act = ca_cpu[loc_i, :m_i].clone()
+                                u_chunk_auth = cam_cpu[loc_i, :m_i].clone() if cam_cpu is not None else None
+                                u_chunk_val = cvt_cpu[loc_i, :m_i].clone() if cvt_cpu is not None else None
+                                u_chunk_valid = cvm_cpu[loc_i, :m_i].clone()
+                        chunk_len_vals.append(float(u_chunk_len))
+
+                        u_rev_obs: Optional[ObsV2Step] = None
+                        u_rev_act: Optional[torch.Tensor] = None
+                        u_rev_auth: Optional[torch.Tensor] = None
+                        u_rev_tau = 0
+                        u_rev_kind = 0
+                        u_rev_conf = 0.0
+                        if (
+                            has_res_rev
+                            and ra_cpu is not None
+                            and rvm_cpu is not None
+                            and rtau_list is not None
+                            and rconf_list is not None
+                            and robs_seq_cpu is not None
+                        ):
+                            r_tau_i = int(rtau_list[loc_i])
+                            r_conf_i = float(rconf_list[loc_i])
+                            m_r_i = int(rvm_cpu[loc_i].sum().item())
+                            obs_r_len_i = r_tau_i + m_r_i - 1
+                            if (
+                                r_tau_i >= 1
+                                and r_conf_i > 0.0
+                                and m_r_i >= 1
+                                and int(robs_seq_cpu.cv_feat.shape[1]) >= obs_r_len_i
+                            ):
+                                u_rev_obs = _slice_obs_v2_time(
+                                    select_obs_v2_step(robs_seq_cpu, loc_i, device="cpu"),
+                                    0,
+                                    obs_r_len_i,
+                                    contiguous=True,
+                                )
+                                u_rev_act = ra_cpu[loc_i, :m_r_i].clone()
+                                u_rev_auth = ram_cpu[loc_i, :m_r_i].clone() if ram_cpu is not None else None
+                                u_rev_tau = r_tau_i
+                                u_rev_kind = int(rkind_list[loc_i]) if rkind_list is not None else 0
+                                u_rev_conf = r_conf_i
+
+                        item = SearchReplayItem(
+                            obs_prefix=u_obs_prefix,
+                            obs_v2_at_fork=u_obs_fork,
+                            prefix_exec_actions=item_p_act,
+                            prefix_true_obs_y=item_p_y,
+                            prefix_valid_cv=item_p_v,
+                            prior=prior_cpu[orig_u].clone(),
+                            dt=float(dt_vals[orig_u]),
+                            auth_mask=auth_fork_cpu[orig_u].clone(),
+                            cand_actions_t0=cand_t0_cpu[loc_i].clone(),
+                            cand_weights=cand_w_cpu[loc_i].clone(),
+                            sample_confidence=float(conf_vals[loc_i]),
+                            target_value=float(tval_vals[loc_i]),
+                            elite_macro=elite_cpu[loc_i].clone(),
+                            orig_q=o_q,
+                            best_q=b_q,
+                            improvement_over_orig=imp,
+                            plant_batch_unit=pb_u,
+                            sim_state_unit=ss_u,
+                            obs_state_unit=os_u,
+                            prev_req_unit=prev_req_cpu[orig_u].clone(),
+                            init_m5_state=init_m5_u,
+                            fork_tick=int(k_sim),
+                            unpaired_obs=unpaired_obs,
+                            domain=tkt.domain,
+                            family=tkt.family,
+                            family_tag=tkt.family,
+                            shape=tkt.shape,
+                            prior_mode=tkt.prior_mode,
+                            created_iter=int(iter_idx) + 1,
+                            reanalyzed_iter=int(iter_idx) + 1,
+                            wired=is_wired,
+                            quiet=ep_calm,
+                            guard_mode=cfg.guard_mode,
+                            chunk_obs_v2=u_chunk_obs,
+                            chunk_actions=u_chunk_act,
+                            chunk_auth_mask=u_chunk_auth,
+                            chunk_value_targets=u_chunk_val,
+                            chunk_valid_mask=u_chunk_valid,
+                            chunk_len=u_chunk_len,
+                            rev_obs_v2=u_rev_obs,
+                            rev_actions=u_rev_act,
+                            rev_auth_mask=u_rev_auth,
+                            rev_shock_tau=u_rev_tau,
+                            rev_shock_kind=u_rev_kind,
+                            rev_confidence=u_rev_conf,
+                            is_pre_frozen=item_is_pre_frozen,
+                            top2_margin_rel=float(top2_margin_list[loc_i]) if loc_i < len(top2_margin_list) else 1.0,
+                            best_survived=bool(best_surv_list[loc_i]),
+                            root_source=r_src_i,
+                            disagree_score=d_sc_i,
+                            copy_obs=False,
+                        )
+                        self.replay_buffer.add(item)
+                        fresh_items.append(item)
+                        n_items_added += 1
+
+                    if (not use_disagree) and t_start > 0 and t_start in needed_m5_refcounts:
+                        needed_m5_refcounts[t_start] -= 1
+                        if needed_m5_refcounts[t_start] <= 0:
+                            needed_m5_refcounts.pop(t_start, None)
+                            saved_m5_by_tick.pop(t_start, None)
+
+                # Advance episode under frozen current policy (or search-guided persistent shift when active)
+                if precomputed_step_act is not None:
+                    mu_f, m5_state = precomputed_step_act
+                else:
+                    with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=ac_enabled):
+                        mu, _log_std, m5_state = policy.step_act(
+                            obs_v2, prior_b, dt_b, m5_state, lazy_hist_ring=lazy_hr
+                        )
+                    mu_f = torch.nan_to_num(mu.float(), nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
+                if use_guided and did_fork_tick and fork_res is not None and int(alive_indices.numel()) > 0:
                     ba_dev = fork_res.best_action.detach().to(device=dev, dtype=torch.float32)
                     if all_alive:
                         guided_shift = ba_dev - mu_f
@@ -2623,6 +2851,9 @@ class M5SearchDistillEngine:
                 )
                 seg_valid_cv_hist.append(valid_cv_t.to(dtype=torch.bool))
 
+                if use_disagree and root_scorer is not None:
+                    root_scorer.observe_tick(obs_v2, obs_raw=obs)
+
                 obs_state = obs_state_next
                 prev_req = clipped_req * alive_pre_dev[:, None]
                 stopped = stopped_next
@@ -2681,6 +2912,23 @@ class M5SearchDistillEngine:
                     target_segments=int(target_segments),
                     h_roll_ep=int(h_roll_ep),
                     quiet=bool(ep_calm),
+                    n_forks_ep=int(n_forks_ep),
+                    saved_m5_ring=(saved_m5_ring if use_disagree else None),
+                    last_fork_tick_cpu=(
+                        root_scorer.last_fork_tick.detach().to(device="cpu", dtype=torch.long).clone()
+                        if (use_disagree and root_scorer is not None and root_scorer.last_fork_tick is not None)
+                        else None
+                    ),
+                    prev_err_abs_cpu=(
+                        root_scorer.prev_err_abs.detach().to(device="cpu", dtype=torch.float32).clone()
+                        if (use_disagree and root_scorer is not None and root_scorer.prev_err_abs is not None)
+                        else None
+                    ),
+                    prev_auth_mask_cpu=(
+                        root_scorer.prev_auth_mask.detach().to(device="cpu", dtype=torch.bool).clone()
+                        if (use_disagree and root_scorer is not None and root_scorer.prev_auth_mask is not None)
+                        else None
+                    ),
                 )
         finally:
             if use_ema_collect and (self.ema_policy is not self.wrapper.policy):
@@ -2728,6 +2976,13 @@ class M5SearchDistillEngine:
         wakeup_mag_mean = sum(wakeup_mag_vals) / float(len(wakeup_mag_vals)) if wakeup_mag_vals else 0.0
         long_slots_frac = float(self._long_slots_opened) / float(max(1, self._total_slots_opened))
         late_improv_mean = float(mean_improv) if seg_idx >= 1 else 0.0
+        n_roots_denom = float(max(1, n_items_added))
+        root_frac_disagreement = float(n_root_disagree) / n_roots_denom if n_items_added > 0 else 0.0
+        root_frac_random_floor = float(n_root_rand_floor) / n_roots_denom if n_items_added > 0 else 0.0
+        root_frac_fallback = float(n_root_fallback) / n_roots_denom if n_items_added > 0 else 0.0
+        mean_disagree_score = (
+            sum(disagree_score_vals) / float(len(disagree_score_vals)) if disagree_score_vals else 0.0
+        )
 
         _update_search_coverage_ledger(self.ledger, tkt, wo_meta, cand_win_counts=ep_cand_win_counts)
 
@@ -2768,6 +3023,10 @@ class M5SearchDistillEngine:
             "bootstrap_w": bw,
             "n_forks_added": n_items_added,
             "n_snapshots_stored": n_snapshots_stored,
+            "root_frac_disagreement": float(root_frac_disagreement),
+            "root_frac_random_floor": float(root_frac_random_floor),
+            "root_frac_fallback": float(root_frac_fallback),
+            "mean_disagree_score": float(mean_disagree_score),
         }
         if return_end_state:
             out_dict["end_state"] = state.to("cpu")
@@ -3786,6 +4045,10 @@ class M5SearchDistillEngine:
                         "bootstrap_w": float(col["bootstrap_w"]),
                         "buffer_size": int(len(self.replay_buffer)),
                         "n_forks_added": int(col["n_forks_added"]),
+                        "root_frac_disagreement": round(float(col.get("root_frac_disagreement", 0.0)), 4),
+                        "root_frac_random_floor": round(float(col.get("root_frac_random_floor", 0.0)), 4),
+                        "root_frac_fallback": round(float(col.get("root_frac_fallback", 0.0)), 4),
+                        "mean_disagree_score": round(float(col.get("mean_disagree_score", 0.0)), 4),
                         "reanalyze_improv": float(re_stats["reanalyze_mean_improv"]),
                         "reanalyze_n": int(re_stats["reanalyze_n"]),
                         "reanalyze_improved_frac": float(re_stats["reanalyze_improved_frac"]),

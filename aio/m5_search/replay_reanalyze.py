@@ -640,6 +640,8 @@ class SearchReplayItem:
     unchanged_streak: int = 0
     last_policy_drift: float = 0.0
     best_survived: bool = True
+    root_source: str = "fixed"
+    disagree_score: float = 0.0
     item_id: int = field(default_factory=_alloc_item_id)
     copy_obs: InitVar[bool] = True
     _obs_seq_cpu: Optional[ObsV2Step] = field(default=None, init=False, repr=False, compare=False)
@@ -741,6 +743,15 @@ class SearchReplayItem:
         lpd_raw = float(self.last_policy_drift)
         self.last_policy_drift = max(0.0, lpd_raw) if math.isfinite(lpd_raw) else 0.0
         self.best_survived = bool(self.best_survived)
+        rs_norm = str(self.root_source or "fixed")
+        if rs_norm not in ("fixed", "disagreement", "random_floor", "fallback"):
+            raise ValueError(
+                f"Unsupported SearchReplayItem.root_source={self.root_source!r}; "
+                "expected one of ('fixed', 'disagreement', 'random_floor', 'fallback')"
+            )
+        self.root_source = rs_norm
+        ds_raw = float(self.disagree_score)
+        self.disagree_score = max(0.0, ds_raw) if math.isfinite(ds_raw) else 0.0
         if self.plant_batch_unit is not None and self.plant_batch_unit.wiring_spec is not None:
             self.wired = True
 
@@ -2335,6 +2346,7 @@ def invoke_search_at_fork(
     seed: int = 0,
     guard_mode: str = "adaptive_fast",
     calm: bool = False,
+    force_full_eval: bool = False,
 ) -> "ForkSearchResult":
     """Invoke `search_at_fork` cleanly with exact signature-filtered keyword mapping.
 
@@ -2355,6 +2367,8 @@ def invoke_search_at_fork(
             updates["use_bf16"] = bool(use_bf16)
         if hasattr(search_cfg, "guard_mode"):
             updates["guard_mode"] = str(guard_mode)
+        if bool(force_full_eval) and hasattr(search_cfg, "adaptive_compute_alloc"):
+            updates["adaptive_compute_alloc"] = False
         if updates:
             if is_dataclass(search_cfg) and not isinstance(search_cfg, type):
                 eff_cfg = dc_replace(search_cfg, **updates)
@@ -2386,6 +2400,7 @@ def invoke_search_at_fork(
         "search_seed": int(seed),
         "guard_mode": str(guard_mode),
         "calm": bool(calm),
+        "force_full_eval": bool(force_full_eval),
     }
 
     if has_varkw:
@@ -2449,6 +2464,7 @@ def invoke_search_at_fork(
         "search_seed": ("search_seed", "seed"),
         "guard_mode": ("guard_mode",),
         "calm": ("calm",),
+        "force_full_eval": ("force_full_eval",),
     }
 
     filtered_kw: dict[str, Any] = {}
