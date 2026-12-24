@@ -76,15 +76,15 @@ class M6TrainConfig:
     device: str = "cuda"
     bf16: bool = True
     compile_model: bool = False
-    grad_ckpt: Optional[bool] = None
+    grad_ckpt: Optional[bool] = True
     grad_ckpt_min_nodes: int = 48
     stage: Literal["all", "phase1", "phase2"] = "all"
     init_from: Optional[str] = None
 
     # Phase 1: Causal Oracle + Edge Physics Aux Heads + Smooth DAgger + MuonAdamW (250M native defaults)
     phase1_iters: int = 200
-    phase1_lr: float = 1.8e-4
-    muon_lr_mult: float = 3.0
+    phase1_lr: float = 1.5e-4
+    muon_lr_mult: float = 1.5
     lr_warmup_steps: int = 10
     weight_decay: float = 1e-2
     grad_clip: float = 1.0
@@ -103,7 +103,7 @@ class M6TrainConfig:
     update_micro_batch_24: int = 8
     update_micro_batch_48: int = 4
     recent_ring_size: int = 4
-    aux_coef: float = 0.35
+    aux_coef: float = 0.08
     oracle_replan_every: int = 2
     oracle_horizon: int = 80
     exec_noise_std: float = 0.10
@@ -226,20 +226,24 @@ def build_m6_optimizer(
     policy: M6Policy,
     aux_heads: Optional[M6AuxPhysicsHeads] = None,
     *,
-    lr: float = 3e-4,
-    muon_lr_mult: float = 3.5,
+    lr: float = 1.5e-4,
+    muon_lr_mult: float = 1.5,
     weight_decay: float = 1e-2,
 ) -> MuonAdamW:
-    """3-group MuonAdamW covering 100% of trainable params (zero readout, aux, or 1D params in Muon)."""
+    """4-group MuonAdamW covering 100% of trainable params (with exact μP readout width scaling)."""
     muon_ps: list[nn.Parameter] = []
     adam_wd_ps: list[nn.Parameter] = []
     adam_no_wd_ps: list[nn.Parameter] = []
+    readout_ps: list[nn.Parameter] = []
     seen: set[int] = set()
+    readout_lr_mult = min(1.0, 256.0 / float(policy.cfg.d_ch))
     for name, p in policy.named_parameters():
         if not p.requires_grad or id(p) in seen:
             continue
         seen.add(id(p))
-        if name.startswith(_READOUT_PFX) or p.ndim < 2:
+        if name.startswith(_READOUT_PFX):
+            readout_ps.append(p)
+        elif p.ndim < 2:
             adam_no_wd_ps.append(p)
         elif p.ndim == 2 and min(p.shape) >= 16 and not name.startswith(_MUON_EXCLUDE):
             muon_ps.append(p)
@@ -255,19 +259,28 @@ def build_m6_optimizer(
         dict(params=muon_ps, kind="muon", lr=float(lr) * float(muon_lr_mult), lr_mult=float(muon_lr_mult), weight_decay=float(weight_decay), momentum=0.95),
         dict(params=adam_wd_ps, kind="adamw", lr=float(lr), lr_mult=1.0, weight_decay=float(weight_decay), betas=(0.9, 0.95)),
         dict(params=adam_no_wd_ps, kind="adamw", lr=float(lr), lr_mult=1.0, weight_decay=0.0, betas=(0.9, 0.95)),
+        dict(params=readout_ps, kind="adamw", lr=float(lr) * readout_lr_mult, lr_mult=readout_lr_mult, weight_decay=0.0, betas=(0.9, 0.95)),
     ]
     return MuonAdamW([g for g in groups if g["params"]], lr=float(lr))
 
 
 def build_phase2_optimizer(policy: M6Policy, *, lr: float = 3e-5, weight_decay: float = 1e-2) -> torch.optim.AdamW:
-    """Decoupled AdamW for Phase 2 PPO fine-tuning (zero weight decay on readout & 1D)."""
-    wd_ps, no_wd_ps = [], []
+    """Decoupled AdamW for Phase 2 PPO fine-tuning (zero weight decay on readout & 1D, exact μP readout scaling)."""
+    wd_ps, no_wd_ps, readout_ps = [], [], []
+    readout_lr_mult = min(1.0, 256.0 / float(policy.cfg.d_ch))
     for name, p in policy.named_parameters():
-        if p.requires_grad:
-            (no_wd_ps if (name.startswith(_READOUT_PFX) or p.ndim < 2) else wd_ps).append(p)
+        if not p.requires_grad:
+            continue
+        if name.startswith(_READOUT_PFX):
+            readout_ps.append(p)
+        elif p.ndim < 2:
+            no_wd_ps.append(p)
+        else:
+            wd_ps.append(p)
     groups = [
         dict(params=wd_ps, lr=float(lr), lr_mult=1.0, weight_decay=float(weight_decay)),
         dict(params=no_wd_ps, lr=float(lr), lr_mult=1.0, weight_decay=0.0),
+        dict(params=readout_ps, lr=float(lr) * readout_lr_mult, lr_mult=readout_lr_mult, weight_decay=0.0),
     ]
     return torch.optim.AdamW([g for g in groups if g["params"]], lr=float(lr), betas=(0.9, 0.99))
 
@@ -522,6 +535,7 @@ class M6Trainer:
             self.enter_phase2()
 
         self.completed_step = 0
+        self.cum_sim_ticks = 0
         self.best_screen_score, self.best_screen_step = -1e18, -1
         self.best_full720_score, self.best_full720_step = -1e18, -1
         self._full_eval_done: set[int] = set()
@@ -577,6 +591,7 @@ class M6Trainer:
                 "best_screen_score": float(self.best_screen_score), "best_screen_step": int(self.best_screen_step),
                 "best_full720_score": float(self.best_full720_score), "best_full720_step": int(self.best_full720_step),
                 "full_eval_done": sorted(int(s) for s in self._full_eval_done),
+                "cum_sim_ticks": int(self.cum_sim_ticks),
                 "elapsed_s": float(self._elapsed_offset_s + (time.perf_counter() - self._t_start)),
                 "torch_rng_state": torch.get_rng_state(), "py_rng_state": self._rng.getstate(),
             },
@@ -603,6 +618,7 @@ class M6Trainer:
         self.best_screen_score, self.best_screen_step = float(ck.get("best_screen_score", -1e18)), int(ck.get("best_screen_step", -1))
         self.best_full720_score, self.best_full720_step = float(ck.get("best_full720_score", -1e18)), int(ck.get("best_full720_step", -1))
         self._full_eval_done = set(int(s) for s in ck.get("full_eval_done", ()))
+        self.cum_sim_ticks = int(ck.get("cum_sim_ticks", 0))
         self._elapsed_offset_s = float(ck.get("elapsed_s", 0.0))
         if ck.get("torch_rng_state") is not None:
             torch.set_rng_state(ck["torch_rng_state"])
@@ -782,7 +798,8 @@ class M6Trainer:
         return traj, {
             "domain": str(tkt.domain), "family": str(tkt.family), "prior_mode": str(tkt.prior_mode),
             "op_cost": float(costs.mean().item()), "trip_rate": float(roll_trip.float().mean().item()),
-            "tbh": float(tbh), "t_env_s": float(t_env_s), "t_rollout_s": float(time.perf_counter() - t0_r),
+            "tbh": float(tbh), "sim_ticks": int(B * t_ctrl),
+            "t_env_s": float(t_env_s), "t_rollout_s": float(time.perf_counter() - t0_r),
         }
 
     def phase1_update(self, lr_now: float) -> dict[str, Any]:
@@ -796,6 +813,7 @@ class M6Trainer:
         t0 = time.perf_counter()
         n_upd = max(1, int(cfg.updates_per_iter))
         tot_a = pi_a = z_a = aux_a = gn_a = agree_s = agree_n = pabs_s = tabs_s = 0.0
+        mu_abs_max = 0.0
         sgn_accs: list[float] = []
 
         for u_i in range(n_upd):
@@ -820,12 +838,16 @@ class M6Trainer:
                 with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
                     out = self._forward_seq_fn(*seq_in, state=None, return_features=True, grad_ckpt=use_gc)
                     a_can = out["a_can"][:, pre:].float()
+                    mu_c = out["mu_phys"][:, pre:].float()
                     ap = self.aux_heads(out["h_cv"][:, pre:], out["h_mv_phys"][:, pre:], out["e_cm_phys"][:, pre:])
 
+                if mu_c.numel() > 0:
+                    mu_abs_max = max(mu_abs_max, float(mu_c.detach().abs().max().item()))
                 am_f = am.float()
                 am_s = am_f.sum()
                 if float(am_s.item()) > 0.5:
                     l_pi = (F.smooth_l1_loss(a_can, ora.float(), beta=0.10, reduction="none") * am_f).sum() / am_s
+                    l_rail = 1e-3 * ((mu_c.abs() - 3.0).clamp_min(0.0).pow(2) * am_f).sum() / am_s
                     with torch.no_grad():
                         l_z = (F.smooth_l1_loss(torch.zeros_like(ora), ora.float(), beta=0.10, reduction="none") * am_f).sum() / am_s
                         big = am & (ora.abs() > 0.05)
@@ -835,7 +857,7 @@ class M6Trainer:
                         pabs_s += float((a_can.abs() * am_f).sum().item())
                         tabs_s += float((ora.abs() * am_f).sum().item())
                 else:
-                    l_pi = l_z = torch.zeros((), device=dev, dtype=torch.float32)
+                    l_pi = l_z = l_rail = torch.zeros((), device=dev, dtype=torch.float32)
 
                 l_aux, ad = compute_aux_physics_loss(
                     ap, aux_t,
@@ -847,7 +869,7 @@ class M6Trainer:
                 if math.isfinite(ad.get("unpub_sgn_acc", float("nan"))):
                     sgn_accs.append(float(ad["unpub_sgn_acc"]))
 
-                loss_mb = (l_pi + float(cfg.aux_coef) * l_aux) * w
+                loss_mb = (l_pi + l_rail + float(cfg.aux_coef) * l_aux) * w
                 if loss_mb.requires_grad:
                     loss_mb.backward()
                     any_g = True
@@ -866,6 +888,7 @@ class M6Trainer:
         d = float(n_upd)
         return {
             "loss_total": tot_a / d, "loss_pi": pi_a / d, "loss_aux": aux_a / d,
+            "mu_abs_max": float(mu_abs_max),
             "pi_over_z": (pi_a / max(z_a, 1e-8)) if z_a > 1e-8 else None,
             "sign_agree": (agree_s / agree_n) if agree_n > 0.0 else None,
             "amp_ratio": (pabs_s / max(tabs_s, 1e-8)) if tabs_s > 1e-8 else 0.0,
@@ -981,7 +1004,8 @@ class M6Trainer:
             "domain": str(tkt.domain), "family": str(tkt.family), "prior_mode": str(tkt.prior_mode),
             "op_cost": float(costs.mean().item()), "trip_rate": float(trip_g.float().mean().item()),
             "adv_std": float(v_adv.std().item()) if v_adv.numel() > 1 else 0.0,
-            "mean_std": std_sum / float(max(1, H)), "t_env_s": float(t_env_s), "t_rollout_s": float(time.perf_counter() - t0_r),
+            "mean_std": std_sum / float(max(1, H)), "sim_ticks": int(bg * H),
+            "t_env_s": float(t_env_s), "t_rollout_s": float(time.perf_counter() - t0_r),
         }
 
     def phase2_update(self, rollout: dict[str, Any], lr_now: float) -> dict[str, Any]:
@@ -989,7 +1013,7 @@ class M6Trainer:
         assert self.anchor_policy is not None and self.aux_heads is None
         cfg, dev = self.cfg, self.device
         for pg in self.optimizer.param_groups:
-            pg["lr"] = float(lr_now)
+            pg["lr"] = float(lr_now) * float(pg.get("lr_mult", 1.0))
 
         t0 = time.perf_counter()
         B_u, G, k0, prefix = int(rollout["B_u"]), int(rollout["G"]), int(rollout["k0"]), rollout["prefix"]
@@ -1019,7 +1043,7 @@ class M6Trainer:
             mu_anc_all, sig_anc_all = torch.cat(ma_l, dim=0), torch.cat(sa_l, dim=0)
 
         self.policy.train()
-        ppo_a = kl_a = ent_a = tot_a = gn_a = 0.0
+        ppo_a = kl_a = ent_a = tot_a = gn_a = mu_abs_max = 0.0
         n_ep = max(1, int(cfg.phase2_ppo_epochs))
 
         for _ in range(n_ep):
@@ -1040,6 +1064,8 @@ class M6Trainer:
                 with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
                     out = self._forward_seq_fn(*hin, state=st_m, grad_ckpt=use_gc)
                 mu, sig = out["mu_phys"].float(), _phase2_std(out["log_std_phys"], cfg.phase2_std_min, cfg.phase2_std_max)
+                if mu.numel() > 0:
+                    mu_abs_max = max(mu_abs_max, float(mu.detach().abs().max().item()))
                 am_f, vs = am.float(), (al & am.any(dim=-1)).float()
                 lp_n = (_squashed_gaussian_log_prob(u_r, mu, sig) * am_f).sum(dim=-1)
                 ratio = torch.exp((lp_n - lp_o).clamp(-10.0, 10.0))
@@ -1064,7 +1090,11 @@ class M6Trainer:
 
         _update_ema(self.ema_policy, self.policy, float(cfg.ema_tau))
         d = float(n_ep)
-        return {"loss_total": tot_a / d, "loss_ppo": ppo_a / d, "kl_ema": kl_a / d, "entropy": ent_a / d, "grad_norm": gn_a / d, "t_update_s": time.perf_counter() - t0}
+        return {
+            "loss_total": tot_a / d, "loss_ppo": ppo_a / d, "kl_ema": kl_a / d,
+            "entropy": ent_a / d, "mu_abs_max": float(mu_abs_max),
+            "grad_norm": gn_a / d, "t_update_s": time.perf_counter() - t0,
+        }
 
     # ------------------------------------------------------------------
     # Pure-DEV Evaluation & Main Loop
@@ -1163,13 +1193,17 @@ class M6Trainer:
                     p_stu = phase1_student_prob(step)
                     lr = phase1_lr_at(step, int(cfg.phase1_iters), float(cfg.phase1_lr), int(cfg.lr_warmup_steps), 0.15)
                     traj, cs = self.phase1_collect(step, p_stu, prefetcher=prefetcher)
+                    self.cum_sim_ticks += int(cs["sim_ticks"])
                     self.recent_ring.append(traj)
                     us = self.phase1_update(lr)
                     row: dict[str, Any] = {
                         "step": step, "iter": step, "phase": "phase1",
                         "elapsed_s": round(self._elapsed_offset_s + (time.perf_counter() - self._t_start), 2), "ts": round(time.time(), 3),
                         "step_timers": {"t_env_s": round(cs["t_env_s"], 4), "t_rollout_s": round(cs["t_rollout_s"], 4), "t_update_s": round(us["t_update_s"], 4), "t_eval_s": 0.0},
-                        "op_cost": cs["op_cost"], "loss_total": us["loss_total"], "trip_rate": cs["trip_rate"],
+                        "op_cost": cs["op_cost"], "loss_total": us["loss_total"],
+                        "loss_pi": us["loss_pi"], "loss_aux": us["loss_aux"], "mu_abs_max": us["mu_abs_max"],
+                        "cum_sim_ticks": int(self.cum_sim_ticks),
+                        "trip_rate": cs["trip_rate"],
                         "aux_sign_acc": us["aux_sign_acc"], "kl_ema": us["kl_ema"], "grad_norm": us["grad_norm"],
                         "pi_over_z": us["pi_over_z"], "sign_agree": us["sign_agree"], "amp_ratio": us["amp_ratio"],
                         "tbh": cs["tbh"], "lr": lr, "p_student": p_stu, "domain": cs["domain"], "family": cs["family"],
@@ -1180,7 +1214,8 @@ class M6Trainer:
                     print(
                         f"[m6:p1 step={step}/{tot}] {cs['domain']}({cs['family']}) p_stu={p_stu:.2f} "
                         f"op={cs['op_cost']:.2f} loss={us['loss_total']:.4f} pi/z={pz_s} sign={sa_s} "
-                        f"amp={us['amp_ratio']:.2f} tbh={cs['tbh']:.2f} aux={ax_s} gn={us['grad_norm']:.2f} "
+                        f"amp={us['amp_ratio']:.2f} mu={us['mu_abs_max']:.2f} tbh={cs['tbh']:.2f} aux={ax_s} "
+                        f"gn={us['grad_norm']:.2f} ticks={self.cum_sim_ticks / 1e6:.2f}M "
                         f"t={time.perf_counter() - ts0:.1f}s",
                         flush=True,
                     )
@@ -1188,12 +1223,16 @@ class M6Trainer:
                     p2_i = (step - p1_end - 1) if cfg.stage == "all" else (step - 1)
                     lr = _cosine_lr(p2_i, max(1, int(cfg.phase2_iters)), float(cfg.phase2_lr), 0.20, 0.05)
                     rollout, cs = self.phase2_collect(p2_i, prefetcher=prefetcher)
+                    self.cum_sim_ticks += int(cs["sim_ticks"])
                     us = self.phase2_update(rollout, lr)
                     row = {
                         "step": step, "iter": step, "phase": "phase2",
                         "elapsed_s": round(self._elapsed_offset_s + (time.perf_counter() - self._t_start), 2), "ts": round(time.time(), 3),
                         "step_timers": {"t_env_s": round(cs["t_env_s"], 4), "t_rollout_s": round(cs["t_rollout_s"], 4), "t_update_s": round(us["t_update_s"], 4), "t_eval_s": 0.0},
-                        "op_cost": cs["op_cost"], "loss_total": us["loss_total"], "trip_rate": cs["trip_rate"],
+                        "op_cost": cs["op_cost"], "loss_total": us["loss_total"],
+                        "loss_pi": None, "loss_aux": None, "mu_abs_max": us["mu_abs_max"],
+                        "cum_sim_ticks": int(self.cum_sim_ticks),
+                        "trip_rate": cs["trip_rate"],
                         "aux_sign_acc": None, "kl_ema": us["kl_ema"], "grad_norm": us["grad_norm"],
                         "pi_over_z": None, "sign_agree": None, "amp_ratio": None, "tbh": None,
                         "loss_ppo": us["loss_ppo"], "adv_std": cs["adv_std"], "mean_std": cs["mean_std"],
@@ -1202,7 +1241,8 @@ class M6Trainer:
                     print(
                         f"[m6:p2 step={step}/{tot}] {cs['domain']}({cs['family']}) op={cs['op_cost']:.2f} "
                         f"trip={cs['trip_rate']:.3f} ppo={us['loss_ppo']:.4f} kl={us['kl_ema']:.4f} "
-                        f"adv_std={cs['adv_std']:.3f} std={cs['mean_std']:.3f} gn={us['grad_norm']:.2f} "
+                        f"adv_std={cs['adv_std']:.3f} std={cs['mean_std']:.3f} mu={us['mu_abs_max']:.2f} "
+                        f"gn={us['grad_norm']:.2f} ticks={self.cum_sim_ticks / 1e6:.2f}M "
                         f"t={time.perf_counter() - ts0:.1f}s",
                         flush=True,
                     )

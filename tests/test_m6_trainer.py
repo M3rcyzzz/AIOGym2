@@ -2,7 +2,7 @@
 
 Covers:
   1. `--m6-flagship` CLI parsing, preset defaults, and explicit flag overrides (`scripts/train_m6.py`).
-  2. `build_m6_optimizer` 3-group `MuonAdamW` partitioning (100% disjoint coverage, ZERO readout/aux/1D in Muon).
+  2. `build_m6_optimizer` 4-group `MuonAdamW` & `build_phase2_optimizer` exact μP readout width scaling.
   3. Smooth DAgger schedule (`phase1_student_prob`) and exact RLOO advantage math (`_compute_rloo_returns_and_advantages`).
   4. Strict Phase 1 Art. 3 blind masking, `ROLE_OUTER_PI_SP` masking, and quiet-ticket Hold filter.
   5. Phase 2 CRN fork cloning: bit-exact identical observations, policy outputs & costs under identical actions.
@@ -42,6 +42,7 @@ from aio.m6.trainer import (
     _compute_rloo_returns_and_advantages,
     _expand_obs_tracker,
     build_m6_optimizer,
+    build_phase2_optimizer,
     phase1_lr_at,
     phase1_student_prob,
     resolve_micro_batch,
@@ -101,22 +102,27 @@ def test_m6_cli_flagship_preset_and_explicit_overrides() -> None:
     assert cfg.phase1_iters == 200
     assert cfg.phase2_iters == 160
     assert cfg.planned_total_steps == 360
-    assert math.isclose(cfg.phase1_lr, 1.8e-4, rel_tol=1e-9)
-    assert math.isclose(cfg.muon_lr_mult, 3.0, rel_tol=1e-9)
+    assert math.isclose(cfg.phase1_lr, 1.5e-4, rel_tol=1e-9)
+    assert math.isclose(cfg.muon_lr_mult, 1.5, rel_tol=1e-9)
+    assert math.isclose(cfg.aux_coef, 0.08, rel_tol=1e-9)
     assert cfg.lr_warmup_steps == 10
     assert math.isclose(cfg.phase2_lr, 2e-5, rel_tol=1e-9)
     assert cfg.phase1_batch_size == 64
     assert cfg.update_micro_batch == 16 and cfg.update_micro_batch_24 == 8 and cfg.update_micro_batch_48 == 4
-    assert cfg.grad_ckpt is None and cfg.grad_ckpt_min_nodes == 48
+    assert cfg.grad_ckpt is True and cfg.grad_ckpt_min_nodes == 48
     assert resolve_micro_batch(12, cfg) == 16
     assert resolve_micro_batch(24, cfg) == 8
     assert resolve_micro_batch(48, cfg) == 4
-    assert should_use_grad_ckpt(12, 5, cfg) is False
-    assert should_use_grad_ckpt(24, 10, cfg) is False
+    assert should_use_grad_ckpt(12, 5, cfg) is True
+    assert should_use_grad_ckpt(24, 10, cfg) is True
     assert should_use_grad_ckpt(48, 20, cfg) is True
-    assert math.isclose(phase1_lr_at(1, 200, 1.8e-4, 10), 1.8e-5, rel_tol=1e-9)
-    assert math.isclose(phase1_lr_at(10, 200, 1.8e-4, 10), 1.8e-4, rel_tol=1e-9)
-    assert math.isclose(phase1_lr_at(200, 200, 1.8e-4, 10), 1.8e-4 * 0.15, rel_tol=1e-9)
+    cfg_auto_gc = M6TrainConfig(grad_ckpt=None)
+    assert should_use_grad_ckpt(12, 5, cfg_auto_gc) is False
+    assert should_use_grad_ckpt(24, 10, cfg_auto_gc) is False
+    assert should_use_grad_ckpt(48, 20, cfg_auto_gc) is True
+    assert math.isclose(phase1_lr_at(1, 200, 1.5e-4, 10), 1.5e-5, rel_tol=1e-9)
+    assert math.isclose(phase1_lr_at(10, 200, 1.5e-4, 10), 1.5e-4, rel_tol=1e-9)
+    assert math.isclose(phase1_lr_at(200, 200, 1.5e-4, 10), 1.5e-4 * 0.15, rel_tol=1e-9)
     assert cfg.eval_every == 25
     assert cfg.full_eval_steps == (50, 120, 200, 280, 360)
     assert cfg.bf16 is True
@@ -133,10 +139,11 @@ def test_m6_cli_flagship_preset_and_explicit_overrides() -> None:
             "--device", "cpu",
             "--no-bf16",
             "--compile",
-            "--grad-ckpt",
+            "--no-grad-ckpt",
             "--phase1-iters", "50",
             "--phase1-lr", "2.5e-4",
             "--muon-lr-mult", "3.5",
+            "--aux-coef", "0.25",
             "--phase2-iters", "40",
             "--phase2-lr", "3e-5",
             "--phase1-batch-size", "32",
@@ -154,10 +161,11 @@ def test_m6_cli_flagship_preset_and_explicit_overrides() -> None:
     assert cfg_ov.device == "cpu"
     assert cfg_ov.bf16 is False
     assert cfg_ov.compile_model is True
-    assert cfg_ov.grad_ckpt is True and should_use_grad_ckpt(12, 5, cfg_ov) is True
+    assert cfg_ov.grad_ckpt is False and should_use_grad_ckpt(48, 20, cfg_ov) is False
     assert cfg_ov.phase1_iters == 50
     assert math.isclose(cfg_ov.phase1_lr, 2.5e-4, rel_tol=1e-9)
     assert math.isclose(cfg_ov.muon_lr_mult, 3.5, rel_tol=1e-9)
+    assert math.isclose(cfg_ov.aux_coef, 0.25, rel_tol=1e-9)
     assert cfg_ov.phase2_iters == 40
     assert math.isclose(cfg_ov.phase2_lr, 3e-5, rel_tol=1e-9)
     assert cfg_ov.planned_total_steps == 50
@@ -171,50 +179,79 @@ def test_m6_cli_flagship_preset_and_explicit_overrides() -> None:
 
 
 # ==============================================================================
-# 2. `build_m6_optimizer` 3-Group MuonAdamW Partitioning
+# 2. `build_m6_optimizer` 4-Group MuonAdamW & μP Readout Partitioning
 # ==============================================================================
-def test_build_m6_optimizer_three_disjoint_groups_and_exclusions() -> None:
-    cfg = M6Config(size="small")
-    pol = M6Policy(cfg)
-    aux = M6AuxPhysicsHeads(cfg.d_ch, cfg.d_edge)
+@pytest.mark.parametrize("size_name", ["small", "flagship"])
+def test_build_m6_optimizer_four_disjoint_groups_and_up_readout_scaling(size_name: str) -> None:
+    cfg = M6Config(size=size_name)
+    with torch.device("meta" if size_name == "flagship" else "cpu"):
+        pol = M6Policy(cfg)
+        aux = M6AuxPhysicsHeads(cfg.d_ch, cfg.d_edge)
 
-    opt = build_m6_optimizer(pol, aux, lr=3e-4, muon_lr_mult=3.5, weight_decay=1e-2)
+    base_lr = 1.5e-4
+    muon_mult = 1.5
+    exp_readout_mult = min(1.0, 256.0 / float(cfg.d_ch))
+
+    opt = build_m6_optimizer(pol, aux, lr=base_lr, muon_lr_mult=muon_mult, weight_decay=1e-2)
     assert isinstance(opt, MuonAdamW)
-    assert len(opt.param_groups) == 3
+    assert len(opt.param_groups) == 4
 
-    g_muon, g_adam_wd, g_adam_nowd = opt.param_groups
+    g_muon, g_adam_wd, g_adam_nowd, g_readout = opt.param_groups
     assert g_muon["kind"] == "muon"
-    assert math.isclose(g_muon["lr"], 3e-4 * 3.5, rel_tol=1e-9)
-    assert math.isclose(g_muon["lr_mult"], 3.5, rel_tol=1e-9)
-    assert math.isclose(g_muon["weight_decay"], 1e-2, rel_tol=1e-9)
+    assert g_muon["lr"] == pytest.approx(base_lr * muon_mult)
+    assert g_muon["lr_mult"] == pytest.approx(muon_mult)
+    assert g_muon["weight_decay"] == pytest.approx(1e-2)
 
-    assert g_adam_wd["kind"] == "adamw" and math.isclose(g_adam_wd["weight_decay"], 1e-2, rel_tol=1e-9)
-    assert g_adam_nowd["kind"] == "adamw" and math.isclose(g_adam_nowd["weight_decay"], 0.0, rel_tol=1e-9)
+    assert g_adam_wd["kind"] == "adamw" and g_adam_wd["weight_decay"] == pytest.approx(1e-2)
+    assert g_adam_wd["lr_mult"] == pytest.approx(1.0)
+    assert g_adam_nowd["kind"] == "adamw" and g_adam_nowd["weight_decay"] == pytest.approx(0.0)
+    assert g_adam_nowd["lr_mult"] == pytest.approx(1.0)
 
-    # Disjointness & 100% coverage of trainable parameters
-    ids_muon = {id(p) for p in g_muon["params"]}
-    ids_awd = {id(p) for p in g_adam_wd["params"]}
-    ids_anowd = {id(p) for p in g_adam_nowd["params"]}
-    assert ids_muon.isdisjoint(ids_awd)
-    assert ids_muon.isdisjoint(ids_anowd)
-    assert ids_awd.isdisjoint(ids_anowd)
+    assert g_readout["kind"] == "adamw" and g_readout["weight_decay"] == pytest.approx(0.0)
+    assert g_readout["lr_mult"] == pytest.approx(exp_readout_mult)
+    assert g_readout["lr"] == pytest.approx(base_lr * exp_readout_mult)
+    if size_name == "flagship":
+        assert g_readout["lr_mult"] == pytest.approx(256.0 / float(cfg.d_ch))
+
+    # Disjointness & 100% coverage of trainable parameters across all 4 groups
+    id_sets = [{id(p) for p in g["params"]} for g in opt.param_groups]
+    ids_muon, ids_awd, ids_anowd, ids_readout = id_sets
+    for i in range(len(id_sets)):
+        for j in range(i + 1, len(id_sets)):
+            assert id_sets[i].isdisjoint(id_sets[j])
 
     all_trainable = {id(p) for p in list(pol.parameters()) + list(aux.parameters()) if p.requires_grad}
-    assert (ids_muon | ids_awd | ids_anowd) == all_trainable
+    assert (ids_muon | ids_awd | ids_anowd | ids_readout) == all_trainable
 
     # ZERO aux params, ZERO 1D params, ZERO readout/proj/role/gru params in Muon!
     aux_ids = {id(p) for p in aux.parameters()}
     assert ids_muon.isdisjoint(aux_ids)
+    assert ids_readout.isdisjoint(aux_ids)
     for name, p in pol.named_parameters():
         if id(p) in ids_muon:
             assert p.ndim == 2 and min(p.shape) >= 16
             assert not name.startswith(("mu_head", "log_std_head", "cv_proj", "mv_proj", "role", "gru"))
         if name.startswith(("mu_head", "log_std_head")):
-            assert id(p) in ids_anowd, f"Readout param {name} must be in AdamW wd=0 group"
-        if p.ndim < 2:
+            assert id(p) in ids_readout, f"Readout param {name} must be in dedicated μP readout group"
+        elif p.ndim < 2:
             assert id(p) in ids_anowd, f"1D param {name} must be in AdamW wd=0 group"
     for p in aux.parameters():
         assert id(p) in (ids_awd if p.ndim >= 2 else ids_anowd)
+
+    # Phase 2 AdamW optimizer MUST apply the same exact μP readout width scaling and 100% coverage
+    p2_lr = 2e-5
+    opt_p2 = build_phase2_optimizer(pol, lr=p2_lr, weight_decay=1e-2)
+    assert len(opt_p2.param_groups) == 3
+    p2_wd, p2_nowd, p2_readout = opt_p2.param_groups
+    assert p2_readout["weight_decay"] == pytest.approx(0.0)
+    assert p2_readout["lr_mult"] == pytest.approx(exp_readout_mult)
+    assert p2_readout["lr"] == pytest.approx(p2_lr * exp_readout_mult)
+    p2_sets = [{id(p) for p in g["params"]} for g in opt_p2.param_groups]
+    assert p2_sets[0].isdisjoint(p2_sets[1]) and p2_sets[0].isdisjoint(p2_sets[2]) and p2_sets[1].isdisjoint(p2_sets[2])
+    assert (p2_sets[0] | p2_sets[1] | p2_sets[2]) == {id(p) for p in pol.parameters() if p.requires_grad}
+    for name, p in pol.named_parameters():
+        if name.startswith(("mu_head", "log_std_head")):
+            assert id(p) in p2_sets[2]
 
 
 # ==============================================================================
@@ -272,6 +309,7 @@ def test_phase1_art3_blind_and_outer_pi_sp_mask_gates(tmp_path: Path) -> None:
     trainer_blind.recent_ring.append(traj_b)
     upd_b = trainer_blind.phase1_update(lr_now=3e-4)
     assert math.isfinite(upd_b["loss_total"]) and upd_b["loss_aux"] > 0.0 and upd_b["loss_pi"] == 0.0
+    assert math.isfinite(upd_b["mu_abs_max"]) and upd_b["mu_abs_max"] >= 0.0
     assert upd_b["grad_norm"] > 0.0 and math.isfinite(upd_b["grad_norm"])
 
     # B. Wired ticket with `ROLE_OUTER_PI_SP` ports: ALL `outer_pi_sp` ports masked out of `action_mask`!
@@ -359,7 +397,9 @@ def test_phase2_crn_fork_cloning_bit_exact_identical_under_identical_actions() -
 # ==============================================================================
 # 5. End-to-End Phase 1 (2 steps) + Phase 2 (2 steps) + `--resume AUTO` + train_status
 # ==============================================================================
-def test_m6_end_to_end_two_phase_resume_deploy_and_train_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_m6_end_to_end_two_phase_resume_deploy_and_train_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     run_dir = tmp_path / "m6_small_s6001"
 
     def _p1_sampler(idx: int, _tc: SearchDistillConfig) -> SearchTicket:
@@ -439,6 +479,11 @@ def test_m6_end_to_end_two_phase_resume_deploy_and_train_status(tmp_path: Path, 
     assert res3["phase"] == "phase2"
     assert t3.aux_heads is None and t3.anchor_policy is not None
     assert math.isfinite(res3["last_metrics"]["loss_total"])
+    # Phase 2 updates MUST keep the exact μP readout lr_mult relative to base LR
+    p2_ro_mult = min(1.0, 256.0 / float(t3.m6_cfg.d_ch))
+    assert t3.optimizer.param_groups[2]["lr"] == pytest.approx(res3["last_metrics"]["lr"] * p2_ro_mult)
+    captured_out = capsys.readouterr().out
+    assert "mu=" in captured_out and "ticks=" in captured_out
 
     # Verify deploy-only checkpoints pass `load_m6_controller`, `build_controller`, and zero-leakage audit!
     for ck_name in ("actor.pt", "best_actor.pt", "best_full720.pt"):
@@ -461,6 +506,14 @@ def test_m6_end_to_end_two_phase_resume_deploy_and_train_status(tmp_path: Path, 
     metric_rows = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     assert [r["step"] for r in metric_rows] == [1, 2, 3, 4]
     assert [r["phase"] for r in metric_rows] == ["phase1", "phase1", "phase2", "phase2"]
+    assert [r["cum_sim_ticks"] for r in metric_rows] == [96, 192, 320, 448]
+    for r_p1 in metric_rows[:2]:
+        assert math.isfinite(r_p1["loss_pi"]) and r_p1["loss_pi"] > 0.0
+        assert math.isfinite(r_p1["loss_aux"]) and r_p1["loss_aux"] > 0.0
+        assert math.isfinite(r_p1["mu_abs_max"]) and r_p1["mu_abs_max"] >= 0.0
+    for r_p2 in metric_rows[2:]:
+        assert r_p2["loss_pi"] is None and r_p2["loss_aux"] is None
+        assert math.isfinite(r_p2["mu_abs_max"]) and r_p2["mu_abs_max"] >= 0.0
     assert metric_rows[1]["step_timers"]["t_eval_s"] > 0.0
     assert metric_rows[3]["step_timers"]["t_eval_s"] > 0.0
 
