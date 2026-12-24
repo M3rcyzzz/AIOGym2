@@ -38,9 +38,12 @@ from aio.m4.wiring_v1_bridge import (
     build_v1_events_from_wiring,
     build_v1_point_table_from_wiring,
 )
+from aio.m5_search import stage1_dagger as s1_mod
+from aio.m5_search import v5_stage3_engine as s3_mod
 from aio.m5_search.engine import SearchDistillConfig, SearchTicket, build_batch_for_search_ticket
 from aio.m5_search.policy_init import FORBIDDEN_DEPLOY_KEY_SUBSTRINGS
 from aio.m5_search.regime_withdrawal import make_regime_key
+from aio.m5_search.stage1_dagger import Stage1DaggerConfig
 from aio.m5_search.teacher_bank import (
     CausalTeacherBank,
     FrozenOmniPlanTeacher,
@@ -49,6 +52,7 @@ from aio.m5_search.v5_stage3_engine import (
     V5Stage3Config,
     V5Stage3Engine,
     run_v5_stage3,
+    run_v5_unified_pipeline,
 )
 from hflash.core.step import observe as hflash_observe
 from monitoring import train_status as ts
@@ -777,3 +781,189 @@ def test_v5_stage3_handback_search_withdrawn_regime_and_stage3b_standalone(tmp_p
     assert [int(r["step"]) for r in m_rows] == [1, 2, 3, 4]
     assert int(m_rows[3]["teacher_calls_step"]) == 0
     _assert_pure_neural_deploy_checkpoint(out_mid1 / "actor.pt")
+
+
+# ==============================================================================
+# 5. Stage 1 -> Stage 3 `init_best` Metric Handoff Preservation (Issue #591 #29)
+# ==============================================================================
+def test_v5_stage1_to_stage3_init_best_metric_preserves_best_checkpoints(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify both Stage 1 -> Stage 3 handoff paths (in-memory & boundary `--resume`) pass
+    `best_score_metric == "bench_0_100"` and `best_full720_metric == "bench_0_100"` into
+    `V5Stage3Engine` so a worse first Stage 3 eval (e.g. +10.0 vs Stage 1's +45.0) NEVER resets
+    `best_dev_score` / `best_full720_score` and NEVER overwrites `best_actor.pt` or
+    `best_full720.pt`, while a genuinely better later Stage 3 eval (+60.0) DOES update them.
+    """
+    score_box: dict[str, float] = {"stage1": 45.0, "stage3": 10.0}
+
+    def _make_mock_eval(key: str):
+        def _mock_eval(*_a, **kw) -> dict[str, Any]:
+            sc = float(score_box[key])
+            return {
+                "bench_score": sc,
+                "dev_score": sc,
+                "safe_pct": 100.0,
+                "mean_safe_pct": 100.0,
+                "mean_loss": 0.5,
+                "mean_in_band_pct": 90.0,
+                "steps": int(kw.get("steps", 384)),
+                "n_scale": float(kw.get("n_scale", 1.0)),
+                "full_report": None,
+            }
+
+        return _mock_eval
+
+    monkeypatch.setattr(s1_mod, "run_m5_dev_eval", _make_mock_eval("stage1"))
+    monkeypatch.setattr(s3_mod, "run_m5_dev_eval", _make_mock_eval("stage3"))
+
+    def _make_cfgs(out_dir: Path, *, seed: int, stage3a_iters: int = 2) -> tuple[Stage1DaggerConfig, V5Stage3Config]:
+        s1_cfg = Stage1DaggerConfig(
+            out_dir=str(out_dir),
+            size="tiny",
+            window=32,
+            patch=8,
+            refresh=4,
+            stage1a_iters=1,
+            stage1b_iters=0,
+            batch_size=2,
+            max_batch_24=2,
+            max_batch_48=2,
+            max_batch_mech=2,
+            max_batch_mech_heavy=2,
+            max_batch_comp=2,
+            max_batch_mother=2,
+            episode_steps=10,
+            max_prehistory=0,
+            updates_per_iter=1,
+            use_mother_graph=False,
+            eval_every=1,
+            full_eval_every=0,
+            full_eval_milestones=(1,),
+            save_every=1,
+            device="cpu",
+            seed=seed,
+        )
+        s3_cfg = V5Stage3Config(
+            out_dir=str(out_dir),
+            size="tiny",
+            window=32,
+            patch=8,
+            refresh=4,
+            stage3a_iters=stage3a_iters,
+            stage3b_iters=0,
+            late_warmup_choices=(0,),
+            batch_size=2,
+            max_batch_24=2,
+            max_batch_48=2,
+            max_batch_mech=2,
+            max_batch_mech_heavy=2,
+            max_batch_comp=2,
+            max_batch_mother=2,
+            micro_batch=4,
+            micro_batch_48=4,
+            time_chunk=10,
+            time_chunk_48=10,
+            episode_steps=10,
+            max_prehistory=0,
+            groups=2,
+            ppo_epochs=1,
+            probe_every=0,
+            use_mother_graph=False,
+            eval_every=1,
+            full_eval_every=0,
+            full_eval_milestones=(2, 3),
+            save_every=1,
+            device="cpu",
+            seed=seed,
+        )
+        return s1_cfg, s3_cfg
+
+    # --- (a) In-memory Stage 1 -> Stage 3 handoff ---
+    out_mem = tmp_path / "handoff_in_memory"
+    s1_mem, s3_mem = _make_cfgs(out_mem, seed=5911, stage3a_iters=2)
+    s3_mem.stop_after = 2
+    res_mem = run_v5_unified_pipeline(
+        stage="all",
+        stage1_cfg=s1_mem,
+        stage3_cfg=s3_mem,
+        teacher_bank=_make_tiny_omniplan_bank(seed=5911),
+    )
+    assert res_mem["completed_step"] == 2
+    assert res_mem["best_step"] == 1
+    assert res_mem["best_dev_score"] == pytest.approx(45.0)
+    assert res_mem["best_full720_step"] == 1
+    assert res_mem["best_full720_score"] == pytest.approx(45.0)
+
+    best_actor_mem = torch.load(out_mem / "best_actor.pt", map_location="cpu", weights_only=True)
+    best_full_mem = torch.load(out_mem / "best_full720.pt", map_location="cpu", weights_only=True)
+    assert best_actor_mem["meta"]["stage"] == "m5_v5_stage1_dagger"
+    assert int(best_actor_mem["meta"]["step"]) == 1
+    assert best_full_mem["meta"]["stage"] == "m5_v5_stage1_dagger"
+    assert int(best_full_mem["meta"]["step"]) == 1
+
+    last_mem = torch.load(out_mem / "last.pt", map_location="cpu", weights_only=False)
+    assert last_mem["best_score_metric"] == "bench_0_100"
+    assert last_mem["best_full720_metric"] == "bench_0_100"
+    assert float(last_mem["best_dev_score"]) == pytest.approx(45.0)
+    assert float(last_mem["best_full720_score"]) == pytest.approx(45.0)
+
+    # Confirm a genuinely better later Stage 3 eval (+60.0) DOES update best_actor.pt & best_full720.pt
+    score_box["stage3"] = 60.0
+    s1_mem_res, s3_mem_res = _make_cfgs(out_mem, seed=5911, stage3a_iters=2)
+    s3_mem_res.resume = "AUTO"
+    res_mem_better = run_v5_unified_pipeline(
+        stage="all",
+        stage1_cfg=s1_mem_res,
+        stage3_cfg=s3_mem_res,
+        teacher_bank=_make_tiny_omniplan_bank(seed=5911),
+    )
+    assert res_mem_better["completed_step"] == 3
+    assert res_mem_better["best_step"] == 3
+    assert res_mem_better["best_dev_score"] == pytest.approx(60.0)
+    assert res_mem_better["best_full720_step"] == 3
+    assert res_mem_better["best_full720_score"] == pytest.approx(60.0)
+    best_actor_better = torch.load(out_mem / "best_actor.pt", map_location="cpu", weights_only=True)
+    best_full_better = torch.load(out_mem / "best_full720.pt", map_location="cpu", weights_only=True)
+    assert best_actor_better["meta"]["stage"] == "3a" and int(best_actor_better["meta"]["step"]) == 3
+    assert best_full_better["meta"]["stage"] == "3a" and int(best_full_better["meta"]["step"]) == 3
+
+    # --- (b) Boundary checkpoint `--resume` Stage 1 -> Stage 3 handoff ---
+    score_box["stage1"] = 45.0
+    score_box["stage3"] = 10.0
+    out_ckpt = tmp_path / "handoff_boundary_resume"
+    s1_b1, s3_b1 = _make_cfgs(out_ckpt, seed=5912, stage3a_iters=1)
+    s3_b1.stop_after = 1
+    res_s1 = run_v5_unified_pipeline(
+        stage="all",
+        stage1_cfg=s1_b1,
+        stage3_cfg=s3_b1,
+        teacher_bank=_make_tiny_omniplan_bank(seed=5912),
+    )
+    assert res_s1["stage"] == "1"
+    assert res_s1["completed_step"] == 1
+    s1_best_actor_bytes = (out_ckpt / "best_actor.pt").read_bytes()
+    s1_best_full720_bytes = (out_ckpt / "best_full720.pt").read_bytes()
+
+    s1_b2, s3_b2 = _make_cfgs(out_ckpt, seed=5912, stage3a_iters=1)
+    s3_b2.resume = "AUTO"
+    res_s3 = run_v5_unified_pipeline(
+        stage="all",
+        stage1_cfg=s1_b2,
+        stage3_cfg=s3_b2,
+        teacher_bank=_make_tiny_omniplan_bank(seed=5912),
+    )
+    assert res_s3["completed_step"] == 2
+    assert res_s3["best_step"] == 1
+    assert res_s3["best_dev_score"] == pytest.approx(45.0)
+    assert res_s3["best_full720_step"] == 1
+    assert res_s3["best_full720_score"] == pytest.approx(45.0)
+    assert (out_ckpt / "best_actor.pt").read_bytes() == s1_best_actor_bytes
+    assert (out_ckpt / "best_full720.pt").read_bytes() == s1_best_full720_bytes
+
+    last_ckpt = torch.load(out_ckpt / "last.pt", map_location="cpu", weights_only=False)
+    assert last_ckpt["best_score_metric"] == "bench_0_100"
+    assert last_ckpt["best_full720_metric"] == "bench_0_100"
+    assert float(last_ckpt["best_dev_score"]) == pytest.approx(45.0)
+    assert float(last_ckpt["best_full720_score"]) == pytest.approx(45.0)

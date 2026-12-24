@@ -2967,8 +2967,10 @@ def run_v5_unified_pipeline(
             init_best = {
                 "best_dev_score": ck.get("best_dev_score", -1e18),
                 "best_step": ck.get("best_step", -1),
+                "best_score_metric": "bench_0_100",
                 "best_full720_score": ck.get("best_full720_score", -1e18),
                 "best_full720_step": ck.get("best_full720_step", -1),
+                "best_full720_metric": "bench_0_100",
             }
             return run_v5_stage3(
                 s3_handoff_cfg,
@@ -3052,8 +3054,10 @@ def run_v5_unified_pipeline(
     init_best = {
         "best_dev_score": s1_trainer.best_dev_score,
         "best_step": s1_trainer.best_step,
+        "best_score_metric": "bench_0_100",
         "best_full720_score": s1_trainer.best_full720_score,
         "best_full720_step": s1_trainer.best_full720_step,
+        "best_full720_metric": "bench_0_100",
     }
     s3_res = run_v5_stage3(
         s3_handoff_cfg,
