@@ -281,6 +281,8 @@ class Stage1DaggerConfig:
     weight_decay: float = 0.01
     grad_clip: float = 1.0
     ema_tau: float = 0.05
+    optimizer: Literal["adamw", "muon"] = "adamw"
+    muon_lr_mult: float = 3.5
 
     # Execution, Pure-DEV Eval, Checkpoints & Resume
     seed: int = 5001
@@ -330,6 +332,10 @@ class Stage1DaggerConfig:
             raise ValueError(
                 f"demo_cache_mode must be 'off', 'save', or 'load', got {self.demo_cache_mode!r}"
             )
+        if self.optimizer not in ("adamw", "muon"):
+            raise ValueError(f"Unsupported optimizer={self.optimizer!r}; valid: ('adamw', 'muon')")
+        if not math.isfinite(float(self.muon_lr_mult)) or float(self.muon_lr_mult) <= 0.0:
+            raise ValueError(f"muon_lr_mult must be finite and > 0, got {self.muon_lr_mult!r}")
         self.full_eval_milestones = tuple(sorted({int(m) for m in self.full_eval_milestones if int(m) > 0}))
 
     @property
@@ -438,6 +444,55 @@ class Stage1ReplayRing:
         return self.buf_1b[rng.randrange(len(self.buf_1b))]
 
 
+def build_stage1_optimizer(
+    policy: torch.nn.Module,
+    params: Sequence[torch.nn.Parameter],
+    *,
+    lr: float,
+    weight_decay: float,
+    kind: str = "adamw",
+    muon_lr_mult: float = 3.5,
+) -> torch.optim.Optimizer:
+    """`adamw`: single-group AdamW (bit-exact default). `muon`: hidden 2D policy weights on Muon, rest on AdamW."""
+    if kind != "muon":
+        return torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay, betas=(0.9, 0.99))
+    from aio.train import MuonAdamW
+
+    params_list = list(params)
+    param_ids = {id(p) for p in params_list}
+    keep = ("mu_head", "log_std_head", "amp_brake", "act_init_head")
+    hidden = [
+        p
+        for n, p in policy.named_parameters()
+        if p.requires_grad
+        and id(p) in param_ids
+        and p.ndim == 2
+        and min(p.shape) >= 16
+        and not n.startswith(keep)
+        and ".act_proj." not in n
+    ]
+    head = [
+        p
+        for n, p in policy.named_parameters()
+        if p.requires_grad and id(p) in param_ids and n.startswith("mu_head")
+    ]
+    done = {id(p) for p in hidden + head}
+    rest = [p for p in params_list if id(p) not in done]
+    groups = [
+        dict(
+            params=hidden,
+            kind="muon",
+            lr=float(lr) * float(muon_lr_mult),
+            lr_mult=float(muon_lr_mult),
+            weight_decay=weight_decay,
+            momentum=0.95,
+        ),
+        dict(params=[p for p in rest if p.ndim >= 2], kind="adamw", weight_decay=weight_decay),
+        dict(params=head + [p for p in rest if p.ndim < 2], kind="adamw", weight_decay=0.0),
+    ]
+    return MuonAdamW([g for g in groups if g["params"]], lr=lr)
+
+
 class M5Stage1DaggerTrainer:
     """Modular Stage 1 Trainer implementing Phase 1a bulk imitation + Phase 1b DAgger."""
 
@@ -497,11 +552,13 @@ class M5Stage1DaggerTrainer:
             )
         )
 
-        self.optimizer = torch.optim.AdamW(
+        self.optimizer = build_stage1_optimizer(
+            self.policy,
             self._trainable_params(),
             lr=float(cfg.lr),
             weight_decay=float(cfg.weight_decay),
-            betas=(0.9, 0.99),
+            kind=str(cfg.optimizer),
+            muon_lr_mult=float(cfg.muon_lr_mult),
         )
         self.replay = Stage1ReplayRing(capacity_trajs=int(cfg.replay_capacity_trajs))
         self.ledger = ComputeLedger()
@@ -1114,7 +1171,7 @@ class M5Stage1DaggerTrainer:
         ac_enabled = bool(self.use_bf16 and dev.type == "cuda")
 
         for pg in self.optimizer.param_groups:
-            pg["lr"] = float(lr_now)
+            pg["lr"] = float(lr_now) * float(pg.get("lr_mult", 1.0))
 
         # Safe skip when all units were filtered out (e.g. Teacher-vs-Hold or all-masked)
         if not bool(traj.loss_mask.any().item()):
@@ -1761,6 +1818,7 @@ __all__ = [
     "Stage1DaggerConfig",
     "Stage1Trajectory",
     "Stage1ReplayRing",
+    "build_stage1_optimizer",
     "M5Stage1DaggerTrainer",
     "train_m5_v5_stage1",
 ]

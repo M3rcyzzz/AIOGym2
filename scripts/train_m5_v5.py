@@ -265,6 +265,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # Optimization, Withdrawal & Optional Handback Search
     ap.add_argument("--lr", type=float, default=1e-4, help="Stage 3 PPO base learning rate (default: 1e-4)")
     ap.add_argument("--stage1-lr", type=float, default=3e-4, help="Stage 1 DAgger base learning rate (default: 3e-4)")
+    ap.add_argument(
+        "--stage1-optimizer",
+        type=str,
+        choices=("adamw", "muon"),
+        default="adamw",
+        help="Stage 1 optimizer; muon uses Muon on hidden 2D policy weights and AdamW on the rest (default: adamw)",
+    )
+    ap.add_argument(
+        "--stage1-muon-lr-mult",
+        type=float,
+        default=3.5,
+        help="Muon group LR multiplier relative to --stage1-lr (default: 3.5)",
+    )
     ap.add_argument("--stage1-updates-per-iter", type=int, default=4)
     ap.add_argument("--ppo-epochs", type=int, default=2)
     ap.add_argument("--use-critic", action=argparse.BooleanOptionalAction, default=True)
@@ -485,6 +498,8 @@ def build_v5_configs_from_args(
             updates_per_iter=int(args.stage1_updates_per_iter),
             use_aux_sysid=bool(args.use_aux_sysid),
             lr=float(args.stage1_lr),
+            optimizer=str(args.stage1_optimizer),
+            muon_lr_mult=float(args.stage1_muon_lr_mult),
             ema_tau=float(args.ema_tau),
             seed=int(args.seed),
             device=str(args.device),
