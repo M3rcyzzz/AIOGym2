@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ast
 from datetime import datetime, timedelta, timezone
+import math
 from pathlib import Path
 
 import pytest
@@ -42,6 +43,7 @@ from aio.m6 import (
     m6_param_count,
     save_deploy_checkpoint,
 )
+from aio.m6.model import LOG_STD_INIT_BIAS
 from hflash.bench.audit import _contains_forbidden_ref
 from hflash.bench.plugin import build_controller
 from hflash.bench.runner import PublicRunner
@@ -86,6 +88,41 @@ def test_m6_sizes_param_counts_on_meta_device() -> None:
         assert lo <= n_params <= hi, f"{size_name}: {n_params:,} outside expected [{lo:,}, {hi:,}]"
         if size_name == "flagship":
             assert round(n_params / 1e6) == 250
+
+
+def test_m6_flagship_up_readout_init_scale_invariance() -> None:
+    """Verify exact scale-invariant `0.02 / sqrt(d_ch)` readout init on flagship (`d_ch=1536`)."""
+    torch.manual_seed(6001)
+    pol = M6Policy(M6Config(size="flagship")).eval()
+    d_ch = pol.cfg.d_ch
+    assert d_ch == 1536
+
+    expected_std = 0.02 / math.sqrt(float(d_ch))
+    mu_w_std = float(pol.mu_head.weight.std().item())
+    ls_w_std = float(pol.log_std_head.weight.std().item())
+    assert mu_w_std == pytest.approx(expected_std, rel=0.15)
+    assert ls_w_std == pytest.approx(expected_std, rel=0.15)
+    assert mu_w_std < 0.002  # NOT the buggy 0.0115 from `0.02 * sqrt(512 / d_ch)`
+    assert float(pol.mu_head.bias.abs().max().item()) == 0.0
+    assert float(pol.log_std_head.bias.item()) == pytest.approx(LOG_STD_INIT_BIAS, abs=1e-6)
+
+    with torch.no_grad():
+        g = torch.Generator().manual_seed(6002)
+        h_rand = pol.final_norm(torch.randn(128, d_ch, generator=g))
+        mu_rms_direct = float(pol.mu_head(h_rand).pow(2).mean().sqrt().item())
+        assert mu_rms_direct < 0.10
+
+        B, C, M = 2, 4, 4
+        cv_f = torch.randn(B, C, CF_M6, generator=g)
+        mv_f = torch.randn(B, M, MF_M6, generator=g)
+        pair_prior = torch.zeros(B, C, M, 3)
+        cm, mm = torch.ones(B, C), torch.ones(B, M)
+        s_sign = torch.ones(B, M)
+        dual_mv = torch.zeros(B, M, dtype=torch.bool)
+        out = pol.step(cv_f, mv_f, pair_prior, cm, mm, s_sign, dual_mv)
+        mu_rms_step = float(out["mu_phys"].pow(2).mean().sqrt().item())
+        assert mu_rms_step < 0.10
+    del pol
 
 
 def test_m6_grad_ckpt_forward_and_backward_parity() -> None:

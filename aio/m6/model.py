@@ -504,7 +504,7 @@ class M6Policy(nn.Module):
         )
         self.final_norm = RMSNorm(d)
         self.mu_head, self.log_std_head = nn.Linear(d, 1), nn.Linear(d, 1)
-        mu_init_std = 0.02 * math.sqrt(512.0 / float(d))
+        mu_init_std = 0.02 / math.sqrt(float(d))
         nn.init.normal_(self.mu_head.weight, std=mu_init_std)
         nn.init.zeros_(self.mu_head.bias)
         nn.init.normal_(self.log_std_head.weight, std=mu_init_std)
