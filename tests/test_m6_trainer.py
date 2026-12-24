@@ -321,9 +321,10 @@ def test_phase1_art3_blind_and_outer_pi_sp_mask_gates(tmp_path: Path) -> None:
         cfg,
         ticket_sampler=lambda idx, _tc: _fast_linear_ticket(idx, prior_mode="none", prehistory_steps=0, batch_size=2),
     )
-    traj_b, _ = trainer_blind.phase1_collect(1, p_student=0.0)
+    traj_b, met_b = trainer_blind.phase1_collect(1, p_student=0.0)
     assert not bool(traj_b["dir_known"].any().item())
     assert not bool(traj_b["action_mask"].any().item()), "Blind ticket MUST mask out 100% of actions for k_sim < 40"
+    assert math.isnan(met_b["tbh"]), "Blind ticket with t_handoff >= t_ctrl MUST report nan tbh"
     trainer_blind.recent_ring.append(traj_b)
     upd_b = trainer_blind.phase1_update(lr_now=3e-4)
     assert math.isfinite(upd_b["loss_total"]) and upd_b["loss_aux"] > 0.0 and upd_b["loss_pi"] == 0.0
@@ -729,3 +730,150 @@ def test_build_hflash_batch_for_ticket_mech_and_comp_drift_and_faults() -> None:
         _mk("hflash_comp", "thermal:2z:line", seed_drift, quiet=True, comp_z=2, comp_topology="line"), steps=64, device="cpu"
     )
     assert b_comp_q.faults is None or not bool(b_comp_q.faults.active.any().item()), "Quiet comp ticket MUST stay fault-free"
+
+
+# ==============================================================================
+# 7. Blind Teacher-Driven Hold Gate from `k_handoff = max(pre, BLIND_START)` (#591)
+# ==============================================================================
+def test_phase1_blind_hold_gate_from_k_handoff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import aio.m6.trainer as m6_tr
+
+    cfg = M6TrainConfig(
+        size="small", out_dir=str(tmp_path / "m6_blind_hold"), seed=6041, device="cpu", bf16=False,
+        stage="phase1", phase1_iters=1, phase2_iters=0, phase1_batch_size=3,
+        episode_steps=16, max_prehistory=32, updates_per_iter=1, update_micro_batch=3,
+        oracle_horizon=32, eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+    )
+    trainer = M6Trainer(
+        cfg,
+        ticket_sampler=lambda idx, _tc: _fast_linear_ticket(idx, prior_mode="none", prehistory_steps=32, batch_size=3),
+    )
+
+    orig_step = m6_tr.hflash_step
+    call_n = 0
+    st_at_32: Any = None
+    st_at_40: Any = None
+    hold_calls: list[tuple[int, Any, torch.Tensor]] = []
+
+    def _spy_step(b: Any, state: Any, a: torch.Tensor, k: int, **kwargs: Any) -> tuple[Any, Any]:
+        nonlocal call_n, st_at_32, st_at_40
+        is_hold = call_n >= (32 + 16)
+        call_n += 1
+        if not is_hold:
+            if k == 32:
+                st_at_32 = state.clone()
+            elif k == BLIND_START:
+                st_at_40 = state.clone()
+        else:
+            hold_calls.append((int(k), state.clone(), a.clone()))
+
+        nxt, out = orig_step(b, state, a, k, **kwargs)
+        # Unit 0: teacher trips at k=43 while Hold survives -> MUST be masked out
+        if (not is_hold) and k == 43:
+            out.trip[0] = True
+            nxt.tripped[0] = True
+        # Unit 1: BOTH teacher and Hold trip at k=44 -> MUST be masked out (no forced winner)
+        if k == 44:
+            out.trip[1] = True
+            nxt.tripped[1] = True
+        # Unit 2: teacher survives while Hold trips at k=45 -> teacher cleanly wins
+        if is_hold and k == 45:
+            out.trip[2] = True
+            nxt.tripped[2] = True
+        return nxt, out
+
+    monkeypatch.setattr(m6_tr, "hflash_step", _spy_step)
+    traj, met = trainer.phase1_collect(1, p_student=0.0)
+
+    # Hold MUST start at k_handoff = max(pre=32, BLIND_START=40) = 40 with exact post-PRBS state!
+    assert [k for k, _, _ in hold_calls] == list(range(BLIND_START, 32 + 16))
+    assert all(float(a.abs().max().item()) == 0.0 for _, _, a in hold_calls)
+    assert st_at_32 is not None and st_at_40 is not None
+    hold_st0 = hold_calls[0][1]
+    assert float((hold_st0.u - st_at_40.u).abs().max().item()) == 0.0
+    assert float((hold_st0.yt - st_at_40.yt).abs().max().item()) == 0.0
+    assert float((st_at_40.u - st_at_32.u).abs().max().item()) > 0.0, "PRBS excitation on k=32..39 MUST change state"
+
+    am = traj["action_mask"]
+    assert not bool(am[0].any().item()), "Teacher-trip / Hold-survive blind unit MUST receive zero positive labels"
+    assert not bool(am[1].any().item()), "Both-trip blind unit MUST receive zero positive labels"
+    assert not bool(am[2, :8].any().item()), "k_sim < BLIND_START MUST stay masked False"
+    assert bool(am[2, 8:].any().item()), "Winning blind unit MUST keep k_sim >= BLIND_START labels"
+    assert met["tbh"] == pytest.approx(1.0 / 3.0) and met["tbh"] < 1.0
+
+    # Also verify pre > BLIND_START -> k_handoff = max(48, 40) = 48 (t_handoff = 0)
+    hold_ks_hi: list[int] = []
+    call_hi = 0
+
+    def _spy_hi(b: Any, state: Any, a: torch.Tensor, k: int, **kwargs: Any) -> tuple[Any, Any]:
+        nonlocal call_hi
+        if call_hi >= (48 + 8):
+            hold_ks_hi.append(int(k))
+        call_hi += 1
+        return orig_step(b, state, a, k, **kwargs)
+
+    monkeypatch.setattr(m6_tr, "hflash_step", _spy_hi)
+    cfg_hi = M6TrainConfig(
+        size="small", out_dir=str(tmp_path / "m6_blind_hold_hi"), seed=6043, device="cpu", bf16=False,
+        stage="phase1", phase1_iters=1, phase2_iters=0, phase1_batch_size=2,
+        episode_steps=8, max_prehistory=48, updates_per_iter=1, update_micro_batch=2,
+        oracle_horizon=32, eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+    )
+    tr_hi = M6Trainer(
+        cfg_hi,
+        ticket_sampler=lambda idx, _tc: _fast_linear_ticket(idx, prior_mode="none", prehistory_steps=48, batch_size=2),
+    )
+    tr_hi.phase1_collect(1, p_student=0.0)
+    assert hold_ks_hi == list(range(48, 56))
+
+
+def test_phase1_student_only_skips_hold_gate_and_logs_nan_tbh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import aio.m6.trainer as m6_tr
+
+    run_dir = tmp_path / "m6_stu_only"
+    cfg = M6TrainConfig(
+        size="small", out_dir=str(run_dir), seed=6042, device="cpu", bf16=False,
+        stage="phase1", phase1_iters=1, phase2_iters=0, phase1_batch_size=2,
+        episode_steps=16, max_prehistory=32, updates_per_iter=1, update_micro_batch=2,
+        oracle_horizon=32, eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+    )
+    trainer = M6Trainer(
+        cfg,
+        ticket_sampler=lambda idx, _tc: _fast_linear_ticket(idx, prior_mode="none", prehistory_steps=32, batch_size=2),
+    )
+
+    orig_step = m6_tr.hflash_step
+    calls = 0
+
+    def _trip_student(b: Any, state: Any, a: torch.Tensor, k: int, **kwargs: Any) -> tuple[Any, Any]:
+        nonlocal calls
+        calls += 1
+        nxt, out = orig_step(b, state, a, k, **kwargs)
+        if k == 44:
+            out.trip[0] = True
+            nxt.tripped[0] = True
+        return nxt, out
+
+    monkeypatch.setattr(m6_tr, "hflash_step", _trip_student)
+    traj, met = trainer.phase1_collect(1, p_student=1.0)
+
+    # Empty orc_idx: NO Hold rollout runs, tbh is nan, and student DAgger labels before trip stay intact!
+    assert calls == 32 + 16, "Hold rollout MUST NOT run when orc_idx is empty"
+    assert math.isnan(met["tbh"]), "Empty orc_idx MUST report nan tbh"
+    am = traj["action_mask"]
+    assert not bool(am[:, :8].any().item())
+    assert bool(am[0, 8:12].any().item()), "Student-driven unit MUST keep pre-trip DAgger corrective labels"
+    assert not bool(am[0, 13:].any().item()), "Post-trip ticks stay masked by alive_pre"
+    assert bool(am[1, 8:].any().item()), "Surviving student-driven unit MUST keep all k_sim >= 40 labels"
+
+    # Full 1-step train() with p_student=1.0: log prints `tbh=n/a` and metrics.jsonl writes `"tbh": null`
+    monkeypatch.setattr(m6_tr, "hflash_step", orig_step)
+    monkeypatch.setattr(m6_tr, "phase1_student_prob", lambda _s: 1.0)
+    trainer.train()
+    out = capsys.readouterr().out
+    assert "tbh=n/a" in out and "tbh=nan" not in out
+    rows = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 1 and rows[0]["tbh"] is None
+    json.dumps(rows[0], allow_nan=False)
