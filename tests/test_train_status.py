@@ -632,7 +632,8 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
 
     labels = notes["train_labels"]
     # Most-specific active streamlined M.5 prefixes come first
-    assert [l["prefix"] for l in labels[:3]] == [
+    assert [l["prefix"] for l in labels[:4]] == [
+        "m5_v51_xl100m",
         "m5_v51_medium21m",
         "AIO-M.5.21M.V51",
         "AIO-M.5.6M.V51",
@@ -640,6 +641,7 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
 
     # Active streamlined M.5 runs match longest-prefix entries with exact EN/ZH labels (show=True)
     for active_name, expected_en, expected_zh in (
+        ("m5_v51_xl100m_s5001", "AIO M.5.101M (101M, flagship)", "AIO M.5.101M（1.01 亿参数 · 旗舰）"),
         ("m5_v51_medium21m_s5001", "AIO M.5.21M (21M, flagship)", "AIO M.5.21M（2100 万参数 · 旗舰）"),
         ("AIO-M.5.21M.V51-Medium-s5001", "AIO M.5.21M (21M)", "AIO M.5.21M（2100 万参数）"),
         ("AIO-M.5.21M.V51-Medium-muon-s5001", "AIO M.5.21M (21M)", "AIO M.5.21M（2100 万参数）"),
@@ -693,7 +695,7 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
         assert hit_old is not None and hit_old.get("show") is False
 
     # Current public baseline remains AIO M.2.30M.OmniPlan, notes timestamp is updated, and bilingual checks pass
-    assert notes["as_of"] == "2026-12-24T18:12+08:00"
+    assert notes["as_of"] == "2026-12-24T22:08+08:00"
     assert "AIO M.2.30M.OmniPlan" in notes["status"]["pill"]
     assert "AIO M.2.30M.OmniPlan" in notes["sim_rl"]["title"]
     assert site_i18n.missing_zh(notes, "site_progress_notes.json") == []
@@ -701,7 +703,7 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
 
     # Rebuilt progress.json passes strict RFC-8259 JSON, bilingual checks, and freshness with zero errors
     progress = sp.build(remote={"runs": {}})
-    assert progress["notes_as_of"] == "2026-12-24T18:12+08:00"
+    assert progress["notes_as_of"] == "2026-12-24T22:08+08:00"
     assert not [p for p in progress["freshness"]["problems"] if p["level"] == "error"]
     assert site_i18n.missing_zh(progress, "progress.json") == []
     json.dumps(progress, ensure_ascii=False, allow_nan=False)
@@ -728,6 +730,10 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
             "screen384", "full720", "full_720", "m5_search_", "m5_v51_",
         ):
             assert forbidden not in text, f"Internal tag {forbidden!r} leaked into {label_scope}"
+    assert "58.01" not in public_prose, "Stale uncapped 58.01 OmniPlan DEV ref leaked into public prose"
+    assert "53.01" in public_prose, "Updated capped 53.01 OmniPlan DEV ref missing from public prose"
+    assert "57.82" in public_prose, "Static-model MPC 57.82 DEV ref missing from public prose"
+    assert "[-100, 120]" in public_prose, "Bounded [-100, 120] DEV scoring scale missing from public prose"
     assert not re.search(r"#\d{2,}", public_prose), "PR/issue number leaked into public prose"
     assert not re.search(r"\b[0-9a-f]{7,40}\b", public_prose), "Commit SHA leaked into public prose"
 
