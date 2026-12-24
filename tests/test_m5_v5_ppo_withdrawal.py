@@ -479,6 +479,10 @@ def test_regime_withdrawal_hysteresis_safety_veto_and_resume() -> None:
     cfg = RegimeWithdrawalConfig()
     assert cfg.alpha_max == 0.25
     assert cfg.min_probes == 5
+    assert cfg.auto_lock_stage3b is False
+    assert cfg.min_observed_regimes_for_auto_lock == 8
+    assert cfg.require_cross_regime_coverage_for_auto_lock is True
+    assert cfg.required_auto_lock_buckets == ("large_scale", "nonlinear", "wired", "blind")
     tracker = RegimeWithdrawalTracker(cfg)
 
     r_win = ("hflash_linear", "12x5", True, False)
@@ -616,15 +620,53 @@ def test_regime_withdrawal_hysteresis_safety_veto_and_resume() -> None:
     assert tracker.get_alpha(r_lose) == 0.0
     assert tracker.is_teacher_needed(r_lose) is False
 
-    # Also verify automatic Stage 3b lock when weighted_mean_alpha <= 0.05
-    auto_tracker = RegimeWithdrawalTracker(RegimeWithdrawalConfig())
-    r_only = ("hflash_linear", "12x5", False, False)
+    # Default auto_lock_stage3b=False: 1 or 2 fast winning 12x5 regimes withdraw ONLY themselves
+    # and NEVER globally lock force_teacher_free for unobserved or losing regimes!
+    default_tracker = RegimeWithdrawalTracker(RegimeWithdrawalConfig())
+    r_fast_1 = ("hflash_linear", "12x5", False, False)
+    r_fast_2 = ("hflash_linear", "12x5", True, False)
+    r_unseen_large = ("hflash_linear", "48x20", True, True)
+    r_unseen_mech = ("hflash_mech", "mech", True, False)
+    r_losing_24 = ("hflash_linear", "24x10", False, False)
     for _ in range(7):
-        auto_tracker.record_probe(r_only, [0.75] * 8, [1.00] * 8, [True] * 8, [True] * 8)
-    assert auto_tracker.force_teacher_free is True
-    assert auto_tracker.weighted_mean_alpha() == 0.0
-    assert auto_tracker.get_alpha(r_only) == 0.0
-    assert auto_tracker.is_teacher_needed(r_only) is False
+        default_tracker.record_probe(r_fast_1, [0.75] * 8, [1.00] * 8, [True] * 8, [True] * 8)
+        default_tracker.record_probe(r_fast_2, [0.75] * 8, [1.00] * 8, [True] * 8, [True] * 8)
+    assert default_tracker.force_teacher_free is False
+    assert default_tracker.weighted_mean_alpha() == 0.0
+    assert default_tracker.get_alpha(r_fast_1) == 0.0
+    assert default_tracker.get_alpha(r_fast_2) == 0.0
+    assert default_tracker.is_teacher_needed(r_fast_1) is False
+    assert default_tracker.is_teacher_needed(r_fast_2) is False
+    assert default_tracker.is_teacher_needed() is True
+    assert default_tracker.get_alpha(r_unseen_large) == pytest.approx(cfg.alpha_max)
+    assert default_tracker.get_alpha(r_unseen_mech) == pytest.approx(cfg.alpha_max)
+    assert default_tracker.is_teacher_needed(r_unseen_large) is True
+    assert default_tracker.is_teacher_needed(r_unseen_mech) is True
+    for _ in range(6):
+        default_tracker.record_probe(r_losing_24, [1.40] * 8, [1.00] * 8, [True] * 8, [True] * 8)
+    assert default_tracker.force_teacher_free is False
+    assert default_tracker.get_alpha(r_losing_24) == pytest.approx(cfg.alpha_max)
+    # Explicit Stage 3b phase transition locks all regimes permanently
+    default_tracker.enter_teacher_free_phase()
+    assert default_tracker.force_teacher_free is True
+    assert default_tracker.get_alpha(r_unseen_large) == 0.0
+    assert default_tracker.get_alpha(r_losing_24) == 0.0
+    assert default_tracker.is_teacher_needed() is False
+
+    # Legacy #631 checkpoint compatibility: old premature auto-lock keys upgrade safely to False
+    legacy_sd = default_tracker.state_dict()
+    legacy_sd["force_teacher_free"] = False
+    legacy_sd["config"].pop("auto_lock_stage3b", None)
+    legacy_sd["config"].pop("min_observed_regimes_for_auto_lock", None)
+    legacy_sd["config"].pop("require_cross_regime_coverage_for_auto_lock", None)
+    legacy_sd["config"].pop("required_auto_lock_buckets", None)
+    legacy_sd["config"]["auto_lock_teacher_free"] = True
+    legacy_sd["config"]["min_regimes_for_auto_lock"] = 1
+    migrated = RegimeWithdrawalTracker.from_state_dict(legacy_sd)
+    assert migrated.cfg.auto_lock_stage3b is False
+    assert migrated.cfg.min_observed_regimes_for_auto_lock == 8
+    assert migrated.cfg.require_cross_regime_coverage_for_auto_lock is True
+    assert migrated.force_teacher_free is False
 
     # Verify `run_paired_fresh_train_probe` CRN exact identity & non-mutation on real Hflash batch
     torch.manual_seed(53003)
@@ -661,6 +703,181 @@ def test_regime_withdrawal_hysteresis_safety_veto_and_resume() -> None:
     assert torch.equal(state_p.u, u_before)  # caller state never mutated!
     assert torch.equal(ss_p, ts_p)
     assert float((sl_p - tl_p).abs().max().item()) < 1e-4
+
+
+def test_regime_withdrawal_auto_lock_stage3b_guards() -> None:
+    """Verify Issue #591 Comment #18 guards on global Stage 3b lock:
+      1. Default `auto_lock_stage3b=False` NEVER auto-locks globally even when 10 diverse regimes win;
+         per-regime withdrawal still drops winning regimes to `0.0` while unobserved regimes keep `alpha_max`.
+      2. Explicit `enter_teacher_free_phase()` cleanly locks `force_teacher_free = True` across all regimes.
+      3. Opt-in `auto_lock_stage3b=True` refuses to auto-lock on `12x5`-only regimes, on `< 8` mature
+         regimes, when any required cross-regime bucket (`large_scale`, `nonlinear`, `wired`, `blind`) is
+         missing or still losing, or when any mature regime is safety-vetoed — and ONLY auto-locks once
+         BOTH `min_observed_regimes_for_auto_lock` AND full cross-regime coverage are satisfied.
+    """
+    def _win_regime(tr: RegimeWithdrawalTracker, r: tuple[str, str, bool, bool], n: int = 7) -> None:
+        for _ in range(n):
+            tr.record_probe(r, [0.75] * 8, [1.00] * 8, [True] * 8, [True] * 8)
+
+    diverse_8: list[tuple[str, str, bool, bool]] = [
+        ("hflash_linear", "12x5", False, False),
+        ("hflash_linear", "12x5", True, False),
+        ("hflash_linear", "12x5", False, True),
+        ("hflash_linear", "12x5", True, True),
+        ("hflash_linear", "24x10", False, False),
+        ("hflash_linear", "48x20", True, True),
+        ("hflash_mech", "mech", False, False),
+        ("hflash_comp", "comp", True, True),
+    ]
+    unseen = ("hflash_mother", "mother", True, True)
+
+    # 1. Default auto_lock_stage3b=False never globally locks even after all 8 diverse regimes win
+    tr_def = RegimeWithdrawalTracker(RegimeWithdrawalConfig())
+    for r in diverse_8:
+        _win_regime(tr_def, r)
+    assert tr_def.force_teacher_free is False
+    assert tr_def.weighted_mean_alpha() == 0.0
+    for r in diverse_8:
+        assert tr_def.get_alpha(r) == 0.0
+        assert tr_def.is_teacher_needed(r) is False
+    assert tr_def.get_alpha(unseen) == pytest.approx(tr_def.cfg.alpha_max)
+    assert tr_def.is_teacher_needed(unseen) is True
+    assert tr_def.is_teacher_needed() is True
+
+    # Explicit Stage 3b transition locks permanently
+    tr_def.enter_teacher_free_phase()
+    assert tr_def.force_teacher_free is True
+    assert tr_def.get_alpha(unseen) == 0.0
+    assert tr_def.is_teacher_needed(unseen) is False
+
+    # 2. Opt-in auto_lock_stage3b=True refuses lock when only 12x5 regimes are observed (even 8 distinct 12x5!)
+    tr_12_only = RegimeWithdrawalTracker(RegimeWithdrawalConfig(auto_lock_stage3b=True))
+    regimes_12_only: list[tuple[str, str, bool, bool]] = [
+        ("hflash_linear", "12x5", False, False),
+        ("hflash_linear", "12x5", True, False),
+        ("hflash_linear", "12x5", False, True),
+        ("hflash_linear", "12x5", True, True),
+        ("hflash_linear_aux", "12x5", False, False),
+        ("hflash_linear_aux", "12x5", True, False),
+        ("hflash_linear_aux", "12x5", False, True),
+        ("hflash_linear_aux", "12x5", True, True),
+    ]
+    for r in regimes_12_only:
+        _win_regime(tr_12_only, r)
+        assert tr_12_only.get_alpha(r) == 0.0
+    assert tr_12_only.force_teacher_free is False
+    assert len(tr_12_only.mature_regimes()) == 8
+    assert tr_12_only.missing_auto_lock_buckets() == ("large_scale", "nonlinear")
+    assert tr_12_only.get_alpha(("hflash_linear", "48x20", True, True)) == pytest.approx(0.25)
+
+    # 3. Opt-in auto_lock_stage3b=True refuses lock when < 8 mature regimes even if all 4 buckets are covered
+    tr_few = RegimeWithdrawalTracker(RegimeWithdrawalConfig(auto_lock_stage3b=True))
+    few_full_cov = [
+        ("hflash_linear", "12x5", False, False),
+        ("hflash_linear", "24x10", True, False),
+        ("hflash_mech", "mech", False, True),
+        ("hflash_comp", "comp", True, True),
+    ]
+    for r in few_full_cov:
+        _win_regime(tr_few, r)
+    assert tr_few.missing_auto_lock_buckets() == ()
+    assert len(tr_few.mature_regimes()) == 4
+    assert tr_few.force_teacher_free is False
+
+    # 4. Missing each required bucket individually blocks auto-lock even with 8 mature winning regimes,
+    #    and adding a winning mature regime covering the missing bucket unlocks Stage 3b!
+    # 4a. Missing `large_scale` (12x5 x4 + mech x4)
+    tr_no_large = RegimeWithdrawalTracker(RegimeWithdrawalConfig(auto_lock_stage3b=True))
+    for w in (False, True):
+        for b in (False, True):
+            _win_regime(tr_no_large, ("hflash_linear", "12x5", w, b))
+            _win_regime(tr_no_large, ("hflash_mech", "mech", w, b))
+    assert len(tr_no_large.mature_regimes()) == 8
+    assert tr_no_large.missing_auto_lock_buckets() == ("large_scale",)
+    assert tr_no_large.force_teacher_free is False
+    # Immature (< min_probes) large-scale regime does NOT unlock
+    for _ in range(4):
+        tr_no_large.record_probe(("hflash_linear", "48x20", False, False), [0.75] * 8, [1.00] * 8, [True] * 8, [True] * 8)
+    assert tr_no_large.force_teacher_free is False
+    # A mature LOSING large-scale regime (even swamped in probe count by 12x5) must NOT unlock!
+    tr_no_large_lose = copy.deepcopy(tr_no_large)
+    for _ in range(6):
+        tr_no_large_lose.record_probe(("hflash_linear", "24x10", False, False), [1.50] * 8, [1.00] * 8, [True] * 8, [True] * 8)
+    assert tr_no_large_lose.force_teacher_free is False
+    assert "large_scale" in tr_no_large_lose.missing_auto_lock_buckets()
+    # Completing withdrawal on the winning 48x20 regime satisfies coverage -> auto-locks!
+    for _ in range(3):
+        tr_no_large.record_probe(("hflash_linear", "48x20", False, False), [0.75] * 8, [1.00] * 8, [True] * 8, [True] * 8)
+    assert tr_no_large.force_teacher_free is True
+
+    # 4b. Missing `nonlinear` (12x5 x4 + 24x10 x4)
+    tr_no_nl = RegimeWithdrawalTracker(RegimeWithdrawalConfig(auto_lock_stage3b=True))
+    for w in (False, True):
+        for b in (False, True):
+            _win_regime(tr_no_nl, ("hflash_linear", "12x5", w, b))
+            _win_regime(tr_no_nl, ("hflash_linear", "24x10", w, b))
+    assert tr_no_nl.missing_auto_lock_buckets() == ("nonlinear",)
+    assert tr_no_nl.force_teacher_free is False
+    _win_regime(tr_no_nl, ("hflash_mother", "mother", False, False))
+    assert tr_no_nl.force_teacher_free is True
+
+    # 4c. Missing `wired` (8 non-wired regimes spanning 12x5, 24x10, 48x20, mech x blind={False, True})
+    tr_no_wired = RegimeWithdrawalTracker(RegimeWithdrawalConfig(auto_lock_stage3b=True))
+    for dom, sh in (("hflash_linear", "12x5"), ("hflash_linear", "24x10"), ("hflash_linear", "48x20"), ("hflash_mech", "mech")):
+        for b in (False, True):
+            _win_regime(tr_no_wired, (dom, sh, False, b))
+    assert tr_no_wired.missing_auto_lock_buckets() == ("wired",)
+    assert tr_no_wired.force_teacher_free is False
+    _win_regime(tr_no_wired, ("hflash_linear", "12x5", True, False))
+    assert tr_no_wired.force_teacher_free is True
+
+    # 4d. Missing `blind` (8 non-blind regimes spanning 12x5, 24x10, 48x20, mech x wired={False, True})
+    tr_no_blind = RegimeWithdrawalTracker(RegimeWithdrawalConfig(auto_lock_stage3b=True))
+    for dom, sh in (("hflash_linear", "12x5"), ("hflash_linear", "24x10"), ("hflash_linear", "48x20"), ("hflash_mech", "mech")):
+        for w in (False, True):
+            _win_regime(tr_no_blind, (dom, sh, w, False))
+    assert tr_no_blind.missing_auto_lock_buckets() == ("blind",)
+    assert tr_no_blind.force_teacher_free is False
+    _win_regime(tr_no_blind, ("hflash_comp", "comp", False, True))
+    assert tr_no_blind.force_teacher_free is True
+
+    # 5. Full coverage + 8 mature regimes auto-locks cleanly; safety-vetoed mature regime blocks auto-lock
+    tr_veto = RegimeWithdrawalTracker(RegimeWithdrawalConfig(auto_lock_stage3b=True))
+    for r in diverse_8[:-1]:
+        _win_regime(tr_veto, r, n=20)
+    # 8th regime is unsafe (stu_safe=0.90 < 0.97 -> safety veto active!)
+    for _ in range(5):
+        tr_veto.record_probe(
+            diverse_8[-1],
+            stu_loss=[0.50] * 10,
+            tea_loss=[1.00] * 10,
+            stu_safe=[True] * 9 + [False],
+            tea_safe=[True] * 10,
+        )
+    assert tr_veto.force_teacher_free is False
+    assert tr_veto.get_alpha(diverse_8[-1]) >= 0.50 * tr_veto.cfg.alpha_max - 1e-12
+
+    # Clean 8 diverse safe regimes auto-lock immediately on the 8th regime's withdrawal
+    tr_ok = RegimeWithdrawalTracker(RegimeWithdrawalConfig(auto_lock_stage3b=True))
+    for r in diverse_8[:-1]:
+        _win_regime(tr_ok, r)
+        assert tr_ok.force_teacher_free is False
+    _win_regime(tr_ok, diverse_8[-1])
+    assert tr_ok.force_teacher_free is True
+    assert tr_ok.get_alpha(unseen) == 0.0
+
+    # 6. Disabling cross-regime coverage respects min_observed_regimes_for_auto_lock
+    tr_nocov = RegimeWithdrawalTracker(
+        RegimeWithdrawalConfig(
+            auto_lock_stage3b=True,
+            min_observed_regimes_for_auto_lock=2,
+            require_cross_regime_coverage_for_auto_lock=False,
+        )
+    )
+    _win_regime(tr_nocov, ("hflash_linear", "12x5", False, False))
+    assert tr_nocov.force_teacher_free is False
+    _win_regime(tr_nocov, ("hflash_linear", "12x5", True, False))
+    assert tr_nocov.force_teacher_free is True
 
 
 # ==============================================================================
@@ -702,7 +919,9 @@ def test_synthetic_surpass_teacher_learning_proof() -> None:
     """End-to-end CPU `tiny` `12x5` closed-loop proof:
       - Stage 3a (`ppo_update_m5` + `kickstart_alpha` managed by `RegimeWithdrawalTracker`)
         matches & beats the deliberately suboptimal/miscalibrated frozen teacher;
-      - Tracker automatically withdraws `alpha -> 0.0` and locks `force_teacher_free = True`;
+      - Tracker automatically withdraws per-regime `alpha(regime) -> 0.0` WITHOUT prematurely
+        triggering global `force_teacher_free` (unobserved regimes keep `alpha_max`);
+      - Explicit Stage 3b transition (`enter_teacher_free_phase()`) locks `force_teacher_free = True`;
       - Stage 3b pure teacher-free PPO (`kickstart_alpha == 0.0`, teacher `call_count == 0`)
         strictly outperforms BOTH the frozen teacher AND the Stage 3b entry checkpoint!
     """
@@ -848,20 +1067,29 @@ def test_synthetic_surpass_teacher_learning_proof() -> None:
         )
         tracker.record_probe(regime, sl_p, tl_p, ss_p, ts_p)
 
-        if tracker.force_teacher_free:
+        if not tracker.is_teacher_needed(regime):
             stage3b_entry_policy = copy.deepcopy(ema_policy).eval()
             break
 
-    assert tracker.force_teacher_free is True, (
-        f"Tracker did not automatically withdraw teacher within {max_stage3a_iters} Stage 3a iters! "
+    assert tracker.get_alpha(regime) == 0.0, (
+        f"Tracker did not automatically withdraw teacher for {regime} within {max_stage3a_iters} Stage 3a iters! "
         f"summary={tracker.summary_dict()}"
     )
+    assert tracker.is_teacher_needed(regime) is False
+    # Single 12x5 regime winning must NOT globally lock force_teacher_free under safe default config!
+    assert tracker.force_teacher_free is False
+    assert tracker.get_alpha(("hflash_linear", "48x20", True, True)) == pytest.approx(tracker.cfg.alpha_max)
     assert stage3b_entry_policy is not None
     assert stage3a_steps >= tracker.cfg.min_probes + tracker.cfg.latch_streak - 1
     assert any(0.0 < a < tracker.cfg.alpha_max for a in alpha_history), (
         f"Expected smooth step-down before lock, got alpha_history={alpha_history}"
     )
+
+    # Explicit Stage 3b pure-RL phase transition permanently locks global teacher-free mode
+    tracker.enter_teacher_free_phase()
+    assert tracker.force_teacher_free is True
     assert tracker.get_alpha(regime) == 0.0
+    assert tracker.get_alpha(("hflash_linear", "48x20", True, True)) == 0.0
     assert tracker.is_teacher_needed(regime) is False
 
     # Evaluate Stage 3b entry checkpoint vs frozen teacher BEFORE entering Stage 3b

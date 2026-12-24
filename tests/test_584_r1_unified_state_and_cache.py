@@ -119,10 +119,13 @@ def _max_state_diff(st_a: M5State, st_b: M5State) -> dict[str, float]:
     diffs: dict[str, float] = {}
     assert st_a.tick == st_b.tick, f"tick mismatch: {st_a.tick} != {st_b.tick}"
     assert st_a.has_ctx == st_b.has_ctx, f"has_ctx mismatch: {st_a.has_ctx} != {st_b.has_ctx}"
+    assert st_a._hist_stage_len == st_b._hist_stage_len, (
+        f"_hist_stage_len mismatch: {st_a._hist_stage_len} != {st_b._hist_stage_len}"
+    )
     for f in fields(st_a):
         va = getattr(st_a, f.name)
         vb = getattr(st_b, f.name)
-        if f.name in ("tick", "has_ctx", "pair_state_stale", "cached_edge_proj"):
+        if f.name in ("tick", "has_ctx", "pair_state_stale", "cached_edge_proj", "_hist_stage_len"):
             continue
         if isinstance(va, torch.Tensor):
             assert isinstance(vb, torch.Tensor), f"Field {f.name} type mismatch"
