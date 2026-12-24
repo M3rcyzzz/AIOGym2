@@ -688,18 +688,21 @@ class M6Trainer:
             state, _ = hflash_step(batch, state, exec_p.to(sim_dev, batch.dtype), k_p, guard_mode=cfg.guard_mode, calm=bool(tkt.quiet), unpermute=True)
 
         orc_idx = (~is_stu_u).nonzero().flatten()
-        st_after_pre = state.clone() if (orc_idx.numel() > 0 and not unpaired) else None
+        t_handoff = max(0, BLIND_START - pre) if unpaired else 0
+        st_handoff: Optional[SimState] = None
         use_noise = (not bool(tkt.quiet)) and (not unpaired) and float(cfg.exec_noise_std) > 0.0 and float(cfg.exec_noise_prob) > 0.0
         n_mask = (torch.rand((t_ctrl, B, M), generator=gen) < float(cfg.exec_noise_prob)).to(dev) if use_noise else None
         n_val = (torch.randn((t_ctrl, B, M), generator=gen) * float(cfg.exec_noise_std)).to(dev) if use_noise else None
 
-        ora_l, fut_l, auth_l, alive_l, clean_l, ucap_l, cost_l = [], [], [], [], [], [], []
+        ora_l, fut_l, auth_l, alive_l, clean_l, ucap_l, cost_l, evt_l = [], [], [], [], [], [], [], []
         aux_buf: dict[str, list[torch.Tensor]] = {k: [] for k in ("keff", "dead_norm", "sprof", "is_rhp", "is_frozen", "err_true", "in_flight_eff", "dist_eff", "is_stuck")}
         roll_trip = torch.zeros(B, device=dev, dtype=torch.bool)
         has_lin: Optional[torch.Tensor] = None
 
         for t_i in range(t_ctrl):
             k_sim = pre + t_i
+            if orc_idx.numel() > 0 and t_i == t_handoff:
+                st_handoff = state.clone()
             obs_t = hflash_observe(batch, state, k_sim, units="normalized", unpaired=unpaired)
             feats = extract_m6_step_features(_mask_obs_by_prior(obs_t, prior_b, tkt.prior_mode), obs_tr, units="normalized", use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev)
             cv_f, mv_f, pair_pr, cm, mm, s_sign, dual_mv, obs_tr = feats
@@ -768,25 +771,30 @@ class M6Trainer:
             ct, evt = _step_cost(out_t, dev)
             roll_trip = roll_trip | evt
             cost_l.append(ct)
+            evt_l.append(evt)
 
         costs = torch.stack(cost_l, dim=1)
+        evt_t = torch.stack(evt_l, dim=1)
         hold_ok = torch.ones(B, device=dev, dtype=torch.bool)
-        if st_after_pre is not None and orc_idx.numel() > 0:
+        if st_handoff is not None and orc_idx.numel() > 0:
             idx_s = orc_idx.to(sim_dev)
-            bh, sth = batch.select_units(idx_s), st_after_pre.select_units(idx_s)
+            bh, sth = batch.select_units(idx_s), st_handoff.select_units(idx_s)
             za = torch.zeros((bh.n, M), device=sim_dev, dtype=batch.dtype)
-            htrip = (sth.fail | sth.tripped).to(device=dev, dtype=torch.bool)
+            init_dead = (sth.fail | sth.tripped).to(device=dev, dtype=torch.bool)
+            htrip = init_dead.clone()
             hsum = torch.zeros(bh.n, device=dev, dtype=torch.float32)
-            for th in range(t_ctrl):
+            for th in range(t_handoff, t_ctrl):
                 sth, oh = hflash_step(bh, sth, za, pre + th, guard_mode=cfg.guard_mode, calm=bool(tkt.quiet), unpermute=True)
                 ch, evh = _step_cost(oh, dev)
                 htrip, hsum = htrip | evh, hsum + ch
-            hl, ol, ot = hsum / float(max(1, t_ctrl)), costs[orc_idx].mean(dim=1), roll_trip[orc_idx]
+            hl = hsum / float(max(1, t_ctrl - t_handoff))
+            ol = costs[orc_idx, t_handoff:].mean(dim=1)
+            ot = init_dead | evt_t[orc_idx, t_handoff:].any(dim=1)
             ok_o = ((~ot) & htrip) | ((~ot) & (ol <= hl * (1.15 if tkt.quiet else 1.05) + 0.5))
             hold_ok[orc_idx] = ok_o
             tbh = float(ok_o.float().mean().item())
         else:
-            tbh = 1.0
+            tbh = float("nan")
 
         mm_full = torch.stack(seq_buf["mv_mask"], dim=1)
         alive_c = torch.stack(alive_l, dim=1)
@@ -1221,10 +1229,11 @@ class M6Trainer:
                     pz_s = f"{us['pi_over_z']:.3f}" if us["pi_over_z"] is not None else "n/a"
                     sa_s = f"{us['sign_agree']:.3f}" if us["sign_agree"] is not None else "n/a"
                     ax_s = f"{us['aux_sign_acc']:.3f}" if us["aux_sign_acc"] is not None else "n/a"
+                    tbh_s = f"{cs['tbh']:.2f}" if (cs["tbh"] is not None and math.isfinite(cs["tbh"])) else "n/a"
                     print(
                         f"[m6:p1 step={step}/{tot}] {cs['domain']}({cs['family']}) p_stu={p_stu:.2f} "
                         f"op={cs['op_cost']:.2f} loss={us['loss_total']:.4f} pi/z={pz_s} sign={sa_s} "
-                        f"amp={us['amp_ratio']:.2f} mu={us['mu_abs_max']:.2f} tbh={cs['tbh']:.2f} aux={ax_s} "
+                        f"amp={us['amp_ratio']:.2f} mu={us['mu_abs_max']:.2f} tbh={tbh_s} aux={ax_s} "
                         f"gn={us['grad_norm']:.2f} ticks={self.cum_sim_ticks / 1e6:.2f}M "
                         f"t={time.perf_counter() - ts0:.1f}s",
                         flush=True,
