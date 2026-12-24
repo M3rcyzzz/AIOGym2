@@ -73,6 +73,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Pair memory representation ('fixed_stats' 15-bin default or #584 'learned_gated' compact K=16)",
     )
     ap.add_argument(
+        "--use-intent-memory",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable V4.3 Pillar-1 per-MV IntentWorkingMemory (default: False)",
+    )
+    ap.add_argument(
         "--refresh-cache-policy",
         type=str,
         default="fp32",
@@ -323,6 +329,7 @@ def args_to_train_config(args: argparse.Namespace) -> M5TrainConfig:
         grad_ckpt=bool(args.grad_ckpt),
         temporal_mode=str(args.temporal_mode),  # type: ignore[arg-type]
         pair_mem_mode=str(args.pair_mem_mode),  # type: ignore[arg-type]
+        use_intent_memory=bool(args.use_intent_memory),
         refresh_cache_policy=str(args.refresh_cache_policy),  # type: ignore[arg-type]
         tile_axial_c=int(args.tile_axial_c),
         steps=int(args.steps),
