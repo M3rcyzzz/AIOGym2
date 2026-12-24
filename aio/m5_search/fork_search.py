@@ -139,6 +139,8 @@ class SearchConfig:
     revise_counterfactual_prob: float = 1.0
     wakeup_counterfactual_prob: float = 0.0
     revise_tail_len: int = 3
+    handback_consistent_eval: bool = False
+    handback_t0_trip_veto: bool = True
 
 
 @dataclass
@@ -451,6 +453,478 @@ def _make_distinct_blind_probes(
     probe_blend[:, :, 0] = 1.0
     probe_exec = torch.ones((b, np_cnt), device=device, dtype=torch.long)
     return probe_macro.contiguous(), probe_plan.contiguous(), probe_blend.contiguous(), probe_exec.contiguous()
+
+
+def _make_antipodal_blind_probes(
+    a_orig: torch.Tensor,
+    auth_mask: torch.Tensor,
+    obs_fork: Mapping[str, Any],
+    *,
+    n_pairs: int,
+    macro_len: int,
+    plan_len: int,
+    search_seed: int,
+    fork_tick: int,
+    device: torch.device,
+    use_fp64_clip: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Generate `n_pairs` exact paired antipodal `exec_len=1` blind probes `(a_orig + d_p, a_orig - d_p)`.
+
+    Strictly Art. 3 blind-invariant (depends ONLY on public `a_orig`, `auth_mask`, `obs_fork`,
+    `search_seed`, `fork_tick`, ZERO hidden-plant or teacher leakage). Returns tensors of shape
+    `(B, 2 * n_pairs, ...)` ordered as `(pos_0, neg_0, pos_1, neg_1, ...)`.
+    """
+    b, m = a_orig.shape
+    np_pairs = max(0, int(n_pairs))
+    n_tot = 2 * np_pairs
+    L = max(1, int(macro_len))
+    L_plan = max(L, int(plan_len))
+    if np_pairs == 0:
+        return (
+            torch.zeros((b, 0, L, m), device=device, dtype=torch.float32),
+            torch.zeros((b, 0, L_plan, m), device=device, dtype=torch.float32),
+            torch.zeros((b, 0, L_plan), device=device, dtype=torch.float32),
+            torch.ones((b, 0), device=device, dtype=torch.long),
+        )
+
+    auth_b = auth_mask.to(device=device, dtype=torch.bool)
+    auth_f = auth_b.to(dtype=torch.float32)
+    gen_seed = ((int(search_seed) * 1000003) ^ (int(fork_tick) * 9176) ^ 0x5A17190D) & 0x7FFFFFFF
+    gen = torch.Generator(device="cpu").manual_seed(gen_seed)
+
+    col_sgn = (torch.randint(0, 2, (b, m), generator=gen, device="cpu").float() * 2.0 - 1.0).to(device=device)
+    perm_key = torch.rand((b, m), generator=gen, device="cpu").to(device=device) + (1.0 - auth_f) * 10.0
+    order_m = torch.argsort(perm_key, dim=-1)
+    rank_w = torch.empty_like(order_m)
+    rank_w.scatter_(-1, order_m, torch.arange(m, device=device, dtype=torch.long)[None, :].expand(b, m))
+    n_w = auth_b.to(dtype=torch.long).sum(dim=-1)
+
+    h4 = torch.tensor(
+        [
+            [1.0, 1.0, 1.0, 1.0],
+            [1.0, -1.0, 1.0, -1.0],
+            [1.0, 1.0, -1.0, -1.0],
+            [-1.0, 1.0, 1.0, -1.0],
+        ],
+        device=device,
+        dtype=torch.float32,
+    )
+    pair_mags = (0.14, 0.22, 0.30, 0.18, 0.26, 0.34)
+    rank_mod4 = rank_w % 4
+
+    cands_list: list[torch.Tensor] = []
+    for p_i in range(np_pairs):
+        row_h = h4[p_i % 4][rank_mod4]
+        if (p_i % 4) == 1:
+            row_h = torch.where((n_w == 1)[:, None], -row_h, row_h)
+        elif (p_i % 4) == 2:
+            row_h = torch.where((n_w == 2)[:, None], -row_h, row_h)
+        elif (p_i % 4) == 3:
+            row_h = torch.where((n_w == 1)[:, None], -row_h, row_h)
+        mag_p = pair_mags[p_i % len(pair_mags)]
+        delta_p = mag_p * row_h * col_sgn * auth_f
+        cands_list.append((a_orig + delta_p).clamp(-1.0, 1.0) * auth_f)
+        cands_list.append((a_orig - delta_p).clamp(-1.0, 1.0) * auth_f)
+
+    t0_stack = _clip_candidates_at_t0(
+        obs_fork, torch.stack(cands_list, dim=1), device=device, use_fp64=use_fp64_clip
+    ) * auth_f[:, None, :]
+
+    probe_macro = torch.zeros((b, n_tot, L, m), device=device, dtype=torch.float32)
+    probe_macro[:, :, 0, :] = t0_stack
+    probe_plan = torch.zeros((b, n_tot, L_plan, m), device=device, dtype=torch.float32)
+    probe_plan[:, :, 0, :] = t0_stack
+    probe_blend = torch.zeros((b, n_tot, L_plan), device=device, dtype=torch.float32)
+    probe_blend[:, :, 0] = 1.0
+    probe_exec = torch.ones((b, n_tot), device=device, dtype=torch.long)
+    return probe_macro.contiguous(), probe_plan.contiguous(), probe_blend.contiguous(), probe_exec.contiguous()
+
+
+def _propose_handback_candidates(
+    *,
+    a_orig: torch.Tensor,
+    obs_fork: Mapping[str, Any],
+    obs_v2_fork: ObsV2Step,
+    prior: torch.Tensor,
+    auth_mask: torch.Tensor,
+    cfg: SearchConfig,
+    blind_ent_gate: torch.Tensor,
+    m_target_t: torch.Tensor,
+    use_pr_distill: bool,
+    teacher_act_0: Optional[torch.Tensor] = None,
+    teacher_plan: Optional[torch.Tensor] = None,
+    tea_valid_b: Optional[torch.Tensor] = None,
+    elite_macro_prev: Optional[torch.Tensor] = None,
+    search_seed: int = 0,
+    fork_tick: int = 0,
+    plan_len: Optional[int] = None,
+    compact_domain: Optional[Literal["lin_unwired", "lin_wired", "ndiff"]] = None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    tuple[str, ...],
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    list[tuple[int, int]],
+    list[int],
+]:
+    """Build handback-consistent Tier-1 (`exec_len=1`) + Tier-2 (`exec_len<=M_P`) candidate bank.
+
+    Returns:
+      `(cand_macro, cand_exec_len, cand_kinds, cand_plan, cand_blend,
+        cand_tier, cand_valid_init, cand_blind_safe, antipodal_pairs, tier2_lead_lag_slots)`
+    """
+    dev = a_orig.device
+    b, m = a_orig.shape
+    use_compact = bool(getattr(cfg, "compact_candidate_bank", False))
+    K_req = max(2, int(cfg.n_candidates))
+    if use_compact:
+        dom_eff = compact_domain if compact_domain is not None else "ndiff"
+        k_cap = 12 if dom_eff == "lin_unwired" else (14 if dom_eff == "lin_wired" else 16)
+        K = max(6, min(K_req, k_cap)) if K_req >= 6 else K_req
+    else:
+        K = K_req
+
+    L = max(1, int(cfg.macro_len))
+    m_cap_max = max(1, int(m_target_t.amax().item()))
+    L_tea_in = int(teacher_plan.shape[1]) if (teacher_plan is not None and teacher_plan.ndim == 3) else 0
+    L_plan = max(L, m_cap_max, int(plan_len) if plan_len is not None else 1)
+    delta = float(cfg.delta_scale)
+    fine_delta = max(0.03, 0.25 * delta)
+    mid_delta = max(0.06, 0.50 * delta)
+    full_delta = max(0.12, delta)
+    use_fp64_clip = not bool(getattr(cfg, "fast_fp32_clip", False))
+    auth_f = auth_mask.to(device=dev, dtype=torch.float32)
+    blind_b = blind_ent_gate.to(device=dev, dtype=torch.bool).reshape(b)
+
+    # Strict Art. 3 Quarantine: ZERO teacher data may ever touch a blind unit!
+    if teacher_act_0 is not None and tea_valid_b is not None:
+        tea_ok = tea_valid_b.to(device=dev, dtype=torch.bool).reshape(b) & (~blind_b)
+        a_tea0_clean = (
+            teacher_act_0.detach()
+            .to(device=dev, dtype=torch.float32)
+            .nan_to_num(0.0, 0.0, 0.0)
+            .clamp(-1.0, 1.0)
+        )
+        _, a_tea0_clip = compute_public_write_auth_and_clip(
+            obs_fork, a_tea0_clean, device=dev, unbatched=False, use_fp64=use_fp64_clip
+        )
+        a_tea0_use = torch.where(tea_ok[:, None], a_tea0_clip, torch.zeros_like(a_orig))
+    else:
+        tea_ok = torch.zeros((b,), device=dev, dtype=torch.bool)
+        a_tea0_use = torch.zeros_like(a_orig)
+
+    has_tplan_tensor = (teacher_plan is not None) and (L_tea_in > 0)
+    if has_tplan_tensor:
+        assert teacher_plan is not None
+        tplan_clean = (
+            teacher_plan.detach()
+            .to(device=dev, dtype=torch.float32)
+            .nan_to_num(0.0, 0.0, 0.0)
+            .clamp(-1.0, 1.0)
+        )
+        _, tp0_clip = compute_public_write_auth_and_clip(
+            obs_fork, tplan_clean[:, 0, :], device=dev, unbatched=False, use_fp64=use_fp64_clip
+        )
+        tplan_padded = torch.zeros((b, L_plan, m), device=dev, dtype=torch.float32)
+        copy_tp = min(L_plan, L_tea_in)
+        tplan_padded[:, :copy_tp, :] = tplan_clean[:, :copy_tp, :]
+        tplan_padded[:, 0, :] = tp0_clip
+        tplan_padded = torch.where(tea_ok[:, None, None], tplan_padded, torch.zeros_like(tplan_padded))
+        tplan_exec_b = torch.minimum(
+            m_target_t,
+            torch.full((b,), copy_tp, device=dev, dtype=torch.long),
+        ).clamp_min(1)
+    else:
+        tplan_padded = None
+        tplan_exec_b = torch.ones((b,), device=dev, dtype=torch.long)
+
+    allow_tier2_u = (~blind_b) & torch.full((b,), bool(use_pr_distill), device=dev, dtype=torch.bool)
+    ones_b = torch.ones((b,), device=dev, dtype=torch.long)
+    true_b = torch.ones((b,), device=dev, dtype=torch.bool)
+    false_b = torch.zeros((b,), device=dev, dtype=torch.bool)
+
+    gen_seed = ((int(search_seed) * 1000003) ^ (int(fork_tick) * 9176) ^ 0x48414E44) & 0x7FFFFFFF
+    gen = torch.Generator(device="cpu").manual_seed(gen_seed)
+
+    # Public direction & rail geometry (purely public obs, zero teacher/plant leakage)
+    dir_pub = _public_direction_hint(obs_v2_fork, prior, a_orig, auth_f, gen, dev)
+    z_rail = _public_mv_rail_fraction(obs_fork, dev)
+    inward_0 = torch.where(
+        z_rail < 0.05,
+        torch.full_like(a_orig, delta),
+        torch.where(z_rail > 0.95, torch.full_like(a_orig, -delta), -0.5 * a_orig),
+    ) * auth_f
+    decel_0 = (0.5 * a_orig).clamp(-1.0, 1.0) * auth_f
+
+    # Reserve Tier-2 slots at the end of the candidate bank (masked False on ~allow_tier2_u!)
+    tier2_specs: list[str] = []
+    if K >= 8:
+        tier2_specs.append("hold_prefix")
+        if has_tplan_tensor and (K >= 9 or (K == 8)):
+            tier2_specs.append("teacher_prefix")
+        if K >= 11:
+            tier2_specs.append("lead_lag_prefix_pb")
+        if K >= 13:
+            tier2_specs.append("lead_lag_prefix_sp")
+        if K >= 16 and not has_tplan_tensor:
+            tier2_specs.append("lead_lag_prefix_rp")
+    elif K >= 7 and has_tplan_tensor:
+        tier2_specs.append("teacher_prefix")
+
+    n_tier2 = len(tier2_specs)
+    n_tier1 = max(2, K - n_tier2)
+    n_tier2 = K - n_tier1
+    tier2_specs = tier2_specs[:n_tier2]
+
+    # Pre-generate paired antipodal blind probes for ALL non-neutral Tier-1 slots on blind units!
+    # Neutral slots are {0: student, 1: hold_1step, 4: decel_1step, 5: inward_1step}.
+    # Paired slots are (2, 3), and then pairs starting at 6: (6, 7), (8, 9), ...
+    n_pairs_needed = 1 + max(0, (n_tier1 - 6) // 2)
+    bp_macro, bp_plan, bp_blend, bp_exec = _make_antipodal_blind_probes(
+        a_orig,
+        auth_mask,
+        obs_fork,
+        n_pairs=max(1, n_pairs_needed),
+        macro_len=L,
+        plan_len=L_plan,
+        search_seed=search_seed,
+        fork_tick=fork_tick,
+        device=dev,
+        use_fp64_clip=use_fp64_clip,
+    )
+
+    plans: list[torch.Tensor] = []      # each (B, L_plan, M)
+    blends: list[torch.Tensor] = []     # each (B, L_plan)
+    exec_lens: list[torch.Tensor] = []  # each (B,) long
+    kinds: list[str] = []
+    tiers: list[int] = []               # 1 or 2
+    valids: list[torch.Tensor] = []     # each (B,) bool
+    blind_safes: list[torch.Tensor] = []  # each (B,) bool (neutral or paired antipodal)
+    antipodal_pairs: list[tuple[int, int]] = []
+    tier2_ll_slots: list[int] = []
+
+    def _add_tier1(
+        act_t0: torch.Tensor,
+        kind: str,
+        *,
+        is_student: bool = False,
+        valid_u: Optional[torch.Tensor] = None,
+        blind_safe_u: Optional[torch.Tensor] = None,
+    ) -> int:
+        p = torch.zeros((b, L_plan, m), device=dev, dtype=torch.float32)
+        p[:, 0, :] = act_t0
+        bl = torch.zeros((b, L_plan), device=dev, dtype=torch.float32)
+        if not is_student:
+            bl[:, 0] = 1.0
+        idx_out = len(plans)
+        plans.append(p)
+        blends.append(bl)
+        exec_lens.append(ones_b)
+        kinds.append(kind)
+        tiers.append(1)
+        valids.append(true_b if valid_u is None else valid_u)
+        blind_safes.append(true_b if blind_safe_u is None else blind_safe_u)
+        return idx_out
+
+    # k = 0: student (a_orig, exec_len = 1, blend = 0.0 -> pure pi_theta)
+    _add_tier1(a_orig, "student", is_student=True, valid_u=true_b, blind_safe_u=true_b)
+
+    # k = 1: hold_1step (0.0 at tau=0, exec_len = 1 -> hand back to pi_theta at tau=1)
+    if n_tier1 > 1:
+        _add_tier1(torch.zeros_like(a_orig), "hold_1step", valid_u=true_b, blind_safe_u=true_b)
+
+    # k = 2: teacher_t0 (strictly on tea_ok & ~blind_b; fallback prior/decel on ~tea_ok & ~blind_b;
+    #        antipodal pair 0 '+' on blind_b)
+    if n_tier1 > 2:
+        fb_k2 = torch.where(
+            dir_pub.abs().amax(dim=-1, keepdim=True) > 1e-4,
+            (a_orig + dir_pub * mid_delta).clamp(-1.0, 1.0) * auth_f,
+            decel_0,
+        )
+        non_blind_k2 = torch.where(tea_ok[:, None], a_tea0_use, fb_k2)
+        act_k2 = torch.where(blind_b[:, None], bp_plan[:, 0, 0, :], non_blind_k2)
+        _add_tier1(act_k2, "teacher_t0", valid_u=true_b, blind_safe_u=blind_b)
+
+    # k = 3: teacher_half_t0 (0.5*(a_orig + a_tea0) on tea_ok & ~blind_b; antipodal pair 0 '-' on blind_b)
+    if n_tier1 > 3:
+        half_tea = (0.5 * (a_orig + a_tea0_use)).clamp(-1.0, 1.0) * auth_f
+        fb_k3 = torch.where(
+            dir_pub.abs().amax(dim=-1, keepdim=True) > 1e-4,
+            (a_orig - dir_pub * fine_delta).clamp(-1.0, 1.0) * auth_f,
+            (0.25 * a_orig).clamp(-1.0, 1.0) * auth_f,
+        )
+        non_blind_k3 = torch.where(tea_ok[:, None], half_tea, fb_k3)
+        act_k3 = torch.where(blind_b[:, None], bp_plan[:, 1, 0, :], non_blind_k3)
+        _add_tier1(act_k3, "teacher_half_t0", valid_u=true_b, blind_safe_u=blind_b)
+        antipodal_pairs.append((2, 3))
+
+    # k = 4: decel_1step (neutral, blind-safe!)
+    if n_tier1 > 4:
+        _add_tier1(decel_0, "decel_1step", valid_u=true_b, blind_safe_u=true_b)
+
+    # k = 5: inward_1step (neutral, blind-safe!)
+    if n_tier1 > 5:
+        _add_tier1(inward_0, "inward_1step", valid_u=true_b, blind_safe_u=true_b)
+
+    # Remaining Tier-1 slots (6 .. n_tier1 - 1): strong 1-step candidates on non-blind,
+    # strictly paired antipodal probes on blind_b (and mask any unpaired odd tail slot False on blind_b)!
+    rem_t1 = max(0, n_tier1 - len(plans))
+    if rem_t1 > 0:
+        ar_b_u = torch.arange(b, device=dev, dtype=torch.long)
+        rot_off = int((int(search_seed) + int(fork_tick) * 7) % max(1, m))
+        mv_urg = _compute_public_mv_urgency(obs_v2_fork, prior, auth_mask, dev)
+        mv_star = torch.argmax(mv_urg, dim=-1)
+        urg_star = mv_urg[ar_b_u, mv_star]
+        rr_mv0 = torch.full((b,), rot_off, device=dev, dtype=torch.long)
+        mv_j_b = torch.where((~blind_b) & (urg_star > 1e-6), mv_star, rr_mv0)
+        d_mv = dir_pub[ar_b_u, mv_j_b]
+        sgn_u = torch.where(d_mv.abs() > 0.5, d_mv, torch.ones((b,), device=dev))
+
+        a_urg_pos = a_orig.clone()
+        a_urg_pos[ar_b_u, mv_j_b] = (
+            a_urg_pos[ar_b_u, mv_j_b] + mid_delta * sgn_u * auth_f[ar_b_u, mv_j_b]
+        ).clamp(-1.0, 1.0)
+        a_urg_neg = a_orig.clone()
+        a_urg_neg[ar_b_u, mv_j_b] = (
+            a_urg_neg[ar_b_u, mv_j_b] - mid_delta * sgn_u * auth_f[ar_b_u, mv_j_b]
+        ).clamp(-1.0, 1.0)
+
+        probe_sgn = (torch.randint(0, 2, (b, m), generator=gen, device="cpu").float() * 2.0 - 1.0).to(dev)
+        a_sp_pos = (a_orig + 0.12 * probe_sgn).clamp(-1.0, 1.0) * auth_f
+        a_sp_neg = (a_orig - 0.12 * probe_sgn).clamp(-1.0, 1.0) * auth_f
+
+        a_ps_pos = (a_orig + dir_pub * full_delta).clamp(-1.0, 1.0) * auth_f
+        a_ps_neg = (a_orig - dir_pub * mid_delta).clamp(-1.0, 1.0) * auth_f
+
+        eps_j_all = torch.randn((b, max(4, rem_t1), m), generator=gen, device="cpu").to(dev)
+        a_jf = (a_orig + eps_j_all[:, 0] * fine_delta * auth_f).clamp(-1.0, 1.0) * auth_f
+        a_jm = (a_orig + eps_j_all[:, 1] * mid_delta * auth_f).clamp(-1.0, 1.0) * auth_f
+        a_jw = (a_orig + eps_j_all[:, 2] * full_delta * auth_f).clamp(-1.0, 1.0) * auth_f
+
+        if elite_macro_prev is not None and elite_macro_prev.shape == (b, L, m):
+            a_el = elite_macro_prev.to(device=dev, dtype=torch.float32)[:, 0, :].clamp(-1.0, 1.0) * auth_f
+            lbl_el = "elite_reuse_1step"
+        else:
+            a_el = (a_orig + dir_pub * 0.30).clamp(-1.0, 1.0) * auth_f
+            lbl_el = "prior_shift_wide_1step"
+
+        t1_pool: list[tuple[torch.Tensor, str]] = [
+            (a_sp_pos, "small_probe"),
+            (a_sp_neg, "small_probe_neg"),
+            (a_urg_pos * auth_f, "urgency_coord_pos"),
+            (a_urg_neg * auth_f, "urgency_coord_neg"),
+            (a_ps_pos, "prior_shift_1step"),
+            (a_jf, "joint_shift_fine_1step"),
+            (a_ps_neg, "prior_shift_neg_1step"),
+            (a_jm, "joint_shift_mid_1step"),
+            (a_el, lbl_el),
+            (a_jw, "joint_shift_wide_1step"),
+        ]
+        for extra_i in range(max(0, rem_t1 - len(t1_pool))):
+            sc_e = fine_delta if (extra_i % 2 == 0) else mid_delta
+            ep_idx = min(eps_j_all.shape[1] - 1, 3 + extra_i)
+            a_ex = (a_orig + eps_j_all[:, ep_idx] * sc_e * auth_f).clamp(-1.0, 1.0) * auth_f
+            t1_pool.append((a_ex, f"joint_shift_extra_{extra_i + 1}"))
+
+        pair_cursor = 1  # pair 0 was used in slots (2, 3)
+        n_full_pairs = rem_t1 // 2
+        for pi_loc in range(n_full_pairs):
+            a_nb_0, k_nb_0 = t1_pool[2 * pi_loc]
+            a_nb_1, k_nb_1 = t1_pool[2 * pi_loc + 1]
+            bp_idx_0 = 2 * pair_cursor
+            bp_idx_1 = 2 * pair_cursor + 1
+            pair_cursor += 1
+            act_0 = torch.where(blind_b[:, None], bp_plan[:, bp_idx_0, 0, :], a_nb_0)
+            act_1 = torch.where(blind_b[:, None], bp_plan[:, bp_idx_1, 0, :], a_nb_1)
+            s0 = _add_tier1(act_0, k_nb_0, valid_u=true_b, blind_safe_u=blind_b)
+            s1 = _add_tier1(act_1, k_nb_1, valid_u=true_b, blind_safe_u=blind_b)
+            antipodal_pairs.append((s0, s1))
+
+        if rem_t1 % 2 == 1:
+            a_nb_last, k_nb_last = t1_pool[2 * n_full_pairs]
+            # Odd leftover slot has no antipodal twin -> mark invalid & non-blind-safe on blind_b!
+            _add_tier1(a_nb_last, k_nb_last, valid_u=(~blind_b), blind_safe_u=false_b)
+
+    # Tier-2 slots (`exec_len = M_c <= M_P`, hands back to pi_theta on [M_c, H_roll) —
+    # strictly masked False whenever `not persist_revise_distill` OR `blind_ent_gate`!)
+    for t2_kind in tier2_specs:
+        p2 = torch.zeros((b, L_plan, m), device=dev, dtype=torch.float32)
+        bl2 = torch.zeros((b, L_plan), device=dev, dtype=torch.float32)
+        idx_t2 = len(plans)
+        if t2_kind == "hold_prefix":
+            bl2[:, :m_cap_max] = 1.0
+            ex2 = m_target_t.clone()
+            val2 = allow_tier2_u
+            lbl2 = "hold_prefix"
+        elif t2_kind == "teacher_prefix" and tplan_padded is not None:
+            p2 = tplan_padded.clone()
+            bl2[:, :m_cap_max] = 1.0
+            ex2 = tplan_exec_b.clone()
+            val2 = allow_tier2_u & tea_ok
+            lbl2 = "teacher_prefix"
+        else:
+            p1_ll = max(1, m_cap_max // 3)
+            p2_ll = max(p1_ll + 1, (2 * m_cap_max) // 3) if m_cap_max >= 3 else m_cap_max
+            p_half_ll = max(1, m_cap_max // 2)
+            if t2_kind == "lead_lag_prefix_pb":
+                p2[:, :p1_ll, :] = ((a_orig + dir_pub * full_delta).clamp(-1.0, 1.0) * auth_f)[:, None, :]
+                if p2_ll > p1_ll:
+                    p2[:, p1_ll:p2_ll, :] = ((a_orig - 0.5 * dir_pub * full_delta).clamp(-1.0, 1.0) * auth_f)[:, None, :]
+                lbl2 = "lead_lag_prefix_pb"
+            elif t2_kind == "lead_lag_prefix_sp":
+                p2[:, :p_half_ll, :] = ((a_orig + dir_pub * mid_delta).clamp(-1.0, 1.0) * auth_f)[:, None, :]
+                lbl2 = "lead_lag_prefix_sp"
+            else:
+                p2[:, :p1_ll, :] = ((a_orig - dir_pub * full_delta).clamp(-1.0, 1.0) * auth_f)[:, None, :]
+                lbl2 = "lead_lag_prefix_rp"
+            bl2[:, :m_cap_max] = 1.0
+            ex2 = m_target_t.clone()
+            val2 = allow_tier2_u
+            tier2_ll_slots.append(idx_t2)
+
+        plans.append(p2)
+        blends.append(bl2)
+        exec_lens.append(torch.where(val2, ex2.clamp(min=1, max=m_cap_max), ones_b))
+        kinds.append(lbl2)
+        tiers.append(2)
+        valids.append(val2)
+        blind_safes.append(false_b)
+
+    cand_plan = torch.stack(plans, dim=1)          # (B, K, L_plan, M)
+    cand_blend = torch.stack(blends, dim=1)        # (B, K, L_plan)
+    cand_exec_len = torch.stack(exec_lens, dim=1)  # (B, K)
+    cand_tier = torch.tensor(tiers, device=dev, dtype=torch.long)  # (K,)
+    cand_valid_init = torch.stack(valids, dim=1)   # (B, K) bool
+    cand_blind_safe = torch.stack(blind_safes, dim=1)  # (B, K) bool
+
+    # Strictly clip offset=0 across all candidates (preserving slot 0 == exact a_orig)
+    cand_plan[:, :, 0, :] = _clip_candidates_at_t0(
+        obs_fork, cand_plan[:, :, 0, :], device=dev, use_fp64=use_fp64_clip
+    )
+    cand_plan[:, 0, 0, :] = a_orig
+    cand_plan = (cand_plan.clamp(-1.0, 1.0) * auth_f[:, None, None, :]).contiguous()
+
+    cand_macro = torch.zeros((b, len(plans), L, m), device=dev, dtype=torch.float32)
+    copy_m = min(L, L_plan)
+    cand_macro[:, :, :copy_m, :] = cand_plan[:, :, :copy_m, :]
+    cand_macro = cand_macro.contiguous()
+
+    return (
+        cand_macro,
+        cand_exec_len.contiguous(),
+        tuple(kinds),
+        cand_plan,
+        cand_blend.contiguous(),
+        cand_tier,
+        cand_valid_init.contiguous(),
+        cand_blind_safe.contiguous(),
+        antipodal_pairs,
+        tier2_ll_slots,
+    )
 
 
 def _split_horizon_buckets(h_roll_list: Sequence[int]) -> list[list[int]]:
@@ -3338,14 +3812,15 @@ def _run_midpoint_micro_check(
     value_head: Optional[Any],
     device: torch.device,
     max_parallel_envs: int,
+    max_exec_len: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compact `K_chk = 4, W = 1, H_chk <= 48` closed-loop midpoint verification micro-search.
 
     Candidates:
       0: `continue_p*`           (continue remaining winning plan)
       1: `pi_old`                (hand control back to frozen student policy)
-      2: `hold_full`             (zero move across `H_chk`)
-      3: `brake(-0.5 * p*[tau])` (2-tick counter-brake then hold zero across `H_chk`)
+      2: `hold_full`             (zero move across `H_chk`, or clamped to `min(h_chk, m_max - tau_r)` in handback mode)
+      3: `brake(-0.5 * p*[tau])` (2-tick counter-brake then hold zero, clamped in handback mode)
 
     Returns:
       `(strict_switch, win_k, brake_act, v_target_win)` on `device`.
@@ -3356,29 +3831,34 @@ def _run_midpoint_micro_check(
     h_chk_max = max(1, max(h_chk_u))
     l_plan_c = max(2, l_rem)
     use_fp64_clip = not bool(getattr(cfg, "fast_fp32_clip", False))
+    use_hb = bool(getattr(cfg, "handback_consistent_eval", False))
 
     cand_plan = torch.zeros((b_c, k_cnt, l_plan_c, nmv), device=device, dtype=torch.float32)
     cand_blend = torch.zeros((b_c, k_cnt, l_plan_c), device=device, dtype=torch.float32)
     cand_exec = torch.ones((b_c, k_cnt), device=device, dtype=torch.long)
 
     h_chk_t = torch.tensor(h_chk_u, device=device, dtype=torch.long)
+    if use_hb and max_exec_len is not None:
+        hb_mid_cap = torch.minimum(h_chk_t, torch.full_like(h_chk_t, max(1, int(max_exec_len))))
+    else:
+        hb_mid_cap = h_chk_t
 
     # k = 0: continue_p*
     cand_plan[:, 0, :l_rem, :] = plan_rem_chk
     cand_blend[:, 0, :l_rem] = blend_rem_chk
-    cand_exec[:, 0] = exec_rem_chk.clamp_min(0)
+    cand_exec[:, 0] = torch.minimum(exec_rem_chk.clamp_min(0), hb_mid_cap) if use_hb else exec_rem_chk.clamp_min(0)
 
     # k = 1: pi_old (blend = 0.0, exec_len = 1)
     cand_plan[:, 1, 0, :] = mu_chk
     cand_blend[:, 1, :] = 0.0
     cand_exec[:, 1] = 1
 
-    # k = 2: hold_full (plan = 0.0, blend = 1.0, exec_len = H_chk)
+    # k = 2: hold (clamped to min(h_chk, m_max - tau_r) in handback mode, else full H_chk)
     cand_plan[:, 2, :, :] = 0.0
     cand_blend[:, 2, :] = 1.0
-    cand_exec[:, 2] = h_chk_t
+    cand_exec[:, 2] = hb_mid_cap
 
-    # k = 3: brake(-0.5 * p*[tau_r]) for 2 ticks then hold 0.0 across H_chk
+    # k = 3: brake(-0.5 * p*[tau_r]) for 2 ticks then hold 0.0 (clamped in handback mode)
     p_ref = torch.where(plan_act_chk.abs() > 1e-3, plan_act_chk, plan_t0_chk)
     brake_raw = (-0.5 * p_ref).clamp(-1.0, 1.0)
     _auth_b, brake_clipped = compute_public_write_auth_and_clip(
@@ -3388,7 +3868,7 @@ def _run_midpoint_micro_check(
     if l_plan_c >= 2:
         cand_plan[:, 3, 1, :] = brake_clipped
     cand_blend[:, 3, :] = 1.0
-    cand_exec[:, 3] = h_chk_t
+    cand_exec[:, 3] = hb_mid_cap
 
     cand_macro = cand_plan[:, :, :1, :].contiguous()
 
@@ -3428,7 +3908,7 @@ def _run_midpoint_micro_check(
         gamma_u=gamma_chk_u,
         enable_tier2_narrowing=False,
         enable_dead_early_exit=True,
-        has_tail_hold=True,
+        has_tail_hold=(not use_hb),
     )
 
     rc = res_chk["rollout_cost"][:, 0, :]       # (b_c, 4) float64
@@ -3733,6 +4213,7 @@ def _replay_winner_persist_branch(
                     value_head=value_head,
                     device=device,
                     max_parallel_envs=max_parallel_envs,
+                    max_exec_len=(max(1, m_max - tau) if bool(getattr(cfg, "handback_consistent_eval", False)) else None),
                 )
 
                 sw_flags = strict_sw.detach().cpu().tolist()
@@ -4561,6 +5042,10 @@ def _generate_revise_counterfactual_branch(
         rev_plan[:, :, 0, :] = _clip_candidates_at_t0(
             obs_s, rev_plan[:, :, 0, :], device=device, use_fp64=use_fp64_clip
         )
+        use_hb_rev = bool(getattr(cfg, "handback_consistent_eval", False))
+        if use_hb_rev:
+            m_r_cap_t = torch.minimum(h_rev_t, torch.full_like(h_rev_t, m_r_tail)).clamp_min(1)
+            rev_exec = torch.minimum(rev_exec, m_r_cap_t[:, None])
         rev_macro = rev_plan[:, :, :1, :].contiguous()
 
         idx_bk_r = torch.arange(n_sub, device=sim_dev, dtype=torch.long).repeat_interleave(k_rev)
@@ -4598,7 +5083,7 @@ def _generate_revise_counterfactual_branch(
             gamma_u=g_rev_u,
             enable_tier2_narrowing=False,
             enable_dead_early_exit=True,
-            has_tail_hold=True,
+            has_tail_hold=(not use_hb_rev),
         )
 
         rc_r = res_rev["rollout_cost"][:, 0, :]       # (n_sub, 6)
@@ -5486,6 +5971,10 @@ def _generate_wakeup_counterfactual_branch(
         wake_plan[:, :, 0, :] = _clip_candidates_at_t0(
             obs_s, wake_plan[:, :, 0, :], device=device, use_fp64=use_fp64_clip
         )
+        use_hb_wake = bool(getattr(cfg, "handback_consistent_eval", False))
+        if use_hb_wake:
+            m_w_cap_t = torch.minimum(h_wake_t, torch.full_like(h_wake_t, m_w_tail)).clamp_min(1)
+            wake_exec = torch.minimum(wake_exec, m_w_cap_t[:, None])
         wake_macro = wake_plan[:, :, :1, :].contiguous()
 
         idx_bk_w = torch.arange(n_sub, device=sim_dev, dtype=torch.long).repeat_interleave(k_wake)
@@ -5523,7 +6012,7 @@ def _generate_wakeup_counterfactual_branch(
             gamma_u=g_wake_u,
             enable_tier2_narrowing=False,
             enable_dead_early_exit=True,
-            has_tail_hold=True,
+            has_tail_hold=(not use_hb_wake),
         )
 
         rc_w = res_wake["rollout_cost"][:, 0, :]       # (n_sub, 6)
@@ -5812,6 +6301,9 @@ def search_at_fork(
     prefix_exec_actions: Optional[torch.Tensor] = None,
     prefix_true_obs_y: Optional[torch.Tensor] = None,
     prefix_valid_cv: Optional[torch.Tensor] = None,
+    teacher_act_0: Optional[torch.Tensor] = None,
+    teacher_plan: Optional[torch.Tensor] = None,
+    teacher_valid_u: Optional[torch.Tensor] = None,
     device: Optional[Union[str, torch.device]] = None,
     max_parallel_envs: int = 4096,
 ) -> ForkSearchResult:
@@ -5950,7 +6442,12 @@ def search_at_fork(
             prune_collapsed_worlds=bool(getattr(cfg_use, "prune_collapsed_worlds", False)),
         )
         w_cnt = int(belief_weights.shape[1])
-        is_blind_unit = (w_cnt >= 2) & (belief_entropy > 0.1)
+        # Unified Art. 3 Blind POMDP threshold across candidate generation, diff/teacher quarantine,
+        # Branch P chunk lock, and Branch R / Branch W counterfactual gating!
+        blind_ent_gate = (w_cnt >= 2) & (belief_entropy.to(device=dev) > 0.05)
+        is_blind_unit = blind_ent_gate
+        use_handback = bool(getattr(cfg_use, "handback_consistent_eval", False))
+        use_pr_distill_cfg = bool(getattr(cfg_use, "persist_revise_distill", False))
 
         # 2b. Optional bit-exact `offset=0` state reuse cache (bypasses redundant K-fold offset=0 step_act!)
         offset0_cache: Optional[tuple[Mapping[str, Any], torch.Tensor, ObsV2State, M5State]] = None
@@ -5980,30 +6477,97 @@ def search_at_fork(
                 mu_0_bw = torch.nan_to_num(mu_0_raw_bw.float(), nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
                 offset0_cache = (obs_0_bw, mu_0_bw, obs_st_after_0_bw, m5_after_0_bw)
 
-        # 3. Round 0: Structured + iCEM colored-noise joint candidate proposal & unified (cand_plan, cand_blend)
+        # 3. Round 0: Structured + iCEM colored-noise joint candidate proposal (or Handback-Consistent Bank)
         compact_domain: Optional[Literal["lin_unwired", "lin_wired", "ndiff"]] = None
         if use_compact:
             if is_differentiable_batch(sister_batch_bw):
                 compact_domain = "lin_wired" if (sister_batch_bw.wiring_spec is not None) else "lin_unwired"
             else:
                 compact_domain = "ndiff"
-        cand_macro, cand_exec_len, cand_kinds, cand_plan, cand_blend = propose_structured_candidates(
-            a_orig=a_orig,
-            obs_fork=obs_fork,
-            obs_v2_fork=obs_v2_fork,
-            prior=prior_b,
-            auth_mask=auth_fork,
-            cfg=cfg_use,
-            is_blind_unit=is_blind_unit,
-            elite_macro_prev=elite_macro_prev,
-            search_seed=int(search_seed),
-            fork_tick=k_fork,
-            cem_round=0,
-            plan_len=plan_len_eff,
-            h_roll_eff=h_roll_eff,
-            compact_domain=compact_domain,
-            return_plans=True,
-        )
+
+        hb_cand_tier: Optional[torch.Tensor] = None
+        hb_cand_valid: Optional[torch.Tensor] = None
+        hb_cand_blind_safe: Optional[torch.Tensor] = None
+        hb_antipodal_pairs: list[tuple[int, int]] = []
+        hb_tier2_ll_slots: list[int] = []
+        tea_valid_b_hb = torch.zeros((b,), device=dev, dtype=torch.bool)
+        m_target_t_hb: Optional[torch.Tensor] = None
+
+        if use_handback:
+            p_nom_hb = max(1, int(getattr(cfg_use, "persist_chunk_len", 6)))
+            p_ld_hb = max(1, int(getattr(cfg_use, "persist_long_delay_chunk_len", 10)))
+            if (
+                horizon_profile is not None
+                and len(horizon_profile.dd_p90_u) == b
+                and len(horizon_profile.rev_p90_u) == b
+            ):
+                is_ld_hb = [
+                    bool((horizon_profile.dd_p90_u[u] >= 24.0) or (horizon_profile.rev_p90_u[u] >= 12.0))
+                    for u in range(b)
+                ]
+            else:
+                is_ld_hb = [bool(is_long_delay)] * b
+            m_target_t_hb = torch.tensor(
+                [max(1, min(p_ld_hb if is_ld_hb[u] else p_nom_hb, h_roll_eff)) for u in range(b)],
+                device=dev,
+                dtype=torch.long,
+            )
+            if teacher_act_0 is not None:
+                raw_tv = (
+                    torch.ones((b,), device=dev, dtype=torch.bool)
+                    if teacher_valid_u is None
+                    else teacher_valid_u.detach().to(device=dev, dtype=torch.bool).reshape(b)
+                )
+                # STRICT ART. 3 QUARANTINE: teacher_act_0 & teacher_plan NEVER touch blind units!
+                tea_valid_b_hb = raw_tv & (~blind_ent_gate)
+            (
+                cand_macro,
+                cand_exec_len,
+                cand_kinds,
+                cand_plan,
+                cand_blend,
+                hb_cand_tier,
+                hb_cand_valid,
+                hb_cand_blind_safe,
+                hb_antipodal_pairs,
+                hb_tier2_ll_slots,
+            ) = _propose_handback_candidates(
+                a_orig=a_orig,
+                obs_fork=obs_fork,
+                obs_v2_fork=obs_v2_fork,
+                prior=prior_b,
+                auth_mask=auth_fork,
+                cfg=cfg_use,
+                blind_ent_gate=blind_ent_gate,
+                m_target_t=m_target_t_hb,
+                use_pr_distill=use_pr_distill_cfg,
+                teacher_act_0=teacher_act_0,
+                teacher_plan=teacher_plan,
+                tea_valid_b=tea_valid_b_hb,
+                elite_macro_prev=elite_macro_prev,
+                search_seed=int(search_seed),
+                fork_tick=k_fork,
+                plan_len=plan_len_eff,
+                compact_domain=compact_domain,
+            )
+        else:
+            cand_macro, cand_exec_len, cand_kinds, cand_plan, cand_blend = propose_structured_candidates(
+                a_orig=a_orig,
+                obs_fork=obs_fork,
+                obs_v2_fork=obs_v2_fork,
+                prior=prior_b,
+                auth_mask=auth_fork,
+                cfg=cfg_use,
+                is_blind_unit=is_blind_unit,
+                elite_macro_prev=elite_macro_prev,
+                search_seed=int(search_seed),
+                fork_tick=k_fork,
+                cem_round=0,
+                plan_len=plan_len_eff,
+                h_roll_eff=h_roll_eff,
+                compact_domain=compact_domain,
+                return_plans=True,
+            )
         K = int(cand_macro.shape[1])
         L_plan = int(cand_plan.shape[2])
 
@@ -6016,12 +6580,16 @@ def search_at_fork(
         if bool(getattr(cfg_use, "use_belief_grad_proposal", False)):
             ones_d = torch.ones((b,), device=dev, dtype=torch.long)
             use_mk = bool(getattr(cfg_use, "diff_multi_knot", False))
-            exec_base = torch.full(
-                (b,),
-                plan_len_eff if (use_ps or use_mk) else L,
-                device=dev,
-                dtype=torch.long,
-            )
+            if use_handback:
+                assert m_target_t_hb is not None
+                exec_base = m_target_t_hb if use_pr_distill_cfg else ones_d
+            else:
+                exec_base = torch.full(
+                    (b,),
+                    plan_len_eff if (use_ps or use_mk) else L,
+                    device=dev,
+                    dtype=torch.long,
+                )
             diff_exec = torch.where(is_blind_unit, ones_d, exec_base)
             diff_cfg = DiffProposalConfig(
                 enabled=True,
@@ -6064,20 +6632,38 @@ def search_at_fork(
                 dt=dt_b,
             )
             if prop_res is not None:
-                protected = {0, 1}
-                for idx_k, kind_k in enumerate(cand_kinds):
-                    if kind_k in ("small_probe", "elite_reuse", "hold_1step"):
-                        protected.add(idx_k)
-                if use_compact and K >= 12:
-                    protected.update(range(min(8, K)))
-                avail_slots = [idx_k for idx_k in range(K - 1, 1, -1) if idx_k not in protected]
-                n_prop = int(prop_res.cand_macro.shape[1])
-                inject_slots = list(reversed(avail_slots[:n_prop]))
                 valid_u = prop_res.valid_unit_mask.to(device=dev, dtype=torch.bool)
                 active_u = prop_res.active_grad_mask.to(device=dev, dtype=torch.bool)
-                inject_u = valid_u & active_u
-                blind_probe_u = valid_u & (~active_u) & is_blind_unit
+                # Quarantine diff_proposal strictly on blind_ent_gate when handback_consistent_eval=True!
+                inject_u = (valid_u & active_u & (~blind_ent_gate)) if use_handback else (valid_u & active_u)
+                blind_probe_u = (
+                    torch.zeros((b,), device=dev, dtype=torch.bool)
+                    if use_handback
+                    else (valid_u & (~active_u) & is_blind_unit)
+                )
                 diff_active_u = inject_u
+                n_prop = int(prop_res.cand_macro.shape[1])
+                if use_handback:
+                    assert m_target_t_hb is not None
+                    if use_pr_distill_cfg and hb_tier2_ll_slots:
+                        inject_slots = list(hb_tier2_ll_slots[:n_prop])
+                    else:
+                        protected_hb = {0, 1, 2, 3, 4, 5}
+                        for idx_k, kind_k in enumerate(cand_kinds):
+                            if kind_k in ("small_probe", "small_probe_neg", "hold_prefix", "teacher_prefix"):
+                                protected_hb.add(idx_k)
+                        avail_hb = [idx_k for idx_k in range(K - 1, 1, -1) if idx_k not in protected_hb]
+                        inject_slots = list(reversed(avail_hb[:n_prop]))
+                else:
+                    protected = {0, 1}
+                    for idx_k, kind_k in enumerate(cand_kinds):
+                        if kind_k in ("small_probe", "elite_reuse", "hold_1step"):
+                            protected.add(idx_k)
+                    if use_compact and K >= 12:
+                        protected.update(range(min(8, K)))
+                    avail_slots = [idx_k for idx_k in range(K - 1, 1, -1) if idx_k not in protected]
+                    inject_slots = list(reversed(avail_slots[:n_prop]))
+
                 if inject_slots:
                     any_inject, any_blind_probe = (
                         torch.stack((inject_u.any(), blind_probe_u.any())).detach().cpu().tolist()
@@ -6090,147 +6676,192 @@ def search_at_fork(
                         kinds_list = list(cand_kinds)
                         has_mk_plans = (prop_res.cand_plans is not None) and use_mk
 
-                        if has_mk_plans and any_inject:
-                            assert prop_res.cand_plans is not None
-                            l_diff = int(prop_res.cand_plans.shape[2])
-                            if l_diff > L_plan:
-                                pad_t = l_diff - L_plan
-                                cand_plan = torch.cat(
-                                    (cand_plan, torch.zeros((b, K, pad_t, nmv), device=dev, dtype=cand_plan.dtype)), dim=2
-                                )
-                                cand_blend = torch.cat(
-                                    (cand_blend, torch.zeros((b, K, pad_t), device=dev, dtype=cand_blend.dtype)), dim=2
-                                )
-                                if bool(getattr(cfg_use, "full_horizon_hold", False)) and K > 1:
-                                    cand_blend[:, 1, L_plan:l_diff] = 1.0
-                                L_plan = l_diff
-
-                        if any_blind_probe:
-                            bp_macro, bp_plan, bp_blend, bp_exec = _make_distinct_blind_probes(
-                                a_orig,
-                                auth_fork,
-                                obs_fork,
-                                n_probes=len(inject_slots),
-                                macro_len=L,
-                                plan_len=L_plan,
-                                search_seed=int(search_seed),
-                                fork_tick=k_fork,
-                                device=dev,
-                                use_fp64_clip=use_fp64_clip,
-                            )
-                        else:
-                            bp_macro = bp_plan = bp_blend = bp_exec = None
-
-                        if has_mk_plans:
-                            assert prop_res.cand_plans is not None
-                            l_diff = int(prop_res.cand_plans.shape[2])
-                            full_diff_b = torch.full((b,), l_diff, device=dev, dtype=torch.long)
-                            ones_bl = torch.ones((b, l_diff), device=dev, dtype=cand_blend.dtype)
-                            zeros_bl_tail = torch.zeros((b, L_plan - l_diff), device=dev, dtype=cand_blend.dtype)
-                            for s_i, slot_idx in enumerate(inject_slots):
-                                if any_inject:
-                                    cand_macro[:, slot_idx] = torch.where(
-                                        inject_u[:, None, None],
-                                        prop_res.cand_macro[:, s_i].to(device=dev, dtype=cand_macro.dtype),
-                                        cand_macro[:, slot_idx],
-                                    )
-                                    cand_plan[:, slot_idx, :l_diff, :] = torch.where(
-                                        inject_u[:, None, None],
-                                        prop_res.cand_plans[:, s_i].to(device=dev, dtype=cand_plan.dtype),
-                                        cand_plan[:, slot_idx, :l_diff, :],
-                                    )
-                                    cand_blend[:, slot_idx, :l_diff] = torch.where(
-                                        inject_u[:, None],
-                                        ones_bl,
-                                        cand_blend[:, slot_idx, :l_diff],
-                                    )
-                                    if L_plan > l_diff:
-                                        cand_blend[:, slot_idx, l_diff:] = torch.where(
-                                            inject_u[:, None],
-                                            zeros_bl_tail,
-                                            cand_blend[:, slot_idx, l_diff:],
-                                        )
-                                    cand_exec_len[:, slot_idx] = torch.where(
-                                        inject_u,
-                                        full_diff_b,
-                                        cand_exec_len[:, slot_idx],
-                                    )
-                                if any_blind_probe and bp_macro is not None and bp_plan is not None and bp_blend is not None and bp_exec is not None:
-                                    cand_macro[:, slot_idx] = torch.where(
-                                        blind_probe_u[:, None, None], bp_macro[:, s_i], cand_macro[:, slot_idx]
-                                    )
-                                    cand_plan[:, slot_idx] = torch.where(
-                                        blind_probe_u[:, None, None], bp_plan[:, s_i], cand_plan[:, slot_idx]
-                                    )
-                                    cand_blend[:, slot_idx] = torch.where(
-                                        blind_probe_u[:, None], bp_blend[:, s_i], cand_blend[:, slot_idx]
-                                    )
-                                    cand_exec_len[:, slot_idx] = torch.where(
-                                        blind_probe_u, bp_exec[:, s_i], cand_exec_len[:, slot_idx]
-                                    )
-                                if any_inject:
-                                    lbl_i = prop_res.cand_labels[s_i] if s_i < len(prop_res.cand_labels) else f"s{s_i + 1}"
-                                    kinds_list[slot_idx] = f"diff_plan_{lbl_i}"
-                                elif any_blind_probe:
-                                    kinds_list[slot_idx] = f"blind_probe_{s_i + 1}"
-                        else:
-                            scales_used = prop_res.step_scales
-                            rho_d = float(getattr(cfg_use, "shift_decay_rho", 0.85))
-                            rho_pows_d = torch.tensor(
-                                [1.0] + [rho_d ** tau for tau in range(1, L_plan)],
-                                device=dev,
-                                dtype=cand_blend.dtype,
-                            )[None, :].expand(b, L_plan)
-                            for s_i, slot_idx in enumerate(inject_slots):
-                                if any_inject:
+                        if use_handback:
+                            assert m_target_t_hb is not None
+                            if any_inject:
+                                for s_i, slot_idx in enumerate(inject_slots):
+                                    is_t2_slot = (hb_cand_tier is not None) and (int(hb_cand_tier[slot_idx].item()) == 2)
                                     pm_i = prop_res.cand_macro[:, s_i].to(device=dev, dtype=cand_macro.dtype)
                                     cand_macro[:, slot_idx] = torch.where(
-                                        inject_u[:, None, None],
-                                        pm_i,
-                                        cand_macro[:, slot_idx],
+                                        inject_u[:, None, None], pm_i, cand_macro[:, slot_idx]
                                     )
-                                    if use_ps:
-                                        plan_i = pm_i[:, 0, :][:, None, :].expand(b, L_plan, nmv)
-                                        blend_i = rho_pows_d
+                                    if is_t2_slot and use_pr_distill_cfg:
+                                        if has_mk_plans:
+                                            assert prop_res.cand_plans is not None
+                                            l_use = min(L_plan, int(prop_res.cand_plans.shape[2]))
+                                            p_i = torch.zeros((b, L_plan, nmv), device=dev, dtype=cand_plan.dtype)
+                                            p_i[:, :l_use, :] = prop_res.cand_plans[:, s_i, :l_use, :].to(
+                                                device=dev, dtype=cand_plan.dtype
+                                            )
+                                            ex_i = torch.minimum(
+                                                m_target_t_hb,
+                                                torch.full((b,), l_use, device=dev, dtype=torch.long),
+                                            ).clamp_min(1)
+                                        else:
+                                            l_use = min(L_plan, int(m_target_t_hb.amax().item()))
+                                            p_i = torch.zeros((b, L_plan, nmv), device=dev, dtype=cand_plan.dtype)
+                                            p_i[:, :l_use, :] = pm_i[:, 0:1, :]
+                                            ex_i = m_target_t_hb.clamp_min(1)
+                                        bl_i = torch.zeros((b, L_plan), device=dev, dtype=cand_blend.dtype)
+                                        bl_i[:, :l_use] = 1.0
+                                        cand_plan[:, slot_idx] = torch.where(inject_u[:, None, None], p_i, cand_plan[:, slot_idx])
+                                        cand_blend[:, slot_idx] = torch.where(inject_u[:, None], bl_i, cand_blend[:, slot_idx])
+                                        cand_exec_len[:, slot_idx] = torch.where(inject_u, ex_i, cand_exec_len[:, slot_idx])
+                                        lbl_i = prop_res.cand_labels[s_i] if s_i < len(prop_res.cand_labels) else f"s{s_i + 1}"
+                                        kinds_list[slot_idx] = f"diff_mk_prefix_{lbl_i}"
                                     else:
-                                        plan_i = torch.zeros((b, L_plan, nmv), device=dev, dtype=cand_plan.dtype)
-                                        plan_i[:, :L, :] = pm_i
-                                        blend_i = torch.zeros((b, L_plan), device=dev, dtype=cand_blend.dtype)
-                                        blend_i[:, :L] = 1.0
-                                    cand_plan[:, slot_idx] = torch.where(
-                                        inject_u[:, None, None],
-                                        plan_i,
-                                        cand_plan[:, slot_idx],
+                                        # Tier-1 1-step handback diff proposal (`exec_len = 1`, `~blind_ent_gate`)
+                                        p_i = torch.zeros((b, L_plan, nmv), device=dev, dtype=cand_plan.dtype)
+                                        p_i[:, 0, :] = pm_i[:, 0, :]
+                                        bl_i = torch.zeros((b, L_plan), device=dev, dtype=cand_blend.dtype)
+                                        bl_i[:, 0] = 1.0
+                                        cand_plan[:, slot_idx] = torch.where(inject_u[:, None, None], p_i, cand_plan[:, slot_idx])
+                                        cand_blend[:, slot_idx] = torch.where(inject_u[:, None], bl_i, cand_blend[:, slot_idx])
+                                        cand_exec_len[:, slot_idx] = torch.where(inject_u, ones_d, cand_exec_len[:, slot_idx])
+                                        kinds_list[slot_idx] = f"diff_1step_{s_i + 1}"
+                            cand_kinds = tuple(kinds_list)
+                        else:
+                            if has_mk_plans and any_inject:
+                                assert prop_res.cand_plans is not None
+                                l_diff = int(prop_res.cand_plans.shape[2])
+                                if l_diff > L_plan:
+                                    pad_t = l_diff - L_plan
+                                    cand_plan = torch.cat(
+                                        (cand_plan, torch.zeros((b, K, pad_t, nmv), device=dev, dtype=cand_plan.dtype)), dim=2
                                     )
-                                    cand_blend[:, slot_idx] = torch.where(
-                                        inject_u[:, None],
-                                        blend_i,
-                                        cand_blend[:, slot_idx],
+                                    cand_blend = torch.cat(
+                                        (cand_blend, torch.zeros((b, K, pad_t), device=dev, dtype=cand_blend.dtype)), dim=2
                                     )
-                                    cand_exec_len[:, slot_idx] = torch.where(
-                                        inject_u,
-                                        diff_exec,
-                                        cand_exec_len[:, slot_idx],
-                                    )
-                                if any_blind_probe and bp_macro is not None and bp_plan is not None and bp_blend is not None and bp_exec is not None:
-                                    cand_macro[:, slot_idx] = torch.where(
-                                        blind_probe_u[:, None, None], bp_macro[:, s_i], cand_macro[:, slot_idx]
-                                    )
-                                    cand_plan[:, slot_idx] = torch.where(
-                                        blind_probe_u[:, None, None], bp_plan[:, s_i], cand_plan[:, slot_idx]
-                                    )
-                                    cand_blend[:, slot_idx] = torch.where(
-                                        blind_probe_u[:, None], bp_blend[:, s_i], cand_blend[:, slot_idx]
-                                    )
-                                    cand_exec_len[:, slot_idx] = torch.where(
-                                        blind_probe_u, bp_exec[:, s_i], cand_exec_len[:, slot_idx]
-                                    )
-                                if any_inject:
-                                    eta_lbl = f"{float(scales_used[s_i]):.2f}".replace(".", "p")
-                                    kinds_list[slot_idx] = f"belief_grad_{eta_lbl}"
-                                elif any_blind_probe:
-                                    kinds_list[slot_idx] = f"blind_probe_{s_i + 1}"
-                        cand_kinds = tuple(kinds_list)
+                                    if bool(getattr(cfg_use, "full_horizon_hold", False)) and K > 1:
+                                        cand_blend[:, 1, L_plan:l_diff] = 1.0
+                                    L_plan = l_diff
+
+                            if any_blind_probe:
+                                bp_macro, bp_plan, bp_blend, bp_exec = _make_distinct_blind_probes(
+                                    a_orig,
+                                    auth_fork,
+                                    obs_fork,
+                                    n_probes=len(inject_slots),
+                                    macro_len=L,
+                                    plan_len=L_plan,
+                                    search_seed=int(search_seed),
+                                    fork_tick=k_fork,
+                                    device=dev,
+                                    use_fp64_clip=use_fp64_clip,
+                                )
+                            else:
+                                bp_macro = bp_plan = bp_blend = bp_exec = None
+
+                            if has_mk_plans:
+                                assert prop_res.cand_plans is not None
+                                l_diff = int(prop_res.cand_plans.shape[2])
+                                full_diff_b = torch.full((b,), l_diff, device=dev, dtype=torch.long)
+                                ones_bl = torch.ones((b, l_diff), device=dev, dtype=cand_blend.dtype)
+                                zeros_bl_tail = torch.zeros((b, L_plan - l_diff), device=dev, dtype=cand_blend.dtype)
+                                for s_i, slot_idx in enumerate(inject_slots):
+                                    if any_inject:
+                                        cand_macro[:, slot_idx] = torch.where(
+                                            inject_u[:, None, None],
+                                            prop_res.cand_macro[:, s_i].to(device=dev, dtype=cand_macro.dtype),
+                                            cand_macro[:, slot_idx],
+                                        )
+                                        cand_plan[:, slot_idx, :l_diff, :] = torch.where(
+                                            inject_u[:, None, None],
+                                            prop_res.cand_plans[:, s_i].to(device=dev, dtype=cand_plan.dtype),
+                                            cand_plan[:, slot_idx, :l_diff, :],
+                                        )
+                                        cand_blend[:, slot_idx, :l_diff] = torch.where(
+                                            inject_u[:, None],
+                                            ones_bl,
+                                            cand_blend[:, slot_idx, :l_diff],
+                                        )
+                                        if L_plan > l_diff:
+                                            cand_blend[:, slot_idx, l_diff:] = torch.where(
+                                                inject_u[:, None],
+                                                zeros_bl_tail,
+                                                cand_blend[:, slot_idx, l_diff:],
+                                            )
+                                        cand_exec_len[:, slot_idx] = torch.where(
+                                            inject_u,
+                                            full_diff_b,
+                                            cand_exec_len[:, slot_idx],
+                                        )
+                                    if any_blind_probe and bp_macro is not None and bp_plan is not None and bp_blend is not None and bp_exec is not None:
+                                        cand_macro[:, slot_idx] = torch.where(
+                                            blind_probe_u[:, None, None], bp_macro[:, s_i], cand_macro[:, slot_idx]
+                                        )
+                                        cand_plan[:, slot_idx] = torch.where(
+                                            blind_probe_u[:, None, None], bp_plan[:, s_i], cand_plan[:, slot_idx]
+                                        )
+                                        cand_blend[:, slot_idx] = torch.where(
+                                            blind_probe_u[:, None], bp_blend[:, s_i], cand_blend[:, slot_idx]
+                                        )
+                                        cand_exec_len[:, slot_idx] = torch.where(
+                                            blind_probe_u, bp_exec[:, s_i], cand_exec_len[:, slot_idx]
+                                        )
+                                    if any_inject:
+                                        lbl_i = prop_res.cand_labels[s_i] if s_i < len(prop_res.cand_labels) else f"s{s_i + 1}"
+                                        kinds_list[slot_idx] = f"diff_plan_{lbl_i}"
+                                    elif any_blind_probe:
+                                        kinds_list[slot_idx] = f"blind_probe_{s_i + 1}"
+                            else:
+                                scales_used = prop_res.step_scales
+                                rho_d = float(getattr(cfg_use, "shift_decay_rho", 0.85))
+                                rho_pows_d = torch.tensor(
+                                    [1.0] + [rho_d ** tau for tau in range(1, L_plan)],
+                                    device=dev,
+                                    dtype=cand_blend.dtype,
+                                )[None, :].expand(b, L_plan)
+                                for s_i, slot_idx in enumerate(inject_slots):
+                                    if any_inject:
+                                        pm_i = prop_res.cand_macro[:, s_i].to(device=dev, dtype=cand_macro.dtype)
+                                        cand_macro[:, slot_idx] = torch.where(
+                                            inject_u[:, None, None],
+                                            pm_i,
+                                            cand_macro[:, slot_idx],
+                                        )
+                                        if use_ps:
+                                            plan_i = pm_i[:, 0, :][:, None, :].expand(b, L_plan, nmv)
+                                            blend_i = rho_pows_d
+                                        else:
+                                            plan_i = torch.zeros((b, L_plan, nmv), device=dev, dtype=cand_plan.dtype)
+                                            plan_i[:, :L, :] = pm_i
+                                            blend_i = torch.zeros((b, L_plan), device=dev, dtype=cand_blend.dtype)
+                                            blend_i[:, :L] = 1.0
+                                        cand_plan[:, slot_idx] = torch.where(
+                                            inject_u[:, None, None],
+                                            plan_i,
+                                            cand_plan[:, slot_idx],
+                                        )
+                                        cand_blend[:, slot_idx] = torch.where(
+                                            inject_u[:, None],
+                                            blend_i,
+                                            cand_blend[:, slot_idx],
+                                        )
+                                        cand_exec_len[:, slot_idx] = torch.where(
+                                            inject_u,
+                                            diff_exec,
+                                            cand_exec_len[:, slot_idx],
+                                        )
+                                    if any_blind_probe and bp_macro is not None and bp_plan is not None and bp_blend is not None and bp_exec is not None:
+                                        cand_macro[:, slot_idx] = torch.where(
+                                            blind_probe_u[:, None, None], bp_macro[:, s_i], cand_macro[:, slot_idx]
+                                        )
+                                        cand_plan[:, slot_idx] = torch.where(
+                                            blind_probe_u[:, None, None], bp_plan[:, s_i], cand_plan[:, slot_idx]
+                                        )
+                                        cand_blend[:, slot_idx] = torch.where(
+                                            blind_probe_u[:, None], bp_blend[:, s_i], cand_blend[:, slot_idx]
+                                        )
+                                        cand_exec_len[:, slot_idx] = torch.where(
+                                            blind_probe_u, bp_exec[:, s_i], cand_exec_len[:, slot_idx]
+                                        )
+                                    if any_inject:
+                                        eta_lbl = f"{float(scales_used[s_i]):.2f}".replace(".", "p")
+                                        kinds_list[slot_idx] = f"belief_grad_{eta_lbl}"
+                                    elif any_blind_probe:
+                                        kinds_list[slot_idx] = f"blind_probe_{s_i + 1}"
+                            cand_kinds = tuple(kinds_list)
 
         # 3c. V4.3 Physics-Safe Adaptive Compute Allocation (Tier 0 calm fast-path, Tier 1 fast linear,
         #     Tier 2 post-`H_no_prune` tail narrowing, per-unit fast/slow split, dead-branch early exit)
@@ -6310,86 +6941,98 @@ def search_at_fork(
             tier1_fast_frac = float(tier1_fast_cnt) / float(max(1, b))
             h_roll_u_t = torch.tensor(h_roll_u_list, device=dev, dtype=torch.long)
 
-            # Update hold_full exec_len per unit to exact h_roll_u_t (still 1 on blind units!)
-            if K > 1:
-                need_fhh_u = (
-                    torch.ones((b,), device=dev, dtype=torch.bool)
-                    if bool(getattr(cfg_use, "full_horizon_hold", False))
-                    else tier0_calm_u
-                )
-                if bool(need_fhh_u.any().item()):
-                    cand_exec_len = cand_exec_len.clone()
-                    cand_plan = cand_plan.clone()
-                    cand_blend = cand_blend.clone()
-                    hold_exec_u = torch.where(is_blind_unit, torch.ones_like(h_roll_u_t), h_roll_u_t)
-                    cand_exec_len[:, 1] = torch.where(need_fhh_u, hold_exec_u, cand_exec_len[:, 1])
-                    cand_plan[:, 1] = torch.where(need_fhh_u[:, None, None], torch.zeros_like(cand_plan[:, 1]), cand_plan[:, 1])
-                    cand_blend[:, 1] = torch.where(need_fhh_u[:, None], torch.ones_like(cand_blend[:, 1]), cand_blend[:, 1])
-                    has_tail_hold_alloc = True
-
-            # Tier 0 Settled/Calm Fast-Path: run compact K_calm = 4 (`original, hold_full, hold_1step, small_probe`)
-            if any(tier0_calm_list) and K > 4:
-                has_h1 = "hold_1step" in cand_kinds
-                has_sp = "small_probe" in cand_kinds
-                if all(tier0_calm_list):
-                    # Build exact 4-slot compact calm bank directly (zero wasted branches!)
-                    all_tier0_calm = True
-                    m_h1 = torch.zeros((b, L, nmv), device=dev, dtype=torch.float32)
-                    p_h1 = torch.zeros((b, L_plan, nmv), device=dev, dtype=torch.float32)
-                    bl_h1 = torch.zeros((b, L_plan), device=dev, dtype=torch.float32)
-                    bl_h1[:, 0] = 1.0
-                    ex_h1 = torch.ones((b,), device=dev, dtype=torch.long)
-
-                    if has_sp:
-                        idx_sp = cand_kinds.index("small_probe")
-                        m_sp = cand_macro[:, idx_sp]
-                        p_sp = cand_plan[:, idx_sp]
-                        bl_sp = cand_blend[:, idx_sp]
-                        ex_sp = cand_exec_len[:, idx_sp]
-                    else:
-                        sp_gen = torch.Generator(device="cpu").manual_seed(
-                            ((int(search_seed) * 1000003) ^ (k_fork * 9176) ^ 0x13579BDF) & 0x7FFFFFFF
-                        )
-                        sp_sgn = (torch.randint(0, 2, (b, nmv), generator=sp_gen, device="cpu").float() * 2.0 - 1.0).to(dev)
-                        sp_t0 = _clip_candidates_at_t0(
-                            obs_fork,
-                            ((a_orig + 0.12 * sp_sgn).clamp(-1.0, 1.0) * auth_fork.float())[:, None, :],
-                            device=dev,
-                            use_fp64=use_fp64_clip,
-                        )[:, 0, :]
-                        m_sp = torch.zeros((b, L, nmv), device=dev, dtype=torch.float32)
-                        m_sp[:, 0, :] = sp_t0
-                        p_sp = torch.zeros((b, L_plan, nmv), device=dev, dtype=torch.float32)
-                        p_sp[:, 0, :] = sp_t0
-                        bl_sp = torch.zeros((b, L_plan), device=dev, dtype=torch.float32)
-                        bl_sp[:, 0] = 1.0
-                        ex_sp = torch.ones((b,), device=dev, dtype=torch.long)
-
-                    cand_macro = torch.stack((cand_macro[:, 0], cand_macro[:, 1], m_h1, m_sp), dim=1).contiguous()
-                    cand_plan = torch.stack((cand_plan[:, 0], cand_plan[:, 1], p_h1, p_sp), dim=1).contiguous()
-                    cand_blend = torch.stack((cand_blend[:, 0], cand_blend[:, 1], bl_h1, bl_sp), dim=1).contiguous()
-                    cand_exec_len = torch.stack((cand_exec_len[:, 0], cand_exec_len[:, 1], ex_h1, ex_sp), dim=1).contiguous()
-                    cand_kinds = ("original", "hold_full", "hold_1step", "small_probe")
-                    K = 4
-                elif tier0_calm_frac >= 0.25:
-                    # Mixed batch with substantial calm fraction (>= 25%): evaluate Tier 0 calm units ONLY on 4 calm slots!
-                    calm_unit_indices = [u_i for u_i in range(b) if tier0_calm_list[u_i]]
-                    idx_sp = cand_kinds.index("small_probe") if has_sp else min(3, K - 1)
-                    if has_h1:
-                        idx_h1 = cand_kinds.index("hold_1step")
-                    else:
-                        idx_h1 = 2 if idx_sp != 2 else 3
-                        cand_macro = cand_macro.clone()
+            if use_handback:
+                assert m_target_t_hb is not None
+                m_target_t_hb = torch.minimum(m_target_t_hb, h_roll_u_t).clamp_min(1)
+                if hb_cand_tier is not None:
+                    is_t2_k = (hb_cand_tier == 2)[None, :]
+                    cand_exec_len = torch.where(
+                        is_t2_k,
+                        torch.minimum(cand_exec_len, m_target_t_hb[:, None]),
+                        cand_exec_len,
+                    )
+                has_tail_hold_alloc = False
+            else:
+                # Update hold_full exec_len per unit to exact h_roll_u_t (still 1 on blind units!)
+                if K > 1:
+                    need_fhh_u = (
+                        torch.ones((b,), device=dev, dtype=torch.bool)
+                        if bool(getattr(cfg_use, "full_horizon_hold", False))
+                        else tier0_calm_u
+                    )
+                    if bool(need_fhh_u.any().item()):
+                        cand_exec_len = cand_exec_len.clone()
                         cand_plan = cand_plan.clone()
                         cand_blend = cand_blend.clone()
-                        cand_exec_len = cand_exec_len.clone()
-                        cand_macro[:, idx_h1] = torch.where(tier0_calm_u[:, None, None], torch.zeros_like(cand_macro[:, idx_h1]), cand_macro[:, idx_h1])
-                        cand_plan[:, idx_h1] = torch.where(tier0_calm_u[:, None, None], torch.zeros_like(cand_plan[:, idx_h1]), cand_plan[:, idx_h1])
-                        bl_h1_row = torch.zeros((b, L_plan), device=dev, dtype=cand_blend.dtype)
-                        bl_h1_row[:, 0] = 1.0
-                        cand_blend[:, idx_h1] = torch.where(tier0_calm_u[:, None], bl_h1_row, cand_blend[:, idx_h1])
-                        cand_exec_len[:, idx_h1] = torch.where(tier0_calm_u, torch.ones((b,), device=dev, dtype=torch.long), cand_exec_len[:, idx_h1])
-                    calm_cand_slots = tuple(dict.fromkeys((0, 1, idx_h1, idx_sp)))
+                        hold_exec_u = torch.where(is_blind_unit, torch.ones_like(h_roll_u_t), h_roll_u_t)
+                        cand_exec_len[:, 1] = torch.where(need_fhh_u, hold_exec_u, cand_exec_len[:, 1])
+                        cand_plan[:, 1] = torch.where(need_fhh_u[:, None, None], torch.zeros_like(cand_plan[:, 1]), cand_plan[:, 1])
+                        cand_blend[:, 1] = torch.where(need_fhh_u[:, None], torch.ones_like(cand_blend[:, 1]), cand_blend[:, 1])
+                        has_tail_hold_alloc = True
+
+                # Tier 0 Settled/Calm Fast-Path: run compact K_calm = 4 (`original, hold_full, hold_1step, small_probe`)
+                if any(tier0_calm_list) and K > 4:
+                    has_h1 = "hold_1step" in cand_kinds
+                    has_sp = "small_probe" in cand_kinds
+                    if all(tier0_calm_list):
+                        # Build exact 4-slot compact calm bank directly (zero wasted branches!)
+                        all_tier0_calm = True
+                        m_h1 = torch.zeros((b, L, nmv), device=dev, dtype=torch.float32)
+                        p_h1 = torch.zeros((b, L_plan, nmv), device=dev, dtype=torch.float32)
+                        bl_h1 = torch.zeros((b, L_plan), device=dev, dtype=torch.float32)
+                        bl_h1[:, 0] = 1.0
+                        ex_h1 = torch.ones((b,), device=dev, dtype=torch.long)
+
+                        if has_sp:
+                            idx_sp = cand_kinds.index("small_probe")
+                            m_sp = cand_macro[:, idx_sp]
+                            p_sp = cand_plan[:, idx_sp]
+                            bl_sp = cand_blend[:, idx_sp]
+                            ex_sp = cand_exec_len[:, idx_sp]
+                        else:
+                            sp_gen = torch.Generator(device="cpu").manual_seed(
+                                ((int(search_seed) * 1000003) ^ (k_fork * 9176) ^ 0x13579BDF) & 0x7FFFFFFF
+                            )
+                            sp_sgn = (torch.randint(0, 2, (b, nmv), generator=sp_gen, device="cpu").float() * 2.0 - 1.0).to(dev)
+                            sp_t0 = _clip_candidates_at_t0(
+                                obs_fork,
+                                ((a_orig + 0.12 * sp_sgn).clamp(-1.0, 1.0) * auth_fork.float())[:, None, :],
+                                device=dev,
+                                use_fp64=use_fp64_clip,
+                            )[:, 0, :]
+                            m_sp = torch.zeros((b, L, nmv), device=dev, dtype=torch.float32)
+                            m_sp[:, 0, :] = sp_t0
+                            p_sp = torch.zeros((b, L_plan, nmv), device=dev, dtype=torch.float32)
+                            p_sp[:, 0, :] = sp_t0
+                            bl_sp = torch.zeros((b, L_plan), device=dev, dtype=torch.float32)
+                            bl_sp[:, 0] = 1.0
+                            ex_sp = torch.ones((b,), device=dev, dtype=torch.long)
+
+                        cand_macro = torch.stack((cand_macro[:, 0], cand_macro[:, 1], m_h1, m_sp), dim=1).contiguous()
+                        cand_plan = torch.stack((cand_plan[:, 0], cand_plan[:, 1], p_h1, p_sp), dim=1).contiguous()
+                        cand_blend = torch.stack((cand_blend[:, 0], cand_blend[:, 1], bl_h1, bl_sp), dim=1).contiguous()
+                        cand_exec_len = torch.stack((cand_exec_len[:, 0], cand_exec_len[:, 1], ex_h1, ex_sp), dim=1).contiguous()
+                        cand_kinds = ("original", "hold_full", "hold_1step", "small_probe")
+                        K = 4
+                    elif tier0_calm_frac >= 0.25:
+                        # Mixed batch with substantial calm fraction (>= 25%): evaluate Tier 0 calm units ONLY on 4 calm slots!
+                        calm_unit_indices = [u_i for u_i in range(b) if tier0_calm_list[u_i]]
+                        idx_sp = cand_kinds.index("small_probe") if has_sp else min(3, K - 1)
+                        if has_h1:
+                            idx_h1 = cand_kinds.index("hold_1step")
+                        else:
+                            idx_h1 = 2 if idx_sp != 2 else 3
+                            cand_macro = cand_macro.clone()
+                            cand_plan = cand_plan.clone()
+                            cand_blend = cand_blend.clone()
+                            cand_exec_len = cand_exec_len.clone()
+                            cand_macro[:, idx_h1] = torch.where(tier0_calm_u[:, None, None], torch.zeros_like(cand_macro[:, idx_h1]), cand_macro[:, idx_h1])
+                            cand_plan[:, idx_h1] = torch.where(tier0_calm_u[:, None, None], torch.zeros_like(cand_plan[:, idx_h1]), cand_plan[:, idx_h1])
+                            bl_h1_row = torch.zeros((b, L_plan), device=dev, dtype=cand_blend.dtype)
+                            bl_h1_row[:, 0] = 1.0
+                            cand_blend[:, idx_h1] = torch.where(tier0_calm_u[:, None], bl_h1_row, cand_blend[:, idx_h1])
+                            cand_exec_len[:, idx_h1] = torch.where(tier0_calm_u, torch.ones((b,), device=dev, dtype=torch.long), cand_exec_len[:, idx_h1])
+                        calm_cand_slots = tuple(dict.fromkeys((0, 1, idx_h1, idx_sp)))
 
         ev = _evaluate_candidates_over_mc(
             policy=policy,
@@ -6421,7 +7064,10 @@ def search_at_fork(
             h_roll_u=h_roll_u_list,
             h_no_prune_u=h_no_prune_u_list,
             gamma_u=gamma_u_list,
-            enable_tier2_narrowing=use_alloc,
+            enable_tier2_narrowing=(
+                use_alloc
+                and not (use_handback and hb_cand_valid is not None and not bool(hb_cand_valid.all().item()))
+            ),
             enable_dead_early_exit=use_alloc,
             has_tail_hold=has_tail_hold_alloc,
             calm_unit_indices=calm_unit_indices,
@@ -6439,7 +7085,7 @@ def search_at_fork(
             "cand_survival_ticks",
             "valid_cand_mask",
         )
-        if cem_rounds >= 2 and K >= 4 and (not all_tier0_calm):
+        if cem_rounds >= 2 and K >= 4 and (not all_tier0_calm) and (not use_handback):
             auth_f = auth_fork.to(device=dev, dtype=torch.float32)
             ones_b = torch.ones((b,), device=dev, dtype=torch.long)
             full_L_b = torch.full((b,), L, device=dev, dtype=torch.long)
@@ -6581,10 +7227,70 @@ def search_at_fork(
         cand_surv = ev["cand_survived"]             # (B, K) bool
         cand_sticks = ev["cand_survival_ticks"]     # (B, K) long
         valid_cand_mask_ev: Optional[torch.Tensor] = ev.get("valid_cand_mask")
-        if valid_cand_mask_ev is not None and bool(valid_cand_mask_ev.all().item()):
-            valid_cand_mask_use: Optional[torch.Tensor] = None
+        if hb_cand_valid is not None:
+            valid_cand_mask_use: Optional[torch.Tensor] = (
+                (valid_cand_mask_ev & hb_cand_valid) if valid_cand_mask_ev is not None else hb_cand_valid.clone()
+            )
+        elif valid_cand_mask_ev is not None and bool(valid_cand_mask_ev.all().item()):
+            valid_cand_mask_use = None
         else:
             valid_cand_mask_use = valid_cand_mask_ev
+
+        # Handback 1-Step Trip Veto (`handback_t0_trip_veto=True`):
+        # If `teacher_t0` trips while `student` or `hold_1step` survives, mask out `teacher_prefix`
+        # unless `teacher_prefix` survives `[0, H_roll)` AND `Branch P` will distill all M_P ticks.
+        handback_t0_veto_frac = 0.0
+        if use_handback:
+            assert valid_cand_mask_use is not None and m_target_t_hb is not None
+            cand_surv = cand_surv & valid_cand_mask_use
+            if (
+                bool(getattr(cfg_use, "handback_t0_trip_veto", True))
+                and ("teacher_t0" in cand_kinds)
+                and ("teacher_prefix" in cand_kinds)
+            ):
+                idx_tea0 = cand_kinds.index("teacher_t0")
+                idx_teap = cand_kinds.index("teacher_prefix")
+                tea0_tripped = tea_valid_b_hb & (~cand_surv[:, idx_tea0])
+                safe_alt_surv = cand_surv[:, 0] | cand_surv[:, 1]
+                teap_surv_full = cand_surv[:, idx_teap]
+                bp_distills_all = (
+                    torch.full((b,), use_pr_distill_cfg, device=dev, dtype=torch.bool)
+                    & (~blind_ent_gate)
+                    & (cand_exec_len[:, idx_teap] <= m_target_t_hb)
+                    & (cand_sticks[:, idx_teap] >= m_target_t_hb)
+                )
+                veto_teap = tea0_tripped & safe_alt_surv & valid_cand_mask_use[:, idx_teap] & (~(teap_surv_full & bp_distills_all))
+                if bool(veto_teap.any().item()):
+                    valid_cand_mask_use = valid_cand_mask_use.clone()
+                    valid_cand_mask_use[:, idx_teap] = valid_cand_mask_use[:, idx_teap] & (~veto_teap)
+                    cand_surv = cand_surv & valid_cand_mask_use
+                    handback_t0_veto_frac = float(veto_teap.to(torch.float64).mean().item())
+
+            # Antipodal Blind Pair Tie Canonicalization (Art. 3 exact sign-flip invariance under K -> -K):
+            # When two antipodal blind probes `(kp, kn)` have identical survival and Q within 1e-5 relative
+            # tolerance on a blind root, snap both to their exact mean so FP row-ordering rounding can never
+            # flip the winning sign between +K and -K!
+            if hb_antipodal_pairs and bool(blind_ent_gate.any().item()):
+                cand_q_64 = cand_q_64.clone()
+                for kp, kn in hb_antipodal_pairs:
+                    if kp >= K or kn >= K:
+                        continue
+                    pair_ok = (
+                        blind_ent_gate
+                        & valid_cand_mask_use[:, kp]
+                        & valid_cand_mask_use[:, kn]
+                        & (cand_surv[:, kp] == cand_surv[:, kn])
+                        & (cand_sticks[:, kp] == cand_sticks[:, kn])
+                    )
+                    q_p = cand_q_64[:, kp]
+                    q_n = cand_q_64[:, kn]
+                    p_sc = torch.maximum(torch.ones_like(q_p), torch.maximum(q_p.abs(), q_n.abs()))
+                    q_tied = pair_ok & ((q_p - q_n).abs() <= 1e-5 * p_sc)
+                    q_mid = 0.5 * (q_p + q_n)
+                    cand_q_64[:, kp] = torch.where(q_tied, q_mid, q_p)
+                    cand_q_64[:, kn] = torch.where(q_tied, q_mid, q_n)
+            if bool(valid_cand_mask_use.all().item()):
+                valid_cand_mask_use = None
 
         order_final = _lexicographic_order(
             cand_q_64, cand_surv, surv_prob_64, cand_sticks, valid_cand_mask=valid_cand_mask_use
@@ -6663,6 +7369,17 @@ def search_at_fork(
             branch_b_other_mask=branch_b_other_mask_use,
         )
 
+        # Art. 3 Zero Privileged-Sign Leak Lock: if any non-antipodal directional candidate wins
+        # while `blind_ent_gate[b] == True`, strictly zero its `sample_confidence = 0.0`!
+        handback_blind_conf_zeroed_frac = 0.0
+        if use_handback and hb_cand_blind_safe is not None:
+            non_anti_blind_win = blind_ent_gate & (~hb_cand_blind_safe[ar_b, best_idx])
+            if bool(non_anti_blind_win.any().item()):
+                sample_confidence = torch.where(
+                    non_anti_blind_win, torch.zeros_like(sample_confidence), sample_confidence
+                )
+                handback_blind_conf_zeroed_frac = float(non_anti_blind_win.to(torch.float64).mean().item())
+
         # Exact TwoHot Bellman value target:
         #   survived -> cand_rollout_cost[b, best] + gamma_u^H_u * cand_tail_raw[b, best]
         #   failed/tripped -> exact clipped L_FAIL * effective_horizon_u
@@ -6726,6 +7443,13 @@ def search_at_fork(
         )
         mean_chunk_len = 1.0
 
+        idx_hold_prefix = cand_kinds.index("hold_prefix") if "hold_prefix" in cand_kinds else -1
+        is_hold_win_all = (
+            (best_idx == 1) | ((idx_hold_prefix >= 0) & (best_idx == idx_hold_prefix))
+            if use_handback
+            else (best_idx == 1)
+        )
+
         if use_pr_distill:
             p_nom_cfg = max(1, int(getattr(cfg_use, "persist_chunk_len", 6)))
             p_ld_cfg = max(1, int(getattr(cfg_use, "persist_long_delay_chunk_len", 10)))
@@ -6741,14 +7465,14 @@ def search_at_fork(
             else:
                 is_ld_u_list = [bool(is_long_delay)] * b
 
-            # STRICT ART. 3 WORLD-BRANCHING LOCK:
-            # When `W >= 2 and belief_entropy > 0.05`, force `M_P = 1` and ZERO `Branch R`!
-            blind_chunk_gate = (w_cnt >= 2) & (belief_entropy.to(device=dev) > 0.05)
-            is_hold_win = best_idx == 1
+            # STRICT ART. 3 WORLD-BRANCHING LOCK (unified with `blind_ent_gate`):
+            # When `W >= 2 and belief_entropy > 0.05`, force `M_P = 1` and ZERO `Branch R` / `Branch W`!
+            blind_chunk_gate = blind_ent_gate
+            is_hold_win = is_hold_win_all
             is_calm_confirm = (best_idx == 0) & (orig_q_64 <= 1.0) & (best_q_64 <= orig_q_64 + 1e-6)
             allow_pr = (~blind_chunk_gate) & best_surv & (genuine_improve | is_hold_win | is_calm_confirm)
-            # Midpoint overshoot is impossible on `original` (0) or `hold_full` (1); check active maneuvers ONLY!
-            allow_mid_chk = allow_pr & (best_idx != 0) & (best_idx != 1)
+            # Midpoint overshoot is impossible on `student` (0) or `hold_1step` / `hold_prefix` / `hold_full`!
+            allow_mid_chk = allow_pr & (best_idx != 0) & (~is_hold_win)
 
             best_exec_b = cand_exec_len[ar_b, best_idx]
             best_sticks_b = cand_sticks[ar_b, best_idx]
@@ -6766,11 +7490,19 @@ def search_at_fork(
                 device=dev,
                 dtype=torch.long,
             )
-            eff_chunk_cap_b = torch.where(
-                is_hold_win | is_calm_confirm,
-                m_target_t,
-                torch.minimum(m_target_t, best_exec_b),
-            )
+            # CRITICAL Branch P Fix for Handback-Consistent Eval:
+            # When a Tier-1 (`exec_len = 1`) winner wins on `~blind_ent_gate`, NEVER collapse
+            # `eff_chunk_cap_b` to 1 — keep `eff_chunk_cap_b = m_target_t` (M_P = 6..10) so Branch P
+            # rolls tau=0 (winning a*_0) + tau=1..M_P-1 under closed-loop pi_theta (the exact
+            # continuation that realized Q^{pi_theta}(s_0, a*_0)!), preserving full Branch P + R + W!
+            if use_handback:
+                eff_chunk_cap_b = m_target_t
+            else:
+                eff_chunk_cap_b = torch.where(
+                    is_hold_win | is_calm_confirm,
+                    m_target_t,
+                    torch.minimum(m_target_t, best_exec_b),
+                )
             raw_m_b = torch.minimum(eff_chunk_cap_b, best_sticks_b).clamp_min(1)
             m_b = torch.where(allow_pr, raw_m_b, torch.ones_like(raw_m_b))
 
@@ -6819,9 +7551,9 @@ def search_at_fork(
             mean_chunk_len = float(m_b_final.to(torch.float64).mean().item())
 
             # Disjoint Counterfactual Eligibility (STRICT Art. 3 Blind POMDP Lock on BOTH Branch R & Branch W!):
-            #   - Branch R: active non-hold maneuvers (`genuine_improve & ~blind & best_surv & best_idx != 1 & m_b_final >= 3`)
+            #   - Branch R: active non-hold maneuvers (`genuine_improve & ~blind & best_surv & ~is_hold_win & m_b_final >= 3`)
             #   - Branch W: hold/calm roots (`~blind & best_surv & has_auth & conf > 0 & m_b_final >= 3 & (hold | calm_hold) & ~allow_rev`)
-            allow_rev = genuine_improve & (~blind_chunk_gate) & best_surv & (best_idx != 1) & (m_b_final >= 3)
+            allow_rev = genuine_improve & (~blind_chunk_gate) & best_surv & (~is_hold_win) & (m_b_final >= 3)
             is_hold_act0 = exec_act_0.abs().amax(dim=-1) < 0.02
             has_auth_u = auth_fork.any(dim=-1)
             allow_wake = (
@@ -6954,8 +7686,8 @@ def search_at_fork(
             # Active-improvement forks AND calm-hold confirmations (`best_idx == 1` hold winner, or
             # `best_idx == 0` calm low-cost confirmation with `orig_q <= 1.0 & best_q <= orig_q + 1e-6`)
             # receive equal dense-chunk supervision (`M_b = min(dense_chunk_eff, h_roll_u, best_sticks_b)`).
-            blind_chunk_gate = (w_cnt >= 2) & (belief_entropy.to(device=dev) > 0.05)
-            is_hold_win = best_idx == 1
+            blind_chunk_gate = blind_ent_gate
+            is_hold_win = is_hold_win_all
             is_calm_confirm = (best_idx == 0) & (orig_q_64 <= 1.0) & (best_q_64 <= orig_q_64 + 1e-6)
             allow_chunk = (~blind_chunk_gate) & best_surv & (genuine_improve | is_hold_win | is_calm_confirm)
             best_exec_b = cand_exec_len[ar_b, best_idx]
@@ -6968,11 +7700,14 @@ def search_at_fork(
                 )
             else:
                 m_target_t = torch.full_like(best_exec_b, m_target)
-            eff_chunk_cap_b = torch.where(
-                is_hold_win | is_calm_confirm,
-                m_target_t,
-                torch.minimum(m_target_t, best_exec_b),
-            )
+            if use_handback:
+                eff_chunk_cap_b = m_target_t
+            else:
+                eff_chunk_cap_b = torch.where(
+                    is_hold_win | is_calm_confirm,
+                    m_target_t,
+                    torch.minimum(m_target_t, best_exec_b),
+                )
             raw_m_b = torch.minimum(eff_chunk_cap_b, best_sticks_b).clamp_min(1)
             m_b = torch.where(allow_chunk, raw_m_b, torch.ones_like(raw_m_b))
             mean_chunk_len = float(m_b.to(torch.float64).mean().item())
@@ -7029,7 +7764,7 @@ def search_at_fork(
                 best_surv.to(torch.float64).mean(),
                 sample_confidence.mean(),
                 belief_entropy.to(device=dev, dtype=torch.float64).mean(),
-                (best_idx == 1).to(torch.float64).mean(),
+                is_hold_win_all.to(torch.float64).mean(),
                 hold_1step_win_t,
             )
         )
@@ -7087,6 +7822,20 @@ def search_at_fork(
             "wakeup_win_frac": float(wakeup_win_frac),
             "wakeup_mag_mean": float(wakeup_mag_mean),
         }
+        if use_handback and hb_cand_tier is not None:
+            best_tier_u = hb_cand_tier[best_idx]
+            best_exec_u = cand_exec_len[ar_b, best_idx]
+            stats["handback_consistent_eval"] = 1.0
+            stats["handback_t0_veto_frac"] = float(handback_t0_veto_frac)
+            stats["handback_tier1_win_frac"] = float((best_tier_u == 1).to(torch.float64).mean().item())
+            stats["handback_tier2_win_frac"] = float((best_tier_u == 2).to(torch.float64).mean().item())
+            stats["handback_best_exec_len_mean"] = float(best_exec_u.to(torch.float64).mean().item())
+            stats["handback_blind_conf_zeroed_frac"] = float(handback_blind_conf_zeroed_frac)
+            stats["handback_cand_exec_len_max_tier2"] = (
+                int(cand_exec_len[:, hb_cand_tier == 2].amax().item())
+                if bool((hb_cand_tier == 2).any().item())
+                else 0
+            )
 
         return ForkSearchResult(
             cand_actions_t0=cand_actions_t0.to(dtype=torch.float32),
