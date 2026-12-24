@@ -81,8 +81,8 @@ const SPEC_BLOCKS: Block[] = [
         "单一共享策略网络通过共享通道编码器读取滚动的 CV、DV 与 MV 历史，经由时间记忆、跨通道交互与可变规模 CV–MV 配对推理，直接输出适配任意维度（4×2 至 48×20）的联合限幅控制增量 ΔMV。",
       ],
       [
-        "The published AIO M.2.30M.OmniPlan (30.4M) uses an 8-layer spatio-temporal backbone (d=384) with multi-lag pair memory (1–128 steps) and 3-step latent planning; the current streamlined AIO M.5 generation trains 6M and 21M pure-neural architectures with zero PID, Smith predictor, QP/MPC, critic, or search at deployment.",
-        "公开版 AIO M.2.30M.OmniPlan（3040 万参数）采用 8 层时空主干（宽 384）、多滞后配对记忆（1–128 步）与 3 步隐空间协同；当前一代精简纯神经 AIO M.5 系列在 6M 与 21M 两个规模上训练，部署态零 PID、零史密斯预估器、零 QP/MPC、零价值网络、零搜索。",
+        "The published AIO M.2.30M.OmniPlan (30.4M) uses an 8-layer spatio-temporal backbone (d=384) with multi-lag pair memory (1–128 steps) and 3-step latent planning; active mainline training scales to the 250M-parameter AIO M.6.250M pure-neural architecture with fully coupled bidirectional graph attention and dense multi-lag cross-channel memory, keeping zero PID, Smith predictor, QP/MPC, critic, or search at deployment.",
+        "公开版 AIO M.2.30M.OmniPlan（3040 万参数）采用 8 层时空主干（宽 384）、多滞后配对记忆（1–128 步）与 3 步隐空间协同；当前主力训练已升级至 2.5 亿参数纯神经架构 AIO M.6.250M，采用全耦合双向图注意力与细粒度多滞后跨通道记忆，部署态同样保持零 PID、零史密斯预估器、零 QP/MPC、零价值网络、零搜索。",
       ],
     ],
   },
@@ -94,8 +94,8 @@ const SPEC_BLOCKS: Block[] = [
         "公开版 AIO M.2.30M.OmniPlan 先通过含噪因果示范、策略闭环采样与激励数据热启，再在克隆分叉的闭环仿真轨迹上做强化学习，持续降低控制损失并保持零跳停。",
       ],
       [
-        "Current AIO M.5 training runs inside fast vectorized Hflash plant simulations through three aligned stages: causal teacher warm-start, closed-loop adaptation under student rollouts, and teacher-free on-policy reinforcement learning to directly optimize multi-step control loss and safety. All training-time teachers and auxiliary value modules are removed at deployment.",
-        "当前 AIO M.5 在高速向量化 Hflash 仿真中依次经过三个衔接阶段：因果教师热启、策略闭环交互适应，以及去教师在策略强化学习，直接优化多步控制损失与安全性。全部训练期教师模型与辅助价值模块在部署时彻底移除。",
+        "Active AIO M.6.250M training runs inside fast vectorized Hflash plant simulations through a two-phase curriculum: unified causal-reference supervision with train-only physical dynamics heads, followed by teacher-free closed-loop reinforcement learning to directly optimize multi-step control loss and safety. All training-time teachers and auxiliary heads are removed at deployment.",
+        "当前 AIO M.6.250M 在高速向量化 Hflash 仿真中采用两阶段课程训练：第一阶段结合统一因果参考监督与仅训练期使用的物理动力学辅助头，第二阶段转入完全去教师的闭环强化学习，直接优化多步控制损失与安全性。全部训练期教师模型与辅助头在部署时彻底移除。",
       ],
     ],
   },

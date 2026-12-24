@@ -90,7 +90,7 @@ function NetworkSvg() {
             {tr("Pure-Neural Spatio-Temporal Backbone", "纯神经时空交互主干")}
           </text>
           <text x="455" y="102" textAnchor="middle" fontSize="12" fill="var(--fx-lime)">
-            {tr("M.2 (30.4M public) · M.5 (6M / 21M)", "M.2（30.4M 公开版）· M.5（6M / 21M）")}
+            {tr("M.2 (30.4M public) · M.6 (250M active)", "M.2（30.4M 公开版）· M.6（250M 在训）")}
           </text>
 
           <rect x="308" y="114" width="294" height="39" rx="5" fill="#18202c" stroke="#364152" strokeWidth="1.2" />
@@ -219,7 +219,7 @@ function TrainingSvg() {
             {tr("Pure-Neural Policy", "纯神经控制网络")}
           </text>
           <text x="126" y="100" textAnchor="middle" fontSize="12" fill="var(--fx-lime)">
-            {tr("6M / 21M / 30.4M", "6M / 21M / 30.4M")}
+            {tr("30.4M public · 250M active", "30.4M 公开版 · 250M 在训")}
           </text>
           <text x="126" y="128" textAnchor="middle" fontSize="12" fill="#e2e8f0">
             {tr("Sees only public noisy", "只读取公开含噪仪表历史")}

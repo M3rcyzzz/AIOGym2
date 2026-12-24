@@ -54,6 +54,15 @@ CONTROLLERS = {
 ORDER = ('aio', 'dmc', 'teacher', 'hold')
 
 
+SUITE_LABELS = {
+    'synth-12x5': ('12×5 synthetic linear plant', '12×5 合成线性装置'),
+    'shift-12x5': ('12×5 permanent-drift plant', '12×5 永久漂移装置'),
+    'fault-12x5': ('12×5 concurrent-fault plant', '12×5 并发故障装置'),
+    'mech-industrial': ('industrial mechanistic track', '工业机理赛道'),
+    'mech-heldout': ('held-out mechanistic track', '留出机理赛道'),
+}
+
+
 def describe_hflash_run(run, source):
     """The replayed candidate is a controller, not the numerical anchor in the scorecard."""
     cid = run['controller']
@@ -67,8 +76,10 @@ def describe_hflash_run(run, source):
         run.update(note='The MPC model stays fixed at its initial operating point. The controller uses subsequent instrument readings.',
                    note_zh='MPC 使用初始工作点的固定模型，根据后续仪表读数调整操作。')
     elif cid == 'rl':
-        run.update(note=f"Recorded closed-loop episode from {source['suite']}. The policy outputs increments for the exposed manipulated variables.",
-                   note_zh=f"回放 {source['suite']} 的一次闭环仿真，模型输出仿真接口所开放的操纵量增量。")
+        suite_raw = source.get('suite') or 'AIOGym Bench'
+        suite_en, suite_zh = SUITE_LABELS.get(suite_raw, (suite_raw, suite_raw))
+        run.update(note=f"Recorded closed-loop episode ({suite_en}). The policy outputs increments for the exposed manipulated variables.",
+                   note_zh=f"回放 {suite_zh} 的一次闭环仿真，模型输出仿真接口所开放的操纵量增量。")
     elif cid == 'hold':
         run.update(note='All manipulated variables are held. The score uses the recorded replay loss and the original frozen anchors.',
                    note_zh='保持操纵量不变。分数按本次回放代价和原冻结基准计算。')

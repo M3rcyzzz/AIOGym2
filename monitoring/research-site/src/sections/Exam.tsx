@@ -430,7 +430,7 @@ function Curve({ c }: { c: ScoreCurve }) {
 }
 
 function Table({ t }: { t: ExamTable }) {
-  const { tr, pick } = useLang()
+  const { tr, pick, lang } = useLang()
   const note = brief(pick(t, "note"))
   return (
     <div className="rounded-[10px] border bg-card px-4 py-3">
@@ -445,12 +445,15 @@ function Table({ t }: { t: ExamTable }) {
             </tr>
           </thead>
           <tbody>
-            {t.rows.map((r, i) => (
-              <tr key={i} className="border-t align-top">
-                <td className="py-1.5 pr-2">{pick(r, "name")}</td>
-                {r.v.map((x, j) => <td key={j} className="num px-1 py-1.5 text-right whitespace-nowrap">{x}</td>)}
-              </tr>
-            ))}
+            {t.rows.map((r, i) => {
+              const cells = lang === "zh" && r.v_zh ? r.v_zh : r.v
+              return (
+                <tr key={i} className="border-t align-top">
+                  <td className="py-1.5 pr-2">{pick(r, "name")}</td>
+                  {cells.map((x, j) => <td key={j} className="num px-1 py-1.5 text-right whitespace-nowrap">{x}</td>)}
+                </tr>
+              )
+            })}
           </tbody>
         </table>
       </div>
