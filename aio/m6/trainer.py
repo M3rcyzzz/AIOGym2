@@ -51,8 +51,11 @@ from hflash.core.types import L_FAIL, ProcessBatch, SimState
 from hflash.protocol.obs import permute_action
 from monitoring.train_status import _extract_unit_losses_payload
 
-_MUON_EXCLUDE = ("mu_head", "log_std_head", "cv_proj", "mv_proj", "role_emb", "role_cv", "role_mv", "gru")
-_READOUT_PFX = ("mu_head", "log_std_head")
+_MUON_EXCLUDE = ("mu_head.3.", "log_std_head.", "cv_proj", "mv_proj", "role_emb", "role_cv", "role_mv")
+_READOUT_MU_PFX = ("mu_head.3.",)
+_READOUT_LS_PFX = ("log_std_head.",)
+_ROUTING_MUON_TOKENS = ("edge_pipe.edge_proj.", "edge_pipe.axial_", "edge_pipe.pipe_edge_kern.", "edge_pipe.pipe_out.", ".edge_to_bias_")
+_ROUTING_ADAM_TOKENS = ("edge_pipe.k_cur.", "edge_pipe.k_dif.", "edge_pipe.decay_logits", "edge_pipe.cv_gate.", ".prior_bias_")
 BLIND_START, BLIND_WEIGHT = 40, 0.5  # Unknown-sign MVs: PRBS + zero action labels for k_sim < 40, 0.5 weight for k_sim >= 40
 _SEQ_KEYS = ("cv_feat", "mv_feat", "pair_prior", "cv_mask", "mv_mask", "s_sign", "dual_mv")
 
@@ -85,7 +88,8 @@ class M6TrainConfig:
     # Phase 1: Causal Oracle + Edge Physics Aux Heads + Smooth DAgger + MuonAdamW (250M native defaults)
     phase1_iters: int = 500
     phase1_lr: float = 1.5e-4
-    muon_lr_mult: float = 1.5
+    muon_lr_mult: float = 2.0
+    routing_lr_mult: float = 3.0
     lr_warmup_steps: int = 10
     weight_decay: float = 1e-2
     grad_clip: float = 1.0
@@ -103,8 +107,8 @@ class M6TrainConfig:
     update_micro_batch: int = 16
     update_micro_batch_24: int = 8
     update_micro_batch_48: int = 4
-    recent_ring_size: int = 4
-    aux_coef: float = 0.08
+    recent_ring_size: int = 12
+    aux_coef: float = 0.20
     oracle_replan_every: int = 2
     oracle_horizon: int = 80
     exec_noise_std: float = 0.10
@@ -187,11 +191,11 @@ class M6TrainConfig:
 
 
 def phase1_student_prob(step: int) -> float:
-    """Smooth DAgger `p_student`: 0 for 1..10, linear 0->0.75 over 11..60, hold 0.75; 0 every 4th step."""
+    """Smooth DAgger `p_student`: 0 for 1..20 or every 3rd step, linear 0->0.65 over 21..140, hold 0.65."""
     s = int(step)
-    if s <= 10 or (s % 4 == 0):
+    if s <= 20 or (s % 3 == 0):
         return 0.0
-    return (0.75 * float(s - 10) / 50.0) if s <= 60 else 0.75
+    return (0.65 * float(s - 20) / 120.0) if s <= 140 else 0.65
 
 
 def phase1_lr_at(step: int, total_steps: int, base_lr: float, warmup_steps: int = 10, min_ratio: float = 0.15) -> float:
@@ -228,22 +232,47 @@ def build_m6_optimizer(
     aux_heads: Optional[M6AuxPhysicsHeads] = None,
     *,
     lr: float = 1.5e-4,
-    muon_lr_mult: float = 1.5,
+    muon_lr_mult: float = 2.0,
+    routing_lr_mult: float = 3.0,
     weight_decay: float = 1e-2,
 ) -> MuonAdamW:
-    """4-group MuonAdamW covering 100% of trainable params (with exact μP readout width scaling)."""
+    """MuonAdamW covering 100% of trainable params with routing boost & isolated μP readout pools."""
     muon_ps: list[nn.Parameter] = []
+    muon_route_ps: list[nn.Parameter] = []
     adam_wd_ps: list[nn.Parameter] = []
     adam_no_wd_ps: list[nn.Parameter] = []
-    readout_ps: list[nn.Parameter] = []
+    adam_route_wd_ps: list[nn.Parameter] = []
+    adam_route_fanin_wd_ps: list[nn.Parameter] = []
+    adam_route_no_wd_ps: list[nn.Parameter] = []
+    readout_mu_ps: list[nn.Parameter] = []
+    readout_ls_ps: list[nn.Parameter] = []
     seen: set[int] = set()
-    readout_lr_mult = min(1.0, 256.0 / float(policy.cfg.d_ch))
+    ls_lr_mult = min(1.0, 256.0 / float(policy.cfg.d_ch))
+    mu_route_mult = float(muon_lr_mult) * 1.5
+    route_fanin_mult = float(routing_lr_mult) * ls_lr_mult
+
     for name, p in policy.named_parameters():
         if not p.requires_grad or id(p) in seen:
             continue
         seen.add(id(p))
-        if name.startswith(_READOUT_PFX):
-            readout_ps.append(p)
+        if name.startswith(_READOUT_MU_PFX):
+            readout_mu_ps.append(p)
+        elif name.startswith(_READOUT_LS_PFX):
+            readout_ls_ps.append(p)
+        elif any(tok in name for tok in _ROUTING_MUON_TOKENS):
+            if p.ndim == 2 and min(p.shape) >= 16:
+                muon_route_ps.append(p)
+            elif p.ndim >= 2:
+                adam_route_wd_ps.append(p)
+            else:
+                adam_no_wd_ps.append(p)
+        elif any(tok in name for tok in _ROUTING_ADAM_TOKENS):
+            if p.ndim >= 2 and p.shape[-1] == int(policy.cfg.d_ch):
+                adam_route_fanin_wd_ps.append(p)
+            elif p.ndim >= 2:
+                adam_route_wd_ps.append(p)
+            else:
+                adam_route_no_wd_ps.append(p)
         elif p.ndim < 2:
             adam_no_wd_ps.append(p)
         elif p.ndim == 2 and min(p.shape) >= 16 and not name.startswith(_MUON_EXCLUDE):
@@ -258,22 +287,29 @@ def build_m6_optimizer(
             (adam_wd_ps if p.ndim >= 2 else adam_no_wd_ps).append(p)
     groups = [
         dict(params=muon_ps, kind="muon", lr=float(lr) * float(muon_lr_mult), lr_mult=float(muon_lr_mult), weight_decay=float(weight_decay), momentum=0.95),
+        dict(params=muon_route_ps, kind="muon", lr=float(lr) * mu_route_mult, lr_mult=mu_route_mult, weight_decay=float(weight_decay), momentum=0.95),
         dict(params=adam_wd_ps, kind="adamw", lr=float(lr), lr_mult=1.0, weight_decay=float(weight_decay), betas=(0.9, 0.95)),
         dict(params=adam_no_wd_ps, kind="adamw", lr=float(lr), lr_mult=1.0, weight_decay=0.0, betas=(0.9, 0.95)),
-        dict(params=readout_ps, kind="adamw", lr=float(lr) * readout_lr_mult, lr_mult=readout_lr_mult, weight_decay=0.0, betas=(0.9, 0.95)),
+        dict(params=adam_route_wd_ps, kind="adamw", lr=float(lr) * float(routing_lr_mult), lr_mult=float(routing_lr_mult), weight_decay=float(weight_decay), betas=(0.9, 0.95)),
+        dict(params=adam_route_fanin_wd_ps, kind="adamw", lr=float(lr) * route_fanin_mult, lr_mult=route_fanin_mult, weight_decay=float(weight_decay), betas=(0.9, 0.95)),
+        dict(params=adam_route_no_wd_ps, kind="adamw", lr=float(lr) * float(routing_lr_mult), lr_mult=float(routing_lr_mult), weight_decay=0.0, betas=(0.9, 0.95)),
+        dict(params=readout_mu_ps, kind="adamw", lr=float(lr), lr_mult=1.0, weight_decay=0.0, betas=(0.9, 0.95), is_readout=True),
+        dict(params=readout_ls_ps, kind="adamw", lr=float(lr) * ls_lr_mult, lr_mult=ls_lr_mult, weight_decay=0.0, betas=(0.9, 0.95), is_readout=True),
     ]
     return MuonAdamW([g for g in groups if g["params"]], lr=float(lr))
 
 
 def build_phase2_optimizer(policy: M6Policy, *, lr: float = 3e-5, weight_decay: float = 1e-2) -> torch.optim.AdamW:
     """Decoupled AdamW for Phase 2 PPO fine-tuning (zero weight decay on readout & 1D, exact μP readout scaling)."""
-    wd_ps, no_wd_ps, readout_ps = [], [], []
-    readout_lr_mult = min(1.0, 256.0 / float(policy.cfg.d_ch))
+    wd_ps, no_wd_ps, readout_mu_ps, readout_ls_ps = [], [], [], []
+    ls_lr_mult = min(1.0, 256.0 / float(policy.cfg.d_ch))
     for name, p in policy.named_parameters():
         if not p.requires_grad:
             continue
-        if name.startswith(_READOUT_PFX):
-            readout_ps.append(p)
+        if name.startswith(_READOUT_MU_PFX):
+            readout_mu_ps.append(p)
+        elif name.startswith(_READOUT_LS_PFX):
+            readout_ls_ps.append(p)
         elif p.ndim < 2:
             no_wd_ps.append(p)
         else:
@@ -281,21 +317,29 @@ def build_phase2_optimizer(policy: M6Policy, *, lr: float = 3e-5, weight_decay: 
     groups = [
         dict(params=wd_ps, lr=float(lr), lr_mult=1.0, weight_decay=float(weight_decay)),
         dict(params=no_wd_ps, lr=float(lr), lr_mult=1.0, weight_decay=0.0),
-        dict(params=readout_ps, lr=float(lr) * readout_lr_mult, lr_mult=readout_lr_mult, weight_decay=0.0),
+        dict(params=readout_mu_ps, lr=float(lr), lr_mult=1.0, weight_decay=0.0, is_readout=True),
+        dict(params=readout_ls_ps, lr=float(lr) * ls_lr_mult, lr_mult=ls_lr_mult, weight_decay=0.0, is_readout=True),
     ]
     return torch.optim.AdamW([g for g in groups if g["params"]], lr=float(lr), betas=(0.9, 0.99))
 
 
 def _clip_m6_grads(opt: torch.optim.Optimizer, clip: float) -> float:
-    """Clip gradients (separate Muon vs AdamW norms for `MuonAdamW`)."""
+    """Clip gradients independently across Muon, non-readout AdamW trunk, and readout pools."""
     if isinstance(opt, MuonAdamW):
         mu = [p for g in opt.param_groups if g.get("kind") == "muon" for p in g["params"] if p.grad is not None]
-        ad = [p for g in opt.param_groups if g.get("kind") != "muon" for p in g["params"] if p.grad is not None]
+        ad_tr = [p for g in opt.param_groups if g.get("kind") != "muon" and not g.get("is_readout") for p in g["params"] if p.grad is not None]
+        ad_ro = [p for g in opt.param_groups if g.get("kind") != "muon" and g.get("is_readout") for p in g["params"] if p.grad is not None]
         gm = float(torch.nn.utils.clip_grad_norm_(mu, float(clip)).item()) if mu else 0.0
-        ga = float(torch.nn.utils.clip_grad_norm_(ad, float(clip)).item()) if ad else 0.0
-        return math.hypot(gm, ga)
-    ps = [p for g in opt.param_groups for p in g["params"] if p.grad is not None]
-    return float(torch.nn.utils.clip_grad_norm_(ps, float(clip)).item()) if ps else 0.0
+        gt = float(torch.nn.utils.clip_grad_norm_(ad_tr, float(clip)).item()) if ad_tr else 0.0
+        gr = float(torch.nn.utils.clip_grad_norm_(ad_ro, float(clip)).item()) if ad_ro else 0.0
+        return math.sqrt(gm * gm + gt * gt + gr * gr)
+    ad_tr = [p for g in opt.param_groups if not g.get("is_readout") for p in g["params"] if p.grad is not None]
+    ad_ro = [p for g in opt.param_groups if g.get("is_readout") for p in g["params"] if p.grad is not None]
+    if ad_ro:
+        gt = float(torch.nn.utils.clip_grad_norm_(ad_tr, float(clip)).item()) if ad_tr else 0.0
+        gr = float(torch.nn.utils.clip_grad_norm_(ad_ro, float(clip)).item()) if ad_ro else 0.0
+        return math.hypot(gt, gr)
+    return float(torch.nn.utils.clip_grad_norm_(ad_tr, float(clip)).item()) if ad_tr else 0.0
 
 
 def phase2_ema_tau(ema_tau: float, updates_per_iter: int) -> float:
@@ -535,7 +579,8 @@ class M6Trainer:
         if self.phase == "phase1":
             self.optimizer: torch.optim.Optimizer = build_m6_optimizer(
                 self.policy, self.aux_heads, lr=float(cfg.phase1_lr),
-                muon_lr_mult=float(cfg.muon_lr_mult), weight_decay=float(cfg.weight_decay),
+                muon_lr_mult=float(cfg.muon_lr_mult), routing_lr_mult=float(cfg.routing_lr_mult),
+                weight_decay=float(cfg.weight_decay),
             )
         else:
             self.enter_phase2()
@@ -663,6 +708,7 @@ class M6Trainer:
         gen = torch.Generator(device="cpu").manual_seed(((int(cfg.seed) * 1000003) ^ (int(step_idx) * 7919) ^ 0x6D61696E) & 0x7FFFFFFF)
         is_stu_u = torch.zeros(B, device=dev, dtype=torch.bool) if p_student <= 0.0 else (torch.rand(B, generator=gen) < float(p_student)).to(dev)
         need_stu = bool(is_stu_u.any().item())
+        stu_blind_prbs_u = (torch.rand(B, generator=gen) < 0.5).to(dev) if (unpaired and need_stu) else torch.zeros(B, device=dev, dtype=torch.bool)
 
         oracle = AdaptiveCausalOracleM2(horizon=int(cfg.oracle_horizon), replan_every=int(cfg.oracle_replan_every), fast_linear_kernels=True)
         oracle.reset(batch)
@@ -765,7 +811,16 @@ class M6Trainer:
             else:
                 a_orc = a_o_pub
 
-            exec_t = torch.where(is_stu_u[:, None], a_stu, a_orc) * alive_pre[:, None].float()
+            if unpaired and k_sim < BLIND_START and need_stu:
+                b_noise = torch.randn((B, M), generator=gen, dtype=torch.float32).to(dev)
+                _, a_stu_probe = compute_public_write_auth_and_clip(
+                    obs_t, (a_stu + 0.22 * b_noise).clamp(-1.0, 1.0), device=dev, unbatched=False, use_fp64=fp64
+                )
+                a_stu_exec = torch.where(stu_blind_prbs_u[:, None], a_orc, a_stu_probe)
+            else:
+                a_stu_exec = a_stu
+
+            exec_t = torch.where(is_stu_u[:, None], a_stu_exec, a_orc) * alive_pre[:, None].float()
             obs_tr, prev_yt = obs_tr.with_prev_act(exec_t), state.yt.clone()
             state, out_t = hflash_step(batch, state, exec_t.to(sim_dev, batch.dtype), k_sim, guard_mode=cfg.guard_mode, calm=bool(tkt.quiet), unpermute=True)
             ct, evt = _step_cost(out_t, dev)
@@ -806,7 +861,8 @@ class M6Trainer:
         )
         traj: dict[str, Any] = {k: torch.stack(v, dim=1).detach().cpu() for k, v in seq_buf.items()}
         traj.update({
-            "pre_steps": int(pre), "dir_known": art3_bm.detach().cpu(), "oracle_a_can": torch.stack(ora_l, dim=1).detach().cpu(),
+            "pre_steps": int(pre), "dir_known": art3_bm.detach().cpu(), "outer_pi_bm": outer_pi_bm.detach().cpu(),
+            "oracle_a_can": torch.stack(ora_l, dim=1).detach().cpu(),
             "action_mask": act_mask.detach().cpu(), "alive_ctrl": alive_c.detach().cpu(),
             "has_linear": (has_lin if has_lin is not None else torch.ones(B)).detach().cpu(),
             "aux_targets": {**{k: torch.stack(v, dim=1).half().cpu() for k, v in aux_buf.items()}, "a_fut": torch.stack(fut_l, dim=1).half().cpu()},
@@ -877,9 +933,11 @@ class M6Trainer:
                 else:
                     l_pi = l_z = l_rail = torch.zeros((), device=dev, dtype=torch.float32)
 
+                outer_pi = traj.get("outer_pi_bm")
+                mm_aux = mm[:, pre:] * (~outer_pi[sl].to(dev, non_blocking=True)[:, None, :]).float() if outer_pi is not None else mm[:, pre:]
                 l_aux, ad = compute_aux_physics_loss(
                     ap, aux_t,
-                    {"alive": alive_c, "cv_mask": cm[:, pre:], "mv_mask": mm[:, pre:],
+                    {"alive": alive_c, "cv_mask": cm[:, pre:], "mv_mask": mm_aux,
                      "t_rel": torch.arange(pre, pre + int(a_can.shape[1]), device=dev, dtype=torch.long),
                      "is_unpub": ~(pair_pr[:, pre:, :, :, 1] > 0.5), "has_linear": hlin, "plan_mask": am},
                     plan_coef=0.8,

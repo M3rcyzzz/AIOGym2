@@ -42,6 +42,7 @@ from aio.m6.trainer import (
     BLIND_WEIGHT,
     M6TrainConfig,
     M6Trainer,
+    _clip_m6_grads,
     _compute_rloo_returns_and_advantages,
     _expand_obs_tracker,
     build_m6_optimizer,
@@ -109,8 +110,10 @@ def test_m6_cli_flagship_preset_and_explicit_overrides() -> None:
     assert cfg.phase2_iters == 160 and cfg_default.phase2_iters == 160
     assert cfg.planned_total_steps == 660 and cfg_default.planned_total_steps == 660
     assert math.isclose(cfg.phase1_lr, 1.5e-4, rel_tol=1e-9)
-    assert math.isclose(cfg.muon_lr_mult, 1.5, rel_tol=1e-9)
-    assert math.isclose(cfg.aux_coef, 0.08, rel_tol=1e-9)
+    assert math.isclose(cfg.muon_lr_mult, 2.0, rel_tol=1e-9)
+    assert math.isclose(cfg.routing_lr_mult, 3.0, rel_tol=1e-9)
+    assert math.isclose(cfg.aux_coef, 0.20, rel_tol=1e-9)
+    assert cfg.recent_ring_size == 12 and cfg_default.recent_ring_size == 12
     assert cfg.lr_warmup_steps == 10
     assert math.isclose(cfg.phase2_lr, 2e-5, rel_tol=1e-9)
     assert cfg.phase1_batch_size == 64
@@ -159,6 +162,7 @@ def test_m6_cli_flagship_preset_and_explicit_overrides() -> None:
             "--phase1-iters", "50",
             "--phase1-lr", "2.5e-4",
             "--muon-lr-mult", "3.5",
+            "--routing-lr-mult", "4.0",
             "--aux-coef", "0.25",
             "--phase2-iters", "40",
             "--phase2-lr", "3e-5",
@@ -181,6 +185,7 @@ def test_m6_cli_flagship_preset_and_explicit_overrides() -> None:
     assert cfg_ov.phase1_iters == 50
     assert math.isclose(cfg_ov.phase1_lr, 2.5e-4, rel_tol=1e-9)
     assert math.isclose(cfg_ov.muon_lr_mult, 3.5, rel_tol=1e-9)
+    assert math.isclose(cfg_ov.routing_lr_mult, 4.0, rel_tol=1e-9)
     assert math.isclose(cfg_ov.aux_coef, 0.25, rel_tol=1e-9)
     assert cfg_ov.phase2_iters == 40
     assert math.isclose(cfg_ov.phase2_lr, 3e-5, rel_tol=1e-9)
@@ -195,7 +200,7 @@ def test_m6_cli_flagship_preset_and_explicit_overrides() -> None:
 
 
 # ==============================================================================
-# 2. `build_m6_optimizer` 4-Group MuonAdamW & μP Readout Partitioning
+# 2. `build_m6_optimizer` Muon/Routing/μP Readout Partitioning & Separate Clip Pool
 # ==============================================================================
 @pytest.mark.parametrize("size_name", ["small", "flagship"])
 def test_build_m6_optimizer_four_disjoint_groups_and_up_readout_scaling(size_name: str) -> None:
@@ -205,84 +210,113 @@ def test_build_m6_optimizer_four_disjoint_groups_and_up_readout_scaling(size_nam
         aux = M6AuxPhysicsHeads(cfg.d_ch, cfg.d_edge)
 
     base_lr = 1.5e-4
-    muon_mult = 1.5
-    exp_readout_mult = min(1.0, 256.0 / float(cfg.d_ch))
+    muon_mult = 2.0
+    route_mult = 3.0
+    exp_ls_mult = min(1.0, 256.0 / float(cfg.d_ch))
 
-    opt = build_m6_optimizer(pol, aux, lr=base_lr, muon_lr_mult=muon_mult, weight_decay=1e-2)
+    opt = build_m6_optimizer(pol, aux, lr=base_lr, muon_lr_mult=muon_mult, routing_lr_mult=route_mult, weight_decay=1e-2)
     assert isinstance(opt, MuonAdamW)
-    assert len(opt.param_groups) == 4
 
-    g_muon, g_adam_wd, g_adam_nowd, g_readout = opt.param_groups
-    assert g_muon["kind"] == "muon"
-    assert g_muon["lr"] == pytest.approx(base_lr * muon_mult)
-    assert g_muon["lr_mult"] == pytest.approx(muon_mult)
-    assert g_muon["weight_decay"] == pytest.approx(1e-2)
-
-    assert g_adam_wd["kind"] == "adamw" and g_adam_wd["weight_decay"] == pytest.approx(1e-2)
-    assert g_adam_wd["lr_mult"] == pytest.approx(1.0)
-    assert g_adam_nowd["kind"] == "adamw" and g_adam_nowd["weight_decay"] == pytest.approx(0.0)
-    assert g_adam_nowd["lr_mult"] == pytest.approx(1.0)
-
-    assert g_readout["kind"] == "adamw" and g_readout["weight_decay"] == pytest.approx(0.0)
-    assert g_readout["lr_mult"] == pytest.approx(exp_readout_mult)
-    assert g_readout["lr"] == pytest.approx(base_lr * exp_readout_mult)
-    if size_name == "flagship":
-        assert g_readout["lr_mult"] == pytest.approx(256.0 / float(cfg.d_ch))
-
-    # Disjointness & 100% coverage of trainable parameters across all 4 groups
+    # Disjointness & 100% coverage of trainable parameters across all groups
     id_sets = [{id(p) for p in g["params"]} for g in opt.param_groups]
-    ids_muon, ids_awd, ids_anowd, ids_readout = id_sets
     for i in range(len(id_sets)):
         for j in range(i + 1, len(id_sets)):
             assert id_sets[i].isdisjoint(id_sets[j])
 
     all_trainable = {id(p) for p in list(pol.parameters()) + list(aux.parameters()) if p.requires_grad}
-    assert (ids_muon | ids_awd | ids_anowd | ids_readout) == all_trainable
+    assert set().union(*id_sets) == all_trainable
 
-    # ZERO aux params, ZERO 1D params, ZERO readout/proj/role/gru params in Muon!
+    group_by_pid = {id(p): g for g in opt.param_groups for p in g["params"]}
     aux_ids = {id(p) for p in aux.parameters()}
-    assert ids_muon.isdisjoint(aux_ids)
-    assert ids_readout.isdisjoint(aux_ids)
-    for name, p in pol.named_parameters():
-        if id(p) in ids_muon:
-            assert p.ndim == 2 and min(p.shape) >= 16
-            assert not name.startswith(("mu_head", "log_std_head", "cv_proj", "mv_proj", "role", "gru"))
-        if name.startswith(("mu_head", "log_std_head")):
-            assert id(p) in ids_readout, f"Readout param {name} must be in dedicated μP readout group"
-        elif p.ndim < 2:
-            assert id(p) in ids_anowd, f"1D param {name} must be in AdamW wd=0 group"
-    for p in aux.parameters():
-        assert id(p) in (ids_awd if p.ndim >= 2 else ids_anowd)
+    muon_ids = {id(p) for g in opt.param_groups if g.get("kind") == "muon" for p in g["params"]}
+    readout_ids = {id(p) for g in opt.param_groups if g.get("is_readout") for p in g["params"]}
+    assert muon_ids.isdisjoint(aux_ids)
+    assert readout_ids.isdisjoint(aux_ids)
 
-    # Phase 2 AdamW optimizer MUST apply the same exact μP readout width scaling and 100% coverage
+    # Verify GRU + gru_out + mu_head.0.weight are in Muon; gru.bias_* in adam_no_wd;
+    # routing matrices/scalars get boosted LR; ONLY mu_head.3.* & log_std_head.* are in readout!
+    for name, p in pol.named_parameters():
+        g = group_by_pid[id(p)]
+        if name in ("gru.weight_ih_l0", "gru.weight_hh_l0", "gru_out.weight", "mu_head.0.weight"):
+            assert g["kind"] == "muon" and g["lr_mult"] == pytest.approx(muon_mult), f"{name} expected trunk muon"
+        elif name.startswith("gru.bias_"):
+            assert g["kind"] == "adamw" and g["weight_decay"] == 0.0 and not g.get("is_readout")
+        elif name.startswith("mu_head.3."):
+            assert g["kind"] == "adamw" and g.get("is_readout") is True
+            assert g["lr_mult"] == pytest.approx(1.0) and g["weight_decay"] == 0.0
+        elif name.startswith("log_std_head."):
+            assert g["kind"] == "adamw" and g.get("is_readout") is True
+            assert g["lr_mult"] == pytest.approx(exp_ls_mult) and g["weight_decay"] == 0.0
+        elif name.startswith(("edge_pipe.k_cur.", "edge_pipe.k_dif.", "edge_pipe.decay_logits", "edge_pipe.cv_gate.")) or ".prior_bias_" in name:
+            exp_rm = route_mult * exp_ls_mult if (p.ndim >= 2 and p.shape[-1] == cfg.d_ch) else route_mult
+            assert g["kind"] == "adamw" and g["lr_mult"] == pytest.approx(exp_rm), f"{name} expected routing adamw"
+        elif name.startswith(("edge_pipe.edge_proj.", "edge_pipe.axial_", "edge_pipe.pipe_edge_kern.", "edge_pipe.pipe_out.")) or ".edge_to_bias_" in name:
+            if p.ndim == 2 and min(p.shape) >= 16:
+                assert g["kind"] == "muon" and g["lr_mult"] == pytest.approx(muon_mult * 1.5), f"{name} expected routing muon"
+            elif p.ndim >= 2:
+                assert g["kind"] == "adamw" and g["lr_mult"] == pytest.approx(route_mult)
+            else:
+                assert g["kind"] == "adamw" and g["lr_mult"] == pytest.approx(1.0) and g["weight_decay"] == 0.0
+        elif name.startswith(("cv_proj", "mv_proj", "role_cv", "role_mv")):
+            assert g["kind"] == "adamw" and not g.get("is_readout")
+        if g["kind"] == "muon":
+            assert p.ndim == 2 and min(p.shape) >= 16
+        assert g["lr"] == pytest.approx(base_lr * g["lr_mult"])
+
+    for p in aux.parameters():
+        g = group_by_pid[id(p)]
+        assert g["kind"] == "adamw" and not g.get("is_readout")
+        assert g["weight_decay"] == pytest.approx(1e-2 if p.ndim >= 2 else 0.0)
+
+    # Separate readout grad-clip pool test on real CPU tensors: huge readout grad MUST NOT clip trunk AdamW!
+    if size_name == "small":
+        for p in list(pol.parameters()) + list(aux.parameters()):
+            p.grad = None
+        pol.cv_proj.weight.grad = torch.full_like(pol.cv_proj.weight, 0.001)
+        pol.edge_pipe.decay_logits.grad = torch.full_like(pol.edge_pipe.decay_logits, 0.01)
+        pol.mu_head[3].weight.grad = torch.full_like(pol.mu_head[3].weight, 1.0)  # norm = 16.0 >> clip=1.0!
+        cv_norm_before = float(pol.cv_proj.weight.grad.norm().item())
+        dec_norm_before = float(pol.edge_pipe.decay_logits.grad.norm().item())
+        assert cv_norm_before < 0.2 and dec_norm_before < 0.2
+        gn = _clip_m6_grads(opt, clip=1.0)
+        assert gn > 10.0
+        assert float(pol.cv_proj.weight.grad.norm().item()) == pytest.approx(cv_norm_before, rel=1e-6)
+        assert float(pol.edge_pipe.decay_logits.grad.norm().item()) == pytest.approx(dec_norm_before, rel=1e-6)
+        assert float(pol.mu_head[3].weight.grad.norm().item()) == pytest.approx(1.0, rel=1e-5)
+
+    # Phase 2 AdamW optimizer MUST keep exact μP readout width scaling and 100% coverage
     p2_lr = 2e-5
     opt_p2 = build_phase2_optimizer(pol, lr=p2_lr, weight_decay=1e-2)
-    assert len(opt_p2.param_groups) == 3
-    p2_wd, p2_nowd, p2_readout = opt_p2.param_groups
-    assert p2_readout["weight_decay"] == pytest.approx(0.0)
-    assert p2_readout["lr_mult"] == pytest.approx(exp_readout_mult)
-    assert p2_readout["lr"] == pytest.approx(p2_lr * exp_readout_mult)
+    assert len(opt_p2.param_groups) == 4
     p2_sets = [{id(p) for p in g["params"]} for g in opt_p2.param_groups]
-    assert p2_sets[0].isdisjoint(p2_sets[1]) and p2_sets[0].isdisjoint(p2_sets[2]) and p2_sets[1].isdisjoint(p2_sets[2])
-    assert (p2_sets[0] | p2_sets[1] | p2_sets[2]) == {id(p) for p in pol.parameters() if p.requires_grad}
+    for i in range(len(p2_sets)):
+        for j in range(i + 1, len(p2_sets)):
+            assert p2_sets[i].isdisjoint(p2_sets[j])
+    assert set().union(*p2_sets) == {id(p) for p in pol.parameters() if p.requires_grad}
+    p2_by_pid = {id(p): g for g in opt_p2.param_groups for p in g["params"]}
     for name, p in pol.named_parameters():
-        if name.startswith(("mu_head", "log_std_head")):
-            assert id(p) in p2_sets[2]
+        g = p2_by_pid[id(p)]
+        if name.startswith("mu_head.3."):
+            assert g.get("is_readout") is True and g["lr_mult"] == pytest.approx(1.0) and g["weight_decay"] == 0.0
+        elif name.startswith("log_std_head."):
+            assert g.get("is_readout") is True and g["lr_mult"] == pytest.approx(exp_ls_mult) and g["weight_decay"] == 0.0
+        assert g["lr"] == pytest.approx(p2_lr * g["lr_mult"])
 
 
 # ==============================================================================
 # 3. Smooth DAgger Schedule, RLOO Math & Phase 1 Art. 3 / Outer-PI Mask Gates
 # ==============================================================================
 def test_smooth_dagger_schedule_and_rloo_math() -> None:
-    for s in range(1, 11):
+    for s in range(1, 21):
         assert phase1_student_prob(s) == 0.0
-    assert math.isclose(phase1_student_prob(11), 0.75 * 1.0 / 50.0, rel_tol=1e-9)
-    assert phase1_student_prob(12) == 0.0  # every 4th step forces fresh pure Oracle
-    assert math.isclose(phase1_student_prob(35), 0.75 * 25.0 / 50.0, rel_tol=1e-9)
-    assert math.isclose(phase1_student_prob(61), 0.75, rel_tol=1e-9)
-    assert phase1_student_prob(64) == 0.0
-    assert math.isclose(phase1_student_prob(199), 0.75, rel_tol=1e-9)
-    assert phase1_student_prob(200) == 0.0
+    assert phase1_student_prob(21) == 0.0  # every 3rd step forces fresh pure Oracle
+    assert math.isclose(phase1_student_prob(22), 0.65 * 2.0 / 120.0, rel_tol=1e-9)
+    assert phase1_student_prob(24) == 0.0
+    assert math.isclose(phase1_student_prob(80), 0.65 * 60.0 / 120.0, rel_tol=1e-9)
+    assert math.isclose(phase1_student_prob(140), 0.65, rel_tol=1e-9)
+    assert phase1_student_prob(141) == 0.0
+    assert math.isclose(phase1_student_prob(199), 0.65, rel_tol=1e-9)
+    assert phase1_student_prob(201) == 0.0
 
     # RLOO advantages: exact LOO baseline, zero-spread zeroing, dead masking, [-5, 5] clipping
     # Unit 0: 2 forks with different costs; Unit 1: 2 identical forks (zero spread -> adv == 0)
@@ -397,7 +431,134 @@ def test_phase1_art3_blind_and_outer_pi_sp_mask_gates(tmp_path: Path) -> None:
         batch_builder=_build_outer_pi_batch,
     )
     traj_w, _ = trainer_w.phase1_collect(1, p_student=0.0)
+    assert torch.equal(traj_w["outer_pi_bm"], opi_mask)
     assert not bool(traj_w["action_mask"][opi_mask[:, None, :].expand_as(traj_w["action_mask"])].any().item())
+
+    # Verify outer_pi_sp MVs contribute ZERO gradient and ZERO units to l_sgn / unpub_sgn_acc in phase1_update!
+    # First on `all_sp`: ALL active MVs are outer_pi_sp -> mm_aux == 0 everywhere -> l_sgn == 0, unpub_sgn_acc is nan, grad == 0!
+    from aio.m6.model import compute_aux_physics_loss
+    pre_w = int(traj_w["pre_steps"])
+    seq_in = tuple(traj_w[k] for k in ("cv_feat", "mv_feat", "pair_prior", "cv_mask", "mv_mask", "s_sign", "dual_mv"))
+    out_w = trainer_w.policy.forward_seq(*seq_in, state=None, return_features=True)
+    e_cm_all = out_w["e_cm_phys"][:, pre_w:].detach().clone().requires_grad_(True)
+    ap_w = trainer_w.aux_heads(out_w["h_cv"][:, pre_w:], out_w["h_mv_phys"][:, pre_w:], e_cm_all)
+    aux_t_w = {k: v.float() for k, v in traj_w["aux_targets"].items()}
+    mm_aux_w = traj_w["mv_mask"][:, pre_w:] * (~traj_w["outer_pi_bm"][:, None, :]).float()
+    assert float(mm_aux_w.abs().max().item()) == 0.0, "all_sp active MVs are all outer_pi_sp"
+    l_aux_w, ad_w = compute_aux_physics_loss(
+        ap_w, aux_t_w,
+        {"alive": traj_w["alive_ctrl"], "cv_mask": traj_w["cv_mask"][:, pre_w:], "mv_mask": mm_aux_w,
+         "t_rel": torch.arange(pre_w, pre_w + int(out_w["a_can"][:, pre_w:].shape[1]), dtype=torch.long),
+         "is_unpub": torch.ones_like(aux_t_w["keff"], dtype=torch.bool),
+         "has_linear": traj_w["has_linear"], "plan_mask": traj_w["action_mask"]},
+        plan_coef=0.8,
+    )
+    l_aux_w.backward()
+    assert ad_w["l_sgn"] == 0.0 and math.isnan(ad_w["unpub_sgn_acc"])
+    assert e_cm_all.grad is not None and float(e_cm_all.grad.abs().max().item()) == 0.0
+    trainer_w.recent_ring.clear()
+    trainer_w.recent_ring.append(traj_w)
+    assert trainer_w.phase1_update(lr_now=0.0)["aux_sign_acc"] is None
+
+    # Second on `mixed_direct_sp` (4 units): active direct MVs get >0 grad while active outer_pi_sp MVs get strictly 0 grad & 0 units!
+    def _build_mixed_sp_batch(tkt: SearchTicket, *, steps: int, device: Any) -> tuple[Any, Any, dict[str, Any]]:
+        base = PR.build(4, seed=tkt.env_seed, dims=(12, 5, 2, 2), family="standard_v2", permute_slots=True)
+        wo = compile_work_order(
+            base,
+            WorkOrderRecipe(
+                wiring_modes=("mixed_direct_sp",),
+                period_ticks_choices=(1,),
+                delay_ticks_choices=(0,),
+                in_flight_policies=("ordered_pipelined",),
+                auth_event_prob=0.0,
+                plan_steps=steps,
+            ),
+            seed=tkt.wo_seed,
+        )
+        return wo.batch, wo.initial_state, {"wired": True}
+
+    tkt_mw = _fast_linear_ticket(3, prior_mode="none", use_work_order=True, prehistory_steps=0, batch_size=4)
+    tr_mw = M6Trainer(cfg, ticket_sampler=lambda _idx, _tc: tkt_mw, batch_builder=_build_mixed_sp_batch)
+    traj_mw, _ = tr_mw.phase1_collect(1, p_student=0.0)
+    opi_mw = traj_mw["outer_pi_bm"]
+    mm_mw = traj_mw["mv_mask"] > 0.5
+    active_opi = opi_mw[:, None, :] & mm_mw
+    active_dir = (~opi_mw[:, None, :]) & mm_mw
+    assert bool(active_opi.any().item()) and bool(active_dir.any().item())
+    seq_mw = tuple(traj_mw[k] for k in ("cv_feat", "mv_feat", "pair_prior", "cv_mask", "mv_mask", "s_sign", "dual_mv"))
+    out_mw = tr_mw.policy.forward_seq(*seq_mw, state=None, return_features=True)
+    e_mw = out_mw["e_cm_phys"].detach().clone().requires_grad_(True)
+    ap_mw = tr_mw.aux_heads(out_mw["h_cv"], out_mw["h_mv_phys"], e_mw)
+    aux_t_mw = {k: v.float() for k, v in traj_mw["aux_targets"].items()}
+    mm_aux_mw = traj_mw["mv_mask"] * (~opi_mw[:, None, :]).float()
+    l_aux_mw, ad_base = compute_aux_physics_loss(
+        ap_mw, aux_t_mw,
+        {"alive": traj_mw["alive_ctrl"], "cv_mask": traj_mw["cv_mask"], "mv_mask": mm_aux_mw,
+         "t_rel": torch.arange(int(out_mw["a_can"].shape[1]), dtype=torch.long),
+         "is_unpub": torch.ones_like(aux_t_mw["keff"], dtype=torch.bool),
+         "has_linear": traj_mw["has_linear"], "plan_mask": traj_mw["action_mask"]},
+        plan_coef=0.8,
+    )
+    l_aux_mw.backward()
+    assert e_mw.grad is not None
+    opi_exp = opi_mw[:, None, None, :, None].expand_as(e_mw.grad)
+    assert float(e_mw.grad[opi_exp].abs().max().item()) == 0.0, "outer_pi_sp MVs MUST receive ZERO aux grad"
+    assert float(e_mw.grad[~opi_exp].abs().max().item()) > 0.0, "direct MVs MUST receive non-zero aux grad"
+
+    # Flipping keff on outer_pi_sp MVs MUST leave l_sgn & unpub_sgn_acc invariant, and opi-only unpub MUST count 0 units!
+    _, ad_opi_only = compute_aux_physics_loss(
+        ap_mw, aux_t_mw,
+        {"alive": traj_mw["alive_ctrl"], "cv_mask": traj_mw["cv_mask"], "mv_mask": mm_aux_mw,
+         "t_rel": torch.arange(int(out_mw["a_can"].shape[1]), dtype=torch.long),
+         "is_unpub": opi_mw[:, None, None, :].expand_as(aux_t_mw["keff"]),
+         "has_linear": traj_mw["has_linear"], "plan_mask": traj_mw["action_mask"]},
+        plan_coef=0.8,
+    )
+    assert math.isnan(ad_opi_only["unpub_sgn_acc"]), "outer_pi_sp MVs MUST contribute ZERO units to unpub_sgn_acc"
+    aux_t_flip = {**aux_t_mw, "keff": torch.where(opi_mw[:, None, None, :].expand_as(aux_t_mw["keff"]), -aux_t_mw["keff"], aux_t_mw["keff"])}
+    _, ad_flipped = compute_aux_physics_loss(
+        ap_mw, aux_t_flip,
+        {"alive": traj_mw["alive_ctrl"], "cv_mask": traj_mw["cv_mask"], "mv_mask": mm_aux_mw,
+         "t_rel": torch.arange(int(out_mw["a_can"].shape[1]), dtype=torch.long),
+         "is_unpub": torch.ones_like(aux_t_mw["keff"], dtype=torch.bool),
+         "has_linear": traj_mw["has_linear"], "plan_mask": traj_mw["action_mask"]},
+        plan_coef=0.8,
+    )
+    assert ad_flipped["l_sgn"] == pytest.approx(ad_base["l_sgn"], abs=1e-7)
+    assert ad_flipped["unpub_sgn_acc"] == pytest.approx(ad_base["unpub_sgn_acc"], abs=1e-7)
+
+    # C. Blind k < BLIND_START excitation preserved under p_student=1.0 even with a zero-output symmetric policy!
+    cfg_exc = M6TrainConfig(
+        size="small", out_dir=str(tmp_path / "m6_blind_exc"), seed=6019, device="cpu", bf16=False,
+        phase1_iters=1, phase2_iters=0, stage="phase1", phase1_batch_size=8,
+        episode_steps=16, max_prehistory=0, updates_per_iter=1, update_micro_batch=8,
+        oracle_horizon=32, eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+    )
+    tr_exc = M6Trainer(
+        cfg_exc,
+        ticket_sampler=lambda idx, _tc: _fast_linear_ticket(idx, prior_mode="none", prehistory_steps=0, batch_size=8),
+    )
+    with torch.no_grad():
+        tr_exc.policy.mu_head[3].weight.zero_()
+        tr_exc.policy.mu_head[3].bias.zero_()
+    import aio.m6.trainer as m6_tr_mod
+    exec_actions: list[torch.Tensor] = []
+    orig_hstep = m6_tr_mod.hflash_step
+
+    def _rec_step(b: Any, st: Any, a: torch.Tensor, k: int, **kw: Any) -> tuple[Any, Any]:
+        exec_actions.append(a.detach().clone())
+        return orig_hstep(b, st, a, k, **kw)
+
+    m6_tr_mod.hflash_step = _rec_step
+    try:
+        tr_exc.phase1_collect(1, p_student=1.0)
+    finally:
+        m6_tr_mod.hflash_step = orig_hstep
+    act_stack = torch.stack(exec_actions, dim=1)  # (B=8, T=16, M=5)
+    per_unit_std = act_stack.std(dim=(1, 2))
+    assert bool((per_unit_std > 0.05).all().item()), (
+        f"Every blind unit MUST keep strong PRBS/probe excitation for k < 40 under p_student=1.0; got stds={per_unit_std.tolist()}"
+    )
 
 
 # ==============================================================================
@@ -537,8 +698,9 @@ def test_m6_end_to_end_two_phase_resume_deploy_and_train_status(
     assert t3.aux_heads is None and t3.anchor_policy is not None
     assert math.isfinite(res3["last_metrics"]["loss_total"])
     # Phase 2 updates MUST keep the exact μP readout lr_mult relative to base LR
-    p2_ro_mult = min(1.0, 256.0 / float(t3.m6_cfg.d_ch))
-    assert t3.optimizer.param_groups[2]["lr"] == pytest.approx(res3["last_metrics"]["lr"] * p2_ro_mult)
+    p2_ls_mult = min(1.0, 256.0 / float(t3.m6_cfg.d_ch))
+    assert t3.optimizer.param_groups[2]["lr"] == pytest.approx(res3["last_metrics"]["lr"] * 1.0)
+    assert t3.optimizer.param_groups[3]["lr"] == pytest.approx(res3["last_metrics"]["lr"] * p2_ls_mult)
     captured_out = capsys.readouterr().out
     assert "mu=" in captured_out and "ticks=" in captured_out
 
