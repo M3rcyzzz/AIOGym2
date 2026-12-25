@@ -131,6 +131,7 @@ class M6TrainConfig:
     phase2_max_units_48: int = 4
     phase2_max_units_mech: int = 8
     phase2_horizon: int = 192
+    phase2_tail_horizon: int = 0
     phase2_gamma: float = 0.99
     phase2_ent_coef: float = 1e-3
     phase2_std_min: float = 0.04
@@ -161,6 +162,8 @@ class M6TrainConfig:
             raise ValueError(f"Unsupported stage={self.stage!r}")
         if int(self.phase2_groups) < 2 and self.stage in ("all", "phase2") and int(self.phase2_iters) > 0:
             raise ValueError(f"phase2_groups must be >= 2 for LOO RLOO, got {self.phase2_groups}")
+        if int(self.phase2_tail_horizon) < 0:
+            raise ValueError(f"phase2_tail_horizon must be >= 0, got {self.phase2_tail_horizon}")
         if float(self.phase2_std_min) <= 0.0 or float(self.phase2_std_min) >= float(self.phase2_std_max):
             raise ValueError(f"Invalid phase2_std bounds: [{self.phase2_std_min}, {self.phase2_std_max}]")
         if float(self.phase2_outer_pi_kl_mult) < 0.0:
@@ -498,6 +501,20 @@ def _expand_obs_tracker(tr: Optional[M6ObsTracker], G: int) -> Optional[M6ObsTra
         return None
     k = int(G)
     return M6ObsTracker(*(t.repeat_interleave(k, dim=0).contiguous() for t in (tr.prev_y, tr.prev_tgt, tr.prev_u, tr.prev_act, tr.has_prev)))
+
+
+def _cat_m6_states(sts: Sequence[M6State]) -> M6State:
+    s0 = sts[0]
+    return M6State(
+        torch.cat([s.gru_h for s in sts], dim=0), torch.cat([s.prev_h for s in sts], dim=0),
+        torch.cat([s.edge_ema for s in sts], dim=0), torch.cat([s.k_ring for s in sts], dim=0),
+        torch.cat([s.pipe_ring for s in sts], dim=0), torch.cat([s.has_prev for s in sts], dim=0),
+        s0.ptr, s0.filled, s0.step_count,
+        torch.cat([s.t_k_ring for s in sts if s.t_k_ring is not None], dim=0) if s0.t_k_ring is not None else None,
+        torch.cat([s.t_v_ring for s in sts if s.t_v_ring is not None], dim=0) if s0.t_v_ring is not None else None,
+        torch.cat([s.t_filled for s in sts if s.t_filled is not None], dim=0) if s0.t_filled is not None else None,
+        s0.t_ptr,
+    )
 
 
 def _step_cost(out_step: Any, dev: torch.device, extra_dead: Optional[torch.Tensor] = None) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1053,6 +1070,7 @@ class M6Trainer:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         assert self.aux_heads is None and self.anchor_policy is not None
         cfg, dev, G, H = self.cfg, self.device, int(self.cfg.phase2_groups), int(self.cfg.phase2_horizon)
+        tail_H = max(0, int(cfg.phase2_tail_horizon))
         fp64 = dev.type == "cpu"
         was_train = self.policy.training
         self.policy.eval()
@@ -1062,9 +1080,9 @@ class M6Trainer:
         k0 = int(tkt.prehistory_steps)
         tkt_b = SearchTicket(**{**asdict(tkt), "prehistory_steps": 0})
         batch, state, _ = (
-            prefetcher.get(tkt_b, device=dev, steps=k0 + H)
+            prefetcher.get(tkt_b, device=dev, steps=k0 + H + tail_H)
             if (prefetcher is not None and self.batch_builder is build_batch_for_search_ticket)
-            else self.batch_builder(tkt_b, steps=k0 + H, device=dev)
+            else self.batch_builder(tkt_b, steps=k0 + H + tail_H, device=dev)
         )
         t_env_s, t0_r = time.perf_counter() - t0, time.perf_counter()
         sim_dev, B_u, C, M, unpaired = batch.device, int(batch.n), int(batch.ncv), int(batch.nmv), (tkt.prior_mode == "none")
@@ -1171,8 +1189,37 @@ class M6Trainer:
             trip_g = trip_g | evt
             ur_l.append(u_raw); lp_l.append(lp_old); am_l.append(act_m); al_l.append(alive_pre); c_l.append(ct); ex_l.append(exec_t)
 
+        tc_l, tal_l = [], []
+        for t_tail in range(tail_H):
+            k_abs = k0 + H + t_tail
+            obs_t = hflash_observe(batch_g, state_g, k_abs, units="normalized", unpaired=unpaired)
+            feats = extract_m6_step_features(_mask_obs_by_prior(obs_t, prior_g, tkt.prior_mode), obs_tr_g, units="normalized", use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev)
+            obs_tr_g = feats[7]
+            alive_t = (~(state_g.fail | state_g.tripped)).to(device=dev, dtype=torch.bool)
+            with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
+                og = self.policy.step(*feats[:7], pol_st_g)
+            pol_st_g = og["state"]
+            a_pub = og["a_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
+            _, clip_t = compute_public_write_auth_and_clip(obs_t, a_pub, device=dev, unbatched=False, use_fp64=fp64)
+            exec_t = clip_t * alive_t[:, None].float()
+            obs_tr_g = obs_tr_g.with_prev_act(exec_t)
+            state_g, os_t = hflash_step(batch_g, state_g, exec_t.to(sim_dev, batch.dtype), k_abs, guard_mode=cfg.guard_mode, calm=bool(tkt.quiet), unpermute=True)
+            ct, evt = _step_cost(os_t, dev, extra_dead=~alive_t)
+            trip_g = trip_g | evt
+            tc_l.append(ct); tal_l.append(alive_t)
+
         costs, alive_seq, act_seq = torch.stack(c_l, dim=1), torch.stack(al_l, dim=1), torch.stack(am_l, dim=1)
-        ret_seq, adv_seq = _compute_rloo_returns_and_advantages(costs, alive_seq, G, float(cfg.phase2_gamma))
+        tail_costs = torch.stack(tc_l, dim=1) if tc_l else None
+        if tail_costs is not None:
+            ret_full, adv_full = _compute_rloo_returns_and_advantages(
+                torch.cat((costs, tail_costs), dim=1), torch.cat((alive_seq, torch.stack(tal_l, dim=1)), dim=1), G, float(cfg.phase2_gamma)
+            )
+            ret_seq, adv_seq = ret_full[:, :H], adv_full[:, :H]
+            ret_h0 = -(costs.float() * (float(cfg.phase2_gamma) ** torch.arange(H, device=dev, dtype=torch.float32))[None, :]).sum(dim=1)
+            tail_rank_flip_rate: Optional[float] = float((ret_h0.reshape(B_u, G).argmax(dim=1) != ret_seq[:, 0].reshape(B_u, G).argmax(dim=1)).float().mean().item())
+        else:
+            ret_seq, adv_seq = _compute_rloo_returns_and_advantages(costs, alive_seq, G, float(cfg.phase2_gamma))
+            tail_rank_flip_rate = None
         ex_g, am_g = torch.stack(ex_l, dim=1).reshape(B_u, G, H, M), act_seq.reshape(B_u, G, H, M)
         am_gf = am_g.float()
         cnt_g = am_gf.sum(dim=1).clamp_min(1.0)
@@ -1210,12 +1257,14 @@ class M6Trainer:
         v_adv = adv_seq[alive_seq]
         return rollout, {
             "domain": str(tkt.domain), "family": str(tkt.family), "prior_mode": str(tkt.prior_mode),
-            "op_cost": float(costs.mean().item()), "trip_rate": float(trip_g.float().mean().item()),
+            "op_cost": float(costs.mean().item()), "tail_cost": (float(tail_costs.mean().item()) if tail_costs is not None else None),
+            "tail_rank_flip_rate": tail_rank_flip_rate,
+            "trip_rate": float(trip_g.float().mean().item()),
             "adv_std": float(v_adv.std().item()) if v_adv.numel() > 1 else 0.0,
             "outer_pi_active_ports": opi_active_ports, "outer_pi_action_spread": opi_act_spread,
             "outer_pi_raw_ret_std": opi_raw_ret_std, "non_outer_pi_raw_ret_std": non_opi_raw_ret_std,
             "teacher_w": float(teacher_w),
-            "mean_std": std_sum / float(max(1, H)), "sim_ticks": int(bg * H),
+            "mean_std": std_sum / float(max(1, H)), "sim_ticks": int(bg * (H + tail_H)),
             "t_env_s": float(t_env_s), "t_rollout_s": float(time.perf_counter() - t0_r),
         }
 
@@ -1248,9 +1297,17 @@ class M6Trainer:
         def _prefix_state(fn: Callable[..., dict[str, Any]]) -> Optional[M6State]:
             if prefix is None or k0 <= 0:
                 return None
-            pin = tuple(prefix[k].to(dev) for k in _SEQ_KEYS)
-            with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
-                st_u = fn(*pin, state=None)["state"].detach()
+            sts: list[M6State] = []
+            for b0 in range(0, B_u, mb):
+                b1 = min(B_u, b0 + mb)
+                st_b: Optional[M6State] = None
+                for t0 in range(0, k0, T):
+                    pin = tuple(prefix[k][b0:b1, t0 : min(k0, t0 + T)].to(dev) for k in _SEQ_KEYS)
+                    with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
+                        st_b = fn(*pin, state=st_b)["state"].detach()
+                assert st_b is not None
+                sts.append(st_b)
+            st_u = sts[0] if len(sts) == 1 else _cat_m6_states(sts)
             return M6Policy.clone_expand_state(st_u, G)
 
         with torch.no_grad():
@@ -1440,7 +1497,7 @@ class M6Trainer:
                             prefetcher.submit(self._sample_phase1_ticket(nxt - 1), steps=int(cfg.episode_steps))
                         else:
                             tk2 = self.phase2_ticket_sampler((nxt - p1_end - 1) if cfg.stage == "all" else (nxt - 1), cfg)
-                            prefetcher.submit(SearchTicket(**{**asdict(tk2), "prehistory_steps": 0}), steps=int(tk2.prehistory_steps) + int(cfg.phase2_horizon))
+                            prefetcher.submit(SearchTicket(**{**asdict(tk2), "prehistory_steps": 0}), steps=int(tk2.prehistory_steps) + int(cfg.phase2_horizon) + int(cfg.phase2_tail_horizon))
 
                 ts0 = time.perf_counter()
                 if in_p1:
@@ -1484,7 +1541,7 @@ class M6Trainer:
                         "step": step, "iter": step, "phase": "phase2",
                         "elapsed_s": round(self._elapsed_offset_s + (time.perf_counter() - self._t_start), 2), "ts": round(time.time(), 3),
                         "step_timers": {"t_env_s": round(cs["t_env_s"], 4), "t_rollout_s": round(cs["t_rollout_s"], 4), "t_update_s": round(us["t_update_s"], 4), "t_eval_s": 0.0},
-                        "op_cost": cs["op_cost"], "loss_total": us["loss_total"],
+                        "op_cost": cs["op_cost"], "tail_cost": cs["tail_cost"], "tail_rank_flip_rate": cs["tail_rank_flip_rate"], "loss_total": us["loss_total"],
                         "loss_pi": None, "loss_aux": None, "mu_abs_max": us["mu_abs_max"],
                         "cum_sim_ticks": int(self.cum_sim_ticks),
                         "trip_rate": cs["trip_rate"],
@@ -1499,7 +1556,10 @@ class M6Trainer:
                         "loss_bc": us["loss_bc"], "teacher_w": us["teacher_w"],
                         "lr": lr, "domain": cs["domain"], "family": cs["family"],
                     }
-                    p2_x = (f" bc={us['loss_bc']:.4f} tw={us['teacher_w']:.2f}" if us["teacher_w"] > 0.0 else "") + (
+                    p2_x = (
+                        (f" tail={cs['tail_cost']:.2f} flip={cs['tail_rank_flip_rate']:.2f}" if cs["tail_cost"] is not None and cs["tail_rank_flip_rate"] is not None else "")
+                        + (f" bc={us['loss_bc']:.4f} tw={us['teacher_w']:.2f}" if us["teacher_w"] > 0.0 else "")
+                    ) + (
                         f" opi_p={cs['outer_pi_active_ports']}"
                         + (f" opi_sp={cs['outer_pi_action_spread']:.4f}" if cs["outer_pi_action_spread"] is not None else "")
                         + (f" opi_rstd={cs['outer_pi_raw_ret_std']:.3f}" if cs["outer_pi_raw_ret_std"] is not None else "")
