@@ -465,3 +465,112 @@ def test_m6_research_site_recognition_and_train_labels():
     assert "export function isM6Run(" in bars_src
     assert 'r.trainer === "m6"' in curves_src
     assert "/^(?:m[56][_-]|aio[-_.]?m\\.?[56])/i" in curves_src
+
+
+def test_m6_resumed_metrics_rewind_prunes_abandoned_ghost_steps_and_evals(tmp_path):
+    """When a run crashes (e.g., OOM at step 98) and resumes from step 75 appending steps 76..80,
+    both local `_downsample_train_metrics` and remote `_build_train_curve` / `_colab_run_status` /
+    `_worker_run_status` must prune abandoned forward ghost steps (81..98) and any ghost future evals
+    while preserving steps 1..75, resumed 76..80, clean sequential op_ema, and valid evals (25, 50, 75)."""
+    # Build synthetic chronological metrics: 1..75 (shared), 76..98 (abandoned pre-OOM), 76..80 (resumed)
+    shared = [
+        {"step": s, "op_cost": 100.0 + float(s), "loss_total": 1.0 - 0.002 * s, "trip_rate": 0.0, "step_s": 90.0}
+        for s in range(1, 76)
+    ]
+    abandoned = [
+        {"step": s, "op_cost": 999.0 + float(s), "loss_total": 9.9, "trip_rate": 0.5, "step_s": 120.0}
+        for s in range(76, 99)
+    ]
+    resumed = [
+        {"step": s, "op_cost": 10.0 + float(s - 75), "loss_total": 0.55, "trip_rate": 0.0, "step_s": 100.0}
+        for s in range(76, 81)
+    ]
+
+    # 1. Local `_downsample_train_metrics`: rewound history must match clean uninterrupted lineage bit-for-bit
+    clean_pts = ts._downsample_train_metrics(shared + resumed, max_points=120, alpha=0.10)
+    rewound_pts = ts._downsample_train_metrics(shared + abandoned + resumed, max_points=120, alpha=0.10)
+    assert rewound_pts == clean_pts
+    assert len(rewound_pts) == 80
+    assert [p["step"] for p in rewound_pts] == list(range(1, 81))
+    assert rewound_pts[75]["op_cost"] == 11.0  # step 76 resumed, NOT abandoned 1075.0
+    assert rewound_pts[-1]["step"] == 80 and rewound_pts[-1]["op_cost"] == 15.0
+
+    # Multiple consecutive rewinds + same-step retry
+    retry_row = {"step": 50, "op_cost": 150.5, "loss_total": 0.85, "trip_rate": 0.0, "step_s": 91.0}
+    multi_rewound = shared[:50] + [retry_row] + shared[50:] + abandoned[:10] + abandoned + resumed
+    multi_pts = ts._downsample_train_metrics(multi_rewound, max_points=120, alpha=0.10)
+    assert [p["step"] for p in multi_pts] == list(range(1, 81))
+    assert multi_pts[49]["op_cost"] == 150.5
+    assert multi_pts[-1]["op_cost"] == 15.0
+
+    # 2. `build_learning_curves` with raw train_points rewind + max_step guard
+    c_direct = ts.build_learning_curves(
+        train_points=shared[:5] + [{"step": 6, "op_cost": 999.0}, {"step": 7, "op_cost": 999.0}, {"step": 5, "op_cost": 55.0}, {"step": 6, "op_cost": 66.0}],
+        max_step=6,
+    )
+    assert [p["step"] for p in c_direct["train"]] == [1, 2, 3, 4, 5, 6]
+    assert c_direct["train"][4]["op_cost"] == 55.0
+    assert c_direct["train"][5]["op_cost"] == 66.0
+
+    # 3. End-to-end Colab & Worker probes on real rewound metrics.jsonl + eval_history.jsonl
+    now = 1_798_166_200.0
+    start_t = now - 7200.0
+    seen_t = now - 30.0
+    run_dir = tmp_path / "runs" / "m6_flagship250m_v3_s6001"
+    run_dir.mkdir(parents=True)
+    (run_dir / "config.json").write_text(
+        json.dumps({"model_name": "AIO M.6.250M.PureNeural", "m6_cfg": {"size": "flagship250m"}, "train_cfg": {"iters": 500, "seed": 6001}}),
+        encoding="utf-8",
+    )
+    mp = run_dir / "metrics.jsonl"
+    mp.write_text(
+        "\n".join(json.dumps(r) for r in (shared + abandoned + resumed)) + "\n",
+        encoding="utf-8",
+    )
+    os.utime(mp, (seen_t, seen_t))
+    (run_dir / "eval_history.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in [
+            {"step": 25, "eval_mode": "screen", "bench_score": -29.37, "safe_pct": 100.0},
+            {"step": 50, "eval_mode": "full_720", "bench_score": -12.99, "safe_pct": 97.62},
+            {"step": 75, "eval_mode": "screen", "bench_score": -12.50, "safe_pct": 95.24},
+            {"step": 95, "eval_mode": "screen", "bench_score": -88.88, "safe_pct": 50.0},  # ghost pre-OOM eval
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    c_script = ts._colab_probe_script(runs_roots=[str(tmp_path / "runs")])
+    c_proc = subprocess.run([sys.executable, "-"], input=c_script, text=True, capture_output=True, check=True)
+    c_payload = ts.parse_colab_probe_output(c_proc.stdout)
+    assert len(c_payload["jobs"]) == 1
+    c_rec = dict(c_payload["jobs"][0], running=True, proc_started=start_t)
+    c_item = ts._colab_run_status("aio-m5-v5-g4-main", c_rec, None, keep_h=24.0, now=now, hw_hint="G4")
+    assert c_item is not None
+    assert c_item["state"] == "running"
+    assert c_item["rows"] == 80 and c_item["total"] == 500
+    assert [p["step"] for p in c_item["curves"]["train"]] == list(range(1, 81))
+    assert c_item["curves"]["train"] == clean_pts
+    assert [(e["step"], e["mode"], e["bench_score"]) for e in c_item["curves"]["eval"]] == [
+        (25, "screen", -29.37),
+        (50, "full_720", -12.99),
+        (75, "screen", -12.5),
+    ]
+    assert c_item["bench_score"] == -12.99 and c_item["bench_score_mode"] == "full_720"
+    json.dumps(c_item, allow_nan=False)
+
+    w_script = ts._worker_probe_script(runs_roots=[str(tmp_path / "runs")])
+    w_proc = subprocess.run(["bash", "-s"], input=w_script, text=True, capture_output=True, check=True)
+    w_payload = json.loads(w_proc.stdout.strip().splitlines()[-1])
+    w_by = {j["job"]: j for j in w_payload["jobs"]}
+    w_rec = dict(w_by["m6_flagship250m_v3_s6001"], running=True, proc_started=start_t)
+    w_item = ts._worker_run_status("guomao", w_rec, keep_h=24.0, now=now)
+    assert w_item is not None
+    assert w_item["rows"] == 80
+    assert [p["step"] for p in w_item["curves"]["train"]] == list(range(1, 81))
+    assert w_item["curves"]["train"] == clean_pts
+    assert [(e["step"], e["mode"], e["bench_score"]) for e in w_item["curves"]["eval"]] == [
+        (25, "screen", -29.37),
+        (50, "full_720", -12.99),
+        (75, "screen", -12.5),
+    ]
+    json.dumps(w_item, allow_nan=False)
+

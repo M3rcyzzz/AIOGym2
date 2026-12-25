@@ -1509,12 +1509,20 @@ def _downsample_train_metrics(rows, max_points=CURVE_MAX_TRAIN_POINTS, alpha=CUR
     as `aux_sign_acc` (null on mechanistic batches) plot cleanly without NaNs.
     """
     by_step = {}
+    last_step = None
     for r in rows or ():
         if not isinstance(r, dict):
             continue
         st = _row_step(r)
         if st is None:
             continue
+        st = int(st)
+        # When a resumed run appends from an earlier checkpoint (e.g., OOM at step 98 ->
+        # resume from step 75), prune abandoned forward steps (>= st) so ghost steps from
+        # the crashed branch never linger past the active step or distort sequential op_ema.
+        if last_step is not None and st <= last_step:
+            by_step = {k: v for k, v in by_step.items() if k < st}
+        last_step = st
         op_cost = _safe_float(r.get('op_cost'))
         if op_cost is None:
             op_cost = _safe_float(r.get('mean_raw_op'))
@@ -1828,15 +1836,33 @@ def _sanitize_curve_point(pt):
     }
 
 
-def build_learning_curves(train_points=None, raw_metrics=None, eval_points=None, hardware=None):
+def build_learning_curves(train_points=None, raw_metrics=None, eval_points=None, hardware=None, max_step=None):
     """Assemble the compact, strict-JSON `curves` object (`train`, `eval`, `hardware`)."""
     if train_points is not None:
-        train = [p for raw in train_points if (p := _sanitize_curve_point(raw)) is not None]
+        by_step = {}
+        last_step = None
+        for raw in train_points:
+            p = _sanitize_curve_point(raw)
+            if p is None:
+                continue
+            st = p['step']
+            if max_step is not None and st > int(max_step):
+                continue
+            if last_step is not None and st <= last_step:
+                by_step = {k: v for k, v in by_step.items() if k < st}
+            last_step = st
+            by_step[st] = p
+        train = [by_step[k] for k in sorted(by_step)]
     elif raw_metrics:
-        train = _downsample_train_metrics(raw_metrics)
+        filtered = (
+            [r for r in raw_metrics if _row_step(r) is not None and _row_step(r) <= int(max_step)]
+            if max_step is not None
+            else raw_metrics
+        )
+        train = _downsample_train_metrics(filtered)
     else:
         train = []
-    ev = _normalize_eval_curve(eval_rows=eval_points or ())
+    ev = _normalize_eval_curve(eval_rows=eval_points or (), max_step=max_step)
     if not train and not ev:
         return None
     out = {'train': train, 'eval': ev}
@@ -2162,6 +2188,7 @@ def _looks_m5_dir(d, tail_rows, cfg, ledger):
 
 def _build_train_curve(mp, max_points=120, alpha=0.10):
     by_step = {}
+    last_step = None
     try:
         with open(mp, 'r', encoding='utf-8', errors='replace') as fh:
             for line in fh:
@@ -2181,6 +2208,9 @@ def _build_train_curve(mp, max_points=120, alpha=0.10):
                         break
                 if st is None:
                     continue
+                if last_step is not None and st <= last_step:
+                    by_step = {k: v for k, v in by_step.items() if k < st}
+                last_step = st
                 op = _sf(r.get('op_cost'))
                 if op is None:
                     op = _sf(r.get('mean_raw_op'))
@@ -2772,14 +2802,17 @@ def _worker_run_status(host, rec, keep_h, now):
             left = by_time if left is None else min(left, by_time)
         if left is not None:
             eta = round(seen + left*t_row)
+    max_curve_step = done_rows if done_rows > 0 else None
     ev = summarize_eval_records(rec.get('eval_rows'), rec.get('best_eval'))
     eval_curve = _normalize_eval_curve(
         eval_rows=list(rec.get('eval_curve') or ()) + list(rec.get('eval_rows') or ()),
         best_docs=[rec['best_eval']] if isinstance(rec.get('best_eval'), dict) else None,
+        max_step=max_curve_step,
     )
     dev_m = _extract_dev_eval_metrics(
         rows,
         eval_rows=list(rec.get('eval_rows') or ()) + ([rec['best_eval']] if isinstance(rec.get('best_eval'), dict) else []),
+        max_step=max_curve_step,
         eval_curve=eval_curve,
     )
     hb = rec.get('heartbeat') if isinstance(rec.get('heartbeat'), dict) else {}
@@ -2792,6 +2825,7 @@ def _worker_run_status(host, rec, keep_h, now):
         raw_metrics=None if train_curve is not None else rows,
         eval_points=eval_curve,
         hardware=hw,
+        max_step=max_curve_step,
     )
     if is_m6:
         lbl_en, lbl_zh = _parse_m6_label(rec['job'], cmd=cmd, config=cfg)
@@ -3295,14 +3329,17 @@ def _colab_run_status(session, rec, session_gpu, keep_h, now, hw_hint=None):
         if left is not None:
             eta = round(seen + left*t_row)
 
+    max_curve_step = done_rows if done_rows > 0 else None
     ev = summarize_eval_records(rec.get('eval_rows'), rec.get('best_eval'))
     eval_curve = _normalize_eval_curve(
         eval_rows=list(rec.get('eval_curve') or ()) + list(rec.get('eval_rows') or ()),
         best_docs=[rec['best_eval']] if isinstance(rec.get('best_eval'), dict) else None,
+        max_step=max_curve_step,
     )
     dev_m = _extract_dev_eval_metrics(
         rows,
         eval_rows=list(rec.get('eval_rows') or ()) + ([rec['best_eval']] if isinstance(rec.get('best_eval'), dict) else []),
+        max_step=max_curve_step,
         eval_curve=eval_curve,
     )
     hw = _normalize_hardware(session_gpu, running=alive, session=session, job_gpu=hw_hint)
@@ -3312,6 +3349,7 @@ def _colab_run_status(session, rec, session_gpu, keep_h, now, hw_hint=None):
         raw_metrics=None if train_curve is not None else rows,
         eval_points=eval_curve,
         hardware=hw,
+        max_step=max_curve_step,
     )
     if is_m6:
         lbl_en, lbl_zh = _parse_m6_label(rec['job'], cmd=cmd, config=cfg)
