@@ -22,7 +22,7 @@ import torch.nn.functional as F
 
 from aio.dense_apc import extract_privileged_snapshot
 from aio.m2_env import AdaptiveCausalOracleM2, extract_fault_targets_m2
-from aio.m2_net import AIOM2Controller, _clean_state_dict_m2, load_aio_m2_policy
+from aio.m2_net import AIOM2Controller, _clean_state_dict_m2, encode_public_obs_m2_dual, load_aio_m2_policy
 from aio.m4.dev_diag_720 import (
     DEFAULT_SUITE_ORDER as DEV_DIAG_SUITE_ORDER, format_hold_window_split_line,
     run_dev_720_diagnostic, score_dev_report_0_100, summarize_hold_window_split,
@@ -61,6 +61,11 @@ _NON_QUIET_LINEAR_FAMILIES: frozenset[str] = frozenset(("multi_fault_stress", "s
 PHASE1_QUIET_PROB: float = 0.16
 BLIND_START, BLIND_WEIGHT = 40, 0.5  # Unknown-sign MVs: PRBS + zero action labels for k_sim < 40, 0.5 weight for k_sim >= 40
 _SEQ_KEYS = ("cv_feat", "mv_feat", "pair_prior", "cv_mask", "mv_mask", "s_sign", "dual_mv")
+_CLIP_OBS_KEYS = (
+    "mv_write_point_pos", "mv_write_point_lo", "mv_write_point_hi", "mv_write_point_slew_nom", "mv_write_point_slew",
+    "mv_pos", "mv_lo", "mv_hi", "mv_slew", "mv_slew_nom", "mv_mask",
+    "mv_lim_conflict", "mv_write_auth", "mv_issue_eligible", "mv_write_window_open",
+)
 
 _P2_DOM_20 = ("hflash_linear",) * 9 + ("hflash_mech",) * 6 + ("hflash_comp",) * 3 + ("hflash_mother",) * 2
 _P2_DOM_NO_MO_20 = ("hflash_linear",) * 9 + ("hflash_mech",) * 8 + ("hflash_comp",) * 3
@@ -459,6 +464,15 @@ def _mask_obs_by_prior(obs: Mapping[str, Any], prior_b: torch.Tensor, prior_mode
     return out
 
 
+def _slice_obs_rows(obs: Mapping[str, Any], idx: torch.Tensor, batch_size: int) -> dict[str, Any]:
+    """Slice batched dim-0 tensors in public `obs` to row indices `idx`."""
+    return {
+        k: (v.index_select(0, idx if v.device == idx.device else idx.to(v.device))
+            if (isinstance(v, torch.Tensor) and v.ndim >= 1 and int(v.shape[0]) == batch_size) else v)
+        for k, v in obs.items()
+    }
+
+
 def sample_phase2_ticket(p2_idx: int, cfg: M6TrainConfig) -> SearchTicket:
     """Deterministic Phase 2 ticket emphasizing blind, wired, mech, comp, mother, faults, 48x20, quiet."""
     bs = int(cfg.seed) + 77_000
@@ -684,6 +698,11 @@ class M6Trainer:
                 if isinstance(t_ck, Mapping) and t_ck.get("policy_ema") is not None:
                     t_net.load_state_dict(_clean_state_dict_m2(t_ck["policy_ema"]), strict=True)
                 self.phase1_teacher_net = t_net.eval().requires_grad_(False)
+            if bool(cfg.compile_model) and self.device.type == "cuda" and hasattr(self.phase1_teacher_net, "compile_modules"):
+                try:
+                    self.phase1_teacher_net.compile_modules(step=True, step_mode="default")
+                except Exception:
+                    pass
         self.anchor_policy: Optional[M6Policy] = None
         self.recent_ring: deque[dict[str, Any]] = deque(maxlen=max(1, int(cfg.recent_ring_size)))
 
@@ -846,19 +865,44 @@ class M6Trainer:
         gen = torch.Generator(device="cpu").manual_seed(((int(cfg.seed) * 1000003) ^ (int(step_idx) * 7919) ^ 0x6D61696E) & 0x7FFFFFFF)
         is_stu_u = torch.zeros(B, device=dev, dtype=torch.bool) if p_student <= 0.0 else (torch.rand(B, generator=gen) < float(p_student)).to(dev)
         need_stu = bool(is_stu_u.any().item())
+        stu_idx, orc_idx = is_stu_u.nonzero().flatten(), (~is_stu_u).nonzero().flatten()
+        has_orc = int(orc_idx.numel()) > 0
         stu_blind_prbs_u = (torch.rand(B, generator=gen) < 0.5).to(dev) if (unpaired and need_stu and not use_omni) else torch.zeros(B, device=dev, dtype=torch.bool)
 
         teacher_ctl: Optional[AIOM2Controller] = None
         oracle: Optional[AdaptiveCausalOracleM2] = None
+        t_use_nom, t_pis, prev_act_stu = False, False, None
+        t_stu_buf: list[list[torch.Tensor]] = [[] for _ in range(7)]
+        stu_clip_l: list[dict[str, Any]] = []
         if use_omni:
             assert self.phase1_teacher_net is not None
-            teacher_ctl = AIOM2Controller(self.phase1_teacher_net, device=dev, amp=self.use_bf16, sync_every=0, strict_finite=False)
-            teacher_ctl.reset()
-            teacher_ctl._units = "normalized"
+            t_use_nom = getattr(self.phase1_teacher_net, "slew_coord_version", "capped_v1") == "nominal_v2"
+            if has_orc:
+                big_gpu = dev.type == "cuda" and torch.cuda.is_available() and int(torch.cuda.get_device_properties(dev).total_memory) >= 40_000_000_000
+                teacher_ctl = AIOM2Controller(
+                    self.phase1_teacher_net, device=dev, amp=self.use_bf16,
+                    max_batch=(max(1, int(orc_idx.numel())) if big_gpu else None), sync_every=0, strict_finite=False,
+                )
+                teacher_ctl.reset()
+                teacher_ctl._units = "normalized"
         else:
             replan_eff = 1 if need_stu else int(cfg.oracle_replan_every)
             oracle = AdaptiveCausalOracleM2(horizon=int(cfg.oracle_horizon), replan_every=replan_eff, fast_linear_kernels=True)
             oracle.reset(batch)
+
+        def _rec_stu(obs_m: Mapping[str, Any], obs_clip: Optional[Mapping[str, Any]] = None) -> None:
+            nonlocal t_pis
+            enc = encode_public_obs_m2_dual(
+                obs_m if not has_orc else _slice_obs_rows(obs_m, stu_idx, B),
+                prev_act_stu, device=dev, dtype=torch.float32, units="normalized", use_nominal_slew=t_use_nom,
+            )
+            for i_t in range(7):
+                t_stu_buf[i_t].append(enc[i_t])
+            t_pis = bool(enc[7])
+            if obs_clip is not None:
+                c_sub = {ck: obs_clip[ck] for ck in _CLIP_OBS_KEYS if obs_clip.get(ck) is not None}
+                stu_clip_l.append(c_sub if not has_orc else _slice_obs_rows(c_sub, stu_idx, B))
+
         obs_tr: Optional[M6ObsTracker] = None
         pol_st: Optional[M6State] = None
         prev_yt = state.yt.clone()
@@ -873,19 +917,23 @@ class M6Trainer:
             for k_nm, ft in zip(_SEQ_KEYS, feats[:7]):
                 seq_buf[k_nm].append(ft)
             if teacher_ctl is not None:
-                teacher_ctl.act(obs_p_m)
+                teacher_ctl.act(obs_p_m if not need_stu else _slice_obs_rows(obs_p_m, orc_idx, B))
+            if use_omni and need_stu:
+                _rec_stu(obs_p_m)
             if need_stu:
+                stu_f = feats[:7] if not has_orc else tuple(t.index_select(0, stu_idx) for t in feats[:7])
                 with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
-                    pol_st = self.policy.step(*feats[:7], pol_st)["state"]
+                    pol_st = self.policy.step(*stu_f, pol_st)["state"]
             a_inc, pi_int = _incumbent_prehistory_action(obs_p, mode=tkt.prehistory_mode, k=k_p, b=B, m=M, gen=gen, pi_int=pi_int, device=dev)
             _, clip_p = compute_public_write_auth_and_clip(obs_p, a_inc, device=dev, unbatched=False, use_fp64=fp64)
             exec_p = clip_p * (~(state.fail | state.tripped)).to(device=dev, dtype=torch.float32)[:, None]
             obs_tr, prev_yt = obs_tr.with_prev_act(exec_p), state.yt.clone()
             if teacher_ctl is not None:
-                teacher_ctl._prev_act = exec_p.detach().clone()
+                teacher_ctl._prev_act = (exec_p if not need_stu else exec_p.index_select(0, orc_idx)).detach().clone()
+            if use_omni and need_stu:
+                prev_act_stu = (exec_p if not has_orc else exec_p.index_select(0, stu_idx)).detach().clone()
             state, _ = hflash_step(batch, state, exec_p.to(sim_dev, batch.dtype), k_p, guard_mode=cfg.guard_mode, calm=bool(tkt.quiet), unpermute=True)
 
-        orc_idx = (~is_stu_u).nonzero().flatten()
         t_handoff = 0 if (use_omni or not unpaired) else max(0, BLIND_START - pre)
         st_handoff: Optional[SimState] = None
         use_noise = (not bool(tkt.quiet)) and (not unpaired) and float(cfg.exec_noise_std) > 0.0 and float(cfg.exec_noise_prob) > 0.0
@@ -899,7 +947,7 @@ class M6Trainer:
 
         for t_i in range(t_ctrl):
             k_sim = pre + t_i
-            if orc_idx.numel() > 0 and t_i == t_handoff:
+            if has_orc and t_i == t_handoff:
                 st_handoff = state.clone()
             obs_t = hflash_observe(batch, state, k_sim, units="normalized", unpaired=unpaired)
             obs_t_m = _mask_obs_by_prior(obs_t, prior_b, tkt.prior_mode)
@@ -909,10 +957,18 @@ class M6Trainer:
                 seq_buf[k_nm].append(ft)
 
             alive_pre = (~(state.fail | state.tripped)).to(device=dev, dtype=torch.bool)
-            if teacher_ctl is not None:
-                a_t_raw = teacher_ctl.act(obs_t_m).to(dev, torch.float32).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
-                auth_t, a_o_pub = compute_public_write_auth_and_clip(obs_t, a_t_raw, device=dev, unbatched=False, use_fp64=fp64)
-                a_o_can = (a_o_pub * s_sign * mm).clamp(-1.0, 1.0)
+            if use_omni:
+                if teacher_ctl is not None and not need_stu:
+                    a_t_raw = teacher_ctl.act(obs_t_m).to(dev, torch.float32).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
+                    auth_t, a_o_pub = compute_public_write_auth_and_clip(obs_t, a_t_raw, device=dev, unbatched=False, use_fp64=fp64)
+                    a_o_can = (a_o_pub * s_sign * mm).clamp(-1.0, 1.0)
+                else:
+                    auth_t, a_o_pub, a_o_can = torch.zeros((B, M), device=dev, dtype=torch.bool), torch.zeros((B, M), device=dev), torch.zeros((B, M), device=dev)
+                    if teacher_ctl is not None:
+                        a_t_raw = teacher_ctl.act(_slice_obs_rows(obs_t_m, orc_idx, B)).to(dev, torch.float32).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
+                        auth_o, pub_o = compute_public_write_auth_and_clip(_slice_obs_rows(obs_t, orc_idx, B), a_t_raw, device=dev, unbatched=False, use_fp64=fp64)
+                        auth_t[orc_idx], a_o_pub[orc_idx], a_o_can[orc_idx] = auth_o, pub_o, (pub_o * s_sign.index_select(0, orc_idx) * mm.index_select(0, orc_idx)).clamp(-1.0, 1.0)
+                    _rec_stu(obs_t_m, obs_t)
             else:
                 assert oracle is not None
                 obs_clean = compute_obs_clean_mask(batch, state, obs_t, k_sim, teacher_kind="oracle_m2", device=dev)
@@ -958,10 +1014,12 @@ class M6Trainer:
                     aux_buf[k_a].append(v_a)
 
             if need_stu:
+                stu_f = feats[:7] if not has_orc else tuple(t.index_select(0, stu_idx) for t in feats[:7])
                 with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
-                    out_s = self.policy.step(*feats[:7], pol_st)
+                    out_s = self.policy.step(*stu_f, pol_st)
                 pol_st = out_s["state"]
-                a_s_raw = out_s["a_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
+                a_s_sub = out_s["a_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
+                a_s_raw = a_s_sub if not has_orc else torch.zeros((B, M), device=dev, dtype=torch.float32).index_copy(0, stu_idx, a_s_sub)
                 if not use_omni:
                     a_s_raw = a_s_raw.masked_fill(outer_pi_bm, 0.0)
                 _, a_stu = compute_public_write_auth_and_clip(obs_t, a_s_raw, device=dev, unbatched=False, use_fp64=fp64)
@@ -1000,7 +1058,9 @@ class M6Trainer:
             exec_t = torch.where(is_stu_u[:, None], a_stu_exec, a_orc) * alive_pre[:, None].float()
             obs_tr, prev_yt = obs_tr.with_prev_act(exec_t), state.yt.clone()
             if teacher_ctl is not None:
-                teacher_ctl._prev_act = exec_t.detach().clone()
+                teacher_ctl._prev_act = (exec_t if not need_stu else exec_t.index_select(0, orc_idx)).detach().clone()
+            if use_omni and need_stu:
+                prev_act_stu = (exec_t if not has_orc else exec_t.index_select(0, stu_idx)).detach().clone()
             state, out_t = hflash_step(batch, state, exec_t.to(sim_dev, batch.dtype), k_sim, guard_mode=cfg.guard_mode, calm=bool(tkt.quiet), unpermute=True)
             ct, evt = _step_cost(out_t, dev)
             roll_trip = roll_trip | evt
@@ -1032,12 +1092,33 @@ class M6Trainer:
 
         mm_full = torch.stack(seq_buf["mv_mask"], dim=1)
         alive_c = torch.stack(alive_l, dim=1)
+        ora_all, auth_all = torch.stack(ora_l, dim=1), torch.stack(auth_l, dim=1)
+        if use_omni and need_stu:
+            assert self.phase1_teacher_net is not None
+            b_stu, mb_t = int(stu_idx.numel()), (16 if C >= 40 else (32 if C >= 20 else 64))
+            t_cv, t_mv, t_pair, t_cm, t_mm, t_ss, t_dual = (torch.stack(buf, dim=1) for buf in t_stu_buf)
+            mu_chunks: list[torch.Tensor] = []
+            for b0 in range(0, b_stu, mb_t):
+                b1 = min(b_stu, b0 + mb_t)
+                with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
+                    mu_c, *_ = self.phase1_teacher_net.forward_seq(
+                        t_cv[b0:b1], t_mv[b0:b1], t_pair[b0:b1], t_cm[b0:b1], t_mm[b0:b1],
+                        dual_mv=t_dual[b0:b1], pair_is_signed=t_pis, canonical_sign=t_ss[b0:b1], force_dual=False,
+                    )
+                mu_chunks.append(mu_c[:, pre:].float())
+            a_stu_raw = (torch.tanh(torch.cat(mu_chunks, dim=0)) * t_mm[:, pre:] * t_ss[:, pre:]).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
+            clip_flat = {k: torch.stack([d[k] for d in stu_clip_l], dim=1).reshape(b_stu * t_ctrl, M) for k in stu_clip_l[0]}
+            auth_s_f, pub_s_f = compute_public_write_auth_and_clip(clip_flat, a_stu_raw.reshape(b_stu * t_ctrl, M), device=dev, unbatched=False, use_fp64=fp64)
+            ss_m6_stu = torch.stack(seq_buf["s_sign"], dim=1).index_select(0, stu_idx)[:, pre:]
+            ora_all[stu_idx] = (pub_s_f.reshape(b_stu, t_ctrl, M) * ss_m6_stu * mm_full.index_select(0, stu_idx)[:, pre:]).clamp(-1.0, 1.0)
+            auth_all[stu_idx] = auth_s_f.reshape(b_stu, t_ctrl, M)
+
         if use_omni:
-            act_mask = torch.stack(auth_l, dim=1) & (mm_full[:, pre:] > 0.5) & alive_c[:, :, None] & hold_ok[:, None, None]
+            act_mask = auth_all & (mm_full[:, pre:] > 0.5) & alive_c[:, :, None] & hold_ok[:, None, None]
         else:
             known = art3_bm[:, None, :] | (torch.arange(pre, pre + t_ctrl, device=dev)[None, :, None] >= BLIND_START)
             act_mask = (
-                torch.stack(auth_l, dim=1) & (mm_full[:, pre:] > 0.5) & alive_c[:, :, None]
+                auth_all & (mm_full[:, pre:] > 0.5) & alive_c[:, :, None]
                 & torch.stack(clean_l, dim=1)[:, :, None] & known
                 & (~outer_pi_bm[:, None, :]) & (~torch.stack(ucap_l, dim=1)) & hold_ok[:, None, None]
             )
@@ -1049,7 +1130,7 @@ class M6Trainer:
         traj: dict[str, Any] = {k: torch.stack(v, dim=1).detach().cpu() for k, v in seq_buf.items()}
         traj.update({
             "pre_steps": int(pre), "dir_known": art3_bm.detach().cpu(), "outer_pi_bm": outer_pi_bm.detach().cpu(),
-            "oracle_a_can": torch.stack(ora_l, dim=1).detach().cpu(),
+            "oracle_a_can": ora_all.detach().cpu(),
             "action_mask": act_mask.detach().cpu(), "alive_ctrl": alive_c.detach().cpu(),
             "has_linear": (has_lin if has_lin is not None else torch.ones(B)).detach().cpu(),
             "aux_targets": aux_targets,
