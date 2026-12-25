@@ -133,6 +133,8 @@ class M6TrainConfig:
     phase2_horizon: int = 192
     phase2_tail_horizon: int = 0
     phase2_tail_choices: Optional[tuple[int, ...]] = None
+    phase2_amp_burst_steps: int = 0
+    phase2_amp_burst_corr: float = 0.0
     phase2_gamma: float = 0.99
     phase2_ent_coef: float = 1e-3
     phase2_std_min: float = 0.04
@@ -169,6 +171,10 @@ class M6TrainConfig:
             self.phase2_tail_choices = tuple(int(k) for k in self.phase2_tail_choices) or None
             if self.phase2_tail_choices and any(k < 0 for k in self.phase2_tail_choices):
                 raise ValueError(f"phase2_tail_choices entries must be >= 0, got {self.phase2_tail_choices}")
+        if int(self.phase2_amp_burst_steps) < 0:
+            raise ValueError(f"phase2_amp_burst_steps must be >= 0, got {self.phase2_amp_burst_steps}")
+        if not (0.0 <= float(self.phase2_amp_burst_corr) <= 0.95):
+            raise ValueError(f"phase2_amp_burst_corr must be in [0.0, 0.95], got {self.phase2_amp_burst_corr}")
         if float(self.phase2_std_min) <= 0.0 or float(self.phase2_std_min) >= float(self.phase2_std_max):
             raise ValueError(f"Invalid phase2_std bounds: [{self.phase2_std_min}, {self.phase2_std_max}]")
         if float(self.phase2_outer_pi_kl_mult) < 0.0:
@@ -472,6 +478,12 @@ def resolve_phase2_tail_horizon(p2_idx: int, cfg: M6TrainConfig) -> int:
     if cfg.phase2_tail_choices:
         return max(0, int(cfg.phase2_tail_choices[int(_mix_hash(int(cfg.seed) + 77_000, int(p2_idx), "m6_p2_tail") % len(cfg.phase2_tail_choices))]))
     return max(0, int(cfg.phase2_tail_horizon))
+
+
+def _sample_phase2_amp_burst(b_u: int, g: int, gen: torch.Generator) -> torch.Tensor:
+    z = torch.randn((b_u, g // 2), generator=gen, dtype=torch.float32)
+    s = torch.cat((z, -z), dim=1) if (g % 2 == 0) else torch.cat((z, -z, torch.zeros((b_u, 1))), dim=1) * math.sqrt(g / float(2 * (g // 2)))
+    return s.gather(1, torch.argsort(torch.rand((b_u, g), generator=gen), dim=1))
 
 
 def _phase2_std(log_std: torch.Tensor, std_min: float, std_max: float) -> torch.Tensor:
@@ -1148,6 +1160,9 @@ class M6Trainer:
             oracle.reset(batch_g)
 
         eps_all = torch.randn((H, bg, M), generator=gen, dtype=torch.float32).to(dev)
+        burst_W, burst_c = min(H, max(0, int(cfg.phase2_amp_burst_steps))), float(cfg.phase2_amp_burst_corr)
+        s_burst = _sample_phase2_amp_burst(B_u, G, gen).to(dev) if (burst_W > 0 and burst_c > 0.0) else None
+        s_burst_bg, burst_s = (s_burst.reshape(bg, 1), math.sqrt(max(0.0, 1.0 - burst_c * burst_c))) if s_burst is not None else (None, 1.0)
         h_buf: dict[str, list[torch.Tensor]] = {k: [] for k in _SEQ_KEYS}
         ur_l, lp_l, am_l, al_l, c_l, ex_l, ora_l, bcm_l = [], [], [], [], [], [], [], []
         std_sum, trip_g = 0.0, torch.zeros(bg, device=dev, dtype=torch.bool)
@@ -1166,7 +1181,11 @@ class M6Trainer:
             mu_t = og["mu_phys"].float()
             sig_t = _phase2_std(og["log_std_phys"], cfg.phase2_std_min, cfg.phase2_std_max)
             std_sum += float(sig_t.mean().item())
-            u_raw = (mu_t + sig_t * eps_all[t_i]).clamp(-6.0, 6.0)
+            eps_t = eps_all[t_i]
+            if s_burst_bg is not None and t_i < burst_W:
+                dir_t = torch.where(mu_t.abs() > 1e-3, mu_t.sign(), torch.zeros_like(mu_t))
+                eps_t = torch.where(dir_t != 0.0, burst_s * eps_t + burst_c * s_burst_bg * dir_t, eps_t)
+            u_raw = (mu_t + sig_t * eps_t).clamp(-6.0, 6.0)
             a_pub = (torch.tanh(u_raw) * mm * s_sign).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
             auth_t, clip_t = compute_public_write_auth_and_clip(obs_t, a_pub, device=dev, unbatched=False, use_fp64=fp64)
             act_m = auth_t & (mm > 0.5) & alive_pre[:, None]
@@ -1232,6 +1251,15 @@ class M6Trainer:
         else:
             ret_seq, adv_seq = _compute_rloo_returns_and_advantages(costs, alive_seq, G, float(cfg.phase2_gamma))
             tail_rank_flip_rate = None
+        amp_burst_ret_corr: Optional[float] = None
+        amp_burst_restrain_win_rate: Optional[float] = None
+        if s_burst is not None:
+            r0_g = ret_seq[:, 0].reshape(B_u, G)
+            sc, rc = s_burst - s_burst.mean(dim=1, keepdim=True), r0_g - r0_g.mean(dim=1, keepdim=True)
+            den = sc.norm(dim=1) * rc.norm(dim=1)
+            v_c = den > 1e-12
+            amp_burst_ret_corr = float(((sc * rc).sum(dim=1)[v_c] / den[v_c]).clamp(-1.0, 1.0).mean().item()) if bool(v_c.any().item()) else 0.0
+            amp_burst_restrain_win_rate = float((s_burst.gather(1, r0_g.argmax(dim=1, keepdim=True)) < 0.0).float().mean().item())
         ex_g, am_g = torch.stack(ex_l, dim=1).reshape(B_u, G, H, M), act_seq.reshape(B_u, G, H, M)
         am_gf = am_g.float()
         cnt_g = am_gf.sum(dim=1).clamp_min(1.0)
@@ -1271,6 +1299,7 @@ class M6Trainer:
             "domain": str(tkt.domain), "family": str(tkt.family), "prior_mode": str(tkt.prior_mode),
             "op_cost": float(costs.mean().item()), "tail_horizon": int(tail_H), "tail_cost": (float(tail_costs.mean().item()) if tail_costs is not None else None),
             "tail_rank_flip_rate": tail_rank_flip_rate,
+            "amp_burst_ret_corr": amp_burst_ret_corr, "amp_burst_restrain_win_rate": amp_burst_restrain_win_rate,
             "trip_rate": float(trip_g.float().mean().item()),
             "adv_std": float(v_adv.std().item()) if v_adv.numel() > 1 else 0.0,
             "outer_pi_active_ports": opi_active_ports, "outer_pi_action_spread": opi_act_spread,
@@ -1561,6 +1590,7 @@ class M6Trainer:
                         "aux_sign_acc": None, "kl_ema": us["kl_ema"], "grad_norm": us["grad_norm"],
                         "pi_over_z": None, "sign_agree": None, "amp_ratio": None, "tbh": None,
                         "loss_ppo": us["loss_ppo"], "adv_std": cs["adv_std"], "mean_std": cs["mean_std"],
+                        "amp_burst_ret_corr": cs["amp_burst_ret_corr"], "amp_burst_restrain_win_rate": cs["amp_burst_restrain_win_rate"],
                         "kl_outer_pi": us["kl_outer_pi"], "kl_other": us["kl_other"],
                         "outer_pi_active_ports": cs["outer_pi_active_ports"],
                         "outer_pi_action_spread": cs["outer_pi_action_spread"],
@@ -1571,6 +1601,7 @@ class M6Trainer:
                     }
                     p2_x = (
                         (f" tail={cs['tail_cost']:.2f} flip={cs['tail_rank_flip_rate']:.2f}" if cs["tail_cost"] is not None and cs["tail_rank_flip_rate"] is not None else "")
+                        + (f" burst_r={cs['amp_burst_ret_corr']:+.2f} rwin={cs['amp_burst_restrain_win_rate']:.2f}" if cs["amp_burst_ret_corr"] is not None else "")
                         + (f" bc={us['loss_bc']:.4f} tw={us['teacher_w']:.2f}" if us["teacher_w"] > 0.0 else "")
                     ) + (
                         f" opi_p={cs['outer_pi_active_ports']}"
