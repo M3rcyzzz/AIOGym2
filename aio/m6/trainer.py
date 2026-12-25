@@ -132,6 +132,7 @@ class M6TrainConfig:
     phase2_max_units_mech: int = 8
     phase2_horizon: int = 192
     phase2_tail_horizon: int = 0
+    phase2_tail_choices: Optional[tuple[int, ...]] = None
     phase2_gamma: float = 0.99
     phase2_ent_coef: float = 1e-3
     phase2_std_min: float = 0.04
@@ -164,6 +165,10 @@ class M6TrainConfig:
             raise ValueError(f"phase2_groups must be >= 2 for LOO RLOO, got {self.phase2_groups}")
         if int(self.phase2_tail_horizon) < 0:
             raise ValueError(f"phase2_tail_horizon must be >= 0, got {self.phase2_tail_horizon}")
+        if self.phase2_tail_choices is not None:
+            self.phase2_tail_choices = tuple(int(k) for k in self.phase2_tail_choices) or None
+            if self.phase2_tail_choices and any(k < 0 for k in self.phase2_tail_choices):
+                raise ValueError(f"phase2_tail_choices entries must be >= 0, got {self.phase2_tail_choices}")
         if float(self.phase2_std_min) <= 0.0 or float(self.phase2_std_min) >= float(self.phase2_std_max):
             raise ValueError(f"Invalid phase2_std bounds: [{self.phase2_std_min}, {self.phase2_std_max}]")
         if float(self.phase2_outer_pi_kl_mult) < 0.0:
@@ -204,6 +209,7 @@ class M6TrainConfig:
         d["eval_suites"] = list(self.eval_suites)
         d["full_eval_steps"] = list(self.full_eval_steps)
         d["phase2_prefix_choices"] = list(self.phase2_prefix_choices)
+        d["phase2_tail_choices"] = list(self.phase2_tail_choices) if self.phase2_tail_choices is not None else None
         return d
 
 
@@ -460,6 +466,12 @@ def sample_phase2_ticket(p2_idx: int, cfg: M6TrainConfig) -> SearchTicket:
         return SearchTicket(t_id, "hflash_mother", int(p2_idx), f"mother:{topo}", "mother", None, None, None, topo, pmode, k0, pre_m, hq < 0.10, bool(cfg.use_work_order) and (hw < 0.60), max(1, min(int(cfg.phase2_batch_units), int(cfg.phase2_max_units_mech))), e_seed, w_seed, a_seed)
     cf, cz, ct = _deck_pick(M5_COMP_COMBOS, p2_idx, bs, "m6_p2_comp")
     return SearchTicket(t_id, "hflash_comp", int(p2_idx), f"{cf}:{cz}z:{ct}", f"comp_{cz}z", None, int(cz), str(ct), None, pmode, k0, pre_m, hq < 0.10, bool(cfg.use_work_order) and (hw < 0.55), max(1, min(int(cfg.phase2_batch_units), int(cfg.phase2_max_units_mech))), e_seed, w_seed, a_seed)
+
+
+def resolve_phase2_tail_horizon(p2_idx: int, cfg: M6TrainConfig) -> int:
+    if cfg.phase2_tail_choices:
+        return max(0, int(cfg.phase2_tail_choices[int(_mix_hash(int(cfg.seed) + 77_000, int(p2_idx), "m6_p2_tail") % len(cfg.phase2_tail_choices))]))
+    return max(0, int(cfg.phase2_tail_horizon))
 
 
 def _phase2_std(log_std: torch.Tensor, std_min: float, std_max: float) -> torch.Tensor:
@@ -1070,7 +1082,7 @@ class M6Trainer:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         assert self.aux_heads is None and self.anchor_policy is not None
         cfg, dev, G, H = self.cfg, self.device, int(self.cfg.phase2_groups), int(self.cfg.phase2_horizon)
-        tail_H = max(0, int(cfg.phase2_tail_horizon))
+        tail_H = resolve_phase2_tail_horizon(p2_idx, cfg)
         fp64 = dev.type == "cpu"
         was_train = self.policy.training
         self.policy.eval()
@@ -1257,7 +1269,7 @@ class M6Trainer:
         v_adv = adv_seq[alive_seq]
         return rollout, {
             "domain": str(tkt.domain), "family": str(tkt.family), "prior_mode": str(tkt.prior_mode),
-            "op_cost": float(costs.mean().item()), "tail_cost": (float(tail_costs.mean().item()) if tail_costs is not None else None),
+            "op_cost": float(costs.mean().item()), "tail_horizon": int(tail_H), "tail_cost": (float(tail_costs.mean().item()) if tail_costs is not None else None),
             "tail_rank_flip_rate": tail_rank_flip_rate,
             "trip_rate": float(trip_g.float().mean().item()),
             "adv_std": float(v_adv.std().item()) if v_adv.numel() > 1 else 0.0,
@@ -1496,8 +1508,9 @@ class M6Trainer:
                         if (cfg.stage == "phase1") or (cfg.stage == "all" and nxt <= p1_end):
                             prefetcher.submit(self._sample_phase1_ticket(nxt - 1), steps=int(cfg.episode_steps))
                         else:
-                            tk2 = self.phase2_ticket_sampler((nxt - p1_end - 1) if cfg.stage == "all" else (nxt - 1), cfg)
-                            prefetcher.submit(SearchTicket(**{**asdict(tk2), "prehistory_steps": 0}), steps=int(tk2.prehistory_steps) + int(cfg.phase2_horizon) + int(cfg.phase2_tail_horizon))
+                            nxt_p2 = (nxt - p1_end - 1) if cfg.stage == "all" else (nxt - 1)
+                            tk2 = self.phase2_ticket_sampler(nxt_p2, cfg)
+                            prefetcher.submit(SearchTicket(**{**asdict(tk2), "prehistory_steps": 0}), steps=int(tk2.prehistory_steps) + int(cfg.phase2_horizon) + resolve_phase2_tail_horizon(nxt_p2, cfg))
 
                 ts0 = time.perf_counter()
                 if in_p1:
@@ -1541,7 +1554,7 @@ class M6Trainer:
                         "step": step, "iter": step, "phase": "phase2",
                         "elapsed_s": round(self._elapsed_offset_s + (time.perf_counter() - self._t_start), 2), "ts": round(time.time(), 3),
                         "step_timers": {"t_env_s": round(cs["t_env_s"], 4), "t_rollout_s": round(cs["t_rollout_s"], 4), "t_update_s": round(us["t_update_s"], 4), "t_eval_s": 0.0},
-                        "op_cost": cs["op_cost"], "tail_cost": cs["tail_cost"], "tail_rank_flip_rate": cs["tail_rank_flip_rate"], "loss_total": us["loss_total"],
+                        "op_cost": cs["op_cost"], "tail_horizon": cs["tail_horizon"], "tail_cost": cs["tail_cost"], "tail_rank_flip_rate": cs["tail_rank_flip_rate"], "loss_total": us["loss_total"],
                         "loss_pi": None, "loss_aux": None, "mu_abs_max": us["mu_abs_max"],
                         "cum_sim_ticks": int(self.cum_sim_ticks),
                         "trip_rate": cs["trip_rate"],
@@ -1610,6 +1623,6 @@ class M6Trainer:
 __all__ = [
     "BLIND_START", "BLIND_WEIGHT", "M6TrainConfig", "M6Trainer", "build_m6_optimizer", "build_phase2_optimizer",
     "phase1_lr_at", "phase1_student_prob", "phase2_ema_tau", "phase2_teacher_weight",
-    "resolve_micro_batch", "run_m6_dev_eval",
+    "resolve_micro_batch", "resolve_phase2_tail_horizon", "run_m6_dev_eval",
     "sample_phase2_ticket", "should_use_grad_ckpt",
 ]

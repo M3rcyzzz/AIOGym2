@@ -97,6 +97,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--phase2-max-units-mech", type=int, default=8)
     ap.add_argument("--phase2-horizon", type=int, default=192)
     ap.add_argument("--phase2-tail-horizon", type=int, default=0)
+    ap.add_argument("--phase2-tail-choices", type=str, default=None)
     ap.add_argument("--phase2-gamma", type=float, default=0.99)
     ap.add_argument("--phase2-ent-coef", type=float, default=1e-3)
     ap.add_argument("--phase2-std-min", type=float, default=0.04)
@@ -129,6 +130,7 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
             raise ValueError(f"Unknown --eval-suites entry {s!r}; valid: {tuple(DEV_DIAG_SUITES.keys())}")
     full_steps = _parse_int_csv(args.full_eval_steps, flag_name="--full-eval-steps") if args.full_eval_steps is not None else (50, 120, 200, 350, 500, 580, 660)
     prefixes = _parse_int_csv(args.phase2_prefix_choices, flag_name="--phase2-prefix-choices", allow_zero=True) or (0, 32, 64, 128)
+    tail_choices = _parse_int_csv(args.phase2_tail_choices, flag_name="--phase2-tail-choices", allow_zero=True) or None
 
     return M6TrainConfig(
         size=str(_pick(args.size, "flagship", "flagship", flagship=fl)), out_dir=str(args.out_dir), seed=int(args.seed),
@@ -157,7 +159,7 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         phase2_ppo_epochs=int(args.phase2_ppo_epochs), phase2_groups=int(args.phase2_groups),
         phase2_batch_units=int(args.phase2_batch_units), phase2_max_units_48=int(args.phase2_max_units_48),
         phase2_max_units_mech=int(args.phase2_max_units_mech), phase2_horizon=int(args.phase2_horizon),
-        phase2_tail_horizon=int(args.phase2_tail_horizon),
+        phase2_tail_horizon=int(args.phase2_tail_horizon), phase2_tail_choices=tail_choices,
         phase2_gamma=float(args.phase2_gamma), phase2_ent_coef=float(args.phase2_ent_coef),
         phase2_std_min=float(args.phase2_std_min), phase2_std_max=float(args.phase2_std_max),
         phase2_prefix_choices=prefixes, phase2_outer_pi_kl_mult=float(args.phase2_outer_pi_kl_mult),

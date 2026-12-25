@@ -52,6 +52,7 @@ from aio.m6.trainer import (
     phase2_ema_tau,
     phase2_teacher_weight,
     resolve_micro_batch,
+    resolve_phase2_tail_horizon,
     sample_phase2_ticket,
     should_use_grad_ckpt,
 )
@@ -2008,6 +2009,96 @@ def test_phase2_long_prefix_chunked_state_carry_smoke(
     json.dumps(rows[0], allow_nan=False)
     out_txt = capsys.readouterr().out
     assert "tail=" in out_txt and "flip=" in out_txt
+
+
+def test_phase2_tail_choices_mixed_horizon_and_prefetcher_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`--phase2-tail-choices` deterministically mixes tails, matches prefetcher `steps`, and logs `tail_horizon` (#591 Comment #72)."""
+    import aio.m6.trainer as m6_tr
+
+    # (c) CLI parsing & config validation
+    ap = build_arg_parser()
+    cfg_def = build_m6_train_config_from_args(ap.parse_args(["--m6-flagship"]))
+    assert cfg_def.phase2_tail_choices is None and cfg_def.phase2_tail_horizon == 0
+    cfg_mix = build_m6_train_config_from_args(ap.parse_args(["--m6-flagship", "--phase2-tail-choices", "0,192"]))
+    assert cfg_mix.phase2_tail_choices == (0, 192) and cfg_mix.to_dict()["phase2_tail_choices"] == [0, 192]
+    assert build_m6_train_config_from_args(ap.parse_args(["--m6-flagship", "--phase2-tail-choices", ""])).phase2_tail_choices is None
+    with pytest.raises(ValueError, match="phase2-tail-choices"):
+        build_m6_train_config_from_args(ap.parse_args(["--m6-flagship", "--phase2-tail-choices", "-1,192"]))
+    with pytest.raises(ValueError, match="phase2_tail_choices"):
+        M6TrainConfig(phase2_tail_choices=(-1, 8))
+
+    # (a) `resolve_phase2_tail_horizon` default fallback & deterministic (0, 192) mixing
+    assert all(resolve_phase2_tail_horizon(i, M6TrainConfig(phase2_tail_horizon=0)) == 0 for i in range(16))
+    assert all(resolve_phase2_tail_horizon(i, M6TrainConfig(phase2_tail_horizon=192)) == 192 for i in range(16))
+    cfg_192 = M6TrainConfig(seed=6001, phase2_tail_horizon=64, phase2_tail_choices=(0, 192))
+    seq_a = [resolve_phase2_tail_horizon(i, cfg_192) for i in range(32)]
+    seq_b = [resolve_phase2_tail_horizon(i, cfg_192) for i in range(32)]
+    assert seq_a == seq_b and set(seq_a) == {0, 192}
+
+    # (a)+(b) End-to-end `phase2_collect` + `train()` prefetcher `steps` parity + JSONL `tail_horizon`
+    k0, H, tail_hi, B_u, G = 4, 8, 8, 2, 2
+    cfg_run = M6TrainConfig(
+        size="small", out_dir=str(tmp_path / "p2_tail_mix"), seed=6103, device="cpu", bf16=False,
+        stage="phase2", phase1_iters=0, phase2_iters=6, phase2_groups=G, phase2_batch_units=B_u,
+        phase2_horizon=H, phase2_tail_horizon=0, phase2_tail_choices=(0, tail_hi), phase2_ppo_epochs=1,
+        phase2_prefix_choices=(k0,), eval_every=0, full_eval_steps=(), save_every=0, env_workers=1, env_prefetch=4, resume="",
+    )
+    tails_6 = [resolve_phase2_tail_horizon(i, cfg_run) for i in range(6)]
+    assert set(tails_6) == {0, tail_hi} and set(tails_6[1:]) == {0, tail_hi}
+
+    submitted: dict[int, int] = {}
+    fetched: dict[int, int] = {}
+
+    class _SpyPrefetcher:
+        def __init__(self, *, workers: int, max_prefetch: int, steps: int) -> None:
+            self.steps = int(steps)
+
+        def submit(self, ticket: SearchTicket, *, steps: int | None = None) -> None:
+            submitted.setdefault(int(ticket.iter_idx), self.steps if steps is None else int(steps))
+
+        def get(self, ticket: SearchTicket, *, device: Any, steps: int | None = None) -> tuple[Any, Any, dict[str, Any]]:
+            eff = self.steps if steps is None else int(steps)
+            fetched[int(ticket.iter_idx)] = eff
+            return build_batch_for_search_ticket(ticket, steps=eff, device=device)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(m6_tr, "SearchBatchPrefetcher", _SpyPrefetcher)
+    tr = M6Trainer(
+        cfg_run,
+        phase2_ticket_sampler=lambda i, _c: _fast_linear_ticket(1_000_000 + i, prior_mode="full", use_work_order=True, prehistory_steps=k0, batch_size=B_u),
+    )
+
+    # Direct `phase2_collect` on both 0-tail and 8-tail batches
+    idx_0, idx_8 = tails_6.index(0), tails_6.index(tail_hi)
+    _, cs0 = tr.phase2_collect(idx_0)
+    _, cs8 = tr.phase2_collect(idx_8)
+    assert cs0["tail_horizon"] == 0 and cs0["tail_cost"] is None and cs0["tail_rank_flip_rate"] is None
+    assert cs0["sim_ticks"] == B_u * G * H
+    assert cs8["tail_horizon"] == tail_hi and cs8["tail_cost"] is not None and math.isfinite(cs8["tail_cost"])
+    assert cs8["tail_rank_flip_rate"] is not None and 0.0 <= cs8["tail_rank_flip_rate"] <= 1.0
+    assert cs8["sim_ticks"] == B_u * G * (H + tail_hi)
+
+    # Full `train()` verifies prefetcher `submit` steps == `phase2_collect` `get` steps == `k0 + H + tail_H` and JSONL rows
+    tr.train()
+    for p2_i, exp_tail in enumerate(tails_6):
+        tid = 1_000_000 + p2_i
+        exp_steps = k0 + H + exp_tail
+        assert fetched[tid] == exp_steps
+        if p2_i > 0:
+            assert submitted[tid] == exp_steps == fetched[tid]
+    rows = [json.loads(line) for line in (tmp_path / "p2_tail_mix" / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [r["tail_horizon"] for r in rows] == tails_6
+    for r, exp_tail in zip(rows, tails_6):
+        if exp_tail == 0:
+            assert r["tail_cost"] is None and r["tail_rank_flip_rate"] is None
+        else:
+            assert r["tail_cost"] is not None and math.isfinite(r["tail_cost"])
+            assert r["tail_rank_flip_rate"] is not None and 0.0 <= r["tail_rank_flip_rate"] <= 1.0
+
 
 
 
