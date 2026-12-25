@@ -98,6 +98,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--phase2-horizon", type=int, default=192)
     ap.add_argument("--phase2-tail-horizon", type=int, default=0)
     ap.add_argument("--phase2-tail-choices", type=str, default=None)
+    ap.add_argument("--phase2-amp-burst-steps", type=int, default=0)
+    ap.add_argument("--phase2-amp-burst-corr", type=float, default=0.0)
     ap.add_argument("--phase2-gamma", type=float, default=0.99)
     ap.add_argument("--phase2-ent-coef", type=float, default=1e-3)
     ap.add_argument("--phase2-std-min", type=float, default=0.04)
@@ -160,6 +162,7 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         phase2_batch_units=int(args.phase2_batch_units), phase2_max_units_48=int(args.phase2_max_units_48),
         phase2_max_units_mech=int(args.phase2_max_units_mech), phase2_horizon=int(args.phase2_horizon),
         phase2_tail_horizon=int(args.phase2_tail_horizon), phase2_tail_choices=tail_choices,
+        phase2_amp_burst_steps=int(args.phase2_amp_burst_steps), phase2_amp_burst_corr=float(args.phase2_amp_burst_corr),
         phase2_gamma=float(args.phase2_gamma), phase2_ent_coef=float(args.phase2_ent_coef),
         phase2_std_min=float(args.phase2_std_min), phase2_std_max=float(args.phase2_std_max),
         phase2_prefix_choices=prefixes, phase2_outer_pi_kl_mult=float(args.phase2_outer_pi_kl_mult),

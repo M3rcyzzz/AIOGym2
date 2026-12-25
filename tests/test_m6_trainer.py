@@ -2025,7 +2025,7 @@ def test_phase2_tail_choices_mixed_horizon_and_prefetcher_parity(
     assert cfg_mix.phase2_tail_choices == (0, 192) and cfg_mix.to_dict()["phase2_tail_choices"] == [0, 192]
     assert build_m6_train_config_from_args(ap.parse_args(["--m6-flagship", "--phase2-tail-choices", ""])).phase2_tail_choices is None
     with pytest.raises(ValueError, match="phase2-tail-choices"):
-        build_m6_train_config_from_args(ap.parse_args(["--m6-flagship", "--phase2-tail-choices", "-1,192"]))
+        build_m6_train_config_from_args(ap.parse_args(["--m6-flagship", "--phase2-tail-choices=-1,192"]))
     with pytest.raises(ValueError, match="phase2_tail_choices"):
         M6TrainConfig(phase2_tail_choices=(-1, 8))
 
@@ -2098,6 +2098,132 @@ def test_phase2_tail_choices_mixed_horizon_and_prefetcher_parity(
         else:
             assert r["tail_cost"] is not None and math.isfinite(r["tail_cost"])
             assert r["tail_rank_flip_rate"] is not None and 0.0 <= r["tail_rank_flip_rate"] <= 1.0
+
+
+def test_phase2_amp_burst_cli_validation_and_statistical_exactness() -> None:
+    """CLI parsing, validation bounds, and antithetic unit-variance directional burst statistics (#591 Comment #74)."""
+    import aio.m6.trainer as m6_tr
+
+    # 1. CLI parsing & config defaults / bounds
+    ap = build_arg_parser()
+    cfg_def = build_m6_train_config_from_args(ap.parse_args(["--m6-flagship"]))
+    assert cfg_def.phase2_amp_burst_steps == 0 and cfg_def.phase2_amp_burst_corr == 0.0
+    cfg_on = build_m6_train_config_from_args(
+        ap.parse_args(["--m6-flagship", "--phase2-amp-burst-steps", "8", "--phase2-amp-burst-corr", "0.7"])
+    )
+    assert cfg_on.phase2_amp_burst_steps == 8 and cfg_on.phase2_amp_burst_corr == pytest.approx(0.7)
+    assert cfg_on.to_dict()["phase2_amp_burst_steps"] == 8
+    assert cfg_on.to_dict()["phase2_amp_burst_corr"] == pytest.approx(0.7)
+    assert M6TrainConfig(phase2_amp_burst_steps=0, phase2_amp_burst_corr=0.95).phase2_amp_burst_corr == pytest.approx(0.95)
+    for bad_kw in (
+        {"phase2_amp_burst_steps": -1},
+        {"phase2_amp_burst_corr": -0.01},
+        {"phase2_amp_burst_corr": 0.96},
+        {"phase2_amp_burst_corr": float("nan")},
+    ):
+        with pytest.raises(ValueError, match="phase2_amp_burst"):
+            M6TrainConfig(**bad_kw)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="phase2_amp_burst_steps"):
+        build_m6_train_config_from_args(ap.parse_args(["--m6-flagship", "--phase2-amp-burst-steps", "-2"]))
+    with pytest.raises(ValueError, match="phase2_amp_burst_corr"):
+        build_m6_train_config_from_args(ap.parse_args(["--m6-flagship", "--phase2-amp-burst-corr", "0.96"]))
+
+    # 2. Statistical exactness of `_sample_phase2_amp_burst` for even G=4 (antithetic pairing) and odd G=3
+    gen = torch.Generator(device="cpu").manual_seed(2026074)
+    s4 = m6_tr._sample_phase2_amp_burst(8192, 4, gen)
+    assert s4.shape == (8192, 4)
+    assert float(s4.sum(dim=1).abs().max().item()) < 1e-6, "G=4 burst must be exact zero-sum per unit"
+    s4_sorted = s4.sort(dim=1).values
+    assert float((s4_sorted + s4_sorted.flip(1)).abs().max().item()) == 0.0, "G=4 must have exact [z, -z] antithetic pairs"
+    assert bool(((s4 > 0.0).sum(dim=1) == 2).all().item()) and bool(((s4 < 0.0).sum(dim=1) == 2).all().item())
+    assert abs(float(s4.mean().item())) < 0.05
+    assert abs(float(s4.var(unbiased=False).item()) - 1.0) < 0.05
+    for g_i in range(4):
+        assert abs(float(s4[:, g_i].mean().item())) < 0.05
+        assert abs(float(s4[:, g_i].var(unbiased=False).item()) - 1.0) < 0.05
+
+    s3 = m6_tr._sample_phase2_amp_burst(8192, 3, gen)
+    assert s3.shape == (8192, 3) and float(s3.sum(dim=1).abs().max().item()) < 1e-6
+    assert abs(float(s3.mean().item())) < 0.05 and abs(float(s3.var(unbiased=False).item()) - 1.0) < 0.05
+
+    # 3. Coordinate-wise directional blend preserves exact zero-mean & unit-variance, falling back to isotropic at mu~0
+    c = 0.7
+    b_s = math.sqrt(1.0 - c * c)
+    eps_raw = torch.randn((8192 * 4, 3), generator=gen, dtype=torch.float32)
+    mu_t = torch.tensor([0.5, -0.4, 5e-4], dtype=torch.float32).expand(8192 * 4, 3)
+    dir_t = torch.where(mu_t.abs() > 1e-3, mu_t.sign(), torch.zeros_like(mu_t))
+    eps_mix = torch.where(dir_t != 0.0, b_s * eps_raw + c * s4.reshape(-1, 1) * dir_t, eps_raw)
+    for m_i in (0, 1, 2):
+        assert abs(float(eps_mix[:, m_i].mean().item())) < 0.05
+        assert abs(float(eps_mix[:, m_i].var(unbiased=False).item()) - 1.0) < 0.05
+    assert torch.equal(eps_mix[:, 2], eps_raw[:, 2]), "|mu| <= 1e-3 must keep pure isotropic Gaussian"
+
+
+def test_phase2_amp_burst_zero_invariance_and_hflash_e2e(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Zero-change invariance for steps=0 or corr=0.0, and real Hflash Phase 2 collect+update+train with burst (#591 #74)."""
+    B_u, G, k0, H, tail_H = 4, 4, 8, 24, 8
+    tkt = _fast_linear_ticket(74_001, prior_mode="mixed", use_work_order=True, prehistory_steps=k0, batch_size=B_u)
+
+    def _mk_trainer(tag: str, *, burst_steps: int, burst_corr: float, tail_h: int = 0) -> M6Trainer:
+        cfg = M6TrainConfig(
+            size="small", out_dir=str(tmp_path / tag), seed=6174, device="cpu", bf16=False,
+            stage="phase2", phase1_iters=0, phase2_iters=1, phase2_groups=G, phase2_batch_units=B_u,
+            phase2_horizon=H, phase2_tail_horizon=tail_h, phase2_ppo_epochs=2,
+            phase2_amp_burst_steps=burst_steps, phase2_amp_burst_corr=burst_corr,
+            phase2_prefix_choices=(k0,), eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+        )
+        return M6Trainer(cfg, phase2_ticket_sampler=lambda _i, _c: tkt)
+
+    # 1. Exact bit-for-bit invariance when steps=0 or corr=0.0
+    tr_base = _mk_trainer("base", burst_steps=0, burst_corr=0.0)
+    sd0 = {k: v.detach().clone() for k, v in tr_base.policy.state_dict().items()}
+    ro0, cs0 = tr_base.phase2_collect(0)
+    assert cs0["amp_burst_ret_corr"] is None and cs0["amp_burst_restrain_win_rate"] is None
+
+    for tag, bs, bc in (("steps0_corr07", 0, 0.7), ("steps8_corr0", 8, 0.0)):
+        tr_z = _mk_trainer(tag, burst_steps=bs, burst_corr=bc)
+        tr_z.policy.load_state_dict(sd0, strict=True)
+        tr_z.anchor_policy.load_state_dict(sd0, strict=True)  # type: ignore[union-attr]
+        ro_z, cs_z = tr_z.phase2_collect(0)
+        assert cs_z["amp_burst_ret_corr"] is None and cs_z["amp_burst_restrain_win_rate"] is None
+        assert cs_z["op_cost"] == cs0["op_cost"]
+        for key in ("u_raw", "lp_old", "adv", "act_mask", "alive_pre"):
+            assert torch.equal(ro_z[key], ro0[key]), f"Zero-change invariance failed on {tag}:{key}"
+
+    # 2. End-to-end real Hflash `phase2_collect` + `phase2_update` + `train()` with burst=(8, 0.7) and tail_H=8
+    tr_b = _mk_trainer("burst_e2e", burst_steps=8, burst_corr=0.7, tail_h=tail_H)
+    tr_b.policy.load_state_dict(sd0, strict=True)
+    tr_b.ema_policy.load_state_dict(sd0, strict=True)
+    tr_b.anchor_policy.load_state_dict(sd0, strict=True)  # type: ignore[union-attr]
+    ro_b, cs_b = tr_b.phase2_collect(0)
+    assert cs_b["amp_burst_ret_corr"] is not None and math.isfinite(cs_b["amp_burst_ret_corr"])
+    assert -1.0 <= cs_b["amp_burst_ret_corr"] <= 1.0
+    assert cs_b["amp_burst_restrain_win_rate"] is not None and math.isfinite(cs_b["amp_burst_restrain_win_rate"])
+    assert 0.0 <= cs_b["amp_burst_restrain_win_rate"] <= 1.0
+    assert not torch.equal(ro_b["u_raw"][:, :8], ro0["u_raw"][:, :8]), "Active burst should alter early-segment actions"
+
+    us_b = tr_b.phase2_update(ro_b, lr_now=2e-5)
+    for k_m in ("loss_total", "loss_ppo", "kl_ema", "entropy", "grad_norm"):
+        assert math.isfinite(us_b[k_m]), f"Non-finite phase2_update metric {k_m}={us_b[k_m]}"
+    assert us_b["grad_norm"] > 0.0
+
+    # Reset and run 1 full `train()` step to verify strict JSONL & console logging
+    tr_b.policy.load_state_dict(sd0, strict=True)
+    tr_b.ema_policy.load_state_dict(sd0, strict=True)
+    tr_b.anchor_policy.load_state_dict(sd0, strict=True)  # type: ignore[union-attr]
+    capsys.readouterr()
+    res = tr_b.train()
+    assert res["completed_step"] == 1 and res["phase"] == "phase2"
+    rows = [json.loads(line) for line in (tmp_path / "burst_e2e" / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 1
+    assert rows[0]["amp_burst_ret_corr"] is not None and -1.0 <= rows[0]["amp_burst_ret_corr"] <= 1.0
+    assert rows[0]["amp_burst_restrain_win_rate"] is not None and 0.0 <= rows[0]["amp_burst_restrain_win_rate"] <= 1.0
+    json.dumps(rows[0], allow_nan=False)
+    out_txt = capsys.readouterr().out
+    assert "burst_r=" in out_txt and "rwin=" in out_txt
+
 
 
 
