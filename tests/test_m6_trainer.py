@@ -2561,6 +2561,11 @@ def test_phase1_omniplan_e2e_zero_aux_prev_act_outer_pi_hold_gate_ckpt_and_phase
     monkeypatch.setattr(AIOM2Controller, "act", orig_act)
     monkeypatch.setattr(m6_tr, "hflash_step", orig_hstep)
 
+    # Compute the exact deterministic orc_idx for (seed=6203, step_idx=1, B=4, p_student=0.5)
+    gen_chk = torch.Generator(device="cpu").manual_seed(((6203 * 1000003) ^ (1 * 7919) ^ 0x6D61696E) & 0x7FFFFFFF)
+    orc_idx_chk = (~(torch.rand(4, generator=gen_chk) < 0.5)).nonzero().flatten()
+    assert 0 < int(orc_idx_chk.numel()) < 4
+
     assert traj_n["aux_targets"] == {}
     assert bool(traj_n["dir_known"].all().item())
     assert len(seen_prev_acts) == 16 and len(exec_acts) == 16
@@ -2568,10 +2573,11 @@ def test_phase1_omniplan_e2e_zero_aux_prev_act_outer_pi_hold_gate_ckpt_and_phase
     diff_from_raw = 0
     for k in range(1, 16):
         assert seen_prev_acts[k] is not None
-        assert torch.allclose(seen_prev_acts[k], exec_acts[k - 1], atol=1e-6), (
-            f"teacher_ctl._prev_act at tick {k} must match realized exec at tick {k - 1}"
+        assert int(seen_prev_acts[k].shape[0]) == int(orc_idx_chk.numel())
+        assert torch.allclose(seen_prev_acts[k], exec_acts[k - 1].index_select(0, orc_idx_chk), atol=1e-6), (
+            f"teacher_ctl._prev_act at tick {k} must match realized exec[orc_idx] at tick {k - 1}"
         )
-        if not torch.allclose(teacher_raw_acts[k - 1], exec_acts[k - 1], atol=1e-4):
+        if not torch.allclose(teacher_raw_acts[k - 1], exec_acts[k - 1].index_select(0, orc_idx_chk), atol=1e-4):
             diff_from_raw += 1
     assert diff_from_raw >= 4, "Test must exercise ticks where realized exec differs from unclipped teacher proposal"
 
@@ -2710,6 +2716,201 @@ def test_phase1_omniplan_e2e_zero_aux_prev_act_outer_pi_hold_gate_ckpt_and_phase
     assert tr_hg.phase1_teacher_net is None
     assert tr_hg.aux_heads is None
     assert tr_hg.anchor_policy is not None
+
+
+def test_phase1_omniplan_subset_rollout_matches_step_by_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bit-parity test: OmniPlan subset rollout + single-shot forward_seq relabel matches step-by-step AIOM2Controller (<1e-4)."""
+    from aio.m2_net import AIOM2Controller, AIOM2Net
+    from aio.m4.m5_controller import compute_public_write_auth_and_clip
+    import aio.m6.trainer as m6_tr
+
+    torch.manual_seed(6301)
+    tiny_teacher = AIOM2Net(d=32, n_layers=2, n_heads=2, d_pair=8, n_plan_iters=1, window=32).eval()
+
+    def _run_and_verify(
+        tag: str,
+        *,
+        prior_mode: str,
+        use_work_order: bool,
+        p_student: float,
+        batch_size: int = 4,
+        pre: int = 8,
+        t_ctrl: int = 16,
+        teacher_net: Any = tiny_teacher,
+    ) -> None:
+        cfg = M6TrainConfig(
+            size="small", out_dir=str(tmp_path / tag), seed=6307, device="cpu", bf16=False,
+            stage="phase1", phase1_teacher="omniplan", phase1_teacher_ckpt="<in-memory>",
+            aux_coef=0.0, phase1_iters=1, phase2_iters=0, phase1_batch_size=batch_size,
+            episode_steps=t_ctrl, max_prehistory=pre, updates_per_iter=1, update_micro_batch=batch_size,
+            eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+        )
+        tkt = _fast_linear_ticket(
+            13 if prior_mode == "full" else (17 if prior_mode == "none" else 23),
+            prior_mode=prior_mode, use_work_order=use_work_order, prehistory_steps=pre, batch_size=batch_size,
+        )
+        tr = M6Trainer(cfg, ticket_sampler=lambda _idx, _tc: tkt, phase1_teacher_policy=teacher_net)
+        with torch.no_grad():
+            tr.policy.mu_head[3].weight.normal_(0.0, 0.25)
+            tr.policy.mu_head[3].bias.uniform_(-0.2, 0.2)
+
+        # Compute exact expected student/teacher split
+        gen_exp = torch.Generator(device="cpu").manual_seed(((6307 * 1000003) ^ (1 * 7919) ^ 0x6D61696E) & 0x7FFFFFFF)
+        is_stu_exp = torch.zeros(batch_size, dtype=torch.bool) if p_student <= 0.0 else (torch.rand(batch_size, generator=gen_exp) < p_student)
+        n_stu = int(is_stu_exp.sum().item())
+        n_orc = batch_size - n_stu
+
+        # Shadow a reference full-batch step-by-step AIOM2Controller on the exact same rollout obs & exec actions
+        ref_ctl = AIOM2Controller(teacher_net, device=torch.device("cpu"), amp=False, sync_every=0, strict_finite=False)
+        ref_ctl.reset()
+        ref_ctl._units = "normalized"
+        ref_ora_l: list[torch.Tensor] = []
+        ref_auth_l: list[torch.Tensor] = []
+        cur_obs_raw: list[Any] = [None]
+        cur_obs_masked: list[Any] = [None]
+        tick_idx = [0]
+
+        orig_obs = m6_tr.hflash_observe
+        orig_mask = m6_tr._mask_obs_by_prior
+        orig_step = m6_tr.hflash_step
+        orig_pol_step = tr.policy.step
+        orig_t_act = AIOM2Controller.act
+        orig_t_seq = teacher_net.forward_seq
+
+        pol_batch_sizes: list[int] = []
+        teacher_act_batch_sizes: list[int] = []
+        teacher_seq_calls: list[int] = []
+
+        def _spy_obs(b: Any, st: Any, k: int, **kw: Any) -> Any:
+            o = orig_obs(b, st, k, **kw)
+            if int(b.n) == batch_size:
+                cur_obs_raw[0] = o
+            return o
+
+        def _spy_mask(obs: Any, prior_b: Any, pm: str) -> Any:
+            om = orig_mask(obs, prior_b, pm)
+            cur_obs_masked[0] = om
+            return om
+
+        def _spy_hstep(b: Any, st: Any, a: torch.Tensor, k: int, **kw: Any) -> tuple[Any, Any]:
+            if int(b.n) == batch_size and tick_idx[0] < pre + t_ctrl:
+                t_now = tick_idx[0]
+                a_ref_raw = orig_t_act(ref_ctl, cur_obs_masked[0]).to(torch.float32).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
+                if t_now >= pre:
+                    auth_r, pub_r = compute_public_write_auth_and_clip(
+                        cur_obs_raw[0], a_ref_raw, device=torch.device("cpu"), unbatched=False, use_fp64=True
+                    )
+                    gs_m = cur_obs_masked[0]["gain_sign"]
+                    ss_r = torch.where(gs_m < -0.5, -torch.ones_like(gs_m), torch.ones_like(gs_m)).float()
+                    mm_r = cur_obs_masked[0]["mv_mask"].float()
+                    ref_auth_l.append(auth_r)
+                    ref_ora_l.append((pub_r * ss_r * mm_r).clamp(-1.0, 1.0))
+                ref_ctl._prev_act = a.detach().to(torch.float32).clone()
+                tick_idx[0] += 1
+            return orig_step(b, st, a, k, **kw)
+
+        def _spy_pol_step(*args: Any, **kwargs: Any) -> Any:
+            pol_batch_sizes.append(int(args[0].shape[0]))
+            return orig_pol_step(*args, **kwargs)
+
+        def _spy_t_act(self_ctl: AIOM2Controller, obs: Any) -> torch.Tensor:
+            if self_ctl is not ref_ctl:
+                teacher_act_batch_sizes.append(int(obs["cv_value"].shape[0]))
+            return orig_t_act(self_ctl, obs)
+
+        def _spy_t_seq(*args: Any, **kwargs: Any) -> Any:
+            teacher_seq_calls.append(int(args[0].shape[0]))
+            return orig_t_seq(*args, **kwargs)
+
+        monkeypatch.setattr(m6_tr, "hflash_observe", _spy_obs)
+        monkeypatch.setattr(m6_tr, "_mask_obs_by_prior", _spy_mask)
+        monkeypatch.setattr(m6_tr, "hflash_step", _spy_hstep)
+        monkeypatch.setattr(tr.policy, "step", _spy_pol_step)
+        monkeypatch.setattr(AIOM2Controller, "act", _spy_t_act)
+        monkeypatch.setattr(teacher_net, "forward_seq", _spy_t_seq)
+        try:
+            traj, met = tr.phase1_collect(1, p_student=p_student)
+        finally:
+            monkeypatch.setattr(m6_tr, "hflash_observe", orig_obs)
+            monkeypatch.setattr(m6_tr, "_mask_obs_by_prior", orig_mask)
+            monkeypatch.setattr(m6_tr, "hflash_step", orig_step)
+            monkeypatch.setattr(tr.policy, "step", orig_pol_step)
+            monkeypatch.setattr(AIOM2Controller, "act", orig_t_act)
+            monkeypatch.setattr(teacher_net, "forward_seq", orig_t_seq)
+
+        assert tick_idx[0] == pre + t_ctrl
+        ref_ora = torch.stack(ref_ora_l, dim=1)
+        ref_auth = torch.stack(ref_auth_l, dim=1)
+        # Verify subsetting invariants
+        if n_stu == 0:
+            assert pol_batch_sizes == []
+            assert teacher_seq_calls == []
+            assert teacher_act_batch_sizes == [batch_size] * (pre + t_ctrl)
+        else:
+            assert pol_batch_sizes == [n_stu] * (pre + t_ctrl)
+            assert sum(teacher_seq_calls) == n_stu
+            if n_orc == 0:
+                assert teacher_act_batch_sizes == []
+                assert math.isnan(met["tbh"])
+            else:
+                assert teacher_act_batch_sizes == [n_orc] * (pre + t_ctrl)
+
+        # Verify exact FP32 bit parity (< 1e-4) on BOTH teacher and student units!
+        max_diff = float((traj["oracle_a_can"] - ref_ora).abs().max().item())
+        assert max_diff < 1e-4, f"[{tag}] max |fast - ref| = {max_diff:.3e} >= 1e-4"
+        if n_stu == 0:
+            assert max_diff == 0.0, f"[{tag}] p_student=0.0 must have exact 0.0 drift"
+        # Recompute expected action_mask from ref_auth + alive + mv_mask + hold_ok (same hold_ok on orc_idx)
+        # Note: hold_ok only affects orc_idx (and is bit-identical on orc_idx), while stu_idx has hold_ok=True
+        stu_mask_ref = ref_auth[is_stu_exp] & (traj["mv_mask"][is_stu_exp, pre:] > 0.5) & traj["alive_ctrl"][is_stu_exp, :, None]
+        assert torch.equal(traj["action_mask"][is_stu_exp], stu_mask_ref), f"[{tag}] student action_mask mismatch"
+        if n_orc > 0:
+            orc_u = ~is_stu_exp
+            # On orc_idx, hold_ok may mask whole units False; wherever unit passed hold_ok, mask matches ref_auth exactly
+            unit_kept = traj["action_mask"][orc_u].any(dim=(1, 2))
+            orc_mask_ref = (ref_auth[orc_u] & (traj["mv_mask"][orc_u, pre:] > 0.5) & traj["alive_ctrl"][orc_u, :, None]) & unit_kept[:, None, None]
+            assert torch.equal(traj["action_mask"][orc_u], orc_mask_ref), f"[{tag}] teacher action_mask mismatch"
+
+    # 1. Mixed DAgger (p_student=0.5) on normal 12x5 (full prior), blind+wired (none prior), mixed+wired, T>window, and pre=0
+    _run_and_verify("full_p05", prior_mode="full", use_work_order=False, p_student=0.5)
+    _run_and_verify("blind_wired_p05", prior_mode="none", use_work_order=True, p_student=0.5)
+    _run_and_verify("mixed_wired_p05", prior_mode="mixed", use_work_order=True, p_student=0.5)
+    _run_and_verify("pre0_p05", prior_mode="full", use_work_order=True, p_student=0.5, pre=0, t_ctrl=12)
+    short_win_teacher = AIOM2Net(d=32, n_layers=2, n_heads=2, d_pair=8, n_plan_iters=1, window=16).eval()
+    _run_and_verify("gt_window_p05", prior_mode="none", use_work_order=True, p_student=0.5, pre=8, t_ctrl=16, teacher_net=short_win_teacher)
+    # 2. All-student (p_student=1.0, orc_idx empty) on both normal and blind+wired
+    _run_and_verify("full_p10", prior_mode="full", use_work_order=False, p_student=1.0)
+    _run_and_verify("blind_wired_p10", prior_mode="none", use_work_order=True, p_student=1.0)
+    # 3. All-teacher (p_student=0.0, stu_idx empty) -> zero drift, zero policy.step / forward_seq calls
+    _run_and_verify("full_p00", prior_mode="full", use_work_order=False, p_student=0.0)
+    _run_and_verify("blind_wired_p00", prior_mode="none", use_work_order=True, p_student=0.0)
+
+    # 4. Also verify Oracle teacher student-rollout subsetting (runs policy.step ONLY on stu_idx with bit-identical outputs)
+    cfg_orc = M6TrainConfig(
+        size="small", out_dir=str(tmp_path / "orc_sub"), seed=6311, device="cpu", bf16=False,
+        stage="phase1", phase1_teacher="oracle", aux_coef=0.0, phase1_iters=1, phase2_iters=0,
+        phase1_batch_size=4, episode_steps=12, max_prehistory=4, updates_per_iter=1,
+        update_micro_batch=4, oracle_horizon=32, eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+    )
+    tkt_o = _fast_linear_ticket(31, prior_mode="full", use_work_order=False, prehistory_steps=4, batch_size=4)
+    tr_o = M6Trainer(cfg_orc, ticket_sampler=lambda _idx, _tc: tkt_o)
+    gen_o = torch.Generator(device="cpu").manual_seed(((6311 * 1000003) ^ (1 * 7919) ^ 0x6D61696E) & 0x7FFFFFFF)
+    n_stu_o = int((torch.rand(4, generator=gen_o) < 0.5).sum().item())
+    assert 0 < n_stu_o < 4
+    seen_bs_o: list[int] = []
+    orig_os = tr_o.policy.step
+    monkeypatch.setattr(tr_o.policy, "step", lambda *a, **kw: (seen_bs_o.append(int(a[0].shape[0])), orig_os(*a, **kw))[1])
+    traj_o, _ = tr_o.phase1_collect(1, p_student=0.5)
+    seen_bs_o0: list[int] = []
+    monkeypatch.setattr(tr_o.policy, "step", lambda *a, **kw: (seen_bs_o0.append(int(a[0].shape[0])), orig_os(*a, **kw))[1])
+    tr_o.phase1_collect(1, p_student=0.0)
+    monkeypatch.setattr(tr_o.policy, "step", orig_os)
+    assert seen_bs_o == [n_stu_o] * 16
+    assert seen_bs_o0 == []
+    assert bool(traj_o["action_mask"].any().item())
+
 
 
 
