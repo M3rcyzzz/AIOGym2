@@ -1143,18 +1143,24 @@ class M6Trainer:
             ur_l.append(u_raw); lp_l.append(lp_old); am_l.append(act_m); al_l.append(alive_pre); c_l.append(ct); ex_l.append(exec_t)
 
         costs, alive_seq, act_seq = torch.stack(c_l, dim=1), torch.stack(al_l, dim=1), torch.stack(am_l, dim=1)
-        _, adv_seq = _compute_rloo_returns_and_advantages(costs, alive_seq, G, float(cfg.phase2_gamma))
+        ret_seq, adv_seq = _compute_rloo_returns_and_advantages(costs, alive_seq, G, float(cfg.phase2_gamma))
         ex_g, am_g = torch.stack(ex_l, dim=1).reshape(B_u, G, H, M), act_seq.reshape(B_u, G, H, M)
         am_gf = am_g.float()
         cnt_g = am_gf.sum(dim=1).clamp_min(1.0)
         mean_g = (ex_g * am_gf).sum(dim=1, keepdim=True) / cnt_g[:, None]
         var_g = ((ex_g - mean_g).square() * am_gf).sum(dim=1) / cnt_g
-        opi_active_ports = int((outer_pi_u & ((var_g > 1e-12) & (am_g.sum(dim=1) >= 2)).any(dim=1)).sum().item())
-        has_opi_u = outer_pi_u.any(dim=-1)
-        has_opi_bg = has_opi_u.repeat_interleave(G)
-        v_adv_opi, v_adv_non = adv_seq[alive_seq & has_opi_bg[:, None]], adv_seq[alive_seq & (~has_opi_bg[:, None])]
-        opi_adv_std = (float(v_adv_opi.std().item()) if v_adv_opi.numel() > 1 else 0.0) if bool(has_opi_u.any().item()) else None
-        non_opi_adv_std = (float(v_adv_non.std().item()) if v_adv_non.numel() > 1 else 0.0) if bool((~has_opi_u).any().item()) else None
+        opi_w_m = outer_pi_u[:, None, :] & (am_g.sum(dim=1) >= 2)
+        opi_active_ports = int((opi_w_m & (var_g > 1e-12)).any(dim=1).sum().item())
+        opi_act_spread = float(var_g[opi_w_m].clamp_min(0.0).sqrt().mean().item()) if bool(opi_w_m.any().item()) else None
+        ret_g, al_g = ret_seq.reshape(B_u, G, H), alive_seq.reshape(B_u, G, H)
+        al_gf = al_g.float()
+        al_cnt = al_gf.sum(dim=1).clamp_min(1.0)
+        ret_mean = (ret_g * al_gf).sum(dim=1, keepdim=True) / al_cnt[:, None]
+        ret_grp_std = (((ret_g - ret_mean).square() * al_gf).sum(dim=1) / al_cnt).clamp_min(0.0).sqrt()
+        ret_valid, has_opi_u = (al_g.sum(dim=1) >= 2), outer_pi_u.any(dim=-1)
+        m_ret_opi, m_ret_non = ret_valid & has_opi_u[:, None], ret_valid & (~has_opi_u[:, None])
+        opi_raw_ret_std = (float(ret_grp_std[m_ret_opi].mean().item()) if bool(m_ret_opi.any().item()) else 0.0) if bool(has_opi_u.any().item()) else None
+        non_opi_raw_ret_std = (float(ret_grp_std[m_ret_non].mean().item()) if bool(m_ret_non.any().item()) else 0.0) if bool((~has_opi_u).any().item()) else None
         rollout: dict[str, Any] = {
             "B_u": B_u, "G": G, "k0": k0, "teacher_w": float(teacher_w),
             "outer_pi_bm": outer_pi_bm.detach().cpu(),
@@ -1177,8 +1183,8 @@ class M6Trainer:
             "domain": str(tkt.domain), "family": str(tkt.family), "prior_mode": str(tkt.prior_mode),
             "op_cost": float(costs.mean().item()), "trip_rate": float(trip_g.float().mean().item()),
             "adv_std": float(v_adv.std().item()) if v_adv.numel() > 1 else 0.0,
-            "outer_pi_active_ports": opi_active_ports,
-            "outer_pi_adv_std": opi_adv_std, "non_outer_pi_adv_std": non_opi_adv_std,
+            "outer_pi_active_ports": opi_active_ports, "outer_pi_action_spread": opi_act_spread,
+            "outer_pi_raw_ret_std": opi_raw_ret_std, "non_outer_pi_raw_ret_std": non_opi_raw_ret_std,
             "teacher_w": float(teacher_w),
             "mean_std": std_sum / float(max(1, H)), "sim_ticks": int(bg * H),
             "t_env_s": float(t_env_s), "t_rollout_s": float(time.perf_counter() - t0_r),
@@ -1447,13 +1453,18 @@ class M6Trainer:
                         "loss_ppo": us["loss_ppo"], "adv_std": cs["adv_std"], "mean_std": cs["mean_std"],
                         "kl_outer_pi": us["kl_outer_pi"], "kl_other": us["kl_other"],
                         "outer_pi_active_ports": cs["outer_pi_active_ports"],
-                        "outer_pi_adv_std": cs["outer_pi_adv_std"], "non_outer_pi_adv_std": cs["non_outer_pi_adv_std"],
+                        "outer_pi_action_spread": cs["outer_pi_action_spread"],
+                        "outer_pi_raw_ret_std": cs["outer_pi_raw_ret_std"],
+                        "non_outer_pi_raw_ret_std": cs["non_outer_pi_raw_ret_std"],
                         "loss_bc": us["loss_bc"], "teacher_w": us["teacher_w"],
                         "lr": lr, "domain": cs["domain"], "family": cs["family"],
                     }
                     p2_x = (f" bc={us['loss_bc']:.4f} tw={us['teacher_w']:.2f}" if us["teacher_w"] > 0.0 else "") + (
-                        f" opi_p={cs['outer_pi_active_ports']}" + (f" kl_opi={us['kl_outer_pi']:.4f}" if us["kl_outer_pi"] is not None else "")
-                        if (cs["outer_pi_active_ports"] > 0 or us["kl_outer_pi"] is not None) else ""
+                        f" opi_p={cs['outer_pi_active_ports']}"
+                        + (f" opi_sp={cs['outer_pi_action_spread']:.4f}" if cs["outer_pi_action_spread"] is not None else "")
+                        + (f" opi_rstd={cs['outer_pi_raw_ret_std']:.3f}" if cs["outer_pi_raw_ret_std"] is not None else "")
+                        + (f" kl_opi={us['kl_outer_pi']:.4f}" if us["kl_outer_pi"] is not None else "")
+                        if (cs["outer_pi_active_ports"] > 0 or us["kl_outer_pi"] is not None or cs["outer_pi_raw_ret_std"] is not None) else ""
                     )
                     print(
                         f"[m6:p2 step={step}/{tot}] {cs['domain']}({cs['family']}) op={cs['op_cost']:.2f} "

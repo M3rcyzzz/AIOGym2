@@ -1282,8 +1282,10 @@ def test_phase2_per_port_kl_weighting_and_metrics(tmp_path: Path) -> None:
 
 
 def test_phase2_outer_pi_fork_and_advantage_diagnostics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify `outer_pi_active_ports`, `outer_pi_adv_std`, and `non_outer_pi_adv_std` diagnostics in `phase2_collect`."""
-    # A. Batch containing BOTH units with `outer_pi_bm` ports AND units without!
+    """Verify scale-sensitive `outer_pi_raw_ret_std`, `non_outer_pi_raw_ret_std`, `outer_pi_action_spread`, and `outer_pi_active_ports`."""
+    import aio.m6.trainer as m6_tr
+
+    # A. Batch containing BOTH units with `outer_pi_bm` ports AND units without (G=4 CRN forks)!
     def _builder_both_unit_types(t: SearchTicket, *, steps: int, device: Any) -> tuple[Any, Any, dict[str, Any]]:
         for off in range(20):
             base4 = PR.build(4, seed=t.env_seed + off, dims=(12, 5, 2, 2), family="standard_v2", permute_slots=True)
@@ -1307,39 +1309,75 @@ def test_phase2_outer_pi_fork_and_advantage_diagnostics(tmp_path: Path, monkeypa
 
     cfg = M6TrainConfig(
         size="small", out_dir=str(tmp_path / "p2_diag"), seed=6071, device="cpu", bf16=False,
-        stage="phase2", phase1_iters=0, phase2_iters=1, phase2_groups=2, phase2_batch_units=4,
+        stage="phase2", phase1_iters=0, phase2_iters=1, phase2_groups=4, phase2_batch_units=4,
         phase2_horizon=12, phase2_ppo_epochs=1, phase2_prefix_choices=(0,),
         eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
     )
     tkt = _fast_linear_ticket(21, prior_mode="full", use_work_order=True, prehistory_steps=0, batch_size=4)
     tr = M6Trainer(cfg, phase2_ticket_sampler=lambda _i, _c: tkt, batch_builder=_builder_both_unit_types)
+
+    orig_step_cost = m6_tr._step_cost
+    cap_costs: list[torch.Tensor] = []
+    cost_scale = {"val": 1.0}
+
+    def _scaled_step_cost(out_step: Any, dev: torch.device, extra_dead: Any = None) -> tuple[torch.Tensor, torch.Tensor]:
+        ct, ev = orig_step_cost(out_step, dev, extra_dead=extra_dead)
+        ct_s = ct * float(cost_scale["val"])
+        cap_costs.append(ct_s.detach().cpu())
+        return ct_s, ev
+
+    monkeypatch.setattr(m6_tr, "_step_cost", _scaled_step_cost)
     ro, cs = tr.phase2_collect(0)
-    opi_u = ro["outer_pi_bm"][::2]  # (B_u=4, M=5)
-    am_u = ro["act_mask"].reshape(4, 2, 12, 5).sum(dim=1).any(dim=1)
+    costs_1 = torch.stack(cap_costs, dim=1)  # (B_u*G, H)
+    opi_u = ro["outer_pi_bm"][::4]  # (B_u=4, M=5)
+    am_u = (ro["act_mask"].reshape(4, 4, 12, 5).sum(dim=1) >= 2).any(dim=1)
     expected_writable_opi = int((opi_u & am_u).sum().item())
     assert expected_writable_opi > 0
     assert cs["outer_pi_active_ports"] == expected_writable_opi
-    assert cs["outer_pi_adv_std"] is not None and cs["non_outer_pi_adv_std"] is not None
-    # Exact match against independent subset std on rollout adv/alive_pre!
-    has_opi_bg = ro["outer_pi_bm"].any(dim=-1)
-    al = ro["alive_pre"]
-    adv = ro["adv"]
-    exp_opi_std = float(adv[al & has_opi_bg[:, None]].std().item())
-    exp_non_std = float(adv[al & (~has_opi_bg[:, None])].std().item())
-    assert cs["outer_pi_adv_std"] == pytest.approx(exp_opi_std, rel=1e-6)
-    assert cs["non_outer_pi_adv_std"] == pytest.approx(exp_non_std, rel=1e-6)
-    assert cs["outer_pi_adv_std"] > 0.0 and cs["non_outer_pi_adv_std"] > 0.0
+    assert cs["outer_pi_action_spread"] is not None and cs["outer_pi_action_spread"] > 0.0
+    assert cs["outer_pi_raw_ret_std"] is not None and cs["non_outer_pi_raw_ret_std"] is not None
+    assert "outer_pi_adv_std" not in cs and "non_outer_pi_adv_std" not in cs
 
-    # B. Identical actions across forks (zero exploration eps) -> `outer_pi_active_ports == 0` & zero adv stds!
+    # Exact match against independent PRE-normalization within-group CRN fork return std!
+    ret_ref, _ = m6_tr._compute_rloo_returns_and_advantages(costs_1, ro["alive_pre"], 4, float(cfg.phase2_gamma))
+    ret_g = ret_ref.reshape(4, 4, 12)
+    al_g = ro["alive_pre"].reshape(4, 4, 12)
+    has_opi_u = opi_u.any(dim=-1)
+    opi_stds, non_stds = [], []
+    for u in range(4):
+        for t_i in range(12):
+            vals = ret_g[u, al_g[u, :, t_i], t_i]
+            if vals.numel() >= 2:
+                s_ut = float(vals.std(unbiased=False).item())
+                (opi_stds if bool(has_opi_u[u].item()) else non_stds).append(s_ut)
+    exp_opi_rstd = sum(opi_stds) / float(len(opi_stds))
+    exp_non_rstd = sum(non_stds) / float(len(non_stds))
+    assert cs["outer_pi_raw_ret_std"] == pytest.approx(exp_opi_rstd, rel=1e-5)
+    assert cs["non_outer_pi_raw_ret_std"] == pytest.approx(exp_non_rstd, rel=1e-5)
+    assert cs["outer_pi_raw_ret_std"] > 0.0 and cs["non_outer_pi_raw_ret_std"] > 0.0
+
+    # A2. Scale-sensitivity proof (#591 Comment #62): scaling costs 1000x scales raw return std 1000x,
+    # whereas post-normalization `adv_std` saturates near (4/3)s/(s+1e-4) and barely changes!
+    cap_costs.clear()
+    cost_scale["val"] = 1000.0
+    _, cs_1000 = tr.phase2_collect(0)
+    monkeypatch.setattr(m6_tr, "_step_cost", orig_step_cost)
+    assert cs_1000["outer_pi_raw_ret_std"] == pytest.approx(1000.0 * cs["outer_pi_raw_ret_std"], rel=1e-4)
+    assert cs_1000["non_outer_pi_raw_ret_std"] == pytest.approx(1000.0 * cs["non_outer_pi_raw_ret_std"], rel=1e-4)
+    assert cs_1000["outer_pi_action_spread"] == pytest.approx(cs["outer_pi_action_spread"], rel=1e-6)
+    assert cs_1000["adv_std"] < 2.0 * cs["adv_std"]
+
+    # B. Identical actions across forks (zero exploration eps) -> zero active ports, action spread, and raw return stds!
     orig_randn = torch.randn
     monkeypatch.setattr(torch, "randn", lambda shape, **kw: torch.zeros(shape, dtype=kw.get("dtype", torch.float32)))
     _, cs_zero = tr.phase2_collect(0)
     monkeypatch.setattr(torch, "randn", orig_randn)
     assert cs_zero["outer_pi_active_ports"] == 0
-    assert cs_zero["outer_pi_adv_std"] == 0.0
-    assert cs_zero["non_outer_pi_adv_std"] == 0.0
+    assert cs_zero["outer_pi_action_spread"] == 0.0
+    assert cs_zero["outer_pi_raw_ret_std"] == 0.0
+    assert cs_zero["non_outer_pi_raw_ret_std"] == 0.0
 
-    # C. Unwired batch -> `outer_pi_active_ports == 0`, `outer_pi_adv_std is None`, `non_outer_pi_adv_std == adv_std`!
+    # C. Unwired batch -> `outer_pi_active_ports == 0`, `outer_pi_action_spread is None`, `outer_pi_raw_ret_std is None`!
     tkt_unw = _fast_linear_ticket(22, prior_mode="full", use_work_order=False, prehistory_steps=0, batch_size=2)
     tr_unw = M6Trainer(
         M6TrainConfig(
@@ -1352,8 +1390,9 @@ def test_phase2_outer_pi_fork_and_advantage_diagnostics(tmp_path: Path, monkeypa
     )
     _, cs_unw = tr_unw.phase2_collect(0)
     assert cs_unw["outer_pi_active_ports"] == 0
-    assert cs_unw["outer_pi_adv_std"] is None
-    assert cs_unw["non_outer_pi_adv_std"] == pytest.approx(cs_unw["adv_std"], rel=1e-6)
+    assert cs_unw["outer_pi_action_spread"] is None
+    assert cs_unw["outer_pi_raw_ret_std"] is None
+    assert cs_unw["non_outer_pi_raw_ret_std"] is not None and cs_unw["non_outer_pi_raw_ret_std"] > 0.0
 
 
 def test_phase2_teacher_anneal_default_zero_oracle_and_enabled_smoke(
@@ -1464,10 +1503,13 @@ def test_phase2_teacher_anneal_default_zero_oracle_and_enabled_smoke(
         assert math.isfinite(row["grad_norm"]) and row["grad_norm"] > 0.0
         assert row["kl_outer_pi"] is not None and row["kl_other"] is not None
         assert row["outer_pi_active_ports"] > 0
-        assert row["outer_pi_adv_std"] is not None and math.isfinite(row["outer_pi_adv_std"])
+        assert row["outer_pi_action_spread"] is not None and row["outer_pi_action_spread"] > 0.0
+        assert row["outer_pi_raw_ret_std"] is not None and math.isfinite(row["outer_pi_raw_ret_std"])
+        assert "outer_pi_adv_std" not in row and "non_outer_pi_adv_std" not in row
         json.dumps(row, allow_nan=False)
     out_txt = capsys.readouterr().out
     assert "bc=" in out_txt and "tw=0.70" in out_txt and "tw=0.22" in out_txt
+    assert "opi_p=" in out_txt and "opi_sp=" in out_txt and "opi_rstd=" in out_txt
 
     # D. Blind ticket with `k_abs < BLIND_START` masks out BC labels before tick 40 and unlocks at >= 40!
     cfg_blind_bc = M6TrainConfig(
