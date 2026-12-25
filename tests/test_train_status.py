@@ -696,18 +696,18 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
 
     # Current public baseline remains AIO M.2.30M.OmniPlan, active flagship is AIO M.6.250M,
     # notes timestamp is updated, and bilingual checks pass
-    assert notes["as_of"] == "2026-12-25T09:15+08:00"
+    assert notes["as_of"] == "2026-12-25T12:00+08:00"
     assert "AIO M.2.30M.OmniPlan" in notes["status"]["pill"]
     assert "AIO M.6.250M" in notes["status"]["pill"]
     assert "AIO M.2.30M.OmniPlan" in notes["sim_rl"]["title"]
     assert "AIO M.6.250M" in notes["sim_rl"]["title"]
-    assert notes["timeline"][0]["date"] == "2026-12-25 09:15"
+    assert notes["timeline"][0]["date"] == "2026-12-25 12:00"
     assert "AIO M.6.250M" in notes["timeline"][0]["text"]
     assert "AIO M.6.250M" in notes["timeline"][0]["text_zh"]
-    assert "−12.99" in notes["timeline"][0]["text"]
-    assert "−29.37" in notes["timeline"][0]["text"]
-    assert "−12.99" in notes["timeline"][0]["text_zh"]
-    assert "−29.37" in notes["timeline"][0]["text_zh"]
+    assert "+9.04" in notes["timeline"][0]["text"]
+    assert "−10.61" in notes["timeline"][0]["text"]
+    assert "+9.04" in notes["timeline"][0]["text_zh"]
+    assert "−10.61" in notes["timeline"][0]["text_zh"]
     for m6_name in ("m6_flagship250m_s6001", "m6_flagship250m_v2_s6001", "m6_flagship250m_v3_s6001"):
         hit_m6 = label_hit(m6_name, labels)
         assert hit_m6 is not None and hit_m6.get("show") is True
@@ -718,7 +718,7 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
 
     # Rebuilt progress.json passes strict RFC-8259 JSON, bilingual checks, and freshness with zero errors
     progress = sp.build(remote={"runs": {}})
-    assert progress["notes_as_of"] == "2026-12-25T09:15+08:00"
+    assert progress["notes_as_of"] == "2026-12-25T12:00+08:00"
     assert not [p for p in progress["freshness"]["problems"] if p["level"] == "error"]
     assert site_i18n.missing_zh(progress, "progress.json") == []
     json.dumps(progress, ensure_ascii=False, allow_nan=False)
@@ -759,7 +759,8 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
             "s5001", "s6001", "pre628", "flywheel", "dev-screen",
             "RunningStandardize", "ROLE_OUTER_PI_SP", "amp_brake", "clean_readout",
             "screen384", "full720", "full_720", "m5_search_", "m5_v51_", "m6_flagship",
-            "Muon", "AdamW", "OracleM2", "mu_head", "smooth_l1",
+            "Muon", "AdamW", "OracleM2", "mu_head", "smooth_l1", "tau_floor", "recent_ring",
+            "quiet33", "active25",
             "dual-orientation blind slots", "15-bin gapless",
             "The active 21M", "当前在训的 21M", "synth-12x5",
         ):
