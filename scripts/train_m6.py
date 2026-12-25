@@ -101,6 +101,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--phase2-std-min", type=float, default=0.04)
     ap.add_argument("--phase2-std-max", type=float, default=0.15)
     ap.add_argument("--phase2-prefix-choices", type=str, default="0,32,64,128")
+    ap.add_argument("--phase2-outer-pi-kl-mult", type=float, default=1.0)
+    ap.add_argument("--phase2-teacher-anneal-from", type=float, default=0.7)
+    ap.add_argument("--phase2-teacher-anneal-to", type=float, default=0.0)
 
     # Eval, Checkpointing & Workers
     ap.add_argument("--eval-every", type=int, default=None)
@@ -155,7 +158,10 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         phase2_max_units_mech=int(args.phase2_max_units_mech), phase2_horizon=int(args.phase2_horizon),
         phase2_gamma=float(args.phase2_gamma), phase2_ent_coef=float(args.phase2_ent_coef),
         phase2_std_min=float(args.phase2_std_min), phase2_std_max=float(args.phase2_std_max),
-        phase2_prefix_choices=prefixes, eval_every=int(_pick(args.eval_every, 25, 25, flagship=fl)),
+        phase2_prefix_choices=prefixes, phase2_outer_pi_kl_mult=float(args.phase2_outer_pi_kl_mult),
+        phase2_teacher_anneal_from=float(args.phase2_teacher_anneal_from),
+        phase2_teacher_anneal_to=float(args.phase2_teacher_anneal_to),
+        eval_every=int(_pick(args.eval_every, 25, 25, flagship=fl)),
         eval_steps=int(args.eval_steps), eval_n_scale=float(args.eval_n_scale), eval_suites=suites or DEV_DIAG_SUITE_ORDER,
         full_eval_steps=full_steps, full_eval_horizon=int(args.full_eval_horizon),
         full_eval_n_scale=float(args.full_eval_n_scale), save_every=int(args.save_every),

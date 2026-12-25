@@ -135,6 +135,9 @@ class M6TrainConfig:
     phase2_std_min: float = 0.04
     phase2_std_max: float = 0.15
     phase2_prefix_choices: tuple[int, ...] = (0, 32, 64, 128)
+    phase2_outer_pi_kl_mult: float = 1.0
+    phase2_teacher_anneal_from: float = 0.7
+    phase2_teacher_anneal_to: float = 0.0
 
     # Pure-DEV Evaluation, Artifacts & Checkpointing
     eval_every: int = 25
@@ -159,6 +162,12 @@ class M6TrainConfig:
             raise ValueError(f"phase2_groups must be >= 2 for LOO RLOO, got {self.phase2_groups}")
         if float(self.phase2_std_min) <= 0.0 or float(self.phase2_std_min) >= float(self.phase2_std_max):
             raise ValueError(f"Invalid phase2_std bounds: [{self.phase2_std_min}, {self.phase2_std_max}]")
+        if float(self.phase2_outer_pi_kl_mult) < 0.0:
+            raise ValueError(f"phase2_outer_pi_kl_mult must be >= 0, got {self.phase2_outer_pi_kl_mult}")
+        if float(self.phase2_teacher_anneal_from) < 0.0 or float(self.phase2_teacher_anneal_to) < 0.0:
+            raise ValueError(
+                f"phase2_teacher_anneal bounds must be >= 0, got ({self.phase2_teacher_anneal_from}, {self.phase2_teacher_anneal_to})"
+            )
         self.full_eval_steps = tuple(sorted({int(s) for s in self.full_eval_steps if int(s) > 0}))
         self.phase2_prefix_choices = tuple(max(0, int(k)) for k in self.phase2_prefix_choices) or (0, 32, 64, 128)
 
@@ -347,6 +356,16 @@ def _clip_m6_grads(opt: torch.optim.Optimizer, clip: float) -> float:
 def phase2_ema_tau(ema_tau: float, updates_per_iter: int) -> float:
     """Scale single per-iter Phase 2 EMA tau to match Phase 1's `updates_per_iter` EMA updates per step."""
     return 1.0 - (1.0 - float(ema_tau)) ** max(1, int(updates_per_iter))
+
+
+def phase2_teacher_weight(p2_idx: int, total_iters: int, anneal_from: float, anneal_to: float) -> float:
+    """Linearly anneal Phase 2 BC teacher weight from `anneal_from` to `anneal_to` (0.0 when disabled)."""
+    if float(anneal_to) <= 0.0:
+        return 0.0
+    if int(total_iters) <= 1:
+        return float(anneal_to)
+    frac = min(1.0, max(0.0, float(int(p2_idx)) / float(int(total_iters) - 1)))
+    return float(anneal_from) + frac * (float(anneal_to) - float(anneal_from))
 
 
 @torch.no_grad()
@@ -1022,6 +1041,12 @@ class M6Trainer:
         sim_dev, B_u, C, M, unpaired = batch.device, int(batch.n), int(batch.ncv), int(batch.nmv), (tkt.prior_mode == "none")
         obs0 = hflash_observe(batch, state, 0, units="normalized", unpaired=unpaired)
         prior_b = _build_training_prior(obs0, prior_mode=tkt.prior_mode, seed=tkt.env_seed, device=dev)
+        outer_pi_u = compute_outer_pi_sp_mask(batch, device=dev)
+        outer_pi_bm = outer_pi_u.repeat_interleave(G, dim=0)
+        teacher_w = phase2_teacher_weight(
+            p2_idx, int(cfg.phase2_iters), float(cfg.phase2_teacher_anneal_from), float(cfg.phase2_teacher_anneal_to)
+        )
+        use_teacher = (float(cfg.phase2_teacher_anneal_to) > 0.0) and (teacher_w > 0.0)
 
         gen = torch.Generator(device="cpu").manual_seed(((int(cfg.seed) * 1000003) ^ (int(p2_idx) * 104729) ^ 0x524C4F4F) & 0x7FFFFFFF)
         ext_pre_u = (torch.rand(B_u, generator=gen) < 0.5).to(dev) if unpaired else torch.zeros(B_u, device=dev, dtype=torch.bool)
@@ -1056,9 +1081,16 @@ class M6Trainer:
         obs_tr_g, prior_g = _expand_obs_tracker(obs_tr, G), prior_b.repeat_interleave(G, dim=0)
 
         bg = B_u * G
+        art3_g: Optional[torch.Tensor] = None
+        oracle: Optional[AdaptiveCausalOracleM2] = None
+        if use_teacher:
+            art3_g = compute_art3_identifiable_mask(prior_b, teacher_kind="oracle_m2", prior_mode=tkt.prior_mode, device=dev).repeat_interleave(G, dim=0)
+            oracle = AdaptiveCausalOracleM2(horizon=int(cfg.oracle_horizon), replan_every=1, fast_linear_kernels=True)
+            oracle.reset(batch_g)
+
         eps_all = torch.randn((H, bg, M), generator=gen, dtype=torch.float32).to(dev)
         h_buf: dict[str, list[torch.Tensor]] = {k: [] for k in _SEQ_KEYS}
-        ur_l, lp_l, am_l, al_l, c_l = [], [], [], [], []
+        ur_l, lp_l, am_l, al_l, c_l, ex_l, ora_l, bcm_l = [], [], [], [], [], [], [], []
         std_sum, trip_g = 0.0, torch.zeros(bg, device=dev, dtype=torch.bool)
 
         for t_i in range(H):
@@ -1081,22 +1113,63 @@ class M6Trainer:
             act_m = auth_t & (mm > 0.5) & alive_pre[:, None]
             lp_old = (_squashed_gaussian_log_prob(u_raw, mu_t, sig_t) * act_m.float()).sum(dim=-1)
             exec_t = clip_t * alive_pre[:, None].float()
+            if oracle is not None and art3_g is not None:
+                obs_clean_t = compute_obs_clean_mask(batch_g, state_g, obs_t, k_abs, teacher_kind="oracle_m2", device=dev)
+                if batch_g.cap is not None:
+                    cu_p = (batch_g.cap.active_at(k_abs) & (~oracle._observable_cap_mask(batch_g, state_g, k_abs))).to(torch.float32)
+                    cap_unobs_t = ((permute_action(cu_p, batch_g.mv_perm) > 0.5) if batch_g.mv_perm is not None else (cu_p > 0.5)).to(dev)
+                else:
+                    cap_unobs_t = torch.zeros((bg, M), device=dev, dtype=torch.bool)
+                mv_conf_raw = obs_t.get("mv_confirmed")
+                mv_conf_t = (
+                    (mv_conf_raw.to(dev) > 0.5) if isinstance(mv_conf_raw, torch.Tensor)
+                    else (torch.as_tensor(mv_conf_raw, device=dev) > 0.5)
+                ) if mv_conf_raw is not None else torch.ones((bg, M), device=dev, dtype=torch.bool)
+                known_t = torch.ones_like(art3_g) if k_abs >= BLIND_START else art3_g
+                bc_m_t = act_m & obs_clean_t[:, None] & known_t & mv_conf_t & (~outer_pi_bm) & (~cap_unobs_t)
+                if (unpaired and k_abs < BLIND_START) or (not bool(bc_m_t.any().item())):
+                    a_o_can = torch.zeros((bg, M), device=dev, dtype=torch.float32)
+                else:
+                    mm_oracle = mm * mv_conf_t.float() * (~outer_pi_bm).float()
+                    a_oc_r, _ = oracle.query(batch_g, state_g, k_abs, s_sign, mm_oracle)
+                    a_pub_r = (a_oc_r.to(dev) * s_sign).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0).masked_fill(outer_pi_bm, 0.0)
+                    _, a_o_pub = compute_public_write_auth_and_clip(obs_t, a_pub_r, device=dev, unbatched=False, use_fp64=fp64)
+                    a_o_can = (a_o_pub.masked_fill(outer_pi_bm, 0.0) * s_sign * mm).clamp(-1.0, 1.0)
+                ora_l.append(a_o_can); bcm_l.append(bc_m_t)
             obs_tr_g = obs_tr_g.with_prev_act(exec_t)
             state_g, os_t = hflash_step(batch_g, state_g, exec_t.to(sim_dev, batch.dtype), k_abs, guard_mode=cfg.guard_mode, calm=bool(tkt.quiet), unpermute=True)
             ct, evt = _step_cost(os_t, dev, extra_dead=~alive_pre)
             trip_g = trip_g | evt
-            ur_l.append(u_raw); lp_l.append(lp_old); am_l.append(act_m); al_l.append(alive_pre); c_l.append(ct)
+            ur_l.append(u_raw); lp_l.append(lp_old); am_l.append(act_m); al_l.append(alive_pre); c_l.append(ct); ex_l.append(exec_t)
 
-        costs, alive_seq = torch.stack(c_l, dim=1), torch.stack(al_l, dim=1)
+        costs, alive_seq, act_seq = torch.stack(c_l, dim=1), torch.stack(al_l, dim=1), torch.stack(am_l, dim=1)
         _, adv_seq = _compute_rloo_returns_and_advantages(costs, alive_seq, G, float(cfg.phase2_gamma))
+        ex_g, am_g = torch.stack(ex_l, dim=1).reshape(B_u, G, H, M), act_seq.reshape(B_u, G, H, M)
+        am_gf = am_g.float()
+        cnt_g = am_gf.sum(dim=1).clamp_min(1.0)
+        mean_g = (ex_g * am_gf).sum(dim=1, keepdim=True) / cnt_g[:, None]
+        var_g = ((ex_g - mean_g).square() * am_gf).sum(dim=1) / cnt_g
+        opi_active_ports = int((outer_pi_u & ((var_g > 1e-12) & (am_g.sum(dim=1) >= 2)).any(dim=1)).sum().item())
+        has_opi_u = outer_pi_u.any(dim=-1)
+        has_opi_bg = has_opi_u.repeat_interleave(G)
+        v_adv_opi, v_adv_non = adv_seq[alive_seq & has_opi_bg[:, None]], adv_seq[alive_seq & (~has_opi_bg[:, None])]
+        opi_adv_std = (float(v_adv_opi.std().item()) if v_adv_opi.numel() > 1 else 0.0) if bool(has_opi_u.any().item()) else None
+        non_opi_adv_std = (float(v_adv_non.std().item()) if v_adv_non.numel() > 1 else 0.0) if bool((~has_opi_u).any().item()) else None
         rollout: dict[str, Any] = {
-            "B_u": B_u, "G": G, "k0": k0,
+            "B_u": B_u, "G": G, "k0": k0, "teacher_w": float(teacher_w),
+            "outer_pi_bm": outer_pi_bm.detach().cpu(),
             "prefix": ({k: torch.stack(v, dim=1).detach().cpu() for k, v in pre_buf.items()} if k0 > 0 else None),
             **{k: torch.stack(v, dim=1).detach().cpu() for k, v in h_buf.items()},
             "u_raw": torch.stack(ur_l, dim=1).detach().cpu(), "lp_old": torch.stack(lp_l, dim=1).detach().cpu(),
-            "act_mask": torch.stack(am_l, dim=1).detach().cpu(), "alive_pre": alive_seq.detach().cpu(),
+            "act_mask": act_seq.detach().cpu(), "alive_pre": alive_seq.detach().cpu(),
             "adv": adv_seq.detach().cpu(),
         }
+        if oracle is not None and art3_g is not None:
+            rollout.update({
+                "oracle_a_can": torch.stack(ora_l, dim=1).detach().cpu(),
+                "bc_mask": torch.stack(bcm_l, dim=1).detach().cpu(),
+                "dir_known": art3_g.detach().cpu(),
+            })
         if was_train:
             self.policy.train()
         v_adv = adv_seq[alive_seq]
@@ -1104,12 +1177,15 @@ class M6Trainer:
             "domain": str(tkt.domain), "family": str(tkt.family), "prior_mode": str(tkt.prior_mode),
             "op_cost": float(costs.mean().item()), "trip_rate": float(trip_g.float().mean().item()),
             "adv_std": float(v_adv.std().item()) if v_adv.numel() > 1 else 0.0,
+            "outer_pi_active_ports": opi_active_ports,
+            "outer_pi_adv_std": opi_adv_std, "non_outer_pi_adv_std": non_opi_adv_std,
+            "teacher_w": float(teacher_w),
             "mean_std": std_sum / float(max(1, H)), "sim_ticks": int(bg * H),
             "t_env_s": float(t_env_s), "t_rollout_s": float(time.perf_counter() - t0_r),
         }
 
-    def phase2_update(self, rollout: dict[str, Any], lr_now: float) -> dict[str, Any]:
-        """Chunked PPO-clipped update on horizon `k0..k0+H-1` with exact KL to frozen Phase-1 anchor."""
+    def phase2_update(self, rollout: dict[str, Any], lr_now: float, teacher_w: Optional[float] = None) -> dict[str, Any]:
+        """Chunked PPO-clipped update on horizon `k0..k0+H-1` with per-port anchor KL & optional BC anneal."""
         assert self.anchor_policy is not None and self.aux_heads is None
         cfg, dev = self.cfg, self.device
         for pg in self.optimizer.param_groups:
@@ -1120,6 +1196,9 @@ class M6Trainer:
         bg, C, M = B_u * G, int(rollout["cv_feat"].shape[2]), int(rollout["mv_feat"].shape[2])
         mb = max(1, min(bg, resolve_micro_batch(C, cfg)))
         use_gc = should_use_grad_ckpt(C, M, cfg)
+        tw = float(rollout.get("teacher_w", 0.0)) if teacher_w is None else float(teacher_w)
+        use_bc = (tw > 0.0) and ("oracle_a_can" in rollout) and ("bc_mask" in rollout)
+        outer_pi_raw = rollout.get("outer_pi_bm")
 
         def _prefix_state(fn: Callable[..., dict[str, Any]]) -> Optional[M6State]:
             if prefix is None or k0 <= 0:
@@ -1143,14 +1222,15 @@ class M6Trainer:
             mu_anc_all, sig_anc_all = torch.cat(ma_l, dim=0), torch.cat(sa_l, dim=0)
 
         self.policy.train()
-        ppo_a = kl_a = ent_a = tot_a = gn_a = mu_abs_max = 0.0
+        ppo_a = kl_a = ent_a = bc_a = tot_a = gn_a = mu_abs_max = 0.0
+        kl_opi_s = kl_opi_n = kl_oth_s = kl_oth_n = 0.0
         n_ep = max(1, int(cfg.phase2_ppo_epochs))
 
         for _ in range(n_ep):
             with torch.no_grad():
                 st_k0 = _prefix_state(self._forward_seq_fn)
             self.optimizer.zero_grad(set_to_none=True)
-            any_g, ep_ppo, ep_kl, ep_ent, ep_tot = False, 0.0, 0.0, 0.0, 0.0
+            any_g, ep_ppo, ep_kl, ep_ent, ep_bc, ep_tot = False, 0.0, 0.0, 0.0, 0.0, 0.0
 
             for b0 in range(0, bg, mb):
                 b1 = min(bg, b0 + mb)
@@ -1160,6 +1240,11 @@ class M6Trainer:
                 u_r, lp_o = rollout["u_raw"][sl].to(dev, non_blocking=True), rollout["lp_old"][sl].to(dev, non_blocking=True)
                 am, al, adv = rollout["act_mask"][sl].to(dev, non_blocking=True), rollout["alive_pre"][sl].to(dev, non_blocking=True), rollout["adv"][sl].to(dev, non_blocking=True)
                 mu0, s0 = mu_anc_all[sl].to(dev, non_blocking=True), sig_anc_all[sl].to(dev, non_blocking=True)
+                outer_pi_sl = (
+                    outer_pi_raw[sl].to(dev, non_blocking=True)
+                    if outer_pi_raw is not None
+                    else torch.zeros((b1 - b0, M), device=dev, dtype=torch.bool)
+                )
 
                 with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
                     out = self._forward_seq_fn(*hin, state=st_m, grad_ckpt=use_gc)
@@ -1171,14 +1256,34 @@ class M6Trainer:
                 ratio = torch.exp((lp_n - lp_o).clamp(-10.0, 10.0))
                 ce = float(cfg.phase2_ppo_clip)
                 l_ppo = -(torch.minimum(ratio * adv, ratio.clamp(1.0 - ce, 1.0 + ce) * adv) * vs).sum() / vs.sum().clamp_min(1.0)
-                l_kl = (_gaussian_kl(mu, sig, mu0, s0) * am_f).sum() / am_f.sum().clamp_min(1.0)
+                kl_raw = _gaussian_kl(mu, sig, mu0, s0)
+                kl_w = torch.where(outer_pi_sl[:, None, :], float(cfg.phase2_outer_pi_kl_mult), 1.0) * am_f
+                l_kl = (kl_raw * kl_w).sum() / am_f.sum().clamp_min(1.0)
+                with torch.no_grad():
+                    opi_m, oth_m = (am & outer_pi_sl[:, None, :]).float(), (am & (~outer_pi_sl[:, None, :])).float()
+                    kl_opi_s += float((kl_raw.detach() * opi_m).sum().item()); kl_opi_n += float(opi_m.sum().item())
+                    kl_oth_s += float((kl_raw.detach() * oth_m).sum().item()); kl_oth_n += float(oth_m.sum().item())
                 l_ent = ((0.5 + 0.5 * math.log(2.0 * math.pi) + torch.log(sig.clamp_min(1e-6))) * am_f).sum() / am_f.sum().clamp_min(1.0)
-                loss_mb = (l_ppo + float(cfg.phase2_kl_coef) * l_kl - float(cfg.phase2_ent_coef) * l_ent) * w
+                if use_bc:
+                    ora = rollout["oracle_a_can"][sl].to(dev, non_blocking=True)
+                    bc_m = rollout["bc_mask"][sl].to(dev, non_blocking=True) & (~outer_pi_sl[:, None, :])
+                    bc_s = bc_m.float().sum()
+                    if float(bc_s.item()) > 0.5:
+                        dk_raw = rollout.get("dir_known")
+                        dk = dk_raw[sl].to(dev, non_blocking=True) if dk_raw is not None else torch.ones((b1 - b0, M), device=dev, dtype=torch.bool)
+                        bc_w = bc_m.float() * torch.where(dk[:, None, :], 1.0, BLIND_WEIGHT) * torch.where(ora.abs() < 0.02, 1.5, 1.0)
+                        l_bc = (F.smooth_l1_loss(out["a_can"].float(), ora.float(), beta=0.03, reduction="none") * bc_w).sum() / bc_s
+                    else:
+                        l_bc = torch.zeros((), device=dev, dtype=torch.float32)
+                else:
+                    l_bc = torch.zeros((), device=dev, dtype=torch.float32)
+                loss_mb = (l_ppo + float(cfg.phase2_kl_coef) * l_kl - float(cfg.phase2_ent_coef) * l_ent + tw * l_bc) * w
                 if loss_mb.requires_grad and float(vs.sum().item()) > 0.5:
                     loss_mb.backward()
                     any_g = True
                 ep_ppo += float(l_ppo.detach().item()) * w; ep_kl += float(l_kl.detach().item()) * w
-                ep_ent += float(l_ent.detach().item()) * w; ep_tot += float(loss_mb.detach().item())
+                ep_ent += float(l_ent.detach().item()) * w; ep_bc += float(l_bc.detach().item()) * w
+                ep_tot += float(loss_mb.detach().item())
 
             gn = 0.0
             if any_g:
@@ -1186,12 +1291,15 @@ class M6Trainer:
                 if math.isfinite(gn) and gn > 0.0 and math.isfinite(ep_tot):
                     self.optimizer.step()
             self.optimizer.zero_grad(set_to_none=True)
-            ppo_a += ep_ppo; kl_a += ep_kl; ent_a += ep_ent; tot_a += ep_tot; gn_a += gn
+            ppo_a += ep_ppo; kl_a += ep_kl; ent_a += ep_ent; bc_a += ep_bc; tot_a += ep_tot; gn_a += gn
 
         _update_ema(self.ema_policy, self.policy, phase2_ema_tau(cfg.ema_tau, cfg.updates_per_iter))
         d = float(n_ep)
         return {
             "loss_total": tot_a / d, "loss_ppo": ppo_a / d, "kl_ema": kl_a / d,
+            "kl_outer_pi": (kl_opi_s / kl_opi_n) if kl_opi_n > 0.5 else None,
+            "kl_other": (kl_oth_s / kl_oth_n) if kl_oth_n > 0.5 else None,
+            "loss_bc": bc_a / d, "teacher_w": float(tw),
             "entropy": ent_a / d, "mu_abs_max": float(mu_abs_max),
             "grad_norm": gn_a / d, "t_update_s": time.perf_counter() - t0,
         }
@@ -1337,13 +1445,21 @@ class M6Trainer:
                         "aux_sign_acc": None, "kl_ema": us["kl_ema"], "grad_norm": us["grad_norm"],
                         "pi_over_z": None, "sign_agree": None, "amp_ratio": None, "tbh": None,
                         "loss_ppo": us["loss_ppo"], "adv_std": cs["adv_std"], "mean_std": cs["mean_std"],
+                        "kl_outer_pi": us["kl_outer_pi"], "kl_other": us["kl_other"],
+                        "outer_pi_active_ports": cs["outer_pi_active_ports"],
+                        "outer_pi_adv_std": cs["outer_pi_adv_std"], "non_outer_pi_adv_std": cs["non_outer_pi_adv_std"],
+                        "loss_bc": us["loss_bc"], "teacher_w": us["teacher_w"],
                         "lr": lr, "domain": cs["domain"], "family": cs["family"],
                     }
+                    p2_x = (f" bc={us['loss_bc']:.4f} tw={us['teacher_w']:.2f}" if us["teacher_w"] > 0.0 else "") + (
+                        f" opi_p={cs['outer_pi_active_ports']}" + (f" kl_opi={us['kl_outer_pi']:.4f}" if us["kl_outer_pi"] is not None else "")
+                        if (cs["outer_pi_active_ports"] > 0 or us["kl_outer_pi"] is not None) else ""
+                    )
                     print(
                         f"[m6:p2 step={step}/{tot}] {cs['domain']}({cs['family']}) op={cs['op_cost']:.2f} "
                         f"trip={cs['trip_rate']:.3f} ppo={us['loss_ppo']:.4f} kl={us['kl_ema']:.4f} "
                         f"adv_std={cs['adv_std']:.3f} std={cs['mean_std']:.3f} mu={us['mu_abs_max']:.2f} "
-                        f"gn={us['grad_norm']:.2f} ticks={self.cum_sim_ticks / 1e6:.2f}M "
+                        f"gn={us['grad_norm']:.2f} ticks={self.cum_sim_ticks / 1e6:.2f}M{p2_x} "
                         f"t={time.perf_counter() - ts0:.1f}s",
                         flush=True,
                     )
@@ -1382,6 +1498,7 @@ class M6Trainer:
 
 __all__ = [
     "BLIND_START", "BLIND_WEIGHT", "M6TrainConfig", "M6Trainer", "build_m6_optimizer", "build_phase2_optimizer",
-    "phase1_lr_at", "phase1_student_prob", "phase2_ema_tau", "resolve_micro_batch", "run_m6_dev_eval",
+    "phase1_lr_at", "phase1_student_prob", "phase2_ema_tau", "phase2_teacher_weight",
+    "resolve_micro_batch", "run_m6_dev_eval",
     "sample_phase2_ticket", "should_use_grad_ckpt",
 ]

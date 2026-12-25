@@ -50,6 +50,7 @@ from aio.m6.trainer import (
     phase1_lr_at,
     phase1_student_prob,
     phase2_ema_tau,
+    phase2_teacher_weight,
     resolve_micro_batch,
     sample_phase2_ticket,
     should_use_grad_ckpt,
@@ -138,6 +139,9 @@ def test_m6_cli_flagship_preset_and_explicit_overrides() -> None:
     assert cfg.full_eval_steps == (50, 120, 200, 350, 500, 580, 660)
     assert cfg_default.full_eval_steps == (50, 120, 200, 350, 500, 580, 660)
     assert cfg.phase2_prefix_choices == (0, 32, 64, 128) and cfg_default.phase2_prefix_choices == (0, 32, 64, 128)
+    assert math.isclose(cfg.phase2_outer_pi_kl_mult, 1.0, rel_tol=1e-9) and math.isclose(cfg_default.phase2_outer_pi_kl_mult, 1.0, rel_tol=1e-9)
+    assert math.isclose(cfg.phase2_teacher_anneal_from, 0.7, rel_tol=1e-9) and math.isclose(cfg_default.phase2_teacher_anneal_from, 0.7, rel_tol=1e-9)
+    assert math.isclose(cfg.phase2_teacher_anneal_to, 0.0, rel_tol=1e-9) and math.isclose(cfg_default.phase2_teacher_anneal_to, 0.0, rel_tol=1e-9)
     assert 0 in cfg.phase2_prefix_choices
     p2_blind_zero = [
         t for t in (sample_phase2_ticket(i, cfg) for i in range(cfg.phase2_iters))
@@ -166,6 +170,9 @@ def test_m6_cli_flagship_preset_and_explicit_overrides() -> None:
             "--aux-coef", "0.25",
             "--phase2-iters", "40",
             "--phase2-lr", "3e-5",
+            "--phase2-outer-pi-kl-mult", "0.1",
+            "--phase2-teacher-anneal-from", "0.65",
+            "--phase2-teacher-anneal-to", "0.22",
             "--phase1-batch-size", "32",
             "--updates-per-iter", "3",
             "--update-micro-batch", "8",
@@ -189,6 +196,9 @@ def test_m6_cli_flagship_preset_and_explicit_overrides() -> None:
     assert math.isclose(cfg_ov.aux_coef, 0.25, rel_tol=1e-9)
     assert cfg_ov.phase2_iters == 40
     assert math.isclose(cfg_ov.phase2_lr, 3e-5, rel_tol=1e-9)
+    assert math.isclose(cfg_ov.phase2_outer_pi_kl_mult, 0.1, rel_tol=1e-9)
+    assert math.isclose(cfg_ov.phase2_teacher_anneal_from, 0.65, rel_tol=1e-9)
+    assert math.isclose(cfg_ov.phase2_teacher_anneal_to, 0.22, rel_tol=1e-9)
     assert cfg_ov.planned_total_steps == 50
     assert cfg_ov.phase1_batch_size == 32
     assert cfg_ov.updates_per_iter == 3
@@ -1125,4 +1135,353 @@ def test_m6_v3_replan_quiet_override_quiet_weight_and_wiring_oracle(
         sto, oo = hflash_step(u13, sto, a_ex.masked_fill(opi13, 0.0), k, guard_mode="fixed", unpermute=True)
         o_loss += float(oo.loss.item())
     assert o_loss < 0.90 * h_loss, f"Wiring-aware OracleM2 MUST beat Hold cleanly on built_in_sp u=13: {o_loss:.2f} vs Hold {h_loss:.2f}"
+
+
+# ==============================================================================
+# 9. Phase 2 Prep (#591 Comments #43 & #59): Per-Port KL, Fork Diagnostics & Teacher Anneal
+# ==============================================================================
+def _build_wiring_modes_batch(
+    modes: tuple[str, ...], *, seed: int, wo_seed: int, steps: int
+) -> tuple[Any, Any, dict[str, Any]]:
+    base = PR.build(len(modes), seed=seed, dims=(12, 5, 2, 2), family="standard_v2", permute_slots=True)
+    # Build per-unit deterministic wiring modes by compiling each mode and concatenating or using single mode
+    if len(set(modes)) == 1:
+        wo = compile_work_order(
+            base,
+            WorkOrderRecipe(
+                wiring_modes=(modes[0],),
+                period_ticks_choices=(1,),
+                delay_ticks_choices=(0,),
+                in_flight_policies=("ordered_pipelined",),
+                auth_event_prob=0.0,
+                plan_steps=steps,
+            ),
+            seed=wo_seed,
+        )
+        return wo.batch, wo.initial_state, {"wired": True}
+    wo = compile_work_order(
+        base,
+        WorkOrderRecipe(
+            wiring_modes=modes,
+            period_ticks_choices=(1,),
+            delay_ticks_choices=(0,),
+            in_flight_policies=("ordered_pipelined",),
+            auth_event_prob=0.0,
+            plan_steps=steps,
+        ),
+        seed=wo_seed,
+    )
+    return wo.batch, wo.initial_state, {"wired": True}
+
+
+def test_phase2_per_port_kl_weighting_and_metrics(tmp_path: Path) -> None:
+    """`phase2_outer_pi_kl_mult=0.0` zeroes KL grad strictly on `outer_pi_bm` while preserving direct/`built_in_sp` grad."""
+    tkt = _fast_linear_ticket(11, prior_mode="full", use_work_order=True, prehistory_steps=0, batch_size=4)
+
+    def _builder_mixed(t: SearchTicket, *, steps: int, device: Any) -> tuple[Any, Any, dict[str, Any]]:
+        return _build_wiring_modes_batch(("mixed_direct_sp",) * 4, seed=t.env_seed, wo_seed=t.wo_seed, steps=steps)
+
+    def _make_trainer(sub: str, kl_mult: float) -> M6Trainer:
+        cfg = M6TrainConfig(
+            size="small", out_dir=str(tmp_path / sub), seed=6061, device="cpu", bf16=False,
+            stage="phase2", phase1_iters=0, phase2_iters=2, phase2_groups=2, phase2_batch_units=4,
+            phase2_horizon=10, phase2_ppo_epochs=1, phase2_prefix_choices=(0,),
+            phase2_kl_coef=0.5, phase2_ent_coef=0.0, phase2_outer_pi_kl_mult=kl_mult,
+            update_micro_batch=8, eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+        )
+        return M6Trainer(cfg, phase2_ticket_sampler=lambda _i, _c: tkt, batch_builder=_builder_mixed)
+
+    tr_base = _make_trainer("kl_base", 1.0)
+    tr_zero = _make_trainer("kl_zero", 0.0)
+    tr_tenth = _make_trainer("kl_tenth", 0.1)
+    # Perturb policy identically away from frozen anchor_policy so KL > 0 on every port
+    base_sd = {k: v.detach().clone() for k, v in tr_base.policy.state_dict().items()}
+    pert_sd = {k: (v + 0.05 if ("mu_head.3." in k or "log_std_head." in k) else v.clone()) for k, v in base_sd.items()}
+    for tr in (tr_base, tr_zero, tr_tenth):
+        tr.anchor_policy.load_state_dict(base_sd, strict=True)  # type: ignore[union-attr]
+        tr.policy.load_state_dict(pert_sd, strict=True)
+
+    rollout, _ = tr_base.phase2_collect(0)
+    opi_bm = rollout["outer_pi_bm"]
+    assert opi_bm.shape == (8, 5) and opi_bm.dtype == torch.bool
+    am_seq = rollout["act_mask"]
+    opi_exp = opi_bm[:, None, :].expand_as(am_seq)
+    assert bool((am_seq & opi_exp).any().item()) and bool((am_seq & (~opi_exp)).any().item())
+    # Zero PPO advantages so ONLY KL contributes gradients!
+    ro_kl_only = {**rollout, "adv": torch.zeros_like(rollout["adv"])}
+
+    def _run_and_capture_grads(tr: M6Trainer) -> tuple[dict[str, Any], torch.Tensor, torch.Tensor]:
+        captured: dict[str, torch.Tensor] = {}
+        orig_fwd = tr._forward_seq_fn
+
+        def _wrap_fwd(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            out = orig_fwd(*args, **kwargs)
+            out["mu_phys"].retain_grad()
+            out["log_std_phys"].retain_grad()
+            captured["mu"] = out["mu_phys"]
+            captured["ls"] = out["log_std_phys"]
+            return out
+
+        tr._forward_seq_fn = _wrap_fwd
+        us = tr.phase2_update(ro_kl_only, lr_now=0.0)
+        return us, captured["mu"].grad.detach().clone(), captured["ls"].grad.detach().clone()
+
+    us_base, mu_g_base, ls_g_base = _run_and_capture_grads(tr_base)
+    us_zero, mu_g_zero, ls_g_zero = _run_and_capture_grads(tr_zero)
+    us_tenth, mu_g_tenth, ls_g_tenth = _run_and_capture_grads(tr_tenth)
+
+    # 1. `mult=0.0` strictly zeroes KL gradients on `outer_pi_bm` ports while preserving exact gradients on direct/built_in_sp!
+    assert float(mu_g_base[opi_exp].abs().max().item()) > 1e-6
+    assert float(ls_g_base[opi_exp].abs().max().item()) > 1e-6
+    assert float(mu_g_zero[opi_exp].abs().max().item()) == 0.0
+    assert float(ls_g_zero[opi_exp].abs().max().item()) == 0.0
+    assert torch.allclose(mu_g_zero[~opi_exp], mu_g_base[~opi_exp], atol=1e-7, rtol=1e-6)
+    assert torch.allclose(ls_g_zero[~opi_exp], ls_g_base[~opi_exp], atol=1e-7, rtol=1e-6)
+
+    # 2. `mult=0.1` scales `outer_pi_bm` KL gradients by exactly 0.1x while leaving direct/built_in_sp exact!
+    assert torch.allclose(mu_g_tenth[opi_exp], 0.1 * mu_g_base[opi_exp], atol=1e-7, rtol=1e-5)
+    assert torch.allclose(mu_g_tenth[~opi_exp], mu_g_base[~opi_exp], atol=1e-7, rtol=1e-6)
+
+    # 3. Separate `kl_outer_pi` and `kl_other` report exact unweighted mean KL regardless of `kl_mult`!
+    assert us_base["kl_outer_pi"] is not None and us_base["kl_other"] is not None
+    assert us_base["kl_outer_pi"] > 0.0 and us_base["kl_other"] > 0.0
+    assert us_zero["kl_outer_pi"] == pytest.approx(us_base["kl_outer_pi"], rel=1e-5)
+    assert us_zero["kl_other"] == pytest.approx(us_base["kl_other"], rel=1e-5)
+    assert us_zero["kl_ema"] < us_tenth["kl_ema"] < us_base["kl_ema"]
+    # Baseline `mult=1.0` matches exact unweighted average of `kl_outer_pi` and `kl_other`
+    n_opi = float((am_seq & opi_exp).sum().item())
+    n_oth = float((am_seq & (~opi_exp)).sum().item())
+    expected_base_kl = (us_base["kl_outer_pi"] * n_opi + us_base["kl_other"] * n_oth) / (n_opi + n_oth)
+    assert us_base["kl_ema"] == pytest.approx(expected_base_kl, rel=1e-5)
+
+    # 4. On `all_sp`, `mult=0.1` scales `l_kl` by exact 0.1x (denominator is `am_f.sum()`, not `kl_w.sum()`)!
+    def _builder_all_sp(t: SearchTicket, *, steps: int, device: Any) -> tuple[Any, Any, dict[str, Any]]:
+        return _build_wiring_modes_batch(("all_sp",) * 2, seed=t.env_seed, wo_seed=t.wo_seed, steps=steps)
+
+    tkt_sp = _fast_linear_ticket(12, prior_mode="full", use_work_order=True, prehistory_steps=0, batch_size=2)
+    tr_sp1 = M6Trainer(
+        M6TrainConfig(
+            size="small", out_dir=str(tmp_path / "kl_sp1"), seed=6062, device="cpu", bf16=False,
+            stage="phase2", phase1_iters=0, phase2_iters=1, phase2_groups=2, phase2_batch_units=2,
+            phase2_horizon=8, phase2_ppo_epochs=1, phase2_prefix_choices=(0,),
+            phase2_kl_coef=0.5, phase2_ent_coef=0.0, phase2_outer_pi_kl_mult=1.0,
+            update_micro_batch=4, eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+        ),
+        phase2_ticket_sampler=lambda _i, _c: tkt_sp, batch_builder=_builder_all_sp,
+    )
+    tr_sp1.anchor_policy.load_state_dict(base_sd, strict=True)  # type: ignore[union-attr]
+    tr_sp1.policy.load_state_dict(pert_sd, strict=True)
+    ro_sp, _ = tr_sp1.phase2_collect(0)
+    ro_sp_zero_adv = {**ro_sp, "adv": torch.zeros_like(ro_sp["adv"])}
+    us_sp1 = tr_sp1.phase2_update(ro_sp_zero_adv, lr_now=0.0)
+    tr_sp1.cfg.phase2_outer_pi_kl_mult = 0.1
+    us_sp01 = tr_sp1.phase2_update(ro_sp_zero_adv, lr_now=0.0)
+    assert us_sp1["kl_other"] is None and us_sp1["kl_outer_pi"] is not None and us_sp1["kl_outer_pi"] > 0.0
+    assert us_sp01["kl_ema"] == pytest.approx(0.1 * us_sp1["kl_ema"], rel=1e-5)
+    assert us_sp01["kl_outer_pi"] == pytest.approx(us_sp1["kl_outer_pi"], rel=1e-5)
+
+
+def test_phase2_outer_pi_fork_and_advantage_diagnostics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify `outer_pi_active_ports`, `outer_pi_adv_std`, and `non_outer_pi_adv_std` diagnostics in `phase2_collect`."""
+    # A. Batch containing BOTH units with `outer_pi_bm` ports AND units without!
+    def _builder_both_unit_types(t: SearchTicket, *, steps: int, device: Any) -> tuple[Any, Any, dict[str, Any]]:
+        for off in range(20):
+            base4 = PR.build(4, seed=t.env_seed + off, dims=(12, 5, 2, 2), family="standard_v2", permute_slots=True)
+            wo = compile_work_order(
+                base4,
+                WorkOrderRecipe(
+                    wiring_modes=("direct", "all_sp"),
+                    period_ticks_choices=(1,),
+                    delay_ticks_choices=(0,),
+                    in_flight_policies=("ordered_pipelined",),
+                    auth_event_prob=0.0,
+                    plan_steps=steps,
+                ),
+                seed=t.wo_seed + off,
+            )
+            opi = compute_outer_pi_sp_mask(wo.batch, device="cpu")
+            has_opi = opi.any(dim=-1)
+            if bool(has_opi.any().item()) and bool((~has_opi).any().item()):
+                return wo.batch, wo.initial_state, {"wired": True}
+        raise AssertionError("Failed to sample mixed direct + all_sp units")
+
+    cfg = M6TrainConfig(
+        size="small", out_dir=str(tmp_path / "p2_diag"), seed=6071, device="cpu", bf16=False,
+        stage="phase2", phase1_iters=0, phase2_iters=1, phase2_groups=2, phase2_batch_units=4,
+        phase2_horizon=12, phase2_ppo_epochs=1, phase2_prefix_choices=(0,),
+        eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+    )
+    tkt = _fast_linear_ticket(21, prior_mode="full", use_work_order=True, prehistory_steps=0, batch_size=4)
+    tr = M6Trainer(cfg, phase2_ticket_sampler=lambda _i, _c: tkt, batch_builder=_builder_both_unit_types)
+    ro, cs = tr.phase2_collect(0)
+    opi_u = ro["outer_pi_bm"][::2]  # (B_u=4, M=5)
+    am_u = ro["act_mask"].reshape(4, 2, 12, 5).sum(dim=1).any(dim=1)
+    expected_writable_opi = int((opi_u & am_u).sum().item())
+    assert expected_writable_opi > 0
+    assert cs["outer_pi_active_ports"] == expected_writable_opi
+    assert cs["outer_pi_adv_std"] is not None and cs["non_outer_pi_adv_std"] is not None
+    # Exact match against independent subset std on rollout adv/alive_pre!
+    has_opi_bg = ro["outer_pi_bm"].any(dim=-1)
+    al = ro["alive_pre"]
+    adv = ro["adv"]
+    exp_opi_std = float(adv[al & has_opi_bg[:, None]].std().item())
+    exp_non_std = float(adv[al & (~has_opi_bg[:, None])].std().item())
+    assert cs["outer_pi_adv_std"] == pytest.approx(exp_opi_std, rel=1e-6)
+    assert cs["non_outer_pi_adv_std"] == pytest.approx(exp_non_std, rel=1e-6)
+    assert cs["outer_pi_adv_std"] > 0.0 and cs["non_outer_pi_adv_std"] > 0.0
+
+    # B. Identical actions across forks (zero exploration eps) -> `outer_pi_active_ports == 0` & zero adv stds!
+    orig_randn = torch.randn
+    monkeypatch.setattr(torch, "randn", lambda shape, **kw: torch.zeros(shape, dtype=kw.get("dtype", torch.float32)))
+    _, cs_zero = tr.phase2_collect(0)
+    monkeypatch.setattr(torch, "randn", orig_randn)
+    assert cs_zero["outer_pi_active_ports"] == 0
+    assert cs_zero["outer_pi_adv_std"] == 0.0
+    assert cs_zero["non_outer_pi_adv_std"] == 0.0
+
+    # C. Unwired batch -> `outer_pi_active_ports == 0`, `outer_pi_adv_std is None`, `non_outer_pi_adv_std == adv_std`!
+    tkt_unw = _fast_linear_ticket(22, prior_mode="full", use_work_order=False, prehistory_steps=0, batch_size=2)
+    tr_unw = M6Trainer(
+        M6TrainConfig(
+            size="small", out_dir=str(tmp_path / "p2_diag_unw"), seed=6072, device="cpu", bf16=False,
+            stage="phase2", phase1_iters=0, phase2_iters=1, phase2_groups=2, phase2_batch_units=2,
+            phase2_horizon=10, phase2_ppo_epochs=1, phase2_prefix_choices=(0,),
+            eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+        ),
+        phase2_ticket_sampler=lambda _i, _c: tkt_unw,
+    )
+    _, cs_unw = tr_unw.phase2_collect(0)
+    assert cs_unw["outer_pi_active_ports"] == 0
+    assert cs_unw["outer_pi_adv_std"] is None
+    assert cs_unw["non_outer_pi_adv_std"] == pytest.approx(cs_unw["adv_std"], rel=1e-6)
+
+
+def test_phase2_teacher_anneal_default_zero_oracle_and_enabled_smoke(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Default `phase2_teacher_anneal_to=0.0` runs zero Oracle; `0.22` anneals `0.7 -> 0.22` and masks `outer_pi_bm`."""
+    import aio.m6.trainer as m6_tr
+
+    # Schedule math check
+    assert phase2_teacher_weight(0, 160, 0.7, 0.0) == 0.0
+    assert phase2_teacher_weight(159, 160, 0.7, 0.0) == 0.0
+    assert phase2_teacher_weight(0, 2, 0.7, 0.22) == pytest.approx(0.7, rel=1e-12)
+    assert phase2_teacher_weight(1, 2, 0.7, 0.22) == pytest.approx(0.22, rel=1e-12)
+    ws_160 = [phase2_teacher_weight(i, 160, 0.7, 0.22) for i in range(160)]
+    assert ws_160[0] == pytest.approx(0.7, rel=1e-12) and ws_160[-1] == pytest.approx(0.22, rel=1e-12)
+    assert all(ws_160[i] > ws_160[i + 1] for i in range(len(ws_160) - 1))
+
+    # A. Default `phase2_teacher_anneal_to=0.0` MUST NEVER construct or query `AdaptiveCausalOracleM2`!
+    orig_orc_cls = m6_tr.AdaptiveCausalOracleM2
+
+    def _forbid_oracle(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("AdaptiveCausalOracleM2 MUST NOT be constructed when phase2_teacher_anneal_to <= 0")
+
+    monkeypatch.setattr(m6_tr, "AdaptiveCausalOracleM2", _forbid_oracle)
+    cfg_free = M6TrainConfig(
+        size="small", out_dir=str(tmp_path / "p2_teacher_free"), seed=6081, device="cpu", bf16=False,
+        stage="phase2", phase1_iters=0, phase2_iters=1, phase2_groups=2, phase2_batch_units=2,
+        phase2_horizon=10, phase2_ppo_epochs=1, phase2_prefix_choices=(0,),
+        eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+    )
+    assert cfg_free.phase2_teacher_anneal_to == 0.0
+    tr_free = M6Trainer(
+        cfg_free,
+        phase2_ticket_sampler=lambda idx, _c: _fast_linear_ticket(30 + idx, prior_mode="full", prehistory_steps=0, batch_size=2),
+    )
+    ro_free, cs_free = tr_free.phase2_collect(0)
+    assert "oracle_a_can" not in ro_free and "bc_mask" not in ro_free
+    assert cs_free["teacher_w"] == 0.0
+    us_free = tr_free.phase2_update(ro_free, lr_now=2e-5)
+    assert us_free["teacher_w"] == 0.0 and us_free["loss_bc"] == 0.0
+    monkeypatch.setattr(m6_tr, "AdaptiveCausalOracleM2", orig_orc_cls)
+
+    # B. Enabled `phase2_teacher_anneal_to=0.22` masks `outer_pi_bm` strictly OUT of BC loss & gradients!
+    def _builder_mixed(t: SearchTicket, *, steps: int, device: Any) -> tuple[Any, Any, dict[str, Any]]:
+        return _build_wiring_modes_batch(("mixed_direct_sp",) * 4, seed=t.env_seed, wo_seed=t.wo_seed, steps=steps)
+
+    run_bc = tmp_path / "p2_teacher_anneal"
+    cfg_bc = M6TrainConfig(
+        size="small", out_dir=str(run_bc), seed=6082, device="cpu", bf16=False,
+        stage="phase2", phase1_iters=0, phase2_iters=2, phase2_groups=2, phase2_batch_units=4,
+        phase2_horizon=12, phase2_ppo_epochs=1, phase2_prefix_choices=(0,),
+        phase2_teacher_anneal_from=0.7, phase2_teacher_anneal_to=0.22,
+        phase2_outer_pi_kl_mult=0.1, oracle_horizon=32, update_micro_batch=8,
+        eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+    )
+    tr_bc = M6Trainer(
+        cfg_bc,
+        phase2_ticket_sampler=lambda idx, _c: _fast_linear_ticket(40 + idx, prior_mode="full", use_work_order=True, prehistory_steps=0, batch_size=4),
+        batch_builder=_builder_mixed,
+    )
+    # Verify BC gradient isolation on `a_can`: ZERO grad on `outer_pi_bm`, >0 grad on direct ports!
+    ro_bc, _ = tr_bc.phase2_collect(0)
+    opi_exp = ro_bc["outer_pi_bm"][:, None, :].expand_as(ro_bc["bc_mask"])
+    assert not bool(ro_bc["bc_mask"][opi_exp].any().item()), "outer_pi_bm MUST be strictly masked False in bc_mask"
+    assert bool(ro_bc["bc_mask"][~opi_exp].any().item()), "Direct ports MUST receive BC supervision"
+    # Even if bc_mask were forced True on outer_pi_bm with large fake oracle targets, phase2_update STILL masks outer_pi_bm out!
+    ro_bc_only = {
+        **ro_bc,
+        "adv": torch.zeros_like(ro_bc["adv"]),
+        "bc_mask": ro_bc["act_mask"].clone(),
+        "oracle_a_can": torch.where(opi_exp, torch.full_like(ro_bc["oracle_a_can"], 0.9), ro_bc["oracle_a_can"]),
+    }
+    captured_a: dict[str, torch.Tensor] = {}
+    orig_fwd = tr_bc._forward_seq_fn
+
+    def _cap_a(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        out = orig_fwd(*args, **kwargs)
+        out["a_can"].retain_grad()
+        captured_a["a_can"] = out["a_can"]
+        return out
+
+    tr_bc._forward_seq_fn = _cap_a
+    orig_kl_c, orig_ent_c = tr_bc.cfg.phase2_kl_coef, tr_bc.cfg.phase2_ent_coef
+    tr_bc.cfg.phase2_kl_coef, tr_bc.cfg.phase2_ent_coef = 0.0, 0.0
+    us_bc_only = tr_bc.phase2_update(ro_bc_only, lr_now=0.0)
+    tr_bc.cfg.phase2_kl_coef, tr_bc.cfg.phase2_ent_coef = orig_kl_c, orig_ent_c
+    tr_bc._forward_seq_fn = orig_fwd
+    assert us_bc_only["loss_bc"] > 0.0 and math.isfinite(us_bc_only["loss_bc"])
+    a_grad = captured_a["a_can"].grad.detach()
+    assert float(a_grad[opi_exp].abs().max().item()) == 0.0, "outer_pi_bm MUST receive ZERO BC gradient"
+    assert float(a_grad[~opi_exp].abs().max().item()) > 1e-6, "Direct ports MUST receive non-zero BC gradient"
+
+    # C. End-to-end 2-step Phase 2 smoke: finite gradients, monotonic `teacher_w` 0.7 -> 0.22, clean metrics.jsonl!
+    tr_smoke = M6Trainer(
+        cfg_bc,
+        phase2_ticket_sampler=lambda idx, _c: _fast_linear_ticket(50 + idx, prior_mode="full", use_work_order=True, prehistory_steps=0, batch_size=4),
+        batch_builder=_builder_mixed,
+    )
+    res_smoke = tr_smoke.train()
+    assert res_smoke["completed_step"] == 2 and res_smoke["phase"] == "phase2"
+    rows = [json.loads(line) for line in (run_bc / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 2
+    assert rows[0]["teacher_w"] == pytest.approx(0.7, rel=1e-9)
+    assert rows[1]["teacher_w"] == pytest.approx(0.22, rel=1e-9)
+    assert rows[0]["teacher_w"] > rows[1]["teacher_w"]
+    for row in rows:
+        assert math.isfinite(row["loss_total"]) and math.isfinite(row["loss_bc"]) and row["loss_bc"] > 0.0
+        assert math.isfinite(row["grad_norm"]) and row["grad_norm"] > 0.0
+        assert row["kl_outer_pi"] is not None and row["kl_other"] is not None
+        assert row["outer_pi_active_ports"] > 0
+        assert row["outer_pi_adv_std"] is not None and math.isfinite(row["outer_pi_adv_std"])
+        json.dumps(row, allow_nan=False)
+    out_txt = capsys.readouterr().out
+    assert "bc=" in out_txt and "tw=0.70" in out_txt and "tw=0.22" in out_txt
+
+    # D. Blind ticket with `k_abs < BLIND_START` masks out BC labels before tick 40 and unlocks at >= 40!
+    cfg_blind_bc = M6TrainConfig(
+        size="small", out_dir=str(tmp_path / "p2_blind_bc"), seed=6083, device="cpu", bf16=False,
+        stage="phase2", phase1_iters=0, phase2_iters=1, phase2_groups=2, phase2_batch_units=2,
+        phase2_horizon=16, phase2_ppo_epochs=1, phase2_prefix_choices=(32,),
+        phase2_teacher_anneal_from=0.7, phase2_teacher_anneal_to=0.22, oracle_horizon=32,
+        eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+    )
+    tr_blind_bc = M6Trainer(
+        cfg_blind_bc,
+        phase2_ticket_sampler=lambda idx, _c: _fast_linear_ticket(60 + idx, prior_mode="none", prehistory_steps=32, batch_size=2),
+    )
+    ro_bl, _ = tr_blind_bc.phase2_collect(0)
+    assert not bool(ro_bl["bc_mask"][:, :8].any().item()), "Blind k_abs < 40 MUST be masked False in Phase 2 BC"
+    assert bool(ro_bl["bc_mask"][:, 8:].any().item()), "Blind k_abs >= 40 MUST unlock in Phase 2 BC"
 
