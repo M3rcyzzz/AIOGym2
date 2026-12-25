@@ -56,6 +56,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--stop-after", type=int, default=None)
 
     # Phase 1
+    ap.add_argument("--phase1-teacher", type=str, default="oracle", choices=("oracle", "omniplan"))
+    ap.add_argument("--phase1-teacher-ckpt", type=str, default=None)
+    ap.add_argument("--phase1-readout-lr-mult", type=float, default=0.5)
     ap.add_argument("--phase1-iters", type=int, default=None)
     ap.add_argument("--phase1-lr", type=float, default=None)
     ap.add_argument("--muon-lr-mult", type=float, default=None)
@@ -139,6 +142,9 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         device=str(args.device), bf16=bool(_pick(args.bf16, True, True, flagship=fl)), compile_model=bool(args.compile_model),
         grad_ckpt=_pick(args.grad_ckpt, True, True, flagship=fl), grad_ckpt_min_nodes=int(args.grad_ckpt_min_nodes),
         stage=str(args.stage), init_from=args.init_from,  # type: ignore[arg-type]
+        phase1_teacher=str(args.phase1_teacher),  # type: ignore[arg-type]
+        phase1_teacher_ckpt=args.phase1_teacher_ckpt,
+        phase1_readout_lr_mult=float(args.phase1_readout_lr_mult),
         phase1_iters=int(_pick(args.phase1_iters, 500, 500, flagship=fl)),
         phase1_lr=float(_pick(args.phase1_lr, 1.5e-4, 1.5e-4, flagship=fl)),
         muon_lr_mult=float(_pick(args.muon_lr_mult, 2.0, 2.0, flagship=fl)),
