@@ -696,14 +696,20 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
 
     # Current public baseline remains AIO M.2.30M.OmniPlan, active flagship is AIO M.6.250M,
     # notes timestamp is updated, and bilingual checks pass
-    assert notes["as_of"] == "2026-12-26T05:20+08:00"
+    assert notes["as_of"] == "2026-12-26T07:02+08:00"
+    assert len(notes["timeline"]) == 5
     assert "AIO M.2.30M.OmniPlan" in notes["status"]["pill"]
     assert "AIO M.6.250M" in notes["status"]["pill"]
     assert "AIO M.2.30M.OmniPlan" in notes["sim_rl"]["title"]
     assert "AIO M.6.250M" in notes["sim_rl"]["title"]
-    assert notes["timeline"][0]["date"] == "2026-12-26 05:20"
+    assert notes["timeline"][0]["date"] == "2026-12-26 07:02"
     for field in (notes["timeline"][0]["text"], notes["timeline"][0]["text_zh"]):
-        for expected in ("AIO M.6.250M", "+12.74", "−0.57", "97.62%", "61.46", "59.38%", "43/68", "48.0%", "+8.58", "+4.16", "40.27", "45.08", "−4.48", "127", "163", "168"):
+        for expected in (
+            "AIO M.6.250M", "+16.39", "+12.74", "−0.57", "97.62%", "55.17", "62.5%",
+            "99.07%", "56.0%", "78.5", "48.0%", "262.0", "+24.03", "+46.8", "−4.30",
+            "+42.53", "+95.6", "+59.7", "+97.1", "+32.61", "+22.13", "−4.48", "+0.45",
+            "0.81", "2.21", "0.02", "36.62", "41.43", "+23.69", "−15.56", "154", "168", "−82.3",
+        ):
             assert expected in field
     for m6_name in ("m6_flagship250m_s6001", "m6_flagship250m_v2_s6001", "m6_flagship250m_v3_s6001", "m6_flagship250m_v4_omni_s6001"):
         hit_m6 = label_hit(m6_name, labels)
@@ -715,7 +721,7 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
 
     # Rebuilt progress.json passes strict RFC-8259 JSON, bilingual checks, and freshness with zero errors
     progress = sp.build(remote={"runs": {}})
-    assert progress["notes_as_of"] == "2026-12-26T05:20+08:00"
+    assert progress["notes_as_of"] == "2026-12-26T07:02+08:00"
     assert not [p for p in progress["freshness"]["problems"] if p["level"] == "error"]
     assert site_i18n.missing_zh(progress, "progress.json") == []
     json.dumps(progress, ensure_ascii=False, allow_nan=False)
@@ -757,7 +763,8 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
             "RunningStandardize", "ROLE_OUTER_PI_SP", "outer_pi_sp", "amp_brake", "clean_readout",
             "screen384", "full720", "full_720", "m5_search_", "m5_v51_", "m6_flagship",
             "Muon", "AdamW", "OracleM2", "mu_head", "smooth_l1", "tau_floor", "recent_ring",
-            "quiet33", "active25", "dev-mech-train6", "dev-linear-48x20", "dev-blind-12x5", "real_history",
+            "quiet33", "active25", "dev-mech-train6", "dev-linear-48x20", "dev-blind-12x5",
+            "dev-wired-normal-12x5", "real_history", "first_trip_tick", "work_order", "work-order",
             "aio-m6-v4", "v4_omni",
             "dual-orientation blind slots", "15-bin gapless",
             "The active 21M", "当前在训的 21M", "synth-12x5",
