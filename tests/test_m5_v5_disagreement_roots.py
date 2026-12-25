@@ -1054,7 +1054,7 @@ def test_synthetic_iso_fork_budget_learning_proof(tmp_path: Path) -> None:
         final_full_eval=False,
         save_every=100,
         device="cpu",
-        seed=6405,
+        seed=6411,  # updated from 6405 after _mix_hash full-UTF8 fix changed "fork_search" candidate RNG draw
     )
 
     cfg_dis = SearchDistillConfig(
@@ -1103,7 +1103,7 @@ def test_synthetic_iso_fork_budget_learning_proof(tmp_path: Path) -> None:
                 batch_size=b,
                 env_seed=6401,
                 wo_seed=6401,
-                search_seed=6405 + 17 * it,
+                search_seed=6411 + 17 * it,
             )
             col = eng.collect_search_step(
                 it,

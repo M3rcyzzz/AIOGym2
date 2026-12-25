@@ -2912,6 +2912,87 @@ def test_phase1_omniplan_subset_rollout_matches_step_by_step(
     assert bool(traj_o["action_mask"].any().item())
 
 
+# ==============================================================================
+# 15. `_mix_hash` Full-UTF8 Regression & Legacy-8B Replay Verification (#591 #83)
+# ==============================================================================
+def test_mix_hash_full_utf8_no_prefix_collision_and_legacy_replay(tmp_path: Path) -> None:
+    from aio.m4.m5_trainer import _deck_pick, _mix_hash, _mix_hash_legacy_8b
+    from aio.m5_search.engine import _SEARCH_LINEAR_FAMILY_DECK, sample_search_ticket
+
+    # 1. Zero 8-byte-prefix collisions on `_mix_hash` for all long shared-prefix tag groups
+    tag_groups = (
+        (
+            "m5_search_domain_v1", "m5_search_prior_v1", "m5_search_lin_shape_v1",
+            "m5_search_cold_v1", "m5_search_prelen_v1", "m5_search_premode_v1",
+            "m5_search_quiet_v1", "m5_search_wired_v1",
+            "m5_search_lin_fam_12x5_v2", "m5_search_lin_fam_24x10_v2", "m5_search_lin_fam_48x20_v2",
+            "m5_search_lin_fam_v1", "m5_search_mech_v1", "m5_search_mother_v1", "m5_search_comp_v1",
+        ),
+        ("m5_lin_builtin_sp_mode_v1", "m5_lin_builtin_sp_port_v1"),
+        ("disagree_seg_budget", "disagree_qgap_screen"),
+    )
+    for tags in tag_groups:
+        assert len({_mix_hash_legacy_8b(6001, 0, t) for t in tags}) == 1
+        for idx in range(64):
+            assert len({_mix_hash(6001, idx, t) for t in tags}) == len(tags)
+
+    # Distinct 12x5 / 24x10 / 48x20 linear family decks under `_mix_hash` (identical under legacy_8b)
+    decks_full = {
+        sh: [_deck_pick(_SEARCH_LINEAR_FAMILY_DECK, i, 6001, f"m5_search_lin_fam_{sh}_v2") for i in range(len(_SEARCH_LINEAR_FAMILY_DECK))]
+        for sh in ("12x5", "24x10", "48x20")
+    }
+    assert decks_full["12x5"] != decks_full["24x10"] and decks_full["12x5"] != decks_full["48x20"] and decks_full["24x10"] != decks_full["48x20"]
+
+    # 2. Exact legacy reproduction (`ticket_hash_mode="legacy_8b"`) vs full cross-coverage (default `"full"`) on seed=6001
+    assert M6TrainConfig().ticket_hash_mode == "full" and SearchDistillConfig().ticket_hash_mode == "full"
+    with pytest.raises(ValueError, match="ticket_hash_mode"):
+        M6TrainConfig(ticket_hash_mode="bogus")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="ticket_hash_mode"):
+        SearchDistillConfig(ticket_hash_mode="bogus")  # type: ignore[arg-type]
+
+    def _counts(mode: str, n: int) -> tuple[int, int, int, int, int]:
+        tr = M6Trainer(
+            M6TrainConfig(
+                size="small", out_dir=str(tmp_path / f"h_{mode}_{n}"), seed=6001, device="cpu", bf16=False,
+                eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+                ticket_hash_mode=mode,  # type: ignore[arg-type]
+            )
+        )
+        tkts = [tr._sample_phase1_ticket(i) for i in range(n)]
+        return (
+            sum(1 for t in tkts if t.prehistory_steps == 0),
+            sum(1 for t in tkts if t.prehistory_steps == 0 and not t.use_work_order),
+            sum(1 for t in tkts if t.quiet),
+            sum(1 for t in tkts if t.quiet and t.prehistory_steps > 0),
+            sum(1 for t in tkts if t.prior_mode == "none" and t.prehistory_steps == 0 and not t.use_work_order),
+        )
+
+    assert _counts("legacy_8b", 120) == (34, 0, 17, 0, 0)
+    assert _counts("legacy_8b", 300) == (94, 0, 50, 0, 0)
+    c120 = _counts("full", 120)
+    c300 = _counts("full", 300)
+    assert all(v > 0 for v in c120), f"Expected all 120-step full cross-counts > 0, got {c120}"
+    assert all(v > 0 for v in c300), f"Expected all 300-step full cross-counts > 0, got {c300}"
+
+    # 3. Older checkpoints / configs missing `ticket_hash_mode` cleanly default to `"full"` without crashing
+    legacy_scfg = SearchDistillConfig(seed=6001, prioritize_long_cross=True)
+    delattr(legacy_scfg, "ticket_hash_mode")
+    assert sample_search_ticket(0, legacy_scfg) == sample_search_ticket(0, SearchDistillConfig(seed=6001, prioritize_long_cross=True))
+
+    tr_res = M6Trainer(
+        M6TrainConfig(
+            size="small", out_dir=str(tmp_path / "legacy_ckpt"), seed=6001, device="cpu", bf16=False,
+            eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+        )
+    )
+    tr_res.save_checkpoint(1)
+    ck = torch.load(tr_res.last_ckpt_path, map_location="cpu", weights_only=False)
+    ck["train_cfg"].pop("ticket_hash_mode", None)
+    torch.save(ck, tr_res.last_ckpt_path)
+    tr_res.load_checkpoint(tr_res.last_ckpt_path)
+    assert tr_res.completed_step == 1 and tr_res._sample_phase1_ticket(0) == tr_res._sample_phase1_ticket(0)
+
+
 
 
 

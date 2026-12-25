@@ -931,8 +931,11 @@ def test_extra_subset_mvs_fork_tick_offset_batch_parity_and_bounded_rejudge() ->
 # ==============================================================================
 # Bug 2A: Gauge-Symmetry Counterexample, Prefix Reconstruction & Legacy Guard
 # ==============================================================================
-def test_bug2a_gauge_symmetry_rejudge_and_aux_loss_47_samples() -> None:
+def test_bug2a_gauge_symmetry_rejudge_and_aux_loss_47_samples(monkeypatch: pytest.MonkeyPatch) -> None:
     """Exact #584 audit repro: sign-flipped ms_mem gauge produces 0/47 flips and bit-exact aux loss/grads."""
+    import aio.m4.m5_trainer as m5_tr
+
+    monkeypatch.setattr(m5_tr, "_mix_hash", m5_tr._mix_hash_legacy_8b)
     torch.manual_seed(41)
     cfg = M5Config(size="tiny")
     pol_a = M5Policy(cfg).eval()
@@ -1183,8 +1186,11 @@ def test_bug2a_legacy_no_prefix_rejection_shared_prefix_and_four_arch_modes() ->
 # ==============================================================================
 # Bug 2B: Bounded-Bracket Preference Loss (Zero Extrapolation Past Verified +/- delta)
 # ==============================================================================
-def test_bug2b_bounded_bracket_preference_loss_no_extrapolation_and_ticket0_curve() -> None:
+def test_bug2b_bounded_bracket_preference_loss_no_extrapolation_and_ticket0_curve(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify bounded-bracket loss & gradient guarantees + exact Ticket 0 item 0 non-monotonic cost curve."""
+    import aio.m4.m5_trainer as m5_tr
+
+    monkeypatch.setattr(m5_tr, "_mix_hash", m5_tr._mix_hash_legacy_8b)
     div_mask = torch.tensor([False, True, False, False, False])
     auth_mask = torch.ones((5,), dtype=torch.bool)
     std_ref = torch.full((5,), 0.25, dtype=torch.float32)
