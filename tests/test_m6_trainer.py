@@ -2160,37 +2160,49 @@ def test_phase2_amp_burst_cli_validation_and_statistical_exactness() -> None:
 
 
 def test_phase2_amp_burst_zero_invariance_and_hflash_e2e(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Zero-change invariance for steps=0 or corr=0.0, and real Hflash Phase 2 collect+update+train with burst (#591 #74)."""
+    """Zero-change invariance for steps=0 or corr=0.0, and real Hflash Phase 2 collect+update+train with burst (#591 #74/#76)."""
+    import aio.m6.trainer as m6_tr
+
     B_u, G, k0, H, tail_H = 4, 4, 8, 24, 8
     tkt = _fast_linear_ticket(74_001, prior_mode="mixed", use_work_order=True, prehistory_steps=k0, batch_size=B_u)
 
-    def _mk_trainer(tag: str, *, burst_steps: int, burst_corr: float, tail_h: int = 0) -> M6Trainer:
+    def _mk_trainer(tag: str, *, burst_steps: int, burst_corr: float, tail_h: int = 0, ppo_epochs: int = 2) -> M6Trainer:
         cfg = M6TrainConfig(
             size="small", out_dir=str(tmp_path / tag), seed=6174, device="cpu", bf16=False,
             stage="phase2", phase1_iters=0, phase2_iters=1, phase2_groups=G, phase2_batch_units=B_u,
-            phase2_horizon=H, phase2_tail_horizon=tail_h, phase2_ppo_epochs=2,
+            phase2_horizon=H, phase2_tail_horizon=tail_h, phase2_ppo_epochs=ppo_epochs,
             phase2_amp_burst_steps=burst_steps, phase2_amp_burst_corr=burst_corr,
             phase2_prefix_choices=(k0,), eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
         )
         return M6Trainer(cfg, phase2_ticket_sampler=lambda _i, _c: tkt)
 
-    # 1. Exact bit-for-bit invariance when steps=0 or corr=0.0
+    # 1. Exact bit-for-bit invariance when steps=0 or corr=0.0 (both collect & update, no burst keys stored)
     tr_base = _mk_trainer("base", burst_steps=0, burst_corr=0.0)
     sd0 = {k: v.detach().clone() for k, v in tr_base.policy.state_dict().items()}
     ro0, cs0 = tr_base.phase2_collect(0)
     assert cs0["amp_burst_ret_corr"] is None and cs0["amp_burst_restrain_win_rate"] is None
+    assert all(k not in ro0 for k in ("burst_z", "burst_dir", "burst_c"))
+    us0 = tr_base.phase2_update(ro0, lr_now=2e-5)
+    sd_after0 = {k: v.detach().clone() for k, v in tr_base.policy.state_dict().items()}
 
     for tag, bs, bc in (("steps0_corr07", 0, 0.7), ("steps8_corr0", 8, 0.0)):
         tr_z = _mk_trainer(tag, burst_steps=bs, burst_corr=bc)
         tr_z.policy.load_state_dict(sd0, strict=True)
+        tr_z.ema_policy.load_state_dict(sd0, strict=True)
         tr_z.anchor_policy.load_state_dict(sd0, strict=True)  # type: ignore[union-attr]
         ro_z, cs_z = tr_z.phase2_collect(0)
         assert cs_z["amp_burst_ret_corr"] is None and cs_z["amp_burst_restrain_win_rate"] is None
+        assert all(k not in ro_z for k in ("burst_z", "burst_dir", "burst_c"))
         assert cs_z["op_cost"] == cs0["op_cost"]
         for key in ("u_raw", "lp_old", "adv", "act_mask", "alive_pre"):
             assert torch.equal(ro_z[key], ro0[key]), f"Zero-change invariance failed on {tag}:{key}"
+        us_z = tr_z.phase2_update(ro_z, lr_now=2e-5)
+        for k_m in ("loss_total", "loss_ppo", "kl_ema", "entropy", "grad_norm"):
+            assert us_z[k_m] == us0[k_m], f"Update invariance failed on {tag}:{k_m}"
+        for k_p, v_p in tr_z.policy.state_dict().items():
+            assert torch.equal(v_p, sd_after0[k_p]), f"Weight invariance failed on {tag}:{k_p}"
 
     # 2. End-to-end real Hflash `phase2_collect` + `phase2_update` + `train()` with burst=(8, 0.7) and tail_H=8
     tr_b = _mk_trainer("burst_e2e", burst_steps=8, burst_corr=0.7, tail_h=tail_H)
@@ -2203,6 +2215,29 @@ def test_phase2_amp_burst_zero_invariance_and_hflash_e2e(
     assert cs_b["amp_burst_restrain_win_rate"] is not None and math.isfinite(cs_b["amp_burst_restrain_win_rate"])
     assert 0.0 <= cs_b["amp_burst_restrain_win_rate"] <= 1.0
     assert not torch.equal(ro_b["u_raw"][:, :8], ro0["u_raw"][:, :8]), "Active burst should alter early-segment actions"
+    assert ro_b["burst_z"].shape == (B_u * G,) and ro_b["burst_z"].dtype == torch.float32
+    assert ro_b["burst_dir"].shape == (B_u * G, 8, ro_b["u_raw"].shape[-1]) and ro_b["burst_dir"].dtype == torch.int8
+    assert set(int(v) for v in torch.unique(ro_b["burst_dir"]).tolist()).issubset({-1, 0, 1})
+    assert ro_b["burst_c"] == pytest.approx(0.7)
+
+    # Verify exact epoch-0 conditional log-prob parity (`ratio == 1.0`) across both t < 8 and t >= 8!
+    tr_chk = _mk_trainer("burst_chk", burst_steps=8, burst_corr=0.7, tail_h=tail_H, ppo_epochs=1)
+    tr_chk.policy.load_state_dict(sd0, strict=True)
+    tr_chk.ema_policy.load_state_dict(sd0, strict=True)
+    tr_chk.anchor_policy.load_state_dict(sd0, strict=True)  # type: ignore[union-attr]
+    orig_lp = m6_tr._squashed_gaussian_log_prob
+    lp_chunks: list[torch.Tensor] = []
+
+    def _spy_lp(u_r: torch.Tensor, mu: torch.Tensor, sig: torch.Tensor) -> torch.Tensor:
+        out = orig_lp(u_r, mu, sig)
+        lp_chunks.append(out.detach().clone())
+        return out
+
+    monkeypatch.setattr(m6_tr, "_squashed_gaussian_log_prob", _spy_lp)
+    tr_chk.phase2_update(ro_b, lr_now=0.0)
+    monkeypatch.setattr(m6_tr, "_squashed_gaussian_log_prob", orig_lp)
+    lp_new_all = (torch.cat(lp_chunks, dim=0) * ro_b["act_mask"].float()).sum(dim=-1)
+    assert float((lp_new_all - ro_b["lp_old"]).abs().max().item()) < 1e-5
 
     us_b = tr_b.phase2_update(ro_b, lr_now=2e-5)
     for k_m in ("loss_total", "loss_ppo", "kl_ema", "entropy", "grad_norm"):
@@ -2223,6 +2258,159 @@ def test_phase2_amp_burst_zero_invariance_and_hflash_e2e(
     json.dumps(rows[0], allow_nan=False)
     out_txt = capsys.readouterr().out
     assert "burst_r=" in out_txt and "rwin=" in out_txt
+
+
+def test_phase2_amp_burst_conditional_logp_eliminates_cross_actuator_sign_flip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exact Comment #76 2-actuator counterexample: conditional burst logp eliminates cross-actuator sign flip (#591 #76)."""
+    from types import SimpleNamespace
+    import aio.m6.trainer as m6_tr
+
+    class _ConstPolicy(torch.nn.Module):
+        def __init__(self, init_means: tuple[float, float] = (0.25, 0.25)) -> None:
+            super().__init__()
+            self.means = torch.nn.Parameter(torch.tensor(init_means, dtype=torch.float32))
+
+        def forward_seq(self, cv: torch.Tensor, *args: Any, **kwargs: Any) -> dict[str, torch.Tensor]:
+            x = self.means[None, None, :].expand(cv.shape[0], cv.shape[1], 2)
+            return {"mu_phys": x, "log_std_phys": torch.full_like(x, m6_tr.LOG_STD_INIT_BIAS)}
+
+    B, G, M, seed = 16384, 4, 2, 6001
+    bg = B * G
+    orig_lp = m6_tr._squashed_gaussian_log_prob
+    kl_shifted: dict[float, float] = {}
+
+    for c in (0.0, 0.4, 0.7):
+        cfg = M6TrainConfig(
+            phase2_std_min=0.05, phase2_std_max=0.15,
+            phase2_amp_burst_steps=1, phase2_amp_burst_corr=c,
+            phase2_ppo_epochs=1, update_micro_batch=bg, update_mem_budget_units=0,
+        )
+        policy = _ConstPolicy((0.25, 0.25))
+        opt = torch.optim.SGD(policy.parameters(), lr=0.0)
+        runner = SimpleNamespace(
+            cfg=cfg, device=torch.device("cpu"), ac_type="cpu", use_bf16=False,
+            m6_cfg=None, anchor_policy=_ConstPolicy((0.25, 0.25)), ema_policy=_ConstPolicy((0.25, 0.25)),
+            policy=policy, optimizer=opt, aux_heads=None, _forward_seq_fn=policy.forward_seq,
+        )
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        eps = torch.randn((1, bg, M), generator=gen)[0]
+        burst = m6_tr._sample_phase2_amp_burst(B, G, gen).reshape(bg, 1)
+        mu = policy.means.detach().expand(bg, M)
+        sig = m6_tr._phase2_std(torch.full_like(mu, m6_tr.LOG_STD_INIT_BIAS), cfg.phase2_std_min, cfg.phase2_std_max)
+        dir_t = torch.where(mu.abs() > 1e-3, mu.sign(), torch.zeros_like(mu)).to(torch.int8)
+        burst_s = math.sqrt(max(0.0, 1.0 - c * c))
+        mu_lp, sig_lp = m6_tr._phase2_burst_cond_params(mu, sig, c * burst, dir_t, burst_s) if c > 0.0 else (mu, sig)
+        u = (mu_lp + sig_lp * eps).clamp(-6.0, 6.0)
+        cost = 2.0 - u[:, 0].tanh() + 0.25 * u[:, 1].tanh()
+        alive = torch.ones((bg, 1), dtype=torch.bool)
+        _, adv = _compute_rloo_returns_and_advantages(cost[:, None], alive, G, 0.99)
+        lp_old = orig_lp(u, mu_lp, sig_lp).sum(-1, keepdim=True)
+        roll: dict[str, Any] = {k: torch.zeros((bg, 1, M)) for k in m6_tr._SEQ_KEYS}
+        roll.update(
+            B_u=B, G=G, k0=0, prefix=None, u_raw=u[:, None], lp_old=lp_old,
+            act_mask=alive[:, :, None].expand(bg, 1, M), alive_pre=alive, adv=adv,
+        )
+        if c > 0.0:
+            roll.update(burst_z=burst.reshape(bg), burst_dir=dir_t[:, None, :], burst_c=float(c))
+
+        # Direct conditional autograd reference on identical samples & advantages
+        m_ref = policy.means.detach().clone().requires_grad_(True)
+        lp_ref = orig_lp(u, m_ref + sig * c * burst, sig * burst_s).sum(-1)
+        ref_ascent = torch.autograd.grad(((lp_ref - lp_ref.detach()).exp() * adv[:, 0]).mean(), m_ref)[0].tolist()
+
+        # Spy on epoch-0 lp_new inside M6Trainer.phase2_update to verify exact ratio == 1.0
+        lp_seen: list[torch.Tensor] = []
+
+        def _spy_lp(u_r: torch.Tensor, mu_in: torch.Tensor, sig_in: torch.Tensor) -> torch.Tensor:
+            out = orig_lp(u_r, mu_in, sig_in)
+            lp_seen.append(out.detach().clone())
+            return out
+
+        grads: list[torch.Tensor] = []
+        h = policy.means.register_hook(lambda grad: grads.append(-grad.detach().clone()))
+        monkeypatch.setattr(m6_tr, "_squashed_gaussian_log_prob", _spy_lp)
+        try:
+            res = M6Trainer.phase2_update(runner, roll, lr_now=0.0)  # type: ignore[arg-type]
+        finally:
+            monkeypatch.setattr(m6_tr, "_squashed_gaussian_log_prob", orig_lp)
+            h.remove()
+
+        lp_new = torch.cat(lp_seen, dim=0).sum(dim=-1)
+        assert float((lp_new - lp_old).abs().max().item()) < 1e-6, f"Epoch-0 ratio!=1 for c={c}"
+        ascent = torch.stack(grads).sum(dim=0).tolist()
+        assert ascent[0] > 0.0 and ascent[1] < 0.0, f"Cross-actuator sign flip at c={c}: ascent={ascent}"
+        assert ascent[0] == pytest.approx(ref_ascent[0], rel=1e-4)
+        assert ascent[1] == pytest.approx(ref_ascent[1], rel=1e-4)
+        assert res["kl_ema"] == pytest.approx(0.0, abs=1e-12), "Anchor KL must stay strictly on unconditional deploy policy"
+
+        # Anchor KL invariance check with shifted anchor: must stay identical across c=0.0, 0.4, 0.7!
+        runner.anchor_policy = _ConstPolicy((0.10, -0.15))
+        kl_shifted[c] = float(M6Trainer.phase2_update(runner, roll, lr_now=0.0)["kl_ema"])  # type: ignore[arg-type]
+
+    assert kl_shifted[0.4] == pytest.approx(kl_shifted[0.0], rel=1e-6)
+    assert kl_shifted[0.7] == pytest.approx(kl_shifted[0.0], rel=1e-6)
+    assert kl_shifted[0.0] > 0.0
+
+    # Multi-step mixed burst_dir in {-1, 0, +1} with burst_W=2 < T=4: exact epoch-0 parity & unconditional fallback!
+    T, burst_W, b_small = 4, 2, 16
+    cfg_m = M6TrainConfig(
+        phase2_std_min=0.05, phase2_std_max=0.15, phase2_amp_burst_steps=burst_W,
+        phase2_amp_burst_corr=0.7, phase2_ppo_epochs=1, update_micro_batch=8, update_mem_budget_units=0,
+    )
+    mu_m = torch.tensor([0.25, -0.25, 0.0], dtype=torch.float32)
+    sig_m = m6_tr._phase2_std(torch.full_like(mu_m, m6_tr.LOG_STD_INIT_BIAS), cfg_m.phase2_std_min, cfg_m.phase2_std_max)
+    bdir_m = torch.tensor([1, -1, 0], dtype=torch.int8)[None, None, :].expand(b_small, burst_W, 3).contiguous()
+    bz_m = torch.linspace(-1.5, 1.5, b_small, dtype=torch.float32)
+    bs_m = math.sqrt(1.0 - 0.7 * 0.7)
+    mu_w, sig_w = m6_tr._phase2_burst_cond_params(
+        mu_m[None, None, :].expand(b_small, burst_W, 3),
+        sig_m[None, None, :].expand(b_small, burst_W, 3),
+        (0.7 * bz_m)[:, None, None], bdir_m, bs_m,
+    )
+    assert torch.equal(mu_w[:, :, 2], mu_m[2].expand(b_small, burst_W))
+    assert torch.equal(sig_w[:, :, 2], sig_m[2].expand(b_small, burst_W))
+    assert torch.allclose(mu_w[:, :, 0] - mu_m[0], -(mu_w[:, :, 1] - mu_m[1]), atol=1e-7)
+
+    # Absent `burst_z` in rollout preserves exact unconditional behavior even when cfg has corr=0.7!
+    class _Fixed3(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.means = torch.nn.Parameter(mu_m.clone())
+
+        def forward_seq(self, cv: torch.Tensor, *args: Any, **kwargs: Any) -> dict[str, torch.Tensor]:
+            x = self.means[None, None, :].expand(cv.shape[0], cv.shape[1], 3)
+            return {"mu_phys": x, "log_std_phys": torch.full_like(x, m6_tr.LOG_STD_INIT_BIAS)}
+
+    gen_m = torch.Generator(device="cpu").manual_seed(7601)
+    u_m = torch.randn((b_small, T, 3), generator=gen_m) * 0.1 + mu_m
+    alive_m = torch.ones((b_small, T), dtype=torch.bool)
+    adv_m = torch.randn((b_small, T), generator=gen_m)
+    lp_uncond = orig_lp(u_m, mu_m, sig_m).sum(dim=-1)
+    roll_uncond: dict[str, Any] = {k: torch.zeros((b_small, T, 3)) for k in m6_tr._SEQ_KEYS}
+    roll_uncond.update(
+        B_u=b_small // 4, G=4, k0=0, prefix=None, u_raw=u_m, lp_old=lp_uncond,
+        act_mask=alive_m[:, :, None].expand(b_small, T, 3), alive_pre=alive_m, adv=adv_m,
+    )
+    g_u: list[torch.Tensor] = []
+    for corr_cfg in (0.0, 0.7):
+        pol_u = _Fixed3()
+        run_u = SimpleNamespace(
+            cfg=M6TrainConfig(
+                phase2_std_min=0.05, phase2_std_max=0.15, phase2_amp_burst_steps=burst_W,
+                phase2_amp_burst_corr=corr_cfg, phase2_ppo_epochs=1, update_micro_batch=8, update_mem_budget_units=0,
+            ),
+            device=torch.device("cpu"), ac_type="cpu", use_bf16=False, m6_cfg=None,
+            anchor_policy=_Fixed3(), ema_policy=_Fixed3(), policy=pol_u,
+            optimizer=torch.optim.SGD(pol_u.parameters(), lr=0.0), aux_heads=None, _forward_seq_fn=pol_u.forward_seq,
+        )
+        acc: list[torch.Tensor] = []
+        pol_u.means.register_hook(lambda grad, _a=acc: _a.append(grad.detach().clone()))
+        M6Trainer.phase2_update(run_u, roll_uncond, lr_now=0.0)  # type: ignore[arg-type]
+        g_u.append(torch.stack(acc).sum(dim=0))
+    assert torch.equal(g_u[0], g_u[1]), "Absent burst_z must preserve bit-for-bit unconditional behavior"
+
 
 
 

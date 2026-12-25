@@ -486,6 +486,13 @@ def _sample_phase2_amp_burst(b_u: int, g: int, gen: torch.Generator) -> torch.Te
     return s.gather(1, torch.argsort(torch.rand((b_u, g), generator=gen), dim=1))
 
 
+def _phase2_burst_cond_params(
+    mu: torch.Tensor, sig: torch.Tensor, burst_cz: torch.Tensor, burst_dir: torch.Tensor, burst_s: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    act = burst_dir != 0
+    return torch.where(act, mu + sig * burst_cz * burst_dir.to(dtype=mu.dtype), mu), torch.where(act, sig * float(burst_s), sig)
+
+
 def _phase2_std(log_std: torch.Tensor, std_min: float, std_max: float) -> torch.Tensor:
     return float(std_min) + float(std_max - std_min) * torch.sigmoid(log_std.float() - float(LOG_STD_INIT_BIAS))
 
@@ -1162,9 +1169,9 @@ class M6Trainer:
         eps_all = torch.randn((H, bg, M), generator=gen, dtype=torch.float32).to(dev)
         burst_W, burst_c = min(H, max(0, int(cfg.phase2_amp_burst_steps))), float(cfg.phase2_amp_burst_corr)
         s_burst = _sample_phase2_amp_burst(B_u, G, gen).to(dev) if (burst_W > 0 and burst_c > 0.0) else None
-        s_burst_bg, burst_s = (s_burst.reshape(bg, 1), math.sqrt(max(0.0, 1.0 - burst_c * burst_c))) if s_burst is not None else (None, 1.0)
+        burst_cz_bg, burst_s = (burst_c * s_burst.reshape(bg, 1), math.sqrt(max(0.0, 1.0 - burst_c * burst_c))) if s_burst is not None else (None, 1.0)
         h_buf: dict[str, list[torch.Tensor]] = {k: [] for k in _SEQ_KEYS}
-        ur_l, lp_l, am_l, al_l, c_l, ex_l, ora_l, bcm_l = [], [], [], [], [], [], [], []
+        ur_l, lp_l, am_l, al_l, c_l, ex_l, ora_l, bcm_l, bdir_l = [], [], [], [], [], [], [], [], []
         std_sum, trip_g = 0.0, torch.zeros(bg, device=dev, dtype=torch.bool)
 
         for t_i in range(H):
@@ -1181,15 +1188,17 @@ class M6Trainer:
             mu_t = og["mu_phys"].float()
             sig_t = _phase2_std(og["log_std_phys"], cfg.phase2_std_min, cfg.phase2_std_max)
             std_sum += float(sig_t.mean().item())
-            eps_t = eps_all[t_i]
-            if s_burst_bg is not None and t_i < burst_W:
-                dir_t = torch.where(mu_t.abs() > 1e-3, mu_t.sign(), torch.zeros_like(mu_t))
-                eps_t = torch.where(dir_t != 0.0, burst_s * eps_t + burst_c * s_burst_bg * dir_t, eps_t)
-            u_raw = (mu_t + sig_t * eps_t).clamp(-6.0, 6.0)
+            if burst_cz_bg is not None and t_i < burst_W:
+                dir_t = torch.where(mu_t.abs() > 1e-3, mu_t.sign(), torch.zeros_like(mu_t)).to(torch.int8)
+                bdir_l.append(dir_t)
+                mu_lp, sig_lp = _phase2_burst_cond_params(mu_t, sig_t, burst_cz_bg, dir_t, burst_s)
+            else:
+                mu_lp, sig_lp = mu_t, sig_t
+            u_raw = (mu_lp + sig_lp * eps_all[t_i]).clamp(-6.0, 6.0)
             a_pub = (torch.tanh(u_raw) * mm * s_sign).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
             auth_t, clip_t = compute_public_write_auth_and_clip(obs_t, a_pub, device=dev, unbatched=False, use_fp64=fp64)
             act_m = auth_t & (mm > 0.5) & alive_pre[:, None]
-            lp_old = (_squashed_gaussian_log_prob(u_raw, mu_t, sig_t) * act_m.float()).sum(dim=-1)
+            lp_old = (_squashed_gaussian_log_prob(u_raw, mu_lp, sig_lp) * act_m.float()).sum(dim=-1)
             exec_t = clip_t * alive_pre[:, None].float()
             if oracle is not None and art3_g is not None:
                 obs_clean_t = compute_obs_clean_mask(batch_g, state_g, obs_t, k_abs, teacher_kind="oracle_m2", device=dev)
@@ -1286,6 +1295,8 @@ class M6Trainer:
             "act_mask": act_seq.detach().cpu(), "alive_pre": alive_seq.detach().cpu(),
             "adv": adv_seq.detach().cpu(),
         }
+        if s_burst is not None:
+            rollout.update(burst_z=s_burst.reshape(bg).detach().cpu(), burst_dir=torch.stack(bdir_l, dim=1).to(torch.int8).detach().cpu(), burst_c=float(burst_c))
         if oracle is not None and art3_g is not None:
             rollout.update({
                 "oracle_a_can": torch.stack(ora_l, dim=1).detach().cpu(),
@@ -1324,6 +1335,9 @@ class M6Trainer:
         tw = float(rollout.get("teacher_w", 0.0)) if teacher_w is None else float(teacher_w)
         use_bc = (tw > 0.0) and ("oracle_a_can" in rollout) and ("bc_mask" in rollout)
         outer_pi_raw = rollout.get("outer_pi_bm")
+        bz_all, bdir_all = rollout.get("burst_z"), rollout.get("burst_dir")
+        burst_c = float(rollout.get("burst_c", 0.0)) if (bz_all is not None and bdir_all is not None) else 0.0
+        burst_W, burst_s = (min(T, int(bdir_all.shape[1])) if (bdir_all is not None and burst_c > 0.0) else 0), math.sqrt(max(0.0, 1.0 - burst_c * burst_c))
         am_all = rollout["act_mask"]
         total_vs = (rollout["alive_pre"] & am_all.any(dim=-1)).float().sum()
         has_vs = float(total_vs.item()) > 0.5
@@ -1395,7 +1409,13 @@ class M6Trainer:
                 if mu.numel() > 0:
                     mu_abs_max = max(mu_abs_max, float(mu.detach().abs().max().item()))
                 am_f, vs = am.float(), (al & am.any(dim=-1)).float()
-                lp_n = (_squashed_gaussian_log_prob(u_r, mu, sig) * am_f).sum(dim=-1)
+                if burst_W > 0 and bz_all is not None and bdir_all is not None:
+                    bcz = (burst_c * bz_all[sl].to(dev, non_blocking=True, dtype=mu.dtype)).reshape(b1 - b0, 1, 1)
+                    mu_w, sig_w = _phase2_burst_cond_params(mu[:, :burst_W], sig[:, :burst_W], bcz, bdir_all[sl, :burst_W].to(dev, non_blocking=True), burst_s)
+                    mu_lp, sig_lp = (mu_w, sig_w) if burst_W == T else (torch.cat((mu_w, mu[:, burst_W:]), dim=1), torch.cat((sig_w, sig[:, burst_W:]), dim=1))
+                else:
+                    mu_lp, sig_lp = mu, sig
+                lp_n = (_squashed_gaussian_log_prob(u_r, mu_lp, sig_lp) * am_f).sum(dim=-1)
                 ratio = torch.exp((lp_n - lp_o).clamp(-10.0, 10.0))
                 ce = float(cfg.phase2_ppo_clip)
                 l_ppo = -(torch.minimum(ratio * adv, ratio.clamp(1.0 - ce, 1.0 + ce) * adv) * vs).sum() / vs_denom
