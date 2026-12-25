@@ -109,6 +109,7 @@ class M6TrainConfig:
     update_micro_batch: int = 16
     update_micro_batch_24: int = 8
     update_micro_batch_48: int = 4
+    update_mem_budget_units: float = 145_000.0
     recent_ring_size: int = 12
     aux_coef: float = 0.20
     oracle_replan_every: int = 2
@@ -168,6 +169,8 @@ class M6TrainConfig:
             raise ValueError(
                 f"phase2_teacher_anneal bounds must be >= 0, got ({self.phase2_teacher_anneal_from}, {self.phase2_teacher_anneal_to})"
             )
+        if float(self.update_mem_budget_units) < 0.0:
+            raise ValueError(f"update_mem_budget_units must be >= 0, got {self.update_mem_budget_units}")
         self.full_eval_steps = tuple(sorted({int(s) for s in self.full_eval_steps if int(s) > 0}))
         self.phase2_prefix_choices = tuple(max(0, int(k)) for k in self.phase2_prefix_choices) or (0, 32, 64, 128)
 
@@ -222,13 +225,33 @@ def phase1_lr_at(step: int, total_steps: int, base_lr: float, warmup_steps: int 
     return float(base_lr) * (float(min_ratio) + (1.0 - float(min_ratio)) * 0.5 * (1.0 + math.cos(math.pi * prog)))
 
 
-def resolve_micro_batch(n_cv: int, cfg: M6TrainConfig) -> int:
-    """Shape-aware micro-batch cap (`12x5`: 16, `24x10`: 8, `48x20`: 4)."""
+def resolve_micro_batch(
+    n_cv: int,
+    cfg: M6TrainConfig,
+    *,
+    n_mv: Optional[int] = None,
+    seq_len: Optional[int] = None,
+    m6_cfg: Optional[M6Config] = None,
+) -> int:
+    """Shape- and `(T, C, M)` memory-budget-aware micro-batch cap (backwards-compatible when `n_mv`/`seq_len` omitted)."""
     if int(n_cv) >= 40:
-        return max(1, min(int(cfg.update_micro_batch), int(cfg.update_micro_batch_48)))
-    if int(n_cv) >= 20:
-        return max(1, min(int(cfg.update_micro_batch), int(cfg.update_micro_batch_24)))
-    return max(1, int(cfg.update_micro_batch))
+        mb_cap = max(1, min(int(cfg.update_micro_batch), int(cfg.update_micro_batch_48)))
+    elif int(n_cv) >= 20:
+        mb_cap = max(1, min(int(cfg.update_micro_batch), int(cfg.update_micro_batch_24)))
+    else:
+        mb_cap = max(1, int(cfg.update_micro_batch))
+    budget = float(cfg.update_mem_budget_units)
+    if n_mv is None or seq_len is None or budget <= 0.0:
+        return mb_cap
+    mc = m6_cfg if m6_cfg is not None else cfg.to_m6_config()
+    c, m, t = max(1, int(n_cv)), max(1, int(n_mv)), max(1, int(seq_len))
+    unit_cost = float(t) * (
+        float(c + 2 * m) * (float(mc.d_ch) / 1536.0)
+        + 0.08 * float(c * 2 * m) * (float(mc.d_edge) / 320.0)
+    )
+    raw = int(budget // max(unit_cost, 1.0))
+    mb_mem = 1 if raw <= 1 else (1 << (raw.bit_length() - 1))
+    return max(1, min(mb_cap, mb_mem))
 
 
 def should_use_grad_ckpt(n_cv: int, n_mv: int, cfg: M6TrainConfig) -> bool:
@@ -934,9 +957,15 @@ class M6Trainer:
 
         for u_i in range(n_upd):
             traj = self.recent_ring[-1] if (u_i % 2 == 0 or len(self.recent_ring) == 1) else self._rng.choice(list(self.recent_ring))
-            B, C, M, pre = int(traj["cv_feat"].shape[0]), int(traj["cv_feat"].shape[2]), int(traj["mv_feat"].shape[2]), int(traj["pre_steps"])
-            mb = max(1, min(B, resolve_micro_batch(C, cfg)))
+            B, T, C, M, pre = (
+                int(traj["cv_feat"].shape[0]), int(traj["cv_feat"].shape[1]), int(traj["cv_feat"].shape[2]),
+                int(traj["mv_feat"].shape[2]), int(traj["pre_steps"]),
+            )
+            mb = max(1, min(B, resolve_micro_batch(C, cfg, n_mv=M, seq_len=T, m6_cfg=self.m6_cfg)))
             use_gc = should_use_grad_ckpt(C, M, cfg)
+            total_am_s = traj["action_mask"].float().sum()
+            has_am = float(total_am_s.item()) > 0.5
+            am_denom = total_am_s.clamp_min(1.0).to(dev)
             self.optimizer.zero_grad(set_to_none=True)
             any_g, u_tot, u_pi, u_z, u_aux = False, 0.0, 0.0, 0.0, 0.0
 
@@ -962,11 +991,11 @@ class M6Trainer:
                 am_s = am.float().sum()
                 quiet_w = torch.where(ora.abs() < 0.02, 1.5, 1.0)
                 am_f = am.float() * torch.where(traj["dir_known"][sl].to(dev)[:, None, :], 1.0, BLIND_WEIGHT) * quiet_w
-                if float(am_s.item()) > 0.5:
-                    l_pi = (F.smooth_l1_loss(a_can, ora.float(), beta=0.03, reduction="none") * am_f).sum() / am_s
-                    l_rail = 1e-3 * ((mu_c.abs() - 3.0).clamp_min(0.0).pow(2) * am_f).sum() / am_s
+                if has_am and float(am_s.item()) > 0.5:
+                    l_pi = (F.smooth_l1_loss(a_can, ora.float(), beta=0.03, reduction="none") * am_f).sum() / am_denom
+                    l_rail = 1e-3 * ((mu_c.abs() - 3.0).clamp_min(0.0).pow(2) * am_f).sum() / am_denom
                     with torch.no_grad():
-                        l_z = (F.smooth_l1_loss(torch.zeros_like(ora), ora.float(), beta=0.03, reduction="none") * am_f).sum() / am_s
+                        l_z = (F.smooth_l1_loss(torch.zeros_like(ora), ora.float(), beta=0.03, reduction="none") * am_f).sum() / am_denom
                         big = am & (ora.abs() > 0.05)
                         if bool(big.any().item()):
                             agree_s += float(((a_can * ora) > 0)[big].float().sum().item())
@@ -988,12 +1017,12 @@ class M6Trainer:
                 if math.isfinite(ad.get("unpub_sgn_acc", float("nan"))):
                     sgn_accs.append(float(ad["unpub_sgn_acc"]))
 
-                loss_mb = (l_pi + l_rail + float(cfg.aux_coef) * l_aux) * w
+                loss_mb = l_pi + l_rail + (float(cfg.aux_coef) * w * l_aux if float(cfg.aux_coef) > 0.0 else 0.0)
                 if loss_mb.requires_grad:
                     loss_mb.backward()
                     any_g = True
-                u_tot += float(loss_mb.detach().item()); u_pi += float(l_pi.detach().item()) * w
-                u_z += float(l_z.detach().item()) * w; u_aux += float(l_aux.detach().item()) * w
+                u_tot += float(loss_mb.detach().item()); u_pi += float(l_pi.detach().item())
+                u_z += float(l_z.detach().item()); u_aux += float(l_aux.detach().item()) * w
 
             gn = 0.0
             if any_g:
@@ -1199,12 +1228,22 @@ class M6Trainer:
 
         t0 = time.perf_counter()
         B_u, G, k0, prefix = int(rollout["B_u"]), int(rollout["G"]), int(rollout["k0"]), rollout["prefix"]
-        bg, C, M = B_u * G, int(rollout["cv_feat"].shape[2]), int(rollout["mv_feat"].shape[2])
-        mb = max(1, min(bg, resolve_micro_batch(C, cfg)))
+        bg, T, C, M = B_u * G, int(rollout["cv_feat"].shape[1]), int(rollout["cv_feat"].shape[2]), int(rollout["mv_feat"].shape[2])
+        mb = max(1, min(bg, resolve_micro_batch(C, cfg, n_mv=M, seq_len=T, m6_cfg=self.m6_cfg)))
         use_gc = should_use_grad_ckpt(C, M, cfg)
         tw = float(rollout.get("teacher_w", 0.0)) if teacher_w is None else float(teacher_w)
         use_bc = (tw > 0.0) and ("oracle_a_can" in rollout) and ("bc_mask" in rollout)
         outer_pi_raw = rollout.get("outer_pi_bm")
+        am_all = rollout["act_mask"]
+        total_vs = (rollout["alive_pre"] & am_all.any(dim=-1)).float().sum()
+        has_vs = float(total_vs.item()) > 0.5
+        vs_denom, am_denom = total_vs.clamp_min(1.0).to(dev), am_all.float().sum().clamp_min(1.0).to(dev)
+        if use_bc:
+            bc_all = rollout["bc_mask"] & (~outer_pi_raw[:, None, :]) if outer_pi_raw is not None else rollout["bc_mask"]
+            total_bc_s = bc_all.float().sum()
+            has_bc, bc_denom = float(total_bc_s.item()) > 0.5, total_bc_s.clamp_min(1.0).to(dev)
+        else:
+            has_bc, bc_denom = False, torch.ones((), device=dev, dtype=torch.float32)
 
         def _prefix_state(fn: Callable[..., dict[str, Any]]) -> Optional[M6State]:
             if prefix is None or k0 <= 0:
@@ -1240,7 +1279,7 @@ class M6Trainer:
 
             for b0 in range(0, bg, mb):
                 b1 = min(bg, b0 + mb)
-                sl, w = slice(b0, b1), float(b1 - b0) / float(bg)
+                sl = slice(b0, b1)
                 st_m = M6Policy.select_state(st_k0, torch.arange(b0, b1, device=dev)) if st_k0 is not None else None
                 hin = tuple(rollout[k][sl].to(dev, non_blocking=True) for k in _SEQ_KEYS)
                 u_r, lp_o = rollout["u_raw"][sl].to(dev, non_blocking=True), rollout["lp_old"][sl].to(dev, non_blocking=True)
@@ -1261,34 +1300,35 @@ class M6Trainer:
                 lp_n = (_squashed_gaussian_log_prob(u_r, mu, sig) * am_f).sum(dim=-1)
                 ratio = torch.exp((lp_n - lp_o).clamp(-10.0, 10.0))
                 ce = float(cfg.phase2_ppo_clip)
-                l_ppo = -(torch.minimum(ratio * adv, ratio.clamp(1.0 - ce, 1.0 + ce) * adv) * vs).sum() / vs.sum().clamp_min(1.0)
+                l_ppo = -(torch.minimum(ratio * adv, ratio.clamp(1.0 - ce, 1.0 + ce) * adv) * vs).sum() / vs_denom
                 kl_raw = _gaussian_kl(mu, sig, mu0, s0)
                 kl_w = torch.where(outer_pi_sl[:, None, :], float(cfg.phase2_outer_pi_kl_mult), 1.0) * am_f
-                l_kl = (kl_raw * kl_w).sum() / am_f.sum().clamp_min(1.0)
+                l_kl = (kl_raw * kl_w).sum() / am_denom
                 with torch.no_grad():
                     opi_m, oth_m = (am & outer_pi_sl[:, None, :]).float(), (am & (~outer_pi_sl[:, None, :])).float()
                     kl_opi_s += float((kl_raw.detach() * opi_m).sum().item()); kl_opi_n += float(opi_m.sum().item())
                     kl_oth_s += float((kl_raw.detach() * oth_m).sum().item()); kl_oth_n += float(oth_m.sum().item())
-                l_ent = ((0.5 + 0.5 * math.log(2.0 * math.pi) + torch.log(sig.clamp_min(1e-6))) * am_f).sum() / am_f.sum().clamp_min(1.0)
-                if use_bc:
+                l_ent = ((0.5 + 0.5 * math.log(2.0 * math.pi) + torch.log(sig.clamp_min(1e-6))) * am_f).sum() / am_denom
+                mb_has_bc = False
+                if has_bc:
                     ora = rollout["oracle_a_can"][sl].to(dev, non_blocking=True)
                     bc_m = rollout["bc_mask"][sl].to(dev, non_blocking=True) & (~outer_pi_sl[:, None, :])
-                    bc_s = bc_m.float().sum()
-                    if float(bc_s.item()) > 0.5:
+                    mb_has_bc = bool(bc_m.any().item())
+                    if mb_has_bc:
                         dk_raw = rollout.get("dir_known")
                         dk = dk_raw[sl].to(dev, non_blocking=True) if dk_raw is not None else torch.ones((b1 - b0, M), device=dev, dtype=torch.bool)
                         bc_w = bc_m.float() * torch.where(dk[:, None, :], 1.0, BLIND_WEIGHT) * torch.where(ora.abs() < 0.02, 1.5, 1.0)
-                        l_bc = (F.smooth_l1_loss(out["a_can"].float(), ora.float(), beta=0.03, reduction="none") * bc_w).sum() / bc_s
+                        l_bc = (F.smooth_l1_loss(out["a_can"].float(), ora.float(), beta=0.03, reduction="none") * bc_w).sum() / bc_denom
                     else:
                         l_bc = torch.zeros((), device=dev, dtype=torch.float32)
                 else:
                     l_bc = torch.zeros((), device=dev, dtype=torch.float32)
-                loss_mb = (l_ppo + float(cfg.phase2_kl_coef) * l_kl - float(cfg.phase2_ent_coef) * l_ent + tw * l_bc) * w
-                if loss_mb.requires_grad and float(vs.sum().item()) > 0.5:
+                loss_mb = l_ppo + float(cfg.phase2_kl_coef) * l_kl - float(cfg.phase2_ent_coef) * l_ent + tw * l_bc
+                if loss_mb.requires_grad and has_vs and (float(vs.sum().item()) > 0.5 or float(am_f.sum().item()) > 0.5 or mb_has_bc):
                     loss_mb.backward()
                     any_g = True
-                ep_ppo += float(l_ppo.detach().item()) * w; ep_kl += float(l_kl.detach().item()) * w
-                ep_ent += float(l_ent.detach().item()) * w; ep_bc += float(l_bc.detach().item()) * w
+                ep_ppo += float(l_ppo.detach().item()); ep_kl += float(l_kl.detach().item())
+                ep_ent += float(l_ent.detach().item()); ep_bc += float(l_bc.detach().item())
                 ep_tot += float(loss_mb.detach().item())
 
             gn = 0.0
