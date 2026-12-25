@@ -1735,3 +1735,279 @@ def test_phase1_and_phase2_loss_and_grad_micro_batch_invariance(
         assert max_diff < 1e-5, f"Phase 2 mb={mb} vs mb=8 max grad diff={max_diff:.3e}"
 
 
+# ==============================================================================
+# 11. Long Rollout, Short BPTT (`--phase2-tail-horizon`) & Chunked Prefix State Carry (#591 Comment #67)
+# ==============================================================================
+def test_phase2_tail_horizon_default_zero_parity_and_tail_return_credit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`tail_H=0` matches baseline bit-for-bit; `tail_H>0` keeps short BPTT (`H`) while crediting discounted tail costs."""
+    import aio.m6.trainer as m6_tr
+    from hflash.core.types import L_FAIL
+
+    # 1. CLI / config defaults, override, and validation
+    ap = build_arg_parser()
+    assert M6TrainConfig().phase2_tail_horizon == 0
+    assert build_m6_train_config_from_args(ap.parse_args(["--m6-flagship"])).phase2_tail_horizon == 0
+    assert build_m6_train_config_from_args(ap.parse_args(["--m6-flagship", "--phase2-tail-horizon", "192"])).phase2_tail_horizon == 192
+    with pytest.raises(ValueError, match="phase2_tail_horizon"):
+        M6TrainConfig(phase2_tail_horizon=-1)
+
+    # 2. `tail_H = 0` bit-exact parity against baseline (and exact zero-overhead ticks/logging)
+    def _mk_tr(sub: str, *, tail_h: int, h: int = 8, k0: int = 4) -> M6Trainer:
+        cfg = M6TrainConfig(
+            size="small", out_dir=str(tmp_path / sub), seed=6101, device="cpu", bf16=False,
+            stage="phase2", phase1_iters=0, phase2_iters=1, phase2_groups=2, phase2_batch_units=2,
+            phase2_horizon=h, phase2_tail_horizon=tail_h, phase2_gamma=0.95, phase2_ppo_epochs=1,
+            phase2_prefix_choices=(k0,), eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+        )
+        return M6Trainer(
+            cfg,
+            phase2_ticket_sampler=lambda _i, _c: _fast_linear_ticket(90, prior_mode="full", use_work_order=True, prehistory_steps=k0, batch_size=2),
+        )
+
+    tr0 = _mk_tr("tail_zero", tail_h=0)
+    orig_step_cost = m6_tr._step_cost
+    cap0: list[torch.Tensor] = []
+
+    def _rec_cost0(out_step: Any, dev: torch.device, extra_dead: Any = None) -> tuple[torch.Tensor, torch.Tensor]:
+        ct, ev = orig_step_cost(out_step, dev, extra_dead=extra_dead)
+        cap0.append(ct.detach().cpu())
+        return ct, ev
+
+    monkeypatch.setattr(m6_tr, "_step_cost", _rec_cost0)
+    ro0_a, cs0_a = tr0.phase2_collect(0)
+    costs0 = torch.stack(cap0, dim=1)
+    cap0.clear()
+    ro0_b, cs0_b = tr0.phase2_collect(0)
+    monkeypatch.setattr(m6_tr, "_step_cost", orig_step_cost)
+
+    assert cs0_a["tail_cost"] is None and cs0_a["tail_rank_flip_rate"] is None and cs0_a["sim_ticks"] == 2 * 2 * 8
+    _, adv0_ref = _compute_rloo_returns_and_advantages(costs0, ro0_a["alive_pre"], G=2, gamma=0.95)
+    assert torch.equal(ro0_a["adv"], adv0_ref)
+    for k_eq in ("u_raw", "lp_old", "adv", "act_mask", "alive_pre"):
+        assert torch.equal(ro0_a[k_eq], ro0_b[k_eq]), f"tail_H=0 parity mismatch on {k_eq}"
+    assert cs0_a["op_cost"] == cs0_b["op_cost"] and cs0_a["sim_ticks"] == cs0_b["sim_ticks"]
+
+    # 3. `tail_H > 0`: short BPTT (`shape[1] == H`), exact discounted tail credit when `0..H-1` costs are identical!
+    H, tail_H, k0 = 8, 6, 4
+    tr_t = _mk_tr("tail_credit", tail_h=tail_H, h=H, k0=k0)
+    tr_t.policy.load_state_dict(tr0.policy.state_dict(), strict=True)
+    tr_t.anchor_policy.load_state_dict(tr0.anchor_policy.state_dict(), strict=True)  # type: ignore[union-attr]
+
+    # Inject identical 0..H-1 costs across both forks, then late-tail drift (unit 0 fork 1) & tail trip (unit 1 fork 3)
+    call_idx = {"n": 0}
+    syn_costs_h: list[torch.Tensor] = []
+    syn_costs_t: list[torch.Tensor] = []
+
+    def _synthetic_tail_drift_cost(out_step: Any, dev: torch.device, extra_dead: Any = None) -> tuple[torch.Tensor, torch.Tensor]:
+        idx = call_idx["n"]
+        call_idx["n"] += 1
+        bg = int(out_step.loss.shape[0])
+        if idx < H:
+            ct = torch.ones(bg, device=dev, dtype=torch.float32)
+            ev = torch.zeros(bg, device=dev, dtype=torch.bool)
+            syn_costs_h.append(ct.detach().cpu())
+            return ct, ev
+        t_tail = idx - H
+        ct = torch.tensor(
+            [1.0, 10.0 + 5.0 * float(t_tail), 1.0, float(L_FAIL) if t_tail >= 2 else 1.0],
+            device=dev,
+            dtype=torch.float32,
+        )
+        ev = torch.tensor([False, False, False, t_tail >= 2], device=dev, dtype=torch.bool)
+        syn_costs_t.append(ct.detach().cpu())
+        return ct, ev
+
+    monkeypatch.setattr(m6_tr, "_step_cost", _synthetic_tail_drift_cost)
+    ro_t, cs_t = tr_t.phase2_collect(0)
+    # Also run identical-0..H-1 costs with tail_H=0 to prove zero signal without tail lookahead
+    call_idx["n"] = 0
+    tr_t.cfg.phase2_tail_horizon = 0
+    ro_notail, _ = tr_t.phase2_collect(0)
+    tr_t.cfg.phase2_tail_horizon = tail_H
+    monkeypatch.setattr(m6_tr, "_step_cost", orig_step_cost)
+
+    assert call_idx["n"] == H  # second run executed H steps
+    assert len(syn_costs_h) == 2 * H and len(syn_costs_t) == tail_H
+    # Short BPTT: ALL stored rollout sequence tensors have length strictly H (NOT H + tail_H)!
+    for k_seq in ("cv_feat", "mv_feat", "pair_prior", "cv_mask", "mv_mask", "s_sign", "dual_mv", "u_raw", "lp_old", "act_mask", "alive_pre", "adv"):
+        assert ro_t[k_seq].shape[1] == H, f"rollout[{k_seq!r}] must stay length H={H}, got {ro_t[k_seq].shape}"
+    assert cs_t["sim_ticks"] == 4 * (H + tail_H)
+    assert cs_t["op_cost"] == pytest.approx(1.0, rel=1e-6)
+    costs_h_t = torch.stack(syn_costs_h[:H], dim=1)
+    costs_tail_t = torch.stack(syn_costs_t, dim=1)
+    assert cs_t["tail_cost"] == pytest.approx(float(costs_tail_t.mean().item()), rel=1e-5)
+
+    # Exact discounted return & LOO advantage parity over [costs_h, costs_tail] sliced to [:, :H]!
+    alive_full = torch.cat((ro_t["alive_pre"], torch.ones((4, tail_H), dtype=torch.bool)), dim=1)
+    _, adv_full_ref = _compute_rloo_returns_and_advantages(
+        torch.cat((costs_h_t, costs_tail_t), dim=1), alive_full, G=2, gamma=0.95
+    )
+    assert torch.allclose(ro_t["adv"], adv_full_ref[:, :H], atol=1e-6, rtol=1e-6)
+    # Without tail lookahead, identical 0..H-1 costs give strictly zero advantages
+    assert float(ro_notail["adv"].abs().max().item()) == 0.0
+    # With tail lookahead, drifting fork 1 and tail-tripping fork 3 get strictly NEGATIVE advantage on ALL 0..H-1 ticks!
+    assert bool((ro_t["adv"][0] > 0.5).all().item()) and bool((ro_t["adv"][1] < -0.5).all().item())
+    assert bool((ro_t["adv"][2] > 0.5).all().item()) and bool((ro_t["adv"][3] < -0.5).all().item())
+    # True simulator trip (fork 3 only) vs window truncation at H+tail_H (forks 0,1,2 survive -> trip_rate == 1/4)!
+    assert cs_t["trip_rate"] == pytest.approx(0.25, rel=1e-6)
+    assert cs_t["tail_rank_flip_rate"] == pytest.approx(0.0, abs=1e-9)
+
+    # 3b. `tail_rank_flip_rate`: fork 0 strictly wins on 0..H-1 (0.8 vs 1.0), then drifts/trips in tail -> flips on 100% of units!
+    flip_idx = {"n": 0}
+
+    def _synthetic_rank_flip_cost(out_step: Any, dev: torch.device, extra_dead: Any = None) -> tuple[torch.Tensor, torch.Tensor]:
+        idx = flip_idx["n"]
+        flip_idx["n"] += 1
+        if idx < H:
+            return torch.tensor([0.8, 1.0, 0.8, 1.0], device=dev, dtype=torch.float32), torch.zeros(4, device=dev, dtype=torch.bool)
+        t_tail = idx - H
+        ct = torch.tensor([25.0, 1.0, float(L_FAIL) if t_tail >= 1 else 1.0, 1.0], device=dev, dtype=torch.float32)
+        ev = torch.tensor([False, False, t_tail >= 1, False], device=dev, dtype=torch.bool)
+        return ct, ev
+
+    monkeypatch.setattr(m6_tr, "_step_cost", _synthetic_rank_flip_cost)
+    ro_flip, cs_flip = tr_t.phase2_collect(0)
+    monkeypatch.setattr(m6_tr, "_step_cost", orig_step_cost)
+    assert cs_flip["tail_rank_flip_rate"] == pytest.approx(1.0, rel=1e-6)
+    assert cs_flip["trip_rate"] == pytest.approx(0.25, rel=1e-6)
+    assert bool((ro_flip["adv"][0] < -0.5).all().item()) and bool((ro_flip["adv"][1] > 0.5).all().item())
+    assert bool((ro_flip["adv"][2] < -0.5).all().item()) and bool((ro_flip["adv"][3] > 0.5).all().item())
+
+    # 4. Real Hflash tail rollout: verify exact step schedule (0..k0-1, k0..k0+H-1, k0+H..k0+H+tail_H-1) & deterministic tail
+    orig_hstep = m6_tr.hflash_step
+    seen_ks: list[tuple[int, int]] = []
+
+    def _spy_hstep(b: Any, st: Any, a: torch.Tensor, k: int, **kw: Any) -> tuple[Any, Any]:
+        seen_ks.append((int(k), int(b.n)))
+        return orig_hstep(b, st, a, k, **kw)
+
+    monkeypatch.setattr(m6_tr, "hflash_step", _spy_hstep)
+    ro_real, cs_real = tr_t.phase2_collect(0)
+    monkeypatch.setattr(m6_tr, "hflash_step", orig_hstep)
+
+    expected_ks = [(k, 2) for k in range(k0)] + [(k, 4) for k in range(k0, k0 + H + tail_H)]
+    assert seen_ks == expected_ks
+    assert cs_real["tail_cost"] is not None and math.isfinite(cs_real["tail_cost"]) and cs_real["tail_cost"] >= 0.0
+    assert cs_real["tail_rank_flip_rate"] is not None and 0.0 <= cs_real["tail_rank_flip_rate"] <= 1.0
+    assert cs_real["sim_ticks"] == 4 * (H + tail_H)
+    us_real = tr_t.phase2_update(ro_real, lr_now=2e-5)
+    assert math.isfinite(us_real["loss_total"]) and math.isfinite(us_real["grad_norm"]) and us_real["grad_norm"] > 0.0
+
+    # Zero horizon exploration noise -> tail uses deterministic policy mean (zero spread across identical forks!)
+    orig_randn = torch.randn
+    monkeypatch.setattr(torch, "randn", lambda shape, **kw: torch.zeros(shape, dtype=kw.get("dtype", torch.float32)))
+    ro_det, cs_det = tr_t.phase2_collect(0)
+    monkeypatch.setattr(torch, "randn", orig_randn)
+    assert float(ro_det["adv"].abs().max().item()) == 0.0, "Deterministic tail MUST keep identical forks strictly tied"
+    assert cs_det["tail_rank_flip_rate"] == pytest.approx(0.0, abs=1e-9)
+
+
+def test_phase2_long_prefix_chunked_state_carry_smoke(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`k0=160 > W=128` + `tail_H=32` runs `phase2_collect` + `phase2_update` end-to-end with exact chunked `_prefix_state` parity."""
+    import aio.m6.trainer as m6_tr
+
+    k0, H, tail_H, B_u, G = 160, 24, 32, 4, 2
+    run_dir = tmp_path / "p2_long_prefix_tail"
+    cfg = M6TrainConfig(
+        size="small", out_dir=str(run_dir), seed=6102, device="cpu", bf16=False,
+        stage="phase2", phase1_iters=0, phase2_iters=1, phase2_groups=G, phase2_batch_units=B_u,
+        phase2_horizon=H, phase2_tail_horizon=tail_H, phase2_ppo_epochs=2,
+        phase2_prefix_choices=(k0,), update_micro_batch=2,
+        eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+    )
+    tkt_long = _fast_linear_ticket(95, prior_mode="mixed", use_work_order=True, prehistory_steps=k0, batch_size=B_u)
+    tr = M6Trainer(cfg, phase2_ticket_sampler=lambda _i, _c: tkt_long)
+    assert tr.m6_cfg.temp_window == 128 and k0 > tr.m6_cfg.temp_window
+
+    # 1. Collect with long prefix k0=160 > W=128 and tail_H=32 (short BPTT length H=24!)
+    ro, cs = tr.phase2_collect(0)
+    assert ro["k0"] == k0 and ro["prefix"] is not None
+    assert ro["prefix"]["cv_feat"].shape == (B_u, k0, 12, 24)
+    assert ro["u_raw"].shape == (B_u * G, H, 5)
+    assert ro["cv_feat"].shape == (B_u * G, H, 12, 24)
+    assert cs["sim_ticks"] == B_u * G * (H + tail_H)
+    assert cs["tail_cost"] is not None and math.isfinite(cs["tail_cost"])
+
+    # 2. Direct single-shot vs chunked (mb=2, t_chunk=H=24) `_prefix_state` exact M6State parity!
+    prefix = ro["prefix"]
+    seq_keys = ("cv_feat", "mv_feat", "pair_prior", "cv_mask", "mv_mask", "s_sign", "dual_mv")
+    with torch.no_grad():
+        st_full = tr.policy.forward_seq(*(prefix[k] for k in seq_keys), state=None)["state"]
+        sts_c = []
+        for b0 in range(0, B_u, 2):
+            st_b = None
+            for t0 in range(0, k0, H):
+                st_b = tr.policy.forward_seq(*(prefix[k][b0 : b0 + 2, t0 : min(k0, t0 + H)] for k in seq_keys), state=st_b)["state"]
+            assert st_b is not None
+            sts_c.append(st_b)
+        st_chunked = m6_tr._cat_m6_states(sts_c)
+
+    assert (st_chunked.ptr, st_chunked.filled, st_chunked.step_count, st_chunked.t_ptr) == (
+        st_full.ptr, st_full.filled, st_full.step_count, st_full.t_ptr
+    )
+    assert st_chunked.step_count == k0 and st_chunked.filled == 128
+    assert torch.equal(st_chunked.has_prev, st_full.has_prev)
+    assert st_chunked.t_filled is not None and st_full.t_filled is not None and torch.equal(st_chunked.t_filled, st_full.t_filled)
+    for attr in ("gru_h", "prev_h", "edge_ema", "k_ring", "pipe_ring", "t_k_ring", "t_v_ring"):
+        v_c, v_f = getattr(st_chunked, attr), getattr(st_full, attr)
+        assert v_c is not None and v_f is not None
+        diff = float((v_c - v_f).abs().max().item())
+        assert diff < 1e-4, f"Chunked vs unchunked M6State.{attr} mismatch: max_diff={diff:.3e}"
+
+    # 3. `phase2_update` parity across mb=2 (chunked prefix) vs mb=8 (full batch prefix), plus finite non-zero grads!
+    anc_sd = {k: v.detach().clone() for k, v in tr.anchor_policy.state_dict().items()}  # type: ignore[union-attr]
+    pert_sd = {k: (v + 0.03 if ("mu_head.3." in k or "log_std_head." in k) else v.clone()) for k, v in anc_sd.items()}
+    orig_clip = m6_tr._clip_m6_grads
+
+    def _upd_with_mb(mb: int) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
+        tr.anchor_policy.load_state_dict(anc_sd, strict=True)  # type: ignore[union-attr]
+        tr.policy.load_state_dict(pert_sd, strict=True)
+        tr.cfg.update_micro_batch = int(mb)
+        tr.cfg.phase2_ppo_epochs = 1
+        grads: dict[str, torch.Tensor] = {}
+
+        def _spy_clip(opt: torch.optim.Optimizer, clip: float) -> float:
+            for nm, p in tr.policy.named_parameters():
+                if p.grad is not None:
+                    grads[nm] = p.grad.detach().clone()
+            return orig_clip(opt, clip)
+
+        monkeypatch.setattr(m6_tr, "_clip_m6_grads", _spy_clip)
+        try:
+            us = tr.phase2_update(ro, lr_now=0.0)
+        finally:
+            monkeypatch.setattr(m6_tr, "_clip_m6_grads", orig_clip)
+        return us, grads
+
+    us_mb2, g_mb2 = _upd_with_mb(2)
+    us_mb8, g_mb8 = _upd_with_mb(8)
+    assert math.isfinite(us_mb2["loss_total"]) and math.isfinite(us_mb2["grad_norm"]) and us_mb2["grad_norm"] > 0.0
+    for key in ("loss_total", "loss_ppo", "kl_ema", "entropy", "grad_norm"):
+        assert us_mb2[key] == pytest.approx(us_mb8[key], abs=1e-5, rel=1e-4), f"{key} mismatch mb=2 vs mb=8"
+    max_gdiff = max(float((g_mb2[k] - g_mb8[k]).abs().max().item()) for k in g_mb8)
+    assert max_gdiff < 1e-4, f"Long-prefix chunked mb=2 vs mb=8 max grad diff={max_gdiff:.3e}"
+
+    # 4. End-to-end 1-step `train()` with `k0=160, H=24, tail_H=32, mb=2` writes clean JSON + console `tail=`!
+    tr.cfg.update_micro_batch = 2
+    tr.cfg.phase2_ppo_epochs = 2
+    tr.policy.load_state_dict(anc_sd, strict=True)
+    tr.ema_policy.load_state_dict(anc_sd, strict=True)
+    tr.anchor_policy.load_state_dict(anc_sd, strict=True)  # type: ignore[union-attr]
+    res = tr.train()
+    assert res["completed_step"] == 1 and res["phase"] == "phase2"
+    rows = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 1
+    assert rows[0]["tail_cost"] is not None and math.isfinite(rows[0]["tail_cost"])
+    assert rows[0]["tail_rank_flip_rate"] is not None and 0.0 <= rows[0]["tail_rank_flip_rate"] <= 1.0
+    assert rows[0]["cum_sim_ticks"] == B_u * G * (H + tail_H)
+    assert math.isfinite(rows[0]["loss_total"]) and math.isfinite(rows[0]["grad_norm"]) and rows[0]["grad_norm"] > 0.0
+    json.dumps(rows[0], allow_nan=False)
+    out_txt = capsys.readouterr().out
+    assert "tail=" in out_txt and "flip=" in out_txt
+
+
+
