@@ -491,7 +491,10 @@ def test_rollout_buffer_explicit_event_separation_trip_fail_auth_revoked_started
 # ==============================================================================
 # 4. Prior-Known vs Aux-Supervisable vs Comparable Denominators (Ticket 430 + Edge Cases)
 # ==============================================================================
-def test_prior_known_aux_supervisable_comparable_and_conflict_denominators() -> None:
+def test_prior_known_aux_supervisable_comparable_and_conflict_denominators(monkeypatch: pytest.MonkeyPatch) -> None:
+    import aio.m4.m5_trainer as m5_tr
+
+    monkeypatch.setattr(m5_tr, "_mix_hash", m5_tr._mix_hash_legacy_8b)
     # A. Exact Reviewer Ticket 430: outer_pi_sp has 0 comparable -> NaN (N/A), direct_actuator has 97 -> 0.0!
     cfg = M5TrainConfig(seed=5001, steps=256, max_prehistory=128)
     t430 = sample_v50_ticket(430, cfg)

@@ -83,6 +83,7 @@ from aio.m4.m5_trainer import (
     _incumbent_prehistory_action,
     _mix_hash,
     _resolve_device,
+    _resolve_ticket_hash,
     _train_seed,
     _u64_float,
     build_hflash_batch_for_ticket,
@@ -448,8 +449,10 @@ class SearchDistillConfig:
     resume: Optional[str] = None
     stop_after: Optional[int] = None
     mix_profile: str = "m5_search_v1_multidomain"
+    ticket_hash_mode: Literal["full", "legacy_8b"] = "full"
 
     def __post_init__(self) -> None:
+        _resolve_ticket_hash(self.ticket_hash_mode)
         if self.size not in M5_SIZES:
             raise ValueError(f"Unsupported size={self.size!r}; valid: {tuple(M5_SIZES.keys())}")
         if self.temporal_mode not in ("gru_ms", "gated_linear"):
@@ -580,14 +583,14 @@ class SearchTicket:
     search_seed: int
 
 
-def _search_slot_domain_and_index(iter_idx: int, base_seed: int, *, enable_mother: bool) -> tuple[str, int]:
+def _search_slot_domain_and_index(iter_idx: int, base_seed: int, *, enable_mother: bool, hash_fn: Optional[Callable[..., int]] = None) -> tuple[str, int]:
     slots_base = (
         _SEARCH_DOMAIN_SLOTS_100
         if (enable_mother and _HAS_MOTHER_GRAPH and len(TRAIN_MOTHER_TOPOLOGIES) > 0)
         else _SEARCH_DOMAIN_SLOTS_NO_MOTHER_100
     )
     ep, rem = divmod(int(iter_idx), 100)
-    rng = random.Random(_mix_hash(base_seed, ep, "m5_search_domain_v1"))
+    rng = random.Random((_mix_hash if hash_fn is None else hash_fn)(base_seed, ep, "m5_search_domain_v1"))
     slots = list(slots_base)
     rng.shuffle(slots)
     dom = slots[rem]
@@ -629,11 +632,11 @@ def _effective_long_stream_prob(tkt: SearchTicket, cfg: SearchDistillConfig) -> 
     return max(0.10, 0.45 * lsp)
 
 
-def _linear_shape_and_draw_index(dom_idx: int, base_seed: int) -> tuple[str, int]:
+def _linear_shape_and_draw_index(dom_idx: int, base_seed: int, *, hash_fn: Optional[Callable[..., int]] = None) -> tuple[str, int]:
     """Deterministically pick linear shape from `_SEARCH_LINEAR_SHAPE_SLOTS_20` and its O(1) per-shape draw index."""
     n_slots = len(_SEARCH_LINEAR_SHAPE_SLOTS_20)
     ep_s, pos_s = divmod(int(dom_idx), n_slots)
-    rng_s = random.Random(_mix_hash(base_seed, ep_s, "m5_search_lin_shape_v1"))
+    rng_s = random.Random((_mix_hash if hash_fn is None else hash_fn)(base_seed, ep_s, "m5_search_lin_shape_v1"))
     order_s = list(range(n_slots))
     rng_s.shuffle(order_s)
     shape = str(_SEARCH_LINEAR_SHAPE_SLOTS_20[order_s[pos_s]])
@@ -645,18 +648,19 @@ def _linear_shape_and_draw_index(dom_idx: int, base_seed: int) -> tuple[str, int
 def sample_search_ticket(iter_idx: int, cfg: SearchDistillConfig) -> SearchTicket:
     """Statelessly sample one multi-domain Hflash ticket at `iter_idx` (strictly train seed band)."""
     base_seed = int(cfg.seed)
+    hfn = _resolve_ticket_hash(getattr(cfg, "ticket_hash_mode", "full"))
     dom, dom_idx = _search_slot_domain_and_index(
-        iter_idx, base_seed, enable_mother=bool(cfg.use_mother_graph)
+        iter_idx, base_seed, enable_mother=bool(cfg.use_mother_graph), hash_fn=hfn
     )
-    env_seed = _train_seed(iter_idx, base_seed, "search_env")
-    wo_seed = _train_seed(iter_idx, base_seed, "search_wo")
-    search_seed = _train_seed(iter_idx, base_seed, "search_act")
+    env_seed = _train_seed(iter_idx, base_seed, "search_env", hash_fn=hfn)
+    wo_seed = _train_seed(iter_idx, base_seed, "search_wo", hash_fn=hfn)
+    search_seed = _train_seed(iter_idx, base_seed, "search_act", hash_fn=hfn)
 
     prior_mode: Literal["full", "primary_only", "mixed", "none"] = _deck_pick(
-        _SEARCH_PRIOR_SLOTS_20, iter_idx, base_seed, "m5_search_prior_v1"
+        _SEARCH_PRIOR_SLOTS_20, iter_idx, base_seed, "m5_search_prior_v1", hash_fn=hfn
     )
 
-    h_cold = _u64_float(_mix_hash(base_seed, iter_idx, "m5_search_cold_v1"))
+    h_cold = _u64_float(hfn(base_seed, iter_idx, "m5_search_cold_v1"))
     cold_prob = 0.40 if prior_mode == "none" else 0.25
     if (h_cold < cold_prob) or int(cfg.max_prehistory) <= 0:
         pre_steps = 0
@@ -664,32 +668,30 @@ def sample_search_ticket(iter_idx: int, cfg: SearchDistillConfig) -> SearchTicke
     else:
         raw_pre = int(
             _SEARCH_PREHIST_LEN_CHOICES[
-                int(_mix_hash(base_seed, iter_idx, "m5_search_prelen_v1") % len(_SEARCH_PREHIST_LEN_CHOICES))
+                int(hfn(base_seed, iter_idx, "m5_search_prelen_v1") % len(_SEARCH_PREHIST_LEN_CHOICES))
             ]
         )
         cap_pre = min(int(cfg.max_prehistory), max(4, int(cfg.episode_steps) // 2))
         pre_steps = min(raw_pre, cap_pre)
         modes = _SEARCH_PREHIST_MODES_BLIND if prior_mode == "none" else _SEARCH_PREHIST_MODES
-        pre_mode = str(modes[int(_mix_hash(base_seed, iter_idx, "m5_search_premode_v1") % len(modes))])
+        pre_mode = str(modes[int(hfn(base_seed, iter_idx, "m5_search_premode_v1") % len(modes))])
 
-    h_quiet = _u64_float(_mix_hash(base_seed, iter_idx, "m5_search_quiet_v1"))
-    h_wired = _u64_float(_mix_hash(base_seed, iter_idx, "m5_search_wired_v1"))
+    h_quiet = _u64_float(hfn(base_seed, iter_idx, "m5_search_quiet_v1"))
+    h_wired = _u64_float(hfn(base_seed, iter_idx, "m5_search_wired_v1"))
 
     if dom == "hflash_linear":
         if bool(getattr(cfg, "prioritize_long_cross", False)):
-            shape, shape_draw_idx = _linear_shape_and_draw_index(dom_idx, base_seed)
+            shape, shape_draw_idx = _linear_shape_and_draw_index(dom_idx, base_seed, hash_fn=hfn)
             dims = _SEARCH_LINEAR_SHAPE_DIMS[shape]
-            family = str(
-                _deck_pick(_SEARCH_LINEAR_FAMILY_DECK, shape_draw_idx, base_seed, f"m5_search_lin_fam_{shape}_v2")
-            )
+            family = str(_deck_pick(_SEARCH_LINEAR_FAMILY_DECK, shape_draw_idx, base_seed, f"m5_search_lin_fam_{shape}_v2", hash_fn=hfn))
             quiet = (h_quiet < 0.08) and (
                 family not in ("multi_fault_stress", "safety_trip_unstable", "grade_transition")
             )
             wired_prob = 0.65 if family == "multi_fault_stress" else 0.50
         else:
-            shape = str(_deck_pick(_SEARCH_LINEAR_SHAPE_SLOTS_20, dom_idx, base_seed, "m5_search_lin_shape_v1"))
+            shape = str(_deck_pick(_SEARCH_LINEAR_SHAPE_SLOTS_20, dom_idx, base_seed, "m5_search_lin_shape_v1", hash_fn=hfn))
             dims = _SEARCH_LINEAR_SHAPE_DIMS[shape]
-            family = str(_deck_pick(_SEARCH_LINEAR_FAMILY_DECK, dom_idx, base_seed, "m5_search_lin_fam_v1"))
+            family = str(_deck_pick(_SEARCH_LINEAR_FAMILY_DECK, dom_idx, base_seed, "m5_search_lin_fam_v1", hash_fn=hfn))
             quiet = (h_quiet < 0.08) and (
                 family not in ("multi_fault_stress", "safety_trip_unstable", "grade_transition")
             )
@@ -724,7 +726,7 @@ def sample_search_ticket(iter_idx: int, cfg: SearchDistillConfig) -> SearchTicke
         )
 
     if dom == "hflash_mech":
-        plant_name = str(_deck_pick(_SEARCH_MECH_PLANT_DECK, dom_idx, base_seed, "m5_search_mech_v1"))
+        plant_name = str(_deck_pick(_SEARCH_MECH_PLANT_DECK, dom_idx, base_seed, "m5_search_mech_v1", hash_fn=hfn))
         nx = M5_TRAIN_MECH_NX.get(plant_name, 8)
         is_heavy = (nx >= 40) or (plant_name in M5_TRAIN_MECH_DAE)
         bsz = min(
@@ -754,7 +756,7 @@ def sample_search_ticket(iter_idx: int, cfg: SearchDistillConfig) -> SearchTicke
         )
 
     if dom == "hflash_mother" and _HAS_MOTHER_GRAPH and len(TRAIN_MOTHER_TOPOLOGIES) > 0:
-        topo = str(_deck_pick(TRAIN_MOTHER_TOPOLOGIES, dom_idx, base_seed, "m5_search_mother_v1"))
+        topo = str(_deck_pick(TRAIN_MOTHER_TOPOLOGIES, dom_idx, base_seed, "m5_search_mother_v1", hash_fn=hfn))
         bsz = min(int(cfg.batch_size), int(cfg.max_batch_mother))
         wired = bool(cfg.use_work_order) and (h_wired < 0.50)
         return SearchTicket(
@@ -779,7 +781,7 @@ def sample_search_ticket(iter_idx: int, cfg: SearchDistillConfig) -> SearchTicke
         )
 
     # hflash_comp: 60/60 stratified train compositional combos
-    c_fam, c_z, c_topo = _deck_pick(M5_COMP_COMBOS, dom_idx, base_seed, "m5_search_comp_v1")
+    c_fam, c_z, c_topo = _deck_pick(M5_COMP_COMBOS, dom_idx, base_seed, "m5_search_comp_v1", hash_fn=hfn)
     bsz = min(int(cfg.batch_size), int(cfg.max_batch_comp))
     wired = bool(cfg.use_work_order) and (h_wired < 0.40)
     return SearchTicket(

@@ -957,7 +957,10 @@ def test_unified_wiring_continuous_timeline_all_four_modes() -> None:
 # ==============================================================================
 # 7. Issue #576 Part 2 (2026-12-22T03:29:59Z) — Repro 1: Zero Prior vs Aux Sign Conflict
 # ==============================================================================
-def test_part2_repro1_zero_prior_vs_aux_sign_conflict_across_all_wiring_modes() -> None:
+def test_part2_repro1_zero_prior_vs_aux_sign_conflict_across_all_wiring_modes(monkeypatch: pytest.MonkeyPatch) -> None:
+    import aio.m4.m5_trainer as m5_tr
+
+    monkeypatch.setattr(m5_tr, "_mix_hash", m5_tr._mix_hash_legacy_8b)
     def _perm_mv(t: torch.Tensor, mv_perm: Any) -> torch.Tensor:
         return t if mv_perm is None else torch.gather(t, 1, mv_perm)
 
@@ -1206,7 +1209,10 @@ def test_part2_repro2_m5_control_v1_adapter_shares_control_v1_session() -> None:
 # ==============================================================================
 # 9. Issue #576 Part 2 (2026-12-22T03:29:59Z) — Repro 3: Exact logp, Pre-Action V(s_t), V(s_T), Chunk Invariance
 # ==============================================================================
-def test_part2_repro3_exact_logp_pre_action_critic_terminal_bootstrap_and_chunk_invariance() -> None:
+def test_part2_repro3_exact_logp_pre_action_critic_terminal_bootstrap_and_chunk_invariance(monkeypatch: pytest.MonkeyPatch) -> None:
+    import aio.m4.m5_trainer as m5_tr
+
+    monkeypatch.setattr(m5_tr, "_mix_hash", m5_tr._mix_hash_legacy_8b)
     torch.manual_seed(5763)
     cfg = M5TrainConfig(
         size="tiny",

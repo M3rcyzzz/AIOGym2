@@ -27,6 +27,7 @@ from concurrent.futures.process import BrokenProcessPool
 from contextlib import ExitStack
 import copy
 from dataclasses import asdict, dataclass, field
+import hashlib
 import inspect
 import io
 import json
@@ -36,7 +37,7 @@ from pathlib import Path
 import random
 import tempfile
 import time
-from typing import Any, Literal, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Literal, Mapping, Optional, Sequence, Union
 
 import torch
 from torch import nn
@@ -240,7 +241,8 @@ def save_torch_atomic(path: Path, obj: Any) -> None:
         raise
 
 
-def _mix_hash(*parts: Any) -> int:
+def _mix_hash_legacy_8b(*parts: Any) -> int:
+    """Original 8-byte-prefix `_mix_hash` preserved solely for legacy schedule replay/audit."""
     acc = 0x517CC1B727220A95
     for p in parts:
         if isinstance(p, int):
@@ -251,19 +253,42 @@ def _mix_hash(*parts: Any) -> int:
     return acc
 
 
+def _mix_hash(*parts: Any) -> int:
+    acc = 0x517CC1B727220A95
+    for p in parts:
+        if isinstance(p, int):
+            v = int(p) & ((1 << 64) - 1)
+        else:
+            raw = str(p).encode("utf-8")
+            h = int.from_bytes(hashlib.blake2b(raw, digest_size=8).digest(), "little")
+            v = splitmix64_u64(h ^ (len(raw) & ((1 << 64) - 1)))
+        acc = splitmix64_u64(acc ^ v)
+    return acc
+
+
+def _resolve_ticket_hash(mode: Optional[str]) -> Callable[..., int]:
+    if mode is None or mode == "full":
+        return _mix_hash
+    if mode == "legacy_8b":
+        return _mix_hash_legacy_8b
+    raise ValueError(f"Unsupported ticket_hash_mode={mode!r}; expected 'full' or 'legacy_8b'")
+
+
 def _u64_float(h: int) -> float:
     return float((int(h) & ((1 << 64) - 1)) >> 11) * (1.0 / float(1 << 53))
 
 
-def _train_seed(step_idx: int, base_seed: int, tag: str = "env") -> int:
+def _train_seed(step_idx: int, base_seed: int, tag: str = "env", *, hash_fn: Optional[Callable[..., int]] = None) -> int:
     span = M5_TRAIN_SEED_MAX - M5_TRAIN_SEED_MIN + 1
-    return M5_TRAIN_SEED_MIN + int(_mix_hash(base_seed, step_idx, tag) % span)
+    return M5_TRAIN_SEED_MIN + int((_mix_hash if hash_fn is None else hash_fn)(base_seed, step_idx, tag) % span)
 
 
-def _deck_pick(items: Sequence[Any], draw_idx: int, salt_seed: int, tag: str) -> Any:
+def _deck_pick(
+    items: Sequence[Any], draw_idx: int, salt_seed: int, tag: str, *, hash_fn: Optional[Callable[..., int]] = None
+) -> Any:
     n = len(items)
     ep, pos = divmod(int(draw_idx), n)
-    rng = random.Random(_mix_hash(salt_seed, ep, tag))
+    rng = random.Random((_mix_hash if hash_fn is None else hash_fn)(salt_seed, ep, tag))
     order = list(range(n))
     rng.shuffle(order)
     return items[order[pos]]

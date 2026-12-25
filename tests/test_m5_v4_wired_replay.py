@@ -726,7 +726,8 @@ def test_3_linear_wired_training_builtin_sp_coverage_and_hflash_parity() -> None
             diag0 = compute_prior_aux_diagnostics(pr0, sys0)
             assert diag0["aux_prior_conflict_edges"] == 0
             if diag0["by_role"]["built_in_sp"]["links"] > 0:
-                assert diag0["by_role"]["built_in_sp"]["prior_known_rate"] == pytest.approx(1.0)
+                if tk.family != "strong_nonlinear":  # gain_reversal intentionally publishes gain_sign=0
+                    assert diag0["by_role"]["built_in_sp"]["prior_known_rate"] == pytest.approx(1.0)
                 assert diag0["by_role"]["built_in_sp"]["conflicts"] == 0
 
             st_run = st0.clone()

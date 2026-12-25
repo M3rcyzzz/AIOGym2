@@ -31,7 +31,7 @@ from aio.m4.m5_controller import compute_public_write_auth_and_clip
 from aio.m4.m5_trainer import (
     M5_COMP_COMBOS, M5_LINEAR_FAMILIES, M5_TRAIN_MECH_DAE, M5_TRAIN_MECH_NX,
     _build_training_prior, _clean_metric_json, _cosine_lr, _deck_pick, _incumbent_prehistory_action,
-    _mix_hash, _resolve_device, _train_seed, _u64_float, save_torch_atomic, write_text_atomic,
+    _mix_hash, _resolve_device, _resolve_ticket_hash, _train_seed, _u64_float, save_torch_atomic, write_text_atomic,
 )
 from aio.m5_search.engine import (
     _HAS_MOTHER_GRAPH, _SEARCH_LINEAR_SHAPE_DIMS, _SEARCH_MECH_PLANT_DECK, TRAIN_MOTHER_TOPOLOGIES,
@@ -128,6 +128,7 @@ class M6TrainConfig:
     use_work_order: bool = True
     use_mother_graph: bool = True
     guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast"
+    ticket_hash_mode: Literal["full", "legacy_8b"] = "full"
 
     # Phase 2: 100% Teacher-Free, 100% Aux-Free Black-Box Cloned-Fork-Tree RLOO
     phase2_iters: int = 160
@@ -168,6 +169,7 @@ class M6TrainConfig:
     stop_after: Optional[int] = None
 
     def __post_init__(self) -> None:
+        _resolve_ticket_hash(self.ticket_hash_mode)
         if self.size not in M6_SIZES:
             raise ValueError(f"Unsupported M.6 size={self.size!r}; valid: {tuple(M6_SIZES)}")
         if self.stage not in ("all", "phase1", "phase2"):
@@ -228,6 +230,7 @@ class M6TrainConfig:
             max_prehistory=int(self.max_prehistory), use_work_order=bool(self.use_work_order),
             use_mother_graph=bool(self.use_mother_graph), guard_mode=self.guard_mode,
             seed=int(self.seed), prioritize_long_cross=True,
+            ticket_hash_mode=getattr(self, "ticket_hash_mode", "full"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -825,7 +828,8 @@ class M6Trainer:
     def _sample_phase1_ticket(self, iter_idx: int) -> SearchTicket:
         tkt = self.ticket_sampler(iter_idx, self.p1_ticket_cfg)
         if self.ticket_sampler is sample_search_ticket and (not tkt.quiet):
-            h_q = _u64_float(_mix_hash(int(self.p1_ticket_cfg.seed), int(iter_idx), "m5_search_quiet_v1"))
+            hfn = _resolve_ticket_hash(getattr(self.p1_ticket_cfg, "ticket_hash_mode", "full"))
+            h_q = _u64_float(hfn(int(self.p1_ticket_cfg.seed), int(iter_idx), "m5_search_quiet_v1"))
             if (h_q < PHASE1_QUIET_PROB) and (tkt.domain != "hflash_linear" or tkt.family not in _NON_QUIET_LINEAR_FAMILIES):
                 tkt = SearchTicket(**{**asdict(tkt), "quiet": True})
         return tkt

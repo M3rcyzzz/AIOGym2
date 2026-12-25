@@ -161,7 +161,10 @@ def test_synthetic_early_trip_reproducers_and_ppo_loss_monotonicity(
 # ==============================================================================
 # 3. Exact 4-Batch Real Hflash `safety_trip_unstable` Reproducer (Tickets 10, 25, 65, 83)
 # ==============================================================================
-def test_real_hflash_safety_trip_unstable_four_batches_zero_inversions() -> None:
+def test_real_hflash_safety_trip_unstable_four_batches_zero_inversions(monkeypatch: pytest.MonkeyPatch) -> None:
+    import aio.m4.m5_trainer as m5_tr
+
+    monkeypatch.setattr(m5_tr, "_mix_hash", m5_tr._mix_hash_legacy_8b)
     train_cfg = M5TrainConfig(size="tiny", steps=256, groups=4)
     torch.manual_seed(41)
     wrapper = M5TrainWrapper(train_cfg.to_m5_config(), priv_dim=16, use_critic=True).eval()

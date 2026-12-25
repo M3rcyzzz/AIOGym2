@@ -111,8 +111,9 @@ def test_reproducer1_admission_p_sp_physical_bar_parity(wiring_mode: str) -> Non
 # ---------------------------------------------------------------------------
 # 2. Reproducer 2: Ticket 92 `Q_coil` Unit (`kW`) & Stale `F_cold_sp.actual`
 # ---------------------------------------------------------------------------
-def test_reproducer2_ticket92_q_coil_unit_and_stale_readback_timestamp() -> None:
+def test_reproducer2_ticket92_q_coil_unit_and_stale_readback_timestamp(monkeypatch: Any) -> None:
     """Exact regression test for Reproducer 2 (`#issuecomment-7936730239`)."""
+    monkeypatch.setattr(m5_tr, "_mix_hash", m5_tr._mix_hash_legacy_8b)
     c = m5_tr.M5TrainConfig()
     x = m5_tr.sample_v50_ticket(92, c)
     b, s, _ = m5_tr.build_hflash_batch_for_ticket(x, steps=c.steps)
