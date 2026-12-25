@@ -1591,7 +1591,7 @@ def test_phase1_and_phase2_loss_and_grad_micro_batch_invariance(
         size="small", out_dir=str(tmp_path / "inv_p1"), seed=6091, device="cpu", bf16=False,
         stage="phase1", phase1_iters=1, phase2_iters=0, phase1_batch_size=8,
         episode_steps=10, max_prehistory=2, updates_per_iter=1, update_micro_batch=8,
-        aux_coef=0.0, oracle_horizon=24, eval_every=0, full_eval_steps=(), save_every=0,
+        aux_coef=0.20, oracle_horizon=24, eval_every=0, full_eval_steps=(), save_every=0,
         env_workers=0, resume="",
     )
     tr_p1 = M6Trainer(
@@ -2410,6 +2410,307 @@ def test_phase2_amp_burst_conditional_logp_eliminates_cross_actuator_sign_flip(
         M6Trainer.phase2_update(run_u, roll_uncond, lr_now=0.0)  # type: ignore[arg-type]
         g_u.append(torch.stack(acc).sum(dim=0))
     assert torch.equal(g_u[0], g_u[1]), "Absent burst_z must preserve bit-for-bit unconditional behavior"
+
+
+# ==============================================================================
+# 10. Phase 1 Public-History OmniPlan Teacher + Readout LR + Zero-Aux Fast Path
+# ==============================================================================
+def test_phase1_omniplan_config_cli_optimizer_and_ema_ckpt_loading(tmp_path: Path) -> None:
+    """Validate M6TrainConfig, CLI parsing, readout_lr_mult in build_m6_optimizer, and policy_ema ckpt loading."""
+    from aio.m2_net import AIOM2Net, save_aio_m2_ckpt
+
+    # 1. Defaults preserve exact backwards compatibility
+    cfg_def = M6TrainConfig()
+    assert cfg_def.phase1_teacher == "oracle"
+    assert cfg_def.phase1_teacher_ckpt is None
+    assert math.isclose(cfg_def.phase1_readout_lr_mult, 0.5, rel_tol=1e-12)
+    assert math.isclose(cfg_def.aux_coef, 0.20, rel_tol=1e-12)
+
+    # 2. Validation rules
+    with pytest.raises(ValueError, match="phase1_teacher"):
+        M6TrainConfig(phase1_teacher="bogus")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="phase1_teacher_ckpt"):
+        M6TrainConfig(phase1_teacher="omniplan", phase1_teacher_ckpt=None)
+    with pytest.raises(ValueError, match="phase1_teacher_ckpt"):
+        M6TrainConfig(phase1_teacher="omniplan", phase1_teacher_ckpt="   ")
+    # Allowed when Phase 1 is not running
+    assert M6TrainConfig(phase1_teacher="omniplan", phase1_teacher_ckpt=None, stage="phase2", phase1_iters=0).stage == "phase2"
+    assert M6TrainConfig(phase1_teacher="omniplan", phase1_teacher_ckpt=None, stage="all", phase1_iters=0).phase1_iters == 0
+    for bad_mult in (0.0, -0.5, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="phase1_readout_lr_mult"):
+            M6TrainConfig(phase1_readout_lr_mult=bad_mult)
+
+    # 3. CLI parsing
+    ap = build_arg_parser()
+    cfg_cli_def = build_m6_train_config_from_args(ap.parse_args(["--m6-flagship"]))
+    assert cfg_cli_def.phase1_teacher == "oracle" and cfg_cli_def.phase1_teacher_ckpt is None
+    assert cfg_cli_def.phase1_readout_lr_mult == pytest.approx(0.5) and cfg_cli_def.aux_coef == pytest.approx(0.20)
+    cfg_cli = build_m6_train_config_from_args(
+        ap.parse_args([
+            "--phase1-teacher", "omniplan",
+            "--phase1-teacher-ckpt", "foo.pt",
+            "--phase1-readout-lr-mult", "1.5",
+            "--aux-coef", "0.0",
+        ])
+    )
+    assert cfg_cli.phase1_teacher == "omniplan"
+    assert cfg_cli.phase1_teacher_ckpt == "foo.pt"
+    assert cfg_cli.phase1_readout_lr_mult == pytest.approx(1.5)
+    assert cfg_cli.aux_coef == pytest.approx(0.0)
+
+    # 4. build_m6_optimizer(..., readout_lr_mult=1.5) sets exact readout_mu LR while keeping log_std μP scaling
+    pol = M6Policy(M6Config(size="small"))
+    base_lr = 2e-4
+    opt = build_m6_optimizer(pol, None, lr=base_lr, readout_lr_mult=1.5)
+    by_pid = {id(p): g for g in opt.param_groups for p in g["params"]}
+    exp_ls = min(1.0, 256.0 / float(pol.cfg.d_ch))
+    for name, p in pol.named_parameters():
+        g = by_pid[id(p)]
+        if name.startswith("mu_head.3."):
+            assert g.get("is_readout") is True and g["lr_mult"] == pytest.approx(1.5)
+            assert g["lr"] == pytest.approx(base_lr * 1.5) and g["weight_decay"] == 0.0
+        elif name.startswith("log_std_head."):
+            assert g.get("is_readout") is True and g["lr_mult"] == pytest.approx(exp_ls)
+            assert g["lr"] == pytest.approx(base_lr * exp_ls)
+
+    # 5. Checkpoint loading prefers `policy_ema` over `policy`, freezes params, and sets eval()
+    raw_net = AIOM2Net(d=32, n_layers=2, n_heads=2, d_pair=8, n_plan_iters=1, window=32)
+    ema_net = AIOM2Net(d=32, n_layers=2, n_heads=2, d_pair=8, n_plan_iters=1, window=32)
+    with torch.no_grad():
+        for p in raw_net.parameters():
+            p.fill_(0.11)
+        for p in ema_net.parameters():
+            p.fill_(0.22)
+    ckpt_p = tmp_path / "tiny_omni.pt"
+    save_aio_m2_ckpt(str(ckpt_p), raw_net, policy_ema=ema_net)
+    cfg_ck = M6TrainConfig(
+        size="small", out_dir=str(tmp_path / "run_ck"), seed=6201, device="cpu", bf16=False,
+        stage="phase1", phase1_teacher="omniplan", phase1_teacher_ckpt=str(ckpt_p),
+        phase1_readout_lr_mult=1.5, aux_coef=0.0, phase1_iters=1, phase2_iters=0,
+        eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+    )
+    tr_ck = M6Trainer(cfg_ck)
+    assert tr_ck.aux_heads is None
+    assert tr_ck.phase1_teacher_net is not None
+    assert not tr_ck.phase1_teacher_net.training
+    assert all(not p.requires_grad for p in tr_ck.phase1_teacher_net.parameters())
+    first_p = next(tr_ck.phase1_teacher_net.parameters())
+    assert torch.allclose(first_p, torch.full_like(first_p, 0.22))
+    ro_groups = [g for g in tr_ck.optimizer.param_groups if g.get("is_readout")]
+    assert any(math.isclose(g["lr_mult"], 1.5, rel_tol=1e-9) for g in ro_groups)
+
+
+def test_phase1_omniplan_e2e_zero_aux_prev_act_outer_pi_hold_gate_ckpt_and_phase2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end OmniPlan Phase 1 + zero-aux fast path on normal 12x5 and wired blind outer_pi_sp tickets."""
+    from aio.m2_net import AIOM2Controller, AIOM2Net
+    import aio.m6.trainer as m6_tr
+
+    torch.manual_seed(6202)
+    tiny_teacher = AIOM2Net(d=32, n_layers=2, n_heads=2, d_pair=8, n_plan_iters=1, window=32).eval()
+
+    # Forbidden privileged-aux extractors MUST NOT be called when aux_coef == 0.0
+    def _forbid(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("Privileged aux extraction must be skipped when aux_coef == 0.0")
+
+    monkeypatch.setattr(m6_tr, "extract_privileged_snapshot", _forbid)
+    monkeypatch.setattr(m6_tr, "extract_fault_targets_m2", _forbid)
+
+    # A. Normal 12x5 ticket with prehistory + mixed DAgger (`p_student=0.5`): verify `_prev_act` sync, zero-aux, update
+    cfg_norm = M6TrainConfig(
+        size="small", out_dir=str(tmp_path / "omni_norm"), seed=6203, device="cpu", bf16=False,
+        stage="all", phase1_teacher="omniplan", phase1_teacher_ckpt="<in-memory>",
+        phase1_readout_lr_mult=1.5, aux_coef=0.0, phase1_iters=2, phase2_iters=1,
+        phase1_batch_size=4, episode_steps=12, max_prehistory=4, updates_per_iter=1,
+        update_micro_batch=4, phase2_groups=2, phase2_batch_units=2, phase2_horizon=8,
+        eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+    )
+    tr = M6Trainer(
+        cfg_norm,
+        ticket_sampler=lambda idx, _tc: _fast_linear_ticket(idx, prior_mode="full", prehistory_steps=4, batch_size=4),
+        phase1_teacher_policy=tiny_teacher,
+    )
+    assert tr.aux_heads is None
+    assert tr.phase1_teacher_net is not None
+
+    seen_prev_acts: list[torch.Tensor | None] = []
+    teacher_raw_acts: list[torch.Tensor] = []
+    exec_acts: list[torch.Tensor] = []
+    orig_act = AIOM2Controller.act
+    orig_hstep = m6_tr.hflash_step
+
+    def _spy_act(self_ctl: AIOM2Controller, obs: Any) -> torch.Tensor:
+        seen_prev_acts.append(None if self_ctl._prev_act is None else self_ctl._prev_act.detach().clone())
+        # Force an extreme proposal (+1.0) on unit 0 so realized exec_t (via clipping/DAgger/prehistory) differs from proposal!
+        out = orig_act(self_ctl, obs)
+        out = out.clone()
+        out[0] = 1.0
+        teacher_raw_acts.append(out.detach().clone())
+        return out
+
+    def _spy_hstep(b: Any, st: Any, a: torch.Tensor, k: int, **kw: Any) -> tuple[Any, Any]:
+        # Only record rollout steps (B == 4), not Hold gate sub-batch steps
+        if int(b.n) == 4 and len(exec_acts) < 16:
+            exec_acts.append(a.detach().to(torch.float32).clone())
+        return orig_hstep(b, st, a, k, **kw)
+
+    monkeypatch.setattr(AIOM2Controller, "act", _spy_act)
+    monkeypatch.setattr(m6_tr, "hflash_step", _spy_hstep)
+    traj_n, met_n = tr.phase1_collect(1, p_student=0.5)
+    monkeypatch.setattr(AIOM2Controller, "act", orig_act)
+    monkeypatch.setattr(m6_tr, "hflash_step", orig_hstep)
+
+    assert traj_n["aux_targets"] == {}
+    assert bool(traj_n["dir_known"].all().item())
+    assert len(seen_prev_acts) == 16 and len(exec_acts) == 16
+    assert seen_prev_acts[0] is None
+    diff_from_raw = 0
+    for k in range(1, 16):
+        assert seen_prev_acts[k] is not None
+        assert torch.allclose(seen_prev_acts[k], exec_acts[k - 1], atol=1e-6), (
+            f"teacher_ctl._prev_act at tick {k} must match realized exec at tick {k - 1}"
+        )
+        if not torch.allclose(teacher_raw_acts[k - 1], exec_acts[k - 1], atol=1e-4):
+            diff_from_raw += 1
+    assert diff_from_raw >= 4, "Test must exercise ticks where realized exec differs from unclipped teacher proposal"
+
+    # Verify phase1_update passes return_features=False, skips aux, and produces finite non-zero grad
+    ret_feat_flags: list[bool] = []
+    orig_fwd = tr._forward_seq_fn
+
+    def _spy_fwd(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        ret_feat_flags.append(bool(kwargs.get("return_features", False)))
+        return orig_fwd(*args, **kwargs)
+
+    tr._forward_seq_fn = _spy_fwd
+    tr.recent_ring.append(traj_n)
+    upd_n = tr.phase1_update(lr_now=3e-4)
+    tr._forward_seq_fn = orig_fwd
+    assert ret_feat_flags and all(f is False for f in ret_feat_flags)
+    assert upd_n["loss_aux"] == 0.0 and upd_n["aux_sign_acc"] is None
+    assert math.isfinite(upd_n["loss_total"]) and upd_n["loss_pi"] > 0.0 and upd_n["grad_norm"] > 0.0
+
+    # B. Save + load checkpoint round-trip with aux_heads is None
+    tr.completed_step = 1
+    tr.save_checkpoint(1)
+    tr_re = M6Trainer(
+        cfg_norm,
+        ticket_sampler=lambda idx, _tc: _fast_linear_ticket(idx, prior_mode="full", prehistory_steps=4, batch_size=4),
+        phase1_teacher_policy=tiny_teacher,
+    )
+    tr_re.load_checkpoint(tr.last_ckpt_path)
+    assert tr_re.aux_heads is None and tr_re.completed_step == 1
+    for (k1, v1), (k2, v2) in zip(tr.policy.state_dict().items(), tr_re.policy.state_dict().items()):
+        assert k1 == k2 and torch.equal(v1, v2)
+    tr_re.recent_ring.append(traj_n)
+    upd_re = tr_re.phase1_update(lr_now=3e-4)
+    assert math.isfinite(upd_re["loss_total"]) and upd_re["loss_aux"] == 0.0
+
+    # C. Wired `outer_pi_sp` + `prior_mode="none"` blind ticket (k_sim < BLIND_START everywhere):
+    #    outer_pi_bm authorized ports MUST NOT be zeroed out in action_mask, and dir_known is all True!
+    def _build_all_sp_batch(tkt: SearchTicket, *, steps: int, device: Any) -> tuple[Any, Any, dict[str, Any]]:
+        base = PR.build(2, seed=tkt.env_seed, dims=(12, 5, 2, 2), family="standard_v2", permute_slots=True)
+        wo = compile_work_order(
+            base,
+            WorkOrderRecipe(
+                wiring_modes=("all_sp",),
+                period_ticks_choices=(1,),
+                delay_ticks_choices=(0,),
+                in_flight_policies=("ordered_pipelined",),
+                auth_event_prob=0.0,
+                plan_steps=steps,
+            ),
+            seed=tkt.wo_seed,
+        )
+        return wo.batch, wo.initial_state, {"wired": True}
+
+    tkt_wb = _fast_linear_ticket(7, prior_mode="none", quiet=True, use_work_order=True, prehistory_steps=4, batch_size=2)
+    tr_wb = M6Trainer(
+        M6TrainConfig(
+            size="small", out_dir=str(tmp_path / "omni_wb"), seed=6205, device="cpu", bf16=False,
+            stage="phase1", phase1_teacher="omniplan", phase1_teacher_ckpt="<in-memory>",
+            aux_coef=0.0, phase1_iters=1, phase2_iters=0, phase1_batch_size=2,
+            episode_steps=16, max_prehistory=4, updates_per_iter=1, update_micro_batch=2,
+            eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+        ),
+        ticket_sampler=lambda _idx, _tc: tkt_wb,
+        batch_builder=_build_all_sp_batch,
+        phase1_teacher_policy=tiny_teacher,
+    )
+    # Small non-zero teacher action stays well within Hold margin (+0.5) while proving non-zero outer_pi_bm labels!
+    monkeypatch.setattr(
+        AIOM2Controller, "act",
+        lambda self_ctl, obs: torch.full_like(orig_act(self_ctl, obs), 0.005),
+    )
+    traj_wb, met_wb = tr_wb.phase1_collect(1, p_student=0.0)
+    monkeypatch.setattr(AIOM2Controller, "act", orig_act)
+
+    opi_wb = traj_wb["outer_pi_bm"]
+    opi_exp = opi_wb[:, None, :].expand_as(traj_wb["action_mask"])
+    assert bool(opi_wb.any().item()), "Expected all_sp wired batch to have outer_pi_sp ports"
+    assert traj_wb["aux_targets"] == {}
+    assert bool(traj_wb["dir_known"].all().item())
+    assert met_wb["tbh"] == pytest.approx(1.0)
+    opi_act_mask = traj_wb["action_mask"][opi_exp]
+    assert bool(opi_act_mask.any().item()), "OmniPlan Phase 1 MUST NOT zero authorized outer_pi_bm ports in action_mask"
+    assert float(traj_wb["oracle_a_can"][opi_exp & traj_wb["action_mask"]].abs().max().item()) > 1e-4
+    tr_wb.recent_ring.append(traj_wb)
+    upd_wb = tr_wb.phase1_update(lr_now=3e-4)
+    assert math.isfinite(upd_wb["loss_total"]) and upd_wb["loss_aux"] == 0.0 and upd_wb["aux_sign_acc"] is None
+
+    # Verify student rollout (`p_student=1.0`) also does NOT zero authorized outer_pi_bm ports!
+    with torch.no_grad():
+        tr_wb.policy.mu_head[3].bias.fill_(0.5)
+    stu_exec: list[torch.Tensor] = []
+
+    def _rec_stu_step(b: Any, st: Any, a: torch.Tensor, k: int, **kw: Any) -> tuple[Any, Any]:
+        if k >= 4:
+            stu_exec.append(a.detach().to(torch.float32).clone())
+        return orig_hstep(b, st, a, k, **kw)
+
+    monkeypatch.setattr(m6_tr, "hflash_step", _rec_stu_step)
+    tr_wb.phase1_collect(2, p_student=1.0)
+    monkeypatch.setattr(m6_tr, "hflash_step", orig_hstep)
+    assert stu_exec and float(torch.stack(stu_exec, dim=1)[opi_exp].abs().max().item()) > 1e-3
+
+    # D. Hold + trip quality gate blocks bad/tripped units on real Hflash quiet physics:
+    #    Unit 0 slams +1.0 every tick (loses badly to Hold on quiet ticket -> hold_ok=False);
+    #    Unit 1 holds 0.0 (matches Hold -> hold_ok=True).
+    tr_hg = M6Trainer(
+        M6TrainConfig(
+            size="small", out_dir=str(tmp_path / "omni_hg"), seed=6209, device="cpu", bf16=False,
+            stage="all", phase1_teacher="omniplan", phase1_teacher_ckpt="<in-memory>",
+            aux_coef=0.0, phase1_iters=1, phase2_iters=1, phase1_batch_size=2,
+            episode_steps=24, max_prehistory=0, updates_per_iter=1, update_micro_batch=2,
+            phase2_groups=2, phase2_batch_units=2, phase2_horizon=8,
+            eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+        ),
+        ticket_sampler=lambda _idx, _tc: _fast_linear_ticket(9, prior_mode="full", quiet=True, prehistory_steps=0, batch_size=2),
+        phase1_teacher_policy=tiny_teacher,
+    )
+
+    def _bad_u0_good_u1(self_ctl: AIOM2Controller, obs: Any) -> torch.Tensor:
+        z = torch.zeros_like(orig_act(self_ctl, obs))
+        z[0] = 1.0
+        return z
+
+    monkeypatch.setattr(AIOM2Controller, "act", _bad_u0_good_u1)
+    traj_hg, met_hg = tr_hg.phase1_collect(1, p_student=0.0)
+    monkeypatch.setattr(AIOM2Controller, "act", orig_act)
+
+    assert not bool(traj_hg["action_mask"][0].any().item()), "Bad/tripped teacher unit 0 MUST be blocked by Hold gate"
+    assert bool(traj_hg["action_mask"][1].any().item()), "Safe teacher unit 1 MUST pass Hold gate"
+    assert met_hg["tbh"] == pytest.approx(0.5)
+
+    # E. enter_phase2() drops phase1_teacher_net cleanly (100% teacher-free Phase 2 guarantee)
+    assert tr_hg.phase1_teacher_net is not None
+    tr_hg.enter_phase2()
+    assert tr_hg.phase == "phase2"
+    assert tr_hg.phase1_teacher_net is None
+    assert tr_hg.aux_heads is None
+    assert tr_hg.anchor_policy is not None
+
 
 
 
