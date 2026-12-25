@@ -1527,3 +1527,211 @@ def test_phase2_teacher_anneal_default_zero_oracle_and_enabled_smoke(
     assert not bool(ro_bl["bc_mask"][:, :8].any().item()), "Blind k_abs < 40 MUST be masked False in Phase 2 BC"
     assert bool(ro_bl["bc_mask"][:, 8:].any().item()), "Blind k_abs >= 40 MUST unlock in Phase 2 BC"
 
+
+# ==============================================================================
+# 10. Memory-Budget Dynamic Micro-Batching & Exact Logical-Batch Grad Invariance (#591 Comment #64)
+# ==============================================================================
+def test_resolve_micro_batch_tcm_budget_caps_high_mv_mech_and_keeps_12x5_fast() -> None:
+    cfg = M6TrainConfig(size="flagship")
+    m6_fl = M6Config(size="flagship")
+    m6_sm = M6Config(size="small")
+
+    # 1. Exact backwards-compatibility when `n_mv` or `seq_len` is omitted
+    assert resolve_micro_batch(12, cfg) == 16
+    assert resolve_micro_batch(18, cfg) == 16
+    assert resolve_micro_batch(24, cfg) == 8
+    assert resolve_micro_batch(48, cfg) == 4
+    assert resolve_micro_batch(18, cfg, n_mv=12) == 16
+    assert resolve_micro_batch(18, cfg, seq_len=256) == 16
+
+    # 2. Flagship `(T, C, M)` memory-budget caps high-M mech/comp/48x20 while keeping 12x5 fast
+    mb_rxnu_256 = resolve_micro_batch(18, cfg, n_mv=12, seq_len=256, m6_cfg=m6_fl)  # plantwide_rxn_utility
+    mb_rxnu_288 = resolve_micro_batch(18, cfg, n_mv=12, seq_len=288, m6_cfg=m6_fl)
+    mb_dc4z_256 = resolve_micro_batch(17, cfg, n_mv=13, seq_len=256, m6_cfg=m6_fl)  # district_cooling_4z
+    mb_dc6z_288 = resolve_micro_batch(23, cfg, n_mv=19, seq_len=288, m6_cfg=m6_fl)  # district_cooling_6z
+    mb_dual_288 = resolve_micro_batch(21, cfg, n_mv=16, seq_len=288, m6_cfg=m6_fl)  # plantwide_dual_train
+    mb_48_288 = resolve_micro_batch(48, cfg, n_mv=20, seq_len=288, m6_cfg=m6_fl)
+    mb_24_288 = resolve_micro_batch(24, cfg, n_mv=10, seq_len=288, m6_cfg=m6_fl)
+    mb_12_288 = resolve_micro_batch(12, cfg, n_mv=5, seq_len=288, m6_cfg=m6_fl)
+    mb_12_192 = resolve_micro_batch(12, cfg, n_mv=5, seq_len=192, m6_cfg=m6_fl)
+
+    assert 1 <= mb_rxnu_256 <= 4 and 1 <= mb_rxnu_288 <= 4
+    assert 1 <= mb_dc4z_256 <= 4 and 1 <= mb_dc6z_288 <= 2 and 1 <= mb_dual_288 <= 4
+    assert 1 <= mb_48_288 <= 2
+    assert 1 <= mb_24_288 <= 4
+    assert mb_12_288 >= 8 and mb_12_288 <= 8
+    assert mb_12_192 == 16
+    # Defaulting `m6_cfg=None` derives dimensions from `cfg.to_m6_config()` identically
+    assert resolve_micro_batch(18, cfg, n_mv=12, seq_len=256) == mb_rxnu_256
+    assert resolve_micro_batch(48, cfg, n_mv=20, seq_len=288) == mb_48_288
+    assert resolve_micro_batch(12, cfg, n_mv=5, seq_len=288) == mb_12_288
+
+    # 3. Explicit CLI bucket ceilings are ALWAYS respected as hard upper bounds; budget=0 disables dynamic cap
+    cfg_cap48 = M6TrainConfig(size="flagship", update_micro_batch_48=1)
+    assert resolve_micro_batch(48, cfg_cap48, n_mv=20, seq_len=288, m6_cfg=m6_fl) == 1
+    cfg_cap12 = M6TrainConfig(size="flagship", update_micro_batch=4)
+    assert resolve_micro_batch(12, cfg_cap12, n_mv=5, seq_len=192, m6_cfg=m6_fl) == 4
+    cfg_nobudget = M6TrainConfig(size="flagship", update_mem_budget_units=0.0)
+    assert resolve_micro_batch(18, cfg_nobudget, n_mv=12, seq_len=256, m6_cfg=m6_fl) == 16
+
+    # 4. Smaller model (`small`) scales activation cost down and keeps full bucket throughput
+    assert resolve_micro_batch(18, cfg, n_mv=12, seq_len=256, m6_cfg=m6_sm) == 16
+    assert resolve_micro_batch(48, cfg, n_mv=20, seq_len=288, m6_cfg=m6_sm) == 4
+
+
+def test_phase1_and_phase2_loss_and_grad_micro_batch_invariance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Uneven sparse masks produce identical loss and parameter gradients across `mb in (2, 4, 8)` (< 1e-5)."""
+    import aio.m6.trainer as m6_tr
+
+    # --- A. Phase 1: wildly uneven sparse `action_mask` across B=8 units ---
+    cfg_p1 = M6TrainConfig(
+        size="small", out_dir=str(tmp_path / "inv_p1"), seed=6091, device="cpu", bf16=False,
+        stage="phase1", phase1_iters=1, phase2_iters=0, phase1_batch_size=8,
+        episode_steps=10, max_prehistory=2, updates_per_iter=1, update_micro_batch=8,
+        aux_coef=0.0, oracle_horizon=24, eval_every=0, full_eval_steps=(), save_every=0,
+        env_workers=0, resume="",
+    )
+    tr_p1 = M6Trainer(
+        cfg_p1,
+        ticket_sampler=lambda idx, _tc: _fast_linear_ticket(70 + idx, prior_mode="full", prehistory_steps=2, batch_size=8),
+    )
+    with torch.no_grad():
+        # Shift mu_head bias so rail penalty (`|mu| > 3`) is also active and tested for micro-batch invariance
+        tr_p1.policy.mu_head[3].bias.fill_(3.25)
+    traj, _ = tr_p1.phase1_collect(1, p_student=0.0)
+    # Build wildly uneven sparse action_mask: unit 0 & 3 have 0 labels, unit 1 has 1, unit 2 has 2, units 4..7 dense!
+    am_sparse = torch.zeros_like(traj["action_mask"])
+    am_sparse[1, 0, 0] = True
+    am_sparse[2, :2, 1] = True
+    am_sparse[4:, :, :] = traj["action_mask"][4:, :, :]
+    assert int(am_sparse[0].sum().item()) == 0 and int(am_sparse[1].sum().item()) == 1
+    assert int(am_sparse[2].sum().item()) == 2 and int(am_sparse[4:].sum().item()) > 50
+    dk_mix = torch.tensor(
+        [[True, False, True, False, True]] * 4 + [[False, True, False, True, True]] * 4,
+        dtype=torch.bool,
+    )
+    traj_sparse = {**traj, "action_mask": am_sparse, "dir_known": dk_mix}
+
+    base_p1_sd = {k: v.detach().clone() for k, v in tr_p1.policy.state_dict().items()}
+    base_aux_sd = {k: v.detach().clone() for k, v in tr_p1.aux_heads.state_dict().items()}  # type: ignore[union-attr]
+    orig_clip = m6_tr._clip_m6_grads
+
+    def _run_p1_with_mb(mb: int, aux_coef: float) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
+        tr_p1.policy.load_state_dict(base_p1_sd, strict=True)
+        tr_p1.aux_heads.load_state_dict(base_aux_sd, strict=True)  # type: ignore[union-attr]
+        tr_p1.cfg.update_micro_batch = int(mb)
+        tr_p1.cfg.aux_coef = float(aux_coef)
+        tr_p1.recent_ring.clear()
+        tr_p1.recent_ring.append(traj_sparse)
+        captured: dict[str, torch.Tensor] = {}
+
+        def _spy_clip(opt: torch.optim.Optimizer, clip: float) -> float:
+            for name, p in tr_p1.policy.named_parameters():
+                if p.grad is not None:
+                    captured[name] = p.grad.detach().clone()
+            return orig_clip(opt, clip)
+
+        monkeypatch.setattr(m6_tr, "_clip_m6_grads", _spy_clip)
+        try:
+            res = tr_p1.phase1_update(lr_now=0.0)
+        finally:
+            monkeypatch.setattr(m6_tr, "_clip_m6_grads", orig_clip)
+        return res, captured
+
+    # (a) aux_coef=0.0: exact invariance for loss_pi, loss_total, pi_over_z, AND ALL policy grads (mu_head + trunk)!
+    p1_res = {mb: _run_p1_with_mb(mb, aux_coef=0.0) for mb in (2, 4, 8)}
+    ref_m, ref_g = p1_res[8]
+    assert ref_m["loss_pi"] > 0.0 and ref_m["loss_total"] > ref_m["loss_pi"]  # rail term active too!
+    assert "mu_head.3.weight" in ref_g and "cv_proj.weight" in ref_g
+    for mb in (2, 4):
+        m_i, g_i = p1_res[mb]
+        assert m_i["loss_pi"] == pytest.approx(ref_m["loss_pi"], abs=1e-6, rel=1e-5)
+        assert m_i["loss_total"] == pytest.approx(ref_m["loss_total"], abs=1e-6, rel=1e-5)
+        assert m_i["pi_over_z"] == pytest.approx(ref_m["pi_over_z"], abs=1e-6, rel=1e-5)
+        assert m_i["grad_norm"] == pytest.approx(ref_m["grad_norm"], abs=1e-5, rel=1e-5)
+        assert set(g_i.keys()) == set(ref_g.keys())
+        max_diff = max(float((g_i[k] - ref_g[k]).abs().max().item()) for k in ref_g)
+        assert max_diff < 1e-5, f"Phase 1 (aux=0) mb={mb} vs mb=8 max grad diff={max_diff:.3e}"
+
+    # (b) aux_coef=0.20: loss_pi, pi_over_z, and mu_head grads stay strictly invariant across mb in (2, 4, 8)!
+    p1_aux = {mb: _run_p1_with_mb(mb, aux_coef=0.20) for mb in (2, 4, 8)}
+    ref_am, ref_ag = p1_aux[8]
+    for mb in (2, 4):
+        m_i, g_i = p1_aux[mb]
+        assert m_i["loss_pi"] == pytest.approx(ref_am["loss_pi"], abs=1e-6, rel=1e-5)
+        assert m_i["pi_over_z"] == pytest.approx(ref_am["pi_over_z"], abs=1e-6, rel=1e-5)
+        mu_diff = max(
+            float((g_i[k] - ref_ag[k]).abs().max().item())
+            for k in ref_ag if k.startswith("mu_head.")
+        )
+        assert mu_diff < 1e-5, f"Phase 1 (aux=0.20) mb={mb} vs mb=8 mu_head grad diff={mu_diff:.3e}"
+
+    # --- B. Phase 2: uneven sparse `act_mask`, `alive_pre`, and `bc_mask` across bg=8 trajectories ---
+    def _builder_mixed(t: SearchTicket, *, steps: int, device: Any) -> tuple[Any, Any, dict[str, Any]]:
+        return _build_wiring_modes_batch(("mixed_direct_sp",) * 4, seed=t.env_seed, wo_seed=t.wo_seed, steps=steps)
+
+    cfg_p2 = M6TrainConfig(
+        size="small", out_dir=str(tmp_path / "inv_p2"), seed=6092, device="cpu", bf16=False,
+        stage="phase2", phase1_iters=0, phase2_iters=2, phase2_groups=2, phase2_batch_units=4,
+        phase2_horizon=10, phase2_ppo_epochs=1, phase2_prefix_choices=(0,),
+        phase2_kl_coef=0.05, phase2_ent_coef=0.01, phase2_outer_pi_kl_mult=0.1,
+        phase2_teacher_anneal_from=0.7, phase2_teacher_anneal_to=0.22,
+        oracle_horizon=24, update_micro_batch=8, eval_every=0, full_eval_steps=(),
+        save_every=0, env_workers=0, resume="",
+    )
+    tkt_p2 = _fast_linear_ticket(80, prior_mode="full", use_work_order=True, prehistory_steps=0, batch_size=4)
+    tr_p2 = M6Trainer(cfg_p2, phase2_ticket_sampler=lambda _i, _c: tkt_p2, batch_builder=_builder_mixed)
+    ro_raw, _ = tr_p2.phase2_collect(0)
+
+    # Perturb policy away from frozen anchor so PPO ratio, KL, entropy, and BC are ALL non-zero!
+    anc_sd = {k: v.detach().clone() for k, v in tr_p2.anchor_policy.state_dict().items()}  # type: ignore[union-attr]
+    p2_pert_sd = {k: (v + 0.04 if ("mu_head.3." in k or "log_std_head." in k) else v.clone()) for k, v in anc_sd.items()}
+    # Build uneven sparse masks across bg=8: traj 0 dead/empty, traj 1 single tick, traj 2..3 sparse, traj 4..7 dense
+    am2 = torch.zeros_like(ro_raw["act_mask"])
+    al2 = torch.zeros_like(ro_raw["alive_pre"])
+    bc2 = torch.zeros_like(ro_raw["bc_mask"])
+    am2[1, 0, :] = ro_raw["act_mask"][1, 0, :]
+    al2[1, 0] = True
+    am2[2:4, :3, :] = ro_raw["act_mask"][2:4, :3, :]
+    al2[2:4, :3] = True
+    bc2[2, :2, :] = ro_raw["bc_mask"][2, :2, :]
+    am2[4:, :, :] = ro_raw["act_mask"][4:, :, :]
+    al2[4:, :] = ro_raw["alive_pre"][4:, :]
+    bc2[4:, :, :] = ro_raw["bc_mask"][4:, :, :]
+    assert int(am2[0].sum().item()) == 0 and int(am2[1].sum().item()) > 0
+    assert int(bc2[:2].sum().item()) == 0 and int(bc2[4:].sum().item()) > 10
+    ro_sparse = {**ro_raw, "act_mask": am2, "alive_pre": al2, "bc_mask": bc2}
+
+    def _run_p2_with_mb(mb: int) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
+        tr_p2.anchor_policy.load_state_dict(anc_sd, strict=True)  # type: ignore[union-attr]
+        tr_p2.policy.load_state_dict(p2_pert_sd, strict=True)
+        tr_p2.cfg.update_micro_batch = int(mb)
+        captured: dict[str, torch.Tensor] = {}
+
+        def _spy_clip(opt: torch.optim.Optimizer, clip: float) -> float:
+            for name, p in tr_p2.policy.named_parameters():
+                if p.grad is not None:
+                    captured[name] = p.grad.detach().clone()
+            return orig_clip(opt, clip)
+
+        monkeypatch.setattr(m6_tr, "_clip_m6_grads", _spy_clip)
+        try:
+            res = tr_p2.phase2_update(ro_sparse, lr_now=0.0)
+        finally:
+            monkeypatch.setattr(m6_tr, "_clip_m6_grads", orig_clip)
+        return res, captured
+
+    p2_res = {mb: _run_p2_with_mb(mb) for mb in (2, 4, 8)}
+    ref2_m, ref2_g = p2_res[8]
+    assert ref2_m["kl_ema"] > 0.0 and ref2_m["loss_bc"] > 0.0 and ref2_m["grad_norm"] > 0.0
+    for mb in (2, 4):
+        m_i, g_i = p2_res[mb]
+        for key in ("loss_total", "loss_ppo", "kl_ema", "kl_outer_pi", "kl_other", "loss_bc", "entropy", "grad_norm"):
+            assert m_i[key] == pytest.approx(ref2_m[key], abs=1e-6, rel=1e-5), f"Phase 2 {key} mismatch for mb={mb}"
+        assert set(g_i.keys()) == set(ref2_g.keys())
+        max_diff = max(float((g_i[k] - ref2_g[k]).abs().max().item()) for k in ref2_g)
+        assert max_diff < 1e-5, f"Phase 2 mb={mb} vs mb=8 max grad diff={max_diff:.3e}"
+
+
