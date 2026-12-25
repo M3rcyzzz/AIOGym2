@@ -81,8 +81,8 @@ const SPEC_BLOCKS: Block[] = [
         "单一共享策略网络通过共享通道编码器读取滚动的 CV、DV 与 MV 历史，经由时间记忆、跨通道交互与可变规模 CV–MV 配对推理，直接输出适配任意维度（4×2 至 48×20）的联合限幅控制增量 ΔMV。",
       ],
       [
-        "The published AIO M.2.30M.OmniPlan (30.4M) uses an 8-layer spatio-temporal backbone (d=384) with multi-lag pair memory (1–128 steps) and 3-step latent planning; active mainline training scales to the 250M-parameter AIO M.6.250M pure-neural architecture with fully coupled bidirectional graph attention and dense multi-lag cross-channel memory, keeping zero PID, Smith predictor, QP/MPC, critic, or search at deployment.",
-        "公开版 AIO M.2.30M.OmniPlan（3040 万参数）采用 8 层时空主干（宽 384）、多滞后配对记忆（1–128 步）与 3 步隐空间协同；当前主力训练已升级至 2.5 亿参数纯神经架构 AIO M.6.250M，采用全耦合双向图注意力与细粒度多滞后跨通道记忆，部署态同样保持零 PID、零史密斯预估器、零 QP/MPC、零价值网络、零搜索。",
+        "The published AIO M.2.30M.OmniPlan (30.4M) uses an 8-layer spatio-temporal backbone (d=384) with multi-lag pair memory (1–128 steps) and 3-step latent planning; active mainline training scales to the 250M-parameter AIO M.6.250M pure-neural architecture with spatiotemporal attention (combining causal temporal attention and scale-invariant bidirectional graph attention) and dense multi-lag cross-channel memory, keeping zero PID, Smith predictor, QP/MPC, critic, or search at deployment.",
+        "公开版 AIO M.2.30M.OmniPlan（3040 万参数）采用 8 层时空主干（宽 384）、多滞后配对记忆（1–128 步）与 3 步隐空间协同；当前主力训练已升级至 2.5 亿参数纯神经架构 AIO M.6.250M，采用时空注意力（交替融合因果时间注意力与尺度不变全耦合双向图注意力）及细粒度多滞后跨通道记忆，部署态同样保持零 PID、零史密斯预估器、零 QP/MPC、零价值网络、零搜索。",
       ],
     ],
   },
