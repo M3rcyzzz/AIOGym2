@@ -128,6 +128,8 @@ def test_m6_command_detection_cfg_get_and_canonical_labels():
     # Canonical `_parse_m6_label` across dir names, size presets, params, model_name, and CLI flags
     cases = [
         ("m6_flagship250m_s6001", {}, "AIO M.6.250M · seed 6001", "AIO M.6.250M · 种子 6001"),
+        ("m6_flagship250m_v4_p2_rloo_s6001", {}, "AIO M.6.250M · Phase 2 Black-Box RL · seed 6001", "AIO M.6.250M · 二阶段纯黑盒强化学习 · 种子 6001"),
+        ("m6_flagship250m_p2_rloo", {}, "AIO M.6.250M · Phase 2 Black-Box RL", "AIO M.6.250M · 二阶段纯黑盒强化学习"),
         ("m6_flagship_s6001", {}, "AIO M.6.250M · seed 6001", "AIO M.6.250M · 种子 6001"),
         ("m6_large39m_s6001", {}, "AIO M.6.39M · seed 6001", "AIO M.6.39M · 种子 6001"),
         ("m6_xl56m_s6002", {}, "AIO M.6.56M · seed 6002", "AIO M.6.56M · 种子 6002"),
@@ -441,6 +443,8 @@ def test_m6_research_site_recognition_and_train_labels():
         return hits[0] if hits else None
 
     for run_name, exp_en, exp_zh in (
+        ("m6_flagship250m_v4_p2_rloo_s6001", "AIO M.6.250M · Phase 2 Black-Box RL", "AIO M.6.250M · 二阶段纯黑盒强化学习"),
+        ("m6_flagship250m_p2_rloo_s6001", "AIO M.6.250M · Phase 2 Black-Box RL", "AIO M.6.250M · 二阶段纯黑盒强化学习"),
         ("m6_flagship250m_s6001", "AIO M.6.250M (250M, flagship)", "AIO M.6.250M（2.5 亿参数 · 旗舰）"),
         ("m6_flagship_s6001", "AIO M.6.250M (250M, flagship)", "AIO M.6.250M（2.5 亿参数 · 旗舰）"),
         ("m6_large39m_s6001", "AIO M.6.39M (39M, flagship)", "AIO M.6.39M（3900 万参数 · 旗舰）"),
