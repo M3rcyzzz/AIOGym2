@@ -137,6 +137,9 @@ def grab_runtime(
     out_path: Optional[Path] = None,
     log_path: Optional[Path] = None,
     quiet: bool = False,
+    auth_mode: Optional[str] = None,
+    colab_config: Optional[Path] = None,
+    adc_file: Optional[Path] = None,
 ) -> Optional[dict[str, Any]]:
     """Persistently probe official Colab `assign()` until one runtime is acquired or `max_wait` expires."""
     _apply_macos_proxy_env()
@@ -147,7 +150,7 @@ def grab_runtime(
     import requests
     from requests.adapters import HTTPAdapter
     from google.auth.transport.requests import AuthorizedSession, Request as AuthRequest
-    from colab_cli.auth import get_credentials
+    from colab_cli.auth import AuthProvider, get_credentials
     from colab_cli.client import (
         Client,
         ColabRequestError,
@@ -160,8 +163,16 @@ def grab_runtime(
     from colab_cli.state import SessionState
     from colab_cli.utils import get_status_code
 
+    if adc_file is not None:
+        os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(Path(adc_file).expanduser())
+
     state = State()
-    # Authenticate once via official colab_cli OAuth credentials
+    if auth_mode:
+        state.auth_provider = AuthProvider(auth_mode.lower())
+    if colab_config is not None:
+        state.config_path = str(Path(colab_config).expanduser())
+
+    # Authenticate once via official colab_cli credentials (OAuth2 or ADC)
     base_session = get_credentials(state.client_oauth_config, provider=state.auth_provider)
     creds = base_session.credentials
     auth_lock = threading.Lock()
@@ -486,10 +497,11 @@ def grab_runtime(
                         },
                     )
 
+    cfg_part = f" config={state.config_path}" if state.config_path else ""
     emit(
         f"starting session={session_name} gpus={','.join(gpus)} workers={workers} "
         f"interval={interval:.2f}s req_timeout={req_timeout:.0f}s max_wait={max_wait:.0f}s "
-        f"active_baseline={active_count}"
+        f"auth={state.auth_provider.value}{cfg_part} active_baseline={active_count}"
     )
 
     threads = [threading.Thread(target=_worker_loop, args=(i,), daemon=True) for i in range(max(1, workers))]
@@ -539,6 +551,26 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--out", type=Path, default=None, help="Optional JSON status/result output file.")
     ap.add_argument("--log", type=Path, default=None, help="Optional log file to append timestamped progress.")
     ap.add_argument("--quiet", action="store_true", help="Suppress stdout progress lines (still writes --out / --log).")
+    ap.add_argument(
+        "--auth",
+        choices=("oauth2", "adc"),
+        default=None,
+        help="Colab CLI auth provider ('oauth2' or 'adc'; default: colab_cli default).",
+    )
+    ap.add_argument(
+        "--colab-config",
+        "--config",
+        dest="colab_config",
+        type=Path,
+        default=None,
+        help="Optional colab-cli sessions.json path for multi-account isolation.",
+    )
+    ap.add_argument(
+        "--adc-file",
+        type=Path,
+        default=None,
+        help="Optional ADC credentials JSON path (sets GOOGLE_APPLICATION_CREDENTIALS).",
+    )
     args = ap.parse_args(argv)
 
     res = grab_runtime(
@@ -555,6 +587,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         out_path=args.out,
         log_path=args.log,
         quiet=bool(args.quiet),
+        auth_mode=args.auth,
+        colab_config=args.colab_config,
+        adc_file=args.adc_file,
     )
     return 0 if res else 1
 
