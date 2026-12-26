@@ -128,6 +128,11 @@ def test_m6_command_detection_cfg_get_and_canonical_labels():
     # Canonical `_parse_m6_label` across dir names, size presets, params, model_name, and CLI flags
     cases = [
         ("m6_flagship250m_s6001", {}, "AIO M.6.250M · seed 6001", "AIO M.6.250M · 种子 6001"),
+        ("m6_flagship250m_v5_omni_siso_s6002", {}, "AIO M.6.250M · Phase 1 Distillation + SISO · seed 6002", "AIO M.6.250M · 一阶段蒸馏（含 SISO 覆盖） · 种子 6002"),
+        ("m6_flagship250m_v5_omni_siso_s6001", {}, "AIO M.6.250M · Phase 1 Distillation + SISO · seed 6001", "AIO M.6.250M · 一阶段蒸馏（含 SISO 覆盖） · 种子 6001"),
+        ("m6_flagship250m_omni_siso", {}, "AIO M.6.250M · Phase 1 Distillation + SISO", "AIO M.6.250M · 一阶段蒸馏（含 SISO 覆盖）"),
+        ("m6_flagship250m_s6002", {"config": {"train_cfg": {"include_siso": True}}}, "AIO M.6.250M · Phase 1 Distillation + SISO · seed 6002", "AIO M.6.250M · 一阶段蒸馏（含 SISO 覆盖） · 种子 6002"),
+        ("m6_flagship250m_s6002", {"cmd": ["python3", "scripts/train_m6.py", "--include-siso"]}, "AIO M.6.250M · Phase 1 Distillation + SISO · seed 6002", "AIO M.6.250M · 一阶段蒸馏（含 SISO 覆盖） · 种子 6002"),
         ("m6_flagship250m_v4_p2_aac_s6001", {}, "AIO M.6.250M · Phase 2 Closed-Loop RL · seed 6001", "AIO M.6.250M · 二阶段闭环强化学习 · 种子 6001"),
         ("m6_flagship250m_p2_aac", {}, "AIO M.6.250M · Phase 2 Closed-Loop RL", "AIO M.6.250M · 二阶段闭环强化学习"),
         ("m6_flagship250m_s6001", {"config": {"train_cfg": {"phase2_algo": "aac"}}}, "AIO M.6.250M · Phase 2 Closed-Loop RL · seed 6001", "AIO M.6.250M · 二阶段闭环强化学习 · 种子 6001"),
@@ -446,6 +451,9 @@ def test_m6_research_site_recognition_and_train_labels():
         return hits[0] if hits else None
 
     for run_name, exp_en, exp_zh in (
+        ("m6_flagship250m_v5_omni_siso_s6002", "AIO M.6.250M · Phase 1 Distillation + SISO", "AIO M.6.250M · 一阶段蒸馏（含 SISO 覆盖）"),
+        ("m6_flagship250m_v5_omni_siso_s6001", "AIO M.6.250M · Phase 1 Distillation + SISO", "AIO M.6.250M · 一阶段蒸馏（含 SISO 覆盖）"),
+        ("m6_flagship250m_omni_siso_s6002", "AIO M.6.250M · Phase 1 Distillation + SISO", "AIO M.6.250M · 一阶段蒸馏（含 SISO 覆盖）"),
         ("m6_flagship250m_v4_p2_aac_s6001", "AIO M.6.250M · Phase 2 Closed-Loop RL", "AIO M.6.250M · 二阶段闭环强化学习"),
         ("m6_flagship250m_p2_aac_s6001", "AIO M.6.250M · Phase 2 Closed-Loop RL", "AIO M.6.250M · 二阶段闭环强化学习"),
         ("m6_flagship250m_v4_p2_rloo_s6001", "AIO M.6.250M · Phase 2 Black-Box RL", "AIO M.6.250M · 二阶段纯黑盒强化学习"),
