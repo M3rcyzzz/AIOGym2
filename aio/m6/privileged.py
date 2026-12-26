@@ -366,6 +366,14 @@ class M6PrivTeacher(nn.Module):
         nn.init.normal_(self.log_std_head.weight, std=0.02 / math.sqrt(float(d)))
         nn.init.constant_(self.log_std_head.bias, LOG_STD_INIT_BIAS)
         self.value_head = _PrivValueHead(d)
+        # Mask previous-action channels [1=du_can, 2=pa_can, 8=du_slew_can, 9=act_slip] so the Markov
+        # privileged teacher cannot short-circuit via prev_act causal confusion (de Haan et al. 2019).
+        mv_cmask = torch.ones(MF_M6, dtype=torch.float32)
+        mv_cmask[[1, 2, 8, 9]] = 0.0
+        self.register_buffer("_mv_causal_mask", mv_cmask, persistent=False)
+
+    def _mask_mv_shortcuts(self, mv_feat: torch.Tensor) -> torch.Tensor:
+        return mv_feat * self._mv_causal_mask.to(device=mv_feat.device, dtype=mv_feat.dtype)
 
     def init_state(self, B: int, C: int, M: int, device: Union[str, torch.device], dtype: torch.dtype = torch.float32) -> M6PrivState:
         return self.backbone.init_state(B, C, M, device, dtype)
@@ -387,10 +395,10 @@ class M6PrivTeacher(nn.Module):
         }
 
     def forward_seq(self, cv_feat: torch.Tensor, mv_feat: torch.Tensor, pair_prior: torch.Tensor, priv_cv: torch.Tensor, priv_mv: torch.Tensor, priv_edge: torch.Tensor, cv_mask: torch.Tensor, mv_mask: torch.Tensor, s_sign: torch.Tensor, state: Optional[M6PrivState] = None, *, grad_ckpt: bool = False, detach_value: bool = False) -> dict[str, Any]:
-        return self._pack(self.backbone.forward_seq(cv_feat, mv_feat, pair_prior, priv_cv, priv_mv, priv_edge, cv_mask, mv_mask, state=state, grad_ckpt=grad_ckpt), cv_mask, mv_mask, s_sign, detach_value=detach_value)
+        return self._pack(self.backbone.forward_seq(cv_feat, self._mask_mv_shortcuts(mv_feat), pair_prior, priv_cv, priv_mv, priv_edge, cv_mask, mv_mask, state=state, grad_ckpt=grad_ckpt), cv_mask, mv_mask, s_sign, detach_value=detach_value)
 
     def step(self, cv_feat: torch.Tensor, mv_feat: torch.Tensor, pair_prior: torch.Tensor, priv_cv: torch.Tensor, priv_mv: torch.Tensor, priv_edge: torch.Tensor, cv_mask: torch.Tensor, mv_mask: torch.Tensor, s_sign: torch.Tensor, state: Optional[M6PrivState] = None, *, detach_value: bool = False) -> dict[str, Any]:
-        return self._pack(self.backbone.step(cv_feat, mv_feat, pair_prior, priv_cv, priv_mv, priv_edge, cv_mask, mv_mask, state=state), cv_mask, mv_mask, s_sign, detach_value=detach_value)
+        return self._pack(self.backbone.step(cv_feat, self._mask_mv_shortcuts(mv_feat), pair_prior, priv_cv, priv_mv, priv_edge, cv_mask, mv_mask, state=state), cv_mask, mv_mask, s_sign, detach_value=detach_value)
 
 
 def save_priv_teacher_checkpoint(teacher: M6PrivTeacher, path: Union[str, Path], *, step: Optional[int] = None, meta: Optional[Mapping[str, Any]] = None) -> Path:
