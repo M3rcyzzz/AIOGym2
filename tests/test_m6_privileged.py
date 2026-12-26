@@ -37,6 +37,8 @@ from aio.dense_apc import symlog
 from hflash.core.step import observe as hflash_observe, reset as hflash_reset
 from scripts.train_m6 import build_arg_parser, build_m6_train_config_from_args
 from scripts.train_m6_priv_teacher import (
+    _build_stage_a_pi_optimizer,
+    _stage_a_student_prob,
     build_arg_parser as build_teacher_arg_parser,
     eval_priv_teacher_dev,
     train_priv_teacher,
@@ -468,4 +470,144 @@ def test_route2_priv_teacher_art3_blind_gate_and_aac_explore_window(tmp_path: Pa
     assert "stoch_mask" in roll and int(roll["stoch_mask"].sum().item()) == 2 * 4
     us = tr_ew.phase2_update_aac(roll, 1e-4, p2_idx=0)
     assert us["critic_warmup"] is False and math.isfinite(us["loss_ppo"]) and math.isfinite(us["value_loss"])
+
+
+# ==============================================================================
+# 6. Route 2 Teacher Fix: detach_value Zero-Leak, MuonAdamW, Replay Ring & EV
+# ==============================================================================
+def test_priv_teacher_detach_value_zero_backbone_grad_and_schedule() -> None:
+    torch.manual_seed(701)
+    cfg = M6PrivConfig(d_ch=64, d_edge=32, n_layers=2, n_heads=4, d_z=32, d_z_edge=16)
+    teacher = M6PrivTeacher(cfg).train()
+    cv_f, mv_f, pp, p_cv, p_mv, p_e, cm, mm, ss = _make_random_priv_inputs(2, 5, 12, 5, seed=701)
+    v_tgt = torch.randn((2, 5), dtype=torch.float32)
+    a_tgt = torch.randn((2, 5, 5), dtype=torch.float32).clamp(-1.0, 1.0)
+
+    # 1. forward_seq(..., detach_value=True): numerically identical outputs, EXACT zero l_val grad to backbone/mu_head
+    out_att = teacher.forward_seq(cv_f, mv_f, pp, p_cv, p_mv, p_e, cm, mm, ss, detach_value=False)
+    out_det = teacher.forward_seq(cv_f, mv_f, pp, p_cv, p_mv, p_e, cm, mm, ss, detach_value=True)
+    for k in ("a_can", "mu_phys", "v_sym", "z_cv", "z_mv", "z_edge"):
+        assert torch.allclose(out_att[k], out_det[k], atol=1e-6)
+
+    teacher.zero_grad(set_to_none=True)
+    (0.5 * (out_det["v_sym"] - v_tgt).square().mean()).backward()
+    for name, p in teacher.named_parameters():
+        if not name.startswith("value_head."):
+            assert p.grad is None, f"detach_value=True leaked value gradient into {name}"
+    v_grad_sum = sum(float(p.grad.abs().sum().item()) for p in teacher.value_head.parameters() if p.grad is not None)
+    assert v_grad_sum > 0.0 and math.isfinite(v_grad_sum)
+
+    # step(..., detach_value=True) has the same zero-leak guarantee
+    teacher.zero_grad(set_to_none=True)
+    so_det = teacher.step(cv_f[:, 0], mv_f[:, 0], pp[:, 0], p_cv[:, 0], p_mv[:, 0], p_e[:, 0], cm[:, 0], mm[:, 0], ss[:, 0], detach_value=True)
+    (0.5 * (so_det["v_sym"] - v_tgt[:, 0]).square().mean()).backward()
+    for name, p in teacher.named_parameters():
+        if not name.startswith("value_head."):
+            assert p.grad is None, f"step(detach_value=True) leaked value gradient into {name}"
+    assert any(p.grad is not None and float(p.grad.abs().sum().item()) > 0.0 for p in teacher.value_head.parameters())
+
+    # Contrast: default detach_value=False DOES backprop l_val into backbone
+    teacher.zero_grad(set_to_none=True)
+    out_def = teacher.forward_seq(cv_f, mv_f, pp, p_cv, p_mv, p_e, cm, mm, ss)
+    (0.5 * (out_def["v_sym"] - v_tgt).square().mean()).backward()
+    bb_grad_def = sum(float(p.grad.abs().sum().item()) for p in teacher.backbone.parameters() if p.grad is not None)
+    assert bb_grad_def > 0.0
+
+    # Combined (l_pi + 0.5 * l_val) with detach_value=True gives identical pi_params grads as l_pi alone
+    teacher.zero_grad(set_to_none=True)
+    o_only = teacher.forward_seq(cv_f, mv_f, pp, p_cv, p_mv, p_e, cm, mm, ss, detach_value=True)
+    (o_only["a_can"] - a_tgt).square().mean().backward()
+    pi_grads_only = {n: p.grad.detach().clone() for n, p in teacher.named_parameters() if not n.startswith("value_head.") and p.grad is not None}
+
+    teacher.zero_grad(set_to_none=True)
+    o_both = teacher.forward_seq(cv_f, mv_f, pp, p_cv, p_mv, p_e, cm, mm, ss, detach_value=True)
+    ((o_both["a_can"] - a_tgt).square().mean() + 0.5 * (o_both["v_sym"] - v_tgt).square().mean()).backward()
+    for n, g_ref in pi_grads_only.items():
+        g_both = dict(teacher.named_parameters())[n].grad
+        assert g_both is not None and torch.allclose(g_both, g_ref, atol=1e-6), f"Backbone/policy grad altered by value loss on {n}"
+
+    # 2. Stage A MuonAdamW partition covers 100% of pi_params and 0% of value_head
+    opt_pi = _build_stage_a_pi_optimizer(teacher, lr=5e-4)
+    opt_ids = {id(p) for g in opt_pi.param_groups for p in g["params"]}
+    pi_ids = {id(p) for n, p in teacher.named_parameters() if not n.startswith("value_head.")}
+    v_ids = {id(p) for p in teacher.value_head.parameters()}
+    assert opt_ids == pi_ids and opt_ids.isdisjoint(v_ids)
+    muon_groups = [g for g in opt_pi.param_groups if g.get("kind") == "muon"]
+    assert len(muon_groups) == 1 and muon_groups[0]["lr"] == pytest.approx(1e-3)
+    muon_ids = {id(p) for p in muon_groups[0]["params"]}
+    for n, p in teacher.named_parameters():
+        if any(tok in n for tok in ("value_head.", "mu_head.3.", "log_std_head.", "cv_proj", "mv_proj", "gru")):
+            assert id(p) not in muon_ids, f"{n} must not be assigned to Muon"
+
+    # 3. Stage A DAgger schedule: 0.0 for first 30% and step % 4 == 0, then smooth 0.0 -> 0.4
+    assert all(_stage_a_student_prob(s, 80) == 0.0 for s in range(1, 25))
+    assert all(_stage_a_student_prob(s, 80) == 0.0 for s in range(4, 81, 4))
+    assert 0.0 < _stage_a_student_prob(25, 80) < _stage_a_student_prob(53, 80) < _stage_a_student_prob(79, 80) <= 0.4
+    assert _stage_a_student_prob(79, 80) == pytest.approx(0.4 * 55.0 / 56.0, rel=1e-5)
+
+
+def test_priv_teacher_decoupled_stage_a_ring_stage_b_ev_and_resume_parity(tmp_path: Path) -> None:
+    t_ap = build_teacher_arg_parser()
+    defs = t_ap.parse_args([])
+    assert defs.bc_lr == pytest.approx(5e-4)
+    assert defs.value_lr == pytest.approx(1e-3)
+    assert defs.bc_updates_per_iter == 6
+    assert defs.bc_ring_size == 8
+
+    # 1. 3-step Stage A (with replay ring) + 1-step Stage B smoke run with stop-after + AUTO resume
+    run_dir = tmp_path / "priv_decoupled"
+    cli = [
+        "--out", str(run_dir), "--seed", "7101", "--device", "cpu", "--no-bf16",
+        "--d-ch", "64", "--d-edge", "32", "--n-layers", "2", "--n-heads", "4", "--d-z", "32", "--d-z-edge", "16",
+        "--bc-iters", "3", "--bc-batch-size", "2", "--bc-episode-steps", "8",
+        "--bc-updates-per-iter", "4", "--bc-ring-size", "4",
+        "--oracle-horizon", "16", "--oracle-replan-every", "4",
+        "--ppo-iters", "1", "--batch-units", "2", "--max-units-48", "1", "--max-units-mech", "2",
+        "--horizon", "8", "--ppo-epochs", "1", "--micro-batch", "2",
+        "--eval-every", "0", "--save-every", "1", "--env-workers", "0",
+    ]
+    s1 = train_priv_teacher(t_ap.parse_args(cli + ["--stop-after", "2"]))
+    assert s1["completed_step"] == 2 and s1["stage"] == "stage_a"
+    ck2 = torch.load(run_dir / "last_state.pt", map_location="cpu", weights_only=False)
+    assert ck2.get("value_optimizer_state_dict") is not None
+    assert len(ck2["value_optimizer_state_dict"]["state"]) > 0
+    assert len(ck2["optimizer_state_dict"]["state"]) > 0
+
+    s2 = train_priv_teacher(t_ap.parse_args(cli + ["--resume", "AUTO"]))
+    assert s2["completed_step"] == 4 and s2["stage"] == "stage_b"
+    rows = [json.loads(ln) for ln in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(rows) == 4
+    assert [r["stage"] for r in rows] == ["stage_a", "stage_a", "stage_a", "stage_b"]
+    for r in rows:
+        assert "ev" in r and math.isfinite(float(r["ev"]))
+        assert math.isfinite(float(r["value_loss"]))
+        assert math.isfinite(float(r["grad_norm"])) and math.isfinite(float(r["grad_norm_v"]))
+
+    # 2. Exact resume parity (uninterrupted 2-step Stage A vs stop-after 1 + resume AUTO with ring_size=1)
+    d_full, d_res = tmp_path / "parity_full", tmp_path / "parity_res"
+    p_cli = [
+        "--seed", "7202", "--device", "cpu", "--no-bf16",
+        "--d-ch", "64", "--d-edge", "32", "--n-layers", "1", "--n-heads", "4", "--d-z", "32", "--d-z-edge", "16",
+        "--bc-iters", "2", "--bc-batch-size", "2", "--bc-episode-steps", "8",
+        "--bc-updates-per-iter", "2", "--bc-ring-size", "1",
+        "--oracle-horizon", "16", "--oracle-replan-every", "4",
+        "--ppo-iters", "0", "--micro-batch", "2", "--eval-every", "0", "--save-every", "1", "--env-workers", "0",
+    ]
+    train_priv_teacher(t_ap.parse_args(["--out", str(d_full)] + p_cli))
+    train_priv_teacher(t_ap.parse_args(["--out", str(d_res)] + p_cli + ["--stop-after", "1"]))
+    train_priv_teacher(t_ap.parse_args(["--out", str(d_res)] + p_cli + ["--resume", "AUTO"]))
+    t_full, _ = load_priv_teacher_checkpoint(d_full / "last_priv_teacher.pt", device="cpu")
+    t_res, _ = load_priv_teacher_checkpoint(d_res / "last_priv_teacher.pt", device="cpu")
+    for (k1, v1), (k2, v2) in zip(t_full.state_dict().items(), t_res.state_dict().items()):
+        assert k1 == k2 and torch.allclose(v1, v2, atol=1e-5), f"Resume parity mismatch on {k1}"
+
+    # 3. Backward-compatible resume when legacy checkpoint lacks value_optimizer_state_dict
+    d_leg = tmp_path / "legacy_resume"
+    train_priv_teacher(t_ap.parse_args(["--out", str(d_leg)] + p_cli + ["--stop-after", "1"]))
+    ck_leg = torch.load(d_leg / "last_state.pt", map_location="cpu", weights_only=False)
+    ck_leg.pop("value_optimizer_state_dict", None)
+    torch.save(ck_leg, d_leg / "last_state.pt")
+    s_leg = train_priv_teacher(t_ap.parse_args(["--out", str(d_leg)] + p_cli + ["--resume", "AUTO"]))
+    assert s_leg["completed_step"] == 2
+
 

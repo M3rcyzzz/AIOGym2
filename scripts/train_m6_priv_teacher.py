@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 """Standalone Fast GPU Trainer for Route 2 Privileged Neural Teacher (`M6PrivTeacher`, ~10M params).
 
-  - Stage A (`--bc-iters 80`): Fast Oracle warm-start (`AdaptiveCausalOracleM2`) + symlog value
-    regression + Smooth DAgger (`p_student` ramp `0 -> 0.5`) across full Hflash curriculum.
+  - Stage A (`--bc-iters 80`): Fast Oracle warm-start (`AdaptiveCausalOracleM2`) + decoupled symlog
+    value regression (`detach_value=True`) + replay ring + Smooth DAgger (`p_student` ramp `0 -> 0.4`
+    after 30% warmup) with `MuonAdamW` policy optimizer and dedicated `AdamW` value optimizer.
   - Stage B (`--ppo-iters 300`): Drops Oracle completely -> pure GPU Privileged PPO/GAE
-    self-improvement with frozen Stage-A anchor KL.
+    self-improvement with frozen Stage-A anchor KL and decoupled value head updates.
   - Strictly training-only: checkpoints carry `"privileged_teacher": True` (rejected by
     `load_deploy_checkpoint`), and built-in DEV diagnostics are tagged `"privileged_teacher_diag_only": True`.
 """
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import copy
 from dataclasses import asdict
-import json, math, sys, time
+import json, math, random, sys, time
 from pathlib import Path
 from typing import Any, Optional, Sequence, Union
 
@@ -40,14 +42,50 @@ from aio.m6.trainer import (
     M6TrainConfig, _gaussian_kl, _mask_obs_by_prior, _phase2_std, _squashed_gaussian_log_prob,
     _step_cost, phase1_lr_at, sample_phase2_ticket,
 )
+from aio.train import MuonAdamW
 from hflash.core.step import observe as hflash_observe, reset as hflash_reset, step as hflash_step
 from hflash.core.types import L_FAIL
 
 _T_KEYS = ("cv_feat", "mv_feat", "pair_prior", "priv_cv", "priv_mv", "priv_edge", "cv_mask", "mv_mask", "s_sign")
+_PI_MUON_EXCLUDE = ("mu_head.3.", "log_std_head.", "cv_proj", "mv_proj", "gru")
 
 
 def _stage_a_student_prob(step: int, bc_iters: int) -> float:
-    return 0.0 if (step <= 1 or step % 4 == 0 or bc_iters <= 1) else 0.5 * min(1.0, float(step - 1) / float(max(1, bc_iters - 1)))
+    if bc_iters <= 1 or step % 4 == 0:
+        return 0.0
+    warmup = max(1, int(round(0.30 * bc_iters)))
+    if step <= warmup:
+        return 0.0
+    return 0.4 * min(1.0, float(step - warmup) / float(max(1, bc_iters - warmup)))
+
+
+def _explained_var(v_pred: torch.Tensor, target: torch.Tensor) -> float:
+    if target.numel() < 2:
+        return 0.0
+    var_y = float(target.var(unbiased=False).item())
+    if not math.isfinite(var_y) or var_y <= 1e-8:
+        return 0.0
+    ev = 1.0 - float((target - v_pred).var(unbiased=False).item()) / var_y
+    return float(ev) if math.isfinite(ev) else 0.0
+
+
+def _build_stage_a_pi_optimizer(teacher: M6PrivTeacher, lr: float, *, weight_decay: float = 1e-2) -> MuonAdamW:
+    muon_ps, adam_wd_ps, adam_no_wd_ps = [], [], []
+    for name, p in teacher.named_parameters():
+        if not p.requires_grad or name.startswith("value_head."):
+            continue
+        if p.ndim == 2 and min(p.shape) >= 16 and not any(tok in name for tok in _PI_MUON_EXCLUDE):
+            muon_ps.append(p)
+        elif p.ndim >= 2 and not name.startswith(("mu_head.3.", "log_std_head.")):
+            adam_wd_ps.append(p)
+        else:
+            adam_no_wd_ps.append(p)
+    groups = [
+        dict(params=muon_ps, kind="muon", lr=float(lr) * 2.0, lr_mult=2.0, weight_decay=float(weight_decay), momentum=0.95),
+        dict(params=adam_wd_ps, kind="adamw", lr=float(lr), lr_mult=1.0, weight_decay=float(weight_decay), betas=(0.9, 0.95)),
+        dict(params=adam_no_wd_ps, kind="adamw", lr=float(lr), lr_mult=1.0, weight_decay=0.0, betas=(0.9, 0.95)),
+    ]
+    return MuonAdamW([g for g in groups if g["params"]], lr=float(lr))
 
 
 def _resolve_mb(n_cv: int, batch_size: int, base_mb: int) -> int:
@@ -129,7 +167,7 @@ def _collect_stage_a(
     gen = torch.Generator(device="cpu").manual_seed(((int(args.seed) * 1000003) ^ (int(step_idx) * 7919) ^ 0x50524956) & 0x7FFFFFFF)
     is_stu_u = torch.zeros(B, device=dev, dtype=torch.bool) if p_student <= 0.0 else (torch.rand(B, generator=gen) < float(p_student)).to(dev)
     need_stu, orc_idx = bool(is_stu_u.any().item()), (~is_stu_u).nonzero().flatten()
-    oracle = AdaptiveCausalOracleM2(horizon=int(args.oracle_horizon), replan_every=(1 if need_stu else int(args.oracle_replan_every)), fast_linear_kernels=True)
+    oracle = AdaptiveCausalOracleM2(horizon=int(args.oracle_horizon), replan_every=int(args.oracle_replan_every), fast_linear_kernels=True)
     oracle.reset(batch)
     obs_tr, t_st, prev_yt, pi_int = None, None, state.yt.clone(), torch.zeros((B, M), device=dev)
     seq_buf: dict[str, list[torch.Tensor]] = {k: [] for k in _T_KEYS}
@@ -286,9 +324,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--grad-ckpt", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--resume", nargs="?", const="AUTO", default="AUTO")
     ap.add_argument("--stop-after", type=int, default=None)
-    for fl, df in (("--d-ch", 384), ("--d-edge", 96), ("--n-layers", 5), ("--n-heads", 6), ("--d-z", 64), ("--d-z-edge", 32), ("--bc-iters", 80), ("--bc-batch-size", 32), ("--bc-episode-steps", 192), ("--bc-updates-per-iter", 4), ("--oracle-replan-every", 2), ("--oracle-horizon", 80), ("--ppo-iters", 300), ("--ppo-epochs", 2), ("--horizon", 256), ("--batch-units", 32), ("--max-units-48", 8), ("--max-units-mech", 16), ("--micro-batch", 16), ("--eval-every", 20), ("--eval-steps", 384), ("--full-eval-every", 0), ("--save-every", 20), ("--env-workers", 2)):
+    for fl, df in (("--d-ch", 384), ("--d-edge", 96), ("--n-layers", 5), ("--n-heads", 6), ("--d-z", 64), ("--d-z-edge", 32), ("--bc-iters", 80), ("--bc-batch-size", 32), ("--bc-episode-steps", 192), ("--bc-updates-per-iter", 6), ("--bc-ring-size", 8), ("--oracle-replan-every", 2), ("--oracle-horizon", 80), ("--ppo-iters", 300), ("--ppo-epochs", 2), ("--horizon", 256), ("--batch-units", 32), ("--max-units-48", 8), ("--max-units-mech", 16), ("--micro-batch", 16), ("--eval-every", 20), ("--eval-steps", 384), ("--full-eval-every", 0), ("--save-every", 20), ("--env-workers", 2)):
         ap.add_argument(fl, type=int, default=df)
-    for fl, df in (("--bc-lr", 3e-4), ("--ppo-lr", 1e-4), ("--gamma", 0.995), ("--gae-lambda", 0.95), ("--kl-coef", 0.02), ("--value-coef", 0.5), ("--ent-coef", 1e-3), ("--ppo-clip", 0.15), ("--std-min", 0.04), ("--std-max", 0.15), ("--grad-clip", 1.0), ("--eval-n-scale", 0.5)):
+    for fl, df in (("--bc-lr", 5e-4), ("--ppo-lr", 1e-4), ("--value-lr", 1e-3), ("--gamma", 0.995), ("--gae-lambda", 0.95), ("--kl-coef", 0.02), ("--value-coef", 0.5), ("--ent-coef", 1e-3), ("--ppo-clip", 0.15), ("--std-min", 0.04), ("--std-max", 0.15), ("--grad-clip", 1.0), ("--eval-n-scale", 0.5)):
         ap.add_argument(fl, type=float, default=df)
     ap.add_argument("--include-siso", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--guard-mode", type=str, default="adaptive_fast")
@@ -325,7 +363,18 @@ def train_priv_teacher(args: argparse.Namespace) -> dict[str, Any]:
     )
     p1_tkt_cfg = m6_ref_cfg.to_phase1_ticket_config()
     stage = "stage_a" if bc_iters > 0 else "stage_b"
-    opt = torch.optim.AdamW(teacher.parameters(), lr=float(args.bc_lr if stage == "stage_a" else args.ppo_lr), weight_decay=1e-2, betas=(0.9, 0.99))
+    pi_params = [p for name, p in teacher.named_parameters() if p.requires_grad and not name.startswith("value_head.")]
+    v_params = [p for p in teacher.value_head.parameters() if p.requires_grad]
+
+    def _make_pi_opt(st_name: str) -> torch.optim.Optimizer:
+        if st_name == "stage_a":
+            return _build_stage_a_pi_optimizer(teacher, float(args.bc_lr), weight_decay=1e-2)
+        return torch.optim.AdamW(pi_params, lr=float(args.ppo_lr), weight_decay=1e-2, betas=(0.9, 0.99))
+
+    opt_pi: torch.optim.Optimizer = _make_pi_opt(stage)
+    opt_v = torch.optim.AdamW(v_params, lr=float(args.value_lr), weight_decay=1e-2, betas=(0.9, 0.99))
+    recent_ring: deque[dict[str, Any]] = deque(maxlen=max(1, int(args.bc_ring_size)))
+    ring_rng = random.Random((int(args.seed) * 2654435761) & 0xFFFFFFFF)
     completed_step, best_score, best_step = 0, -1e18, -1
 
     res_p = state_p if (args.resume and str(args.resume).strip().upper() == "AUTO" and state_p.is_file()) else (Path(str(args.resume)).expanduser() if (args.resume and str(args.resume).strip().upper() != "AUTO") else None)
@@ -336,9 +385,17 @@ def train_priv_teacher(args: argparse.Namespace) -> dict[str, Any]:
         if ck.get("anchor_state_dict") is not None:
             anchor_teacher = copy.deepcopy(teacher).to(dev).eval().requires_grad_(False)
             anchor_teacher.load_state_dict(ck["anchor_state_dict"], strict=True)
-        opt = torch.optim.AdamW(teacher.parameters(), lr=float(args.bc_lr if stage == "stage_a" else args.ppo_lr), weight_decay=1e-2, betas=(0.9, 0.99))
-        if ck.get("optimizer_state_dict") is not None:
-            opt.load_state_dict(ck["optimizer_state_dict"])
+        opt_pi = _make_pi_opt(stage)
+        opt_v = torch.optim.AdamW(v_params, lr=float(args.value_lr), weight_decay=1e-2, betas=(0.9, 0.99))
+        if ck.get("value_optimizer_state_dict") is not None:
+            opt_v.load_state_dict(ck["value_optimizer_state_dict"])
+            if ck.get("optimizer_state_dict") is not None:
+                opt_pi.load_state_dict(ck["optimizer_state_dict"])
+        elif ck.get("optimizer_state_dict") is not None:
+            try:
+                opt_pi.load_state_dict(ck["optimizer_state_dict"])
+            except ValueError:
+                pass
         best_score, best_step = float(ck.get("best_score", -1e18)), int(ck.get("best_step", -1))
 
     write_text_atomic(out_dir / "config.json", json.dumps(_clean_metric_json({"params": n_params, "priv_cfg": t_cfg.to_dict(), "args": vars(args)}), indent=2, allow_nan=False) + "\n")
@@ -349,7 +406,7 @@ def train_priv_teacher(args: argparse.Namespace) -> dict[str, Any]:
         save_priv_teacher_checkpoint(teacher, last_teacher_p, step=step_i, meta=meta)
         if not best_teacher_p.is_file():
             save_priv_teacher_checkpoint(teacher, best_teacher_p, step=step_i, meta=meta)
-        save_torch_atomic(state_p, {"step": int(step_i), "stage": stage, "teacher_state_dict": teacher.state_dict(), "anchor_state_dict": (anchor_teacher.state_dict() if anchor_teacher is not None else None), "optimizer_state_dict": opt.state_dict(), "best_score": float(best_score), "best_step": int(best_step)})
+        save_torch_atomic(state_p, {"step": int(step_i), "stage": stage, "teacher_state_dict": teacher.state_dict(), "anchor_state_dict": (anchor_teacher.state_dict() if anchor_teacher is not None else None), "optimizer_state_dict": opt_pi.state_dict(), "value_optimizer_state_dict": opt_v.state_dict(), "best_score": float(best_score), "best_step": int(best_step)})
 
     try:
         for step in range(completed_step + 1, target_end + 1):
@@ -363,50 +420,68 @@ def train_priv_teacher(args: argparse.Namespace) -> dict[str, Any]:
                         prefetcher.submit(SearchTicket(**{**asdict(ntk), "prehistory_steps": 0}), steps=int(ntk.prehistory_steps) + int(args.horizon) + 1)
             if (not in_a) and stage != "stage_b":
                 stage = "stage_b"
+                recent_ring.clear()
                 anchor_teacher = copy.deepcopy(teacher).to(dev).eval().requires_grad_(False)
-                opt = torch.optim.AdamW(teacher.parameters(), lr=float(args.ppo_lr), weight_decay=1e-2, betas=(0.9, 0.99))
+                opt_pi = _make_pi_opt("stage_b")
             elif (not in_a) and anchor_teacher is None:
                 anchor_teacher = copy.deepcopy(teacher).to(dev).eval().requires_grad_(False)
 
             if in_a:
                 p_stu, lr = _stage_a_student_prob(step, bc_iters), phase1_lr_at(step, bc_iters, float(args.bc_lr), warmup_steps=min(5, bc_iters), min_ratio=0.2)
-                for pg in opt.param_groups:
-                    pg["lr"] = lr
+                for pg in opt_pi.param_groups:
+                    pg["lr"] = float(lr) * float(pg.get("lr_mult", 1.0))
+                for pg in opt_v.param_groups:
+                    pg["lr"] = float(args.value_lr)
                 traj, cs = _collect_stage_a(teacher, sample_search_ticket(step - 1, p1_tkt_cfg), step_idx=step, p_student=p_stu, args=args, dev=dev, ac_type=ac_type, use_bf16=use_bf16, prefetcher=prefetcher)
-                B, C, pre = int(traj["cv_feat"].shape[0]), int(traj["cv_feat"].shape[2]), int(traj["pre"])
-                mb, n_u = _resolve_mb(C, B, int(args.micro_batch)), max(1, int(args.bc_updates_per_iter))
-                am_denom, al_denom = traj["act_mask"].float().sum().clamp_min(1.0).to(dev), traj["alive"].float().sum().clamp_min(1.0).to(dev)
+                recent_ring.append(traj)
+                n_u = max(1, int(args.bc_updates_per_iter))
                 teacher.train()
-                pi_a = vl_a = gn_a = 0.0
-                for _ in range(n_u):
-                    opt.zero_grad(set_to_none=True)
-                    any_g, upi, uvl = False, 0.0, 0.0
+                pi_a = vl_a = ev_a = gn_pi_a = gn_v_a = 0.0
+                for u_i in range(n_u):
+                    tr = recent_ring[-1] if (u_i < 2 or len(recent_ring) == 1) else ring_rng.choice(list(recent_ring))
+                    B, C, pre = int(tr["cv_feat"].shape[0]), int(tr["cv_feat"].shape[2]), int(tr["pre"])
+                    mb = _resolve_mb(C, B, int(args.micro_batch))
+                    am_denom, al_denom = tr["act_mask"].float().sum().clamp_min(1.0).to(dev), tr["alive"].float().sum().clamp_min(1.0).to(dev)
+                    opt_pi.zero_grad(set_to_none=True)
+                    opt_v.zero_grad(set_to_none=True)
+                    upi, uvl = 0.0, 0.0
+                    vp_l: list[torch.Tensor] = []
                     for b0 in range(0, B, mb):
                         sl = slice(b0, min(B, b0 + mb))
-                        tin = tuple(traj[k][sl].to(dev, non_blocking=True) for k in _T_KEYS)
-                        ora, am, al, rsym = traj["oracle_a_can"][sl].to(dev), traj["act_mask"][sl].to(dev), traj["alive"][sl].to(dev), traj["ret_sym"][sl].to(dev)
+                        tin = tuple(tr[k][sl].to(dev, non_blocking=True) for k in _T_KEYS)
+                        ora, am, al, rsym = tr["oracle_a_can"][sl].to(dev), tr["act_mask"][sl].to(dev), tr["alive"][sl].to(dev), tr["ret_sym"][sl].to(dev)
                         with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=use_bf16):
-                            out = teacher.forward_seq(*tin, state=None, grad_ckpt=bool(args.grad_ckpt))
+                            out = teacher.forward_seq(*tin, state=None, grad_ckpt=bool(args.grad_ckpt), detach_value=True)
                         am_f, al_f = am.float(), al.float()
+                        v_c = out["v_sym"][:, pre:].float()
+                        vp_l.append(v_c.detach().cpu())
                         l_pi = (F.smooth_l1_loss(out["a_can"][:, pre:].float(), ora.float(), beta=0.03, reduction="none") * am_f).sum() / am_denom
                         l_rail = 1e-3 * ((out["mu_phys"][:, pre:].float().abs() - 3.0).clamp_min(0.0).pow(2) * am_f).sum() / am_denom
-                        l_val = (0.5 * (out["v_sym"][:, pre:].float() - rsym.float()).square() * al_f).sum() / al_denom
+                        l_val = (0.5 * (v_c - rsym.float()).square() * al_f).sum() / al_denom
                         loss_mb = l_pi + l_rail + float(args.value_coef) * l_val
                         if loss_mb.requires_grad:
                             loss_mb.backward()
-                            any_g = True
                         upi += float(l_pi.detach().item()); uvl += float(l_val.detach().item())
-                    gn = float(torch.nn.utils.clip_grad_norm_(teacher.parameters(), float(args.grad_clip)).item()) if any_g else 0.0
-                    if any_g and math.isfinite(gn) and gn > 0.0:
-                        opt.step()
-                    pi_a += upi; vl_a += uvl; gn_a += gn
-                row = {"step": step, "stage": "stage_a", "domain": cs["domain"], "family": cs["family"], "op_cost": cs["op_cost"], "trip_rate": cs["trip_rate"], "loss_pi": pi_a / n_u, "value_loss": vl_a / n_u, "grad_norm": gn_a / n_u, "p_student": p_stu, "lr": lr, "dt_s": round(time.perf_counter() - ts0, 2)}
-                print(f"[priv_teacher:A step={step}/{tot_steps}] {cs['domain']}({cs['family']}) op={cs['op_cost']:.2f} pi={row['loss_pi']:.4f} vl={row['value_loss']:.4f} gn={row['grad_norm']:.2f} t={row['dt_s']:.1f}s", flush=True)
+                    pi_g = [p for p in pi_params if p.grad is not None]
+                    v_g = [p for p in v_params if p.grad is not None]
+                    gn_pi = float(torch.nn.utils.clip_grad_norm_(pi_g, float(args.grad_clip)).item()) if pi_g else 0.0
+                    gn_v = float(torch.nn.utils.clip_grad_norm_(v_g, float(args.grad_clip)).item()) if v_g else 0.0
+                    if pi_g and math.isfinite(gn_pi) and gn_pi > 0.0:
+                        opt_pi.step()
+                    if v_g and math.isfinite(gn_v) and gn_v > 0.0:
+                        opt_v.step()
+                    al_u = tr["alive"].bool()
+                    ev_a += _explained_var(torch.cat(vp_l, dim=0)[al_u].float(), tr["ret_sym"][al_u].float())
+                    pi_a += upi; vl_a += uvl; gn_pi_a += gn_pi; gn_v_a += gn_v
+                row = {"step": step, "stage": "stage_a", "domain": cs["domain"], "family": cs["family"], "op_cost": cs["op_cost"], "trip_rate": cs["trip_rate"], "loss_pi": pi_a / n_u, "value_loss": vl_a / n_u, "ev": ev_a / n_u, "grad_norm": gn_pi_a / n_u, "grad_norm_v": gn_v_a / n_u, "p_student": p_stu, "lr": lr, "dt_s": round(time.perf_counter() - ts0, 2)}
+                print(f"[priv_teacher:A step={step}/{tot_steps}] {cs['domain']}({cs['family']}) op={cs['op_cost']:.2f} pi={row['loss_pi']:.4f} vl={row['value_loss']:.4f} ev={row['ev']:.3f} gn={row['grad_norm']:.2f} gnv={row['grad_norm_v']:.2f} t={row['dt_s']:.1f}s", flush=True)
             else:
                 p2_i = step - bc_iters - 1
                 lr = _cosine_lr(p2_i, max(1, ppo_iters), float(args.ppo_lr), 0.15, 0.05)
-                for pg in opt.param_groups:
+                for pg in opt_pi.param_groups:
                     pg["lr"] = lr
+                for pg in opt_v.param_groups:
+                    pg["lr"] = float(args.value_lr)
                 rollout, cs = _collect_stage_b(teacher, sample_phase2_ticket(p2_i, m6_ref_cfg), p2_idx=p2_i, args=args, dev=dev, ac_type=ac_type, use_bf16=use_bf16, prefetcher=prefetcher)
                 B, k0, prefix, T, C = int(rollout["B"]), int(rollout["k0"]), rollout["prefix"], int(rollout["cv_feat"].shape[1]), int(rollout["cv_feat"].shape[2])
                 mb = _resolve_mb(C, B, int(args.micro_batch))
@@ -441,18 +516,23 @@ def train_priv_teacher(args: argparse.Namespace) -> dict[str, Any]:
                 am_all, al_all = rollout["act_mask"], rollout["alive"]
                 vs_denom = (al_all & am_all.any(dim=-1)).float().sum().clamp_min(1.0).to(dev)
                 am_denom, al_denom = am_all.float().sum().clamp_min(1.0).to(dev), al_all.float().sum().clamp_min(1.0).to(dev)
-                n_ep, ppo_a, vl_a, kl_a, gn_a = max(1, int(args.ppo_epochs)), 0.0, 0.0, 0.0, 0.0
-                for _ in range(n_ep):
+                n_ep, ppo_a, vl_a, kl_a, gn_pi_a, gn_v_a = max(1, int(args.ppo_epochs)), 0.0, 0.0, 0.0, 0.0, 0.0
+                v_pred_last: Optional[torch.Tensor] = None
+                for ep_i in range(n_ep):
                     with torch.no_grad():
                         st_k0 = _pref_st(teacher)
-                    opt.zero_grad(set_to_none=True)
-                    any_g, e_ppo, e_vl, e_kl = False, 0.0, 0.0, 0.0
+                    opt_pi.zero_grad(set_to_none=True)
+                    opt_v.zero_grad(set_to_none=True)
+                    e_ppo, e_vl, e_kl = 0.0, 0.0, 0.0
+                    vp_l = []
                     for b0 in range(0, B, mb):
                         b1, sl = min(B, b0 + mb), slice(b0, min(B, b0 + mb))
                         st_m = select_priv_state(st_k0, torch.arange(b0, b1, device=dev)) if st_k0 is not None else None
                         with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=use_bf16):
-                            out = teacher.forward_seq(*(rollout[k][sl].to(dev, non_blocking=True) for k in _T_KEYS), state=st_m, grad_ckpt=bool(args.grad_ckpt))
+                            out = teacher.forward_seq(*(rollout[k][sl].to(dev, non_blocking=True) for k in _T_KEYS), state=st_m, grad_ckpt=bool(args.grad_ckpt), detach_value=True)
                         mu, sig, vp = out["mu_phys"].float(), _phase2_std(out["log_std_phys"], float(args.std_min), float(args.std_max)), out["v_sym"].float()
+                        if ep_i == n_ep - 1:
+                            vp_l.append(vp.detach().cpu())
                         am, al = am_all[sl].to(dev), al_all[sl].to(dev)
                         am_f, vs_f, al_f = am.float(), (al & am.any(dim=-1)).float(), al.float()
                         lp_n = (_squashed_gaussian_log_prob(rollout["u_raw"][sl].to(dev), mu, sig) * am_f).sum(dim=-1) / am_f.sum(dim=-1).clamp_min(1.0)
@@ -464,14 +544,23 @@ def train_priv_teacher(args: argparse.Namespace) -> dict[str, Any]:
                         loss_mb = l_ppo + float(args.value_coef) * l_val + float(args.kl_coef) * l_kl - float(args.ent_coef) * l_ent
                         if loss_mb.requires_grad:
                             loss_mb.backward()
-                            any_g = True
                         e_ppo += float(l_ppo.detach().item()); e_vl += float(l_val.detach().item()); e_kl += float(l_kl.detach().item())
-                    gn = float(torch.nn.utils.clip_grad_norm_(teacher.parameters(), float(args.grad_clip)).item()) if any_g else 0.0
-                    if any_g and math.isfinite(gn) and gn > 0.0:
-                        opt.step()
-                    ppo_a += e_ppo; vl_a += e_vl; kl_a += e_kl; gn_a += gn
-                row = {"step": step, "stage": "stage_b", "domain": cs["domain"], "family": cs["family"], "op_cost": cs["op_cost"], "trip_rate": cs["trip_rate"], "loss_ppo": ppo_a / n_ep, "value_loss": vl_a / n_ep, "kl_anchor": kl_a / n_ep, "grad_norm": gn_a / n_ep, "lr": lr, "dt_s": round(time.perf_counter() - ts0, 2)}
-                print(f"[priv_teacher:B step={step}/{tot_steps}] {cs['domain']}({cs['family']}) op={cs['op_cost']:.2f} ppo={row['loss_ppo']:.4f} vl={row['value_loss']:.4f} kl={row['kl_anchor']:.4f} gn={row['grad_norm']:.2f} t={row['dt_s']:.1f}s", flush=True)
+                    if ep_i == n_ep - 1:
+                        v_pred_last = torch.cat(vp_l, dim=0)
+                    pi_g = [p for p in pi_params if p.grad is not None]
+                    v_g = [p for p in v_params if p.grad is not None]
+                    gn_pi = float(torch.nn.utils.clip_grad_norm_(pi_g, float(args.grad_clip)).item()) if pi_g else 0.0
+                    gn_v = float(torch.nn.utils.clip_grad_norm_(v_g, float(args.grad_clip)).item()) if v_g else 0.0
+                    if pi_g and math.isfinite(gn_pi) and gn_pi > 0.0:
+                        opt_pi.step()
+                    if v_g and math.isfinite(gn_v) and gn_v > 0.0:
+                        opt_v.step()
+                    ppo_a += e_ppo; vl_a += e_vl; kl_a += e_kl; gn_pi_a += gn_pi; gn_v_a += gn_v
+                assert v_pred_last is not None
+                al_b = al_all.bool()
+                ev_b = _explained_var(v_pred_last[al_b].float(), rollout["ret_sym_target"][al_b].float())
+                row = {"step": step, "stage": "stage_b", "domain": cs["domain"], "family": cs["family"], "op_cost": cs["op_cost"], "trip_rate": cs["trip_rate"], "loss_ppo": ppo_a / n_ep, "value_loss": vl_a / n_ep, "ev": ev_b, "kl_anchor": kl_a / n_ep, "grad_norm": gn_pi_a / n_ep, "grad_norm_v": gn_v_a / n_ep, "lr": lr, "dt_s": round(time.perf_counter() - ts0, 2)}
+                print(f"[priv_teacher:B step={step}/{tot_steps}] {cs['domain']}({cs['family']}) op={cs['op_cost']:.2f} ppo={row['loss_ppo']:.4f} vl={row['value_loss']:.4f} ev={row['ev']:.3f} kl={row['kl_anchor']:.4f} gn={row['grad_norm']:.2f} gnv={row['grad_norm_v']:.2f} t={row['dt_s']:.1f}s", flush=True)
 
             completed_step = step
             with metrics_p.open("a", encoding="utf-8") as fh:

@@ -370,22 +370,27 @@ class M6PrivTeacher(nn.Module):
     def init_state(self, B: int, C: int, M: int, device: Union[str, torch.device], dtype: torch.dtype = torch.float32) -> M6PrivState:
         return self.backbone.init_state(B, C, M, device, dtype)
 
-    def _pack(self, out: dict[str, Any], cv_mask: torch.Tensor, mv_mask: torch.Tensor, s_sign: torch.Tensor) -> dict[str, Any]:
+    def _pack(
+        self, out: dict[str, Any], cv_mask: torch.Tensor, mv_mask: torch.Tensor, s_sign: torch.Tensor,
+        *, detach_value: bool = False,
+    ) -> dict[str, Any]:
         mm_f = mv_mask.float()
         mu_p = self.mu_head(out["h_mv"])[..., 0].float() * mm_f
         ls_p = self.log_std_head(out["h_mv"])[..., 0].float().clamp(LOG_STD_MIN, LOG_STD_MAX) * mm_f + LOG_STD_INIT_BIAS * (1.0 - mm_f)
         a_can = torch.tanh(mu_p) * mm_f
+        h_cv_v = out["h_cv"].detach() if detach_value else out["h_cv"]
+        h_mv_v = out["h_mv"].detach() if detach_value else out["h_mv"]
         return {
             "mu_phys": mu_p, "log_std_phys": ls_p, "a_can": a_can, "a_pub": a_can * s_sign.float(),
-            "v_sym": self.value_head(out["h_cv"], out["h_mv"], cv_mask, mv_mask),
+            "v_sym": self.value_head(h_cv_v, h_mv_v, cv_mask, mv_mask),
             "z_cv": out["z_cv"], "z_mv": out["z_mv"], "z_edge": out["z_edge"], "state": out["state"],
         }
 
-    def forward_seq(self, cv_feat: torch.Tensor, mv_feat: torch.Tensor, pair_prior: torch.Tensor, priv_cv: torch.Tensor, priv_mv: torch.Tensor, priv_edge: torch.Tensor, cv_mask: torch.Tensor, mv_mask: torch.Tensor, s_sign: torch.Tensor, state: Optional[M6PrivState] = None, *, grad_ckpt: bool = False) -> dict[str, Any]:
-        return self._pack(self.backbone.forward_seq(cv_feat, mv_feat, pair_prior, priv_cv, priv_mv, priv_edge, cv_mask, mv_mask, state=state, grad_ckpt=grad_ckpt), cv_mask, mv_mask, s_sign)
+    def forward_seq(self, cv_feat: torch.Tensor, mv_feat: torch.Tensor, pair_prior: torch.Tensor, priv_cv: torch.Tensor, priv_mv: torch.Tensor, priv_edge: torch.Tensor, cv_mask: torch.Tensor, mv_mask: torch.Tensor, s_sign: torch.Tensor, state: Optional[M6PrivState] = None, *, grad_ckpt: bool = False, detach_value: bool = False) -> dict[str, Any]:
+        return self._pack(self.backbone.forward_seq(cv_feat, mv_feat, pair_prior, priv_cv, priv_mv, priv_edge, cv_mask, mv_mask, state=state, grad_ckpt=grad_ckpt), cv_mask, mv_mask, s_sign, detach_value=detach_value)
 
-    def step(self, cv_feat: torch.Tensor, mv_feat: torch.Tensor, pair_prior: torch.Tensor, priv_cv: torch.Tensor, priv_mv: torch.Tensor, priv_edge: torch.Tensor, cv_mask: torch.Tensor, mv_mask: torch.Tensor, s_sign: torch.Tensor, state: Optional[M6PrivState] = None) -> dict[str, Any]:
-        return self._pack(self.backbone.step(cv_feat, mv_feat, pair_prior, priv_cv, priv_mv, priv_edge, cv_mask, mv_mask, state=state), cv_mask, mv_mask, s_sign)
+    def step(self, cv_feat: torch.Tensor, mv_feat: torch.Tensor, pair_prior: torch.Tensor, priv_cv: torch.Tensor, priv_mv: torch.Tensor, priv_edge: torch.Tensor, cv_mask: torch.Tensor, mv_mask: torch.Tensor, s_sign: torch.Tensor, state: Optional[M6PrivState] = None, *, detach_value: bool = False) -> dict[str, Any]:
+        return self._pack(self.backbone.step(cv_feat, mv_feat, pair_prior, priv_cv, priv_mv, priv_edge, cv_mask, mv_mask, state=state), cv_mask, mv_mask, s_sign, detach_value=detach_value)
 
 
 def save_priv_teacher_checkpoint(teacher: M6PrivTeacher, path: Union[str, Path], *, step: Optional[int] = None, meta: Optional[Mapping[str, Any]] = None) -> Path:
