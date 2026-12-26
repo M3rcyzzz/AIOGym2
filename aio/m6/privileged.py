@@ -263,15 +263,15 @@ class M6PrivBackbone(nn.Module):
 
 
 class _PrivValueHead(nn.Module):
-    """Attention + mean + max masked pooling over `h_cv`/`h_mv` + log-size -> zero-init symlog scalar."""
+    """Attention + mean + max masked pooling over `h_cv`/`h_mv` + log-size -> FP32 symlog scalar."""
 
     def __init__(self, d_ch: int) -> None:
         super().__init__()
         d_h = max(32, d_ch // 2)
         self.cv_attn_q, self.mv_attn_q = nn.Linear(d_ch, 1), nn.Linear(d_ch, 1)
         self.mlp = nn.Sequential(nn.Linear(6 * d_ch + 2, d_ch), RMSNorm(d_ch), nn.SiLU(), nn.Linear(d_ch, d_h), RMSNorm(d_h), nn.SiLU(), nn.Linear(d_h, 1))
-        nn.init.zeros_(self.mlp[-1].weight)
-        nn.init.zeros_(self.mlp[-1].bias)
+        nn.init.orthogonal_(self.mlp[-1].weight, gain=1.0)
+        nn.init.constant_(self.mlp[-1].bias, -3.0)
 
     @staticmethod
     def _pool(h: torch.Tensor, mask: torch.Tensor, q_layer: nn.Linear) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -279,13 +279,15 @@ class _PrivValueHead(nn.Module):
         m_f = m_b.to(torch.float32)
         cnt = m_f.sum(dim=-1, keepdim=True)
         has, hf = (cnt > 0.5).to(torch.float32), h.float()
-        w = torch.softmax(q_layer(h)[..., 0].float().masked_fill(~m_b, -1e9), dim=-1) * m_f
+        w = torch.softmax(q_layer(hf)[..., 0].float().masked_fill(~m_b, -1e9), dim=-1) * m_f
         return (w[..., None] * hf).sum(dim=-2) * has, (hf * m_f[..., None]).sum(dim=-2) / cnt.clamp_min(1.0), hf.masked_fill(~m_b[..., None], -1e9).amax(dim=-2) * has, cnt.clamp_min(1.0)
 
     def forward(self, h_cv: torch.Tensor, h_mv: torch.Tensor, cv_mask: torch.Tensor, mv_mask: torch.Tensor) -> torch.Tensor:
-        ca, cm, cx, c_eff = self._pool(h_cv, cv_mask, self.cv_attn_q)
-        ma, mm, mx, m_eff = self._pool(h_mv, mv_mask, self.mv_attn_q)
-        return self.mlp(torch.cat((ca, cm, cx, ma, mm, mx, torch.log(c_eff / 12.0), torch.log(m_eff / 5.0)), dim=-1).to(h_cv.dtype))[..., 0].float()
+        with torch.amp.autocast(device_type=h_cv.device.type, enabled=False):
+            ca, cm, cx, c_eff = self._pool(h_cv, cv_mask, self.cv_attn_q)
+            ma, mm, mx, m_eff = self._pool(h_mv, mv_mask, self.mv_attn_q)
+            x = torch.cat((ca, cm, cx, ma, mm, mx, torch.log(c_eff / 12.0), torch.log(m_eff / 5.0)), dim=-1).float()
+            return self.mlp(x)[..., 0].float()
 
 
 # ==============================================================================
