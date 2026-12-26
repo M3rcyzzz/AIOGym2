@@ -76,6 +76,12 @@ This document codifies the non-negotiable north star, hard red lines, engineerin
      - **Cascaded PID Setpoints (`outer_pi_sp`)**: Check whether SP trajectories respect inner-loop dynamics, readback delay/stale windows, and write-authority handoffs without fighting or winding up the inner regulator.
      - **Multivariable Coordination & Fault Handling**: Check action sign correctness (including blind probing vs premature guessing), cooperative vs fighting MV pairs, slew-rate & headroom utilization, and clean reaction to frozen CVs, stuck MVs, or revoked authority.
    - **Insight-Driven Iteration**: Root-cause regressions and design architectural, Hflash, or RL improvements directly from concrete physical operating pathologies observed in valve/SP/MV traces — never blindly tweak hyperparameters against aggregate curves.
+
+9. **严禁在被证伪/已被替代的旧架构上消耗 G4 算力（Zero Sunk-Cost Burn on Superseded Architectures）**:
+   - **Scarce Flagship Capital**: Blackwell G4 compute (`CU/h` and the 24-hour VM runtime budget) is scarce flagship capital — treat every G4 hour strictly as a forward-looking investment, never a sunk cost to defend.
+   - **Immediate Cutover Once Superseded**: Once an architecture or paradigm has a verified structural bottleneck (e.g., proven by ablation or diagnostic probe) and a cleaner next-generation architecture is merged, tested, and smoke-verified (zero crashes, zero NaNs, zero leaks), **immediately stop the superseded G4 run (after ensuring its latest milestone checkpoint is backed up to `aio52-ts`) and switch G4 onto the new flagship architecture**.
+   - **Zero "Completeness" Burn & Mandatory Early Gates**: NEVER burn G4 hours finishing original step counts purely for "completeness" or "neat comparison curves" on a superseded model; pair every new flagship launch with early **Step 50 / Step 100 hard-stop verification gates**.
+
 ---
 
 ## 4. Governance & Public Communication

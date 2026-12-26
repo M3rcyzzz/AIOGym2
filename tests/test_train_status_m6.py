@@ -749,3 +749,136 @@ def test_m6_privileged_teacher_excluded_from_public_train_status(tmp_path):
     assert [r["name"] for r in cached_doc["colab:aio-m6-v4-g4-1"]["runs"]] == ["m6_flagship250m_v4_p2_aac_s6001"]
 
 
+def test_m61_selective_graph_canonical_labels():
+    """M.6.1 runs (`m61` name or `selective_graph=True`) format cleanly in EN/ZH without internal tags."""
+    # Exact flagship M.6.1 closed-loop oracle Phase 1 run (realistic config.json + top-level config + name-only)
+    full_cfg = {
+        "trainer": "m6_train",
+        "model_name": "AIO M.6.250M",
+        "params": 250_500_000,
+        "size": "flagship",
+        "seed": 6101,
+        "m6_cfg": {"size": "flagship", "selective_graph": True},
+        "train_cfg": {
+            "size": "flagship",
+            "selective_graph": True,
+            "stage": "phase1",
+            "phase1_teacher": "oracle",
+            "wired_closed_loop_oracle": True,
+            "include_siso": True,
+            "phase2_algo": "rloo",
+            "seed": 6101,
+        },
+    }
+    flat_cfg = {
+        "selective_graph": True,
+        "stage": "phase1",
+        "phase1_teacher": "oracle",
+        "wired_closed_loop_oracle": True,
+    }
+    exp_en = "AIO M.6.1.250M · Selective Null-Slot + Closed-Loop Oracle · seed 6101"
+    exp_zh = "AIO M.6.1.250M · 选择性空槽跨回路 + 闭环串级教师 · 种子 6101"
+
+    assert ts._is_m6_run("m6_flagship250m_m61_selective_wcl_s6101", config=full_cfg) is True
+    assert ts._is_m6_run("m61_flagship250m_s6101") is True
+
+    for run_name, kw, want_en, want_zh in (
+        ("m6_flagship250m_m61_selective_wcl_s6101", {"config": full_cfg}, exp_en, exp_zh),
+        ("m6_flagship250m_m61_selective_wcl_s6101", {"config": flat_cfg}, exp_en, exp_zh),
+        ("m6_flagship250m_m61_selective_wcl_s6101", {}, exp_en, exp_zh),
+        (
+            "m6_custom_run",
+            {
+                "cmd": [
+                    "python3", "scripts/train_m6.py",
+                    "--size", "flagship",
+                    "--selective-graph",
+                    "--stage", "phase1",
+                    "--phase1-teacher", "oracle",
+                    "--wired-closed-loop-oracle",
+                    "--seed", "6101",
+                ],
+            },
+            exp_en,
+            exp_zh,
+        ),
+        (
+            "m6_flagship250m_m61_selective_s6102",
+            {
+                "config": {
+                    "model_name": "AIO M.6.250M",
+                    "m6_cfg": {"selective_graph": True},
+                    "train_cfg": {
+                        "stage": "phase1",
+                        "phase1_teacher": "oracle",
+                        "wired_closed_loop_oracle": False,
+                        "include_siso": True,
+                        "seed": 6102,
+                    },
+                },
+            },
+            "AIO M.6.1.250M · Selective Null-Slot + SISO · seed 6102",
+            "AIO M.6.1.250M · 选择性空槽跨回路 + SISO · 种子 6102",
+        ),
+        (
+            "m6_flagship250m_m61_selective_s6103",
+            {
+                "config": {
+                    "model_name": "AIO M.6.250M",
+                    "m6_cfg": {"selective_graph": True},
+                    "train_cfg": {
+                        "stage": "phase1",
+                        "phase1_teacher": "oracle",
+                        "wired_closed_loop_oracle": False,
+                        "include_siso": False,
+                        "seed": 6103,
+                    },
+                },
+            },
+            "AIO M.6.1.250M · Selective Null-Slot · Phase 1 · seed 6103",
+            "AIO M.6.1.250M · 选择性空槽跨回路 · 一阶段 · 种子 6103",
+        ),
+        (
+            "m6_flagship250m_m61_omni_s6104",
+            {
+                "config": {
+                    "model_name": "AIO M.6.250M",
+                    "m6_cfg": {"selective_graph": True},
+                    "train_cfg": {
+                        "stage": "phase1",
+                        "phase1_teacher": "omniplan",
+                        "wired_closed_loop_oracle": False,
+                        "include_siso": True,
+                        "seed": 6104,
+                    },
+                },
+            },
+            "AIO M.6.1.250M · Selective Null-Slot · Phase 1 Distillation + SISO · seed 6104",
+            "AIO M.6.1.250M · 选择性空槽跨回路 · 一阶段蒸馏（含 SISO 覆盖） · 种子 6104",
+        ),
+        (
+            "m6_flagship250m_m61_p2_aac_s6105",
+            {
+                "config": {
+                    "model_name": "AIO M.6.1.250M",
+                    "m6_cfg": {"selective_graph": True},
+                    "train_cfg": {"stage": "phase2", "phase2_algo": "aac", "seed": 6105},
+                },
+            },
+            "AIO M.6.1.250M · Selective Null-Slot · Phase 2 Closed-Loop RL · seed 6105",
+            "AIO M.6.1.250M · 选择性空槽跨回路 · 二阶段闭环强化学习 · 种子 6105",
+        ),
+        (
+            "AIO-M.6.1.250M-s6106",
+            {},
+            "AIO M.6.1.250M · Selective Null-Slot · seed 6106",
+            "AIO M.6.1.250M · 选择性空槽跨回路 · 种子 6106",
+        ),
+    ):
+        en, zh = ts._parse_m6_label(run_name, **kw)
+        assert en == want_en, f"{run_name} {kw}: {en!r} != {want_en!r}"
+        assert zh == want_zh, f"{run_name} {kw}: {zh!r} != {want_zh!r}"
+        # Public labels must never leak internal codenames/tags
+        for bad in ("wcl", "m61", "omni", "priv_teacher", "aac", "rloo"):
+            assert bad not in en.lower()
+            assert bad not in zh.lower()
