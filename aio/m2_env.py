@@ -21,6 +21,7 @@ import torch
 import hflash
 from aio.dense_apc import symlog
 from aio.dense_v3_train import _shift_step_response
+from aio.wired_linear import compute_wired_port_trust_mask, linearize_wired_closed_loop_volterra
 from aio.nodiff_env import (
     ALLOWED_MECH_DEV,
     ALLOWED_MECH_TRAIN,
@@ -69,6 +70,7 @@ from hflash.core.types import (
 )
 from hflash.plants.prior import FAMILY_IDS
 from hflash.protocol.obs import PublicSpec, permute_action, unpermute_action
+from hflash.wiring import ROLE_OUTER_PI_SP, compute_write_point_geometry, init_wiring_state
 
 # Globally balanced Universal Pretrained APC mixture covering all 14 H-Flash physics families:
 # everyday industrial MIMO/SISO operation (~52%) + high-realism industrial pathologies (~48%,
@@ -617,13 +619,17 @@ def fast_step_responses_linear(
 
 @torch.no_grad()
 def _slice_sim_state_m2(st: SimState, idx: torch.Tensor) -> SimState:
-    """Slice `SimState` along batch axis 0 without mutating the original."""
+    """Slice `SimState` along batch axis 0 without mutating the original (preserving `wiring_state`)."""
     idx_d = idx.to(device=st.u.device, dtype=torch.long)
+    if hasattr(st, "select_units"):
+        return st.select_units(idx_d)
+    ws = getattr(st, "wiring_state", None)
     return SimState(
         **{
             f.name: (getattr(st, f.name)[idx_d].clone() if getattr(st, f.name) is not None else None)
             for f in dataclasses.fields(st)
-        }
+        },
+        wiring_state=(ws.select_units(idx_d) if (ws is not None and hasattr(ws, "select_units")) else ws),
     )
 
 
@@ -735,6 +741,7 @@ class AdaptiveCausalOracleM2:
         integ_l2: float = 0.012,
         fast_linear_kernels: bool = True,
         causal_cap_observability: bool = True,
+        wired_closed_loop: bool = False,
     ) -> None:
         self.horizon = int(horizon)
         self.aux_horizon = max(max(self.PROF_LAGS), int(aux_horizon))
@@ -752,6 +759,7 @@ class AdaptiveCausalOracleM2:
         self.integ_l2 = float(integ_l2)
         self.fast_linear_kernels = bool(fast_linear_kernels)
         self.causal_cap_observability = bool(causal_cap_observability)
+        self.wired_closed_loop = bool(wired_closed_loop)
 
         self._ex: Optional[ExactLinearNow] = None
         self._is_mech: bool = False
@@ -772,6 +780,11 @@ class AdaptiveCausalOracleM2:
         self._prev_cap_on: Optional[torch.Tensor] = None
         self._cap_seen_mask: Optional[torch.Tensor] = None
         self._prev_mm_mask: Optional[torch.Tensor] = None
+        self._wired_trusted_pub: Optional[torch.Tensor] = None
+        self._wired_pi_lin_pub: Optional[torch.Tensor] = None
+        self._wired_ycl_ok_pub: Optional[torch.Tensor] = None
+        self._prev_wired_pi_pre: Optional[torch.Tensor] = None
+        self._prev_wired_fault_sig: Optional[torch.Tensor] = None
         self._S_sh: Optional[torch.Tensor] = None
         self._Sdq_sh: Optional[torch.Tensor] = None
         self._yf: Optional[torch.Tensor] = None
@@ -822,6 +835,12 @@ class AdaptiveCausalOracleM2:
         self._cap_seen_mask = None
         self._prev_mm_mask = None
         ms_vec = torch.where(unstab_u, torch.full_like(ms_vec, float(self.unstable_move_suppression)), ms_vec)
+        if self.wired_closed_loop and batch.wiring_spec is not None:
+            has_outer_u = (
+                (batch.wiring_spec.role_id.to(dev) == ROLE_OUTER_PI_SP) & (batch.c["mvm"].to(dev) > 0.5)
+            ).any(dim=-1)
+            ms_outer = torch.full_like(ms_vec, float(self.nonlinear_move_suppression))
+            ms_vec = torch.where(has_outer_u & (~unstab_u), torch.maximum(ms_vec, ms_outer), ms_vec)
         self._is_nonlinear = bool(nl_u.any().item())
         self._eff_ms_vec = ms_vec
         self._eff_ms = float(ms_vec.max().item()) if B > 0 else float(self.move_suppression)
@@ -865,6 +884,11 @@ class AdaptiveCausalOracleM2:
         self._last_plan_k = -10**9
         self._sr_base_cache = None
         self._j_idx_cache = None
+        self._wired_trusted_pub = None
+        self._wired_pi_lin_pub = None
+        self._wired_ycl_ok_pub = None
+        self._prev_wired_pi_pre = None
+        self._prev_wired_fault_sig = None
 
     def _compute_calm_free(
         self, fz_use: ProcessBatch, state: SimState, k: int, P: int
@@ -876,6 +900,30 @@ class AdaptiveCausalOracleM2:
                 cap_pub = fz_use.cap.clone()
                 cap_pub.active = ann_act
                 fz_use = fz_use.with_cap(cap_pub)
+        if self.wired_closed_loop and fz_use.wiring_spec is not None:
+            dev_w = fz_use.device
+            w_sp = fz_use.wiring_spec
+            has_outer_u = ((w_sp.role_id.to(dev_w) == ROLE_OUTER_PI_SP) & (fz_use.c["mvm"].to(dev_w) > 0.5)).any(dim=-1)
+            ws_cur = getattr(state, "wiring_state", None)
+            if ws_cur is not None:
+                has_outer_u = has_outer_u | ws_cur.has_in_flight_mask.to(dev_w).any(dim=-1)
+            if bool(has_outer_u.all().item()):
+                return _calm_free_response_exact_steps(fz_use, state, k, P)
+            if bool(has_outer_u.any().item()):
+                idx_w = has_outer_u.nonzero().flatten()
+                idx_u = (~has_outer_u).nonzero().flatten()
+                y_w = _calm_free_response_exact_steps(fz_use.select_units(idx_w), _slice_sim_state_m2(state, idx_w), k, P)
+                y_u = self._compute_calm_free_unwired(fz_use.select_units(idx_u), _slice_sim_state_m2(state, idx_u), k, P)
+                out = torch.empty((fz_use.n, P, fz_use.ncv), dtype=y_w.dtype, device=y_w.device)
+                out[idx_w] = y_w
+                out[idx_u] = y_u.to(dtype=out.dtype, device=out.device)
+                return out
+        return self._compute_calm_free_unwired(fz_use, state, k, P)
+
+    def _compute_calm_free_unwired(
+        self, fz_use: ProcessBatch, state: SimState, k: int, P: int
+    ) -> torch.Tensor:
+        assert self._ex is not None
         if len(fz_use.mech_groups) > 0:
             is_full = (self._last_relin_k_vec is None) or (fz_use.n == int(self._last_relin_k_vec.shape[0]))
             if is_full:
@@ -918,12 +966,26 @@ class AdaptiveCausalOracleM2:
             if bool(nr_mask.any().item()):
                 no_readback_u = nr_mask
 
+        wired_track_all: Optional[torch.Tensor] = None
+        if self.wired_closed_loop and batch.wiring_spec is not None and state.wiring_state is not None:
+            w_sp = batch.wiring_spec
+            is_outer_w = (w_sp.role_id.to(dev) == ROLE_OUTER_PI_SP) & (batch.c["mvm"].to(dev) > 0.5)
+            has_dly_w = w_sp.delay_ticks.to(dev) > 0
+            wired_track_all = torch.where(
+                is_outer_w | has_dly_w,
+                state.wiring_state.last_sent_target.to(device=dev, dtype=state.xv.dtype),
+                state.xv,
+            )
+
         for bkt in self._bucket_free:
             idx_g: torch.Tensor = bkt["idx"]
             P: int = int(bkt["P"])
             Bg = int(idx_g.numel())
             yt_g = state.yt[idx_g]
-            if no_readback_u is not None:
+            if wired_track_all is not None:
+                can_calm_g = (~no_readback_u[idx_g]) if no_readback_u is not None else torch.ones(Bg, dtype=torch.bool, device=dev)
+                xv_g = wired_track_all[idx_g]
+            elif no_readback_u is not None:
                 nr_g = no_readback_u[idx_g]
                 can_calm_g = ~nr_g
                 xv_g = torch.where(nr_g[:, None], state.u[idx_g], state.xv[idx_g])
@@ -1277,6 +1339,20 @@ class AdaptiveCausalOracleM2:
         assert self._eff_relin_vec is not None and self._last_relin_k_vec is not None
         seg = batch.seg_at(k)
         first_lin = self._sr is None or self._last_seg is None
+        wired_mode = self.wired_closed_loop and (batch.wiring_spec is not None)
+        tr_pre_pub: Optional[torch.Tensor] = None
+        pi_pre_pub: Optional[torch.Tensor] = None
+        wired_topo_changed = torch.zeros(B, dtype=torch.bool, device=dev)
+        fault_sig_now: Optional[torch.Tensor] = None
+        if wired_mode:
+            tr_pre_pub, pi_pre_pub, _ = compute_wired_port_trust_mask(batch, state, k, Y_cl=None)
+            stk_now, sm_now = _active_actuator_faults_at(batch, k)
+            fault_sig_now = torch.cat((stk_now.to(torch.float32), sm_now.to(torch.float32)), dim=-1)
+            if (not first_lin) and self._prev_wired_pi_pre is not None and self._prev_wired_pi_pre.shape == pi_pre_pub.shape:
+                wired_topo_changed = (pi_pre_pub != self._prev_wired_pi_pre).any(dim=-1)
+                if self._prev_wired_fault_sig is not None and self._prev_wired_fault_sig.shape == fault_sig_now.shape:
+                    wired_topo_changed = wired_topo_changed | ((fault_sig_now - self._prev_wired_fault_sig).abs() > 1e-4).any(dim=-1)
+
         if first_lin:
             unit_seg_trig = torch.ones(B, dtype=torch.bool, device=dev)
             unit_need = torch.ones(B, dtype=torch.bool, device=dev)
@@ -1285,11 +1361,22 @@ class AdaptiveCausalOracleM2:
             unit_seg_changed = seg != self._last_seg
             unit_since = int(k) - self._last_relin_k_vec
             unit_seg_trig = unit_seg_changed & (unit_since >= 24)
-            unit_need = unit_seg_trig | (unit_since >= self._eff_relin_vec)
+            unit_need = unit_seg_trig | (unit_since >= self._eff_relin_vec) | wired_topo_changed
 
         need_any_relin = bool(unit_need.any().item())
         need_solver_init = build_solver and (self._solver is None)
         if not need_any_relin and not need_solver_init:
+            if wired_mode and tr_pre_pub is not None and pi_pre_pub is not None:
+                if self._wired_ycl_ok_pub is not None:
+                    w_sp = batch.wiring_spec
+                    assert w_sp is not None
+                    is_o_p = (w_sp.role_id.to(dev) == ROLE_OUTER_PI_SP) & (batch.c["mvm"].to(dev) > 0.5)
+                    is_o_pub = _permute_mv(is_o_p, batch.mv_perm, dim=1)
+                    self._wired_pi_lin_pub = pi_pre_pub & self._wired_ycl_ok_pub
+                    self._wired_trusted_pub = tr_pre_pub & ((~is_o_pub) | self._wired_ycl_ok_pub)
+                else:
+                    self._wired_pi_lin_pub = pi_pre_pub
+                    self._wired_trusted_pub = tr_pre_pub
             return fz, None
 
         fz_use = fz
@@ -1315,6 +1402,16 @@ class AdaptiveCausalOracleM2:
                     sr = step_responses(
                         fz_use, seg=0, k=0, horizon=sr_h_want, state=state, apply_public_perm=False
                     )
+                if wired_mode:
+                    sr, tr_pub, pi_pub = linearize_wired_closed_loop_volterra(
+                        fz_use, state, k, sr, apply_public_perm=False
+                    )
+                    self._wired_trusted_pub = tr_pub
+                    self._wired_pi_lin_pub = pi_pub
+                    assert pi_pre_pub is not None
+                    self._wired_ycl_ok_pub = pi_pub | (~pi_pre_pub)
+                    self._prev_wired_pi_pre = pi_pre_pub.clone()
+                    self._prev_wired_fault_sig = fault_sig_now.clone() if fault_sig_now is not None else None
                 self._sr = sr
                 self._eff_h_vec = eff_h_vec_now.clone()
                 self._eff_h = eff_h_max_now
@@ -1335,6 +1432,33 @@ class AdaptiveCausalOracleM2:
                     sr_sub = step_responses(
                         fz_sub, seg=0, k=0, horizon=sr_h_want, state=st_sub, apply_public_perm=False
                     )
+                if wired_mode:
+                    sr_sub, tr_sub, pi_sub = linearize_wired_closed_loop_volterra(
+                        fz_sub, st_sub, k, sr_sub, apply_public_perm=False
+                    )
+                    assert tr_pre_pub is not None and pi_pre_pub is not None
+                    ycl_sub = pi_sub | (~pi_pre_pub[idx_rel])
+                    if self._wired_ycl_ok_pub is None:
+                        self._wired_ycl_ok_pub = torch.ones_like(pi_pre_pub)
+                    self._wired_ycl_ok_pub = self._wired_ycl_ok_pub.clone()
+                    self._wired_ycl_ok_pub.index_copy_(0, idx_rel, ycl_sub)
+                    w_sp = batch.wiring_spec
+                    assert w_sp is not None
+                    is_o_p = (w_sp.role_id.to(dev) == ROLE_OUTER_PI_SP) & (batch.c["mvm"].to(dev) > 0.5)
+                    is_o_pub = _permute_mv(is_o_p, batch.mv_perm, dim=1)
+                    self._wired_pi_lin_pub = pi_pre_pub & self._wired_ycl_ok_pub
+                    self._wired_trusted_pub = tr_pre_pub & ((~is_o_pub) | self._wired_ycl_ok_pub)
+                    self._wired_trusted_pub.index_copy_(0, idx_rel, tr_sub)
+                    self._wired_pi_lin_pub.index_copy_(0, idx_rel, pi_sub)
+                    if self._prev_wired_pi_pre is None:
+                        self._prev_wired_pi_pre = pi_pre_pub.clone()
+                    else:
+                        self._prev_wired_pi_pre.index_copy_(0, idx_rel, pi_pre_pub[idx_rel])
+                    if fault_sig_now is not None:
+                        if self._prev_wired_fault_sig is None:
+                            self._prev_wired_fault_sig = fault_sig_now.clone()
+                        else:
+                            self._prev_wired_fault_sig.index_copy_(0, idx_rel, fault_sig_now[idx_rel])
                 self._sr = _scatter_step_response_model(self._sr, sr_sub, idx_rel)
                 self._eff_h_vec.index_copy_(0, idx_rel, eff_h_rel)
                 self._eff_h = int(self._eff_h_vec.max().item())
@@ -1348,14 +1472,16 @@ class AdaptiveCausalOracleM2:
             if first_lin:
                 self._plan_u = None
                 self._yf = None
-            elif bool(unit_seg_trig.any().item()) and self._last_plan_k_vec is not None:
-                # Only invalidate replan schedule for units whose segment changed!
+            elif bool((unit_seg_trig | wired_topo_changed).any().item()) and self._last_plan_k_vec is not None:
+                # Only invalidate replan schedule for units whose segment or inner-PI topology changed!
+                inval_u = unit_seg_trig | wired_topo_changed
                 self._last_plan_k_vec = torch.where(
-                    unit_seg_trig,
+                    inval_u,
                     torch.full_like(self._last_plan_k_vec, -10**9),
                     self._last_plan_k_vec,
                 )
-        seg_calm = None if first_lin else (unit_seg_trig if bool(unit_seg_trig.any().item()) else None)
+        calm_trig = unit_seg_trig | wired_topo_changed
+        seg_calm = None if first_lin else (calm_trig if bool(calm_trig.any().item()) else None)
         return fz_use, seg_calm
 
     @torch.no_grad()
@@ -1455,12 +1581,40 @@ class AdaptiveCausalOracleM2:
             if bool(cap_changed.any().item()):
                 unit_need_solve = unit_need_solve | cap_changed
         mm_pub_t = mv_mask_pub.to(device=dev, dtype=batch.dtype)
+        wired_mode = self.wired_closed_loop and (batch.wiring_spec is not None)
+        mm_pub_emit = mm_pub_t
+        if wired_mode:
+            _, _, disp_pub_b = compute_wired_port_trust_mask(batch, state, k, Y_cl=None)
+            tr_pub_b = (
+                self._wired_trusted_pub.to(device=dev, dtype=torch.bool)
+                if self._wired_trusted_pub is not None
+                else torch.ones((batch.n, batch.nmv), device=dev, dtype=torch.bool)
+            )
+            mm_pub_t = mm_pub_t * tr_pub_b.to(device=dev, dtype=batch.dtype)
+            mm_pub_emit = mm_pub_t * disp_pub_b.to(device=dev, dtype=batch.dtype)
         mm_plant_b = (unpermute_action(mm_pub_t, batch.mv_perm) if batch.mv_perm is not None else mm_pub_t) > 0.5
         if self._prev_mm_mask is not None and self._prev_mm_mask.shape == mm_plant_b.shape:
             mm_changed = (mm_plant_b != self._prev_mm_mask).any(dim=-1)
             if bool(mm_changed.any().item()):
                 unit_need_solve = unit_need_solve | mm_changed
         self._prev_mm_mask = mm_plant_b.clone()
+
+        wp_pos_now: Optional[torch.Tensor] = None
+        wp_slew_now: Optional[torch.Tensor] = None
+        is_outer_now: Optional[torch.Tensor] = None
+        if wired_mode:
+            w_sp = batch.wiring_spec
+            assert w_sp is not None
+            ws_now = state.wiring_state if state.wiring_state is not None else init_wiring_state(batch, state)
+            is_outer_now = (w_sp.role_id.to(dev) == ROLE_OUTER_PI_SP) & (batch.c["mvm"].to(dev) > 0.5)
+            wp_pos_now = torch.where(
+                is_outer_now,
+                ws_now.effective_sp.to(dev, state.u.dtype),
+                ws_now.drive_cmd.to(dev, state.u.dtype),
+            )
+            geom_now = compute_write_point_geometry(batch, k=k, dtype=state.u.dtype)
+            wp_slew_now = geom_now["wp_slew_nom_norm"].to(dev, state.u.dtype).clamp_min(1e-12)
+
         if bool(unit_need_solve.any().item()):
             fz = fz if fz is not None else batch.freeze_at(k)
             c = fz.c
@@ -1470,24 +1624,47 @@ class AdaptiveCausalOracleM2:
             tgt = state.target
             z_lo_rel = (t_task["lo"] - tgt) / scale_ref
             z_hi_rel = (t_task["hi"] - tgt) / scale_ref
-            slew = c["slew"].clamp_min(1e-12)
             stick_mv, slew_mult = _active_actuator_faults(fz)
-            ulo_eff = t_task["ulo"]
-            uhi_eff = t_task["uhi"]
-            if (
-                batch.cap is not None
-                and cap_vis_lo is not None
-                and cap_vis_hi is not None
-                and cap_pub_lo is not None
-                and cap_pub_hi is not None
-            ):
-                if bool(cap_vis_lo.any().item()) or bool(cap_vis_hi.any().item()):
-                    pub_cap = SimpleNamespace(cap_lo=cap_pub_lo, cap_hi=cap_pub_hi)
-                    ulo_eff, uhi_eff, _conflict = command_bounds(
-                        ulo_eff, uhi_eff, pub_cap, cap_vis_lo, cap_vis_hi
-                    )
-            u_lo_rel = (ulo_eff - state.u) / slew
-            u_hi_rel = (uhi_eff - state.u) / slew
+            if wired_mode:
+                assert wp_pos_now is not None and wp_slew_now is not None and is_outer_now is not None
+                geom_f = compute_write_point_geometry(fz, k=k, dtype=state.u.dtype)
+                ulo_eff = geom_f["wp_lo_norm"].to(dev, state.u.dtype)
+                uhi_eff = geom_f["wp_hi_norm"].to(dev, state.u.dtype)
+                if (
+                    batch.cap is not None
+                    and cap_vis_lo is not None
+                    and cap_vis_hi is not None
+                    and cap_pub_lo is not None
+                    and cap_pub_hi is not None
+                ):
+                    cv_lo_d = cap_vis_lo & (~is_outer_now)
+                    cv_hi_d = cap_vis_hi & (~is_outer_now)
+                    if bool(cv_lo_d.any().item()) or bool(cv_hi_d.any().item()):
+                        pub_cap = SimpleNamespace(cap_lo=cap_pub_lo, cap_hi=cap_pub_hi)
+                        ulo_eff, uhi_eff, _conflict = command_bounds(ulo_eff, uhi_eff, pub_cap, cv_lo_d, cv_hi_d)
+                slew = wp_slew_now
+                pos_ref = wp_pos_now
+                slew_scale_eff = torch.where(is_outer_now, torch.ones_like(slew_mult), slew_mult)
+            else:
+                slew = c["slew"].clamp_min(1e-12)
+                pos_ref = state.u
+                ulo_eff = t_task["ulo"]
+                uhi_eff = t_task["uhi"]
+                if (
+                    batch.cap is not None
+                    and cap_vis_lo is not None
+                    and cap_vis_hi is not None
+                    and cap_pub_lo is not None
+                    and cap_pub_hi is not None
+                ):
+                    if bool(cap_vis_lo.any().item()) or bool(cap_vis_hi.any().item()):
+                        pub_cap = SimpleNamespace(cap_lo=cap_pub_lo, cap_hi=cap_pub_hi)
+                        ulo_eff, uhi_eff, _conflict = command_bounds(
+                            ulo_eff, uhi_eff, pub_cap, cap_vis_lo, cap_vis_hi
+                        )
+                slew_scale_eff = slew_mult
+            u_lo_rel = (ulo_eff - pos_ref) / slew
+            u_hi_rel = (uhi_eff - pos_ref) / slew
             mvm_eff = c["mvm"] * (~stick_mv).to(fz.dtype) * mm_plant_b.to(fz.dtype)
 
             plan_new = torch.zeros((self._h_plan, batch.n, batch.nmv), dtype=state.u.dtype, device=dev)
@@ -1520,11 +1697,11 @@ class AdaptiveCausalOracleM2:
                     u_lo_rel=u_lo_rel[idx_s],
                     u_hi_rel=u_hi_rel[idx_s],
                     mv_mask=mvm_eff[idx_s],
-                    slew_scale=slew_mult[idx_s],
+                    slew_scale=slew_scale_eff[idx_s],
                     full_plan=True,
                 )
                 u_knots_g = torch.minimum(
-                    torch.maximum(state.u[idx_s, None, :] + X_g * slew[idx_s, None, :], ulo_eff[idx_s, None, :]),
+                    torch.maximum(pos_ref[idx_s, None, :] + X_g * slew[idx_s, None, :], ulo_eff[idx_s, None, :]),
                     uhi_eff[idx_s, None, :],
                 )
                 j_idx_g = self._solver_meta[s_i]["j_idx"]
@@ -1547,23 +1724,30 @@ class AdaptiveCausalOracleM2:
         max_off = self._plan_u.shape[0] - 1
         off_vec = (int(k) - self._last_plan_k_vec).clamp(0, max_off)
         c = batch.c
-        slew_eff = (c["slew"] * slew_mult).clamp_min(1e-12)
+        if wired_mode:
+            assert wp_pos_now is not None and wp_slew_now is not None
+            pos_emit = wp_pos_now
+            slew_eff = wp_slew_now
+        else:
+            pos_emit = state.u
+            slew_eff = (c["slew"] * slew_mult).clamp_min(1e-12)
         mvm_eff = c["mvm"] * (~stick_mv).to(batch.dtype) * mm_plant_b.to(batch.dtype)
 
         u_now = self._plan_u[off_vec, ar_b]
-        a_plant_0 = ((u_now - state.u) / slew_eff).clamp(-1.0, 1.0) * mvm_eff
+        a_plant_0 = ((u_now - pos_emit) / slew_eff).clamp(-1.0, 1.0) * mvm_eff
         a_pub_0 = permute_action(a_plant_0, batch.mv_perm) if batch.mv_perm is not None else a_plant_0
         s_dev = s_sign_pub.to(device=dev, dtype=torch.float32)
-        mm_dev = mv_mask_pub.to(device=dev, dtype=torch.float32)
+        mm_dev = mm_pub_emit.to(device=dev, dtype=torch.float32)
         a_can_0 = (a_pub_0.float() * s_dev * mm_dev).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
 
+        mm_plan_dev = mm_pub_t.to(device=dev, dtype=torch.float32)
         plan_list = []
         for df in self.PLAN_OFFSETS:
             idx_f = (off_vec + df).clamp_max(max_off)
             u_f = self._plan_u[idx_f, ar_b]
-            a_df = ((u_f - state.u) / (float(df) * slew_eff)).clamp(-1.0, 1.0) * mvm_eff
+            a_df = ((u_f - pos_emit) / (float(df) * slew_eff)).clamp(-1.0, 1.0) * mvm_eff
             a_df_pub = permute_action(a_df, batch.mv_perm) if batch.mv_perm is not None else a_df
-            plan_list.append((a_df_pub.float() * s_dev * mm_dev).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0))
+            plan_list.append((a_df_pub.float() * s_dev * mm_plan_dev).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0))
         a_plan_can = torch.stack(plan_list, dim=-1)  # (B, nmv, 5)
         return a_can_0, a_plan_can
 
