@@ -416,6 +416,7 @@ def _parse_m6_label(name, cmd=None, config=None):
     is_p1_siso = (not is_p2_aac) and (not is_p2_rloo) and (
         ('siso' in parts) or (include_siso and stage in ('', 'phase1'))
     )
+    is_p1_aux_siso = is_p1_siso and ('aux' in parts)
     en_bits = [base_en]
     zh_bits = [base_zh]
     if is_p2_aac:
@@ -424,6 +425,9 @@ def _parse_m6_label(name, cmd=None, config=None):
     elif is_p2_rloo:
         en_bits.append('Phase 2 Black-Box RL')
         zh_bits.append('二阶段纯黑盒强化学习')
+    elif is_p1_aux_siso:
+        en_bits.append('Phase 1 Distillation + SISO + Physics Aux')
+        zh_bits.append('一阶段蒸馏（SISO + 全量物理辅助监督）')
     elif is_p1_siso:
         en_bits.append('Phase 1 Distillation + SISO')
         zh_bits.append('一阶段蒸馏（含 SISO 覆盖）')

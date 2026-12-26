@@ -128,6 +128,14 @@ def test_m6_command_detection_cfg_get_and_canonical_labels():
     # Canonical `_parse_m6_label` across dir names, size presets, params, model_name, and CLI flags
     cases = [
         ("m6_flagship250m_s6001", {}, "AIO M.6.250M · seed 6001", "AIO M.6.250M · 种子 6001"),
+        ("m6_flagship250m_v6_omni_aux_siso_s6003", {}, "AIO M.6.250M · Phase 1 Distillation + SISO + Physics Aux · seed 6003", "AIO M.6.250M · 一阶段蒸馏（SISO + 全量物理辅助监督） · 种子 6003"),
+        ("m6_flagship250m_omni_aux_siso", {}, "AIO M.6.250M · Phase 1 Distillation + SISO + Physics Aux", "AIO M.6.250M · 一阶段蒸馏（SISO + 全量物理辅助监督）"),
+        (
+            "m6_flagship250m_v6_omni_aux_siso_s6003",
+            {"config": {"model_name": "AIO M.6.250M", "train_cfg": {"stage": "phase1", "include_siso": True, "phase2_algo": "rloo", "seed": 6003}}},
+            "AIO M.6.250M · Phase 1 Distillation + SISO + Physics Aux · seed 6003",
+            "AIO M.6.250M · 一阶段蒸馏（SISO + 全量物理辅助监督） · 种子 6003",
+        ),
         ("m6_flagship250m_v5_omni_siso_s6002", {}, "AIO M.6.250M · Phase 1 Distillation + SISO · seed 6002", "AIO M.6.250M · 一阶段蒸馏（含 SISO 覆盖） · 种子 6002"),
         ("m6_flagship250m_v5_omni_siso_s6001", {}, "AIO M.6.250M · Phase 1 Distillation + SISO · seed 6001", "AIO M.6.250M · 一阶段蒸馏（含 SISO 覆盖） · 种子 6001"),
         ("m6_flagship250m_omni_siso", {}, "AIO M.6.250M · Phase 1 Distillation + SISO", "AIO M.6.250M · 一阶段蒸馏（含 SISO 覆盖）"),
@@ -495,6 +503,9 @@ def test_m6_research_site_recognition_and_train_labels():
         return hits[0] if hits else None
 
     for run_name, exp_en, exp_zh in (
+        ("m6_flagship250m_v6_omni_aux_siso_s6003", "AIO M.6.250M · Phase 1 Distillation + SISO + Physics Aux", "AIO M.6.250M · 一阶段蒸馏（SISO + 全量物理辅助监督）"),
+        ("m6_flagship250m_v6_omni_aux_siso_s6001", "AIO M.6.250M · Phase 1 Distillation + SISO + Physics Aux", "AIO M.6.250M · 一阶段蒸馏（SISO + 全量物理辅助监督）"),
+        ("m6_flagship250m_omni_aux_siso_s6003", "AIO M.6.250M · Phase 1 Distillation + SISO + Physics Aux", "AIO M.6.250M · 一阶段蒸馏（SISO + 全量物理辅助监督）"),
         ("m6_flagship250m_v5_omni_siso_s6002", "AIO M.6.250M · Phase 1 Distillation + SISO", "AIO M.6.250M · 一阶段蒸馏（含 SISO 覆盖）"),
         ("m6_flagship250m_v5_omni_siso_s6001", "AIO M.6.250M · Phase 1 Distillation + SISO", "AIO M.6.250M · 一阶段蒸馏（含 SISO 覆盖）"),
         ("m6_flagship250m_omni_siso_s6002", "AIO M.6.250M · Phase 1 Distillation + SISO", "AIO M.6.250M · 一阶段蒸馏（含 SISO 覆盖）"),
