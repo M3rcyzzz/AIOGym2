@@ -87,6 +87,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--oracle-horizon", type=int, default=80)
     ap.add_argument("--use-work-order", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--use-mother-graph", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--include-siso", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--guard-mode", type=str, default="adaptive_fast", choices=("adaptive", "adaptive_fast", "static_guarded", "fixed"))
 
     # Phase 2
@@ -173,7 +174,8 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         update_micro_batch_48=int(args.update_micro_batch_48), recent_ring_size=int(args.recent_ring_size),
         aux_coef=float(_pick(args.aux_coef, 0.20, 0.20, flagship=fl)), oracle_replan_every=int(args.oracle_replan_every),
         oracle_horizon=int(args.oracle_horizon), use_work_order=bool(args.use_work_order),
-        use_mother_graph=bool(args.use_mother_graph), guard_mode=str(args.guard_mode),  # type: ignore[arg-type]
+        use_mother_graph=bool(args.use_mother_graph), include_siso=bool(args.include_siso),
+        guard_mode=str(args.guard_mode),  # type: ignore[arg-type]
         phase2_algo=str(args.phase2_algo),  # type: ignore[arg-type]
         phase2_gae_lambda=float(args.phase2_gae_lambda),
         phase2_critic_lr=float(args.phase2_critic_lr),
