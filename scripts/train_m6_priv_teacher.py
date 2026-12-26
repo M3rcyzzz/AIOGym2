@@ -290,6 +290,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ap.add_argument(fl, type=int, default=df)
     for fl, df in (("--bc-lr", 3e-4), ("--ppo-lr", 1e-4), ("--gamma", 0.995), ("--gae-lambda", 0.95), ("--kl-coef", 0.02), ("--value-coef", 0.5), ("--ent-coef", 1e-3), ("--ppo-clip", 0.15), ("--std-min", 0.04), ("--std-max", 0.15), ("--grad-clip", 1.0), ("--eval-n-scale", 0.5)):
         ap.add_argument(fl, type=float, default=df)
+    ap.add_argument("--include-siso", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--guard-mode", type=str, default="adaptive_fast")
     return ap
 
@@ -319,6 +320,7 @@ def train_priv_teacher(args: argparse.Namespace) -> dict[str, Any]:
         phase2_algo="aac", phase2_batch_units=int(args.batch_units), phase2_max_units_48=int(args.max_units_48),
         phase2_max_units_mech=int(args.max_units_mech), phase2_horizon=int(args.horizon),
         phase2_prefix_choices=tuple(sorted({0, min(32, int(args.horizon)), min(64, int(args.horizon))})),
+        include_siso=bool(getattr(args, "include_siso", True)),
         guard_mode=args.guard_mode,  # type: ignore[arg-type]
     )
     p1_tkt_cfg = m6_ref_cfg.to_phase1_ticket_config()

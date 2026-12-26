@@ -77,6 +77,7 @@ _P2_DOM_20 = ("hflash_linear",) * 9 + ("hflash_mech",) * 6 + ("hflash_comp",) * 
 _P2_DOM_NO_MO_20 = ("hflash_linear",) * 9 + ("hflash_mech",) * 8 + ("hflash_comp",) * 3
 _P2_PRIOR_20 = ("none",) * 9 + ("mixed",) * 5 + ("primary_only",) * 3 + ("full",) * 3
 _P2_SHAPE_20 = ("12x5",) * 10 + ("24x10",) * 4 + ("48x20",) * 6
+_P2_SHAPE_SISO_20 = ("1x1",) * 3 + ("1x1_dv",) * 2 + ("2x2",) * 2 + ("12x5",) * 5 + ("24x10",) * 3 + ("48x20",) * 5
 _P2_LIN_FAM = M5_LINEAR_FAMILIES + (
     "multi_fault_stress", "multi_fault_stress", "long_delay_rhp", "standard_v2",
     "boundary_park", "constraint_conflict_cascade", "safety_trip_unstable",
@@ -134,6 +135,7 @@ class M6TrainConfig:
     exec_noise_prob: float = 0.35
     use_work_order: bool = True
     use_mother_graph: bool = True
+    include_siso: bool = True
     guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast"
     ticket_hash_mode: Literal["full", "legacy_8b"] = "full"
 
@@ -270,7 +272,8 @@ class M6TrainConfig:
             max_batch_mech_heavy=int(self.max_batch_mech_heavy), max_batch_comp=int(self.max_batch_comp),
             max_batch_mother=int(self.max_batch_mother), episode_steps=int(self.episode_steps),
             max_prehistory=int(self.max_prehistory), use_work_order=bool(self.use_work_order),
-            use_mother_graph=bool(self.use_mother_graph), guard_mode=self.guard_mode,
+            use_mother_graph=bool(self.use_mother_graph), include_siso=bool(self.include_siso),
+            guard_mode=self.guard_mode,
             seed=int(self.seed), prioritize_long_cross=True,
             ticket_hash_mode=getattr(self, "ticket_hash_mode", "full"),
         )
@@ -533,7 +536,15 @@ def sample_phase2_ticket(p2_idx: int, cfg: M6TrainConfig) -> SearchTicket:
     t_id = 1_000_000 + int(p2_idx)  # disjoint from Phase 1 prefetcher keys
 
     if dom == "hflash_linear":
-        sh = str(_deck_pick(_P2_SHAPE_20, p2_idx, bs, "m6_p2_shape"))
+        use_siso = bool(getattr(cfg, "include_siso", True))
+        sh = str(
+            _deck_pick(
+                _P2_SHAPE_SISO_20 if use_siso else _P2_SHAPE_20,
+                p2_idx,
+                bs,
+                "m6_p2_shape_siso_v1" if use_siso else "m6_p2_shape",
+            )
+        )
         fam = str(_deck_pick(_P2_LIN_FAM, p2_idx, bs, "m6_p2_linfam"))
         quiet = (hq < 0.12) and (fam not in ("multi_fault_stress", "safety_trip_unstable", "grade_transition"))
         wired = bool(cfg.use_work_order) and (hw < (0.75 if fam == "multi_fault_stress" else 0.65))

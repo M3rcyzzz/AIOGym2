@@ -248,6 +248,10 @@ def _resolve_search_deps() -> None:
 # Multi-Domain Search Curriculum Constants (Zero Frozen-Eval Leakage!)
 # ==============================================================================
 _SEARCH_LINEAR_SHAPE_DIMS: dict[str, tuple[int, int, int, int]] = {
+    "1x1": (1, 1, 0, 0),
+    "1x1_dv": (1, 1, 1, 0),
+    "2x1": (2, 1, 1, 0),
+    "2x2": (2, 2, 1, 0),
     "12x5": (12, 5, 2, 2),
     "24x10": (24, 10, 4, 4),
     "48x20": (48, 20, 8, 8),
@@ -267,6 +271,18 @@ _SEARCH_DOMAIN_SLOTS_NO_MOTHER_100: tuple[str, ...] = (
 
 # 50% 12x5, 25% 24x10, 25% 48x20 so 12x5 normal/wired/fault/blind AND large MIMO all improve together
 _SEARCH_LINEAR_SHAPE_SLOTS_20: tuple[str, ...] = ("12x5",) * 10 + ("24x10",) * 5 + ("48x20",) * 5
+
+# SISO-enabled 20-slot linear schedule: 40% SISO/tiny-MIMO (25% pure 1x1 = 15% of ALL Phase 1 tickets),
+# while preserving 25% 12x5, 15% 24x10, and 20% 48x20.
+_SEARCH_LINEAR_SHAPE_SLOTS_SISO_20: tuple[str, ...] = (
+    ("1x1",) * 3
+    + ("1x1_dv",) * 2
+    + ("2x1",) * 1
+    + ("2x2",) * 2
+    + ("12x5",) * 5
+    + ("24x10",) * 3
+    + ("48x20",) * 4
+)
 
 # 35% full, 20% primary_only, 15% mixed, 30% blind (prior_mode="none")
 _SEARCH_PRIOR_SLOTS_20: tuple[str, ...] = (
@@ -332,6 +348,7 @@ class SearchDistillConfig:
     max_prehistory: int = 96
     use_work_order: bool = True
     use_mother_graph: bool = True
+    include_siso: bool = False
     guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast"
     env_workers: int = 0
     env_prefetch: int = 16
@@ -632,16 +649,23 @@ def _effective_long_stream_prob(tkt: SearchTicket, cfg: SearchDistillConfig) -> 
     return max(0.10, 0.45 * lsp)
 
 
-def _linear_shape_and_draw_index(dom_idx: int, base_seed: int, *, hash_fn: Optional[Callable[..., int]] = None) -> tuple[str, int]:
-    """Deterministically pick linear shape from `_SEARCH_LINEAR_SHAPE_SLOTS_20` and its O(1) per-shape draw index."""
-    n_slots = len(_SEARCH_LINEAR_SHAPE_SLOTS_20)
+def _linear_shape_and_draw_index(
+    dom_idx: int,
+    base_seed: int,
+    *,
+    hash_fn: Optional[Callable[..., int]] = None,
+    shape_slots: tuple[str, ...] = _SEARCH_LINEAR_SHAPE_SLOTS_20,
+    salt: str = "m5_search_lin_shape_v1",
+) -> tuple[str, int]:
+    """Deterministically pick linear shape from `shape_slots` and its O(1) per-shape draw index."""
+    n_slots = len(shape_slots)
     ep_s, pos_s = divmod(int(dom_idx), n_slots)
-    rng_s = random.Random((_mix_hash if hash_fn is None else hash_fn)(base_seed, ep_s, "m5_search_lin_shape_v1"))
+    rng_s = random.Random((_mix_hash if hash_fn is None else hash_fn)(base_seed, ep_s, salt))
     order_s = list(range(n_slots))
     rng_s.shuffle(order_s)
-    shape = str(_SEARCH_LINEAR_SHAPE_SLOTS_20[order_s[pos_s]])
-    quota_s = _SEARCH_LINEAR_SHAPE_SLOTS_20.count(shape)
-    prior_in_ep = sum(1 for idx_p in order_s[:pos_s] if _SEARCH_LINEAR_SHAPE_SLOTS_20[idx_p] == shape)
+    shape = str(shape_slots[order_s[pos_s]])
+    quota_s = shape_slots.count(shape)
+    prior_in_ep = sum(1 for idx_p in order_s[:pos_s] if shape_slots[idx_p] == shape)
     return shape, ep_s * quota_s + prior_in_ep
 
 
@@ -680,23 +704,42 @@ def sample_search_ticket(iter_idx: int, cfg: SearchDistillConfig) -> SearchTicke
     h_wired = _u64_float(hfn(base_seed, iter_idx, "m5_search_wired_v1"))
 
     if dom == "hflash_linear":
+        include_siso = bool(getattr(cfg, "include_siso", False))
+        shape_slots = _SEARCH_LINEAR_SHAPE_SLOTS_SISO_20 if include_siso else _SEARCH_LINEAR_SHAPE_SLOTS_20
+        shape_salt = "m5_search_lin_shape_siso_v1" if include_siso else "m5_search_lin_shape_v1"
         if bool(getattr(cfg, "prioritize_long_cross", False)):
-            shape, shape_draw_idx = _linear_shape_and_draw_index(dom_idx, base_seed, hash_fn=hfn)
+            shape, shape_draw_idx = _linear_shape_and_draw_index(
+                dom_idx, base_seed, hash_fn=hfn, shape_slots=shape_slots, salt=shape_salt
+            )
             dims = _SEARCH_LINEAR_SHAPE_DIMS[shape]
             family = str(_deck_pick(_SEARCH_LINEAR_FAMILY_DECK, shape_draw_idx, base_seed, f"m5_search_lin_fam_{shape}_v2", hash_fn=hfn))
             quiet = (h_quiet < 0.08) and (
                 family not in ("multi_fault_stress", "safety_trip_unstable", "grade_transition")
             )
-            wired_prob = 0.65 if family == "multi_fault_stress" else 0.50
+            if include_siso:
+                wired_prob = (
+                    0.65
+                    if family == "multi_fault_stress"
+                    else (0.50 if shape in ("1x1", "1x1_dv", "2x1", "2x2", "12x5") else 0.35)
+                )
+            else:
+                wired_prob = 0.65 if family == "multi_fault_stress" else 0.50
         else:
-            shape = str(_deck_pick(_SEARCH_LINEAR_SHAPE_SLOTS_20, dom_idx, base_seed, "m5_search_lin_shape_v1", hash_fn=hfn))
+            shape = str(_deck_pick(shape_slots, dom_idx, base_seed, shape_salt, hash_fn=hfn))
             dims = _SEARCH_LINEAR_SHAPE_DIMS[shape]
             family = str(_deck_pick(_SEARCH_LINEAR_FAMILY_DECK, dom_idx, base_seed, "m5_search_lin_fam_v1", hash_fn=hfn))
             quiet = (h_quiet < 0.08) and (
                 family not in ("multi_fault_stress", "safety_trip_unstable", "grade_transition")
             )
             # Mix wired & unwired cleanly so BOTH dev-linear-* (unwired) AND dev-wired-normal / dev-fault improve!
-            wired_prob = 0.65 if family == "multi_fault_stress" else (0.50 if shape == "12x5" else 0.35)
+            if include_siso:
+                wired_prob = (
+                    0.65
+                    if family == "multi_fault_stress"
+                    else (0.50 if shape in ("1x1", "1x1_dv", "2x1", "2x2", "12x5") else 0.35)
+                )
+            else:
+                wired_prob = 0.65 if family == "multi_fault_stress" else (0.50 if shape == "12x5" else 0.35)
         wired = bool(cfg.use_work_order) and (h_wired < wired_prob)
         if shape == "48x20":
             bsz = min(int(cfg.batch_size), int(cfg.max_batch_48))
@@ -1283,7 +1326,11 @@ def _init_search_coverage_ledger(cfg: SearchDistillConfig) -> dict[str, Any]:
         "mix_profile": cfg.mix_profile,
         "total_steps": 0,
         "domain_counts": {"hflash_linear": 0, "hflash_mech": 0, "hflash_comp": 0, "hflash_mother": 0},
-        "linear_shape_counts": {"12x5": 0, "24x10": 0, "48x20": 0},
+        "linear_shape_counts": (
+            {k: 0 for k in _SEARCH_LINEAR_SHAPE_DIMS}
+            if bool(getattr(cfg, "include_siso", False))
+            else {"12x5": 0, "24x10": 0, "48x20": 0}
+        ),
         "linear_family_counts": {f: 0 for f in M5_LINEAR_FAMILIES},
         "mech_plant_counts": {p: 0 for p in M5_TRAIN_MECH_PLANTS},
         "comp_combo_counts": {f"{f}:{z}z:{t}": 0 for (f, z, t) in M5_COMP_COMBOS},

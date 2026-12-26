@@ -2925,10 +2925,11 @@ def test_mix_hash_full_utf8_no_prefix_collision_and_legacy_replay(tmp_path: Path
     # 1. Zero 8-byte-prefix collisions on `_mix_hash` for all long shared-prefix tag groups
     tag_groups = (
         (
-            "m5_search_domain_v1", "m5_search_prior_v1", "m5_search_lin_shape_v1",
+            "m5_search_domain_v1", "m5_search_prior_v1", "m5_search_lin_shape_v1", "m5_search_lin_shape_siso_v1",
             "m5_search_cold_v1", "m5_search_prelen_v1", "m5_search_premode_v1",
             "m5_search_quiet_v1", "m5_search_wired_v1",
             "m5_search_lin_fam_12x5_v2", "m5_search_lin_fam_24x10_v2", "m5_search_lin_fam_48x20_v2",
+            "m5_search_lin_fam_1x1_v2", "m5_search_lin_fam_1x1_dv_v2", "m5_search_lin_fam_2x1_v2", "m5_search_lin_fam_2x2_v2",
             "m5_search_lin_fam_v1", "m5_search_mech_v1", "m5_search_mother_v1", "m5_search_comp_v1",
         ),
         ("m5_lin_builtin_sp_mode_v1", "m5_lin_builtin_sp_port_v1"),
@@ -2953,11 +2954,12 @@ def test_mix_hash_full_utf8_no_prefix_collision_and_legacy_replay(tmp_path: Path
     with pytest.raises(ValueError, match="ticket_hash_mode"):
         SearchDistillConfig(ticket_hash_mode="bogus")  # type: ignore[arg-type]
 
-    def _counts(mode: str, n: int) -> tuple[int, int, int, int, int]:
+    def _counts(mode: str, n: int, *, include_siso: bool = True) -> tuple[int, int, int, int, int]:
         tr = M6Trainer(
             M6TrainConfig(
-                size="small", out_dir=str(tmp_path / f"h_{mode}_{n}"), seed=6001, device="cpu", bf16=False,
+                size="small", out_dir=str(tmp_path / f"h_{mode}_{n}_{int(include_siso)}"), seed=6001, device="cpu", bf16=False,
                 eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+                include_siso=include_siso,
                 ticket_hash_mode=mode,  # type: ignore[arg-type]
             )
         )
@@ -2970,8 +2972,8 @@ def test_mix_hash_full_utf8_no_prefix_collision_and_legacy_replay(tmp_path: Path
             sum(1 for t in tkts if t.prior_mode == "none" and t.prehistory_steps == 0 and not t.use_work_order),
         )
 
-    assert _counts("legacy_8b", 120) == (34, 0, 17, 0, 0)
-    assert _counts("legacy_8b", 300) == (94, 0, 50, 0, 0)
+    assert _counts("legacy_8b", 120, include_siso=False) == (34, 0, 17, 0, 0)
+    assert _counts("legacy_8b", 300, include_siso=False) == (94, 0, 50, 0, 0)
     c120 = _counts("full", 120)
     c300 = _counts("full", 300)
     assert all(v > 0 for v in c120), f"Expected all 120-step full cross-counts > 0, got {c120}"
@@ -3582,6 +3584,245 @@ def test_phase2_anchor_fork_and_explore_window_end_to_end(
     assert "anc_beat=" not in out_def
     row_def = json.loads((tmp_path / "def_off" / "metrics.jsonl").read_text(encoding="utf-8").strip())
     assert row_def["anchor_beat_rate"] is None and row_def["anchor_any_beat_rate"] is None and row_def["anchor_op_cost"] is None
+
+
+# ==============================================================================
+# SISO (1x1 / 1x1_dv / 2x1 / 2x2) Training Coverage & Pure-DEV 1x1 Diagnostic
+# ==============================================================================
+def test_siso_ticket_coverage_rates_cli_and_m5_legacy_compat() -> None:
+    from aio.m5_search.engine import (
+        _SEARCH_LINEAR_SHAPE_DIMS,
+        _SEARCH_LINEAR_SHAPE_SLOTS_SISO_20,
+        sample_search_ticket,
+    )
+    from scripts.train_m6_priv_teacher import build_arg_parser as build_priv_arg_parser
+
+    # 1. Exact shape dims & slot table invariants
+    assert _SEARCH_LINEAR_SHAPE_DIMS["1x1"] == (1, 1, 0, 0)
+    assert _SEARCH_LINEAR_SHAPE_DIMS["1x1_dv"] == (1, 1, 1, 0)
+    assert _SEARCH_LINEAR_SHAPE_DIMS["2x1"] == (2, 1, 1, 0)
+    assert _SEARCH_LINEAR_SHAPE_DIMS["2x2"] == (2, 2, 1, 0)
+    assert len(_SEARCH_LINEAR_SHAPE_SLOTS_SISO_20) == 20
+    assert SearchDistillConfig().include_siso is False
+    assert M6TrainConfig().include_siso is True
+
+    # 2. CLI flags in scripts/train_m6.py and scripts/train_m6_priv_teacher.py
+    ap_m6 = build_arg_parser()
+    assert build_m6_train_config_from_args(ap_m6.parse_args([])).include_siso is True
+    assert build_m6_train_config_from_args(ap_m6.parse_args(["--no-include-siso"])).include_siso is False
+    assert build_m6_train_config_from_args(ap_m6.parse_args(["--include-siso"])).include_siso is True
+    ap_pt = build_priv_arg_parser()
+    assert ap_pt.parse_args([]).include_siso is True
+    assert ap_pt.parse_args(["--no-include-siso"]).include_siso is False
+
+    # 3. Phase 1 & Phase 2 rates over 500 tickets: include_siso=True vs False
+    n_draws = 500
+    siso_1x1 = {"1x1", "1x1_dv"}
+    siso_all = {"1x1", "1x1_dv", "2x1", "2x2"}
+
+    cfg_on = M6TrainConfig(seed=6501, include_siso=True, phase1_batch_size=48, phase2_batch_units=16)
+    cfg_off = M6TrainConfig(seed=6501, include_siso=False, phase1_batch_size=48, phase2_batch_units=16)
+    p1_cfg_on = cfg_on.to_phase1_ticket_config()
+    p1_cfg_off = cfg_off.to_phase1_ticket_config()
+    assert p1_cfg_on.include_siso is True and p1_cfg_off.include_siso is False
+
+    p1_on = [sample_search_ticket(i, p1_cfg_on) for i in range(n_draws)]
+    p1_off = [sample_search_ticket(i, p1_cfg_off) for i in range(n_draws)]
+    p1_1x1_rate = sum(1 for t in p1_on if t.domain == "hflash_linear" and t.shape in siso_1x1) / float(n_draws)
+    p1_siso_rate = sum(1 for t in p1_on if t.domain == "hflash_linear" and t.shape in siso_all) / float(n_draws)
+    assert 0.13 <= p1_1x1_rate <= 0.17, f"Expected ~15% Phase 1 pure 1x1 SISO, got {p1_1x1_rate:.3f}"
+    assert 0.22 <= p1_siso_rate <= 0.26, f"Expected ~24% Phase 1 SISO/tiny-MIMO, got {p1_siso_rate:.3f}"
+    assert sum(1 for t in p1_off if t.domain == "hflash_linear" and t.shape in siso_all) == 0
+    # Full batch_size on SISO/tiny-MIMO and preserved 24x10 / 48x20
+    assert all(t.batch_size == 48 for t in p1_on if t.domain == "hflash_linear" and t.shape in siso_all)
+    assert any(t.shape == "48x20" for t in p1_on) and any(t.shape == "24x10" for t in p1_on)
+
+    p2_on = [sample_phase2_ticket(i, cfg_on) for i in range(n_draws)]
+    p2_off = [sample_phase2_ticket(i, cfg_off) for i in range(n_draws)]
+    p2_1x1_rate = sum(1 for t in p2_on if t.domain == "hflash_linear" and t.shape in siso_1x1) / float(n_draws)
+    p2_siso_rate = sum(1 for t in p2_on if t.domain == "hflash_linear" and t.shape in siso_all) / float(n_draws)
+    assert 0.09 <= p2_1x1_rate <= 0.14, f"Expected ~11.3% Phase 2 pure 1x1 SISO, got {p2_1x1_rate:.3f}"
+    assert 0.13 <= p2_siso_rate <= 0.19, f"Expected ~15.8% Phase 2 SISO/tiny-MIMO, got {p2_siso_rate:.3f}"
+    assert sum(1 for t in p2_off if t.domain == "hflash_linear" and t.shape in siso_all) == 0
+    assert all(t.batch_size == 16 for t in p2_on if t.domain == "hflash_linear" and t.shape in siso_all)
+    assert any(t.shape == "48x20" for t in p2_on) and any(t.shape == "24x10" for t in p2_on)
+
+
+@pytest.mark.parametrize("shape_spec", [("1x1", (1, 1, 0, 0)), ("1x1_dv", (1, 1, 1, 0))])
+def test_siso_1x1_e2e_phase1_phase2_rloo_and_aac_wired_blind(
+    tmp_path: Path, shape_spec: tuple[str, tuple[int, int, int, int]]
+) -> None:
+    shape_name, dims = shape_spec
+
+    def _siso_tkt(idx: int, *, prior_mode: str, wired: bool, prehistory: int, batch_size: int = 2) -> SearchTicket:
+        return SearchTicket(
+            iter_idx=8000 + int(idx),
+            domain="hflash_linear",
+            domain_draw_idx=int(idx),
+            family=("multi_fault_stress" if wired else "standard_v2"),
+            shape=shape_name,
+            dims=dims,
+            comp_z=None,
+            comp_topology=None,
+            mother_topology=None,
+            prior_mode=prior_mode,  # type: ignore[arg-type]
+            prehistory_steps=int(prehistory),
+            prehistory_mode=("prbs" if prior_mode == "none" else "pi"),
+            quiet=False,
+            use_work_order=bool(wired),
+            batch_size=int(batch_size),
+            env_seed=25_000_000 + int(idx) * 31,
+            wo_seed=35_000_000 + int(idx) * 37,
+            search_seed=45_000_000 + int(idx) * 41,
+        )
+
+    # 1. Phase 1 collect + update on full unwired, full wired, and blind (crossing BLIND_START=40)
+    cfg_p1 = M6TrainConfig(
+        size="small", out_dir=str(tmp_path / f"p1_{shape_name}"), seed=6511, device="cpu", bf16=False, grad_ckpt=False,
+        stage="phase1", phase1_iters=3, phase1_batch_size=2, episode_steps=12, max_prehistory=40,
+        updates_per_iter=1, update_micro_batch=2, oracle_horizon=24, oracle_replan_every=4,
+        eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+    )
+    p1_cases = [
+        ("full", False, 4),
+        ("full", True, 4),
+        ("none", False, 36),  # k_sim 36..47 crosses BLIND_START=40 -> non-zero action_mask & aux
+    ]
+    for ci, (pm, wired, pre) in enumerate(p1_cases):
+        tr1 = M6Trainer(
+            cfg_p1,
+            ticket_sampler=lambda i, _c, _pm=pm, _w=wired, _pre=pre, _ci=ci: _siso_tkt(
+                _ci * 10 + i, prior_mode=_pm, wired=_w, prehistory=_pre, batch_size=2
+            ),
+        )
+        traj, cs1 = tr1.phase1_collect(1, p_student=0.5)
+        assert int(traj["cv_feat"].shape[2]) == dims[0]
+        assert int(traj["mv_feat"].shape[2]) == dims[1]
+        assert math.isfinite(cs1["op_cost"])
+        tr1.recent_ring.append(traj)
+        us1 = tr1.phase1_update(lr_now=3e-4)
+        assert math.isfinite(us1["loss_total"]) and math.isfinite(us1["loss_pi"]) and math.isfinite(us1["loss_aux"])
+        assert math.isfinite(us1["grad_norm"]) and us1["grad_norm"] > 0.0
+
+    # 2. Phase 2 RLOO collect + update (full wired & blind unwired)
+    for ci, (pm, wired) in enumerate((("full", True), ("none", False))):
+        cfg_rloo = M6TrainConfig(
+            size="small", out_dir=str(tmp_path / f"rloo_{shape_name}_{ci}"), seed=6521 + ci, device="cpu", bf16=False,
+            grad_ckpt=False, stage="phase2", phase1_iters=0, phase2_algo="rloo", phase2_iters=1, phase2_groups=2,
+            phase2_batch_units=2, phase2_horizon=10, phase2_ppo_epochs=1, phase2_prefix_choices=(4,),
+            eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+        )
+        tr_r = M6Trainer(
+            cfg_rloo,
+            phase2_ticket_sampler=lambda i, _c, _pm=pm, _w=wired, _ci=ci: _siso_tkt(
+                100 + _ci * 10 + i, prior_mode=_pm, wired=_w, prehistory=4, batch_size=2
+            ),
+        )
+        ro_r, cs_r = tr_r.phase2_collect(0)
+        assert math.isfinite(cs_r["op_cost"])
+        us_r = tr_r.phase2_update(ro_r, lr_now=2e-4)
+        assert math.isfinite(us_r["loss_total"]) and math.isfinite(us_r["loss_ppo"])
+        assert math.isfinite(us_r["grad_norm"]) and us_r["grad_norm"] > 0.0
+
+    # 3. Phase 2 AAC collect + update (full wired & blind unwired, critic_warmup=0 -> both critic & actor get grads!)
+    for ci, (pm, wired) in enumerate((("full", True), ("none", False))):
+        cfg_aac = M6TrainConfig(
+            size="small", out_dir=str(tmp_path / f"aac_{shape_name}_{ci}"), seed=6531 + ci, device="cpu", bf16=False,
+            grad_ckpt=False, stage="phase2", phase1_iters=0, phase2_algo="aac", phase2_iters=1, phase2_groups=1,
+            phase2_batch_units=2, phase2_horizon=10, phase2_ppo_epochs=1, phase2_prefix_choices=(4,),
+            phase2_critic_warmup=0, phase2_critic_epochs=1, phase2_critic_d=64, phase2_critic_layers=1,
+            eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+        )
+        tr_a = M6Trainer(
+            cfg_aac,
+            phase2_ticket_sampler=lambda i, _c, _pm=pm, _w=wired, _ci=ci: _siso_tkt(
+                200 + _ci * 10 + i, prior_mode=_pm, wired=_w, prehistory=4, batch_size=2
+            ),
+        )
+        ro_a, cs_a = tr_a.phase2_collect_aac(0)
+        assert math.isfinite(cs_a["op_cost"])
+        us_a = tr_a.phase2_update_aac(ro_a, lr_now=2e-4, p2_idx=0)
+        assert us_a["critic_warmup"] is False
+        assert math.isfinite(us_a["loss_total"]) and math.isfinite(us_a["value_loss"])
+        assert math.isfinite(us_a["critic_grad_norm"]) and us_a["critic_grad_norm"] > 0.0
+        assert math.isfinite(us_a["grad_norm"]) and us_a["grad_norm"] > 0.0
+
+    # 4. Route 2 M6PrivTeacher Stage A & Stage B forward/collect on pure 1x1 / 1x1_dv
+    from aio.m6.privileged import M6PrivConfig, M6PrivTeacher
+    from scripts.train_m6_priv_teacher import (
+        _collect_stage_a,
+        _collect_stage_b,
+        build_arg_parser as build_priv_arg_parser,
+    )
+
+    t_args = build_priv_arg_parser().parse_args([
+        "--device", "cpu", "--no-bf16", "--bc-episode-steps", "8", "--horizon", "8",
+        "--oracle-horizon", "16", "--oracle-replan-every", "4",
+    ])
+    t_net = M6PrivTeacher(M6PrivConfig(d_ch=64, d_edge=32, n_layers=1, n_heads=4, d_z=32, d_z_edge=16))
+    t_a, cs_ta = _collect_stage_a(
+        t_net, _siso_tkt(301, prior_mode="full", wired=True, prehistory=4, batch_size=2),
+        step_idx=1, p_student=0.5, args=t_args, dev=torch.device("cpu"), ac_type="cpu", use_bf16=False, prefetcher=None,
+    )
+    assert math.isfinite(cs_ta["op_cost"]) and int(t_a["cv_feat"].shape[2]) == dims[0]
+    t_b, cs_tb = _collect_stage_b(
+        t_net, _siso_tkt(302, prior_mode="none", wired=False, prehistory=4, batch_size=2),
+        p2_idx=0, args=t_args, dev=torch.device("cpu"), ac_type="cpu", use_bf16=False, prefetcher=None,
+    )
+    assert math.isfinite(cs_tb["op_cost"]) and int(t_b["cv_feat"].shape[2]) == dims[0]
+
+
+def test_eval_siso_dev_smoke_m6_m2_hold_and_priv_reject(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from aio.m2_net import AIOM2Net, save_aio_m2_ckpt
+    from aio.m6.model import save_deploy_checkpoint
+    from aio.m6.privileged import M6PrivConfig, M6PrivTeacher, save_priv_teacher_checkpoint
+    from scripts.eval_siso_dev import SISO_DEV_CATEGORIES, main as siso_main
+
+    # 1. Tiny M6Policy deploy checkpoint CLI smoke (`--steps 32 --n-per-cat 1 --json-out`)
+    torch.manual_seed(6551)
+    m6_ckpt = tmp_path / "tiny_m6_actor.pt"
+    m6_json = tmp_path / "m6_siso.json"
+    save_deploy_checkpoint(M6Policy(M6Config(size="small")).eval(), m6_ckpt, checkpoint_step=1)
+
+    rc = siso_main(["--ckpt", str(m6_ckpt), "--steps", "32", "--n-per-cat", "1", "--device", "cpu", "--json-out", str(m6_json)])
+    assert rc == 0
+    stdout_m6 = capsys.readouterr().out
+    assert "Unified 0-100 Ruler" in stdout_m6 and "OVERALL" in stdout_m6
+    rep = json.loads(m6_json.read_text(encoding="utf-8"))
+    json.dumps(rep, allow_nan=False)
+    assert rep["pure_dev_only"] is True and rep["frozen_eval_touched"] is False
+    assert rep["suite"] == "dev-siso-1x1"
+    assert rep["config"]["seed_range"] == [991000, 991014]
+    assert -100.0 <= float(rep["bench_score"]) <= 120.0
+    assert 0.0 <= float(rep["safe_pct"]) <= 100.0
+    assert set(rep["categories"].keys()) == {c.name for c in SISO_DEV_CATEGORIES}
+    for cr in rep["categories"].values():
+        assert -100.0 <= float(cr["bench_score"]) <= 120.0
+        assert 0.0 <= float(cr["safe_pct"]) <= 100.0
+
+    # 2. Hold baseline scores exact 0.00/100
+    hold_json = tmp_path / "hold_siso.json"
+    assert siso_main(["--hold", "--steps", "16", "--n-per-cat", "1", "--device", "cpu", "--quiet", "--json-out", str(hold_json)]) == 0
+    rep_h = json.loads(hold_json.read_text(encoding="utf-8"))
+    assert rep_h["bench_score"] == pytest.approx(0.0, abs=1e-6)
+    assert 0.0 <= float(rep_h["safe_pct"]) <= 100.0
+
+    # 3. Tiny AIO M.2 OmniPlan checkpoint loads and evaluates cleanly via auto-detection
+    m2_ckpt = tmp_path / "tiny_m2_omniplan.pt"
+    m2_json = tmp_path / "m2_siso.json"
+    m2_net = AIOM2Net(d=32, n_heads=2, n_layers=1, n_plan_iters=1, max_lag=16)
+    save_aio_m2_ckpt(str(m2_ckpt), m2_net)
+    assert siso_main(["--ckpt", str(m2_ckpt), "--steps", "16", "--n-per-cat", "1", "--device", "cpu", "--quiet", "--json-out", str(m2_json)]) == 0
+    rep_m2 = json.loads(m2_json.read_text(encoding="utf-8"))
+    assert rep_m2["controller"]["type"] == "m2"
+    assert -100.0 <= float(rep_m2["bench_score"]) <= 120.0
+
+    # 4. Training-only M6PrivTeacher checkpoint MUST be rejected!
+    priv_ckpt = tmp_path / "priv_teacher.pt"
+    save_priv_teacher_checkpoint(M6PrivTeacher(M6PrivConfig(d_ch=64, d_edge=32, n_layers=1, n_heads=4)), priv_ckpt, step=1)
+    with pytest.raises(ValueError, match="privileged"):
+        siso_main(["--ckpt", str(priv_ckpt), "--steps", "16", "--n-per-cat", "1", "--device", "cpu", "--quiet"])
+
 
 
 
