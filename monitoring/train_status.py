@@ -362,8 +362,16 @@ def _parse_m6_label(name, cmd=None, config=None):
         base_en = 'AIO M.6'
         base_zh = 'AIO M.6'
 
+    is_p2_rloo = (
+        ('rloo' in parts)
+        or ('p2' in parts and any(p in parts for p in ('rl', 'rloo', 'ppo', 'fork')))
+        or (str(_cfg_get(cfg, 'rl_mode') or '').strip().lower() == 'rloo')
+    )
     en_bits = [base_en]
     zh_bits = [base_zh]
+    if is_p2_rloo:
+        en_bits.append('Phase 2 Black-Box RL')
+        zh_bits.append('二阶段纯黑盒强化学习')
     if seed is not None:
         en_bits.append(f'seed {seed}')
         zh_bits.append(f'种子 {seed}')
