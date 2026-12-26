@@ -52,6 +52,7 @@ from aio.m6.trainer import (
     phase2_ema_tau,
     phase2_teacher_weight,
     resolve_micro_batch,
+    resolve_phase2_fork_shift,
     resolve_phase2_tail_horizon,
     sample_phase2_ticket,
     should_use_grad_ckpt,
@@ -2236,7 +2237,8 @@ def test_phase2_amp_burst_zero_invariance_and_hflash_e2e(
     monkeypatch.setattr(m6_tr, "_squashed_gaussian_log_prob", _spy_lp)
     tr_chk.phase2_update(ro_b, lr_now=0.0)
     monkeypatch.setattr(m6_tr, "_squashed_gaussian_log_prob", orig_lp)
-    lp_new_all = (torch.cat(lp_chunks, dim=0) * ro_b["act_mask"].float()).sum(dim=-1)
+    am_b = ro_b["act_mask"].float()
+    lp_new_all = (torch.cat(lp_chunks, dim=0) * am_b).sum(dim=-1) / am_b.sum(dim=-1).clamp_min(1.0)
     assert float((lp_new_all - ro_b["lp_old"]).abs().max().item()) < 1e-5
 
     us_b = tr_b.phase2_update(ro_b, lr_now=2e-5)
@@ -2306,7 +2308,7 @@ def test_phase2_amp_burst_conditional_logp_eliminates_cross_actuator_sign_flip(
         cost = 2.0 - u[:, 0].tanh() + 0.25 * u[:, 1].tanh()
         alive = torch.ones((bg, 1), dtype=torch.bool)
         _, adv = _compute_rloo_returns_and_advantages(cost[:, None], alive, G, 0.99)
-        lp_old = orig_lp(u, mu_lp, sig_lp).sum(-1, keepdim=True)
+        lp_old = orig_lp(u, mu_lp, sig_lp).mean(-1, keepdim=True)
         roll: dict[str, Any] = {k: torch.zeros((bg, 1, M)) for k in m6_tr._SEQ_KEYS}
         roll.update(
             B_u=B, G=G, k0=0, prefix=None, u_raw=u[:, None], lp_old=lp_old,
@@ -2317,7 +2319,7 @@ def test_phase2_amp_burst_conditional_logp_eliminates_cross_actuator_sign_flip(
 
         # Direct conditional autograd reference on identical samples & advantages
         m_ref = policy.means.detach().clone().requires_grad_(True)
-        lp_ref = orig_lp(u, m_ref + sig * c * burst, sig * burst_s).sum(-1)
+        lp_ref = orig_lp(u, m_ref + sig * c * burst, sig * burst_s).mean(-1)
         ref_ascent = torch.autograd.grad(((lp_ref - lp_ref.detach()).exp() * adv[:, 0]).mean(), m_ref)[0].tolist()
 
         # Spy on epoch-0 lp_new inside M6Trainer.phase2_update to verify exact ratio == 1.0
@@ -2337,7 +2339,7 @@ def test_phase2_amp_burst_conditional_logp_eliminates_cross_actuator_sign_flip(
             monkeypatch.setattr(m6_tr, "_squashed_gaussian_log_prob", orig_lp)
             h.remove()
 
-        lp_new = torch.cat(lp_seen, dim=0).sum(dim=-1)
+        lp_new = torch.cat(lp_seen, dim=0).mean(dim=-1)
         assert float((lp_new - lp_old).abs().max().item()) < 1e-6, f"Epoch-0 ratio!=1 for c={c}"
         ascent = torch.stack(grads).sum(dim=0).tolist()
         assert ascent[0] > 0.0 and ascent[1] < 0.0, f"Cross-actuator sign flip at c={c}: ascent={ascent}"
@@ -2387,7 +2389,7 @@ def test_phase2_amp_burst_conditional_logp_eliminates_cross_actuator_sign_flip(
     u_m = torch.randn((b_small, T, 3), generator=gen_m) * 0.1 + mu_m
     alive_m = torch.ones((b_small, T), dtype=torch.bool)
     adv_m = torch.randn((b_small, T), generator=gen_m)
-    lp_uncond = orig_lp(u_m, mu_m, sig_m).sum(dim=-1)
+    lp_uncond = orig_lp(u_m, mu_m, sig_m).mean(dim=-1)
     roll_uncond: dict[str, Any] = {k: torch.zeros((b_small, T, 3)) for k in m6_tr._SEQ_KEYS}
     roll_uncond.update(
         B_u=b_small // 4, G=4, k0=0, prefix=None, u_raw=u_m, lp_old=lp_uncond,
@@ -2991,6 +2993,275 @@ def test_mix_hash_full_utf8_no_prefix_collision_and_legacy_replay(tmp_path: Path
     torch.save(ck, tr_res.last_ckpt_path)
     tr_res.load_checkpoint(tr_res.last_ckpt_path)
     assert tr_res.completed_step == 1 and tr_res._sample_phase1_ticket(0) == tr_res._sample_phase1_ticket(0)
+
+
+# ==============================================================================
+# 16. Per-Port Normalized PPO Log-Prob & Optional Late-Fork Shift (#591 #89)
+# ==============================================================================
+def test_phase2_per_port_logprob_scale_invariance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Per-port normalized PPO log-prob gives exact step-0 ratio=1 and M=5 vs M=20 plant-size invariance."""
+    from types import SimpleNamespace
+    import aio.m6.trainer as m6_tr
+
+    orig_lp = m6_tr._squashed_gaussian_log_prob
+
+    # 1. Exact step-0 `lp_old == lp_n` (ratio == 1.0) on real wired Hflash Phase 2 collect + update
+    B_u, G, k0, H = 2, 2, 8, 12
+    tkt = _fast_linear_ticket(89_001, prior_mode="mixed", use_work_order=True, prehistory_steps=k0, batch_size=B_u)
+    cfg = M6TrainConfig(
+        size="small", out_dir=str(tmp_path / "p2_perport"), seed=6189, device="cpu", bf16=False,
+        stage="phase2", phase1_iters=0, phase2_iters=1, phase2_groups=G, phase2_batch_units=B_u,
+        phase2_horizon=H, phase2_ppo_epochs=1, phase2_prefix_choices=(k0,),
+        eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+    )
+    tr = M6Trainer(cfg, phase2_ticket_sampler=lambda _i, _c: tkt)
+    ro, _ = tr.phase2_collect(0)
+
+    lp_raw_chunks: list[torch.Tensor] = []
+
+    def _spy_lp(u_r: torch.Tensor, mu: torch.Tensor, sig: torch.Tensor) -> torch.Tensor:
+        out = orig_lp(u_r, mu, sig)
+        lp_raw_chunks.append(out.detach().clone())
+        return out
+
+    monkeypatch.setattr(m6_tr, "_squashed_gaussian_log_prob", _spy_lp)
+    try:
+        us0 = tr.phase2_update(ro, lr_now=0.0)
+    finally:
+        monkeypatch.setattr(m6_tr, "_squashed_gaussian_log_prob", orig_lp)
+
+    am_f = ro["act_mask"].float()
+    lp_n = (torch.cat(lp_raw_chunks, dim=0) * am_f).sum(dim=-1) / am_f.sum(dim=-1).clamp_min(1.0)
+    assert float((lp_n - ro["lp_old"]).abs().max().item()) < 1e-5
+    assert float((torch.exp(lp_n - ro["lp_old"]) - 1.0).abs().max().item()) < 1e-5
+    assert us0["kl_ema"] == pytest.approx(0.0, abs=1e-6)
+
+    # 2. Exact M=5 vs M=20 duplicated-port invariance of `lp_n - lp_o`, `loss_ppo`, `kl_ema`, and PPO:KL grad ratio
+    class _PortPolicy(torch.nn.Module):
+        def __init__(self, init_mu: torch.Tensor) -> None:
+            super().__init__()
+            self.mu = torch.nn.Parameter(init_mu.clone())
+
+        def forward_seq(self, cv: torch.Tensor, *args: Any, **kwargs: Any) -> dict[str, torch.Tensor]:
+            x = self.mu[None, None, :].expand(cv.shape[0], cv.shape[1], self.mu.shape[0])
+            return {"mu_phys": x, "log_std_phys": torch.full_like(x, m6_tr.LOG_STD_INIT_BIAS)}
+
+    gen = torch.Generator(device="cpu").manual_seed(8905)
+    bg, T, M_base = 8, 6, 5
+    mu_old_5 = torch.tensor([0.30, -0.25, 0.15, -0.40, 0.20], dtype=torch.float32)
+    mu_cur_5 = mu_old_5 + torch.tensor([0.04, -0.03, 0.02, 0.05, -0.04], dtype=torch.float32)
+    mu_anc_5 = mu_old_5 - torch.tensor([0.02, 0.03, -0.01, 0.02, 0.03], dtype=torch.float32)
+    sig_5 = m6_tr._phase2_std(torch.full((M_base,), m6_tr.LOG_STD_INIT_BIAS), 0.04, 0.15)
+    u_5 = (mu_old_5[None, None, :] + sig_5[None, None, :] * torch.randn((bg, T, M_base), generator=gen)).clamp(-6.0, 6.0)
+    # Include both partial write-window ticks and a zero-active-port tick!
+    am_5 = torch.ones((bg, T, M_base), dtype=torch.bool)
+    am_5[:, 1, 2:] = False
+    am_5[:, 3, :] = False
+    alive_5 = torch.ones((bg, T), dtype=torch.bool)
+    adv_5 = torch.randn((bg, T), generator=gen)
+
+    def _eval_rep(k_rep: int) -> dict[str, Any]:
+        M = M_base * k_rep
+        mu_old = mu_old_5.repeat(k_rep)
+        mu_cur = mu_cur_5.repeat(k_rep)
+        mu_anc = mu_anc_5.repeat(k_rep)
+        sig_old = sig_5.repeat(k_rep)
+        u_r = u_5.repeat(1, 1, k_rep)
+        am = am_5.repeat(1, 1, k_rep)
+        am_fl = am.float()
+        lp_o = (orig_lp(u_r, mu_old[None, None, :], sig_old[None, None, :]) * am_fl).sum(dim=-1) / am_fl.sum(dim=-1).clamp_min(1.0)
+        assert torch.all(lp_o[:, 3] == 0.0), "Zero-active-port tick must yield lp_old == 0.0"
+
+        def _run_grad(kl_coef: float, adv_scale: float) -> tuple[dict[str, Any], torch.Tensor, torch.Tensor]:
+            pol = _PortPolicy(mu_cur)
+            anc = _PortPolicy(mu_anc)
+            ema = _PortPolicy(mu_cur)
+            cfg_r = M6TrainConfig(
+                phase2_kl_coef=kl_coef, phase2_ent_coef=0.0, phase2_ppo_epochs=1,
+                phase2_std_min=0.04, phase2_std_max=0.15, update_micro_batch=bg, update_mem_budget_units=0,
+            )
+            runner = SimpleNamespace(
+                cfg=cfg_r, device=torch.device("cpu"), ac_type="cpu", use_bf16=False, m6_cfg=None,
+                anchor_policy=anc, ema_policy=ema, policy=pol,
+                optimizer=torch.optim.SGD(pol.parameters(), lr=0.0), aux_heads=None, _forward_seq_fn=pol.forward_seq,
+            )
+            roll: dict[str, Any] = {k: torch.zeros((bg, T, M)) for k in m6_tr._SEQ_KEYS}
+            roll.update(B_u=bg // 2, G=2, k0=0, prefix=None, u_raw=u_r, lp_old=lp_o, act_mask=am, alive_pre=alive_5, adv=adv_5 * adv_scale)
+            lp_cap: list[torch.Tensor] = []
+            g_cap: list[torch.Tensor] = []
+            h = pol.mu.register_hook(lambda grad: g_cap.append(grad.detach().clone()))
+            monkeypatch.setattr(m6_tr, "_squashed_gaussian_log_prob", lambda a, b, c: (lp_cap.append(orig_lp(a, b, c).detach()), orig_lp(a, b, c))[1])
+            try:
+                res = M6Trainer.phase2_update(runner, roll, lr_now=0.0)  # type: ignore[arg-type]
+            finally:
+                monkeypatch.setattr(m6_tr, "_squashed_gaussian_log_prob", orig_lp)
+                h.remove()
+            lp_new = (torch.cat(lp_cap, dim=0) * am_fl).sum(dim=-1) / am_fl.sum(dim=-1).clamp_min(1.0)
+            return res, lp_new - lp_o, torch.stack(g_cap).sum(dim=0)
+
+        res_both, dlp, _ = _run_grad(kl_coef=0.02, adv_scale=1.0)
+        _, _, g_ppo = _run_grad(kl_coef=0.0, adv_scale=1.0)
+        _, _, g_kl = _run_grad(kl_coef=1.0, adv_scale=0.0)
+        return {"res": res_both, "dlp": dlp, "g_ppo": g_ppo[:M_base], "g_kl": g_kl[:M_base], "ratio_pk": g_ppo[:M_base] / g_kl[:M_base]}
+
+    r5, r20 = _eval_rep(1), _eval_rep(4)
+    assert float(r5["dlp"].abs().max().item()) > 1e-2, "Expected non-trivial policy shift lp_n - lp_o"
+    assert torch.allclose(r5["dlp"], r20["dlp"], atol=1e-6, rtol=1e-5)
+    assert r5["res"]["loss_ppo"] == pytest.approx(r20["res"]["loss_ppo"], abs=1e-6, rel=1e-5)
+    assert r5["res"]["kl_ema"] == pytest.approx(r20["res"]["kl_ema"], abs=1e-6, rel=1e-5)
+    assert torch.allclose(r5["ratio_pk"], r20["ratio_pk"], atol=1e-5, rtol=1e-5)
+
+
+def test_phase2_late_fork_shift_preserves_total_steps_and_external_prehistory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Late-fork shift preserves total length & external PRBS cutoff, warms anchor exact, and shifts ~50% of tail=384 (#591 #89)."""
+    import aio.m6.trainer as m6_tr
+
+    # 1. CLI defaults, parsing, validation, and `resolve_phase2_fork_shift` gating
+    ap = build_arg_parser()
+    assert M6TrainConfig().phase2_late_fork_prob == 0.0
+    assert build_m6_train_config_from_args(ap.parse_args(["--m6-flagship"])).phase2_late_fork_prob == 0.0
+    cfg_cli = build_m6_train_config_from_args(ap.parse_args(["--m6-flagship", "--phase2-late-fork-prob", "0.5"]))
+    assert cfg_cli.phase2_late_fork_prob == pytest.approx(0.5)
+    assert cfg_cli.to_dict()["phase2_late_fork_prob"] == pytest.approx(0.5)
+    for bad_p in (-0.01, 1.01, float("nan")):
+        with pytest.raises(ValueError, match="phase2_late_fork_prob"):
+            M6TrainConfig(phase2_late_fork_prob=bad_p)
+
+    cfg_p1 = M6TrainConfig(seed=6001, phase2_horizon=192, phase2_late_fork_prob=1.0)
+    assert resolve_phase2_fork_shift(0, 0, cfg_p1) == 0
+    assert resolve_phase2_fork_shift(0, 192, cfg_p1) == 0
+    assert resolve_phase2_fork_shift(0, 383, cfg_p1) == 0
+    assert resolve_phase2_fork_shift(0, 384, cfg_p1) == 192
+    assert resolve_phase2_fork_shift(0, 384, M6TrainConfig(seed=6001, phase2_horizon=192, phase2_late_fork_prob=0.0)) == 0
+
+    # 2. Nominal seed=6001 240-step schedule: ~50% of tail_H=384 shift by +192, 0% of tail_H=192 shift
+    cfg_nom = M6TrainConfig(seed=6001, phase2_horizon=192, phase2_tail_choices=(192, 384), phase2_late_fork_prob=0.5)
+    n192 = n192_sh = n384 = n384_sh = 0
+    for idx in range(240):
+        th = resolve_phase2_tail_horizon(idx, cfg_nom)
+        sh = resolve_phase2_fork_shift(idx, th, cfg_nom)
+        if th == 192:
+            n192 += 1
+            n192_sh += int(sh > 0)
+        else:
+            assert th == 384
+            n384 += 1
+            assert sh in (0, 192)
+            n384_sh += int(sh == 192)
+    assert n192 > 0 and n192_sh == 0
+    assert n384 > 0 and 0.35 <= (float(n384_sh) / float(n384)) <= 0.65
+
+    # 3. Real Hflash collect + update + train with `phase2_late_fork_prob=1.0`, `tail_H=2*H`, blind PRBS prehistory
+    B_u, G, k0, H = 4, 2, 12, 16
+    tail_H = 2 * H
+    tkt = _fast_linear_ticket(89_100, prior_mode="none", use_work_order=True, prehistory_steps=k0, batch_size=B_u)
+
+    def _mk_tr(tag: str, lfork_p: float, *, k0_use: int = k0, ppo_epochs: int = 1) -> M6Trainer:
+        tkt_use = _fast_linear_ticket(89_100, prior_mode="none", use_work_order=True, prehistory_steps=k0_use, batch_size=B_u)
+        cfg = M6TrainConfig(
+            size="small", out_dir=str(tmp_path / tag), seed=6190, device="cpu", bf16=False,
+            stage="phase2", phase1_iters=0, phase2_iters=1, phase2_groups=G, phase2_batch_units=B_u,
+            phase2_horizon=H, phase2_tail_horizon=tail_H, phase2_late_fork_prob=lfork_p,
+            phase2_ppo_epochs=ppo_epochs, phase2_prefix_choices=(k0_use,), update_micro_batch=2,
+            eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+        )
+        return M6Trainer(cfg, phase2_ticket_sampler=lambda _i, _c: tkt_use)
+
+    tr_base = _mk_tr("lfork_off", 0.0)
+    sd0 = {k: v.detach().clone() for k, v in tr_base.policy.state_dict().items()}
+    tr_sh = _mk_tr("lfork_on", 1.0)
+    tr_sh.policy.load_state_dict(sd0, strict=True)
+    tr_sh.ema_policy.load_state_dict(sd0, strict=True)
+    tr_sh.anchor_policy.load_state_dict(sd0, strict=True)  # type: ignore[union-attr]
+
+    # Spy on batch_builder steps, external PRBS ticks, and hflash_step ticks
+    orig_bb = tr_sh.batch_builder
+    orig_inc = m6_tr._incumbent_prehistory_action
+    orig_hstep = m6_tr.hflash_step
+    bb_steps: list[int] = []
+    inc_ks: list[int] = []
+    step_ks_u: list[int] = []
+    step_ks_g: list[int] = []
+
+    def _spy_bb(ticket: SearchTicket, *, steps: int, device: Any) -> tuple[Any, Any, dict[str, Any]]:
+        bb_steps.append(int(steps))
+        return orig_bb(ticket, steps=steps, device=device)
+
+    def _spy_inc(*args: Any, **kwargs: Any) -> Any:
+        inc_ks.append(int(kwargs["k"]))
+        return orig_inc(*args, **kwargs)
+
+    def _spy_hstep(b: Any, st: Any, a: torch.Tensor, k: int, **kw: Any) -> tuple[Any, Any]:
+        if int(b.n) == B_u:
+            step_ks_u.append(int(k))
+        elif int(b.n) == B_u * G:
+            step_ks_g.append(int(k))
+        return orig_hstep(b, st, a, k, **kw)
+
+    tr_sh.batch_builder = _spy_bb
+    monkeypatch.setattr(m6_tr, "_incumbent_prehistory_action", _spy_inc)
+    monkeypatch.setattr(m6_tr, "hflash_step", _spy_hstep)
+    try:
+        ro_sh, cs_sh = tr_sh.phase2_collect(0)
+    finally:
+        tr_sh.batch_builder = orig_bb
+        monkeypatch.setattr(m6_tr, "_incumbent_prehistory_action", orig_inc)
+        monkeypatch.setattr(m6_tr, "hflash_step", orig_hstep)
+
+    # Verify total sim length unchanged, external PRBS stopped strictly at k0, prefix len == k0 + H, tail_eff == H
+    assert bb_steps == [k0 + H + tail_H]
+    assert step_ks_u == list(range(0, k0 + H))
+    assert step_ks_g == list(range(k0 + H, k0 + H + tail_H))
+    assert inc_ks == list(range(0, k0)), f"External PRBS must stop strictly at k0={k0}, saw {inc_ks}"
+    assert cs_sh["fork_shift"] == H
+    assert cs_sh["tail_horizon"] == H
+    assert cs_sh["sim_ticks"] == B_u * G * (H + H) + B_u * H
+    assert cs_sh["tail_cost"] is not None and math.isfinite(cs_sh["tail_cost"])
+    assert ro_sh["k0"] == k0 + H and ro_sh["k0"] > H
+    assert ro_sh["prefix"] is not None and int(ro_sh["prefix"]["cv_feat"].shape[1]) == k0 + H
+    assert int(ro_sh["cv_feat"].shape[1]) == H
+
+    # Verify unshifted collect has fork_shift=0, tail_horizon=tail_H, and identical prefix on 0..k0-1!
+    ro_b, cs_b = tr_base.phase2_collect(0)
+    assert cs_b["fork_shift"] == 0 and cs_b["tail_horizon"] == tail_H
+    assert ro_b["k0"] == k0 and ro_b["prefix"] is not None and int(ro_b["prefix"]["cv_feat"].shape[1]) == k0
+    assert torch.allclose(ro_sh["prefix"]["cv_feat"][:, :k0], ro_b["prefix"]["cv_feat"], atol=1e-6)
+
+    # Verify phase2_update on k_fork = k0 + H > H: exact anchor warm-start (kl == 0 before step 1) & finite grads!
+    us_zero = tr_sh.phase2_update(ro_sh, lr_now=0.0)
+    assert us_zero["kl_ema"] == pytest.approx(0.0, abs=1e-6)
+    assert math.isfinite(us_zero["loss_total"]) and math.isfinite(us_zero["grad_norm"]) and us_zero["grad_norm"] > 0.0
+
+    # Verify k0=0 + fork_shift=H edge case stores non-None prefix of length H and warms anchor cleanly (kl == 0)!
+    tr_k0z = _mk_tr("lfork_k0z", 1.0, k0_use=0)
+    tr_k0z.policy.load_state_dict(sd0, strict=True)
+    tr_k0z.ema_policy.load_state_dict(sd0, strict=True)
+    tr_k0z.anchor_policy.load_state_dict(sd0, strict=True)  # type: ignore[union-attr]
+    ro_k0z, cs_k0z = tr_k0z.phase2_collect(0)
+    assert ro_k0z["k0"] == H and ro_k0z["prefix"] is not None and int(ro_k0z["prefix"]["cv_feat"].shape[1]) == H
+    assert cs_k0z["fork_shift"] == H and cs_k0z["tail_horizon"] == H
+    us_k0z = tr_k0z.phase2_update(ro_k0z, lr_now=0.0)
+    assert us_k0z["kl_ema"] == pytest.approx(0.0, abs=1e-6) and us_k0z["grad_norm"] > 0.0
+
+    # Verify full `train()` logs `fork_shift` in metrics.jsonl and `lfork=` in console ONLY when fork_shift > 0
+    tr_sh.policy.load_state_dict(sd0, strict=True)
+    tr_sh.ema_policy.load_state_dict(sd0, strict=True)
+    tr_sh.anchor_policy.load_state_dict(sd0, strict=True)  # type: ignore[union-attr]
+    capsys.readouterr()
+    tr_sh.train()
+    out_sh = capsys.readouterr().out
+    assert f" lfork={H}" in out_sh
+    row_sh = json.loads((tmp_path / "lfork_on" / "metrics.jsonl").read_text(encoding="utf-8").strip())
+    assert row_sh["fork_shift"] == H and row_sh["tail_horizon"] == H
+
+    capsys.readouterr()
+    tr_base.train()
+    out_base = capsys.readouterr().out
+    assert "lfork=" not in out_base
+    row_base = json.loads((tmp_path / "lfork_off" / "metrics.jsonl").read_text(encoding="utf-8").strip())
+    assert row_base["fork_shift"] == 0 and row_base["tail_horizon"] == tail_H
 
 
 
