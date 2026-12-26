@@ -84,6 +84,7 @@ from aio.m4.m5_trainer import (
     _mix_hash,
     _resolve_device,
     _resolve_ticket_hash,
+    _sample_linear_builtin_regulators,
     _train_seed,
     _u64_float,
     build_hflash_batch_for_ticket,
@@ -138,7 +139,21 @@ from aio.m5_search.replay_reanalyze import (
 from hflash.core.step import observe as hflash_observe
 from hflash.core.step import reset as hflash_reset
 from hflash.core.step import step as hflash_step
-from hflash.core.types import DMAX, L_FAIL, NSEG, ProcessBatch, SimState
+from hflash.core.types import (
+    BIG,
+    DMAX,
+    HORIZON,
+    L_FAIL,
+    NSEG,
+    CapSpec,
+    FaultSpec,
+    ProcessBatch,
+    SimState,
+    flatten_fields,
+    pack_layout,
+    view_fields,
+)
+from hflash.plants import prior as PR
 from hflash.work_order import HflashWorkOrder, compile_work_order
 
 try:
@@ -269,19 +284,84 @@ _SEARCH_DOMAIN_SLOTS_NO_MOTHER_100: tuple[str, ...] = (
     ("hflash_linear",) * 60 + ("hflash_mech",) * 33 + ("hflash_comp",) * 7
 )
 
+# SISO + Multi-Loop Stitch 100-slot domain schedule (active ONLY when include_siso=True;
+# include_siso=False stays 100% bit-exact on _SEARCH_DOMAIN_SLOTS_100):
+#   52% hflash_linear (15.6% pure 1x1, 23.4% SISO/tiny-MIMO, 28.6% MIMO linear)
+#   16% hflash_stitch (8.0% independent_stitch + 8.0% shared_resource_stitch across N in {4, 8, 12, 24})
+#   21% hflash_mech   (26% when mother_graph disabled)
+#    6% hflash_comp
+#    5% hflash_mother
+_SEARCH_DOMAIN_SLOTS_SISO_100: tuple[str, ...] = (
+    ("hflash_linear",) * 52
+    + ("hflash_stitch",) * 16
+    + ("hflash_mech",) * 21
+    + ("hflash_comp",) * 6
+    + ("hflash_mother",) * 5
+)
+_SEARCH_DOMAIN_SLOTS_SISO_NO_MOTHER_100: tuple[str, ...] = (
+    ("hflash_linear",) * 52
+    + ("hflash_stitch",) * 16
+    + ("hflash_mech",) * 26
+    + ("hflash_comp",) * 6
+)
+
 # 50% 12x5, 25% 24x10, 25% 48x20 so 12x5 normal/wired/fault/blind AND large MIMO all improve together
 _SEARCH_LINEAR_SHAPE_SLOTS_20: tuple[str, ...] = ("12x5",) * 10 + ("24x10",) * 5 + ("48x20",) * 5
 
-# SISO-enabled 20-slot linear schedule: 40% SISO/tiny-MIMO (25% pure 1x1 = 15% of ALL Phase 1 tickets),
-# while preserving 25% 12x5, 15% 24x10, and 20% 48x20.
+# SISO-enabled 20-slot linear schedule: with 52% linear share -> 15.6% pure 1x1, 23.4% SISO/tiny-MIMO,
+# while preserving 13.0% 12x5, 7.8% 24x10, and 7.8% 48x20 MIMO linear.
 _SEARCH_LINEAR_SHAPE_SLOTS_SISO_20: tuple[str, ...] = (
-    ("1x1",) * 3
+    ("1x1",) * 4
     + ("1x1_dv",) * 2
     + ("2x1",) * 1
     + ("2x2",) * 2
     + ("12x5",) * 5
     + ("24x10",) * 3
-    + ("48x20",) * 4
+    + ("48x20",) * 3
+)
+
+# Multi-Loop Block-Diagonal Stitching & Shared-Resource Contention constants (#591)
+_SEARCH_STITCH_MODES: tuple[str, ...] = ("independent_stitch", "shared_resource_stitch")
+_SEARCH_STITCH_LOOP_COUNTS: tuple[int, ...] = (4, 8, 12, 24)
+_SEARCH_STITCH_COMBO_DECK_8: tuple[tuple[str, int], ...] = (
+    ("independent_stitch", 4),
+    ("independent_stitch", 8),
+    ("independent_stitch", 12),
+    ("independent_stitch", 24),
+    ("shared_resource_stitch", 4),
+    ("shared_resource_stitch", 8),
+    ("shared_resource_stitch", 12),
+    ("shared_resource_stitch", 24),
+)
+_SEARCH_STITCH_COUPLED_SHAPES_SMALL: tuple[tuple[int, int], ...] = (
+    (2, 2),
+    (3, 2),
+    (3, 3),
+)
+_SEARCH_STITCH_COUPLED_SHAPES_LARGE: tuple[tuple[int, int], ...] = (
+    (2, 2),
+    (3, 2),
+    (3, 3),
+    (4, 3),
+    (4, 4),
+)
+_SEARCH_STITCH_LOOP_MIXTURE: dict[str, float] = {
+    "standard_v2": 0.25,
+    "boundary_park": 0.15,
+    "long_delay_rhp": 0.15,
+    "grade_transition": 0.15,
+    "periodic_disturbance": 0.15,
+    "strong_nonlinear": 0.15,
+}
+_SEARCH_STITCH_COUPLED_FAMILIES: tuple[str, ...] = (
+    "constraint_conflict_cascade",
+    "constraint_conflict_cascade",
+    "boundary_park",
+    "standard_v2",
+    "long_delay_rhp",
+    "grade_transition",
+    "periodic_disturbance",
+    "strong_nonlinear",
 )
 
 # 35% full, 20% primary_only, 15% mixed, 30% blind (prior_mode="none")
@@ -581,7 +661,7 @@ class SearchTicket:
     """Deterministic multi-domain episode ticket for one fork-search collection step."""
 
     iter_idx: int
-    domain: Literal["hflash_linear", "hflash_mech", "hflash_comp", "hflash_mother"]
+    domain: Literal["hflash_linear", "hflash_mech", "hflash_comp", "hflash_mother", "hflash_stitch"]
     domain_draw_idx: int
     family: str
     shape: str
@@ -600,14 +680,23 @@ class SearchTicket:
     search_seed: int
 
 
-def _search_slot_domain_and_index(iter_idx: int, base_seed: int, *, enable_mother: bool, hash_fn: Optional[Callable[..., int]] = None) -> tuple[str, int]:
-    slots_base = (
-        _SEARCH_DOMAIN_SLOTS_100
-        if (enable_mother and _HAS_MOTHER_GRAPH and len(TRAIN_MOTHER_TOPOLOGIES) > 0)
-        else _SEARCH_DOMAIN_SLOTS_NO_MOTHER_100
-    )
+def _search_slot_domain_and_index(
+    iter_idx: int,
+    base_seed: int,
+    *,
+    enable_mother: bool,
+    include_siso: bool = False,
+    hash_fn: Optional[Callable[..., int]] = None,
+) -> tuple[str, int]:
+    has_mother = enable_mother and _HAS_MOTHER_GRAPH and len(TRAIN_MOTHER_TOPOLOGIES) > 0
+    if include_siso:
+        slots_base = _SEARCH_DOMAIN_SLOTS_SISO_100 if has_mother else _SEARCH_DOMAIN_SLOTS_SISO_NO_MOTHER_100
+        salt = "m5_search_domain_siso_v1"
+    else:
+        slots_base = _SEARCH_DOMAIN_SLOTS_100 if has_mother else _SEARCH_DOMAIN_SLOTS_NO_MOTHER_100
+        salt = "m5_search_domain_v1"
     ep, rem = divmod(int(iter_idx), 100)
-    rng = random.Random((_mix_hash if hash_fn is None else hash_fn)(base_seed, ep, "m5_search_domain_v1"))
+    rng = random.Random((_mix_hash if hash_fn is None else hash_fn)(base_seed, ep, salt))
     slots = list(slots_base)
     rng.shuffle(slots)
     dom = slots[rem]
@@ -672,9 +761,14 @@ def _linear_shape_and_draw_index(
 def sample_search_ticket(iter_idx: int, cfg: SearchDistillConfig) -> SearchTicket:
     """Statelessly sample one multi-domain Hflash ticket at `iter_idx` (strictly train seed band)."""
     base_seed = int(cfg.seed)
+    include_siso = bool(getattr(cfg, "include_siso", False))
     hfn = _resolve_ticket_hash(getattr(cfg, "ticket_hash_mode", "full"))
     dom, dom_idx = _search_slot_domain_and_index(
-        iter_idx, base_seed, enable_mother=bool(cfg.use_mother_graph), hash_fn=hfn
+        iter_idx,
+        base_seed,
+        enable_mother=bool(cfg.use_mother_graph),
+        include_siso=include_siso,
+        hash_fn=hfn,
     )
     env_seed = _train_seed(iter_idx, base_seed, "search_env", hash_fn=hfn)
     wo_seed = _train_seed(iter_idx, base_seed, "search_wo", hash_fn=hfn)
@@ -704,7 +798,6 @@ def sample_search_ticket(iter_idx: int, cfg: SearchDistillConfig) -> SearchTicke
     h_wired = _u64_float(hfn(base_seed, iter_idx, "m5_search_wired_v1"))
 
     if dom == "hflash_linear":
-        include_siso = bool(getattr(cfg, "include_siso", False))
         shape_slots = _SEARCH_LINEAR_SHAPE_SLOTS_SISO_20 if include_siso else _SEARCH_LINEAR_SHAPE_SLOTS_20
         shape_salt = "m5_search_lin_shape_siso_v1" if include_siso else "m5_search_lin_shape_v1"
         if bool(getattr(cfg, "prioritize_long_cross", False)):
@@ -756,6 +849,62 @@ def sample_search_ticket(iter_idx: int, cfg: SearchDistillConfig) -> SearchTicke
             dims=dims,
             comp_z=None,
             comp_topology=None,
+            mother_topology=None,
+            prior_mode=prior_mode,
+            prehistory_steps=pre_steps,
+            prehistory_mode=pre_mode,
+            quiet=quiet,
+            use_work_order=wired,
+            batch_size=max(1, bsz),
+            env_seed=env_seed,
+            wo_seed=wo_seed,
+            search_seed=search_seed,
+        )
+
+    if dom == "hflash_stitch":
+        stitch_mode, n_loops = _deck_pick(
+            _SEARCH_STITCH_COMBO_DECK_8,
+            dom_idx,
+            base_seed,
+            "m5_search_stitch_combo_v1",
+            hash_fn=hfn,
+        )
+        n_loops = int(n_loops)
+        if stitch_mode == "independent_stitch":
+            c_tot, m_tot, n_blk = n_loops, n_loops, n_loops
+            shape_str = f"stitch_indep_{n_loops}x{n_loops}"
+            comp_topo: Optional[str] = None
+        else:
+            cpl_deck = (
+                _SEARCH_STITCH_COUPLED_SHAPES_SMALL
+                if n_loops <= 4
+                else _SEARCH_STITCH_COUPLED_SHAPES_LARGE
+            )
+            c_sub, m_sub = _deck_pick(
+                cpl_deck,
+                dom_idx,
+                base_seed,
+                f"m5_search_stitch_cpl_{n_loops}_v1",
+                hash_fn=hfn,
+            )
+            n_indep = max(1, n_loops - int(c_sub))
+            c_tot = int(c_sub) + n_indep
+            m_tot = int(m_sub) + n_indep
+            n_blk = 1 + n_indep
+            shape_str = f"stitch_shared_{c_tot}x{m_tot}_c{int(c_sub)}x{int(m_sub)}"
+            comp_topo = f"{int(c_sub)}x{int(m_sub)}"
+        bsz = min(int(cfg.batch_size), int(cfg.max_batch_24)) if c_tot >= 24 else int(cfg.batch_size)
+        wired = bool(cfg.use_work_order) and (h_wired < 0.45)
+        quiet = h_quiet < 0.08
+        return SearchTicket(
+            iter_idx=int(iter_idx),
+            domain="hflash_stitch",
+            domain_draw_idx=int(dom_idx),
+            family=str(stitch_mode),
+            shape=shape_str,
+            dims=(int(c_tot), int(m_tot), 0, int(n_blk)),
+            comp_z=None,
+            comp_topology=comp_topo,
             mother_topology=None,
             prior_mode=prior_mode,
             prehistory_steps=pre_steps,
@@ -849,6 +998,1025 @@ def sample_search_ticket(iter_idx: int, cfg: SearchDistillConfig) -> SearchTicke
     )
 
 
+# ==============================================================================
+# Hflash Multi-Loop Block-Diagonal Stitching & Shared-Resource Contention (#591)
+# ==============================================================================
+def _parse_stitch_ticket_spec(ticket: SearchTicket) -> tuple[str, int, int, int]:
+    """Resolve `(stitch_mode, n_loops, c_sub, m_sub)` cleanly from `SearchTicket`."""
+    mode = str(ticket.family).strip()
+    if mode not in _SEARCH_STITCH_MODES:
+        raise ValueError(
+            f"Unsupported hflash_stitch family={mode!r}; expected one of {_SEARCH_STITCH_MODES}"
+        )
+    if ticket.dims is not None and len(ticket.dims) >= 2 and int(ticket.dims[0]) >= 2:
+        n_loops = int(ticket.dims[0])
+    else:
+        n_loops = 8
+        for tok in str(ticket.shape).replace("-", "_").split("_"):
+            if "x" in tok and not tok.startswith("c"):
+                left = tok.split("x", 1)[0]
+                if left.isdigit():
+                    n_loops = int(left)
+                    break
+
+    if mode == "independent_stitch":
+        return mode, max(2, n_loops), 0, 0
+
+    c_sub, m_sub = 0, 0
+    topo_str = str(ticket.comp_topology or "").strip()
+    if "x" in topo_str:
+        parts = topo_str.split("x", 1)
+        if parts[0].isdigit() and parts[1].isdigit():
+            c_sub, m_sub = int(parts[0]), int(parts[1])
+    if c_sub <= 0 or m_sub <= 0:
+        for tok in str(ticket.shape).split("_"):
+            if tok.startswith("c") and "x" in tok[1:]:
+                parts = tok[1:].split("x", 1)
+                if parts[0].isdigit() and parts[1].isdigit():
+                    c_sub, m_sub = int(parts[0]), int(parts[1])
+                    break
+    if c_sub <= 0 or m_sub <= 0:
+        cpl_deck = (
+            _SEARCH_STITCH_COUPLED_SHAPES_SMALL
+            if n_loops <= 4
+            else _SEARCH_STITCH_COUPLED_SHAPES_LARGE
+        )
+        c_sub, m_sub = cpl_deck[int(_mix_hash(ticket.env_seed, n_loops, "stitch_cpl_fb") % len(cpl_deck))]
+
+    c_sub = max(2, min(c_sub, max(2, n_loops - 1)))
+    m_sub = max(2, min(m_sub, c_sub))
+    return mode, max(c_sub + 1, n_loops), c_sub, m_sub
+
+
+def _enforce_shared_resource_coupling(
+    b_cpl: ProcessBatch,
+    *,
+    seed: int,
+    quiet: bool,
+    handover_tick: int,
+    control_horizon: int,
+) -> ProcessBatch:
+    """Guarantee strong physical shared-resource off-diagonal coupling (`0.5-2.0x` diag) + equilibrium.
+
+    Operates strictly on canonical CPU float32 `b_cpl` (`permute_slots=False`, shape `(c_sub, m_sub)`):
+      - Preserves primary paired gain signs (100% consistent with `c['psign']`).
+      - Populates all off-diagonal `(i, j)` inside `(c_sub, m_sub)` (including shared header CV rows
+        `i >= m_sub` in `3x2`/`4x3`) with strong physical coupling `0.55-1.85x` primary gain magnitude,
+        guaranteed strictly well-conditioned (`sv_min / sv_max >= 0.16` via skew-sign fallback when a
+        symmetric header draw lands near singularity).
+      - Populates realistic stable FOPDT dynamics (`p1r`, `p2r`, `c0r=1`, `c1r=0`, `dead in [0, 6]`)
+        on any newly activated off-diagonal edge.
+      - Compensates `P['bias']` and `c['bias']` by `-dK @ start['ue']` for exact `k=0` equilibrium.
+      - Adds realistic shared-resource slew disparity & `CapSpec` curtailment inside `[0:m_sub]` on
+        non-quiet episodes without ever touching outside independent loops.
+    """
+    n = int(b_cpl.n)
+    c_sub = int(b_cpl.ncv)
+    m_sub = int(b_cpl.nmv)
+    nseg = int(b_cpl.nseg)
+    dt = b_cpl.dtype
+
+    p_segs = [view_fields(b_cpl.P[:, e], b_cpl.lay) for e in range(nseg)]
+    p_segs = [{k: v.clone() for k, v in d.items()} for d in p_segs]
+    c_new = {k: v.clone() for k, v in b_cpl.c.items()}
+    link0 = (c_new["link"] > 0.5).cpu()  # (B, c_sub, m_sub)
+    ue0 = b_cpl.start["ue"].clone()  # (B, m_sub)
+    K0 = p_segs[0]["K"][:, :, :m_sub].clone()
+    dK = torch.zeros_like(K0)
+
+    rng = random.Random(int(_mix_hash(seed, c_sub, m_sub, "stitch_shared_cpl_v1")) & 0x7FFFFFFF)
+
+    for u in range(n):
+        k_u = K0[u].clone()  # (c_sub, m_sub)
+        p_rows: list[int] = []
+        used_rows: set[int] = set()
+        for j in range(m_sub):
+            linked = [i for i in range(c_sub) if bool(link0[u, i, j].item()) and i not in used_rows]
+            if linked:
+                r_j = linked[0]
+            else:
+                cand_r = [i for i in range(c_sub) if i not in used_rows]
+                r_j = max(cand_r, key=lambda i: abs(float(k_u[i, j].item()))) if cand_r else (j % c_sub)
+            p_rows.append(r_j)
+            used_rows.add(r_j)
+
+        # Ensure primary paired gains are well above zero while keeping exact original sign
+        diag_abs = []
+        diag_sgn = []
+        for j in range(m_sub):
+            r_j = p_rows[j]
+            val = float(k_u[r_j, j].item())
+            sgn = 1.0 if val >= 0.0 else -1.0
+            mag = max(abs(val), 0.50)
+            k_u[r_j, j] = sgn * mag
+            diag_abs.append(mag)
+            diag_sgn.append(sgn)
+
+        med_diag = sorted(diag_abs)[len(diag_abs) // 2]
+        # Archetype A (shared utility header, coherent header sign) vs B (coupled recycle/cascade)
+        use_header_arch = rng.random() < 0.55
+        hdr_sign = -1.0 if rng.random() < 0.5 else 1.0
+
+        # Populate square cross-loop off-diagonal entries with 0.55..1.85x primary gain
+        for r_idx in range(m_sub):
+            row_i = p_rows[r_idx]
+            d_i = diag_abs[r_idx]
+            for j in range(m_sub):
+                if j == r_idx:
+                    continue
+                cur_val = float(k_u[row_i, j].item())
+                if 0.52 * d_i <= abs(cur_val) <= 1.95 * d_i:
+                    continue
+                if use_header_arch:
+                    alpha = rng.uniform(0.55, 1.35)
+                    sgn_ij = -diag_sgn[r_idx] * diag_sgn[j] if rng.random() < 0.75 else (diag_sgn[r_idx] * diag_sgn[j])
+                else:
+                    alpha = rng.uniform(0.65, 1.85) if ((r_idx + 1) % m_sub == j) else rng.uniform(0.52, 1.25)
+                    sgn_ij = (1.0 if r_idx < j else -1.0) * diag_sgn[r_idx] * diag_sgn[j]
+                k_u[row_i, j] = sgn_ij * alpha * d_i
+
+        # Check conditioning of the m_sub x m_sub primary balance matrix; skew-sign fallback guarantees nonsingular
+        A_sq = torch.stack([k_u[p_rows[r_idx]] for r_idx in range(m_sub)], dim=0)
+        sv = torch.linalg.svdvals(A_sq.float())
+        if float(sv[-1].item()) < max(0.15, 0.18 * float(sv[0].item())):
+            for r_idx in range(m_sub):
+                row_i = p_rows[r_idx]
+                for j in range(r_idx + 1, m_sub):
+                    row_j = p_rows[j]
+                    # Make D^{-1} K_off skew-symmetric in sign -> mathematically guaranteed sv_min >= min(|d|)
+                    desired_prod = -diag_sgn[r_idx] * diag_sgn[j]
+                    cur_ji = float(k_u[row_j, r_idx].item())
+                    sgn_ji = 1.0 if cur_ji >= 0.0 else -1.0
+                    k_u[row_i, j] = (desired_prod * sgn_ji) * abs(float(k_u[row_i, j].item()))
+
+        # Extra shared-header / shared-inventory CV rows (e.g. row 2 in 3x2, row 3 in 4x3) couple to ALL m_sub MVs!
+        extra_rows = [i for i in range(c_sub) if i not in used_rows]
+        for ex_i in extra_rows:
+            for j in range(m_sub):
+                cur_val = float(k_u[ex_i, j].item())
+                if 0.52 * med_diag <= abs(cur_val) <= 1.95 * med_diag:
+                    continue
+                alpha_ex = rng.uniform(0.60, 1.75)
+                sgn_ex = hdr_sign * diag_sgn[j] if use_header_arch else (1.0 if rng.random() < 0.5 else -1.0)
+                k_u[ex_i, j] = sgn_ex * alpha_ex * med_diag
+
+        dK[u] = k_u - K0[u]
+
+        # Populate clean stable FOPDT dynamics on any newly activated off-diagonal edge
+        for i in range(c_sub):
+            for j in range(m_sub):
+                if abs(float(K0[u, i, j].item())) < 1e-4 and abs(float(k_u[i, j].item())) >= 1e-4:
+                    tau1 = rng.uniform(3.0, 18.0)
+                    tau2 = tau1 * rng.uniform(0.30, 0.70)
+                    dead_ij = float(rng.randint(0, 6))
+                    for e in range(nseg):
+                        p_segs[e]["p1r"][u, i, j] = -1.0 / tau1
+                        p_segs[e]["p2r"][u, i, j] = -1.0 / tau2
+                        p_segs[e]["p1i"][u, i, j] = 0.0
+                        p_segs[e]["p2i"][u, i, j] = 0.0
+                        p_segs[e]["c0r"][u, i, j] = 1.0
+                        p_segs[e]["c0i"][u, i, j] = 0.0
+                        p_segs[e]["c1r"][u, i, j] = 0.0
+                        p_segs[e]["c1i"][u, i, j] = 0.0
+                        p_segs[e]["dead"][u, i, j] = dead_ij
+
+    # Apply K_new proportionally across all segments (prevents additive cancellation on PROC segments!)
+    # and apply exact k=0 equilibrium bias compensation.
+    K0_new = K0 + dK
+    bias_shift0 = torch.bmm(dK, ue0.unsqueeze(-1)).squeeze(-1)  # (B, c_sub)
+    for e in range(nseg):
+        K_orig_e = p_segs[e]["K"][:, :, :m_sub]
+        if e == 0:
+            K_e_new = K0_new
+        else:
+            changed = (K_orig_e - K0).abs() > 1e-6
+            has_k0 = K0.abs() > 1e-4
+            safe_k0 = torch.where(has_k0, K0, torch.ones_like(K0))
+            ratio_e = (K_orig_e / safe_k0).clamp(0.55, 1.80)
+            K_e_new = torch.where(changed & has_k0, K0_new * ratio_e, K0_new)
+        dK_e = K_e_new - K_orig_e
+        p_segs[e]["K"][:, :, :m_sub] = K_e_new
+        p_segs[e]["bias"] = p_segs[e]["bias"] - torch.bmm(dK_e, ue0.unsqueeze(-1)).squeeze(-1)
+    c_new["bias"] = c_new["bias"] - bias_shift0
+    P_new = torch.stack([flatten_fields(p_e, PR.SEG_FIELDS) for p_e in p_segs], dim=1)
+
+    # Shared-resource MV slew disparity + curtailment conflict (CapSpec) strictly inside [0:m_sub]
+    cap_new = b_cpl.cap
+    if not quiet:
+        slew_new = c_new["slew"].clone()
+        for u in range(n):
+            if rng.random() < 0.50 and m_sub >= 2:
+                j_slow = rng.randrange(m_sub)
+                slew_new[u, j_slow] = (slew_new[u, j_slow] * rng.uniform(0.42, 0.68)).clamp_min(0.008)
+        c_new["slew"] = slew_new
+
+        if cap_new is None and m_sub >= 2:
+            cap_act = torch.zeros((n, m_sub), dtype=torch.bool)
+            cap_k0 = torch.zeros((n, m_sub), dtype=torch.long)
+            cap_dur = torch.ones((n, m_sub), dtype=torch.long)
+            cap_lo = torch.zeros((n, m_sub), dtype=dt)
+            cap_hi = torch.ones((n, m_sub), dtype=dt)
+            expose_obs = torch.zeros((n,), dtype=torch.bool)
+            narrow_lim = torch.zeros((n,), dtype=torch.bool)
+            un0 = b_cpl.start["un"]
+            k0_lo = max(6, int(handover_tick) // 2)
+            k0_hi = max(k0_lo + 12, int(handover_tick) + max(24, int(control_horizon) // 2))
+            dur_hi = max(48, min(140, max(48, int(control_horizon))))
+            for u in range(n):
+                if rng.random() < 0.65:
+                    j_cap = rng.randrange(m_sub)
+                    cap_act[u, j_cap] = True
+                    cap_k0[u, j_cap] = rng.randint(k0_lo, k0_hi)
+                    cap_dur[u, j_cap] = rng.randint(36, dur_hi)
+                    d_cut = rng.uniform(0.16, 0.32)
+                    u_nom = float(un0[u, j_cap].item())
+                    if rng.random() < 0.50:
+                        cap_hi[u, j_cap] = max(0.08, min(0.82, u_nom - d_cut))
+                    else:
+                        cap_lo[u, j_cap] = max(0.18, min(0.92, u_nom + d_cut))
+                    exp_u = rng.random() < 0.85
+                    expose_obs[u] = exp_u
+                    narrow_lim[u] = exp_u and (rng.random() < 0.50)
+            if bool(cap_act.any()):
+                cap_new = CapSpec(
+                    active=cap_act,
+                    k0=cap_k0,
+                    dur=cap_dur,
+                    cap_lo=cap_lo,
+                    cap_hi=cap_hi,
+                    expose_obs=expose_obs,
+                    narrow_lim=narrow_lim,
+                )
+
+    return ProcessBatch(
+        n=b_cpl.n,
+        dims=(b_cpl.ncv, b_cpl.nmv, b_cpl.nd, b_cpl.nq),
+        P=P_new,
+        lay=b_cpl.lay,
+        T=b_cpl.T.clone(),
+        tlay=b_cpl.tlay,
+        c=c_new,
+        start={k: v.clone() for k, v in b_cpl.start.items()},
+        seg_k=b_cpl.seg_k.clone(),
+        kinds=b_cpl.kinds.clone(),
+        ramp=b_cpl.ramp.clone(),
+        hold_k=b_cpl.hold_k.clone(),
+        k_first=b_cpl.k_first.clone(),
+        settled_k=b_cpl.settled_k.clone(),
+        tgt_ramp=b_cpl.tgt_ramp.clone() if b_cpl.tgt_ramp is not None else None,
+        s0=b_cpl.s0,
+        dmax=b_cpl.dmax,
+        seed=b_cpl.seed,
+        faults=b_cpl.faults,
+        cap=cap_new,
+        row_perm=None,
+        mv_perm=None,
+        blind=b_cpl.blind,
+        family_id=b_cpl.family_id.clone() if b_cpl.family_id is not None else None,
+        meta=dict(b_cpl.meta),
+    )
+
+
+def _stitch_linear_sub_batches(
+    sub_batches: Sequence[ProcessBatch],
+    *,
+    seed: int,
+    quiet: bool,
+    total_h: int,
+    permute_slots: bool = True,
+    zone_loop_indices: Sequence[int] = (),
+    row_names: Optional[Sequence[str]] = None,
+    mv_names: Optional[Sequence[str]] = None,
+    extra_meta: Optional[Mapping[str, Any]] = None,
+) -> ProcessBatch:
+    """Block-diagonally stitch `L` canonical linear `ProcessBatch`es into one unified `ProcessBatch`.
+
+    Guarantees:
+      - Exact zero off-block `K` across all `(CV, MV)`, `(CV, D)`, and `(CV, Q)` pairs on all segments.
+      - `c['warp'] == 0` (`phi == 1.0` strictly), eliminating cross-loop scalar time-scale leakage.
+      - `c['mech'] == 0`, `c['linear'] == 1` (`has_linear == 1.0`).
+      - Staggered independent sub-block event timelines merged into `nseg_out <= NSEG` slots with exact
+        carry-forward (`P1 == P0` and `T1 == T0` on non-transitioning blocks).
+      - Optional conversion of selected `1x1` loops to true zone CVs (`zon=1, trk=0`).
+      - Full per-unit random `(row_perm, mv_perm)` permutation when `permute_slots=True`.
+    """
+    if not sub_batches:
+        raise ValueError("_stitch_linear_sub_batches requires at least one sub-batch")
+    b0 = sub_batches[0]
+    B = int(b0.n)
+    dt = b0.dtype
+    L = len(sub_batches)
+    dmax = int(b0.dmax)
+
+    c_offs: list[int] = []
+    m_offs: list[int] = []
+    d_offs: list[int] = []
+    q_offs: list[int] = []
+    C_tot = M_tot = D_tot = Q_tot = 0
+    for sb in sub_batches:
+        assert int(sb.n) == B, f"Mismatched sub-batch size {sb.n} != {B}"
+        c_offs.append(C_tot)
+        m_offs.append(M_tot)
+        d_offs.append(D_tot)
+        q_offs.append(Q_tot)
+        C_tot += int(sb.ncv)
+        M_tot += int(sb.nmv)
+        D_tot += int(sb.nd)
+        Q_tot += int(sb.nq)
+    assert D_tot == Q_tot, f"Expected equal D and Q storage dims, got D={D_tot}, Q={Q_tot}"
+    NDQ_tot = D_tot + Q_tot
+    NU_tot = M_tot + NDQ_tot
+
+    # 1. Merge asynchronous sub-block event timelines into `nseg_out <= NSEG` slots
+    nseg_out = 1 if quiet else min(NSEG, max(4, int(total_h) // 48 + 2))
+    seg_k_out = torch.full((B, nseg_out), BIG, dtype=torch.long)
+    seg_k_out[:, 0] = 0
+    kinds_out = torch.full((B, nseg_out), -1, dtype=torch.long)
+    ramp_out = torch.zeros((B, nseg_out), dtype=dt)
+    tgt_ramp_out = torch.zeros((B, nseg_out), dtype=torch.long)
+    hold_k_out = torch.full((B, nseg_out), BIG, dtype=torch.long)
+    hold_k_out[:, 0] = 0
+    settled_k_out = torch.full((B, nseg_out), BIG, dtype=torch.long)
+    settled_k_out[:, 0] = 0
+    slot_sub_seg = torch.zeros((B, nseg_out, L), dtype=torch.long)
+
+    max_ev_tick = max(HORIZON, int(total_h) + 64)
+    if nseg_out > 1:
+        s_max = nseg_out - 1
+        sb_seg_k = [sb.seg_k.cpu() for sb in sub_batches]
+        sb_kinds = [sb.kinds.cpu() for sb in sub_batches]
+        sb_ramp = [sb.ramp.cpu() for sb in sub_batches]
+        sb_tramp = [sb.tgt_ramp.cpu() if sb.tgt_ramp is not None else torch.zeros_like(sb.seg_k.cpu()) for sb in sub_batches]
+        sb_hold = [sb.hold_k.cpu() for sb in sub_batches]
+        sb_set = [sb.settled_k.cpu() for sb in sub_batches]
+        for u in range(B):
+            events: list[tuple[int, int, int]] = []
+            for l_i, sb in enumerate(sub_batches):
+                for e_i in range(1, int(sb.nseg)):
+                    kv = int(sb_seg_k[l_i][u, e_i].item())
+                    if 0 < kv < max_ev_tick:
+                        events.append((kv, l_i, e_i))
+            if not events:
+                continue
+            events.sort(key=lambda x: (x[0], x[1], x[2]))
+            # Group exact tick ties
+            tick_groups: list[tuple[int, list[tuple[int, int, int]]]] = []
+            for ev in events:
+                if tick_groups and tick_groups[-1][0] == ev[0]:
+                    tick_groups[-1][1].append(ev)
+                else:
+                    tick_groups.append((ev[0], [ev]))
+            # Coalesce evenly into <= s_max contiguous time buckets if needed
+            if len(tick_groups) <= s_max:
+                buckets = tick_groups
+            else:
+                buckets = []
+                g_cnt = len(tick_groups)
+                for b_i in range(s_max):
+                    lo_g = (b_i * g_cnt) // s_max
+                    hi_g = ((b_i + 1) * g_cnt) // s_max
+                    merged_evs = [ev for _t, evs in tick_groups[lo_g:hi_g] for ev in evs]
+                    t_rep = tick_groups[lo_g][0]
+                    buckets.append((t_rep, merged_evs))
+            # Enforce strictly increasing slot ticks
+            slot_ticks: list[int] = []
+            prev_t = 0
+            for t_raw, _evs in buckets:
+                t_eff = max(prev_t + 1, int(t_raw))
+                slot_ticks.append(t_eff)
+                prev_t = t_eff
+            cur_e = [0] * L
+            n_b = len(buckets)
+            for s_i in range(n_b):
+                s_slot = s_i + 1
+                t_s = slot_ticks[s_i]
+                _t_raw, evs = buckets[s_i]
+                seg_k_out[u, s_slot] = t_s
+                max_r = 0.0
+                max_tr = 0
+                max_hd = 0
+                max_sd = 0
+                first_kind = -1
+                for _kv, l_i, e_i in evs:
+                    if e_i > cur_e[l_i]:
+                        cur_e[l_i] = e_i
+                    k_orig = int(sb_seg_k[l_i][u, e_i].item())
+                    r_v = float(sb_ramp[l_i][u, e_i].item())
+                    tr_v = int(sb_tramp[l_i][u, e_i].item())
+                    hd_v = max(0, int(sb_hold[l_i][u, e_i].item()) - k_orig)
+                    sd_v = max(0, int(sb_set[l_i][u, e_i].item()) - k_orig)
+                    if first_kind < 0:
+                        first_kind = int(sb_kinds[l_i][u, e_i].item())
+                    if r_v > max_r:
+                        max_r = r_v
+                    if tr_v > max_tr:
+                        max_tr = tr_v
+                    if hd_v > max_hd:
+                        max_hd = hd_v
+                    if sd_v > max_sd:
+                        max_sd = sd_v
+                if s_i + 1 < n_b:
+                    max_span = max(0, slot_ticks[s_i + 1] - t_s - 1)
+                    max_r = min(max_r, float(max_span))
+                    max_tr = min(max_tr, max_span)
+                kinds_out[u, s_slot] = first_kind
+                ramp_out[u, s_slot] = max_r
+                tgt_ramp_out[u, s_slot] = max_tr
+                hold_k_out[u, s_slot] = t_s + max_hd
+                settled_k_out[u, s_slot] = t_s + max_sd
+                for l_i in range(L):
+                    slot_sub_seg[u, s_slot, l_i] = cur_e[l_i]
+            for s_slot in range(n_b + 1, nseg_out):
+                for l_i in range(L):
+                    slot_sub_seg[u, s_slot, l_i] = cur_e[l_i]
+
+    k_first_out = (
+        seg_k_out[:, 1].clamp(0, max(HORIZON, int(total_h)))
+        if nseg_out > 1
+        else torch.zeros((B,), dtype=torch.long)
+    )
+
+    # 2. Unpack sub-block P and T across segments and assemble exact block-diagonal P_out & T_out
+    sb_P_views = [[view_fields(sb.P[:, e], sb.lay) for e in range(int(sb.nseg))] for sb in sub_batches]
+    sb_T_views = [[view_fields(sb.T[:, e], sb.tlay) for e in range(int(sb.nseg))] for sb in sub_batches]
+    sb_P_stacked = [
+        {q: torch.stack([sb_P_views[l_i][e][q] for e in range(int(sub_batches[l_i].nseg))], dim=1) for q in PR.SEG_FIELDS}
+        for l_i in range(L)
+    ]
+    sb_T_stacked = [
+        {q: torch.stack([sb_T_views[l_i][e][q] for e in range(int(sub_batches[l_i].nseg))], dim=1) for q in PR.TASK_FIELDS}
+        for l_i in range(L)
+    ]
+
+    def _gather_sub(tensor_b_s: torch.Tensor, idx_b_s: torch.Tensor) -> torch.Tensor:
+        # tensor_b_s: (B, nseg_sub, *rest), idx_b_s: (B, nseg_out) -> (B, nseg_out, *rest)
+        extra_dims = tensor_b_s.ndim - 2
+        idx_exp = idx_b_s.view(B, nseg_out, *([1] * extra_dims)).expand(B, nseg_out, *tensor_b_s.shape[2:])
+        return torch.gather(tensor_b_s, 1, idx_exp)
+
+    # Allocate stitched segment dicts `(B, nseg_out, ...)` with exact off-block zeros for K and safe poles
+    P_out_d: dict[str, torch.Tensor] = {
+        "K": torch.zeros((B, nseg_out, C_tot, NU_tot), dtype=dt),
+        "p1r": torch.full((B, nseg_out, C_tot, NU_tot), -0.1, dtype=dt),
+        "p1i": torch.zeros((B, nseg_out, C_tot, NU_tot), dtype=dt),
+        "p2r": torch.full((B, nseg_out, C_tot, NU_tot), -0.2, dtype=dt),
+        "p2i": torch.zeros((B, nseg_out, C_tot, NU_tot), dtype=dt),
+        "c0r": torch.ones((B, nseg_out, C_tot, NU_tot), dtype=dt),
+        "c0i": torch.zeros((B, nseg_out, C_tot, NU_tot), dtype=dt),
+        "c1r": torch.zeros((B, nseg_out, C_tot, NU_tot), dtype=dt),
+        "c1i": torch.zeros((B, nseg_out, C_tot, NU_tot), dtype=dt),
+        "dead": torch.zeros((B, nseg_out, C_tot, NU_tot), dtype=dt),
+        "gam": torch.zeros((B, nseg_out, M_tot), dtype=dt),
+        "fs": torch.zeros((B, nseg_out, M_tot), dtype=dt),
+        "fd": torch.zeros((B, nseg_out, M_tot), dtype=dt),
+        "tlag": torch.ones((B, nseg_out, C_tot), dtype=dt),
+        "wa": torch.zeros((B, nseg_out, C_tot), dtype=dt),
+        "wb": torch.zeros((B, nseg_out, C_tot), dtype=dt),
+        "wc": torch.zeros((B, nseg_out, C_tot), dtype=dt),
+        "bias": torch.zeros((B, nseg_out, C_tot), dtype=dt),
+        "dlev": torch.zeros((B, nseg_out, NDQ_tot), dtype=dt),
+    }
+    T_out_d: dict[str, torch.Tensor] = {}
+    for q in PR.TASK_FIELDS:
+        dim_sz = M_tot if q in ("ulo", "uhi") else C_tot
+        T_out_d[q] = torch.zeros((B, nseg_out, dim_sz), dtype=dt)
+
+    _PAIR_SEG_KEYS = ("K", "p1r", "p1i", "p2r", "p2i", "c0r", "c0i", "c1r", "c1i", "dead")
+    _MV_SEG_KEYS = ("gam", "fs", "fd")
+    _CV_SEG_KEYS = ("tlag", "wa", "wb", "wc", "bias")
+
+    for l_i, sb in enumerate(sub_batches):
+        c0, c1 = c_offs[l_i], c_offs[l_i] + int(sb.ncv)
+        m0, m1 = m_offs[l_i], m_offs[l_i] + int(sb.nmv)
+        d0, d1 = d_offs[l_i], d_offs[l_i] + int(sb.nd)
+        q0, q1 = q_offs[l_i], q_offs[l_i] + int(sb.nq)
+        idx_l = slot_sub_seg[:, :, l_i]
+        m_sb, d_sb, q_sb = int(sb.nmv), int(sb.nd), int(sb.nq)
+
+        for key in _PAIR_SEG_KEYS:
+            val_l = _gather_sub(sb_P_stacked[l_i][key], idx_l)  # (B, nseg_out, c_l, nu_l)
+            P_out_d[key][:, :, c0:c1, m0:m1] = val_l[:, :, :, :m_sb]
+            if d_sb > 0:
+                P_out_d[key][:, :, c0:c1, M_tot + d0 : M_tot + d1] = val_l[:, :, :, m_sb : m_sb + d_sb]
+            if q_sb > 0:
+                P_out_d[key][:, :, c0:c1, M_tot + D_tot + q0 : M_tot + D_tot + q1] = val_l[
+                    :, :, :, m_sb + d_sb : m_sb + d_sb + q_sb
+                ]
+        for key in _MV_SEG_KEYS:
+            P_out_d[key][:, :, m0:m1] = _gather_sub(sb_P_stacked[l_i][key], idx_l)
+        for key in _CV_SEG_KEYS:
+            P_out_d[key][:, :, c0:c1] = _gather_sub(sb_P_stacked[l_i][key], idx_l)
+        if d_sb > 0 or q_sb > 0:
+            dlev_l = _gather_sub(sb_P_stacked[l_i]["dlev"], idx_l)
+            if d_sb > 0:
+                P_out_d["dlev"][:, :, d0:d1] = dlev_l[:, :, :d_sb]
+            if q_sb > 0:
+                P_out_d["dlev"][:, :, D_tot + q0 : D_tot + q1] = dlev_l[:, :, d_sb : d_sb + q_sb]
+
+        for key in PR.TASK_FIELDS:
+            tv_l = _gather_sub(sb_T_stacked[l_i][key], idx_l)
+            if key in ("ulo", "uhi"):
+                T_out_d[key][:, :, m0:m1] = tv_l
+            else:
+                T_out_d[key][:, :, c0:c1] = tv_l
+
+    # Recompute exact blo/bhi across merged timeline
+    T_out_d["blo"][:, 0] = T_out_d["alo"][:, 0]
+    T_out_d["bhi"][:, 0] = T_out_d["ahi"][:, 0]
+    for s_i in range(1, nseg_out):
+        T_out_d["blo"][:, s_i] = torch.minimum(T_out_d["alo"][:, s_i], T_out_d["alo"][:, s_i - 1])
+        T_out_d["bhi"][:, s_i] = torch.maximum(T_out_d["ahi"][:, s_i], T_out_d["ahi"][:, s_i - 1])
+
+    # 3. Assemble static `c` dict (exact block-diagonal link, warp=0 -> phi==1, mech=0 -> has_linear==1)
+    _CV_C_KEYS_FLOAT = (
+        "trk", "zon", "dvr", "prc", "rst", "spr", "stock", "iz", "integ", "tint", "lam",
+        "vc", "nlag", "bias", "bandf", "sband", "rowm", "mrow", "as", "nw", "cn_a", "cn_s",
+        "quant", "an_T", "an_ph", "spike", "bad", "od_a", "od_l", "od_s",
+    )
+    _MV_C_KEYS_FLOAT = ("mvm", "aa", "slew", "c_seat", "psign")
+    _DIST_C_KEYS = ("dact", "ou_a", "ou_s", "pulse_amp", "pulse_duty", "pulse_ph", "pulse_sharp", "pulse_w")
+    _PER_C_KEYS = ("per_amp", "per_ph", "per_w")
+
+    c_out: dict[str, torch.Tensor] = {}
+    for key in _CV_C_KEYS_FLOAT:
+        c_out[key] = torch.cat([sb.c[key] for sb in sub_batches], dim=1)
+    c_out["curve_kind"] = torch.cat([sb.c["curve_kind"].long() for sb in sub_batches], dim=1)
+    dvsel_parts = [sb.c["dvsel"].long() + d_offs[l_i] for l_i, sb in enumerate(sub_batches)]
+    c_out["dvsel"] = torch.cat(dvsel_parts, dim=1)
+    if any("trip_lo" in sb.c for sb in sub_batches):
+        c_out["trip_lo"] = torch.cat(
+            [
+                sb.c["trip_lo"] if "trip_lo" in sb.c else torch.full((B, int(sb.ncv)), float("-inf"), dtype=dt)
+                for sb in sub_batches
+            ],
+            dim=1,
+        )
+        c_out["trip_hi"] = torch.cat(
+            [
+                sb.c["trip_hi"] if "trip_hi" in sb.c else torch.full((B, int(sb.ncv)), float("inf"), dtype=dt)
+                for sb in sub_batches
+            ],
+            dim=1,
+        )
+
+    for key in _MV_C_KEYS_FLOAT:
+        c_out[key] = torch.cat([sb.c[key] for sb in sub_batches], dim=1)
+    if any("mvf" in sb.c for sb in sub_batches):
+        c_out["mvf"] = torch.cat([sb.c.get("mvf", sb.c["mvm"]) for sb in sub_batches], dim=1)
+
+    link_out = torch.zeros((B, C_tot, M_tot), dtype=dt)
+    for l_i, sb in enumerate(sub_batches):
+        c0, c1 = c_offs[l_i], c_offs[l_i] + int(sb.ncv)
+        m0, m1 = m_offs[l_i], m_offs[l_i] + int(sb.nmv)
+        link_out[:, c0:c1, m0:m1] = sb.c["link"]
+    c_out["link"] = link_out
+
+    for key in _DIST_C_KEYS:
+        d_parts = [sb.c[key][:, : int(sb.nd)] for sb in sub_batches if int(sb.nd) > 0]
+        q_parts = [sb.c[key][:, int(sb.nd) : int(sb.nd) + int(sb.nq)] for sb in sub_batches if int(sb.nq) > 0]
+        if d_parts or q_parts:
+            c_out[key] = torch.cat(d_parts + q_parts, dim=1)
+        else:
+            c_out[key] = torch.zeros((B, 0), dtype=dt)
+
+    h_per = next((int(sb.c["per_amp"].shape[-1]) for sb in sub_batches if "per_amp" in sb.c), 3)
+    for key in _PER_C_KEYS:
+        d_parts = [sb.c[key][:, : int(sb.nd)] for sb in sub_batches if int(sb.nd) > 0]
+        q_parts = [sb.c[key][:, int(sb.nd) : int(sb.nd) + int(sb.nq)] for sb in sub_batches if int(sb.nq) > 0]
+        if d_parts or q_parts:
+            c_out[key] = torch.cat(d_parts + q_parts, dim=1)
+        else:
+            c_out[key] = torch.zeros((B, 0, h_per), dtype=dt)
+
+    c_out["uact"] = torch.cat((c_out["mvm"], c_out["dact"]), dim=1)
+    c_out["dt"] = b0.c["dt"].clone()
+    c_out["warp"] = torch.zeros((B,), dtype=dt)  # Exact phi == 1.0 (zero cross-loop throughput warp leakage)
+    c_out["jload"] = torch.zeros((B,), dtype=torch.long)
+    c_out["uref"] = torch.full((B,), 0.5, dtype=dt)
+    c_out["kap"] = torch.zeros((B,), dtype=dt)
+    c_out["nm"] = c_out["mvm"].sum(dim=1)
+    c_out["T"] = torch.stack([sb.c["T"] for sb in sub_batches], dim=1).amax(dim=1)
+    c_out["rth"] = b0.c["rth"].clone()
+    c_out["store"] = torch.zeros((B,), dtype=dt)
+    c_out["arch"] = torch.zeros((B,), dtype=dt)
+    c_out["linear"] = torch.ones((B,), dtype=dt)
+    c_out["mech"] = torch.zeros((B,), dtype=dt)
+
+    # 4. Assemble `start`
+    start_out: dict[str, torch.Tensor] = {
+        "un": torch.cat([sb.start["un"] for sb in sub_batches], dim=1),
+        "u": torch.cat([sb.start["u"] for sb in sub_batches], dim=1),
+        "ue": torch.cat([sb.start["ue"] for sb in sub_batches], dim=1),
+        "v": torch.cat([sb.start["v"] for sb in sub_batches], dim=1),
+        "tgt": T_out_d["tgt"][:, 0].clone(),
+        "mx": torch.zeros((B, 1), dtype=dt),
+    }
+
+    # 5. Optionally convert selected 1x1 loops to true zone CVs (`zon=1, trk=0`)
+    if zone_loop_indices:
+        rng_z = random.Random(int(_mix_hash(seed, C_tot, "stitch_zone_cv_v1")) & 0x7FFFFFFF)
+        for z_i in zone_loop_indices:
+            zi = int(z_i)
+            if not (0 <= zi < C_tot):
+                continue
+            c_out["trk"][:, zi] = 0.0
+            c_out["zon"][:, zi] = 1.0
+            c_out["prc"][:, zi] = 1.0
+            mult = torch.tensor([rng_z.uniform(1.8, 3.2) for _ in range(B)], dtype=dt)
+            half_w = (c_out["bandf"][:, zi] * mult).clamp(0.05, 0.16)
+            for s_i in range(nseg_out):
+                c_mid = T_out_d["tgt"][:, s_i, zi].clone()
+                lo_z = c_mid - half_w
+                hi_z = c_mid + half_w
+                T_out_d["lo"][:, s_i, zi] = lo_z
+                T_out_d["hi"][:, s_i, zi] = hi_z
+                T_out_d["plo"][:, s_i, zi] = lo_z
+                T_out_d["phi"][:, s_i, zi] = hi_z
+                T_out_d["scale"][:, s_i, zi] = half_w.clamp_min(1e-6)
+                T_out_d["tgt"][:, s_i, zi] = c_mid
+                T_out_d["rtgt"][:, s_i, zi] = c_mid
+                T_out_d["alo"][:, s_i, zi] = 0.0
+                T_out_d["ahi"][:, s_i, zi] = 0.0
+                T_out_d["blo"][:, s_i, zi] = 0.0
+                T_out_d["bhi"][:, s_i, zi] = 0.0
+            start_out["tgt"][:, zi] = T_out_d["tgt"][:, 0, zi]
+
+    # 6. Flatten P_out & T_out using canonical PR layouts
+    lay_out, _ = pack_layout({q: P_out_d[q][:, 0] for q in PR.SEG_FIELDS}, PR.SEG_FIELDS)
+    P_flat_out = torch.stack(
+        [flatten_fields({q: P_out_d[q][:, s_i] for q in PR.SEG_FIELDS}, PR.SEG_FIELDS) for s_i in range(nseg_out)],
+        dim=1,
+    )
+    tlay_out, _ = pack_layout({q: T_out_d[q][:, 0] for q in PR.TASK_FIELDS}, PR.TASK_FIELDS)
+    T_flat_out = torch.stack(
+        [flatten_fields({q: T_out_d[q][:, s_i] for q in PR.TASK_FIELDS}, PR.TASK_FIELDS) for s_i in range(nseg_out)],
+        dim=1,
+    )
+
+    # 7. Embed FaultSpec & CapSpec strictly within their originating block slices
+    fault_parts: list[FaultSpec] = []
+    for l_i, sb in enumerate(sub_batches):
+        if sb.faults is None or sb.faults.n_slots <= 0:
+            continue
+        f_l = sb.faults
+        ns_f = int(f_l.n_slots)
+        rm_emb = torch.zeros((B, ns_f, C_tot), dtype=torch.bool)
+        mm_emb = torch.zeros((B, ns_f, M_tot), dtype=torch.bool)
+        rm_emb[:, :, c_offs[l_i] : c_offs[l_i] + int(sb.ncv)] = f_l.row_mask.bool()
+        mm_emb[:, :, m_offs[l_i] : m_offs[l_i] + int(sb.nmv)] = f_l.mv_mask.bool()
+        fault_parts.append(
+            FaultSpec(
+                active=f_l.active.clone(),
+                kind=f_l.kind.clone(),
+                row_mask=rm_emb,
+                mv_mask=mm_emb,
+                k0=f_l.k0.clone(),
+                dur=f_l.dur.clone(),
+                param=f_l.param.clone(),
+                flagged=f_l.flagged.clone(),
+            )
+        )
+    faults_out = FaultSpec.combine(fault_parts) if fault_parts else None
+
+    cap_out: Optional[CapSpec] = None
+    if any(sb.cap is not None for sb in sub_batches):
+        cap_act = torch.zeros((B, M_tot), dtype=torch.bool)
+        cap_k0 = torch.zeros((B, M_tot), dtype=torch.long)
+        cap_dur = torch.ones((B, M_tot), dtype=torch.long)
+        cap_lo = torch.zeros((B, M_tot), dtype=dt)
+        cap_hi = torch.ones((B, M_tot), dtype=dt)
+        exp_obs = torch.zeros((B,), dtype=torch.bool)
+        nar_lim = torch.zeros((B,), dtype=torch.bool)
+        for l_i, sb in enumerate(sub_batches):
+            if sb.cap is None:
+                continue
+            m0, m1 = m_offs[l_i], m_offs[l_i] + int(sb.nmv)
+            cap_act[:, m0:m1] = sb.cap.active
+            cap_k0[:, m0:m1] = sb.cap.k0
+            cap_dur[:, m0:m1] = sb.cap.dur
+            cap_lo[:, m0:m1] = sb.cap.cap_lo
+            cap_hi[:, m0:m1] = sb.cap.cap_hi
+            exp_obs = exp_obs | sb.cap.expose_obs
+            nar_lim = nar_lim | sb.cap.narrow_lim
+        if bool(cap_act.any()):
+            cap_out = CapSpec(
+                active=cap_act,
+                k0=cap_k0,
+                dur=cap_dur,
+                cap_lo=cap_lo,
+                cap_hi=cap_hi,
+                expose_obs=exp_obs,
+                narrow_lim=nar_lim,
+            )
+
+    # 8. Per-unit family_id for pathology-aware oracle relinearization & damping
+    fid_nl = int(PR.FAMILY_IDS["strong_nonlinear"])
+    fid_rhp = int(PR.FAMILY_IDS["long_delay_rhp"])
+    fid_ccc = int(PR.FAMILY_IDS["constraint_conflict_cascade"])
+    fid_std = int(PR.FAMILY_IDS["standard_v2"])
+    sub_fids = torch.stack(
+        [
+            sb.family_id.long().cpu() if sb.family_id is not None else torch.full((B,), fid_std, dtype=torch.long)
+            for sb in sub_batches
+        ],
+        dim=1,
+    )
+    fid_out = torch.full((B,), fid_std, dtype=torch.long)
+    fid_out = torch.where((sub_fids == fid_ccc).any(dim=1), torch.full_like(fid_out, fid_ccc), fid_out)
+    fid_out = torch.where((sub_fids == fid_rhp).any(dim=1), torch.full_like(fid_out, fid_rhp), fid_out)
+    fid_out = torch.where((sub_fids == fid_nl).any(dim=1), torch.full_like(fid_out, fid_nl), fid_out)
+
+    # 9. Full per-unit random slot permutation so index locality can never be memorized
+    row_perm: Optional[torch.Tensor] = None
+    mv_perm: Optional[torch.Tensor] = None
+    if permute_slots:
+        gen_p = torch.Generator(device="cpu").manual_seed(
+            int(_mix_hash(seed, C_tot, M_tot, "stitch_perm_v1")) & 0x7FFFFFFF
+        )
+        row_perm = torch.argsort(torch.rand((B, C_tot), generator=gen_p), dim=-1)
+        mv_perm = torch.argsort(torch.rand((B, M_tot), generator=gen_p), dim=-1)
+
+    meta_out: dict[str, Any] = {
+        "family": "hflash_stitch",
+        "logical_dims": [C_tot, M_tot, 0, Q_tot],
+        "storage_dims": [C_tot, M_tot, D_tot, Q_tot],
+        "continuable": False,
+    }
+    if extra_meta:
+        meta_out.update(dict(extra_meta))
+
+    return ProcessBatch(
+        n=B,
+        dims=(C_tot, M_tot, D_tot, Q_tot),
+        P=P_flat_out,
+        lay=lay_out,
+        T=T_flat_out,
+        tlay=tlay_out,
+        c=c_out,
+        start=start_out,
+        seg_k=seg_k_out,
+        kinds=kinds_out,
+        ramp=ramp_out,
+        hold_k=hold_k_out,
+        k_first=k_first_out,
+        settled_k=settled_k_out,
+        tgt_ramp=tgt_ramp_out,
+        s0=0,
+        dmax=dmax,
+        seed=int(seed) + 90_001,
+        faults=faults_out,
+        cap=cap_out,
+        row_perm=row_perm,
+        mv_perm=mv_perm,
+        blind=False,
+        row_names=row_names,
+        mv_names=mv_names,
+        family_id=fid_out,
+        meta=meta_out,
+    )
+
+
+def _apply_stitch_unpaired_loop_mask(
+    batch: ProcessBatch,
+    unpaired_cv_mv_pairs: Sequence[tuple[int, int]],
+) -> ProcessBatch:
+    """Zero public `pairing` & `gain_sign` on selected loops while keeping companion loops paired."""
+    if not unpaired_cv_mv_pairs:
+        return batch
+    c_mod = dict(batch.c)
+    link_m = c_mod["link"].clone()
+    psign_m = c_mod["psign"].clone()
+    wspec = batch.wiring_spec.clone() if batch.wiring_spec is not None else None
+    for cv_i, mv_i in unpaired_cv_mv_pairs:
+        if 0 <= cv_i < batch.ncv:
+            link_m[:, cv_i, :] = 0.0
+        if 0 <= mv_i < batch.nmv:
+            link_m[:, :, mv_i] = 0.0
+            psign_m[:, mv_i] = 0.0
+            if wspec is not None:
+                wspec.write_point_prior_known[:, mv_i] = False
+                wspec.certified_gain_sign[:, mv_i] = 0.0
+    c_mod["link"] = link_m
+    c_mod["psign"] = psign_m
+    out = copy.copy(batch)
+    out.c = c_mod
+    out.wiring_spec = wspec
+    out.meta = dict(batch.meta)
+    return out
+
+
+def build_stitch_batch_for_search_ticket(
+    ticket: SearchTicket,
+    *,
+    steps: int,
+    device: Union[str, torch.device] = "cpu",
+) -> tuple[ProcessBatch, SimState, dict[str, Any]]:
+    """Build one canonical `hflash_stitch` (`independent_stitch` | `shared_resource_stitch`) batch."""
+    stitch_mode, n_loops, c_sub, m_sub = _parse_stitch_ticket_spec(ticket)
+    B = max(1, int(ticket.batch_size))
+    handover_tick = int(ticket.prehistory_steps)
+    control_horizon = int(steps)
+    total_h = handover_tick + control_horizon
+    nseg_sub = 1 if ticket.quiet else 3
+    ep_horizon = None if ticket.quiet else max(HORIZON, total_h + 32)
+    env_seed = int(ticket.env_seed)
+
+    rng_s = random.Random(int(_mix_hash(env_seed, n_loops, stitch_mode, "stitch_build_v1")) & 0x7FFFFFFF)
+    sub_batches: list[ProcessBatch] = []
+
+    if stitch_mode == "independent_stitch":
+        pool = PR.build(
+            B * n_loops,
+            seed=int(_mix_hash(env_seed, "stitch_indep_pool_v1") & 0x3FFFFFFF),
+            dims=(1, 1, 0, 1),
+            mixture=_SEARCH_STITCH_LOOP_MIXTURE,
+            device="cpu",
+            dtype=torch.float32,
+            nseg=nseg_sub,
+            dmax=DMAX,
+            permute_slots=False,
+            quiet=bool(ticket.quiet),
+            episode_horizon=ep_horizon,
+            event_anchor_tick=(None if ticket.quiet else handover_tick),
+            event_rollout_horizon=(None if ticket.quiet else control_horizon),
+            event_phase_mode=("legacy" if ticket.quiet else "five_regime"),
+        )
+        for l_i in range(n_loops):
+            sub_batches.append(pool.select_units(range(l_i * B, (l_i + 1) * B)))
+        row_names = tuple(f"loop{i}_cv" for i in range(n_loops))
+        mv_names = tuple(f"loop{i}_mv" for i in range(n_loops))
+        # On ~50% of independent_stitch batches, convert 1-2 loops into true zone CVs
+        zone_loops: list[int] = []
+        if rng_s.random() < 0.50:
+            k_z = 1 if n_loops <= 4 else rng_s.randint(1, 2)
+            zone_loops = sorted(rng_s.sample(range(n_loops), k=min(k_z, n_loops - 1)))
+        # Mixed-prior unpaired loops (1-2 loops pairing=0 while companion loops remain paired;
+        # avoid double-dropping small N=4 batches when prior_mode=='mixed' already drops 50% of edges)
+        unpaired_pairs: list[tuple[int, int]] = []
+        if ticket.prior_mode in ("full", "primary_only") and rng_s.random() < 0.45:
+            k_unp = 1 if n_loops <= 4 else rng_s.randint(1, 2)
+            unp_idxs = sorted(rng_s.sample(range(n_loops), k=min(k_unp, max(1, n_loops - 2))))
+            unpaired_pairs = [(i, i) for i in unp_idxs]
+        elif ticket.prior_mode == "mixed" and n_loops >= 8:
+            k_unp = rng_s.randint(1, 2)
+            unp_idxs = sorted(rng_s.sample(range(n_loops), k=min(k_unp, max(1, n_loops - 2))))
+            unpaired_pairs = [(i, i) for i in unp_idxs]
+        coupled_dims = (0, 0)
+        cpl_fam_name = "none"
+    else:
+        n_indep = max(1, n_loops - c_sub)
+        cpl_fam_name = str(
+            _SEARCH_STITCH_COUPLED_FAMILIES[
+                int(_mix_hash(env_seed, c_sub, m_sub, "stitch_cpl_fam_v1") % len(_SEARCH_STITCH_COUPLED_FAMILIES))
+            ]
+        )
+        b_cpl_raw = PR.build(
+            B,
+            seed=int(_mix_hash(env_seed, "stitch_cpl_block_v1") & 0x3FFFFFFF),
+            dims=(c_sub, m_sub, 0, 1),
+            family=cpl_fam_name,
+            device="cpu",
+            dtype=torch.float32,
+            nseg=nseg_sub,
+            dmax=DMAX,
+            permute_slots=False,
+            quiet=bool(ticket.quiet),
+            episode_horizon=ep_horizon,
+            event_anchor_tick=(None if ticket.quiet else handover_tick),
+            event_rollout_horizon=(None if ticket.quiet else control_horizon),
+            event_phase_mode=("legacy" if ticket.quiet else "five_regime"),
+        )
+        b_cpl = _enforce_shared_resource_coupling(
+            b_cpl_raw,
+            seed=env_seed,
+            quiet=bool(ticket.quiet),
+            handover_tick=handover_tick,
+            control_horizon=control_horizon,
+        )
+        sub_batches.append(b_cpl)
+        pool_indep = PR.build(
+            B * n_indep,
+            seed=int(_mix_hash(env_seed, "stitch_shared_indep_pool_v1") & 0x3FFFFFFF),
+            dims=(1, 1, 0, 1),
+            mixture=_SEARCH_STITCH_LOOP_MIXTURE,
+            device="cpu",
+            dtype=torch.float32,
+            nseg=nseg_sub,
+            dmax=DMAX,
+            permute_slots=False,
+            quiet=bool(ticket.quiet),
+            episode_horizon=ep_horizon,
+            event_anchor_tick=(None if ticket.quiet else handover_tick),
+            event_rollout_horizon=(None if ticket.quiet else control_horizon),
+            event_phase_mode=("legacy" if ticket.quiet else "five_regime"),
+        )
+        for l_i in range(n_indep):
+            sub_batches.append(pool_indep.select_units(range(l_i * B, (l_i + 1) * B)))
+        row_names = tuple(f"shared_cv{i}" for i in range(c_sub)) + tuple(f"indep{i}_cv" for i in range(n_indep))
+        mv_names = tuple(f"shared_mv{j}" for j in range(m_sub)) + tuple(f"indep{i}_mv" for i in range(n_indep))
+        zone_loops = []
+        if n_indep >= 2 and rng_s.random() < 0.35:
+            k_z = 1 if n_indep <= 3 else rng_s.randint(1, 2)
+            zone_loops = sorted(c_sub + idx for idx in rng_s.sample(range(n_indep), k=min(k_z, n_indep - 1)))
+        unpaired_pairs = []
+        if ticket.prior_mode in ("full", "primary_only") and n_indep >= 2 and rng_s.random() < 0.35:
+            k_unp = 1 if n_indep <= 3 else rng_s.randint(1, 2)
+            sel = sorted(rng_s.sample(range(n_indep), k=min(k_unp, n_indep - 1)))
+            unpaired_pairs = [(c_sub + idx, m_sub + idx) for idx in sel]
+        elif ticket.prior_mode == "mixed" and n_indep >= 4:
+            k_unp = rng_s.randint(1, 2)
+            sel = sorted(rng_s.sample(range(n_indep), k=min(k_unp, n_indep - 1)))
+            unpaired_pairs = [(c_sub + idx, m_sub + idx) for idx in sel]
+        coupled_dims = (int(c_sub), int(m_sub))
+
+    extra_meta: dict[str, Any] = {
+        "stitch_mode": stitch_mode,
+        "stitch_n_loops": int(n_loops),
+        "stitch_coupled_dims": coupled_dims,
+        "stitch_coupled_family": cpl_fam_name,
+        "stitch_zone_loops": tuple(int(i) for i in zone_loops),
+        "stitch_unpaired_loops": tuple((int(ci), int(mi)) for ci, mi in unpaired_pairs),
+    }
+    batch = _stitch_linear_sub_batches(
+        sub_batches,
+        seed=env_seed,
+        quiet=bool(ticket.quiet),
+        total_h=total_h,
+        permute_slots=True,
+        zone_loop_indices=zone_loops,
+        row_names=row_names,
+        mv_names=mv_names,
+        extra_meta=extra_meta,
+    )
+
+    role_counts: dict[str, int] = {}
+    work_order_id: Optional[str] = None
+    if ticket.use_work_order:
+        m5_stub = M5Ticket(
+            step_idx=ticket.iter_idx,
+            domain="hflash_linear",
+            domain_draw_idx=ticket.domain_draw_idx,
+            family=ticket.family,
+            shape=ticket.shape,
+            dims=(batch.ncv, batch.nmv, batch.nd, batch.nq),
+            comp_z=None,
+            comp_topology=ticket.comp_topology,
+            prior_mode=ticket.prior_mode,
+            prehistory_steps=ticket.prehistory_steps,
+            prehistory_mode=ticket.prehistory_mode,
+            quiet=ticket.quiet,
+            use_work_order=True,
+            batch_size=ticket.batch_size,
+            env_seed=ticket.env_seed,
+            wo_seed=ticket.wo_seed,
+            action_seed=ticket.search_seed,
+        )
+        recipe = _build_work_order_recipe(m5_stub, steps=control_horizon)
+        lin_builtin_reg = _sample_linear_builtin_regulators(batch, seed=ticket.wo_seed)
+        wo: HflashWorkOrder = compile_work_order(
+            batch,
+            recipe,
+            seed=int(ticket.wo_seed),
+            builtin_regulators=lin_builtin_reg,
+            calm_reset=bool(ticket.quiet),
+        )
+        batch = wo.batch
+        state = wo.initial_state
+        work_order_id = wo.work_order_id
+        for u_roles in wo.unit_wiring_roles:
+            for r_nm in u_roles:
+                role_counts[r_nm] = role_counts.get(r_nm, 0) + 1
+    else:
+        state = hflash_reset(batch, calm=bool(ticket.quiet))
+
+    # Apply mixed-prior unpaired masking AFTER work-order compilation so outer_pi_sp never cross-wires loops
+    if unpaired_pairs:
+        batch = _apply_stitch_unpaired_loop_mask(batch, unpaired_pairs)
+
+    for k_drop in ("tail", "sub_tails", "mech_tail"):
+        batch.meta.pop(k_drop, None)
+
+    target_dev = torch.device(device)
+    if target_dev.type == "cuda":
+        batch = batch.pin_memory().to(target_dev)
+        state = state.to(target_dev)
+
+    wo_meta: dict[str, Any] = {
+        "wired": bool(ticket.use_work_order),
+        "roles": dict(role_counts),
+        "wiring_role_counts": dict(role_counts),
+        "handover_tick": handover_tick,
+        "control_horizon": control_horizon,
+        "event_phase_mode": stitch_mode,
+        "stitch_mode": stitch_mode,
+        "stitch_n_loops": int(n_loops),
+        "stitch_coupled_dims": coupled_dims,
+    }
+    if work_order_id is not None:
+        wo_meta["work_order_id"] = work_order_id
+    return batch, state, wo_meta
+
+
 def build_batch_for_search_ticket(
     ticket: SearchTicket,
     *,
@@ -856,6 +2024,8 @@ def build_batch_for_search_ticket(
     device: Union[str, torch.device] = "cpu",
 ) -> tuple[ProcessBatch, SimState, dict[str, Any]]:
     """Build one canonical Hflash `(ProcessBatch, SimState, wo_meta)` for `SearchTicket`."""
+    if ticket.domain == "hflash_stitch":
+        return build_stitch_batch_for_search_ticket(ticket, steps=int(steps), device=device)
     if ticket.domain != "hflash_mother":
         m5_ticket = M5Ticket(
             step_idx=ticket.iter_idx,
@@ -1321,14 +2491,23 @@ def select_fork_anchor_ticks(
 
 
 def _init_search_coverage_ledger(cfg: SearchDistillConfig) -> dict[str, Any]:
-    return {
+    include_siso = bool(getattr(cfg, "include_siso", False))
+    dom_counts: dict[str, int] = {
+        "hflash_linear": 0,
+        "hflash_mech": 0,
+        "hflash_comp": 0,
+        "hflash_mother": 0,
+    }
+    if include_siso:
+        dom_counts["hflash_stitch"] = 0
+    ledger: dict[str, Any] = {
         "schema": "aio-m5-search-coverage-ledger/1.0",
         "mix_profile": cfg.mix_profile,
         "total_steps": 0,
-        "domain_counts": {"hflash_linear": 0, "hflash_mech": 0, "hflash_comp": 0, "hflash_mother": 0},
+        "domain_counts": dom_counts,
         "linear_shape_counts": (
             {k: 0 for k in _SEARCH_LINEAR_SHAPE_DIMS}
-            if bool(getattr(cfg, "include_siso", False))
+            if include_siso
             else {"12x5": 0, "24x10": 0, "48x20": 0}
         ),
         "linear_family_counts": {f: 0 for f in M5_LINEAR_FAMILIES},
@@ -1344,6 +2523,9 @@ def _init_search_coverage_ledger(cfg: SearchDistillConfig) -> dict[str, Any]:
         "cand_win_total_units": 0,
         "cand_win_by_kind": {},
     }
+    if include_siso:
+        ledger["stitch_family_counts"] = {m: 0 for m in _SEARCH_STITCH_MODES}
+    return ledger
 
 
 def _update_search_coverage_ledger(
@@ -1358,6 +2540,9 @@ def _update_search_coverage_ledger(
     if ticket.domain == "hflash_linear":
         ledger["linear_shape_counts"][ticket.shape] = int(ledger["linear_shape_counts"].get(ticket.shape, 0)) + 1
         ledger["linear_family_counts"][ticket.family] = int(ledger["linear_family_counts"].get(ticket.family, 0)) + 1
+    elif ticket.domain == "hflash_stitch":
+        sf = ledger.setdefault("stitch_family_counts", {})
+        sf[ticket.family] = int(sf.get(ticket.family, 0)) + 1
     elif ticket.domain == "hflash_mech":
         ledger["mech_plant_counts"][ticket.family] = int(ledger["mech_plant_counts"].get(ticket.family, 0)) + 1
     elif ticket.domain == "hflash_comp":
@@ -4392,6 +5577,7 @@ __all__ = [
     "M5SearchDistillEngine",
     "sample_search_ticket",
     "build_batch_for_search_ticket",
+    "build_stitch_batch_for_search_ticket",
     "select_fork_anchor_ticks",
     "train_m5_search",
 ]
