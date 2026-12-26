@@ -38,7 +38,9 @@ from hflash.core.step import observe as hflash_observe, reset as hflash_reset
 from scripts.train_m6 import build_arg_parser, build_m6_train_config_from_args
 from scripts.train_m6_priv_teacher import (
     _build_stage_a_pi_optimizer,
+    _collect_stage_a,
     _stage_a_student_prob,
+    _stationary_discounted_returns,
     build_arg_parser as build_teacher_arg_parser,
     eval_priv_teacher_dev,
     train_priv_teacher,
@@ -539,11 +541,14 @@ def test_priv_teacher_detach_value_zero_backbone_grad_and_schedule() -> None:
         if any(tok in n for tok in ("value_head.", "mu_head.3.", "log_std_head.", "cv_proj", "mv_proj", "gru")):
             assert id(p) not in muon_ids, f"{n} must not be assigned to Muon"
 
-    # 3. Stage A DAgger schedule: 0.0 for first 30% and step % 4 == 0, then smooth 0.0 -> 0.4
-    assert all(_stage_a_student_prob(s, 80) == 0.0 for s in range(1, 25))
+    # 3. Stage A early DAgger schedule: 0.0 for step <= 2, step % 4 == 0, or bc_iters <= 1; else 0.15 -> 0.50
+    assert _stage_a_student_prob(1, 1) == 0.0
+    assert _stage_a_student_prob(1, 80) == 0.0 and _stage_a_student_prob(2, 80) == 0.0
     assert all(_stage_a_student_prob(s, 80) == 0.0 for s in range(4, 81, 4))
-    assert 0.0 < _stage_a_student_prob(25, 80) < _stage_a_student_prob(53, 80) < _stage_a_student_prob(79, 80) <= 0.4
-    assert _stage_a_student_prob(79, 80) == pytest.approx(0.4 * 55.0 / 56.0, rel=1e-5)
+    assert _stage_a_student_prob(3, 80) == pytest.approx(0.15, rel=1e-5)
+    assert _stage_a_student_prob(3, 80) < _stage_a_student_prob(41, 80) < _stage_a_student_prob(79, 80) <= 0.50
+    assert _stage_a_student_prob(79, 80) == pytest.approx(0.15 + 0.35 * 76.0 / 77.0, rel=1e-5)
+    assert _stage_a_student_prob(81, 81) == pytest.approx(0.50, rel=1e-5)
 
 
 def test_priv_teacher_decoupled_stage_a_ring_stage_b_ev_and_resume_parity(tmp_path: Path) -> None:
@@ -551,6 +556,8 @@ def test_priv_teacher_decoupled_stage_a_ring_stage_b_ev_and_resume_parity(tmp_pa
     defs = t_ap.parse_args([])
     assert defs.bc_lr == pytest.approx(5e-4)
     assert defs.value_lr == pytest.approx(1e-3)
+    assert defs.exec_noise_std == pytest.approx(0.25)
+    assert defs.exec_noise_prob == pytest.approx(0.50)
     assert defs.bc_updates_per_iter == 6
     assert defs.bc_ring_size == 8
 
@@ -611,3 +618,57 @@ def test_priv_teacher_decoupled_stage_a_ring_stage_b_ev_and_resume_parity(tmp_pa
     assert s_leg["completed_step"] == 2
 
 
+def test_priv_teacher_stage_a_exec_noise_and_stationary_returns() -> None:
+    # (a) Execution noise perturbs executed Oracle actions (`prev_act` at next tick) while supervising on clean `oracle_a_can`
+    torch.manual_seed(7301)
+    cfg = M6PrivConfig(d_ch=64, d_edge=32, n_layers=1, n_heads=4, d_z=32, d_z_edge=16)
+    teacher = M6PrivTeacher(cfg).eval()
+    t_ap = build_teacher_arg_parser()
+    base = [
+        "--seed", "7301", "--device", "cpu", "--no-bf16",
+        "--bc-episode-steps", "10", "--oracle-horizon", "16", "--oracle-replan-every", "2",
+    ]
+    args_noisy = t_ap.parse_args(base + ["--exec-noise-std", "0.25", "--exec-noise-prob", "0.50"])
+    args_clean = t_ap.parse_args(base + ["--exec-noise-std", "0.0", "--exec-noise-prob", "0.0"])
+    tkt = _tiny_linear_ticket(17, prehistory=4, prior_mode="full", batch_size=4)
+    pre = int(tkt.prehistory_steps)
+
+    traj_clean, _ = _collect_stage_a(teacher, tkt, step_idx=1, p_student=0.0, args=args_clean, dev=torch.device("cpu"), ac_type="cpu", use_bf16=False, prefetcher=None)
+    traj_noisy, _ = _collect_stage_a(teacher, tkt, step_idx=1, p_student=0.0, args=args_noisy, dev=torch.device("cpu"), ac_type="cpu", use_bf16=False, prefetcher=None)
+
+    # At t=0 both rollouts share identical prehistory state -> clean Oracle supervision label must be identical!
+    assert torch.allclose(traj_noisy["oracle_a_can"][:, 0], traj_clean["oracle_a_can"][:, 0], atol=1e-6)
+    # Executed action at t=0 is stored in mv_feat[:, pre + 1, :, 2] (`pa_can = exec_0 * s_sign[pre+1]`).
+    # Clean rollout executes exact Oracle action; noisy rollout perturbs execution away from the clean target!
+    pa_clean_pub = traj_clean["mv_feat"][:, pre + 1 :, :, 2] * traj_clean["s_sign"][:, pre + 1 :]
+    ora_clean_pub = traj_clean["oracle_a_can"][:, :-1] * traj_clean["s_sign"][:, pre:-1]
+    am_clean = traj_clean["act_mask"][:, :-1]
+    assert bool(am_clean.any().item())
+    assert (pa_clean_pub[am_clean] - ora_clean_pub[am_clean]).abs().max().item() < 1e-5
+
+    pa_noisy_pub = traj_noisy["mv_feat"][:, pre + 1 :, :, 2] * traj_noisy["s_sign"][:, pre + 1 :]
+    ora_noisy_pub = traj_noisy["oracle_a_can"][:, :-1] * traj_noisy["s_sign"][:, pre:-1]
+    diff_noisy = (pa_noisy_pub - ora_noisy_pub).abs()
+    assert diff_noisy.max().item() > 0.05, "Expected execution noise to perturb executed actions relative to clean Oracle targets"
+    assert (pa_noisy_pub[:, 0] - pa_clean_pub[:, 0]).abs().max().item() > 0.05
+
+    # Quiet tickets MUST NOT receive execution noise
+    tkt_quiet = SearchTicket(**{**tkt.__dict__, "quiet": True})
+    tq_clean, _ = _collect_stage_a(teacher, tkt_quiet, step_idx=1, p_student=0.0, args=args_clean, dev=torch.device("cpu"), ac_type="cpu", use_bf16=False, prefetcher=None)
+    tq_noisy, _ = _collect_stage_a(teacher, tkt_quiet, step_idx=1, p_student=0.0, args=args_noisy, dev=torch.device("cpu"), ac_type="cpu", use_bf16=False, prefetcher=None)
+    assert torch.allclose(tq_noisy["mv_feat"], tq_clean["mv_feat"], atol=1e-6)
+    assert torch.allclose(tq_noisy["oracle_a_can"], tq_clean["oracle_a_can"], atol=1e-6)
+
+    # (b) Stationary infinite-horizon Stage A return identity: constant cost c -> R[:, t] == -c / (1 - gamma) for EVERY t
+    gamma = 0.995
+    c_vals = torch.tensor([[2.5], [0.4], [12.0]], dtype=torch.float32)
+    costs_const = c_vals.expand(3, 64).clone()
+    R_const = _stationary_discounted_returns(costs_const, gamma)
+    expected = (-c_vals / (1.0 - gamma)).expand(3, 64)
+    assert torch.allclose(R_const, expected, rtol=1e-5, atol=1e-4)
+    assert (symlog(R_const) - symlog(R_const[:, :1])).abs().max().item() < 1e-5
+
+    # Exact non-constant check (verifies costs[:, -1] is not double-counted)
+    costs_var = torch.tensor([[1.0, 2.0, 4.0]], dtype=torch.float32)
+    R_var = _stationary_discounted_returns(costs_var, 0.9)
+    assert torch.allclose(R_var, torch.tensor([[-35.2, -38.0, -40.0]], dtype=torch.float32), atol=1e-5)

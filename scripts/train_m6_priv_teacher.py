@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Standalone Fast GPU Trainer for Route 2 Privileged Neural Teacher (`M6PrivTeacher`, ~10M params).
 
-  - Stage A (`--bc-iters 80`): Fast Oracle warm-start (`AdaptiveCausalOracleM2`) + decoupled symlog
-    value regression (`detach_value=True`) + replay ring + Smooth DAgger (`p_student` ramp `0 -> 0.4`
-    after 30% warmup) with `MuonAdamW` policy optimizer and dedicated `AdamW` value optimizer.
+  - Stage A (`--bc-iters 80`): Fast Oracle warm-start (`AdaptiveCausalOracleM2`) + Oracle execution
+    noise (`--exec-noise-std 0.25`, `--exec-noise-prob 0.50`) + early Smooth DAgger (`p_student`
+    ramp `0.15 -> 0.50` from step 3) + stationary infinite-horizon symlog value regression
+    (`detach_value=True`) + replay ring with `MuonAdamW` policy optimizer and `AdamW` value optimizer.
   - Stage B (`--ppo-iters 300`): Drops Oracle completely -> pure GPU Privileged PPO/GAE
     self-improvement with frozen Stage-A anchor KL and decoupled value head updates.
   - Strictly training-only: checkpoints carry `"privileged_teacher": True` (rejected by
@@ -51,12 +52,23 @@ _PI_MUON_EXCLUDE = ("mu_head.3.", "log_std_head.", "cv_proj", "mv_proj", "gru")
 
 
 def _stage_a_student_prob(step: int, bc_iters: int) -> float:
-    if bc_iters <= 1 or step % 4 == 0:
+    if bc_iters <= 1 or step <= 2 or step % 4 == 0:
         return 0.0
-    warmup = max(1, int(round(0.30 * bc_iters)))
-    if step <= warmup:
-        return 0.0
-    return 0.4 * min(1.0, float(step - warmup) / float(max(1, bc_iters - warmup)))
+    return 0.15 + 0.35 * min(1.0, float(step - 3) / float(max(1, bc_iters - 3)))
+
+
+def _stationary_discounted_returns(costs: torch.Tensor, gamma: float) -> torch.Tensor:
+    g = float(gamma)
+    R = torch.empty_like(costs, dtype=torch.float32)
+    t_ctrl = int(costs.shape[1])
+    if t_ctrl <= 0:
+        return R
+    run = -costs[:, -1].float() / max(1e-3, 1.0 - g)
+    R[:, -1] = run
+    for t in range(t_ctrl - 2, -1, -1):
+        run = -costs[:, t].float() + g * run
+        R[:, t] = run
+    return R
 
 
 def _explained_var(v_pred: torch.Tensor, target: torch.Tensor) -> float:
@@ -187,6 +199,12 @@ def _collect_stage_a(
         obs_tr, prev_yt = obs_tr.with_prev_act(exec_p), state.yt.clone()
         state, _ = hflash_step(batch, state, exec_p.to(sim_dev, batch.dtype), k_p, guard_mode=args.guard_mode, calm=bool(tkt.quiet), unpermute=True)
 
+    noise_std = float(getattr(args, "exec_noise_std", 0.25))
+    noise_prob = float(getattr(args, "exec_noise_prob", 0.50))
+    use_noise = (not bool(tkt.quiet)) and noise_std > 0.0 and noise_prob > 0.0
+    n_mask = (torch.rand((t_ctrl, B, M), generator=gen) < noise_prob).to(dev) if use_noise else None
+    n_val = (torch.randn((t_ctrl, B, M), generator=gen) * noise_std).to(dev) if use_noise else None
+
     ora_l, am_l, al_l, c_l, roll_trip = [], [], [], [], torch.zeros(B, device=dev, dtype=torch.bool)
     st_handoff = state.clone() if orc_idx.numel() > 0 else None
     for t_i in range(t_ctrl):
@@ -210,7 +228,13 @@ def _collect_stage_a(
             a_stu = a_stu.masked_fill(outer_pi_bm, 0.0)
         else:
             a_stu = a_o_pub
-        exec_t = torch.where(is_stu_u[:, None], a_stu, a_o_pub) * alive_pre[:, None].float()
+        if n_mask is not None and n_val is not None:
+            a_nsy = torch.where(n_mask[t_i], (a_o_pub + n_val[t_i]).clamp(-1.0, 1.0), a_o_pub).masked_fill(outer_pi_bm, 0.0)
+            _, a_orc = compute_public_write_auth_and_clip(obs_t, a_nsy, device=dev, unbatched=False, use_fp64=fp64)
+            a_orc = a_orc.masked_fill(outer_pi_bm, 0.0)
+        else:
+            a_orc = a_o_pub
+        exec_t = torch.where(is_stu_u[:, None], a_stu, a_orc) * alive_pre[:, None].float()
         obs_tr, prev_yt = obs_tr.with_prev_act(exec_t), state.yt.clone()
         state, out_t = hflash_step(batch, state, exec_t.to(sim_dev, batch.dtype), k_sim, guard_mode=args.guard_mode, calm=bool(tkt.quiet), unpermute=True)
         ct, evt = _step_cost(out_t, dev, extra_dead=~alive_pre)
@@ -229,10 +253,7 @@ def _collect_stage_a(
             htrip, hsum = htrip | evh, hsum + ch
         hold_ok[orc_idx] = ((~roll_trip[orc_idx]) & htrip) | ((~roll_trip[orc_idx]) & (costs[orc_idx].mean(dim=1) <= (hsum / float(t_ctrl)) * 1.1 + 0.5))
 
-    R, run = torch.zeros_like(costs, dtype=torch.float32), torch.zeros(B, device=dev, dtype=torch.float32)
-    for t in range(t_ctrl - 1, -1, -1):
-        run = -costs[:, t].float() + float(args.gamma) * run
-        R[:, t] = run
+    R = _stationary_discounted_returns(costs, float(args.gamma))
     traj = {k: torch.stack(v, dim=1).detach().cpu() for k, v in seq_buf.items()}
     traj.update(pre=int(pre), oracle_a_can=torch.stack(ora_l, dim=1).detach().cpu(), act_mask=(torch.stack(am_l, dim=1) & hold_ok[:, None, None]).detach().cpu(), alive=torch.stack(al_l, dim=1).detach().cpu(), ret_sym=symlog(R).detach().cpu())
     return traj, {"op_cost": float(costs.mean().item()), "trip_rate": float(roll_trip.float().mean().item()), "domain": str(tkt.domain), "family": str(tkt.family)}
@@ -326,7 +347,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--stop-after", type=int, default=None)
     for fl, df in (("--d-ch", 384), ("--d-edge", 96), ("--n-layers", 5), ("--n-heads", 6), ("--d-z", 64), ("--d-z-edge", 32), ("--bc-iters", 80), ("--bc-batch-size", 32), ("--bc-episode-steps", 192), ("--bc-updates-per-iter", 6), ("--bc-ring-size", 8), ("--oracle-replan-every", 2), ("--oracle-horizon", 80), ("--ppo-iters", 300), ("--ppo-epochs", 2), ("--horizon", 256), ("--batch-units", 32), ("--max-units-48", 8), ("--max-units-mech", 16), ("--micro-batch", 16), ("--eval-every", 20), ("--eval-steps", 384), ("--full-eval-every", 0), ("--save-every", 20), ("--env-workers", 2)):
         ap.add_argument(fl, type=int, default=df)
-    for fl, df in (("--bc-lr", 5e-4), ("--ppo-lr", 1e-4), ("--value-lr", 1e-3), ("--gamma", 0.995), ("--gae-lambda", 0.95), ("--kl-coef", 0.02), ("--value-coef", 0.5), ("--ent-coef", 1e-3), ("--ppo-clip", 0.15), ("--std-min", 0.04), ("--std-max", 0.15), ("--grad-clip", 1.0), ("--eval-n-scale", 0.5)):
+    for fl, df in (("--bc-lr", 5e-4), ("--ppo-lr", 1e-4), ("--value-lr", 1e-3), ("--exec-noise-std", 0.25), ("--exec-noise-prob", 0.50), ("--gamma", 0.995), ("--gae-lambda", 0.95), ("--kl-coef", 0.02), ("--value-coef", 0.5), ("--ent-coef", 1e-3), ("--ppo-clip", 0.15), ("--std-min", 0.04), ("--std-max", 0.15), ("--grad-clip", 1.0), ("--eval-n-scale", 0.5)):
         ap.add_argument(fl, type=float, default=df)
     ap.add_argument("--include-siso", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--guard-mode", type=str, default="adaptive_fast")
