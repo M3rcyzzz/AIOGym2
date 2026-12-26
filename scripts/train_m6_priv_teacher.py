@@ -388,7 +388,7 @@ def train_priv_teacher(args: argparse.Namespace) -> dict[str, Any]:
                         am_f, al_f = am.float(), al.float()
                         l_pi = (F.smooth_l1_loss(out["a_can"][:, pre:].float(), ora.float(), beta=0.03, reduction="none") * am_f).sum() / am_denom
                         l_rail = 1e-3 * ((out["mu_phys"][:, pre:].float().abs() - 3.0).clamp_min(0.0).pow(2) * am_f).sum() / am_denom
-                        l_val = (F.smooth_l1_loss(out["v_sym"][:, pre:].float(), rsym.float(), reduction="none") * al_f).sum() / al_denom
+                        l_val = (0.5 * (out["v_sym"][:, pre:].float() - rsym.float()).square() * al_f).sum() / al_denom
                         loss_mb = l_pi + l_rail + float(args.value_coef) * l_val
                         if loss_mb.requires_grad:
                             loss_mb.backward()
@@ -456,7 +456,7 @@ def train_priv_teacher(args: argparse.Namespace) -> dict[str, Any]:
                         lp_n = (_squashed_gaussian_log_prob(rollout["u_raw"][sl].to(dev), mu, sig) * am_f).sum(dim=-1) / am_f.sum(dim=-1).clamp_min(1.0)
                         ratio, adv, ce = torch.exp((lp_n - rollout["lp_old"][sl].to(dev)).clamp(-10.0, 10.0)), rollout["adv"][sl].to(dev), float(args.ppo_clip)
                         l_ppo = -(torch.minimum(ratio * adv, ratio.clamp(1.0 - ce, 1.0 + ce) * adv) * vs_f).sum() / vs_denom
-                        l_val = (F.smooth_l1_loss(vp, rollout["ret_sym_target"][sl].to(dev).float(), reduction="none") * al_f).sum() / al_denom
+                        l_val = (0.5 * (vp - rollout["ret_sym_target"][sl].to(dev).float()).square() * al_f).sum() / al_denom
                         l_kl = (_gaussian_kl(mu, sig, mu_anc[sl].to(dev), sig_anc[sl].to(dev)) * am_f).sum() / am_denom
                         l_ent = ((0.5 + 0.5 * math.log(2.0 * math.pi) + torch.log(sig.clamp_min(1e-6))) * am_f).sum() / am_denom
                         loss_mb = l_ppo + float(args.value_coef) * l_val + float(args.kl_coef) * l_kl - float(args.ent_coef) * l_ent

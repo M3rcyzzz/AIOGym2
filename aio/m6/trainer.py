@@ -2074,7 +2074,7 @@ class M6Trainer:
                 if cep == n_cep - 1:
                     vp_l.append(v_pred.detach().cpu())
                 if has_al and bool(al.any().item()):
-                    l_val = (F.smooth_l1_loss(v_pred, v_tgt.float(), reduction="none") * al.float()).sum() / al_denom
+                    l_val = (0.5 * (v_pred - v_tgt.float()).square() * al.float()).sum() / al_denom
                 else:
                     l_val = torch.zeros((), device=dev, dtype=torch.float32)
                 loss_c = float(cfg.phase2_critic_coef) * l_val
