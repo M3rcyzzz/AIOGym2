@@ -59,6 +59,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--phase1-teacher", type=str, default="oracle", choices=("oracle", "omniplan", "priv_teacher"))
     ap.add_argument("--phase1-teacher-ckpt", type=str, default=None)
     ap.add_argument("--phase1-readout-lr-mult", type=float, default=0.5)
+    ap.add_argument("--phase1-p-stu-max", type=float, default=0.60)
+    ap.add_argument("--phase1-p-stu-ramp", type=int, default=70)
+    ap.add_argument("--phase1-quiet-weight", type=float, default=1.5)
     ap.add_argument("--rma-align-coef", type=float, default=0.0)
     ap.add_argument("--phase1-iters", type=int, default=None)
     ap.add_argument("--phase1-lr", type=float, default=None)
@@ -122,6 +125,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--phase2-std-max", type=float, default=0.15)
     ap.add_argument("--phase2-prefix-choices", type=str, default="0,32,64,128")
     ap.add_argument("--phase2-outer-pi-kl-mult", type=float, default=1.0)
+    ap.add_argument("--phase2-quiet-kl-mult", type=float, default=1.0)
+    ap.add_argument("--phase2-aux-coef", type=float, default=0.0)
     ap.add_argument("--phase2-teacher-anneal-from", type=float, default=0.7)
     ap.add_argument("--phase2-teacher-anneal-to", type=float, default=0.0)
 
@@ -158,6 +163,9 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         phase1_teacher=str(args.phase1_teacher),  # type: ignore[arg-type]
         phase1_teacher_ckpt=args.phase1_teacher_ckpt,
         phase1_readout_lr_mult=float(args.phase1_readout_lr_mult),
+        phase1_p_stu_max=float(args.phase1_p_stu_max),
+        phase1_p_stu_ramp=int(args.phase1_p_stu_ramp),
+        phase1_quiet_weight=float(args.phase1_quiet_weight),
         rma_align_coef=float(args.rma_align_coef),
         phase1_iters=int(_pick(args.phase1_iters, 500, 500, flagship=fl)),
         phase1_lr=float(_pick(args.phase1_lr, 1.5e-4, 1.5e-4, flagship=fl)),
@@ -197,6 +205,8 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         phase2_gamma=float(args.phase2_gamma), phase2_ent_coef=float(args.phase2_ent_coef),
         phase2_std_min=float(args.phase2_std_min), phase2_std_max=float(args.phase2_std_max),
         phase2_prefix_choices=prefixes, phase2_outer_pi_kl_mult=float(args.phase2_outer_pi_kl_mult),
+        phase2_quiet_kl_mult=float(args.phase2_quiet_kl_mult),
+        phase2_aux_coef=float(args.phase2_aux_coef),
         phase2_teacher_anneal_from=float(args.phase2_teacher_anneal_from),
         phase2_teacher_anneal_to=float(args.phase2_teacher_anneal_to),
         eval_every=int(_pick(args.eval_every, 25, 25, flagship=fl)),

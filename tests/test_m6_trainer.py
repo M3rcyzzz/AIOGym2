@@ -3824,6 +3824,165 @@ def test_eval_siso_dev_smoke_m6_m2_hold_and_priv_reject(tmp_path: Path, capsys: 
         siso_main(["--ckpt", str(priv_ckpt), "--steps", "16", "--n-per-cat", "1", "--device", "cpu", "--quiet"])
 
 
+def test_phase1_non_oracle_aux_physics_supervision_zero_qp_solves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`phase1_teacher='omniplan'` & `'priv_teacher'` with `aux_coef=0.25` extract full `[S4,S16,S48,S128]`/`keff`/`is_rhp` with ZERO QP solves."""
+    from aio.m2_net import AIOM2Net
+    from aio.m6.privileged import M6PrivConfig, M6PrivTeacher
+    import aio.m6.trainer as m6_tr
+
+    orig_oracle_cls = m6_tr.AdaptiveCausalOracleM2
+    created_oracles: list[Any] = []
+    lin_calls = 0
+
+    class _SpyLinearOnlyOracle(orig_oracle_cls):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            created_oracles.append(self)
+
+        def ensure_linearized(self, *args: Any, **kwargs: Any) -> None:
+            nonlocal lin_calls
+            lin_calls += 1
+            return super().ensure_linearized(*args, **kwargs)
+
+        def query(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("Non-oracle aux_oracle MUST NEVER call query() / solve QPs!")
+
+    monkeypatch.setattr(m6_tr, "AdaptiveCausalOracleM2", _SpyLinearOnlyOracle)
+    torch.manual_seed(6601)
+    tiny_omni = AIOM2Net(d=32, n_layers=2, n_heads=2, d_pair=8, n_plan_iters=1, window=32).eval()
+    tiny_priv = M6PrivTeacher(M6PrivConfig(d_ch=64, d_edge=32, n_layers=1, n_heads=4, d_z=32, d_z_edge=16)).eval()
+
+    for teacher_kind, teacher_net in (("omniplan", tiny_omni), ("priv_teacher", tiny_priv)):
+        created_oracles.clear()
+        lin_calls = 0
+        cfg = M6TrainConfig(
+            size="small", out_dir=str(tmp_path / f"aux_{teacher_kind}"), seed=6602, device="cpu", bf16=False,
+            grad_ckpt=False, stage="phase1", phase1_teacher=teacher_kind, phase1_teacher_ckpt="<in-memory>",
+            aux_coef=0.25, phase1_iters=1, phase1_batch_size=2, episode_steps=10, max_prehistory=12,
+            updates_per_iter=1, update_micro_batch=2, eval_every=0, full_eval_steps=(), save_every=0,
+            env_workers=0, resume="",
+        )
+        tr = M6Trainer(
+            cfg,
+            ticket_sampler=lambda i, _tc: _fast_linear_ticket(i, prior_mode="none", prehistory_steps=12, batch_size=2),
+            phase1_teacher_policy=teacher_net,
+        )
+        assert tr.aux_heads is not None
+        pol_w0 = {k: v.detach().clone() for k, v in tr.policy.state_dict().items()}
+        aux_w0 = {k: v.detach().clone() for k, v in tr.aux_heads.state_dict().items()}
+
+        traj, _ = tr.phase1_collect(1, p_student=0.0)
+        assert len(created_oracles) == 1 and lin_calls == 10
+        assert created_oracles[0]._solver is None and created_oracles[0]._solvers == []
+        at = traj["aux_targets"]
+        assert "a_fut" not in at
+        assert set(at.keys()) == {"keff", "dead_norm", "sprof", "is_rhp", "is_frozen", "err_true", "in_flight_eff", "dist_eff", "is_stuck"}
+        assert torch.isfinite(at["sprof"].float()).all() and at["sprof"].float().abs().max().item() > 0.0
+        assert torch.isfinite(at["keff"].float()).all() and at["keff"].float().abs().max().item() > 0.0
+
+        tr.recent_ring.append(traj)
+        us = tr.phase1_update(lr_now=3e-4)
+        assert math.isfinite(us["loss_aux"]) and us["loss_aux"] > 0.0
+        assert sum((tr.policy.state_dict()[k] - v0).abs().sum().item() for k, v0 in pol_w0.items()) > 0.0
+        assert sum((tr.aux_heads.state_dict()[k] - v0).abs().sum().item() for k, v0 in aux_w0.items()) > 0.0
+
+
+def test_phase1_custom_dagger_quiet_weight_and_phase2_quiet_kl_cli_and_math(tmp_path: Path) -> None:
+    """Validate custom `phase1_student_prob`, `phase1_quiet_weight`, `phase2_quiet_kl_mult`, `phase2_aux_coef`, and CLI flags."""
+    # 1. `phase1_student_prob` custom `p_max` / `ramp` and exact legacy default parity
+    assert phase1_student_prob(15) == pytest.approx(0.60 * 5.0 / 70.0, rel=1e-9)
+    assert phase1_student_prob(15, p_max=0.0, ramp=70) == 0.0
+    assert phase1_student_prob(99, p_max=0.0, ramp=10) == 0.0
+    assert phase1_student_prob(10, p_max=0.40, ramp=20) == 0.0
+    assert phase1_student_prob(11, p_max=0.40, ramp=20) == pytest.approx(0.40 * 1.0 / 20.0, rel=1e-9)
+    assert phase1_student_prob(12, p_max=0.40, ramp=20) == 0.0  # % 4 == 0
+    assert phase1_student_prob(25, p_max=0.40, ramp=20) == pytest.approx(0.40 * 15.0 / 20.0, rel=1e-9)
+    assert phase1_student_prob(31, p_max=0.40, ramp=20) == pytest.approx(0.40, rel=1e-9)
+    assert phase1_student_prob(11, p_max=0.35, ramp=0) == pytest.approx(0.35, rel=1e-9)
+    assert phase1_student_prob(12, p_max=0.35, ramp=0) == 0.0
+
+    # 2. CLI defaults & explicit overrides + validation
+    ap = build_arg_parser()
+    cfg_def = build_m6_train_config_from_args(ap.parse_args([]))
+    assert cfg_def.phase1_p_stu_max == pytest.approx(0.60)
+    assert cfg_def.phase1_p_stu_ramp == 70
+    assert cfg_def.phase1_quiet_weight == pytest.approx(1.5)
+    assert cfg_def.phase2_quiet_kl_mult == pytest.approx(1.0)
+    assert cfg_def.phase2_aux_coef == pytest.approx(0.0)
+
+    cfg_ov = build_m6_train_config_from_args(
+        ap.parse_args([
+            "--phase1-p-stu-max", "0.35", "--phase1-p-stu-ramp", "40", "--phase1-quiet-weight", "3.0",
+            "--phase2-quiet-kl-mult", "2.5", "--phase2-aux-coef", "0.15",
+        ])
+    )
+    assert cfg_ov.phase1_p_stu_max == pytest.approx(0.35)
+    assert cfg_ov.phase1_p_stu_ramp == 40
+    assert cfg_ov.phase1_quiet_weight == pytest.approx(3.0)
+    assert cfg_ov.phase2_quiet_kl_mult == pytest.approx(2.5)
+    assert cfg_ov.phase2_aux_coef == pytest.approx(0.15)
+
+    for bad_kw in (
+        {"phase1_p_stu_max": -0.1}, {"phase1_p_stu_max": 1.2}, {"phase1_p_stu_ramp": -1},
+        {"phase1_quiet_weight": -0.5}, {"phase2_quiet_kl_mult": -1.0}, {"phase2_aux_coef": -0.1},
+    ):
+        with pytest.raises(ValueError):
+            M6TrainConfig(**bad_kw)  # type: ignore[arg-type]
+
+    # 3. `phase1_quiet_weight` exact scaling in `phase1_update`
+    cfg_qw = M6TrainConfig(
+        size="small", out_dir=str(tmp_path / "qw3"), seed=6611, device="cpu", bf16=False, grad_ckpt=False,
+        stage="phase1", phase1_iters=1, phase1_batch_size=2, episode_steps=8, max_prehistory=0,
+        updates_per_iter=1, update_micro_batch=2, aux_coef=0.0, oracle_horizon=16,
+        phase1_quiet_weight=3.0, eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+    )
+    tr_qw = M6Trainer(
+        cfg_qw,
+        ticket_sampler=lambda i, _tc: _fast_linear_ticket(i, prior_mode="full", prehistory_steps=0, batch_size=2),
+    )
+    traj_q, _ = tr_qw.phase1_collect(1, p_student=0.0)
+    with torch.no_grad():
+        tr_qw.policy.mu_head[3].weight.zero_()
+        tr_qw.policy.mu_head[3].bias.fill_(0.1)
+    traj_zero = {**traj_q, "oracle_a_can": torch.zeros_like(traj_q["oracle_a_can"]), "dir_known": torch.ones_like(traj_q["dir_known"])}
+    tr_qw.recent_ring.append(traj_zero)
+    upd_q = tr_qw.phase1_update(lr_now=0.0)
+    exp_pi = 3.0 * float(torch.nn.functional.smooth_l1_loss(torch.tensor(math.tanh(0.1)), torch.tensor(0.0), beta=0.03).item())
+    assert upd_q["loss_pi"] == pytest.approx(exp_pi, rel=1e-4)
+
+    # 4. `phase2_quiet_kl_mult` exact scaling in RLOO `phase2_update`
+    tkt_p2 = _fast_linear_ticket(21, prior_mode="full", prehistory_steps=0, batch_size=2)
+    cfg_r1 = M6TrainConfig(
+        size="small", out_dir=str(tmp_path / "rloo_q1"), seed=6612, device="cpu", bf16=False, grad_ckpt=False,
+        stage="phase2", phase1_iters=0, phase2_iters=1, phase2_groups=2, phase2_batch_units=2,
+        phase2_horizon=6, phase2_ppo_epochs=1, phase2_prefix_choices=(0,), phase2_kl_coef=0.5,
+        phase2_ent_coef=0.0, phase2_quiet_kl_mult=1.0, update_micro_batch=4,
+        eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+    )
+    cfg_r3 = M6TrainConfig(**{**cfg_r1.to_dict(), "out_dir": str(tmp_path / "rloo_q3"), "phase2_quiet_kl_mult": 3.0, "eval_suites": cfg_r1.eval_suites, "full_eval_steps": (), "phase2_prefix_choices": (0,)})
+    tr_r1 = M6Trainer(cfg_r1, phase2_ticket_sampler=lambda _i, _c: tkt_p2)
+    tr_r3 = M6Trainer(cfg_r3, phase2_ticket_sampler=lambda _i, _c: tkt_p2)
+    with torch.no_grad():
+        for tr_r in (tr_r1, tr_r3):
+            tr_r.anchor_policy.mu_head[3].weight.zero_()  # type: ignore[union-attr]
+            tr_r.anchor_policy.mu_head[3].bias.zero_()    # type: ignore[union-attr]
+            tr_r.policy.mu_head[3].weight.zero_()
+            tr_r.policy.mu_head[3].bias.fill_(0.25)
+    ro_r, _ = tr_r1.phase2_collect(0)
+    ur1 = tr_r1.phase2_update(ro_r, lr_now=0.0)
+    ur3 = tr_r3.phase2_update(ro_r, lr_now=0.0)
+    assert ur1["kl_ema"] > 0.0 and ur3["kl_ema"] == pytest.approx(3.0 * ur1["kl_ema"], rel=1e-4)
+    # Active anchor ticks (|mu0| >= 0.02) MUST remain 1.0x unweighted!
+    with torch.no_grad():
+        for tr_r in (tr_r1, tr_r3):
+            tr_r.anchor_policy.mu_head[3].bias.fill_(0.5)  # type: ignore[union-attr]
+    ur1_act = tr_r1.phase2_update(ro_r, lr_now=0.0)
+    ur3_act = tr_r3.phase2_update(ro_r, lr_now=0.0)
+    assert ur1_act["kl_ema"] > 0.0 and ur3_act["kl_ema"] == pytest.approx(ur1_act["kl_ema"], rel=1e-4)
+
+
 
 
 
