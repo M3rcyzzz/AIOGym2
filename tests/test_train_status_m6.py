@@ -128,6 +128,9 @@ def test_m6_command_detection_cfg_get_and_canonical_labels():
     # Canonical `_parse_m6_label` across dir names, size presets, params, model_name, and CLI flags
     cases = [
         ("m6_flagship250m_s6001", {}, "AIO M.6.250M · seed 6001", "AIO M.6.250M · 种子 6001"),
+        ("m6_flagship250m_v4_p2_aac_s6001", {}, "AIO M.6.250M · Phase 2 Closed-Loop RL · seed 6001", "AIO M.6.250M · 二阶段闭环强化学习 · 种子 6001"),
+        ("m6_flagship250m_p2_aac", {}, "AIO M.6.250M · Phase 2 Closed-Loop RL", "AIO M.6.250M · 二阶段闭环强化学习"),
+        ("m6_flagship250m_s6001", {"config": {"train_cfg": {"phase2_algo": "aac"}}}, "AIO M.6.250M · Phase 2 Closed-Loop RL · seed 6001", "AIO M.6.250M · 二阶段闭环强化学习 · 种子 6001"),
         ("m6_flagship250m_v4_p2_rloo_s6001", {}, "AIO M.6.250M · Phase 2 Black-Box RL · seed 6001", "AIO M.6.250M · 二阶段纯黑盒强化学习 · 种子 6001"),
         ("m6_flagship250m_p2_rloo", {}, "AIO M.6.250M · Phase 2 Black-Box RL", "AIO M.6.250M · 二阶段纯黑盒强化学习"),
         ("m6_flagship_s6001", {}, "AIO M.6.250M · seed 6001", "AIO M.6.250M · 种子 6001"),
@@ -443,6 +446,8 @@ def test_m6_research_site_recognition_and_train_labels():
         return hits[0] if hits else None
 
     for run_name, exp_en, exp_zh in (
+        ("m6_flagship250m_v4_p2_aac_s6001", "AIO M.6.250M · Phase 2 Closed-Loop RL", "AIO M.6.250M · 二阶段闭环强化学习"),
+        ("m6_flagship250m_p2_aac_s6001", "AIO M.6.250M · Phase 2 Closed-Loop RL", "AIO M.6.250M · 二阶段闭环强化学习"),
         ("m6_flagship250m_v4_p2_rloo_s6001", "AIO M.6.250M · Phase 2 Black-Box RL", "AIO M.6.250M · 二阶段纯黑盒强化学习"),
         ("m6_flagship250m_p2_rloo_s6001", "AIO M.6.250M · Phase 2 Black-Box RL", "AIO M.6.250M · 二阶段纯黑盒强化学习"),
         ("m6_flagship250m_s6001", "AIO M.6.250M (250M, flagship)", "AIO M.6.250M（2.5 亿参数 · 旗舰）"),
@@ -577,4 +582,107 @@ def test_m6_resumed_metrics_rewind_prunes_abandoned_ghost_steps_and_evals(tmp_pa
         (75, "screen", -12.5),
     ]
     json.dumps(w_item, allow_nan=False)
+
+
+def test_m6_privileged_teacher_excluded_from_public_train_status(tmp_path):
+    """PR #684 guard: training-only privileged teacher runs & eval rows MUST NEVER leak
+    into public train-status.json runs, curves, worker run counts, or worker cache."""
+    # 1. Command detection rejects train_m6_priv_teacher
+    assert ts._is_train_cmd(["python3", "scripts/train_m6_priv_teacher.py", "--out", "/tmp/x"]) is False
+    assert ts._is_train_cmd(["python3", "-m", "scripts.train_m6_priv_teacher"]) is False
+    assert ts._is_train_cmd(["python3", "scripts/train_m6.py", "--phase2-algo", "aac"]) is True
+
+    # 2. Privileged teacher run & eval record classifiers
+    assert ts._is_privileged_teacher_run({"name": "m6_priv_teacher_10m_v1_s6001", "trainer": "m6"}) is True
+    assert ts._is_privileged_teacher_run({"name": "custom", "trainer": "m6_priv_teacher"}) is True
+    assert ts._is_privileged_teacher_run({"name": "custom", "cmd": "python scripts/train_m6_priv_teacher.py"}) is True
+    assert ts._is_privileged_teacher_run({"name": "m6_flagship250m_v4_p2_aac_s6001", "trainer": "m6"}) is False
+
+    # 3. Eval extraction & curve builder drop privileged_teacher_diag_only / deployable_public_score=False rows
+    eval_rows = [
+        {"step": 25, "eval_mode": "screen", "bench_score": 18.44, "safe_pct": 100.0},
+        {"step": 50, "eval_mode": "full_720", "bench_score": 88.88, "safe_pct": 100.0, "privileged_teacher_diag_only": True},
+        {"step": 75, "eval_mode": "full_720", "bench_score": 91.23, "safe_pct": 100.0, "deployable_public_score": False},
+        {"step": 95, "eval_mode": "full_720", "bench_score": 19.19, "safe_pct": 97.62, "deployable_public_score": True},
+    ]
+    metrics = ts._extract_dev_eval_metrics([], eval_rows=eval_rows)
+    assert metrics["bench_score"] == 19.19
+    assert metrics["bench_score_mode"] == "full_720"
+    assert metrics["dev_eval_step"] == 95
+
+    run_dir = tmp_path / "m6_mixed_eval"
+    run_dir.mkdir()
+    (run_dir / "eval_history.jsonl").write_text("\n".join(json.dumps(r) for r in eval_rows) + "\n", encoding="utf-8")
+    (run_dir / "eval_full_720_step60.json").write_text(
+        json.dumps({"step": 60, "dev_eval": {"eval_mode": "full_720", "bench_score": 92.5, "safe_pct": 100.0, "privileged_teacher_diag_only": True}}),
+        encoding="utf-8",
+    )
+    curve = ts._read_m5_eval_curve_from_dir(run_dir)
+    assert [(p["step"], p["bench_score"]) for p in curve] == [(25, 18.44), (95, 19.19)]
+    norm_curve = ts._normalize_eval_curve(eval_rows=eval_rows)
+    assert [(p["step"], p["bench_score"]) for p in norm_curve] == [(25, 18.44), (95, 19.19)]
+
+    # 4. collect() filters privileged teacher runs out of runs, worker_meta/colab_meta counts, and cache
+    now = 1_798_261_700.0
+    cache_path = tmp_path / ".worker-cache.json"
+
+    def fake_worker_poll(host, **kw):
+        if host == "guomao":
+            return [
+                {
+                    "name": "m6_priv_teacher_10m_v1_s6001",
+                    "job": "guomao:m6_priv_teacher_10m_v1_s6001",
+                    "host": "guomao",
+                    "state": "running",
+                    "rows": 30,
+                    "trainer": "m6_priv_teacher",
+                }
+            ]
+        return []
+
+    def fake_colab_poll(sname, **kw):
+        return [
+            {
+                "name": "m6_flagship250m_v4_p2_aac_s6001",
+                "job": f"colab:{sname}:m6_flagship250m_v4_p2_aac_s6001",
+                "host": f"colab:{sname}",
+                "session": sname,
+                "state": "running",
+                "rows": 150,
+                "total": 260,
+                "trainer": "m6",
+                "bench_score": 19.19,
+                "bench_score_mode": "full_720",
+                "safe_pct": 97.62,
+                "hardware": {"host_tier": "flagship_g4"},
+            },
+            {
+                "name": "m6_privileged_teacher_diag_s6001",
+                "job": f"colab:{sname}:m6_privileged_teacher_diag_s6001",
+                "host": f"colab:{sname}",
+                "session": sname,
+                "state": "running",
+                "rows": 10,
+                "trainer": "m6",
+            },
+        ]
+
+    payload = ts.collect(
+        now=now,
+        workers=["guomao", "baolong"],
+        cache_path=cache_path,
+        poll_fn=fake_worker_poll,
+        colab_sessions=["aio-m6-v4-g4-1"],
+        colab_poll_fn=fake_colab_poll,
+    )
+    assert [r["name"] for r in payload["runs"]] == ["m6_flagship250m_v4_p2_aac_s6001"]
+    assert payload["workers"]["guomao"]["runs"] == 0
+    assert payload["workers"]["baolong"]["runs"] == 0
+    assert payload["colab_sessions"]["aio-m6-v4-g4-1"]["runs"] == 1
+    raw_out = json.dumps(payload, allow_nan=False)
+    assert "priv_teacher" not in raw_out and "privileged_teacher" not in raw_out
+    cached_doc = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert cached_doc["guomao"]["runs"] == []
+    assert [r["name"] for r in cached_doc["colab:aio-m6-v4-g4-1"]["runs"]] == ["m6_flagship250m_v4_p2_aac_s6001"]
+
 

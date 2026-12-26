@@ -390,14 +390,20 @@ def _parse_m6_label(name, cmd=None, config=None):
         base_en = 'AIO M.6'
         base_zh = 'AIO M.6'
 
+    phase2_algo = str(_cfg_get(cfg, 'phase2_algo') or '').strip().lower()
+    is_p2_aac = ('aac' in parts) or (phase2_algo == 'aac')
     is_p2_rloo = (
         ('rloo' in parts)
         or ('p2' in parts and any(p in parts for p in ('rl', 'rloo', 'ppo', 'fork')))
         or (str(_cfg_get(cfg, 'rl_mode') or '').strip().lower() == 'rloo')
+        or (phase2_algo == 'rloo')
     )
     en_bits = [base_en]
     zh_bits = [base_zh]
-    if is_p2_rloo:
+    if is_p2_aac:
+        en_bits.append('Phase 2 Closed-Loop RL')
+        zh_bits.append('二阶段闭环强化学习')
+    elif is_p2_rloo:
         en_bits.append('Phase 2 Black-Box RL')
         zh_bits.append('二阶段纯黑盒强化学习')
     if seed is not None:
@@ -1657,10 +1663,12 @@ def _extract_eval_point_with_prov(rec, default_mode=None):
     Historical points containing only suite-level `suite_losses` keep their raw fields (`mean_loss`,
     `safe_pct`, `dev_score`, etc.) with `bench_score=None` and are NEVER backfilled from suite means.
     """
+    if _is_privileged_diag_record(rec):
+        return None, False
     r = _unwrap_dev_eval(rec)
     if not isinstance(r, dict):
         return None, False
-    if _is_tracks_eval_record(r):
+    if _is_tracks_eval_record(r) or _is_privileged_diag_record(r):
         return None, False
     st = _record_step(r)
     if st is None:
@@ -2459,6 +2467,8 @@ def _build_eval_curve(d):
         if bool(rec.get('privileged_teacher_diag_only')) or rec.get('deployable_public_score') is False:
             return
         r = dict(rec['dev_eval']) if isinstance(rec.get('dev_eval'), dict) else dict(rec)
+        if bool(r.get('privileged_teacher_diag_only')) or r.get('deployable_public_score') is False:
+            return
         for k in ('step', 'iter', 'checkpoint_step', 'row'):
             if k not in r and rec.get(k) is not None:
                 r[k] = rec[k]
@@ -3613,7 +3623,7 @@ def collect(
         worker_meta = {}
         for host in worker_list:
             try:
-                wruns = poller(host, keep_h=keep_h, now=now, timeout=worker_timeout)
+                wruns = [r for r in poller(host, keep_h=keep_h, now=now, timeout=worker_timeout) if not _is_privileged_teacher_run(r)]
                 runs.extend(wruns)
                 cache[host] = dict(updated=round(now), runs=wruns)
                 worker_meta[host] = dict(ok=True, stale=False, updated=round(now), runs=len(wruns))
@@ -3621,7 +3631,11 @@ def collect(
                 cached = cache.get(host) or {}
                 stale_runs = []
                 if now - (cached.get('updated') or 0) <= keep_h * 3600:
-                    stale_runs = [dict(r, stale=True) for r in cached.get('runs') or ()]
+                    stale_runs = [
+                        dict(r, stale=True)
+                        for r in (cached.get('runs') or ())
+                        if not _is_privileged_teacher_run(r)
+                    ]
                 for copy in stale_runs:
                     if copy.get('state') == 'running':
                         copy['state'] = 'quiet'
@@ -3670,7 +3684,10 @@ def collect(
         for sname, hw_hint in resolved_sessions:
             ckey = f'colab:{sname}'
             try:
-                cruns = c_poller(sname, keep_h=keep_h, now=now, timeout=colab_timeout, hw_hint=hw_hint)
+                cruns = [
+                    r for r in c_poller(sname, keep_h=keep_h, now=now, timeout=colab_timeout, hw_hint=hw_hint)
+                    if not _is_privileged_teacher_run(r)
+                ]
                 runs.extend(cruns)
                 cache[ckey] = dict(updated=round(now), runs=cruns)
                 colab_meta[sname] = dict(ok=True, stale=False, updated=round(now), runs=len(cruns))
@@ -3678,7 +3695,11 @@ def collect(
                 cached = cache.get(ckey) or {}
                 stale_runs = []
                 if now - (cached.get('updated') or 0) <= keep_h * 3600:
-                    stale_runs = [dict(r, stale=True) for r in cached.get('runs') or ()]
+                    stale_runs = [
+                        dict(r, stale=True)
+                        for r in (cached.get('runs') or ())
+                        if not _is_privileged_teacher_run(r)
+                    ]
                 for copy in stale_runs:
                     if copy.get('state') == 'running':
                         copy['state'] = 'quiet'

@@ -696,21 +696,23 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
 
     # Current public baseline remains AIO M.2.30M.OmniPlan, active flagship is AIO M.6.250M,
     # notes timestamp is updated, and bilingual checks pass
-    assert notes["as_of"] == "2026-12-26T09:27+08:00"
+    assert notes["as_of"] == "2026-12-26T13:12+08:00"
     assert len(notes["timeline"]) == 5
     assert "AIO M.2.30M.OmniPlan" in notes["status"]["pill"]
     assert "AIO M.6.250M" in notes["status"]["pill"]
     assert "AIO M.2.30M.OmniPlan" in notes["sim_rl"]["title"]
     assert "AIO M.6.250M" in notes["sim_rl"]["title"]
-    assert notes["timeline"][0]["date"] == "2026-12-26 09:27"
+    assert notes["timeline"][0]["date"] == "2026-12-26 13:12"
     for field in (notes["timeline"][0]["text"], notes["timeline"][0]["text_zh"]):
         for expected in (
             "AIO M.6.250M", "+20.52", "+16.39", "+12.74", "−0.57", "97.62%", "55.75", "63.3%",
             "+24.27", "68.45%", "+32.52", "+19.10", "+36.08", "+97.8", "+42.6", "+96.4",
-            "+8.76", "+16.51", "+10.14", "+9.02", "+9.15", "+12.25", "12/16", "104.6", "59.6",
-            "377.55", "413.85", "168", "217", "21.5%", "2.08", "89.7%", "0.02",
-            "99.12%", "3/33", "62.0", "73.6%", "192", "384", "28%", "−0.445",
-            "384–576", "0.997", "32.49", "37.30", "53.01", "57.82",
+            "+8.76", "+16.51", "+10.14", "+9.02", "+9.15", "+12.25",
+            "+13.4", "+5.0", "377.55", "413.85", "168", "217", "21.5%",
+            "+98.2", "2.08", "89.7%", "−0.9", "−0.3", "0.02",
+            "99.12%", "3/33", "62.0", "73.6%",
+            "+14.84", "+16.07", "+19.19", "63.5%", "57.11", "+21.20", "+20.79",
+            "33.82", "38.63", "53.01", "57.82",
         ):
             assert expected in field
     for m6_name in ("m6_flagship250m_s6001", "m6_flagship250m_v2_s6001", "m6_flagship250m_v3_s6001", "m6_flagship250m_v4_omni_s6001"):
@@ -718,6 +720,11 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
         assert hit_m6 is not None and hit_m6.get("show") is True
         assert hit_m6["en"] == "AIO M.6.250M (250M, flagship)"
         assert hit_m6["zh"] == "AIO M.6.250M（2.5 亿参数 · 旗舰）"
+    for m6_p2_aac in ("m6_flagship250m_v4_p2_aac_s6001", "m6_flagship250m_p2_aac_s6001"):
+        hit_aac = label_hit(m6_p2_aac, labels)
+        assert hit_aac is not None and hit_aac.get("show") is True
+        assert hit_aac["en"] == "AIO M.6.250M · Phase 2 Closed-Loop RL"
+        assert hit_aac["zh"] == "AIO M.6.250M · 二阶段闭环强化学习"
     for m6_p2_name in ("m6_flagship250m_v4_p2_rloo_s6001", "m6_flagship250m_p2_rloo_s6001"):
         hit_p2 = label_hit(m6_p2_name, labels)
         assert hit_p2 is not None and hit_p2.get("show") is True
@@ -728,7 +735,7 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
 
     # Rebuilt progress.json passes strict RFC-8259 JSON, bilingual checks, and freshness with zero errors
     progress = sp.build(remote={"runs": {}})
-    assert progress["notes_as_of"] == "2026-12-26T09:27+08:00"
+    assert progress["notes_as_of"] == "2026-12-26T13:12+08:00"
     assert not [p for p in progress["freshness"]["problems"] if p["level"] == "error"]
     assert site_i18n.missing_zh(progress, "progress.json") == []
     json.dumps(progress, ensure_ascii=False, allow_nan=False)
@@ -772,7 +779,9 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
             "Muon", "AdamW", "OracleM2", "mu_head", "smooth_l1", "tau_floor", "recent_ring",
             "quiet33", "active25", "dev-mech-train6", "dev-linear-48x20", "dev-blind-12x5",
             "dev-wired-normal-12x5", "real_history", "first_trip_tick", "work_order", "work-order",
-            "aio-m6-v4", "v4_omni", "v4_p2_rloo", "p2_rloo", "Stage 2A", "Stage 2B", "probe78",
+            "aio-m6-v4", "v4_omni", "v4_p2_rloo", "p2_rloo", "v4_p2_aac", "p2_aac",
+            "priv_teacher", "privileged_teacher", "M6PrivTeacher", "Route 1", "Route 2",
+            "Stage 2A", "Stage 2B", "probe78",
             "dual-orientation blind slots", "15-bin gapless",
             "The active 21M", "当前在训的 21M", "synth-12x5",
         ):
