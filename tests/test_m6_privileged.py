@@ -672,3 +672,25 @@ def test_priv_teacher_stage_a_exec_noise_and_stationary_returns() -> None:
     costs_var = torch.tensor([[1.0, 2.0, 4.0]], dtype=torch.float32)
     R_var = _stationary_discounted_returns(costs_var, 0.9)
     assert torch.allclose(R_var, torch.tensor([[-35.2, -38.0, -40.0]], dtype=torch.float32), atol=1e-5)
+
+
+def test_priv_teacher_invariant_to_prev_action_shortcut_channels() -> None:
+    """M6PrivTeacher must be exactly invariant to mv_feat prev-action channels [1, 2, 8, 9] (no causal confusion)."""
+    torch.manual_seed(7)
+    t = M6PrivTeacher(M6PrivConfig(d_ch=32, d_edge=16, n_layers=2, n_heads=2, d_z=16, d_z_edge=8)).eval()
+    B, T, C, M = 2, 4, 3, 2
+    cf = torch.randn(B, T, C, CF_M6)
+    mf1 = torch.randn(B, T, M, MF_M6)
+    mf2 = mf1.clone()
+    mf2[..., [1, 2, 8, 9]] = torch.randn(B, T, M, 4) * 5.0
+    pp = torch.zeros(B, T, C, M, 3)
+    pc, pm, pe = torch.randn(B, T, C, P_CV_DIM), torch.randn(B, T, M, P_MV_DIM), torch.randn(B, T, C, M, P_EDGE_DIM)
+    cm, mm, ss = torch.ones(B, T, C), torch.ones(B, T, M), torch.ones(B, T, M)
+    with torch.no_grad():
+        o1 = t.forward_seq(cf, mf1, pp, pc, pm, pe, cm, mm, ss)
+        o2 = t.forward_seq(cf, mf2, pp, pc, pm, pe, cm, mm, ss)
+        s1 = t.step(cf[:, 0], mf1[:, 0], pp[:, 0], pc[:, 0], pm[:, 0], pe[:, 0], cm[:, 0], mm[:, 0], ss[:, 0])
+        s2 = t.step(cf[:, 0], mf2[:, 0], pp[:, 0], pc[:, 0], pm[:, 0], pe[:, 0], cm[:, 0], mm[:, 0], ss[:, 0])
+    assert torch.allclose(o1["a_can"], o2["a_can"], atol=1e-6)
+    assert torch.allclose(s1["a_can"], s2["a_can"], atol=1e-6)
+    assert "_mv_causal_mask" not in t.state_dict()
