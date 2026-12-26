@@ -126,9 +126,37 @@ def _cfg_get(cfg, key):
     return None
 
 
+def _is_privileged_diag_record(rec):
+    if not isinstance(rec, dict):
+        return False
+    if bool(rec.get('privileged_teacher_diag_only')) or rec.get('deployable_public_score') is False:
+        return True
+    de = rec.get('dev_eval')
+    if isinstance(de, dict) and (bool(de.get('privileged_teacher_diag_only')) or de.get('deployable_public_score') is False):
+        return True
+    return False
+
+
+def _is_privileged_teacher_run(run):
+    if not isinstance(run, dict):
+        return False
+    nm = str(run.get('name') or '').strip().lower()
+    if 'priv_teacher' in nm or 'privileged_teacher' in nm:
+        return True
+    tr = str(run.get('trainer') or '').strip().lower()
+    if tr == 'm6_priv_teacher' or 'priv_teacher' in tr:
+        return True
+    cmd = str(run.get('cmd') or '').lower()
+    if 'train_m6_priv_teacher' in cmd:
+        return True
+    return False
+
+
 def _is_train_cmd(cmd):
     toks = words(cmd) if isinstance(cmd, str) else [str(t) for t in (cmd or ())]
     cleaned = [t.strip('\'"`;|&') for t in toks]
+    if any('train_m6_priv_teacher' in tok for tok in cleaned):
+        return False
     if any(m in cleaned for m in TRAIN_MODULES):
         return True
     for i, tok in enumerate(cleaned):
@@ -1419,8 +1447,10 @@ def _extract_dev_eval_metrics(rows, eval_rows=None, max_step=None, eval_curve=No
     bench_by_mode = {}
     for is_curve, src in ((False, rows or ()), (False, eval_rows or ()), (True, eval_curve or ())):
         for raw in src:
+            if _is_privileged_diag_record(raw):
+                continue
             r = _unwrap_dev_eval(raw)
-            if not isinstance(r, dict) or _is_tracks_eval_record(r):
+            if not isinstance(r, dict) or _is_tracks_eval_record(r) or _is_privileged_diag_record(r):
                 continue
             st = _record_step(r)
             if max_step is not None and st is not None and st > int(max_step):
@@ -1931,6 +1961,8 @@ def _read_eval_rows(run_dir, max_step=None):
                     except ValueError:
                         continue
                     if isinstance(r, dict):
+                        if _is_privileged_diag_record(r):
+                            continue
                         if max_step is not None:
                             st = _record_step(r)
                             if st is not None and st > int(max_step):
@@ -2423,6 +2455,8 @@ def _build_eval_curve(d):
         if not isinstance(rec, dict):
             return
         if isinstance(rec.get('tracks'), dict) and rec['tracks']:
+            return
+        if bool(rec.get('privileged_teacher_diag_only')) or rec.get('deployable_public_score') is False:
             return
         r = dict(rec['dev_eval']) if isinstance(rec.get('dev_eval'), dict) else dict(rec)
         for k in ('step', 'iter', 'checkpoint_step', 'row'):
@@ -3657,7 +3691,7 @@ def collect(
     if cache is not None:
         _save_worker_cache(cpath, cache)
 
-    runs = _dedupe_runs(runs)
+    runs = _dedupe_runs([r for r in runs if not _is_privileged_teacher_run(r)])
     order = dict(running=0, quiet=0, stopped=1, done=1)
     runs.sort(key=lambda r: (
         order.get(r['state'], 2),
