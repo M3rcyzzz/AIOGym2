@@ -146,6 +146,8 @@ class M6TrainConfig:
     phase2_late_fork_prob: float = 0.0
     phase2_amp_burst_steps: int = 0
     phase2_amp_burst_corr: float = 0.0
+    phase2_anchor_fork: bool = False
+    phase2_explore_window: int = 0
     phase2_gamma: float = 0.99
     phase2_ent_coef: float = 1e-3
     phase2_std_min: float = 0.04
@@ -200,6 +202,10 @@ class M6TrainConfig:
             raise ValueError(f"phase2_amp_burst_steps must be >= 0, got {self.phase2_amp_burst_steps}")
         if not (0.0 <= float(self.phase2_amp_burst_corr) <= 0.95):
             raise ValueError(f"phase2_amp_burst_corr must be in [0.0, 0.95], got {self.phase2_amp_burst_corr}")
+        if int(self.phase2_explore_window) < 0:
+            raise ValueError(f"phase2_explore_window must be >= 0, got {self.phase2_explore_window}")
+        if (bool(self.phase2_anchor_fork) or int(self.phase2_explore_window) > 0) and int(self.phase2_amp_burst_steps) > 0 and float(self.phase2_amp_burst_corr) > 0.0:
+            raise ValueError("phase2_anchor_fork/phase2_explore_window cannot be combined with phase2_amp_burst")
         if float(self.phase2_std_min) <= 0.0 or float(self.phase2_std_min) >= float(self.phase2_std_max):
             raise ValueError(f"Invalid phase2_std bounds: [{self.phase2_std_min}, {self.phase2_std_max}]")
         if float(self.phase2_outer_pi_kl_mult) < 0.0:
@@ -551,21 +557,42 @@ def _gaussian_kl(mu: torch.Tensor, sigma: torch.Tensor, mu0: torch.Tensor, sigma
     return torch.log(s0 / s) + (s.square() + (mu - mu0).square()) / (2.0 * s0.square()) - 0.5
 
 
+def _discounted_returns(costs: torch.Tensor, gamma: float) -> torch.Tensor:
+    R = torch.zeros_like(costs, dtype=torch.float32)
+    run = torch.zeros(costs.shape[0], device=costs.device, dtype=torch.float32)
+    for t in range(costs.shape[1] - 1, -1, -1):
+        run = -costs[:, t].float() + float(gamma) * run
+        R[:, t] = run
+    return R
+
+
 def _compute_rloo_returns_and_advantages(
     costs: torch.Tensor, alive_pre: torch.Tensor, G: int, gamma: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact discounted returns `R_{g,t}` and Leave-One-Out RLOO advantages `A_{g,t}`."""
     bg, H = costs.shape
     B_u = bg // int(G)
-    R = torch.zeros_like(costs, dtype=torch.float32)
-    run = torch.zeros(bg, device=costs.device, dtype=torch.float32)
-    for t in range(H - 1, -1, -1):
-        run = -costs[:, t].float() + float(gamma) * run
-        R[:, t] = run
+    R = _discounted_returns(costs, gamma)
     Rg = R.reshape(B_u, int(G), H)
     loo = (Rg.sum(dim=1, keepdim=True) - Rg) / float(max(1, int(G) - 1))
     sd = Rg.std(dim=1, unbiased=False, keepdim=True)
     adv = torch.where(sd > 1e-6, (Rg - loo) / (sd + 1e-4), torch.zeros_like(Rg)).clamp(-5.0, 5.0)
+    adv = torch.where(alive_pre.reshape(B_u, int(G), H), adv, torch.zeros_like(adv))
+    return R, adv.reshape(bg, H)
+
+
+def _compute_anchor_returns_and_advantages(
+    costs: torch.Tensor, alive_pre: torch.Tensor, G: int, gamma: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact discounted returns and noiseless-anchor (`g=0`) relative advantages."""
+    bg, H = costs.shape
+    B_u = bg // int(G)
+    R = _discounted_returns(costs, gamma)
+    Rg = R.reshape(B_u, int(G), H)
+    diff = Rg[:, 1:, :] - Rg[:, :1, :]
+    rms = diff.square().mean(dim=1, keepdim=True).sqrt()
+    adv_exp = torch.where(rms > 1e-6, diff / (rms + 1e-4), torch.zeros_like(diff)).clamp(-5.0, 5.0)
+    adv = torch.cat((torch.zeros((B_u, 1, H), device=costs.device, dtype=torch.float32), adv_exp), dim=1)
     adv = torch.where(alive_pre.reshape(B_u, int(G), H), adv, torch.zeros_like(adv))
     return R, adv.reshape(bg, H)
 
@@ -1350,8 +1377,14 @@ class M6Trainer:
         burst_W, burst_c = min(H, max(0, int(cfg.phase2_amp_burst_steps))), float(cfg.phase2_amp_burst_corr)
         s_burst = _sample_phase2_amp_burst(B_u, G, gen).to(dev) if (burst_W > 0 and burst_c > 0.0) else None
         burst_cz_bg, burst_s = (burst_c * s_burst.reshape(bg, 1), math.sqrt(max(0.0, 1.0 - burst_c * burst_c))) if s_burst is not None else (None, 1.0)
+        use_anchor, exp_W = bool(cfg.phase2_anchor_fork), min(H, max(0, int(cfg.phase2_explore_window)))
+        use_stoch_mask = use_anchor or (exp_W > 0)
+        stoch_fork_g = ((torch.arange(bg, device=dev) % G) != 0) if use_anchor else torch.ones(bg, device=dev, dtype=torch.bool)
+        w_start_u = torch.randint(0, H - exp_W + 1, (B_u,), generator=gen).to(dev) if exp_W > 0 else None
+        w_start_bg = w_start_u.repeat_interleave(G) if w_start_u is not None else None
+        w_end_bg = (w_start_bg + exp_W) if w_start_bg is not None else None
         h_buf: dict[str, list[torch.Tensor]] = {k: [] for k in _SEQ_KEYS}
-        ur_l, lp_l, am_l, al_l, c_l, ex_l, ora_l, bcm_l, bdir_l = [], [], [], [], [], [], [], [], []
+        ur_l, lp_l, am_l, al_l, c_l, ex_l, ora_l, bcm_l, bdir_l, st_l = [], [], [], [], [], [], [], [], [], []
         std_sum, trip_g = 0.0, torch.zeros(bg, device=dev, dtype=torch.bool)
 
         for t_i in range(H):
@@ -1375,6 +1408,10 @@ class M6Trainer:
             else:
                 mu_lp, sig_lp = mu_t, sig_t
             u_raw = (mu_lp + sig_lp * eps_all[t_i]).clamp(-6.0, 6.0)
+            if use_stoch_mask:
+                stoch_t = (stoch_fork_g & (t_i >= w_start_bg) & (t_i < w_end_bg)) if (w_start_bg is not None and w_end_bg is not None) else stoch_fork_g
+                u_raw = torch.where(stoch_t[:, None], u_raw, mu_t.clamp(-6.0, 6.0))
+                st_l.append(stoch_t)
             a_pub = (torch.tanh(u_raw) * mm * s_sign).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
             auth_t, clip_t = compute_public_write_auth_and_clip(obs_t, a_pub, device=dev, unbatched=False, use_fp64=fp64)
             act_m = auth_t & (mm > 0.5) & alive_pre[:, None]
@@ -1430,17 +1467,30 @@ class M6Trainer:
             tc_l.append(ct); tal_l.append(alive_t)
 
         costs, alive_seq, act_seq = torch.stack(c_l, dim=1), torch.stack(al_l, dim=1), torch.stack(am_l, dim=1)
+        stoch_seq = torch.stack(st_l, dim=1) if use_stoch_mask else None
         tail_costs = torch.stack(tc_l, dim=1) if tc_l else None
+        adv_fn = _compute_anchor_returns_and_advantages if use_anchor else _compute_rloo_returns_and_advantages
         if tail_costs is not None:
-            ret_full, adv_full = _compute_rloo_returns_and_advantages(
+            ret_full, adv_full = adv_fn(
                 torch.cat((costs, tail_costs), dim=1), torch.cat((alive_seq, torch.stack(tal_l, dim=1)), dim=1), G, float(cfg.phase2_gamma)
             )
             ret_seq, adv_seq = ret_full[:, :H], adv_full[:, :H]
             ret_h0 = -(costs.float() * (float(cfg.phase2_gamma) ** torch.arange(H, device=dev, dtype=torch.float32))[None, :]).sum(dim=1)
             tail_rank_flip_rate: Optional[float] = float((ret_h0.reshape(B_u, G).argmax(dim=1) != ret_seq[:, 0].reshape(B_u, G).argmax(dim=1)).float().mean().item())
         else:
-            ret_seq, adv_seq = _compute_rloo_returns_and_advantages(costs, alive_seq, G, float(cfg.phase2_gamma))
+            ret_seq, adv_seq = adv_fn(costs, alive_seq, G, float(cfg.phase2_gamma))
             tail_rank_flip_rate = None
+        if use_anchor:
+            r_start = (
+                ret_seq.reshape(B_u, G, H)[torch.arange(B_u, device=dev), :, w_start_u]
+                if w_start_u is not None else ret_seq.reshape(B_u, G, H)[:, :, 0]
+            )
+            r_beat = r_start[:, 1:] > r_start[:, :1]
+            anchor_beat_rate: Optional[float] = float(r_beat.float().mean().item())
+            anchor_any_beat_rate: Optional[float] = float(r_beat.any(dim=1).float().mean().item())
+            anchor_op_cost: Optional[float] = float(costs.reshape(B_u, G, H)[:, 0, :].mean().item())
+        else:
+            anchor_beat_rate = anchor_any_beat_rate = anchor_op_cost = None
         amp_burst_ret_corr: Optional[float] = None
         amp_burst_restrain_win_rate: Optional[float] = None
         if s_burst is not None:
@@ -1476,6 +1526,8 @@ class M6Trainer:
             "act_mask": act_seq.detach().cpu(), "alive_pre": alive_seq.detach().cpu(),
             "adv": adv_seq.detach().cpu(),
         }
+        if stoch_seq is not None:
+            rollout["stoch_mask"] = stoch_seq.detach().cpu()
         if s_burst is not None:
             rollout.update(burst_z=s_burst.reshape(bg).detach().cpu(), burst_dir=torch.stack(bdir_l, dim=1).to(torch.int8).detach().cpu(), burst_c=float(burst_c))
         if oracle is not None and art3_g is not None:
@@ -1486,12 +1538,13 @@ class M6Trainer:
             })
         if was_train:
             self.policy.train()
-        v_adv = adv_seq[alive_seq]
+        v_adv = adv_seq[alive_seq & stoch_seq] if stoch_seq is not None else adv_seq[alive_seq]
         return rollout, {
             "domain": str(tkt.domain), "family": str(tkt.family), "prior_mode": str(tkt.prior_mode),
             "op_cost": float(costs.mean().item()), "tail_horizon": int(tail_eff), "fork_shift": int(fork_shift), "tail_cost": (float(tail_costs.mean().item()) if tail_costs is not None else None),
             "tail_rank_flip_rate": tail_rank_flip_rate,
             "amp_burst_ret_corr": amp_burst_ret_corr, "amp_burst_restrain_win_rate": amp_burst_restrain_win_rate,
+            "anchor_beat_rate": anchor_beat_rate, "anchor_any_beat_rate": anchor_any_beat_rate, "anchor_op_cost": anchor_op_cost,
             "trip_rate": float(trip_g.float().mean().item()),
             "adv_std": float(v_adv.std().item()) if v_adv.numel() > 1 else 0.0,
             "outer_pi_active_ports": opi_active_ports, "outer_pi_action_spread": opi_act_spread,
@@ -1519,8 +1572,11 @@ class M6Trainer:
         bz_all, bdir_all = rollout.get("burst_z"), rollout.get("burst_dir")
         burst_c = float(rollout.get("burst_c", 0.0)) if (bz_all is not None and bdir_all is not None) else 0.0
         burst_W, burst_s = (min(T, int(bdir_all.shape[1])) if (bdir_all is not None and burst_c > 0.0) else 0), math.sqrt(max(0.0, 1.0 - burst_c * burst_c))
-        am_all = rollout["act_mask"]
-        total_vs = (rollout["alive_pre"] & am_all.any(dim=-1)).float().sum()
+        am_all, stoch_all = rollout["act_mask"], rollout.get("stoch_mask")
+        valid_step_all = rollout["alive_pre"] & am_all.any(dim=-1)
+        if stoch_all is not None:
+            valid_step_all = valid_step_all & stoch_all
+        total_vs = valid_step_all.float().sum()
         has_vs = float(total_vs.item()) > 0.5
         vs_denom, am_denom = total_vs.clamp_min(1.0).to(dev), am_all.float().sum().clamp_min(1.0).to(dev)
         if use_bc:
@@ -1589,7 +1645,10 @@ class M6Trainer:
                 mu, sig = out["mu_phys"].float(), _phase2_std(out["log_std_phys"], cfg.phase2_std_min, cfg.phase2_std_max)
                 if mu.numel() > 0:
                     mu_abs_max = max(mu_abs_max, float(mu.detach().abs().max().item()))
-                am_f, vs = am.float(), (al & am.any(dim=-1)).float()
+                vs_b = al & am.any(dim=-1)
+                if stoch_all is not None:
+                    vs_b = vs_b & stoch_all[sl].to(dev, non_blocking=True)
+                am_f, vs = am.float(), vs_b.float()
                 if burst_W > 0 and bz_all is not None and bdir_all is not None:
                     bcz = (burst_c * bz_all[sl].to(dev, non_blocking=True, dtype=mu.dtype)).reshape(b1 - b0, 1, 1)
                     mu_w, sig_w = _phase2_burst_cond_params(mu[:, :burst_W], sig[:, :burst_W], bcz, bdir_all[sl, :burst_W].to(dev, non_blocking=True), burst_s)
@@ -1599,7 +1658,7 @@ class M6Trainer:
                 lp_n = (_squashed_gaussian_log_prob(u_r, mu_lp, sig_lp) * am_f).sum(dim=-1) / am_f.sum(dim=-1).clamp_min(1.0)
                 ratio = torch.exp((lp_n - lp_o).clamp(-10.0, 10.0))
                 ce = float(cfg.phase2_ppo_clip)
-                l_ppo = -(torch.minimum(ratio * adv, ratio.clamp(1.0 - ce, 1.0 + ce) * adv) * vs).sum() / vs_denom
+                l_ppo = -(torch.minimum(ratio * adv, ratio.clamp(1.0 - ce, 1.0 + ce) * adv) * vs).sum() / vs_denom if has_vs else torch.zeros((), device=dev, dtype=torch.float32)
                 kl_raw = _gaussian_kl(mu, sig, mu0, s0)
                 kl_w = torch.where(outer_pi_sl[:, None, :], float(cfg.phase2_outer_pi_kl_mult), 1.0) * am_f
                 l_kl = (kl_raw * kl_w).sum() / am_denom
@@ -1623,7 +1682,7 @@ class M6Trainer:
                 else:
                     l_bc = torch.zeros((), device=dev, dtype=torch.float32)
                 loss_mb = l_ppo + float(cfg.phase2_kl_coef) * l_kl - float(cfg.phase2_ent_coef) * l_ent + tw * l_bc
-                if loss_mb.requires_grad and has_vs and (float(vs.sum().item()) > 0.5 or float(am_f.sum().item()) > 0.5 or mb_has_bc):
+                if loss_mb.requires_grad and (float(vs.sum().item()) > 0.5 or float(am_f.sum().item()) > 0.5 or mb_has_bc):
                     loss_mb.backward()
                     any_g = True
                 ep_ppo += float(l_ppo.detach().item()); ep_kl += float(l_kl.detach().item())
@@ -1792,6 +1851,7 @@ class M6Trainer:
                         "pi_over_z": None, "sign_agree": None, "amp_ratio": None, "tbh": None,
                         "loss_ppo": us["loss_ppo"], "adv_std": cs["adv_std"], "mean_std": cs["mean_std"],
                         "amp_burst_ret_corr": cs["amp_burst_ret_corr"], "amp_burst_restrain_win_rate": cs["amp_burst_restrain_win_rate"],
+                        "anchor_beat_rate": cs["anchor_beat_rate"], "anchor_any_beat_rate": cs["anchor_any_beat_rate"], "anchor_op_cost": cs["anchor_op_cost"],
                         "kl_outer_pi": us["kl_outer_pi"], "kl_other": us["kl_other"],
                         "outer_pi_active_ports": cs["outer_pi_active_ports"],
                         "outer_pi_action_spread": cs["outer_pi_action_spread"],
@@ -1804,6 +1864,7 @@ class M6Trainer:
                         (f" lfork={cs['fork_shift']}" if cs["fork_shift"] > 0 else "")
                         + (f" tail={cs['tail_cost']:.2f} flip={cs['tail_rank_flip_rate']:.2f}" if cs["tail_cost"] is not None and cs["tail_rank_flip_rate"] is not None else "")
                         + (f" burst_r={cs['amp_burst_ret_corr']:+.2f} rwin={cs['amp_burst_restrain_win_rate']:.2f}" if cs["amp_burst_ret_corr"] is not None else "")
+                        + (f" anc_beat={cs['anchor_beat_rate']:.2f} anc_any={cs['anchor_any_beat_rate']:.2f} anc_op={cs['anchor_op_cost']:.2f}" if cs["anchor_beat_rate"] is not None else "")
                         + (f" bc={us['loss_bc']:.4f} tw={us['teacher_w']:.2f}" if us["teacher_w"] > 0.0 else "")
                     ) + (
                         f" opi_p={cs['outer_pi_active_ports']}"
