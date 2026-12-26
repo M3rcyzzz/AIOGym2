@@ -180,7 +180,11 @@ def _collect_stage_a(
     gen = torch.Generator(device="cpu").manual_seed(((int(args.seed) * 1000003) ^ (int(step_idx) * 7919) ^ 0x50524956) & 0x7FFFFFFF)
     is_stu_u = torch.zeros(B, device=dev, dtype=torch.bool) if p_student <= 0.0 else (torch.rand(B, generator=gen) < float(p_student)).to(dev)
     need_stu, orc_idx = bool(is_stu_u.any().item()), (~is_stu_u).nonzero().flatten()
-    oracle = AdaptiveCausalOracleM2(horizon=int(args.oracle_horizon), replan_every=int(args.oracle_replan_every), fast_linear_kernels=True)
+    wcl_ora = bool(getattr(args, "wired_closed_loop_oracle", False))
+    oracle = AdaptiveCausalOracleM2(
+        horizon=int(args.oracle_horizon), replan_every=int(args.oracle_replan_every),
+        fast_linear_kernels=True, wired_closed_loop=wcl_ora,
+    )
     oracle.reset(batch)
     obs_tr, t_st, prev_yt, pi_int = None, None, state.yt.clone(), torch.zeros((B, M), device=dev)
     seq_buf: dict[str, list[torch.Tensor]] = {k: [] for k in _T_KEYS}
@@ -218,21 +222,36 @@ def _collect_stage_a(
         alive_pre = (~(state.fail | state.tripped)).to(device=dev, dtype=torch.bool)
         mvc = obs_t.get("mv_confirmed")
         mv_conf = ((mvc.to(dev) > 0.5) if isinstance(mvc, torch.Tensor) else (torch.as_tensor(mvc, device=dev) > 0.5)) if mvc is not None else torch.ones((B, M), device=dev, dtype=torch.bool)
-        a_oc, _ = oracle.query(batch, state, k_sim, s_sign, mm * mv_conf.float() * (~outer_pi_bm).float())
-        auth_t, a_o_pub = compute_public_write_auth_and_clip(obs_t, (a_oc.to(dev) * s_sign).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0).masked_fill(outer_pi_bm, 0.0), device=dev, unbatched=False, use_fp64=fp64)
-        a_o_pub = a_o_pub.masked_fill(outer_pi_bm, 0.0)
+        if wcl_ora:
+            a_oc, _ = oracle.query(batch, state, k_sim, s_sign, mm * mv_conf.float())
+            tr_step = (
+                oracle._wired_trusted_pub.to(dev, dtype=torch.bool)
+                if oracle._wired_trusted_pub is not None
+                else torch.ones((B, M), device=dev, dtype=torch.bool)
+            )
+            auth_t, a_o_pub = compute_public_write_auth_and_clip(obs_t, (a_oc.to(dev) * s_sign).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0).masked_fill(~tr_step, 0.0), device=dev, unbatched=False, use_fp64=fp64)
+            a_o_pub = a_o_pub.masked_fill(~tr_step, 0.0)
+        else:
+            tr_step = ~outer_pi_bm
+            a_oc, _ = oracle.query(batch, state, k_sim, s_sign, mm * mv_conf.float() * (~outer_pi_bm).float())
+            auth_t, a_o_pub = compute_public_write_auth_and_clip(obs_t, (a_oc.to(dev) * s_sign).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0).masked_fill(outer_pi_bm, 0.0), device=dev, unbatched=False, use_fp64=fp64)
+            a_o_pub = a_o_pub.masked_fill(outer_pi_bm, 0.0)
         if need_stu:
             with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=use_bf16):
                 tout = teacher.step(cv_f, mv_f, pair_pr, p_cv, p_mv, p_edge, cm, mm, s_sign, t_st)
             t_st = tout["state"]
-            _, a_stu = compute_public_write_auth_and_clip(obs_t, tout["a_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0).masked_fill(outer_pi_bm, 0.0), device=dev, unbatched=False, use_fp64=fp64)
-            a_stu = a_stu.masked_fill(outer_pi_bm, 0.0)
+            a_s_in = tout["a_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
+            if not wcl_ora:
+                a_s_in = a_s_in.masked_fill(outer_pi_bm, 0.0)
+            _, a_stu = compute_public_write_auth_and_clip(obs_t, a_s_in, device=dev, unbatched=False, use_fp64=fp64)
+            if not wcl_ora:
+                a_stu = a_stu.masked_fill(outer_pi_bm, 0.0)
         else:
             a_stu = a_o_pub
         if n_mask is not None and n_val is not None:
-            a_nsy = torch.where(n_mask[t_i], (a_o_pub + n_val[t_i]).clamp(-1.0, 1.0), a_o_pub).masked_fill(outer_pi_bm, 0.0)
+            a_nsy = torch.where(n_mask[t_i], (a_o_pub + n_val[t_i]).clamp(-1.0, 1.0), a_o_pub).masked_fill(~tr_step, 0.0)
             _, a_orc = compute_public_write_auth_and_clip(obs_t, a_nsy, device=dev, unbatched=False, use_fp64=fp64)
-            a_orc = a_orc.masked_fill(outer_pi_bm, 0.0)
+            a_orc = a_orc.masked_fill(~tr_step, 0.0)
         else:
             a_orc = a_o_pub
         exec_t = torch.where(is_stu_u[:, None], a_stu, a_orc) * alive_pre[:, None].float()
@@ -240,7 +259,7 @@ def _collect_stage_a(
         state, out_t = hflash_step(batch, state, exec_t.to(sim_dev, batch.dtype), k_sim, guard_mode=args.guard_mode, calm=bool(tkt.quiet), unpermute=True)
         ct, evt = _step_cost(out_t, dev, extra_dead=~alive_pre)
         roll_trip = roll_trip | evt
-        ora_l.append((a_o_pub * s_sign * mm).clamp(-1.0, 1.0)); am_l.append(auth_t & (mm > 0.5) & alive_pre[:, None] & (~outer_pi_bm)); al_l.append(alive_pre); c_l.append(ct)
+        ora_l.append((a_o_pub * s_sign * mm).clamp(-1.0, 1.0)); am_l.append(auth_t & (mm > 0.5) & alive_pre[:, None] & tr_step); al_l.append(alive_pre); c_l.append(ct)
 
     costs = torch.stack(c_l, dim=1)
     hold_ok = torch.ones(B, device=dev, dtype=torch.bool)
@@ -352,6 +371,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     for fl, df in (("--bc-lr", 5e-4), ("--ppo-lr", 1e-4), ("--value-lr", 1e-3), ("--exec-noise-std", 0.25), ("--exec-noise-prob", 0.50), ("--gamma", 0.995), ("--gae-lambda", 0.95), ("--kl-coef", 0.02), ("--value-coef", 0.5), ("--ent-coef", 1e-3), ("--ppo-clip", 0.15), ("--std-min", 0.04), ("--std-max", 0.15), ("--grad-clip", 1.0), ("--eval-n-scale", 0.5)):
         ap.add_argument(fl, type=float, default=df)
     ap.add_argument("--include-siso", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--wired-closed-loop-oracle", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--guard-mode", type=str, default="adaptive_fast")
     return ap
 
