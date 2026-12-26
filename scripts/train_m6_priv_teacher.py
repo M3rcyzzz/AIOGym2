@@ -166,6 +166,7 @@ def eval_priv_teacher_dev(
     return {"privileged_teacher_diag_only": True, "deployable_public_score": False, "steps": int(steps), "n_scale": float(n_scale), "bench_score": scored.get("bench_score"), "safe_pct": scored.get("mean_safe_pct"), "suite_bench_scores": scored.get("suite_bench_scores"), "suite_safe_pct": scored.get("suite_safe_pct")}
 
 
+@torch.no_grad()
 def _collect_stage_a(
     teacher: M6PrivTeacher, tkt: SearchTicket, *, step_idx: int, p_student: float,
     args: argparse.Namespace, dev: torch.device, ac_type: str, use_bf16: bool, prefetcher: Optional[SearchBatchPrefetcher],
@@ -259,6 +260,7 @@ def _collect_stage_a(
     return traj, {"op_cost": float(costs.mean().item()), "trip_rate": float(roll_trip.float().mean().item()), "domain": str(tkt.domain), "family": str(tkt.family)}
 
 
+@torch.no_grad()
 def _collect_stage_b(
     teacher: M6PrivTeacher, tkt: SearchTicket, *, p2_idx: int,
     args: argparse.Namespace, dev: torch.device, ac_type: str, use_bf16: bool, prefetcher: Optional[SearchBatchPrefetcher],

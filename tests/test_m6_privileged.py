@@ -39,6 +39,7 @@ from scripts.train_m6 import build_arg_parser, build_m6_train_config_from_args
 from scripts.train_m6_priv_teacher import (
     _build_stage_a_pi_optimizer,
     _collect_stage_a,
+    _collect_stage_b,
     _stage_a_student_prob,
     _stationary_discounted_returns,
     build_arg_parser as build_teacher_arg_parser,
@@ -694,3 +695,151 @@ def test_priv_teacher_invariant_to_prev_action_shortcut_channels() -> None:
     assert torch.allclose(o1["a_can"], o2["a_can"], atol=1e-6)
     assert torch.allclose(s1["a_can"], s2["a_can"], atol=1e-6)
     assert "_mv_causal_mask" not in t.state_dict()
+
+
+def test_collect_stage_b_no_grad_zero_autograd_graph() -> None:
+    """`_collect_stage_b` (and `_collect_stage_a`) must execute under `torch.no_grad()` with zero autograd graph retained."""
+    torch.manual_seed(7401)
+    cfg = M6PrivConfig(d_ch=64, d_edge=32, n_layers=1, n_heads=4, d_z=32, d_z_edge=16)
+    teacher = M6PrivTeacher(cfg)
+    assert all(p.requires_grad and p.grad is None for p in teacher.parameters())
+
+    grad_flags: list[bool] = []
+    orig_step = teacher.step
+
+    def _spy_step(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        grad_flags.append(bool(torch.is_grad_enabled()))
+        return orig_step(*args, **kwargs)
+
+    teacher.step = _spy_step  # type: ignore[method-assign]
+    t_args = build_teacher_arg_parser().parse_args([
+        "--seed", "7401", "--device", "cpu", "--no-bf16",
+        "--bc-episode-steps", "8", "--horizon", "10", "--oracle-horizon", "16", "--oracle-replan-every", "4",
+    ])
+    tkt = _tiny_linear_ticket(41, prehistory=6, prior_mode="full", batch_size=2)
+
+    def _assert_no_graph(obj: Any) -> None:
+        if isinstance(obj, torch.Tensor):
+            assert obj.requires_grad is False and obj.grad_fn is None
+        elif isinstance(obj, dict):
+            for v in obj.values():
+                _assert_no_graph(v)
+
+    rollout, cs_b = _collect_stage_b(
+        teacher, tkt, p2_idx=0, args=t_args, dev=torch.device("cpu"), ac_type="cpu", use_bf16=False, prefetcher=None,
+    )
+    assert math.isfinite(cs_b["op_cost"])
+    assert len(grad_flags) == 6 + 10 + 1  # prefix + horizon + bootstrap
+    assert all(g is False for g in grad_flags), "_collect_stage_b MUST run under torch.no_grad()"
+    _assert_no_graph(rollout)
+    assert all(p.grad is None for p in teacher.parameters())
+
+    # Stage A with p_student=1.0 must also execute under torch.no_grad()
+    grad_flags.clear()
+    traj_a, cs_a = _collect_stage_a(
+        teacher, tkt, step_idx=3, p_student=1.0, args=t_args, dev=torch.device("cpu"), ac_type="cpu", use_bf16=False, prefetcher=None,
+    )
+    assert math.isfinite(cs_a["op_cost"])
+    assert len(grad_flags) == 6 + 8
+    assert all(g is False for g in grad_flags), "_collect_stage_a MUST run under torch.no_grad()"
+    _assert_no_graph(traj_a)
+    assert all(p.grad is None for p in teacher.parameters())
+
+
+def test_phase2_aac_aux_heads_and_quiet_kl_mult_end_to_end_and_clean_deploy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Phase 2 AAC with `phase2_aux_coef=0.15` & `phase2_quiet_kl_mult=3.0` runs cleanly, avoids QP solves, and keeps `actor.pt` clean."""
+    import aio.m6.trainer as m6_tr
+
+    orig_oracle_cls = m6_tr.AdaptiveCausalOracleM2
+    created_oracles: list[Any] = []
+    lin_calls = 0
+
+    class _SpyLinearOnlyOracle(orig_oracle_cls):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            created_oracles.append(self)
+
+        def ensure_linearized(self, *args: Any, **kwargs: Any) -> None:
+            nonlocal lin_calls
+            lin_calls += 1
+            return super().ensure_linearized(*args, **kwargs)
+
+        def query(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("Phase 2 AAC aux_oracle MUST NEVER call query() / build DMCSolver!")
+
+    monkeypatch.setattr(m6_tr, "AdaptiveCausalOracleM2", _SpyLinearOnlyOracle)
+
+    tkt_fn = lambda i, _c: _tiny_linear_ticket(500 + i, prehistory=12, prior_mode="none", batch_size=2)
+    out_dir = tmp_path / "aac_aux_quiet"
+    cfg = M6TrainConfig(
+        size="small", out_dir=str(out_dir), seed=6501, device="cpu", bf16=False, grad_ckpt=False,
+        stage="phase2", phase1_iters=0, phase2_algo="aac", phase2_iters=2, phase2_groups=1,
+        phase2_lr=1e-3, phase2_kl_coef=0.2, phase2_quiet_kl_mult=3.0, phase2_aux_coef=0.15,
+        phase2_critic_lr=1e-3, phase2_critic_warmup=0, phase2_critic_epochs=1,
+        phase2_critic_d=64, phase2_critic_layers=1, phase2_ppo_epochs=1,
+        phase2_batch_units=2, phase2_horizon=8, phase2_prefix_choices=(12,),
+        update_micro_batch=1, eval_every=0, full_eval_steps=(), save_every=1, env_workers=0,
+        resume="AUTO", stop_after=1,
+    )
+    trainer = M6Trainer(cfg, phase2_ticket_sampler=tkt_fn)
+    assert trainer.aux_heads is not None
+    opt_pids = {id(p) for g in trainer.optimizer.param_groups for p in g["params"]}
+    assert all(id(p) in opt_pids for p in trainer.aux_heads.parameters())
+
+    pol_w0 = {k: v.detach().clone() for k, v in trainer.policy.state_dict().items()}
+    aux_w0 = {k: v.detach().clone() for k, v in trainer.aux_heads.state_dict().items()}
+
+    roll, _ = trainer.phase2_collect_aac(0)
+    assert len(created_oracles) == 1 and lin_calls == 8
+    assert created_oracles[0]._solver is None and created_oracles[0]._solvers == []
+    assert "aux_targets" in roll and "has_linear" in roll and "outer_pi_bm" in roll
+    assert "a_fut" not in roll["aux_targets"]
+    assert torch.isfinite(roll["aux_targets"]["sprof"].float()).all()
+    assert roll["aux_targets"]["sprof"].float().abs().max().item() > 0.0
+    assert roll["aux_targets"]["keff"].float().abs().max().item() > 0.0
+
+    us = trainer.phase2_update_aac(roll, 1e-3, p2_idx=0)
+    assert us["critic_warmup"] is False
+    assert math.isfinite(us["loss_aux"]) and us["loss_aux"] > 0.0
+    pol_delta = sum((trainer.policy.state_dict()[k] - v0).abs().sum().item() for k, v0 in pol_w0.items())
+    aux_delta = sum((trainer.aux_heads.state_dict()[k] - v0).abs().sum().item() for k, v0 in aux_w0.items())
+    assert pol_delta > 0.0 and aux_delta > 0.0
+
+    # Exact quiet KL multiplier scaling on calm anchor ticks (|mu0| < 0.02 -> exactly 3.0x KL)
+    cfg_q1 = M6TrainConfig(**{**cfg.to_dict(), "out_dir": str(tmp_path / "q1"), "phase2_quiet_kl_mult": 1.0, "phase2_aux_coef": 0.0, "eval_suites": cfg.eval_suites, "full_eval_steps": (), "phase2_prefix_choices": (12,)})
+    cfg_q3 = M6TrainConfig(**{**cfg.to_dict(), "out_dir": str(tmp_path / "q3"), "phase2_quiet_kl_mult": 3.0, "phase2_aux_coef": 0.0, "eval_suites": cfg.eval_suites, "full_eval_steps": (), "phase2_prefix_choices": (12,)})
+    tr_q1, tr_q3 = M6Trainer(cfg_q1, phase2_ticket_sampler=tkt_fn), M6Trainer(cfg_q3, phase2_ticket_sampler=tkt_fn)
+    with torch.no_grad():
+        for tr_q in (tr_q1, tr_q3):
+            tr_q.anchor_policy.mu_head[3].weight.zero_()  # type: ignore[union-attr]
+            tr_q.anchor_policy.mu_head[3].bias.zero_()    # type: ignore[union-attr]  # |mu0| == 0.0 < 0.02 everywhere
+            tr_q.policy.log_std_head.bias.add_(0.3)       # non-zero KL vs calm anchor (works on both blind dual & full)
+    u_q1 = tr_q1.phase2_update_aac(roll, 0.0, p2_idx=0)
+    u_q3 = tr_q3.phase2_update_aac(roll, 0.0, p2_idx=0)
+    assert u_q1["kl_ema"] > 0.0
+    assert u_q3["kl_ema"] == pytest.approx(3.0 * u_q1["kl_ema"], rel=1e-4)
+
+    # Full train() step 1 -> --resume AUTO step 2 + clean deploy actor.pt verification
+    trainer_run = M6Trainer(cfg, phase2_ticket_sampler=tkt_fn)
+    s1 = trainer_run.train()
+    assert s1["completed_step"] == 1
+    ck1 = torch.load(out_dir / "last.pt", map_location="cpu", weights_only=False)
+    assert ck1.get("aux_heads_state_dict") is not None
+
+    cfg_res = M6TrainConfig(**{**cfg.to_dict(), "stop_after": 2, "eval_suites": cfg.eval_suites, "full_eval_steps": (), "phase2_prefix_choices": (12,)})
+    trainer_res = M6Trainer(cfg_res, phase2_ticket_sampler=tkt_fn)
+    s2 = trainer_res.train()
+    assert s2["completed_step"] == 2 and trainer_res.aux_heads is not None
+    rows = [json.loads(ln) for ln in (out_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(rows) == 2 and all(r["loss_aux"] is not None and r["loss_aux"] > 0.0 for r in rows)
+
+    for ck_name in ("actor.pt", "best_actor.pt"):
+        pol_dep, _ = load_deploy_checkpoint(out_dir / ck_name, device="cpu")
+        assert isinstance(pol_dep, M6Policy)
+        assert not any(
+            frag in k.lower() for k in pol_dep.state_dict() for frag in ("aux", "critic", "privileged", "teacher")
+        )
+    with pytest.raises(ValueError):
+        load_deploy_checkpoint(out_dir / "last.pt", device="cpu")
