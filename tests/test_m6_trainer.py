@@ -43,6 +43,7 @@ from aio.m6.trainer import (
     M6TrainConfig,
     M6Trainer,
     _clip_m6_grads,
+    _compute_anchor_returns_and_advantages,
     _compute_rloo_returns_and_advantages,
     _expand_obs_tracker,
     build_m6_optimizer,
@@ -3262,6 +3263,326 @@ def test_phase2_late_fork_shift_preserves_total_steps_and_external_prehistory(
     assert "lfork=" not in out_base
     row_base = json.loads((tmp_path / "lfork_off" / "metrics.jsonl").read_text(encoding="utf-8").strip())
     assert row_base["fork_shift"] == 0 and row_base["tail_horizon"] == tail_H
+
+
+# ==============================================================================
+# 17. Phase 2 Anchored Short-Window Exploration (`--phase2-anchor-fork`, `--phase2-explore-window`, #591 #91)
+# ==============================================================================
+def test_phase2_anchor_returns_and_advantages_math() -> None:
+    """Anchor advantages strictly enforce `sign(A[g>=1]) == sign(R[g] - R[0])`, `A[0] == 0`, and scale invariance."""
+    # G=4, B_u=3, H=3
+    # Unit 0: ALL 3 explorers lose to noiseless anchor g=0 (RLOO would wrongly reward least-bad g=1 > 0!).
+    # Unit 1: Mixed — g=1 beats g=0, g=2 ties g=0, g=3 loses to g=0 (plus dead tick at t=2 for g=1).
+    # Unit 2: All 4 forks identical (zero spread -> adv == 0 everywhere).
+    costs = torch.tensor([
+        [1.0, 1.0, 1.0], [2.0, 2.0, 2.0], [3.0, 3.0, 3.0], [5.0, 5.0, 5.0],
+        [4.0, 4.0, 4.0], [1.0, 1.0, 1.0], [4.0, 4.0, 4.0], [7.0, 7.0, 7.0],
+        [2.5, 2.5, 2.5], [2.5, 2.5, 2.5], [2.5, 2.5, 2.5], [2.5, 2.5, 2.5],
+    ], dtype=torch.float32)
+    alive = torch.ones_like(costs, dtype=torch.bool)
+    alive[5, 2] = False  # unit 1, g=1, t=2 dead
+
+    R_anc, adv_anc = _compute_anchor_returns_and_advantages(costs, alive, G=4, gamma=0.99)
+    R_rloo, adv_rloo = _compute_rloo_returns_and_advantages(costs, alive, G=4, gamma=0.99)
+    assert torch.equal(R_anc, R_rloo)
+
+    Rg = R_anc.reshape(3, 4, 3)
+    Ag = adv_anc.reshape(3, 4, 3)
+    # Anchor fork g=0 MUST always have identically 0.0 advantage
+    assert torch.all(Ag[:, 0, :] == 0.0)
+    # Unit 0: ALL explorers lose to g=0 -> ALL adv < 0 (contrast: RLOO gives least-bad g=1 positive advantage!)
+    assert torch.all(Ag[0, 1:, :] < 0.0)
+    assert float(adv_rloo.reshape(3, 4, 3)[0, 1, 0].item()) > 0.0
+    # Unit 1: strict sign match `sign(adv[g]) == sign(R[g] - R[0])` on alive ticks; dead tick masked to 0
+    assert torch.all(Ag[1, 1, :2] > 0.0) and float(Ag[1, 1, 2].item()) == 0.0
+    assert torch.all(Ag[1, 2, :] == 0.0)  # ties anchor -> exact 0
+    assert torch.all(Ag[1, 3, :] < 0.0)
+    diff1 = Rg[1, 1:, :2] - Rg[1, :1, :2]
+    assert torch.equal(torch.sign(Ag[1, 1:, :2]), torch.sign(diff1))
+    # Unit 2: zero spread -> all 0.0
+    assert torch.all(Ag[2] == 0.0)
+    assert float(adv_anc.abs().max().item()) <= 5.0 + 1e-6
+
+    # Scale invariance: multiplying costs by 100x preserves adv to <2e-4 and exact signs
+    _, adv_100 = _compute_anchor_returns_and_advantages(costs * 100.0, alive, G=4, gamma=0.99)
+    assert torch.equal(torch.sign(adv_100), torch.sign(adv_anc))
+    assert torch.allclose(adv_100, adv_anc, atol=2e-4, rtol=1e-4)
+
+
+def test_phase2_anchor_fork_and_explore_window_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify CLI/validation, default parity, noiseless anchor g=0, localized window, PPO masking, and logging (#591 #91)."""
+    import aio.m6.trainer as m6_tr
+
+    # 1. CLI defaults, round-trip parsing, and validation errors
+    ap = build_arg_parser()
+    cfg_def = M6TrainConfig()
+    cfg_fl = build_m6_train_config_from_args(ap.parse_args(["--m6-flagship"]))
+    assert cfg_def.phase2_anchor_fork is False and cfg_def.phase2_explore_window == 0
+    assert cfg_fl.phase2_anchor_fork is False and cfg_fl.phase2_explore_window == 0
+
+    cfg_on = build_m6_train_config_from_args(
+        ap.parse_args(["--m6-flagship", "--phase2-anchor-fork", "--phase2-explore-window", "16"])
+    )
+    assert cfg_on.phase2_anchor_fork is True and cfg_on.phase2_explore_window == 16
+    assert cfg_on.to_dict()["phase2_anchor_fork"] is True and cfg_on.to_dict()["phase2_explore_window"] == 16
+    cfg_off = build_m6_train_config_from_args(ap.parse_args(["--no-phase2-anchor-fork", "--phase2-explore-window", "0"]))
+    assert cfg_off.phase2_anchor_fork is False and cfg_off.phase2_explore_window == 0
+
+    with pytest.raises(ValueError, match="phase2_explore_window"):
+        M6TrainConfig(phase2_explore_window=-1)
+    with pytest.raises(ValueError, match="phase2_groups"):
+        M6TrainConfig(stage="phase2", phase2_iters=1, phase2_groups=1, phase2_anchor_fork=True)
+    with pytest.raises(ValueError, match="phase2_amp_burst"):
+        M6TrainConfig(phase2_anchor_fork=True, phase2_amp_burst_steps=8, phase2_amp_burst_corr=0.5)
+    with pytest.raises(ValueError, match="phase2_amp_burst"):
+        M6TrainConfig(phase2_explore_window=16, phase2_amp_burst_steps=8, phase2_amp_burst_corr=0.5)
+    # Inactive amp_burst (`corr == 0.0`) is allowed alongside anchor/window
+    assert M6TrainConfig(phase2_anchor_fork=True, phase2_explore_window=16, phase2_amp_burst_steps=8, phase2_amp_burst_corr=0.0).phase2_anchor_fork is True
+
+    B_u, G, k0, H, tail_H, W = 4, 3, 4, 16, 8, 4
+    tkt = _fast_linear_ticket(91_001, prior_mode="mixed", use_work_order=True, prehistory_steps=k0, batch_size=B_u)
+
+    def _mk_tr(
+        tag: str,
+        *,
+        anchor_fork: bool = False,
+        explore_window: int = 0,
+        tail_h: int = tail_H,
+        kl_coef: float = 0.02,
+        ent_coef: float = 1e-3,
+        mb: int = B_u * G,
+    ) -> M6Trainer:
+        cfg = M6TrainConfig(
+            size="small", out_dir=str(tmp_path / tag), seed=6191, device="cpu", bf16=False,
+            stage="phase2", phase1_iters=0, phase2_iters=1, phase2_groups=G, phase2_batch_units=B_u,
+            phase2_horizon=H, phase2_tail_horizon=tail_h,
+            phase2_anchor_fork=anchor_fork, phase2_explore_window=explore_window,
+            phase2_kl_coef=kl_coef, phase2_ent_coef=ent_coef,
+            phase2_ppo_epochs=1, phase2_prefix_choices=(k0,), update_micro_batch=mb,
+            eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+        )
+        return M6Trainer(cfg, phase2_ticket_sampler=lambda _i, _c: tkt)
+
+    # 2. Default backward compatibility (`anchor_fork=False, explore_window=0`)
+    tr_def = _mk_tr("def_off")
+    sd0 = {k: v.detach().clone() for k, v in tr_def.policy.state_dict().items()}
+    ro_def, cs_def = tr_def.phase2_collect(0)
+    assert "stoch_mask" not in ro_def
+    assert cs_def["anchor_beat_rate"] is None
+    assert cs_def["anchor_any_beat_rate"] is None
+    assert cs_def["anchor_op_cost"] is None
+    tr_def2 = _mk_tr("def_off_2")
+    tr_def2.policy.load_state_dict(sd0, strict=True)
+    tr_def2.ema_policy.load_state_dict(sd0, strict=True)
+    tr_def2.anchor_policy.load_state_dict(sd0, strict=True)  # type: ignore[union-attr]
+    ro_def2, cs_def2 = tr_def2.phase2_collect(0)
+    for key in ("u_raw", "lp_old", "adv", "act_mask", "alive_pre"):
+        assert torch.equal(ro_def[key], ro_def2[key])
+    assert cs_def["op_cost"] == cs_def2["op_cost"] and cs_def["adv_std"] == cs_def2["adv_std"]
+
+    # 3. Exact noiseless anchor g=0 + localized exploration window `[t_start[u], t_start[u] + W)`
+    tr_aw = _mk_tr("anc_win", anchor_fork=True, explore_window=W)
+    tr_aw.policy.load_state_dict(sd0, strict=True)
+    tr_aw.ema_policy.load_state_dict(sd0, strict=True)
+    tr_aw.anchor_policy.load_state_dict(sd0, strict=True)  # type: ignore[union-attr]
+
+    # Spy on `policy.step` to record exact deterministic `mu_phys` at every horizon tick
+    orig_step = tr_aw.policy.step
+    mu_hist_bg: list[torch.Tensor] = []
+
+    def _spy_step(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        out = orig_step(*args, **kwargs)
+        if int(args[0].shape[0]) == B_u * G and len(mu_hist_bg) < H:
+            mu_hist_bg.append(out["mu_phys"].detach().float().clone())
+        return out
+
+    monkeypatch.setattr(tr_aw.policy, "step", _spy_step)
+    try:
+        ro_aw, cs_aw = tr_aw.phase2_collect(0)
+    finally:
+        monkeypatch.setattr(tr_aw.policy, "step", orig_step)
+
+    assert len(mu_hist_bg) == H
+    mu_bg = torch.stack(mu_hist_bg, dim=1).reshape(B_u, G, H, -1)
+    ur_bg = ro_aw["u_raw"].reshape(B_u, G, H, -1)
+    st_bg = ro_aw["stoch_mask"].reshape(B_u, G, H)
+    adv_bg = ro_aw["adv"].reshape(B_u, G, H)
+    cv_bg = ro_aw["cv_feat"].reshape(B_u, G, H, *ro_aw["cv_feat"].shape[2:])
+
+    # Anchor fork g=0: stoch_mask ALL False, adv ALL 0.0, u_raw == mu_t.clamp(-6, 6) bit-exact!
+    assert not bool(st_bg[:, 0, :].any().item())
+    assert torch.all(adv_bg[:, 0, :] == 0.0)
+    assert torch.equal(ur_bg[:, 0], mu_bg[:, 0].clamp(-6.0, 6.0))
+
+    # Every unit u shares ONE contiguous window `[t0, t0 + W)` across all g >= 1
+    w_starts: list[int] = []
+    for u in range(B_u):
+        for g in range(1, G):
+            assert torch.equal(st_bg[u, g], st_bg[u, 1]), "All explorers of unit u must share identical window"
+        idx_on = st_bg[u, 1].nonzero().flatten().tolist()
+        assert len(idx_on) == W and idx_on == list(range(idx_on[0], idx_on[0] + W))
+        t0 = idx_on[0]
+        w_starts.append(t0)
+        # Pre-window (`t < t0`): ALL G forks execute identical deterministic actions & stay bit-identical states!
+        if t0 > 0:
+            assert not bool(st_bg[u, :, :t0].any().item())
+            assert torch.equal(ur_bg[u, :, :t0], mu_bg[u, :, :t0].clamp(-6.0, 6.0))
+            for g in range(1, G):
+                assert torch.equal(ur_bg[u, g, :t0], ur_bg[u, 0, :t0])
+                assert float((cv_bg[u, g, :t0] - cv_bg[u, 0, :t0]).abs().max().item()) == 0.0
+        # In-window (`t0 <= t < t0 + W`): g=0 noiseless deterministic, g>=1 stochastic (noise injected!)
+        assert torch.equal(ur_bg[u, 0, t0 : t0 + W], mu_bg[u, 0, t0 : t0 + W].clamp(-6.0, 6.0))
+        assert float((ur_bg[u, 1:, t0 : t0 + W] - mu_bg[u, 1:, t0 : t0 + W].clamp(-6.0, 6.0)).abs().max().item()) > 1e-3
+        # Post-window (`t >= t0 + W`): ALL G forks deterministic `mu_t.clamp(-6, 6)` on their own diverged states!
+        if t0 + W < H:
+            assert not bool(st_bg[u, :, t0 + W :].any().item())
+            assert torch.equal(ur_bg[u, :, t0 + W :], mu_bg[u, :, t0 + W :].clamp(-6.0, 6.0))
+    post_diffs = [
+        float((cv_bg[u, 1:, t0 + W :] - cv_bg[u, :1, t0 + W :]).abs().max().item())
+        for u, t0 in enumerate(w_starts) if t0 + W < H
+    ]
+    assert post_diffs and max(post_diffs) > 1e-5, "Explorers must carry diverged states into deterministic post-window"
+
+    # Anchor-only (`anchor_fork=True, explore_window=0`): g=0 deterministic all H ticks, g>=1 stochastic all H ticks
+    tr_ao = _mk_tr("anc_only", anchor_fork=True, explore_window=0)
+    tr_ao.policy.load_state_dict(sd0, strict=True)
+    tr_ao.ema_policy.load_state_dict(sd0, strict=True)
+    tr_ao.anchor_policy.load_state_dict(sd0, strict=True)  # type: ignore[union-attr]
+    ro_ao, cs_ao = tr_ao.phase2_collect(0)
+    st_ao = ro_ao["stoch_mask"].reshape(B_u, G, H)
+    assert not bool(st_ao[:, 0, :].any().item()) and bool(st_ao[:, 1:, :].all().item())
+    assert torch.all(ro_ao["adv"].reshape(B_u, G, H)[:, 0, :] == 0.0)
+    assert cs_ao["anchor_beat_rate"] is not None and 0.0 <= cs_ao["anchor_beat_rate"] <= 1.0
+
+    # `adv_std` reports std over active stochastic exploration ticks ONLY (not diluted by zeros)
+    v_adv_exp = ro_aw["adv"][ro_aw["alive_pre"] & ro_aw["stoch_mask"]]
+    assert cs_aw["adv_std"] == pytest.approx(float(v_adv_exp.std().item()) if v_adv_exp.numel() > 1 else 0.0, rel=1e-6)
+    assert cs_aw["anchor_beat_rate"] is not None and 0.0 <= cs_aw["anchor_beat_rate"] <= 1.0
+    assert cs_aw["anchor_any_beat_rate"] is not None and cs_aw["anchor_any_beat_rate"] >= cs_aw["anchor_beat_rate"] - 1e-9
+    assert cs_aw["anchor_op_cost"] is not None and math.isfinite(cs_aw["anchor_op_cost"]) and cs_aw["anchor_op_cost"] >= 0.0
+
+    # 4. Pure PPO gradient masking: ZERO PPO grad on `g=0` and outside `[t0, t0+W)` EVEN with huge fake `adv`!
+    tr_ppo = _mk_tr("ppo_mask", anchor_fork=True, explore_window=W, kl_coef=0.0, ent_coef=0.0)
+    tr_ppo.policy.load_state_dict(sd0, strict=True)
+    tr_ppo.ema_policy.load_state_dict(sd0, strict=True)
+    tr_ppo.anchor_policy.load_state_dict(sd0, strict=True)  # type: ignore[union-attr]
+    ro_fake = {**ro_aw, "adv": torch.where(ro_aw["stoch_mask"], ro_aw["adv"], torch.full_like(ro_aw["adv"], 100.0))}
+    cap_grad: dict[str, torch.Tensor] = {}
+    orig_fwd = tr_ppo._forward_seq_fn
+
+    def _cap_fwd(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        out = orig_fwd(*args, **kwargs)
+        if torch.is_grad_enabled():
+            out["mu_phys"].retain_grad()
+            out["log_std_phys"].retain_grad()
+            cap_grad["mu"], cap_grad["ls"] = out["mu_phys"], out["log_std_phys"]
+        return out
+
+    tr_ppo._forward_seq_fn = _cap_fwd
+    us_ppo = tr_ppo.phase2_update(ro_fake, lr_now=0.0)
+    tr_ppo._forward_seq_fn = orig_fwd
+    assert math.isfinite(us_ppo["loss_ppo"]) and us_ppo["grad_norm"] > 0.0
+    st_exp = ro_aw["stoch_mask"][:, :, None].expand_as(cap_grad["mu"].grad)
+    assert float(cap_grad["mu"].grad[~st_exp].abs().max().item()) == 0.0, "Non-stochastic ticks (g=0 & pre/post window) MUST get ZERO PPO grad"
+    assert float(cap_grad["ls"].grad[~st_exp].abs().max().item()) == 0.0
+    assert float(cap_grad["mu"].grad[st_exp].abs().max().item()) > 0.0, "Active stochastic window ticks MUST get non-zero PPO grad"
+
+    # 5. Edge case `has_vs=False` (all stochastic ticks dead/unwritable): `l_ppo == 0.0` (no NaN) & `l_kl` still backprops safely!
+    pert_sd = {k: (v + 0.05 if "mu_head.3" in k else v.clone()) for k, v in sd0.items()}
+    tr_novs = _mk_tr("novs_kl", anchor_fork=True, explore_window=W, kl_coef=0.05, ent_coef=0.0)
+    tr_novs.policy.load_state_dict(pert_sd, strict=True)
+    tr_novs.ema_policy.load_state_dict(pert_sd, strict=True)
+    tr_novs.anchor_policy.load_state_dict(sd0, strict=True)  # type: ignore[union-attr]
+    ro_novs = {**ro_aw, "stoch_mask": torch.zeros_like(ro_aw["stoch_mask"])}
+    us_novs = tr_novs.phase2_update(ro_novs, lr_now=0.0)
+    assert us_novs["loss_ppo"] == 0.0 and us_novs["kl_ema"] > 0.0
+    assert math.isfinite(us_novs["loss_total"]) and math.isfinite(us_novs["grad_norm"]) and us_novs["grad_norm"] > 0.0
+
+    # 6. Micro-batch invariance (`mb=1` where pure `g=0` slices have `vs==0` vs `mb=B_u*G`) & epoch-0 `lp_n == lp_o`!
+    orig_lp = m6_tr._squashed_gaussian_log_prob
+    lp_chunks: list[torch.Tensor] = []
+
+    def _spy_lp(u_r: torch.Tensor, mu: torch.Tensor, sig: torch.Tensor) -> torch.Tensor:
+        out = orig_lp(u_r, mu, sig)
+        lp_chunks.append(out.detach().clone())
+        return out
+
+    def _run_mb(mb: int) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
+        tr_m = _mk_tr(f"mb_{mb}", anchor_fork=True, explore_window=W, mb=mb)
+        tr_m.policy.load_state_dict(sd0, strict=True)
+        tr_m.ema_policy.load_state_dict(sd0, strict=True)
+        tr_m.anchor_policy.load_state_dict(sd0, strict=True)  # type: ignore[union-attr]
+        g_cap: dict[str, torch.Tensor] = {}
+        orig_clip = m6_tr._clip_m6_grads
+
+        def _spy_clip(opt: torch.optim.Optimizer, clip: float) -> float:
+            for nm, p in tr_m.policy.named_parameters():
+                if p.grad is not None:
+                    g_cap[nm] = p.grad.detach().clone()
+            return orig_clip(opt, clip)
+
+        monkeypatch.setattr(m6_tr, "_clip_m6_grads", _spy_clip)
+        if mb == B_u * G:
+            monkeypatch.setattr(m6_tr, "_squashed_gaussian_log_prob", _spy_lp)
+        try:
+            res = tr_m.phase2_update(ro_aw, lr_now=0.0)
+        finally:
+            monkeypatch.setattr(m6_tr, "_clip_m6_grads", orig_clip)
+            monkeypatch.setattr(m6_tr, "_squashed_gaussian_log_prob", orig_lp)
+        return res, g_cap
+
+    m_full, g_full = _run_mb(B_u * G)
+    m_one, g_one = _run_mb(1)
+    am_f = ro_aw["act_mask"].float()
+    lp_n_all = (torch.cat(lp_chunks, dim=0) * am_f).sum(dim=-1) / am_f.sum(dim=-1).clamp_min(1.0)
+    stoch_active = ro_aw["stoch_mask"] & ro_aw["alive_pre"] & ro_aw["act_mask"].any(dim=-1)
+    assert bool(stoch_active.any().item())
+    assert float((lp_n_all[stoch_active] - ro_aw["lp_old"][stoch_active]).abs().max().item()) < 1e-5
+    assert float((torch.exp(lp_n_all[stoch_active] - ro_aw["lp_old"][stoch_active]) - 1.0).abs().max().item()) < 1e-5
+    for k_m in ("loss_total", "loss_ppo", "kl_ema", "entropy", "grad_norm"):
+        assert m_one[k_m] == pytest.approx(m_full[k_m], abs=1e-6, rel=1e-5)
+    assert max(float((g_one[k] - g_full[k]).abs().max().item()) for k in g_full) < 1e-5
+
+    # 7. Window-only (`anchor_fork=False, explore_window=W`): all G forks explore inside window, RLOO used, anchor metrics None
+    tr_wo = _mk_tr("win_only", anchor_fork=False, explore_window=W)
+    tr_wo.policy.load_state_dict(sd0, strict=True)
+    tr_wo.ema_policy.load_state_dict(sd0, strict=True)
+    tr_wo.anchor_policy.load_state_dict(sd0, strict=True)  # type: ignore[union-attr]
+    ro_wo, cs_wo = tr_wo.phase2_collect(0)
+    st_wo = ro_wo["stoch_mask"].reshape(B_u, G, H)
+    assert cs_wo["anchor_beat_rate"] is None and cs_wo["anchor_any_beat_rate"] is None and cs_wo["anchor_op_cost"] is None
+    for u in range(B_u):
+        assert int(st_wo[u, 0].sum().item()) == W
+        for g in range(1, G):
+            assert torch.equal(st_wo[u, g], st_wo[u, 0])
+
+    # 8. End-to-end 1-step `train()`: strict JSONL (`allow_nan=False`) & `anc_beat=` console log line
+    tr_run = _mk_tr("e2e_train_aw", anchor_fork=True, explore_window=W)
+    tr_run.policy.load_state_dict(sd0, strict=True)
+    tr_run.ema_policy.load_state_dict(sd0, strict=True)
+    tr_run.anchor_policy.load_state_dict(sd0, strict=True)  # type: ignore[union-attr]
+    capsys.readouterr()
+    tr_run.train()
+    out_aw = capsys.readouterr().out
+    assert " anc_beat=" in out_aw and " anc_any=" in out_aw and " anc_op=" in out_aw
+    row_aw = json.loads((tmp_path / "e2e_train_aw" / "metrics.jsonl").read_text(encoding="utf-8").strip())
+    json.dumps(row_aw, allow_nan=False)
+    for k_a in ("anchor_beat_rate", "anchor_any_beat_rate", "anchor_op_cost"):
+        assert row_aw[k_a] is not None and math.isfinite(row_aw[k_a])
+
+    # Disabled run omits `anc_beat=` from console and writes `None` to metrics.jsonl
+    tr_def.policy.load_state_dict(sd0, strict=True)
+    tr_def.ema_policy.load_state_dict(sd0, strict=True)
+    tr_def.anchor_policy.load_state_dict(sd0, strict=True)  # type: ignore[union-attr]
+    capsys.readouterr()
+    tr_def.train()
+    out_def = capsys.readouterr().out
+    assert "anc_beat=" not in out_def
+    row_def = json.loads((tmp_path / "def_off" / "metrics.jsonl").read_text(encoding="utf-8").strip())
+    assert row_def["anchor_beat_rate"] is None and row_def["anchor_any_beat_rate"] is None and row_def["anchor_op_cost"] is None
+
 
 
 
