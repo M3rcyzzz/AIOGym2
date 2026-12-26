@@ -202,7 +202,7 @@ def _is_m6_run(name, cmd=None, rows=None, config=None, ledger=None):
             return True
     if isinstance(ledger, dict) and str(ledger.get('schema') or '').strip().lower().startswith('aio-m6-'):
         return True
-    if isinstance(name, str) and re.match(r'^(?:m6[_-]|aio[-_.]?m\.?6)', name.strip(), re.I):
+    if isinstance(name, str) and re.match(r'^(?:m6(?:\.?1)?[_-]|aio[-_.]?m\.?6)', name.strip(), re.I):
         return True
     return False
 
@@ -322,8 +322,18 @@ def _format_m6_params_tag(raw_params):
     return None
 
 
+def _bool_flag(toks, pos_flag, neg_flag):
+    val = None
+    for t in toks:
+        if t == pos_flag:
+            val = True
+        elif t == neg_flag:
+            val = False
+    return val
+
+
 def _parse_m6_label(name, cmd=None, config=None):
-    """Build canonical neutral EN/ZH display labels for M.6 runs from config, cmd flags, or dir name."""
+    """Build canonical neutral EN/ZH display labels for M.6 / M.6.1 runs from config, cmd flags, or dir name."""
     cfg = config if isinstance(config, dict) else {}
     toks = words(cmd) if cmd else []
     raw_name = str(name or '').strip()
@@ -332,12 +342,26 @@ def _parse_m6_label(name, cmd=None, config=None):
 
     model_name = cfg.get('model_name') if isinstance(cfg.get('model_name'), str) and cfg.get('model_name').strip() else None
 
+    cfg_selective = (
+        bool(cfg.get('selective_graph'))
+        or (isinstance(cfg.get('m6_cfg'), dict) and bool(cfg['m6_cfg'].get('selective_graph')))
+        or (isinstance(cfg.get('train_cfg'), dict) and bool(cfg['train_cfg'].get('selective_graph')))
+    )
+    cmd_selective = _bool_flag(toks, '--selective-graph', '--no-selective-graph')
+    is_m61 = (
+        cfg_selective
+        or (cmd_selective is True)
+        or ('m61' in parts)
+        or bool(re.search(r'(?:^|[._\-\s])m\.?6\.1(?:$|[._\-\s])', raw_name, re.I))
+        or bool(model_name and re.search(r'\bm\.?6\.1\b', model_name, re.I))
+    )
+
     param_tag = _format_m6_params_tag(_cfg_get(cfg, 'params'))
     if not param_tag:
         param_tag = _format_m6_params_tag(_cfg_get(cfg, 'n_params'))
 
     if not param_tag and raw_name:
-        tail_name = re.sub(r'^(?:aio[-_.\s]*)?m\.?6(?:[._\-]+|$)', '', raw_name, flags=re.I)
+        tail_name = re.sub(r'^(?:aio[-_.\s]*)?m\.?6(?:\.?1)?(?:[._\-]+|$)', '', raw_name, flags=re.I)
         m_pm = re.search(r'(?:^|[._\-a-z])(\d+(?:\.\d+)?)m(?=$|[._\-])', tail_name, re.I)
         if m_pm:
             pm = float(m_pm.group(1))
@@ -378,23 +402,39 @@ def _parse_m6_label(name, cmd=None, config=None):
         if m_seed:
             seed = int(m_seed.group(1))
 
+    series = 'AIO M.6.1' if is_m61 else 'AIO M.6'
     if model_name:
         clean_name = re.sub(r'\.PureNeural$', '', model_name).strip()
-        clean_name = re.sub(r'^AIO[-_]M\.?6(?=[.\s]|$)', 'AIO M.6', clean_name, flags=re.I)
+        clean_name = re.sub(r'^AIO[-_\s]+M\.?6(?=[.\s]|$)', 'AIO M.6', clean_name, flags=re.I)
+        if is_m61 and not re.match(r'^AIO M\.6\.1(?=[.\s]|$)', clean_name, flags=re.I):
+            clean_name = re.sub(r'^AIO M\.6(?=[.\s]|$)', 'AIO M.6.1', clean_name, flags=re.I)
         base_en = clean_name
         base_zh = clean_name
     elif param_tag:
-        base_en = f'AIO M.6.{param_tag}'
-        base_zh = f'AIO M.6.{param_tag}'
+        base_en = f'{series}.{param_tag}'
+        base_zh = f'{series}.{param_tag}'
     else:
-        base_en = 'AIO M.6'
-        base_zh = 'AIO M.6'
+        base_en = series
+        base_zh = series
 
     stage = str(_cfg_get(cfg, 'stage') or '').strip().strip('\'"').lower()
     if not stage and toks:
         stage_flag = flag(toks, '--stage', str)
         if stage_flag:
             stage = str(stage_flag).strip().strip('\'"').lower()
+    phase1_teacher = str(_cfg_get(cfg, 'phase1_teacher') or '').strip().strip('\'"').lower()
+    if not phase1_teacher and toks:
+        p1t_flag = flag(toks, '--phase1-teacher', str)
+        if p1t_flag:
+            phase1_teacher = str(p1t_flag).strip().strip('\'"').lower()
+    cfg_wcl = _cfg_get(cfg, 'wired_closed_loop_oracle')
+    cmd_wcl = _bool_flag(toks, '--wired-closed-loop-oracle', '--no-wired-closed-loop-oracle')
+    if cfg_wcl is not None:
+        is_wcl_oracle = bool(cfg_wcl)
+    elif cmd_wcl is not None:
+        is_wcl_oracle = bool(cmd_wcl)
+    else:
+        is_wcl_oracle = ('wcl' in parts)
     phase2_algo = str(_cfg_get(cfg, 'phase2_algo') or '').strip().lower()
     if not phase2_algo and toks:
         p2_flag = flag(toks, '--phase2-algo', str)
@@ -419,7 +459,33 @@ def _parse_m6_label(name, cmd=None, config=None):
     is_p1_aux_siso = is_p1_siso and ('aux' in parts)
     en_bits = [base_en]
     zh_bits = [base_zh]
-    if is_p2_aac:
+    if is_m61:
+        if is_p2_aac:
+            en_bits.append('Selective Null-Slot · Phase 2 Closed-Loop RL')
+            zh_bits.append('选择性空槽跨回路 · 二阶段闭环强化学习')
+        elif is_p2_rloo:
+            en_bits.append('Selective Null-Slot · Phase 2 Black-Box RL')
+            zh_bits.append('选择性空槽跨回路 · 二阶段纯黑盒强化学习')
+        elif is_wcl_oracle and phase1_teacher in ('', 'oracle'):
+            en_bits.append('Selective Null-Slot + Closed-Loop Oracle')
+            zh_bits.append('选择性空槽跨回路 + 闭环串级教师')
+        elif phase1_teacher in ('omniplan', 'priv_teacher'):
+            if is_p1_siso:
+                en_bits.append('Selective Null-Slot · Phase 1 Distillation + SISO')
+                zh_bits.append('选择性空槽跨回路 · 一阶段蒸馏（含 SISO 覆盖）')
+            else:
+                en_bits.append('Selective Null-Slot · Phase 1 Distillation')
+                zh_bits.append('选择性空槽跨回路 · 一阶段蒸馏')
+        elif is_p1_siso:
+            en_bits.append('Selective Null-Slot + SISO')
+            zh_bits.append('选择性空槽跨回路 + SISO')
+        elif is_explicit_p1 or phase1_teacher == 'oracle':
+            en_bits.append('Selective Null-Slot · Phase 1')
+            zh_bits.append('选择性空槽跨回路 · 一阶段')
+        else:
+            en_bits.append('Selective Null-Slot')
+            zh_bits.append('选择性空槽跨回路')
+    elif is_p2_aac:
         en_bits.append('Phase 2 Closed-Loop RL')
         zh_bits.append('二阶段闭环强化学习')
     elif is_p2_rloo:
