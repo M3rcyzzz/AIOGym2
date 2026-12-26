@@ -61,7 +61,11 @@ _MUON_EXCLUDE = ("mu_head.3.", "log_std_head.", "cv_proj", "mv_proj", "role_emb"
 _READOUT_MU_PFX = ("mu_head.3.",)
 _READOUT_LS_PFX = ("log_std_head.",)
 _ROUTING_MUON_TOKENS = ("edge_pipe.edge_proj.", "edge_pipe.axial_", "edge_pipe.pipe_edge_kern.", "edge_pipe.pipe_out.", ".edge_to_bias_")
-_ROUTING_ADAM_TOKENS = ("edge_pipe.k_cur.", "edge_pipe.k_dif.", "edge_pipe.decay_logits", "edge_pipe.cv_gate.", ".prior_bias_")
+_SELECTIVE_GRAPH_KEY_TOKENS = (".sel_c2m.", ".sel_m2c.", ".sel_prior_", ".null_", ".attn_sink_")
+_ROUTING_ADAM_TOKENS = (
+    "edge_pipe.k_cur.", "edge_pipe.k_dif.", "edge_pipe.decay_logits", "edge_pipe.cv_gate.", ".prior_bias_",
+    *_SELECTIVE_GRAPH_KEY_TOKENS,
+)
 _NON_QUIET_LINEAR_FAMILIES: frozenset[str] = frozenset(("multi_fault_stress", "safety_trip_unstable", "grade_transition"))
 PHASE1_QUIET_PROB: float = 0.16
 BLIND_START, BLIND_WEIGHT = 40, 0.5  # Unknown-sign MVs: PRBS + zero action labels for k_sim < 40, 0.5 weight for k_sim >= 40
@@ -90,6 +94,7 @@ class M6TrainConfig:
 
     # Model & Runtime
     size: str = "flagship"
+    selective_graph: bool = False
     out_dir: str = "runs/m6"
     seed: int = 6001
     device: str = "cuda"
@@ -266,6 +271,7 @@ class M6TrainConfig:
             )
         if float(self.update_mem_budget_units) < 0.0:
             raise ValueError(f"update_mem_budget_units must be >= 0, got {self.update_mem_budget_units}")
+        self.selective_graph = bool(self.selective_graph)
         self.full_eval_steps = tuple(sorted({int(s) for s in self.full_eval_steps if int(s) > 0}))
         self.phase2_prefix_choices = tuple(max(0, int(k)) for k in self.phase2_prefix_choices) or (0, 32, 64, 128)
 
@@ -278,7 +284,7 @@ class M6TrainConfig:
         return max(0, int(self.phase1_iters)) + max(0, int(self.phase2_iters))
 
     def to_m6_config(self) -> M6Config:
-        return M6Config(size=self.size)
+        return M6Config(size=self.size, selective_graph=bool(self.selective_graph))
 
     def to_phase1_ticket_config(self) -> SearchDistillConfig:
         return SearchDistillConfig(
@@ -853,8 +859,20 @@ class M6Trainer:
                 raw = torch.load(p_init, map_location="cpu", weights_only=False)
                 sd = raw.get("ema_policy_state_dict") or raw.get("policy_state_dict") or raw["state_dict"]
                 init_aux_sd = raw.get("aux_heads_state_dict")
-            self.policy.load_state_dict(sd, strict=True)
-            self.ema_policy.load_state_dict(sd, strict=True)
+            if self.m6_cfg.selective_graph:
+                incompat = self.policy.load_state_dict(sd, strict=False)
+                bad_missing = [
+                    k for k in incompat.missing_keys
+                    if not any(tok in k for tok in _SELECTIVE_GRAPH_KEY_TOKENS)
+                ]
+                if incompat.unexpected_keys or bad_missing:
+                    raise RuntimeError(
+                        f"init_from checkpoint incompatible with M6Policy(selective_graph=True): "
+                        f"unexpected={incompat.unexpected_keys}, missing={bad_missing}"
+                    )
+            else:
+                self.policy.load_state_dict(sd, strict=True)
+            self.ema_policy.load_state_dict(self.policy.state_dict(), strict=True)
 
         if self.phase == "phase1":
             self.optimizer: torch.optim.Optimizer = build_m6_optimizer(
