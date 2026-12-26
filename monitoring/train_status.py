@@ -390,16 +390,32 @@ def _parse_m6_label(name, cmd=None, config=None):
         base_en = 'AIO M.6'
         base_zh = 'AIO M.6'
 
+    stage = str(_cfg_get(cfg, 'stage') or '').strip().strip('\'"').lower()
+    if not stage and toks:
+        stage_flag = flag(toks, '--stage', str)
+        if stage_flag:
+            stage = str(stage_flag).strip().strip('\'"').lower()
     phase2_algo = str(_cfg_get(cfg, 'phase2_algo') or '').strip().lower()
-    is_p2_aac = ('aac' in parts) or (phase2_algo == 'aac')
-    is_p2_rloo = (
+    if not phase2_algo and toks:
+        p2_flag = flag(toks, '--phase2-algo', str)
+        if p2_flag:
+            phase2_algo = str(p2_flag).strip().strip('\'"').lower()
+    is_explicit_p1 = (stage == 'phase1')
+    is_explicit_p2 = (stage == 'phase2')
+    is_p2_aac = (not is_explicit_p1) and (
+        ('aac' in parts)
+        or (phase2_algo == 'aac' and (is_explicit_p2 or stage == ''))
+    )
+    is_p2_rloo = (not is_explicit_p1) and (not is_p2_aac) and (
         ('rloo' in parts)
         or ('p2' in parts and any(p in parts for p in ('rl', 'rloo', 'ppo', 'fork')))
         or (str(_cfg_get(cfg, 'rl_mode') or '').strip().lower() == 'rloo')
-        or (phase2_algo == 'rloo')
+        or (phase2_algo == 'rloo' and is_explicit_p2)
     )
     include_siso = bool(_cfg_get(cfg, 'include_siso')) or ('--include-siso' in toks)
-    is_p1_siso = (not is_p2_aac) and (not is_p2_rloo) and (('siso' in parts) or include_siso)
+    is_p1_siso = (not is_p2_aac) and (not is_p2_rloo) and (
+        ('siso' in parts) or (include_siso and stage in ('', 'phase1'))
+    )
     en_bits = [base_en]
     zh_bits = [base_zh]
     if is_p2_aac:
