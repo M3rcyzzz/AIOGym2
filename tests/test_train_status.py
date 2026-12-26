@@ -696,13 +696,13 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
 
     # Current public baseline remains AIO M.2.30M.OmniPlan, active flagship is AIO M.6.250M,
     # notes timestamp is updated, and bilingual checks pass
-    assert notes["as_of"] == "2026-12-26T13:12+08:00"
+    assert notes["as_of"] == "2026-12-26T14:07+08:00"
     assert len(notes["timeline"]) == 5
     assert "AIO M.2.30M.OmniPlan" in notes["status"]["pill"]
     assert "AIO M.6.250M" in notes["status"]["pill"]
     assert "AIO M.2.30M.OmniPlan" in notes["sim_rl"]["title"]
     assert "AIO M.6.250M" in notes["sim_rl"]["title"]
-    assert notes["timeline"][0]["date"] == "2026-12-26 13:12"
+    assert notes["timeline"][0]["date"] == "2026-12-26 14:07"
     for field in (notes["timeline"][0]["text"], notes["timeline"][0]["text_zh"]):
         for expected in (
             "AIO M.6.250M", "+20.52", "+16.39", "+12.74", "−0.57", "97.62%", "55.75", "63.3%",
@@ -711,10 +711,16 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
             "+13.4", "+5.0", "377.55", "413.85", "168", "217", "21.5%",
             "+98.2", "2.08", "89.7%", "−0.9", "−0.3", "0.02",
             "99.12%", "3/33", "62.0", "73.6%",
-            "+14.84", "+16.07", "+19.19", "63.5%", "57.11", "+21.20", "+20.79",
-            "33.82", "38.63", "53.01", "57.82",
+            "+14.84", "+16.07", "+19.19", "63.5%", "57.11", "+18.20", "+11.54", "63.6%", "60.06",
+            "+21.20", "+20.79", "+9.92", "SISO", "1×1", "2×1", "2×2", "450",
+            "32.49", "37.30", "53.01", "57.82",
         ):
             assert expected in field
+    for m6_siso in ("m6_flagship250m_v5_omni_siso_s6002", "m6_flagship250m_v5_omni_siso_s6001", "m6_flagship250m_omni_siso_s6002"):
+        hit_siso = label_hit(m6_siso, labels)
+        assert hit_siso is not None and hit_siso.get("show") is True
+        assert hit_siso["en"] == "AIO M.6.250M · Phase 1 Distillation + SISO"
+        assert hit_siso["zh"] == "AIO M.6.250M · 一阶段蒸馏（含 SISO 覆盖）"
     for m6_name in ("m6_flagship250m_s6001", "m6_flagship250m_v2_s6001", "m6_flagship250m_v3_s6001", "m6_flagship250m_v4_omni_s6001"):
         hit_m6 = label_hit(m6_name, labels)
         assert hit_m6 is not None and hit_m6.get("show") is True
@@ -735,7 +741,7 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
 
     # Rebuilt progress.json passes strict RFC-8259 JSON, bilingual checks, and freshness with zero errors
     progress = sp.build(remote={"runs": {}})
-    assert progress["notes_as_of"] == "2026-12-26T13:12+08:00"
+    assert progress["notes_as_of"] == "2026-12-26T14:07+08:00"
     assert not [p for p in progress["freshness"]["problems"] if p["level"] == "error"]
     assert site_i18n.missing_zh(progress, "progress.json") == []
     json.dumps(progress, ensure_ascii=False, allow_nan=False)
@@ -773,20 +779,21 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
             "V51", "V5", "V41", "V42", "V43", "V4.1", "V4.2", "V4.3",
             "Branch W", "Branch R", "Branch P",
             "SearchDistill", "HoldSplit", "PR-5", "PR #",
-            "s5001", "s6001", "pre628", "flywheel", "dev-screen",
+            "s5001", "s6001", "s6002", "pre628", "flywheel", "dev-screen",
             "RunningStandardize", "ROLE_OUTER_PI_SP", "outer_pi_sp", "amp_brake", "clean_readout",
             "screen384", "full720", "full_720", "m5_search_", "m5_v51_", "m6_flagship",
             "Muon", "AdamW", "OracleM2", "mu_head", "smooth_l1", "tau_floor", "recent_ring",
             "quiet33", "active25", "dev-mech-train6", "dev-linear-48x20", "dev-blind-12x5",
             "dev-wired-normal-12x5", "real_history", "first_trip_tick", "work_order", "work-order",
             "aio-m6-v4", "v4_omni", "v4_p2_rloo", "p2_rloo", "v4_p2_aac", "p2_aac",
+            "v5_omni", "v5_omni_siso", "include_siso", "--include-siso",
             "priv_teacher", "privileged_teacher", "M6PrivTeacher", "Route 1", "Route 2",
             "Stage 2A", "Stage 2B", "probe78",
             "dual-orientation blind slots", "15-bin gapless",
             "The active 21M", "当前在训的 21M", "synth-12x5",
         ):
             assert forbidden not in text, f"Internal tag {forbidden!r} leaked into {label_scope}"
-        assert not re.search(r"\bv[1234]\b", text, re.IGNORECASE), f"Internal version tag leaked into {label_scope}"
+        assert not re.search(r"\bv[12345]\b", text, re.IGNORECASE), f"Internal version tag leaked into {label_scope}"
     assert "58.01" not in public_prose, "Stale uncapped 58.01 OmniPlan DEV ref leaked into public prose"
     assert "53.01" in public_prose, "Updated capped 53.01 OmniPlan DEV ref missing from public prose"
     assert "57.82" in public_prose, "Static-model MPC 57.82 DEV ref missing from public prose"

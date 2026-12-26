@@ -398,6 +398,8 @@ def _parse_m6_label(name, cmd=None, config=None):
         or (str(_cfg_get(cfg, 'rl_mode') or '').strip().lower() == 'rloo')
         or (phase2_algo == 'rloo')
     )
+    include_siso = bool(_cfg_get(cfg, 'include_siso')) or ('--include-siso' in toks)
+    is_p1_siso = (not is_p2_aac) and (not is_p2_rloo) and (('siso' in parts) or include_siso)
     en_bits = [base_en]
     zh_bits = [base_zh]
     if is_p2_aac:
@@ -406,6 +408,9 @@ def _parse_m6_label(name, cmd=None, config=None):
     elif is_p2_rloo:
         en_bits.append('Phase 2 Black-Box RL')
         zh_bits.append('二阶段纯黑盒强化学习')
+    elif is_p1_siso:
+        en_bits.append('Phase 1 Distillation + SISO')
+        zh_bits.append('一阶段蒸馏（含 SISO 覆盖）')
     if seed is not None:
         en_bits.append(f'seed {seed}')
         zh_bits.append(f'种子 {seed}')
