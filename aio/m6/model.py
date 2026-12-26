@@ -82,6 +82,7 @@ class M6Config:
     use_nominal_slew: bool = True
     use_temporal: bool = True
     temp_window: int = 128
+    selective_graph: bool = False
 
     def __post_init__(self) -> None:
         if self.size in M6_SIZES:
@@ -102,6 +103,7 @@ class M6Config:
         for k, v in (("d_ch", d_ch), ("d_edge", d_edge), ("n_layers", n_layers), ("n_heads", n_heads), ("d_ff", d_ff), ("temp_window", max(1, int(self.temp_window)))):
             object.__setattr__(self, k, int(v))
         object.__setattr__(self, "use_temporal", use_t)
+        object.__setattr__(self, "selective_graph", bool(self.selective_graph))
 
     @property
     def head_dim(self) -> int:
@@ -620,9 +622,11 @@ class CoupledGraphBlock(nn.Module):
     def __init__(
         self, d_ch: int, d_edge: int, n_heads: int, d_ff: int, *,
         n_layers: int = 1, use_temporal: bool = False, temp_window: int = 128,
+        selective_graph: bool = False,
     ) -> None:
         super().__init__()
         self.d_ch, self.n_heads, self.head_dim = d_ch, n_heads, d_ch // n_heads
+        self.selective_graph: bool = bool(selective_graph)
         res_scale = 1.0 / math.sqrt(2.0 * max(1, int(n_layers)))
         self.temp_attn: Optional[CausalTemporalAttn] = (
             CausalTemporalAttn(d_ch, n_heads, window=temp_window, n_layers=n_layers) if use_temporal else None
@@ -651,6 +655,28 @@ class CoupledGraphBlock(nn.Module):
             self.out_proj.weight.mul_(res_scale)
             self.ffn_down.weight.mul_(res_scale)
 
+        if self.selective_graph:
+            self.sel_c2m: Optional[nn.Linear] = nn.Linear(d_edge, 1, bias=False)
+            self.sel_m2c: Optional[nn.Linear] = nn.Linear(d_edge, 1, bias=False)
+            nn.init.normal_(self.sel_c2m.weight, std=0.02)
+            nn.init.normal_(self.sel_m2c.weight, std=0.02)
+            self.sel_prior_c2m: Optional[nn.Parameter] = nn.Parameter(torch.full((), 1.5, dtype=torch.float32))
+            self.sel_prior_m2c: Optional[nn.Parameter] = nn.Parameter(torch.full((), 1.5, dtype=torch.float32))
+            self.null_c2m: Optional[nn.Parameter] = nn.Parameter(torch.full((), 0.0, dtype=torch.float32))
+            self.null_m2c: Optional[nn.Parameter] = nn.Parameter(torch.full((), 0.0, dtype=torch.float32))
+            self.attn_sink_k: Optional[nn.Parameter] = nn.Parameter(torch.zeros(n_heads, self.head_dim))
+            nn.init.normal_(self.attn_sink_k, std=0.02)
+            self.attn_sink_bias: Optional[nn.Parameter] = nn.Parameter(torch.zeros(n_heads))
+        else:
+            self.sel_c2m = None
+            self.sel_m2c = None
+            self.sel_prior_c2m = None
+            self.sel_prior_m2c = None
+            self.null_c2m = None
+            self.null_m2c = None
+            self.attn_sink_k = None
+            self.attn_sink_bias = None
+
     def _spatial_and_ffn(
         self, x: torch.Tensor, e_cm: torch.Tensor, has_prior_slot: torch.Tensor,
         cv_mask: torch.Tensor, mm_slot: torch.Tensor, w_slot: torch.Tensor, on: torch.Tensor,
@@ -672,11 +698,44 @@ class CoupledGraphBlock(nn.Module):
             (torch.cat((b_c2m.new_zeros(N_bt, H, C, C), b_c2m), dim=-1), torch.cat((b_m2c, b_c2m.new_zeros(N_bt, H, Ms, Ms)), dim=-1)),
             dim=-2,
         ) + key_log_mask.to(b_c2m.dtype)
+        if self.selective_graph:
+            assert self.attn_sink_k is not None and self.attn_sink_bias is not None
+            k_sink = self.k_norm(self.attn_sink_k).to(k.dtype)[None, :, None, :].expand(N_bt, H, 1, dh)
+            v_sink = v.new_zeros(N_bt, H, 1, dh)
+            k = torch.cat((k, k_sink), dim=-2)
+            v = torch.cat((v, v_sink), dim=-2)
+            sink_bias = self.attn_sink_bias.to(attn_bias.dtype)[None, :, None, None].expand(N_bt, H, N, 1)
+            attn_bias = torch.cat((attn_bias, sink_bias), dim=-1)
         x = x + self.out_proj(F.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias).transpose(1, 2).reshape(N_bt, N, self.d_ch)) * on[..., None]
 
         xb = self.norm_bi(x)
-        msg_c2m = torch.einsum("ncmd,ncd->nmd", en, self.v_cv_proj(xb[:, :C]) * cv_mask[..., None]) * inv_ncv
-        msg_m2c = torch.einsum("ncmd,nmd->ncd", en, self.v_mv_proj(xb[:, C:]) * w_slot[..., None]) * inv_nmv
+        if self.selective_graph:
+            assert self.sel_c2m is not None and self.sel_m2c is not None
+            assert self.sel_prior_c2m is not None and self.sel_prior_m2c is not None
+            assert self.null_c2m is not None and self.null_m2c is not None
+            with torch.amp.autocast(device_type=en.device.type, enabled=False):
+                en_f, hp_f = en.float(), hp.float()
+                cm_f, mm_f, ws_f = cv_mask.float(), mm_slot.float(), w_slot.float()
+
+                raw_c2m = self.sel_c2m(en_f) if self.sel_c2m.weight.dtype == torch.float32 else F.linear(en_f, self.sel_c2m.weight.float())
+                l_c2m = raw_c2m[..., 0] + self.sel_prior_c2m.float() * hp_f
+                l_c2m = l_c2m.masked_fill((cm_f <= 0.5)[..., None], -1e9)
+                null_c2m = self.null_c2m.float().expand(N_bt, 1, Ms)
+                w_c2m = F.softmax(torch.cat((l_c2m, null_c2m), dim=1), dim=1)[:, :C, :] * cm_f[..., None]
+
+                raw_m2c = self.sel_m2c(en_f) if self.sel_m2c.weight.dtype == torch.float32 else F.linear(en_f, self.sel_m2c.weight.float())
+                l_m2c = raw_m2c[..., 0] + self.sel_prior_m2c.float() * hp_f
+                active_m = (mm_f > 0.5) & (ws_f > 0.0)
+                log_w_m = torch.where(active_m, torch.log(ws_f.clamp_min(1e-12)), torch.full_like(ws_f, -1e9))
+                l_m2c = torch.where(active_m[:, None, :], l_m2c + log_w_m[:, None, :], torch.full_like(l_m2c, -1e9))
+                null_m2c = self.null_m2c.float().expand(N_bt, C, 1)
+                w_m2c = F.softmax(torch.cat((l_m2c, null_m2c), dim=2), dim=2)[:, :, :Ms] * active_m.float()[:, None, :]
+
+            msg_c2m = torch.einsum("ncm,ncmd,ncd->nmd", w_c2m.to(en.dtype), en, self.v_cv_proj(xb[:, :C]) * cv_mask[..., None])
+            msg_m2c = torch.einsum("ncm,ncmd,nmd->ncd", w_m2c.to(en.dtype), en, self.v_mv_proj(xb[:, C:]) * mm_slot[..., None])
+        else:
+            msg_c2m = torch.einsum("ncmd,ncd->nmd", en, self.v_cv_proj(xb[:, :C]) * cv_mask[..., None]) * inv_ncv
+            msg_m2c = torch.einsum("ncmd,nmd->ncd", en, self.v_mv_proj(xb[:, C:]) * w_slot[..., None]) * inv_nmv
         x = x + torch.cat((self.msg_m2c_out(msg_m2c) * cv_mask[..., None], self.msg_c2m_out(msg_c2m) * mm_slot[..., None]), dim=1)
 
         gate, up = self.ffn_gate_up(self.norm_ffn(x)).chunk(2, dim=-1)
@@ -741,6 +800,7 @@ class M6Policy(nn.Module):
                     n_layers=self.cfg.n_layers,
                     use_temporal=(self.cfg.use_temporal and (layer_idx % 2 == 1)),
                     temp_window=self.cfg.temp_window,
+                    selective_graph=self.cfg.selective_graph,
                 )
                 for layer_idx in range(self.cfg.n_layers)
             ]

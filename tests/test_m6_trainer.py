@@ -3983,6 +3983,107 @@ def test_phase1_custom_dagger_quiet_weight_and_phase2_quiet_kl_cli_and_math(tmp_
     assert ur1_act["kl_ema"] > 0.0 and ur3_act["kl_ema"] == pytest.approx(ur1_act["kl_ema"], rel=1e-4)
 
 
+@pytest.mark.parametrize("size_name", ["small", "flagship"])
+def test_m61_selective_graph_optimizer_routing_cli_and_warmstart(size_name: str, tmp_path: Path) -> None:
+    """Validate M.6.1 CLI flags, optimizer routing of all selective params, M.6.0->M.6.1 warm-start, and Phase 1 step."""
+    from aio.m6.model import save_deploy_checkpoint
+
+    # 1. Config & CLI flags (`--selective-graph` / `--no-selective-graph`, default False)
+    if size_name == "small":
+        assert M6TrainConfig().selective_graph is False
+        assert M6TrainConfig(size="small").to_m6_config().selective_graph is False
+        assert M6TrainConfig(size="small", selective_graph=True).to_m6_config().selective_graph is True
+
+        ap = build_arg_parser()
+        assert build_m6_train_config_from_args(ap.parse_args([])).selective_graph is False
+        assert build_m6_train_config_from_args(ap.parse_args(["--m6-flagship"])).selective_graph is False
+        assert build_m6_train_config_from_args(ap.parse_args(["--m6-flagship", "--selective-graph"])).selective_graph is True
+        assert build_m6_train_config_from_args(ap.parse_args(["--selective-graph", "--no-selective-graph"])).selective_graph is False
+
+    # 2. build_m6_optimizer routes ALL 8 M.6.1 params per block into routing AdamW groups (NEVER Muon, even on flagship!)
+    cfg = M6Config(size=size_name, selective_graph=True)
+    with torch.device("meta" if size_name == "flagship" else "cpu"):
+        pol = M6Policy(cfg)
+        aux = M6AuxPhysicsHeads(cfg.d_ch, cfg.d_edge)
+
+    base_lr, muon_mult, route_mult, wd = 1.5e-4, 2.0, 3.0, 1e-2
+    opt = build_m6_optimizer(pol, aux, lr=base_lr, muon_lr_mult=muon_mult, routing_lr_mult=route_mult, weight_decay=wd)
+    id_sets = [{id(p) for p in g["params"]} for g in opt.param_groups]
+    for i in range(len(id_sets)):
+        for j in range(i + 1, len(id_sets)):
+            assert id_sets[i].isdisjoint(id_sets[j])
+    assert set().union(*id_sets) == {id(p) for p in list(pol.parameters()) + list(aux.parameters()) if p.requires_grad}
+
+    group_by_pid = {id(p): g for g in opt.param_groups for p in g["params"]}
+    sel_tokens = (".sel_c2m.", ".sel_m2c.", ".sel_prior_", ".null_", ".attn_sink_")
+    sel_count = 0
+    for name, p in pol.named_parameters():
+        if any(tok in name for tok in sel_tokens):
+            sel_count += 1
+            g = group_by_pid[id(p)]
+            assert g["kind"] == "adamw", f"{name} MUST route to AdamW, got {g['kind']}"
+            assert not g.get("is_readout")
+            assert g["lr_mult"] == pytest.approx(route_mult), f"{name} expected routing lr_mult={route_mult}, got {g['lr_mult']}"
+            assert g["lr"] == pytest.approx(base_lr * route_mult)
+            exp_wd = wd if p.ndim >= 2 else 0.0
+            assert g["weight_decay"] == pytest.approx(exp_wd), f"{name} expected wd={exp_wd}, got {g['weight_decay']}"
+    assert sel_count == 8 * cfg.n_layers
+
+    # Phase 2 optimizer also covers 100% of M.6.1 params cleanly
+    opt_p2 = build_phase2_optimizer(pol, lr=2e-5, weight_decay=wd)
+    p2_ids = set().union(*[{id(p) for p in g["params"]} for g in opt_p2.param_groups])
+    assert p2_ids == {id(p) for p in pol.parameters() if p.requires_grad}
+
+    # 3. M.6.0 -> M.6.1 warm-start via `init_from` + real Phase 1 step + strict mismatch rejection
+    if size_name == "small":
+        torch.manual_seed(6701)
+        m60_pol = M6Policy(M6Config(size="small", selective_graph=False)).eval()
+        m60_ckpt = tmp_path / "m60_actor.pt"
+        save_deploy_checkpoint(m60_pol, m60_ckpt, checkpoint_step=10)
+
+        cfg_ws = M6TrainConfig(
+            size="small", selective_graph=True, out_dir=str(tmp_path / "m61_warmstart"), seed=6702,
+            device="cpu", bf16=False, grad_ckpt=False, stage="phase1", init_from=str(m60_ckpt),
+            phase1_iters=1, phase1_batch_size=2, episode_steps=8, max_prehistory=0,
+            updates_per_iter=1, update_micro_batch=2, aux_coef=0.0, oracle_horizon=16,
+            eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+        )
+        tr_ws = M6Trainer(
+            cfg_ws,
+            ticket_sampler=lambda i, _tc: _fast_linear_ticket(i, prior_mode="full", prehistory_steps=0, batch_size=2),
+        )
+        assert tr_ws.m6_cfg.selective_graph is True
+        # Backbone weights match M.6.0 exactly; EMA matches policy identically including fresh M.6.1 params!
+        for k, v in m60_pol.state_dict().items():
+            assert torch.equal(tr_ws.policy.state_dict()[k], v)
+        for k, v in tr_ws.policy.state_dict().items():
+            assert torch.equal(tr_ws.ema_policy.state_dict()[k], v)
+
+        # Real Phase 1 collect + update updates M.6.1 params cleanly with finite loss & grad norm
+        sel_before = {
+            k: v.detach().clone()
+            for k, v in tr_ws.policy.state_dict().items()
+            if any(tok in k for tok in sel_tokens)
+        }
+        traj, _ = tr_ws.phase1_collect(1, p_student=0.0)
+        tr_ws.recent_ring.append(traj)
+        upd = tr_ws.phase1_update(lr_now=3e-4)
+        assert math.isfinite(upd["loss_pi"]) and math.isfinite(upd["grad_norm"]) and upd["grad_norm"] > 0.0
+        assert sum(float((tr_ws.policy.state_dict()[k] - v0).abs().sum().item()) for k, v0 in sel_before.items()) > 0.0
+
+        # Strict rejection: loading an M.6.1 checkpoint into selective_graph=False MUST fail
+        m61_ckpt = tmp_path / "m61_actor.pt"
+        save_deploy_checkpoint(tr_ws.ema_policy, m61_ckpt, checkpoint_step=1)
+        cfg_bad = M6TrainConfig(
+            size="small", selective_graph=False, out_dir=str(tmp_path / "m60_bad"), seed=6703,
+            device="cpu", bf16=False, stage="phase1", init_from=str(m61_ckpt),
+            phase1_iters=1, eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+        )
+        with pytest.raises(RuntimeError):
+            M6Trainer(cfg_bad)
+
+
+
 
 
 

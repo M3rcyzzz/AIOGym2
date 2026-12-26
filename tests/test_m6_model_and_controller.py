@@ -789,3 +789,391 @@ def test_m6_v3_scale_invariance_and_temporal_toggle() -> None:
         assert max(vals) / max(min(vals), 1e-8) < 1.25, f"{label} drifted across sizes: {vals}"
     assert stats["48x20"][3] <= 1.25 * stats["12x5"][3], f"pipe_raw blew up on 48x20: {stats}"
 
+
+# ==============================================================================
+# 9. AIO M.6.1 Selective Null-Slot Cross-Loop Aggregation & SDPA Sink Key
+# ==============================================================================
+def _make_fast_selective_policy(seed: int = 107, *, activate_zero_inits: bool = True) -> M6Policy:
+    torch.manual_seed(seed)
+    cfg = M6Config(
+        size="custom", d_ch=128, d_edge=32, n_layers=2, n_heads=2, d_ff=256, max_lag=32,
+        selective_graph=True,
+    )
+    pol = M6Policy(cfg)
+    if activate_zero_inits:
+        with torch.no_grad():
+            pol.edge_pipe.axial_mix[-1].weight.normal_(0.0, 0.05)
+            pol.edge_pipe.pipe_out[-1].weight.normal_(0.0, 0.05)
+            pol.edge_pipe.pipe_out[-1].bias.normal_(0.0, 0.02)
+            for blk in pol.blocks:
+                blk.edge_to_bias_c2m.weight.normal_(0.0, 0.05)
+                blk.edge_to_bias_m2c.weight.normal_(0.0, 0.05)
+                assert blk.sel_c2m is not None and blk.sel_m2c is not None
+                assert blk.attn_sink_k is not None and blk.attn_sink_bias is not None
+                blk.sel_c2m.weight.normal_(0.0, 0.2)
+                blk.sel_m2c.weight.normal_(0.0, 0.2)
+                blk.attn_sink_k.normal_(0.0, 0.2)
+                blk.attn_sink_bias.normal_(0.0, 0.3)
+    pol.eval()
+    return pol
+
+
+@pytest.mark.parametrize("shape_cm", [(12, 5), (24, 10)])
+@pytest.mark.parametrize("mode", ["known", "blind", "mixed"])
+def test_m61_selective_graph_bit_exact_forward_seq_equals_step(shape_cm: tuple[int, int], mode: str) -> None:
+    """Verify exact `forward_seq == step` bit-parity (< 1e-4 FP32) & chunked continuation for `selective_graph=True`."""
+    C, M = shape_cm
+    B, T = 2, 16
+    pol = _make_fast_selective_policy(seed=313 + C + M, activate_zero_inits=True)
+
+    g = torch.Generator().manual_seed(401 + C * 7 + M)
+    cv_f = torch.randn(B, T, C, CF_M6, generator=g)
+    mv_f = torch.randn(B, T, M, MF_M6, generator=g)
+    cm = torch.ones(B, T, C)
+    mm = torch.ones(B, T, M)
+    cm[:, :, -1] = 0.0
+    mm[:, :, -1] = 0.0
+    cv_f = cv_f * cm[..., None]
+    mv_f = mv_f * mm[..., None]
+
+    if mode == "known":
+        dual_mv = torch.zeros(B, T, M, dtype=torch.bool)
+        s_sign = torch.where(torch.arange(M) % 2 == 0, 1.0, -1.0)[None, None].expand(B, T, M).clone()
+        pair_clean = torch.randint(-1, 2, (B, T, C, M), generator=g).float() * cm[..., :, None] * mm[..., None, :]
+    elif mode == "blind":
+        dual_mv = (mm > 0.5)
+        s_sign = torch.ones(B, T, M)
+        pair_clean = torch.zeros(B, T, C, M)
+    else:
+        dual_mv = torch.zeros(B, T, M, dtype=torch.bool)
+        dual_mv[:, :, M // 2 :] = (mm[:, :, M // 2 :] > 0.5)
+        s_sign = torch.where(dual_mv, torch.ones(B, T, M), torch.where(torch.arange(M) % 2 == 0, 1.0, -1.0)[None, None])
+        pair_clean = torch.randint(-1, 2, (B, T, C, M), generator=g).float() * cm[..., :, None] * mm[..., None, :]
+        pair_clean[:, :, :, M // 2 :] = 0.0
+
+    pair_known = (pair_clean.abs() > 0.5).float()
+    pair_prior = torch.stack((pair_clean, pair_known, pair_known), dim=-1)
+
+    with torch.no_grad():
+        seq_out = pol.forward_seq(cv_f, mv_f, pair_prior, cm, mm, s_sign, dual_mv, state=None, return_features=True)
+        st = pol.init_state(B, C, 2 * M, device="cpu")
+        step_mu, step_ls, step_can, step_pub = [], [], [], []
+        for t in range(T):
+            so = pol.step(cv_f[:, t], mv_f[:, t], pair_prior[:, t], cm[:, t], mm[:, t], s_sign[:, t], dual_mv[:, t], st)
+            st = so["state"]
+            step_mu.append(so["mu_phys"])
+            step_ls.append(so["log_std_phys"])
+            step_can.append(so["a_can"])
+            step_pub.append(so["a_pub"])
+
+        diff_mu = float((seq_out["mu_phys"] - torch.stack(step_mu, dim=1)).abs().max().item())
+        diff_ls = float((seq_out["log_std_phys"] - torch.stack(step_ls, dim=1)).abs().max().item())
+        diff_can = float((seq_out["a_can"] - torch.stack(step_can, dim=1)).abs().max().item())
+        diff_pub = float((seq_out["a_pub"] - torch.stack(step_pub, dim=1)).abs().max().item())
+        assert max(diff_mu, diff_ls, diff_can, diff_pub) < 1e-4, (
+            f"M.6.1 seq==step mismatch ({C}x{M}, {mode}): mu={diff_mu:.2e}, ls={diff_ls:.2e}, pub={diff_pub:.2e}"
+        )
+
+        # Two-chunk continuation parity
+        t_split = T // 2
+        o1 = pol.forward_seq(
+            cv_f[:, :t_split], mv_f[:, :t_split], pair_prior[:, :t_split],
+            cm[:, :t_split], mm[:, :t_split], s_sign[:, :t_split], dual_mv[:, :t_split],
+        )
+        o2 = pol.forward_seq(
+            cv_f[:, t_split:], mv_f[:, t_split:], pair_prior[:, t_split:],
+            cm[:, t_split:], mm[:, t_split:], s_sign[:, t_split:], dual_mv[:, t_split:], state=o1["state"],
+        )
+        assert float((o2["a_pub"] - seq_out["a_pub"][:, t_split:]).abs().max().item()) < 1e-4
+
+
+def test_m61_selective_graph_odd_symmetry_dual_slot_invariance_and_grad_ckpt() -> None:
+    """Verify exact odd symmetry, blind neutrality, permutation equivariance, dual-slot invariance, and grad_ckpt."""
+    pol = _make_fast_selective_policy(seed=329, activate_zero_inits=True)
+    B, C, M = 2, 8, 4
+
+    with torch.no_grad():
+        # A. Exact odd symmetry on mixed known-sign + blind dual-slot MVs across multi-step rollout
+        st_a = pol.init_state(B, C, 2 * M, "cpu")
+        st_b = pol.init_state(B, C, 2 * M, "cpu")
+        tr_a = tr_b = None
+        max_sym_diff = 0.0
+        for k in range(5):
+            obs_a, pa_a = _make_synthetic_obs(B, C, M, blind=(k % 2 == 1), centered_zero_err=False)
+            obs_b, pa_b = _flip_mv_sign_and_rails(obs_a, pa_a)
+            if tr_a is not None:
+                tr_a = tr_a.with_prev_act(pa_a)
+                tr_b = tr_b.with_prev_act(pa_b)
+            fa = extract_m6_step_features(obs_a, tr_a, units="normalized")
+            fb = extract_m6_step_features(obs_b, tr_b, units="normalized")
+            oa = pol.step(*fa[:7], st_a)
+            ob = pol.step(*fb[:7], st_b)
+            st_a, st_b = oa["state"], ob["state"]
+            tr_a, tr_b = fa[7], fb[7]
+            max_sym_diff = max(max_sym_diff, float((oa["a_pub"] + ob["a_pub"]).abs().max().item()))
+            assert float((oa["log_std_phys"] - ob["log_std_phys"]).abs().max().item()) < 1e-4
+        assert max_sym_diff < 1e-4, f"M.6.1 odd-symmetry |a_pub + a_pub_flip| = {max_sym_diff:.3e} >= 1e-4"
+
+        # B. Exact blind zero-error neutrality & pair_sign reflection odd symmetry
+        obs_zero, _ = _make_synthetic_obs(B, C, M, blind=True, centered_zero_err=True)
+        fz = extract_m6_step_features(obs_zero, None, units="normalized")
+        oz = pol.step(*fz[:7])
+        assert float(oz["mu_phys"].abs().max().item()) < 1e-6
+        assert float(oz["a_pub"].abs().max().item()) < 1e-6
+
+        obs_p = {k: v.clone() for k, v in obs_zero.items()}
+        obs_p["cv_value"] = torch.full((B, C), 2.5)
+        obs_p["pair_sign"][:, 0, 0] = 1.0
+        obs_p["pairing"][:, 0, 0] = 1.0
+        obs_n = {k: v.clone() for k, v in obs_p.items()}
+        obs_n["pair_sign"] = -obs_p["pair_sign"]
+        op = pol.step(*extract_m6_step_features(obs_p, None, units="normalized")[:7])
+        on_ = pol.step(*extract_m6_step_features(obs_n, None, units="normalized")[:7])
+        assert float((op["a_pub"] + on_["a_pub"]).abs().max().item()) < 1e-5
+
+        # C. Exact dual-slot expansion invariance of log(w_slot) in msg_m2c:
+        #    Single slot (w_slot=1.0) vs duplicated identical dual slots (w_slot=0.5 + 0.5) MUST yield identical CV outputs!
+        blk = pol.blocks[0]
+        g = torch.Generator().manual_seed(331)
+        x_cv = torch.randn(1, 3, pol.cfg.d_ch, generator=g)
+        x_mv_one = torch.randn(1, 1, pol.cfg.d_ch, generator=g)
+        e_one = torch.randn(1, 3, 1, pol.cfg.d_edge, generator=g)
+        hp_one = torch.tensor([[[1.0], [0.0], [0.0]]])
+        cm_1 = torch.ones(1, 3)
+
+        # Known-sign single slot: [active (w=1.0), inactive (w=0.0)]
+        x_s = torch.cat((x_cv, x_mv_one, torch.zeros_like(x_mv_one)), dim=1)
+        e_s = torch.cat((e_one, torch.zeros_like(e_one)), dim=2)
+        hp_s = torch.cat((hp_one, torch.zeros_like(hp_one)), dim=2)
+        mm_s, w_s = torch.tensor([[1.0, 0.0]]), torch.tensor([[1.0, 0.0]])
+        on_s, klm_s, ic_s, im_s, ln_s = pol._graph_aux_inputs(cm_1, mm_s, w_s, torch.float32)
+        out_single = blk._spatial_and_ffn(x_s, e_s, hp_s, cm_1, mm_s, w_s, on_s, klm_s, ic_s, im_s, ln_s)
+
+        # Dual-slot identical copy: [active (w=0.5), active (w=0.5)]
+        x_d = torch.cat((x_cv, x_mv_one, x_mv_one), dim=1)
+        e_d = torch.cat((e_one, e_one), dim=2)
+        hp_d = torch.cat((hp_one, hp_one), dim=2)
+        mm_d, w_d = torch.tensor([[1.0, 1.0]]), torch.tensor([[0.5, 0.5]])
+        on_d, klm_d, ic_d, im_d, _ = pol._graph_aux_inputs(cm_1, mm_d, w_d, torch.float32)
+        # Use same log_n to isolate exact softmax & log(w_slot) invariance across both SDPA and msg_m2c!
+        out_dual = blk._spatial_and_ffn(x_d, e_d, hp_d, cm_1, mm_d, w_d, on_d, klm_d, ic_d, im_d, ln_s)
+        assert float((out_single[:, :3] - out_dual[:, :3]).abs().max().item()) < 1e-5
+        assert float((out_single[:, 3] - out_dual[:, 3]).abs().max().item()) < 1e-5
+        assert float((out_dual[:, 3] - out_dual[:, 4]).abs().max().item()) < 1e-5
+
+        # D. Exact S_C x S_M permutation equivariance
+        obs_base, _ = _make_synthetic_obs(B, C, M, blind=False)
+        perm_c = torch.tensor([3, 0, 5, 1, 7, 2, 6, 4])
+        perm_m = torch.tensor([2, 0, 3, 1])
+        obs_perm = dict(obs_base)
+        for k in ("cv_value", "cv_prev", "cv_target", "cv_prev_target", "cv_lo", "cv_hi", "cv_band", "cv_tol",
+                  "cv_mask", "cv_is_tracked", "cv_is_zone", "cv_is_dv", "cv_known", "cv_age", "cv_priority"):
+            obs_perm[k] = obs_base[k][:, perm_c]
+        for k in ("mv_pos", "mv_prev_pos", "mv_lo", "mv_hi", "mv_slew", "mv_slew_nom", "mv_mask", "gain_sign"):
+            obs_perm[k] = obs_base[k][:, perm_m]
+        for k in ("pairing", "pair_sign"):
+            obs_perm[k] = obs_base[k][:, perm_c][:, :, perm_m]
+        a0 = pol.step(*extract_m6_step_features(obs_base, None, units="normalized")[:7])["a_pub"]
+        a1 = pol.step(*extract_m6_step_features(obs_perm, None, units="normalized")[:7])["a_pub"]
+        assert float((a0[:, perm_m] - a1).abs().max().item()) < 1e-5
+
+    # E. grad_ckpt=True forward & backward parity and finite gradients across ALL M.6.1 params
+    pol_a = _make_fast_selective_policy(seed=341, activate_zero_inits=True).train()
+    pol_b = _make_fast_selective_policy(seed=341, activate_zero_inits=True).train()
+    pol_b.load_state_dict(pol_a.state_dict())
+    g = torch.Generator().manual_seed(342)
+    T = 10
+    cv_f = torch.randn(B, T, C, CF_M6, generator=g)
+    mv_f = torch.randn(B, T, M, MF_M6, generator=g)
+    cm, mm = torch.ones(B, T, C), torch.ones(B, T, M)
+    s_sign = torch.ones(B, T, M)
+    dual_mv = torch.zeros(B, T, M, dtype=torch.bool)
+    dual_mv[:, :, -1] = True
+    pair_prior = torch.zeros(B, T, C, M, 3)
+    pair_prior[:, :, 0, 0] = torch.tensor([1.0, 1.0, 1.0])
+
+    oa = pol_a.forward_seq(cv_f, mv_f, pair_prior, cm, mm, s_sign, dual_mv, return_features=True, grad_ckpt=False)
+    ob = pol_b.forward_seq(cv_f, mv_f, pair_prior, cm, mm, s_sign, dual_mv, return_features=True, grad_ckpt=True)
+    assert float((oa["a_pub"] - ob["a_pub"]).abs().max().item()) < 1e-5
+    (oa["a_pub"].square().mean() + oa["log_std_phys"].square().mean()).backward()
+    (ob["a_pub"].square().mean() + ob["log_std_phys"].square().mean()).backward()
+    m61_param_hits = 0
+    for (na, pa), (nb, pb) in zip(pol_a.named_parameters(), pol_b.named_parameters()):
+        assert na == nb and pa.grad is not None and pb.grad is not None
+        assert torch.isfinite(pb.grad).all(), f"Non-finite grad on {nb}"
+        assert float((pa.grad - pb.grad).abs().max().item()) < 1e-4, f"Grad mismatch on {nb}"
+        if any(tok in na for tok in (".sel_c2m.", ".sel_m2c.", ".sel_prior_", ".null_", ".attn_sink_")):
+            m61_param_hits += 1
+    assert m61_param_hits == 8 * pol_a.cfg.n_layers
+
+    # F. CPU bfloat16 autocast forward + backward smoke (verifies k_sink & FP32 selective logits dtype hygiene)
+    pol_bf = _make_fast_selective_policy(seed=343, activate_zero_inits=True).train()
+    with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+        o_bf = pol_bf.forward_seq(cv_f, mv_f, pair_prior, cm, mm, s_sign, dual_mv)
+    assert torch.isfinite(o_bf["a_pub"]).all() and torch.isfinite(o_bf["log_std_phys"]).all()
+    (o_bf["a_pub"].square().mean() + o_bf["log_std_phys"].square().mean()).backward()
+    for nb, pb in pol_bf.named_parameters():
+        assert pb.grad is not None and torch.isfinite(pb.grad).all(), f"BF16 grad issue on {nb}"
+
+
+def test_m61_selective_graph_scale_invariance_and_null_slot_collapse() -> None:
+    """Prove ZERO 1/C dilution from N=1 to N=16 on selective edges AND clean null-slot collapse to 0."""
+    from aio.m6.model import CoupledGraphBlock
+
+    torch.manual_seed(6101)
+    d_ch, d_edge, n_heads, d_ff = 64, 32, 2, 128
+    blk_sel = CoupledGraphBlock(d_ch, d_edge, n_heads, d_ff, n_layers=2, selective_graph=True).eval()
+    blk_m60 = CoupledGraphBlock(d_ch, d_edge, n_heads, d_ff, n_layers=2, selective_graph=False).eval()
+
+    # Isolate the bipartite message path by zeroing SDPA & FFN outputs and using identity msg_c2m_out / msg_m2c_out
+    with torch.no_grad():
+        for blk in (blk_sel, blk_m60):
+            blk.out_proj.weight.zero_()
+            blk.ffn_down.weight.zero_()
+            blk.msg_c2m_out.weight.zero_()
+            blk.msg_m2c_out.weight.zero_()
+            blk.msg_c2m_out.weight[:d_edge, :d_edge] = torch.eye(d_edge)
+            blk.msg_m2c_out.weight[:d_edge, :d_edge] = torch.eye(d_edge)
+        # Share identical projections between M.6.1 and M.6.0
+        blk_m60.norm_bi.load_state_dict(blk_sel.norm_bi.state_dict())
+        blk_m60.norm_edge.load_state_dict(blk_sel.norm_edge.state_dict())
+        blk_m60.v_cv_proj.load_state_dict(blk_sel.v_cv_proj.state_dict())
+        blk_m60.v_mv_proj.load_state_dict(blk_sel.v_mv_proj.state_dict())
+
+        # Configure sel_c2m & sel_m2c so coupled edges (e[..., 0] = +1) get strong positive logit (~+8)
+        # and uncoupled edges (e[..., 0] = -1) get strong negative logit (~-8) while null_c2m = null_m2c = 0.0.
+        assert blk_sel.sel_c2m is not None and blk_sel.sel_m2c is not None
+        assert blk_sel.sel_prior_c2m is not None and blk_sel.sel_prior_m2c is not None
+        assert blk_sel.null_c2m is not None and blk_sel.null_m2c is not None
+        blk_sel.sel_c2m.weight.zero_()
+        blk_sel.sel_m2c.weight.zero_()
+        blk_sel.sel_c2m.weight[0, 0] = 2.5
+        blk_sel.sel_m2c.weight[0, 0] = 2.5
+        blk_sel.sel_prior_c2m.fill_(0.0)
+        blk_sel.sel_prior_m2c.fill_(0.0)
+        blk_sel.null_c2m.fill_(0.0)
+        blk_sel.null_m2c.fill_(0.0)
+
+    def _run_block(blk: CoupledGraphBlock, n_loops: int, *, coupled_00: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        g = torch.Generator().manual_seed(6102)
+        C, Ms = n_loops, n_loops
+        x_cv = torch.randn(1, C, d_ch, generator=g)
+        x_mv = torch.randn(1, Ms, d_ch, generator=g)
+        # Keep Loop 0's CV0 and MV0 features identical across N=1 and N=16
+        g0 = torch.Generator().manual_seed(6103)
+        x_cv[:, 0] = torch.randn(d_ch, generator=g0)
+        x_mv[:, 0] = torch.randn(d_ch, generator=g0)
+        x = torch.cat((x_cv, x_mv), dim=1)
+
+        # Uncoupled edges have e[..., 0] = -1.0; coupled edge (0, 0) has e[..., 0] = +1.0
+        e_cm = torch.zeros(1, C, Ms, d_edge)
+        e_cm[..., 0] = -1.0
+        e_cm[..., 1] = 0.25
+        hp = torch.zeros(1, C, Ms)
+        if coupled_00:
+            e_cm[:, 0, 0, 0] = 1.0
+            hp[:, 0, 0] = 1.0
+
+        cm = torch.ones(1, C)
+        mm = torch.ones(1, Ms)
+        ws = torch.ones(1, Ms)
+        on, klm, ic, im, ln = M6Policy._graph_aux_inputs(cm, mm, ws, torch.float32)
+        with torch.no_grad():
+            y = blk._spatial_and_ffn(x, e_cm, hp, cm, mm, ws, on, klm, ic, im, ln)
+        delta_cv0 = (y[0, 0, :d_edge] - x[0, 0, :d_edge])
+        delta_mv0 = (y[0, C, :d_edge] - x[0, C, :d_edge])
+        return delta_cv0, delta_mv0
+
+    # 1. Scale invariance: N=1 vs N=16 with coupled (0,0) and 15 uncoupled loops
+    cv0_1, mv0_1 = _run_block(blk_sel, n_loops=1, coupled_00=True)
+    cv0_16, mv0_16 = _run_block(blk_sel, n_loops=16, coupled_00=True)
+    assert float(mv0_1.norm().item()) > 0.5 and float(cv0_1.norm().item()) > 0.5
+    rel_err_c2m = float((mv0_16 - mv0_1).norm().item() / mv0_1.norm().clamp_min(1e-8).item())
+    rel_err_m2c = float((cv0_16 - cv0_1).norm().item() / cv0_1.norm().clamp_min(1e-8).item())
+    assert rel_err_c2m < 0.02, f"M.6.1 msg_c2m diluted at N=16 vs N=1: rel_err={rel_err_c2m:.4f}"
+    assert rel_err_m2c < 0.02, f"M.6.1 msg_m2c diluted at N=16 vs N=1: rel_err={rel_err_m2c:.4f}"
+
+    # Contrast: M.6.0 uniform 1/C mean collapses Loop 0 signal and injects background noise!
+    _, m60_mv0_1 = _run_block(blk_m60, n_loops=1, coupled_00=True)
+    _, m60_mv0_16 = _run_block(blk_m60, n_loops=16, coupled_00=True)
+    m60_rel_err = float((m60_mv0_16 - m60_mv0_1).norm().item() / m60_mv0_1.norm().clamp_min(1e-8).item())
+    assert m60_rel_err > 0.50, f"Expected M.6.0 1/C dilution at N=16, got rel_err={m60_rel_err:.4f}"
+
+    # 2. Null-slot rejection: when ALL edges are negative-logit, BOTH msg_c2m and msg_m2c collapse cleanly toward 0!
+    cv0_null, mv0_null = _run_block(blk_sel, n_loops=16, coupled_00=False)
+    assert float(mv0_null.norm().item()) < 0.02 * float(mv0_1.norm().item()), (
+        f"Null slot failed to collapse msg_c2m: {mv0_null.norm().item():.4f} vs {mv0_1.norm().item():.4f}"
+    )
+    assert float(cv0_null.norm().item()) < 0.02 * float(cv0_1.norm().item()), (
+        f"Null slot failed to collapse msg_m2c: {cv0_null.norm().item():.4f} vs {cv0_1.norm().item():.4f}"
+    )
+
+    # 3. Global SDPA zero-value sink key collapses attention output to ~0 when sink bias dominates!
+    blk_sdpa = CoupledGraphBlock(d_ch, d_edge, n_heads, d_ff, n_layers=2, selective_graph=True).eval()
+    with torch.no_grad():
+        blk_sdpa.msg_c2m_out.weight.zero_()
+        blk_sdpa.msg_m2c_out.weight.zero_()
+        blk_sdpa.ffn_down.weight.zero_()
+        assert blk_sdpa.attn_sink_bias is not None
+        g_s = torch.Generator().manual_seed(6109)
+        x_s = torch.randn(1, 8, d_ch, generator=g_s)
+        e_s = torch.randn(1, 4, 4, d_edge, generator=g_s)
+        hp_s = torch.zeros(1, 4, 4)
+        cm_s, mm_s, ws_s = torch.ones(1, 4), torch.ones(1, 4), torch.ones(1, 4)
+        on_s, klm_s, ic_s, im_s, ln_s = M6Policy._graph_aux_inputs(cm_s, mm_s, ws_s, torch.float32)
+
+        blk_sdpa.attn_sink_bias.fill_(-30.0)
+        delta_no_sink = blk_sdpa._spatial_and_ffn(x_s, e_s, hp_s, cm_s, mm_s, ws_s, on_s, klm_s, ic_s, im_s, ln_s) - x_s
+        blk_sdpa.attn_sink_bias.fill_(30.0)
+        delta_sink = blk_sdpa._spatial_and_ffn(x_s, e_s, hp_s, cm_s, mm_s, ws_s, on_s, klm_s, ic_s, im_s, ln_s) - x_s
+        assert float(delta_no_sink.norm().item()) > 0.1
+        assert float(delta_sink.norm().item()) < 1e-4 * float(delta_no_sink.norm().item())
+
+
+def test_m61_backward_compat_and_deploy_checkpoint_roundtrip(tmp_path: Path) -> None:
+    """Verify M.6.0 exact state_dict/config backward compatibility & M.6.1 clean deploy round-trip."""
+    # 1. Default M6Config is selective_graph=False; legacy config dict without selective_graph loads False
+    cfg_m60 = M6Config(size="small")
+    assert cfg_m60.selective_graph is False
+    legacy_dict = {k: v for k, v in cfg_m60.to_dict().items() if k != "selective_graph"}
+    assert "selective_graph" not in legacy_dict
+    assert M6Config.from_dict(legacy_dict) == cfg_m60
+
+    pol_m60 = M6Policy(cfg_m60).eval()
+    sd_m60 = pol_m60.state_dict()
+    for tok in (".sel_c2m.", ".sel_m2c.", ".sel_prior_", ".null_", ".attn_sink_"):
+        assert not any(tok in k for k in sd_m60), f"M.6.0 state_dict must NOT contain {tok}"
+
+    # 2. M.6.1 meta-device param count works cleanly across all sizes (tiny +0.007% overhead on flagship)
+    n_m60_fl = m6_param_count(M6Config(size="flagship", selective_graph=False))
+    n_m61_fl = m6_param_count(M6Config(size="flagship", selective_graph=True))
+    # Per layer: 2*d_edge + 4 + n_heads*head_dim + n_heads = 2*320 + 4 + 1536 + 24 = 2204; * 8 layers = 17632
+    assert n_m61_fl - n_m60_fl == 8 * (2 * 320 + 4 + 1536 + 24)
+
+    # 3. Deploy export / save / load round-trip for selective_graph=True with ZERO forbidden keys
+    pol_m61 = _make_fast_selective_policy(seed=6111, activate_zero_inits=True)
+    sd_m61 = export_deploy_state_dict(pol_m61)
+    assert len(sd_m61) == len(pol_m61.state_dict())
+    for k in sd_m61:
+        for frag in FORBIDDEN_DEPLOY_KEY_FRAGMENTS:
+            assert frag not in k.lower()
+
+    ckpt = tmp_path / "m61_deploy.pt"
+    save_deploy_checkpoint(pol_m61, ckpt, checkpoint_step=7)
+    loaded, meta = load_deploy_checkpoint(ckpt, device="cpu")
+    assert loaded.cfg.selective_graph is True
+    assert meta["config"]["selective_graph"] is True
+    assert meta["checkpoint_step"] == 7
+    for k, v in sd_m61.items():
+        assert torch.equal(v, loaded.state_dict()[k])
+
+    # 4. AIOM6PublicController loads M.6.1 checkpoint cleanly with zero forbidden refs & runs step
+    ctl = AIOM6PublicController.from_checkpoint(ckpt, device="cpu", units="physical")
+    assert ctl.PRIVILEGED is False and ctl.cfg.selective_graph is True
+    assert _contains_forbidden_ref(ctl) is None
+    batch = PR.build(2, seed=6112, dims=(12, 5, 2, 2), family="standard_v2", permute_slots=True)
+    ctl.reset(batch.public_spec(units="physical", unpaired=False))
+    a0 = ctl.act(observe(batch, reset(batch, calm=True), 0, units="physical"))
+    assert a0.shape == (2, 5) and torch.isfinite(a0).all()
+
+
