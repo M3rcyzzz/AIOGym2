@@ -56,9 +56,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--stop-after", type=int, default=None)
 
     # Phase 1
-    ap.add_argument("--phase1-teacher", type=str, default="oracle", choices=("oracle", "omniplan"))
+    ap.add_argument("--phase1-teacher", type=str, default="oracle", choices=("oracle", "omniplan", "priv_teacher"))
     ap.add_argument("--phase1-teacher-ckpt", type=str, default=None)
     ap.add_argument("--phase1-readout-lr-mult", type=float, default=0.5)
+    ap.add_argument("--rma-align-coef", type=float, default=0.0)
     ap.add_argument("--phase1-iters", type=int, default=None)
     ap.add_argument("--phase1-lr", type=float, default=None)
     ap.add_argument("--muon-lr-mult", type=float, default=None)
@@ -89,6 +90,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--guard-mode", type=str, default="adaptive_fast", choices=("adaptive", "adaptive_fast", "static_guarded", "fixed"))
 
     # Phase 2
+    ap.add_argument("--phase2-algo", type=str, default="rloo", choices=("rloo", "aac"))
+    ap.add_argument("--phase2-gae-lambda", type=float, default=0.95)
+    ap.add_argument("--phase2-critic-lr", type=float, default=3e-4)
+    ap.add_argument("--phase2-critic-coef", type=float, default=0.5)
+    ap.add_argument("--phase2-critic-warmup", type=int, default=15)
+    ap.add_argument("--phase2-critic-epochs", type=int, default=3)
+    ap.add_argument("--phase2-critic-d", type=int, default=256)
+    ap.add_argument("--phase2-critic-layers", type=int, default=3)
     ap.add_argument("--phase2-iters", type=int, default=None)
     ap.add_argument("--phase2-lr", type=float, default=None)
     ap.add_argument("--phase2-kl-coef", type=float, default=0.02)
@@ -148,6 +157,7 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         phase1_teacher=str(args.phase1_teacher),  # type: ignore[arg-type]
         phase1_teacher_ckpt=args.phase1_teacher_ckpt,
         phase1_readout_lr_mult=float(args.phase1_readout_lr_mult),
+        rma_align_coef=float(args.rma_align_coef),
         phase1_iters=int(_pick(args.phase1_iters, 500, 500, flagship=fl)),
         phase1_lr=float(_pick(args.phase1_lr, 1.5e-4, 1.5e-4, flagship=fl)),
         muon_lr_mult=float(_pick(args.muon_lr_mult, 2.0, 2.0, flagship=fl)),
@@ -164,6 +174,14 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         aux_coef=float(_pick(args.aux_coef, 0.20, 0.20, flagship=fl)), oracle_replan_every=int(args.oracle_replan_every),
         oracle_horizon=int(args.oracle_horizon), use_work_order=bool(args.use_work_order),
         use_mother_graph=bool(args.use_mother_graph), guard_mode=str(args.guard_mode),  # type: ignore[arg-type]
+        phase2_algo=str(args.phase2_algo),  # type: ignore[arg-type]
+        phase2_gae_lambda=float(args.phase2_gae_lambda),
+        phase2_critic_lr=float(args.phase2_critic_lr),
+        phase2_critic_coef=float(args.phase2_critic_coef),
+        phase2_critic_warmup=int(args.phase2_critic_warmup),
+        phase2_critic_epochs=int(args.phase2_critic_epochs),
+        phase2_critic_d=int(args.phase2_critic_d),
+        phase2_critic_layers=int(args.phase2_critic_layers),
         phase2_iters=int(_pick(args.phase2_iters, 160, 160, flagship=fl)),
         phase2_lr=float(_pick(args.phase2_lr, 2e-5, 2e-5, flagship=fl)),
         phase2_kl_coef=float(args.phase2_kl_coef), phase2_ppo_clip=float(args.phase2_ppo_clip),

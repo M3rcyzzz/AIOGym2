@@ -1,0 +1,471 @@
+"""Tests for AIO M.6 Training-Only Privileged Routes:
+  - Route 1: Asymmetric Actor-Critic PPO/GAE (`M6PrivilegedCritic`, `compute_gae_advantages`, `--phase2-algo aac`)
+  - Route 2: RMA Privileged Neural Teacher (`M6PrivTeacher`, `train_m6_priv_teacher.py`, `M6LatentAlignHead`, `--phase1-teacher priv_teacher`)
+  - Strict Zero-Leakage Deploy Guarantees (Constitution Article 2)
+"""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+import pytest
+import torch
+
+from aio.m6.controller import AIOM6PublicController
+from aio.m6.model import CF_M6, MF_M6, M6Config, M6Policy, load_deploy_checkpoint
+from aio.m6.privileged import (
+    M6LatentAlignHead,
+    M6PrivBackbone,
+    M6PrivConfig,
+    M6PrivTeacher,
+    M6PrivilegedCritic,
+    PRIV_TEACHER_ARCH,
+    P_CV_DIM,
+    P_EDGE_DIM,
+    P_MV_DIM,
+    compute_gae_advantages,
+    compute_rma_latent_align_loss,
+    load_priv_teacher_checkpoint,
+    save_priv_teacher_checkpoint,
+    symexp_safe,
+)
+from aio.m6.trainer import M6TrainConfig, M6Trainer, build_m6_optimizer
+from aio.m5_search.engine import SearchTicket, build_batch_for_search_ticket
+from aio.dense_apc import symlog
+from hflash.core.step import observe as hflash_observe, reset as hflash_reset
+from scripts.train_m6 import build_arg_parser, build_m6_train_config_from_args
+from scripts.train_m6_priv_teacher import (
+    build_arg_parser as build_teacher_arg_parser,
+    eval_priv_teacher_dev,
+    train_priv_teacher,
+)
+
+
+def _tiny_linear_ticket(idx: int, *, prehistory: int = 4, prior_mode: str = "full", batch_size: int = 3) -> SearchTicket:
+    return SearchTicket(
+        iter_idx=9000 + int(idx),
+        domain="hflash_linear",
+        domain_draw_idx=int(idx),
+        family="standard_v2",
+        shape="12x5",
+        dims=(12, 5, 2, 2),
+        comp_z=None,
+        comp_topology=None,
+        mother_topology=None,
+        prior_mode=prior_mode,  # type: ignore[arg-type]
+        prehistory_steps=int(prehistory),
+        prehistory_mode="policy",
+        quiet=False,
+        use_work_order=False,
+        batch_size=int(batch_size),
+        env_seed=71_000_001 + int(idx),
+        wo_seed=71_100_001 + int(idx),
+        search_seed=71_200_001 + int(idx),
+    )
+
+
+def _make_random_priv_inputs(B: int, T: int, C: int, M: int, seed: int = 0) -> tuple[torch.Tensor, ...]:
+    g = torch.Generator().manual_seed(seed)
+    cv_mask = torch.ones((B, T, C), dtype=torch.float32)
+    mv_mask = torch.ones((B, T, M), dtype=torch.float32)
+    if C >= 4:
+        cv_mask[:, :, -1] = 0.0
+    if M >= 3:
+        mv_mask[:, :, -1] = 0.0
+    pm = cv_mask[:, :, :, None] * mv_mask[:, :, None, :]
+    cv_feat = torch.randn((B, T, C, CF_M6), generator=g) * cv_mask[..., None]
+    mv_feat = torch.randn((B, T, M, MF_M6), generator=g) * mv_mask[..., None]
+    pair_prior = torch.randn((B, T, C, M, 3), generator=g) * pm[..., None]
+    priv_cv = torch.randn((B, T, C, P_CV_DIM), generator=g) * cv_mask[..., None]
+    priv_mv = torch.randn((B, T, M, P_MV_DIM), generator=g) * mv_mask[..., None]
+    priv_edge = torch.randn((B, T, C, M, P_EDGE_DIM), generator=g) * pm[..., None]
+    s_sign = torch.where(torch.randn((B, T, M), generator=g) >= 0.0, 1.0, -1.0) * mv_mask
+    return cv_feat, mv_feat, pair_prior, priv_cv, priv_mv, priv_edge, cv_mask, mv_mask, s_sign
+
+
+# ==============================================================================
+# 1. M6PrivBackbone / Critic / Teacher: Seq==Step Parity & Variable Shapes
+# ==============================================================================
+@pytest.mark.parametrize("shape", [(12, 5), (24, 10), (48, 20)])
+def test_priv_backbone_seq_step_parity_and_variable_shapes(shape: tuple[int, int]) -> None:
+    C, M = shape
+    B, T = 2, 6
+    torch.manual_seed(123)
+    cfg = M6PrivConfig(d_ch=64, d_edge=32, n_layers=2, n_heads=4, d_z=32, d_z_edge=16)
+    bb = M6PrivBackbone(cfg).eval()
+    # Non-zero gru_out weight so recurrent GRU parity is rigorously exercised!
+    with torch.no_grad():
+        bb.gru_out.weight.normal_(std=0.1)
+
+    cv_f, mv_f, pp, p_cv, p_mv, p_e, cm, mm, _ = _make_random_priv_inputs(B, T, C, M, seed=C * 100 + M)
+    with torch.no_grad():
+        seq_out = bb.forward_seq(cv_f, mv_f, pp, p_cv, p_mv, p_e, cm, mm)
+        st = None
+        h_cv_steps, h_mv_steps, z_cv_steps, z_mv_steps, z_e_steps = [], [], [], [], []
+        for t in range(T):
+            so = bb.step(cv_f[:, t], mv_f[:, t], pp[:, t], p_cv[:, t], p_mv[:, t], p_e[:, t], cm[:, t], mm[:, t], st)
+            st = so["state"]
+            h_cv_steps.append(so["h_cv"])
+            h_mv_steps.append(so["h_mv"])
+            z_cv_steps.append(so["z_cv"])
+            z_mv_steps.append(so["z_mv"])
+            z_e_steps.append(so["z_edge"])
+
+    assert (seq_out["h_cv"] - torch.stack(h_cv_steps, dim=1)).abs().max().item() < 1e-4
+    assert (seq_out["h_mv"] - torch.stack(h_mv_steps, dim=1)).abs().max().item() < 1e-4
+    assert (seq_out["z_cv"] - torch.stack(z_cv_steps, dim=1)).abs().max().item() < 1e-4
+    assert (seq_out["z_mv"] - torch.stack(z_mv_steps, dim=1)).abs().max().item() < 1e-4
+    assert (seq_out["z_edge"] - torch.stack(z_e_steps, dim=1)).abs().max().item() < 1e-4
+    assert st is not None
+    assert (seq_out["state"].gru_h - st.gru_h).abs().max().item() < 1e-4
+    # Masked padding nodes must stay strictly zero
+    assert seq_out["h_cv"][:, :, -1].abs().max().item() == 0.0
+    assert seq_out["h_mv"][:, :, -1].abs().max().item() == 0.0
+
+
+def test_critic_zero_init_and_teacher_seq_step_parity_and_param_budgets() -> None:
+    # Default param budgets (~3M critic, ~10M teacher)
+    with torch.device("meta"):
+        c_params = sum(p.numel() for p in M6PrivilegedCritic().parameters())
+        t_params = sum(p.numel() for p in M6PrivTeacher().parameters())
+    assert 2_000_000 <= c_params <= 4_000_000, f"Unexpected critic params: {c_params:,}"
+    assert 8_000_000 <= t_params <= 12_500_000, f"Unexpected teacher params: {t_params:,}"
+
+    torch.manual_seed(77)
+    cfg = M6PrivConfig(d_ch=64, d_edge=32, n_layers=2, n_heads=4, d_z=32, d_z_edge=16)
+    critic = M6PrivilegedCritic(cfg).eval()
+    teacher = M6PrivTeacher(cfg).eval()
+    cv_f, mv_f, pp, p_cv, p_mv, p_e, cm, mm, ss = _make_random_priv_inputs(2, 5, 12, 5, seed=77)
+    with torch.no_grad():
+        # Zero-init critic output == 0.0 cleanly
+        vc0 = critic.forward_seq(cv_f, mv_f, pp, p_cv, p_mv, p_e, cm, mm)["v_sym"]
+        assert torch.allclose(vc0, torch.zeros_like(vc0), atol=1e-7)
+
+        # Teacher seq == step parity with non-zero weights
+        teacher.backbone.gru_out.weight.normal_(std=0.1)
+        teacher.value_head.mlp[-1].weight.normal_(std=0.05)
+        seq_t = teacher.forward_seq(cv_f, mv_f, pp, p_cv, p_mv, p_e, cm, mm, ss)
+        st = None
+        mu_l, v_l, zc_l = [], [], []
+        for t in range(5):
+            so = teacher.step(cv_f[:, t], mv_f[:, t], pp[:, t], p_cv[:, t], p_mv[:, t], p_e[:, t], cm[:, t], mm[:, t], ss[:, t], st)
+            st = so["state"]
+            mu_l.append(so["mu_phys"])
+            v_l.append(so["v_sym"])
+            zc_l.append(so["z_cv"])
+    assert (seq_t["mu_phys"] - torch.stack(mu_l, dim=1)).abs().max().item() < 1e-4
+    assert (seq_t["v_sym"] - torch.stack(v_l, dim=1)).abs().max().item() < 1e-4
+    assert (seq_t["z_cv"] - torch.stack(zc_l, dim=1)).abs().max().item() < 1e-4
+
+
+# ==============================================================================
+# 2. compute_gae_advantages Exact Math, Scale Invariance & Dead-Tick Masking
+# ==============================================================================
+def test_compute_gae_advantages_exact_math_terminal_scale_invariance_and_dead_mask() -> None:
+    # 2a. symexp_safe exact inverse of symlog & bounded clamping
+    vals = torch.tensor([-1e5, -25.0, -1.5, 0.0, 1.5, 25.0, 1e5], dtype=torch.float32)
+    assert torch.allclose(symexp_safe(symlog(vals)), vals, rtol=1e-4, atol=1e-4)
+    assert symexp_safe(torch.tensor([100.0, -100.0])).abs().max().item() <= 1.25e6
+
+    # 2b. Exact hand-verified recursion with alive_end=True vs alive_end=False
+    gamma, lam = 0.9, 0.8
+    costs = torch.tensor([[2.0, 4.0, 6.0], [2.0, 4.0, 6.0]], dtype=torch.float32)
+    alive_pre = torch.tensor([[True, True, True], [True, True, False]])
+    v_real = torch.tensor([[-20.0, -15.0, -10.0], [-20.0, -15.0, -10.0]], dtype=torch.float32)
+    v_boot_real = torch.tensor([-8.0, -8.0], dtype=torch.float32)
+    alive_end = torch.tensor([True, False])
+
+    ret_sym, adv_norm, ret_real = compute_gae_advantages(
+        costs, alive_pre, symlog(v_real), symlog(v_boot_real), alive_end=alive_end, gamma=gamma, gae_lambda=lam
+    )
+    # Row 0 (alive_end=True):
+    d2 = -6.0 + gamma * (-8.0) - (-10.0)
+    g2 = d2
+    d1 = -4.0 + gamma * (-10.0) - (-15.0)
+    g1 = d1 + gamma * lam * g2
+    d0 = -2.0 + gamma * (-15.0) - (-20.0)
+    g0 = d0 + gamma * lam * g1
+    assert torch.allclose(ret_real[0], torch.tensor([g0 - 20.0, g1 - 15.0, g2 - 10.0]), atol=1e-4)
+    assert torch.allclose(ret_sym[0], symlog(ret_real[0]), atol=1e-5)
+    # Row 1 (alive_end=False -> bootstrap zeroed at t=H-1):
+    d2_b = -6.0 + 0.0 - (-10.0)
+    assert math.isclose(float(ret_real[1, 2].item()), d2_b - 10.0, abs_tol=1e-4)
+    # Dead tick must have EXACT zero advantage!
+    assert float(adv_norm[1, 2].item()) == 0.0
+
+    # 2c. Exact initial-state scale invariance under 100x cost+value rescaling (both uniform and per-unit!)
+    costs_base = torch.tensor([[1.0, 3.0, 2.0, 5.0], [2.0, 1.0, 4.0, 3.0]], dtype=torch.float32)
+    v_base = torch.tensor([[-25.0, -22.0, -18.0, -14.0], [-30.0, -26.0, -21.0, -16.0]], dtype=torch.float32)
+    vb_base = torch.tensor([-11.0, -12.0], dtype=torch.float32)
+    ap_all = torch.ones((2, 4), dtype=torch.bool)
+    ae_all = torch.ones((2,), dtype=torch.bool)
+
+    _, adv_1x, _ = compute_gae_advantages(costs_base, ap_all, symlog(v_base), symlog(vb_base), alive_end=ae_all, gamma=0.95, gae_lambda=0.95)
+    # Rescale BOTH units by 100x
+    _, adv_100x, _ = compute_gae_advantages(
+        costs_base * 100.0, ap_all, symlog(v_base * 100.0), symlog(vb_base * 100.0), alive_end=ae_all, gamma=0.95, gae_lambda=0.95
+    )
+    assert torch.allclose(adv_1x, adv_100x, atol=1e-4)
+    # Heterogeneous 100x rescaling on unit 1 ONLY -> relative advantages remain identical!
+    s_het = torch.tensor([[1.0], [100.0]])
+    _, adv_het, _ = compute_gae_advantages(
+        costs_base * s_het, ap_all, symlog(v_base * s_het), symlog(vb_base * s_het[:, 0]), alive_end=ae_all, gamma=0.95, gae_lambda=0.95
+    )
+    assert torch.allclose(adv_1x, adv_het, atol=1e-4)
+
+
+# ==============================================================================
+# 3. M6PrivTeacher Checkpoint Save/Load & Strict Deploy Rejection
+# ==============================================================================
+def test_priv_teacher_checkpoint_roundtrip_and_deploy_rejection(tmp_path: Path) -> None:
+    torch.manual_seed(9)
+    cfg = M6PrivConfig(d_ch=64, d_edge=32, n_layers=2, n_heads=4, d_z=32, d_z_edge=16)
+    teacher = M6PrivTeacher(cfg).eval()
+    ckpt_p = tmp_path / "priv_teacher.pt"
+    save_priv_teacher_checkpoint(teacher, ckpt_p, step=12, meta={"stage": "stage_b"})
+
+    loaded, info = load_priv_teacher_checkpoint(ckpt_p, device="cpu")
+    assert info["arch"] == PRIV_TEACHER_ARCH
+    assert info["step"] == 12
+    cv_f, mv_f, pp, p_cv, p_mv, p_e, cm, mm, ss = _make_random_priv_inputs(2, 4, 12, 5, seed=9)
+    with torch.no_grad():
+        o1 = teacher.forward_seq(cv_f, mv_f, pp, p_cv, p_mv, p_e, cm, mm, ss)
+        o2 = loaded.forward_seq(cv_f, mv_f, pp, p_cv, p_mv, p_e, cm, mm, ss)
+    assert torch.allclose(o1["a_can"], o2["a_can"], atol=1e-6)
+    assert torch.allclose(o1["z_cv"], o2["z_cv"], atol=1e-6)
+
+    # Constitutional Article 2: load_deploy_checkpoint MUST reject M6PrivTeacher checkpoints!
+    with pytest.raises(ValueError, match="privileged"):
+        load_deploy_checkpoint(ckpt_p, device="cpu")
+
+
+# ==============================================================================
+# 4. Route 1 (`--phase2-algo aac`): Warmup Freeze, Post-Warmup Grads, Resume, Deploy
+# ==============================================================================
+def test_route1_aac_config_cli_warmup_post_warmup_resume_and_clean_deploy(tmp_path: Path) -> None:
+    # 4a. Validation & CLI defaults/overrides
+    cfg_def = M6TrainConfig()
+    assert cfg_def.phase2_algo == "rloo"
+    assert cfg_def.phase1_teacher == "oracle"
+    assert cfg_def.rma_align_coef == 0.0
+
+    with pytest.raises(ValueError, match="phase2_anchor_fork"):
+        M6TrainConfig(phase2_algo="aac", phase2_anchor_fork=True)
+    with pytest.raises(ValueError, match="phase2_algo"):
+        M6TrainConfig(phase2_algo="bad")  # type: ignore[arg-type]
+
+    ap = build_arg_parser()
+    cfg_cli = build_m6_train_config_from_args(
+        ap.parse_args([
+            "--stage", "phase2", "--size", "small", "--phase2-algo", "aac",
+            "--phase2-gae-lambda", "0.92", "--phase2-critic-lr", "5e-4",
+            "--phase2-critic-coef", "0.4", "--phase2-critic-warmup", "5",
+            "--phase2-critic-epochs", "2", "--phase2-critic-d", "128",
+            "--phase2-critic-layers", "2", "--phase2-groups", "1",
+        ])
+    )
+    assert cfg_cli.phase2_algo == "aac"
+    assert cfg_cli.phase2_gae_lambda == pytest.approx(0.92)
+    assert cfg_cli.phase2_critic_lr == pytest.approx(5e-4)
+    assert cfg_cli.phase2_critic_warmup == 5
+    assert cfg_cli.phase2_critic_d == 128 and cfg_cli.phase2_critic_layers == 2
+
+    # 4b. CPU End-to-End: Step 1 (warmup) -> actor bit-identical, critic moves; Step 2 (post-warmup) -> both move!
+    out_dir = tmp_path / "aac_run"
+    cfg = M6TrainConfig(
+        size="small", out_dir=str(out_dir), seed=6301, device="cpu", bf16=False, grad_ckpt=False,
+        stage="phase2", phase1_iters=0, phase2_algo="aac", phase2_iters=3, phase2_groups=1,
+        phase2_lr=1e-3, phase2_critic_lr=1e-3, phase2_critic_warmup=1, phase2_critic_epochs=2,
+        phase2_critic_d=64, phase2_critic_layers=1, phase2_ppo_epochs=1,
+        phase2_batch_units=2, phase2_horizon=8, phase2_prefix_choices=(4,),
+        eval_every=0, full_eval_steps=(), save_every=1, env_workers=0, resume="AUTO", stop_after=2,
+    )
+    tkt_fn = lambda i, _c: _tiny_linear_ticket(i, prehistory=4, batch_size=2)
+    trainer = M6Trainer(cfg, phase2_ticket_sampler=tkt_fn)
+    assert trainer.priv_critic is not None and trainer.critic_optimizer is not None
+
+    actor_w0 = {k: v.detach().clone() for k, v in trainer.policy.state_dict().items()}
+    ema_w0 = {k: v.detach().clone() for k, v in trainer.ema_policy.state_dict().items()}
+    critic_w0 = {k: v.detach().clone() for k, v in trainer.priv_critic.state_dict().items()}
+
+    # Manually test step 0 (warmup: p2_idx=0 < warmup=1)
+    roll0, cs0 = trainer.phase2_collect_aac(0)
+    us0 = trainer.phase2_update_aac(roll0, 1e-3, p2_idx=0)
+    assert us0["critic_warmup"] is True
+    assert us0["loss_ppo"] == 0.0 and us0["kl_ema"] == 0.0
+    assert math.isfinite(us0["value_loss"]) and math.isfinite(us0["explained_var"])
+    # Actor & EMA weights MUST be bit-identical during critic warmup!
+    for k, v0 in actor_w0.items():
+        assert torch.equal(trainer.policy.state_dict()[k], v0), f"Actor weight {k} changed during critic warmup!"
+    for k, v0 in ema_w0.items():
+        assert torch.equal(trainer.ema_policy.state_dict()[k], v0), f"EMA weight {k} changed during critic warmup!"
+    # Critic weights MUST have updated!
+    critic_delta_0 = sum((trainer.priv_critic.state_dict()[k] - v0).abs().sum().item() for k, v0 in critic_w0.items())
+    assert critic_delta_0 > 0.0
+
+    # Run full train() loop to step 2 (step 1 warmup + step 2 post-warmup)
+    trainer2 = M6Trainer(cfg, phase2_ticket_sampler=tkt_fn)
+    a_init = {k: v.detach().clone() for k, v in trainer2.policy.state_dict().items()}
+    s2 = trainer2.train()
+    assert s2["completed_step"] == 2
+    a_after_2 = {k: v.detach().clone() for k, v in trainer2.policy.state_dict().items()}
+    actor_delta_2 = sum((a_after_2[k] - a_init[k]).abs().sum().item() for k in a_init)
+    assert actor_delta_2 > 0.0, "Post-warmup AAC step did not update actor weights!"
+
+    # Verify strict finite JSON metrics (allow_nan=False) with warmup -> post-warmup rows
+    rows = [json.loads(line) for line in (out_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 2
+    assert rows[0]["critic_warmup"] is True and rows[1]["critic_warmup"] is False
+    for r in rows:
+        assert r["phase2_algo"] == "aac"
+        assert math.isfinite(r["value_loss"]) and math.isfinite(r["explained_var"])
+
+    # 4c. --resume AUTO round-trip restores critic + critic_optimizer cleanly and runs step 3!
+    cfg_res = M6TrainConfig(**{**cfg.to_dict(), "stop_after": 3, "eval_suites": cfg.eval_suites, "full_eval_steps": (), "phase2_prefix_choices": (4,)})
+    trainer_res = M6Trainer(cfg_res, phase2_ticket_sampler=tkt_fn)
+    s3 = trainer_res.train()
+    assert s3["completed_step"] == 3
+    assert trainer_res.priv_critic is not None
+    assert len(trainer_res.critic_optimizer.state) > 0  # optimizer state restored & stepped
+
+    # 4d. Zero-leakage deploy check: actor.pt & best_actor.pt load cleanly into AIOM6PublicController!
+    for ck_name in ("actor.pt", "best_actor.pt"):
+        pol, meta = load_deploy_checkpoint(out_dir / ck_name, device="cpu")
+        assert isinstance(pol, M6Policy)
+        assert not any("critic" in k.lower() or "privileged" in k.lower() for k in pol.state_dict())
+        ctl = AIOM6PublicController(pol, device="cpu", units="normalized")
+        b_test, st_test, _ = build_batch_for_search_ticket(_tiny_linear_ticket(99, prehistory=0, batch_size=1), steps=4, device="cpu")
+        ctl.reset()
+        act = ctl.act(hflash_observe(b_test, st_test, 0, units="normalized"))
+        assert act.shape == (1, 5) and torch.isfinite(act).all()
+    # last.pt contains privileged_critic_state_dict and MUST be rejected by load_deploy_checkpoint
+    with pytest.raises(ValueError):
+        load_deploy_checkpoint(out_dir / "last.pt", device="cpu")
+
+
+# ==============================================================================
+# 5. Route 2: train_m6_priv_teacher.py -> Phase 1 RMA + DAgger -> Phase 2 AAC
+# ==============================================================================
+def test_route2_priv_teacher_script_and_rma_phase1_to_phase2_aac_e2e(tmp_path: Path) -> None:
+    # 5a. End-to-end tiny smoke of scripts/train_m6_priv_teacher.py (1 BC iter -> stop-after 1 -> resume AUTO -> 1 PPO iter)
+    t_dir = tmp_path / "priv_teacher_run"
+    t_ap = build_teacher_arg_parser()
+    base_cli = [
+        "--out", str(t_dir), "--device", "cpu", "--no-bf16",
+        "--d-ch", "64", "--d-edge", "32", "--n-layers", "2", "--n-heads", "4", "--d-z", "32", "--d-z-edge", "16",
+        "--bc-iters", "1", "--bc-batch-size", "2", "--bc-episode-steps", "8", "--bc-updates-per-iter", "1",
+        "--oracle-horizon", "16", "--oracle-replan-every", "4",
+        "--ppo-iters", "1", "--batch-units", "2", "--max-units-48", "1", "--max-units-mech", "2",
+        "--horizon", "8", "--ppo-epochs", "1", "--micro-batch", "2",
+        "--eval-every", "0", "--save-every", "1", "--env-workers", "0",
+    ]
+    t_sum1 = train_priv_teacher(t_ap.parse_args(base_cli + ["--stop-after", "1"]))
+    assert t_sum1["completed_step"] == 1 and t_sum1["stage"] == "stage_a"
+    t_sum = train_priv_teacher(t_ap.parse_args(base_cli + ["--resume", "AUTO"]))
+    assert t_sum["completed_step"] == 2 and t_sum["stage"] == "stage_b"
+    t_ckpt = Path(t_sum["last_ckpt"])
+    assert t_ckpt.is_file()
+    t_net, _ = load_priv_teacher_checkpoint(t_ckpt, device="cpu")
+    with pytest.raises(ValueError, match="privileged"):
+        load_deploy_checkpoint(t_ckpt, device="cpu")
+
+    # Quick smoke of eval_priv_teacher_dev transparency tag
+    ev_diag = eval_priv_teacher_dev(t_net, suites=("dev-linear-12x5",), steps=16, n_scale=0.125, device="cpu")
+    assert ev_diag["privileged_teacher_diag_only"] is True
+    assert ev_diag["deployable_public_score"] is False
+    assert ev_diag["safe_pct"] is not None and math.isfinite(ev_diag["safe_pct"])
+
+    # 5b. Route 2 Student Phase 1 (`--phase1-teacher priv_teacher --rma-align-coef 0.25`) -> Phase 2 AAC handoff!
+    s_dir = tmp_path / "m6_rma_run"
+    ap = build_arg_parser()
+    cfg_cli = build_m6_train_config_from_args(
+        ap.parse_args([
+            "--stage", "all", "--size", "small", "--out", str(s_dir), "--device", "cpu", "--no-bf16", "--no-grad-ckpt",
+            "--phase1-teacher", "priv_teacher", "--phase1-teacher-ckpt", str(t_ckpt),
+            "--rma-align-coef", "0.25", "--aux-coef", "0.0",
+            "--phase1-iters", "2", "--phase1-batch-size", "2", "--episode-steps", "8",
+            "--updates-per-iter", "1", "--update-micro-batch", "2",
+            "--phase2-algo", "aac", "--phase2-iters", "1", "--phase2-groups", "1",
+            "--phase2-batch-units", "2", "--phase2-horizon", "8", "--phase2-prefix-choices", "4",
+            "--phase2-critic-warmup", "0", "--phase2-critic-epochs", "1", "--phase2-critic-d", "64", "--phase2-critic-layers", "1",
+            "--phase2-ppo-epochs", "1",
+            "--eval-every", "0", "--full-eval-steps", "", "--save-every", "1", "--env-workers", "0",
+        ])
+    )
+    assert cfg_cli.phase1_teacher == "priv_teacher" and cfg_cli.rma_align_coef == pytest.approx(0.25)
+
+    p1_tkt = lambda i, _c: _tiny_linear_ticket(i, prehistory=4, batch_size=2)
+    p2_tkt = lambda i, _c: _tiny_linear_ticket(100 + i, prehistory=4, batch_size=2)
+    trainer = M6Trainer(cfg_cli, ticket_sampler=p1_tkt, phase2_ticket_sampler=p2_tkt)
+    assert isinstance(trainer.phase1_teacher_net, M6PrivTeacher)
+    assert isinstance(trainer.rma_align_head, M6LatentAlignHead)
+
+    # Verify Phase 1 collect + update produces finite loss_pi & loss_rma and updates BOTH M6Policy and M6LatentAlignHead!
+    pol_w0 = {k: v.detach().clone() for k, v in trainer.policy.state_dict().items()}
+    rma_w0 = {k: v.detach().clone() for k, v in trainer.rma_align_head.state_dict().items()}
+    traj, cs = trainer.phase1_collect(1, p_student=0.5)
+    assert "rma_targets" in traj and set(traj["rma_targets"].keys()) == {"z_cv", "z_mv", "z_edge"}
+    trainer.recent_ring.append(traj)
+    us = trainer.phase1_update(lr_now=5e-4)
+    assert math.isfinite(us["loss_pi"]) and math.isfinite(us["loss_rma"]) and us["loss_rma"] > 0.0
+    pol_delta = sum((trainer.policy.state_dict()[k] - v0).abs().sum().item() for k, v0 in pol_w0.items())
+    rma_delta = sum((trainer.rma_align_head.state_dict()[k] - v0).abs().sum().item() for k, v0 in rma_w0.items())
+    assert pol_delta > 0.0 and rma_delta > 0.0
+
+    # Run full Phase 1 (2 steps) -> Phase 2 AAC (1 step) via train()
+    trainer_full = M6Trainer(cfg_cli, ticket_sampler=p1_tkt, phase2_ticket_sampler=p2_tkt)
+    summary = trainer_full.train()
+    assert summary["completed_step"] == 3 and summary["phase"] == "phase2"
+    # Phase 2 MUST drop M6PrivTeacher, M6LatentAlignHead, and M6AuxPhysicsHeads!
+    assert trainer_full.phase1_teacher_net is None
+    assert trainer_full.rma_align_head is None
+    assert trainer_full.aux_heads is None
+    assert trainer_full.priv_critic is not None
+
+    # Verify exported deploy actor.pt is 100% pure-public and runs in AIOM6PublicController
+    pol_dep, _ = load_deploy_checkpoint(s_dir / "actor.pt", device="cpu")
+    assert isinstance(pol_dep, M6Policy)
+    ctl = AIOM6PublicController(pol_dep, device="cpu", units="normalized")
+    b_t, st_t, _ = build_batch_for_search_ticket(_tiny_linear_ticket(55, prehistory=0, batch_size=1), steps=4, device="cpu")
+    ctl.reset()
+    a_out = ctl.act(hflash_observe(b_t, st_t, 0, units="normalized"))
+    assert a_out.shape == (1, 5) and torch.isfinite(a_out).all()
+
+
+def test_route2_priv_teacher_art3_blind_gate_and_aac_explore_window(tmp_path: Path) -> None:
+    # Art. 3 blind gate: k_sim < 40 must have zero action label and action_mask == False on prior_mode='none'
+    t_cfg = M6PrivConfig(d_ch=64, d_edge=32, n_layers=1, n_heads=4, d_z=32, d_z_edge=16)
+    teacher = M6PrivTeacher(t_cfg).eval()
+    cfg_b = M6TrainConfig(
+        size="small", out_dir=str(tmp_path / "blind_rma"), seed=6401, device="cpu", bf16=False, grad_ckpt=False,
+        stage="phase1", phase1_teacher="priv_teacher", phase1_teacher_ckpt="in_memory", rma_align_coef=0.25, aux_coef=0.0,
+        phase1_iters=1, phase1_batch_size=2, episode_steps=12, updates_per_iter=1, update_micro_batch=2,
+        eval_every=0, full_eval_steps=(), save_every=0, env_workers=0,
+    )
+    # pre=36, episode_steps=12 -> k_sim in [36..47]: ticks 0..3 (<40) masked & zero; ticks 4..11 (>=40) unmasked
+    tr_b = M6Trainer(
+        cfg_b,
+        ticket_sampler=lambda i, _c: _tiny_linear_ticket(i, prehistory=36, prior_mode="none", batch_size=2),
+        phase1_teacher_policy=teacher,
+    )
+    traj, _ = tr_b.phase1_collect(1, p_student=0.0)
+    assert traj["oracle_a_can"][:, :4].abs().max().item() == 0.0
+    assert not bool(traj["action_mask"][:, :4].any().item())
+    assert bool(traj["action_mask"][:, 4:].any().item())
+
+    # AAC with phase2_explore_window > 0 works cleanly
+    cfg_ew = M6TrainConfig(
+        size="small", out_dir=str(tmp_path / "aac_ew"), seed=6402, device="cpu", bf16=False, grad_ckpt=False,
+        stage="phase2", phase1_iters=0, phase2_algo="aac", phase2_iters=1, phase2_groups=1,
+        phase2_batch_units=2, phase2_horizon=8, phase2_explore_window=4, phase2_prefix_choices=(0,),
+        phase2_critic_warmup=0, phase2_critic_epochs=1, phase2_critic_d=64, phase2_critic_layers=1,
+        phase2_ppo_epochs=1, eval_every=0, full_eval_steps=(), save_every=0, env_workers=0,
+    )
+    tr_ew = M6Trainer(cfg_ew, phase2_ticket_sampler=lambda i, _c: _tiny_linear_ticket(i, prehistory=0, batch_size=2))
+    roll, _ = tr_ew.phase2_collect_aac(0)
+    assert "stoch_mask" in roll and int(roll["stoch_mask"].sum().item()) == 2 * 4
+    us = tr_ew.phase2_update_aac(roll, 1e-4, p2_idx=0)
+    assert us["critic_warmup"] is False and math.isfinite(us["loss_ppo"]) and math.isfinite(us["value_loss"])
+
