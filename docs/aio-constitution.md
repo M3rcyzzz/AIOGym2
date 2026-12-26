@@ -69,6 +69,13 @@ This document codifies the non-negotiable north star, hard red lines, engineerin
    - **Native 250M Network & Training Design**: Design the core network (width, depth, channel/edge dimensions, Tensor-Core-friendly dense blocks, memory/activation budget, and `torch.compile` compatibility) and training pipeline (batch/micro-batching, BF16 + Muon/AdamW scaling, throughput optimization, and pre-24h checkpoint/resume) **natively for `~250M`** from day one.
    - **Local Workers (`guomao`, `baolong`) for Temporary Experiments Only**: Use `guomao` (RTX 5090) and `baolong` (RTX 4090) strictly for **temporary / ad-hoc experiments** (fast smoke tests, targeted short ablations, bug reproduction, and offline audits) — do not run standing parallel long-horizon mainline training on local machines (while continuing to enforce `guomao`'s `00:00–10:30 CST` quiet hours and `< 16 GB` VRAM rule).
 
+8. **Control-Output Pattern & Physical-Behavior Review Law (实验评审必看阀位/SP/MV 操作模式铁律)**:
+   - **Never Review Monotonous Score Curves Alone**: Reviewing any training run, ablation, or evaluation checkpoint MUST go beyond scalar `0–100` curves and loss tables to directly inspect the model's **per-tick physical control output patterns** on representative units across suites (known, blind, wired PID-SP vs direct actuator, faulted, calm/quiet, mechanistic nonlinear, and `1×1` SISO).
+   - **Inspect Valve, SP, and MV Physics Explicitly**:
+     - **Direct Valve / Actuator Moves**: Check for persistent DC-bias drift toward rails, bang-bang saturation, limit-cycle hunting/chattering, over-eager kick vs anticipatory lead on dead-time/RHP, and calm-plant restlessness (`quiet` drift).
+     - **Cascaded PID Setpoints (`outer_pi_sp`)**: Check whether SP trajectories respect inner-loop dynamics, readback delay/stale windows, and write-authority handoffs without fighting or winding up the inner regulator.
+     - **Multivariable Coordination & Fault Handling**: Check action sign correctness (including blind probing vs premature guessing), cooperative vs fighting MV pairs, slew-rate & headroom utilization, and clean reaction to frozen CVs, stuck MVs, or revoked authority.
+   - **Insight-Driven Iteration**: Root-cause regressions and design architectural, Hflash, or RL improvements directly from concrete physical operating pathologies observed in valve/SP/MV traces — never blindly tweak hyperparameters against aggregate curves.
 ---
 
 ## 4. Governance & Public Communication
