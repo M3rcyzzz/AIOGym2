@@ -32,6 +32,24 @@ function rowMean(t: ExamTable | undefined, key: string) {
   return vs.length ? vs.reduce((a, b) => a + b, 0) / vs.length : null
 }
 
+function pairedMeans(t: ExamTable | undefined, keyA: string, keyB: string) {
+  const rowA = t?.rows.find((r) => r.key === keyA)?.v || []
+  const rowB = t?.rows.find((r) => r.key === keyB)?.v || []
+  const n = Math.min(rowA.length, rowB.length)
+  const pairs: [number, number][] = []
+  for (let i = 0; i < n; i++) {
+    const a = parseScore(rowA[i])
+    const b = parseScore(rowB[i])
+    if (a != null && b != null) pairs.push([a, b])
+  }
+  if (!pairs.length) return { count: 0, a: null as number | null, b: null as number | null }
+  return {
+    count: pairs.length,
+    a: pairs.reduce((s, p) => s + p[0], 0) / pairs.length,
+    b: pairs.reduce((s, p) => s + p[1], 0) / pairs.length,
+  }
+}
+
 function findCol(t: ExamTable | undefined, needle: string) {
   if (!t) return -1
   return t.cols.findIndex(([en]) => en.toLowerCase().includes(needle))
@@ -47,7 +65,6 @@ function HeroScoreboard({ p, tr }: { p: Progress | null; tr: Tr }) {
   }
   const tables = p.tables || []
   const tMain = tables.find((t) => t.chart && !t.dots && !t.compare && t.cols.length >= 5)
-  const tLineage = tables.find((t) => !t.chart && t.rows.some((r) => r.name.toLowerCase().includes("unpaired")))
   const iInd = findCol(tMain, "industrial")
   const iShift = findCol(tMain, "drift") >= 0 ? findCol(tMain, "drift") : findCol(tMain, "shift")
 
@@ -56,23 +73,30 @@ function HeroScoreboard({ p, tr }: { p: Progress | null; tr: Tr }) {
   const shiftNet = iShift >= 0 ? rowVal(tMain, "net", iShift) : null
   const shiftMpc = iShift >= 0 ? rowVal(tMain, "dmc", iShift) : null
   const meanNet = rowMean(tMain, "net")
-  const meanMpc = rowMean(tMain, "dmc")
+  const paired = pairedMeans(tMain, "net", "dmc")
+  const nTracks = tMain?.cols.length ?? 0
 
-  const blindRow = tLineage?.rows.find((r) => /unpaired|blind/i.test(r.name))
-  const iPub = tLineage ? tLineage.cols.findIndex(([en]) => /public|m\.2\.30m/i.test(en)) : -1
-  const blindNet = blindRow && iPub >= 0 ? parseScore(blindRow.v[iPub]) : null
-
-  if (indNet == null && shiftNet == null && meanNet == null && blindNet == null) return null
+  if (indNet == null && shiftNet == null && meanNet == null && paired.a == null) return null
 
   return (
     <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
       {meanNet != null && (
         <Stat
           value={meanNet.toFixed(2)}
-          unit={meanMpc != null ? `vs ${meanMpc.toFixed(2)}` : undefined}
+          unit={tr("100% safe", "100% 安全")}
           label={tr(
-            "6/7 scored AIOGym Bench mean (vs. Static-model MPC)",
-            "6/7 可计分主赛道均分（对照静态模型 MPC）",
+            `${nTracks}-track AIOGym Bench v2 overall mean`,
+            `${nTracks} 赛道 AIOGym Bench v2 总均分`,
+          )}
+        />
+      )}
+      {paired.a != null && paired.b != null && (
+        <Stat
+          value={paired.a.toFixed(2)}
+          unit={`vs ${paired.b.toFixed(2)}`}
+          label={tr(
+            `Paired ${paired.count}-track mean (vs. Static-model MPC)`,
+            `${paired.count} 条同卷可比赛道均分（对照静态模型 MPC）`,
           )}
         />
       )}
@@ -93,16 +117,6 @@ function HeroScoreboard({ p, tr }: { p: Progress | null; tr: Tr }) {
           label={tr(
             `Permanent drift 12×5 (Static-model MPC ${shiftMpc?.toFixed(2) ?? "—"})`,
             `永久漂移 12×5（静态模型 MPC ${shiftMpc?.toFixed(2) ?? "—"}）`,
-          )}
-        />
-      )}
-      {blindNet != null && (
-        <Stat
-          value={blindNet.toFixed(2)}
-          unit={tr("100% safe", "100% 安全")}
-          label={tr(
-            "Blind control 12×5 · no pairing hints",
-            "隐藏配对盲控 12×5 · 无配对提示",
           )}
         />
       )}
@@ -140,15 +154,15 @@ export function App() {
           <dl className="grid gap-2 text-[13px] text-foreground/85 sm:grid-cols-3">
             <div className="rounded-[8px] border bg-card px-3 py-2">
               <dt className="font-semibold text-foreground">{tr("Research direction", "研究方向")}</dt>
-              <dd className="mt-0.5 text-muted-foreground">{tr("Universal pure-neural APC: one shared network across plant sizes (4×2 to 48×20) outputting bounded joint MV moves directly.", "通用纯神经先进过程控制（APC）：一套共享权重跨规模适配 4×2 至 48×20 装置，直接输出限幅操纵量增量。")}</dd>
+              <dd className="mt-0.5 text-muted-foreground">{tr("Universal pure-neural APC: one shared network across plant sizes (1×1 to 48×20) outputting bounded joint MV moves directly.", "通用纯神经先进过程控制（APC）：一套共享权重跨规模适配 1×1 至 48×20 装置，直接输出限幅操纵量增量。")}</dd>
             </div>
             <div className="rounded-[8px] border bg-card px-3 py-2">
               <dt className="font-semibold text-foreground">{tr("Public release · AIO M.2.30M.OmniPlan", "公开模型 · AIO M.2.30M.OmniPlan")}</dt>
-              <dd className="mt-0.5 text-muted-foreground">{tr("30.4M pure-neural checkpoint (no online solver at deploy), 100% safe across all 8 official benchmark tracks.", "3040 万参数纯神经权重（部署态无在线求解器），在全部 8 条正式基准赛道保持 100% 安全。")}</dd>
+              <dd className="mt-0.5 text-muted-foreground">{tr("30.4M pure-neural checkpoint (no online solver at deploy), 100% safe across all 11 official AIOGym Bench v2 tracks and 14 held-out mechanistic plants.", "3040 万参数纯神经权重（部署态无在线求解器），在全部 11 条正式 AIOGym Bench v2 赛道与 14 套留出机理装置均保持 100% 安全。")}</dd>
             </div>
             <div className="rounded-[8px] border bg-card px-3 py-2">
               <dt className="font-semibold text-foreground">{tr("Benchmark & separation", "跑分标准与隔离")}</dt>
-              <dd className="mt-0.5 text-muted-foreground">{tr("Official 720-step AIOGym Bench sets 0 = Hold and 100 = causal oracle MPC. Development checks stay strictly separate from frozen benchmarks.", "正式 720 步 AIOGym Bench 以 0 = 不动基准、100 = 因果 oracle MPC 计分；内部开发验证与冻结基准严格隔离。")}</dd>
+              <dd className="mt-0.5 text-muted-foreground">{tr("Official 11-track AIOGym Bench v2 sets 0 = Hold and 100 = causal oracle MPC (bounded [−100, +120]). Development checks stay strictly separate from frozen benchmarks.", "正式 11 赛道 AIOGym Bench v2 以 0 = 不动基准、100 = 因果 oracle MPC 计分（单台有界 [−100, +120]）；内部开发验证与冻结基准严格隔离。")}</dd>
             </div>
           </dl>
 

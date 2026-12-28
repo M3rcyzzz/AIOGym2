@@ -23,7 +23,7 @@ const COLOUR: Record<string, string> = {
   neon: "var(--chart-4)",
   pi: "var(--fx-black-2)",
 }
-const num = (s: string) => { const t = s.trim().replace(/^−/, "-"); if (!t) return null; const v = Number(t); return Number.isFinite(v) ? v : null }
+const num = (s: string | undefined | null) => { const t = (s ?? "").trim().replace(/^−/, "-"); if (!t) return null; const v = Number(t); return Number.isFinite(v) ? v : null }
 
 function Mark({ k, size = 12 }: { k: string; size?: number }) {
   const s = size, h = s / 2
@@ -188,6 +188,7 @@ function Bars({ t }: { t: ExamTable }) {
   const { tr, pick } = useLang()
   const note = brief(pick(t, "note"))
   const allVals = t.rows.flatMap((r) => r.v.map(num)).filter((v): v is number => v != null)
+  const hasMissing = t.rows.some((r) => t.cols.some((_, j) => num(r.v[j]) == null))
   const minV = allVals.length ? Math.min(0, ...allVals) : 0
   const hasNeg = minV < 0
   const lo = hasNeg ? Math.min(-50, Math.floor(minV / 10) * 10) : 0
@@ -214,39 +215,66 @@ function Bars({ t }: { t: ExamTable }) {
             {tr("Negative (< 0 = worse than Hold)", "负分（< 0 逊于不动基准）")}
           </li>
         )}
+        {hasMissing && (
+          <li className="flex items-center gap-1.5">
+            <i className="inline-block h-2.5 w-3.5 rounded-[2px] border border-dashed border-[var(--fx-black-2)] bg-[var(--surface)]/50" />
+            {tr("— : blind / unpaired track (no known model for Static-model MPC)", "—：盲控/未配对赛道（静态模型 MPC 缺少已知模型）")}
+          </li>
+        )}
       </ul>
-      <div className={cn("mt-3 grid gap-4", t.cols.length === 2 && "md:grid-cols-2", (t.cols.length === 3 || t.cols.length === 6) && "md:grid-cols-3", (t.cols.length === 4 || (t.cols.length >= 5 && t.cols.length !== 6)) && "md:grid-cols-2 lg:grid-cols-4")}>
-        {t.cols.map((c, j) => (
-          <div key={j}>
-            <p className="mb-1.5 text-[13px] font-medium">{tr(c[0], c[1])}</p>
-            <div className="flex flex-col gap-1.5">
-              {t.rows.map((r) => {
-                const v = num(r.v[j])
-                const neg = v != null && v < 0
-                const leftPct = v == null ? zeroPct : neg ? ((Math.max(lo, v) - lo) / span) * 100 : zeroPct
-                const widthPct = v == null ? 0 : neg ? zeroPct - leftPct : ((Math.min(hi, v) - 0) / span) * 100
-                return (
-                  <div key={r.key ?? r.name} className="flex items-center gap-2" title={`${pick(r, "name")}: ${r.v[j]}`}>
-                    <div className="relative h-5 flex-1 rounded-[3px] bg-[var(--surface)]">
-                      {hasNeg && <span className="absolute inset-y-0 z-10 border-l border-dashed border-[var(--fx-black-4)]" style={{ left: `${zeroPct}%` }} />}
-                      {v != null && (
-                        <div
-                          className="absolute inset-y-0 rounded-[3px]"
-                          style={{
-                            left: `${leftPct}%`,
-                            width: `${Math.max(1.5, widthPct)}%`,
-                            background: neg ? "var(--alarm)" : (COLOUR[r.key ?? ""] ?? "var(--fx-black-2)"),
-                          }}
-                        />
-                      )}
+      <div
+        className={cn(
+          "mt-3 grid gap-4",
+          t.cols.length === 2 && "md:grid-cols-2",
+          (t.cols.length === 3 || t.cols.length === 6 || t.cols.length >= 9) && "sm:grid-cols-2 lg:grid-cols-3",
+          (t.cols.length === 4 || (t.cols.length >= 5 && t.cols.length !== 6 && t.cols.length < 9)) && "md:grid-cols-2 lg:grid-cols-4",
+        )}
+      >
+        {t.cols.map((c, j) => {
+          const meta = t.col_meta?.[j]
+          return (
+            <div key={j}>
+              <div className="mb-1.5 flex items-baseline justify-between gap-2">
+                <p className="text-[13px] font-medium">{tr(c[0], c[1])}</p>
+                {meta?.sub && <span className="shrink-0 text-[11.5px] text-muted-foreground">{tr(meta.sub, meta.sub_zh ?? meta.sub)}</span>}
+              </div>
+              <div className="flex flex-col gap-1.5">
+                {t.rows.map((r) => {
+                  const raw = r.v[j] ?? "—"
+                  const v = num(raw)
+                  const neg = v != null && v < 0
+                  const leftPct = v == null ? zeroPct : neg ? ((Math.max(lo, v) - lo) / span) * 100 : zeroPct
+                  const widthPct = v == null ? 0 : neg ? zeroPct - leftPct : ((Math.min(hi, v) - 0) / span) * 100
+                  const rowTitle = v == null
+                    ? `${pick(r, "name")}: — (${tr("requires known plant model", "需要已知装置模型")})`
+                    : `${pick(r, "name")}: ${raw}`
+                  return (
+                    <div key={r.key ?? r.name} className="flex items-center gap-2" title={rowTitle}>
+                      <div className={cn("relative h-5 flex-1 rounded-[3px]", v == null ? "border border-dashed border-[var(--fx-black-1)] bg-[var(--surface)]/50" : "bg-[var(--surface)]")}>
+                        {hasNeg && <span className="absolute inset-y-0 z-10 border-l border-dashed border-[var(--fx-black-4)]" style={{ left: `${zeroPct}%` }} />}
+                        {v != null ? (
+                          <div
+                            className="absolute inset-y-0 rounded-[3px]"
+                            style={{
+                              left: `${leftPct}%`,
+                              width: `${Math.max(1.5, widthPct)}%`,
+                              background: neg ? "var(--alarm)" : (COLOUR[r.key ?? ""] ?? "var(--fx-black-2)"),
+                            }}
+                          />
+                        ) : (
+                          <span className="absolute inset-0 flex items-center justify-center text-[11px] text-muted-foreground/80">
+                            {tr("blind / model-free", "盲控 / 无已知模型")}
+                          </span>
+                        )}
+                      </div>
+                      <span className={cn("num w-14 shrink-0 text-right text-sm", neg && "font-medium text-alarm", v == null && "text-muted-foreground")}>{raw}</span>
                     </div>
-                    <span className={cn("num w-14 shrink-0 text-right text-sm", neg && "font-medium text-alarm")}>{r.v[j]}</span>
-                  </div>
-                )
-              })}
+                  )
+                })}
+              </div>
             </div>
-          </div>
-        ))}
+          )
+        })}
       </div>
     </figure>
   )
@@ -432,6 +460,7 @@ function Curve({ c }: { c: ScoreCurve }) {
 function Table({ t }: { t: ExamTable }) {
   const { tr, pick, lang } = useLang()
   const note = brief(pick(t, "note"))
+  const isSummaryDiagCol = (j: number) => t.group === "summary" && j === t.cols.length - 1
   return (
     <div className="rounded-[10px] border bg-card px-4 py-3">
       <h4 className="text-sm font-semibold">{pick(t, "title")}</h4>
@@ -441,16 +470,39 @@ function Table({ t }: { t: ExamTable }) {
           <thead>
             <tr className="text-left text-[13px] text-muted-foreground">
               <th className="py-1.5 pr-2 font-medium">{t.rowhead ? pick(t, "rowhead") : tr("Controller", "控制器")}</th>
-              {t.cols.map((c, j) => <th key={j} className="num px-1 py-1.5 text-right font-medium">{tr(c[0], c[1])}</th>)}
+              {t.cols.map((c, j) => (
+                <th
+                  key={j}
+                  className={cn(
+                    "py-1.5 font-medium",
+                    isSummaryDiagCol(j) ? "pl-3 text-left" : "num px-1 text-right",
+                  )}
+                >
+                  {tr(c[0], c[1])}
+                </th>
+              ))}
             </tr>
           </thead>
           <tbody>
             {t.rows.map((r, i) => {
               const cells = lang === "zh" && r.v_zh ? r.v_zh : r.v
+              const isHeadline = t.group === "summary" && i === 0
               return (
-                <tr key={i} className="border-t align-top">
+                <tr key={i} className={cn("border-t align-top", isHeadline && "bg-[var(--surface)]/60 font-medium")}>
                   <td className="py-1.5 pr-2">{pick(r, "name")}</td>
-                  {cells.map((x, j) => <td key={j} className="num px-1 py-1.5 text-right whitespace-nowrap">{x}</td>)}
+                  {cells.map((x, j) => (
+                    <td
+                      key={j}
+                      className={cn(
+                        "py-1.5",
+                        isSummaryDiagCol(j)
+                          ? "pl-3 text-left text-[13px] font-normal text-muted-foreground"
+                          : "num px-1 text-right whitespace-nowrap",
+                      )}
+                    >
+                      {x}
+                    </td>
+                  ))}
                 </tr>
               )
             })}
@@ -496,9 +548,9 @@ export function Exam({ p }: { p: Progress | null }) {
         {(hasMech || hasLineage) && (
           <Tabs defaultValue={hasLineage ? "lineage" : "mech"} className="w-full">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 className="text-base font-semibold">{tr("Full 8-track summary & mechanistic plants", "8 赛道完整跑分与机理装置明细")}</h3>
+              <h3 className="text-base font-semibold">{tr("Full 11-track summary & mechanistic plants", "11 赛道完整跑分与机理装置明细")}</h3>
               <TabsList className="no-scrollbar max-w-full overflow-x-auto">
-                {hasLineage && <TabsTrigger value="lineage">{tr("Full 8-track table & validation curve", "8 赛道明细表与验证曲线")}</TabsTrigger>}
+                {hasLineage && <TabsTrigger value="lineage">{tr("Full 11-track table & validation curve", "11 赛道明细表与验证曲线")}</TabsTrigger>}
                 {hasMech && <TabsTrigger value="mech">{tr("Mechanistic plants (6 scored + 14 mean loss)", "机理装置明细（6 套计分 + 14 套平均损失）")}</TabsTrigger>}
               </TabsList>
             </div>

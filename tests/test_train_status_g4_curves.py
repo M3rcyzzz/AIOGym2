@@ -460,9 +460,9 @@ def test_research_site_live_curves_bilingual_and_dist_integrity():
 
     curves_src = (src_dir / "sections" / "TrainCurves.tsx").read_text(encoding="utf-8")
     bars_src = (src_dir / "sections" / "TrainBars.tsx").read_text(encoding="utf-8")
-    # Neutral development-validation distinction from frozen 8-track bench
-    assert "frozen 8-track AIOGym Bench" in curves_src
-    assert "冻结 8 赛道 AIOGym Bench" in curves_src
+    # Neutral development-validation distinction from frozen 11-track bench v2
+    assert "frozen 11-track AIOGym Bench v2" in curves_src
+    assert "冻结 11 赛道 AIOGym Bench v2" in curves_src
     # Supports both screen and full_720 scopes with default full_720, synchronous baselines, & honest empty state
     assert "full_720" in curves_src and "Awaiting first validation checkpoint" in curves_src
     assert 'React.useState<EvalExamScope>("full_720")' in curves_src

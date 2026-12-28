@@ -45,7 +45,7 @@ function NetworkSvg() {
             {tr("Deployed Runtime · One Pure-Neural Policy", "部署运行态 · 单一纯神经网络（无求解器与搜索）")}
           </text>
           <text x="996" y="34" textAnchor="end" fontSize="12" fill="var(--fx-black-4)">
-            {tr("Shared weights · any plant size (4×2 to 48×20)", "共享权重 · 适配任意规模（4×2 至 48×20）")}
+            {tr("Shared weights · any plant size (1×1 to 48×20)", "共享权重 · 适配任意规模（1×1 至 48×20）")}
           </text>
 
           <rect x="22" y="64" width="186" height="84" rx="7" fill="var(--surface)" stroke="var(--border)" strokeWidth="1.4" />
@@ -263,7 +263,7 @@ function TrainingSvg() {
             {tr("Training plant pool", "训练装置池")}
           </text>
           <text x="348" y="140" fontSize="12" fill="var(--fx-black)">
-            {tr("• 14 generated families + 60 regimes (4×2–48×20)", "• 14 类生成装置 + 60 组合工况（4×2 至 48×20）")}
+            {tr("• 14 generated families + 60 regimes (1×1–48×20)", "• 14 类生成装置 + 60 组合工况（1×1 至 48×20）")}
           </text>
           <text x="348" y="158" fontSize="12" fill="var(--fx-black-4)">
             {tr("  load shocks, 128-step dead time, faults", "  突发负荷冲击、128 步纯滞后与设备故障")}
@@ -283,7 +283,7 @@ function TrainingSvg() {
             {tr("1. Internal dev suites (0–100 score & safety %)", "1. 内部开发验证集（0–100 得分与安全率）")}
           </text>
           <text x="348" y="264" fontSize="12" fill="var(--fx-black-4)">
-            {tr("2. Frozen 8-track AIOGym Bench (20 mech plants)", "2. 冻结 8 赛道 AIOGym Bench（含 20 套机理）")}
+            {tr("2. Frozen 11-track AIOGym Bench v2 (20 mech)", "2. 冻结 11 赛道 AIOGym Bench v2（20 套机理）")}
           </text>
           <text x="348" y="282" fontSize="12" fill="var(--chart-1)" fontWeight="600">
             {tr("3. Independent 900-step blind test (SciPy ODE)", "3. 独立 900 步盲测（外部 SciPy ODE 与大拓扑）")}
@@ -353,7 +353,7 @@ function TrainingSvg() {
             {tr("Aligned 720-step Full DEV checks at each stage handoff (0–100 score)", "各阶段衔接点对齐执行 720 步完整开发集核验（0–100 得分）")}
           </text>
           <text x="271" y="440" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("Frozen 8-track AIOGym Bench is run only after training completes", "仅在训练达标后才执行冻结 8 赛道 AIOGym Bench 正式跑分")}
+            {tr("Frozen 11-track AIOGym Bench v2 is run only after training completes", "仅在训练达标后才执行冻结 11 赛道 AIOGym Bench v2 正式跑分")}
           </text>
 
           <line x1="126" y1="356" x2="126" y2="258" stroke="var(--chart-2)" strokeWidth="2.1" strokeDasharray="6 4" markerEnd="url(#t-orange)" />
@@ -372,8 +372,8 @@ const NET_NOTES: { h: Item; t: Item }[] = [
   {
     h: ["One weight set across plant sizes", "一套权重适配任意规模"],
     t: [
-      "Shared per-channel encoders and variable-size pair reasoning let one network control 4×2, 12×5, 24×10, and 48×20 plants without retraining.",
-      "共享通道编码器与可变规模配对推理使同一套权重无需重训即可直接控制 4×2、12×5、24×10 与 48×20 装置。",
+      "Shared per-channel encoders and variable-size pair reasoning let one network control 1×1, 4×2, 12×5, 24×10, and 48×20 plants without retraining.",
+      "共享通道编码器与可变规模配对推理使同一套权重无需重训即可直接控制 1×1、4×2、12×5、24×10 与 48×20 装置。",
     ],
   },
   {
