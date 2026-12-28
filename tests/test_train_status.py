@@ -832,6 +832,10 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
     ):
         assert zh_expected in summary_zh_cells
 
+    # Summary table must never be misclassified as mech tab even when title mentions held-out plants
+    exam_src = (repo_root / "monitoring" / "research-site" / "src" / "sections" / "Exam.tsx").read_text(encoding="utf-8")
+    assert 't.group !== "summary" && t.title.toLowerCase().includes("held-out")' in exam_src
+
     # Section 02 architecture diagram reflects active AIO M.6 (250M) and drops stale M.5 sub-label
     diagram_src = diagram_path.read_text(encoding="utf-8")
     assert "M.2 (30.4M public) · M.6 (250M active)" in diagram_src
