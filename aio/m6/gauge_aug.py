@@ -3,9 +3,9 @@
 Teaches a single pure-neural policy (with ZERO new deploy knobs) to separate:
   1. Site-configuration / coordinate-gauge changes on the SAME physical plant:
        - Transform A (CV side): display-span scaling `cv_band' = k_band * cv_band`
-         (`k_band in [0.5, 4.0]`) keeping physical `cv_tol`, bounds, target, and PV identical.
+         (`k_band in [0.4, 5.0]`) keeping physical `cv_tol`, bounds, target, and PV identical.
        - Transform B (MV side): miscalibrated nominal slew ruler `mv_slew_nom' = k_slew * mv_slew_nom`
-         (`k_slew in [0.25, 4.0]`) keeping real physical `[mv_lo, mv_hi]`, true physical actuator
+         (`k_slew in [0.20, 6.0]`) keeping real physical `[mv_lo, mv_hi]`, true physical actuator
          rate limits, plant dynamics, and actual physical moves `du_phys` identical.
   2. Real physical plant changes revealed through command vs achieved readback history.
 
@@ -31,8 +31,8 @@ import numpy as np
 import torch
 
 DEFAULT_GAUGE_AUG_PROB: float = 0.35
-DEFAULT_CV_BAND_SCALE_RANGE: tuple[float, float] = (0.5, 4.0)
-DEFAULT_MV_SLEW_SCALE_RANGE: tuple[float, float] = (0.25, 4.0)
+DEFAULT_CV_BAND_SCALE_RANGE: tuple[float, float] = (0.4, 5.0)
+DEFAULT_MV_SLEW_SCALE_RANGE: tuple[float, float] = (0.20, 6.0)
 
 
 @dataclass(frozen=True)

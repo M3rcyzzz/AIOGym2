@@ -30,7 +30,9 @@ from aio.m4.m5_controller import compute_public_write_auth_and_clip
 from aio.m5_search.engine import SearchTicket
 from aio.m6 import AIOM6PublicController, M6Config, M6Policy, extract_m6_step_features
 from aio.m6.gauge_aug import (
+    DEFAULT_CV_BAND_SCALE_RANGE,
     DEFAULT_GAUGE_AUG_PROB,
+    DEFAULT_MV_SLEW_SCALE_RANGE,
     apply_affine_unit_transform,
     apply_gauge_to_obs,
     gauge_action_to_sim,
@@ -317,6 +319,8 @@ def test_transform_b_honest_act_slip_on_rate_cap_overcommand_and_mv_du_cmd() -> 
 # 4. Trainer Integration: Bit-Exact Backward Compatibility & Opt-In Gauge Aug
 # ==============================================================================
 def test_m6_trainer_cli_defaults_and_bit_exact_backward_compat(tmp_path: Path) -> None:
+    assert DEFAULT_CV_BAND_SCALE_RANGE == (0.4, 5.0)
+    assert DEFAULT_MV_SLEW_SCALE_RANGE == (0.20, 6.0)
     ap = build_arg_parser()
     cfg_def = build_m6_train_config_from_args(ap.parse_args(["--out", str(tmp_path / "def")]))
     assert cfg_def.gauge_invariance_aug is False
