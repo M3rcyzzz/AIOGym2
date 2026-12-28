@@ -91,6 +91,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--recent-ring-size", type=int, default=12)
     ap.add_argument("--aux-coef", type=float, default=None)
     ap.add_argument("--oracle-replan-every", type=int, default=2)
+    ap.add_argument("--oracle-replan-every-stu", type=int, default=1)
+    ap.add_argument("--oracle-stu-dev-tol", type=float, default=0.35)
     ap.add_argument("--oracle-horizon", type=int, default=80)
     ap.add_argument("--wired-closed-loop-aux", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--wired-closed-loop-oracle", action=argparse.BooleanOptionalAction, default=False)
@@ -193,6 +195,7 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         update_micro_batch=int(args.update_micro_batch), update_micro_batch_24=int(args.update_micro_batch_24),
         update_micro_batch_48=int(args.update_micro_batch_48), recent_ring_size=int(args.recent_ring_size),
         aux_coef=float(_pick(args.aux_coef, 0.20, 0.20, flagship=fl)), oracle_replan_every=int(args.oracle_replan_every),
+        oracle_replan_every_stu=int(args.oracle_replan_every_stu), oracle_stu_dev_tol=float(args.oracle_stu_dev_tol),
         oracle_horizon=int(args.oracle_horizon), wired_closed_loop_aux=bool(args.wired_closed_loop_aux),
         wired_closed_loop_oracle=bool(args.wired_closed_loop_oracle), use_work_order=bool(args.use_work_order),
         use_mother_graph=bool(args.use_mother_graph), include_siso=bool(args.include_siso),

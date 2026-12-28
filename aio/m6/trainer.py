@@ -142,6 +142,8 @@ class M6TrainConfig:
     recent_ring_size: int = 12
     aux_coef: float = 0.20
     oracle_replan_every: int = 2
+    oracle_replan_every_stu: int = 1
+    oracle_stu_dev_tol: float = 0.35
     oracle_horizon: int = 80
     wired_closed_loop_aux: bool = True
     wired_closed_loop_oracle: bool = False
@@ -283,6 +285,10 @@ class M6TrainConfig:
         self.gauge_invariance_aug = bool(self.gauge_invariance_aug)
         if not (math.isfinite(float(self.gauge_aug_prob)) and 0.0 <= float(self.gauge_aug_prob) <= 1.0):
             raise ValueError(f"gauge_aug_prob must be in [0.0, 1.0], got {self.gauge_aug_prob}")
+        self.oracle_replan_every = max(1, int(self.oracle_replan_every))
+        self.oracle_replan_every_stu = max(1, int(self.oracle_replan_every_stu))
+        if not (math.isfinite(float(self.oracle_stu_dev_tol)) and float(self.oracle_stu_dev_tol) >= 0.0):
+            raise ValueError(f"oracle_stu_dev_tol must be finite and >= 0, got {self.oracle_stu_dev_tol}")
         self.wired_closed_loop_aux = bool(self.wired_closed_loop_aux)
         self.wired_closed_loop_oracle = bool(self.wired_closed_loop_oracle)
         self.full_eval_steps = tuple(sorted({int(s) for s in self.full_eval_steps if int(s) > 0}))
@@ -1100,12 +1106,31 @@ class M6Trainer:
                 teacher_ctl.reset()
                 teacher_ctl._units = "normalized"
         elif use_oracle:
-            replan_eff = 1 if need_stu else int(cfg.oracle_replan_every)
+            stu_replan = max(1, int(cfg.oracle_replan_every_stu))
+            orc_replan = max(1, int(cfg.oracle_replan_every))
+            replan_eff = stu_replan if (need_stu and not has_orc) else orc_replan
             oracle = AdaptiveCausalOracleM2(
                 horizon=int(cfg.oracle_horizon), replan_every=replan_eff, fast_linear_kernels=True,
                 wired_closed_loop=bool(cfg.wired_closed_loop_oracle),
             )
             oracle.reset(batch)
+            if need_stu and has_orc:
+                r_vec = torch.where(
+                    is_stu_u.to(sim_dev),
+                    torch.full((B,), stu_replan, dtype=torch.long, device=sim_dev),
+                    torch.full((B,), orc_replan, dtype=torch.long, device=sim_dev),
+                )
+                oracle.set_replan_schedule(
+                    r_vec,
+                    student_mask=is_stu_u.to(sim_dev),
+                    stu_dev_replan_tol=(float(cfg.oracle_stu_dev_tol) if stu_replan > 1 else 0.0),
+                )
+            elif need_stu and stu_replan > 1 and float(cfg.oracle_stu_dev_tol) > 0.0:
+                oracle.set_replan_schedule(
+                    torch.full((B,), stu_replan, dtype=torch.long, device=sim_dev),
+                    student_mask=is_stu_u.to(sim_dev),
+                    stu_dev_replan_tol=float(cfg.oracle_stu_dev_tol),
+                )
         if need_aux and oracle is None:
             aux_oracle = AdaptiveCausalOracleM2(
                 horizon=128, replan_every=999999, fast_linear_kernels=True,

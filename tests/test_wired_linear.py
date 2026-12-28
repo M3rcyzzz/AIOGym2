@@ -1,24 +1,39 @@
 """Rigorous verification tests for Cascade Actual-Write-Point Closed-Loop Volterra Linearizer & Per-Port Trust Gate."""
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 import torch
 
-from aio.m2_env import AdaptiveCausalOracleM2, _slice_sim_state_m2
+from aio.m2_env import (
+    AdaptiveCausalOracleM2,
+    _BlockDiagonalDMCSolver,
+    _fast_dmc_solve,
+    _find_bipartite_components,
+    _make_dmc_solver,
+    _slice_sim_state_m2,
+    _update_dmc_solver_rows,
+)
 from aio.m4.dev_diag_720 import build_dev_diag_batch
 from aio.m4.m5_controller import compute_public_write_auth_and_clip
-from aio.m5_search.engine import SearchTicket
+from aio.m5_search.engine import SearchTicket, build_batch_for_search_ticket, sample_search_ticket
 from aio.m6.trainer import M6TrainConfig, M6Trainer
-from aio.wired_linear import compute_wired_port_trust_mask, linearize_wired_closed_loop_volterra
-from hflash.control.dmc import _permute_mv, step_responses
+from aio.wired_linear import (
+    calm_free_response_wired_linear,
+    compute_wired_port_trust_mask,
+    linearize_wired_closed_loop_volterra,
+)
+from hflash.control.dmc import DMCSolver, _permute_mv, step_responses
+from hflash.control.oracle import _calm_free_response_exact_steps
 from hflash.core.step import observe, reset, step, step_pure
 from hflash.core.types import CapSpec, FAULT_SLEW_DEGRADE, FAULT_STICK, FaultSpec, L_FAIL
 from hflash.plants import prior as PR
 from hflash.wiring import (
     ChannelWiringSpec,
+    ZERO_DELTA_HOLD_LAST_SENT,
     compile_wiring_recipe,
     init_wiring_state,
 )
@@ -424,3 +439,181 @@ def test_m6_trainer_wired_closed_loop_aux_and_oracle_flags(tmp_path: Path, monke
     tr_ora.recent_ring.append(traj_r)
     us_r = tr_ora.phase1_update(lr_now=1e-4)
     assert us_r["loss_total"] > 0.0 and torch.isfinite(torch.tensor(us_r["loss_total"]))
+
+
+def test_calm_free_response_wired_linear_exact_parity() -> None:
+    """`calm_free_response_wired_linear` matches `_calm_free_response_exact_steps` across FP64/FP32, in-flight queues, curve kinds, and ZERO_DELTA_HOLD_LAST_SENT fallback."""
+    # 1. Smooth linear wired batch with active non-grouped in-flight packets (FP64 & FP32)
+    for dtype, tol in ((torch.float64, 1e-12), (torch.float32, 1e-4)):
+        wb, st = _make_smooth_linear_wired_batch(dtype=dtype, permute_slots=True, delay_outer=(1, 2), delay_direct=1)
+        st_cur = st.clone()
+        for k in range(3):
+            a = torch.tensor([[0.15, -0.10, 0.12], [-0.08, 0.14, -0.11]], dtype=dtype)
+            st_cur, _ = step_pure(wb, st_cur, a, k, guard_mode="fixed", calm=False, unpermute=False)
+        assert bool(st_cur.wiring_state.in_flight.valid.any().item()), "Expected active in-flight packets for inline flush test"
+        fz = wb.freeze_at(3)
+        y_ex = _calm_free_response_exact_steps(fz, st_cur, 3, 40)
+        y_fa = calm_free_response_wired_linear(fz, st_cur, 3, 40)
+        err = float((y_ex - y_fa).abs().max().item())
+        assert err < tol, f"dtype={dtype}: calm_free_response_wired_linear err={err:.3e} >= tol={tol}"
+
+        # Per-row fallback when ZERO_DELTA_HOLD_LAST_SENT has last_sent_target != effective target on unit 0 only
+        wb_zdp = wb.select_units([0, 1])
+        wb_zdp.wiring_spec.zero_delta_policy_id[:, 0] = ZERO_DELTA_HOLD_LAST_SENT
+        st_zdp = st_cur.clone()
+        st_zdp.wiring_state.last_sent_target[0, 0] = st_zdp.wiring_state.effective_sp[0, 0] + 0.25
+        fz_zdp = wb_zdp.freeze_at(3)
+        y_ex_z = _calm_free_response_exact_steps(fz_zdp, st_zdp, 3, 24)
+        y_fa_z = calm_free_response_wired_linear(fz_zdp, st_zdp, 3, 24)
+        err_z = float((y_ex_z - y_fa_z).abs().max().item())
+        assert err_z < tol, f"dtype={dtype} ZDP partial fallback err={err_z:.3e} >= tol={tol}"
+
+    # 2. Wired independent_stitch batch covering all 4 curve_kinds {0,1,2,3}, stiction, warp, and outer_pi_sp
+    cfg = M6TrainConfig(size="flagship", out_dir="/tmp/m6_test_calm", seed=6101, device="cpu", phase1_teacher="oracle", wired_closed_loop_oracle=True)
+    t11_wo = replace(sample_search_ticket(11, cfg.to_phase1_ticket_config()), use_work_order=True)
+    b_st, st_st, _ = build_batch_for_search_ticket(t11_wo, steps=48, device="cpu")
+    b6 = b_st.select_units(list(range(6)))
+    st6 = st_st.select_units(list(range(6)))
+    g = torch.Generator().manual_seed(1234)
+    for k in range(4):
+        a = 0.08 * torch.randn((b6.n, b6.nmv), generator=g, dtype=b6.dtype)
+        st6, _ = step(b6, st6, a, k, guard_mode="adaptive_fast", calm=False, unpermute=True)
+    fz6 = b6.freeze_at(4)
+    y_ex6 = _calm_free_response_exact_steps(fz6, st6, 4, 32)
+    y_fa6 = calm_free_response_wired_linear(fz6, st6, 4, 32)
+    err6 = float((y_ex6 - y_fa6).abs().max().item())
+    assert err6 < 1e-4, f"stitch_24x24 wired calm parity err={err6:.3e} >= 1e-4"
+
+
+def test_block_diagonal_and_fast_dmc_solver_parity() -> None:
+    """`_BlockDiagonalDMCSolver` + `_fast_dmc_solve` + partial-row `_update_dmc_solver_rows` match dense `DMCSolver` including Huber linear-tail zones."""
+    torch.manual_seed(4242)
+    B, P, C, M = 4, 48, 6, 5
+    # Construct exact 2-component block-diagonal step response: block 0 = CVs [0,1,2] x MVs [0,1], block 1 = CVs [3,4,5] x MVs [2,3,4]
+    S = torch.zeros((B, P + 1, C, M), dtype=torch.float64)
+    t_ax = torch.linspace(0.0, 1.0, P + 1, dtype=torch.float64)[None, :, None, None]
+    G0 = torch.randn((B, 3, 2), dtype=torch.float64) * 0.8 + 0.5
+    G1 = torch.randn((B, 3, 3), dtype=torch.float64) * 0.7 - 0.3
+    S[:, :, 0:3, 0:2] = (1.0 - torch.exp(-3.0 * t_ax)) * G0[:, None, :, :]
+    S[:, :, 3:6, 2:5] = (1.0 - torch.exp(-2.5 * t_ax)) * G1[:, None, :, :]
+
+    comps = _find_bipartite_components(S)
+    assert comps == [([0, 1, 2], [0, 1]), ([3, 4, 5], [2, 3, 4])]
+
+    # Same move grid MT across [36, 48, 40, 48], but different zone-lag counts nz(36) < nz(48)!
+    hvec = torch.tensor([36, 48, 40, 48], dtype=torch.long)
+    integ = torch.zeros((B, C), dtype=torch.bool)
+    zwr = torch.full((B, C), 4.0, dtype=torch.float64)
+    ms = torch.full((B,), 0.45, dtype=torch.float64)
+
+    slv_dense = DMCSolver(
+        S, horizon=P, horizon_vec=hvec, move_suppression=ms, zone_backoff=0.2,
+        use_steady_layer=True, integ=integ, zone_weight_ratio=zwr, fast_cuda_f32=False,
+    )
+    slv_blk = _make_dmc_solver(
+        S, horizon=P, horizon_vec=hvec, move_suppression=ms, zone_backoff=0.2,
+        use_steady_layer=True, integ=integ, zone_weight_ratio=zwr, fast_cuda_f32=False, decompose_blocks=True,
+    )
+    assert isinstance(slv_blk, _BlockDiagonalDMCSolver)
+
+    # Mix of tracked CVs and deep-violation Huber linear-tail zone CVs (|z_viol| >> huber)
+    yf = torch.randn((B, P, C), dtype=torch.float64) * 0.5
+    yf[:, :, 2] += 12.0   # severe upper zone violation -> linear Huber tail
+    yf[:, :, 5] -= 10.0   # severe lower zone violation -> linear Huber tail
+    y_tgt = torch.zeros((B, C), dtype=torch.float64)
+    trk = torch.tensor([[True, True, False, True, True, False]] * B)
+    zon = ~trk
+    pri = torch.ones((B, C), dtype=torch.float64)
+    cm = torch.ones((B, C), dtype=torch.float64)
+    z_lo = torch.full((B, C), -1.0, dtype=torch.float64)
+    z_hi = torch.full((B, C), 1.0, dtype=torch.float64)
+    u_lo = torch.full((B, M), -4.0, dtype=torch.float64)
+    u_hi = torch.full((B, M), 4.0, dtype=torch.float64)
+    mm = torch.ones((B, M), dtype=torch.float64)
+
+    a_ref = slv_dense.solve(
+        yf, y_target=y_tgt, cv_is_tracked=trk, cv_is_zone=zon, cv_priority=pri,
+        cv_mask=cm, z_lo=z_lo, z_hi=z_hi, u_lo_rel=u_lo, u_hi_rel=u_hi, mv_mask=mm, full_plan=False,
+    )
+    a_fast_dense = _fast_dmc_solve(
+        slv_dense, yf, y_target=y_tgt, cv_is_tracked=trk, cv_is_zone=zon, cv_priority=pri,
+        cv_mask=cm, z_lo=z_lo, z_hi=z_hi, u_lo_rel=u_lo, u_hi_rel=u_hi, mv_mask=mm, full_plan=False,
+    )
+    a_blk = slv_blk.solve(
+        yf, y_target=y_tgt, cv_is_tracked=trk, cv_is_zone=zon, cv_priority=pri,
+        cv_mask=cm, z_lo=z_lo, z_hi=z_hi, u_lo_rel=u_lo, u_hi_rel=u_hi, mv_mask=mm, full_plan=False,
+    )
+    assert float((a_ref - a_fast_dense).abs().max().item()) < 5e-3, f"fast_dmc_solve vs DMCSolver diff={float((a_ref - a_fast_dense).abs().max()):.3e}"
+    assert float((a_fast_dense - a_blk).abs().max().item()) < 1e-6, f"block-diagonal vs dense diff={float((a_fast_dense - a_blk).abs().max()):.3e}"
+
+    # Verify partial-row update when updated subset has smaller max(horizon_vec) (nz_src < nz_dst padding regression!)
+    sub_idx = torch.tensor([0, 2], dtype=torch.long)  # hvec=[36, 40] < global max 48
+    S_new = S.clone()
+    S_new[sub_idx] *= 1.15
+    assert slv_blk.can_update_rows(S_new[sub_idx])
+    slv_blk.update_rows(sub_idx, S_new[sub_idx], integ[sub_idx], zwr[sub_idx])
+    _update_dmc_solver_rows(slv_dense, sub_idx, S_new[sub_idx], integ[sub_idx], zwr[sub_idx])
+    slv_fresh = _make_dmc_solver(
+        S_new, horizon=P, horizon_vec=hvec, move_suppression=ms, zone_backoff=0.2,
+        use_steady_layer=True, integ=integ, zone_weight_ratio=zwr, fast_cuda_f32=False, decompose_blocks=True,
+    )
+    a_upd = slv_blk.solve(
+        yf, y_target=y_tgt, cv_is_tracked=trk, cv_is_zone=zon, cv_priority=pri,
+        cv_mask=cm, z_lo=z_lo, z_hi=z_hi, u_lo_rel=u_lo, u_hi_rel=u_hi, mv_mask=mm, full_plan=True,
+    )
+    a_fr = slv_fresh.solve(
+        yf, y_target=y_tgt, cv_is_tracked=trk, cv_is_zone=zon, cv_priority=pri,
+        cv_mask=cm, z_lo=z_lo, z_hi=z_hi, u_lo_rel=u_lo, u_hi_rel=u_hi, mv_mask=mm, full_plan=True,
+    )
+    assert float((a_upd - a_fr).abs().max().item()) < 1e-6, "Partial-row updated block solver must match fresh rebuild"
+
+
+def test_replan_schedule_and_cli_student_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify `--oracle-replan-every-stu`, `--oracle-stu-dev-tol`, per-unit `set_replan_schedule`, and mixed `p_student` wiring in `M6Trainer`."""
+    from aio.m2_net import AIOM2Net
+    import aio.m6.trainer as m6_tr
+    from scripts.train_m6 import build_arg_parser as m6_ap, build_m6_train_config_from_args
+
+    cfg_def = build_m6_train_config_from_args(m6_ap().parse_args([]))
+    assert cfg_def.oracle_replan_every == 2
+    assert cfg_def.oracle_replan_every_stu == 1
+    assert abs(cfg_def.oracle_stu_dev_tol - 0.35) < 1e-9
+
+    cfg_ov = build_m6_train_config_from_args(m6_ap().parse_args(["--oracle-replan-every-stu", "2", "--oracle-stu-dev-tol", "0.25"]))
+    assert cfg_ov.oracle_replan_every_stu == 2
+    assert abs(cfg_ov.oracle_stu_dev_tol - 0.25) < 1e-9
+
+    # Verify M6Trainer wires mixed student/oracle schedule when 0 < p_student < 1
+    def _build_wired4(tkt: SearchTicket, *, steps: int, device: Any) -> tuple[Any, Any, dict[str, Any]]:
+        wb2, st2 = _make_smooth_linear_wired_batch(seed=tkt.env_seed, dtype=torch.float32, permute_slots=False, delay_outer=(0, 1), delay_direct=0)
+        idx4 = torch.tensor([0, 1, 0, 1], dtype=torch.long)
+        return wb2.select_units(idx4).to(device=device), _slice_sim_state_m2(st2, idx4).to(device=device), {"wired": True}
+
+    tkt = SearchTicket(
+        0, "hflash_linear", 0, "standard_v2", "12x5", (6, 3, 0, 0), None, None, None,
+        "full", 0, "zero", False, True, 4, 920_720_901, 920_720_902, 920_720_903,
+    )
+    orig_cls = m6_tr.AdaptiveCausalOracleM2
+    seen_schedules: list[tuple[int, list[int], float]] = []
+
+    class _SpySchedOracle(orig_cls):
+        def set_replan_schedule(self, replan_every_vec: Any, *, student_mask: Any = None, stu_dev_replan_tol: float = 0.0) -> None:
+            seen_schedules.append((self.replan_every, replan_every_vec.detach().cpu().tolist(), float(stu_dev_replan_tol)))
+            super().set_replan_schedule(replan_every_vec, student_mask=student_mask, stu_dev_replan_tol=stu_dev_replan_tol)
+
+    monkeypatch.setattr(m6_tr, "AdaptiveCausalOracleM2", _SpySchedOracle)
+    cfg = M6TrainConfig(
+        size="small", out_dir=str(tmp_path / "stu_sched"), seed=7010, device="cpu", bf16=False, grad_ckpt=False,
+        stage="phase1", phase1_teacher="oracle", wired_closed_loop_oracle=True,
+        oracle_replan_every=4, oracle_replan_every_stu=2, oracle_stu_dev_tol=0.25,
+        phase1_iters=1, phase1_batch_size=4, episode_steps=8, max_prehistory=0, updates_per_iter=1,
+        update_micro_batch=4, oracle_horizon=24, eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+    )
+    tr = M6Trainer(cfg, ticket_sampler=lambda _i, _c: tkt, batch_builder=_build_wired4)
+    # Force exact 2 student units + 2 oracle units via deterministic p_student=0.5
+    traj, _ = tr.phase1_collect(1, p_student=0.5)
+    assert len(seen_schedules) == 1
+    base_r, r_vec, tol_s = seen_schedules[0]
+    assert base_r == 4 and abs(tol_s - 0.25) < 1e-9
+    assert set(r_vec) <= {2, 4} and (2 in r_vec) and (4 in r_vec)
+    assert torch.isfinite(traj["oracle_a_can"]).all()
