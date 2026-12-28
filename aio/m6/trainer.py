@@ -151,6 +151,7 @@ class M6TrainConfig:
     oracle_horizon: int = 80
     wired_closed_loop_aux: bool = True
     wired_closed_loop_oracle: bool = False
+    omni_wcl_outer_pi: bool = False
     exec_noise_std: float = 0.10
     exec_noise_prob: float = 0.35
     use_work_order: bool = True
@@ -297,6 +298,7 @@ class M6TrainConfig:
             raise ValueError(f"oracle_stu_dev_tol must be finite and >= 0, got {self.oracle_stu_dev_tol}")
         self.wired_closed_loop_aux = bool(self.wired_closed_loop_aux)
         self.wired_closed_loop_oracle = bool(self.wired_closed_loop_oracle)
+        self.omni_wcl_outer_pi = bool(self.omni_wcl_outer_pi)
         self.full_eval_steps = tuple(sorted({int(s) for s in self.full_eval_steps if int(s) > 0}))
         self.phase2_prefix_choices = tuple(max(0, int(k)) for k in self.phase2_prefix_choices) or (0, 32, 64, 128)
 
@@ -1080,6 +1082,10 @@ class M6Trainer:
             else compute_art3_identifiable_mask(prior_b, teacher_kind="oracle_m2", prior_mode=tkt.prior_mode, device=dev)
         )
         outer_pi_bm = compute_outer_pi_sp_mask(batch, device=dev)
+        omni_wcl = use_omni and bool(cfg.omni_wcl_outer_pi) and bool(outer_pi_bm.any().item())
+        if omni_wcl:
+            art3_wcl = compute_art3_identifiable_mask(prior_b, teacher_kind="oracle_m2", prior_mode=tkt.prior_mode, device=dev)
+            art3_bm = torch.where(outer_pi_bm, art3_wcl, art3_bm)
         told_u = torch.full((B,), not unpaired, device=dev, dtype=torch.bool)
 
         gen = torch.Generator(device="cpu").manual_seed(((int(cfg.seed) * 1000003) ^ (int(step_idx) * 7919) ^ 0x6D61696E) & 0x7FFFFFFF)
@@ -1095,11 +1101,41 @@ class M6Trainer:
 
         teacher_ctl: Optional[AIOM2Controller] = None
         oracle: Optional[AdaptiveCausalOracleM2] = None
+        omni_wcl_oracle: Optional[AdaptiveCausalOracleM2] = None
         aux_oracle: Optional[AdaptiveCausalOracleM2] = None
         priv_t_st: Optional[M6PrivState] = None
         t_use_nom, t_pis, prev_act_stu = False, False, None
         t_stu_buf: list[list[torch.Tensor]] = [[] for _ in range(7)]
         stu_clip_l: list[dict[str, Any]] = []
+
+        def _make_phase1_oracle(wired_cl: bool) -> AdaptiveCausalOracleM2:
+            stu_replan = max(1, int(cfg.oracle_replan_every_stu))
+            orc_replan = max(1, int(cfg.oracle_replan_every))
+            replan_eff = stu_replan if (need_stu and not has_orc) else orc_replan
+            ora = AdaptiveCausalOracleM2(
+                horizon=int(cfg.oracle_horizon), replan_every=replan_eff, fast_linear_kernels=True,
+                wired_closed_loop=bool(wired_cl),
+            )
+            ora.reset(batch)
+            if need_stu and has_orc:
+                r_vec = torch.where(
+                    is_stu_u.to(sim_dev),
+                    torch.full((B,), stu_replan, dtype=torch.long, device=sim_dev),
+                    torch.full((B,), orc_replan, dtype=torch.long, device=sim_dev),
+                )
+                ora.set_replan_schedule(
+                    r_vec,
+                    student_mask=is_stu_u.to(sim_dev),
+                    stu_dev_replan_tol=(float(cfg.oracle_stu_dev_tol) if stu_replan > 1 else 0.0),
+                )
+            elif need_stu and stu_replan > 1 and float(cfg.oracle_stu_dev_tol) > 0.0:
+                ora.set_replan_schedule(
+                    torch.full((B,), stu_replan, dtype=torch.long, device=sim_dev),
+                    student_mask=is_stu_u.to(sim_dev),
+                    stu_dev_replan_tol=float(cfg.oracle_stu_dev_tol),
+                )
+            return ora
+
         if use_omni:
             assert self.phase1_teacher_net is not None
             t_use_nom = getattr(self.phase1_teacher_net, "slew_coord_version", "capped_v1") == "nominal_v2"
@@ -1111,40 +1147,22 @@ class M6Trainer:
                 )
                 teacher_ctl.reset()
                 teacher_ctl._units = "normalized"
+            if omni_wcl:
+                omni_wcl_oracle = _make_phase1_oracle(True)
         elif use_oracle:
-            stu_replan = max(1, int(cfg.oracle_replan_every_stu))
-            orc_replan = max(1, int(cfg.oracle_replan_every))
-            replan_eff = stu_replan if (need_stu and not has_orc) else orc_replan
-            oracle = AdaptiveCausalOracleM2(
-                horizon=int(cfg.oracle_horizon), replan_every=replan_eff, fast_linear_kernels=True,
-                wired_closed_loop=bool(cfg.wired_closed_loop_oracle),
-            )
-            oracle.reset(batch)
-            if need_stu and has_orc:
-                r_vec = torch.where(
-                    is_stu_u.to(sim_dev),
-                    torch.full((B,), stu_replan, dtype=torch.long, device=sim_dev),
-                    torch.full((B,), orc_replan, dtype=torch.long, device=sim_dev),
-                )
-                oracle.set_replan_schedule(
-                    r_vec,
-                    student_mask=is_stu_u.to(sim_dev),
-                    stu_dev_replan_tol=(float(cfg.oracle_stu_dev_tol) if stu_replan > 1 else 0.0),
-                )
-            elif need_stu and stu_replan > 1 and float(cfg.oracle_stu_dev_tol) > 0.0:
-                oracle.set_replan_schedule(
-                    torch.full((B,), stu_replan, dtype=torch.long, device=sim_dev),
-                    student_mask=is_stu_u.to(sim_dev),
-                    stu_dev_replan_tol=float(cfg.oracle_stu_dev_tol),
-                )
-        if need_aux and oracle is None:
+            oracle = _make_phase1_oracle(bool(cfg.wired_closed_loop_oracle))
+        if need_aux and oracle is None and omni_wcl_oracle is None:
             aux_oracle = AdaptiveCausalOracleM2(
                 horizon=128, replan_every=999999, fast_linear_kernels=True,
                 wired_closed_loop=bool(cfg.wired_closed_loop_aux),
             )
             aux_oracle.reset(batch)
         wcl_oracle = use_oracle and bool(cfg.wired_closed_loop_oracle)
-        wcl_aux = (oracle is not None and bool(cfg.wired_closed_loop_oracle)) or (aux_oracle is not None and bool(cfg.wired_closed_loop_aux))
+        wcl_aux = (
+            (oracle is not None and bool(cfg.wired_closed_loop_oracle))
+            or (omni_wcl_oracle is not None)
+            or (aux_oracle is not None and bool(cfg.wired_closed_loop_aux))
+        )
 
         def _rec_stu(obs_m: Mapping[str, Any], obs_clip: Optional[Mapping[str, Any]] = None) -> None:
             nonlocal t_pis
@@ -1246,6 +1264,45 @@ class M6Trainer:
                         auth_o, pub_o = compute_public_write_auth_and_clip(_slice_obs_rows(obs_t, orc_idx, B), a_t_raw, device=dev, unbatched=False, use_fp64=fp64)
                         auth_t[orc_idx], a_o_pub[orc_idx], a_o_can[orc_idx] = auth_o, pub_o, (pub_o * s_sign.index_select(0, orc_idx) * mm.index_select(0, orc_idx)).clamp(-1.0, 1.0)
                     _rec_stu(obs_t_m, obs_t)
+                if omni_wcl:
+                    assert omni_wcl_oracle is not None
+                    obs_clean = compute_obs_clean_mask(batch, state, obs_t, k_sim, teacher_kind="oracle_m2", device=dev)
+                    if batch.cap is not None:
+                        cu_p = (batch.cap.active_at(k_sim) & (~omni_wcl_oracle._observable_cap_mask(batch, state, k_sim))).to(torch.float32)
+                        cap_unobs = ((permute_action(cu_p, batch.mv_perm) > 0.5) if batch.mv_perm is not None else (cu_p > 0.5)).to(dev)
+                    else:
+                        cap_unobs = torch.zeros((B, M), device=dev, dtype=torch.bool)
+                    if unpaired and k_sim < BLIND_START:
+                        omni_wcl_oracle.ensure_linearized(batch, state, k_sim)
+                        tr_step = (
+                            omni_wcl_oracle._wired_trusted_pub.to(dev, dtype=torch.bool)
+                            if omni_wcl_oracle._wired_trusted_pub is not None
+                            else torch.ones((B, M), device=dev, dtype=torch.bool)
+                        )
+                        a_wcl_pub = torch.zeros((B, M), device=dev, dtype=torch.float32)
+                        auth_wcl, _ = compute_public_write_auth_and_clip(obs_t, a_wcl_pub, device=dev, unbatched=False, use_fp64=fp64)
+                    else:
+                        mv_conf_raw = obs_t.get("mv_confirmed")
+                        mv_conf_t = (
+                            (mv_conf_raw.to(dev) > 0.5) if isinstance(mv_conf_raw, torch.Tensor)
+                            else (torch.as_tensor(mv_conf_raw, device=dev) > 0.5)
+                        ) if mv_conf_raw is not None else torch.ones((B, M), device=dev, dtype=torch.bool)
+                        a_wc_r, _ = omni_wcl_oracle.query(batch, state, k_sim, s_sign, mm * mv_conf_t.float())
+                        tr_step = (
+                            omni_wcl_oracle._wired_trusted_pub.to(dev, dtype=torch.bool)
+                            if omni_wcl_oracle._wired_trusted_pub is not None
+                            else torch.ones((B, M), device=dev, dtype=torch.bool)
+                        )
+                        a_pub_w = (a_wc_r.to(dev) * s_sign).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0).masked_fill(~tr_step, 0.0)
+                        auth_wcl, a_wcl_pub = compute_public_write_auth_and_clip(obs_t, a_pub_w, device=dev, unbatched=False, use_fp64=fp64)
+                        a_wcl_pub = torch.where(tr_step, 0.35 * torch.tanh(a_wcl_pub / 0.35), torch.zeros_like(a_wcl_pub))
+                    a_wcl_can = torch.where(tr_step, (a_wcl_pub * s_sign * mm).clamp(-1.0, 1.0), torch.zeros_like(a_wcl_pub))
+                    auth_t = torch.where(outer_pi_bm, auth_wcl, auth_t)
+                    a_o_pub = torch.where(outer_pi_bm, a_wcl_pub, a_o_pub)
+                    a_o_can = torch.where(outer_pi_bm, a_wcl_can, a_o_can)
+                    orc_tr_l.append(tr_step)
+                    clean_l.append(obs_clean)
+                    ucap_l.append(cap_unobs)
             elif use_priv_t:
                 assert isinstance(self.phase1_teacher_net, M6PrivTeacher)
                 obs_clean = compute_obs_clean_mask(batch, state, obs_t, k_sim, teacher_kind="oracle_m2", device=dev)
@@ -1334,6 +1391,9 @@ class M6Trainer:
                 if oracle is not None:
                     sr_t = oracle.extract_step_response_targets(batch, s_sign, mm, k_sim)
                     src_ora = oracle
+                elif omni_wcl_oracle is not None:
+                    sr_t = omni_wcl_oracle.extract_step_response_targets(batch, s_sign, mm, k_sim)
+                    src_ora = omni_wcl_oracle
                 elif aux_oracle is not None:
                     aux_oracle.ensure_linearized(batch, state, k_sim)
                     sr_t = aux_oracle.extract_step_response_targets(batch, s_sign, mm, k_sim)
@@ -1393,9 +1453,13 @@ class M6Trainer:
                 a_nsy = torch.where(n_mask[t_i], (a_o_pub + n_val[t_i]).clamp(-1.0, 1.0), a_o_pub)
                 if use_oracle:
                     a_nsy = a_nsy.masked_fill(~tr_step, 0.0)
+                elif omni_wcl:
+                    a_nsy = a_nsy.masked_fill(outer_pi_bm & (~tr_step), 0.0)
                 _, a_orc = compute_public_write_auth_and_clip(obs_t, a_nsy, device=dev, unbatched=False, use_fp64=fp64)
                 if use_oracle:
                     a_orc = a_orc.masked_fill(~tr_step, 0.0)
+                elif omni_wcl:
+                    a_orc = a_orc.masked_fill(outer_pi_bm & (~tr_step), 0.0)
             else:
                 a_orc = a_o_pub
 
@@ -1475,11 +1539,27 @@ class M6Trainer:
             auth_s_f, pub_s_f = compute_public_write_auth_and_clip(clip_flat, a_stu_raw.reshape(b_stu * t_ctrl, M), device=dev, unbatched=False, use_fp64=fp64)
             ss_m6_stu = torch.stack(seq_buf["s_sign"], dim=1).index_select(0, stu_idx)[:, pre:]
             ora_stu_can = (pub_s_f.reshape(b_stu, t_ctrl, M) * ss_m6_stu * mm_full.index_select(0, stu_idx)[:, pre:]).clamp(-1.0, 1.0)
-            ora_all[stu_idx] = sim_action_to_gauge(ora_stu_can, gauge.select_units(stu_idx)) if gauge is not None else ora_stu_can
-            auth_all[stu_idx] = auth_s_f.reshape(b_stu, t_ctrl, M)
+            ora_stu_g = sim_action_to_gauge(ora_stu_can, gauge.select_units(stu_idx)) if gauge is not None else ora_stu_can
+            auth_stu = auth_s_f.reshape(b_stu, t_ctrl, M)
+            if omni_wcl:
+                opi_stu = outer_pi_bm.index_select(0, stu_idx)[:, None, :]
+                ora_all[stu_idx] = torch.where(opi_stu, ora_all.index_select(0, stu_idx), ora_stu_g)
+                auth_all[stu_idx] = torch.where(opi_stu, auth_all.index_select(0, stu_idx), auth_stu)
+            else:
+                ora_all[stu_idx] = ora_stu_g
+                auth_all[stu_idx] = auth_stu
 
         if use_omni:
-            act_mask = auth_all & (mm_full[:, pre:] > 0.5) & alive_c[:, :, None] & hold_ok[:, None, None]
+            act_mask_omni = auth_all & (mm_full[:, pre:] > 0.5) & alive_c[:, :, None] & hold_ok[:, None, None]
+            if omni_wcl:
+                tr_all = torch.stack(orc_tr_l, dim=1)
+                untrusted_opi = outer_pi_bm[:, None, :] & (~tr_all)
+                known = art3_bm[:, None, :] | (torch.arange(pre, pre + t_ctrl, device=dev)[None, :, None] >= BLIND_START)
+                known_eff = known | (untrusted_opi if not unpaired else torch.zeros_like(untrusted_opi))
+                act_mask_wcl = act_mask_omni & torch.stack(clean_l, dim=1)[:, :, None] & known_eff & (~torch.stack(ucap_l, dim=1))
+                act_mask = torch.where(outer_pi_bm[:, None, :], act_mask_wcl, act_mask_omni)
+            else:
+                act_mask = act_mask_omni
         elif use_priv_t:
             known = art3_bm[:, None, :] | (torch.arange(pre, pre + t_ctrl, device=dev)[None, :, None] >= BLIND_START)
             act_mask = (

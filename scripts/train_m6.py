@@ -96,6 +96,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--oracle-horizon", type=int, default=80)
     ap.add_argument("--wired-closed-loop-aux", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--wired-closed-loop-oracle", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument(
+        "--omni-wcl-outer-pi", action=argparse.BooleanOptionalAction, default=False,
+        help="When phase1_teacher='omniplan', supervise outer_pi_sp ports with smooth WCL-Oracle (<=0.35) & untrusted Hold",
+    )
     ap.add_argument("--use-work-order", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--use-mother-graph", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--include-siso", action=argparse.BooleanOptionalAction, default=True)
@@ -197,7 +201,8 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         aux_coef=float(_pick(args.aux_coef, 0.20, 0.20, flagship=fl)), oracle_replan_every=int(args.oracle_replan_every),
         oracle_replan_every_stu=int(args.oracle_replan_every_stu), oracle_stu_dev_tol=float(args.oracle_stu_dev_tol),
         oracle_horizon=int(args.oracle_horizon), wired_closed_loop_aux=bool(args.wired_closed_loop_aux),
-        wired_closed_loop_oracle=bool(args.wired_closed_loop_oracle), use_work_order=bool(args.use_work_order),
+        wired_closed_loop_oracle=bool(args.wired_closed_loop_oracle),
+        omni_wcl_outer_pi=bool(args.omni_wcl_outer_pi), use_work_order=bool(args.use_work_order),
         use_mother_graph=bool(args.use_mother_graph), include_siso=bool(args.include_siso),
         gauge_invariance_aug=bool(args.gauge_invariance_aug), gauge_aug_prob=float(args.gauge_aug_prob),
         guard_mode=str(args.guard_mode),  # type: ignore[arg-type]
