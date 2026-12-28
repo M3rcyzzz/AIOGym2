@@ -22,7 +22,7 @@ import torch.nn.functional as F
 
 from aio.dense_apc import extract_privileged_snapshot
 from aio.m2_env import AdaptiveCausalOracleM2, extract_fault_targets_m2
-from aio.m2_net import AIOM2Controller, _clean_state_dict_m2, encode_public_obs_m2_dual, load_aio_m2_policy
+from aio.m2_net import AIOM2Controller, _clean_state_dict_m2, encode_public_obs_m2_dual, load_aio_m2_policy, resolve_mv_unit_slew
 from aio.m4.dev_diag_720 import (
     DEFAULT_SUITE_ORDER as DEV_DIAG_SUITE_ORDER, format_hold_window_split_line,
     run_dev_720_diagnostic, score_dev_report_0_100, summarize_hold_window_split,
@@ -46,9 +46,11 @@ from aio.m6.gauge_aug import (
     sample_gauge_aug, scale_sr_targets_for_gauge, sim_action_to_gauge,
 )
 from aio.m6.model import (
-    LOG_STD_INIT_BIAS, M6_ARCH_VERSION, M6_SIZES, M6AuxPhysicsHeads, M6Config, M6ObsTracker, M6Policy, M6State,
-    compute_aux_physics_loss, compute_selective_edge_bce_loss, extract_m6_step_features, load_deploy_checkpoint,
-    m6_model_name, m6_param_count, save_deploy_checkpoint,
+    BOX_V2_MAX_DELTA, LOG_STD_INIT_BIAS, M6_ARCH_VERSION, M6_SIZES, VALID_ACTION_SPACES, VALID_EDGE_GATE_MODES,
+    VALID_OBS_VERSIONS, M6AuxPhysicsHeads, M6Config, M6ObsTracker, M6Policy, M6State, _obs_for_mv_slew,
+    box_v2_to_slew_action, box_v2_to_y, clip_delta_box_to_bounds, compute_aux_physics_loss,
+    compute_selective_edge_bce_loss, extract_m6_step_features, load_deploy_checkpoint,
+    m6_model_name, m6_param_count, resolve_mv_box_span, save_deploy_checkpoint, slew_action_to_box_v2, y_to_box_v2,
 )
 from aio.m6.privileged import (
     M6LatentAlignHead, M6PrivConfig, M6PrivState, M6PrivTeacher, M6PrivilegedCritic,
@@ -102,6 +104,9 @@ class M6TrainConfig:
     # Model & Runtime
     size: str = "flagship"
     selective_graph: bool = False
+    obs_version: Literal["m2_legacy", "clean_v2"] = "m2_legacy"
+    action_space: Literal["slew_v1", "box_v2"] = "slew_v1"
+    edge_gate_mode: Literal["sigmoid_sq", "softmax_sink"] = "sigmoid_sq"
     out_dir: str = "runs/m6"
     seed: int = 6001
     device: str = "cuda"
@@ -289,6 +294,12 @@ class M6TrainConfig:
         if not (math.isfinite(float(self.sel_bce_coef)) and float(self.sel_bce_coef) >= 0.0):
             raise ValueError(f"sel_bce_coef must be finite and >= 0, got {self.sel_bce_coef}")
         self.selective_graph = bool(self.selective_graph)
+        if str(self.obs_version) not in VALID_OBS_VERSIONS:
+            raise ValueError(f"Unsupported obs_version={self.obs_version!r}; valid: {VALID_OBS_VERSIONS}")
+        if str(self.action_space) not in VALID_ACTION_SPACES:
+            raise ValueError(f"Unsupported action_space={self.action_space!r}; valid: {VALID_ACTION_SPACES}")
+        if str(self.edge_gate_mode) not in VALID_EDGE_GATE_MODES:
+            raise ValueError(f"Unsupported edge_gate_mode={self.edge_gate_mode!r}; valid: {VALID_EDGE_GATE_MODES}")
         self.gauge_invariance_aug = bool(self.gauge_invariance_aug)
         if not (math.isfinite(float(self.gauge_aug_prob)) and 0.0 <= float(self.gauge_aug_prob) <= 1.0):
             raise ValueError(f"gauge_aug_prob must be in [0.0, 1.0], got {self.gauge_aug_prob}")
@@ -311,7 +322,13 @@ class M6TrainConfig:
         return max(0, int(self.phase1_iters)) + max(0, int(self.phase2_iters))
 
     def to_m6_config(self) -> M6Config:
-        return M6Config(size=self.size, selective_graph=bool(self.selective_graph))
+        return M6Config(
+            size=self.size,
+            selective_graph=bool(self.selective_graph),
+            obs_version=str(self.obs_version),
+            action_space=str(self.action_space),
+            edge_gate_mode=str(self.edge_gate_mode),
+        )
 
     def to_phase1_ticket_config(self) -> SearchDistillConfig:
         return SearchDistillConfig(
@@ -712,8 +729,42 @@ def _compute_anchor_returns_and_advantages(
 def _expand_obs_tracker(tr: Optional[M6ObsTracker], G: int) -> Optional[M6ObsTracker]:
     if tr is None:
         return None
-    k = int(G)
-    return M6ObsTracker(*(t.repeat_interleave(k, dim=0).contiguous() for t in (tr.prev_y, tr.prev_tgt, tr.prev_u, tr.prev_act, tr.has_prev)))
+    return tr.repeat_interleave(int(G))
+
+
+def _scale_sr_targets_for_box_v2(
+    keff: torch.Tensor,
+    sprof: torch.Tensor,
+    obs: Mapping[str, Any],
+    *,
+    use_nominal_slew: bool = True,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Scale step-response aux targets `(keff, sprof)` from per-slew to per-full-valve-stroke `W_mv`."""
+    _, _, _, w_mv, open_box, _ = resolve_mv_box_span(obs, device=device, dtype=torch.float32)
+    slew_unit, ok = resolve_mv_unit_slew(
+        _obs_for_mv_slew(obs), use_nominal_slew=use_nominal_slew, device=device, dtype=torch.float32
+    )
+    if slew_unit.ndim == 1 and w_mv.ndim == 2:
+        slew_unit, ok = slew_unit.unsqueeze(0), ok.unsqueeze(0)
+    ratio = torch.where(open_box & ok, w_mv / slew_unit.clamp_min(1e-9), torch.zeros_like(w_mv))
+    r_k = ratio.to(device=keff.device, dtype=keff.dtype)[:, None, :]
+    r_s = ratio.to(device=sprof.device, dtype=sprof.dtype)[:, None, :, None]
+    return (keff * r_k).clamp(-150.0, 150.0), (sprof * r_s).clamp(-150.0, 150.0)
+
+
+def _slew_to_box_v2_y_target(
+    a_slew: torch.Tensor,
+    obs: Mapping[str, Any],
+    *,
+    use_nominal_slew: bool = True,
+    device: torch.device,
+) -> torch.Tensor:
+    """Convert canonical/public teacher action(s) in true simulator slew units into `box_v2` `y`-space `[-1, 1]`."""
+    delta_box = slew_action_to_box_v2(
+        a_slew, obs, use_nominal_slew=use_nominal_slew, device=device, dtype=torch.float32
+    ).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
+    return box_v2_to_y(delta_box)
 
 
 def _cat_m6_states(sts: Sequence[M6State]) -> M6State:
@@ -831,7 +882,16 @@ class M6Trainer:
                 self._forward_seq_fn = self.policy.forward_seq
 
         self.n_params = int(m6_param_count(self.policy))
-        self.model_display_name = f"AIO M.6.{int(round(self.n_params / 1e6))}M"
+        is_m62 = (
+            self.m6_cfg.obs_version == "clean_v2"
+            or self.m6_cfg.action_space == "box_v2"
+            or self.m6_cfg.edge_gate_mode == "softmax_sink"
+        )
+        self.model_display_name = (
+            f"AIO M.6.2.{int(round(self.n_params / 1e6))}M.ZeroKnob"
+            if is_m62
+            else f"AIO M.6.{int(round(self.n_params / 1e6))}M"
+        )
         self.phase: Literal["phase1", "phase2"] = "phase2" if cfg.stage == "phase2" else "phase1"
         self.aux_heads: Optional[M6AuxPhysicsHeads] = (
             M6AuxPhysicsHeads(self.m6_cfg.d_ch, self.m6_cfg.d_edge).to(self.device)
@@ -943,7 +1003,8 @@ class M6Trainer:
             while c_h > 1 and (c_d % c_h != 0):
                 c_h -= 1
             c_cfg = M6PrivConfig(
-                d_ch=c_d, d_edge=max(32, c_d // 4), n_layers=int(self.cfg.phase2_critic_layers), n_heads=c_h
+                d_ch=c_d, d_edge=max(32, c_d // 4), n_layers=int(self.cfg.phase2_critic_layers), n_heads=c_h,
+                mf_dim=self.m6_cfg.mf_dim,
             )
             self.priv_critic = M6PrivilegedCritic(c_cfg).to(self.device)
             self.critic_optimizer = torch.optim.AdamW(
@@ -1177,6 +1238,16 @@ class M6Trainer:
                 c_sub = {ck: obs_clip[ck] for ck in _CLIP_OBS_KEYS if obs_clip.get(ck) is not None}
                 stu_clip_l.append(c_sub if not has_orc else _slice_obs_rows(c_sub, stu_idx, B))
 
+        obs_v, act_s = self.m6_cfg.obs_version, self.m6_cfg.action_space
+        is_box_v2 = act_s == "box_v2"
+        need_box_tr = is_box_v2 or (obs_v == "clean_v2")
+        priv_t_obs_v = (
+            ("clean_v2" if int(self.phase1_teacher_net.cfg.mf_dim) == 20 else "m2_legacy")
+            if (use_priv_t and isinstance(self.phase1_teacher_net, M6PrivTeacher))
+            else obs_v
+        )
+        priv_separate_feats = (gauge is not None) or (priv_t_obs_v != obs_v)
+
         obs_tr: Optional[M6ObsTracker] = None
         priv_obs_tr: Optional[M6ObsTracker] = None
         pol_st: Optional[M6State] = None
@@ -1187,7 +1258,10 @@ class M6Trainer:
         for k_p in range(pre):
             obs_p = hflash_observe(batch, state, k_p, units="normalized", unpaired=unpaired)
             obs_p_m = _mask_obs_by_prior(obs_p, prior_b, tkt.prior_mode)
-            feats = extract_m6_step_features(apply_gauge_to_obs(obs_p_m, gauge), obs_tr, units="normalized", use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev)
+            feats = extract_m6_step_features(
+                apply_gauge_to_obs(obs_p_m, gauge), obs_tr, units="normalized",
+                use_nominal_slew=self.m6_cfg.use_nominal_slew, obs_version=obs_v, action_space=act_s, device=dev,
+            )
             obs_tr = feats[7]
             for k_nm, ft in zip(_SEQ_KEYS, feats[:7]):
                 seq_buf[k_nm].append(ft)
@@ -1198,10 +1272,13 @@ class M6Trainer:
             if use_priv_t:
                 assert isinstance(self.phase1_teacher_net, M6PrivTeacher)
                 p_feats = (
-                    extract_m6_step_features(obs_p_m, priv_obs_tr, units="normalized", use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev)
-                    if gauge is not None else feats
+                    extract_m6_step_features(
+                        obs_p_m, priv_obs_tr, units="normalized",
+                        use_nominal_slew=self.m6_cfg.use_nominal_slew, obs_version=priv_t_obs_v, device=dev,
+                    )
+                    if priv_separate_feats else feats
                 )
-                priv_obs_tr = p_feats[7] if gauge is not None else None
+                priv_obs_tr = p_feats[7] if priv_separate_feats else None
                 p_cv_p, p_mv_p, p_edge_p = extract_m6_priv_step_features(
                     batch, state, prev_yt, k_p, told_mask=told_u, s_sign=p_feats[5], outer_pi_bm=outer_pi_bm, device=dev
                 )
@@ -1216,7 +1293,12 @@ class M6Trainer:
             a_inc, pi_int = _incumbent_prehistory_action(obs_p, mode=tkt.prehistory_mode, k=k_p, b=B, m=M, gen=gen, pi_int=pi_int, device=dev)
             _, clip_p = compute_public_write_auth_and_clip(obs_p, a_inc, device=dev, unbatched=False, use_fp64=fp64)
             exec_p = clip_p * (~(state.fail | state.tripped)).to(device=dev, dtype=torch.float32)[:, None]
-            obs_tr, prev_yt = obs_tr.with_prev_act(sim_action_to_gauge(exec_p, gauge)), state.yt.clone()
+            if need_box_tr:
+                du_req_box_p = slew_action_to_box_v2(exec_p, obs_p, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev, dtype=torch.float32)
+                obs_tr = obs_tr.with_prev_act(sim_action_to_gauge(exec_p, gauge), prev_du_req_box=du_req_box_p)
+            else:
+                obs_tr = obs_tr.with_prev_act(sim_action_to_gauge(exec_p, gauge))
+            prev_yt = state.yt.clone()
             if priv_obs_tr is not None:
                 priv_obs_tr = priv_obs_tr.with_prev_act(exec_p)
             if teacher_ctl is not None:
@@ -1246,7 +1328,10 @@ class M6Trainer:
             obs_t = hflash_observe(batch, state, k_sim, units="normalized", unpaired=unpaired)
             obs_t_m = _mask_obs_by_prior(obs_t, prior_b, tkt.prior_mode)
             obs_t_stu = apply_gauge_to_obs(obs_t_m, gauge)
-            feats = extract_m6_step_features(obs_t_stu, obs_tr, units="normalized", use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev)
+            feats = extract_m6_step_features(
+                obs_t_stu, obs_tr, units="normalized",
+                use_nominal_slew=self.m6_cfg.use_nominal_slew, obs_version=obs_v, action_space=act_s, device=dev,
+            )
             cv_f, mv_f, pair_pr, cm, mm, s_sign, dual_mv, obs_tr = feats
             for k_nm, ft in zip(_SEQ_KEYS, feats[:7]):
                 seq_buf[k_nm].append(ft)
@@ -1307,10 +1392,13 @@ class M6Trainer:
                 assert isinstance(self.phase1_teacher_net, M6PrivTeacher)
                 obs_clean = compute_obs_clean_mask(batch, state, obs_t, k_sim, teacher_kind="oracle_m2", device=dev)
                 p_feats_t = (
-                    extract_m6_step_features(obs_t_m, priv_obs_tr, units="normalized", use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev)
-                    if gauge is not None else feats
+                    extract_m6_step_features(
+                        obs_t_m, priv_obs_tr, units="normalized",
+                        use_nominal_slew=self.m6_cfg.use_nominal_slew, obs_version=priv_t_obs_v, device=dev,
+                    )
+                    if priv_separate_feats else feats
                 )
-                priv_obs_tr = p_feats_t[7] if gauge is not None else None
+                priv_obs_tr = p_feats_t[7] if priv_separate_feats else None
                 p_cv_t, p_mv_t, p_edge_t = extract_m6_priv_step_features(
                     batch, state, prev_yt, k_sim, told_mask=told_u, s_sign=p_feats_t[5], outer_pi_bm=outer_pi_bm, device=dev
                 )
@@ -1382,9 +1470,23 @@ class M6Trainer:
                     a_o_plan = a_op_r.to(dev, torch.float32).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
                 clean_l.append(obs_clean); ucap_l.append(cap_unobs)
                 if need_aux:
-                    fut_l.append(sim_action_to_gauge(a_o_plan, gauge))
+                    if is_box_v2:
+                        fut_l.append(_slew_to_box_v2_y_target(a_o_plan, obs_t, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev))
+                    else:
+                        fut_l.append(sim_action_to_gauge(a_o_plan, gauge))
 
-            ora_l.append(sim_action_to_gauge(a_o_can, gauge)); auth_l.append(auth_t); alive_l.append(alive_pre)
+            if is_box_v2:
+                a_o_can_t = a_o_can
+                if use_oracle:
+                    if wcl_oracle and bool(outer_pi_bm.any().item()):
+                        a_o_can_t = torch.where(outer_pi_bm, 0.35 * torch.tanh(a_o_can_t / 0.35), a_o_can_t)
+                    if need_stu:
+                        stu_cap_step = is_stu_u[:, None] & (~outer_pi_bm if wcl_oracle else torch.ones((B, M), device=dev, dtype=torch.bool))
+                        a_o_can_t = torch.where(stu_cap_step, 0.55 * torch.tanh(a_o_can_t / 0.55), a_o_can_t)
+                ora_l.append(_slew_to_box_v2_y_target(a_o_can_t, obs_t, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev))
+            else:
+                ora_l.append(sim_action_to_gauge(a_o_can, gauge))
+            auth_l.append(auth_t); alive_l.append(alive_pre)
             if need_aux:
                 priv = extract_privileged_snapshot(batch, state, prev_yt, k_sim, told_mask=told_u, s_sign=s_sign, device=dev)
                 has_lin = priv["has_linear"].detach().clone() if has_lin is None else has_lin
@@ -1411,35 +1513,51 @@ class M6Trainer:
                 keff_t, sprof_t, rhp_t = (sr_t[0].to(dev), sr_t[1].to(dev), sr_t[2].to(dev)) if sr_t is not None else (
                     priv["k_eff_raw"], torch.zeros((B, C, M, 4), device=dev), torch.zeros((B, C, M), device=dev)
                 )
-                keff_t, sprof_t = scale_sr_targets_for_gauge(keff_t, sprof_t, gauge)
+                if is_box_v2:
+                    keff_t, sprof_t = _scale_sr_targets_for_box_v2(keff_t, sprof_t, obs_t, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev)
+                else:
+                    keff_t, sprof_t = scale_sr_targets_for_gauge(keff_t, sprof_t, gauge)
                 fr_t, stk_t = extract_fault_targets_m2(batch, state, k_sim, device=dev)
                 for k_a, v_a in zip(aux_buf, (keff_t, priv["dd_norm"], sprof_t, rhp_t, fr_t, priv["err_true"], priv["p_cv"][..., 10], priv["p_cv"][..., 12], stk_t)):
                     aux_buf[k_a].append(v_a)
 
             a_stu_gauge: Optional[torch.Tensor] = None
+            du_req_box_stu: Optional[torch.Tensor] = None
             if need_stu:
                 stu_f = feats[:7] if not has_orc else tuple(t.index_select(0, stu_idx) for t in feats[:7])
                 with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
                     out_s = self.policy.step(*stu_f, pol_st)
                 pol_st = out_s["state"]
-                a_s_sub = out_s["a_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
-                a_s_raw = a_s_sub if not has_orc else torch.zeros((B, M), device=dev, dtype=torch.float32).index_copy(0, stu_idx, a_s_sub)
-                if use_oracle and (not wcl_oracle):
-                    a_s_raw = a_s_raw.masked_fill(outer_pi_bm, 0.0)
-                _, a_stu_g = compute_public_write_auth_and_clip(
-                    (obs_t_stu if gauge is not None else obs_t), a_s_raw, device=dev, unbatched=False, use_fp64=fp64
-                )
-                if use_oracle and (not wcl_oracle):
-                    a_stu_g = a_stu_g.masked_fill(outer_pi_bm, 0.0)
-                a_stu_gauge = a_stu_g
-                if gauge is not None:
-                    _, a_stu = compute_public_write_auth_and_clip(
-                        obs_t, gauge_action_to_sim(a_stu_g, gauge), device=dev, unbatched=False, use_fp64=fp64
-                    )
+                if is_box_v2:
+                    db_sub = out_s["delta_box_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
+                    db_raw = db_sub if not has_orc else torch.zeros((B, M), device=dev, dtype=torch.float32).index_copy(0, stu_idx, db_sub)
+                    if use_oracle and (not wcl_oracle):
+                        db_raw = db_raw.masked_fill(outer_pi_bm, 0.0)
+                    a_s_sim = box_v2_to_slew_action(db_raw, obs_t, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev)
+                    auth_s, a_stu = compute_public_write_auth_and_clip(obs_t, a_s_sim, device=dev, unbatched=False, use_fp64=fp64)
                     if use_oracle and (not wcl_oracle):
                         a_stu = a_stu.masked_fill(outer_pi_bm, 0.0)
+                    du_req_box_stu = clip_delta_box_to_bounds(db_raw, obs_t, auth_s & alive_pre[:, None], device=dev, dtype=torch.float32)
+                    a_stu_gauge = sim_action_to_gauge(a_stu, gauge)
                 else:
-                    a_stu = a_stu_g
+                    a_s_sub = out_s["a_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
+                    a_s_raw = a_s_sub if not has_orc else torch.zeros((B, M), device=dev, dtype=torch.float32).index_copy(0, stu_idx, a_s_sub)
+                    if use_oracle and (not wcl_oracle):
+                        a_s_raw = a_s_raw.masked_fill(outer_pi_bm, 0.0)
+                    _, a_stu_g = compute_public_write_auth_and_clip(
+                        (obs_t_stu if gauge is not None else obs_t), a_s_raw, device=dev, unbatched=False, use_fp64=fp64
+                    )
+                    if use_oracle and (not wcl_oracle):
+                        a_stu_g = a_stu_g.masked_fill(outer_pi_bm, 0.0)
+                    a_stu_gauge = a_stu_g
+                    if gauge is not None:
+                        _, a_stu = compute_public_write_auth_and_clip(
+                            obs_t, gauge_action_to_sim(a_stu_g, gauge), device=dev, unbatched=False, use_fp64=fp64
+                        )
+                        if use_oracle and (not wcl_oracle):
+                            a_stu = a_stu.masked_fill(outer_pi_bm, 0.0)
+                    else:
+                        a_stu = a_stu_g
             else:
                 a_stu = a_o_pub
 
@@ -1478,11 +1596,23 @@ class M6Trainer:
                 a_stu_exec = a_stu
 
             exec_t = torch.where(is_stu_u[:, None], a_stu_exec, a_orc) * alive_pre[:, None].float()
+            use_direct_stu = not (unpaired and (not use_omni) and k_sim < BLIND_START and need_stu)
             prev_act_stu_g = resolve_student_prev_act_gauge(
                 exec_t, a_stu_gauge, is_stu_u, alive_pre, gauge,
-                use_direct_student_cmd=not (unpaired and (not use_omni) and k_sim < BLIND_START and need_stu),
+                use_direct_student_cmd=use_direct_stu,
             )
-            obs_tr, prev_yt = obs_tr.with_prev_act(prev_act_stu_g), state.yt.clone()
+            if need_box_tr:
+                du_req_box_exec = slew_action_to_box_v2(exec_t, obs_t, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev, dtype=torch.float32)
+                if is_box_v2 and use_direct_stu and du_req_box_stu is not None:
+                    du_req_box_next = torch.where(is_stu_u[:, None], du_req_box_stu, du_req_box_exec)
+                elif (not is_box_v2) and gauge is not None:
+                    du_req_box_next = slew_action_to_box_v2(prev_act_stu_g, obs_t_stu, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev, dtype=torch.float32)
+                else:
+                    du_req_box_next = du_req_box_exec
+                obs_tr = obs_tr.with_prev_act(prev_act_stu_g, prev_du_req_box=du_req_box_next)
+            else:
+                obs_tr = obs_tr.with_prev_act(prev_act_stu_g)
+            prev_yt = state.yt.clone()
             if priv_obs_tr is not None:
                 priv_obs_tr = priv_obs_tr.with_prev_act(exec_t)
             if teacher_ctl is not None:
@@ -1539,7 +1669,13 @@ class M6Trainer:
             auth_s_f, pub_s_f = compute_public_write_auth_and_clip(clip_flat, a_stu_raw.reshape(b_stu * t_ctrl, M), device=dev, unbatched=False, use_fp64=fp64)
             ss_m6_stu = torch.stack(seq_buf["s_sign"], dim=1).index_select(0, stu_idx)[:, pre:]
             ora_stu_can = (pub_s_f.reshape(b_stu, t_ctrl, M) * ss_m6_stu * mm_full.index_select(0, stu_idx)[:, pre:]).clamp(-1.0, 1.0)
-            ora_stu_g = sim_action_to_gauge(ora_stu_can, gauge.select_units(stu_idx)) if gauge is not None else ora_stu_can
+            if is_box_v2:
+                ora_stu_g = _slew_to_box_v2_y_target(
+                    ora_stu_can.reshape(b_stu * t_ctrl, M), clip_flat,
+                    use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev,
+                ).reshape(b_stu, t_ctrl, M)
+            else:
+                ora_stu_g = sim_action_to_gauge(ora_stu_can, gauge.select_units(stu_idx)) if gauge is not None else ora_stu_can
             auth_stu = auth_s_f.reshape(b_stu, t_ctrl, M)
             if omni_wcl:
                 opi_stu = outer_pi_bm.index_select(0, stu_idx)[:, None, :]
@@ -1567,11 +1703,12 @@ class M6Trainer:
                 & torch.stack(clean_l, dim=1)[:, :, None] & known & hold_ok[:, None, None]
             )
         else:
-            if wcl_oracle and bool(outer_pi_bm.any().item()):
-                ora_all = torch.where(outer_pi_bm[:, None, :], 0.35 * torch.tanh(ora_all / 0.35), ora_all)
-            if need_stu:
-                stu_cap_m = is_stu_u[:, None, None] & (~outer_pi_bm[:, None, :] if wcl_oracle else torch.ones((B, 1, M), device=dev, dtype=torch.bool))
-                ora_all = torch.where(stu_cap_m, 0.55 * torch.tanh(ora_all / 0.55), ora_all)
+            if not is_box_v2:
+                if wcl_oracle and bool(outer_pi_bm.any().item()):
+                    ora_all = torch.where(outer_pi_bm[:, None, :], 0.35 * torch.tanh(ora_all / 0.35), ora_all)
+                if need_stu:
+                    stu_cap_m = is_stu_u[:, None, None] & (~outer_pi_bm[:, None, :] if wcl_oracle else torch.ones((B, 1, M), device=dev, dtype=torch.bool))
+                    ora_all = torch.where(stu_cap_m, 0.55 * torch.tanh(ora_all / 0.55), ora_all)
             known = art3_bm[:, None, :] | (torch.arange(pre, pre + t_ctrl, device=dev)[None, :, None] >= BLIND_START)
             if wcl_oracle and orc_tr_l:
                 tr_all = torch.stack(orc_tr_l, dim=1)
@@ -1720,6 +1857,7 @@ class M6Trainer:
                             dual_mv=seq_in[6][:, pre:], s_sign=seq_in[5][:, pre:],
                             alive=alive_c, has_prior=pair_pr[:, pre:, :, :, 2],
                             t_rel=t_rel_c, pre=pre,
+                            edge_gate_mode=self.m6_cfg.edge_gate_mode,
                         )
                         if math.isfinite(sel_d.get("sel_bg_frac", float("nan"))):
                             sel_bgs.append(float(sel_d["sel_bg_frac"]))
@@ -1820,6 +1958,9 @@ class M6Trainer:
         ext_pre_u = (torch.rand(B_u, generator=gen) < 0.5).to(dev) if unpaired else torch.zeros(B_u, device=dev, dtype=torch.bool)
         pi_int = torch.zeros((B_u, M), device=dev, dtype=torch.float32)
 
+        obs_v, act_s = self.m6_cfg.obs_version, self.m6_cfg.action_space
+        is_box_v2 = act_s == "box_v2"
+        need_box_tr = is_box_v2 or (obs_v == "clean_v2")
         obs_tr: Optional[M6ObsTracker] = None
         pol_st: Optional[M6State] = None
         pre_buf: dict[str, list[torch.Tensor]] = {k: [] for k in _SEQ_KEYS}
@@ -1827,22 +1968,46 @@ class M6Trainer:
         for k in range(k_fork):
             obs_k = hflash_observe(batch, state, k, units="normalized", unpaired=unpaired)
             obs_k_aug = apply_gauge_to_obs(_mask_obs_by_prior(obs_k, prior_b, tkt.prior_mode), gauge)
-            feats = extract_m6_step_features(obs_k_aug, obs_tr, units="normalized", use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev)
+            feats = extract_m6_step_features(
+                obs_k_aug, obs_tr, units="normalized",
+                use_nominal_slew=self.m6_cfg.use_nominal_slew, obs_version=obs_v, action_space=act_s, device=dev,
+            )
             obs_tr = feats[7]
             for k_nm, ft in zip(_SEQ_KEYS, feats[:7]):
                 pre_buf[k_nm].append(ft)
             with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
                 op = self.policy.step(*feats[:7], pol_st)
             pol_st = op["state"]
-            a_raw = op["a_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
-            if k < k0 and bool(ext_pre_u.any().item()):
-                a_ext, pi_int = _incumbent_prehistory_action(obs_k, mode="prbs", k=k, b=B_u, m=M, gen=gen, pi_int=pi_int, device=dev)
-                a_raw = torch.where(ext_pre_u[:, None], sim_action_to_gauge(a_ext, gauge), a_raw)
-            _, clip_k = compute_public_write_auth_and_clip((obs_k_aug if gauge is not None else obs_k), a_raw, device=dev, unbatched=False, use_fp64=fp64)
             alive_k = (~(state.fail | state.tripped)).to(device=dev, dtype=torch.float32)[:, None]
-            exec_k_g = clip_k * alive_k
-            exec_k = (gauge_action_to_sim(exec_k_g, gauge) * alive_k) if gauge is not None else exec_k_g
-            obs_tr = obs_tr.with_prev_act(exec_k_g)
+            if is_box_v2:
+                db_k = op["delta_box_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
+                a_sim_k = box_v2_to_slew_action(db_k, obs_k, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev)
+                is_ext_k = ext_pre_u if (k < k0 and bool(ext_pre_u.any().item())) else None
+                if is_ext_k is not None:
+                    a_ext, pi_int = _incumbent_prehistory_action(obs_k, mode="prbs", k=k, b=B_u, m=M, gen=gen, pi_int=pi_int, device=dev)
+                    a_sim_k = torch.where(is_ext_k[:, None], a_ext, a_sim_k)
+                auth_k, clip_k = compute_public_write_auth_and_clip(obs_k, a_sim_k, device=dev, unbatched=False, use_fp64=fp64)
+                exec_k = clip_k * alive_k
+                du_req_box_pol = clip_delta_box_to_bounds(db_k, obs_k, auth_k & (alive_k > 0.5), device=dev, dtype=torch.float32)
+                if is_ext_k is not None:
+                    du_req_box_ext = slew_action_to_box_v2(exec_k, obs_k, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev, dtype=torch.float32)
+                    du_req_box_k = torch.where(is_ext_k[:, None], du_req_box_ext, du_req_box_pol)
+                else:
+                    du_req_box_k = du_req_box_pol
+                obs_tr = obs_tr.with_prev_act(sim_action_to_gauge(exec_k, gauge), prev_du_req_box=du_req_box_k)
+            else:
+                a_raw = op["a_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
+                if k < k0 and bool(ext_pre_u.any().item()):
+                    a_ext, pi_int = _incumbent_prehistory_action(obs_k, mode="prbs", k=k, b=B_u, m=M, gen=gen, pi_int=pi_int, device=dev)
+                    a_raw = torch.where(ext_pre_u[:, None], sim_action_to_gauge(a_ext, gauge), a_raw)
+                _, clip_k = compute_public_write_auth_and_clip((obs_k_aug if gauge is not None else obs_k), a_raw, device=dev, unbatched=False, use_fp64=fp64)
+                exec_k_g = clip_k * alive_k
+                exec_k = (gauge_action_to_sim(exec_k_g, gauge) * alive_k) if gauge is not None else exec_k_g
+                if need_box_tr:
+                    du_req_box_k = slew_action_to_box_v2(exec_k_g, (obs_k_aug if gauge is not None else obs_k), use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev, dtype=torch.float32)
+                    obs_tr = obs_tr.with_prev_act(exec_k_g, prev_du_req_box=du_req_box_k)
+                else:
+                    obs_tr = obs_tr.with_prev_act(exec_k_g)
             state, _ = hflash_step(batch, state, exec_k.to(sim_dev, batch.dtype), k, guard_mode=cfg.guard_mode, calm=bool(tkt.quiet), unpermute=True)
 
         # Clone into `G` identical CRN forks via select_units + clone_expand_state!
@@ -1878,7 +2043,10 @@ class M6Trainer:
             k_abs = k_fork + t_i
             obs_t = hflash_observe(batch_g, state_g, k_abs, units="normalized", unpaired=unpaired)
             obs_t_aug = apply_gauge_to_obs(_mask_obs_by_prior(obs_t, prior_g, tkt.prior_mode), gauge_g)
-            feats = extract_m6_step_features(obs_t_aug, obs_tr_g, units="normalized", use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev)
+            feats = extract_m6_step_features(
+                obs_t_aug, obs_tr_g, units="normalized",
+                use_nominal_slew=self.m6_cfg.use_nominal_slew, obs_version=obs_v, action_space=act_s, device=dev,
+            )
             mm, s_sign, obs_tr_g = feats[4], feats[5], feats[7]
             for k_nm, ft in zip(_SEQ_KEYS, feats[:7]):
                 h_buf[k_nm].append(ft)
@@ -1900,13 +2068,29 @@ class M6Trainer:
                 stoch_t = (stoch_fork_g & (t_i >= w_start_bg) & (t_i < w_end_bg)) if (w_start_bg is not None and w_end_bg is not None) else stoch_fork_g
                 u_raw = torch.where(stoch_t[:, None], u_raw, mu_t.clamp(-6.0, 6.0))
                 st_l.append(stoch_t)
-            a_pub = (torch.tanh(u_raw) * mm * s_sign).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
-            auth_t, clip_t = compute_public_write_auth_and_clip((obs_t_aug if gauge_g is not None else obs_t), a_pub, device=dev, unbatched=False, use_fp64=fp64)
-            act_m = auth_t & (mm > 0.5) & alive_pre[:, None]
-            am_f = act_m.float()
-            lp_old = (_squashed_gaussian_log_prob(u_raw, mu_lp, sig_lp) * am_f).sum(dim=-1) / am_f.sum(dim=-1).clamp_min(1.0)
-            exec_t_g = clip_t * alive_pre[:, None].float()
-            exec_t = (gauge_action_to_sim(exec_t_g, gauge_g) * alive_pre[:, None].float()) if gauge_g is not None else exec_t_g
+            if is_box_v2:
+                y_can = torch.tanh(u_raw) * mm
+                db_pub = (y_to_box_v2(y_can) * s_sign).nan_to_num(0.0, 0.0, 0.0).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
+                a_sim_in = box_v2_to_slew_action(db_pub, obs_t, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev)
+                auth_t, clip_t = compute_public_write_auth_and_clip(obs_t, a_sim_in, device=dev, unbatched=False, use_fp64=fp64)
+                act_m = auth_t & (mm > 0.5) & alive_pre[:, None]
+                am_f = act_m.float()
+                lp_old = (_squashed_gaussian_log_prob(u_raw, mu_lp, sig_lp) * am_f).sum(dim=-1) / am_f.sum(dim=-1).clamp_min(1.0)
+                exec_t = clip_t * alive_pre[:, None].float()
+                exec_t_g = sim_action_to_gauge(exec_t, gauge_g)
+                du_req_box_t = clip_delta_box_to_bounds(db_pub, obs_t, auth_t & alive_pre[:, None], device=dev, dtype=torch.float32)
+            else:
+                a_pub = (torch.tanh(u_raw) * mm * s_sign).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
+                auth_t, clip_t = compute_public_write_auth_and_clip((obs_t_aug if gauge_g is not None else obs_t), a_pub, device=dev, unbatched=False, use_fp64=fp64)
+                act_m = auth_t & (mm > 0.5) & alive_pre[:, None]
+                am_f = act_m.float()
+                lp_old = (_squashed_gaussian_log_prob(u_raw, mu_lp, sig_lp) * am_f).sum(dim=-1) / am_f.sum(dim=-1).clamp_min(1.0)
+                exec_t_g = clip_t * alive_pre[:, None].float()
+                exec_t = (gauge_action_to_sim(exec_t_g, gauge_g) * alive_pre[:, None].float()) if gauge_g is not None else exec_t_g
+                du_req_box_t = (
+                    slew_action_to_box_v2(exec_t_g, (obs_t_aug if gauge_g is not None else obs_t), use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev, dtype=torch.float32)
+                    if need_box_tr else None
+                )
             if oracle is not None and art3_g is not None:
                 obs_clean_t = compute_obs_clean_mask(batch_g, state_g, obs_t, k_abs, teacher_kind="oracle_m2", device=dev)
                 if batch_g.cap is not None:
@@ -1929,8 +2113,15 @@ class M6Trainer:
                     a_pub_r = (a_oc_r.to(dev) * s_sign).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0).masked_fill(outer_pi_bm, 0.0)
                     _, a_o_pub = compute_public_write_auth_and_clip(obs_t, a_pub_r, device=dev, unbatched=False, use_fp64=fp64)
                     a_o_can = (a_o_pub.masked_fill(outer_pi_bm, 0.0) * s_sign * mm).clamp(-1.0, 1.0)
-                ora_l.append(sim_action_to_gauge(a_o_can, gauge_g)); bcm_l.append(bc_m_t)
-            obs_tr_g = obs_tr_g.with_prev_act(exec_t_g)
+                if is_box_v2:
+                    ora_l.append(_slew_to_box_v2_y_target(a_o_can, obs_t, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev))
+                else:
+                    ora_l.append(sim_action_to_gauge(a_o_can, gauge_g))
+                bcm_l.append(bc_m_t)
+            if du_req_box_t is not None:
+                obs_tr_g = obs_tr_g.with_prev_act(exec_t_g, prev_du_req_box=du_req_box_t)
+            else:
+                obs_tr_g = obs_tr_g.with_prev_act(exec_t_g)
             state_g, os_t = hflash_step(batch_g, state_g, exec_t.to(sim_dev, batch.dtype), k_abs, guard_mode=cfg.guard_mode, calm=bool(tkt.quiet), unpermute=True)
             ct, evt = _step_cost(os_t, dev, extra_dead=~alive_pre)
             trip_g = trip_g | evt
@@ -1941,17 +2132,32 @@ class M6Trainer:
             k_abs = k_fork + H + t_tail
             obs_t = hflash_observe(batch_g, state_g, k_abs, units="normalized", unpaired=unpaired)
             obs_t_aug = apply_gauge_to_obs(_mask_obs_by_prior(obs_t, prior_g, tkt.prior_mode), gauge_g)
-            feats = extract_m6_step_features(obs_t_aug, obs_tr_g, units="normalized", use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev)
+            feats = extract_m6_step_features(
+                obs_t_aug, obs_tr_g, units="normalized",
+                use_nominal_slew=self.m6_cfg.use_nominal_slew, obs_version=obs_v, action_space=act_s, device=dev,
+            )
             obs_tr_g = feats[7]
             alive_t = (~(state_g.fail | state_g.tripped)).to(device=dev, dtype=torch.bool)
             with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
                 og = self.policy.step(*feats[:7], pol_st_g)
             pol_st_g = og["state"]
-            a_pub = og["a_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
-            _, clip_t = compute_public_write_auth_and_clip((obs_t_aug if gauge_g is not None else obs_t), a_pub, device=dev, unbatched=False, use_fp64=fp64)
-            exec_t_g = clip_t * alive_t[:, None].float()
-            exec_t = (gauge_action_to_sim(exec_t_g, gauge_g) * alive_t[:, None].float()) if gauge_g is not None else exec_t_g
-            obs_tr_g = obs_tr_g.with_prev_act(exec_t_g)
+            if is_box_v2:
+                db_pub = og["delta_box_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
+                a_sim_in = box_v2_to_slew_action(db_pub, obs_t, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev)
+                auth_t, clip_t = compute_public_write_auth_and_clip(obs_t, a_sim_in, device=dev, unbatched=False, use_fp64=fp64)
+                exec_t = clip_t * alive_t[:, None].float()
+                du_req_box_t = clip_delta_box_to_bounds(db_pub, obs_t, auth_t & alive_t[:, None], device=dev, dtype=torch.float32)
+                obs_tr_g = obs_tr_g.with_prev_act(sim_action_to_gauge(exec_t, gauge_g), prev_du_req_box=du_req_box_t)
+            else:
+                a_pub = og["a_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
+                _, clip_t = compute_public_write_auth_and_clip((obs_t_aug if gauge_g is not None else obs_t), a_pub, device=dev, unbatched=False, use_fp64=fp64)
+                exec_t_g = clip_t * alive_t[:, None].float()
+                exec_t = (gauge_action_to_sim(exec_t_g, gauge_g) * alive_t[:, None].float()) if gauge_g is not None else exec_t_g
+                if need_box_tr:
+                    du_req_box_t = slew_action_to_box_v2(exec_t_g, (obs_t_aug if gauge_g is not None else obs_t), use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev, dtype=torch.float32)
+                    obs_tr_g = obs_tr_g.with_prev_act(exec_t_g, prev_du_req_box=du_req_box_t)
+                else:
+                    obs_tr_g = obs_tr_g.with_prev_act(exec_t_g)
             state_g, os_t = hflash_step(batch_g, state_g, exec_t.to(sim_dev, batch.dtype), k_abs, guard_mode=cfg.guard_mode, calm=bool(tkt.quiet), unpermute=True)
             ct, evt = _step_cost(os_t, dev, extra_dead=~alive_t)
             trip_g = trip_g | evt
@@ -2240,6 +2446,9 @@ class M6Trainer:
         ext_pre_u = (torch.rand(B_u, generator=gen) < 0.5).to(dev) if unpaired else torch.zeros(B_u, device=dev, dtype=torch.bool)
         pi_int = torch.zeros((B_u, M), device=dev, dtype=torch.float32)
 
+        obs_v, act_s = self.m6_cfg.obs_version, self.m6_cfg.action_space
+        is_box_v2 = act_s == "box_v2"
+        need_box_tr = is_box_v2 or (obs_v == "clean_v2")
         obs_tr: Optional[M6ObsTracker] = None
         pol_st: Optional[M6State] = None
         crit_st: Optional[M6PrivState] = None
@@ -2251,7 +2460,8 @@ class M6Trainer:
             obs_k_aug = apply_gauge_to_obs(_mask_obs_by_prior(obs_k, prior_b, tkt.prior_mode), gauge)
             feats = extract_m6_step_features(
                 obs_k_aug, obs_tr,
-                units="normalized", use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev,
+                units="normalized", use_nominal_slew=self.m6_cfg.use_nominal_slew,
+                obs_version=obs_v, action_space=act_s, device=dev,
             )
             cv_f, mv_f, pair_pr, cm, mm, s_sign, _, obs_tr = feats
             p_cv, p_mv, p_edge = extract_m6_priv_step_features(
@@ -2263,15 +2473,37 @@ class M6Trainer:
                 op = self.policy.step(*feats[:7], pol_st)
                 oc = self.priv_critic.step(cv_f, mv_f, pair_pr, p_cv, p_mv, p_edge, cm, mm, crit_st)
             pol_st, crit_st = op["state"], oc["state"]
-            a_raw = op["a_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
-            if bool(ext_pre_u.any().item()):
-                a_ext, pi_int = _incumbent_prehistory_action(obs_k, mode="prbs", k=k, b=B_u, m=M, gen=gen, pi_int=pi_int, device=dev)
-                a_raw = torch.where(ext_pre_u[:, None], sim_action_to_gauge(a_ext, gauge), a_raw)
-            _, clip_k = compute_public_write_auth_and_clip((obs_k_aug if gauge is not None else obs_k), a_raw, device=dev, unbatched=False, use_fp64=fp64)
             alive_k = (~(state.fail | state.tripped)).to(device=dev, dtype=torch.float32)[:, None]
-            exec_k_g = clip_k * alive_k
-            exec_k = (gauge_action_to_sim(exec_k_g, gauge) * alive_k) if gauge is not None else exec_k_g
-            obs_tr, prev_yt = obs_tr.with_prev_act(exec_k_g), state.yt.clone()
+            if is_box_v2:
+                db_k = op["delta_box_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
+                a_sim_k = box_v2_to_slew_action(db_k, obs_k, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev)
+                is_ext_k = ext_pre_u if bool(ext_pre_u.any().item()) else None
+                if is_ext_k is not None:
+                    a_ext, pi_int = _incumbent_prehistory_action(obs_k, mode="prbs", k=k, b=B_u, m=M, gen=gen, pi_int=pi_int, device=dev)
+                    a_sim_k = torch.where(is_ext_k[:, None], a_ext, a_sim_k)
+                auth_k, clip_k = compute_public_write_auth_and_clip(obs_k, a_sim_k, device=dev, unbatched=False, use_fp64=fp64)
+                exec_k = clip_k * alive_k
+                du_req_box_pol = clip_delta_box_to_bounds(db_k, obs_k, auth_k & (alive_k > 0.5), device=dev, dtype=torch.float32)
+                if is_ext_k is not None:
+                    du_req_box_ext = slew_action_to_box_v2(exec_k, obs_k, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev, dtype=torch.float32)
+                    du_req_box_k = torch.where(is_ext_k[:, None], du_req_box_ext, du_req_box_pol)
+                else:
+                    du_req_box_k = du_req_box_pol
+                obs_tr = obs_tr.with_prev_act(sim_action_to_gauge(exec_k, gauge), prev_du_req_box=du_req_box_k)
+            else:
+                a_raw = op["a_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
+                if bool(ext_pre_u.any().item()):
+                    a_ext, pi_int = _incumbent_prehistory_action(obs_k, mode="prbs", k=k, b=B_u, m=M, gen=gen, pi_int=pi_int, device=dev)
+                    a_raw = torch.where(ext_pre_u[:, None], sim_action_to_gauge(a_ext, gauge), a_raw)
+                _, clip_k = compute_public_write_auth_and_clip((obs_k_aug if gauge is not None else obs_k), a_raw, device=dev, unbatched=False, use_fp64=fp64)
+                exec_k_g = clip_k * alive_k
+                exec_k = (gauge_action_to_sim(exec_k_g, gauge) * alive_k) if gauge is not None else exec_k_g
+                if need_box_tr:
+                    du_req_box_k = slew_action_to_box_v2(exec_k_g, (obs_k_aug if gauge is not None else obs_k), use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev, dtype=torch.float32)
+                    obs_tr = obs_tr.with_prev_act(exec_k_g, prev_du_req_box=du_req_box_k)
+                else:
+                    obs_tr = obs_tr.with_prev_act(exec_k_g)
+            prev_yt = state.yt.clone()
             state, _ = hflash_step(batch, state, exec_k.to(sim_dev, batch.dtype), k, guard_mode=cfg.guard_mode, calm=bool(tkt.quiet), unpermute=True)
 
         eps_all = torch.randn((H, B_u, M), generator=gen, dtype=torch.float32).to(dev)
@@ -2301,7 +2533,8 @@ class M6Trainer:
             obs_t_aug = apply_gauge_to_obs(_mask_obs_by_prior(obs_t, prior_b, tkt.prior_mode), gauge)
             feats = extract_m6_step_features(
                 obs_t_aug, obs_tr,
-                units="normalized", use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev,
+                units="normalized", use_nominal_slew=self.m6_cfg.use_nominal_slew,
+                obs_version=obs_v, action_space=act_s, device=dev,
             )
             cv_f, mv_f, pair_pr, cm, mm, s_sign, _, obs_tr = feats
             p_cv, p_mv, p_edge = extract_m6_priv_step_features(
@@ -2324,7 +2557,10 @@ class M6Trainer:
                 keff_t, sprof_t, rhp_t = (sr_t[0].to(dev), sr_t[1].to(dev), sr_t[2].to(dev)) if sr_t is not None else (
                     priv["k_eff_raw"], torch.zeros((B_u, C, M, 4), device=dev), torch.zeros((B_u, C, M), device=dev)
                 )
-                keff_t, sprof_t = scale_sr_targets_for_gauge(keff_t, sprof_t, gauge)
+                if is_box_v2:
+                    keff_t, sprof_t = _scale_sr_targets_for_box_v2(keff_t, sprof_t, obs_t, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev)
+                else:
+                    keff_t, sprof_t = scale_sr_targets_for_gauge(keff_t, sprof_t, gauge)
                 fr_t, stk_t = extract_fault_targets_m2(batch, state, k_abs, device=dev)
                 for k_a, v_a in zip(
                     aux_buf,
@@ -2345,14 +2581,31 @@ class M6Trainer:
                 stoch_t = (t_i >= w_start_u) & (t_i < w_end_u)
                 u_raw = torch.where(stoch_t[:, None], u_raw, mu_t.clamp(-6.0, 6.0))
                 st_l.append(stoch_t)
-            a_pub = (torch.tanh(u_raw) * mm * s_sign).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
-            auth_t, clip_t = compute_public_write_auth_and_clip((obs_t_aug if gauge is not None else obs_t), a_pub, device=dev, unbatched=False, use_fp64=fp64)
-            act_m = auth_t & (mm > 0.5) & alive_pre[:, None]
-            am_f = act_m.float()
-            lp_old = (_squashed_gaussian_log_prob(u_raw, mu_t, sig_t) * am_f).sum(dim=-1) / am_f.sum(dim=-1).clamp_min(1.0)
-            exec_t_g = clip_t * alive_pre[:, None].float()
-            exec_t = (gauge_action_to_sim(exec_t_g, gauge) * alive_pre[:, None].float()) if gauge is not None else exec_t_g
-            obs_tr, prev_yt = obs_tr.with_prev_act(exec_t_g), state.yt.clone()
+            if is_box_v2:
+                y_can = torch.tanh(u_raw) * mm
+                db_pub = (y_to_box_v2(y_can) * s_sign).nan_to_num(0.0, 0.0, 0.0).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
+                a_sim_in = box_v2_to_slew_action(db_pub, obs_t, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev)
+                auth_t, clip_t = compute_public_write_auth_and_clip(obs_t, a_sim_in, device=dev, unbatched=False, use_fp64=fp64)
+                act_m = auth_t & (mm > 0.5) & alive_pre[:, None]
+                am_f = act_m.float()
+                lp_old = (_squashed_gaussian_log_prob(u_raw, mu_t, sig_t) * am_f).sum(dim=-1) / am_f.sum(dim=-1).clamp_min(1.0)
+                exec_t = clip_t * alive_pre[:, None].float()
+                du_req_box_t = clip_delta_box_to_bounds(db_pub, obs_t, auth_t & alive_pre[:, None], device=dev, dtype=torch.float32)
+                obs_tr = obs_tr.with_prev_act(sim_action_to_gauge(exec_t, gauge), prev_du_req_box=du_req_box_t)
+            else:
+                a_pub = (torch.tanh(u_raw) * mm * s_sign).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
+                auth_t, clip_t = compute_public_write_auth_and_clip((obs_t_aug if gauge is not None else obs_t), a_pub, device=dev, unbatched=False, use_fp64=fp64)
+                act_m = auth_t & (mm > 0.5) & alive_pre[:, None]
+                am_f = act_m.float()
+                lp_old = (_squashed_gaussian_log_prob(u_raw, mu_t, sig_t) * am_f).sum(dim=-1) / am_f.sum(dim=-1).clamp_min(1.0)
+                exec_t_g = clip_t * alive_pre[:, None].float()
+                exec_t = (gauge_action_to_sim(exec_t_g, gauge) * alive_pre[:, None].float()) if gauge is not None else exec_t_g
+                if need_box_tr:
+                    du_req_box_t = slew_action_to_box_v2(exec_t_g, (obs_t_aug if gauge is not None else obs_t), use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev, dtype=torch.float32)
+                    obs_tr = obs_tr.with_prev_act(exec_t_g, prev_du_req_box=du_req_box_t)
+                else:
+                    obs_tr = obs_tr.with_prev_act(exec_t_g)
+            prev_yt = state.yt.clone()
             state, os_t = hflash_step(batch, state, exec_t.to(sim_dev, batch.dtype), k_abs, guard_mode=cfg.guard_mode, calm=bool(tkt.quiet), unpermute=True)
             ct, evt = _step_cost(os_t, dev, extra_dead=~alive_pre)
             trip_u = trip_u | evt
@@ -2363,7 +2616,8 @@ class M6Trainer:
         obs_b = hflash_observe(batch, state, k_boot, units="normalized", unpaired=unpaired)
         feats_b = extract_m6_step_features(
             apply_gauge_to_obs(_mask_obs_by_prior(obs_b, prior_b, tkt.prior_mode), gauge), obs_tr,
-            units="normalized", use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev,
+            units="normalized", use_nominal_slew=self.m6_cfg.use_nominal_slew,
+            obs_version=obs_v, action_space=act_s, device=dev,
         )
         p_cv_b, p_mv_b, p_edge_b = extract_m6_priv_step_features(
             batch, state, prev_yt, k_boot, told_mask=told_u, s_sign=feats_b[5], outer_pi_bm=outer_pi_bm, device=dev
@@ -2631,6 +2885,7 @@ class M6Trainer:
                             dual_mv=hin[6], s_sign=hin[5],
                             alive=al, has_prior=pair_pr[:, :, :, :, 2],
                             t_rel=t_rel_h, pre=0,
+                            edge_gate_mode=self.m6_cfg.edge_gate_mode,
                         )
                 else:
                     l_aux = torch.zeros((), device=dev, dtype=torch.float32)

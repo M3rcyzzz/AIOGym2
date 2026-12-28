@@ -21,15 +21,19 @@ import torch
 from aio.m4.control_v1 import ControlV1Session, parse_iso8601
 from aio.m4.m5_controller import compute_public_write_auth_and_clip
 from aio.m6.model import (
+    BOX_V2_MAX_DELTA,
     M6_ARCH_VERSION,
     M6Config,
     M6ObsTracker,
     M6Policy,
     M6State,
+    box_v2_to_slew_action,
+    clip_delta_box_to_bounds,
     extract_m6_step_features,
     load_deploy_checkpoint,
     m6_model_name,
     m6_param_count,
+    slew_action_to_box_v2,
 )
 from hflash.protocol.obs import Obs, PublicSpec
 
@@ -147,18 +151,51 @@ class AIOM6PublicController:
                     obs_d[k] = torch.zeros_like(v) if isinstance(v, torch.Tensor) else np.zeros_like(np.asarray(v))
             obs_in = obs_d
         cv_f, mv_f, prior, cm, mm, s_sign, dual_mv, next_tr = extract_m6_step_features(
-            obs_in, self._obs_tracker, units=self._effective_units(), use_nominal_slew=self.cfg.use_nominal_slew, device=self.device
+            obs_in,
+            self._obs_tracker,
+            units=self._effective_units(),
+            use_nominal_slew=self.cfg.use_nominal_slew,
+            obs_version=self.cfg.obs_version,
+            action_space=self.cfg.action_space,
+            device=self.device,
         )
         return unbatched, out_dev, out_dt, self.policy.step(cv_f, mv_f, prior, cm, mm, s_sign, dual_mv, self._m6_state), next_tr
 
     @torch.no_grad()
     def act(self, obs: Obs) -> torch.Tensor:
         unbatched, out_dev, out_dt, out, next_tr = self._prepare_and_step(obs)
-        a_raw = torch.nan_to_num(out["a_pub"], nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
-        write_auth_mask, clipped_req = compute_public_write_auth_and_clip(obs, a_raw, device=self.device, unbatched=unbatched, use_fp64=True)
-        a_auth = a_raw * write_auth_mask.to(a_raw.dtype)
-        out_action = clipped_req if (obs.get("mv_write_auth") is not None) else a_auth
-        self._obs_tracker, self._m6_state = next_tr.with_prev_act(clipped_req), out["state"].detach()
+        if self.cfg.action_space == "box_v2":
+            delta_box_pub = torch.nan_to_num(
+                out["delta_box_pub"], nan=0.0, posinf=BOX_V2_MAX_DELTA, neginf=-BOX_V2_MAX_DELTA
+            ).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
+            a_raw = box_v2_to_slew_action(
+                delta_box_pub, obs, use_nominal_slew=self.cfg.use_nominal_slew, device=self.device
+            )
+            write_auth_mask, clipped_req = compute_public_write_auth_and_clip(
+                obs, a_raw, device=self.device, unbatched=unbatched, use_fp64=True
+            )
+            a_auth = a_raw * write_auth_mask.to(a_raw.dtype)
+            out_action = clipped_req if (obs.get("mv_write_auth") is not None) else a_auth
+            # CRITICAL INVARIANCE: clip prev_du_req_box ONLY by physical box bounds [u_lo, u_hi] & write_auth, NEVER by mv_slew_nom!
+            du_req_box = clip_delta_box_to_bounds(
+                delta_box_pub, obs, write_auth_mask, device=self.device, dtype=next_tr.prev_u.dtype
+            )
+            self._obs_tracker = next_tr.with_prev_act(clipped_req, prev_du_req_box=du_req_box)
+        else:
+            a_raw = torch.nan_to_num(out["a_pub"], nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
+            write_auth_mask, clipped_req = compute_public_write_auth_and_clip(
+                obs, a_raw, device=self.device, unbatched=unbatched, use_fp64=True
+            )
+            a_auth = a_raw * write_auth_mask.to(a_raw.dtype)
+            out_action = clipped_req if (obs.get("mv_write_auth") is not None) else a_auth
+            if self.cfg.obs_version == "clean_v2":
+                du_req_box = slew_action_to_box_v2(
+                    clipped_req, obs, use_nominal_slew=self.cfg.use_nominal_slew, device=self.device, dtype=next_tr.prev_u.dtype
+                )
+                self._obs_tracker = next_tr.with_prev_act(clipped_req, prev_du_req_box=du_req_box)
+            else:
+                self._obs_tracker = next_tr.with_prev_act(clipped_req)
+        self._m6_state = out["state"].detach()
         self.last_raw_action = (a_auth[0] if unbatched else a_auth).detach().to(device=out_dev, dtype=out_dt)
         return (out_action[0] if unbatched else out_action).to(device=out_dev, dtype=out_dt)
 
@@ -169,7 +206,19 @@ class AIOM6PublicController:
         if unbatched and a_ext.ndim == 1:
             a_ext = a_ext.unsqueeze(0)
         _, clipped_ext = compute_public_write_auth_and_clip(obs, a_ext, device=self.device, unbatched=unbatched, use_fp64=True)
-        self._obs_tracker, self._m6_state, self.last_raw_action = next_tr.with_prev_act(clipped_ext), out["state"].detach(), None
+        if self.cfg.obs_version == "clean_v2" or self.cfg.action_space == "box_v2":
+            # Compute du_req_box in FP64 so k_slew cancels identically across gauge-scaled prehistories!
+            du_req_box = slew_action_to_box_v2(
+                clipped_ext.to(torch.float64),
+                obs,
+                use_nominal_slew=self.cfg.use_nominal_slew,
+                device=self.device,
+                dtype=torch.float64,
+            )
+            self._obs_tracker = next_tr.with_prev_act(clipped_ext, prev_du_req_box=du_req_box)
+        else:
+            self._obs_tracker = next_tr.with_prev_act(clipped_ext)
+        self._m6_state, self.last_raw_action = out["state"].detach(), None
 
 
 # ==============================================================================
@@ -266,16 +315,20 @@ class _M6ControlV1Bridge:
         z_mv = lambda: torch.zeros((1, nm), device=dev, dtype=f64)  # noqa: E731
         mv_pos, mv_lo, mv_hi, mv_slew, mv_slew_nom = z_mv(), z_mv(), torch.ones((1, nm), device=dev, dtype=f64), z_mv(), z_mv()
         mv_ach, mv_ach_ok, mv_sat, mv_conf, mv_req = z_mv(), z_mv(), z_mv(), torch.ones((1, nm), device=dev, dtype=f64), z_mv()
+        mv_w_auth, mv_win_open, mv_same_dim = torch.ones((1, nm), device=dev, dtype=f64), torch.ones((1, nm), device=dev, dtype=f64), z_mv()
         for j, mid in enumerate(s._mv_ids):
             ms, pcap, rm = s.mv_specs[mid], s._mv_port_caps[mid], row_k[nc + j]
             rng, nom_step = (ms.get("range") or [0.0, 100.0]), max(1e-9, float(s._mv_channels[mid].step))
             mv_req[0, j] = max(-1.0, min(1.0, float(rm[3])))
+            mv_same_dim[0, j] = 1.0 if bool(pcap["gap_subtractable"]) else 0.0
             if live_mvs is not None and mid in live_mvs:
                 st = live_mvs[mid]
                 lo_v = float(st["low"]) if st["low"] is not None else float(rng[0])
                 hi_v = float(st["high"]) if st["high"] is not None else float(rng[1])
                 base_v, conf_ok, act_v = (float(st["base"]) if st["base"] is not None else 0.0), bool(st.get("confirmed", True)), st.get("actual")
                 has_base = st["base"] is not None
+                mv_w_auth[0, j] = 1.0 if (st["reason"] is None and not bool(st.get("in_flight_busy", False))) else 0.0
+                mv_win_open[0, j] = 1.0 if bool(st.get("write_window_open", True)) else 0.0
             else:
                 ma, lims = float(ms.get("max_age_s", s.default_max_age_s)), (ms.get("limits") or {})
                 lo_v = float(lims["low"]) if lims.get("low") is not None else float(rng[0])
@@ -300,12 +353,44 @@ class _M6ControlV1Bridge:
             "mv_ach_known": mv_ach_ok, "mv_sat": mv_sat, "mv_confirmed": mv_conf, "pairing": (pair_sign.abs() > 0.5).to(f64),
             "pair_sign": pair_sign, "gain_sign": z_mv(), "dt": torch.tensor([s.period_s], device=dev, dtype=f64),
         }
-        tr_in = self._obs_tracker.with_prev_act(mv_req) if self._obs_tracker is not None else None
+        if self.policy.cfg.obs_version == "clean_v2":
+            obs_dict["mv_write_auth"] = mv_w_auth
+            obs_dict["mv_write_window_open"] = mv_win_open
+            obs_dict["mv_ach_same_dim"] = mv_same_dim
+        w_mv_f = (mv_hi - mv_lo).clamp_min(0.0)
+        du_req_box = torch.where(w_mv_f > 1e-9, (mv_req * mv_slew_nom) / w_mv_f.clamp_min(1e-9), torch.zeros_like(w_mv_f))
+        if self._obs_tracker is not None:
+            tr_in = (
+                self._obs_tracker.with_prev_act(mv_req, prev_du_req_box=du_req_box)
+                if (self.policy.cfg.obs_version == "clean_v2" or self.policy.cfg.action_space == "box_v2")
+                else self._obs_tracker.with_prev_act(mv_req)
+            )
+        else:
+            tr_in = None
         cv_f, mv_f, prior, cm, mm, s_sign, dual_mv, next_tr = extract_m6_step_features(
-            obs_dict, tr_in, units="physical", use_nominal_slew=self.policy.cfg.use_nominal_slew, device=dev
+            obs_dict,
+            tr_in,
+            units="physical",
+            use_nominal_slew=self.policy.cfg.use_nominal_slew,
+            obs_version=self.policy.cfg.obs_version,
+            action_space=self.policy.cfg.action_space,
+            device=dev,
         )
         out = self.policy.step(cv_f, mv_f, prior, cm, mm, s_sign, dual_mv, self._m6_state)
-        self._obs_tracker, self._m6_state = next_tr.with_prev_act(mv_req), out["state"].detach()
+        if self.policy.cfg.action_space == "box_v2":
+            db_pub = torch.nan_to_num(
+                out["delta_box_pub"], nan=0.0, posinf=BOX_V2_MAX_DELTA, neginf=-BOX_V2_MAX_DELTA
+            ).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
+            du_next = clip_delta_box_to_bounds(db_pub, obs_dict, (mv_w_auth > 0.5) & (mv_win_open > 0.5), device=dev, dtype=next_tr.prev_u.dtype)
+            self._obs_tracker = next_tr.with_prev_act(mv_req, prev_du_req_box=du_next)
+            self._m6_state = out["state"].detach()
+            return db_pub[0]
+        self._obs_tracker = (
+            next_tr.with_prev_act(mv_req, prev_du_req_box=du_req_box)
+            if self.policy.cfg.obs_version == "clean_v2"
+            else next_tr.with_prev_act(mv_req)
+        )
+        self._m6_state = out["state"].detach()
         return out["a_pub"][0]
 
     @torch.no_grad()
@@ -324,16 +409,25 @@ class _M6ControlV1Bridge:
             self._encoded_ticks += 1
         if a_last is None:
             return [0.0] * len(s._mv_ids)
-        a_vec = torch.nan_to_num(a_last, nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
+        is_box = self.policy.cfg.action_space == "box_v2"
+        lim = BOX_V2_MAX_DELTA if is_box else 1.0
+        a_vec = torch.nan_to_num(a_last, nan=0.0, posinf=lim, neginf=-lim).clamp(-lim, lim)
         moves: list[float] = []
         for j, mid in enumerate(s._mv_ids):
             st = s._last_mv_states.get(mid)
             if st is None or st["reason"] is not None or not bool(st.get("write_window_open", True)) or bool(st.get("in_flight_busy", False)):
                 moves.append(0.0)
                 continue
-            nom = float(s._mv_channels[mid].step)
-            eff = min(nom, max(0.0, float(st["high"]) - float(st["low"]))) if (st["low"] is not None and st["high"] is not None) else nom
-            raw_d = float(a_vec[j].item()) * eff
+            if is_box:
+                ms = s.mv_specs[mid]
+                rng = ms.get("range") or [0.0, 100.0]
+                lo_v = float(st["low"]) if st["low"] is not None else float(rng[0])
+                hi_v = float(st["high"]) if st["high"] is not None else float(rng[1])
+                raw_d = float(a_vec[j].item()) * max(0.0, hi_v - lo_v)
+            else:
+                nom = float(s._mv_channels[mid].step)
+                eff = min(nom, max(0.0, float(st["high"]) - float(st["low"]))) if (st["low"] is not None and st["high"] is not None) else nom
+                raw_d = float(a_vec[j].item()) * eff
             up, dn = float(st["up_avail"]), float(st["down_avail"])
             moves.append((min(1.0, raw_d / up) if up > 1e-12 else 0.0) if raw_d > 0.0 else ((max(-1.0, raw_d / dn) if dn > 1e-12 else 0.0) if raw_d < 0.0 else 0.0))
         return moves

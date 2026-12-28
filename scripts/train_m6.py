@@ -48,6 +48,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--selective-graph", action=argparse.BooleanOptionalAction, default=False,
         help="Enable AIO M.6.1 selective null-slot cross-loop edge aggregation and SDPA zero-value sink key",
     )
+    ap.add_argument(
+        "--obs-version", type=str, default="m2_legacy", choices=("m2_legacy", "clean_v2"),
+        help="Public feature extractor version ('m2_legacy' 16-D MV or M.6.2 'clean_v2' 20-D MV zero-debt)",
+    )
+    ap.add_argument(
+        "--action-space", type=str, default="slew_v1", choices=("slew_v1", "box_v2"),
+        help="Policy action parameterization ('slew_v1' slew units or M.6.2 'box_v2' physical box-fraction cubic)",
+    )
+    ap.add_argument(
+        "--edge-gate-mode", type=str, default="sigmoid_sq", choices=("sigmoid_sq", "softmax_sink"),
+        help="Selective edge gate mode ('sigmoid_sq' or M.6.2 scale-invariant 'softmax_sink')",
+    )
     ap.add_argument("--out", "--out-dir", dest="out_dir", type=str, default="runs/m6")
     ap.add_argument("--seed", type=int, default=6001)
     ap.add_argument("--device", type=str, default="auto")
@@ -174,6 +186,7 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
 
     return M6TrainConfig(
         size=str(_pick(args.size, "flagship", "flagship", flagship=fl)), selective_graph=bool(args.selective_graph),
+        obs_version=str(args.obs_version), action_space=str(args.action_space), edge_gate_mode=str(args.edge_gate_mode),  # type: ignore[arg-type]
         out_dir=str(args.out_dir), seed=int(args.seed),
         device=str(args.device), bf16=bool(_pick(args.bf16, True, True, flagship=fl)), compile_model=bool(args.compile_model),
         grad_ckpt=_pick(args.grad_ckpt, True, True, flagship=fl), grad_ckpt_min_nodes=int(args.grad_ckpt_min_nodes),

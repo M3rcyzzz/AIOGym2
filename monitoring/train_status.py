@@ -283,7 +283,7 @@ def _is_m6_run(name, cmd=None, rows=None, config=None, ledger=None):
             return True
     if isinstance(ledger, dict) and str(ledger.get('schema') or '').strip().lower().startswith('aio-m6-'):
         return True
-    if isinstance(name, str) and re.match(r'^(?:m6(?:\.?1)?[_-]|aio[-_.]?m\.?6)', name.strip(), re.I):
+    if isinstance(name, str) and re.match(r'^(?:m6(?:\.?\d+)?[_-]|aio[-_.]?m\.?6)', name.strip(), re.I):
         return True
     return False
 
@@ -423,13 +423,31 @@ def _parse_m6_label(name, cmd=None, config=None):
 
     model_name = cfg.get('model_name') if isinstance(cfg.get('model_name'), str) and cfg.get('model_name').strip() else None
 
+    cfg_obs_v = str(_cfg_get(cfg, 'obs_version') or '').strip().lower()
+    cfg_act_s = str(_cfg_get(cfg, 'action_space') or '').strip().lower()
+    cfg_eg_m = str(_cfg_get(cfg, 'edge_gate_mode') or '').strip().lower()
+    cmd_obs_v = str(flag(toks, '--obs-version', str) or '').strip().lower() if toks else ''
+    cmd_act_s = str(flag(toks, '--action-space', str) or '').strip().lower() if toks else ''
+    cmd_eg_m = str(flag(toks, '--edge-gate-mode', str) or '').strip().lower() if toks else ''
+    is_m62 = (
+        cfg_obs_v == 'clean_v2'
+        or cfg_act_s == 'box_v2'
+        or cfg_eg_m == 'softmax_sink'
+        or cmd_obs_v == 'clean_v2'
+        or cmd_act_s == 'box_v2'
+        or cmd_eg_m == 'softmax_sink'
+        or ('m62' in parts)
+        or bool(re.search(r'(?:^|[._\-\s])m\.?6\.2(?:$|[._\-\s])', raw_name, re.I))
+        or bool(model_name and re.search(r'\bm\.?6\.2\b', model_name, re.I))
+    )
+
     cfg_selective = (
         bool(cfg.get('selective_graph'))
         or (isinstance(cfg.get('m6_cfg'), dict) and bool(cfg['m6_cfg'].get('selective_graph')))
         or (isinstance(cfg.get('train_cfg'), dict) and bool(cfg['train_cfg'].get('selective_graph')))
     )
     cmd_selective = _bool_flag(toks, '--selective-graph', '--no-selective-graph')
-    is_m61 = (
+    is_m61 = (not is_m62) and (
         cfg_selective
         or (cmd_selective is True)
         or ('m61' in parts)
@@ -442,7 +460,7 @@ def _parse_m6_label(name, cmd=None, config=None):
         param_tag = _format_m6_params_tag(_cfg_get(cfg, 'n_params'))
 
     if not param_tag and raw_name:
-        tail_name = re.sub(r'^(?:aio[-_.\s]*)?m\.?6(?:\.?1)?(?:[._\-]+|$)', '', raw_name, flags=re.I)
+        tail_name = re.sub(r'^(?:aio[-_.\s]*)?m\.?6(?:\.?\d+)?(?:[._\-]+|$)', '', raw_name, flags=re.I)
         m_pm = re.search(r'(?:^|[._\-a-z])(\d+(?:\.\d+)?)m(?=$|[._\-])', tail_name, re.I)
         if m_pm:
             pm = float(m_pm.group(1))
@@ -483,14 +501,22 @@ def _parse_m6_label(name, cmd=None, config=None):
         if m_seed:
             seed = int(m_seed.group(1))
 
-    series = 'AIO M.6.1' if is_m61 else 'AIO M.6'
+    series = 'AIO M.6.2' if is_m62 else ('AIO M.6.1' if is_m61 else 'AIO M.6')
     if model_name:
         clean_name = re.sub(r'\.PureNeural$', '', model_name).strip()
         clean_name = re.sub(r'^AIO[-_\s]+M\.?6(?=[.\s]|$)', 'AIO M.6', clean_name, flags=re.I)
-        if is_m61 and not re.match(r'^AIO M\.6\.1(?=[.\s]|$)', clean_name, flags=re.I):
+        if is_m62:
+            if not re.match(r'^AIO M\.6\.2(?=[.\s]|$)', clean_name, flags=re.I):
+                clean_name = re.sub(r'^AIO M\.6(?:\.1)?(?=[.\s]|$)', 'AIO M.6.2', clean_name, flags=re.I)
+            if not re.search(r'\.ZeroKnob\b', clean_name, flags=re.I):
+                clean_name = f'{clean_name}.ZeroKnob'
+        elif is_m61 and not re.match(r'^AIO M\.6\.1(?=[.\s]|$)', clean_name, flags=re.I):
             clean_name = re.sub(r'^AIO M\.6(?=[.\s]|$)', 'AIO M.6.1', clean_name, flags=re.I)
         base_en = clean_name
         base_zh = clean_name
+    elif is_m62:
+        base_en = f'AIO M.6.2.{param_tag}.ZeroKnob' if param_tag else 'AIO M.6.2.ZeroKnob'
+        base_zh = base_en
     elif param_tag:
         base_en = f'{series}.{param_tag}'
         base_zh = f'{series}.{param_tag}'
@@ -540,7 +566,24 @@ def _parse_m6_label(name, cmd=None, config=None):
     is_p1_aux_siso = is_p1_siso and ('aux' in parts)
     en_bits = [base_en]
     zh_bits = [base_zh]
-    if is_m61:
+    if is_m62:
+        if is_p2_aac:
+            en_bits.append('Phase 2 Closed-Loop RL')
+            zh_bits.append('二阶段闭环强化学习')
+        elif is_p2_rloo:
+            en_bits.append('Phase 2 Black-Box RL')
+            zh_bits.append('二阶段纯黑盒强化学习')
+        elif phase1_teacher in ('omniplan', 'priv_teacher'):
+            if is_p1_siso:
+                en_bits.append('Phase 1 Distillation + SISO')
+                zh_bits.append('一阶段蒸馏（含 SISO 覆盖）')
+            else:
+                en_bits.append('Phase 1 Distillation')
+                zh_bits.append('一阶段蒸馏')
+        elif is_explicit_p1 or phase1_teacher == 'oracle':
+            en_bits.append('Phase 1')
+            zh_bits.append('一阶段')
+    elif is_m61:
         if is_p2_aac:
             en_bits.append('Selective Null-Slot · Phase 2 Closed-Loop RL')
             zh_bits.append('选择性空槽跨回路 · 二阶段闭环强化学习')

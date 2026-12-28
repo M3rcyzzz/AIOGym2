@@ -67,9 +67,10 @@ class M6PrivConfig:
     n_heads: int = 4
     d_z: int = 64
     d_z_edge: int = 32
+    mf_dim: int = MF_M6
 
     def __post_init__(self) -> None:
-        if any(int(v) <= 0 for v in (self.d_ch, self.d_edge, self.n_layers, self.n_heads, self.d_z, self.d_z_edge)):
+        if any(int(v) <= 0 for v in (self.d_ch, self.d_edge, self.n_layers, self.n_heads, self.d_z, self.d_z_edge, self.mf_dim)):
             raise ValueError(f"M6PrivConfig dimensions must be positive, got {self}")
         if int(self.d_ch) % int(self.n_heads) != 0:
             raise ValueError(f"d_ch={self.d_ch} must be divisible by n_heads={self.n_heads}")
@@ -168,7 +169,7 @@ class M6PrivBackbone(nn.Module):
         super().__init__()
         self.cfg = cfg if cfg is not None else M6PrivConfig()
         d, de = self.cfg.d_ch, self.cfg.d_edge
-        self.cv_proj, self.mv_proj = nn.Linear(CF_M6 + P_CV_DIM, d), nn.Linear(MF_M6 + P_MV_DIM, d)
+        self.cv_proj, self.mv_proj = nn.Linear(CF_M6 + P_CV_DIM, d), nn.Linear(int(self.cfg.mf_dim) + P_MV_DIM, d)
         self.role_cv, self.role_mv = nn.Parameter(torch.empty(d)), nn.Parameter(torch.empty(d))
         nn.init.normal_(self.role_cv, std=0.02)
         nn.init.normal_(self.role_mv, std=0.02)
@@ -366,10 +367,13 @@ class M6PrivTeacher(nn.Module):
         nn.init.normal_(self.log_std_head.weight, std=0.02 / math.sqrt(float(d)))
         nn.init.constant_(self.log_std_head.bias, LOG_STD_INIT_BIAS)
         self.value_head = _PrivValueHead(d)
-        # Mask previous-action channels [1=du_can, 2=pa_can, 8=du_slew_can, 9=act_slip] so the Markov
-        # privileged teacher cannot short-circuit via prev_act causal confusion (de Haan et al. 2019).
-        mv_cmask = torch.ones(MF_M6, dtype=torch.float32)
-        mv_cmask[[1, 2, 8, 9]] = 0.0
+        # Mask previous-action channels so the Markov privileged teacher cannot short-circuit via prev_act causal confusion.
+        mf_dim = int(self.cfg.mf_dim)
+        mv_cmask = torch.ones(mf_dim, dtype=torch.float32)
+        if mf_dim == 20:
+            mv_cmask[[1, 2, 3, 19]] = 0.0
+        else:
+            mv_cmask[[1, 2, 8, 9]] = 0.0
         self.register_buffer("_mv_causal_mask", mv_cmask, persistent=False)
 
     def _mask_mv_shortcuts(self, mv_feat: torch.Tensor) -> torch.Tensor:
