@@ -136,6 +136,8 @@ function clock(t: number, lang: string) {
   return new Date(t * 1000).toLocaleString(lang === "zh" ? "zh-CN" : "en-GB", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "Asia/Shanghai" })
 }
 
+const GENERIC_CATCHALL_PREFIX_RE = /^(?:m6_(?:flagship(?:250m)?|large(?:39m)?|xl(?:56m)?|base(?:26m)?|small))$/i
+
 function cleanFallbackLabel(raw: string): string {
   return raw
     .replace(/\.PureNeural\b/g, "")
@@ -143,15 +145,63 @@ function cleanFallbackLabel(raw: string): string {
     .trim()
 }
 
-function displayLabelOf(r: TrainRun, labels: TrainLabel[] | undefined, tr: (en: string, zh: string) => string, includeSeed = false) {
-  if (labelHit(r.name, labels)) return labelOf(r.name, labels, tr, includeSeed)
-  if (r.label) return cleanFallbackLabel(tr(r.label, r.label_zh ?? r.label))
+function stripTrailingSeed(raw: string): string {
+  return raw.replace(/\s*·\s*(?:seed|种子)\s*\d+\s*$/i, "").trim()
+}
+
+function backendLabelOf(r: TrainRun, tr: (en: string, zh: string) => string, includeSeed = false): string | null {
+  if (!r.label) return null
+  const cleaned = cleanFallbackLabel(tr(r.label, r.label_zh ?? r.label))
+  if (!cleaned) return null
+  if (!includeSeed) return stripTrailingSeed(cleaned) || cleaned
+  if (/\s*·\s*(?:seed|种子)\s*\d+\s*$/i.test(cleaned)) return cleaned
+  const m = /[-_]s(\d+)$/.exec(r.name)
+  return m ? `${cleaned} · ${tr("seed", "种子")} ${m[1]}` : cleaned
+}
+
+function shouldPreferBackendOverHit(r: TrainRun, hit: TrainLabel): boolean {
+  if (!r.label || hit.show === false) return false
+  const base = r.name.replace(/[-_]s\d+$/, "").replace(/^scr-/, "")
+  const hitPrefix = hit.prefix.replace(/^scr-/, "")
+  const isExact = base === hitPrefix
+  const backendEn = stripTrailingSeed(cleanFallbackLabel(r.label))
+  if (!backendEn) return false
+  const backendHasQualifier = backendEn.includes(" · ")
+  const backendHasNewSeries = /\bM\.(?:6\.[1-9]|[7-9])\b/i.test(backendEn)
+  // A generic catch-all prefix (e.g. `m6_flagship250m`) must never override a more specific
+  // run suffix (e.g. `m6_flagship250m_m61*`) or a backend label carrying stage/series detail.
+  if (GENERIC_CATCHALL_PREFIX_RE.test(hitPrefix)) {
+    if (backendHasQualifier || backendHasNewSeries) return true
+    if (!isExact && /\bm6(?:\.?[1-9])\b/i.test(base.slice(hitPrefix.length))) return true
+  }
+  // Even for a narrower curated prefix (e.g. `m6_flagship250m_m61`), if the run name carries an
+  // extra unmatched suffix and the curated label is generic (no stage qualifier outside parens)
+  // while the backend label supplies a specific stage/feature qualifier, prefer the backend label.
+  const curatedEnNoParens = hit.en.replace(/\([^)]*\)/g, "").trim()
+  if (!isExact && !curatedEnNoParens.includes(" · ") && backendHasQualifier) {
+    return true
+  }
+  return false
+}
+
+export function displayLabelOf(
+  r: TrainRun,
+  labels: TrainLabel[] | undefined,
+  tr: (en: string, zh: string) => string,
+  includeSeed = false,
+): string {
+  const hit = labelHit(r.name, labels)
+  if (hit && !shouldPreferBackendOverHit(r, hit)) {
+    return labelOf(r.name, labels, tr, includeSeed)
+  }
+  const backend = backendLabelOf(r, tr, includeSeed)
+  if (backend) return backend
   return labelOf(r.name, labels, tr, includeSeed)
 }
 
 const M5_NAME_RE = /^(?:m5[_-]|aio[-_.]?m\.?5)/i
-const M6_NAME_RE = /^(?:m6[_-]|aio[-_.]?m\.?6)/i
-const MODERN_NAME_RE = /^(?:m[56][_-]|aio[-_.]?m\.?[56])/i
+const M6_NAME_RE = /^(?:m6(?:\.?\d+)?[_-]|aio[-_.]?m\.?6)/i
+const MODERN_NAME_RE = /^(?:m(?:5|6(?:\.?\d+)?)[_-]|aio[-_.]?m\.?[56])/i
 
 export function isM5Run(r: TrainRun): boolean {
   return r.trainer === "m5" || r.trainer === "m5_search" || M5_NAME_RE.test(r.name)
