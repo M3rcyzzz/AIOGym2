@@ -21,7 +21,12 @@ import torch
 import hflash
 from aio.dense_apc import symlog
 from aio.dense_v3_train import _shift_step_response
-from aio.wired_linear import compute_wired_port_trust_mask, linearize_wired_closed_loop_volterra
+from aio.wired_linear import (
+    _wired_port_masks_plant,
+    calm_free_response_wired_linear,
+    compute_wired_port_trust_mask,
+    linearize_wired_closed_loop_volterra,
+)
 from aio.nodiff_env import (
     ALLOWED_MECH_DEV,
     ALLOWED_MECH_TRAIN,
@@ -707,6 +712,720 @@ def _per_unit_effective_horizon(
     return out
 
 
+@torch.no_grad()
+def _spd_batch_fast(Hm: torch.Tensor, gm: torch.Tensor) -> torch.Tensor:
+    """Fast batched SPD solve in FP64 with ill-conditioned jitter fallback."""
+    n_var = int(Hm.shape[-1])
+    if n_var == 0:
+        return gm.new_zeros(gm.shape)
+    rhs = gm.unsqueeze(-1)
+    if n_var <= 32:
+        X0, info = torch.linalg.solve_ex(Hm, rhs)
+    else:
+        L, info = torch.linalg.cholesky_ex(Hm)
+        X0 = torch.cholesky_solve(rhs, L)
+    X0 = X0.squeeze(-1)
+    bad = (info != 0) | (~torch.isfinite(X0).all(dim=-1))
+    if bool(bad.any().item()):
+        idx_b = bad.nonzero().flatten()
+        Hb = Hm[idx_b].double()
+        gb = gm[idx_b].double().unsqueeze(-1)
+        reg = 1e-8 * Hb.diagonal(dim1=-2, dim2=-1).abs().amax(dim=-1).clamp_min(1.0)
+        eye = torch.eye(n_var, dtype=torch.float64, device=Hm.device)[None, :, :]
+        Xb = torch.linalg.solve_ex(Hb + reg[:, None, None] * eye, gb)[0].squeeze(-1)
+        X0 = X0.clone()
+        X0[idx_b] = Xb.to(Hm.dtype)
+    return X0.nan_to_num(0.0, 0.0, 0.0)
+
+
+@torch.no_grad()
+def _pdas_box_huber_solve(
+    Hn: torch.Tensor,
+    gn: torch.Tensor,
+    lon: torch.Tensor,
+    hin: torch.Tensor,
+    mov: torch.Tensor,
+    x0: torch.Tensor,
+    *,
+    Azn: Optional[torch.Tensor] = None,
+    zln: Optional[torch.Tensor] = None,
+    zhn: Optional[torch.Tensor] = None,
+    zfn: Optional[torch.Tensor] = None,
+    hzn: Optional[torch.Tensor] = None,
+    huber_delta: float = 0.0,
+    max_iters: int = 10,
+    tol: float = 1e-4,
+) -> torch.Tensor:
+    """Zero-sequential-linesearch batched active-set Newton solver for box + Huber-zone QP.
+
+    Eliminates the 22-step sequential Python `_qp_linesearch` loop by evaluating the exact
+    first-blocking-bound step, 4 projected-arc Newton steps, and preconditioned PGD in a single
+    batched matmul, shrinking converged rows every 2 iterations.
+    """
+    Bn, n_var = gn.shape
+    dev, dt = gn.device, gn.dtype
+    eye_n = torch.eye(n_var, device=dev, dtype=dt)[None, :, :]
+    alphas = torch.tensor([1.0, 0.5, 0.25, 0.1, 0.03, 0.01], device=dev, dtype=dt)
+    xc_all = torch.minimum(torch.maximum(x0, lon), hin)
+    x_unclamped_all = x0.clone()
+    has_z = Azn is not None
+    active = torch.arange(Bn, device=dev, dtype=torch.long)
+
+    def _batch_obj(idx_a: torch.Tensor, Xc_k: torch.Tensor) -> torch.Tensor:
+        Ha, ga = Hn[idx_a], gn[idx_a]
+        HX = Ha @ Xc_k
+        obj = 0.5 * (Xc_k * HX).sum(dim=1) - (ga[:, :, None] * Xc_k).sum(dim=1)
+        if has_z and Azn is not None and zln is not None and zhn is not None and zfn is not None:
+            pzk = Azn[idx_a] @ Xc_k
+            v_lo = (zln[idx_a][:, :, None] - pzk).clamp_min(0.0)
+            v_hi = (pzk - zhn[idx_a][:, :, None]).clamp_min(0.0)
+            zv = torch.where(zfn[idx_a][:, :, None], v_lo + v_hi, torch.zeros_like(pzk))
+            if huber_delta > 0.0 and hzn is not None:
+                hz = hzn[idx_a][:, :, None]
+                zp = torch.where(zv <= hz, 0.5 * zv * zv, hz * (zv - 0.5 * hz))
+            else:
+                zp = 0.5 * zv * zv
+            obj = obj + zp.sum(dim=1)
+        return obj
+
+    for it in range(max_iters):
+        if active.numel() == 0:
+            break
+        Ha, ga = Hn[active], gn[active]
+        loa, hia, mova = lon[active], hin[active], mov[active]
+        xc = xc_all[active]
+        Hx = (Ha @ xc.unsqueeze(-1)).squeeze(-1)
+        Hc, gc, grad = Ha, ga, Hx - ga
+        if has_z and Azn is not None and zln is not None and zhn is not None and zfn is not None:
+            Aza, zla, zha, zfa = Azn[active], zln[active], zhn[active], zfn[active]
+            pz = (Aza @ xc.unsqueeze(-1)).squeeze(-1)
+            z_lo_a = (pz < zla) & zfa
+            z_hi_a = (pz > zha) & zfa
+            z_a = z_lo_a | z_hi_a
+            z_t = torch.where(z_lo_a, zla, zha)
+            z_s = torch.where(z_lo_a, pz - zla, torch.where(z_hi_a, pz - zha, torch.zeros_like(pz)))
+            z_v = z_s.abs()
+            if huber_delta > 0.0 and hzn is not None:
+                hza = hzn[active]
+                # Exact Huber IRLS quadratic majorizer: w_z = min(1, hza / |z_s|) on active zone violations.
+                # Matches the exact Huber gradient `w_z * z_s == clamp(z_s, -hza, hza)` everywhere,
+                # equals exact semismooth Newton inside |z_s| <= hza, and guarantees monotone descent
+                # at alpha=1 even deep inside the linear Huber tail!
+                w_z = torch.where(z_v <= hza, torch.ones_like(z_v), hza / z_v.clamp_min(1e-12)) * z_a.to(dt)
+                z_d = torch.clamp(z_s, -hza, hza) * z_a.to(dt)
+            else:
+                w_z = z_a.to(dt)
+                z_d = z_s
+            Aw = Aza * w_z.sqrt()[:, :, None]
+            Hc = Hc + Aw.transpose(1, 2) @ Aw
+            gc = gc + (Aza.transpose(1, 2) @ (w_z * z_t).unsqueeze(-1)).squeeze(-1)
+            grad = grad + (Aza.transpose(1, 2) @ z_d.unsqueeze(-1)).squeeze(-1)
+
+        # True KKT-consistent active set: lock bounds currently active with outward gradient (or violated on prev step)
+        xu_prev = x_unclamped_all[active]
+        wall_hi = mova & (xc >= hia - 1e-6) & (grad < 0.0)
+        wall_lo = mova & (xc <= loa + 1e-6) & (grad > 0.0)
+        out_hi = mova & (xu_prev > hia + 1e-6) & (xc >= hia - 1e-5) & (grad <= 1e-5)
+        out_lo = mova & (xu_prev < loa - 1e-6) & (xc <= loa + 1e-5) & (grad >= -1e-5)
+        act_hi = wall_hi | out_hi
+        act_lo = wall_lo | out_lo
+        fix = act_hi | act_lo | (~mova)
+        x_fix = torch.where(act_hi, hia, torch.where(act_lo, loa, torch.where(~mova, xc, torch.zeros_like(xc))))
+        free = (~fix).to(dt)
+        A_sys = Hc * free[:, :, None] * free[:, None, :] + eye_n * fix.to(dt)[:, :, None]
+        rhs = torch.where(fix, x_fix, gc - (Hc @ x_fix.unsqueeze(-1)).squeeze(-1))
+        x_new = _spd_batch_fast(A_sys, rhs)
+
+        # Vectorized 1-shot 7-candidate parallel descent (zero sequential line search!)
+        d_raw = x_new - xc
+        step_hi = torch.where(d_raw > 1e-12, (hia - xc).clamp_min(0.0) / d_raw.clamp_min(1e-12), torch.ones_like(d_raw))
+        step_lo = torch.where(d_raw < -1e-12, (loa - xc).clamp_max(0.0) / d_raw.clamp_max(-1e-12), torch.ones_like(d_raw))
+        a_box = torch.minimum(step_hi, step_lo).amin(-1).clamp(0.0, 1.0)
+        x_box = torch.minimum(torch.maximum(xc + a_box[:, None] * d_raw, loa), hia)
+        cand_4 = torch.minimum(
+            torch.maximum(xc[:, :, None] + d_raw[:, :, None] * alphas[None, None, :], loa[:, :, None]),
+            hia[:, :, None],
+        )
+        hd = Hc.diagonal(dim1=-2, dim2=-1).clamp_min(1e-6)
+        x_pg = torch.minimum(torch.maximum(xc - grad / hd, loa), hia)
+        cands = torch.cat((xc.unsqueeze(-1), cand_4, x_box.unsqueeze(-1), x_pg.unsqueeze(-1)), dim=-1)
+        objs = _batch_obj(active, cands)
+        best_i = objs.argmin(dim=-1)
+        xc_next = torch.gather(cands, 2, best_i[:, None, None].expand(-1, n_var, 1)).squeeze(-1)
+        xc_all[active] = xc_next
+        x_unclamped_all[active] = x_new
+
+        if it >= 2 and (it % 2 == 0):
+            # Shrink active rows based on step size & projected-gradient KKT residual
+            pg_hi = mova & (xc_next < hia - 1e-6)
+            pg_lo = mova & (xc_next > loa + 1e-6)
+            step_small = (xc_next - xc).abs().amax(dim=-1) < tol
+            # Only retire rows that took a small step AND have small KKT residual (when step=0 on xc)
+            pg_viol = torch.maximum(
+                torch.where(pg_hi, (-grad).clamp_min(0.0), torch.zeros_like(grad)),
+                torch.where(pg_lo, grad.clamp_min(0.0), torch.zeros_like(grad)),
+            ).amax(dim=-1)
+            kkt_tol = 1e-4 * (gc.abs().amax(dim=-1) + (hd * xc_next.abs()).amax(dim=-1) + 1.0)
+            done_a = step_small & ((pg_viol <= kkt_tol) | (best_i == 0))
+            if bool(done_a.any().item()):
+                keep = ~done_a
+                if not bool(keep.any().item()):
+                    break
+                active = active[keep]
+    return xc_all
+
+
+@torch.no_grad()
+def _fast_dmc_solve(
+    slv: DMCSolver,
+    y_free: torch.Tensor,
+    *,
+    y_target: torch.Tensor,
+    cv_is_tracked: torch.Tensor,
+    cv_is_zone: torch.Tensor,
+    cv_priority: torch.Tensor,
+    cv_mask: torch.Tensor,
+    z_lo: torch.Tensor,
+    z_hi: torch.Tensor,
+    u_lo_rel: torch.Tensor,
+    u_hi_rel: torch.Tensor,
+    mv_mask: torch.Tensor,
+    slew_scale: Any = 1.0,
+    full_plan: bool = False,
+) -> torch.Tensor:
+    """Fast vectorized FP32/FP64 DMC QP solve matching `DMCSolver` objective without sequential line search."""
+    if slv.dtype == torch.float64 or slv.rate_constraint_mode != "box_approx":
+        return slv.solve(
+            y_free,
+            y_target=y_target,
+            cv_is_tracked=cv_is_tracked,
+            cv_is_zone=cv_is_zone,
+            cv_priority=cv_priority,
+            cv_mask=cv_mask,
+            z_lo=z_lo,
+            z_hi=z_hi,
+            u_lo_rel=u_lo_rel,
+            u_hi_rel=u_hi_rel,
+            mv_mask=mv_mask,
+            slew_scale=slew_scale,
+            full_plan=full_plan,
+        )
+    B, P, ncv = y_free.shape
+    dev = slv.device
+    dt = torch.float64
+    if P != slv.P:
+        y_free = (
+            y_free[:, : slv.P]
+            if P > slv.P
+            else torch.cat((y_free, y_free[:, -1:].expand(B, slv.P - P, ncv)), dim=1)
+        )
+    m64 = mv_mask.to(dev, dt)
+    trk = (cv_is_tracked > 0.5) & (cv_mask > 0.5)
+    zon = (cv_is_zone > 0.5) & (cv_mask > 0.5)
+    zwr = slv.zone_weight_ratio.to(dev, dt).clamp_min(1e-6)
+
+    # 1. Steady-state target optimization layer (strictly FP64 to preserve 50x integrating-rate conditioning)
+    half_span = 0.5 * (z_hi.to(dev, dt) - z_lo.to(dev, dt)).clamp_min(0.0)
+    backoff = torch.minimum(torch.full_like(half_span, slv.zone_backoff) / zwr, 0.2 * half_span) * zon.to(dt)
+    zlo_b = torch.where(z_lo.to(dev, dt) > -1e5, z_lo.to(dev, dt) + backoff, z_lo.to(dev, dt))
+    zhi_b = torch.where(z_hi.to(dev, dt) < 1e5, z_hi.to(dev, dt) - backoff, z_hi.to(dev, dt))
+
+    if slv.use_steady_layer:
+        G = slv._G_ss.to(dt) * m64[:, None, :]
+        if slv._has_var_horizon and slv._horizon_vec is not None:
+            ar_b = torch.arange(B, device=dev, dtype=torch.long)
+            ie = (slv._horizon_vec - 1).clamp(0, max(0, y_free.shape[1] - 1))
+            ip = (slv._horizon_vec - 2).clamp(0, max(0, y_free.shape[1] - 1))
+            yf_e, yf_p = y_free[ar_b, ie].to(dt), y_free[ar_b, ip].to(dt)
+            has_p = (slv._horizon_vec >= 2)[:, None] & (y_free.shape[1] >= 2)
+            y_ss_free = torch.where(slv.integ, torch.where(has_p, yf_e - yf_p, torch.zeros_like(yf_e)), yf_e)
+        else:
+            y_ss_free = torch.where(
+                slv.integ,
+                (y_free[:, -1] - y_free[:, -2]).to(dt) if y_free.shape[1] >= 2 else torch.zeros(B, ncv, dtype=dt, device=dev),
+                y_free[:, -1].to(dt),
+            )
+        y_ss_want = torch.where(slv.integ, torch.zeros_like(y_ss_free), y_target.to(dev, dt))
+        w_trk_s = torch.sqrt(cv_priority.to(dev, dt).clamp_min(0.0)) * trk.to(dt)
+        w_trk_s = torch.where(slv.integ & trk, w_trk_s * 50.0, w_trk_s)
+        w_trk_s = torch.where(slv.integ & zon, math.sqrt(slv.zone_weight) * zwr * 50.0, w_trk_s)
+        w_zon_s = math.sqrt(slv.zone_weight) * zwr * zon.to(dt)
+        J_s = w_trk_s[:, :, None] * G
+        e_s = w_trk_s * (y_ss_want - y_ss_free)
+        H0_s = J_s.transpose(1, 2) @ J_s
+        diag_sc = H0_s.diagonal(dim1=1, dim2=2).amax(-1).clamp_min(1.0)
+        H0_s = H0_s + torch.diag_embed(1.0 - m64 + 1e-6 * diag_sc[:, None])
+        g0_s = (J_s.transpose(1, 2) @ e_s.unsqueeze(-1)).squeeze(-1)
+        lo_s = torch.minimum(u_lo_rel.to(dev, dt) * m64, u_hi_rel.to(dev, dt) * m64)
+        hi_s = torch.maximum(u_lo_rel.to(dev, dt) * m64, u_hi_rel.to(dev, dt) * m64)
+        x_s = _spd_batch_fast(H0_s, g0_s)
+        y_ss = y_ss_free + (G @ x_s.unsqueeze(-1)).squeeze(-1)
+        zon_sr = zon & (~slv.integ)
+        need_s = ((x_s < lo_s - 1e-7) | (x_s > hi_s + 1e-7)).any(-1) | (
+            ((y_ss < zlo_b - 1e-7) | (y_ss > zhi_b + 1e-7)) & zon_sr
+        ).any(-1)
+        if bool(need_s.any().item()):
+            idx_s = need_s.nonzero().flatten()
+            mov_s = (m64[idx_s] > 0.5) & ((hi_s[idx_s] - lo_s[idx_s]) > 1e-12)
+            has_zs = bool(zon_sr[idx_s].any().item())
+            if has_zs:
+                wzn = w_zon_s[idx_s]
+                Az_s = wzn[:, :, None] * G[idx_s]
+                zl_s = (zlo_b[idx_s] - y_ss_free[idx_s]) * wzn
+                zh_s = (zhi_b[idx_s] - y_ss_free[idx_s]) * wzn
+                zf_s = zon_sr[idx_s]
+            else:
+                Az_s = zl_s = zh_s = zf_s = None
+            xc_s = _pdas_box_huber_solve(
+                H0_s[idx_s], g0_s[idx_s], lo_s[idx_s], hi_s[idx_s], mov_s, x_s[idx_s],
+                Azn=Az_s, zln=zl_s, zhn=zh_s, zfn=zf_s, huber_delta=0.0, max_iters=12, tol=1e-6,
+            )
+            x_c = torch.minimum(torch.maximum(x_s, lo_s), hi_s).index_copy(0, idx_s, xc_s)
+            y_reach = y_ss_free + (G @ x_c.unsqueeze(-1)).squeeze(-1)
+            constrained = need_s[:, None]
+            tgt_eff = torch.where(constrained & trk & (~slv.integ), y_reach, y_target.to(dev, dt))
+            zlo_eff = torch.where(constrained & zon_sr, torch.minimum(zlo_b, y_reach), zlo_b)
+            zhi_eff = torch.where(constrained & zon_sr, torch.maximum(zhi_b, y_reach), zhi_b)
+        else:
+            tgt_eff, zlo_eff, zhi_eff = y_target.to(dev, dt), zlo_b, zhi_b
+    else:
+        tgt_eff, zlo_eff, zhi_eff = y_target.to(dev, dt), zlo_b, zhi_b
+
+    # 2. Dynamic QP assembly (fast FP32 Huber-IRLS PDAS on float32 solvers; FP64 steady_targets already secured conditioning!)
+    dt_q = torch.float32 if slv._use_cuda_f32_gemm else torch.float64
+    w_y = torch.sqrt(cv_priority.to(dev, dt_q).clamp_min(0.0)) * trk.to(dt_q)
+    err_free = tgt_eff.to(dt_q)[:, None, :] - y_free.to(dev, dt_q)
+    if slv.huber_delta > 0.0:
+        ae = err_free.abs()
+        h_wt = torch.where(ae > slv.huber_delta, torch.sqrt(slv.huber_delta / ae.clamp_min(1e-6)), torch.ones_like(ae))
+    else:
+        h_wt = torch.ones_like(err_free)
+    wt_full = w_y[:, None, :] * h_wt
+    if slv._p_mask is not None:
+        wt_full = wt_full * slv._p_mask.to(dt_q)[:, :, None]
+    n_var = slv.M * slv.nmv
+    A_X_q = slv._A_X_f32 if (dt_q == torch.float32 and slv._A_X_f32 is not None) else slv._A_X.to(dt_q)
+    A_w = (A_X_q * wt_full[:, :, :, None]).reshape(B, slv.P * ncv, n_var)
+    E_w = (wt_full * err_free).reshape(B, slv.P * ncv, 1)
+    H_track = A_w.transpose(1, 2) @ A_w
+    g_track = (A_w.transpose(1, 2) @ E_w).squeeze(-1)
+    m_q = m64.to(dt_q)
+
+    has_zone = bool(zon.any().item())
+    if has_zone:
+        zwr_q = zwr.to(dt_q)
+        if slv._has_var_horizon and slv._zl_idx_b is not None and slv._zdt_sqrt_b is not None and slv._zl_valid_b is not None:
+            ar_b = torch.arange(B, device=dev, dtype=torch.long)[:, None]
+            yz_free = y_free[ar_b, slv._zl_idx_b, :].to(dt_q)
+            zdt_s = slv._zdt_sqrt_b.to(dt_q)
+            nz_use = slv._nz
+            wz_grid = math.sqrt(slv.zone_weight) * zdt_s[:, :, None] * (zwr_q * zon.to(dt_q))[:, None, :]
+            zon_flat = (zon[:, None, :] & slv._zl_valid_b[:, :, None]).reshape(B, -1)
+            hz_thresh = (slv.huber_delta * math.sqrt(slv.zone_weight) * zdt_s)[:, :, None].expand(B, nz_use, ncv).reshape(B, -1)
+        else:
+            yz_free = y_free[:, [t - 1 for t in slv.ZL], :].to(dt_q)
+            zdt_s = slv._ZDT_sqrt.to(dt_q)
+            nz_use = len(slv.ZL)
+            wz_grid = math.sqrt(slv.zone_weight) * zdt_s[None, :, None] * (zwr_q * zon.to(dt_q))[:, None, :]
+            zon_flat = zon[:, None, :].expand(B, nz_use, ncv).reshape(B, -1)
+            hz_thresh = (slv.huber_delta * math.sqrt(slv.zone_weight) * zdt_s)[None, :, None].expand(B, nz_use, ncv).reshape(B, -1)
+        Az_X_q = slv._Az_X_f32 if (dt_q == torch.float32 and slv._Az_X_f32 is not None) else slv._Az_X.to(dt_q)
+        Az = (Az_X_q * wz_grid[:, :, :, None]).reshape(B, nz_use * ncv, n_var)
+        H_for_scale = H_track + 0.1 * (Az.transpose(1, 2) @ Az)
+        zlo_g = ((zlo_eff.to(dt_q)[:, None, :] - yz_free) * wz_grid).reshape(B, -1)
+        zhi_g = ((zhi_eff.to(dt_q)[:, None, :] - yz_free) * wz_grid).reshape(B, -1)
+    else:
+        Az = zlo_g = zhi_g = zon_flat = hz_thresh = None
+        H_for_scale = H_track
+
+    Di_q = (slv._D_inv_f32 if (dt_q == torch.float32 and slv._D_inv_f32 is not None) else slv._D_inv.to(dt_q)).T[None, :, :]
+    H_du_diag = ((Di_q @ H_for_scale) * Di_q).sum(dim=-1).clamp_min(0.0)
+    mv_scale = H_du_diag.view(B, slv.M, slv.nmv).mean(dim=1).clamp_min(1e-4)
+    p_term = (0.001 * slv._P_vec.to(dt_q)) if slv._P_vec is not None else (0.001 * slv.P)
+    ms_term = slv._ms_vec.to(dt_q) if slv._ms_vec is not None else slv.move_suppression
+    sup_du = torch.where(m_q > 0.5, p_term + 0.02 * ms_term + (slv.lam_rel * ms_term) * mv_scale, torch.ones_like(mv_scale))
+    D_q = slv._D_f32 if (dt_q == torch.float32 and slv._D_f32 is not None) else slv._D.to(dt_q)
+    H = (
+        H_track
+        + D_q.T[None, :, :] @ (sup_du.repeat(1, slv.M)[:, :, None] * D_q[None, :, :])
+        + torch.diag_embed((1.0 - m_q).repeat(1, slv.M))
+    )
+    g = g_track * m_q.repeat(1, slv.M)
+
+    if isinstance(slew_scale, torch.Tensor):
+        slew_v = slew_scale.to(dev, dt_q)
+        slew_v = (
+            slew_v.expand(B, slv.nmv)
+            if slew_v.ndim == 0
+            else (slew_v[:, None].expand(B, slv.nmv) if slew_v.ndim == 1 else slew_v)
+        )
+    else:
+        slew_v = torch.full((B, slv.nmv), float(slew_scale), dtype=dt_q, device=dev)
+    slew_v = slew_v.clamp_min(1e-9)
+    steps_avail = (slv._MT_t.to(dt_q) + 1.0)[None, :, None] * slew_v[:, None, :]
+    lo_m = torch.maximum(-steps_avail, torch.minimum(u_lo_rel.to(dev, dt_q)[:, None, :], steps_avail)) * m_q[:, None, :]
+    hi_m = torch.minimum(steps_avail, torch.maximum(u_hi_rel.to(dev, dt_q)[:, None, :], -steps_avail)) * m_q[:, None, :]
+    lo = torch.minimum(lo_m, hi_m).reshape(B, n_var)
+    hi = torch.maximum(lo_m, hi_m).reshape(B, n_var)
+
+    X = _spd_batch_fast(H, g)
+    need = ((X < lo - 1e-6) | (X > hi + 1e-6)).any(-1)
+    if has_zone and Az is not None and zlo_g is not None and zhi_g is not None and zon_flat is not None:
+        pz = (Az @ X.unsqueeze(-1)).squeeze(-1)
+        need = need | (((pz < zlo_g) | (pz > zhi_g)) & zon_flat).any(-1)
+
+    if bool(need.any().item()):
+        idx_n = need.nonzero().flatten()
+        mov = (m_q[idx_n] > 0.5).repeat(1, slv.M) & ((hi[idx_n] - lo[idx_n]) > 1e-9)
+        xc = _pdas_box_huber_solve(
+            H[idx_n], g[idx_n], lo[idx_n], hi[idx_n], mov, X[idx_n],
+            Azn=(Az[idx_n] if (has_zone and Az is not None) else None),
+            zln=(zlo_g[idx_n] if (has_zone and zlo_g is not None) else None),
+            zhn=(zhi_g[idx_n] if (has_zone and zhi_g is not None) else None),
+            zfn=(zon_flat[idx_n] if (has_zone and zon_flat is not None) else None),
+            hzn=(hz_thresh[idx_n] if (has_zone and hz_thresh is not None) else None),
+            huber_delta=slv.huber_delta,
+            max_iters=10,
+            tol=(1e-4 if dt_q == torch.float32 else 1e-5),
+        )
+        X = X.clone()
+        X[idx_n] = xc
+
+    X_m = torch.minimum(torch.maximum(X, lo), hi).reshape(B, slv.M, slv.nmv).to(slv.dtype)
+    return X_m if full_plan else X_m[:, 0]
+
+
+def _update_dmc_solver_rows(
+    slv: DMCSolver,
+    loc_idx: torch.Tensor,
+    S_sub: torch.Tensor,
+    integ_sub: torch.Tensor,
+    zwr_sub: torch.Tensor,
+) -> None:
+    """In-place partial-row refresh of a `DMCSolver` without rebuilding untouched units."""
+    idx = loc_idx.to(device=slv.device, dtype=torch.long).reshape(-1)
+    if idx.numel() == 0:
+        return
+    hv_sub = slv._horizon_vec[idx] if slv._horizon_vec is not None else None
+    ms_sub: Any = slv._ms_vec[idx, 0] if slv._ms_vec is not None else slv.move_suppression
+    tmp = DMCSolver(
+        S_sub[:, : slv.P + 1],
+        horizon=slv.P,
+        horizon_vec=hv_sub,
+        move_times=slv.MT,
+        move_suppression=ms_sub,
+        zone_backoff=slv.zone_backoff,
+        use_steady_layer=slv.use_steady_layer,
+        integ=integ_sub,
+        zone_weight_ratio=zwr_sub,
+        fast_cuda_f32=slv._use_cuda_f32_gemm,
+    )
+    slv.S.index_copy_(0, idx, tmp.S)
+    slv.integ.index_copy_(0, idx, tmp.integ)
+    slv.zone_weight_ratio.index_copy_(0, idx, tmp.zone_weight_ratio)
+    slv._A_X.index_copy_(0, idx, tmp._A_X)
+    nz_dst = int(slv._Az_X.shape[1])
+    nz_src = int(tmp._Az_X.shape[1])
+    if nz_src < nz_dst:
+        az_src = torch.nn.functional.pad(tmp._Az_X, (0, 0, 0, 0, 0, nz_dst - nz_src))
+    else:
+        az_src = tmp._Az_X[:, :nz_dst]
+    slv._Az_X.index_copy_(0, idx, az_src)
+    slv._G_ss.index_copy_(0, idx, tmp._G_ss)
+    if slv._use_cuda_f32_gemm and slv._A_X_f32 is not None and tmp._A_X_f32 is not None:
+        slv._A_X_f32.index_copy_(0, idx, tmp._A_X_f32)
+    if slv._use_cuda_f32_gemm and slv._Az_X_f32 is not None and tmp._Az_X_f32 is not None:
+        if nz_src < nz_dst:
+            az32_src = torch.nn.functional.pad(tmp._Az_X_f32, (0, 0, 0, 0, 0, nz_dst - nz_src))
+        else:
+            az32_src = tmp._Az_X_f32[:, :nz_dst]
+        slv._Az_X_f32.index_copy_(0, idx, az32_src)
+
+
+class _BlockDiagonalDMCSolver:
+    """Exact connected-component block-diagonal `DMCSolver` wrapper.
+
+    Partitions decoupled CV-MV blocks (e.g., 24x24 `independent_stitch` -> 1 batched 1x1 solver
+    with `B*24` rows and 8 vars instead of 192 vars; 24x23 `shared_resource_stitch` -> 1 coupled
+    4x3 solver + 1 batched 1x1 solver) while preserving the exact separable QP objective & bounds.
+    """
+
+    def __init__(
+        self,
+        S: torch.Tensor,
+        components: list[tuple[list[int], list[int]]],
+        *,
+        horizon: int,
+        horizon_vec: Optional[torch.Tensor],
+        move_suppression: Any,
+        zone_backoff: float,
+        use_steady_layer: bool,
+        integ: torch.Tensor,
+        zone_weight_ratio: torch.Tensor,
+        fast_cuda_f32: bool,
+    ) -> None:
+        self.B, lp1, self.ncv, self.nmv = S.shape
+        self.device = S.device
+        self.dtype = S.dtype
+        self.P = min(int(horizon), lp1 - 1)
+        self.MT = _select_move_times(self.P)
+        self.M = len(self.MT)
+        self._components = components
+
+        # Build aggregate block support mask `(ncv, nmv)` to detect if partial updates break block structure
+        block_mask = torch.zeros((self.ncv, self.nmv), dtype=torch.bool, device=self.device)
+        by_shape: dict[tuple[int, int], list[tuple[list[int], list[int]]]] = {}
+        for cvs, mvs in components:
+            by_shape.setdefault((len(cvs), len(mvs)), []).append((cvs, mvs))
+            for ci in cvs:
+                for mi in mvs:
+                    block_mask[ci, mi] = True
+        self._block_mask = block_mask
+
+        groups: list[dict[str, Any]] = []
+        for (ck, mk), comps in by_shape.items():
+            K = len(comps)
+            cv_idx = torch.tensor([c for c, _ in comps], dtype=torch.long, device=self.device)  # (K, ck)
+            mv_idx = torch.tensor([m for _, m in comps], dtype=torch.long, device=self.device)  # (K, mk)
+            mv_flat = mv_idx.reshape(-1)
+            S_grp = (
+                S[:, : self.P + 1, cv_idx[:, :, None], mv_idx[:, None, :]]
+                .permute(0, 2, 1, 3, 4)
+                .reshape(self.B * K, self.P + 1, ck, mk)
+                .contiguous()
+            )
+            hv_grp = horizon_vec.repeat_interleave(K) if horizon_vec is not None else None
+            ms_grp = (
+                move_suppression.repeat_interleave(K)
+                if isinstance(move_suppression, torch.Tensor)
+                else move_suppression
+            )
+            integ_grp = integ[:, cv_idx].reshape(self.B * K, ck).contiguous()
+            zwr_grp = zone_weight_ratio[:, cv_idx].reshape(self.B * K, ck).contiguous()
+            slv_grp = DMCSolver(
+                S_grp,
+                horizon=self.P,
+                horizon_vec=hv_grp,
+                move_times=self.MT,
+                move_suppression=ms_grp,
+                zone_backoff=zone_backoff,
+                use_steady_layer=use_steady_layer,
+                integ=integ_grp,
+                zone_weight_ratio=zwr_grp,
+                fast_cuda_f32=fast_cuda_f32,
+            )
+            groups.append(
+                {
+                    "K": K,
+                    "ck": ck,
+                    "mk": mk,
+                    "cv_idx": cv_idx,
+                    "mv_idx": mv_idx,
+                    "mv_flat": mv_flat,
+                    "ar_k": torch.arange(K, dtype=torch.long, device=self.device),
+                    "slv": slv_grp,
+                }
+            )
+        self._groups = groups
+
+    def slice_rows(self, row_idx: torch.Tensor) -> "_BlockDiagonalDMCSolver":
+        idx = row_idx.to(device=self.device, dtype=torch.long).reshape(-1)
+        sub = object.__new__(_BlockDiagonalDMCSolver)
+        sub.B = int(idx.numel())
+        sub.ncv = self.ncv
+        sub.nmv = self.nmv
+        sub.device = self.device
+        sub.dtype = self.dtype
+        sub.P = self.P
+        sub.MT = self.MT
+        sub.M = self.M
+        sub._components = self._components
+        sub._block_mask = self._block_mask
+        sub_groups: list[dict[str, Any]] = []
+        for g in self._groups:
+            K = int(g["K"])
+            sub_idx = (idx[:, None] * K + g["ar_k"][None, :]).reshape(-1)
+            sub_groups.append({**g, "slv": g["slv"].slice_rows(sub_idx)})
+        sub._groups = sub_groups
+        return sub
+
+    def can_update_rows(self, S_sub: torch.Tensor) -> bool:
+        """Return True iff `S_sub` introduces zero new non-zero entries outside existing blocks."""
+        off_mask = ~self._block_mask
+        if not bool(off_mask.any().item()):
+            return True
+        return not bool((S_sub[:, : self.P + 1].abs().amax(dim=(0, 1))[off_mask] > 1e-12).any().item())
+
+    def update_rows(
+        self,
+        loc_idx: torch.Tensor,
+        S_sub: torch.Tensor,
+        integ_sub: torch.Tensor,
+        zwr_sub: torch.Tensor,
+    ) -> None:
+        idx = loc_idx.to(device=self.device, dtype=torch.long).reshape(-1)
+        B_sub = int(idx.numel())
+        if B_sub == 0:
+            return
+        for g in self._groups:
+            K, ck, mk = int(g["K"]), int(g["ck"]), int(g["mk"])
+            cv_idx, mv_idx = g["cv_idx"], g["mv_idx"]
+            sub_rows = (idx[:, None] * K + g["ar_k"][None, :]).reshape(-1)
+            S_g = (
+                S_sub[:, : self.P + 1, cv_idx[:, :, None], mv_idx[:, None, :]]
+                .permute(0, 2, 1, 3, 4)
+                .reshape(B_sub * K, self.P + 1, ck, mk)
+                .contiguous()
+            )
+            integ_g = integ_sub[:, cv_idx].reshape(B_sub * K, ck).contiguous()
+            zwr_g = zwr_sub[:, cv_idx].reshape(B_sub * K, ck).contiguous()
+            _update_dmc_solver_rows(g["slv"], sub_rows, S_g, integ_g, zwr_g)
+
+    @torch.no_grad()
+    def solve(
+        self,
+        y_free: torch.Tensor,
+        *,
+        y_target: torch.Tensor,
+        cv_is_tracked: torch.Tensor,
+        cv_is_zone: torch.Tensor,
+        cv_priority: torch.Tensor,
+        cv_mask: torch.Tensor,
+        z_lo: torch.Tensor,
+        z_hi: torch.Tensor,
+        u_lo_rel: torch.Tensor,
+        u_hi_rel: torch.Tensor,
+        mv_mask: torch.Tensor,
+        slew_scale: Any = 1.0,
+        full_plan: bool = False,
+    ) -> torch.Tensor:
+        B, P_in, _ = y_free.shape
+        out_shape = (B, self.M, self.nmv) if full_plan else (B, self.nmv)
+        X_out = torch.zeros(out_shape, dtype=self.dtype, device=self.device)
+        ss_is_tensor = isinstance(slew_scale, torch.Tensor)
+        for g in self._groups:
+            K, ck, mk = int(g["K"]), int(g["ck"]), int(g["mk"])
+            cv_idx, mv_idx, mv_flat = g["cv_idx"], g["mv_idx"], g["mv_flat"]
+            yf_g = y_free[:, :, cv_idx].permute(0, 2, 1, 3).reshape(B * K, P_in, ck)
+            yt_g = y_target[:, cv_idx].reshape(B * K, ck)
+            trk_g = cv_is_tracked[:, cv_idx].reshape(B * K, ck)
+            zon_g = cv_is_zone[:, cv_idx].reshape(B * K, ck)
+            pri_g = cv_priority[:, cv_idx].reshape(B * K, ck)
+            cm_g = cv_mask[:, cv_idx].reshape(B * K, ck)
+            zlo_g = z_lo[:, cv_idx].reshape(B * K, ck)
+            zhi_g = z_hi[:, cv_idx].reshape(B * K, ck)
+            ulo_g = u_lo_rel[:, mv_idx].reshape(B * K, mk)
+            uhi_g = u_hi_rel[:, mv_idx].reshape(B * K, mk)
+            mm_g = mv_mask[:, mv_idx].reshape(B * K, mk)
+            ss_g = slew_scale[:, mv_idx].reshape(B * K, mk) if (ss_is_tensor and slew_scale.ndim == 2) else slew_scale
+            X_g = _fast_dmc_solve(
+                g["slv"],
+                yf_g,
+                y_target=yt_g,
+                cv_is_tracked=trk_g,
+                cv_is_zone=zon_g,
+                cv_priority=pri_g,
+                cv_mask=cm_g,
+                z_lo=zlo_g,
+                z_hi=zhi_g,
+                u_lo_rel=ulo_g,
+                u_hi_rel=uhi_g,
+                mv_mask=mm_g,
+                slew_scale=ss_g,
+                full_plan=full_plan,
+            )
+            if full_plan:
+                X_r = X_g.reshape(B, K, self.M, mk).permute(0, 2, 1, 3).reshape(B, self.M, K * mk)
+                X_out.index_copy_(2, mv_flat, X_r.to(X_out.dtype))
+            else:
+                X_r = X_g.reshape(B, K * mk)
+                X_out.index_copy_(1, mv_flat, X_r.to(X_out.dtype))
+        return X_out
+
+
+def _find_bipartite_components(S: torch.Tensor) -> Optional[list[tuple[list[int], list[int]]]]:
+    """Find connected `(cv_idxs, mv_idxs)` blocks of `S (B, L+1, C, M)`; returns None if fully coupled."""
+    C, M = int(S.shape[2]), int(S.shape[3])
+    if C <= 1 or M <= 1:
+        return None
+    adj = (S.abs().amax(dim=(0, 1)) > 1e-12).detach().cpu().tolist()
+    vis_c = [False] * C
+    vis_m = [False] * M
+    comps: list[tuple[list[int], list[int]]] = []
+    for c0 in range(C):
+        if vis_c[c0]:
+            continue
+        if not any(adj[c0]):
+            vis_c[c0] = True
+            continue
+        qc = [c0]
+        vis_c[c0] = True
+        c_list: list[int] = []
+        m_list: list[int] = []
+        while qc:
+            ci = qc.pop()
+            c_list.append(ci)
+            row = adj[ci]
+            for mi in range(M):
+                if row[mi] and not vis_m[mi]:
+                    vis_m[mi] = True
+                    m_list.append(mi)
+                    for cj in range(C):
+                        if adj[cj][mi] and not vis_c[cj]:
+                            vis_c[cj] = True
+                            qc.append(cj)
+        if c_list and m_list:
+            c_list.sort()
+            m_list.sort()
+            comps.append((c_list, m_list))
+    if not comps:
+        return None
+    if len(comps) == 1 and len(comps[0][0]) == C and len(comps[0][1]) == M:
+        return None
+    return comps
+
+
+def _make_dmc_solver(
+    S: torch.Tensor,
+    *,
+    horizon: int,
+    horizon_vec: Optional[torch.Tensor],
+    move_suppression: Any,
+    zone_backoff: float,
+    use_steady_layer: bool,
+    integ: torch.Tensor,
+    zone_weight_ratio: torch.Tensor,
+    fast_cuda_f32: bool,
+    decompose_blocks: bool,
+) -> Any:
+    if decompose_blocks:
+        comps = _find_bipartite_components(S[:, : int(horizon) + 1])
+        if comps is not None:
+            return _BlockDiagonalDMCSolver(
+                S[:, : int(horizon) + 1],
+                comps,
+                horizon=horizon,
+                horizon_vec=horizon_vec,
+                move_suppression=move_suppression,
+                zone_backoff=zone_backoff,
+                use_steady_layer=use_steady_layer,
+                integ=integ,
+                zone_weight_ratio=zone_weight_ratio,
+                fast_cuda_f32=fast_cuda_f32,
+            )
+    return DMCSolver(
+        S,
+        horizon=horizon,
+        horizon_vec=horizon_vec,
+        move_suppression=move_suppression,
+        zone_backoff=zone_backoff,
+        use_steady_layer=use_steady_layer,
+        integ=integ,
+        zone_weight_ratio=zone_weight_ratio,
+        fast_cuda_f32=fast_cuda_f32,
+    )
+
+
 class AdaptiveCausalOracleM2:
     """Strictly causal adaptive Oracle teacher for M.2 (zero future foresight, training-side ONLY).
 
@@ -770,8 +1489,8 @@ class AdaptiveCausalOracleM2:
         self._last_relin_k_vec: Optional[torch.Tensor] = None
         self._last_plan_k_vec: Optional[torch.Tensor] = None
         self._sr: Optional[StepResponseModel] = None
-        self._solver: Optional[DMCSolver] = None
-        self._solvers: list[tuple[torch.Tensor, DMCSolver]] = []
+        self._solver: Optional[Any] = None
+        self._solvers: list[tuple[torch.Tensor, Any]] = []
         self._solver_meta: list[dict[str, Any]] = []
         self._bucket_free: list[dict[str, Any]] = []
         self._eff_h_vec: Optional[torch.Tensor] = None
@@ -784,7 +1503,13 @@ class AdaptiveCausalOracleM2:
         self._wired_pi_lin_pub: Optional[torch.Tensor] = None
         self._wired_ycl_ok_pub: Optional[torch.Tensor] = None
         self._prev_wired_pi_pre: Optional[torch.Tensor] = None
+        self._prev_wired_inner_pi: Optional[torch.Tensor] = None
         self._prev_wired_fault_sig: Optional[torch.Tensor] = None
+        self._wired_step_cache: Optional[tuple[int, torch.Tensor, dict[str, torch.Tensor]]] = None
+        self._replan_every_vec: Optional[torch.Tensor] = None
+        self._stu_mask_u: Optional[torch.Tensor] = None
+        self._stu_dev_replan_tol: float = 0.0
+        self._prev_ora_target_u: Optional[torch.Tensor] = None
         self._S_sh: Optional[torch.Tensor] = None
         self._Sdq_sh: Optional[torch.Tensor] = None
         self._yf: Optional[torch.Tensor] = None
@@ -888,7 +1613,25 @@ class AdaptiveCausalOracleM2:
         self._wired_pi_lin_pub = None
         self._wired_ycl_ok_pub = None
         self._prev_wired_pi_pre = None
+        self._prev_wired_inner_pi = None
         self._prev_wired_fault_sig = None
+        self._wired_step_cache = None
+        self._replan_every_vec = None
+        self._stu_mask_u = None
+        self._stu_dev_replan_tol = 0.0
+        self._prev_ora_target_u = None
+
+    def set_replan_schedule(
+        self,
+        replan_every_vec: Optional[torch.Tensor],
+        *,
+        student_mask: Optional[torch.Tensor] = None,
+        stu_dev_replan_tol: float = 0.0,
+    ) -> None:
+        """Configure per-unit replanning intervals (and optional student deviation-triggered replanning)."""
+        self._replan_every_vec = replan_every_vec.long().clamp_min(1) if replan_every_vec is not None else None
+        self._stu_mask_u = student_mask.bool() if student_mask is not None else None
+        self._stu_dev_replan_tol = max(0.0, float(stu_dev_replan_tol))
 
     def _compute_calm_free(
         self, fz_use: ProcessBatch, state: SimState, k: int, P: int
@@ -907,12 +1650,14 @@ class AdaptiveCausalOracleM2:
             ws_cur = getattr(state, "wiring_state", None)
             if ws_cur is not None:
                 has_outer_u = has_outer_u | ws_cur.has_in_flight_mask.to(dev_w).any(dim=-1)
+            use_fast_wired_calm = (len(fz_use.mech_groups) == 0) and (fz_use.nseg == 1)
+            calm_wired_fn = calm_free_response_wired_linear if use_fast_wired_calm else _calm_free_response_exact_steps
             if bool(has_outer_u.all().item()):
-                return _calm_free_response_exact_steps(fz_use, state, k, P)
+                return calm_wired_fn(fz_use, state, k, P)
             if bool(has_outer_u.any().item()):
                 idx_w = has_outer_u.nonzero().flatten()
                 idx_u = (~has_outer_u).nonzero().flatten()
-                y_w = _calm_free_response_exact_steps(fz_use.select_units(idx_w), _slice_sim_state_m2(state, idx_w), k, P)
+                y_w = calm_wired_fn(fz_use.select_units(idx_w), _slice_sim_state_m2(state, idx_w), k, P)
                 y_u = self._compute_calm_free_unwired(fz_use.select_units(idx_u), _slice_sim_state_m2(state, idx_u), k, P)
                 out = torch.empty((fz_use.n, P, fz_use.ncv), dtype=y_w.dtype, device=y_w.device)
                 out[idx_w] = y_w
@@ -977,7 +1722,58 @@ class AdaptiveCausalOracleM2:
                 state.xv,
             )
 
-        for bkt in self._bucket_free:
+        batched_calm_by_bkt: dict[int, torch.Tensor] = {}
+        if self.wired_closed_loop and len(self._bucket_free) > 1:
+            calm_req: list[tuple[int, torch.Tensor, int]] = []
+            for bkt_i, bkt in enumerate(self._bucket_free):
+                idx_g = bkt["idx"]
+                P_b = int(bkt["P"])
+                Bg = int(idx_g.numel())
+                can_calm_g = (~no_readback_u[idx_g]) if no_readback_u is not None else torch.ones(Bg, dtype=torch.bool, device=dev)
+                yf_cur = bkt["yf"]
+                inv_rows = bkt.get("invalid_rows")
+                need_init_all = (
+                    yf_cur is None
+                    or bkt["prev_u"] is None
+                    or yf_cur.shape != (Bg, P_b + 1, state.yt.shape[1])
+                    or k != self._last_step_k + 1
+                )
+                if need_init_all:
+                    if self.calm_sync_every > 0:
+                        rc_g = can_calm_g
+                    elif force_calm_mask is not None:
+                        rc_g = force_calm_mask.to(dev)[idx_g] & can_calm_g
+                    else:
+                        rc_g = torch.zeros(Bg, dtype=torch.bool, device=dev)
+                else:
+                    rc_g = torch.zeros(Bg, dtype=torch.bool, device=dev)
+                    if self.calm_sync_every > 0:
+                        if k % self.calm_sync_every == 0:
+                            rc_g.fill_(True)
+                        if inv_rows is not None:
+                            rc_g = rc_g | inv_rows
+                    if force_calm_mask is not None:
+                        rc_g = rc_g | force_calm_mask.to(dev)[idx_g]
+                    rc_g = rc_g & can_calm_g
+                if bool(rc_g.any().item()):
+                    glob_c = idx_g if bool(rc_g.all().item()) else idx_g[rc_g.nonzero().flatten()]
+                    calm_req.append((bkt_i, glob_c, P_b))
+            if len(calm_req) >= 2:
+                if fz_use is None:
+                    fz_use = batch.freeze_at(k)
+                p_max_c = max(p_b for _, _, p_b in calm_req)
+                all_glob = torch.cat([g for _, g, _ in calm_req], dim=0)
+                if int(all_glob.numel()) == batch.n and bool(torch.equal(all_glob, torch.arange(batch.n, device=dev, dtype=torch.long))):
+                    y_all_c = self._compute_calm_free(fz_use, state, k, p_max_c)
+                else:
+                    y_all_c = self._compute_calm_free(fz_use.select_units(all_glob), _slice_sim_state_m2(state, all_glob), k, p_max_c)
+                off_c = 0
+                for bkt_i, glob_c, p_b in calm_req:
+                    cnt = int(glob_c.numel())
+                    batched_calm_by_bkt[bkt_i] = y_all_c[off_c : off_c + cnt, :p_b]
+                    off_c += cnt
+
+        for bkt_i, bkt in enumerate(self._bucket_free):
             idx_g: torch.Tensor = bkt["idx"]
             P: int = int(bkt["P"])
             Bg = int(idx_g.numel())
@@ -1013,27 +1809,33 @@ class AdaptiveCausalOracleM2:
                     init_calm = torch.zeros(Bg, dtype=torch.bool, device=dev)
 
                 if bool(init_calm.all().item()):
-                    if fz_use is None:
-                        fz_use = batch.freeze_at(k)
-                    if Bg == batch.n:
-                        yf_c = self._compute_calm_free(fz_use, state, k, P)
+                    if bkt_i in batched_calm_by_bkt:
+                        yf_c = batched_calm_by_bkt[bkt_i]
                     else:
-                        yf_c = self._compute_calm_free(fz_use.select_units(idx_g), _slice_sim_state_m2(state, idx_g), k, P)
+                        if fz_use is None:
+                            fz_use = batch.freeze_at(k)
+                        if Bg == batch.n:
+                            yf_c = self._compute_calm_free(fz_use, state, k, P)
+                        else:
+                            yf_c = self._compute_calm_free(fz_use.select_units(idx_g), _slice_sim_state_m2(state, idx_g), k, P)
                     yf = torch.cat((yt_g[:, None, :], yf_c), dim=1)
                 else:
                     yf = yt_g[:, None, :].expand(Bg, P + 1, yt_g.shape[1]).clone()
                     if bool(init_calm.any().item()):
-                        if fz_use is None:
-                            fz_use = batch.freeze_at(k)
                         loc_c = init_calm.nonzero().flatten()
                         glob_c = idx_g[loc_c]
-                        if glob_c.numel() == batch.n:
-                            yf_c = self._compute_calm_free(fz_use, state, k, P)
-                            yf = torch.cat((yt_g[:, None, :], yf_c), dim=1)
+                        if bkt_i in batched_calm_by_bkt:
+                            yf.index_copy_(0, loc_c, torch.cat((yt_g[loc_c, None, :], batched_calm_by_bkt[bkt_i]), dim=1))
                         else:
-                            st_sub = _slice_sim_state_m2(state, glob_c)
-                            yf_sub = self._compute_calm_free(fz_use.select_units(glob_c), st_sub, k, P)
-                            yf.index_copy_(0, loc_c, torch.cat((st_sub.yt[:, None, :], yf_sub), dim=1))
+                            if fz_use is None:
+                                fz_use = batch.freeze_at(k)
+                            if glob_c.numel() == batch.n:
+                                yf_c = self._compute_calm_free(fz_use, state, k, P)
+                                yf = torch.cat((yt_g[:, None, :], yf_c), dim=1)
+                            else:
+                                st_sub = _slice_sim_state_m2(state, glob_c)
+                                yf_sub = self._compute_calm_free(fz_use.select_units(glob_c), st_sub, k, P)
+                                yf.index_copy_(0, loc_c, torch.cat((st_sub.yt[:, None, :], yf_sub), dim=1))
                 bkt["yf"] = yf
                 bkt["prev_u"] = xv_g.clone()
                 bkt["prev_d"] = d_g.clone() if d_g is not None else None
@@ -1054,12 +1856,15 @@ class AdaptiveCausalOracleM2:
             row_calm = row_calm & can_calm_g
 
             if bool(row_calm.all().item()):
-                if fz_use is None:
-                    fz_use = batch.freeze_at(k)
-                if Bg == batch.n:
-                    yf_c = self._compute_calm_free(fz_use, state, k, P)
+                if bkt_i in batched_calm_by_bkt:
+                    yf_c = batched_calm_by_bkt[bkt_i]
                 else:
-                    yf_c = self._compute_calm_free(fz_use.select_units(idx_g), _slice_sim_state_m2(state, idx_g), k, P)
+                    if fz_use is None:
+                        fz_use = batch.freeze_at(k)
+                    if Bg == batch.n:
+                        yf_c = self._compute_calm_free(fz_use, state, k, P)
+                    else:
+                        yf_c = self._compute_calm_free(fz_use.select_units(idx_g), _slice_sim_state_m2(state, idx_g), k, P)
                 yf = torch.cat((yt_g[:, None, :], yf_c), dim=1)
                 bkt["yf"] = yf
                 bkt["prev_u"] = xv_g.clone()
@@ -1096,18 +1901,22 @@ class AdaptiveCausalOracleM2:
                 yf.index_copy_(0, loc_f, yt_g[loc_f, None, :].expand(-1, P + 1, -1))
 
             if bool(row_calm.any().item()):
-                if fz_use is None:
-                    fz_use = batch.freeze_at(k)
                 loc_c = row_calm.nonzero().flatten()
                 glob_c = idx_g[loc_c]
-                if glob_c.numel() == batch.n:
-                    yf_c = self._compute_calm_free(fz_use, state, k, P)
-                    yf = torch.cat((yt_g[:, None, :], yf_c), dim=1)
-                else:
-                    st_sub = _slice_sim_state_m2(state, glob_c)
-                    yf_sub = self._compute_calm_free(fz_use.select_units(glob_c), st_sub, k, P)
+                if bkt_i in batched_calm_by_bkt:
                     yf = yf.clone()
-                    yf.index_copy_(0, loc_c, torch.cat((st_sub.yt[:, None, :], yf_sub), dim=1))
+                    yf.index_copy_(0, loc_c, torch.cat((yt_g[loc_c, None, :], batched_calm_by_bkt[bkt_i]), dim=1))
+                else:
+                    if fz_use is None:
+                        fz_use = batch.freeze_at(k)
+                    if glob_c.numel() == batch.n:
+                        yf_c = self._compute_calm_free(fz_use, state, k, P)
+                        yf = torch.cat((yt_g[:, None, :], yf_c), dim=1)
+                    else:
+                        st_sub = _slice_sim_state_m2(state, glob_c)
+                        yf_sub = self._compute_calm_free(fz_use.select_units(glob_c), st_sub, k, P)
+                        yf = yf.clone()
+                        yf.index_copy_(0, loc_c, torch.cat((st_sub.yt[:, None, :], yf_sub), dim=1))
 
             bkt["yf"] = yf
             bkt["prev_u"] = xv_g.clone()
@@ -1272,7 +2081,7 @@ class AdaptiveCausalOracleM2:
                     if len(set(ms_chunk)) == 1
                     else torch.tensor(ms_chunk, dtype=torch.float64, device=dev)
                 )
-                slv_g = DMCSolver(
+                slv_g = _make_dmc_solver(
                     sr.S_pub[idx_g, : P_max_g + 1],
                     horizon=P_max_g,
                     horizon_vec=hv_g,
@@ -1282,6 +2091,7 @@ class AdaptiveCausalOracleM2:
                     integ=sr.integ[idx_g],
                     zone_weight_ratio=sr.zone_weight_ratio_pub[idx_g],
                     fast_cuda_f32=True,
+                    decompose_blocks=self.wired_closed_loop,
                 )
                 solvers.append((idx_g, slv_g))
 
@@ -1331,6 +2141,59 @@ class AdaptiveCausalOracleM2:
             P0_m = fz_m.params(torch.zeros(fz_m.n, dtype=torch.long, device=fz_m.device))
             self._ex._mech_ss = self._ex._build_mech_ss(fz_m, state, P0_m)
 
+    def _try_partial_solver_update(
+        self, batch: ProcessBatch, state: SimState, idx_rel: torch.Tensor
+    ) -> bool:
+        """Update ONLY `idx_rel` rows of existing solvers and free-response buckets in-place."""
+        if self._sr is None or not self._solvers or not self._bucket_free:
+            return False
+        sr = self._sr
+        dev = batch.device
+        rel_mask = torch.zeros(batch.n, dtype=torch.bool, device=dev)
+        rel_mask[idx_rel.to(dev)] = True
+
+        # Pre-check block structure compatibility before mutating any solver
+        solver_hits: list[tuple[Any, torch.Tensor, torch.Tensor]] = []
+        for idx_g, slv_g in self._solvers:
+            hit_g = rel_mask[idx_g]
+            if not bool(hit_g.any().item()):
+                continue
+            loc_g = hit_g.nonzero().flatten()
+            glob_g = idx_g[loc_g]
+            if isinstance(slv_g, _BlockDiagonalDMCSolver) and not slv_g.can_update_rows(sr.S_pub[glob_g]):
+                return False
+            solver_hits.append((slv_g, loc_g, glob_g))
+
+        for slv_g, loc_g, glob_g in solver_hits:
+            P_g = int(slv_g.P)
+            S_sub = sr.S_pub[glob_g, : P_g + 1]
+            integ_sub = sr.integ[glob_g]
+            zwr_sub = sr.zone_weight_ratio_pub[glob_g]
+            if isinstance(slv_g, _BlockDiagonalDMCSolver):
+                slv_g.update_rows(loc_g, S_sub, integ_sub, zwr_sub)
+            else:
+                _update_dmc_solver_rows(slv_g, loc_g, S_sub, integ_sub, zwr_sub)
+
+        dt_y = state.yt.dtype
+        integ_all = sr.integ.to(dev)
+        has_dq = (sr.Sd.shape[-1] + sr.Sq.shape[-1]) > 0
+        for bkt in self._bucket_free:
+            idx_b = bkt["idx"]
+            hit_b = rel_mask[idx_b]
+            if not bool(hit_b.any().item()):
+                continue
+            loc_b = hit_b.nonzero().flatten()
+            glob_b = idx_b[loc_b]
+            Pg = int(bkt["P"])
+            S_sh_sub = _shift_step_response(sr.S[glob_b, : Pg + 1].to(dev, dt_y), Pg, integ_all[glob_b])
+            bkt["S_sh"].index_copy_(0, loc_b, S_sh_sub)
+            if has_dq and bkt["Sdq_sh"] is not None:
+                Sdq_sub = torch.cat((sr.Sd[glob_b, : Pg + 1], sr.Sq[glob_b, : Pg + 1]), dim=-1).to(dev, dt_y)
+                bkt["Sdq_sh"].index_copy_(0, loc_b, _shift_step_response(Sdq_sub, Pg, integ_all[glob_b]))
+        self._S_sh = self._bucket_free[0]["S_sh"]
+        self._Sdq_sh = self._bucket_free[0]["Sdq_sh"]
+        return True
+
     def _ensure_linearized_internal(
         self, batch: ProcessBatch, fz: Optional[ProcessBatch], state: SimState, k: int, build_solver: bool
     ) -> tuple[Optional[ProcessBatch], Optional[torch.Tensor]]:
@@ -1343,15 +2206,32 @@ class AdaptiveCausalOracleM2:
         tr_pre_pub: Optional[torch.Tensor] = None
         pi_pre_pub: Optional[torch.Tensor] = None
         wired_topo_changed = torch.zeros(B, dtype=torch.bool, device=dev)
+        wired_hard_changed = torch.zeros(B, dtype=torch.bool, device=dev)
+        inner_pi_now: Optional[torch.Tensor] = None
         fault_sig_now: Optional[torch.Tensor] = None
         if wired_mode:
-            tr_pre_pub, pi_pre_pub, _ = compute_wired_port_trust_mask(batch, state, k, Y_cl=None)
-            stk_now, sm_now = _active_actuator_faults_at(batch, k)
+            tr_p0, pi_p0, disp_p0, w_info0 = _wired_port_masks_plant(batch, state, k, Y_cl=None)
+            mp_w = batch.mv_perm
+            tr_pre_pub = _permute_mv(tr_p0, mp_w, dim=1)
+            pi_pre_pub = _permute_mv(pi_p0, mp_w, dim=1)
+            disp_pre_pub = _permute_mv(disp_p0, mp_w, dim=1)
+            self._wired_step_cache = (int(k), disp_pre_pub, w_info0)
+            inner_pi_now = w_info0["inner_pi_active"]
+            stk_now, sm_now = w_info0["stick_mv"], w_info0["slew_mult"]
             fault_sig_now = torch.cat((stk_now.to(torch.float32), sm_now.to(torch.float32)), dim=-1)
             if (not first_lin) and self._prev_wired_pi_pre is not None and self._prev_wired_pi_pre.shape == pi_pre_pub.shape:
-                wired_topo_changed = (pi_pre_pub != self._prev_wired_pi_pre).any(dim=-1)
+                unit_since_w = int(k) - self._last_relin_k_vec
+                wired_hard = torch.zeros(B, dtype=torch.bool, device=dev)
+                if self._prev_wired_inner_pi is not None and self._prev_wired_inner_pi.shape == inner_pi_now.shape:
+                    wired_hard = wired_hard | (inner_pi_now != self._prev_wired_inner_pi).any(dim=-1)
                 if self._prev_wired_fault_sig is not None and self._prev_wired_fault_sig.shape == fault_sig_now.shape:
-                    wired_topo_changed = wired_topo_changed | ((fault_sig_now - self._prev_wired_fault_sig).abs() > 1e-4).any(dim=-1)
+                    wired_hard = wired_hard | ((fault_sig_now - self._prev_wired_fault_sig).abs() > 1e-4).any(dim=-1)
+                wired_hard_changed = wired_hard
+                # Immediate relinearization on structural inner-PI/fault change; bounded cooldown on transient
+                # slew/rail toggles (untrusted ports are already masked out immediately via `trusted_pub`).
+                wired_pi_gained = (pi_pre_pub & (~self._prev_wired_pi_pre)).any(dim=-1)
+                wired_pi_lost = ((~pi_pre_pub) & self._prev_wired_pi_pre).any(dim=-1)
+                wired_topo_changed = wired_hard | (wired_pi_gained & (unit_since_w >= 16)) | (wired_pi_lost & (unit_since_w >= 64))
 
         if first_lin:
             unit_seg_trig = torch.ones(B, dtype=torch.bool, device=dev)
@@ -1380,6 +2260,8 @@ class AdaptiveCausalOracleM2:
             return fz, None
 
         fz_use = fz
+        partial_idx_rel: Optional[torch.Tensor] = None
+        horizons_unchanged = False
         if need_any_relin:
             assert self._eff_h_vec is not None
             fz_use = fz if fz is not None else batch.freeze_at(k)
@@ -1411,6 +2293,7 @@ class AdaptiveCausalOracleM2:
                     assert pi_pre_pub is not None
                     self._wired_ycl_ok_pub = pi_pub | (~pi_pre_pub)
                     self._prev_wired_pi_pre = pi_pre_pub.clone()
+                    self._prev_wired_inner_pi = inner_pi_now.clone() if inner_pi_now is not None else None
                     self._prev_wired_fault_sig = fault_sig_now.clone() if fault_sig_now is not None else None
                 self._sr = sr
                 self._eff_h_vec = eff_h_vec_now.clone()
@@ -1421,6 +2304,8 @@ class AdaptiveCausalOracleM2:
                 assert self._sr is not None and self._last_seg is not None
                 idx_rel = unit_need.nonzero().flatten()
                 eff_h_rel = eff_h_vec_now[idx_rel]
+                horizons_unchanged = bool(torch.equal(self._eff_h_vec[idx_rel], eff_h_rel))
+                partial_idx_rel = idx_rel
                 sr_h_want = max(cur_sr_h, int(eff_h_rel.max().item()), self.aux_horizon)
                 fz_sub = fz_use.select_units(idx_rel)
                 st_sub = _slice_sim_state_m2(state, idx_rel)
@@ -1454,6 +2339,11 @@ class AdaptiveCausalOracleM2:
                         self._prev_wired_pi_pre = pi_pre_pub.clone()
                     else:
                         self._prev_wired_pi_pre.index_copy_(0, idx_rel, pi_pre_pub[idx_rel])
+                    if inner_pi_now is not None:
+                        if self._prev_wired_inner_pi is None:
+                            self._prev_wired_inner_pi = inner_pi_now.clone()
+                        else:
+                            self._prev_wired_inner_pi.index_copy_(0, idx_rel, inner_pi_now[idx_rel])
                     if fault_sig_now is not None:
                         if self._prev_wired_fault_sig is None:
                             self._prev_wired_fault_sig = fault_sig_now.clone()
@@ -1468,7 +2358,16 @@ class AdaptiveCausalOracleM2:
             self._last_relin_k = int(k)
 
         if build_solver and (need_any_relin or need_solver_init):
-            self._rebuild_solver_from_sr(batch, fz_use, state, k)
+            did_partial = (
+                self.wired_closed_loop
+                and (not need_solver_init)
+                and (not self._is_mech)
+                and horizons_unchanged
+                and (partial_idx_rel is not None)
+                and self._try_partial_solver_update(batch, state, partial_idx_rel)
+            )
+            if not did_partial:
+                self._rebuild_solver_from_sr(batch, fz_use, state, k)
             if first_lin:
                 self._plan_u = None
                 self._yf = None
@@ -1480,7 +2379,7 @@ class AdaptiveCausalOracleM2:
                     torch.full_like(self._last_plan_k_vec, -10**9),
                     self._last_plan_k_vec,
                 )
-        calm_trig = unit_seg_trig | wired_topo_changed
+        calm_trig = unit_seg_trig | wired_hard_changed
         seg_calm = None if first_lin else (calm_trig if bool(calm_trig.any().item()) else None)
         return fz_use, seg_calm
 
@@ -1562,7 +2461,12 @@ class AdaptiveCausalOracleM2:
         if self._unstab_u is not None and bool(self._unstab_u.any().item()):
             calm_mask = self._unstab_u if calm_mask is None else (calm_mask | self._unstab_u)
         y_free_buckets = self._update_free_response(batch, fz, state, k, force_calm_mask=calm_mask)
-        unit_need_solve = (self._plan_u is None) | ((int(k) - self._last_plan_k_vec) >= self.replan_every)
+        replan_thr: Any = (
+            self._replan_every_vec.to(dev)
+            if (self._replan_every_vec is not None and self._replan_every_vec.shape[0] == batch.n)
+            else self.replan_every
+        )
+        unit_need_solve = (self._plan_u is None) | ((int(k) - self._last_plan_k_vec) >= replan_thr)
         if self._unstab_u is not None and bool(self._unstab_u.any().item()):
             unit_need_solve = unit_need_solve | self._unstab_u
         cap_vis_lo: Optional[torch.Tensor] = None
@@ -1583,8 +2487,13 @@ class AdaptiveCausalOracleM2:
         mm_pub_t = mv_mask_pub.to(device=dev, dtype=batch.dtype)
         wired_mode = self.wired_closed_loop and (batch.wiring_spec is not None)
         mm_pub_emit = mm_pub_t
+        cached_w_info: Optional[dict[str, torch.Tensor]] = None
         if wired_mode:
-            _, _, disp_pub_b = compute_wired_port_trust_mask(batch, state, k, Y_cl=None)
+            if self._wired_step_cache is not None and self._wired_step_cache[0] == int(k):
+                disp_pub_b = self._wired_step_cache[1]
+                cached_w_info = self._wired_step_cache[2]
+            else:
+                _, _, disp_pub_b = compute_wired_port_trust_mask(batch, state, k, Y_cl=None)
             tr_pub_b = (
                 self._wired_trusted_pub.to(device=dev, dtype=torch.bool)
                 if self._wired_trusted_pub is not None
@@ -1606,30 +2515,62 @@ class AdaptiveCausalOracleM2:
             w_sp = batch.wiring_spec
             assert w_sp is not None
             ws_now = state.wiring_state if state.wiring_state is not None else init_wiring_state(batch, state)
-            is_outer_now = (w_sp.role_id.to(dev) == ROLE_OUTER_PI_SP) & (batch.c["mvm"].to(dev) > 0.5)
+            if cached_w_info is not None:
+                is_outer_now = cached_w_info["is_outer"]
+                wp_slew_now = cached_w_info["wp_slew_nom"].to(dev, state.u.dtype).clamp_min(1e-12)
+            else:
+                is_outer_now = (w_sp.role_id.to(dev) == ROLE_OUTER_PI_SP) & (batch.c["mvm"].to(dev) > 0.5)
+                geom_now = compute_write_point_geometry(batch, k=k, dtype=state.u.dtype)
+                wp_slew_now = geom_now["wp_slew_nom_norm"].to(dev, state.u.dtype).clamp_min(1e-12)
             wp_pos_now = torch.where(
                 is_outer_now,
                 ws_now.effective_sp.to(dev, state.u.dtype),
                 ws_now.drive_cmd.to(dev, state.u.dtype),
             )
-            geom_now = compute_write_point_geometry(batch, k=k, dtype=state.u.dtype)
-            wp_slew_now = geom_now["wp_slew_nom_norm"].to(dev, state.u.dtype).clamp_min(1e-12)
+
+        # Student deviation-triggered replanning when strided DAgger (`replan_every_stu > 1`) is enabled
+        if (
+            self._stu_dev_replan_tol > 0.0
+            and self._stu_mask_u is not None
+            and getattr(self, "_prev_ora_target_u", None) is not None
+            and self._plan_u is not None
+        ):
+            pos_chk = wp_pos_now if (wired_mode and wp_pos_now is not None) else state.u
+            sl_chk = wp_slew_now if (wired_mode and wp_slew_now is not None) else batch.c["slew"].clamp_min(1e-12)
+            dev_u = ((pos_chk - self._prev_ora_target_u).abs() / sl_chk) * (batch.c["mvm"] * mm_plant_b.to(batch.dtype))
+            dev_hit = (dev_u.amax(dim=-1) > self._stu_dev_replan_tol) & self._stu_mask_u.to(dev)
+            if bool(dev_hit.any().item()):
+                unit_need_solve = unit_need_solve | dev_hit
 
         if bool(unit_need_solve.any().item()):
-            fz = fz if fz is not None else batch.freeze_at(k)
-            c = fz.c
-            t_task = fz.task(torch.zeros(fz.n, dtype=torch.long, device=dev))
+            if self.wired_closed_loop and fz is None:
+                c = batch.c
+                t_task = batch.task(batch.seg_at(k), k)
+            else:
+                fz = fz if fz is not None else batch.freeze_at(k)
+                c = fz.c
+                t_task = fz.task(torch.zeros(fz.n, dtype=torch.long, device=dev))
             # Bind free-response & zone coordinates strictly to the cached model's linearization scale0 (#246)!
             scale_ref = self._sr.scale0.to(device=dev, dtype=state.yt.dtype).clamp_min(1e-12)
             tgt = state.target
             z_lo_rel = (t_task["lo"] - tgt) / scale_ref
             z_hi_rel = (t_task["hi"] - tgt) / scale_ref
-            stick_mv, slew_mult = _active_actuator_faults(fz)
+            if cached_w_info is not None:
+                stick_mv = cached_w_info["stick_mv"]
+                slew_mult = cached_w_info["slew_mult"].to(dev, batch.dtype)
+            elif fz is not None:
+                stick_mv, slew_mult = _active_actuator_faults(fz)
+            else:
+                stick_mv, slew_mult = _active_actuator_faults_at(batch, k)
             if wired_mode:
                 assert wp_pos_now is not None and wp_slew_now is not None and is_outer_now is not None
-                geom_f = compute_write_point_geometry(fz, k=k, dtype=state.u.dtype)
-                ulo_eff = geom_f["wp_lo_norm"].to(dev, state.u.dtype)
-                uhi_eff = geom_f["wp_hi_norm"].to(dev, state.u.dtype)
+                if cached_w_info is not None:
+                    ulo_eff = cached_w_info["wp_lo_norm"].to(dev, state.u.dtype)
+                    uhi_eff = cached_w_info["wp_hi_norm"].to(dev, state.u.dtype)
+                else:
+                    geom_f = compute_write_point_geometry(fz if fz is not None else batch, k=k, dtype=state.u.dtype)
+                    ulo_eff = geom_f["wp_lo_norm"].to(dev, state.u.dtype)
+                    uhi_eff = geom_f["wp_hi_norm"].to(dev, state.u.dtype)
                 if (
                     batch.cap is not None
                     and cap_vis_lo is not None
@@ -1665,7 +2606,7 @@ class AdaptiveCausalOracleM2:
                 slew_scale_eff = slew_mult
             u_lo_rel = (ulo_eff - pos_ref) / slew
             u_hi_rel = (uhi_eff - pos_ref) / slew
-            mvm_eff = c["mvm"] * (~stick_mv).to(fz.dtype) * mm_plant_b.to(fz.dtype)
+            mvm_eff = c["mvm"] * (~stick_mv).to(batch.dtype) * mm_plant_b.to(batch.dtype)
 
             plan_new = torch.zeros((self._h_plan, batch.n, batch.nmv), dtype=state.u.dtype, device=dev)
             for s_i, (idx_g, slv_g) in enumerate(self._solvers):
@@ -1685,7 +2626,13 @@ class AdaptiveCausalOracleM2:
                     slv_use = slv_g.slice_rows(need_loc)
                     yf_use = yf_g[need_loc]
                 y_free_rel_g = (yf_use - tgt[idx_s, None, :]) / scale_ref[idx_s, None, :]
-                X_g = slv_use.solve(
+                solve_fn = (
+                    _fast_dmc_solve
+                    if (self.wired_closed_loop and isinstance(slv_use, DMCSolver))
+                    else (lambda _slv, _yf, **_kw: _slv.solve(_yf, **_kw))
+                )
+                X_g = solve_fn(
+                    slv_use,
                     y_free_rel_g,
                     y_target=torch.zeros_like(tgt[idx_s]),
                     cv_is_tracked=c["trk"][idx_s],
@@ -1716,7 +2663,11 @@ class AdaptiveCausalOracleM2:
                 self._last_plan_k_vec.index_fill_(0, idx_s, int(k))
             self._last_plan_k = int(k)
         else:
-            stick_mv, slew_mult = _active_actuator_faults_at(batch, k)
+            if cached_w_info is not None:
+                stick_mv = cached_w_info["stick_mv"]
+                slew_mult = cached_w_info["slew_mult"].to(dev, batch.dtype)
+            else:
+                stick_mv, slew_mult = _active_actuator_faults_at(batch, k)
 
         assert self._plan_u is not None
         B = batch.n
@@ -1735,6 +2686,8 @@ class AdaptiveCausalOracleM2:
 
         u_now = self._plan_u[off_vec, ar_b]
         a_plant_0 = ((u_now - pos_emit) / slew_eff).clamp(-1.0, 1.0) * mvm_eff
+        if self._stu_dev_replan_tol > 0.0:
+            self._prev_ora_target_u = (pos_emit + a_plant_0 * slew_eff).detach().clone()
         a_pub_0 = permute_action(a_plant_0, batch.mv_perm) if batch.mv_perm is not None else a_plant_0
         s_dev = s_sign_pub.to(device=dev, dtype=torch.float32)
         mm_dev = mm_pub_emit.to(device=dev, dtype=torch.float32)
