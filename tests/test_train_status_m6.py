@@ -1041,3 +1041,49 @@ def test_m6_total_rows_not_hijacked_by_m5_v5_stage_all():
     assert ts._total_rows(["python3", "scripts/train_m5_v5.py", "--v5-flagship", "--stage", "all"]) == 440
 
 
+def test_m6_stage_all_label_switches_to_phase2_from_live_metrics_or_step():
+    """`--stage all` runs display Phase 1 during Steps <= phase1_iters and switch cleanly to Phase 2 RL after handoff."""
+    cfg = {
+        "model_name": "AIO M.6.2.250M.ZeroKnob",
+        "params": 249_775_266,
+        "m6_cfg": {"obs_version": "clean_v2", "action_space": "box_v2", "edge_gate_mode": "softmax_sink"},
+        "train_cfg": {
+            "stage": "all",
+            "phase1_teacher": "omniplan",
+            "phase1_iters": 500,
+            "phase2_iters": 200,
+            "phase2_algo": "rloo",
+            "include_siso": True,
+            "seed": 6201,
+        },
+    }
+    en_p1, zh_p1 = ts._parse_m6_label(
+        "m62_flagship250m_clean_zeroknob_s6201",
+        config=cfg,
+        rows=[{"step": 400, "phase": "phase1"}],
+        done_rows=400,
+    )
+    assert "Phase 1 Distillation" in en_p1 and "Phase 2" not in en_p1
+    assert "一阶段蒸馏" in zh_p1 and "二阶段" not in zh_p1
+
+    en_p2, zh_p2 = ts._parse_m6_label(
+        "m62_flagship250m_clean_zeroknob_s6201",
+        config=cfg,
+        rows=[{"step": 500, "phase": "phase1"}, {"step": 512, "phase": "phase2"}],
+        done_rows=512,
+    )
+    assert en_p2 == "AIO M.6.2.250M.ZeroKnob · Phase 2 Black-Box RL · seed 6201"
+    assert zh_p2 == "AIO M.6.2.250M.ZeroKnob · 二阶段纯黑盒强化学习 · 种子 6201"
+
+    # Also works via `done_rows > phase1_iters` when `rows` omits `phase`
+    en_p2_step, zh_p2_step = ts._parse_m6_label(
+        "m62_flagship250m_clean_zeroknob_s6201",
+        config=cfg,
+        rows=[{"step": 542}],
+        done_rows=542,
+    )
+    assert en_p2_step == "AIO M.6.2.250M.ZeroKnob · Phase 2 Black-Box RL · seed 6201"
+    assert zh_p2_step == "AIO M.6.2.250M.ZeroKnob · 二阶段纯黑盒强化学习 · 种子 6201"
+
+
+

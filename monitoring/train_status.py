@@ -413,7 +413,7 @@ def _bool_flag(toks, pos_flag, neg_flag):
     return val
 
 
-def _parse_m6_label(name, cmd=None, config=None):
+def _parse_m6_label(name, cmd=None, config=None, rows=None, done_rows=None):
     """Build canonical neutral EN/ZH display labels for M.6 / M.6.1 runs from config, cmd flags, or dir name."""
     cfg = config if isinstance(config, dict) else {}
     toks = words(cmd) if cmd else []
@@ -529,6 +529,19 @@ def _parse_m6_label(name, cmd=None, config=None):
         stage_flag = flag(toks, '--stage', str)
         if stage_flag:
             stage = str(stage_flag).strip().strip('\'"').lower()
+    if stage == 'all':
+        live_phase = ''
+        for r in reversed(rows or ()):
+            if isinstance(r, dict) and r.get('phase'):
+                live_phase = str(r['phase']).strip().lower()
+                break
+        if not live_phase and _finite(done_rows):
+            p1_cfg = _cfg_get(cfg, 'phase1_iters')
+            p1_it = int(p1_cfg) if _finite(p1_cfg) else _int_flag(toks, '--phase1-iters')
+            if p1_it is not None and int(done_rows) > p1_it:
+                live_phase = 'phase2'
+        if live_phase in ('phase1', 'phase2'):
+            stage = live_phase
     phase1_teacher = str(_cfg_get(cfg, 'phase1_teacher') or '').strip().strip('\'"').lower()
     if not phase1_teacher and toks:
         p1t_flag = flag(toks, '--phase1-teacher', str)
@@ -2361,7 +2374,7 @@ def run_status(job, sub, now, keep_h=24.):
     if is_m7:
         lbl_en, lbl_zh = _parse_m7_label(name, cmd=cmd, config=cfg)
     elif is_m6:
-        lbl_en, lbl_zh = _parse_m6_label(name, cmd=cmd, config=cfg)
+        lbl_en, lbl_zh = _parse_m6_label(name, cmd=cmd, config=cfg, rows=rows, done_rows=done_rows)
     elif is_m5:
         lbl_en, lbl_zh = _parse_m5_label(name, cmd=cmd, config=cfg)
     else:
@@ -3148,7 +3161,7 @@ def _worker_run_status(host, rec, keep_h, now):
     if is_m7:
         lbl_en, lbl_zh = _parse_m7_label(rec['job'], cmd=cmd, config=cfg)
     elif is_m6:
-        lbl_en, lbl_zh = _parse_m6_label(rec['job'], cmd=cmd, config=cfg)
+        lbl_en, lbl_zh = _parse_m6_label(rec['job'], cmd=cmd, config=cfg, rows=rows, done_rows=done_rows)
     elif is_m5:
         lbl_en, lbl_zh = _parse_m5_label(rec['job'], cmd=cmd, config=cfg)
     else:
@@ -3675,7 +3688,7 @@ def _colab_run_status(session, rec, session_gpu, keep_h, now, hw_hint=None):
     if is_m7:
         lbl_en, lbl_zh = _parse_m7_label(rec['job'], cmd=cmd, config=cfg)
     elif is_m6:
-        lbl_en, lbl_zh = _parse_m6_label(rec['job'], cmd=cmd, config=cfg)
+        lbl_en, lbl_zh = _parse_m6_label(rec['job'], cmd=cmd, config=cfg, rows=rows, done_rows=done_rows)
     elif is_m5:
         lbl_en, lbl_zh = _parse_m5_label(rec['job'], cmd=cmd, config=cfg)
     else:
