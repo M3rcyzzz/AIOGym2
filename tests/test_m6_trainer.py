@@ -4015,7 +4015,7 @@ def test_m61_selective_graph_optimizer_routing_cli_and_warmstart(size_name: str,
     assert set().union(*id_sets) == {id(p) for p in list(pol.parameters()) + list(aux.parameters()) if p.requires_grad}
 
     group_by_pid = {id(p): g for g in opt.param_groups for p in g["params"]}
-    sel_tokens = (".sel_c2m.", ".sel_m2c.", ".sel_prior_", ".null_", ".attn_sink_")
+    sel_tokens = (".sel_c2m.", ".sel_m2c.", ".sel_prior_", ".null_", ".attn_sink_", ".pipe_sel", ".pipe_null")
     sel_count = 0
     for name, p in pol.named_parameters():
         if any(tok in name for tok in sel_tokens):
@@ -4027,7 +4027,7 @@ def test_m61_selective_graph_optimizer_routing_cli_and_warmstart(size_name: str,
             assert g["lr"] == pytest.approx(base_lr * route_mult)
             exp_wd = wd if p.ndim >= 2 else 0.0
             assert g["weight_decay"] == pytest.approx(exp_wd), f"{name} expected wd={exp_wd}, got {g['weight_decay']}"
-    assert sel_count == 8 * cfg.n_layers
+    assert sel_count == 5 + 10 * cfg.n_layers
 
     # Phase 2 optimizer also covers 100% of M.6.1 params cleanly
     opt_p2 = build_phase2_optimizer(pol, lr=2e-5, weight_decay=wd)

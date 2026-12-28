@@ -311,6 +311,7 @@ class GaplessEdgePipeM6(nn.Module):
     def __init__(self, cfg: M6Config) -> None:
         super().__init__()
         self.d_ch, self.d_edge = cfg.d_ch, cfg.d_edge
+        self.selective_graph: bool = bool(cfg.selective_graph)
         self.lag_bins = resolve_lag_bins(DEFAULT_LAG_BINS_M2, max_lag=cfg.max_lag)
         self.n_bins = len(self.lag_bins)
         self.max_lag = max(hi for _, hi in self.lag_bins)
@@ -359,6 +360,19 @@ class GaplessEdgePipeM6(nn.Module):
         self.register_buffer("_bin_mean", _build_bin_matrix(self.lag_bins, self.max_lag, mode="mean"), persistent=False)
         self.register_buffer("_bin_sqrt", _build_bin_matrix(self.lag_bins, self.max_lag, mode="sqrt_sum"), persistent=False)
 
+        if self.selective_graph:
+            self.pipe_sel_norm: Optional[RMSNorm] = RMSNorm(self.d_edge)
+            self.pipe_sel: Optional[nn.Linear] = nn.Linear(self.d_edge, 1, bias=True)
+            nn.init.normal_(self.pipe_sel.weight, std=0.02)
+            nn.init.constant_(self.pipe_sel.bias, -2.0)
+            self.pipe_sel_prior: Optional[nn.Parameter] = nn.Parameter(torch.full((), 4.0, dtype=torch.float32))
+            self.pipe_null: Optional[nn.Parameter] = nn.Parameter(torch.full((), -0.5, dtype=torch.float32))
+        else:
+            self.pipe_sel_norm = None
+            self.pipe_sel = None
+            self.pipe_sel_prior = None
+            self.pipe_null = None
+
     def _gammas(self) -> torch.Tensor:
         return torch.sigmoid(self.decay_logits.float()).clamp(0.45, 0.998)
 
@@ -381,25 +395,66 @@ class GaplessEdgePipeM6(nn.Module):
     def _finish_edge_pipe(
         self, ema: torch.Tensor, pair_prior_slot: torch.Tensor, m_bins: torch.Tensor,
         cv_mask: torch.Tensor, mm_slot: torch.Tensor, w_slot: torch.Tensor, dt: torch.dtype,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        *, return_sel_logits: bool = False,
+    ) -> Union[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]]:
         pm = (cv_mask[..., :, None] * mm_slot[..., None, :]).to(dt)[..., None]
         e_cm = self.edge_proj(torch.cat((ema.to(dt), pair_prior_slot.to(dt)), dim=-1)) * pm
         e_f = e_cm.float()
-        inv_c = cv_mask.float().sum(dim=-1).clamp_min(1.0).reciprocal()[..., None, None, None]
-        inv_m = w_slot.float().sum(dim=-1).clamp_min(1.0).reciprocal()[..., None, None, None]
-        e_cv_ctx = ((e_f * cv_mask.float()[..., :, None, None]).sum(dim=-3, keepdim=True) * inv_c).to(dt)
-        e_mv_ctx = ((e_f * w_slot.float()[..., None, :, None]).sum(dim=-2, keepdim=True) * inv_m).to(dt)
-        e_cm = (e_cm + self.axial_mix(torch.cat((e_cm, e_cv_ctx.expand_as(e_cm), e_mv_ctx.expand_as(e_cm)), dim=-1))) * pm
-        e_cm = self.edge_out_norm(e_cm) * pm
-        w_kern = self.pipe_edge_kern(self.pipe_edge_norm(e_cm)).to(dt) * pm
-        pipe_raw = torch.einsum("...ijd,...jd->...id", w_kern.float(), (m_bins.to(dt) * w_slot.to(dt)[..., None]).float()) * inv_m[..., 0]
-        return e_cm, self.pipe_out(symlog(pipe_raw).to(dt)) * cv_mask[..., None]
+        z_pipe: Optional[torch.Tensor] = None
+        if self.selective_graph:
+            assert (
+                self.pipe_sel_norm is not None
+                and self.pipe_sel is not None
+                and self.pipe_sel.bias is not None
+                and self.pipe_sel_prior is not None
+                and self.pipe_null is not None
+            )
+            with torch.amp.autocast(device_type=e_cm.device.type, enabled=False):
+                edge_m_f = (cv_mask.float() > 0.5).float()[..., :, None] * (mm_slot.float() > 0.5).float()[..., None, :]
+                hp_f = pair_prior_slot[..., 2].float()
+                ws_f = w_slot.float()
+                e_sel_f = self.pipe_sel_norm(e_f).float()
+                z_pipe = (
+                    F.linear(e_sel_f, self.pipe_sel.weight.float(), self.pipe_sel.bias.float())[..., 0]
+                    + self.pipe_sel_prior.float() * hp_f
+                )
+                g_pipe = torch.sigmoid(z_pipe).square() * edge_m_f
+                g_null_pipe = torch.sigmoid(self.pipe_null.float()).square()
+                w_pipe_c2m = g_pipe / (g_pipe.sum(dim=-2, keepdim=True) + g_null_pipe + 1e-8)
+                g_pipe_m = g_pipe * ws_f[..., None, :]
+                w_pipe_m2c = g_pipe_m / (g_pipe_m.sum(dim=-1, keepdim=True) + g_null_pipe + 1e-8)
+                e_cv_ctx = (e_f * w_pipe_c2m[..., None]).sum(dim=-3, keepdim=True).to(dt)
+                e_mv_ctx = (e_f * w_pipe_m2c[..., None]).sum(dim=-2, keepdim=True).to(dt)
+            e_cm = (e_cm + self.axial_mix(torch.cat((e_cm, e_cv_ctx.expand_as(e_cm), e_mv_ctx.expand_as(e_cm)), dim=-1))) * pm
+            e_cm = self.edge_out_norm(e_cm) * pm
+            w_kern = self.pipe_edge_kern(self.pipe_edge_norm(e_cm)).to(dt) * pm
+            with torch.amp.autocast(device_type=e_cm.device.type, enabled=False):
+                pipe_raw = torch.einsum(
+                    "...ij,...ijd,...jd->...id",
+                    w_pipe_m2c,
+                    w_kern.float(),
+                    (m_bins.to(dt) * mm_slot.to(dt)[..., None]).float(),
+                )
+        else:
+            inv_c = cv_mask.float().sum(dim=-1).clamp_min(1.0).reciprocal()[..., None, None, None]
+            inv_m = w_slot.float().sum(dim=-1).clamp_min(1.0).reciprocal()[..., None, None, None]
+            e_cv_ctx = ((e_f * cv_mask.float()[..., :, None, None]).sum(dim=-3, keepdim=True) * inv_c).to(dt)
+            e_mv_ctx = ((e_f * w_slot.float()[..., None, :, None]).sum(dim=-2, keepdim=True) * inv_m).to(dt)
+            e_cm = (e_cm + self.axial_mix(torch.cat((e_cm, e_cv_ctx.expand_as(e_cm), e_mv_ctx.expand_as(e_cm)), dim=-1))) * pm
+            e_cm = self.edge_out_norm(e_cm) * pm
+            w_kern = self.pipe_edge_kern(self.pipe_edge_norm(e_cm)).to(dt) * pm
+            pipe_raw = torch.einsum("...ijd,...jd->...id", w_kern.float(), (m_bins.to(dt) * w_slot.to(dt)[..., None]).float()) * inv_m[..., 0]
+        delta_h_cv = self.pipe_out(symlog(pipe_raw).to(dt)) * cv_mask[..., None]
+        if return_sel_logits:
+            return e_cm, delta_h_cv, z_pipe
+        return e_cm, delta_h_cv
 
     def forward_seq(
         self, h_cv: torch.Tensor, dh_cv: torch.Tensor, h_mv: torch.Tensor, dh_mv: torch.Tensor,
         mv_feat_slot: torch.Tensor, pair_prior_slot: torch.Tensor, cv_mask: torch.Tensor,
         mm_slot: torch.Tensor, w_slot: torch.Tensor, state: Optional[M6State], *, ema_block: int = 128,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
+        return_sel_logits: bool = False,
+    ) -> tuple[Any, ...]:
         B, T, C, _ = h_cv.shape
         Ms, dev, dt = h_mv.shape[2], h_cv.device, h_cv.dtype
         q_g, k, m_t = self._proj_qkm(h_cv, dh_cv, h_mv, dh_mv, mv_feat_slot, cv_mask, mm_slot)
@@ -450,6 +505,11 @@ class GaplessEdgePipeM6(nn.Module):
         p_ring = torch.zeros(B, Ms, w_p, self.k_pipe, device=dev, dtype=torch.float32)
         k_ring[:, :, : self.max_lag] = k_pad[:, -self.max_lag :].permute(0, 2, 1, 3)
         p_ring[:, :, : self.max_lag] = p_pad[:, -self.max_lag :].permute(0, 2, 1, 3)
+        if return_sel_logits:
+            e_cm, delta_h_cv, z_pipe = self._finish_edge_pipe(
+                e_seq, pair_prior_slot, m_bins, cv_mask, mm_slot, w_slot, dt, return_sel_logits=True
+            )
+            return e_cm, delta_h_cv, e_end, k_ring, p_ring, self.max_lag % w_p, min(prev_filled + T, self.max_lag), z_pipe
         e_cm, delta_h_cv = self._finish_edge_pipe(e_seq, pair_prior_slot, m_bins, cv_mask, mm_slot, w_slot, dt)
         return e_cm, delta_h_cv, e_end, k_ring, p_ring, self.max_lag % w_p, min(prev_filled + T, self.max_lag)
 
@@ -656,14 +716,16 @@ class CoupledGraphBlock(nn.Module):
             self.ffn_down.weight.mul_(res_scale)
 
         if self.selective_graph:
-            self.sel_c2m: Optional[nn.Linear] = nn.Linear(d_edge, 1, bias=False)
-            self.sel_m2c: Optional[nn.Linear] = nn.Linear(d_edge, 1, bias=False)
+            self.sel_c2m: Optional[nn.Linear] = nn.Linear(d_edge, 1, bias=True)
+            self.sel_m2c: Optional[nn.Linear] = nn.Linear(d_edge, 1, bias=True)
             nn.init.normal_(self.sel_c2m.weight, std=0.02)
+            nn.init.constant_(self.sel_c2m.bias, -2.0)
             nn.init.normal_(self.sel_m2c.weight, std=0.02)
-            self.sel_prior_c2m: Optional[nn.Parameter] = nn.Parameter(torch.full((), 1.5, dtype=torch.float32))
-            self.sel_prior_m2c: Optional[nn.Parameter] = nn.Parameter(torch.full((), 1.5, dtype=torch.float32))
-            self.null_c2m: Optional[nn.Parameter] = nn.Parameter(torch.full((), 0.0, dtype=torch.float32))
-            self.null_m2c: Optional[nn.Parameter] = nn.Parameter(torch.full((), 0.0, dtype=torch.float32))
+            nn.init.constant_(self.sel_m2c.bias, -2.0)
+            self.sel_prior_c2m: Optional[nn.Parameter] = nn.Parameter(torch.full((), 4.0, dtype=torch.float32))
+            self.sel_prior_m2c: Optional[nn.Parameter] = nn.Parameter(torch.full((), 4.0, dtype=torch.float32))
+            self.null_c2m: Optional[nn.Parameter] = nn.Parameter(torch.full((), -0.5, dtype=torch.float32))
+            self.null_m2c: Optional[nn.Parameter] = nn.Parameter(torch.full((), -0.5, dtype=torch.float32))
             self.attn_sink_k: Optional[nn.Parameter] = nn.Parameter(torch.zeros(n_heads, self.head_dim))
             nn.init.normal_(self.attn_sink_k, std=0.02)
             self.attn_sink_bias: Optional[nn.Parameter] = nn.Parameter(torch.zeros(n_heads))
@@ -681,7 +743,8 @@ class CoupledGraphBlock(nn.Module):
         self, x: torch.Tensor, e_cm: torch.Tensor, has_prior_slot: torch.Tensor,
         cv_mask: torch.Tensor, mm_slot: torch.Tensor, w_slot: torch.Tensor, on: torch.Tensor,
         key_log_mask: torch.Tensor, inv_ncv: torch.Tensor, inv_nmv: torch.Tensor, log_n: torch.Tensor,
-    ) -> torch.Tensor:
+        *, return_sel_logits: bool = False,
+    ) -> Union[torch.Tensor, tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]]:
         N_bt, C, Ms, _ = e_cm.shape
         N, H, dh = C + Ms, self.n_heads, self.head_dim
 
@@ -708,28 +771,34 @@ class CoupledGraphBlock(nn.Module):
             attn_bias = torch.cat((attn_bias, sink_bias), dim=-1)
         x = x + self.out_proj(F.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias).transpose(1, 2).reshape(N_bt, N, self.d_ch)) * on[..., None]
 
+        z_c2m: Optional[torch.Tensor] = None
+        z_m2c: Optional[torch.Tensor] = None
         xb = self.norm_bi(x)
         if self.selective_graph:
             assert self.sel_c2m is not None and self.sel_m2c is not None
+            assert self.sel_c2m.bias is not None and self.sel_m2c.bias is not None
             assert self.sel_prior_c2m is not None and self.sel_prior_m2c is not None
             assert self.null_c2m is not None and self.null_m2c is not None
             with torch.amp.autocast(device_type=en.device.type, enabled=False):
                 en_f, hp_f = en.float(), hp.float()
-                cm_f, mm_f, ws_f = cv_mask.float(), mm_slot.float(), w_slot.float()
+                edge_m_f = (cv_mask.float() > 0.5).float()[..., :, None] * (mm_slot.float() > 0.5).float()[..., None, :]
+                ws_f = w_slot.float()
 
-                raw_c2m = self.sel_c2m(en_f) if self.sel_c2m.weight.dtype == torch.float32 else F.linear(en_f, self.sel_c2m.weight.float())
-                l_c2m = raw_c2m[..., 0] + self.sel_prior_c2m.float() * hp_f
-                l_c2m = l_c2m.masked_fill((cm_f <= 0.5)[..., None], -1e9)
-                null_c2m = self.null_c2m.float().expand(N_bt, 1, Ms)
-                w_c2m = F.softmax(torch.cat((l_c2m, null_c2m), dim=1), dim=1)[:, :C, :] * cm_f[..., None]
+                z_c2m = (
+                    F.linear(en_f, self.sel_c2m.weight.float(), self.sel_c2m.bias.float())[..., 0]
+                    + self.sel_prior_c2m.float() * hp_f
+                )
+                g_c2m = torch.sigmoid(z_c2m).square() * edge_m_f
+                g_null_c2m = torch.sigmoid(self.null_c2m.float()).square()
+                w_c2m = g_c2m / (g_c2m.sum(dim=-2, keepdim=True) + g_null_c2m + 1e-8)
 
-                raw_m2c = self.sel_m2c(en_f) if self.sel_m2c.weight.dtype == torch.float32 else F.linear(en_f, self.sel_m2c.weight.float())
-                l_m2c = raw_m2c[..., 0] + self.sel_prior_m2c.float() * hp_f
-                active_m = (mm_f > 0.5) & (ws_f > 0.0)
-                log_w_m = torch.where(active_m, torch.log(ws_f.clamp_min(1e-12)), torch.full_like(ws_f, -1e9))
-                l_m2c = torch.where(active_m[:, None, :], l_m2c + log_w_m[:, None, :], torch.full_like(l_m2c, -1e9))
-                null_m2c = self.null_m2c.float().expand(N_bt, C, 1)
-                w_m2c = F.softmax(torch.cat((l_m2c, null_m2c), dim=2), dim=2)[:, :, :Ms] * active_m.float()[:, None, :]
+                z_m2c = (
+                    F.linear(en_f, self.sel_m2c.weight.float(), self.sel_m2c.bias.float())[..., 0]
+                    + self.sel_prior_m2c.float() * hp_f
+                )
+                g_m2c = torch.sigmoid(z_m2c).square() * edge_m_f * ws_f[:, None, :]
+                g_null_m2c = torch.sigmoid(self.null_m2c.float()).square()
+                w_m2c = g_m2c / (g_m2c.sum(dim=-1, keepdim=True) + g_null_m2c + 1e-8)
 
             msg_c2m = torch.einsum("ncm,ncmd,ncd->nmd", w_c2m.to(en.dtype), en, self.v_cv_proj(xb[:, :C]) * cv_mask[..., None])
             msg_m2c = torch.einsum("ncm,ncmd,nmd->ncd", w_m2c.to(en.dtype), en, self.v_mv_proj(xb[:, C:]) * mm_slot[..., None])
@@ -739,7 +808,10 @@ class CoupledGraphBlock(nn.Module):
         x = x + torch.cat((self.msg_m2c_out(msg_m2c) * cv_mask[..., None], self.msg_c2m_out(msg_c2m) * mm_slot[..., None]), dim=1)
 
         gate, up = self.ffn_gate_up(self.norm_ffn(x)).chunk(2, dim=-1)
-        return x + self.ffn_down(F.silu(gate) * up) * on[..., None]
+        x_out = x + self.ffn_down(F.silu(gate) * up) * on[..., None]
+        if return_sel_logits:
+            return x_out, z_c2m, z_m2c
+        return x_out
 
     def forward(
         self, x: torch.Tensor, e_cm: torch.Tensor, has_prior_slot: torch.Tensor,
@@ -747,11 +819,21 @@ class CoupledGraphBlock(nn.Module):
         key_log_mask: torch.Tensor, inv_ncv: torch.Tensor, inv_nmv: torch.Tensor, log_n: torch.Tensor,
         k_pref: Optional[torch.Tensor] = None, v_pref: Optional[torch.Tensor] = None,
         pref_filled: Optional[torch.Tensor] = None, t0: int = 0,
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        return_sel_logits: bool = False,
+    ) -> tuple[Any, ...]:
         B, T, N, _ = x.shape
+        C, Ms = e_cm.shape[1], e_cm.shape[2]
         k_r = v_r = None
         if self.temp_attn is not None:
             x, k_r, v_r = self.temp_attn.forward_seq(x, on, k_pref, v_pref, pref_filled, t0)
+        if return_sel_logits:
+            x_sp, z_c2m, z_m2c = self._spatial_and_ffn(
+                x.reshape(B * T, N, self.d_ch), e_cm, has_prior_slot, cv_mask, mm_slot, w_slot,
+                on.reshape(B * T, N), key_log_mask, inv_ncv, inv_nmv, log_n, return_sel_logits=True,
+            )
+            z_c2m_out = z_c2m.reshape(B, T, C, Ms) if z_c2m is not None else None
+            z_m2c_out = z_m2c.reshape(B, T, C, Ms) if z_m2c is not None else None
+            return x_sp.reshape(B, T, N, self.d_ch), k_r, v_r, z_c2m_out, z_m2c_out
         x_sp = self._spatial_and_ffn(
             x.reshape(B * T, N, self.d_ch), e_cm, has_prior_slot, cv_mask, mm_slot, w_slot,
             on.reshape(B * T, N), key_log_mask, inv_ncv, inv_nmv, log_n,
@@ -885,8 +967,8 @@ class M6Policy(nn.Module):
     def _run_graph_blocks_seq(
         self, h_cv: torch.Tensor, h_mv: torch.Tensor, e_cm: torch.Tensor, has_prior_slot: torch.Tensor,
         cv_mask: torch.Tensor, mm_slot: torch.Tensor, w_slot: torch.Tensor, state: Optional[M6State],
-        *, grad_ckpt: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], int]:
+        *, grad_ckpt: bool = False, return_sel_logits: bool = False,
+    ) -> tuple[Any, ...]:
         B, T, C, _ = h_cv.shape
         Ms = h_mv.shape[2]
         dev, dt = h_cv.device, h_cv.dtype
@@ -900,20 +982,37 @@ class M6Policy(nn.Module):
         kp_all, vp_all, pf, L_p = self._extract_temp_prefix(state, dev) if self.cfg.n_temp_layers > 0 else (None, None, None, 0)
         use_ckpt = bool(grad_ckpt) and self.training and torch.is_grad_enabled()
         tk_list, tv_list, ti = [], [], 0
+        sel_c2m_list: list[torch.Tensor] = []
+        sel_m2c_list: list[torch.Tensor] = []
         for blk in self.blocks:
             has_t = blk.temp_attn is not None
             kp_l = kp_all[:, ti] if (has_t and kp_all is not None) else None
             vp_l = vp_all[:, ti] if (has_t and vp_all is not None) else None
-            if use_ckpt:
-                x, kr, vr = torch.utils.checkpoint.checkpoint(
-                    blk, x, e_f, hp_f, cm_f, mm_f, ws_f, on_seq, key_log_mask, inv_c, inv_m, log_n,
-                    kp_l, vp_l, pf, t0, use_reentrant=False,
-                )
+            if return_sel_logits:
+                if use_ckpt:
+                    x, kr, vr, zc_l, zm_l = torch.utils.checkpoint.checkpoint(
+                        blk, x, e_f, hp_f, cm_f, mm_f, ws_f, on_seq, key_log_mask, inv_c, inv_m, log_n,
+                        kp_l, vp_l, pf, t0, True, use_reentrant=False,
+                    )
+                else:
+                    x, kr, vr, zc_l, zm_l = blk(
+                        x, e_f, hp_f, cm_f, mm_f, ws_f, on_seq, key_log_mask, inv_c, inv_m, log_n,
+                        kp_l, vp_l, pf, t0, return_sel_logits=True,
+                    )
+                assert zc_l is not None and zm_l is not None
+                sel_c2m_list.append(zc_l)
+                sel_m2c_list.append(zm_l)
             else:
-                x, kr, vr = blk(
-                    x, e_f, hp_f, cm_f, mm_f, ws_f, on_seq, key_log_mask, inv_c, inv_m, log_n,
-                    kp_l, vp_l, pf, t0,
-                )
+                if use_ckpt:
+                    x, kr, vr = torch.utils.checkpoint.checkpoint(
+                        blk, x, e_f, hp_f, cm_f, mm_f, ws_f, on_seq, key_log_mask, inv_c, inv_m, log_n,
+                        kp_l, vp_l, pf, t0, use_reentrant=False,
+                    )
+                else:
+                    x, kr, vr = blk(
+                        x, e_f, hp_f, cm_f, mm_f, ws_f, on_seq, key_log_mask, inv_c, inv_m, log_n,
+                        kp_l, vp_l, pf, t0,
+                    )
             if has_t:
                 assert kr is not None and vr is not None
                 tk_list.append(kr)
@@ -930,6 +1029,11 @@ class M6Policy(nn.Module):
         else:
             t_k_n = t_v_n = t_f_n = None
             t_ptr_n = 0
+        if return_sel_logits:
+            return (
+                x[:, :, :C], x[:, :, C:], t_k_n, t_v_n, t_f_n, t_ptr_n,
+                torch.stack(sel_c2m_list, dim=0), torch.stack(sel_m2c_list, dim=0),
+            )
         return x[:, :, :C], x[:, :, C:], t_k_n, t_v_n, t_f_n, t_ptr_n
 
     def _run_graph_blocks_step(
@@ -980,7 +1084,7 @@ class M6Policy(nn.Module):
     def forward_seq(
         self, cv_feat: torch.Tensor, mv_feat: torch.Tensor, pair_prior: torch.Tensor, cv_mask: torch.Tensor,
         mv_mask: torch.Tensor, s_sign: torch.Tensor, dual_mv: torch.Tensor, state: Optional[M6State] = None,
-        *, return_features: bool = False, grad_ckpt: bool = False,
+        *, return_features: bool = False, return_aux: bool = False, grad_ckpt: bool = False,
     ) -> dict[str, Any]:
         B, T, C, _ = cv_feat.shape
         M, dev, dt = mv_feat.shape[2], cv_feat.device, cv_feat.dtype
@@ -996,12 +1100,24 @@ class M6Policy(nn.Module):
         h_p0 = torch.where(state.has_prev.to(dev)[:, None, None], state.prev_h.to(dev, dt), h[:, 0]) if state is not None else h[:, 0]
         dh = (h - torch.cat((h_p0[:, None], h[:, :-1]), dim=1)) * on[..., None]
 
-        e_cm, d_cv, ema_end, k_r, p_r, ptr_n, fill_n = self.edge_pipe.forward_seq(
-            h[:, :, :C], dh[:, :, :C], h[:, :, C:], dh[:, :, C:], mv_slot, prior_slot, cv_mask, mm_slot, w_slot, state
-        )
-        h_cv_o, h_mv_o, t_k_n, t_v_n, t_f_n, t_ptr_n = self._run_graph_blocks_seq(
-            h[:, :, :C] + d_cv, h[:, :, C:], e_cm, prior_slot[..., 2], cv_mask, mm_slot, w_slot, state, grad_ckpt=grad_ckpt
-        )
+        need_sel_aux = bool(return_aux) and self.cfg.selective_graph
+        if need_sel_aux:
+            e_cm, d_cv, ema_end, k_r, p_r, ptr_n, fill_n, z_pipe = self.edge_pipe.forward_seq(
+                h[:, :, :C], dh[:, :, :C], h[:, :, C:], dh[:, :, C:], mv_slot, prior_slot, cv_mask, mm_slot, w_slot, state,
+                return_sel_logits=True,
+            )
+            h_cv_o, h_mv_o, t_k_n, t_v_n, t_f_n, t_ptr_n, sel_c2m, sel_m2c = self._run_graph_blocks_seq(
+                h[:, :, :C] + d_cv, h[:, :, C:], e_cm, prior_slot[..., 2], cv_mask, mm_slot, w_slot, state,
+                grad_ckpt=grad_ckpt, return_sel_logits=True,
+            )
+        else:
+            e_cm, d_cv, ema_end, k_r, p_r, ptr_n, fill_n = self.edge_pipe.forward_seq(
+                h[:, :, :C], dh[:, :, :C], h[:, :, C:], dh[:, :, C:], mv_slot, prior_slot, cv_mask, mm_slot, w_slot, state
+            )
+            h_cv_o, h_mv_o, t_k_n, t_v_n, t_f_n, t_ptr_n = self._run_graph_blocks_seq(
+                h[:, :, :C] + d_cv, h[:, :, C:], e_cm, prior_slot[..., 2], cv_mask, mm_slot, w_slot, state, grad_ckpt=grad_ckpt
+            )
+            z_pipe = sel_c2m = sel_m2c = None
         mu_p, ls_p, a_can, a_pub = self._readout(h_mv_o, mv_mask, s_sign, dual_mv, mm_slot)
         st_n = M6State(
             h_n.reshape(B, N, self.cfg.d_ch).detach(), h[:, -1].float().detach(), ema_end.detach(), k_r.detach(), p_r.detach(),
@@ -1015,6 +1131,13 @@ class M6Policy(nn.Module):
             out["h_cv"] = h_cv_o
             out["h_mv_phys"] = h_mv_can[:, :, :M, :] * mv_mask[..., None].to(h_mv_o.dtype)
             out["e_cm_phys"] = e_cm_can[:, :, :, :M, :] * (cv_mask[:, :, :, None] * mv_mask[:, :, None, :])[..., None].to(e_cm.dtype)
+        if need_sel_aux:
+            assert z_pipe is not None and sel_c2m is not None and sel_m2c is not None
+            out["aux"] = {
+                "sel_logits_pipe": z_pipe,
+                "sel_logits_c2m": sel_c2m,
+                "sel_logits_m2c": sel_m2c,
+            }
         return out
 
     def step(
@@ -1213,9 +1336,90 @@ def compute_aux_physics_loss(
     }
 
 
+def _balanced_bce(logits: torch.Tensor, target: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    bce = F.binary_cross_entropy_with_logits(logits.float(), target, reduction="none")
+    w_pos = weight * target
+    w_neg = weight * (1.0 - target)
+    sp, sn = w_pos.sum(), w_neg.sum()
+    has_p, has_n = sp > 1e-8, sn > 1e-8
+    lp = torch.where(has_p, (bce * w_pos).sum() / sp.clamp_min(1e-8), torch.zeros_like(sp))
+    ln = torch.where(has_n, (bce * w_neg).sum() / sn.clamp_min(1e-8), torch.zeros_like(sn))
+    return torch.where(has_p & has_n, 0.5 * (lp + ln), torch.where(has_p, lp, ln))
+
+
+def compute_selective_edge_bce_loss(
+    sel_aux: Mapping[str, torch.Tensor],
+    keff: torch.Tensor,
+    *,
+    cv_mask: torch.Tensor,
+    mv_mask: torch.Tensor,
+    dual_mv: torch.Tensor,
+    s_sign: torch.Tensor,
+    alive: Optional[torch.Tensor] = None,
+    has_prior: Optional[torch.Tensor] = None,
+    t_rel: Optional[torch.Tensor] = None,
+    pre: int = 0,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Training-only balanced BCE supervision on selective edge logits against ground-truth `|K_ij| > 0`."""
+    z_pipe = sel_aux["sel_logits_pipe"][:, pre:]
+    z_c2m = sel_aux["sel_logits_c2m"][:, :, pre:]
+    z_m2c = sel_aux["sel_logits_m2c"][:, :, pre:]
+    dev = z_pipe.device
+    B, T, C, M = keff.shape
+
+    al = alive.to(dev, torch.float32) if alive is not None else torch.ones((B, T), device=dev, dtype=torch.float32)
+    cm = (cv_mask.to(dev, torch.float32) > 0.5).float() * al[:, :, None]
+    mm = (mv_mask.to(dev, torch.float32) > 0.5).float() * al[:, :, None]
+    pm_phys = cm[:, :, :, None] * mm[:, :, None, :]
+
+    abs_k = keff.to(dev, torch.float32).abs() * pm_phys
+    row_col_scale = torch.minimum(abs_k.amax(dim=-1, keepdim=True), abs_k.amax(dim=-2, keepdim=True))
+    act_phys = ((abs_k > (0.05 * row_col_scale).clamp_min(1e-3)) & (pm_phys > 0.5)).float()
+
+    t_r = t_rel.to(dev) if t_rel is not None else torch.arange(pre, pre + T, device=dev)
+    t_ge_12 = (t_r >= 12)[None, :, None, None] if t_r.ndim == 1 else (t_r >= 12)[:, :, None, None]
+    hp_b = (
+        (has_prior.to(dev, torch.float32) > 0.5)
+        if has_prior is not None
+        else torch.zeros((B, T, C, M), device=dev, dtype=torch.bool)
+    )
+    causal_ok = (t_ge_12 | hp_b).float()
+
+    dual_b = dual_mv.to(dev, torch.bool) & (mm > 0.5)
+    w_pos = torch.where(dual_b, 0.5 * mm, mm)
+    w_neg = torch.where(dual_b, 0.5 * mm, torch.zeros_like(mm))
+    w_slot = _swap_mv_slots(torch.cat((w_pos, w_neg), dim=-1), s_sign.to(dev), -1)
+
+    target_slot = torch.cat((act_phys, act_phys), dim=-1)
+    w_edge_slot = torch.cat((causal_ok, causal_ok), dim=-1) * cm[:, :, :, None] * w_slot[:, :, None, :]
+
+    l_pipe = _balanced_bce(z_pipe, target_slot, w_edge_slot)
+    l_c2m = _balanced_bce(z_c2m, target_slot.unsqueeze(0).expand_as(z_c2m), w_edge_slot.unsqueeze(0).expand_as(z_c2m))
+    l_m2c = _balanced_bce(z_m2c, target_slot.unsqueeze(0).expand_as(z_m2c), w_edge_slot.unsqueeze(0).expand_as(z_m2c))
+    total = (l_pipe + l_c2m + l_m2c) / 3.0
+
+    with torch.no_grad():
+        g_c2m = torch.sigmoid(z_c2m.float()).square() * w_edge_slot.unsqueeze(0)
+        tot_g = g_c2m.sum()
+        has_neg_e = (w_edge_slot * (1.0 - target_slot)).sum() > 1e-8
+        bg_frac = (
+            float(((g_c2m * (1.0 - target_slot.unsqueeze(0))).sum() / tot_g.clamp_min(1e-8)).item())
+            if (bool(has_neg_e.item()) and float(tot_g.item()) > 1e-8)
+            else float("nan")
+        )
+    return total, {
+        "sel_bce": float(total.item()),
+        "sel_bce_pipe": float(l_pipe.item()),
+        "sel_bce_c2m": float(l_c2m.item()),
+        "sel_bce_m2c": float(l_m2c.item()),
+        "sel_bg_frac": bg_frac,
+    }
+
+
 __all__ = [
     "CF_M6", "FORBIDDEN_DEPLOY_KEY_FRAGMENTS", "LOG_STD_INIT_BIAS", "LOG_STD_MAX", "LOG_STD_MIN",
     "M6AuxPhysicsHeads", "M6Config", "M6ObsTracker", "M6Policy", "M6State", "M6_ARCH_VERSION", "M6_SIZES", "MF_M6",
-    "CausalTemporalAttn", "CoupledGraphBlock", "GaplessEdgePipeM6", "compute_aux_physics_loss", "export_deploy_state_dict",
+    "CausalTemporalAttn", "CoupledGraphBlock", "GaplessEdgePipeM6", "compute_aux_physics_loss",
+    "compute_selective_edge_bce_loss", "export_deploy_state_dict",
     "extract_m6_step_features", "load_deploy_checkpoint", "m6_model_name", "m6_param_count", "save_deploy_checkpoint",
 ]

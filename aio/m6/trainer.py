@@ -47,8 +47,8 @@ from aio.m6.gauge_aug import (
 )
 from aio.m6.model import (
     LOG_STD_INIT_BIAS, M6_ARCH_VERSION, M6_SIZES, M6AuxPhysicsHeads, M6Config, M6ObsTracker, M6Policy, M6State,
-    compute_aux_physics_loss, extract_m6_step_features, load_deploy_checkpoint, m6_model_name,
-    m6_param_count, save_deploy_checkpoint,
+    compute_aux_physics_loss, compute_selective_edge_bce_loss, extract_m6_step_features, load_deploy_checkpoint,
+    m6_model_name, m6_param_count, save_deploy_checkpoint,
 )
 from aio.m6.privileged import (
     M6LatentAlignHead, M6PrivConfig, M6PrivState, M6PrivTeacher, M6PrivilegedCritic,
@@ -65,7 +65,10 @@ _MUON_EXCLUDE = ("mu_head.3.", "log_std_head.", "cv_proj", "mv_proj", "role_emb"
 _READOUT_MU_PFX = ("mu_head.3.",)
 _READOUT_LS_PFX = ("log_std_head.",)
 _ROUTING_MUON_TOKENS = ("edge_pipe.edge_proj.", "edge_pipe.axial_", "edge_pipe.pipe_edge_kern.", "edge_pipe.pipe_out.", ".edge_to_bias_")
-_SELECTIVE_GRAPH_KEY_TOKENS = (".sel_c2m.", ".sel_m2c.", ".sel_prior_", ".null_", ".attn_sink_")
+_SELECTIVE_GRAPH_KEY_TOKENS = (
+    ".sel_c2m.", ".sel_m2c.", ".sel_prior_", ".null_", ".attn_sink_",
+    ".pipe_sel", ".pipe_null",
+)
 _ROUTING_ADAM_TOKENS = (
     "edge_pipe.k_cur.", "edge_pipe.k_dif.", "edge_pipe.decay_logits", "edge_pipe.cv_gate.", ".prior_bias_",
     *_SELECTIVE_GRAPH_KEY_TOKENS,
@@ -141,6 +144,7 @@ class M6TrainConfig:
     update_mem_budget_units: float = 145_000.0
     recent_ring_size: int = 12
     aux_coef: float = 0.20
+    sel_bce_coef: float = 0.05
     oracle_replan_every: int = 2
     oracle_replan_every_stu: int = 1
     oracle_stu_dev_tol: float = 0.35
@@ -281,6 +285,8 @@ class M6TrainConfig:
             )
         if float(self.update_mem_budget_units) < 0.0:
             raise ValueError(f"update_mem_budget_units must be >= 0, got {self.update_mem_budget_units}")
+        if not (math.isfinite(float(self.sel_bce_coef)) and float(self.sel_bce_coef) >= 0.0):
+            raise ValueError(f"sel_bce_coef must be finite and >= 0, got {self.sel_bce_coef}")
         self.selective_graph = bool(self.selective_graph)
         self.gauge_invariance_aug = bool(self.gauge_invariance_aug)
         if not (math.isfinite(float(self.gauge_aug_prob)) and 0.0 <= float(self.gauge_aug_prob) <= 1.0):
@@ -1521,6 +1527,7 @@ class M6Trainer:
         """Run `updates_per_iter` MuonAdamW steps with `forward_seq` from `t=0` (`warmup_len=0` ALWAYS)."""
         cfg, dev = self.cfg, self.device
         use_aux = (self.aux_heads is not None) and (float(cfg.aux_coef) > 0.0)
+        use_sel_bce = use_aux and self.m6_cfg.selective_graph and (float(cfg.sel_bce_coef) > 0.0)
         use_rma = (self.rma_align_head is not None) and (float(cfg.rma_align_coef) > 0.0)
         self.policy.train()
         if self.aux_heads is not None:
@@ -1532,9 +1539,11 @@ class M6Trainer:
 
         t0 = time.perf_counter()
         n_upd = max(1, int(cfg.updates_per_iter))
-        tot_a = pi_a = z_a = aux_a = rma_a = gn_a = agree_s = agree_n = pabs_s = tabs_s = 0.0
+        tot_a = pi_a = z_a = aux_a = sel_bce_a = rma_a = gn_a = agree_s = agree_n = pabs_s = tabs_s = 0.0
         mu_abs_max = 0.0
         sgn_accs: list[float] = []
+        sel_bgs: list[float] = []
+        sel_bce_hits = 0
 
         for u_i in range(n_upd):
             traj = self.recent_ring[-1] if (u_i % 2 == 0 or len(self.recent_ring) == 1) else self._rng.choice(list(self.recent_ring))
@@ -1548,9 +1557,10 @@ class M6Trainer:
             has_am = float(total_am_s.item()) > 0.5
             am_denom = total_am_s.clamp_min(1.0).to(dev)
             mb_aux = use_aux and bool(traj.get("aux_targets"))
+            mb_sel_bce = use_sel_bce and mb_aux
             mb_rma = use_rma and bool(traj.get("rma_targets"))
             self.optimizer.zero_grad(set_to_none=True)
-            any_g, u_tot, u_pi, u_z, u_aux, u_rma = False, 0.0, 0.0, 0.0, 0.0, 0.0
+            any_g, u_tot, u_pi, u_z, u_aux, u_sel_bce, u_rma = False, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
 
             for b0 in range(0, B, mb):
                 b1 = min(B, b0 + mb)
@@ -1563,7 +1573,9 @@ class M6Trainer:
                 hlin = traj["has_linear"][sl].to(dev, non_blocking=True)
 
                 with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
-                    out = self._forward_seq_fn(*seq_in, state=None, return_features=(mb_aux or mb_rma), grad_ckpt=use_gc)
+                    out = self._forward_seq_fn(
+                        *seq_in, state=None, return_features=(mb_aux or mb_rma), return_aux=mb_sel_bce, grad_ckpt=use_gc
+                    )
                     a_can = out["a_can"][:, pre:].float()
                     mu_c = out["mu_phys"][:, pre:].float()
                     ap = (
@@ -1590,6 +1602,7 @@ class M6Trainer:
                 else:
                     l_pi = l_z = l_rail = torch.zeros((), device=dev, dtype=torch.float32)
 
+                l_sel_bce = torch.zeros((), device=dev, dtype=torch.float32)
                 if ap is not None:
                     aux_t = {k: v[sl].to(dev, dtype=torch.float32, non_blocking=True) for k, v in traj["aux_targets"].items()}
                     aux_tr = traj.get("aux_trusted_mask")
@@ -1598,15 +1611,26 @@ class M6Trainer:
                     else:
                         outer_pi = traj.get("outer_pi_bm")
                         mm_aux = mm[:, pre:] * (~outer_pi[sl].to(dev, non_blocking=True)[:, None, :]).float() if outer_pi is not None else mm[:, pre:]
+                    t_rel_c = torch.arange(pre, pre + int(a_can.shape[1]), device=dev, dtype=torch.long)
                     l_aux, ad = compute_aux_physics_loss(
                         ap, aux_t,
                         {"alive": alive_c, "cv_mask": cm[:, pre:], "mv_mask": mm_aux,
-                         "t_rel": torch.arange(pre, pre + int(a_can.shape[1]), device=dev, dtype=torch.long),
+                         "t_rel": t_rel_c,
                          "is_unpub": ~(pair_pr[:, pre:, :, :, 1] > 0.5), "has_linear": hlin, "plan_mask": am},
                         plan_coef=0.8,
                     )
                     if math.isfinite(ad.get("unpub_sgn_acc", float("nan"))):
                         sgn_accs.append(float(ad["unpub_sgn_acc"]))
+                    if mb_sel_bce and "aux" in out:
+                        l_sel_bce, sel_d = compute_selective_edge_bce_loss(
+                            out["aux"], aux_t["keff"],
+                            cv_mask=cm[:, pre:], mv_mask=mm_aux,
+                            dual_mv=seq_in[6][:, pre:], s_sign=seq_in[5][:, pre:],
+                            alive=alive_c, has_prior=pair_pr[:, pre:, :, :, 2],
+                            t_rel=t_rel_c, pre=pre,
+                        )
+                        if math.isfinite(sel_d.get("sel_bg_frac", float("nan"))):
+                            sel_bgs.append(float(sel_d["sel_bg_frac"]))
                 else:
                     l_aux = torch.zeros((), device=dev, dtype=torch.float32)
 
@@ -1624,6 +1648,7 @@ class M6Trainer:
                 loss_mb = (
                     l_pi + l_rail
                     + (float(cfg.aux_coef) * w * l_aux if ap is not None else 0.0)
+                    + (float(cfg.sel_bce_coef) * w * l_sel_bce if (ap is not None and mb_sel_bce) else 0.0)
                     + (float(cfg.rma_align_coef) * w * l_rma if (mb_rma and self.rma_align_head is not None) else 0.0)
                 )
                 if loss_mb.requires_grad:
@@ -1631,6 +1656,7 @@ class M6Trainer:
                     any_g = True
                 u_tot += float(loss_mb.detach().item()); u_pi += float(l_pi.detach().item())
                 u_z += float(l_z.detach().item()); u_aux += float(l_aux.detach().item()) * w
+                u_sel_bce += float(l_sel_bce.detach().item()) * w
                 u_rma += float(l_rma.detach().item()) * w
 
             gn = 0.0
@@ -1641,10 +1667,15 @@ class M6Trainer:
                     _update_ema(self.ema_policy, self.policy, float(cfg.ema_tau))
             self.optimizer.zero_grad(set_to_none=True)
             tot_a += u_tot; pi_a += u_pi; z_a += u_z; aux_a += u_aux; rma_a += u_rma; gn_a += gn
+            if mb_sel_bce:
+                sel_bce_a += u_sel_bce
+                sel_bce_hits += 1
 
         d = float(n_upd)
         return {
             "loss_total": tot_a / d, "loss_pi": pi_a / d, "loss_aux": aux_a / d, "loss_rma": rma_a / d,
+            "sel_bce": (sel_bce_a / float(sel_bce_hits)) if sel_bce_hits > 0 else None,
+            "sel_bg_frac": (sum(sel_bgs) / len(sel_bgs)) if sel_bgs else None,
             "mu_abs_max": float(mu_abs_max),
             "pi_over_z": (pi_a / max(z_a, 1e-8)) if z_a > 1e-8 else None,
             "sign_agree": (agree_s / agree_n) if agree_n > 0.0 else None,
@@ -2427,6 +2458,7 @@ class M6Trainer:
             mu_anc_all, sig_anc_all = torch.cat(ma_l, dim=0), torch.cat(sa_l, dim=0)
 
         self.policy.train()
+        use_sel_bce = use_aux and self.m6_cfg.selective_graph and (float(cfg.sel_bce_coef) > 0.0)
         if use_aux and self.aux_heads is not None:
             self.aux_heads.train()
         ppo_a = kl_a = ent_a = aux_a = tot_a = gn_a = mu_abs_max = 0.0
@@ -2453,7 +2485,9 @@ class M6Trainer:
                     if outer_pi_raw is not None else torch.zeros((b1 - b0, M), device=dev, dtype=torch.bool)
                 )
                 with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
-                    out = self._forward_seq_fn(*hin, state=st_m, return_features=use_aux, grad_ckpt=use_gc)
+                    out = self._forward_seq_fn(
+                        *hin, state=st_m, return_features=use_aux, return_aux=use_sel_bce, grad_ckpt=use_gc
+                    )
                     ap = (
                         self.aux_heads(out["h_cv"], out["h_mv_phys"], out["e_cm_phys"])
                         if (use_aux and self.aux_heads is not None) else None
@@ -2479,6 +2513,7 @@ class M6Trainer:
                     kl_opi_s += float((kl_raw.detach() * opi_m).sum().item()); kl_opi_n += float(opi_m.sum().item())
                     kl_oth_s += float((kl_raw.detach() * oth_m).sum().item()); kl_oth_n += float(oth_m.sum().item())
                 l_ent = ((0.5 + 0.5 * math.log(2.0 * math.pi) + torch.log(sig.clamp_min(1e-6))) * am_f).sum() / am_denom
+                l_sel_bce = torch.zeros((), device=dev, dtype=torch.float32)
                 if ap is not None:
                     aux_t = {k: v[sl].to(dev, dtype=torch.float32, non_blocking=True) for k, v in rollout["aux_targets"].items()}
                     aux_tr_r = rollout.get("aux_trusted_mask")
@@ -2487,20 +2522,31 @@ class M6Trainer:
                         rollout["has_linear"][sl].to(dev, non_blocking=True)
                         if "has_linear" in rollout else torch.ones((b1 - b0,), device=dev, dtype=torch.float32)
                     )
+                    t_rel_h = torch.arange(k0, k0 + T, device=dev, dtype=torch.long)
                     l_aux, ad = compute_aux_physics_loss(
                         ap, aux_t,
                         {"alive": al, "cv_mask": cm, "mv_mask": mm_aux,
-                         "t_rel": torch.arange(k0, k0 + T, device=dev, dtype=torch.long),
+                         "t_rel": t_rel_h,
                          "is_unpub": ~(pair_pr[:, :, :, :, 1] > 0.5), "has_linear": hlin},
                         plan_coef=0.0,
                     )
                     if math.isfinite(ad.get("unpub_sgn_acc", float("nan"))):
                         sgn_accs.append(float(ad["unpub_sgn_acc"]))
+                    if use_sel_bce and "aux" in out:
+                        l_sel_bce, _ = compute_selective_edge_bce_loss(
+                            out["aux"], aux_t["keff"],
+                            cv_mask=cm, mv_mask=mm_aux,
+                            dual_mv=hin[6], s_sign=hin[5],
+                            alive=al, has_prior=pair_pr[:, :, :, :, 2],
+                            t_rel=t_rel_h, pre=0,
+                        )
                 else:
                     l_aux = torch.zeros((), device=dev, dtype=torch.float32)
+                p2_sel_w = float(cfg.sel_bce_coef) * (float(cfg.phase2_aux_coef) / max(float(cfg.aux_coef), 0.20))
                 loss_mb = (
                     l_ppo + float(cfg.phase2_kl_coef) * l_kl - float(cfg.phase2_ent_coef) * l_ent
                     + (float(cfg.phase2_aux_coef) * w * l_aux if ap is not None else 0.0)
+                    + (p2_sel_w * w * l_sel_bce if (ap is not None and use_sel_bce) else 0.0)
                 )
                 if loss_mb.requires_grad and (float(vs.sum().item()) > 0.5 or float(am_f.sum().item()) > 0.5 or ap is not None):
                     loss_mb.backward()
@@ -2659,15 +2705,25 @@ class M6Trainer:
                         "pi_over_z": us["pi_over_z"], "sign_agree": us["sign_agree"], "amp_ratio": us["amp_ratio"],
                         "tbh": cs["tbh"], "lr": lr, "p_student": p_stu, "domain": cs["domain"], "family": cs["family"],
                     }
+                    if us.get("sel_bce") is not None:
+                        row["sel_bce"] = us["sel_bce"]
+                    if us.get("sel_bg_frac") is not None:
+                        row["sel_bg_frac"] = us["sel_bg_frac"]
                     pz_s = f"{us['pi_over_z']:.3f}" if us["pi_over_z"] is not None else "n/a"
                     sa_s = f"{us['sign_agree']:.3f}" if us["sign_agree"] is not None else "n/a"
                     ax_s = f"{us['aux_sign_acc']:.3f}" if us["aux_sign_acc"] is not None else "n/a"
                     tbh_s = f"{cs['tbh']:.2f}" if (cs["tbh"] is not None and math.isfinite(cs["tbh"])) else "n/a"
                     rma_s = f" rma={us['loss_rma']:.4f}" if (float(cfg.rma_align_coef) > 0.0 or us["loss_rma"] > 0.0) else ""
+                    sel_s = (
+                        f" sel={us['sel_bce']:.4f}"
+                        + (f"(bg={us['sel_bg_frac']:.2f})" if us.get("sel_bg_frac") is not None else "")
+                        if us.get("sel_bce") is not None
+                        else ""
+                    )
                     print(
                         f"[m6:p1 step={step}/{tot}] {cs['domain']}({cs['family']}) p_stu={p_stu:.2f} "
                         f"op={cs['op_cost']:.2f} loss={us['loss_total']:.4f} pi/z={pz_s} sign={sa_s} "
-                        f"amp={us['amp_ratio']:.2f} mu={us['mu_abs_max']:.2f} tbh={tbh_s} aux={ax_s}{rma_s} "
+                        f"amp={us['amp_ratio']:.2f} mu={us['mu_abs_max']:.2f} tbh={tbh_s} aux={ax_s}{sel_s}{rma_s} "
                         f"gn={us['grad_norm']:.2f} ticks={self.cum_sim_ticks / 1e6:.2f}M "
                         f"t={time.perf_counter() - ts0:.1f}s",
                         flush=True,
