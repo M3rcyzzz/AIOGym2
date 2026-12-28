@@ -15,7 +15,7 @@ import type {
 
 /* Live real-time learning-curve panels for Blackwell G4 and fleet training runs.
    All series, hardware telemetry, and run labels come dynamically from train-status.json.
-   Pure-DEV curves are explicitly kept distinct from the frozen 8-track AIOGym Bench. */
+   Pure-DEV curves are explicitly kept distinct from the frozen 11-track AIOGym Bench v2. */
 
 type ChartDatum = {
   step: number
@@ -750,8 +750,8 @@ function EvalPanel({
           </h5>
           <p className="text-[12px] text-muted-foreground">
             {tr(
-              "0 = Hold · 100 = Causal Oracle (negative = below Hold). Internal dev suites, separate from the frozen 8-track AIOGym Bench.",
-              "0 = 不动基准 · 100 = 因果 Oracle（负分表示弱于不动基准）。内部开发集，与冻结 8 赛道 AIOGym Bench 严格隔离。",
+              "0 = Hold · 100 = Causal Oracle (negative = below Hold). Internal dev suites, separate from the frozen 11-track AIOGym Bench v2.",
+              "0 = 不动基准 · 100 = 因果 Oracle（负分表示弱于不动基准）。内部开发集，与冻结 11 赛道 AIOGym Bench v2 严格隔离。",
             )}
           </p>
         </div>

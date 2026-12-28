@@ -695,15 +695,26 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
         assert hit_old is not None and hit_old.get("show") is False
 
     # Current public baseline remains AIO M.2.30M.OmniPlan, active flagship is AIO M.6.1.250M.Selective,
-    # notes timestamp is updated, and bilingual checks pass
-    assert notes["as_of"] == "2026-12-28T11:00+08:00"
+    # official benchmark is upgraded to 11-track AIOGym Bench v2, and bilingual checks pass
+    assert notes["as_of"] == "2026-12-28T13:40+08:00"
     assert len(notes["timeline"]) == 5
     assert "AIO M.2.30M.OmniPlan" in notes["status"]["pill"]
     assert "AIO M.6.1.250M.Selective" in notes["status"]["pill"]
+    assert "57.38" in notes["status"]["pill"]
     assert "AIO M.2.30M.OmniPlan" in notes["sim_rl"]["title"]
     assert "AIO M.6.1.250M.Selective" in notes["sim_rl"]["title"]
-    assert notes["timeline"][0]["date"] == "2026-12-28 11:00"
+    assert notes["timeline"][0]["date"] == "2026-12-28 13:40"
     for field in (notes["timeline"][0]["text"], notes["timeline"][0]["text_zh"]):
+        for expected in (
+            "AIOGym Bench v2", "11", "AIO M.2.30M.OmniPlan", "AIO M.6.1.250M.Selective",
+            "57.38", "69.84", "77.11", "61.05", "68.56", "42.43",
+            "50.12", "56.08", "6.29", "36.59", "63.06", "62.63",
+            "−75.30", "21.0%", "81.58", "−28.01", "0.44×", "−42.67",
+            "80.0%", "47.53", "96.90", "100.0%",
+        ):
+            assert expected in field
+    assert notes["timeline"][1]["date"] == "2026-12-28 11:00"
+    for field in (notes["timeline"][1]["text"], notes["timeline"][1]["text_zh"]):
         for expected in (
             "AIO M.6.250M", "AIO M.6.1.250M.Selective",
             "+18.77", "+16.24", "97.62%", "55.77", "62.4%",
@@ -776,19 +787,49 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
 
     # Rebuilt progress.json passes strict RFC-8259 JSON, bilingual checks, and freshness with zero errors
     progress = sp.build(remote={"runs": {}})
-    assert progress["notes_as_of"] == "2026-12-28T11:00+08:00"
+    assert progress["notes_as_of"] == "2026-12-28T13:40+08:00"
     assert not [p for p in progress["freshness"]["problems"] if p["level"] == "error"]
     assert site_i18n.missing_zh(progress, "progress.json") == []
     json.dumps(progress, ensure_ascii=False, allow_nan=False)
 
-    # ZH 8-track summary & held-out mechanistic table cells are fully localized via v_zh
+    # Cross-check tables[0] (11-track chart) and tables[4] (official 11-track summary) against locked bench_v2_refs.json
+    bench_v2 = json.loads((repo_root / "aio" / "bench_v2_refs.json").read_text(encoding="utf-8"))
+    comp11 = bench_v2["composite_11_track"]
+    main_chart = notes["tables"][0]
+    assert len(main_chart["cols"]) == 11
+    assert len(main_chart["col_meta"]) == 11
+    track_order = [
+        "mech-industrial", "synth-12x5", "shift-12x5", "synth-24x10", "fault-12x5", "synth-48x20",
+        "unpaired-12x5", "siso-1x1", "wired-cascade-12x5", "scale-invariance-n48", "invariance-adaptation",
+    ]
+    net_row = next(r for r in main_chart["rows"] if r["key"] == "net")
+    mpc_row = next(r for r in main_chart["rows"] if r["key"] == "dmc")
+    for idx, tid in enumerate(track_order):
+        tr_ref = comp11["tracks"][tid]
+        assert net_row["v"][idx] == f"{tr_ref['score']:.2f}"
+        if tr_ref["static_mpc_score"] is None:
+            assert mpc_row["v"][idx] == "—"
+        else:
+            assert mpc_row["v"][idx] == f"{tr_ref['static_mpc_score']:.2f}"
+    for note_txt in (main_chart["note"], main_chart["note_zh"]):
+        for expected in ("57.38", "61.05", "68.56", "69.84", "77.11"):
+            assert expected in note_txt
+
+    # ZH 11-track summary & held-out mechanistic table cells are fully localized via v_zh
     summary_table = next(t for t in notes["tables"] if t.get("group") == "summary")
+    assert len(summary_table["rows"]) == 16
     summary_zh_cells = " | ".join(
         cell for row in summary_table["rows"] for cell in (row.get("v_zh") or row["v"])
     )
-    for en_only in ("held-out uses loss", "loss 15.00", "loss 2.56", "0 trips"):
+    for en_only in (
+        "loss 15.00", "loss 2.56", "0 trips", "Raw-loss footnote",
+        "Leads MPC", "Trails MPC", "Historical continuity", "Outer-PI cascade",
+    ):
         assert en_only not in summary_zh_cells
-    for zh_expected in ("留出赛道报损失", "损失 15.00", "损失 2.56", "0 跳停"):
+    for zh_expected in (
+        "57.38", "61.05", "68.56", "69.84", "77.11", "42.43",
+        "损失 15.00", "损失 2.56", "0 跳停", "原始损失附注", "外环 PI 串级",
+    ):
         assert zh_expected in summary_zh_cells
 
     # Section 02 architecture diagram reflects active AIO M.6 (250M) and drops stale M.5 sub-label
@@ -797,12 +838,12 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
     assert "M.2（30.4M 公开版）· M.6（250M 在训）" in diagram_src
     assert "M.5 (6M / 21M)" not in diagram_src
 
-    # Public prose, visible train_labels, and Method/SeqDiagram UI copy keep zero internal hostnames,
+    # Public prose, tables, visible train_labels, and Method/SeqDiagram UI copy keep zero internal hostnames,
     # run tags, jargon, optimizer names, PR numbers, or commit SHAs (Chapter V compliance)
     visible_labels = [{"en": l["en"], "zh": l["zh"]} for l in labels]
     public_prose = json.dumps(
         {
-            **{k: notes[k] for k in ("status", "sim_rl", "exam_note", "insights", "insights_zh", "timeline")},
+            **{k: notes[k] for k in ("status", "sim_rl", "exam_note", "insights", "insights_zh", "timeline", "tables")},
             "train_labels_visible": visible_labels,
         },
         ensure_ascii=False,
@@ -814,7 +855,7 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
             "V51", "V5", "V41", "V42", "V43", "V4.1", "V4.2", "V4.3",
             "Branch W", "Branch R", "Branch P",
             "SearchDistill", "HoldSplit", "PR-5", "PR #",
-            "s5001", "s6001", "s6002", "s6003", "pre628", "flywheel", "dev-screen",
+            "s5001", "s6001", "s6002", "s6003", "s6104", "pre628", "flywheel", "dev-screen",
             "RunningStandardize", "ROLE_OUTER_PI_SP", "outer_pi_sp", "amp_brake", "clean_readout",
             "screen384", "full720", "full_720", "m5_search_", "m5_v51_", "m6_flagship",
             "Muon", "AdamW", "OracleM2", "mu_head", "smooth_l1", "tau_floor", "recent_ring",
@@ -824,14 +865,15 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
             "v5_omni", "v5_omni_siso", "v6_omni", "v6_omni_aux_siso", "include_siso", "--include-siso",
             "priv_teacher", "privileged_teacher", "M6PrivTeacher", "Route 1", "Route 2",
             "Stage 2A", "Stage 2B", "probe78",
-            "m61", "wcl", "s6101", "CoupledGraphBlock", "msg_c2m", "SDPA", "RMSNorm",
+            "m61", "M.6.1b", "wcl", "WCL", "s6101", "CoupledGraphBlock", "msg_c2m", "SDPA", "RMSNorm",
             "independent_stitch", "shared_resource_stitch", "mixing_tank_cascade",
             "wired_linear", "M6AuxPhysicsHeads", "aux_coef", "hp=0", "hp=1",
             "dual-orientation blind slots", "15-bin gapless",
             "The active 21M", "当前在训的 21M", "synth-12x5",
         ):
             assert forbidden not in text, f"Internal tag {forbidden!r} leaked into {label_scope}"
-        assert not re.search(r"\bv[123456]\b", text, re.IGNORECASE), f"Internal version tag leaked into {label_scope}"
+        # Allow the official public benchmark name "Bench v2", while forbidding any standalone internal v1..v6 tags
+        assert not re.search(r"(?<!Bench )\bv[123456]\b", text, re.IGNORECASE), f"Internal version tag leaked into {label_scope}"
     assert "58.01" not in public_prose, "Stale uncapped 58.01 OmniPlan DEV ref leaked into public prose"
     assert "53.01" in public_prose, "Updated capped 53.01 OmniPlan DEV ref missing from public prose"
     assert "57.82" in public_prose, "Static-model MPC 57.82 DEV ref missing from public prose"

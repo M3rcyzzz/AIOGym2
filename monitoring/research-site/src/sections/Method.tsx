@@ -40,8 +40,8 @@ const SCENARIO: { step: string; h: Item; t: Item }[] = [
     step: "04",
     h: ["Evaluate on frozen benchmarks", "冻结基准与盲测评测"],
     t: [
-      "Models are evaluated on 8 frozen 720-step AIOGym Bench tracks (including 20 held-out Hflash mechanistic plants) plus independent 900-step blind tests on unseen topologies and external SciPy ODE plants.",
-      "模型在 8 条冻结 720 步 AIOGym Bench 赛道（含 20 套留出机理装置）及未见极端拓扑、外部 SciPy ODE 装置的独立 900 步盲测上接受评测。",
+      "Models are evaluated on 11 frozen AIOGym Bench v2 tracks (covering SISO 1×1, wired cascade write-points, blind control, N=48 scale invariance, representation invariance vs. physical adaptation, and 20 held-out Hflash mechanistic plants) plus independent 900-step blind tests on unseen topologies and external SciPy ODE plants.",
+      "模型在 11 条冻结 AIOGym Bench v2 赛道（涵盖单回路 SISO 1×1、串级写入点、盲控、N=48 尺度不变性、表征不变性与物理适应及 20 套留出机理装置）和未见极端拓扑、外部 SciPy ODE 装置的独立 900 步盲测上接受评测。",
     ],
   },
 ]
@@ -51,8 +51,8 @@ const SPEC_BLOCKS: Block[] = [
     h: ["1 · Simulation training pool (Hflash)", "1 · Hflash 仿真训练池"],
     items: [
       [
-        "Vectorized generated plants from 4×2 to 48×20 (14 plant families and 60 compositional regimes covering wide time constants, dead times up to 128 steps, inverse response, integrating levels, nonlinearity, load shocks, and faults) with randomized wear and drift.",
-        "覆盖 4×2 至 48×20 规模的 14 类生成装置与 60 种组合工况（宽跨度惯性、最高 128 步纯滞后、反向响应、积分液位、非线性、突发负荷冲击与故障），并叠加随机磨损与漂移。",
+        "Vectorized generated plants from 1×1 to 48×20 (14 plant families and 60 compositional regimes covering single-loop SISO, wide time constants, dead times up to 128 steps, inverse response, integrating levels, nonlinearity, load shocks, and faults) with randomized wear and drift.",
+        "覆盖 1×1 至 48×20 规模的 14 类生成装置与 60 种组合工况（含单回路 SISO、宽跨度惯性、最高 128 步纯滞后、反向响应、积分液位、非线性、突发负荷冲击与故障），并叠加随机磨损与漂移。",
       ],
       [
         "34 first-principles ODE/DAE training plants in Hflash; roughly 25% of training episodes hide loop pairing and valve gain signs completely (blind control), and delayed analyzers carry explicit sample ages.",
@@ -64,8 +64,8 @@ const SPEC_BLOCKS: Block[] = [
     h: ["2 · Separated validation, frozen benchmark, and blind testing", "2 · 开发验证、冻结基准与独立盲测隔离"],
     items: [
       [
-        "In-training checkpoint checks use strictly separate development suites; the 8 frozen AIOGym Bench tracks (including 20 held-out mechanistic plants) are reserved strictly for post-training evaluation.",
-        "训练期间的日常验证只使用独立开发集；8 条冻结 AIOGym Bench 赛道（含 20 套留出机理装置）严格保留给训练结束后的正式评测。",
+        "In-training checkpoint checks use strictly separate development suites; the 11 frozen AIOGym Bench v2 tracks (plus 14 held-out mechanistic plants) are reserved strictly for post-training evaluation.",
+        "训练期间的日常验证只使用独立开发集；11 条冻结 AIOGym Bench v2 赛道（及 14 套留出机理装置）严格保留给训练结束后的正式评测。",
       ],
       [
         "Before public release, checkpoints also pass a 900-step independent blind test covering 3 unseen external SciPy ODE plants (compared against static-model MPC calibrated on each plant) and 4 unseen extreme MIMO sizes up to 36×15, verifying that the controller reads only public measurements.",
@@ -77,8 +77,8 @@ const SPEC_BLOCKS: Block[] = [
     h: ["3 · Pure-neural network architecture", "3 · 纯神经网络架构"],
     items: [
       [
-        "A single shared policy network encodes rolling CV, DV, and MV history with shared per-channel encoders, temporal memory, cross-channel interaction, and variable-size CV–MV pair reasoning, then directly outputs bounded joint increments ΔMV for any plant dimension (4×2 to 48×20).",
-        "单一共享策略网络通过共享通道编码器读取滚动的 CV、DV 与 MV 历史，经由时间记忆、跨通道交互与可变规模 CV–MV 配对推理，直接输出适配任意维度（4×2 至 48×20）的联合限幅控制增量 ΔMV。",
+        "A single shared policy network encodes rolling CV, DV, and MV history with shared per-channel encoders, temporal memory, cross-channel interaction, and variable-size CV–MV pair reasoning, then directly outputs bounded joint increments ΔMV for any plant dimension (1×1 to 48×20).",
+        "单一共享策略网络通过共享通道编码器读取滚动的 CV、DV 与 MV 历史，经由时间记忆、跨通道交互与可变规模 CV–MV 配对推理，直接输出适配任意维度（1×1 至 48×20）的联合限幅控制增量 ΔMV。",
       ],
       [
         "The published AIO M.2.30M.OmniPlan (30.4M) uses an 8-layer spatio-temporal backbone (d=384) with multi-lag pair memory (1–128 steps) and 3-step latent planning; active mainline training scales to the 250M-parameter AIO M.6.250M pure-neural architecture with spatiotemporal attention (combining causal temporal attention and scale-invariant bidirectional graph attention) and dense multi-lag cross-channel memory, keeping zero PID, Smith predictor, QP/MPC, critic, or search at deployment.",
@@ -199,7 +199,7 @@ export function Method() {
                   <span className="text-[13px] font-semibold text-[var(--ok)]">{tr("Training pool · vectorized plant simulation", "训练池 · 向量化闭环仿真")}</span>
                   <p className="mt-1 text-sm font-semibold">{tr("14 generated plant families + 60 compositional regimes + 34 mechanistic units", "14 类生成装置 + 60 种组合工况 + 34 套机理装置")}</p>
                   <p className="mt-0.5 text-[13px] leading-relaxed text-foreground/80">
-                    {tr("Covers 4×2 to 48×20 plant sizes, dead times up to 128 steps, nonlinearity, unmeasured load shocks, hard limits, and faults.", "覆盖 4×2 至 48×20 规模、最高 128 步纯滞后、非线性、未测负荷冲击、硬约束与并发故障。")}
+                    {tr("Covers 1×1 to 48×20 plant sizes, dead times up to 128 steps, nonlinearity, unmeasured load shocks, hard limits, and faults.", "覆盖 1×1 至 48×20 规模、最高 128 步纯滞后、非线性、未测负荷冲击、硬约束与并发故障。")}
                   </p>
                 </div>
                 <div className="rounded-[8px] border bg-surface p-3">
