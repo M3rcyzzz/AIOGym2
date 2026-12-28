@@ -82,6 +82,11 @@ This document codifies the non-negotiable north star, hard red lines, engineerin
    - **Immediate Cutover Once Superseded**: Once an architecture or paradigm has a verified structural bottleneck (e.g., proven by ablation or diagnostic probe) and a cleaner next-generation architecture is merged, tested, and smoke-verified (zero crashes, zero NaNs, zero leaks), **immediately stop the superseded G4 run (after ensuring its latest milestone checkpoint is backed up to `aio52-ts`) and switch G4 onto the new flagship architecture**.
    - **Zero "Completeness" Burn & Mandatory Early Gates**: NEVER burn G4 hours finishing original step counts purely for "completeness" or "neat comparison curves" on a superseded model; pair every new flagship launch with early **Step 50 / Step 100 hard-stop verification gates**.
 
+10. **客观公正判断进展铁律（绝不过度乐观，也绝不过度悲观 / Objective & Calibrated Progress Judgment Law）**:
+   - **No Over-Optimism / No Hype (严禁过度乐观与夸大)**: Never extrapolate from single-step spikes, partial subsets, short-horizon screens, small-sample probes, or unverified theoretical improvements into overstated verdicts; avoid hype wording ("大捷" / "碾压" / "彻底解决" / "全满血"). Every positive result must be reported symmetrically alongside its sample size, remaining gap to public baselines and physical anchors, worst-tail units, and unverified tracks.
+   - **No Over-Pessimism / No Panic (严禁过度悲观与盲目否定)**: Never write off a direction or discard a run prematurely because of early cold-start / EMA warmup noise, a single noisy eval drop, or isolated tail outliers. Diagnose regressions calmly through controlled isolation and physical valve/SP/MV trace inspection (§3.8) to distinguish initialization/hyperparameter/bug issues from genuine structural walls before making a disciplined cutover (§3.9).
+   - **Universal Scope (全场景统一口径)**: Applies equally to internal patrols, direct reports to the user, GitHub Issue discussions, ablation reviews, release Go/No-Go decisions, and public site/README communication — keep tone factual, neutral, proportional, and anchored strictly in reproducible evidence.
+
 ---
 
 ## 4. Governance & Public Communication
