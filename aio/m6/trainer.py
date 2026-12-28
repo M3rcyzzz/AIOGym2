@@ -144,7 +144,7 @@ class M6TrainConfig:
     update_mem_budget_units: float = 145_000.0
     recent_ring_size: int = 12
     aux_coef: float = 0.20
-    sel_bce_coef: float = 0.05
+    sel_bce_coef: float = 0.25
     oracle_replan_every: int = 2
     oracle_replan_every_stu: int = 1
     oracle_stu_dev_tol: float = 0.35
@@ -1487,11 +1487,23 @@ class M6Trainer:
                 & torch.stack(clean_l, dim=1)[:, :, None] & known & hold_ok[:, None, None]
             )
         else:
+            if wcl_oracle and bool(outer_pi_bm.any().item()):
+                ora_all = torch.where(outer_pi_bm[:, None, :], 0.35 * torch.tanh(ora_all / 0.35), ora_all)
+            if need_stu:
+                stu_cap_m = is_stu_u[:, None, None] & (~outer_pi_bm[:, None, :] if wcl_oracle else torch.ones((B, 1, M), device=dev, dtype=torch.bool))
+                ora_all = torch.where(stu_cap_m, 0.55 * torch.tanh(ora_all / 0.55), ora_all)
             known = art3_bm[:, None, :] | (torch.arange(pre, pre + t_ctrl, device=dev)[None, :, None] >= BLIND_START)
-            port_ok = torch.stack(orc_tr_l, dim=1) if (wcl_oracle and orc_tr_l) else (~outer_pi_bm[:, None, :])
+            if wcl_oracle and orc_tr_l:
+                tr_all = torch.stack(orc_tr_l, dim=1)
+                untrusted_opi = outer_pi_bm[:, None, :] & (~tr_all)
+                port_ok = tr_all | untrusted_opi
+                known_eff = known | (untrusted_opi if not unpaired else torch.zeros_like(untrusted_opi))
+            else:
+                port_ok = ~outer_pi_bm[:, None, :]
+                known_eff = known
             act_mask = (
                 auth_all & (mm_full[:, pre:] > 0.5) & alive_c[:, :, None]
-                & torch.stack(clean_l, dim=1)[:, :, None] & known
+                & torch.stack(clean_l, dim=1)[:, :, None] & known_eff
                 & port_ok & (~torch.stack(ucap_l, dim=1)) & hold_ok[:, None, None]
             )
         aux_targets = (
@@ -1590,7 +1602,7 @@ class M6Trainer:
                 am_f = am.float() * torch.where(traj["dir_known"][sl].to(dev)[:, None, :], 1.0, BLIND_WEIGHT) * quiet_w
                 if has_am and float(am_s.item()) > 0.5:
                     l_pi = (F.smooth_l1_loss(a_can, ora.float(), beta=0.03, reduction="none") * am_f).sum() / am_denom
-                    l_rail = 1e-3 * ((mu_c.abs() - 3.0).clamp_min(0.0).pow(2) * am_f).sum() / am_denom
+                    l_rail = 1e-2 * (F.relu(mu_c.abs() - 1.65).square() * am_f).sum() / am_denom
                     with torch.no_grad():
                         l_z = (F.smooth_l1_loss(torch.zeros_like(ora), ora.float(), beta=0.03, reduction="none") * am_f).sum() / am_denom
                         big = am & (ora.abs() > 0.05)
