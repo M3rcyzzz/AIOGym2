@@ -798,6 +798,12 @@ def _int_flag(toks, name):
 def _m5_v5_cmd_total(toks):
     """Resolve planned total steps from M.5 V5 CLI flags (`train_m5_v5.py` / `train_m5_v5_stage1.py`)."""
     cleaned = [str(t).strip('\'"`;|&') for t in (toks or ())]
+    if _is_m6_cmd(cleaned) or _is_m7_cmd(cleaned) or any(
+        t in ('--m6-flagship', '--m7-flagship', '--phase1-iters', '--phase2-iters')
+        or t.startswith('--phase1-iters=') or t.startswith('--phase2-iters=')
+        for t in cleaned
+    ):
+        return None
     is_v5_unified = False
     is_v5_stage1 = False
     for i, tok in enumerate(cleaned):
@@ -899,12 +905,50 @@ def _m5_v5_config_total(config):
     return tot if 0 < tot < 10**8 else None
 
 
+def _m6_cmd_total(toks):
+    """Resolve planned total steps from M.6 / M.7 CLI flags (`--stage`, `--phase1-iters`, `--phase2-iters`)."""
+    cleaned = [str(t).strip('\'"`;|&') for t in (toks or ())]
+    if not (
+        _is_m6_cmd(cleaned)
+        or _is_m7_cmd(cleaned)
+        or any(
+            t in ('--m6-flagship', '--m7-flagship', '--phase1-iters', '--phase2-iters')
+            or t.startswith('--phase1-iters=') or t.startswith('--phase2-iters=')
+            for t in cleaned
+        )
+    ):
+        return None
+    raw_stage = flag(cleaned, '--stage', str)
+    stage = str(raw_stage).strip('\'"').strip().lower() if raw_stage is not None else 'all'
+    p1 = _int_flag(cleaned, '--phase1-iters')
+    p2 = _int_flag(cleaned, '--phase2-iters')
+    stop_after = _int_flag(cleaned, '--stop-after')
+    tot = None
+    if stage == 'phase1':
+        if p1 is not None:
+            tot = max(0, p1)
+    elif stage == 'phase2':
+        if p2 is not None:
+            tot = max(0, p2)
+    else:
+        if p1 is not None and p2 is not None:
+            tot = max(0, p1) + max(0, p2)
+    if tot is None:
+        return None
+    if stop_after is not None and stop_after > 0:
+        tot = min(tot, stop_after)
+    return tot if 0 < tot < 10**8 else None
+
+
 def _total_rows(cmd, config=None):
     toks = words(cmd) if cmd else []
     for opt in ('--rows', '--iters', '--max-iters'):
         v = _int_flag(toks, opt)
         if v is not None:
             return None if v >= 10**8 else v
+    m6_cmd_tot = _m6_cmd_total(toks)
+    if m6_cmd_tot is not None:
+        return m6_cmd_tot
     v5_cmd_tot = _m5_v5_cmd_total(toks)
     if v5_cmd_tot is not None:
         return v5_cmd_tot
