@@ -97,6 +97,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--use-work-order", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--use-mother-graph", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--include-siso", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument(
+        "--gauge-invariance-aug", action=argparse.BooleanOptionalAction, default=False,
+        help="Enable training-only representation-invariance gauge augmentation (cv_band & mv_slew_nom scaling; #591 #104)",
+    )
+    ap.add_argument("--gauge-aug-prob", type=float, default=0.35)
     ap.add_argument("--guard-mode", type=str, default="adaptive_fast", choices=("adaptive", "adaptive_fast", "static_guarded", "fixed"))
 
     # Phase 2
@@ -191,6 +196,7 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         oracle_horizon=int(args.oracle_horizon), wired_closed_loop_aux=bool(args.wired_closed_loop_aux),
         wired_closed_loop_oracle=bool(args.wired_closed_loop_oracle), use_work_order=bool(args.use_work_order),
         use_mother_graph=bool(args.use_mother_graph), include_siso=bool(args.include_siso),
+        gauge_invariance_aug=bool(args.gauge_invariance_aug), gauge_aug_prob=float(args.gauge_aug_prob),
         guard_mode=str(args.guard_mode),  # type: ignore[arg-type]
         phase2_algo=str(args.phase2_algo),  # type: ignore[arg-type]
         phase2_gae_lambda=float(args.phase2_gae_lambda),
