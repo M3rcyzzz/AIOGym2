@@ -503,6 +503,13 @@ def test_m6_research_site_recognition_and_train_labels():
         return hits[0] if hits else None
 
     for run_name, exp_en, exp_zh in (
+        ("m6_flagship250m_m61_selective_wcl_s6101", "AIO M.6.1.250M.Selective · Closed-Loop Oracle", "AIO M.6.1.250M.Selective · 闭环串级教师"),
+        ("m6_flagship250m_m61_p2_aac_s6105", "AIO M.6.1.250M.Selective · Phase 2 Closed-Loop RL", "AIO M.6.1.250M.Selective · 二阶段闭环强化学习"),
+        ("m6_flagship250m_m61_p2_rloo_s6105", "AIO M.6.1.250M.Selective · Phase 2 Black-Box RL", "AIO M.6.1.250M.Selective · 二阶段纯黑盒强化学习"),
+        ("m6_flagship250m_m61_selective_s6102", "AIO M.6.1.250M.Selective (250M, flagship)", "AIO M.6.1.250M.Selective（2.5 亿参数 · 旗舰）"),
+        ("m6_flagship250m_m61_s6103", "AIO M.6.1.250M.Selective (250M, flagship)", "AIO M.6.1.250M.Selective（2.5 亿参数 · 旗舰）"),
+        ("m61_flagship250m_s6101", "AIO M.6.1.250M.Selective (250M, flagship)", "AIO M.6.1.250M.Selective（2.5 亿参数 · 旗舰）"),
+        ("AIO-M.6.1.250M-s6106", "AIO M.6.1.250M.Selective (250M, flagship)", "AIO M.6.1.250M.Selective（2.5 亿参数 · 旗舰）"),
         ("m6_flagship250m_v6_omni_aux_siso_s6003", "AIO M.6.250M · Phase 1 Distillation + SISO + Physics Aux", "AIO M.6.250M · 一阶段蒸馏（SISO + 全量物理辅助监督）"),
         ("m6_flagship250m_v6_omni_aux_siso_s6001", "AIO M.6.250M · Phase 1 Distillation + SISO + Physics Aux", "AIO M.6.250M · 一阶段蒸馏（SISO + 全量物理辅助监督）"),
         ("m6_flagship250m_omni_aux_siso_s6003", "AIO M.6.250M · Phase 1 Distillation + SISO + Physics Aux", "AIO M.6.250M · 一阶段蒸馏（SISO + 全量物理辅助监督）"),
@@ -532,11 +539,13 @@ def test_m6_research_site_recognition_and_train_labels():
     bars_src = bars_path.read_text(encoding="utf-8")
     curves_src = curves_path.read_text(encoding="utf-8")
     assert 'r.trainer === "m6"' in bars_src
-    assert "/^(?:m[56][_-]|aio[-_.]?m\\.?[56])/i" in bars_src
+    assert "/^(?:m(?:5|6(?:\\.?\\d+)?)[_-]|aio[-_.]?m\\.?[56])/i" in bars_src
     assert "export function isM5Run(" in bars_src
     assert "export function isM6Run(" in bars_src
+    assert "export function displayLabelOf(" in bars_src
+    assert "shouldPreferBackendOverHit" in bars_src
     assert 'r.trainer === "m6"' in curves_src
-    assert "/^(?:m[56][_-]|aio[-_.]?m\\.?[56])/i" in curves_src
+    assert "/^(?:m(?:5|6(?:\\.?\\d+)?)[_-]|aio[-_.]?m\\.?[56])/i" in curves_src
 
 
 def test_m6_resumed_metrics_rewind_prunes_abandoned_ghost_steps_and_evals(tmp_path):
@@ -882,3 +891,122 @@ def test_m61_selective_graph_canonical_labels():
         for bad in ("wcl", "m61", "omni", "priv_teacher", "aac", "rloo"):
             assert bad not in en.lower()
             assert bad not in zh.lower()
+
+
+def test_train_bars_display_label_never_clobbered_by_generic_catchall(tmp_path):
+    """TrainBars.tsx:displayLabelOf must never let a generic catch-all prefix (`m6_flagship250m`)
+    override `m6_flagship250m_m61*` or any future specific run prefix that has a richer backend label."""
+    import shutil
+
+    repo_root = Path(__file__).resolve().parents[1]
+    bars_src = (repo_root / "monitoring" / "research-site" / "src" / "sections" / "TrainBars.tsx").read_text(encoding="utf-8")
+    notes = json.loads((repo_root / "experiments" / "shared_rl_view" / "site_progress_notes.json").read_text(encoding="utf-8"))
+    labels = notes["train_labels"]
+
+    node = shutil.which("node")
+    if not node:
+        return
+
+    # Extract pure label-resolution helpers directly from TrainBars.tsx (no JSX / React imports)
+    i_start = bars_src.index("function labelHit(")
+    i_end = bars_src.index("export function TrainBars(")
+    pure_ts = (
+        "type TrainLabel = { prefix: string; en: string; zh: string; show?: boolean }\n"
+        "type TrainRun = { name: string; trainer?: string; label?: string; label_zh?: string }\n"
+        + bars_src[i_start:i_end]
+    )
+    # Remove unused `span` / `clock` helper dependencies? Neither references React or DOM.
+    mod_path = tmp_path / "train_bars_helpers.mts"
+    mod_path.write_text(pure_ts, encoding="utf-8")
+
+    # Test harness exercising BOTH full site_progress_notes labels AND a catch-all-only label list
+    catchall_only = [l for l in labels if not l["prefix"].startswith(("m6_flagship250m_m61", "m61_", "AIO-M.6.1"))]
+    harness = tmp_path / "check.mjs"
+    harness.write_text(
+        f"""
+import assert from "node:assert/strict";
+import {{ displayLabelOf, isM6Run, isModernRun }} from {json.dumps(str(mod_path))};
+
+const trEn = (en, _zh) => en;
+const trZh = (_en, zh) => zh;
+const fullLabels = {json.dumps(labels, ensure_ascii=False)};
+const catchAllLabels = {json.dumps(catchall_only, ensure_ascii=False)};
+
+const m61Wcl = {{
+  name: "m6_flagship250m_m61_selective_wcl_s6101",
+  trainer: "m6",
+  label: "AIO M.6.1.250M · Selective Null-Slot + Closed-Loop Oracle · seed 6101",
+  label_zh: "AIO M.6.1.250M · 选择性空槽跨回路 + 闭环串级教师 · 种子 6101",
+}};
+// 1. With full train_labels: exact curated M.6.1.250M.Selective label in EN & ZH
+assert.equal(displayLabelOf(m61Wcl, fullLabels, trEn, false), "AIO M.6.1.250M.Selective · Closed-Loop Oracle");
+assert.equal(displayLabelOf(m61Wcl, fullLabels, trZh, false), "AIO M.6.1.250M.Selective · 闭环串级教师");
+assert.equal(displayLabelOf(m61Wcl, fullLabels, trEn, true), "AIO M.6.1.250M.Selective · Closed-Loop Oracle · seed 6101");
+assert.equal(displayLabelOf(m61Wcl, fullLabels, trZh, true), "AIO M.6.1.250M.Selective · 闭环串级教师 · 种子 6101");
+
+// 2. Even WITHOUT m61 entries in train_labels (catch-all `m6_flagship250m` only),
+//    m6_flagship250m_m61* is NEVER clobbered by `AIO M.6.250M (250M, flagship)`!
+assert.equal(displayLabelOf(m61Wcl, catchAllLabels, trEn, false), "AIO M.6.1.250M · Selective Null-Slot + Closed-Loop Oracle");
+assert.equal(displayLabelOf(m61Wcl, catchAllLabels, trZh, false), "AIO M.6.1.250M · 选择性空槽跨回路 + 闭环串级教师");
+assert.equal(displayLabelOf(m61Wcl, catchAllLabels, trEn, true), "AIO M.6.1.250M · Selective Null-Slot + Closed-Loop Oracle · seed 6101");
+assert.equal(displayLabelOf(m61Wcl, catchAllLabels, trZh, true), "AIO M.6.1.250M · 选择性空槽跨回路 + 闭环串级教师 · 种子 6101");
+
+// 3. Future specific run prefix (`m6_flagship250m_m62_foo_s6201`) & unlisted m61 stage (`m6_flagship250m_m61_omni_s6104`)
+const futureM62 = {{
+  name: "m6_flagship250m_m62_future_s6201",
+  trainer: "m6",
+  label: "AIO M.6.2.250M · Future Upgrade · seed 6201",
+  label_zh: "AIO M.6.2.250M · 下一代升级 · 种子 6201",
+}};
+assert.equal(displayLabelOf(futureM62, fullLabels, trEn, false), "AIO M.6.2.250M · Future Upgrade");
+assert.equal(displayLabelOf(futureM62, fullLabels, trZh, false), "AIO M.6.2.250M · 下一代升级");
+
+const m61Omni = {{
+  name: "m6_flagship250m_m61_omni_s6104",
+  trainer: "m6",
+  label: "AIO M.6.1.250M · Selective Null-Slot · Phase 1 Distillation + SISO · seed 6104",
+  label_zh: "AIO M.6.1.250M · 选择性空槽跨回路 · 一阶段蒸馏（含 SISO 覆盖） · 种子 6104",
+}};
+assert.equal(displayLabelOf(m61Omni, fullLabels, trEn, false), "AIO M.6.1.250M · Selective Null-Slot · Phase 1 Distillation + SISO");
+assert.equal(displayLabelOf(m61Omni, fullLabels, trZh, false), "AIO M.6.1.250M · 选择性空槽跨回路 · 一阶段蒸馏（含 SISO 覆盖）");
+
+// 4. Generic dir name (`m6_flagship250m_s6101`) with M.6.1 backend label via config.json is not clobbered
+const m61ViaCfg = {{
+  name: "m6_flagship250m_s6101",
+  trainer: "m6",
+  label: "AIO M.6.1.250M · Selective Null-Slot + Closed-Loop Oracle · seed 6101",
+  label_zh: "AIO M.6.1.250M · 选择性空槽跨回路 + 闭环串级教师 · 种子 6101",
+}};
+assert.equal(displayLabelOf(m61ViaCfg, fullLabels, trEn, false), "AIO M.6.1.250M · Selective Null-Slot + Closed-Loop Oracle");
+assert.equal(displayLabelOf(m61ViaCfg, fullLabels, trZh, false), "AIO M.6.1.250M · 选择性空槽跨回路 + 闭环串级教师");
+
+// 5. Existing M.6.0 & M.5 runs keep curated labels intact
+const m6Plain = {{
+  name: "m6_flagship250m_s6001",
+  trainer: "m6",
+  label: "AIO M.6.250M · seed 6001",
+  label_zh: "AIO M.6.250M · 种子 6001",
+}};
+assert.equal(displayLabelOf(m6Plain, fullLabels, trEn, false), "AIO M.6.250M (250M, flagship)");
+assert.equal(displayLabelOf(m6Plain, fullLabels, trZh, false), "AIO M.6.250M（2.5 亿参数 · 旗舰）");
+
+const m5Retired = {{
+  name: "AIO-M.5.61M-Large-s5001",
+  trainer: "m5",
+  label: "AIO M.5.61M · seed 5001",
+  label_zh: "AIO M.5.61M · 种子 5001",
+}};
+assert.equal(displayLabelOf(m5Retired, fullLabels, trEn, false), "AIO M.5.61M (61M · earlier run)");
+assert.equal(displayLabelOf(m5Retired, fullLabels, trZh, false), "AIO M.5.61M（6100 万参数 · 早期实验）");
+
+// 6. m61_* naming recognized by isM6Run and isModernRun
+assert.equal(isM6Run({{ name: "m61_flagship250m_s6101" }}), true);
+assert.equal(isModernRun({{ name: "m61_flagship250m_s6101" }}), true);
+console.log("OK");
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run([node, str(harness)], text=True, capture_output=True)
+    assert proc.returncode == 0, f"Node test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert proc.stdout.strip() == "OK"
+

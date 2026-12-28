@@ -694,26 +694,54 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
         hit_old = label_hit(retired_name, labels)
         assert hit_old is not None and hit_old.get("show") is False
 
-    # Current public baseline remains AIO M.2.30M.OmniPlan, active flagship is AIO M.6.250M,
+    # Current public baseline remains AIO M.2.30M.OmniPlan, active flagship is AIO M.6.1.250M.Selective,
     # notes timestamp is updated, and bilingual checks pass
-    assert notes["as_of"] == "2026-12-26T17:06+08:00"
+    assert notes["as_of"] == "2026-12-28T11:00+08:00"
     assert len(notes["timeline"]) == 5
     assert "AIO M.2.30M.OmniPlan" in notes["status"]["pill"]
-    assert "AIO M.6.250M" in notes["status"]["pill"]
+    assert "AIO M.6.1.250M.Selective" in notes["status"]["pill"]
     assert "AIO M.2.30M.OmniPlan" in notes["sim_rl"]["title"]
-    assert "AIO M.6.250M" in notes["sim_rl"]["title"]
-    assert notes["timeline"][0]["date"] == "2026-12-26 17:06"
+    assert "AIO M.6.1.250M.Selective" in notes["sim_rl"]["title"]
+    assert notes["timeline"][0]["date"] == "2026-12-28 11:00"
     for field in (notes["timeline"][0]["text"], notes["timeline"][0]["text_zh"]):
         for expected in (
-            "AIO M.6.250M", "+16.24", "−0.57", "97.62%", "57.61", "61.4%",
-            "+6.99", "64.1%", "+12.56", "+8.76", "+26.98", "+16.51",
-            "1/33", "3/33", "99.36%", "99.12%", "0.0053",
-            "SISO", "1×1", "2×1", "2×2", "400", "16",
-            "90.22", "77.91", "78.03", "67%",
-            "+20.52", "+19.19", "+11.54",
-            "36.77", "41.58", "53.01", "57.82",
+            "AIO M.6.250M", "AIO M.6.1.250M.Selective",
+            "+18.77", "+16.24", "97.62%", "55.77", "62.4%",
+            "+20.32", "67.9%", "+56.35", "+12.70", "+9.35", "+98.39", "+97.43",
+            "SISO", "1×1", "16", "90.22", "77.91", "78.03", "67%",
+            "47", "19.76", "99.96", "80.20", "7.31", "0.36×",
+            "51.00", "78.59", "27.59", "0.32×",
+            "34.24", "39.05", "53.01", "57.82",
         ):
             assert expected in field
+    for m61_wcl in (
+        "m6_flagship250m_m61_selective_wcl_s6101",
+        "m6_flagship250m_m61_selective_wcl",
+    ):
+        hit_m61_wcl = label_hit(m61_wcl, labels)
+        assert hit_m61_wcl is not None and hit_m61_wcl.get("show") is True
+        assert hit_m61_wcl["en"] == "AIO M.6.1.250M.Selective · Closed-Loop Oracle"
+        assert hit_m61_wcl["zh"] == "AIO M.6.1.250M.Selective · 闭环串级教师"
+    for m61_sel in (
+        "m6_flagship250m_m61_selective_s6102",
+        "m6_flagship250m_m61_s6103",
+        "m61_flagship250m_s6101",
+        "AIO-M.6.1.250M-s6106",
+    ):
+        hit_m61 = label_hit(m61_sel, labels)
+        assert hit_m61 is not None and hit_m61.get("show") is True
+        assert hit_m61["en"] == "AIO M.6.1.250M.Selective (250M, flagship)"
+        assert hit_m61["zh"] == "AIO M.6.1.250M.Selective（2.5 亿参数 · 旗舰）"
+    for m61_aac in ("m6_flagship250m_m61_p2_aac_s6105",):
+        hit_m61_aac = label_hit(m61_aac, labels)
+        assert hit_m61_aac is not None and hit_m61_aac.get("show") is True
+        assert hit_m61_aac["en"] == "AIO M.6.1.250M.Selective · Phase 2 Closed-Loop RL"
+        assert hit_m61_aac["zh"] == "AIO M.6.1.250M.Selective · 二阶段闭环强化学习"
+    for m61_rloo in ("m6_flagship250m_m61_p2_rloo_s6105",):
+        hit_m61_rloo = label_hit(m61_rloo, labels)
+        assert hit_m61_rloo is not None and hit_m61_rloo.get("show") is True
+        assert hit_m61_rloo["en"] == "AIO M.6.1.250M.Selective · Phase 2 Black-Box RL"
+        assert hit_m61_rloo["zh"] == "AIO M.6.1.250M.Selective · 二阶段纯黑盒强化学习"
     for m6_aux_siso in (
         "m6_flagship250m_v6_omni_aux_siso_s6003",
         "m6_flagship250m_v6_omni_aux_siso_s6001",
@@ -748,7 +776,7 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
 
     # Rebuilt progress.json passes strict RFC-8259 JSON, bilingual checks, and freshness with zero errors
     progress = sp.build(remote={"runs": {}})
-    assert progress["notes_as_of"] == "2026-12-26T17:06+08:00"
+    assert progress["notes_as_of"] == "2026-12-28T11:00+08:00"
     assert not [p for p in progress["freshness"]["problems"] if p["level"] == "error"]
     assert site_i18n.missing_zh(progress, "progress.json") == []
     json.dumps(progress, ensure_ascii=False, allow_nan=False)
@@ -796,6 +824,9 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
             "v5_omni", "v5_omni_siso", "v6_omni", "v6_omni_aux_siso", "include_siso", "--include-siso",
             "priv_teacher", "privileged_teacher", "M6PrivTeacher", "Route 1", "Route 2",
             "Stage 2A", "Stage 2B", "probe78",
+            "m61", "wcl", "s6101", "CoupledGraphBlock", "msg_c2m", "SDPA", "RMSNorm",
+            "independent_stitch", "shared_resource_stitch", "mixing_tank_cascade",
+            "wired_linear", "M6AuxPhysicsHeads", "aux_coef", "hp=0", "hp=1",
             "dual-orientation blind slots", "15-bin gapless",
             "The active 21M", "当前在训的 21M", "synth-12x5",
         ):

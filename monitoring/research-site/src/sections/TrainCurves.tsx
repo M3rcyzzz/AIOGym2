@@ -1063,7 +1063,7 @@ function DynamicsPanel({ trainPoints, run, tr }: { trainPoints: TrainCurvePoint[
   )
 }
 
-const MODERN_NAME_RE = /^(?:m[56][_-]|aio[-_.]?m\.?[56])/i
+const MODERN_NAME_RE = /^(?:m(?:5|6(?:\.?\d+)?)[_-]|aio[-_.]?m\.?[56])/i
 
 export function selectCurveRuns(
   runs: TrainRun[],
