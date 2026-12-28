@@ -1376,6 +1376,7 @@ class LatentMPCPlannerM2(nn.Module):
         *,
         mv_weight: Optional[torch.Tensor] = None,
         dual_mv: Optional[torch.Tensor] = None,
+        collapse_dual: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]]:
         # Shapes: h_cv (..., ncv, d), h_mv (..., M_slots, d), z_pair (..., ncv, M_slots, d_pair)
         H = self.att_heads
@@ -1417,7 +1418,7 @@ class LatentMPCPlannerM2(nn.Module):
         damp = 0.25 + 1.75 * torch.sigmoid(self.mu_gate(h_mv)[..., 0] + p_logit)
         mu_final = damp * (mu + 0.15 * torch.tanh(self.mu_fine(h_mv)[..., 0])) * mv_mask
         log_std = self.log_std_head(h_mv)[..., 0].clamp(LOG_STD_MIN, LOG_STD_MAX) * mv_mask + (-2.1) * (1.0 - mv_mask)
-        if dual_mv is not None:
+        if dual_mv is not None and collapse_dual:
             mu_final, log_std, h_mv, mus = self._collapse_dual_outputs(
                 mu_final, log_std, h_mv, mus, dual_mv, mv_mask
             )
@@ -2081,7 +2082,7 @@ class AIOM2Net(nn.Module):
         assert gh is not None and ms is not None and p0 is not None and pp is not None and gr is not None
         return gh, ms, p0, pp, gr
 
-    def forward_seq(
+    def _forward_seq_backbone(
         self,
         cv_feat: torch.Tensor,
         mv_feat: torch.Tensor,
@@ -2102,8 +2103,19 @@ class AIOM2Net(nn.Module):
         pair_is_signed: bool = True,
         canonical_sign: Optional[torch.Tensor] = None,
         force_dual: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]]:
-        """Full sequence forward -> `(mu, log_std, h_cv, h_mv, z_pair, mus_iter)`."""
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        bool,
+        torch.Tensor,
+        int,
+        bool,
+    ]:
+        """Run M.2 backbone up to canonical `[+can, -can]` planner slots (shared by `forward_seq` & pre-collapse)."""
         B, T, ncv, _ = cv_feat.shape
         nmv_phys = mv_feat.shape[2]
         mm_phys = mv_mask
@@ -2275,6 +2287,40 @@ class AIOM2Net(nn.Module):
             x, z_pair, mv_mask, mv_weight = _planner_slots(
                 canonical_sign, x, ncv, z_pair, mv_mask, mv_weight
             )
+        return x, z_pair, cv_mask, mv_mask, mv_weight, dual_b, use_dual, mm_phys, ncv, ckpt_mid
+
+    def forward_seq(
+        self,
+        cv_feat: torch.Tensor,
+        mv_feat: torch.Tensor,
+        pairing: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mv_mask: torch.Tensor,
+        *,
+        gru_h0: Optional[torch.Tensor] = None,
+        ms_ema0: Optional[CascadedEMACache] = None,
+        pair0_state0: Optional[GaplessPairCache] = None,
+        pair_mid_state0: Optional[GaplessPairCache] = None,
+        pipe_state0: Optional[PipeRingCache] = None,
+        gram_ema0: Optional[torch.Tensor] = None,
+        t_offset: int = 0,
+        grad_ckpt: bool | int | str = False,
+        sync_layers: bool = False,
+        dual_mv: Optional[torch.Tensor] = None,
+        pair_is_signed: bool = True,
+        canonical_sign: Optional[torch.Tensor] = None,
+        force_dual: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]]:
+        """Full sequence forward -> `(mu, log_std, h_cv, h_mv, z_pair, mus_iter)`."""
+        nmv_phys = mv_feat.shape[2]
+        x, z_pair, cv_mask, mv_mask, mv_weight, dual_b, _, mm_phys, ncv, ckpt_mid = self._forward_seq_backbone(
+            cv_feat, mv_feat, pairing, cv_mask, mv_mask,
+            gru_h0=gru_h0, ms_ema0=ms_ema0, pair0_state0=pair0_state0,
+            pair_mid_state0=pair_mid_state0, pipe_state0=pipe_state0, gram_ema0=gram_ema0,
+            t_offset=t_offset, grad_ckpt=grad_ckpt, sync_layers=sync_layers,
+            dual_mv=dual_mv, pair_is_signed=pair_is_signed,
+            canonical_sign=canonical_sign, force_dual=force_dual,
+        )
         planner_fn = self._seq_planner_fn if self._seq_planner_fn is not None else self.planner
         if ckpt_mid:
             def _run_planner_ckpt(
@@ -2303,7 +2349,72 @@ class AIOM2Net(nn.Module):
         )
         return mu, log_std, h_cv, h_mv, z_pair_out, mus
 
-    def forward_step(
+    def forward_seq_pre_collapse(
+        self,
+        cv_feat: torch.Tensor,
+        mv_feat: torch.Tensor,
+        pairing: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mv_mask: torch.Tensor,
+        *,
+        gru_h0: Optional[torch.Tensor] = None,
+        ms_ema0: Optional[CascadedEMACache] = None,
+        pair0_state0: Optional[GaplessPairCache] = None,
+        pair_mid_state0: Optional[GaplessPairCache] = None,
+        pipe_state0: Optional[PipeRingCache] = None,
+        gram_ema0: Optional[torch.Tensor] = None,
+        t_offset: int = 0,
+        grad_ckpt: bool | int | str = False,
+        sync_layers: bool = False,
+        dual_mv: Optional[torch.Tensor] = None,
+        pair_is_signed: bool = True,
+        canonical_sign: Optional[torch.Tensor] = None,
+        force_dual: bool = False,
+    ) -> dict[str, Any]:
+        """Sequence forward stopping right BEFORE `_collapse_dual_outputs` in canonical `[+can, -can]` slots."""
+        x, z_pair, cv_mask, mv_mask_slot, mv_weight_slot, dual_b, use_dual, mm_phys, ncv, ckpt_mid = self._forward_seq_backbone(
+            cv_feat, mv_feat, pairing, cv_mask, mv_mask,
+            gru_h0=gru_h0, ms_ema0=ms_ema0, pair0_state0=pair0_state0,
+            pair_mid_state0=pair_mid_state0, pipe_state0=pipe_state0, gram_ema0=gram_ema0,
+            t_offset=t_offset, grad_ckpt=grad_ckpt, sync_layers=sync_layers,
+            dual_mv=dual_mv, pair_is_signed=pair_is_signed,
+            canonical_sign=canonical_sign, force_dual=force_dual,
+        )
+        if ckpt_mid:
+            def _run_planner_pre_ckpt(
+                hc_: torch.Tensor, hm_: torch.Tensor, zp_: torch.Tensor, cm_: torch.Tensor, mm_: torch.Tensor
+            ) -> tuple[torch.Tensor, ...]:
+                mu_, ls_, hcv_, hmv_, mus_ = self.planner(
+                    hc_, hm_, zp_, cm_, mm_, mv_weight=mv_weight_slot, dual_mv=dual_b, collapse_dual=False
+                )
+                return (mu_, ls_, hcv_, hmv_, *mus_)
+
+            plan_out = torch.utils.checkpoint.checkpoint(
+                _run_planner_pre_ckpt,
+                x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask_slot, use_reentrant=False,
+            )
+            mu_slot, ls_slot, h_cv, h_mv_slot = plan_out[0], plan_out[1], plan_out[2], plan_out[3]
+            mus_slot = list(plan_out[4:])
+        else:
+            mu_slot, ls_slot, h_cv, h_mv_slot, mus_slot = self.planner(
+                x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask_slot,
+                mv_weight=mv_weight_slot, dual_mv=dual_b, collapse_dual=False,
+            )
+        return {
+            "mu_slot": mu_slot,
+            "log_std_slot": ls_slot,
+            "h_cv": h_cv,
+            "h_mv_slot": h_mv_slot,
+            "z_pair_slot": z_pair,
+            "mus_slot": mus_slot,
+            "mv_mask_slot": mv_mask_slot,
+            "mv_weight_slot": mv_weight_slot,
+            "dual_b": dual_b,
+            "use_dual": bool(use_dual),
+            "mm_phys": mm_phys,
+        }
+
+    def _forward_step_backbone(
         self,
         cv_feat: torch.Tensor,
         mv_feat: torch.Tensor,
@@ -2317,8 +2428,19 @@ class AIOM2Net(nn.Module):
         canonical_sign: Optional[torch.Tensor] = None,
         force_dual: bool = False,
         known_no_dual: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, PolicyStateM2]:
-        """Exact O(W) single-step forward -> `(mu, log_std, h_cv, h_mv, z_pair, new_state)`."""
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        Optional[torch.Tensor],
+        Optional[torch.Tensor],
+        bool,
+        torch.Tensor,
+        int,
+        PolicyStateM2,
+    ]:
+        """Run M.2 single-step backbone up to canonical `[+can, -can]` planner slots."""
         B, ncv, _ = cv_feat.shape
         nmv_phys = mv_feat.shape[1]
         mm_phys = mv_mask
@@ -2451,6 +2573,42 @@ class AIOM2Net(nn.Module):
             x, z_pair, mv_mask, mv_weight = _planner_slots(
                 canonical_sign, x, ncv, z_pair, mv_mask, mv_weight
             )
+        next_state = PolicyStateM2(
+            gru_h=gru_hn,
+            ms_ema=ms_next,
+            pair0=p0_next,
+            pair_mid=pmid_next,
+            pipe=pipe_next,
+            gram_ema=gram_next,
+            layers=new_caches,
+            step=step + 1,
+            slot_sign=(canonical_sign.detach().clone() if (not want_dual and canonical_sign is not None) else None),
+            last_on=(on[:, 0].detach().clone() if not want_dual else None),
+        )
+        return x, z_pair, cv_mask, mv_mask, mv_weight, dual_b, want_dual, mm_phys, ncv, next_state
+
+    def forward_step(
+        self,
+        cv_feat: torch.Tensor,
+        mv_feat: torch.Tensor,
+        pairing: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mv_mask: torch.Tensor,
+        state: Optional[PolicyStateM2] = None,
+        *,
+        dual_mv: Optional[torch.Tensor] = None,
+        pair_is_signed: bool = True,
+        canonical_sign: Optional[torch.Tensor] = None,
+        force_dual: bool = False,
+        known_no_dual: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, PolicyStateM2]:
+        """Exact O(W) single-step forward -> `(mu, log_std, h_cv, h_mv, z_pair, new_state)`."""
+        nmv_phys = mv_feat.shape[1]
+        x, z_pair, cv_mask, mv_mask, mv_weight, dual_b, _, mm_phys, ncv, next_state = self._forward_step_backbone(
+            cv_feat, mv_feat, pairing, cv_mask, mv_mask, state,
+            dual_mv=dual_mv, pair_is_signed=pair_is_signed,
+            canonical_sign=canonical_sign, force_dual=force_dual, known_no_dual=known_no_dual,
+        )
         planner_fn = self._step_planner_fn if self._step_planner_fn is not None else self.planner
         mu, log_std, h_cv, h_mv, _ = planner_fn(
             x[:, 0, :ncv], x[:, 0, ncv:], z_pair[:, 0], cv_mask, mv_mask,
@@ -2461,24 +2619,50 @@ class AIOM2Net(nn.Module):
             if dual_b is not None
             else z_pair[:, 0]
         )
+        return mu, log_std, h_cv, h_mv, z_pair_out, next_state
+
+    def forward_step_pre_collapse(
+        self,
+        cv_feat: torch.Tensor,
+        mv_feat: torch.Tensor,
+        pairing: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mv_mask: torch.Tensor,
+        state: Optional[PolicyStateM2] = None,
+        *,
+        dual_mv: Optional[torch.Tensor] = None,
+        pair_is_signed: bool = True,
+        canonical_sign: Optional[torch.Tensor] = None,
+        force_dual: bool = False,
+        known_no_dual: bool = False,
+    ) -> tuple[dict[str, Any], PolicyStateM2]:
+        """Single-step forward stopping right BEFORE `_collapse_dual_outputs` in canonical `[+can, -can]` slots."""
+        x, z_pair, cv_mask, mv_mask_slot, mv_weight_slot, dual_b, want_dual, mm_phys, ncv, next_state = (
+            self._forward_step_backbone(
+                cv_feat, mv_feat, pairing, cv_mask, mv_mask, state,
+                dual_mv=dual_mv, pair_is_signed=pair_is_signed,
+                canonical_sign=canonical_sign, force_dual=force_dual, known_no_dual=known_no_dual,
+            )
+        )
+        mu_slot, ls_slot, h_cv, h_mv_slot, mus_slot = self.planner(
+            x[:, 0, :ncv], x[:, 0, ncv:], z_pair[:, 0], cv_mask, mv_mask_slot,
+            mv_weight=mv_weight_slot, dual_mv=dual_b, collapse_dual=False,
+        )
         return (
-            mu,
-            log_std,
-            h_cv,
-            h_mv,
-            z_pair_out,
-            PolicyStateM2(
-                gru_h=gru_hn,
-                ms_ema=ms_next,
-                pair0=p0_next,
-                pair_mid=pmid_next,
-                pipe=pipe_next,
-                gram_ema=gram_next,
-                layers=new_caches,
-                step=step + 1,
-                slot_sign=(canonical_sign.detach().clone() if (not want_dual and canonical_sign is not None) else None),
-                last_on=(on[:, 0].detach().clone() if not want_dual else None),
-            ),
+            {
+                "mu_slot": mu_slot,
+                "log_std_slot": ls_slot,
+                "h_cv": h_cv,
+                "h_mv_slot": h_mv_slot,
+                "z_pair_slot": z_pair[:, 0],
+                "mus_slot": mus_slot,
+                "mv_mask_slot": mv_mask_slot,
+                "mv_weight_slot": mv_weight_slot,
+                "dual_b": dual_b,
+                "use_dual": bool(want_dual),
+                "mm_phys": mm_phys,
+            },
+            next_state,
         )
 
     def config(self) -> dict[str, Any]:

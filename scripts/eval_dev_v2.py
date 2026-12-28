@@ -64,7 +64,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional argument passed to `--plugin` factory",
     )
     ap.add_argument(
-        "--controller-type", type=str, default="auto", choices=("auto", "m6", "m2"),
+        "--controller-type", type=str, default="auto", choices=("auto", "m7", "m6", "m2"),
         help="Checkpoint controller loader mode (default: auto)",
     )
     ap.add_argument(

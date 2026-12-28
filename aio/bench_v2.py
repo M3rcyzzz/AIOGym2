@@ -76,6 +76,8 @@ from aio.m6.gauge_aug import (
     sim_action_to_gauge,
 )
 from aio.m6.model import M6Policy, m6_model_name
+from aio.m7.controller import AIOM7PublicController
+from aio.m7.model import M7Policy, m7_model_name
 from aio.nodiff_env import DEV_VAL_SEED_RANGE, EVAL_SEED_RANGES, TRAIN_SEED_MAX, TRAIN_SEED_MIN
 from hflash.bench.runner import _normalize_action
 from hflash.bench.scale import (
@@ -554,7 +556,7 @@ def load_bench_v2_controller(
     hold: bool = False,
     oracle: bool = False,
     static_mpc: bool = False,
-    controller_type: Literal["auto", "m6", "m2"] = "auto",
+    controller_type: Literal["auto", "m7", "m6", "m2"] = "auto",
     device: str = "cpu",
     units: Literal["physical", "normalized"] = "physical",
 ) -> tuple[Any, str, dict[str, Any]]:
@@ -615,6 +617,20 @@ def load_bench_v2_controller(
             "source": str(p),
             "privileged": False,
         }
+
+    if controller_type in ("auto", "m7"):
+        try:
+            ctl_m7 = AIOM7PublicController.from_checkpoint(p, device=device, units=units)
+            return ctl_m7, "public", {
+                "name": m7_model_name(ctl_m7.policy),
+                "class": type(ctl_m7).__name__,
+                "type": "m7",
+                "source": str(p),
+                "privileged": False,
+            }
+        except Exception as exc_m7:
+            if controller_type == "m7" or "privileged" in str(exc_m7).lower():
+                raise
 
     if controller_type in ("auto", "m6"):
         try:
