@@ -478,9 +478,18 @@ def _get_calm_step_fns(use_cuda_compile: bool) -> tuple[object, object]:
         return _wired_calm_act_step, _wired_calm_dyn_step
     if _COMPILED_CALM_STEPS is None:
         try:
+            # Multi-shape training cycles across 1x1..48x20 with varying dim==1 vs dim>1
+            # specializations. Raise Dynamo cache limits and avoid fullgraph hard crashes
+            # so any uncommon shape variant falls back cleanly instead of aborting training.
+            dyn_cfg = getattr(getattr(torch, "_dynamo", None), "config", None)
+            if dyn_cfg is not None:
+                if hasattr(dyn_cfg, "cache_size_limit"):
+                    dyn_cfg.cache_size_limit = max(int(dyn_cfg.cache_size_limit), 128)
+                if hasattr(dyn_cfg, "accumulated_cache_size_limit"):
+                    dyn_cfg.accumulated_cache_size_limit = max(int(dyn_cfg.accumulated_cache_size_limit), 512)
             _COMPILED_CALM_STEPS = (
-                torch.compile(_wired_calm_act_step, dynamic=True, fullgraph=True),
-                torch.compile(_wired_calm_dyn_step, dynamic=True, fullgraph=True),
+                torch.compile(_wired_calm_act_step, dynamic=True, fullgraph=False),
+                torch.compile(_wired_calm_dyn_step, dynamic=True, fullgraph=False),
             )
         except Exception:
             _COMPILED_CALM_STEPS = (_wired_calm_act_step, _wired_calm_dyn_step)

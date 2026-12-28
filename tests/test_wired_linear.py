@@ -617,3 +617,26 @@ def test_replan_schedule_and_cli_student_flags(tmp_path: Path, monkeypatch: pyte
     assert base_r == 4 and abs(tol_s - 0.25) < 1e-9
     assert set(r_vec) <= {2, 4} and (2 in r_vec) and (4 in r_vec)
     assert torch.isfinite(traj["oracle_a_can"]).all()
+
+
+def test_get_calm_step_fns_multi_shape_compile_safe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CUDA compile helper must raise Dynamo cache limits and never use fullgraph=True (prevents FailOnRecompileLimitHit across multi-shape training)."""
+    import aio.wired_linear as wl
+
+    monkeypatch.setattr(wl, "_COMPILED_CALM_STEPS", None)
+    seen_kwargs: list[dict[str, Any]] = []
+
+    def _fake_compile(fn: Any, **kwargs: Any) -> Any:
+        seen_kwargs.append(dict(kwargs))
+        return fn
+
+    monkeypatch.setattr(torch, "compile", _fake_compile)
+    fns = wl._get_calm_step_fns(True)
+    assert len(fns) == 2 and len(seen_kwargs) == 2
+    for kw in seen_kwargs:
+        assert kw.get("dynamic") is True
+        assert kw.get("fullgraph") is False
+    dyn_cfg = getattr(getattr(torch, "_dynamo", None), "config", None)
+    if dyn_cfg is not None and hasattr(dyn_cfg, "cache_size_limit"):
+        assert int(dyn_cfg.cache_size_limit) >= 128
+    monkeypatch.setattr(wl, "_COMPILED_CALM_STEPS", None)
