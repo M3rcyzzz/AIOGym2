@@ -59,6 +59,8 @@ from aio.m4.dev_diag_720 import (
 )
 from aio.m6.controller import AIOM6PublicController
 from aio.m6.model import M6Policy, m6_model_name
+from aio.m7.controller import AIOM7PublicController
+from aio.m7.model import M7Policy, m7_model_name
 from aio.nodiff_env import DEV_VAL_SEED_RANGE, EVAL_SEED_RANGES
 from hflash.bench.plugin import build_controller as build_plugin_controller
 from hflash.bench.runner import _normalize_action
@@ -294,8 +296,10 @@ def normalize_dev_v2_controller(
             f"PRIVILEGED controller {getattr(ctl_or_factory, '__name__', type(ctl_or_factory).__name__)} "
             "is forbidden in Pure-DEV v2 evaluation"
         )
-    if isinstance(ctl_or_factory, M6Policy):
-        ctl: Any = AIOM6PublicController(ctl_or_factory.eval(), device=device, units=units)
+    if isinstance(ctl_or_factory, M7Policy):
+        ctl: Any = AIOM7PublicController(ctl_or_factory.eval(), device=device, units=units)
+    elif isinstance(ctl_or_factory, M6Policy):
+        ctl = AIOM6PublicController(ctl_or_factory.eval(), device=device, units=units)
     elif isinstance(ctl_or_factory, type):
         ctl = ctl_or_factory()
     elif callable(ctl_or_factory) and not (
@@ -322,11 +326,11 @@ def load_dev_v2_controller(
     hold: bool = False,
     plugin: Optional[str] = None,
     plugin_arg: Optional[str] = None,
-    controller_type: Literal["auto", "m6", "m2"] = "auto",
+    controller_type: Literal["auto", "m7", "m6", "m2"] = "auto",
     device: str = "cpu",
     units: Literal["physical", "normalized"] = "physical",
 ) -> tuple[Any, dict[str, Any]]:
-    """Load any pure-public deployable controller (`AIO M.6`, `AIO M.2` OmniPlan, `Hold`, or plugin)."""
+    """Load any pure-public deployable controller (`AIO M.7`, `AIO M.6`, `AIO M.2` OmniPlan, `Hold`, or plugin)."""
     modes = int(bool(ckpt)) + int(bool(hold)) + int(bool(plugin))
     if modes == 0:
         raise ValueError("Specify exactly one controller source: --ckpt <path>, --hold, or --plugin <module:factory>")
@@ -351,6 +355,20 @@ def load_dev_v2_controller(
     p = Path(ckpt).expanduser().resolve()
     if not p.is_file():
         raise FileNotFoundError(f"Checkpoint not found: {p}")
+
+    if controller_type in ("auto", "m7"):
+        try:
+            ctl_m7 = AIOM7PublicController.from_checkpoint(p, device=device, units=units)
+            return ctl_m7, {
+                "name": m7_model_name(ctl_m7.policy),
+                "class": type(ctl_m7).__name__,
+                "type": "m7",
+                "source": str(p),
+                "privileged": False,
+            }
+        except Exception as exc_m7:
+            if controller_type == "m7" or "privileged" in str(exc_m7).lower():
+                raise
 
     if controller_type in ("auto", "m6"):
         try:

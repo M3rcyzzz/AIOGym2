@@ -65,7 +65,7 @@ def _parse_tracks(raw: Optional[Sequence[str]]) -> tuple[str, ...]:
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="AIOGym Bench v2 Unified 0-100 Evaluator & Reference Builder")
     ap.add_argument("--ckpt", type=str, default=None, help="Deployable AIO M.6 / AIO M.2 (.pt) or HF snapshot dir")
-    ap.add_argument("--controller-type", type=str, default="auto", choices=("auto", "m6", "m2"))
+    ap.add_argument("--controller-type", type=str, default="auto", choices=("auto", "m7", "m6", "m2"))
     ap.add_argument("--hold", action="store_true", default=False, help="Evaluate zero-move Hold baseline (0/100)")
     ap.add_argument("--oracle", action="store_true", default=False, help="Evaluate Causal Oracle (wired_closed_loop=True)")
     ap.add_argument("--static-mpc", action="store_true", default=False, help="Evaluate Static-model MPC baseline")

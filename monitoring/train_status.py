@@ -31,6 +31,8 @@ TRAIN_MODULES = tuple(TRAIN_HOURS) + (
     'scripts.train_m5_v5_stage1',
     'scripts.train_m6',
     'aio.m6.trainer',
+    'scripts.train_m7',
+    'aio.m7.trainer',
 )
 # Match aio.dense_train's frozen suites without importing the GPU training stack.
 CANARY_SUITES = {'synth-12x5', 'shift-12x5', 'fault-12x5', 'unpaired-12x5', 'mech-heldout'}
@@ -50,13 +52,14 @@ CURVE_OP_EMA_ALPHA = 0.10
 PAYLOAD_BUDGET_BYTES = 145_000
 M5_SIZE_PARAMS = {'tiny': '0.9M', 'small': '7.8M', 'medium': '25.2M', 'large': '60.6M', 'xl100m': '100.6M'}
 M6_SIZE_PARAMS = {'small': '7M', 'base': '26M', 'large': '39M', 'xl': '56M', 'flagship': '250M'}
+M7_SIZE_PARAMS = {'tiny': '31M', 'pilot': '55M', 'medium': '109M', 'flagship': '250M'}
 DEV_LOG_RE = re.compile(
-    r'\[m[56](?:_search)? dev-(screen|full720) @ step (\d+)\]\s+'
+    r'\[m[567](?:_search)? dev-(screen|full720) @ step (\d+)\]\s+'
     r'dev_(?:screen|full720)_score=([^\s]+).*?'
     r'loss=([^\s]+)\s+in_band=([^\s%]+)%\s+safe=([^\s%]+)%'
 )
 DEV_BENCH_LOG_RE = re.compile(
-    r'\[m[56](?:_search)? dev-(screen|full720) @ step (\d+)\]\s+'
+    r'\[m[567](?:_search)? dev-(screen|full720) @ step (\d+)\]\s+'
     r'score=([^\s/]+)/100\s+safe=([^\s%]+)%(?:\s+\(loss=([^\s)]+)\))?'
 )
 DEV_BENCH_REFS_PATH = Path(__file__).resolve().parents[1] / 'aio' / 'm4' / 'dev_bench_refs.json'
@@ -119,7 +122,7 @@ def _cfg_get(cfg, key):
         return None
     if cfg.get(key) is not None:
         return cfg.get(key)
-    for sub in ('train_cfg', 'm5_cfg', 'm6_cfg'):
+    for sub in ('train_cfg', 'm5_cfg', 'm6_cfg', 'm7_cfg'):
         sc = cfg.get(sub)
         if isinstance(sc, dict) and sc.get(key) is not None:
             return sc.get(key)
@@ -162,17 +165,95 @@ def _is_train_cmd(cmd):
     for i, tok in enumerate(cleaned):
         if tok == '-m' and i + 1 < len(cleaned) and cleaned[i + 1] in TRAIN_MODULES:
             return True
-        if re.search(r'(?:^|[/\\])aio[/\\](?:m[23456][/\\])?train\.py$', tok):
+        if re.search(r'(?:^|[/\\])aio[/\\](?:m[234567][/\\])?train\.py$', tok):
             return True
-        if re.search(r'(?:^|[/\\])aio[/\\]m6[/\\]trainer\.py$', tok):
+        if re.search(r'(?:^|[/\\])aio[/\\]m[67][/\\]trainer\.py$', tok):
             return True
-        if re.search(r'(?:^|[/\\])run_m[23456][^/\\]*\.py$', tok):
+        if re.search(r'(?:^|[/\\])run_m[234567][^/\\]*\.py$', tok):
             return True
         if re.search(r'(?:^|[/\\])train_m5(?:_search|_v5(?:_stage1)?)?\.py$', tok):
             return True
-        if re.search(r'(?:^|[/\\])train_m6(?:_[^/\\]*)?\.py$', tok):
+        if re.search(r'(?:^|[/\\])train_m[67](?:_[^/\\]*)?\.py$', tok):
             return True
     return False
+
+
+def _is_m7_cmd(cmd):
+    toks = words(cmd) if isinstance(cmd, str) else [str(t) for t in (cmd or ())]
+    cleaned = [t.strip('\'"`;|&') for t in toks]
+    m7_mods = ('scripts.train_m7', 'aio.m7.trainer')
+    for i, tok in enumerate(cleaned):
+        if tok in m7_mods or (
+            tok == '-m' and i + 1 < len(cleaned) and cleaned[i + 1] in m7_mods
+        ):
+            return True
+        if re.search(r'(?:^|[/\\])train_m7(?:_[^/\\]*)?\.py$', tok):
+            return True
+        if re.search(r'(?:^|[/\\])aio[/\\]m7[/\\]train(?:er)?\.py$', tok):
+            return True
+    return False
+
+
+def _is_m7_run(name, cmd=None, rows=None, config=None, ledger=None):
+    if cmd and _is_m7_cmd(cmd):
+        return True
+    if isinstance(config, dict):
+        if 'm7_cfg' in config or str(config.get('trainer') or '').strip().lower().startswith('m7'):
+            return True
+        mn = str(config.get('model_name') or '').strip()
+        if re.match(r'^aio[\s._-]*m\.?7(?:\b|[._-])', mn, re.I):
+            return True
+    if isinstance(ledger, dict) and str(ledger.get('schema') or '').strip().lower().startswith('aio-m7-'):
+        return True
+    if isinstance(name, str) and re.match(r'^(?:m7[_-]|aio[-_.]?m\.?7)', name.strip(), re.I):
+        return True
+    return False
+
+
+def _parse_m7_label(name, cmd=None, config=None):
+    """Build canonical neutral EN/ZH display labels for AIO M.7 (OmniGrow) runs."""
+    cfg = config if isinstance(config, dict) else {}
+    toks = words(cmd) if cmd else []
+    raw_name = str(name or '').strip()
+    parts = [p.lower() for p in re.split(r'[_\-]+', raw_name) if p]
+    dot_parts = [p.lower() for p in re.split(r'[._\-]+', raw_name) if p]
+    model_name = cfg.get('model_name') if isinstance(cfg.get('model_name'), str) and cfg.get('model_name').strip() else None
+    param_tag = _format_m6_params_tag(_cfg_get(cfg, 'params')) or _format_m6_params_tag(_cfg_get(cfg, 'n_params'))
+    if not param_tag:
+        size = str(_cfg_get(cfg, 'size') or '').strip().lower() or None
+        if not size and toks:
+            s_flag = flag(toks, '--size', str)
+            if s_flag:
+                size = s_flag.strip().lower()
+        if not size:
+            for sz in ('tiny', 'pilot', 'medium', 'flagship'):
+                if sz in parts or sz in dot_parts:
+                    size = sz
+                    break
+        if size in M7_SIZE_PARAMS:
+            param_tag = M7_SIZE_PARAMS[size]
+    seed = None
+    cfg_seed = _cfg_get(cfg, 'seed')
+    if _finite(cfg_seed):
+        seed = int(cfg_seed)
+    elif toks:
+        try:
+            sf = flag(toks, '--seed', int)
+            if sf is not None:
+                seed = sf
+        except (TypeError, ValueError):
+            pass
+    if seed is None:
+        m_seed = re.search(r'(?:^|[_\-])s(\d+)$', raw_name, re.I)
+        if m_seed:
+            seed = int(m_seed.group(1))
+    base = model_name if model_name else (f'AIO M.7.{param_tag}.OmniGrow' if param_tag else 'AIO M.7.OmniGrow')
+    en_bits = [base, 'OmniGrow Residual RL']
+    zh_bits = [base, '残差扩容基线对比强化学习']
+    if seed is not None:
+        en_bits.append(f'seed {seed}')
+        zh_bits.append(f'种子 {seed}')
+    return ' · '.join(en_bits), ' · '.join(zh_bits)
 
 
 def _is_m6_cmd(cmd):
@@ -2187,9 +2268,12 @@ def run_status(job, sub, now, keep_h=24.):
             max_step=max_ev_step,
             eval_curve=eval_curve,
         )
-    is_m6 = _is_m6_run(name, cmd=cmd, rows=rows, config=cfg, ledger=ledger)
-    is_m5 = (not is_m6) and _is_m5_run(name, cmd=cmd, rows=rows, config=cfg, ledger=ledger)
-    if is_m6:
+    is_m7 = _is_m7_run(name, cmd=cmd, rows=rows, config=cfg, ledger=ledger)
+    is_m6 = (not is_m7) and _is_m6_run(name, cmd=cmd, rows=rows, config=cfg, ledger=ledger)
+    is_m5 = (not is_m7) and (not is_m6) and _is_m5_run(name, cmd=cmd, rows=rows, config=cfg, ledger=ledger)
+    if is_m7:
+        lbl_en, lbl_zh = _parse_m7_label(name, cmd=cmd, config=cfg)
+    elif is_m6:
         lbl_en, lbl_zh = _parse_m6_label(name, cmd=cmd, config=cfg)
     elif is_m5:
         lbl_en, lbl_zh = _parse_m5_label(name, cmd=cmd, config=cfg)
@@ -2216,7 +2300,7 @@ def run_status(job, sub, now, keep_h=24.):
                progress_time=(None if metrics_pending else progress_time),
                started=round(starts[0]['time']) if starts else None,
                ended=round(end['time']) if end and end.get('time') else None,
-               trainer=('m6' if is_m6 else ('m5' if is_m5 else None)),
+               trainer=('m7' if is_m7 else ('m6' if is_m6 else ('m5' if is_m5 else None))),
                label=lbl_en,
                label_zh=lbl_zh,
                hardware=hw,
@@ -2232,12 +2316,12 @@ import math as _math
 import re as _re
 
 _DEV_LOG_RE = _re.compile(
-    r'\[m[56](?:_search)? dev-(screen|full720) @ step (\d+)\]\s+'
+    r'\[m[567](?:_search)? dev-(screen|full720) @ step (\d+)\]\s+'
     r'dev_(?:screen|full720)_score=([^\s]+).*?'
     r'loss=([^\s]+)\s+in_band=([^\s%]+)%\s+safe=([^\s%]+)%'
 )
 _DEV_BENCH_LOG_RE = _re.compile(
-    r'\[m[56](?:_search)? dev-(screen|full720) @ step (\d+)\]\s+'
+    r'\[m[567](?:_search)? dev-(screen|full720) @ step (\d+)\]\s+'
     r'score=([^\s/]+)/100\s+safe=([^\s%]+)%(?:\s+\(loss=([^\s)]+)\))?'
 )
 
@@ -2271,15 +2355,15 @@ def _is_train_toks(toks, train_mods):
     for i, tok in enumerate(cleaned):
         if tok == '-m' and i + 1 < len(cleaned) and cleaned[i + 1] in train_mods:
             return True
-        if _re.search(r'(?:^|[/\\])aio[/\\](?:m[23456][/\\])?train\.py$', tok):
+        if _re.search(r'(?:^|[/\\])aio[/\\](?:m[234567][/\\])?train\.py$', tok):
             return True
-        if _re.search(r'(?:^|[/\\])aio[/\\]m6[/\\]trainer\.py$', tok):
+        if _re.search(r'(?:^|[/\\])aio[/\\]m[67][/\\]trainer\.py$', tok):
             return True
-        if _re.search(r'(?:^|[/\\])run_m[23456][^/\\]*\.py$', tok):
+        if _re.search(r'(?:^|[/\\])run_m[234567][^/\\]*\.py$', tok):
             return True
         if _re.search(r'(?:^|[/\\])train_m5(?:_search|_v5(?:_stage1)?)?\.py$', tok):
             return True
-        if _re.search(r'(?:^|[/\\])train_m6(?:_[^/\\]*)?\.py$', tok):
+        if _re.search(r'(?:^|[/\\])train_m[67](?:_[^/\\]*)?\.py$', tok):
             return True
     return False
 
@@ -2302,6 +2386,8 @@ def _extract_out_flags(toks):
         vals.append('runs/m5_pure_rl')
     elif not vals and any(_re.search(r'(?:^|[/\\])train_m6(?:_[^/\\]*)?\.py$', str(t)) or t in ('scripts.train_m6', 'aio.m6.trainer') for t in (toks or ())):
         vals.append('runs/m6')
+    elif not vals and any(_re.search(r'(?:^|[/\\])train_m7(?:_[^/\\]*)?\.py$', str(t)) or t in ('scripts.train_m7', 'aio.m7.trainer') for t in (toks or ())):
+        vals.append('runs/m7')
     return vals
 
 def _looks_m5_dir(d, tail_rows, cfg, ledger):
@@ -2309,21 +2395,22 @@ def _looks_m5_dir(d, tail_rows, cfg, ledger):
         if (
             'm5_cfg' in cfg
             or 'm6_cfg' in cfg
+            or 'm7_cfg' in cfg
             or 'search_cfg' in cfg
-            or str(cfg.get('trainer') or '').strip().lower().startswith(('m5_', 'm6'))
-            or _re.match(r'^aio[\s._-]*m\.?6(?:\b|[._-])', str(cfg.get('model_name') or '').strip(), _re.I)
+            or str(cfg.get('trainer') or '').strip().lower().startswith(('m5_', 'm6', 'm7'))
+            or _re.match(r'^aio[\s._-]*m\.?[67](?:\b|[._-])', str(cfg.get('model_name') or '').strip(), _re.I)
             or any(k in cfg for k in ('temporal_mode', 'pair_mem_mode', 'use_aux_sysid', 'use_work_order', 'n_candidates'))
         ):
             return True
         tc = cfg.get('train_cfg')
         if isinstance(tc, dict) and any(k in tc for k in ('temporal_mode', 'pair_mem_mode', 'use_aux_sysid', 'use_work_order', 'n_candidates')):
             return True
-    if isinstance(ledger, dict) and str(ledger.get('schema') or '').strip().lower().startswith(('aio-m5-', 'aio-m6-')):
+    if isinstance(ledger, dict) and str(ledger.get('schema') or '').strip().lower().startswith(('aio-m5-', 'aio-m6-', 'aio-m7-')):
         return True
     for r in tail_rows or ():
-        if isinstance(r, dict) and ('mean_raw_op' in r or 'aux_sign_acc' in r or 'search_improv_pct' in r or 'distill_loss' in r or ('replay_error' in r and 'wired' in r)):
+        if isinstance(r, dict) and ('mean_raw_op' in r or 'aux_sign_acc' in r or 'search_improv_pct' in r or 'distill_loss' in r or 'win_vs_base_pct' in r or ('replay_error' in r and 'wired' in r)):
             return True
-    return bool(_re.match(r'^(?:m[56][_-]|aio[-_.]?m\.?[56])', d.name, _re.I))
+    return bool(_re.match(r'^(?:m[567][_-]|aio[-_.]?m\.?[567])', d.name, _re.I))
 
 def _build_train_curve(mp, max_points=120, alpha=0.10):
     by_step = {}
@@ -2898,9 +2985,10 @@ def _worker_run_status(host, rec, keep_h, now):
     rows = rec.get('metrics') or []
     cfg = rec.get('config') if isinstance(rec.get('config'), dict) else None
     ledger = rec.get('ledger') if isinstance(rec.get('ledger'), dict) else None
-    is_m6 = _is_m6_run(rec.get('job'), cmd=cmd, rows=rows, config=cfg, ledger=ledger)
-    is_m5 = (not is_m6) and _is_m5_run(rec.get('job'), cmd=cmd, rows=rows, config=cfg, ledger=ledger)
-    if cmd and not is_train and not is_m6 and not is_m5:
+    is_m7 = _is_m7_run(rec.get('job'), cmd=cmd, rows=rows, config=cfg, ledger=ledger)
+    is_m6 = (not is_m7) and _is_m6_run(rec.get('job'), cmd=cmd, rows=rows, config=cfg, ledger=ledger)
+    is_m5 = (not is_m7) and (not is_m6) and _is_m5_run(rec.get('job'), cmd=cmd, rows=rows, config=cfg, ledger=ledger)
+    if cmd and not is_train and not is_m7 and not is_m6 and not is_m5:
         return None
     end = rec.get('exit')
     if rec.get('running'):
@@ -2970,7 +3058,9 @@ def _worker_run_status(host, rec, keep_h, now):
         hardware=hw,
         max_step=max_curve_step,
     )
-    if is_m6:
+    if is_m7:
+        lbl_en, lbl_zh = _parse_m7_label(rec['job'], cmd=cmd, config=cfg)
+    elif is_m6:
         lbl_en, lbl_zh = _parse_m6_label(rec['job'], cmd=cmd, config=cfg)
     elif is_m5:
         lbl_en, lbl_zh = _parse_m5_label(rec['job'], cmd=cmd, config=cfg)
@@ -2985,7 +3075,7 @@ def _worker_run_status(host, rec, keep_h, now):
         progress_time=progress_time,
         started=round(spec['started']) if _finite(spec.get('started')) else None,
         ended=round(end['time']) if isinstance(end, dict) and _finite(end.get('time')) else None,
-        trainer=('m6' if is_m6 else ('m5' if is_m5 else None)),
+        trainer=('m7' if is_m7 else ('m6' if is_m6 else ('m5' if is_m5 else None))),
         label=lbl_en,
         label_zh=lbl_zh,
         hardware=hw,
@@ -3421,9 +3511,10 @@ def _colab_run_status(session, rec, session_gpu, keep_h, now, hw_hint=None):
     rows = rec.get('metrics') or []
     cfg = rec.get('config') if isinstance(rec.get('config'), dict) else None
     ledger = rec.get('ledger') if isinstance(rec.get('ledger'), dict) else None
-    is_m6 = _is_m6_run(rec.get('job'), cmd=cmd, rows=rows, config=cfg, ledger=ledger)
-    is_m5 = (not is_m6) and _is_m5_run(rec.get('job'), cmd=cmd, rows=rows, config=cfg, ledger=ledger)
-    if cmd and not is_train and not is_m6 and not is_m5:
+    is_m7 = _is_m7_run(rec.get('job'), cmd=cmd, rows=rows, config=cfg, ledger=ledger)
+    is_m6 = (not is_m7) and _is_m6_run(rec.get('job'), cmd=cmd, rows=rows, config=cfg, ledger=ledger)
+    is_m5 = (not is_m7) and (not is_m6) and _is_m5_run(rec.get('job'), cmd=cmd, rows=rows, config=cfg, ledger=ledger)
+    if cmd and not is_train and not is_m7 and not is_m6 and not is_m5:
         return None
     end = rec.get('exit')
     alive = bool(rec.get('running'))
@@ -3494,7 +3585,9 @@ def _colab_run_status(session, rec, session_gpu, keep_h, now, hw_hint=None):
         hardware=hw,
         max_step=max_curve_step,
     )
-    if is_m6:
+    if is_m7:
+        lbl_en, lbl_zh = _parse_m7_label(rec['job'], cmd=cmd, config=cfg)
+    elif is_m6:
         lbl_en, lbl_zh = _parse_m6_label(rec['job'], cmd=cmd, config=cfg)
     elif is_m5:
         lbl_en, lbl_zh = _parse_m5_label(rec['job'], cmd=cmd, config=cfg)
@@ -3519,7 +3612,7 @@ def _colab_run_status(session, rec, session_gpu, keep_h, now, hw_hint=None):
         progress_time=progress_time,
         started=round(spec['started']) if _finite(spec.get('started')) else None,
         ended=round(end['time']) if isinstance(end, dict) and _finite(end.get('time')) else None,
-        trainer=('m6' if is_m6 else ('m5' if is_m5 else None)),
+        trainer=('m7' if is_m7 else ('m6' if is_m6 else ('m5' if is_m5 else None))),
         label=lbl_en,
         label_zh=lbl_zh,
         hardware=hw,
