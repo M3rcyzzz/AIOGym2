@@ -527,7 +527,7 @@ export function Exam({ p }: { p: Progress | null }) {
   const compareCharts = tables.filter((t) => t.chart && t.compare)
   const dotCharts = tables.filter((t) => t.chart && t.dots)
   const plainTables = tables.filter((t) => !t.chart)
-  const isMechTable = (t: ExamTable) => t.group === "mech" || t.title.toLowerCase().includes("held-out")
+  const isMechTable = (t: ExamTable) => t.group === "mech" || (t.group !== "summary" && t.title.toLowerCase().includes("held-out"))
   const mechTables = plainTables.filter(isMechTable)
   const summaryTables = plainTables.filter((t) => !isMechTable(t))
   const hasMech = Boolean(dotCharts.length || mechTables.length)
