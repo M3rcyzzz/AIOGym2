@@ -1,0 +1,2938 @@
+{
+  "schema": "aiogym-bench-v2-refs/1.0",
+  "scoring_formula": "clip(per_unit_recovery_shaped(L_i, Hold_i, Oracle_i, tau_floor), -100, +120)",
+  "score_bounds": [
+    -100.0,
+    120.0
+  ],
+  "units": "physical",
+  "device": "cuda",
+  "omniplan_model": "AIO M.2.30M.OmniPlan",
+  "seed_audit": {
+    "seed_band": [
+      880100,
+      880999
+    ],
+    "actual_seed_range": [
+      880100,
+      880640
+    ],
+    "total_unique_seeds": 80,
+    "per_track_seed_counts": {
+      "siso-1x1": 36,
+      "wired-cascade-12x5": 20,
+      "scale-invariance-n48": 12,
+      "invariance-adaptation": 12
+    },
+    "disjoint_from_v1_bench": true,
+    "disjoint_from_dev_991_992_995_and_dev_diag": true,
+    "disjoint_from_training": true
+  },
+  "archived_v1_tracks": {
+    "mech-industrial": {
+      "track": "mech-industrial",
+      "label": "Industrial plants (6)",
+      "era": "v1_archived",
+      "n_units": 6,
+      "steps": 720,
+      "batch_sha256": "1b0cc5f8cef2a52232e075e1bce6d8ee72f8b4c9e681d55a40ea4adc4f233bca",
+      "omniplan_score": 93.77,
+      "omniplan_safe_pct": 100.0,
+      "static_mpc_score": 98.3,
+      "static_mpc_safe_pct": 100.0
+    },
+    "synth-12x5": {
+      "track": "synth-12x5",
+      "label": "Standard 12x5 (64)",
+      "era": "v1_archived",
+      "n_units": 64,
+      "steps": 720,
+      "batch_sha256": "657dddf1f37b53b41b0511623c6f19427dc6db42133ff46d5db57aafc20dfffc",
+      "omniplan_score": 83.46,
+      "omniplan_safe_pct": 100.0,
+      "static_mpc_score": 82.69,
+      "static_mpc_safe_pct": 100.0
+    },
+    "shift-12x5": {
+      "track": "shift-12x5",
+      "label": "Permanent drift 12x5 (32)",
+      "era": "v1_archived",
+      "n_units": 32,
+      "steps": 720,
+      "batch_sha256": "d33b59437cfd70122f64c31676447a411616498197b9ce1578b6e2a8629de0c1",
+      "omniplan_score": 77.71,
+      "omniplan_safe_pct": 100.0,
+      "static_mpc_score": 61.74,
+      "static_mpc_safe_pct": 100.0
+    },
+    "synth-24x10": {
+      "track": "synth-24x10",
+      "label": "Large 24x10 (32)",
+      "era": "v1_archived",
+      "n_units": 32,
+      "steps": 720,
+      "batch_sha256": "1721e068e6f69395289588f74ffba71100188439377c7e10435ed49e93810724",
+      "omniplan_score": 60.35,
+      "omniplan_safe_pct": 100.0,
+      "static_mpc_score": 87.48,
+      "static_mpc_safe_pct": 100.0
+    },
+    "fault-12x5": {
+      "track": "fault-12x5",
+      "label": "Concurrent faults 12x5 (32)",
+      "era": "v1_archived",
+      "n_units": 32,
+      "steps": 720,
+      "batch_sha256": "bf4bc9684f5d80f821c000fa87e507824182820f7da01a1b7efd094ef738db25",
+      "omniplan_score": 59.55,
+      "omniplan_safe_pct": 100.0,
+      "static_mpc_score": 63.68,
+      "static_mpc_safe_pct": 100.0
+    },
+    "synth-48x20": {
+      "track": "synth-48x20",
+      "label": "Plantwide 48x20 (16)",
+      "era": "v1_archived",
+      "n_units": 16,
+      "steps": 720,
+      "batch_sha256": "f5ece01b41afa8f8135ae8c66cd620db40735ee998961a267d3978df654670d9",
+      "omniplan_score": 44.19,
+      "omniplan_safe_pct": 100.0,
+      "static_mpc_score": 68.77,
+      "static_mpc_safe_pct": 100.0
+    },
+    "unpaired-12x5": {
+      "track": "unpaired-12x5",
+      "label": "Blind control 12x5 (64)",
+      "era": "v1_archived_now_scored",
+      "n_units": 64,
+      "steps": 720,
+      "batch_sha256": "657dddf1f37b53b41b0511623c6f19427dc6db42133ff46d5db57aafc20dfffc",
+      "omniplan_score": 50.12,
+      "omniplan_safe_pct": 100.0,
+      "static_mpc_score": null,
+      "static_mpc_safe_pct": null,
+      "static_mpc_note": "Blind unpaired control (model/pairing unknown; Static-model MPC requires known model)."
+    }
+  },
+  "archived_v1_raw_only": {
+    "mech-heldout": {
+      "track": "mech-heldout",
+      "label": "Held-out mechanistic plants (14, raw-loss footnote)",
+      "status": "raw_only",
+      "n_units": 14,
+      "steps": 720,
+      "batch_sha256": "1be0373dc9d40e4eb937f509b097128122e4423c0ed056425dd7e1e4f336f3b3",
+      "norm_reason": "Hold baseline trips on 2/14 plants (drum boiler, benzene-toluene column).",
+      "omniplan_mean_loss": 15.0,
+      "omniplan_safe_pct": 100.0,
+      "static_mpc_mean_loss": 2.56,
+      "static_mpc_safe_pct": 100.0,
+      "oracle_mean_loss": 1.44,
+      "oracle_safe_pct": 100.0,
+      "hold_mean_loss": 67.3,
+      "hold_safe_pct": 85.71
+    }
+  },
+  "tracks": {
+    "siso-1x1": {
+      "track": "siso-1x1",
+      "label": "Single-loop SISO 1x1 (32)",
+      "n_units": 32,
+      "steps": 720,
+      "units": "physical",
+      "batch_sha256": "88a28e84a4a9042f1d6ae478c75ad1f90ca9a80308e634f061994ae5fd3492c8",
+      "seed_range": [
+        880100,
+        880131
+      ],
+      "tau_floor": 2.27172,
+      "hold_losses": [
+        0.0,
+        26.013134,
+        5.595997,
+        78.4197,
+        79.474662,
+        18.658209,
+        29.753433,
+        8.775751,
+        244.740848,
+        74.712773,
+        25.035672,
+        238.210609,
+        83.603301,
+        31.037147,
+        370.949907,
+        28.166807,
+        83.442576,
+        28.912653,
+        21.773877,
+        78.783566,
+        21.851143,
+        2.441916,
+        13.54509,
+        98.628911,
+        29.606709,
+        94.772599,
+        30.983673,
+        26.220309,
+        8.278284,
+        20.076916,
+        88.686623,
+        7.46107
+      ],
+      "oracle_losses": [
+        0.0,
+        1.50398,
+        0.276973,
+        37.407246,
+        5.792743,
+        1.860376,
+        4.979312,
+        1.201398,
+        33.721366,
+        45.886495,
+        2.839319,
+        38.417837,
+        3.465424,
+        13.361282,
+        2.461136,
+        27.219804,
+        6.727079,
+        6.721786,
+        16.120546,
+        19.171859,
+        5.019409,
+        0.215199,
+        2.462666,
+        47.642204,
+        10.033585,
+        40.69804,
+        2.549129,
+        2.982262,
+        0.000473,
+        0.352758,
+        14.712397,
+        2.677482
+      ],
+      "oracle_raw_losses": [
+        0.0,
+        1.50398,
+        0.276973,
+        37.407246,
+        5.792743,
+        1.860376,
+        4.979312,
+        1.201398,
+        33.721366,
+        45.886495,
+        2.839319,
+        38.417837,
+        3.465424,
+        13.361282,
+        2.461136,
+        27.219804,
+        6.727079,
+        6.721786,
+        16.120546,
+        19.171859,
+        5.019409,
+        0.215199,
+        2.462666,
+        47.642204,
+        10.033585,
+        40.69804,
+        2.549129,
+        2.982262,
+        0.000473,
+        0.352758,
+        14.712397,
+        2.677482
+      ],
+      "omniplan_losses": [
+        0.0014,
+        6.24719,
+        0.354269,
+        197.046418,
+        110.296884,
+        9.620583,
+        8.433471,
+        155.457159,
+        106.893055,
+        47.473155,
+        23.210931,
+        52.192477,
+        1.905516,
+        9.013364,
+        2.331171,
+        28.582185,
+        9.385692,
+        6.733793,
+        16.426059,
+        18.504708,
+        6.672788,
+        0.541149,
+        3.790189,
+        56.648727,
+        18.123647,
+        45.729471,
+        48.516735,
+        4.764524,
+        0.124052,
+        0.694969,
+        16.14512,
+        11.478468
+      ],
+      "static_mpc_losses": [
+        3.9e-05,
+        1.673838,
+        0.285776,
+        61.898851,
+        6.979863,
+        1.805837,
+        8.402569,
+        62.313858,
+        106.135394,
+        45.995299,
+        18.91873,
+        36.036639,
+        5.963898,
+        15.20763,
+        70.724323,
+        26.429368,
+        8.522564,
+        6.662528,
+        16.18753,
+        22.709493,
+        4.256703,
+        0.227925,
+        2.190775,
+        54.350044,
+        8.419774,
+        41.980665,
+        66.137938,
+        3.039345,
+        null,
+        null,
+        null,
+        null
+      ],
+      "scores": {
+        "hold": 0.0,
+        "oracle": 94.9908,
+        "omniplan": 56.0806,
+        "static_mpc": null
+      },
+      "safe_pct": {
+        "hold": 100.0,
+        "oracle": 100.0,
+        "omniplan": 100.0,
+        "static_mpc": null
+      },
+      "known_model_7cat": {
+        "omniplan": {
+          "n_units": 28,
+          "bench_score": 56.0113,
+          "safe_pct": 100.0,
+          "mean_loss": 35.532025
+        },
+        "static_mpc": {
+          "n_units": 28,
+          "bench_score": 73.7875,
+          "safe_pct": 100.0,
+          "mean_loss": 25.123471
+        },
+        "oracle": {
+          "n_units": 28,
+          "bench_score": 94.2752,
+          "safe_pct": 100.0,
+          "mean_loss": 13.597802
+        }
+      },
+      "categories": {
+        "omniplan": {
+          "standard_v2": {
+            "n_units": 4,
+            "bench_score": 19.9363,
+            "safe_pct": 100.0,
+            "mean_loss": 50.9123,
+            "hold_loss": 27.5072,
+            "oracle_loss": 9.797
+          },
+          "long_delay_rhp": {
+            "n_units": 4,
+            "bench_score": 0.0772,
+            "safe_pct": 100.0,
+            "mean_loss": 70.952,
+            "hold_loss": 34.1655,
+            "oracle_loss": 3.4585
+          },
+          "boundary_park": {
+            "n_units": 4,
+            "bench_score": 65.2867,
+            "safe_pct": 100.0,
+            "mean_loss": 57.4424,
+            "hold_loss": 145.675,
+            "oracle_loss": 30.2163
+          },
+          "grade_transition": {
+            "n_units": 4,
+            "bench_score": 75.9746,
+            "safe_pct": 100.0,
+            "mean_loss": 10.4581,
+            "hold_loss": 128.4393,
+            "oracle_loss": 11.6269
+          },
+          "periodic_disturbance": {
+            "n_units": 4,
+            "bench_score": 98.0489,
+            "safe_pct": 100.0,
+            "mean_loss": 12.7626,
+            "hold_loss": 53.2282,
+            "oracle_loss": 12.1853
+          },
+          "strong_nonlinear": {
+            "n_units": 4,
+            "bench_score": 86.0512,
+            "safe_pct": 100.0,
+            "mean_loss": 16.9132,
+            "hold_loss": 34.1168,
+            "oracle_loss": 13.8349
+          },
+          "multi_fault_stress": {
+            "n_units": 4,
+            "bench_score": 46.7042,
+            "safe_pct": 100.0,
+            "mean_loss": 29.2836,
+            "hold_loss": 45.3958,
+            "oracle_loss": 14.0658
+          },
+          "blind_unknown_sign": {
+            "n_units": 4,
+            "bench_score": 56.5658,
+            "safe_pct": 100.0,
+            "mean_loss": 7.1107,
+            "hold_loss": 31.1257,
+            "oracle_loss": 4.4358
+          }
+        },
+        "static_mpc": {
+          "standard_v2": {
+            "n_units": 4,
+            "bench_score": 59.8556,
+            "safe_pct": 100.0,
+            "mean_loss": 15.9646,
+            "hold_loss": 27.5072,
+            "oracle_loss": 9.797
+          },
+          "long_delay_rhp": {
+            "n_units": 4,
+            "bench_score": 46.224,
+            "safe_pct": 100.0,
+            "mean_loss": 19.8755,
+            "hold_loss": 34.1655,
+            "oracle_loss": 3.4585
+          },
+          "boundary_park": {
+            "n_units": 4,
+            "bench_score": 73.5141,
+            "safe_pct": 100.0,
+            "mean_loss": 51.7715,
+            "hold_loss": 145.675,
+            "oracle_loss": 30.2163
+          },
+          "grade_transition": {
+            "n_units": 4,
+            "bench_score": 86.0982,
+            "safe_pct": 100.0,
+            "mean_loss": 29.5813,
+            "hold_loss": 128.4393,
+            "oracle_loss": 11.6269
+          },
+          "periodic_disturbance": {
+            "n_units": 4,
+            "bench_score": 97.7018,
+            "safe_pct": 100.0,
+            "mean_loss": 13.5205,
+            "hold_loss": 53.2282,
+            "oracle_loss": 12.1853
+          },
+          "strong_nonlinear": {
+            "n_units": 4,
+            "bench_score": 97.8219,
+            "safe_pct": 100.0,
+            "mean_loss": 15.2564,
+            "hold_loss": 34.1168,
+            "oracle_loss": 13.8349
+          },
+          "multi_fault_stress": {
+            "n_units": 4,
+            "bench_score": 55.2968,
+            "safe_pct": 100.0,
+            "mean_loss": 29.8944,
+            "hold_loss": 45.3958,
+            "oracle_loss": 14.0658
+          },
+          "blind_unknown_sign": {
+            "n_units": 4,
+            "bench_score": null,
+            "safe_pct": null,
+            "mean_loss": null,
+            "hold_loss": 31.1257,
+            "oracle_loss": 4.4358,
+            "note": "blind_unknown_sign requires blind control (Static-model MPC marked None)."
+          }
+        }
+      }
+    },
+    "wired-cascade-12x5": {
+      "track": "wired-cascade-12x5",
+      "label": "Wired cascade 12x5 (16)",
+      "n_units": 16,
+      "steps": 720,
+      "units": "physical",
+      "batch_sha256": "ec10dcdfaefb5263375513fa3776c2800133f65e4454a6e835f8b63a3fb8aa14",
+      "seed_range": [
+        880200,
+        880215
+      ],
+      "tau_floor": 1.259582,
+      "hold_losses": [
+        29.845647,
+        42.053155,
+        40.58167,
+        2.577022,
+        20.598246,
+        24.034701,
+        105.281102,
+        200.777953,
+        143.527205,
+        249.791597,
+        275.608241,
+        36.617642,
+        16.165103,
+        9.871923,
+        3.088936,
+        44.720833
+      ],
+      "oracle_losses": [
+        0.984675,
+        24.875451,
+        9.159014,
+        1.491144,
+        0.038503,
+        12.180018,
+        105.281102,
+        95.451383,
+        132.505312,
+        118.553602,
+        275.368277,
+        21.687241,
+        2.828136,
+        6.147919,
+        0.046509,
+        40.629056
+      ],
+      "oracle_raw_losses": [
+        0.984675,
+        24.875451,
+        9.159014,
+        1.491144,
+        0.038503,
+        12.180018,
+        247.908396,
+        95.451383,
+        132.505312,
+        118.553602,
+        275.368277,
+        21.687241,
+        2.828136,
+        6.147919,
+        0.046509,
+        40.629056
+      ],
+      "omniplan_losses": [
+        1.00375,
+        25.838437,
+        74.695953,
+        80.761721,
+        8.386822,
+        18.312653,
+        138.595778,
+        226.65643,
+        180.591141,
+        147.309277,
+        275.885775,
+        134.405586,
+        1.694123,
+        5.510723,
+        110.284678,
+        22.182159
+      ],
+      "static_mpc_losses": [
+        0.763222,
+        32.075304,
+        49.797616,
+        100.934968,
+        3.693229,
+        12.163369,
+        91.428985,
+        276.163665,
+        201.918959,
+        108.646648,
+        275.364674,
+        205.566236,
+        1.02137,
+        8.404499,
+        97.092203,
+        22.071562
+      ],
+      "scores": {
+        "hold": 0.0,
+        "oracle": 81.5788,
+        "omniplan": 6.2896,
+        "static_mpc": 23.1949
+      },
+      "safe_pct": {
+        "hold": 100.0,
+        "oracle": 100.0,
+        "omniplan": 100.0,
+        "static_mpc": 100.0
+      },
+      "physical_metrics": {
+        "hold": {
+          "outer_pi_combat_pct": 0.0,
+          "stale_rb_kick_ratio": 0.0,
+          "slew_sat_pct": 0.0,
+          "rb_normal_mean_abs_a": 0.0,
+          "rb_stale_mean_abs_a": 0.0
+        },
+        "oracle": {
+          "outer_pi_combat_pct": 5.38,
+          "stale_rb_kick_ratio": 0.6779,
+          "slew_sat_pct": 6.09,
+          "rb_normal_mean_abs_a": 0.14334,
+          "rb_stale_mean_abs_a": 0.09717
+        },
+        "omniplan": {
+          "outer_pi_combat_pct": 21.0,
+          "stale_rb_kick_ratio": 0.9551,
+          "slew_sat_pct": 8.58,
+          "rb_normal_mean_abs_a": 0.39229,
+          "rb_stale_mean_abs_a": 0.3747
+        },
+        "static_mpc": {
+          "outer_pi_combat_pct": 21.69,
+          "stale_rb_kick_ratio": 0.9454,
+          "slew_sat_pct": 30.0,
+          "rb_normal_mean_abs_a": 0.47452,
+          "rb_stale_mean_abs_a": 0.44864
+        }
+      },
+      "strata": {
+        "omniplan": {
+          "direct": {
+            "n_units": 4,
+            "bench_score": 42.0178,
+            "safe_pct": 100.0,
+            "mean_loss": 47.919,
+            "hold_loss": 52.5341,
+            "oracle_loss": 34.0892
+          },
+          "built_in_sp": {
+            "n_units": 4,
+            "bench_score": 84.4654,
+            "safe_pct": 100.0,
+            "mean_loss": 49.2428,
+            "hold_loss": 81.4378,
+            "oracle_loss": 40.4392
+          },
+          "outer_pi_sp": {
+            "n_units": 4,
+            "bench_score": -75.3032,
+            "safe_pct": 100.0,
+            "mean_loss": 149.8655,
+            "hold_loss": 106.14,
+            "oracle_loss": 97.4637
+          },
+          "mixed": {
+            "n_units": 4,
+            "bench_score": -26.0217,
+            "safe_pct": 100.0,
+            "mean_loss": 116.0015,
+            "hold_loss": 71.1734,
+            "oracle_loss": 39.8147
+          }
+        },
+        "static_mpc": {
+          "direct": {
+            "n_units": 4,
+            "bench_score": 49.1358,
+            "safe_pct": 100.0,
+            "mean_loss": 51.8492,
+            "hold_loss": 52.5341,
+            "oracle_loss": 34.0892
+          },
+          "built_in_sp": {
+            "n_units": 4,
+            "bench_score": 76.295,
+            "safe_pct": 100.0,
+            "mean_loss": 40.3225,
+            "hold_loss": 81.4378,
+            "oracle_loss": 40.4392
+          },
+          "outer_pi_sp": {
+            "n_units": 4,
+            "bench_score": 2.7053,
+            "safe_pct": 100.0,
+            "mean_loss": 128.4209,
+            "hold_loss": 106.14,
+            "oracle_loss": 97.4637
+          },
+          "mixed": {
+            "n_units": 4,
+            "bench_score": -35.3565,
+            "safe_pct": 100.0,
+            "mean_loss": 151.1841,
+            "hold_loss": 71.1734,
+            "oracle_loss": 39.8147
+          }
+        },
+        "oracle": {
+          "direct": {
+            "n_units": 4,
+            "bench_score": 100.0,
+            "safe_pct": 100.0,
+            "mean_loss": 34.0892,
+            "hold_loss": 52.5341,
+            "oracle_loss": 34.0892
+          },
+          "built_in_sp": {
+            "n_units": 4,
+            "bench_score": 100.0,
+            "safe_pct": 100.0,
+            "mean_loss": 40.4392,
+            "hold_loss": 81.4378,
+            "oracle_loss": 40.4392
+          },
+          "outer_pi_sp": {
+            "n_units": 4,
+            "bench_score": 29.7628,
+            "safe_pct": 100.0,
+            "mean_loss": 133.1205,
+            "hold_loss": 106.14,
+            "oracle_loss": 97.4637
+          },
+          "mixed": {
+            "n_units": 4,
+            "bench_score": 96.5524,
+            "safe_pct": 100.0,
+            "mean_loss": 39.8147,
+            "hold_loss": 71.1734,
+            "oracle_loss": 39.8147
+          }
+        }
+      }
+    },
+    "scale-invariance-n48": {
+      "track": "scale-invariance-n48",
+      "label": "Scale invariance N=48 (12)",
+      "n_units": 12,
+      "steps": 384,
+      "units": "physical",
+      "batch_sha256": "d3eb94e5773bcf78201c447f90ea10c3d9582ee78e4b8d791cf8d20623cd82cd",
+      "seed_range": [
+        880300,
+        880323
+      ],
+      "tau_floor": 2.740989,
+      "hold_losses": [
+        28.412905,
+        113.647504,
+        109.813835,
+        65.012865,
+        28.412905,
+        113.647504,
+        109.813835,
+        65.012865,
+        28.412905,
+        113.647504,
+        109.813835,
+        65.012865
+      ],
+      "oracle_losses": [
+        3.597374,
+        83.643248,
+        25.471183,
+        52.303205,
+        3.597374,
+        83.643248,
+        25.471183,
+        52.303205,
+        3.597374,
+        83.643248,
+        25.471183,
+        52.303205
+      ],
+      "oracle_raw_losses": [
+        3.597374,
+        83.643248,
+        25.471183,
+        52.303205,
+        3.597374,
+        83.643248,
+        25.471183,
+        52.303205,
+        3.597374,
+        83.643248,
+        25.471183,
+        52.303205
+      ],
+      "omniplan_losses": [
+        7.298056,
+        83.497861,
+        63.540637,
+        65.598893,
+        19.311403,
+        83.097739,
+        125.145607,
+        62.777719,
+        28.412905,
+        92.830578,
+        110.670552,
+        65.418553
+      ],
+      "static_mpc_losses": [
+        3.452336,
+        83.577525,
+        26.173312,
+        57.64255,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "scores": {
+        "hold": 0.0,
+        "oracle": 100.0,
+        "omniplan": 36.5918,
+        "static_mpc": null
+      },
+      "safe_pct": {
+        "hold": 100.0,
+        "oracle": 100.0,
+        "omniplan": 100.0,
+        "static_mpc": null
+      },
+      "target_hold_losses": [
+        28.412905,
+        113.647504,
+        109.813835,
+        65.012865
+      ],
+      "target_oracle_losses": [
+        3.597374,
+        83.643248,
+        25.471183,
+        52.303205
+      ],
+      "target_hold_losses_n1": [
+        28.412905,
+        113.647504,
+        111.437826,
+        64.106483
+      ],
+      "target_oracle_losses_n1": [
+        3.512122,
+        83.733225,
+        26.384899,
+        53.234707
+      ],
+      "tau_floor_n1": 2.740753,
+      "physical_metrics": {
+        "hold": {
+          "delta_1_to_48": 0.0,
+          "amp_ratio_48_vs_1": 0.0,
+          "cos_a0": 1.0
+        },
+        "oracle": {
+          "delta_1_to_48": 0.0,
+          "amp_ratio_48_vs_1": 0.8625,
+          "cos_a0": 0.6306
+        },
+        "omniplan": {
+          "delta_1_to_48": -28.0056,
+          "amp_ratio_48_vs_1": 0.4392,
+          "cos_a0": 0.2259
+        },
+        "static_mpc": {
+          "delta_1_to_48": null,
+          "amp_ratio_48_vs_1": null,
+          "cos_a0": null
+        }
+      },
+      "paired_P_subset": {
+        "omniplan": {
+          "n_cases": 4,
+          "bench_score": 58.9569,
+          "score_n1": 80.848,
+          "delta_1_to_48": -21.8911,
+          "safe_pct": 100.0,
+          "loop0_safe_pct": 100.0,
+          "companions_safe_pct": 100.0,
+          "amp_ratio_48_vs_1": 0.7302,
+          "cos_a0": 0.5839
+        },
+        "static_mpc": {
+          "n_cases": 4,
+          "bench_score": 89.4902,
+          "score_n1": 90.7465,
+          "delta_1_to_48": -1.2563,
+          "safe_pct": 100.0,
+          "loop0_safe_pct": 100.0,
+          "companions_safe_pct": 100.0,
+          "amp_ratio_48_vs_1": 0.9838,
+          "cos_a0": 0.8425
+        },
+        "oracle": {
+          "n_cases": 4,
+          "bench_score": 100.0,
+          "score_n1": 100.0,
+          "delta_1_to_48": 0.0,
+          "safe_pct": 100.0,
+          "loop0_safe_pct": 100.0,
+          "companions_safe_pct": 100.0,
+          "amp_ratio_48_vs_1": 0.8625,
+          "cos_a0": 0.6306
+        }
+      },
+      "regimes": {
+        "omniplan": {
+          "P": {
+            "n_targets": 4,
+            "score_n1": 80.848,
+            "score_n48": 58.9569,
+            "delta_1_to_48": -21.8911,
+            "safe_pct": 100.0,
+            "loop0_safe_pct": 100.0,
+            "companions_safe_pct": 100.0,
+            "amp_ratio_48_vs_1": 0.7302,
+            "cos_a0": 0.5839,
+            "per_target_loss_n1": [
+              3.720892,
+              83.362607,
+              40.014806,
+              59.864673
+            ],
+            "per_target_loss_n48": [
+              7.298056,
+              83.497861,
+              63.540637,
+              65.598893
+            ],
+            "per_target_score_n1": [
+              99.1616,
+              101.2389,
+              83.9748,
+              39.0167
+            ],
+            "per_target_score_n48": [
+              85.0872,
+              100.4846,
+              54.8633,
+              -4.6076
+            ]
+          },
+          "U1": {
+            "n_targets": 4,
+            "score_n1": 77.1972,
+            "score_n48": 34.5251,
+            "delta_1_to_48": -42.6721,
+            "safe_pct": 100.0,
+            "loop0_safe_pct": 100.0,
+            "companions_safe_pct": 100.0,
+            "amp_ratio_48_vs_1": 0.5181,
+            "cos_a0": 0.0834,
+            "per_target_loss_n1": [
+              3.835033,
+              83.5189,
+              40.746574,
+              61.252144
+            ],
+            "per_target_loss_n48": [
+              19.311403,
+              83.097739,
+              125.145607,
+              62.777719
+            ],
+            "per_target_score_n1": [
+              98.7032,
+              100.7165,
+              83.1144,
+              26.2546
+            ],
+            "per_target_score_n48": [
+              36.6766,
+              101.8181,
+              -17.9803,
+              17.5862
+            ]
+          },
+          "U2": {
+            "n_targets": 4,
+            "score_n1": 35.747,
+            "score_n48": 16.2933,
+            "delta_1_to_48": -19.4537,
+            "safe_pct": 100.0,
+            "loop0_safe_pct": 100.0,
+            "companions_safe_pct": 100.0,
+            "amp_ratio_48_vs_1": 0.0695,
+            "cos_a0": 0.0106,
+            "per_target_loss_n1": [
+              4.312467,
+              86.158524,
+              118.084489,
+              68.442052
+            ],
+            "per_target_loss_n48": [
+              28.412905,
+              92.830578,
+              110.670552,
+              65.418553
+            ],
+            "per_target_score_n1": [
+              96.7859,
+              91.8925,
+              -7.7989,
+              -37.8914
+            ],
+            "per_target_score_n48": [
+              -0.0,
+              69.3799,
+              -1.0157,
+              -3.1909
+            ]
+          }
+        },
+        "static_mpc": {
+          "P": {
+            "n_targets": 4,
+            "score_n1": 90.7465,
+            "score_n48": 89.4902,
+            "delta_1_to_48": -1.2563,
+            "safe_pct": 100.0,
+            "loop0_safe_pct": 100.0,
+            "companions_safe_pct": 100.0,
+            "amp_ratio_48_vs_1": 0.9838,
+            "cos_a0": 0.8425,
+            "per_target_loss_n1": [
+              3.454221,
+              83.577525,
+              26.912533,
+              57.273217
+            ],
+            "per_target_loss_n48": [
+              3.452336,
+              83.577525,
+              26.173312,
+              57.64255
+            ],
+            "per_target_score_n1": [
+              100.2325,
+              100.5205,
+              99.3796,
+              62.8533
+            ],
+            "per_target_score_n48": [
+              100.5845,
+              100.219,
+              99.1675,
+              57.9899
+            ]
+          },
+          "U1": {
+            "n_targets": 4,
+            "score_n1": null,
+            "score_n48": null,
+            "delta_1_to_48": null,
+            "safe_pct": null,
+            "loop0_safe_pct": null,
+            "companions_safe_pct": null,
+            "amp_ratio_48_vs_1": null,
+            "cos_a0": null,
+            "note": "Regime U1 hides pairing/sign (Static-model MPC requires known plant model)."
+          },
+          "U2": {
+            "n_targets": 4,
+            "score_n1": null,
+            "score_n48": null,
+            "delta_1_to_48": null,
+            "safe_pct": null,
+            "loop0_safe_pct": null,
+            "companions_safe_pct": null,
+            "amp_ratio_48_vs_1": null,
+            "cos_a0": null,
+            "note": "Regime U2 hides pairing/sign (Static-model MPC requires known plant model)."
+          }
+        }
+      },
+      "loop0_safe_pct": {
+        "hold": 100.0,
+        "oracle": 100.0,
+        "omniplan": 100.0,
+        "static_mpc": null
+      },
+      "companions_safe_pct": {
+        "hold": 100.0,
+        "oracle": 100.0,
+        "omniplan": 100.0,
+        "static_mpc": null
+      }
+    },
+    "invariance-adaptation": {
+      "track": "invariance-adaptation",
+      "label": "Invariance & adaptation (20)",
+      "n_units": 20,
+      "steps": 256,
+      "units": "physical",
+      "batch_sha256": "d7b045c427dcbc31796a075dfba56133306fbaaaa2b5507161b34e3cdd448542",
+      "seed_range": [
+        880400,
+        880443
+      ],
+      "tau_floor": 0.844693,
+      "hold_losses": [
+        7.70179,
+        45.868879,
+        13.4548,
+        28.827304,
+        7.70179,
+        45.868879,
+        13.4548,
+        28.827304,
+        7.70179,
+        45.868879,
+        13.4548,
+        28.827304,
+        2.012984,
+        150.632567,
+        7.690401,
+        1.990164,
+        24.029247,
+        1.908926,
+        38.013598,
+        3.453734
+      ],
+      "oracle_losses": [
+        2.235074,
+        14.091067,
+        5.007866,
+        1.046093,
+        2.235074,
+        14.091067,
+        5.007866,
+        1.046093,
+        2.235074,
+        14.091067,
+        5.007866,
+        1.046093,
+        0.048943,
+        9.578072,
+        5.529487,
+        0.27295,
+        2.365815,
+        0.256628,
+        1.471899,
+        2.139949
+      ],
+      "oracle_raw_losses": [
+        2.235074,
+        14.091067,
+        5.007866,
+        1.046093,
+        2.235074,
+        14.091067,
+        5.007866,
+        1.046093,
+        2.235074,
+        14.091067,
+        5.007866,
+        1.046093,
+        0.048943,
+        9.578072,
+        5.529487,
+        0.27295,
+        2.365815,
+        0.256628,
+        1.471899,
+        2.139949
+      ],
+      "omniplan_losses": [
+        2.372917,
+        21.879389,
+        10.617412,
+        1.925597,
+        2.509326,
+        27.393307,
+        10.010134,
+        2.412673,
+        2.477753,
+        22.072671,
+        11.714927,
+        1.763682,
+        0.343728,
+        7.107405,
+        41.785198,
+        0.591679,
+        0.433306,
+        4.408805,
+        11.006236,
+        0.143726
+      ],
+      "static_mpc_losses": [
+        2.236485,
+        15.014828,
+        12.359068,
+        4.448015,
+        2.236485,
+        15.014827,
+        12.359079,
+        4.448016,
+        3.019331,
+        63.115462,
+        50.683952,
+        45.728265,
+        0.068759,
+        8.576389,
+        5.816232,
+        0.232798,
+        0.710983,
+        0.352307,
+        14.411188,
+        0.23789
+      ],
+      "scores": {
+        "hold": 0.0,
+        "oracle": 100.0,
+        "omniplan": 63.0551,
+        "static_mpc": 62.6339
+      },
+      "safe_pct": {
+        "hold": 100.0,
+        "oracle": 100.0,
+        "omniplan": 100.0,
+        "static_mpc": 100.0
+      },
+      "oracle_probe_b_dc_early": {
+        "real_slower_valve": [
+          [
+            [
+              0.0,
+              0.0,
+              -0.023909
+            ],
+            [
+              0.0,
+              -0.0,
+              -0.038502
+            ],
+            [
+              0.0,
+              0.0,
+              -0.050554
+            ],
+            [
+              0.0,
+              0.0,
+              -0.058212
+            ],
+            [
+              0.0,
+              -0.009929,
+              -0.069882
+            ],
+            [
+              0.0,
+              -0.023802,
+              -0.062621
+            ],
+            [
+              0.0,
+              -0.036505,
+              -0.027758
+            ],
+            [
+              0.0,
+              -0.038527,
+              -0.01597
+            ],
+            [
+              0.0,
+              -0.039922,
+              0.017424
+            ],
+            [
+              0.0,
+              -0.038205,
+              0.017529
+            ],
+            [
+              0.0,
+              -0.033378,
+              0.031792
+            ],
+            [
+              0.0,
+              -0.032844,
+              0.026753
+            ],
+            [
+              0.0,
+              -0.02806,
+              -0.005736
+            ],
+            [
+              0.0,
+              -0.022962,
+              -0.004944
+            ],
+            [
+              0.0,
+              -0.005136,
+              -0.007205
+            ],
+            [
+              0.0,
+              0.00632,
+              -0.005771
+            ],
+            [
+              0.0,
+              0.020149,
+              -0.004016
+            ],
+            [
+              0.0,
+              0.02013,
+              -0.003073
+            ],
+            [
+              0.0,
+              0.023907,
+              0.000284
+            ],
+            [
+              0.0,
+              0.019446,
+              0.000316
+            ],
+            [
+              0.0,
+              0.009141,
+              0.002843
+            ],
+            [
+              0.0,
+              0.007269,
+              0.002244
+            ],
+            [
+              0.0,
+              -0.011164,
+              0.002925
+            ],
+            [
+              0.0,
+              -0.007106,
+              0.002228
+            ],
+            [
+              0.0,
+              -0.022997,
+              0.001397
+            ],
+            [
+              0.0,
+              -0.014542,
+              0.001003
+            ],
+            [
+              0.0,
+              -0.020076,
+              -0.00028
+            ],
+            [
+              0.0,
+              -0.011708,
+              -0.000287
+            ],
+            [
+              0.0,
+              0.004742,
+              -0.001365
+            ],
+            [
+              0.0,
+              0.006143,
+              -0.001098
+            ],
+            [
+              0.0,
+              0.01259,
+              -0.001188
+            ],
+            [
+              0.0,
+              0.010337,
+              -0.00092
+            ]
+          ],
+          [
+            [
+              -0.0,
+              0.0,
+              -0.0
+            ],
+            [
+              0.0,
+              0.0,
+              -0.0
+            ],
+            [
+              -0.0,
+              -0.096821,
+              -0.0
+            ],
+            [
+              0.0,
+              -0.154122,
+              0.027868
+            ],
+            [
+              -0.002592,
+              -0.188145,
+              0.048385
+            ],
+            [
+              -0.018438,
+              -0.192206,
+              0.062155
+            ],
+            [
+              -0.010528,
+              -0.194918,
+              0.084287
+            ],
+            [
+              -0.033249,
+              -0.052538,
+              0.060668
+            ],
+            [
+              -0.046019,
+              0.102801,
+              0.050673
+            ],
+            [
+              -0.059056,
+              0.115973,
+              0.029972
+            ],
+            [
+              -0.061236,
+              0.140927,
+              -0.006585
+            ],
+            [
+              -0.071716,
+              0.14406,
+              -0.031712
+            ],
+            [
+              -0.069282,
+              0.145781,
+              -0.051741
+            ],
+            [
+              -0.068064,
+              0.141242,
+              -0.047208
+            ],
+            [
+              -0.060915,
+              0.13174,
+              -0.043359
+            ],
+            [
+              -0.023902,
+              0.100865,
+              -0.042861
+            ],
+            [
+              0.00568,
+              0.057172,
+              -0.04209
+            ],
+            [
+              0.032461,
+              0.002708,
+              -0.042353
+            ],
+            [
+              0.046745,
+              -0.060552,
+              -0.016083
+            ],
+            [
+              0.049545,
+              -0.066973,
+              0.005067
+            ],
+            [
+              0.050659,
+              -0.096898,
+              0.042243
+            ],
+            [
+              0.050673,
+              -0.098445,
+              0.043535
+            ],
+            [
+              0.049361,
+              -0.0959,
+              0.043129
+            ],
+            [
+              0.048368,
+              -0.090166,
+              0.043851
+            ],
+            [
+              0.045767,
+              -0.053168,
+              0.044144
+            ],
+            [
+              0.045078,
+              -0.056735,
+              0.043987
+            ],
+            [
+              0.040092,
+              -0.001046,
+              0.026433
+            ],
+            [
+              0.04071,
+              -0.021513,
+              0.005073
+            ],
+            [
+              -0.057375,
+              0.083793,
+              -0.045031
+            ],
+            [
+              -0.051343,
+              0.07292,
+              -0.044497
+            ],
+            [
+              -0.049517,
+              0.061414,
+              -0.044328
+            ],
+            [
+              -0.045368,
+              0.05886,
+              -0.043824
+            ]
+          ],
+          [
+            [
+              0.029745,
+              0.0,
+              -0.039334
+            ],
+            [
+              0.02617,
+              0.0,
+              -0.040529
+            ],
+            [
+              0.027229,
+              0.0,
+              -0.044352
+            ],
+            [
+              0.023663,
+              0.0,
+              -0.044791
+            ],
+            [
+              0.019513,
+              0.0,
+              -0.039899
+            ],
+            [
+              0.016238,
+              0.0,
+              -0.037661
+            ],
+            [
+              0.009844,
+              0.0,
+              -0.030456
+            ],
+            [
+              0.006992,
+              0.0,
+              -0.02829
+            ],
+            [
+              0.001536,
+              0.0,
+              -0.017992
+            ],
+            [
+              -0.000963,
+              0.0,
+              -0.01601
+            ],
+            [
+              -0.004907,
+              0.0,
+              -0.006885
+            ],
+            [
+              -0.007034,
+              0.0,
+              -0.005152
+            ],
+            [
+              0.018207,
+              0.0,
+              -0.022387
+            ],
+            [
+              0.014093,
+              0.0,
+              -0.020079
+            ],
+            [
+              0.015246,
+              0.0,
+              -0.015918
+            ],
+            [
+              0.011177,
+              0.0,
+              -0.013688
+            ],
+            [
+              0.009798,
+              0.0,
+              -0.009843
+            ],
+            [
+              0.005933,
+              0.0,
+              -0.007656
+            ],
+            [
+              0.0033,
+              0.0,
+              -0.003891
+            ],
+            [
+              -0.000234,
+              0.0,
+              -0.001755
+            ],
+            [
+              -0.002688,
+              0.0,
+              0.001596
+            ],
+            [
+              -0.005845,
+              0.0,
+              0.003667
+            ],
+            [
+              -0.007161,
+              0.0,
+              0.00621
+            ],
+            [
+              -0.009956,
+              0.0,
+              0.008209
+            ],
+            [
+              -0.00976,
+              0.0,
+              0.009685
+            ],
+            [
+              -0.012247,
+              0.0,
+              0.011612
+            ],
+            [
+              -0.010618,
+              0.0,
+              0.011933
+            ],
+            [
+              -0.01286,
+              0.0,
+              0.013795
+            ],
+            [
+              0.009922,
+              0.0,
+              -0.011835
+            ],
+            [
+              0.006103,
+              0.0,
+              -0.009743
+            ],
+            [
+              0.009674,
+              0.0,
+              -0.010911
+            ],
+            [
+              0.005964,
+              0.0,
+              -0.008841
+            ]
+          ],
+          [
+            [
+              -0.006465,
+              0.0,
+              -0.012903
+            ],
+            [
+              -0.035963,
+              -0.011852,
+              -0.088127
+            ],
+            [
+              -0.04632,
+              -0.069579,
+              -0.088156
+            ],
+            [
+              -0.069439,
+              -0.111559,
+              -0.09403
+            ],
+            [
+              -0.077912,
+              -0.104502,
+              -0.087779
+            ],
+            [
+              -0.092403,
+              -0.069668,
+              0.008134
+            ],
+            [
+              -0.062942,
+              -0.046445,
+              0.003066
+            ],
+            [
+              -0.036546,
+              -0.030964,
+              0.033895
+            ],
+            [
+              0.004882,
+              -0.020642,
+              0.059424
+            ],
+            [
+              0.022639,
+              -0.021291,
+              0.073153
+            ],
+            [
+              0.065595,
+              -0.019071,
+              0.090051
+            ],
+            [
+              0.06677,
+              -0.02866,
+              0.098046
+            ],
+            [
+              0.083098,
+              0.070248,
+              0.098046
+            ],
+            [
+              0.082649,
+              0.083926,
+              0.101115
+            ],
+            [
+              0.085831,
+              0.091323,
+              0.108701
+            ],
+            [
+              0.060268,
+              0.088747,
+              0.112123
+            ],
+            [
+              0.042551,
+              0.096845,
+              0.083055
+            ],
+            [
+              0.022032,
+              0.095615,
+              0.069025
+            ],
+            [
+              -0.004682,
+              0.102641,
+              0.053244
+            ],
+            [
+              -0.017732,
+              0.09773,
+              9.2e-05
+            ],
+            [
+              -0.050233,
+              0.06964,
+              -0.054096
+            ],
+            [
+              -0.052986,
+              0.051653,
+              -0.068061
+            ],
+            [
+              -0.079486,
+              0.014024,
+              -0.078571
+            ],
+            [
+              -0.071182,
+              0.002289,
+              -0.074484
+            ],
+            [
+              -0.079036,
+              -0.035606,
+              -0.083654
+            ],
+            [
+              -0.064897,
+              -0.038599,
+              -0.079299
+            ],
+            [
+              -0.056,
+              -0.067375,
+              -0.087403
+            ],
+            [
+              -0.041166,
+              -0.062119,
+              -0.082929
+            ],
+            [
+              0.077599,
+              -0.120023,
+              0.084434
+            ],
+            [
+              0.081356,
+              -0.118366,
+              0.099406
+            ],
+            [
+              0.08417,
+              -0.116818,
+              0.099542
+            ],
+            [
+              0.087175,
+              -0.115513,
+              0.110674
+            ]
+          ]
+        ],
+        "real_inner_lag": [
+          [
+            [
+              0.0,
+              0.0,
+              -0.006397
+            ],
+            [
+              0.0,
+              0.002333,
+              -0.001119
+            ],
+            [
+              0.0,
+              0.0236,
+              -0.000959
+            ],
+            [
+              0.0,
+              0.035277,
+              0.011627
+            ],
+            [
+              0.0,
+              0.031684,
+              0.03346
+            ],
+            [
+              0.0,
+              -0.008092,
+              0.014571
+            ],
+            [
+              0.0,
+              -0.039566,
+              -0.030043
+            ],
+            [
+              0.0,
+              -0.02109,
+              -0.021549
+            ],
+            [
+              0.0,
+              -0.058852,
+              -0.056971
+            ],
+            [
+              0.0,
+              -0.017692,
+              -0.027411
+            ],
+            [
+              0.0,
+              -0.012231,
+              -0.025148
+            ],
+            [
+              0.0,
+              0.016139,
+              -0.004109
+            ],
+            [
+              0.0,
+              0.057802,
+              0.078415
+            ],
+            [
+              0.0,
+              0.02072,
+              0.036287
+            ],
+            [
+              0.0,
+              0.055667,
+              0.055088
+            ],
+            [
+              0.0,
+              0.0136,
+              0.025365
+            ],
+            [
+              0.0,
+              -0.002313,
+              0.021511
+            ],
+            [
+              0.0,
+              -0.029779,
+              -0.002903
+            ],
+            [
+              0.0,
+              -0.060691,
+              -0.061888
+            ],
+            [
+              0.0,
+              -0.02183,
+              -0.032402
+            ],
+            [
+              0.0,
+              -0.060812,
+              -0.066087
+            ],
+            [
+              0.0,
+              -0.012124,
+              -0.028843
+            ],
+            [
+              0.0,
+              -0.0091,
+              -0.023586
+            ],
+            [
+              0.0,
+              0.019663,
+              -0.002632
+            ],
+            [
+              0.0,
+              0.058542,
+              0.044534
+            ],
+            [
+              0.0,
+              0.02795,
+              0.030089
+            ],
+            [
+              0.0,
+              0.063308,
+              0.086491
+            ],
+            [
+              0.0,
+              0.018905,
+              0.038685
+            ],
+            [
+              0.0,
+              -0.042277,
+              0.002056
+            ],
+            [
+              0.0,
+              -0.054759,
+              -0.023654
+            ],
+            [
+              0.0,
+              -0.06475,
+              -0.078033
+            ],
+            [
+              0.0,
+              -0.028681,
+              -0.0419
+            ]
+          ],
+          [
+            [
+              -0.000471,
+              -0.002389,
+              -0.002582
+            ],
+            [
+              -0.00016,
+              -0.002039,
+              -0.002311
+            ],
+            [
+              0.003963,
+              -0.004218,
+              -0.002482
+            ],
+            [
+              0.004189,
+              -0.004008,
+              -0.002296
+            ],
+            [
+              0.003262,
+              -0.004339,
+              -0.001796
+            ],
+            [
+              0.003154,
+              -0.003706,
+              -0.00155
+            ],
+            [
+              0.00172,
+              -0.001909,
+              -0.000234
+            ],
+            [
+              0.000659,
+              -0.00132,
+              -8.3e-05
+            ],
+            [
+              -0.003432,
+              -0.000722,
+              0.001699
+            ],
+            [
+              -0.004129,
+              -0.000217,
+              0.001663
+            ],
+            [
+              -0.007264,
+              0.001514,
+              0.002323
+            ],
+            [
+              -0.006954,
+              0.001817,
+              0.00224
+            ],
+            [
+              -0.001704,
+              0.006058,
+              0.002024
+            ],
+            [
+              -0.000975,
+              0.00551,
+              0.002266
+            ],
+            [
+              0.002259,
+              0.009119,
+              0.001971
+            ],
+            [
+              0.002318,
+              0.008278,
+              0.002259
+            ],
+            [
+              0.00355,
+              0.004654,
+              0.001794
+            ],
+            [
+              0.003238,
+              0.004072,
+              0.001995
+            ],
+            [
+              0.004111,
+              0.003386,
+              0.001455
+            ],
+            [
+              0.003496,
+              0.002909,
+              0.00161
+            ],
+            [
+              0.005072,
+              0.000129,
+              0.0011
+            ],
+            [
+              0.004125,
+              -6.8e-05,
+              0.001103
+            ],
+            [
+              0.002165,
+              -0.002635,
+              0.000415
+            ],
+            [
+              0.00148,
+              -0.002617,
+              0.000384
+            ],
+            [
+              -0.000411,
+              -0.002038,
+              -3.6e-05
+            ],
+            [
+              -0.000763,
+              -0.002013,
+              -5e-05
+            ],
+            [
+              -0.000999,
+              -0.00147,
+              -0.000274
+            ],
+            [
+              -0.001195,
+              -0.001426,
+              -0.000326
+            ],
+            [
+              -0.015084,
+              -0.003124,
+              -0.000877
+            ],
+            [
+              -0.011155,
+              -0.002845,
+              -0.000712
+            ],
+            [
+              -0.012007,
+              -0.003424,
+              -0.00079
+            ],
+            [
+              -0.00813,
+              -0.003029,
+              -0.000735
+            ]
+          ],
+          [
+            [
+              0.0,
+              -0.001589,
+              0.0
+            ],
+            [
+              0.0,
+              -0.001402,
+              0.0
+            ],
+            [
+              0.0,
+              -0.01237,
+              0.0
+            ],
+            [
+              0.0,
+              -0.010981,
+              0.0
+            ],
+            [
+              0.0,
+              -0.006889,
+              0.0
+            ],
+            [
+              0.0,
+              -0.006496,
+              0.0
+            ],
+            [
+              0.0,
+              -0.001552,
+              0.003112
+            ],
+            [
+              0.0,
+              -0.00113,
+              -0.00128
+            ],
+            [
+              0.0,
+              0.003127,
+              0.007419
+            ],
+            [
+              0.0,
+              0.003414,
+              0.009361
+            ],
+            [
+              0.0,
+              0.005097,
+              0.00945
+            ],
+            [
+              0.0,
+              0.005194,
+              0.013331
+            ],
+            [
+              0.0,
+              0.019774,
+              -0.017283
+            ],
+            [
+              0.0,
+              -0.031493,
+              -0.016056
+            ],
+            [
+              0.0,
+              0.033699,
+              -0.021328
+            ],
+            [
+              0.0,
+              -0.040472,
+              -0.019604
+            ],
+            [
+              0.0,
+              0.039787,
+              -0.016874
+            ],
+            [
+              0.0,
+              -0.041424,
+              -0.015122
+            ],
+            [
+              0.0,
+              0.043415,
+              -0.01038
+            ],
+            [
+              0.0,
+              -0.036693,
+              -0.008798
+            ],
+            [
+              0.0,
+              0.03939,
+              -0.003836
+            ],
+            [
+              0.0,
+              -0.029592,
+              -0.002528
+            ],
+            [
+              0.0,
+              0.0372,
+              0.000168
+            ],
+            [
+              0.0,
+              -0.023062,
+              0.001311
+            ],
+            [
+              0.0,
+              0.029377,
+              0.003444
+            ],
+            [
+              0.0,
+              -0.015721,
+              0.004365
+            ],
+            [
+              0.0,
+              0.020632,
+              0.00559
+            ],
+            [
+              0.0,
+              -0.005917,
+              0.006297
+            ],
+            [
+              0.0,
+              0.003895,
+              0.01711
+            ],
+            [
+              0.0,
+              0.002984,
+              0.01656
+            ],
+            [
+              0.0,
+              0.002019,
+              0.013503
+            ],
+            [
+              0.0,
+              0.001271,
+              0.013005
+            ]
+          ],
+          [
+            [
+              0.0,
+              0.0,
+              -0.005526
+            ],
+            [
+              0.0,
+              0.0,
+              -0.007681
+            ],
+            [
+              0.012594,
+              0.0,
+              -0.042166
+            ],
+            [
+              0.011467,
+              0.0,
+              -0.015862
+            ],
+            [
+              -0.002275,
+              0.0,
+              0.006964
+            ],
+            [
+              -0.006311,
+              0.0,
+              0.014933
+            ],
+            [
+              -0.026102,
+              0.0,
+              0.073549
+            ],
+            [
+              -0.018177,
+              0.0,
+              0.038206
+            ],
+            [
+              -0.02033,
+              0.0,
+              0.039734
+            ],
+            [
+              0.00292,
+              0.0,
+              0.004224
+            ],
+            [
+              0.01994,
+              0.0,
+              -0.053356
+            ],
+            [
+              0.021421,
+              0.0,
+              -0.028997
+            ],
+            [
+              0.028572,
+              0.0,
+              -0.065696
+            ],
+            [
+              -0.007983,
+              0.0,
+              -0.008697
+            ],
+            [
+              -0.020019,
+              0.0,
+              0.018162
+            ],
+            [
+              -0.018761,
+              0.0,
+              0.023098
+            ],
+            [
+              -0.027308,
+              0.0,
+              0.064605
+            ],
+            [
+              -0.008893,
+              0.0,
+              0.023938
+            ],
+            [
+              0.009561,
+              0.0,
+              0.00454
+            ],
+            [
+              0.015743,
+              0.0,
+              -0.008047
+            ],
+            [
+              0.026829,
+              0.0,
+              -0.08656
+            ],
+            [
+              0.027892,
+              0.0,
+              -0.035182
+            ],
+            [
+              0.028383,
+              0.0,
+              -0.072084
+            ],
+            [
+              0.008864,
+              0.0,
+              -0.005365
+            ],
+            [
+              -0.023942,
+              0.0,
+              0.036963
+            ],
+            [
+              -0.018156,
+              0.0,
+              0.035718
+            ],
+            [
+              -0.025041,
+              0.0,
+              0.095549
+            ],
+            [
+              -0.023344,
+              0.0,
+              0.076283
+            ],
+            [
+              0.019576,
+              0.0,
+              -0.033077
+            ],
+            [
+              0.022035,
+              0.0,
+              -0.044833
+            ],
+            [
+              0.029933,
+              0.0,
+              -0.089222
+            ],
+            [
+              0.027193,
+              0.0,
+              -0.075492
+            ]
+          ]
+        ]
+      },
+      "physical_metrics": {
+        "hold": {
+          "invariance_rel_du_pct_mean": 0.0,
+          "invariance_rel_du_pct": {
+            "unit_affine": 0.0,
+            "display_span_4x": 0.0,
+            "slew_nom_5x": 0.0
+          },
+          "adaptation_sign_pct_mean": 0.0,
+          "adaptation_sign_pct": {
+            "real_slower_valve": 0.0,
+            "real_inner_lag": 0.0
+          }
+        },
+        "oracle": {
+          "invariance_rel_du_pct_mean": 0.0,
+          "invariance_rel_du_pct": {
+            "unit_affine": 0.0,
+            "display_span_4x": 0.0,
+            "slew_nom_5x": 0.0
+          },
+          "adaptation_sign_pct_mean": 100.0,
+          "adaptation_sign_pct": {
+            "real_slower_valve": 100.0,
+            "real_inner_lag": 100.0
+          }
+        },
+        "omniplan": {
+          "invariance_rel_du_pct_mean": 79.9892,
+          "invariance_rel_du_pct": {
+            "unit_affine": 31.3971,
+            "display_span_4x": 72.5615,
+            "slew_nom_5x": 136.0091
+          },
+          "adaptation_sign_pct_mean": 52.48,
+          "adaptation_sign_pct": {
+            "real_slower_valve": 56.21,
+            "real_inner_lag": 48.75
+          }
+        },
+        "static_mpc": {
+          "invariance_rel_du_pct_mean": 323.2662,
+          "invariance_rel_du_pct": {
+            "unit_affine": 0.001,
+            "display_span_4x": 0.0,
+            "slew_nom_5x": 969.7975
+          },
+          "adaptation_sign_pct_mean": 50.91,
+          "adaptation_sign_pct": {
+            "real_slower_valve": 58.82,
+            "real_inner_lag": 43.01
+          }
+        }
+      },
+      "probe_a": {
+        "omniplan": {
+          "baseline": {
+            "bench_score": 75.8285,
+            "safe_pct": 100.0,
+            "mean_loss": 9.1326,
+            "score_drift": 0.0,
+            "du_phys_rel_diff_pct": 0.0
+          },
+          "unit_affine": {
+            "bench_score": 75.8487,
+            "safe_pct": 100.0,
+            "mean_loss": 9.1988,
+            "score_drift": 0.0202,
+            "du_phys_rel_diff_pct": 31.3971
+          },
+          "display_span_4x": {
+            "bench_score": 72.246,
+            "safe_pct": 100.0,
+            "mean_loss": 10.5814,
+            "score_drift": -3.5825,
+            "du_phys_rel_diff_pct": 72.5615
+          },
+          "slew_nom_5x": {
+            "bench_score": 72.1146,
+            "safe_pct": 100.0,
+            "mean_loss": 9.5073,
+            "score_drift": -3.7139,
+            "du_phys_rel_diff_pct": 136.0091
+          }
+        },
+        "static_mpc": {
+          "baseline": {
+            "bench_score": 74.4484,
+            "safe_pct": 100.0,
+            "mean_loss": 8.5146,
+            "score_drift": 0.0,
+            "du_phys_rel_diff_pct": 0.0
+          },
+          "unit_affine": {
+            "bench_score": 74.4485,
+            "safe_pct": 100.0,
+            "mean_loss": 8.5146,
+            "score_drift": 0.0001,
+            "du_phys_rel_diff_pct": 0.001
+          },
+          "display_span_4x": {
+            "bench_score": 74.4484,
+            "safe_pct": 100.0,
+            "mean_loss": 8.5146,
+            "score_drift": 0.0,
+            "du_phys_rel_diff_pct": 0.0
+          },
+          "slew_nom_5x": {
+            "bench_score": -29.5295,
+            "safe_pct": 100.0,
+            "mean_loss": 40.6368,
+            "score_drift": -103.9779,
+            "du_phys_rel_diff_pct": 969.7975
+          }
+        },
+        "oracle": {
+          "baseline": {
+            "bench_score": 100.0,
+            "safe_pct": 100.0,
+            "mean_loss": 5.595,
+            "score_drift": 0.0,
+            "du_phys_rel_diff_pct": 0.0
+          },
+          "unit_affine": {
+            "bench_score": 100.0,
+            "safe_pct": 100.0,
+            "mean_loss": 5.595,
+            "score_drift": 0.0,
+            "du_phys_rel_diff_pct": 0.0
+          },
+          "display_span_4x": {
+            "bench_score": 100.0,
+            "safe_pct": 100.0,
+            "mean_loss": 5.595,
+            "score_drift": 0.0,
+            "du_phys_rel_diff_pct": 0.0
+          },
+          "slew_nom_5x": {
+            "bench_score": 100.0,
+            "safe_pct": 100.0,
+            "mean_loss": 5.595,
+            "score_drift": 0.0,
+            "du_phys_rel_diff_pct": 0.0
+          }
+        }
+      },
+      "probe_b": {
+        "omniplan": {
+          "real_slower_valve": {
+            "bench_score": 42.0454,
+            "safe_pct": 100.0,
+            "mean_loss": 12.457,
+            "adaptation_sign_pct": 56.21,
+            "adaptation_amp_ratio": 0.3486,
+            "adaptation_du_phys_early": 0.012221,
+            "oracle_adaptation_du_phys_early": 0.035062
+          },
+          "real_inner_lag": {
+            "bench_score": 53.0206,
+            "safe_pct": 100.0,
+            "mean_loss": 3.998,
+            "adaptation_sign_pct": 48.75,
+            "adaptation_amp_ratio": 0.08,
+            "adaptation_du_phys_early": 0.001016,
+            "oracle_adaptation_du_phys_early": 0.012697
+          }
+        },
+        "static_mpc": {
+          "real_slower_valve": {
+            "bench_score": 97.1925,
+            "safe_pct": 100.0,
+            "mean_loss": 3.6735,
+            "adaptation_sign_pct": 58.82,
+            "adaptation_amp_ratio": 0.1963,
+            "adaptation_du_phys_early": 0.006883,
+            "oracle_adaptation_du_phys_early": 0.035062
+          },
+          "real_inner_lag": {
+            "bench_score": 96.6096,
+            "safe_pct": 100.0,
+            "mean_loss": 3.9281,
+            "adaptation_sign_pct": 43.01,
+            "adaptation_amp_ratio": 0.0752,
+            "adaptation_du_phys_early": 0.000955,
+            "oracle_adaptation_du_phys_early": 0.012697
+          }
+        },
+        "oracle": {
+          "real_slower_valve": {
+            "bench_score": 100.0,
+            "safe_pct": 100.0,
+            "mean_loss": 3.8574,
+            "adaptation_sign_pct": 100.0,
+            "adaptation_amp_ratio": 1.0,
+            "adaptation_du_phys_early": 0.035062,
+            "oracle_adaptation_du_phys_early": 0.035062
+          },
+          "real_inner_lag": {
+            "bench_score": 100.0,
+            "safe_pct": 100.0,
+            "mean_loss": 1.5586,
+            "adaptation_sign_pct": 100.0,
+            "adaptation_amp_ratio": 1.0,
+            "adaptation_du_phys_early": 0.012697,
+            "oracle_adaptation_du_phys_early": 0.012697
+          }
+        }
+      },
+      "probe_a_score": {
+        "omniplan": 73.4031,
+        "static_mpc": 39.7891,
+        "oracle": 100.0
+      },
+      "probe_b_score": {
+        "omniplan": 47.533,
+        "static_mpc": 96.901,
+        "oracle": 100.0
+      }
+    }
+  },
+  "static_mpc_tracks": {
+    "siso-1x1": {
+      "bench_score": null,
+      "safe_pct": null
+    },
+    "wired-cascade-12x5": {
+      "bench_score": 23.1949,
+      "safe_pct": 100.0
+    },
+    "scale-invariance-n48": {
+      "bench_score": null,
+      "safe_pct": null
+    },
+    "invariance-adaptation": {
+      "bench_score": 62.6339,
+      "safe_pct": 100.0
+    }
+  },
+  "composite_11_track": {
+    "controller": "AIO M.2.30M.OmniPlan",
+    "n_tracks_total": 11,
+    "v1_core_6_mean": 69.84,
+    "v1_core_6_mpc_mean": 77.11,
+    "v2_new_4_mean": 40.51,
+    "v2_new_5_mean": 42.43,
+    "v2_overall_11_mean": 57.38,
+    "mpc_comparable_tracks": [
+      "mech-industrial",
+      "synth-12x5",
+      "shift-12x5",
+      "synth-24x10",
+      "fault-12x5",
+      "synth-48x20",
+      "wired-cascade-12x5",
+      "invariance-adaptation"
+    ],
+    "mpc_comparable_count": 8,
+    "mpc_comparable_mean": 68.56,
+    "aio_on_mpc_comparable_mean": 61.05,
+    "mean_safe_pct": 100.0,
+    "mpc_comparable_safe_pct": 100.0,
+    "tracks": {
+      "mech-industrial": {
+        "track": "mech-industrial",
+        "label": "Industrial plants (6)",
+        "era": "v1_archived",
+        "n_units": 6,
+        "steps": 720,
+        "score": 93.77,
+        "safe_pct": 100.0,
+        "static_mpc_score": 98.3,
+        "static_mpc_safe_pct": 100.0
+      },
+      "synth-12x5": {
+        "track": "synth-12x5",
+        "label": "Standard 12x5 (64)",
+        "era": "v1_archived",
+        "n_units": 64,
+        "steps": 720,
+        "score": 83.46,
+        "safe_pct": 100.0,
+        "static_mpc_score": 82.69,
+        "static_mpc_safe_pct": 100.0
+      },
+      "shift-12x5": {
+        "track": "shift-12x5",
+        "label": "Permanent drift 12x5 (32)",
+        "era": "v1_archived",
+        "n_units": 32,
+        "steps": 720,
+        "score": 77.71,
+        "safe_pct": 100.0,
+        "static_mpc_score": 61.74,
+        "static_mpc_safe_pct": 100.0
+      },
+      "synth-24x10": {
+        "track": "synth-24x10",
+        "label": "Large 24x10 (32)",
+        "era": "v1_archived",
+        "n_units": 32,
+        "steps": 720,
+        "score": 60.35,
+        "safe_pct": 100.0,
+        "static_mpc_score": 87.48,
+        "static_mpc_safe_pct": 100.0
+      },
+      "fault-12x5": {
+        "track": "fault-12x5",
+        "label": "Concurrent faults 12x5 (32)",
+        "era": "v1_archived",
+        "n_units": 32,
+        "steps": 720,
+        "score": 59.55,
+        "safe_pct": 100.0,
+        "static_mpc_score": 63.68,
+        "static_mpc_safe_pct": 100.0
+      },
+      "synth-48x20": {
+        "track": "synth-48x20",
+        "label": "Plantwide 48x20 (16)",
+        "era": "v1_archived",
+        "n_units": 16,
+        "steps": 720,
+        "score": 44.19,
+        "safe_pct": 100.0,
+        "static_mpc_score": 68.77,
+        "static_mpc_safe_pct": 100.0
+      },
+      "unpaired-12x5": {
+        "track": "unpaired-12x5",
+        "label": "Blind control 12x5 (64)",
+        "era": "v1_archived_now_scored",
+        "n_units": 64,
+        "steps": 720,
+        "score": 50.12,
+        "safe_pct": 100.0,
+        "static_mpc_score": null,
+        "static_mpc_safe_pct": null
+      },
+      "siso-1x1": {
+        "track": "siso-1x1",
+        "label": "Single-loop SISO 1x1 (32)",
+        "era": "v2_locked",
+        "n_units": 32,
+        "steps": 720,
+        "score": 56.08,
+        "safe_pct": 100.0,
+        "static_mpc_score": null,
+        "static_mpc_safe_pct": null
+      },
+      "wired-cascade-12x5": {
+        "track": "wired-cascade-12x5",
+        "label": "Wired cascade 12x5 (16)",
+        "era": "v2_locked",
+        "n_units": 16,
+        "steps": 720,
+        "score": 6.29,
+        "safe_pct": 100.0,
+        "static_mpc_score": 23.19,
+        "static_mpc_safe_pct": 100.0
+      },
+      "scale-invariance-n48": {
+        "track": "scale-invariance-n48",
+        "label": "Scale invariance N=48 (12)",
+        "era": "v2_locked",
+        "n_units": 12,
+        "steps": 384,
+        "score": 36.59,
+        "safe_pct": 100.0,
+        "static_mpc_score": null,
+        "static_mpc_safe_pct": null
+      },
+      "invariance-adaptation": {
+        "track": "invariance-adaptation",
+        "label": "Invariance & adaptation (20)",
+        "era": "v2_locked",
+        "n_units": 20,
+        "steps": 256,
+        "score": 63.06,
+        "safe_pct": 100.0,
+        "static_mpc_score": 62.63,
+        "static_mpc_safe_pct": 100.0
+      }
+    },
+    "archived_raw_only": {
+      "mech-heldout": {
+        "track": "mech-heldout",
+        "label": "Held-out mechanistic plants (14, raw-loss footnote)",
+        "status": "raw_only",
+        "n_units": 14,
+        "steps": 720,
+        "batch_sha256": "1be0373dc9d40e4eb937f509b097128122e4423c0ed056425dd7e1e4f336f3b3",
+        "norm_reason": "Hold baseline trips on 2/14 plants (drum boiler, benzene-toluene column).",
+        "omniplan_mean_loss": 15.0,
+        "omniplan_safe_pct": 100.0,
+        "static_mpc_mean_loss": 2.56,
+        "static_mpc_safe_pct": 100.0,
+        "oracle_mean_loss": 1.44,
+        "oracle_safe_pct": 100.0,
+        "hold_mean_loss": 67.3,
+        "hold_safe_pct": 85.71
+      }
+    }
+  },
+  "elapsed_s": 774.795,
+  "batch_digest_version": "aiogym-bench-v2-batch-canonical-v1"
+}
