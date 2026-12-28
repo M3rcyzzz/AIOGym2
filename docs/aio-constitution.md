@@ -32,9 +32,9 @@ This document codifies the non-negotiable north star, hard red lines, engineerin
    - **按交付给使用者的完整模型包验收**：只准使用因果可见信息，直接控制决策由神经策略产生。接入和输出适配可以换算单位、对齐事件、检查权限、限制动作可达范围和量化，不能另藏一套控制律。违反接口或回放一致性、缺少能力声明、决策在训练中依赖现场不存在的真值时，不得以该规格发布。
    - Interface major version (`aio.control/v1`), model version (`AIO M.<ver>.<params>.<feature>`), and site point-table `revision` are versioned independently; additive optional fields never break existing callers; incompatible changes to physical semantics, requirements, or defaults require bumping the interface major version.
 4. **Zero Cheating & Strict Isolation**:
-   - Model selection uses strictly held-out `dev-val` (`--select-by dev`); never tune or select checkpoints on the frozen 8-track `AIOGym Bench`.
+   - Model selection uses strictly held-out `Pure-DEV v2` / `dev-val` (`--select-by dev`); never tune or select checkpoints on the frozen `AIOGym Bench v1` 8-track archive or official `AIOGym Bench v2` 11-track release suites.
    - Training wear, stiction, drift, disturbance, and fault distributions must span strictly wider/harsher intervals than any exam preset.
-   - Any public weight release requires decisively surpassing the incumbent open weights across all 8 frozen `AIOGym Bench` tracks AND passing a fresh-seed sealed `blind_audit` (external SciPy ODE + unseen extreme MIMO + object-isolation check).
+   - Any public weight release requires decisively surpassing the incumbent open weights across `AIOGym Bench v2` (all 11 scored unified `0–100` tracks + 14 held-out mechanistic scenes, with frozen v1 8-track preserved intact for historical continuity) AND passing a fresh-seed sealed `blind_audit` (external SciPy ODE + unseen extreme MIMO + object-isolation check).
 4. **Black-Box Physics Consistency**:
    - Never differentiate through the simulator; maintain all 7 `hflash.conform()` conformance gates and strict `<1e-5` BF16 rollout/replay parity without relaxing divergence abort gates (`0.045` / `0.0005`).
 5. **Host Safety, Quiet Hours & Local Disk Hygiene**:
@@ -56,7 +56,7 @@ This document codifies the non-negotiable north star, hard red lines, engineerin
      - **Hot-switch on the fly** when upgrading configs on an active G4 VM — never release an acquired G4 VM unnecessarily.
      - **Pre-24h VM Recycle Backup & Seamless Resume (24 小时回收前远端备份铁律)**: Before Colab's 24-hour VM recycle line, always back up resumable training state (`last.pt`) and best deployable weights to persistent remote storage so fresh sessions can `--resume` seamlessly without losing progress, while never accumulating checkpoints on the local machine (per Local Mac Disk Hygiene).
 3. **Acceleration Without Accuracy Loss**: Every speedup must preserve or improve sample quality, numerical parity, and gradient fidelity.
-4. **Honest Go/No-Go Science & Unified 0–100 Reporting**: Report exact data directly on our unified `0–100` benchmark ruler (never raw losses as headline scores; see §4); never publish until decisively beating the incumbent open model without tail regressions.
+4. **Honest Go/No-Go Science & Unified 0–100 Reporting**: Report exact data directly on our unified `0–100` benchmark ruler — `Pure-DEV v2` (9 scored tracks) for daily model selection and `AIOGym Bench v2` (11 scored tracks + 14 held-out mechanistic + sealed `blind_audit`) for public releases (never raw losses as headline scores; see §4); never publish until decisively beating the incumbent open model without tail regressions.
 5. **Unlimited Token Budget & Aggressive Subagent Parallelism Law (无限 Token 额度与高并发 Subagent 铁律)**:
    - The Chief Controller operates with an **unlimited token budget**. Actively and liberally spawn high-reasoning, specialized subagents (parallel engineering swarms, independent diagnostic scientists, code/math auditors, async benchmark evaluators, website maintainers) to dramatically accelerate execution speed and multiply research & engineering output — never artificially throttle subagent concurrency, depth of reasoning, or parallel workstreams to conserve tokens.
    - Maintain strict isolation across parallel subagents: one clean temporary git worktree (`/tmp/wt-*`) per write subagent, zero edits to `/Users/mercy/codebase/AIOGym2`, zero interference with active GPU training jobs, and zero persistent multi-GB files left on the local Mac.
@@ -95,3 +95,33 @@ This document codifies the non-negotiable north star, hard red lines, engineerin
   - **Every granularity**: Applies uniformly to headline totals, per-suite scores, AND individual/mechanistic plant readouts (e.g., report `qtank 98.8 / 100` instead of bare `loss=1.90`, `exothermic_cstr_direct 12.9 / 100` instead of bare `loss=379.81`).
   - **Raw diagnostics strictly secondary**: Raw control loss (`loss`), `pre32_tv`, `in_band %`, or `trip_tick` may appear ONLY as optional secondary parenthetical diagnostics alongside the primary `0–100` score — never as standalone headline evaluation numbers for human readers.
 - **Public Surface**: Minimal, restrained READMEs; neutral, EN/ZH-synchronized website (`https://m3rcyzzz.club/aio/`) retaining only the single latest audited public evaluation record and strict valid JSON.
+
+### Upgraded Unified Benchmark & Scoring Standard (`AIOGym Bench v2` & `Pure-DEV v2`)
+
+To close real-world blind spots exposed by single-loop, cascade write-point, plantwide scale-dilution, and site-config vs. real-physics diagnostics (`#591`, `#104`), AIO codifies a two-tier unified `0–100` evaluation standard (`0 = Hold`, `100 = Causal Oracle`, per-unit bounded `[-100, +120]`, always paired with exact **Safety %**):
+
+1. **Official Release Standard — `AIOGym Bench v2` (`11` Scored Unified `0–100` Tracks + `14` Held-Out Mechanistic + Sealed Blind Audit)**:
+   - **6 Core MIMO / Industrial / Stress Tracks** (continuing the frozen H5 core): `synth-12x5`, `synth-24x10`, `synth-48x20`, `shift-12x5`, `fault-12x5`, and `mech-industrial`.
+   - **5 Mandatory v2 Capability Pillars**:
+     1. **SISO `1×1`**: standalone single-loop control across standard, long-delay/RHP, boundary-park, grade-transition, periodic-disturbance, strong-nonlinear, faulted/wired, and blind regimes.
+     2. **Wired Cascade Write-Point**: `outer_pi_sp` / `built_in_sp` + direct-actuator write points with live/delayed/stale readback and authority handoffs.
+     3. **Blind Control (`12×5`)**: `prior=none` causal probing and history-driven sign/pairing identification.
+     4. **Scale Invariance (`N=48` Independent-Loop Stitching `P / U1 / U2`)**: zero-coupling `N=1 → N=48` independent-loop stitching across paired (`P`), unpaired-with-sign (`U1`), and fully blind (`U2`) priors, tracking `0–100` score, Safety %, `delta_1_to_48`, `amp_ratio`, and `cos_a0`.
+     5. **Representation Invariance vs. Physical Adaptation**: paired Probe A (`°C↔K` affine engineering-unit transform, `4×` display span `cv_band`, `5×` miscalibrated `mv_slew_nom` on an identical physical plant) vs. Probe B (`3×` slower valve `FAULT_SLEW_DEGRADE` and `3×` inner-loop lag/hysteresis revealed solely in causal prehistory under identical handover state and `mv_slew_nom`).
+   - **Held-Out Mechanistic & Sealed Audit**: paired with the **14 Held-Out Mechanistic** scenes (`mech-heldout`) and a fresh-seed **Sealed Blind Audit** (`aio.blind_audit`: external SciPy ODE + unseen extreme MIMO + simulator object-isolation verification).
+   - **Frozen v1 Archive Preserved Intact**: the original 8-track `AIOGym Bench v1` registry and `aio/m4/dev_bench_refs.json` remain permanently archived and unmodified for longitudinal comparison.
+
+2. **Daily Model-Selection Standard — `Pure-DEV v2` (`9` Scored Unified `0–100` Tracks + `dev-mech-train6` Raw Diag)**:
+   - Implemented in `aio/m4/dev_v2.py` & `scripts/eval_dev_v2.py` with strict `pure_dev_only=True, frozen_eval_touched=False`:
+     - **Legacy 6 `full_720` Suites** (`dev-linear-12x5`, `dev-linear-24x10`, `dev-linear-48x20`, `dev-wired-normal-12x5`, `dev-fault-12x5`, `dev-blind-12x5`, + `dev-mech-train6` raw diagnostic) reusing `aio/m4/dev_diag_720.py` & `aio/m4/dev_bench_refs.json` verbatim → reports exact backward-compatible **`dev_v1_score`** (e.g., `OmniPlan = 53.01 / 100`).
+     - **New 3 Pure-DEV Pillars** (`dev-siso-1x1`, `dev-stitch-n48` `{P, U1, U2}`, `dev-invariance-adaptation` Probe A & Probe B) → reports **`dev_v2_new3_score`**.
+     - **Headline Daily Selection Score — `dev_v2_score`**: unweighted mean of all **9** scored `0–100` Pure-DEV tracks, paired with overall unit-level **Safety %** (`safe_pct`).
+
+3. **Strict Anti-Leakage & Seed-Disjointness Guarantee**:
+   Every evaluation tier occupies a disjoint, programmatically enforced seed partition (checked at import time and in CI tests via `verify_dev_v2_disjointness()` and `verify_dev_diag_disjointness()`):
+
+   | Tier | Seed Partition | Purpose & Isolation Rule |
+   |---|---|---|
+   | **Training** | `< 880,000` (excl. frozen H5 v1 `500,000–600,000`) & mainline `[10,000,000, 799,999,999]` | Policy/teacher training (`split="train"` plants only; zero overlap with 20 frozen eval mech plants) |
+   | **Official `AIOGym Bench v2`** | `880,100–880,999` (+ frozen H5 v1 `500,000–600,000` & fresh sealed `blind_audit` seed) | Final release certification ONLY — NEVER used for training, sweeps, or checkpoint selection |
+   | **Daily `Pure-DEV v2`** | `991,000–995,999` (`991xxx` SISO, `992xxx` Inv/Adapt, `995xxx` Stitch companions) + legacy `dev_diag_720` `920,720,101–920,720,704` | Daily model selection & ablations (`pure_dev_only=True, frozen_eval_touched=False`) |
