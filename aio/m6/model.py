@@ -33,10 +33,19 @@ from aio.m2_net import (
     encode_public_obs_m2_dual,
     expand_dual_mv_inputs,
     resolve_lag_bins,
+    resolve_mv_unit_slew,
 )
 
 CF_M6: int = CF_M2
 MF_M6: int = MF_M3
+MF_M6_V2: int = 20
+VALID_OBS_VERSIONS: tuple[str, ...] = ("m2_legacy", "clean_v2")
+VALID_ACTION_SPACES: tuple[str, ...] = ("slew_v1", "box_v2")
+VALID_EDGE_GATE_MODES: tuple[str, ...] = ("sigmoid_sq", "softmax_sink")
+BOX_V2_LINEAR: float = 0.04
+BOX_V2_CUBIC: float = 0.46
+BOX_V2_MAX_DELTA: float = BOX_V2_LINEAR + BOX_V2_CUBIC
+_SOFTMAX_SINK_INIT_NULL: float = -2.5
 M6_ARCH_VERSION: str = "aio.m6.pure_graph/1.0"
 LOG_STD_MIN, LOG_STD_MAX, LOG_STD_INIT_BIAS = -4.0, 0.5, -1.8
 FORBIDDEN_DEPLOY_KEY_FRAGMENTS: tuple[str, ...] = ("aux", "critic", "oracle", "privileged", "sysid")
@@ -83,6 +92,9 @@ class M6Config:
     use_temporal: bool = True
     temp_window: int = 128
     selective_graph: bool = False
+    obs_version: str = "m2_legacy"
+    action_space: str = "slew_v1"
+    edge_gate_mode: str = "sigmoid_sq"
 
     def __post_init__(self) -> None:
         if self.size in M6_SIZES:
@@ -97,6 +109,15 @@ class M6Config:
             raise ValueError(f"d_ch={d_ch} must be divisible by n_heads={n_heads}")
         if (d_ch // n_heads) % 2 != 0:
             raise ValueError(f"head_dim={d_ch // n_heads} must be even for 1D RoPE")
+        obs_v = str(self.obs_version).strip()
+        if obs_v not in VALID_OBS_VERSIONS:
+            raise ValueError(f"Unsupported obs_version={self.obs_version!r}; expected one of {VALID_OBS_VERSIONS}")
+        act_s = str(self.action_space).strip()
+        if act_s not in VALID_ACTION_SPACES:
+            raise ValueError(f"Unsupported action_space={self.action_space!r}; expected one of {VALID_ACTION_SPACES}")
+        eg_m = str(self.edge_gate_mode).strip()
+        if eg_m not in VALID_EDGE_GATE_MODES:
+            raise ValueError(f"Unsupported edge_gate_mode={self.edge_gate_mode!r}; expected one of {VALID_EDGE_GATE_MODES}")
         use_t = bool(self.use_temporal)
         dff_map = M6_SIZE_DFF if use_t else M6_SIZE_DFF_NO_TEMPORAL
         d_ff = self.d_ff if self.d_ff > 0 else dff_map.get(self.size, _default_d_ff(d_ch, use_temporal=use_t))
@@ -104,6 +125,17 @@ class M6Config:
             object.__setattr__(self, k, int(v))
         object.__setattr__(self, "use_temporal", use_t)
         object.__setattr__(self, "selective_graph", bool(self.selective_graph))
+        object.__setattr__(self, "obs_version", obs_v)
+        object.__setattr__(self, "action_space", act_s)
+        object.__setattr__(self, "edge_gate_mode", eg_m)
+
+    @property
+    def cf_dim(self) -> int:
+        return CF_M6
+
+    @property
+    def mf_dim(self) -> int:
+        return MF_M6_V2 if self.obs_version == "clean_v2" else MF_M6
 
     @property
     def head_dim(self) -> int:
@@ -138,34 +170,623 @@ def m6_param_count(cfg_or_model: Union[M6Config, nn.Module]) -> int:
 
 
 # ==============================================================================
-# 1. Odd-Symmetric, Drift-Free Public Feature Extraction (Reusing aio/m2_net.py)
+# 1. Odd-Symmetric, Drift-Free Public Feature Extraction & Box-V2 Action Map
 # ==============================================================================
+def y_to_box_v2(y: torch.Tensor) -> torch.Tensor:
+    """Strictly odd, monotonic smooth map `y in [-1, 1] -> delta_box in [-0.50, +0.50]` of `W_mv`."""
+    return y * (BOX_V2_LINEAR + BOX_V2_CUBIC * y * y)
+
+
+def box_v2_to_y(d: torch.Tensor) -> torch.Tensor:
+    """Exact analytical depressed-cubic Cardano inverse of `y_to_box_v2` (+2 Newton polish steps, err < 1e-7)."""
+    dt_w = torch.float64 if d.dtype == torch.float64 else torch.float32
+    d_cl = d.to(dt_w).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
+    d_abs = d_cl.abs()
+    p3 = (BOX_V2_LINEAR / BOX_V2_CUBIC) / 3.0
+    h = 0.5 * (d_abs / BOX_V2_CUBIC)
+    u = torch.pow(h + torch.sqrt(h * h + p3 * p3 * p3), 1.0 / 3.0)
+    y_abs = (u - p3 / u).clamp_min(0.0)
+    y = torch.where(d_cl >= 0.0, y_abs, -y_abs)
+    for _ in range(2):
+        y = y - (y * (BOX_V2_LINEAR + BOX_V2_CUBIC * y * y) - d_cl) / (BOX_V2_LINEAR + 3.0 * BOX_V2_CUBIC * y * y)
+    y = torch.where(d_cl == 0.0, torch.zeros_like(y), y).clamp(-1.0, 1.0)
+    return y.to(dtype=d.dtype if d.is_floating_point() else torch.float32)
+
+
+def _obs_for_mv_slew(obs: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Return obs view with `mv_write_point_*` bound/slew keys projected onto `mv_*` when present."""
+    has_wp = all(obs.get(k) is not None for k in ("mv_write_point_pos", "mv_write_point_lo", "mv_write_point_hi"))
+    if not has_wp:
+        return obs
+    out = dict(obs)
+    out["mv_pos"] = obs["mv_write_point_pos"]
+    out["mv_lo"] = obs["mv_write_point_lo"]
+    out["mv_hi"] = obs["mv_write_point_hi"]
+    if obs.get("mv_write_point_slew_nom") is not None:
+        out["mv_slew_nom"] = obs["mv_write_point_slew_nom"]
+        out["mv_slew"] = (
+            obs["mv_write_point_slew"] if obs.get("mv_write_point_slew") is not None else obs["mv_write_point_slew_nom"]
+        )
+    elif obs.get("mv_write_point_slew") is not None:
+        out["mv_slew"] = obs["mv_write_point_slew"]
+    return out
+
+
+def resolve_mv_box_span(
+    obs: Mapping[str, Any],
+    *,
+    device: Optional[Union[str, torch.device]] = None,
+    dtype: torch.dtype = torch.float32,
+    unbatched: Optional[bool] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool]:
+    """Resolve `(u, u_lo, u_hi, W_mv, open_box, has_wp)` preferring `mv_write_point_pos/lo/hi` when all present."""
+    has_wp = all(obs.get(k) is not None for k in ("mv_write_point_pos", "mv_write_point_lo", "mv_write_point_hi"))
+    ref = obs["mv_write_point_pos"] if has_wp else obs["mv_pos"]
+    dev = torch.device(device) if device is not None else (ref.device if isinstance(ref, torch.Tensor) else torch.device("cpu"))
+    u_raw = _to_tensor(ref, dev, dtype)
+    is_unb = (u_raw.ndim == 1) if unbatched is None else bool(unbatched)
+    u = u_raw.unsqueeze(0) if (is_unb and u_raw.ndim == 1) else u_raw
+    u_lo = _as_batched(obs["mv_write_point_lo"] if has_wp else obs["mv_lo"], dev, dtype, is_unb)
+    u_hi = _as_batched(obs["mv_write_point_hi"] if has_wp else obs["mv_hi"], dev, dtype, is_unb)
+    width = (u_hi - u_lo).clamp_min(0.0)
+    open_box = width > 1e-9
+    w_mv = torch.where(open_box, width, torch.ones_like(width))
+    return u, u_lo, u_hi, w_mv, open_box, has_wp
+
+
+def _align_mv_leading(t: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Align `(B, M)` or `(M,)` tensor `t` to broadcast cleanly with `target` (`(M,)`, `(B, M)`, `(B, M, K)`, `(B, T, M)`)."""
+    if t.shape == target.shape:
+        return t
+    if target.ndim == 1 and t.ndim == 2 and t.shape[0] == 1:
+        return t[0]
+    if target.ndim == 2 and t.ndim == 1:
+        return t.unsqueeze(0)
+    if target.ndim == 3 and t.ndim == 2:
+        if target.shape[1] == t.shape[1] and target.shape[0] == t.shape[0]:
+            return t.unsqueeze(-1)
+        if target.shape[2] == t.shape[1] and target.shape[0] == t.shape[0]:
+            return t.unsqueeze(1)
+    if target.ndim == 4 and t.ndim == 2 and target.shape[0] == t.shape[0] and target.shape[2] == t.shape[1]:
+        return t[:, None, :, None]
+    return t
+
+
+def box_v2_to_slew_action(
+    delta_box_pub: torch.Tensor,
+    obs: Mapping[str, Any],
+    *,
+    use_nominal_slew: bool = True,
+    device: Optional[Union[str, torch.device]] = None,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Convert physical box-fraction move `delta_box_pub` into normalized slew action in `[-1, 1]`."""
+    dev = torch.device(device) if device is not None else delta_box_pub.device
+    use_f64 = (
+        dtype == torch.float64
+        or dev.type == "cpu"
+        or any(
+            isinstance(obs.get(k), torch.Tensor) and obs[k].dtype == torch.float64
+            for k in ("mv_lo", "mv_hi", "mv_write_point_lo", "mv_write_point_hi", "mv_slew_nom", "mv_write_point_slew_nom")
+        )
+    )
+    work_dt = torch.float64 if use_f64 else dtype
+    _, _, _, w_mv, open_box, _ = resolve_mv_box_span(obs, device=dev, dtype=work_dt)
+    slew_unit, ok = resolve_mv_unit_slew(_obs_for_mv_slew(obs), use_nominal_slew=use_nominal_slew, device=dev, dtype=work_dt)
+    if slew_unit.ndim == 1 and w_mv.ndim == 2:
+        slew_unit, ok = slew_unit.unsqueeze(0), ok.unsqueeze(0)
+    d_w = delta_box_pub.to(device=dev, dtype=work_dt)
+    w_a = _align_mv_leading(w_mv, d_w)
+    ob_a = _align_mv_leading(open_box, d_w)
+    su_a = _align_mv_leading(slew_unit, d_w)
+    ok_a = _align_mv_leading(ok, d_w)
+    valid = ok_a & ob_a
+    out = torch.where(valid, ((d_w * w_a) / su_a).clamp(-1.0, 1.0), torch.zeros_like(d_w))
+    return out.to(dtype=dtype)
+
+
+def slew_action_to_box_v2(
+    a_slew: torch.Tensor,
+    obs: Mapping[str, Any],
+    *,
+    use_nominal_slew: bool = True,
+    device: Optional[Union[str, torch.device]] = None,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Convert normalized slew action(s) into exact physical box-fraction displacement `du_phys / W_mv`."""
+    dev = torch.device(device) if device is not None else a_slew.device
+    use_f64 = (
+        dtype == torch.float64
+        or dev.type == "cpu"
+        or any(
+            isinstance(obs.get(k), torch.Tensor) and obs[k].dtype == torch.float64
+            for k in ("mv_lo", "mv_hi", "mv_write_point_lo", "mv_write_point_hi", "mv_slew_nom", "mv_write_point_slew_nom")
+        )
+    )
+    work_dt = torch.float64 if use_f64 else dtype
+    _, _, _, w_mv, open_box, _ = resolve_mv_box_span(obs, device=dev, dtype=work_dt)
+    slew_unit, ok = resolve_mv_unit_slew(_obs_for_mv_slew(obs), use_nominal_slew=use_nominal_slew, device=dev, dtype=work_dt)
+    if slew_unit.ndim == 1 and w_mv.ndim == 2:
+        slew_unit, ok = slew_unit.unsqueeze(0), ok.unsqueeze(0)
+    a_w = a_slew.to(device=dev, dtype=work_dt)
+    w_a = _align_mv_leading(w_mv, a_w)
+    ob_a = _align_mv_leading(open_box, a_w)
+    su_a = _align_mv_leading(slew_unit, a_w)
+    ok_a = _align_mv_leading(ok, a_w)
+    valid = ok_a & ob_a
+    out = torch.where(valid, (a_w * su_a) / w_a, torch.zeros_like(a_w))
+    return out.to(dtype=dtype)
+
+
+def clip_delta_box_to_bounds(
+    delta_box_pub: torch.Tensor,
+    obs: Mapping[str, Any],
+    write_auth_mask: torch.Tensor,
+    *,
+    device: Optional[Union[str, torch.device]] = None,
+    dtype: torch.dtype = torch.float64,
+) -> torch.Tensor:
+    """Clip physical box-fraction command strictly by `[u_lo, u_hi]` and `write_auth_mask` (NEVER by `mv_slew_nom`)."""
+    dev = torch.device(device) if device is not None else delta_box_pub.device
+    u, u_lo, u_hi, w_mv, open_box, _ = resolve_mv_box_span(obs, device=dev, dtype=dtype)
+    d_w = delta_box_pub.to(device=dev, dtype=dtype)
+    if d_w.ndim == 1 and u.ndim == 2:
+        d_w = d_w.unsqueeze(0)
+    auth = write_auth_mask.to(device=dev, dtype=torch.bool)
+    if auth.ndim == 1 and u.ndim == 2:
+        auth = auth.unsqueeze(0)
+    lo_box = (u_lo - u) / w_mv
+    hi_box = (u_hi - u) / w_mv
+    clipped = torch.minimum(torch.maximum(d_w, lo_box), hi_box)
+    return torch.where(open_box & auth, clipped, torch.zeros_like(clipped))
+
+
 @dataclass
 class M6ObsTracker:
-    """Per-unit causal tracker for `prev_y`, `prev_tgt`, `prev_u`, `prev_act`."""
+    """Per-unit causal tracker for `prev_y`, `prev_tgt`, `prev_u`, `prev_act`, plus optional `clean_v2` fields."""
 
     prev_y: torch.Tensor
     prev_tgt: torch.Tensor
     prev_u: torch.Tensor
     prev_act: torch.Tensor
     has_prev: torch.Tensor
+    prev_du_req_box: Optional[torch.Tensor] = None
+    prev_ach: Optional[torch.Tensor] = None
+    has_prev_ach: Optional[torch.Tensor] = None
+    readback_stale_steps: Optional[torch.Tensor] = None
 
     def detach(self) -> "M6ObsTracker":
-        return M6ObsTracker(self.prev_y.detach(), self.prev_tgt.detach(), self.prev_u.detach(), self.prev_act.detach(), self.has_prev.detach())
+        return M6ObsTracker(
+            self.prev_y.detach(),
+            self.prev_tgt.detach(),
+            self.prev_u.detach(),
+            self.prev_act.detach(),
+            self.has_prev.detach(),
+            self.prev_du_req_box.detach() if self.prev_du_req_box is not None else None,
+            self.prev_ach.detach() if self.prev_ach is not None else None,
+            self.has_prev_ach.detach() if self.has_prev_ach is not None else None,
+            self.readback_stale_steps.detach() if self.readback_stale_steps is not None else None,
+        )
 
-    def with_prev_act(self, prev_act: torch.Tensor) -> "M6ObsTracker":
+    def with_prev_act(
+        self, prev_act: torch.Tensor, *, prev_du_req_box: Optional[torch.Tensor] = None
+    ) -> "M6ObsTracker":
         pa = prev_act.detach().to(device=self.prev_u.device, dtype=self.prev_u.dtype).clone()
-        return M6ObsTracker(self.prev_y, self.prev_tgt, self.prev_u, pa, self.has_prev)
+        dr = (
+            prev_du_req_box.detach().to(device=self.prev_u.device, dtype=self.prev_u.dtype).clone()
+            if prev_du_req_box is not None
+            else self.prev_du_req_box
+        )
+        return M6ObsTracker(
+            self.prev_y, self.prev_tgt, self.prev_u, pa, self.has_prev,
+            dr, self.prev_ach, self.has_prev_ach, self.readback_stale_steps,
+        )
+
+    def with_prev_du_req_box(self, prev_du_req_box: torch.Tensor) -> "M6ObsTracker":
+        dr = prev_du_req_box.detach().to(device=self.prev_u.device, dtype=self.prev_u.dtype).clone()
+        return M6ObsTracker(
+            self.prev_y, self.prev_tgt, self.prev_u, self.prev_act, self.has_prev,
+            dr, self.prev_ach, self.has_prev_ach, self.readback_stale_steps,
+        )
+
+    def repeat_interleave(self, repeats: int) -> "M6ObsTracker":
+        k = int(repeats)
+        rep = lambda t: t.repeat_interleave(k, dim=0).contiguous()  # noqa: E731
+        return M6ObsTracker(
+            rep(self.prev_y),
+            rep(self.prev_tgt),
+            rep(self.prev_u),
+            rep(self.prev_act),
+            rep(self.has_prev),
+            rep(self.prev_du_req_box) if self.prev_du_req_box is not None else None,
+            rep(self.prev_ach) if self.prev_ach is not None else None,
+            rep(self.has_prev_ach) if self.has_prev_ach is not None else None,
+            rep(self.readback_stale_steps) if self.readback_stale_steps is not None else None,
+        )
 
     def reset_rows(self, mask: torch.Tensor) -> "M6ObsTracker":
         rm = mask.to(device=self.has_prev.device, dtype=torch.bool).reshape(-1)
         z = lambda t: torch.where(rm[:, None], torch.zeros_like(t), t)  # noqa: E731
-        return M6ObsTracker(z(self.prev_y), z(self.prev_tgt), z(self.prev_u), z(self.prev_act), self.has_prev & (~rm))
+        return M6ObsTracker(
+            z(self.prev_y),
+            z(self.prev_tgt),
+            z(self.prev_u),
+            z(self.prev_act),
+            self.has_prev & (~rm),
+            z(self.prev_du_req_box) if self.prev_du_req_box is not None else None,
+            z(self.prev_ach) if self.prev_ach is not None else None,
+            (self.has_prev_ach & (~rm[:, None])) if self.has_prev_ach is not None else None,
+            z(self.readback_stale_steps) if self.readback_stale_steps is not None else None,
+        )
 
 
 def _as_batched(val: Any, dev: torch.device, dtype: torch.dtype, unbatched: bool, ndim_b: int = 2) -> torch.Tensor:
     t = _to_tensor(val, dev, dtype)
     return t.unsqueeze(0) if (unbatched and t.ndim == ndim_b - 1) else t
+
+
+def flip_mv_feat_m6_v2(mv_feat: torch.Tensor) -> torch.Tensor:
+    """Exact sign-reversal involution on canonical 20-D `clean_v2` MV features.
+
+    - Negates ODD indices `{0, 1, 2, 3, 10, 11, 12, 19}`.
+    - Swaps headroom pairs `4 <-> 5` and `6 <-> 7`.
+    - Preserves EVEN indices `{8, 9, 13, 14, 15, 16, 17, 18}`.
+    """
+    return torch.stack(
+        (
+            -mv_feat[..., 0],
+            -mv_feat[..., 1],
+            -mv_feat[..., 2],
+            -mv_feat[..., 3],
+            mv_feat[..., 5],
+            mv_feat[..., 4],
+            mv_feat[..., 7],
+            mv_feat[..., 6],
+            mv_feat[..., 8],
+            mv_feat[..., 9],
+            -mv_feat[..., 10],
+            -mv_feat[..., 11],
+            -mv_feat[..., 12],
+            mv_feat[..., 13],
+            mv_feat[..., 14],
+            mv_feat[..., 15],
+            mv_feat[..., 16],
+            mv_feat[..., 17],
+            mv_feat[..., 18],
+            -mv_feat[..., 19],
+        ),
+        dim=-1,
+    )
+
+
+def extract_m6_clean_v2_step_features(
+    obs: Mapping[str, Any],
+    prev_state: Optional[M6ObsTracker] = None,
+    *,
+    units: str = "normalized",
+    use_nominal_slew: bool = True,
+    action_space: str = "box_v2",
+    device: Optional[Union[str, torch.device]] = None,
+    dtype: torch.dtype = torch.float32,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, M6ObsTracker]:
+    """Zero-debt `clean_v2` public feature extractor: 24-D CV (zero `cv_band`, zero `log_dt`) + 20-D MV (zero `mv_slew_nom`)."""
+    u_mode = str(units).strip().lower()
+    if u_mode not in ("normalized", "physical"):
+        raise ValueError(f"Unsupported units={units!r}; expected 'normalized' or 'physical'")
+    ref = obs["cv_value"]
+    dev = torch.device(device) if device is not None else (ref.device if isinstance(ref, torch.Tensor) else torch.device("cpu"))
+    work_dt = torch.float64 if u_mode == "physical" else dtype
+
+    y_raw = _to_tensor(obs["cv_value"], dev, work_dt)
+    unbatched = y_raw.ndim == 1
+    y = y_raw.unsqueeze(0) if unbatched else y_raw
+    B, C = y.shape
+    tgt = _as_batched(obs["cv_target"], dev, work_dt, unbatched)
+    lo = _as_batched(obs["cv_lo"], dev, work_dt, unbatched)
+    hi = _as_batched(obs["cv_hi"], dev, work_dt, unbatched)
+    cv_mask = _as_batched(obs["cv_mask"], dev, work_dt, unbatched)
+    is_trk = _as_batched(obs["cv_is_tracked"], dev, work_dt, unbatched)
+    is_zon = _as_batched(obs["cv_is_zone"], dev, work_dt, unbatched)
+    is_dv = _as_batched(obs["cv_is_dv"], dev, work_dt, unbatched)
+    known_b = _as_batched(obs["cv_known"], dev, work_dt, unbatched) > 0.5
+    age = _as_batched(obs["cv_age"], dev, work_dt, unbatched)
+    prio = _as_batched(obs["cv_priority"], dev, work_dt, unbatched)
+
+    has_prev = prev_state.has_prev.to(dev, torch.bool) if prev_state is not None else torch.zeros(B, device=dev, dtype=torch.bool)
+    if obs.get("cv_prev") is not None:
+        prev_y = _as_batched(obs["cv_prev"], dev, work_dt, unbatched)
+    elif prev_state is not None:
+        prev_y = torch.where(has_prev[:, None], prev_state.prev_y.to(dev, work_dt), y)
+    else:
+        prev_y = y
+    if obs.get("cv_prev_target") is not None:
+        prev_tgt = _as_batched(obs["cv_prev_target"], dev, work_dt, unbatched)
+    elif prev_state is not None:
+        prev_tgt = torch.where(has_prev[:, None], prev_state.prev_tgt.to(dev, work_dt), tgt)
+    else:
+        prev_tgt = tgt
+
+    # Physical engineering span W_cv and tolerance tol (NEVER reads cv_band!)
+    span_cv_raw = (hi - lo).clamp_min(1e-12)
+    if obs.get("cv_tol") is not None:
+        tol = _as_batched(obs["cv_tol"], dev, work_dt, unbatched).clamp_min(1e-12)
+    else:
+        tol = span_cv_raw
+    w_cv = torch.maximum((hi - lo).clamp_min(0.0), tol)
+
+    if u_mode == "normalized":
+        age_steps = age
+    else:
+        dt_b = _to_tensor(obs["dt"], dev, work_dt)
+        if unbatched and dt_b.ndim == 0:
+            dt_b = dt_b.reshape(1)
+        while dt_b.ndim < y.ndim:
+            dt_b = dt_b.unsqueeze(-1)
+        dt_cv = dt_b.expand_as(y).clamp_min(1e-6)
+        age_steps = age / dt_cv
+
+    # MV coordinates (prefer mv_write_point_* when pos/lo/hi all present)
+    u, u_lo, u_hi, w_mv, open_box, has_wp = resolve_mv_box_span(obs, device=dev, dtype=work_dt, unbatched=unbatched)
+    M = u.shape[1]
+    open_box_f = open_box.to(work_dt)
+    mv_mask = _as_batched(obs["mv_mask"], dev, work_dt, unbatched)
+    gain_sign = _as_batched(obs["gain_sign"], dev, work_dt, unbatched)
+    pairing = _as_batched(obs["pairing"], dev, work_dt, unbatched, ndim_b=3)
+    has_pair_sign = obs.get("pair_sign") is not None
+    pair_sign = _as_batched(obs["pair_sign"], dev, work_dt, unbatched, ndim_b=3) if has_pair_sign else None
+
+    s_sign = torch.where(gain_sign < -0.5, -torch.ones_like(gain_sign), torch.ones_like(gain_sign))
+    edge_m = cv_mask[:, :, None] * mv_mask[:, None, :]
+    if pair_sign is not None:
+        ps_clean = pair_sign.clamp(-1.0, 1.0) * edge_m
+        pair_clean = ps_clean * s_sign[:, None, :]
+        pub_deg = ps_clean.abs().sum(dim=-1)
+    else:
+        ps_clean = None
+        pair_raw = pairing * edge_m
+        pair_clean = pair_raw * (gain_sign.abs() > 0.5).to(work_dt)[:, None, :] * edge_m
+        pub_deg = pair_raw.abs().sum(dim=-1)
+    pair_known = (pair_clean.abs() > 0.5).to(work_dt) * edge_m
+    has_prior = ((pair_clean.abs() > 0.5) | ((pairing.abs() * edge_m) > 0.5)).to(work_dt) * edge_m
+    pair_prior = torch.stack((pair_clean, pair_known, has_prior), dim=-1)
+    dual_mv = (gain_sign.abs() <= 0.5) & (mv_mask > 0.5)
+
+    # 24-D CV features (zero cv_band, zero log_dt)
+    zero_cv = torch.zeros_like(y)
+    is_flat = (((y - prev_y).abs() < 1e-7 * tol) & known_b & (age_steps < 0.5)).to(work_dt)
+    has_pub_pair = (pub_deg > 0.5).to(work_dt)
+    log_n_mv_pub = torch.log1p(pub_deg)
+    y_in_zone = ((y >= lo) & (y <= hi) & (is_zon > 0.5) & known_b).to(work_dt)
+    cv_feat = (
+        torch.stack(
+            (
+                symlog(torch.where(known_b, (y - tgt) / w_cv, zero_cv)),
+                symlog(torch.where(known_b, (y - prev_y) / w_cv, zero_cv)),
+                symlog(torch.where(known_b, (y - tgt) / tol, zero_cv)),
+                symlog(torch.where(known_b, (y - prev_y) / tol, zero_cv)),
+                symlog(torch.where(known_b, F.relu(lo - y) / tol, zero_cv)),
+                symlog(torch.where(known_b, F.relu(y - hi) / tol, zero_cv)),
+                symlog(torch.where(known_b, F.relu(y - lo) / tol, zero_cv)),
+                symlog(torch.where(known_b, F.relu(hi - y) / tol, zero_cv)),
+                symlog((lo - tgt) / w_cv),
+                symlog((hi - tgt) / w_cv),
+                symlog((tgt - prev_tgt) / tol),
+                symlog((tgt - prev_tgt) / w_cv),
+                torch.log((w_cv / tol).clamp(1.0, 2000.0)),
+                is_trk,
+                is_zon,
+                is_dv,
+                symlog(prio),
+                known_b.to(work_dt),
+                torch.log1p(age_steps.clamp_min(0.0)),
+                cv_mask,
+                is_flat,
+                has_pub_pair,
+                log_n_mv_pub,
+                y_in_zone,
+            ),
+            dim=-1,
+        )
+        * cv_mask[..., None]
+    )
+
+    # MV previous position & previous physical requested box displacement
+    if has_wp and obs.get("mv_write_point_prev_pos") is not None:
+        prev_u = _as_batched(obs["mv_write_point_prev_pos"], dev, work_dt, unbatched)
+    elif (not has_wp) and obs.get("mv_prev_pos") is not None:
+        prev_u = _as_batched(obs["mv_prev_pos"], dev, work_dt, unbatched)
+    elif prev_state is not None:
+        prev_u = torch.where(has_prev[:, None], prev_state.prev_u.to(dev, work_dt), u)
+    else:
+        prev_u = u
+
+    if prev_state is not None and prev_state.prev_du_req_box is not None:
+        prev_du_req_box = torch.where(has_prev[:, None], prev_state.prev_du_req_box.to(dev, work_dt), torch.zeros((B, M), device=dev, dtype=work_dt))
+    elif prev_state is not None and action_space != "box_v2":
+        pa = torch.where(has_prev[:, None], prev_state.prev_act.to(dev, work_dt), torch.zeros((B, M), device=dev, dtype=work_dt))
+        prev_du_req_box = slew_action_to_box_v2(pa, obs, use_nominal_slew=use_nominal_slew, device=dev, dtype=work_dt)
+    else:
+        prev_du_req_box = torch.zeros((B, M), device=dev, dtype=work_dt)
+
+    # 20-D MV features (zero mv_slew_nom dependence + native §2.3 field semantics + exact odd/even symmetry)
+    u_can = (((2.0 * (u - u_lo) / w_mv - 1.0) * open_box_f) * s_sign).clamp(-4.0, 4.0)
+    du_box = ((u - prev_u) / w_mv) * open_box_f
+    du_box_can = symlog(du_box * 16.0 * s_sign) * open_box_f
+    du_req_box_can = symlog(prev_du_req_box * 16.0 * s_sign) * open_box_f
+    act_slip_box_can = symlog((prev_du_req_box - du_box) * 16.0 * s_sign) * open_box_f
+    head_lo_box = torch.where(s_sign < 0.0, (u_hi - u) / w_mv, (u - u_lo) / w_mv).clamp(0.0, 2.0) * open_box_f
+    head_hi_box = torch.where(s_sign < 0.0, (u - u_lo) / w_mv, (u_hi - u) / w_mv).clamp(0.0, 2.0) * open_box_f
+    log_head_lo_box = torch.log1p(head_lo_box * 16.0)
+    log_head_hi_box = torch.log1p(head_hi_box * 16.0)
+    if ps_clean is not None:
+        sign_can = ((gain_sign.abs() > 0.5) | (ps_clean.abs().amax(dim=-2) > 0.5)).to(work_dt)
+    else:
+        sign_can = (gain_sign.abs() > 0.5).to(work_dt)
+
+    # Achieved readback, same-dim mask & inner-loop velocity
+    u_ach_raw = (
+        obs["mv_write_point_achieved"]
+        if (has_wp and obs.get("mv_write_point_achieved") is not None)
+        else obs.get("mv_achieved")
+    )
+    has_ach = u_ach_raw is not None
+    has_ak = obs.get("mv_ach_known") is not None
+    if has_ak:
+        ak_b = (_as_batched(obs["mv_ach_known"], dev, work_dt, unbatched) > 0.5) & (mv_mask > 0.5)
+    else:
+        ak_b = (mv_mask > 0.5) if has_ach else torch.zeros((B, M), device=dev, dtype=torch.bool)
+    if obs.get("mv_ach_same_dim") is not None:
+        same_dim_b = _as_batched(obs["mv_ach_same_dim"], dev, work_dt, unbatched) > 0.5
+        ak_same_b = ak_b & same_dim_b
+    else:
+        ak_same_b = ak_b
+    mv_ach_same_dim_ch = ak_same_b.to(work_dt)
+
+    if has_ach:
+        u_ach = _as_batched(u_ach_raw, dev, work_dt, unbatched)
+        ak_same_f = ak_same_b.to(work_dt)
+        u_ach_gap_box = symlog(((u - u_ach) / w_mv) * 16.0 * s_sign) * ak_same_f * open_box_f
+        if prev_state is not None and prev_state.prev_ach is not None and prev_state.has_prev_ach is not None:
+            prev_ach = prev_state.prev_ach.to(dev, work_dt)
+            has_prev_ach_b = prev_state.has_prev_ach.to(dev, torch.bool) & has_prev[:, None]
+            u_ach_du_box = symlog(((u_ach - prev_ach) / w_mv) * 16.0 * s_sign) * ak_same_f * open_box_f * has_prev_ach_b.to(work_dt)
+        else:
+            u_ach_du_box = torch.zeros_like(u_can)
+        next_prev_ach = torch.where(ak_same_b, u_ach, torch.zeros_like(u))
+        next_has_prev_ach = ak_same_b
+    else:
+        u_ach_gap_box = torch.zeros_like(u_can)
+        u_ach_du_box = torch.zeros_like(u_can)
+        next_prev_ach = torch.zeros_like(u)
+        next_has_prev_ach = torch.zeros((B, M), device=dev, dtype=torch.bool)
+
+    if obs.get("mv_sat") is not None:
+        ms_raw = _as_batched(obs["mv_sat"], dev, work_dt, unbatched)
+        mv_sat_can = ms_raw.clamp(-1.0, 1.0) * s_sign * (ak_b.to(work_dt) if has_ak else mv_mask)
+    else:
+        mv_sat_can = torch.zeros_like(u_can)
+
+    if obs.get("mv_confirmed") is not None:
+        mv_conf_can = (_as_batched(obs["mv_confirmed"], dev, work_dt, unbatched) > 0.5).to(work_dt) * mv_mask
+    else:
+        mv_conf_can = mv_mask
+
+    has_write_point_ch = mv_mask if has_wp else torch.zeros_like(mv_mask)
+
+    # Exact scale-invariant write authority (NEVER checks mv_slew <= 1e-12; only > 0.0!)
+    auth_b = (mv_mask > 0.5) & open_box
+    if obs.get("mv_lim_conflict") is not None:
+        auth_b = auth_b & (_as_batched(obs["mv_lim_conflict"], dev, work_dt, unbatched) <= 0.5)
+    if obs.get("mv_write_auth") is not None:
+        auth_b = auth_b & (_as_batched(obs["mv_write_auth"], dev, work_dt, unbatched) > 0.5)
+    if obs.get("mv_issue_eligible") is not None:
+        auth_b = auth_b & (_as_batched(obs["mv_issue_eligible"], dev, work_dt, unbatched) > 0.5)
+    elif obs.get("mv_write_window_open") is not None:
+        auth_b = auth_b & (_as_batched(obs["mv_write_window_open"], dev, work_dt, unbatched) > 0.5)
+    slew_pos_raw = (
+        obs["mv_write_point_slew"] if (has_wp and obs.get("mv_write_point_slew") is not None)
+        else (obs["mv_write_point_slew_nom"] if (has_wp and obs.get("mv_write_point_slew_nom") is not None) else obs.get("mv_slew"))
+    )
+    if slew_pos_raw is not None:
+        auth_b = auth_b & (_as_batched(slew_pos_raw, dev, work_dt, unbatched) > 0.0)
+    mv_write_auth_ch = auth_b.to(work_dt)
+
+    # Readback stale steps counter
+    is_stale = torch.zeros((B, M), device=dev, dtype=torch.bool)
+    if obs.get("mv_confirmed") is not None:
+        is_stale = is_stale | (_as_batched(obs["mv_confirmed"], dev, work_dt, unbatched) <= 0.5)
+    if obs.get("mv_write_window_open") is not None:
+        is_stale = is_stale | (_as_batched(obs["mv_write_window_open"], dev, work_dt, unbatched) <= 0.5)
+    if has_wp and obs.get("mv_ach_known") is not None:
+        is_stale = is_stale | (_as_batched(obs["mv_ach_known"], dev, work_dt, unbatched) <= 0.5)
+    is_stale = is_stale & (mv_mask > 0.5)
+    if prev_state is not None and prev_state.readback_stale_steps is not None:
+        prev_stale = torch.where(has_prev[:, None], prev_state.readback_stale_steps.to(dev, work_dt), torch.zeros((B, M), device=dev, dtype=work_dt))
+    else:
+        prev_stale = torch.zeros((B, M), device=dev, dtype=work_dt)
+    next_stale = torch.where(is_stale, prev_stale + 1.0, torch.zeros_like(prev_stale)) * mv_mask
+    readback_stale_age = torch.log1p(next_stale)
+
+    # Channel 19: cmd_vs_real_box_can — k_slew cancels identically: (du/k)*(k*s)/W == du*s/W
+    if obs.get("mv_du_cmd") is not None and obs.get("mv_du_real") is not None:
+        du_cmd = _as_batched(obs["mv_du_cmd"], dev, work_dt, unbatched)
+        du_real = _as_batched(obs["mv_du_real"], dev, work_dt, unbatched)
+        if has_wp and obs.get("mv_write_point_slew_nom") is not None:
+            slew_nom_eff = _as_batched(obs["mv_write_point_slew_nom"], dev, work_dt, unbatched)
+        elif obs.get("mv_prev_slew_nom") is not None:
+            slew_nom_eff = _as_batched(obs["mv_prev_slew_nom"], dev, work_dt, unbatched)
+        elif obs.get("mv_slew_nom") is not None:
+            slew_nom_eff = _as_batched(obs["mv_slew_nom"], dev, work_dt, unbatched)
+        elif obs.get("mv_slew") is not None:
+            slew_nom_eff = _as_batched(obs["mv_slew"], dev, work_dt, unbatched)
+        else:
+            slew_nom_eff = torch.zeros_like(w_mv)
+        cmd_valid_b = (mv_mask > 0.5) & (slew_nom_eff > 0.0)
+        if obs.get("mv_du_cmd_valid") is not None:
+            cmd_valid_b = cmd_valid_b & (_as_batched(obs["mv_du_cmd_valid"], dev, work_dt, unbatched) > 0.5)
+        if obs.get("mv_du_real_valid") is not None:
+            cmd_valid_b = cmd_valid_b & (_as_batched(obs["mv_du_real_valid"], dev, work_dt, unbatched) > 0.5)
+        cmd_vs_real_box_can = (
+            symlog((du_cmd - du_real) * (slew_nom_eff / w_mv) * 16.0 * s_sign)
+            * cmd_valid_b.to(work_dt)
+            * open_box_f
+        )
+    else:
+        cmd_vs_real_box_can = torch.zeros_like(u_can)
+
+    mv_feat = (
+        torch.stack(
+            (
+                u_can,
+                du_box_can,
+                du_req_box_can,
+                act_slip_box_can,
+                head_lo_box,
+                head_hi_box,
+                log_head_lo_box,
+                log_head_hi_box,
+                sign_can,
+                mv_mask,
+                u_ach_gap_box,
+                u_ach_du_box,
+                mv_sat_can,
+                mv_conf_can,
+                has_write_point_ch,
+                mv_write_auth_ch,
+                mv_ach_same_dim_ch,
+                readback_stale_age,
+                open_box_f,
+                cmd_vs_real_box_can,
+            ),
+            dim=-1,
+        )
+        * mv_mask[..., None]
+    )
+
+    prev_y_carry = torch.where(has_prev[:, None], prev_state.prev_y.to(dev, work_dt), y) if prev_state is not None else y
+    next_y = torch.where(known_b, y, prev_y_carry)
+    # Keep tracker in `work_dt` (FP64 for physical units, FP32 for normalized) to guarantee exact affine-unit invariance.
+    next_tr = M6ObsTracker(
+        prev_y=next_y.detach().to(work_dt),
+        prev_tgt=tgt.detach().to(work_dt),
+        prev_u=u.detach().to(work_dt),
+        prev_act=torch.zeros((B, M), device=dev, dtype=work_dt),
+        has_prev=torch.ones(B, device=dev, dtype=torch.bool),
+        prev_du_req_box=None,
+        prev_ach=next_prev_ach.detach().to(work_dt),
+        has_prev_ach=next_has_prev_ach.detach(),
+        readback_stale_steps=next_stale.detach().to(work_dt),
+    )
+    return (
+        cv_feat.to(dtype),
+        mv_feat.to(dtype),
+        pair_prior.to(dtype),
+        cv_mask.to(dtype),
+        mv_mask.to(dtype),
+        s_sign.to(dtype),
+        dual_mv.to(torch.bool),
+        next_tr,
+    )
 
 
 def extract_m6_step_features(
@@ -174,14 +795,30 @@ def extract_m6_step_features(
     *,
     units: str = "normalized",
     use_nominal_slew: bool = True,
+    obs_version: str = "m2_legacy",
+    action_space: str = "slew_v1",
     device: Optional[Union[str, torch.device]] = None,
     dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, M6ObsTracker]:
-    """Extract batched odd-symmetric public M.6 step features via `aio.m2_net.encode_public_obs_m2_dual`.
+    """Extract batched odd-symmetric public M.6 step features (`m2_legacy` 16-D MV or `clean_v2` 20-D MV).
 
-    Returns `(cv_feat (B,C,24), mv_feat (B,M,16), pair_prior (B,C,M,3), cv_mask (B,C),
+    Returns `(cv_feat (B,C,24), mv_feat (B,M,16|20), pair_prior (B,C,M,3), cv_mask (B,C),
     mv_mask (B,M), s_sign (B,M), dual_mv (B,M), next_obs_tracker)`.
     """
+    ov = str(obs_version).strip()
+    if ov == "clean_v2":
+        return extract_m6_clean_v2_step_features(
+            obs,
+            prev_state,
+            units=units,
+            use_nominal_slew=use_nominal_slew,
+            action_space=action_space,
+            device=device,
+            dtype=dtype,
+        )
+    if ov != "m2_legacy":
+        raise ValueError(f"Unsupported obs_version={obs_version!r}; expected one of {VALID_OBS_VERSIONS}")
+
     ref = obs["cv_value"]
     dev = torch.device(device) if device is not None else (ref.device if isinstance(ref, torch.Tensor) else torch.device("cpu"))
     work_dt = torch.float64 if str(units).strip().lower() == "physical" else dtype
@@ -242,10 +879,22 @@ def _expand_m6_dual_slots(
     mv_feat: torch.Tensor, pair_prior: torch.Tensor, mv_mask: torch.Tensor, dual_mv: torch.Tensor, s_sign: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Expand `M` physical MVs to `2*M` physical orientation slots `[+phys, -phys]` with exact odd symmetry."""
-    mv_slot, pair_clean_slot, mm_slot, w_slot = expand_dual_mv_inputs(
-        mv_feat, pair_prior[..., 0], mv_mask, dual_mv, pair_is_signed=True
-    )
-    mm_neg = mm_slot[..., mv_mask.shape[-1] :]
+    if int(mv_feat.shape[-1]) == MF_M6_V2:
+        dual_b = dual_mv.to(device=mv_mask.device, dtype=torch.bool) & (mv_mask > 0.5)
+        mm_neg = mv_mask * dual_b.to(mv_mask.dtype)
+        mv_neg = flip_mv_feat_m6_v2(mv_feat) * mm_neg[..., None]
+        pair_clean = pair_prior[..., 0]
+        pair_clean_slot = torch.cat((pair_clean, (-pair_clean) * mm_neg[..., None, :]), dim=-1)
+        mv_slot = torch.cat((mv_feat, mv_neg), dim=-2)
+        mm_slot = torch.cat((mv_mask, mm_neg), dim=-1)
+        w_pos = torch.where(dual_b, 0.5 * mv_mask, mv_mask)
+        w_neg = torch.where(dual_b, 0.5 * mv_mask, torch.zeros_like(mv_mask))
+        w_slot = torch.cat((w_pos, w_neg), dim=-1)
+    else:
+        mv_slot, pair_clean_slot, mm_slot, w_slot = expand_dual_mv_inputs(
+            mv_feat, pair_prior[..., 0], mv_mask, dual_mv, pair_is_signed=True
+        )
+        mm_neg = mm_slot[..., mv_mask.shape[-1] :]
     ev_pos = pair_prior[..., 1:3]
     prior_slot = torch.cat((pair_clean_slot.unsqueeze(-1), torch.cat((ev_pos, ev_pos * mm_neg[..., None, :, None]), dim=-2)), dim=-1)
     # Place canonical known-negative MVs into `-phys` slots so recurrent state is time-invariant across blind<->known flips
@@ -312,6 +961,7 @@ class GaplessEdgePipeM6(nn.Module):
         super().__init__()
         self.d_ch, self.d_edge = cfg.d_ch, cfg.d_edge
         self.selective_graph: bool = bool(cfg.selective_graph)
+        self.edge_gate_mode: str = str(cfg.edge_gate_mode)
         self.lag_bins = resolve_lag_bins(DEFAULT_LAG_BINS_M2, max_lag=cfg.max_lag)
         self.n_bins = len(self.lag_bins)
         self.max_lag = max(hi for _, hi in self.lag_bins)
@@ -343,8 +993,9 @@ class GaplessEdgePipeM6(nn.Module):
         nn.init.zeros_(self.axial_mix[-1].bias)
         self.edge_out_norm = RMSNorm(self.d_edge)
 
-        self.pipe_mv_norm = RMSNorm(MF_M6)
-        self.mv_pipe_proj = nn.Linear(MF_M6, self.k_pipe, bias=False)
+        mf_dim = int(cfg.mf_dim)
+        self.pipe_mv_norm = RMSNorm(mf_dim)
+        self.mv_pipe_proj = nn.Linear(mf_dim, self.k_pipe, bias=False)
         self.pipe_edge_norm = RMSNorm(self.d_edge)
         self.pipe_edge_kern = nn.Linear(self.d_edge, self.d_pipe, bias=False)
         nn.init.normal_(self.pipe_edge_kern.weight, std=0.05)
@@ -366,7 +1017,8 @@ class GaplessEdgePipeM6(nn.Module):
             nn.init.normal_(self.pipe_sel.weight, std=0.02)
             nn.init.constant_(self.pipe_sel.bias, -3.5)
             self.pipe_sel_prior: Optional[nn.Parameter] = nn.Parameter(torch.full((), 5.5, dtype=torch.float32))
-            self.pipe_null: Optional[nn.Parameter] = nn.Parameter(torch.full((), -0.5, dtype=torch.float32))
+            null_init = _SOFTMAX_SINK_INIT_NULL if self.edge_gate_mode == "softmax_sink" else -0.5
+            self.pipe_null: Optional[nn.Parameter] = nn.Parameter(torch.full((), null_init, dtype=torch.float32))
         else:
             self.pipe_sel_norm = None
             self.pipe_sel = None
@@ -418,11 +1070,26 @@ class GaplessEdgePipeM6(nn.Module):
                     F.linear(e_sel_f, self.pipe_sel.weight.float(), self.pipe_sel.bias.float())[..., 0]
                     + self.pipe_sel_prior.float() * hp_f
                 )
-                g_pipe = torch.sigmoid(z_pipe).square() * edge_m_f
-                g_null_pipe = torch.sigmoid(self.pipe_null.float()).square()
-                w_pipe_c2m = g_pipe / (g_pipe.sum(dim=-2, keepdim=True) + g_null_pipe + 1e-8)
-                g_pipe_m = g_pipe * ws_f[..., None, :]
-                w_pipe_m2c = g_pipe_m / (g_pipe_m.sum(dim=-1, keepdim=True) + g_null_pipe + 1e-8)
+                if self.edge_gate_mode == "softmax_sink":
+                    c_sz, ms_sz = z_pipe.shape[-2], z_pipe.shape[-1]
+                    lead = z_pipe.shape[:-2]
+                    log_c = cv_mask.float().sum(dim=-1, keepdim=True).clamp_min(1.0).log()
+                    sink_c2m = (self.pipe_null.float() + log_c)[..., None, :].expand(*lead, 1, ms_sz)
+                    logits_c2m = torch.cat((z_pipe.masked_fill(edge_m_f < 0.5, -1e9), sink_c2m), dim=-2)
+                    w_pipe_c2m = torch.softmax(logits_c2m, dim=-2)[..., :-1, :] * edge_m_f
+
+                    log_m = ws_f.sum(dim=-1, keepdim=True).clamp_min(1.0).log()
+                    log_ws = torch.log(ws_f.clamp_min(1e-6))[..., None, :]
+                    sink_m2c = (self.pipe_null.float() + log_m)[..., :, None].expand(*lead, c_sz, 1)
+                    inv_m2c = (edge_m_f < 0.5) | (ws_f[..., None, :] <= 0.0)
+                    logits_m2c = torch.cat(((z_pipe + log_ws).masked_fill(inv_m2c, -1e9), sink_m2c), dim=-1)
+                    w_pipe_m2c = torch.softmax(logits_m2c, dim=-1)[..., :-1] * edge_m_f
+                else:
+                    g_pipe = torch.sigmoid(z_pipe).square() * edge_m_f
+                    g_null_pipe = torch.sigmoid(self.pipe_null.float()).square()
+                    w_pipe_c2m = g_pipe / (g_pipe.sum(dim=-2, keepdim=True) + g_null_pipe + 1e-8)
+                    g_pipe_m = g_pipe * ws_f[..., None, :]
+                    w_pipe_m2c = g_pipe_m / (g_pipe_m.sum(dim=-1, keepdim=True) + g_null_pipe + 1e-8)
                 e_cv_ctx = (e_f * w_pipe_c2m[..., None]).sum(dim=-3, keepdim=True).to(dt)
                 e_mv_ctx = (e_f * w_pipe_m2c[..., None]).sum(dim=-2, keepdim=True).to(dt)
             e_cm = (e_cm + self.axial_mix(torch.cat((e_cm, e_cv_ctx.expand_as(e_cm), e_mv_ctx.expand_as(e_cm)), dim=-1))) * pm
@@ -682,11 +1349,12 @@ class CoupledGraphBlock(nn.Module):
     def __init__(
         self, d_ch: int, d_edge: int, n_heads: int, d_ff: int, *,
         n_layers: int = 1, use_temporal: bool = False, temp_window: int = 128,
-        selective_graph: bool = False,
+        selective_graph: bool = False, edge_gate_mode: str = "sigmoid_sq",
     ) -> None:
         super().__init__()
         self.d_ch, self.n_heads, self.head_dim = d_ch, n_heads, d_ch // n_heads
         self.selective_graph: bool = bool(selective_graph)
+        self.edge_gate_mode: str = str(edge_gate_mode)
         res_scale = 1.0 / math.sqrt(2.0 * max(1, int(n_layers)))
         self.temp_attn: Optional[CausalTemporalAttn] = (
             CausalTemporalAttn(d_ch, n_heads, window=temp_window, n_layers=n_layers) if use_temporal else None
@@ -724,8 +1392,9 @@ class CoupledGraphBlock(nn.Module):
             nn.init.constant_(self.sel_m2c.bias, -3.5)
             self.sel_prior_c2m: Optional[nn.Parameter] = nn.Parameter(torch.full((), 5.5, dtype=torch.float32))
             self.sel_prior_m2c: Optional[nn.Parameter] = nn.Parameter(torch.full((), 5.5, dtype=torch.float32))
-            self.null_c2m: Optional[nn.Parameter] = nn.Parameter(torch.full((), -0.5, dtype=torch.float32))
-            self.null_m2c: Optional[nn.Parameter] = nn.Parameter(torch.full((), -0.5, dtype=torch.float32))
+            null_init = _SOFTMAX_SINK_INIT_NULL if self.edge_gate_mode == "softmax_sink" else -0.5
+            self.null_c2m: Optional[nn.Parameter] = nn.Parameter(torch.full((), null_init, dtype=torch.float32))
+            self.null_m2c: Optional[nn.Parameter] = nn.Parameter(torch.full((), null_init, dtype=torch.float32))
             self.attn_sink_k: Optional[nn.Parameter] = nn.Parameter(torch.zeros(n_heads, self.head_dim))
             nn.init.normal_(self.attn_sink_k, std=0.02)
             self.attn_sink_bias: Optional[nn.Parameter] = nn.Parameter(torch.zeros(n_heads))
@@ -789,17 +1458,30 @@ class CoupledGraphBlock(nn.Module):
                     F.linear(en_f, self.sel_c2m.weight.float(), self.sel_c2m.bias.float())[..., 0]
                     + self.sel_prior_c2m.float() * hp_f
                 )
-                g_c2m = torch.sigmoid(z_c2m).square() * edge_m_f
-                g_null_c2m = torch.sigmoid(self.null_c2m.float()).square()
-                w_c2m = g_c2m / (g_c2m.sum(dim=-2, keepdim=True) + g_null_c2m + 1e-8)
-
                 z_m2c = (
                     F.linear(en_f, self.sel_m2c.weight.float(), self.sel_m2c.bias.float())[..., 0]
                     + self.sel_prior_m2c.float() * hp_f
                 )
-                g_m2c = torch.sigmoid(z_m2c).square() * edge_m_f * ws_f[:, None, :]
-                g_null_m2c = torch.sigmoid(self.null_m2c.float()).square()
-                w_m2c = g_m2c / (g_m2c.sum(dim=-1, keepdim=True) + g_null_m2c + 1e-8)
+                if self.edge_gate_mode == "softmax_sink":
+                    log_c = cv_mask.float().sum(dim=-1, keepdim=True).clamp_min(1.0).log()
+                    sink_c2m = (self.null_c2m.float() + log_c)[..., None, :].expand(N_bt, 1, Ms)
+                    logits_c2m = torch.cat((z_c2m.masked_fill(edge_m_f < 0.5, -1e9), sink_c2m), dim=-2)
+                    w_c2m = torch.softmax(logits_c2m, dim=-2)[..., :-1, :] * edge_m_f
+
+                    log_m = ws_f.sum(dim=-1, keepdim=True).clamp_min(1.0).log()
+                    log_ws = torch.log(ws_f.clamp_min(1e-6))[:, None, :]
+                    sink_m2c = (self.null_m2c.float() + log_m)[..., :, None].expand(N_bt, C, 1)
+                    inv_m2c = (edge_m_f < 0.5) | (ws_f[:, None, :] <= 0.0)
+                    logits_m2c = torch.cat(((z_m2c + log_ws).masked_fill(inv_m2c, -1e9), sink_m2c), dim=-1)
+                    w_m2c = torch.softmax(logits_m2c, dim=-1)[..., :-1] * edge_m_f
+                else:
+                    g_c2m = torch.sigmoid(z_c2m).square() * edge_m_f
+                    g_null_c2m = torch.sigmoid(self.null_c2m.float()).square()
+                    w_c2m = g_c2m / (g_c2m.sum(dim=-2, keepdim=True) + g_null_c2m + 1e-8)
+
+                    g_m2c = torch.sigmoid(z_m2c).square() * edge_m_f * ws_f[:, None, :]
+                    g_null_m2c = torch.sigmoid(self.null_m2c.float()).square()
+                    w_m2c = g_m2c / (g_m2c.sum(dim=-1, keepdim=True) + g_null_m2c + 1e-8)
 
             msg_c2m = torch.einsum("ncm,ncmd,ncd->nmd", w_c2m.to(en.dtype), en, self.v_cv_proj(xb[:, :C]) * cv_mask[..., None])
             msg_m2c = torch.einsum("ncm,ncmd,nmd->ncd", w_m2c.to(en.dtype), en, self.v_mv_proj(xb[:, C:]) * mm_slot[..., None])
@@ -865,7 +1547,7 @@ class M6Policy(nn.Module):
         super().__init__()
         self.cfg = cfg if cfg is not None else M6Config()
         d = self.cfg.d_ch
-        self.cv_proj, self.mv_proj = nn.Linear(CF_M6, d), nn.Linear(MF_M6, d)
+        self.cv_proj, self.mv_proj = nn.Linear(self.cfg.cf_dim, d), nn.Linear(self.cfg.mf_dim, d)
         self.role_cv, self.role_mv = nn.Parameter(torch.empty(d)), nn.Parameter(torch.empty(d))
         nn.init.normal_(self.role_cv, std=0.02)
         nn.init.normal_(self.role_mv, std=0.02)
@@ -884,6 +1566,7 @@ class M6Policy(nn.Module):
                     use_temporal=(self.cfg.use_temporal and (layer_idx % 2 == 1)),
                     temp_window=self.cfg.temp_window,
                     selective_graph=self.cfg.selective_graph,
+                    edge_gate_mode=self.cfg.edge_gate_mode,
                 )
                 for layer_idx in range(self.cfg.n_layers)
             ]
@@ -1126,6 +1809,10 @@ class M6Policy(nn.Module):
             t_k_n, t_v_n, t_f_n, t_ptr_n,
         )
         out: dict[str, Any] = {"mu_phys": mu_p, "log_std_phys": ls_p, "a_can": a_can, "a_pub": a_pub, "state": st_n}
+        if self.cfg.action_space == "box_v2":
+            db_can = y_to_box_v2(a_can)
+            out["delta_box_can"] = db_can
+            out["delta_box_pub"] = db_can * s_sign.float()
         if return_features:
             h_mv_can = _swap_mv_slots(h_mv_o, s_sign, -2)
             e_cm_can = _swap_mv_slots(e_cm, s_sign, -2)
@@ -1170,7 +1857,12 @@ class M6Policy(nn.Module):
             torch.ones(B, device=dev, dtype=torch.bool), ptr_n, fill_n, st.step_count + 1,
             t_k_n, t_v_n, t_f_n, t_ptr_n,
         )
-        return {"mu_phys": mu_p, "log_std_phys": ls_p, "a_can": a_can, "a_pub": a_pub, "state": st_n}
+        out: dict[str, Any] = {"mu_phys": mu_p, "log_std_phys": ls_p, "a_can": a_can, "a_pub": a_pub, "state": st_n}
+        if self.cfg.action_space == "box_v2":
+            db_can = y_to_box_v2(a_can)
+            out["delta_box_can"] = db_can
+            out["delta_box_pub"] = db_can * s_sign.float()
+        return out
 
     def export_deploy_state_dict(self) -> dict[str, torch.Tensor]:
         return export_deploy_state_dict(self)
@@ -1358,15 +2050,26 @@ def _bg_mass_loss(
     *,
     red_dim: int,
     recv_weight: Optional[torch.Tensor] = None,
+    edge_gate_mode: str = "sigmoid_sq",
 ) -> torch.Tensor:
     pos_f = (target > 0.5).float()
     neg_f = 1.0 - pos_f
-    g = torch.sigmoid(logits.float()).square() * edge_weight
-    g_pos = (g * pos_f).sum(dim=red_dim)
-    g_neg = (g * neg_f).sum(dim=red_dim)
     has_neg = ((edge_weight * neg_f).sum(dim=red_dim) > 1e-8).float()
     rw = has_neg if recv_weight is None else (recv_weight * has_neg)
-    bg_mass = g_neg / (g_pos + g_neg + _G_NULL_REF + 1e-6)
+    if edge_gate_mode == "softmax_sink":
+        z_f = logits.float()
+        n_eff = edge_weight.sum(dim=red_dim, keepdim=True).clamp_min(1.0)
+        log_w = torch.log(edge_weight.clamp_min(1e-6))
+        sink = _SOFTMAX_SINK_INIT_NULL + torch.log(n_eff)
+        z_masked = (z_f + log_w).masked_fill(edge_weight <= 1e-8, -1e9)
+        w_s = torch.softmax(torch.cat((z_masked, sink), dim=red_dim), dim=red_dim)
+        w_edges = w_s.narrow(red_dim, 0, z_f.shape[red_dim]) * (edge_weight > 1e-8).float()
+        bg_mass = (w_edges * neg_f).sum(dim=red_dim)
+    else:
+        g = torch.sigmoid(logits.float()).square() * edge_weight
+        g_pos = (g * pos_f).sum(dim=red_dim)
+        g_neg = (g * neg_f).sum(dim=red_dim)
+        bg_mass = g_neg / (g_pos + g_neg + _G_NULL_REF + 1e-6)
     den = rw.sum()
     return torch.where(den > 1e-8, (bg_mass * rw).sum() / den.clamp_min(1e-8), torch.zeros_like(den))
 
@@ -1383,6 +2086,7 @@ def compute_selective_edge_bce_loss(
     has_prior: Optional[torch.Tensor] = None,
     t_rel: Optional[torch.Tensor] = None,
     pre: int = 0,
+    edge_gate_mode: str = "sigmoid_sq",
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Training-only balanced BCE + direct background-mass suppression on selective edge logits against `|K_ij| > 0`."""
     z_pipe = sel_aux["sel_logits_pipe"][:, pre:]
@@ -1431,11 +2135,11 @@ def compute_selective_edge_bce_loss(
     bce_loss = (l_pipe + l_c2m + l_m2c) / 3.0
 
     bg_pipe = 0.5 * (
-        _bg_mass_loss(z_pipe, target_slot, w_edge_slot, red_dim=-1)
-        + _bg_mass_loss(z_pipe, target_slot, m_c2m_slot, red_dim=-2, recv_weight=w_slot)
+        _bg_mass_loss(z_pipe, target_slot, w_edge_slot, red_dim=-1, edge_gate_mode=edge_gate_mode)
+        + _bg_mass_loss(z_pipe, target_slot, m_c2m_slot, red_dim=-2, recv_weight=w_slot, edge_gate_mode=edge_gate_mode)
     )
-    bg_c2m = _bg_mass_loss(z_c2m, t_lay, m_c2m_lay, red_dim=-2, recv_weight=ws_lay)
-    bg_m2c = _bg_mass_loss(z_m2c, t_lay, w_lay, red_dim=-1)
+    bg_c2m = _bg_mass_loss(z_c2m, t_lay, m_c2m_lay, red_dim=-2, recv_weight=ws_lay, edge_gate_mode=edge_gate_mode)
+    bg_m2c = _bg_mass_loss(z_m2c, t_lay, w_lay, red_dim=-1, edge_gate_mode=edge_gate_mode)
     bg_mass_loss = (bg_pipe + bg_c2m + bg_m2c) / 3.0
     total = bce_loss + bg_mass_loss
 
@@ -1459,9 +2163,14 @@ def compute_selective_edge_bce_loss(
 
 
 __all__ = [
-    "CF_M6", "FORBIDDEN_DEPLOY_KEY_FRAGMENTS", "LOG_STD_INIT_BIAS", "LOG_STD_MAX", "LOG_STD_MIN",
-    "M6AuxPhysicsHeads", "M6Config", "M6ObsTracker", "M6Policy", "M6State", "M6_ARCH_VERSION", "M6_SIZES", "MF_M6",
-    "CausalTemporalAttn", "CoupledGraphBlock", "GaplessEdgePipeM6", "compute_aux_physics_loss",
+    "BOX_V2_CUBIC", "BOX_V2_LINEAR", "BOX_V2_MAX_DELTA", "CF_M6", "FORBIDDEN_DEPLOY_KEY_FRAGMENTS",
+    "LOG_STD_INIT_BIAS", "LOG_STD_MAX", "LOG_STD_MIN",
+    "M6AuxPhysicsHeads", "M6Config", "M6ObsTracker", "M6Policy", "M6State", "M6_ARCH_VERSION", "M6_SIZES",
+    "MF_M6", "MF_M6_V2", "VALID_ACTION_SPACES", "VALID_EDGE_GATE_MODES", "VALID_OBS_VERSIONS",
+    "CausalTemporalAttn", "CoupledGraphBlock", "GaplessEdgePipeM6",
+    "box_v2_to_slew_action", "box_v2_to_y", "clip_delta_box_to_bounds", "compute_aux_physics_loss",
     "compute_selective_edge_bce_loss", "export_deploy_state_dict",
-    "extract_m6_step_features", "load_deploy_checkpoint", "m6_model_name", "m6_param_count", "save_deploy_checkpoint",
+    "extract_m6_clean_v2_step_features", "extract_m6_step_features", "flip_mv_feat_m6_v2",
+    "load_deploy_checkpoint", "m6_model_name", "m6_param_count", "resolve_mv_box_span",
+    "save_deploy_checkpoint", "slew_action_to_box_v2", "y_to_box_v2",
 ]
