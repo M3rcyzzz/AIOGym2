@@ -364,8 +364,8 @@ class GaplessEdgePipeM6(nn.Module):
             self.pipe_sel_norm: Optional[RMSNorm] = RMSNorm(self.d_edge)
             self.pipe_sel: Optional[nn.Linear] = nn.Linear(self.d_edge, 1, bias=True)
             nn.init.normal_(self.pipe_sel.weight, std=0.02)
-            nn.init.constant_(self.pipe_sel.bias, -2.0)
-            self.pipe_sel_prior: Optional[nn.Parameter] = nn.Parameter(torch.full((), 4.0, dtype=torch.float32))
+            nn.init.constant_(self.pipe_sel.bias, -3.5)
+            self.pipe_sel_prior: Optional[nn.Parameter] = nn.Parameter(torch.full((), 5.5, dtype=torch.float32))
             self.pipe_null: Optional[nn.Parameter] = nn.Parameter(torch.full((), -0.5, dtype=torch.float32))
         else:
             self.pipe_sel_norm = None
@@ -719,11 +719,11 @@ class CoupledGraphBlock(nn.Module):
             self.sel_c2m: Optional[nn.Linear] = nn.Linear(d_edge, 1, bias=True)
             self.sel_m2c: Optional[nn.Linear] = nn.Linear(d_edge, 1, bias=True)
             nn.init.normal_(self.sel_c2m.weight, std=0.02)
-            nn.init.constant_(self.sel_c2m.bias, -2.0)
+            nn.init.constant_(self.sel_c2m.bias, -3.5)
             nn.init.normal_(self.sel_m2c.weight, std=0.02)
-            nn.init.constant_(self.sel_m2c.bias, -2.0)
-            self.sel_prior_c2m: Optional[nn.Parameter] = nn.Parameter(torch.full((), 4.0, dtype=torch.float32))
-            self.sel_prior_m2c: Optional[nn.Parameter] = nn.Parameter(torch.full((), 4.0, dtype=torch.float32))
+            nn.init.constant_(self.sel_m2c.bias, -3.5)
+            self.sel_prior_c2m: Optional[nn.Parameter] = nn.Parameter(torch.full((), 5.5, dtype=torch.float32))
+            self.sel_prior_m2c: Optional[nn.Parameter] = nn.Parameter(torch.full((), 5.5, dtype=torch.float32))
             self.null_c2m: Optional[nn.Parameter] = nn.Parameter(torch.full((), -0.5, dtype=torch.float32))
             self.null_m2c: Optional[nn.Parameter] = nn.Parameter(torch.full((), -0.5, dtype=torch.float32))
             self.attn_sink_k: Optional[nn.Parameter] = nn.Parameter(torch.zeros(n_heads, self.head_dim))
@@ -767,7 +767,8 @@ class CoupledGraphBlock(nn.Module):
             v_sink = v.new_zeros(N_bt, H, 1, dh)
             k = torch.cat((k, k_sink), dim=-2)
             v = torch.cat((v, v_sink), dim=-2)
-            sink_bias = self.attn_sink_bias.to(attn_bias.dtype)[None, :, None, None].expand(N_bt, H, N, 1)
+            log_n_phys = (cv_mask.float().sum(dim=-1) + w_slot.float().sum(dim=-1)).clamp_min(1.0).log()
+            sink_bias = (self.attn_sink_bias.float()[None, :] + log_n_phys[:, None]).to(attn_bias.dtype)[:, :, None, None].expand(N_bt, H, N, 1)
             attn_bias = torch.cat((attn_bias, sink_bias), dim=-1)
         x = x + self.out_proj(F.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias).transpose(1, 2).reshape(N_bt, N, self.d_ch)) * on[..., None]
 
@@ -1347,6 +1348,29 @@ def _balanced_bce(logits: torch.Tensor, target: torch.Tensor, weight: torch.Tens
     return torch.where(has_p & has_n, 0.5 * (lp + ln), torch.where(has_p, lp, ln))
 
 
+_G_NULL_REF: float = (1.0 / (1.0 + math.exp(0.5))) ** 2
+
+
+def _bg_mass_loss(
+    logits: torch.Tensor,
+    target: torch.Tensor,
+    edge_weight: torch.Tensor,
+    *,
+    red_dim: int,
+    recv_weight: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    pos_f = (target > 0.5).float()
+    neg_f = 1.0 - pos_f
+    g = torch.sigmoid(logits.float()).square() * edge_weight
+    g_pos = (g * pos_f).sum(dim=red_dim)
+    g_neg = (g * neg_f).sum(dim=red_dim)
+    has_neg = ((edge_weight * neg_f).sum(dim=red_dim) > 1e-8).float()
+    rw = has_neg if recv_weight is None else (recv_weight * has_neg)
+    bg_mass = g_neg / (g_pos + g_neg + _G_NULL_REF + 1e-6)
+    den = rw.sum()
+    return torch.where(den > 1e-8, (bg_mass * rw).sum() / den.clamp_min(1e-8), torch.zeros_like(den))
+
+
 def compute_selective_edge_bce_loss(
     sel_aux: Mapping[str, torch.Tensor],
     keff: torch.Tensor,
@@ -1360,7 +1384,7 @@ def compute_selective_edge_bce_loss(
     t_rel: Optional[torch.Tensor] = None,
     pre: int = 0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Training-only balanced BCE supervision on selective edge logits against ground-truth `|K_ij| > 0`."""
+    """Training-only balanced BCE + direct background-mass suppression on selective edge logits against `|K_ij| > 0`."""
     z_pipe = sel_aux["sel_logits_pipe"][:, pre:]
     z_c2m = sel_aux["sel_logits_c2m"][:, :, pre:]
     z_m2c = sel_aux["sel_logits_m2c"][:, :, pre:]
@@ -1389,14 +1413,31 @@ def compute_selective_edge_bce_loss(
     w_pos = torch.where(dual_b, 0.5 * mm, mm)
     w_neg = torch.where(dual_b, 0.5 * mm, torch.zeros_like(mm))
     w_slot = _swap_mv_slots(torch.cat((w_pos, w_neg), dim=-1), s_sign.to(dev), -1)
+    mm_slot = (w_slot > 0.0).float()
 
     target_slot = torch.cat((act_phys, act_phys), dim=-1)
-    w_edge_slot = torch.cat((causal_ok, causal_ok), dim=-1) * cm[:, :, :, None] * w_slot[:, :, None, :]
+    causal_slot = torch.cat((causal_ok, causal_ok), dim=-1)
+    w_edge_slot = causal_slot * cm[:, :, :, None] * w_slot[:, :, None, :]
+    m_c2m_slot = causal_slot * cm[:, :, :, None] * mm_slot[:, :, None, :]
+
+    t_lay = target_slot.unsqueeze(0).expand_as(z_c2m)
+    w_lay = w_edge_slot.unsqueeze(0).expand_as(z_c2m)
+    m_c2m_lay = m_c2m_slot.unsqueeze(0).expand_as(z_c2m)
+    ws_lay = w_slot.unsqueeze(0).expand(z_c2m.shape[0], B, T, 2 * M)
 
     l_pipe = _balanced_bce(z_pipe, target_slot, w_edge_slot)
-    l_c2m = _balanced_bce(z_c2m, target_slot.unsqueeze(0).expand_as(z_c2m), w_edge_slot.unsqueeze(0).expand_as(z_c2m))
-    l_m2c = _balanced_bce(z_m2c, target_slot.unsqueeze(0).expand_as(z_m2c), w_edge_slot.unsqueeze(0).expand_as(z_m2c))
-    total = (l_pipe + l_c2m + l_m2c) / 3.0
+    l_c2m = _balanced_bce(z_c2m, t_lay, w_lay)
+    l_m2c = _balanced_bce(z_m2c, t_lay, w_lay)
+    bce_loss = (l_pipe + l_c2m + l_m2c) / 3.0
+
+    bg_pipe = 0.5 * (
+        _bg_mass_loss(z_pipe, target_slot, w_edge_slot, red_dim=-1)
+        + _bg_mass_loss(z_pipe, target_slot, m_c2m_slot, red_dim=-2, recv_weight=w_slot)
+    )
+    bg_c2m = _bg_mass_loss(z_c2m, t_lay, m_c2m_lay, red_dim=-2, recv_weight=ws_lay)
+    bg_m2c = _bg_mass_loss(z_m2c, t_lay, w_lay, red_dim=-1)
+    bg_mass_loss = (bg_pipe + bg_c2m + bg_m2c) / 3.0
+    total = bce_loss + bg_mass_loss
 
     with torch.no_grad():
         g_c2m = torch.sigmoid(z_c2m.float()).square() * w_edge_slot.unsqueeze(0)
@@ -1412,6 +1453,7 @@ def compute_selective_edge_bce_loss(
         "sel_bce_pipe": float(l_pipe.item()),
         "sel_bce_c2m": float(l_c2m.item()),
         "sel_bce_m2c": float(l_m2c.item()),
+        "sel_bg_mass": float(bg_mass_loss.item()),
         "sel_bg_frac": bg_frac,
     }
 

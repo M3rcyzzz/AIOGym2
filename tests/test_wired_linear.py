@@ -640,3 +640,116 @@ def test_get_calm_step_fns_multi_shape_compile_safe(monkeypatch: pytest.MonkeyPa
     if dyn_cfg is not None and hasattr(dyn_cfg, "cache_size_limit"):
         assert int(dyn_cfg.cache_size_limit) >= 128
     monkeypatch.setattr(wl, "_COMPILED_CALM_STEPS", None)
+
+
+def test_m61c_dagger_soft_compression_untrusted_outer_pi_hold_and_l_rail(tmp_path: Path) -> None:
+    """Verify Fix A:
+      1. DAgger soft-compression caps student-rolled oracle targets via 0.55*tanh(a/0.55) while
+         leaving p_student=0.0 Oracle-rolled units 100% untouched.
+      2. wired_closed_loop_oracle=True keeps untrusted outer_pi_sp ports IN action_mask with exact
+         0.0 Hold supervision AND soft-caps trusted outer_pi_sp targets via 0.35*tanh(a/0.35).
+      3. phase1_update l_rail penalizes |mu| > 1.65 (zero for |mu| <= 1.65, active at |mu| = 2.2).
+    """
+    # 1. Build a smooth wired batch with large CV error so Oracle commands full rail moves (~±1.0),
+    #    with MV 0 = trusted outer_pi_sp, MV 1 = untrusted outer_pi_sp (stiction-deadband inner PI:
+    #    write-authorized auth=True yet ~fric_ok => tr_step=False), and MV 2 = direct_actuator.
+    def _build_large_err_wired(tkt: SearchTicket, *, steps: int, device: Any) -> tuple[Any, Any, dict[str, Any]]:
+        wb, st = _make_smooth_linear_wired_batch(
+            seed=tkt.env_seed, dtype=torch.float32, permute_slots=False, delay_outer=(0, 0), delay_direct=0
+        )
+        # Put MV 1 (outer_pi_sp) in inner-PI stiction deadband -> auth=True yet tr_step=False throughout!
+        wb.P[:, :, wb.lay["fs"][0] + 1] = 0.05
+        # Apply a large setpoint error on CVs 0, 1, 2 so Oracle wants strong moves on MV 0 and MV 2
+        st = st.clone()
+        st.yt[:, 0] = st.yt[:, 0] - 3.0
+        st.yt[:, 1] = st.yt[:, 1] + 3.0
+        st.yt[:, 2] = st.yt[:, 2] - 3.0
+        return wb.to(device=device), st.to(device=device), {"wired": True}
+
+    tkt_post40 = SearchTicket(
+        0, "hflash_linear", 0, "standard_v2", "12x5", (6, 3, 0, 0), None, None, None,
+        "full", 40, "zero", False, True, 2, 920_720_901, 920_720_902, 920_720_903,
+    )
+
+    def _make_tr(sub: str, *, wcl_ora: bool) -> M6Trainer:
+        cfg = M6TrainConfig(
+            size="small", out_dir=str(tmp_path / sub), seed=7101, device="cpu", bf16=False, grad_ckpt=False,
+            stage="phase1", phase1_teacher="oracle", aux_coef=0.0, wired_closed_loop_oracle=wcl_ora,
+            exec_noise_std=0.0, exec_noise_prob=0.0,
+            phase1_iters=1, phase1_batch_size=2, episode_steps=8, max_prehistory=40, updates_per_iter=1,
+            update_micro_batch=2, oracle_horizon=32, eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+        )
+        return M6Trainer(cfg, ticket_sampler=lambda _i, _c: tkt_post40, batch_builder=_build_large_err_wired)
+
+    # A. Non-WCL oracle: p_student=0.0 leaves direct MV 2 untouched (>0.75); p_student=1.0 compresses strictly <= 0.55!
+    tr_nw = _make_tr("nw", wcl_ora=False)
+    traj_orc, _ = tr_nw.phase1_collect(1, p_student=0.0)
+    traj_stu, _ = tr_nw.phase1_collect(1, p_student=1.0)
+    assert float(traj_orc["oracle_a_can"][:, :, 2].abs().max().item()) > 0.75, "Oracle-rolled unit must stay uncompressed"
+    assert float(traj_stu["oracle_a_can"][:, :, 2].abs().max().item()) <= 0.55 + 1e-6, "Student-rolled DAgger target must be <= 0.55"
+    assert float(traj_stu["oracle_a_can"][:, :, 2].abs().max().item()) > 0.30, "Compressed target must retain strong proportional recovery"
+
+    # B. WCL oracle (wired_closed_loop_oracle=True):
+    #    - MV 1 (untrusted outer_pi_sp): IN action_mask with exact 0.0 Hold target!
+    #    - MV 0 (trusted outer_pi_sp): IN action_mask with target soft-capped <= 0.35!
+    #    - MV 2 (direct): untouched on p_student=0.0 (>0.75), compressed <= 0.55 on p_student=1.0!
+    tr_wcl = _make_tr("wcl", wcl_ora=True)
+    traj_w0, _ = tr_wcl.phase1_collect(1, p_student=0.0)
+    traj_w1, _ = tr_wcl.phase1_collect(1, p_student=1.0)
+    for tag, trj in (("p_stu=0", traj_w0), ("p_stu=1", traj_w1)):
+        assert bool(trj["outer_pi_bm"][:, 0].all().item()) and bool(trj["outer_pi_bm"][:, 1].all().item())
+        assert not bool(trj["outer_pi_bm"][:, 2].any().item())
+        # Untrusted outer_pi_sp (MV 1) MUST be in action_mask with exact 0.0 target!
+        assert bool(trj["action_mask"][:, :, 1].all().item()), f"[{tag}] untrusted outer_pi_sp MUST stay in action_mask"
+        assert float(trj["oracle_a_can"][:, :, 1].abs().max().item()) == 0.0, f"[{tag}] untrusted outer_pi_sp target MUST be 0.0"
+        # Trusted outer_pi_sp (MV 0) MUST be in action_mask and soft-capped <= 0.35!
+        assert bool(trj["action_mask"][:, :, 0].any().item()), f"[{tag}] trusted outer_pi_sp MUST be in action_mask"
+        assert float(trj["oracle_a_can"][:, :, 0].abs().max().item()) <= 0.35 + 1e-6, f"[{tag}] trusted outer_pi_sp target must be <= 0.35"
+        assert float(trj["oracle_a_can"][:, :, 0].abs().max().item()) > 0.05, f"[{tag}] trusted outer_pi_sp target must stay active"
+    assert float(traj_w0["oracle_a_can"][:, :, 2].abs().max().item()) > 0.75
+    assert float(traj_w1["oracle_a_can"][:, :, 2].abs().max().item()) <= 0.55 + 1e-6
+
+    # B2. Pre-BLIND_START (pre=0, k_sim=0..7, prior_mode="full"): untrusted outer_pi_sp (MV 1) ALREADY
+    #     gets explicit 0.0 Hold supervision, while trusted outer_pi_sp (MV 0, unknown sign) never leaks
+    #     non-zero targets before BLIND_START (any active tick on MV 0 is transient untrusted slew-sat Hold=0.0)!
+    tkt_pre0 = replace(tkt_post40, prehistory_steps=0)
+    tr_wcl_pre0 = M6Trainer(
+        replace(tr_wcl.cfg, out_dir=str(tmp_path / "wcl_pre0"), max_prehistory=0),
+        ticket_sampler=lambda _i, _c: tkt_pre0, batch_builder=_build_large_err_wired,
+    )
+    traj_pre0, _ = tr_wcl_pre0.phase1_collect(1, p_student=0.0)
+    assert bool(traj_pre0["action_mask"][:, :, 1].all().item())
+    assert float(traj_pre0["oracle_a_can"][:, :, 1].abs().max().item()) == 0.0
+    mv0_pre0_m = traj_pre0["action_mask"][:, :, 0]
+    if bool(mv0_pre0_m.any().item()):
+        assert float(traj_pre0["oracle_a_can"][:, :, 0][mv0_pre0_m].abs().max().item()) == 0.0
+
+    # C. Tighter l_rail (threshold 1.65, coef 1e-2) in phase1_update:
+    #    Force constant policy mu_phys via mu_head bias (zero weights, single-slot MVs) and match
+    #    oracle_a_can = tanh(mu) so l_pi == 0 exactly and loss_total == l_rail!
+    import math
+    tr_rail = _make_tr("rail", wcl_ora=False)
+    with torch.no_grad():
+        tr_rail.policy.mu_head[3].weight.zero_()
+    base_traj = {
+        **traj_orc,
+        "dual_mv": torch.zeros_like(traj_orc["dual_mv"]),
+        "action_mask": torch.ones_like(traj_orc["action_mask"]),
+        "dir_known": torch.ones_like(traj_orc["dir_known"]),
+    }
+
+    def _eval_l_rail_at(mu_val: float) -> tuple[float, float]:
+        with torch.no_grad():
+            tr_rail.policy.mu_head[3].bias.fill_(mu_val)
+        ora_match = torch.full_like(base_traj["oracle_a_can"], math.tanh(mu_val))
+        tr_rail.recent_ring.clear()
+        tr_rail.recent_ring.append({**base_traj, "oracle_a_can": ora_match})
+        upd = tr_rail.phase1_update(lr_now=0.0)
+        return float(upd["loss_total"]), float(upd["loss_pi"])
+
+    tot_15, pi_15 = _eval_l_rail_at(1.50)
+    tot_22, pi_22 = _eval_l_rail_at(2.20)
+    assert pi_15 < 1e-6 and tot_15 < 1e-6, f"Expected zero l_rail at |mu|=1.50 <= 1.65, got {tot_15:.6f}"
+    expected_22 = 1e-2 * (2.20 - 1.65) ** 2
+    assert pi_22 < 1e-6
+    assert tot_22 == pytest.approx(expected_22, rel=1e-2), f"Expected l_rail={expected_22:.6f} at |mu|=2.20, got {tot_22:.6f}"
