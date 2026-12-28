@@ -805,6 +805,8 @@ def _make_fast_selective_policy(seed: int = 107, *, activate_zero_inits: bool = 
             pol.edge_pipe.axial_mix[-1].weight.normal_(0.0, 0.05)
             pol.edge_pipe.pipe_out[-1].weight.normal_(0.0, 0.05)
             pol.edge_pipe.pipe_out[-1].bias.normal_(0.0, 0.02)
+            assert pol.edge_pipe.pipe_sel is not None
+            pol.edge_pipe.pipe_sel.weight.normal_(0.0, 0.2)
             for blk in pol.blocks:
                 blk.edge_to_bias_c2m.weight.normal_(0.0, 0.05)
                 blk.edge_to_bias_m2c.weight.normal_(0.0, 0.05)
@@ -1002,9 +1004,9 @@ def test_m61_selective_graph_odd_symmetry_dual_slot_invariance_and_grad_ckpt() -
         assert na == nb and pa.grad is not None and pb.grad is not None
         assert torch.isfinite(pb.grad).all(), f"Non-finite grad on {nb}"
         assert float((pa.grad - pb.grad).abs().max().item()) < 1e-4, f"Grad mismatch on {nb}"
-        if any(tok in na for tok in (".sel_c2m.", ".sel_m2c.", ".sel_prior_", ".null_", ".attn_sink_")):
+        if any(tok in na for tok in (".sel_c2m.", ".sel_m2c.", ".sel_prior_", ".null_", ".attn_sink_", ".pipe_sel", ".pipe_null")):
             m61_param_hits += 1
-    assert m61_param_hits == 8 * pol_a.cfg.n_layers
+    assert m61_param_hits == 5 + 10 * pol_a.cfg.n_layers
 
     # F. CPU bfloat16 autocast forward + backward smoke (verifies k_sink & FP32 selective logits dtype hygiene)
     pol_bf = _make_fast_selective_policy(seed=343, activate_zero_inits=True).train()
@@ -1051,8 +1053,8 @@ def test_m61_selective_graph_scale_invariance_and_null_slot_collapse() -> None:
         blk_sel.sel_m2c.weight[0, 0] = 2.5
         blk_sel.sel_prior_c2m.fill_(0.0)
         blk_sel.sel_prior_m2c.fill_(0.0)
-        blk_sel.null_c2m.fill_(0.0)
-        blk_sel.null_m2c.fill_(0.0)
+        blk_sel.null_c2m.fill_(-0.5)
+        blk_sel.null_m2c.fill_(-0.5)
 
     def _run_block(blk: CoupledGraphBlock, n_loops: int, *, coupled_00: bool) -> tuple[torch.Tensor, torch.Tensor]:
         g = torch.Generator().manual_seed(6102)
@@ -1141,14 +1143,14 @@ def test_m61_backward_compat_and_deploy_checkpoint_roundtrip(tmp_path: Path) -> 
 
     pol_m60 = M6Policy(cfg_m60).eval()
     sd_m60 = pol_m60.state_dict()
-    for tok in (".sel_c2m.", ".sel_m2c.", ".sel_prior_", ".null_", ".attn_sink_"):
+    for tok in (".sel_c2m.", ".sel_m2c.", ".sel_prior_", ".null_", ".attn_sink_", ".pipe_sel", ".pipe_null"):
         assert not any(tok in k for k in sd_m60), f"M.6.0 state_dict must NOT contain {tok}"
 
     # 2. M.6.1 meta-device param count works cleanly across all sizes (tiny +0.007% overhead on flagship)
     n_m60_fl = m6_param_count(M6Config(size="flagship", selective_graph=False))
     n_m61_fl = m6_param_count(M6Config(size="flagship", selective_graph=True))
-    # Per layer: 2*d_edge + 4 + n_heads*head_dim + n_heads = 2*320 + 4 + 1536 + 24 = 2204; * 8 layers = 17632
-    assert n_m61_fl - n_m60_fl == 8 * (2 * 320 + 4 + 1536 + 24)
+    # Edge pipe: 2*d_edge + 3; per layer: 2*d_edge + 6 + n_heads*head_dim + n_heads
+    assert n_m61_fl - n_m60_fl == (2 * 320 + 3) + 8 * (2 * 320 + 6 + 1536 + 24)
 
     # 3. Deploy export / save / load round-trip for selective_graph=True with ZERO forbidden keys
     pol_m61 = _make_fast_selective_policy(seed=6111, activate_zero_inits=True)
