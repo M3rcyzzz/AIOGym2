@@ -1010,3 +1010,34 @@ console.log("OK");
     assert proc.returncode == 0, f"Node test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert proc.stdout.strip() == "OK"
 
+
+def test_m6_total_rows_not_hijacked_by_m5_v5_stage_all():
+    """`train_m6.py --stage all --phase1-iters 500 --phase2-iters 200` must resolve 700, never legacy M.5 V5 440."""
+    cmd_all = [
+        "python3", "-u", "/content/AIOGym2/scripts/train_m6.py",
+        "--m6-flagship", "--stage", "all",
+        "--phase1-iters", "500", "--phase2-iters", "200",
+    ]
+    assert ts._m5_v5_cmd_total(cmd_all) is None
+    assert ts._total_rows(cmd_all, config={"planned_total_steps": 700}) == 700
+    assert ts._total_rows(cmd_all, config=None) == 700
+
+    # When only stage is passed on CLI without explicit iters, fall through to config["planned_total_steps"]
+    cmd_cfg_only = ["python3", "scripts/train_m6.py", "--m6-flagship", "--stage", "all"]
+    assert ts._m5_v5_cmd_total(cmd_cfg_only) is None
+    assert ts._total_rows(cmd_cfg_only, config={"planned_total_steps": 700}) == 700
+
+    # Phase 1 / Phase 2 explicit CLI & stop-after
+    assert ts._total_rows(["python3", "scripts/train_m6.py", "--stage", "phase1", "--phase1-iters", "500"]) == 500
+    assert ts._total_rows(["python3", "scripts/train_m6.py", "--stage", "phase2", "--phase2-iters", "200"]) == 200
+    assert ts._total_rows(cmd_all + ["--stop-after", "550"]) == 550
+
+    # M.7 commands also never fall into M.5 V5 440
+    cmd_m7 = ["python3", "scripts/train_m7.py", "--stage", "all", "--phase1-iters", "150", "--phase2-iters", "100"]
+    assert ts._m5_v5_cmd_total(cmd_m7) is None
+    assert ts._total_rows(cmd_m7, config={"planned_total_steps": 250}) == 250
+
+    # Legacy M.5 V5 `--stage all` remains unchanged (440)
+    assert ts._total_rows(["python3", "scripts/train_m5_v5.py", "--v5-flagship", "--stage", "all"]) == 440
+
+
