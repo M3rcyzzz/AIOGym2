@@ -32,7 +32,10 @@ from aio.m5_search.engine import SearchTicket
 from aio.m6.gauge_aug import gauge_action_to_sim, sample_gauge_aug, sim_action_to_gauge
 import aio.m6.trainer as m6_tr
 from aio.m6.trainer import M6TrainConfig, M6Trainer
-from hflash.core.types import FAULT_FREEZE, CapSpec, FaultSpec
+from hflash.core.step import reset, step_pure
+from hflash.core.types import FAULT_FREEZE, FAULT_STICK, CapSpec, FaultSpec
+from hflash.plants import prior as PR
+from hflash.wiring import ChannelWiringSpec, compile_wiring_recipe, init_wiring_state
 from scripts.train_m6 import build_arg_parser, build_m6_train_config_from_args
 from tests.test_wired_linear import _make_smooth_linear_wired_batch
 
@@ -414,3 +417,413 @@ def test_omni_wcl_outer_pi_non_wired_batch_zero_overhead(tmp_path: Path, monkeyp
     assert not bool(traj_on["outer_pi_bm"].any().item())
     for k in ("cv_feat", "mv_feat", "oracle_a_can", "action_mask", "dir_known"):
         assert torch.equal(traj_on[k], traj_off[k]), f"Non-wired mismatch on {k}"
+
+
+def _build_hetero_wired_8u(
+    tkt: SearchTicket,
+    *,
+    steps: int,
+    device: Any,
+    silent_fault_u0_and_u4: bool = False,
+    hidden_cap_mv2_u0_and_u4: bool = False,
+    stick_direct_mv2_u0: bool = False,
+) -> tuple[Any, Any, dict[str, Any]]:
+    """8-unit heterogeneous wired batch:
+      - Units 0..3 (mixed, `outer_pi_u=True`): MV 0 = trusted `outer_pi_sp`, MV 1 = untrusted `outer_pi_sp` (stiction),
+        MV 2 = co-located `direct_actuator` (u0, u2) or `built_in_sp` (u1, u3).
+      - Units 4..7 (non-`outer_pi_sp`, `outer_pi_u=False`): u4, u6 all `direct_actuator`; u5, u7 `built_in_sp` + `direct`.
+    """
+    dtype = torch.float32
+    base2 = PR.build(
+        2, seed=tkt.env_seed, dims=(6, 3, 0, 0), family="standard_v2",
+        faults=0.0, permute_slots=False, stock_p=0.0, dtype=dtype,
+    )
+    base = base2.select_units(torch.tensor([0, 1, 0, 1, 0, 1, 0, 1], dtype=torch.long))
+    base.c["mvm"][:] = 1.0
+    base.c["warp"][:] = 0.0
+    base.c["integ"][:] = 0.0
+    base.P[:, :, base.lay["fs"][0] : base.lay["fs"][1]] = 0.0
+    base.P[:, :, base.lay["fd"][0] : base.lay["fd"][1]] = 0.0
+    base.P[:, :, base.lay["gam"][0] : base.lay["gam"][1]] = 1.0
+    base.P[:, :, base.lay["wa"][0] : base.lay["wa"][1]] = 0.0
+    if "mv_gain" in base.lay:
+        base.P[:, :, base.lay["mv_gain"][0] : base.lay["mv_gain"][1]] = 1.0
+    if "curve_kind" in base.c:
+        base.c["curve_kind"][:] = 0
+    k0_lo = base.lay["K"][0]
+    for u in range(8):
+        base.P[u, :, k0_lo + 0 * 3 + 0] = 1.1
+        base.P[u, :, k0_lo + 0 * 3 + 2] = 0.55
+        base.P[u, :, k0_lo + 1 * 3 + 1] = -1.2
+        base.P[u, :, k0_lo + 1 * 3 + 2] = -0.45
+        base.P[u, :, k0_lo + 2 * 3 + 2] = 0.9
+        base.start["u"][u] = torch.tensor([0.5, 0.5, 0.5], dtype=dtype)
+        base.start["un"][u] = torch.tensor([0.5, 0.5, 0.5], dtype=dtype)
+        base.start["ue"][u] = torch.tensor([0.5, 0.5, 0.5], dtype=dtype)
+
+    st_eq = reset(base, calm=True)
+    za = torch.zeros(base.n, base.nmv, dtype=dtype)
+    for _ in range(140):
+        st_eq, _ = step_pure(base, st_eq, za, 0, guard_mode="fixed", calm=True, unpermute=False)
+
+    specs: list[list[ChannelWiringSpec]] = []
+    for u in range(8):
+        if u < 4:
+            mv2_role = "direct_actuator" if (u % 2 == 0) else "built_in_sp"
+            specs.append([
+                ChannelWiringSpec(
+                    mv_idx=0, physical_device_id=f"u{u}:m0", write_tag="sp0", write_unit="u",
+                    role="outer_pi_sp", inner_pv_idx=0, kp=0.22, ti=16.0, delay_ticks=0, sp_lo=-5.0, sp_hi=5.0,
+                ),
+                ChannelWiringSpec(
+                    mv_idx=1, physical_device_id=f"u{u}:m1", write_tag="sp1", write_unit="u",
+                    role="outer_pi_sp", inner_pv_idx=1, kp=-0.20, ti=18.0, delay_ticks=0, sp_lo=-5.0, sp_hi=5.0,
+                ),
+                ChannelWiringSpec(
+                    mv_idx=2, physical_device_id=f"u{u}:m2", write_tag="mv2", write_unit="u",
+                    role=mv2_role, delay_ticks=0,  # type: ignore[arg-type]
+                ),
+            ])
+        else:
+            r01 = "direct_actuator" if (u % 2 == 0) else "built_in_sp"
+            specs.append([
+                ChannelWiringSpec(mv_idx=0, physical_device_id=f"u{u}:m0", write_tag="mv0", write_unit="u", role=r01, delay_ticks=0),  # type: ignore[arg-type]
+                ChannelWiringSpec(mv_idx=1, physical_device_id=f"u{u}:m1", write_tag="mv1", write_unit="u", role=r01, delay_ticks=0),  # type: ignore[arg-type]
+                ChannelWiringSpec(mv_idx=2, physical_device_id=f"u{u}:m2", write_tag="mv2", write_unit="u", role="direct_actuator", delay_ticks=0),
+            ])
+    wb = compile_wiring_recipe(base, specs)
+    # Put MV 1 (outer_pi_sp) on mixed units 0..3 into stiction deadband -> auth=True yet tr_step=False
+    wb.P[:4, :, wb.lay["fs"][0] + 1] = 0.05
+    st = st_eq.replace(wiring_state=init_wiring_state(wb, st_eq)).clone()
+    # Strong CV errors so WCL wants |a| > 0.35 on BOTH MV 0 (outer_pi_sp) AND MV 2 (direct / built_in_sp)!
+    st.yt[:, 0] = st.yt[:, 0] - 3.0
+    st.yt[:, 1] = st.yt[:, 1] + 3.0
+    st.yt[:, 2] = st.yt[:, 2] - 3.0
+
+    if silent_fault_u0_and_u4:
+        act_f = torch.zeros((8, 1), dtype=torch.bool)
+        act_f[0, 0] = True
+        act_f[4, 0] = True
+        kind_f = torch.zeros((8, 1), dtype=torch.long)
+        kind_f[0, 0] = FAULT_FREEZE
+        kind_f[4, 0] = FAULT_FREEZE
+        wb.faults = FaultSpec(
+            active=act_f, kind=kind_f,
+            row_mask=torch.ones((8, 1, wb.ncv), dtype=torch.bool),
+            mv_mask=torch.zeros((8, 1, wb.nmv), dtype=torch.bool),
+            k0=torch.zeros((8, 1), dtype=torch.long), dur=torch.full((8, 1), 200, dtype=torch.long),
+            param=torch.zeros((8, 1), dtype=torch.float32), flagged=torch.zeros((8, 1), dtype=torch.bool),
+        )
+    elif stick_direct_mv2_u0:
+        act_f = torch.zeros((8, 1), dtype=torch.bool)
+        act_f[0, 0] = True
+        kind_f = torch.zeros((8, 1), dtype=torch.long)
+        kind_f[0, 0] = FAULT_STICK
+        mv_m = torch.zeros((8, 1, wb.nmv), dtype=torch.bool)
+        mv_m[0, 0, 2] = True
+        wb.faults = FaultSpec(
+            active=act_f, kind=kind_f,
+            row_mask=torch.zeros((8, 1, wb.ncv), dtype=torch.bool),
+            mv_mask=mv_m,
+            k0=torch.zeros((8, 1), dtype=torch.long), dur=torch.full((8, 1), 200, dtype=torch.long),
+            param=torch.zeros((8, 1), dtype=torch.float32), flagged=torch.zeros((8, 1), dtype=torch.bool),
+        )
+
+    if hidden_cap_mv2_u0_and_u4:
+        cap_mask = torch.zeros((8, wb.nmv), dtype=torch.bool)
+        cap_mask[0, 2] = True
+        cap_mask[4, 2] = True
+        wb.cap = CapSpec(
+            active=cap_mask,
+            k0=torch.zeros((8, wb.nmv), dtype=torch.long), dur=torch.full((8, wb.nmv), 200, dtype=torch.long),
+            cap_lo=torch.full((8, wb.nmv), -0.5, dtype=torch.float32),
+            cap_hi=torch.full((8, wb.nmv), 0.5, dtype=torch.float32),
+            narrow_lim=torch.zeros(8, dtype=torch.bool), expose_obs=torch.zeros(8, dtype=torch.bool),
+        )
+    return wb.to(device=device), st.to(device=device), {"wired": True}
+
+
+def test_omni_wcl_whole_unit_and_tanh_cap_cli_and_validation() -> None:
+    """CLI parsing, auto-enable semantics, and validation for `--omni-wcl-whole-unit` & `--omni-wcl-tanh-cap`."""
+    ap = build_arg_parser()
+    cfg_def = build_m6_train_config_from_args(ap.parse_args([]))
+    assert cfg_def.omni_wcl_outer_pi is False
+    assert cfg_def.omni_wcl_whole_unit is False
+    assert cfg_def.omni_wcl_tanh_cap == pytest.approx(0.35)
+
+    # `--omni-wcl-whole-unit` implies `omni_wcl_outer_pi=True`
+    cfg_wu = build_m6_train_config_from_args(ap.parse_args(["--omni-wcl-whole-unit", "--omni-wcl-tanh-cap", "0.0"]))
+    assert cfg_wu.omni_wcl_whole_unit is True
+    assert cfg_wu.omni_wcl_outer_pi is True
+    assert cfg_wu.omni_wcl_tanh_cap == 0.0
+
+    # Direct dataclass construction also auto-enables `omni_wcl_outer_pi`
+    assert M6TrainConfig(omni_wcl_whole_unit=True).omni_wcl_outer_pi is True
+
+    # Port-spliced with custom cap parses cleanly
+    cfg_cap = build_m6_train_config_from_args(
+        ap.parse_args(["--omni-wcl-outer-pi", "--no-omni-wcl-whole-unit", "--omni-wcl-tanh-cap", "0.75"])
+    )
+    assert cfg_cap.omni_wcl_outer_pi is True
+    assert cfg_cap.omni_wcl_whole_unit is False
+    assert cfg_cap.omni_wcl_tanh_cap == pytest.approx(0.75)
+
+    # Invalid `omni_wcl_tanh_cap` rejected clearly
+    for bad in (-0.01, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="omni_wcl_tanh_cap"):
+            M6TrainConfig(omni_wcl_tanh_cap=bad)
+
+
+def test_omni_wcl_whole_unit_uncompressed_mixed_vs_non_wired_orc_and_stu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whole-unit uncompressed (`3b`): routes ALL ports on mixed units to WCL (|a| > 0.35, no student relabel overwrite) and leaves non-outer_pi_sp units untouched on OmniPlan."""
+    omni = _tiny_omni(8201)
+    tkt = _wired_ticket(prehistory_steps=40, prior_mode="full", batch_size=8)
+
+    # 1. Default backward-compat: explicit (whole_unit=False, tanh_cap=0.35) is 100% bit-identical to default!
+    for p_stu in (0.0, 0.70):
+        tr_def = M6Trainer(
+            _base_cfg(tmp_path / f"def_{p_stu}", phase1_batch_size=8, update_micro_batch=8, omni_wcl_outer_pi=True),
+            ticket_sampler=lambda _i, _c: tkt, batch_builder=_build_hetero_wired_8u, phase1_teacher_policy=omni,
+        )
+        tr_exp = M6Trainer(
+            _base_cfg(
+                tmp_path / f"exp_{p_stu}", phase1_batch_size=8, update_micro_batch=8,
+                omni_wcl_outer_pi=True, omni_wcl_whole_unit=False, omni_wcl_tanh_cap=0.35,
+            ),
+            ticket_sampler=lambda _i, _c: tkt, batch_builder=_build_hetero_wired_8u, phase1_teacher_policy=omni,
+        )
+        t_def, _ = tr_def.phase1_collect(1, p_student=p_stu)
+        t_exp, _ = tr_exp.phase1_collect(1, p_student=p_stu)
+        for k in ("cv_feat", "mv_feat", "oracle_a_can", "action_mask", "dir_known", "aux_trusted_mask"):
+            assert torch.equal(t_def[k], t_exp[k]), f"Default mismatch on {k} (p_stu={p_stu})"
+
+    # 2. Verify whole-unit uncompressed (`3b`) at BOTH p_student=0.0 AND p_student=0.70!
+    orig_cls = m6_tr.AdaptiveCausalOracleM2
+    orig_act = AIOM2Controller.act
+
+    for p_stu in (0.0, 0.70):
+        seen_unit_masks: list[torch.Tensor] = []
+        seen_wcl_raw: list[torch.Tensor] = []
+        seen_tr_pub: list[torch.Tensor] = []
+
+        class _SpyOracle(orig_cls):
+            def query(self, batch: Any, state: Any, k: int, s_sign_pub: torch.Tensor, mv_mask_pub: torch.Tensor, *, unit_mask: Any = None) -> Any:
+                if unit_mask is not None:
+                    seen_unit_masks.append(unit_mask.detach().clone())
+                a_c, a_p = super().query(batch, state, k, s_sign_pub, mv_mask_pub, unit_mask=unit_mask)
+                assert self._wired_trusted_pub is not None
+                seen_tr_pub.append(self._wired_trusted_pub.detach().clone())
+                seen_wcl_raw.append(a_c.detach().clone())
+                return a_c, a_p
+
+        # Pure OmniPlan baseline on identical seed/batch
+        tr_pure = M6Trainer(
+            _base_cfg(tmp_path / f"pure_{p_stu}", phase1_batch_size=8, update_micro_batch=8, omni_wcl_outer_pi=False),
+            ticket_sampler=lambda _i, _c: tkt, batch_builder=_build_hetero_wired_8u, phase1_teacher_policy=omni,
+        )
+        traj_pure, _ = tr_pure.phase1_collect(1, p_student=p_stu)
+
+        # Port-spliced compressed baseline (`2a`: whole_unit=False, tanh_cap=0.35)
+        tr_2a = M6Trainer(
+            _base_cfg(
+                tmp_path / f"2a_{p_stu}", phase1_batch_size=8, update_micro_batch=8,
+                omni_wcl_outer_pi=True, omni_wcl_whole_unit=False, omni_wcl_tanh_cap=0.35,
+            ),
+            ticket_sampler=lambda _i, _c: tkt, batch_builder=_build_hetero_wired_8u, phase1_teacher_policy=omni,
+        )
+        traj_2a, _ = tr_2a.phase1_collect(1, p_student=p_stu)
+
+        # Whole-unit uncompressed (`3b`: whole_unit=True, tanh_cap=0.0)
+        monkeypatch.setattr(m6_tr, "AdaptiveCausalOracleM2", _SpyOracle)
+        tr_3b = M6Trainer(
+            _base_cfg(
+                tmp_path / f"3b_{p_stu}", phase1_batch_size=8, update_micro_batch=8,
+                omni_wcl_whole_unit=True, omni_wcl_tanh_cap=0.0,
+            ),
+            ticket_sampler=lambda _i, _c: tkt, batch_builder=_build_hetero_wired_8u, phase1_teacher_policy=omni,
+        )
+        traj_3b, _ = tr_3b.phase1_collect(1, p_student=p_stu)
+        monkeypatch.setattr(m6_tr, "AdaptiveCausalOracleM2", orig_cls)
+
+        # Verify unit split for p_stu=0.70 hits BOTH mixed (0..3) and non-outer_pi_sp (4..7) in stu_idx!
+        gen_chk = torch.Generator(device="cpu").manual_seed(((7201 * 1000003) ^ (1 * 7919) ^ 0x6D61696E) & 0x7FFFFFFF)
+        is_stu = torch.zeros(8, dtype=torch.bool) if p_stu <= 0.0 else (torch.rand(8, generator=gen_chk) < float(p_stu))
+        if p_stu > 0.0:
+            assert bool(is_stu[:4].any().item()) and bool(is_stu[4:].any().item()), "Need BOTH mixed & non-wired in stu_idx"
+            assert bool((~is_stu[:4]).any().item()) or bool((~is_stu[4:]).any().item())
+
+        # Verify physical outer_pi_bm metadata is preserved (NOT overwritten by wcl_bm!)
+        exp_opi = torch.tensor(
+            [[True, True, False]] * 4 + [[False, False, False]] * 4, dtype=torch.bool
+        )
+        assert torch.equal(traj_3b["outer_pi_bm"], exp_opi)
+
+        # Verify query() received exact unit_mask == outer_pi_u and trusted co-located direct/built_in_sp MV 2!
+        assert len(seen_unit_masks) == 8
+        exp_u = torch.tensor([True, True, True, True, False, False, False, False], dtype=torch.bool)
+        for um in seen_unit_masks:
+            assert torch.equal(um, exp_u)
+        tr_stack = torch.stack(seen_tr_pub, dim=1)  # (8, 8, 3)
+        assert bool(tr_stack[:4, :, 0].any(dim=1).all().item()), "Every mixed unit must have trusted outer_pi_sp MV 0 ticks"
+        assert not bool(tr_stack[:4, :, 1].any().item()), "Stiction outer_pi_sp MV 1 must be untrusted"
+        assert bool(tr_stack[:4, :, 2].all().item()), "Co-located direct/built_in_sp MV 2 on mixed units MUST be trusted in _wired_trusted_pub!"
+        assert torch.equal(traj_3b["aux_trusted_mask"], tr_stack), "aux_trusted_mask must match _wired_trusted_pub"
+
+        # Non-outer_pi_sp units (4..7): 100% bit-identical to Pure OmniPlan on ALL ports (both orc and stu)!
+        assert torch.equal(traj_3b["oracle_a_can"][4:], traj_pure["oracle_a_can"][4:])
+        assert torch.equal(traj_3b["action_mask"][4:], traj_pure["action_mask"][4:])
+        assert torch.equal(traj_3b["dir_known"][4:], traj_pure["dir_known"][4:])
+
+        # Mixed units (0..3):
+        #  - MV 0 (trusted outer_pi_sp): uncompressed! |a| > 0.35 preserved (vs 2a capped <= 0.35)!
+        assert float(traj_2a["oracle_a_can"][:4, :, 0].abs().max().item()) <= 0.35 + 1e-6
+        assert float(traj_3b["oracle_a_can"][:4, :, 0].abs().max().item()) > 0.50, "Uncompressed 3b MUST preserve |a| > 0.35 on outer_pi_sp"
+        assert bool(traj_3b["action_mask"][:4, :, 0].all().item())
+        #  - MV 1 (untrusted outer_pi_sp): exact 0.0 Hold in action_mask!
+        assert bool(traj_3b["action_mask"][:4, :, 1].all().item())
+        assert float(traj_3b["oracle_a_can"][:4, :, 1].abs().max().item()) == 0.0
+        #  - MV 2 (co-located direct on u0/u2, built_in_sp on u1/u3):
+        #    MUST be routed to WCL-Oracle (uncompressed |a| > 0.35, matching WCL raw output, distinct from OmniPlan)
+        #    even on stu_idx (student relabeling MUST NOT overwrite MV 2 back to OmniPlan)!
+        wcl_raw_stack = torch.stack(seen_wcl_raw, dim=1)  # (8, 8, 3)
+        assert bool(traj_3b["action_mask"][:4, :, 2].all().item())
+        assert float(traj_3b["oracle_a_can"][:4, :, 2].abs().max().item()) > 0.50, "Uncompressed 3b MUST preserve |a| > 0.35 on co-located direct/built_in_sp"
+        assert torch.allclose(traj_3b["oracle_a_can"][:4, :, 2], wcl_raw_stack[:4, :, 2], atol=1e-5)
+        for u_m in range(4):
+            assert not torch.allclose(traj_3b["oracle_a_can"][u_m, :, 2], traj_pure["oracle_a_can"][u_m, :, 2]), (
+                f"Mixed unit {u_m} (is_stu={bool(is_stu[u_m])}) MV 2 must be WCL, NOT overwritten by OmniPlan!"
+            )
+            # In contrast, 2a keeps stu_idx mixed-unit MV 2 equal to pure OmniPlan!
+            if bool(is_stu[u_m]):
+                assert torch.equal(traj_2a["oracle_a_can"][u_m, :, 2], traj_pure["oracle_a_can"][u_m, :, 2])
+
+        # Verify phase1_update succeeds with finite loss & grad
+        tr_3b.recent_ring.append(traj_3b)
+        upd = tr_3b.phase1_update(lr_now=1e-4)
+        assert math.isfinite(upd["loss_total"]) and upd["loss_aux"] > 0.0 and upd["grad_norm"] > 0.0
+
+    # 3. Custom positive tanh cap (e.g. 0.60): caps WCL ports <= 0.60 while preserving > 0.35!
+    tr_cap60 = M6Trainer(
+        _base_cfg(
+            tmp_path / "cap60", phase1_batch_size=8, update_micro_batch=8,
+            omni_wcl_whole_unit=True, omni_wcl_tanh_cap=0.60,
+        ),
+        ticket_sampler=lambda _i, _c: tkt, batch_builder=_build_hetero_wired_8u, phase1_teacher_policy=omni,
+    )
+    traj_cap60, _ = tr_cap60.phase1_collect(1, p_student=0.0)
+    mv0_60 = float(traj_cap60["oracle_a_can"][:4, :, 0].abs().max().item())
+    mv2_60 = float(traj_cap60["oracle_a_can"][:4, :, 2].abs().max().item())
+    assert 0.35 < mv0_60 <= 0.60 + 1e-6 and 0.35 < mv2_60 <= 0.60 + 1e-6
+    monkeypatch.setattr(AIOM2Controller, "act", orig_act)
+
+
+def test_omni_wcl_whole_unit_gates_exec_noise_and_all_wcl_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Art. 3/clean/cap gates + untrusted exec_noise masking apply to co-located ports on mixed units (leaving non-wired untouched), and all-WCL batches skip OmniPlan entirely."""
+    omni = _tiny_omni(8202)
+    tkt_8 = _wired_ticket(prehistory_steps=40, prior_mode="full", batch_size=8)
+
+    # 1. Unpaired (< BLIND_START): mixed units 0..3 mask ALL 3 ports (incl. co-located MV 2) via art3_bm,
+    #    while non-outer_pi_sp units 4..7 keep OmniPlan dir_known=True and active action_mask!
+    tkt_unp = _wired_ticket(prehistory_steps=0, prior_mode="none", batch_size=8)
+    tr_unp = M6Trainer(
+        _base_cfg(
+            tmp_path / "wu_unp", phase1_batch_size=8, update_micro_batch=8,
+            max_prehistory=0, aux_coef=0.0, omni_wcl_whole_unit=True, omni_wcl_tanh_cap=0.0,
+        ),
+        ticket_sampler=lambda _i, _c: tkt_unp, batch_builder=_build_hetero_wired_8u, phase1_teacher_policy=omni,
+    )
+    traj_unp, _ = tr_unp.phase1_collect(1, p_student=0.0)
+    assert not bool(traj_unp["dir_known"][:4].any().item()), "Mixed units must follow Oracle Art. 3 dir_known=False when unpaired"
+    assert bool(traj_unp["dir_known"][4:].all().item()), "Non-outer_pi_sp units must keep OmniPlan dir_known=True"
+    assert not bool(traj_unp["action_mask"][:4].any().item()), "All ports on mixed units masked pre-BLIND_START when unpaired"
+    assert bool(traj_unp["action_mask"][4:].all().item()), "Non-outer_pi_sp units remain active under OmniPlan"
+
+    # 2. Silent sensor fault on u0 (mixed) & u4 (non-wired): u0 ALL ports masked, u4 untouched!
+    tr_sf = M6Trainer(
+        _base_cfg(
+            tmp_path / "wu_sf", phase1_batch_size=8, update_micro_batch=8,
+            aux_coef=0.0, omni_wcl_whole_unit=True, omni_wcl_tanh_cap=0.0,
+        ),
+        ticket_sampler=lambda _i, _c: tkt_8,
+        batch_builder=lambda t, **kw: _build_hetero_wired_8u(t, silent_fault_u0_and_u4=True, **kw),
+        phase1_teacher_policy=omni,
+    )
+    traj_sf, _ = tr_sf.phase1_collect(1, p_student=0.0)
+    assert not bool(traj_sf["action_mask"][0].any().item()), "Silent fault must mask ALL ports (incl. MV 2) on mixed unit u0"
+    assert bool(traj_sf["action_mask"][1].all().item()), "Healthy mixed unit u1 stays active"
+    assert bool(traj_sf["action_mask"][4].all().item()), "Non-outer_pi_sp unit u4 must NOT be masked by WCL obs_clean"
+
+    # 3. Hidden cap on MV 2 of u0 (mixed) & u4 (non-wired): u0 MV 2 masked, u4 MV 2 untouched!
+    tr_cap = M6Trainer(
+        _base_cfg(
+            tmp_path / "wu_cap", phase1_batch_size=8, update_micro_batch=8,
+            aux_coef=0.0, omni_wcl_whole_unit=True, omni_wcl_tanh_cap=0.0,
+        ),
+        ticket_sampler=lambda _i, _c: tkt_8,
+        batch_builder=lambda t, **kw: _build_hetero_wired_8u(t, hidden_cap_mv2_u0_and_u4=True, **kw),
+        phase1_teacher_policy=omni,
+    )
+    traj_cap, _ = tr_cap.phase1_collect(1, p_student=0.0)
+    assert not bool(traj_cap["action_mask"][0, :, 2].any().item()), "Hidden cap must mask co-located MV 2 on mixed unit u0"
+    assert bool(traj_cap["action_mask"][0, :, 0].all().item()), "Uncapped MV 0 on u0 stays active"
+    assert bool(traj_cap["action_mask"][4, :, 2].all().item()), "Non-outer_pi_sp unit u4 MV 2 stays untouched under OmniPlan"
+
+    # 4. Stuck co-located direct MV 2 on u0 (`tr_step=False`) with strong exec_noise:
+    #    exec_t on u0 MV 2 AND u0..3 MV 1 MUST remain exact 0.0 (never perturbed by exec_noise)!
+    orig_hstep = m6_tr.hflash_step
+    exec_ctrl: list[torch.Tensor] = []
+
+    def _rec_step(b: Any, st: Any, a: torch.Tensor, k: int, **kw: Any) -> tuple[Any, Any]:
+        if k >= 40:
+            exec_ctrl.append(a.detach().to(torch.float32).clone())
+        return orig_hstep(b, st, a, k, **kw)
+
+    monkeypatch.setattr(m6_tr, "hflash_step", _rec_step)
+    tr_stk = M6Trainer(
+        _base_cfg(
+            tmp_path / "wu_stk", phase1_batch_size=8, update_micro_batch=8, aux_coef=0.0,
+            omni_wcl_whole_unit=True, omni_wcl_tanh_cap=0.0, exec_noise_std=0.30, exec_noise_prob=1.0,
+        ),
+        ticket_sampler=lambda _i, _c: tkt_8,
+        batch_builder=lambda t, **kw: _build_hetero_wired_8u(t, stick_direct_mv2_u0=True, **kw),
+        phase1_teacher_policy=omni,
+    )
+    traj_stk, _ = tr_stk.phase1_collect(1, p_student=0.0)
+    monkeypatch.setattr(m6_tr, "hflash_step", orig_hstep)
+    exec_t_all = torch.stack(exec_ctrl, dim=1)  # (8, 8, 3)
+    assert float(exec_t_all[:4, :, 1].abs().max().item()) == 0.0, "Untrusted outer_pi_sp must NOT receive exec_noise"
+    assert float(exec_t_all[0, :, 2].abs().max().item()) == 0.0, "Untrusted stuck co-located direct MV 2 must NOT receive exec_noise"
+    assert float(traj_stk["oracle_a_can"][0, :, 2].abs().max().item()) == 0.0
+
+    # 5. All-WCL batch (`outer_pi_u.all() == True` with `omni_wcl_whole_unit=True`):
+    #    ZERO OmniPlan `AIOM2Controller.act` or `forward_seq` calls for both p_student=0.0 and p_student=0.70!
+    orig_act = AIOM2Controller.act
+    orig_fseq = AIOM2Net.forward_seq
+
+    def _forbid_act(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("All-WCL whole-unit batch MUST skip AIOM2Controller.act!")
+
+    def _forbid_fseq(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("All-WCL whole-unit batch MUST skip OmniPlan forward_seq relabeling!")
+
+    monkeypatch.setattr(AIOM2Controller, "act", _forbid_act)
+    monkeypatch.setattr(AIOM2Net, "forward_seq", _forbid_fseq)
+    tkt_4 = _wired_ticket(prehistory_steps=40, prior_mode="full", batch_size=4)
+    for p_stu in (0.0, 0.70):
+        tr_all = M6Trainer(
+            _base_cfg(
+                tmp_path / f"all_wcl_{p_stu}", phase1_batch_size=4, update_micro_batch=4,
+                omni_wcl_whole_unit=True, omni_wcl_tanh_cap=0.0,
+            ),
+            ticket_sampler=lambda _i, _c: tkt_4, batch_builder=_build_mixed_wired_4u, phase1_teacher_policy=omni,
+        )
+        traj_all, _ = tr_all.phase1_collect(1, p_student=p_stu)
+        assert float(traj_all["oracle_a_can"][:, :, 0].abs().max().item()) > 0.35
+        assert float(traj_all["oracle_a_can"][:, :, 2].abs().max().item()) > 0.35
+        assert float(traj_all["oracle_a_can"][:, :, 1].abs().max().item()) == 0.0
+    monkeypatch.setattr(AIOM2Controller, "act", orig_act)
+    monkeypatch.setattr(AIOM2Net, "forward_seq", orig_fseq)
