@@ -1052,9 +1052,9 @@ class M6Trainer:
         self._forward_seq_fn: Callable[..., dict[str, Any]] = self.policy.forward_seq
         if bool(cfg.compile_model) and self.device.type == "cuda":
             try:
-                self._forward_seq_fn = torch.compile(self.policy.forward_seq, mode="default")  # type: ignore[assignment]
+                self.policy.compile_modules(seq=True, step=True, mode="default")
             except Exception:
-                self._forward_seq_fn = self.policy.forward_seq
+                self.policy.uncompile_modules()
 
         self.n_params = int(m6_param_count(self.policy))
         is_m62 = (
@@ -1073,6 +1073,11 @@ class M6Trainer:
             if (self.phase == "phase1" and float(cfg.aux_coef) > 0.0)
             else None
         )
+        if bool(cfg.compile_model) and self.device.type == "cuda" and self.aux_heads is not None:
+            try:
+                self.aux_heads.compile_modules(mode="default")
+            except Exception:
+                self.aux_heads.uncompile_modules()
         self.phase1_teacher_net: Optional[nn.Module] = None
         self.rma_align_head: Optional[M6LatentAlignHead] = None
         self.priv_critic: Optional[M6PrivilegedCritic] = None
@@ -1090,7 +1095,7 @@ class M6Trainer:
                 self.phase1_teacher_net = t_net.eval().requires_grad_(False)
             if bool(cfg.compile_model) and self.device.type == "cuda" and hasattr(self.phase1_teacher_net, "compile_modules"):
                 try:
-                    self.phase1_teacher_net.compile_modules(step=True, step_mode="default")
+                    self.phase1_teacher_net.compile_modules(seq=True, step=True, seq_mode="default", step_mode="default")
                 except Exception:
                     pass
         elif self.phase == "phase1" and cfg.phase1_teacher == "priv_teacher":
@@ -1160,6 +1165,11 @@ class M6Trainer:
         if self.cfg.phase2_algo == "aac" and float(self.cfg.phase2_aux_coef) > 0.0:
             if self.aux_heads is None:
                 self.aux_heads = M6AuxPhysicsHeads(self.m6_cfg.d_ch, self.m6_cfg.d_edge).to(self.device)
+                if bool(self.cfg.compile_model) and self.device.type == "cuda":
+                    try:
+                        self.aux_heads.compile_modules(mode="default")
+                    except Exception:
+                        self.aux_heads.uncompile_modules()
         else:
             self.aux_heads = None
         self.phase1_teacher_net = None
@@ -1169,6 +1179,11 @@ class M6Trainer:
         self.anchor_policy = copy.deepcopy(self.ema_policy).to(self.device).eval()
         for p in self.anchor_policy.parameters():
             p.requires_grad_(False)
+        if bool(self.cfg.compile_model) and self.device.type == "cuda":
+            try:
+                self.anchor_policy.compile_modules(seq=True, step=False, mode="default")
+            except Exception:
+                self.anchor_policy.uncompile_modules()
         self.optimizer = build_phase2_optimizer(
             self.policy, self.aux_heads, lr=float(self.cfg.phase2_lr), weight_decay=float(self.cfg.weight_decay)
         )
