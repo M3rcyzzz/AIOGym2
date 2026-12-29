@@ -1002,6 +1002,34 @@ assert.equal(displayLabelOf(m5Retired, fullLabels, trZh, false), "AIO M.5.61M（
 // 6. m61_* naming recognized by isM6Run and isModernRun
 assert.equal(isM6Run({{ name: "m61_flagship250m_s6101" }}), true);
 assert.equal(isModernRun({{ name: "m61_flagship250m_s6101" }}), true);
+
+// 7. M.6.2 whole-unit supervision label distinguishes s6206 cleanly without breaking dynamic Phase 1 / Phase 2 backend labels
+const m62WholeUnit = {{
+  name: "m62_flagship250m_clean_zeroknob_wcl3b_s6206",
+  trainer: "m6",
+  label: "AIO M.6.2.250M.ZeroKnob · Phase 1 Distillation + SISO · seed 6206",
+  label_zh: "AIO M.6.2.250M.ZeroKnob · 一阶段蒸馏（含 SISO 覆盖） · 种子 6206",
+}};
+assert.equal(displayLabelOf(m62WholeUnit, fullLabels, trEn, false), "AIO M.6.2.250M.ZeroKnob (250M, whole-unit supervision)");
+assert.equal(displayLabelOf(m62WholeUnit, fullLabels, trZh, false), "AIO M.6.2.250M.ZeroKnob（2.5 亿参数 · 整台统一监督）");
+
+const m62CompletedP1 = {{
+  name: "m62_flagship250m_clean_zeroknob_p1cont_s6205",
+  trainer: "m6",
+  label: "AIO M.6.2.250M.ZeroKnob · Phase 1 Distillation + SISO · seed 6205",
+  label_zh: "AIO M.6.2.250M.ZeroKnob · 一阶段蒸馏（含 SISO 覆盖） · 种子 6205",
+}};
+assert.equal(displayLabelOf(m62CompletedP1, fullLabels, trEn, false), "AIO M.6.2.250M.ZeroKnob · Phase 1 Distillation + SISO");
+assert.equal(displayLabelOf(m62CompletedP1, fullLabels, trZh, false), "AIO M.6.2.250M.ZeroKnob · 一阶段蒸馏（含 SISO 覆盖）");
+
+const m62WholeUnitP2 = {{
+  name: "m62_flagship250m_clean_zeroknob_wcl3b_p2_aac_s6207",
+  trainer: "m6",
+  label: "AIO M.6.2.250M.ZeroKnob · Phase 2 Closed-Loop RL · seed 6207",
+  label_zh: "AIO M.6.2.250M.ZeroKnob · 二阶段闭环强化学习 · 种子 6207",
+}};
+assert.equal(displayLabelOf(m62WholeUnitP2, fullLabels, trEn, false), "AIO M.6.2.250M.ZeroKnob · Phase 2 Closed-Loop RL");
+assert.equal(displayLabelOf(m62WholeUnitP2, fullLabels, trZh, false), "AIO M.6.2.250M.ZeroKnob · 二阶段闭环强化学习");
 console.log("OK");
 """,
         encoding="utf-8",

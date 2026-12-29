@@ -696,22 +696,24 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
 
     # Current public baseline remains AIO M.2.30M.OmniPlan, active flagship is AIO M.6.2.250M.ZeroKnob,
     # official benchmark is 11-track AIOGym Bench v2, and bilingual checks pass
-    assert notes["as_of"] == "2026-12-29T19:12+08:00"
+    assert notes["as_of"] == "2026-12-29T22:06+08:00"
     assert len(notes["timeline"]) == 5
     assert "AIO M.2.30M.OmniPlan" in notes["status"]["pill"]
     assert "AIO M.6.2.250M.ZeroKnob" in notes["status"]["pill"]
     assert "57.38" in notes["status"]["pill"]
     assert "AIO M.2.30M.OmniPlan" in notes["sim_rl"]["title"]
     assert "AIO M.6.2.250M.ZeroKnob" in notes["sim_rl"]["title"]
-    assert "+38.93" in notes["sim_rl"]["title"]
-    assert notes["timeline"][0]["date"] == "2026-12-29 19:12"
+    assert "+40.84" in notes["sim_rl"]["title"]
+    assert notes["timeline"][0]["date"] == "2026-12-29 22:06"
     for field in (notes["timeline"][0]["text"], notes["timeline"][0]["text_zh"]):
         for expected in (
             "AIO M.6.2.250M.ZeroKnob", "AIO M.2.30M.OmniPlan",
-            "+38.93", "+33.75", "97.62%", "40.78", "66.3%",
-            "+31.21", "+23.50", "+47.95", "+19.30", "+45.60", "+34.95",
-            "+60.07", "+44.56", "0.0015%", "0.0000%", "0.1102%", "97.16",
-            "70.40", "66.13", "14.08", "18.89", "53.01", "57.82",
+            "18.66", "24.77", "31.99", "21.94", "32.80", "38.93", "40.84", "40.68", "38.85", "36.61",
+            "97.62%", "100.0%", "41.14", "67.79%",
+            "+65.02", "+40.29", "3/33", "+11.37", "+33.63",
+            "0.0015%", "0.0000%", "0.1102%", "97.16",
+            "66.13", "70.40", "+85.14", "+89.67",
+            "12.17", "16.98", "53.01", "57.82",
         ):
             assert expected in field
     assert notes["timeline"][1]["date"] == "2026-12-28 13:40"
@@ -724,6 +726,10 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
             "80.0%", "47.53", "96.90", "100.0%",
         ):
             assert expected in field
+    hit_m62_wu = label_hit("m62_flagship250m_clean_zeroknob_wcl3b_s6206", labels)
+    assert hit_m62_wu is not None and hit_m62_wu.get("show") is True
+    assert hit_m62_wu["en"] == "AIO M.6.2.250M.ZeroKnob (250M, whole-unit supervision)"
+    assert hit_m62_wu["zh"] == "AIO M.6.2.250M.ZeroKnob（2.5 亿参数 · 整台统一监督）"
     for m62_name in (
         "m62_flagship250m_clean_zeroknob_p1cont_s6205",
         "m62_flagship250m_clean_zeroknob_s6201",
@@ -795,7 +801,7 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
 
     # Rebuilt progress.json passes strict RFC-8259 JSON, bilingual checks, and freshness with zero errors
     progress = sp.build(remote={"runs": {}})
-    assert progress["notes_as_of"] == "2026-12-29T19:12+08:00"
+    assert progress["notes_as_of"] == "2026-12-29T22:06+08:00"
     assert not [p for p in progress["freshness"]["problems"] if p["level"] == "error"]
     assert site_i18n.missing_zh(progress, "progress.json") == []
     json.dumps(progress, ensure_ascii=False, allow_nan=False)
@@ -882,11 +888,13 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
             "wired_linear", "M6AuxPhysicsHeads", "aux_coef", "hp=0", "hp=1",
             "dual-orientation blind slots", "15-bin gapless",
             "The active 21M", "当前在训的 21M", "synth-12x5",
-            "s6201", "s6202", "s6203", "s6204", "s6205", "p1cont", "m62_flagship", "omni_wcl", "RLOO", "RECAP",
+            "s6201", "s6202", "s6203", "s6204", "s6205", "s6206", "p1cont", "wcl3b", "m62_flagship",
+            "omni_wcl", "whole_unit", "tanh_cap", "RLOO", "RECAP",
         ):
             assert forbidden not in text, f"Internal tag {forbidden!r} leaked into {label_scope}"
-        # Allow the official public benchmark name "Bench v2", while forbidding any standalone internal v1..v6 tags
+        # Allow the official public benchmark name "Bench v2", while forbidding any standalone internal v1..v6 or 2a/3b tags
         assert not re.search(r"(?<!Bench )\bv[123456]\b", text, re.IGNORECASE), f"Internal version tag leaked into {label_scope}"
+        assert not re.search(r"\b(?:2a|3b)\b", text, re.IGNORECASE), f"Internal ablation tag leaked into {label_scope}"
     assert "58.01" not in public_prose, "Stale uncapped 58.01 OmniPlan DEV ref leaked into public prose"
     assert "53.01" in public_prose, "Updated capped 53.01 OmniPlan DEV ref missing from public prose"
     assert "57.82" in public_prose, "Static-model MPC 57.82 DEV ref missing from public prose"
