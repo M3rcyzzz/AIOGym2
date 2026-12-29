@@ -1425,6 +1425,50 @@ class LatentMPCPlannerM2(nn.Module):
             )
         return mu_final, log_std, h_cv, h_mv, mus
 
+    def _forward_seq_single(
+        self,
+        h_cv: torch.Tensor,
+        h_mv: torch.Tensor,
+        z_pair: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mv_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]]:
+        return self.forward(h_cv, h_mv, z_pair, cv_mask, mv_mask, mv_weight=None, dual_mv=None)
+
+    def _forward_seq_dual(
+        self,
+        h_cv: torch.Tensor,
+        h_mv: torch.Tensor,
+        z_pair: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mv_mask: torch.Tensor,
+        mv_weight: torch.Tensor,
+        dual_mv: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]]:
+        return self.forward(h_cv, h_mv, z_pair, cv_mask, mv_mask, mv_weight=mv_weight, dual_mv=dual_mv)
+
+    def _forward_step_single(
+        self,
+        h_cv: torch.Tensor,
+        h_mv: torch.Tensor,
+        z_pair: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mv_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]]:
+        return self.forward(h_cv, h_mv, z_pair, cv_mask, mv_mask, mv_weight=None, dual_mv=None)
+
+    def _forward_step_dual(
+        self,
+        h_cv: torch.Tensor,
+        h_mv: torch.Tensor,
+        z_pair: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mv_mask: torch.Tensor,
+        mv_weight: torch.Tensor,
+        dual_mv: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]]:
+        return self.forward(h_cv, h_mv, z_pair, cv_mask, mv_mask, mv_weight=mv_weight, dual_mv=dual_mv)
+
 
 # ==============================================================================
 # 6. Exact Recurrent State & Cloned-Tree Expansion (`PolicyStateM2`)
@@ -1857,6 +1901,10 @@ class AIOM2Net(nn.Module):
         self._step_use_cudagraph: bool = False
         self._seq_planner_fn: Optional[Any] = None
         self._step_planner_fn: Optional[Any] = None
+        self._seq_planner_single_fn: Optional[Any] = None
+        self._seq_planner_dual_fn: Optional[Any] = None
+        self._step_planner_single_fn: Optional[Any] = None
+        self._step_planner_dual_fn: Optional[Any] = None
 
     def __deepcopy__(self, memo: dict[int, Any]) -> "AIOM2Net":
         saved = (
@@ -1864,11 +1912,19 @@ class AIOM2Net(nn.Module):
             self._step_use_cudagraph,
             self._seq_planner_fn,
             self._step_planner_fn,
+            self._seq_planner_single_fn,
+            self._seq_planner_dual_fn,
+            self._step_planner_single_fn,
+            self._step_planner_dual_fn,
         )
         self._step_compiled_active = False
         self._step_use_cudagraph = False
         self._seq_planner_fn = None
         self._step_planner_fn = None
+        self._seq_planner_single_fn = None
+        self._seq_planner_dual_fn = None
+        self._step_planner_single_fn = None
+        self._step_planner_dual_fn = None
         try:
             cls = self.__class__
             dup = cls.__new__(cls)
@@ -1879,6 +1935,10 @@ class AIOM2Net(nn.Module):
             dup._step_use_cudagraph = False
             dup._seq_planner_fn = None
             dup._step_planner_fn = None
+            dup._seq_planner_single_fn = None
+            dup._seq_planner_dual_fn = None
+            dup._step_planner_single_fn = None
+            dup._step_planner_dual_fn = None
             try:
                 dup.gru.flatten_parameters()
             except Exception:
@@ -1890,6 +1950,10 @@ class AIOM2Net(nn.Module):
                 self._step_use_cudagraph,
                 self._seq_planner_fn,
                 self._step_planner_fn,
+                self._seq_planner_single_fn,
+                self._seq_planner_dual_fn,
+                self._step_planner_single_fn,
+                self._step_planner_dual_fn,
             ) = saved
 
     def compile_modules(
@@ -1919,6 +1983,13 @@ class AIOM2Net(nn.Module):
                 _fx_cfg.use_duck_shape = False
             except Exception:
                 pass
+            try:
+                import torch._inductor.config as _ind_cfg
+
+                if hasattr(_ind_cfg, "triton") and hasattr(_ind_cfg.triton, "mix_order_reduction"):
+                    _ind_cfg.triton.mix_order_reduction = False
+            except Exception:
+                pass
         for blk in self.blocks:
             blk.set_compile_hooks(seq=seq, step=step, seq_mode=seq_mode, step_mode=step_mode, backend=backend)
         self._step_compiled_active = bool(step)
@@ -1926,16 +1997,24 @@ class AIOM2Net(nn.Module):
         seq_kw: dict[str, Any] = {"dynamic": True, "backend": str(backend)}
         if str(backend) == "inductor":
             seq_kw["mode"] = str(seq_mode)
-        self._seq_planner_fn = (
-            torch.compile(self.planner.forward, **seq_kw) if seq else None
+        self._seq_planner_single_fn = (
+            torch.compile(self.planner._forward_seq_single, **seq_kw) if seq else None
         )
+        self._seq_planner_dual_fn = (
+            torch.compile(self.planner._forward_seq_dual, **seq_kw) if seq else None
+        )
+        self._seq_planner_fn = self._seq_planner_dual_fn
         step_dyn = str(step_mode) == "default"
         step_kw: dict[str, Any] = {"dynamic": step_dyn, "backend": str(backend)}
         if str(backend) == "inductor":
             step_kw["mode"] = str(step_mode)
-        self._step_planner_fn = (
-            torch.compile(self.planner.forward, **step_kw) if step else None
+        self._step_planner_single_fn = (
+            torch.compile(self.planner._forward_step_single, **step_kw) if step else None
         )
+        self._step_planner_dual_fn = (
+            torch.compile(self.planner._forward_step_dual, **step_kw) if step else None
+        )
+        self._step_planner_fn = self._step_planner_dual_fn
         return self
 
     def clear_compiled_modules(self) -> None:
@@ -2368,8 +2447,10 @@ class AIOM2Net(nn.Module):
             dual_mv=dual_mv, pair_is_signed=pair_is_signed,
             canonical_sign=canonical_sign, force_dual=force_dual,
         )
-        planner_fn = self._seq_planner_fn if self._seq_planner_fn is not None else self.planner
+        B_q, T_q = int(x.shape[0]), int(x.shape[1])
+        can_comp_p = (B_q >= 2) and (T_q >= 2) and (ncv >= 2) and (nmv_phys >= 2)
         if ckpt_mid:
+            planner_fn = self._seq_planner_fn if (can_comp_p and self._seq_planner_fn is not None and self._seq_planner_dual_fn is None) else self.planner
             def _run_planner_ckpt(
                 hc_: torch.Tensor, hm_: torch.Tensor, zp_: torch.Tensor, cm_: torch.Tensor, mm_: torch.Tensor
             ) -> tuple[torch.Tensor, ...]:
@@ -2384,7 +2465,18 @@ class AIOM2Net(nn.Module):
             )
             mu, log_std, h_cv, h_mv = plan_out[0], plan_out[1], plan_out[2], plan_out[3]
             mus = list(plan_out[4:])
+        elif can_comp_p and dual_b is not None and mv_weight is not None and self._seq_planner_dual_fn is not None:
+            mu, log_std, h_cv, h_mv, mus = self._seq_planner_dual_fn(
+                x[:, :, :ncv].contiguous(), x[:, :, ncv:].contiguous(), z_pair.contiguous(),
+                cv_mask.contiguous(), mv_mask.contiguous(), mv_weight.contiguous(), dual_b.contiguous(),
+            )
+        elif can_comp_p and dual_b is None and mv_weight is None and self._seq_planner_single_fn is not None:
+            mu, log_std, h_cv, h_mv, mus = self._seq_planner_single_fn(
+                x[:, :, :ncv].contiguous(), x[:, :, ncv:].contiguous(), z_pair.contiguous(),
+                cv_mask.contiguous(), mv_mask.contiguous(),
+            )
         else:
+            planner_fn = self._seq_planner_fn if (can_comp_p and self._seq_planner_fn is not None and self._seq_planner_dual_fn is None) else self.planner
             mu, log_std, h_cv, h_mv, mus = planner_fn(
                 x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask,
                 mv_weight=mv_weight, dual_mv=dual_b,
@@ -2656,11 +2748,24 @@ class AIOM2Net(nn.Module):
             dual_mv=dual_mv, pair_is_signed=pair_is_signed,
             canonical_sign=canonical_sign, force_dual=force_dual, known_no_dual=known_no_dual,
         )
-        planner_fn = self._step_planner_fn if self._step_planner_fn is not None else self.planner
-        mu, log_std, h_cv, h_mv, _ = planner_fn(
-            x[:, 0, :ncv], x[:, 0, ncv:], z_pair[:, 0], cv_mask, mv_mask,
-            mv_weight=mv_weight, dual_mv=dual_b,
-        )
+        B_s = int(x.shape[0])
+        can_comp_p = (B_s >= 2) and (ncv >= 2) and (nmv_phys >= 2)
+        if can_comp_p and dual_b is not None and mv_weight is not None and self._step_planner_dual_fn is not None:
+            mu, log_std, h_cv, h_mv, _ = self._step_planner_dual_fn(
+                x[:, 0, :ncv].contiguous(), x[:, 0, ncv:].contiguous(), z_pair[:, 0].contiguous(),
+                cv_mask.contiguous(), mv_mask.contiguous(), mv_weight.contiguous(), dual_b.contiguous(),
+            )
+        elif can_comp_p and dual_b is None and mv_weight is None and self._step_planner_single_fn is not None:
+            mu, log_std, h_cv, h_mv, _ = self._step_planner_single_fn(
+                x[:, 0, :ncv].contiguous(), x[:, 0, ncv:].contiguous(), z_pair[:, 0].contiguous(),
+                cv_mask.contiguous(), mv_mask.contiguous(),
+            )
+        else:
+            planner_fn = self._step_planner_fn if (can_comp_p and self._step_planner_fn is not None and self._step_planner_dual_fn is None) else self.planner
+            mu, log_std, h_cv, h_mv, _ = planner_fn(
+                x[:, 0, :ncv], x[:, 0, ncv:], z_pair[:, 0], cv_mask, mv_mask,
+                mv_weight=mv_weight, dual_mv=dual_b,
+            )
         z_pair_out = (
             z_pair[:, 0, :, :nmv_phys, :] * (cv_mask[..., :, None] * mm_phys[..., None, :])[..., None]
             if dual_b is not None

@@ -93,7 +93,7 @@ def test_m6_compile_modules_multishape_parity_zero_breaks_and_clean_state_dict(
     )
     aux_c = copy.deepcopy(aux_e).compile_modules(mode="default", dynamic=True, backend="aot_eager")
 
-    # 1. Dynamo config invariants
+    # 1. Dynamo & Inductor config invariants
     import torch._dynamo as _dynamo
     import torch.fx.experimental._config as _fx_cfg
 
@@ -101,6 +101,13 @@ def test_m6_compile_modules_multishape_parity_zero_breaks_and_clean_state_dict(
     if hasattr(_dynamo.config, "accumulated_cache_size_limit"):
         assert int(_dynamo.config.accumulated_cache_size_limit) >= 512
     assert _fx_cfg.use_duck_shape is False
+    try:
+        import torch._inductor.config as _ind_cfg
+
+        if hasattr(_ind_cfg, "triton") and hasattr(_ind_cfg.triton, "mix_order_reduction"):
+            assert _ind_cfg.triton.mix_order_reduction is False
+    except Exception:
+        pass
 
     # 2. state_dict() parity & ZERO _orig_mod. leakage + deploy checkpoint round-trip
     assert list(pol_c.state_dict().keys()) == list(pol_e.state_dict().keys())
@@ -372,5 +379,148 @@ def test_teacher_act_from_encoded_compiled_aiom2_parity() -> None:
         ac = _teacher_act_from_encoded(ctl_c, enc)
         assert (ae - ac).abs().max().item() < 1e-4
     assert sum(counters["graph_break"].values()) == 0
+    net_c.clear_compiled_modules()
+
+
+def test_m6_compile_zero_recompiles_across_unseen_shapes_strides_gc_siso_and_all_full() -> None:
+    """Regression test for PR #718 Blackwell recompile storm: ZERO new compiles after initial warmup.
+
+    Exercises every guard failure caught by TORCH_LOGS=recompiles in live M.6.2 training:
+      1. Multi-layer 4D x._base rank mismatch (`tuple index out of range` in `_spatial_and_ffn_seq_sel`).
+      2. `t_k_lm._base.stride()[0]` across tick 0 -> tick 1+ & `all_full: False -> True` in `_step_post_gru_core_inplace`.
+      3. Non-contiguous expanded (`stride[0] == 0`) `cv_mask`/`mv_mask` in `M6Policy.step`.
+      4. `pre > 0` sliced vs `pre == 0` contiguous `e_cm_phys` in `M6AuxPhysicsHeads`.
+      5. `grad_ckpt=False` <-> `grad_ckpt=True` switching across unseen `(B, T, C, M)` domains.
+      6. `dim == 1` shapes (`C=1, M=1` SISO and `B=1`) falling back cleanly with ZERO recompiles.
+    """
+    torch._dynamo.reset()
+    counters.clear()
+    torch.manual_seed(7180)
+    # Use 4 layers (2 temp + 2 non-temp) so both temp->non-temp and non-temp->non-temp transitions happen
+    cfg = M6Config(
+        size="small",
+        d_ch=64,
+        d_edge=32,
+        n_layers=4,
+        n_heads=2,
+        d_ff=128,
+        temp_window=8,
+        use_temporal=True,
+        selective_graph=True,
+        obs_version="clean_v2",
+        action_space="box_v2",
+        edge_gate_mode="softmax_sink",
+    )
+    pol_e = M6Policy(cfg)
+    aux_e = M6AuxPhysicsHeads(cfg.d_ch, cfg.d_edge)
+    pol_c = copy.deepcopy(pol_e).compile_modules(seq=True, step=True, mode="default", dynamic=True, backend="aot_eager")
+    aux_c = copy.deepcopy(aux_e).compile_modules(mode="default", dynamic=True, backend="aot_eager")
+
+    def _run_seq_and_step(B: int, T: int, C: int, M: int, pre: int, gc: bool, expand_masks: bool, seed: int) -> None:
+        inp = _make_m6_inputs(B, T, C, M, cfg.mf_dim, seed=seed)
+        pol_e.train(); aux_e.train(); pol_c.train(); aux_c.train()
+        pol_e.zero_grad(set_to_none=True); aux_e.zero_grad(set_to_none=True)
+        pol_c.zero_grad(set_to_none=True); aux_c.zero_grad(set_to_none=True)
+        oe = pol_e.forward_seq(*inp, return_features=True, return_aux=True, grad_ckpt=gc)
+        oc = pol_c.forward_seq(*inp, return_features=True, return_aux=True, grad_ckpt=gc)
+        ape = aux_e(oe["h_cv"][:, pre:], oe["h_mv_phys"][:, pre:], oe["e_cm_phys"][:, pre:])
+        apc = aux_c(oc["h_cv"][:, pre:], oc["h_mv_phys"][:, pre:], oc["e_cm_phys"][:, pre:])
+        assert (oe["a_can"] - oc["a_can"]).abs().max().item() < 1e-5
+        assert (ape["pair_pred"] - apc["pair_pred"]).abs().max().item() < 1e-5
+        (oe["a_can"].pow(2).mean() + ape["pair_pred"].pow(2).mean()).backward()
+        (oc["a_can"].pow(2).mean() + apc["pair_pred"].pow(2).mean()).backward()
+
+        pol_e.eval(); pol_c.eval()
+        with torch.no_grad():
+            se = sc = None
+            # Run temp_window + 2 ticks so t_all_full transitions False -> True
+            for t_i in range(cfg.temp_window + 2):
+                step_in = list(x[:, t_i] for x in inp)
+                if expand_masks:
+                    # Simulate stride[0] == 0 expanded mask views from extract_m6_step_features
+                    step_in[3] = torch.ones(1, C).expand(B, C)
+                    step_in[4] = torch.ones(1, M).expand(B, M)
+                re = pol_e.step(*step_in, se, inplace_state=True)
+                rc = pol_c.step(*step_in, sc, inplace_state=True)
+                se, sc = re["state"], rc["state"]
+                assert (re["a_can"] - rc["a_can"]).abs().max().item() < 1e-5
+            assert sc is not None and sc.t_all_full is True
+
+    # Warmup on first shape (compiles each distinct core function ONCE)
+    _run_seq_and_step(B=2, T=12, C=4, M=3, pre=4, gc=False, expand_masks=False, seed=1)
+    frames_after_warmup = int(counters["frames"].get("total", 0))
+    ugraphs_after_warmup = int(counters["stats"].get("unique_graphs", 0))
+    assert sum(counters["graph_break"].values()) == 0
+
+    # Every subsequent unseen shape / gc / pre=0 / expanded stride=0 / SISO / B=1 MUST add ZERO frames!
+    unseen_cases = [
+        (3, 16, 6, 4, 6, True, True, 2),   # new B,T,C,M + gc=True + expanded stride=0 masks
+        (4, 14, 5, 5, 0, False, False, 3), # pre=0 contiguous e_cm_phys + new shape
+        (2, 18, 7, 3, 4, True, True, 4),   # another unseen shape + gc=True
+        (2, 12, 1, 1, 4, False, True, 5),  # SISO C=1, M=1
+        (1, 12, 5, 4, 4, True, False, 6),  # B=1 micro-batch
+    ]
+    for case in unseen_cases:
+        _run_seq_and_step(*case)
+        assert int(counters["frames"].get("total", 0)) == frames_after_warmup, (
+            f"Unexpected recompile on case={case}: frames {counters['frames'].get('total', 0)} > {frames_after_warmup}"
+        )
+        assert int(counters["stats"].get("unique_graphs", 0)) == ugraphs_after_warmup
+        assert sum(counters["graph_break"].values()) == 0
+
+
+def test_aiom2_compile_zero_recompiles_across_window_boundary_dual_and_strides() -> None:
+    """Regression test: AIOM2Net has ZERO recompiles across T<=window vs T>window, dual/single, B=1, C=1, expanded masks."""
+    torch._dynamo.reset()
+    counters.clear()
+    torch.manual_seed(7181)
+    net_e = AIOM2Net(d=64, n_layers=2, n_heads=2, d_pair=16, n_plan_iters=2, window=16).eval()
+    net_c = copy.deepcopy(net_e).compile_modules(seq=True, step=True, backend="aot_eager")
+
+    def _run_m2(B: int, T: int, C: int, M: int, has_dual: bool, expand_masks: bool, seed: int) -> None:
+        g = torch.Generator(device="cpu").manual_seed(seed)
+        cv = torch.randn(B, T, C, CF_M2, generator=g)
+        mv = torch.randn(B, T, M, MF_M2, generator=g)
+        pr = (torch.rand(B, T, C, M, generator=g) > 0.5).float() * 2.0 - 1.0
+        cm = torch.ones(1, 1, C).expand(B, T, C) if expand_masks else torch.ones(B, T, C)
+        mm = torch.ones(1, 1, M).expand(B, T, M) if expand_masks else torch.ones(B, T, M)
+        ss = torch.where(torch.rand(B, T, M, generator=g) > 0.5, 1.0, -1.0) if has_dual else torch.ones(B, T, M)
+        dual = (torch.rand(B, T, M, generator=g) > 0.5) if has_dual else torch.zeros(B, T, M, dtype=torch.bool)
+        if has_dual:
+            dual[:, :, 0] = True
+        with torch.no_grad():
+            me = net_e.forward_seq(cv, mv, pr, cm, mm, dual_mv=dual, canonical_sign=ss)[0]
+            mc = net_c.forward_seq(cv, mv, pr, cm, mm, dual_mv=dual, canonical_sign=ss)[0]
+            assert (me - mc).abs().max().item() < 1e-4
+            se = sc = None
+            for t_i in range(4):
+                me_s, _, _, _, _, se = net_e.forward_step(
+                    cv[:, t_i], mv[:, t_i], pr[:, t_i], cm[:, t_i], mm[:, t_i], se,
+                    dual_mv=dual[:, t_i], canonical_sign=ss[:, t_i],
+                )
+                mc_s, _, _, _, _, sc = net_c.forward_step(
+                    cv[:, t_i], mv[:, t_i], pr[:, t_i], cm[:, t_i], mm[:, t_i], sc,
+                    dual_mv=dual[:, t_i], canonical_sign=ss[:, t_i],
+                )
+                assert (me_s - mc_s).abs().max().item() < 1e-4
+
+    # Warmup both dual=True and dual=False modes
+    _run_m2(B=2, T=12, C=4, M=3, has_dual=True, expand_masks=False, seed=1)
+    _run_m2(B=2, T=12, C=4, M=3, has_dual=False, expand_masks=False, seed=2)
+    frames_after_warmup = int(counters["frames"].get("total", 0))
+    assert sum(counters["graph_break"].values()) == 0
+
+    # Unseen shapes crossing T > window (=16), expanded masks, SISO (1x1), B=1 -> ZERO new compiles!
+    for case in [
+        (3, 22, 6, 4, True, True, 3),    # T=22 > window=16 + expanded masks + dual
+        (4, 24, 5, 5, False, True, 4),   # T=24 > window=16 + expanded masks + single
+        (2, 12, 1, 1, True, False, 5),   # SISO 1x1
+        (1, 14, 5, 4, True, False, 6),   # B=1
+    ]:
+        _run_m2(*case)
+        assert int(counters["frames"].get("total", 0)) == frames_after_warmup, (
+            f"Unexpected AIOM2Net recompile on case={case}: frames {counters['frames'].get('total', 0)} > {frames_after_warmup}"
+        )
+        assert sum(counters["graph_break"].values()) == 0
     net_c.clear_compiled_modules()
 

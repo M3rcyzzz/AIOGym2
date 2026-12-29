@@ -435,10 +435,7 @@ def _wired_calm_dyn_step(
     l1: torch.Tensor,
     l2: torch.Tensor,
     v: torch.Tensor,
-    u0_d: torch.Tensor,
-    u1_d: torch.Tensor,
-    frac_d: torch.Tensor,
-    one_m_frac: torch.Tensor,
+    ud: torch.Tensor,
     lr: torch.Tensor,
     li: torch.Tensor,
     one_m_lr: torch.Tensor,
@@ -459,7 +456,6 @@ def _wired_calm_dyn_step(
     wc: torch.Tensor,
     rowm: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    ud = (one_m_frac * u0_d + frac_d * u1_d).unsqueeze(-1)
     sr_n = lr * sr - li * si + one_m_lr * ud
     si_n = lr * si + li * sr - li * ud
     fast = (K_cr * sr_n - K_ci * si_n).sum(dim=(-2, -1)) + bias + od_j
@@ -487,6 +483,19 @@ def _get_calm_step_fns(use_cuda_compile: bool) -> tuple[object, object]:
                     dyn_cfg.cache_size_limit = max(int(dyn_cfg.cache_size_limit), 128)
                 if hasattr(dyn_cfg, "accumulated_cache_size_limit"):
                     dyn_cfg.accumulated_cache_size_limit = max(int(dyn_cfg.accumulated_cache_size_limit), 512)
+            try:
+                import torch.fx.experimental._config as _fx_cfg
+
+                _fx_cfg.use_duck_shape = False
+            except Exception:
+                pass
+            try:
+                import torch._inductor.config as _ind_cfg
+
+                if hasattr(_ind_cfg, "triton") and hasattr(_ind_cfg.triton, "mix_order_reduction"):
+                    _ind_cfg.triton.mix_order_reduction = False
+            except Exception:
+                pass
             _COMPILED_CALM_STEPS = (
                 torch.compile(_wired_calm_act_step, dynamic=True, fullgraph=False),
                 torch.compile(_wired_calm_dyn_step, dynamic=True, fullgraph=False),
@@ -751,8 +760,35 @@ def calm_free_response_wired_linear(
     v = st_cur.v.to(dev, phys_dt)
     yt = st_cur.yt.to(dev, phys_dt)
 
-    use_compiled = (dev.type == "cuda") and (phys_dt == torch.float32) and (ncv > 0) and (nmv > 0)
+    use_compiled = (
+        (dev.type == "cuda")
+        and (phys_dt == torch.float32)
+        and (B >= 2)
+        and (ncv >= 2)
+        and (nmv >= 2)
+        and (nu >= 2)
+    )
     act_step_fn, dyn_step_fn = _get_calm_step_fns(use_compiled)
+    if use_compiled:
+        # Normalize hoisted constants & initial states to contiguous buffers once per horizon
+        # to prevent Dynamo stride specialization across domains (e.g. `fs_base` / `bias` views).
+        u, ua, xv = u.contiguous(), ua.contiguous(), xv.contiguous()
+        sr, si, l1, l2, v, yt = sr.contiguous(), si.contiguous(), l1.contiguous(), l2.contiguous(), v.contiguous(), yt.contiguous()
+        eff_sp, drive_cmd_base, integ = eff_sp.contiguous(), drive_cmd_base.contiguous(), integ.contiguous()
+        pv_idx_safe, kp, ki_dt = pv_idx_safe.contiguous(), kp.contiguous(), ki_dt.contiguous()
+        anti_windup, u_lo_pi, u_hi_pi = anti_windup.contiguous(), u_lo_pi.contiguous(), u_hi_pi.contiguous()
+        inner_pi_active, track_man_pi, track_u_drv = inner_pi_active.contiguous(), track_man_pi.contiguous(), track_u_drv.contiguous()
+        inv_sl_nom, mvm, sl_eff = inv_sl_nom.contiguous(), mvm.contiguous(), sl_eff.contiguous()
+        ulo_eff, uhi_eff, aa, one_m_aa = ulo_eff.contiguous(), uhi_eff.contiguous(), aa.contiguous(), one_m_aa.contiguous()
+        fs_base, fd, c_seat = fs_base.contiguous(), fd.contiguous(), c_seat.contiguous()
+        stick_mv, cap_on, c_lo, c_hi = stick_mv.contiguous(), cap_on.contiguous(), c_lo.contiguous(), c_hi.contiguous()
+        gam, mvf, q_anchor, mv_gain = gam.contiguous(), mvf.contiguous(), q_anchor.contiguous(), mv_gain.contiguous()
+        K_cr, K_ci, bias = K_cr.contiguous(), K_ci.contiguous(), bias.contiguous()
+        nlag, ig_mask, lam_ig, vc_ig = nlag.contiguous(), ig_mask.contiguous(), lam_ig.contiguous(), vc_ig.contiguous()
+        inv_tint, wa, ck, wb, wc, rowm = inv_tint.contiguous(), wa.contiguous(), ck.contiguous(), wb.contiguous(), wc.contiguous(), rowm.contiguous()
+        if not has_warp:
+            assert lr is not None and li is not None and one_m_lr is not None and al is not None and bl is not None
+            lr, li, one_m_lr, al, bl = lr.contiguous(), li.contiguous(), one_m_lr.contiguous(), al.contiguous(), bl.contiguous()
     n_flush = len(flush_updates)
 
     ys_out = torch.empty((B, P_rem, ncv), dtype=phys_dt, device=dev)
@@ -797,11 +833,22 @@ def calm_free_response_wired_linear(
             lr_j, li_j, one_m_lr_j, al_j, bl_j = lr, li, one_m_lr, al, bl
 
         u0_d = torch.gather(W_exp, 3, (t_pos - d0_j)[..., None])[..., 0]
-        u1_d = torch.gather(W_exp, 3, (t_pos - d1_j)[..., None])[..., 0] if has_frac else u0_d
+        if has_frac:
+            u1_d = torch.gather(W_exp, 3, (t_pos - d1_j)[..., None])[..., 0]
+            ud_j = (one_m_frac_j * u0_d + frac_j * u1_d).unsqueeze(-1)
+        else:
+            ud_j = u0_d.unsqueeze(-1)
 
         sr, si, l1, l2, v, yt = dyn_step_fn(  # type: ignore[operator]
-            sr, si, l1, l2, v, u0_d, u1_d, frac_j, one_m_frac_j, lr_j, li_j, one_m_lr_j,
-            K_cr, K_ci, bias, od_seq[:, j], nlag, al_j, bl_j, ig_mask, lam_ig, vc_ig,
+            sr, si, l1, l2, v, ud_j.contiguous() if use_compiled else ud_j,
+            lr_j.contiguous() if (use_compiled and has_warp) else lr_j,
+            li_j.contiguous() if (use_compiled and has_warp) else li_j,
+            one_m_lr_j.contiguous() if (use_compiled and has_warp) else one_m_lr_j,
+            K_cr, K_ci, bias, od_seq[:, j].contiguous() if use_compiled else od_seq[:, j],
+            nlag,
+            al_j.contiguous() if (use_compiled and has_warp) else al_j,
+            bl_j.contiguous() if (use_compiled and has_warp) else bl_j,
+            ig_mask, lam_ig, vc_ig,
             inv_tint, wa, ck, wb, wc, rowm,
         )
 

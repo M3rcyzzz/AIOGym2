@@ -1154,6 +1154,13 @@ class SpatioTemporalBlockV3(nn.Module):
                 _fx_cfg.use_duck_shape = False
             except Exception:
                 pass
+            try:
+                import torch._inductor.config as _ind_cfg
+
+                if hasattr(_ind_cfg, "triton") and hasattr(_ind_cfg.triton, "mix_order_reduction"):
+                    _ind_cfg.triton.mix_order_reduction = False
+            except Exception:
+                pass
         if seq:
             seq_kw: dict[str, Any] = {"dynamic": bool(seq_dynamic), "backend": str(backend)}
             if str(backend) == "inductor":
@@ -1287,14 +1294,12 @@ class SpatioTemporalBlockV3(nn.Module):
         sin = sin_base.to(q.dtype)
         q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
 
-        if T <= self.window:
-            yt = F.scaled_dot_product_attention(q, k, v, is_causal=True)
-        else:
-            ti = torch.arange(T, device=x.device)
-            diff = ti[:, None] - ti[None, :]
-            cmask = (diff >= 0) & (diff < self.window)
-            cbias = torch.zeros((T, T), device=x.device, dtype=q.dtype).masked_fill(~cmask, -1e4)
-            yt = F.scaled_dot_product_attention(q, k, v, attn_mask=cbias)
+        # Branchless windowed-causal SDPA mask (identical to `is_causal=True` when `T <= window`,
+        # avoiding `2 <= T <= window` TorchDynamo recompiles across `T = 192..288`).
+        ti = torch.arange(T, device=x.device)
+        diff = ti[:, None] - ti[None, :]
+        cmask = (diff >= 0) & (diff < self.window)
+        yt = F.scaled_dot_product_attention(q, k, v, attn_mask=cmask)
         yt = yt.transpose(1, 2).reshape(B, N, T, d).transpose(1, 2)
         x = x + self.out_t(yt) * on[..., None]
 
@@ -1349,12 +1354,24 @@ class SpatioTemporalBlockV3(nn.Module):
         t_offset: int = 0,
         on_weight: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        T = x.shape[1]
+        B, T, N, _ = x.shape
         cos_base = self._rope_cos[t_offset : t_offset + T]
         sin_base = self._rope_sin[t_offset : t_offset + T]
         on_w = on.clone() if on_weight is None else on_weight
-        fn = self._seq_compiled if self._seq_compiled is not None else self._forward_seq_core
-        return fn(x, on, pair_sym, z_pair, cos_base, sin_base, z_gram, on_w)
+        can_comp = (self._seq_compiled is not None) and (B >= 2) and (T >= 2) and (ncv >= 2) and ((N - ncv) >= 2)
+        if can_comp:
+            assert self._seq_compiled is not None
+            return self._seq_compiled(
+                x.contiguous(),
+                on.contiguous(),
+                pair_sym.contiguous(),
+                z_pair.contiguous(),
+                cos_base,
+                sin_base,
+                z_gram.contiguous() if z_gram is not None else None,
+                on_w.contiguous(),
+            )
+        return self._forward_seq_core(x, on, pair_sym, z_pair, cos_base, sin_base, z_gram, on_w)
 
     def _forward_step_static(
         self,
@@ -1490,24 +1507,44 @@ class SpatioTemporalBlockV3(nn.Module):
             else:
                 meta4 = torch.tensor([s_clamped, ptr, lptr, filled], device=x.device, dtype=torch.long)
                 s_t, ptr_t, lptr_t, filled_t = meta4[0:1], meta4[1:2], meta4[2:3], meta4[3:4]
-            step_fn = self._step_compiled if self._step_compiled is not None else self._forward_step_static
-            x = step_fn(
-                x,
-                on,
-                pair_sym,
-                z_pair,
-                cache.k_ring,
-                cache.v_ring,
-                cache.k_lag_ring,
-                cache.v_lag_ring,
-                s_t,
-                ptr_t,
-                lptr_t,
-                filled_t,
-                z_gram,
-                on_w,
-                cache.w_lag_ring,
-            )
+            can_comp = (self._step_compiled is not None) and (B >= 2) and (ncv >= 2) and ((N - ncv) >= 2)
+            step_fn = self._step_compiled if can_comp else self._forward_step_static
+            if can_comp:
+                x = step_fn(
+                    x.contiguous(),
+                    on.contiguous(),
+                    pair_sym.contiguous(),
+                    z_pair.contiguous(),
+                    cache.k_ring,
+                    cache.v_ring,
+                    cache.k_lag_ring,
+                    cache.v_lag_ring,
+                    s_t,
+                    ptr_t,
+                    lptr_t,
+                    filled_t,
+                    z_gram.contiguous() if z_gram is not None else None,
+                    on_w.contiguous(),
+                    cache.w_lag_ring,
+                )
+            else:
+                x = step_fn(
+                    x,
+                    on,
+                    pair_sym,
+                    z_pair,
+                    cache.k_ring,
+                    cache.v_ring,
+                    cache.k_lag_ring,
+                    cache.v_lag_ring,
+                    s_t,
+                    ptr_t,
+                    lptr_t,
+                    filled_t,
+                    z_gram,
+                    on_w,
+                    cache.w_lag_ring,
+                )
             cache.ptr = (ptr + 1) % W
             cache.lag_ptr = (lptr + 1) % W_lag
             cache.filled = filled
