@@ -57,6 +57,9 @@ from aio.m6.privileged import (
     cat_priv_states, compute_gae_advantages, compute_rma_latent_align_loss,
     extract_m6_priv_step_features, load_priv_teacher_checkpoint, select_priv_state,
 )
+from aio.m6.paired_recovery import (
+    PairedForkSnapshot, capture_paired_fork_snapshot, choose_paired_fork_plan, collect_paired_recovery_traj,
+)
 from aio.train import MuonAdamW
 from hflash.core.step import observe as hflash_observe, step as hflash_step
 from hflash.core.types import L_FAIL, ProcessBatch, SimState
@@ -168,6 +171,11 @@ class M6TrainConfig:
     include_siso: bool = True
     gauge_invariance_aug: bool = False
     gauge_aug_prob: float = DEFAULT_GAUGE_AUG_PROB
+    paired_recovery_prob: float = 0.0
+    paired_recovery_horizon: int = 48
+    paired_recovery_max_units: int = 8
+    paired_recovery_diff_coef: float = 0.50
+    paired_recovery_id_ticks: int = 6
     guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast"
     ticket_hash_mode: Literal["full", "legacy_8b"] = "full"
 
@@ -309,6 +317,21 @@ class M6TrainConfig:
         self.gauge_invariance_aug = bool(self.gauge_invariance_aug)
         if not (math.isfinite(float(self.gauge_aug_prob)) and 0.0 <= float(self.gauge_aug_prob) <= 1.0):
             raise ValueError(f"gauge_aug_prob must be in [0.0, 1.0], got {self.gauge_aug_prob}")
+        if not (math.isfinite(float(self.paired_recovery_prob)) and 0.0 <= float(self.paired_recovery_prob) <= 1.0):
+            raise ValueError(f"paired_recovery_prob must be in [0.0, 1.0], got {self.paired_recovery_prob}")
+        self.paired_recovery_prob = float(self.paired_recovery_prob)
+        if int(self.paired_recovery_horizon) < 1:
+            raise ValueError(f"paired_recovery_horizon must be >= 1, got {self.paired_recovery_horizon}")
+        self.paired_recovery_horizon = int(self.paired_recovery_horizon)
+        if int(self.paired_recovery_max_units) < 1:
+            raise ValueError(f"paired_recovery_max_units must be >= 1, got {self.paired_recovery_max_units}")
+        self.paired_recovery_max_units = int(self.paired_recovery_max_units)
+        if not (math.isfinite(float(self.paired_recovery_diff_coef)) and float(self.paired_recovery_diff_coef) >= 0.0):
+            raise ValueError(f"paired_recovery_diff_coef must be finite and >= 0, got {self.paired_recovery_diff_coef}")
+        self.paired_recovery_diff_coef = float(self.paired_recovery_diff_coef)
+        if int(self.paired_recovery_id_ticks) < 1:
+            raise ValueError(f"paired_recovery_id_ticks must be >= 1, got {self.paired_recovery_id_ticks}")
+        self.paired_recovery_id_ticks = int(self.paired_recovery_id_ticks)
         self.oracle_replan_every = max(1, int(self.oracle_replan_every))
         self.oracle_replan_every_stu = max(1, int(self.oracle_replan_every_stu))
         if not (math.isfinite(float(self.oracle_stu_dev_tol)) and float(self.oracle_stu_dev_tol) >= 0.0):
@@ -1122,6 +1145,8 @@ class M6Trainer:
                 ).to(self.device)
         self.anchor_policy: Optional[M6Policy] = None
         self.recent_ring: deque[dict[str, Any]] = deque(maxlen=max(1, int(cfg.recent_ring_size)))
+        self.pair_ring: deque[dict[str, Any]] = deque(maxlen=4)
+        self._pair_fresh_this_step: bool = False
 
         init_aux_sd = None
         if cfg.init_from:
@@ -1183,6 +1208,8 @@ class M6Trainer:
         self.phase1_teacher_net = None
         self.rma_align_head = None
         self.recent_ring.clear()
+        self.pair_ring.clear()
+        self._pair_fresh_this_step = False
         self.policy.load_state_dict(self.ema_policy.state_dict(), strict=True)
         self.anchor_policy = copy.deepcopy(self.ema_policy).to(self.device).eval()
         for p in self.anchor_policy.parameters():
@@ -1540,9 +1567,21 @@ class M6Trainer:
         rma_buf: dict[str, list[torch.Tensor]] = {k: [] for k in ("z_cv", "z_mv", "z_edge")}
         roll_trip = torch.zeros(B, device=dev, dtype=torch.bool)
         has_lin: Optional[torch.Tensor] = None
+        self._pair_fresh_this_step = False
+        do_pair, pair_h_rec, pair_t_fork, pair_rng = choose_paired_fork_plan(
+            cfg.paired_recovery_prob, t_ctrl, pre, cfg.paired_recovery_horizon,
+            need_blind_wait=(unpaired or has_outer_pi), seed=cfg.seed, step_idx=step_idx,
+        )
+        pair_snap: Optional[PairedForkSnapshot] = None
 
         for t_i in range(t_ctrl):
             k_sim = pre + t_i
+            if do_pair and t_i == pair_t_fork and pair_rng is not None:
+                pair_snap = capture_paired_fork_snapshot(
+                    t_i, k_sim, state, pol_st, obs_tr, prev_yt,
+                    stu_idx=stu_idx, need_stu=need_stu, max_units=cfg.paired_recovery_max_units,
+                    rng=pair_rng, device=dev, sim_device=sim_dev,
+                )
             if has_orc and t_i == t_handoff:
                 st_handoff = state.clone()
             obs_t = hflash_observe(batch, state, k_sim, units="normalized", unpaired=unpaired)
@@ -2001,12 +2040,36 @@ class M6Trainer:
         })
         if aux_tr_l:
             traj["aux_trusted_mask"] = _to_cpu_pinned(torch.stack(aux_tr_l, dim=1), pin_cpu)
+        op_cost_v = float(costs.mean().item())
+        trip_rate_v = float(roll_trip.float().mean().item())
+        pair_sim_ticks = 0
+        if pair_snap is not None and pair_rng is not None:
+            p_idx_dev = pair_snap.pair_idx
+            batch_A_pair = batch.select_units(p_idx_dev.to(sim_dev))
+            prior_A_pair = prior_b.index_select(0, p_idx_dev).detach().clone()
+            gauge_A_pair = gauge.select_units(p_idx_dev) if gauge is not None else None
+            del batch, state, st_handoff, pol_st, obs_tr, priv_obs_tr, oracle, omni_wcl_oracle, aux_oracle, teacher_ctl
+            del seq_buf, ora_l, fut_l, auth_l, alive_l, clean_l, ucap_l, cost_l, evt_l, aux_buf, rma_buf, costs, evt_t
+            del ora_all, auth_all, act_mask, mm_full, alive_c, t_stu_buf, stu_clip_l
+            pair_traj, pair_st = collect_paired_recovery_traj(
+                policy=self.policy, m6_cfg=self.m6_cfg, batch_A=batch_A_pair, snap=pair_snap,
+                main_traj_cpu=traj, prior_single=prior_A_pair, prior_mode=tkt.prior_mode,
+                gauge_single=gauge_A_pair, H_rec=pair_h_rec, oracle_horizon=int(cfg.oracle_horizon),
+                guard_mode=cfg.guard_mode, calm=bool(tkt.quiet), wcl_tanh_cap=wcl_tanh_cap,
+                omni_wcl_whole_unit=bool(cfg.omni_wcl_whole_unit), id_ticks=int(cfg.paired_recovery_id_ticks),
+                device=dev, ac_type=self.ac_type, use_bf16=self.use_bf16, rng=pair_rng,
+                mask_obs_fn=_mask_obs_by_prior,
+            )
+            if bool(pair_traj["pair_diff_mask"].any().item()):
+                self.pair_ring.append(pair_traj)
+                self._pair_fresh_this_step = True
+            pair_sim_ticks = int(pair_st["sim_ticks"])
         if was_train:
             self.policy.train()
         return traj, {
             "domain": str(tkt.domain), "family": str(tkt.family), "prior_mode": str(tkt.prior_mode),
-            "op_cost": float(costs.mean().item()), "trip_rate": float(roll_trip.float().mean().item()),
-            "tbh": float(tbh), "sim_ticks": int(B * t_ctrl),
+            "op_cost": op_cost_v, "trip_rate": trip_rate_v,
+            "tbh": float(tbh), "sim_ticks": int(B * t_ctrl) + pair_sim_ticks,
             "t_env_s": float(t_env_s), "t_rollout_s": float(time.perf_counter() - t0_r),
         }
 
@@ -2031,18 +2094,40 @@ class M6Trainer:
         aux_sgn_s_tot = aux_sgn_n_tot = 0.0
         sel_bg_s_tot = sel_bg_n_tot = 0.0
         sel_bce_hits = 0
+        pair_diff_a = pair_sgn_s = pair_sgn_n = pair_zmae_s = pair_zmae_n = pair_obs_s = pair_obs_n = 0.0
+        pair_hits = 0
+        pair_fresh = bool(self._pair_fresh_this_step)
+        self._pair_fresh_this_step = False
 
         for u_i in range(n_upd):
-            traj = self.recent_ring[-1] if (u_i % 2 == 0 or len(self.recent_ring) == 1) else self._rng.choice(list(self.recent_ring))
+            if len(self.pair_ring) > 0 and u_i == n_upd - 1:
+                traj = self.pair_ring[-1] if (pair_fresh or len(self.pair_ring) == 1) else self._rng.choice(list(self.pair_ring))
+            else:
+                traj = self.recent_ring[-1] if (u_i % 2 == 0 or len(self.recent_ring) == 1) else self._rng.choice(list(self.recent_ring))
             B, T, C, M, pre = (
                 int(traj["cv_feat"].shape[0]), int(traj["cv_feat"].shape[1]), int(traj["cv_feat"].shape[2]),
                 int(traj["mv_feat"].shape[2]), int(traj["pre_steps"]),
             )
+            is_pair_traj = "pair_diff_mask" in traj
             use_gc = should_use_grad_ckpt(C, M, cfg, seq_len=T, m6_cfg=self.m6_cfg)
             mb = max(1, min(B, resolve_micro_batch(C, cfg, n_mv=M, seq_len=T, m6_cfg=self.m6_cfg, use_grad_ckpt=use_gc)))
+            if is_pair_traj:
+                if mb < 2:
+                    use_gc = True
+                    mb = max(2, min(B, resolve_micro_batch(C, cfg, n_mv=M, seq_len=T, m6_cfg=self.m6_cfg, use_grad_ckpt=True)))
+                mb = min(B, max(2, (mb // 2) * 2))
             total_am_s = traj["action_mask"].float().sum()
             has_am = float(total_am_s.item()) > 0.5
             am_denom = total_am_s.clamp_min(1.0).to(dev)
+            if is_pair_traj:
+                total_pd_s = traj["pair_diff_mask"].float().sum()
+                has_pd = float(total_pd_s.item()) > 0.5
+                pd_denom = total_pd_s.clamp_min(1.0).to(dev)
+                pair_obs_s += float(total_pd_s.item())
+                pair_obs_n += float(traj["action_mask"][0::2].float().sum().item())
+            else:
+                has_pd = False
+                pd_denom = torch.ones((), device=dev, dtype=torch.float32)
             mb_aux = use_aux and bool(traj.get("aux_targets"))
             mb_sel_bce = use_sel_bce and mb_aux
             mb_rma = use_rma and bool(traj.get("rma_targets"))
@@ -2064,6 +2149,11 @@ class M6Trainer:
             u_aux_sgn_n = z0.clone()
             u_sel_bg_s = z0.clone()
             u_sel_bg_n = z0.clone()
+            u_pd_t = z0.clone()
+            u_pd_sgn_s = z0.clone()
+            u_pd_sgn_n = z0.clone()
+            u_pd_zm_s = z0.clone()
+            u_pd_zm_n = z0.clone()
             t_rel_c = torch.arange(pre, T, device=dev, dtype=torch.long) if mb_aux else None
 
             for b0 in range(0, B, mb):
@@ -2107,6 +2197,23 @@ class M6Trainer:
                         u_tabs = u_tabs + (ora.abs() * am_f).sum()
                 else:
                     l_pi = l_z = l_rail = z0
+
+                if is_pair_traj and has_pd:
+                    da_stu = a_can[1::2] - a_can[0::2]
+                    da_ora = ora[1::2].float() - ora[0::2].float()
+                    pdm = traj["pair_diff_mask"][b0 // 2 : b1 // 2].to(dev, non_blocking=True)
+                    dk_p = traj["dir_known"][sl][0::2].to(dev, non_blocking=True)
+                    pdm_f = pdm.float() * torch.where(dk_p[:, None, :], 1.0, BLIND_WEIGHT)
+                    l_pair_diff = (F.smooth_l1_loss(da_stu, da_ora, beta=0.03, reduction="none") * pdm_f).sum() / pd_denom
+                    with torch.no_grad():
+                        big_pd = pdm & (da_ora.abs() > 0.02)
+                        zero_pd = pdm & (da_ora.abs() <= 0.02)
+                        u_pd_sgn_s = u_pd_sgn_s + (((da_stu * da_ora) > 0) & big_pd).sum().to(torch.float32)
+                        u_pd_sgn_n = u_pd_sgn_n + big_pd.sum().to(torch.float32)
+                        u_pd_zm_s = u_pd_zm_s + ((da_stu - da_ora).abs() * zero_pd.float()).sum()
+                        u_pd_zm_n = u_pd_zm_n + zero_pd.sum().to(torch.float32)
+                else:
+                    l_pair_diff = z0
 
                 l_sel_bce = z0
                 if ap is not None:
@@ -2156,6 +2263,7 @@ class M6Trainer:
 
                 loss_mb = (
                     l_pi + l_rail
+                    + (float(cfg.paired_recovery_diff_coef) * l_pair_diff if (is_pair_traj and has_pd and float(cfg.paired_recovery_diff_coef) > 0.0) else 0.0)
                     + (float(cfg.aux_coef) * w * l_aux if ap is not None else 0.0)
                     + (float(cfg.sel_bce_coef) * w * l_sel_bce if (ap is not None and mb_sel_bce) else 0.0)
                     + (float(cfg.rma_align_coef) * w * l_rma if (mb_rma and self.rma_align_head is not None) else 0.0)
@@ -2169,21 +2277,29 @@ class M6Trainer:
                 u_aux_t = u_aux_t + l_aux.detach() * w
                 u_sel_bce_t = u_sel_bce_t + l_sel_bce.detach() * w
                 u_rma_t = u_rma_t + l_rma.detach() * w
+                u_pd_t = u_pd_t + l_pair_diff.detach()
 
             (
-                u_tot, u_pi, u_z, u_aux, u_sel_bce, u_rma,
+                u_tot, u_pi, u_z, u_aux, u_sel_bce, u_rma, u_pd,
                 u_mu_max_v, u_ag_s, u_ag_n, u_pabs_v, u_tabs_v,
                 u_asgn_s, u_asgn_n, u_sbg_s, u_sbg_n,
+                u_pds_s, u_pds_n, u_pdz_s, u_pdz_n,
             ) = torch.stack((
-                u_tot_t, u_pi_t, u_z_t, u_aux_t, u_sel_bce_t, u_rma_t,
+                u_tot_t, u_pi_t, u_z_t, u_aux_t, u_sel_bce_t, u_rma_t, u_pd_t,
                 u_mu_max, u_agree_s, u_agree_n, u_pabs, u_tabs,
                 u_aux_sgn_s, u_aux_sgn_n, u_sel_bg_s, u_sel_bg_n,
+                u_pd_sgn_s, u_pd_sgn_n, u_pd_zm_s, u_pd_zm_n,
             )).tolist()
             mu_abs_max = max(mu_abs_max, u_mu_max_v)
             agree_s += u_ag_s; agree_n += u_ag_n
             pabs_s += u_pabs_v; tabs_s += u_tabs_v
             aux_sgn_s_tot += u_asgn_s; aux_sgn_n_tot += u_asgn_n
             sel_bg_s_tot += u_sbg_s; sel_bg_n_tot += u_sbg_n
+            if is_pair_traj:
+                pair_diff_a += u_pd
+                pair_sgn_s += u_pds_s; pair_sgn_n += u_pds_n
+                pair_zmae_s += u_pdz_s; pair_zmae_n += u_pdz_n
+                pair_hits += 1
 
             gn = 0.0
             if any_g:
@@ -2205,6 +2321,10 @@ class M6Trainer:
             "loss_total": tot_a / d, "loss_pi": pi_a / d, "loss_aux": aux_a / d, "loss_rma": rma_a / d,
             "sel_bce": (sel_bce_a / float(sel_bce_hits)) if sel_bce_hits > 0 else None,
             "sel_bg_frac": (sel_bg_s_tot / sel_bg_n_tot) if sel_bg_n_tot > 0.5 else None,
+            "loss_pair_diff": (pair_diff_a / float(pair_hits)) if pair_hits > 0 else None,
+            "pair_diff_sign_agree": (pair_sgn_s / pair_sgn_n) if pair_sgn_n > 0.5 else None,
+            "pair_diff_zero_mae": (pair_zmae_s / pair_zmae_n) if pair_zmae_n > 0.5 else None,
+            "pair_diff_obs_frac": (pair_obs_s / pair_obs_n) if pair_obs_n > 0.5 else None,
             "mu_abs_max": float(mu_abs_max),
             "pi_over_z": (pi_a / max(z_a, 1e-8)) if z_a > 1e-8 else None,
             "sign_agree": (agree_s / agree_n) if agree_n > 0.0 else None,
@@ -3355,6 +3475,9 @@ class M6Trainer:
                         row["sel_bce"] = us["sel_bce"]
                     if us.get("sel_bg_frac") is not None:
                         row["sel_bg_frac"] = us["sel_bg_frac"]
+                    for _pk in ("loss_pair_diff", "pair_diff_sign_agree", "pair_diff_zero_mae", "pair_diff_obs_frac"):
+                        if us.get(_pk) is not None:
+                            row[_pk] = us[_pk]
                     pz_s = f"{us['pi_over_z']:.3f}" if us["pi_over_z"] is not None else "n/a"
                     sa_s = f"{us['sign_agree']:.3f}" if us["sign_agree"] is not None else "n/a"
                     ax_s = f"{us['aux_sign_acc']:.3f}" if us["aux_sign_acc"] is not None else "n/a"
@@ -3366,10 +3489,16 @@ class M6Trainer:
                         if us.get("sel_bce") is not None
                         else ""
                     )
+                    pair_s = (
+                        f" pair={us['loss_pair_diff']:.4f}"
+                        + (f"(s={us['pair_diff_sign_agree']:.2f})" if us.get("pair_diff_sign_agree") is not None else "")
+                        if us.get("loss_pair_diff") is not None
+                        else ""
+                    )
                     print(
                         f"[m6:p1 step={step}/{tot}] {cs['domain']}({cs['family']}) p_stu={p_stu:.2f} "
                         f"op={cs['op_cost']:.2f} loss={us['loss_total']:.4f} pi/z={pz_s} sign={sa_s} "
-                        f"amp={us['amp_ratio']:.2f} mu={us['mu_abs_max']:.2f} tbh={tbh_s} aux={ax_s}{sel_s}{rma_s} "
+                        f"amp={us['amp_ratio']:.2f} mu={us['mu_abs_max']:.2f} tbh={tbh_s} aux={ax_s}{sel_s}{pair_s}{rma_s} "
                         f"gn={us['grad_norm']:.2f} ticks={self.cum_sim_ticks / 1e6:.2f}M "
                         f"t={time.perf_counter() - ts0:.1f}s",
                         flush=True,

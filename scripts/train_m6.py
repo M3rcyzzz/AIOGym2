@@ -134,6 +134,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Enable training-only representation-invariance gauge augmentation (cv_band & mv_slew_nom scaling; #591 #104)",
     )
     ap.add_argument("--gauge-aug-prob", type=float, default=0.35)
+    ap.add_argument("--paired-recovery-prob", type=float, default=0.0)
+    ap.add_argument("--paired-recovery-horizon", type=int, default=48)
+    ap.add_argument("--paired-recovery-max-units", type=int, default=8)
+    ap.add_argument("--paired-recovery-diff-coef", type=float, default=0.50)
+    ap.add_argument("--paired-recovery-id-ticks", type=int, default=6)
     ap.add_argument("--guard-mode", type=str, default="adaptive_fast", choices=("adaptive", "adaptive_fast", "static_guarded", "fixed"))
 
     # Phase 2
@@ -242,6 +247,11 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         use_work_order=bool(args.use_work_order),
         use_mother_graph=bool(args.use_mother_graph), include_siso=bool(args.include_siso),
         gauge_invariance_aug=bool(args.gauge_invariance_aug), gauge_aug_prob=float(args.gauge_aug_prob),
+        paired_recovery_prob=float(args.paired_recovery_prob),
+        paired_recovery_horizon=int(args.paired_recovery_horizon),
+        paired_recovery_max_units=int(args.paired_recovery_max_units),
+        paired_recovery_diff_coef=float(args.paired_recovery_diff_coef),
+        paired_recovery_id_ticks=int(args.paired_recovery_id_ticks),
         guard_mode=str(args.guard_mode),  # type: ignore[arg-type]
         phase2_algo=str(args.phase2_algo),  # type: ignore[arg-type]
         phase2_gae_lambda=float(args.phase2_gae_lambda),
