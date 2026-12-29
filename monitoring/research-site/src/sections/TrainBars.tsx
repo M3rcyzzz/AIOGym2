@@ -80,11 +80,24 @@ export type TrainRun = {
   hardware?: HardwareTelemetry | null
   curves?: RunCurves | null
 }
+export type ColabQuota = {
+  ok: boolean
+  stale?: boolean
+  updated?: number | null
+  compute_units_balance?: number | null
+  usage_rate_cu_per_hr?: number | null
+  g4_rate_cu_per_hr?: number | null
+  g4_hours_remaining?: number | null
+  active_assignments?: number | null
+  rate_source?: "live" | "cached" | "reference" | string
+  error?: string
+}
 export type TrainStatus = {
   updated: number; source: string; runs: TrainRun[]
   bench_refs?: BenchRefs | null
   workers?: Record<string, { ok: boolean; stale: boolean; updated?: number | null; runs: number; error?: string }>
   colab_sessions?: Record<string, { ok: boolean; stale: boolean; updated?: number | null; runs: number; error?: string }>
+  colab_quota?: ColabQuota | null
 }
 export type TrainLabel = { prefix: string; en: string; zh: string; show?: boolean }
 
