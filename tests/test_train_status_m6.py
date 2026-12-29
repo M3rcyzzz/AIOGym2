@@ -1086,4 +1086,78 @@ def test_m6_stage_all_label_switches_to_phase2_from_live_metrics_or_step():
     assert zh_p2_step == "AIO M.6.2.250M.ZeroKnob · 二阶段纯黑盒强化学习 · 种子 6201"
 
 
+def test_parse_colab_usage_output_and_quota_collection(tmp_path):
+    raw_text = (
+        "\n[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)\n"
+        "Current balance: 591.68 compute units\n"
+        "Usage rate: 12.35/hr\n"
+        "Active assignments: 1\n"
+    )
+    parsed = ts.parse_colab_usage_output(raw_text)
+    assert parsed == {
+        "compute_units_balance": 591.68,
+        "usage_rate_cu_per_hr": 12.35,
+        "active_assignments": 1,
+    }
+    assert ts.parse_colab_usage_output("no balance here") is None
+
+    cache_p = tmp_path / "cache.json"
+    now = 1_800_000_000.0
+
+    # 1. Live active G4 session computes hours from live rate and caches g4_rate_cu_per_hr
+    out_live = ts.collect(
+        now=now,
+        cache_path=cache_p,
+        colab_sessions="aio-m62-g4-1",
+        colab_poll_fn=lambda *a, **k: [],
+        colab_usage_fn=lambda **k: parsed,
+    )
+    q = out_live["colab_quota"]
+    assert q["ok"] is True
+    assert q["stale"] is False
+    assert q["compute_units_balance"] == 591.68
+    assert q["g4_rate_cu_per_hr"] == 12.35
+    assert q["g4_hours_remaining"] == 47.9
+    assert q["rate_source"] == "live"
+
+    # 2. Idle between 24h G4 recycles (active_assignments=0, usage_rate=0) reuses cached G4 rate
+    out_idle = ts.collect(
+        now=now + 60,
+        cache_path=cache_p,
+        colab_sessions="auto",
+        colab_discover_fn=lambda **k: [],
+        colab_poll_fn=lambda *a, **k: [],
+        colab_usage_fn=lambda **k: {
+            "compute_units_balance": 580.0,
+            "usage_rate_cu_per_hr": 0.0,
+            "active_assignments": 0,
+        },
+    )
+    q_idle = out_idle["colab_quota"]
+    assert q_idle["ok"] is True
+    assert q_idle["stale"] is False
+    assert q_idle["g4_rate_cu_per_hr"] == 12.35
+    assert q_idle["rate_source"] == "cached"
+    assert q_idle["g4_hours_remaining"] == round(580.0 / 12.35, 1)
+
+    # 3. Transient `colab usage` failure falls back gracefully to stale cached quota
+    def _boom(**k):
+        raise RuntimeError("network timeout")
+
+    out_stale = ts.collect(
+        now=now + 120,
+        cache_path=cache_p,
+        colab_sessions="aio-m62-g4-1",
+        colab_poll_fn=lambda *a, **k: [],
+        colab_usage_fn=_boom,
+    )
+    q_stale = out_stale["colab_quota"]
+    assert q_stale["ok"] is False
+    assert q_stale["stale"] is True
+    assert q_stale["compute_units_balance"] == 580.0
+    assert q_stale["g4_hours_remaining"] == round(580.0 / 12.35, 1)
+    assert q_stale["error"] == "RuntimeError"
+
+
+
 

@@ -5,6 +5,7 @@ import { useLang, type Tr } from "@/lib/i18n"
 import { cn } from "@/lib/utils"
 import type {
   BenchRefs,
+  ColabQuota,
   EvalCurvePoint,
   HardwareTelemetry,
   TrainCurvePoint,
@@ -1118,6 +1119,45 @@ export function selectCurveRuns(
   return doneFlagship.slice(0, 1)
 }
 
+function ColabG4HoursBadge({ quota, tr }: { quota: ColabQuota | null | undefined; tr: Tr }) {
+  const hours = quota?.g4_hours_remaining
+  if (hours == null || !Number.isFinite(hours) || hours < 0) return null
+  const hStr = hours >= 100 ? String(Math.round(hours)) : hours.toFixed(1)
+  const bal = quota?.compute_units_balance
+  const rate = quota?.g4_rate_cu_per_hr
+  const rateTag =
+    quota?.rate_source === "live"
+      ? tr("live rate", "实时速率")
+      : quota?.rate_source === "cached"
+        ? tr("last observed rate", "上次实测速率")
+        : tr("reference rate", "参考速率")
+  const staleSuffix = quota?.stale ? tr(" · cached snapshot", " · 缓存快照") : ""
+  const tip =
+    bal != null && Number.isFinite(bal) && rate != null && Number.isFinite(rate) && rate > 0
+      ? tr(
+          `Colab balance ${bal.toFixed(1)} compute units · ${rate.toFixed(2)} units/h (${rateTag})${staleSuffix}`,
+          `Colab 余额 ${bal.toFixed(1)} 计算单元 · ${rate.toFixed(2)} 单元/小时（${rateTag}）${staleSuffix}`,
+        )
+      : tr(`Estimated remaining Colab G4 runtime${staleSuffix}`, `预计 Colab G4 剩余可用时长${staleSuffix}`)
+  const isLow = hours < 12
+  return (
+    <Badge
+      variant="outline"
+      title={tip}
+      className={cn(
+        "num text-[12px] font-normal",
+        quota?.stale
+          ? "border-border text-muted-foreground"
+          : isLow
+            ? "border-[var(--warn)]/50 bg-[var(--warn)]/10 text-foreground"
+            : "border-border bg-[var(--surface)] text-foreground/90",
+      )}
+    >
+      {tr(`Colab G4 ~${hStr} h left`, `Colab G4 剩余约 ${hStr} 小时`)}
+    </Badge>
+  )
+}
+
 export function TrainStandby({
   status,
   now,
@@ -1139,6 +1179,7 @@ export function TrainStandby({
             {tr("Live training curves", "实时训练曲线")}
           </h4>
           <StatusBadge running={false}>{tr("Standby", "待命中")}</StatusBadge>
+          <ColabG4HoursBadge quota={status.colab_quota} tr={tr} />
         </div>
         <span className="num text-[12.5px] text-muted-foreground">
           {tr(`${where} · synced ${spanTime(age, tr)} ago`, `${where} · ${spanTime(age, tr)}前同步`)}
@@ -1201,6 +1242,7 @@ export function TrainCurves({
               {tr("Blackwell GPU", "Blackwell GPU")}
             </Badge>
           )}
+          <ColabG4HoursBadge quota={status.colab_quota} tr={tr} />
         </div>
         <span className="text-[12.5px] text-muted-foreground">
           {tr("Auto-refreshes every 60 s", "每 60 秒自动刷新")}

@@ -45,6 +45,7 @@ CANONICAL_8_SUITES = MAIN_7_SUITES + (BLIND_UNPAIRED_SUITE,)
 FULL_SUITES = set(CANONICAL_8_SUITES)
 WORKER_TIMEOUT = 15.0
 COLAB_TIMEOUT = 20.0
+DEFAULT_COLAB_G4_CU_PER_HR = 12.35
 COLAB_PROBE_MARK = '@@AIO_COLAB_PROBE@@'
 COLAB_RUNS_ROOTS = ('/content/runs', '/content/AIOGym2/runs', '/content/aio')
 CURVE_MAX_TRAIN_POINTS = 120
@@ -3402,6 +3403,90 @@ def discover_colab_sessions(timeout=15.0):
     return sessions
 
 
+def parse_colab_usage_output(stdout):
+    """Parse `colab usage` CLI text output into numeric compute-unit balance, hourly rate, and assignment count."""
+    if not stdout:
+        return None
+    m_bal = re.search(r'Current\s+balance:\s*([-+]?\d+(?:\.\d+)?)\s*compute\s+units', stdout, re.I)
+    if not m_bal:
+        return None
+    bal = float(m_bal.group(1))
+    if not math.isfinite(bal) or bal < 0.0:
+        return None
+    m_rate = re.search(r'Usage\s+rate:\s*([-+]?\d+(?:\.\d+)?)\s*/\s*hr', stdout, re.I)
+    rate = float(m_rate.group(1)) if m_rate else 0.0
+    if not math.isfinite(rate) or rate < 0.0:
+        rate = 0.0
+    m_cnt = re.search(r'Active\s+assignments:\s*(\d+)', stdout, re.I)
+    cnt = int(m_cnt.group(1)) if m_cnt else 0
+    return dict(
+        compute_units_balance=round(bal, 2),
+        usage_rate_cu_per_hr=round(rate, 2),
+        active_assignments=max(0, cnt),
+    )
+
+
+def poll_colab_usage(timeout=15.0):
+    """Query Colab compute-unit balance & live burn rate via `colab usage` (read-only, zero account PII)."""
+    p = subprocess.run(
+        [_colab_bin(), 'usage'],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding='utf-8',
+        errors='replace',
+        timeout=timeout,
+        env=_colab_env(),
+    )
+    if p.returncode != 0:
+        err = (p.stderr or p.stdout or '').strip().splitlines()
+        raise RuntimeError(err[-1] if err else f'colab usage exited {p.returncode}')
+    parsed = parse_colab_usage_output(p.stdout or '')
+    if parsed is None:
+        raise RuntimeError('unparseable colab usage output')
+    return parsed
+
+
+def _build_colab_quota_payload(raw_usage, *, now, prev_cached=None, has_g4_session=False):
+    """Build sanitized `colab_quota` telemetry with estimated remaining Blackwell G4 hours."""
+    bal = max(0.0, float(raw_usage.get('compute_units_balance') or 0.0))
+    rate = max(0.0, float(raw_usage.get('usage_rate_cu_per_hr') or 0.0))
+    n_act = max(0, int(raw_usage.get('active_assignments') or 0))
+    if not math.isfinite(bal):
+        return None
+    if not math.isfinite(rate):
+        rate = 0.0
+
+    prev_rate = None
+    if isinstance(prev_cached, dict):
+        pr = prev_cached.get('g4_rate_cu_per_hr')
+        if isinstance(pr, (int, float)) and math.isfinite(pr) and float(pr) > 0.0:
+            prev_rate = float(pr)
+
+    if n_act >= 1 and rate > 0.0 and (has_g4_session or n_act == 1):
+        g4_rate = round(rate / float(n_act), 2)
+        rate_source = 'live'
+    elif prev_rate is not None:
+        g4_rate = round(prev_rate, 2)
+        rate_source = 'cached'
+    else:
+        g4_rate = DEFAULT_COLAB_G4_CU_PER_HR
+        rate_source = 'reference'
+
+    g4_hours = round(bal / g4_rate, 1) if g4_rate > 0.0 else None
+    return dict(
+        ok=True,
+        stale=False,
+        updated=round(now),
+        compute_units_balance=round(bal, 2),
+        usage_rate_cu_per_hr=round(rate, 2),
+        g4_rate_cu_per_hr=g4_rate,
+        g4_hours_remaining=g4_hours,
+        active_assignments=n_act,
+        rate_source=rate_source,
+    )
+
+
 def _colab_probe_script(runs_roots=COLAB_RUNS_ROOTS, max_points=CURVE_MAX_TRAIN_POINTS, alpha=CURVE_OP_EMA_ALPHA):
     """Pure-stdlib read-only Colab VM probe (ZERO torch/cuda imports, never interferes with training)."""
     body = r'''import json, os, shlex, subprocess, time
@@ -3872,6 +3957,7 @@ def collect(
     colab_timeout=COLAB_TIMEOUT,
     colab_poll_fn=None,
     colab_discover_fn=None,
+    colab_usage_fn=None,
 ):
     now = now or time.time()
     runs = []
@@ -3993,6 +4079,26 @@ def collect(
                     runs=len(stale_runs), error=type(e).__name__,
                 )
 
+    colab_quota = None
+    if colab_raw and (colab_usage_fn is not None or colab_poll_fn is None):
+        u_fn = colab_usage_fn or poll_colab_usage
+        prev_q = cache.get('colab_quota') if isinstance(cache, dict) else None
+        has_g4_session = any(
+            ('g4' in str(s or '').lower() or 'g4' in str(hw or '').lower())
+            for s, hw in resolved_sessions
+        ) or any(_is_flagship_g4_run(r) for r in runs)
+        try:
+            raw_u = u_fn(timeout=min(15.0, float(colab_timeout)))
+            if isinstance(raw_u, dict):
+                colab_quota = _build_colab_quota_payload(
+                    raw_u, now=now, prev_cached=prev_q, has_g4_session=has_g4_session,
+                )
+                if colab_quota is not None and isinstance(cache, dict):
+                    cache['colab_quota'] = dict(colab_quota)
+        except Exception as e:
+            if isinstance(prev_q, dict) and now - (prev_q.get('updated') or 0) <= keep_h * 3600:
+                colab_quota = dict(prev_q, ok=False, stale=True, error=type(e).__name__)
+
     if cache is not None:
         _save_worker_cache(cpath, cache)
 
@@ -4009,6 +4115,8 @@ def collect(
         out['workers'] = worker_meta
     if colab_meta is not None:
         out['colab_sessions'] = colab_meta
+    if colab_quota is not None:
+        out['colab_quota'] = colab_quota
     return _enforce_payload_budget(out, max_bytes=PAYLOAD_BUDGET_BYTES)
 
 
