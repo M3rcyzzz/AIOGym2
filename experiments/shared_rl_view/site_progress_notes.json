@@ -1,8 +1,8 @@
 {
-  "as_of": "2026-12-28T13:40+08:00",
+  "as_of": "2026-12-29T19:12+08:00",
   "status": {
-    "pill": "Public release · AIO M.2.30M.OmniPlan (30.4M · 57.38 on 11-track Bench v2) · Active flagship: AIO M.6.1.250M.Selective (250M)",
-    "pill_zh": "公开版本 · AIO M.2.30M.OmniPlan（3040 万参数 · 11 赛道 Bench v2 均分 57.38）· 当前旗舰：AIO M.6.1.250M.Selective（2.5 亿参数）"
+    "pill": "Public release · AIO M.2.30M.OmniPlan (30.4M · 57.38 on 11-track Bench v2) · Active flagship: AIO M.6.2.250M.ZeroKnob (250M)",
+    "pill_zh": "公开版本 · AIO M.2.30M.OmniPlan（3040 万参数 · 11 赛道 Bench v2 均分 57.38）· 当前旗舰：AIO M.6.2.250M.ZeroKnob（2.5 亿参数）"
   },
   "model": {
     "repo": "M3rcyzzz/AIO1",
@@ -34,12 +34,12 @@
   },
   "sim_rl": {
     "state": "active",
-    "pill": "Active flagship · AIO M.6.1.250M.Selective (250M)",
-    "pill_zh": "主力演进 · AIO M.6.1.250M.Selective（2.5 亿参数）",
-    "title": "Public weights stay AIO M.2.30M.OmniPlan; AIO M.6.250M reached +18.77 / 100 at step 100 and transitions to AIO M.6.1.250M.Selective",
-    "title_zh": "公开权重维持 AIO M.2.30M.OmniPlan；AIO M.6.250M 第 100 步达 +18.77 / 100 后切换至 AIO M.6.1.250M.Selective",
-    "text": "On the bounded [-100, 120] 720-step Full DEV suite (0 = Hold, 100 = causal Oracle; references: 53.01 for published AIO M.2.30M.OmniPlan, 57.82 for Static-model MPC), AIO M.6.250M with single-loop SISO coverage and full online physics auxiliary supervision reached +18.77 / 100 at step 100 (97.62% safe; secondary diagnostics: mean loss 55.77, 62.4% in-band; up from +16.24 / 100 at step 50; separate 384-step Screen reached +20.32 / 100 at step 75 with 100.0% safety and 67.9% in-band). All 6 scored DEV suites stayed positive at 100.0% safety—setting new AIO M.6.250M highs on plantwide 48×20 (+56.35 / 100) and wired cascade 12×5 (+12.70 / 100)—while the mixing-tank cascade mechanistic plant turned positive for the first time (+9.35 / 100; quadruple-tank +98.39 / 100, evaporator +97.43 / 100). Two diagnostics isolated why AIO M.6.250M still trailed published AIO M.2.30M.OmniPlan (53.01, gap 34.24 points) and Static-model MPC (57.82, gap 39.05 points): on the 720-step single-loop SISO (1×1) diagnostic (16 units, 100.0% safe), published AIO M.2.30M.OmniPlan scored 90.22 / 100 versus 77.91 / 100 for pre-SISO AIO M.6.250M Phase 1 and 78.03 / 100 for Phase 2 closed-loop RL (67% of the gap in unknown-sign blind control); and on an independent-loop scale-invariance probe appending up to 47 zero-coupling companion loops (384 steps, 100.0% safe), uniform cross-loop averaging and un-gated global attention diluted target-loop valve moves to 0.36× amplitude (−19.76 points with known pairing, 99.96 → 80.20 / 100, versus −7.31 points for AIO M.2.30M.OmniPlan) and 0.32× in blind control (−51.00 points, 78.59 → 27.59 / 100). Preserving the step-100 checkpoint, mainline Blackwell GPU training now transitions to AIO M.6.1.250M.Selective (250M), combining selective null-slot cross-loop aggregation with a zero-value attention sink, independent-loop and shared-resource contention stitch plus gauge-invariance training, and write-point closed-loop cascade physics supervision. The frozen 11-track AIOGym Bench v2 remains untouched until training decisively exceeds the published reference, and published weights stay AIO M.2.30M.OmniPlan (30.4M).",
-    "text_zh": "在 [-100, 120] 逐台有界 720 步完整开发集（0 = 不动基准 Hold，100 = 因果 Oracle；参照线：公开版 AIO M.2.30M.OmniPlan 为 53.01，静态模型 MPC 为 57.82）上，纳入单回路 SISO 覆盖与全量在线物理辅助监督的 AIO M.6.250M 在第 100 步达到 +18.77 / 100（97.62% 安全；辅助诊断：平均损失 55.77，62.4% 在带宽内；高于第 50 步的 +16.24 / 100；同期独立 384 步快评第 75 步达 +20.32 / 100，100.0% 安全，67.9% 在带宽内）。全部 6 条可计分开发子集均保持 100.0% 安全且全线为正，其中超大规模 48×20（+56.35 / 100）与串级多层级 12×5（+12.70 / 100）双双刷新 AIO M.6.250M 新高，混合槽串级机理装置首次翻正至 +9.35 / 100（四容水箱 +98.39 / 100，蒸发器 +97.43 / 100）。两项定向诊断明确了 AIO M.6.250M 仍落后公开版 AIO M.2.30M.OmniPlan（53.01，差 34.24 分）与静态模型 MPC（57.82，差 39.05 分）的结构原因：在 720 步单回路 SISO（1×1）诊断（16 套装置，全员 100.0% 安全）中，公开版得 90.22 / 100，而未含 SISO 的 AIO M.6.250M 一阶段与二阶段闭环强化学习分别为 77.91 / 100 与 78.03 / 100（67% 差距来自未知方向盲控）；在拼接至多 47 台零耦合伴随回路的独立回路尺度不变性探针（384 步，100.0% 安全）中，均匀跨回路平均与无门控全局注意力把目标回路动作幅值稀释至 0.36×（已知配对跌落 19.76 分，99.96 → 80.20 / 100，对比公开版仅跌落 7.31 分），盲控下更稀释至 0.32×（跌落 51.00 分，78.59 → 27.59 / 100）。在保留第 100 步里程碑权重的前提下，Blackwell GPU 主力训练现正切换至 2.5 亿参数旗舰 AIO M.6.1.250M.Selective，整合三项架构与训练升级：带空槽选择性跨回路聚合与零值注意力吸收槽、独立回路拼接与共用资源争用及规范不变性训练，以及基于实际写入点的串级闭环物理监督。冻结 11 赛道 AIOGym Bench v2 在训练显著超越公开参照线前保持未触碰，公开权重维持为 AIO M.2.30M.OmniPlan（3040 万参数）。"
+    "pill": "Active flagship · AIO M.6.2.250M.ZeroKnob (250M)",
+    "pill_zh": "主力演进 · AIO M.6.2.250M.ZeroKnob（2.5 亿参数）",
+    "title": "Public weights stay AIO M.2.30M.OmniPlan; AIO M.6.2.250M.ZeroKnob climbs to +38.93 / 100 on 720-step Full DEV",
+    "title_zh": "公开权重维持 AIO M.2.30M.OmniPlan；AIO M.6.2.250M.ZeroKnob 在 720 步完整开发集攀升至 +38.93 / 100",
+    "text": "On the bounded [-100, 120] 720-step Full DEV suite (0 = Hold, 100 = causal Oracle; references: 53.01 for published AIO M.2.30M.OmniPlan, 57.82 for Static-model MPC), the active 250M-parameter single-track pure-graph flagship AIO M.6.2.250M.ZeroKnob completed its initial 500-step Phase 1 distillation run at +33.75 / 100 (97.62% safe; secondary diagnostics: mean loss 46.04, 66.2% in-band), keeping all 6 scored development suites positive at 100.0% safety (standard 12×5 +31.21, 24×10 +23.50, plantwide 48×20 +47.95, wired cascade 12×5 +19.30, concurrent faults 12×5 +45.60, and blind control 12×5 +34.95). Independent development diagnostics on the zero-knob architecture verified near-exact representation invariance (0.0015% mean relative valve-move drift under affine engineering-unit transforms, 0.0000% under 4× display-span rescaling, and 0.1102% under 5× nominal slew-rate rescaling, nearly three orders of magnitude tighter than the 80.0% mean drift on AIO M.2.30M.OmniPlan) alongside 97.16 / 100 on paired N=48 independent-loop stitching. Continuing Phase 1 distillation with single-loop SISO coverage on Blackwell GPU, AIO M.6.2.250M.ZeroKnob has climbed further to +38.93 / 100 at step 300 of the continuation (97.62% safe; secondary diagnostics: mean loss 40.78, 66.3% in-band; rising from +18.66 at step 50, +24.77 at step 100, +31.99 at step 150, +21.94 at step 200, and +32.80 at step 250, where plantwide 48×20 reached +60.07 / 100 and blind 12×5 reached +44.56 / 100 at 100.0% safety), narrowing the gap to published AIO M.2.30M.OmniPlan (53.01) to 14.08 points and Static-model MPC (57.82) to 18.89 points. Controlled ablations from the 500-step checkpoint also showed that abruptly dropping teacher guidance for pure black-box reinforcement learning either stalled near the starting point (+31.47 / 100 under a tight policy-drift constraint) or destabilized when that constraint was loosened, while mixing different teachers across ports on mixed-wiring plants introduced cross-port opposition (66.13 mixed-teacher ceiling vs. 70.40 with whole-unit consistent cascade supervision). Next work finishes this continuation curve and transitions to whole-unit consistent supervision before evaluating autonomous experience accumulation. The frozen 11-track AIOGym Bench v2 remains untouched until development training decisively surpasses the published reference, and published weights stay AIO M.2.30M.OmniPlan (30.4M).",
+    "text_zh": "在 [-100, 120] 逐台有界 720 步完整开发集（0 = 不动基准 Hold，100 = 因果 Oracle；参照线：公开版 AIO M.2.30M.OmniPlan 为 53.01，静态模型 MPC 为 57.82）上，当前主力 2.5 亿参数单轨纯图旗舰 AIO M.6.2.250M.ZeroKnob 完成首轮 500 步一阶段蒸馏并达到 +33.75 / 100（97.62% 安全；辅助诊断：平均损失 46.04，66.2% 在带宽内），全部 6 条可计分开发赛道均保持 100.0% 安全且全线为正（标准 12×5 +31.21、24×10 +23.50、超大规模 48×20 +47.95、串级写入点 12×5 +19.30、并发故障 12×5 +45.60、盲控 12×5 +34.95）。独立开发集探针证实零旋钮架构具备近似精确的表征不变性（工程量纲仿射变换平均相对动作漂移 0.0015%，4× 显示量程重标定 0.0000%，5× 名义速率限幅重标定 0.1102%，较公开版 AIO M.2.30M.OmniPlan 的 80.0% 均值收紧近三个数量级），并在已知配对 N=48 独立回路拼接上达到 97.16 / 100。在 Blackwell GPU 上延续含单回路 SISO 覆盖的一阶段蒸馏后，AIO M.6.2.250M.ZeroKnob 在续训第 300 步进一步攀升至 +38.93 / 100（97.62% 安全；辅助诊断：平均损失 40.78，66.3% 在带宽内；走势由第 50 步 +18.66、第 100 步 +24.77、第 150 步 +31.99、第 200 步 +21.94、第 250 步 +32.80 稳步上行，其中第 250 步超大规模 48×20 达 +60.07 / 100、盲控 12×5 达 +44.56 / 100 且 6 条赛道均保持 100.0% 安全），将与公开版 AIO M.2.30M.OmniPlan（53.01）的差距收窄至 14.08 分，距静态模型 MPC（57.82）收窄至 18.89 分。同起点对照实验同时表明，直接撤除教师引导转入纯黑盒强化学习在强策略漂移约束下停滞于起点附近（+31.47 / 100），放松约束则触发失稳；而在混合接线装置上按端口拼接不同教师会引入跨端口对抗（端口拼接上限 66.13，对照整台统一闭环串级教师 70.40）。下一步将跑完当前续训曲线并切入整台统一监督，再验证自主经验积累路径。冻结 11 赛道 AIOGym Bench v2 在开发集训练显著超越公开参照线前保持未触碰，公开权重维持为 AIO M.2.30M.OmniPlan（3040 万参数）。"
   },
   "exam_note": {
     "en": "All benchmark charts and tables below come from the latest audited official 11-track AIOGym Bench v2 evaluation (physical units; unified bounded [−100, +120] scale with 0 = Hold and 100 = causal oracle MPC) for the published AIO M.2.30M.OmniPlan (30.4M) model alongside Static-model MPC. Building on the original 6 core tracks (69.84 vs. 77.11), Bench v2 adds 5 industrial-reality tracks—blind control 12×5, single-loop SISO 1×1, wired cascade 12×5, scale invariance N=48, and representation invariance & physical adaptation—giving an 11-track overall mean of 57.38 (100.0% safe) and a paired 8-track MPC-comparable mean of 61.05 vs. 68.56 (both 100.0% safe). Static-model MPC requires a known plant model and is marked — on the 3 blind / unpaired tracks (sub-track known-model figures are listed in the summary table). On the 14 held-out mechanistic plants, Hold trips on 2 plants (drum boiler and benzene–toluene column), so that suite remains a raw-loss footnote (15.00 vs. 2.56, 100.0% safe). The independent 900-step blind test on unseen topologies and external SciPy ODE plants also evaluates the published AIO M.2.30M.OmniPlan checkpoint.",
@@ -50,29 +50,29 @@
     "finding": "On the official 11-track AIOGym Bench v2, AIO M.2.30M.OmniPlan stays 100.0% safe across all 11 tracks and all 14 held-out mechanistic plants, averaging 57.38 overall (69.84 vs. 77.11 across the original 6 core tracks, 61.05 vs. 68.56 across the 8 MPC-comparable tracks, and 42.43 across the 5 industrial-reality tracks). It leads Static-model MPC on permanent drift 12×5 (77.71 vs. 61.74), standard 12×5 (83.46 vs. 82.69), and invariance & adaptation (63.06 vs. 62.63), reaches 93.77 across the 6 industrial mechanistic plants, stays 100.0% safe on all 14 held-out mechanistic plants (mean control loss 15.00 vs. 2.56), and scores 50.12 on blind 12×5 control and 56.08 on single-loop SISO 1×1 without requiring a plant model on blind units. On the independent 900-step blind evaluation, it averages 82.0 vs. Static-model MPC across 4 unseen extreme MIMO topologies (97.9% safe) and 91.4% recovery (3/3 safe) on paired external SciPy ODE plants.",
     "bottleneck_title": "Wired cascade write-points, N=48 loop dilution, representation drift, and large MIMO expose concrete structural gaps",
     "bottleneck": "The 5 industrial-reality tracks average 42.43 and isolate four specific bottlenecks in AIO M.2.30M.OmniPlan. On wired cascade 12×5, it scores only 6.29 vs. 23.19 for Static-model MPC (and 81.58 for the write-point closed-loop Causal Oracle), falling to −75.30 on outer-loop PI cascade setpoints with 21.0% inner-PI combat. On scale invariance N=48, appending 47 uncoupled companion loops drops its score by −28.01 points (36.59 overall; −42.67 on unknown-pairing blind cases, shrinking target-loop amplitude to 0.44×; 58.96 vs. 89.49 for Static-model MPC on the 4 paired cases). On invariance & adaptation, although 5× nominal slew-rate miscalibration collapses Static-model MPC (−29.53), AIO M.2.30M.OmniPlan still shows 80.0% mean relative valve-move drift under representation rescaling (136.0% under 5× nominal slew rescaling and 72.6% under 4× display-span rescaling) and scores 47.53 on true physical adaptation vs. 96.90 for Static-model MPC. On single-loop SISO 1×1 (56.08 overall), it scores 56.01 vs. 73.79 for Static-model MPC across the 28 known-model units. Across the original MIMO tracks, it also trails on 24×10 (60.35 vs. 87.48), 48×20 (44.19 vs. 68.77), concurrent faults (59.55 vs. 63.68), the fed-batch bioreactor (loss 167.32 vs. 9.37), and zero-prior centered external SciPy ODE blind starts (−3.8%, 2/3 safe).",
-    "next_title": "AIO M.6.1.250M.Selective directly targets cross-loop dilution, gauge invariance, and closed-loop cascade physics",
-    "next": "These audited Bench v2 gaps directly motivate the active 250M-parameter flagship AIO M.6.1.250M.Selective. Earlier 21M pure-neural runs plateaued around +10 to +13 on the bounded [-100, 120] 720-step Full DEV suite (97.62% safety), while AIO M.6.250M reached +18.77 / 100 at step 100 with single-loop SISO coverage and full online physics auxiliary supervision (97.62% safe; mean loss 55.77, 62.4% in-band; 384-step Screen +20.32 / 100 at step 75 with 100.0% safety; setting AIO M.6.250M highs on plantwide 48×20 at +56.35 / 100 and wired cascade 12×5 at +12.70 / 100, and turning the mixing-tank cascade mechanistic plant positive at +9.35 / 100). However, targeted SISO (90.22 for published AIO M.2.30M.OmniPlan vs. 77.91–78.03 for pre-SISO AIO M.6.250M) and N=48 companion-loop probes (0.36× paired / 0.32× blind amplitude dilution, −19.76 paired / −51.00 blind points) confirmed that uniform cross-loop averaging and un-gated global attention dilute unrelated loops just as Bench v2 exposes on AIO M.2.30M.OmniPlan. Mainline Blackwell GPU training therefore runs AIO M.6.1.250M.Selective with selective null-slot cross-loop aggregation and a zero-value attention sink, independent-loop and shared-resource contention stitch plus gauge-invariance training, and write-point closed-loop cascade physics supervision. The frozen 11-track AIOGym Bench v2 remains untouched until development training decisively surpasses the published reference (53.01 for AIO M.2.30M.OmniPlan, 57.82 for Static-model MPC)."
+    "next_title": "AIO M.6.2.250M.ZeroKnob reaches +38.93 / 100 on 720-step Full DEV with near-exact gauge invariance",
+    "next": "These audited Bench v2 gaps directly motivate the active 250M-parameter single-track pure-graph flagship AIO M.6.2.250M.ZeroKnob. Replacing uniform cross-loop averaging and scale-sensitive inputs with a zero-knob pure-graph formulation, independent-loop stitching, and write-point closed-loop cascade supervision lifted bounded [-100, 120] 720-step Full DEV performance from +18.77 / 100 on earlier AIO M.6.250M runs to +33.75 / 100 at the end of initial 500-step Phase 1 distillation (97.62% safe; all 6 scored suites positive at 100.0% safety) and +38.93 / 100 at step 300 of the active Blackwell GPU continuation (97.62% safe; secondary diagnostics: mean loss 40.78, 66.3% in-band; plantwide 48×20 reaching +60.07 / 100 and blind 12×5 reaching +44.56 / 100 at step 250). Development probes also confirmed near-exact representation invariance (0.0015% engineering-unit affine drift, 0.0000% under 4× display-span rescaling, 0.1102% under 5× nominal slew rescaling) and 97.16 / 100 on paired N=48 independent-loop stitching. Because mixed-wiring ablations showed port-level teacher mixing creates cross-port opposition (66.13 vs. 70.40 whole-unit consistent cascade teacher), subsequent training moves to whole-unit consistent supervision once the current continuation finishes. The frozen 11-track AIOGym Bench v2 remains untouched until development training decisively surpasses the published reference (53.01 for AIO M.2.30M.OmniPlan, 57.82 for Static-model MPC)."
   },
   "insights_zh": {
     "finding_title": "公开版 30.4M 模型在 11 赛道 AIOGym Bench v2 均分 57.38（8 条同卷可比赛道 61.05 对 68.56），全程 100% 安全",
     "finding": "在正式 11 赛道 AIOGym Bench v2 上，AIO M.2.30M.OmniPlan 在全部 11 条赛道与 14 套留出机理装置上均保持 100.0% 安全率，11 赛道总均分 57.38（原有 6 条核心赛道 69.84 对静态模型 MPC 77.11；8 条同卷可比赛道 61.05 对 68.56；5 条新增与盲控现实赛道均分 42.43）。模型在永久漂移 12×5（77.71 对 61.74）、标准 12×5（83.46 对 82.69）以及表征不变性与物理适应（63.06 对 62.63）领先静态模型 MPC，6 套工业机理装置均分 93.77，14 套留出机理装置零跳停（平均控制损失 15.00 对 2.56），在盲控 12×5（50.12）与单回路 SISO 1×1（56.08）上无模型也能稳定控制。在独立 900 步盲测中，公开版在 4 组未见极端 MIMO 拓扑相对静态模型 MPC 均分 82.0（安全率 97.9%），3 套配对外部 SciPy ODE 装置平均恢复率 91.4%（3/3 安全）。",
     "bottleneck_title": "串级写入点对抗、N=48 回路稀释、表征漂移与大规模 MIMO 暴露明确结构短板",
     "bottleneck": "5 条新增与盲控现实赛道均分 42.43，集中暴露了 AIO M.2.30M.OmniPlan 的四项结构短板。在串级写入点 12×5 上，模型仅得 6.29，低于静态模型 MPC 的 23.19（实际写入点闭环因果 Oracle 为 81.58），其中外环 PI 串级设定值子集跌至 −75.30 且出现 21.0% 内环 PI 对抗。在尺度不变性 N=48 上，拼接 47 台无耦合伴随回路使其得分骤降 −28.01 分（总分 36.59；未知配对盲控跌落 −42.67 分，目标回路动作幅值缩至 0.44×；4 套已知配对样本得 58.96，对照静态模型 MPC 为 89.49）。在表征不变性与物理适应上，虽然 5× 名义速率限幅失配导致静态模型 MPC 崩盘（−29.53），但 AIO M.2.30M.OmniPlan 在纯表征重标定下仍有 80.0% 平均相对动作漂移（5× 名义速率重标定 136.0%，4× 显示量程重标定 72.6%），且真实物理适应子集仅得 47.53（静态模型 MPC 为 96.90）。在单回路 SISO 1×1（总分 56.08）的 28 套已知模型单元上，模型得 56.01，落后静态模型 MPC 的 73.79。在原有 MIMO 赛道上，24×10（60.35 对 87.48）、48×20（44.19 对 68.77）、并发故障 12×5（59.55 对 63.68）、补料分批生物反应器（损失 167.32 对 9.37）以及零先验居中外部 SciPy ODE 盲控初态（−3.8%，2/3 安全）也仍有差距。",
-    "next_title": "AIO M.6.1.250M.Selective 针对性解决跨回路稀释、量纲规范不变性与闭环串级物理",
-    "next": "上述 Bench v2 审计短板直接对应 2.5 亿参数旗舰 AIO M.6.1.250M.Selective 的架构与训练设计。此前 2100 万参数精简实验在 [-100, 120] 有界 720 步完整开发集止步于 +10 至 +13（安全率 97.62%），而 AIO M.6.250M 加入单回路 SISO 覆盖与全量在线物理辅助监督后第 100 步达 +18.77 / 100（97.62% 安全；平均损失 55.77，62.4% 在带宽内；384 步快评第 75 步达 +20.32 / 100，100.0% 安全；在超大规模 48×20 达 +56.35 / 100、串级多层级 12×5 达 +12.70 / 100，并首次使混合槽串级机理装置翻正至 +9.35 / 100）。但定向 SISO（公开版 90.22 对比未含 SISO 的 AIO M.6.250M 77.91–78.03）与 N=48 伴随回路探针（已知配对 0.36× / 盲控 0.32× 动作稀释，跌落 −19.76 / −51.00 分）证实，均匀跨回路平均与无门控全局注意力同样会稀释无耦合回路。因此主力 Blackwell GPU 训练切换至 AIO M.6.1.250M.Selective，整合带空槽选择性跨回路聚合与零值注意力吸收槽、独立回路拼接与共用资源争用及规范不变性训练，以及基于实际写入点的串级闭环物理监督。冻结 11 赛道 AIOGym Bench v2 在开发集显著超越公开参照线（公开版 53.01、静态模型 MPC 57.82）前保持未触碰。"
+    "next_title": "AIO M.6.2.250M.ZeroKnob 在 720 步完整开发集升至 +38.93 / 100，并实现近似精确表征不变性",
+    "next": "上述 Bench v2 审计短板直接驱动了当前 2.5 亿参数单轨纯图旗舰 AIO M.6.2.250M.ZeroKnob 的迭代。通过以零旋钮纯图结构、独立回路拼接与基于实际写入点的闭环串级监督取代原有的均匀跨回路平均与量程敏感输入，模型在 [-100, 120] 逐台有界 720 步完整开发集上由早期 AIO M.6.250M 的 +18.77 / 100 跃升至首轮 500 步一阶段蒸馏的 +33.75 / 100（97.62% 安全；全部 6 条可计分赛道 100.0% 安全且全线为正），并在当前 Blackwell GPU 续训第 300 步进一步升至 +38.93 / 100（97.62% 安全；辅助诊断：平均损失 40.78，66.3% 在带宽内；第 250 步超大规模 48×20 达 +60.07 / 100、盲控 12×5 达 +44.56 / 100）。开发集探针同时验证了近似精确的表征不变性（工程量纲仿射漂移 0.0015%，4× 显示量程重标定 0.0000%，5× 名义速率限幅重标定 0.1102%）以及已知配对 N=48 独立回路拼接 97.16 / 100。鉴于混合接线消融显示按端口拼接不同教师会引起跨端口对抗（上限 66.13 对整台统一闭环串级教师 70.40），后续训练将在跑完当前续训后切入整台统一监督。冻结 11 赛道 AIOGym Bench v2 在开发集训练显著超越公开参照线（公开版 AIO M.2.30M.OmniPlan 为 53.01，静态模型 MPC 为 57.82）前保持未触碰。"
   },
   "timeline": [
+    {
+      "date": "2026-12-29 19:12",
+      "tone": "good",
+      "text": "AIO M.6.2.250M.ZeroKnob (250M single-track pure-graph flagship) climbed to +38.93 / 100 (97.62% safe) at step 300 of its Phase 1 continuation on the bounded [-100, 120] 720-step Full DEV suite (secondary diagnostics: mean loss 40.78, 66.3% in-band; narrowing the gap to published AIO M.2.30M.OmniPlan at 53.01 to 14.08 points and Static-model MPC at 57.82 to 18.89 points). Its completed initial 500-step Phase 1 run scored +33.75 / 100 (97.62% safe) with all 6 scored development suites positive at 100.0% safety (standard 12×5 +31.21, 24×10 +23.50, plantwide 48×20 +47.95, wired cascade 12×5 +19.30, concurrent faults 12×5 +45.60, blind 12×5 +34.95), while step 250 of the continuation pushed plantwide 48×20 to +60.07 / 100 and blind 12×5 to +44.56 / 100. Development diagnostics verified near-exact zero-knob representation invariance (0.0015% engineering-unit affine drift, 0.0000% under 4× display-span rescaling, 0.1102% under 5× nominal slew rescaling) and 97.16 / 100 on paired N=48 independent-loop stitching. Controlled ablations further confirmed that whole-unit consistent cascade supervision outperforms port-mixed teachers (70.40 vs. 66.13 ceiling). The frozen 11-track AIOGym Bench v2 remains untouched, and published weights stay AIO M.2.30M.OmniPlan (30.4M).",
+      "text_zh": "AIO M.6.2.250M.ZeroKnob（2.5 亿参数单轨纯图旗舰）在 [-100, 120] 逐台有界 720 步完整开发集的一阶段续训第 300 步攀升至 +38.93 / 100（97.62% 安全；辅助诊断：平均损失 40.78，66.3% 在带宽内；距公开版 AIO M.2.30M.OmniPlan 的 53.01 收窄至 14.08 分，距静态模型 MPC 的 57.82 收窄至 18.89 分）。其首轮 500 步一阶段蒸馏收官于 +33.75 / 100（97.62% 安全），全部 6 条可计分开发赛道保持 100.0% 安全且全线为正（标准 12×5 +31.21、24×10 +23.50、超大规模 48×20 +47.95、串级写入点 12×5 +19.30、并发故障 12×5 +45.60、盲控 12×5 +34.95）；续训第 250 步进一步将超大规模 48×20 推至 +60.07 / 100、盲控 12×5 推至 +44.56 / 100。开发集探针验证了近似精确的零旋钮表征不变性（工程量纲仿射漂移 0.0015%，4× 显示量程重标定 0.0000%，5× 名义速率限幅重标定 0.1102%）以及已知配对 N=48 独立回路拼接 97.16 / 100；对照消融亦证实整台统一闭环串级监督优于端口拼接教师（上限 70.40 对 66.13）。冻结 11 赛道 AIOGym Bench v2 保持未触碰，公开权重维持为 AIO M.2.30M.OmniPlan（3040 万参数）。"
+    },
     {
       "date": "2026-12-28 13:40",
       "tone": "good",
       "text": "Upgraded the frozen benchmark standard to the official 11-track AIOGym Bench v2 (bounded [−100, +120] unified 0–100 scale) and completed the audited baseline evaluation of published AIO M.2.30M.OmniPlan (30.4M) alongside Static-model MPC. Across all 11 tracks plus 14 held-out mechanistic plants, AIO M.2.30M.OmniPlan stays 100.0% safe and averages 57.38 overall (69.84 vs. 77.11 across the original 6 core tracks; 61.05 vs. 68.56 across the 8 MPC-comparable tracks; 42.43 across the 5 industrial-reality tracks: blind control 12×5 50.12, single-loop SISO 1×1 56.08, wired cascade 12×5 6.29, scale invariance N=48 36.59, and invariance & adaptation 63.06 vs. 62.63). Physical diagnostics pinpoint the structural priorities for active AIO M.6.1.250M.Selective training: outer-loop PI cascade combat (−75.30, 21.0% inner-PI combat vs. 81.58 write-point closed-loop Causal Oracle), N=48 companion-loop dilution (−28.01 drop, 0.44× amplitude; −42.67 in unknown-pairing blind cases), and representation drift (80.0% mean relative valve-move drift; 47.53 physical adaptation vs. 96.90 for Static-model MPC). Published weights stay AIO M.2.30M.OmniPlan while AIO M.6.1.250M.Selective trains strictly on separate development suites.",
       "text_zh": "正式启用 11 赛道冻结基准 AIOGym Bench v2（单台有界 [−100, +120] 统一 0–100 分），并完成公开版 AIO M.2.30M.OmniPlan（3040 万参数）与静态模型 MPC 的全量同卷审计评测。在全部 11 条赛道与 14 套留出机理装置上，AIO M.2.30M.OmniPlan 保持 100.0% 安全率，11 赛道总均分 57.38（原有 6 条核心赛道 69.84 对 77.11；8 条同卷可比赛道 61.05 对 68.56；5 条工业现实考量赛道均分 42.43：盲控 12×5 50.12、单回路 SISO 1×1 56.08、串级写入点 12×5 6.29、尺度不变性 N=48 36.59、表征不变性与物理适应 63.06 对 62.63）。物理诊断直接锁定当前 AIO M.6.1.250M.Selective 旗舰训练的核心攻关目标：外环 PI 串级对抗（−75.30，21.0% 内环对抗，对比实际写入点闭环因果 Oracle 81.58）、N=48 伴随回路稀释（跌落 −28.01 分、0.44× 幅值；未知配对盲控跌落 −42.67 分）以及表征重标定漂移（80.0% 平均相对动作漂移；真实物理适应 47.53 对静态模型 MPC 96.90）。公开权重维持 AIO M.2.30M.OmniPlan，AIO M.6.1.250M.Selective 继续严格在独立开发集上推进训练。"
-    },
-    {
-      "date": "2026-12-28 11:00",
-      "tone": "good",
-      "text": "AIO M.6.250M (250M) reached +18.77 / 100 (97.62% safe) at step 100 on the bounded [-100, 120] 720-step Full DEV suite and is transitioning to AIO M.6.1.250M.Selective after scale-invariance probing isolated cross-loop dilution. With single-loop SISO coverage and full online physics auxiliary supervision, step 100 climbed from +16.24 / 100 at step 50 to +18.77 / 100 (mean loss 55.77, 62.4% in-band; separate 384-step Screen reached +20.32 / 100 at step 75 with 100.0% safety and 67.9% in-band), keeping all 6 scored suites positive and 100.0% safe—setting new AIO M.6.250M highs on plantwide 48×20 (+56.35 / 100) and wired cascade 12×5 (+12.70 / 100) while turning the mixing-tank cascade mechanistic plant positive (+9.35 / 100; quadruple-tank +98.39 / 100, evaporator +97.43 / 100). Two diagnostics explained the remaining gap to published AIO M.2.30M.OmniPlan (53.01, gap 34.24 points) and Static-model MPC (57.82, gap 39.05 points): the 720-step single-loop SISO (1×1) diagnostic (16 units, 100.0% safe; 90.22 / 100 for published AIO M.2.30M.OmniPlan vs. 77.91 / 100 Phase 1 and 78.03 / 100 Phase 2, 67% gap in unknown-sign blind control) and an independent-loop scale-invariance probe appending up to 47 zero-coupling companion loops (384 steps, 100.0% safe), where uniform cross-loop averaging and un-gated global attention shrank target-loop actions to 0.36× paired (−19.76 points, 99.96 → 80.20 / 100, vs. −7.31 for AIO M.2.30M.OmniPlan) and 0.32× blind (−51.00 points, 78.59 → 27.59 / 100). Preserving the step-100 checkpoint, mainline training now moves directly to AIO M.6.1.250M.Selective (selective null-slot cross-loop aggregation + zero-value attention sink, independent-loop and shared-resource contention stitch training, and write-point closed-loop cascade physics supervision). The frozen 11-track AIOGym Bench v2 remains untouched, and published weights stay AIO M.2.30M.OmniPlan (30.4M).",
-      "text_zh": "AIO M.6.250M（2.5 亿参数）在第 100 步 [-100, 120] 逐台有界 720 步完整开发集达到 +18.77 / 100（97.62% 安全），并在尺度不变性探针锁定跨回路稀释根因后切换至 AIO M.6.1.250M.Selective。在纳入单回路 SISO 覆盖与全量在线物理辅助监督后，第 100 步由第 50 步的 +16.24 / 100 升至 +18.77 / 100（平均损失 55.77，62.4% 在带宽内；独立 384 步快评第 75 步达 +20.32 / 100，100.0% 安全，67.9% 在带宽内），6 条可计分子集保持 100.0% 安全且全线为正，超大规模 48×20（+56.35 / 100）与串级多层级 12×5（+12.70 / 100）再刷 AIO M.6.250M 新高，混合槽串级机理装置首次翻正至 +9.35 / 100（四容水箱 +98.39 / 100，蒸发器 +97.43 / 100）。两项定向诊断定位了模型仍落后公开版 AIO M.2.30M.OmniPlan（53.01，差 34.24 分）与静态模型 MPC（57.82，差 39.05 分）的关键瓶颈：720 步单回路 SISO（1×1）诊断（16 套装置，100.0% 安全；公开版 90.22 / 100 对比一阶段 77.91 / 100、二阶段 78.03 / 100，67% 差距来自未知方向盲控），以及拼接至多 47 台零耦合伴随回路的独立回路尺度不变性探针（384 步，100.0% 安全），其中均匀跨回路平均与无门控全局注意力使目标回路动作幅值缩至 0.36×（已知配对跌落 19.76 分，99.96 → 80.20 / 100，对比公开版跌落 7.31 分）与盲控 0.32×（跌落 51.00 分，78.59 → 27.59 / 100）。在保留第 100 步里程碑权重的前提下，主力训练现正切换至 AIO M.6.1.250M.Selective（带空槽选择性跨回路聚合与零值注意力吸收槽、独立回路拼接与共用资源争用训练、实际写入点串级闭环物理监督）。冻结 11 赛道 AIOGym Bench v2 保持未触碰，公开权重维持为 AIO M.2.30M.OmniPlan（3040 万参数）。"
     },
     {
       "date": "2026-12-24 23:46",
@@ -117,6 +117,18 @@
       "prefix": "AIO-M.5.6M.V51",
       "en": "AIO M.5.6M (6M)",
       "zh": "AIO M.5.6M（600 万参数）",
+      "show": true
+    },
+    {
+      "prefix": "m62_flagship250m",
+      "en": "AIO M.6.2.250M.ZeroKnob (250M, flagship)",
+      "zh": "AIO M.6.2.250M.ZeroKnob（2.5 亿参数 · 旗舰）",
+      "show": true
+    },
+    {
+      "prefix": "AIO-M.6.2.250M",
+      "en": "AIO M.6.2.250M.ZeroKnob (250M, flagship)",
+      "zh": "AIO M.6.2.250M.ZeroKnob（2.5 亿参数 · 旗舰）",
       "show": true
     },
     {
@@ -477,25 +489,82 @@
         }
       ],
       "points": [
-        [240, 54.4],
-        [360, 66.7],
-        [420, 63.0],
-        [480, 64.0],
-        [540, 64.9],
-        [600, 66.0],
-        [660, 64.3],
-        [720, 67.7],
-        [780, 68.7],
-        [840, 66.2],
-        [900, 69.2],
-        [960, 68.0],
-        [1020, 69.4],
-        [1080, 70.4],
-        [1140, 64.8],
-        [1200, 66.4],
-        [1260, 62.9],
-        [1320, 59.2],
-        [1380, 62.4]
+        [
+          240,
+          54.4
+        ],
+        [
+          360,
+          66.7
+        ],
+        [
+          420,
+          63.0
+        ],
+        [
+          480,
+          64.0
+        ],
+        [
+          540,
+          64.9
+        ],
+        [
+          600,
+          66.0
+        ],
+        [
+          660,
+          64.3
+        ],
+        [
+          720,
+          67.7
+        ],
+        [
+          780,
+          68.7
+        ],
+        [
+          840,
+          66.2
+        ],
+        [
+          900,
+          69.2
+        ],
+        [
+          960,
+          68.0
+        ],
+        [
+          1020,
+          69.4
+        ],
+        [
+          1080,
+          70.4
+        ],
+        [
+          1140,
+          64.8
+        ],
+        [
+          1200,
+          66.4
+        ],
+        [
+          1260,
+          62.9
+        ],
+        [
+          1320,
+          59.2
+        ],
+        [
+          1380,
+          62.4
+        ]
       ]
     }
   ],

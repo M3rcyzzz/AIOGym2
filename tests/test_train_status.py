@@ -694,17 +694,28 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
         hit_old = label_hit(retired_name, labels)
         assert hit_old is not None and hit_old.get("show") is False
 
-    # Current public baseline remains AIO M.2.30M.OmniPlan, active flagship is AIO M.6.1.250M.Selective,
-    # official benchmark is upgraded to 11-track AIOGym Bench v2, and bilingual checks pass
-    assert notes["as_of"] == "2026-12-28T13:40+08:00"
+    # Current public baseline remains AIO M.2.30M.OmniPlan, active flagship is AIO M.6.2.250M.ZeroKnob,
+    # official benchmark is 11-track AIOGym Bench v2, and bilingual checks pass
+    assert notes["as_of"] == "2026-12-29T19:12+08:00"
     assert len(notes["timeline"]) == 5
     assert "AIO M.2.30M.OmniPlan" in notes["status"]["pill"]
-    assert "AIO M.6.1.250M.Selective" in notes["status"]["pill"]
+    assert "AIO M.6.2.250M.ZeroKnob" in notes["status"]["pill"]
     assert "57.38" in notes["status"]["pill"]
     assert "AIO M.2.30M.OmniPlan" in notes["sim_rl"]["title"]
-    assert "AIO M.6.1.250M.Selective" in notes["sim_rl"]["title"]
-    assert notes["timeline"][0]["date"] == "2026-12-28 13:40"
+    assert "AIO M.6.2.250M.ZeroKnob" in notes["sim_rl"]["title"]
+    assert "+38.93" in notes["sim_rl"]["title"]
+    assert notes["timeline"][0]["date"] == "2026-12-29 19:12"
     for field in (notes["timeline"][0]["text"], notes["timeline"][0]["text_zh"]):
+        for expected in (
+            "AIO M.6.2.250M.ZeroKnob", "AIO M.2.30M.OmniPlan",
+            "+38.93", "+33.75", "97.62%", "40.78", "66.3%",
+            "+31.21", "+23.50", "+47.95", "+19.30", "+45.60", "+34.95",
+            "+60.07", "+44.56", "0.0015%", "0.0000%", "0.1102%", "97.16",
+            "70.40", "66.13", "14.08", "18.89", "53.01", "57.82",
+        ):
+            assert expected in field
+    assert notes["timeline"][1]["date"] == "2026-12-28 13:40"
+    for field in (notes["timeline"][1]["text"], notes["timeline"][1]["text_zh"]):
         for expected in (
             "AIOGym Bench v2", "11", "AIO M.2.30M.OmniPlan", "AIO M.6.1.250M.Selective",
             "57.38", "69.84", "77.11", "61.05", "68.56", "42.43",
@@ -713,18 +724,15 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
             "80.0%", "47.53", "96.90", "100.0%",
         ):
             assert expected in field
-    assert notes["timeline"][1]["date"] == "2026-12-28 11:00"
-    for field in (notes["timeline"][1]["text"], notes["timeline"][1]["text_zh"]):
-        for expected in (
-            "AIO M.6.250M", "AIO M.6.1.250M.Selective",
-            "+18.77", "+16.24", "97.62%", "55.77", "62.4%",
-            "+20.32", "67.9%", "+56.35", "+12.70", "+9.35", "+98.39", "+97.43",
-            "SISO", "1×1", "16", "90.22", "77.91", "78.03", "67%",
-            "47", "19.76", "99.96", "80.20", "7.31", "0.36×",
-            "51.00", "78.59", "27.59", "0.32×",
-            "34.24", "39.05", "53.01", "57.82",
-        ):
-            assert expected in field
+    for m62_name in (
+        "m62_flagship250m_clean_zeroknob_p1cont_s6205",
+        "m62_flagship250m_clean_zeroknob_s6201",
+        "AIO-M.6.2.250M-s6205",
+    ):
+        hit_m62 = label_hit(m62_name, labels)
+        assert hit_m62 is not None and hit_m62.get("show") is True
+        assert hit_m62["en"] == "AIO M.6.2.250M.ZeroKnob (250M, flagship)"
+        assert hit_m62["zh"] == "AIO M.6.2.250M.ZeroKnob（2.5 亿参数 · 旗舰）"
     for m61_wcl in (
         "m6_flagship250m_m61_selective_wcl_s6101",
         "m6_flagship250m_m61_selective_wcl",
@@ -787,7 +795,7 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
 
     # Rebuilt progress.json passes strict RFC-8259 JSON, bilingual checks, and freshness with zero errors
     progress = sp.build(remote={"runs": {}})
-    assert progress["notes_as_of"] == "2026-12-28T13:40+08:00"
+    assert progress["notes_as_of"] == "2026-12-29T19:12+08:00"
     assert not [p for p in progress["freshness"]["problems"] if p["level"] == "error"]
     assert site_i18n.missing_zh(progress, "progress.json") == []
     json.dumps(progress, ensure_ascii=False, allow_nan=False)
@@ -874,6 +882,7 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
             "wired_linear", "M6AuxPhysicsHeads", "aux_coef", "hp=0", "hp=1",
             "dual-orientation blind slots", "15-bin gapless",
             "The active 21M", "当前在训的 21M", "synth-12x5",
+            "s6201", "s6202", "s6203", "s6204", "s6205", "p1cont", "m62_flagship", "omni_wcl", "RLOO", "RECAP",
         ):
             assert forbidden not in text, f"Internal tag {forbidden!r} leaked into {label_scope}"
         # Allow the official public benchmark name "Bench v2", while forbidding any standalone internal v1..v6 tags
