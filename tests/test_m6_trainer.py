@@ -4083,6 +4083,75 @@ def test_m61_selective_graph_optimizer_routing_cli_and_warmstart(size_name: str,
             M6Trainer(cfg_bad)
 
 
+def test_phase1_omni_wcl_whole_unit_uncompressed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify `omni_wcl_whole_unit` & `omni_wcl_tanh_cap`: default bit-identity and `3b` routing across p_stu=0.0 & 0.70."""
+    from tests.test_m6_omni_wcl_outer_pi import _build_hetero_wired_8u, _tiny_omni, _wired_ticket
+
+    # 1. CLI & validation
+    ap = build_arg_parser()
+    cfg0 = build_m6_train_config_from_args(ap.parse_args([]))
+    assert cfg0.omni_wcl_outer_pi is False and cfg0.omni_wcl_whole_unit is False and cfg0.omni_wcl_tanh_cap == pytest.approx(0.35)
+    cfg3b = build_m6_train_config_from_args(ap.parse_args(["--omni-wcl-whole-unit", "--omni-wcl-tanh-cap", "0.0"]))
+    assert cfg3b.omni_wcl_outer_pi is True and cfg3b.omni_wcl_whole_unit is True and cfg3b.omni_wcl_tanh_cap == 0.0
+    with pytest.raises(ValueError, match="omni_wcl_tanh_cap"):
+        M6TrainConfig(omni_wcl_tanh_cap=-0.1)
+
+    omni = _tiny_omni(8301)
+    tkt = _wired_ticket(prehistory_steps=40, prior_mode="full", batch_size=8)
+
+    def _mk_cfg(name: str, **kw: Any) -> M6TrainConfig:
+        base: dict[str, Any] = dict(
+            size="small", out_dir=str(tmp_path / name), seed=7301, device="cpu", bf16=False, grad_ckpt=False,
+            stage="phase1", phase1_teacher="omniplan", phase1_teacher_ckpt="<mem>",
+            aux_coef=0.25, exec_noise_std=0.0, exec_noise_prob=0.0,
+            phase1_iters=1, phase1_batch_size=8, episode_steps=8, max_prehistory=40,
+            updates_per_iter=1, update_micro_batch=8, oracle_horizon=32,
+            eval_every=0, full_eval_steps=(), save_every=0, env_workers=0, resume="",
+        )
+        base.update(kw)
+        return M6TrainConfig(**base)
+
+    # 2. Default (omni_wcl_outer_pi=True, whole_unit=False, tanh_cap=0.35) bit-identical + 3b routing on p_stu=0.0 & 0.70
+    for p_stu in (0.0, 0.70):
+        tr_def = M6Trainer(
+            _mk_cfg(f"def_{p_stu}", omni_wcl_outer_pi=True),
+            ticket_sampler=lambda _i, _c: tkt, batch_builder=_build_hetero_wired_8u, phase1_teacher_policy=omni,
+        )
+        tr_exp = M6Trainer(
+            _mk_cfg(f"exp_{p_stu}", omni_wcl_outer_pi=True, omni_wcl_whole_unit=False, omni_wcl_tanh_cap=0.35),
+            ticket_sampler=lambda _i, _c: tkt, batch_builder=_build_hetero_wired_8u, phase1_teacher_policy=omni,
+        )
+        tr_pure = M6Trainer(
+            _mk_cfg(f"pure_{p_stu}", omni_wcl_outer_pi=False),
+            ticket_sampler=lambda _i, _c: tkt, batch_builder=_build_hetero_wired_8u, phase1_teacher_policy=omni,
+        )
+        tr_3b = M6Trainer(
+            _mk_cfg(f"3b_{p_stu}", omni_wcl_whole_unit=True, omni_wcl_tanh_cap=0.0),
+            ticket_sampler=lambda _i, _c: tkt, batch_builder=_build_hetero_wired_8u, phase1_teacher_policy=omni,
+        )
+        traj_def, _ = tr_def.phase1_collect(1, p_student=p_stu)
+        traj_exp, _ = tr_exp.phase1_collect(1, p_student=p_stu)
+        traj_pure, _ = tr_pure.phase1_collect(1, p_student=p_stu)
+        traj_3b, _ = tr_3b.phase1_collect(1, p_student=p_stu)
+
+        for k in ("oracle_a_can", "action_mask", "dir_known", "aux_trusted_mask"):
+            assert torch.equal(traj_def[k], traj_exp[k]), f"Default backward-compat mismatch on {k}"
+
+        # Non-outer_pi_sp units (4..7) untouched on OmniPlan
+        assert torch.equal(traj_3b["oracle_a_can"][4:], traj_pure["oracle_a_can"][4:])
+        assert torch.equal(traj_3b["action_mask"][4:], traj_pure["action_mask"][4:])
+
+        # Mixed units (0..3): MV 0 (outer_pi_sp) & MV 2 (direct/built_in_sp) uncompressed > 0.35 & routed to WCL,
+        # MV 1 (untrusted outer_pi_sp) exact 0.0 Hold, and stu_idx co-located MV 2 NOT overwritten by OmniPlan!
+        assert float(traj_def["oracle_a_can"][:4, :, 0].abs().max().item()) <= 0.35 + 1e-6
+        assert float(traj_3b["oracle_a_can"][:4, :, 0].abs().max().item()) > 0.50
+        assert float(traj_3b["oracle_a_can"][:4, :, 2].abs().max().item()) > 0.50
+        assert float(traj_3b["oracle_a_can"][:4, :, 1].abs().max().item()) == 0.0
+        assert bool(traj_3b["action_mask"][:4].all().item())
+        for u_m in range(4):
+            assert not torch.allclose(traj_3b["oracle_a_can"][u_m, :, 2], traj_pure["oracle_a_can"][u_m, :, 2])
+
+
 
 
 
