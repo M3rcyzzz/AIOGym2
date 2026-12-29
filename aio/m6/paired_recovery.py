@@ -85,10 +85,12 @@ def choose_paired_fork_plan(
     need_blind_wait: bool,
     seed: int,
     step_idx: int,
+    quiet: bool = False,
+    prior_mode: str = "full",
 ) -> tuple[bool, int, int, Optional[random.Random]]:
     """Causally decide `(do_pair, h_rec, t_fork, pair_rng)` with dedicated RNG (zero main-rollout aliasing)."""
     p = float(prob)
-    if p <= 0.0 or int(t_ctrl) < 1:
+    if p <= 0.0 or int(t_ctrl) < 1 or bool(quiet) or str(prior_mode) == "none":
         return False, 0, -1, None
     rng = random.Random(((int(seed) * 1000003) ^ (int(step_idx) * 9187) ^ 0x50414952) & 0x7FFFFFFF)
     if p < 1.0 and rng.random() >= p:
@@ -96,7 +98,8 @@ def choose_paired_fork_plan(
     h_rec = min(max(1, int(horizon)), int(t_ctrl))
     max_tf = max(0, int(t_ctrl) - h_rec)
     lo_tf = min(max_tf, max(4, _BLIND_START - int(pre)) if need_blind_wait else min(max_tf // 2, 16))
-    t_fork = rng.randint(lo_tf, max_tf) if max_tf > lo_tf else max_tf
+    hi_tf = min(max_tf, lo_tf + max(24, (max_tf - lo_tf) // 2))
+    t_fork = rng.randint(lo_tf, hi_tf) if hi_tf > lo_tf else lo_tf
     return True, h_rec, t_fork, rng
 
 
@@ -114,18 +117,32 @@ def capture_paired_fork_snapshot(
     rng: random.Random,
     device: torch.device,
     sim_device: torch.device,
+    prefer_mask: Optional[torch.Tensor] = None,
 ) -> Optional[PairedForkSnapshot]:
     """Capture read-only cloned `PairedForkSnapshot` BEFORE `policy.step(..., inplace_state=True)` at `t_fork`."""
     alive_now = (~(state.fail | state.tripped)).to(device=device, dtype=torch.bool)
     max_u = max(1, int(max_units))
+    pref_b = prefer_mask.to(device=device, dtype=torch.bool) if prefer_mask is not None else None
+
+    def _pick_subset(cands: list[int], unit_ids: list[int]) -> list[int]:
+        if len(cands) <= max_u:
+            return cands
+        if pref_b is not None:
+            pref_list = [c for c, uid in zip(cands, unit_ids) if bool(pref_b[uid].item())]
+            rest_list = [c for c, uid in zip(cands, unit_ids) if not bool(pref_b[uid].item())]
+            if len(pref_list) >= max_u:
+                return sorted(rng.sample(pref_list, max_u))
+            return sorted(pref_list + rng.sample(rest_list, max_u - len(pref_list)))
+        return sorted(rng.sample(cands, max_u))
+
     sel_stu_pos: Optional[torch.Tensor] = None
     pol_st_f: Optional[M6State] = None
     pair_idx: Optional[torch.Tensor] = None
     if need_stu:
         alive_sp = alive_now[stu_idx].nonzero().flatten().detach().cpu().tolist()
         if alive_sp:
-            if len(alive_sp) > max_u:
-                alive_sp = sorted(rng.sample(alive_sp, max_u))
+            stu_uids = [int(stu_idx[pos].item()) for pos in alive_sp]
+            alive_sp = _pick_subset(alive_sp, stu_uids)
             sel_stu_pos = torch.tensor(alive_sp, device=device, dtype=torch.long)
             pair_idx = stu_idx.index_select(0, sel_stu_pos)
             pol_st_f = M6Policy.select_state(pol_st, sel_stu_pos) if pol_st is not None else None
@@ -133,8 +150,7 @@ def capture_paired_fork_snapshot(
         alive_all = alive_now.nonzero().flatten().detach().cpu().tolist()
         if not alive_all:
             return None
-        if len(alive_all) > max_u:
-            alive_all = sorted(rng.sample(alive_all, max_u))
+        alive_all = _pick_subset(alive_all, alive_all)
         pair_idx = torch.tensor(alive_all, device=device, dtype=torch.long)
     return PairedForkSnapshot(
         t_fork=int(t_fork),
@@ -461,6 +477,9 @@ def build_branch_b_perturbation(
                         aa_B[u, m_s] = max(0.55, min(0.92, math.exp(-1.0 / (tau_old * tau_mult))))
                         aa_modified = True
                     pert_mv_l[u] = m_s
+                    if is_wired and w_A is not None and outer_cpu[u][m_s]:
+                        is_outer_pert_l[u] = True
+                        inner_pv_l[u] = int(w_A.inner_pv_idx[u, m_s].item())
                     mode_names[u] = "persistent_slew_lag"
                 else:
                     regime_u[u] = 0

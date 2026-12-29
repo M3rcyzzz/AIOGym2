@@ -1568,9 +1568,14 @@ class M6Trainer:
         roll_trip = torch.zeros(B, device=dev, dtype=torch.bool)
         has_lin: Optional[torch.Tensor] = None
         self._pair_fresh_this_step = False
+        pair_max_u = min(
+            int(cfg.paired_recovery_max_units),
+            2 if (C >= 40 or str(tkt.domain) in ("hflash_mech", "hflash_mother")) else (4 if C >= 20 else int(cfg.paired_recovery_max_units)),
+        )
         do_pair, pair_h_rec, pair_t_fork, pair_rng = choose_paired_fork_plan(
             cfg.paired_recovery_prob, t_ctrl, pre, cfg.paired_recovery_horizon,
             need_blind_wait=(unpaired or has_outer_pi), seed=cfg.seed, step_idx=step_idx,
+            quiet=bool(tkt.quiet), prior_mode=str(tkt.prior_mode),
         )
         pair_snap: Optional[PairedForkSnapshot] = None
 
@@ -1579,8 +1584,9 @@ class M6Trainer:
             if do_pair and t_i == pair_t_fork and pair_rng is not None:
                 pair_snap = capture_paired_fork_snapshot(
                     t_i, k_sim, state, pol_st, obs_tr, prev_yt,
-                    stu_idx=stu_idx, need_stu=need_stu, max_units=cfg.paired_recovery_max_units,
+                    stu_idx=stu_idx, need_stu=need_stu, max_units=pair_max_u,
                     rng=pair_rng, device=dev, sim_device=sim_dev,
+                    prefer_mask=outer_pi_u if has_outer_pi else None,
                 )
             if has_orc and t_i == t_handoff:
                 st_handoff = state.clone()
