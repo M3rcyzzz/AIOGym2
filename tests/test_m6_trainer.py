@@ -813,8 +813,8 @@ def test_m6_end_to_end_two_phase_resume_deploy_and_train_status(
     assert len(collected["runs"]) == 1
     item = collected["runs"][0]
     assert item["trainer"] == "m6"
-    assert item["label"] == "AIO M.6.7M · seed 6001"
-    assert item["label_zh"] == "AIO M.6.7M · 种子 6001"
+    assert item["label"] == "AIO M.6.7M · Phase 2 Black-Box RL · seed 6001"
+    assert item["label_zh"] == "AIO M.6.7M · 二阶段纯黑盒强化学习 · 种子 6001"
     assert item["total"] == 4 and item["rows"] == 4
     assert item["bench_score"] == expected_capped
     assert item["bench_score_mode"] == "full_720"

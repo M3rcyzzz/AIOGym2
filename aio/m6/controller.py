@@ -159,7 +159,7 @@ class AIOM6PublicController:
             action_space=self.cfg.action_space,
             device=self.device,
         )
-        return unbatched, out_dev, out_dt, self.policy.step(cv_f, mv_f, prior, cm, mm, s_sign, dual_mv, self._m6_state), next_tr
+        return unbatched, out_dev, out_dt, self.policy.step(cv_f, mv_f, prior, cm, mm, s_sign, dual_mv, self._m6_state, inplace_state=True), next_tr
 
     @torch.no_grad()
     def act(self, obs: Obs) -> torch.Tensor:
@@ -376,7 +376,7 @@ class _M6ControlV1Bridge:
             action_space=self.policy.cfg.action_space,
             device=dev,
         )
-        out = self.policy.step(cv_f, mv_f, prior, cm, mm, s_sign, dual_mv, self._m6_state)
+        out = self.policy.step(cv_f, mv_f, prior, cm, mm, s_sign, dual_mv, self._m6_state, inplace_state=True)
         if self.policy.cfg.action_space == "box_v2":
             db_pub = torch.nan_to_num(
                 out["delta_box_pub"], nan=0.0, posinf=BOX_V2_MAX_DELTA, neginf=-BOX_V2_MAX_DELTA

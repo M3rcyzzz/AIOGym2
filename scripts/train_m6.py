@@ -66,6 +66,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=None)
     ap.add_argument("--compile", dest="compile_model", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--grad-ckpt", action=argparse.BooleanOptionalAction, default=None)
+    ap.add_argument(
+        "--grad-ckpt-auto", action="store_true", default=False,
+        help="Auto-select grad checkpointing per batch from activation memory budget (`grad_ckpt=None`)",
+    )
     ap.add_argument("--grad-ckpt-min-nodes", type=int, default=48)
     ap.add_argument("--init-from", type=str, default=None)
     ap.add_argument("--resume", nargs="?", const="AUTO", default=None)
@@ -100,6 +104,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--update-micro-batch", type=int, default=16)
     ap.add_argument("--update-micro-batch-24", type=int, default=8)
     ap.add_argument("--update-micro-batch-48", type=int, default=4)
+    ap.add_argument("--update-mem-budget-units", type=float, default=145000.0)
+    ap.add_argument("--update-mem-budget-units-nogc", type=float, default=60000.0)
     ap.add_argument("--recent-ring-size", type=int, default=12)
     ap.add_argument("--aux-coef", type=float, default=None)
     ap.add_argument("--oracle-replan-every", type=int, default=2)
@@ -184,12 +190,16 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
     prefixes = _parse_int_csv(args.phase2_prefix_choices, flag_name="--phase2-prefix-choices", allow_zero=True) or (0, 32, 64, 128)
     tail_choices = _parse_int_csv(args.phase2_tail_choices, flag_name="--phase2-tail-choices", allow_zero=True) or None
 
+    if bool(args.grad_ckpt_auto) and args.grad_ckpt is not None:
+        raise ValueError("Cannot combine --grad-ckpt-auto with --grad-ckpt / --no-grad-ckpt")
+    grad_ckpt_eff = None if bool(args.grad_ckpt_auto) else _pick(args.grad_ckpt, True, True, flagship=fl)
+
     return M6TrainConfig(
         size=str(_pick(args.size, "flagship", "flagship", flagship=fl)), selective_graph=bool(args.selective_graph),
         obs_version=str(args.obs_version), action_space=str(args.action_space), edge_gate_mode=str(args.edge_gate_mode),  # type: ignore[arg-type]
         out_dir=str(args.out_dir), seed=int(args.seed),
         device=str(args.device), bf16=bool(_pick(args.bf16, True, True, flagship=fl)), compile_model=bool(args.compile_model),
-        grad_ckpt=_pick(args.grad_ckpt, True, True, flagship=fl), grad_ckpt_min_nodes=int(args.grad_ckpt_min_nodes),
+        grad_ckpt=grad_ckpt_eff, grad_ckpt_min_nodes=int(args.grad_ckpt_min_nodes),
         stage=str(args.stage), init_from=args.init_from,  # type: ignore[arg-type]
         phase1_teacher=str(args.phase1_teacher),  # type: ignore[arg-type]
         phase1_teacher_ckpt=args.phase1_teacher_ckpt,
@@ -210,7 +220,10 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         max_batch_mother=int(args.max_batch_mother), episode_steps=int(args.episode_steps),
         max_prehistory=int(args.max_prehistory), updates_per_iter=int(args.updates_per_iter),
         update_micro_batch=int(args.update_micro_batch), update_micro_batch_24=int(args.update_micro_batch_24),
-        update_micro_batch_48=int(args.update_micro_batch_48), recent_ring_size=int(args.recent_ring_size),
+        update_micro_batch_48=int(args.update_micro_batch_48),
+        update_mem_budget_units=float(args.update_mem_budget_units),
+        update_mem_budget_units_nogc=float(args.update_mem_budget_units_nogc),
+        recent_ring_size=int(args.recent_ring_size),
         aux_coef=float(_pick(args.aux_coef, 0.20, 0.20, flagship=fl)), oracle_replan_every=int(args.oracle_replan_every),
         oracle_replan_every_stu=int(args.oracle_replan_every_stu), oracle_stu_dev_tol=float(args.oracle_stu_dev_tol),
         oracle_horizon=int(args.oracle_horizon), wired_closed_loop_aux=bool(args.wired_closed_loop_aux),

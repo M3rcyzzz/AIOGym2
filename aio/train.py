@@ -3119,6 +3119,26 @@ def zeropower_newtonschulz5(G, steps=5):
     return torch.where(torch.isfinite(out).all(), out, 0.0)
 
 
+def zeropower_newtonschulz5_batched(G, steps=5):
+    """Batched 5-step quintic Newton-Schulz orthogonalization over `(K, r, c)` (`r <= c`).
+    Mathematically equivalent to per-slice `zeropower_newtonschulz5` with zero host syncs."""
+    assert G.ndim == 3 and G.size(1) <= G.size(2)
+    a, b, c = 3.4445, -4.7750, 2.0315
+    G_f = G.float()
+    nrm = G_f.flatten(1).norm(dim=1)
+    good = torch.isfinite(nrm) & (nrm != 0.0)
+    denom = torch.where(good, nrm.clamp_min(1e-7), torch.ones_like(nrm))[:, None, None]
+    X_f = torch.where(good[:, None, None], G_f, torch.zeros_like(G_f)) / denom
+    X = X_f.bfloat16() if G.is_cuda else X_f
+    for _ in range(steps):
+        A = torch.bmm(X, X.transpose(1, 2))
+        B = b * A + c * torch.bmm(A, A)
+        X = a * X + torch.bmm(B, X)
+    out = X.to(G.dtype)
+    ok = torch.isfinite(out).flatten(1).all(dim=1)[:, None, None]
+    return torch.where(ok, out, torch.zeros_like(out))
+
+
 class MuonAdamW(torch.optim.Optimizer):
     """Hybrid Muon (hidden 2D Transformer matrices) + decoupled AdamW (embeddings, readout, norms, biases).
     Uses Moonlight RMS-matched scaling `0.2 * sqrt(max(m, n))` so the same base `--lr` transfers cleanly
@@ -3129,61 +3149,106 @@ class MuonAdamW(torch.optim.Optimizer):
         super().__init__(param_groups, defaults)
 
     @torch.no_grad()
-    def step(self, closure=None):
+    def step(self, closure=None, *, skip_finite_check: bool = False):
         loss = None if closure is None else closure()
         # Preserve standalone partial-skip semantics with at most one batched bool-vector D2H read per
         # device and ZERO per-tensor `_local_scalar_dense` host syncs (#281).
-        batches: dict[torch.device, list[torch.Tensor]] = {}
-        for group in self.param_groups:
-            for p in group['params']:
-                if p.grad is not None:
-                    batches.setdefault(p.grad.device, []).append(p)
         rejected: set[int] = set()
-        for entries in batches.values():
-            finite = torch.stack([torch.isfinite(p.grad).all() for p in entries])
-            rejected.update(id(p) for p, ok in zip(entries, finite.tolist()) if not ok)
+        if not skip_finite_check:
+            batches: dict[torch.device, list[torch.Tensor]] = {}
+            for group in self.param_groups:
+                for p in group['params']:
+                    if p.grad is not None:
+                        batches.setdefault(p.grad.device, []).append(p)
+            for entries in batches.values():
+                finite = torch.stack([torch.isfinite(p.grad).all() for p in entries])
+                rejected.update(id(p) for p, ok in zip(entries, finite.tolist()) if not ok)
         for g in self.param_groups:
             lr = g['lr']
             wd = g['weight_decay']
             if g.get('kind') == 'muon':
                 mom = g['momentum']
+                by_dev_dt: dict[tuple[torch.device, torch.dtype], tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]] = {}
                 for p in g['params']:
-                    if p.grad is None:
+                    if p.grad is None or id(p) in rejected:
                         continue
                     grad = p.grad
-                    if id(p) in rejected:
-                        continue
                     st = self.state[p]
                     if 'buf' not in st:
                         st['buf'] = torch.zeros_like(grad)
-                    buf = st['buf']
-                    buf.lerp_(grad, 1.-mom)
-                    u = zeropower_newtonschulz5(grad.lerp(buf, mom))
+                    key = (p.device, p.dtype)
+                    if key not in by_dev_dt:
+                        by_dev_dt[key] = ([], [], [])
+                    ps_k, gs_k, bs_k = by_dev_dt[key]
+                    ps_k.append(p)
+                    gs_k.append(grad)
+                    bs_k.append(st['buf'])
+                for ps_k, gs_k, bs_k in by_dev_dt.values():
+                    torch._foreach_lerp_(bs_k, gs_k, 1. - mom)
+                    ns_ins = torch._foreach_lerp(gs_k, bs_k, mom)
+                    us_k: list[Optional[torch.Tensor]] = [None] * len(ps_k)
+                    shape_buckets: dict[tuple[int, int], list[tuple[int, bool]]] = {}
+                    for idx, (p, g_in) in enumerate(zip(ps_k, ns_ins)):
+                        r, c = int(p.shape[0]), int(p.shape[1])
+                        was_t = r > c
+                        skey = (c, r) if was_t else (r, c)
+                        shape_buckets.setdefault(skey, []).append((idx, was_t))
+                    for items in shape_buckets.values():
+                        if len(items) == 1:
+                            idx0, _ = items[0]
+                            us_k[idx0] = zeropower_newtonschulz5(ns_ins[idx0])
+                        else:
+                            stacked = torch.stack(
+                                [ns_ins[idx].T if was_t else ns_ins[idx] for idx, was_t in items], dim=0
+                            )
+                            u_batch = zeropower_newtonschulz5_batched(stacked)
+                            for (idx, was_t), u_i in zip(items, u_batch.unbind(0)):
+                                us_k[idx] = u_i.T if was_t else u_i
                     if wd:
-                        p.mul_(1.-lr*wd)
-                    p.add_(u, alpha=-lr*(.2*math.sqrt(max(p.shape[0], p.shape[1]))))
+                        torch._foreach_mul_(ps_k, 1. - lr * wd)
+                    by_maxdim: dict[int, tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
+                    for p, u_i in zip(ps_k, us_k):
+                        assert u_i is not None
+                        md = max(int(p.shape[0]), int(p.shape[1]))
+                        if md not in by_maxdim:
+                            by_maxdim[md] = ([], [])
+                        by_maxdim[md][0].append(p)
+                        by_maxdim[md][1].append(u_i)
+                    for md, (ps_m, us_m) in by_maxdim.items():
+                        torch._foreach_add_(ps_m, us_m, alpha=-lr * (.2 * math.sqrt(md)))
             else:
                 b1, b2 = g['betas']
                 eps = g['eps']
+                by_step: dict[tuple[torch.device, torch.dtype, int], tuple[list[torch.Tensor], list[torch.Tensor], list[torch.Tensor], list[torch.Tensor]]] = {}
                 for p in g['params']:
-                    if p.grad is None:
+                    if p.grad is None or id(p) in rejected:
                         continue
                     grad = p.grad
-                    if id(p) in rejected:
-                        continue
                     st = self.state[p]
                     if 'step' not in st:
                         st['step'] = 0
                         st['exp_avg'] = torch.zeros_like(grad)
                         st['exp_avg_sq'] = torch.zeros_like(grad)
                     st['step'] += 1
-                    m, v = st['exp_avg'], st['exp_avg_sq']
-                    m.lerp_(grad, 1.-b1)
-                    v.mul_(b2).addcmul_(grad, grad, value=1.-b2)
-                    bc1, bc2 = 1.-b1**st['step'], 1.-b2**st['step']
+                    key = (p.device, p.dtype, int(st['step']))
+                    if key not in by_step:
+                        by_step[key] = ([], [], [], [])
+                    ps_s, gs_s, ms_s, vs_s = by_step[key]
+                    ps_s.append(p)
+                    gs_s.append(grad)
+                    ms_s.append(st['exp_avg'])
+                    vs_s.append(st['exp_avg_sq'])
+                for (_, _, step_i), (ps_s, gs_s, ms_s, vs_s) in by_step.items():
+                    torch._foreach_lerp_(ms_s, gs_s, 1. - b1)
+                    torch._foreach_mul_(vs_s, b2)
+                    torch._foreach_addcmul_(vs_s, gs_s, gs_s, value=1. - b2)
+                    bc1, bc2 = 1. - b1 ** step_i, 1. - b2 ** step_i
                     if wd:
-                        p.mul_(1.-lr*wd)
-                    p.addcdiv_(m, (v.sqrt()/math.sqrt(bc2)).add_(eps), value=-lr/bc1)
+                        torch._foreach_mul_(ps_s, 1. - lr * wd)
+                    denom = torch._foreach_sqrt(vs_s)
+                    torch._foreach_div_(denom, math.sqrt(bc2))
+                    torch._foreach_add_(denom, eps)
+                    torch._foreach_addcdiv_(ps_s, ms_s, denom, value=-lr / bc1)
         return loss
 
 

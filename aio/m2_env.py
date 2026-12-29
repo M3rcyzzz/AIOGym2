@@ -1496,6 +1496,10 @@ class AdaptiveCausalOracleM2:
         self._eff_h_vec: Optional[torch.Tensor] = None
         self._eff_ms_vec: Optional[torch.Tensor] = None
         self._unstab_u: Optional[torch.Tensor] = None
+        self._has_unstab: bool = False
+        self._has_no_readback: bool = False
+        self._no_readback_u: Optional[torch.Tensor] = None
+        self._no_readback_cap_id: int = -1
         self._prev_cap_on: Optional[torch.Tensor] = None
         self._cap_seen_mask: Optional[torch.Tensor] = None
         self._prev_mm_mask: Optional[torch.Tensor] = None
@@ -1556,6 +1560,16 @@ class AdaptiveCausalOracleM2:
         else:
             unstab_u = torch.zeros(B, dtype=torch.bool, device=dev)
         self._unstab_u = unstab_u
+        self._has_unstab = bool(unstab_u.any().item())
+        if self.causal_cap_observability and batch.cap is not None:
+            nr_mask = ~batch.cap.expose_obs.to(device=dev, dtype=torch.bool)
+            self._has_no_readback = bool(nr_mask.any().item())
+            self._no_readback_u = nr_mask if self._has_no_readback else None
+            self._no_readback_cap_id = id(batch.cap)
+        else:
+            self._has_no_readback = False
+            self._no_readback_u = None
+            self._no_readback_cap_id = -1
         self._prev_cap_on = None
         self._cap_seen_mask = None
         self._prev_mm_mask = None
@@ -1707,9 +1721,13 @@ class AdaptiveCausalOracleM2:
         # cancel calm-sync or alter free-response updates on an independent neighbor unit!
         no_readback_u: Optional[torch.Tensor] = None
         if self.causal_cap_observability and batch.cap is not None:
-            nr_mask = ~batch.cap.expose_obs.to(device=dev, dtype=torch.bool)
-            if bool(nr_mask.any().item()):
-                no_readback_u = nr_mask
+            cap_id = id(batch.cap)
+            if cap_id != self._no_readback_cap_id:
+                nr_mask = ~batch.cap.expose_obs.to(device=dev, dtype=torch.bool)
+                self._has_no_readback = bool(nr_mask.any().item())
+                self._no_readback_u = nr_mask if self._has_no_readback else None
+                self._no_readback_cap_id = cap_id
+            no_readback_u = self._no_readback_u
 
         wired_track_all: Optional[torch.Tensor] = None
         if self.wired_closed_loop and batch.wiring_spec is not None and state.wiring_state is not None:
@@ -2266,7 +2284,7 @@ class AdaptiveCausalOracleM2:
             assert self._eff_h_vec is not None
             fz_use = fz if fz is not None else batch.freeze_at(k)
             eff_h_vec_now = _per_unit_effective_horizon(fz_use, self.horizon, seg=0, margin=40, max_horizon=160)
-            if self._unstab_u is not None and bool(self._unstab_u.any().item()):
+            if self._has_unstab and self._unstab_u is not None:
                 # Keep horizon well-conditioned (a_v^P <= O(30)) for genuine open-loop unstable modes (#275)
                 eff_h_vec_now = torch.where(
                     self._unstab_u, eff_h_vec_now.clamp_max(min(40, self.horizon)), eff_h_vec_now
@@ -2449,6 +2467,8 @@ class AdaptiveCausalOracleM2:
         k: int,
         s_sign_pub: torch.Tensor,
         mv_mask_pub: torch.Tensor,
+        *,
+        unit_mask: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return `(a_can (B, nmv), a_plan_can (B, nmv, 5))` in policy canonical direct-acting frame."""
         if self._ex is None:
@@ -2458,7 +2478,7 @@ class AdaptiveCausalOracleM2:
         assert self._solver is not None and self._sr is not None and self._last_plan_k_vec is not None
 
         calm_mask = seg_calm
-        if self._unstab_u is not None and bool(self._unstab_u.any().item()):
+        if self._has_unstab and self._unstab_u is not None:
             calm_mask = self._unstab_u if calm_mask is None else (calm_mask | self._unstab_u)
         y_free_buckets = self._update_free_response(batch, fz, state, k, force_calm_mask=calm_mask)
         replan_thr: Any = (
@@ -2467,7 +2487,7 @@ class AdaptiveCausalOracleM2:
             else self.replan_every
         )
         unit_need_solve = (self._plan_u is None) | ((int(k) - self._last_plan_k_vec) >= replan_thr)
-        if self._unstab_u is not None and bool(self._unstab_u.any().item()):
+        if self._has_unstab and self._unstab_u is not None:
             unit_need_solve = unit_need_solve | self._unstab_u
         cap_vis_lo: Optional[torch.Tensor] = None
         cap_vis_hi: Optional[torch.Tensor] = None
@@ -2541,6 +2561,9 @@ class AdaptiveCausalOracleM2:
             dev_hit = (dev_u.amax(dim=-1) > self._stu_dev_replan_tol) & self._stu_mask_u.to(dev)
             if bool(dev_hit.any().item()):
                 unit_need_solve = unit_need_solve | dev_hit
+
+        if unit_mask is not None:
+            unit_need_solve = unit_need_solve & unit_mask.to(device=dev, dtype=torch.bool)
 
         if bool(unit_need_solve.any().item()):
             if self.wired_closed_loop and fz is None:
@@ -2653,7 +2676,14 @@ class AdaptiveCausalOracleM2:
                 )
                 j_idx_g = self._solver_meta[s_i]["j_idx"]
                 plan_new[:, idx_s, :] = u_knots_g[:, j_idx_g, :].transpose(0, 1).contiguous()
-            if self._plan_u is None or bool(unit_need_solve.all().item()):
+            if self._plan_u is None:
+                self._plan_u = plan_new
+                if bool(unit_need_solve.all().item()):
+                    self._last_plan_k_vec.fill_(int(k))
+                else:
+                    idx_s = unit_need_solve.nonzero().flatten()
+                    self._last_plan_k_vec.index_fill_(0, idx_s, int(k))
+            elif bool(unit_need_solve.all().item()):
                 self._plan_u = plan_new
                 self._last_plan_k_vec.fill_(int(k))
             else:
@@ -2669,7 +2699,10 @@ class AdaptiveCausalOracleM2:
             else:
                 stick_mv, slew_mult = _active_actuator_faults_at(batch, k)
 
-        assert self._plan_u is not None
+        if self._plan_u is None:
+            z_act = torch.zeros((batch.n, batch.nmv), device=dev, dtype=torch.float32)
+            z_plan = torch.zeros((batch.n, batch.nmv, len(self.PLAN_OFFSETS)), device=dev, dtype=torch.float32)
+            return z_act, z_plan
         B = batch.n
         ar_b = torch.arange(B, device=dev, dtype=torch.long)
         max_off = self._plan_u.shape[0] - 1
