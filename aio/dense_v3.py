@@ -19,6 +19,7 @@ Constitutional deployment guarantees:
 """
 from __future__ import annotations
 
+import copy
 import math
 import os
 from dataclasses import dataclass
@@ -1109,21 +1110,42 @@ class SpatioTemporalBlockV3(nn.Module):
         self._seq_compiled: Optional[Any] = None
         self._step_compiled: Optional[Any] = None
 
+    def __deepcopy__(self, memo: dict[int, Any]) -> "SpatioTemporalBlockV3":
+        saved = (self._seq_compiled, self._step_compiled)
+        self._seq_compiled = None
+        self._step_compiled = None
+        try:
+            cls = self.__class__
+            dup = cls.__new__(cls)
+            memo[id(self)] = dup
+            for k, v in self.__dict__.items():
+                setattr(dup, k, copy.deepcopy(v, memo))
+            dup._seq_compiled = None
+            dup._step_compiled = None
+            return dup
+        finally:
+            self._seq_compiled, self._step_compiled = saved
+
     def set_compile_hooks(
         self,
         *,
         seq: bool = False,
         step: bool = False,
         seq_mode: str = "default",
-        step_mode: str = "reduce-overhead",
+        step_mode: str = "default",
         seq_dynamic: bool = True,
         step_dynamic: Optional[bool] = None,
+        backend: str = "inductor",
     ) -> None:
         if seq or step:
             try:
                 import torch._dynamo as _dynamo
 
-                _dynamo.config.cache_size_limit = max(int(_dynamo.config.cache_size_limit), 64)
+                _dynamo.config.cache_size_limit = max(int(_dynamo.config.cache_size_limit), 128)
+                if hasattr(_dynamo.config, "accumulated_cache_size_limit"):
+                    _dynamo.config.accumulated_cache_size_limit = max(
+                        int(_dynamo.config.accumulated_cache_size_limit), 512
+                    )
             except Exception:
                 pass
             try:
@@ -1133,19 +1155,23 @@ class SpatioTemporalBlockV3(nn.Module):
             except Exception:
                 pass
         if seq:
+            seq_kw: dict[str, Any] = {"dynamic": bool(seq_dynamic), "backend": str(backend)}
+            if str(backend) == "inductor":
+                seq_kw["mode"] = str(seq_mode)
             self._seq_compiled = torch.compile(
                 self._forward_seq_core,
-                mode=str(seq_mode),
-                dynamic=bool(seq_dynamic),
+                **seq_kw,
             )
         else:
             self._seq_compiled = None
         if step:
             sd = (str(step_mode) == "default") if step_dynamic is None else bool(step_dynamic)
+            step_kw: dict[str, Any] = {"dynamic": sd, "backend": str(backend)}
+            if str(backend) == "inductor":
+                step_kw["mode"] = str(step_mode)
             self._step_compiled = torch.compile(
                 self._forward_step_static,
-                mode=str(step_mode),
-                dynamic=sd,
+                **step_kw,
             )
         else:
             self._step_compiled = None

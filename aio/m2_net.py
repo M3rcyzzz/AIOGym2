@@ -26,6 +26,7 @@ Constitutional deployment guarantees:
 """
 from __future__ import annotations
 
+import copy
 import math
 import os
 from dataclasses import dataclass
@@ -130,8 +131,8 @@ def _aggregate_bins_seq(
 
 def _aggregate_bins_step(
     ring: torch.Tensor,
-    ptr: int,
-    filled: int,
+    ptr: Union[int, torch.Tensor],
+    filled: Union[int, torch.Tensor],
     max_lag: int,
     ar_lags: torch.Tensor,
     bin_mat: torch.Tensor,
@@ -144,7 +145,7 @@ def _aggregate_bins_step(
         `(B, nmv, n_bins, D)` float32 tensor.
     """
     W_p = max_lag + 1
-    slots = (ptr - ar_lags) % W_p  # (max_lag,)
+    slots = torch.remainder(ptr - ar_lags, W_p)  # (max_lag,)
     valid = (ar_lags <= filled).to(dtype=torch.float32)  # (max_lag,)
     hist = ring.index_select(2, slots).float() * valid[None, None, :, None]  # (B, nmv, max_lag, D)
     return torch.einsum("bmld,lk->bmkd", hist, bin_mat).contiguous()
@@ -1857,20 +1858,59 @@ class AIOM2Net(nn.Module):
         self._seq_planner_fn: Optional[Any] = None
         self._step_planner_fn: Optional[Any] = None
 
+    def __deepcopy__(self, memo: dict[int, Any]) -> "AIOM2Net":
+        saved = (
+            self._step_compiled_active,
+            self._step_use_cudagraph,
+            self._seq_planner_fn,
+            self._step_planner_fn,
+        )
+        self._step_compiled_active = False
+        self._step_use_cudagraph = False
+        self._seq_planner_fn = None
+        self._step_planner_fn = None
+        try:
+            cls = self.__class__
+            dup = cls.__new__(cls)
+            memo[id(self)] = dup
+            for k, v in self.__dict__.items():
+                setattr(dup, k, copy.deepcopy(v, memo))
+            dup._step_compiled_active = False
+            dup._step_use_cudagraph = False
+            dup._seq_planner_fn = None
+            dup._step_planner_fn = None
+            try:
+                dup.gru.flatten_parameters()
+            except Exception:
+                pass
+            return dup
+        finally:
+            (
+                self._step_compiled_active,
+                self._step_use_cudagraph,
+                self._seq_planner_fn,
+                self._step_planner_fn,
+            ) = saved
+
     def compile_modules(
         self,
         *,
         seq: bool = False,
         step: bool = False,
         seq_mode: str = "default",
-        step_mode: str = "reduce-overhead",
-    ) -> None:
+        step_mode: str = "default",
+        backend: str = "inductor",
+    ) -> "AIOM2Net":
         """Attach `torch.compile` hooks to heavy submodules without altering `state_dict()` keys."""
         if seq or step:
             try:
                 import torch._dynamo as _dynamo
 
-                _dynamo.config.cache_size_limit = max(int(_dynamo.config.cache_size_limit), 64)
+                _dynamo.config.cache_size_limit = max(int(_dynamo.config.cache_size_limit), 128)
+                if hasattr(_dynamo.config, "accumulated_cache_size_limit"):
+                    _dynamo.config.accumulated_cache_size_limit = max(
+                        int(_dynamo.config.accumulated_cache_size_limit), 512
+                    )
             except Exception:
                 pass
             try:
@@ -1880,16 +1920,23 @@ class AIOM2Net(nn.Module):
             except Exception:
                 pass
         for blk in self.blocks:
-            blk.set_compile_hooks(seq=seq, step=step, seq_mode=seq_mode, step_mode=step_mode)
+            blk.set_compile_hooks(seq=seq, step=step, seq_mode=seq_mode, step_mode=step_mode, backend=backend)
         self._step_compiled_active = bool(step)
-        self._step_use_cudagraph = bool(step) and (str(step_mode) in ("reduce-overhead", "max-autotune"))
+        self._step_use_cudagraph = bool(step) and (str(step_mode) in ("reduce-overhead", "max-autotune")) and (str(backend) == "inductor")
+        seq_kw: dict[str, Any] = {"dynamic": True, "backend": str(backend)}
+        if str(backend) == "inductor":
+            seq_kw["mode"] = str(seq_mode)
         self._seq_planner_fn = (
-            torch.compile(self.planner.forward, mode=str(seq_mode), dynamic=True) if seq else None
+            torch.compile(self.planner.forward, **seq_kw) if seq else None
         )
         step_dyn = str(step_mode) == "default"
+        step_kw: dict[str, Any] = {"dynamic": step_dyn, "backend": str(backend)}
+        if str(backend) == "inductor":
+            step_kw["mode"] = str(step_mode)
         self._step_planner_fn = (
-            torch.compile(self.planner.forward, mode=str(step_mode), dynamic=step_dyn) if step else None
+            torch.compile(self.planner.forward, **step_kw) if step else None
         )
+        return self
 
     def clear_compiled_modules(self) -> None:
         self.compile_modules(seq=False, step=False)
