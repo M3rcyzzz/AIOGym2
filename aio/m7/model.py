@@ -548,7 +548,9 @@ def _expand_m6_state_to_dual(
     return M6State(
         gru_h=gru_h, prev_h=prev_h, edge_ema=edge_ema, k_ring=k_ring, pipe_ring=pipe_ring,
         has_prev=st.has_prev, ptr=st.ptr, filled=st.filled, step_count=st.step_count,
-        t_k_ring=t_k, t_v_ring=t_v, t_filled=st.t_filled, t_ptr=st.t_ptr,
+        t_k_ring=t_k.transpose(0, 1).contiguous().transpose(0, 1) if t_k is not None else None,
+        t_v_ring=t_v.transpose(0, 1).contiguous().transpose(0, 1) if t_v is not None else None,
+        t_filled=st.t_filled, t_ptr=st.t_ptr, t_all_full=st.t_all_full, t_min_filled=st.t_min_filled,
     )
 
 
@@ -672,11 +674,11 @@ class OmniGrowResidualBranch(nn.Module):
         w_p = self.edge_pipe.max_lag + 1
         n_t = self.cfg.n_temp_layers
         t_k = (
-            torch.zeros(B, n_t, C + Ms, self.cfg.temp_window, self.cfg.n_kv_heads, self.cfg.head_dim, device=dev, dtype=dtype)
+            torch.zeros(n_t, B, C + Ms, self.cfg.n_kv_heads, self.cfg.temp_window, self.cfg.head_dim, device=dev, dtype=dtype).transpose(0, 1)
             if n_t > 0 else None
         )
         t_v = (
-            torch.zeros(B, n_t, C + Ms, self.cfg.temp_window, self.cfg.n_kv_heads, self.cfg.head_dim, device=dev, dtype=dtype)
+            torch.zeros(n_t, B, C + Ms, self.cfg.n_kv_heads, self.cfg.temp_window, self.cfg.head_dim, device=dev, dtype=dtype).transpose(0, 1)
             if n_t > 0 else None
         )
         t_f = torch.zeros(B, device=dev, dtype=torch.long) if n_t > 0 else None
@@ -687,7 +689,7 @@ class OmniGrowResidualBranch(nn.Module):
             torch.zeros(B, Ms, w_p, self.edge_pipe.k_p, device=dev, dtype=dtype),
             torch.zeros(B, Ms, w_p, self.edge_pipe.k_pipe, device=dev, dtype=dtype),
             torch.zeros(B, device=dev, dtype=torch.bool),
-            0, 0, 0, t_k, t_v, t_f, 0,
+            0, 0, 0, t_k, t_v, t_f, 0, False, 0,
         )
 
     def _embed_nodes(
@@ -729,7 +731,7 @@ class OmniGrowResidualBranch(nn.Module):
         if L_p <= 0:
             return None, None, pf, 0
         slots = (int(state.t_ptr) - torch.arange(L_p, 0, -1, device=dev, dtype=torch.long)) % W
-        return state.t_k_ring.to(dev).index_select(3, slots), state.t_v_ring.to(dev).index_select(3, slots), pf, L_p
+        return state.t_k_ring.to(dev).index_select(4, slots), state.t_v_ring.to(dev).index_select(4, slots), pf, L_p
 
     def forward_seq(
         self,
@@ -819,18 +821,24 @@ class OmniGrowResidualBranch(nn.Module):
                 if (state is not None and state.t_filled is not None)
                 else torch.zeros(B, device=dev, dtype=torch.long)
             )
-            t_k_n, t_v_n = torch.stack(tk_list, dim=1).detach(), torch.stack(tv_list, dim=1).detach()
+            t_k_n = torch.stack(tk_list, dim=0).transpose(0, 1).detach()
+            t_v_n = torch.stack(tv_list, dim=0).transpose(0, 1).detach()
             t_f_n = (prev_f + T).clamp_max(W)
             t_ptr_n = min(W, L_p + T) % W
+            prev_min = W if (state is not None and state.t_all_full) else (int(state.t_min_filled) if state is not None else 0)
+            t_min_n = min(prev_min + T, W)
+            t_af_n = t_min_n >= W
         else:
             t_k_n = t_v_n = t_f_n = None
             t_ptr_n = 0
+            t_af_n = False
+            t_min_n = 0
 
         st_n = M6State(
             h_n.reshape(B, N, self.cfg.d_grow).detach(), h[:, -1].float().detach(),
             ema_end.detach(), k_r.detach(), p_r.detach(),
             torch.ones(B, device=dev, dtype=torch.bool), ptr_n, fill_n, t0 + T,
-            t_k_n, t_v_n, t_f_n, t_ptr_n,
+            t_k_n, t_v_n, t_f_n, t_ptr_n, t_af_n, t_min_n,
         )
         return delta_mu, delta_ls, st_n
 
@@ -898,18 +906,23 @@ class OmniGrowResidualBranch(nn.Module):
         if tk_list:
             W = self.cfg.temp_window
             assert st.t_filled is not None
-            t_k_n, t_v_n = torch.stack(tk_list, dim=1).detach(), torch.stack(tv_list, dim=1).detach()
+            t_k_n = torch.stack(tk_list, dim=0).transpose(0, 1).detach()
+            t_v_n = torch.stack(tv_list, dim=0).transpose(0, 1).detach()
             t_f_n = (st.t_filled.to(device=dev, dtype=torch.long) + 1).clamp_max(W)
             t_ptr_n = (int(st.t_ptr) + 1) % W
+            t_min_n = min(W if st.t_all_full else int(st.t_min_filled) + 1, W)
+            t_af_n = bool(st.t_all_full) or (t_min_n >= W)
         else:
             t_k_n = t_v_n = t_f_n = None
             t_ptr_n = 0
+            t_af_n = False
+            t_min_n = 0
 
         st_n = M6State(
             h_n.reshape(B, N, self.cfg.d_grow).detach(), h.float().detach(),
             ema_n.detach(), k_r.detach(), p_r.detach(),
             torch.ones(B, device=dev, dtype=torch.bool), ptr_n, fill_n, st.step_count + 1,
-            t_k_n, t_v_n, t_f_n, t_ptr_n,
+            t_k_n, t_v_n, t_f_n, t_ptr_n, t_af_n, t_min_n,
         )
         return delta_mu, delta_ls, st_n
 
