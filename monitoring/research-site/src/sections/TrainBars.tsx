@@ -130,10 +130,50 @@ function labelHit(name: string, labels: TrainLabel[] | undefined) {
     .sort((a, b) => b.prefix.length - a.prefix.length)[0]
 }
 
+function extractSeed(name: string): string | null {
+  const tail = /[-_]s(\d+)$/i.exec(name)
+  if (tail) return tail[1]
+  const head = /(?:^|[-_])s(\d+)(?=[-_])/i.exec(name)
+  return head ? head[1] : null
+}
+
+function fallbackFriendlyLabel(name: string, tr: (en: string, zh: string) => string, includeSeed = false): string | null {
+  const parts = name.toLowerCase().split(/[_-]+/).filter(Boolean)
+  const isRlooV2 = /(?:^|[_-])rloo[_-]?v2(?:$|[_-])/i.test(name)
+  const isM63 =
+    parts.includes("m63") ||
+    isRlooV2 ||
+    (M6_NAME_RE.test(name) && (parts.includes("b3") || parts.includes("bestof3") || parts.includes("handover")))
+  if (!isM63) return null
+  const pmMatch = /(?:^|[._a-z-])(\d+(?:\.\d+)?)m(?=$|[._-])/i.exec(name.replace(/^m63[_-]/i, ""))
+  const paramTag = pmMatch ? `${Number(pmMatch[1])}M` : (parts.includes("flagship") ? "250M" : null)
+  const base = paramTag ? `AIO M.6.3.${paramTag}` : "AIO M.6.3"
+  let qual: string | null = null
+  if (isRlooV2 || parts.includes("rloo")) {
+    qual = tr("Phase 2 Black-Box RL", "二阶段纯黑盒强化学习")
+  } else if (parts.includes("aac")) {
+    qual = tr("Phase 2 Closed-Loop RL", "二阶段闭环强化学习")
+  } else if ((parts.includes("b3") || parts.includes("bestof3")) && parts.includes("handover")) {
+    qual = tr("Phase 1 Best-of-3 & Handover", "一阶段三选一闭环与通用交接")
+  } else if (parts.includes("b3") || parts.includes("bestof3")) {
+    qual = tr("Phase 1 Best-of-3 Rollout", "一阶段三选一闭环训练")
+  } else if (parts.includes("handover")) {
+    qual = tr("Phase 1 Generalized Handover", "一阶段通用交接课程训练")
+  } else if (parts.includes("dual")) {
+    qual = tr("Phase 1 Dual-Rollout", "一阶段双轨闭环分歧训练")
+  }
+  const seed = includeSeed ? extractSeed(name) : null
+  return [base, qual, seed ? `${tr("seed", "种子")} ${seed}` : null].filter(Boolean).join(" · ")
+}
+
 export function labelOf(name: string, labels: TrainLabel[] | undefined, tr: (en: string, zh: string) => string, includeSeed = false) {
   const m = /^(.*?)[-_]s(\d+)$/.exec(name)
   const base = (m ? m[1] : name).replace(/^scr-/, "")
   const hit = labelHit(name, labels)
+  if (!hit) {
+    const friendly = fallbackFriendlyLabel(name, tr, includeSeed)
+    if (friendly) return friendly
+  }
   const text = hit ? tr(hit.en, hit.zh) : base
   return (m && (includeSeed || !hit)) ? `${text} · ${tr("seed", "种子")} ${m[2]}` : text
 }
@@ -149,7 +189,7 @@ function clock(t: number, lang: string) {
   return new Date(t * 1000).toLocaleString(lang === "zh" ? "zh-CN" : "en-GB", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "Asia/Shanghai" })
 }
 
-const GENERIC_CATCHALL_PREFIX_RE = /^(?:m6_(?:flagship(?:250m)?|large(?:39m)?|xl(?:56m)?|base(?:26m)?|small))$/i
+const GENERIC_CATCHALL_PREFIX_RE = /^(?:m6(?:[123])?_(?:flagship(?:250m)?|large(?:39m)?|xl(?:56m)?|base(?:26m)?|small))$/i
 
 function cleanFallbackLabel(raw: string): string {
   return raw
@@ -168,8 +208,8 @@ function backendLabelOf(r: TrainRun, tr: (en: string, zh: string) => string, inc
   if (!cleaned) return null
   if (!includeSeed) return stripTrailingSeed(cleaned) || cleaned
   if (/\s*·\s*(?:seed|种子)\s*\d+\s*$/i.test(cleaned)) return cleaned
-  const m = /[-_]s(\d+)$/.exec(r.name)
-  return m ? `${cleaned} · ${tr("seed", "种子")} ${m[1]}` : cleaned
+  const seed = extractSeed(r.name)
+  return seed ? `${cleaned} · ${tr("seed", "种子")} ${seed}` : cleaned
 }
 
 function shouldPreferBackendOverHit(r: TrainRun, hit: TrainLabel): boolean {
