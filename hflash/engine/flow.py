@@ -7,7 +7,9 @@ import copy
 import hashlib
 import json
 import math
+import os
 import pathlib
+import threading
 import torch
 
 from hflash.engine import props as PP
@@ -196,16 +198,28 @@ def settle(P, hours=60.0, tol=1e-7, verbose=False):
 
 
 def _stored():
-    return json.loads(NOMINAL.read_text()) if NOMINAL.exists() else {}
+    if not NOMINAL.exists():
+        return {}
+    try:
+        return json.loads(NOMINAL.read_text())
+    except (OSError, ValueError):
+        return {}
 
 
 def _store(name, got):
+    tmp = NOMINAL.with_name(f".{NOMINAL.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         data = _stored()
         data[name] = got
-        NOMINAL.write_text(json.dumps(data, indent=0, sort_keys=True) + "\n")
+        tmp.write_text(json.dumps(data, indent=0, sort_keys=True) + "\n")
+        os.replace(tmp, NOMINAL)
     except OSError:
         pass
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _apply(P, got):

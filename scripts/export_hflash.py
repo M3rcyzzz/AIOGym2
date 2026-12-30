@@ -189,15 +189,18 @@ env:
   OPENBLAS_NUM_THREADS: "1"
   NUMEXPR_NUM_THREADS: "1"
   VECLIB_MAXIMUM_THREADS: "1"
+  TORCH_NUM_THREADS: "1"
   OMP_WAIT_POLICY: "PASSIVE"
 
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 25
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.10", "3.12"]
+        shard: [1, 2, 3]
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -206,25 +209,31 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
+          cache: "pip"
+          cache-dependency-path: "pyproject.toml"
       - name: Install PyTorch CPU and hflash
         run: |
           python -m pip install --upgrade pip wheel setuptools
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -e ".[test]" pytest-xdist
       - name: Run 7-gate conformance check
+        if: matrix.shard == 1
         run: python -m hflash.bench check
-      - name: Run unit, integration, and example tests
+      - name: Run unit, integration, and example tests (shard ${{ matrix.shard }}/3)
+        env:
+          HFLASH_TEST_SHARD: "${{ matrix.shard }}/3"
         run: |
-          NCPU=$(nproc 2>/dev/null || echo 2)
-          WORKERS=$(( NCPU > 2 ? NCPU - 1 : 1 ))
-          if [ "${WORKERS}" -gt 4 ]; then WORKERS=4; fi
-          echo "Running pytest with OMP_NUM_THREADS=${OMP_NUM_THREADS} across ${WORKERS} worker(s) (nproc=${NCPU})"
+          # Query kernel CPU affinity directly instead of GNU `nproc`, which clamps to OMP_NUM_THREADS=1.
+          NCPU=$(python -c "import os; print(len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (os.cpu_count() or 2))")
+          WORKERS=$(( NCPU > 4 ? 4 : (NCPU < 1 ? 1 : NCPU) ))
+          echo "Running shard ${HFLASH_TEST_SHARD} with OMP_NUM_THREADS=${OMP_NUM_THREADS} TORCH_NUM_THREADS=${TORCH_NUM_THREADS} across ${WORKERS} worker(s) (online_cpus=${NCPU})"
           if [ "${{ inputs.full_suite }}" = "true" ]; then
             pytest tests_hflash/ -n "${WORKERS}" --dist worksteal --durations=25 -q
           else
             pytest tests_hflash/ -m "not slow" -n "${WORKERS}" --dist worksteal --durations=25 -q
           fi
       - name: Build standalone wheel and verify hygiene
+        if: matrix.shard == 1
         run: |
           python -c "from setuptools import build_meta; w = build_meta.build_wheel('dist'); print('Built:', w)"
           python -c "import glob, zipfile; w = glob.glob('dist/*.whl')[0]; names = zipfile.ZipFile(w).namelist(); assert not any(p == 'aio' or p.startswith('aio_') for n in names for p in n.split('/')); print('Wheel OK:', w, len(names), 'files')"
