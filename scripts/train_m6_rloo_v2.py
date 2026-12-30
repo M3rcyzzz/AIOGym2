@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Clean CLI for Pure Black-Box, Teacher-Free, Zero-Critic Phase 2 `CRN-RLOO v2` (AIO M.6 / M.7-Deep).
 
-Example (`s6210` Blackwell G4 Phase 2 from a warm-started Phase 1 `best_full720.pt`, with Swarm N Dual-Control):
+Example (`s6210` Blackwell G4 Phase 2 from a warm-started Phase 1 `best_full720.pt`, with Swarm N Dual-Control + G4 Roof-Line Fast Paths):
   python scripts/train_m6_rloo_v2.py \
     --init-from runs/s6209/best_full720.pt \
     --out-dir runs/s6210_rloo_v2 \
     --steps 500 --batch-units 8 --group-size 8 \
     --t-bptt 192 --t-tail 192 --lr 1e-5 \
     --anchor-weight 0.25 --ar1-rho 0.88 --max-explore-mvs 4 \
+    --target-kl 0.015 --shape-bucketing --cuda-graph-rollout --compile \
     --dual-control-blind-prob 0.15 --op-std-floor 0.5 \
     --eval-every 25 --eval-mode screen_384 --device cuda
 """
@@ -76,6 +77,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--ppo-clip", type=float, default=0.15)
     ap.add_argument("--ppo-epochs", type=int, default=2)
+    ap.add_argument(
+        "--target-kl",
+        type=float,
+        default=0.015,
+        help="PPO approximate KL early-stop threshold per step (0.0 disables; recommended 0.015)",
+    )
     ap.add_argument("--microbatch-units", type=int, default=2)
     ap.add_argument("--anchor-weight", type=float, default=0.25)
     ap.add_argument("--anchor-beta", type=float, default=0.05)
@@ -109,6 +116,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Probability of sampling Swarm N quiet-then-step cold-blind & incumbent-PI handover dual-control batches (0.0=OFF parity; recommended 0.15 for s6210)",
     )
     ap.add_argument("--use-compact-ms", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument(
+        "--shape-bucketing",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Pad rollout step() & forward_seq() to static (C_b, M_b) buckets (default False; recommended True on Blackwell G4 s6210)",
+    )
+    ap.add_argument(
+        "--cuda-graph-rollout",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Run rollout via CUDAGraphM6Stepper + PreallocatedRolloutFrameBuffer + FusedObsFeaturePacker (default False; recommended True on Blackwell G4 s6210)",
+    )
+    ap.add_argument(
+        "--compile",
+        dest="compile_model",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Compile forward_seq on static-bucketed shapes (policy + anchor_model) and rollout stepper (default False; recommended True on Blackwell G4 s6210)",
+    )
     ap.add_argument("--prefix-choices", type=str, default="0,32,64,128")
     ap.add_argument("--use-work-order", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--use-mother-graph", action=argparse.BooleanOptionalAction, default=True)
@@ -152,6 +178,7 @@ def build_config_from_args(args: argparse.Namespace) -> RLOOV2TrainConfig:
         share_mv_mask_across_group=bool(args.share_mv_mask_across_group),
         ppo_clip=float(args.ppo_clip),
         ppo_epochs=int(args.ppo_epochs),
+        target_kl=float(args.target_kl),
         microbatch_units=int(args.microbatch_units),
         anchor_weight=float(args.anchor_weight),
         anchor_beta=float(args.anchor_beta),
@@ -177,6 +204,9 @@ def build_config_from_args(args: argparse.Namespace) -> RLOOV2TrainConfig:
         handover_max_loops=int(args.handover_max_loops),
         dual_control_blind_prob=float(args.dual_control_blind_prob),
         use_compact_ms=bool(args.use_compact_ms),
+        shape_bucketing=bool(args.shape_bucketing),
+        cuda_graph_rollout=bool(args.cuda_graph_rollout),
+        compile_model=bool(args.compile_model),
         out_dir=str(args.out_dir),
         init_from=args.init_from,
         arch=str(args.arch),  # type: ignore[arg-type]

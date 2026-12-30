@@ -1,12 +1,18 @@
 """End-to-end & mathematical verification suite for Pure Black-Box `CRN-RLOO v2` Trainer & CLI."""
 from __future__ import annotations
 
+import copy
 import json
 import math
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
+import torch._dynamo as dynamo
+from torch._dynamo.backends.debugging import aot_eager as _aot_eager_backend
+from torch._dynamo.utils import counters as _dynamo_counters
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from aio.m5_search.engine import SearchTicket, build_batch_for_search_ticket
 from aio.m6.controller import AIOM6PublicController
@@ -22,6 +28,7 @@ from aio.m6.rloo_v2_trainer import (
     RLOO_V2_TRAIN_SEED_MIN,
     RLOOV2TrainConfig,
     RLOOV2Trainer,
+    _resolve_microbatch_size,
     assert_train_seed_in_band,
     build_dual_control_blind_batch,
     build_hflash_linear_arena_batch,
@@ -29,6 +36,7 @@ from aio.m6.rloo_v2_trainer import (
     sample_rloo_v2_ticket,
     save_rloo_v2_deploy_checkpoint,
 )
+from aio.m6.shape_bucket import resolve_shape_bucket
 from aio.m7.deep_policy import (
     M7DeepConfig,
     M7DeepPolicy,
@@ -1055,4 +1063,508 @@ class TestM7DeepPolicyRLOOV2Training:
         assert "Phase 2 Black-Box RL" in en_lbl
         assert "二阶段纯黑盒强化学习" in zh_lbl
         assert len(_downsample_train_metrics(rows)) == 2
+
+
+class _LocalScalarDenseCounter(TorchDispatchMode):
+    """Runtime guard counting every `aten._local_scalar_dense` host-device synchronization."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.count: int = 0
+
+    def __torch_dispatch__(self, func: Any, types: Any, args: tuple[Any, ...] = (), kwargs: Any = None) -> Any:
+        if func is torch.ops.aten._local_scalar_dense.default:
+            self.count += 1
+        return func(*args, **(kwargs or {}))
+
+
+class TestG4RooflineBucketingCUDAGraphCompileAndSafety:
+    @pytest.mark.parametrize(
+        "label,dims,k0,prior_mode,wired",
+        [
+            ("fixed_12x5_unwired_k0_0", (12, 5, 1, 1), 0, "full", False),
+            ("fixed_12x5_wired_k0_4", (12, 5, 1, 1), 4, "full", True),
+            ("continuous_7x5_compact_k0_4", (7, 5, 1, 1), 4, "full", False),
+            ("continuous_7x5_dual_blind", (7, 5, 1, 1), 0, "none", False),
+        ],
+    )
+    def test_fp32_parity_bucketed_cudagraph_vs_eager(
+        self,
+        tmp_path: Path,
+        label: str,
+        dims: tuple[int, int, int, int],
+        k0: int,
+        prior_mode: str,
+        wired: bool,
+    ) -> None:
+        """Exact FP32 parity (< 1e-5) across rollout actions, returns, adv, losses, and param grads."""
+        base_pol = _make_tiny_m6_policy(seed=6210)
+        common_kw = dict(
+            steps=1,
+            seed=6210,
+            device="cpu",
+            bf16=False,
+            grad_ckpt=False,
+            batch_units=2,
+            group_size=4,
+            t_bptt=12,
+            t_tail=8,
+            max_explore_mvs=3,
+            ppo_epochs=2,
+            target_kl=0.0,
+            microbatch_units=1,
+            anchor_weight=0.25,
+            lr=1e-4,
+            use_handover_curriculum=True,
+            use_compact_ms=True,
+            eval_mode="none",
+            resume=None,
+        )
+        tr_eager = RLOOV2Trainer(
+            RLOOV2TrainConfig(
+                out_dir=str(tmp_path / f"{label}_eager"),
+                shape_bucketing=False,
+                cuda_graph_rollout=False,
+                compile_model=False,
+                **common_kw,
+            ),
+            model=copy.deepcopy(base_pol),
+        )
+        tr_fast = RLOOV2Trainer(
+            RLOOV2TrainConfig(
+                out_dir=str(tmp_path / f"{label}_fast"),
+                shape_bucketing=True,
+                cuda_graph_rollout=True,
+                compile_model=False,
+                **common_kw,
+            ),
+            model=copy.deepcopy(base_pol),
+        )
+        assert tr_fast._use_shape_bucketing is True
+        assert tr_fast._use_cuda_graph_stepper is True
+        assert tr_fast._rollout_stepper is not None
+
+        env_seed = RLOO_V2_TRAIN_SEED_MIN + 77_000 + dims[0] * 31 + k0
+        wo_seed = RLOO_V2_TRAIN_SEED_MIN + 88_000 + dims[0] * 17
+        b_e, s_e, _ = build_hflash_linear_arena_batch(
+            batch_units=2,
+            dims=dims,
+            seed=env_seed,
+            steps=k0 + 20,
+            device="cpu",
+            prior="full",
+            family="standard_v2",
+            use_work_order=wired,
+            wo_seed=wo_seed,
+        )
+        b_f, s_f, _ = build_hflash_linear_arena_batch(
+            batch_units=2,
+            dims=dims,
+            seed=env_seed,
+            steps=k0 + 20,
+            device="cpu",
+            prior="full",
+            family="standard_v2",
+            use_work_order=wired,
+            wo_seed=wo_seed,
+        )
+
+        ro_e, st_e = tr_eager._rollout_crn_group(
+            b_e, s_e, step_idx=3, prehistory_steps=k0, prior_mode=prior_mode, wired=wired
+        )
+        ro_f, st_f = tr_fast._rollout_crn_group(
+            b_f, s_f, step_idx=3, prehistory_steps=k0, prior_mode=prior_mode, wired=wired
+        )
+
+        assert ro_e["compact_ms"] == ro_f["compact_ms"]
+        assert st_f["shape_bucket"] == "12x5"
+        for key in ("y_taken", "u_raw", "mu_old", "logp_old", "cost_t", "r_op", "r_surv", "adv"):
+            diff = float((ro_e[key] - ro_f[key]).abs().max().item())
+            assert diff < 1e-5, f"{label}: rollout[{key}] max_diff={diff:.3e} >= 1e-5"
+
+        # Pre-step anchor loss parity (both == 0 at identity)
+        anc_e = tr_eager.evaluate_anchor_loss(ro_e)
+        anc_f = tr_fast.evaluate_anchor_loss(ro_f)
+        assert anc_e < 1e-12 and anc_f < 1e-12
+
+        # Capture exact epoch-0 parameter gradients right before optimizer.step()
+        grads_e: list[dict[str, torch.Tensor]] = []
+        grads_f: list[dict[str, torch.Tensor]] = []
+        orig_step_e = tr_eager.optimizer.step
+        orig_step_f = tr_fast.optimizer.step
+
+        def _cap_e(*a: Any, **kw: Any) -> Any:
+            grads_e.append({
+                n: p.grad.detach().clone()
+                for n, p in tr_eager.model.named_parameters()
+                if p.grad is not None
+            })
+            return orig_step_e(*a, **kw)
+
+        def _cap_f(*a: Any, **kw: Any) -> Any:
+            grads_f.append({
+                n: p.grad.detach().clone()
+                for n, p in tr_fast.model.named_parameters()
+                if p.grad is not None
+            })
+            return orig_step_f(*a, **kw)
+
+        tr_eager.optimizer.step = _cap_e  # type: ignore[method-assign]
+        tr_fast.optimizer.step = _cap_f  # type: ignore[method-assign]
+
+        up_e = tr_eager.step_update(ro_e, lr_now=1e-4)
+        up_f = tr_fast.step_update(ro_f, lr_now=1e-4)
+
+        assert abs(up_e["ppo_loss"] - up_f["ppo_loss"]) < 1e-5, (
+            f"{label}: ppo_loss diff={abs(up_e['ppo_loss'] - up_f['ppo_loss']):.3e}"
+        )
+        assert abs(up_e["anchor_loss"] - up_f["anchor_loss"]) < 1e-5, (
+            f"{label}: anchor_loss diff={abs(up_e['anchor_loss'] - up_f['anchor_loss']):.3e}"
+        )
+        assert abs(up_e["approx_kl"] - up_f["approx_kl"]) < 1e-5
+        assert len(grads_e) == 2 and len(grads_f) == 2
+
+        max_grad_diff = 0.0
+        for ep_idx in range(len(grads_e)):
+            assert set(grads_e[ep_idx].keys()) == set(grads_f[ep_idx].keys())
+            for pname in grads_e[ep_idx]:
+                gd = float((grads_e[ep_idx][pname] - grads_f[ep_idx][pname]).abs().max().item())
+                assert torch.isfinite(grads_f[ep_idx][pname]).all(), f"Non-finite grad in {pname}"
+                max_grad_diff = max(max_grad_diff, gd)
+        assert max_grad_diff < 1e-5, f"{label}: max_grad_diff={max_grad_diff:.3e} >= 1e-5"
+
+        # Verify post-update parameter parity (< 1e-5 on all non-cancelled gradients; in blind dual-slot mode
+        # `mu_phys = 0.5*(mu_+ - mu_-)` cancels the shared scalar bias `mu_head.3.bias` identically so AdamW
+        # amplifies 1e-8 FP32 zero-grad rounding noise by `1/eps`, while policy outputs stay < 1e-5 exact!)
+        max_active_param_diff = 0.0
+        for (pname, pe), (_, pf) in zip(tr_eager.model.named_parameters(), tr_fast.model.named_parameters()):
+            pd = float((pe.detach() - pf.detach()).abs().max().item())
+            if ro_e["compact_ms"] or max(
+                float(grads_e[0][pname].abs().max().item()),
+                float(grads_f[0][pname].abs().max().item()),
+            ) >= 1e-6:
+                max_active_param_diff = max(max_active_param_diff, pd)
+        assert max_active_param_diff < 1e-5, f"{label}: max_active_param_diff={max_active_param_diff:.3e} >= 1e-5"
+
+        # Also verify post-update policy forward outputs match to < 1e-5 (proving zero functional drift!)
+        with torch.no_grad():
+            hin_chk = tuple(ro_e["obs_features"][k] for k in ("cv_feat", "mv_feat", "pair_prior", "cv_mask", "mv_mask", "s_sign", "dual_mv"))
+            oe_post = tr_eager.model.forward_seq(*hin_chk, compact_ms=ro_e["compact_ms"])
+            of_post = tr_fast.model.forward_seq(*hin_chk, compact_ms=ro_f["compact_ms"])
+            for ok in ("mu_phys", "log_std_phys", "a_can"):
+                od = float((oe_post[ok] - of_post[ok]).abs().max().item())
+                assert od < 1e-5, f"{label}: post-update {ok} diff={od:.3e} >= 1e-5"
+
+    def test_zero_recompile_across_three_continuous_shapes_same_bucket_aot_eager(self, tmp_path: Path) -> None:
+        """Stream 3 distinct continuous shapes hitting bucket (12, 5) with compile_model=True -> 0 repeat recompiles."""
+        shapes = [(7, 5), (9, 4), (11, 5)]
+        for c, m in shapes:
+            assert resolve_shape_bucket(c, m, compact_ms=True) == (12, 5)
+
+        dynamo.reset()
+        _dynamo_counters.clear()
+
+        seq_compile_count = 0
+
+        def _counting_aot_eager(gm: torch.fx.GraphModule, example_inputs: list[Any]) -> Any:
+            nonlocal seq_compile_count
+            seq_compile_count += 1
+            return _aot_eager_backend(gm, example_inputs)
+
+        backend_name = "_rloo_v2_zero_recompile_counting_aot_eager"
+        dynamo.register_backend(_counting_aot_eager, name=backend_name)
+
+        cfg = RLOOV2TrainConfig(
+            out_dir=str(tmp_path / "compile_zero_recompile"),
+            steps=3,
+            seed=6210,
+            device="cpu",
+            bf16=False,
+            grad_ckpt=False,
+            batch_units=2,
+            group_size=2,
+            t_bptt=8,
+            t_tail=4,
+            max_explore_mvs=2,
+            ppo_epochs=2,
+            target_kl=0.0,
+            microbatch_units=1,
+            lr=1e-4,
+            use_handover_curriculum=False,
+            use_compact_ms=True,
+            shape_bucketing=True,
+            cuda_graph_rollout=True,
+            compile_model=True,
+            compile_backend=backend_name,
+            eval_mode="none",
+            resume=None,
+        )
+        trainer = RLOOV2Trainer(cfg, model=_make_tiny_m6_policy(seed=6211))
+        assert trainer._use_compile is True
+        assert trainer._use_shape_bucketing is True
+        assert trainer._rollout_stepper is not None
+
+        seq_counts: list[int] = []
+        frame_counts: list[int] = []
+        for idx, (c, m) in enumerate(shapes):
+            batch, state, _ = build_hflash_linear_arena_batch(
+                batch_units=2,
+                dims=(c, m, 1, 1),
+                seed=RLOO_V2_TRAIN_SEED_MIN + 50_000 + idx * 101,
+                steps=12,
+                device="cpu",
+                prior="full",
+                family="standard_v2",
+                use_work_order=False,
+            )
+            ro, rstats = trainer._rollout_crn_group(
+                batch, state, step_idx=idx, prehistory_steps=0, prior_mode="full"
+            )
+            assert ro["compact_ms"] is True
+            assert rstats["shape_bucket"] == "12x5"
+            up = trainer.step_update(ro, lr_now=1e-4)
+            assert math.isfinite(up["ppo_loss"]) and math.isfinite(up["anchor_loss"])
+            seq_counts.append(seq_compile_count)
+            frame_counts.append(int(_dynamo_counters["frames"]["ok"]))
+
+        # Shape 1 compiles policy + anchor forward_seq + CUDAGraphM6Stepper; Shapes 2 & 3 trigger ZERO repeat recompiles!
+        assert seq_counts[0] > 0, "Expected forward_seq (policy + anchor) to compile on shape 1"
+        assert seq_counts[1] == seq_counts[0], (
+            f"Repeat forward_seq recompile on shape 2 (9x4 -> 12x5): {seq_counts}"
+        )
+        assert seq_counts[2] == seq_counts[0], (
+            f"Repeat forward_seq recompile on shape 3 (11x5 -> 12x5): {seq_counts}"
+        )
+        assert frame_counts[0] > 0
+        assert frame_counts[1] == frame_counts[0], f"Repeat Dynamo frame compile on shape 2: {frame_counts}"
+        assert frame_counts[2] == frame_counts[0], f"Repeat Dynamo frame compile on shape 3: {frame_counts}"
+        assert sum(_dynamo_counters["graph_break"].values()) == 0, (
+            f"Unexpected graph breaks: {dict(_dynamo_counters['graph_break'])}"
+        )
+        cinfo = trainer._rollout_stepper.cache_info()
+        assert cinfo.size == 1 and cinfo.misses == 1
+        assert cinfo.backends[trainer._rollout_stepper.active_bucket_key] == "aot_eager"
+
+        trainer.model.uncompile_modules()
+        trainer.anchor_model.uncompile_modules()
+
+    @pytest.mark.parametrize("use_fast", [False, True])
+    @pytest.mark.parametrize("prior_mode", ["full", "partial_both"])
+    def test_zero_per_tick_local_scalar_dense_syncs_in_rollout_crn_group(
+        self,
+        tmp_path: Path,
+        use_fast: bool,
+        prior_mode: str,
+    ) -> None:
+        """Prove EXACTLY 0 per-tick `aten._local_scalar_dense` syncs inside `_rollout_crn_group` (O(1) vs T!)."""
+        pol = _make_tiny_m6_policy(seed=31415)
+
+        def _count_rollout_syncs(k0: int, t_bptt: int, t_tail: int) -> int:
+            cfg = RLOOV2TrainConfig(
+                out_dir=str(tmp_path / f"sync_{use_fast}_{prior_mode}_{k0}_{t_bptt}_{t_tail}"),
+                steps=1,
+                seed=6210,
+                device="cpu",
+                bf16=False,
+                grad_ckpt=False,
+                batch_units=2,
+                group_size=2,
+                t_bptt=t_bptt,
+                t_tail=t_tail,
+                max_explore_mvs=2,
+                use_handover_curriculum=True,
+                use_compact_ms=True,
+                shape_bucketing=use_fast,
+                cuda_graph_rollout=use_fast,
+                compile_model=False,
+                eval_mode="none",
+                resume=None,
+            )
+            tr = RLOOV2Trainer(cfg, model=copy.deepcopy(pol))
+            batch, state, _ = build_hflash_linear_arena_batch(
+                batch_units=2,
+                dims=(7, 5, 1, 1),
+                seed=RLOO_V2_TRAIN_SEED_MIN + 41_000,
+                steps=k0 + t_bptt + t_tail,
+                device="cpu",
+                prior="full",
+                family="standard_v2",
+                use_work_order=False,
+            )
+            # Warm up any one-time stepper bucket creation before measuring steady-state rollout syncs
+            if use_fast:
+                tr._rollout_crn_group(batch, state.clone(), step_idx=0, prehistory_steps=k0, prior_mode=prior_mode)
+            with _LocalScalarDenseCounter() as counter:
+                tr._rollout_crn_group(batch, state.clone(), step_idx=0, prehistory_steps=k0, prior_mode=prior_mode)
+            return counter.count
+
+        short_syncs = _count_rollout_syncs(k0=2, t_bptt=4, t_tail=4)
+        long_syncs = _count_rollout_syncs(k0=8, t_bptt=16, t_tail=12)
+        assert long_syncs == short_syncs, (
+            f"Per-tick aten._local_scalar_dense sync leak detected (use_fast={use_fast}, prior={prior_mode}): "
+            f"short(k0=2,T=4+4)={short_syncs} vs long(k0=8,T=16+12)={long_syncs}"
+        )
+
+    def test_edge_count_microbatching_and_m7_deep_fastpath_fallback(self, tmp_path: Path) -> None:
+        """Verify `C * Ms` edge-count microbatching stops wide dual OOM (`n38x38` -> mb=1) & M7Deep fallback."""
+        cfg = RLOOV2TrainConfig(batch_units=8, group_size=8, microbatch_units=2, eval_mode="none", resume=None)
+        # Canonical compact/dual low-edge shapes remain uncapped at microbatch_units * G = 16
+        assert _resolve_microbatch_size(64, 12, 5, compact_ms=True, cfg=cfg) == 16
+        assert _resolve_microbatch_size(64, 12, 5, compact_ms=False, cfg=cfg) == 16
+        # Medium shapes (`24x10`: 240 / 480 edges) -> <= 8
+        assert _resolve_microbatch_size(32, 24, 10, compact_ms=True, cfg=cfg) == 8
+        assert _resolve_microbatch_size(32, 24, 10, compact_ms=False, cfg=cfg) == 8
+        # Wide compact (`48x20`: 960 edges) -> <= 4; wide dual (`48x20`: 1,920 edges) -> <= 2
+        assert _resolve_microbatch_size(16, 48, 20, compact_ms=True, cfg=cfg) == 4
+        assert _resolve_microbatch_size(16, 48, 20, compact_ms=False, cfg=cfg) == 2
+        # `36x36` compact (1,296 edges) -> <= 2; `36x36` dual (2,592 edges) -> 1
+        assert _resolve_microbatch_size(16, 36, 36, compact_ms=True, cfg=cfg) == 2
+        assert _resolve_microbatch_size(16, 36, 36, compact_ms=False, cfg=cfg) == 1
+        # Exact `guomao` OOM case: `n38x38` dual (`C=38 < 40`, `Ms=76 -> 2,888 edges`) MUST cap to mb=1!
+        assert _resolve_microbatch_size(16, 38, 38, compact_ms=False, cfg=cfg) == 1
+        assert _resolve_microbatch_size(16, 48, 48, compact_ms=True, cfg=cfg) == 1
+        assert _resolve_microbatch_size(16, 48, 48, compact_ms=False, cfg=cfg) == 1
+
+        # M7DeepPolicy cleanly falls back to eager stepper/bucketing while keeping PreallocatedRolloutFrameBuffer + Packer!
+        m7_cfg = RLOOV2TrainConfig(
+            out_dir=str(tmp_path / "m7_fast_fallback"),
+            steps=1,
+            seed=6210,
+            device="cpu",
+            bf16=False,
+            grad_ckpt=False,
+            batch_units=2,
+            group_size=2,
+            t_bptt=8,
+            t_tail=4,
+            max_explore_mvs=2,
+            ppo_epochs=1,
+            microbatch_units=1,
+            shape_bucketing=True,
+            cuda_graph_rollout=True,
+            compile_model=True,
+            eval_mode="none",
+            resume=None,
+        )
+        tr_m7 = RLOOV2Trainer(
+            m7_cfg,
+            model=_make_tiny_m7_deep_policy(seed=8080),
+            ticket_sampler=_deterministic_two_step_ticket_sampler,
+        )
+        assert tr_m7._use_fast_rollout is True
+        assert tr_m7._use_cuda_graph_stepper is False
+        assert tr_m7._use_shape_bucketing is False
+        assert tr_m7._rollout_stepper is None
+        row = tr_m7.train_step(1)
+        assert math.isfinite(row["ppo_loss"]) and math.isfinite(row["grad_norm"]) and row["grad_norm"] > 0.0
+
+    def test_target_kl_early_stop_dual_mv_frac_and_cli_flags(self, tmp_path: Path) -> None:
+        """Verify PPO `target_kl` early-stop guard, `dual_mv_frac` telemetry, and OFF-parity CLI defaults."""
+        # 1. CLI defaults stay 100% OFF-parity for perf flags + target_kl=0.015
+        cfg_def = build_config_from_args(build_arg_parser().parse_args([]))
+        assert cfg_def.shape_bucketing is False
+        assert cfg_def.cuda_graph_rollout is False
+        assert cfg_def.compile_model is False
+        assert cfg_def.target_kl == pytest.approx(0.015)
+
+        cfg_on = build_config_from_args(
+            build_arg_parser().parse_args(
+                ["--shape-bucketing", "--cuda-graph-rollout", "--compile", "--target-kl", "0.02"]
+            )
+        )
+        assert cfg_on.shape_bucketing is True
+        assert cfg_on.cuda_graph_rollout is True
+        assert cfg_on.compile_model is True
+        assert cfg_on.target_kl == pytest.approx(0.02)
+
+        cfg_off = build_config_from_args(
+            build_arg_parser().parse_args(
+                ["--no-shape-bucketing", "--no-cuda-graph-rollout", "--no-compile", "--target-kl", "0.0"]
+            )
+        )
+        assert cfg_off.shape_bucketing is False
+        assert cfg_off.cuda_graph_rollout is False
+        assert cfg_off.compile_model is False
+        assert cfg_off.target_kl == 0.0
+
+        with pytest.raises(ValueError, match="target_kl"):
+            RLOOV2TrainConfig(target_kl=-0.01)
+
+        # 2. `dual_mv_frac` telemetry: 0.0 on unwired prior=full (compact_ms=True), 1.0 on blind prior=none (compact_ms=False)
+        base_pol = _make_tiny_m6_policy(seed=9191)
+        tr_kl = RLOOV2Trainer(
+            RLOOV2TrainConfig(
+                out_dir=str(tmp_path / "kl_guard"),
+                steps=1,
+                seed=6210,
+                device="cpu",
+                bf16=False,
+                grad_ckpt=False,
+                batch_units=2,
+                group_size=4,
+                t_bptt=12,
+                t_tail=8,
+                max_explore_mvs=2,
+                ppo_epochs=4,
+                target_kl=1e-4,
+                microbatch_units=1,
+                lr=5e-2,
+                use_handover_curriculum=False,
+                eval_mode="none",
+                resume=None,
+            ),
+            model=copy.deepcopy(base_pol),
+        )
+        batch, state, _ = build_hflash_linear_arena_batch(
+            batch_units=2,
+            dims=(6, 3, 1, 1),
+            seed=RLOO_V2_TRAIN_SEED_MIN + 66_000,
+            steps=20,
+            device="cpu",
+            prior="full",
+            family="standard_v2",
+            use_work_order=False,
+        )
+        ro_full, st_full = tr_kl._rollout_crn_group(batch, state.clone(), step_idx=0, prehistory_steps=0, prior_mode="full")
+        assert st_full["compact_ms"] is True and st_full["dual_mv_frac"] == pytest.approx(0.0)
+        ro_blind, st_blind = tr_kl._rollout_crn_group(batch, state.clone(), step_idx=0, prehistory_steps=0, prior_mode="none")
+        assert st_blind["compact_ms"] is False and st_blind["dual_mv_frac"] == pytest.approx(1.0)
+
+        # 3. Aggressive lr=5e-2 triggers KL spike on epoch 1 -> cleanly breaks remaining epochs & logs kl_early_stop=1!
+        up_es = tr_kl.step_update(ro_full, lr_now=5e-2)
+        assert up_es["kl_early_stop"] == 1
+        assert up_es["ppo_epochs_ran"] == 1
+        assert up_es["approx_kl"] > 1e-4
+        for p in tr_kl.model.parameters():
+            assert torch.isfinite(p).all()
+
+        # 4. Normal lr=1e-4 with default target_kl=0.015 completes all 2 epochs without early stop
+        tr_ok = RLOOV2Trainer(
+            RLOOV2TrainConfig(
+                out_dir=str(tmp_path / "kl_ok"),
+                steps=1,
+                seed=6210,
+                device="cpu",
+                bf16=False,
+                grad_ckpt=False,
+                batch_units=2,
+                group_size=4,
+                t_bptt=12,
+                t_tail=8,
+                max_explore_mvs=2,
+                ppo_epochs=2,
+                target_kl=0.015,
+                microbatch_units=1,
+                lr=1e-4,
+                use_handover_curriculum=False,
+                eval_mode="none",
+                resume=None,
+            ),
+            model=copy.deepcopy(base_pol),
+        )
+        up_ok = tr_ok.step_update(ro_full, lr_now=1e-4)
+        assert up_ok["kl_early_stop"] == 0
+        assert up_ok["ppo_epochs_ran"] == 2
+        assert up_ok["approx_kl"] <= 0.015
+
 
