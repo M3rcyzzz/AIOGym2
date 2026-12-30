@@ -279,3 +279,89 @@ def test_collect_parallel_timeout_isolation_preserves_done_stale_false_and_quota
     assert res["colab_quota"]["compute_units_balance"] == 450.0
     assert res["colab_quota"]["g4_hours_remaining"] == round(450.0 / 12.35, 1)
     json.dumps(res, allow_nan=False)
+
+
+def test_worker_probe_script_filters_expired_inactive_runs_and_enables_ssh_compression(tmp_path, monkeypatch):
+    """Remote worker probe skips expired inactive run dirs (>keep_h) and SSH enables Compression=yes."""
+    import os
+
+    assert "Compression=yes" in ts.WORKER_SSH_OPTS
+
+    now = time.time()
+    old_mtime = now - 30 * 3600  # 30 h ago (> 24 h + 5 min grace)
+    fresh_mtime = now - 3600     # 1 h ago
+
+    # 1) Expired standalone run (>24h old): must be skipped when keep_h=24.0
+    old_standalone = tmp_path / "m6_old_standalone_s1"
+    old_standalone.mkdir()
+    old_sh = old_standalone / "run.sh"
+    old_sh.write_text("python3 scripts/train_m6.py --out /tmp/old\n", encoding="utf-8")
+    old_mp = old_standalone / "metrics.jsonl"
+    old_mp.write_text(json.dumps({"step": 50, "op_cost": 40.0}) + "\n", encoding="utf-8")
+    os.utime(old_sh, (old_mtime, old_mtime))
+    os.utime(old_mp, (old_mtime, old_mtime))
+
+    # 2) Expired job.json run (>24h old): must be skipped when keep_h=24.0
+    old_job = tmp_path / "m6_old_job_s2"
+    (old_job / "run").mkdir(parents=True)
+    old_jp = old_job / "job.json"
+    old_jp.write_text(json.dumps({"cmd": ["python3", "scripts/train_m6.py"]}), encoding="utf-8")
+    old_jmp = old_job / "run" / "metrics.jsonl"
+    old_jmp.write_text(json.dumps({"step": 20, "op_cost": 45.0}) + "\n", encoding="utf-8")
+    os.utime(old_jp, (old_mtime, old_mtime))
+    os.utime(old_jmp, (old_mtime, old_mtime))
+
+    # 3) Fresh standalone run (1h old): must be retained when keep_h=24.0
+    fresh_standalone = tmp_path / "m6_fresh_standalone_s3"
+    fresh_standalone.mkdir()
+    fresh_sh = fresh_standalone / "run.sh"
+    fresh_sh.write_text("python3 scripts/train_m6.py --out /tmp/fresh\n", encoding="utf-8")
+    fresh_mp = fresh_standalone / "metrics.jsonl"
+    fresh_mp.write_text(json.dumps({"step": 80, "op_cost": 35.0}) + "\n", encoding="utf-8")
+    os.utime(fresh_sh, (fresh_mtime, fresh_mtime))
+    os.utime(fresh_mp, (fresh_mtime, fresh_mtime))
+
+    # 4) Old metrics.jsonl but recent exit file (1h old): must be retained when keep_h=24.0
+    recent_exit = tmp_path / "m6_recent_exit_s4"
+    recent_exit.mkdir()
+    re_sh = recent_exit / "run.sh"
+    re_sh.write_text("python3 scripts/train_m6.py --out /tmp/recent_exit\n", encoding="utf-8")
+    re_mp = recent_exit / "metrics.jsonl"
+    re_mp.write_text(json.dumps({"step": 100, "op_cost": 33.0}) + "\n", encoding="utf-8")
+    re_ex = recent_exit / "exit"
+    re_ex.write_text(json.dumps({"code": 0, "time": fresh_mtime}), encoding="utf-8")
+    os.utime(re_sh, (old_mtime, old_mtime))
+    os.utime(re_mp, (old_mtime, old_mtime))
+    os.utime(re_ex, (fresh_mtime, fresh_mtime))
+
+    # Filtered probe (keep_h=24.0) keeps only the 2 active/recent runs.
+    filtered_script = ts._worker_probe_script(runs_roots=[str(tmp_path)], keep_h=24.0)
+    p_filt = subprocess.run(["bash", "-s"], input=filtered_script, text=True, capture_output=True, check=True)
+    filt_data = json.loads(p_filt.stdout.strip().splitlines()[-1])
+    assert filt_data["probe_keep_h"] == 24.0
+    assert sorted(j["job"] for j in filt_data["jobs"]) == ["m6_fresh_standalone_s3", "m6_recent_exit_s4"]
+    json.dumps(filt_data, allow_nan=False)
+
+    # Unfiltered probe (keep_h=None and keep_h=0) retains all 4 runs.
+    for kh in (None, 0):
+        unfilt_script = ts._worker_probe_script(runs_roots=[str(tmp_path)], keep_h=kh)
+        p_all = subprocess.run(["bash", "-s"], input=unfilt_script, text=True, capture_output=True, check=True)
+        all_data = json.loads(p_all.stdout.strip().splitlines()[-1])
+        assert all_data["probe_keep_h"] is None
+        assert len(all_data["jobs"]) == 4
+
+    # poll_worker passes Compression=yes, appends --keep for non-default keep_h, and passes keep_h to fallback script.
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="fallback")
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"jobs":[]}\n', stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert ts.poll_worker("baolong", keep_h=12.0, now=now) == []
+    assert len(calls) == 2
+    assert "Compression=yes" in calls[0][0]
+    assert "--worker-probe --keep 12" in calls[0][0][-1]
+    assert "keep_h = 12.0" in (calls[1][1].get("input") or "")
