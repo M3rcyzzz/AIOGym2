@@ -132,7 +132,21 @@ def test_dev_validation_isolation_and_smoke():
 
 def test_blind_release_audit_seed_guard_and_harness_smoke():
     """Blind audit rejects train/dev/bench seeds and runs cleanly with a dummy controller (no checkpoint peeking)."""
-    for bad_seed in (0, -5, 500_001, 550_000, 900_101, 2_005_000, 20_261_301):
+    for bad_seed in (
+        0,
+        -5,
+        500_001,
+        550_000,
+        880_101,
+        900_101,
+        991_101,
+        2_005_000,
+        20_261_301,
+        184_001_433,
+        799_999_999,
+        850_901_001,
+        950_000_001,
+    ):
         with pytest.raises(ValueError):
             assert_fresh_audit_seed(bad_seed)
     assert assert_fresh_audit_seed(777_001) == 777_001
@@ -941,7 +955,7 @@ def test_blind_audit_365_isolation_lifecycle_and_three_way_semantics():
             rep = run_blind_release_audit(
                 factory,
                 model_name=label,
-                audit_seed=184_001_433,
+                audit_seed=1_184_001_433,
                 device=torch.device("cpu"),
                 scipy_steps=16,
                 scipy_episodes=1,
@@ -977,7 +991,7 @@ def test_blind_audit_365_isolation_lifecycle_and_three_way_semantics():
         rep_fresh = run_blind_release_audit(
             _LeakFresh,
             model_name="leak-fresh",
-            audit_seed=184_001_434,
+            audit_seed=1_184_001_434,
             device=torch.device("cpu"),
             scipy_steps=8,
             scipy_episodes=1,
@@ -999,7 +1013,7 @@ def test_blind_audit_365_isolation_lifecycle_and_three_way_semantics():
         rep_reset = run_blind_release_audit(
             _LeakAfterReset,
             model_name="leak-reset",
-            audit_seed=184_001_435,
+            audit_seed=1_184_001_435,
             device=torch.device("cpu"),
             scipy_steps=8,
             scipy_episodes=1,
@@ -1026,7 +1040,7 @@ def test_blind_audit_365_isolation_lifecycle_and_three_way_semantics():
         rep_act = run_blind_release_audit(
             _LeakAfterActSlotted,
             model_name="leak-act",
-            audit_seed=184_001_436,
+            audit_seed=1_184_001_436,
             device=torch.device("cpu"),
             scipy_steps=8,
             scipy_episodes=1,
@@ -1180,7 +1194,7 @@ def test_blind_audit_371_provenance_tensor_sha_and_zero_evidence_split():
         rep = run_blind_release_audit(
             lambda: AIOM2Controller(tiny_pol, device=torch.device("cpu"), amp=False),
             model_name="tiny-m2-371",
-            audit_seed=184_001_371,
+            audit_seed=1_184_001_371,
             device=torch.device("cpu"),
             scipy_steps=16,
             scipy_episodes=2,

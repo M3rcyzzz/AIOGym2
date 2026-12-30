@@ -501,7 +501,7 @@ def test_hflash_linear_arena_cold_start_parity_and_v45_universal() -> None:
         torch.manual_seed(450 + int(cfg_cur.spec_dim))
         pol = DirectPolicy(cfg_cur).eval()
         env = HflashLinearArena(
-            cfg_cur, b=4, dims=(6, 3), seed=12345, device="cpu", steps=12, prior=prior_m, history="cold_start"
+            cfg_cur, b=4, dims=(6, 3), seed=12345, device="cpu", steps=12, prior=prior_m, history="cold_start", allow_eval_seed=True
         )
         assert env.archive is None and env.w == 0
         assert env.spec.shape[-1] == int(cfg_cur.spec_dim)
@@ -535,8 +535,8 @@ def test_hflash_linear_arena_cold_start_parity_and_v45_universal() -> None:
     net7 = DirectPolicy(cfg7)
     opt7 = torch.optim.AdamW(net7.parameters(), lr=1e-4)
     for env_rl in (
-        HflashLinearArena(cfg7, b=4, dims=(8, 4), seed=23456, device="cpu", steps=16, prior="mixed", history="mixed", archive_k=1),
-        HflashLinearArena(cfg7, b=4, dims=(12, 5), seed=34567, device="cpu", steps=16, prior="none", history="cold_start"),
+        HflashLinearArena(cfg7, b=4, dims=(8, 4), seed=23456, device="cpu", steps=16, prior="mixed", history="mixed", archive_k=1, allow_eval_seed=True),
+        HflashLinearArena(cfg7, b=4, dims=(12, 5), seed=34567, device="cpu", steps=16, prior="none", history="cold_start", allow_eval_seed=True),
         HflashPretrainArena(cfg7, b=4, plant_name="mixing_tank_cascade", seed=45678, device="cpu", steps=16, prior="full", history="cold_start"),
     ):
         ep = roll(net7, env_rl, steps=16, groups=2, seed=451, sigma=0.1)
@@ -605,7 +605,7 @@ def test_hflash_linear_arena_cold_start_parity_and_v45_universal() -> None:
         assert not (set(meta_ex["mixture"]) & excl_set)
     e_ex = HflashLinearArena(
         cfg7, b=8, dims=(6, 3), seed=12345, device="cpu", steps=8,
-        prior="full", history="cold_start", exclude_families=ABLATE_HOLDOUT_LINEAR_FAMILIES,
+        prior="full", history="cold_start", exclude_families=ABLATE_HOLDOUT_LINEAR_FAMILIES, allow_eval_seed=True,
     )
     assert e_ex.linear_meta["exclude_families"] == ABLATE_HOLDOUT_LINEAR_FAMILIES
     # Verify build_env handles cold_start_mask on physical_field & fixed="hflash_linear:6x3"
@@ -783,7 +783,7 @@ def test_issue_508_onesided_orders_display_invariance_and_509_masked_history_hol
         manifest(site_os, spec_dim=F_SPEC_V2)
 
     # F_SPEC_V3=9 closed-loop parity between HflashLinearArena & AIOM4PublicController + RLOO replay
-    env9 = HflashLinearArena(cfg9, b=4, dims=(6, 3), seed=22222, device="cpu", steps=10, prior="full", history="cold_start")
+    env9 = HflashLinearArena(cfg9, b=4, dims=(6, 3), seed=22222, device="cpu", steps=10, prior="full", history="cold_start", allow_eval_seed=True)
     b9_copy = copy.deepcopy(env9._batch)
     st9 = hflash_reset(b9_copy, calm=False)
     ctl9 = Ctl(net9, device="cpu", paired=True)
@@ -807,7 +807,7 @@ def test_issue_508_onesided_orders_display_invariance_and_509_masked_history_hol
 
     net9_tr = DirectPolicy(cfg9)
     opt9 = torch.optim.AdamW(net9_tr.parameters(), lr=1e-4)
-    ep9 = roll(net9_tr, HflashLinearArena(cfg9, b=4, dims=(6, 3), seed=22223, device="cpu", steps=16, prior="mixed", history="masked_history", archive_k=1), steps=16, groups=2, seed=508, sigma=0.1)
+    ep9 = roll(net9_tr, HflashLinearArena(cfg9, b=4, dims=(6, 3), seed=22223, device="cpu", steps=16, prior="mixed", history="masked_history", archive_k=1, allow_eval_seed=True), steps=16, groups=2, seed=508, sigma=0.1)
     assert float(shared_update(net9_tr, ep9, opt9, clip=1.0, micro=2)[5]) < 1e-5
 
     # ---- 2. #509: masked_history guarantees BIT-EXACT physical takeover & zero-action Hold equality ----
@@ -815,8 +815,8 @@ def test_issue_508_onesided_orders_display_invariance_and_509_masked_history_hol
     for label, e_warm, e_mask in (
         (
             "hflash_linear",
-            HflashLinearArena(cfg_m, b=4, dims=(8, 4), seed=50901, device="cpu", steps=24, prior="full", history="mixed", archive_k=1),
-            HflashLinearArena(cfg_m, b=4, dims=(8, 4), seed=50901, device="cpu", steps=24, prior="full", history="masked_history", archive_k=1),
+            HflashLinearArena(cfg_m, b=4, dims=(8, 4), seed=50901, device="cpu", steps=24, prior="full", history="mixed", archive_k=1, allow_eval_seed=True),
+            HflashLinearArena(cfg_m, b=4, dims=(8, 4), seed=50901, device="cpu", steps=24, prior="full", history="masked_history", archive_k=1, allow_eval_seed=True),
         ),
         (
             "hflash_mech",

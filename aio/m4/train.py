@@ -50,6 +50,7 @@ from aio.m4.hflash_arena import (
     FROZEN_EVAL_PLANTS,
     HFLASH_LINEAR_FAMILIES,
     HFLASH_LINEAR_TRAIN_SEED_MAX,
+    HFLASH_LINEAR_TRAIN_SEED_MIN,
     HFLASH_TRAIN_MECH_DAE,
     HFLASH_TRAIN_MECH_NX,
     HFLASH_TRAIN_MECH_PLANTS,
@@ -1296,10 +1297,10 @@ def audit_training_plan(
             cfam = str(desc.get("comp_family", ""))
             planned_comp[cfam] = planned_comp.get(cfam, 0) + 1
         elif fam == "hflash_linear":
-            if not (0 <= env_seed < HFLASH_LINEAR_TRAIN_SEED_MAX):
+            if not (HFLASH_LINEAR_TRAIN_SEED_MIN <= env_seed < HFLASH_LINEAR_TRAIN_SEED_MAX):
                 raise ValueError(
                     f"ZERO-LEAKAGE VIOLATION in pre-train plan at step {step_idx}: "
-                    f"linear seed={env_seed} >= {HFLASH_LINEAR_TRAIN_SEED_MAX}"
+                    f"linear seed={env_seed} outside [{HFLASH_LINEAR_TRAIN_SEED_MIN}, {HFLASH_LINEAR_TRAIN_SEED_MAX})"
                 )
 
     if (not a.fixed) and a.shapes == "mixed" and iters_n >= 1000 and len(active_mech) > 0:

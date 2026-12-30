@@ -14,7 +14,7 @@ from typing import Any, Literal, Mapping, Optional, Sequence, Union
 import numpy as np
 import torch
 
-from hflash.core.types import BIG, ProcessBatch, SimState, StepOut
+from hflash.core.types import BIG, L_FAIL, ProcessBatch, SimState, StepOut
 
 WiringRole = Literal["direct_actuator", "built_in_sp", "outer_pi_sp", "unknown"]
 DeviceCapability = Literal[
@@ -4863,6 +4863,7 @@ def step_wired(
     sent_target_raw = base_eng_default.clone()
     sent_target_clipped = base_eng_default.clone()
     sent_clipped = torch.zeros((n, nmv), dtype=torch.bool, device=dev)
+    bad_action = torch.zeros(n, dtype=torch.bool, device=dev)
 
     if command is not None:
         cmd_t = torch.as_tensor(command, device=dev, dtype=phys_dtype)
@@ -4882,8 +4883,15 @@ def step_wired(
             if unpermute and batch.mv_perm is not None:
                 cm_t = unpermute_action(cm_t.long(), batch.mv_perm).bool()
             has_cmd = writable & cm_t & (~enqueue_blocked)
+            active_cmd_check = mvm_b & cm_t
         else:
             has_cmd = writable & (~enqueue_blocked)
+            active_cmd_check = mvm_b
+
+        # Gate 5 parity with unwired `step_linear`: detect any non-finite entry in active MV
+        # channels BEFORE packet rejection (`SETTLE_REJECTED_NONFINITE`), closed write windows,
+        # or transport delay queues can swallow it.
+        bad_action = ((~torch.isfinite(cmd_t)) & active_cmd_check).any(dim=-1)
 
         drv_lo = w.write_offset
         drv_hi = w.write_offset + w.write_scale
@@ -4924,9 +4932,13 @@ def step_wired(
             use_last_sent_eff = use_last_sent_base | (is_zero_delta & (w.zero_delta_policy_id == ZERO_DELTA_NO_SEND))
             base_norm_delta = torch.where(use_last_sent_eff, new_last_sent_target, base_eff_norm)
             base_eng = w.write_offset + base_norm_delta * w.write_scale
-            raw_val = base_eng + cmd_t * step_eng
-            # Clamp finite delta targets cleanly to declared bounds; preserve non-finite for atomic validation!
+            # Gate 4 contract: clamp finite normalized delta commands strictly to [-1.0, 1.0]
+            # BEFORE computing raw_val so over-limit actions equal clipped actions bit-for-bit,
+            # while preserving non-finite entries for atomic queue validation & Gate 5 fail latch!
             fin_cmd = torch.isfinite(cmd_t)
+            cmd_delta_eff = torch.where(fin_cmd, cmd_t.clamp(-1.0, 1.0), cmd_t)
+            raw_val = base_eng + cmd_delta_eff * step_eng
+            # Clamp finite delta targets cleanly to declared bounds; preserve non-finite for atomic validation!
             clamped = torch.where(w.has_sp_lo, torch.maximum(raw_val, w.sp_lo), raw_val)
             clamped = torch.where(w.has_sp_hi, torch.minimum(clamped, w.sp_hi), clamped)
             clamped = torch.where(~is_outer, clamped.clamp(drv_lo, drv_hi), clamped)
@@ -5163,6 +5175,17 @@ def step_wired(
         delay_mode=delay_mode,
         trip_check=trip_check,
     )
+    if command is not None:
+        fail_eff = next_st_base.fail | bad_action
+        stopped_eff = fail_eff | next_st_base.tripped
+        fail_pen = torch.full_like(step_out.loss, L_FAIL)
+        next_st_base = next_st_base.replace(fail=fail_eff)
+        step_out = replace(
+            step_out,
+            loss=torch.where(stopped_eff, fail_pen, step_out.loss),
+            cost=torch.where(stopped_eff, fail_pen, step_out.cost),
+            fail=fail_eff,
+        )
 
     # 7. Update realized actuator state, factual accumulators, scheduled auth transition, readback, history & ledger
     prev_eff_sp = ws.effective_sp.to(dev, phys_dtype).clone()

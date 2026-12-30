@@ -43,9 +43,20 @@ import hflash
 from aio.m2_env import UNIVERSAL_M2_MIXTURE
 from aio.m2_net import AIOM2Controller, load_aio_m2_policy
 from aio.m3_net import AIOM3Controller, load_aio_m3_policy
+from aio.m4.arena import (
+    M4_DEV_SEED_BASE,
+    M4_EVAL_SEED_BASE,
+    M4_TRAIN_SEED_MAX,
+    M4_TRAIN_SEED_MIN,
+)
 from aio.m4.core import load_m4_actor, model_name as m4_model_name
 from aio.m4.hflash_controller import AIOM4PublicController
-from aio.nodiff_env import DEV_VAL_SEED_RANGE, EVAL_SEED_RANGES, TRAIN_SEED_MAX, TRAIN_SEED_MIN
+from aio.nodiff_env import (
+    DEV_VAL_SEED_RANGE,
+    EVAL_SEED_RANGES,
+    TRAIN_SEED_MAX as _LEGACY_TRAIN_SEED_MAX,
+    TRAIN_SEED_MIN as _LEGACY_TRAIN_SEED_MIN,
+)
 from hflash.bench.audit import _contains_forbidden_ref
 from hflash.bench.runner import PublicRunner
 from hflash.bench.scale import compute_tau_floor, per_unit_recovery
@@ -77,20 +88,60 @@ def canonical_tensor_sha256(state_dict: Mapping[str, torch.Tensor]) -> tuple[str
 # ==============================================================================
 # 0. Strict Audit Seed Isolation Guard
 # ==============================================================================
+# Active training band spans BOTH legacy M.1-M.3 [10M, 150M] and active M.4-M.7 [10M, 799_999_999].
+TRAIN_SEED_MIN: int = min(_LEGACY_TRAIN_SEED_MIN, M4_TRAIN_SEED_MIN)
+TRAIN_SEED_MAX: int = max(_LEGACY_TRAIN_SEED_MAX, M4_TRAIN_SEED_MAX)
+BENCH_V2_SEED_RANGE: tuple[int, int] = (880_100, 880_999)
+PURE_DEV_SEED_RANGE: tuple[int, int] = (900_000, 999_999)
+M4_DEV_SEED_RANGE: tuple[int, int] = (M4_DEV_SEED_BASE, M4_EVAL_SEED_BASE - 1)
+M4_EVAL_SEED_RANGE: tuple[int, int] = (M4_EVAL_SEED_BASE, 1_049_999_999)
+# Sealed blind audit derived seeds live strictly above ALL train, Bench v1/v2, Pure-DEV,
+# M4_DEV_SEED_BASE [850M..949_999_999], and M4_EVAL_SEED_BASE [950M..1_049_999_999] bands.
+BLIND_AUDIT_SEED_BASE: int = 1_100_000_000
+
+
 def assert_fresh_audit_seed(audit_seed: int) -> int:
-    """Reject any seed overlapping training, dev-validation, or frozen AIOGym Bench bands."""
+    """Reject any seed overlapping training, dev-validation, Pure-DEV, Bench v1/v2, or M4 dev/eval bands."""
     s = int(audit_seed)
     if s <= 0:
         raise ValueError(f"audit_seed must be a positive integer, got {s}")
     for lo, hi in EVAL_SEED_RANGES:
         if lo <= s <= hi:
             raise ValueError(f"audit_seed {s} collides with frozen AIOGym Bench seed band [{lo}, {hi}]")
+    bv2_lo, bv2_hi = BENCH_V2_SEED_RANGE
+    if bv2_lo <= s <= bv2_hi:
+        raise ValueError(f"audit_seed {s} collides with frozen Bench v2 seed band [{bv2_lo}, {bv2_hi}]")
     dlo, dhi = DEV_VAL_SEED_RANGE
     if dlo <= s <= dhi:
         raise ValueError(f"audit_seed {s} collides with dev-val seed band [{dlo}, {dhi}]")
+    pd_lo, pd_hi = PURE_DEV_SEED_RANGE
+    if pd_lo <= s <= pd_hi:
+        raise ValueError(f"audit_seed {s} collides with Pure-DEV seed band [{pd_lo}, {pd_hi}]")
     if TRAIN_SEED_MIN <= s <= TRAIN_SEED_MAX:
-        raise ValueError(f"audit_seed {s} collides with training seed band [{TRAIN_SEED_MIN}, {TRAIN_SEED_MAX}]")
+        raise ValueError(
+            f"audit_seed {s} collides with active M.4-M.7 training seed band [{TRAIN_SEED_MIN}, {TRAIN_SEED_MAX}]"
+        )
+    m4d_lo, m4d_hi = M4_DEV_SEED_RANGE
+    if m4d_lo <= s <= m4d_hi:
+        raise ValueError(f"audit_seed {s} collides with M4_DEV_SEED_BASE band [{m4d_lo}, {m4d_hi}]")
+    m4e_lo, m4e_hi = M4_EVAL_SEED_RANGE
+    if m4e_lo <= s <= m4e_hi:
+        raise ValueError(f"audit_seed {s} collides with M4_EVAL_SEED_BASE band [{m4e_lo}, {m4e_hi}]")
     return s
+
+
+def derive_blind_mimo_seed(audit_seed: int, idx: int, n_configs: int = 4) -> int:
+    """Derive a guaranteed-fresh `blind-extreme-mimo` seed strictly in the disjoint high audit band (>= 1_100_000_000)."""
+    seed_ok = assert_fresh_audit_seed(audit_seed)
+    s_i = BLIND_AUDIT_SEED_BASE + int(seed_ok) * int(n_configs) + int(idx)
+    return assert_fresh_audit_seed(s_i)
+
+
+def derive_external_scipy_seed(audit_seed: int, plant_idx: int, episode_idx: int) -> int:
+    """Derive a guaranteed-fresh `blind-external-scipy-ode` episode seed strictly in the disjoint high audit band."""
+    seed_ok = assert_fresh_audit_seed(audit_seed)
+    ep_seed = BLIND_AUDIT_SEED_BASE + int(seed_ok) * 101 + int(plant_idx) * 37 + int(episode_idx) * 13 + 7
+    return assert_fresh_audit_seed(ep_seed)
 
 
 # ==============================================================================
@@ -961,7 +1012,7 @@ def run_external_scipy_audit(
         plant_imps: list[float] = []
         c_tvs, c_lats = [], []
         for ei in range(episodes_per_plant):
-            ep_seed = TRAIN_SEED_MAX + 1 + int(audit_seed) * 101 + pi * 37 + ei * 13 + 7
+            ep_seed = derive_external_scipy_seed(audit_seed, pi, ei)
             episode_seeds.append(ep_seed)
             unp = bool(ei % 2 == 1 and episodes_per_plant >= 2)
             r_h = _run_external_episode(spec, "hold", ctl=None, mpc_ref=None, rng_seed=ep_seed, steps=steps, unpaired=unp)
@@ -1162,10 +1213,9 @@ def run_extreme_mimo_audit(
     all_safe: list[float] = []
 
     for name, dims, unp, idx in configs:
-        # v1 checked only the parent seed. For example, 777001 * 97 + 17
-        # falls inside the training range, even though 777001 itself does not.
-        s_i = TRAIN_SEED_MAX + 1 + int(audit_seed) * len(configs) + idx
-        assert_fresh_audit_seed(s_i)
+        # Derive strictly inside BLIND_AUDIT_SEED_BASE (>= 1_100_000_000), provably disjoint from
+        # active M.4-M.7 training [10M..799_999_999], Bench v1/v2, Pure-DEV, M4_DEV_SEED_BASE, and M4_EVAL_SEED_BASE.
+        s_i = derive_blind_mimo_seed(audit_seed, idx, len(configs))
         n_eff = max(2, n_units // 2) if dims[0] >= 36 else max(2, n_units)
         batch = hflash.build(
             n_eff,

@@ -30,6 +30,7 @@ import math
 from pathlib import Path
 import time
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence, Union
+import warnings
 
 import numpy as np
 import torch
@@ -46,6 +47,7 @@ from hflash.bench.suites import (
     MECH_INDUSTRIAL_FAMILIES,
     SUITES as HFLASH_BENCH_SUITES,
 )
+from hflash.control.oracle import compute_batch_sha256
 from hflash.core.step import observe, reset, step
 from hflash.core.types import HORIZON, L_FAIL, ProcessBatch, SimState
 from hflash.plants import prior as PR
@@ -2781,6 +2783,27 @@ def evaluate_suite_720(
         steps=steps,
         device=sim_dev,
     )
+    batch_sha256 = compute_batch_sha256([batch], version="v2")
+    expected_sha256: Optional[str] = None
+    sha256_match: Optional[bool] = None
+    if n_units is None:
+        mode_key_sha = resolve_dev_bench_mode(steps=steps, n_scale=n_scale)
+        if mode_key_sha is not None:
+            try:
+                refs_sha = load_dev_bench_refs()
+                sref_sha = ((refs_sha.get("modes") or {}).get(mode_key_sha) or {}).get("suites", {}).get(suite_name)
+                if isinstance(sref_sha, Mapping) and isinstance(sref_sha.get("batch_sha256"), str):
+                    expected_sha256 = str(sref_sha["batch_sha256"])
+                    sha256_match = bool(batch_sha256 == expected_sha256)
+                    if not sha256_match:
+                        warnings.warn(
+                            f"Pure-DEV batch_sha256 mismatch for {suite_name!r} ({mode_key_sha}): "
+                            f"built={batch_sha256} vs dev_bench_refs.json={expected_sha256}",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+            except (OSError, ValueError):
+                pass
     if spec.kind == "blind_counterfactual":
         res = run_blind_counterfactual_suite(
             batch,
@@ -2809,6 +2832,10 @@ def evaluate_suite_720(
         res["kind"] = spec.kind
         res["seed"] = int(spec.seed)
         res["sub_seeds"] = list(spec.sub_seeds())
+    res["batch_sha256"] = batch_sha256
+    if expected_sha256 is not None:
+        res["batch_sha256_expected"] = expected_sha256
+        res["batch_sha256_match"] = sha256_match
     res["elapsed_s"] = _clean_float(time.perf_counter() - t0)
     return res
 
@@ -3159,6 +3186,7 @@ def score_dev_report_0_100(
     suite_bench_status: dict[str, str] = {}
     scored_suites: list[str] = []
     raw_only_suites: list[str] = []
+    batch_sha256_mismatches: dict[str, dict[str, str]] = {}
 
     for sname, sres in suites_map.items():
         s_str = str(sname)
@@ -3167,6 +3195,16 @@ def score_dev_report_0_100(
             suite_bench_scores[s_str] = None
             suite_bench_status[s_str] = "unreferenced"
             continue
+        got_sha = sres.get("batch_sha256")
+        exp_sha = sref.get("batch_sha256")
+        if isinstance(got_sha, str) and isinstance(exp_sha, str) and got_sha != exp_sha:
+            batch_sha256_mismatches[s_str] = {"built": got_sha, "expected": exp_sha}
+            warnings.warn(
+                f"Pure-DEV score_dev_report_0_100 batch_sha256 mismatch for {s_str!r} ({mode_key}): "
+                f"built={got_sha} vs dev_bench_refs.json={exp_sha}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         if not bool(sref.get("normalizable", False)):
             suite_bench_scores[s_str] = None
             suite_bench_status[s_str] = "raw_only"
@@ -3235,6 +3273,7 @@ def score_dev_report_0_100(
         "suite_safe_pct": {k: (round(v, 2) if v is not None else None) for k, v in suite_safe_pct.items()},
         "scored_suites": scored_suites,
         "raw_only_suites": raw_only_suites,
+        "batch_sha256_mismatches": batch_sha256_mismatches,
         "bench_refs": {
             "mode": mode_key,
             "hold": 0.0,
