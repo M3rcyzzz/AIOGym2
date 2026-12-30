@@ -152,10 +152,11 @@ def test_h1_narrow_box_zero_shrinkage_exact_clip_and_idempotence(use_wp: bool, u
     assert torch.allclose(clip2, clip1, atol=1e-6), f"Double-call shrinkage detected: {clip2} vs {clip1}"
 
 
+@pytest.mark.parametrize("compact_ms", [False, True])
 @pytest.mark.parametrize("wired", [False, True])
 @pytest.mark.parametrize("obs_version,action_space", [("clean_v2", "box_v2"), ("m2_legacy", "slew_v1")])
 def test_h1_train_vs_deploy_narrow_box_exact_zero_diff(
-    wired: bool, obs_version: str, action_space: str
+    compact_ms: bool, wired: bool, obs_version: str, action_space: str
 ) -> None:
     """`M6Trainer`-path clipping and `AIOM6PublicController.act()` must match with exact 0.0 `u`/`y` diff."""
     pol = _make_m6_policy(seed=7001, obs_version=obs_version, action_space=action_space, readout_gain=12.0)
@@ -198,7 +199,7 @@ def test_h1_train_vs_deploy_narrow_box_exact_zero_diff(
     nom_k = "mv_write_point_slew_nom" if wired else "mv_slew_nom"
     assert bool((o_chk[sl_k] < o_chk[nom_k] - 1e-4).any().item()), "Expected narrow-box mv_slew < mv_slew_nom"
 
-    ctl = AIOM6PublicController(pol, device="cpu", units="normalized")
+    ctl = AIOM6PublicController(pol, device="cpu", units="normalized", compact_ms=compact_ms)
     ctl.reset(batch.public_spec(units="normalized", unpaired=False))
     obs_tr = None
     pol_st = None
@@ -216,7 +217,7 @@ def test_h1_train_vs_deploy_narrow_box_exact_zero_diff(
             device="cpu",
         )
         with torch.no_grad():
-            out_t = pol.step(*feats[:7], pol_st, inplace_state=True)
+            out_t = pol.step(*feats[:7], pol_st, inplace_state=True, compact_ms=compact_ms)
         pol_st = out_t["state"]
         if action_space == "box_v2":
             db_t = out_t["delta_box_pub"].clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
@@ -234,15 +235,16 @@ def test_h1_train_vs_deploy_narrow_box_exact_zero_diff(
             obs_tr = feats[7].with_prev_act(clip_t)
 
         a_dp = ctl.act(o_dp)
+        assert ctl._episode_compact_ms is compact_ms
         max_act_diff = max(max_act_diff, float((clip_t - a_dp).abs().max().item()))
         st_tr, _ = step(batch, st_tr, clip_t, k, calm=True, unpermute=True)
         st_dp, _ = step(batch, st_dp, a_dp, k, calm=True, unpermute=True)
 
     final_u_diff = float((st_tr.u - st_dp.u).abs().max().item())
     final_y_diff = float((st_tr.y - st_dp.y).abs().max().item())
-    assert max_act_diff == 0.0, f"wired={wired} {action_space}: action diff={max_act_diff:.3e}"
-    assert final_u_diff == 0.0, f"wired={wired} {action_space}: final_u_diff={final_u_diff:.3e}"
-    assert final_y_diff == 0.0, f"wired={wired} {action_space}: final_y_diff={final_y_diff:.3e}"
+    assert max_act_diff == 0.0, f"compact_ms={compact_ms} wired={wired} {action_space}: action diff={max_act_diff:.3e}"
+    assert final_u_diff == 0.0, f"compact_ms={compact_ms} wired={wired} {action_space}: final_u_diff={final_u_diff:.3e}"
+    assert final_y_diff == 0.0, f"compact_ms={compact_ms} wired={wired} {action_space}: final_y_diff={final_y_diff:.3e}"
 
 
 @pytest.mark.parametrize("family", ["standard_v2", "constraint_conflict_cascade", "multi_fault_stress"])

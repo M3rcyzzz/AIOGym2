@@ -38,6 +38,17 @@ from aio.m6.model import (
 from hflash.protocol.obs import Obs, PublicSpec
 
 M6_ADAPTER_VERSION: str = "aio.m6.control_v1_session/1.0"
+_CPU_NUMPY_DTYPES: tuple[torch.dtype, ...] = (
+    torch.float32,
+    torch.float64,
+    torch.float16,
+    torch.int64,
+    torch.int32,
+    torch.int16,
+    torch.int8,
+    torch.uint8,
+    torch.bool,
+)
 
 
 def _obs_shape(obs: Obs) -> tuple[bool, int, int, int, torch.device, torch.dtype]:
@@ -65,6 +76,7 @@ class AIOM6PublicController:
         units: Literal["physical", "normalized"] = "physical",
         stay: bool = True,
         paired: Optional[bool] = None,
+        compact_ms: bool = True,
         checkpoint_meta: Optional[Mapping[str, Any]] = None,
     ) -> None:
         if not isinstance(policy, M6Policy):
@@ -77,6 +89,7 @@ class AIOM6PublicController:
         self.cfg: M6Config = self.policy.cfg
         self.default_units: Literal["physical", "normalized"] = units
         self.stay, self.paired_override = bool(stay), paired
+        self.compact_ms: bool = bool(compact_ms)
         self.checkpoint_meta: dict[str, Any] = dict(checkpoint_meta) if checkpoint_meta is not None else {}
         self._spec: Optional[PublicSpec] = None
         self._clear_state()
@@ -85,15 +98,20 @@ class AIOM6PublicController:
     def from_checkpoint(
         cls, path: Union[str, Path], *, device: Union[str, torch.device] = "cpu",
         units: Literal["physical", "normalized"] = "physical", stay: bool = True, paired: Optional[bool] = None,
+        compact_ms: bool = True,
     ) -> "AIOM6PublicController":
         pol, meta = load_deploy_checkpoint(path, device=device)
-        return cls(pol, device=device, units=units, stay=stay, paired=paired, checkpoint_meta=meta)
+        return cls(
+            pol, device=device, units=units, stay=stay, paired=paired,
+            compact_ms=compact_ms, checkpoint_meta=meta,
+        )
 
     def _clear_state(self) -> None:
         self._batch_shape: Optional[tuple[int, int, int]] = None
         self._obs_tracker: Optional[M6ObsTracker] = None
         self._m6_state: Optional[M6State] = None
         self._unit_needs_init: Optional[torch.Tensor] = None
+        self._episode_compact_ms: Optional[bool] = None
         self.last_raw_action: Optional[torch.Tensor] = None
 
     def reset(self, spec: Optional[PublicSpec] = None) -> None:
@@ -106,6 +124,8 @@ class AIOM6PublicController:
             self._clear_state()
             return
         self._obs_tracker = self._unit_needs_init = self.last_raw_action = None
+        if self._episode_compact_ms is True:
+            self._episode_compact_ms = None
         self._m6_state = self._m6_state.clear_short_term_context(keep_plant_memory=True)
 
     def resume(self, spec: PublicSpec) -> None:
@@ -115,6 +135,8 @@ class AIOM6PublicController:
             self.reset(spec)
         else:
             self._spec = spec
+            if self._episode_compact_ms is True:
+                self._episode_compact_ms = None
 
     def restart(self, failed_mask: torch.Tensor) -> None:
         fm = failed_mask.to(device=self.device, dtype=torch.bool).reshape(-1)
@@ -128,6 +150,33 @@ class AIOM6PublicController:
         if self._spec is not None and self._spec.units in ("physical", "normalized"):
             return self._spec.units  # type: ignore[return-value]
         return self.default_units
+
+    def _resolve_episode_compact_ms(
+        self, obs_in: Mapping[str, Any], is_paired: bool, dual_mv: torch.Tensor
+    ) -> bool:
+        """Hoist episode-level `compact_ms` once at episode/segment start (zero per-tick `.item()` syncs).
+
+        Returns `True` iff `self.compact_ms` is enabled, `is_paired` is `True`, and every active MV has
+        a known 1-D `gain_sign` (`|gain_sign| > 0.5`). Automatically returns `False` on blind/unpaired,
+        partial-prior, 2-D-only `pair_sign`, and uncertified wired (`outer_pi_sp`/`ROLE_UNKNOWN`) runs.
+        """
+        if (not self.compact_ms) or (not is_paired):
+            return False
+        gs_raw = obs_in.get("gain_sign")
+        mm_raw = obs_in.get("mv_mask")
+        if gs_raw is None:
+            return False
+        gs_is_t = isinstance(gs_raw, torch.Tensor)
+        mm_is_t = isinstance(mm_raw, torch.Tensor)
+        if (not gs_is_t or (gs_raw.device.type == "cpu" and gs_raw.dtype in _CPU_NUMPY_DTYPES)) and (
+            mm_raw is None or not mm_is_t or (mm_raw.device.type == "cpu" and mm_raw.dtype in _CPU_NUMPY_DTYPES)
+        ):
+            gs_np = gs_raw.detach().numpy() if gs_is_t else np.asarray(gs_raw)
+            if mm_raw is None:
+                return not bool(np.any(np.abs(gs_np) <= 0.5))
+            mm_np = mm_raw.detach().numpy() if mm_is_t else np.asarray(mm_raw)
+            return not bool(np.any((np.abs(gs_np) <= 0.5) & (mm_np > 0.5)))
+        return not bool(dual_mv.any().item())
 
     def _prepare_and_step(self, obs: Obs) -> tuple[bool, torch.device, torch.dtype, dict[str, Any], M6ObsTracker]:
         unbatched, b, c, m, out_dev, out_dt = _obs_shape(obs)
@@ -159,7 +208,19 @@ class AIOM6PublicController:
             action_space=self.cfg.action_space,
             device=self.device,
         )
-        return unbatched, out_dev, out_dt, self.policy.step(cv_f, mv_f, prior, cm, mm, s_sign, dual_mv, self._m6_state, inplace_state=True), next_tr
+        if self._episode_compact_ms is None:
+            self._episode_compact_ms = self._resolve_episode_compact_ms(obs_in, is_paired, dual_mv)
+        return (
+            unbatched,
+            out_dev,
+            out_dt,
+            self.policy.step(
+                cv_f, mv_f, prior, cm, mm, s_sign, dual_mv, self._m6_state,
+                inplace_state=True,
+                compact_ms=self._episode_compact_ms,
+            ),
+            next_tr,
+        )
 
     @torch.no_grad()
     def act(self, obs: Obs) -> torch.Tensor:
@@ -228,12 +289,23 @@ class AIOM6PublicController:
 class _M6ControlV1Bridge:
     """Pure-neural `M6Policy.step` callback invoked by `ControlV1Session` (`policy_output_kind='v1_move'`)."""
 
-    def __init__(self, policy_net: M6Policy, *, device: Optional[Union[str, torch.device]] = None) -> None:
+    def __init__(
+        self,
+        policy_net: M6Policy,
+        *,
+        device: Optional[Union[str, torch.device]] = None,
+        compact_ms: bool = True,
+    ) -> None:
         if not isinstance(policy_net, M6Policy):
             raise TypeError(f"AIOM6ControlV1Session requires M6Policy, got {type(policy_net).__name__}")
         self.policy = policy_net.eval()
         self.device = torch.device(device) if device is not None else next(self.policy.parameters()).device
         self.policy.to(self.device)
+        self.compact_ms: bool = bool(compact_ms)
+        # `aio.control/v1` supplies 2-D CV-MV links (`pair_sign`) with `gain_sign == 0`, so every active
+        # MV uses dual orientation (`dual_mv=True`) for exact odd symmetry and `S_C` equivariance across
+        # signed links, unsigned `direction="unknown"` links, and causal `known_at` arrivals.
+        self._episode_compact_ms: bool = False
         self._session: Optional[ControlV1Session] = None
         self._obs_tracker: Optional[M6ObsTracker] = None
         self._m6_state: Optional[M6State] = None
@@ -530,7 +602,11 @@ class _M6ControlV1Bridge:
             action_space=self.policy.cfg.action_space,
             device=dev,
         )
-        out = self.policy.step(cv_f, mv_f, prior, cm, mm, s_sign, dual_mv, self._m6_state, inplace_state=True)
+        out = self.policy.step(
+            cv_f, mv_f, prior, cm, mm, s_sign, dual_mv, self._m6_state,
+            inplace_state=True,
+            compact_ms=self._episode_compact_ms,
+        )
         if self.policy.cfg.action_space == "box_v2":
             db_pub = torch.nan_to_num(
                 out["delta_box_pub"], nan=0.0, posinf=BOX_V2_MAX_DELTA, neginf=-BOX_V2_MAX_DELTA
@@ -598,8 +674,9 @@ class AIOM6ControlV1Session(ControlV1Session):
     def __init__(
         self, point_table: Mapping[str, Any], *, policy: M6Policy, device: Optional[Union[str, torch.device]] = None,
         model_name_str: Optional[str] = None, decision_mode: str = "shadow", allow_independent_mv: bool = True,
+        compact_ms: bool = True,
     ) -> None:
-        bridge = _M6ControlV1Bridge(policy, device=device)
+        bridge = _M6ControlV1Bridge(policy, device=device, compact_ms=compact_ms)
         self._m6_bridge, self.m6_policy, self.device, self.cfg = bridge, bridge.policy, bridge.device, bridge.policy.cfg
         super().__init__(
             point_table, policy=bridge, model_name_str=model_name_str or m6_model_name(bridge.policy.cfg),
@@ -612,9 +689,14 @@ class AIOM6ControlV1Session(ControlV1Session):
     def from_checkpoint(
         cls, point_table: Mapping[str, Any], path: Union[str, Path], *, device: Union[str, torch.device] = "cpu",
         model_name_str: Optional[str] = None, decision_mode: str = "shadow", allow_independent_mv: bool = True,
+        compact_ms: bool = True,
     ) -> "AIOM6ControlV1Session":
         pol, meta = load_deploy_checkpoint(path, device=device)
-        return cls(point_table, policy=pol, device=device, model_name_str=model_name_str or str(meta.get("model_name") or m6_model_name(pol.cfg)), decision_mode=decision_mode, allow_independent_mv=allow_independent_mv)
+        return cls(
+            point_table, policy=pol, device=device,
+            model_name_str=model_name_str or str(meta.get("model_name") or m6_model_name(pol.cfg)),
+            decision_mode=decision_mode, allow_independent_mv=allow_independent_mv, compact_ms=compact_ms,
+        )
 
     def clear_context(self) -> None:
         super().clear_context()
@@ -636,12 +718,15 @@ class AIOM6ControlV1Session(ControlV1Session):
 def load_m6_controller(
     arg: Optional[Union[str, Path]] = None, *, device: str = "cpu",
     units: Literal["physical", "normalized"] = "physical", stay: bool = True, paired: Optional[bool] = None,
+    compact_ms: bool = True,
 ) -> tuple[AIOM6PublicController, dict[str, Any]]:
     """Plugin factory for `hflash.bench.plugin:build_controller` & `scripts/dev_720_diagnostic.py --plugin`."""
     if not arg:
         raise ValueError("aio.m6.controller:load_m6_controller requires --arg/--plugin-arg PATH to an M.6 checkpoint")
     p = Path(arg).expanduser()
-    ctl = AIOM6PublicController.from_checkpoint(p, device=device, units=units, stay=stay, paired=paired)
+    ctl = AIOM6PublicController.from_checkpoint(
+        p, device=device, units=units, stay=stay, paired=paired, compact_ms=compact_ms
+    )
     return ctl, {
         "name": m6_model_name(ctl.cfg), "class": type(ctl).__name__, "path": str(p),
         "params": m6_param_count(ctl.policy), "privileged": False, "config": ctl.cfg.to_dict(),
