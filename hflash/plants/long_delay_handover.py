@@ -346,16 +346,47 @@ def make_long_delay_pid_handover_batch(
             fully compatible with `hflash.step()`, `hflash.observe()`, `hflash.conform()`,
             `PublicRunner`, and `freeze_pack`/`thaw_pack`, with sudden reachable load and/or
             setpoint shocks firing right after handover (`k in [6, 20]`) and across the horizon.
+            Note that `batch` can be executed standalone from a cold `reset(batch)` (e.g.
+            `PublicRunner().run(batch, ctl)` or `hflash.conform()`), whereas true post-prehistory
+            handover evaluation MUST pass the companion handover state explicitly via
+            `PublicRunner().run(batch, ctl, initial_state=state)` (or step directly from
+            `state.clone()`) and may optionally feed `prehistory_trace["obs"]` /
+            `prehistory_trace["action_public"]` to the controller beforehand; `initial_state`
+            restores only the simulator environment while `ctl` continues to receive only public
+            `Obs`.
           - `state`: live post-prehistory `SimState` at handover (`k = 0`) preserving the exact
             in-flight MV/disturbance transport buffer (`buf`), modal states (`sr, si`), smooth
             unmeasured disturbances (`ou, d, odr, od`), and sensor measurements from prehistory.
-          - `prehistory_trace`: dictionary with trajectories `u`, `y`, `y_true`, `target`,
-            `du`, `dy`, `action`, `loss`, stacked public `obs` (`OBS_KEYS_V3`), and
-            `incumbent_regime`.
+          - `prehistory_trace`: dictionary with prehistory trajectories and explicit coordinate
+            conventions (also summarized in `meta["trace_coord_spec"]`):
+              - `u` `(B, T_pre + 1, n_mv)`: canonical MV order, normalized shell valve position
+                in `[0, 1]`.
+              - `y` `(B, T_pre + 1, n_cv)`: canonical CV order, normalized measured CV reading.
+              - `y_true` `(B, T_pre + 1, n_cv)`: canonical CV order, normalized noiseless true CV.
+              - `target` `(B, T_pre + 1, n_cv)`: canonical CV order, normalized CV target/setpoint.
+              - `du` `(B, T_pre, n_mv)`: canonical MV order, normalized per-tick valve delta
+                (`u[:, t + 1] - u[:, t]`).
+              - `dy` `(B, T_pre, n_cv)`: canonical CV order, normalized per-tick measured CV delta
+                (`y[:, t + 1] - y[:, t]`).
+              - `action` `(B, T_pre, n_mv)`: backwards-compatible alias of `action_canon`
+                (canonical MV order, dimensionless normalized slew fraction in `[-1, 1]`; NOT
+                permuted when `permute_slots=True`).
+              - `action_canon` `(B, T_pre, n_mv)`: explicit internal canonical MV order,
+                dimensionless normalized slew fraction in `[-1, 1]` (identical to `action`).
+              - `action_public` `(B, T_pre, n_mv)`: public MV-slot order
+                (`permute_action(a_canon, batch.mv_perm)` when `permute_slots=True`),
+                dimensionless normalized slew fraction in `[-1, 1]`, aligned 1-to-1 with
+                `obs["mv_pos"]`, `obs["mv_slew_nom"]`, `obs["mv_lo"]`, and `obs["mv_hi"]`.
+              - `loss` `(B, T_pre)`: per-unit scalar Huber control loss (slot-order invariant).
+              - `obs`: dict of stacked `(B, T_pre, ...)` public `Obs` tensors (`OBS_KEYS_V3`) in
+                public CV/MV slot order (`row_perm` / `mv_perm` applied when `permute_slots=True`)
+                and normalized observation units (`units="normalized"`).
+              - `incumbent_regime`: tuple of length `B` naming each unit's incumbent PI/PID regime.
           - `meta`: rich deterministic metadata & diagnostic statistics including exact
             `paired_dead_time`, `is_rhp_pair`, `rhp_beta`, `gain_sign`, incumbent PID gains,
-            `post_handover_shock_tick`, `lag0_corr_du_dy`, `causal_inversion_mask`, and
-            `causal_inversion_rate`.
+            `post_handover_shock_tick`, `lag0_corr_du_dy`, `causal_inversion_mask`,
+            `causal_inversion_rate`, and `trace_coord_spec` (`"canonical_normalized"` vs
+            `"public_obs_slot_order"` for each `prehistory_trace` field).
     """
     # ---- 1. Strict input validation
     B = int(n_units)
@@ -935,6 +966,7 @@ def make_long_delay_pid_handover_batch(
         du_tr = torch.zeros((B, 0, nmv), dtype=dtype, device=dev)
         dy_tr = torch.zeros((B, 0, ncv), dtype=dtype, device=dev)
         act_tr = torch.zeros((B, 0, nmv), dtype=dtype, device=dev)
+        act_pub_tr = torch.zeros((B, 0, nmv), dtype=dtype, device=dev)
         loss_tr = torch.zeros((B, 0), dtype=dtype, device=dev)
         obs_stacked = {k_: v_.unsqueeze(1)[:, :0] for k_, v_ in obs0.items()}
     else:
@@ -999,6 +1031,7 @@ def make_long_delay_pid_handover_batch(
         yt_list: list[torch.Tensor] = [st.yt.clone()]
         tgt_list: list[torch.Tensor] = [st.target.clone()]
         act_list: list[torch.Tensor] = []
+        act_pub_list: list[torch.Tensor] = []
         loss_list: list[torch.Tensor] = []
         obs_steps: list[dict[str, torch.Tensor]] = []
 
@@ -1035,6 +1068,7 @@ def make_long_delay_pid_handover_batch(
             yt_list.append(st.yt.clone())
             tgt_list.append(st.target.clone())
             act_list.append(a_canon.clone())
+            act_pub_list.append(a_pub.clone())
             loss_list.append(out_k.loss.clone())
 
         # Align handover state target & allowances cleanly with post-handover `batch` at k = 0
@@ -1056,6 +1090,7 @@ def make_long_delay_pid_handover_batch(
         du_tr = u_tr[:, 1:, :] - u_tr[:, :-1, :]
         dy_tr = y_tr[:, 1:, :] - y_tr[:, :-1, :]
         act_tr = torch.stack(act_list, dim=1)
+        act_pub_tr = torch.stack(act_pub_list, dim=1)
         loss_tr = torch.stack(loss_list, dim=1)
         obs_keys = tuple(obs_steps[0].keys())
         obs_stacked = {k_: torch.stack([step_o[k_] for step_o in obs_steps], dim=1) for k_ in obs_keys}
@@ -1073,6 +1108,8 @@ def make_long_delay_pid_handover_batch(
         "du": du_tr,
         "dy": dy_tr,
         "action": act_tr,
+        "action_canon": act_tr.clone(),
+        "action_public": act_pub_tr,
         "loss": loss_tr,
         "obs": obs_stacked,
         "incumbent_regime": regime_names,
@@ -1114,6 +1151,18 @@ def make_long_delay_pid_handover_batch(
         "causal_inversion_unit_mask": inv_unit_mask,
         "causal_inversion_rate": float(inv_unit_mask.float().mean().item()) if B > 0 else 0.0,
         "causal_inversion_loop_rate": float(inv_loop_mask.float().mean().item()) if inv_loop_mask.numel() > 0 else 0.0,
+        "trace_coord_spec": {
+            "u": "canonical_normalized",
+            "y": "canonical_normalized",
+            "y_true": "canonical_normalized",
+            "target": "canonical_normalized",
+            "du": "canonical_normalized",
+            "dy": "canonical_normalized",
+            "action": "canonical_normalized",
+            "action_canon": "canonical_normalized",
+            "action_public": "public_obs_slot_order",
+            "obs": "public_obs_slot_order",
+        },
     }
 
     return batch, st_handover, prehistory_trace, meta

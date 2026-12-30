@@ -106,12 +106,152 @@ def _normalize_action(a: Any, n: int, nmv: int, device: torch.device, dtype: tor
     return t
 
 
+def _validate_initial_state(batch: ProcessBatch, initial_state: SimState) -> None:
+    """Validate that `initial_state` matches `batch` shapes, device, dtype, and wiring state."""
+    if not isinstance(initial_state, SimState):
+        raise TypeError(f"initial_state must be a SimState or None, got {type(initial_state).__name__}")
+
+    n = batch.n
+    ncv, nmv, _, _, ndq, nu = batch.dims
+    dmax_p1 = batch.dmax + 1
+    mx_shape = tuple(batch.start["mx"].shape) if "mx" in batch.start else (n, 1)
+
+    expected_shapes: dict[str, tuple[int, ...]] = {
+        "u": (n, nmv),
+        "prev_u": (n, nmv),
+        "ua": (n, nmv),
+        "xv": (n, nmv),
+        "buf": (n, dmax_p1, nu),
+        "sr": (n, ncv, nu, 2),
+        "si": (n, ncv, nu, 2),
+        "l1": (n, ncv),
+        "l2": (n, ncv),
+        "v": (n, ncv),
+        "fl": (n, ncv),
+        "mx": mx_shape,
+        "ou": (n, ndq),
+        "d": (n, ndq),
+        "odr": (n, ncv),
+        "od": (n, ncv),
+        "ys": (n, ncv),
+        "cn": (n, ncv),
+        "held": (n, ncv),
+        "pend": (n, ncv),
+        "age": (n, ncv),
+        "bad": (n, ncv),
+        "dropped": (n, ncv),
+        "last": (n, ncv),
+        "y": (n, ncv),
+        "prev_y": (n, ncv),
+        "yt": (n, ncv),
+        "target": (n, ncv),
+        "last_target": (n, ncv),
+        "thist": (n, dmax_p1, ncv),
+        "rhist": (n, dmax_p1, ncv),
+        "alo": (n, dmax_p1, ncv),
+        "ahi": (n, dmax_p1, ncv),
+        "lo": (n, dmax_p1, ncv),
+        "hi": (n, dmax_p1, ncv),
+        "fail": (n,),
+        "tripped": (n,),
+        "phi": (n,),
+        "dead_steps": (n, ncv, nu),
+    }
+    optional_shapes: dict[str, tuple[int, ...]] = {
+        "phi_hist": (n, dmax_p1),
+        "mv_sat": (n, nmv),
+        "prev_xv": (n, nmv),
+    }
+    bool_fields = frozenset({"fail", "tripped", "dropped"})
+
+    for name, exp_shape in expected_shapes.items():
+        val = getattr(initial_state, name, None)
+        if not isinstance(val, torch.Tensor):
+            raise ValueError(
+                f"initial_state.{name} must be a torch.Tensor with shape {exp_shape}, got {type(val).__name__}"
+            )
+        if tuple(val.shape) != exp_shape:
+            raise ValueError(
+                f"initial_state.{name} has shape {tuple(val.shape)}, expected {exp_shape} "
+                f"for batch (n={n}, ncv={ncv}, nmv={nmv}, ndq={ndq}, dmax={batch.dmax})"
+            )
+        if val.device != batch.device:
+            raise ValueError(
+                f"initial_state.{name} is on device {val.device}, expected {batch.device}"
+            )
+        if name in bool_fields:
+            if val.dtype != torch.bool:
+                raise ValueError(
+                    f"initial_state.{name} has dtype {val.dtype}, expected torch.bool"
+                )
+        elif name == "dead_steps":
+            if val.dtype != torch.long:
+                raise ValueError(
+                    f"initial_state.{name} has dtype {val.dtype}, expected torch.int64"
+                )
+        elif (not val.is_floating_point()) or val.dtype != batch.dtype:
+            raise ValueError(
+                f"initial_state.{name} has dtype {val.dtype}, expected {batch.dtype}"
+            )
+
+    for name, exp_shape in optional_shapes.items():
+        val = getattr(initial_state, name, None)
+        if val is None:
+            continue
+        if not isinstance(val, torch.Tensor):
+            raise ValueError(
+                f"initial_state.{name} must be a torch.Tensor or None, got {type(val).__name__}"
+            )
+        if tuple(val.shape) != exp_shape:
+            raise ValueError(
+                f"initial_state.{name} has shape {tuple(val.shape)}, expected {exp_shape} "
+                f"for batch (n={n}, ncv={ncv}, nmv={nmv}, ndq={ndq}, dmax={batch.dmax})"
+            )
+        if val.device != batch.device:
+            raise ValueError(
+                f"initial_state.{name} is on device {val.device}, expected {batch.device}"
+            )
+        if (not val.is_floating_point()) or val.dtype != batch.dtype:
+            raise ValueError(
+                f"initial_state.{name} has dtype {val.dtype}, expected {batch.dtype}"
+            )
+
+    has_wiring = batch.wiring_spec is not None
+    ws = initial_state.wiring_state
+    if has_wiring and ws is None:
+        raise ValueError(
+            "batch.wiring_spec is set, so initial_state.wiring_state must be initialized (got None)"
+        )
+    if (not has_wiring) and ws is not None:
+        raise ValueError(
+            "initial_state.wiring_state is set, but batch.wiring_spec is None"
+        )
+    if has_wiring and ws is not None:
+        if not (hasattr(ws, "drive_cmd") and hasattr(ws, "clone")):
+            raise ValueError(
+                f"initial_state.wiring_state must be a valid WiringSimState, got {type(ws).__name__}"
+            )
+        if tuple(ws.drive_cmd.shape) != (n, nmv):
+            raise ValueError(
+                f"initial_state.wiring_state has shape {tuple(ws.drive_cmd.shape)}, expected {(n, nmv)}"
+            )
+        if ws.drive_cmd.device != batch.device:
+            raise ValueError(
+                f"initial_state.wiring_state is on device {ws.drive_cmd.device}, expected {batch.device}"
+            )
+        if ws.drive_cmd.dtype != batch.dtype:
+            raise ValueError(
+                f"initial_state.wiring_state has dtype {ws.drive_cmd.dtype}, expected {batch.dtype}"
+            )
+
+
 def _run_stay(
     batches: Sequence[ProcessBatch],
     ctl: Any,
     *,
     privileged: bool,
     steps: Optional[int] = None,
+    initial_state: Optional[SimState] = None,
     units: Literal["normalized", "physical"] = "normalized",
     unpaired: bool = False,
     obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
@@ -141,6 +281,13 @@ def _run_stay(
         batch_list = list(batches)
     if not batch_list:
         raise ValueError("batches must contain at least one ProcessBatch")
+    if initial_state is not None:
+        if len(batch_list) > 1:
+            raise ValueError(
+                f"initial_state is only supported for single-window rollouts (n_windows == 1), "
+                f"got {len(batch_list)} windows."
+            )
+        _validate_initial_state(batch_list[0], initial_state)
 
     profile = get_obs_profile(obs_version)
     require_obs_capabilities(profile, require_capabilities)
@@ -196,12 +343,15 @@ def _run_stay(
             eff_unpaired = bool(unpaired or batch.meta.get("unpaired", False))
             if st is None:
                 restarted = torch.zeros(batch.n, dtype=torch.bool, device=batch.device)
-                st = reset(
-                    batch,
-                    calm=calm,
-                    cold_start_prev_u=cold_start_prev_u,
-                    cold_start_held_sample=cold_start_held_sample,
-                )
+                if initial_state is not None:
+                    st = initial_state.clone()
+                else:
+                    st = reset(
+                        batch,
+                        calm=calm,
+                        cold_start_prev_u=cold_start_prev_u,
+                        cold_start_held_sample=cold_start_held_sample,
+                    )
                 if privileged:
                     ctl.reset(batch)
                 else:
@@ -402,6 +552,7 @@ def _run_stay(
         "required_capabilities": list(require_capabilities),
         "cold_start_prev_u": cold_start_prev_u,
         "cold_start_held_sample": cold_start_held_sample,
+        "custom_initial_state": bool(initial_state is not None),
         "include_wiring_role": bool(include_wiring_role),
         "include_cv_limit_semantics": bool(include_cv_limit_semantics),
         "steps_per_window": int(n_steps),
@@ -495,10 +646,27 @@ class PublicRunner:
         ctl: PublicController,
         *,
         steps: Optional[int] = None,
+        initial_state: Optional[SimState] = None,
         trace_indices: Optional[Sequence[int]] = None,
         audit_diff_tol: float = 1e-3,
         audit_flat_min_k: int = 130,
     ) -> RolloutResult:
+        """Execute a hard-isolated public rollout over `batches`.
+
+        Args:
+            batches: Single `ProcessBatch` or sequence of continuation batches.
+            ctl: Public controller implementing `reset(spec)` and `act(obs)`.
+            steps: Steps per window (defaults to `HORIZON`).
+            initial_state: Optional live `SimState` (e.g. post-prehistory handover state from
+                `make_long_delay_pid_handover_batch`) for single-window rollouts (`n_windows == 1`).
+                When `None` (default), window 0 initializes via `reset(batch)`. When provided,
+                validated against `batch`, cloned via `.clone()` (preserving `wiring_state` without
+                mutating caller state), and passed strictly to the simulator (`observe`/`step`)
+                while `ctl` still only receives `PublicSpec` and public `Obs`.
+            trace_indices: Optional episode indices to record per-step diagnostics.
+            audit_diff_tol: Tolerance for `PublicWorkOrderAuditAccumulator`.
+            audit_flat_min_k: Minimum tick for steady-target work-order audit window.
+        """
         if getattr(ctl, "PRIVILEGED", False):
             raise PermissionError(
                 f"Controller {type(ctl).__name__} is marked PRIVILEGED=True and cannot run in PublicRunner; "
@@ -511,6 +679,7 @@ class PublicRunner:
             ctl,
             privileged=False,
             steps=steps,
+            initial_state=initial_state,
             units=self.units,
             unpaired=self.unpaired,
             obs_version=self.obs_version,
@@ -574,10 +743,12 @@ class PrivilegedRunner:
         ctl: PrivilegedController,
         *,
         steps: Optional[int] = None,
+        initial_state: Optional[SimState] = None,
         trace_indices: Optional[Sequence[int]] = None,
         audit_diff_tol: float = 1e-3,
         audit_flat_min_k: int = 130,
     ) -> RolloutResult:
+        """Execute a privileged rollout over `batches` with optional single-window `initial_state`."""
         if not (hasattr(ctl, "reset") and hasattr(ctl, "act")):
             raise TypeError(f"PrivilegedController must define reset(batch) and act(batch, state, k, obs), got {type(ctl).__name__}")
         return _run_stay(
@@ -585,6 +756,7 @@ class PrivilegedRunner:
             ctl,
             privileged=True,
             steps=steps,
+            initial_state=initial_state,
             units=self.units,
             unpaired=self.unpaired,
             obs_version=self.obs_version,
