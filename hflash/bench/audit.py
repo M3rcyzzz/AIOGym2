@@ -999,6 +999,7 @@ def compute_public_work_order_audit(
     calm: bool = False,
     privileged: bool = False,
     cold_start_prev_u: Literal["equilibrium", "current"] = "equilibrium",
+    cold_start_held_sample: Literal["noiseless", "observed"] = "noiseless",
     diff_tol: float = 1e-3,
     flat_min_k: int = 130,
 ) -> dict[str, Any]:
@@ -1018,6 +1019,7 @@ def compute_public_work_order_audit(
             unpaired=unpaired,
             calm=calm,
             cold_start_prev_u=cold_start_prev_u,
+            cold_start_held_sample=cold_start_held_sample,
         )
     else:
         runner = PublicRunner(
@@ -1025,6 +1027,7 @@ def compute_public_work_order_audit(
             unpaired=unpaired,
             calm=calm,
             cold_start_prev_u=cold_start_prev_u,
+            cold_start_held_sample=cold_start_held_sample,
         )
     res = runner.run(
         batches,

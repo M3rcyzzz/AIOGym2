@@ -705,6 +705,16 @@ def step_linear(
         ym = torch.where(q > 0, torch.round(ym / q.clamp_min(1e-9)) * q, ym)
         an_T = c["an_T"]
         an = an_T > 0
+        # Sampled-and-delayed analyzer pipeline (#739):
+        # On each scheduled tick (t = k + 1 with (t + an_ph) % an_T == 0), the prior pending
+        # sample `st.pend` publishes into `held` with `age = an_T`, while the current measured
+        # (and quantized) sample `ym` enters `pend` for a 1-period (`an_T`-tick) analysis delay.
+        # Under `reset(..., cold_start_held_sample="observed")`, both `held` and `pend` start at
+        # tick-0 `y0`, so all un-refreshed ticks up to and including the first sampling tick
+        # `t_1 in {1..an_T}` (where `age` increases from `t_1 - 1` to `an_T`) hold `y0`
+        # bit-for-bit, and the first post-reset lab result `ym(t_1)` publishes at `t_2 = t_1 + an_T`
+        # when `age` drops from `2 * an_T - 1` to `an_T`. Spikes, bad quality, freeze, drift, and
+        # dropouts are applied below AFTER analyzer hold and remain fully active.
         tick = an & (torch.remainder(k + 1 + c["an_ph"], an_T.clamp_min(1.0)) == 0)
         held = torch.where(tick, st.pend, st.held)
         pend = torch.where(tick, ym, st.pend)

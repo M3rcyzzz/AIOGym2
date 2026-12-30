@@ -19,6 +19,7 @@ def reset(
     *,
     calm: bool = False,
     cold_start_prev_u: Literal["equilibrium", "current"] = "equilibrium",
+    cold_start_held_sample: Literal["noiseless", "observed"] = "noiseless",
 ) -> SimState:
     """Create initial `SimState` at decision 0 using stateless PRNG (strictly reproducible).
 
@@ -36,10 +37,36 @@ def reset(
               so at ``k = 0`` ``mv_prev_pos == mv_pos`` (zero synthetic pre-handover jump, 0 MVs
               exceeding 1x nominal slew, and zero steady-state ``batch.start["un"]`` leakage into
               tick-0 public obs). For ``k >= 1``, ``prev_u`` reflects actual executed transitions.
+        cold_start_held_sample: Semantics for initial analyzer hold/pending buffers (`held`, `pend`)
+            on slow-sampled analyzer rows (`c["an_T"] > 0`) (#739):
+            - ``"noiseless"`` (default, legacy H5 / Bench v2 bit-exact): initializes
+              ``held = yt.clone()`` and ``pend = yt.clone()`` (noise-free true start value).
+              Preserves 100% bit-exact locked benchmark trajectories, though when ``calm=False``
+              and ``c["nw"] > 0``, the first un-refreshed tick after reset jumps from the noisy
+              tick-0 public reading ``y0 = yt + noise`` to noiseless ``yt`` while ``cv_age`` rises.
+            - ``"observed"``: initializes both ``held = y.clone()`` and ``pend = y.clone()`` from
+              the tick-0 public reading ``y`` (``yt + noise`` when ``calm=False``, ``yt`` when
+              ``calm=True``). Exact cold-start analyzer timeline for a row with period ``T = an_T``
+              and first scheduled tick ``t_1 in {1, ..., T}`` where ``(t_1 + an_ph) % T == 0``:
+              (1) for ``1 <= t < t_1``, ``held`` stays ``y0`` bit-for-bit as ``age`` increments
+              ``1 .. t_1 - 1``; (2) at ``t = t_1``, the pre-handover pending sample (``pend = y0``)
+              publishes into ``held`` (preserving bit-exact continuity with ``y0`` while ``age``
+              steps up from ``t_1 - 1`` to ``T``, which ``_fresh_mask`` still classifies as
+              un-refreshed), and the first post-reset process sample ``ym(t_1)`` (with sensor lag,
+              white/colored noise, and quantization) enters ``pend``; (3) for ``t_1 < t < t_1 + T``,
+              ``held`` remains ``y0`` while ``age`` increments ``T + 1 .. 2T - 1``; (4) at
+              ``t_2 = t_1 + T`` (after one full ``T``-tick lab delay), ``ym(t_1)`` publishes into
+              ``held``, ``age`` drops back to ``T`` (first ``_fresh_mask == True`` tick), and all
+              subsequent analyzer states match ``"noiseless"`` bit-for-bit for identical actions.
+              Modeled spikes, bad-quality outages, freeze, drift, and dropouts remain unaffected.
     """
     if cold_start_prev_u not in ("equilibrium", "current"):
         raise ValueError(
             f"Unsupported cold_start_prev_u={cold_start_prev_u!r}; expected 'equilibrium' or 'current'"
+        )
+    if cold_start_held_sample not in ("noiseless", "observed"):
+        raise ValueError(
+            f"Unsupported cold_start_held_sample={cold_start_held_sample!r}; expected 'noiseless' or 'observed'"
         )
     ncv, nmv, nd, nq, ndq, nu = batch.dims
     c, s, n, dev, f, dmax = batch.c, batch.start, batch.n, batch.device, batch.dtype, batch.dmax
@@ -70,6 +97,7 @@ def reset(
     alo0, ahi0 = batch.allowance_from_task(s0, t0, 0)
 
     prev_u_src = s["un"] if cold_start_prev_u == "equilibrium" else s["u"]
+    held_src = yt if cold_start_held_sample == "noiseless" else y
     st = SimState(
         u=s["u"].clone(),
         prev_u=(prev_u_src * c["mvm"]).clone(),
@@ -90,8 +118,8 @@ def reset(
         od=zc.clone(),
         ys=yt.clone(),
         cn=zc.clone(),
-        held=yt.clone(),
-        pend=yt.clone(),
+        held=held_src.clone(),
+        pend=held_src.clone(),
         age=zc.clone(),
         bad=zc.clone(),
         dropped=torch.zeros(n, ncv, dtype=torch.bool, device=dev),
@@ -128,19 +156,30 @@ def resume(
     *,
     calm: bool = False,
     cold_start_prev_u: Literal["equilibrium", "current"] = "equilibrium",
+    cold_start_held_sample: Literal["noiseless", "observed"] = "noiseless",
 ) -> SimState:
     """Carry a previous window's ending state into a continuation `ProcessBatch`.
 
-    Cleanly resets any episode that previously failed or tripped (forwarding `cold_start_prev_u`).
+    Cleanly resets any episode that previously failed or tripped (forwarding `cold_start_prev_u`
+    and `cold_start_held_sample`).
     """
     if cold_start_prev_u not in ("equilibrium", "current"):
         raise ValueError(
             f"Unsupported cold_start_prev_u={cold_start_prev_u!r}; expected 'equilibrium' or 'current'"
         )
+    if cold_start_held_sample not in ("noiseless", "observed"):
+        raise ValueError(
+            f"Unsupported cold_start_held_sample={cold_start_held_sample!r}; expected 'noiseless' or 'observed'"
+        )
     st = state.clone()
     f = st.fail | st.tripped
     if bool(f.any()):
-        rest = reset(batch, calm=calm, cold_start_prev_u=cold_start_prev_u)
+        rest = reset(
+            batch,
+            calm=calm,
+            cold_start_prev_u=cold_start_prev_u,
+            cold_start_held_sample=cold_start_held_sample,
+        )
         merged = {}
         for fld in fields(st):
             field_name = fld.name
