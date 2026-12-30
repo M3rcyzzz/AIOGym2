@@ -13,16 +13,17 @@ import torch
 
 import hflash
 from hflash.bench.audit import PUBLIC_STATE_FIELDS
+from hflash.bench.runner import PublicRunner
 from hflash.control.baselines import Hold, StaticMPC
 from hflash.control.dmc import effective_horizon, step_responses
-from hflash.core.types import DMAX, L_FAIL, SimState
+from hflash.core.types import DMAX, L_FAIL, ProcessBatch, SimState
 from hflash.plants import (
     INCUMBENT_REGIMES,
     SHOCK_KINDS,
     compute_paired_lag0_correlations,
     make_long_delay_pid_handover_batch,
 )
-from hflash.protocol.obs import OBS_KEYS_V3
+from hflash.protocol.obs import OBS_KEYS_V3, PublicSpec, permute_action
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 EXPORT_SCRIPT = REPO_ROOT / "scripts" / "export_hflash.py"
@@ -64,9 +65,10 @@ def test_exact_bit_determinism_and_seed_isolation():
 
     _assert_sim_state_equal(s1, s2)
 
-    for k in ("u", "y", "y_true", "target", "du", "dy", "action", "loss"):
+    for k in ("u", "y", "y_true", "target", "du", "dy", "action", "action_canon", "action_public", "loss"):
         assert torch.equal(tr1[k], tr2[k]), f"prehistory_trace[{k!r}] mismatch"
     assert tr1["incumbent_regime"] == tr2["incumbent_regime"]
+    assert m1["trace_coord_spec"] == m2["trace_coord_spec"]
     assert set(tr1["obs"].keys()) == set(tr2["obs"].keys())
     for ok in tr1["obs"]:
         assert torch.equal(tr1["obs"][ok], tr2["obs"][ok]), f"prehistory_trace['obs'][{ok!r}] mismatch"
@@ -427,3 +429,126 @@ def test_input_validation():
         make_long_delay_pid_handover_batch(0, 4, 4, 2, prehistory_ticks=-1)
     with pytest.raises(ValueError):
         make_long_delay_pid_handover_batch(0, 4, 4, 2, incumbent_mode="unknown_mode")
+
+
+def test_issue_779_prehistory_trace_action_public_and_coord_spec():
+    """Regression test for #779: action_public matches public obs MV order (0/5760 errors) while preserving action/action_canon."""
+    expected_coord_spec = {
+        "u": "canonical_normalized",
+        "y": "canonical_normalized",
+        "y_true": "canonical_normalized",
+        "target": "canonical_normalized",
+        "du": "canonical_normalized",
+        "dy": "canonical_normalized",
+        "action": "canonical_normalized",
+        "action_canon": "canonical_normalized",
+        "action_public": "public_obs_slot_order",
+        "obs": "public_obs_slot_order",
+    }
+
+    for shuffle in (False, True):
+        b, st, tr, meta = make_long_delay_pid_handover_batch(
+            314, 12, 12, 5, prehistory_ticks=96, permute_slots=shuffle
+        )
+        assert meta["trace_coord_spec"] == expected_coord_spec
+        assert torch.equal(tr["action"], tr["action_canon"])
+        assert tr["action"].data_ptr() != tr["action_canon"].data_ptr()
+
+        expected_pub = torch.stack(
+            [permute_action(a, b.mv_perm) for a in tr["action_canon"].transpose(0, 1)], dim=1
+        )
+        assert torch.equal(tr["action_public"], expected_pub)
+
+        o = tr["obs"]
+        u_pub = torch.cat((o["mv_pos"], hflash.observe(b, st, 0)["mv_pos"][:, None]), dim=1)
+        du_pub = o.get("mv_slew_nom", o["mv_slew"])
+        err_pub = (torch.clip(u_pub[:, :-1] + du_pub * tr["action_public"], o["mv_lo"], o["mv_hi"]) - u_pub[:, 1:]).abs()
+        assert int((err_pub > 1e-6).sum().item()) == 0
+        assert err_pub.numel() == 12 * 96 * 5
+        assert float(err_pub.max().item()) < 1e-6
+
+        if shuffle:
+            # Canonical `action` is preserved for backwards compatibility and differs from `action_public` under permutation
+            assert not torch.equal(tr["action"], tr["action_public"])
+        else:
+            assert torch.equal(tr["action"], tr["action_public"])
+
+    # prehistory_ticks=0 preserves exact empty shapes, dtype, and device
+    b0, _, tr0, meta0 = make_long_delay_pid_handover_batch(
+        7, 2, 4, 3, prehistory_ticks=0, permute_slots=True, dtype=torch.float64
+    )
+    assert meta0["trace_coord_spec"] == expected_coord_spec
+    for k in ("action", "action_canon", "action_public"):
+        assert tr0[k].shape == (2, 0, 3) and tr0[k].dtype == torch.float64 and tr0[k].device == b0.device
+
+    doc = make_long_delay_pid_handover_batch.__doc__ or ""
+    for token in ("action_public", "action_canon", "trace_coord_spec", "initial_state=state"):
+        assert token in doc, f"Expected {token!r} documented in make_long_delay_pid_handover_batch.__doc__"
+
+
+def test_issue_780_public_runner_initial_state_handover_and_isolation():
+    """Regression test for #780: PublicRunner(..., initial_state=ho) continues bit-identically from handover with zero leakage."""
+    b, ho, _, _ = make_long_delay_pid_handover_batch(
+        314, 12, 12, 5, prehistory_ticks=96, permute_slots=True
+    )
+    ho_snap = ho.clone()
+
+    r_cold = PublicRunner().run(b, Hold(), steps=140)
+    r_ho = PublicRunner().run(b, Hold(), steps=140, initial_state=ho)
+
+    # Caller's handover SimState must NEVER be mutated
+    _assert_sim_state_equal(ho, ho_snap)
+    assert r_ho.task_audit is not None and r_ho.task_audit["custom_initial_state"] is True
+    assert r_cold.task_audit is not None and r_cold.task_audit["custom_initial_state"] is False
+
+    # Manual stepping from ho.clone() vs cold reset(b) must match bit-for-bit
+    st_ho_manual = ho.clone()
+    ho_losses = []
+    for k in range(140):
+        st_ho_manual, out = hflash.step(b, st_ho_manual, torch.zeros_like(st_ho_manual.u), k)
+        ho_losses.append(out.loss.to(torch.float64))
+    manual_ho_unit_losses = torch.stack(ho_losses, dim=0).mean(dim=0)
+
+    assert r_ho.final_state is not None
+    _assert_sim_state_equal(r_ho.final_state, st_ho_manual)
+    assert float((r_ho.final_state.y - st_ho_manual.y).abs().max().item()) == 0.0
+    assert torch.allclose(r_ho.unit_losses, manual_ho_unit_losses, atol=1e-12, rtol=0.0)
+    assert abs(float(r_ho.unit_losses.mean().item()) - 12.39381) < 1e-4
+    assert abs(float(r_cold.unit_losses.mean().item()) - 8.98562) < 1e-4
+    assert float((r_ho.final_state.y - r_cold.final_state.y).abs().max().item()) > 0.4
+
+    # Hard zero-leakage check: controller only receives PublicSpec and Obs (NEVER SimState or ProcessBatch)
+    seen_reset_args: list[object] = []
+    seen_first_obs: list[dict[str, torch.Tensor]] = []
+
+    class _IsolationSpyHold:
+        PRIVILEGED = False
+
+        def reset(self, spec):
+            assert isinstance(spec, PublicSpec)
+            assert not isinstance(spec, (ProcessBatch, SimState))
+            seen_reset_args.append(spec)
+
+        def act(self, obs):
+            assert isinstance(obs, dict)
+            assert not isinstance(obs, (ProcessBatch, SimState))
+            for val in obs.values():
+                assert not isinstance(val, (ProcessBatch, SimState))
+            if not seen_first_obs:
+                seen_first_obs.append({k: v.clone() for k, v in obs.items()})
+            return torch.zeros_like(obs["mv_pos"])
+
+    r_spy = PublicRunner().run(b, _IsolationSpyHold(), steps=10, initial_state=ho)
+    assert len(seen_reset_args) == 1 and len(seen_first_obs) == 1
+    expected_obs0 = hflash.observe(b, ho, 0)
+    assert set(seen_first_obs[0].keys()) == set(expected_obs0.keys())
+    for k in expected_obs0:
+        assert torch.equal(seen_first_obs[0][k], expected_obs0[k])
+    assert r_spy.privileged is False
+
+    # StaticMPC evaluated via PublicRunner with initial_state beats Hold on the true handover trajectory
+    h_dmc = effective_horizon(b, 60)
+    nom = step_responses(b, seg=0, k=0, horizon=h_dmc, apply_public_perm=True).to_nominal_model()
+    r_mpc = PublicRunner().run(b, StaticMPC(nom, horizon=h_dmc), steps=140, initial_state=ho)
+    assert r_mpc.safe_pct == 100.0
+    assert float(r_mpc.unit_losses.mean().item()) < float(r_ho.unit_losses.mean().item())

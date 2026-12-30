@@ -1477,3 +1477,74 @@ def test_pr5_bench_integrity_metrics_and_replay_fixes(tmp_path):
     # 5. cascade-2rate carries explicit two-rate metadata
     cb = build_suite_batches("cascade-2rate", n_units=2, n_windows=1, seed=509_001)
     assert cb[0].meta.get("cascade_2rate") is True and cb[0].meta.get("cascade_slow_every") == 4
+
+
+def test_runner_initial_state_validation_wiring_and_privileged():
+    """Verify `initial_state` validation, wired handover preservation, non-mutation, and PrivilegedRunner parity (#780)."""
+    from hflash.bench.audit import _build_audit_wired_batch
+
+    b = make_mimo_linear_batch(n=3, ncv=4, nmv=2, nd=1, nq=1, nseg=2, dmax=16, seed=78001)
+    st_pre = reset(b)
+    act_warm = torch.full((3, 2), 0.35, dtype=b.dtype)
+    for k in range(5):
+        st_pre, _ = step(b, st_pre, act_warm, k)
+
+    # 1. Validation failures: multi-window, wrong type, wrong shape, wrong dmax, wrong dtype
+    with pytest.raises(ValueError, match="single-window"):
+        PublicRunner().run([b, b], Hold(), steps=5, initial_state=st_pre)
+    with pytest.raises(TypeError, match="SimState"):
+        PublicRunner().run(b, Hold(), steps=5, initial_state={"u": st_pre.u})  # type: ignore[arg-type]
+
+    b_n2 = make_mimo_linear_batch(n=2, ncv=4, nmv=2, nd=1, nq=1, nseg=2, dmax=16, seed=78002)
+    with pytest.raises(ValueError, match="initial_state.u"):
+        PublicRunner().run(b_n2, Hold(), steps=5, initial_state=st_pre)
+
+    b_dmax20 = make_mimo_linear_batch(n=3, ncv=4, nmv=2, nd=1, nq=1, nseg=2, dmax=20, seed=78003)
+    with pytest.raises(ValueError, match="initial_state.buf"):
+        PublicRunner().run(b_dmax20, Hold(), steps=5, initial_state=st_pre)
+
+    with pytest.raises(ValueError, match="dtype"):
+        PublicRunner().run(b, Hold(), steps=5, initial_state=st_pre.to(dtype=torch.float64))
+
+    # 2. Wired batch: preserves wiring_state cleanly via .clone(), rejects mismatched wiring
+    b_wired = _build_audit_wired_batch(b)
+    st_w = reset(b_wired)
+    for k in range(6):
+        st_w, _ = step(b_wired, st_w, act_warm, k)
+    assert st_w.wiring_state is not None
+    ws_snap = st_w.wiring_state.clone()
+    st_w_snap_u = st_w.u.clone()
+
+    with pytest.raises(ValueError, match="wiring_state"):
+        PublicRunner().run(b_wired, Hold(), steps=5, initial_state=st_pre)
+    with pytest.raises(ValueError, match="wiring_spec"):
+        PublicRunner().run(b, Hold(), steps=5, initial_state=st_w)
+
+    r_w = PublicRunner().run(b_wired, Hold(), steps=10, initial_state=st_w)
+    # Caller's state and wiring_state were NOT mutated
+    assert torch.equal(st_w.u, st_w_snap_u)
+    assert torch.equal(st_w.wiring_state.effective_sp, ws_snap.effective_sp)
+    assert torch.equal(st_w.wiring_state.integrator, ws_snap.integrator)
+    assert torch.equal(st_w.wiring_state.packets_sent_count, ws_snap.packets_sent_count)
+    assert torch.equal(st_w.wiring_state.in_flight.valid, ws_snap.in_flight.valid)
+
+    # Bit-exact parity against manual wired stepping from st_w.clone()
+    st_w_man = st_w.clone()
+    for k in range(10):
+        st_w_man, _ = step(b_wired, st_w_man, torch.zeros_like(st_w_man.u), k)
+    assert r_w.final_state is not None and r_w.final_state.wiring_state is not None
+    assert st_w_man.wiring_state is not None
+    assert torch.equal(r_w.final_state.y, st_w_man.y)
+    assert torch.equal(r_w.final_state.u, st_w_man.u)
+    assert torch.equal(r_w.final_state.wiring_state.effective_sp, st_w_man.wiring_state.effective_sp)
+    assert torch.equal(r_w.final_state.wiring_state.drive_cmd, st_w_man.wiring_state.drive_cmd)
+    assert torch.equal(r_w.final_state.wiring_state.integrator, st_w_man.wiring_state.integrator)
+    assert torch.equal(r_w.final_state.wiring_state.packets_sent_count, st_w_man.wiring_state.packets_sent_count)
+
+    # 3. PrivilegedRunner also supports initial_state cleanly without mutating caller state
+    st_pre_snap_y = st_pre.y.clone()
+    r_priv = PrivilegedRunner().run(b, ExactLinearNow(horizon=16), steps=12, initial_state=st_pre)
+    assert torch.equal(st_pre.y, st_pre_snap_y)
+    assert r_priv.privileged is True
+    assert r_priv.task_audit is not None and r_priv.task_audit["custom_initial_state"] is True
+    assert torch.isfinite(r_priv.unit_losses).all()
