@@ -11,6 +11,10 @@ Covers:
        - Wired `box_v2` Probe A `slew_nom_5x` invariance (`rel_diff < 1e-4%`, `max_abs < 1e-5`) even
          when `5 * mv_write_point_slew_nom > W_wp` (including `constraint_conflict_cascade`,
          `multi_fault_stress`, and narrow-margin wired plants with prehistory).
+       - Scale-invariant wired write-point deadband (`|eff_delta| <= 1e-6 * wp_span`) in
+         `compute_public_write_auth_and_clip`: identical `no_send` trigger bit across `1x`, `5x`,
+         `0.25x` `mv_write_point_slew_nom` and affine engineering-unit transforms, plus zero
+         `packet_sent`/`no_send` flips across all 16 unmodified `dev-wired-normal-12x5` units.
   2. Bug H2 — `gauge_aug._align_k_slew` / `sim_action_to_gauge` / `gauge_action_to_sim`:
        - Exact `(B, M, K)` alignment on square `(B, 5, 5)` `12x5` `a_o_plan` (`mv0` gets `[0.8]*5`,
          NEVER transposed across horizon `K`).
@@ -53,6 +57,7 @@ from aio.m6 import (
 from aio.m6.gauge_aug import (
     GaugeAugBatch,
     _align_k_slew,
+    apply_affine_unit_transform,
     apply_gauge_to_obs,
     gauge_action_to_sim,
     make_constant_gauge,
@@ -311,6 +316,149 @@ def test_h1_wired_box_v2_probe_a_slew_nom_5x_invariance(family: str) -> None:
     rel_diff = float((du_5_all - du_b_all).abs().mean().item()) / max(float(du_b_all.abs().mean().item()), 1e-12)
     assert max_abs < 1e-5, f"{family}: wired Probe A slew_nom_5x max_abs={max_abs:.3e} >= 1e-5"
     assert rel_diff < 1e-5, f"{family}: wired Probe A slew_nom_5x rel_diff={rel_diff:.3e} >= 1e-5"
+
+
+@pytest.mark.parametrize("use_fp64", [True, False])
+def test_m5_wired_deadband_slew_nom_and_affine_scale_invariance(use_fp64: bool) -> None:
+    """Wired write-point deadband (`|eff_delta| <= 1e-6 * wp_span`) is 100% invariant to `k_slew` and affine units."""
+    # 5 channels spanning inside/outside deadband and rail chatter:
+    #   Col 0: W=10.0, nom_1x=0.50, delta_phys=+0.6e-6*W (+6.0e-6 -> a_1x=1.2e-5) -> INSIDE deadband -> 0.0
+    #   Col 1: W=1.0,  nom_1x=0.50, delta_phys=+1.5e-6*W (+1.5e-6 -> a_1x=3.0e-6, a_5x=6.0e-7) -> OUTSIDE -> non-zero!
+    #          (Previously flipped `no_send`: a_1x=3.0e-6 > 1e-6 sent while a_5x=6.0e-7 <= 1e-6 snapped to 0.0!)
+    #   Col 2: W=1.0,  nom_1x=0.50, delta_phys=-2.0e-6*W (-2.0e-6 -> a_1x=-4.0e-6, a_5x=-8.0e-7) -> OUTSIDE -> non-zero!
+    #   Col 3: W=2.0,  nom_1x=0.20, pos=hi-4e-7*W (FP32 rail chatter), push +0.05 -> eff_delta=4e-7*W -> INSIDE -> 0.0
+    #   Col 4: W=4.0,  nom_1x=0.25, delta_phys=+0.01*W (+0.04 -> a_1x=0.16, a_0.25x=0.64, a_5x=0.032) -> normal interior move
+    wp_lo = torch.tensor([[0.0, 0.0, 0.0, 0.0, -2.0]], dtype=torch.float64)
+    wp_hi = torch.tensor([[10.0, 1.0, 1.0, 2.0, 2.0]], dtype=torch.float64)
+    wp_span = wp_hi - wp_lo
+    wp_pos = torch.tensor([[5.0, 0.5, 0.5, 2.0 - 4e-7 * 2.0, 0.0]], dtype=torch.float64)
+    wp_nom_1x = torch.tensor([[0.50, 0.50, 0.50, 0.20, 0.25]], dtype=torch.float64)
+    delta_phys_req = torch.tensor(
+        [[0.6e-6 * 10.0, 1.5e-6 * 1.0, -2.0e-6 * 1.0, 0.05 * 0.20, 0.01 * 4.0]],
+        dtype=torch.float64,
+    )
+    expected_nonzero = torch.tensor([[False, True, True, False, True]], dtype=torch.bool)
+    expected_phys = torch.tensor([[0.0, 1.5e-6, -2.0e-6, 0.0, 0.04]], dtype=torch.float64)
+
+    def _make_wp_obs(k_slew: float, scale: float = 1.0, offset: float = 0.0) -> tuple[dict[str, Any], torch.Tensor, torch.Tensor]:
+        lo_t = wp_lo * scale + offset
+        hi_t = wp_hi * scale + offset
+        pos_t = wp_pos * scale + offset
+        nom_t = wp_nom_1x * (k_slew * scale)
+        slew_t = torch.minimum(nom_t, hi_t - lo_t)
+        a_t = ((delta_phys_req * scale) / nom_t).to(torch.float32)
+        dt_obs = torch.float64 if (use_fp64 and offset != 0.0) else torch.float32
+        obs_d: dict[str, Any] = {
+            "cv_mask": torch.ones((1, 2), dtype=torch.float32),
+            "cv_known": torch.ones((1, 2), dtype=torch.float32),
+            "mv_pos": pos_t.to(dt_obs),
+            "mv_lo": lo_t.to(dt_obs),
+            "mv_hi": hi_t.to(dt_obs),
+            "mv_slew": slew_t.to(dt_obs),
+            "mv_slew_nom": nom_t.to(dt_obs),
+            "mv_write_point_pos": pos_t.to(dt_obs),
+            "mv_write_point_lo": lo_t.to(dt_obs),
+            "mv_write_point_hi": hi_t.to(dt_obs),
+            "mv_write_point_slew": slew_t.to(dt_obs),
+            "mv_write_point_slew_nom": nom_t.to(dt_obs),
+            "mv_write_auth": torch.ones((1, 5), dtype=torch.float32),
+            "mv_issue_eligible": torch.ones((1, 5), dtype=torch.float32),
+            "mv_mask": torch.ones((1, 5), dtype=torch.float32),
+        }
+        return obs_d, a_t, nom_t
+
+    obs_1x, a_1x, nom_1x = _make_wp_obs(1.0)
+    auth_1x, clip_1x = compute_public_write_auth_and_clip(
+        obs_1x, a_1x, device=torch.device("cpu"), unbatched=False, use_fp64=use_fp64
+    )
+    assert bool(auth_1x.all().item())
+    nz_1x = clip_1x != 0.0
+    assert torch.equal(nz_1x, expected_nonzero), f"1x no_send mask mismatch: {nz_1x} vs {expected_nonzero}"
+    phys_1x = clip_1x.to(torch.float64) * nom_1x
+    assert torch.allclose(phys_1x, expected_phys, rtol=1e-5, atol=1e-12)
+
+    # Identical `no_send` bit AND physical delta across k_slew in {0.25, 5.0, 20.0} and affine units!
+    for k_slew, sc, off in ((5.0, 1.0, 0.0), (0.25, 1.0, 0.0), (20.0, 1.0, 0.0), (5.0, 12.5, 273.15)):
+        obs_k, a_k, nom_k = _make_wp_obs(k_slew)
+        if sc != 1.0 or off != 0.0:
+            obs_k = apply_affine_unit_transform(
+                obs_k, cv_scale=1.0, cv_offset=0.0, mv_scale=sc, mv_offset=off
+            )
+            nom_k = nom_k * sc
+        auth_k, clip_k = compute_public_write_auth_and_clip(
+            obs_k, a_k, device=torch.device("cpu"), unbatched=False, use_fp64=use_fp64
+        )
+        assert torch.equal(auth_k, auth_1x)
+        nz_k = clip_k != 0.0
+        assert torch.equal(nz_k, expected_nonzero), (
+            f"k_slew={k_slew}, sc={sc}, off={off}: no_send bit flipped! got {nz_k}, clip={clip_k}"
+        )
+        phys_k = (clip_k.to(torch.float64) * nom_k) / sc
+        assert torch.allclose(phys_k, expected_phys, rtol=1e-5, atol=1e-12), (
+            f"k_slew={k_slew}, sc={sc}, off={off}: phys_k={phys_k} vs expected={expected_phys}"
+        )
+        assert torch.allclose(phys_k, phys_1x, rtol=1e-5, atol=1e-12)
+        assert (wp_span > 0.0).all()
+
+
+@pytest.mark.parametrize("readout_gain", [0.1, 1.0])
+def test_m5_wired_deadband_dev_wired_normal_12x5_all16_slew_nom_5x_invariance(readout_gain: float) -> None:
+    """All 16 unmodified `dev-wired-normal-12x5` units stay `slew_nom_5x`-invariant with zero `no_send` flips."""
+    pol = _make_m6_policy(seed=6201, obs_version="clean_v2", action_space="box_v2", readout_gain=readout_gain)
+    bw = build_dev_diag_batch("dev-wired-normal-12x5")
+    assert bw.n == 16
+    st_b = reset(bw, calm=True)
+    st_5 = st_b.clone()
+    o0 = observe(bw, st_b, 0, units="physical")
+    g5 = make_constant_gauge(bw.n, bw.ncv, bw.nmv, k_band=1.0, k_slew=5.0, device="cpu")
+
+    ctl_b = AIOM6PublicController(pol, device="cpu", units="physical")
+    ctl_5 = AIOM6PublicController(pol, device="cpu", units="physical")
+    ctl_b.reset(bw.public_spec(units="physical", unpaired=False))
+    ctl_5.reset(bw.public_spec(units="physical", unpaired=False))
+
+    s_true = o0["mv_write_point_slew_nom"].to(torch.float64)
+    du_b_l: list[torch.Tensor] = []
+    du_5_l: list[torch.Tensor] = []
+    deadband_hits = 0
+
+    for k in range(64):
+        ob = observe(bw, st_b, k, units="physical")
+        o5 = apply_gauge_to_obs(observe(bw, st_5, k, units="physical"), g5)
+        ab = ctl_b.act(ob)
+        a5 = ctl_5.act(o5)
+        a5_sim = gauge_action_to_sim(a5, g5)
+
+        zb = ab == 0.0
+        z5 = a5 == 0.0
+        assert torch.equal(zb, z5), (
+            f"gain={readout_gain} tick={k}: wired deadband flipped no_send between 1x and 5x! "
+            f"ab={ab[zb ^ z5].tolist()}, a5={a5[zb ^ z5].tolist()}"
+        )
+        assert ctl_b.last_raw_action is not None
+        raw_nz = (ctl_b.last_raw_action.abs() > 0.0) & (ob["mv_issue_eligible"] > 0.5)
+        deadband_hits += int((raw_nz & zb & z5).sum().item())
+
+        du_b_l.append(ab.to(torch.float64) * s_true)
+        du_5_l.append(a5_sim.to(torch.float64) * s_true)
+        st_b, _ = step(bw, st_b, ab.to(bw.dtype), k, calm=True, unpermute=True)
+        st_5, _ = step(bw, st_5, a5_sim.to(bw.dtype), k, calm=True, unpermute=True)
+
+        assert st_b.wiring_state is not None and st_5.wiring_state is not None
+        assert torch.equal(st_b.wiring_state.last_packet_sent, st_5.wiring_state.last_packet_sent), (
+            f"gain={readout_gain} tick={k}: packet_sent diverged between 1x and 5x!"
+        )
+
+    assert deadband_hits > 0, f"gain={readout_gain}: expected non-zero deadband hits to exercise boundary"
+    du_b_all = torch.stack(du_b_l)  # (T, 16, 5)
+    du_5_all = torch.stack(du_5_l)
+    for u in range(bw.n):
+        max_abs_u = float((du_5_all[:, u] - du_b_all[:, u]).abs().max().item())
+        rel_diff_u = float((du_5_all[:, u] - du_b_all[:, u]).abs().mean().item()) / max(
+            float(du_b_all[:, u].abs().mean().item()), 1e-12
+        )
+        assert max_abs_u < 1e-6, f"gain={readout_gain} u{u}: max_abs={max_abs_u:.3e} >= 1e-6"
+        assert rel_diff_u < 1e-4, f"gain={readout_gain} u{u}: rel_diff={rel_diff_u:.3e} >= 1e-4"
 
 
 # ==============================================================================
