@@ -4,13 +4,16 @@ Implements the five mathematically airtight Phase 2 RL primitives from the M.6.3
 blueprint, designed to be minimal, fully vectorized on GPU, and free of critic or teacher debt:
 
   1. `compute_alive_only_crn_rloo_advantages`:
-     Alive-only separated operational + bounded survival LOO advantages. Eliminates the `H5`
-     `198x` dead-sibling collapse and post-trip suicide bonus while preserving exact zero-mean
-     `E[adv | alive_pre] == 0` at every `(u, t)` with `n_alive >= 2`.
-  2. `sample_ar1_exploration_step` & `ar1_conditional_gaussian_log_prob`:
+     Alive-only separated operational + bounded survival LOO advantages with a physical
+     quiet-plant return-scale floor (`op_std_floor=0.5`). Eliminates the `H5` `198x` dead-sibling
+     collapse, post-trip suicide bonus, and quiet-plant micro-noise amplification while preserving
+     exact zero-mean `E[adv | alive_pre] == 0` at every `(u, t)` with `n_alive >= 2`.
+  2. `sample_ar1_exploration_step`, `ar1_sequence_gaussian_log_prob`, & `ar1_conditional_gaussian_log_prob`:
      Exact conditional AR(1) temporally-correlated exploration (`rho=0.88`, stationary marginal
      variance `Var(e_t) == sigma^2`) with exact tanh-squashed Jacobian log-prob matching `M.6`
-     `box_v2` action space `y in (-1, 1)` and bit-exact zero-bias PPO ratio parity (`ratio == 1`).
+     `box_v2` action space `y in (-1, 1)`, bit-exact zero-bias PPO ratio parity (`ratio == 1`),
+     and live differentiable `e_prev = u_raw_{t-1} - mu_{t-1}` sequence log-likelihood eliminating
+     the `1 / (1 - rho)` = `8.33x` detached-`e_prev` gradient bias.
   3. `sample_subset_mv_explore_mask`:
      Vectorized uniform subset-MV exploration mask (`<= min(M_active, max_explore_mvs)` active
      MVs shared across CRN siblings), eliminating `1/M` SNR dilution on `24x10` / `48x20` / `N=48`.
@@ -48,6 +51,7 @@ class CRNRLOOV2Config:
     survival_weight: float = 1.5
     survival_clip: float = 4.0
     op_clip: float = 4.0
+    op_std_floor: float = 0.5
     adv_clip: Optional[float] = 4.0
     anchor_beta: float = 0.02
     t_bptt: int = 192
@@ -69,6 +73,8 @@ class CRNRLOOV2Config:
             raise ValueError(f"survival_clip must be > 0, got {self.survival_clip}")
         if not (math.isfinite(self.op_clip) and self.op_clip > 0.0):
             raise ValueError(f"op_clip must be > 0, got {self.op_clip}")
+        if not (math.isfinite(self.op_std_floor) and self.op_std_floor >= 0.0):
+            raise ValueError(f"op_std_floor must be >= 0, got {self.op_std_floor}")
         if self.adv_clip is not None and not (math.isfinite(self.adv_clip) and self.adv_clip > 0.0):
             raise ValueError(f"adv_clip must be > 0 or None, got {self.adv_clip}")
         if not (math.isfinite(self.anchor_beta) and self.anchor_beta > 0.0):
@@ -201,12 +207,15 @@ def _masked_loo_standardize(
     *,
     clip_val: Optional[float],
     eps: float = 1e-4,
+    std_floor: float = 0.0,
 ) -> torch.Tensor:
     """Compute exact zero-mean LOO standardized advantages strictly over `mask == True` siblings along dim=1.
 
     Uses the algebraically identical centered form `(n / (n - 1)) * (x - mean_S)` for `x - loo_S`,
     which avoids catastrophic cancellation when `|mean_S| >> sd_S` and guarantees
     `sum_{g in S} adv[u, g, t] == 0` identically even after bounding via proportional scaling.
+    When `std_floor > 0`, floors the per-group denominator `max(sd_v, std_floor) + eps` so near-zero
+    variance quiet units are attenuated smoothly without breaking exact zero-mean symmetry.
     """
     m_f = mask.float()
     n = m_f.sum(dim=1, keepdim=True)                                   # (U, 1, T)
@@ -219,7 +228,8 @@ def _masked_loo_standardize(
     var_v = (centered.square() * m_f).sum(dim=1, keepdim=True) / n.clamp_min(1.0)
     sd_v = var_v.clamp_min(0.0).sqrt()
     loo_diff = (n / (n - 1.0).clamp_min(1.0)) * centered               # exact x_g - loo_{-g}
-    raw = torch.where(has_pair & (sd_v > 1e-6), loo_diff / (sd_v + float(eps)), torch.zeros_like(values))
+    denom = sd_v.clamp_min(float(std_floor)) + float(eps)
+    raw = torch.where(has_pair & (sd_v > 1e-6), loo_diff / denom, torch.zeros_like(values))
     return _proportional_zero_mean_clip(raw, clip_val, dim=1)
 
 
@@ -259,6 +269,7 @@ def compute_alive_only_crn_rloo_advantages(
     survival_clip: float = 4.0,
     *,
     op_clip: float = 4.0,
+    op_std_floor: float = 0.5,
     adv_clip: Optional[float] = 4.0,
     eps: float = 1e-4,
 ) -> AliveOnlyRLOOOutput:
@@ -273,6 +284,10 @@ def compute_alive_only_crn_rloo_advantages(
         survival_weight: Weight on bounded survival LOO advantage `adv_surv` (default `1.5`).
         survival_clip: Maximum absolute magnitude of `adv_surv` via zero-mean proportional scaling.
         op_clip: Maximum absolute magnitude of `adv_op` via zero-mean proportional scaling.
+        op_std_floor: Physical return-scale floor applied ONLY to `adv_op` normalization
+            (`denom = max(sd_v, op_std_floor) + eps`, default `0.5`). Prevents near-zero variance
+            quiet-plant exploration noise from being amplified into full `+-1.5` advantages while
+            leaving active units (`sd_v >> 0.5`) and `adv_surv` completely untouched.
         adv_clip: Optional maximum absolute magnitude of combined `adv` via zero-mean scaling.
         eps: Small denominator stabilizer for LOO std normalization.
 
@@ -294,12 +309,15 @@ def compute_alive_only_crn_rloo_advantages(
             f"alive_pre={tuple(alive_pre.shape)}, tripped={tuple(tripped.shape)}"
         )
     g_val, sw, sc, oc, ep = float(gamma), float(survival_weight), float(survival_clip), float(op_clip), float(eps)
+    osf = float(op_std_floor)
     if not (math.isfinite(g_val) and 0.0 < g_val <= 1.0):
         raise ValueError(f"gamma must be in (0, 1], got {gamma}")
     if not (math.isfinite(sw) and sw >= 0.0):
         raise ValueError(f"survival_weight must be >= 0, got {survival_weight}")
     if not (math.isfinite(sc) and sc > 0.0 and math.isfinite(oc) and oc > 0.0 and math.isfinite(ep) and ep > 0.0):
         raise ValueError(f"Invalid clip/eps params: survival_clip={survival_clip}, op_clip={op_clip}, eps={eps}")
+    if not (math.isfinite(osf) and osf >= 0.0):
+        raise ValueError(f"op_std_floor must be >= 0, got {op_std_floor}")
     if adv_clip is not None and not (math.isfinite(float(adv_clip)) and float(adv_clip) > 0.0):
         raise ValueError(f"adv_clip must be > 0 or None, got {adv_clip}")
 
@@ -352,8 +370,8 @@ def compute_alive_only_crn_rloo_advantages(
     #      since `survives_rem <= alive_eff`, `sum_{alive_eff} adv_op == 0` identically!).
     #    - `adv_surv`: LOO strictly over all `alive_eff` siblings at tick `t` (gives tripping
     #      forks a sharp negative penalty at all `t <= k_trip` and zero effect at `t > k_trip`).
-    adv_op = _masked_loo_standardize(r_op, survives_rem, clip_val=oc, eps=ep)
-    adv_surv = _masked_loo_standardize(r_surv, alive_eff, clip_val=sc, eps=ep)
+    adv_op = _masked_loo_standardize(r_op, survives_rem, clip_val=oc, eps=ep, std_floor=osf)
+    adv_surv = _masked_loo_standardize(r_surv, alive_eff, clip_val=sc, eps=ep, std_floor=0.0)
 
     adv_comb = adv_op + sw * adv_surv
     adv = _proportional_zero_mean_clip(adv_comb, adv_clip, dim=1)
@@ -441,6 +459,14 @@ def ar1_conditional_gaussian_log_prob(
 
     Uses the overflow-safe Jacobian `log(1 - tanh^2(u)) = 2 * (log(2) - u - softplus(-2u))`.
     Supports arbitrary leading batch/group/time dims `(..., M)`.
+
+    Note:
+        For multi-step sequence PPO updates, you MUST call `ar1_sequence_gaussian_log_prob`
+        instead of passing detached rollout residuals `e_prev` into this function. Treating
+        `e_{t-1}` as detached omits `-rho * grad_theta mu_{t-1}` from the joint AR(1) sequence
+        log-density, inflating constant-shift policy gradients by `1 / (1 - rho)` (`8.33x` at
+        `rho = 0.88`). Use this primitive directly only for single-step rollout log-prob
+        evaluation (as in `sample_ar1_exploration_step`) or when `e_prev` is itself live.
     """
     dev = mu.device
     u_f = u_raw.to(device=dev, dtype=torch.float32)
@@ -463,6 +489,106 @@ def ar1_conditional_gaussian_log_prob(
     if reduce_mv:
         return lp.mean(dim=-1)
     return lp
+
+
+def ar1_sequence_gaussian_log_prob(
+    u_raw: torch.Tensor,
+    mu: torch.Tensor,
+    sigma: Union[torch.Tensor, float],
+    rho: float = 0.88,
+    *,
+    is_reset: Optional[Union[torch.Tensor, bool]] = None,
+    prev_e_init: Optional[torch.Tensor] = None,
+    mask: Optional[torch.Tensor] = None,
+    reduce_mv: bool = False,
+) -> torch.Tensor:
+    """Exact unbiased Markovian AR(1) sequence log-prob (differentiates live through `mu[..., t-1, :]`).
+
+    Evaluates each conditional step of the exact AR(1) trajectory log-density:
+        `log p_theta(y_{0:T-1} | s_{0:T-1}) = sum_t log p_theta(y_t | u_{t-1}, s_{t-1}, s_t)`
+    where `y_t = tanh(u_raw_t)` and the previous-step residual is computed LIVE as:
+        `e_prev_live[..., t, :] = u_raw[..., t - 1, :] - mu[..., t - 1, :]`  (for `t >= 1`).
+    Differentiating live through `mu[..., t - 1, :]` includes the exact `-rho * grad_theta mu_{t-1}`
+    transition term, eliminating the `1 / (1 - rho)` (`8.33x` at `rho = 0.88`) constant-shift
+    gradient bias of detached `e_prev`, while remaining 100% causal for per-tick advantages `A_t`
+    (`E[grad log p_t | F_{t-1}] == 0`) and bit-identical to `sample_ar1_exploration_step` at
+    `theta == theta_old`.
+
+    Args:
+        u_raw: `(..., T, M)` sampled pre-tanh actions along time axis `-2` and MV axis `-1`.
+        mu: `(..., T, M)` live policy means `mu_theta(s_t)` (requires grad during PPO update).
+        sigma: `(..., T, M)` (or scalar/broadcastable) policy marginal stds `sigma_theta(s_t)`.
+        rho: AR(1) autocorrelation coefficient in `[0, 1)` (default `0.88`).
+        is_reset: Optional bool/float mask of shape `(..., T)` (or broadcastable prefix) marking
+            boundaries where temporal coupling resets (`e_prev = 0`, marginal std `sigma`).
+            When `prev_e_init is None`, `t == 0` is always treated as a reset boundary.
+        prev_e_init: Optional `(..., M)` (or `(..., 1, M)`) initial residual `e_{-1}` at chunk
+            start `t == 0`. When provided, `t == 0` resets only where `is_reset[..., 0]` is `True`.
+        mask: Optional bool/float active/explored MV mask of shape `(..., T, M)` or `(..., M)`.
+            Masked-out MVs receive `0.0` log-prob and zero out `e_prev_live` on the subsequent step.
+        reduce_mv: If `True`, returns masked mean across the trailing MV axis `(..., T)`.
+
+    Returns:
+        Per-MV `(..., T, M)` or MV-reduced `(..., T)` exact squashed-Gaussian AR(1) log-probs.
+    """
+    if u_raw.ndim < 2:
+        raise ValueError(f"Expected u_raw with ndim >= 2 (..., T, M), got {tuple(u_raw.shape)}")
+    dev = mu.device
+    u_f = u_raw.to(device=dev, dtype=torch.float32)
+    mu_f = mu.to(dtype=torch.float32)
+    if u_f.shape != mu_f.shape:
+        raise ValueError(f"u_raw shape {tuple(u_f.shape)} must match mu shape {tuple(mu_f.shape)}")
+
+    r_chk = float(rho)
+    if not (math.isfinite(r_chk) and 0.0 <= r_chk < 1.0):
+        raise ValueError(f"rho must be in [0, 1), got {rho}")
+
+    t_len = int(u_f.shape[-2])
+    lead_shape = tuple(u_f.shape[:-2])
+    m_dim = int(u_f.shape[-1])
+    if t_len == 0:
+        out_shape = lead_shape + (0,) if reduce_mv else tuple(u_f.shape)
+        return (mu_f.sum() * 0.0).expand(out_shape).clone()
+
+    e_cur = u_f - mu_f
+    if prev_e_init is None:
+        e_prev_0 = torch.zeros(lead_shape + (1, m_dim), device=dev, dtype=torch.float32)
+        rst = torch.zeros(lead_shape + (t_len,), device=dev, dtype=torch.bool)
+        rst[..., 0] = True
+    else:
+        pe = prev_e_init.to(device=dev, dtype=torch.float32)
+        if pe.ndim == u_f.ndim - 1 and int(pe.shape[-1]) == m_dim:
+            pe = pe.unsqueeze(-2)
+        try:
+            e_prev_0 = torch.broadcast_to(pe, lead_shape + (1, m_dim))
+        except RuntimeError as exc:
+            raise ValueError(
+                f"prev_e_init shape {tuple(prev_e_init.shape)} is not broadcastable to {lead_shape + (1, m_dim)}"
+            ) from exc
+        rst = torch.zeros(lead_shape + (t_len,), device=dev, dtype=torch.bool)
+
+    if is_reset is not None:
+        rst_user = _align_prefix_bool_mask(is_reset, tuple(rst.shape), dev, name="is_reset")
+        rst = rst | rst_user
+
+    e_prev_live = torch.cat((e_prev_0, e_cur[..., :-1, :]), dim=-2)
+
+    if mask is not None:
+        m_b = _align_mv_feature_mask(mask, tuple(u_f.shape), dev, name="mask")
+        prev_m0 = torch.zeros(lead_shape + (1, m_dim), device=dev, dtype=torch.bool) if prev_e_init is None else m_b[..., :1, :]
+        prev_m = torch.cat((prev_m0, m_b[..., :-1, :]), dim=-2)
+        e_prev_live = torch.where(prev_m, e_prev_live, torch.zeros_like(e_prev_live))
+
+    return ar1_conditional_gaussian_log_prob(
+        u_f,
+        mu_f,
+        sigma,
+        e_prev_live,
+        rho=rho,
+        is_reset=rst,
+        mask=mask,
+        reduce_mv=reduce_mv,
+    )
 
 
 def sample_ar1_exploration_step(
@@ -501,7 +627,6 @@ def sample_ar1_exploration_step(
         eps_f = torch.randn(shape, device=dev, dtype=torch.float32)
 
     r = float(rho)
-    e_next_stoch = torch.where(rst, sigma_cond * eps_f, r * e_prev_used + sigma_cond * eps_f)
     u_raw_stoch = mu_cond + sigma_cond * eps_f
     if u_clip is not None:
         uc = float(u_clip)
@@ -511,6 +636,9 @@ def sample_ar1_exploration_step(
         mu_det = mu_f.clamp(-uc, uc)
     else:
         mu_det = mu_f
+    # Keep `e_next` bit-identical to the realized residual `u_raw - mu` so sequence PPO updates
+    # via `ar1_sequence_gaussian_log_prob` match rollout `log_prob` to `0.000e+00` at `theta == theta_old`.
+    e_next_stoch = u_raw_stoch - mu_f
 
     if explore_mask is not None:
         exp_m = _align_mv_feature_mask(explore_mask, shape, dev, name="explore_mask")
@@ -549,7 +677,15 @@ def ar1_prev_innovations_from_sequence(
     e_seq: torch.Tensor,
     is_reset: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Shift a rollout innovation sequence `e_seq (..., T, M)` into `(e_prev_seq, reset_seq)` for PPO update."""
+    """Shift a rollout innovation sequence `e_seq (..., T, M)` into `(e_prev_seq, reset_seq)`.
+
+    Warning:
+        Do NOT pass detached rollout residuals from this helper into `ar1_conditional_gaussian_log_prob`
+        for multi-step PPO updates (omitting `-rho * grad_theta mu_{t-1}` biases constant-shift
+        gradients by `1 / (1 - rho)` = `8.33x` at `rho = 0.88`). Use `ar1_sequence_gaussian_log_prob`
+        for sequence PPO updates instead; this helper is retained for diagnostics and backwards
+        compatibility only.
+    """
     if e_seq.ndim < 2:
         raise ValueError(f"Expected e_seq with ndim >= 2 (..., T, M), got {tuple(e_seq.shape)}")
     dev = e_seq.device
@@ -776,6 +912,7 @@ def compute_tail_augmented_rloo_advantages(
     survival_clip: float = 4.0,
     *,
     op_clip: float = 4.0,
+    op_std_floor: float = 0.5,
     adv_clip: Optional[float] = 4.0,
     eps: float = 1e-4,
 ) -> AliveOnlyRLOOOutput:
@@ -804,6 +941,7 @@ def compute_tail_augmented_rloo_advantages(
         survival_weight=survival_weight,
         survival_clip=survival_clip,
         op_clip=op_clip,
+        op_std_floor=op_std_floor,
         adv_clip=adv_clip,
         eps=eps,
     )
@@ -813,7 +951,7 @@ def compute_tail_augmented_rloo_advantages(
             short_out = compute_alive_only_crn_rloo_advantages(
                 active_op_cost, active_alive_pre, active_tripped,
                 gamma=gamma, survival_weight=survival_weight, survival_clip=survival_clip,
-                op_clip=op_clip, adv_clip=adv_clip, eps=eps,
+                op_clip=op_clip, op_std_floor=op_std_floor, adv_clip=adv_clip, eps=eps,
             )
             win_short = short_out.adv[:, :, 0].argmax(dim=1)
             win_full = full_out.adv[:, :, 0].argmax(dim=1)
@@ -838,6 +976,7 @@ __all__ = [
     "CRNRLOOV2Config",
     "ar1_conditional_gaussian_log_prob",
     "ar1_prev_innovations_from_sequence",
+    "ar1_sequence_gaussian_log_prob",
     "compute_alive_only_crn_rloo_advantages",
     "compute_delta_box_anchor_loss",
     "compute_log_std_anchor_loss",

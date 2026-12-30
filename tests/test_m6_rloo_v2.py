@@ -11,6 +11,7 @@ from aio.m6.rloo_v2 import (
     CRNRLOOV2Config,
     ar1_conditional_gaussian_log_prob,
     ar1_prev_innovations_from_sequence,
+    ar1_sequence_gaussian_log_prob,
     compute_alive_only_crn_rloo_advantages,
     compute_delta_box_anchor_loss,
     compute_log_std_anchor_loss,
@@ -197,6 +198,57 @@ class TestAliveOnlyCRNRLOO:
         assert (out.adv[0, 0, :16] > out.adv[0, 1, :16]).all()
         assert (out.adv[0, 1, :16] > out.adv[0, 2, :16]).all()
         assert (out.adv[0, 2, :16] > out.adv[0, 3, :16]).all()
+
+    def test_quiet_plant_op_std_floor_suppresses_chatter_preserves_active_and_survival(self) -> None:
+        gen = torch.Generator().manual_seed(2028)
+        u_dim, g_dim, t_dim = 3, 8, 64
+        op_cost = torch.zeros((u_dim, g_dim, t_dim), dtype=torch.float32)
+        alive_pre = torch.ones((u_dim, g_dim, t_dim), dtype=torch.bool)
+        tripped = torch.zeros((u_dim, g_dim, t_dim), dtype=torch.bool)
+
+        # Unit 0: quiet plant with tiny micro-chatter cost spread (~1e-4/tick -> sd(r_op) ~ 0.005).
+        op_cost[0] = torch.rand((g_dim, t_dim), generator=gen) * 2e-4
+        # Unit 1: active plant with large operational return spread (sd(r_op) >> 0.5).
+        op_cost[1] = 2.0 + torch.linspace(0.0, 4.0, g_dim)[:, None] + torch.rand((g_dim, t_dim), generator=gen) * 0.5
+        # Unit 2: quiet plant where fork 7 trips at tick 20 (tests survival signal untouched by op_std_floor).
+        op_cost[2] = torch.rand((g_dim, t_dim), generator=gen) * 2e-4
+        tripped[2, 7, 20] = True
+        alive_pre[2, 7, 21:] = False
+        op_cost[2, 7, 20:] = 500.0
+
+        out_floored = compute_alive_only_crn_rloo_advantages(op_cost, alive_pre, tripped, op_std_floor=0.5)
+        out_unfloored = compute_alive_only_crn_rloo_advantages(op_cost, alive_pre, tripped, op_std_floor=0.0)
+
+        # Without floor, quiet micro-noise is amplified into spurious +-1.5..2.0 advantages!
+        quiet_max_unfloored = float(out_unfloored.adv_op[0].abs().max().item())
+        quiet_max_floored = float(out_floored.adv_op[0].abs().max().item())
+        assert quiet_max_unfloored > 1.2, f"Expected unfloored quiet spike > 1.2, got {quiet_max_unfloored}"
+        assert quiet_max_floored < 0.02, f"Expected floored quiet adv_op < 0.02, got {quiet_max_floored}"
+        assert quiet_max_unfloored / max(quiet_max_floored, 1e-12) > 80.0
+
+        # Active unit (sd_v >> 0.5 at early/mid ticks; all ticks with sd_v >= 0.5) is bit-identical!
+        active_diff = float((out_floored.adv_op[1, :, :-1] - out_unfloored.adv_op[1, :, :-1]).abs().max().item())
+        assert active_diff == 0.0, f"Active unit adv_op shifted by {active_diff}"
+
+        # Survival advantage on mixed-trip quiet unit is NEVER attenuated by op_std_floor.
+        assert torch.equal(out_floored.adv_surv, out_unfloored.adv_surv)
+        assert (out_floored.adv[2, 7, :21] < -2.0).all()
+
+        # Exact zero-mean E[adv | alive_pre] == 0.0 strictly preserved across all units & ticks.
+        alive_f = alive_pre.float()
+        alive_mean = (out_floored.adv * alive_f).sum(dim=1) / out_floored.n_alive.clamp_min(1).float()
+        assert float(alive_mean.abs().max().item()) < 1e-6
+        assert out_floored.telemetry["max_abs_alive_mean"] < 1e-6
+
+        # Tail-augmented wrapper forwards op_std_floor bit-identically to full-horizon call.
+        out_tail = compute_tail_augmented_rloo_advantages(
+            op_cost[..., :32], alive_pre[..., :32], tripped[..., :32],
+            op_cost[..., 32:], alive_pre[..., 32:], tripped[..., 32:],
+            op_std_floor=0.5,
+        )
+        assert torch.equal(out_tail.adv, out_floored.adv[..., :32])
+        assert torch.equal(out_tail.adv_op, out_floored.adv_op[..., :32])
+        assert float(out_tail.adv_op[0].abs().max().item()) < 0.02
 
 
 # ==============================================================================
@@ -442,6 +494,237 @@ class TestAR1Exploration:
         assert snr_gain > 8.0, f"Expected >8x plant output SNR gain, got {snr_gain:.2f}x"
         assert tv_sq_reduction > 5.0, f"Expected >5x move-TV^2 reduction, got {tv_sq_reduction:.2f}x"
         assert tv_l1_reduction > 2.5, f"Expected >2.5x L1 move-TV reduction, got {tv_l1_reduction:.2f}x"
+
+    def test_sequence_log_prob_bit_exact_parity_chunks_reset_and_live_grad(self) -> None:
+        gen = torch.Generator().manual_seed(7501)
+        u_dim, g_dim, t_len, m_dim = 4, 8, 48, 10
+        rho = 0.88
+
+        mu_seq = torch.randn((u_dim, g_dim, t_len, m_dim), generator=gen) * 0.9
+        # Include an extreme mu near u_clip=6.0 to confirm bit-exact parity even under clipping.
+        mu_seq[0, 0, 5:10, 0] = 5.95
+        sig_seq = 0.08 + 0.08 * torch.rand((u_dim, g_dim, t_len, m_dim), generator=gen)
+        mv_mask = torch.ones((u_dim, g_dim, m_dim), dtype=torch.bool)
+        mv_mask[:, :, 7:] = False
+        exp_mask = sample_subset_mv_explore_mask(mv_mask, max_explore_mvs=4, generator=gen)
+        exp_mask[0, 0, 0] = True  # ensure clipped MV is explored
+
+        rst_seq = torch.zeros((u_dim, g_dim, t_len), dtype=torch.bool)
+        rst_seq[:, :, 0] = True
+        rst_seq[:2, :, 24] = True  # units 0..1 reset at chunk boundary; units 2..3 continue
+
+        e_state = None
+        u_l, e_l, lp_old_l = [], [], []
+        for t in range(t_len):
+            step = sample_ar1_exploration_step(
+                mu_seq[:, :, t, :],
+                sig_seq[:, :, t, :],
+                e_state,
+                rho=rho,
+                is_reset=rst_seq[:, :, t],
+                explore_mask=exp_mask,
+                generator=gen,
+                u_clip=6.0,
+            )
+            e_state = step.e_next
+            u_l.append(step.u_raw)
+            e_l.append(step.e_next)
+            lp_old_l.append(step.log_prob)
+
+        u_raw_seq = torch.stack(u_l, dim=2)
+        e_seq = torch.stack(e_l, dim=2)
+        lp_old_mv = torch.stack(lp_old_l, dim=2)
+        exp_f = exp_mask.unsqueeze(2).float()
+        lp_old_red = (lp_old_mv * exp_f).sum(dim=-1) / exp_f.sum(dim=-1).clamp_min(1.0)
+
+        # 1. Bit-exact 0.000e+00 parity at theta == theta_old (ratio == 1.0 exactly!).
+        lp_seq_mv = ar1_sequence_gaussian_log_prob(
+            u_raw_seq, mu_seq, sig_seq, rho=rho, is_reset=rst_seq, mask=exp_mask, reduce_mv=False
+        )
+        lp_seq_red = ar1_sequence_gaussian_log_prob(
+            u_raw_seq, mu_seq, sig_seq, rho=rho, is_reset=rst_seq, mask=exp_mask, reduce_mv=True
+        )
+        assert float((lp_seq_mv - lp_old_mv).abs().max().item()) == 0.0
+        assert float((lp_seq_red - lp_old_red).abs().max().item()) == 0.0
+        ratio = torch.exp(lp_seq_red - lp_old_red)
+        assert float((ratio - 1.0).abs().max().item()) == 0.0
+
+        # 2. Chunked continuation via prev_e_init matches unchunked sequence bit-for-bit across
+        #    BOTH reset units (units 0..1) and continuing units (units 2..3) at boundary t=24!
+        lp_chunk2 = ar1_sequence_gaussian_log_prob(
+            u_raw_seq[:, :, 24:, :],
+            mu_seq[:, :, 24:, :],
+            sig_seq[:, :, 24:, :],
+            rho=rho,
+            is_reset=rst_seq[:, :, 24:],
+            prev_e_init=e_seq[:, :, 23, :],
+            mask=exp_mask,
+            reduce_mv=False,
+        )
+        assert float((lp_chunk2 - lp_seq_mv[:, :, 24:, :]).abs().max().item()) == 0.0
+
+        # 3. Exact live transition derivative d(lp_t)/d(mu_{t-1}) == -rho * d(lp_t)/d(mu_t) on non-reset ticks,
+        #    and exact 0.0 cross-reset gradient leakage across is_reset[:, :, 24] = True!
+        mu_g = mu_seq.clone().requires_grad_(True)
+        lp_g = ar1_sequence_gaussian_log_prob(
+            u_raw_seq, mu_g, sig_seq, rho=rho, is_reset=rst_seq, mask=exp_mask, reduce_mv=False
+        )
+        (grad_t10,) = torch.autograd.grad(lp_g[:, :, 10, :].sum(), mu_g, retain_graph=True)
+        assert float(grad_t10[:, :, 9, :].abs().max().item()) > 0.0
+        assert float((grad_t10[:, :, 9, :] + rho * grad_t10[:, :, 10, :]).abs().max().item()) < 1e-5
+        assert (grad_t10[:, :, :9, :] == 0.0).all() and (grad_t10[:, :, 11:, :] == 0.0).all()
+
+        # On reset units (0..1), post-reset ticks t >= 24 must send EXACT 0.0 gradient into t < 24.
+        (grad_post,) = torch.autograd.grad(lp_g[:2, :, 24:, :].sum(), mu_g, retain_graph=True)
+        assert (grad_post[:2, :, :24, :] == 0.0).all()
+        # Non-explored MVs always receive exact 0.0 gradient.
+        (grad_all,) = torch.autograd.grad(lp_g.sum(), mu_g)
+        assert (grad_all[(~exp_mask).unsqueeze(2).expand_as(grad_all)] == 0.0).all()
+
+        # 4. Time-varying mask zeros both masked tick and subsequent e_prev_live coupling cleanly.
+        tv_mask = exp_mask.unsqueeze(2).expand_as(u_raw_seq).clone()
+        tv_mask[:, :, 15, :] = False
+        mu_tv = mu_seq.clone().requires_grad_(True)
+        lp_tv = ar1_sequence_gaussian_log_prob(
+            u_raw_seq, mu_tv, sig_seq, rho=rho, is_reset=rst_seq, mask=tv_mask, reduce_mv=False
+        )
+        lp_tv.sum().backward()
+        assert mu_tv.grad is not None and (mu_tv.grad[:, :, 15, :] == 0.0).all()
+
+        # 5. Edge lengths T == 0 and T == 1.
+        lp_t0 = ar1_sequence_gaussian_log_prob(u_raw_seq[:, :, :0, :], mu_seq[:, :, :0, :], sig_seq[:, :, :0, :], rho=rho, reduce_mv=True)
+        assert lp_t0.shape == (u_dim, g_dim, 0)
+        lp_t1 = ar1_sequence_gaussian_log_prob(u_raw_seq[:, :, :1, :], mu_seq[:, :, :1, :], sig_seq[:, :, :1, :], rho=rho, mask=exp_mask, reduce_mv=False)
+        assert float((lp_t1 - lp_old_mv[:, :, :1, :]).abs().max().item()) == 0.0
+
+    def test_sequence_unbiased_constant_shift_gradient_vs_crn_fd_and_detached_8p33x_bias(self) -> None:
+        gen = torch.Generator().manual_seed(20260750)
+        n_mc, t_len, m_dim = 80_000, 16, 1
+        rho = 0.88
+        base_mu = torch.linspace(-0.25, 0.35, t_len, dtype=torch.float32).view(1, t_len, m_dim)
+        time_ramp = torch.linspace(0.0, 1.0, t_len, dtype=torch.float32).view(1, t_len, m_dim)
+        sig_val = 0.12
+        # Antithetic Gaussian draws dramatically reduce Monte Carlo variance while keeping the
+        # exact same marginal N(0, I) distribution at every tick.
+        eps_half = torch.randn((n_mc // 2, t_len, m_dim), generator=gen, dtype=torch.float32)
+        eps_seq = torch.cat((eps_half, -eps_half), dim=0)
+
+        def rollout_sequence(delta_v: float, alpha_v: float, sigma_v: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            mu_s = (base_mu + delta_v + alpha_v * time_ramp).expand(n_mc, t_len, m_dim)
+            e_st = None
+            u_l, e_l, r_l = [], [], []
+            x = torch.zeros((n_mc, m_dim), dtype=torch.float32)
+            for t in range(t_len):
+                st = sample_ar1_exploration_step(
+                    mu_s[:, t, :], sigma_v, e_st, rho=rho, eps=eps_seq[:, t, :], u_clip=None
+                )
+                e_st = st.e_next
+                y_t = st.y
+                # Low-pass plant dynamics so multi-step AR(1) correlation genuinely matters.
+                x = 0.80 * x + 0.20 * y_t
+                r_t = torch.sin(2.0 * x) + 0.6 * y_t - 0.5 * y_t.square()
+                u_l.append(st.u_raw)
+                e_l.append(st.e_next)
+                r_l.append(r_t.squeeze(-1))
+            return torch.stack(u_l, dim=1), torch.stack(e_l, dim=1), torch.stack(r_l, dim=1)
+
+        with torch.no_grad():
+            u_raw_seq, e_seq, r_seq = rollout_sequence(0.0, 0.0, sig_val)
+            r_tot = r_seq.sum(dim=1)
+            r_tot_c = r_tot - r_tot.mean()
+            # Causal per-tick reward-to-go R_t = sum_{s >= t} r_s (gamma = 1.0).
+            r_ctg = torch.flip(torch.cumsum(torch.flip(r_seq, dims=[1]), dim=1), dims=[1])
+            r_ctg_c = r_ctg - r_ctg.mean(dim=0, keepdim=True)
+
+        # 1. Exact algebraic check: detached e_prev inflates constant-shift d(lp_t)/d(delta) by 1/(1-rho) = 8.3333x!
+        delta_p = torch.tensor(0.0, dtype=torch.float32, requires_grad=True)
+        alpha_p = torch.tensor(0.0, dtype=torch.float32, requires_grad=True)
+        sigma_p = torch.tensor(sig_val, dtype=torch.float32, requires_grad=True)
+        mu_live = (base_mu + delta_p + alpha_p * time_ramp).expand(n_mc, t_len, m_dim)
+
+        lp_live = ar1_sequence_gaussian_log_prob(u_raw_seq, mu_live, sigma_p, rho=rho, reduce_mv=True)
+        e_prev_det, rst_det = ar1_prev_innovations_from_sequence(e_seq.detach())
+        lp_det = ar1_conditional_gaussian_log_prob(
+            u_raw_seq, mu_live, sigma_p, e_prev_det, rho=rho, is_reset=rst_det, reduce_mv=True
+        )
+
+        # Per-tick algebraic derivative ratio on non-reset ticks t >= 1.
+        for t_chk in (1, 5, 15):
+            (g_l,) = torch.autograd.grad(lp_live[:64, t_chk].sum(), delta_p, retain_graph=True)
+            (g_d,) = torch.autograd.grad(lp_det[:64, t_chk].sum(), delta_p, retain_graph=True)
+            ratio_bias = float((g_d / g_l).item())
+            expected_bias = 1.0 / (1.0 - rho)  # 8.333333...
+            assert abs(ratio_bias - expected_bias) < 1e-4, f"t={t_chk}: bias={ratio_bias} vs {expected_bias}"
+
+        # 2. Exact score-function gradients (trajectory return AND causal per-tick reward-to-go).
+        g_delta_live, g_alpha_live, g_sig_live = torch.autograd.grad(
+            (r_tot_c * lp_live.sum(dim=1)).mean(), (delta_p, alpha_p, sigma_p), retain_graph=True
+        )
+        (g_delta_ctg,) = torch.autograd.grad((r_ctg_c * lp_live).sum(dim=1).mean(), delta_p, retain_graph=True)
+        (g_delta_det,) = torch.autograd.grad((r_tot_c * lp_det.sum(dim=1)).mean(), delta_p, retain_graph=True)
+        # Zero-score identity E[grad log p_seq] == 0.
+        g_zero_d, g_zero_a = torch.autograd.grad(lp_live.sum(dim=1).mean(), (delta_p, alpha_p))
+        assert abs(float(g_zero_d.item())) < 0.08
+        assert abs(float(g_zero_a.item())) < 0.08
+
+        # 3. Exact CRN central finite differences on the identical eps_seq draws.
+        h = 1e-4
+
+        def eval_j(dv: float, av: float, sv: float) -> float:
+            with torch.no_grad():
+                _, _, rs = rollout_sequence(dv, av, sv)
+                return float(rs.sum(dim=1).double().mean().item())
+
+        g_delta_fd = (eval_j(+h, 0.0, sig_val) - eval_j(-h, 0.0, sig_val)) / (2.0 * h)
+        g_alpha_fd = (eval_j(0.0, +h, sig_val) - eval_j(0.0, -h, sig_val)) / (2.0 * h)
+        g_sig_fd = (eval_j(0.0, 0.0, sig_val + h) - eval_j(0.0, 0.0, sig_val - h)) / (2.0 * h)
+
+        rel_delta = abs(float(g_delta_live.item()) - g_delta_fd) / max(abs(g_delta_fd), 1e-6)
+        rel_ctg = abs(float(g_delta_ctg.item()) - g_delta_fd) / max(abs(g_delta_fd), 1e-6)
+        rel_alpha = abs(float(g_alpha_live.item()) - g_alpha_fd) / max(abs(g_alpha_fd), 1e-6)
+        rel_sig = abs(float(g_sig_live.item()) - g_sig_fd) / max(abs(g_sig_fd), 1e-6)
+
+        assert rel_delta < 0.02, f"Constant-shift live grad mismatch: {g_delta_live.item():.5f} vs FD {g_delta_fd:.5f}"
+        assert rel_ctg < 0.02, f"Causal reward-to-go live grad mismatch: {g_delta_ctg.item():.5f} vs FD {g_delta_fd:.5f}"
+        assert rel_alpha < 0.02, f"Time-varying shift live grad mismatch: {g_alpha_live.item():.5f} vs FD {g_alpha_fd:.5f}"
+        assert rel_sig < 0.02, f"Sigma live grad mismatch: {g_sig_live.item():.5f} vs FD {g_sig_fd:.5f}"
+
+        # Detached e_prev exhibits massive multi-fold inflation (~4.5x over T=16; 8.33x per non-reset tick!).
+        detached_mult = float(g_delta_det.item()) / g_delta_fd
+        assert detached_mult > 4.0, f"Expected massive detached bias >4x, got {detached_mult:.2f}x"
+
+    def test_sequence_epoch2_ppo_shift_ratio_unbiased_vs_detached(self) -> None:
+        gen = torch.Generator().manual_seed(7502)
+        b_dim, t_len, m_dim = 16, 32, 4
+        rho, sigma = 0.88, 0.12
+        mu_old = torch.randn((b_dim, t_len, m_dim), generator=gen) * 0.3
+
+        e_st = None
+        u_l, e_l, lp_l = [], [], []
+        for t in range(t_len):
+            st = sample_ar1_exploration_step(mu_old[:, t, :], sigma, e_st, rho=rho, generator=gen, u_clip=None)
+            e_st = st.e_next
+            u_l.append(st.u_raw)
+            e_l.append(st.e_next)
+            lp_l.append(st.log_prob)
+        u_raw_seq = torch.stack(u_l, dim=1)
+        e_seq = torch.stack(e_l, dim=1)
+        lp_old = torch.stack(lp_l, dim=1)
+
+        # Small constant Epoch-2 policy shift delta = +0.02.
+        delta = 0.02
+        mu_new = mu_old + delta
+        lp_live = ar1_sequence_gaussian_log_prob(u_raw_seq, mu_new, sigma, rho=rho, reduce_mv=False)
+        e_prev_det, rst_det = ar1_prev_innovations_from_sequence(e_seq)
+        lp_det = ar1_conditional_gaussian_log_prob(u_raw_seq, mu_new, sigma, e_prev_det, rho=rho, is_reset=rst_det, reduce_mv=False)
+
+        # Exact expected mean log-ratio KL on non-reset ticks:
+        #   live:     -0.5 * ((1 - rho) * delta)^2 / ((1 - rho^2) * sigma^2) = -0.5 * (1 - rho)/(1 + rho) * (delta/sigma)^2
+        #   detached: -0.5 * delta^2 / ((1 - rho^2) * sigma^2)  --> (1/(1-rho))^2 = 69.44x larger!
+        d_lp_live = float((lp_live[:, 1:, :] - lp_old[:, 1:, :]).abs().mean().item())
+        d_lp_det = float((lp_det[:, 1:, :] - lp_old[:, 1:, :]).abs().mean().item())
+        assert d_lp_det / max(d_lp_live, 1e-12) > 7.5
+        assert d_lp_live < 0.05  # stays cleanly inside PPO clip region!
 
 
 # ==============================================================================
@@ -718,11 +1001,11 @@ class TestEndToEndAndValidation:
         log_std_param = torch.full((u_dim, g_dim, t_bptt, m_dim), -1.8, requires_grad=True)
         mu_anchor = mu_param.detach().clone()
 
-        # Rollout phase (no grad): AR(1) exploration on subset MVs.
+        # Rollout phase (no grad): AR(1) exploration on subset MVs (no e_seq buffer needed!).
         with torch.no_grad():
             sig_old = resolve_rloo_v2_std(log_std_param, std_min=cfg.std_min, std_max=cfg.std_max)
             e_st = None
-            u_l, e_l, lp_l = [], [], []
+            u_l, lp_l = [], []
             for t in range(t_bptt):
                 samp = sample_ar1_exploration_step(
                     mu_param[:, :, t, :], sig_old[:, :, t, :], e_st,
@@ -730,10 +1013,8 @@ class TestEndToEndAndValidation:
                 )
                 e_st = samp.e_next
                 u_l.append(samp.u_raw)
-                e_l.append(samp.e_next)
                 lp_l.append(samp.log_prob)
             u_raw_seq = torch.stack(u_l, dim=2)
-            e_seq = torch.stack(e_l, dim=2)
             exp_f = exp_mask.unsqueeze(2).float()
             lp_old = (torch.stack(lp_l, dim=2) * exp_f).sum(dim=-1) / exp_f.sum(dim=-1).clamp_min(1.0)
 
@@ -751,16 +1032,16 @@ class TestEndToEndAndValidation:
         rloo = compute_tail_augmented_rloo_advantages(
             c_act, al_act, tr_act, c_tail, al_tail, tr_tail,
             gamma=cfg.gamma, survival_weight=cfg.survival_weight, survival_clip=cfg.survival_clip,
+            op_std_floor=cfg.op_std_floor,
         )
 
-        # Update phase: exact PPO ratio == 1.0 + sigma-decoupled delta_box anchor.
-        e_prev_seq, rst_seq = ar1_prev_innovations_from_sequence(e_seq)
+        # Update phase: unbiased live-e_prev AR(1) sequence log-prob (ratio == 1.0 bit-exact!) + delta_box anchor.
         sig_cur = resolve_rloo_v2_std(log_std_param, std_min=cfg.std_min, std_max=cfg.std_max)
-        lp_new = ar1_conditional_gaussian_log_prob(
-            u_raw_seq, mu_param, sig_cur, e_prev_seq, rho=cfg.rho, is_reset=rst_seq, mask=exp_mask, reduce_mv=True
+        lp_new = ar1_sequence_gaussian_log_prob(
+            u_raw_seq, mu_param, sig_cur, rho=cfg.rho, mask=exp_mask, reduce_mv=True
         )
         ratio = torch.exp((lp_new - lp_old).clamp(-10.0, 10.0))
-        assert float((ratio - 1.0).abs().max().item()) < 1e-6
+        assert float((ratio - 1.0).abs().max().item()) == 0.0
 
         l_ppo = -(torch.minimum(ratio * rloo.adv, ratio.clamp(0.8, 1.2) * rloo.adv) * al_act.float()).mean()
         l_anc = compute_delta_box_anchor_loss(
@@ -775,6 +1056,7 @@ class TestEndToEndAndValidation:
         assert float(mu_param.grad.abs().max().item()) > 0.0
 
     def test_config_and_input_validation(self) -> None:
+        assert CRNRLOOV2Config().op_std_floor == 0.5
         with pytest.raises(ValueError):
             CRNRLOOV2Config(rho=1.0)
         with pytest.raises(ValueError):
@@ -782,11 +1064,26 @@ class TestEndToEndAndValidation:
         with pytest.raises(ValueError):
             CRNRLOOV2Config(std_min=0.2, std_max=0.1)
         with pytest.raises(ValueError):
+            CRNRLOOV2Config(op_std_floor=-0.1)
+        with pytest.raises(ValueError):
             CRNRLOOV2Config(group_size=1)
+        with pytest.raises(ValueError):
+            compute_alive_only_crn_rloo_advantages(
+                torch.zeros((1, 2, 4)), torch.ones((1, 2, 4), dtype=torch.bool),
+                torch.zeros((1, 2, 4), dtype=torch.bool), op_std_floor=-0.5,
+            )
         with pytest.raises(ValueError):
             sample_subset_mv_explore_mask(torch.ones((2, 4), dtype=torch.bool), max_explore_mvs=-1)
         with pytest.raises(ValueError):
             ar1_conditional_gaussian_log_prob(torch.zeros(2, 3), torch.zeros(2, 3), 0.1, rho=1.0)
+        with pytest.raises(ValueError):
+            ar1_sequence_gaussian_log_prob(torch.zeros(3), torch.zeros(3), 0.1, rho=0.88)
+        with pytest.raises(ValueError):
+            ar1_sequence_gaussian_log_prob(torch.zeros(2, 4, 3), torch.zeros(2, 4, 3), 0.1, rho=1.0)
+        with pytest.raises(ValueError):
+            ar1_sequence_gaussian_log_prob(
+                torch.zeros(2, 4, 3), torch.zeros(2, 4, 3), 0.1, rho=0.88, prev_e_init=torch.zeros(2, 2, 3)
+            )
         with pytest.raises(ValueError):
             compute_delta_box_anchor_loss(torch.zeros(2, 3), torch.zeros(2, 3), torch.ones(2, 3), torch.ones(2), anchor_beta=0.0)
         # Empty tensor graceful no-op.
