@@ -431,6 +431,15 @@ _BENCH_V2_SEED_AUDIT: dict[str, Any] = verify_bench_v2_seed_disjointness()
 # ==============================================================================
 # Unified 0-100 Scoring, Deterministic Digest & Controller Loading
 # ==============================================================================
+def worst_10pct_raw_recovery(raw_scores: Sequence[float] | np.ndarray) -> float:
+    """Mean of the worst `max(1, ceil(0.10 * n))` untruncated per-unit raw recovery scores (before clamping)."""
+    s = np.sort(np.asarray(raw_scores, dtype=np.float64).reshape(-1))
+    if s.size == 0:
+        raise ValueError("raw_scores must be non-empty")
+    k = max(1, int(math.ceil(0.10 * s.size)))
+    return float(np.mean(s[:k]))
+
+
 def score_per_unit_v2(
     losses: Sequence[float] | np.ndarray,
     hold_losses: Sequence[float] | np.ndarray,
@@ -445,9 +454,13 @@ def score_per_unit_v2(
     tf = compute_tau_floor(h_arr, o_arr) if tau_floor is None else max(float(tau_floor), 1e-9)
     raw_s, shaped_s, _ = per_unit_recovery(c_arr, h_arr, o_arr, tau_floor=tf)
     bounded_s = np.clip(shaped_s, BENCH_V2_SCORE_MIN, BENCH_V2_SCORE_MAX)
+    score_exact = float(np.mean(bounded_s))
     return {
-        "bench_score": round(float(np.mean(bounded_s)), 4),
+        "bench_score": round(score_exact, 4),
+        "bench_score_exact": score_exact,
+        "mean_raw_loss": round(float(np.mean(c_arr)), 6),
         "worst10": round(float(worst_k_mean(raw_s, 0.1)), 4),
+        "worst_10pct_raw_recovery": round(float(worst_10pct_raw_recovery(raw_s)), 4),
         "tau_floor": round(float(tf), 6),
         "per_unit_score": [round(float(x), 4) for x in bounded_s.tolist()],
         "per_unit_raw_score": [round(float(x), 4) for x in raw_s.tolist()],
@@ -982,12 +995,15 @@ def _assemble_siso_report(
         c_vals = [float(x) for x in c_losses]
         sc_full = score_per_unit_v2(c_vals, h_losses, o_losses, tau_floor=tau_ref)
         per_unit_sc: list[Optional[float]] = list(sc_full["per_unit_score"])
+        per_unit_raw_sc: list[Optional[float]] = list(sc_full["per_unit_raw_score"])
         bench_score: Optional[float] = sc_full["bench_score"]
         worst10: Optional[float] = sc_full["worst10"]
+        worst_10pct_raw: Optional[float] = sc_full["worst_10pct_raw_recovery"]
         safe_pct: Optional[float] = round(100.0 * float(np.mean([1.0 if s else 0.0 for s in c_safes])), 2)
         mean_loss: Optional[float] = round(float(np.mean(c_vals)), 6)
     else:
         per_unit_sc = [None] * n_tot
+        per_unit_raw_sc = [None] * n_tot
         valid_k = [i for i in known_idx if c_losses[i] is not None]
         k_sc = score_per_unit_v2(
             [float(c_losses[i]) for i in valid_k],
@@ -997,8 +1013,10 @@ def _assemble_siso_report(
         )
         for pos, idx in enumerate(valid_k):
             per_unit_sc[idx] = k_sc["per_unit_score"][pos]
+            per_unit_raw_sc[idx] = k_sc["per_unit_raw_score"][pos]
         bench_score = None
         worst10 = None
+        worst_10pct_raw = None
         safe_pct = None
         mean_loss = None
 
@@ -1046,18 +1064,23 @@ def _assemble_siso_report(
         "tau_floor": round(float(tau_ref), 6),
         "bench_score": bench_score,
         "worst10": worst10,
+        "worst_10pct_raw_recovery": worst_10pct_raw,
         "safe_pct": safe_pct,
         "mean_loss": mean_loss,
+        "mean_raw_loss": mean_loss,
         "known_model_7cat": {
             "n_units": len(valid_k_all),
             "bench_score": known_7cat_sc["bench_score"],
+            "worst_10pct_raw_recovery": known_7cat_sc["worst_10pct_raw_recovery"],
             "safe_pct": known_7cat_safe,
             "mean_loss": round(float(np.mean(k_c_all)), 6),
+            "mean_raw_loss": round(float(np.mean(k_c_all)), 6),
         },
         "hold_losses": [round(x, 6) for x in h_losses],
         "oracle_losses": [round(x, 6) for x in o_losses],
         "per_unit_loss": [None if x is None else round(float(x), 6) for x in c_losses],
         "per_unit_score": per_unit_sc,
+        "per_unit_raw_score": per_unit_raw_sc,
         "per_unit_safe": list(c_safes),
         "categories": cats_out,
         "elapsed_s": round(float(elapsed_s), 3),
@@ -1433,14 +1456,17 @@ def _assemble_wired_report(
         "tau_floor": sc["tau_floor"],
         "bench_score": sc["bench_score"],
         "worst10": sc["worst10"],
+        "worst_10pct_raw_recovery": sc["worst_10pct_raw_recovery"],
         "safe_pct": c_res["safe_pct"],
         "mean_loss": round(float(np.mean(c_res["losses"])), 6),
+        "mean_raw_loss": round(float(np.mean(c_res["losses"])), 6),
         "physical_metrics": c_res["physical_metrics"],
         "strata": strata_out,
         "hold_losses": [round(x, 6) for x in h_losses],
         "oracle_losses": [round(x, 6) for x in o_losses],
         "per_unit_loss": [round(x, 6) for x in c_res["losses"]],
         "per_unit_score": sc["per_unit_score"],
+        "per_unit_raw_score": sc["per_unit_raw_score"],
         "per_unit_safe": c_res["safe"],
         "elapsed_s": round(float(elapsed_s), 3),
     }
@@ -1718,6 +1744,7 @@ def _assemble_scale_report(
     case_losses_48: list[Optional[float]] = []
     case_losses_48_raw: list[Optional[float]] = []
     case_scores_48: list[Optional[float]] = []
+    case_raw_scores_48: list[Optional[float]] = []
     case_deltas: list[Optional[float]] = []
     case_amps: list[Optional[float]] = []
     case_cos: list[Optional[float]] = []
@@ -1744,6 +1771,7 @@ def _assemble_scale_report(
                 case_losses_48.append(None)
                 case_losses_48_raw.append(None)
                 case_scores_48.append(None)
+                case_raw_scores_48.append(None)
                 case_deltas.append(None)
                 case_amps.append(None)
                 case_cos.append(None)
@@ -1782,6 +1810,7 @@ def _assemble_scale_report(
             case_losses_48.append(round(r48["loop0_losses"][ti], 6))
             case_losses_48_raw.append(float(r48["loop0_losses"][ti]))
             case_scores_48.append(sc48["per_unit_score"][ti])
+            case_raw_scores_48.append(sc48["per_unit_raw_score"][ti])
             case_deltas.append(round(deltas_r[ti], 4))
             case_amps.append(round(amps_r[ti], 4))
             case_cos.append(round(cos_r[ti], 4))
@@ -1794,6 +1823,7 @@ def _assemble_scale_report(
         sc_all = score_per_unit_v2([float(x) for x in case_losses_48_raw], hold_12, oracle_12, tau_floor=tau_ref_n48)
         bench_score: Optional[float] = sc_all["bench_score"]
         worst10: Optional[float] = sc_all["worst10"]
+        worst_10pct_raw_sc: Optional[float] = sc_all["worst_10pct_raw_recovery"]
         safe_pct: Optional[float] = round(100.0 * float(np.mean([1.0 if s else 0.0 for s in case_all_safe])), 2)
         loop0_safe_pct: Optional[float] = round(100.0 * float(np.mean([1.0 if s else 0.0 for s in case_loop0_safe])), 2)
         comp_safe_pct: Optional[float] = round(float(np.mean([float(x) for x in case_comp_safe])), 2)
@@ -1802,7 +1832,7 @@ def _assemble_scale_report(
         amp_all: Optional[float] = round(float(np.mean([float(x) for x in case_amps])), 4)
         cos_all: Optional[float] = round(float(np.mean([float(x) for x in case_cos])), 4)
     else:
-        bench_score = worst10 = safe_pct = loop0_safe_pct = comp_safe_pct = mean_loss = None
+        bench_score = worst10 = worst_10pct_raw_sc = safe_pct = loop0_safe_pct = comp_safe_pct = mean_loss = None
         delta_all = amp_all = cos_all = None
 
     return {
@@ -1820,10 +1850,12 @@ def _assemble_scale_report(
         "tau_floor_n1": round(float(tau_ref_n1), 6),
         "bench_score": bench_score,
         "worst10": worst10,
+        "worst_10pct_raw_recovery": worst_10pct_raw_sc,
         "safe_pct": safe_pct,
         "loop0_safe_pct": loop0_safe_pct,
         "companions_safe_pct": comp_safe_pct,
         "mean_loss": mean_loss,
+        "mean_raw_loss": mean_loss,
         "physical_metrics": {
             "delta_1_to_48": delta_all,
             "amp_ratio_48_vs_1": amp_all,
@@ -1849,6 +1881,7 @@ def _assemble_scale_report(
         "oracle_losses": [round(x, 6) for x in oracle_12],
         "per_unit_loss": case_losses_48,
         "per_unit_score": case_scores_48,
+        "per_unit_raw_score": case_raw_scores_48,
         "per_unit_safe": case_all_safe,
         "elapsed_s": round(float(elapsed_s), 3),
     }
@@ -2371,8 +2404,10 @@ def _assemble_inv_adapt_report(
         "tau_floor": sc_20["tau_floor"],
         "bench_score": sc_20["bench_score"],
         "worst10": sc_20["worst10"],
+        "worst_10pct_raw_recovery": sc_20["worst_10pct_raw_recovery"],
         "safe_pct": round(100.0 * float(np.mean([1.0 if s else 0.0 for s in ctl_20_safes])), 2),
         "mean_loss": round(float(np.mean(ctl_20_losses)), 6),
+        "mean_raw_loss": round(float(np.mean(ctl_20_losses)), 6),
         "probe_a_score": round(float(np.mean(sc_20["per_unit_score"][:pb_offset])), 4),
         "probe_b_score": round(float(np.mean(sc_20["per_unit_score"][pb_offset:])), 4),
         "physical_metrics": {
@@ -2387,6 +2422,7 @@ def _assemble_inv_adapt_report(
         "oracle_losses": [round(float(x), 6) for x in oracle_20],
         "per_unit_loss": [round(x, 6) for x in ctl_20_losses],
         "per_unit_score": sc_20["per_unit_score"],
+        "per_unit_raw_score": sc_20["per_unit_raw_score"],
         "per_unit_safe": ctl_20_safes,
         "elapsed_s": round(float(elapsed_s), 3),
     }
@@ -2571,14 +2607,30 @@ def build_bench_v2_composite_summary(
             "n_units": v1["n_units"],
             "steps": v1["steps"],
             "score": None if c_sc is None else round(float(c_sc), 2),
+            "mean_raw_loss": None,
+            "worst_10pct_raw_recovery": None,
             "safe_pct": None if c_sf is None else round(float(c_sf), 2),
             "static_mpc_score": v1["static_mpc_score"],
+            "static_mpc_mean_raw_loss": None,
+            "static_mpc_worst_10pct_raw_recovery": None,
             "static_mpc_safe_pct": v1["static_mpc_safe_pct"],
         }
 
     for tname in V2_NEW_TRACKS:
         tr = v2_new_tracks.get(tname)
         m_tr = (mpc_v2_tracks or {}).get(tname)
+        tr_mean_j = (
+            tr.get("mean_raw_loss", tr.get("mean_loss")) if tr is not None else None
+        )
+        tr_w10 = (
+            tr.get("worst_10pct_raw_recovery", tr.get("worst10")) if tr is not None else None
+        )
+        m_mean_j = (
+            m_tr.get("mean_raw_loss", m_tr.get("mean_loss")) if m_tr is not None else None
+        )
+        m_w10 = (
+            m_tr.get("worst_10pct_raw_recovery", m_tr.get("worst10")) if m_tr is not None else None
+        )
         tracks_11[tname] = {
             "track": tname,
             "label": V2_TRACK_LABELS[tname],
@@ -2586,10 +2638,14 @@ def build_bench_v2_composite_summary(
             "n_units": (tr.get("n_units") or tr.get("n_cases")) if tr is not None else None,
             "steps": tr.get("steps") if tr is not None else None,
             "score": (None if tr.get("bench_score") is None else round(float(tr["bench_score"]), 2)) if tr is not None else None,
+            "mean_raw_loss": None if tr_mean_j is None else round(float(tr_mean_j), 6),
+            "worst_10pct_raw_recovery": None if tr_w10 is None else round(float(tr_w10), 4),
             "safe_pct": (None if tr.get("safe_pct") is None else round(float(tr["safe_pct"]), 2)) if tr is not None else None,
             "static_mpc_score": (
                 None if (m_tr is None or m_tr.get("bench_score") is None) else round(float(m_tr["bench_score"]), 2)
             ),
+            "static_mpc_mean_raw_loss": None if m_mean_j is None else round(float(m_mean_j), 6),
+            "static_mpc_worst_10pct_raw_recovery": None if m_w10 is None else round(float(m_w10), 4),
             "static_mpc_safe_pct": (
                 None if (m_tr is None or m_tr.get("safe_pct") is None) else round(float(m_tr["safe_pct"]), 2)
             ),
@@ -2663,9 +2719,22 @@ def run_bench_v2(
             ctl, mode=mode, device=device, refs_track=refs_tracks.get(tname)
         )
 
-    mpc_v2_ref: dict[str, Mapping[str, Any]] = {}
+    mpc_v2_ref: dict[str, dict[str, Any]] = {}
     if isinstance(refs, Mapping) and isinstance(refs.get("static_mpc_tracks"), Mapping):
-        mpc_v2_ref = dict(refs["static_mpc_tracks"])
+        for mk, mv in refs["static_mpc_tracks"].items():
+            entry_m = dict(mv)
+            ref_tr = refs_tracks.get(mk)
+            if isinstance(ref_tr, Mapping):
+                m_losses = ref_tr.get("static_mpc_losses")
+                if isinstance(m_losses, Sequence) and m_losses and all(x is not None for x in m_losses):
+                    m_vals = [float(x) for x in m_losses]
+                    entry_m.setdefault("mean_raw_loss", round(float(np.mean(m_vals)), 6))
+                    h_l = ref_tr.get("hold_losses")
+                    o_l = ref_tr.get("oracle_losses")
+                    if isinstance(h_l, Sequence) and isinstance(o_l, Sequence) and len(h_l) == len(m_vals) == len(o_l):
+                        sc_m = score_per_unit_v2(m_vals, h_l, o_l, tau_floor=ref_tr.get("tau_floor"))
+                        entry_m.setdefault("worst_10pct_raw_recovery", sc_m["worst_10pct_raw_recovery"])
+            mpc_v2_ref[mk] = entry_m
 
     v1_scores_arg: Optional[dict[str, Optional[float]]] = None
     v1_safes_arg: Optional[dict[str, Optional[float]]] = None
@@ -2965,35 +3034,494 @@ def build_locked_bench_v2_refs(
     return payload
 
 
-def format_bench_v2_summary(doc: Mapping[str, Any]) -> str:
-    """Format a crisp human-readable 11-track AIOGym Bench v2 table."""
-    comp = doc.get("composite_11_track") or {}
-    tracks_11 = comp.get("tracks") or {}
-    ctl_name = comp.get("controller") or (doc.get("controller") or {}).get("name", "candidate")
+def _is_score_vs_j_divergent(
+    score_a: Optional[float],
+    score_b: Optional[float],
+    mean_j_a: Optional[float],
+    mean_j_b: Optional[float],
+    *,
+    eps: float = 1e-9,
+) -> tuple[bool, str]:
+    """Flag when official 0-100 score (higher is better) and mean raw loss J (lower is better) disagree."""
+    if score_a is None or score_b is None or mean_j_a is None or mean_j_b is None:
+        return False, ""
+    ds = float(score_b) - float(score_a)
+    dj = float(mean_j_b) - float(mean_j_a)
+    tol = float(eps)
+    if ds > tol and dj > tol:
+        return True, "SCORE_UP_J_WORSE"
+    if ds < -tol and dj < -tol:
+        return True, "SCORE_DOWN_J_BETTER"
+    return False, ""
 
-    def _fmt(v: Any, suffix: str = "") -> str:
+
+def summarize_track_report(
+    losses: Sequence[Optional[float]] | np.ndarray,
+    hold_losses: Sequence[float] | np.ndarray,
+    oracle_losses: Sequence[float] | np.ndarray,
+    *,
+    safe: Optional[Sequence[Optional[bool]]] = None,
+    tau_floor: Optional[float] = None,
+    track: str = "",
+    controller: str = "",
+) -> dict[str, Any]:
+    """Summarize one track with official 0-100 score, raw mean J, worst-10% raw recovery, and safety (Issue #731).
+
+    Preserves the exact locked per-unit `0-100` scoring formula while exposing untruncated
+    `worst_10pct_raw_recovery` (mean of the worst `max(1, ceil(0.10 * n))` raw recovery scores
+    before clamping) and `mean_raw_loss` side by side.
+    """
+    raw_losses = list(losses)
+    h_full = [float(x) for x in hold_losses]
+    o_full = [float(x) for x in oracle_losses]
+    n_total = len(h_full)
+    if len(raw_losses) != n_total or len(o_full) != n_total or n_total == 0:
+        raise ValueError(
+            f"Mismatched or empty track vectors: len(losses)={len(raw_losses)}, "
+            f"len(hold)={n_total}, len(oracle)={len(o_full)}"
+        )
+    if safe is not None and len(safe) != n_total:
+        raise ValueError(f"Mismatched safe vector length: {len(safe)} vs {n_total}")
+
+    valid_idx = [i for i, v in enumerate(raw_losses) if v is not None]
+    tf = compute_tau_floor(h_full, o_full) if tau_floor is None else max(float(tau_floor), 1e-9)
+    if not valid_idx:
+        return {
+            "track": str(track),
+            "controller": str(controller),
+            "n_units": 0,
+            "n_units_total": n_total,
+            "is_subset": True,
+            "bench_score": None,
+            "mean_raw_loss": None,
+            "mean_loss": None,
+            "worst_10pct_raw_recovery": None,
+            "worst_10pct_k": 0,
+            "worst10": None,
+            "safe_pct": None,
+            "n_fail_or_trip": None,
+            "tau_floor": round(float(tf), 6),
+            "per_unit_loss": [None] * n_total,
+            "per_unit_score": [None] * n_total,
+            "per_unit_raw_score": [None] * n_total,
+        }
+
+    c_v = np.asarray([float(raw_losses[i]) for i in valid_idx], dtype=np.float64)
+    h_v = np.asarray([h_full[i] for i in valid_idx], dtype=np.float64)
+    o_v = np.asarray([o_full[i] for i in valid_idx], dtype=np.float64)
+    raw_s, shaped_s, _ = per_unit_recovery(c_v, h_v, o_v, tau_floor=tf)
+    bounded_s = np.clip(shaped_s, BENCH_V2_SCORE_MIN, BENCH_V2_SCORE_MAX)
+
+    score_exact = float(np.mean(bounded_s))
+    mean_j_exact = float(np.mean(c_v))
+    w10_ceil = worst_10pct_raw_recovery(raw_s)
+    w10_k = max(1, int(math.ceil(0.10 * raw_s.size)))
+    w10_h5 = worst_k_mean(raw_s, 0.1)
+
+    safe_pct: Optional[float] = None
+    n_fail_trip: Optional[int] = None
+    if safe is not None:
+        s_v = [bool(safe[i]) for i in valid_idx if safe[i] is not None]
+        if len(s_v) == len(valid_idx):
+            safe_pct = round(100.0 * float(np.mean([1.0 if s else 0.0 for s in s_v])), 2)
+            n_fail_trip = int(sum(0 if s else 1 for s in s_v))
+
+    per_u_loss: list[Optional[float]] = [None] * n_total
+    per_u_score: list[Optional[float]] = [None] * n_total
+    per_u_raw: list[Optional[float]] = [None] * n_total
+    for pos, idx in enumerate(valid_idx):
+        per_u_loss[idx] = round(float(c_v[pos]), 6)
+        per_u_score[idx] = round(float(bounded_s[pos]), 6)
+        per_u_raw[idx] = round(float(raw_s[pos]), 6)
+
+    return {
+        "track": str(track),
+        "controller": str(controller),
+        "n_units": len(valid_idx),
+        "n_units_total": n_total,
+        "is_subset": len(valid_idx) < n_total,
+        "bench_score": round(score_exact, 6),
+        "mean_raw_loss": round(mean_j_exact, 6),
+        "mean_loss": round(mean_j_exact, 6),
+        "worst_10pct_raw_recovery": round(w10_ceil, 6),
+        "worst_10pct_k": w10_k,
+        "worst10": round(w10_h5, 6),
+        "safe_pct": safe_pct,
+        "n_fail_or_trip": n_fail_trip,
+        "tau_floor": round(float(tf), 6),
+        "per_unit_loss": per_u_loss,
+        "per_unit_score": per_u_score,
+        "per_unit_raw_score": per_u_raw,
+    }
+
+
+def compare_track_controllers(
+    losses_a: Sequence[Optional[float]] | np.ndarray,
+    losses_b: Sequence[Optional[float]] | np.ndarray,
+    hold_losses: Sequence[float] | np.ndarray,
+    oracle_losses: Sequence[float] | np.ndarray,
+    *,
+    safe_a: Optional[Sequence[Optional[bool]]] = None,
+    safe_b: Optional[Sequence[Optional[bool]]] = None,
+    tau_floor: Optional[float] = None,
+    track: str = "",
+    controller_a: str = "A",
+    controller_b: str = "B",
+    tie_tol: float = 1e-9,
+    divergence_eps: float = 1e-9,
+) -> dict[str, Any]:
+    """Side-by-side Issue #731 comparison of controller B vs baseline A on identical locked units.
+
+    Reports official per-unit `0-100` score, `mean_raw_loss` (J), `worst_10pct_raw_recovery`
+    (worst `ceil(10%)` untruncated raw recovery), safety/fail counts, per-unit `wins/losses/ties`,
+    and explicitly flags `score_vs_j_divergent: bool` whenever `score_B > score_A` while
+    `mean_J_B > mean_J_A` (or vice versa).
+    """
+    la = list(losses_a)
+    lb = list(losses_b)
+    h_full = [float(x) for x in hold_losses]
+    o_full = [float(x) for x in oracle_losses]
+    n_total = len(h_full)
+    if not (len(la) == len(lb) == n_total and n_total > 0):
+        raise ValueError(
+            f"Mismatched or empty comparison vectors: len(a)={len(la)}, len(b)={len(lb)}, "
+            f"len(hold)={n_total}, len(oracle)={len(o_full)}"
+        )
+    if safe_a is not None and len(safe_a) != n_total:
+        raise ValueError(f"Mismatched safe_a length: {len(safe_a)} vs {n_total}")
+    if safe_b is not None and len(safe_b) != n_total:
+        raise ValueError(f"Mismatched safe_b length: {len(safe_b)} vs {n_total}")
+
+    tf = compute_tau_floor(h_full, o_full) if tau_floor is None else max(float(tau_floor), 1e-9)
+    common_idx = [i for i in range(n_total) if la[i] is not None and lb[i] is not None]
+    if not common_idx:
+        return {
+            "track": str(track),
+            "controller_a": str(controller_a),
+            "controller_b": str(controller_b),
+            "comparable": False,
+            "n_units": 0,
+            "n_units_total": n_total,
+            "is_subset": True,
+            "tau_floor": round(float(tf), 6),
+            "score_a": None,
+            "score_b": None,
+            "delta_score": None,
+            "mean_raw_loss_a": None,
+            "mean_raw_loss_b": None,
+            "delta_mean_raw_loss": None,
+            "worst_10pct_raw_recovery_a": None,
+            "worst_10pct_raw_recovery_b": None,
+            "delta_worst_10pct_raw_recovery": None,
+            "safe_pct_a": None,
+            "safe_pct_b": None,
+            "delta_safe_pct": None,
+            "n_fail_or_trip_a": None,
+            "n_fail_or_trip_b": None,
+            "wins": 0,
+            "losses": 0,
+            "ties": 0,
+            "score_vs_j_divergent": False,
+            "divergence_note": "",
+        }
+
+    ca = np.asarray([float(la[i]) for i in common_idx], dtype=np.float64)
+    cb = np.asarray([float(lb[i]) for i in common_idx], dtype=np.float64)
+    hc = np.asarray([h_full[i] for i in common_idx], dtype=np.float64)
+    oc = np.asarray([o_full[i] for i in common_idx], dtype=np.float64)
+    sa_sub = [safe_a[i] for i in common_idx] if safe_a is not None else None
+    sb_sub = [safe_b[i] for i in common_idx] if safe_b is not None else None
+
+    sum_a = summarize_track_report(
+        ca, hc, oc, safe=sa_sub, tau_floor=tf, track=track, controller=controller_a
+    )
+    sum_b = summarize_track_report(
+        cb, hc, oc, safe=sb_sub, tau_floor=tf, track=track, controller=controller_b
+    )
+
+    raw_a, shaped_a, _ = per_unit_recovery(ca, hc, oc, tau_floor=tf)
+    raw_b, shaped_b, _ = per_unit_recovery(cb, hc, oc, tau_floor=tf)
+    sc_a_exact = float(np.mean(np.clip(shaped_a, BENCH_V2_SCORE_MIN, BENCH_V2_SCORE_MAX)))
+    sc_b_exact = float(np.mean(np.clip(shaped_b, BENCH_V2_SCORE_MIN, BENCH_V2_SCORE_MAX)))
+    mj_a_exact = float(np.mean(ca))
+    mj_b_exact = float(np.mean(cb))
+    w10_a_exact = worst_10pct_raw_recovery(raw_a)
+    w10_b_exact = worst_10pct_raw_recovery(raw_b)
+
+    # Head-to-head per-unit wins/losses/ties (B relative to A on exact unit loss J: lower is better)
+    diff_u = cb - ca
+    wins = int(np.sum(diff_u < -float(tie_tol)))
+    losses_cnt = int(np.sum(diff_u > float(tie_tol)))
+    ties = int(len(common_idx) - wins - losses_cnt)
+
+    divergent, div_note = _is_score_vs_j_divergent(
+        sc_a_exact, sc_b_exact, mj_a_exact, mj_b_exact, eps=divergence_eps
+    )
+    delta_safe = (
+        round(float(sum_b["safe_pct"]) - float(sum_a["safe_pct"]), 2)
+        if (sum_a["safe_pct"] is not None and sum_b["safe_pct"] is not None)
+        else None
+    )
+
+    return {
+        "track": str(track),
+        "controller_a": str(controller_a),
+        "controller_b": str(controller_b),
+        "comparable": True,
+        "n_units": len(common_idx),
+        "n_units_total": n_total,
+        "is_subset": len(common_idx) < n_total,
+        "tau_floor": round(float(tf), 6),
+        "score_a": round(sc_a_exact, 6),
+        "score_b": round(sc_b_exact, 6),
+        "delta_score": round(sc_b_exact - sc_a_exact, 6),
+        "mean_raw_loss_a": round(mj_a_exact, 6),
+        "mean_raw_loss_b": round(mj_b_exact, 6),
+        "delta_mean_raw_loss": round(mj_b_exact - mj_a_exact, 6),
+        "worst_10pct_raw_recovery_a": round(w10_a_exact, 6),
+        "worst_10pct_raw_recovery_b": round(w10_b_exact, 6),
+        "delta_worst_10pct_raw_recovery": round(w10_b_exact - w10_a_exact, 6),
+        "safe_pct_a": sum_a["safe_pct"],
+        "safe_pct_b": sum_b["safe_pct"],
+        "delta_safe_pct": delta_safe,
+        "n_fail_or_trip_a": sum_a["n_fail_or_trip"],
+        "n_fail_or_trip_b": sum_b["n_fail_or_trip"],
+        "wins": wins,
+        "losses": losses_cnt,
+        "ties": ties,
+        "score_vs_j_divergent": divergent,
+        "divergence_note": div_note,
+        "summary_a": sum_a,
+        "summary_b": sum_b,
+    }
+
+
+def compare_bench_v2_reports(
+    report_a: Mapping[str, Any],
+    report_b: Mapping[str, Any],
+    *,
+    name_a: Optional[str] = None,
+    name_b: Optional[str] = None,
+    tie_tol: float = 1e-9,
+    divergence_eps: float = 1e-9,
+) -> dict[str, Any]:
+    """Compare two `run_bench_v2` reports track-by-track with Issue #731 score-vs-J divergence audit."""
+    ctl_a = str(name_a or (report_a.get("controller") or {}).get("name") or report_a.get("mode") or "A")
+    ctl_b = str(name_b or (report_b.get("controller") or {}).get("name") or report_b.get("mode") or "B")
+    tracks_a = report_a.get("tracks") or {}
+    tracks_b = report_b.get("tracks") or {}
+
+    ordered_names = [t for t in V2_ALL_11_TRACKS if t in tracks_a and t in tracks_b]
+    for t in tracks_a:
+        if t in tracks_b and t not in ordered_names:
+            ordered_names.append(t)
+
+    per_track: dict[str, dict[str, Any]] = {}
+    divergent_tracks: list[str] = []
+    for tname in ordered_names:
+        ta = tracks_a[tname]
+        tb = tracks_b[tname]
+        h_l = ta.get("hold_losses") or tb.get("hold_losses")
+        o_l = ta.get("oracle_losses") or tb.get("oracle_losses")
+        la = ta.get("per_unit_loss")
+        lb = tb.get("per_unit_loss")
+        if (
+            isinstance(h_l, Sequence)
+            and isinstance(o_l, Sequence)
+            and isinstance(la, Sequence)
+            and isinstance(lb, Sequence)
+            and len(h_l) == len(o_l) == len(la) == len(lb) > 0
+        ):
+            cmp_t = compare_track_controllers(
+                la,
+                lb,
+                h_l,
+                o_l,
+                safe_a=ta.get("per_unit_safe"),
+                safe_b=tb.get("per_unit_safe"),
+                tau_floor=ta.get("tau_floor", tb.get("tau_floor")),
+                track=tname,
+                controller_a=ctl_a,
+                controller_b=ctl_b,
+                tie_tol=tie_tol,
+                divergence_eps=divergence_eps,
+            )
+        else:
+            sc_a = ta.get("bench_score")
+            sc_b = tb.get("bench_score")
+            mj_a = ta.get("mean_raw_loss", ta.get("mean_loss"))
+            mj_b = tb.get("mean_raw_loss", tb.get("mean_loss"))
+            w10_a = ta.get("worst_10pct_raw_recovery", ta.get("worst10"))
+            w10_b = tb.get("worst_10pct_raw_recovery", tb.get("worst10"))
+            sf_a = ta.get("safe_pct")
+            sf_b = tb.get("safe_pct")
+            div, note = _is_score_vs_j_divergent(sc_a, sc_b, mj_a, mj_b, eps=divergence_eps)
+            cmp_t = {
+                "track": tname,
+                "controller_a": ctl_a,
+                "controller_b": ctl_b,
+                "comparable": (sc_a is not None and sc_b is not None) or (mj_a is not None and mj_b is not None),
+                "n_units": ta.get("n_units") or ta.get("n_cases") or 0,
+                "n_units_total": ta.get("n_units") or ta.get("n_cases") or 0,
+                "is_subset": False,
+                "tau_floor": ta.get("tau_floor"),
+                "score_a": None if sc_a is None else round(float(sc_a), 6),
+                "score_b": None if sc_b is None else round(float(sc_b), 6),
+                "delta_score": (round(float(sc_b) - float(sc_a), 6) if (sc_a is not None and sc_b is not None) else None),
+                "mean_raw_loss_a": None if mj_a is None else round(float(mj_a), 6),
+                "mean_raw_loss_b": None if mj_b is None else round(float(mj_b), 6),
+                "delta_mean_raw_loss": (round(float(mj_b) - float(mj_a), 6) if (mj_a is not None and mj_b is not None) else None),
+                "worst_10pct_raw_recovery_a": None if w10_a is None else round(float(w10_a), 6),
+                "worst_10pct_raw_recovery_b": None if w10_b is None else round(float(w10_b), 6),
+                "delta_worst_10pct_raw_recovery": (
+                    round(float(w10_b) - float(w10_a), 6) if (w10_a is not None and w10_b is not None) else None
+                ),
+                "safe_pct_a": sf_a,
+                "safe_pct_b": sf_b,
+                "delta_safe_pct": (round(float(sf_b) - float(sf_a), 2) if (sf_a is not None and sf_b is not None) else None),
+                "n_fail_or_trip_a": None,
+                "n_fail_or_trip_b": None,
+                "wins": None,
+                "losses": None,
+                "ties": None,
+                "score_vs_j_divergent": div,
+                "divergence_note": note,
+            }
+        per_track[tname] = cmp_t
+        if cmp_t["score_vs_j_divergent"]:
+            divergent_tracks.append(tname)
+
+    return {
+        "controller_a": ctl_a,
+        "controller_b": ctl_b,
+        "tracks": per_track,
+        "any_score_vs_j_divergent": bool(divergent_tracks),
+        "divergent_tracks": divergent_tracks,
+    }
+
+
+def format_bench_v2_comparison(comparison: Mapping[str, Any]) -> str:
+    """Render a side-by-side Issue #731 A-vs-B track audit table highlighting score-vs-J divergence."""
+    ctl_a = str(comparison.get("controller_a", "A"))
+    ctl_b = str(comparison.get("controller_b", "B"))
+    tracks = comparison.get("tracks") or {}
+
+    def _f(v: Any, prec: int = 2, signed: bool = False, suffix: str = "") -> str:
         if v is None:
             return "—"
         fv = float(v)
-        if abs(fv) < 5e-4:
+        if abs(fv) < 5e-7:
             fv = 0.0
-        return f"{fv:.2f}{suffix}"
+        fmt = f"{fv:+.{prec}f}" if signed else f"{fv:.{prec}f}"
+        return f"{fmt}{suffix}"
+
+    lines = [
+        f"=== AIOGym Bench v2 Side-by-Side Audit (#731) | A={ctl_a} vs B={ctl_b} ===",
+        (
+            f"{'Track':<24} {'N':>4} {'ScoreA':>8} {'ScoreB':>8} {'dScore':>8} "
+            f"{'MeanJ_A':>9} {'MeanJ_B':>9} {'dMeanJ':>9} {'W10%_A':>8} {'W10%_B':>8} "
+            f"{'SafeA/B':>13} {'W/L/T':>10} {'Audit':<18}"
+        ),
+        "-" * 145,
+    ]
+    for tname, row in tracks.items():
+        n_s = str(row.get("n_units") if row.get("n_units") is not None else "—")
+        if row.get("is_subset") and row.get("n_units_total"):
+            n_s = f"{row['n_units']}/{row['n_units_total']}"
+        sf_a = _f(row.get("safe_pct_a"), 1, suffix="%") if row.get("safe_pct_a") is not None else "—"
+        sf_b = _f(row.get("safe_pct_b"), 1, suffix="%") if row.get("safe_pct_b") is not None else "—"
+        w, lo, ti = row.get("wins"), row.get("losses"), row.get("ties")
+        wlt = f"{w}/{lo}/{ti}" if (w is not None and lo is not None and ti is not None) else "—"
+        flag = f"SCORE!=J({row.get('divergence_note') or 'DIV'})" if row.get("score_vs_j_divergent") else "ok"
+        lines.append(
+            f"{str(tname):<24} {n_s:>4} "
+            f"{_f(row.get('score_a'), 2):>8} {_f(row.get('score_b'), 2):>8} {_f(row.get('delta_score'), 2, signed=True):>8} "
+            f"{_f(row.get('mean_raw_loss_a'), 4):>9} {_f(row.get('mean_raw_loss_b'), 4):>9} "
+            f"{_f(row.get('delta_mean_raw_loss'), 4, signed=True):>9} "
+            f"{_f(row.get('worst_10pct_raw_recovery_a'), 2):>8} {_f(row.get('worst_10pct_raw_recovery_b'), 2):>8} "
+            f"{f'{sf_a}/{sf_b}':>13} {wlt:>10} {flag:<18}"
+        )
+    lines.append("-" * 145)
+    div_tracks = list(comparison.get("divergent_tracks") or [])
+    if div_tracks:
+        lines.append(f"WARNING [score_vs_j_divergent=True]: score and mean raw J disagree on {', '.join(div_tracks)}")
+    else:
+        lines.append("Audit: score_vs_j_divergent=False across all compared tracks.")
+    return "\n".join(lines) + "\n"
+
+
+def format_bench_v2_summary(doc: Mapping[str, Any]) -> str:
+    """Format a crisp human-readable 11-track AIOGym Bench v2 table with Issue #731 raw-J & worst-10% audit."""
+    comp = doc.get("composite_11_track") or {}
+    tracks_11 = comp.get("tracks") or {}
+    raw_tracks = doc.get("tracks") or {}
+    ctl_name = comp.get("controller") or (doc.get("controller") or {}).get("name", "candidate")
+
+    def _fmt(v: Any, prec: int = 2, suffix: str = "") -> str:
+        if v is None:
+            return "—"
+        fv = float(v)
+        if abs(fv) < 5e-7:
+            fv = 0.0
+        return f"{fv:.{prec}f}{suffix}"
 
     lines = [
         f"=== AIOGym Bench v2 (11-Track Unified 0-100 Ruler) | controller={ctl_name} ===",
-        f"{'Track':<26} {'Era':<12} {'N':>4} {'Score':>8} {'MPC':>8} {'Safe%':>8} {'MPC Safe':>9}",
-        "-" * 82,
+        (
+            f"{'Track':<28} {'Era':<6} {'N':>4} {'Score':>8} {'MeanJ':>9} {'W10%Rec':>9} {'Safe%':>8} "
+            f"{'MPC':>8} {'MPC J':>9} {'MPC Safe':>9} {'Audit':<10}"
+        ),
+        "-" * 119,
     ]
+    divergent_vs_mpc: list[str] = []
     for tname in V2_ALL_11_TRACKS:
         row = tracks_11.get(tname) or {}
+        tr_doc = raw_tracks.get(tname) if isinstance(raw_tracks, Mapping) else None
         era = "v1" if str(row.get("era", "")).startswith("v1") else "v2"
         n_str = str(row.get("n_units") or "—")
+
+        mean_j = row.get("mean_raw_loss")
+        w10_rec = row.get("worst_10pct_raw_recovery")
+        mpc_j = row.get("static_mpc_mean_raw_loss")
+        if isinstance(tr_doc, Mapping):
+            if mean_j is None:
+                mean_j = tr_doc.get("mean_raw_loss", tr_doc.get("mean_loss"))
+            if mean_j is None:
+                om_l = tr_doc.get("omniplan_losses")
+                if isinstance(om_l, Sequence) and om_l and all(x is not None for x in om_l):
+                    mean_j = round(float(np.mean([float(x) for x in om_l])), 6)
+            if w10_rec is None:
+                w10_rec = tr_doc.get("worst_10pct_raw_recovery", tr_doc.get("worst10"))
+            if w10_rec is None:
+                om_l = tr_doc.get("omniplan_losses")
+                h_l, o_l = tr_doc.get("hold_losses"), tr_doc.get("oracle_losses")
+                if (
+                    isinstance(om_l, Sequence)
+                    and isinstance(h_l, Sequence)
+                    and isinstance(o_l, Sequence)
+                    and len(om_l) == len(h_l) == len(o_l) > 0
+                    and all(x is not None for x in om_l)
+                ):
+                    w10_rec = score_per_unit_v2(
+                        [float(x) for x in om_l], h_l, o_l, tau_floor=tr_doc.get("tau_floor")
+                    )["worst_10pct_raw_recovery"]
+            if mpc_j is None:
+                mp_l = tr_doc.get("static_mpc_losses")
+                if isinstance(mp_l, Sequence) and mp_l and all(x is not None for x in mp_l):
+                    mpc_j = round(float(np.mean([float(x) for x in mp_l])), 6)
+
+        div, _ = _is_score_vs_j_divergent(row.get("static_mpc_score"), row.get("score"), mpc_j, mean_j)
+        if div:
+            divergent_vs_mpc.append(tname)
+        audit_tag = "SCORE!=J" if div else ("ok" if (mean_j is not None and mpc_j is not None) else "—")
+
         lines.append(
-            f"{str(row.get('label', tname)):<26} {era:<12} {n_str:>4} "
-            f"{_fmt(row.get('score')):>8} {_fmt(row.get('static_mpc_score')):>8} "
-            f"{_fmt(row.get('safe_pct'), '%'):>8} {_fmt(row.get('static_mpc_safe_pct'), '%'):>9}"
+            f"{str(row.get('label', tname)):<28} {era:<6} {n_str:>4} "
+            f"{_fmt(row.get('score')):>8} {_fmt(mean_j, 4):>9} {_fmt(w10_rec):>9} {_fmt(row.get('safe_pct'), suffix='%'):>8} "
+            f"{_fmt(row.get('static_mpc_score')):>8} {_fmt(mpc_j, 4):>9} "
+            f"{_fmt(row.get('static_mpc_safe_pct'), suffix='%'):>9} {audit_tag:<10}"
         )
-    lines.append("-" * 82)
+    lines.append("-" * 119)
     lines.append(f"v1_core_6_mean           : {_fmt(comp.get('v1_core_6_mean'))} (MPC: {_fmt(comp.get('v1_core_6_mpc_mean'))})")
     lines.append(f"v2_new_5_mean            : {_fmt(comp.get('v2_new_5_mean'))}")
     lines.append(f"v2_overall_11_mean       : {_fmt(comp.get('v2_overall_11_mean'))}")
@@ -3001,6 +3529,8 @@ def format_bench_v2_summary(doc: Mapping[str, Any]) -> str:
         f"mpc_comparable_mean ({comp.get('mpc_comparable_count', 0)}t): "
         f"AIO={_fmt(comp.get('aio_on_mpc_comparable_mean'))} vs MPC={_fmt(comp.get('mpc_comparable_mean'))}"
     )
+    if divergent_vs_mpc:
+        lines.append(f"score_vs_j_divergent     : {', '.join(divergent_vs_mpc)} (candidate vs Static-MPC)")
     return "\n".join(lines) + "\n"
 
 
@@ -3028,18 +3558,23 @@ __all__ = [
     "build_siso_1x1_units",
     "build_wired_cascade_12x5_batch",
     "collect_all_bench_v2_seeds",
+    "compare_bench_v2_reports",
+    "compare_track_controllers",
     "compute_track_batch_sha256",
     "compute_wired_track_batch_sha256",
     "evaluate_invariance_adaptation_v2",
     "evaluate_scale_invariance_n48",
     "evaluate_siso_1x1",
     "evaluate_wired_cascade_12x5",
+    "format_bench_v2_comparison",
     "format_bench_v2_summary",
     "load_bench_v2_controller",
     "load_bench_v2_refs",
     "resolve_device",
     "run_bench_v2",
     "score_per_unit_v2",
+    "summarize_track_report",
     "track_batch_digest_version",
     "verify_bench_v2_seed_disjointness",
+    "worst_10pct_raw_recovery",
 ]

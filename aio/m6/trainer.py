@@ -57,7 +57,13 @@ from aio.m6.privileged import (
     cat_priv_states, compute_gae_advantages, compute_rma_latent_align_loss,
     extract_m6_priv_step_features, load_priv_teacher_checkpoint, select_priv_state,
 )
-from aio.m6.dual_rollout import compute_dual_outcomes_and_weights, pack_dual_trajectory, stack_dual_frames
+from aio.m6.dual_rollout import (
+    compute_dual_outcomes_and_weights,
+    compute_dual_pub_flip_telemetry,
+    compute_public_target_step_cost,
+    pack_dual_trajectory,
+    stack_dual_frames,
+)
 from aio.m6.paired_recovery import (
     PairedForkSnapshot, capture_paired_fork_snapshot, choose_paired_fork_plan, collect_paired_recovery_traj,
     select_obs_tracker,
@@ -1589,12 +1595,14 @@ class M6Trainer:
         n_mask = (torch.rand((t_ctrl, B, M), generator=gen) < float(cfg.exec_noise_prob)).to(dev) if use_noise else None
         n_val = (torch.randn((t_ctrl, B, M), generator=gen) * float(cfg.exec_noise_std)).to(dev) if use_noise else None
         dual_forked = False
+        dual_pub_has_rst = False
         stu_rows_sim: Optional[torch.Tensor] = None
         orc_idx_sim: Optional[torch.Tensor] = None
         dual_trip_s = torch.zeros(B_dual, device=dev, dtype=torch.bool)
         dual_trip_t = torch.zeros(B_dual, device=dev, dtype=torch.bool)
 
         ora_l, fut_l, auth_l, alive_l, clean_l, ucap_l, cost_l, evt_l = [], [], [], [], [], [], [], []
+        cost_pub_l: list[torch.Tensor] = []
         orc_tr_l: list[torch.Tensor] = []
         aux_tr_l: list[torch.Tensor] = []
         aux_buf: dict[str, list[torch.Tensor]] = {k: [] for k in ("keff", "dead_norm", "sprof", "is_rhp", "is_frozen", "err_true", "in_flight_eff", "dist_eff", "is_stuck")}
@@ -1647,6 +1655,7 @@ class M6Trainer:
                     aux_oracle.reset(batch)
                 dual_trip_s = (state.fail | state.tripped).to(device=dev, dtype=torch.bool)[0::2]
                 dual_trip_t = dual_trip_s.clone()
+                dual_pub_has_rst = ("rst" in batch.c) and bool((batch.c["rst"] > 0).any().item())
                 dual_forked = True
             if do_pair and t_i == pair_t_fork and pair_rng is not None:
                 if dual_forked:
@@ -2063,6 +2072,8 @@ class M6Trainer:
             if dual_forked:
                 dual_trip_s = dual_trip_s | (~alive_pre[0::2]) | evt[0::2]
                 dual_trip_t = dual_trip_t | (~alive_pre[1::2]) | evt[1::2]
+                if dual_pub_has_rst:
+                    cost_pub_l.append(compute_public_target_step_cost(batch, out_t, k_sim, dev, extra_dead=~alive_pre))
             else:
                 roll_trip = roll_trip | evt
             cost_l.append(ct)
@@ -2085,7 +2096,22 @@ class M6Trainer:
                 self_anchor=float(cfg.phase1_dual_self_anchor), dagger_mult=float(cfg.phase1_dual_dagger_mult),
                 use_omni=(need_omni_ctl and dual_forked),
             )
-            dual_telemetry = sel.telemetry
+            if dual_forked and dual_pub_has_rst and len(cost_pub_l) > 0:
+                cp_post = torch.stack(cost_pub_l, dim=1)
+                pub_flip_tel = compute_dual_pub_flip_telemetry(
+                    costs_stu, costs_tea, cp_post[0::2], cp_post[1::2],
+                    dual_trip_s, dual_trip_t,
+                    has_rst_u=(batch_orig.c["rst"] > 0).any(dim=-1).to(device=dev, dtype=torch.bool),
+                    w_min=float(cfg.phase1_dual_w_min), w_max=float(cfg.phase1_dual_w_max),
+                )
+            else:
+                pub_flip_tel = {
+                    "dual_pub_rst_units": 0,
+                    "dual_pub_flip_rate": 0.0,
+                    "dual_pub_flip_hiw_n": 0,
+                    "dual_pub_flip_hiw_rate": 0.0,
+                }
+            dual_telemetry = {**sel.telemetry, **pub_flip_tel}
             ora_all = stack_dual_frames(ora_l, B_dual)
             auth_all = stack_dual_frames(auth_l, B_dual)
             alive_c = stack_dual_frames(alive_l, B_dual)
@@ -2333,7 +2359,7 @@ class M6Trainer:
                 if dual else traj
             )
             del batch, state, st_handoff, pol_st, obs_tr, priv_obs_tr, oracle, omni_wcl_oracle, aux_oracle, teacher_ctl
-            del seq_buf, ora_l, fut_l, auth_l, alive_l, clean_l, ucap_l, cost_l, evt_l, aux_buf, rma_buf, costs, evt_t
+            del seq_buf, ora_l, fut_l, auth_l, alive_l, clean_l, ucap_l, cost_l, cost_pub_l, evt_l, aux_buf, rma_buf, costs, evt_t
             del ora_all, auth_all, act_mask, mm_full, alive_c, t_stu_buf, stu_clip_l
             pair_traj, pair_st = collect_paired_recovery_traj(
                 policy=self.policy, m6_cfg=self.m6_cfg, batch_A=batch_A_pair, snap=pair_snap,
@@ -3789,8 +3815,10 @@ class M6Trainer:
                         for _dk in (
                             "dual_op_stu", "dual_op_tea", "dual_tea_win_rate", "dual_stu_win_rate", "dual_tie_rate",
                             "dual_mean_regret", "dual_mean_unit_w", "dual_trip_stu", "dual_trip_tea", "dual_b_out",
+                            "dual_pub_rst_units", "dual_pub_flip_rate", "dual_pub_flip_hiw_n", "dual_pub_flip_hiw_rate",
                         ):
-                            row[_dk] = cs[_dk]
+                            if _dk in cs:
+                                row[_dk] = cs[_dk]
                     pz_s = f"{us['pi_over_z']:.3f}" if us["pi_over_z"] is not None else "n/a"
                     sa_s = f"{us['sign_agree']:.3f}" if us["sign_agree"] is not None else "n/a"
                     ax_s = f"{us['aux_sign_acc']:.3f}" if us["aux_sign_acc"] is not None else "n/a"
@@ -3808,10 +3836,22 @@ class M6Trainer:
                         if us.get("loss_pair_diff") is not None
                         else ""
                     )
+                    pub_flip_s = (
+                        f" pub_flip={cs['dual_pub_flip_rate']:.2f}"
+                        f"(rst={cs['dual_pub_rst_units']}"
+                        + (
+                            f",hiw={cs['dual_pub_flip_hiw_rate']:.2f}/{cs['dual_pub_flip_hiw_n']}"
+                            if int(cs.get("dual_pub_flip_hiw_n", 0)) > 0
+                            else ""
+                        )
+                        + ")"
+                        if int(cs.get("dual_pub_rst_units", 0)) > 0
+                        else ""
+                    )
                     dual_s = (
                         f" dual(stu={cs['dual_op_stu']:.2f}/tea={cs['dual_op_tea']:.2f} "
                         f"tw={cs['dual_tea_win_rate']:.2f} sw={cs['dual_stu_win_rate']:.2f} "
-                        f"w={cs['dual_mean_unit_w']:.2f} b={cs['dual_b_out']})"
+                        f"w={cs['dual_mean_unit_w']:.2f} b={cs['dual_b_out']}{pub_flip_s})"
                         if cs.get("dual_b_out") is not None
                         else ""
                     )

@@ -12,6 +12,9 @@ from typing import Any, Mapping, Optional, Sequence, Union
 
 import torch
 
+from hflash.core.linear_kernel import HUBER, huber
+from hflash.core.types import L_FAIL, ProcessBatch, StepOut
+
 _SEQ_KEYS: tuple[str, ...] = ("cv_feat", "mv_feat", "pair_prior", "cv_mask", "mv_mask", "s_sign", "dual_mv")
 
 
@@ -220,9 +223,153 @@ def pack_dual_trajectory(
     return traj
 
 
+@torch.no_grad()
+def compute_public_target_step_cost(
+    batch: ProcessBatch,
+    out_step: StepOut,
+    k_sim: int,
+    dev: torch.device,
+    *,
+    extra_dead: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Counterfactual single-step Huber loss replacing ONLY `rst`-row `rref` with delayed public `ref`.
+
+    Uses the exact same `(batch, out_step)` trajectory, `_reference` delay (`out_step.err`, `out_step.alo`,
+    `out_step.ahi`), zone violation (`out_step.viol`), move cost (`out_step.move`), and `L_FAIL` death
+    latch as `hflash.core.linear_kernel.step_linear`, treating `rst` rows identically to normal tracked
+    rows (`erc -> err`, `huber_d -> HUBER + max(-alo, ahi)`). Strictly read-only diagnostic helper.
+    """
+    sim_dev = out_step.loss.device
+    phys_dtype = out_step.loss.dtype
+    c = batch.c
+    ev = (
+        out_step.fail.to(device=dev, dtype=torch.bool)
+        | out_step.trip.to(device=dev, dtype=torch.bool)
+        | (~torch.isfinite(out_step.loss.to(device=dev)))
+    )
+    if "rst" not in c:
+        rl = out_step.loss.to(device=dev, dtype=torch.float32)
+        bad = ev if extra_dead is None else (ev | extra_dead.to(device=dev, dtype=torch.bool))
+        return torch.where(
+            bad,
+            torch.full_like(rl, float(L_FAIL)),
+            rl.nan_to_num(float(L_FAIL), float(L_FAIL), 0.0).clamp(0.0, float(L_FAIL)),
+        )
+
+    rst = c["rst"].to(device=sim_dev) > 0
+    has_rst_u = rst.any(dim=-1)
+    if not bool(has_rst_u.any().item()):
+        rl = out_step.loss.to(device=dev, dtype=torch.float32)
+        bad = ev if extra_dead is None else (ev | extra_dead.to(device=dev, dtype=torch.bool))
+        return torch.where(
+            bad,
+            torch.full_like(rl, float(L_FAIL)),
+            rl.nan_to_num(float(L_FAIL), float(L_FAIL), 0.0).clamp(0.0, float(L_FAIL)),
+        )
+
+    seg = batch.seg_at(int(k_sim))
+    cvw = batch.task(seg)["cvw"].to(device=sim_dev, dtype=phys_dtype)
+    n_row = (c["trk"] + c["zon"]).to(device=sim_dev, dtype=phys_dtype).sum(dim=-1).clamp_min(1.0)
+    alo = out_step.alo.to(device=sim_dev, dtype=phys_dtype)
+    ahi = out_step.ahi.to(device=sim_dev, dtype=phys_dtype)
+    err = out_step.err.to(device=sim_dev, dtype=phys_dtype)
+    viol = out_step.viol.to(device=sim_dev, dtype=phys_dtype)
+    move = out_step.move.to(device=sim_dev, dtype=phys_dtype)
+
+    huber_d_pub = HUBER + torch.maximum(-alo, ahi)
+    raw_loss_pub = ((cvw * huber(err, huber_d_pub)).sum(dim=-1) + 10.0 * huber(viol).sum(dim=-1)) / n_row + move
+    rl_pub = torch.where(has_rst_u, raw_loss_pub, out_step.loss).to(device=dev, dtype=torch.float32)
+    ev_pub = ev | (~torch.isfinite(rl_pub))
+    bad = ev_pub if extra_dead is None else (ev_pub | extra_dead.to(device=dev, dtype=torch.bool))
+    return torch.where(
+        bad,
+        torch.full_like(rl_pub, float(L_FAIL)),
+        rl_pub.nan_to_num(float(L_FAIL), float(L_FAIL), 0.0).clamp(0.0, float(L_FAIL)),
+    )
+
+
+@torch.no_grad()
+def compute_dual_pub_flip_telemetry(
+    costs_stu: torch.Tensor,
+    costs_tea: torch.Tensor,
+    costs_pub_stu: torch.Tensor,
+    costs_pub_tea: torch.Tensor,
+    trip_stu: torch.Tensor,
+    trip_tea: torch.Tensor,
+    has_rst_u: torch.Tensor,
+    *,
+    w_min: float = 0.15,
+    w_max: float = 3.0,
+    eps_j: float = 0.05,
+    tie_eps: float = 1e-6,
+    hiw_thresh: float = 1.0,
+) -> dict[str, Any]:
+    """Read-only #591 diagnostic: winner flip rate on both-safe `rst` units under `rref -> ref` swap."""
+    if costs_stu.ndim != 2 or costs_tea.shape != costs_stu.shape:
+        raise ValueError(
+            f"Expected matching 2D official cost shapes, got {tuple(costs_stu.shape)} vs {tuple(costs_tea.shape)}"
+        )
+    if costs_pub_stu.shape != costs_stu.shape or costs_pub_tea.shape != costs_stu.shape:
+        raise ValueError(
+            f"Expected public cost shapes {tuple(costs_stu.shape)}, got "
+            f"{tuple(costs_pub_stu.shape)} and {tuple(costs_pub_tea.shape)}"
+        )
+    b_dual = int(costs_stu.shape[0])
+    if trip_stu.shape != (b_dual,) or trip_tea.shape != (b_dual,) or has_rst_u.shape != (b_dual,):
+        raise ValueError(
+            f"Expected 1D unit masks of shape ({b_dual},), got "
+            f"trip_stu={tuple(trip_stu.shape)}, trip_tea={tuple(trip_tea.shape)}, has_rst_u={tuple(has_rst_u.shape)}"
+        )
+    if b_dual == 0 or int(costs_stu.shape[1]) == 0:
+        return {
+            "dual_pub_rst_units": 0,
+            "dual_pub_flip_rate": 0.0,
+            "dual_pub_flip_hiw_n": 0,
+            "dual_pub_flip_hiw_rate": 0.0,
+        }
+
+    dev = costs_stu.device
+    j_stu = costs_stu.float().mean(dim=1)
+    j_tea = costs_tea.float().mean(dim=1)
+    j_pub_stu = costs_pub_stu.to(device=dev, dtype=torch.float32).mean(dim=1)
+    j_pub_tea = costs_pub_tea.to(device=dev, dtype=torch.float32).mean(dim=1)
+
+    both_safe = (~trip_stu.to(device=dev, dtype=torch.bool)) & (~trip_tea.to(device=dev, dtype=torch.bool))
+    eligible = both_safe & has_rst_u.to(device=dev, dtype=torch.bool)
+    n_rst = int(eligible.sum().item())
+    if n_rst == 0:
+        return {
+            "dual_pub_rst_units": 0,
+            "dual_pub_flip_rate": 0.0,
+            "dual_pub_flip_hiw_n": 0,
+            "dual_pub_flip_hiw_rate": 0.0,
+        }
+
+    diff_off = j_stu - j_tea
+    diff_pub = j_pub_stu - j_pub_tea
+    non_tie = (diff_off.abs() >= float(tie_eps)) & (diff_pub.abs() >= float(tie_eps))
+    flipped = eligible & non_tie & ((diff_off > 0.0) != (diff_pub > 0.0))
+
+    denom = torch.maximum(torch.maximum(j_stu, j_tea), torch.full_like(j_stu, float(eps_j)))
+    delta_rel = ((j_stu - j_tea) / denom).clamp(-1.0, 1.0)
+    tea_win_u = both_safe & (delta_rel > 0.0)
+    w_tea_win = float(w_min) + (float(w_max) - float(w_min)) * delta_rel.clamp_min(0.0)
+    hiw_u = eligible & tea_win_u & (w_tea_win > float(hiw_thresh))
+    n_hiw = int(hiw_u.sum().item())
+
+    return {
+        "dual_pub_rst_units": n_rst,
+        "dual_pub_flip_rate": float(flipped.sum().item()) / float(n_rst),
+        "dual_pub_flip_hiw_n": n_hiw,
+        "dual_pub_flip_hiw_rate": (float((flipped & hiw_u).sum().item()) / float(n_hiw)) if n_hiw > 0 else 0.0,
+    }
+
+
 __all__ = [
     "DualRolloutSelection",
     "compute_dual_outcomes_and_weights",
+    "compute_dual_pub_flip_telemetry",
+    "compute_public_target_step_cost",
     "pack_dual_trajectory",
     "stack_dual_frames",
 ]
