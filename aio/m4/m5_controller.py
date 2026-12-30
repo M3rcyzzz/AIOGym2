@@ -357,7 +357,11 @@ def compute_public_write_auth_and_clip(
         -1.0, 1.0
     )
     a_auth = a_work * write_auth_mask.to(work_dtype)
-    raw_delta = a_auth * mv_slew
+    # Actions `a in [-1, 1]` are expressed in nominal slew (`mv_slew_nom` / `step_eng`) units matching
+    # `hflash` (`linear_kernel.py` & `wiring.py`): convert to physical delta via `slew_scale` (`mv_slew_nom`)
+    # BEFORE clamping by physical box bounds `[mv_lo, mv_hi]` and physical slew `±mv_slew`, so interior
+    # narrow-box / gauge-scaled moves execute at exact 1.000x magnitude without `(mv_slew / mv_slew_nom)` shrinkage.
+    raw_delta = a_auth * slew_scale
     if use_wp:
         up_avail = torch.minimum((mv_hi - mv_pos).clamp_min(0.0), mv_slew)
         dn_avail = torch.minimum((mv_pos - mv_lo).clamp_min(0.0), mv_slew)
