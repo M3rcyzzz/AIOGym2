@@ -13,6 +13,7 @@ a temporary name, then a rename), so the page shows it without a new release; a 
 new release.
 """
 import argparse, json, math, os, re, shlex, shutil, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -3958,6 +3959,41 @@ def _dedupe_runs(runs):
     return [best[k][1] for k in order]
 
 
+def _resolve_colab_sessions(colab_raw, *, keep_h, now, colab_timeout, cache, colab_discover_fn=None):
+    resolved_sessions = []  # list of (session_name, hw_hint)
+    seen_s = set()
+    for tok in colab_raw:
+        if tok.lower() == 'auto':
+            disc_fn = colab_discover_fn or discover_colab_sessions
+            try:
+                found = disc_fn(timeout=min(15.0, float(colab_timeout))) or ()
+            except Exception:
+                found = ()
+            for entry in found:
+                if isinstance(entry, dict):
+                    sname = str(entry.get('name') or '').strip()
+                    hw_hint = entry.get('hardware') or None
+                else:
+                    sname = str(entry).strip()
+                    hw_hint = None
+                if sname and sname not in seen_s:
+                    seen_s.add(sname)
+                    resolved_sessions.append((sname, hw_hint))
+            # If auto-discovery returned nothing, recover any recent cached Colab sessions as stale candidates.
+            if not resolved_sessions and isinstance(cache, dict):
+                for ck, cv in cache.items():
+                    if ck.startswith('colab:') and isinstance(cv, dict) and now - (cv.get('updated') or 0) <= keep_h * 3600:
+                        sname = ck[len('colab:'):]
+                        if sname and sname not in seen_s:
+                            seen_s.add(sname)
+                            resolved_sessions.append((sname, None))
+        else:
+            if tok not in seen_s:
+                seen_s.add(tok)
+                resolved_sessions.append((tok, None))
+    return resolved_sessions
+
+
 def collect(
     keep_h=24.,
     now=None,
@@ -3999,133 +4035,148 @@ def collect(
     cpath = cache_path if cache_path is not None else (ROOT/'.worker-status-cache.json')
     cache = _load_worker_cache(cpath) if (worker_list or colab_raw) else None
 
-    worker_meta = None
-    if worker_list:
-        poller = poll_fn or poll_worker
-        worker_meta = {}
-        for host in worker_list:
-            try:
-                wruns = [r for r in poller(host, keep_h=keep_h, now=now, timeout=worker_timeout) if not _is_privileged_teacher_run(r)]
-                runs.extend(wruns)
-                cache[host] = dict(updated=round(now), runs=wruns)
-                worker_meta[host] = dict(ok=True, stale=False, updated=round(now), runs=len(wruns))
-            except Exception as e:
-                cached = cache.get(host) or {}
-                stale_runs = []
-                if now - (cached.get('updated') or 0) <= keep_h * 3600:
-                    stale_runs = [
-                        dict(r, stale=(r.get('state') != 'done'))
-                        for r in (cached.get('runs') or ())
-                        if not _is_privileged_teacher_run(r)
-                    ]
-                for copy in stale_runs:
-                    if copy.get('state') == 'running':
-                        copy['state'] = 'quiet'
-                runs.extend(stale_runs)
-                worker_meta[host] = dict(
-                    ok=False, stale=True, updated=cached.get('updated'),
-                    runs=len(stale_runs), error=type(e).__name__,
-                )
-
-    colab_meta = None
-    if colab_raw:
-        colab_meta = {}
-        resolved_sessions = []  # list of (session_name, hw_hint)
-        seen_s = set()
-        for tok in colab_raw:
-            if tok.lower() == 'auto':
-                disc_fn = colab_discover_fn or discover_colab_sessions
-                try:
-                    found = disc_fn(timeout=min(15.0, float(colab_timeout))) or ()
-                except Exception:
-                    found = ()
-                for entry in found:
-                    if isinstance(entry, dict):
-                        sname = str(entry.get('name') or '').strip()
-                        hw_hint = entry.get('hardware') or None
-                    else:
-                        sname = str(entry).strip()
-                        hw_hint = None
-                    if sname and sname not in seen_s:
-                        seen_s.add(sname)
-                        resolved_sessions.append((sname, hw_hint))
-                # If auto-discovery returned nothing, recover any recent cached Colab sessions as stale candidates.
-                if not resolved_sessions and isinstance(cache, dict):
-                    for ck, cv in cache.items():
-                        if ck.startswith('colab:') and isinstance(cv, dict) and now - (cv.get('updated') or 0) <= keep_h * 3600:
-                            sname = ck[len('colab:'):]
-                            if sname and sname not in seen_s:
-                                seen_s.add(sname)
-                                resolved_sessions.append((sname, None))
-            else:
-                if tok not in seen_s:
-                    seen_s.add(tok)
-                    resolved_sessions.append((tok, None))
-
-        c_poller = colab_poll_fn or poll_colab_session
-        for sname, hw_hint in resolved_sessions:
-            ckey = f'colab:{sname}'
-            try:
-                cruns = [
-                    r for r in c_poller(sname, keep_h=keep_h, now=now, timeout=colab_timeout, hw_hint=hw_hint)
-                    if not _is_privileged_teacher_run(r)
-                ]
-                runs.extend(cruns)
-                cache[ckey] = dict(updated=round(now), runs=cruns)
-                colab_meta[sname] = dict(ok=True, stale=False, updated=round(now), runs=len(cruns))
-            except Exception as e:
-                cached = cache.get(ckey) or {}
-                stale_runs = []
-                if now - (cached.get('updated') or 0) <= keep_h * 3600:
-                    stale_runs = [
-                        dict(r, stale=(r.get('state') != 'done'))
-                        for r in (cached.get('runs') or ())
-                        if not _is_privileged_teacher_run(r)
-                    ]
-                for copy in stale_runs:
-                    if copy.get('state') == 'running':
-                        copy['state'] = 'quiet'
-                runs.extend(stale_runs)
-                colab_meta[sname] = dict(
-                    ok=False, stale=True, updated=cached.get('updated'),
-                    runs=len(stale_runs), error=type(e).__name__,
-                )
-        # If a fresh Colab VM just booted with zero runs yet, keep recent completed flagship G4 runs
-        # from cache so live curves do not flicker empty between VM release and next run launch.
-        if not any(_is_flagship_g4_run(r) for r in runs) and isinstance(cache, dict):
-            for ck, cv in cache.items():
-                if not (ck.startswith('colab:') and isinstance(cv, dict)):
-                    continue
-                if now - (cv.get('updated') or 0) > keep_h * 3600:
-                    continue
-                for r in (cv.get('runs') or ()):
-                    if (
-                        isinstance(r, dict)
-                        and r.get('state') == 'done'
-                        and _is_flagship_g4_run(r)
-                        and not _is_privileged_teacher_run(r)
-                    ):
-                        runs.append(dict(r, stale=False))
-
+    worker_meta = {} if worker_list else None
+    colab_meta = {} if colab_raw else None
     colab_quota = None
-    if colab_raw and (colab_usage_fn is not None or colab_poll_fn is None):
+    resolved_sessions = []
+
+    if worker_list or colab_raw:
+        # Warm the read-only DEV benchmark reference cache once on the main thread before probing concurrently.
+        _load_dev_bench_refs()
+        poller = poll_fn or poll_worker
+        c_poller = colab_poll_fn or poll_colab_session
+        should_poll_usage = bool(colab_raw and (colab_usage_fn is not None or colab_poll_fn is None))
         u_fn = colab_usage_fn or poll_colab_usage
-        prev_q = cache.get('colab_quota') if isinstance(cache, dict) else None
-        has_g4_session = any(
-            ('g4' in str(s or '').lower() or 'g4' in str(hw or '').lower())
-            for s, hw in resolved_sessions
-        ) or any(_is_flagship_g4_run(r) for r in runs)
-        try:
-            raw_u = u_fn(timeout=min(15.0, float(colab_timeout)))
-            if isinstance(raw_u, dict):
-                colab_quota = _build_colab_quota_payload(
-                    raw_u, now=now, prev_cached=prev_q, has_g4_session=has_g4_session,
+        has_auto_colab = any(tok.lower() == 'auto' for tok in colab_raw)
+
+        if colab_raw and not has_auto_colab:
+            resolved_sessions = _resolve_colab_sessions(
+                colab_raw,
+                keep_h=keep_h,
+                now=now,
+                colab_timeout=colab_timeout,
+                cache=cache,
+                colab_discover_fn=colab_discover_fn,
+            )
+
+        # ThreadPoolExecutor creates threads lazily, so sizing generously avoids queueing discovered sessions
+        # without spawning unused threads on small fleets.
+        est_colab = max(len(resolved_sessions), len(colab_raw) + (16 if has_auto_colab else 0))
+        max_workers = max(1, min(32, len(worker_list) + est_colab + (1 if should_poll_usage else 0)))
+
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            worker_futs = [
+                (host, pool.submit(poller, host, keep_h=keep_h, now=now, timeout=worker_timeout))
+                for host in worker_list
+            ]
+            usage_fut = (
+                pool.submit(u_fn, timeout=min(15.0, float(colab_timeout)))
+                if should_poll_usage
+                else None
+            )
+            # Run Colab session auto-discovery while worker & usage probes are already in flight.
+            if colab_raw and has_auto_colab:
+                resolved_sessions = _resolve_colab_sessions(
+                    colab_raw,
+                    keep_h=keep_h,
+                    now=now,
+                    colab_timeout=colab_timeout,
+                    cache=cache,
+                    colab_discover_fn=colab_discover_fn,
                 )
-                if colab_quota is not None and isinstance(cache, dict):
-                    cache['colab_quota'] = dict(colab_quota)
-        except Exception as e:
-            if isinstance(prev_q, dict) and now - (prev_q.get('updated') or 0) <= keep_h * 3600:
-                colab_quota = dict(prev_q, ok=False, stale=True, error=type(e).__name__)
+            colab_futs = [
+                (sname, hw_hint, pool.submit(c_poller, sname, keep_h=keep_h, now=now, timeout=colab_timeout, hw_hint=hw_hint))
+                for sname, hw_hint in resolved_sessions
+            ]
+
+            # Harvest probe futures on the main thread in strict deterministic input order.
+            for host, fut in worker_futs:
+                try:
+                    wruns = [r for r in fut.result() if not _is_privileged_teacher_run(r)]
+                    runs.extend(wruns)
+                    cache[host] = dict(updated=round(now), runs=wruns)
+                    worker_meta[host] = dict(ok=True, stale=False, updated=round(now), runs=len(wruns))
+                except Exception as e:
+                    cached = cache.get(host) or {}
+                    stale_runs = []
+                    if now - (cached.get('updated') or 0) <= keep_h * 3600:
+                        stale_runs = [
+                            dict(r, stale=(r.get('state') != 'done'))
+                            for r in (cached.get('runs') or ())
+                            if not _is_privileged_teacher_run(r)
+                        ]
+                    for copy in stale_runs:
+                        if copy.get('state') == 'running':
+                            copy['state'] = 'quiet'
+                    runs.extend(stale_runs)
+                    worker_meta[host] = dict(
+                        ok=False, stale=True, updated=cached.get('updated'),
+                        runs=len(stale_runs), error=type(e).__name__,
+                    )
+
+            for sname, _hw_hint, fut in colab_futs:
+                ckey = f'colab:{sname}'
+                try:
+                    cruns = [
+                        r for r in fut.result()
+                        if not _is_privileged_teacher_run(r)
+                    ]
+                    runs.extend(cruns)
+                    cache[ckey] = dict(updated=round(now), runs=cruns)
+                    colab_meta[sname] = dict(ok=True, stale=False, updated=round(now), runs=len(cruns))
+                except Exception as e:
+                    cached = cache.get(ckey) or {}
+                    stale_runs = []
+                    if now - (cached.get('updated') or 0) <= keep_h * 3600:
+                        stale_runs = [
+                            dict(r, stale=(r.get('state') != 'done'))
+                            for r in (cached.get('runs') or ())
+                            if not _is_privileged_teacher_run(r)
+                        ]
+                    for copy in stale_runs:
+                        if copy.get('state') == 'running':
+                            copy['state'] = 'quiet'
+                    runs.extend(stale_runs)
+                    colab_meta[sname] = dict(
+                        ok=False, stale=True, updated=cached.get('updated'),
+                        runs=len(stale_runs), error=type(e).__name__,
+                    )
+
+            if colab_raw:
+                # If a fresh Colab VM just booted with zero runs yet, keep recent completed flagship G4 runs
+                # from cache so live curves do not flicker empty between VM release and next run launch.
+                if not any(_is_flagship_g4_run(r) for r in runs) and isinstance(cache, dict):
+                    for ck, cv in cache.items():
+                        if not (ck.startswith('colab:') and isinstance(cv, dict)):
+                            continue
+                        if now - (cv.get('updated') or 0) > keep_h * 3600:
+                            continue
+                        for r in (cv.get('runs') or ()):
+                            if (
+                                isinstance(r, dict)
+                                and r.get('state') == 'done'
+                                and _is_flagship_g4_run(r)
+                                and not _is_privileged_teacher_run(r)
+                            ):
+                                runs.append(dict(r, stale=False))
+
+            if usage_fut is not None:
+                prev_q = cache.get('colab_quota') if isinstance(cache, dict) else None
+                has_g4_session = any(
+                    ('g4' in str(s or '').lower() or 'g4' in str(hw or '').lower())
+                    for s, hw in resolved_sessions
+                ) or any(_is_flagship_g4_run(r) for r in runs)
+                try:
+                    raw_u = usage_fut.result()
+                    if isinstance(raw_u, dict):
+                        colab_quota = _build_colab_quota_payload(
+                            raw_u, now=now, prev_cached=prev_q, has_g4_session=has_g4_session,
+                        )
+                        if colab_quota is not None and isinstance(cache, dict):
+                            cache['colab_quota'] = dict(colab_quota)
+                except Exception as e:
+                    if isinstance(prev_q, dict) and now - (prev_q.get('updated') or 0) <= keep_h * 3600:
+                        colab_quota = dict(prev_q, ok=False, stale=True, error=type(e).__name__)
 
     if cache is not None:
         _save_worker_cache(cpath, cache)
