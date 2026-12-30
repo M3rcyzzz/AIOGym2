@@ -21,6 +21,16 @@ from hflash.plants.compositional_mech import (
 )
 from hflash.plants.contrib_suite import CONTRIB_META, CONTRIB_PLANTS, LICENSE_NOTICE
 from hflash.plants.core_suite import CORE_META, CORE_PLANTS, HELDOUT_CORE, LARGE_CORE, POOL_CORE
+from hflash.plants.long_delay_handover import (
+    DEFAULT_DELAY_RANGE,
+    DEFAULT_PREHISTORY_TICKS,
+    DEFAULT_RHP_PROB,
+    INCUMBENT_MODES,
+    INCUMBENT_REGIMES,
+    SHOCK_KINDS,
+    compute_paired_lag0_correlations,
+    make_long_delay_pid_handover_batch,
+)
 from hflash.plants.mech_builder import build_mech, freeze_mech, next_mech_window, plant_fingerprint, thaw_mech
 from hflash.plants.modern_suite import MODERN_META, MODERN_PLANTS
 from hflash.plants.physical_field import PHYSICAL_REGIMES, PhysicalField
@@ -73,6 +83,9 @@ __all__ = [
     "CONTRIB_PLANTS",
     "CORE_META",
     "CORE_PLANTS",
+    "DEFAULT_DELAY_RANGE",
+    "DEFAULT_PREHISTORY_TICKS",
+    "DEFAULT_RHP_PROB",
     "DMAX",
     "FAMILIES",
     "FAMILY_IDS",
@@ -81,6 +94,8 @@ __all__ = [
     "FAMILY_SPECS",
     "HELDOUT_CORE",
     "HORIZON",
+    "INCUMBENT_MODES",
+    "INCUMBENT_REGIMES",
     "LARGE_CORE",
     "LEGACY_FAMILY_ID_MAP",
     "LICENSE_NOTICE",
@@ -98,6 +113,7 @@ __all__ = [
     "PlantInfo",
     "REGISTRY",
     "SCENE_KINDS",
+    "SHOCK_KINDS",
     "SIZES",
     "SPLITS",
     "SUITES",
@@ -114,10 +130,12 @@ __all__ = [
     "check_operating_point",
     "check_ramp_path",
     "compositional_mech_dims",
+    "compute_paired_lag0_correlations",
     "concat_batches",
     "freeze_mech",
     "get_plant",
     "list_plants",
+    "make_long_delay_pid_handover_batch",
     "next_mech_window",
     "next_window",
     "operable_interior",
