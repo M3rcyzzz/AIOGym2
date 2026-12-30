@@ -328,8 +328,9 @@ def compute_public_write_auth_and_clip(
     mv_mask = _as_2d_tensor(obs["mv_mask"], device, work_dtype, unbatched=unbatched)
     active_mv = mv_mask > 0.5
     # Scale-invariant pinned check relative to nominal slew (never hardcoded in raw units!)
+    wp_span = (mv_hi - mv_lo).clamp_min(0.0)
     slew_scale = mv_slew_nom.clamp_min(1e-12)
-    pinned = ((mv_hi - mv_lo).clamp_min(0.0) <= 1e-9 * slew_scale) | (mv_slew <= 1e-12)
+    pinned = (wp_span <= 1e-9 * slew_scale) | (mv_slew <= 1e-12)
     mv_movable = active_mv & (~pinned)
 
     lim_raw = obs.get("mv_lim_conflict")
@@ -377,7 +378,11 @@ def compute_public_write_auth_and_clip(
     valid = write_auth_mask & (mv_slew_nom > 1e-12)
     clipped = torch.where(valid, (eff_delta / slew_scale).clamp(-1.0, 1.0), torch.zeros_like(eff_delta))
     if use_wp:
-        clipped = torch.where(clipped.abs() <= 1e-6, torch.zeros_like(clipped), clipped)
+        # Scale-invariant write-point deadband in physical box-span units (`wp_span = mv_hi - mv_lo`),
+        # NOT `mv_slew_nom`-normalized `clipped` units: snaps FP32 rail/near-zero noise cleanly to
+        # exact `0.0` for `zero_delta_policy="no_send"` while remaining 100% invariant to `mv_slew_nom`
+        # gauge scaling (`k_slew`) and positive affine engineering-unit transforms.
+        clipped = torch.where(eff_delta.abs() <= 1e-6 * wp_span, torch.zeros_like(clipped), clipped)
     clipped = torch.nan_to_num(clipped, nan=0.0, posinf=1.0, neginf=-1.0).to(dtype=action.dtype)
     return write_auth_mask, clipped
 
