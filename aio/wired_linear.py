@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import math
+import os
 from typing import Optional
 
 import torch
@@ -175,19 +176,30 @@ def _solve_volterra_pi_subset(
     kp: torch.Tensor,
     ki_dt: torch.Tensor,
     pv_idx: torch.Tensor,
+    *,
+    K_pi: Optional[int] = None,
 ) -> torch.Tensor:
     """Exact discrete MIMO Volterra closed-loop step response on units with >=1 active `pi_lin` port.
 
     Compresses the causal time recurrence to ONLY the `K_pi <= M` active inner-PI ports (with an exact
     diagonal fast path when inner-PI PVs do not cross-couple), then reconstructs all `C` CVs in a single
     linear-convolution batched FFT (`nfft >= 2*L - 1`, zero circular aliasing).
+    Handles mixed batches containing both PI and non-PI units seamlessly without `.nonzero()` slicing.
     """
     Bp, L, C, M = h_ol.shape
     dev, wdt = h_ol.device, h_ol.dtype
     nfft = 1 << (2 * L - 1).bit_length()
 
     # Pack active inner-PI MV indices into `(Bp, K_pi)`
-    K_pi = int(pi_lin.sum(dim=1).max().item())
+    if K_pi is None:
+        K_pi = int(pi_lin.sum(dim=1).max().item())
+    if K_pi <= 0:
+        Y_cl = torch.zeros((Bp, L + 1, C, M), device=dev, dtype=wdt)
+        if C > 0:
+            H_ol_f = torch.fft.rfft(h_ol, n=nfft, dim=1)
+            U_np_f = torch.fft.rfft(u_nonpi_diag, n=nfft, dim=1)
+            Y_cl[:, 1:] = torch.fft.irfft(H_ol_f * U_np_f[:, :, None, :], n=nfft, dim=1)[:, :L]
+        return Y_cl
     pi_order = torch.argsort(pi_lin.to(torch.int8), dim=1, descending=True)[:, :K_pi]  # (Bp, K_pi)
     pi_valid = torch.gather(pi_lin, 1, pi_order)                                       # (Bp, K_pi)
     delay_pi = torch.gather(delay_ticks, 1, pi_order)                                  # (Bp, K_pi)
@@ -197,18 +209,14 @@ def _solve_volterra_pi_subset(
     ki_dt_pi = torch.gather(ki_dt, 1, pi_order)                                        # (Bp, K_pi)
     pv_pi = torch.gather(pv_idx, 1, pi_order)                                          # (Bp, K_pi)
 
-    # Open-loop non-PI contribution to the `K_pi` inner-PI PVs via one exact linear-conv FFT
+    # Open-loop non-PI contribution to the `K_pi` inner-PI PVs via one exact linear-conv FFT (zero syncs!)
+    U_np_f = torch.fft.rfft(u_nonpi_diag, n=nfft, dim=1)                               # (Bp, F, M)
     if C > 0:
         h_pv_all = torch.gather(h_ol, 2, pv_pi[:, None, :, None].expand(Bp, L, K_pi, M))  # (Bp, L, K_pi, M)
-        U_np_f = torch.fft.rfft(u_nonpi_diag, n=nfft, dim=1)                              # (Bp, F, M)
-        if bool((u_nonpi_diag.abs() > 0).any().item()):
-            H_pv_f = torch.fft.rfft(h_pv_all, n=nfft, dim=1)                              # (Bp, F, K_pi, M)
-            y_pv_open = torch.fft.irfft(H_pv_f * U_np_f[:, :, None, :], n=nfft, dim=1)[:, :L]
-        else:
-            y_pv_open = torch.zeros((Bp, L, K_pi, M), device=dev, dtype=wdt)
+        H_pv_f = torch.fft.rfft(h_pv_all, n=nfft, dim=1)                               # (Bp, F, K_pi, M)
+        y_pv_open = torch.fft.irfft(H_pv_f * U_np_f[:, :, None, :], n=nfft, dim=1)[:, :L]
         h_pp = torch.gather(h_pv_all, 3, pi_order[:, None, None, :].expand(Bp, L, K_pi, K_pi))  # (Bp, L, K_pi, K_pi)
     else:
-        U_np_f = torch.fft.rfft(u_nonpi_diag, n=nfft, dim=1)
         y_pv_open = torch.zeros((Bp, L, K_pi, M), device=dev, dtype=wdt)
         h_pp = torch.zeros((Bp, L, K_pi, K_pi), device=dev, dtype=wdt)
 
@@ -220,10 +228,10 @@ def _solve_volterra_pi_subset(
         is_diag_pp = not bool((h_pp[:, :, ~eye_k].abs() > 1e-12).any().item())
 
     if is_diag_pp:
-        h_diag_rev = h_pp.diagonal(dim1=2, dim2=3).flip(1).contiguous()                # (Bp, L, K_pi)
+        h_diag_rev_k = h_pp.diagonal(dim1=2, dim2=3).flip(1).transpose(1, 2).contiguous()  # (Bp, K_pi, L)
         h_pp_rev = None
     else:
-        h_diag_rev = None
+        h_diag_rev_k = None
         h_pp_rev = h_pp.flip(1).permute(0, 2, 1, 3).contiguous()                       # (Bp, K_pi, L, K_pi)
 
     oh_pi = torch.zeros((Bp, K_pi, M), device=dev, dtype=wdt)
@@ -232,35 +240,52 @@ def _solve_volterra_pi_subset(
     pi_valid_m = pi_valid[:, :, None]
     stick_m = stick_pi[:, :, None]
     sm_m = sm_pi[:, :, None]
-    one_m_sm = 1.0 - sm_m
-    kp_m = kp_pi[:, :, None]
-    ki_dt_m = ki_dt_pi[:, :, None]
+    zero_u = torch.zeros((Bp, K_pi, M), device=dev, dtype=wdt)
+    kp_v = torch.where(pi_valid_m, kp_pi[:, :, None], zero_u)
+    ki_dt_v = torch.where(pi_valid_m, ki_dt_pi[:, :, None], zero_u)
+    eff_sm = torch.where(stick_m, zero_u, sm_m)
+    eff_one_m_sm = torch.where(stick_m, zero_u, 1.0 - sm_m)
 
-    u_pi_hist = torch.zeros((Bp, L, K_pi, M), device=dev, dtype=wdt)
+    # Hoist delayed step reference `(L, Bp, K_pi, M)` outside the L-tick recurrence
+    t_ar_l = torch.arange(L, device=dev, dtype=torch.long)[:, None, None]
+    r_all = oh_pi[None, :, :, :] * (t_ar_l >= delay_pi[None, :, :]).to(wdt)[..., None]
+    y_pv_open_t = y_pv_open.transpose(0, 1).contiguous()                               # (L, Bp, K_pi, M)
+
     I_state = torch.zeros((Bp, K_pi, M), device=dev, dtype=wdt)
     u_prev = torch.zeros((Bp, K_pi, M), device=dev, dtype=wdt)
     y_pv_t = torch.zeros((Bp, K_pi, M), device=dev, dtype=wdt)
 
-    for t in range(L):
-        r_t = oh_pi * (t >= delay_pi)[:, :, None].to(wdt)
-        e_t = r_t - y_pv_t
-        I_next = (I_state + ki_dt_m * e_t).clamp(-1e6, 1e6)
-        u_pi = (I_next + kp_m * e_t).clamp(-1e6, 1e6)
-        I_state = torch.where(pi_valid_m, I_next, I_state)
-        u_tgt = torch.where(pi_valid_m, u_pi, torch.zeros_like(u_pi))
-        u_t = torch.where(stick_m, torch.zeros_like(u_tgt), one_m_sm * u_prev + sm_m * u_tgt)
-        u_prev = u_t
-        u_pi_hist[:, t] = u_t
-        if t + 1 < L:
-            if is_diag_pp:
-                assert h_diag_rev is not None
-                y_pv_pi = (h_diag_rev[:, L - 1 - t : L, :, None] * u_pi_hist[:, : t + 1]).sum(dim=1)
-            else:
-                assert h_pp_rev is not None
+    if is_diag_pp:
+        assert h_diag_rev_k is not None
+        u_pi_hist_k = torch.zeros((Bp, K_pi, L, M), device=dev, dtype=wdt)
+        for t in range(L):
+            e_t = r_all[t] - y_pv_t
+            I_state = (I_state + ki_dt_v * e_t).clamp(-1e6, 1e6)
+            u_tgt = torch.where(pi_valid_m, (I_state + kp_v * e_t).clamp(-1e6, 1e6), zero_u)
+            u_t = eff_one_m_sm * u_prev + eff_sm * u_tgt
+            u_prev = u_t
+            u_pi_hist_k[:, :, t, :] = u_t
+            if t + 1 < L:
+                y_pv_pi = torch.matmul(
+                    h_diag_rev_k[:, :, L - 1 - t : L].unsqueeze(2),
+                    u_pi_hist_k[:, :, : t + 1, :],
+                ).squeeze(2)
+                y_pv_t = y_pv_open_t[t] + y_pv_pi
+        u_pi_hist = u_pi_hist_k.transpose(1, 2)
+    else:
+        assert h_pp_rev is not None
+        u_pi_hist = torch.zeros((Bp, L, K_pi, M), device=dev, dtype=wdt)
+        for t in range(L):
+            e_t = r_all[t] - y_pv_t
+            I_state = (I_state + ki_dt_v * e_t).clamp(-1e6, 1e6)
+            u_tgt = torch.where(pi_valid_m, (I_state + kp_v * e_t).clamp(-1e6, 1e6), zero_u)
+            u_t = eff_one_m_sm * u_prev + eff_sm * u_tgt
+            u_prev = u_t
+            u_pi_hist[:, t] = u_t
+            if t + 1 < L:
                 H_sl = h_pp_rev[:, :, L - 1 - t : L, :].reshape(Bp, K_pi, (t + 1) * K_pi)
                 U_sl = u_pi_hist[:, : t + 1].reshape(Bp, (t + 1) * K_pi, M)
-                y_pv_pi = torch.bmm(H_sl, U_sl)
-            y_pv_t = y_pv_open[:, t] + y_pv_pi
+                y_pv_t = y_pv_open_t[t] + torch.bmm(H_sl, U_sl)
 
     # Reconstruct full `(Bp, L+1, C, M)` closed-loop step response via one batched linear-conv FFT
     Y_cl = torch.zeros((Bp, L + 1, C, M), device=dev, dtype=wdt)
@@ -293,7 +318,15 @@ def linearize_wired_closed_loop_volterra(
     slew_mult = info["slew_mult"].to(device=dev, dtype=wdt)
     delay_ticks = w.delay_ticks.to(dev).clamp_min(0)
 
-    if L == 0 or M == 0 or not bool((is_outer | (delay_ticks > 0) | stick_mv | (slew_mult < 1.0 - 1e-6)).any()):
+    if L == 0 or M == 0:
+        trusted_p, pi_lin_p, _, _ = _wired_port_masks_plant(batch, state, k_sim, Y_cl=S_ol)
+        return sr_ol, _permute_mv(trusted_p, mp, dim=1), _permute_mv(pi_lin_p, mp, dim=1)
+
+    # Single batched 2-element D2H check combining Volterra-needed flag and K_pi (zero `.nonzero()`!)
+    needs_volt_t = (is_outer | (delay_ticks > 0) | stick_mv | (slew_mult < 1.0 - 1e-6)).any().to(torch.long)
+    k_pi_t = pi_lin_p0.sum(dim=1).amax().to(torch.long) if B > 0 else torch.zeros((), dtype=torch.long, device=dev)
+    needs_volt_i, K_pi = torch.stack((needs_volt_t, k_pi_t)).detach().cpu().tolist()
+    if not needs_volt_i:
         trusted_p, pi_lin_p, _, _ = _wired_port_masks_plant(batch, state, k_sim, Y_cl=S_ol)
         return sr_ol, _permute_mv(trusted_p, mp, dim=1), _permute_mv(pi_lin_p, mp, dim=1)
 
@@ -309,35 +342,21 @@ def linearize_wired_closed_loop_volterra(
     active_nonpi = mvm_b & (~is_outer) & (~stick_mv) & (~pi_lin_p0)
     u_nonpi_diag = u_step_1p * active_nonpi[:, None, :].to(wdt)  # (B, L, M)
 
-    unit_has_pi = pi_lin_p0.any(dim=1)  # (B,)
-    kp_w = info["kp"].to(device=dev, dtype=wdt)
-    ki_dt_w = ((info["kp"] / info["ti"]) * info["dt_s"]).to(device=dev, dtype=wdt)
-    pv_idx_w = info["pv_idx"]
-
-    if not bool(unit_has_pi.any().item()):
+    if K_pi == 0:
         Y_cl = torch.zeros((B, L + 1, C, M), device=dev, dtype=wdt)
         if C > 0:
             nfft = 1 << (2 * L - 1).bit_length()
             H_f = torch.fft.rfft(h_ol, n=nfft, dim=1)
             U_f = torch.fft.rfft(u_nonpi_diag, n=nfft, dim=1)
             Y_cl[:, 1:] = torch.fft.irfft(H_f * U_f[:, :, None, :], n=nfft, dim=1)[:, :L]
-    elif bool(unit_has_pi.all().item()):
-        Y_cl = _solve_volterra_pi_subset(
-            h_ol, u_nonpi_diag, pi_lin_p0, delay_ticks, stick_mv, slew_mult, kp_w, ki_dt_w, pv_idx_w
-        )
     else:
-        Y_cl = torch.zeros((B, L + 1, C, M), device=dev, dtype=wdt)
-        idx_pi = unit_has_pi.nonzero().flatten()
-        idx_np = (~unit_has_pi).nonzero().flatten()
-        Y_cl[idx_pi] = _solve_volterra_pi_subset(
-            h_ol[idx_pi], u_nonpi_diag[idx_pi], pi_lin_p0[idx_pi], delay_ticks[idx_pi],
-            stick_mv[idx_pi], slew_mult[idx_pi], kp_w[idx_pi], ki_dt_w[idx_pi], pv_idx_w[idx_pi],
+        kp_w = info["kp"].to(device=dev, dtype=wdt)
+        ki_dt_w = ((info["kp"] / info["ti"]) * info["dt_s"]).to(device=dev, dtype=wdt)
+        pv_idx_w = info["pv_idx"]
+        Y_cl = _solve_volterra_pi_subset(
+            h_ol, u_nonpi_diag, pi_lin_p0, delay_ticks, stick_mv, slew_mult, kp_w, ki_dt_w, pv_idx_w,
+            K_pi=int(K_pi),
         )
-        if C > 0 and idx_np.numel() > 0:
-            nfft = 1 << (2 * L - 1).bit_length()
-            H_np_f = torch.fft.rfft(h_ol[idx_np], n=nfft, dim=1)
-            U_np_f = torch.fft.rfft(u_nonpi_diag[idx_np], n=nfft, dim=1)
-            Y_cl[idx_np, 1:] = torch.fft.irfft(H_np_f * U_np_f[:, :, None, :], n=nfft, dim=1)[:, :L]
 
     trusted_p, pi_lin_p, _, _ = _wired_port_masks_plant(batch, state, k_sim, Y_cl=Y_cl)
     S_cl = torch.where((is_outer & (~pi_lin_p))[:, None, None, :], torch.zeros_like(Y_cl), Y_cl).nan_to_num(0.0, 0.0, 0.0).to(
@@ -351,7 +370,7 @@ def linearize_wired_closed_loop_volterra(
     use_perm = _infer_sr_public_perm(batch, sr_ol) if apply_public_perm is None else bool(apply_public_perm)
     S_pub_cl = _permute_mv(_permute_cv(S_pub_can, batch.row_perm, dim=2), mp, dim=3) if use_perm else S_pub_can
     cv_closed = torch.zeros((B, C), dtype=torch.bool, device=dev)
-    if C > 0 and bool(pi_lin_p.any()):
+    if C > 0:
         cv_closed.scatter_(1, info["pv_idx"], pi_lin_p)
     integ_cl = sr_ol.integ.to(device=dev) & (~cv_closed)
     integ_pub_cl = _permute_cv(integ_cl, batch.row_perm, dim=1) if use_perm else integ_cl
@@ -363,6 +382,32 @@ def linearize_wired_closed_loop_volterra(
 
 
 _COMPILED_CALM_STEPS: Optional[tuple[object, object]] = None
+_WIRED_CALM_COMPILE_OVERRIDE: Optional[bool] = None
+
+
+def set_wired_calm_compile(enabled: Optional[bool]) -> None:
+    """Explicitly opt in (`True`), opt out (`False`), or reset (`None`) CUDA `torch.compile` for wired calm kernels."""
+    global _WIRED_CALM_COMPILE_OVERRIDE
+    _WIRED_CALM_COMPILE_OVERRIDE = None if enabled is None else bool(enabled)
+
+
+def is_wired_calm_compile_enabled() -> bool:
+    """Return True iff CUDA `torch.compile` is explicitly opted in for `calm_free_response_wired_linear`.
+
+    Defaults to `False` so `--no-compile` runs and continuous-scale multi-shape rollouts never suffer
+    unconditional Dynamo/Inductor recompilation storms. Respects `AIO_NO_COMPILE` / `TORCH_COMPILE_DISABLE`
+    and opts in via `set_wired_calm_compile(True)` or `AIO_WIRED_CALM_COMPILE=1`.
+    """
+    no_cmp = os.environ.get("AIO_NO_COMPILE", "").strip().lower()
+    if no_cmp in ("1", "true", "yes", "on"):
+        return False
+    tc_dis = os.environ.get("TORCH_COMPILE_DISABLE", "").strip().lower()
+    if tc_dis in ("1", "true", "yes", "on"):
+        return False
+    if _WIRED_CALM_COMPILE_OVERRIDE is not None:
+        return bool(_WIRED_CALM_COMPILE_OVERRIDE)
+    env_en = os.environ.get("AIO_WIRED_CALM_COMPILE", "").strip().lower()
+    return env_en in ("1", "true", "yes", "on")
 
 
 def _wired_calm_act_step(
@@ -535,35 +580,99 @@ def calm_free_response_wired_linear(
     mvm_b = mvm > 0
     is_outer = (w.role_id.to(dev) == ROLE_OUTER_PI_SP) & mvm_b
 
-    # If a ZERO_DELTA_HOLD_LAST_SENT port has last_sent_target != effective target, fall back ONLY on those rows
+    # Collapse all scalar guard checks (ZERO_DELTA_HOLD_LAST_SENT, in-flight queues, dvr, warp, frac deadtime)
+    # into ONE single batched small-int D2H transfer (0 `aten._local_scalar_dense` calls on the common path!).
+    k_cur = int(k)
+    dmax = int(fz.dmax)
+    seg0 = torch.zeros(B, dtype=torch.long, device=dev)
+    P0 = fz.params(seg0, k_cur)
+    dead_p0 = P0["dead"].to(dev, phys_dt)
+    df_pre = dead_p0.clamp(0.0, float(dmax))
+    d0_pre = df_pre.floor().long()
+    frac_pre = df_pre - d0_pre.to(phys_dt)
+
     zdp_hold = w.zero_delta_policy_id.to(dev) == ZERO_DELTA_HOLD_LAST_SENT
-    if bool(zdp_hold.any().item()):
-        eff_cur = torch.where(is_outer, ws.effective_sp.to(dev, phys_dt), ws.drive_cmd.to(dev, phys_dt))
-        row_zdp = (zdp_hold & mvm_b & ((ws.last_sent_target.to(dev, phys_dt) - eff_cur).abs() > 1e-7)).any(dim=1)
-        if bool(row_zdp.all().item()):
+    eff_cur = torch.where(is_outer, ws.effective_sp.to(dev, phys_dt), ws.drive_cmd.to(dev, phys_dt))
+    row_zdp = (zdp_hold & mvm_b & ((ws.last_sent_target.to(dev, phys_dt) - eff_cur).abs() > 1e-7)).any(dim=1)
+
+    q_if = ws.in_flight
+    q_valid = q_if.valid.to(dev)
+    q_gid = q_if.linked_group_id.to(dev)
+    q_deliv = q_if.deliver_tick.to(dev)
+    neg_k = torch.full_like(q_deliv, k_cur - 1)
+    max_deliv_t = torch.where(q_valid, q_deliv, neg_k).amax() if q_deliv.numel() > 0 else torch.tensor(k_cur - 1, dtype=torch.long, device=dev)
+
+    has_dvr_t = (
+        (c["dvr"].to(dev) > 0).any()
+        if ((nd > 0) and ("dvsel" in c))
+        else torch.zeros((), dtype=torch.bool, device=dev)
+    )
+    has_warp_t = (c["warp"].to(dev) > 0).any()
+    has_frac_t = (frac_pre > 0.0).any()
+    ck_raw_pre = None if fz._has_non_monotone is False else c.get("curve_kind")
+    has_ck_t = (
+        (ck_raw_pre.to(dev) > 0).any()
+        if ck_raw_pre is not None
+        else torch.zeros((), dtype=torch.bool, device=dev)
+    )
+    has_cseat_t = (
+        (c["c_seat"].to(dev) != 0.0).any()
+        if ("c_seat" in c)
+        else torch.zeros((), dtype=torch.bool, device=dev)
+    )
+    has_ig_t = (c["integ"].to(dev) > 0).any()
+    max_nlag_t = c["nlag"].to(dev).amax() if c["nlag"].numel() > 0 else torch.zeros((), dtype=torch.long, device=dev)
+    stick_pre, slew_mult_pre = _active_actuator_faults_frozen(fz)
+    has_stick_t = stick_pre.any()
+    has_cap_t = (
+        fz.cap.active_at(k_cur).to(dev, dtype=torch.bool).any()
+        if (fz.cap is not None)
+        else torch.zeros((), dtype=torch.bool, device=dev)
+    )
+
+    flags_i64 = torch.stack(
+        (
+            row_zdp.any().to(torch.long),
+            row_zdp.all().to(torch.long),
+            q_valid.any().to(torch.long),
+            (q_valid & (q_gid >= 0)).any().to(torch.long),
+            max_deliv_t.to(torch.long),
+            has_dvr_t.to(torch.long),
+            has_warp_t.to(torch.long),
+            has_frac_t.to(torch.long),
+            has_ck_t.to(torch.long),
+            has_cseat_t.to(torch.long),
+            has_ig_t.to(torch.long),
+            max_nlag_t.to(torch.long),
+            has_stick_t.to(torch.long),
+            has_cap_t.to(torch.long),
+        )
+    ).detach().cpu().tolist()
+    (
+        any_zdp_i, all_zdp_i, any_if_i, grp_if_i, max_deliv,
+        has_dvr_i, has_warp_i, has_frac_i,
+        has_ck_i, has_cseat_i, has_ig_i, max_nlag_i, has_stick_i, has_cap_i,
+    ) = flags_i64
+
+    if any_zdp_i:
+        if all_zdp_i:
             return _calm_free_response_exact_steps(fz, state, k, P)
-        if bool(row_zdp.any().item()):
-            idx_z = row_zdp.nonzero().flatten()
-            idx_k = (~row_zdp).nonzero().flatten()
-            st_z = state.select_units(idx_z) if hasattr(state, "select_units") else state
-            st_k = state.select_units(idx_k) if hasattr(state, "select_units") else state
-            y_z = _calm_free_response_exact_steps(fz.select_units(idx_z), st_z, k, P)
-            y_k = calm_free_response_wired_linear(fz.select_units(idx_k), st_k, k, P)
-            out = torch.empty((B, P, ncv), dtype=y_k.dtype, device=dev)
-            out[idx_z] = y_z.to(dtype=out.dtype)
-            out[idx_k] = y_k
-            return out
+        idx_z = row_zdp.nonzero().flatten()
+        idx_k = (~row_zdp).nonzero().flatten()
+        st_z = state.select_units(idx_z) if hasattr(state, "select_units") else state
+        st_k = state.select_units(idx_k) if hasattr(state, "select_units") else state
+        y_z = _calm_free_response_exact_steps(fz.select_units(idx_z), st_z, k, P)
+        y_k = calm_free_response_wired_linear(fz.select_units(idx_k), st_k, k, P)
+        out = torch.empty((B, P, ncv), dtype=y_k.dtype, device=dev)
+        out[idx_z] = y_z.to(dtype=out.dtype)
+        out[idx_k] = y_k
+        return out
 
     st_cur = state
-    k_cur = int(k)
     prefix_ys: list[torch.Tensor] = []
     flush_updates: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
-    if bool(ws.in_flight.valid.any().item()):
-        q_if = ws.in_flight
-        q_valid = q_if.valid.to(dev)
-        q_gid = q_if.linked_group_id.to(dev)
-        has_grp_if = bool((q_valid & (q_gid >= 0)).any().item())
-        if has_grp_if:
+    if any_if_i:
+        if grp_if_i:
             st_cur = state.clone()
             zero_a = torch.zeros((B, nmv), dtype=fz.dtype, device=dev)
             while len(prefix_ys) < P and st_cur.wiring_state is not None and bool(st_cur.wiring_state.in_flight.valid.any().item()):
@@ -573,11 +682,14 @@ def calm_free_response_wired_linear(
             if len(prefix_ys) >= P:
                 return torch.stack(prefix_ys, dim=1)
             ws = st_cur.wiring_state if st_cur.wiring_state is not None else init_wiring_state(fz, st_cur)
+            P0 = fz.params(seg0, k_cur)
+            dead_p0 = P0["dead"].to(dev, phys_dt)
+            df_pre = dead_p0.clamp(0.0, float(dmax))
+            d0_pre = df_pre.floor().long()
+            frac_pre = df_pre - d0_pre.to(phys_dt)
         else:
             # Pure inline delivery of non-grouped in-flight packets (zero `step_pure` / `state.clone()` overhead!)
-            q_deliv = q_if.deliver_tick.to(dev)
-            max_deliv = int(q_deliv[q_valid].max().item())
-            n_fl = min(P, max(0, max_deliv - k_cur + 1))
+            n_fl = min(P, max(0, int(max_deliv) - k_cur + 1))
             q_val = q_if.value.to(dev, phys_dt)
             q_vun = q_if.valid_until_tick.to(dev)
             q_ep = q_if.issued_auth_epoch.to(dev)
@@ -612,9 +724,6 @@ def calm_free_response_wired_linear(
                 flush_updates.append((acc & is_outer, vn, acc & (~is_outer), vn.clamp(0.0, 1.0)))
 
     P_rem = P - len(prefix_ys)
-    dmax = int(fz.dmax)
-    seg0 = torch.zeros(B, dtype=torch.long, device=dev)
-    P0 = fz.params(seg0, k_cur)
     t0 = fz.task(seg0, k_cur)
 
     # Hoist wiring & inner-PI constants (100% constant across all P_rem calm ticks)
@@ -638,8 +747,8 @@ def calm_free_response_wired_linear(
     sl_nom = c["slew"].to(dev, phys_dt).clamp_min(1e-12)
     inv_sl_nom = 1.0 / sl_nom
 
-    # Hoist frozen actuator faults & cap bounds
-    stick_mv, slew_mult = _active_actuator_faults_frozen(fz)
+    # Hoist frozen actuator faults & cap bounds (reuse precomputed stick_pre / slew_mult_pre)
+    stick_mv, slew_mult = stick_pre, slew_mult_pre
     sl_eff = sl_nom * slew_mult.to(dev, phys_dt)
     cap = fz.cap
     cap_on = torch.zeros((B, nmv), dtype=torch.bool, device=dev)
@@ -693,7 +802,7 @@ def calm_free_response_wired_linear(
         d_seq = torch.empty((B, P_rem, 0), dtype=phys_dt, device=dev)
 
     odr_seq = st_cur.odr.to(dev, phys_dt).unsqueeze(-1) * c["od_a"].to(dev, phys_dt).unsqueeze(-1).pow(j1)
-    od_seq = _rfft_1pole(odr_seq, c["od_l"].to(dev, phys_dt), st_cur.od.to(dev, phys_dt)).transpose(1, 2).contiguous()
+    od_seq_t = _rfft_1pole(odr_seq, c["od_l"].to(dev, phys_dt), st_cur.od.to(dev, phys_dt)).permute(2, 0, 1).contiguous()
 
     # Preallocate unified time buffer `W_t (B, nu, dmax + 1 + P_rem)`: lag `d` at step `j` sits at `dmax + 1 + j - d`
     T_buf = dmax + 1 + P_rem
@@ -702,7 +811,6 @@ def calm_free_response_wired_linear(
     if ndq > 0:
         W_t[:, nmv:, dmax + 1 :] = d_seq.transpose(1, 2)
 
-    dead_p0 = P0["dead"].to(dev, phys_dt)
     p1r, p2r = P0["p1r"].to(dev, phys_dt), P0["p2r"].to(dev, phys_dt)
     p1i, p2i = P0["p1i"].to(dev, phys_dt), P0["p2i"].to(dev, phys_dt)
     K_p0 = P0["K"].to(dev, phys_dt)
@@ -717,14 +825,19 @@ def calm_free_response_wired_linear(
     inv_tint = 1.0 / c["tint"].to(dev, phys_dt).clamp_min(1e-12)
 
     wa = P0["wa"].to(dev, phys_dt)
-    ck_raw = None if fz._has_non_monotone is False else c.get("curve_kind")
-    ck = ck_raw.to(dev, dtype=torch.long) if ck_raw is not None else torch.zeros((B, ncv), dtype=torch.long, device=dev)
+    has_ck = bool(has_ck_i)
+    ck = ck_raw_pre.to(dev, dtype=torch.long) if (has_ck and ck_raw_pre is not None) else torch.zeros((B, ncv), dtype=torch.long, device=dev)
     wb_raw = P0.get("wb", c.get("wb"))
     wb = wb_raw.to(dev, phys_dt) if wb_raw is not None else torch.full((B, ncv), 0.5, dtype=phys_dt, device=dev)
     wc_raw = P0.get("wc", c.get("wc"))
     wc = wc_raw.to(dev, phys_dt) if wc_raw is not None else torch.full((B, ncv), 0.5, dtype=phys_dt, device=dev)
     rowm = c["rowm"].to(dev, phys_dt)
-    has_dvr = (nd > 0) and ("dvsel" in c) and bool((c["dvr"].to(dev) > 0).any().item())
+    has_cseat = bool(has_cseat_i)
+    has_ig = bool(has_ig_i)
+    max_nlag = int(max_nlag_i)
+    has_stick = bool(has_stick_i)
+    has_cap = bool(has_cap_i) or (bool(grp_if_i) and (cap is not None))
+    has_dvr = bool(has_dvr_i)
     dvr_b = (c["dvr"].to(dev) > 0) if has_dvr else None
     dvsel = c["dvsel"].to(dev, dtype=torch.long).clamp(0, max(nd - 1, 0)) if has_dvr else None
     has_dv_delay = has_dvr and ("dv_sens_delay" in c)
@@ -732,14 +845,13 @@ def calm_free_response_wired_linear(
     dv_col = (nmv + dvsel).clamp(0, max(nu - 1, 0)) if has_dv_delay and dvsel is not None else None
     b_ar_dv = torch.arange(B, device=dev, dtype=torch.long)[:, None].expand(B, ncv) if has_dv_delay else None
 
-    has_warp = bool((c["warp"].to(dev) > 0).any().item())
+    has_warp = bool(has_warp_i)
     if not has_warp:
-        df = dead_p0.clamp(0.0, float(dmax))
-        d0_base = df.floor().long()
+        d0_base = d0_pre
         d1_base = (d0_base + 1).clamp_max(dmax)
-        frac_d = df - d0_base.to(phys_dt)
+        frac_d = frac_pre
         one_m_frac = 1.0 - frac_d
-        has_frac = bool((frac_d > 0.0).any().item())
+        has_frac = bool(has_frac_i) if not grp_if_i else bool((frac_d > 0.0).any().item())
         m0, m1 = torch.exp(p1r), torch.exp(p2r)
         lr = torch.stack((m0 * torch.cos(p1i), m1 * torch.cos(p2i)), dim=-1)
         li = torch.stack((m0 * torch.sin(p1i), m1 * torch.sin(p2i)), dim=-1)
@@ -761,7 +873,8 @@ def calm_free_response_wired_linear(
     yt = st_cur.yt.to(dev, phys_dt)
 
     use_compiled = (
-        (dev.type == "cuda")
+        is_wired_calm_compile_enabled()
+        and (dev.type == "cuda")
         and (phys_dt == torch.float32)
         and (B >= 2)
         and (ncv >= 2)
@@ -791,8 +904,13 @@ def calm_free_response_wired_linear(
             lr, li, one_m_lr, al, bl = lr.contiguous(), li.contiguous(), one_m_lr.contiguous(), al.contiguous(), bl.contiguous()
     n_flush = len(flush_updates)
 
-    ys_out = torch.empty((B, P_rem, ncv), dtype=phys_dt, device=dev)
+    ys_out_t = torch.empty((P_rem, B, ncv), dtype=phys_dt, device=dev)
     W_exp = W_t.unsqueeze(1).expand(B, ncv, nu, T_buf)
+    sl_eff_m = sl_eff * mvm
+    zero_m = torch.zeros_like(u)
+    neg_sl_eff = -sl_eff
+    nlag_eq0 = (nlag == 0) if max_nlag >= 1 else None
+    nlag_eq1 = (nlag == 1) if max_nlag >= 2 else None
 
     for j in range(P_rem):
         if j < n_flush:
@@ -802,12 +920,39 @@ def calm_free_response_wired_linear(
             eff_sp = torch.where(acc_drv, drive_cmd_base, eff_sp)
 
         if ncv > 0 and nmv > 0:
-            u, ua, xv, ue, integ, drive_cmd_base = act_step_fn(  # type: ignore[operator]
-                u, ua, xv, yt, integ, eff_sp, drive_cmd_base, pv_idx_safe, kp, ki_dt,
-                anti_windup, u_lo_pi, u_hi_pi, inner_pi_active, track_man_pi, track_u_drv,
-                inv_sl_nom, mvm, sl_eff, ulo_eff, uhi_eff, aa, one_m_aa, fs_base, fd, c_seat,
-                stick_mv, cap_on, c_lo, c_hi, gam, mvf, q_anchor, mv_gain,
-            )
+            if use_compiled:
+                u, ua, xv, ue, integ, drive_cmd_base = act_step_fn(  # type: ignore[operator]
+                    u, ua, xv, yt, integ, eff_sp, drive_cmd_base, pv_idx_safe, kp, ki_dt,
+                    anti_windup, u_lo_pi, u_hi_pi, inner_pi_active, track_man_pi, track_u_drv,
+                    inv_sl_nom, mvm, sl_eff, ulo_eff, uhi_eff, aa, one_m_aa, fs_base, fd, c_seat,
+                    stick_mv, cap_on, c_lo, c_hi, gam, mvf, q_anchor, mv_gain,
+                )
+            else:
+                pv = torch.gather(yt, 1, pv_idx_safe)
+                err = eff_sp - pv
+                di = ki_dt * err
+                u_cand = integ + di + kp * err
+                push = ((u_cand > u_hi_pi) & (di > 0.0)) | ((u_cand < u_lo_pi) & (di < 0.0))
+                di_eff = torch.where(anti_windup & push, zero_m, di)
+                int_act = torch.where(anti_windup, (integ + di_eff).clamp(u_lo_pi, u_hi_pi), integ + di_eff)
+                u_pi = (int_act + kp * err).clamp(u_lo_pi, u_hi_pi)
+                integ = torch.where(inner_pi_active, int_act, torch.where(track_man_pi, drive_cmd_base - kp * err, integ))
+                u_drive_tgt = torch.where(inner_pi_active, u_pi, drive_cmd_base)
+
+                a_plant = ((u_drive_tgt - u) * inv_sl_nom).clamp(-1.0, 1.0)
+                ut = (u + a_plant * sl_eff_m).clamp(ulo_eff, uhi_eff)
+                u = u + (ut - u).clamp(neg_sl_eff, sl_eff) * mvm
+                drive_cmd_base = torch.where(track_u_drv, u, drive_cmd_base)
+
+                ua = aa * ua + one_m_aa * u
+                dl = ua - xv
+                fs_eff = fs_base * (1.0 + c_seat * torch.exp(-xv.clamp_min(0.0) / 0.12)) if has_cseat else fs_base
+                xv_n = torch.where(dl.abs() > fs_eff, ua - torch.sign(dl) * fd, xv).clamp(0.0, 1.0)
+                xv = torch.where(stick_mv, xv, xv_n) if has_stick else xv_n
+                if has_cap:
+                    xv = torch.where(cap_on, xv.clamp(c_lo, c_hi), xv)
+                q_raw = valve_flow(xv, gam, mvf)
+                ue = (valve_authority(q_raw, q_anchor, mv_gain) * mvf) if has_auth else q_raw
         else:
             ue = torch.empty((B, 0), dtype=phys_dt, device=dev)
         t_pos = dmax + 1 + j
@@ -839,18 +984,45 @@ def calm_free_response_wired_linear(
         else:
             ud_j = u0_d.unsqueeze(-1)
 
-        sr, si, l1, l2, v, yt = dyn_step_fn(  # type: ignore[operator]
-            sr, si, l1, l2, v, ud_j.contiguous() if use_compiled else ud_j,
-            lr_j.contiguous() if (use_compiled and has_warp) else lr_j,
-            li_j.contiguous() if (use_compiled and has_warp) else li_j,
-            one_m_lr_j.contiguous() if (use_compiled and has_warp) else one_m_lr_j,
-            K_cr, K_ci, bias, od_seq[:, j].contiguous() if use_compiled else od_seq[:, j],
-            nlag,
-            al_j.contiguous() if (use_compiled and has_warp) else al_j,
-            bl_j.contiguous() if (use_compiled and has_warp) else bl_j,
-            ig_mask, lam_ig, vc_ig,
-            inv_tint, wa, ck, wb, wc, rowm,
-        )
+        if use_compiled:
+            sr, si, l1, l2, v, yt = dyn_step_fn(  # type: ignore[operator]
+                sr, si, l1, l2, v, ud_j.contiguous(),
+                lr_j.contiguous() if has_warp else lr_j,
+                li_j.contiguous() if has_warp else li_j,
+                one_m_lr_j.contiguous() if has_warp else one_m_lr_j,
+                K_cr, K_ci, bias, od_seq_t[j],
+                nlag,
+                al_j.contiguous() if has_warp else al_j,
+                bl_j.contiguous() if has_warp else bl_j,
+                ig_mask, lam_ig, vc_ig,
+                inv_tint, wa, ck, wb, wc, rowm,
+            )
+        else:
+            sr_n = lr_j * sr - li_j * si + one_m_lr_j * ud_j
+            si_n = lr_j * si + li_j * sr - li_j * ud_j
+            sr, si = sr_n, si_n
+            fast = (K_cr * sr - K_ci * si).sum(dim=(-2, -1)) + bias + od_seq_t[j]
+            if max_nlag == 0:
+                fl = fast
+            elif max_nlag == 1:
+                l1 = al_j * l1 + bl_j * fast
+                assert nlag_eq0 is not None
+                fl = torch.where(nlag_eq0, fast, l1)
+            else:
+                l1 = al_j * l1 + bl_j * fast
+                l2 = al_j * l2 + bl_j * l1
+                assert nlag_eq0 is not None and nlag_eq1 is not None
+                fl = torch.where(nlag_eq0, fast, torch.where(nlag_eq1, l1, l2))
+            if has_ig:
+                vs = (v + (fl + lam_ig * (v - vc_ig)) * inv_tint).clamp(*LEV_STOP)
+                v = torch.where(ig_mask, vs, fl).clamp(-60.0, 60.0).nan_to_num(0.0, 0.0, 0.0)
+            else:
+                v = fl.clamp(-60.0, 60.0).nan_to_num(0.0, 0.0, 0.0)
+            yt = (
+                apply_output_curve(v, wa, curve_kind=ck, wb=wb, wc=wc) * rowm
+                if has_ck
+                else apply_output_curve(v, wa) * rowm
+            )
 
         if has_dvr and dvr_b is not None and dvsel is not None:
             if has_dv_delay and dv_lag is not None and dv_col is not None and b_ar_dv is not None:
@@ -858,8 +1030,9 @@ def calm_free_response_wired_linear(
             else:
                 dv_vals = torch.gather(d_seq[:, j, :nd], 1, dvsel)
             yt = torch.where(dvr_b, dv_vals * rowm, yt)
-        ys_out[:, j] = yt
+        ys_out_t[j] = yt
 
+    ys_out = ys_out_t.transpose(0, 1).contiguous()
     if prefix_ys:
         return torch.cat((torch.stack(prefix_ys, dim=1), ys_out), dim=1)
     return ys_out
@@ -868,5 +1041,7 @@ def calm_free_response_wired_linear(
 __all__ = [
     "calm_free_response_wired_linear",
     "compute_wired_port_trust_mask",
+    "is_wired_calm_compile_enabled",
     "linearize_wired_closed_loop_volterra",
+    "set_wired_calm_compile",
 ]
