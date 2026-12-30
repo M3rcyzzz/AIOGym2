@@ -578,6 +578,15 @@ def _parse_m6_label(name, cmd=None, config=None, rows=None, done_rows=None):
         ('siso' in parts) or (include_siso and stage in ('', 'phase1'))
     )
     is_p1_aux_siso = is_p1_siso and ('aux' in parts)
+    cfg_dual = _cfg_get(cfg, 'phase1_dual_rollout')
+    cmd_dual = _bool_flag(toks, '--phase1-dual-rollout', '--no-phase1-dual-rollout')
+    if cfg_dual is not None:
+        raw_dual = bool(cfg_dual)
+    elif cmd_dual is not None:
+        raw_dual = bool(cmd_dual)
+    else:
+        raw_dual = ('dual' in parts)
+    is_p1_dual = (not is_explicit_p2) and (not is_p2_aac) and (not is_p2_rloo) and raw_dual
     en_bits = [base_en]
     zh_bits = [base_zh]
     if is_m62:
@@ -587,6 +596,9 @@ def _parse_m6_label(name, cmd=None, config=None, rows=None, done_rows=None):
         elif is_p2_rloo:
             en_bits.append('Phase 2 Black-Box RL')
             zh_bits.append('二阶段纯黑盒强化学习')
+        elif is_p1_dual:
+            en_bits.append('Phase 1 Dual-Rollout')
+            zh_bits.append('一阶段双轨闭环分歧训练')
         elif phase1_teacher in ('omniplan', 'priv_teacher'):
             if is_p1_siso:
                 en_bits.append('Phase 1 Distillation + SISO')

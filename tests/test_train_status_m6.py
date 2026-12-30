@@ -1003,7 +1003,25 @@ assert.equal(displayLabelOf(m5Retired, fullLabels, trZh, false), "AIO M.5.61M（
 assert.equal(isM6Run({{ name: "m61_flagship250m_s6101" }}), true);
 assert.equal(isModernRun({{ name: "m61_flagship250m_s6101" }}), true);
 
-// 7. M.6.2 paired recovery and whole-unit supervision labels distinguish s6207 / s6206 cleanly without breaking dynamic Phase 1 / Phase 2 backend labels
+// 7. M.6.2 dual-rollout, paired recovery, and whole-unit supervision labels distinguish s6208 / s6207 / s6206 cleanly without breaking dynamic Phase 1 / Phase 2 backend labels
+const m62DualRollout = {{
+  name: "m62_flagship250m_clean_zeroknob_wcl3b_dual_s6208",
+  trainer: "m6",
+  label: "AIO M.6.2.250M.ZeroKnob · Phase 1 Dual-Rollout · seed 6208",
+  label_zh: "AIO M.6.2.250M.ZeroKnob · 一阶段双轨闭环分歧训练 · 种子 6208",
+}};
+assert.equal(displayLabelOf(m62DualRollout, fullLabels, trEn, false), "AIO M.6.2.250M.ZeroKnob (250M, dual-rollout)");
+assert.equal(displayLabelOf(m62DualRollout, fullLabels, trZh, false), "AIO M.6.2.250M.ZeroKnob（2.5 亿参数 · 双轨闭环分歧训练）");
+
+const m62DualRolloutP2 = {{
+  name: "m62_flagship250m_clean_zeroknob_wcl3b_dual_p2_aac_s6209",
+  trainer: "m6",
+  label: "AIO M.6.2.250M.ZeroKnob · Phase 2 Closed-Loop RL · seed 6209",
+  label_zh: "AIO M.6.2.250M.ZeroKnob · 二阶段闭环强化学习 · 种子 6209",
+}};
+assert.equal(displayLabelOf(m62DualRolloutP2, fullLabels, trEn, false), "AIO M.6.2.250M.ZeroKnob · Phase 2 Closed-Loop RL");
+assert.equal(displayLabelOf(m62DualRolloutP2, fullLabels, trZh, false), "AIO M.6.2.250M.ZeroKnob · 二阶段闭环强化学习");
+
 const m62PairedRecovery = {{
   name: "m62_flagship250m_clean_zeroknob_wcl3b_pairrec_s6207",
   trainer: "m6",
@@ -1130,6 +1148,58 @@ def test_m6_stage_all_label_switches_to_phase2_from_live_metrics_or_step():
     )
     assert en_p2_step == "AIO M.6.2.250M.ZeroKnob · Phase 2 Black-Box RL · seed 6201"
     assert zh_p2_step == "AIO M.6.2.250M.ZeroKnob · 二阶段纯黑盒强化学习 · 种子 6201"
+
+
+def test_m62_dual_rollout_label_parsing():
+    """Outcome-verified dual-rollout Phase 1 runs emit clean bilingual labels via config, CLI, or name token."""
+    cfg_dual = {
+        "model_name": "AIO M.6.2.250M.ZeroKnob",
+        "params": 249_775_266,
+        "m6_cfg": {"obs_version": "clean_v2", "action_space": "box_v2", "edge_gate_mode": "softmax_sink"},
+        "train_cfg": {
+            "stage": "phase1",
+            "phase1_teacher": "omniplan",
+            "phase1_dual_rollout": True,
+            "include_siso": True,
+            "seed": 6208,
+        },
+    }
+    en, zh = ts._parse_m6_label("m62_flagship250m_clean_zeroknob_wcl3b_dual_s6208", config=cfg_dual)
+    assert en == "AIO M.6.2.250M.ZeroKnob · Phase 1 Dual-Rollout · seed 6208"
+    assert zh == "AIO M.6.2.250M.ZeroKnob · 一阶段双轨闭环分歧训练 · 种子 6208"
+
+    # CLI detection when config is absent
+    en_cli, zh_cli = ts._parse_m6_label(
+        "m62_flagship250m_clean_zeroknob_wcl3b_s6208",
+        cmd=["python3", "scripts/train_m6.py", "--m6-flagship", "--phase1-dual-rollout", "--seed", "6208"],
+    )
+    assert en_cli == "AIO M.6.2.250M.ZeroKnob · Phase 1 Dual-Rollout · seed 6208"
+    assert zh_cli == "AIO M.6.2.250M.ZeroKnob · 一阶段双轨闭环分歧训练 · 种子 6208"
+
+    # Name-only fallback when neither config nor CLI specifies phase1_dual_rollout
+    en_name, zh_name = ts._parse_m6_label("m62_flagship250m_clean_zeroknob_wcl3b_dual_s6208")
+    assert en_name == "AIO M.6.2.250M.ZeroKnob · Phase 1 Dual-Rollout · seed 6208"
+    assert zh_name == "AIO M.6.2.250M.ZeroKnob · 一阶段双轨闭环分歧训练 · 种子 6208"
+
+    # Explicit Phase 2 transition overrides Phase 1 dual-rollout label cleanly
+    cfg_all = {
+        **cfg_dual,
+        "train_cfg": {
+            **cfg_dual["train_cfg"],
+            "stage": "all",
+            "phase1_iters": 500,
+            "phase2_iters": 200,
+            "phase2_algo": "aac",
+        },
+    }
+    en_p2, zh_p2 = ts._parse_m6_label(
+        "m62_flagship250m_clean_zeroknob_wcl3b_dual_s6208",
+        config=cfg_all,
+        rows=[{"step": 505, "phase": "phase2"}],
+        done_rows=505,
+    )
+    assert en_p2 == "AIO M.6.2.250M.ZeroKnob · Phase 2 Closed-Loop RL · seed 6208"
+    assert zh_p2 == "AIO M.6.2.250M.ZeroKnob · 二阶段闭环强化学习 · 种子 6208"
 
 
 def test_parse_colab_usage_output_and_quota_collection(tmp_path):
