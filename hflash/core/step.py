@@ -454,7 +454,7 @@ def observe(
         H5 physical loss `J` (`StepOut.erc`) against their delayed feasible steady-state
         reference `state.rhist` rather than literal `cv_target`. Neither `c["rst"]` nor
         `state.rhist`/`rtgt` is ever exposed in `Obs` (preserving zero-leakage conformance
-        Gates 3 & 7); external auditors evaluating public-only APCs can inspect both metrics
+        Gates 3 & 7); external auditors evaluating public-only controllers can inspect both metrics
         side by side via `hflash.bench.audit.compute_public_work_order_audit` or
         `RolloutResult.work_order_audit`.
     """

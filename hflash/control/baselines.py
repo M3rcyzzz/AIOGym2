@@ -1182,27 +1182,6 @@ class AdaptiveMPC:
 
     @torch.no_grad()
     def act(self, obs: Obs) -> torch.Tensor:
-        if self._buckets is not None:
-            mv_ref = obs["mv_pos"]
-            mv_t = mv_ref if isinstance(mv_ref, torch.Tensor) else torch.as_tensor(mv_ref)
-            if mv_t.ndim != 2 or int(mv_t.shape[0]) != self._batch_size:
-                raise ValueError(
-                    f"Per-unit StaticMPC expected batched obs with leading batch size {self._batch_size}, "
-                    f"got mv_pos shape {tuple(mv_t.shape)}"
-                )
-            out_buf: Optional[torch.Tensor] = None
-            for idxs, idx_cpu, sub_ctl in self._buckets:
-                sub_obs = _slice_obs_rows(obs, idxs, idx_cpu, self._batch_size)
-                sub_a = sub_ctl.act(sub_obs)
-                if out_buf is None:
-                    out_buf = torch.empty(
-                        (self._batch_size, int(sub_a.shape[-1])),
-                        dtype=sub_a.dtype,
-                        device=sub_a.device,
-                    )
-                out_buf.index_copy_(0, idx_cpu.to(device=out_buf.device), sub_a)
-            assert out_buf is not None
-            return out_buf
         sig = _extract_public_signals(obs, ref_zwr=self._zwr)
         y_rel = sig["y_rel"]
         y_prev_rel = sig["y_prev_rel"]

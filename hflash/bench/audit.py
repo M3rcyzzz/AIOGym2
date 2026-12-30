@@ -690,7 +690,7 @@ class PublicWorkOrderAuditAccumulator:
     from literal public work-order tracking error (`(yt - obs["cv_target"]) / band * trk`) (#727).
 
     Runs strictly on the evaluator side (never passed to controllers and never exposed in
-    `observe()`) so external auditors evaluating public-only APCs have exact accounting of
+    `observe()`) so external auditors evaluating public-only controllers have exact accounting of
     both metrics and resting-row (`rst`) sign-opposition without leaking hidden steady-state
     solutions (`rhist`/`rtgt`/`rst`).
     """
