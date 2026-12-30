@@ -5760,6 +5760,7 @@ def observe_wired(
     obs_version: Literal["v1", "v2", "v3"] = "v3",
     readback_mask: Optional[torch.Tensor] = None,
     mask_readback: bool = False,
+    include_cv_limit_semantics: bool = False,
 ) -> dict[str, Any]:
     """Construct standard `Obs` plus read-only wiring telemetry (respecting `expose_role_to_policy` & readback mask)."""
     from hflash.core.step import observe
@@ -5773,6 +5774,7 @@ def observe_wired(
         obs_version=obs_version,
         readback_mask=readback_mask,
         mask_readback=mask_readback,
+        include_cv_limit_semantics=include_cv_limit_semantics,
     )
     out: dict[str, Any] = dict(base_obs)
     w: Optional[CompiledWiring] = batch.wiring_spec

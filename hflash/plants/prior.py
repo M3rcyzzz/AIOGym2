@@ -4335,6 +4335,9 @@ def task_arrays(p: Mapping[str, torch.Tensor], tgt: torch.Tensor) -> dict[str, t
     lo = torch.where(zon & torch.isfinite(p["lo"]), p["lo"], -1e6 * one)
     hi = torch.where(zon & torch.isfinite(p["hi"]), p["hi"], 1e6 * one)
     # Explicit operator-known active-bound booleans (#508): never inferred from display span plo/phi.
+    # NOTE (#742): `lo_active`/`hi_active` keep legacy `1.0` on tracked CVs (display-range presence)
+    # for backward compatibility; hard process-limit enforcement is governed strictly by finite
+    # `lo > -5e5` / `hi < 5e5` (exposed opt-in via `observe(..., include_cv_limit_semantics=True)`).
     lo_active = torch.where(trk, one, torch.where(zon, torch.isfinite(p["lo"]).to(tgt.dtype), zero))
     hi_active = torch.where(trk, one, torch.where(zon, torch.isfinite(p["hi"]).to(tgt.dtype), zero))
     return dict(

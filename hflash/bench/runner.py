@@ -121,6 +121,7 @@ def _run_stay(
     cold_start_prev_u: Literal["equilibrium", "current"] = "equilibrium",
     cold_start_held_sample: Literal["noiseless", "observed"] = "noiseless",
     include_wiring_role: bool = False,
+    include_cv_limit_semantics: bool = False,
     trace_indices: Optional[Sequence[int]] = None,
     audit_diff_tol: float = 1e-3,
     audit_flat_min_k: int = 130,
@@ -255,6 +256,7 @@ def _run_stay(
                     unpaired=eff_unpaired,
                     obs_version=profile.version,
                     include_wiring_role=include_wiring_role,
+                    include_cv_limit_semantics=include_cv_limit_semantics,
                 )
                 if privileged:
                     raw_a = ctl.act(batch, st, k, obs)
@@ -401,6 +403,7 @@ def _run_stay(
         "cold_start_prev_u": cold_start_prev_u,
         "cold_start_held_sample": cold_start_held_sample,
         "include_wiring_role": bool(include_wiring_role),
+        "include_cv_limit_semantics": bool(include_cv_limit_semantics),
         "steps_per_window": int(n_steps),
         "n_windows": len(batch_list),
         "total_steps": int(n_steps * len(batch_list)),
@@ -446,6 +449,9 @@ class PublicRunner:
     Pass `cold_start_held_sample="observed"` to opt in to initializing slow-analyzer hold/pending
     buffers from the tick-0 public reading instead of noiseless `yt` (defaults to `"noiseless"`
     for bit-exact locked compatibility, #739).
+    Pass `include_cv_limit_semantics=True` to opt in to exposing per-side `"cv_lo_is_process_limit"`
+    and `"cv_hi_is_process_limit"` masks in `Obs` (distinguishing display range vs enforced hard
+    process limits; defaults to `False` for bit-exact locked compatibility, #742).
     """
 
     def __init__(
@@ -460,6 +466,7 @@ class PublicRunner:
         cold_start_prev_u: Literal["equilibrium", "current"] = "equilibrium",
         cold_start_held_sample: Literal["noiseless", "observed"] = "noiseless",
         include_wiring_role: bool = False,
+        include_cv_limit_semantics: bool = False,
     ) -> None:
         if cold_start_prev_u not in ("equilibrium", "current"):
             raise ValueError(
@@ -480,6 +487,7 @@ class PublicRunner:
         self.cold_start_prev_u: Literal["equilibrium", "current"] = cold_start_prev_u
         self.cold_start_held_sample: Literal["noiseless", "observed"] = cold_start_held_sample
         self.include_wiring_role = bool(include_wiring_role)
+        self.include_cv_limit_semantics = bool(include_cv_limit_semantics)
 
     def run(
         self,
@@ -512,6 +520,7 @@ class PublicRunner:
             cold_start_prev_u=self.cold_start_prev_u,
             cold_start_held_sample=self.cold_start_held_sample,
             include_wiring_role=self.include_wiring_role,
+            include_cv_limit_semantics=self.include_cv_limit_semantics,
             trace_indices=trace_indices,
             audit_diff_tol=audit_diff_tol,
             audit_flat_min_k=audit_flat_min_k,
@@ -536,6 +545,7 @@ class PrivilegedRunner:
         cold_start_prev_u: Literal["equilibrium", "current"] = "equilibrium",
         cold_start_held_sample: Literal["noiseless", "observed"] = "noiseless",
         include_wiring_role: bool = False,
+        include_cv_limit_semantics: bool = False,
     ) -> None:
         if cold_start_prev_u not in ("equilibrium", "current"):
             raise ValueError(
@@ -556,6 +566,7 @@ class PrivilegedRunner:
         self.cold_start_prev_u: Literal["equilibrium", "current"] = cold_start_prev_u
         self.cold_start_held_sample: Literal["noiseless", "observed"] = cold_start_held_sample
         self.include_wiring_role = bool(include_wiring_role)
+        self.include_cv_limit_semantics = bool(include_cv_limit_semantics)
 
     def run(
         self,
@@ -583,6 +594,7 @@ class PrivilegedRunner:
             cold_start_prev_u=self.cold_start_prev_u,
             cold_start_held_sample=self.cold_start_held_sample,
             include_wiring_role=self.include_wiring_role,
+            include_cv_limit_semantics=self.include_cv_limit_semantics,
             trace_indices=trace_indices,
             audit_diff_tol=audit_diff_tol,
             audit_flat_min_k=audit_flat_min_k,
