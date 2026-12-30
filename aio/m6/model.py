@@ -36,6 +36,11 @@ from aio.m2_net import (
     resolve_lag_bins,
     resolve_mv_unit_slew,
 )
+from aio.m6.edge_pipe_v2 import (
+    BiCausalEdgePipeBridge,
+    BiCausalEdgePipeState,
+    BiCausalNormEdgePipe,
+)
 from aio.m6.latent_coord_v2 import (
     CascadedMSState,
     CascadedMSVelocityEMA,
@@ -50,6 +55,7 @@ MF_M6_V2: int = 20
 VALID_OBS_VERSIONS: tuple[str, ...] = ("m2_legacy", "clean_v2")
 VALID_ACTION_SPACES: tuple[str, ...] = ("slew_v1", "box_v2")
 VALID_EDGE_GATE_MODES: tuple[str, ...] = ("sigmoid_sq", "softmax_sink")
+VALID_EDGE_PIPE_MODES: tuple[str, ...] = ("gapless", "bicausal_bridge", "bicausal")
 BOX_V2_LINEAR: float = 0.04
 BOX_V2_CUBIC: float = 0.46
 BOX_V2_MAX_DELTA: float = BOX_V2_LINEAR + BOX_V2_CUBIC
@@ -105,6 +111,7 @@ class M6Config:
     edge_gate_mode: str = "sigmoid_sq"
     phys_log_n: bool = False
     use_latent_coord_v2: bool = False
+    edge_pipe_mode: str = "gapless"
 
     def __post_init__(self) -> None:
         if self.size in M6_SIZES:
@@ -128,6 +135,9 @@ class M6Config:
         eg_m = str(self.edge_gate_mode).strip()
         if eg_m not in VALID_EDGE_GATE_MODES:
             raise ValueError(f"Unsupported edge_gate_mode={self.edge_gate_mode!r}; expected one of {VALID_EDGE_GATE_MODES}")
+        ep_m = str(self.edge_pipe_mode).strip()
+        if ep_m not in VALID_EDGE_PIPE_MODES:
+            raise ValueError(f"Unsupported edge_pipe_mode={self.edge_pipe_mode!r}; expected one of {VALID_EDGE_PIPE_MODES}")
         use_t = bool(self.use_temporal)
         dff_map = M6_SIZE_DFF if use_t else M6_SIZE_DFF_NO_TEMPORAL
         d_ff = self.d_ff if self.d_ff > 0 else dff_map.get(self.size, _default_d_ff(d_ch, use_temporal=use_t))
@@ -140,6 +150,7 @@ class M6Config:
         object.__setattr__(self, "edge_gate_mode", eg_m)
         object.__setattr__(self, "phys_log_n", bool(self.phys_log_n))
         object.__setattr__(self, "use_latent_coord_v2", bool(self.use_latent_coord_v2))
+        object.__setattr__(self, "edge_pipe_mode", ep_m)
 
     @property
     def cf_dim(self) -> int:
@@ -1021,6 +1032,7 @@ class M6State:
     t_min_filled: int = 0
     ms_cv_state: Optional[CascadedMSState] = None  # (B, C, d_ms) e1/e2 when use_latent_coord_v2=True
     ms_mv_state: Optional[CascadedMSState] = None  # (B, M_slots, d_ms) e1/e2 when use_latent_coord_v2=True
+    bicausal_state: Optional[BiCausalEdgePipeState] = None  # when edge_pipe_mode in ("bicausal_bridge", "bicausal")
 
     def _map(
         self,
@@ -1029,11 +1041,13 @@ class M6State:
         *,
         kv_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
         ms_fn: Optional[Callable[[CascadedMSState], CascadedMSState]] = None,
+        bc_fn: Optional[Callable[[BiCausalEdgePipeState], BiCausalEdgePipeState]] = None,
         t_all_full: Optional[bool] = None,
         t_min_filled: Optional[int] = None,
     ) -> "M6State":
         f_kv = fn if kv_fn is None else kv_fn
         f_ms = (lambda s: CascadedMSState(e1=fn(s.e1), e2=fn(s.e2))) if ms_fn is None else ms_fn
+        f_bc = (lambda s: s._map(fn)) if bc_fn is None else bc_fn
         return M6State(
             fn(self.gru_h), fn(self.prev_h), fn(self.edge_ema), fn(self.k_ring), fn(self.pipe_ring),
             fn(self.has_prev) if has_prev is None else has_prev, self.ptr, self.filled, self.step_count,
@@ -1045,6 +1059,7 @@ class M6State:
             self.t_min_filled if t_min_filled is None else int(t_min_filled),
             f_ms(self.ms_cv_state) if self.ms_cv_state is not None else None,
             f_ms(self.ms_mv_state) if self.ms_mv_state is not None else None,
+            f_bc(self.bicausal_state) if self.bicausal_state is not None else None,
         )
 
     def detach(self) -> "M6State":
@@ -1066,15 +1081,18 @@ class M6State:
             if self.ms_cv_state is not None else None,
             CascadedMSState(torch.zeros_like(self.ms_mv_state.e1), torch.zeros_like(self.ms_mv_state.e2))
             if self.ms_mv_state is not None else None,
+            self.bicausal_state.clear_short_term_context(keep_plant_memory=keep_plant_memory)
+            if self.bicausal_state is not None else None,
         )
 
 
 def _cat_m6_states(sts: Sequence[M6State]) -> M6State:
-    """Concatenate a sequence of `M6State` objects along batch dim 0 (including optional `CascadedMSState`)."""
+    """Concatenate a sequence of `M6State` objects along batch dim 0 (including optional MS & BiCausal states)."""
     s0 = sts[0]
     has_kv = s0.t_k_ring is not None
     has_ms_cv = s0.ms_cv_state is not None
     has_ms_mv = s0.ms_mv_state is not None
+    has_bc = s0.bicausal_state is not None
     return M6State(
         torch.cat([s.gru_h for s in sts], dim=0),
         torch.cat([s.prev_h for s in sts], dim=0),
@@ -1097,6 +1115,8 @@ def _cat_m6_states(sts: Sequence[M6State]) -> M6State:
             e1=torch.cat([s.ms_mv_state.e1 for s in sts if s.ms_mv_state is not None], dim=0),
             e2=torch.cat([s.ms_mv_state.e2 for s in sts if s.ms_mv_state is not None], dim=0),
         ) if has_ms_mv else None,
+        BiCausalEdgePipeState.cat([s.bicausal_state for s in sts if s.bicausal_state is not None])
+        if has_bc else None,
     )
 
 
@@ -2482,7 +2502,15 @@ class M6Policy(nn.Module):
         self.gru_out = nn.Linear(d, d, bias=False)
         nn.init.normal_(self.gru_out.weight, std=0.02 / math.sqrt(max(1.0, float(d) / 256.0)))
 
-        self.edge_pipe = GaplessEdgePipeM6(self.cfg)
+        if self.cfg.edge_pipe_mode == "bicausal":
+            self.edge_pipe: Union[GaplessEdgePipeM6, BiCausalNormEdgePipe] = BiCausalNormEdgePipe(self.cfg)
+            self.edge_pipe_bridge: Optional[BiCausalEdgePipeBridge] = None
+        elif self.cfg.edge_pipe_mode == "bicausal_bridge":
+            self.edge_pipe = GaplessEdgePipeM6(self.cfg)
+            self.edge_pipe_bridge = BiCausalEdgePipeBridge(self.cfg)
+        else:
+            self.edge_pipe = GaplessEdgePipeM6(self.cfg)
+            self.edge_pipe_bridge = None
         self.blocks = nn.ModuleList(
             [
                 CoupledGraphBlock(
@@ -2544,10 +2572,12 @@ class M6Policy(nn.Module):
         _configure_m6_dynamo()
         s_mode = str(seq_mode if seq_mode is not None else mode)
         st_mode = str(step_mode if step_mode is not None else mode)
-        sub_step = bool(step) and (not bool(step_fused))
-        self.edge_pipe.set_compile_hooks(
-            seq=bool(seq), step=sub_step, seq_mode=s_mode, step_mode=st_mode, dynamic=bool(dynamic), backend=str(backend)
-        )
+        eff_step_fused = bool(step_fused) and (self.cfg.edge_pipe_mode == "gapless")
+        sub_step = bool(step) and (not eff_step_fused)
+        if isinstance(self.edge_pipe, GaplessEdgePipeM6):
+            self.edge_pipe.set_compile_hooks(
+                seq=bool(seq), step=sub_step, seq_mode=s_mode, step_mode=st_mode, dynamic=bool(dynamic), backend=str(backend)
+            )
         last_li = len(self.blocks) - 1
         for li, blk in enumerate(self.blocks):
             blk.set_compile_hooks(
@@ -2576,7 +2606,7 @@ class M6Policy(nn.Module):
                 )
         if step:
             self._compiled_fns["step_active"] = True
-            if step_fused:
+            if eff_step_fused:
                 self._compiled_fns["step_pre_gru"] = _compile_m6_callable(
                     self._step_pre_gru_core, mode=st_mode, dynamic=bool(dynamic), backend=str(backend)
                 )
@@ -2600,7 +2630,8 @@ class M6Policy(nn.Module):
     def uncompile_modules(self) -> "M6Policy":
         """Clear all compiled fast-path hooks (returns `self` to eager execution)."""
         self._compiled_fns.clear()
-        self.edge_pipe.set_compile_hooks(seq=False, step=False)
+        if isinstance(self.edge_pipe, GaplessEdgePipeM6):
+            self.edge_pipe.set_compile_hooks(seq=False, step=False)
         for blk in self.blocks:
             blk.set_compile_hooks(seq=False, step=False)
         return self
@@ -2618,7 +2649,7 @@ class M6Policy(nn.Module):
         *,
         kv_dtype: Optional[torch.dtype] = None,
     ) -> M6State:
-        dev, w_p = torch.device(device), self.edge_pipe.max_lag + 1
+        dev = torch.device(device)
         st_dt = torch.float32 if dtype is None else dtype
         if kv_dtype is not None:
             kv_dt = kv_dtype
@@ -2641,14 +2672,30 @@ class M6Policy(nn.Module):
         t_f = torch.zeros(B, device=dev, dtype=torch.long) if n_t > 0 else None
         ms_cv_s = self.ms_ema.init_state(B, C, dev, st_dt) if self.ms_ema is not None else None
         ms_mv_s = self.ms_ema.init_state(B, M_slots, dev, st_dt) if self.ms_ema is not None else None
+        if self.cfg.edge_pipe_mode == "bicausal":
+            assert isinstance(self.edge_pipe, BiCausalNormEdgePipe)
+            edge_ema = torch.zeros(B, C, M_slots, 0, device=dev, dtype=st_dt)
+            k_ring = torch.zeros(B, M_slots, 0, 0, device=dev, dtype=st_dt)
+            pipe_ring = torch.zeros(B, M_slots, 0, 0, device=dev, dtype=st_dt)
+            bc_s: Optional[BiCausalEdgePipeState] = self.edge_pipe.init_state(B, C, M_slots, dev, st_dt)
+        else:
+            assert isinstance(self.edge_pipe, GaplessEdgePipeM6)
+            w_p = self.edge_pipe.max_lag + 1
+            edge_ema = torch.zeros(B, C, M_slots, self.edge_pipe.c_ema, device=dev, dtype=st_dt)
+            k_ring = torch.zeros(B, M_slots, w_p, self.edge_pipe.k_p, device=dev, dtype=st_dt)
+            pipe_ring = torch.zeros(B, M_slots, w_p, self.edge_pipe.k_pipe, device=dev, dtype=st_dt)
+            bc_s = (
+                self.edge_pipe_bridge.init_state(B, C, M_slots, dev, st_dt)
+                if self.edge_pipe_bridge is not None else None
+            )
         return M6State(
             torch.zeros(B, C + M_slots, self.cfg.d_ch, device=dev, dtype=st_dt),
             torch.zeros(B, C + M_slots, self.cfg.d_ch, device=dev, dtype=st_dt),
-            torch.zeros(B, C, M_slots, self.edge_pipe.c_ema, device=dev, dtype=st_dt),
-            torch.zeros(B, M_slots, w_p, self.edge_pipe.k_p, device=dev, dtype=st_dt),
-            torch.zeros(B, M_slots, w_p, self.edge_pipe.k_pipe, device=dev, dtype=st_dt),
+            edge_ema,
+            k_ring,
+            pipe_ring,
             torch.zeros(B, device=dev, dtype=torch.bool), 0, 0, 0, t_k, t_v, t_f, 0, False, 0,
-            ms_cv_s, ms_mv_s,
+            ms_cv_s, ms_mv_s, bc_s,
         )
 
     @staticmethod
@@ -2658,6 +2705,7 @@ class M6Policy(nn.Module):
             lambda t: t.repeat_interleave(k_i, dim=0).contiguous(),
             kv_fn=lambda t: t.transpose(0, 1).repeat_interleave(k_i, dim=1).contiguous().transpose(0, 1),
             ms_fn=lambda s: s.clone_expand(k_i),
+            bc_fn=lambda s: s.clone_expand(k_i),
         )
 
     @staticmethod
@@ -2667,6 +2715,7 @@ class M6Policy(nn.Module):
             lambda t: t[i].contiguous(),
             kv_fn=lambda t: t.transpose(0, 1).index_select(1, i).contiguous().transpose(0, 1),
             ms_fn=lambda s: s.select(i),
+            bc_fn=lambda s: s.select(i),
         )
 
     @staticmethod
@@ -2678,6 +2727,7 @@ class M6Policy(nn.Module):
             has_prev=state.has_prev & (~rm),
             kv_fn=lambda t: torch.where(rm_kv, torch.zeros_like(t.transpose(0, 1)), t.transpose(0, 1)).transpose(0, 1),
             ms_fn=lambda s: s.reset_rows(rm),
+            bc_fn=lambda s: s.reset_rows(rm),
             t_all_full=False,
             t_min_filled=0,
         )
@@ -2733,14 +2783,54 @@ class M6Policy(nn.Module):
             )
             if state.ms_mv_state is not None else None
         )
+        if state.bicausal_state is not None:
+            bc = state.bicausal_state
+            _exp_ms = lambda t, dim: _swap_mv_slots(torch.cat((t, torch.zeros_like(t)), dim=dim), ss, dim)  # noqa: E731
+            bc_2m: Optional[BiCausalEdgePipeState] = BiCausalEdgePipeState(
+                fwd_num_f=_exp_ms(bc.fwd_num_f, 2),
+                fwd_sq_f=bc.fwd_sq_f,
+                fwd_sk_f=_exp_ms(bc.fwd_sk_f, 1),
+                fwd_w_f=_exp_ms(bc.fwd_w_f, 1),
+                fwd_num_s=_exp_ms(bc.fwd_num_s, 2),
+                fwd_sq_s=_exp_ms(bc.fwd_sq_s, 2),
+                fwd_sk_s=_exp_ms(bc.fwd_sk_s, 1),
+                fwd_w_s=_exp_ms(bc.fwd_w_s, 1),
+                rev_num_f=_exp_ms(bc.rev_num_f, 2),
+                rev_sq_f=_exp_ms(bc.rev_sq_f, 1),
+                rev_sk_f=bc.rev_sk_f,
+                rev_w_f=_exp_ms(bc.rev_w_f, 1),
+                rev_num_s=_exp_ms(bc.rev_num_s, 2),
+                rev_sq_s=_exp_ms(bc.rev_sq_s, 1),
+                rev_sk_s=_exp_ms(bc.rev_sk_s, 2),
+                rev_w_s=_exp_ms(bc.rev_w_s, 1),
+                k_mv_ring=_exp_ms(bc.k_mv_ring, 1),
+                pipe_ring=_exp_ms(bc.pipe_ring, 1),
+                exc_ring=_exp_ms(bc.exc_ring, 1),
+                k_cv_ring=bc.k_cv_ring,
+                ptr=bc.ptr,
+                filled=bc.filled,
+                rev_ptr=bc.rev_ptr,
+                rev_filled=bc.rev_filled,
+            )
+        else:
+            bc_2m = None
 
         return M6State(
             gru_h_2m, prev_h_2m, edge_ema_2m, k_ring_2m, pipe_ring_2m,
             state.has_prev, state.ptr, state.filled, state.step_count,
             _exp_kv(state.t_k_ring), _exp_kv(state.t_v_ring), state.t_filled,
             state.t_ptr, state.t_all_full, state.t_min_filled,
-            ms_cv_2m, ms_mv_2m,
+            ms_cv_2m, ms_mv_2m, bc_2m,
         )
+
+    def _bicausal_exc_and_conf(
+        self, mv_slot: torch.Tensor, mm_slot: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Extract strictly sign-even excitation magnitude & confirmation mask from public `mv_slot`."""
+        exc_u = mv_slot[..., 1]
+        conf_idx = 13 if self.cfg.obs_version == "clean_v2" else 15
+        conf_m = mv_slot[..., conf_idx] * mm_slot
+        return exc_u, conf_m
 
     def _seq_embed_core(
         self, cv_feat: torch.Tensor, mv_feat: torch.Tensor, pair_prior: torch.Tensor,
@@ -3431,7 +3521,7 @@ class M6Policy(nn.Module):
         B, T, C, _ = cv_feat.shape
         M, dev, dt = mv_feat.shape[2], cv_feat.device, cv_feat.dtype
         if state is not None:
-            st_ms = int(state.edge_ema.shape[2])
+            st_ms = int(state.edge_ema.shape[2]) if state.bicausal_state is None else int(state.bicausal_state.k_mv_ring.shape[1])
             if st_ms == 2 * M:
                 use_compact = False
             elif st_ms == M:
@@ -3442,7 +3532,7 @@ class M6Policy(nn.Module):
                     use_compact = False
             else:
                 raise ValueError(
-                    f"M6State edge_ema slot count {st_ms} incompatible with M={M} (expected {M} or {2 * M})"
+                    f"M6State slot count {st_ms} incompatible with M={M} (expected {M} or {2 * M})"
                 )
         else:
             use_compact = bool(compact_ms)
@@ -3486,16 +3576,51 @@ class M6Policy(nn.Module):
         need_sel_aux = bool(return_aux) and self.cfg.selective_graph
         skip_last_cv_tail = (not bool(return_features)) and (not need_sel_aux)
         use_v2 = self.latent_readout is not None
-        if need_sel_aux:
-            e_cm, d_cv, ema_end, k_r, p_r, ptr_n, fill_n, z_pipe = self.edge_pipe.forward_seq(
-                h[:, :, :C], dh[:, :, :C], h[:, :, C:], dh[:, :, C:], mv_slot, prior_slot, cv_mask, mm_slot, w_slot, state,
-                return_sel_logits=True,
-            )
+        if self.cfg.edge_pipe_mode == "bicausal":
+            assert isinstance(self.edge_pipe, BiCausalNormEdgePipe)
+            exc_u, conf_m = self._bicausal_exc_and_conf(mv_slot, mm_slot)
+            bc_in = state.bicausal_state if state is not None else None
+            if need_sel_aux:
+                e_cm, d_cv, bc_n, z_pipe = self.edge_pipe.forward_seq(
+                    h[:, :, :C], dh[:, :, :C], h[:, :, C:], dh[:, :, C:], mv_slot, prior_slot,
+                    cv_mask, mm_slot, w_slot, bc_in,
+                    confirm_mask=conf_m, excitation_u=exc_u, return_sel_logits=True,
+                )
+            else:
+                e_cm, d_cv, bc_n = self.edge_pipe.forward_seq(
+                    h[:, :, :C], dh[:, :, :C], h[:, :, C:], dh[:, :, C:], mv_slot, prior_slot,
+                    cv_mask, mm_slot, w_slot, bc_in,
+                    confirm_mask=conf_m, excitation_u=exc_u,
+                )
+                z_pipe = None
+            ema_end = torch.zeros(B, C, Ms, 0, device=dev, dtype=torch.float32)
+            k_r = torch.zeros(B, Ms, 0, 0, device=dev, dtype=torch.float32)
+            p_r = torch.zeros(B, Ms, 0, 0, device=dev, dtype=torch.float32)
+            ptr_n = 0
+            fill_n = 0
         else:
-            e_cm, d_cv, ema_end, k_r, p_r, ptr_n, fill_n = self.edge_pipe.forward_seq(
-                h[:, :, :C], dh[:, :, :C], h[:, :, C:], dh[:, :, C:], mv_slot, prior_slot, cv_mask, mm_slot, w_slot, state
-            )
-            z_pipe = None
+            assert isinstance(self.edge_pipe, GaplessEdgePipeM6)
+            if need_sel_aux:
+                e_cm, d_cv, ema_end, k_r, p_r, ptr_n, fill_n, z_pipe = self.edge_pipe.forward_seq(
+                    h[:, :, :C], dh[:, :, :C], h[:, :, C:], dh[:, :, C:], mv_slot, prior_slot, cv_mask, mm_slot, w_slot, state,
+                    return_sel_logits=True,
+                )
+            else:
+                e_cm, d_cv, ema_end, k_r, p_r, ptr_n, fill_n = self.edge_pipe.forward_seq(
+                    h[:, :, :C], dh[:, :, :C], h[:, :, C:], dh[:, :, C:], mv_slot, prior_slot, cv_mask, mm_slot, w_slot, state
+                )
+                z_pipe = None
+            if self.edge_pipe_bridge is not None:
+                exc_u, conf_m = self._bicausal_exc_and_conf(mv_slot, mm_slot)
+                bc_in = state.bicausal_state if state is not None else None
+                e_cm, d_cv, bc_n = self.edge_pipe_bridge.forward_seq(
+                    h[:, :, :C], dh[:, :, :C], h[:, :, C:], dh[:, :, C:], mv_slot, prior_slot,
+                    cv_mask, mm_slot, w_slot, bc_in,
+                    base_e_cm=e_cm, base_delta_h_cv=d_cv,
+                    confirm_mask=conf_m, excitation_u=exc_u,
+                )
+            else:
+                bc_n = None
 
         h_cv_in = h[:, :, :C] + d_cv
         h_mv_in = h[:, :, C:]
@@ -3573,6 +3698,7 @@ class M6Policy(nn.Module):
             t_k_n, t_v_n, t_f_n, t_ptr_n, t_af_n, t_min_n,
             ms_cv_n.detach() if ms_cv_n is not None else None,
             ms_mv_n.detach() if ms_mv_n is not None else None,
+            bc_n.detach() if bc_n is not None else None,
         )
         out: dict[str, Any] = {"mu_phys": mu_p, "log_std_phys": ls_p, "a_can": a_can, "a_pub": a_pub, "state": st_n}
         if self.cfg.action_space == "box_v2":
@@ -3616,7 +3742,7 @@ class M6Policy(nn.Module):
         M, dev, dt = mv_feat.shape[1], cv_feat.device, cv_feat.dtype
         fresh_state = state is None
         if state is not None:
-            st_ms = int(state.edge_ema.shape[2])
+            st_ms = int(state.edge_ema.shape[2]) if state.bicausal_state is None else int(state.bicausal_state.k_mv_ring.shape[1])
             if st_ms == 2 * M:
                 use_compact = False
             elif st_ms == M:
@@ -3627,7 +3753,7 @@ class M6Policy(nn.Module):
                     use_compact = False
             else:
                 raise ValueError(
-                    f"M6State edge_ema slot count {st_ms} incompatible with M={M} (expected {M} or {2 * M})"
+                    f"M6State slot count {st_ms} incompatible with M={M} (expected {M} or {2 * M})"
                 )
         else:
             use_compact = bool(compact_ms)
@@ -3836,10 +3962,31 @@ class M6Policy(nn.Module):
             edge_meta = None
             temp_meta = None
 
-        e_cm, d_cv, ema_n, k_r, p_r, ptr_n, fill_n = self.edge_pipe.forward_step(
-            h[:, :C], dh[:, :C], h[:, C:], dh[:, C:], mv_slot, prior_slot, cv_mask, mm_slot, w_slot, st,
-            inplace_state=eff_inplace, step_meta=edge_meta,
-        )
+        if self.cfg.edge_pipe_mode == "bicausal":
+            assert isinstance(self.edge_pipe, BiCausalNormEdgePipe)
+            exc_u, conf_m = self._bicausal_exc_and_conf(mv_slot, mm_slot)
+            e_cm, d_cv, bc_n = self.edge_pipe.step(
+                h[:, :C], dh[:, :C], h[:, C:], dh[:, C:], mv_slot, prior_slot,
+                cv_mask, mm_slot, w_slot, st.bicausal_state,
+                confirm_mask=conf_m, excitation_u=exc_u, inplace_state=eff_inplace,
+            )
+            ema_n, k_r, p_r, ptr_n, fill_n = st.edge_ema, st.k_ring, st.pipe_ring, 0, 0
+        else:
+            assert isinstance(self.edge_pipe, GaplessEdgePipeM6)
+            e_cm, d_cv, ema_n, k_r, p_r, ptr_n, fill_n = self.edge_pipe.forward_step(
+                h[:, :C], dh[:, :C], h[:, C:], dh[:, C:], mv_slot, prior_slot, cv_mask, mm_slot, w_slot, st,
+                inplace_state=eff_inplace, step_meta=edge_meta,
+            )
+            if self.edge_pipe_bridge is not None:
+                exc_u, conf_m = self._bicausal_exc_and_conf(mv_slot, mm_slot)
+                e_cm, d_cv, bc_n = self.edge_pipe_bridge.step(
+                    h[:, :C], dh[:, :C], h[:, C:], dh[:, C:], mv_slot, prior_slot,
+                    cv_mask, mm_slot, w_slot, st.bicausal_state,
+                    base_e_cm=e_cm, base_delta_h_cv=d_cv,
+                    confirm_mask=conf_m, excitation_u=exc_u, inplace_state=eff_inplace,
+                )
+            else:
+                bc_n = None
         h_cv_in = h[:, :C] + d_cv
         h_mv_in = h[:, C:]
         if self.ms_ema is not None:
@@ -3883,6 +4030,7 @@ class M6Policy(nn.Module):
             t_k_n, t_v_n, t_f_n, t_ptr_n, t_af_n, t_min_n,
             ms_cv_n.detach() if ms_cv_n is not None else None,
             ms_mv_n.detach() if ms_mv_n is not None else None,
+            bc_n.detach() if bc_n is not None else None,
         )
         out = {"mu_phys": mu_p, "log_std_phys": ls_p, "a_can": a_can, "a_pub": a_pub, "state": st_n}
         if self.cfg.action_space == "box_v2":
@@ -4460,7 +4608,7 @@ __all__ = [
     "BOX_V2_CUBIC", "BOX_V2_LINEAR", "BOX_V2_MAX_DELTA", "CF_M6", "FORBIDDEN_DEPLOY_KEY_FRAGMENTS",
     "LOG_STD_INIT_BIAS", "LOG_STD_MAX", "LOG_STD_MIN",
     "M6AuxPhysicsHeads", "M6Config", "M6ObsTracker", "M6Policy", "M6State", "M6_ARCH_VERSION", "M6_SIZES",
-    "MF_M6", "MF_M6_V2", "VALID_ACTION_SPACES", "VALID_EDGE_GATE_MODES", "VALID_OBS_VERSIONS",
+    "MF_M6", "MF_M6_V2", "VALID_ACTION_SPACES", "VALID_EDGE_GATE_MODES", "VALID_EDGE_PIPE_MODES", "VALID_OBS_VERSIONS",
     "CausalTemporalAttn", "CoupledGraphBlock", "GaplessEdgePipeM6",
     "box_v2_to_slew_action", "box_v2_to_y", "_cat_m6_states", "clip_delta_box_to_bounds", "compute_aux_physics_loss",
     "compute_selective_edge_bce_loss", "export_deploy_state_dict",

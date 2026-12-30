@@ -29,7 +29,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Any, Callable, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, Union
 
 import torch
 import torch.nn as nn
@@ -37,7 +37,9 @@ import torch.nn.functional as F
 
 from aio.dense_apc import RMSNorm, symlog
 from aio.m2_net import DEFAULT_LAG_BINS_M2, resolve_lag_bins
-from aio.m6.model import M6Config
+
+if TYPE_CHECKING:
+    from aio.m6.model import M6Config
 
 _SOFTMAX_SINK_INIT_NULL: float = -2.5
 DEFAULT_REV_LAGS: tuple[int, ...] = (0, 1, 2, 3, 4)
@@ -321,6 +323,36 @@ class BiCausalEdgePipeState:
             self.rev_num_s, self.rev_sq_s, self.rev_sk_s, self.rev_w_s,
             self.k_mv_ring, self.pipe_ring, self.exc_ring, self.k_cv_ring,
             ptr, filled, rev_ptr, rev_filled,
+        )
+
+    @staticmethod
+    def cat(sts: Sequence["BiCausalEdgePipeState"]) -> "BiCausalEdgePipeState":
+        s0 = sts[0]
+        return BiCausalEdgePipeState(
+            fwd_num_f=torch.cat([s.fwd_num_f for s in sts], dim=0),
+            fwd_sq_f=torch.cat([s.fwd_sq_f for s in sts], dim=0),
+            fwd_sk_f=torch.cat([s.fwd_sk_f for s in sts], dim=0),
+            fwd_w_f=torch.cat([s.fwd_w_f for s in sts], dim=0),
+            fwd_num_s=torch.cat([s.fwd_num_s for s in sts], dim=0),
+            fwd_sq_s=torch.cat([s.fwd_sq_s for s in sts], dim=0),
+            fwd_sk_s=torch.cat([s.fwd_sk_s for s in sts], dim=0),
+            fwd_w_s=torch.cat([s.fwd_w_s for s in sts], dim=0),
+            rev_num_f=torch.cat([s.rev_num_f for s in sts], dim=0),
+            rev_sq_f=torch.cat([s.rev_sq_f for s in sts], dim=0),
+            rev_sk_f=torch.cat([s.rev_sk_f for s in sts], dim=0),
+            rev_w_f=torch.cat([s.rev_w_f for s in sts], dim=0),
+            rev_num_s=torch.cat([s.rev_num_s for s in sts], dim=0),
+            rev_sq_s=torch.cat([s.rev_sq_s for s in sts], dim=0),
+            rev_sk_s=torch.cat([s.rev_sk_s for s in sts], dim=0),
+            rev_w_s=torch.cat([s.rev_w_s for s in sts], dim=0),
+            k_mv_ring=torch.cat([s.k_mv_ring for s in sts], dim=0),
+            pipe_ring=torch.cat([s.pipe_ring for s in sts], dim=0),
+            exc_ring=torch.cat([s.exc_ring for s in sts], dim=0),
+            k_cv_ring=torch.cat([s.k_cv_ring for s in sts], dim=0),
+            ptr=s0.ptr,
+            filled=s0.filled,
+            rev_ptr=s0.rev_ptr,
+            rev_filled=s0.rev_filled,
         )
 
 

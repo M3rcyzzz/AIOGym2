@@ -47,9 +47,9 @@ from aio.m6.gauge_aug import (
 )
 from aio.m6.model import (
     BOX_V2_MAX_DELTA, LOG_STD_INIT_BIAS, M6_ARCH_VERSION, M6_SIZES, VALID_ACTION_SPACES, VALID_EDGE_GATE_MODES,
-    VALID_OBS_VERSIONS, M6AuxPhysicsHeads, M6Config, M6ObsTracker, M6Policy, M6State, _align_mv_leading,
-    _obs_for_mv_slew, box_v2_to_slew_action, box_v2_to_y, clip_delta_box_to_bounds, compute_aux_physics_loss,
-    compute_selective_edge_bce_loss, extract_m6_step_features, load_deploy_checkpoint,
+    VALID_EDGE_PIPE_MODES, VALID_OBS_VERSIONS, M6AuxPhysicsHeads, M6Config, M6ObsTracker, M6Policy, M6State,
+    _align_mv_leading, _cat_m6_states, _obs_for_mv_slew, box_v2_to_slew_action, box_v2_to_y, clip_delta_box_to_bounds,
+    compute_aux_physics_loss, compute_selective_edge_bce_loss, extract_m6_step_features, load_deploy_checkpoint,
     m6_model_name, m6_param_count, resolve_mv_box_span, save_deploy_checkpoint, slew_action_to_box_v2, y_to_box_v2,
 )
 from aio.m6.privileged import (
@@ -92,15 +92,41 @@ _ORIG_M2_CTL_ACT = AIOM2Controller.act
 _MUON_EXCLUDE = ("mu_head.3.", "log_std_head.", "cv_proj", "mv_proj", "role_emb", "role_cv", "role_mv")
 _READOUT_MU_PFX = ("mu_head.3.",)
 _READOUT_LS_PFX = ("log_std_head.",)
-_ROUTING_MUON_TOKENS = ("edge_pipe.edge_proj.", "edge_pipe.axial_", "edge_pipe.pipe_edge_kern.", "edge_pipe.pipe_out.", ".edge_to_bias_")
+_ROUTING_MUON_TOKENS = (
+    "edge_pipe.edge_proj.", "edge_pipe.edge_odd_", "edge_pipe.edge_even_",
+    "edge_pipe.axial_", "edge_pipe.pipe_edge_kern.", "edge_pipe.pipe_out.", "edge_pipe.pipe_out_",
+    ".edge_to_bias_",
+)
 _SELECTIVE_GRAPH_KEY_TOKENS = (
     ".sel_c2m.", ".sel_m2c.", ".sel_prior_", ".null_", ".attn_sink_",
     ".pipe_sel", ".pipe_null",
 )
+_LATENT_COORD_V2_KEY_PREFIXES = (
+    "ms_ema.",
+    "mid_edge_refiner.",
+    "latent_readout.",
+)
+_BICAUSAL_BRIDGE_KEY_PREFIX = "edge_pipe_bridge."
 _ROUTING_ADAM_TOKENS = (
-    "edge_pipe.k_cur.", "edge_pipe.k_dif.", "edge_pipe.decay_logits", "edge_pipe.cv_gate.", ".prior_bias_",
+    "edge_pipe.k_cur.", "edge_pipe.k_dif.", "edge_pipe.decay_logits", "edge_pipe.cv_gate.",
+    "edge_pipe.fwd_fast_logits", "edge_pipe.fwd_slow_logits", "edge_pipe.rev_fast_logits", "edge_pipe.rev_slow_logits",
+    "edge_pipe.exc_scale", "edge_pipe.shrink_prior_raw", "edge_pipe.exc_mod.",
+    ".prior_bias_",
     *_SELECTIVE_GRAPH_KEY_TOKENS,
 )
+
+
+def _is_allowed_warmstart_missing_key(key: str, m6_cfg: M6Config) -> bool:
+    """Return True iff `key` belongs to an explicitly opted-in zero-init / selective upgrade."""
+    if m6_cfg.selective_graph and any(tok in key for tok in _SELECTIVE_GRAPH_KEY_TOKENS):
+        return True
+    if m6_cfg.use_latent_coord_v2 and (
+        key.startswith(_LATENT_COORD_V2_KEY_PREFIXES) or ".two_hop_bias." in key
+    ):
+        return True
+    if m6_cfg.edge_pipe_mode == "bicausal_bridge" and key.startswith(_BICAUSAL_BRIDGE_KEY_PREFIX):
+        return True
+    return False
 _NON_QUIET_LINEAR_FAMILIES: frozenset[str] = frozenset(("multi_fault_stress", "safety_trip_unstable", "grade_transition"))
 PHASE1_QUIET_PROB: float = 0.16
 BLIND_START, BLIND_WEIGHT = 40, 0.5  # Unknown-sign MVs: PRBS + zero action labels for k_sim < 40, 0.5 weight for k_sim >= 40
@@ -133,6 +159,8 @@ class M6TrainConfig:
     obs_version: Literal["m2_legacy", "clean_v2"] = "m2_legacy"
     action_space: Literal["slew_v1", "box_v2"] = "slew_v1"
     edge_gate_mode: Literal["sigmoid_sq", "softmax_sink"] = "sigmoid_sq"
+    use_latent_coord_v2: bool = False
+    edge_pipe_mode: Literal["gapless", "bicausal_bridge", "bicausal"] = "gapless"
     out_dir: str = "runs/m6"
     seed: int = 6001
     device: str = "cuda"
@@ -390,6 +418,11 @@ class M6TrainConfig:
             raise ValueError(f"Unsupported action_space={self.action_space!r}; valid: {VALID_ACTION_SPACES}")
         if str(self.edge_gate_mode) not in VALID_EDGE_GATE_MODES:
             raise ValueError(f"Unsupported edge_gate_mode={self.edge_gate_mode!r}; valid: {VALID_EDGE_GATE_MODES}")
+        self.use_latent_coord_v2 = bool(self.use_latent_coord_v2)
+        ep_m = str(self.edge_pipe_mode).strip()
+        if ep_m not in VALID_EDGE_PIPE_MODES:
+            raise ValueError(f"Unsupported edge_pipe_mode={self.edge_pipe_mode!r}; valid: {VALID_EDGE_PIPE_MODES}")
+        self.edge_pipe_mode = ep_m  # type: ignore[assignment]
         self.gauge_invariance_aug = bool(self.gauge_invariance_aug)
         if not (math.isfinite(float(self.gauge_aug_prob)) and 0.0 <= float(self.gauge_aug_prob) <= 1.0):
             raise ValueError(f"gauge_aug_prob must be in [0.0, 1.0], got {self.gauge_aug_prob}")
@@ -440,6 +473,8 @@ class M6TrainConfig:
             action_space=str(self.action_space),
             edge_gate_mode=str(self.edge_gate_mode),
             phys_log_n=bool(self.edge_phys_log_n),
+            use_latent_coord_v2=bool(self.use_latent_coord_v2),
+            edge_pipe_mode=str(self.edge_pipe_mode),
         )
 
     def to_phase1_ticket_config(self) -> SearchDistillConfig:
@@ -1154,23 +1189,6 @@ def _teacher_act_from_encoded(
     return a_pub
 
 
-def _cat_m6_states(sts: Sequence[M6State]) -> M6State:
-    s0 = sts[0]
-    has_kv = s0.t_k_ring is not None
-    return M6State(
-        torch.cat([s.gru_h for s in sts], dim=0), torch.cat([s.prev_h for s in sts], dim=0),
-        torch.cat([s.edge_ema for s in sts], dim=0), torch.cat([s.k_ring for s in sts], dim=0),
-        torch.cat([s.pipe_ring for s in sts], dim=0), torch.cat([s.has_prev for s in sts], dim=0),
-        s0.ptr, s0.filled, s0.step_count,
-        torch.cat([s.t_k_ring.transpose(0, 1) for s in sts if s.t_k_ring is not None], dim=1).transpose(0, 1) if has_kv else None,
-        torch.cat([s.t_v_ring.transpose(0, 1) for s in sts if s.t_v_ring is not None], dim=1).transpose(0, 1) if has_kv else None,
-        torch.cat([s.t_filled for s in sts if s.t_filled is not None], dim=0) if s0.t_filled is not None else None,
-        s0.t_ptr,
-        all(s.t_all_full for s in sts) if has_kv else False,
-        min(s.t_min_filled for s in sts) if has_kv else 0,
-    )
-
-
 def _step_cost(out_step: Any, dev: torch.device, extra_dead: Optional[torch.Tensor] = None) -> tuple[torch.Tensor, torch.Tensor]:
     rl = out_step.loss.to(device=dev, dtype=torch.float32)
     ev = (out_step.fail | out_step.trip | (~torch.isfinite(out_step.loss))).to(device=dev, dtype=torch.bool)
@@ -1334,6 +1352,7 @@ class M6Trainer:
         self._pair_fresh_this_step: bool = False
 
         init_aux_sd = None
+        self._init_from_stats: Optional[dict[str, Any]] = None
         if cfg.init_from:
             p_init = Path(cfg.init_from).expanduser()
             if not p_init.is_file():
@@ -1342,21 +1361,54 @@ class M6Trainer:
                 sd = load_deploy_checkpoint(p_init, device=self.device)[0].state_dict()
             except Exception:
                 raw = torch.load(p_init, map_location="cpu", weights_only=False)
-                sd = raw.get("ema_policy_state_dict") or raw.get("policy_state_dict") or raw["state_dict"]
+                raw_sd = raw.get("ema_policy_state_dict") or raw.get("policy_state_dict") or raw["state_dict"]
+                sd = {str(k).replace("._orig_mod.", ".").removeprefix("_orig_mod."): v for k, v in raw_sd.items()}
                 init_aux_sd = raw.get("aux_heads_state_dict")
-            if self.m6_cfg.selective_graph:
+            allow_zero_init_missing = (
+                self.m6_cfg.selective_graph
+                or self.m6_cfg.use_latent_coord_v2
+                or (self.m6_cfg.edge_pipe_mode == "bicausal_bridge")
+            )
+            if allow_zero_init_missing:
                 incompat = self.policy.load_state_dict(sd, strict=False)
                 bad_missing = [
                     k for k in incompat.missing_keys
-                    if not any(tok in k for tok in _SELECTIVE_GRAPH_KEY_TOKENS)
+                    if not _is_allowed_warmstart_missing_key(k, self.m6_cfg)
                 ]
                 if incompat.unexpected_keys or bad_missing:
                     raise RuntimeError(
-                        f"init_from checkpoint incompatible with M6Policy(selective_graph=True): "
+                        f"init_from checkpoint incompatible with M6Policy("
+                        f"selective_graph={self.m6_cfg.selective_graph}, "
+                        f"use_latent_coord_v2={self.m6_cfg.use_latent_coord_v2}, "
+                        f"edge_pipe_mode={self.m6_cfg.edge_pipe_mode!r}): "
                         f"unexpected={incompat.unexpected_keys}, missing={bad_missing}"
                     )
+                missing_set = set(incompat.missing_keys)
             else:
                 self.policy.load_state_dict(sd, strict=True)
+                missing_set = set()
+            matched_params = sum(p.numel() for k, p in self.policy.named_parameters() if k not in missing_set)
+            newly_init_params = sum(p.numel() for k, p in self.policy.named_parameters() if k in missing_set)
+            matched_keys = len(self.policy.state_dict()) - len(missing_set)
+            newly_init_keys = len(missing_set)
+            self._init_from_stats = {
+                "path": str(p_init),
+                "matched_keys": int(matched_keys),
+                "matched_params": int(matched_params),
+                "newly_init_keys": int(newly_init_keys),
+                "newly_init_params": int(newly_init_params),
+                "newly_init_key_names": sorted(missing_set),
+            }
+            if newly_init_keys > 0:
+                print(
+                    f"[m6] init_from warm-start ({p_init.name}): "
+                    f"matched={matched_keys} keys ({matched_params:,} params), "
+                    f"newly_zero_init={newly_init_keys} keys ({newly_init_params:,} params) "
+                    f"[use_latent_coord_v2={self.m6_cfg.use_latent_coord_v2}, "
+                    f"edge_pipe_mode={self.m6_cfg.edge_pipe_mode}, "
+                    f"selective_graph={self.m6_cfg.selective_graph}]",
+                    flush=True,
+                )
             self.ema_policy.load_state_dict(self.policy.state_dict(), strict=True)
 
         def _load_matching_aux(raw_sd: Mapping[str, Any]) -> None:
@@ -3988,7 +4040,7 @@ class M6Trainer:
                         st_b = fn(*pin, state=st_b, compact_ms=batch_compact_ms)["state"].detach()
                 assert st_b is not None
                 sts.append(st_b)
-            st_u = sts[0] if len(sts) == 1 else _cat_m6_states(sts)
+            st_u = sts[0] if len(sts) == 1 else M6Policy.cat_states(sts)
             return M6Policy.clone_expand_state(st_u, G)
 
         with torch.no_grad():
@@ -4485,7 +4537,7 @@ class M6Trainer:
                         st_b = fn(*pin, state=st_b, compact_ms=batch_compact_ms)["state"].detach()
                 assert st_b is not None
                 sts.append(st_b)
-            return sts[0] if len(sts) == 1 else _cat_m6_states(sts)
+            return sts[0] if len(sts) == 1 else M6Policy.cat_states(sts)
 
         with torch.no_grad():
             anc_st = _actor_prefix_state(self.anchor_policy.forward_seq)
