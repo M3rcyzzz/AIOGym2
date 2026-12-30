@@ -1112,11 +1112,12 @@ export function selectCurveRuns(
     })
   }
 
-  // Fallback when no run is currently active: show the latest completed flagship G4 run if recent.
+  // Fallback when no run is currently active: retain recent completed flagship G4 runs even when
+  // their Colab VM was cleanly released (cached runs may carry stale: true).
   const doneFlagship = runs
-    .filter((r) => !isHidden(r) && hasCurveData(r) && isFlagship(r) && r.state === "done" && !r.stale)
-    .sort((a, b) => (b.ended ?? b.row_at ?? 0) - (a.ended ?? a.row_at ?? 0))
-  return doneFlagship.slice(0, 1)
+    .filter((r) => !isHidden(r) && hasCurveData(r) && isFlagship(r) && r.state === "done")
+    .sort((a, b) => (b.ended ?? b.row_at ?? b.started ?? 0) - (a.ended ?? a.row_at ?? a.started ?? 0))
+  return doneFlagship.slice(0, 4)
 }
 
 function ColabG4HoursBadge({ quota, tr }: { quota: ColabQuota | null | undefined; tr: Tr }) {
@@ -1292,7 +1293,7 @@ export function TrainCurves({
           <p className="text-[13.5px] font-medium text-foreground">{displayLabel(activeRun)}</p>
         </div>
         <HardwareStrip hw={hw} run={activeRun} now={now} age={age} tr={tr} />
-        {(stale || activeRun.stale) && (
+        {(stale || (activeRun.stale && activeRun.state !== "done")) && (
           <p className="mt-1.5 text-[12px] text-warn">
             {tr(
               "Live telemetry is temporarily delayed; displaying the last cached snapshot.",

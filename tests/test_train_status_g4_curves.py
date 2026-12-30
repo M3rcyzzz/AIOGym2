@@ -933,3 +933,125 @@ def test_guomao_stale_worker_probe_fallback_sanitizes_and_preserves_g4_priority(
     encoded = json.dumps(fleet, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
     assert len(encoded) < 150_000
 
+
+def test_completed_g4_runs_retained_cleanly_across_vm_release_and_fresh_vm_boot(tmp_path, monkeypatch):
+    """Completed flagship G4 runs stay non-stale after VM release and through fresh-VM boot until the next run launches."""
+    monkeypatch.setattr(ts, "ROOT", tmp_path)
+    cache_path = tmp_path / "cache.json"
+    now = 1_798_605_000.0
+
+    def _done_g4(name, rows, total, row_at, bench_score):
+        return {
+            "name": name,
+            "job": f"colab:aio-m62-g4-1:{name}",
+            "host": "colab:aio-m62-g4-1",
+            "session": "aio-m62-g4-1",
+            "state": "done",
+            "rows": rows,
+            "total": total,
+            "started": int(row_at),
+            "row_at": int(row_at),
+            "sync_time": int(row_at),
+            "trainer": "m6",
+            "hardware": {
+                "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+                "vram_total_gb": 95.6,
+                "host_tier": "flagship_g4",
+            },
+            "curves": {
+                "train": [{"step": rows, "op_cost": 30.0, "op_ema": 32.0}],
+                "eval": [{"step": rows, "mode": "full_720", "bench_score": bench_score, "safe_pct": 97.62}],
+                "hardware": {
+                    "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+                    "vram_total_gb": 95.6,
+                    "host_tier": "flagship_g4",
+                },
+            },
+        }
+
+    done_runs = [
+        _done_g4("m62_flagship250m_clean_zeroknob_wcl3b_pairrec_s6207", 350, 350, now - 3000, 41.65),
+        _done_g4("m62_flagship250m_clean_zeroknob_wcl3b_s6206", 500, 500, now - 23000, 47.05),
+        _done_g4("m62_flagship250m_clean_zeroknob_p1cont_s6205", 500, 500, now - 53000, 36.61),
+    ]
+
+    # 1) Initial poll while aio-m62-g4-1 is still reachable populates cache with 3 completed runs.
+    ts.collect(
+        now=now,
+        colab_sessions="auto",
+        cache_path=cache_path,
+        colab_discover_fn=lambda **kw: [{"name": "aio-m62-g4-1", "hardware": "G4"}],
+        colab_poll_fn=lambda sess, **kw: done_runs,
+    )
+
+    # 2) aio-m62-g4-1 is cleanly released (discover returns empty, poll raises CalledProcessError):
+    #    completed runs are retained with stale=False (not falsely hidden/marked delayed).
+    def _released(sess, **kw):
+        raise subprocess.CalledProcessError(1, ["colab", "exec", "-s", sess])
+
+    after_release = ts.collect(
+        now=now + 600,
+        colab_sessions="auto",
+        cache_path=cache_path,
+        colab_discover_fn=lambda **kw: [],
+        colab_poll_fn=_released,
+    )
+    assert [r["name"] for r in after_release["runs"]] == [r["name"] for r in done_runs]
+    assert all(r["state"] == "done" and r.get("stale") is False for r in after_release["runs"])
+    assert after_release["colab_sessions"]["aio-m62-g4-1"]["stale"] is True
+
+    # 3) Fresh G4 VM aio-m62-g4-2 boots with 0 runs yet: completed history stays visible (no empty-chart flicker).
+    fresh_vm_empty = ts.collect(
+        now=now + 900,
+        colab_sessions="auto",
+        cache_path=cache_path,
+        colab_discover_fn=lambda **kw: [{"name": "aio-m62-g4-2", "hardware": "G4"}],
+        colab_poll_fn=lambda sess, **kw: [],
+    )
+    assert [r["name"] for r in fresh_vm_empty["runs"]] == [r["name"] for r in done_runs]
+    assert all(r["state"] == "done" and r.get("stale") is False for r in fresh_vm_empty["runs"])
+
+    # 4) Once s6208 launches on aio-m62-g4-2, the active flagship run takes over cleanly.
+    live_s6208 = {
+        "name": "m62_flagship250m_clean_zeroknob_dual_s6208",
+        "job": "colab:aio-m62-g4-2:m62_flagship250m_clean_zeroknob_dual_s6208",
+        "host": "colab:aio-m62-g4-2",
+        "session": "aio-m62-g4-2",
+        "state": "running",
+        "rows": 1,
+        "total": 400,
+        "started": int(now + 1000),
+        "row_at": int(now + 1000),
+        "trainer": "m6",
+        "hardware": {
+            "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+            "gpu_util_pct": 94.0,
+            "vram_used_gb": 54.0,
+            "vram_total_gb": 95.6,
+            "host_tier": "flagship_g4",
+        },
+        "curves": {"train": [{"step": 1, "op_cost": 40.0, "op_ema": 40.0}], "eval": []},
+    }
+    after_launch = ts.collect(
+        now=now + 1060,
+        colab_sessions="auto",
+        cache_path=cache_path,
+        colab_discover_fn=lambda **kw: [{"name": "aio-m62-g4-2", "hardware": "G4"}],
+        colab_poll_fn=lambda sess, **kw: [live_s6208],
+    )
+    assert [r["name"] for r in after_launch["runs"]] == ["m62_flagship250m_clean_zeroknob_dual_s6208"]
+    assert after_launch["runs"][0]["state"] == "running"
+
+
+def test_train_curves_retains_completed_g4_runs_even_when_stale_flagged():
+    """Frontend fallback retains completed flagship G4 runs even when cached with stale=true and suppresses false delay warnings."""
+    repo_root = Path(__file__).resolve().parents[1]
+    curves_src = (repo_root / "monitoring" / "research-site" / "src" / "sections" / "TrainCurves.tsx").read_text(encoding="utf-8")
+    # Completed flagship G4 fallback must not filter out r.stale === true (released Colab VM cache)
+    assert 'r.state === "done" && !r.stale' not in curves_src
+    assert 'isFlagship(r) && r.state === "done"' in curves_src
+    assert "return doneFlagship.slice(0, 4)" in curves_src
+    # Do not warn "Live telemetry is temporarily delayed" for completed runs when train-status.json is fresh
+    assert '(stale || (activeRun.stale && activeRun.state !== "done"))' in curves_src
+
+
