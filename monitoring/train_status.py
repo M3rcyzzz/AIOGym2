@@ -69,6 +69,7 @@ DEV_BENCH_SCORE_MIN = -100.0
 DEV_BENCH_SCORE_MAX = 120.0
 _DEV_BENCH_REFS_CACHE = {}
 WORKER_SSH_OPTS = (
+    '-o', 'Compression=yes',
     '-o', 'KexAlgorithms=curve25519-sha256',
     '-o', 'Ciphers=aes128-gcm@openssh.com',
     '-o', 'MACs=hmac-sha2-256',
@@ -2884,17 +2885,20 @@ def _probe_gpu_full():
 '''
 
 
-def _worker_probe_script(runs_root=WORKER_RUNS_ROOT, runs_roots=None):
+def _worker_probe_script(runs_root=WORKER_RUNS_ROOT, runs_roots=None, keep_h=None):
     if runs_roots is None:
         roots = list(WORKER_RUNS_ROOTS) if runs_root == WORKER_RUNS_ROOT else [runs_root]
     else:
         roots = list(runs_roots)
+    keep_h_val = float(keep_h) if (_finite(keep_h) and float(keep_h) > 0) else None
     body = r'''python3 - <<'PY'
 import json, os, shlex, subprocess, time
 from pathlib import Path
 
 roots = [Path(r) for r in __ROOTS__]
 train_mods = __TRAIN_MODS__
+keep_h = __KEEP_H__
+probe_now = time.time()
 __CURVE_HELPERS__
 
 def rj(path):
@@ -2992,6 +2996,27 @@ procs = live_proc_cmds()
 gpu_cache = _probe_gpu_full() or {}
 by_name = {}
 
+def is_expired_inactive(d, rdir, mp):
+    if keep_h is None or keep_h <= 0:
+        return False
+    mtimes = []
+    for fp in (
+        mp,
+        d / 'exit',
+        d / 'heartbeat.json',
+        d / 'train.log',
+        d / 'job.json',
+        d / 'run.sh',
+        rdir / 'eval.jsonl',
+        rdir / 'eval_history.jsonl',
+        rdir / 'best_eval.json',
+    ):
+        try:
+            mtimes.append(fp.stat().st_mtime)
+        except OSError:
+            pass
+    return bool(mtimes) and (probe_now - max(mtimes) > keep_h * 3600.0 + 300.0)
+
 for root in roots:
     if not root.exists():
         continue
@@ -3005,6 +3030,8 @@ for root in roots:
         alive = live_cmd is not None
         rdir = (d / 'run') if (d / 'run' / 'metrics.jsonl').exists() else d
         mp = rdir / 'metrics.jsonl'
+        if not alive and is_expired_inactive(d, rdir, mp):
+            continue
         ev_rows = tjl(d/'run'/'eval.jsonl', 64, require_iter=False) + tjl(d/'run'/'eval_history.jsonl', 64, require_iter=False) + tjl(d/'eval_history.jsonl', 64, require_iter=False)
         hb = rj(d/'heartbeat.json')
         if alive and gpu_cache:
@@ -3038,6 +3065,9 @@ for root in roots:
         if d in seen_dirs:
             continue
         live_cmd, proc_started = match_live_cmd(d, procs)
+        alive = live_cmd is not None
+        if not alive and is_expired_inactive(d, d, mp):
+            continue
         sh_cmd = parse_run_sh(d / 'run.sh')
         cmd = live_cmd or sh_cmd
         cfg = rj(d / 'config.json') or rj(d / 'recipe.json')
@@ -3045,7 +3075,6 @@ for root in roots:
         tail_m = tjl(mp, 20, require_iter=True)
         if not cmd and not _looks_m5_dir(d, tail_m, cfg, ledger):
             continue
-        alive = live_cmd is not None
         hb = rj(d / 'heartbeat.json')
         if hb is None and alive and gpu_cache:
             hb = dict(gpu=gpu_cache)
@@ -3079,13 +3108,14 @@ for root in roots:
         if prev is None or (rec['running'], rec['metrics_mtime'] or 0) > (prev['running'], prev['metrics_mtime'] or 0):
             by_name[d.name] = rec
 
-print(json.dumps(_sanitize_json(dict(now=time.time(), train_modules=train_mods, gpu=gpu_cache or None, jobs=list(by_name.values()))), allow_nan=False))
+print(json.dumps(_sanitize_json(dict(now=time.time(), train_modules=train_mods, probe_keep_h=keep_h, gpu=gpu_cache or None, jobs=list(by_name.values()))), allow_nan=False))
 PY
 '''
     return (
         body
         .replace('__ROOTS__', repr(roots))
         .replace('__TRAIN_MODS__', repr(list(TRAIN_MODULES)))
+        .replace('__KEEP_H__', repr(keep_h_val))
         .replace('__CURVE_HELPERS__', _REMOTE_CURVE_HELPERS)
         .replace('__MAX_PTS__', repr(CURVE_MAX_TRAIN_POINTS))
         .replace('__ALPHA__', repr(CURVE_OP_EMA_ALPHA))
@@ -3878,8 +3908,11 @@ def poll_worker(host, keep_h=24., now=None, timeout=WORKER_TIMEOUT):
         return base_ssh + [cmd_str]
 
     # MTU-safe fast path (~90B request, zero stdin): avoids dropping large stdin scripts on low-MTU VPN/Tailscale links
+    probe_cmd = 'PYTHONPATH=/root/AIOGym2 python3 -m monitoring.train_status --worker-probe'
+    if _finite(keep_h) and abs(float(keep_h) - 24.0) > 1e-6:
+        probe_cmd += f' --keep {float(keep_h):g}'
     p = subprocess.run(
-        _wrap('PYTHONPATH=/root/AIOGym2 python3 -m monitoring.train_status --worker-probe'),
+        _wrap(probe_cmd),
         stdin=subprocess.DEVNULL, text=True, encoding='utf-8', errors='replace',
         capture_output=True, timeout=timeout,
     )
@@ -3893,7 +3926,7 @@ def poll_worker(host, keep_h=24., now=None, timeout=WORKER_TIMEOUT):
     # An old worker can return valid JSON while silently missing newer trainers.
     if not payload or not set(TRAIN_MODULES).issubset(payload.get('train_modules', [])):
         p = subprocess.run(
-            _wrap('bash -s'), input=_worker_probe_script(), text=True, encoding='utf-8', errors='replace',
+            _wrap('bash -s'), input=_worker_probe_script(keep_h=keep_h), text=True, encoding='utf-8', errors='replace',
             capture_output=True, timeout=timeout, check=True,
         )
         lines = [ln for ln in (p.stdout or '').strip().splitlines() if ln.strip()]
@@ -4221,7 +4254,7 @@ def main():
     ap.add_argument('--worker-probe', action='store_true', help='run local worker probe and print JSON (MTU-safe zero-stdin path)')
     a = ap.parse_args()
     if a.worker_probe:
-        subprocess.run(['bash', '-s'], input=_worker_probe_script(), text=True, check=True)
+        subprocess.run(['bash', '-s'], input=_worker_probe_script(keep_h=a.keep), text=True, check=True)
         return
     while True:
         data = collect(
