@@ -748,6 +748,8 @@ def apply_permutation(
             "cv_last_valid_span",
             "cv_lo_active",
             "cv_hi_active",
+            "cv_lo_is_process_limit",
+            "cv_hi_is_process_limit",
         ):
             if opt_ck in out and out[opt_ck] is not None:
                 out[opt_ck] = _gather_last(out[opt_ck], row_perm)
@@ -899,6 +901,8 @@ def build_obs(
     cv_zone_weight: Optional[ArrayLike] = None,
     cv_lo_active: Optional[ArrayLike] = None,
     cv_hi_active: Optional[ArrayLike] = None,
+    cv_lo_is_process_limit: Optional[ArrayLike] = None,
+    cv_hi_is_process_limit: Optional[ArrayLike] = None,
     u: ArrayLike,
     prev_u: ArrayLike,
     u_lo: ArrayLike,
@@ -955,6 +959,10 @@ def build_obs(
             cv_lo_active = np.asarray(cv_lo_active, dtype=f)
         if cv_hi_active is not None:
             cv_hi_active = np.asarray(cv_hi_active, dtype=f)
+        if cv_lo_is_process_limit is not None:
+            cv_lo_is_process_limit = np.asarray(cv_lo_is_process_limit, dtype=f)
+        if cv_hi_is_process_limit is not None:
+            cv_hi_is_process_limit = np.asarray(cv_hi_is_process_limit, dtype=f)
         u = np.asarray(u, dtype=f)
         prev_u = np.asarray(prev_u, dtype=f)
         u_lo = np.asarray(u_lo, dtype=f)
@@ -1070,6 +1078,10 @@ def build_obs(
         obs["cv_lo_active"] = _where(cv_lo_active > 0.5, one_cv, zero_cv) * cv_mask
     if cv_hi_active is not None:
         obs["cv_hi_active"] = _where(cv_hi_active > 0.5, one_cv, zero_cv) * cv_mask
+    if cv_lo_is_process_limit is not None:
+        obs["cv_lo_is_process_limit"] = _where((cv_lo_is_process_limit > 0.5) & (cv_mask > 0.5), one_cv, zero_cv)
+    if cv_hi_is_process_limit is not None:
+        obs["cv_hi_is_process_limit"] = _where((cv_hi_is_process_limit > 0.5) & (cv_mask > 0.5), one_cv, zero_cv)
     if mv_achieved is not None:
         obs["mv_achieved"] = (
             ((2.0 * (mv_achieved - u_lo) / span - radius) * mv_mask)

@@ -402,6 +402,7 @@ def observe(
     readback_mask: Optional[torch.Tensor] = None,
     mask_readback: bool = False,
     include_wiring_role: bool = False,
+    include_cv_limit_semantics: bool = False,
 ) -> Obs:
     """Construct the semantic public observation `Obs` at decision `k`.
 
@@ -420,6 +421,31 @@ def observe(
         `hflash.wiring.observe_wired(...)["wiring_role_id"]` bit-for-bit on wired batches
         and NEVER leaks raw `wiring_spec`, unmasked roles, internal PID parameters, or
         hidden simulation state.
+
+    CV limit semantics contract (#742):
+      - Default `include_cv_limit_semantics=False`: omits `"cv_lo_is_process_limit"` and
+        `"cv_hi_is_process_limit"` to preserve bit-exact default schemas and legacy
+        `cv_lo_active` / `cv_hi_active` behavior (which stays `1.0` on tracked CVs even when
+        `cv_lo` / `cv_hi` only represent a display range).
+      - Opt-in `include_cv_limit_semantics=True`: adds two unitless `0.0 / 1.0` masks of
+        shape `(B, ncv)` in **public CV slot order** (permuted via `row_perm`, masked to
+        `0.0` where `cv_mask <= 0.5`, and left untouched by physical/affine unit transforms):
+          * `"cv_lo_is_process_limit"`: `1.0` iff the current tick `k`'s lower bound on that
+            process CV (`cv_is_tracked > 0.5` or `cv_is_zone > 0.5`) is a real operator-
+            declared hard process limit (`isfinite(t["lo"]) & (t["lo"] > -5e5)`, matching
+            `linear_kernel.py`'s `viol` enforcement threshold); `0.0` otherwise.
+          * `"cv_hi_is_process_limit"`: `1.0` iff the current tick `k`'s upper bound on that
+            process CV is a real operator-declared hard process limit
+            (`isfinite(t["hi"]) & (t["hi"] < 5e5)`); `0.0` otherwise.
+      - Interpretation of `cv_lo` / `cv_hi` alongside these masks:
+          * When `cv_lo_is_process_limit == 1.0` (resp. `cv_hi_is_process_limit == 1.0`),
+            `cv_lo` (resp. `cv_hi`) carries the real hard process limit (for bounded zone CVs
+            and for tracked CVs built with `preserve_track_limits=True`), enforced by `viol`.
+          * When `cv_lo_is_process_limit == 0.0` (resp. `cv_hi_is_process_limit == 0.0`),
+            `cv_lo` (resp. `cv_hi`) carries only a display range (or DV/masked slot range)
+            and is NOT enforced as a hard constraint by `viol`.
+      - Strictly causal at tick `k` (derived solely from active task `t = batch.task(seg_at(k), k)`):
+        NEVER leaks future work orders, hidden `SimState.lo`/`SimState.hi`, or `rtgt`/`rhist`.
 
     Work-order target semantics (#727):
       - `cv_target` always publishes the literal work-order setpoint `state.target`
@@ -580,6 +606,14 @@ def observe(
                 torch.where(zon_b, (t["hi"] < 5e5).to(t["hi"].dtype), torch.zeros_like(t["hi"])),
             )
         )
+    lo_proc_pub: Optional[torch.Tensor] = None
+    hi_proc_pub: Optional[torch.Tensor] = None
+    if include_cv_limit_semantics:
+        prc_b = (c["trk"] > 0) | (c["zon"] > 0)
+        if "prc" in c:
+            prc_b = prc_b & (c["prc"] > 0)
+        lo_proc_pub = (prc_b & torch.isfinite(t["lo"]) & (t["lo"] > -5e5)).to(t["lo"].dtype)
+        hi_proc_pub = (prc_b & torch.isfinite(t["hi"]) & (t["hi"] < 5e5)).to(t["hi"].dtype)
     gain_sign_pub = c["psign"]
     if batch.wiring_spec is not None:
         # Never expose bare-actuator `psign` as a verified write-point direction on uncertified
@@ -622,6 +656,8 @@ def observe(
         cv_zone_weight=t["zonw"] if "zonw" in t else c["zon"],
         cv_lo_active=lo_act_pub,
         cv_hi_active=hi_act_pub,
+        cv_lo_is_process_limit=lo_proc_pub,
+        cv_hi_is_process_limit=hi_proc_pub,
         u=state.u,
         prev_u=state.prev_u,
         u_lo=u_lo_pub,
