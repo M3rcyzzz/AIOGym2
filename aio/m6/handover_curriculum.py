@@ -17,10 +17,19 @@ Two self-contained building blocks (zero conflicts with `aio/m6/trainer.py`):
      Guarantees zero leakage across all public obs fields and exact shape/dtype/device parity with
      `aio.m6.trainer._mask_obs_by_prior`.
 
-  2. `sample_continuous_mixed_scale_spec(rng, max_loops=48)` (+ `build_continuous_mixed_scale_batch`):
+  2. `sample_continuous_mixed_scale_spec(rng, max_loops=48, ..., long_delay_pid_prob=0.0)`
+     (+ `build_continuous_mixed_scale_batch`):
      Samples continuous total loop/CV scales `N in [2..max_loops]` (every integer covered, not just
      `{4, 8, 12, 24}`), mixing BOTH independent decoupled `1x1` loops AND multi-variable coupled
      sub-blocks (`2x2`, `3x2`, `3x3`, `4x3`, `4x4`, `8x4`, `12x5`) inside the same permuted plant.
+     Optionally routes a fraction `long_delay_pid_prob` (default `0.0` for exact bit-for-bit OFF-parity)
+     to long-deadtime PID-confounded handover packs.
+
+  3. `build_long_delay_pid_handover_pack(...)` & `sample_long_delay_pid_handover_pack(...)`:
+     Opt-in Phase 1 / Phase 2 curriculum adapters over `hflash.plants.long_delay_handover`
+     (`tau_d in [12, 48]`, RHP inverse response, and closed-loop incumbent PI/PID causal-inversion
+     prehistory across `1x1..48x48`), enforcing strict `[10_000_000, 799_999_999]` train seed bounds
+     and applying episode-consistent 5-mode prior masks with Art. 3 `ora_eligible` anti-leak flags.
 """
 from __future__ import annotations
 
@@ -51,6 +60,24 @@ DEFAULT_PRIOR_MODE_WEIGHTS: dict[PriorMode, float] = {
 }
 
 DEFAULT_PARTIAL_PROB_RANGE: tuple[float, float] = (0.30, 0.70)
+
+# Strict training seed band [10_000_000, 799_999_999] inclusive (aligned with M4/M5/RLOO-v2 seed guards).
+HANDOVER_TRAIN_SEED_MIN: int = 10_000_000
+HANDOVER_TRAIN_SEED_MAX: int = 799_999_999
+
+# Opt-in long-deadtime PID-confounded handover routing probability (strict 0.0 OFF-parity by default).
+DEFAULT_LONG_DELAY_PID_PROB: float = 0.0
+
+# Canonical multi-scale shapes (n_cv, n_mv) for long-deadtime PID-confounded handover packs (1x1..48x48).
+LONG_DELAY_PID_HANDOVER_SHAPES: tuple[tuple[int, int], ...] = (
+    (1, 1),
+    (4, 3),
+    (8, 4),
+    (12, 5),
+    (24, 10),
+    (48, 20),
+    (48, 48),
+)
 
 # Canonical coupled MIMO sub-block shapes (ncv, nmv) covering 2x2, 4x3, 8x4, 12x5 plus natural intermediates.
 CONTINUOUS_COUPLED_BLOCK_SHAPES: tuple[tuple[int, int], ...] = (
@@ -131,9 +158,10 @@ class ContinuousMixedScaleSpec:
     pair_prob: float
     zone_cv_fraction: float
     permute_slots: bool = True
+    long_delay_pid: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "n_loops": int(self.n_loops),
             "total_cv": int(self.total_cv),
             "total_mv": int(self.total_mv),
@@ -147,6 +175,9 @@ class ContinuousMixedScaleSpec:
             "zone_cv_fraction": float(self.zone_cv_fraction),
             "permute_slots": bool(self.permute_slots),
         }
+        if self.long_delay_pid:
+            out["long_delay_pid"] = True
+        return out
 
 
 def _to_py_rng(rng: Any) -> random.Random:
@@ -217,6 +248,69 @@ def _validate_prob(val: Optional[float], name: str) -> Optional[float]:
     if not (math.isfinite(p) and 0.0 <= p <= 1.0):
         raise ValueError(f"{name} must be finite in [0.0, 1.0], got {val!r}")
     return p
+
+
+def _validate_required_prob(val: float, name: str) -> float:
+    if isinstance(val, bool) or val is None:
+        raise ValueError(f"{name} must be a finite float in [0.0, 1.0], got {val!r}")
+    p = float(val)
+    if not (math.isfinite(p) and 0.0 <= p <= 1.0):
+        raise ValueError(f"{name} must be finite in [0.0, 1.0], got {val!r}")
+    return p
+
+
+def _splitmix64_seed(*parts: Any) -> int:
+    """Deterministic cross-process 63-bit SplitMix64 seed derivation (independent of PYTHONHASHSEED/global RNG)."""
+    mask = (1 << 64) - 1
+    acc = 0x243F6A8885A308D3
+    for p in parts:
+        if isinstance(p, str):
+            val = 0xCBF29CE484222325
+            for b in p.encode("utf-8"):
+                val = ((val ^ b) * 0x100000001B3) & mask
+        else:
+            val = int(p) & mask
+        z = (acc ^ ((val + 0x9E3779B97F4A7C15) & mask)) & mask
+        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & mask
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & mask
+        acc = (z ^ (z >> 31)) & mask
+    return int(acc & ((1 << 63) - 1))
+
+
+def assert_handover_train_seed(seed: int, *, context: str = "seed") -> int:
+    """Enforce strict training seed isolation `[10_000_000, 799_999_999]` inclusive."""
+    if isinstance(seed, bool):
+        raise ValueError(f"ZERO-LEAKAGE VIOLATION: handover training {context} must be an integer, got {seed!r}")
+    try:
+        s = int(seed)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"ZERO-LEAKAGE VIOLATION: handover training {context} must be an integer, got {seed!r}") from exc
+    if isinstance(seed, float) and float(s) != seed:
+        raise ValueError(f"ZERO-LEAKAGE VIOLATION: handover training {context} must be an integer, got {seed!r}")
+    if not (HANDOVER_TRAIN_SEED_MIN <= s <= HANDOVER_TRAIN_SEED_MAX):
+        raise ValueError(
+            f"ZERO-LEAKAGE VIOLATION: handover training {context} must lie in "
+            f"[{HANDOVER_TRAIN_SEED_MIN}, {HANDOVER_TRAIN_SEED_MAX}] inclusive, got {s}"
+        )
+    return s
+
+
+def should_sample_long_delay_pid(
+    rng: Any = None,
+    *,
+    long_delay_pid_prob: float = DEFAULT_LONG_DELAY_PID_PROB,
+) -> bool:
+    """Decide whether to route a handover draw to long-deadtime PID-confounded plants.
+
+    Guarantees exact `0.0` OFF-parity: when `long_delay_pid_prob == 0.0`, returns `False`
+    immediately without consuming any state from `rng`.
+    """
+    p = _validate_required_prob(long_delay_pid_prob, "long_delay_pid_prob")
+    if p <= 0.0:
+        return False
+    if p >= 1.0:
+        return True
+    return bool(_to_py_rng(rng).random() < p)
 
 
 def _as_tensor_preserve(val: Any, *, default_device: torch.device, default_dtype: torch.dtype) -> torch.Tensor:
@@ -487,6 +581,7 @@ def sample_continuous_mixed_scale_spec(
     coupled_shapes: Optional[Sequence[tuple[int, int]]] = None,
     prior_mode: Optional[str] = None,
     prior_weights: Optional[Mapping[str, float]] = None,
+    long_delay_pid_prob: float = DEFAULT_LONG_DELAY_PID_PROB,
 ) -> ContinuousMixedScaleSpec:
     """Sample a continuous-scale (`N in [min_loops..max_loops]`) plant pack mixing coupled + decoupled subsystems.
 
@@ -496,7 +591,11 @@ def sample_continuous_mixed_scale_spec(
         (`2x2`, `3x2`, `3x3`, `4x3`, `4x4`, `8x4`, `12x5`) inside the same permuted plant pack.
       - Pairs every sampled plant pack with an independently sampled generalized handover prior mode
         (`full`, `sign_only`, `pair_only`, `partial_both`, `none`) and target disclosure rates.
+      - Opt-in `long_delay_pid_prob` (default `0.0`): marks a fraction of sampled specs with
+        `long_delay_pid=True` for long-deadtime PID-confounded handover routing while consuming
+        ZERO RNG state when `0.0` (exact OFF-parity).
     """
+    ld_prob = _validate_required_prob(long_delay_pid_prob, "long_delay_pid_prob")
     lo_n = int(min_loops)
     hi_n = int(max_loops)
     if lo_n < 2:
@@ -609,6 +708,7 @@ def sample_continuous_mixed_scale_spec(
     total_cv = sum(b.ncv for b in blocks)
     total_mv = sum(b.nmv for b in blocks)
     zone_frac = (py_rng.uniform(0.05, 0.25) if (n_indep_final >= 2 and py_rng.random() < 0.40) else 0.0)
+    is_long_delay_pid = should_sample_long_delay_pid(py_rng, long_delay_pid_prob=ld_prob)
 
     return ContinuousMixedScaleSpec(
         n_loops=int(n_loops),
@@ -623,6 +723,252 @@ def sample_continuous_mixed_scale_spec(
         pair_prob=float(p_p),
         zone_cv_fraction=float(zone_frac),
         permute_slots=True,
+        long_delay_pid=bool(is_long_delay_pid),
+    )
+
+
+def build_long_delay_pid_handover_pack(
+    seed: int,
+    batch_size: int,
+    n_cv: int,
+    n_mv: int,
+    *,
+    prior_mode: str = "partial_both",
+    delay_range: tuple[int, int] = (12, 48),
+    rhp_prob: float = 0.45,
+    prehistory_ticks: int = 96,
+    incumbent_mode: str = "mixed_pi_pid",
+    device: Union[str, torch.device] = "cpu",
+    enforce_train_seed_band: bool = True,
+    sign_prob: Optional[float] = None,
+    pair_prob: Optional[float] = None,
+    partial_prob_range: tuple[float, float] = DEFAULT_PARTIAL_PROB_RANGE,
+    permute_slots: bool = False,
+    post_handover_horizon: int = 720,
+    dtype: torch.dtype = torch.float32,
+    units: Literal["normalized", "physical"] = "normalized",
+) -> dict[str, Any]:
+    """Build a deterministic long-deadtime PID-confounded handover curriculum pack.
+
+    Wraps `hflash.plants.long_delay_handover.make_long_delay_pid_handover_batch` with:
+      - Strict `[10_000_000, 799_999_999]` train seed isolation when `enforce_train_seed_band=True`;
+      - Episode-consistent 5-mode independent `(gain_sign, pairing)` prior masking applied to BOTH
+        handover `obs0` (`k = 0`) AND every tick of `prehistory_trace['obs']` (zero leakage);
+      - Strict Art. 3 anti-leak flags (`gain_sign_known`, `pairing_known`, `ora_eligible_u`, and
+        batch-wide `ora_eligible` — strictly `False` whenever any unit has unknown `gain_sign` or
+        hidden multi-CV `pairing` without unconfounded open-loop causal excitation, since incumbent
+        PI/PID prehistory is closed-loop confounded rather than open-loop causal excitation).
+
+    Returns a pack dictionary compatible with `handover_curriculum.py` and `M6Trainer` / `RLOOV2Trainer`.
+    """
+    if enforce_train_seed_band:
+        env_seed = assert_handover_train_seed(seed, context="seed")
+    else:
+        if isinstance(seed, bool):
+            raise ValueError(f"seed must be an integer, got {seed!r}")
+        env_seed = int(seed)
+        if isinstance(seed, float) and float(env_seed) != seed:
+            raise ValueError(f"seed must be an integer, got {seed!r}")
+
+    mode = _validate_mode(prior_mode)
+    B = int(batch_size)
+    C = int(n_cv)
+    M = int(n_mv)
+    T_pre = int(prehistory_ticks)
+    if units not in ("normalized", "physical"):
+        raise ValueError(f"Unsupported units={units!r}; expected 'normalized' or 'physical'")
+
+    from hflash.core.step import observe as hflash_observe
+    from hflash.plants.long_delay_handover import make_long_delay_pid_handover_batch
+
+    batch, state, raw_prehistory_trace, raw_meta = make_long_delay_pid_handover_batch(
+        seed=env_seed,
+        n_units=B,
+        n_cv=C,
+        n_mv=M,
+        delay_range=delay_range,
+        rhp_prob=rhp_prob,
+        prehistory_ticks=T_pre,
+        incumbent_mode=incumbent_mode,
+        device=device,
+        dtype=dtype,
+        permute_slots=permute_slots,
+        post_handover_horizon=post_handover_horizon,
+    )
+
+    obs0_raw = hflash_observe(batch, state, 0, units=units, unpaired=False)
+    mask_rng = random.Random(_splitmix64_seed(env_seed, B, C, M, mode, "m63_ld_pid_prior_v1"))
+    prior_mask = sample_prior_disclosure_mask(
+        obs0_raw,
+        mode,
+        mask_rng,
+        sign_prob=sign_prob,
+        pair_prob=pair_prob,
+        partial_prob_range=partial_prob_range,
+    )
+    obs0_masked = apply_generalized_prior_mask(obs0_raw, mode, mask=prior_mask)
+
+    # Mask every tick of `prehistory_trace['obs']` with the exact same episode-consistent `prior_mask`
+    # so the neural policy observes real closed-loop incumbent PI/PID prehistory with ZERO prior leak.
+    raw_pre_obs = raw_prehistory_trace["obs"]
+    pre_disc_mask = PriorDisclosureMask(
+        mode=prior_mask.mode,
+        sign_mask=prior_mask.sign_mask.unsqueeze(1).expand(B, T_pre, M),
+        pair_mask=prior_mask.pair_mask.unsqueeze(1).expand(B, T_pre, C, M),
+        sign_prob=prior_mask.sign_prob,
+        pair_prob=prior_mask.pair_prob,
+    )
+    masked_pre_obs = apply_generalized_prior_mask(raw_pre_obs, mode, mask=pre_disc_mask)
+    prehistory_trace: dict[str, Any] = dict(raw_prehistory_trace)
+    prehistory_trace["obs"] = masked_pre_obs
+
+    # Exact Art. 3 anti-leak disclosure & Oracle eligibility flags:
+    # Closed-loop incumbent PI/PID prehistory is causally confounded (lag-0 inversion), NOT unconfounded
+    # open-loop causal excitation; therefore any unit with an unknown sign (or hidden multi-CV pairing
+    # when C > 1) MUST remain ineligible for privileged ground-truth Oracle supervision.
+    mv_active = obs0_raw["mv_mask"] > 0.5  # (B, M) bool
+    cv_active = obs0_raw["cv_mask"] > 0.5  # (B, C) bool
+    gain_sign_known = (obs0_masked["gain_sign"].abs() > 0.5) & mv_active  # (B, M) bool
+    pairing_known = prior_mask.pair_mask.to(device=mv_active.device, dtype=torch.bool) & (
+        cv_active[:, :, None] & mv_active[:, None, :]
+    )  # (B, C, M) bool
+
+    causal_excited_u = torch.zeros((B,), device=mv_active.device, dtype=torch.bool)
+    unknown_sign_u = (mv_active & (~gain_sign_known)).any(dim=-1)
+    if C > 1:
+        pair_hidden_bm = (~pairing_known).any(dim=-2) & mv_active
+        pair_hidden_u = pair_hidden_bm.any(dim=-1)
+    else:
+        pair_hidden_u = torch.zeros((B,), device=mv_active.device, dtype=torch.bool)
+
+    blind_unexcited_u = (unknown_sign_u | pair_hidden_u) & (~causal_excited_u)
+    ora_eligible_u = ~blind_unexcited_u  # (B,) bool
+    ora_eligible = bool(ora_eligible_u.all().item())
+
+    domain = "hflash_long_delay_pid"
+    family = f"long_delay_pid_{incumbent_mode}_n{C}x{M}"
+    meta: dict[str, Any] = dict(raw_meta)
+    meta.update(
+        {
+            "domain": domain,
+            "family": family,
+            "prior_mode": mode,
+            "sign_prob": float(prior_mask.sign_prob),
+            "pair_prob": float(prior_mask.pair_prob),
+            "gain_sign_known": gain_sign_known,
+            "pairing_known": pairing_known,
+            "gain_sign_known_frac": float(gain_sign_known.float().mean().item()),
+            "pairing_known_frac": float(pairing_known.float().mean().item()),
+            "causal_excited": causal_excited_u,
+            "has_causal_excitation": False,
+            "ora_eligible_u": ora_eligible_u,
+            "ora_eligible": ora_eligible,
+            "ora_eligible_frac": float(ora_eligible_u.float().mean().item()),
+            "enforce_train_seed_band": bool(enforce_train_seed_band),
+        }
+    )
+
+    return {
+        "batch": batch,
+        "state": state,
+        "obs0": obs0_masked,
+        "prior_mask": prior_mask,
+        "prior_mode": mode,
+        "prehistory_trace": prehistory_trace,
+        "prehistory_steps": T_pre,
+        "prehistory_mode": str(incumbent_mode),
+        "gain_sign_known": gain_sign_known,
+        "pairing_known": pairing_known,
+        "causal_excited": causal_excited_u,
+        "ora_eligible_u": ora_eligible_u,
+        "ora_eligible": ora_eligible,
+        "domain": domain,
+        "family": family,
+        "quiet": False,
+        "wired": False,
+        "env_seed": int(env_seed),
+        "total_cv": C,
+        "total_mv": M,
+        "batch_size": B,
+        "meta": meta,
+    }
+
+
+def sample_long_delay_pid_handover_pack(
+    rng: Any = None,
+    *,
+    batch_size: int = 8,
+    max_loops: int = 48,
+    shapes: Optional[Sequence[tuple[int, int]]] = None,
+    n_cv: Optional[int] = None,
+    n_mv: Optional[int] = None,
+    prior_mode: Optional[str] = None,
+    prior_weights: Optional[Mapping[str, float]] = None,
+    delay_range: tuple[int, int] = (12, 48),
+    rhp_prob: float = 0.45,
+    prehistory_ticks: int = 96,
+    incumbent_mode: str = "mixed_pi_pid",
+    device: Union[str, torch.device] = "cpu",
+    seed: Optional[int] = None,
+    enforce_train_seed_band: bool = True,
+    sign_prob: Optional[float] = None,
+    pair_prob: Optional[float] = None,
+    partial_prob_range: tuple[float, float] = DEFAULT_PARTIAL_PROB_RANGE,
+    permute_slots: bool = False,
+    post_handover_horizon: int = 720,
+    dtype: torch.dtype = torch.float32,
+    units: Literal["normalized", "physical"] = "normalized",
+) -> dict[str, Any]:
+    """Sample a long-deadtime PID-confounded handover pack from the Phase 1 / Phase 2 curriculum.
+
+    Deterministically samples `(n_cv, n_mv)` (from `1x1..max_loops`), generalized 5-mode `prior_mode`,
+    and a strict training seed in `[10_000_000, 799_999_999]` (unless overridden), then delegates to
+    `build_long_delay_pid_handover_pack`.
+    """
+    py_rng = _to_py_rng(rng)
+
+    if (n_cv is not None) or (n_mv is not None):
+        if n_cv is None or n_mv is None:
+            raise ValueError(f"Must specify both n_cv and n_mv or neither, got n_cv={n_cv!r}, n_mv={n_mv!r}")
+        sel_cv, sel_mv = int(n_cv), int(n_mv)
+    else:
+        max_n = int(max_loops)
+        pool_raw = LONG_DELAY_PID_HANDOVER_SHAPES if shapes is None else tuple((int(c), int(m)) for c, m in shapes)
+        pool = tuple((c, m) for c, m in pool_raw if 1 <= m <= c <= max_n)
+        if not pool:
+            raise ValueError(f"No valid (n_cv, n_mv) shapes <= max_loops={max_loops} in {pool_raw!r}")
+        sel_cv, sel_mv = pool[py_rng.randrange(len(pool))]
+
+    sel_mode: PriorMode = (
+        _validate_mode(prior_mode)
+        if prior_mode is not None
+        else sample_generalized_prior_mode(py_rng, weights=prior_weights)
+    )
+    sel_seed = (
+        py_rng.randint(HANDOVER_TRAIN_SEED_MIN, HANDOVER_TRAIN_SEED_MAX)
+        if seed is None
+        else seed
+    )
+
+    return build_long_delay_pid_handover_pack(
+        sel_seed,
+        batch_size,
+        sel_cv,
+        sel_mv,
+        prior_mode=sel_mode,
+        delay_range=delay_range,
+        rhp_prob=rhp_prob,
+        prehistory_ticks=prehistory_ticks,
+        incumbent_mode=incumbent_mode,
+        device=device,
+        enforce_train_seed_band=enforce_train_seed_band,
+        sign_prob=sign_prob,
+        pair_prob=pair_prob,
+        partial_prob_range=partial_prob_range,
+        permute_slots=permute_slots,
+        post_handover_horizon=post_handover_horizon,
+        dtype=dtype,
+        units=units,
     )
 
 
@@ -635,12 +981,62 @@ def build_continuous_mixed_scale_batch(
     quiet: bool = False,
     seed: int = 0,
     device: Union[str, torch.device] = "cpu",
+    long_delay_pid_prob: float = DEFAULT_LONG_DELAY_PID_PROB,
+    delay_range: tuple[int, int] = (12, 48),
+    rhp_prob: float = 0.45,
+    incumbent_mode: str = "mixed_pi_pid",
+    enforce_train_seed_band: bool = False,
 ) -> tuple[Any, Any, dict[str, Any]]:
     """Build a runnable HFlash `(ProcessBatch, SimState, info)` realizing `ContinuousMixedScaleSpec`.
 
     Stitches all coupled MIMO sub-blocks and independent `1x1` loops block-diagonally with exact zero
     cross-subsystem gain leakage and full per-unit CV/MV permutation via `_stitch_linear_sub_batches`.
+    When `spec.long_delay_pid` is `True` or opt-in `long_delay_pid_prob > 0.0` triggers (strict `0.0`
+    OFF-parity), delegates cleanly to `build_long_delay_pid_handover_pack` and attaches the full
+    masked `prehistory_trace`, `prior_mask`, `meta`, and anti-leak flags inside `info`.
     """
+    ld_prob = _validate_required_prob(long_delay_pid_prob, "long_delay_pid_prob")
+    use_ld_pid = bool(spec.long_delay_pid)
+    if (not use_ld_pid) and ld_prob > 0.0 and (not bool(quiet)):
+        route_rng = random.Random(_splitmix64_seed(int(seed), int(spec.total_cv), int(spec.total_mv), "m63_ld_pid_route_v1"))
+        use_ld_pid = should_sample_long_delay_pid(route_rng, long_delay_pid_prob=ld_prob)
+
+    if use_ld_pid:
+        B_ld = max(1, int(batch_size))
+        t_pre_ld = int(prehistory_steps) if int(prehistory_steps) > 0 else 96
+        pack = build_long_delay_pid_handover_pack(
+            seed=int(seed),
+            batch_size=B_ld,
+            n_cv=int(spec.total_cv),
+            n_mv=int(spec.total_mv),
+            prior_mode=str(spec.prior_mode),
+            delay_range=delay_range,
+            rhp_prob=rhp_prob,
+            prehistory_ticks=t_pre_ld,
+            incumbent_mode=incumbent_mode,
+            device=device,
+            enforce_train_seed_band=enforce_train_seed_band,
+            permute_slots=bool(spec.permute_slots),
+            post_handover_horizon=max(32, int(steps)),
+        )
+        info = {
+            "spec": spec.to_dict(),
+            "zone_loops": (),
+            "total_cv": int(pack["total_cv"]),
+            "total_mv": int(pack["total_mv"]),
+            "long_delay_pid": True,
+            "pack": pack,
+            "obs0": pack["obs0"],
+            "prior_mask": pack["prior_mask"],
+            "prior_mode": pack["prior_mode"],
+            "prehistory_trace": pack["prehistory_trace"],
+            "gain_sign_known": pack["gain_sign_known"],
+            "pairing_known": pack["pairing_known"],
+            "ora_eligible": pack["ora_eligible"],
+            "ora_eligible_u": pack["ora_eligible_u"],
+            "meta": pack["meta"],
+        }
+        return pack["batch"], pack["state"], info
     from aio.m5_search.engine import (
         _SEARCH_STITCH_LOOP_MIXTURE,
         _enforce_shared_resource_coupling,
@@ -771,16 +1167,24 @@ def build_continuous_mixed_scale_batch(
 __all__ = [
     "CONTINUOUS_COUPLED_BLOCK_SHAPES",
     "ContinuousMixedScaleSpec",
+    "DEFAULT_LONG_DELAY_PID_PROB",
     "DEFAULT_PARTIAL_PROB_RANGE",
     "DEFAULT_PRIOR_MODE_WEIGHTS",
     "GENERALIZED_PRIOR_MODES",
+    "HANDOVER_TRAIN_SEED_MAX",
+    "HANDOVER_TRAIN_SEED_MIN",
+    "LONG_DELAY_PID_HANDOVER_SHAPES",
     "PackKind",
     "PriorDisclosureMask",
     "PriorMode",
     "SubBlockSpec",
     "apply_generalized_prior_mask",
+    "assert_handover_train_seed",
     "build_continuous_mixed_scale_batch",
+    "build_long_delay_pid_handover_pack",
     "sample_continuous_mixed_scale_spec",
     "sample_generalized_prior_mode",
+    "sample_long_delay_pid_handover_pack",
     "sample_prior_disclosure_mask",
+    "should_sample_long_delay_pid",
 ]
