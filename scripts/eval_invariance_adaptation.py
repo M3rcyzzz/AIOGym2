@@ -347,6 +347,7 @@ def _rollout_episode(
     for ti in range(int(steps)):
         k = pre_steps + ti
         obs_k = observe(batch, st, k, units="physical", unpaired=False)
+        bad_action = False
         if mode == "hold" or stopped:
             a_sim = za
         elif mode == "oracle":
@@ -362,12 +363,17 @@ def _rollout_episode(
         else:
             obs_k_ctl = _transform_probe_a_obs(obs_k, var, gauge)
             raw_a = ctl.act(obs_k_ctl)
-            a_ctl = _normalize_action(raw_a, n, nmv, dev, dt).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
-            a_sim = gauge_action_to_sim(a_ctl, gauge).to(device=dev, dtype=dt)
+            a_raw = _normalize_action(raw_a, n, nmv, dev, dt)
+            bad_action = bool((~torch.isfinite(a_raw)).any().item())
+            if bad_action:
+                a_sim = za
+            else:
+                a_ctl = a_raw.clamp(-1.0, 1.0)
+                a_sim = gauge_action_to_sim(a_ctl, gauge).to(device=dev, dtype=dt)
 
         du_phys_cmd[ti] = (a_sim[0].to(torch.float64) * s_true_pub[0])
         st, out = step(batch, st, a_sim, k, guard_mode="adaptive", calm=False, unpermute=True)
-        bad = bool((out.fail | out.trip | (~torch.isfinite(out.loss))).any().item())
+        bad = bad_action or bool((out.fail | out.trip | (~torch.isfinite(out.loss))).any().item())
         stopped = stopped or bad
         eff_loss[ti] = float(L_FAIL) if stopped else float(out.loss.clamp(0.0, float(L_FAIL)).item())
 

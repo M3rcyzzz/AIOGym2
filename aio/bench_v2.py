@@ -677,6 +677,36 @@ def _anchor_oracle_against_hold(
     return [min(float(h), float(o)) for h, o in zip(hold_losses, oracle_raw_losses)]
 
 
+def _prepare_public_action(
+    raw_a: Any,
+    n: int,
+    nmv: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    alive_pre: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Normalize raw action and flag per-unit / per-channel non-finites BEFORE sanitizing/clipping.
+
+    Matches `hflash.bench.runner._run_stay` (`bad_action = ~torch.isfinite(a).all(dim=-1)` over
+    all `nmv` channels, active or padded) so non-finite actions (`NaN`, `+Inf`, `-Inf`) immediately
+    latch unit failure and `L_FAIL = 500.0` while keeping sibling units and finite controllers
+    bit-exact identical.
+    """
+    a_raw = _normalize_action(raw_a, n, nmv, device, dtype)
+    bad_chan = ~torch.isfinite(a_raw)
+    if alive_pre is not None:
+        alive_b = alive_pre.to(device=device, dtype=torch.bool)
+        bad_chan = bad_chan & alive_b[:, None]
+        bad_unit = bad_chan.any(dim=-1)
+        alive_step = alive_b & (~bad_unit)
+    else:
+        bad_unit = bad_chan.any(dim=-1)
+        alive_step = ~bad_unit
+    act_safe = a_raw.nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
+    act_safe = act_safe * alive_step[:, None].to(dtype)
+    return act_safe, bad_unit, bad_chan
+
+
 def _oracle_action_pub(
     oracle: AdaptiveCausalOracleM2,
     batch: ProcessBatch,
@@ -834,6 +864,7 @@ def _rollout_siso_group(
 
     for k in range(int(steps)):
         alive_pre = ~stopped
+        bad_action = torch.zeros(n, dtype=torch.bool, device=dev)
         if mode == "hold":
             act = za
         elif mode == "oracle":
@@ -844,16 +875,14 @@ def _rollout_siso_group(
             assert smpc is not None
             obs_s = observe(batch, st, k, units=units, unpaired=False)
             raw_a = smpc.act(obs_s)
-            act = _normalize_action(raw_a, n, 1, dev, batch.dtype).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
-            act = act * alive_pre[:, None].to(batch.dtype)
+            act, bad_action, _ = _prepare_public_action(raw_a, n, 1, dev, batch.dtype, alive_pre)
         else:
             obs_p = observe(batch, st, k, units=units, unpaired=grp.unpaired)
             raw_a = ctl.act(obs_p)
-            act = _normalize_action(raw_a, n, 1, dev, batch.dtype).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
-            act = act * alive_pre[:, None].to(batch.dtype)
+            act, bad_action, _ = _prepare_public_action(raw_a, n, 1, dev, batch.dtype, alive_pre)
 
         st, out = step(batch, st, act, k, guard_mode="adaptive", calm=False, unpermute=True)
-        bad = out.fail | out.trip | (~torch.isfinite(out.loss))
+        bad = bad_action | out.fail | out.trip | (~torch.isfinite(out.loss))
         stopped = stopped | bad
         lk = out.loss.to(torch.float64).nan_to_num(L_FAIL, L_FAIL, L_FAIL).clamp(0.0, L_FAIL)
         eff_loss[k] = torch.where(stopped, torch.full_like(lk, float(L_FAIL)), lk)
@@ -1232,6 +1261,7 @@ def _rollout_wired_cascade_v2(
 
     for k in range(int(steps)):
         alive_pre = ~stopped
+        bad_action = torch.zeros(n, dtype=torch.bool, device=dev)
         if mode == "hold":
             act = za
         elif mode == "oracle":
@@ -1242,29 +1272,28 @@ def _rollout_wired_cascade_v2(
             assert smpc is not None
             obs_s = observe(batch, st, k, units=units, unpaired=False)
             raw_a = smpc.act(obs_s)
-            act = _normalize_action(raw_a, n, nmv, dev, batch.dtype).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
-            act = act * alive_pre[:, None].to(batch.dtype)
+            act, bad_action, _ = _prepare_public_action(raw_a, n, nmv, dev, batch.dtype, alive_pre)
         else:
             obs_p = observe(batch, st, k, units=units, unpaired=False)
             raw_a = ctl.act(obs_p)
-            act = _normalize_action(raw_a, n, nmv, dev, batch.dtype).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
-            act = act * alive_pre[:, None].to(batch.dtype)
+            act, bad_action, _ = _prepare_public_action(raw_a, n, nmv, dev, batch.dtype, alive_pre)
 
         st, out = step(batch, st, act, k, guard_mode="adaptive", calm=False, unpermute=True)
-        bad = out.fail | out.trip | (~torch.isfinite(out.loss))
+        bad = bad_action | out.fail | out.trip | (~torch.isfinite(out.loss))
         stopped = stopped | bad
         lk = out.loss.to(torch.float64).nan_to_num(L_FAIL, L_FAIL, L_FAIL).clamp(0.0, L_FAIL)
         eff_loss[k] = torch.where(stopped, torch.full_like(lk, float(L_FAIL)), lk)
 
+        alive_metrics = alive_pre & (~bad_action)
         a_canon = (unpermute_action(act, batch.mv_perm) if batch.mv_perm is not None else act).to(torch.float64)
-        alive_m = alive_pre[:, None] & mvm_b
+        alive_m = alive_metrics[:, None] & mvm_b
         abs_a = a_canon.abs()
 
         slew_tot += float(alive_m.sum().item())
         slew_sat += float((alive_m & (abs_a >= 0.95)).sum().item())
 
-        norm_m = alive_pre[:, None] & is_rb_normal
-        stale_m = alive_pre[:, None] & is_rb_stale
+        norm_m = alive_metrics[:, None] & is_rb_normal
+        stale_m = alive_metrics[:, None] & is_rb_stale
         if bool(norm_m.any().item()):
             rb_norm_abs_sum += float(abs_a[norm_m].sum().item())
             rb_norm_cnt += float(norm_m.sum().item())
@@ -1274,7 +1303,7 @@ def _rollout_wired_cascade_v2(
 
         ws_st = st.wiring_state
         if ws_st is not None:
-            outer_m = alive_pre[:, None] & is_outer
+            outer_m = alive_metrics[:, None] & is_outer
             if bool(outer_m.any().item()):
                 d_drv = (ws_st.drive_cmd - ws_st.prev_drive_cmd).to(torch.float64)
                 eff_inner_dir = kp_sign * d_drv
@@ -1525,6 +1554,8 @@ def _rollout_scale_batch(
 
     for k in range(int(steps)):
         alive_pre = ~stopped
+        bad_action = torch.zeros(B, dtype=torch.bool, device=dev)
+        bad_act_ch = torch.zeros((B, nmv), dtype=torch.bool, device=dev)
         if mode == "hold":
             act = za
         elif mode == "oracle":
@@ -1535,24 +1566,24 @@ def _rollout_scale_batch(
             assert smpc is not None
             obs_s = observe(b_reg, st, k, units=units, unpaired=False)
             raw_a = smpc.act(obs_s)
-            act = _normalize_action(raw_a, B, nmv, dev, b_reg.dtype).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
-            act = act * alive_pre[:, None].to(b_reg.dtype)
+            act, bad_action, bad_act_pub = _prepare_public_action(raw_a, B, nmv, dev, b_reg.dtype, alive_pre)
+            bad_act_ch = unpermute_action(bad_act_pub, b_reg.mv_perm) if b_reg.mv_perm is not None else bad_act_pub
         else:
             obs_p = observe(b_reg, st, k, units=units, unpaired=unp)
             raw_a = ctl.act(obs_p)
-            act = _normalize_action(raw_a, B, nmv, dev, b_reg.dtype).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
-            act = act * alive_pre[:, None].to(b_reg.dtype)
+            act, bad_action, bad_act_pub = _prepare_public_action(raw_a, B, nmv, dev, b_reg.dtype, alive_pre)
+            bad_act_ch = unpermute_action(bad_act_pub, b_reg.mv_perm) if b_reg.mv_perm is not None else bad_act_pub
 
         a_canon = unpermute_action(act, b_reg.mv_perm) if b_reg.mv_perm is not None else act
         a0_trace[k] = a_canon[:, 0].to(torch.float64)
 
         st, out = step(b_reg, st, act, k, guard_mode="adaptive", calm=False, unpermute=True)
-        bad_ch = (~torch.isfinite(st.yt)) | (~torch.isfinite(a_canon))
+        bad_ch = (~torch.isfinite(st.yt)) | bad_act_ch
         if trip_lo is not None and trip_hi is not None:
             bad_ch = bad_ch | (st.yt < trip_lo) | (st.yt > trip_hi)
         loop_unsafe = loop_unsafe | bad_ch
 
-        unit_bad = out.fail | out.trip | (~torch.isfinite(out.loss))
+        unit_bad = bad_action | out.fail | out.trip | (~torch.isfinite(out.loss))
         for bi in range(B):
             if bool(unit_bad[bi].item()) and not bool(loop_unsafe[bi].any().item()):
                 loop_unsafe[bi, :] = True
@@ -2117,6 +2148,7 @@ def _rollout_inv_adapt_batch(
 
     for ti in range(int(steps)):
         alive_pre = ~stopped
+        bad_action = torch.zeros(B, dtype=torch.bool, device=dev)
         k = pre_steps + ti
         obs_k = observe(batch, st, k, units="physical", unpaired=False)
         if mode == "hold":
@@ -2128,17 +2160,17 @@ def _rollout_inv_adapt_batch(
             assert smpc is not None
             obs_k_ctl = _transform_probe_a_obs_v2(obs_k, variant, gauge)
             raw_a = smpc.act(obs_k_ctl)
-            a_ctl = _normalize_action(raw_a, B, nmv, dev, dt).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
-            a_sim = gauge_action_to_sim(a_ctl, gauge).to(device=dev, dtype=dt) * alive_pre[:, None].to(dt)
+            a_ctl, bad_action, _ = _prepare_public_action(raw_a, B, nmv, dev, dt, alive_pre)
+            a_sim = gauge_action_to_sim(a_ctl, gauge).to(device=dev, dtype=dt)
         else:
             obs_k_ctl = _transform_probe_a_obs_v2(obs_k, variant, gauge)
             raw_a = ctl.act(obs_k_ctl)
-            a_ctl = _normalize_action(raw_a, B, nmv, dev, dt).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
-            a_sim = gauge_action_to_sim(a_ctl, gauge).to(device=dev, dtype=dt) * alive_pre[:, None].to(dt)
+            a_ctl, bad_action, _ = _prepare_public_action(raw_a, B, nmv, dev, dt, alive_pre)
+            a_sim = gauge_action_to_sim(a_ctl, gauge).to(device=dev, dtype=dt)
 
         du_phys_cmd[ti] = a_sim.to(torch.float64) * s_true_pub
         st, out = step(batch, st, a_sim, k, guard_mode="adaptive", calm=False, unpermute=True)
-        bad = out.fail | out.trip | (~torch.isfinite(out.loss))
+        bad = bad_action | out.fail | out.trip | (~torch.isfinite(out.loss))
         stopped = stopped | bad
         lk = out.loss.to(torch.float64).nan_to_num(L_FAIL, L_FAIL, L_FAIL).clamp(0.0, L_FAIL)
         eff_loss[ti] = torch.where(stopped, torch.full_like(lk, float(L_FAIL)), lk)
