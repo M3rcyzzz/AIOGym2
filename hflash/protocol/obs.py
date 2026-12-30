@@ -413,7 +413,13 @@ class Obs(TypedDict):
 
 @dataclass(frozen=True)
 class PublicSpec:
-    """Strongly-typed metadata describing the public interface of an episode or batch."""
+    """Strongly-typed metadata describing the public interface of an episode or batch.
+
+    Optional `mv_wiring_role_id` (`None` by default) carries policy-visible wiring role IDs
+    (`int64` tensor/array of shape `(B, nmv)` or `(nmv,)` in public MV slot order, masked by
+    `policy_visible_role_id()` so unexposed channels report `ROLE_UNKNOWN`) only when explicitly
+    requested via `include_wiring_role=True`.
+    """
 
     ncv: int
     nmv: int
@@ -427,6 +433,7 @@ class PublicSpec:
     mv_perm: Optional[tuple[int, ...]] = None
     cv_units: tuple[str, ...] = ()
     mv_units: tuple[str, ...] = ()
+    mv_wiring_role_id: Optional[ArrayLike] = None
 
     def __post_init__(self) -> None:
         if self.ncv < 1 or self.nmv < 1:
@@ -447,6 +454,65 @@ class PublicSpec:
         if self.mv_perm is not None:
             if len(self.mv_perm) != self.nmv or sorted(self.mv_perm) != list(range(self.nmv)):
                 raise ValueError(f"mv_perm must be a permutation of 0..{self.nmv - 1}")
+        if self.mv_wiring_role_id is not None:
+            shape = getattr(self.mv_wiring_role_id, "shape", None)
+            if shape is None:
+                arr = np.asarray(self.mv_wiring_role_id, dtype=np.int64)
+                shape = arr.shape
+            if len(shape) not in (1, 2) or int(shape[-1]) != self.nmv:
+                raise ValueError(
+                    f"mv_wiring_role_id must have shape (nmv,) or (B, nmv) with nmv={self.nmv}, got {tuple(shape)}"
+                )
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, PublicSpec):
+            return NotImplemented
+        base_eq = (
+            self.ncv == other.ncv
+            and self.nmv == other.nmv
+            and self.dt == other.dt
+            and self.row_names == other.row_names
+            and self.mv_names == other.mv_names
+            and self.units == other.units
+            and self.paired == other.paired
+            and self.permuted == other.permuted
+            and self.row_perm == other.row_perm
+            and self.mv_perm == other.mv_perm
+            and self.cv_units == other.cv_units
+            and self.mv_units == other.mv_units
+        )
+        if not base_eq:
+            return False
+        a, b = self.mv_wiring_role_id, other.mv_wiring_role_id
+        if a is None and b is None:
+            return True
+        if a is None or b is None:
+            return False
+        if _is_torch(a) and _is_torch(b):
+            return a.device == b.device and a.dtype == b.dtype and a.shape == b.shape and bool(_torch().equal(a, b))
+        a_np = a.detach().cpu().numpy() if _is_torch(a) else np.asarray(a)
+        b_np = b.detach().cpu().numpy() if _is_torch(b) else np.asarray(b)
+        return a_np.shape == b_np.shape and bool(np.array_equal(a_np, b_np))
+
+    def __hash__(self) -> int:
+        if self.mv_wiring_role_id is not None:
+            raise TypeError("unhashable type: 'PublicSpec' with mv_wiring_role_id tensor/array")
+        return hash(
+            (
+                self.ncv,
+                self.nmv,
+                self.dt,
+                self.row_names,
+                self.mv_names,
+                self.units,
+                self.paired,
+                self.permuted,
+                self.row_perm,
+                self.mv_perm,
+                self.cv_units,
+                self.mv_units,
+            )
+        )
 
     def unpermute_action(self, action: ArrayLike) -> ArrayLike:
         """Map an action from this spec's public MV order back to canonical MV order."""
@@ -468,6 +534,7 @@ def make_spec(
     mv_perm: Optional[Sequence[int]] = None,
     cv_units: Optional[Sequence[str]] = None,
     mv_units: Optional[Sequence[str]] = None,
+    mv_wiring_role_id: Optional[ArrayLike] = None,
 ) -> PublicSpec:
     """Construct a validated PublicSpec, applying optional permutations to channel names."""
     rnames = tuple(row_names) if row_names is not None else tuple(f"cv_{i}" for i in range(ncv))
@@ -491,6 +558,7 @@ def make_spec(
         mv_perm=mperm,
         cv_units=tuple(cv_units) if cv_units is not None else (),
         mv_units=tuple(mv_units) if mv_units is not None else (),
+        mv_wiring_role_id=mv_wiring_role_id,
     )
 
 
@@ -737,6 +805,8 @@ def apply_permutation(
             "mv_write_point_achieved",
             "mv_write_point_prev_achieved",
             "mv_write_point_sp_readback",
+            "mv_write_point_prior_known",
+            "wiring_role_id",
         ):
             if opt_k in out and out[opt_k] is not None:
                 out[opt_k] = _gather_last(out[opt_k], mv_perm)

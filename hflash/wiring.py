@@ -5723,6 +5723,33 @@ def compute_wired_public_obs_fields(
 
 
 @torch.no_grad()
+def policy_visible_wiring_role_id(
+    batch: ProcessBatch,
+    *,
+    device: Union[str, torch.device, None] = None,
+) -> torch.Tensor:
+    """Return `(B, nmv)` int64 policy-visible wiring role IDs in **public MV slot order**.
+
+    Applies `batch.wiring_spec.policy_visible_role_id()` (masking every channel with
+    `expose_role_to_policy == False` to `ROLE_UNKNOWN`) and permutes along the last axis by
+    `batch.mv_perm` identically to `observe(...)` / `compute_wired_public_obs_fields(...)`.
+    When `batch.wiring_spec is None`, returns a tensor filled with `ROLE_UNKNOWN`.
+    Always returns a fresh detached tensor (never exposes raw `wiring_spec` or aliases internal buffers).
+    """
+    dev = torch.device(device) if device is not None else batch.device
+    w: Optional[CompiledWiring] = batch.wiring_spec
+    if w is not None:
+        role_vis = w.policy_visible_role_id().to(device=dev, dtype=torch.long).clone()
+    else:
+        role_vis = torch.full((batch.n, batch.nmv), ROLE_UNKNOWN, dtype=torch.long, device=dev)
+
+    if batch.mv_perm is not None:
+        mp = batch.mv_perm.to(device=dev, dtype=torch.long)
+        role_vis = role_vis.index_select(-1, mp) if mp.ndim == 1 else torch.gather(role_vis, -1, mp)
+    return role_vis
+
+
+@torch.no_grad()
 def observe_wired(
     batch: ProcessBatch,
     state: SimState,
@@ -5758,7 +5785,7 @@ def observe_wired(
     )
     rb_val_masked = torch.where(rb_valid, rb_val, torch.zeros_like(rb_val))
 
-    role_vis = w.policy_visible_role_id().to(state.u.device)
+    role_vis = policy_visible_wiring_role_id(batch, device=state.u.device)
     remote_auth = ws.remote_auth.clone()
     local_manual = ws.local_manual.clone()
     auth_epoch = ws.auth_epoch.clone()
@@ -5773,7 +5800,6 @@ def observe_wired(
 
         rb_val_masked = _perm(rb_val_masked)
         rb_valid = _perm(rb_valid)
-        role_vis = _perm(role_vis)
         remote_auth = _perm(remote_auth)
         local_manual = _perm(local_manual)
         auth_epoch = _perm(auth_epoch)
@@ -5887,6 +5913,7 @@ __all__ = [
     "inspect_batch_port_capabilities",
     "inspect_plant_port_capabilities",
     "observe_wired",
+    "policy_visible_wiring_role_id",
     "set_local_manual",
     "set_remote_auth",
     "stable_group_id",
