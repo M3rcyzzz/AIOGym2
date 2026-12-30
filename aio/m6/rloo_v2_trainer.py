@@ -206,6 +206,26 @@ _DUAL_CONTROL_HANDOVER_PRIOR_WEIGHTS: dict[PriorMode, float] = {
     "none": 0.20,
 }
 
+# Balanced Phase 2 sampling decks (prevents unwired prior=full linear starvation when
+# combined with dual_control_blind_prob & handover_continuous_prob)
+_P2_DOM_BALANCED_20: tuple[str, ...] = (
+    ("hflash_linear",) * 12
+    + ("hflash_mech",) * 3
+    + ("hflash_mother",) * 3
+    + ("hflash_comp",) * 2
+)
+_P2_DOM_BALANCED_NO_MO_20: tuple[str, ...] = (
+    ("hflash_linear",) * 13
+    + ("hflash_mech",) * 4
+    + ("hflash_comp",) * 3
+)
+_P2_PRIOR_BALANCED_20: tuple[Literal["full", "primary_only", "mixed", "none"], ...] = (
+    ("full",) * 10
+    + ("primary_only",) * 3
+    + ("mixed",) * 3
+    + ("none",) * 4
+)
+
 
 def assert_train_seed_in_band(seed: int, *, context: str = "env_seed") -> int:
     """Enforce strict training seed isolation `[10_000_000, 799_999_999]` inclusive (PR #751)."""
@@ -489,6 +509,7 @@ class RLOOV2TrainConfig:
     use_work_order: bool = True
     use_mother_graph: bool = True
     include_siso: bool = True
+    sampling_profile: Literal["legacy", "balanced"] = "legacy"
     guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast"
     optimizer: Literal["adamw", "muon_adamw"] = "adamw"
     eval_every: int = 25
@@ -502,6 +523,8 @@ class RLOOV2TrainConfig:
     model_size: str = "small"
 
     def __post_init__(self) -> None:
+        if self.sampling_profile not in ("legacy", "balanced"):
+            raise ValueError(f"sampling_profile must be 'legacy' or 'balanced', got {self.sampling_profile!r}")
         if int(self.group_size) < 2:
             raise ValueError(f"group_size must be >= 2 for LOO baseline, got {self.group_size}")
         if int(self.t_bptt) < 1:
@@ -594,8 +617,11 @@ def sample_rloo_v2_ticket(step_idx: int, cfg: RLOOV2TrainConfig) -> SearchTicket
     """Deterministically sample a multi-domain Phase 2 HFlash ticket strictly in `[10_000_000, 799_999_999]`."""
     bs = int(cfg.seed) + 77_000
     en_mo = bool(cfg.use_mother_graph) and _HAS_MOTHER_GRAPH and len(TRAIN_MOTHER_TOPOLOGIES) > 0
-    dom = str(_deck_pick(_P2_DOM_20 if en_mo else _P2_DOM_NO_MO_20, step_idx, bs, "m6_rloov2_dom_v1"))
-    pmode: Literal["full", "primary_only", "mixed", "none"] = _deck_pick(_P2_PRIOR_20, step_idx, bs, "m6_rloov2_prior_v1")
+    balanced = str(cfg.sampling_profile) == "balanced"
+    dom_deck = (_P2_DOM_BALANCED_20 if en_mo else _P2_DOM_BALANCED_NO_MO_20) if balanced else (_P2_DOM_20 if en_mo else _P2_DOM_NO_MO_20)
+    prior_deck = _P2_PRIOR_BALANCED_20 if balanced else _P2_PRIOR_20
+    dom = str(_deck_pick(dom_deck, step_idx, bs, "m6_rloov2_dom_v1"))
+    pmode: Literal["full", "primary_only", "mixed", "none"] = _deck_pick(prior_deck, step_idx, bs, "m6_rloov2_prior_v1")
 
     e_seed = assert_train_seed_in_band(_train_seed(step_idx, bs, "m6_rloov2_env"), context="env_seed")
     w_seed = assert_train_seed_in_band(_train_seed(step_idx, bs, "m6_rloov2_wo"), context="wo_seed")
@@ -618,7 +644,8 @@ def sample_rloo_v2_ticket(step_idx: int, cfg: RLOOV2TrainConfig) -> SearchTicket
         )
         fam = str(_deck_pick(_P2_LIN_FAM, step_idx, bs, "m6_rloov2_linfam"))
         quiet = (hq < 0.12) and (fam not in ("multi_fault_stress", "safety_trip_unstable", "grade_transition"))
-        wired = bool(cfg.use_work_order) and (hw < (0.75 if fam == "multi_fault_stress" else 0.65))
+        normal_wired_p = 0.50 if balanced else 0.65
+        wired = bool(cfg.use_work_order) and (hw < (0.75 if fam == "multi_fault_stress" else normal_wired_p))
         if sh == "48x20":
             bsz = min(int(cfg.batch_units), int(cfg.max_units_48))
         elif sh == "24x10":
