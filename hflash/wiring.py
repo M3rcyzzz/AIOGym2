@@ -164,12 +164,34 @@ POINT_TABLE_SCHEMA_VERSION: str = "hflash-point-table/1.0"
 DIMENSIONLESS_UNIT: str = "dimensionless"
 
 
+_SLOT_AXIS_CACHE: dict[tuple[int, torch.device], torch.Tensor] = {}
+_SLOT_AXIS_CACHE_MAX: int = 32
+
+
+def _get_slot_axis(depth: int, device: torch.device) -> torch.Tensor:
+    """Return cached `(1, depth, 1)` int64 slot-index axis on `device` (zero per-tick arange)."""
+    d = int(depth)
+    if torch.compiler.is_compiling():
+        return torch.arange(d, device=device, dtype=torch.long)[None, :, None]
+    key = (d, device)
+    cached = _SLOT_AXIS_CACHE.get(key)
+    if cached is None:
+        if len(_SLOT_AXIS_CACHE) >= _SLOT_AXIS_CACHE_MAX:
+            _SLOT_AXIS_CACHE.clear()
+        cached = torch.arange(d, device=device, dtype=torch.long)[None, :, None]
+        _SLOT_AXIS_CACHE[key] = cached
+    return cached
+
+
 def _move_tensor(v: Any, device: Optional[torch.device], dtype: Optional[torch.dtype]) -> Any:
     if not isinstance(v, torch.Tensor):
         return v
     if dtype is not None and v.is_floating_point():
-        return v.to(device=device if device is not None else v.device, dtype=dtype)
-    if device is not None:
+        target_dev = device if device is not None else v.device
+        if v.device == target_dev and v.dtype == dtype:
+            return v
+        return v.to(device=target_dev, dtype=dtype)
+    if device is not None and v.device != device:
         return v.to(device=device)
     return v
 
@@ -1100,6 +1122,8 @@ def compute_write_point_geometry(
     k: int = 0,
     *,
     dtype: Optional[torch.dtype] = None,
+    _u_lo_pub: Optional[torch.Tensor] = None,
+    _u_hi_pub: Optional[torch.Tensor] = None,
 ) -> dict[str, torch.Tensor]:
     """Single-source vectorized write-point & lower-layer drive bounds/slew `(B, nmv)` in canonical MV order.
 
@@ -1116,29 +1140,37 @@ def compute_write_point_geometry(
 
     dev = batch.device
     dt = dtype if dtype is not None else torch.float64
-    mvm_b = batch.c["mvm"].to(dev) > 0
-    is_outer = (w.role_id.to(dev) == ROLE_OUTER_PI_SP) & mvm_b
+    mvm_raw = batch.c["mvm"]
+    mvm_b = (mvm_raw if mvm_raw.device == dev else mvm_raw.to(dev)) > 0
+    role_d = w.role_id if w.role_id.device == dev else w.role_id.to(dev)
+    is_outer = (role_d == ROLE_OUTER_PI_SP) & mvm_b
 
-    seg = batch.seg_at(k)
-    t_k = batch.task(seg, k)
-    u_lo_pub = t_k["ulo"].to(device=dev, dtype=dt)
-    u_hi_pub = t_k["uhi"].to(device=dev, dtype=dt)
-    cap = batch.cap
-    if cap is not None:
-        cap_on = cap.active_at(k)
-        nar = cap_on & cap.narrow_lim[:, None]
-        u_lo_pub, u_hi_pub, _ = command_bounds(u_lo_pub, u_hi_pub, cap, nar, nar)
+    if _u_lo_pub is not None and _u_hi_pub is not None:
+        u_lo_pub = _u_lo_pub if (_u_lo_pub.device == dev and _u_lo_pub.dtype == dt) else _u_lo_pub.to(device=dev, dtype=dt)
+        u_hi_pub = _u_hi_pub if (_u_hi_pub.device == dev and _u_hi_pub.dtype == dt) else _u_hi_pub.to(device=dev, dtype=dt)
+    else:
+        seg = batch.seg_at(k)
+        t_k = batch.task(seg, k, subset=("ulo", "uhi"))
+        u_lo_raw, u_hi_raw = t_k["ulo"], t_k["uhi"]
+        u_lo_pub = u_lo_raw if (u_lo_raw.device == dev and u_lo_raw.dtype == dt) else u_lo_raw.to(device=dev, dtype=dt)
+        u_hi_pub = u_hi_raw if (u_hi_raw.device == dev and u_hi_raw.dtype == dt) else u_hi_raw.to(device=dev, dtype=dt)
+        cap = batch.cap
+        if cap is not None:
+            cap_on = cap.active_at(k)
+            nar = cap_on & cap.narrow_lim[:, None]
+            u_lo_pub, u_hi_pub, _ = command_bounds(u_lo_pub, u_hi_pub, cap, nar, nar)
     drive_lo_norm = u_lo_pub.clamp(0.0, 1.0)
     drive_hi_norm = u_hi_pub.clamp(0.0, 1.0)
-    drive_slew_norm = batch.c["slew"].to(device=dev, dtype=dt)
+    slew_raw = batch.c["slew"]
+    drive_slew_norm = slew_raw if (slew_raw.device == dev and slew_raw.dtype == dt) else slew_raw.to(device=dev, dtype=dt)
 
-    w_off = w.write_offset.to(device=dev, dtype=dt)
-    w_sc = w.write_scale.to(device=dev, dtype=dt)
+    w_off = w.write_offset if (w.write_offset.device == dev and w.write_offset.dtype == dt) else w.write_offset.to(device=dev, dtype=dt)
+    w_sc = w.write_scale if (w.write_scale.device == dev and w.write_scale.dtype == dt) else w.write_scale.to(device=dev, dtype=dt)
     w_sc_safe = w_sc.clamp_min(1e-12)
-    has_sp_lo = w.has_sp_lo.to(dev)
-    has_sp_hi = w.has_sp_hi.to(dev)
-    sp_lo = w.sp_lo.to(device=dev, dtype=dt)
-    sp_hi = w.sp_hi.to(device=dev, dtype=dt)
+    has_sp_lo = w.has_sp_lo if w.has_sp_lo.device == dev else w.has_sp_lo.to(dev)
+    has_sp_hi = w.has_sp_hi if w.has_sp_hi.device == dev else w.has_sp_hi.to(dev)
+    sp_lo = w.sp_lo if (w.sp_lo.device == dev and w.sp_lo.dtype == dt) else w.sp_lo.to(device=dev, dtype=dt)
+    sp_hi = w.sp_hi if (w.sp_hi.device == dev and w.sp_hi.dtype == dt) else w.sp_hi.to(device=dev, dtype=dt)
 
     # Upper-layer write-point bounds in write-point engineering coordinates:
     # - outer_pi_sp: declared [sp_lo, sp_hi], defaulting to [write_offset, write_offset + write_scale] (normalized [0, 1])
@@ -1254,6 +1286,8 @@ class AuthScheduleSpec:
     ) -> "AuthScheduleSpec":
         _ = dtype
         dev = torch.device(device) if device is not None else None
+        if dev is None or dev == self.active.device:
+            return self
         return AuthScheduleSpec(
             active=_move_tensor(self.active, dev, None),
             kind=_move_tensor(self.kind, dev, None),
@@ -1555,6 +1589,8 @@ class ReadbackSpec:
     ) -> "ReadbackSpec":
         _ = dtype
         dev = torch.device(device) if device is not None else None
+        if dev is None or dev == self.mode.device:
+            return self
         return ReadbackSpec(
             mode=_move_tensor(self.mode, dev, None),
             delay_ticks=_move_tensor(self.delay_ticks, dev, None),
@@ -1750,11 +1786,14 @@ class ReadbackBuffer:
 
         # Pure-tensor ring-buffer write at `tick_now % depth`
         w_slot = int(tick_now) % depth
-        slot_axis = torch.arange(depth, device=dev, dtype=torch.long)[None, :, None]
+        slot_axis = _get_slot_axis(depth, dev)
         w_match = slot_axis == w_slot
-        ring_val = torch.where(w_match, raw_val[:, None, :], self.ring_val.to(dev, raw_val.dtype))
-        ring_known = torch.where(w_match, raw_k[:, None, :], self.ring_known.to(dev))
-        ring_tick = torch.where(w_match, torch.full_like(self.ring_tick.to(dev), int(tick_now)), self.ring_tick.to(dev))
+        rv_in = self.ring_val if (self.ring_val.device == dev and self.ring_val.dtype == raw_val.dtype) else self.ring_val.to(dev, raw_val.dtype)
+        rk_in = self.ring_known if self.ring_known.device == dev else self.ring_known.to(dev)
+        rt_in = self.ring_tick if self.ring_tick.device == dev else self.ring_tick.to(dev)
+        ring_val = torch.where(w_match, raw_val[:, None, :], rv_in)
+        ring_known = torch.where(w_match, raw_k[:, None, :], rk_in)
+        ring_tick = torch.where(w_match, int(tick_now), rt_in)
 
         # Pure-tensor delayed read at `max(0, tick_now - d_eff) % depth`
         t_src = (int(tick_now) - d_eff).clamp_min(0)
@@ -1766,14 +1805,16 @@ class ReadbackBuffer:
 
         # Pure-tensor stale update (0 = frozen from handover; P > 0 = periodic refresh every P ticks)
         refresh_stale = (sp_per > 0) & ((int(tick_now) % sp_per.clamp_min(1)) == 0)
-        new_stale_val = torch.where(refresh_stale, raw_val, self.stale_val.to(dev, raw_val.dtype))
-        new_stale_known = torch.where(refresh_stale, raw_k, self.stale_known.to(dev)) & mvm_d
-        new_stale_age = torch.where(refresh_stale, torch.zeros_like(self.stale_age.to(dev)), self.stale_age.to(dev) + 1)
+        sv_in = self.stale_val if (self.stale_val.device == dev and self.stale_val.dtype == raw_val.dtype) else self.stale_val.to(dev, raw_val.dtype)
+        sk_in = self.stale_known if self.stale_known.device == dev else self.stale_known.to(dev)
+        sa_in = self.stale_age if self.stale_age.device == dev else self.stale_age.to(dev)
+        new_stale_val = torch.where(refresh_stale, raw_val, sv_in)
+        new_stale_known = torch.where(refresh_stale, raw_k, sk_in) & mvm_d
+        new_stale_age = torch.where(refresh_stale, 0, sa_in + 1)
 
         is_none = mode == READBACK_MODE_NONE
         is_stale = mode == READBACK_MODE_STALE
         is_delayed = mode == READBACK_MODE_DELAYED
-        zero_age = torch.zeros_like(del_age)
 
         eff_val = torch.where(
             is_none,
@@ -1781,19 +1822,16 @@ class ReadbackBuffer:
             torch.where(is_stale, new_stale_val, torch.where(is_delayed, del_val, raw_val)),
         )
         eff_known = (
-            torch.where(
-                is_none,
-                torch.zeros_like(raw_k),
-                torch.where(is_stale, new_stale_known, torch.where(is_delayed, del_known, raw_k)),
-            )
+            (~is_none)
+            & torch.where(is_stale, new_stale_known, torch.where(is_delayed, del_known, raw_k))
             & mvm_d
         )
         eff_age = torch.where(
             is_none,
-            zero_age,
-            torch.where(is_stale, new_stale_age, torch.where(is_delayed, del_age, zero_age)),
+            0,
+            torch.where(is_stale, new_stale_age, torch.where(is_delayed, del_age, 0)),
         )
-        eff_age = torch.where(eff_known, eff_age, zero_age)
+        eff_age = torch.where(eff_known, eff_age, 0)
         new_buf = ReadbackBuffer(
             ring_val=ring_val,
             ring_known=ring_known,
@@ -1802,7 +1840,7 @@ class ReadbackBuffer:
             stale_known=new_stale_known,
             stale_age=new_stale_age,
             curr_age=eff_age,
-            prev_age=self.curr_age.to(dev).clone(),
+            prev_age=self.curr_age if self.curr_age.device == dev else self.curr_age.to(dev),
         )
         return new_buf, eff_val, eff_known
 
@@ -1921,6 +1959,11 @@ class CompiledWiring:
     auth_schedule: Optional[AuthScheduleSpec] = None
     readback_spec: Optional[ReadbackSpec] = None
 
+    def __post_init__(self) -> None:
+        self._has_linked_groups: bool = any(
+            g is not None for row in self.linked_group_names for g in row
+        )
+
     @property
     def batch_size(self) -> int:
         return int(self.role_id.shape[0])
@@ -1947,7 +1990,7 @@ class CompiledWiring:
         return torch.where(
             self.expose_role_to_policy,
             self.role_id,
-            torch.full_like(self.role_id, ROLE_UNKNOWN),
+            ROLE_UNKNOWN,
         )
 
     def channel_fact_layers(self, episode: int = 0) -> tuple[dict[str, Any], ...]:
@@ -2189,6 +2232,13 @@ class CompiledWiring:
 
     def to(self, device: Union[str, torch.device, None] = None, dtype: Optional[torch.dtype] = None) -> "CompiledWiring":
         dev = torch.device(device) if device is not None else None
+        if (
+            (dev is None or dev == self.role_id.device)
+            and (dtype is None or dtype == self.kp.dtype)
+            and (self.auth_schedule is None or dev is None or self.auth_schedule.device == dev)
+            and (self.readback_spec is None or dev is None or self.readback_spec.device == dev)
+        ):
+            return self
         kw: dict[str, Any] = {}
         for f in fields(self):
             v = getattr(self, f.name)
@@ -3176,6 +3226,9 @@ class WritePointHistory:
     adopted: torch.Tensor    # (cap, B, nmv) bool
     length: int = 0
 
+    def __post_init__(self) -> None:
+        self._tail: list[int] = [int(self.length)]
+
     @property
     def capacity(self) -> int:
         return int(self.ticks.shape[0])
@@ -3218,7 +3271,7 @@ class WritePointHistory:
         )
 
     def clone(self) -> "WritePointHistory":
-        return WritePointHistory(
+        out = WritePointHistory(
             ticks=self.ticks.clone(),
             values=self.values.clone(),
             point_ids=self.point_ids.clone(),
@@ -3226,6 +3279,14 @@ class WritePointHistory:
             adopted=self.adopted.clone(),
             length=int(self.length),
         )
+        ln = int(self.length)
+        if self._tail[0] > ln:
+            out.ticks[ln:].zero_()
+            out.values[ln:].zero_()
+            out.point_ids[ln:].fill_(-1)
+            out.valid[ln:].zero_()
+            out.adopted[ln:].zero_()
+        return out
 
     def to(self, device: Optional[torch.device] = None, dtype: Optional[torch.dtype] = None) -> "WritePointHistory":
         return WritePointHistory(
@@ -3238,7 +3299,7 @@ class WritePointHistory:
         )
 
     def select_units(self, idx: torch.Tensor) -> "WritePointHistory":
-        return WritePointHistory(
+        out = WritePointHistory(
             ticks=self.ticks.clone(),
             values=self.values[:, idx, :].clone(),
             point_ids=self.point_ids[:, idx, :].clone(),
@@ -3246,6 +3307,14 @@ class WritePointHistory:
             adopted=self.adopted[:, idx, :].clone(),
             length=int(self.length),
         )
+        ln = int(self.length)
+        if self._tail[0] > ln:
+            out.ticks[ln:].zero_()
+            out.values[ln:].zero_()
+            out.point_ids[ln:].fill_(-1)
+            out.valid[ln:].zero_()
+            out.adopted[ln:].zero_()
+        return out
 
     def pad_capacity(self, new_cap: int) -> "WritePointHistory":
         if new_cap <= self.capacity:
@@ -3254,13 +3323,24 @@ class WritePointHistory:
         dev = self.ticks.device
         b = self.batch_size
         m = self.nmv
+        ln = int(self.length)
+        if self._tail[0] > ln:
+            extra_full = new_cap - ln
+            return WritePointHistory(
+                ticks=torch.cat([self.ticks[:ln], torch.zeros((extra_full,), dtype=torch.long, device=dev)], dim=0),
+                values=torch.cat([self.values[:ln], torch.zeros((extra_full, b, m), dtype=self.values.dtype, device=dev)], dim=0),
+                point_ids=torch.cat([self.point_ids[:ln], torch.full((extra_full, b, m), -1, dtype=torch.long, device=dev)], dim=0),
+                valid=torch.cat([self.valid[:ln], torch.zeros((extra_full, b, m), dtype=torch.bool, device=dev)], dim=0),
+                adopted=torch.cat([self.adopted[:ln], torch.zeros((extra_full, b, m), dtype=torch.bool, device=dev)], dim=0),
+                length=ln,
+            )
         return WritePointHistory(
             ticks=torch.cat([self.ticks, torch.zeros((extra,), dtype=torch.long, device=dev)], dim=0),
             values=torch.cat([self.values, torch.zeros((extra, b, m), dtype=self.values.dtype, device=dev)], dim=0),
             point_ids=torch.cat([self.point_ids, torch.full((extra, b, m), -1, dtype=torch.long, device=dev)], dim=0),
             valid=torch.cat([self.valid, torch.zeros((extra, b, m), dtype=torch.bool, device=dev)], dim=0),
             adopted=torch.cat([self.adopted, torch.zeros((extra, b, m), dtype=torch.bool, device=dev)], dim=0),
-            length=int(self.length),
+            length=ln,
         )
 
     def append_step(
@@ -3272,23 +3352,36 @@ class WritePointHistory:
         valid: torch.Tensor,
         adopted: torch.Tensor,
     ) -> "WritePointHistory":
-        """Pure out-of-place O(1) dense append at step `self.length` (zero `.nonzero()`, zero host sync)."""
+        """Persistent O(1) dense append at step `self.length` (zero `.nonzero()`, zero host sync, COW on branch)."""
         pos = int(self.length)
-        cur = self
-        if pos >= cur.capacity:
-            new_cap = cur.capacity
+        if pos >= self.capacity:
+            new_cap = self.capacity
             while new_cap <= pos:
                 new_cap *= 2
-            cur = cur.pad_capacity(new_cap)
+            cur = self.pad_capacity(new_cap)
+            cur.length = pos + 1
+            cur._tail[0] = pos + 1
+        elif self._tail[0] == pos and not torch.compiler.is_compiling():
+            cur = WritePointHistory(
+                ticks=self.ticks,
+                values=self.values,
+                point_ids=self.point_ids,
+                valid=self.valid,
+                adopted=self.adopted,
+                length=pos + 1,
+            )
+            cur._tail = self._tail
+            self._tail[0] = pos + 1
         else:
-            cur = cur.clone()
+            cur = self.clone()
+            cur.length = pos + 1
+            cur._tail[0] = pos + 1
         dev = cur.values.device
         cur.ticks[pos] = int(tick)
-        cur.values[pos] = values.to(device=dev, dtype=cur.values.dtype)
-        cur.point_ids[pos] = point_ids.to(device=dev, dtype=torch.long)
-        cur.valid[pos] = valid.to(device=dev, dtype=torch.bool)
-        cur.adopted[pos] = adopted.to(device=dev, dtype=torch.bool)
-        cur.length = pos + 1
+        cur.values[pos] = values if (values.device == dev and values.dtype == cur.values.dtype) else values.to(device=dev, dtype=cur.values.dtype)
+        cur.point_ids[pos] = point_ids if (point_ids.device == dev and point_ids.dtype == torch.long) else point_ids.to(device=dev, dtype=torch.long)
+        cur.valid[pos] = valid if (valid.device == dev and valid.dtype == torch.bool) else valid.to(device=dev, dtype=torch.bool)
+        cur.adopted[pos] = adopted if (adopted.device == dev and adopted.dtype == torch.bool) else adopted.to(device=dev, dtype=torch.bool)
         return cur
 
     @classmethod
@@ -3336,13 +3429,14 @@ class WritePointHistory:
         )
 
     def state_dict(self) -> dict[str, Any]:
+        c = self.clone()
         return {
-            "ticks": self.ticks.clone(),
-            "values": self.values.clone(),
-            "point_ids": self.point_ids.clone(),
-            "valid": self.valid.clone(),
-            "adopted": self.adopted.clone(),
-            "length": int(self.length),
+            "ticks": c.ticks,
+            "values": c.values,
+            "point_ids": c.point_ids,
+            "valid": c.valid,
+            "adopted": c.adopted,
+            "length": int(c.length),
         }
 
     @classmethod
@@ -3373,6 +3467,9 @@ class RequestLedger:
     settled_status: torch.Tensor      # (cap, B, nmv) int64 (SETTLE_*)
     settled_clipped: torch.Tensor     # (cap, B, nmv) bool
     length: int = 0
+
+    def __post_init__(self) -> None:
+        self._tail: list[int] = [int(self.length)]
 
     @property
     def capacity(self) -> int:
@@ -3411,7 +3508,7 @@ class RequestLedger:
         )
 
     def clone(self) -> "RequestLedger":
-        return RequestLedger(
+        out = RequestLedger(
             ticks=self.ticks.clone(),
             write_window_open=self.write_window_open.clone(),
             packet_sent=self.packet_sent.clone(),
@@ -3422,6 +3519,17 @@ class RequestLedger:
             settled_clipped=self.settled_clipped.clone(),
             length=int(self.length),
         )
+        ln = int(self.length)
+        if self._tail[0] > ln:
+            out.ticks[ln:].zero_()
+            out.write_window_open[ln:].zero_()
+            out.packet_sent[ln:].zero_()
+            out.sent_request_id[ln:].fill_(-1)
+            out.sent_clipped[ln:].zero_()
+            out.settled_request_id[ln:].fill_(-1)
+            out.settled_status[ln:].zero_()
+            out.settled_clipped[ln:].zero_()
+        return out
 
     def to(self, device: Optional[torch.device] = None, dtype: Optional[torch.dtype] = None) -> "RequestLedger":
         _ = dtype
@@ -3438,7 +3546,7 @@ class RequestLedger:
         )
 
     def select_units(self, idx: torch.Tensor) -> "RequestLedger":
-        return RequestLedger(
+        out = RequestLedger(
             ticks=self.ticks.clone(),
             write_window_open=self.write_window_open[:, idx, :].clone(),
             packet_sent=self.packet_sent[:, idx, :].clone(),
@@ -3449,6 +3557,17 @@ class RequestLedger:
             settled_clipped=self.settled_clipped[:, idx, :].clone(),
             length=int(self.length),
         )
+        ln = int(self.length)
+        if self._tail[0] > ln:
+            out.ticks[ln:].zero_()
+            out.write_window_open[ln:].zero_()
+            out.packet_sent[ln:].zero_()
+            out.sent_request_id[ln:].fill_(-1)
+            out.sent_clipped[ln:].zero_()
+            out.settled_request_id[ln:].fill_(-1)
+            out.settled_status[ln:].zero_()
+            out.settled_clipped[ln:].zero_()
+        return out
 
     def pad_capacity(self, new_cap: int) -> "RequestLedger":
         if new_cap <= self.capacity:
@@ -3456,6 +3575,20 @@ class RequestLedger:
         extra = new_cap - self.capacity
         dev = self.ticks.device
         b, m = self.batch_size, self.nmv
+        ln = int(self.length)
+        if self._tail[0] > ln:
+            extra_full = new_cap - ln
+            return RequestLedger(
+                ticks=torch.cat([self.ticks[:ln], torch.zeros((extra_full,), dtype=torch.long, device=dev)], dim=0),
+                write_window_open=torch.cat([self.write_window_open[:ln], torch.zeros((extra_full, b, m), dtype=torch.bool, device=dev)], dim=0),
+                packet_sent=torch.cat([self.packet_sent[:ln], torch.zeros((extra_full, b, m), dtype=torch.bool, device=dev)], dim=0),
+                sent_request_id=torch.cat([self.sent_request_id[:ln], torch.full((extra_full, b, m), -1, dtype=torch.long, device=dev)], dim=0),
+                sent_clipped=torch.cat([self.sent_clipped[:ln], torch.zeros((extra_full, b, m), dtype=torch.bool, device=dev)], dim=0),
+                settled_request_id=torch.cat([self.settled_request_id[:ln], torch.full((extra_full, b, m), -1, dtype=torch.long, device=dev)], dim=0),
+                settled_status=torch.cat([self.settled_status[:ln], torch.zeros((extra_full, b, m), dtype=torch.long, device=dev)], dim=0),
+                settled_clipped=torch.cat([self.settled_clipped[:ln], torch.zeros((extra_full, b, m), dtype=torch.bool, device=dev)], dim=0),
+                length=ln,
+            )
         return RequestLedger(
             ticks=torch.cat([self.ticks, torch.zeros((extra,), dtype=torch.long, device=dev)], dim=0),
             write_window_open=torch.cat([self.write_window_open, torch.zeros((extra, b, m), dtype=torch.bool, device=dev)], dim=0),
@@ -3465,7 +3598,7 @@ class RequestLedger:
             settled_request_id=torch.cat([self.settled_request_id, torch.full((extra, b, m), -1, dtype=torch.long, device=dev)], dim=0),
             settled_status=torch.cat([self.settled_status, torch.zeros((extra, b, m), dtype=torch.long, device=dev)], dim=0),
             settled_clipped=torch.cat([self.settled_clipped, torch.zeros((extra, b, m), dtype=torch.bool, device=dev)], dim=0),
-            length=int(self.length),
+            length=ln,
         )
 
     def append_step(
@@ -3481,24 +3614,40 @@ class RequestLedger:
         settled_clipped: torch.Tensor,
     ) -> "RequestLedger":
         pos = int(self.length)
-        cur = self
-        if pos >= cur.capacity:
-            new_cap = cur.capacity
+        if pos >= self.capacity:
+            new_cap = self.capacity
             while new_cap <= pos:
                 new_cap *= 2
-            cur = cur.pad_capacity(new_cap)
+            cur = self.pad_capacity(new_cap)
+            cur.length = pos + 1
+            cur._tail[0] = pos + 1
+        elif self._tail[0] == pos and not torch.compiler.is_compiling():
+            cur = RequestLedger(
+                ticks=self.ticks,
+                write_window_open=self.write_window_open,
+                packet_sent=self.packet_sent,
+                sent_request_id=self.sent_request_id,
+                sent_clipped=self.sent_clipped,
+                settled_request_id=self.settled_request_id,
+                settled_status=self.settled_status,
+                settled_clipped=self.settled_clipped,
+                length=pos + 1,
+            )
+            cur._tail = self._tail
+            self._tail[0] = pos + 1
         else:
-            cur = cur.clone()
+            cur = self.clone()
+            cur.length = pos + 1
+            cur._tail[0] = pos + 1
         dev = cur.ticks.device
         cur.ticks[pos] = int(tick)
-        cur.write_window_open[pos] = write_window_open.to(device=dev, dtype=torch.bool)
-        cur.packet_sent[pos] = packet_sent.to(device=dev, dtype=torch.bool)
-        cur.sent_request_id[pos] = sent_request_id.to(device=dev, dtype=torch.long)
-        cur.sent_clipped[pos] = sent_clipped.to(device=dev, dtype=torch.bool)
-        cur.settled_request_id[pos] = settled_request_id.to(device=dev, dtype=torch.long)
-        cur.settled_status[pos] = settled_status.to(device=dev, dtype=torch.long)
-        cur.settled_clipped[pos] = settled_clipped.to(device=dev, dtype=torch.bool)
-        cur.length = pos + 1
+        cur.write_window_open[pos] = write_window_open if (write_window_open.device == dev and write_window_open.dtype == torch.bool) else write_window_open.to(device=dev, dtype=torch.bool)
+        cur.packet_sent[pos] = packet_sent if (packet_sent.device == dev and packet_sent.dtype == torch.bool) else packet_sent.to(device=dev, dtype=torch.bool)
+        cur.sent_request_id[pos] = sent_request_id if (sent_request_id.device == dev and sent_request_id.dtype == torch.long) else sent_request_id.to(device=dev, dtype=torch.long)
+        cur.sent_clipped[pos] = sent_clipped if (sent_clipped.device == dev and sent_clipped.dtype == torch.bool) else sent_clipped.to(device=dev, dtype=torch.bool)
+        cur.settled_request_id[pos] = settled_request_id if (settled_request_id.device == dev and settled_request_id.dtype == torch.long) else settled_request_id.to(device=dev, dtype=torch.long)
+        cur.settled_status[pos] = settled_status if (settled_status.device == dev and settled_status.dtype == torch.long) else settled_status.to(device=dev, dtype=torch.long)
+        cur.settled_clipped[pos] = settled_clipped if (settled_clipped.device == dev and settled_clipped.dtype == torch.bool) else settled_clipped.to(device=dev, dtype=torch.bool)
         return cur
 
     def summary(self) -> dict[str, torch.Tensor]:
@@ -3564,16 +3713,17 @@ class RequestLedger:
         )
 
     def state_dict(self) -> dict[str, Any]:
+        c = self.clone()
         return {
-            "ticks": self.ticks.clone(),
-            "write_window_open": self.write_window_open.clone(),
-            "packet_sent": self.packet_sent.clone(),
-            "sent_request_id": self.sent_request_id.clone(),
-            "sent_clipped": self.sent_clipped.clone(),
-            "settled_request_id": self.settled_request_id.clone(),
-            "settled_status": self.settled_status.clone(),
-            "settled_clipped": self.settled_clipped.clone(),
-            "length": int(self.length),
+            "ticks": c.ticks,
+            "write_window_open": c.write_window_open,
+            "packet_sent": c.packet_sent,
+            "sent_request_id": c.sent_request_id,
+            "sent_clipped": c.sent_clipped,
+            "settled_request_id": c.settled_request_id,
+            "settled_status": c.settled_status,
+            "settled_clipped": c.settled_clipped,
+            "length": int(c.length),
         }
 
     @classmethod
@@ -4145,24 +4295,30 @@ def _compute_pending_stats(
     eff_ack_timeout_ticks: torch.Tensor,
     k: int,
     last_settled_timed_out: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    need_oldest: bool = True,
+) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
     """Compute dense `(pending_count, pending_oldest_send_tick, pending_timed_out)` at decision clock `k` (zero `.nonzero()`)."""
     dev = q.valid.device
-    ae = auth_epoch.to(device=dev, dtype=torch.long)
-    tid = active_write_tag_id.to(device=dev, dtype=torch.long)
-    eff_to = eff_ack_timeout_ticks.to(device=dev, dtype=torch.long)
+    ae = auth_epoch if (auth_epoch.device == dev and auth_epoch.dtype == torch.long) else auth_epoch.to(device=dev, dtype=torch.long)
+    tid = active_write_tag_id if (active_write_tag_id.device == dev and active_write_tag_id.dtype == torch.long) else active_write_tag_id.to(device=dev, dtype=torch.long)
+    eff_to = eff_ack_timeout_ticks if (eff_ack_timeout_ticks.device == dev and eff_ack_timeout_ticks.dtype == torch.long) else eff_ack_timeout_ticks.to(device=dev, dtype=torch.long)
     active_q = q.valid & (q.issued_auth_epoch == ae[:, None, :]) & (q.write_tag_id == tid[:, None, :])
     pending_cnt = active_q.long().sum(dim=1)
-    send_t = q.send_tick.to(device=dev, dtype=torch.long)
-    masked_send = torch.where(active_q, send_t, torch.full_like(send_t, BIG))
-    min_send = masked_send.amin(dim=1)
-    oldest_send = torch.where(pending_cnt > 0, min_send, torch.full_like(min_send, -1))
+    send_t = q.send_tick if (q.send_tick.device == dev and q.send_tick.dtype == torch.long) else q.send_tick.to(device=dev, dtype=torch.long)
+    if need_oldest:
+        masked_send = torch.where(active_q, send_t, BIG)
+        min_send = masked_send.amin(dim=1)
+        oldest_send: Optional[torch.Tensor] = torch.where(pending_cnt > 0, min_send, -1)
+    else:
+        oldest_send = None
     has_send = send_t >= 0
+    v_until_q = q.valid_until_tick if (q.valid_until_tick.device == dev and q.valid_until_tick.dtype == torch.long) else q.valid_until_tick.to(device=dev, dtype=torch.long)
     slot_to = active_q & (
-        (int(k) > q.valid_until_tick.to(device=dev, dtype=torch.long))
+        (int(k) > v_until_q)
         | (has_send & ((int(k) - send_t) > eff_to[:, None, :]))
     )
-    pending_to = slot_to.any(dim=1) | last_settled_timed_out.to(device=dev, dtype=torch.bool)
+    lsto = last_settled_timed_out if (last_settled_timed_out.device == dev and last_settled_timed_out.dtype == torch.bool) else last_settled_timed_out.to(device=dev, dtype=torch.bool)
+    pending_to = slot_to.any(dim=1) | lsto
     return pending_cnt, oldest_send, pending_to
 
 
@@ -4218,26 +4374,16 @@ def _apply_scheduled_auth_at_tick(
 
     init_rem = w.initial_remote_auth.to(dev)
     init_man = w.initial_local_manual.to(dev)
-    new_remote = torch.where(
-        entering_rev,
-        torch.zeros_like(remote_auth),
-        torch.where(exiting_rev, init_rem, remote_auth),
-    )
-    new_manual = torch.where(
-        entering_man,
-        torch.ones_like(local_manual),
-        torch.where(exiting_man, init_man, local_manual),
-    )
+    new_remote = (~entering_rev) & torch.where(exiting_rev, init_rem, remote_auth)
+    new_manual = entering_man | torch.where(exiting_man, init_man, local_manual)
 
     changed_rev = new_remote != remote_auth
     changed_man = new_manual != local_manual
     new_epoch = auth_epoch + changed_rev.long() + changed_man.long()
 
     recovering = (changed_rev & new_remote) | (changed_man & (~new_manual))
-    new_ack_ok = torch.where(recovering, torch.ones_like(last_ack_ok), last_ack_ok)
-    new_settled_to = torch.where(
-        recovering, torch.zeros_like(last_settled_timed_out), last_settled_timed_out
-    )
+    new_ack_ok = recovering | last_ack_ok
+    new_settled_to = (~recovering) & last_settled_timed_out
 
     enter_man_eff = changed_man & new_manual
     new_drive_cmd = torch.where(enter_man_eff, physical_u.to(drive_cmd.dtype), drive_cmd)
@@ -4668,6 +4814,7 @@ def switch_channel_write_point(
     w_new.write_tags = tuple(tuple(r) for r in tags_list)
     w_new.write_units = tuple(tuple(r) for r in units_list)
     w_new.linked_group_names = tuple(tuple(r) for r in gnames_list)
+    w_new._has_linked_groups = any(g is not None for row in w_new.linked_group_names for g in row)
     w_new.channel_specs = tuple(tuple(r) for r in specs_list)
 
     new_tag_id = stable_tag_id(new_spec.write_tag)
@@ -4815,6 +4962,7 @@ def step_wired(
     unpermute: bool = True,
     delay_mode: Literal["instantaneous", "plug_flow"] = "instantaneous",
     trip_check: Literal["endpoint", "intra_step"] = "endpoint",
+    record_history: bool = True,
 ) -> tuple[SimState, StepOut]:
     """Advance a wired `ProcessBatch` one tick `k -> k+1` while delegating ALL plant physics to `hflash.core.step`."""
     from hflash.core.step import _step_unwired
@@ -4831,10 +4979,12 @@ def step_wired(
     phys_dtype = state.u.dtype if state.u.dtype in (torch.float32, torch.float64) else torch.float32
     n, nmv = batch.n, batch.nmv
     w = w_raw.to(dev, phys_dtype)
-    mvm = batch.c["mvm"].to(device=dev, dtype=phys_dtype)
+    mvm_raw = batch.c["mvm"]
+    mvm = mvm_raw if (mvm_raw.device == dev and mvm_raw.dtype == phys_dtype) else mvm_raw.to(device=dev, dtype=phys_dtype)
     mvm_b = mvm > 0
     is_outer = (w.role_id == ROLE_OUTER_PI_SP) & mvm_b
-    w_gid_active = torch.where(mvm_b, w.linked_group_id, torch.full_like(w.linked_group_id, -1))
+    has_linked = w._has_linked_groups
+    w_gid_active = torch.where(mvm_b, w.linked_group_id, -1) if has_linked else w.linked_group_id
 
     # 1. Write-period gate, in-flight enqueue policy, zero-delta policy & vectorized enqueue into delayed command buffer
     write_window_open = mvm_b & ((int(k) % w.period_ticks.clamp_min(1)) == 0)
@@ -4847,26 +4997,47 @@ def step_wired(
     valid_window_now = write_window_open & auth_ok_pre & (~enqueue_blocked)
     new_valid_window_ticks = ws.valid_window_ticks + valid_window_now.long()
 
-    q = ws.in_flight.clone()
-    next_seq = ws.next_seq_id.clone()
-    next_req = ws.next_request_id.clone()
-    new_last_sent_target = ws.last_sent_target.to(dev, phys_dtype).clone()
+    q_in = ws.in_flight
+    q_depth = q_in.depth
+    q_valid = q_in.valid
+    q_value = q_in.value
+    q_deliver_tick = q_in.deliver_tick
+    q_valid_until_tick = q_in.valid_until_tick
+    q_issued_auth_epoch = q_in.issued_auth_epoch
+    q_write_tag_id = q_in.write_tag_id
+    q_linked_group_id = q_in.linked_group_id
+    q_seq_id = q_in.seq_id
+    q_request_id = q_in.request_id
+    q_sent_clipped = q_in.sent_clipped
+    q_send_tick = q_in.send_tick
 
-    base_eff_norm = torch.where(is_outer, ws.effective_sp.to(dev, phys_dtype), ws.drive_cmd.to(dev, phys_dtype))
+    next_seq = ws.next_seq_id
+    next_req = ws.next_request_id
+    ws_last_sent = ws.last_sent_target
+    new_last_sent_target = ws_last_sent if (ws_last_sent.device == dev and ws_last_sent.dtype == phys_dtype) else ws_last_sent.to(dev, phys_dtype)
+
+    ws_eff_sp = ws.effective_sp if (ws.effective_sp.device == dev and ws.effective_sp.dtype == phys_dtype) else ws.effective_sp.to(dev, phys_dtype)
+    ws_drv_cmd = ws.drive_cmd if (ws.drive_cmd.device == dev and ws.drive_cmd.dtype == phys_dtype) else ws.drive_cmd.to(dev, phys_dtype)
+    base_eff_norm = torch.where(is_outer, ws_eff_sp, ws_drv_cmd)
     use_last_sent_base = w.zero_delta_policy_id == ZERO_DELTA_HOLD_LAST_SENT
     base_norm_default = torch.where(use_last_sent_base, new_last_sent_target, base_eff_norm)
     base_eng_default = w.write_offset + base_norm_default * w.write_scale
 
     packet_sent = torch.zeros((n, nmv), dtype=torch.bool, device=dev)
     sent_request_id = torch.full((n, nmv), -1, dtype=torch.long, device=dev)
-    sent_base = base_eng_default.clone()
-    sent_target_raw = base_eng_default.clone()
-    sent_target_clipped = base_eng_default.clone()
+    sent_base = base_eng_default
+    sent_target_raw = base_eng_default
+    sent_target_clipped = base_eng_default
     sent_clipped = torch.zeros((n, nmv), dtype=torch.bool, device=dev)
     bad_action = torch.zeros(n, dtype=torch.bool, device=dev)
+    w_scale_safe = w.write_scale.clamp_min(1e-12)
 
     if command is not None:
-        cmd_t = torch.as_tensor(command, device=dev, dtype=phys_dtype)
+        cmd_t = (
+            command
+            if (isinstance(command, torch.Tensor) and command.device == dev and command.dtype == phys_dtype)
+            else torch.as_tensor(command, device=dev, dtype=phys_dtype)
+        )
         if cmd_t.ndim == 1:
             cmd_t = cmd_t[None, :].expand(n, -1)
         if unpermute and batch.mv_perm is not None:
@@ -4877,7 +5048,11 @@ def step_wired(
                 cmd_t = unpermute_action(cmd_t, batch.mv_perm)
 
         if command_mask is not None:
-            cm_t = torch.as_tensor(command_mask, device=dev, dtype=torch.bool)
+            cm_t = (
+                command_mask
+                if (isinstance(command_mask, torch.Tensor) and command_mask.device == dev and command_mask.dtype == torch.bool)
+                else torch.as_tensor(command_mask, device=dev, dtype=torch.bool)
+            )
             if cm_t.ndim == 1:
                 cm_t = cm_t[None, :].expand(n, -1)
             if unpermute and batch.mv_perm is not None:
@@ -4891,15 +5066,17 @@ def step_wired(
         # Gate 5 parity with unwired `step_linear`: detect any non-finite entry in active MV
         # channels BEFORE packet rejection (`SETTLE_REJECTED_NONFINITE`), closed write windows,
         # or transport delay queues can swallow it.
-        bad_action = ((~torch.isfinite(cmd_t)) & active_cmd_check).any(dim=-1)
+        fin_cmd = torch.isfinite(cmd_t)
+        bad_action = ((~fin_cmd) & active_cmd_check).any(dim=-1)
 
         drv_lo = w.write_offset
         drv_hi = w.write_offset + w.write_scale
-        step_eng = batch.c["slew"].to(dev, phys_dtype) * w.write_scale
+        slew_raw = batch.c["slew"]
+        slew_t = slew_raw if (slew_raw.device == dev and slew_raw.dtype == phys_dtype) else slew_raw.to(dev, phys_dtype)
+        step_eng = slew_t * w.write_scale
         if command_mode == "absolute":
             base_eng = base_eng_default
             raw_val = cmd_t
-            fin_cmd = torch.isfinite(raw_val)
             clamped = torch.where(w.has_sp_lo, torch.maximum(raw_val, w.sp_lo), raw_val)
             clamped = torch.where(w.has_sp_hi, torch.minimum(clamped, w.sp_hi), clamped)
             clamped_eff = torch.where(~is_outer, clamped.clamp(drv_lo, drv_hi), clamped)
@@ -4909,11 +5086,14 @@ def step_wired(
                 is_zero_abs = fin_cmd & ((clamped_eff - base_eng).abs() <= 1e-7 * step_eng.clamp_min(1e-12))
                 suppress_self_abs = is_zero_abs & (w.zero_delta_policy_id == ZERO_DELTA_NO_SEND)
                 cand_send_abs = has_cmd & (~suppress_self_abs)
-                same_active_grp_abs = (w_gid_active[:, :, None] >= 0) & (
-                    w_gid_active[:, :, None] == w_gid_active[:, None, :]
-                )
-                grp_member_sending_abs = (same_active_grp_abs & cand_send_abs[:, None, :]).any(dim=-1)
-                has_cmd = torch.where(w_gid_active >= 0, has_cmd & grp_member_sending_abs, cand_send_abs)
+                if has_linked:
+                    same_active_grp_abs = (w_gid_active[:, :, None] >= 0) & (
+                        w_gid_active[:, :, None] == w_gid_active[:, None, :]
+                    )
+                    grp_member_sending_abs = (same_active_grp_abs & cand_send_abs[:, None, :]).any(dim=-1)
+                    has_cmd = torch.where(w_gid_active >= 0, has_cmd & grp_member_sending_abs, cand_send_abs)
+                else:
+                    has_cmd = cand_send_abs
         else:
             # Explicit zero_delta_policy handling:
             #   - "no_send" (default): zero delta suppresses packet send (unless co-member of an active linked group sends,
@@ -4922,20 +5102,23 @@ def step_wired(
             #     `proposed = applied + delta` sent via `command_mode="absolute"` with zero blind-stacking overshoot!
             #   - "hold_last_sent": sends relative to `last_sent_target` (holds last transmitted target without reverting)
             #   - "resend_effective": explicit legacy opt-in sending relative to current `effective_sp` / `drive_cmd`
-            is_zero_delta = torch.isfinite(cmd_t) & (cmd_t.abs() <= 1e-7)
-            suppress_self = is_zero_delta & (w.zero_delta_policy_id == ZERO_DELTA_NO_SEND)
+            is_zero_delta = fin_cmd & (cmd_t.abs() <= 1e-7)
+            is_no_send = w.zero_delta_policy_id == ZERO_DELTA_NO_SEND
+            suppress_self = is_zero_delta & is_no_send
             cand_send = has_cmd & (~suppress_self)
-            same_active_grp = (w_gid_active[:, :, None] >= 0) & (w_gid_active[:, :, None] == w_gid_active[:, None, :])
-            grp_member_sending = (same_active_grp & cand_send[:, None, :]).any(dim=-1)
-            has_cmd = torch.where(w_gid_active >= 0, has_cmd & grp_member_sending, cand_send)
+            if has_linked:
+                same_active_grp = (w_gid_active[:, :, None] >= 0) & (w_gid_active[:, :, None] == w_gid_active[:, None, :])
+                grp_member_sending = (same_active_grp & cand_send[:, None, :]).any(dim=-1)
+                has_cmd = torch.where(w_gid_active >= 0, has_cmd & grp_member_sending, cand_send)
+            else:
+                has_cmd = cand_send
 
-            use_last_sent_eff = use_last_sent_base | (is_zero_delta & (w.zero_delta_policy_id == ZERO_DELTA_NO_SEND))
+            use_last_sent_eff = use_last_sent_base | suppress_self
             base_norm_delta = torch.where(use_last_sent_eff, new_last_sent_target, base_eff_norm)
             base_eng = w.write_offset + base_norm_delta * w.write_scale
             # Gate 4 contract: clamp finite normalized delta commands strictly to [-1.0, 1.0]
             # BEFORE computing raw_val so over-limit actions equal clipped actions bit-for-bit,
             # while preserving non-finite entries for atomic queue validation & Gate 5 fail latch!
-            fin_cmd = torch.isfinite(cmd_t)
             cmd_delta_eff = torch.where(fin_cmd, cmd_t.clamp(-1.0, 1.0), cmd_t)
             raw_val = base_eng + cmd_delta_eff * step_eng
             # Clamp finite delta targets cleanly to declared bounds; preserve non-finite for atomic validation!
@@ -4947,14 +5130,20 @@ def step_wired(
 
         if valid_until_tick is None:
             v_until = torch.full((n, nmv), BIG, dtype=torch.long, device=dev)
+        elif isinstance(valid_until_tick, int) and not isinstance(valid_until_tick, bool):
+            v_until = torch.full((n, nmv), int(valid_until_tick), dtype=torch.long, device=dev)
         else:
-            vu_t = torch.as_tensor(valid_until_tick, device=dev, dtype=torch.long)
+            vu_t = (
+                valid_until_tick
+                if (isinstance(valid_until_tick, torch.Tensor) and valid_until_tick.device == dev and valid_until_tick.dtype == torch.long)
+                else torch.as_tensor(valid_until_tick, device=dev, dtype=torch.long)
+            )
             if vu_t.ndim == 0:
-                v_until = vu_t.expand(n, nmv).clone()
+                v_until = vu_t.expand(n, nmv)
             elif vu_t.ndim == 1:
-                v_until = vu_t[:, None].expand(n, nmv).clone() if vu_t.shape[0] == n else vu_t[None, :].expand(n, nmv).clone()
+                v_until = vu_t[:, None].expand(n, nmv) if vu_t.shape[0] == n else vu_t[None, :].expand(n, nmv)
             else:
-                v_until = vu_t.clone()
+                v_until = vu_t
                 if unpermute and batch.mv_perm is not None:
                     v_until = unpermute_action(v_until, batch.mv_perm)
         # When an explicit per-channel `ack_timeout_ticks >= 0` is configured, enforce its transport
@@ -4964,19 +5153,25 @@ def step_wired(
 
         unit_has_enq = has_cmd.any(dim=1)  # (B,)
         if request_id is None:
-            req_id = next_req[:, None].expand(n, nmv).clone()
+            req_id = next_req[:, None].expand(n, nmv)
             next_req = next_req + unit_has_enq.long()
-        else:
-            rid_t = torch.as_tensor(request_id, device=dev, dtype=torch.long)
-            if bool((rid_t < 0).any().item()):
+        elif isinstance(request_id, int) and not isinstance(request_id, bool):
+            if request_id < 0:
                 raise ValueError("request_id must be >= 0 (negative values are reserved for empty queue slots)")
+            req_id = torch.full((n, nmv), int(request_id), dtype=torch.long, device=dev)
+            next_req = torch.where(unit_has_enq, next_req.clamp_min(int(request_id) + 1), next_req)
+        else:
+            if isinstance(request_id, torch.Tensor):
+                rid_t = request_id if (request_id.device == dev and request_id.dtype == torch.long) else request_id.to(device=dev, dtype=torch.long)
+            else:
+                rid_t = torch.as_tensor(request_id, device=dev, dtype=torch.long)
             if rid_t.ndim == 0:
-                req_id = rid_t.expand(n, nmv).clone()
+                req_id = rid_t.expand(n, nmv)
             elif rid_t.ndim == 1:
                 if rid_t.shape[0] == n:
-                    req_id = rid_t[:, None].expand(n, nmv).clone()
+                    req_id = rid_t[:, None].expand(n, nmv)
                 elif rid_t.shape[0] == nmv:
-                    req_id = rid_t[None, :].expand(n, nmv).clone()
+                    req_id = rid_t[None, :].expand(n, nmv)
                     if unpermute and batch.mv_perm is not None:
                         req_id = unpermute_action(req_id, batch.mv_perm)
                 else:
@@ -4984,87 +5179,89 @@ def step_wired(
                         f"1D request_id length {rid_t.shape[0]} must match batch.n={n} or batch.nmv={nmv}"
                     )
             elif rid_t.ndim == 2 and tuple(rid_t.shape) == (n, nmv):
-                req_id = rid_t.clone()
+                req_id = rid_t
                 if unpermute and batch.mv_perm is not None:
                     req_id = unpermute_action(req_id, batch.mv_perm)
             else:
                 raise ValueError(
                     f"request_id shape {tuple(rid_t.shape)} incompatible with (batch.n={n}, batch.nmv={nmv})"
                 )
-            max_enq_rid = torch.where(has_cmd, req_id, torch.full_like(req_id, -1)).amax(dim=1)
+            max_enq_rid = torch.where(has_cmd, req_id, -1).amax(dim=1)
             next_req = torch.where(unit_has_enq, torch.maximum(next_req, max_enq_rid + 1), next_req)
 
         deliver_k = int(k) + w.delay_ticks
 
         # Pick first free slot per (unit, channel); fall back to oldest seq_id if full (100% vectorized, zero .nonzero())
-        free_mask = ~q.valid  # (B, Q, nmv)
+        free_mask = ~q_valid  # (B, Q, nmv)
         any_free = free_mask.any(dim=1)  # (B, nmv)
         first_free = free_mask.to(torch.int8).argmax(dim=1)  # (B, nmv)
-        oldest_slot = q.seq_id.argmin(dim=1)  # (B, nmv)
+        oldest_slot = q_seq_id.argmin(dim=1)  # (B, nmv)
         slot_idx = torch.where(any_free, first_free, oldest_slot)  # (B, nmv)
 
-        slot_axis = torch.arange(q.depth, device=dev, dtype=torch.long)[None, :, None]  # (1, Q, 1)
+        slot_axis = _get_slot_axis(q_depth, dev)  # (1, Q, 1)
         slot_match = (slot_axis == slot_idx[:, None, :]) & has_cmd[:, None, :]  # (B, Q, nmv)
-        q.valid = torch.where(slot_match, torch.ones_like(q.valid), q.valid)
-        q.value = torch.where(slot_match, cmd_val[:, None, :].expand_as(q.value), q.value)
-        q.deliver_tick = torch.where(slot_match, deliver_k[:, None, :].expand_as(q.deliver_tick), q.deliver_tick)
-        q.valid_until_tick = torch.where(slot_match, v_until[:, None, :].expand_as(q.valid_until_tick), q.valid_until_tick)
-        q.issued_auth_epoch = torch.where(slot_match, ws.auth_epoch[:, None, :].expand_as(q.issued_auth_epoch), q.issued_auth_epoch)
-        q.write_tag_id = torch.where(slot_match, ws.active_write_tag_id[:, None, :].expand_as(q.write_tag_id), q.write_tag_id)
-        q.linked_group_id = torch.where(slot_match, w_gid_active[:, None, :].expand_as(q.linked_group_id), q.linked_group_id)
-        q.seq_id = torch.where(slot_match, next_seq[:, None, :].expand_as(q.seq_id), q.seq_id)
-        q.request_id = torch.where(slot_match, req_id[:, None, :].expand_as(q.request_id), q.request_id)
-        q.sent_clipped = torch.where(slot_match, clipped_cand[:, None, :].expand_as(q.sent_clipped), q.sent_clipped)
-        q.send_tick = torch.where(slot_match, torch.full_like(q.send_tick, int(k)), q.send_tick)
+        q_valid = slot_match | q_valid
+        q_value = torch.where(slot_match, cmd_val[:, None, :], q_value)
+        q_deliver_tick = torch.where(slot_match, deliver_k[:, None, :], q_deliver_tick)
+        q_valid_until_tick = torch.where(slot_match, v_until[:, None, :], q_valid_until_tick)
+        q_issued_auth_epoch = torch.where(slot_match, ws.auth_epoch[:, None, :], q_issued_auth_epoch)
+        q_write_tag_id = torch.where(slot_match, ws.active_write_tag_id[:, None, :], q_write_tag_id)
+        q_linked_group_id = torch.where(slot_match, w_gid_active[:, None, :], q_linked_group_id)
+        q_seq_id = torch.where(slot_match, next_seq[:, None, :], q_seq_id)
+        q_request_id = torch.where(slot_match, req_id[:, None, :], q_request_id)
+        q_sent_clipped = torch.where(slot_match, clipped_cand[:, None, :], q_sent_clipped)
+        q_send_tick = torch.where(slot_match, int(k), q_send_tick)
         next_seq = next_seq + has_cmd.long()
 
         # Record per-step send telemetry & update last_sent_target for authorized enqueued finite targets
         packet_sent = has_cmd
-        sent_request_id = torch.where(has_cmd, req_id, sent_request_id)
-        sent_base = torch.where(has_cmd, base_eng, sent_base)
-        sent_target_raw = torch.where(has_cmd, raw_val, sent_target_raw)
-        sent_target_clipped = torch.where(has_cmd, cmd_val, sent_target_clipped)
+        sent_request_id = torch.where(has_cmd, req_id, -1)
+        sent_base = torch.where(has_cmd, base_eng, base_eng_default)
+        sent_target_raw = torch.where(has_cmd, raw_val, base_eng_default)
+        sent_target_clipped = torch.where(has_cmd, cmd_val, base_eng_default)
         sent_clipped = has_cmd & clipped_cand
 
-        sent_norm = (cmd_val - w.write_offset) / w.write_scale.clamp_min(1e-12)
+        sent_norm = (cmd_val - w.write_offset) / w_scale_safe
         sent_norm = torch.where(~is_outer, sent_norm.clamp(0.0, 1.0), sent_norm)
         upd_sent = has_cmd & auth_ok_pre & fin_cmd
         new_last_sent_target = torch.where(upd_sent, sent_norm, new_last_sent_target)
 
     # 2. Deliver due commands (`deliver_tick <= k`) & validate auth / epoch / tag / ttl / finiteness / request_id
-    slot_due = q.valid & (q.deliver_tick <= int(k))  # (B, Q, nmv)
+    slot_due = q_valid & (q_deliver_tick <= int(k))  # (B, Q, nmv)
     any_due = slot_due.any(dim=1)  # (B, nmv)
-    masked_seq = torch.where(slot_due, q.seq_id, torch.full_like(q.seq_id, -1))
+    masked_seq = torch.where(slot_due, q_seq_id, -1)
     win_slot = masked_seq.argmax(dim=1)  # (B, nmv)
     ws_idx = win_slot[:, None, :]
 
-    due_val = torch.gather(q.value, 1, ws_idx)[:, 0, :]
-    due_vuntil = torch.gather(q.valid_until_tick, 1, ws_idx)[:, 0, :]
-    due_epoch = torch.gather(q.issued_auth_epoch, 1, ws_idx)[:, 0, :]
-    due_tag = torch.gather(q.write_tag_id, 1, ws_idx)[:, 0, :]
-    due_gid = torch.gather(q.linked_group_id, 1, ws_idx)[:, 0, :]
-    due_req_id = torch.gather(q.request_id, 1, ws_idx)[:, 0, :]
-    due_clipped = torch.gather(q.sent_clipped, 1, ws_idx)[:, 0, :]
+    due_val = torch.gather(q_value, 1, ws_idx)[:, 0, :]
+    due_vuntil = torch.gather(q_valid_until_tick, 1, ws_idx)[:, 0, :]
+    due_epoch = torch.gather(q_issued_auth_epoch, 1, ws_idx)[:, 0, :]
+    due_tag = torch.gather(q_write_tag_id, 1, ws_idx)[:, 0, :]
+    due_gid = torch.gather(q_linked_group_id, 1, ws_idx)[:, 0, :]
+    due_req_id = torch.gather(q_request_id, 1, ws_idx)[:, 0, :]
+    due_clipped = torch.gather(q_sent_clipped, 1, ws_idx)[:, 0, :]
 
     # Consume all due slots regardless of acceptance (canonicalize cleared slots to zero / sentinel)
-    q.valid = q.valid & (~slot_due)
-    keep = q.valid
-    q.value = torch.where(keep, q.value, torch.zeros_like(q.value))
-    q.deliver_tick = torch.where(keep, q.deliver_tick, torch.zeros_like(q.deliver_tick))
-    q.valid_until_tick = torch.where(keep, q.valid_until_tick, torch.full_like(q.valid_until_tick, BIG))
-    q.issued_auth_epoch = torch.where(keep, q.issued_auth_epoch, torch.zeros_like(q.issued_auth_epoch))
-    q.write_tag_id = torch.where(keep, q.write_tag_id, torch.zeros_like(q.write_tag_id))
-    q.linked_group_id = torch.where(keep, q.linked_group_id, torch.full_like(q.linked_group_id, -1))
-    q.seq_id = torch.where(keep, q.seq_id, torch.zeros_like(q.seq_id))
-    q.request_id = torch.where(keep, q.request_id, torch.full_like(q.request_id, -1))
-    q.sent_clipped = torch.where(keep, q.sent_clipped, torch.zeros_like(q.sent_clipped))
-    q.send_tick = torch.where(keep, q.send_tick, torch.full_like(q.send_tick, -1))
+    keep = q_valid & (~slot_due)
+    q = InFlightQueue(
+        valid=keep,
+        value=torch.where(keep, q_value, 0.0),
+        deliver_tick=torch.where(keep, q_deliver_tick, 0),
+        valid_until_tick=torch.where(keep, q_valid_until_tick, BIG),
+        issued_auth_epoch=torch.where(keep, q_issued_auth_epoch, 0),
+        write_tag_id=torch.where(keep, q_write_tag_id, 0),
+        linked_group_id=torch.where(keep, q_linked_group_id, -1),
+        seq_id=torch.where(keep, q_seq_id, 0),
+        request_id=torch.where(keep, q_request_id, -1),
+        sent_clipped=keep & q_sent_clipped,
+        send_tick=torch.where(keep, q_send_tick, -1),
+    )
 
     is_finite = torch.isfinite(due_val)
     epoch_ok = due_epoch == ws.auth_epoch
     tag_ok = due_tag == ws.active_write_tag_id
     ttl_ok = int(k) <= due_vuntil
-    auth_ok = ws.remote_auth & (~ws.local_manual)
+    auth_ok = auth_ok_pre
     req_ok = due_req_id >= 0
     gid_ok = due_gid == w_gid_active
     member_ok = any_due & is_finite & epoch_ok & tag_ok & ttl_ok & auth_ok & req_ok & gid_ok
@@ -5073,59 +5270,54 @@ def step_wired(
     new_rejected_stale_epoch_count = ws.rejected_stale_epoch_count + stale_epoch_rej.long()
 
     # 3. Independent vs atomic linked-group acceptance (requiring exact expected member set AND identical request_id!)
-    eff_gid = torch.where(mvm_b, torch.where(any_due, due_gid, w_gid_active), torch.full_like(w_gid_active, -1))  # (B, nmv)
-    expected_in_group = (eff_gid[:, :, None] >= 0) & (
-        (eff_gid[:, :, None] == eff_gid[:, None, :])
-        | (eff_gid[:, :, None] == w_gid_active[:, None, :])
-    )  # (B, nmv, nmv)
-    group_has_due = (expected_in_group & any_due[:, None, :]).any(dim=-1)  # (B, nmv)
-    group_all_ok = ((~expected_in_group) | member_ok[:, None, :]).all(dim=-1)  # (B, nmv)
-    same_req_id = (due_req_id[:, :, None] == due_req_id[:, None, :]) & (due_req_id[:, :, None] >= 0)
-    group_all_same_req = ((~expected_in_group) | same_req_id).all(dim=-1)  # (B, nmv)
-    is_grouped = eff_gid >= 0
-    accepted = torch.where(is_grouped, group_has_due & group_all_ok & group_all_same_req, member_ok)
+    if has_linked:
+        eff_gid = torch.where(mvm_b, torch.where(any_due, due_gid, w_gid_active), -1)  # (B, nmv)
+        expected_in_group = (eff_gid[:, :, None] >= 0) & (
+            (eff_gid[:, :, None] == eff_gid[:, None, :])
+            | (eff_gid[:, :, None] == w_gid_active[:, None, :])
+        )  # (B, nmv, nmv)
+        group_has_due = (expected_in_group & any_due[:, None, :]).any(dim=-1)  # (B, nmv)
+        group_all_ok = ((~expected_in_group) | member_ok[:, None, :]).all(dim=-1)  # (B, nmv)
+        same_req_id = (due_req_id[:, :, None] == due_req_id[:, None, :]) & (due_req_id[:, :, None] >= 0)
+        group_all_same_req = ((~expected_in_group) | same_req_id).all(dim=-1)  # (B, nmv)
+        is_grouped = eff_gid >= 0
+        accepted = torch.where(is_grouped, group_has_due & group_all_ok & group_all_same_req, member_ok)
+    else:
+        accepted = member_ok
 
     rejected = any_due & (~accepted)
     new_rejected_count = ws.rejected_count + rejected.long()
 
     # Request-ID settlement status & clipping attribution strictly tied to the settling request_id
-    settled_request_id = torch.where(any_due, due_req_id, torch.full_like(due_req_id, -1))
+    settled_request_id = torch.where(any_due, due_req_id, -1)
     settled_clipped = any_due & due_clipped
     rej_status = torch.where(
         ~is_finite,
-        torch.full_like(due_req_id, SETTLE_REJECTED_NONFINITE),
+        SETTLE_REJECTED_NONFINITE,
         torch.where(
             (~epoch_ok) | (~tag_ok) | (~gid_ok) | (~req_ok),
-            torch.full_like(due_req_id, SETTLE_REJECTED_EPOCH),
+            SETTLE_REJECTED_EPOCH,
             torch.where(
                 ~ttl_ok,
-                torch.full_like(due_req_id, SETTLE_EXPIRED),
-                torch.where(
-                    ~auth_ok,
-                    torch.full_like(due_req_id, SETTLE_REJECTED_AUTH),
-                    torch.full_like(due_req_id, SETTLE_REJECTED_GROUP),
-                ),
+                SETTLE_EXPIRED,
+                torch.where(~auth_ok, SETTLE_REJECTED_AUTH, SETTLE_REJECTED_GROUP),
             ),
         ),
     )
-    settled_status = torch.where(
-        ~any_due,
-        torch.full_like(due_req_id, SETTLE_NONE),
-        torch.where(accepted, torch.full_like(due_req_id, SETTLE_ADOPTED), rej_status),
-    )
+    settled_status = torch.where(~any_due, SETTLE_NONE, torch.where(accepted, SETTLE_ADOPTED, rej_status))
 
     # 4. Adopt accepted commands into write-point units & normalized setpoint/drive targets
     val_safe = torch.where(is_finite, due_val, ws.adopted_cmd)
     val_clamped = torch.where(w.has_sp_lo, torch.maximum(val_safe, w.sp_lo), val_safe)
     val_clamped = torch.where(w.has_sp_hi, torch.minimum(val_clamped, w.sp_hi), val_clamped)
-    val_norm = (val_clamped - w.write_offset) / w.write_scale.clamp_min(1e-12)
+    val_norm = (val_clamped - w.write_offset) / w_scale_safe
 
     new_adopted_cmd = torch.where(accepted, val_clamped, ws.adopted_cmd)
     new_adopted_request_id = torch.where(accepted, due_req_id, ws.adopted_request_id)
     new_effective_update_ticks = ws.effective_update_ticks + accepted.long()
 
-    new_effective_sp = torch.where(accepted & is_outer, val_norm, ws.effective_sp)
-    drive_cmd_base = torch.where(accepted & (~is_outer), val_norm.clamp(0.0, 1.0), ws.drive_cmd)
+    new_effective_sp = torch.where(accepted & is_outer, val_norm, ws_eff_sp)
+    drive_cmd_base = torch.where(accepted & (~is_outer), val_norm.clamp(0.0, 1.0), ws_drv_cmd)
     new_effective_sp = torch.where(accepted & (~is_outer), drive_cmd_base, new_effective_sp)
 
     # 5. Distinct remote_loss_inner_auto vs field_local_manual & inner PI control law
@@ -5134,21 +5326,23 @@ def step_wired(
     inner_pi_active = is_outer & (~in_local_manual)
 
     seg = batch.seg_at(k)
-    t_k = batch.task(seg, k)
+    t_k = batch.task(seg, k, subset=("ulo", "uhi", "cvw"))
     u_lo = t_k["ulo"].to(dev, phys_dtype).clamp(0.0, 1.0)
     u_hi = t_k["uhi"].to(dev, phys_dtype).clamp(0.0, 1.0)
 
     pv_idx_safe = w.inner_pv_idx.clamp(0, max(batch.ncv - 1, 0))
-    pv = torch.gather(state.yt.to(dev, phys_dtype), 1, pv_idx_safe)
+    st_yt = state.yt if (state.yt.device == dev and state.yt.dtype == phys_dtype) else state.yt.to(dev, phys_dtype)
+    pv = torch.gather(st_yt, 1, pv_idx_safe)
     err = new_effective_sp - pv
 
-    dt_s = batch.c["dt"].to(dev, phys_dtype)[:, None]
+    dt_raw = batch.c["dt"]
+    dt_s = (dt_raw if (dt_raw.device == dev and dt_raw.dtype == phys_dtype) else dt_raw.to(dev, phys_dtype))[:, None]
     ki = w.kp / w.ti.clamp_min(1e-9)
     di = ki * err * dt_s
     u_cand = ws.integrator + di + w.kp * err
     pushing_hi = (u_cand > u_hi) & (di > 0.0)
     pushing_lo = (u_cand < u_lo) & (di < 0.0)
-    di_eff = torch.where(w.anti_windup & (pushing_hi | pushing_lo), torch.zeros_like(di), di)
+    di_eff = torch.where(w.anti_windup & (pushing_hi | pushing_lo), 0.0, di)
     int_active = ws.integrator + di_eff
     int_active = torch.where(w.anti_windup, int_active.clamp(u_lo, u_hi), int_active)
     u_pi = (int_active + w.kp * err).clamp(u_lo, u_hi)
@@ -5162,8 +5356,10 @@ def step_wired(
     u_drive_target = torch.where(inner_pi_active, u_pi, drive_cmd_base)
 
     # 6. Delegate ALL plant physics integration directly to `hflash.core.step._step_unwired` -> `step_linear`
-    sl_nom = batch.c["slew"].to(dev, phys_dtype).clamp_min(1e-12)
-    a_plant = ((u_drive_target - state.u.to(dev, phys_dtype)) / sl_nom).clamp(-1.0, 1.0) * mvm
+    slew_c = batch.c["slew"]
+    sl_nom = (slew_c if (slew_c.device == dev and slew_c.dtype == phys_dtype) else slew_c.to(dev, phys_dtype)).clamp_min(1e-12)
+    st_u = state.u if (state.u.device == dev and state.u.dtype == phys_dtype) else state.u.to(dev, phys_dtype)
+    a_plant = ((u_drive_target - st_u) / sl_nom).clamp(-1.0, 1.0) * mvm
     next_st_base, step_out = _step_unwired(
         batch,
         state,
@@ -5174,25 +5370,27 @@ def step_wired(
         unpermute=False,
         delay_mode=delay_mode,
         trip_check=trip_check,
+        _seg=seg,
+        _t_cur=t_k,
     )
     if command is not None:
         fail_eff = next_st_base.fail | bad_action
         stopped_eff = fail_eff | next_st_base.tripped
-        fail_pen = torch.full_like(step_out.loss, L_FAIL)
         next_st_base = next_st_base.replace(fail=fail_eff)
         step_out = replace(
             step_out,
-            loss=torch.where(stopped_eff, fail_pen, step_out.loss),
-            cost=torch.where(stopped_eff, fail_pen, step_out.cost),
+            loss=torch.where(stopped_eff, L_FAIL, step_out.loss),
+            cost=torch.where(stopped_eff, L_FAIL, step_out.cost),
             fail=fail_eff,
         )
 
     # 7. Update realized actuator state, factual accumulators, scheduled auth transition, readback, history & ledger
-    prev_eff_sp = ws.effective_sp.to(dev, phys_dtype).clone()
-    prev_drv_cmd = ws.drive_cmd.to(dev, phys_dtype).clone()
-    prev_act_pos = ws.actual_pos.to(dev, phys_dtype)
-    new_drive_cmd_step = torch.where(inner_pi_active | in_local_manual, next_st_base.u.to(phys_dtype), drive_cmd_base)
-    new_actual_pos = next_st_base.xv.to(phys_dtype).clone()
+    prev_eff_sp = ws_eff_sp
+    prev_drv_cmd = ws_drv_cmd
+    prev_act_pos = ws.actual_pos if (ws.actual_pos.device == dev and ws.actual_pos.dtype == phys_dtype) else ws.actual_pos.to(dev, phys_dtype)
+    next_u_p = next_st_base.u if next_st_base.u.dtype == phys_dtype else next_st_base.u.to(phys_dtype)
+    new_drive_cmd_step = torch.where(inner_pi_active | in_local_manual, next_u_p, drive_cmd_base)
+    new_actual_pos = next_st_base.xv if next_st_base.xv.dtype == phys_dtype else next_st_base.xv.to(phys_dtype)
 
     # O(1) pure-tensor (B, nmv) factual accumulators (zero .item() / .nonzero())
     new_packets_sent_count = ws.packets_sent_count + packet_sent.long()
@@ -5214,25 +5412,9 @@ def step_wired(
     resync_sent = (~auth_ok) | (rejected & (~still_in_flight))
     new_last_sent_target = torch.where(resync_sent, cur_adopted_norm, new_last_sent_target)
 
-    new_ack_ok = torch.where(
-        accepted,
-        torch.ones_like(ws.last_ack_ok),
-        torch.where(rejected, torch.zeros_like(ws.last_ack_ok), ws.last_ack_ok),
-    )
-    new_last_settled_tick = torch.where(
-        any_due,
-        torch.full_like(ws.last_settled_tick, int(k)),
-        ws.last_settled_tick,
-    )
-    new_last_settled_timed_out = torch.where(
-        accepted,
-        torch.zeros_like(ws.last_settled_timed_out),
-        torch.where(
-            settled_status == SETTLE_EXPIRED,
-            torch.ones_like(ws.last_settled_timed_out),
-            ws.last_settled_timed_out,
-        ),
-    )
+    new_ack_ok = accepted | (ws.last_ack_ok & (~rejected))
+    new_last_settled_tick = torch.where(any_due, int(k), ws.last_settled_tick)
+    new_last_settled_timed_out = (~accepted) & ((settled_status == SETTLE_EXPIRED) | ws.last_settled_timed_out)
 
     # Apply scheduled auth transitions for k -> k+1 cleanly before readback and pending-stats update
     (
@@ -5247,27 +5429,27 @@ def step_wired(
         w,
         k_next=int(k) + 1,
         k_prev=int(k),
-        remote_auth=ws.remote_auth.clone(),
-        local_manual=ws.local_manual.clone(),
-        auth_epoch=ws.auth_epoch.clone(),
+        remote_auth=ws.remote_auth,
+        local_manual=ws.local_manual,
+        auth_epoch=ws.auth_epoch,
         last_ack_ok=new_ack_ok,
         last_settled_timed_out=new_last_settled_timed_out,
         last_sent_target=new_last_sent_target,
         effective_sp=new_effective_sp,
         drive_cmd=new_drive_cmd_step,
-        physical_u=next_st_base.u.to(phys_dtype),
+        physical_u=next_u_p,
         mvm_b=mvm_b,
     )
 
     # Shift previous tick's readback cleanly before computing post-step readback (`mv_achieved[k] == mv_prev_achieved[k+1]`)
-    prev_rb_val = ws.curr_readback_val.to(dev, phys_dtype).clone()
-    prev_rb_known = ws.curr_readback_known.to(dev, dtype=torch.bool).clone()
+    prev_rb_val = ws.curr_readback_val if (ws.curr_readback_val.device == dev and ws.curr_readback_val.dtype == phys_dtype) else ws.curr_readback_val.to(dev, phys_dtype)
+    prev_rb_known = ws.curr_readback_known if (ws.curr_readback_known.device == dev and ws.curr_readback_known.dtype == torch.bool) else ws.curr_readback_known.to(dev, dtype=torch.bool)
     raw_curr_rb_val, raw_curr_rb_known = _compute_raw_wired_readback(
         w,
         actual_pos=new_actual_pos,
         effective_sp=new_effective_sp,
         drive_cmd=new_drive_cmd,
-        fallback_u=next_st_base.u.to(phys_dtype),
+        fallback_u=next_u_p,
         mvm_b=mvm_b,
     )
     if w.readback_spec is not None:
@@ -5277,14 +5459,14 @@ def step_wired(
                 w.readback_spec,
                 raw_val=prev_rb_val,
                 raw_known=prev_rb_known,
-                fallback_u=state.u.to(dev, phys_dtype),
+                fallback_u=st_u,
                 mvm_b=mvm_b,
             )
         new_rb_buf, new_curr_rb_val, new_curr_rb_known = base_rb_buf.update(
             w.readback_spec,
             raw_val=raw_curr_rb_val,
             raw_known=raw_curr_rb_known,
-            fallback_u=next_st_base.u.to(phys_dtype),
+            fallback_u=next_u_p,
             mvm_b=mvm_b,
             tick_now=int(k) + 1,
         )
@@ -5292,23 +5474,27 @@ def step_wired(
         new_rb_buf = None
         new_curr_rb_val, new_curr_rb_known = raw_curr_rb_val, raw_curr_rb_known
 
-    new_history = ws.history.append_step(
-        tick=int(k),
-        values=new_adopted_cmd,
-        point_ids=ws.active_point_id,
-        valid=mvm_b,
-        adopted=accepted,
-    )
-    new_ledger = ws.request_ledger.append_step(
-        tick=int(k),
-        write_window_open=write_window_open,
-        packet_sent=packet_sent,
-        sent_request_id=sent_request_id,
-        sent_clipped=sent_clipped,
-        settled_request_id=settled_request_id,
-        settled_status=settled_status,
-        settled_clipped=settled_clipped,
-    )
+    if record_history:
+        new_history = ws.history.append_step(
+            tick=int(k),
+            values=new_adopted_cmd,
+            point_ids=ws.active_point_id,
+            valid=mvm_b,
+            adopted=accepted,
+        )
+        new_ledger = ws.request_ledger.append_step(
+            tick=int(k),
+            write_window_open=write_window_open,
+            packet_sent=packet_sent,
+            sent_request_id=sent_request_id,
+            sent_clipped=sent_clipped,
+            settled_request_id=settled_request_id,
+            settled_status=settled_status,
+            settled_clipped=settled_clipped,
+        )
+    else:
+        new_history = ws.history
+        new_ledger = ws.request_ledger
 
     new_pending_cnt, new_pending_oldest, new_pending_to = _compute_pending_stats(
         q,
@@ -5317,7 +5503,9 @@ def step_wired(
         eff_ack_timeout_ticks=_effective_ack_timeout_ticks(w, dev),
         k=int(k) + 1,
         last_settled_timed_out=new_last_settled_timed_out,
+        need_oldest=True,
     )
+    assert new_pending_oldest is not None
 
     new_ws = WiringSimState(
         integrator=new_integrator,
@@ -5343,8 +5531,8 @@ def step_wired(
         rejected_count=new_rejected_count,
         writable_ticks=new_writable_ticks,
         effective_update_ticks=new_effective_update_ticks,
-        active_write_tag_id=ws.active_write_tag_id.clone(),
-        active_point_id=ws.active_point_id.clone(),
+        active_write_tag_id=ws.active_write_tag_id,
+        active_point_id=ws.active_point_id,
         next_seq_id=next_seq,
         next_request_id=next_req,
         last_write_window_open=write_window_open,
@@ -5481,20 +5669,20 @@ def compute_wired_readback_age_pair(
     ws: Optional[WiringSimState] = state.wiring_state
     if ws is None or ws.readback_buf is None:
         z = torch.zeros((n, nmv), dtype=torch.long, device=dev)
-        return z, z.clone()
-    curr_age = torch.where(ws.curr_readback_known.to(dev) & mvm_b, ws.readback_buf.curr_age.to(dev), torch.zeros((n, nmv), dtype=torch.long, device=dev))
-    prev_age = torch.where(ws.prev_readback_known.to(dev) & mvm_b, ws.readback_buf.prev_age.to(dev), torch.zeros((n, nmv), dtype=torch.long, device=dev))
+        return z, z
+    curr_age = torch.where(ws.curr_readback_known.to(dev) & mvm_b, ws.readback_buf.curr_age.to(dev), 0)
+    prev_age = torch.where(ws.prev_readback_known.to(dev) & mvm_b, ws.readback_buf.prev_age.to(dev), 0)
     if mask_readback:
         z = torch.zeros_like(curr_age)
-        return z, z.clone()
+        return z, z
     if readback_mask is not None:
         rm = torch.as_tensor(readback_mask, dtype=torch.bool, device=dev)
         if rm.ndim == 0:
             rm = rm.expand(n, nmv)
         elif rm.ndim == 1:
             rm = rm[None, :].expand(n, nmv) if rm.shape[0] == nmv else rm[:, None].expand(n, nmv)
-        curr_age = torch.where(rm, torch.zeros_like(curr_age), curr_age)
-        prev_age = torch.where(rm, torch.zeros_like(prev_age), prev_age)
+        curr_age = torch.where(rm, 0, curr_age)
+        prev_age = torch.where(rm, 0, prev_age)
     return curr_age, prev_age
 
 
@@ -5528,6 +5716,9 @@ def compute_wired_public_obs_fields(
     readback_mask: Optional[torch.Tensor] = None,
     mask_readback: bool = False,
     dtype: Optional[torch.dtype] = None,
+    _u_lo_pub: Optional[torch.Tensor] = None,
+    _u_hi_pub: Optional[torch.Tensor] = None,
+    _rb_pair: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
 ) -> dict[str, torch.Tensor]:
     """Compute strictly pre-step causal public write-point fields for wired `observe(...)` (zero future leakage).
 
@@ -5557,13 +5748,13 @@ def compute_wired_public_obs_fields(
 
     dev = state.u.device
     out_dt = dtype if dtype is not None else state.u.dtype
-    f64 = torch.float64
-    mvm = batch.c["mvm"].to(device=dev, dtype=out_dt)
-    mvm_f64 = batch.c["mvm"].to(device=dev, dtype=f64)
-    mvm_b = mvm_f64 > 0.5
-    role_id = w.role_id.to(dev)
-    rb_src_id = w.readback_source_id.to(dev)
-    period_t = w.period_ticks.to(dev).clamp_min(1)
+    work_dt = out_dt
+    mvm_raw = batch.c["mvm"]
+    mvm = mvm_raw if (mvm_raw.device == dev and mvm_raw.dtype == out_dt) else mvm_raw.to(device=dev, dtype=out_dt)
+    mvm_b = mvm > 0.5
+    role_id = w.role_id if w.role_id.device == dev else w.role_id.to(dev)
+    rb_src_id = w.readback_source_id if w.readback_source_id.device == dev else w.readback_source_id.to(dev)
+    period_t = (w.period_ticks if w.period_ticks.device == dev else w.period_ticks.to(dev)).clamp_min(1)
     is_outer = (role_id == ROLE_OUTER_PI_SP) & mvm_b
     is_sp_role = ((role_id == ROLE_OUTER_PI_SP) | (role_id == ROLE_BUILT_IN_SP)) & mvm_b
 
@@ -5573,7 +5764,7 @@ def compute_wired_public_obs_fields(
     win_ok_b = mvm_b & ((int(k) % period_t) == 0)
     write_auth = auth_ok_b.to(out_dt)
     write_window_open = win_ok_b.to(out_dt)
-    ach_same_dim_b = compute_wired_readback_same_dim(batch, permuted=False).to(device=dev, dtype=torch.bool)
+    ach_same_dim_b = mvm_b & (rb_src_id != READBACK_NONE) & (role_id != ROLE_UNKNOWN) & (~(is_outer & (rb_src_id == READBACK_SP_READBACK)))
     ach_same_dim = ach_same_dim_b.to(out_dt)
 
     eff_ack_to = _effective_ack_timeout_ticks(w, dev)
@@ -5584,12 +5775,13 @@ def compute_wired_public_obs_fields(
         eff_ack_timeout_ticks=eff_ack_to,
         k=int(k),
         last_settled_timed_out=ws.last_settled_timed_out,
+        need_oldest=False,
     )
-    ifp_id = w.in_flight_policy_id.to(dev)
+    ifp_id = w.in_flight_policy_id if w.in_flight_policy_id.device == dev else w.in_flight_policy_id.to(dev)
     is_unconfirmed = (ifp_id == IN_FLIGHT_UNCONFIRMED) & mvm_b
     is_single_in_flight = (ifp_id == IN_FLIGHT_SINGLE) & mvm_b
     single_in_flight_blocked = is_single_in_flight & (pending_cnt > 0)
-    last_ack_ok_b = ws.last_ack_ok.to(dev, dtype=torch.bool)
+    last_ack_ok_b = ws.last_ack_ok if (ws.last_ack_ok.device == dev and ws.last_ack_ok.dtype == torch.bool) else ws.last_ack_ok.to(dev, dtype=torch.bool)
 
     # View 1 (`mv_confirmed` — network history input):
     #   1.0 iff active & NOT unconfirmed & last_ack_ok & NOT pending_timed_out & auth_ok.
@@ -5600,27 +5792,27 @@ def compute_wired_public_obs_fields(
     #   1.0 iff active & auth_ok & write_window_open & last_ack_ok & NOT pending_timed_out
     #       & NOT single_in_flight_blocked & NOT unconfirmed.
     mv_issue_eligible_b = (
-        auth_ok_b
+        mv_confirmed_b
         & win_ok_b
-        & last_ack_ok_b
-        & (~pending_to_b)
         & (~single_in_flight_blocked)
-        & (~is_unconfirmed)
     )
     mv_issue_eligible = mv_issue_eligible_b.to(out_dt)
     mv_pending_count = pending_cnt.to(out_dt) * mvm
     mv_pending_timed_out = (pending_to_b & mvm_b).to(out_dt)
 
     # 2. Dedicated cross-tick continuous SP confirmation readback
-    curr_rb_val, curr_rb_valid, prev_rb_val, prev_rb_valid = compute_wired_readback_pair(
-        batch, state, readback_mask=readback_mask, mask_readback=mask_readback
-    )
+    if _rb_pair is not None:
+        curr_rb_val, curr_rb_valid, prev_rb_val, prev_rb_valid = _rb_pair
+    else:
+        curr_rb_val, curr_rb_valid, prev_rb_val, prev_rb_valid = compute_wired_readback_pair(
+            batch, state, readback_mask=readback_mask, mask_readback=mask_readback
+        )
     has_sp_rb_cfg = is_sp_role & (rb_src_id == READBACK_SP_READBACK)
     sp_curr_known_b = has_sp_rb_cfg & curr_rb_valid
     sp_prev_known_b = (has_sp_rb_cfg & prev_rb_valid) if int(k) > 0 else torch.zeros_like(sp_curr_known_b)
 
-    sp_curr_val = curr_rb_val.to(dev, out_dt)
-    sp_prev_val = prev_rb_val.to(dev, out_dt)
+    sp_curr_val = curr_rb_val if (curr_rb_val.device == dev and curr_rb_val.dtype == out_dt) else curr_rb_val.to(dev, out_dt)
+    sp_prev_val = prev_rb_val if (prev_rb_val.device == dev and prev_rb_val.dtype == out_dt) else prev_rb_val.to(dev, out_dt)
     if units == "physical":
         pm = batch.meta.get("phys_map") if apply_phys_map else None
         if pm is not None:
@@ -5642,17 +5834,23 @@ def compute_wired_public_obs_fields(
             sp_prev_val = sp_off + sp_prev_val * sp_sc
 
     # 3. Single-source write-point coordinates, bounds, slew, and achieved/SP readback in write-point units!
-    geom = compute_write_point_geometry(batch, k=k, dtype=f64)
-    w_off64 = w.write_offset.to(device=dev, dtype=f64)
-    w_sc64 = w.write_scale.to(device=dev, dtype=f64)
+    # Run in `work_dt == out_dt` (FP32 on FP32 batches, FP64 on FP64 batches) so GPU rollouts execute
+    # ZERO 1:64-rate FP64 kernels per tick while preserving exact physical units & matching `build_obs` precision.
+    geom = compute_write_point_geometry(batch, k=k, dtype=work_dt, _u_lo_pub=_u_lo_pub, _u_hi_pub=_u_hi_pub)
+    w_off = w.write_offset if (w.write_offset.device == dev and w.write_offset.dtype == work_dt) else w.write_offset.to(device=dev, dtype=work_dt)
+    w_sc = w.write_scale if (w.write_scale.device == dev and w.write_scale.dtype == work_dt) else w.write_scale.to(device=dev, dtype=work_dt)
 
-    wp_pos_norm = torch.where(is_outer, ws.effective_sp.to(dev, f64), ws.drive_cmd.to(dev, f64))
-    wp_prev_pos_norm = torch.where(is_outer, ws.prev_effective_sp.to(dev, f64), ws.prev_drive_cmd.to(dev, f64))
-    curr_rb_f64 = curr_rb_val.to(dev, f64)
-    prev_rb_f64 = prev_rb_val.to(dev, f64)
+    eff_sp_w = ws.effective_sp if (ws.effective_sp.device == dev and ws.effective_sp.dtype == work_dt) else ws.effective_sp.to(dev, work_dt)
+    drv_cmd_w = ws.drive_cmd if (ws.drive_cmd.device == dev and ws.drive_cmd.dtype == work_dt) else ws.drive_cmd.to(dev, work_dt)
+    peff_sp_w = ws.prev_effective_sp if (ws.prev_effective_sp.device == dev and ws.prev_effective_sp.dtype == work_dt) else ws.prev_effective_sp.to(dev, work_dt)
+    pdrv_cmd_w = ws.prev_drive_cmd if (ws.prev_drive_cmd.device == dev and ws.prev_drive_cmd.dtype == work_dt) else ws.prev_drive_cmd.to(dev, work_dt)
+    wp_pos_norm = torch.where(is_outer, eff_sp_w, drv_cmd_w)
+    wp_prev_pos_norm = torch.where(is_outer, peff_sp_w, pdrv_cmd_w)
+    curr_rb_w = curr_rb_val if (curr_rb_val.device == dev and curr_rb_val.dtype == work_dt) else curr_rb_val.to(dev, work_dt)
+    prev_rb_w = prev_rb_val if (prev_rb_val.device == dev and prev_rb_val.dtype == work_dt) else prev_rb_val.to(dev, work_dt)
     prev_rb_valid_eff = prev_rb_valid if int(k) > 0 else torch.zeros_like(prev_rb_valid)
-    wp_ach_norm = torch.where(curr_rb_valid & ach_same_dim_b, curr_rb_f64, wp_pos_norm)
-    wp_prev_ach_norm = torch.where(prev_rb_valid_eff & ach_same_dim_b, prev_rb_f64, wp_prev_pos_norm)
+    wp_ach_norm = torch.where(curr_rb_valid & ach_same_dim_b, curr_rb_w, wp_pos_norm)
+    wp_prev_ach_norm = torch.where(prev_rb_valid_eff & ach_same_dim_b, prev_rb_w, wp_prev_pos_norm)
 
     if units == "normalized":
         wp_lo_n = geom["wp_lo_norm"]
@@ -5664,85 +5862,86 @@ def compute_wired_public_obs_fields(
         wp_radius_n = wp_width_n / wp_span_n
         wp_eff_slew_n = torch.minimum(wp_slew_nom_n, wp_width_n)
 
-        wp_pos_out = ((2.0 * (wp_pos_norm - wp_lo_n) / wp_span_n - wp_radius_n) * mvm_f64).to(out_dt)
-        wp_prev_pos_out = ((2.0 * (wp_prev_pos_norm - wp_lo_n) / wp_span_n - wp_radius_n) * mvm_f64).to(out_dt)
-        wp_lo_out = ((-wp_radius_n) * mvm_f64).to(out_dt)
-        wp_hi_out = (wp_radius_n * mvm_f64).to(out_dt)
-        wp_slew_out = ((2.0 * wp_eff_slew_n / wp_span_n) * mvm_f64).to(out_dt)
-        wp_slew_nom_out = ((2.0 * wp_slew_nom_n / wp_span_n) * mvm_f64).to(out_dt)
-        wp_ach_out = ((2.0 * (wp_ach_norm - wp_lo_n) / wp_span_n - wp_radius_n) * mvm_f64).to(out_dt)
-        wp_prev_ach_out = ((2.0 * (wp_prev_ach_norm - wp_lo_n) / wp_span_n - wp_radius_n) * mvm_f64).to(out_dt)
-        wp_sp_rb_val = (2.0 * (curr_rb_f64 - wp_lo_n) / wp_span_n - wp_radius_n).to(out_dt)
+        wp5_raw = 2.0 * (torch.stack((wp_pos_norm, wp_prev_pos_norm, wp_ach_norm, wp_prev_ach_norm, curr_rb_w), dim=0) - wp_lo_n) / wp_span_n - wp_radius_n
+        wp_pos_out, wp_prev_pos_out, wp_ach_out, wp_prev_ach_out = (wp5_raw[:4] * mvm).unbind(0)
+        wp_sp_rb_val = wp5_raw[4]
+        wp_hi_out = wp_radius_n * mvm
+        wp_lo_out = -wp_hi_out
+        wp_slew_out, wp_slew_nom_out = ((2.0 * torch.stack((wp_eff_slew_n, wp_slew_nom_n), dim=0) / wp_span_n) * mvm).unbind(0)
     else:
-        wp_pos_out = ((w_off64 + wp_pos_norm * w_sc64) * mvm_f64).to(out_dt)
-        wp_prev_pos_out = ((w_off64 + wp_prev_pos_norm * w_sc64) * mvm_f64).to(out_dt)
-        wp_lo_out = (geom["wp_lo_eng"] * mvm_f64).to(out_dt)
-        wp_hi_out = (geom["wp_hi_eng"] * mvm_f64).to(out_dt)
-        wp_slew_out = (geom["wp_slew_eng"] * mvm_f64).to(out_dt)
-        wp_slew_nom_out = (geom["wp_slew_nom_eng"] * mvm_f64).to(out_dt)
-        wp_ach_out = ((w_off64 + wp_ach_norm * w_sc64) * mvm_f64).to(out_dt)
-        wp_prev_ach_out = ((w_off64 + wp_prev_ach_norm * w_sc64) * mvm_f64).to(out_dt)
-        wp_sp_rb_val = (w_off64 + curr_rb_f64 * w_sc64).to(out_dt)
+        wp5_eng = w_off + torch.stack((wp_pos_norm, wp_prev_pos_norm, wp_ach_norm, wp_prev_ach_norm, curr_rb_w), dim=0) * w_sc
+        wp_pos_out, wp_prev_pos_out, wp_ach_out, wp_prev_ach_out = (wp5_eng[:4] * mvm).unbind(0)
+        wp_sp_rb_val = wp5_eng[4]
+        wp_lo_out, wp_hi_out, wp_slew_out, wp_slew_nom_out = (
+            torch.stack((geom["wp_lo_eng"], geom["wp_hi_eng"], geom["wp_slew_eng"], geom["wp_slew_nom_eng"]), dim=0) * mvm
+        ).unbind(0)
 
-    zero_mv = torch.zeros_like(sp_curr_val)
-    sp_curr_out = torch.where(sp_curr_known_b, sp_curr_val, zero_mv) * mvm
-    sp_prev_out = torch.where(sp_prev_known_b, sp_prev_val, zero_mv) * mvm
-    wp_sp_rb_out = torch.where(sp_curr_known_b, wp_sp_rb_val, zero_mv) * mvm
+    sp_curr_out = torch.where(sp_curr_known_b, sp_curr_val, 0.0) * mvm
+    sp_prev_out = torch.where(sp_prev_known_b, sp_prev_val, 0.0) * mvm
+    wp_sp_rb_out = torch.where(sp_curr_known_b, wp_sp_rb_val, 0.0) * mvm
     sp_curr_known = sp_curr_known_b.to(out_dt) * mvm
     sp_prev_known = sp_prev_known_b.to(out_dt) * mvm
     wp_prior_known = w.write_point_prior_known.to(device=dev, dtype=out_dt) * mvm
 
+    vals_tuple = (
+        write_auth,
+        write_window_open,
+        ach_same_dim,
+        mv_confirmed,
+        mv_issue_eligible,
+        mv_pending_count,
+        mv_pending_timed_out,
+        sp_curr_out,
+        sp_curr_known,
+        sp_prev_out,
+        sp_prev_known,
+        wp_pos_out,
+        wp_prev_pos_out,
+        wp_lo_out,
+        wp_hi_out,
+        wp_slew_out,
+        wp_slew_nom_out,
+        wp_ach_out,
+        wp_prev_ach_out,
+        wp_sp_rb_out,
+        wp_prior_known,
+    )
     if batch.mv_perm is not None:
-        mp = batch.mv_perm.to(device=dev, dtype=torch.long)
+        mp = batch.mv_perm if (batch.mv_perm.device == dev and batch.mv_perm.dtype == torch.long) else batch.mv_perm.to(device=dev, dtype=torch.long)
+        stacked = torch.stack(vals_tuple, dim=-2)
+        if mp.ndim == 1:
+            gathered = stacked.index_select(-1, mp)
+        else:
+            mp_e = mp.unsqueeze(-2).expand(*stacked.shape[:-1], mp.shape[-1])
+            gathered = torch.gather(stacked, -1, mp_e)
+        vals_tuple = gathered.unbind(dim=-2)
 
-        def _perm(t: torch.Tensor) -> torch.Tensor:
-            return t.index_select(-1, mp) if mp.ndim == 1 else torch.gather(t, -1, mp)
+    return dict(zip(_WIRED_OBS_FIELD_NAMES, vals_tuple))
 
-        write_auth = _perm(write_auth)
-        write_window_open = _perm(write_window_open)
-        ach_same_dim = _perm(ach_same_dim)
-        mv_confirmed = _perm(mv_confirmed)
-        mv_issue_eligible = _perm(mv_issue_eligible)
-        mv_pending_count = _perm(mv_pending_count)
-        mv_pending_timed_out = _perm(mv_pending_timed_out)
-        sp_curr_out = _perm(sp_curr_out)
-        sp_curr_known = _perm(sp_curr_known)
-        sp_prev_out = _perm(sp_prev_out)
-        sp_prev_known = _perm(sp_prev_known)
-        wp_pos_out = _perm(wp_pos_out)
-        wp_prev_pos_out = _perm(wp_prev_pos_out)
-        wp_lo_out = _perm(wp_lo_out)
-        wp_hi_out = _perm(wp_hi_out)
-        wp_slew_out = _perm(wp_slew_out)
-        wp_slew_nom_out = _perm(wp_slew_nom_out)
-        wp_ach_out = _perm(wp_ach_out)
-        wp_prev_ach_out = _perm(wp_prev_ach_out)
-        wp_sp_rb_out = _perm(wp_sp_rb_out)
-        wp_prior_known = _perm(wp_prior_known)
 
-    return {
-        "mv_write_auth": write_auth,
-        "mv_write_window_open": write_window_open,
-        "mv_ach_same_dim": ach_same_dim,
-        "mv_confirmed": mv_confirmed,
-        "mv_issue_eligible": mv_issue_eligible,
-        "mv_pending_count": mv_pending_count,
-        "mv_pending_timed_out": mv_pending_timed_out,
-        "mv_sp_readback": sp_curr_out,
-        "mv_sp_readback_known": sp_curr_known,
-        "mv_prev_sp_readback": sp_prev_out,
-        "mv_prev_sp_readback_known": sp_prev_known,
-        "mv_write_point_pos": wp_pos_out,
-        "mv_write_point_prev_pos": wp_prev_pos_out,
-        "mv_write_point_lo": wp_lo_out,
-        "mv_write_point_hi": wp_hi_out,
-        "mv_write_point_slew": wp_slew_out,
-        "mv_write_point_slew_nom": wp_slew_nom_out,
-        "mv_write_point_achieved": wp_ach_out,
-        "mv_write_point_prev_achieved": wp_prev_ach_out,
-        "mv_write_point_sp_readback": wp_sp_rb_out,
-        "mv_write_point_prior_known": wp_prior_known,
-    }
+_WIRED_OBS_FIELD_NAMES: tuple[str, ...] = (
+    "mv_write_auth",
+    "mv_write_window_open",
+    "mv_ach_same_dim",
+    "mv_confirmed",
+    "mv_issue_eligible",
+    "mv_pending_count",
+    "mv_pending_timed_out",
+    "mv_sp_readback",
+    "mv_sp_readback_known",
+    "mv_prev_sp_readback",
+    "mv_prev_sp_readback_known",
+    "mv_write_point_pos",
+    "mv_write_point_prev_pos",
+    "mv_write_point_lo",
+    "mv_write_point_hi",
+    "mv_write_point_slew",
+    "mv_write_point_slew_nom",
+    "mv_write_point_achieved",
+    "mv_write_point_prev_achieved",
+    "mv_write_point_sp_readback",
+    "mv_write_point_prior_known",
+)
 
 
 @torch.no_grad()

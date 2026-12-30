@@ -1212,6 +1212,51 @@ class Mech:
             self.r["oband"] = self._base["oband"][self.pid].to(self.device, self.dtype)
         return self.r["atol"], self.r["oband"]
 
+    def _use_cuda_branchless_adaptive_fast(self, x: torch.Tensor, S: int) -> bool:
+        """Whether CUDA `adaptive_fast` should use zero-sync branchless 4x guard instead of host `.item()` sync."""
+        if not x.is_cuda:
+            return False
+        if torch.cuda.is_current_stream_capturing():
+            return True
+        return int(S) <= 4 and int(self.nx) <= 24
+
+    @torch.no_grad()
+    def _advance_adaptive_fast_coarse(self, x, w, p, S=None, refresh=None):
+        """Zero-sync coarse pass for `adaptive_fast`; returns `(x1, y1, need, S_eff, alg_st)`."""
+        S_eff = int(S or self.substeps)
+        ref = self.refresh if refresh is None else bool(refresh)
+        alg_st = bool(self.alg and x.is_cuda)
+        x1, err, y1 = self._run(x, w, p, S_eff, ref, static=True, alg_static=alg_st)
+        if STATS is not None:
+            STATS.append(err.cpu())
+        need = (err > ERR_TOL) & torch.isfinite(x).all(-1)
+        return x1, y1, need, S_eff, alg_st
+
+    @torch.no_grad()
+    def _advance_adaptive_fast_refine(self, x, w, p, S_eff, alg_st, x1, y1, need):
+        """Refinement pass for `adaptive_fast` (called only when `need.any()` is True)."""
+        bad = need.nonzero().flatten()
+        k, xc, yc = REFINE, x1, y1
+        s_acc = int(S_eff)
+        while bad.numel():
+            sub = self if bad.numel() == self.n else self.sub(bad)
+            xb, wb, pb = x[bad], w[bad], p[bad]
+            xr, e, yr = sub._run(xb, wb, pb, S_eff * k, True, static=True, alg_static=alg_st)
+            s_acc = max(s_acc, int(S_eff * k))
+            if bad.numel() == self.n:
+                x1, y1 = xr, yr
+            else:
+                x1 = x1.index_copy(0, bad, xr)
+                y1 = y1.index_copy(0, bad, yr)
+            if k >= REFINE**3:
+                break
+            atol, band = self.atol()
+            d = ((xr - xc[bad]).abs() / atol[bad]).nan_to_num(INF, INF, INF).amax(-1)
+            dy = ((yr - yc[bad]).abs() / band[bad]).nan_to_num(INF, INF, INF).amax(-1)
+            keep = (torch.maximum(d, dy) / (REFINE**2 - 1) > ERR_TOL) | (e > RICH_OWN * ERR_TOL)
+            bad, xc, yc, k = bad[keep], x1, y1, k * REFINE
+        return x1, y1, s_acc
+
     @torch.no_grad()
     def advance(
         self,
@@ -1290,32 +1335,17 @@ class Mech:
                 need = need & still
                 k *= REFINE
         elif mode == "adaptive_fast":
-            # Branchless coarse step (zero per-substep syncs on ODEs and CUDA DAEs) + 1 check to skip 4x fine pass!
-            alg_st = bool(self.alg and x.is_cuda)
-            x1, err, y1 = self._run(x, w, p, S, ref, static=True, alg_static=alg_st)
-            if STATS is not None:
-                STATS.append(err.cpu())
-            need = (err > ERR_TOL) & torch.isfinite(x).all(-1)
-            if bool(need.any()):
-                bad = need.nonzero().flatten()
-                k, xc, yc = REFINE, x1, y1
-                while bad.numel():
-                    sub = self if bad.numel() == self.n else self.sub(bad)
-                    xb, wb, pb = x[bad], w[bad], p[bad]
-                    xr, e, yr = sub._run(xb, wb, pb, S * k, True, static=True, alg_static=alg_st)
-                    s_acc = max(s_acc, int(S * k))
-                    if bad.numel() == self.n:
-                        x1, y1 = xr, yr
-                    else:
-                        x1 = x1.index_copy(0, bad, xr)
-                        y1 = y1.index_copy(0, bad, yr)
-                    if k >= REFINE**3:
-                        break
-                    atol, band = self.atol()
-                    d = ((xr - xc[bad]).abs() / atol[bad]).nan_to_num(INF, INF, INF).amax(-1)
-                    dy = ((yr - yc[bad]).abs() / band[bad]).nan_to_num(INF, INF, INF).amax(-1)
-                    keep = (torch.maximum(d, dy) / (REFINE**2 - 1) > ERR_TOL) | (e > RICH_OWN * ERR_TOL)
-                    bad, xc, yc, k = bad[keep], x1, y1, k * REFINE
+            # Branchless coarse step (zero per-substep syncs on ODEs and CUDA DAEs).
+            # On CUDA during graph capture or on small/medium plants (S <= 4, nx <= 24),
+            # run zero-sync branchless 4x guard so GPU rollout streams never stall on `.item()`.
+            x1, y1, need, S_eff, alg_st = self._advance_adaptive_fast_coarse(x, w, p, S, ref)
+            if self._use_cuda_branchless_adaptive_fast(x, S_eff):
+                xr, _, yr = self._run(x, w, p, S_eff * REFINE, True, static=True, alg_static=alg_st)
+                x1 = torch.where(need[:, None], xr, x1)
+                y1 = torch.where(need[:, None], yr, y1)
+                s_acc = max(s_acc, int(S_eff * REFINE))
+            elif bool(need.any()):
+                x1, y1, s_acc = self._advance_adaptive_fast_refine(x, w, p, S_eff, alg_st, x1, y1, need)
         else:
             # 'adaptive': Shampine + Richardson multi-level episode-selective refinement
             x1, err, y1 = self._run(x, w, p, S, ref, static=False)

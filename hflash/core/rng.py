@@ -17,6 +17,7 @@ from typing import Optional, Sequence, Union
 import torch
 
 _M64 = 1 << 64
+_MASK64 = _M64 - 1
 
 
 def _s64(c: int) -> int:
@@ -33,6 +34,19 @@ _SALT_NORM0 = _s64(0x94D049BB133111EB)
 _SALT_NORM1 = _s64(0x2545F4914F6CDD1D)
 _SALT_UNI = _s64(0x369DEA0F31A53F85)
 
+_J_MIX_CACHE: dict[tuple[int, torch.device], torch.Tensor] = {}
+_STEP_SALTS_CACHE: dict[torch.device, torch.Tensor] = {}
+_RNG_CACHE_MAX: int = 64
+
+
+def _mix_scalar(x: int) -> int:
+    """Pure-Python 64-bit SplitMix64 finalizer bit-identical to `_mix` on a scalar int64 (zero H2D copy)."""
+    u = (int(x) + _C1) & _MASK64
+    u = ((u ^ (u >> 30)) * _C2) & _MASK64
+    u = ((u ^ (u >> 27)) * _C3) & _MASK64
+    u = u ^ (u >> 31)
+    return u - _M64 if u >= (1 << 63) else u
+
 
 def _shr(x: torch.Tensor, k: int) -> torch.Tensor:
     """Logical right shift on signed int64 tensors (identical across CPU and CUDA)."""
@@ -45,6 +59,42 @@ def _mix(x: torch.Tensor) -> torch.Tensor:
     x = (x ^ _shr(x, 30)) * _C2
     x = (x ^ _shr(x, 27)) * _C3
     return x ^ _shr(x, 31)
+
+
+def get_j_mix(j_max: int, device: Union[str, torch.device]) -> torch.Tensor:
+    """Return cached `(1, j_max)` SplitMix64-mixed column indices on `device` (zero per-tick arange/mix)."""
+    dev = torch.device(device)
+    jm = max(int(j_max), 1)
+    if torch.compiler.is_compiling():
+        return _mix(torch.arange(jm, dtype=torch.int64, device=dev))[None, :]
+    key = (jm, dev)
+    cached = _J_MIX_CACHE.get(key)
+    if cached is None:
+        if len(_J_MIX_CACHE) >= _RNG_CACHE_MAX:
+            _J_MIX_CACHE.clear()
+        cached = _mix(torch.arange(jm, dtype=torch.int64, device=dev))[None, :]
+        _J_MIX_CACHE[key] = cached
+    return cached
+
+
+def _get_step_salts(device: torch.device) -> torch.Tensor:
+    if torch.compiler.is_compiling():
+        return torch.tensor(
+            [_s64(101) ^ _SALT_NORM0, _s64(101) ^ _SALT_NORM1, _SALT_UNI],
+            dtype=torch.int64,
+            device=device,
+        )[:, None]
+    cached = _STEP_SALTS_CACHE.get(device)
+    if cached is None:
+        if len(_STEP_SALTS_CACHE) >= _RNG_CACHE_MAX:
+            _STEP_SALTS_CACHE.clear()
+        cached = torch.tensor(
+            [_s64(101) ^ _SALT_NORM0, _s64(101) ^ _SALT_NORM1, _SALT_UNI],
+            dtype=torch.int64,
+            device=device,
+        )[:, None]
+        _STEP_SALTS_CACHE[device] = cached
+    return cached
 
 
 def expand_unit_seeds(seed: Union[int, torch.Tensor], b: int, device: Union[str, torch.device]) -> torch.Tensor:
@@ -105,13 +155,13 @@ def _hash_coords(
         k_vec = step_k.to(dev, torch.int64).reshape(-1)
         if k_vec.numel() == 1:
             k_vec = k_vec.expand(b)
-        k_mix = _mix(k_vec + _SALT_STEP)
+        k_mix: Union[int, torch.Tensor] = _mix(k_vec + _SALT_STEP)
     else:
-        k_mix = _mix(torch.tensor(_s64(int(step_k)) + _SALT_STEP, dtype=torch.int64, device=dev))
+        k_mix = _mix_scalar(_s64(int(step_k)) + _SALT_STEP)
 
     base = _mix(rk + k_mix + _s64(salt))
-    j = torch.arange(tail, dtype=torch.int64, device=dev)
-    z = _mix(base[:, None] + _mix(j[None, :]))
+    j_mix = get_j_mix(tail, dev)
+    z = _mix(base[:, None] + j_mix)
     return z.view(*shape)
 
 
@@ -176,11 +226,13 @@ def step_noise_stateless(
     dtype: torch.dtype = torch.float32,
     *,
     row_key: Optional[torch.Tensor] = None,
+    j_mix: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Generate `(z_norm, u_uni)` for one simulation step `(B, n_norm)` and `(B, n_uni)` statelessly.
 
     Bit-exact with calling `randn_stateless(..., salt=101)` and `rand_stateless(..., salt=_SALT_UNI)`
-    separately, while sharing `row_key`, `k_mix`, and `j_mix` across all 3 hash streams.
+    separately, while sharing `row_key`, pure-Python scalar `k_mix`, cached `j_mix`, and batched
+    hash streams across all 3 SplitMix64 channels (zero H2D copy, zero per-tick arange).
     """
     dev = torch.device(device)
     rk = compute_row_key(seed, batch_size, dev) if row_key is None else row_key
@@ -188,24 +240,46 @@ def step_noise_stateless(
         k_vec = step_k.to(dev, torch.int64).reshape(-1)
         if k_vec.numel() == 1:
             k_vec = k_vec.expand(batch_size)
-        k_mix = _mix(k_vec + _SALT_STEP)
+        rk_k = rk + _mix(k_vec + _SALT_STEP)
     else:
-        k_mix = _mix(torch.tensor(_s64(int(step_k)) + _SALT_STEP, dtype=torch.int64, device=dev))
-    rk_k = rk + k_mix
+        rk_k = rk + _mix_scalar(_s64(int(step_k)) + _SALT_STEP)
 
     j_max = max(int(n_norm), int(n_uni), 1)
-    j_mix = _mix(torch.arange(j_max, dtype=torch.int64, device=dev))[None, :]
-    jn = j_mix[:, :n_norm]
-    ju = j_mix[:, :n_uni]
+    jm = j_mix if (j_mix is not None and j_mix.device == dev and j_mix.shape[1] >= j_max) else get_j_mix(j_max, dev)
+    if jm.shape[1] > j_max:
+        jm = jm[:, :j_max]
 
-    b0 = _mix(rk_k + (_s64(101) ^ _SALT_NORM0))
-    b1 = _mix(rk_k + (_s64(101) ^ _SALT_NORM1))
-    bu = _mix(rk_k + _SALT_UNI)
+    salts = _get_step_salts(dev)
+    bases = _mix(rk_k[None, :] + salts)  # (3, B)
 
-    u0 = _bits_to_uniform(_mix(b0[:, None] + jn), dtype=dtype, open_interval=True)
-    u1 = _bits_to_uniform(_mix(b1[:, None] + jn), dtype=dtype, open_interval=False)
+    if n_norm > 0 and n_uni > 0 and j_max <= 2 * min(n_norm, n_uni):
+        z_all = _mix(bases[:, :, None] + jm[None, :, :])  # (3, B, j_max)
+        if dtype == torch.float32:
+            u_int = _shr(z_all, 40).to(torch.float32)
+            inv24 = 1.0 / (1 << 24)
+            u0 = (u_int[0, :, :n_norm] + 0.5) * inv24
+            u1 = u_int[1, :, :n_norm] * inv24
+            u = u_int[2, :, :n_uni] * inv24
+        elif dtype == torch.float64:
+            u_int = _shr(z_all, 11).to(torch.float64)
+            inv53 = 1.0 / (1 << 53)
+            u0 = (u_int[0, :, :n_norm] + 0.5) * inv53
+            u1 = u_int[1, :, :n_norm] * inv53
+            u = u_int[2, :, :n_uni] * inv53
+        else:
+            u0 = _bits_to_uniform(z_all[0, :, :n_norm], dtype=dtype, open_interval=True)
+            u1 = _bits_to_uniform(z_all[1, :, :n_norm], dtype=dtype, open_interval=False)
+            u = _bits_to_uniform(z_all[2, :, :n_uni], dtype=dtype, open_interval=False)
+        z = torch.sqrt(-2.0 * torch.log(u0)) * torch.cos((2.0 * math.pi) * u1)
+        return z, u
+
+    jn = jm[:, :n_norm]
+    ju = jm[:, :n_uni]
+    z01 = _mix(bases[:2, :, None] + jn[None, :, :])
+    u0 = _bits_to_uniform(z01[0], dtype=dtype, open_interval=True)
+    u1 = _bits_to_uniform(z01[1], dtype=dtype, open_interval=False)
     z = torch.sqrt(-2.0 * torch.log(u0)) * torch.cos((2.0 * math.pi) * u1)
-    u = _bits_to_uniform(_mix(bu[:, None] + ju), dtype=dtype, open_interval=False)
+    u = _bits_to_uniform(_mix(bases[2][:, None] + ju), dtype=dtype, open_interval=False)
     return z, u
 
 

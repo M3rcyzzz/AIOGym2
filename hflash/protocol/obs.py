@@ -617,7 +617,10 @@ def _sign(a: ArrayLike) -> ArrayLike:
 
 def _as_index(perm: Any, ref: ArrayLike) -> ArrayLike:
     if _is_torch(ref):
-        return _torch().as_tensor(perm, dtype=_torch().long, device=ref.device)
+        t = _torch()
+        if isinstance(perm, t.Tensor) and perm.dtype == t.long and perm.device == ref.device:
+            return perm
+        return t.as_tensor(perm, dtype=t.long, device=ref.device)
     return np.asarray(perm, dtype=np.int64)
 
 
@@ -714,6 +717,57 @@ def unpermute_action(action: ArrayLike, mv_perm: Optional[ArrayLike]) -> ArrayLi
     return out
 
 
+_OPT_CV_1D_KEYS: tuple[str, ...] = (
+    "cv_meas",
+    "cv_meas_band",
+    "cv_frame_id",
+    "cv_sample_id",
+    "cv_prev_valid",
+    "cv_last_valid_span",
+    "cv_lo_active",
+    "cv_hi_active",
+    "cv_lo_is_process_limit",
+    "cv_hi_is_process_limit",
+)
+
+_OPT_MV_1D_KEYS: tuple[str, ...] = (
+    "mv_frame_id",
+    "mv_prev_slew_nom",
+    "mv_du_cmd",
+    "mv_du_cmd_valid",
+    "mv_du_real",
+    "mv_du_real_valid",
+    "mv_achieved",
+    "mv_prev_achieved",
+    "mv_sat",
+    "mv_confirmed",
+    "mv_ach_known",
+    "mv_prev_ach_known",
+    "mv_lim_conflict",
+    "mv_write_auth",
+    "mv_write_window_open",
+    "mv_issue_eligible",
+    "mv_pending_count",
+    "mv_pending_timed_out",
+    "mv_ach_same_dim",
+    "mv_sp_readback",
+    "mv_sp_readback_known",
+    "mv_prev_sp_readback",
+    "mv_prev_sp_readback_known",
+    "mv_write_point_pos",
+    "mv_write_point_prev_pos",
+    "mv_write_point_lo",
+    "mv_write_point_hi",
+    "mv_write_point_slew",
+    "mv_write_point_slew_nom",
+    "mv_write_point_achieved",
+    "mv_write_point_prev_achieved",
+    "mv_write_point_sp_readback",
+    "mv_write_point_prior_known",
+    "wiring_role_id",
+)
+
+
 def apply_permutation(
     obs: Obs,
     row_perm: Optional[ArrayLike] = None,
@@ -726,7 +780,18 @@ def apply_permutation(
         if _is_torch(ref):
             t = _torch()
             ridx = _as_index(row_perm, ref)
-            stacked = t.stack([out[k] for k in _CV_1D_KEYS], dim=-2)
+            ref_shape = ref.shape
+            ref_dtype = ref.dtype
+            batch_keys: list[str] = list(_CV_1D_KEYS)
+            extra_keys: list[str] = []
+            for opt_ck in _OPT_CV_1D_KEYS:
+                val = out.get(opt_ck)
+                if val is not None:
+                    if isinstance(val, t.Tensor) and val.dtype == ref_dtype and val.shape == ref_shape:
+                        batch_keys.append(opt_ck)
+                    else:
+                        extra_keys.append(opt_ck)
+            stacked = t.stack([out[k] for k in batch_keys], dim=-2)
             if ridx.ndim == 1:
                 gathered = stacked.index_select(-1, ridx)
             else:
@@ -734,25 +799,16 @@ def apply_permutation(
                     ridx = ridx.unsqueeze(0)
                 ridx_e = ridx.unsqueeze(-2).expand(*stacked.shape[:-1], ridx.shape[-1])
                 gathered = t.gather(stacked, -1, ridx_e)
-            for i, k in enumerate(_CV_1D_KEYS):
-                out[k] = gathered[..., i, :]
+            for k, v in zip(batch_keys, gathered.unbind(dim=-2)):
+                out[k] = v
+            for opt_ck in extra_keys:
+                out[opt_ck] = _gather_last(out[opt_ck], ridx)
         else:
             for k in _CV_1D_KEYS:
                 out[k] = _gather_last(out[k], row_perm)
-        for opt_ck in (
-            "cv_meas",
-            "cv_meas_band",
-            "cv_frame_id",
-            "cv_sample_id",
-            "cv_prev_valid",
-            "cv_last_valid_span",
-            "cv_lo_active",
-            "cv_hi_active",
-            "cv_lo_is_process_limit",
-            "cv_hi_is_process_limit",
-        ):
-            if opt_ck in out and out[opt_ck] is not None:
-                out[opt_ck] = _gather_last(out[opt_ck], row_perm)
+            for opt_ck in _OPT_CV_1D_KEYS:
+                if opt_ck in out and out[opt_ck] is not None:
+                    out[opt_ck] = _gather_last(out[opt_ck], row_perm)
         for opt_sk in ("cv_sched_delta", "cv_sched_tau_s", "cv_sched_valid"):
             if opt_sk in out and out[opt_sk] is not None:
                 out[opt_sk] = _gather_2d(out[opt_sk], row_perm, None)
@@ -761,7 +817,18 @@ def apply_permutation(
         if _is_torch(ref):
             t = _torch()
             midx = _as_index(mv_perm, ref)
-            stacked = t.stack([out[k] for k in _MV_1D_KEYS], dim=-2)
+            ref_shape = ref.shape
+            ref_dtype = ref.dtype
+            batch_keys_m: list[str] = list(_MV_1D_KEYS)
+            extra_keys_m: list[str] = []
+            for opt_k in _OPT_MV_1D_KEYS:
+                val = out.get(opt_k)
+                if val is not None:
+                    if isinstance(val, t.Tensor) and val.dtype == ref_dtype and val.shape == ref_shape:
+                        batch_keys_m.append(opt_k)
+                    else:
+                        extra_keys_m.append(opt_k)
+            stacked = t.stack([out[k] for k in batch_keys_m], dim=-2)
             if midx.ndim == 1:
                 gathered = stacked.index_select(-1, midx)
             else:
@@ -769,49 +836,16 @@ def apply_permutation(
                     midx = midx.unsqueeze(0)
                 midx_e = midx.unsqueeze(-2).expand(*stacked.shape[:-1], midx.shape[-1])
                 gathered = t.gather(stacked, -1, midx_e)
-            for i, k in enumerate(_MV_1D_KEYS):
-                out[k] = gathered[..., i, :]
+            for k, v in zip(batch_keys_m, gathered.unbind(dim=-2)):
+                out[k] = v
+            for opt_k in extra_keys_m:
+                out[opt_k] = _gather_last(out[opt_k], midx)
         else:
             for k in _MV_1D_KEYS:
                 out[k] = _gather_last(out[k], mv_perm)
-        for opt_k in (
-            "mv_frame_id",
-            "mv_prev_slew_nom",
-            "mv_du_cmd",
-            "mv_du_cmd_valid",
-            "mv_du_real",
-            "mv_du_real_valid",
-            "mv_achieved",
-            "mv_prev_achieved",
-            "mv_sat",
-            "mv_confirmed",
-            "mv_ach_known",
-            "mv_prev_ach_known",
-            "mv_lim_conflict",
-            "mv_write_auth",
-            "mv_write_window_open",
-            "mv_issue_eligible",
-            "mv_pending_count",
-            "mv_pending_timed_out",
-            "mv_ach_same_dim",
-            "mv_sp_readback",
-            "mv_sp_readback_known",
-            "mv_prev_sp_readback",
-            "mv_prev_sp_readback_known",
-            "mv_write_point_pos",
-            "mv_write_point_prev_pos",
-            "mv_write_point_lo",
-            "mv_write_point_hi",
-            "mv_write_point_slew",
-            "mv_write_point_slew_nom",
-            "mv_write_point_achieved",
-            "mv_write_point_prev_achieved",
-            "mv_write_point_sp_readback",
-            "mv_write_point_prior_known",
-            "wiring_role_id",
-        ):
-            if opt_k in out and out[opt_k] is not None:
-                out[opt_k] = _gather_last(out[opt_k], mv_perm)
+            for opt_k in _OPT_MV_1D_KEYS:
+                if opt_k in out and out[opt_k] is not None:
+                    out[opt_k] = _gather_last(out[opt_k], mv_perm)
     if row_perm is not None or mv_perm is not None:
         out["pairing"] = _gather_2d(out["pairing"], row_perm, mv_perm)
         if "pair_sign" in out and out["pair_sign"] is not None:
@@ -829,6 +863,20 @@ def apply_unpaired(obs: Obs) -> Obs:
     return out  # type: ignore[return-value]
 
 
+_SM_M64: int = 1 << 64
+
+
+def _sm_s64(v: int) -> int:
+    v = int(v) % _SM_M64
+    return v - _SM_M64 if v >= (1 << 63) else v
+
+
+_SM_C1: int = _sm_s64(0x9E3779B97F4A7C15)
+_SM_C2: int = _sm_s64(0xBF58476D1CE4E5B9)
+_SM_C3: int = _sm_s64(0x94D049BB133111EB)
+_SM_MASK63: int = (1 << 63) - 1
+
+
 def stamp_coord_frame_ids(
     scale_or_span: ArrayLike,
     origin: Optional[ArrayLike] = None,
@@ -839,14 +887,37 @@ def stamp_coord_frame_ids(
 
     Produces a stable, process-independent 63-bit non-negative int64 fingerprint per channel so downstream
     consumers can detect co-scaled normalized limit/slew changes even when normalized tensors stay identical.
-    Works transparently with both NumPy arrays and PyTorch tensors (zero hard torch dependency).
+    Works transparently with both NumPy arrays and PyTorch tensors (zero hard torch dependency, zero CUDA sync).
     """
     is_t = _is_torch(scale_or_span)
-    dev = scale_or_span.device if is_t else None
-    s_np = np.asarray(
-        scale_or_span.detach().cpu().numpy() if is_t else scale_or_span,
-        dtype=np.float64,
-    )
+    if is_t:
+        t = _torch()
+        dev = scale_or_span.device
+        s64 = scale_or_span.detach().to(dtype=t.float64)
+        s_can = t.where(s64 == 0.0, 0.0, s64)
+        s_can = t.where(t.isnan(s_can), float("nan"), s_can)
+        s_bits = s_can.contiguous().view(t.int64)
+        if origin is not None:
+            o64 = (
+                origin.detach().to(device=dev, dtype=t.float64)
+                if _is_torch(origin)
+                else t.as_tensor(origin, device=dev, dtype=t.float64)
+            )
+            o64 = o64.expand_as(s64)
+            o_can = t.where(o64 == 0.0, 0.0, o64)
+            o_can = t.where(t.isnan(o_can), float("nan"), o_can)
+            o_bits = o_can.contiguous().view(t.int64)
+            h = s_bits ^ (o_bits * _SM_C1 + _SM_C2)
+        else:
+            h = s_bits ^ _SM_C2
+        uv_term = _sm_s64((int(unit_version) & 0xFFFFFFFFFFFFFFFF) * 0x94D049BB133111EB)
+        h = h ^ uv_term
+        h = (h ^ ((h >> 30) & ((1 << 34) - 1))) * _SM_C2
+        h = (h ^ ((h >> 27) & ((1 << 37) - 1))) * _SM_C3
+        h = h ^ ((h >> 31) & ((1 << 33) - 1))
+        return h & _SM_MASK63
+
+    s_np = np.asarray(scale_or_span, dtype=np.float64)
     # Canonicalize -0.0 -> +0.0 and NaNs to a single canonical bit pattern
     s_can = np.where(s_np == 0.0, 0.0, s_np)
     s_can = np.where(np.isnan(s_can), np.nan, s_can)
@@ -874,11 +945,7 @@ def stamp_coord_frame_ids(
     h = (h ^ (h >> np.uint64(27))) * c3
     h = h ^ (h >> np.uint64(31))
     # Map to 63-bit non-negative int64 (matches docstring; full 64-bit IDs are compared losslessly downstream)
-    fid_np = (h & np.uint64(0x7FFFFFFFFFFFFFFF)).astype(np.int64)
-    if is_t:
-        t = _torch()
-        return t.as_tensor(fid_np, device=dev, dtype=t.long)
-    return fid_np
+    return (h & np.uint64(0x7FFFFFFFFFFFFFFF)).astype(np.int64)
 
 
 def build_obs(
@@ -935,7 +1002,177 @@ def build_obs(
     if units not in ("normalized", "physical"):
         raise ValueError(f"units must be 'normalized' or 'physical', got {units!r}")
 
-    if not _is_torch(y):
+    is_torch_y = _is_torch(y)
+    if is_torch_y:
+        t = _torch()
+        _can_fast_torch = (
+            isinstance(u, t.Tensor)
+            and isinstance(dt, t.Tensor)
+            and isinstance(prev_y, t.Tensor)
+            and isinstance(target, t.Tensor)
+            and isinstance(prev_target, t.Tensor)
+            and isinstance(lo, t.Tensor)
+            and isinstance(hi, t.Tensor)
+            and isinstance(scale, t.Tensor)
+            and isinstance(cv_mask, t.Tensor)
+            and isinstance(cv_is_tracked, t.Tensor)
+            and isinstance(cv_is_zone, t.Tensor)
+            and isinstance(cv_is_dv, t.Tensor)
+            and isinstance(cv_known, t.Tensor)
+            and isinstance(cv_age, t.Tensor)
+            and isinstance(cv_priority, t.Tensor)
+            and isinstance(prev_u, t.Tensor)
+            and isinstance(u_lo, t.Tensor)
+            and isinstance(u_hi, t.Tensor)
+            and isinstance(slew, t.Tensor)
+            and isinstance(mv_mask, t.Tensor)
+            and isinstance(pairing, t.Tensor)
+            and isinstance(gain_sign, t.Tensor)
+            and (tol is None or (isinstance(tol, t.Tensor) and tol.dtype == y.dtype and tol.shape == y.shape))
+            and (cv_zone_weight is None or (isinstance(cv_zone_weight, t.Tensor) and cv_zone_weight.dtype == y.dtype and cv_zone_weight.shape == y.shape))
+            and (mv_achieved is None or (isinstance(mv_achieved, t.Tensor) and mv_achieved.dtype == u.dtype and mv_achieved.shape == u.shape))
+            and (mv_prev_achieved is None or (isinstance(mv_prev_achieved, t.Tensor) and mv_prev_achieved.dtype == u.dtype and mv_prev_achieved.shape == u.shape))
+            and y.dtype == prev_y.dtype == target.dtype == prev_target.dtype == lo.dtype == hi.dtype == scale.dtype == cv_mask.dtype
+            and y.shape == prev_y.shape == target.shape == prev_target.shape == lo.shape == hi.shape == scale.shape == cv_mask.shape
+            and cv_is_tracked.dtype == cv_is_zone.dtype == cv_is_dv.dtype == cv_age.dtype == cv_priority.dtype == y.dtype
+            and cv_is_tracked.shape == cv_is_zone.shape == cv_is_dv.shape == cv_age.shape == cv_priority.shape == y.shape
+            and u.dtype == prev_u.dtype == u_lo.dtype == u_hi.dtype == slew.dtype == mv_mask.dtype
+            and u.shape == prev_u.shape == u_lo.shape == u_hi.shape == slew.shape == mv_mask.shape
+        )
+    else:
+        _can_fast_torch = False
+    if _can_fast_torch:
+        dt_y = y.dtype
+        dt_u = u.dtype
+        known_bool = cv_known > 0
+        safe_scale = scale.clamp_min(1e-12)
+        safe_tol = safe_scale if tol is None else tol.clamp_min(1e-12)
+        width = (u_hi - u_lo).clamp_min(0.0)
+        floor = (slew / 64.0).clamp_min(1e-9)
+        span = t.where(width >= floor, width, floor)
+        radius = width / span
+        eff_slew = t.minimum(slew, width)
+
+        if units == "normalized":
+            cv5 = (t.stack((y, prev_y, prev_target, lo, hi), dim=0) - target) / safe_scale
+            cv_value, cv_prev = (t.where(known_bool, cv5[:2], 0.0) * cv_mask).unbind(0)
+            cv_prev_target, cv_lo, cv_hi = (cv5[2:] * cv_mask).unbind(0)
+            cv_target = y.new_zeros(y.shape)
+            cv_band = cv_mask if row_perm is not None else cv_mask.clone()
+            cv_tol = (safe_tol / safe_scale) * cv_mask
+            cv_is_tracked_m, cv_is_zone_m, cv_is_dv_m, age_out, cv_priority_m = (
+                t.stack((cv_is_tracked, cv_is_zone, cv_is_dv, cv_age, cv_priority), dim=0) * cv_mask
+            ).unbind(0)
+            same_ach = (mv_achieved is u) and (mv_prev_achieved is prev_u)
+            if mv_achieved is not None and mv_prev_achieved is not None and not same_ach:
+                mv4 = (2.0 * (t.stack((u, prev_u, mv_achieved, mv_prev_achieved), dim=0) - u_lo) / span - radius) * mv_mask
+                mv_pos, mv_prev_pos, mv_ach_out, mv_prev_ach_out = mv4.unbind(0)
+            else:
+                mv2 = (2.0 * (t.stack((u, prev_u), dim=0) - u_lo) / span - radius) * mv_mask
+                mv_pos, mv_prev_pos = mv2.unbind(0)
+                if mv_achieved is None:
+                    mv_ach_out = None
+                elif mv_achieved is u:
+                    mv_ach_out = mv_pos
+                else:
+                    mv_ach_out = (2.0 * (mv_achieved - u_lo) / span - radius) * mv_mask
+                if mv_prev_achieved is None:
+                    mv_prev_ach_out = None
+                elif mv_prev_achieved is prev_u:
+                    mv_prev_ach_out = mv_prev_pos
+                else:
+                    mv_prev_ach_out = (2.0 * (mv_prev_achieved - u_lo) / span - radius) * mv_mask
+            mv_hi = radius * mv_mask
+            mv_lo = -mv_hi
+            mv_slew, mv_slew_nom = ((2.0 * t.stack((eff_slew, slew), dim=0) / span) * mv_mask).unbind(0)
+        else:
+            cv_value, cv_prev = (t.where(known_bool, t.stack((y, prev_y), dim=0), 0.0) * cv_mask).unbind(0)
+            dt_ndim = dt.ndim
+            dt_b = dt.reshape(*dt.shape, *((1,) * (y.ndim - dt_ndim))) if (0 < dt_ndim < y.ndim) else dt
+            cv_target, cv_prev_target, cv_lo, cv_hi, cv_band, cv_tol, cv_is_tracked_m, cv_is_zone_m, cv_is_dv_m, cv_priority_m = (
+                t.stack((target, prev_target, lo, hi, scale, safe_tol, cv_is_tracked, cv_is_zone, cv_is_dv, cv_priority), dim=0) * cv_mask
+            ).unbind(0)
+            age_out = (cv_age * dt_b) * cv_mask
+            mv_pos, mv_prev_pos, mv_lo, mv_hi, mv_slew, mv_slew_nom = (
+                t.stack((u, prev_u, u_lo, u_hi, eff_slew, slew), dim=0) * mv_mask
+            ).unbind(0)
+            mv_ach_out = None if mv_achieved is None else (mv_pos if mv_achieved is u else (mv_achieved * mv_mask))
+            mv_prev_ach_out = None if mv_prev_achieved is None else (mv_prev_pos if mv_prev_achieved is prev_u else (mv_prev_achieved * mv_mask))
+
+        not_dv = (1.0 - cv_is_dv).clamp_min(0.0)
+        raw_zone_w = cv_priority if cv_zone_weight is None else cv_zone_weight
+        cv_zone_weight_out = raw_zone_w.clamp_min(0.0) * cv_is_zone * not_dv * cv_mask
+
+        obs: Obs = {
+            "cv_value": cv_value,
+            "cv_prev": cv_prev,
+            "cv_target": cv_target,
+            "cv_prev_target": cv_prev_target,
+            "cv_lo": cv_lo,
+            "cv_hi": cv_hi,
+            "cv_band": cv_band,
+            "cv_tol": cv_tol,
+            "cv_mask": cv_mask,
+            "cv_is_tracked": cv_is_tracked_m,
+            "cv_is_zone": cv_is_zone_m,
+            "cv_is_dv": cv_is_dv_m,
+            "cv_known": known_bool.to(dt_y) * cv_mask,
+            "cv_age": age_out,
+            "cv_priority": cv_priority_m,
+            "cv_zone_weight": cv_zone_weight_out,
+            "mv_pos": mv_pos,
+            "mv_prev_pos": mv_prev_pos,
+            "mv_lo": mv_lo,
+            "mv_hi": mv_hi,
+            "mv_slew": mv_slew,
+            "mv_slew_nom": mv_slew_nom,
+            "mv_mask": mv_mask,
+            "pairing": pairing * cv_mask[..., :, None] * mv_mask[..., None, :],
+            "gain_sign": gain_sign.sign() * mv_mask,
+            "dt": dt.clone(),
+        }
+        if cv_lo_active is not None:
+            obs["cv_lo_active"] = (cv_lo_active > 0.5).to(dt_y) * cv_mask
+        if cv_hi_active is not None:
+            obs["cv_hi_active"] = (cv_hi_active > 0.5).to(dt_y) * cv_mask
+        if cv_lo_is_process_limit is not None:
+            obs["cv_lo_is_process_limit"] = ((cv_lo_is_process_limit > 0.5) & (cv_mask > 0.5)).to(dt_y)
+        if cv_hi_is_process_limit is not None:
+            obs["cv_hi_is_process_limit"] = ((cv_hi_is_process_limit > 0.5) & (cv_mask > 0.5)).to(dt_y)
+        if mv_ach_out is not None:
+            obs["mv_achieved"] = mv_ach_out
+        if mv_prev_ach_out is not None:
+            obs["mv_prev_achieved"] = mv_prev_ach_out
+        if mv_sat is not None:
+            obs["mv_sat"] = mv_sat.sign() * mv_mask
+        if mv_confirmed is not None:
+            obs["mv_confirmed"] = (mv_confirmed > 0.5).to(dt_u) * mv_mask
+        if mv_ach_known is not None:
+            obs["mv_ach_known"] = (mv_ach_known > 0.5).to(dt_u) * mv_mask
+        if mv_prev_ach_known is not None:
+            obs["mv_prev_ach_known"] = (mv_prev_ach_known > 0.5).to(dt_u) * mv_mask
+        if mv_lim_conflict is not None:
+            obs["mv_lim_conflict"] = (mv_lim_conflict > 0.5).to(dt_u) * mv_mask
+
+        if cv_frame_id is not None:
+            obs["cv_frame_id"] = cv_frame_id.to(dtype=t.long)
+        elif stamp_frame_ids:
+            uv_cv = int(unit_version) * 2 + (1 if units == "normalized" else 0)
+            obs["cv_frame_id"] = stamp_coord_frame_ids(safe_scale, None, unit_version=uv_cv)
+
+        if mv_frame_id is not None:
+            obs["mv_frame_id"] = mv_frame_id.to(dtype=t.long)
+        elif stamp_frame_ids:
+            uv_mv = int(unit_version) * 2 + (1 if units == "normalized" else 0)
+            obs["mv_frame_id"] = stamp_coord_frame_ids(span, u_lo, unit_version=uv_mv)
+
+        if unpaired:
+            obs = apply_unpaired(obs)
+        if row_perm is not None or mv_perm is not None:
+            obs = apply_permutation(obs, row_perm=row_perm, mv_perm=mv_perm)
+        return obs
+
+    if not is_torch_y:
         y_arr = np.asarray(y)
         f = np.float64 if y_arr.dtype == np.float64 else np.float32
         y = np.asarray(y_arr, dtype=f)
