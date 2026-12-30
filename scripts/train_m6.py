@@ -18,7 +18,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from aio.m4.dev_diag_720 import DEFAULT_SUITE_ORDER as DEV_DIAG_SUITE_ORDER, DEV_DIAG_SUITES
-from aio.m6.model import M6_SIZES
+from aio.m6.model import M6_SIZES, VALID_EDGE_PIPE_MODES
 from aio.m6.trainer import M6TrainConfig, M6Trainer, parse_handover_prior_mix
 
 
@@ -75,6 +75,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--compact-ms", action=argparse.BooleanOptionalAction, default=True,
         help="Enable PR #756 zero-sync compact Ms=M fast-path on known-sign batches/episodes",
+    )
+    ap.add_argument(
+        "--use-latent-coord-v2", action=argparse.BooleanOptionalAction, default=False,
+        help="Enable M.6.4 zero-init warm-startable latent coordination v2 (CascadedMSVelocityEMA, TwoHopSharedNeighborBias, MidEdgeRefiner, TwoIterLatentReadout)",
+    )
+    ap.add_argument(
+        "--edge-pipe-mode", type=str, default="gapless", choices=VALID_EDGE_PIPE_MODES,
+        help="Edge memory / in-flight pipe architecture ('gapless' default, 'bicausal_bridge' zero-init warm-start residual, or 'bicausal' clean-slate BiCausalNormEdgePipe)",
     )
     ap.add_argument("--out", "--out-dir", dest="out_dir", type=str, default="runs/m6")
     ap.add_argument("--seed", type=int, default=6001)
@@ -262,6 +270,7 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
     return M6TrainConfig(
         size=str(_pick(args.size, "flagship", "flagship", flagship=fl)), selective_graph=bool(args.selective_graph),
         obs_version=str(args.obs_version), action_space=str(args.action_space), edge_gate_mode=str(args.edge_gate_mode),  # type: ignore[arg-type]
+        use_latent_coord_v2=bool(args.use_latent_coord_v2), edge_pipe_mode=str(args.edge_pipe_mode),  # type: ignore[arg-type]
         out_dir=str(args.out_dir), seed=int(args.seed),
         device=str(args.device), bf16=bool(_pick(args.bf16, True, True, flagship=fl)), compile_model=bool(args.compile_model),
         grad_ckpt=grad_ckpt_eff, grad_ckpt_min_nodes=int(args.grad_ckpt_min_nodes),
