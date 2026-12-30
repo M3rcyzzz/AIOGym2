@@ -82,6 +82,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--phase1-p-stu-max", type=float, default=0.60)
     ap.add_argument("--phase1-p-stu-ramp", type=int, default=70)
     ap.add_argument("--phase1-quiet-weight", type=float, default=1.5)
+    ap.add_argument(
+        "--phase1-dual-rollout", action=argparse.BooleanOptionalAction, default=False,
+        help="Enable outcome-verified closed-loop dual-rollout winner-guided Phase 1 training",
+    )
+    ap.add_argument("--phase1-dual-w-min", type=float, default=0.15)
+    ap.add_argument("--phase1-dual-w-max", type=float, default=3.0)
+    ap.add_argument("--phase1-dual-self-anchor", type=float, default=0.15)
+    ap.add_argument("--phase1-dual-dagger-mult", type=float, default=0.50)
     ap.add_argument("--rma-align-coef", type=float, default=0.0)
     ap.add_argument("--phase1-iters", type=int, default=None)
     ap.add_argument("--phase1-lr", type=float, default=None)
@@ -220,6 +228,11 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         phase1_p_stu_max=float(args.phase1_p_stu_max),
         phase1_p_stu_ramp=int(args.phase1_p_stu_ramp),
         phase1_quiet_weight=float(args.phase1_quiet_weight),
+        phase1_dual_rollout=bool(args.phase1_dual_rollout),
+        phase1_dual_w_min=float(args.phase1_dual_w_min),
+        phase1_dual_w_max=float(args.phase1_dual_w_max),
+        phase1_dual_self_anchor=float(args.phase1_dual_self_anchor),
+        phase1_dual_dagger_mult=float(args.phase1_dual_dagger_mult),
         rma_align_coef=float(args.rma_align_coef),
         phase1_iters=int(_pick(args.phase1_iters, 500, 500, flagship=fl)),
         phase1_lr=float(_pick(args.phase1_lr, 1.5e-4, 1.5e-4, flagship=fl)),
