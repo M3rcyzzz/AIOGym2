@@ -696,7 +696,7 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
 
     # Current public baseline remains AIO M.2.30M.OmniPlan, active flagship is AIO M.6.2.250M.ZeroKnob,
     # official benchmark is 11-track AIOGym Bench v2, and bilingual checks pass
-    assert notes["as_of"] == "2026-12-30T06:18+08:00"
+    assert notes["as_of"] == "2026-12-30T14:20+08:00"
     assert len(notes["timeline"]) == 5
     assert "AIO M.2.30M.OmniPlan" in notes["status"]["pill"]
     assert "AIO M.6.2.250M.ZeroKnob" in notes["status"]["pill"]
@@ -704,15 +704,15 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
     assert "AIO M.2.30M.OmniPlan" in notes["sim_rl"]["title"]
     assert "AIO M.6.2.250M.ZeroKnob" in notes["sim_rl"]["title"]
     assert "+50.49" in notes["sim_rl"]["title"]
-    assert notes["timeline"][0]["date"] == "2026-12-30 06:18"
+    assert notes["timeline"][0]["date"] == "2026-12-30 14:20"
     for field in (notes["timeline"][0]["text"], notes["timeline"][0]["text_zh"]):
         for expected in (
             "AIO M.6.2.250M.ZeroKnob", "AIO M.2.30M.OmniPlan",
-            "41.86", "40.24", "39.84", "30.57", "33.35", "43.78", "46.17", "50.49", "42.06", "47.05",
-            "97.62%", "100.0%", "30.73", "37.43", "68.1%", "35.47", "67.8%",
-            "87.44", "9.50", "83.57", "73.70", "68.20", "48.66", "82.06", "99.4%–99.8%",
-            "36.36", "31.76", "9.33", "350",
-            "2.52", "7.33", "5.96", "10.77", "53.01", "57.82",
+            "50.49", "52.78", "57.77",
+            "73.70", "32.87", "83.57", "87.44", "0.005%", "0.009%", "70.7%",
+            "350", "60.92", "100.0%", "+4.69", "24.13", "23.96", "60.86", "70.27",
+            "40.37", "41.65", "0.70–0.85×",
+            "2.52", "7.33", "53.01", "57.82",
         ):
             assert expected in field
     assert notes["timeline"][1]["date"] == "2026-12-28 13:40"
@@ -725,6 +725,10 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
             "80.0%", "47.53", "96.90", "100.0%",
         ):
             assert expected in field
+    hit_m62_dual = label_hit("m62_flagship250m_clean_zeroknob_wcl3b_dual_s6208", labels)
+    assert hit_m62_dual is not None and hit_m62_dual.get("show") is True
+    assert hit_m62_dual["en"] == "AIO M.6.2.250M.ZeroKnob (250M, dual-rollout)"
+    assert hit_m62_dual["zh"] == "AIO M.6.2.250M.ZeroKnob（2.5 亿参数 · 双轨闭环分歧训练）"
     hit_m62_pr = label_hit("m62_flagship250m_clean_zeroknob_wcl3b_pairrec_s6207", labels)
     assert hit_m62_pr is not None and hit_m62_pr.get("show") is True
     assert hit_m62_pr["en"] == "AIO M.6.2.250M.ZeroKnob (250M, paired recovery)"
@@ -804,7 +808,7 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
 
     # Rebuilt progress.json passes strict RFC-8259 JSON, bilingual checks, and freshness with zero errors
     progress = sp.build(remote={"runs": {}})
-    assert progress["notes_as_of"] == "2026-12-30T06:18+08:00"
+    assert progress["notes_as_of"] == "2026-12-30T14:20+08:00"
     assert not [p for p in progress["freshness"]["problems"] if p["level"] == "error"]
     assert site_i18n.missing_zh(progress, "progress.json") == []
     json.dumps(progress, ensure_ascii=False, allow_nan=False)
@@ -891,9 +895,10 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
             "wired_linear", "M6AuxPhysicsHeads", "aux_coef", "hp=0", "hp=1",
             "dual-orientation blind slots", "15-bin gapless",
             "The active 21M", "当前在训的 21M", "synth-12x5",
-            "s6201", "s6202", "s6203", "s6204", "s6205", "s6206", "s6207", "p1cont", "wcl3b", "pairrec",
+            "s6201", "s6202", "s6203", "s6204", "s6205", "s6206", "s6207", "s6208", "p1cont", "wcl3b", "pairrec",
             "m62_flagship", "omni_wcl", "whole_unit", "tanh_cap", "paired_recovery", "TaSIL",
             "dev-wired-normal", "mean_loss", "in_band", "RLOO", "RECAP",
+            "am_denom", "dual_pub_flip", "dual_pub_flip_rate",
         ):
             assert forbidden not in text, f"Internal tag {forbidden!r} leaked into {label_scope}"
         # Allow the official public benchmark name "Bench v2", while forbidding any standalone internal v1..v6 or 2a/3b tags
