@@ -14,6 +14,42 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 EXPORT_SCRIPT = REPO_ROOT / "scripts" / "export_hflash.py"
 
 
+def _assert_ci_workflow_hardened(ci_text: str) -> None:
+    """Guard against OpenMP spin-wait CPU starvation and unbounded serial CI runs on hosted runners."""
+    for needle in (
+        'OMP_NUM_THREADS: "1"',
+        'MKL_NUM_THREADS: "1"',
+        'OPENBLAS_NUM_THREADS: "1"',
+        'NUMEXPR_NUM_THREADS: "1"',
+        'VECLIB_MAXIMUM_THREADS: "1"',
+        'OMP_WAIT_POLICY: "PASSIVE"',
+        "timeout-minutes:",
+        "pytest-xdist",
+        "--dist worksteal",
+        "--durations=25",
+    ):
+        assert needle in ci_text, f"Exported Hflash CI workflow missing required setting: {needle!r}"
+    bad_word = "a" + "p" + "c"
+    assert re.search(bad_word, ci_text, re.IGNORECASE) is None, "Forbidden acronym leaked into Hflash CI workflow"
+
+
+def test_hflash_ci_workflow_prevents_omp_starvation():
+    """Verify standalone Hflash CI pins single-threaded BLAS/OpenMP and bounded xdist parallelism."""
+    if EXPORT_SCRIPT.exists():
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("_export_hflash_check", EXPORT_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        ci_text = str(mod.STANDALONE_CI)
+    else:
+        ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+        assert ci_path.exists(), f"Missing standalone CI workflow: {ci_path}"
+        ci_text = ci_path.read_text(encoding="utf-8")
+    _assert_ci_workflow_hardened(ci_text)
+
+
 def test_standalone_export_wheel_and_isolated_conform(tmp_path: pathlib.Path):
     if not EXPORT_SCRIPT.exists():
         pytest.skip("Running inside already-exported standalone Hflash repository")
@@ -79,6 +115,7 @@ def test_standalone_export_wheel_and_isolated_conform(tmp_path: pathlib.Path):
         assert re.search(r"(?:^|[^A-Za-z0-9_])aio(?:/|\.)", txt, re.IGNORECASE) is None, (
             f"Monorepo path/module leaked into exported {rel}"
         )
+    _assert_ci_workflow_hardened((export_dir / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
     assert "hflash/plants/contrib_suite/gaslib.py" in (export_dir / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
     assert not (export_dir / "hflash" / "plants" / "modern_suite" / "CITATIONS_MODERN.bib").exists()
 

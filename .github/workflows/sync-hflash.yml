@@ -26,9 +26,18 @@ concurrency:
   group: sync-hflash
   cancel-in-progress: false
 
+env:
+  OMP_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+  OPENBLAS_NUM_THREADS: "1"
+  NUMEXPR_NUM_THREADS: "1"
+  VECLIB_MAXIMUM_THREADS: "1"
+  OMP_WAIT_POLICY: "PASSIVE"
+
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     if: github.repository == 'M3rcyzzz/AIOGym2' && github.ref == 'refs/heads/main'
     steps:
       - name: Checkout AIOGym2
