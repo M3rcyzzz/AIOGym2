@@ -55,9 +55,15 @@ from aio.m4.control_v1 import (
     format_iso8601,
     parse_iso8601,
 )
-from aio.m6.controller import AIOM6ControlV1Session, M6_ADAPTER_VERSION
+from aio.m6.controller import (
+    AIOM6ControlV1Session,
+    M6_ADAPTER_VERSION,
+    is_m7_deep_checkpoint_payload,
+    load_m6_or_m7_deep_checkpoint,
+)
 from aio.m6.model import M6_ARCH_VERSION, load_deploy_checkpoint
 from aio.m7.controller import AIOM7ControlV1Session, M7_ADAPTER_VERSION
+from aio.m7.deep_policy import M7_DEEP_ARCH_VERSION
 from aio.m7.model import M7_ARCH_VERSION, load_m7_checkpoint
 
 AUDIT_TOOL_VERSION: str = "aio.audit.real_plant_replay/1.0"
@@ -139,7 +145,7 @@ class LoadedCheckpoint:
 
     label: str
     path: str
-    family: Literal["m6", "m7"]
+    family: Literal["m6", "m7", "m7_deep"]
     arch: str
     model_name: str
     params: int
@@ -232,7 +238,7 @@ def load_control_v1_checkpoint(
     device: Union[str, torch.device] = "cpu",
     label: Optional[str] = None,
 ) -> LoadedCheckpoint:
-    """Load an `M6Policy` or `M7Policy` deploy checkpoint cleanly with strict deploy-boundary checks."""
+    """Load an `M6Policy`, `M7DeepPolicy`, or `M7Policy` deploy checkpoint cleanly with strict deploy-boundary checks."""
     ckpt_path = Path(path).expanduser().resolve()
     if not ckpt_path.is_file():
         raise FileNotFoundError(f"Deploy checkpoint not found: {ckpt_path}")
@@ -254,6 +260,19 @@ def load_control_v1_checkpoint(
             policy=pol,
             meta=meta,
         )
+    if is_m7_deep_checkpoint_payload(raw):
+        pol, meta = load_m6_or_m7_deep_checkpoint(ckpt_path, device=device, weights_only=True)
+        return LoadedCheckpoint(
+            label=lbl,
+            path=str(ckpt_path),
+            family="m7_deep",
+            arch=str(meta["arch"]),
+            model_name=str(meta["model_name"]),
+            params=int(meta["params"]),
+            checkpoint_step=meta.get("checkpoint_step"),
+            policy=pol,
+            meta=meta,
+        )
     if arch == M6_ARCH_VERSION or (not arch and "config" in raw and "state_dict" in raw):
         pol, meta = load_deploy_checkpoint(ckpt_path, device=device)
         return LoadedCheckpoint(
@@ -268,8 +287,8 @@ def load_control_v1_checkpoint(
             meta=meta,
         )
     raise ValueError(
-        f"Unsupported checkpoint arch={arch!r} at {ckpt_path}; expected M.6 ({M6_ARCH_VERSION!r}) "
-        f"or M.7 ({M7_ARCH_VERSION!r}) deploy checkpoint"
+        f"Unsupported checkpoint arch={arch!r} at {ckpt_path}; expected M.6 ({M6_ARCH_VERSION!r}), "
+        f"M.7 ({M7_ARCH_VERSION!r}), or M.7-Deep ({M7_DEEP_ARCH_VERSION!r} / 'm7_deep') deploy checkpoint"
     )
 
 
@@ -281,7 +300,7 @@ def build_control_v1_session(
     decision_mode: str = "shadow",
 ) -> Union[AIOM6ControlV1Session, AIOM7ControlV1Session]:
     """Instantiate an isolated `AIOM6ControlV1Session` or `AIOM7ControlV1Session`."""
-    if loaded.family == "m6":
+    if loaded.family in ("m6", "m7_deep"):
         return AIOM6ControlV1Session(
             point_table,
             policy=loaded.policy,
@@ -1395,8 +1414,12 @@ def _validate_decision_schema_and_bounds(
             schema_errs.append(f"missing_key:{req_k}")
     if dec.get("interface_version") != INTERFACE_VERSION:
         schema_errs.append(f"bad_interface_version:{dec.get('interface_version')!r}")
-    exp_adapter = M6_ADAPTER_VERSION if loaded.family == "m6" else M7_ADAPTER_VERSION
-    exp_arch = M6_ARCH_VERSION if loaded.family == "m6" else M7_ARCH_VERSION
+    exp_adapter = M6_ADAPTER_VERSION if loaded.family in ("m6", "m7_deep") else M7_ADAPTER_VERSION
+    exp_arch = (
+        M7_DEEP_ARCH_VERSION
+        if loaded.family == "m7_deep"
+        else (M6_ARCH_VERSION if loaded.family == "m6" else M7_ARCH_VERSION)
+    )
     if dec.get("adapter_version") != exp_adapter:
         schema_errs.append(f"bad_adapter_version:{dec.get('adapter_version')!r}")
     if dec.get("input_transform_version") != exp_arch:
@@ -1470,7 +1493,7 @@ def replay_checkpoint_on_scenario(
     privileged_ok = bool(session.PRIVILEGED is False)
 
     # Instrument single-forward-pass counter strictly around `policy.step` / `policy.forward_step`
-    fwd_attr = "step" if loaded.family == "m6" else "forward_step"
+    fwd_attr = "step" if loaded.family in ("m6", "m7_deep") else "forward_step"
     orig_fwd = getattr(loaded.policy, fwd_attr)
     fwd_counter = [0]
 
@@ -1676,8 +1699,12 @@ def replay_checkpoint_on_scenario(
     compliance = {
         "session_class": type(session).__name__,
         "interface_version": INTERFACE_VERSION,
-        "adapter_version": M6_ADAPTER_VERSION if loaded.family == "m6" else M7_ADAPTER_VERSION,
-        "input_transform_version": M6_ARCH_VERSION if loaded.family == "m6" else M7_ARCH_VERSION,
+        "adapter_version": M6_ADAPTER_VERSION if loaded.family in ("m6", "m7_deep") else M7_ADAPTER_VERSION,
+        "input_transform_version": (
+            M7_DEEP_ARCH_VERSION
+            if loaded.family == "m7_deep"
+            else (M6_ARCH_VERSION if loaded.family == "m6" else M7_ARCH_VERSION)
+        ),
         "privileged_flag_false": privileged_ok,
         "zero_simulator_refs": bool(sim_ref_before is None and sim_ref_after is None),
         "simulator_ref_found": sim_ref_before or sim_ref_after,
@@ -2515,7 +2542,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--ckpts",
         nargs="+",
         required=True,
-        help="One or more deployable M.6 or M.7 checkpoint (.pt) paths.",
+        help="One or more deployable M.6, M.7, or M.7-Deep checkpoint (.pt) paths.",
     )
     p.add_argument(
         "--trace",

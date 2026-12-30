@@ -125,7 +125,11 @@ from aio.m4.dev_v2 import (
     evaluate_dev_v2,
     verify_dev_v2_disjointness,
 )
-from aio.m6.controller import AIOM6ControlV1Session, AIOM6PublicController
+from aio.m6.controller import (
+    AIOM6ControlV1Session,
+    AIOM6PublicController,
+    is_m7_deep_checkpoint_payload,
+)
 from aio.m6.model import FORBIDDEN_DEPLOY_KEY_FRAGMENTS, M6Policy
 from aio.m7.controller import AIOM7ControlV1Session, AIOM7PublicController
 from aio.m7.model import M7Policy
@@ -496,7 +500,7 @@ def _scan_checkpoint_pickle(ckpt_path: Path) -> tuple[bool, list[str], list[str]
 
 
 def _extract_state_dict_from_payload(payload: Mapping[str, Any]) -> Optional[Mapping[str, Any]]:
-    for key in ("state_dict", "policy_ema", "policy"):
+    for key in ("state_dict", "policy_state_dict", "model_state_dict", "model", "policy_ema", "policy"):
         val = payload.get(key)
         if isinstance(val, Mapping) and val:
             return val
@@ -641,14 +645,57 @@ def audit_checkpoint_purity(
             out["n_tensors"] = n_t
             out["n_params"] = n_p
 
-    # 4. If controller_type explicitly specifies m6/m7, enforce canonical arch/config keys
-    if controller_type == "m6" and ("config" not in raw or "state_dict" not in raw):
-        violations.append("m6_checkpoint_missing_config_or_state_dict")
+    # 4. Enforce canonical config/state_dict structure for explicit M.6/M.7/M.7-Deep types
+    is_m7_deep = is_m7_deep_checkpoint_payload(raw)
+    has_m7_deep_cfg = isinstance(raw.get("m7_deep_cfg"), Mapping) or isinstance(raw.get("config"), Mapping)
+    if is_m7_deep and (not has_m7_deep_cfg or sd is None):
+        violations.append("m7_deep_checkpoint_missing_config_or_state_dict")
+    if controller_type == "m7_deep":
+        if not is_m7_deep:
+            violations.append(f"m7_deep_checkpoint_arch_mismatch:{raw.get('arch')!r}")
+    elif controller_type == "m6":
+        if (not is_m7_deep) and ("config" not in raw or "state_dict" not in raw):
+            violations.append("m6_checkpoint_missing_config_or_state_dict")
     elif controller_type == "m7" and ("config" not in raw or "state_dict" not in raw):
         violations.append("m7_checkpoint_missing_config_or_state_dict")
 
     out["passed"] = len(violations) == 0
     return out
+
+
+def _load_certification_controller(
+    checkpoint_path: Union[str, Path],
+    *,
+    controller_type: str = "auto",
+    device: str = "cpu",
+    units: Literal["physical", "normalized"] = "physical",
+) -> tuple[Any, str, dict[str, Any]]:
+    """Load candidate deploy controller with native auto-detection for `M7DeepPolicy` checkpoints."""
+    p = Path(checkpoint_path).expanduser().resolve()
+    if p.is_file() and controller_type in ("auto", "m7_deep", "m6"):
+        raw = torch.load(p, map_location="cpu", weights_only=True)
+        if isinstance(raw, Mapping) and is_m7_deep_checkpoint_payload(raw):
+            ctl = AIOM6PublicController.from_checkpoint(
+                p, device=device, units=units, weights_only=True
+            )
+            return ctl, "public", {
+                "name": str(ctl.checkpoint_meta.get("model_name") or "AIO M.7.Deep"),
+                "class": type(ctl).__name__,
+                "type": "m7_deep",
+                "arch": str(ctl.checkpoint_meta.get("arch") or ""),
+                "params": int(ctl.checkpoint_meta.get("params") or 0),
+                "source": str(p),
+                "privileged": False,
+            }
+        if controller_type == "m7_deep":
+            got_arch = raw.get("arch") if isinstance(raw, Mapping) else type(raw).__name__
+            raise ValueError(f"Checkpoint {p} is not an M7DeepPolicy checkpoint (arch={got_arch!r})")
+    return load_bench_v2_controller(
+        ckpt=checkpoint_path,
+        controller_type=controller_type,  # type: ignore[arg-type]
+        device=device,
+        units=units,
+    )
 
 
 def audit_deploy_ast(
@@ -662,6 +709,13 @@ def audit_deploy_ast(
         "aio/m6/controller.py",
         "aio/m4/control_v1.py",
     ]
+    for extra_rel in (
+        "aio/m6/edge_pipe_v2.py",
+        "aio/m6/latent_coord_v2.py",
+        "aio/m7/deep_policy.py",
+    ):
+        if controller_type == "m7_deep" or (repo_root / extra_rel).is_file():
+            target_files.append(extra_rel)
     if controller_type in ("auto", "m7") and (repo_root / "aio/m7/model.py").is_file():
         target_files.extend(["aio/m7/model.py", "aio/m7/controller.py"])
 
@@ -1137,9 +1191,9 @@ def run_gate1_purity_and_contract(
             violations.extend(f"ckpt:{v}" for v in ckpt_audit["violations"])
         elif loaded_ctl is None:
             try:
-                loaded_ctl, _mode, loaded_meta = load_bench_v2_controller(
-                    ckpt=checkpoint_path,
-                    controller_type=controller_type,  # type: ignore[arg-type]
+                loaded_ctl, _mode, loaded_meta = _load_certification_controller(
+                    checkpoint_path,
+                    controller_type=controller_type,
                     device=device,
                     units="physical",
                 )
@@ -2460,7 +2514,7 @@ def certify_release(
     checkpoint: Optional[Union[str, Path]] = None,
     out_dir: Optional[Union[str, Path]] = None,
     device: str = "auto",
-    controller_type: Literal["auto", "m7", "m6", "m2"] = "auto",
+    controller_type: Literal["auto", "m7", "m7_deep", "m6", "m2"] = "auto",
     preflight_only: bool = False,
     dev_mode: Literal["full", "fast"] = "full",
     include_official_bench_v2: bool = False,
@@ -2546,8 +2600,8 @@ def certify_release(
             }
         else:
             assert checkpoint is not None
-            ctl, _mode, loaded_meta = load_bench_v2_controller(
-                ckpt=checkpoint,
+            ctl, _mode, loaded_meta = _load_certification_controller(
+                checkpoint,
                 controller_type=controller_type,
                 device=dev,
                 units="physical",
@@ -2586,8 +2640,8 @@ def certify_release(
                 assert audit_seed is not None
 
                 def _make_fresh_ctl() -> Any:
-                    c_i, _, _ = load_bench_v2_controller(
-                        ckpt=checkpoint,
+                    c_i, _, _ = _load_certification_controller(
+                        checkpoint,
                         controller_type=controller_type,
                         device=dev,
                         units="physical",
@@ -2682,7 +2736,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--controller-type",
         type=str,
         default="auto",
-        choices=("auto", "m7", "m6", "m2"),
+        choices=("auto", "m7", "m7_deep", "m6", "m2"),
         help="Candidate controller architecture loader mode (default: auto)",
     )
     ap.add_argument(

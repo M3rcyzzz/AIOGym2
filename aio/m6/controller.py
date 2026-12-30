@@ -22,11 +22,13 @@ from aio.m4.control_v1 import ControlV1Session, parse_iso8601
 from aio.m4.m5_controller import compute_public_write_auth_and_clip
 from aio.m6.model import (
     BOX_V2_MAX_DELTA,
+    FORBIDDEN_DEPLOY_KEY_FRAGMENTS,
     M6_ARCH_VERSION,
     M6Config,
     M6ObsTracker,
     M6Policy,
     M6State,
+    _assert_clean_m6_state_dict,
     box_v2_to_slew_action,
     clip_delta_box_to_bounds,
     extract_m6_step_features,
@@ -38,6 +40,143 @@ from aio.m6.model import (
 from hflash.protocol.obs import Obs, PublicSpec
 
 M6_ADAPTER_VERSION: str = "aio.m6.control_v1_session/1.0"
+_M7_DEEP_ARCH_ALIASES: frozenset[str] = frozenset(
+    {
+        "aio.m7.deep_policy/1.0",
+        "m7_deep",
+        "m7-deep",
+    }
+)
+_M7_DEEP_CFG_UNIQUE_KEYS: frozenset[str] = frozenset(
+    {
+        "k_rev",
+        "haar_min_width",
+        "rev_lags",
+        "skip_cv_tail",
+        "n_readout_iters",
+    }
+)
+_DEPLOY_STATE_DICT_KEYS: tuple[str, ...] = (
+    "state_dict",
+    "policy_state_dict",
+    "model_state_dict",
+    "model",
+    "policy_ema",
+    "policy",
+)
+
+
+def is_m7_deep_checkpoint_payload(raw: Mapping[str, Any]) -> bool:
+    """Return True iff `raw` is a serialized `M7DeepPolicy` checkpoint payload."""
+    arch_raw = str(raw.get("arch") or "").strip().lower()
+    if arch_raw in _M7_DEEP_ARCH_ALIASES or arch_raw.startswith("aio.m7.deep_policy"):
+        return True
+    if arch_raw:
+        return False
+    if isinstance(raw.get("m7_deep_cfg"), Mapping):
+        return True
+    cfg_raw = raw.get("config")
+    if isinstance(cfg_raw, Mapping) and any(k in cfg_raw for k in _M7_DEEP_CFG_UNIQUE_KEYS):
+        return True
+    return False
+
+
+def _is_m7_deep_policy(policy: M6Policy) -> bool:
+    return any(
+        cls.__name__ == "M7DeepPolicy" and getattr(cls, "__module__", "") == "aio.m7.deep_policy"
+        for cls in type(policy).__mro__
+    )
+
+
+def _policy_model_name(policy: M6Policy) -> str:
+    if _is_m7_deep_policy(policy):
+        from aio.m7.deep_policy import m7_deep_model_name
+
+        return m7_deep_model_name(policy)  # type: ignore[arg-type]
+    return m6_model_name(policy.cfg)
+
+
+def _policy_arch_version(policy: M6Policy) -> str:
+    if _is_m7_deep_policy(policy):
+        from aio.m7.deep_policy import M7_DEEP_ARCH_VERSION
+
+        return M7_DEEP_ARCH_VERSION
+    return M6_ARCH_VERSION
+
+
+def _extract_deploy_state_dict(raw: Mapping[str, Any], ckpt_path: Path) -> Mapping[str, Any]:
+    for key in _DEPLOY_STATE_DICT_KEYS:
+        val = raw.get(key)
+        if isinstance(val, Mapping) and val:
+            return val
+    raise ValueError(
+        f"Checkpoint {ckpt_path} missing required state_dict mapping "
+        f"(expected one of {_DEPLOY_STATE_DICT_KEYS})"
+    )
+
+
+def load_m6_or_m7_deep_checkpoint(
+    path: Union[str, Path],
+    device: Union[str, torch.device] = "cpu",
+    *,
+    weights_only: bool = True,
+) -> tuple[M6Policy, dict[str, Any]]:
+    """Auto-detect and load an `M6Policy` or `M7DeepPolicy` deploy checkpoint (`weights_only=True`)."""
+    if not weights_only:
+        raise ValueError("Deploy checkpoint loading requires weights_only=True")
+    ckpt_path = Path(path).expanduser()
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(f"Deploy checkpoint not found: {ckpt_path}")
+    raw = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"Expected Mapping checkpoint in {ckpt_path}, got {type(raw).__name__}")
+    for top_k in raw:
+        if any(
+            frag in str(top_k).lower()
+            for frag in (*FORBIDDEN_DEPLOY_KEY_FRAGMENTS, "optimizer", "wrapper", "ema_state")
+        ):
+            raise ValueError(f"Checkpoint {ckpt_path} contains forbidden training-only section {top_k!r}")
+
+    if is_m7_deep_checkpoint_payload(raw):
+        from aio.m7.deep_policy import (
+            M7_DEEP_ARCH_VERSION,
+            M7DeepConfig,
+            M7DeepPolicy,
+            m7_deep_model_name,
+            m7_deep_param_count,
+        )
+
+        cfg_raw = raw.get("m7_deep_cfg")
+        if not isinstance(cfg_raw, Mapping):
+            cfg_raw = raw.get("config")
+        if not isinstance(cfg_raw, Mapping):
+            raise ValueError(
+                f"M.7-Deep checkpoint {ckpt_path} missing required 'm7_deep_cfg' or 'config' mapping"
+            )
+        sd_raw = _extract_deploy_state_dict(raw, ckpt_path)
+        cfg = M7DeepConfig.from_dict(cfg_raw)
+        pol = M7DeepPolicy(cfg)
+        pol.load_state_dict(_assert_clean_m6_state_dict(sd_raw), strict=True)
+        pol.to(torch.device(device)).eval()
+        step_val = raw.get("checkpoint_step")
+        if step_val is None:
+            step_val = raw.get("step")
+        return pol, {
+            "arch": M7_DEEP_ARCH_VERSION,
+            "raw_arch": str(raw.get("arch") or M7_DEEP_ARCH_VERSION),
+            "model_name": str(raw.get("model_name") or m7_deep_model_name(pol)),
+            "params": int(raw.get("params") or m7_deep_param_count(pol)),
+            "checkpoint_step": step_val,
+            "config": cfg.to_dict(),
+            "path": str(ckpt_path),
+        }
+
+    arch_raw = str(raw.get("arch") or "").strip()
+    if arch_raw and arch_raw != M6_ARCH_VERSION:
+        raise ValueError(
+            f"Checkpoint {ckpt_path} has unsupported arch={arch_raw!r} for M.6/M.7-Deep loader"
+        )
+    return load_deploy_checkpoint(ckpt_path, device=device)
 _CPU_NUMPY_DTYPES: tuple[torch.dtype, ...] = (
     torch.float32,
     torch.float64,
@@ -98,9 +237,9 @@ class AIOM6PublicController:
     def from_checkpoint(
         cls, path: Union[str, Path], *, device: Union[str, torch.device] = "cpu",
         units: Literal["physical", "normalized"] = "physical", stay: bool = True, paired: Optional[bool] = None,
-        compact_ms: bool = True,
+        compact_ms: bool = True, weights_only: bool = True,
     ) -> "AIOM6PublicController":
-        pol, meta = load_deploy_checkpoint(path, device=device)
+        pol, meta = load_m6_or_m7_deep_checkpoint(path, device=device, weights_only=weights_only)
         return cls(
             pol, device=device, units=units, stay=stay, paired=paired,
             compact_ms=compact_ms, checkpoint_meta=meta,
@@ -188,7 +327,10 @@ class AIOM6PublicController:
             if self._obs_tracker is not None:
                 self._obs_tracker = self._obs_tracker.reset_rows(rst)
             if self._m6_state is not None:
-                self._m6_state = M6Policy.reset_state_rows(self._m6_state, rst)
+                if hasattr(self._m6_state, "reset_rows"):
+                    self._m6_state = self._m6_state.reset_rows(rst)
+                else:
+                    self._m6_state = M6Policy.reset_state_rows(self._m6_state, rst)
             self._unit_needs_init = None
         is_paired = bool(self.paired_override) if self.paired_override is not None else (bool(self._spec.paired) if self._spec is not None else True)
         obs_in: Mapping[str, Any] = obs
@@ -667,7 +809,7 @@ class _M6ControlV1Bridge:
 
 
 class AIOM6ControlV1Session(ControlV1Session):
-    """Thin `ControlV1Session` subclass natively serving `aio.control/v1` with `M6Policy`."""
+    """Thin `ControlV1Session` subclass natively serving `aio.control/v1` with `M6Policy` / `M7DeepPolicy`."""
 
     PRIVILEGED: bool = False
 
@@ -678,8 +820,9 @@ class AIOM6ControlV1Session(ControlV1Session):
     ) -> None:
         bridge = _M6ControlV1Bridge(policy, device=device, compact_ms=compact_ms)
         self._m6_bridge, self.m6_policy, self.device, self.cfg = bridge, bridge.policy, bridge.device, bridge.policy.cfg
+        self._arch_version: str = _policy_arch_version(bridge.policy)
         super().__init__(
-            point_table, policy=bridge, model_name_str=model_name_str or m6_model_name(bridge.policy.cfg),
+            point_table, policy=bridge, model_name_str=model_name_str or _policy_model_name(bridge.policy),
             decision_mode=decision_mode, allow_independent_mv=allow_independent_mv,
             policy_output_kind="v1_move", deadband=0.0, refresh_every=1,
         )
@@ -689,12 +832,12 @@ class AIOM6ControlV1Session(ControlV1Session):
     def from_checkpoint(
         cls, point_table: Mapping[str, Any], path: Union[str, Path], *, device: Union[str, torch.device] = "cpu",
         model_name_str: Optional[str] = None, decision_mode: str = "shadow", allow_independent_mv: bool = True,
-        compact_ms: bool = True,
+        compact_ms: bool = True, weights_only: bool = True,
     ) -> "AIOM6ControlV1Session":
-        pol, meta = load_deploy_checkpoint(path, device=device)
+        pol, meta = load_m6_or_m7_deep_checkpoint(path, device=device, weights_only=weights_only)
         return cls(
             point_table, policy=pol, device=device,
-            model_name_str=model_name_str or str(meta.get("model_name") or m6_model_name(pol.cfg)),
+            model_name_str=model_name_str or str(meta.get("model_name") or _policy_model_name(pol)),
             decision_mode=decision_mode, allow_independent_mv=allow_independent_mv, compact_ms=compact_ms,
         )
 
@@ -708,32 +851,43 @@ class AIOM6ControlV1Session(ControlV1Session):
     def suggest(self, as_of: str | datetime, *, decision_id: Optional[str] = None, decision_timestamps: Optional[Sequence[str | datetime]] = None) -> dict[str, Any]:
         t_now = parse_iso8601(as_of)
         out = super().suggest(as_of, decision_id=decision_id, decision_timestamps=decision_timestamps)
-        out["adapter_version"], out["input_transform_version"] = M6_ADAPTER_VERSION, M6_ARCH_VERSION
+        out["adapter_version"], out["input_transform_version"] = M6_ADAPTER_VERSION, self._arch_version
         if t_now in self._cached_decisions:
             self._cached_decisions[t_now]["adapter_version"] = M6_ADAPTER_VERSION
-            self._cached_decisions[t_now]["input_transform_version"] = M6_ARCH_VERSION
+            self._cached_decisions[t_now]["input_transform_version"] = self._arch_version
         return out
 
 
 def load_m6_controller(
     arg: Optional[Union[str, Path]] = None, *, device: str = "cpu",
     units: Literal["physical", "normalized"] = "physical", stay: bool = True, paired: Optional[bool] = None,
-    compact_ms: bool = True,
+    compact_ms: bool = True, weights_only: bool = True,
 ) -> tuple[AIOM6PublicController, dict[str, Any]]:
     """Plugin factory for `hflash.bench.plugin:build_controller` & `scripts/dev_720_diagnostic.py --plugin`."""
     if not arg:
-        raise ValueError("aio.m6.controller:load_m6_controller requires --arg/--plugin-arg PATH to an M.6 checkpoint")
+        raise ValueError(
+            "aio.m6.controller:load_m6_controller requires --arg/--plugin-arg PATH to an M.6/M.7-Deep checkpoint"
+        )
     p = Path(arg).expanduser()
     ctl = AIOM6PublicController.from_checkpoint(
-        p, device=device, units=units, stay=stay, paired=paired, compact_ms=compact_ms
+        p, device=device, units=units, stay=stay, paired=paired, compact_ms=compact_ms, weights_only=weights_only
     )
     return ctl, {
-        "name": m6_model_name(ctl.cfg), "class": type(ctl).__name__, "path": str(p),
+        "name": str(ctl.checkpoint_meta.get("model_name") or _policy_model_name(ctl.policy)),
+        "class": type(ctl).__name__, "path": str(p),
         "params": m6_param_count(ctl.policy), "privileged": False, "config": ctl.cfg.to_dict(),
-        "arch": M6_ARCH_VERSION, "checkpoint_step": ctl.checkpoint_meta.get("checkpoint_step"),
+        "arch": _policy_arch_version(ctl.policy), "checkpoint_step": ctl.checkpoint_meta.get("checkpoint_step"),
     }
 
 
 policy = load_m6_controller
 
-__all__ = ["AIOM6ControlV1Session", "AIOM6PublicController", "M6_ADAPTER_VERSION", "load_m6_controller", "policy"]
+__all__ = [
+    "AIOM6ControlV1Session",
+    "AIOM6PublicController",
+    "M6_ADAPTER_VERSION",
+    "is_m7_deep_checkpoint_payload",
+    "load_m6_controller",
+    "load_m6_or_m7_deep_checkpoint",
+    "policy",
+]
