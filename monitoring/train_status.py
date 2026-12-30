@@ -4002,7 +4002,7 @@ def collect(
                 stale_runs = []
                 if now - (cached.get('updated') or 0) <= keep_h * 3600:
                     stale_runs = [
-                        dict(r, stale=True)
+                        dict(r, stale=(r.get('state') != 'done'))
                         for r in (cached.get('runs') or ())
                         if not _is_privileged_teacher_run(r)
                     ]
@@ -4066,7 +4066,7 @@ def collect(
                 stale_runs = []
                 if now - (cached.get('updated') or 0) <= keep_h * 3600:
                     stale_runs = [
-                        dict(r, stale=True)
+                        dict(r, stale=(r.get('state') != 'done'))
                         for r in (cached.get('runs') or ())
                         if not _is_privileged_teacher_run(r)
                     ]
@@ -4078,6 +4078,22 @@ def collect(
                     ok=False, stale=True, updated=cached.get('updated'),
                     runs=len(stale_runs), error=type(e).__name__,
                 )
+        # If a fresh Colab VM just booted with zero runs yet, keep recent completed flagship G4 runs
+        # from cache so live curves do not flicker empty between VM release and next run launch.
+        if not any(_is_flagship_g4_run(r) for r in runs) and isinstance(cache, dict):
+            for ck, cv in cache.items():
+                if not (ck.startswith('colab:') and isinstance(cv, dict)):
+                    continue
+                if now - (cv.get('updated') or 0) > keep_h * 3600:
+                    continue
+                for r in (cv.get('runs') or ()):
+                    if (
+                        isinstance(r, dict)
+                        and r.get('state') == 'done'
+                        and _is_flagship_g4_run(r)
+                        and not _is_privileged_teacher_run(r)
+                    ):
+                        runs.append(dict(r, stale=False))
 
     colab_quota = None
     if colab_raw and (colab_usage_fn is not None or colab_poll_fn is None):
