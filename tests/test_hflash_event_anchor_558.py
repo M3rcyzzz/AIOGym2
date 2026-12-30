@@ -152,6 +152,7 @@ def test_five_regime_handover_anchor_w384_and_w640_cap_and_fault(archive_k: int,
             prior="full",
             history="mixed",
             archive_k=archive_k,
+            allow_eval_seed=True,
         )
         assert env.w == expected_w
         sched = env._batch.meta.get("event_schedule")
@@ -273,6 +274,7 @@ def test_sustained_recovery_never_counts_short_window_or_tripped_units_and_mech_
         family="standard_v2",
         quiet=True,
         history="cold_start",
+        allow_eval_seed=True,
     )
     # Attach exact controlled CapSpec:
     # unit 0: releases at k=10 (14 ticks left >= 8) -> observed_release=1, sustained_recovery=1
@@ -437,7 +439,7 @@ def test_counterfactual_no_event_check_cap_and_fault_matched_exogenous() -> None
     cfg = M4Config(size="tiny", window=128, patch=8, refresh=8, fast=5, archive=2, deadband=0.0)
     env_cap = HflashLinearArena(
         cfg, b=16, dims="12x5", seed=55806, device="cpu", steps=96,
-        family="constraint_conflict_cascade", prior="full", history="mixed", archive_k=2,
+        family="constraint_conflict_cascade", prior="full", history="mixed", archive_k=2, allow_eval_seed=True,
     )
     cf_cap = counterfactual_no_event_check(
         env_cap._batch, event_kind="cap", start_tick=env_cap.w, steps=96, initial_state=env_cap._state
@@ -461,7 +463,7 @@ def test_shadow_event_coverage_fork_parity() -> None:
     cfg = M4Config(size="tiny", window=16, patch=8, refresh=8, fast=5, archive=1, deadband=0.0)
     env = HflashLinearArena(
         cfg, b=8, dims="12x5", seed=55808, device="cpu", steps=32,
-        family="constraint_conflict_cascade", prior="full", history="mixed", archive_k=1,
+        family="constraint_conflict_cascade", prior="full", history="mixed", archive_k=1, allow_eval_seed=True,
     )
     env.fork(2)
     assert env.b == 8 and env.groups == 2
@@ -504,7 +506,7 @@ def test_coverage_ledger_dynamic_event_coverage_serialization_and_obs_contract(t
     cfg_u = M4Config(size="tiny", window=16, patch=8, refresh=8, fast=5, archive=1, deadband=0.0)
     e_lin = HflashLinearArena(
         cfg_u, b=8, dims="12x5", seed=55809, device="cpu", steps=32,
-        family="constraint_conflict_cascade", prior="full", history="mixed", archive_k=1,
+        family="constraint_conflict_cascade", prior="full", history="mixed", archive_k=1, allow_eval_seed=True,
     )
     for _ in range(32):
         e_lin.step(torch.zeros(8, e_lin.m))
@@ -628,6 +630,7 @@ def test_issue_558_seed_20731_strict_recovery_and_6way_outcome_breakdown() -> No
         prior="full",
         history="mixed",
         archive_k=4,
+        allow_eval_seed=True,
     )
     assert env.w == 640
     assert not bool(env.pre_dead_mask[0].item())
@@ -683,6 +686,7 @@ def test_6way_outcomes_relapse_dt_seconds_fault_slots_and_update_during_event() 
         family="standard_v2",
         quiet=True,
         history="cold_start",
+        allow_eval_seed=True,
     )
     # Give every unit a distinct physical sample period `dt` and active zone CV 0 so violations/relapse are deterministic.
     dts = torch.tensor([10.0, 20.0, 30.0, 15.0, 5.0, 25.0], dtype=torch.float32)
@@ -794,7 +798,7 @@ def test_6way_outcomes_relapse_dt_seconds_fault_slots_and_update_during_event() 
 
     # Multi-slot FaultSpec accounting: 2 active slots on unit 0 + 1 active slot on unit 1 -> 3 slots across 2 units
     env_f = HflashLinearArena(
-        cfg, b=4, dims=(4, 2), seed=55812, device="cpu", steps=24, family="standard_v2", quiet=True, history="cold_start"
+        cfg, b=4, dims=(4, 2), seed=55812, device="cpu", steps=24, family="standard_v2", quiet=True, history="cold_start", allow_eval_seed=True
     )
     f0 = FaultSpec.from_single(
         batch_size=4, ncv=4, nmv=2, kind="bad", k0=2, dur=6, row_idx=0, active=[True, True, False, False]
@@ -971,7 +975,7 @@ def test_issue_554_orthogonal_solver_fidelity_and_port_execution_modes_ledger() 
     # 5. Linear MIMO -> linear_discrete + all first_order_follower_approx
     e_lin = HflashLinearArena(
         cfg, b=4, dims=(4, 2), seed=55405, device="cpu", steps=12,
-        family="constraint_conflict_cascade", prior="full", history="cold_start",
+        family="constraint_conflict_cascade", prior="full", history="cold_start", allow_eval_seed=True,
     )
     for _ in range(12):
         e_lin.step(torch.zeros(4, e_lin.m))
@@ -1122,6 +1126,7 @@ def test_issue_558_chronological_violation_recovery_ordering_seed_12347_unit_23(
         prior="full",
         history="mixed",
         archive_k=4,
+        allow_eval_seed=True,
     )
     assert env_f.w == 640
     assert int(env_f._sh_flt_end[23].item()) == 684
@@ -1149,7 +1154,7 @@ def test_issue_558_chronological_violation_recovery_ordering_seed_12347_unit_23(
     # Positive chronological control: unit violates AFTER release (tick 12), THEN recovers for >=8 ticks (14..23)!
     cfg_s = M4Config(size="tiny", window=16, patch=8, refresh=8, fast=5, archive=0, deadband=0.0)
     env_pos = HflashLinearArena(
-        cfg_s, b=2, dims=(4, 2), seed=55823, device="cpu", steps=28, family="standard_v2", quiet=True, history="cold_start"
+        cfg_s, b=2, dims=(4, 2), seed=55823, device="cpu", steps=28, family="standard_v2", quiet=True, history="cold_start", allow_eval_seed=True
     )
     yt0 = env_pos._state.yt.clone()
     env_pos._batch.c["zon"][:, 0] = 1.0

@@ -301,7 +301,7 @@ def test_linear_compositional_and_custom_batch_horizon_decoupling() -> None:
         device="cpu",
         plan_steps=32,
         history="mixed",
-        arena_kwargs=dict(family="constraint_conflict_cascade"),
+        arena_kwargs=dict(family="constraint_conflict_cascade", allow_eval_seed=True),
     )
     e_lin_32 = slice_problem_arena(p_lin, horizon=32)
     assert isinstance(e_lin_32, HflashLinearArena)
@@ -310,8 +310,8 @@ def test_linear_compositional_and_custom_batch_horizon_decoupling() -> None:
     _assert_replay_prefix_bit_identical(r_lin_32, r_lin_96, 32)
 
     # Direct HflashLinearArena(..., steps=h, plan_steps=32) also decouples cleanly
-    el_a = HflashLinearArena(cfg, 8, "12x5", 12345, "cpu", steps=32, plan_steps=32, family="constraint_conflict_cascade", history="mixed")
-    el_b = HflashLinearArena(cfg, 8, "12x5", 12345, "cpu", steps=96, plan_steps=32, family="constraint_conflict_cascade", history="mixed")
+    el_a = HflashLinearArena(cfg, 8, "12x5", 12345, "cpu", steps=32, plan_steps=32, family="constraint_conflict_cascade", history="mixed", allow_eval_seed=True)
+    el_b = HflashLinearArena(cfg, 8, "12x5", 12345, "cpu", steps=96, plan_steps=32, family="constraint_conflict_cascade", history="mixed", allow_eval_seed=True)
     assert el_a._batch.nseg == el_b._batch.nseg
     pa, pb = BumplessPI(0.25, 0.05), BumplessPI(0.25, 0.05)
     for t in range(32):

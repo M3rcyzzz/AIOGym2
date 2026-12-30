@@ -2,6 +2,7 @@
 
 from hflash.bench.audit import (
     PUBLIC_STATE_FIELDS,
+    PUBLIC_WIRING_STATE_FIELDS,
     GateResult,
     PublicWorkOrderAuditAccumulator,
     audit_ref_identity,
@@ -114,6 +115,7 @@ __all__ = [
     "PACK_SCHEMA",
     "PROGRESS_SCHEMA",
     "PUBLIC_STATE_FIELDS",
+    "PUBLIC_WIRING_STATE_FIELDS",
     "PrivilegedController",
     "PrivilegedRunner",
     "ProgressBaselineSpec",

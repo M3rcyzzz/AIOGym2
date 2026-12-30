@@ -3,9 +3,9 @@
 Seven mandatory conformance gates (`conform()`):
   1. `pack_sha256_integrity`         — SHA-256 verification & unfrozen-run `official=False` contract
   2. `frozen_rollout_determinism`    — Linear & mechanistic frozen packs thawed twice -> bit-for-bit identical rollout
-  3. `no_hidden_state_in_obs`        — Scrambling ALL hidden `SimState` tensors leaves `Obs` bit-for-bit invariant
-  4. `overlimit_action_equals_clipped` — Over-slew actions (`7x`) produce identical `u` and `loss` as clipped `1x`
-  5. `nan_inf_action_fail_and_lfail` — `NaN`/`Inf` actions immediately latch `fail` and charge `L_FAIL = 500.0`
+  3. `no_hidden_state_in_obs`        — Scrambling ALL hidden `SimState` & `WiringSimState` tensors leaves `Obs` bit-for-bit invariant (unwired & wired)
+  4. `overlimit_action_equals_clipped` — Over-slew actions (`7x`) produce identical `u`, wired write-point state, and `loss` as clipped `1x` (unwired & wired)
+  5. `nan_inf_action_fail_and_lfail` — `NaN`/`Inf` actions immediately latch `fail` and charge `L_FAIL = 500.0` via `PublicRunner` & direct `step()` (unwired & wired)
   6. `stock_mass_conservation`       — Vessel-chain `STOCK` topology conserves total holdup across valve moves
   7. `static_mpc_zero_leakage`       — Perturbing post-event `P['gam']`, `P['wa']`, `xv`, `d`, `rhist` leaves
                                        `StaticMPC.act(obs)` bit-for-bit identical on identical `obs`
@@ -57,6 +57,26 @@ from hflash.protocol.obs import OBS_KEYS
 # Exact subset of SimState fields legitimately read by `hflash.core.step.observe`
 PUBLIC_STATE_FIELDS: frozenset[str] = frozenset(
     {"y", "prev_y", "target", "last_target", "bad", "dropped", "age", "u", "prev_u"}
+)
+
+# Exact subset of `WiringSimState` tensor fields legitimately read by wired `observe()`
+PUBLIC_WIRING_STATE_FIELDS: frozenset[str] = frozenset(
+    {
+        "effective_sp",
+        "prev_effective_sp",
+        "drive_cmd",
+        "prev_drive_cmd",
+        "curr_readback_val",
+        "curr_readback_known",
+        "prev_readback_val",
+        "prev_readback_known",
+        "remote_auth",
+        "local_manual",
+        "auth_epoch",
+        "active_write_tag_id",
+        "last_ack_ok",
+        "last_settled_timed_out",
+    }
 )
 
 
@@ -319,6 +339,111 @@ def _build_audit_mech_batch(plant_name: str = "qtank", n: int = 2, dtype: torch.
     return batch
 
 
+def _build_audit_wired_batch(base_batch: Optional[ProcessBatch] = None) -> ProcessBatch:
+    """Self-contained mixed-role wired `ProcessBatch` for fast standalone conformance checks.
+
+    Combines an `outer_pi_sp` channel (inner PI + `period_ticks=2` + `delay_ticks=1` +
+    `sp_readback` + hidden role) with a `direct_actuator` channel (`period_ticks=1` +
+    `delay_ticks=0` + `actuator_pos` + policy-visible role).
+    """
+    from hflash.wiring import ChannelWiringSpec, compile_wiring_recipe
+
+    base = base_batch if base_batch is not None else _build_audit_linear_batch(n=4, nseg=2, seed=9001)
+    specs: list[ChannelWiringSpec] = [
+        ChannelWiringSpec(
+            mv_idx=0,
+            physical_device_id="audit_pump_0",
+            write_tag="audit_loop0.SP",
+            write_unit="t/h",
+            role="outer_pi_sp",
+            inner_pv_idx=0,
+            kp=0.40,
+            ti=20.0,
+            period_ticks=2,
+            delay_ticks=1,
+            readback_source="sp_readback",
+            write_scale=100.0,
+            expose_role_to_policy=False,
+        )
+    ]
+    for j in range(1, base.nmv):
+        specs.append(
+            ChannelWiringSpec(
+                mv_idx=j,
+                physical_device_id=f"audit_valve_{j}",
+                write_tag=f"audit_valve{j}.CMD",
+                write_unit="%",
+                role="direct_actuator",
+                period_ticks=1,
+                delay_ticks=0,
+                readback_source="actuator_pos",
+                write_scale=100.0,
+                expose_role_to_policy=True,
+            )
+        )
+    return compile_wiring_recipe(base, specs)
+
+
+def _scramble_sim_state_tensors(
+    st_ref: SimState,
+    gen: torch.Generator,
+    *,
+    scramble_wiring: bool = False,
+) -> tuple[SimState, int, int]:
+    """Return a copy of `st_ref` with ALL hidden `SimState` (and optionally `WiringSimState`) tensors scrambled."""
+    scr_fields: dict[str, Any] = {}
+    n_hidden = 0
+    for f in dataclasses.fields(SimState):
+        val = getattr(st_ref, f.name)
+        if f.name in PUBLIC_STATE_FIELDS or not isinstance(val, torch.Tensor):
+            scr_fields[f.name] = val.clone() if isinstance(val, torch.Tensor) else val
+        else:
+            n_hidden += 1
+            if val.dtype == torch.bool:
+                scr_fields[f.name] = ~val
+            elif val.is_floating_point():
+                scr_fields[f.name] = val + torch.randn(val.shape, generator=gen, dtype=val.dtype).to(val.device) * 3.7
+            else:
+                scr_fields[f.name] = val + 7
+
+    ws_out = st_ref.wiring_state
+    n_hidden_ws = 0
+    if scramble_wiring and st_ref.wiring_state is not None:
+        from hflash.wiring import InFlightQueue, WiringSimState
+
+        ws_ref = st_ref.wiring_state
+        ws_fields: dict[str, Any] = {}
+        for f in dataclasses.fields(WiringSimState):
+            val = getattr(ws_ref, f.name)
+            if f.name == "in_flight" and isinstance(val, InFlightQueue):
+                q_scr = val.clone()
+                # Scramble queued payloads/IDs not read by `_compute_pending_stats`
+                q_scr.value = q_scr.value + torch.randn(q_scr.value.shape, generator=gen, dtype=q_scr.value.dtype).to(q_scr.value.device) * 5.3
+                q_scr.deliver_tick = q_scr.deliver_tick + 11
+                q_scr.linked_group_id = q_scr.linked_group_id + 3
+                q_scr.seq_id = q_scr.seq_id + 17
+                q_scr.request_id = q_scr.request_id + 19
+                q_scr.sent_clipped = ~q_scr.sent_clipped
+                ws_fields[f.name] = q_scr
+                n_hidden_ws += 6
+            elif isinstance(val, torch.Tensor):
+                if f.name in PUBLIC_WIRING_STATE_FIELDS:
+                    ws_fields[f.name] = val.clone()
+                else:
+                    n_hidden_ws += 1
+                    if val.dtype == torch.bool:
+                        ws_fields[f.name] = ~val
+                    elif val.is_floating_point():
+                        ws_fields[f.name] = val + torch.randn(val.shape, generator=gen, dtype=val.dtype).to(val.device) * 3.7
+                    else:
+                        ws_fields[f.name] = val + 7
+            else:
+                ws_fields[f.name] = val.clone() if hasattr(val, "clone") else val
+        ws_out = WiringSimState(**ws_fields)
+
+    return SimState(**scr_fields, wiring_state=ws_out), n_hidden, n_hidden_ws
+
+
 def _rollout_fixed_actions(batch: ProcessBatch, steps: int, amp: float = 1.0, seed: int = 17) -> tuple[list[dict[str, torch.Tensor]], torch.Tensor, SimState]:
     gen = torch.Generator(device="cpu").manual_seed(seed)
     st = reset(batch)
@@ -381,11 +506,13 @@ def conform(
     suite_name: str = "audit-pack",
     linear_batch: Optional[ProcessBatch] = None,
     mech_batch: Optional[ProcessBatch] = None,
+    wired_batch: Optional[ProcessBatch] = None,
 ) -> list[GateResult]:
     """Execute all 7 automated AIOGym Bench conformance gates (target runtime < 10s)."""
     results: list[GateResult] = []
     lin_b = linear_batch if linear_batch is not None else _build_audit_linear_batch(n=4, nseg=2, seed=9001)
     mech_b = mech_batch if mech_batch is not None else _build_audit_mech_batch("qtank", n=2)
+    wired_b = wired_batch if wired_batch is not None else _build_audit_wired_batch(lin_b)
 
     with tempfile.TemporaryDirectory(prefix="hflash_audit_") as tmp_dir:
         tmp = Path(tmp_dir)
@@ -456,56 +583,80 @@ def conform(
             )
         )
 
-        # ---- Gate 3: Scrambling ALL hidden SimState fields leaves Obs bit-for-bit identical
+        # ---- Gate 3: Scrambling ALL hidden SimState & WiringSimState fields leaves Obs bit-for-bit identical
         t0 = time.perf_counter()
         st_ref = sl1
         gen = torch.Generator(device="cpu").manual_seed(404)
-        scr_fields: dict[str, torch.Tensor] = {}
-        n_hidden = 0
-        for f in dataclasses.fields(SimState):
-            val = getattr(st_ref, f.name)
-            if f.name in PUBLIC_STATE_FIELDS:
-                scr_fields[f.name] = val.clone()
-            else:
-                n_hidden += 1
-                if val.dtype == torch.bool:
-                    scr_fields[f.name] = ~val
-                elif val.is_floating_point():
-                    scr_fields[f.name] = val + torch.randn(val.shape, generator=gen, dtype=val.dtype).to(val.device) * 3.7
-                else:
-                    scr_fields[f.name] = val + 7
-        st_scr = SimState(**scr_fields)
+        st_scr, n_hidden, _ = _scramble_sim_state_tensors(st_ref, gen, scramble_wiring=False)
         o_norm_a = observe(lin_b, st_ref, steps, units="normalized")
         o_norm_b = observe(lin_b, st_scr, steps, units="normalized")
         o_phys_a = observe(lin_b, st_ref, steps, units="physical")
         o_phys_b = observe(lin_b, st_scr, steps, units="physical")
-        ok3 = _obs_equal(o_norm_a, o_norm_b) and _obs_equal(o_phys_a, o_phys_b)
+        ok3_unwired = _obs_equal(o_norm_a, o_norm_b) and _obs_equal(o_phys_a, o_phys_b)
+
+        # Wired batch: scramble hidden SimState + hidden WiringSimState (including integrator, actual_pos,
+        # last_sent_target, adopted_cmd, counters, and queued values) and verify zero hidden leakage!
+        from hflash.wiring import ROLE_UNKNOWN
+
+        _, _, st_w_ref = _rollout_fixed_actions(wired_b, steps=steps, amp=0.8, seed=41)
+        st_w_scr, _, n_hidden_ws = _scramble_sim_state_tensors(st_w_ref, gen, scramble_wiring=True)
+        ow_norm_a = observe(wired_b, st_w_ref, steps, units="normalized", include_wiring_role=True)
+        ow_norm_b = observe(wired_b, st_w_scr, steps, units="normalized", include_wiring_role=True)
+        ow_phys_a = observe(wired_b, st_w_ref, steps, units="physical", include_wiring_role=True)
+        ow_phys_b = observe(wired_b, st_w_scr, steps, units="physical", include_wiring_role=True)
+        role_masked_ok = True
+        if wired_b.wiring_spec is not None:
+            hidden_role_ch = ~wired_b.wiring_spec.expose_role_to_policy.to(ow_norm_a["wiring_role_id"].device)
+            if wired_b.mv_perm is not None:
+                mp = wired_b.mv_perm.to(device=hidden_role_ch.device, dtype=torch.long)
+                hidden_role_ch = hidden_role_ch.index_select(-1, mp) if mp.ndim == 1 else torch.gather(hidden_role_ch, -1, mp)
+            if bool(hidden_role_ch.any()):
+                role_masked_ok = bool((ow_norm_a["wiring_role_id"][hidden_role_ch] == ROLE_UNKNOWN).all().item())
+        ok3_wired = _obs_equal(ow_norm_a, ow_norm_b) and _obs_equal(ow_phys_a, ow_phys_b) and role_masked_ok
+        ok3 = bool(ok3_unwired and ok3_wired)
         results.append(
             GateResult(
                 name="no_hidden_state_in_obs",
                 passed=ok3,
-                detail=f"{n_hidden} hidden SimState tensors scrambled; normalized & physical Obs bit-exact={ok3}",
+                detail=(
+                    f"unwired({n_hidden} hidden) bit-exact={ok3_unwired}; "
+                    f"wired({n_hidden}+{n_hidden_ws} hidden, role_masked={role_masked_ok}) bit-exact={ok3_wired}"
+                ),
                 elapsed_s=time.perf_counter() - t0,
             )
         )
 
-        # ---- Gate 4: Over-limit actions equal clipped actions
+        # ---- Gate 4: Over-limit actions equal clipped actions (BOTH unwired & wired)
         t0 = time.perf_counter()
         _, l_clip, s_clip = _rollout_fixed_actions(lin_b, steps=steps, amp=1.0001, seed=53)
         _, l_big, s_big = _rollout_fixed_actions(lin_b, steps=steps, amp=7.0, seed=53)
         u_gap = float((s_clip.u - s_big.u).abs().max().item())
         l_gap = float((l_clip - l_big).abs().max().item())
-        ok4 = u_gap < 1e-6 and l_gap < 1e-5
+        ok4_unwired = u_gap < 1e-6 and l_gap < 1e-5
+
+        _, lw_clip, sw_clip = _rollout_fixed_actions(wired_b, steps=steps, amp=1.0001, seed=53)
+        _, lw_big, sw_big = _rollout_fixed_actions(wired_b, steps=steps, amp=7.0, seed=53)
+        uw_gap = float((sw_clip.u - sw_big.u).abs().max().item())
+        lw_gap = float((lw_clip - lw_big).abs().max().item())
+        assert sw_clip.wiring_state is not None and sw_big.wiring_state is not None
+        spw_gap = float((sw_clip.wiring_state.effective_sp - sw_big.wiring_state.effective_sp).abs().max().item())
+        drvw_gap = float((sw_clip.wiring_state.drive_cmd - sw_big.wiring_state.drive_cmd).abs().max().item())
+        ok4_wired = uw_gap < 1e-6 and spw_gap < 1e-6 and drvw_gap < 1e-6 and lw_gap < 1e-5
+        ok4 = bool(ok4_unwired and ok4_wired)
         results.append(
             GateResult(
                 name="overlimit_action_equals_clipped",
                 passed=ok4,
-                detail=f"7x vs 1x slew actions: max |du|={u_gap:.2e}, max |dloss|={l_gap:.2e}",
+                detail=(
+                    f"unwired 7x vs 1x: max |du|={u_gap:.2e}, max |dloss|={l_gap:.2e}; "
+                    f"wired 7x vs 1x: max |du|={uw_gap:.2e}, max |dsp|={spw_gap:.2e}, "
+                    f"max |ddrv|={drvw_gap:.2e}, max |dloss|={lw_gap:.2e}"
+                ),
                 elapsed_s=time.perf_counter() - t0,
             )
         )
 
-        # ---- Gate 5: NaN / Inf actions immediately latch fail and charge L_FAIL = 500.0
+        # ---- Gate 5: NaN / Inf actions immediately latch fail and charge L_FAIL = 500.0 (unwired & wired, runner & direct step)
         t0 = time.perf_counter()
         k_stop = 3
         n_test_steps = 10
@@ -525,17 +676,58 @@ def conform(
                 self._k += 1
                 return a
 
-        res_bad = PublicRunner().run([lin_b], _NanInfInjector(), steps=n_test_steps)
-        # Episodes 0,1,2 fail at step 3 (out of 10 with k_first=0) -> steps 3..9 (7 steps) get 500.0!
-        # Episode 3 stays clean and finite.
-        failed_flags = res_bad.failed[0].tolist()
         min_expected_fail_loss = (n_test_steps - k_stop) / float(n_test_steps) * L_FAIL - 1e-6
-        ok5 = (
+        res_bad = PublicRunner().run([lin_b], _NanInfInjector(), steps=n_test_steps)
+        failed_flags = res_bad.failed[0].tolist()
+        ok5_runner_unwired = (
             failed_flags == [True, True, True, False]
             and all(float(res_bad.unit_losses[j]) >= min_expected_fail_loss for j in (0, 1, 2))
             and float(res_bad.unit_losses[3]) < L_FAIL
             and bool(torch.isfinite(res_bad.unit_losses).all())
         )
+
+        res_bad_w = PublicRunner().run([wired_b], _NanInfInjector(), steps=n_test_steps)
+        failed_flags_w = res_bad_w.failed[0].tolist()
+        ok5_runner_wired = (
+            failed_flags_w == [True, True, True, False]
+            and all(float(res_bad_w.unit_losses[j]) >= min_expected_fail_loss for j in (0, 1, 2))
+            and float(res_bad_w.unit_losses[3]) < L_FAIL
+            and bool(torch.isfinite(res_bad_w.unit_losses).all())
+        )
+
+        # Direct `step()` check on BOTH unwired & wired (including closed write window tick k=1 on wired!)
+        def _check_direct_step_nan_inf(b_cur: ProcessBatch, inject_k: int) -> bool:
+            st_d = reset(b_cur, calm=True)
+            z_act = torch.zeros((b_cur.n, b_cur.nmv), dtype=b_cur.dtype, device=b_cur.device)
+            for kk in range(inject_k):
+                st_d, _ = step(b_cur, st_d, z_act, kk, calm=True)
+            a_bad = z_act.clone()
+            a_bad[0, 0] = float("nan")
+            a_bad[1, 0] = float("inf")
+            a_bad[2, min(1, b_cur.nmv - 1)] = float("-inf")
+            st_d, out_d = step(b_cur, st_d, a_bad, inject_k, calm=True)
+            ok_hit = (
+                out_d.fail.tolist() == [True, True, True, False]
+                and st_d.fail.tolist() == [True, True, True, False]
+                and all(abs(float(out_d.loss[j]) - L_FAIL) < 1e-6 for j in (0, 1, 2))
+                and all(abs(float(out_d.cost[j]) - L_FAIL) < 1e-6 for j in (0, 1, 2))
+                and float(out_d.loss[3]) < L_FAIL
+                and bool(torch.isfinite(out_d.loss).all())
+            )
+            # Verify fail stays latched with L_FAIL on subsequent finite step
+            st_d2, out_d2 = step(b_cur, st_d, z_act, inject_k + 1, calm=True)
+            ok_latch = (
+                out_d2.fail.tolist() == [True, True, True, False]
+                and st_d2.fail.tolist() == [True, True, True, False]
+                and all(abs(float(out_d2.loss[j]) - L_FAIL) < 1e-6 for j in (0, 1, 2))
+                and float(out_d2.loss[3]) < L_FAIL
+            )
+            return bool(ok_hit and ok_latch)
+
+        ok5_direct_unwired = _check_direct_step_nan_inf(lin_b, inject_k=0)
+        ok5_direct_wired_open = _check_direct_step_nan_inf(wired_b, inject_k=0)
+        ok5_direct_wired_closed = _check_direct_step_nan_inf(wired_b, inject_k=1)
+
         # Also test step-0 failure gives exact 500.0
         wl_exact = window_loss(
             torch.zeros(10, 2),
@@ -543,12 +735,24 @@ def conform(
             torch.zeros(10, 2, dtype=torch.bool),
             k_first=0,
         )
-        ok5 = ok5 and abs(float(wl_exact[0]) - L_FAIL) < 1e-9 and abs(float(wl_exact[1])) < 1e-9
+        ok5 = bool(
+            ok5_runner_unwired
+            and ok5_runner_wired
+            and ok5_direct_unwired
+            and ok5_direct_wired_open
+            and ok5_direct_wired_closed
+            and abs(float(wl_exact[0]) - L_FAIL) < 1e-9
+            and abs(float(wl_exact[1])) < 1e-9
+        )
         results.append(
             GateResult(
                 name="nan_inf_action_fail_and_lfail",
                 passed=ok5,
-                detail=f"failed={failed_flags}, unit_losses={[round(float(x), 2) for x in res_bad.unit_losses]}, k0_fail={float(wl_exact[0]):.1f}",
+                detail=(
+                    f"runner(unwired={ok5_runner_unwired}, wired={ok5_runner_wired}); "
+                    f"direct_step(unwired={ok5_direct_unwired}, wired_open={ok5_direct_wired_open}, "
+                    f"wired_closed={ok5_direct_wired_closed}); k0_fail={float(wl_exact[0]):.1f}"
+                ),
                 elapsed_s=time.perf_counter() - t0,
             )
         )

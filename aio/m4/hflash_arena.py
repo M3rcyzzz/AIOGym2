@@ -380,10 +380,10 @@ def verify_training_catalog_coverage(
                     )
                 observed_mech_counts[pname] += 1
             elif fam == "hflash_linear":
-                if not (0 <= seed_v < HFLASH_LINEAR_TRAIN_SEED_MAX):
+                if not (HFLASH_LINEAR_TRAIN_SEED_MIN <= seed_v < HFLASH_LINEAR_TRAIN_SEED_MAX):
                     raise ValueError(
-                        f"ZERO-LEAKAGE VIOLATION at step {step_idx}: linear seed={seed_v} >= "
-                        f"{HFLASH_LINEAR_TRAIN_SEED_MAX}"
+                        f"ZERO-LEAKAGE VIOLATION at step {step_idx}: linear seed={seed_v} outside "
+                        f"[{HFLASH_LINEAR_TRAIN_SEED_MIN}, {HFLASH_LINEAR_TRAIN_SEED_MAX})"
                     )
                 linear_batches += 1
                 excl_step = {str(x) for x in desc.get("exclude_families", ())}
@@ -4579,6 +4579,7 @@ class HflashPretrainArena:
         return cost.to(device=out_dev, dtype=f32), metrics.to(device=out_dev, dtype=f32)
 
 
+HFLASH_LINEAR_TRAIN_SEED_MIN: int = 10_000_000
 HFLASH_LINEAR_TRAIN_SEED_MAX: int = 800_000_000
 
 HFLASH_LINEAR_MIXTURES: tuple[str, ...] = (
@@ -4727,10 +4728,12 @@ class HflashLinearArena(HflashPretrainArena):
         independent_readback_modes: Optional[Sequence[str]] = None,
         work_order_cfg: Optional[Mapping[str, Any]] = None,
     ) -> None:
-        if not allow_eval_seed and not (0 <= int(seed) < HFLASH_LINEAR_TRAIN_SEED_MAX):
+        if not allow_eval_seed and not (HFLASH_LINEAR_TRAIN_SEED_MIN <= int(seed) < HFLASH_LINEAR_TRAIN_SEED_MAX):
             raise ValueError(
-                f"ZERO-LEAKAGE VIOLATION: HflashLinearArena training seed must be in [0, {HFLASH_LINEAR_TRAIN_SEED_MAX}), "
-                f"got {seed} (pass allow_eval_seed=True strictly for isolated tests)"
+                f"ZERO-LEAKAGE VIOLATION: HflashLinearArena training seed must be in "
+                f"[{HFLASH_LINEAR_TRAIN_SEED_MIN}, {HFLASH_LINEAR_TRAIN_SEED_MAX}) "
+                f"([10_000_000, 799_999_999] inclusive), got {seed} "
+                f"(pass allow_eval_seed=True strictly for isolated eval/dev/unit tests)"
             )
         if prior not in ("full", "primary", "primary_only", "mixed", "none"):
             raise ValueError(
@@ -5304,6 +5307,7 @@ __all__ = [
     "HFLASH_PRETRAIN_DIMS",
     "HFLASH_LINEAR_FAMILIES",
     "HFLASH_LINEAR_MIXTURES",
+    "HFLASH_LINEAR_TRAIN_SEED_MIN",
     "HFLASH_LINEAR_TRAIN_SEED_MAX",
     "MECH_PORT_EXECUTION_MODES",
     "PLANT_SOLVER_FIDELITIES",

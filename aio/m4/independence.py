@@ -562,7 +562,7 @@ def build_default_release_independence_inventories(
     handover / public regression suites and the sealed release draw suspends the independence claim.
     """
     import hflash
-    from aio.blind_audit import TRAIN_SEED_MAX, assert_fresh_audit_seed
+    from aio.blind_audit import assert_fresh_audit_seed, derive_blind_mimo_seed
     from aio.m2_env import UNIVERSAL_M2_MIXTURE
     from aio.m4.arena import M4_DEV_SEED_BASE
     from hflash.bench.suites import build_suite_batches
@@ -636,8 +636,7 @@ def build_default_release_independence_inventories(
         )
         mimo_units: list[UnitFingerprint] = []
         for _name, dims, idx in mimo_configs:
-            s_i = TRAIN_SEED_MAX + 1 + int(seed_ok) * len(mimo_configs) + idx
-            assert_fresh_audit_seed(s_i)
+            s_i = derive_blind_mimo_seed(seed_ok, idx, len(mimo_configs))
             n_eff = max(2, int(blind_mimo_units) // 2) if dims[0] >= 36 else max(2, int(blind_mimo_units))
             b_rel = hflash.build(
                 n_eff,

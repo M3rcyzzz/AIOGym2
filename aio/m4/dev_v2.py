@@ -570,11 +570,9 @@ def _rollout_stitch_pair(
         raw_a = ctl.act(obs_stitched)
         a_raw = _normalize_action(raw_a, 1, int(n_loops), dev, dt)
         a_raw_can = a_raw.index_select(-1, inv_mv_perm) if n_loops > 1 else a_raw
-        bad_act_can = (
-            ~torch.isfinite(a_raw_can)
-            if (not loop0_stopped)
-            else torch.zeros_like(a_raw_can, dtype=torch.bool)
-        )
+        # Always evaluate finiteness across ALL loops (including companions after loop0_stopped=True)
+        # so companion non-finite action failures remain accurately latched in stitch diagnostics.
+        bad_act_can = ~torch.isfinite(a_raw_can)
         bad_any_act = bool(bad_act_can.any().item())
         act_can = a_raw_can.nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
 
