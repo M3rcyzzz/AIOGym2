@@ -73,8 +73,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Enable M.6.3 M3 fix: count physical active nodes (w_all.sum()) instead of dual slots in log_n",
     )
     ap.add_argument(
-        "--compact-ms", action=argparse.BooleanOptionalAction, default=True,
-        help="Enable PR #756 zero-sync compact Ms=M fast-path on known-sign batches/episodes",
+        "--compact-ms", action=argparse.BooleanOptionalAction, default=None,
+        help="Enable PR #756 zero-sync compact Ms=M fast-path on known-sign batches/episodes (default: True)",
+    )
+    ap.add_argument(
+        "--shape-bucketing", action=argparse.BooleanOptionalAction, default=None,
+        help="Enable PR #776 static 9-bucket shape padding in Phase 1 rollouts & updates (zero recompiles across N=2..48)",
+    )
+    ap.add_argument(
+        "--cuda-graph-rollout", action=argparse.BooleanOptionalAction, default=None,
+        help="Enable PR #777 CUDAGraphM6Stepper + ZeroSyncAIOM2Stepper + PreallocatedRolloutFrameBuffer in Phase 1 rollouts",
+    )
+    ap.add_argument(
+        "--b3-fastpath", action=argparse.BooleanOptionalAction, default=None,
+        help="Enable PR #778 Best-of-3 1x shared prehistory + sparse 2B+K Oracle compaction + cached WCL-Oracle QP fast-path",
+    )
+    ap.add_argument(
+        "--g4-roofline-fastpath", action="store_true", default=False,
+        help="Blackwell G4 Roof-Line preset enabling --shape-bucketing --cuda-graph-rollout --b3-fastpath --compile --compact-ms (explicit --no-* overrides respected)",
     )
     ap.add_argument(
         "--use-latent-coord-v2", action=argparse.BooleanOptionalAction, default=False,
@@ -88,7 +104,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--seed", type=int, default=6001)
     ap.add_argument("--device", type=str, default="auto")
     ap.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=None)
-    ap.add_argument("--compile", dest="compile_model", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--compile", dest="compile_model", action=argparse.BooleanOptionalAction, default=None)
     ap.add_argument("--grad-ckpt", action=argparse.BooleanOptionalAction, default=None)
     ap.add_argument(
         "--grad-ckpt-auto", action="store_true", default=False,
@@ -267,12 +283,19 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         raise ValueError("Cannot combine --grad-ckpt-auto with --grad-ckpt / --no-grad-ckpt")
     grad_ckpt_eff = None if bool(args.grad_ckpt_auto) else _pick(args.grad_ckpt, True, True, flagship=fl)
 
+    g4_rf = bool(getattr(args, "g4_roofline_fastpath", False))
+    shape_bucketing = bool(args.shape_bucketing) if args.shape_bucketing is not None else g4_rf
+    cuda_graph_rollout = bool(args.cuda_graph_rollout) if args.cuda_graph_rollout is not None else g4_rf
+    b3_fastpath = bool(args.b3_fastpath) if args.b3_fastpath is not None else g4_rf
+    compile_model = bool(args.compile_model) if args.compile_model is not None else g4_rf
+    compact_ms = bool(args.compact_ms) if args.compact_ms is not None else True
+
     return M6TrainConfig(
         size=str(_pick(args.size, "flagship", "flagship", flagship=fl)), selective_graph=bool(args.selective_graph),
         obs_version=str(args.obs_version), action_space=str(args.action_space), edge_gate_mode=str(args.edge_gate_mode),  # type: ignore[arg-type]
         use_latent_coord_v2=bool(args.use_latent_coord_v2), edge_pipe_mode=str(args.edge_pipe_mode),  # type: ignore[arg-type]
         out_dir=str(args.out_dir), seed=int(args.seed),
-        device=str(args.device), bf16=bool(_pick(args.bf16, True, True, flagship=fl)), compile_model=bool(args.compile_model),
+        device=str(args.device), bf16=bool(_pick(args.bf16, True, True, flagship=fl)), compile_model=compile_model,
         grad_ckpt=grad_ckpt_eff, grad_ckpt_min_nodes=int(args.grad_ckpt_min_nodes),
         stage=str(args.stage), init_from=args.init_from,  # type: ignore[arg-type]
         phase1_teacher=str(args.phase1_teacher),  # type: ignore[arg-type]
@@ -300,7 +323,10 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         edge_log_n_margin=bool(args.edge_log_n_margin),
         edge_log_n_margin_coef=float(args.edge_log_n_margin_coef),
         edge_phys_log_n=bool(args.edge_phys_log_n),
-        compact_ms=bool(args.compact_ms),
+        compact_ms=compact_ms,
+        shape_bucketing=shape_bucketing,
+        cuda_graph_rollout=cuda_graph_rollout,
+        b3_fastpath=b3_fastpath,
         rma_align_coef=float(args.rma_align_coef),
         phase1_iters=int(_pick(args.phase1_iters, 500, 500, flagship=fl)),
         phase1_lr=float(_pick(args.phase1_lr, 1.5e-4, 1.5e-4, flagship=fl)),
