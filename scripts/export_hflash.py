@@ -183,9 +183,18 @@ concurrency:
   group: hflash-ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  OMP_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+  OPENBLAS_NUM_THREADS: "1"
+  NUMEXPR_NUM_THREADS: "1"
+  VECLIB_MAXIMUM_THREADS: "1"
+  OMP_WAIT_POLICY: "PASSIVE"
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
       matrix:
         python-version: ["3.10", "3.12"]
@@ -201,15 +210,19 @@ jobs:
         run: |
           python -m pip install --upgrade pip wheel setuptools
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install -e ".[test]"
+          python -m pip install -e ".[test]" pytest-xdist
       - name: Run 7-gate conformance check
         run: python -m hflash.bench check
       - name: Run unit, integration, and example tests
         run: |
+          NCPU=$(nproc 2>/dev/null || echo 2)
+          WORKERS=$(( NCPU > 2 ? NCPU - 1 : 1 ))
+          if [ "${WORKERS}" -gt 4 ]; then WORKERS=4; fi
+          echo "Running pytest with OMP_NUM_THREADS=${OMP_NUM_THREADS} across ${WORKERS} worker(s) (nproc=${NCPU})"
           if [ "${{ inputs.full_suite }}" = "true" ]; then
-            pytest tests_hflash/ -q
+            pytest tests_hflash/ -n "${WORKERS}" --dist worksteal --durations=25 -q
           else
-            pytest tests_hflash/ -m "not slow" -q
+            pytest tests_hflash/ -m "not slow" -n "${WORKERS}" --dist worksteal --durations=25 -q
           fi
       - name: Build standalone wheel and verify hygiene
         run: |
