@@ -469,11 +469,19 @@ def view_fields(
     lay: dict[str, tuple[int, int, tuple[int, ...]]],
     subset: Optional[Sequence[str]] = None,
 ) -> dict[str, torch.Tensor]:
-    return {
-        q: flat[:, a:b].reshape(flat.shape[0], *s)
-        for q, (a, b, s) in lay.items()
-        if subset is None or q in subset
-    }
+    b_sz = flat.shape[0]
+    if subset is None:
+        return {
+            q: (flat[:, a:b] if len(s) == 1 else flat[:, a:b].reshape(b_sz, *s))
+            for q, (a, b, s) in lay.items()
+        }
+    out: dict[str, torch.Tensor] = {}
+    for q in subset:
+        entry = lay.get(q)
+        if entry is not None:
+            a, b, s = entry
+            out[q] = flat[:, a:b] if len(s) == 1 else flat[:, a:b].reshape(b_sz, *s)
+    return out
 
 
 class ProcessBatch:
@@ -566,9 +574,11 @@ class ProcessBatch:
         self.meta: dict[str, Any] = dict(meta) if meta is not None else {}
         self.wiring_spec: Optional[Any] = wiring_spec
         # Precomputed lightweight runtime caches (zero host sync on subsequent steps)
-        from hflash.core.rng import compute_row_key
+        from hflash.core.rng import compute_row_key, get_j_mix
 
         self._rng_row_key: torch.Tensor = compute_row_key(self.seed, self.n, self.device)
+        self._rng_j_mix: torch.Tensor = get_j_mix(max(self.nnorm, self.nuni, 1), self.device)
+        self._zero_seg: torch.Tensor = torch.zeros(self.n, dtype=torch.long, device=self.device)
         if self.mv_perm is not None:
             if self.mv_perm.ndim == 1:
                 inv = torch.empty_like(self.mv_perm)
@@ -1130,26 +1140,38 @@ class ProcessBatch:
 
     # ---- segment schedule queries
     def seg_at(self, k: int) -> torch.Tensor:
+        if self.nseg <= 1:
+            return self._zero_seg
         return ((self.seg_k <= k).sum(1) - 1).clamp_min(0)
 
     def _params_flat(self, seg: torch.Tensor, k: Optional[int] = None) -> torch.Tensor:
+        if self.nseg <= 1:
+            return self.P[:, 0]
         P1 = self.P[self.ar, seg]
-        if k is not None and self.nseg > 1:
+        if k is not None:
             w = ((k + 1 - self.seg_k[self.ar, seg]).to(self.dtype) / self.ramp[self.ar, seg].clamp_min(1.0)).clamp(0.0, 1.0)[:, None]
             P0 = self.P[self.ar, (seg - 1).clamp_min(0)]
             P1 = P0 + w * (P1 - P0)
         return P1
 
-    def params(self, seg: torch.Tensor, k: Optional[int] = None) -> dict[str, torch.Tensor]:
-        return view_fields(self._params_flat(seg, k), self.lay)
+    def params(
+        self,
+        seg: torch.Tensor,
+        k: Optional[int] = None,
+        *,
+        subset: Optional[Sequence[str]] = None,
+    ) -> dict[str, torch.Tensor]:
+        return view_fields(self._params_flat(seg, k), self.lay, subset=subset)
 
     def _task_flat(self, seg: torch.Tensor, k: Optional[int] = None) -> torch.Tensor:
+        if self.nseg <= 1:
+            return self.T[:, 0]
         T1 = self.T[self.ar, seg]
-        if k is None or self.tgt_ramp is None or self.nseg <= 1:
+        if k is None or self.tgt_ramp is None:
             return T1
         tr = self.tgt_ramp[self.ar, seg]
         w = ((k + 1 - self.seg_k[self.ar, seg]).to(self.dtype) / tr.clamp_min(1).to(self.dtype)).clamp(0.0, 1.0)
-        w = torch.where(tr > 0, w, torch.ones_like(w))[:, None]
+        w = torch.where(tr > 0, w, 1.0)[:, None]
         T0 = self.T[self.ar, (seg - 1).clamp_min(0)]
         # Linearly interpolate only target & reachable target along tgt_ramp
         out = T1.clone()
@@ -1159,11 +1181,39 @@ class ProcessBatch:
                 out[:, a:b] = T0[:, a:b] + w * (T1[:, a:b] - T0[:, a:b])
         return out
 
-    def task(self, seg: torch.Tensor, k: Optional[int] = None) -> dict[str, torch.Tensor]:
-        return view_fields(self._task_flat(seg, k), self.tlay)
+    def task(
+        self,
+        seg: torch.Tensor,
+        k: Optional[int] = None,
+        *,
+        subset: Optional[Sequence[str]] = None,
+    ) -> dict[str, torch.Tensor]:
+        T1 = self.T[:, 0] if self.nseg <= 1 else self.T[self.ar, seg]
+        out = view_fields(T1, self.tlay, subset=subset)
+        if k is None or self.tgt_ramp is None or self.nseg <= 1:
+            return out
+        need_tgt = "tgt" in out
+        need_rtgt = "rtgt" in out
+        if not (need_tgt or need_rtgt):
+            return out
+        tr = self.tgt_ramp[self.ar, seg]
+        w = ((k + 1 - self.seg_k[self.ar, seg]).to(self.dtype) / tr.clamp_min(1).to(self.dtype)).clamp(0.0, 1.0)
+        w = torch.where(tr > 0, w, 1.0)[:, None]
+        T0 = self.T[self.ar, (seg - 1).clamp_min(0)]
+        b_sz = T0.shape[0]
+        if need_tgt:
+            a, b, s = self.tlay["tgt"]
+            t0_v = T0[:, a:b] if len(s) == 1 else T0[:, a:b].reshape(b_sz, *s)
+            out["tgt"] = t0_v + w * (out["tgt"] - t0_v)
+        if need_rtgt:
+            a, b, s = self.tlay["rtgt"]
+            r0_v = T0[:, a:b] if len(s) == 1 else T0[:, a:b].reshape(b_sz, *s)
+            out["rtgt"] = r0_v + w * (out["rtgt"] - r0_v)
+        return out
 
     def allowance_from_task(self, seg: torch.Tensor, t: dict[str, torch.Tensor], k: int) -> tuple[torch.Tensor, torch.Tensor]:
-        held = (k < self.hold_k[self.ar, seg])[:, None]
+        hk = self.hold_k[:, 0] if self.nseg <= 1 else self.hold_k[self.ar, seg]
+        held = (k < hk)[:, None]
         return torch.where(held, t["blo"], t["alo"]), torch.where(held, t["bhi"], t["ahi"])
 
     def allowance(self, k: int) -> tuple[torch.Tensor, torch.Tensor]:
