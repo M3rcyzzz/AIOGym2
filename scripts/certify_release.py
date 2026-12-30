@@ -76,7 +76,6 @@ if str(_REPO_ROOT) not in sys.path:
 
 from aio.bench_v2 import (
     ARCHIVED_V1_RAW_ONLY,
-    ARCHIVED_V1_TRACKS,
     BENCH_V2_REFS_PATH,
     BENCH_V2_REFS_SCHEMA,
     V1_CORE_6_TRACKS,
@@ -111,9 +110,7 @@ from aio.m4.control_v1 import INTERFACE_VERSION, ControlV1Session
 from aio.m4.dev_diag_720 import (
     BLIND_PRIMARY_ARMS,
     DEV_BENCH_REFS_PATH,
-    HOLD_WINDOW_SPLIT_SUITES,
     _extract_unit_scored_losses,
-    dumps_strict_json,
     load_dev_bench_refs,
     load_hold_pre32_mask,
     resolve_dev_bench_mode,
@@ -122,7 +119,6 @@ from aio.m4.dev_diag_720 import (
 )
 from aio.m4.dev_v2 import (
     DEV_V1_SCORED_TRACKS,
-    DEV_V2_NEW3_TRACKS,
     DEV_V2_SCORED_TRACKS,
     PROBE_A_SCORED_VARIANTS,
     PROBE_B_SCORED_PROBES,
