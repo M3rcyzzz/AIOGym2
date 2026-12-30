@@ -15,22 +15,115 @@ EXPORT_SCRIPT = REPO_ROOT / "scripts" / "export_hflash.py"
 
 
 def _assert_ci_workflow_hardened(ci_text: str) -> None:
-    """Guard against OpenMP spin-wait CPU starvation and unbounded serial CI runs on hosted runners."""
+    """Guard against OpenMP spin-wait CPU starvation, GNU nproc clamping, and unsharded CI runs."""
     for needle in (
         'OMP_NUM_THREADS: "1"',
         'MKL_NUM_THREADS: "1"',
         'OPENBLAS_NUM_THREADS: "1"',
         'NUMEXPR_NUM_THREADS: "1"',
         'VECLIB_MAXIMUM_THREADS: "1"',
+        'TORCH_NUM_THREADS: "1"',
         'OMP_WAIT_POLICY: "PASSIVE"',
-        "timeout-minutes:",
+        "timeout-minutes: 25",
+        "shard: [1, 2, 3]",
+        "HFLASH_TEST_SHARD:",
+        "os.sched_getaffinity(0)",
         "pytest-xdist",
         "--dist worksteal",
         "--durations=25",
     ):
         assert needle in ci_text, f"Exported Hflash CI workflow missing required setting: {needle!r}"
+    # GNU `nproc` without `--all` clamps to OMP_NUM_THREADS=1 and silently serializes xdist to -n 1.
+    assert "$(nproc" not in ci_text, "Hflash CI must not rely on GNU nproc (clamped by OMP_NUM_THREADS=1)"
     bad_word = "a" + "p" + "c"
     assert re.search(bad_word, ci_text, re.IGNORECASE) is None, "Forbidden acronym leaked into Hflash CI workflow"
+
+
+def test_hflash_conftest_sharding_exact_partition_and_thread_pinning(tmp_path: pathlib.Path):
+    """Verify tests_hflash/conftest.py partitions tests disjointly/exhaustively and pins torch threads."""
+    import importlib.util
+
+    conftest_path = REPO_ROOT / "tests_hflash" / "conftest.py"
+    assert conftest_path.exists(), f"Missing {conftest_path}"
+    spec = importlib.util.spec_from_file_location("_hflash_conftest_check", conftest_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # 1. Exact disjoint & exhaustive partition across N in {1, 2, 3, 4} + path separator invariance
+    sample_ids = [f"tests_hflash/test_mod_{i // 7}.py::test_case_{i}" for i in range(60)]
+    for total in (1, 2, 3, 4):
+        seen: list[str] = []
+        for idx in range(1, total + 1):
+            sel, desel = mod._partition_items_for_shard(sample_ids, idx, total)
+            assert len(sel) + len(desel) == len(sample_ids)
+            assert set(sel).isdisjoint(desel)
+            seen.extend(sel)
+        assert sorted(seen) == sorted(sample_ids), f"Shard partition mismatch for total={total}"
+
+    for nid in sample_ids[:10]:
+        assert mod._shard_for_nodeid(nid, 3) == mod._shard_for_nodeid(nid.replace("/", "\\"), 3)
+
+    for bad in ("0/3", "4/3", "1/0", "bad", "1/2/3"):
+        with pytest.raises(pytest.UsageError):
+            mod._parse_shard_spec(bad)
+
+    # 2. Subprocess check: conftest pins both intra-op and inter-op PyTorch threads to 1 under OMP_NUM_THREADS=1
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT)
+    env["OMP_NUM_THREADS"] = "1"
+    env["TORCH_NUM_THREADS"] = "1"
+    env.pop("HFLASH_TEST_SHARD", None)
+    probe = (
+        "import importlib.util, torch; "
+        f"spec = importlib.util.spec_from_file_location('_cf', {str(conftest_path)!r}); "
+        "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+        "res = m._configure_single_thread_torch(); "
+        "assert res == (1, 1), f'Expected (1, 1), got {res}'; "
+        "assert torch.get_num_threads() == 1 and torch.get_num_interop_threads() == 1; "
+        "print('TORCH_THREADS_OK', res)"
+    )
+    proc = subprocess.run([sys.executable, "-c", probe], cwd=str(tmp_path), env=env, capture_output=True, text=True, check=True)
+    assert "TORCH_THREADS_OK (1, 1)" in proc.stdout
+
+    # 3. End-to-end pytest collection check across all 3 shards of test_modern_suite.py == exact unsharded set
+    def _collect(shard_val: str | None) -> list[str]:
+        e = dict(env)
+        if shard_val is None:
+            e.pop("HFLASH_TEST_SHARD", None)
+        else:
+            e["HFLASH_TEST_SHARD"] = shard_val
+        p = subprocess.run(
+            [sys.executable, "-m", "pytest", str(REPO_ROOT / "tests_hflash" / "test_modern_suite.py"), "--collect-only", "-q"],
+            cwd=str(REPO_ROOT),
+            env=e,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return [line.strip() for line in p.stdout.splitlines() if "::" in line]
+
+    full = _collect(None)
+    assert len(full) >= 30
+    sharded: list[str] = []
+    for k in (1, 2, 3):
+        part = _collect(f"{k}/3")
+        assert len(part) > 0, f"Expected non-empty shard {k}/3"
+        sharded.extend(part)
+    assert len(sharded) == len(set(sharded))
+    assert sorted(sharded) == sorted(full)
+
+    # 4. Atomic nominal.json store leaves zero stray .tmp files
+    from hflash.engine import flow
+
+    orig_nom = flow.NOMINAL
+    try:
+        flow.NOMINAL = tmp_path / "nominal.json"
+        flow._store("demo", {"sig": "abc", "x": [1.0]})
+        assert flow._stored() == {"demo": {"sig": "abc", "x": [1.0]}}
+        assert not list(tmp_path.glob("*.tmp"))
+    finally:
+        flow.NOMINAL = orig_nom
 
 
 def test_hflash_ci_workflow_prevents_omp_starvation():
@@ -72,6 +165,7 @@ def test_standalone_export_wheel_and_isolated_conform(tmp_path: pathlib.Path):
         "hflash/studio/server.py",
         "hflash/studio/static/index.html",
         "studio/package.json",
+        "tests_hflash/conftest.py",
         "tests_hflash/test_end_to_end_suites.py",
         "tests_hflash/test_studio.py",
         "examples/hflash/01_single_plant.py",
