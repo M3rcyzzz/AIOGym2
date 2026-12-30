@@ -119,12 +119,21 @@ def _run_stay(
     strict_window_horizon: bool = False,
     calm: bool = False,
     cold_start_prev_u: Literal["equilibrium", "current"] = "equilibrium",
+    cold_start_held_sample: Literal["noiseless", "observed"] = "noiseless",
     include_wiring_role: bool = False,
     trace_indices: Optional[Sequence[int]] = None,
     audit_diff_tol: float = 1e-3,
     audit_flat_min_k: int = 130,
 ) -> RolloutResult:
     """Shared continuous `own-stay` execution core (`lead=None`, zero teleports across windows)."""
+    if cold_start_prev_u not in ("equilibrium", "current"):
+        raise ValueError(
+            f"Unsupported cold_start_prev_u={cold_start_prev_u!r}; expected 'equilibrium' or 'current'"
+        )
+    if cold_start_held_sample not in ("noiseless", "observed"):
+        raise ValueError(
+            f"Unsupported cold_start_held_sample={cold_start_held_sample!r}; expected 'noiseless' or 'observed'"
+        )
     if isinstance(batches, ProcessBatch):
         batch_list = [batches]
     else:
@@ -186,7 +195,12 @@ def _run_stay(
             eff_unpaired = bool(unpaired or batch.meta.get("unpaired", False))
             if st is None:
                 restarted = torch.zeros(batch.n, dtype=torch.bool, device=batch.device)
-                st = reset(batch, calm=calm, cold_start_prev_u=cold_start_prev_u)
+                st = reset(
+                    batch,
+                    calm=calm,
+                    cold_start_prev_u=cold_start_prev_u,
+                    cold_start_held_sample=cold_start_held_sample,
+                )
                 if privileged:
                     ctl.reset(batch)
                 else:
@@ -198,7 +212,13 @@ def _run_stay(
                     ctl.reset(spec)
             else:
                 restarted = (st.fail | st.tripped).clone()
-                st = resume(batch, st, calm=calm, cold_start_prev_u=cold_start_prev_u)
+                st = resume(
+                    batch,
+                    st,
+                    calm=calm,
+                    cold_start_prev_u=cold_start_prev_u,
+                    cold_start_held_sample=cold_start_held_sample,
+                )
                 if privileged:
                     if hasattr(ctl, "resume"):
                         ctl.resume(batch)
@@ -379,6 +399,7 @@ def _run_stay(
         "obs_capabilities": dict(profile.capabilities),
         "required_capabilities": list(require_capabilities),
         "cold_start_prev_u": cold_start_prev_u,
+        "cold_start_held_sample": cold_start_held_sample,
         "include_wiring_role": bool(include_wiring_role),
         "steps_per_window": int(n_steps),
         "n_windows": len(batch_list),
@@ -422,6 +443,9 @@ class PublicRunner:
     Pass `include_wiring_role=True` to opt in to exposing policy-visible, public-MV-ordered
     `"wiring_role_id"` in `Obs` and `PublicSpec.mv_wiring_role_id` (masked by
     `expose_role_to_policy`; defaults to `False` for bit-exact locked compatibility, #735).
+    Pass `cold_start_held_sample="observed"` to opt in to initializing slow-analyzer hold/pending
+    buffers from the tick-0 public reading instead of noiseless `yt` (defaults to `"noiseless"`
+    for bit-exact locked compatibility, #739).
     """
 
     def __init__(
@@ -434,11 +458,16 @@ class PublicRunner:
         strict_window_horizon: bool = False,
         calm: bool = False,
         cold_start_prev_u: Literal["equilibrium", "current"] = "equilibrium",
+        cold_start_held_sample: Literal["noiseless", "observed"] = "noiseless",
         include_wiring_role: bool = False,
     ) -> None:
         if cold_start_prev_u not in ("equilibrium", "current"):
             raise ValueError(
                 f"Unsupported cold_start_prev_u={cold_start_prev_u!r}; expected 'equilibrium' or 'current'"
+            )
+        if cold_start_held_sample not in ("noiseless", "observed"):
+            raise ValueError(
+                f"Unsupported cold_start_held_sample={cold_start_held_sample!r}; expected 'noiseless' or 'observed'"
             )
         self.units = units
         self.unpaired = bool(unpaired)
@@ -449,6 +478,7 @@ class PublicRunner:
         self.strict_window_horizon = bool(strict_window_horizon)
         self.calm = bool(calm)
         self.cold_start_prev_u: Literal["equilibrium", "current"] = cold_start_prev_u
+        self.cold_start_held_sample: Literal["noiseless", "observed"] = cold_start_held_sample
         self.include_wiring_role = bool(include_wiring_role)
 
     def run(
@@ -480,6 +510,7 @@ class PublicRunner:
             strict_window_horizon=self.strict_window_horizon,
             calm=self.calm,
             cold_start_prev_u=self.cold_start_prev_u,
+            cold_start_held_sample=self.cold_start_held_sample,
             include_wiring_role=self.include_wiring_role,
             trace_indices=trace_indices,
             audit_diff_tol=audit_diff_tol,
@@ -503,11 +534,16 @@ class PrivilegedRunner:
         strict_window_horizon: bool = False,
         calm: bool = False,
         cold_start_prev_u: Literal["equilibrium", "current"] = "equilibrium",
+        cold_start_held_sample: Literal["noiseless", "observed"] = "noiseless",
         include_wiring_role: bool = False,
     ) -> None:
         if cold_start_prev_u not in ("equilibrium", "current"):
             raise ValueError(
                 f"Unsupported cold_start_prev_u={cold_start_prev_u!r}; expected 'equilibrium' or 'current'"
+            )
+        if cold_start_held_sample not in ("noiseless", "observed"):
+            raise ValueError(
+                f"Unsupported cold_start_held_sample={cold_start_held_sample!r}; expected 'noiseless' or 'observed'"
             )
         self.units = units
         self.unpaired = bool(unpaired)
@@ -518,6 +554,7 @@ class PrivilegedRunner:
         self.strict_window_horizon = bool(strict_window_horizon)
         self.calm = bool(calm)
         self.cold_start_prev_u: Literal["equilibrium", "current"] = cold_start_prev_u
+        self.cold_start_held_sample: Literal["noiseless", "observed"] = cold_start_held_sample
         self.include_wiring_role = bool(include_wiring_role)
 
     def run(
@@ -544,6 +581,7 @@ class PrivilegedRunner:
             strict_window_horizon=self.strict_window_horizon,
             calm=self.calm,
             cold_start_prev_u=self.cold_start_prev_u,
+            cold_start_held_sample=self.cold_start_held_sample,
             include_wiring_role=self.include_wiring_role,
             trace_indices=trace_indices,
             audit_diff_tol=audit_diff_tol,
