@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Clean CLI for Pure Black-Box, Teacher-Free, Zero-Critic Phase 2 `CRN-RLOO v2` (AIO M.6).
+
+Example (Blackwell G4 Phase 2 from a warm-started Phase 1 `best_full720.pt`):
+  python scripts/train_m6_rloo_v2.py \
+    --init-from runs/s6209/best_full720.pt \
+    --out-dir runs/s6210_rloo_v2 \
+    --steps 500 --batch-units 8 --group-size 8 \
+    --t-bptt 192 --t-tail 192 --lr 1e-5 \
+    --anchor-weight 0.25 --ar1-rho 0.88 --max-explore-mvs 4 \
+    --eval-every 25 --eval-mode screen_384 --device cuda
+"""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import sys
+from typing import Optional, Sequence
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from aio.m4.dev_diag_720 import DEFAULT_SUITE_ORDER as DEV_DIAG_SUITE_ORDER, DEV_DIAG_SUITES
+from aio.m6.rloo_v2_trainer import RLOOV2TrainConfig, RLOOV2Trainer
+
+
+def _parse_int_csv(raw: Optional[str], *, flag_name: str, allow_zero: bool = False) -> tuple[int, ...]:
+    if raw is None or str(raw).strip() == "":
+        return ()
+    out = [int(tok.strip()) for tok in str(raw).split(",") if tok.strip()]
+    for v in out:
+        if v < 0 or ((not allow_zero) and v == 0):
+            raise ValueError(f"{flag_name} entries must be {'>= 0' if allow_zero else '> 0'}, got {v!r}")
+    return tuple(out)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="Pure Black-Box, Teacher-Free, Zero-Critic Phase 2 CRN-RLOO v2 Trainer CLI"
+    )
+    ap.add_argument("--init-from", type=str, default=None, help="Path to Phase 1 deploy or training checkpoint (.pt)")
+    ap.add_argument("--model-size", type=str, default="small", help="Fallback M6 size when --init-from is omitted")
+    ap.add_argument("--out-dir", "--out", dest="out_dir", type=str, default="runs/m6_rloo_v2")
+    ap.add_argument("--steps", type=int, default=500)
+    ap.add_argument("--seed", type=int, default=6210)
+    ap.add_argument("--device", type=str, default="auto")
+    ap.add_argument("--resume", nargs="?", const="AUTO", default="AUTO")
+
+    # Core CRN-RLOO v2 algorithmic flags
+    ap.add_argument("--batch-units", type=int, default=8)
+    ap.add_argument("--max-units-24", type=int, default=4)
+    ap.add_argument("--max-units-48", type=int, default=2)
+    ap.add_argument("--max-units-mech", type=int, default=4)
+    ap.add_argument("--group-size", type=int, default=8)
+    ap.add_argument("--t-bptt", type=int, default=192)
+    ap.add_argument("--t-tail", type=int, default=192)
+    ap.add_argument("--gamma", type=float, default=0.996)
+    ap.add_argument("--ar1-rho", type=float, default=0.88)
+    ap.add_argument("--sigma-min", type=float, default=0.08)
+    ap.add_argument("--sigma-max", type=float, default=0.16)
+    ap.add_argument("--sigma-init", type=float, default=0.12)
+    ap.add_argument("--max-explore-mvs", type=int, default=4)
+    ap.add_argument(
+        "--share-mv-mask-across-group",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    ap.add_argument("--ppo-clip", type=float, default=0.15)
+    ap.add_argument("--ppo-epochs", type=int, default=2)
+    ap.add_argument("--microbatch-units", type=int, default=2)
+    ap.add_argument("--anchor-weight", type=float, default=0.25)
+    ap.add_argument("--anchor-beta", type=float, default=0.05)
+    ap.add_argument("--anchor-outer-pi-mult", type=float, default=2.0)
+    ap.add_argument("--anchor-quiet-mult", type=float, default=3.0)
+    ap.add_argument("--anchor-quiet-thresh", type=float, default=0.02)
+    ap.add_argument("--log-std-anchor-weight", type=float, default=0.0)
+    ap.add_argument("--surv-weight", type=float, default=4.0)
+    ap.add_argument("--op-std-floor", type=float, default=0.5)
+    ap.add_argument("--adv-clip", type=float, default=4.0)
+    ap.add_argument("--lr", type=float, default=1e-5)
+    ap.add_argument("--lr-min-ratio", type=float, default=0.15)
+    ap.add_argument("--lr-warmup-steps", type=int, default=5)
+    ap.add_argument("--weight-decay", type=float, default=1e-2)
+    ap.add_argument("--grad-clip", type=float, default=1.0)
+    ap.add_argument("--ema-tau", type=float, default=0.05)
+    ap.add_argument("--ent-coef", type=float, default=0.0)
+    ap.add_argument("--optimizer", type=str, default="adamw", choices=("adamw", "muon_adamw"))
+    ap.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--grad-ckpt", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--grad-ckpt-min-nodes", type=int, default=48)
+
+    # Curriculum, compact fast-path & HFlash environment options
+    ap.add_argument("--use-handover-curriculum", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--handover-continuous-prob", type=float, default=0.20)
+    ap.add_argument("--handover-max-loops", type=int, default=48)
+    ap.add_argument("--use-compact-ms", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--prefix-choices", type=str, default="0,32,64,128")
+    ap.add_argument("--use-work-order", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--use-mother-graph", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--include-siso", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument(
+        "--guard-mode",
+        type=str,
+        default="adaptive_fast",
+        choices=("adaptive", "adaptive_fast", "static_guarded", "fixed"),
+    )
+
+    # Eval, checkpointing & workers
+    ap.add_argument("--eval-every", type=int, default=25)
+    ap.add_argument("--eval-mode", type=str, default="screen_384", choices=("full_720", "screen_384", "none"))
+    ap.add_argument("--full-eval-steps", type=str, default="50,100,200,350,500")
+    ap.add_argument("--eval-suites", type=str, default=",".join(DEV_DIAG_SUITE_ORDER))
+    ap.add_argument("--save-every", type=int, default=25)
+    ap.add_argument("--env-workers", type=int, default=0)
+    ap.add_argument("--env-prefetch", type=int, default=8)
+    return ap
+
+
+def build_config_from_args(args: argparse.Namespace) -> RLOOV2TrainConfig:
+    suites = tuple(s.strip() for s in str(args.eval_suites).split(",") if s.strip())
+    for s in suites:
+        if s not in DEV_DIAG_SUITES:
+            raise ValueError(f"Unknown --eval-suites entry {s!r}; valid: {tuple(DEV_DIAG_SUITES.keys())}")
+    prefixes = _parse_int_csv(args.prefix_choices, flag_name="--prefix-choices", allow_zero=True) or (0,)
+    full_steps = _parse_int_csv(args.full_eval_steps, flag_name="--full-eval-steps")
+
+    return RLOOV2TrainConfig(
+        group_size=int(args.group_size),
+        t_bptt=int(args.t_bptt),
+        t_tail=int(args.t_tail),
+        gamma=float(args.gamma),
+        ar1_rho=float(args.ar1_rho),
+        sigma_min=float(args.sigma_min),
+        sigma_max=float(args.sigma_max),
+        sigma_init=float(args.sigma_init),
+        max_explore_mvs=int(args.max_explore_mvs),
+        share_mv_mask_across_group=bool(args.share_mv_mask_across_group),
+        ppo_clip=float(args.ppo_clip),
+        ppo_epochs=int(args.ppo_epochs),
+        microbatch_units=int(args.microbatch_units),
+        anchor_weight=float(args.anchor_weight),
+        anchor_beta=float(args.anchor_beta),
+        anchor_outer_pi_mult=float(args.anchor_outer_pi_mult),
+        anchor_quiet_mult=float(args.anchor_quiet_mult),
+        anchor_quiet_thresh=float(args.anchor_quiet_thresh),
+        log_std_anchor_weight=float(args.log_std_anchor_weight),
+        surv_weight=float(args.surv_weight),
+        op_std_floor=float(args.op_std_floor),
+        adv_clip=float(args.adv_clip),
+        lr=float(args.lr),
+        lr_min_ratio=float(args.lr_min_ratio),
+        lr_warmup_steps=int(args.lr_warmup_steps),
+        weight_decay=float(args.weight_decay),
+        grad_clip=float(args.grad_clip),
+        ema_tau=float(args.ema_tau),
+        ent_coef=float(args.ent_coef),
+        bf16=bool(args.bf16),
+        grad_ckpt=bool(args.grad_ckpt),
+        grad_ckpt_min_nodes=int(args.grad_ckpt_min_nodes),
+        use_handover_curriculum=bool(args.use_handover_curriculum),
+        handover_continuous_prob=float(args.handover_continuous_prob),
+        handover_max_loops=int(args.handover_max_loops),
+        use_compact_ms=bool(args.use_compact_ms),
+        out_dir=str(args.out_dir),
+        init_from=args.init_from,
+        steps=int(args.steps),
+        seed=int(args.seed),
+        device=str(args.device),
+        batch_units=int(args.batch_units),
+        max_units_24=int(args.max_units_24),
+        max_units_48=int(args.max_units_48),
+        max_units_mech=int(args.max_units_mech),
+        prefix_choices=prefixes,
+        use_work_order=bool(args.use_work_order),
+        use_mother_graph=bool(args.use_mother_graph),
+        include_siso=bool(args.include_siso),
+        guard_mode=str(args.guard_mode),  # type: ignore[arg-type]
+        optimizer=str(args.optimizer),  # type: ignore[arg-type]
+        eval_every=int(args.eval_every),
+        eval_mode=str(args.eval_mode),  # type: ignore[arg-type]
+        full_eval_steps=full_steps,
+        eval_suites=suites or DEV_DIAG_SUITE_ORDER,
+        save_every=int(args.save_every),
+        env_workers=int(args.env_workers),
+        env_prefetch=int(args.env_prefetch),
+        resume=args.resume,
+        model_size=str(args.model_size),
+    )
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    cfg = build_config_from_args(args)
+    summary = RLOOV2Trainer(cfg).train()
+    print(
+        f"[m6:rloo-v2] done: step={summary['completed_step']} "
+        f"best_screen={summary['best_screen_score']}@{summary['best_screen_step']} "
+        f"best_full720={summary['best_full720_score']}@{summary['best_full720_step']}",
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
