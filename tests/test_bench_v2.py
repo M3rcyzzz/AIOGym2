@@ -140,14 +140,14 @@ def test_batch_sha256_determinism_and_scale_equivalence() -> None:
     # Mutation sensitivity: perturbing a plant tensor OR a wiring parameter changes batch_sha256
     orig_slew = wb_1.c["slew"].clone()
     wb_1.c["slew"] = orig_slew + 0.01
-    assert compute_track_batch_sha256([wb_1], tag="wired-cascade-12x5-v2") != sha_w1
+    assert compute_track_batch_sha256([wb_1], tag="wired-cascade-12x5-v2", version="v1") != sha_w1
     wb_1.c["slew"] = orig_slew
     assert wb_1.wiring_spec is not None
     orig_kp = wb_1.wiring_spec.kp.clone()
     wb_1.wiring_spec.kp = orig_kp + 0.05
-    assert compute_track_batch_sha256([wb_1], tag="wired-cascade-12x5-v2") != sha_w1
+    assert compute_track_batch_sha256([wb_1], tag="wired-cascade-12x5-v2", version="v1") != sha_w1
     wb_1.wiring_spec.kp = orig_kp
-    assert compute_track_batch_sha256([wb_1], tag="wired-cascade-12x5-v2") == sha_w1
+    assert compute_track_batch_sha256([wb_1], tag="wired-cascade-12x5-v2", version="v1") == sha_w1
 
     bnd, sha_sc1 = build_scale_invariance_n48_cases(n_targets=1, n_companions=7, steps=96, device="cpu")
     _, sha_sc2 = build_scale_invariance_n48_cases(n_targets=1, n_companions=7, steps=96, device="cpu")

@@ -735,6 +735,17 @@ def step_linear(
             y = torch.where(isbad, last, ym)
 
         # ---- cost on true values against delayed reachable reference
+        # Semantics (#727):
+        #   - `ref` (from `thist`) is the delayed literal public work-order target (`cv_target`),
+        #     giving `err = (yt - ref) / band * trk`.
+        #   - `rref` (from `rhist`) is the delayed feasible steady-state reference (`rtgt`).
+        #   - On resting economic-push rows (`c["rst"] > 0`), the official H5 physical loss `J`
+        #     evaluates `erc = (yt - rref) / band` (and `huber_d = HUBER`) so an infeasible push
+        #     target clamped by active constraints is scored against the feasible steady point.
+        #     When constraints bind, `erc` can intentionally differ from or oppose the literal
+        #     public `cv_target` error. Neither `rst` nor `rhist` is leaked into public `observe()`;
+        #     use `hflash.bench.audit.compute_public_work_order_audit` (or
+        #     `RolloutResult.work_order_audit`) to audit both errors separately.
         ref, alo, ahi, zlo, zhi, rref = _reference(
             st, P, phi, c, t, dmax, delay_mode=delay_mode, phi_hist=phi_hist
         )

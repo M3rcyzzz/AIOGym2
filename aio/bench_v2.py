@@ -79,6 +79,7 @@ from aio.m6.model import M6Policy, m6_model_name
 from aio.m7.controller import AIOM7PublicController
 from aio.m7.model import M7Policy, m7_model_name
 from aio.nodiff_env import DEV_VAL_SEED_RANGE, EVAL_SEED_RANGES, TRAIN_SEED_MAX, TRAIN_SEED_MIN
+from hflash.control.oracle import _hash_wiring_spec
 from hflash.bench.runner import _normalize_action
 from hflash.bench.scale import (
     compute_tau_floor,
@@ -453,7 +454,44 @@ def score_per_unit_v2(
     }
 
 
-def compute_track_batch_sha256(batches: Sequence[ProcessBatch], *, tag: str = "") -> str:
+BENCH_V2_BATCH_DIGEST_V1: str = "aiogym-bench-v2-batch-canonical-v1"
+BENCH_V2_BATCH_DIGEST_V2: str = "aiogym-bench-v2-batch-canonical-v2"
+
+
+def track_batch_digest_version(
+    batches: Sequence[ProcessBatch],
+    *,
+    version: str = "auto",
+) -> str:
+    """Resolve the canonical Bench v2 track digest version tag (`v1` or `v2`).
+
+    - Unwired batches default to `aiogym-bench-v2-batch-canonical-v1` (bit-exact locked compatibility).
+    - Wired batches (`any(b.wiring_spec is not None for b in batches)`) default to
+      `aiogym-bench-v2-batch-canonical-v2`, covering ALL `CompiledWiring` execution & public-obs
+      fields (including `in_flight_policy_id`, `auth_schedule`, `zero_delta_policy_id`,
+      `readback_spec`, and all compiled wiring tensors/metadata).
+    - Pass `version="v1"` explicitly for read-only verification of legacy locked `bench_v2_refs.json`.
+    """
+    ver_norm = str(version).strip().lower()
+    if ver_norm not in ("auto", "v1", "v2", BENCH_V2_BATCH_DIGEST_V1, BENCH_V2_BATCH_DIGEST_V2):
+        raise ValueError(
+            f"Unsupported Bench v2 batch digest version={version!r}; "
+            f"expected 'auto', 'v1', 'v2', {BENCH_V2_BATCH_DIGEST_V1!r}, or {BENCH_V2_BATCH_DIGEST_V2!r}"
+        )
+    if ver_norm in ("v1", BENCH_V2_BATCH_DIGEST_V1):
+        return BENCH_V2_BATCH_DIGEST_V1
+    if ver_norm in ("v2", BENCH_V2_BATCH_DIGEST_V2):
+        return BENCH_V2_BATCH_DIGEST_V2
+    has_wiring = any(b.wiring_spec is not None for b in batches)
+    return BENCH_V2_BATCH_DIGEST_V2 if has_wiring else BENCH_V2_BATCH_DIGEST_V1
+
+
+def compute_track_batch_sha256(
+    batches: Sequence[ProcessBatch],
+    *,
+    tag: str = "",
+    version: str = "auto",
+) -> str:
     """Cross-architecture deterministic `batch_sha256` for locked Bench v2 tracks.
 
     Hashes every scored `ProcessBatch` field (matching `hflash.control.oracle.compute_batch_sha256`)
@@ -462,8 +500,18 @@ def compute_track_batch_sha256(batches: Sequence[ProcessBatch], *, tag: str = ""
     `-0.0 -> +0.0` and strict finiteness checks) so 1-ULP IEEE-754 FMA differences between ARM64
     and x86_64 BLAS/libm never spuriously invalidate locked digests while any real plant, seed,
     permutation, fault, or wiring change alters the SHA-256 immediately.
+
+    Version semantics (#726):
+      - `version="auto"` (default): uses `aiogym-bench-v2-batch-canonical-v2` (wiring-complete,
+        covering `in_flight_policy_id`, `auth_schedule`, `zero_delta_policy_id`, `readback_spec`,
+        and every compiled wiring tensor/metadata field) whenever any batch has `wiring_spec`,
+        and preserves bit-exact `aiogym-bench-v2-batch-canonical-v1` on unwired batches.
+      - `version="v1"`: exact legacy `aiogym-bench-v2-batch-canonical-v1` for read-only
+        verification of existing locked `aio/bench_v2_refs.json`.
+      - `version="v2"`: explicit wiring-complete `aiogym-bench-v2-batch-canonical-v2`.
     """
-    h = hashlib.sha256(b"aiogym-bench-v2-batch-canonical-v1")
+    digest_ver = track_batch_digest_version(batches, version=version)
+    h = hashlib.sha256(digest_ver.encode("ascii"))
 
     def _add(name: str, value: Any) -> None:
         if isinstance(value, torch.Tensor):
@@ -527,7 +575,9 @@ def compute_track_batch_sha256(batches: Sequence[ProcessBatch], *, tag: str = ""
             for name in ("idx", "ar", "din", "chan", "wbase", "wscale", "rlo", "rspan", "orow", "P", "x0"):
                 _add(name, getattr(g, name))
         w = b.wiring_spec
-        if w is not None:
+        if digest_ver == BENCH_V2_BATCH_DIGEST_V2:
+            _hash_wiring_spec(_add, w, prefix=f"b{i}.wiring", float_round_decimals=4)
+        elif w is not None:
             _add(f"b{i}.wiring.present", True)
             for name in (
                 "role_id", "inner_pv_idx", "kp", "ti", "period_ticks",
@@ -539,6 +589,11 @@ def compute_track_batch_sha256(batches: Sequence[ProcessBatch], *, tag: str = ""
                 for name in ("mode", "delay_ticks", "stale_period_ticks"):
                     _add(f"b{i}.rb.{name}", getattr(w.readback_spec, name))
     return h.hexdigest()
+
+
+def compute_wired_track_batch_sha256(batches: Sequence[ProcessBatch], *, tag: str = "") -> str:
+    """Explicit wiring-complete Bench v2 batch digest (`aiogym-bench-v2-batch-canonical-v2`)."""
+    return compute_track_batch_sha256(batches, tag=tag, version=BENCH_V2_BATCH_DIGEST_V2)
 
 
 def resolve_device(raw: str) -> str:
@@ -743,6 +798,7 @@ def build_siso_1x1_units(
     steps: int = SISO_V2_STEPS,
     n_per_cat: int = SISO_V2_UNITS_PER_CAT,
     device: str = "cpu",
+    digest_version: str = "v1",
 ) -> tuple[list[SisoV2GroupBatch], str]:
     """Build canonical batched `siso-1x1` groups (4 batches covering all 32 locked eval units).
 
@@ -820,7 +876,7 @@ def build_siso_1x1_units(
             )
         )
 
-    digest = compute_track_batch_sha256([g.batch for g in groups], tag="siso-1x1-v2")
+    digest = compute_track_batch_sha256([g.batch for g in groups], tag="siso-1x1-v2", version=digest_version)
     return groups, digest
 
 
@@ -1039,7 +1095,10 @@ def evaluate_siso_1x1(
     t0 = time.perf_counter()
     if mode == "public" and isinstance(ctl, M6Policy):
         ctl = AIOM6PublicController(ctl.eval(), device=device, units="physical")
-    groups, batch_sha = build_siso_1x1_units(steps=int(steps), n_per_cat=int(n_per_cat), device="cpu")
+    ref_ver = str(refs_track.get("batch_digest_version", BENCH_V2_BATCH_DIGEST_V1)) if refs_track is not None else "v1"
+    groups, batch_sha = build_siso_1x1_units(
+        steps=int(steps), n_per_cat=int(n_per_cat), device="cpu", digest_version=ref_ver
+    )
 
     if refs_track is not None and int(steps) == SISO_V2_STEPS and int(n_per_cat) == SISO_V2_UNITS_PER_CAT:
         exp_sha = refs_track.get("batch_sha256")
@@ -1084,6 +1143,7 @@ def build_wired_cascade_12x5_batch(
     n_units: int = WIRED_V2_N_UNITS,
     steps: int = WIRED_V2_STEPS,
     device: str = "cpu",
+    digest_version: str = "v1",
 ) -> tuple[ProcessBatch, str]:
     """Build deterministic locked `wired-cascade-12x5` batch across all 4 wiring strata & 4 readback modes."""
     n = int(n_units)
@@ -1199,7 +1259,7 @@ def build_wired_cascade_12x5_batch(
     )
     wired_cpu.meta["unit_families"] = unit_families
     wired_cpu.meta["wiring_strata"] = stratum_per_unit
-    digest = compute_track_batch_sha256([wired_cpu], tag="wired-cascade-12x5-v2")
+    digest = compute_track_batch_sha256([wired_cpu], tag="wired-cascade-12x5-v2", version=digest_version)
     return (wired_cpu if str(device) == "cpu" else wired_cpu.to(device)), digest
 
 
@@ -1399,7 +1459,10 @@ def evaluate_wired_cascade_12x5(
     t0 = time.perf_counter()
     if mode == "public" and isinstance(ctl, M6Policy):
         ctl = AIOM6PublicController(ctl.eval(), device=device, units="physical")
-    batch, batch_sha = build_wired_cascade_12x5_batch(n_units=int(n_units), steps=int(steps), device="cpu")
+    ref_ver = str(refs_track.get("batch_digest_version", BENCH_V2_BATCH_DIGEST_V1)) if refs_track is not None else "v1"
+    batch, batch_sha = build_wired_cascade_12x5_batch(
+        n_units=int(n_units), steps=int(steps), device="cpu", digest_version=ref_ver
+    )
 
     if refs_track is not None and int(steps) == WIRED_V2_STEPS and int(n_units) == WIRED_V2_N_UNITS:
         exp_sha = refs_track.get("batch_sha256")
@@ -2944,6 +3007,8 @@ def format_bench_v2_summary(doc: Mapping[str, Any]) -> str:
 __all__ = [
     "ARCHIVED_V1_RAW_ONLY",
     "ARCHIVED_V1_TRACKS",
+    "BENCH_V2_BATCH_DIGEST_V1",
+    "BENCH_V2_BATCH_DIGEST_V2",
     "BENCH_V2_REFS_PATH",
     "BENCH_V2_REFS_SCHEMA",
     "BENCH_V2_SCHEMA",
@@ -2964,6 +3029,7 @@ __all__ = [
     "build_wired_cascade_12x5_batch",
     "collect_all_bench_v2_seeds",
     "compute_track_batch_sha256",
+    "compute_wired_track_batch_sha256",
     "evaluate_invariance_adaptation_v2",
     "evaluate_scale_invariance_n48",
     "evaluate_siso_1x1",
@@ -2974,5 +3040,6 @@ __all__ = [
     "resolve_device",
     "run_bench_v2",
     "score_per_unit_v2",
+    "track_batch_digest_version",
     "verify_bench_v2_seed_disjointness",
 ]
