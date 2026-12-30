@@ -1,0 +1,849 @@
+"""Pure Black-Box `CRN-RLOO v2` Core Primitives for AIO M.6 (Zero Critic, 100% Pure-PyTorch).
+
+Implements the five mathematically airtight Phase 2 RL primitives from the M.6.3 breakthrough
+blueprint, designed to be minimal, fully vectorized on GPU, and free of critic or teacher debt:
+
+  1. `compute_alive_only_crn_rloo_advantages`:
+     Alive-only separated operational + bounded survival LOO advantages. Eliminates the `H5`
+     `198x` dead-sibling collapse and post-trip suicide bonus while preserving exact zero-mean
+     `E[adv | alive_pre] == 0` at every `(u, t)` with `n_alive >= 2`.
+  2. `sample_ar1_exploration_step` & `ar1_conditional_gaussian_log_prob`:
+     Exact conditional AR(1) temporally-correlated exploration (`rho=0.88`, stationary marginal
+     variance `Var(e_t) == sigma^2`) with exact tanh-squashed Jacobian log-prob matching `M.6`
+     `box_v2` action space `y in (-1, 1)` and bit-exact zero-bias PPO ratio parity (`ratio == 1`).
+  3. `sample_subset_mv_explore_mask`:
+     Vectorized uniform subset-MV exploration mask (`<= min(M_active, max_explore_mvs)` active
+     MVs shared across CRN siblings), eliminating `1/M` SNR dilution on `24x10` / `48x20` / `N=48`.
+  4. `compute_delta_box_anchor_loss`:
+     `sigma`-decoupled SmoothL1 trust-region anchor directly in physical `box_v2` stroke space,
+     eliminating the `1/(2*sigma^2)` Gaussian KL stiffness trap.
+  5. `compute_tail_augmented_returns` & `compute_tail_augmented_rloo_advantages`:
+     Two-segment horizon builder combining BPTT active segment (`T_bptt=192`) with no-grad tail
+     rollout (`T_tail=192`, `gamma=0.996`) with bit-for-bit full-horizon return parity.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Optional, Union
+
+import torch
+import torch.nn.functional as F
+
+from aio.m6.model import BOX_V2_CUBIC, BOX_V2_LINEAR, LOG_STD_INIT_BIAS
+
+_LOG_2PI: float = math.log(2.0 * math.pi)
+_LOG_2: float = math.log(2.0)
+
+
+@dataclass(frozen=True)
+class CRNRLOOV2Config:
+    """Validated default hyperparameters for pure black-box `CRN-RLOO v2`."""
+
+    gamma: float = 0.996
+    rho: float = 0.88
+    std_min: float = 0.08
+    std_max: float = 0.16
+    max_explore_mvs: int = 4
+    survival_weight: float = 1.5
+    survival_clip: float = 4.0
+    op_clip: float = 4.0
+    adv_clip: Optional[float] = 4.0
+    anchor_beta: float = 0.02
+    t_bptt: int = 192
+    t_tail: int = 192
+    group_size: int = 8
+
+    def __post_init__(self) -> None:
+        if not (math.isfinite(self.gamma) and 0.0 < self.gamma <= 1.0):
+            raise ValueError(f"gamma must be in (0, 1], got {self.gamma}")
+        if not (math.isfinite(self.rho) and 0.0 <= self.rho < 1.0):
+            raise ValueError(f"rho must be in [0, 1), got {self.rho}")
+        if not (math.isfinite(self.std_min) and math.isfinite(self.std_max) and 0.0 < self.std_min <= self.std_max):
+            raise ValueError(f"Expected 0 < std_min <= std_max, got ({self.std_min}, {self.std_max})")
+        if int(self.max_explore_mvs) < 1:
+            raise ValueError(f"max_explore_mvs must be >= 1, got {self.max_explore_mvs}")
+        if not (math.isfinite(self.survival_weight) and self.survival_weight >= 0.0):
+            raise ValueError(f"survival_weight must be >= 0, got {self.survival_weight}")
+        if not (math.isfinite(self.survival_clip) and self.survival_clip > 0.0):
+            raise ValueError(f"survival_clip must be > 0, got {self.survival_clip}")
+        if not (math.isfinite(self.op_clip) and self.op_clip > 0.0):
+            raise ValueError(f"op_clip must be > 0, got {self.op_clip}")
+        if self.adv_clip is not None and not (math.isfinite(self.adv_clip) and self.adv_clip > 0.0):
+            raise ValueError(f"adv_clip must be > 0 or None, got {self.adv_clip}")
+        if not (math.isfinite(self.anchor_beta) and self.anchor_beta > 0.0):
+            raise ValueError(f"anchor_beta must be > 0, got {self.anchor_beta}")
+        if int(self.t_bptt) < 1 or int(self.t_tail) < 0:
+            raise ValueError(f"Expected t_bptt >= 1 and t_tail >= 0, got ({self.t_bptt}, {self.t_tail})")
+        if int(self.group_size) < 2:
+            raise ValueError(f"group_size must be >= 2 for LOO baseline, got {self.group_size}")
+
+
+@dataclass(frozen=True)
+class AliveOnlyRLOOOutput:
+    """Outputs and diagnostics of `compute_alive_only_crn_rloo_advantages`."""
+
+    adv: torch.Tensor       # (U, G, T) float32 combined alive-only LOO advantage
+    adv_op: torch.Tensor    # (U, G, T) float32 operational LOO advantage (over horizon survivors)
+    adv_surv: torch.Tensor  # (U, G, T) float32 survival LOO advantage (unscaled by survival_weight)
+    r_op: torch.Tensor      # (U, G, T) float32 discounted operational return over clean alive ticks
+    r_surv: torch.Tensor    # (U, G, T) float32 bounded survival return in [0, 1]
+    n_alive: torch.Tensor   # (U, T) int64 count of alive siblings per (unit, tick)
+    telemetry: dict[str, float]
+
+
+@dataclass(frozen=True)
+class AR1StepSample:
+    """Outputs of one conditional AR(1) temporally-correlated exploration step."""
+
+    u_raw: torch.Tensor       # (..., M) float32 sampled pre-tanh action
+    y: torch.Tensor           # (..., M) float32 tanh(u_raw) in (-1, 1)
+    e_next: torch.Tensor      # (..., M) float32 updated innovation state e_t
+    e_prev: torch.Tensor      # (..., M) float32 innovation state e_{t-1} actually conditioned on
+    log_prob: torch.Tensor    # (..., M) float32 exact per-MV squashed-Gaussian conditional log-prob
+    mu_cond: torch.Tensor     # (..., M) float32 conditional Gaussian mean
+    sigma_cond: torch.Tensor  # (..., M) float32 conditional Gaussian std
+
+
+def resolve_rloo_v2_std(
+    log_std: torch.Tensor,
+    *,
+    std_min: float = 0.08,
+    std_max: float = 0.16,
+) -> torch.Tensor:
+    """Map policy `log_std` smoothly into `[std_min, std_max]` (clears `box_v2` small-move deadzone)."""
+    s_lo, s_hi = float(std_min), float(std_max)
+    if not (math.isfinite(s_lo) and math.isfinite(s_hi) and 0.0 < s_lo <= s_hi):
+        raise ValueError(f"Expected 0 < std_min <= std_max, got ({std_min}, {std_max})")
+    return s_lo + (s_hi - s_lo) * torch.sigmoid(log_std.float() - float(LOG_STD_INIT_BIAS))
+
+
+# ==============================================================================
+# Internal Broadcasting & Numerically-Exact Core Helpers
+# ==============================================================================
+def _as_float_tensor(
+    x: Union[torch.Tensor, float, int],
+    *,
+    device: torch.device,
+    target_shape: tuple[int, ...],
+) -> torch.Tensor:
+    t = x.to(device=device, dtype=torch.float32) if isinstance(x, torch.Tensor) else torch.tensor(float(x), device=device, dtype=torch.float32)
+    return torch.broadcast_to(t, target_shape)
+
+
+def _align_prefix_bool_mask(
+    mask: Union[torch.Tensor, bool],
+    target_shape: tuple[int, ...],
+    device: torch.device,
+    *,
+    name: str = "mask",
+) -> torch.Tensor:
+    """Broadcast a bool/numeric mask whose shape matches `target_shape` or its leading prefix."""
+    if isinstance(mask, bool):
+        return torch.full(target_shape, mask, device=device, dtype=torch.bool)
+    m = mask.to(device=device)
+    mb = m if m.dtype == torch.bool else (m > 0.5)
+    if mb.ndim == 0 or mb.ndim == len(target_shape):
+        try:
+            return torch.broadcast_to(mb, target_shape)
+        except RuntimeError as exc:
+            raise ValueError(f"{name} shape {tuple(mb.shape)} is not broadcastable to {target_shape}") from exc
+    if mb.ndim < len(target_shape) and tuple(mb.shape) == target_shape[: mb.ndim]:
+        expanded_shape = tuple(mb.shape) + (1,) * (len(target_shape) - mb.ndim)
+        return torch.broadcast_to(mb.reshape(expanded_shape), target_shape)
+    raise ValueError(f"{name} shape {tuple(mb.shape)} does not match target shape {target_shape} or its prefix")
+
+
+def _align_mv_feature_mask(
+    mask: torch.Tensor,
+    target_shape: tuple[int, ...],
+    device: torch.device,
+    *,
+    name: str = "mv_mask",
+) -> torch.Tensor:
+    """Broadcast a per-MV mask of shape `(..., M)` (optionally missing the time axis `-2`) to `target_shape`."""
+    m = mask.to(device=device)
+    mb = m if m.dtype == torch.bool else (m > 0.5)
+    if mb.ndim == len(target_shape):
+        try:
+            return torch.broadcast_to(mb, target_shape)
+        except RuntimeError as exc:
+            raise ValueError(f"{name} shape {tuple(mb.shape)} is not broadcastable to {target_shape}") from exc
+    # Support time-invariant per-MV masks such as (B, M) -> (B, T, M), (U, G, M) -> (U, G, T, M),
+    # or (U, M) -> (U, G, T, M) when trailing MV dim matches.
+    if mb.ndim >= 1 and len(target_shape) >= 2 and int(mb.shape[-1]) == int(target_shape[-1]):
+        lead = mb.shape[:-1]
+        n_miss = len(target_shape) - mb.ndim
+        if len(lead) <= len(target_shape) - 1 and tuple(lead) == target_shape[: len(lead)]:
+            view_shape = tuple(lead) + (1,) * n_miss + (int(mb.shape[-1]),)
+            return torch.broadcast_to(mb.reshape(view_shape), target_shape)
+    raise ValueError(f"{name} shape {tuple(mb.shape)} cannot be aligned to target shape {target_shape}")
+
+
+def _proportional_zero_mean_clip(
+    x: torch.Tensor,
+    clip_val: Optional[float],
+    *,
+    dim: int = 1,
+) -> torch.Tensor:
+    """Bound `|x| <= clip_val` by uniform per-group rescaling so `sum(x, dim) == 0` is preserved identically."""
+    if clip_val is None:
+        return x
+    c = float(clip_val)
+    max_abs = x.abs().amax(dim=dim, keepdim=True)
+    scale = torch.where(max_abs > c, c / max_abs.clamp_min(1e-12), torch.ones_like(max_abs))
+    return x * scale
+
+
+def _masked_loo_standardize(
+    values: torch.Tensor,
+    mask: torch.Tensor,
+    *,
+    clip_val: Optional[float],
+    eps: float = 1e-4,
+) -> torch.Tensor:
+    """Compute exact zero-mean LOO standardized advantages strictly over `mask == True` siblings along dim=1.
+
+    Uses the algebraically identical centered form `(n / (n - 1)) * (x - mean_S)` for `x - loo_S`,
+    which avoids catastrophic cancellation when `|mean_S| >> sd_S` and guarantees
+    `sum_{g in S} adv[u, g, t] == 0` identically even after bounding via proportional scaling.
+    """
+    m_f = mask.float()
+    n = m_f.sum(dim=1, keepdim=True)                                   # (U, 1, T)
+    has_pair = (n >= 2.0) & mask                                       # (U, G, T)
+    mean_v = (values * m_f).sum(dim=1, keepdim=True) / n.clamp_min(1.0)
+    centered = torch.where(mask, values - mean_v, torch.zeros_like(values))
+    # Two-pass centering removes FP32 cancellation residual when |mean_v| >> sd_v.
+    resid_mean = (centered * m_f).sum(dim=1, keepdim=True) / n.clamp_min(1.0)
+    centered = torch.where(mask, centered - resid_mean, torch.zeros_like(values))
+    var_v = (centered.square() * m_f).sum(dim=1, keepdim=True) / n.clamp_min(1.0)
+    sd_v = var_v.clamp_min(0.0).sqrt()
+    loo_diff = (n / (n - 1.0).clamp_min(1.0)) * centered               # exact x_g - loo_{-g}
+    raw = torch.where(has_pair & (sd_v > 1e-6), loo_diff / (sd_v + float(eps)), torch.zeros_like(values))
+    return _proportional_zero_mean_clip(raw, clip_val, dim=1)
+
+
+def _discounted_sum_reverse(
+    values: torch.Tensor,
+    gamma: float,
+    *,
+    bootstrap: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Exact reverse-Horner discounted sum along dim=-1: `R[..., t] = values[..., t] + gamma * R[..., t+1]`."""
+    t_len = int(values.shape[-1])
+    out = torch.empty(values.shape, device=values.device, dtype=torch.float32)
+    if t_len == 0:
+        return out
+    g = float(gamma)
+    run = (
+        torch.zeros(values.shape[:-1], device=values.device, dtype=torch.float32)
+        if bootstrap is None
+        else bootstrap.to(device=values.device, dtype=torch.float32).clone()
+    )
+    v_f = values.float()
+    for t in range(t_len - 1, -1, -1):
+        run = v_f[..., t] + g * run
+        out[..., t] = run
+    return out
+
+
+# ==============================================================================
+# 1. Alive-Only Separated Operational + Bounded Survival CRN-RLOO Advantages
+# ==============================================================================
+def compute_alive_only_crn_rloo_advantages(
+    op_cost: torch.Tensor,
+    alive_pre: torch.Tensor,
+    tripped: torch.Tensor,
+    gamma: float = 0.996,
+    survival_weight: float = 1.5,
+    survival_clip: float = 4.0,
+    *,
+    op_clip: float = 4.0,
+    adv_clip: Optional[float] = 4.0,
+    eps: float = 1e-4,
+) -> AliveOnlyRLOOOutput:
+    """Compute alive-only separated operational + bounded survival CRN-RLOO advantages.
+
+    Args:
+        op_cost: `(U, G, T)` per-tick operational costs (dead/tripped ticks may contain `L_FAIL`,
+            arbitrarily large values, or non-finite values; they are strictly masked out).
+        alive_pre: `(U, G, T)` bool mask indicating whether each fork was alive BEFORE step `t`.
+        tripped: `(U, G, T)` bool indicator of trip/fail (event-only or cumulative; both accepted).
+        gamma: Discount factor in `(0, 1]` (default `0.996`).
+        survival_weight: Weight on bounded survival LOO advantage `adv_surv` (default `1.5`).
+        survival_clip: Maximum absolute magnitude of `adv_surv` via zero-mean proportional scaling.
+        op_clip: Maximum absolute magnitude of `adv_op` via zero-mean proportional scaling.
+        adv_clip: Optional maximum absolute magnitude of combined `adv` via zero-mean scaling.
+        eps: Small denominator stabilizer for LOO std normalization.
+
+    Guarantees:
+        - `E[adv | alive_pre] == 0` identically on every `(u, t)` with `n_alive >= 2`, and
+          `adv == 0` whenever `n_alive <= 1` or `~alive_pre`.
+        - Dead/tripped costs (`~alive_pre` or `tripped`) NEVER enter `r_op`, `r_surv`, or `adv`:
+          changing dead-tick cost from `500` to `50000` shifts surviving advantages by `0.000000`.
+        - Operational LOO compares only forks surviving the remaining horizon `[t, T-1]`, preventing
+          early-trip "suicide bonuses" and keeping surviving forks' contrast completely unpolluted.
+        - A fork tripping at `k_trip` receives a sharp negative survival penalty across all
+          `t <= k_trip` where it was alive, while at `t > k_trip` its dead corpse is excluded.
+    """
+    if op_cost.ndim != 3:
+        raise ValueError(f"Expected op_cost shape (U, G, T), got {tuple(op_cost.shape)}")
+    if alive_pre.shape != op_cost.shape or tripped.shape != op_cost.shape:
+        raise ValueError(
+            f"Shape mismatch: op_cost={tuple(op_cost.shape)}, "
+            f"alive_pre={tuple(alive_pre.shape)}, tripped={tuple(tripped.shape)}"
+        )
+    g_val, sw, sc, oc, ep = float(gamma), float(survival_weight), float(survival_clip), float(op_clip), float(eps)
+    if not (math.isfinite(g_val) and 0.0 < g_val <= 1.0):
+        raise ValueError(f"gamma must be in (0, 1], got {gamma}")
+    if not (math.isfinite(sw) and sw >= 0.0):
+        raise ValueError(f"survival_weight must be >= 0, got {survival_weight}")
+    if not (math.isfinite(sc) and sc > 0.0 and math.isfinite(oc) and oc > 0.0 and math.isfinite(ep) and ep > 0.0):
+        raise ValueError(f"Invalid clip/eps params: survival_clip={survival_clip}, op_clip={op_clip}, eps={eps}")
+    if adv_clip is not None and not (math.isfinite(float(adv_clip)) and float(adv_clip) > 0.0):
+        raise ValueError(f"adv_clip must be > 0 or None, got {adv_clip}")
+
+    u_dim, g_dim, t_dim = op_cost.shape
+    dev = op_cost.device
+    if u_dim == 0 or g_dim == 0 or t_dim == 0:
+        z = torch.zeros((u_dim, g_dim, t_dim), device=dev, dtype=torch.float32)
+        n_al = torch.zeros((u_dim, t_dim), device=dev, dtype=torch.int64)
+        return AliveOnlyRLOOOutput(
+            adv=z, adv_op=z, adv_surv=z, r_op=z, r_surv=z, n_alive=n_al,
+            telemetry={"alive_frac": 0.0, "trip_fork_frac": 0.0, "mixed_surv_unit_frac": 0.0, "max_abs_alive_mean": 0.0},
+        )
+
+    alive_b = alive_pre.to(device=dev, dtype=torch.bool)
+    trip_b = tripped.to(device=dev, dtype=torch.bool)
+    trip_cum = trip_b.cumsum(dim=-1) > 0
+    prev_trip_cum = torch.cat((torch.zeros((u_dim, g_dim, 1), device=dev, dtype=torch.bool), trip_cum[..., :-1]), dim=-1)
+
+    # Effective pre-tick alive set excludes any corpse whose trip already occurred on an earlier tick.
+    alive_eff = alive_b & (~prev_trip_cum)
+    # Clean operational ticks strictly exclude both dead ticks and the fatal trip tick itself.
+    op_valid = alive_eff & (~trip_cum)
+
+    # 1. Operational discounted return strictly over clean alive ticks (0.0 on dead/tripped ticks).
+    zero_f = torch.zeros((u_dim, g_dim, t_dim), device=dev, dtype=torch.float32)
+    neg_op_clean = torch.where(
+        op_valid,
+        -op_cost.to(device=dev, dtype=torch.float32).nan_to_num(0.0, posinf=0.0, neginf=0.0),
+        zero_f,
+    )
+    r_op = _discounted_sum_reverse(neg_op_clean, g_val)
+    r_op = torch.where(alive_eff, r_op, zero_f)
+
+    # 2. Bounded survival return in [0, 1]: blends remaining discounted alive fraction with
+    #    horizon-completion indicator so surviving all the way (1.0) strictly dominates even
+    #    late trips (<0.5), while earlier trips still rank strictly below later trips.
+    not_op_valid = ~op_valid
+    has_future_trip = not_op_valid.flip(-1).cumsum(dim=-1).flip(-1) > 0
+    survives_rem = alive_eff & (~has_future_trip)
+
+    rem_surv = _discounted_sum_reverse(op_valid.float(), g_val)
+    ones_t = torch.ones((1, 1, t_dim), device=dev, dtype=torch.float32)
+    rem_max = _discounted_sum_reverse(ones_t, g_val).clamp_min(1.0)
+    rem_frac = (rem_surv / rem_max).clamp(0.0, 1.0)
+    r_surv = torch.where(alive_eff, 0.5 * rem_frac + 0.5 * survives_rem.float(), zero_f)
+
+    # 3. Separated alive-only LOO advantages:
+    #    - `adv_op`: LOO strictly over siblings surviving the full remaining horizon [t, T-1]
+    #      (eliminates early-trip suicide bonus & dead-horizon truncation contamination;
+    #      since `survives_rem <= alive_eff`, `sum_{alive_eff} adv_op == 0` identically!).
+    #    - `adv_surv`: LOO strictly over all `alive_eff` siblings at tick `t` (gives tripping
+    #      forks a sharp negative penalty at all `t <= k_trip` and zero effect at `t > k_trip`).
+    adv_op = _masked_loo_standardize(r_op, survives_rem, clip_val=oc, eps=ep)
+    adv_surv = _masked_loo_standardize(r_surv, alive_eff, clip_val=sc, eps=ep)
+
+    adv_comb = adv_op + sw * adv_surv
+    adv = _proportional_zero_mean_clip(adv_comb, adv_clip, dim=1)
+    adv = torch.where(alive_eff, adv, zero_f)
+
+    n_alive = alive_eff.sum(dim=1)  # (U, T) int64
+    with torch.no_grad():
+        al_f = alive_eff.float()
+        has_pair_ut = n_alive >= 2
+        if bool(has_pair_ut.any().item()):
+            alive_mean_ut = (adv * al_f).sum(dim=1) / n_alive.clamp_min(1).float()
+            max_abs_alive_mean = float(alive_mean_ut[has_pair_ut].abs().max().item())
+        else:
+            max_abs_alive_mean = 0.0
+        fork_survived = survives_rem[:, :, 0]
+        n_surv_u = fork_survived.sum(dim=1)
+        mixed_u = (n_surv_u > 0) & (n_surv_u < g_dim)
+        telemetry = {
+            "alive_frac": float(al_f.mean().item()),
+            "trip_fork_frac": float((~fork_survived).float().mean().item()),
+            "mixed_surv_unit_frac": float(mixed_u.float().mean().item()),
+            "op_adv_std": float(adv_op[alive_eff].std(unbiased=False).item()) if bool(alive_eff.any().item()) else 0.0,
+            "surv_adv_std": float(adv_surv[alive_eff].std(unbiased=False).item()) if bool(alive_eff.any().item()) else 0.0,
+            "max_abs_alive_mean": max_abs_alive_mean,
+        }
+    return AliveOnlyRLOOOutput(
+        adv=adv, adv_op=adv_op, adv_surv=adv_surv, r_op=r_op, r_surv=r_surv, n_alive=n_alive, telemetry=telemetry
+    )
+
+
+# ==============================================================================
+# 2. Exact Conditional AR(1) Temporally-Correlated Exploration & Log-Prob
+# ==============================================================================
+def _ar1_conditional_params(
+    mu: torch.Tensor,
+    sigma: Union[torch.Tensor, float],
+    e_prev: Optional[torch.Tensor],
+    *,
+    rho: float,
+    is_reset: Optional[Union[torch.Tensor, bool]],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute `(mu_cond, sigma_cond, e_prev_used, reset_mask)` for exact AR(1) transition."""
+    r = float(rho)
+    if not (math.isfinite(r) and 0.0 <= r < 1.0):
+        raise ValueError(f"rho must be in [0, 1), got {rho}")
+    dev = mu.device
+    mu_f = mu.to(dtype=torch.float32)
+    shape = tuple(mu_f.shape)
+    sig_f = _as_float_tensor(sigma, device=dev, target_shape=shape).clamp_min(1e-6)
+
+    if e_prev is None:
+        rst = torch.ones(shape, device=dev, dtype=torch.bool)
+        e_prev_used = torch.zeros(shape, device=dev, dtype=torch.float32)
+    else:
+        ep_f = torch.broadcast_to(e_prev.to(device=dev, dtype=torch.float32), shape)
+        if is_reset is None:
+            rst = torch.zeros(shape, device=dev, dtype=torch.bool)
+            e_prev_used = ep_f
+        else:
+            rst = _align_prefix_bool_mask(is_reset, shape, dev, name="is_reset")
+            e_prev_used = torch.where(rst, torch.zeros_like(ep_f), ep_f)
+
+    innov_scale = math.sqrt(max(0.0, 1.0 - r * r))
+    mu_cond = torch.where(rst, mu_f, mu_f + r * e_prev_used)
+    sigma_cond = torch.where(rst, sig_f, innov_scale * sig_f)
+    return mu_cond, sigma_cond, e_prev_used, rst
+
+
+def ar1_conditional_gaussian_log_prob(
+    u_raw: torch.Tensor,
+    mu: torch.Tensor,
+    sigma: Union[torch.Tensor, float],
+    e_prev: Optional[torch.Tensor] = None,
+    *,
+    rho: float = 0.88,
+    is_reset: Optional[Union[torch.Tensor, bool]] = None,
+    mask: Optional[torch.Tensor] = None,
+    reduce_mv: bool = False,
+) -> torch.Tensor:
+    """Exact conditional tanh-squashed Gaussian log-prob for AR(1) exploration.
+
+    Evaluates `log p(y_t | mu_t, sigma_t, e_{t-1})` where `y_t = tanh(u_raw)` and:
+        - on `t == 0` / `is_reset`: `u_raw ~ N(mu_t, sigma_t^2)`
+        - on `t > 0` / `~is_reset`: `u_raw ~ N(mu_t + rho * e_{t-1}, (1 - rho^2) * sigma_t^2)`
+
+    Uses the overflow-safe Jacobian `log(1 - tanh^2(u)) = 2 * (log(2) - u - softplus(-2u))`.
+    Supports arbitrary leading batch/group/time dims `(..., M)`.
+    """
+    dev = mu.device
+    u_f = u_raw.to(device=dev, dtype=torch.float32)
+    mu_f = mu.to(dtype=torch.float32)
+    if u_f.shape != mu_f.shape:
+        raise ValueError(f"u_raw shape {tuple(u_f.shape)} must match mu shape {tuple(mu_f.shape)}")
+
+    mu_cond, sigma_cond, _, _ = _ar1_conditional_params(mu_f, sigma, e_prev, rho=rho, is_reset=is_reset)
+    s = sigma_cond.clamp_min(1e-6)
+    z = (u_f - mu_cond) / s
+    lp = -0.5 * (z.square() + 2.0 * torch.log(s) + _LOG_2PI) - 2.0 * (_LOG_2 - u_f - F.softplus(-2.0 * u_f))
+
+    if mask is not None:
+        m = _align_mv_feature_mask(mask, tuple(lp.shape), dev, name="mask")
+        lp = torch.where(m, lp, torch.zeros_like(lp))
+        if reduce_mv:
+            m_f = m.float()
+            return lp.sum(dim=-1) / m_f.sum(dim=-1).clamp_min(1.0)
+        return lp
+    if reduce_mv:
+        return lp.mean(dim=-1)
+    return lp
+
+
+def sample_ar1_exploration_step(
+    mu: torch.Tensor,
+    sigma: Union[torch.Tensor, float],
+    e_prev: Optional[torch.Tensor] = None,
+    *,
+    rho: float = 0.88,
+    is_reset: Optional[Union[torch.Tensor, bool]] = None,
+    explore_mask: Optional[torch.Tensor] = None,
+    eps: Optional[torch.Tensor] = None,
+    generator: Optional[torch.Generator] = None,
+    u_clip: Optional[float] = 6.0,
+) -> AR1StepSample:
+    """Sample one conditional AR(1) temporally-correlated exploration step and its exact log-prob.
+
+    Maintains stationary marginal variance `Var(e_t) == sigma^2` across all `t >= 0` via:
+        - `t == 0` or `is_reset`: `e_t = sigma * eps_t`
+        - `t > 0` and `~is_reset`: `e_t = rho * e_{t-1} + sqrt(1 - rho^2) * sigma * eps_t`
+
+    When `explore_mask` is provided, masked-out MVs run strictly deterministic (`u_raw = mu`,
+    `e_next = 0.0`, `log_prob = 0.0`) so inactive or non-selected MVs never inject noise or leak
+    into PPO importance ratios.
+    """
+    dev = mu.device
+    mu_f = mu.to(dtype=torch.float32)
+    shape = tuple(mu_f.shape)
+    mu_cond, sigma_cond, e_prev_used, rst = _ar1_conditional_params(mu_f, sigma, e_prev, rho=rho, is_reset=is_reset)
+
+    if eps is not None:
+        eps_f = torch.broadcast_to(eps.to(device=dev, dtype=torch.float32), shape)
+    elif generator is not None:
+        gen_dev = generator.device
+        eps_f = torch.randn(shape, generator=generator, device=gen_dev, dtype=torch.float32).to(device=dev)
+    else:
+        eps_f = torch.randn(shape, device=dev, dtype=torch.float32)
+
+    r = float(rho)
+    e_next_stoch = torch.where(rst, sigma_cond * eps_f, r * e_prev_used + sigma_cond * eps_f)
+    u_raw_stoch = mu_cond + sigma_cond * eps_f
+    if u_clip is not None:
+        uc = float(u_clip)
+        if not (math.isfinite(uc) and uc > 0.0):
+            raise ValueError(f"u_clip must be > 0 or None, got {u_clip}")
+        u_raw_stoch = u_raw_stoch.clamp(-uc, uc)
+        mu_det = mu_f.clamp(-uc, uc)
+    else:
+        mu_det = mu_f
+
+    if explore_mask is not None:
+        exp_m = _align_mv_feature_mask(explore_mask, shape, dev, name="explore_mask")
+        u_raw = torch.where(exp_m, u_raw_stoch, mu_det)
+        e_next = torch.where(exp_m, e_next_stoch, torch.zeros_like(e_next_stoch))
+        e_prev_out = torch.where(exp_m, e_prev_used, torch.zeros_like(e_prev_used))
+    else:
+        exp_m = None
+        u_raw = u_raw_stoch
+        e_next = e_next_stoch
+        e_prev_out = e_prev_used
+
+    y = torch.tanh(u_raw)
+    log_prob = ar1_conditional_gaussian_log_prob(
+        u_raw,
+        mu_f,
+        sigma,
+        e_prev_out,
+        rho=r,
+        is_reset=rst,
+        mask=exp_m,
+        reduce_mv=False,
+    )
+    return AR1StepSample(
+        u_raw=u_raw,
+        y=y,
+        e_next=e_next,
+        e_prev=e_prev_out,
+        log_prob=log_prob,
+        mu_cond=mu_cond,
+        sigma_cond=sigma_cond,
+    )
+
+
+def ar1_prev_innovations_from_sequence(
+    e_seq: torch.Tensor,
+    is_reset: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Shift a rollout innovation sequence `e_seq (..., T, M)` into `(e_prev_seq, reset_seq)` for PPO update."""
+    if e_seq.ndim < 2:
+        raise ValueError(f"Expected e_seq with ndim >= 2 (..., T, M), got {tuple(e_seq.shape)}")
+    dev = e_seq.device
+    t_len = int(e_seq.shape[-2])
+    zero_first = torch.zeros(e_seq.shape[:-2] + (1, e_seq.shape[-1]), device=dev, dtype=e_seq.dtype)
+    e_prev_seq = torch.cat((zero_first, e_seq[..., :-1, :]), dim=-2) if t_len > 0 else e_seq.clone()
+    rst_base = torch.zeros(e_seq.shape[:-1], device=dev, dtype=torch.bool)
+    if t_len > 0:
+        rst_base[..., 0] = True
+    if is_reset is not None:
+        rst_user = _align_prefix_bool_mask(is_reset, tuple(rst_base.shape), dev, name="is_reset")
+        rst_base = rst_base | rst_user
+    e_prev_seq = torch.where(rst_base.unsqueeze(-1), torch.zeros_like(e_prev_seq), e_prev_seq)
+    return e_prev_seq, rst_base
+
+
+# ==============================================================================
+# 3. Subset-MV Exploration Mask (Eliminates 1/M Multi-MV SNR Dilution)
+# ==============================================================================
+def sample_subset_mv_explore_mask(
+    mv_mask: torch.Tensor,
+    max_explore_mvs: int = 4,
+    *,
+    share_across_group: bool = True,
+    generator: Optional[torch.Generator] = None,
+) -> torch.Tensor:
+    """Uniformly sample at most `min(M_active, max_explore_mvs)` active MVs to explore stochastically.
+
+    Args:
+        mv_mask: `(U, G, M)` (or `(U, M)`) active MV mask (bool or float `> 0.5`).
+        max_explore_mvs: Maximum number of simultaneously perturbed MVs (default `4`).
+        share_across_group: When `True` (default, optimal for CRN-RLOO), shares the uniform random
+            MV ranking across all `G` sibling forks of unit `u` so all siblings contrast the exact
+            same MV subset with zero cross-MV nuisance variance.
+        generator: Optional `torch.Generator` for deterministic sampling.
+
+    Returns:
+        Bool mask with the exact same shape as `mv_mask`, guaranteed to have:
+          - `explore_mask <= mv_mask` (zero perturbations on inactive MVs),
+          - exact cardinality `min(M_active, max_explore_mvs)` on every row,
+          - exact uniform marginal coverage `min(M_active, max_explore_mvs) / M_active` across active MVs.
+    """
+    k_max = int(max_explore_mvs)
+    if k_max < 0:
+        raise ValueError(f"max_explore_mvs must be >= 0, got {max_explore_mvs}")
+    if mv_mask.ndim not in (2, 3):
+        raise ValueError(f"Expected mv_mask shape (U, M) or (U, G, M), got {tuple(mv_mask.shape)}")
+
+    dev = mv_mask.device
+    active = mv_mask if mv_mask.dtype == torch.bool else (mv_mask > 0.5)
+    m_dim = int(active.shape[-1])
+    if k_max == 0 or m_dim == 0 or active.numel() == 0:
+        return torch.zeros_like(active, dtype=torch.bool)
+
+    key_shape = (int(active.shape[0]), 1, m_dim) if (active.ndim == 3 and share_across_group) else tuple(active.shape)
+    key_dtype = torch.float32 if dev.type == "mps" else torch.float64
+    if generator is not None:
+        gen_dev = generator.device
+        gen_dt = torch.float32 if gen_dev.type == "mps" else key_dtype
+        keys = torch.rand(key_shape, generator=generator, device=gen_dev, dtype=gen_dt).to(device=dev, dtype=key_dtype)
+    else:
+        keys = torch.rand(key_shape, device=dev, dtype=key_dtype)
+
+    scores = torch.broadcast_to(keys, active.shape)
+    # Inactive MVs receive strictly negative score (-1.0) so they always sort after every active MV.
+    scores = torch.where(active, scores, torch.full_like(scores, -1.0))
+    order = torch.argsort(scores, dim=-1, descending=True)
+    ranks = torch.empty_like(order)
+    idx = torch.arange(m_dim, device=dev, dtype=order.dtype).expand_as(order)
+    ranks.scatter_(-1, order, idx)
+    return active & (ranks < k_max)
+
+
+# ==============================================================================
+# 4. Sigma-Decoupled Physical `delta_box` SmoothL1 Trust-Region Anchor
+# ==============================================================================
+def _box_v2_fwd(y: torch.Tensor, *, box_v2_linear: float, box_v2_cubic: float) -> torch.Tensor:
+    return y * (float(box_v2_linear) + float(box_v2_cubic) * y * y)
+
+
+def compute_delta_box_anchor_loss(
+    y_cur: torch.Tensor,
+    y_anchor: torch.Tensor,
+    mv_mask: torch.Tensor,
+    alive_pre: torch.Tensor,
+    *,
+    anchor_beta: float = 0.02,
+    outer_pi_mask: Optional[torch.Tensor] = None,
+    outer_pi_mult: float = 1.0,
+    quiet_mult: float = 1.0,
+    quiet_thresh: float = 0.02,
+    box_v2_linear: float = BOX_V2_LINEAR,
+    box_v2_cubic: float = BOX_V2_CUBIC,
+) -> torch.Tensor:
+    """Compute `sigma`-independent SmoothL1 trust-region anchor in physical `box_v2` stroke space.
+
+    Replaces `1/(2*sigma^2)` Gaussian KL with:
+        `SmoothL1(box_v2_fwd(y_cur) - box_v2_fwd(y_anchor.detach()), beta=anchor_beta)`
+    weighted cleanly by active `mv_mask` & `alive_pre` (plus optional `outer_pi_mult` / `quiet_mult`).
+    Completely invariant to policy exploration `sigma` and produces smooth finite gradients everywhere.
+    """
+    beta = float(anchor_beta)
+    opi_m = float(outer_pi_mult)
+    q_m = float(quiet_mult)
+    q_th = float(quiet_thresh)
+    if not (math.isfinite(beta) and beta > 0.0):
+        raise ValueError(f"anchor_beta must be > 0, got {anchor_beta}")
+    if not (math.isfinite(opi_m) and opi_m >= 0.0 and math.isfinite(q_m) and q_m >= 0.0 and math.isfinite(q_th) and q_th >= 0.0):
+        raise ValueError(f"Invalid anchor weight params: outer_pi_mult={outer_pi_mult}, quiet_mult={quiet_mult}, quiet_thresh={quiet_thresh}")
+    if y_cur.shape != y_anchor.shape:
+        raise ValueError(f"y_cur shape {tuple(y_cur.shape)} must match y_anchor shape {tuple(y_anchor.shape)}")
+
+    dev = y_cur.device
+    shape = tuple(y_cur.shape)
+    yc = y_cur.to(dtype=torch.float32)
+    ya = y_anchor.detach().to(device=dev, dtype=torch.float32)
+
+    mv_b = _align_mv_feature_mask(mv_mask, shape, dev, name="mv_mask")
+    al_b = _align_prefix_bool_mask(alive_pre, shape, dev, name="alive_pre")
+    valid = mv_b & al_b
+
+    if not bool(valid.any().item()):
+        return (yc * 0.0).sum()
+
+    d_cur = _box_v2_fwd(yc, box_v2_linear=box_v2_linear, box_v2_cubic=box_v2_cubic)
+    d_anc = _box_v2_fwd(ya, box_v2_linear=box_v2_linear, box_v2_cubic=box_v2_cubic)
+    elem_loss = F.smooth_l1_loss(d_cur, d_anc, beta=beta, reduction="none")
+
+    w = valid.float()
+    if outer_pi_mask is not None and opi_m != 1.0:
+        opi_b = _align_mv_feature_mask(outer_pi_mask, shape, dev, name="outer_pi_mask")
+        w = w * torch.where(opi_b, torch.full_like(w, opi_m), torch.ones_like(w))
+    if q_m != 1.0:
+        w = w * torch.where(ya.abs() < q_th, torch.full_like(w, q_m), torch.ones_like(w))
+
+    denom = valid.float().sum().clamp_min(1.0)
+    return (elem_loss * w).sum() / denom
+
+
+def compute_log_std_anchor_loss(
+    sigma_cur: torch.Tensor,
+    sigma_anchor: torch.Tensor,
+    mv_mask: torch.Tensor,
+    alive_pre: torch.Tensor,
+) -> torch.Tensor:
+    """Optional decoupled log-std anchor `mean((log(sigma_cur) - log(sigma_anchor))^2)` over valid MVs."""
+    if sigma_cur.shape != sigma_anchor.shape:
+        raise ValueError(f"sigma_cur shape {tuple(sigma_cur.shape)} must match sigma_anchor shape {tuple(sigma_anchor.shape)}")
+    dev = sigma_cur.device
+    shape = tuple(sigma_cur.shape)
+    sc = sigma_cur.to(dtype=torch.float32).clamp_min(1e-6)
+    sa = sigma_anchor.detach().to(device=dev, dtype=torch.float32).clamp_min(1e-6)
+    valid = _align_mv_feature_mask(mv_mask, shape, dev, name="mv_mask") & _align_prefix_bool_mask(alive_pre, shape, dev, name="alive_pre")
+    if not bool(valid.any().item()):
+        return (sc * 0.0).sum()
+    sq = (torch.log(sc) - torch.log(sa)).square()
+    return (sq * valid.float()).sum() / valid.float().sum().clamp_min(1.0)
+
+
+# ==============================================================================
+# 5. Two-Segment Horizon Return Builder (T_bptt + No-Grad T_tail)
+# ==============================================================================
+def compute_tail_augmented_returns(
+    active_costs: torch.Tensor,
+    tail_costs: Optional[torch.Tensor] = None,
+    *,
+    gamma: float = 0.996,
+    active_valid: Optional[torch.Tensor] = None,
+    tail_valid: Optional[torch.Tensor] = None,
+    return_bootstrap: bool = False,
+) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    """Combine BPTT active-segment costs `(..., T_bptt)` with no-grad tail costs `(..., T_tail)`.
+
+    Computes the tail discounted return `tail_bootstrap` backwards over `tail_costs` (without
+    retaining per-tick tail return buffers) and uses it as the exact boundary bootstrap for the
+    active segment's reverse-Horner scan — guaranteeing bit-for-bit parity (`max |diff| == 0.0`)
+    with the full `(T_bptt + T_tail)` discounted return sliced to `:T_bptt`.
+    """
+    g_val = float(gamma)
+    if not (math.isfinite(g_val) and 0.0 < g_val <= 1.0):
+        raise ValueError(f"gamma must be in (0, 1], got {gamma}")
+    if active_costs.ndim < 1:
+        raise ValueError(f"active_costs must have ndim >= 1, got {tuple(active_costs.shape)}")
+
+    dev = active_costs.device
+    lead_shape = tuple(active_costs.shape[:-1])
+    neg_act = -active_costs.to(dtype=torch.float32).nan_to_num(0.0, posinf=0.0, neginf=0.0)
+    if active_valid is not None:
+        av = _align_prefix_bool_mask(active_valid, tuple(active_costs.shape), dev, name="active_valid")
+        neg_act = torch.where(av, neg_act, torch.zeros_like(neg_act))
+
+    if tail_costs is not None and int(tail_costs.shape[-1]) > 0:
+        if tuple(tail_costs.shape[:-1]) != lead_shape:
+            raise ValueError(
+                f"tail_costs leading shape {tuple(tail_costs.shape[:-1])} must match "
+                f"active_costs leading shape {lead_shape}"
+            )
+        neg_tail = -tail_costs.detach().to(device=dev, dtype=torch.float32).nan_to_num(0.0, posinf=0.0, neginf=0.0)
+        if tail_valid is not None:
+            tv = _align_prefix_bool_mask(tail_valid, tuple(tail_costs.shape), dev, name="tail_valid")
+            neg_tail = torch.where(tv, neg_tail, torch.zeros_like(neg_tail))
+        # Exact tail boundary return `sum_{tau=0}^{T_tail-1} gamma^tau * (-c_tail[tau])`
+        tail_boot = torch.zeros(lead_shape, device=dev, dtype=torch.float32)
+        for t in range(int(neg_tail.shape[-1]) - 1, -1, -1):
+            tail_boot = neg_tail[..., t] + g_val * tail_boot
+    else:
+        tail_boot = torch.zeros(lead_shape, device=dev, dtype=torch.float32)
+
+    r_active = _discounted_sum_reverse(neg_act, g_val, bootstrap=tail_boot)
+    if return_bootstrap:
+        return r_active, tail_boot
+    return r_active
+
+
+def compute_tail_augmented_rloo_advantages(
+    active_op_cost: torch.Tensor,
+    active_alive_pre: torch.Tensor,
+    active_tripped: torch.Tensor,
+    tail_op_cost: Optional[torch.Tensor] = None,
+    tail_alive_pre: Optional[torch.Tensor] = None,
+    tail_tripped: Optional[torch.Tensor] = None,
+    gamma: float = 0.996,
+    survival_weight: float = 1.5,
+    survival_clip: float = 4.0,
+    *,
+    op_clip: float = 4.0,
+    adv_clip: Optional[float] = 4.0,
+    eps: float = 1e-4,
+) -> AliveOnlyRLOOOutput:
+    """Two-segment wrapper combining `(T_bptt)` active + `(T_tail)` detached tail for `CRN-RLOO v2`.
+
+    Preserves full `(T_bptt + T_tail)` credit assignment for BOTH operational returns and delayed
+    tail trips, then slices all returned tensors back to `(U, G, T_bptt)` so backward VRAM stays
+    strictly bounded by `T_bptt`.
+    """
+    t_bptt = int(active_op_cost.shape[-1])
+    has_tail = tail_op_cost is not None and int(tail_op_cost.shape[-1]) > 0
+    if has_tail:
+        if tail_alive_pre is None or tail_tripped is None:
+            raise ValueError("tail_alive_pre and tail_tripped are required whenever tail_op_cost is non-empty")
+        full_cost = torch.cat((active_op_cost, tail_op_cost.to(device=active_op_cost.device)), dim=-1)
+        full_alive = torch.cat((active_alive_pre, tail_alive_pre.to(device=active_alive_pre.device)), dim=-1)
+        full_trip = torch.cat((active_tripped, tail_tripped.to(device=active_tripped.device)), dim=-1)
+    else:
+        full_cost, full_alive, full_trip = active_op_cost, active_alive_pre, active_tripped
+
+    full_out = compute_alive_only_crn_rloo_advantages(
+        full_cost,
+        full_alive,
+        full_trip,
+        gamma=gamma,
+        survival_weight=survival_weight,
+        survival_clip=survival_clip,
+        op_clip=op_clip,
+        adv_clip=adv_clip,
+        eps=eps,
+    )
+    telem = dict(full_out.telemetry)
+    if has_tail and t_bptt > 0 and active_op_cost.shape[0] > 0 and active_op_cost.shape[1] >= 2:
+        with torch.no_grad():
+            short_out = compute_alive_only_crn_rloo_advantages(
+                active_op_cost, active_alive_pre, active_tripped,
+                gamma=gamma, survival_weight=survival_weight, survival_clip=survival_clip,
+                op_clip=op_clip, adv_clip=adv_clip, eps=eps,
+            )
+            win_short = short_out.adv[:, :, 0].argmax(dim=1)
+            win_full = full_out.adv[:, :, 0].argmax(dim=1)
+            telem["tail_rank_flip_rate"] = float((win_short != win_full).float().mean().item())
+    else:
+        telem["tail_rank_flip_rate"] = 0.0
+
+    return AliveOnlyRLOOOutput(
+        adv=full_out.adv[..., :t_bptt],
+        adv_op=full_out.adv_op[..., :t_bptt],
+        adv_surv=full_out.adv_surv[..., :t_bptt],
+        r_op=full_out.r_op[..., :t_bptt],
+        r_surv=full_out.r_surv[..., :t_bptt],
+        n_alive=full_out.n_alive[..., :t_bptt],
+        telemetry=telem,
+    )
+
+
+__all__ = [
+    "AR1StepSample",
+    "AliveOnlyRLOOOutput",
+    "CRNRLOOV2Config",
+    "ar1_conditional_gaussian_log_prob",
+    "ar1_prev_innovations_from_sequence",
+    "compute_alive_only_crn_rloo_advantages",
+    "compute_delta_box_anchor_loss",
+    "compute_log_std_anchor_loss",
+    "compute_tail_augmented_returns",
+    "compute_tail_augmented_rloo_advantages",
+    "resolve_rloo_v2_std",
+    "sample_ar1_exploration_step",
+    "sample_subset_mv_explore_mask",
+]
