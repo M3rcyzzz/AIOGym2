@@ -140,6 +140,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--use-mother-graph", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--include-siso", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument(
+        "--sampling-profile",
+        type=str,
+        default="legacy",
+        choices=("legacy", "balanced"),
+        help="Ticket domain/prior balance: 'legacy' (default 100%% parity) or 'balanced' (50%% full prior, 60%% linear, 50/50 unwired/wired)",
+    )
+    ap.add_argument(
         "--guard-mode",
         type=str,
         default="adaptive_fast",
@@ -221,6 +228,7 @@ def build_config_from_args(args: argparse.Namespace) -> RLOOV2TrainConfig:
         use_work_order=bool(args.use_work_order),
         use_mother_graph=bool(args.use_mother_graph),
         include_siso=bool(args.include_siso),
+        sampling_profile=str(args.sampling_profile),  # type: ignore[arg-type]
         guard_mode=str(args.guard_mode),  # type: ignore[arg-type]
         optimizer=str(args.optimizer),  # type: ignore[arg-type]
         eval_every=int(args.eval_every),

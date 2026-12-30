@@ -1630,4 +1630,26 @@ class TestG4RooflineBucketingCUDAGraphCompileAndSafety:
                             assert int(torch.signbit(got["pair_sign"][~joint_m]).sum()) == 0
 
 
+def test_rloo_v2_balanced_sampling_profile_and_seed_guard() -> None:
+    cfg_bal = RLOOV2TrainConfig(seed=6211, sampling_profile="balanced", include_siso=True, use_mother_graph=True)
+    cfg_leg = RLOOV2TrainConfig(seed=6211, sampling_profile="legacy", include_siso=True, use_mother_graph=True)
+    n = 200
+    t_bal = [sample_rloo_v2_ticket(s, cfg_bal) for s in range(1, n + 1)]
+    t_leg = [sample_rloo_v2_ticket(s, cfg_leg) for s in range(1, n + 1)]
+    full_bal = sum(1 for t in t_bal if t.prior_mode == "full")
+    full_leg = sum(1 for t in t_leg if t.prior_mode == "full")
+    lin_bal = sum(1 for t in t_bal if t.domain == "hflash_linear")
+    unw_full_lin_bal = sum(1 for t in t_bal if t.domain == "hflash_linear" and t.prior_mode == "full" and not t.use_work_order)
+    none_bal = sum(1 for t in t_bal if t.prior_mode == "none")
+    assert full_bal >= 90 and full_bal > full_leg * 2, f"expected >=45% full prior, got {full_bal}/{n} vs legacy {full_leg}/{n}"
+    assert lin_bal >= 110, f"expected >=55% linear domain, got {lin_bal}/{n}"
+    assert unw_full_lin_bal >= 20, f"expected >=10% unwired full linear, got {unw_full_lin_bal}/{n}"
+    assert none_bal >= 30, f"expected >=15% blind none prior, got {none_bal}/{n}"
+    for t in t_bal:
+        assert 10_000_000 <= t.env_seed <= 799_999_999
+        assert 10_000_000 <= t.wo_seed <= 799_999_999
+        assert 10_000_000 <= t.search_seed <= 799_999_999
+
+
+
 
