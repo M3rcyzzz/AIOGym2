@@ -15,9 +15,11 @@ parameters during execution:
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import math
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Optional, Sequence
 
+import numpy as np
 import torch
 
 from hflash.control.dmc import (
@@ -26,6 +28,7 @@ from hflash.control.dmc import (
     NominalModel,
     SolverAuditTracker,
     effective_horizon,
+    effective_unit_horizons,
     spd_solve,
     step_responses,
 )
@@ -162,6 +165,52 @@ def _fresh_mask(
     return known & (~is_an | an_fresh)
 
 
+def _slice_public_spec(spec: PublicSpec, indices: Sequence[int]) -> PublicSpec:
+    """Slice batch-axis metadata on `PublicSpec` (such as 2D `mv_wiring_role_id`) for a bucket."""
+    roles = spec.mv_wiring_role_id
+    if roles is None:
+        return spec
+    if isinstance(roles, torch.Tensor):
+        if roles.ndim == 2:
+            idx_t = torch.as_tensor(list(indices), dtype=torch.long, device=roles.device)
+            return replace(spec, mv_wiring_role_id=roles.index_select(0, idx_t).clone())
+        return spec
+    if isinstance(roles, np.ndarray):
+        if roles.ndim == 2:
+            return replace(spec, mv_wiring_role_id=roles[list(indices)].copy())
+        return spec
+    return spec
+
+
+def _slice_obs_rows(
+    obs: Obs,
+    indices: list[int],
+    idx_cpu: torch.Tensor,
+    batch_size: int,
+) -> Obs:
+    """Slice batch axis 0 of every batched tensor/array in `obs` for a horizon bucket."""
+    out: dict[str, Any] = {}
+    idx_cache: dict[torch.device, torch.Tensor] = {idx_cpu.device: idx_cpu}
+    for key, val in obs.items():
+        if isinstance(val, torch.Tensor):
+            if val.ndim >= 1 and int(val.shape[0]) == batch_size:
+                idx_d = idx_cache.get(val.device)
+                if idx_d is None:
+                    idx_d = idx_cpu.to(device=val.device)
+                    idx_cache[val.device] = idx_d
+                out[key] = val.index_select(0, idx_d)
+            else:
+                out[key] = val
+        elif isinstance(val, np.ndarray):
+            if val.ndim >= 1 and int(val.shape[0]) == batch_size:
+                out[key] = val[indices]
+            else:
+                out[key] = val
+        else:
+            out[key] = val
+    return out  # type: ignore[return-value]
+
+
 # ==============================================================================
 # 1. Hold (0-point anchor)
 # ==============================================================================
@@ -228,6 +277,11 @@ class StaticMPC:
         self._integ = model.integ.detach().clone()
         self._zwr = model.zone_weight_ratio.detach().clone()
         self.horizon = min(int(horizon) if horizon is not None else self._S_pub.shape[1] - 1, self._S_pub.shape[1] - 1)
+        self.horizon_mode: Literal["batch", "per_unit"] = "batch"
+        self.unit_horizons: tuple[int, ...] = (int(self.horizon),) * int(self._S_pub.shape[0])
+        self._batch_size: int = int(self._S_pub.shape[0])
+        self._nmv: int = int(self._S_pub.shape[3])
+        self._buckets: Optional[tuple[tuple[list[int], torch.Tensor, "StaticMPC"], ...]] = None
         self.bias_gain = float(bias_gain)
         self.integ_l1 = float(integ_l1)
         self.integ_l2 = float(integ_l2)
@@ -282,30 +336,128 @@ class StaticMPC:
         self._t_grid = torch.arange(H + 1, dtype=dt, device=dev)[None, :, None]
 
     @classmethod
+    def _from_horizon_buckets(
+        cls,
+        buckets: Sequence[tuple[list[int], "StaticMPC"]],
+        unit_horizons: Sequence[int],
+    ) -> "StaticMPC":
+        """Construct a zero-leakage multi-bucket `StaticMPC` dispatching each unit to its exact horizon bucket."""
+        first = buckets[0][1]
+        obj = object.__new__(cls)
+        obj._spec = None
+        obj.horizon_mode = "per_unit"
+        obj.unit_horizons = tuple(int(h) for h in unit_horizons)
+        obj.horizon = max(obj.unit_horizons)
+        obj._batch_size = len(obj.unit_horizons)
+        obj._nmv = int(first._nmv)
+        obj._buckets = tuple(
+            (list(idxs), torch.tensor(list(idxs), dtype=torch.long), sub_ctl)
+            for idxs, sub_ctl in buckets
+        )
+        obj.bias_gain = first.bias_gain
+        obj.integ_l1 = first.integ_l1
+        obj.integ_l2 = first.integ_l2
+        obj.spike_gate = first.spike_gate
+        obj.use_dv_ff = first.use_dv_ff
+        obj.move_suppression = first.move_suppression
+        obj.zone_backoff = first.zone_backoff
+        obj.use_steady_layer = first.use_steady_layer
+        obj.steady_iters = first.steady_iters
+        obj.qp_iters = first.qp_iters
+        obj.steady_retry_iters = first.steady_retry_iters
+        obj.qp_retry_iters = first.qp_retry_iters
+        obj.on_unconverged = first.on_unconverged
+        obj.rate_constraint_mode = first.rate_constraint_mode
+        obj.block_execution = first.block_execution
+        obj._audit = SolverAuditTracker()
+        return obj
+
+    @classmethod
     def from_batch(
         cls,
         batch: ProcessBatch,
         *,
         horizon: int = DEFAULT_HORIZON,
         auto_horizon: bool = True,
+        horizon_mode: Literal["batch", "per_unit"] = "batch",
         robust: bool = False,
         **kwargs,
     ) -> "StaticMPC":
         """Extract frozen t=0 commissioning `NominalModel` from `batch` and discard `batch` completely.
 
-        When `robust=True`, applies standard industrial commissioning damping (`move_suppression=3.0`,
-        `bias_gain=0.35`, `integ_l1=0.35`, `integ_l2=0.03`, `horizon>=60`) using ONLY the frozen t=0
-        model so StaticMPC remains well-tuned under real-plant gain/dead-time drift.
+        Args:
+            batch: Source `ProcessBatch` for t=0 commissioning linearization only (never retained).
+            horizon: Requested DMC prediction horizon.
+            auto_horizon: Expand horizon automatically when transport dead times are long.
+            horizon_mode:
+                - ``"batch"`` (default, bit-exact legacy compatibility): uses a single batch-wide
+                  scalar `effective_horizon(batch, horizon, seg=0)` across all units.
+                - ``"per_unit"`` (#736): computes strictly unit-isolated `effective_unit_horizons`,
+                  groups units sharing identical effective horizon into vectorized buckets, and
+                  dispatches `reset` / `resume` / `restart` / `act` back into original batch order
+                  so batched runs match solo `batch.select_units([i])` runs regardless of peers.
+            robust: When `True`, applies standard industrial commissioning damping
+                (`move_suppression=3.0`, `bias_gain=0.35`, `integ_l1=0.35`, `integ_l2=0.03`,
+                `horizon>=60`) using ONLY the frozen t=0 model.
         """
+        if horizon_mode not in ("batch", "per_unit"):
+            raise ValueError(
+                f"Unsupported horizon_mode={horizon_mode!r}; expected 'batch' or 'per_unit'"
+            )
         if robust:
             horizon = max(int(horizon), 60)
             kwargs.setdefault("move_suppression", 3.0)
             kwargs.setdefault("bias_gain", 0.35)
             kwargs.setdefault("integ_l1", 0.35)
             kwargs.setdefault("integ_l2", 0.03)
-        eff_h = effective_horizon(batch, horizon, seg=0) if auto_horizon else int(horizon)
-        nom = step_responses(batch, seg=0, k=0, horizon=eff_h, apply_public_perm=True).to_nominal_model()
-        return cls(nom, horizon=eff_h, **kwargs)
+        if horizon_mode == "batch":
+            eff_h = effective_horizon(batch, horizon, seg=0) if auto_horizon else int(horizon)
+            nom = step_responses(batch, seg=0, k=0, horizon=eff_h, apply_public_perm=True).to_nominal_model()
+            ctl = cls(nom, horizon=eff_h, **kwargs)
+            ctl.horizon_mode = "batch"
+            ctl.unit_horizons = (int(eff_h),) * int(batch.n)
+            return ctl
+
+        unit_hs = (
+            effective_unit_horizons(batch, horizon, seg=0)
+            if auto_horizon
+            else [max(1, int(horizon))] * int(batch.n)
+        )
+        buckets_map: dict[int, list[int]] = {}
+        for u_i, h_i in enumerate(unit_hs):
+            buckets_map.setdefault(int(h_i), []).append(u_i)
+
+        if len(buckets_map) == 1:
+            only_h = int(unit_hs[0])
+            nom = step_responses(
+                batch,
+                seg=0,
+                k=0,
+                horizon=only_h,
+                apply_public_perm=True,
+                per_unit_integrator=True,
+            ).to_nominal_model()
+            ctl = cls(nom, horizon=only_h, **kwargs)
+            ctl.horizon_mode = "per_unit"
+            ctl.unit_horizons = tuple(int(h) for h in unit_hs)
+            return ctl
+
+        bucket_ctls: list[tuple[list[int], StaticMPC]] = []
+        for h_b, idxs_b in buckets_map.items():
+            sub_b = batch.select_units(idxs_b)
+            sub_nom = step_responses(
+                sub_b,
+                seg=0,
+                k=0,
+                horizon=h_b,
+                apply_public_perm=True,
+                per_unit_integrator=True,
+            ).to_nominal_model()
+            sub_ctl = cls(sub_nom, horizon=h_b, **kwargs)
+            sub_ctl.horizon_mode = "per_unit"
+            sub_ctl.unit_horizons = (int(h_b),) * len(idxs_b)
+            bucket_ctls.append((idxs_b, sub_ctl))
+        return cls._from_horizon_buckets(bucket_ctls, unit_hs)
 
     def _reset_internal(self) -> None:
         self._y_free: Optional[torch.Tensor] = None  # (B, H+1, ncv): predictions for k..k+H
@@ -316,17 +468,88 @@ class StaticMPC:
 
     def solver_audit(self) -> dict[str, Any]:
         """Return cumulative per-episode solver convergence, retry, and feasibility diagnostics."""
-        return self._audit.summary()
+        if self._buckets is None:
+            return self._audit.summary()
+        sub_audits = [(idxs, sub_ctl.solver_audit()) for idxs, _, sub_ctl in self._buckets]
+        first_a = sub_audits[0][1]
+        sum_fields = (
+            "unit_steps",
+            "steady_primary_unconverged",
+            "steady_retried",
+            "steady_unconverged",
+            "qp_primary_unconverged",
+            "qp_retried",
+            "qp_unconverged",
+            "any_unconverged",
+            "exact_actions",
+            "approx_actions",
+            "fallback_actions",
+            "infeasible_actions",
+            "inter_knot_slew_violated",
+            "post_clamped_knots",
+            "plan_timing_inexecutable",
+        )
+        max_fields = (
+            "max_steady_iters_used",
+            "max_qp_iters_used",
+            "max_steady_kkt_residual",
+            "max_qp_kkt_residual",
+        )
+        out: dict[str, Any] = {
+            "solver_version": first_a["solver_version"],
+            "policy": first_a["policy"],
+            "rate_constraint_mode": first_a["rate_constraint_mode"],
+            "block_execution": first_a["block_execution"],
+            "steady_budget": list(first_a["steady_budget"]),
+            "qp_budget": list(first_a["qp_budget"]),
+        }
+        for fk in sum_fields:
+            out[fk] = int(sum(int(a[fk]) for _, a in sub_audits))
+        for fk in max_fields:
+            vals = [a[fk] for _, a in sub_audits]
+            out[fk] = max(vals) if vals else 0
+        out["exact_converged"] = bool(out["any_unconverged"] == 0)
+        out["rate_constrained_exact"] = bool(
+            out["any_unconverged"] == 0
+            and out["rate_constraint_mode"] == "slew_exact"
+            and out["inter_knot_slew_violated"] == 0
+            and out["post_clamped_knots"] == 0
+            and out["plan_timing_inexecutable"] == 0
+        )
+        has_per_unit = any(bool(a["per_unit_unconverged"]) for _, a in sub_audits)
+        if has_per_unit:
+            per_u = [0] * self._batch_size
+            for idxs, a in sub_audits:
+                sub_pu = a["per_unit_unconverged"]
+                if len(sub_pu) == len(idxs):
+                    for loc_i, orig_u in enumerate(idxs):
+                        per_u[orig_u] = int(sub_pu[loc_i])
+            out["per_unit_unconverged"] = per_u
+        else:
+            out["per_unit_unconverged"] = []
+        return out
 
     def reset(self, spec: PublicSpec) -> None:
         self._spec = spec
+        if self._buckets is not None:
+            for idxs, _, sub_ctl in self._buckets:
+                sub_ctl.reset(_slice_public_spec(spec, idxs))
+            return
         self._reset_internal()
 
     def resume(self, spec: PublicSpec) -> None:
         self._spec = spec
+        if self._buckets is not None:
+            for idxs, _, sub_ctl in self._buckets:
+                sub_ctl.resume(_slice_public_spec(spec, idxs))
+            return
         # Keep observer & free-response state continuously across windows (`own-stay`)
 
     def restart(self, failed_mask: torch.Tensor) -> None:
+        if self._buckets is not None:
+            for _, idx_cpu, sub_ctl in self._buckets:
+                sub_ctl.restart(failed_mask.index_select(0, idx_cpu.to(device=failed_mask.device)))
+            return
         if self._y_free is not None:
             m = failed_mask.to(self._y_free.device, torch.bool)
             self._y_free = torch.where(m[:, None, None], torch.full_like(self._y_free, float("nan")), self._y_free)
@@ -429,6 +652,27 @@ class StaticMPC:
 
     @torch.no_grad()
     def act(self, obs: Obs) -> torch.Tensor:
+        if self._buckets is not None:
+            mv_ref = obs["mv_pos"]
+            mv_t = mv_ref if isinstance(mv_ref, torch.Tensor) else torch.as_tensor(mv_ref)
+            if mv_t.ndim != 2 or int(mv_t.shape[0]) != self._batch_size:
+                raise ValueError(
+                    f"Per-unit StaticMPC expected batched obs with leading batch size {self._batch_size}, "
+                    f"got mv_pos shape {tuple(mv_t.shape)}"
+                )
+            out_buf: Optional[torch.Tensor] = None
+            for idxs, idx_cpu, sub_ctl in self._buckets:
+                sub_obs = _slice_obs_rows(obs, idxs, idx_cpu, self._batch_size)
+                sub_a = sub_ctl.act(sub_obs)
+                if out_buf is None:
+                    out_buf = torch.empty(
+                        (self._batch_size, int(sub_a.shape[-1])),
+                        dtype=sub_a.dtype,
+                        device=sub_a.device,
+                    )
+                out_buf.index_copy_(0, idx_cpu.to(device=out_buf.device), sub_a)
+            assert out_buf is not None
+            return out_buf
         sig = _extract_public_signals(obs, ref_zwr=self._zwr)
         self._shift_and_update_free_response(sig)
         assert self._y_free is not None
@@ -938,6 +1182,27 @@ class AdaptiveMPC:
 
     @torch.no_grad()
     def act(self, obs: Obs) -> torch.Tensor:
+        if self._buckets is not None:
+            mv_ref = obs["mv_pos"]
+            mv_t = mv_ref if isinstance(mv_ref, torch.Tensor) else torch.as_tensor(mv_ref)
+            if mv_t.ndim != 2 or int(mv_t.shape[0]) != self._batch_size:
+                raise ValueError(
+                    f"Per-unit StaticMPC expected batched obs with leading batch size {self._batch_size}, "
+                    f"got mv_pos shape {tuple(mv_t.shape)}"
+                )
+            out_buf: Optional[torch.Tensor] = None
+            for idxs, idx_cpu, sub_ctl in self._buckets:
+                sub_obs = _slice_obs_rows(obs, idxs, idx_cpu, self._batch_size)
+                sub_a = sub_ctl.act(sub_obs)
+                if out_buf is None:
+                    out_buf = torch.empty(
+                        (self._batch_size, int(sub_a.shape[-1])),
+                        dtype=sub_a.dtype,
+                        device=sub_a.device,
+                    )
+                out_buf.index_copy_(0, idx_cpu.to(device=out_buf.device), sub_a)
+            assert out_buf is not None
+            return out_buf
         sig = _extract_public_signals(obs, ref_zwr=self._zwr)
         y_rel = sig["y_rel"]
         y_prev_rel = sig["y_prev_rel"]

@@ -362,6 +362,7 @@ def observe(
     obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
     readback_mask: Optional[torch.Tensor] = None,
     mask_readback: bool = False,
+    include_wiring_role: bool = False,
 ) -> Obs:
     """Construct the semantic public observation `Obs` at decision `k`.
 
@@ -369,6 +370,17 @@ def observe(
     `cv_lo_active`/`cv_hi_active`, `'v3'` 34 keys adding fixed actuator-feedback and
     limit-conflict slots with explicit validity masks) so observation schema never varies
     across peers, resets, permutations, or constraint-activation ticks (#520).
+
+    Policy-visible wiring role contract (#735):
+      - Default `include_wiring_role=False`: omits `"wiring_role_id"` to preserve bit-exact
+        default schemas (34 unwired / 58 wired `v3` keys) and frozen benchmark references.
+      - Opt-in `include_wiring_role=True`: adds `"wiring_role_id"` (`(B, nmv)` `int64` tensor
+        in **public MV slot order**), masked strictly through
+        `batch.wiring_spec.policy_visible_role_id()` (returning `ROLE_UNKNOWN` wherever
+        `expose_role_to_policy` is `False` or `batch.wiring_spec is None`). Matches
+        `hflash.wiring.observe_wired(...)["wiring_role_id"]` bit-for-bit on wired batches
+        and NEVER leaks raw `wiring_spec`, unmasked roles, internal PID parameters, or
+        hidden simulation state.
 
     Work-order target semantics (#727):
       - `cv_target` always publishes the literal work-order setpoint `state.target`
@@ -635,6 +647,16 @@ def observe(
             out_obs["mv_actual"] = mv_actual_out
             out_obs["mv_actual_known"] = mv_actual_known_out
             out_obs["mv_actual_age"] = age_o
+        if include_wiring_role:
+            from hflash.wiring import policy_visible_wiring_role_id
+
+            out_obs["wiring_role_id"] = policy_visible_wiring_role_id(batch, device=state.u.device)
+        return out_obs  # type: ignore[return-value]
+    if include_wiring_role:
+        from hflash.wiring import policy_visible_wiring_role_id
+
+        out_obs = dict(obs)
+        out_obs["wiring_role_id"] = policy_visible_wiring_role_id(batch, device=state.u.device)
         return out_obs  # type: ignore[return-value]
     return obs
 

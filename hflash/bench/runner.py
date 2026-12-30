@@ -119,6 +119,7 @@ def _run_stay(
     strict_window_horizon: bool = False,
     calm: bool = False,
     cold_start_prev_u: Literal["equilibrium", "current"] = "equilibrium",
+    include_wiring_role: bool = False,
     trace_indices: Optional[Sequence[int]] = None,
     audit_diff_tol: float = 1e-3,
     audit_flat_min_k: int = 130,
@@ -189,7 +190,11 @@ def _run_stay(
                 if privileged:
                     ctl.reset(batch)
                 else:
-                    spec = batch.public_spec(units=units, unpaired=eff_unpaired)
+                    spec = batch.public_spec(
+                        units=units,
+                        unpaired=eff_unpaired,
+                        include_wiring_role=include_wiring_role,
+                    )
                     ctl.reset(spec)
             else:
                 restarted = (st.fail | st.tripped).clone()
@@ -200,7 +205,11 @@ def _run_stay(
                     else:
                         ctl.reset(batch)
                 else:
-                    spec = batch.public_spec(units=units, unpaired=eff_unpaired)
+                    spec = batch.public_spec(
+                        units=units,
+                        unpaired=eff_unpaired,
+                        include_wiring_role=include_wiring_role,
+                    )
                     if hasattr(ctl, "resume"):
                         ctl.resume(spec)
                     if hasattr(ctl, "restart") and bool(restarted.any()):
@@ -225,6 +234,7 @@ def _run_stay(
                     units=units,
                     unpaired=eff_unpaired,
                     obs_version=profile.version,
+                    include_wiring_role=include_wiring_role,
                 )
                 if privileged:
                     raw_a = ctl.act(batch, st, k, obs)
@@ -369,6 +379,7 @@ def _run_stay(
         "obs_capabilities": dict(profile.capabilities),
         "required_capabilities": list(require_capabilities),
         "cold_start_prev_u": cold_start_prev_u,
+        "include_wiring_role": bool(include_wiring_role),
         "steps_per_window": int(n_steps),
         "n_windows": len(batch_list),
         "total_steps": int(n_steps * len(batch_list)),
@@ -408,6 +419,9 @@ class PublicRunner:
     """Hard-isolated public evaluation runner executing continuous `own-stay` rollouts.
 
     Strictly forbids privileged controllers and NEVER passes `ProcessBatch` or `SimState` to `ctl`.
+    Pass `include_wiring_role=True` to opt in to exposing policy-visible, public-MV-ordered
+    `"wiring_role_id"` in `Obs` and `PublicSpec.mv_wiring_role_id` (masked by
+    `expose_role_to_policy`; defaults to `False` for bit-exact locked compatibility, #735).
     """
 
     def __init__(
@@ -420,6 +434,7 @@ class PublicRunner:
         strict_window_horizon: bool = False,
         calm: bool = False,
         cold_start_prev_u: Literal["equilibrium", "current"] = "equilibrium",
+        include_wiring_role: bool = False,
     ) -> None:
         if cold_start_prev_u not in ("equilibrium", "current"):
             raise ValueError(
@@ -434,6 +449,7 @@ class PublicRunner:
         self.strict_window_horizon = bool(strict_window_horizon)
         self.calm = bool(calm)
         self.cold_start_prev_u: Literal["equilibrium", "current"] = cold_start_prev_u
+        self.include_wiring_role = bool(include_wiring_role)
 
     def run(
         self,
@@ -464,6 +480,7 @@ class PublicRunner:
             strict_window_horizon=self.strict_window_horizon,
             calm=self.calm,
             cold_start_prev_u=self.cold_start_prev_u,
+            include_wiring_role=self.include_wiring_role,
             trace_indices=trace_indices,
             audit_diff_tol=audit_diff_tol,
             audit_flat_min_k=audit_flat_min_k,
@@ -486,6 +503,7 @@ class PrivilegedRunner:
         strict_window_horizon: bool = False,
         calm: bool = False,
         cold_start_prev_u: Literal["equilibrium", "current"] = "equilibrium",
+        include_wiring_role: bool = False,
     ) -> None:
         if cold_start_prev_u not in ("equilibrium", "current"):
             raise ValueError(
@@ -500,6 +518,7 @@ class PrivilegedRunner:
         self.strict_window_horizon = bool(strict_window_horizon)
         self.calm = bool(calm)
         self.cold_start_prev_u: Literal["equilibrium", "current"] = cold_start_prev_u
+        self.include_wiring_role = bool(include_wiring_role)
 
     def run(
         self,
@@ -525,6 +544,7 @@ class PrivilegedRunner:
             strict_window_horizon=self.strict_window_horizon,
             calm=self.calm,
             cold_start_prev_u=self.cold_start_prev_u,
+            include_wiring_role=self.include_wiring_role,
             trace_indices=trace_indices,
             audit_diff_tol=audit_diff_tol,
             audit_flat_min_k=audit_flat_min_k,

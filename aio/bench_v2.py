@@ -901,6 +901,7 @@ def _rollout_siso_group(
     mode: Literal["public", "hold", "oracle", "static_mpc"],
     steps: int,
     units: Literal["physical", "normalized"] = "physical",
+    include_wiring_role: bool = False,
 ) -> tuple[list[Optional[float]], list[Optional[bool]]]:
     n = int(grp.batch.n)
     if mode == "static_mpc" and grp.unpaired:
@@ -922,11 +923,11 @@ def _rollout_siso_group(
         smpc = StaticMPC.from_batch(
             batch, horizon=60, auto_horizon=True, steady_retry_iters=42, qp_retry_iters=40, on_unconverged="approx"
         )
-        smpc.reset(batch.public_spec(units=units, unpaired=False))
+        smpc.reset(batch.public_spec(units=units, unpaired=False, include_wiring_role=include_wiring_role))
     elif mode == "public":
         if getattr(ctl, "PRIVILEGED", False):
             raise PermissionError(f"PRIVILEGED controller {type(ctl).__name__} is forbidden in Bench v2")
-        ctl.reset(batch.public_spec(units=units, unpaired=grp.unpaired))
+        ctl.reset(batch.public_spec(units=units, unpaired=grp.unpaired, include_wiring_role=include_wiring_role))
 
     eff_loss = torch.zeros((int(steps), n), dtype=torch.float64, device=dev)
     stopped = (st.fail | st.tripped).clone()
@@ -938,15 +939,15 @@ def _rollout_siso_group(
             act = za
         elif mode == "oracle":
             assert oracle is not None
-            obs_o = observe(batch, st, k, units=units, unpaired=False)
+            obs_o = observe(batch, st, k, units=units, unpaired=False, include_wiring_role=include_wiring_role)
             act = _oracle_action_pub(oracle, batch, st, obs_o, k) * alive_pre[:, None].to(batch.dtype)
         elif mode == "static_mpc":
             assert smpc is not None
-            obs_s = observe(batch, st, k, units=units, unpaired=False)
+            obs_s = observe(batch, st, k, units=units, unpaired=False, include_wiring_role=include_wiring_role)
             raw_a = smpc.act(obs_s)
             act, bad_action, _ = _prepare_public_action(raw_a, n, 1, dev, batch.dtype, alive_pre)
         else:
-            obs_p = observe(batch, st, k, units=units, unpaired=grp.unpaired)
+            obs_p = observe(batch, st, k, units=units, unpaired=grp.unpaired, include_wiring_role=include_wiring_role)
             raw_a = ctl.act(obs_p)
             act, bad_action, _ = _prepare_public_action(raw_a, n, 1, dev, batch.dtype, alive_pre)
 
@@ -1093,12 +1094,15 @@ def _run_siso_all_groups(
     *,
     mode: Literal["public", "hold", "oracle", "static_mpc"],
     steps: int,
+    include_wiring_role: bool = False,
 ) -> tuple[list[Optional[float]], list[Optional[bool]]]:
     n_tot = sum(int(g.batch.n) for g in groups)
     losses: list[Optional[float]] = [None] * n_tot
     safes: list[Optional[bool]] = [None] * n_tot
     for grp in groups:
-        gl, gs = _rollout_siso_group(grp, ctl, mode=mode, steps=int(steps))
+        gl, gs = _rollout_siso_group(
+            grp, ctl, mode=mode, steps=int(steps), include_wiring_role=include_wiring_role
+        )
         for loc_i, fi in enumerate(grp.unit_indices):
             losses[fi] = gl[loc_i]
             safes[fi] = gs[loc_i]
@@ -1113,6 +1117,7 @@ def evaluate_siso_1x1(
     n_per_cat: int = SISO_V2_UNITS_PER_CAT,
     device: str = "cpu",
     refs_track: Optional[Mapping[str, Any]] = None,
+    include_wiring_role: bool = False,
 ) -> dict[str, Any]:
     """Evaluate Track 1 (`siso-1x1`) using locked refs if supplied (or live Hold/Oracle anchors)."""
     t0 = time.perf_counter()
@@ -1130,7 +1135,9 @@ def evaluate_siso_1x1(
         h_losses = [float(x) for x in refs_track["hold_losses"]]
         o_losses = [float(x) for x in refs_track["oracle_losses"]]
         tau_ref = float(refs_track["tau_floor"])
-        c_losses, c_safes = _run_siso_all_groups(groups, ctl, mode=mode, steps=int(steps))
+        c_losses, c_safes = _run_siso_all_groups(
+            groups, ctl, mode=mode, steps=int(steps), include_wiring_role=include_wiring_role
+        )
     else:
         hl_opt, hs_opt = _run_siso_all_groups(groups, None, mode="hold", steps=int(steps))
         ol_opt, os_opt = _run_siso_all_groups(groups, None, mode="oracle", steps=int(steps))
@@ -1143,7 +1150,9 @@ def evaluate_siso_1x1(
         elif mode == "oracle":
             c_losses, c_safes = ol_opt, os_opt
         else:
-            c_losses, c_safes = _run_siso_all_groups(groups, ctl, mode=mode, steps=int(steps))
+            c_losses, c_safes = _run_siso_all_groups(
+                groups, ctl, mode=mode, steps=int(steps), include_wiring_role=include_wiring_role
+            )
 
     return _assemble_siso_report(
         groups=groups,
@@ -1294,6 +1303,7 @@ def _rollout_wired_cascade_v2(
     mode: Literal["public", "hold", "oracle", "static_mpc"],
     steps: int,
     units: Literal["physical", "normalized"] = "physical",
+    include_wiring_role: bool = False,
 ) -> dict[str, Any]:
     dev = batch.device
     n, nmv = int(batch.n), int(batch.nmv)
@@ -1311,11 +1321,11 @@ def _rollout_wired_cascade_v2(
         smpc = StaticMPC.from_batch(
             batch, horizon=60, auto_horizon=True, steady_retry_iters=42, qp_retry_iters=40, on_unconverged="approx"
         )
-        smpc.reset(batch.public_spec(units=units, unpaired=False))
+        smpc.reset(batch.public_spec(units=units, unpaired=False, include_wiring_role=include_wiring_role))
     elif mode == "public":
         if getattr(ctl, "PRIVILEGED", False):
             raise PermissionError(f"PRIVILEGED controller {type(ctl).__name__} is forbidden in Bench v2")
-        ctl.reset(batch.public_spec(units=units, unpaired=False))
+        ctl.reset(batch.public_spec(units=units, unpaired=False, include_wiring_role=include_wiring_role))
 
     wspec = batch.wiring_spec
     assert wspec is not None
@@ -1349,15 +1359,15 @@ def _rollout_wired_cascade_v2(
             act = za
         elif mode == "oracle":
             assert oracle is not None
-            obs_o = observe(batch, st, k, units=units, unpaired=False)
+            obs_o = observe(batch, st, k, units=units, unpaired=False, include_wiring_role=include_wiring_role)
             act = _oracle_action_pub(oracle, batch, st, obs_o, k) * alive_pre[:, None].to(batch.dtype)
         elif mode == "static_mpc":
             assert smpc is not None
-            obs_s = observe(batch, st, k, units=units, unpaired=False)
+            obs_s = observe(batch, st, k, units=units, unpaired=False, include_wiring_role=include_wiring_role)
             raw_a = smpc.act(obs_s)
             act, bad_action, _ = _prepare_public_action(raw_a, n, nmv, dev, batch.dtype, alive_pre)
         else:
-            obs_p = observe(batch, st, k, units=units, unpaired=False)
+            obs_p = observe(batch, st, k, units=units, unpaired=False, include_wiring_role=include_wiring_role)
             raw_a = ctl.act(obs_p)
             act, bad_action, _ = _prepare_public_action(raw_a, n, nmv, dev, batch.dtype, alive_pre)
 
@@ -1480,6 +1490,7 @@ def evaluate_wired_cascade_12x5(
     steps: int = WIRED_V2_STEPS,
     device: str = "cpu",
     refs_track: Optional[Mapping[str, Any]] = None,
+    include_wiring_role: bool = False,
 ) -> dict[str, Any]:
     """Evaluate Track 2 (`wired-cascade-12x5`) with §3.8 physical behavior metrics."""
     t0 = time.perf_counter()
@@ -1497,7 +1508,9 @@ def evaluate_wired_cascade_12x5(
         h_losses = [float(x) for x in refs_track["hold_losses"]]
         o_losses = [float(x) for x in refs_track["oracle_losses"]]
         tau_ref = float(refs_track["tau_floor"])
-        c_res = _rollout_wired_cascade_v2(batch, ctl, mode=mode, steps=int(steps))
+        c_res = _rollout_wired_cascade_v2(
+            batch, ctl, mode=mode, steps=int(steps), include_wiring_role=include_wiring_role
+        )
     else:
         h_res = _rollout_wired_cascade_v2(batch, None, mode="hold", steps=int(steps))
         o_res = _rollout_wired_cascade_v2(batch, None, mode="oracle", steps=int(steps))
@@ -1509,7 +1522,9 @@ def evaluate_wired_cascade_12x5(
         elif mode == "oracle":
             c_res = o_res
         else:
-            c_res = _rollout_wired_cascade_v2(batch, ctl, mode=mode, steps=int(steps))
+            c_res = _rollout_wired_cascade_v2(
+                batch, ctl, mode=mode, steps=int(steps), include_wiring_role=include_wiring_role
+            )
 
     return _assemble_wired_report(
         batch=batch,
@@ -2697,8 +2712,14 @@ def run_bench_v2(
     tracks: Sequence[str] = V2_NEW_TRACKS,
     device: str = "cpu",
     refs: Optional[Mapping[str, Any]] = None,
+    include_wiring_role: bool = False,
 ) -> dict[str, Any]:
-    """Run selected Bench v2 locked tracks for one controller and return strict JSON report."""
+    """Run selected Bench v2 locked tracks for one controller and return strict JSON report.
+
+    Pass `include_wiring_role=True` to opt in to policy-visible `"wiring_role_id"` exposure on
+    wired-capable tracks (`siso-1x1`, `wired-cascade-12x5`); defaults to `False` so locked
+    Bench v2 runs stay 100% bit-exact identical (#735).
+    """
     t_all = time.perf_counter()
     selected = tuple(tracks)
     for t in selected:
@@ -2715,8 +2736,11 @@ def run_bench_v2(
         "invariance-adaptation": evaluate_invariance_adaptation_v2,
     }
     for tname in selected:
+        extra_kw: dict[str, Any] = {}
+        if tname in ("siso-1x1", "wired-cascade-12x5"):
+            extra_kw["include_wiring_role"] = bool(include_wiring_role)
         results[tname] = dispatch[tname](
-            ctl, mode=mode, device=device, refs_track=refs_tracks.get(tname)
+            ctl, mode=mode, device=device, refs_track=refs_tracks.get(tname), **extra_kw
         )
 
     mpc_v2_ref: dict[str, dict[str, Any]] = {}

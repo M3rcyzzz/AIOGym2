@@ -1015,8 +1015,21 @@ class ProcessBatch:
         units: Literal["normalized", "physical"] = "normalized",
         unpaired: bool = False,
         episode: Optional[int] = 0,
+        include_wiring_role: bool = False,
     ) -> PublicSpec:
-        """Build a strongly-typed `PublicSpec` for episode `episode` (defaults to unit 0)."""
+        """Build a strongly-typed `PublicSpec` for episode `episode` (defaults to unit 0).
+
+        Args:
+            units: Coordinate system (`"normalized"` or `"physical"`).
+            unpaired: Whether CV-MV pairing prior is withheld (`paired=not unpaired`).
+            episode: Episode index for scalar/tuple metadata (`row_names`, `mv_names`, perms).
+            include_wiring_role: Explicit opt-in (#735). When `False` (default, 100% backward
+                compatible), `PublicSpec.mv_wiring_role_id` remains `None`. When `True`,
+                attaches the `(B, nmv)` `int64` tensor of policy-visible wiring role IDs in
+                per-unit public MV slot order, masked via `wiring_spec.policy_visible_role_id()`
+                (returning `ROLE_UNKNOWN` wherever `expose_role_to_policy` is `False` or
+                `wiring_spec is None`). Never leaks raw `wiring_spec`, unmasked roles, or PID params.
+        """
         ep = 0 if episode is None else int(episode)
         if ep < 0:
             ep += self.n
@@ -1075,6 +1088,12 @@ class ProcessBatch:
         if mv_units_ep is not None and mperm is not None:
             mv_units_ep = tuple(mv_units_ep[j] for j in mperm)
 
+        mv_wiring_role_id: Optional[torch.Tensor] = None
+        if include_wiring_role:
+            from hflash.wiring import policy_visible_wiring_role_id
+
+            mv_wiring_role_id = policy_visible_wiring_role_id(self)
+
         return make_spec(
             self.ncv,
             self.nmv,
@@ -1087,6 +1106,7 @@ class ProcessBatch:
             mv_perm=mperm,
             cv_units=cv_units_ep,
             mv_units=mv_units_ep,
+            mv_wiring_role_id=mv_wiring_role_id,
         )
 
     def public_write_point_descriptors(

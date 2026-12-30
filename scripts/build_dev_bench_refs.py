@@ -50,7 +50,7 @@ from hflash.bench.audit import audit_suite_anchors
 from hflash.bench.runner import _normalize_action
 from hflash.bench.scale import BENCH_VERSION, compute_tau_floor, dumps_strict
 from hflash.control.baselines import Hold, StaticMPC
-from hflash.control.dmc import DMCSolver, effective_horizon
+from hflash.control.dmc import DMCSolver, effective_horizon, effective_unit_horizons
 from hflash.control.oracle import (
     ExactLinearNow,
     OracleNMPC,
@@ -374,7 +374,9 @@ def _build_candidate_ctl(cand_name: str, sub_batch: ProcessBatch) -> tuple[Any, 
     if cand_name == "hold":
         return Hold(), False
     if cand_name == "static_mpc":
-        return StaticMPC.from_batch(sub_batch, horizon=60, robust=is_mech, **solver_kw), False
+        return StaticMPC.from_batch(
+            sub_batch, horizon=60, horizon_mode="per_unit", robust=is_mech, **solver_kw
+        ), False
     if cand_name == "exact_linear_now":
         if is_mech:
             return ExactLinearNow(horizon=40, relinearize_every=20, auto_horizon=False, fast_mech_free=True, **solver_kw), True
@@ -457,7 +459,7 @@ def _run_unit_job(job: tuple[str, int, str, int]) -> dict[str, Any]:
         start_tick=start_tick,
         probe_schedule=sub_probe,
     )
-    return {
+    out_rec: dict[str, Any] = {
         "ctx_key": ctx_key,
         "unit": unit_idx,
         "cand": cand_name,
@@ -466,6 +468,10 @@ def _run_unit_job(job: tuple[str, int, str, int]) -> dict[str, Any]:
         "failed": bool(res["failed"][0]),
         "tripped": bool(res["tripped"][0]),
     }
+    if cand_name == "static_mpc":
+        out_rec["static_mpc_horizon"] = int(ctl.unit_horizons[0])
+        out_rec["static_mpc_horizon_mode"] = str(ctl.horizon_mode)
+    return out_rec
 
 
 def _score_vector(
@@ -505,6 +511,20 @@ def _assemble_single_suite_ref(
     static_safe_pct = 100.0 * sum(
         (not results[(u, "static_mpc")]["failed"]) and (not results[(u, "static_mpc")]["tripped"]) for u in range(n)
     ) / max(n, 1)
+    fallback_unit_hs: Optional[list[int]] = None
+    static_horizons: list[int] = []
+    for u in range(n):
+        rec_u = results[(u, "static_mpc")]
+        if "static_mpc_horizon" in rec_u:
+            static_horizons.append(int(rec_u["static_mpc_horizon"]))
+        else:
+            if fallback_unit_hs is None:
+                fallback_unit_hs = effective_unit_horizons(batch, 60, seg=0)
+            static_horizons.append(int(fallback_unit_hs[u]))
+    static_horizon_mode = (
+        str(results[(0, "static_mpc")].get("static_mpc_horizon_mode", "per_unit")) if n > 0 else "per_unit"
+    )
+    static_batch_mode = "per_unit_select"
 
     oracle_pool = [c for c in cands if c != "hold"]
     oracle_scored: list[float] = []
@@ -586,6 +606,9 @@ def _assemble_single_suite_ref(
         "hold_safe_pct": round(hold_safe_pct, 2),
         "oracle_safe_pct": round(oracle_safe_pct, 2),
         "static_mpc_safe_pct": round(static_safe_pct, 2),
+        "static_mpc_horizon_mode": static_horizon_mode,
+        "static_mpc_batch_mode": static_batch_mode,
+        "static_mpc_horizon": static_horizons,
         "scores": scores,
     }
     if omni_scored is not None and omni_full is not None:
@@ -826,6 +849,9 @@ def build_mode_refs(
                 "hold_safe_pct": round(float(np.mean([arm_refs[a]["hold_safe_pct"] for a in BLIND_PRIMARY_ARMS])), 2),
                 "oracle_safe_pct": round(float(np.mean([arm_refs[a]["oracle_safe_pct"] for a in BLIND_PRIMARY_ARMS])), 2),
                 "static_mpc_safe_pct": round(float(np.mean([arm_refs[a]["static_mpc_safe_pct"] for a in BLIND_PRIMARY_ARMS])), 2),
+                "static_mpc_horizon_mode": arm_refs[BLIND_PRIMARY_ARMS[0]]["static_mpc_horizon_mode"],
+                "static_mpc_batch_mode": arm_refs[BLIND_PRIMARY_ARMS[0]]["static_mpc_batch_mode"],
+                "static_mpc_horizon": list(arm_refs[BLIND_PRIMARY_ARMS[0]]["static_mpc_horizon"]),
                 "tau_floor": round(float(np.mean([arm_refs[a]["tau_floor"] for a in BLIND_PRIMARY_ARMS])), 6),
                 "scores": scores_b,
             }
@@ -941,6 +967,8 @@ def main() -> int:
         "frozen_eval_touched": False,
         "units": "physical",
         "calm": False,
+        "static_mpc_horizon_mode": "per_unit",
+        "static_mpc_batch_mode": "per_unit_select",
         "anti_overfit_audit": audit,
         "omniplan_revision": DEFAULT_OMNIPLAN_REV if (omni_full or omni_screen) else None,
         "modes": modes,

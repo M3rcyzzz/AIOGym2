@@ -73,6 +73,69 @@ def effective_horizon(
     return max(h_req, min(cap, max_dead + int(margin))) if max_dead > 0 else h_req
 
 
+def effective_unit_horizons(
+    batch: ProcessBatch,
+    horizon: int,
+    *,
+    seg: int = 0,
+    margin: int = 24,
+    max_horizon: int = 160,
+) -> list[int]:
+    """Compute per-unit effective DMC horizons strictly isolated from sibling units in `batch` (#736).
+
+    Every entry `h[i]` is mathematically guaranteed identical to
+    `effective_horizon(batch.select_units([i]), horizon, seg=seg, margin=margin, max_horizon=max_horizon)`,
+    preventing a long-delay or time-warped sibling unit from changing another unit's horizon.
+    """
+    n = int(batch.n)
+    if n == 0:
+        return []
+    h_req = max(1, int(horizon))
+    c = batch.c
+    nmv = batch.nmv
+    cap = min(int(max_horizon), int(batch.dmax) + int(margin))
+
+    mech_units: set[int] = set()
+    mech_max_dead: dict[int, int] = {}
+    for grp in batch.mech_groups:
+        idx_list = grp.idx.detach().cpu().tolist()
+        din = getattr(grp, "din", None)
+        has_din = isinstance(din, torch.Tensor) and din.numel() > 0
+        for loc_i, orig_u in enumerate(idx_list):
+            u = int(orig_u)
+            mech_units.add(u)
+            if has_din:
+                d_u = int(din[loc_i].max().item())
+                mech_max_dead[u] = max(mech_max_dead.get(u, 0), d_u)
+
+    need_linear = len(mech_units) < n and nmv > 0
+    dead: Optional[torch.Tensor] = None
+    mask: Optional[torch.Tensor] = None
+    has_warp = "warp" in c
+    if need_linear:
+        seg_t = torch.full((n,), int(seg), dtype=torch.long, device=batch.device)
+        P = batch.params(seg_t)
+        if "dead" in P:
+            dead = P["dead"][:, :, :nmv]
+            row_on = (c["trk"] + c["zon"]) > 0
+            mv_on = c["mvm"] > 0
+            k_on = P["K"][:, :, :nmv].abs() > 1e-8
+            mask = row_on[:, :, None] & mv_on[:, None, :] & k_on
+
+    out: list[int] = []
+    for i in range(n):
+        max_dead_i = 0
+        if i in mech_units:
+            max_dead_i = mech_max_dead.get(i, 0)
+        elif dead is not None and mask is not None:
+            mask_i = mask[i]
+            if bool(mask_i.any()):
+                phi_min_i = 0.5 if (has_warp and bool((c["warp"][i] > 0).any())) else 1.0
+                max_dead_i = int(math.ceil(float(dead[i][mask_i].max().item()) / phi_min_i))
+        out.append(max(h_req, min(cap, max_dead_i + int(margin))) if max_dead_i > 0 else h_req)
+    return out
+
+
 def spd_solve(H: torch.Tensor, G: torch.Tensor) -> torch.Tensor:
     """Solve `H X = G` for batched symmetric positive definite `H (B, k, k)` and `G (B, k, r)` or `(B, k)`.
 
@@ -287,6 +350,7 @@ def step_responses(
     state: Optional[SimState] = None,
     *,
     apply_public_perm: bool = True,
+    per_unit_integrator: bool = False,
 ) -> StepResponseModel:
     """Compute exact local step responses `(S, Sd, Sq, S_pub, Sd_pub)` for linear and mechanistic batches.
 
@@ -400,7 +464,38 @@ def step_responses(
                 tint = c["tint"][:, :, None, None]
                 lam_ig = c["lam"][:, :, None]
                 a_v = 1.0 + lam_ig / c["tint"][:, :, None]
-                if not bool((c["lam"][ig].abs() > 1e-12).any()):
+                if per_unit_integrator:
+                    # Strictly per-unit integrator path matching `step_responses(batch.select_units([i]))`
+                    # bit-for-bit so a peer with nonzero/unstable `lam` never alters another unit (#736).
+                    u_has_ig = ig.any(dim=1)
+                    u_has_nz_lam = (ig & (c["lam"].abs() > 1e-12)).any(dim=1)
+                    u_has_unstab = (ig & ((1.0 + c["lam"] / c["tint"]) > 1.0001)).any(dim=1)
+                    u_pure = u_has_ig & (~u_has_nz_lam)
+                    u_damp = u_has_ig & u_has_nz_lam & (~u_has_unstab)
+                    u_unstab = u_has_ig & u_has_unstab
+                    v_int = torch.zeros_like(fl_seq)
+                    if bool(u_pure.any()):
+                        v_pure = fl_seq.cumsum(dim=-1) / tint
+                        v_int = torch.where(u_pure[:, None, None, None], v_pure, v_int)
+                    if bool(u_damp.any()):
+                        a_v_safe = torch.where(u_damp[:, None, None], a_v, torch.zeros_like(a_v))
+                        a_v_pow = a_v_safe.unsqueeze(-1).pow(m_grid)
+                        v_damp = torch.fft.irfft(
+                            torch.fft.rfft(fl_seq / tint, n=nfft, dim=-1) * torch.fft.rfft(a_v_pow, n=nfft, dim=-1),
+                            n=nfft,
+                            dim=-1,
+                        )[..., :L]
+                        v_int = torch.where(u_damp[:, None, None, None], v_damp, v_int)
+                    if bool(u_unstab.any()):
+                        v_cur = torch.zeros(n, ncv, nu, dtype=dt, device=dev)
+                        v_list = []
+                        inv_tint = 1.0 / c["tint"][:, :, None]
+                        for step_j in range(L):
+                            v_cur = v_cur + (fl_seq[..., step_j] + lam_ig * v_cur) * inv_tint
+                            v_list.append(v_cur)
+                        v_unstab = torch.stack(v_list, dim=-1)
+                        v_int = torch.where(u_unstab[:, None, None, None], v_unstab, v_int)
+                elif not bool((c["lam"][ig].abs() > 1e-12).any()):
                     v_int = fl_seq.cumsum(dim=-1) / tint
                 elif not bool((a_v[ig[:, :, None]] > 1.0001).any()):
                     a_v_pow = a_v.unsqueeze(-1).pow(m_grid)

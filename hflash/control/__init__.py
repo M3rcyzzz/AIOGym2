@@ -7,6 +7,8 @@ from hflash.control.dmc import (
     DMCSolver,
     NominalModel,
     StepResponseModel,
+    effective_horizon,
+    effective_unit_horizons,
     spd_solve,
     step_responses,
 )
@@ -43,6 +45,8 @@ __all__ = [
     "compute_batch_sha256",
     "compute_frozen_oracle_anchor",
     "compute_wired_batch_sha256",
+    "effective_horizon",
+    "effective_unit_horizons",
     "spd_solve",
     "step_responses",
 ]
