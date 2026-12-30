@@ -23,12 +23,26 @@ from aio.m6.rloo_v2_trainer import (
     RLOOV2TrainConfig,
     RLOOV2Trainer,
     assert_train_seed_in_band,
+    build_dual_control_blind_batch,
     build_hflash_linear_arena_batch,
+    load_m6_policy_from_checkpoint,
     sample_rloo_v2_ticket,
+    save_rloo_v2_deploy_checkpoint,
 )
-from hflash.core.step import observe as hflash_observe
+from aio.m7.deep_policy import (
+    M7DeepConfig,
+    M7DeepPolicy,
+    load_m7_deep_checkpoint,
+    save_m7_deep_checkpoint,
+)
+from hflash.core.step import observe as hflash_observe, step as hflash_step
+from hflash.core.types import BIG
 from monitoring.train_status import _downsample_train_metrics, _parse_m6_label
-from scripts.train_m6_rloo_v2 import main as rloo_v2_cli_main
+from scripts.train_m6_rloo_v2 import (
+    build_arg_parser,
+    build_config_from_args,
+    main as rloo_v2_cli_main,
+)
 
 
 def _make_tiny_m6_policy(
@@ -565,4 +579,480 @@ class TestRLOOV2CLISmoke:
         assert [r["step"] for r in lines] == [1, 2]
         ctl = AIOM6PublicController.from_checkpoint(out_dir / "actor.pt", device="cpu", units="normalized")
         assert ctl.cfg.action_space == "slew_v1"
+
+
+def _make_tiny_m7_deep_policy(*, seed: int = 4242) -> M7DeepPolicy:
+    torch.manual_seed(seed)
+    cfg = M7DeepConfig(
+        size="tiny_m7_rloov2_test",
+        d_ch=64,
+        d_edge=32,
+        n_layers=2,
+        n_heads=2,
+        d_ff=128,
+        max_lag=16,
+        temp_window=16,
+        obs_version="clean_v2",
+        action_space="box_v2",
+        edge_gate_mode="softmax_sink",
+        selective_graph=True,
+    )
+    return M7DeepPolicy(cfg)
+
+
+class TestDualControlBlindSlice:
+    def test_cold_blind_quiet_then_step_physics_split_seeds_and_zero_exec_noise(self) -> None:
+        cfg = RLOOV2TrainConfig(
+            seed=6210,
+            device="cpu",
+            batch_units=4,
+            max_units_24=4,
+            group_size=4,
+            t_bptt=24,
+            t_tail=16,
+            dual_control_blind_prob=0.15,
+            eval_mode="none",
+            resume=None,
+        )
+        # Verify strict [10M, 800M) train-seed isolation & zero exec_noise across 12 cold-blind draws
+        seen_siso = False
+        for s_i in range(12):
+            batch, state, meta = build_dual_control_blind_batch(s_i, cfg, device="cpu", mode="cold_blind")
+            assert RLOO_V2_TRAIN_SEED_MIN <= int(meta["env_seed"]) <= RLOO_V2_TRAIN_SEED_MAX
+            assert RLOO_V2_TRAIN_SEED_MIN <= int(meta["quiet_env_seed"]) <= RLOO_V2_TRAIN_SEED_MAX
+            assert meta["prior_mode"] == "none"
+            assert meta["prehistory_steps"] == 0
+            assert meta["prehistory_mode"] == "none"
+            assert meta["exec_noise_std"] == 0.0
+            assert meta["dual_control_mode"] == "cold_blind"
+            assert meta["n_active_units"] == 2
+            assert meta["n_quiet_units"] == 2
+            assert meta["unit_quiet_mask"].tolist() == [False, False, True, True]
+            if batch.ncv == 1 and batch.nmv == 1:
+                seen_siso = True
+
+            # Flat/zero prehistory at k=0: mv_pos == mv_prev_pos
+            obs0 = hflash_observe(batch, state, 0, units="normalized", unpaired=True)
+            assert float((obs0["mv_pos"] - obs0["mv_prev_pos"]).abs().max().item()) < 1e-6
+
+            # Active half: brief quiet start followed by crisp reachable nonzero setpoint step + non-degenerate headroom
+            k_lo, k_hi = meta["k_first_range"]
+            kf_act = batch.k_first[:2]
+            assert int(kf_act.min().item()) >= k_lo and int(kf_act.max().item()) <= k_hi
+            assert float(batch.ramp[:2, 1].abs().max().item()) == 0.0
+            un_off = ((batch.start["un"][:2] - 0.5).abs() * batch.c["mvm"][:2]).amax(dim=-1)
+            assert float(un_off.min().item()) >= 0.02
+
+            # Pure quiet half: zero setpoint step for entire episode (`seg_k[:, 1:] == BIG`)
+            assert int(batch.seg_k[2:, 1:].min().item()) == BIG
+
+        assert seen_siso, "Expected SISO 1x1 cold-blind episodes inside dual-control slice"
+
+        # Physical reward-geometry check on one batch:
+        #   - Active half: calm for k < k_first (loss < 1e-4), nonzero step at k == k_first!
+        #   - Quiet half: zero loss under Hold across all T ticks, strictly positive loss under active probing!
+        batch, state, _ = build_dual_control_blind_batch(0, cfg, device="cpu", mode="cold_blind")
+        st_hold = state.clone()
+        st_probe = state.clone()
+        z_act = torch.zeros((batch.n, batch.nmv), dtype=batch.dtype)
+        p_act = torch.full((batch.n, batch.nmv), 0.4, dtype=batch.dtype)
+        kf_min = int(batch.k_first[:2].min().item())
+        hold_losses, probe_losses = [], []
+        step_err_at_kf = []
+        for k in range(32):
+            ok_h = hflash_observe(batch, st_hold, k, units="normalized", unpaired=True)
+            for u_a in range(2):
+                if k == int(batch.k_first[u_a].item()):
+                    err_u = (
+                        (ok_h["cv_value"][u_a] - ok_h["cv_target"][u_a]).abs()
+                        / ok_h["cv_tol"][u_a].clamp_min(1e-6)
+                        * ok_h["cv_mask"][u_a]
+                    )
+                    step_err_at_kf.append(float(err_u.max().item()))
+            st_hold, os_h = hflash_step(batch, st_hold, z_act, k, calm=False)
+            st_probe, os_p = hflash_step(batch, st_probe, p_act, k, calm=False)
+            hold_losses.append(os_h.loss)
+            probe_losses.append(os_p.loss)
+        L_h = torch.stack(hold_losses, dim=1)
+        L_p = torch.stack(probe_losses, dim=1)
+        assert float(L_h[:2, :kf_min].max().item()) < 1e-4, "Active blind units must start calm before k_first"
+        assert len(step_err_at_kf) == 2 and min(step_err_at_kf) >= 1.0, (
+            f"Expected nonzero setpoint step at k_first, got {step_err_at_kf}"
+        )
+        assert float(L_h[2:, :].max().item()) < 1e-4, "Pure quiet blind units must stay in-band under Hold"
+        assert float(L_p[2:, :].mean().item()) > float(L_h[2:, :].mean().item()) + 1e-3, (
+            "Probing on pure quiet blind units must be strictly reward-negative vs sitting silent"
+        )
+
+    def test_cold_blind_rollout_update_compact_fallback_and_quiet_op_std_floor(self, tmp_path: Path) -> None:
+        tiny_m6 = _make_tiny_m6_policy(seed=616)
+        cfg = RLOOV2TrainConfig(
+            out_dir=str(tmp_path / "dc_cold_run"),
+            steps=1,
+            seed=6210,
+            device="cpu",
+            bf16=False,
+            grad_ckpt=False,
+            batch_units=4,
+            max_units_24=4,
+            group_size=4,
+            t_bptt=16,
+            t_tail=16,
+            max_explore_mvs=2,
+            ppo_epochs=2,
+            microbatch_units=2,
+            op_std_floor=0.5,
+            dual_control_blind_prob=1.0,
+            use_compact_ms=True,
+            eval_mode="none",
+            resume=None,
+        )
+        trainer = RLOOV2Trainer(cfg, model=tiny_m6)
+
+        batch, state, bmeta = build_dual_control_blind_batch(0, cfg, device="cpu", mode="cold_blind")
+        ro, rstats = trainer._rollout_crn_group(
+            batch,
+            state,
+            step_idx=0,
+            prehistory_steps=int(bmeta["prehistory_steps"]),
+            prehistory_mode=str(bmeta["prehistory_mode"]),  # type: ignore[arg-type]
+            prior_mode=str(bmeta["prior_mode"]),
+            quiet=bool(bmeta["quiet"]),
+            unit_quiet_mask=bmeta["unit_quiet_mask"],
+            dual_control_mode=str(bmeta["dual_control_mode"]),
+            domain=str(bmeta["domain"]),
+            family=str(bmeta["family"]),
+            env_seed=int(bmeta["env_seed"]),
+            wired=bool(bmeta["wired"]),
+        )
+        # Automatic dual-mode fallback (`compact_ms=False`) on blind `prior_mode="none"` batch
+        assert ro["compact_ms"] is False
+        assert rstats["compact_ms"] is False
+        assert ro["k0"] == 0 and ro["prefix"] is None
+        assert ro["exec_noise_std"] == 0.0 and rstats["exec_noise_std"] == 0.0
+        assert rstats["prior_mode"] == "none"
+        assert rstats["quiet_unit_frac"] == pytest.approx(0.5)
+        assert abs(rstats["adv_alive_mean"]) < 1e-4
+        assert rstats["adv_alive_max_abs_group_mean"] < 1e-4
+
+        # Verify quiet_mask marks active units False and quiet units True across all G siblings
+        qm = ro["quiet_mask"].reshape(4, 4, 16)
+        assert not bool(qm[:2].any().item())
+        assert bool(qm[2:].all().item())
+
+        # Verify op_std_floor=0.5 suppresses tiny quiet-blind return noise on the quiet half!
+        quiet_costs = ro["cost_t"].reshape(4, 4, 16)[2:]
+        quiet_alive = ro["alive_pre"].reshape(4, 4, 16)[2:]
+        quiet_trip = ro["tripped"].reshape(4, 4, 16)[2:]
+        # Scale quiet exploration perturbations down to realistic calm quiet33 level (cost ~ 1e-3)
+        calm_quiet_costs = quiet_costs.clamp_max(1e-3) + 1e-4 * torch.arange(4, dtype=torch.float32)[None, :, None]
+        raw_q = compute_tail_augmented_rloo_advantages(
+            calm_quiet_costs, quiet_alive, quiet_trip, gamma=cfg.gamma, op_std_floor=0.0, adv_clip=cfg.adv_clip
+        )
+        flr_q = compute_tail_augmented_rloo_advantages(
+            calm_quiet_costs, quiet_alive, quiet_trip, gamma=cfg.gamma, op_std_floor=0.5, adv_clip=cfg.adv_clip
+        )
+        assert float(flr_q.adv.abs().max().item()) < 0.1 * float(raw_q.adv.abs().max().item())
+        assert float(flr_q.telemetry["max_abs_alive_mean"]) < 1e-5
+
+        # End-to-end PPO + anchor update with finite losses and grads
+        up = trainer.step_update(ro, lr_now=1e-4)
+        assert up["compact_ms"] is False
+        for key in ("loss_total", "ppo_loss", "anchor_loss", "clip_frac", "approx_kl", "grad_norm"):
+            assert math.isfinite(float(up[key])), f"Non-finite {key}={up[key]}"
+        assert up["grad_norm"] > 0.0
+        for name, p in trainer.model.named_parameters():
+            assert torch.isfinite(p).all(), f"Non-finite param {name}"
+
+    def test_handover_pi_multi_loop_partial_prior_dual_control_rollout_and_update(self, tmp_path: Path) -> None:
+        tiny_m6 = _make_tiny_m6_policy(seed=707)
+        cfg = RLOOV2TrainConfig(
+            out_dir=str(tmp_path / "dc_pi_run"),
+            steps=1,
+            seed=6210,
+            device="cpu",
+            bf16=False,
+            grad_ckpt=False,
+            batch_units=2,
+            max_units_24=1,
+            max_units_48=1,
+            group_size=4,
+            t_bptt=12,
+            t_tail=8,
+            max_explore_mvs=2,
+            ppo_epochs=1,
+            microbatch_units=1,
+            prefix_choices=(0, 6),
+            handover_max_loops=10,
+            use_handover_curriculum=False,  # Ensure partial-prior handover works even if global flag is False!
+            dual_control_blind_prob=1.0,
+            eval_mode="none",
+            resume=None,
+        )
+        trainer = RLOOV2Trainer(cfg, model=tiny_m6)
+
+        batch, state, bmeta = build_dual_control_blind_batch(3, cfg, device="cpu", mode="handover_pi")
+        assert RLOO_V2_TRAIN_SEED_MIN <= int(bmeta["env_seed"]) <= RLOO_V2_TRAIN_SEED_MAX
+        assert bmeta["prior_mode"] in ("sign_only", "pair_only", "partial_both", "none")
+        assert bmeta["prehistory_mode"] in ("pi", "confounded_pi")
+        assert int(bmeta["prehistory_steps"]) == 6
+        assert bmeta["exec_noise_std"] == 0.0
+        assert "continuous_spec" in bmeta
+
+        ro, rstats = trainer._rollout_crn_group(
+            batch,
+            state,
+            step_idx=3,
+            prehistory_steps=int(bmeta["prehistory_steps"]),
+            prehistory_mode=str(bmeta["prehistory_mode"]),  # type: ignore[arg-type]
+            prior_mode=str(bmeta["prior_mode"]),
+            quiet=bool(bmeta["quiet"]),
+            dual_control_mode=str(bmeta["dual_control_mode"]),
+            domain=str(bmeta["domain"]),
+            family=str(bmeta["family"]),
+            env_seed=int(bmeta["env_seed"]),
+            wired=bool(bmeta["wired"]),
+        )
+        assert ro["k0"] == 6 and ro["prefix"] is not None
+        assert rstats["prior_mode"] == bmeta["prior_mode"]
+        assert abs(rstats["adv_alive_mean"]) < 1e-4
+        up = trainer.step_update(ro, lr_now=1e-4)
+        assert math.isfinite(up["ppo_loss"]) and math.isfinite(up["grad_norm"]) and up["grad_norm"] > 0.0
+
+    def test_off_parity_default_zero_and_cli_validation(self, tmp_path: Path) -> None:
+        # Default CLI & config keep dual_control_blind_prob=0.0 and arch="auto" for 100% OFF parity
+        default_cfg = build_config_from_args(build_arg_parser().parse_args([]))
+        assert default_cfg.dual_control_blind_prob == 0.0
+        assert default_cfg.arch == "auto"
+
+        parsed_s6210 = build_config_from_args(
+            build_arg_parser().parse_args(["--dual-control-blind-prob", "0.15", "--arch", "m7_deep"])
+        )
+        assert parsed_s6210.dual_control_blind_prob == pytest.approx(0.15)
+        assert parsed_s6210.arch == "m7_deep"
+
+        with pytest.raises(ValueError, match="dual_control_blind_prob"):
+            RLOOV2TrainConfig(dual_control_blind_prob=-0.01)
+        with pytest.raises(ValueError, match="dual_control_blind_prob"):
+            RLOOV2TrainConfig(dual_control_blind_prob=1.05)
+        with pytest.raises(ValueError, match="Unsupported arch"):
+            RLOOV2TrainConfig(arch="invalid_arch")  # type: ignore[arg-type]
+
+        # OFF parity: when dual_control_blind_prob=0.0, _sample_and_build_batch never enters dual-control path
+        cfg_off = RLOOV2TrainConfig(
+            out_dir=str(tmp_path / "off_parity"),
+            steps=1,
+            seed=6210,
+            device="cpu",
+            bf16=False,
+            grad_ckpt=False,
+            batch_units=2,
+            max_units_24=1,
+            max_units_48=1,
+            max_units_mech=1,
+            group_size=2,
+            t_bptt=8,
+            t_tail=4,
+            handover_max_loops=6,
+            dual_control_blind_prob=0.0,
+            eval_mode="none",
+            resume=None,
+        )
+        tr_off = RLOOV2Trainer(cfg_off, model=_make_tiny_m6_policy(seed=101))
+        for si in range(5):
+            _, _, meta = tr_off._sample_and_build_batch(si)
+            assert meta["domain"] != "hflash_dual_control"
+            assert meta.get("dual_control_mode", "none") == "none"
+
+
+class TestM7DeepPolicyRLOOV2Training:
+    def test_m7_deep_init_from_two_step_cpu_train_reload_and_resume(self, tmp_path: Path) -> None:
+        tiny_m7 = _make_tiny_m7_deep_policy(seed=2027)
+        init_params = {k: v.detach().clone() for k, v in tiny_m7.named_parameters()}
+        init_ckpt = tmp_path / "init_m7_deep.pt"
+        save_m7_deep_checkpoint(tiny_m7, init_ckpt, checkpoint_step=50)
+
+        out_dir = tmp_path / "m7_deep_run"
+        base_kw = dict(
+            out_dir=str(out_dir),
+            seed=6210,
+            device="cpu",
+            bf16=False,
+            grad_ckpt=False,
+            batch_units=2,
+            group_size=4,
+            t_bptt=12,
+            t_tail=8,
+            max_explore_mvs=2,
+            ppo_epochs=2,
+            microbatch_units=1,
+            anchor_weight=0.25,
+            lr=1e-3,
+            lr_warmup_steps=1,
+            use_handover_curriculum=False,
+            use_compact_ms=True,
+            eval_mode="none",
+            save_every=1,
+        )
+
+        # Architecture guard: requesting arch="m6" on an M7Deep checkpoint raises clearly
+        with pytest.raises(ValueError, match="cfg.arch='m6'"):
+            RLOOV2Trainer(RLOOV2TrainConfig(init_from=str(init_ckpt), arch="m6", steps=1, resume=None, **base_kw))
+
+        # Autoload M7DeepPolicy via init_from + arch="auto" and run 2 CPU steps (unwired compact + wired prehistory!)
+        tr = RLOOV2Trainer(
+            RLOOV2TrainConfig(init_from=str(init_ckpt), arch="auto", steps=2, resume=None, **base_kw),
+            ticket_sampler=_deterministic_two_step_ticket_sampler,
+        )
+        assert isinstance(tr.model, M7DeepPolicy)
+        assert tr.is_m7_deep is True
+        assert tr.policy_arch == "m7_deep"
+
+        summary = tr.train()
+        assert summary["completed_step"] == 2
+
+        # Verify parameters genuinely moved and remained 100% finite
+        total_delta = 0.0
+        for name, p in tr.model.named_parameters():
+            assert torch.isfinite(p).all(), f"Non-finite M7Deep param after update: {name}"
+            total_delta += float((p.detach() - init_params[name]).abs().sum().item())
+        assert total_delta > 1e-5, f"M7DeepPolicy parameters failed to update (total_delta={total_delta})"
+
+        # Inspect saved config.json, actor.pt, best_actor.pt, and last.pt metadata & weights_only purity
+        cfg_doc = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+        assert cfg_doc["arch"] == "m7_deep"
+        assert isinstance(cfg_doc["m7_deep_cfg"], dict)
+        assert "m6_cfg" not in cfg_doc
+
+        actor_path = out_dir / "actor.pt"
+        last_path = out_dir / "last.pt"
+        assert actor_path.is_file() and last_path.is_file()
+
+        raw_actor = torch.load(actor_path, map_location="cpu", weights_only=True)
+        assert raw_actor["arch"] == "m7_deep"
+        assert isinstance(raw_actor["m7_deep_cfg"], dict)
+        assert isinstance(raw_actor["config"], dict)
+        assert "state_dict" in raw_actor
+        forbidden = ("optimizer", "anchor", "critic", "aux", "oracle", "privileged", "batch", "sim")
+        for top_k in raw_actor:
+            assert not any(tok in str(top_k).lower() for tok in forbidden), f"Forbidden key in M7 actor.pt: {top_k}"
+
+        raw_last = torch.load(last_path, map_location="cpu", weights_only=False)
+        assert raw_last["arch"] == "m7_deep"
+        assert isinstance(raw_last["m7_deep_cfg"], dict)
+        assert "m6_cfg" not in raw_last
+
+        # Round-trip reload of actor.pt via BOTH load_m7_deep_checkpoint and load_m6_policy_from_checkpoint
+        pol_a, meta_a = load_m7_deep_checkpoint(actor_path, device="cpu")
+        pol_b, meta_b = load_m6_policy_from_checkpoint(actor_path, device="cpu")
+        pol_l, meta_l = load_m6_policy_from_checkpoint(last_path, device="cpu")
+        assert isinstance(pol_a, M7DeepPolicy) and isinstance(pol_b, M7DeepPolicy) and isinstance(pol_l, M7DeepPolicy)
+        assert meta_b["arch"] == "m7_deep" and meta_l["arch"] == "m7_deep"
+
+        # Wrap reloaded M7DeepPolicy directly in AIOM6PublicController and verify finite closed-loop action
+        ctl = AIOM6PublicController(pol_a, device="cpu", units="normalized")
+        tkt = _deterministic_two_step_ticket_sampler(0, tr.cfg)
+        batch0, st0, _ = build_batch_for_search_ticket(tkt, steps=8, device="cpu")
+        obs0 = hflash_observe(batch0, st0, 0, units="normalized", unpaired=False)
+        ctl.reset()
+        act0 = ctl.act(obs0)
+        assert act0.shape == (2, 3) and torch.isfinite(act0).all()
+
+        # Round-trip resume from last.pt WITHOUT init_from (arch="auto", resume="AUTO") -> step 3!
+        tr_res = RLOOV2Trainer(
+            RLOOV2TrainConfig(init_from=None, arch="auto", steps=3, resume="AUTO", **base_kw),
+            ticket_sampler=_deterministic_two_step_ticket_sampler,
+        )
+        assert isinstance(tr_res.model, M7DeepPolicy)
+        summary_res = tr_res.train()
+        assert summary_res["completed_step"] == 3
+        rows = [json.loads(ln) for ln in (out_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert [r["step"] for r in rows] == [1, 2, 3]
+        assert all(r["arch"] == "m7_deep" for r in rows)
+        assert all(abs(r["adv_alive_mean"]) < 1e-4 for r in rows)
+
+        # Verify M6Policy deploy format remains 100% preserved (no m7_deep_cfg leak!)
+        m6_deploy = tmp_path / "m6_deploy.pt"
+        save_rloo_v2_deploy_checkpoint(_make_tiny_m6_policy(seed=33), m6_deploy, checkpoint_step=1)
+        raw_m6 = torch.load(m6_deploy, map_location="cpu", weights_only=True)
+        assert "m7_deep_cfg" not in raw_m6
+        assert "m7_deep" not in str(raw_m6.get("arch", "")).lower()
+
+        # Architecture guard: requesting arch="m7_deep" on an M6 checkpoint raises clearly
+        with pytest.raises(ValueError, match="cfg.arch='m7_deep'"):
+            RLOOV2Trainer(RLOOV2TrainConfig(init_from=str(m6_deploy), arch="m7_deep", steps=1, resume=None, **base_kw))
+
+        # Fresh --arch m7_deep initialization (without init_from) and best_full720.pt deploy format parity
+        tr_fresh_m7 = RLOOV2Trainer(
+            RLOOV2TrainConfig(
+                out_dir=str(tmp_path / "fresh_m7_deep"),
+                init_from=None,
+                arch="m7_deep",
+                model_size="small",
+                steps=0,
+                device="cpu",
+                bf16=False,
+                eval_mode="none",
+                resume=None,
+            )
+        )
+        assert isinstance(tr_fresh_m7.model, M7DeepPolicy) and tr_fresh_m7.policy_arch == "m7_deep"
+        best_full_path = tmp_path / "best_full720.pt"
+        save_rloo_v2_deploy_checkpoint(
+            pol_a, best_full_path, checkpoint_step=2, meta={"eval_mode": "full_720", "algo": "rloo_v2"}
+        )
+        raw_bf = torch.load(best_full_path, map_location="cpu", weights_only=True)
+        assert raw_bf["arch"] == "m7_deep" and isinstance(raw_bf["m7_deep_cfg"], dict)
+        pol_bf, meta_bf = load_m6_policy_from_checkpoint(best_full_path, device="cpu")
+        assert isinstance(pol_bf, M7DeepPolicy) and meta_bf["arch"] == "m7_deep"
+
+    def test_m7_deep_cli_with_dual_control_blind_slice(self, tmp_path: Path) -> None:
+        init_ckpt = tmp_path / "tiny_m7_cli_init.pt"
+        out_dir = tmp_path / "m7_cli_dc_run"
+        save_m7_deep_checkpoint(_make_tiny_m7_deep_policy(seed=909), init_ckpt, checkpoint_step=10)
+
+        rc = rloo_v2_cli_main([
+            "--init-from", str(init_ckpt),
+            "--arch", "m7_deep",
+            "--out-dir", str(out_dir),
+            "--steps", "2",
+            "--seed", "6210",
+            "--device", "cpu",
+            "--no-bf16",
+            "--no-grad-ckpt",
+            "--eval-mode", "none",
+            "--batch-units", "2",
+            "--max-units-24", "2",
+            "--max-units-48", "1",
+            "--max-units-mech", "1",
+            "--group-size", "4",
+            "--t-bptt", "12",
+            "--t-tail", "8",
+            "--microbatch-units", "1",
+            "--lr", "1e-4",
+            "--prefix-choices", "0,4",
+            "--handover-max-loops", "8",
+            "--dual-control-blind-prob", "1.0",
+            "--save-every", "1",
+            "--resume", "",
+        ])
+        assert rc == 0
+
+        rows = [json.loads(ln) for ln in (out_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert [r["step"] for r in rows] == [1, 2]
+        for r in rows:
+            assert r["arch"] == "m7_deep"
+            assert r["domain"] == "hflash_dual_control"
+            assert r["exec_noise_std"] == 0.0
+            assert r["dual_control_mode"] in ("cold_blind", "handover_pi", "handover_confounded_pi")
+            assert abs(r["adv_alive_mean"]) < 1e-4
+            assert math.isfinite(r["ppo_loss"]) and math.isfinite(r["grad_norm"])
+
+        pol, _ = load_m7_deep_checkpoint(out_dir / "actor.pt", device="cpu")
+        assert isinstance(pol, M7DeepPolicy)
+        cfg_doc = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+        en_lbl, zh_lbl = _parse_m6_label("s6210_m7_rloo_v2", cmd="python scripts/train_m6_rloo_v2.py", config=cfg_doc, rows=rows)
+        assert "Phase 2 Black-Box RL" in en_lbl
+        assert "二阶段纯黑盒强化学习" in zh_lbl
+        assert len(_downsample_train_metrics(rows)) == 2
 

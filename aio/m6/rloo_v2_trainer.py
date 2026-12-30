@@ -1,4 +1,4 @@
-"""Pure Black-Box, Teacher-Free, Zero-Critic Phase 2 `CRN-RLOO v2` Trainer for AIO M.6.
+"""Pure Black-Box, Teacher-Free, Zero-Critic Phase 2 `CRN-RLOO v2` Trainer for AIO M.6 / M.7-Deep.
 
 Constitutional & Mathematical Guarantees:
   - 100% pure black-box forward-only RL: ZERO differentiable simulator gradients,
@@ -6,12 +6,12 @@ Constitutional & Mathematical Guarantees:
   - Strict training seed isolation: enforces `[10_000_000, 799_999_999]` inclusive on every
     generated HFlash batch (`assert_train_seed_in_band`), matching PR #751.
   - Pure-neural deploy output: `actor.pt`, `best_actor.pt`, and `best_full720.pt` contain ONLY
-    clean `M6Policy` `state_dict` + `M6Config` (`save_deploy_checkpoint`), reloadable directly
-    into `AIOM6PublicController.from_checkpoint(..., weights_only=True)` with zero simulation,
-    anchor, or optimizer references.
+    clean `M6Policy` or `M7DeepPolicy` `state_dict` + config (`save_rloo_v2_deploy_checkpoint`),
+    reloadable directly with `weights_only=True` and zero simulation, anchor, or optimizer references.
   - Reuses EVERY verified `CRN-RLOO v2` primitive directly from `aio/m6/rloo_v2.py` (PR #750)
     and generalized handover / continuous mixed-scale curriculum from
-    `aio/m6/handover_curriculum.py` (PR #748), plus zero-sync `compact_ms` fast-path (PR #756).
+    `aio/m6/handover_curriculum.py` (PR #748), plus zero-sync `compact_ms` fast-path (PR #756)
+    and Swarm N's opt-in quiet-then-step cold-blind dual-control slice (`dual_control_blind_prob`).
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from dataclasses import asdict, dataclass
 import inspect
 import json
 import math
+import os
 from pathlib import Path
 import random
 import time
@@ -77,11 +78,15 @@ from aio.m6.handover_curriculum import (
     sample_prior_disclosure_mask,
 )
 from aio.m6.model import (
+    BOX_V2_CUBIC,
+    BOX_V2_LINEAR,
     BOX_V2_MAX_DELTA,
+    FORBIDDEN_DEPLOY_KEY_FRAGMENTS,
     M6Config,
     M6ObsTracker,
     M6Policy,
     M6State,
+    _assert_clean_m6_state_dict,
     box_v2_to_slew_action,
     clip_delta_box_to_bounds,
     extract_m6_step_features,
@@ -90,6 +95,16 @@ from aio.m6.model import (
     save_deploy_checkpoint,
     slew_action_to_box_v2,
     y_to_box_v2,
+)
+from aio.m7.deep_policy import (
+    M7_DEEP_ARCH_VERSION,
+    M7DeepConfig,
+    M7DeepPolicy,
+    M7DeepState,
+    cat_m7_deep_states,
+    export_m7_deep_deploy_state_dict,
+    m7_deep_model_name,
+    m7_deep_param_count,
 )
 from aio.m6.rloo_v2 import (
     ar1_sequence_gaussian_log_prob,
@@ -119,12 +134,57 @@ from aio.m6.trainer import (
     run_m6_dev_eval,
 )
 from aio.train import MuonAdamW
-from hflash.core.step import observe as hflash_observe, step as hflash_step
-from hflash.core.types import ProcessBatch, SimState
+from hflash.core.step import observe as hflash_observe, reset as hflash_reset, step as hflash_step
+from hflash.core.types import BIG, DMAX, HORIZON, ProcessBatch, SimState
+from hflash.plants import prior as PR
 from hflash.work_order import compile_work_order
 
 RLOO_V2_TRAIN_SEED_MIN: int = int(M5_TRAIN_SEED_MIN)  # 10_000_000
 RLOO_V2_TRAIN_SEED_MAX: int = int(M5_TRAIN_SEED_MAX)  # 799_999_999
+
+_M7_DEEP_CONFIG_ONLY_KEYS: tuple[str, ...] = (
+    "k_rev",
+    "rev_lags",
+    "skip_cv_tail",
+    "use_cascaded_ms",
+    "use_two_hop",
+    "use_mid_refiner",
+    "use_latent_readout",
+)
+
+# Swarm N Quiet-Then-Step Cold-Blind & Incumbent-PI Partial-Prior Dual-Control Slice
+_DUAL_CONTROL_COLD_SHAPES_SISO: tuple[tuple[int, int, int, int], ...] = (
+    (1, 1, 0, 0),
+    (1, 1, 0, 0),
+    (1, 1, 0, 0),
+    (1, 1, 0, 0),
+    (1, 1, 0, 0),
+    (4, 2, 0, 0),
+    (6, 3, 0, 0),
+    (12, 5, 0, 0),
+    (12, 5, 0, 0),
+    (24, 10, 0, 0),
+)
+_DUAL_CONTROL_COLD_SHAPES_MIMO: tuple[tuple[int, int, int, int], ...] = (
+    (4, 2, 0, 0),
+    (6, 3, 0, 0),
+    (12, 5, 0, 0),
+    (24, 10, 0, 0),
+)
+_DUAL_CONTROL_COLD_FAMILIES: tuple[str, ...] = (
+    "standard_v2",
+    "standard_v2",
+    "standard_v2",
+    "long_delay_rhp",
+    "long_delay_rhp",
+)
+_DUAL_CONTROL_HANDOVER_PRIOR_WEIGHTS: dict[PriorMode, float] = {
+    "full": 0.0,
+    "sign_only": 0.35,
+    "pair_only": 0.15,
+    "partial_both": 0.30,
+    "none": 0.20,
+}
 
 
 def assert_train_seed_in_band(seed: int, *, context: str = "env_seed") -> int:
@@ -159,21 +219,145 @@ def _clean_policy_state_dict(raw_sd: Mapping[str, Any]) -> dict[str, torch.Tenso
     return clean
 
 
+def _is_m7_deep_payload(raw: Mapping[str, Any]) -> bool:
+    """Detect whether a deploy or training checkpoint dict belongs to `M7DeepPolicy`."""
+    arch_s = str(raw.get("arch") or "").strip().lower()
+    arch_v = str(raw.get("arch_version") or "").strip().lower()
+    if "m7_deep" in arch_s or "m7.deep" in arch_s or "m7_deep" in arch_v or "m7.deep" in arch_v:
+        return True
+    if isinstance(raw.get("m7_deep_cfg"), Mapping):
+        return True
+    cfg_d = raw.get("config")
+    if isinstance(cfg_d, Mapping) and any(k in cfg_d for k in _M7_DEEP_CONFIG_ONLY_KEYS):
+        return True
+    return False
+
+
+def _clone_expand_policy_state(
+    state: Union[M6State, M7DeepState], K: int
+) -> Union[M6State, M7DeepState]:
+    if isinstance(state, M7DeepState):
+        return state.clone_expand(int(K))
+    return M6Policy.clone_expand_state(state, int(K))
+
+
+def _select_policy_state(
+    state: Union[M6State, M7DeepState], idx: torch.Tensor
+) -> Union[M6State, M7DeepState]:
+    if isinstance(state, M7DeepState):
+        return state.select(idx)
+    return M6Policy.select_state(state, idx)
+
+
+def _cat_policy_states(
+    sts: Sequence[Union[M6State, M7DeepState]],
+) -> Union[M6State, M7DeepState]:
+    if isinstance(sts[0], M7DeepState):
+        return cat_m7_deep_states(sts)  # type: ignore[arg-type]
+    return _cat_m6_states(sts)  # type: ignore[arg-type]
+
+
+def save_rloo_v2_deploy_checkpoint(
+    policy: M6Policy,
+    path: Union[str, Path],
+    *,
+    checkpoint_step: Optional[int] = None,
+    meta: Optional[Mapping[str, Any]] = None,
+) -> Path:
+    """Save a pure-neural deploy checkpoint for either `M6Policy` or `M7DeepPolicy`.
+
+    Preserves exact `M6Policy` format via `save_deploy_checkpoint`, and writes
+    `"arch": "m7_deep"` + `"m7_deep_cfg"` (alongside `"config"` & `"arch_version"` for full
+    `load_m7_deep_checkpoint` & deploy autoload compatibility) when saving `M7DeepPolicy`.
+    """
+    if not isinstance(policy, M7DeepPolicy):
+        return save_deploy_checkpoint(policy, path, checkpoint_step=checkpoint_step, meta=meta)
+
+    out_path = Path(path).expanduser()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_dict = policy.cfg.to_dict()
+    payload: dict[str, Any] = {
+        "arch": "m7_deep",
+        "arch_version": M7_DEEP_ARCH_VERSION,
+        "model_name": m7_deep_model_name(policy),
+        "params": int(m7_deep_param_count(policy)),
+        "config": cfg_dict,
+        "m7_deep_cfg": cfg_dict,
+        "state_dict": export_m7_deep_deploy_state_dict(policy),
+    }
+    if checkpoint_step is not None:
+        payload["checkpoint_step"] = int(checkpoint_step)
+    if meta:
+        for mk in meta:
+            if any(frag in str(mk).lower() for frag in FORBIDDEN_DEPLOY_KEY_FRAGMENTS):
+                raise ValueError(f"Forbidden training-only metadata key {mk!r}")
+        payload["meta"] = dict(meta)
+    tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+    torch.save(payload, tmp)
+    os.replace(tmp, out_path)
+    return out_path
+
+
 def load_m6_policy_from_checkpoint(
     path: Union[str, Path],
     *,
     device: Union[str, torch.device] = "cpu",
 ) -> tuple[M6Policy, dict[str, Any]]:
-    """Load pure `M6Policy` from either a deploy checkpoint (`actor.pt`/`best_full720.pt`) or `last.pt`."""
+    """Autoload pure `M6Policy` or `M7DeepPolicy` from a deploy checkpoint (`actor.pt`/`best_full720.pt`) or `last.pt`."""
     ckpt_path = Path(path).expanduser()
     if not ckpt_path.is_file():
-        raise FileNotFoundError(f"M.6 init checkpoint not found: {ckpt_path}")
+        raise FileNotFoundError(f"Policy init checkpoint not found: {ckpt_path}")
+
+    # Peek with weights_only=True first (secure for deploy checkpoints), falling back for last.pt RNG tuples
+    try:
+        raw: Any = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    except Exception:
+        raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"Expected Mapping checkpoint at {ckpt_path}, got {type(raw).__name__}")
+
+    if _is_m7_deep_payload(raw):
+        is_training_ckpt = ("ema_policy_state_dict" in raw) or ("policy_state_dict" in raw)
+        if not is_training_ckpt:
+            for top_k in raw:
+                if any(
+                    frag in str(top_k).lower()
+                    for frag in (*FORBIDDEN_DEPLOY_KEY_FRAGMENTS, "optimizer", "wrapper", "ema_state")
+                ):
+                    raise ValueError(f"Checkpoint {ckpt_path} contains forbidden training-only section {top_k!r}")
+        cfg_dict = raw.get("m7_deep_cfg") or raw.get("config")
+        if not isinstance(cfg_dict, Mapping):
+            raise ValueError(f"M7Deep checkpoint {ckpt_path} missing 'm7_deep_cfg'/'config' dict")
+        m7_cfg = M7DeepConfig.from_dict(cfg_dict)
+        if is_training_ckpt:
+            sd_raw = raw.get("ema_policy_state_dict") or raw.get("policy_state_dict") or raw.get("state_dict")
+            if not isinstance(sd_raw, Mapping):
+                raise ValueError(f"M7Deep checkpoint {ckpt_path} missing policy state_dict")
+            clean_sd = _clean_policy_state_dict(sd_raw)
+        else:
+            sd_raw = raw.get("state_dict")
+            if not isinstance(sd_raw, Mapping):
+                raise ValueError(f"M7Deep deploy checkpoint {ckpt_path} missing 'state_dict'")
+            clean_sd = _assert_clean_m6_state_dict(sd_raw)
+        pol_m7 = M7DeepPolicy(m7_cfg)
+        pol_m7.load_state_dict(clean_sd, strict=True)
+        pol_m7.to(torch.device(device)).eval()
+        meta_m7: dict[str, Any] = {
+            "arch": "m7_deep",
+            "arch_version": str(raw.get("arch_version") or M7_DEEP_ARCH_VERSION),
+            "model_name": str(raw.get("model_name") or m7_deep_model_name(pol_m7)),
+            "params": int(raw.get("params") or m7_deep_param_count(pol_m7)),
+            "config": m7_cfg.to_dict(),
+            "m7_deep_cfg": m7_cfg.to_dict(),
+            "checkpoint_step": raw.get("step") or raw.get("checkpoint_step"),
+            "path": str(ckpt_path),
+        }
+        return pol_m7, meta_m7
+
     try:
         return load_deploy_checkpoint(ckpt_path, device=device)
     except Exception:
-        raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        if not isinstance(raw, Mapping):
-            raise ValueError(f"Expected Mapping checkpoint at {ckpt_path}, got {type(raw).__name__}")
         cfg_dict = raw.get("m6_cfg") or raw.get("config")
         if not isinstance(cfg_dict, Mapping):
             raise ValueError(f"Checkpoint {ckpt_path} missing 'm6_cfg'/'config' dict")
@@ -185,6 +369,7 @@ def load_m6_policy_from_checkpoint(
         pol.load_state_dict(_clean_policy_state_dict(sd_raw), strict=True)
         pol.to(torch.device(device)).eval()
         meta = {
+            "arch": "m6",
             "config": m6_cfg.to_dict(),
             "checkpoint_step": raw.get("step") or raw.get("checkpoint_step"),
             "path": str(ckpt_path),
@@ -204,6 +389,8 @@ def _repeat_disclosure_mask(mask: PriorDisclosureMask, group_size: int) -> Prior
 
 
 def _display_name_for_policy(policy: M6Policy) -> tuple[str, int]:
+    if isinstance(policy, M7DeepPolicy):
+        return m7_deep_model_name(policy), int(m7_deep_param_count(policy))
     n_params = int(m6_param_count(policy))
     cfg = policy.cfg
     is_m62 = (
@@ -259,11 +446,13 @@ class RLOOV2TrainConfig:
     use_handover_curriculum: bool = True
     handover_continuous_prob: float = 0.20
     handover_max_loops: int = 48
+    dual_control_blind_prob: float = 0.0
     use_compact_ms: bool = True
 
     # Run, batching, curriculum, eval & checkpoint settings
     out_dir: str = "runs/m6_rloo_v2"
     init_from: Optional[str] = None
+    arch: Literal["auto", "m6", "m7_deep"] = "auto"
     steps: int = 500
     seed: int = 6210
     device: str = "auto"
@@ -338,8 +527,12 @@ class RLOOV2TrainConfig:
             raise ValueError(f"ema_tau must be in (0, 1], got {self.ema_tau}")
         if not (math.isfinite(self.handover_continuous_prob) and 0.0 <= float(self.handover_continuous_prob) <= 1.0):
             raise ValueError(f"handover_continuous_prob must be in [0, 1], got {self.handover_continuous_prob}")
+        if not (math.isfinite(self.dual_control_blind_prob) and 0.0 <= float(self.dual_control_blind_prob) <= 1.0):
+            raise ValueError(f"dual_control_blind_prob must be in [0, 1], got {self.dual_control_blind_prob}")
         if int(self.handover_max_loops) < 2:
             raise ValueError(f"handover_max_loops must be >= 2, got {self.handover_max_loops}")
+        if self.arch not in ("auto", "m6", "m7_deep"):
+            raise ValueError(f"Unsupported arch={self.arch!r}; expected 'auto', 'm6', or 'm7_deep'")
         if int(self.steps) < 0:
             raise ValueError(f"steps must be >= 0, got {self.steps}")
         if int(self.batch_units) < 1:
@@ -572,6 +765,391 @@ def _build_continuous_handover_batch(
     }
 
 
+def _pad_quiet_batch_nseg(bq: ProcessBatch, target_nseg: int) -> ProcessBatch:
+    """Pad a `quiet=True, nseg=1` batch to `target_nseg` with `seg_k[:, 1:] = BIG` (zero setpoint steps)."""
+    if bq.nseg == target_nseg:
+        return bq
+    if bq.nseg > target_nseg:
+        raise ValueError(f"Cannot pad quiet batch with nseg={bq.nseg} > target_nseg={target_nseg}")
+    rep = int(target_nseg) - int(bq.nseg)
+    P = torch.cat([bq.P, bq.P[:, -1:].expand(-1, rep, -1).clone()], dim=1)
+    T = torch.cat([bq.T, bq.T[:, -1:].expand(-1, rep, -1).clone()], dim=1)
+    big_pad = torch.full((bq.n, rep), BIG, dtype=bq.seg_k.dtype, device=bq.device)
+    seg_k = torch.cat([bq.seg_k, big_pad], dim=1)
+    hold_k = torch.cat([bq.hold_k, big_pad], dim=1)
+    settled_k = torch.cat([bq.settled_k, big_pad], dim=1)
+    kinds = torch.cat([bq.kinds, torch.full((bq.n, rep), -1, dtype=bq.kinds.dtype, device=bq.device)], dim=1)
+    ramp = torch.cat([bq.ramp, torch.zeros((bq.n, rep), dtype=bq.ramp.dtype, device=bq.device)], dim=1)
+    tgt_ramp = (
+        torch.cat([bq.tgt_ramp, torch.zeros((bq.n, rep), dtype=bq.tgt_ramp.dtype, device=bq.device)], dim=1)
+        if bq.tgt_ramp is not None
+        else None
+    )
+    return ProcessBatch(
+        n=bq.n,
+        dims=(bq.ncv, bq.nmv, bq.nd, bq.nq),
+        P=P,
+        lay=bq.lay,
+        T=T,
+        tlay=bq.tlay,
+        c=bq.c,
+        start=bq.start,
+        seg_k=seg_k,
+        kinds=kinds,
+        ramp=ramp,
+        hold_k=hold_k,
+        k_first=torch.full((bq.n,), BIG, dtype=bq.k_first.dtype, device=bq.device),
+        settled_k=settled_k,
+        tgt_ramp=tgt_ramp,
+        s0=bq.s0,
+        dmax=bq.dmax,
+        seed=bq.seed,
+        mech_groups=bq.mech_groups,
+        faults=bq.faults,
+        cap=bq.cap,
+        row_perm=bq.row_perm,
+        mv_perm=bq.mv_perm,
+        blind=bq.blind,
+        row_names=bq.row_names,
+        mv_names=bq.mv_names,
+        family_id=bq.family_id,
+        meta=dict(bq.meta),
+        wiring_spec=bq.wiring_spec,
+    )
+
+
+def _build_quiet_then_step_active_blind_units(
+    n_units: int,
+    *,
+    dims: tuple[int, int, int, int],
+    family: str,
+    step_idx: int,
+    base_seed: int,
+    nseg: int,
+    ep_horizon: int,
+    k_lo: int,
+    k_hi: int,
+) -> tuple[ProcessBatch, int]:
+    """Build `n_units` verified cold-start quiet-then-step active blind plants strictly in train seed band.
+
+    Every selected unit satisfies:
+      1. Zero initial displacement (`u0 == un`, `loss@k=0 < 1e-4`, calm equilibrium for `0 <= k < k_first`).
+      2. Crisp reachable nonzero setpoint step (`ramp[:, 1] == 0`, `step_mag >= 1.5 * bandf`) at `k_first in [k_lo, k_hi]`.
+      3. Non-degenerate physical headroom (`|un - 0.5| >= 0.02`, off the measure-zero `M_0` manifold) so
+         equivariant headroom-directed active probing is strictly reward-positive over sitting idle.
+    """
+    n_need = max(1, int(n_units))
+    sp_only_menu = PR.Menu(rate=(1.0, 0.0, 0.0, 0.0, 0.0), wander=0.0, exc=0.0)
+    picked: list[ProcessBatch] = []
+    picked_n = 0
+    first_seed = assert_train_seed_in_band(
+        _train_seed(step_idx, base_seed, "m6_rloov2_dc_act_0"),
+        context="dual_control_act_env_seed",
+    )
+
+    for attempt in range(8):
+        cand_seed = assert_train_seed_in_band(
+            _train_seed(step_idx + 997 * attempt, base_seed, f"m6_rloov2_dc_act_{attempt}"),
+            context="dual_control_act_env_seed",
+        )
+        n_cand = max(16, 4 * (n_need - picked_n))
+        cand = PR.build(
+            n_cand,
+            seed=cand_seed,
+            dims=dims,
+            family=str(family),
+            device="cpu",
+            dtype=torch.float32,
+            nseg=int(nseg),
+            dmax=DMAX,
+            permute_slots=True,
+            quiet=False,
+            faults=0.0,
+            menu=sp_only_menu,
+            episode_horizon=int(ep_horizon),
+        )
+        # Filter strictly for zero initial displacement (calm prefix) + real reachable setpoint step
+        u_disp = (cand.start["u"] - cand.start["un"] * cand.c["mvm"]).abs().amax(dim=-1)
+        st_c = hflash_reset(cand, calm=True, cold_start_prev_u="current", cold_start_held_sample="observed")
+        _, os_c0 = hflash_step(cand, st_c, torch.zeros((cand.n, cand.nmv), dtype=cand.dtype), 0, calm=True)
+        t0 = cand.task(torch.zeros(cand.n, dtype=torch.long))["tgt"]
+        t1 = cand.task(torch.ones(cand.n, dtype=torch.long))["tgt"]
+        step_mag = ((t1 - t0).abs() / cand.c["bandf"].clamp_min(1e-6) * cand.c["trk"]).amax(dim=-1)
+        un_off = ((cand.start["un"] - 0.5).abs() * cand.c["mvm"]).amax(dim=-1)
+
+        min_off = 0.02 if attempt < 6 else 0.0
+        good = (u_disp < 1e-6) & (os_c0.loss < 1e-4) & (cand.kinds[:, 1] >= 0) & (step_mag >= 1.5) & (un_off >= min_off)
+        idx = torch.nonzero(good, as_tuple=False).reshape(-1)
+        if idx.numel() == 0:
+            continue
+        take = idx[: max(0, n_need - picked_n)]
+        picked.append(cand.select_units(take))
+        picked_n += int(take.numel())
+        if picked_n >= n_need:
+            break
+
+    if picked_n < n_need:
+        raise RuntimeError(
+            f"Failed to sample {n_need} quiet-then-step active blind units for family={family!r}, dims={dims!r}"
+        )
+
+    ba = picked[0] if len(picked) == 1 else PR.concat_batches(picked)
+    # Schedule crisp setpoint step at k_first in [k_lo, k_hi] after brief calm prefix
+    py_rng = random.Random(int(_mix_hash(base_seed, step_idx, "m6_rloov2_dc_kf")) & 0x7FFFFFFF)
+    kf_new = torch.tensor(
+        [py_rng.randint(int(k_lo), int(k_hi)) for _ in range(ba.n)],
+        dtype=torch.long,
+        device=ba.device,
+    )
+    dk = kf_new - ba.seg_k[:, 1]
+    ba.seg_k[:, 1] = kf_new
+    if ba.nseg > 2:
+        ba.seg_k[:, 2:] = (ba.seg_k[:, 2:] + dk[:, None]).clamp_min(kf_new[:, None] + 12)
+    ba.hold_k[:, 1:] = (ba.hold_k[:, 1:] + dk[:, None]).clamp_min(0)
+    ba.settled_k[:, 1:] = (ba.settled_k[:, 1:] + dk[:, None]).clamp_min(0)
+    ba.ramp[:, 1] = 0.0
+    if ba.tgt_ramp is not None:
+        ba.tgt_ramp[:, 1] = 0
+    ba.k_first = kf_new.clone()
+    return ba, first_seed
+
+
+def build_dual_control_blind_batch(
+    step_idx: int,
+    cfg: RLOOV2TrainConfig,
+    *,
+    device: Union[str, torch.device] = "cpu",
+    mode: Literal["auto", "cold_blind", "handover_pi"] = "auto",
+) -> tuple[ProcessBatch, SimState, dict[str, Any]]:
+    """Build Swarm N's Dual-Control Blind & Real Incumbent-PI Handover batch (`exec_noise = 0.0`).
+
+    Two pure black-box regimes targeting `SISO blind_unknown_sign` & `U1 N=48` closed-loop deadlock:
+      - `cold_blind` (~65%): `prior_mode="none"`, flat zero prehistory (`k0=0`, `cold_start_prev_u="current"`),
+        ZERO `exec_noise` crutch, split 50/50 inside the batch into:
+          * Active blind units: brief quiet start `[0, k_first)` followed by crisp nonzero setpoint step so
+            emergent headroom-directed active probing is strictly reward-positive over sitting idle.
+          * Pure quiet blind units: zero setpoint step, zero disturbances, in-band throughout so sitting
+            silent is strictly reward-positive (preserving `0%` `quiet33` chatter!).
+      - `handover_pi` (~35%): multi-loop continuous mixed-scale (`N in [2..handover_max_loops]`) partial-prior
+        handover (`sign_only`/`U1`, `partial_both`, `pair_only`, `none`) reusing `aio/m6/handover_curriculum.py`
+        with real incumbent PI / confounded-PI prehistory (`exec_noise = 0.0`).
+
+    Strictly enforces `[10_000_000, 799_999_999]` training seed isolation on every generated seed.
+    """
+    if mode not in ("auto", "cold_blind", "handover_pi"):
+        raise ValueError(f"Unsupported dual-control mode={mode!r}; expected 'auto', 'cold_blind', or 'handover_pi'")
+
+    dev = torch.device(device)
+    bs = int(cfg.seed) + 109_000
+    eff_mode: Literal["cold_blind", "handover_pi"]
+    if mode == "auto":
+        eff_mode = (
+            "cold_blind"
+            if (_u64_float(_mix_hash(bs, step_idx, "m6_rloov2_dc_mode")) < 0.65)
+            else "handover_pi"
+        )
+    else:
+        eff_mode = mode
+
+    ctrl_steps = int(cfg.t_bptt) + int(cfg.t_tail)
+
+    if eff_mode == "cold_blind":
+        shape_pool = _DUAL_CONTROL_COLD_SHAPES_SISO if cfg.include_siso else _DUAL_CONTROL_COLD_SHAPES_MIMO
+        dims = _deck_pick(shape_pool, step_idx, bs, "m6_rloov2_dc_shape")
+        fam = str(_deck_pick(_DUAL_CONTROL_COLD_FAMILIES, step_idx, bs, "m6_rloov2_dc_fam"))
+
+        if dims[0] >= 24:
+            bsz = min(int(cfg.batch_units), int(cfg.max_units_24))
+        else:
+            bsz = int(cfg.batch_units)
+        bsz = max(1, bsz)
+
+        if bsz >= 2:
+            n_act = (bsz // 2) if ((bsz % 2 == 0) or ((int(step_idx) % 2) == 1)) else ((bsz + 1) // 2)
+            n_quiet = bsz - n_act
+        else:
+            n_act = 1 if ((int(step_idx) % 2) == 0) else 0
+            n_quiet = 1 - n_act
+
+        nseg = 3
+        ep_horizon = max(HORIZON, ctrl_steps + 64)
+        k_lo = max(2, min(16, max(2, int(cfg.t_bptt) // 4)))
+        k_hi = max(k_lo, min(48, max(k_lo, int(cfg.t_bptt) // 2)))
+
+        parts: list[ProcessBatch] = []
+        act_seed: Optional[int] = None
+        quiet_seed: Optional[int] = None
+        if n_act > 0:
+            b_act, act_seed = _build_quiet_then_step_active_blind_units(
+                n_act,
+                dims=dims,
+                family=fam,
+                step_idx=step_idx,
+                base_seed=bs,
+                nseg=nseg,
+                ep_horizon=ep_horizon,
+                k_lo=k_lo,
+                k_hi=k_hi,
+            )
+            parts.append(b_act)
+        if n_quiet > 0:
+            quiet_seed = assert_train_seed_in_band(
+                _train_seed(step_idx, bs, "m6_rloov2_dc_quiet"),
+                context="dual_control_quiet_env_seed",
+            )
+            b_quiet_raw = PR.build(
+                n_quiet,
+                seed=quiet_seed,
+                dims=dims,
+                family=fam,
+                device="cpu",
+                dtype=torch.float32,
+                nseg=1,
+                dmax=DMAX,
+                permute_slots=True,
+                quiet=True,
+                faults=0.0,
+                episode_horizon=ep_horizon,
+            )
+            parts.append(_pad_quiet_batch_nseg(b_quiet_raw, nseg))
+
+        batch = parts[0] if len(parts) == 1 else PR.concat_batches(parts)
+        if dev.type != "cpu":
+            batch = batch.pin_memory().to(dev) if dev.type == "cuda" else batch.to(dev)
+        # Flat/zero prehistory (`cold_start_prev_u="current"` => `mv_prev_pos == mv_pos`), realistic noise (`calm=False`)
+        state = hflash_reset(
+            batch,
+            calm=False,
+            cold_start_prev_u="current",
+            cold_start_held_sample="observed",
+        )
+        unit_quiet_mask = torch.tensor([False] * n_act + [True] * n_quiet, dtype=torch.bool)
+        primary_seed = act_seed if act_seed is not None else int(quiet_seed or RLOO_V2_TRAIN_SEED_MIN)
+        return batch, state, {
+            "domain": "hflash_dual_control",
+            "family": f"cold_blind:{fam}:{dims[0]}x{dims[1]}",
+            "prior_mode": "none",
+            "prehistory_steps": 0,
+            "prehistory_mode": "none",
+            "quiet": bool(n_act == 0),
+            "unit_quiet_mask": unit_quiet_mask,
+            "wired": False,
+            "env_seed": int(primary_seed),
+            "quiet_env_seed": quiet_seed,
+            "exec_noise_std": 0.0,
+            "dual_control_mode": "cold_blind",
+            "n_active_units": int(n_act),
+            "n_quiet_units": int(n_quiet),
+            "k_first_range": (int(k_lo), int(k_hi)),
+        }
+
+    # eff_mode == "handover_pi": real incumbent-PI / confounded-PI multi-loop partial-prior handover
+    env_seed = assert_train_seed_in_band(
+        _train_seed(step_idx, bs, "m6_rloov2_dc_pi_env"),
+        context="dual_control_handover_env_seed",
+    )
+    wo_seed = assert_train_seed_in_band(
+        _train_seed(step_idx, bs, "m6_rloov2_dc_pi_wo"),
+        context="dual_control_handover_wo_seed",
+    )
+    py_rng = random.Random(int(_mix_hash(bs, step_idx, "m6_rloov2_dc_pi_spec")) & 0x7FFFFFFF)
+    spec = sample_continuous_mixed_scale_spec(
+        py_rng,
+        max_loops=int(cfg.handover_max_loops),
+        prior_weights=_DUAL_CONTROL_HANDOVER_PRIOR_WEIGHTS,
+    )
+
+    if spec.total_cv >= 32:
+        bsz = min(int(cfg.batch_units), int(cfg.max_units_48))
+    elif spec.total_cv >= 18:
+        bsz = min(int(cfg.batch_units), int(cfg.max_units_24))
+    else:
+        bsz = int(cfg.batch_units)
+    bsz = max(1, bsz)
+
+    pos_prefixes = tuple(k for k in cfg.prefix_choices if int(k) > 0)
+    if pos_prefixes:
+        k0 = int(pos_prefixes[int(_mix_hash(bs, step_idx, "m6_rloov2_dc_pi_k0") % len(pos_prefixes))])
+    else:
+        k0 = min(32, max(4, int(cfg.t_bptt) // 2))
+
+    pre_mode: Literal["pi", "confounded_pi"] = (
+        "pi" if (_u64_float(_mix_hash(bs, step_idx, "m6_rloov2_dc_pi_kind")) < 0.50) else "confounded_pi"
+    )
+    quiet = _u64_float(_mix_hash(bs, step_idx, "m6_rloov2_dc_pi_quiet")) < 0.15
+    wired = bool(cfg.use_work_order) and (_u64_float(_mix_hash(bs, step_idx, "m6_rloov2_dc_pi_wired")) < 0.40)
+
+    batch, state, info = build_continuous_mixed_scale_batch(
+        spec,
+        batch_size=bsz,
+        steps=ctrl_steps,
+        prehistory_steps=k0,
+        quiet=quiet,
+        seed=env_seed,
+        device="cpu" if wired else dev,
+    )
+    if wired:
+        m5_stub = M5Ticket(
+            step_idx=int(step_idx),
+            domain="hflash_linear",
+            domain_draw_idx=int(step_idx),
+            family=f"dc_pi_{spec.pack_kind}",
+            shape=f"{batch.ncv}x{batch.nmv}",
+            dims=(batch.ncv, batch.nmv, batch.nd, batch.nq),
+            comp_z=None,
+            comp_topology=None,
+            prior_mode="full",
+            prehistory_steps=k0,
+            prehistory_mode=pre_mode,
+            quiet=quiet,
+            use_work_order=True,
+            batch_size=bsz,
+            env_seed=env_seed,
+            wo_seed=wo_seed,
+            action_seed=env_seed,
+        )
+        recipe = _build_work_order_recipe(m5_stub, steps=ctrl_steps)
+        lin_reg = _sample_linear_builtin_regulators(batch, seed=wo_seed)
+        wo = compile_work_order(batch, recipe, seed=wo_seed, builtin_regulators=lin_reg, calm_reset=quiet)
+        batch, state = wo.batch, wo.initial_state
+        if dev.type != "cpu":
+            batch = batch.pin_memory().to(dev) if dev.type == "cuda" else batch.to(dev)
+            state = state.to(dev)
+
+    return batch, state, {
+        "domain": "hflash_dual_control",
+        "family": f"handover_{pre_mode}:{spec.pack_kind}:n{spec.total_cv}x{spec.total_mv}",
+        "prior_mode": str(spec.prior_mode),
+        "prehistory_steps": int(k0),
+        "prehistory_mode": pre_mode,
+        "quiet": bool(quiet),
+        "unit_quiet_mask": None,
+        "wired": bool(wired),
+        "env_seed": int(env_seed),
+        "exec_noise_std": 0.0,
+        "dual_control_mode": f"handover_{pre_mode}",
+        "continuous_spec": info["spec"],
+    }
+
+
+def _is_dual_control_step(step_idx: int, cfg: RLOOV2TrainConfig, *, custom_env_pipeline: bool = False) -> bool:
+    if custom_env_pipeline or float(cfg.dual_control_blind_prob) <= 0.0:
+        return False
+    return (
+        _u64_float(_mix_hash(int(cfg.seed) + 109_000, int(step_idx), "m6_rloov2_use_dual_ctrl"))
+        < float(cfg.dual_control_blind_prob)
+    )
+
+
+def _is_continuous_handover_step(step_idx: int, cfg: RLOOV2TrainConfig, *, custom_env_pipeline: bool = False) -> bool:
+    if custom_env_pipeline or (not bool(cfg.use_handover_curriculum)):
+        return False
+    return (
+        _u64_float(_mix_hash(int(cfg.seed) + 93_000, int(step_idx), "m6_rloov2_use_cont"))
+        < float(cfg.handover_continuous_prob)
+    )
+
+
 def _should_use_grad_ckpt(n_cv: int, n_mv: int, cfg: RLOOV2TrainConfig) -> bool:
     if cfg.grad_ckpt is not None:
         return bool(cfg.grad_ckpt)
@@ -616,16 +1194,35 @@ class RLOOV2Trainer:
 
         if model is not None:
             if not isinstance(model, M6Policy):
-                raise TypeError(f"RLOOV2Trainer requires M6Policy, got {type(model).__name__}")
+                raise TypeError(f"RLOOV2Trainer requires M6Policy or M7DeepPolicy, got {type(model).__name__}")
             self.model: M6Policy = model.to(self.device)
             self.init_meta: dict[str, Any] = {"source": "in_memory"}
         elif cfg.init_from:
             self.model, self.init_meta = load_m6_policy_from_checkpoint(cfg.init_from, device=self.device)
         else:
-            self.model = M6Policy(M6Config(size=str(cfg.model_size))).to(self.device)
-            self.init_meta = {"source": f"fresh:{cfg.model_size}"}
+            resume_peek = self._resolve_resume_path()
+            if resume_peek is not None:
+                self.model, self.init_meta = load_m6_policy_from_checkpoint(resume_peek, device=self.device)
+            elif cfg.arch == "m7_deep":
+                self.model = M7DeepPolicy(M7DeepConfig(size=str(cfg.model_size))).to(self.device)
+                self.init_meta = {"source": f"fresh:m7_deep:{cfg.model_size}"}
+            else:
+                self.model = M6Policy(M6Config(size=str(cfg.model_size))).to(self.device)
+                self.init_meta = {"source": f"fresh:{cfg.model_size}"}
 
-        self.m6_cfg: M6Config = self.model.cfg
+        self.is_m7_deep: bool = isinstance(self.model, M7DeepPolicy)
+        if cfg.arch == "m7_deep" and not self.is_m7_deep:
+            raise ValueError(
+                f"cfg.arch='m7_deep' requested, but resolved policy is {type(self.model).__name__} "
+                f"(init_from={cfg.init_from!r})"
+            )
+        if cfg.arch == "m6" and self.is_m7_deep:
+            raise ValueError(
+                f"cfg.arch='m6' requested, but resolved policy is M7DeepPolicy "
+                f"(init_from={cfg.init_from!r})"
+            )
+        self.policy_arch: Literal["m6", "m7_deep"] = "m7_deep" if self.is_m7_deep else "m6"
+        self.m6_cfg: Union[M6Config, M7DeepConfig] = self.model.cfg
         self.model_display_name, self.n_params = _display_name_for_policy(self.model)
 
         # Frozen reference anchor & clean EMA deploy copy (ZERO critic, ZERO teacher, ZERO aux heads!)
@@ -676,7 +1273,7 @@ class RLOOV2Trainer:
         self,
         model: M6Policy,
         *seq_args: torch.Tensor,
-        state: Optional[M6State],
+        state: Optional[Union[M6State, M7DeepState]],
         inplace_state: bool = True,
         compact_ms: bool = False,
     ) -> dict[str, Any]:
@@ -688,13 +1285,20 @@ class RLOOV2Trainer:
         self,
         model: M6Policy,
         *seq_args: torch.Tensor,
-        state: Optional[M6State],
+        state: Optional[Union[M6State, M7DeepState]],
         grad_ckpt: bool = False,
         compact_ms: bool = False,
     ) -> dict[str, Any]:
         if self._supports_compact_ms_seq:
             return model.forward_seq(*seq_args, state=state, grad_ckpt=grad_ckpt, compact_ms=bool(compact_ms))
         return model.forward_seq(*seq_args, state=state, grad_ckpt=grad_ckpt)
+
+    def _y_to_box_v2_for_cfg(self, y_can: torch.Tensor) -> torch.Tensor:
+        b_lin = float(getattr(self.m6_cfg, "box_v2_linear", BOX_V2_LINEAR))
+        b_cub = float(getattr(self.m6_cfg, "box_v2_cubic", BOX_V2_CUBIC))
+        if b_lin == BOX_V2_LINEAR and b_cub == BOX_V2_CUBIC:
+            return y_to_box_v2(y_can)
+        return y_can * (b_lin + b_cub * y_can * y_can)
 
     def _convert_y_to_exec_and_track(
         self,
@@ -716,7 +1320,11 @@ class RLOOV2Trainer:
         alive_f = alive_col.float()
 
         if is_box_v2:
-            db_pub = (y_to_box_v2(y_can) * s_sign).nan_to_num(0.0, 0.0, 0.0).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
+            db_pub = (
+                (self._y_to_box_v2_for_cfg(y_can) * s_sign)
+                .nan_to_num(0.0, 0.0, 0.0)
+                .clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
+            )
             a_sim_in = box_v2_to_slew_action(
                 db_pub, obs, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev
             )
@@ -765,8 +1373,11 @@ class RLOOV2Trainer:
         *,
         step_idx: int = 0,
         prehistory_steps: int = 0,
+        prehistory_mode: Literal["auto", "none", "pi", "confounded_pi", "prbs", "policy"] = "auto",
         prior_mode: str = "full",
         quiet: bool = False,
+        unit_quiet_mask: Optional[torch.Tensor] = None,
+        dual_control_mode: str = "none",
         domain: str = "hflash_linear",
         family: str = "unknown",
         env_seed: Optional[int] = None,
@@ -776,7 +1387,7 @@ class RLOOV2Trainer:
         """Execute two-segment CRN-RLOO v2 rollout (Segment 1 AR(1) `t_bptt` + Segment 2 greedy `t_tail`)."""
         cfg, dev = self.cfg, self.device
         G, t_bptt, t_tail = int(cfg.group_size), int(cfg.t_bptt), int(cfg.t_tail)
-        k0 = max(0, int(prehistory_steps))
+        k0 = 0 if prehistory_mode == "none" else max(0, int(prehistory_steps))
         sim_dev = batch.device
         u_base, C, M = int(batch.n), int(batch.ncv), int(batch.nmv)
         bg = u_base * G
@@ -795,7 +1406,7 @@ class RLOOV2Trainer:
 
         # Episode-consistent prior masking (generalized handover curriculum or legacy 4-mode prior)
         obs0_raw = hflash_observe(batch, state, 0, units="normalized", unpaired=False)
-        use_gen_prior = bool(cfg.use_handover_curriculum)
+        use_gen_prior = bool(cfg.use_handover_curriculum) or (prior_mode in ("sign_only", "pair_only", "partial_both"))
         disc_mask: Optional[PriorDisclosureMask] = None
         prior_b: Optional[torch.Tensor] = None
         eff_prior_mode: str
@@ -830,16 +1441,27 @@ class RLOOV2Trainer:
 
         outer_pi_u = compute_outer_pi_sp_mask(batch, device=dev)  # (U_base, M) bool
         outer_pi_bm = outer_pi_u.repeat_interleave(G, dim=0)      # (B, M) bool
-        ext_pre_u = (torch.rand(u_base, generator=gen) < 0.5).to(dev) if unpaired_obs else torch.zeros(u_base, device=dev, dtype=torch.bool)
+        if prehistory_mode in ("pi", "confounded_pi", "prbs"):
+            ext_pre_u = torch.ones(u_base, device=dev, dtype=torch.bool)
+            ext_inc_mode = str(prehistory_mode)
+            pre_obs_unpaired = False if prehistory_mode in ("pi", "confounded_pi") else unpaired_obs
+        elif prehistory_mode in ("none", "policy"):
+            ext_pre_u = torch.zeros(u_base, device=dev, dtype=torch.bool)
+            ext_inc_mode = "prbs"
+            pre_obs_unpaired = unpaired_obs
+        else:
+            ext_pre_u = (torch.rand(u_base, generator=gen) < 0.5).to(dev) if unpaired_obs else torch.zeros(u_base, device=dev, dtype=torch.bool)
+            ext_inc_mode = "prbs"
+            pre_obs_unpaired = unpaired_obs
         pi_int = torch.zeros((u_base, M), device=dev, dtype=torch.float32)
 
         obs_tr: Optional[M6ObsTracker] = None
-        pol_st: Optional[M6State] = None
+        pol_st: Optional[Union[M6State, M7DeepState]] = None
         pre_buf: dict[str, list[torch.Tensor]] = {k: [] for k in _SEQ_KEYS}
 
         # Prehistory rollout on `U_base` base units before CRN fork cloning
         for k in range(k0):
-            obs_k = hflash_observe(batch, state, k, units="normalized", unpaired=unpaired_obs)
+            obs_k = hflash_observe(batch, state, k, units="normalized", unpaired=pre_obs_unpaired)
             obs_k_m = _mask_obs_u(obs_k)
             feats = extract_m6_step_features(
                 obs_k_m, obs_tr, units="normalized",
@@ -858,7 +1480,7 @@ class RLOOV2Trainer:
             ext_m: Optional[torch.Tensor] = None
             if bool(ext_pre_u.any().item()):
                 a_ext, pi_int = _incumbent_prehistory_action(
-                    obs_k, mode="prbs", k=k, b=u_base, m=M, gen=gen, pi_int=pi_int, device=dev
+                    obs_k, mode=ext_inc_mode, k=k, b=u_base, m=M, gen=gen, pi_int=pi_int, device=dev
                 )
                 ext_m = ext_pre_u
             _, exec_k, obs_tr = self._convert_y_to_exec_and_track(
@@ -874,7 +1496,7 @@ class RLOOV2Trainer:
         rep_idx = torch.arange(u_base, device=sim_dev, dtype=torch.long).repeat_interleave(G)
         batch_g = batch.select_units(rep_idx)
         state_g = state.select_units(rep_idx)
-        pol_st_g = M6Policy.clone_expand_state(pol_st, G) if pol_st is not None else None
+        pol_st_g = _clone_expand_policy_state(pol_st, G) if pol_st is not None else None
         obs_tr_g = _expand_obs_tracker(obs_tr, G)
         disc_mask_g = _repeat_disclosure_mask(disc_mask, G) if disc_mask is not None else None
         prior_g = prior_b.repeat_interleave(G, dim=0) if prior_b is not None else None
@@ -1081,7 +1703,13 @@ class RLOOV2Trainer:
         clean_mask = alive_act & (~trip_act)
         clean_op_cost = float(cost_act[clean_mask].mean().item()) if bool(clean_mask.any().item()) else float(cost_act.mean().item())
 
-        quiet_mask_bt = torch.full((bg, t_bptt), bool(quiet), device=dev, dtype=torch.bool)
+        if unit_quiet_mask is not None:
+            uqm = unit_quiet_mask.to(device=dev, dtype=torch.bool).reshape(u_base)
+            quiet_mask_bt = uqm.repeat_interleave(G, dim=0)[:, None].expand(bg, t_bptt).clone()
+            quiet_unit_frac = float(uqm.float().mean().item())
+        else:
+            quiet_mask_bt = torch.full((bg, t_bptt), bool(quiet), device=dev, dtype=torch.bool)
+            quiet_unit_frac = 1.0 if bool(quiet) else 0.0
         obs_features = {k: torch.stack(v, dim=1).detach().cpu() for k, v in h_buf.items()}
 
         rollout: dict[str, Any] = {
@@ -1089,6 +1717,8 @@ class RLOOV2Trainer:
             "G": G,
             "k0": k0,
             "compact_ms": bool(batch_compact_ms),
+            "dual_control_mode": str(dual_control_mode),
+            "exec_noise_std": 0.0,
             "prefix": ({k: torch.stack(v, dim=1).detach().cpu() for k, v in pre_buf.items()} if k0 > 0 else None),
             "obs_features": obs_features,
             "u_raw": torch.stack(ur_l, dim=1).detach().cpu(),
@@ -1120,6 +1750,9 @@ class RLOOV2Trainer:
             "prior_mode": eff_prior_mode,
             "wired": bool(wired),
             "quiet": bool(quiet),
+            "quiet_unit_frac": quiet_unit_frac,
+            "dual_control_mode": str(dual_control_mode),
+            "exec_noise_std": 0.0,
             "compact_ms": bool(batch_compact_ms),
             "op_cost": float(cost_act.mean().item()),
             "clean_op_cost": clean_op_cost,
@@ -1150,15 +1783,15 @@ class RLOOV2Trainer:
         mb: int,
         *,
         compact_ms: bool,
-    ) -> Optional[M6State]:
+    ) -> Optional[Union[M6State, M7DeepState]]:
         if prefix is None or k0 <= 0:
             return None
         dev = self.device
-        sts: list[M6State] = []
+        sts: list[Union[M6State, M7DeepState]] = []
         mb_u = max(1, min(u_base, mb))
         for b0 in range(0, u_base, mb_u):
             b1 = min(u_base, b0 + mb_u)
-            st_b: Optional[M6State] = None
+            st_b: Optional[Union[M6State, M7DeepState]] = None
             for t_s in range(0, k0, max(1, chunk_t)):
                 t_e = min(k0, t_s + max(1, chunk_t))
                 pin = tuple(prefix[k][b0:b1, t_s:t_e].to(dev) for k in _SEQ_KEYS)
@@ -1168,8 +1801,8 @@ class RLOOV2Trainer:
                     )["state"].detach()
             assert st_b is not None
             sts.append(st_b)
-        st_u = sts[0] if len(sts) == 1 else _cat_m6_states(sts)
-        return M6Policy.clone_expand_state(st_u, group_size)
+        st_u = sts[0] if len(sts) == 1 else _cat_policy_states(sts)
+        return _clone_expand_policy_state(st_u, group_size)
 
     @torch.no_grad()
     def evaluate_anchor_loss(self, rollout: Mapping[str, Any]) -> float:
@@ -1220,11 +1853,11 @@ class RLOOV2Trainer:
                     continue
                 with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
                     co = self._forward_seq_policy(
-                        self.model, *hin, state=(M6Policy.select_state(cur_st, idx) if cur_st is not None else None),
+                        self.model, *hin, state=(_select_policy_state(cur_st, idx) if cur_st is not None else None),
                         grad_ckpt=False, compact_ms=use_compact,
                     )
                     ao = self._forward_seq_policy(
-                        self.anchor_model, *hin, state=(M6Policy.select_state(anc_st, idx) if anc_st is not None else None),
+                        self.anchor_model, *hin, state=(_select_policy_state(anc_st, idx) if anc_st is not None else None),
                         grad_ckpt=False, compact_ms=use_compact,
                     )
                 l_mb = compute_delta_box_anchor_loss(
@@ -1300,7 +1933,7 @@ class RLOOV2Trainer:
             sa_l: list[torch.Tensor] = []
             for b0 in range(0, bg, mb):
                 b1 = min(bg, b0 + mb)
-                st_m = M6Policy.select_state(anc_st, torch.arange(b0, b1, device=dev)) if anc_st is not None else None
+                st_m = _select_policy_state(anc_st, torch.arange(b0, b1, device=dev)) if anc_st is not None else None
                 hin = tuple(obs_feats[k][b0:b1].to(dev) for k in _SEQ_KEYS)
                 with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
                     ao = self._forward_seq_policy(
@@ -1329,7 +1962,7 @@ class RLOOV2Trainer:
             for b0 in range(0, bg, mb):
                 b1 = min(bg, b0 + mb)
                 sl = slice(b0, b1)
-                st_m = M6Policy.select_state(st_k0, torch.arange(b0, b1, device=dev)) if st_k0 is not None else None
+                st_m = _select_policy_state(st_k0, torch.arange(b0, b1, device=dev)) if st_k0 is not None else None
                 hin = tuple(obs_feats[k][sl].to(dev, non_blocking=True) for k in _SEQ_KEYS)
                 u_r = rollout["u_raw"][sl].to(dev, non_blocking=True)
                 lp_o = rollout["logp_old"][sl].to(dev, non_blocking=True)
@@ -1487,12 +2120,9 @@ class RLOOV2Trainer:
         prefetcher: Optional[SearchBatchPrefetcher] = None,
     ) -> tuple[ProcessBatch, SimState, dict[str, Any]]:
         cfg, dev = self.cfg, self.device
-        use_cont = (
-            bool(cfg.use_handover_curriculum)
-            and (not self._custom_env_pipeline)
-            and (_u64_float(_mix_hash(int(cfg.seed) + 93_000, int(step_idx), "m6_rloov2_use_cont")) < float(cfg.handover_continuous_prob))
-        )
-        if use_cont:
+        if _is_dual_control_step(step_idx, cfg, custom_env_pipeline=self._custom_env_pipeline):
+            return build_dual_control_blind_batch(step_idx, cfg, device=dev)
+        if _is_continuous_handover_step(step_idx, cfg, custom_env_pipeline=self._custom_env_pipeline):
             return _build_continuous_handover_batch(step_idx, cfg, device=dev)
 
         tkt = self.ticket_sampler(step_idx, cfg)
@@ -1511,9 +2141,13 @@ class RLOOV2Trainer:
             "family": str(tkt.family),
             "prior_mode": str(tkt.prior_mode),
             "prehistory_steps": k0,
+            "prehistory_mode": "auto",
             "quiet": bool(tkt.quiet),
+            "unit_quiet_mask": None,
             "wired": bool(tkt.use_work_order),
             "env_seed": int(tkt.env_seed),
+            "exec_noise_std": 0.0,
+            "dual_control_mode": "none",
         }
 
     def train_step(
@@ -1548,8 +2182,11 @@ class RLOOV2Trainer:
             state,
             step_idx=step_i,
             prehistory_steps=int(bmeta["prehistory_steps"]),
+            prehistory_mode=str(bmeta.get("prehistory_mode", "auto")),  # type: ignore[arg-type]
             prior_mode=str(bmeta["prior_mode"]),
             quiet=bool(bmeta["quiet"]),
+            unit_quiet_mask=bmeta.get("unit_quiet_mask"),
+            dual_control_mode=str(bmeta.get("dual_control_mode", "none")),
             domain=str(bmeta["domain"]),
             family=str(bmeta["family"]),
             env_seed=int(bmeta["env_seed"]),
@@ -1603,6 +2240,10 @@ class RLOOV2Trainer:
             "prior_mode": rstats["prior_mode"],
             "wired": bool(rstats["wired"]),
             "quiet": bool(rstats["quiet"]),
+            "quiet_unit_frac": float(rstats["quiet_unit_frac"]),
+            "dual_control_mode": str(rstats["dual_control_mode"]),
+            "exec_noise_std": float(rstats["exec_noise_std"]),
+            "arch": self.policy_arch,
             "compact_ms": bool(ustats["compact_ms"]),
             "group_size": int(cfg.group_size),
             "t_bptt": int(cfg.t_bptt),
@@ -1657,8 +2298,8 @@ class RLOOV2Trainer:
             if eff > self.best_full720_score:
                 self.best_full720_score, self.best_full720_step = eff, int(completed_step)
                 meta = {"eval_mode": "full_720", "bench_score": eff, "phase": "phase2", "algo": "rloo_v2"}
-                save_deploy_checkpoint(self.ema_policy, self.best_full720_ckpt_path, checkpoint_step=completed_step, meta=meta)
-                save_deploy_checkpoint(self.ema_policy, self.best_actor_ckpt_path, checkpoint_step=completed_step, meta=meta)
+                save_rloo_v2_deploy_checkpoint(self.ema_policy, self.best_full720_ckpt_path, checkpoint_step=completed_step, meta=meta)
+                save_rloo_v2_deploy_checkpoint(self.ema_policy, self.best_actor_ckpt_path, checkpoint_step=completed_step, meta=meta)
                 write_text_atomic(
                     self.best_full720_eval_path,
                     json.dumps(
@@ -1690,7 +2331,7 @@ class RLOOV2Trainer:
             if eff > self.best_screen_score:
                 self.best_screen_score, self.best_screen_step = eff, int(completed_step)
                 if self.best_full720_step < 0:
-                    save_deploy_checkpoint(
+                    save_rloo_v2_deploy_checkpoint(
                         self.ema_policy,
                         self.best_actor_ckpt_path,
                         checkpoint_step=completed_step,
@@ -1723,21 +2364,25 @@ class RLOOV2Trainer:
         return ev_row, t_eval_s
 
     def _write_config_json(self) -> None:
-        doc = {
+        doc: dict[str, Any] = {
             "trainer": "m6_rloo_v2",
             "stage": "phase2",
             "phase2_algo": "rloo",
             "rl_mode": "rloo",
+            "arch": self.policy_arch,
             "model_name": self.model_display_name,
             "params": int(self.n_params),
             "size": str(self.m6_cfg.size),
             "seed": int(self.cfg.seed),
             "planned_total_steps": int(self.cfg.steps),
             "iters": int(self.cfg.steps),
-            "m6_cfg": self.m6_cfg.to_dict(),
             "train_cfg": self.cfg.to_dict(),
             "init_meta": self.init_meta,
         }
+        if self.is_m7_deep:
+            doc["m7_deep_cfg"] = self.m6_cfg.to_dict()
+        else:
+            doc["m6_cfg"] = self.m6_cfg.to_dict()
         write_text_atomic(self.config_path, json.dumps(_clean_metric_json(doc), indent=2, allow_nan=False) + "\n")
 
     def _resolve_resume_path(self) -> Optional[Path]:
@@ -1753,35 +2398,43 @@ class RLOOV2Trainer:
 
     def save_checkpoint(self, completed_step: int) -> None:
         meta = {"phase": "phase2", "algo": "rloo_v2", "seed": int(self.cfg.seed)}
-        save_deploy_checkpoint(self.ema_policy, self.actor_ckpt_path, checkpoint_step=completed_step, meta=meta)
+        save_rloo_v2_deploy_checkpoint(self.ema_policy, self.actor_ckpt_path, checkpoint_step=completed_step, meta=meta)
         if not self.best_actor_ckpt_path.is_file():
-            save_deploy_checkpoint(self.ema_policy, self.best_actor_ckpt_path, checkpoint_step=completed_step, meta=meta)
-        save_torch_atomic(
-            self.last_ckpt_path,
-            {
-                "step": int(completed_step),
-                "phase": "phase2",
-                "algo": "rloo_v2",
-                "m6_cfg": self.m6_cfg.to_dict(),
-                "train_cfg": self.cfg.to_dict(),
-                "policy_state_dict": self.model.state_dict(),
-                "ema_policy_state_dict": self.ema_policy.state_dict(),
-                "anchor_policy_state_dict": self.anchor_model.state_dict(),
-                "optimizer_state_dict": self.optimizer.state_dict(),
-                "best_screen_score": float(self.best_screen_score),
-                "best_screen_step": int(self.best_screen_step),
-                "best_full720_score": float(self.best_full720_score),
-                "best_full720_step": int(self.best_full720_step),
-                "full_eval_done": sorted(int(s) for s in self._full_eval_done),
-                "cum_sim_ticks": int(self.cum_sim_ticks),
-                "elapsed_s": float(self._elapsed_offset_s + (time.perf_counter() - self._t_start)),
-                "torch_rng_state": torch.get_rng_state(),
-                "py_rng_state": self._py_rng.getstate(),
-            },
-        )
+            save_rloo_v2_deploy_checkpoint(self.ema_policy, self.best_actor_ckpt_path, checkpoint_step=completed_step, meta=meta)
+        last_payload: dict[str, Any] = {
+            "step": int(completed_step),
+            "phase": "phase2",
+            "algo": "rloo_v2",
+            "train_cfg": self.cfg.to_dict(),
+            "policy_state_dict": self.model.state_dict(),
+            "ema_policy_state_dict": self.ema_policy.state_dict(),
+            "anchor_policy_state_dict": self.anchor_model.state_dict(),
+            "optimizer_state_dict": self.optimizer.state_dict(),
+            "best_screen_score": float(self.best_screen_score),
+            "best_screen_step": int(self.best_screen_step),
+            "best_full720_score": float(self.best_full720_score),
+            "best_full720_step": int(self.best_full720_step),
+            "full_eval_done": sorted(int(s) for s in self._full_eval_done),
+            "cum_sim_ticks": int(self.cum_sim_ticks),
+            "elapsed_s": float(self._elapsed_offset_s + (time.perf_counter() - self._t_start)),
+            "torch_rng_state": torch.get_rng_state(),
+            "py_rng_state": self._py_rng.getstate(),
+        }
+        if self.is_m7_deep:
+            last_payload["arch"] = "m7_deep"
+            last_payload["m7_deep_cfg"] = self.m6_cfg.to_dict()
+        else:
+            last_payload["m6_cfg"] = self.m6_cfg.to_dict()
+        save_torch_atomic(self.last_ckpt_path, last_payload)
 
     def load_checkpoint(self, path: Path) -> None:
         ck = torch.load(path, map_location="cpu", weights_only=False)
+        ck_is_m7 = _is_m7_deep_payload(ck) if isinstance(ck, Mapping) else False
+        if ck_is_m7 != self.is_m7_deep:
+            raise ValueError(
+                f"Resume architecture mismatch at {path}: checkpoint is "
+                f"{'m7_deep' if ck_is_m7 else 'm6'}, but trainer policy is {self.policy_arch}"
+            )
         self.completed_step = int(ck.get("step", 0))
         self.model.load_state_dict(_clean_policy_state_dict(ck["policy_state_dict"]), strict=True)
         self.ema_policy.load_state_dict(_clean_policy_state_dict(ck["ema_policy_state_dict"]), strict=True)
@@ -1831,15 +2484,9 @@ class RLOOV2Trainer:
                         if nxt > total_steps:
                             break
                         nxt_i = nxt - 1
-                        is_cont = (
-                            bool(cfg.use_handover_curriculum)
-                            and (not self._custom_env_pipeline)
-                            and (
-                                _u64_float(_mix_hash(int(cfg.seed) + 93_000, nxt_i, "m6_rloov2_use_cont"))
-                                < float(cfg.handover_continuous_prob)
-                            )
-                        )
-                        if not is_cont:
+                        is_dc = _is_dual_control_step(nxt_i, cfg, custom_env_pipeline=self._custom_env_pipeline)
+                        is_cont = _is_continuous_handover_step(nxt_i, cfg, custom_env_pipeline=self._custom_env_pipeline)
+                        if (not is_dc) and (not is_cont):
                             tk = self.ticket_sampler(nxt_i, cfg)
                             p_steps = int(tk.prehistory_steps) + int(cfg.t_bptt) + int(cfg.t_tail)
                             prefetcher.submit(SearchTicket(**{**asdict(tk), "prehistory_steps": 0}), steps=p_steps)
@@ -1909,7 +2556,9 @@ __all__ = [
     "RLOOV2TrainConfig",
     "RLOOV2Trainer",
     "assert_train_seed_in_band",
+    "build_dual_control_blind_batch",
     "build_hflash_linear_arena_batch",
     "load_m6_policy_from_checkpoint",
     "sample_rloo_v2_ticket",
+    "save_rloo_v2_deploy_checkpoint",
 ]

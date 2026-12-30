@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Clean CLI for Pure Black-Box, Teacher-Free, Zero-Critic Phase 2 `CRN-RLOO v2` (AIO M.6).
+"""Clean CLI for Pure Black-Box, Teacher-Free, Zero-Critic Phase 2 `CRN-RLOO v2` (AIO M.6 / M.7-Deep).
 
-Example (Blackwell G4 Phase 2 from a warm-started Phase 1 `best_full720.pt`):
+Example (`s6210` Blackwell G4 Phase 2 from a warm-started Phase 1 `best_full720.pt`, with Swarm N Dual-Control):
   python scripts/train_m6_rloo_v2.py \
     --init-from runs/s6209/best_full720.pt \
     --out-dir runs/s6210_rloo_v2 \
     --steps 500 --batch-units 8 --group-size 8 \
     --t-bptt 192 --t-tail 192 --lr 1e-5 \
     --anchor-weight 0.25 --ar1-rho 0.88 --max-explore-mvs 4 \
+    --dual-control-blind-prob 0.15 --op-std-floor 0.5 \
     --eval-every 25 --eval-mode screen_384 --device cuda
 """
 from __future__ import annotations
@@ -39,8 +40,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="Pure Black-Box, Teacher-Free, Zero-Critic Phase 2 CRN-RLOO v2 Trainer CLI"
     )
-    ap.add_argument("--init-from", type=str, default=None, help="Path to Phase 1 deploy or training checkpoint (.pt)")
-    ap.add_argument("--model-size", type=str, default="small", help="Fallback M6 size when --init-from is omitted")
+    ap.add_argument("--init-from", type=str, default=None, help="Path to Phase 1 deploy or training checkpoint (.pt; autoloads M6Policy or M7DeepPolicy)")
+    ap.add_argument(
+        "--arch",
+        type=str,
+        default="auto",
+        choices=("auto", "m6", "m7_deep"),
+        help="Policy architecture ('auto' detects from --init-from/resume or defaults to 'm6'; 'm7_deep' selects M7DeepPolicy)",
+    )
+    ap.add_argument("--model-size", type=str, default="small", help="Fallback M6/M7Deep size when --init-from is omitted")
     ap.add_argument("--out-dir", "--out", dest="out_dir", type=str, default="runs/m6_rloo_v2")
     ap.add_argument("--steps", type=int, default=500)
     ap.add_argument("--seed", type=int, default=6210)
@@ -94,6 +102,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--use-handover-curriculum", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--handover-continuous-prob", type=float, default=0.20)
     ap.add_argument("--handover-max-loops", type=int, default=48)
+    ap.add_argument(
+        "--dual-control-blind-prob",
+        type=float,
+        default=0.0,
+        help="Probability of sampling Swarm N quiet-then-step cold-blind & incumbent-PI handover dual-control batches (0.0=OFF parity; recommended 0.15 for s6210)",
+    )
     ap.add_argument("--use-compact-ms", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--prefix-choices", type=str, default="0,32,64,128")
     ap.add_argument("--use-work-order", action=argparse.BooleanOptionalAction, default=True)
@@ -161,9 +175,11 @@ def build_config_from_args(args: argparse.Namespace) -> RLOOV2TrainConfig:
         use_handover_curriculum=bool(args.use_handover_curriculum),
         handover_continuous_prob=float(args.handover_continuous_prob),
         handover_max_loops=int(args.handover_max_loops),
+        dual_control_blind_prob=float(args.dual_control_blind_prob),
         use_compact_ms=bool(args.use_compact_ms),
         out_dir=str(args.out_dir),
         init_from=args.init_from,
+        arch=str(args.arch),  # type: ignore[arg-type]
         steps=int(args.steps),
         seed=int(args.seed),
         device=str(args.device),
