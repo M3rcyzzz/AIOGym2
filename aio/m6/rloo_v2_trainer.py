@@ -1247,8 +1247,11 @@ def _make_zero_sync_obs_masker(
 
     sm_b = disc_mask.sign_mask.to(device=gs_dev, dtype=torch.bool)
     pm_b = disc_mask.pair_mask.to(device=p_dev, dtype=torch.bool)
-    sm_f = sm_b.to(dtype=gs_dt)
-    pm_f = pm_b.to(dtype=p_dt)
+
+    def _mask_clean_zero(val: torch.Tensor, keep_mask: torch.Tensor) -> torch.Tensor:
+        zero = torch.zeros_like(val)
+        out_t = torch.where(keep_mask, val, zero)
+        return torch.where(out_t == 0, zero, out_t)
 
     if mode == "sign_only":
         def _mask_sign_only(obs_in: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -1257,7 +1260,7 @@ def _make_zero_sync_obs_masker(
             gs = obs_in["gain_sign"]
             gs_t = gs if isinstance(gs, torch.Tensor) else torch.as_tensor(gs, device=gs_dev, dtype=gs_dt)
             out["pairing"] = torch.zeros_like(pr) if isinstance(pr, torch.Tensor) else torch.zeros_like(torch.as_tensor(pr, device=p_dev, dtype=p_dt))
-            out["gain_sign"] = gs_t * sm_f
+            out["gain_sign"] = _mask_clean_zero(gs_t, sm_b)
             out.pop("pair_sign", None)
             return out
         return _mask_sign_only
@@ -1268,7 +1271,7 @@ def _make_zero_sync_obs_masker(
             pr = obs_in["pairing"]
             gs = obs_in["gain_sign"]
             p_t = pr if isinstance(pr, torch.Tensor) else torch.as_tensor(pr, device=p_dev, dtype=p_dt)
-            out["pairing"] = p_t * pm_f
+            out["pairing"] = _mask_clean_zero(p_t, pm_b)
             out["gain_sign"] = torch.zeros_like(gs) if isinstance(gs, torch.Tensor) else torch.zeros_like(torch.as_tensor(gs, device=gs_dev, dtype=gs_dt))
             out.pop("pair_sign", None)
             return out
@@ -1280,7 +1283,7 @@ def _make_zero_sync_obs_masker(
     ps_ref = obs_ref.get("pair_sign")
     ps_dev = ps_ref.device if isinstance(ps_ref, torch.Tensor) else p_dev
     ps_dt = ps_ref.dtype if isinstance(ps_ref, torch.Tensor) else p_dt
-    joint_f = joint_b.to(device=ps_dev, dtype=ps_dt) if has_joint_ps else None
+    joint_b_ps = joint_b.to(device=ps_dev, dtype=torch.bool) if has_joint_ps else None
 
     def _mask_partial_both(obs_in: Mapping[str, Any]) -> Mapping[str, Any]:
         out = dict(obs_in)
@@ -1288,13 +1291,13 @@ def _make_zero_sync_obs_masker(
         gs = obs_in["gain_sign"]
         p_t = pr if isinstance(pr, torch.Tensor) else torch.as_tensor(pr, device=p_dev, dtype=p_dt)
         gs_t = gs if isinstance(gs, torch.Tensor) else torch.as_tensor(gs, device=gs_dev, dtype=gs_dt)
-        out["pairing"] = p_t * pm_f
-        out["gain_sign"] = gs_t * sm_f
+        out["pairing"] = _mask_clean_zero(p_t, pm_b)
+        out["gain_sign"] = _mask_clean_zero(gs_t, sm_b)
         if out.get("pair_sign") is not None:
-            if has_joint_ps and joint_f is not None:
+            if has_joint_ps and joint_b_ps is not None:
                 ps = out["pair_sign"]
                 ps_t = ps if isinstance(ps, torch.Tensor) else torch.as_tensor(ps, device=ps_dev, dtype=ps_dt)
-                out["pair_sign"] = ps_t * joint_f
+                out["pair_sign"] = _mask_clean_zero(ps_t, joint_b_ps)
             else:
                 out.pop("pair_sign", None)
         return out
