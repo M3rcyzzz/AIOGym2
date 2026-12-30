@@ -372,11 +372,324 @@ def compute_dual_pub_flip_telemetry(
     }
 
 
+@dataclass(frozen=True)
+class BestOf3RolloutSelection:
+    """Outcome-verified Best-of-3 CRN (Student / OmniPlan / Damped-WCL-Oracle) selection & weights."""
+
+    keep_rows: torch.Tensor      # (B_out,) long indices into 0..3*B_tri-1 (3*u=S, 3*u+1=O, 3*u+2=Ora)
+    unit_w: torch.Tensor         # (B_out,) float32 per-row BC weights
+    winner: torch.Tensor         # (B_tri,) long per-unit winner: 0=S, 1=O, 2=Ora, -1=all_trip
+    is_stu_win: torch.Tensor     # (B_out,) bool
+    is_omni_win: torch.Tensor    # (B_out,) bool
+    is_ora_win: torch.Tensor     # (B_out,) bool
+    is_stu_dagger: torch.Tensor  # (B_out,) bool
+    is_all_trip: torch.Tensor    # (B_out,) bool
+    delta_rel: torch.Tensor      # (B_tri,) float32 bounded relative regret of Student vs winner in [-1, +1]
+    telemetry: dict[str, Any]
+
+
+def _reduce_branch_cost(cost: torch.Tensor, name: str) -> torch.Tensor:
+    if cost.ndim == 1:
+        return cost.float()
+    if cost.ndim == 2:
+        if cost.shape[1] > 0:
+            return cost.float().mean(dim=1)
+        return torch.zeros(cost.shape[0], device=cost.device, dtype=torch.float32)
+    raise ValueError(f"Expected 1D or 2D tensor for {name}, got shape {tuple(cost.shape)}")
+
+
+def compute_best_of_3_outcomes_and_weights(
+    cost_stu: torch.Tensor,
+    safe_stu: torch.Tensor,
+    cost_omni: torch.Tensor,
+    safe_omni: torch.Tensor,
+    cost_ora: torch.Tensor,
+    safe_ora: torch.Tensor,
+    quiet_mask: Optional[torch.Tensor] = None,
+    ora_eligible: Optional[torch.Tensor] = None,
+    dagger_eligible: Optional[torch.Tensor] = None,
+    *,
+    ora_margin: float = 0.02,
+    quiet_weight: float = 1.0,
+    w_min: float = 0.15,
+    w_max: float = 3.0,
+    self_anchor: float = 0.15,
+    dagger_mult: float = 0.50,
+    dagger_delta_min: float = 0.05,
+    eps_j: float = 0.05,
+    use_omni: bool = True,
+    blind_mask: Optional[torch.Tensor] = None,
+) -> BestOf3RolloutSelection:
+    """Compute safety-first, anti-leak Best-of-3 CRN selection: `argmin(Student, OmniPlan, Damped-WCL-Oracle)`.
+
+    Candidates per unit `u in 0..B-1`:
+      - 0 (`3*u + 0`): Student (`S`)
+      - 1 (`3*u + 1`): OmniPlan (`O`)
+      - 2 (`3*u + 2`): Damped-WCL-Oracle (`Ora`), strictly eligible ONLY where
+        `ora_eligible & (~quiet_mask) & (~blind_mask)`.
+
+    Selection rule:
+      - Safe strictly beats tripped across all 3 candidates.
+      - Among safe candidates, `Ora` wins iff `ora_eff_elig` AND either (both `S` and `O` tripped)
+        OR `cost_ora < min_safe(cost_stu, cost_omni) * (1.0 - ora_margin)`.
+      - Whenever `Ora` does not win, falls back cleanly to exact dual-rollout Student-vs-OmniPlan
+        selection & weighting (honoring `dagger_eligible`), with optional `quiet_weight` multiplier
+        applied to quiet-unit weights (identity when `quiet_weight == 1.0`).
+    """
+    if cost_omni.shape != cost_stu.shape or cost_ora.shape != cost_stu.shape:
+        raise ValueError(
+            f"Expected matching cost shapes across (stu, omni, ora), got "
+            f"{tuple(cost_stu.shape)}, {tuple(cost_omni.shape)}, {tuple(cost_ora.shape)}"
+        )
+    j_stu = _reduce_branch_cost(cost_stu, "cost_stu")
+    dev = j_stu.device
+    j_omni = _reduce_branch_cost(cost_omni, "cost_omni").to(device=dev)
+    j_ora = _reduce_branch_cost(cost_ora, "cost_ora").to(device=dev)
+    b_tri = int(j_stu.shape[0])
+
+    for nm, t_flag in (("safe_stu", safe_stu), ("safe_omni", safe_omni), ("safe_ora", safe_ora)):
+        if t_flag.shape != (b_tri,):
+            raise ValueError(f"Expected {nm} shape ({b_tri},), got {tuple(t_flag.shape)}")
+    margin = float(ora_margin)
+    qw = float(quiet_weight)
+    w_lo, w_hi = float(w_min), float(w_max)
+    s_anc, d_mul, d_min, ej = float(self_anchor), float(dagger_mult), float(dagger_delta_min), float(eps_j)
+    if not (math.isfinite(margin) and 0.0 <= margin < 1.0):
+        raise ValueError(f"ora_margin must be finite in [0.0, 1.0), got {ora_margin}")
+    if not (math.isfinite(qw) and qw >= 0.0):
+        raise ValueError(f"quiet_weight must be finite and >= 0.0, got {quiet_weight}")
+    if not (math.isfinite(w_lo) and math.isfinite(w_hi) and 0.0 <= w_lo <= w_hi):
+        raise ValueError(f"Invalid weight bounds: w_min={w_min}, w_max={w_max}")
+    if not (math.isfinite(s_anc) and s_anc >= 0.0 and math.isfinite(d_mul) and d_mul >= 0.0 and math.isfinite(ej) and ej > 0.0):
+        raise ValueError(f"Invalid Best-of-3 hyperparameters: self_anchor={self_anchor}, dagger_mult={dagger_mult}, eps_j={eps_j}")
+
+    def _opt_bool(t: Optional[torch.Tensor], default: bool, nm: str) -> torch.Tensor:
+        if t is None:
+            return torch.full((b_tri,), default, device=dev, dtype=torch.bool)
+        if t.shape != (b_tri,):
+            raise ValueError(f"Expected {nm} shape ({b_tri},), got {tuple(t.shape)}")
+        return t.to(device=dev, dtype=torch.bool)
+
+    s_stu = safe_stu.to(device=dev, dtype=torch.bool)
+    s_omni = safe_omni.to(device=dev, dtype=torch.bool)
+    s_ora = safe_ora.to(device=dev, dtype=torch.bool)
+    q_mask = _opt_bool(quiet_mask, False, "quiet_mask")
+    ora_elig_in = _opt_bool(ora_eligible, True, "ora_eligible")
+    dag_elig = _opt_bool(dagger_eligible, True, "dagger_eligible")
+    b_mask = _opt_bool(blind_mask, False, "blind_mask")
+
+    # Strict anti-leak gate: Oracle NEVER eligible on quiet OR blind/ineligible units!
+    ora_eff_elig = ora_elig_in & (~q_mask) & (~b_mask)
+    quiet_blocked_u = q_mask
+    blind_blocked_u = (~q_mask) & (b_mask | (~ora_elig_in))
+
+    # Best safe public candidate cost (tripped candidates have effective cost +inf)
+    inf_v = torch.full_like(j_stu, float("inf"))
+    j_stu_eff = torch.where(s_stu, j_stu, inf_v)
+    j_omni_eff = torch.where(s_omni, j_omni, inf_v)
+    j_pub_best = torch.minimum(j_stu_eff, j_omni_eff)
+    pub_any_safe = s_stu | s_omni
+    # Safe strictly beats tripped; among safe candidates, Oracle beats min(S, O) by ora_margin
+    ora_beats_pub = s_ora & ((~pub_any_safe) | (j_ora < (j_pub_best * (1.0 - margin))))
+    ora_win_u = ora_eff_elig & ora_beats_pub
+
+    # Exact dual-rollout Student-vs-OmniPlan comparison for fallback units
+    denom_so = torch.maximum(torch.maximum(j_stu, j_omni), torch.full_like(j_stu, ej))
+    delta_rel_so = ((j_stu - j_omni) / denom_so).clamp(-1.0, 1.0)
+    delta_rel_so = torch.where(s_omni & (~s_stu), torch.ones_like(delta_rel_so), delta_rel_so)
+    delta_rel_so = torch.where(s_stu & (~s_omni), -torch.ones_like(delta_rel_so), delta_rel_so)
+
+    omni_win_so = s_omni & (delta_rel_so > 0.0)
+    stu_win_so = s_stu & (delta_rel_so < 0.0)
+    tie_so = s_omni & s_stu & (delta_rel_so == 0.0)
+    both_trip_so = (~s_omni) & (~s_stu)
+
+    # Oracle relative regret vs Student (safety dominance -> +1.0 when S tripped and Ora safe)
+    denom_sora = torch.maximum(torch.maximum(j_stu, j_ora), torch.full_like(j_stu, ej))
+    delta_rel_ora = ((j_stu - j_ora) / denom_sora).clamp(-1.0, 1.0)
+    delta_rel_ora = torch.where(s_ora & (~s_stu), torch.ones_like(delta_rel_ora), delta_rel_ora)
+    delta_rel = torch.where(ora_win_u, delta_rel_ora, delta_rel_so)
+
+    omni_win_u = (~ora_win_u) & omni_win_so
+    stu_win_u = (~ora_win_u) & stu_win_so
+    tie_u = (~ora_win_u) & tie_so
+    all_trip_u = (~ora_win_u) & both_trip_so
+
+    # Per-unit winner index: 0=Student, 1=OmniPlan (incl. safe S-O ties), 2=Oracle, -1=all tripped
+    winner = torch.full((b_tri,), -1, device=dev, dtype=torch.long)
+    winner = torch.where(stu_win_u, torch.zeros_like(winner), winner)
+    winner = torch.where(omni_win_u | tie_u, torch.ones_like(winner), winner)
+    winner = torch.where(ora_win_u, torch.full_like(winner, 2), winner)
+
+    # Continuous regret weights matching compute_dual_outcomes_and_weights on non-Oracle units
+    w_omni_win = w_lo + (w_hi - w_lo) * delta_rel_so.clamp_min(0.0)
+    w_ora_win = w_lo + (w_hi - w_lo) * delta_rel_ora.clamp_min(0.0)
+    dag_u = omni_win_u & bool(use_omni) & dag_elig & (delta_rel_so > d_min) & (d_mul > 0.0)
+
+    q_mult = torch.where(q_mask, torch.full_like(j_stu, qw), torch.ones_like(j_stu))
+    w_s = torch.where(
+        dag_u, d_mul * w_omni_win,
+        torch.where(stu_win_u, torch.full_like(delta_rel, s_anc), torch.zeros_like(delta_rel)),
+    ) * q_mult
+    w_o = torch.where(
+        omni_win_u, w_omni_win,
+        torch.where(tie_u, torch.full_like(delta_rel, w_lo), torch.zeros_like(delta_rel)),
+    ) * q_mult
+    w_c = torch.where(ora_win_u, w_ora_win, torch.zeros_like(delta_rel))
+
+    keep_s = stu_win_u | all_trip_u | dag_u
+    keep_o = omni_win_u | tie_u
+    keep_c = ora_win_u
+
+    keep_3 = torch.stack((keep_s, keep_o, keep_c), dim=1).reshape(-1)
+    w_3 = torch.stack((w_s, w_o, w_c), dim=1).reshape(-1)
+    zeros_u = torch.zeros_like(stu_win_u)
+
+    keep_rows = keep_3.nonzero(as_tuple=False).flatten()
+    unit_w = w_3.index_select(0, keep_rows).to(dtype=torch.float32)
+    is_stu_win = torch.stack((stu_win_u, zeros_u, zeros_u), dim=1).reshape(-1).index_select(0, keep_rows)
+    is_omni_win = torch.stack((zeros_u, omni_win_u | tie_u, zeros_u), dim=1).reshape(-1).index_select(0, keep_rows)
+    is_ora_win = torch.stack((zeros_u, zeros_u, ora_win_u), dim=1).reshape(-1).index_select(0, keep_rows)
+    is_stu_dagger = torch.stack((dag_u, zeros_u, zeros_u), dim=1).reshape(-1).index_select(0, keep_rows)
+    is_all_trip = torch.stack((all_trip_u, zeros_u, zeros_u), dim=1).reshape(-1).index_select(0, keep_rows)
+
+    ora_fin = torch.isfinite(j_ora) & ora_eff_elig
+    op_ora_mean = float(j_ora[ora_fin].mean().item()) if bool(ora_fin.any().item()) else 0.0
+    telemetry: dict[str, Any] = {
+        "b3_stu_win": float(stu_win_u.float().mean().item()) if b_tri > 0 else 0.0,
+        "b3_omni_win": float(omni_win_u.float().mean().item()) if b_tri > 0 else 0.0,
+        "b3_ora_win": float(ora_win_u.float().mean().item()) if b_tri > 0 else 0.0,
+        "b3_tie_rate": float(tie_u.float().mean().item()) if b_tri > 0 else 0.0,
+        "b3_all_trip_rate": float(all_trip_u.float().mean().item()) if b_tri > 0 else 0.0,
+        "b3_ora_eligible_frac": float(ora_eff_elig.float().mean().item()) if b_tri > 0 else 0.0,
+        "b3_quiet_ora_blocked": int(quiet_blocked_u.sum().item()),
+        "b3_blind_ora_blocked": int(blind_blocked_u.sum().item()),
+        "b3_op_stu": float(j_stu.mean().item()) if b_tri > 0 else 0.0,
+        "b3_op_omni": float(j_omni.mean().item()) if b_tri > 0 else 0.0,
+        "b3_op_ora": op_ora_mean,
+        "b3_trip_stu": float((~s_stu).float().mean().item()) if b_tri > 0 else 0.0,
+        "b3_trip_omni": float((~s_omni).float().mean().item()) if b_tri > 0 else 0.0,
+        "b3_trip_ora": float(((~s_ora) & ora_eff_elig).float().mean().item()) if b_tri > 0 else 0.0,
+        "b3_mean_regret": float(delta_rel.mean().item()) if b_tri > 0 else 0.0,
+        "b3_mean_unit_w": float(unit_w.mean().item()) if unit_w.numel() > 0 else 0.0,
+        "b3_b_out": int(keep_rows.numel()),
+    }
+    return BestOf3RolloutSelection(
+        keep_rows=keep_rows,
+        unit_w=unit_w,
+        winner=winner,
+        is_stu_win=is_stu_win,
+        is_omni_win=is_omni_win,
+        is_ora_win=is_ora_win,
+        is_stu_dagger=is_stu_dagger,
+        is_all_trip=is_all_trip,
+        delta_rel=delta_rel,
+        telemetry=telemetry,
+    )
+
+
+def stack_tri_frames(frames: Sequence[torch.Tensor], b_tri: int) -> torch.Tensor:
+    """Stack pre-fork `(B_tri, ...)` and post-fork `(3*B_tri, ...)` tick frames into `(3*B_tri, T, ...)`."""
+    pre_f = [t for t in frames if int(t.shape[0]) == b_tri]
+    post_f = [t for t in frames if int(t.shape[0]) == 3 * b_tri]
+    parts: list[torch.Tensor] = []
+    if pre_f:
+        parts.append(torch.stack(pre_f, dim=1).repeat_interleave(3, dim=0))
+    if post_f:
+        parts.append(torch.stack(post_f, dim=1))
+    if not parts:
+        raise ValueError("Cannot stack empty tri frame sequence")
+    return parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+
+
+def _gather_tri_item(
+    item: Union[torch.Tensor, Sequence[torch.Tensor]],
+    keep_rows: torch.Tensor,
+    b_tri: int,
+    *,
+    pin_cpu: bool = False,
+    to_half: bool = False,
+) -> torch.Tensor:
+    """Gather kept rows from either a stacked `(3*b_tri|b_tri, ...)` tensor or mixed pre/post tick list."""
+    keep_u = keep_rows // 3
+    if isinstance(item, torch.Tensor):
+        idx = keep_rows if int(item.shape[0]) == 3 * b_tri else keep_u
+        out = item.index_select(0, idx.to(device=item.device, dtype=torch.long))
+    else:
+        pre_f = [t for t in item if int(t.shape[0]) == b_tri]
+        post_f = [t for t in item if int(t.shape[0]) == 3 * b_tri]
+        parts: list[torch.Tensor] = []
+        if pre_f:
+            p_t = torch.stack(pre_f, dim=1)
+            parts.append(p_t.index_select(0, keep_u.to(device=p_t.device, dtype=torch.long)))
+        if post_f:
+            q_t = torch.stack(post_f, dim=1)
+            parts.append(q_t.index_select(0, keep_rows.to(device=q_t.device, dtype=torch.long)))
+        if not parts:
+            raise ValueError("Cannot gather empty tick sequence in pack_tri_trajectory")
+        out = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+    if to_half:
+        out = out.half()
+    return _to_cpu_pinned(out, pin_cpu)
+
+
+def pack_tri_trajectory(
+    *,
+    keep_rows: torch.Tensor,
+    unit_w: torch.Tensor,
+    b_tri: int,
+    pre_steps: int,
+    seq_buf: Mapping[str, Union[torch.Tensor, Sequence[torch.Tensor]]],
+    oracle_a_can: Union[torch.Tensor, Sequence[torch.Tensor]],
+    action_mask: Union[torch.Tensor, Sequence[torch.Tensor]],
+    alive_ctrl: Union[torch.Tensor, Sequence[torch.Tensor]],
+    has_linear: torch.Tensor,
+    dir_known: torch.Tensor,
+    outer_pi_bm: torch.Tensor,
+    aux_targets: Optional[Mapping[str, Union[torch.Tensor, Sequence[torch.Tensor]]]] = None,
+    aux_trusted_mask: Optional[Union[torch.Tensor, Sequence[torch.Tensor]]] = None,
+    rma_targets: Optional[Mapping[str, Union[torch.Tensor, Sequence[torch.Tensor]]]] = None,
+    plan_mask: Optional[torch.Tensor] = None,
+    pin_cpu: bool = False,
+) -> dict[str, Any]:
+    """Gather kept Best-of-3 rows into the exact `phase1_update` trajectory dict schema."""
+    g = lambda x, half=False: _gather_tri_item(x, keep_rows, b_tri, pin_cpu=pin_cpu, to_half=half)  # noqa: E731
+    traj: dict[str, Any] = {k: g(seq_buf[k]) for k in _SEQ_KEYS}
+    traj.update({
+        "pre_steps": int(pre_steps),
+        "dir_known": g(dir_known),
+        "outer_pi_bm": g(outer_pi_bm),
+        "oracle_a_can": g(oracle_a_can),
+        "action_mask": g(action_mask),
+        "alive_ctrl": g(alive_ctrl),
+        "has_linear": g(has_linear),
+        "aux_targets": (
+            {k: g(v, half=True) for k, v in aux_targets.items() if (isinstance(v, torch.Tensor) or len(v) > 0)}
+            if aux_targets else {}
+        ),
+        "rma_targets": (
+            {k: g(v, half=True) for k, v in rma_targets.items() if (isinstance(v, torch.Tensor) or len(v) > 0)}
+            if rma_targets else {}
+        ),
+        "unit_w": _to_cpu_pinned(unit_w.to(dtype=torch.float32), pin_cpu),
+        "regret_score": float(unit_w.float().mean().item()) if unit_w.numel() > 0 else 0.0,
+    })
+    if aux_trusted_mask is not None and (isinstance(aux_trusted_mask, torch.Tensor) or len(aux_trusted_mask) > 0):
+        traj["aux_trusted_mask"] = g(aux_trusted_mask)
+    if plan_mask is not None:
+        traj["plan_mask"] = g(plan_mask)
+    return traj
+
+
 __all__ = [
+    "BestOf3RolloutSelection",
     "DualRolloutSelection",
+    "compute_best_of_3_outcomes_and_weights",
     "compute_dual_outcomes_and_weights",
     "compute_dual_pub_flip_telemetry",
     "compute_public_target_step_cost",
     "pack_dual_trajectory",
+    "pack_tri_trajectory",
     "stack_dual_frames",
+    "stack_tri_frames",
 ]

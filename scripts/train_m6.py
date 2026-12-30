@@ -19,7 +19,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from aio.m4.dev_diag_720 import DEFAULT_SUITE_ORDER as DEV_DIAG_SUITE_ORDER, DEV_DIAG_SUITES
 from aio.m6.model import M6_SIZES
-from aio.m6.trainer import M6TrainConfig, M6Trainer
+from aio.m6.trainer import M6TrainConfig, M6Trainer, parse_handover_prior_mix
 
 
 def _pick(explicit: Any, flagship_val: Any, default_val: Any, *, flagship: bool) -> Any:
@@ -60,6 +60,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--edge-gate-mode", type=str, default="sigmoid_sq", choices=("sigmoid_sq", "softmax_sink"),
         help="Selective edge gate mode ('sigmoid_sq' or M.6.2 scale-invariant 'softmax_sink')",
     )
+    ap.add_argument(
+        "--edge-log-n-margin", action=argparse.BooleanOptionalAction, default=False,
+        help="Enable M.6.3 learned-null log(N) margin selective edge BCE + softmax_sink NLL loss",
+    )
+    ap.add_argument(
+        "--edge-log-n-margin-coef", type=float, default=1.0,
+        help="Weight on softmax_sink log(N)-margin positive-set NLL term when --edge-log-n-margin is enabled",
+    )
+    ap.add_argument(
+        "--edge-phys-log-n", action=argparse.BooleanOptionalAction, default=False,
+        help="Enable M.6.3 M3 fix: count physical active nodes (w_all.sum()) instead of dual slots in log_n",
+    )
+    ap.add_argument(
+        "--compact-ms", action=argparse.BooleanOptionalAction, default=True,
+        help="Enable PR #756 zero-sync compact Ms=M fast-path on known-sign batches/episodes",
+    )
     ap.add_argument("--out", "--out-dir", dest="out_dir", type=str, default="runs/m6")
     ap.add_argument("--seed", type=int, default=6001)
     ap.add_argument("--device", type=str, default="auto")
@@ -90,6 +106,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--phase1-dual-w-max", type=float, default=3.0)
     ap.add_argument("--phase1-dual-self-anchor", type=float, default=0.15)
     ap.add_argument("--phase1-dual-dagger-mult", type=float, default=0.50)
+    ap.add_argument(
+        "--phase1-best-of-3", action=argparse.BooleanOptionalAction, default=False,
+        help="Enable M.6.3 outcome-verified Best-of-3 CRN Phase 1 training: argmin(Student, OmniPlan, Damped-WCL-Oracle)",
+    )
+    ap.add_argument(
+        "--phase1-best-of-3-ora-margin", type=float, default=0.02,
+        help="Relative cost improvement margin required for Damped-WCL-Oracle to beat min(Student, OmniPlan)",
+    )
+    ap.add_argument(
+        "--phase1-best-of-3-damping", type=float, default=0.85,
+        help="Gentle command damping multiplier in (0, 1] applied to Damped-WCL-Oracle actions in Best-of-3 CRN",
+    )
+    ap.add_argument(
+        "--handover-curriculum", action=argparse.BooleanOptionalAction, default=False,
+        help="Enable M.6.3 generalized 5-mode independent partial-prior & continuous-scale (N=2..48) handover curriculum",
+    )
+    ap.add_argument(
+        "--handover-prior-mix", type=str, default=None,
+        help="Optional mode:weight CSV or JSON override for handover curriculum prior mix (full,sign_only,pair_only,partial_both,none)",
+    )
+    ap.add_argument(
+        "--handover-continuous-scale-prob", type=float, default=0.35,
+        help="Probability of sampling a continuous mixed-scale N=2..48 pack when --handover-curriculum is enabled",
+    )
+    ap.add_argument(
+        "--handover-max-loops", type=int, default=48,
+        help="Maximum loop/CV count N for continuous mixed-scale packs under --handover-curriculum",
+    )
     ap.add_argument("--rma-align-coef", type=float, default=0.0)
     ap.add_argument("--phase1-iters", type=int, default=None)
     ap.add_argument("--phase1-lr", type=float, default=None)
@@ -233,6 +277,21 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         phase1_dual_w_max=float(args.phase1_dual_w_max),
         phase1_dual_self_anchor=float(args.phase1_dual_self_anchor),
         phase1_dual_dagger_mult=float(args.phase1_dual_dagger_mult),
+        phase1_best_of_3=bool(args.phase1_best_of_3),
+        phase1_best_of_3_ora_margin=float(args.phase1_best_of_3_ora_margin),
+        phase1_best_of_3_damping=float(args.phase1_best_of_3_damping),
+        handover_curriculum=bool(args.handover_curriculum),
+        handover_prior_mix=(
+            parse_handover_prior_mix(args.handover_prior_mix)
+            if (args.handover_prior_mix is not None and str(args.handover_prior_mix).strip())
+            else None
+        ),
+        handover_continuous_scale_prob=float(args.handover_continuous_scale_prob),
+        handover_max_loops=int(args.handover_max_loops),
+        edge_log_n_margin=bool(args.edge_log_n_margin),
+        edge_log_n_margin_coef=float(args.edge_log_n_margin_coef),
+        edge_phys_log_n=bool(args.edge_phys_log_n),
+        compact_ms=bool(args.compact_ms),
         rma_align_coef=float(args.rma_align_coef),
         phase1_iters=int(_pick(args.phase1_iters, 500, 500, flagship=fl)),
         phase1_lr=float(_pick(args.phase1_lr, 1.5e-4, 1.5e-4, flagship=fl)),
