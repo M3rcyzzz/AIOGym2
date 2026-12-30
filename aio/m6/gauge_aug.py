@@ -197,33 +197,68 @@ def apply_gauge_to_obs(obs: Mapping[str, Any], gauge: Optional[GaugeAugBatch]) -
     return out
 
 
-def _align_k_slew(a: torch.Tensor, k_slew: torch.Tensor) -> torch.Tensor:
+def _align_k_slew(
+    a: torch.Tensor,
+    k_slew: torch.Tensor,
+    *,
+    mv_axis: Optional[int] = None,
+) -> torch.Tensor:
     ks = k_slew.to(device=a.device, dtype=a.dtype)
     if a.ndim == 1 and ks.ndim == 2 and ks.shape[0] == 1:
+        if mv_axis is not None:
+            ax = int(mv_axis) + (1 if int(mv_axis) < 0 else 0)
+            if ax != 0 or a.shape[0] != ks.shape[1]:
+                raise ValueError(f"Invalid mv_axis={mv_axis} for 1D action shape {tuple(a.shape)} and M={ks.shape[1]}")
         return ks[0]
+    if mv_axis is not None:
+        ax = int(mv_axis)
+        if ax < 0:
+            ax += a.ndim
+        if not (1 <= ax < a.ndim):
+            raise ValueError(f"Invalid mv_axis={mv_axis} for action shape {tuple(a.shape)}")
+        if a.shape[ax] != ks.shape[1]:
+            raise ValueError(
+                f"Action dim {ax} ({a.shape[ax]}) does not match k_slew M={ks.shape[1]} "
+                f"for action shape {tuple(a.shape)}"
+            )
+        view_shape = [ks.shape[0]] + [1] * (a.ndim - 1)
+        view_shape[ax] = ks.shape[1]
+        return ks.reshape(view_shape)
     if a.ndim == 2:
         return ks
     if a.ndim == 3:
-        if a.shape[1] == ks.shape[1] and a.shape[2] != ks.shape[1]:
-            return ks[:, :, None]  # (B, M, K), e.g., 5-step plan `a_o_plan`
-        return ks[:, None, :]      # (B, T, M)
+        if a.shape[1] == ks.shape[1]:
+            return ks[:, :, None]  # (B, M, K), e.g., 5-step plan `a_o_plan` (including 12x5 where M == K == 5)
+        if a.shape[2] == ks.shape[1]:
+            return ks[:, None, :]  # (B, T, M)
+        raise ValueError(f"Cannot align 3D action shape {tuple(a.shape)} with k_slew shape {tuple(ks.shape)}")
     if a.ndim == 4:
         return ks[:, None, :, None]  # (B, T, M, K)
     raise ValueError(f"Unsupported action rank {a.ndim} for k_slew shape {tuple(ks.shape)}")
 
 
-def sim_action_to_gauge(a_sim: torch.Tensor, gauge: Optional[GaugeAugBatch]) -> torch.Tensor:
+def sim_action_to_gauge(
+    a_sim: torch.Tensor,
+    gauge: Optional[GaugeAugBatch],
+    *,
+    mv_axis: Optional[int] = None,
+) -> torch.Tensor:
     """Convert action(s) in true simulator slew units into gauge `k_slew * mv_slew_nom` units."""
     if gauge is None:
         return a_sim
-    return (a_sim / _align_k_slew(a_sim, gauge.k_slew)).clamp(-1.0, 1.0)
+    return (a_sim / _align_k_slew(a_sim, gauge.k_slew, mv_axis=mv_axis)).clamp(-1.0, 1.0)
 
 
-def gauge_action_to_sim(a_gauge: torch.Tensor, gauge: Optional[GaugeAugBatch]) -> torch.Tensor:
+def gauge_action_to_sim(
+    a_gauge: torch.Tensor,
+    gauge: Optional[GaugeAugBatch],
+    *,
+    mv_axis: Optional[int] = None,
+) -> torch.Tensor:
     """Convert action(s) in gauge `k_slew * mv_slew_nom` units back into true simulator units."""
     if gauge is None:
         return a_gauge
-    return (a_gauge * _align_k_slew(a_gauge, gauge.k_slew)).clamp(-1.0, 1.0)
+    return (a_gauge * _align_k_slew(a_gauge, gauge.k_slew, mv_axis=mv_axis)).clamp(-1.0, 1.0)
 
 
 def scale_sr_targets_for_gauge(

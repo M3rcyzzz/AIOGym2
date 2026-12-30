@@ -175,7 +175,7 @@ class AIOM6PublicController:
                 obs, a_raw, device=self.device, unbatched=unbatched, use_fp64=True
             )
             a_auth = a_raw * write_auth_mask.to(a_raw.dtype)
-            out_action = clipped_req if (obs.get("mv_write_auth") is not None) else a_auth
+            out_action = clipped_req
             # CRITICAL INVARIANCE: clip prev_du_req_box ONLY by physical box bounds [u_lo, u_hi] & write_auth, NEVER by mv_slew_nom!
             du_req_box = clip_delta_box_to_bounds(
                 delta_box_pub, obs, write_auth_mask, device=self.device, dtype=next_tr.prev_u.dtype
@@ -187,7 +187,7 @@ class AIOM6PublicController:
                 obs, a_raw, device=self.device, unbatched=unbatched, use_fp64=True
             )
             a_auth = a_raw * write_auth_mask.to(a_raw.dtype)
-            out_action = clipped_req if (obs.get("mv_write_auth") is not None) else a_auth
+            out_action = clipped_req
             if self.cfg.obs_version == "clean_v2":
                 du_req_box = slew_action_to_box_v2(
                     clipped_req, obs, use_nominal_slew=self.cfg.use_nominal_slew, device=self.device, dtype=next_tr.prev_u.dtype
@@ -202,7 +202,8 @@ class AIOM6PublicController:
     @torch.no_grad()
     def observe_external_step(self, obs: Obs, issued_action: torch.Tensor) -> None:
         unbatched, _, _, out, next_tr = self._prepare_and_step(obs)
-        a_ext = issued_action.to(self.device, torch.float32) if isinstance(issued_action, torch.Tensor) else torch.as_tensor(np.asarray(issued_action), device=self.device, dtype=torch.float32)
+        ext_dt = next_tr.prev_u.dtype
+        a_ext = issued_action.to(self.device, ext_dt) if isinstance(issued_action, torch.Tensor) else torch.as_tensor(np.asarray(issued_action), device=self.device, dtype=ext_dt)
         if unbatched and a_ext.ndim == 1:
             a_ext = a_ext.unsqueeze(0)
         _, clipped_ext = compute_public_write_auth_and_clip(obs, a_ext, device=self.device, unbatched=unbatched, use_fp64=True)
@@ -255,6 +256,33 @@ class _M6ControlV1Bridge:
             return None
         return f if math.isfinite(f) else None
 
+    @staticmethod
+    def _src_ma(spec: Mapping[str, Any], key: str, default_ma: float) -> float:
+        raw = spec.get(key)
+        if isinstance(raw, Mapping) and raw.get("max_age_s") is not None:
+            v = _M6ControlV1Bridge._ff(raw.get("max_age_s"))
+            if v is not None and v > 0.0:
+                return v
+        return float(default_ma)
+
+    @staticmethod
+    def _parse_bool(val: Any) -> Optional[bool]:
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            if val == 1:
+                return True
+            if val == 0:
+                return False
+            return None
+        if isinstance(val, str):
+            s = val.strip().lower()
+            if s in ("true", "1", "yes", "on", "allowed", "enable", "enabled"):
+                return True
+            if s in ("false", "0", "no", "off", "denied", "disable", "disabled"):
+                return False
+        return None
+
     def _step_tick(self, s: ControlV1Session, t_k: datetime, row_k: Sequence[Sequence[float]], live_mvs: Optional[Mapping[str, Mapping[str, Any]]]) -> torch.Tensor:
         snap = s._causal_snapshot(t_k)
         nc_cv, nc, nm = len(s._cv_ids), len(s._cv_ids) + len(s._dv_ids), len(s._mv_ids)
@@ -270,32 +298,68 @@ class _M6ControlV1Bridge:
             ok, age, _ = s._is_good_fresh(rec, t_k, ma)
             return (self._ff(rec.value) if ok else None), max(0.0, float(age))
 
+        cv_ok_all = True
         for i, cid in enumerate(s._cv_ids):
             cs = s.cv_specs[cid]
             ma, rng = float(cs.get("max_age_s", s.default_max_age_s)), (cs.get("range") or [0.0, 100.0])
+            pv_ma = self._src_ma(cs, "pv", ma)
+            tgt_ma = self._src_ma(cs, "target", ma)
             r_lo, r_hi = float(rng[0]), float(rng[1])
-            pv, age = _fresh(f"{cid}.pv", ma)
+            lims = cs.get("limits") or {}
+            c_lim_lo, c_lim_hi = self._ff(lims.get("low")), self._ff(lims.get("high"))
+            for side_key in ("low", "high"):
+                l_rec = snap.get(f"{cid}.limit_{side_key}")
+                if l_rec is not None:
+                    l_ok, _, _ = s._is_good_fresh(l_rec, t_k, ma)
+                    l_val = self._ff(l_rec.value) if l_ok else None
+                    if l_ok and l_val is not None:
+                        if side_key == "low":
+                            c_lim_lo = l_val
+                        else:
+                            c_lim_hi = l_val
+                    else:
+                        cv_ok_all = False
+            if c_lim_lo is not None and c_lim_hi is not None and c_lim_lo >= c_lim_hi - 1e-12:
+                cv_ok_all = False
+            pv, age = _fresh(f"{cid}.pv", pv_ma)
             if pv is not None:
                 cv_val[0, i], cv_known[0, i] = pv, 1.0
+            else:
+                cv_ok_all = False
             cv_age[0, i] = age
             z_spec = cs.get("zone")
             if isinstance(z_spec, Mapping) or snap.get(f"{cid}.zone_low") is not None or snap.get(f"{cid}.zone_high") is not None:
                 cv_zon[0, i] = 1.0
                 zl, zh = (self._ff(z_spec.get("low")), self._ff(z_spec.get("high"))) if isinstance(z_spec, Mapping) else (None, None)
+                zl_rec, zh_rec = snap.get(f"{cid}.zone_low"), snap.get(f"{cid}.zone_high")
                 zl_r, _ = _fresh(f"{cid}.zone_low", ma)
                 zh_r, _ = _fresh(f"{cid}.zone_high", ma)
-                lo_f = zl_r if zl_r is not None else (zl if zl is not None else r_lo)
-                hi_f = zh_r if zh_r is not None else (zh if zh is not None else r_hi)
+                if (zl_rec is not None and zl_r is None) or (zh_rec is not None and zh_r is None):
+                    cv_ok_all = False
+                lo_f = zl_r if zl_r is not None else (zl if zl is not None else (c_lim_lo if c_lim_lo is not None else r_lo))
+                hi_f = zh_r if zh_r is not None else (zh if zh is not None else (c_lim_hi if c_lim_hi is not None else r_hi))
+                if lo_f > hi_f + 1e-9 or (c_lim_lo is not None and lo_f < c_lim_lo - 1e-9) or (c_lim_hi is not None and hi_f > c_lim_hi + 1e-9):
+                    cv_ok_all = False
                 ref_v = 0.5 * (lo_f + hi_f)
                 tol_def = max(1e-6, 0.05 * max(1e-6, abs(hi_f - lo_f)))
             else:
                 cv_trk[0, i] = 1.0
-                lims = cs.get("limits") or {}
-                lo_c, hi_c = self._ff(lims.get("low")), self._ff(lims.get("high"))
-                lo_f, hi_f = (lo_c if lo_c is not None else r_lo), (hi_c if hi_c is not None else r_hi)
-                tv_r, _ = _fresh(f"{cid}.target", ma)
+                lo_f = c_lim_lo if c_lim_lo is not None else r_lo
+                hi_f = c_lim_hi if c_lim_hi is not None else r_hi
+                tgt_rec = snap.get(f"{cid}.target")
+                tv_r, _ = _fresh(f"{cid}.target", tgt_ma)
                 tv_s = self._ff(cs.get("target"))
-                ref_v = tv_r if tv_r is not None else (tv_s if tv_s is not None else 0.5 * (lo_f + hi_f))
+                if tgt_rec is not None:
+                    if tv_r is None:
+                        cv_ok_all = False
+                    ref_v = tv_r if tv_r is not None else (tv_s if tv_s is not None else 0.5 * (lo_f + hi_f))
+                elif tv_s is not None:
+                    ref_v = tv_s
+                else:
+                    cv_ok_all = False
+                    ref_v = 0.5 * (lo_f + hi_f)
+                if (c_lim_lo is not None and ref_v < c_lim_lo - 1e-9) or (c_lim_hi is not None and ref_v > c_lim_hi + 1e-9):
+                    cv_ok_all = False
                 tol_def = max(1e-6, 0.05 * max(1e-6, r_hi - r_lo))
             tol_c = self._ff(cs.get("tolerance"))
             tol_v = tol_c if (tol_c is not None and tol_c > 0.0) else tol_def
@@ -305,10 +369,11 @@ class _M6ControlV1Bridge:
         for off, did in enumerate(s._dv_ids):
             idx, ds = nc_cv + off, s.dv_specs[did]
             ma, rng = float(ds.get("max_age_s", s.default_max_age_s)), (ds.get("range") or [0.0, 100.0])
+            dv_ma = self._src_ma(ds, "pv", ma)
             r_lo, r_hi = float(rng[0]), float(rng[1])
             half = max(1e-9, 0.5 * (r_hi - r_lo))
             cv_dv[0, idx], cv_lo[0, idx], cv_hi[0, idx], cv_tgt[0, idx], cv_band[0, idx], cv_tol[0, idx], cv_prio[0, idx] = 1.0, r_lo, r_hi, 0.5 * (r_lo + r_hi), half, 0.02 * half, 0.0
-            dv, age = _fresh(f"{did}.pv", ma)
+            dv, age = _fresh(f"{did}.pv", dv_ma)
             if dv is not None:
                 cv_val[0, idx], cv_known[0, idx], cv_age[0, idx] = dv, 1.0, age
 
@@ -331,11 +396,86 @@ class _M6ControlV1Bridge:
                 mv_win_open[0, j] = 1.0 if bool(st.get("write_window_open", True)) else 0.0
             else:
                 ma, lims = float(ms.get("max_age_s", s.default_max_age_s)), (ms.get("limits") or {})
+                app_ma = self._src_ma(ms, "applied", ma)
+                act_ma = self._src_ma(ms, "actual", ma)
+                wa_ma = self._src_ma(ms, "write_allowed", ma)
                 lo_v = float(lims["low"]) if lims.get("low") is not None else float(rng[0])
                 hi_v = float(lims["high"]) if lims.get("high") is not None else float(rng[1])
-                fv_app, _ = _fresh(f"{mid}.applied", ma)
+                mv_lim_ok = True
+                for side_key in ("low", "high"):
+                    ml_rec = snap.get(f"{mid}.limit_{side_key}")
+                    if ml_rec is not None:
+                        ml_ok, _, _ = s._is_good_fresh(ml_rec, t_k, ma)
+                        ml_val = self._ff(ml_rec.value) if ml_ok else None
+                        if ml_ok and ml_val is not None:
+                            if side_key == "low":
+                                lo_v = ml_val
+                            else:
+                                hi_v = ml_val
+                        else:
+                            mv_lim_ok = False
+                fv_app, _ = _fresh(f"{mid}.applied", app_ma)
                 base_v, has_base, conf_ok = (fv_app if fv_app is not None else 0.0), (fv_app is not None), (float(rm[7]) > 0.5)
-                act_v = _fresh(f"{mid}.actual", ma)[0] if bool(pcap["gap_subtractable"]) else None
+                act_v = None
+                if bool(pcap["gap_subtractable"]):
+                    src_kind = str(pcap.get("actual_source", ""))
+                    cand_sigs: list[tuple[str, float]] = []
+                    if src_kind == "inner_loop_pv":
+                        cand_sigs.append((f"{mid}.inner_pv", act_ma))
+                        if pcap.get("inner_pv_signal"):
+                            ips = str(pcap["inner_pv_signal"])
+                            cand_sigs.append((ips, act_ma))
+                            if "." not in ips:
+                                cand_sigs.append((f"{ips}.pv", act_ma))
+                        cand_sigs.append((f"{mid}.actual", act_ma))
+                    elif src_kind == "setpoint_channel_readback":
+                        sp_ma = self._src_ma(ms, "sp_readback", act_ma)
+                        cand_sigs.append((f"{mid}.sp_readback", sp_ma))
+                        if pcap.get("sp_readback_signal"):
+                            sps = str(pcap["sp_readback_signal"])
+                            cand_sigs.append((sps, sp_ma))
+                            if "." not in sps:
+                                cand_sigs.append((f"{sps}.pv", sp_ma))
+                        cand_sigs.append((f"{mid}.actual", sp_ma))
+                    elif src_kind == "valve_position":
+                        cand_sigs.append((f"{mid}.valve_position", act_ma))
+                        cand_sigs.append((f"{mid}.actual", act_ma))
+                    else:
+                        cand_sigs.append((f"{mid}.actual", act_ma))
+                    for sig_k, sig_ma in cand_sigs:
+                        if snap.get(sig_k) is not None:
+                            act_v = _fresh(sig_k, sig_ma)[0]
+                            break
+                ww_rec = snap.get(f"{mid}.write_window_open")
+                win_open = True
+                if ww_rec is not None:
+                    ww_ok, _, _ = s._is_good_fresh(ww_rec, t_k, wa_ma)
+                    if ww_ok:
+                        parsed_ww = self._parse_bool(ww_rec.value)
+                        if parsed_ww is False or (parsed_ww is None and s.decision_mode == "advisory"):
+                            win_open = False
+                    elif s.decision_mode == "advisory":
+                        win_open = False
+                in_flight_busy = False
+                ack_ok = conf_ok
+                if ms.get("in_flight_policy") is not None or ms.get("ack_timeout_s") is not None:
+                    ifp_m = str(ms.get("in_flight_policy") or "ordered_pipelined")
+                    delay_ticks_m = int(ms.get("delay_ticks", 0) or 0)
+                    ack_to_s = (
+                        float(ms["ack_timeout_s"])
+                        if ms.get("ack_timeout_s") is not None
+                        else float(delay_ticks_m + 1) * s.period_s
+                    )
+                    rs = s._evaluate_mv_request_state(mid, t_k, in_flight_policy=ifp_m, ack_timeout_s=ack_to_s)
+                    if s.request_state_unify_dispatch:
+                        in_flight_busy = bool(rs["single_in_flight_blocked"])
+                        ack_ok = (not rs["is_unconfirmed"]) and (not rs["pending_timed_out"]) and bool(rs["last_settled_ok"])
+                mv_w_auth[0, j] = (
+                    1.0
+                    if (cv_ok_all and mv_lim_ok and has_base and (float(rm[8]) > 0.5) and ack_ok and (not in_flight_busy))
+                    else 0.0
+                )
+                mv_win_open[0, j] = 1.0 if win_open else 0.0
             if bool(pcap["gap_subtractable"]) and act_v is not None and has_base:
                 ach_v, ach_ok_f = float(act_v) * float(pcap["actual_to_cmd_scale"]), 1.0
             else:
@@ -345,12 +485,24 @@ class _M6ControlV1Bridge:
             mv_ach[0, j], mv_ach_ok[0, j], mv_sat[0, j], mv_conf[0, j] = ach_v, ach_ok_f, (float(rm[6]) if ach_ok_f > 0.5 else 0.0), (1.0 if conf_ok else 0.0)
 
         pair_sign = s._causal_prior(t_k).to(dev, f64).unsqueeze(0)[..., 1]
+        pairing = (pair_sign.abs() > 0.5).to(f64)
+        cv_idx = {cid: i for i, cid in enumerate(s._cv_ids)}
+        mv_idx = {mid: j for j, mid in enumerate(s._mv_ids)}
+        for lk in s.links_raw:
+            known_raw = lk.get("known_at")
+            if known_raw is not None and parse_iso8601(known_raw) > t_k:
+                continue
+            f_id, t_id = str(lk.get("from", "")), str(lk.get("to", ""))
+            if f_id not in mv_idx or t_id not in cv_idx:
+                continue
+            ci, mj = cv_idx[t_id], mv_idx[f_id]
+            pairing[0, ci, mj] = 0.0 if (lk.get("connected", True) is False) else 1.0
         obs_dict = {
             "cv_value": cv_val, "cv_target": cv_tgt, "cv_lo": cv_lo, "cv_hi": cv_hi, "cv_band": cv_band, "cv_tol": cv_tol,
             "cv_mask": o_cv(), "cv_is_tracked": cv_trk, "cv_is_zone": cv_zon, "cv_is_dv": cv_dv, "cv_known": cv_known,
             "cv_age": cv_age, "cv_priority": cv_prio, "mv_pos": mv_pos, "mv_lo": mv_lo, "mv_hi": mv_hi, "mv_slew": mv_slew,
             "mv_slew_nom": mv_slew_nom, "mv_mask": torch.ones((1, nm), device=dev, dtype=f64), "mv_achieved": mv_ach,
-            "mv_ach_known": mv_ach_ok, "mv_sat": mv_sat, "mv_confirmed": mv_conf, "pairing": (pair_sign.abs() > 0.5).to(f64),
+            "mv_ach_known": mv_ach_ok, "mv_sat": mv_sat, "mv_confirmed": mv_conf, "pairing": pairing,
             "pair_sign": pair_sign, "gain_sign": z_mv(), "dt": torch.tensor([s.period_s], device=dev, dtype=f64),
         }
         if self.policy.cfg.obs_version == "clean_v2":
@@ -360,11 +512,13 @@ class _M6ControlV1Bridge:
         w_mv_f = (mv_hi - mv_lo).clamp_min(0.0)
         du_req_box = torch.where(w_mv_f > 1e-9, (mv_req * mv_slew_nom) / w_mv_f.clamp_min(1e-9), torch.zeros_like(w_mv_f))
         if self._obs_tracker is not None:
-            tr_in = (
-                self._obs_tracker.with_prev_act(mv_req, prev_du_req_box=du_req_box)
-                if (self.policy.cfg.obs_version == "clean_v2" or self.policy.cfg.action_space == "box_v2")
-                else self._obs_tracker.with_prev_act(mv_req)
-            )
+            if self.policy.cfg.action_space == "box_v2":
+                # Preserve `du_next` from the prior tick (box-bound clipped ONLY, never max_step-clamped!).
+                tr_in = self._obs_tracker.with_prev_act(mv_req)
+            elif self.policy.cfg.obs_version == "clean_v2":
+                tr_in = self._obs_tracker.with_prev_act(mv_req, prev_du_req_box=du_req_box)
+            else:
+                tr_in = self._obs_tracker.with_prev_act(mv_req)
         else:
             tr_in = None
         cv_f, mv_f, prior, cm, mm, s_sign, dual_mv, next_tr = extract_m6_step_features(
@@ -426,8 +580,11 @@ class _M6ControlV1Bridge:
                 raw_d = float(a_vec[j].item()) * max(0.0, hi_v - lo_v)
             else:
                 nom = float(s._mv_channels[mid].step)
-                eff = min(nom, max(0.0, float(st["high"]) - float(st["low"]))) if (st["low"] is not None and st["high"] is not None) else nom
-                raw_d = float(a_vec[j].item()) * eff
+                if self.policy.cfg.use_nominal_slew:
+                    raw_d = float(a_vec[j].item()) * nom
+                else:
+                    eff = min(nom, max(0.0, float(st["high"]) - float(st["low"]))) if (st["low"] is not None and st["high"] is not None) else nom
+                    raw_d = float(a_vec[j].item()) * eff
             up, dn = float(st["up_avail"]), float(st["down_avail"])
             moves.append((min(1.0, raw_d / up) if up > 1e-12 else 0.0) if raw_d > 0.0 else ((max(-1.0, raw_d / dn) if dn > 1e-12 else 0.0) if raw_d < 0.0 else 0.0))
         return moves
