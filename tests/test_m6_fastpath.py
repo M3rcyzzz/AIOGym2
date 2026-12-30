@@ -495,7 +495,10 @@ def test_b4_zero_sync_aux_and_sel_bce_and_phase1_update_parity(tmp_path: Path) -
     # Compute reference metrics on identical initial weights before stepping
     pol_ref = copy.deepcopy(tr_aux.policy).train()
     aux_ref = copy.deepcopy(tr_aux.aux_heads).train()  # type: ignore[arg-type]
-    am_denom = traj_full_am["action_mask"].float().sum().clamp_min(1.0)
+    am_denom = (
+        traj_full_am["action_mask"].float()
+        * torch.where(traj_full_am["oracle_a_can"].abs() < 0.02, float(tcfg_aux.phase1_quiet_weight), 1.0)
+    ).sum().clamp_min(1.0)
     ref_pi = ref_aux = ref_sel = 0.0
     ref_sgn_l, ref_bg_l = [], []
     for b0 in (0, 2):

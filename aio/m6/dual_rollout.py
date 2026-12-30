@@ -44,6 +44,7 @@ def compute_dual_outcomes_and_weights(
     dagger_delta_min: float = 0.05,
     eps_j: float = 0.05,
     use_omni: bool = True,
+    dagger_eligible: Optional[torch.Tensor] = None,
 ) -> DualRolloutSelection:
     """Compute scale-invariant bounded relative regret & 4-regime outcome-verified row weights."""
     if costs_stu.ndim != 2 or costs_tea.shape != costs_stu.shape:
@@ -59,6 +60,12 @@ def compute_dual_outcomes_and_weights(
         raise ValueError(f"Invalid dual hyperparameters: self_anchor={self_anchor}, dagger_mult={dagger_mult}, eps_j={eps_j}")
 
     dev = costs_stu.device
+    if dagger_eligible is not None:
+        if dagger_eligible.shape != (b_dual,):
+            raise ValueError(f"Expected dagger_eligible shape ({b_dual},), got {tuple(dagger_eligible.shape)}")
+        dag_elig = dagger_eligible.to(device=dev, dtype=torch.bool)
+    else:
+        dag_elig = torch.ones(b_dual, device=dev, dtype=torch.bool)
     if costs_stu.shape[1] > 0:
         j_stu = costs_stu.float().mean(dim=1)
         j_tea = costs_tea.float().mean(dim=1)
@@ -80,7 +87,7 @@ def compute_dual_outcomes_and_weights(
     both_trip_u = (~tea_safe) & (~stu_safe)
 
     w_tea_win = w_lo + (w_hi - w_lo) * delta_rel.clamp_min(0.0)
-    dag_u = tea_win_u & bool(use_omni) & (delta_rel > d_min) & (d_mul > 0.0)
+    dag_u = tea_win_u & bool(use_omni) & dag_elig & (delta_rel > d_min) & (d_mul > 0.0)
 
     keep_s = stu_win_u | both_trip_u | dag_u
     keep_t = tea_win_u | tie_u
