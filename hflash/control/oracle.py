@@ -17,7 +17,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
-from typing import Any, Literal, Optional, Sequence
+from typing import Any, Callable, Literal, Optional, Sequence
 
 import torch
 
@@ -1297,13 +1297,216 @@ class OracleNMPC:
         return a_can
 
 
-def compute_batch_sha256(batches: Sequence[ProcessBatch]) -> str:
+BATCH_DIGEST_V2: str = "hflash-batch-v2"
+BATCH_DIGEST_V3: str = "hflash-batch-v3"
+
+_WIRING_TENSOR_FIELDS: tuple[str, ...] = (
+    "ack_timeout_ticks",
+    "active_point_id",
+    "anti_windup",
+    "certified_gain_sign",
+    "delay_ticks",
+    "expose_role_to_policy",
+    "fallback_id",
+    "has_initial_sp",
+    "has_sp_hi",
+    "has_sp_lo",
+    "in_flight_policy_id",
+    "initial_local_manual",
+    "initial_remote_auth",
+    "initial_sp",
+    "inner_pv_idx",
+    "kp",
+    "linked_group_id",
+    "period_ticks",
+    "prior_provenance_id",
+    "readback_source_id",
+    "role_id",
+    "sp_hi",
+    "sp_lo",
+    "ti",
+    "write_offset",
+    "write_point_prior_known",
+    "write_scale",
+    "write_tag_id",
+    "zero_delta_policy_id",
+)
+
+
+def _canonicalize_meta_float(val: float, decimals: Optional[int]) -> float:
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"Non-finite float value in wiring metadata: {val!r}")
+    if decimals is not None:
+        fval = round(fval, int(decimals))
+    return 0.0 if fval == 0.0 else fval
+
+
+def _hash_wiring_spec(
+    add: Callable[[str, Any], None],
+    wiring_spec: Any,
+    *,
+    prefix: str = "wiring",
+    float_round_decimals: Optional[int] = None,
+) -> None:
+    """Canonical serializer/hasher covering ALL `CompiledWiring` fields affecting execution or public obs.
+
+    Covers every compiled tensor field (including `in_flight_policy_id`, `zero_delta_policy_id`,
+    `ack_timeout_ticks`, `role_id`, `inner_pv_idx`, `kp`, `ti`, `anti_windup`, `period_ticks`,
+    `delay_ticks`, `readback_source_id`, `fallback_id`, `expose_role_to_policy`,
+    `initial_remote_auth`, `initial_local_manual`, `has_initial_sp`/`initial_sp`,
+    `has_sp_lo`/`sp_lo`, `has_sp_hi`/`sp_hi`, `write_offset`, `write_scale`, `write_tag_id`,
+    `active_point_id`, `linked_group_id`, `prior_provenance_id`, `write_point_prior_known`,
+    `certified_gain_sign`), per-unit public metadata (`physical_device_ids`, `write_tags`,
+    `write_units`, `linked_group_names`, `port_capabilities`, `point_table`), `auth_schedule`,
+    and `readback_spec` (including `ring_depth`, `mode`, `delay_ticks`, `stale_period_ticks`).
+    """
+    if wiring_spec is None:
+        add(f"{prefix}.present", False)
+        return
+
+    add(f"{prefix}.present", True)
+    for fname in _WIRING_TENSOR_FIELDS:
+        add(f"{prefix}.{fname}", getattr(wiring_spec, fname))
+
+    add(
+        f"{prefix}.physical_device_ids",
+        [[str(x) for x in row] for row in wiring_spec.physical_device_ids],
+    )
+    add(
+        f"{prefix}.write_tags",
+        [[str(x) for x in row] for row in wiring_spec.write_tags],
+    )
+    add(
+        f"{prefix}.write_units",
+        [[str(x) for x in row] for row in wiring_spec.write_units],
+    )
+    add(
+        f"{prefix}.linked_group_names",
+        [[None if x is None else str(x) for x in row] for row in wiring_spec.linked_group_names],
+    )
+    add(
+        f"{prefix}.port_capabilities",
+        [
+            [
+                {
+                    "port_idx": int(cap.port_idx),
+                    "port_name": str(cap.port_name),
+                    "physical_device_id": str(cap.physical_device_id),
+                    "unit": str(cap.unit),
+                    "has_builtin_regulator": bool(cap.has_builtin_regulator),
+                    "builtin_regulator_kind": str(cap.builtin_regulator_kind),
+                    "eligible_inner_pvs": [int(x) for x in cap.eligible_inner_pvs],
+                    "active": bool(cap.active),
+                    "unit_idx": int(cap.unit_idx),
+                    "has_write_auth": bool(cap.has_write_auth),
+                    "device_capability": str(cap.device_capability),
+                    "inner_loop_impl": str(cap.inner_loop_impl),
+                }
+                for cap in row
+            ]
+            for row in wiring_spec.port_capabilities
+        ],
+    )
+
+    pt_raw = wiring_spec.point_table.to_dict()
+    pt_canonical = {
+        "schema_version": str(pt_raw["schema_version"]),
+        "units": [
+            [
+                {
+                    **entry,
+                    "write_scale": _canonicalize_meta_float(entry["write_scale"], float_round_decimals),
+                    "write_offset": _canonicalize_meta_float(entry["write_offset"], float_round_decimals),
+                }
+                for entry in unit_entries
+            ]
+            for unit_entries in pt_raw["units"]
+        ],
+    }
+    add(f"{prefix}.point_table", pt_canonical)
+
+    auth_sched = getattr(wiring_spec, "auth_schedule", None)
+    if auth_sched is not None:
+        add(f"{prefix}.auth_schedule.present", True)
+        for aname in ("active", "kind", "k0", "dur"):
+            add(f"{prefix}.auth_schedule.{aname}", getattr(auth_sched, aname))
+    else:
+        add(f"{prefix}.auth_schedule.present", False)
+
+    rb_spec = getattr(wiring_spec, "readback_spec", None)
+    if rb_spec is not None:
+        add(f"{prefix}.readback_spec.present", True)
+        add(f"{prefix}.readback_spec.ring_depth", int(rb_spec.ring_depth))
+        for rname in ("mode", "delay_ticks", "stale_period_ticks"):
+            add(f"{prefix}.readback_spec.{rname}", getattr(rb_spec, rname))
+    else:
+        add(f"{prefix}.readback_spec.present", False)
+
+
+def batch_digest_version(
+    batches: Sequence[ProcessBatch],
+    *,
+    include_wiring: Optional[bool] = None,
+    version: str = "auto",
+) -> str:
+    """Resolve the canonical HFlash batch digest version tag (`hflash-batch-v2` or `hflash-batch-v3`).
+
+    - Unwired batches default to `hflash-batch-v2` (100% bit-exact legacy compatibility).
+    - Wired batches (`any(b.wiring_spec is not None for b in batches)`) default to
+      `hflash-batch-v3`, which hashes ALL `CompiledWiring` execution & public-observation fields.
+    - Pass `version="v2"` (or `include_wiring=False`) explicitly for read-only verification of
+      legacy locked reference files generated before wiring-complete digests.
+    """
+    ver_norm = str(version).strip().lower()
+    if ver_norm not in ("auto", "v2", "v3", BATCH_DIGEST_V2, BATCH_DIGEST_V3):
+        raise ValueError(
+            f"Unsupported batch digest version={version!r}; "
+            f"expected 'auto', 'v2', 'v3', {BATCH_DIGEST_V2!r}, or {BATCH_DIGEST_V3!r}"
+        )
+    if include_wiring is not None and not isinstance(include_wiring, bool):
+        raise TypeError(f"include_wiring must be None or bool, got {type(include_wiring).__name__}")
+
+    if ver_norm in ("v2", BATCH_DIGEST_V2):
+        if include_wiring is True:
+            raise ValueError("Conflicting arguments: version='v2' cannot be combined with include_wiring=True")
+        return BATCH_DIGEST_V2
+    if ver_norm in ("v3", BATCH_DIGEST_V3):
+        if include_wiring is False:
+            raise ValueError("Conflicting arguments: version='v3' cannot be combined with include_wiring=False")
+        return BATCH_DIGEST_V3
+
+    # version == "auto"
+    if include_wiring is False:
+        return BATCH_DIGEST_V2
+    if include_wiring is True:
+        return BATCH_DIGEST_V3
+    has_wiring = any(b.wiring_spec is not None for b in batches)
+    return BATCH_DIGEST_V3 if has_wiring else BATCH_DIGEST_V2
+
+
+def compute_batch_sha256(
+    batches: Sequence[ProcessBatch],
+    *,
+    include_wiring: Optional[bool] = None,
+    version: str = "auto",
+) -> str:
     """Digest the scored inputs, independent of storage format and tensor device.
 
     The paired and unpaired conditions deliberately share the same plant and
     disturbance references. The caller checks the requested observation mode.
+
+    Version semantics:
+      - Unwired batches (`all(b.wiring_spec is None)`) under `version="auto"` produce the
+        bit-exact legacy `hflash-batch-v2` digest.
+      - Wired batches (`any(b.wiring_spec is not None)`) under `version="auto"` produce the
+        wiring-complete `hflash-batch-v3` digest covering confirmation/in-flight policy,
+        auth events, zero-delta semantics, readback spec, and all compiled wiring tensors/metadata.
+      - Legacy locked reference files can be verified read-only via `version="v2"` (or
+        `include_wiring=False`).
     """
-    h = hashlib.sha256(b"hflash-batch-v2")
+    digest_ver = batch_digest_version(batches, include_wiring=include_wiring, version=version)
+    h = hashlib.sha256(digest_ver.encode("ascii"))
 
     def add(name: str, value: Any) -> None:
         if isinstance(value, torch.Tensor):
@@ -1347,7 +1550,14 @@ def compute_batch_sha256(batches: Sequence[ProcessBatch]) -> str:
                 add(name, getattr(g.m, name))
             for name in ("idx", "ar", "din", "chan", "wbase", "wscale", "rlo", "rspan", "orow", "P", "x0"):
                 add(name, getattr(g, name))
+        if digest_ver == BATCH_DIGEST_V3:
+            _hash_wiring_spec(add, b.wiring_spec, prefix="wiring")
     return h.hexdigest()
+
+
+def compute_wired_batch_sha256(batches: Sequence[ProcessBatch]) -> str:
+    """Explicit wiring-complete HFlash batch digest (`hflash-batch-v3`)."""
+    return compute_batch_sha256(batches, version=BATCH_DIGEST_V3)
 
 
 @torch.no_grad()
@@ -1560,8 +1770,9 @@ def compute_frozen_oracle_anchor(
         valid_isp = [r.in_spec_pct for _, r in candidates if r.in_spec_pct is not None]
         oracle_in_spec_pct = float(max(valid_isp)) if valid_isp else None
 
-    # Deterministic full-content fingerprint of the anchor batch schedules, constants, faults, perms & mech groups
-    batch_sha256 = compute_batch_sha256(batches)
+    # Deterministic full-content fingerprint of the anchor batch schedules, constants, faults, perms, mech groups & wiring
+    digest_ver = batch_digest_version(batches)
+    batch_sha256 = compute_batch_sha256(batches, version=digest_ver)
     missing_audits = [cname for cname, res_c in candidates if getattr(res_c, "solver_audit", None) is None]
     solver_audits: dict[str, Any] = {
         cname: res_c.solver_audit for cname, res_c in candidates if getattr(res_c, "solver_audit", None) is not None
@@ -1608,7 +1819,7 @@ def compute_frozen_oracle_anchor(
         "frozen": True,
         "suite": suite_name,
         "batch_sha256": batch_sha256,
-        "batch_digest": "hflash-batch-v2",
+        "batch_digest": digest_ver,
         "n_units": int(batches[0].n),
         "n_windows": len(batches),
         "steps": n_steps,

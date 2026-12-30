@@ -14,8 +14,33 @@ from hflash.protocol.obs import DEFAULT_OBS_VERSION, Obs, build_obs, get_obs_pro
 
 
 @torch.no_grad()
-def reset(batch: ProcessBatch, *, calm: bool = False) -> SimState:
-    """Create initial `SimState` at decision 0 using stateless PRNG (strictly reproducible)."""
+def reset(
+    batch: ProcessBatch,
+    *,
+    calm: bool = False,
+    cold_start_prev_u: Literal["equilibrium", "current"] = "equilibrium",
+) -> SimState:
+    """Create initial `SimState` at decision 0 using stateless PRNG (strictly reproducible).
+
+    Args:
+        batch: Process batch to initialize.
+        calm: If True, initialize measured `y` noise-free (`y = yt`).
+        cold_start_prev_u: Semantics for tick-0 `prev_u` (published as `mv_prev_pos`):
+            - ``"equilibrium"`` (default, legacy H5 / Bench v2 bit-exact): initializes
+              ``prev_u = (batch.start["un"] * batch.c["mvm"]).clone()``, the pre-perturbation
+              steady-state command from `prior.build`. Preserves bit-exact locked benchmark
+              scores, though on displaced cold starts ``mv_pos - mv_prev_pos`` reflects the
+              initial synthetic displacement (which can exceed 1x nominal slew) and exposes
+              ``batch.start["un"]`` at ``k = 0``.
+            - ``"current"``: initializes ``prev_u = (batch.start["u"] * batch.c["mvm"]).clone()``
+              so at ``k = 0`` ``mv_prev_pos == mv_pos`` (zero synthetic pre-handover jump, 0 MVs
+              exceeding 1x nominal slew, and zero steady-state ``batch.start["un"]`` leakage into
+              tick-0 public obs). For ``k >= 1``, ``prev_u`` reflects actual executed transitions.
+    """
+    if cold_start_prev_u not in ("equilibrium", "current"):
+        raise ValueError(
+            f"Unsupported cold_start_prev_u={cold_start_prev_u!r}; expected 'equilibrium' or 'current'"
+        )
     ncv, nmv, nd, nq, ndq, nu = batch.dims
     c, s, n, dev, f, dmax = batch.c, batch.start, batch.n, batch.device, batch.dtype, batch.dmax
     s0 = torch.full((n,), batch.s0, dtype=torch.long, device=dev)
@@ -44,9 +69,10 @@ def reset(batch: ProcessBatch, *, calm: bool = False) -> SimState:
     mx0 = s["mx"] if "mx" in s else torch.zeros(n, 1, dtype=f, device=dev)
     alo0, ahi0 = batch.allowance_from_task(s0, t0, 0)
 
+    prev_u_src = s["un"] if cold_start_prev_u == "equilibrium" else s["u"]
     st = SimState(
         u=s["u"].clone(),
-        prev_u=(s["un"] * c["mvm"]).clone(),
+        prev_u=(prev_u_src * c["mvm"]).clone(),
         ua=s["un"].clone(),
         xv=s["un"].clone(),
         prev_xv=s["un"].clone(),
@@ -96,15 +122,25 @@ def reset(batch: ProcessBatch, *, calm: bool = False) -> SimState:
 
 
 @torch.no_grad()
-def resume(batch: ProcessBatch, state: SimState, *, calm: bool = False) -> SimState:
+def resume(
+    batch: ProcessBatch,
+    state: SimState,
+    *,
+    calm: bool = False,
+    cold_start_prev_u: Literal["equilibrium", "current"] = "equilibrium",
+) -> SimState:
     """Carry a previous window's ending state into a continuation `ProcessBatch`.
 
-    Cleanly resets any episode that previously failed or tripped.
+    Cleanly resets any episode that previously failed or tripped (forwarding `cold_start_prev_u`).
     """
+    if cold_start_prev_u not in ("equilibrium", "current"):
+        raise ValueError(
+            f"Unsupported cold_start_prev_u={cold_start_prev_u!r}; expected 'equilibrium' or 'current'"
+        )
     st = state.clone()
     f = st.fail | st.tripped
     if bool(f.any()):
-        rest = reset(batch, calm=calm)
+        rest = reset(batch, calm=calm, cold_start_prev_u=cold_start_prev_u)
         merged = {}
         for fld in fields(st):
             field_name = fld.name
@@ -333,6 +369,17 @@ def observe(
     `cv_lo_active`/`cv_hi_active`, `'v3'` 34 keys adding fixed actuator-feedback and
     limit-conflict slots with explicit validity masks) so observation schema never varies
     across peers, resets, permutations, or constraint-activation ticks (#520).
+
+    Work-order target semantics (#727):
+      - `cv_target` always publishes the literal work-order setpoint `state.target`
+        together with `cv_is_tracked` (`c["trk"]`) and `cv_priority` (`t["cvw"]`).
+      - Hidden resting economic-push rows (`c["rst"] > 0`) are graded in the official
+        H5 physical loss `J` (`StepOut.erc`) against their delayed feasible steady-state
+        reference `state.rhist` rather than literal `cv_target`. Neither `c["rst"]` nor
+        `state.rhist`/`rtgt` is ever exposed in `Obs` (preserving zero-leakage conformance
+        Gates 3 & 7); external auditors evaluating public-only APCs can inspect both metrics
+        side by side via `hflash.bench.audit.compute_public_work_order_audit` or
+        `RolloutResult.work_order_audit`.
     """
     profile = get_obs_profile(obs_version)
     c = batch.c
@@ -501,6 +548,10 @@ def observe(
             torch.where(wp_known, cert_sgn, torch.zeros_like(gain_sign_pub)),
             gain_sign_pub,
         )
+    # Publish literal work-order `state.target` (`cv_target`) alongside `trk`/`cvw`.
+    # Resting economic-push rows (`c["rst"] > 0`) are intentionally NOT disclosed here so
+    # controllers receive zero hidden steady-state (`rhist`/`rtgt`) leakage (#727); see
+    # `linear_kernel.step_linear` and `hflash.bench.audit.compute_public_work_order_audit`.
     obs = build_obs(
         y=state.y,
         prev_y=state.prev_y,

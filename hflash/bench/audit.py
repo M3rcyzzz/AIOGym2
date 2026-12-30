@@ -20,7 +20,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Literal, Optional, Sequence
 
 import numpy as np
 import torch
@@ -39,13 +39,14 @@ from hflash.bench.runner import PublicRunner
 from hflash.bench.scale import BENCH_VERSION, FrozenScale, compute_tau_floor
 from hflash.control.baselines import StaticMPC
 from hflash.control.dmc import step_responses
-from hflash.core.linear_kernel import valve_flow
+from hflash.core.linear_kernel import HUBER, huber, valve_flow
 from hflash.core.step import observe, reset, step
 from hflash.core.types import (
     L_FAIL,
     MechGroupRuntime,
     ProcessBatch,
     SimState,
+    StepOut,
     flatten_fields,
     pack_layout,
 )
@@ -651,20 +652,27 @@ def audit_ref_identity(
     steps: Optional[int] = None,
     unpaired: bool = False,
 ) -> GateResult:
-    """Match the reference table to the actual rollout, including reduced diagnostic runs."""
-    from hflash.control.oracle import compute_batch_sha256
+    """Match the reference table to the actual rollout, including reduced diagnostic runs.
 
-    expected = {
+    Supports both legacy `hflash-batch-v2` (read-only verification of archived refs) and
+    wiring-complete `hflash-batch-v3` digests (#726).
+    """
+    from hflash.control.oracle import BATCH_DIGEST_V2, BATCH_DIGEST_V3, compute_batch_sha256
+
+    ref_digest = str(refs.get("batch_digest", BATCH_DIGEST_V2))
+    supported_digests = (BATCH_DIGEST_V2, BATCH_DIGEST_V3)
+    expected: dict[str, Any] = {
         "version": BENCH_VERSION,
         "suite": suite,
         "n_units": batches[0].n,
         "n_windows": len(batches),
-        "batch_sha256": compute_batch_sha256(batches),
     }
+    if ref_digest in supported_digests:
+        expected["batch_sha256"] = compute_batch_sha256(batches, version=ref_digest)
     if steps is not None:
         expected["steps"] = steps
     bad = [k for k, v in expected.items() if refs.get(k) != v]
-    if refs.get("batch_digest", "hflash-batch-v2") != "hflash-batch-v2":
+    if ref_digest not in supported_digests:
         bad.append("batch_digest")
     if not unpaired and suite != "unpaired-12x5" and any(b.meta.get("unpaired", False) for b in batches):
         bad.append("unpaired")
@@ -673,8 +681,360 @@ def audit_ref_identity(
     for k in ("hold_losses", "oracle_losses", "hold_failed", "hold_tripped"):
         if not isinstance(refs.get(k), list) or len(refs[k]) != batches[0].n:
             bad.append(k)
-    detail = "Missing or mismatched: " + ", ".join(bad) if bad else "Matched frozen batch"
+    detail = "Missing or mismatched: " + ", ".join(bad) if bad else f"Matched frozen batch ({ref_digest})"
     return GateResult("refs_identity", not bad, detail)
+
+
+class PublicWorkOrderAuditAccumulator:
+    """Streaming zero-leakage auditor separating reachable-reference (`StepOut.erc` / H5 `J`)
+    from literal public work-order tracking error (`(yt - obs["cv_target"]) / band * trk`) (#727).
+
+    Runs strictly on the evaluator side (never passed to controllers and never exposed in
+    `observe()`) so external auditors evaluating public-only APCs have exact accounting of
+    both metrics and resting-row (`rst`) sign-opposition without leaking hidden steady-state
+    solutions (`rhist`/`rtgt`/`rst`).
+    """
+
+    def __init__(
+        self,
+        n: int,
+        ncv: int,
+        *,
+        device: torch.device,
+        n_tracked_rows: int,
+        n_rst_rows: int,
+        diff_tol: float = 1e-3,
+        flat_min_k: int = 130,
+    ) -> None:
+        self.n = int(n)
+        self.ncv = int(ncv)
+        self.device = device
+        self.n_tracked_rows = int(n_tracked_rows)
+        self.n_rst_rows = int(n_rst_rows)
+        self.diff_tol = float(diff_tol)
+        self.flat_min_k = int(flat_min_k)
+
+        z_u = lambda: torch.zeros(self.n, dtype=torch.float64, device=device)
+        z_ul = lambda: torch.zeros(self.n, dtype=torch.long, device=device)
+        z_uc = lambda: torch.zeros(self.n, self.ncv, dtype=torch.float64, device=device)
+
+        self.scored_steps_u = z_ul()
+        self.reach_huber_sum_u = z_u()
+        self.pub_huber_sum_u = z_u()
+        self.valid_cnt_u = z_u()
+        self.rst_valid_cnt_u = z_ul()
+        self.reach_abs_sum_u = z_u()
+        self.reach_sq_sum_u = z_u()
+        self.pub_abs_sum_u = z_u()
+        self.pub_sq_sum_u = z_u()
+        self.del_abs_sum_u = z_u()
+        self.div_cnt_u = z_ul()
+        self.div_rst_cnt_u = z_ul()
+        self.div_non_rst_cnt_u = z_ul()
+        self.sign_opp_cnt_u = z_ul()
+        self.sign_opp_rst_cnt_u = z_ul()
+        self.max_gap_u = z_u()
+
+        # Steady-target window (`thist == target` across the full delay buffer and `k >= flat_min_k`)
+        self.st_valid_cnt_u = z_ul()
+        self.st_div_cnt_u = z_ul()
+        self.st_div_rst_cnt_u = z_ul()
+        self.st_div_non_rst_cnt_u = z_ul()
+        self.st_sign_opp_cnt_u = z_ul()
+        self.st_sign_opp_rst_cnt_u = z_ul()
+        self.st_reach_abs_sum_u = z_u()
+        self.st_pub_abs_sum_u = z_u()
+
+        # Pure-tensor peak sign-opposed record (zero `.item()` syncs inside rollout loop)
+        self.peak_dev = z_uc()
+        self.peak_k = torch.full((self.n, self.ncv), -1, dtype=torch.long, device=device)
+        self.peak_target = z_uc()
+        self.peak_cvw = z_uc()
+        self.peak_tol = z_uc()
+        self.peak_yt = z_uc()
+        self.peak_e_pub = z_uc()
+        self.peak_erc = z_uc()
+
+    @classmethod
+    def from_batch(
+        cls,
+        batch: ProcessBatch,
+        *,
+        diff_tol: float = 1e-3,
+        flat_min_k: int = 130,
+    ) -> "PublicWorkOrderAuditAccumulator":
+        trk_cnt = int((batch.c["trk"] > 0).sum().item())
+        rst_cnt = int(((batch.c["rst"] > 0) & (batch.c["trk"] > 0)).sum().item())
+        return cls(
+            batch.n,
+            batch.ncv,
+            device=batch.device,
+            n_tracked_rows=trk_cnt,
+            n_rst_rows=rst_cnt,
+            diff_tol=diff_tol,
+            flat_min_k=flat_min_k,
+        )
+
+    @torch.no_grad()
+    def update(
+        self,
+        batch: ProcessBatch,
+        st_before: SimState,
+        st_after: SimState,
+        out: StepOut,
+        k: int,
+        *,
+        stopped: Optional[torch.Tensor] = None,
+    ) -> None:
+        c = batch.c
+        trk_b = c["trk"] > 0
+        rst_b = c["rst"] > 0
+        t_k = batch.task(batch.seg_at(k), k)
+        cvw = t_k["cvw"]
+        band = c["bandf"].clamp_min(1e-12)
+
+        # Literal public work-order tracking error in bands (scale- and permutation-invariant)
+        e_pub = (st_after.yt - st_before.target) / band * c["trk"]
+        erc = out.erc
+        err_del = out.err
+
+        scored_u = int(k) >= batch.k_first
+        if stopped is not None:
+            scored_u = scored_u & (~stopped)
+        valid = trk_b & (cvw > 0) & scored_u[:, None]
+        valid_f = valid.to(torch.float64)
+        cvw_f = cvw.to(torch.float64)
+        e_pub_f = e_pub.to(torch.float64)
+        erc_f = erc.to(torch.float64)
+        err_del_f = err_del.to(torch.float64)
+
+        n_row = (c["trk"] + c["zon"]).sum(dim=-1).clamp_min(1.0).to(torch.float64)
+        huber_d_reach = HUBER + torch.where(rst_b, torch.zeros_like(out.alo), torch.maximum(-out.alo, out.ahi))
+        reach_huber_step = (cvw_f * huber(erc, huber_d_reach).to(torch.float64)).sum(dim=-1) / n_row
+        pub_huber_step = (cvw_f * huber(e_pub, HUBER).to(torch.float64)).sum(dim=-1) / n_row
+
+        z_u = torch.zeros_like(reach_huber_step)
+        self.scored_steps_u = self.scored_steps_u + scored_u.to(torch.long)
+        self.reach_huber_sum_u = self.reach_huber_sum_u + torch.where(scored_u, reach_huber_step, z_u)
+        self.pub_huber_sum_u = self.pub_huber_sum_u + torch.where(scored_u, pub_huber_step, z_u)
+
+        self.valid_cnt_u = self.valid_cnt_u + valid_f.sum(dim=-1)
+        self.rst_valid_cnt_u = self.rst_valid_cnt_u + (valid & rst_b).to(torch.long).sum(dim=-1)
+        self.reach_abs_sum_u = self.reach_abs_sum_u + (erc_f.abs() * valid_f).sum(dim=-1)
+        self.reach_sq_sum_u = self.reach_sq_sum_u + (erc_f * erc_f * valid_f).sum(dim=-1)
+        self.pub_abs_sum_u = self.pub_abs_sum_u + (e_pub_f.abs() * valid_f).sum(dim=-1)
+        self.pub_sq_sum_u = self.pub_sq_sum_u + (e_pub_f * e_pub_f * valid_f).sum(dim=-1)
+        self.del_abs_sum_u = self.del_abs_sum_u + (err_del_f.abs() * valid_f).sum(dim=-1)
+
+        gap = (e_pub - erc).abs()
+        diff = valid & (gap > self.diff_tol)
+        sign_opp = diff & ((e_pub * erc) < 0)
+        self.div_cnt_u = self.div_cnt_u + diff.to(torch.long).sum(dim=-1)
+        self.div_rst_cnt_u = self.div_rst_cnt_u + (diff & rst_b).to(torch.long).sum(dim=-1)
+        self.div_non_rst_cnt_u = self.div_non_rst_cnt_u + (diff & (~rst_b)).to(torch.long).sum(dim=-1)
+        self.sign_opp_cnt_u = self.sign_opp_cnt_u + sign_opp.to(torch.long).sum(dim=-1)
+        self.sign_opp_rst_cnt_u = self.sign_opp_rst_cnt_u + (sign_opp & rst_b).to(torch.long).sum(dim=-1)
+        gap_valid = torch.where(valid, gap.to(torch.float64), torch.zeros_like(e_pub_f))
+        self.max_gap_u = torch.maximum(self.max_gap_u, gap_valid.amax(dim=-1))
+
+        if int(k) >= self.flat_min_k:
+            flat = (st_before.thist == st_before.target[:, None, :]).all(dim=1)
+            valid_st = valid & flat
+            valid_st_f = valid_st.to(torch.float64)
+            diff_st = valid_st & (gap > self.diff_tol)
+            sign_opp_st = diff_st & ((e_pub * erc) < 0)
+            self.st_valid_cnt_u = self.st_valid_cnt_u + valid_st.to(torch.long).sum(dim=-1)
+            self.st_div_cnt_u = self.st_div_cnt_u + diff_st.to(torch.long).sum(dim=-1)
+            self.st_div_rst_cnt_u = self.st_div_rst_cnt_u + (diff_st & rst_b).to(torch.long).sum(dim=-1)
+            self.st_div_non_rst_cnt_u = self.st_div_non_rst_cnt_u + (diff_st & (~rst_b)).to(torch.long).sum(dim=-1)
+            self.st_sign_opp_cnt_u = self.st_sign_opp_cnt_u + sign_opp_st.to(torch.long).sum(dim=-1)
+            self.st_sign_opp_rst_cnt_u = self.st_sign_opp_rst_cnt_u + (sign_opp_st & rst_b).to(torch.long).sum(dim=-1)
+            self.st_reach_abs_sum_u = self.st_reach_abs_sum_u + (erc_f.abs() * valid_st_f).sum(dim=-1)
+            self.st_pub_abs_sum_u = self.st_pub_abs_sum_u + (e_pub_f.abs() * valid_st_f).sum(dim=-1)
+
+            dev_st = torch.where(sign_opp_st, gap.to(torch.float64), torch.zeros_like(e_pub_f))
+            better = sign_opp_st & (dev_st > self.peak_dev)
+            k_fill = torch.full_like(self.peak_k, int(k))
+            self.peak_dev = torch.where(better, dev_st, self.peak_dev)
+            self.peak_k = torch.where(better, k_fill, self.peak_k)
+            self.peak_target = torch.where(better, st_before.target.to(torch.float64), self.peak_target)
+            self.peak_cvw = torch.where(better, cvw_f, self.peak_cvw)
+            self.peak_tol = torch.where(better, band.to(torch.float64), self.peak_tol)
+            self.peak_yt = torch.where(better, st_after.yt.to(torch.float64), self.peak_yt)
+            self.peak_e_pub = torch.where(better, e_pub_f, self.peak_e_pub)
+            self.peak_erc = torch.where(better, erc_f, self.peak_erc)
+
+    def summary(self, *, official_unit_losses: Optional[torch.Tensor] = None) -> dict[str, Any]:
+        tot_valid = float(self.valid_cnt_u.sum().item())
+        tot_valid_i = int(round(tot_valid))
+        denom = max(tot_valid, 1.0)
+        scored_steps_f = self.scored_steps_u.to(torch.float64).clamp_min(1.0)
+        valid_u_denom = self.valid_cnt_u.clamp_min(1.0)
+
+        reach_mae = float(self.reach_abs_sum_u.sum().item()) / denom if tot_valid_i > 0 else 0.0
+        reach_rmse = float(np.sqrt(float(self.reach_sq_sum_u.sum().item()) / denom)) if tot_valid_i > 0 else 0.0
+        pub_mae = float(self.pub_abs_sum_u.sum().item()) / denom if tot_valid_i > 0 else 0.0
+        pub_rmse = float(np.sqrt(float(self.pub_sq_sum_u.sum().item()) / denom)) if tot_valid_i > 0 else 0.0
+        del_mae = float(self.del_abs_sum_u.sum().item()) / denom if tot_valid_i > 0 else 0.0
+
+        unit_reach_rmse = torch.where(
+            self.valid_cnt_u > 0,
+            torch.sqrt(self.reach_sq_sum_u / valid_u_denom),
+            torch.zeros_like(self.valid_cnt_u),
+        )
+        unit_pub_rmse = torch.where(
+            self.valid_cnt_u > 0,
+            torch.sqrt(self.pub_sq_sum_u / valid_u_denom),
+            torch.zeros_like(self.valid_cnt_u),
+        )
+        unit_reach_huber = torch.where(
+            self.scored_steps_u > 0,
+            self.reach_huber_sum_u / scored_steps_f,
+            torch.zeros_like(self.reach_huber_sum_u),
+        )
+        unit_pub_huber = torch.where(
+            self.scored_steps_u > 0,
+            self.pub_huber_sum_u / scored_steps_f,
+            torch.zeros_like(self.pub_huber_sum_u),
+        )
+
+        div_tot = int(self.div_cnt_u.sum().item())
+        div_rst = int(self.div_rst_cnt_u.sum().item())
+        div_non_rst = int(self.div_non_rst_cnt_u.sum().item())
+        sign_opp_tot = int(self.sign_opp_cnt_u.sum().item())
+        sign_opp_rst = int(self.sign_opp_rst_cnt_u.sum().item())
+        rst_valid_tot = int(self.rst_valid_cnt_u.sum().item())
+
+        st_valid = int(self.st_valid_cnt_u.sum().item())
+        st_div = int(self.st_div_cnt_u.sum().item())
+        st_div_rst = int(self.st_div_rst_cnt_u.sum().item())
+        st_div_non_rst = int(self.st_div_non_rst_cnt_u.sum().item())
+        st_sign_opp = int(self.st_sign_opp_cnt_u.sum().item())
+        st_sign_opp_rst = int(self.st_sign_opp_rst_cnt_u.sum().item())
+        st_denom = float(max(st_valid, 1))
+
+        peak_rec: Optional[dict[str, Any]] = None
+        peak_val = float(self.peak_dev.max().item()) if self.peak_dev.numel() > 0 else 0.0
+        if peak_val > 0.0:
+            idxs = torch.where(self.peak_dev == self.peak_dev.max())
+            ui = int(idxs[0][0].item())
+            cj = int(idxs[1][0].item())
+            peak_rec = {
+                "k": int(self.peak_k[ui, cj].item()),
+                "unit": ui,
+                "cv": cj,
+                "cv_target": float(self.peak_target[ui, cj].item()),
+                "cv_priority": float(self.peak_cvw[ui, cj].item()),
+                "cv_tol": float(self.peak_tol[ui, cj].item()),
+                "y_true": float(self.peak_yt[ui, cj].item()),
+                "public_track_err": float(self.peak_e_pub[ui, cj].item()),
+                "reachable_ref_erc": float(self.peak_erc[ui, cj].item()),
+                "abs_gap": peak_val,
+            }
+
+        out: dict[str, Any] = {
+            "semantics": "reachable_ref_for_rst_rows_in_official_J",
+            "zero_leakage_preserved": True,
+            "diff_tol": self.diff_tol,
+            "flat_min_k": self.flat_min_k,
+            "n_tracked_rows": self.n_tracked_rows,
+            "n_rst_rows": self.n_rst_rows,
+            "rst_row_fraction": float(self.n_rst_rows) / float(max(self.n_tracked_rows, 1)),
+            "scored_tracked_row_ticks": tot_valid_i,
+            "scored_rst_row_ticks": rst_valid_tot,
+            "reachable_ref": {
+                "mean_abs_err": reach_mae,
+                "rmse": reach_rmse,
+                "mean_huber_track": float(unit_reach_huber.mean().item()) if self.n > 0 else 0.0,
+                "unit_rmse": [float(x) for x in unit_reach_rmse.detach().cpu().tolist()],
+                "unit_huber_track": [float(x) for x in unit_reach_huber.detach().cpu().tolist()],
+            },
+            "public_work_order": {
+                "mean_abs_err": pub_mae,
+                "rmse": pub_rmse,
+                "delayed_mean_abs_err": del_mae,
+                "mean_huber_track": float(unit_pub_huber.mean().item()) if self.n > 0 else 0.0,
+                "unit_rmse": [float(x) for x in unit_pub_rmse.detach().cpu().tolist()],
+                "unit_huber_track": [float(x) for x in unit_pub_huber.detach().cpu().tolist()],
+            },
+            "rst_divergence": {
+                "divergent_row_ticks": div_tot,
+                "divergent_rst_row_ticks": div_rst,
+                "divergent_non_rst_row_ticks": div_non_rst,
+                "sign_opposed_row_ticks": sign_opp_tot,
+                "sign_opposed_rst_row_ticks": sign_opp_rst,
+                "divergent_fraction": float(div_tot) / denom if tot_valid_i > 0 else 0.0,
+                "sign_opposed_fraction": float(sign_opp_tot) / denom if tot_valid_i > 0 else 0.0,
+                "max_abs_err_gap": float(self.max_gap_u.max().item()) if self.max_gap_u.numel() > 0 else 0.0,
+            },
+            "steady_target_window": {
+                "min_k": self.flat_min_k,
+                "valid_row_ticks": st_valid,
+                "divergent_row_ticks": st_div,
+                "divergent_rst_row_ticks": st_div_rst,
+                "divergent_non_rst_row_ticks": st_div_non_rst,
+                "sign_opposed_row_ticks": st_sign_opp,
+                "sign_opposed_rst_row_ticks": st_sign_opp_rst,
+                "reachable_ref_mean_abs_err": float(self.st_reach_abs_sum_u.sum().item()) / st_denom if st_valid > 0 else 0.0,
+                "public_work_order_mean_abs_err": float(self.st_pub_abs_sum_u.sum().item()) / st_denom if st_valid > 0 else 0.0,
+                "peak_sign_opposed": peak_rec,
+            },
+        }
+        if official_unit_losses is not None:
+            ul = official_unit_losses.detach().to(torch.float64).cpu()
+            out["official_unit_losses"] = [float(x) for x in ul.tolist()]
+            out["official_mean_loss"] = float(ul.mean().item()) if ul.numel() > 0 else 0.0
+            out["reachable_ref"]["official_mean_loss"] = out["official_mean_loss"]
+        return out
+
+
+@torch.no_grad()
+def compute_public_work_order_audit(
+    batches: ProcessBatch | Sequence[ProcessBatch],
+    ctl: Optional[Any] = None,
+    *,
+    steps: Optional[int] = None,
+    units: Literal["normalized", "physical"] = "physical",
+    unpaired: bool = False,
+    calm: bool = False,
+    privileged: bool = False,
+    cold_start_prev_u: Literal["equilibrium", "current"] = "equilibrium",
+    diff_tol: float = 1e-3,
+    flat_min_k: int = 130,
+) -> dict[str, Any]:
+    """Run a rollout and return an explicit side-by-side audit of official reachable-reference
+    tracking (`StepOut.erc` / `J`) vs literal public work-order tracking (`cv_target`) (#727).
+
+    Defaults `ctl` to `Hold()` when omitted. Preserves strict zero-leakage (controllers only
+    receive `observe()`, never `rst`/`rhist`/`rtgt`) and never mutates official H5 `J`.
+    """
+    from hflash.bench.runner import PrivilegedRunner
+    from hflash.control.baselines import Hold
+
+    controller = Hold() if ctl is None else ctl
+    if privileged:
+        runner: Any = PrivilegedRunner(
+            units=units,
+            unpaired=unpaired,
+            calm=calm,
+            cold_start_prev_u=cold_start_prev_u,
+        )
+    else:
+        runner = PublicRunner(
+            units=units,
+            unpaired=unpaired,
+            calm=calm,
+            cold_start_prev_u=cold_start_prev_u,
+        )
+    res = runner.run(
+        batches,
+        controller,
+        steps=steps,
+        audit_diff_tol=diff_tol,
+        audit_flat_min_k=flat_min_k,
+    )
+    assert res.work_order_audit is not None
+    return res.work_order_audit
 
 
 def audit_suite_anchors(
