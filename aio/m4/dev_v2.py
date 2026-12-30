@@ -568,9 +568,17 @@ def _rollout_stitch_pair(
         )
         obs_stitched = _stitch_obs_independent(obs0_k, obs_c_k, row_perm, mv_perm, mode)
         raw_a = ctl.act(obs_stitched)
-        act_pub = _normalize_action(raw_a, 1, int(n_loops), dev, dt).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
-        act_can = act_pub.index_select(-1, inv_mv_perm) if n_loops > 1 else act_pub
+        a_raw = _normalize_action(raw_a, 1, int(n_loops), dev, dt)
+        a_raw_can = a_raw.index_select(-1, inv_mv_perm) if n_loops > 1 else a_raw
+        bad_act_can = (
+            ~torch.isfinite(a_raw_can)
+            if (not loop0_stopped)
+            else torch.zeros_like(a_raw_can, dtype=torch.bool)
+        )
+        bad_any_act = bool(bad_act_can.any().item())
+        act_can = a_raw_can.nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
 
+        loop0_stopped = loop0_stopped or bad_any_act
         a_t0 = z0 if loop0_stopped else act_can[:, 0:1]
         a0_trace[k] = float(a_t0[0, 0].item())
 
@@ -580,6 +588,7 @@ def _rollout_stitch_pair(
         eff_loss_0[k] = float(L_FAIL) if loop0_stopped else float(out0.loss.clamp(0.0, float(L_FAIL)).item())
 
         if comp_batch is not None and st_c is not None and comp_stopped is not None and z_comp is not None:
+            comp_stopped = comp_stopped | bad_act_can[0, 1:]
             a_comp_raw = act_can[0, 1:].unsqueeze(-1)
             a_comp = torch.where(comp_stopped[:, None], z_comp, a_comp_raw)
             st_c, out_c = step(comp_batch, st_c, a_comp, k, guard_mode="adaptive", calm=False, unpermute=True)

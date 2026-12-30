@@ -167,6 +167,7 @@ def _rollout_unit(
         ctl.reset(batch.public_spec(units=units, unpaired=unpaired))
 
     for k in range(int(steps)):
+        bad_action = False
         if mode == "hold" or stopped:
             act = za
         elif mode == "oracle":
@@ -181,10 +182,12 @@ def _rollout_unit(
         else:
             obs_p = observe(batch, st, k, units=units, unpaired=unpaired)
             raw_a = ctl.act(obs_p)
-            act = _normalize_action(raw_a, 1, 1, dev, batch.dtype).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
+            a_raw = _normalize_action(raw_a, 1, 1, dev, batch.dtype)
+            bad_action = bool((~torch.isfinite(a_raw)).any().item())
+            act = za if bad_action else a_raw.clamp(-1.0, 1.0)
 
         st, out = step(batch, st, act, k, guard_mode="adaptive", calm=False, unpermute=True)
-        bad = bool((out.fail | out.trip | (~torch.isfinite(out.loss))).any().item())
+        bad = bad_action or bool((out.fail | out.trip | (~torch.isfinite(out.loss))).any().item())
         stopped = stopped or bad
         eff_loss[k] = float(L_FAIL) if stopped else float(out.loss.clamp(0.0, float(L_FAIL)).item())
 
