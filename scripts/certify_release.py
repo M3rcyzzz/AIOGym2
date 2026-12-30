@@ -45,7 +45,7 @@ Examples:
       --include-official-bench-v2 \\
       --v1-refs-dir /path/to/frozen_v1_refs \\
       --include-blind-audit \\
-      --audit-seed 987654321
+      --audit-seed 1187654321
 """
 from __future__ import annotations
 

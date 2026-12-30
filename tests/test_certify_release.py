@@ -200,7 +200,7 @@ def _make_all_pass_report() -> dict[str, Any]:
                 "status": "COMPLETED",
                 "opted_in": True,
                 "passed": True,
-                "audit_seed": 987_654_321,
+                "audit_seed": 1_187_654_321,
                 "verdict": "PASS",
                 "simulator_isolation_passed": True,
             },
@@ -641,10 +641,13 @@ def test_dry_run_rejects_tainted_checkpoint_and_blind_seed_guards(tmp_path: Path
     assert rep["gates"]["gate1_purity_and_contract"]["passed"] is False
     assert rep["decision"]["verdict"] == "NO-GO"
 
-    # Blind audit without --audit-seed or with colliding training seed must fail closed
+    # Blind audit without --audit-seed or with colliding training/M4-eval seeds must fail closed
     good_ckpt = tmp_path / "good.pt"
     save_deploy_checkpoint(_make_tiny_m6(seed=43), good_ckpt)
     with pytest.raises(ValueError, match="audit-seed"):
         cr.certify_release(checkpoint=good_ckpt, include_blind_audit=True, audit_seed=None)
     with pytest.raises(ValueError, match="collides"):
         cr.certify_release(checkpoint=good_ckpt, include_blind_audit=True, audit_seed=500_001)
+    with pytest.raises(ValueError, match="collides"):
+        cr.certify_release(checkpoint=good_ckpt, include_blind_audit=True, audit_seed=987_654_321)
+    assert cr.assert_fresh_audit_seed(1_187_654_321) == 1_187_654_321
