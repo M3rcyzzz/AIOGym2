@@ -323,23 +323,32 @@ def compute_gae_advantages(
     """Compute symlog TD(lambda) targets, unbiased initial-state-scaled GAE advantages, and real returns."""
     B, H = costs.shape
     dev = costs.device
+    valid = alive_pre.to(device=dev, dtype=torch.bool)
     v_real, v_boot_real = symexp_safe(v_sym.detach().to(dev)), symexp_safe(v_boot_sym.detach().to(dev))
-    ae = alive_end.to(device=dev, dtype=torch.bool) if alive_end is not None else alive_pre[:, -1].to(device=dev, dtype=torch.bool)
+    ae_raw = alive_end.to(device=dev, dtype=torch.bool) if alive_end is not None else valid[:, -1]
+    ae = ae_raw & valid[:, -1]
     v_next_h = torch.where(ae, v_boot_real, torch.zeros_like(v_boot_real))
 
     gae_seq = torch.zeros((B, H), device=dev, dtype=torch.float32)
     ret_real = torch.zeros((B, H), device=dev, dtype=torch.float32)
     gae = torch.zeros(B, device=dev, dtype=torch.float32)
     g_f, gl_f = float(gamma), float(gamma) * float(gae_lambda)
+    next_v = v_next_h
     for t in range(H - 1, -1, -1):
-        delta = -costs[:, t].float() + g_f * (v_next_h if t == H - 1 else v_real[:, t + 1]) - v_real[:, t]
-        gae = delta + gl_f * gae
-        gae_seq[:, t], ret_real[:, t] = gae, gae + v_real[:, t]
+        al_t = valid[:, t]
+        # Dead ticks (~alive_pre) are never critic-supervised; replace OOD V(s_dead) with the
+        # exact absorbing discounted cost-to-go so dead-state critic values never leak into live TD/GAE.
+        v_dead_t = -costs[:, t].float() + g_f * next_v
+        v_cur_t = torch.where(al_t, v_real[:, t], v_dead_t)
+        delta = -costs[:, t].float() + g_f * next_v - v_cur_t
+        gae = torch.where(al_t, delta + gl_f * gae, torch.zeros_like(gae))
+        gae_seq[:, t], ret_real[:, t] = gae, gae + v_cur_t
+        next_v = v_cur_t
 
     ret_sym_target = symlog(ret_real)
-    # Unbiased initial-state cost-to-go scale (depends strictly on t=0 state, zero dependence on a_{0..H-1})
-    adv_scaled = gae_seq / v_real[:, 0].abs().clamp_min(10.0)[:, None]
-    valid = alive_pre.to(device=dev, dtype=torch.bool)
+    # Unbiased initial-state cost-to-go scale (depends strictly on t=0 live state, zero dependence on a_{0..H-1})
+    v0_live = torch.where(valid[:, 0], v_real[:, 0], torch.zeros_like(v_real[:, 0]))
+    adv_scaled = gae_seq / v0_live.abs().clamp_min(10.0)[:, None]
     if int(valid.sum().item()) >= 2:
         vals = adv_scaled[valid]
         adv_norm = torch.where(valid, ((adv_scaled - vals.mean()) / (vals.std(unbiased=False) + 1e-6)).clamp(-5.0, 5.0), torch.zeros_like(adv_scaled))

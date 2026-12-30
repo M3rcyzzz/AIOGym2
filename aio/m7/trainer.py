@@ -537,23 +537,45 @@ def compute_base_contrastive_rloo_advantages(
     R_base = R[:, 0:1, :]   # (B_u, 1, T)
     R_m7 = R[:, 1:, :]      # (B_u, G, T)
 
-    if int(G) > 1:
-        loo_m7 = (R_m7.sum(dim=1, keepdim=True) - R_m7) / float(int(G) - 1)
-    else:
-        loo_m7 = R_base
+    a_all = alive_pre.reshape(B_u, K, T).to(device=costs.device, dtype=torch.bool)
+    a_base = a_all[:, 0:1, :]
+    a_m7 = a_all[:, 1:, :]
+    af_all = a_all.float()
+    af_base = a_base.float()
+    af_m7 = a_m7.float()
+
+    # Alive-sibling-only LOO baseline & spread at each tick `t` (never poisoned by already-dead forks)
+    n_alive_m7 = af_m7.sum(dim=1, keepdim=True)
+    other_m7 = (n_alive_m7 - af_m7).clamp_min(0.0)
+    has_other_m7 = other_m7 > 0.5
+    sum_m7_alive = (R_m7 * af_m7).sum(dim=1, keepdim=True)
+    loo_m7 = (sum_m7_alive - R_m7 * af_m7) / other_m7.clamp_min(1.0)
+
+    other_union = other_m7 + af_base
+    has_other_union = other_union > 0.5
 
     if mode == "union":
-        baseline = (R_m7.sum(dim=1, keepdim=True) - R_m7 + R_base) / float(int(G))
+        baseline = (sum_m7_alive - R_m7 * af_m7 + R_base * af_base) / other_union.clamp_min(1.0)
     else:
         w_b = float(blend)
-        baseline = (1.0 - w_b) * loo_m7 + w_b * R_base
+        w_m7 = torch.where(has_other_m7, torch.full_like(R_m7, 1.0 - w_b), torch.zeros_like(R_m7))
+        w_base = torch.where(a_base.expand_as(R_m7), torch.full_like(R_m7, w_b), torch.zeros_like(R_m7))
+        w_sum = w_m7 + w_base
+        fallback_peer = torch.where(has_other_m7, loo_m7, R_base)
+        baseline = torch.where(
+            w_sum > 1e-8,
+            (w_m7 * loo_m7 + w_base * R_base) / w_sum.clamp_min(1e-8),
+            fallback_peer,
+        )
 
     raw_adv = R_m7 - baseline
-    # Robust per-unit normalization across all 1+G branches, clipped strictly to [-4, +4]
-    sd = R.std(dim=1, unbiased=False, keepdim=True)
-    adv = torch.where(sd > 1e-6, raw_adv / (sd + 1e-4), torch.zeros_like(raw_adv)).clamp(-4.0, 4.0)
-    alive_m7 = alive_pre.reshape(B_u, K, T)[:, 1:, :]
-    adv = torch.where(alive_m7, adv, torch.zeros_like(adv))
+    # Robust per-unit normalization across ONLY branches alive at tick `t`, clipped strictly to [-4, +4]
+    n_alive_all = af_all.sum(dim=1, keepdim=True)
+    mean_all = (R * af_all).sum(dim=1, keepdim=True) / n_alive_all.clamp_min(1.0)
+    var_all = ((R - mean_all).square() * af_all).sum(dim=1, keepdim=True) / n_alive_all.clamp_min(1.0)
+    sd = var_all.clamp_min(0.0).sqrt()
+    valid_m7 = a_m7 & has_other_union & (sd > 1e-6)
+    adv = torch.where(valid_m7, raw_adv / (sd + 1e-4), torch.zeros_like(raw_adv)).clamp(-4.0, 4.0)
 
     costs_u = costs.float().reshape(B_u, K, T)
     base_unit_cost = costs_u[:, 0, :].mean(dim=-1)          # (B_u,)

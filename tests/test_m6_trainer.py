@@ -1102,7 +1102,7 @@ def test_m6_v3_replan_quiet_override_quiet_weight_and_wiring_oracle(
     assert seen_replans == [2, 1], f"Expected replan_every=[2, 1] for p_student=[0.0, 1.0], got {seen_replans}"
     monkeypatch.setattr(m6_tr, "AdaptiveCausalOracleM2", orig_orc_cls)
 
-    # C. `phase1_update` applies 1.5x weight on quiet ticks (|ora| < 0.02)
+    # C. `phase1_update` applies 1.5:1.0 quiet-weighted normalization without pure-quiet LR inflation
     traj_q, _ = tr_rep.phase1_collect(1, p_student=0.0)
     with torch.no_grad():
         tr_rep.policy.mu_head[3].weight.zero_()
@@ -1111,8 +1111,18 @@ def test_m6_v3_replan_quiet_override_quiet_weight_and_wiring_oracle(
     tr_rep.recent_ring.clear()
     tr_rep.recent_ring.append(traj_zero_ora)
     upd_q = tr_rep.phase1_update(lr_now=0.0)
-    expected_l_pi = 1.5 * float(torch.nn.functional.smooth_l1_loss(torch.tensor(math.tanh(0.1)), torch.tensor(0.0), beta=0.03).item())
-    assert upd_q["loss_pi"] == pytest.approx(expected_l_pi, rel=1e-4)
+    l_q_base = float(torch.nn.functional.smooth_l1_loss(torch.tensor(math.tanh(0.1)), torch.tensor(0.0), beta=0.03).item())
+    assert upd_q["loss_pi"] == pytest.approx(l_q_base, rel=1e-4)
+    # Mixed 50% quiet / 50% active ticks -> exact 1.5:1.0 weighted average
+    ora_mix_c = torch.zeros_like(traj_q["oracle_a_can"])
+    ora_mix_c[:, 6:, :] = 0.5
+    am_valid_c = traj_q["mv_mask"][:, int(traj_q["pre_steps"]) :] > 0.5
+    traj_mix_c = {**traj_q, "oracle_a_can": ora_mix_c, "action_mask": am_valid_c, "dir_known": torch.ones_like(traj_q["dir_known"])}
+    tr_rep.recent_ring.clear()
+    tr_rep.recent_ring.append(traj_mix_c)
+    upd_mix_c = tr_rep.phase1_update(lr_now=0.0)
+    l_a_base = float(torch.nn.functional.smooth_l1_loss(torch.tensor(math.tanh(0.1)), torch.tensor(0.5), beta=0.03).item())
+    assert upd_mix_c["loss_pi"] == pytest.approx((1.5 * l_q_base + 1.0 * l_a_base) / 2.5, rel=1e-4)
 
     # D. Wiring-aware `OracleM2` with `mm_oracle = mm * mv_confirmed * (~outer_pi_bm)` beats Hold on `u=13 (built_in_sp)`!
     b_wn = build_dev_diag_batch("dev-wired-normal-12x5", n_scale=1.0, steps=192, device="cpu")
@@ -3931,7 +3941,7 @@ def test_phase1_custom_dagger_quiet_weight_and_phase2_quiet_kl_cli_and_math(tmp_
         with pytest.raises(ValueError):
             M6TrainConfig(**bad_kw)  # type: ignore[arg-type]
 
-    # 3. `phase1_quiet_weight` exact scaling in `phase1_update`
+    # 3. `phase1_quiet_weight` weighted normalization in non-dual `phase1_update`
     cfg_qw = M6TrainConfig(
         size="small", out_dir=str(tmp_path / "qw3"), seed=6611, device="cpu", bf16=False, grad_ckpt=False,
         stage="phase1", phase1_iters=1, phase1_batch_size=2, episode_steps=8, max_prehistory=0,
@@ -3946,11 +3956,27 @@ def test_phase1_custom_dagger_quiet_weight_and_phase2_quiet_kl_cli_and_math(tmp_
     with torch.no_grad():
         tr_qw.policy.mu_head[3].weight.zero_()
         tr_qw.policy.mu_head[3].bias.fill_(0.1)
+    # 3a. Pure-quiet batch: weighted `am_denom` eliminates 3x LR inflation (exact 1.0x loss scale!)
     traj_zero = {**traj_q, "oracle_a_can": torch.zeros_like(traj_q["oracle_a_can"]), "dir_known": torch.ones_like(traj_q["dir_known"])}
     tr_qw.recent_ring.append(traj_zero)
     upd_q = tr_qw.phase1_update(lr_now=0.0)
-    exp_pi = 3.0 * float(torch.nn.functional.smooth_l1_loss(torch.tensor(math.tanh(0.1)), torch.tensor(0.0), beta=0.03).item())
-    assert upd_q["loss_pi"] == pytest.approx(exp_pi, rel=1e-4)
+    l_quiet = float(torch.nn.functional.smooth_l1_loss(torch.tensor(math.tanh(0.1)), torch.tensor(0.0), beta=0.03).item())
+    assert upd_q["loss_pi"] == pytest.approx(l_quiet, rel=1e-4)
+    # 3b. Mixed 50% quiet / 50% active batch: exact 3:1 weighted average `(3 * l_q + 1 * l_a) / 4`!
+    ora_mix = torch.zeros_like(traj_q["oracle_a_can"])
+    ora_mix[:, 4:, :] = 0.5
+    am_valid = traj_q["mv_mask"][:, int(traj_q["pre_steps"]) :] > 0.5
+    traj_mix = {
+        **traj_q,
+        "oracle_a_can": ora_mix,
+        "action_mask": am_valid,
+        "dir_known": torch.ones_like(traj_q["dir_known"]),
+    }
+    tr_qw.recent_ring.clear()
+    tr_qw.recent_ring.append(traj_mix)
+    upd_mix = tr_qw.phase1_update(lr_now=0.0)
+    l_active = float(torch.nn.functional.smooth_l1_loss(torch.tensor(math.tanh(0.1)), torch.tensor(0.5), beta=0.03).item())
+    assert upd_mix["loss_pi"] == pytest.approx((3.0 * l_quiet + 1.0 * l_active) / 4.0, rel=1e-4)
 
     # 4. `phase2_quiet_kl_mult` exact scaling in RLOO `phase2_update`
     tkt_p2 = _fast_linear_ticket(21, prior_mode="full", prehistory_steps=0, batch_size=2)
