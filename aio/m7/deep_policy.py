@@ -287,21 +287,26 @@ class M7DeepState:
         has_prev: Optional[torch.Tensor] = None,
         *,
         kv_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
+        ms_fn: Optional[Callable[[CascadedMSState], CascadedMSState]] = None,
+        bicausal_fn: Optional[Callable[[BiCausalEdgePipeState], BiCausalEdgePipeState]] = None,
         t_all_full: Optional[bool] = None,
         t_min_filled: Optional[int] = None,
         t_max_filled: Optional[int] = None,
+        **_: Any,
     ) -> "M7DeepState":
         f_kv = fn if kv_fn is None else kv_fn
-        ms_n = (
-            CascadedMSState(e1=fn(self.ms_state.e1), e2=fn(self.ms_state.e2))
-            if self.ms_state is not None
-            else None
-        )
+        if self.ms_state is None:
+            ms_n = None
+        elif ms_fn is not None:
+            ms_n = ms_fn(self.ms_state)
+        else:
+            ms_n = CascadedMSState(e1=fn(self.ms_state.e1), e2=fn(self.ms_state.e2))
+        edge_n = bicausal_fn(self.edge_state) if bicausal_fn is not None else self.edge_state._map(fn)
         return M7DeepState(
             gru_h=fn(self.gru_h),
             prev_h=fn(self.prev_h),
             ms_state=ms_n,
-            edge_state=self.edge_state._map(fn),
+            edge_state=edge_n,
             has_prev=fn(self.has_prev) if has_prev is None else has_prev,
             step_count=self.step_count,
             t_k_ring=f_kv(self.t_k_ring) if self.t_k_ring is not None else None,
