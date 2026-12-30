@@ -1066,6 +1066,68 @@ const m62WholeUnitP2 = {{
 }};
 assert.equal(displayLabelOf(m62WholeUnitP2, fullLabels, trEn, false), "AIO M.6.2.250M.ZeroKnob · Phase 2 Closed-Loop RL");
 assert.equal(displayLabelOf(m62WholeUnitP2, fullLabels, trZh, false), "AIO M.6.2.250M.ZeroKnob · 二阶段闭环强化学习");
+
+// 8. M.6.3 Best-of-3 & Handover (s6209) and pure black-box RL fine-tuning (s6210_rloo_v2):
+//    crisp bilingual labels with ZERO Chapter V raw jargon leaks (both with backend labels and fallback)
+const m63B3Handover = {{
+  name: "m63_flagship250m_clean_zeroknob_b3_handover_s6209",
+  trainer: "m6",
+  label: "AIO M.6.3.250M · Phase 1 Best-of-3 & Handover · seed 6209",
+  label_zh: "AIO M.6.3.250M · 一阶段三选一闭环与通用交接 · 种子 6209",
+}};
+assert.equal(isM6Run(m63B3Handover), true);
+assert.equal(isModernRun(m63B3Handover), true);
+assert.equal(displayLabelOf(m63B3Handover, fullLabels, trEn, false), "AIO M.6.3.250M · Phase 1 Best-of-3 & Handover");
+assert.equal(displayLabelOf(m63B3Handover, fullLabels, trZh, false), "AIO M.6.3.250M · 一阶段三选一闭环与通用交接");
+assert.equal(displayLabelOf(m63B3Handover, fullLabels, trEn, true), "AIO M.6.3.250M · Phase 1 Best-of-3 & Handover · seed 6209");
+assert.equal(displayLabelOf(m63B3Handover, fullLabels, trZh, true), "AIO M.6.3.250M · 一阶段三选一闭环与通用交接 · 种子 6209");
+
+const m63B3NoBackend = {{ name: "m63_flagship250m_clean_zeroknob_b3_handover_s6209", trainer: "m6" }};
+assert.equal(displayLabelOf(m63B3NoBackend, fullLabels, trEn, false), "AIO M.6.3.250M · Phase 1 Best-of-3 & Handover");
+assert.equal(displayLabelOf(m63B3NoBackend, fullLabels, trZh, false), "AIO M.6.3.250M · 一阶段三选一闭环与通用交接");
+assert.equal(displayLabelOf(m63B3NoBackend, fullLabels, trEn, true), "AIO M.6.3.250M · Phase 1 Best-of-3 & Handover · seed 6209");
+assert.equal(displayLabelOf(m63B3NoBackend, fullLabels, trZh, true), "AIO M.6.3.250M · 一阶段三选一闭环与通用交接 · 种子 6209");
+
+const s6210RlooV2 = {{
+  name: "s6210_rloo_v2",
+  trainer: "m6",
+  label: "AIO M.6.3.250M · Phase 2 Black-Box RL · seed 6210",
+  label_zh: "AIO M.6.3.250M · 二阶段纯黑盒强化学习 · 种子 6210",
+}};
+assert.equal(isM6Run(s6210RlooV2), true);
+assert.equal(isModernRun(s6210RlooV2), true);
+assert.equal(displayLabelOf(s6210RlooV2, fullLabels, trEn, false), "AIO M.6.3.250M · Phase 2 Black-Box RL");
+assert.equal(displayLabelOf(s6210RlooV2, fullLabels, trZh, false), "AIO M.6.3.250M · 二阶段纯黑盒强化学习");
+assert.equal(displayLabelOf(s6210RlooV2, fullLabels, trEn, true), "AIO M.6.3.250M · Phase 2 Black-Box RL · seed 6210");
+assert.equal(displayLabelOf(s6210RlooV2, fullLabels, trZh, true), "AIO M.6.3.250M · 二阶段纯黑盒强化学习 · 种子 6210");
+
+// Leading seed extracted when seedless backend label is rendered with includeSeed=true
+const s6210Seedless = {{
+  name: "s6210_rloo_v2",
+  trainer: "m6",
+  label: "AIO M.6.3.250M · Phase 2 Black-Box RL",
+  label_zh: "AIO M.6.3.250M · 二阶段纯黑盒强化学习",
+}};
+assert.equal(displayLabelOf(s6210Seedless, fullLabels, trEn, true), "AIO M.6.3.250M · Phase 2 Black-Box RL · seed 6210");
+assert.equal(displayLabelOf(s6210Seedless, fullLabels, trZh, true), "AIO M.6.3.250M · 二阶段纯黑盒强化学习 · 种子 6210");
+
+// Degraded fallback when r.label is absent still emits Chapter V compliant bilingual labels
+const s6210NoBackend = {{ name: "s6210_rloo_v2", trainer: "m6" }};
+assert.equal(displayLabelOf(s6210NoBackend, fullLabels, trEn, false), "AIO M.6.3 · Phase 2 Black-Box RL");
+assert.equal(displayLabelOf(s6210NoBackend, fullLabels, trZh, false), "AIO M.6.3 · 二阶段纯黑盒强化学习");
+assert.equal(displayLabelOf(s6210NoBackend, fullLabels, trEn, true), "AIO M.6.3 · Phase 2 Black-Box RL · seed 6210");
+assert.equal(displayLabelOf(s6210NoBackend, fullLabels, trZh, true), "AIO M.6.3 · 二阶段纯黑盒强化学习 · 种子 6210");
+
+for (const sample of [m63B3Handover, m63B3NoBackend, s6210RlooV2, s6210Seedless, s6210NoBackend]) {{
+  for (const inc of [false, true]) {{
+    for (const rendered of [displayLabelOf(sample, fullLabels, trEn, inc), displayLabelOf(sample, fullLabels, trZh, inc)]) {{
+      const low = rendered.toLowerCase();
+      for (const bad of ["b3", "zeroknob", "wcl3b", "rloo_v2", "rloo", "crn", "m63_", "s6209", "s6210"]) {{
+        assert.equal(low.includes(bad), false, `Chapter V leak ${{bad}} in ${{rendered}}`);
+      }}
+    }}
+  }}
+}}
 console.log("OK");
 """,
         encoding="utf-8",
@@ -1273,6 +1335,295 @@ def test_parse_colab_usage_output_and_quota_collection(tmp_path):
     assert q_stale["compute_units_balance"] == 580.0
     assert q_stale["g4_hours_remaining"] == round(580.0 / 12.35, 1)
     assert q_stale["error"] == "RuntimeError"
+
+
+def test_m63_s6209_and_rloo_v2_s6210_labels_telemetry_and_chapter_v(tmp_path):
+    """M.6.3 flagship (`m63_flagship250m_clean_zeroknob_b3_handover_s6209`) and `train_m6_rloo_v2.py`
+    (`s6210_rloo_v2`) stream end-to-end through Colab/worker probes with exact curves, total steps,
+    bench_score/safe_pct, and crisp EN/ZH labels free of Chapter V raw internal jargon."""
+    assert "scripts.train_m6_rloo_v2" in ts.TRAIN_MODULES
+    assert "aio.m6.rloo_v2_trainer" in ts.TRAIN_MODULES
+
+    # 1. Command & run detection for `train_m6_rloo_v2.py` and `-m scripts.train_m6_rloo_v2`
+    for cmd in (
+        ["python3", "scripts/train_m6_rloo_v2.py", "--out-dir", "runs/s6210_rloo_v2", "--steps", "500", "--seed", "6210"],
+        ["python3", "-m", "scripts.train_m6_rloo_v2", "--steps", "500"],
+        ["python3", "-m", "aio.m6.rloo_v2_trainer", "--steps", "300"],
+        ["python3", "aio/m6/rloo_v2_trainer.py", "--steps", "300"],
+    ):
+        assert ts._is_train_cmd(cmd) is True
+        assert ts._is_m6_cmd(cmd) is True
+        assert ts._is_m6_rloo_v2_cmd(cmd) is True
+        assert ts._is_m6_run("s6210_rloo_v2", cmd=cmd) is True
+
+    # CLI `--steps` resolves planned total steps cleanly without affecting other trainers
+    assert ts._total_rows(["python3", "scripts/train_m6_rloo_v2.py", "--steps", "500"]) == 500
+    assert ts._total_rows(["python3", "-m", "scripts.train_m6_rloo_v2", "--steps=350"]) == 350
+    assert ts._total_rows(["python3", "scripts/train_m6_rloo_v2.py"], config={"trainer": "m6_rloo_v2", "planned_total_steps": 500}) == 500
+    assert ts._total_rows(["python3", "scripts/train_m6_rloo_v2.py"], config={"trainer": "m6_rloo_v2", "train_cfg": {"steps": 450}}) == 450
+    assert ts._is_m6_run("s6210_rloo_v2") is True
+    assert ts._is_m6_run("custom_phase2_dir", rows=[{"step": 1, "phase2_algo": "rloo_v2"}]) is True
+
+    # 2. Label parsing across config, CLI, and dir-name-only for s6209 & s6210
+    cfg_s6209 = {
+        "trainer": "m6_train",
+        "model_name": "AIO M.6.2.250M.ZeroKnob",
+        "params": 249_775_266,
+        "size": "flagship",
+        "seed": 6209,
+        "planned_total_steps": 350,
+        "iters": 350,
+        "m6_cfg": {"size": "flagship", "obs_version": "clean_v2", "action_space": "box_v2", "edge_gate_mode": "softmax_sink"},
+        "train_cfg": {
+            "stage": "phase1",
+            "phase1_teacher": "omniplan",
+            "phase1_best_of_3": True,
+            "handover_curriculum": True,
+            "edge_log_n_margin": True,
+            "include_siso": True,
+            "seed": 6209,
+        },
+    }
+    cfg_s6210 = {
+        "trainer": "m6_rloo_v2",
+        "stage": "phase2",
+        "phase2_algo": "rloo",
+        "rl_mode": "rloo",
+        "model_name": "AIO M.6.2.250M.ZeroKnob",
+        "params": 249_775_266,
+        "size": "flagship",
+        "seed": 6210,
+        "planned_total_steps": 500,
+        "iters": 500,
+        "m6_cfg": {"size": "flagship", "obs_version": "clean_v2", "action_space": "box_v2", "edge_gate_mode": "softmax_sink"},
+        "train_cfg": {
+            "init_from": "runs/m63_flagship250m_clean_zeroknob_b3_handover_s6209/best_full720.pt",
+            "use_handover_curriculum": True,
+            "steps": 500,
+            "seed": 6210,
+        },
+    }
+
+    label_cases = [
+        (
+            "m63_flagship250m_clean_zeroknob_b3_handover_s6209",
+            {"config": cfg_s6209},
+            "AIO M.6.3.250M · Phase 1 Best-of-3 & Handover · seed 6209",
+            "AIO M.6.3.250M · 一阶段三选一闭环与通用交接 · 种子 6209",
+        ),
+        (
+            "m63_flagship250m_clean_zeroknob_b3_handover_s6209",
+            {},
+            "AIO M.6.3.250M · Phase 1 Best-of-3 & Handover · seed 6209",
+            "AIO M.6.3.250M · 一阶段三选一闭环与通用交接 · 种子 6209",
+        ),
+        (
+            "m63_custom_run",
+            {"cmd": ["python3", "scripts/train_m6.py", "--m6-flagship", "--phase1-best-of-3", "--handover-curriculum", "--seed", "6209"]},
+            "AIO M.6.3.250M · Phase 1 Best-of-3 & Handover · seed 6209",
+            "AIO M.6.3.250M · 一阶段三选一闭环与通用交接 · 种子 6209",
+        ),
+        (
+            "m63_flagship250m_b3_s6209",
+            {},
+            "AIO M.6.3.250M · Phase 1 Best-of-3 Rollout · seed 6209",
+            "AIO M.6.3.250M · 一阶段三选一闭环训练 · 种子 6209",
+        ),
+        (
+            "m63_flagship250m_handover_s6209",
+            {},
+            "AIO M.6.3.250M · Phase 1 Generalized Handover · seed 6209",
+            "AIO M.6.3.250M · 一阶段通用交接课程训练 · 种子 6209",
+        ),
+        (
+            "s6210_rloo_v2",
+            {"config": cfg_s6210},
+            "AIO M.6.3.250M · Phase 2 Black-Box RL · seed 6210",
+            "AIO M.6.3.250M · 二阶段纯黑盒强化学习 · 种子 6210",
+        ),
+        (
+            "s6210_rloo_v2",
+            {
+                "cmd": [
+                    "python3", "scripts/train_m6_rloo_v2.py",
+                    "--init-from", "runs/m63_flagship250m_clean_zeroknob_b3_handover_s6209/best_full720.pt",
+                    "--out-dir", "runs/s6210_rloo_v2",
+                    "--steps", "500",
+                ]
+            },
+            "AIO M.6.3.250M · Phase 2 Black-Box RL · seed 6210",
+            "AIO M.6.3.250M · 二阶段纯黑盒强化学习 · 种子 6210",
+        ),
+        (
+            "s6210_rloo_v2",
+            {},
+            "AIO M.6.3 · Phase 2 Black-Box RL · seed 6210",
+            "AIO M.6.3 · 二阶段纯黑盒强化学习 · 种子 6210",
+        ),
+        (
+            "m63_flagship250m_clean_zeroknob_b3_handover_s6209",
+            {
+                "config": {**cfg_s6209, "train_cfg": {**cfg_s6209["train_cfg"], "stage": "all", "phase1_iters": 350, "phase2_algo": "rloo"}},
+                "rows": [{"step": 355, "phase": "phase2"}],
+                "done_rows": 355,
+            },
+            "AIO M.6.3.250M · Phase 2 Black-Box RL · seed 6209",
+            "AIO M.6.3.250M · 二阶段纯黑盒强化学习 · 种子 6209",
+        ),
+    ]
+    chapter_v_forbidden = ("b3", "zeroknob", "wcl3b", "rloo_v2", "rloo", "crn", "m63_", "s6209", "s6210")
+    for run_name, kw, want_en, want_zh in label_cases:
+        en, zh = ts._parse_m6_label(run_name, **kw)
+        assert en == want_en, f"{run_name} {kw}: {en!r} != {want_en!r}"
+        assert zh == want_zh, f"{run_name} {kw}: {zh!r} != {want_zh!r}"
+        for bad in chapter_v_forbidden:
+            assert bad not in en.lower(), f"Chapter V leak {bad!r} in EN label {en!r}"
+            assert bad not in zh.lower(), f"Chapter V leak {bad!r} in ZH label {zh!r}"
+
+    # 3. End-to-end Colab G4 & worker probe streaming for BOTH s6209 and s6210_rloo_v2
+    now = 1_798_630_000.0
+    start_t = now - 3600.0
+    seen_t = now - 15.0
+    report, unit_payload, expected_capped, _ = _build_full720_test_losses_and_expected()
+
+    remote_root = tmp_path / "g4_runs"
+    d_s6209 = remote_root / "m63_flagship250m_clean_zeroknob_b3_handover_s6209"
+    d_s6209.mkdir(parents=True)
+    (d_s6209 / "config.json").write_text(json.dumps(cfg_s6209), encoding="utf-8")
+    m_s6209 = d_s6209 / "metrics.jsonl"
+    m_s6209.write_text(
+        "\n".join(
+            json.dumps({
+                "step": st,
+                "iter": st,
+                "phase": "phase1",
+                "op_cost": round(40.0 - 0.3 * st, 3),
+                "loss_total": round(1.9 - 0.01 * st, 4),
+                "trip_rate": 0.0,
+                "aux_sign_acc": round(0.60 + 0.004 * st, 4),
+                "kl_ema": 0.0,
+                "grad_norm": 2.1,
+                "step_s": 33.0,
+                "elapsed_s": st * 33.0,
+            })
+            for st in range(1, 51)
+        ) + "\n",
+        encoding="utf-8",
+    )
+    os.utime(m_s6209, (seen_t, seen_t))
+    (d_s6209 / "eval_history.jsonl").write_text(
+        json.dumps({"step": 25, "mode": "screen", "eval_mode": "screen", "steps": 384, "n_scale": 0.5, "bench_score": 48.25, "safe_pct": 100.0, "mean_loss": 13.4, "mean_in_band_pct": 76.2}) + "\n",
+        encoding="utf-8",
+    )
+    # Test full720 log-line fallback including `(loss=..., ib=...%)` alongside eval_full_720_step50.json
+    (d_s6209 / "train.log").write_text(
+        "[m6 dev-full720 @ step 50] score=51.80/100 safe=99.4% (loss=11.234, ib=81.5%)\n",
+        encoding="utf-8",
+    )
+    (d_s6209 / "eval_full_720_step50.json").write_text(
+        json.dumps({"step": 50, "dev_eval": {"eval_mode": "full_720", "steps": 720, "n_scale": 1.0, "bench_score": 51.80, "safe_pct": 99.4}, "report": report}),
+        encoding="utf-8",
+    )
+
+    d_s6210 = remote_root / "s6210_rloo_v2"
+    d_s6210.mkdir(parents=True)
+    (d_s6210 / "config.json").write_text(json.dumps(cfg_s6210), encoding="utf-8")
+    m_s6210 = d_s6210 / "metrics.jsonl"
+    m_s6210.write_text(
+        "\n".join(
+            json.dumps({
+                "step": st,
+                "iter": st,
+                "phase": "phase2",
+                "phase2_algo": "rloo_v2",
+                "elapsed_s": st * 42.0,
+                "ts": start_t + st * 42.0,
+                "step_s": 42.0,
+                "t_row": 42.0,
+                "op_cost": round(28.0 - 0.1 * st, 3),
+                "trip_rate": 0.01,
+                "loss_total": round(-0.02 + 0.0005 * st, 5),
+                "ppo_loss": -0.025,
+                "anchor_loss": 0.004,
+                "approx_kl": 0.0031,
+                "kl_ema": 0.0028,
+                "grad_norm": 0.85,
+                "step_timers": {"t_env_s": 2.0, "t_rollout_s": 25.0, "t_update_s": 15.0, "t_eval_s": 0.0},
+            })
+            for st in range(1, 51)
+        ) + "\n",
+        encoding="utf-8",
+    )
+    os.utime(m_s6210, (seen_t, seen_t))
+    (d_s6210 / "eval_history.jsonl").write_text(
+        json.dumps({"step": 25, "mode": "screen", "eval_mode": "screen", "steps": 384, "n_scale": 0.5, "bench_score": 52.4, "safe_pct": 100.0, "mean_loss": 10.9, "mean_in_band_pct": 80.1}) + "\n"
+        + json.dumps({"step": 50, "mode": "full_720", "eval_mode": "full_720", "steps": 720, "n_scale": 1.0, "bench_score": 55.1, "safe_pct": 100.0, "mean_loss": 9.8, "mean_in_band_pct": 83.2, "unit_scored_losses": unit_payload}) + "\n",
+        encoding="utf-8",
+    )
+    (d_s6210 / "best_full720_eval.json").write_text(
+        json.dumps({"step": 50, "mode": "full_720", "eval_mode": "full_720", "bench_score": 55.1, "safe_pct": 100.0, "unit_scored_losses": unit_payload}),
+        encoding="utf-8",
+    )
+
+    c_script = ts._colab_probe_script(runs_roots=[str(remote_root)])
+    c_proc = subprocess.run([sys.executable, "-"], input=c_script, text=True, capture_output=True, check=True)
+    c_payload = ts.parse_colab_probe_output(c_proc.stdout)
+    c_by = {j["job"]: j for j in c_payload["jobs"]}
+    assert set(c_by) == {"m63_flagship250m_clean_zeroknob_b3_handover_s6209", "s6210_rloo_v2"}
+
+    gpu_g4 = {
+        "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "util_pct": 88.0,
+        "mem_used_mb": 62000.0,
+        "mem_total_mb": 97887.0,
+        "power_w": 320.0,
+        "temp_c": 56.0,
+    }
+    item_09 = ts._colab_run_status(
+        "aio-m62-g4-2",
+        dict(c_by["m63_flagship250m_clean_zeroknob_b3_handover_s6209"], running=True, proc_started=start_t),
+        gpu_g4, keep_h=24.0, now=now, hw_hint="G4",
+    )
+    item_10 = ts._colab_run_status(
+        "aio-m62-g4-2",
+        dict(c_by["s6210_rloo_v2"], running=True, proc_started=start_t),
+        gpu_g4, keep_h=24.0, now=now, hw_hint="G4",
+    )
+    assert item_09 is not None and item_10 is not None
+    assert item_09["trainer"] == "m6" and item_09["rows"] == 50 and item_09["total"] == 350
+    assert item_09["label"] == "AIO M.6.3.250M · Phase 1 Best-of-3 & Handover · seed 6209"
+    assert item_09["label_zh"] == "AIO M.6.3.250M · 一阶段三选一闭环与通用交接 · 种子 6209"
+    assert item_09["bench_score"] == expected_capped and item_09["bench_score_mode"] == "full_720" and item_09["safe_pct"] == 99.4
+    assert len(item_09["curves"]["train"]) == 50
+    assert [(e["step"], e["mode"]) for e in item_09["curves"]["eval"]] == [(25, "screen"), (50, "full_720")]
+    assert item_09["curves"]["eval"][1]["mean_loss"] == 11.234
+    assert item_09["curves"]["eval"][1]["mean_in_band_pct"] == 81.5
+
+    assert item_10["trainer"] == "m6" and item_10["rows"] == 50 and item_10["total"] == 500
+    assert item_10["label"] == "AIO M.6.3.250M · Phase 2 Black-Box RL · seed 6210"
+    assert item_10["label_zh"] == "AIO M.6.3.250M · 二阶段纯黑盒强化学习 · 种子 6210"
+    assert item_10["bench_score"] == expected_capped and item_10["bench_score_mode"] == "full_720" and item_10["safe_pct"] == 100.0
+    assert len(item_10["curves"]["train"]) == 50
+    assert item_10["curves"]["train"][-1]["kl_ema"] == 0.0028
+    assert item_10["curves"]["train"][-1]["aux_sign_acc"] is None
+    assert [(e["step"], e["mode"]) for e in item_10["curves"]["eval"]] == [(25, "screen"), (50, "full_720")]
+
+    # Worker probe also discovers standalone s6210_rloo_v2 cleanly
+    w_script = ts._worker_probe_script(runs_roots=[str(remote_root)])
+    w_proc = subprocess.run(["bash", "-s"], input=w_script, text=True, capture_output=True, check=True)
+    w_payload = json.loads(w_proc.stdout.strip().splitlines()[-1])
+    assert "scripts.train_m6_rloo_v2" in w_payload["train_modules"]
+    w_by = {j["job"]: j for j in w_payload["jobs"]}
+    assert "s6210_rloo_v2" in w_by and "m63_flagship250m_clean_zeroknob_b3_handover_s6209" in w_by
+    w_10 = ts._worker_run_status("guomao", dict(w_by["s6210_rloo_v2"], running=True, proc_started=start_t), keep_h=24.0, now=now)
+    assert w_10 is not None and w_10["trainer"] == "m6" and w_10["total"] == 500
+    assert w_10["label"] == "AIO M.6.3.250M · Phase 2 Black-Box RL · seed 6210"
+    assert w_10["label_zh"] == "AIO M.6.3.250M · 二阶段纯黑盒强化学习 · 种子 6210"
+
+    for item in (item_09, item_10, w_10):
+        assert site_i18n.missing_zh(item, "train-status.json") == []
+        json.dumps(item, allow_nan=False)
+
 
 
 

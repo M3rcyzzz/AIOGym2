@@ -31,7 +31,9 @@ TRAIN_MODULES = tuple(TRAIN_HOURS) + (
     'scripts.train_m5_v5',
     'scripts.train_m5_v5_stage1',
     'scripts.train_m6',
+    'scripts.train_m6_rloo_v2',
     'aio.m6.trainer',
+    'aio.m6.rloo_v2_trainer',
     'scripts.train_m7',
     'aio.m7.trainer',
 )
@@ -62,7 +64,7 @@ DEV_LOG_RE = re.compile(
 )
 DEV_BENCH_LOG_RE = re.compile(
     r'\[m[567](?:_search)? dev-(screen|full720) @ step (\d+)\]\s+'
-    r'score=([^\s/]+)/100\s+safe=([^\s%]+)%(?:\s+\(loss=([^\s)]+)\))?'
+    r'score=([^\s/]+)/100\s+safe=([^\s%]+)%(?:\s+\(loss=([^\s,)]+)(?:,\s*ib=([^\s%)]+)%)?[^)]*\))?'
 )
 DEV_BENCH_REFS_PATH = Path(__file__).resolve().parents[1] / 'aio' / 'm4' / 'dev_bench_refs.json'
 DEV_BENCH_SCORE_MIN = -100.0
@@ -170,7 +172,7 @@ def _is_train_cmd(cmd):
             return True
         if re.search(r'(?:^|[/\\])aio[/\\](?:m[234567][/\\])?train\.py$', tok):
             return True
-        if re.search(r'(?:^|[/\\])aio[/\\]m[67][/\\]trainer\.py$', tok):
+        if re.search(r'(?:^|[/\\])aio[/\\]m[67][/\\](?:rloo_v2_)?trainer\.py$', tok):
             return True
         if re.search(r'(?:^|[/\\])run_m[234567][^/\\]*\.py$', tok):
             return True
@@ -259,9 +261,27 @@ def _parse_m7_label(name, cmd=None, config=None):
     return ' · '.join(en_bits), ' · '.join(zh_bits)
 
 
+def _is_m6_rloo_v2_cmd(cmd):
+    toks = words(cmd) if isinstance(cmd, str) else [str(t) for t in (cmd or ())]
+    cleaned = [t.strip('\'"`;|&') for t in toks]
+    rloo_v2_mods = ('scripts.train_m6_rloo_v2', 'aio.m6.rloo_v2_trainer')
+    for i, tok in enumerate(cleaned):
+        if tok in rloo_v2_mods or (
+            tok == '-m' and i + 1 < len(cleaned) and cleaned[i + 1] in rloo_v2_mods
+        ):
+            return True
+        if re.search(r'(?:^|[/\\])train_m6_rloo_v2\.py$', tok):
+            return True
+        if re.search(r'(?:^|[/\\])aio[/\\]m6[/\\]rloo_v2_trainer\.py$', tok):
+            return True
+    return False
+
+
 def _is_m6_cmd(cmd):
     toks = words(cmd) if isinstance(cmd, str) else [str(t) for t in (cmd or ())]
     cleaned = [t.strip('\'"`;|&') for t in toks]
+    if _is_m6_rloo_v2_cmd(cleaned):
+        return True
     m6_mods = ('scripts.train_m6', 'aio.m6.trainer')
     for i, tok in enumerate(cleaned):
         if tok in m6_mods or (
@@ -286,7 +306,13 @@ def _is_m6_run(name, cmd=None, rows=None, config=None, ledger=None):
             return True
     if isinstance(ledger, dict) and str(ledger.get('schema') or '').strip().lower().startswith('aio-m6-'):
         return True
-    if isinstance(name, str) and re.match(r'^(?:m6(?:\.?\d+)?[_-]|aio[-_.]?m\.?6)', name.strip(), re.I):
+    for r in (rows or ()):
+        if isinstance(r, dict) and str(r.get('phase2_algo') or '').strip().lower() == 'rloo_v2':
+            return True
+    if isinstance(name, str) and (
+        re.match(r'^(?:m6(?:\.?\d+)?[_-]|aio[-_.]?m\.?6)', name.strip(), re.I)
+        or re.search(r'(?:^|[_\-])rloo[_\-]?v2(?:$|[_\-])', name.strip(), re.I)
+    ):
         return True
     return False
 
@@ -417,7 +443,7 @@ def _bool_flag(toks, pos_flag, neg_flag):
 
 
 def _parse_m6_label(name, cmd=None, config=None, rows=None, done_rows=None):
-    """Build canonical neutral EN/ZH display labels for M.6 / M.6.1 runs from config, cmd flags, or dir name."""
+    """Build canonical neutral EN/ZH display labels for M.6 / M.6.1 / M.6.2 / M.6.3 runs from config, cmd flags, or dir name."""
     cfg = config if isinstance(config, dict) else {}
     toks = words(cmd) if cmd else []
     raw_name = str(name or '').strip()
@@ -426,13 +452,64 @@ def _parse_m6_label(name, cmd=None, config=None, rows=None, done_rows=None):
 
     model_name = cfg.get('model_name') if isinstance(cfg.get('model_name'), str) and cfg.get('model_name').strip() else None
 
+    cfg_b3 = _cfg_get(cfg, 'phase1_best_of_3')
+    cmd_b3 = _bool_flag(toks, '--phase1-best-of-3', '--no-phase1-best-of-3')
+    if cfg_b3 is not None:
+        raw_b3 = bool(cfg_b3)
+    elif cmd_b3 is not None:
+        raw_b3 = bool(cmd_b3)
+    else:
+        raw_b3 = ('b3' in parts) or ('bestof3' in parts)
+
+    cfg_handover = _cfg_get(cfg, 'handover_curriculum')
+    if cfg_handover is None:
+        cfg_handover = _cfg_get(cfg, 'use_handover_curriculum')
+    cmd_handover = _bool_flag(toks, '--handover-curriculum', '--no-handover-curriculum')
+    if cmd_handover is None:
+        cmd_handover = _bool_flag(toks, '--use-handover-curriculum', '--no-use-handover-curriculum')
+    if cfg_handover is not None:
+        raw_handover = bool(cfg_handover)
+    elif cmd_handover is not None:
+        raw_handover = bool(cmd_handover)
+    else:
+        raw_handover = ('handover' in parts)
+
+    cfg_edge_margin = _cfg_get(cfg, 'edge_log_n_margin')
+    cmd_edge_margin = _bool_flag(toks, '--edge-log-n-margin', '--no-edge-log-n-margin')
+    has_edge_margin = bool(cfg_edge_margin) if cfg_edge_margin is not None else (cmd_edge_margin is True)
+
+    trainer_str = str(cfg.get('trainer') or '').strip().lower()
+    is_rloo_v2_trainer = (
+        trainer_str == 'm6_rloo_v2'
+        or _is_m6_rloo_v2_cmd(toks)
+        or bool(re.search(r'(?:^|[_\-])rloo[_\-]?v2(?:$|[_\-])', raw_name, re.I))
+        or any(isinstance(r, dict) and str(r.get('phase2_algo') or '').strip().lower() == 'rloo_v2' for r in (rows or ()))
+    )
+
+    init_from_raw = str(_cfg_get(cfg, 'init_from') or (flag(toks, '--init-from', str) if toks else '') or '').strip()
+    init_from_is_m63 = bool(
+        init_from_raw
+        and re.search(r'(?:^|[/\\._\-])m\.?6\.?3(?:$|[/\\._\-])|(?:^|[/\\._\-])s6209(?:$|[/\\._\-])', init_from_raw, re.I)
+    )
+
+    is_m63 = (
+        ('m63' in parts)
+        or bool(re.search(r'(?:^|[._\-\s])m\.?6\.3(?:$|[._\-\s])', raw_name, re.I))
+        or bool(model_name and re.search(r'\bm\.?6\.3\b', model_name, re.I))
+        or raw_b3
+        or raw_handover
+        or has_edge_margin
+        or init_from_is_m63
+        or is_rloo_v2_trainer
+    )
+
     cfg_obs_v = str(_cfg_get(cfg, 'obs_version') or '').strip().lower()
     cfg_act_s = str(_cfg_get(cfg, 'action_space') or '').strip().lower()
     cfg_eg_m = str(_cfg_get(cfg, 'edge_gate_mode') or '').strip().lower()
     cmd_obs_v = str(flag(toks, '--obs-version', str) or '').strip().lower() if toks else ''
     cmd_act_s = str(flag(toks, '--action-space', str) or '').strip().lower() if toks else ''
     cmd_eg_m = str(flag(toks, '--edge-gate-mode', str) or '').strip().lower() if toks else ''
-    is_m62 = (
+    is_m62 = (not is_m63) and (
         cfg_obs_v == 'clean_v2'
         or cfg_act_s == 'box_v2'
         or cfg_eg_m == 'softmax_sink'
@@ -450,7 +527,7 @@ def _parse_m6_label(name, cmd=None, config=None, rows=None, done_rows=None):
         or (isinstance(cfg.get('train_cfg'), dict) and bool(cfg['train_cfg'].get('selective_graph')))
     )
     cmd_selective = _bool_flag(toks, '--selective-graph', '--no-selective-graph')
-    is_m61 = (not is_m62) and (
+    is_m61 = (not is_m63) and (not is_m62) and (
         cfg_selective
         or (cmd_selective is True)
         or ('m61' in parts)
@@ -472,9 +549,11 @@ def _parse_m6_label(name, cmd=None, config=None, rows=None, done_rows=None):
     if not param_tag:
         size = str(_cfg_get(cfg, 'size') or '').strip().lower() or None
         if not size and toks:
-            s_flag = flag(toks, '--size', str)
+            s_flag = flag(toks, '--size', str) or flag(toks, '--model-size', str)
             if s_flag:
                 size = s_flag.strip().lower()
+            elif '--m6-flagship' in toks:
+                size = 'flagship'
         if not size:
             for sz in ('small', 'base', 'large', 'xl', 'flagship'):
                 if sz in parts or sz in dot_parts:
@@ -487,6 +566,14 @@ def _parse_m6_label(name, cmd=None, config=None, rows=None, done_rows=None):
             if m_sz:
                 pm = float(m_sz.group(1))
                 param_tag = f'{int(round(pm))}M' if abs(pm - round(pm)) < 1e-6 else f'{pm:g}M'
+
+    if not param_tag and init_from_raw:
+        m_init_pm = re.search(r'(?:^|[/\\._\-a-z])(\d+(?:\.\d+)?)m(?=$|[/\\._\-])', init_from_raw, re.I)
+        if m_init_pm:
+            pm = float(m_init_pm.group(1))
+            param_tag = f'{int(round(pm))}M' if abs(pm - round(pm)) < 1e-6 else f'{pm:g}M'
+        elif re.search(r'(?:^|[/\\._\-])flagship(?:$|[/\\._\-])', init_from_raw, re.I):
+            param_tag = M6_SIZE_PARAMS['flagship']
 
     seed = None
     cfg_seed = _cfg_get(cfg, 'seed')
@@ -501,14 +588,20 @@ def _parse_m6_label(name, cmd=None, config=None, rows=None, done_rows=None):
             pass
     if seed is None:
         m_seed = re.search(r'(?:^|[_\-])s(\d+)$', raw_name, re.I)
+        if not m_seed:
+            m_seed = re.search(r'(?:^|[_\-])s(\d+)(?=[_\-])', raw_name, re.I)
         if m_seed:
             seed = int(m_seed.group(1))
 
-    series = 'AIO M.6.2' if is_m62 else ('AIO M.6.1' if is_m61 else 'AIO M.6')
+    series = 'AIO M.6.3' if is_m63 else ('AIO M.6.2' if is_m62 else ('AIO M.6.1' if is_m61 else 'AIO M.6'))
     if model_name:
         clean_name = re.sub(r'\.PureNeural$', '', model_name).strip()
         clean_name = re.sub(r'^AIO[-_\s]+M\.?6(?=[.\s]|$)', 'AIO M.6', clean_name, flags=re.I)
-        if is_m62:
+        if is_m63:
+            clean_name = re.sub(r'\.ZeroKnob\b', '', clean_name, flags=re.I)
+            if not re.match(r'^AIO M\.6\.3(?=[.\s]|$)', clean_name, flags=re.I):
+                clean_name = re.sub(r'^AIO M\.6(?:\.[12])?(?=[.\s]|$)', 'AIO M.6.3', clean_name, flags=re.I)
+        elif is_m62:
             if not re.match(r'^AIO M\.6\.2(?=[.\s]|$)', clean_name, flags=re.I):
                 clean_name = re.sub(r'^AIO M\.6(?:\.1)?(?=[.\s]|$)', 'AIO M.6.2', clean_name, flags=re.I)
             if not re.search(r'\.ZeroKnob\b', clean_name, flags=re.I):
@@ -517,6 +610,9 @@ def _parse_m6_label(name, cmd=None, config=None, rows=None, done_rows=None):
             clean_name = re.sub(r'^AIO M\.6(?=[.\s]|$)', 'AIO M.6.1', clean_name, flags=re.I)
         base_en = clean_name
         base_zh = clean_name
+    elif is_m63:
+        base_en = f'AIO M.6.3.{param_tag}' if param_tag else 'AIO M.6.3'
+        base_zh = base_en
     elif is_m62:
         base_en = f'AIO M.6.2.{param_tag}.ZeroKnob' if param_tag else 'AIO M.6.2.ZeroKnob'
         base_zh = base_en
@@ -570,7 +666,8 @@ def _parse_m6_label(name, cmd=None, config=None, rows=None, done_rows=None):
         or (phase2_algo == 'aac' and (is_explicit_p2 or stage == ''))
     )
     is_p2_rloo = (not is_explicit_p1) and (not is_p2_aac) and (
-        ('rloo' in parts)
+        is_rloo_v2_trainer
+        or ('rloo' in parts)
         or ('p2' in parts and any(p in parts for p in ('rl', 'rloo', 'ppo', 'fork')))
         or (str(_cfg_get(cfg, 'rl_mode') or '').strip().lower() == 'rloo')
         or (phase2_algo == 'rloo' and is_explicit_p2)
@@ -589,9 +686,40 @@ def _parse_m6_label(name, cmd=None, config=None, rows=None, done_rows=None):
     else:
         raw_dual = ('dual' in parts)
     is_p1_dual = (not is_explicit_p2) and (not is_p2_aac) and (not is_p2_rloo) and raw_dual
+    is_p1_b3 = (not is_explicit_p2) and (not is_p2_aac) and (not is_p2_rloo) and raw_b3
+    is_p1_handover = (not is_explicit_p2) and (not is_p2_aac) and (not is_p2_rloo) and raw_handover
     en_bits = [base_en]
     zh_bits = [base_zh]
-    if is_m62:
+    if is_m63:
+        if is_p2_aac:
+            en_bits.append('Phase 2 Closed-Loop RL')
+            zh_bits.append('二阶段闭环强化学习')
+        elif is_p2_rloo:
+            en_bits.append('Phase 2 Black-Box RL')
+            zh_bits.append('二阶段纯黑盒强化学习')
+        elif is_p1_b3 and is_p1_handover:
+            en_bits.append('Phase 1 Best-of-3 & Handover')
+            zh_bits.append('一阶段三选一闭环与通用交接')
+        elif is_p1_b3:
+            en_bits.append('Phase 1 Best-of-3 Rollout')
+            zh_bits.append('一阶段三选一闭环训练')
+        elif is_p1_handover:
+            en_bits.append('Phase 1 Generalized Handover')
+            zh_bits.append('一阶段通用交接课程训练')
+        elif is_p1_dual:
+            en_bits.append('Phase 1 Dual-Rollout')
+            zh_bits.append('一阶段双轨闭环分歧训练')
+        elif phase1_teacher in ('omniplan', 'priv_teacher'):
+            if is_p1_siso:
+                en_bits.append('Phase 1 Distillation + SISO')
+                zh_bits.append('一阶段蒸馏（含 SISO 覆盖）')
+            else:
+                en_bits.append('Phase 1 Distillation')
+                zh_bits.append('一阶段蒸馏')
+        elif is_explicit_p1 or phase1_teacher == 'oracle':
+            en_bits.append('Phase 1')
+            zh_bits.append('一阶段')
+    elif is_m62:
         if is_p2_aac:
             en_bits.append('Phase 2 Closed-Loop RL')
             zh_bits.append('二阶段闭环强化学习')
@@ -934,8 +1062,11 @@ def _m5_v5_config_total(config):
 
 
 def _m6_cmd_total(toks):
-    """Resolve planned total steps from M.6 / M.7 CLI flags (`--stage`, `--phase1-iters`, `--phase2-iters`)."""
+    """Resolve planned total steps from M.6 / M.7 CLI flags (`--stage`, `--phase1-iters`, `--phase2-iters`, or RLOO v2 `--steps`)."""
     cleaned = [str(t).strip('\'"`;|&') for t in (toks or ())]
+    if _is_m6_rloo_v2_cmd(cleaned):
+        st = _int_flag(cleaned, '--steps')
+        return st if (st is not None and 0 < st < 10**8) else None
     if not (
         _is_m6_cmd(cleaned)
         or _is_m7_cmd(cleaned)
@@ -990,6 +1121,10 @@ def _total_rows(cmd, config=None):
             return tot
         for k in ('iters', 'rows', 'max_iters'):
             v = _cfg_get(config, k)
+            if _finite(v) and 0 < int(v) < 10**8:
+                return int(v)
+        if str(config.get('trainer') or '').strip().lower() == 'm6_rloo_v2':
+            v = _cfg_get(config, 'steps')
             if _finite(v) and 0 < int(v) < 10**8:
                 return int(v)
         v5_cfg_tot = _m5_v5_config_total(config)
@@ -2056,6 +2191,7 @@ def _normalize_eval_curve(eval_rows=None, full_eval_docs=None, best_docs=None, l
             bs = _safe_float(m.group(3))
             sf = _safe_float(m.group(4))
             ml = _safe_float(m.group(5))
+            ib = _safe_float(m.group(6))
             if bs is None and sf is None:
                 continue
             by_key[(st, mode)] = _merge_eval_point(by_key.get((st, mode)), {
@@ -2065,7 +2201,7 @@ def _normalize_eval_curve(eval_rows=None, full_eval_docs=None, best_docs=None, l
                 'safe_pct': round(sf, 2) if sf is not None else None,
                 'dev_score': None,
                 'mean_loss': round(ml, 3) if ml is not None else None,
-                'mean_in_band_pct': None,
+                'mean_in_band_pct': round(ib, 2) if ib is not None else None,
                 'mean_safe_pct': round(sf, 2) if sf is not None else None,
             })
     for src, def_mode in ((eval_rows or (), None), (full_eval_docs or (), 'full_720'), (best_docs or (), None)):
@@ -2437,7 +2573,7 @@ _DEV_LOG_RE = _re.compile(
 )
 _DEV_BENCH_LOG_RE = _re.compile(
     r'\[m[567](?:_search)? dev-(screen|full720) @ step (\d+)\]\s+'
-    r'score=([^\s/]+)/100\s+safe=([^\s%]+)%(?:\s+\(loss=([^\s)]+)\))?'
+    r'score=([^\s/]+)/100\s+safe=([^\s%]+)%(?:\s+\(loss=([^\s,)]+)(?:,\s*ib=([^\s%)]+)%)?[^)]*\))?'
 )
 
 def _sf(x):
@@ -2472,7 +2608,7 @@ def _is_train_toks(toks, train_mods):
             return True
         if _re.search(r'(?:^|[/\\])aio[/\\](?:m[234567][/\\])?train\.py$', tok):
             return True
-        if _re.search(r'(?:^|[/\\])aio[/\\]m[67][/\\]trainer\.py$', tok):
+        if _re.search(r'(?:^|[/\\])aio[/\\]m[67][/\\](?:rloo_v2_)?trainer\.py$', tok):
             return True
         if _re.search(r'(?:^|[/\\])run_m[234567][^/\\]*\.py$', tok):
             return True
@@ -2499,6 +2635,8 @@ def _extract_out_flags(toks):
         vals.append('runs/m5_search_distill')
     elif not vals and any(_re.search(r'(?:^|[/\\])train_m5\.py$', str(t)) or t == 'scripts.train_m5' for t in (toks or ())):
         vals.append('runs/m5_pure_rl')
+    elif not vals and any(_re.search(r'(?:^|[/\\])train_m6_rloo_v2\.py$', str(t)) or t in ('scripts.train_m6_rloo_v2', 'aio.m6.rloo_v2_trainer') for t in (toks or ())):
+        vals.append('runs/m6_rloo_v2')
     elif not vals and any(_re.search(r'(?:^|[/\\])train_m6(?:_[^/\\]*)?\.py$', str(t)) or t in ('scripts.train_m6', 'aio.m6.trainer') for t in (toks or ())):
         vals.append('runs/m6')
     elif not vals and any(_re.search(r'(?:^|[/\\])train_m7(?:_[^/\\]*)?\.py$', str(t)) or t in ('scripts.train_m7', 'aio.m7.trainer') for t in (toks or ())):
@@ -2523,9 +2661,20 @@ def _looks_m5_dir(d, tail_rows, cfg, ledger):
     if isinstance(ledger, dict) and str(ledger.get('schema') or '').strip().lower().startswith(('aio-m5-', 'aio-m6-', 'aio-m7-')):
         return True
     for r in tail_rows or ():
-        if isinstance(r, dict) and ('mean_raw_op' in r or 'aux_sign_acc' in r or 'search_improv_pct' in r or 'distill_loss' in r or 'win_vs_base_pct' in r or ('replay_error' in r and 'wired' in r)):
+        if isinstance(r, dict) and (
+            'mean_raw_op' in r
+            or 'aux_sign_acc' in r
+            or 'search_improv_pct' in r
+            or 'distill_loss' in r
+            or 'win_vs_base_pct' in r
+            or str(r.get('phase2_algo') or '').strip().lower() == 'rloo_v2'
+            or ('replay_error' in r and 'wired' in r)
+        ):
             return True
-    return bool(_re.match(r'^(?:m[567][_-]|aio[-_.]?m\.?[567])', d.name, _re.I))
+    return bool(
+        _re.match(r'^(?:m[567][_-]|aio[-_.]?m\.?[567])', d.name, _re.I)
+        or _re.search(r'(?:^|[_\-])rloo[_\-]?v2(?:$|[_\-])', d.name, _re.I)
+    )
 
 def _build_train_curve(mp, max_points=120, alpha=0.10):
     by_step = {}
@@ -2739,7 +2888,7 @@ def _build_eval_curve(d):
                 for m in _DEV_BENCH_LOG_RE.finditer(txt):
                     mode = 'full_720' if m.group(1) == 'full720' else 'screen'
                     st = int(m.group(2))
-                    bs, sf, ml = _sf(m.group(3)), _sf(m.group(4)), _sf(m.group(5))
+                    bs, sf, ml, ib = _sf(m.group(3)), _sf(m.group(4)), _sf(m.group(5)), _sf(m.group(6))
                     if bs is not None or sf is not None:
                         _merge_pt((st, mode), dict(
                             step=st, mode=mode,
@@ -2747,7 +2896,7 @@ def _build_eval_curve(d):
                             safe_pct=round(sf, 2) if sf is not None else None,
                             dev_score=None,
                             mean_loss=round(ml, 3) if ml is not None else None,
-                            mean_in_band_pct=None,
+                            mean_in_band_pct=round(ib, 2) if ib is not None else None,
                             mean_safe_pct=round(sf, 2) if sf is not None else None,
                         ))
             except OSError:
