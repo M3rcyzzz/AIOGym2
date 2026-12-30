@@ -96,6 +96,7 @@ class M6Config:
     obs_version: str = "m2_legacy"
     action_space: str = "slew_v1"
     edge_gate_mode: str = "sigmoid_sq"
+    phys_log_n: bool = False
 
     def __post_init__(self) -> None:
         if self.size in M6_SIZES:
@@ -129,6 +130,7 @@ class M6Config:
         object.__setattr__(self, "obs_version", obs_v)
         object.__setattr__(self, "action_space", act_s)
         object.__setattr__(self, "edge_gate_mode", eg_m)
+        object.__setattr__(self, "phys_log_n", bool(self.phys_log_n))
 
     @property
     def cf_dim(self) -> int:
@@ -2358,7 +2360,9 @@ class M6Policy(nn.Module):
             k_ring, pipe_ring, edge_ema, ptr_t, filled_t,
         )
         x = torch.cat((h[:, :C] + d_cv, h[:, C:]), dim=1)
-        on_g, key_log_mask, inv_c, inv_m, log_n = self._graph_aux_inputs(cv_mask, mm_slot, w_slot, x.dtype)
+        on_g, key_log_mask, inv_c, inv_m, log_n = self._graph_aux_inputs(
+            cv_mask, mm_slot, w_slot, x.dtype, phys_log_n=self.cfg.phys_log_n
+        )
         hp_slot = prior_slot[..., 2]
 
         step_mask: Optional[torch.Tensor] = None
@@ -2421,7 +2425,9 @@ class M6Policy(nn.Module):
             k_ring, pipe_ring, edge_ema, ptr_t, filled_t,
         )
         x = torch.cat((h[:, :C] + d_cv, h[:, C:]), dim=1)
-        on_g, key_log_mask, inv_c, inv_m, log_n = self._graph_aux_inputs(cv_mask, mm_slot, w_slot, x.dtype)
+        on_g, key_log_mask, inv_c, inv_m, log_n = self._graph_aux_inputs(
+            cv_mask, mm_slot, w_slot, x.dtype, phys_log_n=self.cfg.phys_log_n
+        )
         hp_slot = prior_slot[..., 2]
 
         step_mask: Optional[torch.Tensor] = None
@@ -2450,7 +2456,12 @@ class M6Policy(nn.Module):
 
     @staticmethod
     def _graph_aux_inputs(
-        cv_mask: torch.Tensor, mm_slot: torch.Tensor, w_slot: torch.Tensor, dtype: torch.dtype
+        cv_mask: torch.Tensor,
+        mm_slot: torch.Tensor,
+        w_slot: torch.Tensor,
+        dtype: torch.dtype,
+        *,
+        phys_log_n: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         on = torch.cat((cv_mask, mm_slot), dim=-1)
         w_all = torch.cat((cv_mask, w_slot), dim=-1)
@@ -2458,7 +2469,8 @@ class M6Policy(nn.Module):
         key_log_mask = torch.where((on > 0.5) & (w_all > 0.0), torch.log(w_all.float().clamp_min(1e-6)), torch.full_like(w_all.float(), neg))[:, None, None, :]
         inv_c = cv_mask.float().sum(dim=-1).clamp_min(1.0).reciprocal().to(dtype)[:, None, None]
         inv_m = w_slot.float().sum(dim=-1).clamp_min(1.0).reciprocal().to(dtype)[:, None, None]
-        log_n = torch.log(on.float().sum(dim=-1).clamp_min(1.0) / 16.0).clamp_min(0.0)
+        n_eff = w_all.float().sum(dim=-1) if phys_log_n else on.float().sum(dim=-1)
+        log_n = torch.log(n_eff.clamp_min(1.0) / 16.0).clamp_min(0.0)
         return on, key_log_mask, inv_c, inv_m, log_n
 
     def _extract_temp_prefix(
@@ -2485,7 +2497,9 @@ class M6Policy(nn.Module):
         x = torch.cat((h_cv, h_mv), dim=2)
         cm_f, mm_f, ws_f = cv_mask.contiguous().reshape(B * T, C), mm_slot.contiguous().reshape(B * T, Ms), w_slot.contiguous().reshape(B * T, Ms)
         e_f, hp_f = e_cm.contiguous().reshape(B * T, C, Ms, self.cfg.d_edge), has_prior_slot.contiguous().reshape(B * T, C, Ms)
-        _, key_log_mask, inv_c, inv_m, log_n = self._graph_aux_inputs(cm_f, mm_f, ws_f, dt)
+        _, key_log_mask, inv_c, inv_m, log_n = self._graph_aux_inputs(
+            cm_f, mm_f, ws_f, dt, phys_log_n=self.cfg.phys_log_n
+        )
         on_seq = torch.cat((cv_mask, mm_slot), dim=-1).contiguous()
 
         t0 = int(state.step_count) if state is not None else 0
@@ -2560,7 +2574,9 @@ class M6Policy(nn.Module):
         B, C, _ = h_cv.shape
         x = torch.cat((h_cv, h_mv), dim=1)
         N, dev, dt = x.shape[1], x.device, x.dtype
-        on, key_log_mask, inv_c, inv_m, log_n = self._graph_aux_inputs(cv_mask, mm_slot, w_slot, dt)
+        on, key_log_mask, inv_c, inv_m, log_n = self._graph_aux_inputs(
+            cv_mask, mm_slot, w_slot, dt, phys_log_n=self.cfg.phys_log_n
+        )
         eff_inplace = bool(inplace_state) and (not torch.is_grad_enabled())
 
         n_t = self.cfg.n_temp_layers
@@ -3127,8 +3143,23 @@ def compute_aux_physics_loss(
     }
 
 
-def _balanced_bce(logits: torch.Tensor, target: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    bce = F.binary_cross_entropy_with_logits(logits.float(), target, reduction="none")
+def _balanced_bce(
+    logits: torch.Tensor,
+    target: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    neg_logit_shift: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    z_f = logits.float()
+    if neg_logit_shift is not None:
+        z_eff = torch.where(
+            target > 0.5,
+            z_f,
+            z_f + neg_logit_shift.to(device=z_f.device, dtype=torch.float32),
+        )
+    else:
+        z_eff = z_f
+    bce = F.binary_cross_entropy_with_logits(z_eff, target, reduction="none")
     w_pos = weight * target
     w_neg = weight * (1.0 - target)
     sp, sn = w_pos.sum(), w_neg.sum()
@@ -3141,6 +3172,25 @@ def _balanced_bce(logits: torch.Tensor, target: torch.Tensor, weight: torch.Tens
 _G_NULL_REF: float = (1.0 / (1.0 + math.exp(0.5))) ** 2
 
 
+def _resolve_null_tensor(
+    null_logit: Optional[torch.Tensor],
+    ref: torch.Tensor,
+    *,
+    default: float,
+) -> torch.Tensor:
+    """Broadcast an optional learned null-logit tensor (`()`, `(L,)`, or ND) onto `ref` (detached)."""
+    if null_logit is None:
+        return ref.new_full((1,) * ref.ndim, float(default), dtype=torch.float32)
+    nt = null_logit.detach().to(device=ref.device, dtype=torch.float32)
+    if nt.ndim == 0:
+        return nt.reshape((1,) * ref.ndim)
+    if nt.ndim == 1 and ref.ndim >= 2 and nt.shape[0] == ref.shape[0]:
+        return nt.reshape((nt.shape[0],) + (1,) * (ref.ndim - 1))
+    while nt.ndim < ref.ndim:
+        nt = nt.unsqueeze(-1)
+    return nt
+
+
 def _bg_mass_loss(
     logits: torch.Tensor,
     target: torch.Tensor,
@@ -3149,6 +3199,8 @@ def _bg_mass_loss(
     red_dim: int,
     recv_weight: Optional[torch.Tensor] = None,
     edge_gate_mode: str = "sigmoid_sq",
+    null_logit: Optional[torch.Tensor] = None,
+    n_active: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     pos_f = (target > 0.5).float()
     neg_f = 1.0 - pos_f
@@ -3156,9 +3208,16 @@ def _bg_mass_loss(
     rw = has_neg if recv_weight is None else (recv_weight * has_neg)
     if edge_gate_mode == "softmax_sink":
         z_f = logits.float()
-        n_eff = edge_weight.sum(dim=red_dim, keepdim=True).clamp_min(1.0)
+        n_eff = (
+            n_active.to(device=z_f.device, dtype=torch.float32).clamp_min(1.0)
+            if n_active is not None
+            else edge_weight.sum(dim=red_dim, keepdim=True).clamp_min(1.0)
+        )
         log_w = torch.log(edge_weight.clamp_min(1e-6))
-        sink = _SOFTMAX_SINK_INIT_NULL + torch.log(n_eff)
+        null_t = _resolve_null_tensor(null_logit, z_f, default=_SOFTMAX_SINK_INIT_NULL)
+        sink_shape = list(z_f.shape)
+        sink_shape[red_dim] = 1
+        sink = (null_t + torch.log(n_eff)).expand(*sink_shape)
         z_masked = (z_f + log_w).masked_fill(edge_weight <= 1e-8, -1e9)
         w_s = torch.softmax(torch.cat((z_masked, sink), dim=red_dim), dim=red_dim)
         w_edges = w_s.narrow(red_dim, 0, z_f.shape[red_dim]) * (edge_weight > 1e-8).float()
@@ -3167,9 +3226,60 @@ def _bg_mass_loss(
         g = torch.sigmoid(logits.float()).square() * edge_weight
         g_pos = (g * pos_f).sum(dim=red_dim)
         g_neg = (g * neg_f).sum(dim=red_dim)
-        bg_mass = g_neg / (g_pos + g_neg + _G_NULL_REF + 1e-6)
+        if null_logit is not None:
+            g_null: Union[float, torch.Tensor] = torch.sigmoid(
+                _resolve_null_tensor(null_logit, logits, default=-0.5).squeeze(red_dim)
+            ).square()
+        else:
+            g_null = _G_NULL_REF
+        bg_mass = g_neg / (g_pos + g_neg + g_null + 1e-6)
     den = rw.sum()
     return torch.where(den > 1e-8, (bg_mass * rw).sum() / den.clamp_min(1e-8), torch.zeros_like(den))
+
+
+def _softmax_sink_margin_loss(
+    logits: torch.Tensor,
+    target: torch.Tensor,
+    edge_weight: torch.Tensor,
+    *,
+    red_dim: int,
+    recv_weight: Optional[torch.Tensor] = None,
+    null_logit: Optional[torch.Tensor] = None,
+    n_active: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Scale-invariant softmax-with-sink positive-set NLL (`-log w_pos`) and disconnected sink NLL (`-log w_sink`)."""
+    z_f = logits.float()
+    active_e = edge_weight > 1e-8
+    pos_e = active_e & (target > 0.5)
+    neg_e = active_e & (~pos_e)
+    has_pos = (edge_weight * pos_e.float()).sum(dim=red_dim) > 1e-8
+    has_neg = (edge_weight * neg_e.float()).sum(dim=red_dim) > 1e-8
+    valid_r = has_pos | has_neg
+    rw = valid_r.float() if recv_weight is None else (recv_weight * valid_r.float())
+
+    n_eff = (
+        n_active.to(device=z_f.device, dtype=torch.float32).clamp_min(1.0)
+        if n_active is not None
+        else edge_weight.sum(dim=red_dim, keepdim=True).clamp_min(1.0)
+    )
+    log_w = torch.log(edge_weight.clamp_min(1e-6))
+    null_t = _resolve_null_tensor(null_logit, z_f, default=_SOFTMAX_SINK_INIT_NULL)
+    sink_shape = list(z_f.shape)
+    sink_shape[red_dim] = 1
+    sink = (null_t + torch.log(n_eff)).expand(*sink_shape)
+
+    z_masked = (z_f + log_w).masked_fill(~active_e, -1e9)
+    lse_all = torch.logsumexp(torch.cat((z_masked, sink), dim=red_dim), dim=red_dim)
+
+    z_pos_raw = (z_f + log_w).masked_fill(~pos_e, -1e9)
+    z_pos_safe = torch.where(has_pos.unsqueeze(red_dim), z_pos_raw, torch.zeros_like(z_pos_raw))
+    lse_pos = torch.logsumexp(z_pos_safe, dim=red_dim)
+
+    pos_nll = (lse_all - lse_pos).clamp_min(0.0)
+    sink_nll = (lse_all - sink.squeeze(red_dim)).clamp_min(0.0)
+    nll = torch.where(has_pos, pos_nll, sink_nll)
+    den = rw.sum()
+    return torch.where(den > 1e-8, (nll * rw).sum() / den.clamp_min(1e-8), torch.zeros_like(den))
 
 
 def compute_selective_edge_bce_loss(
@@ -3185,14 +3295,40 @@ def compute_selective_edge_bce_loss(
     t_rel: Optional[torch.Tensor] = None,
     pre: int = 0,
     edge_gate_mode: str = "sigmoid_sq",
+    policy: Optional[M6Policy] = None,
+    null_pipe: Optional[torch.Tensor] = None,
+    null_c2m: Optional[torch.Tensor] = None,
+    null_m2c: Optional[torch.Tensor] = None,
+    log_n_margin: bool = False,
+    log_n_margin_coef: float = 1.0,
     return_metrics: bool = True,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
-    """Training-only balanced BCE + direct background-mass suppression on selective edge logits against `|K_ij| > 0`."""
+    """Training-only balanced BCE + direct background-mass suppression on selective edge logits against `|K_ij| > 0`.
+
+    Optional M.6.3 upgrades (backward-compatible defaults):
+      - Learned null parameters: pass `policy=policy` or explicit `null_pipe`/`null_c2m`/`null_m2c`
+        (or keys `sel_null_pipe`/`sel_null_c2m`/`sel_null_m2c` in `sel_aux`) so `softmax_sink`
+        losses and telemetry use the model's actual learned sink thresholds instead of hardcoded `-2.5`.
+      - `log_n_margin=True`: shifts negative/background BCE threshold by `-log(N_active)` AND
+        adds scale-invariant `softmax_sink` positive-set NLL (`-log w_pos`) so true edges cleanly
+        beat both `z_offmean + log(N)` and `null + log(N)` at `N=48+`.
+    """
     z_pipe = sel_aux["sel_logits_pipe"][:, pre:]
     z_c2m = sel_aux["sel_logits_c2m"][:, :, pre:]
     z_m2c = sel_aux["sel_logits_m2c"][:, :, pre:]
     dev = z_pipe.device
     B, T, C, M = keff.shape
+
+    eff_null_pipe = null_pipe if null_pipe is not None else sel_aux.get("sel_null_pipe")
+    eff_null_c2m = null_c2m if null_c2m is not None else sel_aux.get("sel_null_c2m")
+    eff_null_m2c = null_m2c if null_m2c is not None else sel_aux.get("sel_null_m2c")
+    if policy is not None and policy.cfg.selective_graph:
+        if eff_null_pipe is None and policy.edge_pipe.pipe_null is not None:
+            eff_null_pipe = policy.edge_pipe.pipe_null
+        if eff_null_c2m is None and all(blk.null_c2m is not None for blk in policy.blocks):
+            eff_null_c2m = torch.stack([blk.null_c2m for blk in policy.blocks], dim=0)  # type: ignore[misc]
+        if eff_null_m2c is None and all(blk.null_m2c is not None for blk in policy.blocks):
+            eff_null_m2c = torch.stack([blk.null_m2c for blk in policy.blocks], dim=0)  # type: ignore[misc]
 
     al = alive.to(dev, torch.float32) if alive is not None else torch.ones((B, T), device=dev, dtype=torch.float32)
     cm = (cv_mask.to(dev, torch.float32) > 0.5).float() * al[:, :, None]
@@ -3228,43 +3364,113 @@ def compute_selective_edge_bce_loss(
     m_c2m_lay = m_c2m_slot.unsqueeze(0).expand_as(z_c2m)
     ws_lay = w_slot.unsqueeze(0).expand(z_c2m.shape[0], B, T, 2 * M)
 
-    l_pipe = _balanced_bce(z_pipe, target_slot, w_edge_slot)
-    l_c2m = _balanced_bce(z_c2m, t_lay, w_lay)
-    l_m2c = _balanced_bce(z_m2c, t_lay, w_lay)
+    n_c_act = cm.sum(dim=-1).clamp_min(1.0)[:, :, None, None]          # (B, T, 1, 1)
+    n_m_act = w_slot.sum(dim=-1).clamp_min(1.0)[:, :, None, None]      # (B, T, 1, 1)
+    n_c_act_lay = n_c_act.unsqueeze(0)                                 # (1, B, T, 1, 1)
+    n_m_act_lay = n_m_act.unsqueeze(0)                                 # (1, B, T, 1, 1)
+
+    if log_n_margin:
+        log_c_shift = torch.log(n_c_act)
+        log_m_shift = torch.log(n_m_act)
+        l_pipe = _balanced_bce(z_pipe, target_slot, w_edge_slot, neg_logit_shift=torch.maximum(log_c_shift, log_m_shift))
+        l_c2m = _balanced_bce(z_c2m, t_lay, w_lay, neg_logit_shift=log_c_shift.unsqueeze(0))
+        l_m2c = _balanced_bce(z_m2c, t_lay, w_lay, neg_logit_shift=log_m_shift.unsqueeze(0))
+    else:
+        l_pipe = _balanced_bce(z_pipe, target_slot, w_edge_slot)
+        l_c2m = _balanced_bce(z_c2m, t_lay, w_lay)
+        l_m2c = _balanced_bce(z_m2c, t_lay, w_lay)
     bce_loss = (l_pipe + l_c2m + l_m2c) / 3.0
 
+    n_act_m_pipe = n_m_act if log_n_margin else None
+    n_act_c_pipe = n_c_act if log_n_margin else None
+    n_act_c_lay = n_c_act_lay if log_n_margin else None
+    n_act_m_lay = n_m_act_lay if log_n_margin else None
+
     bg_pipe = 0.5 * (
-        _bg_mass_loss(z_pipe, target_slot, w_edge_slot, red_dim=-1, edge_gate_mode=edge_gate_mode)
-        + _bg_mass_loss(z_pipe, target_slot, m_c2m_slot, red_dim=-2, recv_weight=w_slot, edge_gate_mode=edge_gate_mode)
+        _bg_mass_loss(
+            z_pipe, target_slot, w_edge_slot, red_dim=-1,
+            edge_gate_mode=edge_gate_mode, null_logit=eff_null_pipe, n_active=n_act_m_pipe,
+        )
+        + _bg_mass_loss(
+            z_pipe, target_slot, m_c2m_slot, red_dim=-2, recv_weight=w_slot,
+            edge_gate_mode=edge_gate_mode, null_logit=eff_null_pipe, n_active=n_act_c_pipe,
+        )
     )
-    bg_c2m = _bg_mass_loss(z_c2m, t_lay, m_c2m_lay, red_dim=-2, recv_weight=ws_lay, edge_gate_mode=edge_gate_mode)
-    bg_m2c = _bg_mass_loss(z_m2c, t_lay, w_lay, red_dim=-1, edge_gate_mode=edge_gate_mode)
+    bg_c2m = _bg_mass_loss(
+        z_c2m, t_lay, m_c2m_lay, red_dim=-2, recv_weight=ws_lay,
+        edge_gate_mode=edge_gate_mode, null_logit=eff_null_c2m, n_active=n_act_c_lay,
+    )
+    bg_m2c = _bg_mass_loss(
+        z_m2c, t_lay, w_lay, red_dim=-1,
+        edge_gate_mode=edge_gate_mode, null_logit=eff_null_m2c, n_active=n_act_m_lay,
+    )
     bg_mass_loss = (bg_pipe + bg_c2m + bg_m2c) / 3.0
-    total = bce_loss + bg_mass_loss
+
+    if log_n_margin and edge_gate_mode == "softmax_sink":
+        m_pipe = 0.5 * (
+            _softmax_sink_margin_loss(
+                z_pipe, target_slot, w_edge_slot, red_dim=-1,
+                null_logit=eff_null_pipe, n_active=n_m_act,
+            )
+            + _softmax_sink_margin_loss(
+                z_pipe, target_slot, m_c2m_slot, red_dim=-2, recv_weight=w_slot,
+                null_logit=eff_null_pipe, n_active=n_c_act,
+            )
+        )
+        m_c2m = _softmax_sink_margin_loss(
+            z_c2m, t_lay, m_c2m_lay, red_dim=-2, recv_weight=ws_lay,
+            null_logit=eff_null_c2m, n_active=n_c_act_lay,
+        )
+        m_m2c = _softmax_sink_margin_loss(
+            z_m2c, t_lay, w_lay, red_dim=-1,
+            null_logit=eff_null_m2c, n_active=n_m_act_lay,
+        )
+        margin_nll_loss = (m_pipe + m_c2m + m_m2c) / 3.0
+        total = bce_loss + bg_mass_loss + float(log_n_margin_coef) * margin_nll_loss
+    else:
+        margin_nll_loss = torch.zeros((), device=dev, dtype=torch.float32)
+        total = bce_loss + bg_mass_loss
 
     with torch.no_grad():
-        g_c2m = torch.sigmoid(z_c2m.float()).square() * w_edge_slot.unsqueeze(0)
-        tot_g = g_c2m.sum()
-        has_neg_e = (w_edge_slot * (1.0 - target_slot)).sum() > 1e-8
-        if not return_metrics:
+        if edge_gate_mode == "softmax_sink":
+            z_f = z_c2m.float()
+            n_eff_c = n_c_act_lay if log_n_margin else m_c2m_lay.sum(dim=-2, keepdim=True).clamp_min(1.0)
+            log_w_c = torch.log(m_c2m_lay.clamp_min(1e-6))
+            null_c_t = _resolve_null_tensor(eff_null_c2m, z_f, default=_SOFTMAX_SINK_INIT_NULL)
+            sink_c = (null_c_t + torch.log(n_eff_c)).expand(z_f.shape[0], B, T, 1, 2 * M)
+            z_m_c = (z_f + log_w_c).masked_fill(m_c2m_lay <= 1e-8, -1e9)
+            w_s_c = torch.softmax(torch.cat((z_m_c, sink_c), dim=-2), dim=-2)
+            w_edges_c = w_s_c.narrow(-2, 0, C) * (m_c2m_lay > 1e-8).float()
+            bg_per_mv = (w_edges_c * (1.0 - t_lay)).sum(dim=-2)
+            has_neg_mv = (m_c2m_lay * (1.0 - t_lay)).sum(dim=-2) > 1e-8
+            rw_bg = ws_lay * has_neg_mv.float()
+            den_bg = rw_bg.sum()
+            valid_bg = den_bg > 1e-8
+            bg_frac_t = torch.where(
+                valid_bg,
+                (bg_per_mv * rw_bg).sum() / den_bg.clamp_min(1e-8),
+                torch.zeros_like(den_bg),
+            )
+        else:
+            g_c2m = torch.sigmoid(z_c2m.float()).square() * w_edge_slot.unsqueeze(0)
+            tot_g = g_c2m.sum()
+            has_neg_e = (w_edge_slot * (1.0 - target_slot)).sum() > 1e-8
             valid_bg = has_neg_e & (tot_g > 1e-8)
             bg_frac_t = torch.where(
                 valid_bg,
                 (g_c2m * (1.0 - target_slot.unsqueeze(0))).sum() / tot_g.clamp_min(1e-8),
                 torch.zeros_like(tot_g),
             )
+        if not return_metrics:
             return total, {"sel_bg_frac_t": bg_frac_t, "sel_bg_has_t": valid_bg.to(torch.float32)}
-        bg_frac = (
-            float(((g_c2m * (1.0 - target_slot.unsqueeze(0))).sum() / tot_g.clamp_min(1e-8)).item())
-            if (bool(has_neg_e.item()) and float(tot_g.item()) > 1e-8)
-            else float("nan")
-        )
+        bg_frac = float(bg_frac_t.item()) if bool(valid_bg.item()) else float("nan")
     return total, {
         "sel_bce": float(total.item()),
         "sel_bce_pipe": float(l_pipe.item()),
         "sel_bce_c2m": float(l_c2m.item()),
         "sel_bce_m2c": float(l_m2c.item()),
         "sel_bg_mass": float(bg_mass_loss.item()),
+        "sel_margin_nll": float(margin_nll_loss.item()),
         "sel_bg_frac": bg_frac,
     }
 

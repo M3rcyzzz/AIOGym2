@@ -1,0 +1,786 @@
+"""Generalized Independent Partial-Prior Handover & Continuous Mixed-Scale Curriculum (M.6.3).
+
+Addresses `#591` (`16:06 CST`) directly:
+  "先让训练覆盖方向、连边各自部分已知，规模连续变化，有关和无关回路混在一起。别只补一道 48 路题。"
+
+Two self-contained building blocks (zero conflicts with `aio/m6/trainer.py`):
+  1. `apply_generalized_prior_mask(obs, mode, rng)`:
+     Decouples `gain_sign` (direction) disclosure independently from `pairing` (connectivity)
+     disclosure across 5 modes:
+       - `full`: both `gain_sign` and `pairing` (and `pair_sign` if present) disclosed.
+       - `sign_only`: U1-family — `gain_sign` full or partial, `pairing = 0` (`pair_sign` removed).
+       - `pair_only`: `pairing` full or partial, `gain_sign = 0` (`pair_sign` removed).
+       - `partial_both`: independent Bernoulli masks on `gain_sign` and `pairing` (30%–70% default),
+         so all 4 local prior quadrants (`both`, `sign_only`, `pair_only`, `neither`) coexist inside
+         the same plant.
+       - `none`: U2/blind — both `gain_sign = 0` and `pairing = 0` (`pair_sign` removed).
+     Guarantees zero leakage across all public obs fields and exact shape/dtype/device parity with
+     `aio.m6.trainer._mask_obs_by_prior`.
+
+  2. `sample_continuous_mixed_scale_spec(rng, max_loops=48)` (+ `build_continuous_mixed_scale_batch`):
+     Samples continuous total loop/CV scales `N in [2..max_loops]` (every integer covered, not just
+     `{4, 8, 12, 24}`), mixing BOTH independent decoupled `1x1` loops AND multi-variable coupled
+     sub-blocks (`2x2`, `3x2`, `3x3`, `4x3`, `4x4`, `8x4`, `12x5`) inside the same permuted plant.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import math
+import random
+from typing import Any, Literal, Mapping, Optional, Sequence, Union
+
+import torch
+
+PriorMode = Literal["full", "sign_only", "pair_only", "partial_both", "none"]
+PackKind = Literal["independent_only", "mixed_coupled_and_independent", "multi_coupled", "coupled_only"]
+
+GENERALIZED_PRIOR_MODES: tuple[PriorMode, ...] = (
+    "full",
+    "sign_only",
+    "pair_only",
+    "partial_both",
+    "none",
+)
+
+DEFAULT_PRIOR_MODE_WEIGHTS: dict[PriorMode, float] = {
+    "full": 0.20,
+    "sign_only": 0.20,
+    "pair_only": 0.15,
+    "partial_both": 0.25,
+    "none": 0.20,
+}
+
+DEFAULT_PARTIAL_PROB_RANGE: tuple[float, float] = (0.30, 0.70)
+
+# Canonical coupled MIMO sub-block shapes (ncv, nmv) covering 2x2, 4x3, 8x4, 12x5 plus natural intermediates.
+CONTINUOUS_COUPLED_BLOCK_SHAPES: tuple[tuple[int, int], ...] = (
+    (2, 2),
+    (3, 2),
+    (3, 3),
+    (4, 3),
+    (4, 4),
+    (8, 4),
+    (12, 5),
+)
+
+# Priority weights giving strong representation to canonical (2,2), (4,3), (8,4), (12,5) blocks.
+_COUPLED_SHAPE_WEIGHTS: dict[tuple[int, int], float] = {
+    (2, 2): 2.0,
+    (3, 2): 1.0,
+    (3, 3): 1.0,
+    (4, 3): 2.0,
+    (4, 4): 1.0,
+    (8, 4): 2.0,
+    (12, 5): 2.0,
+}
+
+_COUPLED_BLOCK_FAMILIES: tuple[str, ...] = (
+    "standard_v2",
+    "constraint_conflict_cascade",
+    "boundary_park",
+    "long_delay_rhp",
+    "grade_transition",
+    "periodic_disturbance",
+    "strong_nonlinear",
+)
+
+_INDEP_LOOP_FAMILIES: tuple[str, ...] = (
+    "standard_v2",
+    "boundary_park",
+    "long_delay_rhp",
+    "grade_transition",
+    "periodic_disturbance",
+    "strong_nonlinear",
+)
+
+
+@dataclass(frozen=True)
+class PriorDisclosureMask:
+    """Reusable episode-consistent independent `(sign_mask, pair_mask)` disclosure masks."""
+
+    mode: PriorMode
+    sign_mask: torch.Tensor  # (..., M) bool
+    pair_mask: torch.Tensor  # (..., C, M) bool
+    sign_prob: float
+    pair_prob: float
+
+
+@dataclass(frozen=True)
+class SubBlockSpec:
+    """One subsystem block inside a continuous mixed-scale plant pack."""
+
+    kind: Literal["independent_1x1", "coupled_mimo"]
+    ncv: int
+    nmv: int
+    family: str
+
+
+@dataclass(frozen=True)
+class ContinuousMixedScaleSpec:
+    """Continuous-scale (`N in [min_loops..max_loops]`) mixed coupled + decoupled plant pack spec."""
+
+    n_loops: int
+    total_cv: int
+    total_mv: int
+    pack_kind: PackKind
+    blocks: tuple[SubBlockSpec, ...]
+    coupled_shapes: tuple[tuple[int, int], ...]
+    n_independent: int
+    prior_mode: PriorMode
+    sign_prob: float
+    pair_prob: float
+    zone_cv_fraction: float
+    permute_slots: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "n_loops": int(self.n_loops),
+            "total_cv": int(self.total_cv),
+            "total_mv": int(self.total_mv),
+            "pack_kind": str(self.pack_kind),
+            "blocks": [asdict(b) for b in self.blocks],
+            "coupled_shapes": [list(s) for s in self.coupled_shapes],
+            "n_independent": int(self.n_independent),
+            "prior_mode": str(self.prior_mode),
+            "sign_prob": float(self.sign_prob),
+            "pair_prob": float(self.pair_prob),
+            "zone_cv_fraction": float(self.zone_cv_fraction),
+            "permute_slots": bool(self.permute_slots),
+        }
+
+
+def _to_py_rng(rng: Any) -> random.Random:
+    """Convert `random.Random`, `np.random.Generator`/`RandomState`, `torch.Generator`, `int`, or `None` to `random.Random`."""
+    if rng is None:
+        return random.Random()
+    if isinstance(rng, random.Random):
+        return rng
+    if isinstance(rng, int) and not isinstance(rng, bool):
+        return random.Random(int(rng))
+    if isinstance(rng, torch.Generator):
+        seed_val = int(torch.randint(0, 2**31 - 1, (1,), generator=rng).item())
+        return random.Random(seed_val)
+    if hasattr(rng, "integers"):
+        # numpy.random.Generator
+        return random.Random(int(rng.integers(0, 2**31 - 1)))
+    if hasattr(rng, "randint"):
+        # numpy.random.RandomState or compatible
+        return random.Random(int(rng.randint(0, 2**31 - 1)))
+    raise TypeError(
+        f"Unsupported rng type {type(rng).__name__}; expected random.Random, np.random.Generator, torch.Generator, int, or None"
+    )
+
+
+def _draw_torch_bernoulli(
+    shape: tuple[int, ...],
+    prob: float,
+    py_rng: random.Random,
+    *,
+    device: torch.device,
+) -> torch.Tensor:
+    """Sample a reproducible bool Bernoulli mask without mutating PyTorch's global RNG state."""
+    p = float(prob)
+    if p <= 0.0:
+        return torch.zeros(shape, device=device, dtype=torch.bool)
+    if p >= 1.0:
+        return torch.ones(shape, device=device, dtype=torch.bool)
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(py_rng.randrange(0, 2**63 - 1))
+    u = torch.rand(shape, generator=gen, device="cpu", dtype=torch.float32)
+    return (u < p).to(device=device)
+
+
+def _weighted_choice(py_rng: random.Random, items: Sequence[Any], weights: Sequence[float]) -> Any:
+    total = float(sum(max(0.0, float(w)) for w in weights))
+    if total <= 0.0:
+        return items[py_rng.randrange(len(items))]
+    r = py_rng.random() * total
+    acc = 0.0
+    for item, w in zip(items, weights):
+        acc += max(0.0, float(w))
+        if r <= acc:
+            return item
+    return items[-1]
+
+
+def _validate_mode(mode: str) -> PriorMode:
+    m = str(mode).strip()
+    if m not in GENERALIZED_PRIOR_MODES:
+        raise ValueError(f"Unsupported prior mode={mode!r}; expected one of {GENERALIZED_PRIOR_MODES}")
+    return m  # type: ignore[return-value]
+
+
+def _validate_prob(val: Optional[float], name: str) -> Optional[float]:
+    if val is None:
+        return None
+    p = float(val)
+    if not (math.isfinite(p) and 0.0 <= p <= 1.0):
+        raise ValueError(f"{name} must be finite in [0.0, 1.0], got {val!r}")
+    return p
+
+
+def _as_tensor_preserve(val: Any, *, default_device: torch.device, default_dtype: torch.dtype) -> torch.Tensor:
+    if isinstance(val, torch.Tensor):
+        return val
+    return torch.as_tensor(val, device=default_device, dtype=default_dtype)
+
+
+def _ensure_nonempty_per_sample(
+    mask: torch.Tensor,
+    eligible: torch.Tensor,
+    *,
+    event_dims: int,
+    py_rng: random.Random,
+) -> torch.Tensor:
+    """Ensure every leading sample with any eligible True entry keeps at least one True entry in `mask`."""
+    lead_shape = mask.shape[:-event_dims]
+    ev_shape = mask.shape[-event_dims:]
+    ev_numel = 1
+    for d in ev_shape:
+        ev_numel *= int(d)
+    if ev_numel == 0:
+        return mask
+    lead_numel = 1
+    for d in lead_shape:
+        lead_numel *= int(d)
+    m_flat = mask.reshape(lead_numel, ev_numel)
+    e_flat = eligible.reshape(lead_numel, ev_numel)
+    has_elig = e_flat.any(dim=1)
+    has_kept = (m_flat & e_flat).any(dim=1)
+    need = has_elig & (~has_kept)
+    if not bool(need.any().item()):
+        return mask
+    out = m_flat.clone()
+    for row_i in torch.nonzero(need, as_tuple=False).reshape(-1).tolist():
+        cands = torch.nonzero(e_flat[row_i], as_tuple=False).reshape(-1).tolist()
+        pick = cands[py_rng.randrange(len(cands))]
+        out[row_i, pick] = True
+    return out.reshape(mask.shape)
+
+
+def sample_generalized_prior_mode(
+    rng: Any = None,
+    *,
+    weights: Optional[Mapping[str, float]] = None,
+) -> PriorMode:
+    """Sample one generalized handover prior mode from `{full, sign_only, pair_only, partial_both, none}`."""
+    py_rng = _to_py_rng(rng)
+    w_map = DEFAULT_PRIOR_MODE_WEIGHTS if weights is None else weights
+    ws = [float(w_map.get(m, 0.0)) for m in GENERALIZED_PRIOR_MODES]
+    return _weighted_choice(py_rng, GENERALIZED_PRIOR_MODES, ws)
+
+
+def _sample_mode_probs(
+    mode: PriorMode,
+    py_rng: random.Random,
+    *,
+    sign_prob: Optional[float] = None,
+    pair_prob: Optional[float] = None,
+    partial_prob_range: tuple[float, float] = DEFAULT_PARTIAL_PROB_RANGE,
+) -> tuple[float, float]:
+    lo_p, hi_p = float(partial_prob_range[0]), float(partial_prob_range[1])
+    if not (0.0 <= lo_p <= hi_p <= 1.0):
+        raise ValueError(f"partial_prob_range must satisfy 0 <= lo <= hi <= 1, got {partial_prob_range!r}")
+    sp_in = _validate_prob(sign_prob, "sign_prob")
+    pp_in = _validate_prob(pair_prob, "pair_prob")
+
+    if mode == "full":
+        return 1.0, 1.0
+    if mode == "none":
+        return 0.0, 0.0
+    if mode == "sign_only":
+        if sp_in is not None:
+            return sp_in, 0.0
+        # 50% pure U1 (100% gain_sign known, pairing=0), 50% partial U1 (30%-70% gain_sign known, pairing=0)
+        p_s = 1.0 if (py_rng.random() < 0.5) else py_rng.uniform(lo_p, hi_p)
+        return p_s, 0.0
+    if mode == "pair_only":
+        if pp_in is not None:
+            return 0.0, pp_in
+        # 50% full connectivity known (gain_sign=0), 50% partial connectivity known (gain_sign=0)
+        p_p = 1.0 if (py_rng.random() < 0.5) else py_rng.uniform(lo_p, hi_p)
+        return 0.0, p_p
+    # partial_both: independent disclosure probabilities for direction and connectivity
+    p_s = sp_in if sp_in is not None else py_rng.uniform(lo_p, hi_p)
+    p_p = pp_in if pp_in is not None else py_rng.uniform(lo_p, hi_p)
+    return p_s, p_p
+
+
+def sample_prior_disclosure_mask(
+    obs: Mapping[str, Any],
+    mode: str,
+    rng: Any = None,
+    *,
+    sign_prob: Optional[float] = None,
+    pair_prob: Optional[float] = None,
+    partial_prob_range: tuple[float, float] = DEFAULT_PARTIAL_PROB_RANGE,
+) -> PriorDisclosureMask:
+    """Sample independent `(sign_mask, pair_mask)` matching `obs['gain_sign']` and `obs['pairing']` shapes/devices.
+
+    Call once at episode handover (`k=0`) and pass the returned `PriorDisclosureMask` via `mask=...` to
+    `apply_generalized_prior_mask` on every subsequent tick for time-consistent episode rollouts.
+    """
+    m = _validate_mode(mode)
+    py_rng = _to_py_rng(rng)
+
+    p_ref = obs["pairing"]
+    gs_ref = obs["gain_sign"]
+    p_dev = p_ref.device if isinstance(p_ref, torch.Tensor) else torch.device("cpu")
+    p_dt = p_ref.dtype if isinstance(p_ref, torch.Tensor) else torch.float32
+    gs_dev = gs_ref.device if isinstance(gs_ref, torch.Tensor) else p_dev
+    gs_dt = gs_ref.dtype if isinstance(gs_ref, torch.Tensor) else p_dt
+
+    p_t = _as_tensor_preserve(p_ref, default_device=p_dev, default_dtype=p_dt)
+    gs_t = _as_tensor_preserve(gs_ref, default_device=gs_dev, default_dtype=gs_dt)
+
+    if p_t.ndim < 2:
+        raise ValueError(f"obs['pairing'] must have ndim >= 2 (..., C, M), got shape {tuple(p_t.shape)}")
+    if gs_t.ndim < 1 or gs_t.shape[-1] != p_t.shape[-1]:
+        raise ValueError(
+            f"obs['gain_sign'] shape {tuple(gs_t.shape)} incompatible with obs['pairing'] shape {tuple(p_t.shape)}"
+        )
+
+    p_s, p_p = _sample_mode_probs(
+        m,
+        py_rng,
+        sign_prob=sign_prob,
+        pair_prob=pair_prob,
+        partial_prob_range=partial_prob_range,
+    )
+
+    sign_mask = _draw_torch_bernoulli(tuple(gs_t.shape), p_s, py_rng, device=gs_t.device)
+    pair_mask = _draw_torch_bernoulli(tuple(p_t.shape), p_p, py_rng, device=p_t.device)
+
+    # For default (non-explicit-prob) partial draws on `sign_only` / `pair_only` / `partial_both`, avoid
+    # silently collapsing an entire unit into `none` when nonzero prior entries exist in `obs`.
+    if m == "sign_only" and sign_prob is None and p_s > 0.0:
+        sign_mask = _ensure_nonempty_per_sample(sign_mask, gs_t.abs() > 0.5, event_dims=1, py_rng=py_rng)
+    elif m == "pair_only" and pair_prob is None and p_p > 0.0:
+        pair_mask = _ensure_nonempty_per_sample(pair_mask, p_t.abs() > 0.5, event_dims=2, py_rng=py_rng)
+    elif m == "partial_both":
+        if sign_prob is None and p_s > 0.0:
+            sign_mask = _ensure_nonempty_per_sample(sign_mask, gs_t.abs() > 0.5, event_dims=1, py_rng=py_rng)
+        if pair_prob is None and p_p > 0.0:
+            pair_mask = _ensure_nonempty_per_sample(pair_mask, p_t.abs() > 0.5, event_dims=2, py_rng=py_rng)
+
+    return PriorDisclosureMask(
+        mode=m,
+        sign_mask=sign_mask,
+        pair_mask=pair_mask,
+        sign_prob=float(p_s),
+        pair_prob=float(p_p),
+    )
+
+
+def apply_generalized_prior_mask(
+    obs: Mapping[str, Any],
+    mode: str,
+    rng: Any = None,
+    *,
+    mask: Optional[PriorDisclosureMask] = None,
+    sign_prob: Optional[float] = None,
+    pair_prob: Optional[float] = None,
+    partial_prob_range: tuple[float, float] = DEFAULT_PARTIAL_PROB_RANGE,
+    return_mask: bool = False,
+) -> Union[dict[str, Any], tuple[dict[str, Any], PriorDisclosureMask]]:
+    """Apply generalized independent direction (`gain_sign`) & connectivity (`pairing`) masking to public `obs`.
+
+    Modes:
+      - `full`: preserves `pairing`, `gain_sign`, and `pair_sign` intact (shallow copy, zero mutation).
+      - `sign_only`: U1-family — masks `gain_sign` (full or partial), zeros `pairing`, removes `pair_sign`.
+      - `pair_only`: masks `pairing` (full or partial), zeros `gain_sign`, removes `pair_sign`.
+      - `partial_both`: independently masks `gain_sign` and `pairing` with random Bernoulli masks; if
+        `pair_sign` is present, masks it by `pair_mask & sign_mask` so neither sign nor connectivity leaks.
+      - `none`: U2/blind — zeros both `pairing` and `gain_sign` and removes `pair_sign`.
+
+    Guaranteed zero leakage, zero input mutation, and exact shape/dtype/device parity with `_mask_obs_by_prior`.
+    """
+    m = _validate_mode(mode)
+    if mask is not None:
+        if mask.mode != m:
+            raise ValueError(f"Pre-sampled mask.mode={mask.mode!r} does not match requested mode={m!r}")
+        disc = mask
+    else:
+        disc = sample_prior_disclosure_mask(
+            obs,
+            m,
+            rng,
+            sign_prob=sign_prob,
+            pair_prob=pair_prob,
+            partial_prob_range=partial_prob_range,
+        )
+
+    out = dict(obs)
+    if m == "full":
+        return (out, disc) if return_mask else out
+
+    p_ref = obs["pairing"]
+    gs_ref = obs["gain_sign"]
+    p_dev = p_ref.device if isinstance(p_ref, torch.Tensor) else torch.device("cpu")
+    p_dt = p_ref.dtype if isinstance(p_ref, torch.Tensor) else torch.float32
+    gs_dev = gs_ref.device if isinstance(gs_ref, torch.Tensor) else p_dev
+    gs_dt = gs_ref.dtype if isinstance(gs_ref, torch.Tensor) else p_dt
+
+    p_t = _as_tensor_preserve(p_ref, default_device=p_dev, default_dtype=p_dt)
+    gs_t = _as_tensor_preserve(gs_ref, default_device=gs_dev, default_dtype=gs_dt)
+
+    if m == "none":
+        out["pairing"] = torch.zeros_like(p_t)
+        out["gain_sign"] = torch.zeros_like(gs_t)
+        out.pop("pair_sign", None)
+        return (out, disc) if return_mask else out
+
+    sm = disc.sign_mask.to(device=gs_t.device, dtype=torch.bool)
+    pm = disc.pair_mask.to(device=p_t.device, dtype=torch.bool)
+    if tuple(sm.shape) != tuple(gs_t.shape):
+        raise ValueError(f"sign_mask shape {tuple(sm.shape)} != obs['gain_sign'] shape {tuple(gs_t.shape)}")
+    if tuple(pm.shape) != tuple(p_t.shape):
+        raise ValueError(f"pair_mask shape {tuple(pm.shape)} != obs['pairing'] shape {tuple(p_t.shape)}")
+
+    if m == "sign_only":
+        out["pairing"] = torch.zeros_like(p_t)
+        out["gain_sign"] = gs_t * sm.to(dtype=gs_t.dtype)
+        out.pop("pair_sign", None)
+        return (out, disc) if return_mask else out
+
+    if m == "pair_only":
+        out["pairing"] = p_t * pm.to(dtype=p_t.dtype)
+        out["gain_sign"] = torch.zeros_like(gs_t)
+        # Drop `pair_sign` so gain signs CANNOT leak through signed 2D edges when gain_sign is masked!
+        out.pop("pair_sign", None)
+        return (out, disc) if return_mask else out
+
+    # m == "partial_both"
+    out["pairing"] = p_t * pm.to(dtype=p_t.dtype)
+    out["gain_sign"] = gs_t * sm.to(dtype=gs_t.dtype)
+    if out.get("pair_sign") is not None:
+        ps_ref = out["pair_sign"]
+        ps_dev = ps_ref.device if isinstance(ps_ref, torch.Tensor) else p_dev
+        ps_dt = ps_ref.dtype if isinstance(ps_ref, torch.Tensor) else p_dt
+        ps_t = _as_tensor_preserve(ps_ref, default_device=ps_dev, default_dtype=ps_dt)
+        sm_edge = sm.to(device=ps_t.device).unsqueeze(-2)  # (..., 1, M) broadcasts onto (..., C, M)
+        joint_m = pm.to(device=ps_t.device) & sm_edge
+        if bool(joint_m.any().item()):
+            out["pair_sign"] = ps_t * joint_m.to(dtype=ps_t.dtype)
+        else:
+            out.pop("pair_sign", None)
+    return (out, disc) if return_mask else out
+
+
+def _sample_continuous_loop_count(py_rng: random.Random, min_loops: int, max_loops: int) -> int:
+    """Sample continuous integer loop count `N in [min_loops..max_loops]` (70% uniform + 30% log-uniform)."""
+    if min_loops == max_loops:
+        return int(min_loops)
+    if py_rng.random() < 0.70:
+        return int(py_rng.randint(min_loops, max_loops))
+    lo_l = math.log(float(min_loops))
+    hi_l = math.log(float(max_loops))
+    val = int(round(math.exp(py_rng.uniform(lo_l, hi_l))))
+    return max(min_loops, min(max_loops, val))
+
+
+def sample_continuous_mixed_scale_spec(
+    rng: Any = None,
+    max_loops: int = 48,
+    *,
+    min_loops: int = 2,
+    coupled_shapes: Optional[Sequence[tuple[int, int]]] = None,
+    prior_mode: Optional[str] = None,
+    prior_weights: Optional[Mapping[str, float]] = None,
+) -> ContinuousMixedScaleSpec:
+    """Sample a continuous-scale (`N in [min_loops..max_loops]`) plant pack mixing coupled + decoupled subsystems.
+
+    Honors `#591` (`16:06 CST`):
+      - Continuous total CV/loop scale `N in [2..max_loops]` (every integer covered, not only `{4, 8, 12, 24}`).
+      - Mixes BOTH independent decoupled `1x1` loops AND multi-variable coupled MIMO sub-blocks
+        (`2x2`, `3x2`, `3x3`, `4x3`, `4x4`, `8x4`, `12x5`) inside the same permuted plant pack.
+      - Pairs every sampled plant pack with an independently sampled generalized handover prior mode
+        (`full`, `sign_only`, `pair_only`, `partial_both`, `none`) and target disclosure rates.
+    """
+    lo_n = int(min_loops)
+    hi_n = int(max_loops)
+    if lo_n < 2:
+        raise ValueError(f"min_loops must be >= 2, got {min_loops}")
+    if hi_n < lo_n:
+        raise ValueError(f"max_loops={max_loops} must be >= min_loops={min_loops}")
+
+    shapes_pool: tuple[tuple[int, int], ...] = (
+        CONTINUOUS_COUPLED_BLOCK_SHAPES
+        if coupled_shapes is None
+        else tuple((int(c), int(m)) for c, m in coupled_shapes)
+    )
+    if not shapes_pool:
+        raise ValueError("coupled_shapes must be non-empty")
+    for c_b, m_b in shapes_pool:
+        if c_b < 2 or m_b < 2 or m_b > c_b:
+            raise ValueError(f"Invalid coupled block shape ({c_b}, {m_b}); expected 2 <= nmv <= ncv")
+
+    py_rng = _to_py_rng(rng)
+    n_loops = _sample_continuous_loop_count(py_rng, lo_n, hi_n)
+
+    # Choose pack composition regime
+    min_cpl_c = min(c for c, _ in shapes_pool)
+    can_mixed = n_loops >= (min_cpl_c + 1)
+    can_multi_cpl = n_loops >= (2 * min_cpl_c)
+
+    if not can_mixed:
+        # e.g. N == 2 with min_cpl_c == 2: 50% 2x(1x1) decoupled, 50% single 2x2 coupled
+        exact_fit = [s for s in shapes_pool if s[0] == n_loops]
+        if exact_fit and py_rng.random() < 0.50:
+            pack_kind: PackKind = "coupled_only"
+        else:
+            pack_kind = "independent_only"
+    else:
+        regimes: list[PackKind] = ["independent_only", "mixed_coupled_and_independent"]
+        r_weights: list[float] = [0.25, 0.65]
+        if can_multi_cpl:
+            regimes.append("multi_coupled")
+            r_weights.append(0.10)
+        pack_kind = _weighted_choice(py_rng, regimes, r_weights)
+
+    blocks: list[SubBlockSpec] = []
+    if pack_kind == "independent_only":
+        for _ in range(n_loops):
+            fam = _INDEP_LOOP_FAMILIES[py_rng.randrange(len(_INDEP_LOOP_FAMILIES))]
+            blocks.append(SubBlockSpec(kind="independent_1x1", ncv=1, nmv=1, family=fam))
+    elif pack_kind == "coupled_only":
+        exact_fit = [s for s in shapes_pool if s[0] == n_loops]
+        c_b, m_b = exact_fit[py_rng.randrange(len(exact_fit))]
+        fam = _COUPLED_BLOCK_FAMILIES[py_rng.randrange(len(_COUPLED_BLOCK_FAMILIES))]
+        blocks.append(SubBlockSpec(kind="coupled_mimo", ncv=c_b, nmv=m_b, family=fam))
+    elif pack_kind == "mixed_coupled_and_independent":
+        # Reserve at least 1 independent loop (up to ~75% of N) so coupled & decoupled loops coexist side-by-side!
+        max_cpl_budget = n_loops - 1
+        min_cpl_budget = min(max_cpl_budget, min_cpl_c)
+        target_cpl_budget = py_rng.randint(min_cpl_budget, max_cpl_budget)
+        # Pack 1..3 coupled sub-blocks within `target_cpl_budget`
+        max_n_blocks = 1 if target_cpl_budget < 2 * min_cpl_c else (2 if target_cpl_budget < 12 else 3)
+        target_n_blocks = py_rng.randint(1, max_n_blocks)
+        used_cv = 0
+        for _ in range(target_n_blocks):
+            rem = target_cpl_budget - used_cv
+            cands = [s for s in shapes_pool if s[0] <= rem]
+            if not cands:
+                break
+            c_weights = [_COUPLED_SHAPE_WEIGHTS.get(s, 1.0) for s in cands]
+            c_b, m_b = _weighted_choice(py_rng, cands, c_weights)
+            fam = _COUPLED_BLOCK_FAMILIES[py_rng.randrange(len(_COUPLED_BLOCK_FAMILIES))]
+            blocks.append(SubBlockSpec(kind="coupled_mimo", ncv=c_b, nmv=m_b, family=fam))
+            used_cv += c_b
+        n_indep = n_loops - used_cv
+        assert n_indep >= 1
+        for _ in range(n_indep):
+            fam = _INDEP_LOOP_FAMILIES[py_rng.randrange(len(_INDEP_LOOP_FAMILIES))]
+            blocks.append(SubBlockSpec(kind="independent_1x1", ncv=1, nmv=1, family=fam))
+    else:
+        # multi_coupled: pack >= 2 decoupled MIMO sub-blocks, filling any small remainder (< min_cpl_c) with 1x1 loops
+        used_cv = 0
+        while True:
+            rem = n_loops - used_cv
+            cands = [s for s in shapes_pool if s[0] <= rem]
+            if not cands:
+                break
+            # Prefer shapes that leave either 0 or >= min_cpl_c when possible so we pack >= 2 coupled blocks cleanly
+            if len(blocks) == 0:
+                leave_room = [s for s in cands if (rem - s[0]) >= min_cpl_c]
+                if leave_room:
+                    cands = leave_room
+            c_weights = [_COUPLED_SHAPE_WEIGHTS.get(s, 1.0) for s in cands]
+            c_b, m_b = _weighted_choice(py_rng, cands, c_weights)
+            fam = _COUPLED_BLOCK_FAMILIES[py_rng.randrange(len(_COUPLED_BLOCK_FAMILIES))]
+            blocks.append(SubBlockSpec(kind="coupled_mimo", ncv=c_b, nmv=m_b, family=fam))
+            used_cv += c_b
+        for _ in range(n_loops - used_cv):
+            fam = _INDEP_LOOP_FAMILIES[py_rng.randrange(len(_INDEP_LOOP_FAMILIES))]
+            blocks.append(SubBlockSpec(kind="independent_1x1", ncv=1, nmv=1, family=fam))
+
+    # Shuffle block order before stitching (in addition to CV/MV slot permutation)
+    py_rng.shuffle(blocks)
+
+    p_mode: PriorMode = (
+        _validate_mode(prior_mode)
+        if prior_mode is not None
+        else sample_generalized_prior_mode(py_rng, weights=prior_weights)
+    )
+    p_s, p_p = _sample_mode_probs(p_mode, py_rng)
+
+    n_indep_final = sum(1 for b in blocks if b.kind == "independent_1x1")
+    coupled_shapes_out = tuple((b.ncv, b.nmv) for b in blocks if b.kind == "coupled_mimo")
+    total_cv = sum(b.ncv for b in blocks)
+    total_mv = sum(b.nmv for b in blocks)
+    zone_frac = (py_rng.uniform(0.05, 0.25) if (n_indep_final >= 2 and py_rng.random() < 0.40) else 0.0)
+
+    return ContinuousMixedScaleSpec(
+        n_loops=int(n_loops),
+        total_cv=int(total_cv),
+        total_mv=int(total_mv),
+        pack_kind=pack_kind,
+        blocks=tuple(blocks),
+        coupled_shapes=coupled_shapes_out,
+        n_independent=int(n_indep_final),
+        prior_mode=p_mode,
+        sign_prob=float(p_s),
+        pair_prob=float(p_p),
+        zone_cv_fraction=float(zone_frac),
+        permute_slots=True,
+    )
+
+
+def build_continuous_mixed_scale_batch(
+    spec: ContinuousMixedScaleSpec,
+    *,
+    batch_size: int = 1,
+    steps: int = 64,
+    prehistory_steps: int = 0,
+    quiet: bool = False,
+    seed: int = 0,
+    device: Union[str, torch.device] = "cpu",
+) -> tuple[Any, Any, dict[str, Any]]:
+    """Build a runnable HFlash `(ProcessBatch, SimState, info)` realizing `ContinuousMixedScaleSpec`.
+
+    Stitches all coupled MIMO sub-blocks and independent `1x1` loops block-diagonally with exact zero
+    cross-subsystem gain leakage and full per-unit CV/MV permutation via `_stitch_linear_sub_batches`.
+    """
+    from aio.m5_search.engine import (
+        _SEARCH_STITCH_LOOP_MIXTURE,
+        _enforce_shared_resource_coupling,
+        _mix_hash,
+        _stitch_linear_sub_batches,
+    )
+    from hflash.core.types import DMAX, HORIZON
+    from hflash.core.step import reset
+    from hflash.plants import prior as PR
+
+    B = max(1, int(batch_size))
+    handover_tick = max(0, int(prehistory_steps))
+    control_horizon = max(1, int(steps))
+    total_h = handover_tick + control_horizon
+    nseg_sub = 1 if quiet else 3
+    ep_horizon = None if quiet else max(HORIZON, total_h + 32)
+    env_seed = int(seed)
+
+    sub_batches: list[Any] = []
+    row_names: list[str] = []
+    mv_names: list[str] = []
+    indep_cv_indices: list[int] = []
+    cv_cursor = 0
+
+    # Batch-build independent 1x1 loops in one vectorized PR.build call for speed
+    indep_blocks = [b for b in spec.blocks if b.kind == "independent_1x1"]
+    indep_pool = None
+    if indep_blocks:
+        indep_pool = PR.build(
+            B * len(indep_blocks),
+            seed=int(_mix_hash(env_seed, spec.n_loops, "m63_cont_indep_v1") & 0x3FFFFFFF),
+            dims=(1, 1, 0, 1),
+            mixture=_SEARCH_STITCH_LOOP_MIXTURE,
+            device="cpu",
+            dtype=torch.float32,
+            nseg=nseg_sub,
+            dmax=DMAX,
+            permute_slots=False,
+            quiet=bool(quiet),
+            episode_horizon=ep_horizon,
+            event_anchor_tick=(None if quiet else handover_tick),
+            event_rollout_horizon=(None if quiet else control_horizon),
+            event_phase_mode=("legacy" if quiet else "five_regime"),
+        )
+
+    indep_i = 0
+    cpl_i = 0
+    for blk in spec.blocks:
+        if blk.kind == "independent_1x1":
+            assert indep_pool is not None
+            sb = indep_pool.select_units(range(indep_i * B, (indep_i + 1) * B))
+            sub_batches.append(sb)
+            row_names.append(f"indep{indep_i}_cv")
+            mv_names.append(f"indep{indep_i}_mv")
+            indep_cv_indices.append(cv_cursor)
+            cv_cursor += 1
+            indep_i += 1
+        else:
+            b_cpl_raw = PR.build(
+                B,
+                seed=int(_mix_hash(env_seed, cpl_i, blk.ncv, blk.nmv, "m63_cont_cpl_v1") & 0x3FFFFFFF),
+                dims=(int(blk.ncv), int(blk.nmv), 0, 1),
+                family=str(blk.family),
+                device="cpu",
+                dtype=torch.float32,
+                nseg=nseg_sub,
+                dmax=DMAX,
+                permute_slots=False,
+                quiet=bool(quiet),
+                episode_horizon=ep_horizon,
+                event_anchor_tick=(None if quiet else handover_tick),
+                event_rollout_horizon=(None if quiet else control_horizon),
+                event_phase_mode=("legacy" if quiet else "five_regime"),
+            )
+            # Enforce strong off-diagonal physical coupling on small shared-resource sub-blocks (<= 4x4);
+            # larger MIMO sub-blocks (8x4, 12x5) retain natural prior.build multi-variable coupling.
+            if blk.ncv <= 4 and blk.nmv <= 4:
+                b_cpl = _enforce_shared_resource_coupling(
+                    b_cpl_raw,
+                    seed=env_seed + 1009 * (cpl_i + 1),
+                    quiet=bool(quiet),
+                    handover_tick=handover_tick,
+                    control_horizon=control_horizon,
+                )
+            else:
+                b_cpl = b_cpl_raw
+            sub_batches.append(b_cpl)
+            row_names.extend(f"cpl{cpl_i}_cv{r}" for r in range(blk.ncv))
+            mv_names.extend(f"cpl{cpl_i}_mv{c}" for c in range(blk.nmv))
+            cv_cursor += int(blk.ncv)
+            cpl_i += 1
+
+    zone_loops: list[int] = []
+    if spec.zone_cv_fraction > 0.0 and len(indep_cv_indices) >= 2:
+        rng_z = random.Random(int(_mix_hash(env_seed, spec.n_loops, "m63_cont_zone_v1")) & 0x7FFFFFFF)
+        k_z = max(1, min(len(indep_cv_indices) - 1, int(round(spec.zone_cv_fraction * len(indep_cv_indices)))))
+        zone_loops = sorted(rng_z.sample(indep_cv_indices, k=k_z))
+
+    extra_meta: dict[str, Any] = {
+        "m63_continuous_scale": True,
+        "m63_spec": spec.to_dict(),
+        "stitch_zone_loops": tuple(int(i) for i in zone_loops),
+    }
+    batch = _stitch_linear_sub_batches(
+        sub_batches,
+        seed=env_seed,
+        quiet=bool(quiet),
+        total_h=total_h,
+        permute_slots=bool(spec.permute_slots),
+        zone_loop_indices=zone_loops,
+        row_names=row_names,
+        mv_names=mv_names,
+        extra_meta=extra_meta,
+    )
+    dev = torch.device(device)
+    if dev.type != "cpu":
+        batch = batch.to(dev)
+    st0 = reset(batch, calm=bool(quiet))
+    info = {
+        "spec": spec.to_dict(),
+        "zone_loops": tuple(int(i) for i in zone_loops),
+        "total_cv": int(batch.ncv),
+        "total_mv": int(batch.nmv),
+    }
+    return batch, st0, info
+
+
+__all__ = [
+    "CONTINUOUS_COUPLED_BLOCK_SHAPES",
+    "ContinuousMixedScaleSpec",
+    "DEFAULT_PARTIAL_PROB_RANGE",
+    "DEFAULT_PRIOR_MODE_WEIGHTS",
+    "GENERALIZED_PRIOR_MODES",
+    "PackKind",
+    "PriorDisclosureMask",
+    "PriorMode",
+    "SubBlockSpec",
+    "apply_generalized_prior_mask",
+    "build_continuous_mixed_scale_batch",
+    "sample_continuous_mixed_scale_spec",
+    "sample_generalized_prior_mode",
+    "sample_prior_disclosure_mask",
+]
