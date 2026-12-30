@@ -58,11 +58,25 @@ from aio.m6.privileged import (
     extract_m6_priv_step_features, load_priv_teacher_checkpoint, select_priv_state,
 )
 from aio.m6.dual_rollout import (
+    BestOf3RolloutSelection,
+    compute_best_of_3_outcomes_and_weights,
     compute_dual_outcomes_and_weights,
     compute_dual_pub_flip_telemetry,
     compute_public_target_step_cost,
     pack_dual_trajectory,
+    pack_tri_trajectory,
     stack_dual_frames,
+    stack_tri_frames,
+)
+from aio.m6.handover_curriculum import (
+    DEFAULT_PRIOR_MODE_WEIGHTS,
+    GENERALIZED_PRIOR_MODES,
+    PriorDisclosureMask,
+    apply_generalized_prior_mask,
+    build_continuous_mixed_scale_batch,
+    sample_continuous_mixed_scale_spec,
+    sample_generalized_prior_mode,
+    sample_prior_disclosure_mask,
 )
 from aio.m6.paired_recovery import (
     PairedForkSnapshot, capture_paired_fork_snapshot, choose_paired_fork_plan, collect_paired_recovery_traj,
@@ -141,6 +155,17 @@ class M6TrainConfig:
     phase1_dual_w_max: float = 3.0
     phase1_dual_self_anchor: float = 0.15
     phase1_dual_dagger_mult: float = 0.50
+    phase1_best_of_3: bool = False
+    phase1_best_of_3_ora_margin: float = 0.02
+    phase1_best_of_3_damping: float = 0.85
+    handover_curriculum: bool = False
+    handover_prior_mix: Optional[dict[str, float]] = None
+    handover_continuous_scale_prob: float = 0.35
+    handover_max_loops: int = 48
+    edge_log_n_margin: bool = False
+    edge_log_n_margin_coef: float = 1.0
+    edge_phys_log_n: bool = False
+    compact_ms: bool = True
     rma_align_coef: float = 0.0
     phase1_iters: int = 500
     phase1_lr: float = 1.5e-4
@@ -278,6 +303,34 @@ class M6TrainConfig:
             raise ValueError(
                 f"phase1_dual_w_max ({self.phase1_dual_w_max}) must be >= phase1_dual_w_min ({self.phase1_dual_w_min})"
             )
+        self.phase1_best_of_3 = bool(self.phase1_best_of_3)
+        if self.phase1_best_of_3 and self.phase1_teacher == "priv_teacher":
+            raise ValueError("phase1_best_of_3 requires phase1_teacher in ('omniplan', 'oracle'), got 'priv_teacher'")
+        _b3_m = float(self.phase1_best_of_3_ora_margin)
+        if not (math.isfinite(_b3_m) and 0.0 <= _b3_m < 1.0):
+            raise ValueError(f"phase1_best_of_3_ora_margin must be finite in [0.0, 1.0), got {self.phase1_best_of_3_ora_margin}")
+        self.phase1_best_of_3_ora_margin = _b3_m
+        _b3_d = float(self.phase1_best_of_3_damping)
+        if not (math.isfinite(_b3_d) and 0.0 < _b3_d <= 1.0):
+            raise ValueError(f"phase1_best_of_3_damping must be finite in (0.0, 1.0], got {self.phase1_best_of_3_damping}")
+        self.phase1_best_of_3_damping = _b3_d
+        self.handover_curriculum = bool(self.handover_curriculum)
+        if self.handover_prior_mix is not None:
+            self.handover_prior_mix = parse_handover_prior_mix(self.handover_prior_mix)
+        _hc_p = float(self.handover_continuous_scale_prob)
+        if not (math.isfinite(_hc_p) and 0.0 <= _hc_p <= 1.0):
+            raise ValueError(f"handover_continuous_scale_prob must be in [0.0, 1.0], got {self.handover_continuous_scale_prob}")
+        self.handover_continuous_scale_prob = _hc_p
+        if int(self.handover_max_loops) < 2:
+            raise ValueError(f"handover_max_loops must be >= 2, got {self.handover_max_loops}")
+        self.handover_max_loops = int(self.handover_max_loops)
+        self.edge_log_n_margin = bool(self.edge_log_n_margin)
+        _em_c = float(self.edge_log_n_margin_coef)
+        if not (math.isfinite(_em_c) and _em_c >= 0.0):
+            raise ValueError(f"edge_log_n_margin_coef must be finite and >= 0.0, got {self.edge_log_n_margin_coef}")
+        self.edge_log_n_margin_coef = _em_c
+        self.edge_phys_log_n = bool(self.edge_phys_log_n)
+        self.compact_ms = bool(self.compact_ms)
         if self.phase2_algo not in ("rloo", "aac"):
             raise ValueError(f"Unsupported phase2_algo={self.phase2_algo!r}; valid: ('rloo', 'aac')")
         if self.phase2_algo == "rloo" and int(self.phase2_groups) < 2 and self.stage in ("all", "phase2") and int(self.phase2_iters) > 0:
@@ -386,6 +439,7 @@ class M6TrainConfig:
             obs_version=str(self.obs_version),
             action_space=str(self.action_space),
             edge_gate_mode=str(self.edge_gate_mode),
+            phys_log_n=bool(self.edge_phys_log_n),
         )
 
     def to_phase1_ticket_config(self) -> SearchDistillConfig:
@@ -706,6 +760,106 @@ def _slice_obs_rows(obs: Mapping[str, Any], idx: torch.Tensor, batch_size: int) 
             if (isinstance(v, torch.Tensor) and v.ndim >= 1 and int(v.shape[0]) == batch_size) else v)
         for k, v in obs.items()
     }
+
+
+def parse_handover_prior_mix(raw: Union[str, Mapping[str, float]]) -> dict[str, float]:
+    """Parse and validate generalized handover prior weights across `GENERALIZED_PRIOR_MODES`."""
+    if isinstance(raw, Mapping):
+        items = {str(k).strip(): float(v) for k, v in raw.items()}
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return dict(DEFAULT_PRIOR_MODE_WEIGHTS)
+        if s.startswith("{"):
+            parsed = json.loads(s)
+            if not isinstance(parsed, Mapping):
+                raise ValueError(f"handover_prior_mix JSON must decode to a dict, got {type(parsed).__name__}")
+            items = {str(k).strip(): float(v) for k, v in parsed.items()}
+        else:
+            items = {}
+            for tok in s.split(","):
+                tok = tok.strip()
+                if not tok:
+                    continue
+                if ":" in tok:
+                    k, v = tok.split(":", 1)
+                elif "=" in tok:
+                    k, v = tok.split("=", 1)
+                else:
+                    raise ValueError(f"Invalid handover_prior_mix entry {tok!r}; expected 'mode:weight'")
+                items[k.strip()] = float(v.strip())
+    else:
+        raise TypeError(f"handover_prior_mix must be a str or mapping, got {type(raw).__name__}")
+
+    if not items:
+        raise ValueError("handover_prior_mix must specify at least one prior mode weight")
+    out: dict[str, float] = {}
+    for k, v in items.items():
+        if k not in GENERALIZED_PRIOR_MODES:
+            raise ValueError(f"Unknown handover_prior_mix mode {k!r}; valid: {GENERALIZED_PRIOR_MODES}")
+        if not (math.isfinite(v) and v >= 0.0):
+            raise ValueError(f"handover_prior_mix weight for {k!r} must be finite and >= 0.0, got {v!r}")
+        out[k] = float(v)
+    if sum(out.values()) <= 0.0:
+        raise ValueError("handover_prior_mix weights must sum to > 0.0")
+    return out
+
+
+def _repeat_prior_disclosure_mask(mask: Optional[PriorDisclosureMask], k: int) -> Optional[PriorDisclosureMask]:
+    if mask is None:
+        return None
+    return PriorDisclosureMask(
+        mode=mask.mode,
+        sign_mask=mask.sign_mask.repeat_interleave(int(k), dim=0),
+        pair_mask=mask.pair_mask.repeat_interleave(int(k), dim=0),
+        sign_prob=mask.sign_prob,
+        pair_prob=mask.pair_prob,
+    )
+
+
+def _select_prior_disclosure_mask(mask: Optional[PriorDisclosureMask], idx: torch.Tensor) -> Optional[PriorDisclosureMask]:
+    if mask is None:
+        return None
+    return PriorDisclosureMask(
+        mode=mask.mode,
+        sign_mask=mask.sign_mask.index_select(0, idx.to(device=mask.sign_mask.device, dtype=torch.long)).detach().clone(),
+        pair_mask=mask.pair_mask.index_select(0, idx.to(device=mask.pair_mask.device, dtype=torch.long)).detach().clone(),
+        sign_prob=mask.sign_prob,
+        pair_prob=mask.pair_prob,
+    )
+
+
+def _can_use_compact_ms_from_obs(obs_m: Mapping[str, Any], *, enabled: bool) -> bool:
+    """Hoisted once-per-episode check for PR #756 compact `Ms=M` fast-path (0 per-tick syncs)."""
+    if not enabled:
+        return False
+    mm = obs_m["mv_mask"]
+    gs = obs_m["gain_sign"]
+    mm_t = mm if isinstance(mm, torch.Tensor) else torch.as_tensor(mm)
+    gs_t = gs if isinstance(gs, torch.Tensor) else torch.as_tensor(gs, device=mm_t.device)
+    any_dual = ((mm_t > 0.5) & (gs_t.to(device=mm_t.device).abs() <= 0.5)).any()
+    return not bool(any_dual.item())
+
+
+def _bad_compact_ms_tensor(seq: Mapping[str, Any]) -> torch.Tensor:
+    """Return 0-D bool tensor that is True iff any active dual slot or time-varying sign prevents compact `Ms=M`."""
+    dm_raw = seq["dual_mv"]
+    dm = (dm_raw > 0.5) if dm_raw.is_floating_point() else dm_raw.to(dtype=torch.bool)
+    mm_on = seq["mv_mask"] > 0.5
+    ss = seq["s_sign"]
+    bad = (dm & mm_on).any()
+    if int(ss.shape[1]) > 1:
+        bad = bad | (((ss[:, 1:] != ss[:, :1]) & mm_on[:, 1:] & mm_on[:, :1]).any())
+    return bad
+
+
+def _can_use_compact_ms_from_seq(seq: Mapping[str, Any], *, enabled: bool) -> bool:
+    """Hoisted once-per-batch check for PR #756 compact `Ms=M` fast-path (0 per-microbatch syncs)."""
+    if not enabled:
+        return False
+    if "compact_ms" in seq:
+        return bool(seq["compact_ms"])
+    return not bool(_bad_compact_ms_tensor(seq).item())
 
 
 def sample_phase2_ticket(p2_idx: int, cfg: M6TrainConfig) -> SearchTicket:
@@ -1383,43 +1537,720 @@ class M6Trainer:
             h_q = _u64_float(hfn(int(self.p1_ticket_cfg.seed), int(iter_idx), "m5_search_quiet_v1"))
             if (h_q < PHASE1_QUIET_PROB) and (tkt.domain != "hflash_linear" or tkt.family not in _NON_QUIET_LINEAR_FAMILIES):
                 tkt = SearchTicket(**{**asdict(tkt), "quiet": True})
-        if self.cfg.phase1_dual_rollout:
+        if self.cfg.phase1_best_of_3:
+            tkt = SearchTicket(**{**asdict(tkt), "batch_size": max(1, int(tkt.batch_size) // 3)})
+        elif self.cfg.phase1_dual_rollout:
             tkt = SearchTicket(**{**asdict(tkt), "batch_size": max(1, int(tkt.batch_size) // 2)})
         return tkt
+
+    def _will_use_continuous_scale(self, step_idx: int) -> bool:
+        cfg = self.cfg
+        if (
+            (not bool(cfg.handover_curriculum))
+            or float(cfg.handover_continuous_scale_prob) <= 0.0
+            or (self.batch_builder is not build_batch_for_search_ticket)
+        ):
+            return False
+        hc_rng = random.Random(_mix_hash(int(cfg.seed), int(step_idx), "m63_handover_curr_v1") & 0x7FFFFFFF)
+        return hc_rng.random() < float(cfg.handover_continuous_scale_prob)
+
+    def _load_phase1_episode(
+        self,
+        step_idx: int,
+        t_ctrl: int,
+        prefetcher: Optional[SearchBatchPrefetcher],
+        *,
+        branch_div: int,
+    ) -> tuple[ProcessBatch, SimState, SearchTicket, str, str, str, str, int, bool, Optional[PriorDisclosureMask], float]:
+        """Load one Phase 1 episode batch, optionally applying M.6.3 generalized handover curriculum."""
+        cfg, dev = self.cfg, self.device
+        t0 = time.perf_counter()
+        tkt = self._sample_phase1_ticket(step_idx - 1)
+        if not bool(cfg.handover_curriculum):
+            batch, state, _ = (
+                prefetcher.get(tkt, device=dev)
+                if (prefetcher is not None and self.batch_builder is build_batch_for_search_ticket)
+                else self.batch_builder(tkt, steps=t_ctrl, device=dev)
+            )
+            return (
+                batch, state, tkt,
+                str(tkt.domain), str(tkt.family), str(tkt.prior_mode), str(tkt.prehistory_mode),
+                int(tkt.prehistory_steps), bool(tkt.quiet), None, time.perf_counter() - t0,
+            )
+
+        hc_rng = random.Random(_mix_hash(int(cfg.seed), int(step_idx), "m63_handover_curr_v1") & 0x7FFFFFFF)
+        use_cont = (
+            float(cfg.handover_continuous_scale_prob) > 0.0
+            and (self.batch_builder is build_batch_for_search_ticket)
+            and (hc_rng.random() < float(cfg.handover_continuous_scale_prob))
+        )
+        if use_cont:
+            spec = sample_continuous_mixed_scale_spec(
+                hc_rng, max_loops=int(cfg.handover_max_loops), prior_weights=cfg.handover_prior_mix,
+            )
+            b_cap = int(cfg.phase1_batch_size)
+            if spec.total_cv >= 40:
+                b_cap = min(b_cap, int(cfg.max_batch_48))
+            elif spec.total_cv >= 20:
+                b_cap = min(b_cap, int(cfg.max_batch_24))
+            b_cont = max(1, b_cap // max(1, int(branch_div)))
+            pre_ep = min(int(cfg.max_prehistory), int(tkt.prehistory_steps))
+            quiet_ep = bool(tkt.quiet)
+            cont_seed = _train_seed(step_idx - 1, int(cfg.seed) + 63_000, "m63_cont_env")
+            batch, state, _ = build_continuous_mixed_scale_batch(
+                spec, batch_size=b_cont, steps=t_ctrl, prehistory_steps=pre_ep,
+                quiet=quiet_ep, seed=cont_seed, device=dev,
+            )
+            eff_domain = "hflash_handover_cont"
+            eff_family = f"cont_{spec.pack_kind}_n{spec.total_cv}x{spec.total_mv}"
+            eff_prior_mode = str(spec.prior_mode)
+            eff_pre_mode = (
+                "prbs"
+                if (eff_prior_mode == "none" or (eff_prior_mode != "full" and pre_ep > 0 and hc_rng.random() < 0.5))
+                else str(tkt.prehistory_mode)
+            )
+        else:
+            batch, state, _ = (
+                prefetcher.get(tkt, device=dev)
+                if (prefetcher is not None and self.batch_builder is build_batch_for_search_ticket)
+                else self.batch_builder(tkt, steps=t_ctrl, device=dev)
+            )
+            eff_domain = str(tkt.domain)
+            eff_family = str(tkt.family)
+            eff_prior_mode = str(sample_generalized_prior_mode(hc_rng, weights=cfg.handover_prior_mix))
+            pre_ep = int(tkt.prehistory_steps)
+            quiet_ep = bool(tkt.quiet)
+            eff_pre_mode = "prbs" if eff_prior_mode == "none" else str(tkt.prehistory_mode)
+
+        obs0_raw = hflash_observe(batch, state, 0, units="normalized", unpaired=False)
+        gen_prior_mask = sample_prior_disclosure_mask(obs0_raw, eff_prior_mode, hc_rng)
+        return (
+            batch, state, tkt,
+            eff_domain, eff_family, eff_prior_mode, eff_pre_mode,
+            pre_ep, quiet_ep, gen_prior_mask, time.perf_counter() - t0,
+        )
+
+    @torch.no_grad()
+    def _phase1_collect_best_of_3(
+        self, step_idx: int, prefetcher: Optional[SearchBatchPrefetcher] = None
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Outcome-verified Best-of-3 CRN Phase 1 collection: `argmin(Student, OmniPlan, Damped-WCL-Oracle)`."""
+        cfg, dev, t_ctrl = self.cfg, self.device, int(self.cfg.episode_steps)
+        fp64 = dev.type == "cpu"
+        was_train = self.policy.training
+        self.policy.eval()
+
+        (
+            batch, state, tkt,
+            eff_domain, eff_family, eff_prior_mode, eff_pre_mode,
+            pre, quiet_ep, gen_prior_mask, t_env_s,
+        ) = self._load_phase1_episode(step_idx, t_ctrl, prefetcher, branch_div=3)
+        t0_r = time.perf_counter()
+        sim_dev, B_tri, C, M = batch.device, int(batch.n), int(batch.ncv), int(batch.nmv)
+        use_hc = gen_prior_mask is not None
+        obs_unpaired = (not use_hc) and (eff_prior_mode == "none")
+
+        use_omni = cfg.phase1_teacher == "omniplan"
+        need_aux = (self.aux_heads is not None) and (float(cfg.aux_coef) > 0.0)
+        obs0 = hflash_observe(batch, state, 0, units="normalized", unpaired=obs_unpaired)
+        mm_orig = (obs0["mv_mask"].to(dev) > 0.5)
+        prior_b = (
+            _build_training_prior(obs0, prior_mode="full", seed=tkt.env_seed, device=dev)
+            if use_hc
+            else _build_training_prior(obs0, prior_mode=eff_prior_mode, seed=tkt.env_seed, device=dev)
+        )
+
+        def _mask_obs(obs_in: Mapping[str, Any], pb: torch.Tensor, gpm: Optional[PriorDisclosureMask]) -> Mapping[str, Any]:
+            if gpm is not None:
+                return apply_generalized_prior_mask(obs_in, eff_prior_mode, mask=gpm)
+            return _mask_obs_by_prior(obs_in, pb, eff_prior_mode)
+
+        obs0_m = _mask_obs(obs0, prior_b, gen_prior_mask)
+        ep_compact_ms = _can_use_compact_ms_from_obs(obs0_m, enabled=bool(cfg.compact_ms))
+        mv_sign_known_0 = obs0_m["gain_sign"].to(dev).abs() > 0.5
+        art3_ora_bm = (
+            mv_sign_known_0
+            if use_hc
+            else compute_art3_identifiable_mask(prior_b, teacher_kind="oracle_m2", prior_mode=eff_prior_mode, device=dev)
+        )
+        outer_pi_orig = compute_outer_pi_sp_mask(batch, device=dev)
+        has_outer_pi = bool(outer_pi_orig.any().item())
+        wcl_tanh_cap = float(cfg.omni_wcl_tanh_cap)
+        ora_damping = float(cfg.phase1_best_of_3_damping)
+        told_u = (~(mm_orig & (~mv_sign_known_0))).all(dim=-1)
+
+        gen = torch.Generator(device="cpu").manual_seed(((int(cfg.seed) * 1000003) ^ (int(step_idx) * 7919) ^ 0x6D61696E) & 0x7FFFFFFF)
+        gauge_orig = sample_gauge_aug(
+            B_tri, C, M, prob=(float(cfg.gauge_aug_prob) if cfg.gauge_invariance_aug else 0.0),
+            seed=((int(cfg.seed) * 1000003) ^ (int(step_idx) * 31337) ^ 0x47415547), device=dev,
+        )
+        batch_orig, prior_orig, gen_prior_mask_orig = batch, prior_b, gen_prior_mask
+
+        teacher_ctl: Optional[AIOM2Controller] = None
+        t_use_nom, t_pis, prev_act_stu = False, False, None
+        t_stu_buf: list[list[torch.Tensor]] = [[] for _ in range(7)]
+        stu_clip_l: list[dict[str, Any]] = []
+        if use_omni:
+            assert self.phase1_teacher_net is not None
+            t_use_nom = getattr(self.phase1_teacher_net, "slew_coord_version", "capped_v1") == "nominal_v2"
+            big_gpu = dev.type == "cuda" and torch.cuda.is_available() and int(torch.cuda.get_device_properties(dev).total_memory) >= 40_000_000_000
+            teacher_ctl = AIOM2Controller(
+                self.phase1_teacher_net, device=dev, amp=self.use_bf16,
+                max_batch=(max(1, B_tri) if big_gpu else None), sync_every=0, strict_finite=False,
+            )
+            teacher_ctl.reset()
+            teacher_ctl._units = "normalized"
+
+        damped_ora = AdaptiveCausalOracleM2(
+            horizon=int(cfg.oracle_horizon),
+            replan_every=max(1, int(cfg.oracle_replan_every)),
+            move_suppression=1.25,
+            nonlinear_move_suppression=2.40,
+            damped_move_suppression=3.50,
+            mech_move_suppression=1.25,
+            unstable_move_suppression=0.25,
+            fast_linear_kernels=True,
+            wired_closed_loop=True,
+        )
+        damped_ora.reset(batch_orig)
+
+        obs_v, act_s = self.m6_cfg.obs_version, self.m6_cfg.action_space
+        is_box_v2 = act_s == "box_v2"
+        need_box_tr = is_box_v2 or (obs_v == "clean_v2")
+        obs_tr: Optional[M6ObsTracker] = None
+        pol_st: Optional[M6State] = None
+        ema_st: Optional[M6State] = None
+        prev_yt = state.yt.clone()
+        seq_buf: dict[str, list[torch.Tensor]] = {k: [] for k in _SEQ_KEYS}
+        pi_int = torch.zeros((B_tri, M), device=dev, dtype=torch.float32)
+        cum_du_bm = torch.zeros((B_tri, M), device=dev, dtype=torch.float32)
+
+        def _rec_stu_b3(obs_m_sub: Mapping[str, Any], obs_clip_sub: Optional[Mapping[str, Any]] = None) -> None:
+            nonlocal t_pis
+            enc = encode_public_obs_m2_dual(
+                obs_m_sub, prev_act_stu, device=dev, dtype=torch.float32, units="normalized", use_nominal_slew=t_use_nom,
+            )
+            for i_t in range(7):
+                t_stu_buf[i_t].append(enc[i_t])
+            t_pis = bool(enc[7])
+            if obs_clip_sub is not None:
+                stu_clip_l.append({ck: obs_clip_sub[ck] for ck in _CLIP_OBS_KEYS if obs_clip_sub.get(ck) is not None})
+
+        # Shared causal prehistory (identical across all 3 CRN branches)
+        for k_p in range(pre):
+            obs_p = hflash_observe(batch, state, k_p, units="normalized", unpaired=obs_unpaired)
+            obs_p_m = _mask_obs(obs_p, prior_b, gen_prior_mask)
+            feats = extract_m6_step_features(
+                apply_gauge_to_obs(obs_p_m, gauge_orig), obs_tr, units="normalized",
+                use_nominal_slew=self.m6_cfg.use_nominal_slew, obs_version=obs_v, action_space=act_s, device=dev,
+            )
+            obs_tr = feats[7]
+            for k_nm, ft in zip(_SEQ_KEYS, feats[:7]):
+                seq_buf[k_nm].append(ft)
+            if teacher_ctl is not None:
+                teacher_ctl.act(obs_p_m)
+                _rec_stu_b3(obs_p_m)
+            with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
+                pol_st = self.policy.step(*feats[:7], pol_st, inplace_state=True, compact_ms=ep_compact_ms)["state"]
+                if not use_omni:
+                    ema_st = self.ema_policy.step(*feats[:7], ema_st, inplace_state=True, compact_ms=ep_compact_ms)["state"]
+            a_inc, pi_int = _incumbent_prehistory_action(obs_p, mode=eff_pre_mode, k=k_p, b=B_tri, m=M, gen=gen, pi_int=pi_int, device=dev)
+            _, clip_p = compute_public_write_auth_and_clip(obs_p, a_inc, device=dev, unbatched=False, use_fp64=fp64)
+            exec_p = clip_p * (~(state.fail | state.tripped)).to(device=dev, dtype=torch.float32)[:, None]
+            cum_du_bm = cum_du_bm + exec_p.abs()
+            if need_box_tr:
+                du_req_box_p = slew_action_to_box_v2(exec_p, obs_p, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev, dtype=torch.float32)
+                obs_tr = obs_tr.with_prev_act(sim_action_to_gauge(exec_p, gauge_orig), prev_du_req_box=du_req_box_p)
+            else:
+                obs_tr = obs_tr.with_prev_act(sim_action_to_gauge(exec_p, gauge_orig))
+            prev_yt = state.yt.clone()
+            if teacher_ctl is not None:
+                teacher_ctl._prev_act = exec_p.detach().clone()
+                prev_act_stu = exec_p.detach().clone()
+            state, _ = hflash_step(batch, state, exec_p.to(sim_dev, batch.dtype), k_p, guard_mode=cfg.guard_mode, calm=bool(quiet_ep), unpermute=True)
+
+        # Hard Art. 3 + quiet anti-leak eligibility gate computed strictly at handoff
+        quiet_mask_u = torch.full((B_tri,), bool(quiet_ep), device=dev, dtype=torch.bool)
+        mv_unknown_sign = mm_orig & (~mv_sign_known_0)
+        mv_exc_handoff = (pre >= BLIND_START) & (cum_du_bm > 1e-3)
+        blind_unexcited_u = (mv_unknown_sign & (~mv_exc_handoff)).any(dim=-1)
+        if C > 1 and gen_prior_mask_orig is not None and gen_prior_mask_orig.mode != "full":
+            pair_hidden_bm = (~gen_prior_mask_orig.pair_mask.to(device=dev, dtype=torch.bool)).any(dim=-2) & mm_orig
+            blind_unexcited_u = blind_unexcited_u | (pair_hidden_bm & (~mv_exc_handoff)).any(dim=-1)
+        ora_eligible_u = (~quiet_mask_u) & (~blind_unexcited_u)
+        any_ora_elig = bool(ora_eligible_u.any().item())
+
+        # Exact 3-branch CRN fork: 3*u+0 = Student, 3*u+1 = OmniPlan (or EMA), 3*u+2 = Damped-WCL-Oracle
+        rep_idx = torch.arange(B_tri, device=sim_dev, dtype=torch.long).repeat_interleave(3)
+        batch, state = batch.select_units(rep_idx), state.select_units(rep_idx)
+        B3 = 3 * B_tri
+        obs_tr = _expand_obs_tracker(obs_tr, 3)
+        prior_3 = prior_b.repeat_interleave(3, dim=0)
+        gen_prior_mask_3 = _repeat_prior_disclosure_mask(gen_prior_mask, 3)
+        gauge_3 = gauge_orig.repeat_interleave(3) if gauge_orig is not None else None
+        outer_pi_3 = outer_pi_orig.repeat_interleave(3, dim=0)
+        told_3 = told_u.repeat_interleave(3, dim=0)
+        prev_yt = prev_yt.repeat_interleave(3, dim=0)
+        stu_idx = torch.arange(0, B3, 3, device=dev, dtype=torch.long)
+        omni_idx = torch.arange(1, B3, 3, device=dev, dtype=torch.long)
+        ora_idx = torch.arange(2, B3, 3, device=dev, dtype=torch.long)
+        stu_idx_sim, ora_idx_sim = stu_idx.to(sim_dev), ora_idx.to(sim_dev)
+
+        aux_oracle: Optional[AdaptiveCausalOracleM2] = None
+        wcl_aux = bool(cfg.wired_closed_loop_aux)
+        if need_aux:
+            aux_oracle = AdaptiveCausalOracleM2(
+                horizon=128, replan_every=999999, fast_linear_kernels=True, wired_closed_loop=wcl_aux,
+            )
+            aux_oracle.reset(batch)
+
+        tri_trip_s = (state.fail | state.tripped).to(device=dev, dtype=torch.bool)[0::3]
+        tri_trip_o = tri_trip_s.clone()
+        tri_trip_c = tri_trip_s.clone()
+
+        ora_l, fut_l, auth_l, alive_l, cost_l = [], [], [], [], []
+        clean_c_l: list[torch.Tensor] = []
+        ucap_c_l: list[torch.Tensor] = []
+        tr_c_l: list[torch.Tensor] = []
+        aux_tr_l: list[torch.Tensor] = []
+        aux_buf: dict[str, list[torch.Tensor]] = {k: [] for k in ("keff", "dead_norm", "sprof", "is_rhp", "is_frozen", "err_true", "in_flight_eff", "dist_eff", "is_stuck")}
+        has_lin: Optional[torch.Tensor] = None
+        self._pair_fresh_this_step = False
+        pair_max_u = min(
+            int(cfg.paired_recovery_max_units),
+            2 if (C >= 40 or str(eff_domain) in ("hflash_mech", "hflash_mother")) else (4 if C >= 20 else int(cfg.paired_recovery_max_units)),
+        )
+        do_pair, pair_h_rec, pair_t_fork, pair_rng = choose_paired_fork_plan(
+            cfg.paired_recovery_prob, t_ctrl, pre, cfg.paired_recovery_horizon,
+            need_blind_wait=(eff_prior_mode != "full" or has_outer_pi), seed=cfg.seed, step_idx=step_idx,
+            quiet=bool(quiet_ep), prior_mode=str(eff_prior_mode),
+        )
+        pair_snap: Optional[PairedForkSnapshot] = None
+
+        for t_i in range(t_ctrl):
+            k_sim = pre + t_i
+            if do_pair and t_i == pair_t_fork and pair_rng is not None:
+                pair_snap = capture_paired_fork_snapshot(
+                    t_i, k_sim, state.select_units(stu_idx_sim), pol_st,
+                    select_obs_tracker(obs_tr, stu_idx), prev_yt.index_select(0, stu_idx.to(prev_yt.device)),
+                    stu_idx=torch.arange(B_tri, device=dev, dtype=torch.long), need_stu=True,
+                    max_units=pair_max_u, rng=pair_rng, device=dev, sim_device=sim_dev,
+                    prefer_mask=outer_pi_orig.any(dim=-1) if has_outer_pi else None,
+                )
+            obs_t = hflash_observe(batch, state, k_sim, units="normalized", unpaired=obs_unpaired)
+            obs_t_m = _mask_obs(obs_t, prior_3, gen_prior_mask_3)
+            obs_t_stu = apply_gauge_to_obs(obs_t_m, gauge_3)
+            box_geom_t = (
+                _resolve_tick_box_geom(obs_t, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev)
+                if need_box_tr else None
+            )
+            feats = extract_m6_step_features(
+                obs_t_stu, obs_tr, units="normalized",
+                use_nominal_slew=self.m6_cfg.use_nominal_slew, obs_version=obs_v, action_space=act_s, device=dev,
+            )
+            cv_f, mv_f, pair_pr, cm, mm, s_sign, dual_mv, obs_tr = feats
+            for k_nm, ft in zip(_SEQ_KEYS, feats[:7]):
+                seq_buf[k_nm].append(ft)
+            alive_pre = (~(state.fail | state.tripped)).to(device=dev, dtype=torch.bool)
+
+            # Branch 0: Student
+            stu_f = tuple(t.index_select(0, stu_idx) for t in feats[:7])
+            with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
+                out_s = self.policy.step(*stu_f, pol_st, inplace_state=True, compact_ms=ep_compact_ms)
+            pol_st = out_s["state"]
+            obs_s_raw = _slice_obs_rows(obs_t, stu_idx, B3)
+            obs_s_stu = _slice_obs_rows(obs_t_stu, stu_idx, B3)
+            box_geom_s = _resolve_tick_box_geom(obs_s_raw, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev) if need_box_tr else None
+            du_req_box_stu: Optional[torch.Tensor] = None
+            if is_box_v2:
+                assert box_geom_s is not None
+                db_s = out_s["delta_box_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
+                a_s_sim = _box_to_slew_with_geom(db_s, box_geom_s)
+                auth_s, a_stu = compute_public_write_auth_and_clip(obs_s_raw, a_s_sim, device=dev, unbatched=False, use_fp64=fp64)
+                du_req_box_stu = _clip_delta_box_with_geom(db_s, auth_s & alive_pre[0::3, None], box_geom_s)
+                a_stu_gauge = sim_action_to_gauge(a_stu, gauge_orig)
+            else:
+                a_s_raw = out_s["a_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
+                auth_s_g, a_stu_g = compute_public_write_auth_and_clip(
+                    (obs_s_stu if gauge_orig is not None else obs_s_raw), a_s_raw, device=dev, unbatched=False, use_fp64=fp64
+                )
+                a_stu_gauge = a_stu_g
+                if gauge_orig is not None:
+                    auth_s, a_stu = compute_public_write_auth_and_clip(
+                        obs_s_raw, gauge_action_to_sim(a_stu_g, gauge_orig), device=dev, unbatched=False, use_fp64=fp64
+                    )
+                else:
+                    auth_s, a_stu = auth_s_g, a_stu_g
+            a_stu_can = (a_stu * s_sign[0::3] * mm[0::3]).clamp(-1.0, 1.0)
+
+            # Branch 1: OmniPlan (or EMA Student public baseline when phase1_teacher=='oracle')
+            obs_o_raw = _slice_obs_rows(obs_t, omni_idx, B3)
+            obs_o_m = _slice_obs_rows(obs_t_m, omni_idx, B3)
+            du_req_box_omni: Optional[torch.Tensor] = None
+            if use_omni:
+                assert teacher_ctl is not None
+                a_omni_raw = teacher_ctl.act(obs_o_m).to(dev, torch.float32).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
+                auth_o, a_omni = compute_public_write_auth_and_clip(obs_o_raw, a_omni_raw, device=dev, unbatched=False, use_fp64=fp64)
+                _rec_stu_b3(_slice_obs_rows(obs_t_m, stu_idx, B3), obs_s_raw)
+            else:
+                omni_f = tuple(t.index_select(0, omni_idx) for t in feats[:7])
+                with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
+                    out_e = self.ema_policy.step(*omni_f, ema_st, inplace_state=True, compact_ms=ep_compact_ms)
+                ema_st = out_e["state"]
+                if is_box_v2:
+                    box_geom_o = _resolve_tick_box_geom(obs_o_raw, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev)
+                    db_e = out_e["delta_box_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
+                    auth_o, a_omni = compute_public_write_auth_and_clip(obs_o_raw, _box_to_slew_with_geom(db_e, box_geom_o), device=dev, unbatched=False, use_fp64=fp64)
+                    du_req_box_omni = _clip_delta_box_with_geom(db_e, auth_o & alive_pre[1::3, None], box_geom_o)
+                else:
+                    a_e_raw = out_e["a_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
+                    obs_o_stu = _slice_obs_rows(obs_t_stu, omni_idx, B3)
+                    auth_o_g, a_e_g = compute_public_write_auth_and_clip(
+                        (obs_o_stu if gauge_orig is not None else obs_o_raw), a_e_raw, device=dev, unbatched=False, use_fp64=fp64
+                    )
+                    if gauge_orig is not None:
+                        auth_o, a_omni = compute_public_write_auth_and_clip(
+                            obs_o_raw, gauge_action_to_sim(a_e_g, gauge_orig), device=dev, unbatched=False, use_fp64=fp64
+                        )
+                    else:
+                        auth_o, a_omni = auth_o_g, a_e_g
+            a_omni_can = (a_omni * s_sign[1::3] * mm[1::3]).clamp(-1.0, 1.0)
+
+            # Branch 2: Damped-WCL-Oracle (STRICTLY skipped on quiet & unexcited blind units!)
+            if any_ora_elig:
+                st_c = state.select_units(ora_idx_sim)
+                obs_c = _slice_obs_rows(obs_t, ora_idx, B3)
+                ss_c, mm_c = s_sign[2::3], mm[2::3]
+                obs_clean_c = compute_obs_clean_mask(batch_orig, st_c, obs_c, k_sim, teacher_kind="oracle_m2", device=dev)
+                if batch_orig.cap is not None:
+                    cu_p = (batch_orig.cap.active_at(k_sim) & (~damped_ora._observable_cap_mask(batch_orig, st_c, k_sim))).to(torch.float32)
+                    cap_unobs_c = ((permute_action(cu_p, batch_orig.mv_perm) > 0.5) if batch_orig.mv_perm is not None else (cu_p > 0.5)).to(dev)
+                else:
+                    cap_unobs_c = torch.zeros((B_tri, M), device=dev, dtype=torch.bool)
+                mv_conf_raw = obs_c.get("mv_confirmed")
+                mv_conf_c = (
+                    (mv_conf_raw.to(dev) > 0.5) if isinstance(mv_conf_raw, torch.Tensor)
+                    else (torch.as_tensor(mv_conf_raw, device=dev) > 0.5)
+                ) if mv_conf_raw is not None else torch.ones((B_tri, M), device=dev, dtype=torch.bool)
+                a_oc_r, a_op_r = damped_ora.query(
+                    batch_orig, st_c, k_sim, ss_c, mm_c * mv_conf_c.float(), unit_mask=ora_eligible_u,
+                )
+                tr_step_c = (
+                    damped_ora._wired_trusted_pub.to(dev, dtype=torch.bool)
+                    if damped_ora._wired_trusted_pub is not None
+                    else torch.ones((B_tri, M), device=dev, dtype=torch.bool)
+                )
+                a_pub_c = (a_oc_r.to(dev) * ss_c).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0).masked_fill(~tr_step_c, 0.0)
+                a_pub_c = (a_pub_c * ora_damping).masked_fill(~ora_eligible_u[:, None], 0.0)
+                auth_c, a_ora = compute_public_write_auth_and_clip(obs_c, a_pub_c, device=dev, unbatched=False, use_fp64=fp64)
+                a_ora = a_ora.masked_fill((~tr_step_c) | (~ora_eligible_u[:, None]), 0.0)
+                if wcl_tanh_cap > 0.0 and has_outer_pi:
+                    opi_act = outer_pi_orig & tr_step_c & ora_eligible_u[:, None]
+                    a_ora = torch.where(opi_act, wcl_tanh_cap * torch.tanh(a_ora / wcl_tanh_cap), a_ora)
+                auth_c = auth_c & ora_eligible_u[:, None]
+                a_ora_can = (a_ora * ss_c * mm_c).clamp(-1.0, 1.0)
+                a_ora_plan = (a_op_r.to(dev, torch.float32).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0) * ora_damping).masked_fill(~ora_eligible_u[:, None, None], 0.0)
+            else:
+                obs_clean_c = torch.zeros(B_tri, device=dev, dtype=torch.bool)
+                cap_unobs_c = torch.zeros((B_tri, M), device=dev, dtype=torch.bool)
+                tr_step_c = torch.zeros((B_tri, M), device=dev, dtype=torch.bool)
+                auth_c = torch.zeros((B_tri, M), device=dev, dtype=torch.bool)
+                a_ora = torch.zeros((B_tri, M), device=dev, dtype=torch.float32)
+                a_ora_can = torch.zeros((B_tri, M), device=dev, dtype=torch.float32)
+                a_ora_plan = torch.zeros((B_tri, M, 5), device=dev, dtype=torch.float32)
+
+            clean_c_l.append(obs_clean_c)
+            ucap_c_l.append(cap_unobs_c)
+            tr_c_l.append(tr_step_c)
+
+            a_can_3 = torch.zeros((B3, M), device=dev, dtype=torch.float32)
+            a_can_3[0::3] = a_stu_can
+            a_can_3[1::3] = a_omni_can
+            a_can_3[2::3] = a_ora_can
+            auth_3 = torch.zeros((B3, M), device=dev, dtype=torch.bool)
+            auth_3[0::3] = auth_s
+            auth_3[1::3] = auth_o
+            auth_3[2::3] = auth_c
+
+            if is_box_v2:
+                assert box_geom_t is not None
+                ora_l.append(box_v2_to_y(_slew_to_box_with_geom(a_can_3, box_geom_t).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)))
+            else:
+                ora_l.append(sim_action_to_gauge(a_can_3, gauge_3))
+            auth_l.append(auth_3)
+            alive_l.append(alive_pre)
+
+            if need_aux:
+                a_plan_3 = torch.zeros((B3, M, 5), device=dev, dtype=torch.float32)
+                a_plan_3[2::3] = a_ora_plan
+                if is_box_v2:
+                    assert box_geom_t is not None
+                    fut_l.append(box_v2_to_y(_slew_to_box_with_geom(a_plan_3, box_geom_t).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)))
+                else:
+                    fut_l.append(sim_action_to_gauge(a_plan_3, gauge_3))
+                priv = extract_privileged_snapshot(batch, state, prev_yt, k_sim, told_mask=told_3, s_sign=s_sign, device=dev)
+                has_lin = priv["has_linear"].detach().clone() if has_lin is None else has_lin
+                assert aux_oracle is not None
+                aux_oracle.ensure_linearized(batch, state, k_sim)
+                sr_t = aux_oracle.extract_step_response_targets(batch, s_sign, mm, k_sim)
+                if wcl_aux:
+                    tr_aux_t = (
+                        aux_oracle._wired_trusted_pub.to(dev, dtype=torch.bool)
+                        if aux_oracle._wired_trusted_pub is not None
+                        else (mm > 0.5)
+                    )
+                    aux_tr_l.append(tr_aux_t)
+                keff_t, sprof_t, rhp_t = (sr_t[0].to(dev), sr_t[1].to(dev), sr_t[2].to(dev)) if sr_t is not None else (
+                    priv["k_eff_raw"], torch.zeros((B3, C, M, 4), device=dev), torch.zeros((B3, C, M), device=dev)
+                )
+                if is_box_v2:
+                    assert box_geom_t is not None
+                    keff_t, sprof_t = _scale_sr_targets_with_geom(keff_t, sprof_t, box_geom_t)
+                else:
+                    keff_t, sprof_t = scale_sr_targets_for_gauge(keff_t, sprof_t, gauge_3)
+                fr_t, stk_t = extract_fault_targets_m2(batch, state, k_sim, device=dev)
+                for k_a, v_a in zip(aux_buf, (keff_t, priv["dd_norm"], sprof_t, rhp_t, fr_t, priv["err_true"], priv["p_cv"][..., 10], priv["p_cv"][..., 12], stk_t)):
+                    aux_buf[k_a].append(v_a)
+
+            exec_t = torch.zeros((B3, M), device=dev, dtype=torch.float32)
+            exec_t[0::3] = a_stu
+            exec_t[1::3] = a_omni
+            exec_t[2::3] = a_ora
+            exec_t = exec_t * alive_pre[:, None].float()
+
+            prev_act_g = sim_action_to_gauge(exec_t, gauge_3)
+            prev_act_g[0::3] = a_stu_gauge * alive_pre[0::3, None].float()
+            if need_box_tr:
+                assert box_geom_t is not None
+                du_req_box_next = _slew_to_box_with_geom(exec_t, box_geom_t)
+                if is_box_v2 and du_req_box_stu is not None:
+                    du_req_box_next[0::3] = du_req_box_stu
+                    if du_req_box_omni is not None:
+                        du_req_box_next[1::3] = du_req_box_omni
+                elif (not is_box_v2) and gauge_3 is not None:
+                    du_req_box_next = slew_action_to_box_v2(prev_act_g, obs_t_stu, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev, dtype=torch.float32)
+                obs_tr = obs_tr.with_prev_act(prev_act_g, prev_du_req_box=du_req_box_next)
+            else:
+                obs_tr = obs_tr.with_prev_act(prev_act_g)
+            prev_yt = state.yt.clone()
+            if teacher_ctl is not None:
+                teacher_ctl._prev_act = exec_t[1::3].detach().clone()
+                prev_act_stu = exec_t[0::3].detach().clone()
+
+            state, out_t = hflash_step(batch, state, exec_t.to(sim_dev, batch.dtype), k_sim, guard_mode=cfg.guard_mode, calm=bool(quiet_ep), unpermute=True)
+            ct, evt = _step_cost(out_t, dev, extra_dead=~alive_pre)
+            tri_trip_s = tri_trip_s | (~alive_pre[0::3]) | evt[0::3]
+            tri_trip_o = tri_trip_o | (~alive_pre[1::3]) | evt[1::3]
+            tri_trip_c = tri_trip_c | (~alive_pre[2::3]) | evt[2::3]
+            cost_l.append(ct)
+
+        pin_cpu = (dev.type == "cuda") and torch.cuda.is_available()
+        if t_ctrl > 0:
+            c_post = torch.stack(cost_l, dim=1)
+            costs_stu, costs_omni, costs_ora = c_post[0::3], c_post[1::3], c_post[2::3]
+        else:
+            costs_stu = torch.zeros((B_tri, 0), device=dev, dtype=torch.float32)
+            costs_omni = torch.zeros((B_tri, 0), device=dev, dtype=torch.float32)
+            costs_ora = torch.zeros((B_tri, 0), device=dev, dtype=torch.float32)
+        safe_stu = ~tri_trip_s
+        safe_omni = ~tri_trip_o
+        safe_ora = (~tri_trip_c) & ora_eligible_u
+        dagger_eligible_b3 = torch.ones(B_tri, device=dev, dtype=torch.bool)
+        b3_sel = compute_best_of_3_outcomes_and_weights(
+            costs_stu, safe_stu,
+            costs_omni, safe_omni,
+            costs_ora, safe_ora,
+            quiet_mask=quiet_mask_u,
+            ora_eligible=ora_eligible_u,
+            dagger_eligible=dagger_eligible_b3,
+            ora_margin=float(cfg.phase1_best_of_3_ora_margin),
+            quiet_weight=1.0,
+            w_min=float(cfg.phase1_dual_w_min),
+            w_max=float(cfg.phase1_dual_w_max),
+            self_anchor=float(cfg.phase1_dual_self_anchor),
+            dagger_mult=float(cfg.phase1_dual_dagger_mult),
+            use_omni=use_omni,
+            blind_mask=blind_unexcited_u,
+        )
+
+        ora_all = stack_tri_frames(ora_l, B_tri)
+        auth_all = stack_tri_frames(auth_l, B_tri)
+        alive_c = stack_tri_frames(alive_l, B_tri)
+        mm_ctrl = stack_tri_frames(seq_buf["mv_mask"][pre:], B_tri)
+        act_mask = auth_all & (mm_ctrl > 0.5) & alive_c[:, :, None]
+
+        # Strict H2 + H3 + anti-leak supervision mask on Branch 2 (Damped-WCL-Oracle)
+        tr_c_all = torch.stack(tr_c_l, dim=1)
+        clean_c_all = torch.stack(clean_c_l, dim=1)
+        ucap_c_all = torch.stack(ucap_c_l, dim=1)
+        port_ok_c = tr_c_all | (outer_pi_orig[:, None, :] & (~tr_c_all))
+        act_mask[2::3] = (
+            act_mask[2::3]
+            & clean_c_all[:, :, None]
+            & port_ok_c
+            & (~ucap_c_all)
+            & ora_eligible_u[:, None, None]
+        )
+
+        if bool(b3_sel.is_all_trip.any().item()):
+            act_mask[b3_sel.keep_rows[b3_sel.is_all_trip]] = False
+        if float(cfg.phase1_dual_self_anchor) <= 0.0 and bool(b3_sel.is_stu_win.any().item()):
+            act_mask[b3_sel.keep_rows[b3_sel.is_stu_win]] = False
+
+        # OmniPlan student-state DAgger relabeling when Branch 1 (OmniPlan) wins
+        k_dag = int(b3_sel.is_stu_dagger.sum().item())
+        if use_omni and k_dag > 0:
+            assert self.phase1_teacher_net is not None
+            dag_src_rows = b3_sel.keep_rows[b3_sel.is_stu_dagger]
+            dag_u_idx = dag_src_rows // 3
+            mb_t = 16 if C >= 40 else (32 if C >= 20 else 64)
+            t_cv, t_mv, t_pair, t_cm, t_mm, t_ss, t_dual = (
+                torch.stack(buf, dim=1).index_select(0, dag_u_idx) for buf in t_stu_buf
+            )
+            mu_chunks_d: list[torch.Tensor] = []
+            for b0 in range(0, k_dag, mb_t):
+                b1 = min(k_dag, b0 + mb_t)
+                with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
+                    mu_c, *_ = self.phase1_teacher_net.forward_seq(
+                        t_cv[b0:b1], t_mv[b0:b1], t_pair[b0:b1], t_cm[b0:b1], t_mm[b0:b1],
+                        dual_mv=t_dual[b0:b1], pair_is_signed=t_pis, canonical_sign=t_ss[b0:b1], force_dual=False,
+                    )
+                mu_chunks_d.append(mu_c[:, pre:].float())
+            a_dag_raw = (torch.tanh(torch.cat(mu_chunks_d, dim=0)) * t_mm[:, pre:] * t_ss[:, pre:]).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
+            clip_flat = {
+                k: torch.stack([d[k].index_select(0, dag_u_idx.to(d[k].device)) for d in stu_clip_l], dim=1).reshape(k_dag * t_ctrl, M)
+                for k in stu_clip_l[0]
+            }
+            auth_d_f, pub_d_f = compute_public_write_auth_and_clip(clip_flat, a_dag_raw.reshape(k_dag * t_ctrl, M), device=dev, unbatched=False, use_fp64=fp64)
+            ss_dag = torch.stack([t[0::3] for t in seq_buf["s_sign"][pre:]], dim=1).index_select(0, dag_u_idx)
+            mm_dag = mm_ctrl[0::3].index_select(0, dag_u_idx)
+            ora_dag_can = (pub_d_f.reshape(k_dag, t_ctrl, M) * ss_dag * mm_dag).clamp(-1.0, 1.0)
+            if is_box_v2:
+                ora_dag_g = _slew_to_box_v2_y_target(
+                    ora_dag_can.reshape(k_dag * t_ctrl, M), clip_flat,
+                    use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev,
+                ).reshape(k_dag, t_ctrl, M)
+            else:
+                ora_dag_g = sim_action_to_gauge(ora_dag_can, gauge_orig.select_units(dag_u_idx)) if gauge_orig is not None else ora_dag_can
+            am_dag = auth_d_f.reshape(k_dag, t_ctrl, M) & (mm_dag > 0.5) & alive_c.index_select(0, dag_src_rows)[:, :, None]
+            ora_all[dag_src_rows] = ora_dag_g
+            act_mask[dag_src_rows] = am_dag
+
+        dir_known_3 = torch.ones((B3, M), device=dev, dtype=torch.bool)
+        if not use_omni:
+            dir_known_3[0::3] = art3_ora_bm
+            dir_known_3[1::3] = art3_ora_bm
+        dir_known_3[2::3] = art3_ora_bm
+
+        aux_in = ({**aux_buf, **({"a_fut": fut_l} if fut_l else {})} if need_aux else {})
+        plan_mask_3 = (act_mask & ((torch.arange(B3, device=dev) % 3) == 2)[:, None, None]) if (need_aux and fut_l) else None
+        has_lin_3 = has_lin if has_lin is not None else torch.ones(B3, device=dev, dtype=torch.float32)
+        traj = pack_tri_trajectory(
+            keep_rows=b3_sel.keep_rows, unit_w=b3_sel.unit_w, b_tri=B_tri, pre_steps=pre,
+            seq_buf=seq_buf, oracle_a_can=ora_all, action_mask=act_mask, alive_ctrl=alive_c,
+            has_linear=has_lin_3, dir_known=dir_known_3, outer_pi_bm=outer_pi_3,
+            aux_targets=aux_in, aux_trusted_mask=(aux_tr_l if aux_tr_l else None),
+            plan_mask=plan_mask_3, pin_cpu=pin_cpu,
+        )
+        traj["compact_ms"] = bool(ep_compact_ms)
+
+        pair_sim_ticks = 0
+        if pair_snap is not None and pair_rng is not None:
+            p_idx_dev = pair_snap.pair_idx
+            batch_A_pair = batch_orig.select_units(p_idx_dev.to(sim_dev))
+            prior_A_pair = prior_orig.index_select(0, p_idx_dev).detach().clone()
+            gauge_A_pair = gauge_orig.select_units(p_idx_dev) if gauge_orig is not None else None
+            gpm_pair = _select_prior_disclosure_mask(gen_prior_mask_orig, p_idx_dev)
+            pair_mask_fn = (
+                (lambda o, _pb, _pm: apply_generalized_prior_mask(o, eff_prior_mode, mask=gpm_pair))
+                if gpm_pair is not None
+                else _mask_obs_by_prior
+            )
+            pair_main_cpu: Mapping[str, Any] = {
+                k: (
+                    torch.stack([t if int(t.shape[0]) == B_tri else t[0::3] for t in seq_buf[k][: pair_snap.k_fork]], dim=1).detach().cpu()
+                    if pair_snap.k_fork > 0 else torch.empty((B_tri, 0))
+                )
+                for k in _SEQ_KEYS
+            }
+            del batch, state, pol_st, ema_st, obs_tr, damped_ora, aux_oracle, teacher_ctl
+            del seq_buf, ora_l, fut_l, auth_l, alive_l, cost_l, clean_c_l, ucap_c_l, tr_c_l, aux_buf
+            del ora_all, auth_all, act_mask, mm_ctrl, alive_c, t_stu_buf, stu_clip_l
+            pair_traj, pair_st = collect_paired_recovery_traj(
+                policy=self.policy, m6_cfg=self.m6_cfg, batch_A=batch_A_pair, snap=pair_snap,
+                main_traj_cpu=pair_main_cpu, prior_single=prior_A_pair, prior_mode=eff_prior_mode,
+                gauge_single=gauge_A_pair, H_rec=pair_h_rec, oracle_horizon=int(cfg.oracle_horizon),
+                guard_mode=cfg.guard_mode, calm=bool(quiet_ep), wcl_tanh_cap=wcl_tanh_cap,
+                omni_wcl_whole_unit=bool(cfg.omni_wcl_whole_unit), id_ticks=int(cfg.paired_recovery_id_ticks),
+                device=dev, ac_type=self.ac_type, use_bf16=self.use_bf16, rng=pair_rng,
+                mask_obs_fn=pair_mask_fn,
+            )
+            if bool(pair_traj["pair_diff_mask"].any().item()):
+                self.pair_ring.append(pair_traj)
+                self._pair_fresh_this_step = True
+            pair_sim_ticks = int(pair_st["sim_ticks"])
+
+        if was_train:
+            self.policy.train()
+        return traj, {
+            "domain": eff_domain, "family": eff_family, "prior_mode": eff_prior_mode,
+            "op_cost": float(b3_sel.telemetry["b3_op_stu"]),
+            "trip_rate": float(b3_sel.telemetry["b3_trip_stu"]),
+            "tbh": float("nan"),
+            "sim_ticks": int(3 * B_tri * t_ctrl) + pair_sim_ticks,
+            "t_env_s": float(t_env_s), "t_rollout_s": float(time.perf_counter() - t0_r),
+            **b3_sel.telemetry,
+        }
 
     @torch.no_grad()
     def phase1_collect(
         self, step_idx: int, p_student: float, prefetcher: Optional[SearchBatchPrefetcher] = None
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         cfg, dev, t_ctrl = self.cfg, self.device, int(self.cfg.episode_steps)
+        if bool(cfg.phase1_best_of_3):
+            return self._phase1_collect_best_of_3(step_idx, prefetcher=prefetcher)
         dual = bool(cfg.phase1_dual_rollout)
         fp64 = dev.type == "cpu"
         was_train = self.policy.training
         self.policy.eval()
 
-        t0 = time.perf_counter()
-        tkt = self._sample_phase1_ticket(step_idx - 1)
-        batch, state, _ = (
-            prefetcher.get(tkt, device=dev)
-            if (prefetcher is not None and self.batch_builder is build_batch_for_search_ticket)
-            else self.batch_builder(tkt, steps=t_ctrl, device=dev)
-        )
-        t_env_s, t0_r = time.perf_counter() - t0, time.perf_counter()
-        sim_dev, B, C, M, pre = batch.device, int(batch.n), int(batch.ncv), int(batch.nmv), int(tkt.prehistory_steps)
-        unpaired = tkt.prior_mode == "none"
+        (
+            batch, state, tkt,
+            eff_domain, eff_family, eff_prior_mode, eff_pre_mode,
+            pre, quiet_ep, gen_prior_mask, t_env_s,
+        ) = self._load_phase1_episode(step_idx, t_ctrl, prefetcher, branch_div=(2 if dual else 1))
+        t0_r = time.perf_counter()
+        sim_dev, B, C, M = batch.device, int(batch.n), int(batch.ncv), int(batch.nmv)
+        use_hc = gen_prior_mask is not None
+        obs_unpaired = (not use_hc) and (eff_prior_mode == "none")
+        unpaired = eff_prior_mode == "none"
 
         use_omni = cfg.phase1_teacher == "omniplan"
         use_priv_t = cfg.phase1_teacher == "priv_teacher"
         use_oracle = (not use_omni) and (not use_priv_t)
         need_aux = (self.aux_heads is not None) and (float(cfg.aux_coef) > 0.0)
         need_rma = use_priv_t and (self.rma_align_head is not None) and (float(cfg.rma_align_coef) > 0.0)
-        obs0 = hflash_observe(batch, state, 0, units="normalized", unpaired=unpaired)
+        obs0 = hflash_observe(batch, state, 0, units="normalized", unpaired=obs_unpaired)
         mm_orig = (obs0["mv_mask"].to(dev) > 0.5)
-        prior_b = _build_training_prior(obs0, prior_mode=tkt.prior_mode, seed=tkt.env_seed, device=dev)
+        prior_b = (
+            _build_training_prior(obs0, prior_mode="full", seed=tkt.env_seed, device=dev)
+            if use_hc
+            else _build_training_prior(obs0, prior_mode=eff_prior_mode, seed=tkt.env_seed, device=dev)
+        )
+        obs0_m = (
+            apply_generalized_prior_mask(obs0, eff_prior_mode, mask=gen_prior_mask)
+            if use_hc
+            else _mask_obs_by_prior(obs0, prior_b, eff_prior_mode)
+        )
+        ep_compact_ms = _can_use_compact_ms_from_obs(obs0_m, enabled=bool(cfg.compact_ms))
         art3_bm = (
             torch.ones((B, M), device=dev, dtype=torch.bool)
             if use_omni
-            else compute_art3_identifiable_mask(prior_b, teacher_kind="oracle_m2", prior_mode=tkt.prior_mode, device=dev)
+            else (
+                (obs0_m["gain_sign"].to(dev).abs() > 0.5)
+                if use_hc
+                else compute_art3_identifiable_mask(prior_b, teacher_kind="oracle_m2", prior_mode=eff_prior_mode, device=dev)
+            )
         )
         outer_pi_bm = compute_outer_pi_sp_mask(batch, device=dev)
         has_outer_pi = bool(outer_pi_bm.any().item())
@@ -1430,9 +2261,18 @@ class M6Trainer:
         all_wcl = omni_wcl and bool(cfg.omni_wcl_whole_unit) and bool(outer_pi_u.all().item())
         need_omni_ctl = use_omni and (not all_wcl)
         if omni_wcl:
-            art3_wcl = compute_art3_identifiable_mask(prior_b, teacher_kind="oracle_m2", prior_mode=tkt.prior_mode, device=dev)
+            art3_wcl = (
+                (obs0_m["gain_sign"].to(dev).abs() > 0.5)
+                if use_hc
+                else compute_art3_identifiable_mask(prior_b, teacher_kind="oracle_m2", prior_mode=eff_prior_mode, device=dev)
+            )
             art3_bm = torch.where(wcl_bm, art3_wcl, art3_bm)
-        told_u = torch.full((B,), not unpaired, device=dev, dtype=torch.bool)
+        told_u = (
+            (~(mm_orig & (~(obs0_m["gain_sign"].to(dev).abs() > 0.5)))).all(dim=-1)
+            if use_hc
+            else torch.full((B,), not unpaired, device=dev, dtype=torch.bool)
+        )
+        gen_prior_mask_orig = gen_prior_mask
 
         gen = torch.Generator(device="cpu").manual_seed(((int(cfg.seed) * 1000003) ^ (int(step_idx) * 7919) ^ 0x6D61696E) & 0x7FFFFFFF)
         gauge = sample_gauge_aug(
@@ -1552,8 +2392,12 @@ class M6Trainer:
         cum_du_bm = torch.zeros((B, M), device=dev, dtype=torch.float32)
 
         for k_p in range(pre):
-            obs_p = hflash_observe(batch, state, k_p, units="normalized", unpaired=unpaired)
-            obs_p_m = _mask_obs_by_prior(obs_p, prior_b, tkt.prior_mode)
+            obs_p = hflash_observe(batch, state, k_p, units="normalized", unpaired=obs_unpaired)
+            obs_p_m = (
+                apply_generalized_prior_mask(obs_p, eff_prior_mode, mask=gen_prior_mask)
+                if gen_prior_mask is not None
+                else _mask_obs_by_prior(obs_p, prior_b, eff_prior_mode)
+            )
             feats = extract_m6_step_features(
                 apply_gauge_to_obs(obs_p_m, gauge), obs_tr, units="normalized",
                 use_nominal_slew=self.m6_cfg.use_nominal_slew, obs_version=obs_v, action_space=act_s, device=dev,
@@ -1597,8 +2441,8 @@ class M6Trainer:
             if need_stu:
                 stu_f = feats[:7] if not has_orc else tuple(t.index_select(0, stu_idx) for t in feats[:7])
                 with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
-                    pol_st = self.policy.step(*stu_f, pol_st, inplace_state=True)["state"]
-            a_inc, pi_int = _incumbent_prehistory_action(obs_p, mode=tkt.prehistory_mode, k=k_p, b=B, m=M, gen=gen, pi_int=pi_int, device=dev)
+                    pol_st = self.policy.step(*stu_f, pol_st, inplace_state=True, compact_ms=ep_compact_ms)["state"]
+            a_inc, pi_int = _incumbent_prehistory_action(obs_p, mode=eff_pre_mode, k=k_p, b=B, m=M, gen=gen, pi_int=pi_int, device=dev)
             _, clip_p = compute_public_write_auth_and_clip(obs_p, a_inc, device=dev, unbatched=False, use_fp64=fp64)
             exec_p = clip_p * (~(state.fail | state.tripped)).to(device=dev, dtype=torch.float32)[:, None]
             cum_du_bm = cum_du_bm + exec_p.abs()
@@ -1617,11 +2461,11 @@ class M6Trainer:
                     teacher_ctl._prev_act = (exec_p if not need_stu else exec_p.index_select(0, orc_idx)).detach().clone()
                 if need_omni_ctl and need_stu:
                     prev_act_stu = (exec_p if not has_orc else exec_p.index_select(0, stu_idx)).detach().clone()
-            state, _ = hflash_step(batch, state, exec_p.to(sim_dev, batch.dtype), k_p, guard_mode=cfg.guard_mode, calm=bool(tkt.quiet), unpermute=True)
+            state, _ = hflash_step(batch, state, exec_p.to(sim_dev, batch.dtype), k_p, guard_mode=cfg.guard_mode, calm=bool(quiet_ep), unpermute=True)
 
         t_handoff = 0 if ((use_omni and not all_wcl) or not unpaired) else max(0, BLIND_START - pre)
         st_handoff: Optional[SimState] = None
-        use_noise = (not dual) and (not bool(tkt.quiet)) and (not unpaired) and float(cfg.exec_noise_std) > 0.0 and float(cfg.exec_noise_prob) > 0.0
+        use_noise = (not dual) and (not bool(quiet_ep)) and (not unpaired) and float(cfg.exec_noise_std) > 0.0 and float(cfg.exec_noise_prob) > 0.0
         n_mask = (torch.rand((t_ctrl, B, M), generator=gen) < float(cfg.exec_noise_prob)).to(dev) if use_noise else None
         n_val = (torch.randn((t_ctrl, B, M), generator=gen) * float(cfg.exec_noise_std)).to(dev) if use_noise else None
         dual_forked = False
@@ -1643,12 +2487,12 @@ class M6Trainer:
         self._pair_fresh_this_step = False
         pair_max_u = min(
             int(cfg.paired_recovery_max_units),
-            2 if (C >= 40 or str(tkt.domain) in ("hflash_mech", "hflash_mother")) else (4 if C >= 20 else int(cfg.paired_recovery_max_units)),
+            2 if (C >= 40 or str(eff_domain) in ("hflash_mech", "hflash_mother")) else (4 if C >= 20 else int(cfg.paired_recovery_max_units)),
         )
         do_pair, pair_h_rec, pair_t_fork, pair_rng = choose_paired_fork_plan(
             cfg.paired_recovery_prob, t_ctrl, pre, cfg.paired_recovery_horizon,
             need_blind_wait=(unpaired or has_outer_pi), seed=cfg.seed, step_idx=step_idx,
-            quiet=bool(tkt.quiet), prior_mode=str(tkt.prior_mode),
+            quiet=bool(quiet_ep), prior_mode=str(eff_prior_mode),
         )
         pair_snap: Optional[PairedForkSnapshot] = None
 
@@ -1660,6 +2504,7 @@ class M6Trainer:
                 B = 2 * B_dual
                 obs_tr = _expand_obs_tracker(obs_tr, 2)
                 prior_b = prior_b.repeat_interleave(2, dim=0)
+                gen_prior_mask = _repeat_prior_disclosure_mask(gen_prior_mask, 2)
                 gauge = gauge.repeat_interleave(2) if gauge is not None else None
                 outer_pi_bm = outer_pi_bm.repeat_interleave(2, dim=0)
                 outer_pi_u = outer_pi_bm.any(dim=-1)
@@ -1709,8 +2554,12 @@ class M6Trainer:
                     )
             if (not dual) and has_orc and t_i == t_handoff:
                 st_handoff = state.clone()
-            obs_t = hflash_observe(batch, state, k_sim, units="normalized", unpaired=unpaired)
-            obs_t_m = _mask_obs_by_prior(obs_t, prior_b, tkt.prior_mode)
+            obs_t = hflash_observe(batch, state, k_sim, units="normalized", unpaired=obs_unpaired)
+            obs_t_m = (
+                apply_generalized_prior_mask(obs_t, eff_prior_mode, mask=gen_prior_mask)
+                if gen_prior_mask is not None
+                else _mask_obs_by_prior(obs_t, prior_b, eff_prior_mode)
+            )
             obs_t_stu = apply_gauge_to_obs(obs_t_m, gauge)
             box_geom_t = (
                 _resolve_tick_box_geom(obs_t, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev)
@@ -2003,7 +2852,7 @@ class M6Trainer:
             if need_stu:
                 stu_f = feats[:7] if not has_orc else tuple(t.index_select(0, stu_idx) for t in feats[:7])
                 with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
-                    out_s = self.policy.step(*stu_f, pol_st, inplace_state=True)
+                    out_s = self.policy.step(*stu_f, pol_st, inplace_state=True, compact_ms=ep_compact_ms)
                 pol_st = out_s["state"]
                 if is_box_v2:
                     assert box_geom_t is not None
@@ -2115,7 +2964,7 @@ class M6Trainer:
                     teacher_ctl._prev_act = (exec_t if not need_stu else exec_t.index_select(0, orc_idx)).detach().clone()
                 if need_omni_ctl and need_stu:
                     prev_act_stu = (exec_t if not has_orc else exec_t.index_select(0, stu_idx)).detach().clone()
-            state, out_t = hflash_step(batch, state, exec_t.to(sim_dev, batch.dtype), k_sim, guard_mode=cfg.guard_mode, calm=bool(tkt.quiet), unpermute=True)
+            state, out_t = hflash_step(batch, state, exec_t.to(sim_dev, batch.dtype), k_sim, guard_mode=cfg.guard_mode, calm=bool(quiet_ep), unpermute=True)
             ct, evt = _step_cost(out_t, dev, extra_dead=(~alive_pre if dual_forked else None))
             if dual_forked:
                 dual_trip_s = dual_trip_s | (~alive_pre[0::2]) | evt[0::2]
@@ -2268,6 +3117,7 @@ class M6Trainer:
                 aux_targets=aux_in, aux_trusted_mask=(aux_tr_l if aux_tr_l else None),
                 rma_targets=rma_in, plan_mask=plan_mask_2, pin_cpu=pin_cpu,
             )
+            traj["compact_ms"] = bool(ep_compact_ms)
             op_cost_v = float(sel.telemetry["dual_op_stu"])
             trip_rate_v = float(sel.telemetry["dual_trip_stu"])
             tbh = float("nan")
@@ -2285,13 +3135,13 @@ class M6Trainer:
                 htrip = init_dead.clone()
                 hsum = torch.zeros(bh.n, device=dev, dtype=torch.float32)
                 for th in range(t_handoff, t_ctrl):
-                    sth, oh = hflash_step(bh, sth, za, pre + th, guard_mode=cfg.guard_mode, calm=bool(tkt.quiet), unpermute=True)
+                    sth, oh = hflash_step(bh, sth, za, pre + th, guard_mode=cfg.guard_mode, calm=bool(quiet_ep), unpermute=True)
                     ch, evh = _step_cost(oh, dev)
                     htrip, hsum = htrip | evh, hsum + ch
                 hl = hsum / float(max(1, t_ctrl - t_handoff))
                 ol = costs[orc_idx, t_handoff:].mean(dim=1)
                 ot = init_dead | evt_t[orc_idx, t_handoff:].any(dim=1)
-                ok_o = ((~ot) & htrip) | ((~ot) & (ol <= hl * (1.15 if tkt.quiet else 1.05) + 0.5))
+                ok_o = ((~ot) & htrip) | ((~ot) & (ol <= hl * (1.15 if quiet_ep else 1.05) + 0.5))
                 hold_ok[orc_idx] = ok_o
                 tbh = float(ok_o.float().mean().item())
             else:
@@ -2401,6 +3251,7 @@ class M6Trainer:
             })
             if aux_tr_l:
                 traj["aux_trusted_mask"] = _to_cpu_pinned(torch.stack(aux_tr_l, dim=1), pin_cpu)
+            traj["compact_ms"] = bool(ep_compact_ms)
             op_cost_v = float(costs.mean().item())
             trip_rate_v = float(roll_trip.float().mean().item())
             sim_ticks_main = int(B * t_ctrl)
@@ -2411,6 +3262,12 @@ class M6Trainer:
             prior_A_pair = (prior_orig if dual else prior_b).index_select(0, p_idx_dev).detach().clone()
             g_src = gauge_orig if dual else gauge
             gauge_A_pair = g_src.select_units(p_idx_dev) if g_src is not None else None
+            gpm_pair = _select_prior_disclosure_mask(gen_prior_mask_orig, p_idx_dev)
+            pair_mask_fn = (
+                (lambda o, _pb, _pm: apply_generalized_prior_mask(o, eff_prior_mode, mask=gpm_pair))
+                if gpm_pair is not None
+                else _mask_obs_by_prior
+            )
             pair_main_cpu: Mapping[str, Any] = (
                 {
                     k: (
@@ -2426,12 +3283,12 @@ class M6Trainer:
             del ora_all, auth_all, act_mask, mm_full, alive_c, t_stu_buf, stu_clip_l
             pair_traj, pair_st = collect_paired_recovery_traj(
                 policy=self.policy, m6_cfg=self.m6_cfg, batch_A=batch_A_pair, snap=pair_snap,
-                main_traj_cpu=pair_main_cpu, prior_single=prior_A_pair, prior_mode=tkt.prior_mode,
+                main_traj_cpu=pair_main_cpu, prior_single=prior_A_pair, prior_mode=eff_prior_mode,
                 gauge_single=gauge_A_pair, H_rec=pair_h_rec, oracle_horizon=int(cfg.oracle_horizon),
-                guard_mode=cfg.guard_mode, calm=bool(tkt.quiet), wcl_tanh_cap=wcl_tanh_cap,
+                guard_mode=cfg.guard_mode, calm=bool(quiet_ep), wcl_tanh_cap=wcl_tanh_cap,
                 omni_wcl_whole_unit=bool(cfg.omni_wcl_whole_unit), id_ticks=int(cfg.paired_recovery_id_ticks),
                 device=dev, ac_type=self.ac_type, use_bf16=self.use_bf16, rng=pair_rng,
-                mask_obs_fn=_mask_obs_by_prior,
+                mask_obs_fn=pair_mask_fn,
             )
             if bool(pair_traj["pair_diff_mask"].any().item()):
                 self.pair_ring.append(pair_traj)
@@ -2440,7 +3297,7 @@ class M6Trainer:
         if was_train:
             self.policy.train()
         return traj, {
-            "domain": str(tkt.domain), "family": str(tkt.family), "prior_mode": str(tkt.prior_mode),
+            "domain": eff_domain, "family": eff_family, "prior_mode": eff_prior_mode,
             "op_cost": op_cost_v, "trip_rate": trip_rate_v,
             "tbh": float(tbh), "sim_ticks": sim_ticks_main + pair_sim_ticks,
             "t_env_s": float(t_env_s), "t_rollout_s": float(time.perf_counter() - t0_r),
@@ -2476,7 +3333,7 @@ class M6Trainer:
         for u_i in range(n_upd):
             if len(self.pair_ring) > 0 and u_i == n_upd - 1:
                 traj = self.pair_ring[-1] if (pair_fresh or len(self.pair_ring) == 1) else self._rng.choice(list(self.pair_ring))
-            elif cfg.phase1_dual_rollout:
+            elif cfg.phase1_dual_rollout or cfg.phase1_best_of_3:
                 if u_i == 0 or len(self.recent_ring) == 1:
                     traj = self.recent_ring[-1]
                 else:
@@ -2499,6 +3356,8 @@ class M6Trainer:
                     use_gc = True
                     mb = max(2, min(B, resolve_micro_batch(C, cfg, n_mv=M, seq_len=T, m6_cfg=self.m6_cfg, use_grad_ckpt=True)))
                 mb = min(B, max(2, (mb // 2) * 2))
+            need_compact_chk = bool(cfg.compact_ms) and ("compact_ms" not in traj)
+            batch_compact_ms = (bool(traj["compact_ms"]) if ("compact_ms" in traj) else False) if bool(cfg.compact_ms) else False
             unit_w_all = traj.get("unit_w")
             if unit_w_all is not None:
                 base_w_all = (
@@ -2506,15 +3365,21 @@ class M6Trainer:
                     * torch.where(traj["dir_known"][:, None, :], 1.0, BLIND_WEIGHT)
                     * torch.where(traj["oracle_a_can"].abs() < 0.02, float(cfg.phase1_quiet_weight), 1.0)
                 )
-                has_am = float((base_w_all * unit_w_all[:, None, None]).sum().item()) > 1e-8
+                am_sum_t = (base_w_all * unit_w_all[:, None, None]).sum()
                 am_denom = base_w_all.sum().clamp_min(1.0).to(dev)
             else:
-                quiet_w_sum = (
+                am_sum_t = (
                     traj["action_mask"].float()
                     * torch.where(traj["oracle_a_can"].abs() < 0.02, float(cfg.phase1_quiet_weight), 1.0)
                 ).sum()
-                has_am = float(quiet_w_sum.item()) > 1e-8
-                am_denom = quiet_w_sum.clamp_min(1.0).to(dev)
+                am_denom = am_sum_t.clamp_min(1.0).to(dev)
+            if need_compact_chk:
+                bad_cmp_t = _bad_compact_ms_tensor(traj).to(device=am_sum_t.device, dtype=am_sum_t.dtype)
+                am_sum_v, bad_cmp_v = torch.stack((am_sum_t, bad_cmp_t)).tolist()
+                has_am = float(am_sum_v) > 1e-8
+                batch_compact_ms = float(bad_cmp_v) < 0.5
+            else:
+                has_am = float(am_sum_t.item()) > 1e-8
             if is_pair_traj:
                 total_pd_s = traj["pair_diff_mask"].float().sum()
                 has_pd = float(total_pd_s.item()) > 0.5
@@ -2564,7 +3429,8 @@ class M6Trainer:
 
                 with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
                     out = self._forward_seq_fn(
-                        *seq_in, state=None, return_features=(mb_aux or mb_rma), return_aux=mb_sel_bce, grad_ckpt=use_gc
+                        *seq_in, state=None, return_features=(mb_aux or mb_rma), return_aux=mb_sel_bce,
+                        grad_ckpt=use_gc, compact_ms=batch_compact_ms,
                     )
                     a_can = out["a_can"][:, pre:].float()
                     mu_c = out["mu_phys"][:, pre:].float()
@@ -2642,6 +3508,9 @@ class M6Trainer:
                             alive=alive_c, has_prior=pair_pr[:, pre:, :, :, 2],
                             t_rel=t_rel_c, pre=pre,
                             edge_gate_mode=self.m6_cfg.edge_gate_mode,
+                            policy=(self.policy if bool(cfg.edge_log_n_margin) else None),
+                            log_n_margin=bool(cfg.edge_log_n_margin),
+                            log_n_margin_coef=float(cfg.edge_log_n_margin_coef),
                             return_metrics=False,
                         )
                         u_sel_bg_s = u_sel_bg_s + sel_d["sel_bg_frac_t"]
@@ -2761,6 +3630,7 @@ class M6Trainer:
         sim_dev, B_u, C, M, unpaired = batch.device, int(batch.n), int(batch.ncv), int(batch.nmv), (tkt.prior_mode == "none")
         obs0 = hflash_observe(batch, state, 0, units="normalized", unpaired=unpaired)
         prior_b = _build_training_prior(obs0, prior_mode=tkt.prior_mode, seed=tkt.env_seed, device=dev)
+        p2_compact_ms = _can_use_compact_ms_from_obs(_mask_obs_by_prior(obs0, prior_b, tkt.prior_mode), enabled=bool(cfg.compact_ms))
         outer_pi_u = compute_outer_pi_sp_mask(batch, device=dev)
         outer_pi_bm = outer_pi_u.repeat_interleave(G, dim=0)
         teacher_w = phase2_teacher_weight(
@@ -2794,7 +3664,7 @@ class M6Trainer:
             for k_nm, ft in zip(_SEQ_KEYS, feats[:7]):
                 pre_buf[k_nm].append(ft)
             with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
-                op = self.policy.step(*feats[:7], pol_st, inplace_state=True)
+                op = self.policy.step(*feats[:7], pol_st, inplace_state=True, compact_ms=p2_compact_ms)
             pol_st = op["state"]
             alive_k = (~(state.fail | state.tripped)).to(device=dev, dtype=torch.float32)[:, None]
             if is_box_v2:
@@ -2870,7 +3740,7 @@ class M6Trainer:
                 h_buf[k_nm].append(ft)
             alive_pre = (~(state_g.fail | state_g.tripped)).to(device=dev, dtype=torch.bool)
             with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
-                og = self.policy.step(*feats[:7], pol_st_g, inplace_state=True)
+                og = self.policy.step(*feats[:7], pol_st_g, inplace_state=True, compact_ms=p2_compact_ms)
             pol_st_g = og["state"]
             mu_t = og["mu_phys"].float()
             sig_t = _phase2_std(og["log_std_phys"], cfg.phase2_std_min, cfg.phase2_std_max)
@@ -2957,7 +3827,7 @@ class M6Trainer:
             obs_tr_g = feats[7]
             alive_t = (~(state_g.fail | state_g.tripped)).to(device=dev, dtype=torch.bool)
             with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
-                og = self.policy.step(*feats[:7], pol_st_g, inplace_state=True)
+                og = self.policy.step(*feats[:7], pol_st_g, inplace_state=True, compact_ms=p2_compact_ms)
             pol_st_g = og["state"]
             if is_box_v2:
                 db_pub = og["delta_box_pub"].float().nan_to_num(0.0, 0.0, 0.0).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
@@ -3034,6 +3904,7 @@ class M6Trainer:
         non_opi_raw_ret_std = (float(ret_grp_std[m_ret_non].mean().item()) if bool(m_ret_non.any().item()) else 0.0) if bool((~has_opi_u).any().item()) else None
         rollout: dict[str, Any] = {
             "B_u": B_u, "G": G, "k0": k_fork, "teacher_w": float(teacher_w),
+            "compact_ms": bool(p2_compact_ms),
             "outer_pi_bm": outer_pi_bm.detach().cpu(),
             "prefix": ({k: torch.stack(v, dim=1).detach().cpu() for k, v in pre_buf.items()} if k_fork > 0 else None),
             **{k: torch.stack(v, dim=1).detach().cpu() for k, v in h_buf.items()},
@@ -3081,6 +3952,9 @@ class M6Trainer:
         bg, T, C, M = B_u * G, int(rollout["cv_feat"].shape[1]), int(rollout["cv_feat"].shape[2]), int(rollout["mv_feat"].shape[2])
         use_gc = should_use_grad_ckpt(C, M, cfg, seq_len=T, m6_cfg=self.m6_cfg)
         mb = max(1, min(bg, resolve_micro_batch(C, cfg, n_mv=M, seq_len=T, m6_cfg=self.m6_cfg, use_grad_ckpt=use_gc)))
+        batch_compact_ms = _can_use_compact_ms_from_seq(rollout, enabled=bool(cfg.compact_ms))
+        if batch_compact_ms and prefix is not None and k0 > 0 and ("compact_ms" not in rollout):
+            batch_compact_ms = _can_use_compact_ms_from_seq(prefix, enabled=True)
         tw = float(rollout.get("teacher_w", 0.0)) if teacher_w is None else float(teacher_w)
         use_bc = (tw > 0.0) and ("oracle_a_can" in rollout) and ("bc_mask" in rollout)
         outer_pi_raw = rollout.get("outer_pi_bm")
@@ -3111,7 +3985,7 @@ class M6Trainer:
                 for t0 in range(0, k0, T):
                     pin = tuple(prefix[k][b0:b1, t0 : min(k0, t0 + T)].to(dev) for k in _SEQ_KEYS)
                     with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
-                        st_b = fn(*pin, state=st_b)["state"].detach()
+                        st_b = fn(*pin, state=st_b, compact_ms=batch_compact_ms)["state"].detach()
                 assert st_b is not None
                 sts.append(st_b)
             st_u = sts[0] if len(sts) == 1 else _cat_m6_states(sts)
@@ -3125,7 +3999,7 @@ class M6Trainer:
                 st_m = M6Policy.select_state(anc_st, torch.arange(b0, b1, device=dev)) if anc_st is not None else None
                 hin = tuple(rollout[k][b0:b1].to(dev) for k in _SEQ_KEYS)
                 with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
-                    ao = self.anchor_policy.forward_seq(*hin, state=st_m)
+                    ao = self.anchor_policy.forward_seq(*hin, state=st_m, compact_ms=batch_compact_ms)
                 ma_l.append(ao["mu_phys"].float().cpu())
                 sa_l.append(_phase2_std(ao["log_std_phys"], cfg.phase2_std_min, cfg.phase2_std_max).cpu())
             mu_anc_all, sig_anc_all = torch.cat(ma_l, dim=0), torch.cat(sa_l, dim=0)
@@ -3156,7 +4030,7 @@ class M6Trainer:
                 )
 
                 with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
-                    out = self._forward_seq_fn(*hin, state=st_m, grad_ckpt=use_gc)
+                    out = self._forward_seq_fn(*hin, state=st_m, grad_ckpt=use_gc, compact_ms=batch_compact_ms)
                 mu, sig = out["mu_phys"].float(), _phase2_std(out["log_std_phys"], cfg.phase2_std_min, cfg.phase2_std_max)
                 if mu.numel() > 0:
                     mu_abs_max = max(mu_abs_max, float(mu.detach().abs().max().item()))
@@ -3253,6 +4127,7 @@ class M6Trainer:
         sim_dev, B_u, C, M, unpaired = batch.device, int(batch.n), int(batch.ncv), int(batch.nmv), (tkt.prior_mode == "none")
         obs0 = hflash_observe(batch, state, 0, units="normalized", unpaired=unpaired)
         prior_b = _build_training_prior(obs0, prior_mode=tkt.prior_mode, seed=tkt.env_seed, device=dev)
+        aac_compact_ms = _can_use_compact_ms_from_obs(_mask_obs_by_prior(obs0, prior_b, tkt.prior_mode), enabled=bool(cfg.compact_ms))
         outer_pi_bm = compute_outer_pi_sp_mask(batch, device=dev)
         told_u = torch.full((B_u,), not unpaired, device=dev, dtype=torch.bool)
 
@@ -3288,7 +4163,7 @@ class M6Trainer:
             for k_nm, ft in zip((*_SEQ_KEYS, *_PRIV_KEYS), (*feats[:7], p_cv, p_mv, p_edge)):
                 pre_buf[k_nm].append(ft)
             with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
-                op = self.policy.step(*feats[:7], pol_st, inplace_state=True)
+                op = self.policy.step(*feats[:7], pol_st, inplace_state=True, compact_ms=aac_compact_ms)
                 oc = self.priv_critic.step(cv_f, mv_f, pair_pr, p_cv, p_mv, p_edge, cm, mm, crit_st)
             pol_st, crit_st = op["state"], oc["state"]
             alive_k = (~(state.fail | state.tripped)).to(device=dev, dtype=torch.float32)[:, None]
@@ -3387,7 +4262,7 @@ class M6Trainer:
                     aux_buf[k_a].append(v_a)
             alive_pre = (~(state.fail | state.tripped)).to(device=dev, dtype=torch.bool)
             with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
-                op = self.policy.step(*feats[:7], pol_st, inplace_state=True)
+                op = self.policy.step(*feats[:7], pol_st, inplace_state=True, compact_ms=aac_compact_ms)
                 oc = self.priv_critic.step(cv_f, mv_f, pair_pr, p_cv, p_mv, p_edge, cm, mm, crit_st)
             pol_st, crit_st = op["state"], oc["state"]
             mu_t = op["mu_phys"].float()
@@ -3453,7 +4328,7 @@ class M6Trainer:
             gamma=float(cfg.phase2_gamma), gae_lambda=float(cfg.phase2_gae_lambda),
         )
         rollout: dict[str, Any] = {
-            "B_u": B_u, "G": 1, "k0": k0, "outer_pi_bm": outer_pi_bm.detach().cpu(),
+            "B_u": B_u, "G": 1, "k0": k0, "compact_ms": bool(aac_compact_ms), "outer_pi_bm": outer_pi_bm.detach().cpu(),
             "prefix": ({k: torch.stack(v, dim=1).detach().cpu() for k, v in pre_buf.items()} if k0 > 0 else None),
             **{k: torch.stack(v, dim=1).detach().cpu() for k, v in h_buf.items()},
             "u_raw": torch.stack(ur_l, dim=1).detach().cpu(), "lp_old": torch.stack(lp_l, dim=1).detach().cpu(),
@@ -3593,6 +4468,10 @@ class M6Trainer:
         has_vs = float(total_vs.item()) > 0.5
         vs_denom, am_denom = total_vs.clamp_min(1.0).to(dev), am_all.float().sum().clamp_min(1.0).to(dev)
 
+        batch_compact_ms = _can_use_compact_ms_from_seq(rollout, enabled=bool(cfg.compact_ms))
+        if batch_compact_ms and prefix is not None and k0 > 0 and ("compact_ms" not in rollout):
+            batch_compact_ms = _can_use_compact_ms_from_seq(prefix, enabled=True)
+
         def _actor_prefix_state(fn: Callable[..., dict[str, Any]]) -> Optional[M6State]:
             if prefix is None or k0 <= 0:
                 return None
@@ -3603,7 +4482,7 @@ class M6Trainer:
                 for t_s in range(0, k0, T):
                     pin = tuple(prefix[k][b0:b1, t_s : min(k0, t_s + T)].to(dev) for k in _SEQ_KEYS)
                     with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
-                        st_b = fn(*pin, state=st_b)["state"].detach()
+                        st_b = fn(*pin, state=st_b, compact_ms=batch_compact_ms)["state"].detach()
                 assert st_b is not None
                 sts.append(st_b)
             return sts[0] if len(sts) == 1 else _cat_m6_states(sts)
@@ -3616,7 +4495,7 @@ class M6Trainer:
                 st_m = M6Policy.select_state(anc_st, torch.arange(b0, b1, device=dev)) if anc_st is not None else None
                 hin = tuple(rollout[k][b0:b1].to(dev) for k in _SEQ_KEYS)
                 with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
-                    ao = self.anchor_policy.forward_seq(*hin, state=st_m)
+                    ao = self.anchor_policy.forward_seq(*hin, state=st_m, compact_ms=batch_compact_ms)
                 ma_l.append(ao["mu_phys"].float().cpu())
                 sa_l.append(_phase2_std(ao["log_std_phys"], cfg.phase2_std_min, cfg.phase2_std_max).cpu())
             mu_anc_all, sig_anc_all = torch.cat(ma_l, dim=0), torch.cat(sa_l, dim=0)
@@ -3650,7 +4529,8 @@ class M6Trainer:
                 )
                 with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
                     out = self._forward_seq_fn(
-                        *hin, state=st_m, return_features=use_aux, return_aux=use_sel_bce, grad_ckpt=use_gc
+                        *hin, state=st_m, return_features=use_aux, return_aux=use_sel_bce,
+                        grad_ckpt=use_gc, compact_ms=batch_compact_ms,
                     )
                     ap = (
                         self.aux_heads(out["h_cv"], out["h_mv_phys"], out["e_cm_phys"])
@@ -3704,6 +4584,9 @@ class M6Trainer:
                             alive=al, has_prior=pair_pr[:, :, :, :, 2],
                             t_rel=t_rel_h, pre=0,
                             edge_gate_mode=self.m6_cfg.edge_gate_mode,
+                            policy=(self.policy if bool(cfg.edge_log_n_margin) else None),
+                            log_n_margin=bool(cfg.edge_log_n_margin),
+                            log_n_margin_coef=float(cfg.edge_log_n_margin_coef),
                         )
                 else:
                     l_aux = torch.zeros((), device=dev, dtype=torch.float32)
@@ -3835,7 +4718,8 @@ class M6Trainer:
                         if nxt > target_end:
                             break
                         if (cfg.stage == "phase1") or (cfg.stage == "all" and nxt <= p1_end):
-                            prefetcher.submit(self._sample_phase1_ticket(nxt - 1), steps=int(cfg.episode_steps))
+                            if not self._will_use_continuous_scale(nxt):
+                                prefetcher.submit(self._sample_phase1_ticket(nxt - 1), steps=int(cfg.episode_steps))
                         else:
                             nxt_p2 = (nxt - p1_end - 1) if cfg.stage == "all" else (nxt - 1)
                             tk2 = self.phase2_ticket_sampler(nxt_p2, cfg)
@@ -3885,6 +4769,16 @@ class M6Trainer:
                         ):
                             if _dk in cs:
                                 row[_dk] = cs[_dk]
+                    if cs.get("b3_b_out") is not None:
+                        for _bk in (
+                            "b3_stu_win", "b3_omni_win", "b3_ora_win", "b3_tie_rate", "b3_all_trip_rate",
+                            "b3_ora_eligible_frac", "b3_quiet_ora_blocked", "b3_blind_ora_blocked",
+                            "b3_op_stu", "b3_op_omni", "b3_op_ora",
+                            "b3_trip_stu", "b3_trip_omni", "b3_trip_ora",
+                            "b3_mean_regret", "b3_mean_unit_w", "b3_b_out",
+                        ):
+                            if _bk in cs:
+                                row[_bk] = cs[_bk]
                     pz_s = f"{us['pi_over_z']:.3f}" if us["pi_over_z"] is not None else "n/a"
                     sa_s = f"{us['sign_agree']:.3f}" if us["sign_agree"] is not None else "n/a"
                     ax_s = f"{us['aux_sign_acc']:.3f}" if us["aux_sign_acc"] is not None else "n/a"
@@ -3921,10 +4815,17 @@ class M6Trainer:
                         if cs.get("dual_b_out") is not None
                         else ""
                     )
+                    b3_s = (
+                        f" b3(sw={cs['b3_stu_win']:.2f}/ow={cs['b3_omni_win']:.2f}/cw={cs['b3_ora_win']:.2f} "
+                        f"elig={cs['b3_ora_eligible_frac']:.2f} qb={cs['b3_quiet_ora_blocked']} bb={cs['b3_blind_ora_blocked']} "
+                        f"w={cs['b3_mean_unit_w']:.2f} b={cs['b3_b_out']})"
+                        if cs.get("b3_b_out") is not None
+                        else ""
+                    )
                     print(
                         f"[m6:p1 step={step}/{tot}] {cs['domain']}({cs['family']}) p_stu={p_stu:.2f} "
                         f"op={cs['op_cost']:.2f} loss={us['loss_total']:.4f} pi/z={pz_s} sign={sa_s} "
-                        f"amp={us['amp_ratio']:.2f} mu={us['mu_abs_max']:.2f} tbh={tbh_s} aux={ax_s}{sel_s}{pair_s}{dual_s}{rma_s} "
+                        f"amp={us['amp_ratio']:.2f} mu={us['mu_abs_max']:.2f} tbh={tbh_s} aux={ax_s}{sel_s}{pair_s}{dual_s}{b3_s}{rma_s} "
                         f"gn={us['grad_norm']:.2f} ticks={self.cum_sim_ticks / 1e6:.2f}M "
                         f"t={time.perf_counter() - ts0:.1f}s",
                         flush=True,
