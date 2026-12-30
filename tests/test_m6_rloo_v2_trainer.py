@@ -23,11 +23,17 @@ from aio.m6.rloo_v2 import (
     compute_tail_augmented_rloo_advantages,
     sample_ar1_exploration_step,
 )
+from aio.m6.handover_curriculum import (
+    GENERALIZED_PRIOR_MODES,
+    apply_generalized_prior_mask,
+    sample_prior_disclosure_mask,
+)
 from aio.m6.rloo_v2_trainer import (
     RLOO_V2_TRAIN_SEED_MAX,
     RLOO_V2_TRAIN_SEED_MIN,
     RLOOV2TrainConfig,
     RLOOV2Trainer,
+    _make_zero_sync_obs_masker,
     _resolve_microbatch_size,
     assert_train_seed_in_band,
     build_dual_control_blind_batch,
@@ -1566,5 +1572,62 @@ class TestG4RooflineBucketingCUDAGraphCompileAndSafety:
         assert up_ok["kl_early_stop"] == 0
         assert up_ok["ppo_epochs_ran"] == 2
         assert up_ok["approx_kl"] <= 0.015
+
+    def test_zero_sync_obs_masker_no_neg_zero_signbit_leak(self) -> None:
+        """Issue #782: `_make_zero_sync_obs_masker` emits exact `+0.0` (zero `-0.0` signbit leak) with zero per-tick syncs."""
+        import random
+
+        B, C, M = 4, 6, 4
+        gs = torch.tensor(
+            [[-1.0, 1.0, -1.0, -0.0], [1.0, -1.0, -1.0, 1.0], [-1.0, -1.0, 1.0, -0.0], [-1.0, 1.0, -1.0, 1.0]],
+            dtype=torch.float32,
+        )
+        pairing = torch.zeros((B, C, M), dtype=torch.float32)
+        pair_sign = torch.zeros((B, C, M), dtype=torch.float32)
+        for j in range(M):
+            pairing[:, j, j] = 1.0
+            pair_sign[:, j, j] = gs[:, j]
+            pair_sign[:, (j + 1) % C, j] = -0.0
+        obs_ref = {"pairing": pairing, "gain_sign": gs, "pair_sign": pair_sign}
+
+        class _SyncCounter(TorchDispatchMode):
+            def __init__(self) -> None:
+                super().__init__()
+                self.n = 0
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):  # type: ignore[override]
+                if func is torch.ops.aten._local_scalar_dense.default:
+                    self.n += 1
+                return func(*args, **(kwargs or {}))
+
+        for mode in GENERALIZED_PRIOR_MODES:
+            for sp, pp in ((0.0, 0.5), (0.5, 0.5)):
+                disc = sample_prior_disclosure_mask(
+                    obs_ref, mode, random.Random(782), sign_prob=sp, pair_prob=pp
+                )
+                masker = _make_zero_sync_obs_masker(disc, None, mode, obs_ref)
+                ref_out = apply_generalized_prior_mask(obs_ref, mode, mask=disc)
+
+                with _SyncCounter() as ctr:
+                    got = masker(obs_ref)
+                assert ctr.n == 0, f"_make_zero_sync_obs_masker({mode}) leaked {ctr.n} host sync(s)!"
+                assert set(got.keys()) == set(ref_out.keys())
+                for key in ("gain_sign", "pairing", "pair_sign"):
+                    if key not in got:
+                        continue
+                    assert torch.equal(got[key], ref_out[key])
+                    if mode != "full":
+                        assert int((torch.signbit(got[key]) & (got[key] == 0)).sum()) == 0, (
+                            f"_make_zero_sync_obs_masker({mode}, sp={sp}, pp={pp}) leaked -0.0 on {key}!"
+                        )
+                if mode != "full":
+                    masked_s = ~disc.sign_mask
+                    if bool(masked_s.any().item()):
+                        assert int(torch.signbit(got["gain_sign"][masked_s]).sum()) == 0
+                    if "pair_sign" in got:
+                        joint_m = disc.pair_mask & disc.sign_mask.unsqueeze(-2)
+                        if bool((~joint_m).any().item()):
+                            assert int(torch.signbit(got["pair_sign"][~joint_m]).sum()) == 0
+
 
 

@@ -319,6 +319,17 @@ def _as_tensor_preserve(val: Any, *, default_device: torch.device, default_dtype
     return torch.as_tensor(val, device=default_device, dtype=default_dtype)
 
 
+def _mask_prior_tensor(val: torch.Tensor, keep_mask: torch.Tensor) -> torch.Tensor:
+    """Zero-mask `val` to exact IEEE 754 `+0.0` (`signbit == False`) wherever `keep_mask` is False.
+
+    Avoids `val * mask.to(dtype)` which turns negative floats into IEEE 754 `-0.0` (`signbit == True`),
+    and sanitizes any pre-existing `-0.0` entries to `+0.0` with zero host synchronization.
+    """
+    zero = torch.zeros_like(val)
+    out = torch.where(keep_mask, val, zero)
+    return torch.where(out == 0, zero, out)
+
+
 def _ensure_nonempty_per_sample(
     mask: torch.Tensor,
     eligible: torch.Tensor,
@@ -533,20 +544,20 @@ def apply_generalized_prior_mask(
 
     if m == "sign_only":
         out["pairing"] = torch.zeros_like(p_t)
-        out["gain_sign"] = gs_t * sm.to(dtype=gs_t.dtype)
+        out["gain_sign"] = _mask_prior_tensor(gs_t, sm)
         out.pop("pair_sign", None)
         return (out, disc) if return_mask else out
 
     if m == "pair_only":
-        out["pairing"] = p_t * pm.to(dtype=p_t.dtype)
+        out["pairing"] = _mask_prior_tensor(p_t, pm)
         out["gain_sign"] = torch.zeros_like(gs_t)
         # Drop `pair_sign` so gain signs CANNOT leak through signed 2D edges when gain_sign is masked!
         out.pop("pair_sign", None)
         return (out, disc) if return_mask else out
 
     # m == "partial_both"
-    out["pairing"] = p_t * pm.to(dtype=p_t.dtype)
-    out["gain_sign"] = gs_t * sm.to(dtype=gs_t.dtype)
+    out["pairing"] = _mask_prior_tensor(p_t, pm)
+    out["gain_sign"] = _mask_prior_tensor(gs_t, sm)
     if out.get("pair_sign") is not None:
         ps_ref = out["pair_sign"]
         ps_dev = ps_ref.device if isinstance(ps_ref, torch.Tensor) else p_dev
@@ -555,7 +566,7 @@ def apply_generalized_prior_mask(
         sm_edge = sm.to(device=ps_t.device).unsqueeze(-2)  # (..., 1, M) broadcasts onto (..., C, M)
         joint_m = pm.to(device=ps_t.device) & sm_edge
         if bool(joint_m.any().item()):
-            out["pair_sign"] = ps_t * joint_m.to(dtype=ps_t.dtype)
+            out["pair_sign"] = _mask_prior_tensor(ps_t, joint_m)
         else:
             out.pop("pair_sign", None)
     return (out, disc) if return_mask else out
@@ -727,6 +738,168 @@ def sample_continuous_mixed_scale_spec(
     )
 
 
+def _perm_last_axis(x: torch.Tensor, perm: Optional[torch.Tensor]) -> torch.Tensor:
+    """Gather along the last axis using a 1D `(K,)` or batched `(B, K)` permutation across `(B, ..., K)`."""
+    if perm is None:
+        return x
+    idx = perm.to(device=x.device, dtype=torch.long)
+    if idx.ndim == 1:
+        return x.index_select(-1, idx)
+    if idx.ndim == 2 and x.ndim >= 2 and int(idx.shape[0]) == int(x.shape[0]):
+        while idx.ndim < x.ndim:
+            idx = idx.unsqueeze(1)
+        idx = idx.expand(*x.shape[:-1], idx.shape[-1])
+        return torch.gather(x, -1, idx)
+    while idx.ndim < x.ndim:
+        idx = idx.unsqueeze(0)
+    idx = idx.expand(*x.shape[:-1], idx.shape[-1])
+    return torch.gather(x, -1, idx)
+
+
+def _convert_prehistory_obs_to_physical(
+    raw_pre_obs: Mapping[str, torch.Tensor],
+    raw_prehistory_trace: Mapping[str, Any],
+    batch: Any,
+) -> dict[str, torch.Tensor]:
+    """Convert stacked `(B, T_pre, ...)` normalized prehistory `Obs` to exact HFlash `physical` units.
+
+    Matches `hflash.protocol.obs.build_obs(..., units='physical')` (and optional `batch.meta['phys_map']`
+    affine scaling from `hflash.core.step._apply_phys_map_to_obs`) across every unit-bearing field and
+    every prehistory tick, respecting `batch.row_perm` and `batch.mv_perm` slot order.
+    """
+    out: dict[str, torch.Tensor] = dict(raw_pre_obs)
+    cv_ref = raw_pre_obs["cv_value"]
+    mv_ref = raw_pre_obs["mv_pos"]
+    B = int(cv_ref.shape[0])
+    T_pre = int(cv_ref.shape[1])
+    C = int(cv_ref.shape[2])
+    M = int(mv_ref.shape[2])
+    if T_pre == 0:
+        return out
+
+    dev = cv_ref.device
+    cv_dt = cv_ref.dtype
+    mv_dt = mv_ref.dtype
+
+    seg0 = torch.zeros((B,), dtype=torch.long, device=dev)
+    t0 = batch.task(seg0, 0)
+    c = batch.c
+    rperm = batch.row_perm
+    mperm = batch.mv_perm
+
+    # Canonical prehistory state trajectories `(B, T_pre + 1, ...)` -> tick `t_k in 0..T_pre - 1`
+    y_tr = raw_prehistory_trace["y"].to(device=dev, dtype=cv_dt)
+    tgt_tr = raw_prehistory_trace["target"].to(device=dev, dtype=cv_dt)
+    u_tr = raw_prehistory_trace["u"].to(device=dev, dtype=mv_dt)
+    mvm_c = c["mvm"].to(device=dev, dtype=mv_dt)
+
+    y_cur = y_tr[:, :T_pre, :]
+    y_prev = torch.cat((y_tr[:, :1, :], y_tr[:, : T_pre - 1, :]), dim=1)
+    tgt_cur = tgt_tr[:, :T_pre, :]
+    tgt_prev = torch.cat((tgt_tr[:, :1, :], tgt_tr[:, : T_pre - 1, :]), dim=1)
+    u_cur = u_tr[:, :T_pre, :]
+    u_prev = torch.cat((u_tr[:, :1, :] * mvm_c[:, None, :], u_tr[:, : T_pre - 1, :]), dim=1)
+
+    y_pub = _perm_last_axis(y_cur, rperm)
+    prev_y_pub = _perm_last_axis(y_prev, rperm)
+    tgt_pub = _perm_last_axis(tgt_cur, rperm)
+    prev_tgt_pub = _perm_last_axis(tgt_prev, rperm)
+    u_pub = _perm_last_axis(u_cur, mperm)
+    prev_u_pub = _perm_last_axis(u_prev, mperm)
+
+    # Static physical task / instrument geometry (permuted to public slot order & broadcast across T_pre)
+    lo_pub = _perm_last_axis(t0["plo"].to(device=dev, dtype=cv_dt), rperm)[:, None, :].expand(B, T_pre, C)
+    hi_pub = _perm_last_axis(t0["phi"].to(device=dev, dtype=cv_dt), rperm)[:, None, :].expand(B, T_pre, C)
+    scale_pub = _perm_last_axis(t0["scale"].to(device=dev, dtype=cv_dt), rperm)[:, None, :].expand(B, T_pre, C)
+    tol_pub = _perm_last_axis(c["bandf"].to(device=dev, dtype=cv_dt).clamp_min(1e-12), rperm)[:, None, :].expand(
+        B, T_pre, C
+    )
+
+    u_lo_c = t0["ulo"].to(device=dev, dtype=mv_dt)
+    u_hi_c = t0["uhi"].to(device=dev, dtype=mv_dt)
+    slew_c = c["slew"].to(device=dev, dtype=mv_dt)
+    width_c = (u_hi_c - u_lo_c).clamp_min(0.0)
+    floor_c = (slew_c / 64.0).clamp_min(1e-9)
+    span_c = torch.where(width_c >= floor_c, width_c, floor_c)
+    radius_c = width_c / span_c
+    eff_slew_c = torch.minimum(slew_c, width_c)
+
+    u_lo_pub = _perm_last_axis(u_lo_c, mperm)[:, None, :].expand(B, T_pre, M)
+    u_hi_pub = _perm_last_axis(u_hi_c, mperm)[:, None, :].expand(B, T_pre, M)
+    span_pub = _perm_last_axis(span_c, mperm)[:, None, :].expand(B, T_pre, M)
+    radius_pub = _perm_last_axis(radius_c, mperm)[:, None, :].expand(B, T_pre, M)
+    eff_slew_pub = _perm_last_axis(eff_slew_c, mperm)[:, None, :].expand(B, T_pre, M)
+    slew_pub = _perm_last_axis(slew_c, mperm)[:, None, :].expand(B, T_pre, M)
+
+    cm = raw_pre_obs["cv_mask"]
+    known_bool = raw_pre_obs["cv_known"] > 0
+    zero_cv = torch.zeros_like(cv_ref)
+    mm = raw_pre_obs["mv_mask"]
+
+    out["cv_value"] = torch.where(known_bool, y_pub, zero_cv) * cm
+    out["cv_prev"] = torch.where(known_bool, prev_y_pub, zero_cv) * cm
+    out["cv_target"] = tgt_pub * cm
+    out["cv_prev_target"] = prev_tgt_pub * cm
+    out["cv_lo"] = (lo_pub * cm).contiguous()
+    out["cv_hi"] = (hi_pub * cm).contiguous()
+    out["cv_band"] = (scale_pub * cm).contiguous()
+    out["cv_tol"] = (tol_pub * cm).contiguous()
+    out["cv_age"] = (raw_pre_obs["cv_age"] * raw_pre_obs["dt"].to(device=dev, dtype=cv_dt).unsqueeze(-1)) * cm
+
+    out["mv_pos"] = u_pub * mm
+    out["mv_prev_pos"] = prev_u_pub * mm
+    out["mv_lo"] = (u_lo_pub * mm).contiguous()
+    out["mv_hi"] = (u_hi_pub * mm).contiguous()
+    out["mv_slew"] = (eff_slew_pub * mm).contiguous()
+    out["mv_slew_nom"] = (slew_pub * mm).contiguous()
+
+    if "mv_achieved" in raw_pre_obs and raw_pre_obs["mv_achieved"] is not None:
+        if "mv_ach_known" in raw_pre_obs and raw_pre_obs["mv_ach_known"] is not None:
+            ach_k = raw_pre_obs["mv_ach_known"] > 0.5
+            inv_ach = (u_lo_pub + 0.5 * (raw_pre_obs["mv_achieved"] + radius_pub) * span_pub) * mm
+            out["mv_achieved"] = torch.where(ach_k, inv_ach, out["mv_pos"])
+        else:
+            out["mv_achieved"] = out["mv_pos"].clone()
+    if "mv_prev_achieved" in raw_pre_obs and raw_pre_obs["mv_prev_achieved"] is not None:
+        if "mv_prev_ach_known" in raw_pre_obs and raw_pre_obs["mv_prev_ach_known"] is not None:
+            pach_k = raw_pre_obs["mv_prev_ach_known"] > 0.5
+            inv_pach = (u_lo_pub + 0.5 * (raw_pre_obs["mv_prev_achieved"] + radius_pub) * span_pub) * mm
+            out["mv_prev_achieved"] = torch.where(pach_k, inv_pach, out["mv_prev_pos"])
+        else:
+            out["mv_prev_achieved"] = out["mv_prev_pos"].clone()
+
+    # Optional mechanistic engineering affine map (matches `hflash.core.step._apply_phys_map_to_obs`)
+    pm = batch.meta.get("phys_map") if isinstance(getattr(batch, "meta", None), Mapping) else None
+    if pm is not None:
+        cv_off = _perm_last_axis(pm["cv_offset"].to(device=dev, dtype=cv_dt), rperm)[:, None, :]
+        cv_sc = _perm_last_axis(pm["cv_scale"].to(device=dev, dtype=cv_dt), rperm)[:, None, :]
+        mv_off = _perm_last_axis(pm["mv_offset"].to(device=dev, dtype=mv_dt), mperm)[:, None, :]
+        mv_sc = _perm_last_axis(pm["mv_scale"].to(device=dev, dtype=mv_dt), mperm)[:, None, :]
+
+        out["cv_value"] = torch.where(known_bool, cv_off + out["cv_value"] * cv_sc, zero_cv) * cm
+        out["cv_prev"] = torch.where(known_bool, cv_off + out["cv_prev"] * cv_sc, zero_cv) * cm
+        out["cv_target"] = (cv_off + out["cv_target"] * cv_sc) * cm
+        out["cv_prev_target"] = (cv_off + out["cv_prev_target"] * cv_sc) * cm
+        out["cv_lo"] = (cv_off + out["cv_lo"] * cv_sc) * cm
+        out["cv_hi"] = (cv_off + out["cv_hi"] * cv_sc) * cm
+        out["cv_band"] = (out["cv_band"] * cv_sc) * cm
+        out["cv_tol"] = (out["cv_tol"] * cv_sc) * cm
+
+        out["mv_pos"] = (mv_off + out["mv_pos"] * mv_sc) * mm
+        out["mv_prev_pos"] = (mv_off + out["mv_prev_pos"] * mv_sc) * mm
+        out["mv_lo"] = (mv_off + out["mv_lo"] * mv_sc) * mm
+        out["mv_hi"] = (mv_off + out["mv_hi"] * mv_sc) * mm
+        out["mv_slew"] = (out["mv_slew"] * mv_sc) * mm
+        if "mv_slew_nom" in out and out["mv_slew_nom"] is not None:
+            out["mv_slew_nom"] = (out["mv_slew_nom"] * mv_sc) * mm
+        if "mv_achieved" in out and out["mv_achieved"] is not None:
+            out["mv_achieved"] = (mv_off + out["mv_achieved"] * mv_sc) * mm
+        if "mv_prev_achieved" in out and out["mv_prev_achieved"] is not None:
+            out["mv_prev_achieved"] = (mv_off + out["mv_prev_achieved"] * mv_sc) * mm
+
+    return out
+
+
 def build_long_delay_pid_handover_pack(
     seed: int,
     batch_size: int,
@@ -808,9 +981,11 @@ def build_long_delay_pid_handover_pack(
     )
     obs0_masked = apply_generalized_prior_mask(obs0_raw, mode, mask=prior_mask)
 
-    # Mask every tick of `prehistory_trace['obs']` with the exact same episode-consistent `prior_mask`
-    # so the neural policy observes real closed-loop incumbent PI/PID prehistory with ZERO prior leak.
+    # Convert prehistory `obs` to `units` before masking so `prehistory_trace['obs']`, `obs0`, and
+    # `public_spec` share one exact coordinate system across both `'normalized'` and `'physical'` modes.
     raw_pre_obs = raw_prehistory_trace["obs"]
+    if units == "physical":
+        raw_pre_obs = _convert_prehistory_obs_to_physical(raw_pre_obs, raw_prehistory_trace, batch)
     pre_disc_mask = PriorDisclosureMask(
         mode=prior_mask.mode,
         sign_mask=prior_mask.sign_mask.unsqueeze(1).expand(B, T_pre, M),
@@ -844,6 +1019,8 @@ def build_long_delay_pid_handover_pack(
     blind_unexcited_u = (unknown_sign_u | pair_hidden_u) & (~causal_excited_u)
     ora_eligible_u = ~blind_unexcited_u  # (B,) bool
     ora_eligible = bool(ora_eligible_u.all().item())
+    unpaired_spec = not bool(pairing_known.any().item())
+    public_spec = batch.public_spec(units=units, unpaired=unpaired_spec, episode=0)
 
     domain = "hflash_long_delay_pid"
     family = f"long_delay_pid_{incumbent_mode}_n{C}x{M}"
@@ -852,6 +1029,7 @@ def build_long_delay_pid_handover_pack(
         {
             "domain": domain,
             "family": family,
+            "units": units,
             "prior_mode": mode,
             "sign_prob": float(prior_mask.sign_prob),
             "pair_prob": float(prior_mask.pair_prob),
@@ -872,6 +1050,8 @@ def build_long_delay_pid_handover_pack(
         "batch": batch,
         "state": state,
         "obs0": obs0_masked,
+        "public_spec": public_spec,
+        "units": units,
         "prior_mask": prior_mask,
         "prior_mode": mode,
         "prehistory_trace": prehistory_trace,
