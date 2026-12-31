@@ -84,6 +84,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="PPO approximate KL early-stop threshold per step (0.0 disables; recommended 0.015)",
     )
     ap.add_argument("--microbatch-units", type=int, default=2)
+    ap.add_argument(
+        "--grad-accum-batches",
+        type=int,
+        default=1,
+        help="Accumulate closed-loop CRN-RLOO gradients across K distinct domain rollouts per optimizer step (default 1; recommended 4 with --sampling-profile mainline)",
+    )
     ap.add_argument("--anchor-weight", type=float, default=0.25)
     ap.add_argument("--anchor-beta", type=float, default=0.05)
     ap.add_argument("--anchor-outer-pi-mult", type=float, default=2.0)
@@ -115,6 +121,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="Probability of sampling Swarm N quiet-then-step cold-blind & incumbent-PI handover dual-control batches (0.0=OFF parity; recommended 0.15 for s6210)",
     )
+    ap.add_argument(
+        "--event-timing-aug-prob",
+        type=float,
+        default=0.0,
+        help="Probability of applying #591 decoupled early/late regime-switch timing augmentation to non-quiet hflash_linear batches (default 0.0; recommended 0.35)",
+    )
     ap.add_argument("--use-compact-ms", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument(
         "--shape-bucketing",
@@ -143,8 +155,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--sampling-profile",
         type=str,
         default="legacy",
-        choices=("legacy", "balanced"),
-        help="Ticket domain/prior balance: 'legacy' (default 100%% parity) or 'balanced' (50%% full prior, 60%% linear, 50/50 unwired/wired)",
+        choices=("legacy", "balanced", "mainline"),
+        help="Ticket domain/prior balance: 'legacy' (default 100%% parity), 'balanced', or 'mainline' (4-slot stratified multi-domain cycle for grad_accum=4)",
     )
     ap.add_argument(
         "--guard-mode",
@@ -187,6 +199,7 @@ def build_config_from_args(args: argparse.Namespace) -> RLOOV2TrainConfig:
         ppo_epochs=int(args.ppo_epochs),
         target_kl=float(args.target_kl),
         microbatch_units=int(args.microbatch_units),
+        grad_accum_batches=int(args.grad_accum_batches),
         anchor_weight=float(args.anchor_weight),
         anchor_beta=float(args.anchor_beta),
         anchor_outer_pi_mult=float(args.anchor_outer_pi_mult),
@@ -210,6 +223,7 @@ def build_config_from_args(args: argparse.Namespace) -> RLOOV2TrainConfig:
         handover_continuous_prob=float(args.handover_continuous_prob),
         handover_max_loops=int(args.handover_max_loops),
         dual_control_blind_prob=float(args.dual_control_blind_prob),
+        event_timing_aug_prob=float(args.event_timing_aug_prob),
         use_compact_ms=bool(args.use_compact_ms),
         shape_bucketing=bool(args.shape_bucketing),
         cuda_graph_rollout=bool(args.cuda_graph_rollout),
