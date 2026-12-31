@@ -2600,6 +2600,235 @@ def evaluate_invariance_adaptation_v2(
 # ==============================================================================
 # Official 11-Track AIOGym Bench v2 Composite Summary
 # ==============================================================================
+def _file_sha256_or_none(path: Optional[Union[str, Path]]) -> Optional[str]:
+    if path is None:
+        return None
+    p = Path(path).expanduser()
+    if not p.is_file():
+        return None
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def extract_locked_static_mpc_v2_tracks(
+    refs: Optional[Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Extract canonical locked v2 Static-model MPC reference track metrics from `refs` (Issue #808).
+
+    Returns a single canonical map keyed by v2 track name so `composite_11_track.tracks`
+    always populates `static_mpc_*` reference columns from the locked reference file
+    regardless of which controller entry point (`--hold`, `--oracle`, `--static-mpc`, or
+    `--ckpt`) is being evaluated.
+    """
+    if not isinstance(refs, Mapping):
+        return {}
+    refs_tracks = refs.get("tracks") if isinstance(refs.get("tracks"), Mapping) else {}
+    static_mpc_tracks = (
+        refs.get("static_mpc_tracks") if isinstance(refs.get("static_mpc_tracks"), Mapping) else {}
+    )
+    if not static_mpc_tracks and not refs_tracks:
+        return {}
+
+    ordered_keys: list[str] = list(V2_NEW_TRACKS)
+    for k in static_mpc_tracks:
+        if k not in ordered_keys:
+            ordered_keys.append(k)
+
+    out: dict[str, dict[str, Any]] = {}
+    for mk in ordered_keys:
+        mv = static_mpc_tracks.get(mk)
+        ref_tr = refs_tracks.get(mk) if isinstance(refs_tracks, Mapping) else None
+        if not isinstance(mv, Mapping) and not isinstance(ref_tr, Mapping):
+            continue
+        if isinstance(mv, Mapping):
+            entry_m = dict(mv)
+        else:
+            assert isinstance(ref_tr, Mapping)
+            scores_map = ref_tr.get("scores") if isinstance(ref_tr.get("scores"), Mapping) else {}
+            safes_map = ref_tr.get("safe_pct") if isinstance(ref_tr.get("safe_pct"), Mapping) else {}
+            if "static_mpc" not in scores_map and "static_mpc_losses" not in ref_tr:
+                continue
+            entry_m = {
+                "bench_score": scores_map.get("static_mpc"),
+                "safe_pct": safes_map.get("static_mpc"),
+            }
+        if isinstance(ref_tr, Mapping):
+            m_losses = ref_tr.get("static_mpc_losses")
+            if isinstance(m_losses, Sequence) and m_losses and all(x is not None for x in m_losses):
+                m_vals = [float(x) for x in m_losses]
+                entry_m.setdefault("mean_raw_loss", round(float(np.mean(m_vals)), 6))
+                h_l = ref_tr.get("hold_losses")
+                o_l = ref_tr.get("oracle_losses")
+                if isinstance(h_l, Sequence) and isinstance(o_l, Sequence) and len(h_l) == len(m_vals) == len(o_l):
+                    sc_m = score_per_unit_v2(m_vals, h_l, o_l, tau_floor=ref_tr.get("tau_floor"))
+                    entry_m.setdefault("worst_10pct_raw_recovery", sc_m["worst_10pct_raw_recovery"])
+        out[mk] = entry_m
+    return out
+
+
+def audit_static_mpc_reproduction(
+    live_tracks: Mapping[str, Mapping[str, Any]],
+    refs: Optional[Mapping[str, Any]],
+    *,
+    evaluated_device: str = "cpu",
+) -> Optional[dict[str, Any]]:
+    """Compare live local Static-MPC per-unit losses/scores against locked `refs` (Issue #808)."""
+    if not isinstance(refs, Mapping):
+        return None
+    refs_tracks = refs.get("tracks")
+    if not isinstance(refs_tracks, Mapping):
+        return None
+    locked_mpc_map = extract_locked_static_mpc_v2_tracks(refs)
+
+    def _clean_zero(v: float) -> float:
+        return 0.0 if abs(v) == 0.0 else v
+
+    per_track: dict[str, dict[str, Any]] = {}
+    overall_max_diff: Optional[float] = None
+    overall_max_track: Optional[str] = None
+    overall_max_idx: Optional[int] = None
+
+    for tname in V2_NEW_TRACKS:
+        if tname not in live_tracks:
+            continue
+        live_tr = live_tracks[tname]
+        ref_tr = refs_tracks.get(tname)
+        if not isinstance(live_tr, Mapping) or not isinstance(ref_tr, Mapping):
+            continue
+        live_losses = live_tr.get("per_unit_loss")
+        locked_losses = ref_tr.get("static_mpc_losses")
+        if not (
+            isinstance(live_losses, Sequence)
+            and isinstance(locked_losses, Sequence)
+            and len(live_losses) == len(locked_losses) > 0
+        ):
+            continue
+
+        n_total = len(locked_losses)
+        none_mask_match = all((a is None) == (b is None) for a, b in zip(live_losses, locked_losses))
+        per_unit_delta: list[Optional[float]] = []
+        per_unit_abs_diff: list[Optional[float]] = []
+        comp_live: list[float] = []
+        comp_locked: list[float] = []
+        comp_abs: list[tuple[int, float, float, float]] = []
+
+        for idx, (lv, rv) in enumerate(zip(live_losses, locked_losses)):
+            if lv is None or rv is None:
+                per_unit_delta.append(None)
+                per_unit_abs_diff.append(None)
+                continue
+            fl = float(lv)
+            fr = float(rv)
+            d = fl - fr
+            ad = abs(d)
+            per_unit_delta.append(_clean_zero(round(d, 6)))
+            per_unit_abs_diff.append(_clean_zero(round(ad, 6)))
+            comp_live.append(fl)
+            comp_locked.append(fr)
+            comp_abs.append((idx, fl, fr, ad))
+
+        locked_entry = locked_mpc_map.get(tname) or {}
+        live_sc = live_tr.get("bench_score")
+        locked_sc = locked_entry.get("bench_score")
+        delta_sc = (
+            _clean_zero(round(float(live_sc) - float(locked_sc), 6))
+            if (live_sc is not None and locked_sc is not None)
+            else None
+        )
+        live_mj = live_tr.get("mean_raw_loss", live_tr.get("mean_loss"))
+        locked_mj = locked_entry.get("mean_raw_loss")
+        delta_mj = (
+            _clean_zero(round(float(live_mj) - float(locked_mj), 6))
+            if (live_mj is not None and locked_mj is not None)
+            else None
+        )
+        live_w10 = live_tr.get("worst_10pct_raw_recovery", live_tr.get("worst10"))
+        locked_w10 = locked_entry.get("worst_10pct_raw_recovery")
+        delta_w10 = (
+            _clean_zero(round(float(live_w10) - float(locked_w10), 6))
+            if (live_w10 is not None and locked_w10 is not None)
+            else None
+        )
+
+        if comp_abs:
+            max_idx, max_lv, max_rv, max_ad = max(comp_abs, key=lambda item: item[3])
+            mean_ad = float(np.mean([item[3] for item in comp_abs]))
+            live_comp_mj = float(np.mean(comp_live))
+            locked_comp_mj = float(np.mean(comp_locked))
+            delta_comp_mj = live_comp_mj - locked_comp_mj
+            n_gt_1e3 = sum(1 for item in comp_abs if item[3] > 1e-3)
+            n_gt_1 = sum(1 for item in comp_abs if item[3] > 1.0)
+            if overall_max_diff is None or max_ad > overall_max_diff:
+                overall_max_diff = max_ad
+                overall_max_track = tname
+                overall_max_idx = max_idx
+        else:
+            max_idx = None
+            max_lv = None
+            max_rv = None
+            max_ad = None
+            mean_ad = None
+            live_comp_mj = None
+            locked_comp_mj = None
+            delta_comp_mj = None
+            n_gt_1e3 = 0
+            n_gt_1 = 0
+
+        per_track[tname] = {
+            "track": tname,
+            "n_units_total": n_total,
+            "n_comparable_units": len(comp_abs),
+            "none_mask_match": none_mask_match,
+            "batch_sha256_match": (
+                live_tr.get("batch_sha256") is not None
+                and live_tr.get("batch_sha256") == ref_tr.get("batch_sha256")
+            ),
+            "live_score": None if live_sc is None else round(float(live_sc), 6),
+            "locked_score": None if locked_sc is None else round(float(locked_sc), 6),
+            "delta_score": delta_sc,
+            "live_mean_raw_loss": None if live_mj is None else round(float(live_mj), 6),
+            "locked_mean_raw_loss": None if locked_mj is None else round(float(locked_mj), 6),
+            "delta_mean_raw_loss": delta_mj,
+            "live_comparable_mean_raw_loss": None if live_comp_mj is None else round(live_comp_mj, 6),
+            "locked_comparable_mean_raw_loss": None if locked_comp_mj is None else round(locked_comp_mj, 6),
+            "delta_comparable_mean_raw_loss": (
+                None if delta_comp_mj is None else _clean_zero(round(delta_comp_mj, 6))
+            ),
+            "live_worst_10pct_raw_recovery": None if live_w10 is None else round(float(live_w10), 6),
+            "locked_worst_10pct_raw_recovery": None if locked_w10 is None else round(float(locked_w10), 6),
+            "delta_worst_10pct_raw_recovery": delta_w10,
+            "max_abs_unit_diff": None if max_ad is None else _clean_zero(round(max_ad, 6)),
+            "max_abs_unit_idx": max_idx,
+            "max_abs_unit_live_loss": None if max_lv is None else round(max_lv, 6),
+            "max_abs_unit_locked_loss": None if max_rv is None else round(max_rv, 6),
+            "mean_abs_unit_diff": None if mean_ad is None else _clean_zero(round(mean_ad, 6)),
+            "n_units_diff_gt_1e_3": n_gt_1e3,
+            "n_units_diff_gt_1": n_gt_1,
+            "per_unit_delta": per_unit_delta,
+            "per_unit_abs_diff": per_unit_abs_diff,
+        }
+
+    if not per_track:
+        return None
+
+    return {
+        "evaluated_source": "live_rerun",
+        "reference_source": "locked_refs",
+        "evaluated_device": str(evaluated_device),
+        "reference_device": refs.get("device"),
+        "paired_stats_static_mpc_source": "locked_refs",
+        "max_abs_unit_diff_overall": (
+            None if overall_max_diff is None else _clean_zero(round(overall_max_diff, 6))
+        ),
+        "max_abs_unit_track": overall_max_track,
+        "max_abs_unit_idx": overall_max_idx,
+        "tracks": per_track,
+    }
+
+
 def build_bench_v2_composite_summary(
     v2_new_tracks: Mapping[str, Mapping[str, Any]],
     *,
@@ -2607,9 +2836,16 @@ def build_bench_v2_composite_summary(
     v1_safes: Optional[Mapping[str, Optional[float]]] = None,
     mpc_v2_tracks: Optional[Mapping[str, Mapping[str, Any]]] = None,
     controller_name: str = "candidate",
+    static_mpc_ref_source: Optional[str] = None,
+    evaluated_v2_source: str = "live_rerun",
 ) -> dict[str, Any]:
     """Assemble the official 11-track AIOGym Bench v2 composite summary."""
     tracks_11: dict[str, dict[str, Any]] = {}
+    resolved_mpc_ref_source = (
+        str(static_mpc_ref_source)
+        if static_mpc_ref_source is not None
+        else ("locked_refs" if bool(mpc_v2_tracks) else "none")
+    )
 
     for tname in V1_CORE_6_TRACKS + ("unpaired-12x5",):
         v1 = ARCHIVED_V1_TRACKS[tname]
@@ -2629,6 +2865,7 @@ def build_bench_v2_composite_summary(
             "static_mpc_mean_raw_loss": None,
             "static_mpc_worst_10pct_raw_recovery": None,
             "static_mpc_safe_pct": v1["static_mpc_safe_pct"],
+            "static_mpc_ref_source": "v1_archived",
         }
 
     for tname in V2_NEW_TRACKS:
@@ -2645,6 +2882,11 @@ def build_bench_v2_composite_summary(
         )
         m_w10 = (
             m_tr.get("worst_10pct_raw_recovery", m_tr.get("worst10")) if m_tr is not None else None
+        )
+        track_mpc_ref_src = (
+            resolved_mpc_ref_source
+            if (m_tr is not None and resolved_mpc_ref_source != "none")
+            else "none"
         )
         tracks_11[tname] = {
             "track": tname,
@@ -2664,6 +2906,7 @@ def build_bench_v2_composite_summary(
             "static_mpc_safe_pct": (
                 None if (m_tr is None or m_tr.get("safe_pct") is None) else round(float(m_tr["safe_pct"]), 2)
             ),
+            "static_mpc_ref_source": track_mpc_ref_src,
         }
 
     def _exact_mean(keys: Sequence[str], field: str) -> Optional[float]:
@@ -2684,9 +2927,17 @@ def build_bench_v2_composite_summary(
 
     all_safe_vals = [tracks_11[k]["safe_pct"] for k in V2_ALL_11_TRACKS if tracks_11[k]["safe_pct"] is not None]
     mpc_safe_vals = [tracks_11[k]["static_mpc_safe_pct"] for k in mpc_comp_keys if tracks_11[k]["static_mpc_safe_pct"] is not None]
+    paired_stats_src = (
+        resolved_mpc_ref_source
+        if any(tracks_11[k]["static_mpc_score"] is not None for k in V2_NEW_TRACKS)
+        else "v1_archived_only"
+    )
 
     return {
         "controller": controller_name,
+        "evaluated_v2_source": str(evaluated_v2_source),
+        "static_mpc_ref_source": resolved_mpc_ref_source,
+        "paired_stats_static_mpc_source": paired_stats_src,
         "n_tracks_total": len(V2_ALL_11_TRACKS),
         "v1_core_6_mean": v1_core_6_aio,
         "v1_core_6_mpc_mean": v1_core_6_mpc,
@@ -2712,6 +2963,7 @@ def run_bench_v2(
     tracks: Sequence[str] = V2_NEW_TRACKS,
     device: str = "cpu",
     refs: Optional[Mapping[str, Any]] = None,
+    refs_path: Optional[Union[str, Path]] = None,
     include_wiring_role: bool = False,
 ) -> dict[str, Any]:
     """Run selected Bench v2 locked tracks for one controller and return strict JSON report.
@@ -2719,6 +2971,12 @@ def run_bench_v2(
     Pass `include_wiring_role=True` to opt in to policy-visible `"wiring_role_id"` exposure on
     wired-capable tracks (`siso-1x1`, `wired-cascade-12x5`); defaults to `False` so locked
     Bench v2 runs stay 100% bit-exact identical (#735).
+
+    `composite_11_track.tracks[*]["static_mpc_*"]` reference columns are always sourced
+    canonically from locked `refs` (never replaced by live rerun `results` when
+    `mode == "static_mpc"`, Issue #808); live evaluated Static-MPC metrics remain in the
+    evaluated columns (`score`, `mean_raw_loss`, `worst_10pct_raw_recovery`, `safe_pct`)
+    and `tracks[*]`, with per-unit live-vs-locked deltas reported in `static_mpc_repro_audit`.
     """
     t_all = time.perf_counter()
     selected = tuple(tracks)
@@ -2743,22 +3001,8 @@ def run_bench_v2(
             ctl, mode=mode, device=device, refs_track=refs_tracks.get(tname), **extra_kw
         )
 
-    mpc_v2_ref: dict[str, dict[str, Any]] = {}
-    if isinstance(refs, Mapping) and isinstance(refs.get("static_mpc_tracks"), Mapping):
-        for mk, mv in refs["static_mpc_tracks"].items():
-            entry_m = dict(mv)
-            ref_tr = refs_tracks.get(mk)
-            if isinstance(ref_tr, Mapping):
-                m_losses = ref_tr.get("static_mpc_losses")
-                if isinstance(m_losses, Sequence) and m_losses and all(x is not None for x in m_losses):
-                    m_vals = [float(x) for x in m_losses]
-                    entry_m.setdefault("mean_raw_loss", round(float(np.mean(m_vals)), 6))
-                    h_l = ref_tr.get("hold_losses")
-                    o_l = ref_tr.get("oracle_losses")
-                    if isinstance(h_l, Sequence) and isinstance(o_l, Sequence) and len(h_l) == len(m_vals) == len(o_l):
-                        sc_m = score_per_unit_v2(m_vals, h_l, o_l, tau_floor=ref_tr.get("tau_floor"))
-                        entry_m.setdefault("worst_10pct_raw_recovery", sc_m["worst_10pct_raw_recovery"])
-            mpc_v2_ref[mk] = entry_m
+    mpc_v2_ref = extract_locked_static_mpc_v2_tracks(refs)
+    static_mpc_ref_source = "locked_refs" if mpc_v2_ref else "none"
 
     v1_scores_arg: Optional[dict[str, Optional[float]]] = None
     v1_safes_arg: Optional[dict[str, Optional[float]]] = None
@@ -2771,7 +3015,6 @@ def run_bench_v2(
     elif mode == "static_mpc":
         v1_scores_arg = {k: ARCHIVED_V1_TRACKS[k]["static_mpc_score"] for k in V1_CORE_6_TRACKS + ("unpaired-12x5",)}
         v1_safes_arg = {k: ARCHIVED_V1_TRACKS[k]["static_mpc_safe_pct"] for k in V1_CORE_6_TRACKS + ("unpaired-12x5",)}
-        mpc_v2_ref = results
     elif "omniplan" not in str(controller_meta.get("name", "")).lower():
         v1_scores_arg = {k: None for k in V1_CORE_6_TRACKS + ("unpaired-12x5",)}
         v1_safes_arg = {k: None for k in V1_CORE_6_TRACKS + ("unpaired-12x5",)}
@@ -2782,19 +3025,36 @@ def run_bench_v2(
         v1_safes=v1_safes_arg,
         mpc_v2_tracks=mpc_v2_ref,
         controller_name=str(controller_meta.get("name", mode)),
+        static_mpc_ref_source=static_mpc_ref_source,
+        evaluated_v2_source="live_rerun",
     )
 
-    report = {
+    refs_meta = {
+        "loaded": bool(isinstance(refs, Mapping)),
+        "schema": refs.get("schema") if isinstance(refs, Mapping) else None,
+        "device": refs.get("device") if isinstance(refs, Mapping) else None,
+        "path": str(Path(refs_path)) if refs_path is not None else None,
+        "sha256": _file_sha256_or_none(refs_path),
+        "static_mpc_ref_source": composite["static_mpc_ref_source"],
+        "paired_stats_static_mpc_source": composite["paired_stats_static_mpc_source"],
+    }
+
+    report: dict[str, Any] = {
         "schema": BENCH_V2_SCHEMA,
         "controller": dict(controller_meta),
         "mode": mode,
         "device": str(device),
         "tracks_evaluated": list(selected),
+        "refs_meta": refs_meta,
         "seed_audit": _BENCH_V2_SEED_AUDIT,
         "tracks": results,
         "composite_11_track": composite,
         "elapsed_s": round(time.perf_counter() - t_all, 3),
     }
+    if mode == "static_mpc":
+        repro_audit = audit_static_mpc_reproduction(results, refs, evaluated_device=str(device))
+        if repro_audit is not None:
+            report["static_mpc_repro_audit"] = repro_audit
     _ = dumps_strict(report)
     return report
 
@@ -3035,6 +3295,8 @@ def build_locked_bench_v2_refs(
         v1_safes=None,
         mpc_v2_tracks=mpc_tracks,
         controller_name="AIO M.2.30M.OmniPlan",
+        static_mpc_ref_source="locked_refs",
+        evaluated_v2_source="locked_refs",
     )
 
     payload: dict[str, Any] = {
@@ -3475,25 +3737,60 @@ def format_bench_v2_comparison(comparison: Mapping[str, Any]) -> str:
 
 
 def format_bench_v2_summary(doc: Mapping[str, Any]) -> str:
-    """Format a crisp human-readable 11-track AIOGym Bench v2 table with Issue #731 raw-J & worst-10% audit."""
+    """Format a crisp human-readable 11-track AIOGym Bench v2 table with Issue #731 & #808 provenance/audit."""
     comp = doc.get("composite_11_track") or {}
     tracks_11 = comp.get("tracks") or {}
     raw_tracks = doc.get("tracks") or {}
+    refs_meta = doc.get("refs_meta") if isinstance(doc.get("refs_meta"), Mapping) else {}
     ctl_name = comp.get("controller") or (doc.get("controller") or {}).get("name", "candidate")
 
-    def _fmt(v: Any, prec: int = 2, suffix: str = "") -> str:
+    def _fmt(v: Any, prec: int = 2, suffix: str = "", signed: bool = False) -> str:
         if v is None:
             return "—"
         fv = float(v)
         if abs(fv) < 5e-7:
             fv = 0.0
-        return f"{fv:.{prec}f}{suffix}"
+        fmt = f"{fv:+.{prec}f}" if signed else f"{fv:.{prec}f}"
+        return f"{fmt}{suffix}"
+
+    eval_src = comp.get("evaluated_v2_source") or (
+        "locked_refs" if doc.get("schema") == BENCH_V2_REFS_SCHEMA else "live_rerun"
+    )
+    ref_src = comp.get("static_mpc_ref_source") or refs_meta.get("static_mpc_ref_source")
+    if not ref_src:
+        ref_src = (
+            "locked_refs"
+            if (
+                doc.get("schema") == BENCH_V2_REFS_SCHEMA
+                or any((tracks_11.get(k) or {}).get("static_mpc_score") is not None for k in V2_NEW_TRACKS)
+            )
+            else "none"
+        )
+    paired_src = comp.get("paired_stats_static_mpc_source") or refs_meta.get("paired_stats_static_mpc_source")
+    if not paired_src:
+        paired_src = (
+            ref_src
+            if any((tracks_11.get(k) or {}).get("static_mpc_score") is not None for k in V2_NEW_TRACKS)
+            else "v1_archived_only"
+        )
+
+    eval_tags: list[str] = [str(eval_src)]
+    if doc.get("mode"):
+        eval_tags.append(f"mode={doc['mode']}")
+    if doc.get("device"):
+        eval_tags.append(f"device={doc['device']}")
+    ref_tags: list[str] = ["v1=v1_archived", f"v2={ref_src}"]
+    if refs_meta.get("device"):
+        ref_tags.append(f"ref_device={refs_meta['device']}")
+    if refs_meta.get("sha256"):
+        ref_tags.append(f"sha256={str(refs_meta['sha256'])[:12]}")
 
     lines = [
         f"=== AIOGym Bench v2 (11-Track Unified 0-100 Ruler) | controller={ctl_name} ===",
+        f"Sources: Eval columns = {', '.join(eval_tags)} | RefMPC columns = {', '.join(ref_tags)}",
         (
             f"{'Track':<28} {'Era':<6} {'N':>4} {'Score':>8} {'MeanJ':>9} {'W10%Rec':>9} {'Safe%':>8} "
-            f"{'MPC':>8} {'MPC J':>9} {'MPC Safe':>9} {'Audit':<10}"
+            f"{'RefMPC':>8} {'RefMPC J':>9} {'RefMPC%':>9} {'Audit':<10}"
         ),
         "-" * 119,
     ]
@@ -3546,15 +3843,43 @@ def format_bench_v2_summary(doc: Mapping[str, Any]) -> str:
             f"{_fmt(row.get('static_mpc_safe_pct'), suffix='%'):>9} {audit_tag:<10}"
         )
     lines.append("-" * 119)
-    lines.append(f"v1_core_6_mean           : {_fmt(comp.get('v1_core_6_mean'))} (MPC: {_fmt(comp.get('v1_core_6_mpc_mean'))})")
+    lines.append(f"v1_core_6_mean           : {_fmt(comp.get('v1_core_6_mean'))} (RefMPC: {_fmt(comp.get('v1_core_6_mpc_mean'))})")
     lines.append(f"v2_new_5_mean            : {_fmt(comp.get('v2_new_5_mean'))}")
     lines.append(f"v2_overall_11_mean       : {_fmt(comp.get('v2_overall_11_mean'))}")
     lines.append(
         f"mpc_comparable_mean ({comp.get('mpc_comparable_count', 0)}t): "
-        f"AIO={_fmt(comp.get('aio_on_mpc_comparable_mean'))} vs MPC={_fmt(comp.get('mpc_comparable_mean'))}"
+        f"Eval={_fmt(comp.get('aio_on_mpc_comparable_mean'))} vs RefMPC={_fmt(comp.get('mpc_comparable_mean'))} "
+        f"[paired_stats_source={paired_src}]"
+    )
+    lines.append(
+        f"static_mpc_ref_source    : {ref_src} (v1=v1_archived, v2={ref_src}; paired_stats={paired_src})"
     )
     if divergent_vs_mpc:
-        lines.append(f"score_vs_j_divergent     : {', '.join(divergent_vs_mpc)} (candidate vs Static-MPC)")
+        lines.append(f"score_vs_j_divergent     : {', '.join(divergent_vs_mpc)} (evaluated vs Static-MPC locked ref)")
+
+    repro = doc.get("static_mpc_repro_audit")
+    if isinstance(repro, Mapping) and isinstance(repro.get("tracks"), Mapping) and repro["tracks"]:
+        lines.append(
+            f"Static-MPC live rerun ({repro.get('evaluated_device')}) vs locked refs ({repro.get('reference_device')}) "
+            f"per-unit audit [paired_stats={repro.get('paired_stats_static_mpc_source', paired_src)}]:"
+        )
+        for tname, trow in repro["tracks"].items():
+            parts = [
+                f"{trow.get('n_comparable_units', 0):>2}/{trow.get('n_units_total', 0)} units"
+            ]
+            if trow.get("delta_score") is not None:
+                parts.append(f"dScore={_fmt(trow.get('delta_score'), 4, signed=True)}")
+            if trow.get("delta_mean_raw_loss") is not None:
+                parts.append(f"dMeanJ={_fmt(trow.get('delta_mean_raw_loss'), 6, signed=True)}")
+            if trow.get("max_abs_unit_diff") is not None and trow.get("max_abs_unit_idx") is not None:
+                parts.append(
+                    f"max|dJ|={_fmt(trow.get('max_abs_unit_diff'), 6)} @ unit {trow['max_abs_unit_idx']} "
+                    f"(live={_fmt(trow.get('max_abs_unit_live_loss'), 6)} vs "
+                    f"locked={_fmt(trow.get('max_abs_unit_locked_loss'), 6)})"
+                )
+            if trow.get("mean_abs_unit_diff") is not None:
+                parts.append(f"mean|dJ|={_fmt(trow.get('mean_abs_unit_diff'), 6)}")
+            lines.append(f"  {tname:<24}: " + " | ".join(parts))
     return "\n".join(lines) + "\n"
 
 
@@ -3575,6 +3900,7 @@ __all__ = [
     "V2_ALL_11_TRACKS",
     "V2_NEW_5_TRACKS",
     "V2_NEW_TRACKS",
+    "audit_static_mpc_reproduction",
     "build_bench_v2_composite_summary",
     "build_invariance_adaptation_cases",
     "build_locked_bench_v2_refs",
@@ -3590,6 +3916,7 @@ __all__ = [
     "evaluate_scale_invariance_n48",
     "evaluate_siso_1x1",
     "evaluate_wired_cascade_12x5",
+    "extract_locked_static_mpc_v2_tracks",
     "format_bench_v2_comparison",
     "format_bench_v2_summary",
     "load_bench_v2_controller",

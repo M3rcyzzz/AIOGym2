@@ -127,10 +127,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         units="physical",
     )
     refs_doc = None
+    refs_loaded_path: Optional[Path] = None
     if not args.no_refs:
         rp = Path(args.refs).expanduser()
         if rp.is_file():
             refs_doc = load_bench_v2_refs(rp)
+            refs_loaded_path = rp
 
     report = run_bench_v2(
         ctl=ctl,
@@ -139,6 +141,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         tracks=tracks,
         device=dev,
         refs=refs_doc,
+        refs_path=refs_loaded_path,
     )
     if args.json_out:
         jp = Path(args.json_out).expanduser()
