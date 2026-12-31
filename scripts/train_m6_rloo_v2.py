@@ -92,12 +92,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--anchor-weight", type=float, default=0.25)
     ap.add_argument("--anchor-beta", type=float, default=0.05)
+    ap.add_argument(
+        "--anchor-space",
+        type=str,
+        default="delta_box",
+        choices=("delta_box", "y_tanh"),
+        help="SmoothL1 trust-region anchor coordinate space: 'delta_box' (legacy physical box_v2 stroke) or 'y_tanh' (canonical y=tanh(mu) with unit slope at y=0, eliminating 625x near-zero gradient deadzone)",
+    )
     ap.add_argument("--anchor-outer-pi-mult", type=float, default=2.0)
     ap.add_argument("--anchor-quiet-mult", type=float, default=3.0)
     ap.add_argument("--anchor-quiet-thresh", type=float, default=0.02)
     ap.add_argument("--log-std-anchor-weight", type=float, default=0.0)
     ap.add_argument("--surv-weight", type=float, default=4.0)
     ap.add_argument("--op-std-floor", type=float, default=0.5)
+    ap.add_argument(
+        "--quiet-op-std-floor",
+        type=float,
+        default=None,
+        help="Optional lower op_std_floor applied strictly on quiet=True units (default None falls back to --op-std-floor; recommended 0.05 so quiet anti-chatter RL signal is not crushed by active-plant op_std_floor=0.5)",
+    )
     ap.add_argument("--adv-clip", type=float, default=4.0)
     ap.add_argument("--lr", type=float, default=1e-5)
     ap.add_argument("--lr-min-ratio", type=float, default=0.15)
@@ -159,6 +172,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Ticket domain/prior balance: 'legacy' (default 100%% parity), 'balanced', or 'mainline' (4-slot stratified multi-domain cycle for grad_accum=4)",
     )
     ap.add_argument(
+        "--mainline-quiet-prob",
+        type=float,
+        default=None,
+        help="Optional quiet calm-preservation sampling probability override across mainline Slots 0-3 (default None preserves legacy 0.12/0.0/0.15/0.10-0.12; recommended 0.30)",
+    )
+    ap.add_argument(
         "--guard-mode",
         type=str,
         default="adaptive_fast",
@@ -202,12 +221,14 @@ def build_config_from_args(args: argparse.Namespace) -> RLOOV2TrainConfig:
         grad_accum_batches=int(args.grad_accum_batches),
         anchor_weight=float(args.anchor_weight),
         anchor_beta=float(args.anchor_beta),
+        anchor_space=str(args.anchor_space),  # type: ignore[arg-type]
         anchor_outer_pi_mult=float(args.anchor_outer_pi_mult),
         anchor_quiet_mult=float(args.anchor_quiet_mult),
         anchor_quiet_thresh=float(args.anchor_quiet_thresh),
         log_std_anchor_weight=float(args.log_std_anchor_weight),
         surv_weight=float(args.surv_weight),
         op_std_floor=float(args.op_std_floor),
+        quiet_op_std_floor=(None if args.quiet_op_std_floor is None else float(args.quiet_op_std_floor)),
         adv_clip=float(args.adv_clip),
         lr=float(args.lr),
         lr_min_ratio=float(args.lr_min_ratio),
@@ -243,6 +264,7 @@ def build_config_from_args(args: argparse.Namespace) -> RLOOV2TrainConfig:
         use_mother_graph=bool(args.use_mother_graph),
         include_siso=bool(args.include_siso),
         sampling_profile=str(args.sampling_profile),  # type: ignore[arg-type]
+        mainline_quiet_prob=(None if args.mainline_quiet_prob is None else float(args.mainline_quiet_prob)),
         guard_mode=str(args.guard_mode),  # type: ignore[arg-type]
         optimizer=str(args.optimizer),  # type: ignore[arg-type]
         eval_every=int(args.eval_every),

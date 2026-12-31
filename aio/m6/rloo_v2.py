@@ -17,9 +17,11 @@ blueprint, designed to be minimal, fully vectorized on GPU, and free of critic o
   3. `sample_subset_mv_explore_mask`:
      Vectorized uniform subset-MV exploration mask (`<= min(M_active, max_explore_mvs)` active
      MVs shared across CRN siblings), eliminating `1/M` SNR dilution on `24x10` / `48x20` / `N=48`.
-  4. `compute_delta_box_anchor_loss`:
-     `sigma`-decoupled SmoothL1 trust-region anchor directly in physical `box_v2` stroke space,
-     eliminating the `1/(2*sigma^2)` Gaussian KL stiffness trap.
+  4. `compute_delta_box_anchor_loss` (& `compute_delta_box_anchor_loss_with_breakdown`):
+     `sigma`-decoupled SmoothL1 trust-region anchor in physical `box_v2` stroke space
+     (`anchor_space="delta_box"`) or canonical bounded `y = tanh(mu)` space
+     (`anchor_space="y_tanh"`, unit slope at `y = 0`, eliminating the `625x` near-zero cubic
+     gradient deadzone), eliminating the `1/(2*sigma^2)` Gaussian KL stiffness trap.
   5. `compute_tail_augmented_returns` & `compute_tail_augmented_rloo_advantages`:
      Two-segment horizon builder combining BPTT active segment (`T_bptt=192`) with no-grad tail
      rollout (`T_tail=192`, `gamma=0.996`) with bit-for-bit full-horizon return parity.
@@ -28,7 +30,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Optional, Union
+from typing import Literal, Optional, Union
 
 import torch
 import torch.nn.functional as F
@@ -52,8 +54,10 @@ class CRNRLOOV2Config:
     survival_clip: float = 4.0
     op_clip: float = 4.0
     op_std_floor: float = 0.5
+    quiet_op_std_floor: Optional[float] = None
     adv_clip: Optional[float] = 4.0
     anchor_beta: float = 0.02
+    anchor_space: Literal["delta_box", "y_tanh"] = "delta_box"
     t_bptt: int = 192
     t_tail: int = 192
     group_size: int = 8
@@ -75,10 +79,16 @@ class CRNRLOOV2Config:
             raise ValueError(f"op_clip must be > 0, got {self.op_clip}")
         if not (math.isfinite(self.op_std_floor) and self.op_std_floor >= 0.0):
             raise ValueError(f"op_std_floor must be >= 0, got {self.op_std_floor}")
+        if self.quiet_op_std_floor is not None and not (
+            math.isfinite(self.quiet_op_std_floor) and self.quiet_op_std_floor >= 0.0
+        ):
+            raise ValueError(f"quiet_op_std_floor must be >= 0 or None, got {self.quiet_op_std_floor}")
         if self.adv_clip is not None and not (math.isfinite(self.adv_clip) and self.adv_clip > 0.0):
             raise ValueError(f"adv_clip must be > 0 or None, got {self.adv_clip}")
         if not (math.isfinite(self.anchor_beta) and self.anchor_beta > 0.0):
             raise ValueError(f"anchor_beta must be > 0, got {self.anchor_beta}")
+        if self.anchor_space not in ("delta_box", "y_tanh"):
+            raise ValueError(f"anchor_space must be 'delta_box' or 'y_tanh', got {self.anchor_space!r}")
         if int(self.t_bptt) < 1 or int(self.t_tail) < 0:
             raise ValueError(f"Expected t_bptt >= 1 and t_tail >= 0, got ({self.t_bptt}, {self.t_tail})")
         if int(self.group_size) < 2:
@@ -201,21 +211,101 @@ def _proportional_zero_mean_clip(
     return x * scale
 
 
+def _align_unit_time_param(
+    param: Union[torch.Tensor, float, int, bool],
+    u_dim: int,
+    t_dim: int,
+    device: torch.device,
+    *,
+    dtype: torch.dtype,
+    name: str,
+) -> torch.Tensor:
+    """Align a sibling-invariant per-unit / per-(unit, tick) tensor to broadcast onto `(U, 1, T)`."""
+    t = (
+        param.to(device=device, dtype=dtype)
+        if isinstance(param, torch.Tensor)
+        else torch.tensor(param, device=device, dtype=dtype)
+    )
+    if t.ndim == 0:
+        return t.reshape(1, 1, 1)
+    if t.ndim == 1:
+        if int(t.shape[0]) in (1, u_dim):
+            return t.reshape(int(t.shape[0]), 1, 1)
+    elif t.ndim == 2:
+        s0, s1 = int(t.shape[0]), int(t.shape[1])
+        if s0 in (1, u_dim) and s1 == 1:
+            return t.reshape(s0, 1, 1)
+        if s0 in (1, u_dim) and s1 == t_dim:
+            return t.reshape(s0, 1, t_dim)
+    elif t.ndim == 3:
+        s0, s1, s2 = int(t.shape[0]), int(t.shape[1]), int(t.shape[2])
+        if s1 == 1 and s0 in (1, u_dim) and s2 in (1, t_dim):
+            return t
+    raise ValueError(
+        f"{name} shape {tuple(t.shape)} must be sibling-invariant (broadcastable to ({u_dim}, 1, {t_dim}) "
+        f"via (), (U,), (U, 1), (U, T), or (U, 1, T))"
+    )
+
+
+def _resolve_op_std_floor_tensor(
+    op_std_floor: Union[float, torch.Tensor],
+    quiet_op_std_floor: Optional[float],
+    unit_quiet_mask: Optional[Union[torch.Tensor, bool]],
+    u_dim: int,
+    t_dim: int,
+    device: torch.device,
+) -> Union[float, torch.Tensor]:
+    """Validate and resolve a sibling-invariant operational std floor (scalar or `(U, 1, 1|T)` tensor)."""
+    if isinstance(op_std_floor, torch.Tensor):
+        f_raw = op_std_floor.to(device=device, dtype=torch.float32)
+        if f_raw.numel() > 0 and not bool((torch.isfinite(f_raw) & (f_raw >= 0.0)).all().item()):
+            raise ValueError("op_std_floor tensor must be finite and >= 0 everywhere")
+        base_floor: Union[float, torch.Tensor] = (
+            _align_unit_time_param(f_raw, u_dim, t_dim, device, dtype=torch.float32, name="op_std_floor")
+            if (u_dim > 0 and t_dim > 0)
+            else f_raw
+        )
+    else:
+        osf = float(op_std_floor)
+        if not (math.isfinite(osf) and osf >= 0.0):
+            raise ValueError(f"op_std_floor must be >= 0, got {op_std_floor}")
+        base_floor = osf
+
+    if quiet_op_std_floor is None:
+        return base_floor
+
+    qosf = float(quiet_op_std_floor)
+    if not (math.isfinite(qosf) and qosf >= 0.0):
+        raise ValueError(f"quiet_op_std_floor must be >= 0 or None, got {quiet_op_std_floor}")
+    if unit_quiet_mask is None or u_dim == 0 or t_dim == 0:
+        return base_floor
+
+    uqm_b = _align_unit_time_param(unit_quiet_mask, u_dim, t_dim, device, dtype=torch.bool, name="unit_quiet_mask")
+    base_t = (
+        base_floor
+        if isinstance(base_floor, torch.Tensor)
+        else torch.tensor(base_floor, device=device, dtype=torch.float32)
+    )
+    q_t = torch.tensor(qosf, device=device, dtype=torch.float32)
+    return torch.where(uqm_b, q_t, base_t)
+
+
 def _masked_loo_standardize(
     values: torch.Tensor,
     mask: torch.Tensor,
     *,
     clip_val: Optional[float],
     eps: float = 1e-4,
-    std_floor: float = 0.0,
+    std_floor: Union[float, torch.Tensor] = 0.0,
 ) -> torch.Tensor:
     """Compute exact zero-mean LOO standardized advantages strictly over `mask == True` siblings along dim=1.
 
     Uses the algebraically identical centered form `(n / (n - 1)) * (x - mean_S)` for `x - loo_S`,
     which avoids catastrophic cancellation when `|mean_S| >> sd_S` and guarantees
     `sum_{g in S} adv[u, g, t] == 0` identically even after bounding via proportional scaling.
-    When `std_floor > 0`, floors the per-group denominator `max(sd_v, std_floor) + eps` so near-zero
-    variance quiet units are attenuated smoothly without breaking exact zero-mean symmetry.
+    When `std_floor > 0` (scalar or sibling-invariant `(U, 1, 1|T)` tensor), floors the per-group
+    denominator `max(sd_v, std_floor) + eps` so near-zero variance quiet units are attenuated
+    smoothly without breaking exact zero-mean symmetry.
     """
     m_f = mask.float()
     n = m_f.sum(dim=1, keepdim=True)                                   # (U, 1, T)
@@ -228,7 +318,10 @@ def _masked_loo_standardize(
     var_v = (centered.square() * m_f).sum(dim=1, keepdim=True) / n.clamp_min(1.0)
     sd_v = var_v.clamp_min(0.0).sqrt()
     loo_diff = (n / (n - 1.0).clamp_min(1.0)) * centered               # exact x_g - loo_{-g}
-    denom = sd_v.clamp_min(float(std_floor)) + float(eps)
+    if isinstance(std_floor, torch.Tensor):
+        denom = torch.maximum(sd_v, std_floor.to(device=sd_v.device, dtype=sd_v.dtype)) + float(eps)
+    else:
+        denom = sd_v.clamp_min(float(std_floor)) + float(eps)
     raw = torch.where(has_pair & (sd_v > 1e-6), loo_diff / denom, torch.zeros_like(values))
     return _proportional_zero_mean_clip(raw, clip_val, dim=1)
 
@@ -269,7 +362,9 @@ def compute_alive_only_crn_rloo_advantages(
     survival_clip: float = 4.0,
     *,
     op_clip: float = 4.0,
-    op_std_floor: float = 0.5,
+    op_std_floor: Union[float, torch.Tensor] = 0.5,
+    quiet_op_std_floor: Optional[float] = None,
+    unit_quiet_mask: Optional[Union[torch.Tensor, bool]] = None,
     adv_clip: Optional[float] = 4.0,
     eps: float = 1e-4,
 ) -> AliveOnlyRLOOOutput:
@@ -285,9 +380,17 @@ def compute_alive_only_crn_rloo_advantages(
         survival_clip: Maximum absolute magnitude of `adv_surv` via zero-mean proportional scaling.
         op_clip: Maximum absolute magnitude of `adv_op` via zero-mean proportional scaling.
         op_std_floor: Physical return-scale floor applied ONLY to `adv_op` normalization
-            (`denom = max(sd_v, op_std_floor) + eps`, default `0.5`). Prevents near-zero variance
+            (`denom = max(sd_v, op_std_floor) + eps`, default `0.5`). Accepts a non-negative scalar
+            or sibling-invariant tensor broadcastable to `(U, 1, T)`. Prevents near-zero variance
             quiet-plant exploration noise from being amplified into full `+-1.5` advantages while
             leaving active units (`sd_v >> 0.5`) and `adv_surv` completely untouched.
+        quiet_op_std_floor: Optional lower `op_std_floor` applied strictly on units where
+            `unit_quiet_mask` is `True` (default `None` falls back to `op_std_floor`). Allows
+            quiet units with real AR(1) chatter spread (`sd_v ~ 0.05..0.30`) to retain strong
+            anti-chatter RL advantages without lowering active units' `op_std_floor`, while
+            preserving exact zero-mean `E[adv | alive_pre] == 0` identically per `(u, t)`.
+        unit_quiet_mask: Optional sibling-invariant bool mask (`(U,)`, `(U, 1)`, `(U, T)`, or
+            `(U, 1, T)`) selecting units that receive `quiet_op_std_floor`.
         adv_clip: Optional maximum absolute magnitude of combined `adv` via zero-mean scaling.
         eps: Small denominator stabilizer for LOO std normalization.
 
@@ -309,20 +412,20 @@ def compute_alive_only_crn_rloo_advantages(
             f"alive_pre={tuple(alive_pre.shape)}, tripped={tuple(tripped.shape)}"
         )
     g_val, sw, sc, oc, ep = float(gamma), float(survival_weight), float(survival_clip), float(op_clip), float(eps)
-    osf = float(op_std_floor)
     if not (math.isfinite(g_val) and 0.0 < g_val <= 1.0):
         raise ValueError(f"gamma must be in (0, 1], got {gamma}")
     if not (math.isfinite(sw) and sw >= 0.0):
         raise ValueError(f"survival_weight must be >= 0, got {survival_weight}")
     if not (math.isfinite(sc) and sc > 0.0 and math.isfinite(oc) and oc > 0.0 and math.isfinite(ep) and ep > 0.0):
         raise ValueError(f"Invalid clip/eps params: survival_clip={survival_clip}, op_clip={op_clip}, eps={eps}")
-    if not (math.isfinite(osf) and osf >= 0.0):
-        raise ValueError(f"op_std_floor must be >= 0, got {op_std_floor}")
     if adv_clip is not None and not (math.isfinite(float(adv_clip)) and float(adv_clip) > 0.0):
         raise ValueError(f"adv_clip must be > 0 or None, got {adv_clip}")
 
     u_dim, g_dim, t_dim = op_cost.shape
     dev = op_cost.device
+    eff_op_std_floor = _resolve_op_std_floor_tensor(
+        op_std_floor, quiet_op_std_floor, unit_quiet_mask, u_dim, t_dim, dev
+    )
     if u_dim == 0 or g_dim == 0 or t_dim == 0:
         z = torch.zeros((u_dim, g_dim, t_dim), device=dev, dtype=torch.float32)
         n_al = torch.zeros((u_dim, t_dim), device=dev, dtype=torch.int64)
@@ -370,7 +473,7 @@ def compute_alive_only_crn_rloo_advantages(
     #      since `survives_rem <= alive_eff`, `sum_{alive_eff} adv_op == 0` identically!).
     #    - `adv_surv`: LOO strictly over all `alive_eff` siblings at tick `t` (gives tripping
     #      forks a sharp negative penalty at all `t <= k_trip` and zero effect at `t > k_trip`).
-    adv_op = _masked_loo_standardize(r_op, survives_rem, clip_val=oc, eps=ep, std_floor=osf)
+    adv_op = _masked_loo_standardize(r_op, survives_rem, clip_val=oc, eps=ep, std_floor=eff_op_std_floor)
     adv_surv = _masked_loo_standardize(r_surv, alive_eff, clip_val=sc, eps=ep, std_floor=0.0)
 
     adv_comb = adv_op + sw * adv_surv
@@ -766,27 +869,24 @@ def _box_v2_fwd(y: torch.Tensor, *, box_v2_linear: float, box_v2_cubic: float) -
     return y * (float(box_v2_linear) + float(box_v2_cubic) * y * y)
 
 
-def compute_delta_box_anchor_loss(
+def _delta_box_anchor_terms(
     y_cur: torch.Tensor,
     y_anchor: torch.Tensor,
     mv_mask: torch.Tensor,
     alive_pre: torch.Tensor,
     *,
     anchor_beta: float = 0.02,
+    anchor_space: Literal["delta_box", "y_tanh"] = "delta_box",
     outer_pi_mask: Optional[torch.Tensor] = None,
     outer_pi_mult: float = 1.0,
     quiet_mult: float = 1.0,
     quiet_thresh: float = 0.02,
     box_v2_linear: float = BOX_V2_LINEAR,
     box_v2_cubic: float = BOX_V2_CUBIC,
-) -> torch.Tensor:
-    """Compute `sigma`-independent SmoothL1 trust-region anchor in physical `box_v2` stroke space.
-
-    Replaces `1/(2*sigma^2)` Gaussian KL with:
-        `SmoothL1(box_v2_fwd(y_cur) - box_v2_fwd(y_anchor.detach()), beta=anchor_beta)`
-    weighted cleanly by active `mv_mask` & `alive_pre` (plus optional `outer_pi_mult` / `quiet_mult`).
-    Completely invariant to policy exploration `sigma` and produces smooth finite gradients everywhere.
-    """
+) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
+    """Validate inputs and compute `(loss, weighted_elem_loss_or_None, valid_mask, quiet_anchor_mask)`."""
+    if anchor_space not in ("delta_box", "y_tanh"):
+        raise ValueError(f"anchor_space must be 'delta_box' or 'y_tanh', got {anchor_space!r}")
     beta = float(anchor_beta)
     opi_m = float(outer_pi_mult)
     q_m = float(quiet_mult)
@@ -806,23 +906,149 @@ def compute_delta_box_anchor_loss(
     mv_b = _align_mv_feature_mask(mv_mask, shape, dev, name="mv_mask")
     al_b = _align_prefix_bool_mask(alive_pre, shape, dev, name="alive_pre")
     valid = mv_b & al_b
+    quiet_anchor = ya.abs() < q_th
 
     if not bool(valid.any().item()):
-        return (yc * 0.0).sum()
+        return (yc * 0.0).sum(), None, valid, quiet_anchor
 
-    d_cur = _box_v2_fwd(yc, box_v2_linear=box_v2_linear, box_v2_cubic=box_v2_cubic)
-    d_anc = _box_v2_fwd(ya, box_v2_linear=box_v2_linear, box_v2_cubic=box_v2_cubic)
-    elem_loss = F.smooth_l1_loss(d_cur, d_anc, beta=beta, reduction="none")
+    if anchor_space == "y_tanh":
+        elem_loss = F.smooth_l1_loss(yc, ya, beta=beta, reduction="none")
+    else:
+        d_cur = _box_v2_fwd(yc, box_v2_linear=box_v2_linear, box_v2_cubic=box_v2_cubic)
+        d_anc = _box_v2_fwd(ya, box_v2_linear=box_v2_linear, box_v2_cubic=box_v2_cubic)
+        elem_loss = F.smooth_l1_loss(d_cur, d_anc, beta=beta, reduction="none")
 
     w = valid.float()
     if outer_pi_mask is not None and opi_m != 1.0:
         opi_b = _align_mv_feature_mask(outer_pi_mask, shape, dev, name="outer_pi_mask")
         w = w * torch.where(opi_b, torch.full_like(w, opi_m), torch.ones_like(w))
     if q_m != 1.0:
-        w = w * torch.where(ya.abs() < q_th, torch.full_like(w, q_m), torch.ones_like(w))
+        w = w * torch.where(quiet_anchor, torch.full_like(w, q_m), torch.ones_like(w))
 
+    w_loss = elem_loss * w
     denom = valid.float().sum().clamp_min(1.0)
-    return (elem_loss * w).sum() / denom
+    return w_loss.sum() / denom, w_loss, valid, quiet_anchor
+
+
+def compute_delta_box_anchor_loss(
+    y_cur: torch.Tensor,
+    y_anchor: torch.Tensor,
+    mv_mask: torch.Tensor,
+    alive_pre: torch.Tensor,
+    *,
+    anchor_beta: float = 0.02,
+    anchor_space: Literal["delta_box", "y_tanh"] = "delta_box",
+    outer_pi_mask: Optional[torch.Tensor] = None,
+    outer_pi_mult: float = 1.0,
+    quiet_mult: float = 1.0,
+    quiet_thresh: float = 0.02,
+    box_v2_linear: float = BOX_V2_LINEAR,
+    box_v2_cubic: float = BOX_V2_CUBIC,
+) -> torch.Tensor:
+    """Compute `sigma`-independent SmoothL1 trust-region anchor in `delta_box` or `y_tanh` space.
+
+    Replaces `1/(2*sigma^2)` Gaussian KL with one of two `sigma`-decoupled SmoothL1 anchors:
+      - `anchor_space="delta_box"` (default, legacy parity):
+        `SmoothL1(box_v2_fwd(y_cur) - box_v2_fwd(y_anchor.detach()), beta=anchor_beta)`
+        in physical `box_v2` stroke space. Note that `box_v2_fwd(y) = 0.04*y + 0.46*y^3` has
+        slope `0.04` at `y = 0`, which attenuates near-zero SmoothL1 gradients w.r.t. `y` by up
+        to `0.04^2 = 1/625` (`625x`) on quiet ticks.
+      - `anchor_space="y_tanh"`:
+        `SmoothL1(y_cur, y_anchor.detach(), beta=anchor_beta)` directly in canonical bounded
+        `y = tanh(mu) in (-1, 1)` space — 100% decoupled from exploration `sigma`, smooth
+        everywhere, and with unit slope `1.0` at `y = 0` (eliminating the `625x` near-zero
+        quiet-tick gradient deadzone).
+
+    Quiet-tick weighting (`quiet_mult`) uses `|y_anchor| < quiet_thresh` directly in canonical
+    `y = tanh(mu)` space (e.g., `|y_anchor| = 0.05` corresponds to tiny physical stroke
+    `box_v2(0.05) = 0.00206` yet is directly interpretable as small/quiet in `y_tanh` space).
+    """
+    loss, _, _, _ = _delta_box_anchor_terms(
+        y_cur,
+        y_anchor,
+        mv_mask,
+        alive_pre,
+        anchor_beta=anchor_beta,
+        anchor_space=anchor_space,
+        outer_pi_mask=outer_pi_mask,
+        outer_pi_mult=outer_pi_mult,
+        quiet_mult=quiet_mult,
+        quiet_thresh=quiet_thresh,
+        box_v2_linear=box_v2_linear,
+        box_v2_cubic=box_v2_cubic,
+    )
+    return loss
+
+
+def compute_delta_box_anchor_loss_with_breakdown(
+    y_cur: torch.Tensor,
+    y_anchor: torch.Tensor,
+    mv_mask: torch.Tensor,
+    alive_pre: torch.Tensor,
+    *,
+    anchor_beta: float = 0.02,
+    anchor_space: Literal["delta_box", "y_tanh"] = "delta_box",
+    outer_pi_mask: Optional[torch.Tensor] = None,
+    outer_pi_mult: float = 1.0,
+    quiet_mult: float = 1.0,
+    quiet_thresh: float = 0.02,
+    box_v2_linear: float = BOX_V2_LINEAR,
+    box_v2_cubic: float = BOX_V2_CUBIC,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Compute `compute_delta_box_anchor_loss` together with detached quiet vs active anchor telemetry.
+
+    Returns `(loss, breakdown)` where `loss` is bit-identical to `compute_delta_box_anchor_loss`
+    and `breakdown` splits weighted anchor loss across valid elements with `|y_anchor| < quiet_thresh`
+    (`anchor_loss_quiet`) vs `|y_anchor| >= quiet_thresh` (`anchor_loss_active`), plus exact
+    elementwise sums/counts for microbatch-invariant accumulation in multi-microbatch trainers.
+    """
+    loss, w_loss, valid, quiet_anchor = _delta_box_anchor_terms(
+        y_cur,
+        y_anchor,
+        mv_mask,
+        alive_pre,
+        anchor_beta=anchor_beta,
+        anchor_space=anchor_space,
+        outer_pi_mask=outer_pi_mask,
+        outer_pi_mult=outer_pi_mult,
+        quiet_mult=quiet_mult,
+        quiet_thresh=quiet_thresh,
+        box_v2_linear=box_v2_linear,
+        box_v2_cubic=box_v2_cubic,
+    )
+    if w_loss is None:
+        return loss, {
+            "anchor_loss_quiet": 0.0,
+            "anchor_loss_active": 0.0,
+            "anchor_quiet_frac": 0.0,
+            "quiet_sum": 0.0,
+            "quiet_count": 0.0,
+            "active_sum": 0.0,
+            "active_count": 0.0,
+        }
+    with torch.no_grad():
+        w_det = w_loss.detach()
+        valid_q = (valid & quiet_anchor).float()
+        valid_a = (valid & (~quiet_anchor)).float()
+        q_sum, q_cnt, a_sum, a_cnt = torch.stack(
+            (
+                (w_det * valid_q).sum(),
+                valid_q.sum(),
+                (w_det * valid_a).sum(),
+                valid_a.sum(),
+            )
+        ).tolist()
+        tot_cnt = q_cnt + a_cnt
+        breakdown = {
+            "anchor_loss_quiet": (q_sum / q_cnt) if q_cnt > 0.5 else 0.0,
+            "anchor_loss_active": (a_sum / a_cnt) if a_cnt > 0.5 else 0.0,
+            "anchor_quiet_frac": (q_cnt / tot_cnt) if tot_cnt > 0.5 else 0.0,
+            "quiet_sum": float(q_sum),
+            "quiet_count": float(q_cnt),
+            "active_sum": float(a_sum),
+            "active_count": float(a_cnt),
+        }
+    return loss, breakdown
 
 
 def compute_log_std_anchor_loss(
@@ -912,7 +1138,9 @@ def compute_tail_augmented_rloo_advantages(
     survival_clip: float = 4.0,
     *,
     op_clip: float = 4.0,
-    op_std_floor: float = 0.5,
+    op_std_floor: Union[float, torch.Tensor] = 0.5,
+    quiet_op_std_floor: Optional[float] = None,
+    unit_quiet_mask: Optional[Union[torch.Tensor, bool]] = None,
     adv_clip: Optional[float] = 4.0,
     eps: float = 1e-4,
 ) -> AliveOnlyRLOOOutput:
@@ -933,6 +1161,7 @@ def compute_tail_augmented_rloo_advantages(
     else:
         full_cost, full_alive, full_trip = active_op_cost, active_alive_pre, active_tripped
 
+    t_full = int(full_cost.shape[-1])
     full_out = compute_alive_only_crn_rloo_advantages(
         full_cost,
         full_alive,
@@ -942,16 +1171,30 @@ def compute_tail_augmented_rloo_advantages(
         survival_clip=survival_clip,
         op_clip=op_clip,
         op_std_floor=op_std_floor,
+        quiet_op_std_floor=quiet_op_std_floor,
+        unit_quiet_mask=unit_quiet_mask,
         adv_clip=adv_clip,
         eps=eps,
     )
     telem = dict(full_out.telemetry)
     if has_tail and t_bptt > 0 and active_op_cost.shape[0] > 0 and active_op_cost.shape[1] >= 2:
+        short_osf = (
+            op_std_floor[..., :t_bptt]
+            if (isinstance(op_std_floor, torch.Tensor) and op_std_floor.ndim >= 2 and int(op_std_floor.shape[-1]) == t_full)
+            else op_std_floor
+        )
+        short_uqm = (
+            unit_quiet_mask[..., :t_bptt]
+            if (isinstance(unit_quiet_mask, torch.Tensor) and unit_quiet_mask.ndim >= 2 and int(unit_quiet_mask.shape[-1]) == t_full)
+            else unit_quiet_mask
+        )
         with torch.no_grad():
             short_out = compute_alive_only_crn_rloo_advantages(
                 active_op_cost, active_alive_pre, active_tripped,
                 gamma=gamma, survival_weight=survival_weight, survival_clip=survival_clip,
-                op_clip=op_clip, op_std_floor=op_std_floor, adv_clip=adv_clip, eps=eps,
+                op_clip=op_clip, op_std_floor=short_osf,
+                quiet_op_std_floor=quiet_op_std_floor, unit_quiet_mask=short_uqm,
+                adv_clip=adv_clip, eps=eps,
             )
             win_short = short_out.adv[:, :, 0].argmax(dim=1)
             win_full = full_out.adv[:, :, 0].argmax(dim=1)
@@ -979,6 +1222,7 @@ __all__ = [
     "ar1_sequence_gaussian_log_prob",
     "compute_alive_only_crn_rloo_advantages",
     "compute_delta_box_anchor_loss",
+    "compute_delta_box_anchor_loss_with_breakdown",
     "compute_log_std_anchor_loss",
     "compute_tail_augmented_returns",
     "compute_tail_augmented_rloo_advantages",

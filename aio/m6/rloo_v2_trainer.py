@@ -110,6 +110,7 @@ from aio.m7.deep_policy import (
 from aio.m6.rloo_v2 import (
     ar1_sequence_gaussian_log_prob,
     compute_delta_box_anchor_loss,
+    compute_delta_box_anchor_loss_with_breakdown,
     compute_log_std_anchor_loss,
     compute_tail_augmented_rloo_advantages,
     resolve_rloo_v2_std,
@@ -530,12 +531,14 @@ class RLOOV2TrainConfig:
     grad_accum_batches: int = 1
     anchor_weight: float = 0.25
     anchor_beta: float = 0.05
+    anchor_space: Literal["delta_box", "y_tanh"] = "delta_box"
     anchor_outer_pi_mult: float = 2.0
     anchor_quiet_mult: float = 3.0
     anchor_quiet_thresh: float = 0.02
     log_std_anchor_weight: float = 0.0
     surv_weight: float = 4.0
     op_std_floor: float = 0.5
+    quiet_op_std_floor: Optional[float] = None
     adv_clip: float = 4.0
     lr: float = 1e-5
     lr_min_ratio: float = 0.15
@@ -574,6 +577,7 @@ class RLOOV2TrainConfig:
     use_mother_graph: bool = True
     include_siso: bool = True
     sampling_profile: Literal["legacy", "balanced", "mainline"] = "legacy"
+    mainline_quiet_prob: Optional[float] = None
     guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast"
     optimizer: Literal["adamw", "muon_adamw"] = "adamw"
     eval_every: int = 25
@@ -591,6 +595,20 @@ class RLOOV2TrainConfig:
             raise ValueError(
                 f"sampling_profile must be 'legacy', 'balanced', or 'mainline', got {self.sampling_profile!r}"
             )
+        if self.anchor_space not in ("delta_box", "y_tanh"):
+            raise ValueError(f"anchor_space must be 'delta_box' or 'y_tanh', got {self.anchor_space!r}")
+        if self.mainline_quiet_prob is not None:
+            mqp = float(self.mainline_quiet_prob)
+            if not (math.isfinite(mqp) and 0.0 <= mqp <= 1.0):
+                raise ValueError(f"mainline_quiet_prob must be in [0, 1] or None, got {self.mainline_quiet_prob}")
+            self.mainline_quiet_prob = mqp
+        if self.quiet_op_std_floor is not None:
+            qosf = float(self.quiet_op_std_floor)
+            if not (math.isfinite(qosf) and qosf >= 0.0):
+                raise ValueError(
+                    f"quiet_op_std_floor must be finite and >= 0 or None, got {self.quiet_op_std_floor}"
+                )
+            self.quiet_op_std_floor = qosf
         if int(self.group_size) < 2:
             raise ValueError(f"group_size must be >= 2 for LOO baseline, got {self.group_size}")
         if int(self.t_bptt) < 1:
@@ -708,6 +726,7 @@ def sample_rloo_v2_ticket(step_idx: int, cfg: RLOOV2TrainConfig) -> SearchTicket
     if profile == "mainline":
         slot = int(step_idx) % 4
         cycle = int(step_idx) // 4
+        ml_qp: Optional[float] = None if cfg.mainline_quiet_prob is None else float(cfg.mainline_quiet_prob)
         if slot == 0:
             # Slot 0: Unwired full-prior linear MIMO across core closed-loop regimes
             sh = str(
@@ -717,24 +736,25 @@ def sample_rloo_v2_ticket(step_idx: int, cfg: RLOOV2TrainConfig) -> SearchTicket
                 )
             )
             fam = str(_deck_pick(_MAINLINE_CORE_LIN_FAMS, cycle, bs, "m6_rloov2_ml_s0_fam"))
-            quiet = hq < 0.12
+            quiet = hq < (0.12 if ml_qp is None else ml_qp)
             return SearchTicket(
                 t_id, "hflash_linear", int(step_idx), fam, sh, _SEARCH_LINEAR_SHAPE_DIMS[sh],
                 None, None, None, "full", k0, "policy", quiet, False, _linear_bsz(sh), e_seed, w_seed, a_seed,
             )
         if slot == 1:
-            # Slot 1: Wired normal + concurrent fault linear MIMO
+            # Slot 1: Wired normal + concurrent fault linear MIMO (incl. calm preservation when ml_qp is set)
             sh = str(_deck_pick(_MAINLINE_SLOT1_SHAPES, cycle, bs, "m6_rloov2_ml_s1_sh"))
             fam = str(_deck_pick(_MAINLINE_SLOT1_FAMS, cycle, bs, "m6_rloov2_ml_s1_fam"))
             hp = _u64_float(_mix_hash(bs, step_idx, "m6_rloov2_ml_s1_prior"))
             pm_s1: Literal["full", "primary_only", "mixed", "none"] = "full" if hp < 0.75 else "mixed"
+            quiet_s1 = False if ml_qp is None else ((hq < ml_qp) and (fam != "safety_trip_unstable"))
             return SearchTicket(
                 t_id, "hflash_linear", int(step_idx), fam, sh, _SEARCH_LINEAR_SHAPE_DIMS[sh],
-                None, None, None, pm_s1, k0, "policy", False, bool(cfg.use_work_order),
+                None, None, None, pm_s1, k0, "policy", quiet_s1, bool(cfg.use_work_order),
                 _linear_bsz(sh), e_seed, w_seed, a_seed,
             )
         if slot == 2:
-            # Slot 2: Broad multi-scale linear generalist (all regimes + calm preservation)
+            # Slot 2: Broad multi-scale linear generalist (all regimes + calm preservation incl. 48x20)
             sh = str(
                 _deck_pick(
                     _MAINLINE_SLOT2_SHAPES_SISO if cfg.include_siso else _MAINLINE_SLOT2_SHAPES_MIMO,
@@ -744,7 +764,10 @@ def sample_rloo_v2_ticket(step_idx: int, cfg: RLOOV2TrainConfig) -> SearchTicket
             fam = str(_deck_pick(_P2_LIN_FAM, cycle, bs, "m6_rloov2_ml_s2_fam"))
             hp = _u64_float(_mix_hash(bs, step_idx, "m6_rloov2_ml_s2_prior"))
             pm_s2: Literal["full", "primary_only", "mixed", "none"] = "full" if hp < 0.70 else "mixed"
-            quiet = (hq < 0.15) and (fam not in ("multi_fault_stress", "safety_trip_unstable", "grade_transition"))
+            if ml_qp is None:
+                quiet = (hq < 0.15) and (fam not in ("multi_fault_stress", "safety_trip_unstable", "grade_transition"))
+            else:
+                quiet = (hq < ml_qp) and (fam != "safety_trip_unstable")
             wired = bool(cfg.use_work_order) and (hw < (0.75 if fam == "multi_fault_stress" else 0.35))
             return SearchTicket(
                 t_id, "hflash_linear", int(step_idx), fam, sh, _SEARCH_LINEAR_SHAPE_DIMS[sh],
@@ -767,7 +790,8 @@ def sample_rloo_v2_ticket(step_idx: int, cfg: RLOOV2TrainConfig) -> SearchTicket
             fam = str(_deck_pick(_MAINLINE_CORE_LIN_FAMS, cycle, bs, "m6_rloov2_ml_s3_bfam"))
             return SearchTicket(
                 t_id, "hflash_linear", int(step_idx), fam, sh, _SEARCH_LINEAR_SHAPE_DIMS[sh],
-                None, None, None, "none", k0, "prbs", hq < 0.10, False, _linear_bsz(sh), e_seed, w_seed, a_seed,
+                None, None, None, "none", k0, "prbs", hq < (0.10 if ml_qp is None else ml_qp),
+                False, _linear_bsz(sh), e_seed, w_seed, a_seed,
             )
         if s3_dom == "hflash_mech":
             pl = str(_deck_pick(_SEARCH_MECH_PLANT_DECK, cycle, bs, "m6_rloov2_ml_s3_mech"))
@@ -775,20 +799,22 @@ def sample_rloo_v2_ticket(step_idx: int, cfg: RLOOV2TrainConfig) -> SearchTicket
             bsz = max(1, int(cfg.max_units_mech) // 2) if heavy else int(cfg.max_units_mech)
             return SearchTicket(
                 t_id, "hflash_mech", int(step_idx), pl, "mech", None, None, None, None, "full", k0, "policy",
-                hq < 0.12, bool(cfg.use_work_order) and (hw < 0.50), max(1, min(int(cfg.batch_units), bsz)),
-                e_seed, w_seed, a_seed,
+                hq < (0.12 if ml_qp is None else ml_qp), bool(cfg.use_work_order) and (hw < 0.50),
+                max(1, min(int(cfg.batch_units), bsz)), e_seed, w_seed, a_seed,
             )
         if s3_dom == "hflash_mother" and en_mo:
             topo = str(_deck_pick(TRAIN_MOTHER_TOPOLOGIES, cycle, bs, "m6_rloov2_ml_s3_mo"))
             return SearchTicket(
                 t_id, "hflash_mother", int(step_idx), f"mother:{topo}", "mother", None, None, None, topo,
-                "full", k0, "policy", hq < 0.10, bool(cfg.use_work_order) and (hw < 0.50),
+                "full", k0, "policy", hq < (0.10 if ml_qp is None else ml_qp),
+                bool(cfg.use_work_order) and (hw < 0.50),
                 max(1, min(int(cfg.batch_units), int(cfg.max_units_mech))), e_seed, w_seed, a_seed,
             )
         cf, cz, ct = _deck_pick(M5_COMP_COMBOS, cycle, bs, "m6_rloov2_ml_s3_comp")
         return SearchTicket(
             t_id, "hflash_comp", int(step_idx), f"{cf}:{cz}z:{ct}", f"comp_{cz}z", None, int(cz), str(ct), None,
-            "full", k0, "policy", hq < 0.10, bool(cfg.use_work_order) and (hw < 0.50),
+            "full", k0, "policy", hq < (0.10 if ml_qp is None else ml_qp),
+            bool(cfg.use_work_order) and (hw < 0.50),
             max(1, min(int(cfg.batch_units), int(cfg.max_units_mech))), e_seed, w_seed, a_seed,
         )
 
@@ -929,7 +955,12 @@ def _build_continuous_handover_batch(
     bsz = max(1, bsz)
 
     k0 = int(cfg.prefix_choices[int(_mix_hash(bs, step_idx, "m6_rloov2_cont_k0") % len(cfg.prefix_choices))])
-    quiet = _u64_float(_mix_hash(bs, step_idx, "m6_rloov2_cont_quiet")) < 0.10
+    cont_qp = (
+        float(cfg.mainline_quiet_prob)
+        if (str(cfg.sampling_profile) == "mainline" and cfg.mainline_quiet_prob is not None)
+        else 0.10
+    )
+    quiet = _u64_float(_mix_hash(bs, step_idx, "m6_rloov2_cont_quiet")) < cont_qp
     wired = bool(cfg.use_work_order) and (_u64_float(_mix_hash(bs, step_idx, "m6_rloov2_cont_wired")) < 0.50)
     ctrl_steps = int(cfg.t_bptt) + int(cfg.t_tail)
 
@@ -1293,7 +1324,12 @@ def build_dual_control_blind_batch(
     pre_mode: Literal["pi", "confounded_pi"] = (
         "pi" if (_u64_float(_mix_hash(bs, step_idx, "m6_rloov2_dc_pi_kind")) < 0.50) else "confounded_pi"
     )
-    quiet = _u64_float(_mix_hash(bs, step_idx, "m6_rloov2_dc_pi_quiet")) < 0.15
+    pi_qp = (
+        float(cfg.mainline_quiet_prob)
+        if (str(cfg.sampling_profile) == "mainline" and cfg.mainline_quiet_prob is not None)
+        else 0.15
+    )
+    quiet = _u64_float(_mix_hash(bs, step_idx, "m6_rloov2_dc_pi_quiet")) < pi_qp
     wired = bool(cfg.use_work_order) and (_u64_float(_mix_hash(bs, step_idx, "m6_rloov2_dc_pi_wired")) < 0.40)
 
     batch, state, info = build_continuous_mixed_scale_batch(
@@ -2431,6 +2467,15 @@ class RLOOV2Trainer:
             alive_tail = torch.stack(tal_l, dim=1) if t_tail > 0 else None
             trip_tail = torch.stack(ttr_l, dim=1) if t_tail > 0 else None
 
+        if unit_quiet_mask is not None:
+            uqm = unit_quiet_mask.to(device=dev, dtype=torch.bool).reshape(u_base)
+            quiet_mask_bt = uqm.repeat_interleave(G, dim=0)[:, None].expand(bg, t_bptt).clone()
+            quiet_unit_frac = float(uqm.float().mean().item())
+        else:
+            uqm = torch.full((u_base,), bool(quiet), device=dev, dtype=torch.bool)
+            quiet_mask_bt = torch.full((bg, t_bptt), bool(quiet), device=dev, dtype=torch.bool)
+            quiet_unit_frac = 1.0 if bool(quiet) else 0.0
+
         rloo_out = compute_tail_augmented_rloo_advantages(
             cost_act.reshape(u_base, G, t_bptt),
             alive_act.reshape(u_base, G, t_bptt),
@@ -2443,6 +2488,8 @@ class RLOOV2Trainer:
             survival_clip=float(cfg.adv_clip),
             op_clip=float(cfg.adv_clip),
             op_std_floor=float(cfg.op_std_floor),
+            quiet_op_std_floor=cfg.quiet_op_std_floor,
+            unit_quiet_mask=(uqm if cfg.quiet_op_std_floor is not None else None),
             adv_clip=float(cfg.adv_clip),
         )
         adv_ugt = rloo_out.adv
@@ -2468,14 +2515,6 @@ class RLOOV2Trainer:
         full_trip_fork = trip_act.any(dim=1) if trip_tail is None else (trip_act.any(dim=1) | trip_tail.any(dim=1))
         clean_mask = alive_act & (~trip_act)
         clean_op_cost = float(cost_act[clean_mask].mean().item()) if bool(clean_mask.any().item()) else float(cost_act.mean().item())
-
-        if unit_quiet_mask is not None:
-            uqm = unit_quiet_mask.to(device=dev, dtype=torch.bool).reshape(u_base)
-            quiet_mask_bt = uqm.repeat_interleave(G, dim=0)[:, None].expand(bg, t_bptt).clone()
-            quiet_unit_frac = float(uqm.float().mean().item())
-        else:
-            quiet_mask_bt = torch.full((bg, t_bptt), bool(quiet), device=dev, dtype=torch.bool)
-            quiet_unit_frac = 1.0 if bool(quiet) else 0.0
         if use_fast_rollout:
             assert seg1_fb is not None
             prefix_out = (
@@ -2696,6 +2735,7 @@ class RLOOV2Trainer:
                     act_m,
                     al,
                     anchor_beta=float(cfg.anchor_beta),
+                    anchor_space=cfg.anchor_space,
                     outer_pi_mask=opi_sl,
                     outer_pi_mult=float(cfg.anchor_outer_pi_mult),
                     quiet_mult=float(cfg.anchor_quiet_mult),
@@ -2839,7 +2879,7 @@ class RLOOV2Trainer:
         self.model.train()
         n_ep = max(1, int(cfg.ppo_epochs))
         target_kl = float(cfg.target_kl)
-        ppo_a = anc_a = clip_a = kl_a = ent_a = tot_a = gn_a = mu_abs_max = 0.0
+        ppo_a = anc_a = anc_quiet_a = anc_active_a = clip_a = kl_a = ent_a = tot_a = gn_a = mu_abs_max = 0.0
         anchor_loss_ep0 = 0.0
         kl_early_stop = 0
         kl_abort_val = 0.0
@@ -2850,6 +2890,7 @@ class RLOOV2Trainer:
             any_g = False
             aborted_ep = False
             ep_ppo = ep_anc = ep_clip = ep_kl = ep_ent = ep_tot = 0.0
+            ep_anc_q_sum = ep_anc_q_cnt = ep_anc_a_sum = ep_anc_a_cnt = 0.0
 
             for pr in prepped:
                 rollout = pr["rollout"]
@@ -2941,18 +2982,23 @@ class RLOOV2Trainer:
                     mb_vmv = (act_m & al[:, :, None]).float().sum()
                     if has_vmv and float(mb_vmv.item()) > 0.5:
                         w_anc = mb_vmv / vmv_denom
-                        l_anc_raw = compute_delta_box_anchor_loss(
+                        l_anc_raw, anc_bd = compute_delta_box_anchor_loss_with_breakdown(
                             y_cur,
                             y_anc,
                             act_m,
                             al,
                             anchor_beta=float(cfg.anchor_beta),
+                            anchor_space=cfg.anchor_space,
                             outer_pi_mask=opi_sl,
                             outer_pi_mult=float(cfg.anchor_outer_pi_mult),
                             quiet_mult=float(cfg.anchor_quiet_mult),
                             quiet_thresh=float(cfg.anchor_quiet_thresh),
                         )
                         l_anc = l_anc_raw * w_anc
+                        ep_anc_q_sum += anc_bd["quiet_sum"]
+                        ep_anc_q_cnt += anc_bd["quiet_count"]
+                        ep_anc_a_sum += anc_bd["active_sum"]
+                        ep_anc_a_cnt += anc_bd["active_count"]
                         if need_sig_anc and sig_anc_all is not None:
                             l_sanc = compute_log_std_anchor_loss(
                                 sig, sig_anc_all[sl].to(dev, non_blocking=True), act_m, al
@@ -3007,6 +3053,8 @@ class RLOOV2Trainer:
 
             ppo_a += ep_ppo
             anc_a += ep_anc
+            anc_quiet_a += (ep_anc_q_sum / ep_anc_q_cnt) if ep_anc_q_cnt > 0.5 else 0.0
+            anc_active_a += (ep_anc_a_sum / ep_anc_a_cnt) if ep_anc_a_cnt > 0.5 else 0.0
             clip_a += ep_clip
             kl_a += ep_kl
             ent_a += ep_ent
@@ -3028,8 +3076,11 @@ class RLOOV2Trainer:
             "ppo_epochs_ran": int(n_ep_ran),
             "microbatch_size": int(mb_min),
             "grad_accum_batches": int(k_acc),
+            "anchor_space": str(cfg.anchor_space),
             "anchor_loss": anc_a / d,
             "anchor_loss_ep0": float(anchor_loss_ep0),
+            "anchor_loss_quiet": anc_quiet_a / d,
+            "anchor_loss_active": anc_active_a / d,
             "entropy": ent_a / d,
             "grad_norm": gn_a / d,
             "mu_abs_max": float(mu_abs_max),
@@ -3206,8 +3257,11 @@ class RLOOV2Trainer:
             "ppo_epochs_ran": int(ustats["ppo_epochs_ran"]),
             "microbatch_size": int(ustats["microbatch_size"]),
             "grad_accum_batches": int(k_acc),
+            "anchor_space": str(cfg.anchor_space),
             "anchor_loss": ustats["anchor_loss"],
             "anchor_loss_ep0": ustats["anchor_loss_ep0"],
+            "anchor_loss_quiet": ustats["anchor_loss_quiet"],
+            "anchor_loss_active": ustats["anchor_loss_active"],
             "grad_norm": ustats["grad_norm"],
             "mu_abs_max": ustats["mu_abs_max"],
             "mean_std": _mean_r("mean_std"),
