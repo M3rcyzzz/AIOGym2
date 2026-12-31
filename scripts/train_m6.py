@@ -155,6 +155,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Eliminate squared unit_w x regret_score domain starvation in Best-of-3/dual updates (uniform ring sampling + unit_w-normalized am_denom)",
     )
     ap.add_argument(
+        "--phase1-event-timing-aug-prob", type=float, default=0.0,
+        help="Probability per hflash_linear unit of decoupling regime-switch timing into early-post-handover, late-post-steady, or extended-calm buckets",
+    )
+    ap.add_argument(
         "--handover-curriculum", action=argparse.BooleanOptionalAction, default=False,
         help="Enable M.6.3 generalized 5-mode independent partial-prior & continuous-scale (N=2..48) handover curriculum",
     )
@@ -196,6 +200,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--update-mem-budget-units-nogc", type=float, default=60000.0)
     ap.add_argument("--recent-ring-size", type=int, default=12)
     ap.add_argument("--aux-coef", type=float, default=None)
+    ap.add_argument("--sel-bce-coef", type=float, default=0.25, help="Selective-graph softmax_sink edge routing BCE weight (default 0.25)")
     ap.add_argument("--oracle-replan-every", type=int, default=2)
     ap.add_argument("--oracle-replan-every-stu", type=int, default=1)
     ap.add_argument("--oracle-stu-dev-tol", type=float, default=0.35)
@@ -327,6 +332,7 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         phase1_frozen_ref_ckpt=args.phase1_frozen_ref_ckpt,
         phase1_frozen_ref_prob=float(args.phase1_frozen_ref_prob),
         phase1_b3_balanced=bool(args.phase1_b3_balanced),
+        phase1_event_timing_aug_prob=float(args.phase1_event_timing_aug_prob),
         handover_curriculum=bool(args.handover_curriculum),
         handover_prior_mix=(
             parse_handover_prior_mix(args.handover_prior_mix)
@@ -359,7 +365,9 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         update_mem_budget_units=float(args.update_mem_budget_units),
         update_mem_budget_units_nogc=float(args.update_mem_budget_units_nogc),
         recent_ring_size=int(args.recent_ring_size),
-        aux_coef=float(_pick(args.aux_coef, 0.20, 0.20, flagship=fl)), oracle_replan_every=int(args.oracle_replan_every),
+        aux_coef=float(_pick(args.aux_coef, 0.20, 0.20, flagship=fl)),
+        sel_bce_coef=float(args.sel_bce_coef),
+        oracle_replan_every=int(args.oracle_replan_every),
         oracle_replan_every_stu=int(args.oracle_replan_every_stu), oracle_stu_dev_tol=float(args.oracle_stu_dev_tol),
         oracle_horizon=int(args.oracle_horizon), wired_closed_loop_aux=bool(args.wired_closed_loop_aux),
         wired_closed_loop_oracle=bool(args.wired_closed_loop_oracle),

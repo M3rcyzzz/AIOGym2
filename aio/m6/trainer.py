@@ -185,6 +185,94 @@ _P2_LIN_FAM = M5_LINEAR_FAMILIES + (
     "multi_fault_stress", "multi_fault_stress", "long_delay_rhp", "standard_v2",
     "boundary_park", "constraint_conflict_cascade", "safety_trip_unstable",
 )
+_EVENT_TIMING_BIG_SENTINEL: int = 10**8
+
+
+def apply_event_timing_augmentation(
+    batch: ProcessBatch,
+    *,
+    pre_steps: int,
+    t_ctrl: int,
+    prob: float,
+    seed: int,
+    quiet: bool = False,
+) -> dict[str, int]:
+    """Decouple regime-switch timing from episode length on fresh training batches (#591).
+
+    For each eligible unit (`seg_k[u, 0] == 0` and finite `seg_k[u, 1] > 0`), with probability `prob`
+    randomly reassigns post-segment-0 transition ticks (`seg_k[:, 1:]`) into one of three buckets:
+      - early post-handover shock (`pre + 4 .. pre + min(36, t_ctrl // 4)`),
+      - late post-steady shock (`pre + max(64, t_ctrl // 2) .. pre + max(65, t_ctrl - 48)`),
+      - extended calm run (shifts `seg_k[:, 1:]` past `pre + t_ctrl + 64`).
+    Preserves `hold_k - seg_k`, `settled_k - seg_k`, `seg_k[:, 0] == 0`, and `BIG` sentinels exactly,
+    keeping `reset(batch)` at `k = 0` bit-exact valid. Strictly training-side.
+    """
+    stats = {"n_early": 0, "n_late": 0, "n_calm": 0}
+    p_aug = float(prob)
+    if p_aug <= 0.0 or bool(quiet) or int(t_ctrl) < 96 or int(batch.n) <= 0:
+        return stats
+    seg_k_orig = getattr(batch, "seg_k", None)
+    if seg_k_orig is None or seg_k_orig.ndim != 2 or int(seg_k_orig.shape[1]) < 2:
+        return stats
+
+    n_u, n_seg = int(seg_k_orig.shape[0]), int(seg_k_orig.shape[1])
+    pre = max(0, int(pre_steps))
+    total_h = pre + int(t_ctrl)
+    early_lo = max(1, pre + 4)
+    early_hi = max(early_lo, pre + min(36, int(t_ctrl) // 4))
+    late_lo = max(early_hi + 1, pre + max(64, int(t_ctrl) // 2))
+    late_hi = max(late_lo, pre + max(65, int(t_ctrl) - 48))
+    calm_k = total_h + 64
+
+    rng = random.Random(int(seed) & 0x7FFFFFFF)
+    seg_cpu = seg_k_orig.detach().cpu().clone()
+    hold_cpu = batch.hold_k.detach().cpu().clone()
+    settled_cpu = batch.settled_k.detach().cpu().clone()
+    k_first_cpu = batch.k_first.detach().cpu().clone()
+    changed = False
+
+    for u in range(n_u):
+        s0 = int(seg_cpu[u, 0].item())
+        s1 = int(seg_cpu[u, 1].item())
+        if s0 != 0 or s1 <= 0 or s1 >= _EVENT_TIMING_BIG_SENTINEL:
+            continue
+        if rng.random() >= p_aug:
+            continue
+        bucket = rng.randrange(3)
+        if bucket == 0:
+            k_target = rng.randint(early_lo, early_hi)
+            stats["n_early"] += 1
+        elif bucket == 1:
+            k_target = rng.randint(late_lo, late_hi)
+            stats["n_late"] += 1
+        else:
+            k_target = calm_k
+            stats["n_calm"] += 1
+        delta = int(k_target) - s1
+        prev_s = 0
+        for j in range(1, n_seg):
+            sj = int(seg_cpu[u, j].item())
+            if sj >= _EVENT_TIMING_BIG_SENTINEL:
+                continue
+            new_s = max(prev_s + 1, sj + delta)
+            act_d = new_s - sj
+            seg_cpu[u, j] = new_s
+            prev_s = new_s
+            hj = int(hold_cpu[u, j].item())
+            if hj < _EVENT_TIMING_BIG_SENTINEL:
+                hold_cpu[u, j] = max(0, hj + act_d)
+            stj = int(settled_cpu[u, j].item())
+            if stj < _EVENT_TIMING_BIG_SENTINEL:
+                settled_cpu[u, j] = max(0, stj + act_d)
+        k_first_cpu[u] = min(max(0, int(seg_cpu[u, 1].item())), total_h)
+        changed = True
+
+    if changed:
+        batch.seg_k = seg_cpu.to(device=seg_k_orig.device, dtype=seg_k_orig.dtype)
+        batch.hold_k = hold_cpu.to(device=batch.hold_k.device, dtype=batch.hold_k.dtype)
+        batch.settled_k = settled_cpu.to(device=batch.settled_k.device, dtype=batch.settled_k.dtype)
+        batch.k_first = k_first_cpu.to(device=batch.k_first.device, dtype=batch.k_first.dtype)
+    return stats
 
 
 @dataclass
@@ -227,6 +315,7 @@ class M6TrainConfig:
     phase1_frozen_ref_ckpt: Optional[str] = None
     phase1_frozen_ref_prob: float = 0.0
     phase1_b3_balanced: bool = False
+    phase1_event_timing_aug_prob: float = 0.0
     handover_curriculum: bool = False
     handover_prior_mix: Optional[dict[str, float]] = None
     handover_continuous_scale_prob: float = 0.35
@@ -393,6 +482,10 @@ class M6TrainConfig:
         if _fref_p > 0.0 and not (self.phase1_frozen_ref_ckpt and str(self.phase1_frozen_ref_ckpt).strip()):
             raise ValueError("phase1_frozen_ref_prob > 0 requires non-empty phase1_frozen_ref_ckpt")
         self.phase1_b3_balanced = bool(self.phase1_b3_balanced)
+        _et_p = float(self.phase1_event_timing_aug_prob)
+        if not (math.isfinite(_et_p) and 0.0 <= _et_p <= 1.0):
+            raise ValueError(f"phase1_event_timing_aug_prob must be finite in [0.0, 1.0], got {self.phase1_event_timing_aug_prob}")
+        self.phase1_event_timing_aug_prob = _et_p
         self.handover_curriculum = bool(self.handover_curriculum)
         if self.handover_prior_mix is not None:
             self.handover_prior_mix = parse_handover_prior_mix(self.handover_prior_mix)
@@ -2176,6 +2269,19 @@ class M6Trainer:
                 if (prefetcher is not None and self.batch_builder is build_batch_for_search_ticket)
                 else self.batch_builder(tkt, steps=t_ctrl, device=dev)
             )
+            if (
+                float(cfg.phase1_event_timing_aug_prob) > 0.0
+                and str(tkt.domain) == "hflash_linear"
+                and (not bool(tkt.quiet))
+            ):
+                apply_event_timing_augmentation(
+                    batch,
+                    pre_steps=int(tkt.prehistory_steps),
+                    t_ctrl=int(t_ctrl),
+                    prob=float(cfg.phase1_event_timing_aug_prob),
+                    seed=_mix_hash(int(cfg.seed), int(step_idx), "m6_event_timing_aug_v1"),
+                    quiet=bool(tkt.quiet),
+                )
             return (
                 batch, state, tkt,
                 str(tkt.domain), str(tkt.family), str(tkt.prior_mode), str(tkt.prehistory_mode),
