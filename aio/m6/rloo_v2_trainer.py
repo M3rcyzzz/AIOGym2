@@ -235,6 +235,7 @@ _MAINLINE_CORE_LIN_FAMS: tuple[str, ...] = (
     "boundary_park",
     "long_delay_rhp",
     "step_load_shock",
+    "ill_conditioned_rga",
 )
 _MAINLINE_SLOT0_SHAPES_SISO: tuple[str, ...] = (
     "12x5", "12x5", "12x5", "12x5",
@@ -2685,6 +2686,7 @@ class RLOOV2Trainer:
         act_all = rollout["act_mask"]
         al_all = rollout["alive_pre"]
         outer_pi_all = rollout["outer_pi_mask"]
+        quiet_mask_all = rollout.get("quiet_mask")
         valid_mv_all = act_all & al_all[:, :, None]
         total_vmv = valid_mv_all.float().sum()
         if float(total_vmv.item()) <= 0.5:
@@ -2709,6 +2711,7 @@ class RLOOV2Trainer:
                 act_m = act_all[sl].to(dev)
                 al = al_all[sl].to(dev)
                 opi_sl = outer_pi_all[sl].to(dev)
+                quiet_mask_sl = quiet_mask_all[sl].to(dev) if quiet_mask_all is not None else None
                 mb_vmv = (act_m & al[:, :, None]).float().sum()
                 if float(mb_vmv.item()) <= 0.5:
                     continue
@@ -2740,6 +2743,7 @@ class RLOOV2Trainer:
                     outer_pi_mult=float(cfg.anchor_outer_pi_mult),
                     quiet_mult=float(cfg.anchor_quiet_mult),
                     quiet_thresh=float(cfg.anchor_quiet_thresh),
+                    unit_quiet_mask=quiet_mask_sl,
                 )
                 tot += float((l_mb * (mb_vmv / vmv_denom)).item())
             return float(tot)
@@ -2813,6 +2817,7 @@ class RLOOV2Trainer:
             act_all = rollout["act_mask"]
             al_all = rollout["alive_pre"]
             outer_pi_all = rollout["outer_pi_mask"]
+            quiet_mask_all = rollout.get("quiet_mask")
 
             valid_step_all = al_all & exp_all.any(dim=-1)
             total_vs = valid_step_all.float().sum()
@@ -2867,6 +2872,7 @@ class RLOOV2Trainer:
                     "act_all": act_all,
                     "al_all": al_all,
                     "outer_pi_all": outer_pi_all,
+                    "quiet_mask_all": quiet_mask_all,
                     "has_vs": has_vs,
                     "vs_denom": vs_denom,
                     "has_vmv": has_vmv,
@@ -2897,7 +2903,13 @@ class RLOOV2Trainer:
                 u_base, G, k0 = pr["u_base"], pr["G"], pr["k0"]
                 prefix, obs_feats, bg, T = pr["prefix"], pr["obs_feats"], pr["bg"], pr["T"]
                 use_compact, use_gc, mb, use_b_buck = pr["use_compact"], pr["use_gc"], pr["mb"], pr["use_b_buck"]
-                exp_all, act_all, al_all, outer_pi_all = pr["exp_all"], pr["act_all"], pr["al_all"], pr["outer_pi_all"]
+                exp_all, act_all, al_all, outer_pi_all, quiet_mask_all = (
+                    pr["exp_all"],
+                    pr["act_all"],
+                    pr["al_all"],
+                    pr["outer_pi_all"],
+                    pr["quiet_mask_all"],
+                )
                 has_vs, vs_denom, has_vmv, vmv_denom = pr["has_vs"], pr["vs_denom"], pr["has_vmv"], pr["vmv_denom"]
                 y_anc_all, sig_anc_all = pr["y_anc_all"], pr["sig_anc_all"]
 
@@ -2926,6 +2938,11 @@ class RLOOV2Trainer:
                     adv = rollout["adv"][sl].to(dev, non_blocking=True)
                     y_anc = y_anc_all[sl].to(dev, non_blocking=True)
                     opi_sl = outer_pi_all[sl].to(dev, non_blocking=True)
+                    quiet_mask_sl = (
+                        quiet_mask_all[sl].to(dev, non_blocking=True)
+                        if quiet_mask_all is not None
+                        else None
+                    )
 
                     with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
                         out = self._forward_seq_bucketed(
@@ -2993,6 +3010,7 @@ class RLOOV2Trainer:
                             outer_pi_mult=float(cfg.anchor_outer_pi_mult),
                             quiet_mult=float(cfg.anchor_quiet_mult),
                             quiet_thresh=float(cfg.anchor_quiet_thresh),
+                            unit_quiet_mask=quiet_mask_sl,
                         )
                         l_anc = l_anc_raw * w_anc
                         ep_anc_q_sum += anc_bd["quiet_sum"]

@@ -433,3 +433,210 @@ def test_rloo_v2_trainer_smoke_cpu_grad_accum_4_ytanh_quiet(tmp_path: Path) -> N
     assert torch.equal(ro_act_qf["adv"], ro_act_none["adv"])
 
 
+def test_outer_pi_quiet_gate_no_collision_and_precedence() -> None:
+    """Verify mutually-exclusive `unit_quiet_mask > outer_pi_mask > |y_anc|<quiet_thresh` precedence & telemetry."""
+    B, T, M = 2, 2, 4
+    # Row 0: ACTIVE unit (unit_quiet_mask=False)
+    #   MV 0: outer_pi_sp=True, collapsed |y_anc|=0.002 < 0.05  -> weight MUST be strictly 0.25 (NOT 0.25*4.0=1.0!)
+    #   MV 1: outer_pi_sp=True, active   |y_anc|=0.40  >= 0.05  -> weight = 0.25
+    #   MV 2: outer_pi_sp=False, calm    |y_anc|=0.01  < 0.05   -> weight = 4.0
+    #   MV 3: outer_pi_sp=False, active  |y_anc|=0.50  >= 0.05  -> weight = 1.0
+    # Row 1: GENUINELY QUIET unit (unit_quiet_mask=True)
+    #   ALL MVs (both outer_pi_sp=True and False, regardless of |y_anc|) -> weight = 4.0
+    y_row = torch.tensor([0.002, 0.40, 0.01, 0.50], dtype=torch.float32)
+    y_anc = y_row.view(1, 1, M).expand(B, T, M).clone()
+    delta = 0.10  # > beta=0.05 so SmoothL1 gradient w.r.t. y_cur in y_tanh space is exact 1.0 * weight / N_valid!
+    mv_mask = torch.ones((B, T, M), dtype=torch.bool)
+    alive_pre = torch.ones((B, T), dtype=torch.bool)
+    outer_pi = torch.tensor([[True, True, False, False], [True, True, False, False]], dtype=torch.bool)  # (B, M)
+
+    uqm_b = torch.tensor([False, True], dtype=torch.bool)                           # (B,)
+    uqm_bt = uqm_b[:, None].expand(B, T).clone()                                    # (B, T)
+    uqm_btm = uqm_b[:, None, None].expand(B, T, M).clone()                          # (B, T, M)
+
+    w_expected = torch.tensor(
+        [[0.25, 0.25, 4.0, 1.0], [4.0, 4.0, 4.0, 4.0]], dtype=torch.float32
+    )[:, None, :].expand(B, T, M)
+
+    for space in ("y_tanh", "delta_box"):
+        ref_loss = None
+        for uqm in (uqm_b, uqm_bt, uqm_btm):
+            y_cur = (y_anc + delta).clone().requires_grad_(True)
+            loss_bd, bd = compute_delta_box_anchor_loss_with_breakdown(
+                y_cur,
+                y_anc,
+                mv_mask,
+                alive_pre,
+                anchor_beta=0.05,
+                anchor_space=space,
+                outer_pi_mask=outer_pi,
+                outer_pi_mult=0.25,
+                quiet_mult=4.0,
+                quiet_thresh=0.05,
+                unit_quiet_mask=uqm,
+            )
+            loss_plain = compute_delta_box_anchor_loss(
+                y_cur,
+                y_anc,
+                mv_mask,
+                alive_pre,
+                anchor_beta=0.05,
+                anchor_space=space,
+                outer_pi_mask=outer_pi,
+                outer_pi_mult=0.25,
+                quiet_mult=4.0,
+                quiet_thresh=0.05,
+                unit_quiet_mask=uqm,
+            )
+            assert float((loss_bd - loss_plain).abs().item()) == 0.0
+            if ref_loss is None:
+                ref_loss = float(loss_bd.item())
+            else:
+                assert float(loss_bd.item()) == ref_loss
+
+            # Exact manual elementwise SmoothL1 verification
+            if space == "y_tanh":
+                raw = torch.nn.functional.smooth_l1_loss(y_cur.detach(), y_anc, beta=0.05, reduction="none")
+            else:
+                d_c = y_cur.detach() * (BOX_V2_LINEAR + BOX_V2_CUBIC * y_cur.detach().square())
+                d_a = y_anc * (BOX_V2_LINEAR + BOX_V2_CUBIC * y_anc.square())
+                raw = torch.nn.functional.smooth_l1_loss(d_c, d_a, beta=0.05, reduction="none")
+            expected_loss = float((raw * w_expected).sum().item() / float(B * T * M))
+            assert float(loss_bd.item()) == pytest.approx(expected_loss, rel=1e-6, abs=1e-7)
+
+            # Exact per-element gradient check in y_tanh space: grad == w_expected / (B*T*M)
+            if space == "y_tanh":
+                loss_bd.backward()
+                assert y_cur.grad is not None
+                eff_w = y_cur.grad * float(B * T * M)
+                assert torch.allclose(eff_w, w_expected, atol=1e-6)
+                # Explicit forensic regression check on collapsed active outer_pi_sp port: 0.25 (NOT 1.0!)
+                assert float(eff_w[0, 0, 0].item()) == pytest.approx(0.25, abs=1e-6)
+                assert float(eff_w[1, 0, 0].item()) == pytest.approx(4.0, abs=1e-6)
+
+            # Telemetry breakdown reflects exact quiet gate:
+            # Row 0 has 1 quiet elem (MV 2) and 3 active elems (MV 0 collapsed outer_pi, MV 1 outer_pi, MV 3);
+            # Row 1 has 4 quiet elems -> 5*T quiet, 3*T active!
+            assert bd["quiet_count"] == pytest.approx(5.0 * T)
+            assert bd["active_count"] == pytest.approx(3.0 * T)
+            assert bd["anchor_quiet_frac"] == pytest.approx(5.0 / 8.0, abs=1e-6)
+            recon = (
+                bd["anchor_quiet_frac"] * bd["anchor_loss_quiet"]
+                + (1.0 - bd["anchor_quiet_frac"]) * bd["anchor_loss_active"]
+            )
+            assert recon == pytest.approx(float(loss_bd.item()), rel=1e-6, abs=1e-7)
+
+    # When unit_quiet_mask is None: active outer_pi_sp collapsed at |y_anc|=0.002 STILL never gets quiet_mult!
+    # Check both outer_pi_mult=0.25 and outer_pi_mult=1.0 (with quiet_mult=4.0).
+    for opi_m in (0.25, 1.0):
+        y_c_none = (y_anc[:1] + delta).clone().requires_grad_(True)
+        l_none, bd_none = compute_delta_box_anchor_loss_with_breakdown(
+            y_c_none,
+            y_anc[:1],
+            mv_mask[:1],
+            alive_pre[:1],
+            anchor_beta=0.05,
+            anchor_space="y_tanh",
+            outer_pi_mask=outer_pi[:1],
+            outer_pi_mult=opi_m,
+            quiet_mult=4.0,
+            quiet_thresh=0.05,
+            unit_quiet_mask=None,
+        )
+        l_none.backward()
+        assert y_c_none.grad is not None
+        eff_w_none = y_c_none.grad * float(T * M)
+        w_exp_none = torch.tensor([opi_m, opi_m, 4.0, 1.0], dtype=torch.float32).view(1, 1, M).expand(1, T, M)
+        assert torch.allclose(eff_w_none, w_exp_none, atol=1e-6)
+        assert bd_none["quiet_count"] == pytest.approx(1.0 * T)
+        assert bd_none["active_count"] == pytest.approx(3.0 * T)
+
+    # Invalid unit_quiet_mask shape raises ValueError
+    with pytest.raises(ValueError, match="unit_quiet_mask"):
+        compute_delta_box_anchor_loss(
+            y_anc, y_anc, mv_mask, alive_pre, unit_quiet_mask=torch.ones((B + 1,), dtype=torch.bool)
+        )
+
+
+def test_trainer_forwards_unit_quiet_mask_and_core_rga_coverage(tmp_path: Path) -> None:
+    """Verify `evaluate_anchor_loss` & `step_update` forward `rollout['quiet_mask']` and Slot 0 covers `ill_conditioned_rga`."""
+    pol = _tiny_policy(seed=404)
+    cfg = RLOOV2TrainConfig(
+        out_dir=str(tmp_path / "opi_quiet_gate"),
+        steps=1,
+        seed=6225,
+        device="cpu",
+        bf16=False,
+        grad_ckpt=False,
+        batch_units=2,
+        max_units_24=2,
+        max_units_48=2,
+        max_units_mech=2,
+        group_size=2,
+        t_bptt=8,
+        t_tail=4,
+        prefix_choices=(0,),
+        ppo_epochs=1,
+        target_kl=0.0,
+        anchor_space="y_tanh",
+        anchor_weight=0.4,
+        anchor_beta=0.05,
+        anchor_outer_pi_mult=0.25,
+        anchor_quiet_mult=4.0,
+        anchor_quiet_thresh=1.5,  # > max |tanh| so every channel has |y_anc| < q_th!
+        use_handover_curriculum=False,
+        use_mother_graph=False,
+        eval_mode="none",
+        resume=None,
+    )
+    tr = RLOOV2Trainer(cfg, model=copy.deepcopy(pol))
+
+    # Perturb live policy away from frozen anchor so anchor loss is strictly positive
+    with torch.no_grad():
+        for p in tr.model.parameters():
+            p.add_(0.05)
+
+    b0, st0, m0 = tr._sample_and_build_batch(0)
+    ro_active, _ = tr._rollout_crn_group(
+        b0, st0, step_idx=0, prehistory_steps=0, prior_mode=str(m0["prior_mode"]),
+        quiet=False, domain=str(m0["domain"]), family=str(m0["family"]),
+        env_seed=int(m0["env_seed"]), wired=True,
+    )
+    # Mark ALL MVs as outer_pi_sp so the entire rollout cleanly isolates active outer_pi (0.25) vs quiet outer_pi (4.0)
+    ro_active["outer_pi_mask"] = torch.ones_like(ro_active["outer_pi_mask"], dtype=torch.bool)
+    ro_active["quiet_mask"] = torch.zeros_like(ro_active["quiet_mask"], dtype=torch.bool)
+
+    ro_quiet = dict(ro_active)
+    ro_quiet["quiet_mask"] = torch.ones_like(ro_active["quiet_mask"], dtype=torch.bool)
+
+    anc_active_eval = tr.evaluate_anchor_loss(ro_active)
+    anc_quiet_eval = tr.evaluate_anchor_loss(ro_quiet)
+    assert anc_active_eval > 0.0 and anc_quiet_eval > 0.0
+    # Active outer_pi_sp receives strictly 0.25 (NOT 0.25*4.0=1.0), while quiet outer_pi_sp receives 4.0 -> exact 16.0x ratio!
+    assert anc_quiet_eval / anc_active_eval == pytest.approx(4.0 / 0.25, rel=1e-4)
+
+    # Verify step_update forwards unit_quiet_mask identically to evaluate_anchor_loss and splits telemetry accurately
+    tr_act = copy.deepcopy(tr)
+    tr_qui = copy.deepcopy(tr)
+    up_act = tr_act.step_update(ro_active, lr_now=1e-5)
+    up_qui = tr_qui.step_update(ro_quiet, lr_now=1e-5)
+    assert up_act["anchor_loss_ep0"] == pytest.approx(anc_active_eval, rel=1e-4, abs=1e-6)
+    assert up_qui["anchor_loss_ep0"] == pytest.approx(anc_quiet_eval, rel=1e-4, abs=1e-6)
+    assert up_qui["anchor_loss_ep0"] / up_act["anchor_loss_ep0"] == pytest.approx(4.0 / 0.25, rel=1e-4)
+    assert up_act["anchor_loss_quiet"] == 0.0 and up_act["anchor_loss_active"] > 0.0
+    assert up_qui["anchor_loss_active"] == 0.0 and up_qui["anchor_loss_quiet"] > 0.0
+
+    # Verify Slot 0 mainline core linear deck covers `ill_conditioned_rga` across 12x5, 24x10, and 48x20
+    cfg_ml = RLOOV2TrainConfig(seed=6219, sampling_profile="mainline", grad_accum_batches=4)
+    rga_shapes: set[str] = set()
+    n_s0_rga = 0
+    for idx in range(0, 400, 4):
+        tkt = sample_rloo_v2_ticket(idx, cfg_ml)
+        if tkt.family == "ill_conditioned_rga":
+            n_s0_rga += 1
+            rga_shapes.add(tkt.shape)
+    assert n_s0_rga == 20, f"Expected exact 20/100 (20%) Slot 0 ill_conditioned_rga draws, got {n_s0_rga}"
+    assert {"12x5", "24x10", "48x20"} <= rga_shapes, f"Missing core MIMO shapes for ill_conditioned_rga: {rga_shapes}"
+
+
+

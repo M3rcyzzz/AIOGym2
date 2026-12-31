@@ -113,7 +113,7 @@ def test_mainline_4slot_stratification_and_slot_protection() -> None:
 
     # Full-prior linear coverage must be substantial (>65% of draws, unlike s6211's 25%)
     assert n_full_total >= 110, f"Expected >=110/160 full-prior draws, got {n_full_total}"
-    assert {"standard_v2", "boundary_park", "long_delay_rhp", "step_load_shock"} == s0_fams
+    assert {"standard_v2", "boundary_park", "long_delay_rhp", "step_load_shock", "ill_conditioned_rga"} == s0_fams
     assert "multi_fault_stress" in s1_fams
     assert ("hflash_mech", "full") in s3_doms
     assert ("hflash_linear", "none") in s3_doms
