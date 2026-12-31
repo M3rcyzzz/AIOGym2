@@ -83,6 +83,7 @@ from aio.bench_v2 import (
     V2_NEW_TRACKS,
     build_bench_v2_composite_summary,
     compare_track_controllers,
+    extract_locked_static_mpc_v2_tracks,
     load_bench_v2_controller,
     load_bench_v2_refs,
     resolve_device,
@@ -1781,6 +1782,7 @@ def run_gate4_official_bench_v2(
         tracks=V2_NEW_TRACKS,
         device=device,
         refs=refs_doc,
+        refs_path=bench_v2_refs_path,
     )
 
     # Resolve locked v1 7-track + mech-heldout evaluation (NEVER borrow OmniPlan scores for another candidate!)
@@ -1846,17 +1848,9 @@ def run_gate4_official_bench_v2(
     else:
         violations.append("missing_v1_frozen_tracks_for_11_track_overall")
 
-    # Assemble locked Static-MPC v2 reference map
-    mpc_v2_ref: dict[str, dict[str, Any]] = {}
+    # Assemble locked Static-MPC v2 reference map (canonical helper shared with run_bench_v2, Issue #808)
     refs_tracks = refs_doc.get("tracks") or {}
-    for mk, mv in (refs_doc.get("static_mpc_tracks") or {}).items():
-        entry_m = dict(mv)
-        ref_tr = refs_tracks.get(mk)
-        if isinstance(ref_tr, Mapping):
-            m_l = ref_tr.get("static_mpc_losses")
-            if isinstance(m_l, Sequence) and m_l and all(x is not None for x in m_l):
-                entry_m["mean_raw_loss"] = round(float(np.mean([float(x) for x in m_l])), 6)
-        mpc_v2_ref[mk] = entry_m
+    mpc_v2_ref = extract_locked_static_mpc_v2_tracks(refs_doc)
 
     composite = build_bench_v2_composite_summary(
         v2_report["tracks"],
@@ -1864,6 +1858,8 @@ def run_gate4_official_bench_v2(
         v1_safes=v1_safes,
         mpc_v2_tracks=mpc_v2_ref,
         controller_name=model_name,
+        static_mpc_ref_source="locked_refs",
+        evaluated_v2_source="live_rerun",
     )
     # Attach v1 raw_loss & worst_10pct_raw_recovery onto composite tracks when available
     for k, det in v1_track_details.items():
