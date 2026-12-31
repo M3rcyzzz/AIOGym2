@@ -69,6 +69,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--sigma-min", type=float, default=0.08)
     ap.add_argument("--sigma-max", type=float, default=0.16)
     ap.add_argument("--sigma-init", type=float, default=0.12)
+    ap.add_argument(
+        "--dual-mv-sigma-floor",
+        type=float,
+        default=0.0,
+        help="Opt-in exploration std floor in [0.0, 0.5] applied strictly on active, non-quiet, sign-unknown (dual_mv) MV channels (default 0.0=bit-exact legacy parity; e.g. 0.12)",
+    )
     ap.add_argument("--max-explore-mvs", type=int, default=4)
     ap.add_argument(
         "--share-mv-mask-across-group",
@@ -254,6 +260,7 @@ def build_config_from_args(args: argparse.Namespace) -> RLOOV2TrainConfig:
         sigma_min=float(args.sigma_min),
         sigma_max=float(args.sigma_max),
         sigma_init=float(args.sigma_init),
+        dual_mv_sigma_floor=float(args.dual_mv_sigma_floor),
         max_explore_mvs=int(args.max_explore_mvs),
         share_mv_mask_across_group=bool(args.share_mv_mask_across_group),
         ppo_clip=float(args.ppo_clip),

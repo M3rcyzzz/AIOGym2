@@ -110,6 +110,7 @@ from aio.m7.deep_policy import (
 )
 from aio.m6.rloo_v2 import (
     DeferCounterfactualOutput,
+    apply_dual_mv_sigma_floor,
     ar1_sequence_gaussian_log_prob,
     compute_defer_counterfactual_weights,
     compute_defer_restraint_loss,
@@ -636,6 +637,7 @@ class RLOOV2TrainConfig:
     sigma_min: float = 0.08
     sigma_max: float = 0.16
     sigma_init: float = 0.12
+    dual_mv_sigma_floor: float = 0.0
     max_explore_mvs: int = 4
     share_mv_mask_across_group: bool = True
     ppo_clip: float = 0.15
@@ -751,6 +753,11 @@ class RLOOV2TrainConfig:
                 f"Expected 0 < sigma_min <= sigma_init <= sigma_max, "
                 f"got ({self.sigma_min}, {self.sigma_init}, {self.sigma_max})"
             )
+        if not (math.isfinite(self.dual_mv_sigma_floor) and 0.0 <= float(self.dual_mv_sigma_floor) <= 0.5):
+            raise ValueError(
+                f"dual_mv_sigma_floor must be finite and in [0.0, 0.5], got {self.dual_mv_sigma_floor}"
+            )
+        self.dual_mv_sigma_floor = float(self.dual_mv_sigma_floor)
         if int(self.max_explore_mvs) < 1:
             raise ValueError(f"max_explore_mvs must be >= 1, got {self.max_explore_mvs}")
         if not (math.isfinite(self.ppo_clip) and float(self.ppo_clip) > 0.0):
@@ -2117,6 +2124,25 @@ class RLOOV2Trainer:
         ls_in = log_std if self._sigma_bias_offset == 0.0 else (log_std.float() + self._sigma_bias_offset)
         return resolve_rloo_v2_std(ls_in, std_min=float(self.cfg.sigma_min), std_max=float(self.cfg.sigma_max))
 
+    def _resolve_effective_std(
+        self,
+        log_std: torch.Tensor,
+        *,
+        dual_mv: torch.Tensor,
+        mv_mask: torch.Tensor,
+        quiet_mask: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Resolve `(sigma_eff, sigma_base, dual_boost_mask)` applying opt-in `dual_mv_sigma_floor`."""
+        sig_base = self._resolve_std(log_std)
+        sig_eff, dual_boost = apply_dual_mv_sigma_floor(
+            sig_base,
+            dual_mv=dual_mv,
+            mv_mask=mv_mask,
+            quiet_mask=quiet_mask,
+            dual_mv_sigma_floor=float(self.cfg.dual_mv_sigma_floor),
+        )
+        return sig_eff, sig_base, dual_boost
+
     def _step_policy(
         self,
         model: M6Policy,
@@ -2838,6 +2864,21 @@ class RLOOV2Trainer:
                     device=dev,
                 )
 
+        if unit_quiet_mask is not None:
+            uqm = unit_quiet_mask.to(device=dev, dtype=torch.bool).reshape(u_base)
+            quiet_mask_bg = uqm.repeat_interleave(G, dim=0)
+            quiet_mask_bt = quiet_mask_bg[:, None].expand(bg, t_bptt).clone()
+            quiet_unit_frac = float(uqm.float().mean().item())
+        else:
+            uqm = torch.full((u_base,), bool(quiet), device=dev, dtype=torch.bool)
+            quiet_mask_bg = torch.full((bg,), bool(quiet), device=dev, dtype=torch.bool)
+            quiet_mask_bt = torch.full((bg, t_bptt), bool(quiet), device=dev, dtype=torch.bool)
+            quiet_unit_frac = 1.0 if bool(quiet) else 0.0
+
+        dual_floor = float(cfg.dual_mv_sigma_floor)
+        dual_boost_cnt_t = torch.zeros((), device=dev, dtype=torch.float32)
+        active_mv_cnt_t = torch.zeros((), device=dev, dtype=torch.float32)
+
         h_buf: dict[str, list[torch.Tensor]] = {k: [] for k in _SEQ_KEYS}
         ur_l: list[torch.Tensor] = []
         yt_l: list[torch.Tensor] = []
@@ -2872,7 +2913,7 @@ class RLOOV2Trainer:
                 obs_tr_g = feats[7]
                 for k_nm, ft in zip(_SEQ_KEYS, feats_7):
                     h_buf[k_nm].append(ft)
-            mm, s_sign = feats_7[4], feats_7[5]
+            mm, s_sign, dual_mv_t = feats_7[4], feats_7[5], feats_7[6]
             alive_pre = (~(state_g.fail | state_g.tripped)).to(device=dev, dtype=torch.bool)
 
             if use_bucket:
@@ -2913,8 +2954,16 @@ class RLOOV2Trainer:
 
             mu_t = og["mu_phys"][:bg, :M].float() if seg_slice_out else og["mu_phys"].float()
             ls_t = og["log_std_phys"][:bg, :M] if seg_slice_out else og["log_std_phys"]
-            sig_t = self._resolve_std(ls_t)
+            sig_t, sig_base_t, dual_boost_t = self._resolve_effective_std(
+                ls_t,
+                dual_mv=dual_mv_t,
+                mv_mask=mm,
+                quiet_mask=quiet_mask_bg,
+            )
             std_sum_t.add_(sig_t.mean())
+            if dual_floor > 0.0:
+                active_mv_cnt_t.add_((mm > 0.5).float().sum())
+                dual_boost_cnt_t.add_((dual_boost_t & (sig_t > sig_base_t)).float().sum())
 
             rst_t = rst_true if t_i == 0 else rst_false
             ar1_s = sample_ar1_exploration_step(
@@ -3075,14 +3124,11 @@ class RLOOV2Trainer:
             alive_tail = torch.stack(tal_l, dim=1) if t_tail > 0 else None
             trip_tail = torch.stack(ttr_l, dim=1) if t_tail > 0 else None
 
-        if unit_quiet_mask is not None:
-            uqm = unit_quiet_mask.to(device=dev, dtype=torch.bool).reshape(u_base)
-            quiet_mask_bt = uqm.repeat_interleave(G, dim=0)[:, None].expand(bg, t_bptt).clone()
-            quiet_unit_frac = float(uqm.float().mean().item())
+        if dual_floor > 0.0:
+            active_mv_cnt = float(active_mv_cnt_t.item())
+            dual_mv_boost_frac = (float(dual_boost_cnt_t.item()) / active_mv_cnt) if active_mv_cnt > 0.5 else 0.0
         else:
-            uqm = torch.full((u_base,), bool(quiet), device=dev, dtype=torch.bool)
-            quiet_mask_bt = torch.full((bg, t_bptt), bool(quiet), device=dev, dtype=torch.bool)
-            quiet_unit_frac = 1.0 if bool(quiet) else 0.0
+            dual_mv_boost_frac = 0.0
 
         rloo_out = compute_tail_augmented_rloo_advantages(
             cost_act.reshape(u_base, G, t_bptt),
@@ -3180,6 +3226,8 @@ class RLOOV2Trainer:
                 "event_centered_window": bool(event_centered_window),
                 "compact_ms": bool(batch_compact_ms),
                 "dual_mv_frac": float(dual_mv_frac),
+                "dual_mv_sigma_floor": float(dual_floor),
+                "dual_mv_boost_frac": float(dual_mv_boost_frac),
                 "shape_bucket": shape_bucket_str,
                 "dual_control_mode": str(dual_control_mode),
                 "exec_noise_std": 0.0,
@@ -3218,6 +3266,8 @@ class RLOOV2Trainer:
                 "event_centered_window": bool(event_centered_window),
                 "compact_ms": bool(batch_compact_ms),
                 "dual_mv_frac": float(dual_mv_frac),
+                "dual_mv_sigma_floor": float(dual_floor),
+                "dual_mv_boost_frac": float(dual_mv_boost_frac),
                 "shape_bucket": shape_bucket_str,
                 "dual_control_mode": str(dual_control_mode),
                 "exec_noise_std": 0.0,
@@ -3264,6 +3314,8 @@ class RLOOV2Trainer:
             "exec_noise_std": 0.0,
             "compact_ms": bool(batch_compact_ms),
             "dual_mv_frac": float(dual_mv_frac),
+            "dual_mv_sigma_floor": float(dual_floor),
+            "dual_mv_boost_frac": float(dual_mv_boost_frac),
             "shape_bucket": shape_bucket_str,
             "op_cost": float(cost_act.mean().item()),
             "clean_op_cost": clean_op_cost,
@@ -3702,7 +3754,12 @@ class RLOOV2Trainer:
                             use_batch_buckets=use_b_buck,
                         )
                     mu = out["mu_phys"].float()
-                    sig = self._resolve_std(out["log_std_phys"])
+                    sig, sig_base, _ = self._resolve_effective_std(
+                        out["log_std_phys"],
+                        dual_mv=hin[6],
+                        mv_mask=hin[4],
+                        quiet_mask=quiet_mask_sl,
+                    )
                     y_cur = out["a_can"].float()
                     if mu.numel() > 0:
                         mu_abs_max = max(mu_abs_max, float(mu.detach().abs().max().item()))
@@ -3767,7 +3824,7 @@ class RLOOV2Trainer:
                         ep_anc_a_cnt += anc_bd["active_count"]
                         if need_sig_anc and sig_anc_all is not None:
                             l_sanc = compute_log_std_anchor_loss(
-                                sig, sig_anc_all[sl].to(dev, non_blocking=True), act_m, al
+                                sig_base, sig_anc_all[sl].to(dev, non_blocking=True), act_m, al
                             ) * w_anc
                         else:
                             l_sanc = torch.zeros((), device=dev, dtype=torch.float32)
@@ -4150,6 +4207,8 @@ class RLOOV2Trainer:
             "arch": self.policy_arch,
             "compact_ms": bool(ustats["compact_ms"]),
             "dual_mv_frac": _mean_r("dual_mv_frac"),
+            "dual_mv_sigma_floor": float(cfg.dual_mv_sigma_floor),
+            "dual_mv_boost_frac": _mean_r("dual_mv_boost_frac"),
             "shape_bucket": sb_s,
             "shape_bucketing": bool(self._use_shape_bucketing),
             "cuda_graph_rollout": bool(self._use_cuda_graph_stepper),
@@ -4415,10 +4474,15 @@ class RLOOV2Trainer:
                     if float(cfg.defer_cf_weight) > 0.0
                     else ""
                 )
+                dmf_s = (
+                    f" dmbf={row['dual_mv_boost_frac']:.2f}"
+                    if float(cfg.dual_mv_sigma_floor) > 0.0
+                    else ""
+                )
                 print(
                     f"[m6:rloo-v2 step={step}/{total_steps}] {row['domain']}({row['family']}) "
                     f"prior={row['prior_mode']} op={row['op_cost']:.3f} trip={row['trip_rate']:.3f} "
-                    f"alive={row['alive_frac']:.3f} ppo={row['ppo_loss']:.4f} anc={row['anchor_loss']:.5f}{def_s} "
+                    f"alive={row['alive_frac']:.3f} ppo={row['ppo_loss']:.4f} anc={row['anchor_loss']:.5f}{def_s}{dmf_s} "
                     f"clip={row['clip_frac']:.3f} kl={row['approx_kl']:.5f}{kles_s} rstd={row['ret_grp_std']:.3f} "
                     f"flip={row['tail_rank_flip_rate']:.2f} gn={row['grad_norm']:.2f} "
                     f"tps={row['ticks_per_s']:.0f} t={row['step_s']:.1f}s",
