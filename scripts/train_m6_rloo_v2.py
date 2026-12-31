@@ -102,6 +102,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--anchor-outer-pi-mult", type=float, default=2.0)
     ap.add_argument("--anchor-quiet-mult", type=float, default=3.0)
     ap.add_argument("--anchor-quiet-thresh", type=float, default=0.02)
+    ap.add_argument(
+        "--defer-cf-weight",
+        type=float,
+        default=0.0,
+        help="Weight on counterfactual defer-vs-move restraint SmoothL1 loss (default 0.0=OFF; e.g. 0.25 when enabled)",
+    )
+    ap.add_argument(
+        "--defer-cf-window",
+        type=int,
+        default=32,
+        help="Number of intervention ticks W <= t_bptt where det_defer holds zero supervisory delta while inner PI / in-flight writes run normally (default 32)",
+    )
+    ap.add_argument(
+        "--defer-cf-margin",
+        type=float,
+        default=0.02,
+        help="Relative return margin (R_defer - R_move) > margin * max(1, |R_defer|) required for defer to win (default 0.02)",
+    )
+    ap.add_argument(
+        "--defer-cf-scale",
+        type=float,
+        default=5.0,
+        help="Smooth scaling denominator for counterfactual defer restraint weights (default 5.0)",
+    )
     ap.add_argument("--log-std-anchor-weight", type=float, default=0.0)
     ap.add_argument("--surv-weight", type=float, default=4.0)
     ap.add_argument("--op-std-floor", type=float, default=0.5)
@@ -225,6 +249,10 @@ def build_config_from_args(args: argparse.Namespace) -> RLOOV2TrainConfig:
         anchor_outer_pi_mult=float(args.anchor_outer_pi_mult),
         anchor_quiet_mult=float(args.anchor_quiet_mult),
         anchor_quiet_thresh=float(args.anchor_quiet_thresh),
+        defer_cf_weight=float(args.defer_cf_weight),
+        defer_cf_window=int(args.defer_cf_window),
+        defer_cf_margin=float(args.defer_cf_margin),
+        defer_cf_scale=float(args.defer_cf_scale),
         log_std_anchor_weight=float(args.log_std_anchor_weight),
         surv_weight=float(args.surv_weight),
         op_std_floor=float(args.op_std_floor),
