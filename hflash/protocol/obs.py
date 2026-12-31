@@ -1173,56 +1173,65 @@ def build_obs(
         return obs
 
     if not is_torch_y:
+        def _np_float(x: Any, fallback: Any) -> np.ndarray:
+            arr = np.asarray(x)
+            if arr.dtype == np.float64 or arr.dtype == np.float32:
+                return arr
+            return np.asarray(arr, dtype=fallback)
+
         y_arr = np.asarray(y)
-        f = np.float64 if y_arr.dtype == np.float64 else np.float32
-        y = np.asarray(y_arr, dtype=f)
-        prev_y = np.asarray(prev_y, dtype=f)
-        target = np.asarray(target, dtype=f)
-        prev_target = np.asarray(prev_target, dtype=f)
-        lo = np.asarray(lo, dtype=f)
-        hi = np.asarray(hi, dtype=f)
-        scale = np.asarray(scale, dtype=f)
-        tol = np.asarray(tol, dtype=f) if tol is not None else scale
-        cv_mask = np.asarray(cv_mask, dtype=f)
-        cv_is_tracked = np.asarray(cv_is_tracked, dtype=f)
-        cv_is_zone = np.asarray(cv_is_zone, dtype=f)
-        cv_is_dv = np.asarray(cv_is_dv, dtype=f)
-        cv_known = np.asarray(cv_known, dtype=f)
-        cv_age = np.asarray(cv_age, dtype=f)
-        cv_priority = np.asarray(cv_priority, dtype=f)
+        f_cv = np.float64 if y_arr.dtype == np.float64 else np.float32
+        u_arr = np.asarray(u)
+        f_mv = np.float64 if u_arr.dtype == np.float64 else np.float32
+        f_pair = np.result_type(f_cv, f_mv)
+        y = _np_float(y_arr, f_cv)
+        prev_y = _np_float(prev_y, f_cv)
+        target = _np_float(target, f_cv)
+        prev_target = _np_float(prev_target, f_cv)
+        lo = _np_float(lo, f_cv)
+        hi = _np_float(hi, f_cv)
+        scale = _np_float(scale, f_cv)
+        tol = _np_float(tol, f_cv) if tol is not None else scale
+        cv_mask = _np_float(cv_mask, f_cv)
+        cv_is_tracked = _np_float(cv_is_tracked, f_cv)
+        cv_is_zone = _np_float(cv_is_zone, f_cv)
+        cv_is_dv = _np_float(cv_is_dv, f_cv)
+        cv_known = _np_float(cv_known, f_cv)
+        cv_age = _np_float(cv_age, f_cv)
+        cv_priority = _np_float(cv_priority, f_cv)
         if cv_zone_weight is not None:
-            cv_zone_weight = np.asarray(cv_zone_weight, dtype=f)
+            cv_zone_weight = _np_float(cv_zone_weight, f_cv)
         if cv_lo_active is not None:
-            cv_lo_active = np.asarray(cv_lo_active, dtype=f)
+            cv_lo_active = _np_float(cv_lo_active, f_cv)
         if cv_hi_active is not None:
-            cv_hi_active = np.asarray(cv_hi_active, dtype=f)
+            cv_hi_active = _np_float(cv_hi_active, f_cv)
         if cv_lo_is_process_limit is not None:
-            cv_lo_is_process_limit = np.asarray(cv_lo_is_process_limit, dtype=f)
+            cv_lo_is_process_limit = _np_float(cv_lo_is_process_limit, f_cv)
         if cv_hi_is_process_limit is not None:
-            cv_hi_is_process_limit = np.asarray(cv_hi_is_process_limit, dtype=f)
-        u = np.asarray(u, dtype=f)
-        prev_u = np.asarray(prev_u, dtype=f)
-        u_lo = np.asarray(u_lo, dtype=f)
-        u_hi = np.asarray(u_hi, dtype=f)
-        slew = np.asarray(slew, dtype=f)
-        mv_mask = np.asarray(mv_mask, dtype=f)
-        pairing = np.asarray(pairing, dtype=f)
-        gain_sign = np.asarray(gain_sign, dtype=f)
-        dt = np.asarray(dt, dtype=f)
+            cv_hi_is_process_limit = _np_float(cv_hi_is_process_limit, f_cv)
+        u = _np_float(u_arr, f_mv)
+        prev_u = _np_float(prev_u, f_mv)
+        u_lo = _np_float(u_lo, f_mv)
+        u_hi = _np_float(u_hi, f_mv)
+        slew = _np_float(slew, f_mv)
+        mv_mask = _np_float(mv_mask, f_mv)
+        pairing = _np_float(pairing, f_pair)
+        gain_sign = _np_float(gain_sign, f_mv)
+        dt = _np_float(dt, f_cv)
         if mv_achieved is not None:
-            mv_achieved = np.asarray(mv_achieved, dtype=f)
+            mv_achieved = _np_float(mv_achieved, f_mv)
         if mv_prev_achieved is not None:
-            mv_prev_achieved = np.asarray(mv_prev_achieved, dtype=f)
+            mv_prev_achieved = _np_float(mv_prev_achieved, f_mv)
         if mv_sat is not None:
-            mv_sat = np.asarray(mv_sat, dtype=f)
+            mv_sat = _np_float(mv_sat, f_mv)
         if mv_confirmed is not None:
-            mv_confirmed = np.asarray(mv_confirmed, dtype=f)
+            mv_confirmed = _np_float(mv_confirmed, f_mv)
         if mv_ach_known is not None:
-            mv_ach_known = np.asarray(mv_ach_known, dtype=f)
+            mv_ach_known = _np_float(mv_ach_known, f_mv)
         if mv_prev_ach_known is not None:
-            mv_prev_ach_known = np.asarray(mv_prev_ach_known, dtype=f)
+            mv_prev_ach_known = _np_float(mv_prev_ach_known, f_mv)
         if mv_lim_conflict is not None:
-            mv_lim_conflict = np.asarray(mv_lim_conflict, dtype=f)
+            mv_lim_conflict = _np_float(mv_lim_conflict, f_mv)
 
     zero_cv = _zeros_like(y)
     one_cv = _ones_like(y)

@@ -2330,9 +2330,24 @@ class QualityInventoryNet:
         self.lab_period = (3 + (u(self.b, self.n) * 6.0).long()).clamp(3, 8)
         self.lab_phase = (u(self.b, self.n) * self.lab_period.float()).long()
         self.lab_lag = (1 + (u(self.b, self.n) * 2.0).long()).clamp(1, 2)
-        self.lab_buf = zero(self.b, 4, self.n)
-        self.lab_y = zero(self.b, self.n)
-        self.lab_age_ticks = self.lab_lag.float()
+        # Independent pre-history equilibrium samples for t < 0 (matches PhysicalField, #800):
+        #   - `lab_buf` slots 1, 2, 3 hold pre-history samples taken at t = -3, -2, -1
+        #     (preserving any still-in-flight t = -1 sample when lab_lag == 2).
+        #   - `_lab_init_y` holds the most recent pre-history assay already delivered on or
+        #     before t = 0, sampled at `t_sample0 = -(lab_phase + lab_lag) < 0` with initial age
+        #     `lab_phase + lab_lag` ticks (strictly matching `(t + lab_phase) % lab_period == 0`
+        #     and strictly independent of `self.noise[:, 0]`).
+        lab_pre_seed = (int(seed) * 2_654_435_761 + 0x2F6E2B1) & 0x7FFFFFFF
+        g_lab = torch.Generator(device=dev).manual_seed(lab_pre_seed)
+        pre_lab_noise = torch.randn(self.b, 5, self.n, device=dev, generator=g_lab, dtype=torch.float32) * 0.005
+        self.lab_buf = self.x_q[:, None, :] + pre_lab_noise[:, :4, :]
+        self._lab_init_y = torch.where(
+            self.lab_phase == 0,
+            self.lab_buf.gather(1, torch.remainder(-self.lab_lag, 4).unsqueeze(1)).squeeze(1),
+            self.x_q + pre_lab_noise[:, 4, :],
+        )
+        self.lab_y = self._lab_init_y.clone()
+        self.lab_age_ticks = (self.lab_lag + self.lab_phase).float()
 
         # Visible economic margin prices in spec[..., 5].
         feed_price = 0.015 + 0.025 * u(self.b, self.n)
@@ -2477,9 +2492,12 @@ class QualityInventoryNet:
         # Strictly causal asynchronous analyzer with turnaround lag and stale hold.
         self.lab_buf[:, t % 4] = raw_q
         if t == 0:
-            self.lab_buf.copy_(raw_q[:, None, :].expand_as(self.lab_buf))
-            self.lab_y = raw_q.clone()
-            self.lab_age_ticks = self.lab_lag.float()
+            # `raw_q` (sampled at t=0) enters slot 0 for future arrival at t = lab_lag;
+            # the assay already visible at t=0 comes from pre-history sample
+            # `t_sample0 = -(lab_phase + lab_lag) < 0` (independent of `self.noise[:, 0]`),
+            # while any in-flight t = -1 sample stays intact in `lab_buf[:, 3]` (#800).
+            self.lab_y = self._lab_init_y.clone()
+            self.lab_age_ticks = (self.lab_lag + self.lab_phase).float()
         else:
             arrived = torch.remainder(t + self.lab_phase, self.lab_period) == 0
             read_slot = torch.remainder(t - self.lab_lag, 4).unsqueeze(1)
