@@ -108,7 +108,10 @@ from aio.m7.deep_policy import (
     m7_deep_param_count,
 )
 from aio.m6.rloo_v2 import (
+    DeferCounterfactualOutput,
     ar1_sequence_gaussian_log_prob,
+    compute_defer_counterfactual_weights,
+    compute_defer_restraint_loss,
     compute_delta_box_anchor_loss,
     compute_delta_box_anchor_loss_with_breakdown,
     compute_log_std_anchor_loss,
@@ -492,6 +495,37 @@ def _repeat_disclosure_mask(mask: PriorDisclosureMask, group_size: int) -> Prior
     )
 
 
+def _select_disclosure_mask(mask: PriorDisclosureMask, idx: torch.Tensor) -> PriorDisclosureMask:
+    i_s = idx.to(device=mask.sign_mask.device, dtype=torch.long)
+    i_p = idx.to(device=mask.pair_mask.device, dtype=torch.long)
+    return PriorDisclosureMask(
+        mode=mask.mode,
+        sign_mask=mask.sign_mask.index_select(0, i_s).clone(),
+        pair_mask=mask.pair_mask.index_select(0, i_p).clone(),
+        sign_prob=mask.sign_prob,
+        pair_prob=mask.pair_prob,
+    )
+
+
+def _select_obs_tracker(tr: Optional[M6ObsTracker], idx: torch.Tensor) -> Optional[M6ObsTracker]:
+    if tr is None:
+        return None
+    i = idx.to(device=tr.prev_u.device, dtype=torch.long)
+    return M6ObsTracker(
+        prev_y=tr.prev_y.index_select(0, i).clone(),
+        prev_tgt=tr.prev_tgt.index_select(0, i).clone(),
+        prev_u=tr.prev_u.index_select(0, i).clone(),
+        prev_act=tr.prev_act.index_select(0, i).clone(),
+        has_prev=tr.has_prev.index_select(0, i).clone(),
+        prev_du_req_box=(tr.prev_du_req_box.index_select(0, i).clone() if tr.prev_du_req_box is not None else None),
+        prev_ach=(tr.prev_ach.index_select(0, i).clone() if tr.prev_ach is not None else None),
+        has_prev_ach=(tr.has_prev_ach.index_select(0, i).clone() if tr.has_prev_ach is not None else None),
+        readback_stale_steps=(
+            tr.readback_stale_steps.index_select(0, i).clone() if tr.readback_stale_steps is not None else None
+        ),
+    )
+
+
 def _display_name_for_policy(policy: M6Policy) -> tuple[str, int]:
     if isinstance(policy, M7DeepPolicy):
         return m7_deep_model_name(policy), int(m7_deep_param_count(policy))
@@ -536,6 +570,10 @@ class RLOOV2TrainConfig:
     anchor_outer_pi_mult: float = 2.0
     anchor_quiet_mult: float = 3.0
     anchor_quiet_thresh: float = 0.02
+    defer_cf_weight: float = 0.0
+    defer_cf_window: int = 32
+    defer_cf_margin: float = 0.02
+    defer_cf_scale: float = 5.0
     log_std_anchor_weight: float = 0.0
     surv_weight: float = 4.0
     op_std_floor: float = 0.5
@@ -648,6 +686,8 @@ class RLOOV2TrainConfig:
             "anchor_outer_pi_mult",
             "anchor_quiet_mult",
             "anchor_quiet_thresh",
+            "defer_cf_weight",
+            "defer_cf_margin",
             "log_std_anchor_weight",
             "surv_weight",
             "op_std_floor",
@@ -657,10 +697,12 @@ class RLOOV2TrainConfig:
             val = float(getattr(self, nm))
             if not (math.isfinite(val) and val >= 0.0):
                 raise ValueError(f"{nm} must be finite and >= 0, got {val}")
-        for nm in ("anchor_beta", "adv_clip", "lr", "grad_clip"):
+        for nm in ("anchor_beta", "defer_cf_scale", "adv_clip", "lr", "grad_clip"):
             val = float(getattr(self, nm))
             if not (math.isfinite(val) and val > 0.0):
                 raise ValueError(f"{nm} must be finite and > 0, got {val}")
+        if int(self.defer_cf_window) < 1:
+            raise ValueError(f"defer_cf_window must be >= 1, got {self.defer_cf_window}")
         if not (math.isfinite(self.ema_tau) and 0.0 < float(self.ema_tau) <= 1.0):
             raise ValueError(f"ema_tau must be in (0, 1], got {self.ema_tau}")
         if not (math.isfinite(self.handover_continuous_prob) and 0.0 <= float(self.handover_continuous_prob) <= 1.0):
@@ -1907,6 +1949,206 @@ class RLOOV2Trainer:
             next_tr = obs_tr.with_prev_act(exec_t)
         return auth_t, exec_t, next_tr
 
+    @torch.no_grad()
+    def _rollout_defer_counterfactual(
+        self,
+        batch: ProcessBatch,
+        state: SimState,
+        *,
+        k0: int,
+        t_total: int,
+        defer_window: int,
+        pol_st: Optional[Union[M6State, M7DeepState]],
+        obs_tr: Optional[M6ObsTracker],
+        disc_mask: Optional[PriorDisclosureMask],
+        prior_b: Optional[torch.Tensor],
+        eff_prior_mode: str,
+        obs0_raw: Mapping[str, Any],
+        unpaired_obs: bool,
+        quiet: bool,
+        batch_compact_ms: bool,
+        c_buck: int,
+        m_buck: int,
+    ) -> tuple[DeferCounterfactualOutput, int]:
+        """Run one batched `2 * U` deterministic `det_move` vs `det_defer` rollout from post-prefix state `k0`.
+
+        Rows `[0 : U]` execute the student deterministically for all `t_total = T_bptt + T_tail` ticks.
+        Rows `[U : 2*U]` send zero supervisory delta during `[0, W)` (letting inner PI loops and
+        in-flight writes evolve normally in HFlash while keeping the student's recurrent state synced
+        with realized feedback), then hand control right back to the exact same deterministic student
+        for ticks `[W, t_total)`. Never mixed into PPO importance sampling!
+        """
+        cfg, dev = self.cfg, self.device
+        sim_dev = batch.device
+        u_base, C, M = int(batch.n), int(batch.ncv), int(batch.nmv)
+        cf_b = 2 * u_base
+        fp64 = dev.type == "cpu"
+        obs_v, act_s = self.m6_cfg.obs_version, self.m6_cfg.action_space
+        w_defer = max(0, min(int(t_total), int(defer_window)))
+
+        cf_idx_sim = torch.arange(u_base, device=sim_dev, dtype=torch.long).repeat(2)
+        cf_idx_dev = cf_idx_sim.to(dev)
+        batch_cf = batch.select_units(cf_idx_sim)
+        state_cf = state.select_units(cf_idx_sim)
+        pol_st_cf = _select_policy_state(pol_st, cf_idx_dev) if pol_st is not None else None
+        obs_tr_cf = _select_obs_tracker(obs_tr, cf_idx_dev)
+        disc_mask_cf = _select_disclosure_mask(disc_mask, cf_idx_dev) if disc_mask is not None else None
+        prior_cf = prior_b.index_select(0, cf_idx_dev.to(prior_b.device)) if prior_b is not None else None
+        _mask_obs_cf = _make_zero_sync_obs_masker(disc_mask_cf, prior_cf, eff_prior_mode, obs0_raw)
+
+        use_bucket = self._use_shape_bucketing
+        use_fast_rollout = self._use_fast_rollout
+        stepper = self._rollout_stepper
+        if use_bucket:
+            cf_spec: Optional[ShapeBucketSpec] = build_shape_bucket_spec(
+                cf_b,
+                C,
+                M,
+                target_shape=(c_buck, m_buck),
+                b_buckets=DEFAULT_BATCH_BUCKETS,
+                compact_ms=batch_compact_ms,
+            )
+            if pol_st_cf is not None and (not cf_spec.is_exact):
+                pol_st_cf = pad_m6_state(pol_st_cf, cf_spec, compact_ms=batch_compact_ms)  # type: ignore[arg-type]
+            cf_slice_out = not cf_spec.is_exact
+        else:
+            cf_spec = None
+            cf_slice_out = False
+
+        packer_cf: Optional[FusedObsFeaturePacker] = None
+        cf_fb: Optional[PreallocatedRolloutFrameBuffer] = None
+        if use_fast_rollout:
+            packer_cf = self._get_obs_packer(cf_b, C, M)
+            packer_cf.load_tracker(obs_tr_cf)
+            cf_fb = PreallocatedRolloutFrameBuffer(
+                t_total,
+                cf_b,
+                {"cost_t": ((), torch.float32), "alive_pre": ((), torch.bool), "tripped": ((), torch.bool)},
+                device=dev,
+            )
+
+        defer_row_mask = torch.zeros((cf_b,), device=dev, dtype=torch.bool)
+        defer_row_mask[u_base:] = True
+        zero_y = torch.zeros((cf_b, M), device=dev, dtype=torch.float32)
+
+        c_l: list[torch.Tensor] = []
+        al_l: list[torch.Tensor] = []
+        tr_l: list[torch.Tensor] = []
+
+        for t_i in range(t_total):
+            k_abs = k0 + t_i
+            obs_t = hflash_observe(batch_cf, state_cf, k_abs, units="normalized", unpaired=unpaired_obs)
+            obs_t_m = _mask_obs_cf(obs_t)
+            if use_fast_rollout:
+                assert packer_cf is not None
+                feats_7 = packer_cf.pack(obs_t_m, clone_outputs=False)
+            else:
+                feats = extract_m6_step_features(
+                    obs_t_m,
+                    obs_tr_cf,
+                    units="normalized",
+                    use_nominal_slew=self.m6_cfg.use_nominal_slew,
+                    obs_version=obs_v,
+                    action_space=act_s,
+                    device=dev,
+                )
+                feats_7 = feats[:7]
+                obs_tr_cf = feats[7]
+            s_sign = feats_7[5]
+            alive_t = (~(state_cf.fail | state_cf.tripped)).to(device=dev, dtype=torch.bool)
+
+            if use_bucket:
+                assert cf_spec is not None
+                p_in = pad_m6_step_inputs(
+                    *feats_7,
+                    target_shape=(c_buck, m_buck),
+                    target_batch=cf_spec.bucket_b,
+                    compact_ms=batch_compact_ms,
+                    pool=self._bucket_pool,
+                )
+                step_args_t = p_in.as_args()
+            else:
+                step_args_t = feats_7
+
+            if stepper is not None:
+                if t_i == 0:
+                    og = stepper.step(
+                        *step_args_t,
+                        state=pol_st_cf,
+                        compact_ms=batch_compact_ms,
+                        return_state=False,
+                        clone_outputs=False,
+                    )
+                else:
+                    og = stepper.step(
+                        *step_args_t,
+                        compact_ms=batch_compact_ms,
+                        return_state=False,
+                        clone_outputs=False,
+                    )
+            else:
+                with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
+                    og = self._step_policy(
+                        self.model, *step_args_t, state=pol_st_cf, inplace_state=True, compact_ms=batch_compact_ms
+                    )
+                pol_st_cf = og["state"]
+
+            a_can_cf = og["a_can"][:cf_b, :M].float() if cf_slice_out else og["a_can"].float()
+            y_exec_cf = torch.where(defer_row_mask[:, None], zero_y, a_can_cf) if t_i < w_defer else a_can_cf
+
+            if use_fast_rollout:
+                assert packer_cf is not None
+                _, exec_t, du_req_box_t = self._compute_exec_and_du_req(
+                    y_exec_cf, s_sign, obs_t, alive_t, fp64=fp64
+                )
+                packer_cf.update_prev_action(exec_t, prev_du_req_box=du_req_box_t)
+            else:
+                assert obs_tr_cf is not None
+                _, exec_t, obs_tr_cf = self._convert_y_to_exec_and_track(
+                    y_exec_cf, s_sign, obs_t, alive_t, obs_tr_cf, fp64=fp64
+                )
+
+            state_cf, os_cf = hflash_step(
+                batch_cf,
+                state_cf,
+                exec_t.to(sim_dev, batch.dtype),
+                k_abs,
+                guard_mode=cfg.guard_mode,
+                calm=bool(quiet),
+                unpermute=True,
+            )
+            cost_cf, trip_cf = _step_cost(os_cf, dev, extra_dead=~alive_t)
+            if use_fast_rollout:
+                assert cf_fb is not None
+                cf_fb.record(t_i, {"cost_t": cost_cf, "alive_pre": alive_t, "tripped": trip_cf})
+            else:
+                c_l.append(cost_cf)
+                al_l.append(alive_t)
+                tr_l.append(trip_cf)
+
+        if use_fast_rollout:
+            assert cf_fb is not None
+            cost_all = cf_fb.get("cost_t", time_dim=1, contiguous=True)
+            alive_all = cf_fb.get("alive_pre", time_dim=1, contiguous=True)
+            trip_all = cf_fb.get("tripped", time_dim=1, contiguous=True)
+        else:
+            cost_all = torch.stack(c_l, dim=1)
+            alive_all = torch.stack(al_l, dim=1)
+            trip_all = torch.stack(tr_l, dim=1)
+
+        cf_out = compute_defer_counterfactual_weights(
+            cost_all[:u_base],
+            alive_all[:u_base],
+            trip_all[:u_base],
+            cost_all[u_base:],
+            alive_all[u_base:],
+            trip_all[u_base:],
+            gamma=float(cfg.gamma),
+            defer_margin=float(cfg.defer_cf_margin),
+            defer_scale=float(cfg.defer_cf_scale),
+        )
+        return cf_out, int(cf_b * t_total)
+
     # ------------------------------------------------------------------
     # True CRN Rollout Engine (`_rollout_crn_group`)
     # ------------------------------------------------------------------
@@ -2516,6 +2758,41 @@ class RLOOV2Trainer:
         full_trip_fork = trip_act.any(dim=1) if trip_tail is None else (trip_act.any(dim=1) | trip_tail.any(dim=1))
         clean_mask = alive_act & (~trip_act)
         clean_op_cost = float(cost_act[clean_mask].mean().item()) if bool(clean_mask.any().item()) else float(cost_act.mean().item())
+
+        # Opt-in deterministic counterfactual defer-vs-move comparison (#591 #8264263777).
+        # Runs strictly in torch.no_grad() on cloned post-prefix (k0) state and NEVER touches PPO samples!
+        defer_unit_weight_cpu: Optional[torch.Tensor] = None
+        eff_defer_window = min(t_bptt, int(cfg.defer_cf_window))
+        cf_sim_ticks = 0
+        defer_telem: dict[str, float] = {
+            "defer_win_frac": 0.0,
+            "defer_move_win_frac": 0.0,
+            "defer_trip_save_frac": 0.0,
+            "defer_mean_net_gain": 0.0,
+            "defer_mean_weight": 0.0,
+        }
+        if float(cfg.defer_cf_weight) > 0.0:
+            cf_out, cf_sim_ticks = self._rollout_defer_counterfactual(
+                batch,
+                state,
+                k0=k0,
+                t_total=t_bptt + t_tail,
+                defer_window=eff_defer_window,
+                pol_st=pol_st,
+                obs_tr=obs_tr,
+                disc_mask=disc_mask,
+                prior_b=prior_b,
+                eff_prior_mode=eff_prior_mode,
+                obs0_raw=obs0_raw,
+                unpaired_obs=unpaired_obs,
+                quiet=bool(quiet),
+                batch_compact_ms=batch_compact_ms,
+                c_buck=c_buck,
+                m_buck=m_buck,
+            )
+            defer_unit_weight_cpu = cf_out.weights.detach().cpu()
+            defer_telem = dict(cf_out.telemetry)
+
         if use_fast_rollout:
             assert seg1_fb is not None
             prefix_out = (
@@ -2549,6 +2826,8 @@ class RLOOV2Trainer:
                 "tripped": trip_act.detach().cpu(),
                 "quiet_mask": quiet_mask_bt.detach().cpu(),
                 "outer_pi_mask": outer_pi_bm.detach().cpu(),
+                "defer_unit_weight": defer_unit_weight_cpu,
+                "defer_cf_window": int(eff_defer_window),
                 "adv": adv_ugt.reshape(bg, t_bptt).detach().cpu(),
                 "r_op": r_op_ugt.reshape(bg, t_bptt).detach().cpu(),
                 "r_surv": rloo_out.r_surv.reshape(bg, t_bptt).detach().cpu(),
@@ -2580,6 +2859,8 @@ class RLOOV2Trainer:
                 "tripped": trip_act.detach().cpu(),
                 "quiet_mask": quiet_mask_bt.detach().cpu(),
                 "outer_pi_mask": outer_pi_bm.detach().cpu(),
+                "defer_unit_weight": defer_unit_weight_cpu,
+                "defer_cf_window": int(eff_defer_window),
                 "adv": adv_ugt.reshape(bg, t_bptt).detach().cpu(),
                 "r_op": r_op_ugt.reshape(bg, t_bptt).detach().cpu(),
                 "r_surv": rloo_out.r_surv.reshape(bg, t_bptt).detach().cpu(),
@@ -2588,7 +2869,7 @@ class RLOOV2Trainer:
         if was_train:
             self.model.train()
 
-        sim_ticks = int(u_base * k0 + bg * (t_bptt + t_tail))
+        sim_ticks = int(u_base * k0 + bg * (t_bptt + t_tail) + cf_sim_ticks)
         stats: dict[str, Any] = {
             "domain": str(domain),
             "family": str(family),
@@ -2610,6 +2891,11 @@ class RLOOV2Trainer:
             "adv_alive_max_abs_group_mean": max_abs_group_mean,
             "ret_grp_std": ret_grp_std,
             "tail_rank_flip_rate": float(rloo_out.telemetry["tail_rank_flip_rate"]),
+            "defer_win_frac": float(defer_telem["defer_win_frac"]),
+            "defer_move_win_frac": float(defer_telem["defer_move_win_frac"]),
+            "defer_trip_save_frac": float(defer_telem["defer_trip_save_frac"]),
+            "defer_mean_net_gain": float(defer_telem["defer_mean_net_gain"]),
+            "defer_mean_weight": float(defer_telem["defer_mean_weight"]),
             "mean_std": float(std_sum_t.item()) / float(max(1, t_bptt)),
             "sim_ticks": sim_ticks,
             "t_rollout_s": time.perf_counter() - t0_roll,
@@ -2782,6 +3068,7 @@ class RLOOV2Trainer:
         k_acc = len(rollouts)
         scale = 1.0 / float(k_acc)
         need_sig_anc = float(cfg.log_std_anchor_weight) > 0.0
+        defer_cf_w = float(cfg.defer_cf_weight)
 
         # Prepare per-rollout microbatch geometry & frozen anchor targets once (CPU cache)
         prepped: list[dict[str, Any]] = []
@@ -2828,6 +3115,24 @@ class RLOOV2Trainer:
             total_vmv = valid_mv_all.float().sum()
             has_vmv = float(total_vmv.item()) > 0.5
             vmv_denom = total_vmv.clamp_min(1.0).to(dev)
+
+            duw_u = rollout.get("defer_unit_weight")
+            if defer_cf_w > 0.0 and duw_u is not None:
+                defer_win = min(T, int(rollout.get("defer_cf_window", cfg.defer_cf_window)))
+                duw_bg: Optional[torch.Tensor] = duw_u.to(dtype=torch.float32).reshape(u_base).repeat_interleave(G)
+                valid_mv_w_all = act_all[:, :defer_win] & al_all[:, :defer_win, None]
+                total_vmv_w = valid_mv_w_all.float().sum()
+                has_vmv_w = (
+                    defer_win > 0
+                    and float(total_vmv_w.item()) > 0.5
+                    and bool((duw_bg > 0.0).any().item())
+                )
+                vmv_w_denom: Optional[torch.Tensor] = total_vmv_w.clamp_min(1.0).to(dev)
+            else:
+                defer_win = 0
+                duw_bg = None
+                has_vmv_w = False
+                vmv_w_denom = None
 
             with torch.no_grad():
                 anc_st = self._build_prefix_state(
@@ -2877,6 +3182,10 @@ class RLOOV2Trainer:
                     "vs_denom": vs_denom,
                     "has_vmv": has_vmv,
                     "vmv_denom": vmv_denom,
+                    "defer_win": defer_win,
+                    "duw_bg": duw_bg,
+                    "has_vmv_w": has_vmv_w,
+                    "vmv_w_denom": vmv_w_denom,
                     "y_anc_all": y_anc_all,
                     "sig_anc_all": sig_anc_all,
                 }
@@ -2885,7 +3194,7 @@ class RLOOV2Trainer:
         self.model.train()
         n_ep = max(1, int(cfg.ppo_epochs))
         target_kl = float(cfg.target_kl)
-        ppo_a = anc_a = anc_quiet_a = anc_active_a = clip_a = kl_a = ent_a = tot_a = gn_a = mu_abs_max = 0.0
+        ppo_a = anc_a = anc_quiet_a = anc_active_a = defer_a = clip_a = kl_a = ent_a = tot_a = gn_a = mu_abs_max = 0.0
         anchor_loss_ep0 = 0.0
         kl_early_stop = 0
         kl_abort_val = 0.0
@@ -2895,7 +3204,7 @@ class RLOOV2Trainer:
             self.optimizer.zero_grad(set_to_none=True)
             any_g = False
             aborted_ep = False
-            ep_ppo = ep_anc = ep_clip = ep_kl = ep_ent = ep_tot = 0.0
+            ep_ppo = ep_anc = ep_defer = ep_clip = ep_kl = ep_ent = ep_tot = 0.0
             ep_anc_q_sum = ep_anc_q_cnt = ep_anc_a_sum = ep_anc_a_cnt = 0.0
 
             for pr in prepped:
@@ -2911,6 +3220,12 @@ class RLOOV2Trainer:
                     pr["quiet_mask_all"],
                 )
                 has_vs, vs_denom, has_vmv, vmv_denom = pr["has_vs"], pr["vs_denom"], pr["has_vmv"], pr["vmv_denom"]
+                defer_win, duw_bg, has_vmv_w, vmv_w_denom = (
+                    pr["defer_win"],
+                    pr["duw_bg"],
+                    pr["has_vmv_w"],
+                    pr["vmv_w_denom"],
+                )
                 y_anc_all, sig_anc_all = pr["y_anc_all"], pr["sig_anc_all"]
 
                 with torch.no_grad():
@@ -3033,9 +3348,22 @@ class RLOOV2Trainer:
                         l_sanc = torch.zeros((), device=dev, dtype=torch.float32)
                         l_ent = torch.zeros((), device=dev, dtype=torch.float32)
 
+                    if has_vmv_w and duw_bg is not None and vmv_w_denom is not None and defer_win > 0:
+                        mb_vmv_w = (act_m[:, :defer_win] & al[:, :defer_win, None]).float().sum()
+                        if float(mb_vmv_w.item()) > 0.5:
+                            duw_sl = duw_bg[sl].to(dev, non_blocking=True)
+                            l_defer = compute_defer_restraint_loss(
+                                y_cur, act_m, al, duw_sl, defer_win, beta=0.05
+                            ) * (mb_vmv_w / vmv_w_denom)
+                        else:
+                            l_defer = (y_cur * 0.0).sum()
+                    else:
+                        l_defer = torch.zeros((), device=dev, dtype=torch.float32)
+
                     loss_mb = (
                         l_ppo
                         + float(cfg.anchor_weight) * l_anc
+                        + defer_cf_w * l_defer
                         + float(cfg.log_std_anchor_weight) * l_sanc
                         - float(cfg.ent_coef) * l_ent
                     )
@@ -3045,6 +3373,7 @@ class RLOOV2Trainer:
 
                     ep_ppo += float(l_ppo.detach().item()) * scale
                     ep_anc += float(l_anc.detach().item()) * scale
+                    ep_defer += float(l_defer.detach().item()) * scale
                     ep_clip += float(mb_clip.detach().item()) * scale
                     ep_ent += float(l_ent.detach().item()) * scale
                     ep_tot += float(loss_mb.detach().item()) * scale
@@ -3073,6 +3402,7 @@ class RLOOV2Trainer:
             anc_a += ep_anc
             anc_quiet_a += (ep_anc_q_sum / ep_anc_q_cnt) if ep_anc_q_cnt > 0.5 else 0.0
             anc_active_a += (ep_anc_a_sum / ep_anc_a_cnt) if ep_anc_a_cnt > 0.5 else 0.0
+            defer_a += ep_defer
             clip_a += ep_clip
             kl_a += ep_kl
             ent_a += ep_ent
@@ -3099,6 +3429,7 @@ class RLOOV2Trainer:
             "anchor_loss_ep0": float(anchor_loss_ep0),
             "anchor_loss_quiet": anc_quiet_a / d,
             "anchor_loss_active": anc_active_a / d,
+            "defer_loss": defer_a / d,
             "entropy": ent_a / d,
             "grad_norm": gn_a / d,
             "mu_abs_max": float(mu_abs_max),
@@ -3280,6 +3611,12 @@ class RLOOV2Trainer:
             "anchor_loss_ep0": ustats["anchor_loss_ep0"],
             "anchor_loss_quiet": ustats["anchor_loss_quiet"],
             "anchor_loss_active": ustats["anchor_loss_active"],
+            "defer_win_frac": _mean_r("defer_win_frac"),
+            "defer_move_win_frac": _mean_r("defer_move_win_frac"),
+            "defer_trip_save_frac": _mean_r("defer_trip_save_frac"),
+            "defer_mean_net_gain": _mean_r("defer_mean_net_gain"),
+            "defer_mean_weight": _mean_r("defer_mean_weight"),
+            "defer_loss": ustats["defer_loss"],
             "grad_norm": ustats["grad_norm"],
             "mu_abs_max": ustats["mu_abs_max"],
             "mean_std": _mean_r("mean_std"),
@@ -3556,10 +3893,15 @@ class RLOOV2Trainer:
                 self.completed_step = step
 
                 kles_s = " kles=1" if row.get("kl_early_stop") else ""
+                def_s = (
+                    f" defw={row['defer_win_frac']:.2f} defl={row['defer_loss']:.4f}"
+                    if float(cfg.defer_cf_weight) > 0.0
+                    else ""
+                )
                 print(
                     f"[m6:rloo-v2 step={step}/{total_steps}] {row['domain']}({row['family']}) "
                     f"prior={row['prior_mode']} op={row['op_cost']:.3f} trip={row['trip_rate']:.3f} "
-                    f"alive={row['alive_frac']:.3f} ppo={row['ppo_loss']:.4f} anc={row['anchor_loss']:.5f} "
+                    f"alive={row['alive_frac']:.3f} ppo={row['ppo_loss']:.4f} anc={row['anchor_loss']:.5f}{def_s} "
                     f"clip={row['clip_frac']:.3f} kl={row['approx_kl']:.5f}{kles_s} rstd={row['ret_grp_std']:.3f} "
                     f"flip={row['tail_rank_flip_rate']:.2f} gn={row['grad_norm']:.2f} "
                     f"tps={row['ticks_per_s']:.0f} t={row['step_s']:.1f}s",

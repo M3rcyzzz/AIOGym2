@@ -109,6 +109,21 @@ class AliveOnlyRLOOOutput:
 
 
 @dataclass(frozen=True)
+class DeferCounterfactualOutput:
+    """Outputs and diagnostics of `compute_defer_counterfactual_weights`."""
+
+    weights: torch.Tensor      # (U,) float32 restraint selection weight in [0, 1]
+    r_move: torch.Tensor       # (U,) float32 discounted operational return of det_move
+    r_defer: torch.Tensor      # (U,) float32 discounted operational return of det_defer
+    surv_move: torch.Tensor    # (U,) bool full-horizon survival of det_move
+    surv_defer: torch.Tensor   # (U,) bool full-horizon survival of det_defer
+    defer_wins: torch.Tensor   # (U,) bool units where defer strictly beat move
+    move_wins: torch.Tensor    # (U,) bool units where move strictly beat defer
+    trip_saves: torch.Tensor   # (U,) bool units where defer survived while move tripped
+    telemetry: dict[str, float]
+
+
+@dataclass(frozen=True)
 class AR1StepSample:
     """Outputs of one conditional AR(1) temporally-correlated exploration step."""
 
@@ -1245,14 +1260,249 @@ def compute_tail_augmented_rloo_advantages(
     )
 
 
+def _align_prefix_float_weight(
+    weight: Union[torch.Tensor, float, int],
+    target_shape: tuple[int, ...],
+    device: torch.device,
+    *,
+    name: str = "defer_unit_weight",
+) -> torch.Tensor:
+    """Broadcast a finite non-negative float weight matching `target_shape` or its leading prefix."""
+    w = (
+        weight.detach().to(device=device, dtype=torch.float32)
+        if isinstance(weight, torch.Tensor)
+        else torch.tensor(float(weight), device=device, dtype=torch.float32)
+    )
+    if w.numel() > 0 and not bool((torch.isfinite(w) & (w >= 0.0)).all().item()):
+        raise ValueError(f"{name} must be finite and >= 0 everywhere")
+    if w.ndim == 0 or w.ndim == len(target_shape):
+        try:
+            return torch.broadcast_to(w, target_shape)
+        except RuntimeError as exc:
+            raise ValueError(f"{name} shape {tuple(w.shape)} is not broadcastable to {target_shape}") from exc
+    if w.ndim < len(target_shape) and tuple(w.shape) == target_shape[: w.ndim]:
+        expanded_shape = tuple(w.shape) + (1,) * (len(target_shape) - w.ndim)
+        return torch.broadcast_to(w.reshape(expanded_shape), target_shape)
+    raise ValueError(f"{name} shape {tuple(w.shape)} does not match target shape {target_shape} or its prefix")
+
+
+# ==============================================================================
+# 6. Counterfactual Defer-vs-Move Supervision Selector (#591 #8264263777)
+# ==============================================================================
+def _clean_horizon_return_and_survival(
+    op_cost: torch.Tensor,
+    alive_pre: torch.Tensor,
+    tripped: torch.Tensor,
+    gamma: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute clean discounted operational return at `t=0` and full-horizon survival for `(U, T)` rollouts."""
+    dev = op_cost.device
+    u_dim, t_dim = op_cost.shape
+    alive_b = alive_pre.to(device=dev, dtype=torch.bool)
+    trip_b = tripped.to(device=dev, dtype=torch.bool)
+    trip_cum = trip_b.cumsum(dim=-1) > 0
+    prev_trip_cum = torch.cat(
+        (torch.zeros((u_dim, 1), device=dev, dtype=torch.bool), trip_cum[..., :-1]),
+        dim=-1,
+    )
+    alive_eff = alive_b & (~prev_trip_cum)
+    op_valid = alive_eff & (~trip_cum)
+    zero_f = torch.zeros((u_dim, t_dim), device=dev, dtype=torch.float32)
+    neg_op_clean = torch.where(
+        op_valid,
+        -op_cost.to(device=dev, dtype=torch.float32).nan_to_num(0.0, posinf=0.0, neginf=0.0),
+        zero_f,
+    )
+    r_seq = _discounted_sum_reverse(neg_op_clean, gamma)
+    r0 = torch.where(alive_eff[:, 0], r_seq[:, 0], torch.zeros((u_dim,), device=dev, dtype=torch.float32))
+    surv = op_valid.all(dim=-1)
+    return r0, surv
+
+
+def compute_defer_counterfactual_weights(
+    cost_move: torch.Tensor,
+    alive_move: torch.Tensor,
+    trip_move: torch.Tensor,
+    cost_defer: torch.Tensor,
+    alive_defer: torch.Tensor,
+    trip_defer: torch.Tensor,
+    gamma: float = 0.996,
+    defer_margin: float = 0.02,
+    defer_scale: float = 5.0,
+) -> DeferCounterfactualOutput:
+    """Compare deterministic `det_move` vs `det_defer` rollouts to select restraint supervision weights.
+
+    Given identical post-prefix starting states and exogenous disturbances over the full
+    `(T_bptt + T_tail)` response horizon (`(U, T)` tensors), computes exact discounted clean
+    operational returns `R_move`, `R_defer` (matching `CRN-RLOO v2`) and survival flags
+    `surv_move`, `surv_defer`.
+
+    Defer strictly wins on unit `u` iff:
+      1. `surv_defer & ~surv_move` (moving tripped while deferring survived) -> full weight `1.0`.
+      2. `(surv_defer & surv_move) & ((R_defer - R_move) > defer_margin * max(1.0, abs(R_defer)))`
+         -> smooth bounded weight `clamp((R_defer - R_move) / (defer_scale + 0.2 * abs(R_defer)), 0.0, 1.0)`.
+      3. Otherwise (moving matched/beat deferring, student was already near 0 so `R_defer == R_move`,
+         or deferring tripped) -> weight `0.0` (zero passivity collapse lock-in!).
+
+    Note:
+        These deterministic counterfactual branches are used EXCLUSIVELY to select restraint
+        experience (`compute_defer_restraint_loss`) and MUST NEVER be injected into PPO
+        importance-sampling `log_prob` / `ratio * adv` as stochastic samples.
+    """
+    if cost_move.ndim != 2:
+        raise ValueError(f"Expected cost_move shape (U, T), got {tuple(cost_move.shape)}")
+    expected = tuple(cost_move.shape)
+    for nm, tens in (
+        ("alive_move", alive_move),
+        ("trip_move", trip_move),
+        ("cost_defer", cost_defer),
+        ("alive_defer", alive_defer),
+        ("trip_defer", trip_defer),
+    ):
+        if tuple(tens.shape) != expected:
+            raise ValueError(f"Shape mismatch: {nm}={tuple(tens.shape)} vs cost_move={expected}")
+    g_val, dm, ds = float(gamma), float(defer_margin), float(defer_scale)
+    if not (math.isfinite(g_val) and 0.0 < g_val <= 1.0):
+        raise ValueError(f"gamma must be in (0, 1], got {gamma}")
+    if not (math.isfinite(dm) and dm >= 0.0):
+        raise ValueError(f"defer_margin must be finite and >= 0, got {defer_margin}")
+    if not (math.isfinite(ds) and ds > 0.0):
+        raise ValueError(f"defer_scale must be finite and > 0, got {defer_scale}")
+
+    u_dim, t_dim = expected
+    dev = cost_move.device
+    if u_dim == 0 or t_dim == 0:
+        zf = torch.zeros((u_dim,), device=dev, dtype=torch.float32)
+        zb = torch.zeros((u_dim,), device=dev, dtype=torch.bool)
+        return DeferCounterfactualOutput(
+            weights=zf,
+            r_move=zf,
+            r_defer=zf,
+            surv_move=zb,
+            surv_defer=zb,
+            defer_wins=zb,
+            move_wins=zb,
+            trip_saves=zb,
+            telemetry={
+                "defer_win_frac": 0.0,
+                "defer_move_win_frac": 0.0,
+                "defer_trip_save_frac": 0.0,
+                "defer_mean_net_gain": 0.0,
+                "defer_mean_weight": 0.0,
+            },
+        )
+
+    r_move, surv_move = _clean_horizon_return_and_survival(cost_move, alive_move, trip_move, g_val)
+    r_defer, surv_defer = _clean_horizon_return_and_survival(
+        cost_defer.to(device=dev), alive_defer.to(device=dev), trip_defer.to(device=dev), g_val
+    )
+
+    net_gain = r_defer - r_move
+    trip_save = surv_defer & (~surv_move)
+    both_surv = surv_defer & surv_move
+    defer_thresh = dm * r_defer.abs().clamp_min(1.0)
+    op_win = both_surv & (net_gain > defer_thresh)
+    w_op = (net_gain / (ds + 0.2 * r_defer.abs())).clamp(0.0, 1.0)
+    weights = torch.where(
+        trip_save,
+        torch.ones_like(net_gain),
+        torch.where(op_win, w_op, torch.zeros_like(net_gain)),
+    )
+
+    defer_wins = trip_save | op_win
+    move_thresh = dm * r_move.abs().clamp_min(1.0)
+    move_wins = (surv_move & (~surv_defer)) | (both_surv & ((r_move - r_defer) > move_thresh))
+
+    with torch.no_grad():
+        telemetry = {
+            "defer_win_frac": float(defer_wins.float().mean().item()),
+            "defer_move_win_frac": float(move_wins.float().mean().item()),
+            "defer_trip_save_frac": float(trip_save.float().mean().item()),
+            "defer_mean_net_gain": (
+                float(net_gain[both_surv].mean().item()) if bool(both_surv.any().item()) else 0.0
+            ),
+            "defer_mean_weight": float(weights.mean().item()),
+        }
+    return DeferCounterfactualOutput(
+        weights=weights,
+        r_move=r_move,
+        r_defer=r_defer,
+        surv_move=surv_move,
+        surv_defer=surv_defer,
+        defer_wins=defer_wins,
+        move_wins=move_wins,
+        trip_saves=trip_save,
+        telemetry=telemetry,
+    )
+
+
+def compute_defer_restraint_loss(
+    y_cur: torch.Tensor,
+    mv_mask: torch.Tensor,
+    alive_pre: torch.Tensor,
+    defer_unit_weight: Union[torch.Tensor, float],
+    defer_window_ticks: int,
+    *,
+    beta: float = 0.05,
+) -> torch.Tensor:
+    """Counterfactual-selected SmoothL1 restraint loss pulling `y_cur[..., :W, :] -> 0` over `[0, W)`.
+
+    Applied strictly over the intervention window `[0, W)` (`W = min(T, defer_window_ticks)`) on
+    valid active MVs (`mv_mask & alive_pre`), weighted by detached `defer_unit_weight` and
+    normalized cleanly by total valid active MVs over `[0, W)` so scale is independent of batch
+    size and MV count `M`. Produces exact `0.0` loss and `0.0` gradient wherever
+    `defer_unit_weight == 0` or `t >= W`.
+    """
+    if y_cur.ndim < 3:
+        raise ValueError(f"Expected y_cur shape (..., T, M) with ndim >= 3, got {tuple(y_cur.shape)}")
+    w_ticks = int(defer_window_ticks)
+    if w_ticks < 0:
+        raise ValueError(f"defer_window_ticks must be >= 0, got {defer_window_ticks}")
+    b_val = float(beta)
+    if not (math.isfinite(b_val) and b_val > 0.0):
+        raise ValueError(f"beta must be finite and > 0, got {beta}")
+
+    dev = y_cur.device
+    t_dim = int(y_cur.shape[-2])
+    w_len = min(t_dim, w_ticks)
+    if w_len == 0 or y_cur.numel() == 0:
+        return (y_cur.to(dtype=torch.float32) * 0.0).sum()
+
+    y_w = y_cur[..., :w_len, :].to(dtype=torch.float32)
+    shape_w = tuple(y_w.shape)
+
+    mv_in = mv_mask
+    if isinstance(mv_in, torch.Tensor) and mv_in.ndim == y_cur.ndim and int(mv_in.shape[-2]) == t_dim:
+        mv_in = mv_in[..., :w_len, :]
+    al_in = alive_pre
+    if isinstance(al_in, torch.Tensor) and al_in.ndim == y_cur.ndim - 1 and int(al_in.shape[-1]) == t_dim:
+        al_in = al_in[..., :w_len]
+
+    mv_b = _align_mv_feature_mask(mv_in, shape_w, dev, name="mv_mask")
+    al_b = _align_prefix_bool_mask(al_in, shape_w, dev, name="alive_pre")
+    valid = mv_b & al_b
+
+    w_u = _align_prefix_float_weight(defer_unit_weight, shape_w, dev, name="defer_unit_weight")
+    if (not bool(valid.any().item())) or (not bool((w_u > 0.0).any().item())):
+        return (y_cur.to(dtype=torch.float32) * 0.0).sum()
+
+    elem_loss = F.smooth_l1_loss(y_w, torch.zeros_like(y_w), beta=b_val, reduction="none")
+    w_eff = valid.float() * w_u
+    denom = valid.float().sum().clamp_min(1.0)
+    return (elem_loss * w_eff).sum() / denom
+
+
 __all__ = [
     "AR1StepSample",
     "AliveOnlyRLOOOutput",
     "CRNRLOOV2Config",
+    "DeferCounterfactualOutput",
     "ar1_conditional_gaussian_log_prob",
     "ar1_prev_innovations_from_sequence",
     "ar1_sequence_gaussian_log_prob",
     "compute_alive_only_crn_rloo_advantages",
+    "compute_defer_counterfactual_weights",
+    "compute_defer_restraint_loss",
     "compute_delta_box_anchor_loss",
     "compute_delta_box_anchor_loss_with_breakdown",
     "compute_log_std_anchor_loss",
