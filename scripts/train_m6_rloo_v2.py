@@ -111,8 +111,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--defer-cf-window",
         type=int,
-        default=32,
-        help="Number of intervention ticks W <= t_bptt where det_defer holds zero supervisory delta while inner PI / in-flight writes run normally (default 32)",
+        default=1,
+        help="Number of intervention ticks W <= t_bptt where det_defer holds zero supervisory delta while inner PI / in-flight writes run normally (default 1 = exact single-tick common decision point s_0; W > 1 evaluates restraint strictly on det_defer's own [0, W) trajectory)",
     )
     ap.add_argument(
         "--defer-cf-margin",

@@ -1452,6 +1452,11 @@ def compute_defer_restraint_loss(
     normalized cleanly by total valid active MVs over `[0, W)` so scale is independent of batch
     size and MV count `M`. Produces exact `0.0` loss and `0.0` gradient wherever
     `defer_unit_weight == 0` or `t >= W`.
+
+    State-alignment invariant:
+        `y_cur` MUST be evaluated on states matching the counterfactual defer branch — for `W == 1`,
+        the shared common decision state `s_0` at `t = 0`; for `W > 1`, `det_defer`'s own `[0, W)`
+        state trajectory (NEVER divergent stochastic exploration states `s_{g, t}` for `t >= 1`).
     """
     if y_cur.ndim < 3:
         raise ValueError(f"Expected y_cur shape (..., T, M) with ndim >= 3, got {tuple(y_cur.shape)}")

@@ -571,7 +571,7 @@ class RLOOV2TrainConfig:
     anchor_quiet_mult: float = 3.0
     anchor_quiet_thresh: float = 0.02
     defer_cf_weight: float = 0.0
-    defer_cf_window: int = 32
+    defer_cf_window: int = 1
     defer_cf_margin: float = 0.02
     defer_cf_scale: float = 5.0
     log_std_anchor_weight: float = 0.0
@@ -1969,14 +1969,16 @@ class RLOOV2Trainer:
         batch_compact_ms: bool,
         c_buck: int,
         m_buck: int,
-    ) -> tuple[DeferCounterfactualOutput, int]:
+    ) -> tuple[DeferCounterfactualOutput, int, Optional[dict[str, Any]]]:
         """Run one batched `2 * U` deterministic `det_move` vs `det_defer` rollout from post-prefix state `k0`.
 
         Rows `[0 : U]` execute the student deterministically for all `t_total = T_bptt + T_tail` ticks.
         Rows `[U : 2*U]` send zero supervisory delta during `[0, W)` (letting inner PI loops and
         in-flight writes evolve normally in HFlash while keeping the student's recurrent state synced
         with realized feedback), then hand control right back to the exact same deterministic student
-        for ticks `[W, t_total)`. Never mixed into PPO importance sampling!
+        for ticks `[W, t_total)`. When `W > 1`, also records `det_defer`'s own `[0, W)` observation
+        features and valid masks (`(U, W, ...)`) so restraint loss is NEVER applied to divergent
+        stochastic rollout states `s_{g, t}` (`t >= 1`). Never mixed into PPO importance sampling!
         """
         cfg, dev = self.cfg, self.device
         sim_dev = batch.device
@@ -2030,6 +2032,10 @@ class RLOOV2Trainer:
         defer_row_mask = torch.zeros((cf_b,), device=dev, dtype=torch.bool)
         defer_row_mask[u_base:] = True
         zero_y = torch.zeros((cf_b, M), device=dev, dtype=torch.float32)
+        record_defer = w_defer > 1
+        defer_obs_buf: dict[str, list[torch.Tensor]] = {k: [] for k in _SEQ_KEYS}
+        defer_act_l: list[torch.Tensor] = []
+        defer_alive_l: list[torch.Tensor] = []
 
         c_l: list[torch.Tensor] = []
         al_l: list[torch.Tensor] = []
@@ -2054,8 +2060,12 @@ class RLOOV2Trainer:
                 )
                 feats_7 = feats[:7]
                 obs_tr_cf = feats[7]
-            s_sign = feats_7[5]
+            mm_cf, s_sign = feats_7[4], feats_7[5]
             alive_t = (~(state_cf.fail | state_cf.tripped)).to(device=dev, dtype=torch.bool)
+            if record_defer and t_i < w_defer:
+                for k_nm, ft in zip(_SEQ_KEYS, feats_7):
+                    defer_obs_buf[k_nm].append(ft[u_base:].detach().clone())
+                defer_alive_l.append(alive_t[u_base:].detach().clone())
 
             if use_bucket:
                 assert cf_spec is not None
@@ -2098,15 +2108,18 @@ class RLOOV2Trainer:
 
             if use_fast_rollout:
                 assert packer_cf is not None
-                _, exec_t, du_req_box_t = self._compute_exec_and_du_req(
+                auth_t, exec_t, du_req_box_t = self._compute_exec_and_du_req(
                     y_exec_cf, s_sign, obs_t, alive_t, fp64=fp64
                 )
                 packer_cf.update_prev_action(exec_t, prev_du_req_box=du_req_box_t)
             else:
                 assert obs_tr_cf is not None
-                _, exec_t, obs_tr_cf = self._convert_y_to_exec_and_track(
+                auth_t, exec_t, obs_tr_cf = self._convert_y_to_exec_and_track(
                     y_exec_cf, s_sign, obs_t, alive_t, obs_tr_cf, fp64=fp64
                 )
+            if record_defer and t_i < w_defer:
+                act_m_def = auth_t[u_base:] & (mm_cf[u_base:] > 0.5) & alive_t[u_base:, None]
+                defer_act_l.append(act_m_def.detach().clone())
 
             state_cf, os_cf = hflash_step(
                 batch_cf,
@@ -2147,7 +2160,14 @@ class RLOOV2Trainer:
             defer_margin=float(cfg.defer_cf_margin),
             defer_scale=float(cfg.defer_cf_scale),
         )
-        return cf_out, int(cf_b * t_total)
+        defer_traj: Optional[dict[str, Any]] = None
+        if record_defer and len(defer_act_l) > 0:
+            defer_traj = {
+                "obs_features": {k: torch.stack(v, dim=1).detach().cpu() for k, v in defer_obs_buf.items()},
+                "act_mask": torch.stack(defer_act_l, dim=1).detach().cpu(),
+                "alive_pre": torch.stack(defer_alive_l, dim=1).detach().cpu(),
+            }
+        return cf_out, int(cf_b * t_total), defer_traj
 
     # ------------------------------------------------------------------
     # True CRN Rollout Engine (`_rollout_crn_group`)
@@ -2762,6 +2782,7 @@ class RLOOV2Trainer:
         # Opt-in deterministic counterfactual defer-vs-move comparison (#591 #8264263777).
         # Runs strictly in torch.no_grad() on cloned post-prefix (k0) state and NEVER touches PPO samples!
         defer_unit_weight_cpu: Optional[torch.Tensor] = None
+        defer_traj: Optional[dict[str, Any]] = None
         eff_defer_window = min(t_bptt, int(cfg.defer_cf_window))
         cf_sim_ticks = 0
         defer_telem: dict[str, float] = {
@@ -2772,7 +2793,7 @@ class RLOOV2Trainer:
             "defer_mean_weight": 0.0,
         }
         if float(cfg.defer_cf_weight) > 0.0:
-            cf_out, cf_sim_ticks = self._rollout_defer_counterfactual(
+            cf_out, cf_sim_ticks, defer_traj = self._rollout_defer_counterfactual(
                 batch,
                 state,
                 k0=k0,
@@ -2792,6 +2813,10 @@ class RLOOV2Trainer:
             )
             defer_unit_weight_cpu = cf_out.weights.detach().cpu()
             defer_telem = dict(cf_out.telemetry)
+
+        defer_obs_features_cpu = defer_traj["obs_features"] if defer_traj is not None else None
+        defer_act_mask_cpu = defer_traj["act_mask"] if defer_traj is not None else None
+        defer_alive_pre_cpu = defer_traj["alive_pre"] if defer_traj is not None else None
 
         if use_fast_rollout:
             assert seg1_fb is not None
@@ -2828,6 +2853,9 @@ class RLOOV2Trainer:
                 "outer_pi_mask": outer_pi_bm.detach().cpu(),
                 "defer_unit_weight": defer_unit_weight_cpu,
                 "defer_cf_window": int(eff_defer_window),
+                "defer_obs_features": defer_obs_features_cpu,
+                "defer_act_mask": defer_act_mask_cpu,
+                "defer_alive_pre": defer_alive_pre_cpu,
                 "adv": adv_ugt.reshape(bg, t_bptt).detach().cpu(),
                 "r_op": r_op_ugt.reshape(bg, t_bptt).detach().cpu(),
                 "r_surv": rloo_out.r_surv.reshape(bg, t_bptt).detach().cpu(),
@@ -2861,6 +2889,9 @@ class RLOOV2Trainer:
                 "outer_pi_mask": outer_pi_bm.detach().cpu(),
                 "defer_unit_weight": defer_unit_weight_cpu,
                 "defer_cf_window": int(eff_defer_window),
+                "defer_obs_features": defer_obs_features_cpu,
+                "defer_act_mask": defer_act_mask_cpu,
+                "defer_alive_pre": defer_alive_pre_cpu,
                 "adv": adv_ugt.reshape(bg, t_bptt).detach().cpu(),
                 "r_op": r_op_ugt.reshape(bg, t_bptt).detach().cpu(),
                 "r_surv": rloo_out.r_surv.reshape(bg, t_bptt).detach().cpu(),
@@ -3083,9 +3114,12 @@ class RLOOV2Trainer:
             C = int(obs_feats["cv_feat"].shape[2])
             M = int(obs_feats["mv_feat"].shape[2])
 
+            defer_obs_feats_raw = rollout.get("defer_obs_features")
             dual_any = bool((obs_feats["dual_mv"] > 0.5).any().item())
             if prefix is not None and k0 > 0:
                 dual_any = dual_any or bool((prefix["dual_mv"] > 0.5).any().item())
+            if defer_obs_feats_raw is not None:
+                dual_any = dual_any or bool((defer_obs_feats_raw["dual_mv"] > 0.5).any().item())
             use_compact = bool(cfg.use_compact_ms) and self._supports_compact_ms_seq and (not dual_any)
             all_compact = all_compact and use_compact
             c_eff, m_eff = (
@@ -3116,23 +3150,56 @@ class RLOOV2Trainer:
             has_vmv = float(total_vmv.item()) > 0.5
             vmv_denom = total_vmv.clamp_min(1.0).to(dev)
 
-            duw_u = rollout.get("defer_unit_weight")
-            if defer_cf_w > 0.0 and duw_u is not None:
-                defer_win = min(T, int(rollout.get("defer_cf_window", cfg.defer_cf_window)))
-                duw_bg: Optional[torch.Tensor] = duw_u.to(dtype=torch.float32).reshape(u_base).repeat_interleave(G)
-                valid_mv_w_all = act_all[:, :defer_win] & al_all[:, :defer_win, None]
-                total_vmv_w = valid_mv_w_all.float().sum()
-                has_vmv_w = (
-                    defer_win > 0
-                    and float(total_vmv_w.item()) > 0.5
-                    and bool((duw_bg > 0.0).any().item())
-                )
-                vmv_w_denom: Optional[torch.Tensor] = total_vmv_w.clamp_min(1.0).to(dev)
-            else:
-                defer_win = 0
-                duw_bg = None
-                has_vmv_w = False
-                vmv_w_denom = None
+            duw_u_raw = rollout.get("defer_unit_weight")
+            defer_win = 0
+            defer_use_traj = False
+            duw_u: Optional[torch.Tensor] = None
+            duw_bg: Optional[torch.Tensor] = None
+            defer_obs_feats: Optional[Mapping[str, torch.Tensor]] = None
+            defer_act_all: Optional[torch.Tensor] = None
+            defer_al_all: Optional[torch.Tensor] = None
+            defer_active_u: Optional[torch.Tensor] = None
+            has_vmv_w = False
+            vmv_w_denom: Optional[torch.Tensor] = None
+            if defer_cf_w > 0.0 and duw_u_raw is not None:
+                duw_u_cand = duw_u_raw.detach().to(device="cpu", dtype=torch.float32).reshape(u_base)
+                defer_win_cand = min(T, int(rollout.get("defer_cf_window", cfg.defer_cf_window)))
+                if defer_win_cand > 0 and bool((duw_u_cand > 0.0).any().item()):
+                    duw_u = duw_u_cand
+                    if defer_win_cand == 1:
+                        # Exact single-tick common decision point s_0: all G siblings share bit-identical
+                        # s_0 at t=0, so slicing y_cur[:, :1] needs ZERO extra forward pass and NEVER
+                        # touches any divergent stochastic state s_{g, t} (t >= 1).
+                        defer_win = 1
+                        defer_use_traj = False
+                        duw_bg = duw_u.repeat_interleave(G)
+                        valid_mv_w_all = act_all[:, :1] & al_all[:, :1, None]
+                        total_vmv_w = valid_mv_w_all.float().sum()
+                        has_vmv_w = float(total_vmv_w.item()) > 0.5
+                        vmv_w_denom = total_vmv_w.clamp_min(1.0).to(dev)
+                    else:
+                        # W > 1: NEVER apply restraint loss to divergent stochastic states s_{g, t} (t >= 1).
+                        # Evaluate strictly on det_defer's own recorded [0, W) trajectory for active units only.
+                        defer_obs_feats = defer_obs_feats_raw
+                        defer_act_all = rollout.get("defer_act_mask")
+                        defer_al_all = rollout.get("defer_alive_pre")
+                        if defer_obs_feats is None or defer_act_all is None or defer_al_all is None:
+                            raise ValueError(
+                                f"defer_cf_window={defer_win_cand} > 1 requires det_defer's recorded [0, W) "
+                                "trajectory ('defer_obs_features', 'defer_act_mask', 'defer_alive_pre') to "
+                                "prevent off-state supervision on divergent stochastic rollout states."
+                            )
+                        defer_win = min(defer_win_cand, int(defer_obs_feats["cv_feat"].shape[1]))
+                        defer_use_traj = True
+                        defer_active_u = torch.nonzero(duw_u > 0.0, as_tuple=False).reshape(-1)
+                        valid_mv_w_all = defer_act_all[:, :defer_win] & defer_al_all[:, :defer_win, None]
+                        total_vmv_w = valid_mv_w_all.float().sum()
+                        has_vmv_w = (
+                            defer_win > 0
+                            and float(total_vmv_w.item()) > 0.5
+                            and int(defer_active_u.numel()) > 0
+                        )
+                        vmv_w_denom = total_vmv_w.clamp_min(1.0).to(dev)
 
             with torch.no_grad():
                 anc_st = self._build_prefix_state(
@@ -3183,7 +3250,13 @@ class RLOOV2Trainer:
                     "has_vmv": has_vmv,
                     "vmv_denom": vmv_denom,
                     "defer_win": defer_win,
+                    "defer_use_traj": defer_use_traj,
+                    "duw_u": duw_u,
                     "duw_bg": duw_bg,
+                    "defer_obs_feats": defer_obs_feats,
+                    "defer_act_all": defer_act_all,
+                    "defer_al_all": defer_al_all,
+                    "defer_active_u": defer_active_u,
                     "has_vmv_w": has_vmv_w,
                     "vmv_w_denom": vmv_w_denom,
                     "y_anc_all": y_anc_all,
@@ -3220,11 +3293,19 @@ class RLOOV2Trainer:
                     pr["quiet_mask_all"],
                 )
                 has_vs, vs_denom, has_vmv, vmv_denom = pr["has_vs"], pr["vs_denom"], pr["has_vmv"], pr["vmv_denom"]
-                defer_win, duw_bg, has_vmv_w, vmv_w_denom = (
+                defer_win, defer_use_traj, duw_u, duw_bg, has_vmv_w, vmv_w_denom = (
                     pr["defer_win"],
+                    pr["defer_use_traj"],
+                    pr["duw_u"],
                     pr["duw_bg"],
                     pr["has_vmv_w"],
                     pr["vmv_w_denom"],
+                )
+                defer_obs_feats, defer_act_all, defer_al_all, defer_active_u = (
+                    pr["defer_obs_feats"],
+                    pr["defer_act_all"],
+                    pr["defer_al_all"],
+                    pr["defer_active_u"],
                 )
                 y_anc_all, sig_anc_all = pr["y_anc_all"], pr["sig_anc_all"]
 
@@ -3348,12 +3429,18 @@ class RLOOV2Trainer:
                         l_sanc = torch.zeros((), device=dev, dtype=torch.float32)
                         l_ent = torch.zeros((), device=dev, dtype=torch.float32)
 
-                    if has_vmv_w and duw_bg is not None and vmv_w_denom is not None and defer_win > 0:
-                        mb_vmv_w = (act_m[:, :defer_win] & al[:, :defer_win, None]).float().sum()
+                    if (
+                        has_vmv_w
+                        and (not defer_use_traj)
+                        and defer_win == 1
+                        and duw_bg is not None
+                        and vmv_w_denom is not None
+                    ):
+                        mb_vmv_w = (act_m[:, :1] & al[:, :1, None]).float().sum()
                         if float(mb_vmv_w.item()) > 0.5:
                             duw_sl = duw_bg[sl].to(dev, non_blocking=True)
                             l_defer = compute_defer_restraint_loss(
-                                y_cur, act_m, al, duw_sl, defer_win, beta=0.05
+                                y_cur, act_m, al, duw_sl, 1, beta=0.05
                             ) * (mb_vmv_w / vmv_w_denom)
                         else:
                             l_defer = (y_cur * 0.0).sum()
@@ -3380,6 +3467,63 @@ class RLOOV2Trainer:
 
                 if aborted_ep:
                     break
+
+                if (
+                    has_vmv_w
+                    and defer_use_traj
+                    and defer_win > 1
+                    and duw_u is not None
+                    and defer_obs_feats is not None
+                    and defer_act_all is not None
+                    and defer_al_all is not None
+                    and defer_active_u is not None
+                    and vmv_w_denom is not None
+                ):
+                    n_act = int(defer_active_u.numel())
+                    mb_def = max(1, min(n_act, mb))
+                    for d0 in range(0, n_act, mb_def):
+                        d1 = min(n_act, d0 + mb_def)
+                        u_idx_cpu = defer_active_u[d0:d1]
+                        d_act = defer_act_all.index_select(0, u_idx_cpu.to(defer_act_all.device))[:, :defer_win].to(
+                            dev, non_blocking=True
+                        )
+                        d_al = defer_al_all.index_select(0, u_idx_cpu.to(defer_al_all.device))[:, :defer_win].to(
+                            dev, non_blocking=True
+                        )
+                        mb_vmv_w = (d_act & d_al[:, :, None]).float().sum()
+                        if float(mb_vmv_w.item()) <= 0.5:
+                            continue
+                        st_d = (
+                            _select_policy_state(st_k0, u_idx_cpu.to(dev) * G)
+                            if st_k0 is not None
+                            else None
+                        )
+                        din = tuple(
+                            defer_obs_feats[k].index_select(0, u_idx_cpu.to(defer_obs_feats[k].device))[
+                                :, :defer_win
+                            ].to(dev, non_blocking=True)
+                            for k in _SEQ_KEYS
+                        )
+                        d_w = duw_u.index_select(0, u_idx_cpu).to(dev, non_blocking=True)
+                        with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
+                            out_d = self._forward_seq_bucketed(
+                                self.model,
+                                *din,
+                                state=st_d,
+                                grad_ckpt=use_gc,
+                                compact_ms=use_compact,
+                                use_batch_buckets=use_b_buck,
+                            )
+                        y_def = out_d["a_can"].float()
+                        l_def_mb = compute_defer_restraint_loss(
+                            y_def, d_act, d_al, d_w, defer_win, beta=0.05
+                        ) * (mb_vmv_w / vmv_w_denom)
+                        loss_d = defer_cf_w * l_def_mb
+                        if loss_d.requires_grad:
+                            (loss_d * scale if k_acc > 1 else loss_d).backward()
+                            any_g = True
+                        ep_defer += float(l_def_mb.detach().item()) * scale
+                        ep_tot += float(loss_d.detach().item()) * scale
 
             if aborted_ep:
                 self.optimizer.zero_grad(set_to_none=True)
