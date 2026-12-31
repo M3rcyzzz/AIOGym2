@@ -224,6 +224,8 @@ class M6TrainConfig:
     phase1_best_of_3: bool = False
     phase1_best_of_3_ora_margin: float = 0.02
     phase1_best_of_3_damping: float = 0.85
+    phase1_frozen_ref_ckpt: Optional[str] = None
+    phase1_frozen_ref_prob: float = 0.0
     handover_curriculum: bool = False
     handover_prior_mix: Optional[dict[str, float]] = None
     handover_continuous_scale_prob: float = 0.35
@@ -383,6 +385,12 @@ class M6TrainConfig:
         if not (math.isfinite(_b3_d) and 0.0 < _b3_d <= 1.0):
             raise ValueError(f"phase1_best_of_3_damping must be finite in (0.0, 1.0], got {self.phase1_best_of_3_damping}")
         self.phase1_best_of_3_damping = _b3_d
+        _fref_p = float(self.phase1_frozen_ref_prob)
+        if not (math.isfinite(_fref_p) and 0.0 <= _fref_p <= 1.0):
+            raise ValueError(f"phase1_frozen_ref_prob must be finite in [0.0, 1.0], got {self.phase1_frozen_ref_prob}")
+        self.phase1_frozen_ref_prob = _fref_p
+        if _fref_p > 0.0 and not (self.phase1_frozen_ref_ckpt and str(self.phase1_frozen_ref_ckpt).strip()):
+            raise ValueError("phase1_frozen_ref_prob > 0 requires non-empty phase1_frozen_ref_ckpt")
         self.handover_curriculum = bool(self.handover_curriculum)
         if self.handover_prior_mix is not None:
             self.handover_prior_mix = parse_handover_prior_mix(self.handover_prior_mix)
@@ -1735,6 +1743,7 @@ class M6Trainer:
             else None
         )
         self.phase1_teacher_net: Optional[nn.Module] = None
+        self.phase1_frozen_ref_net: Optional[M6Policy] = None
         self.rma_align_head: Optional[M6LatentAlignHead] = None
         self.priv_critic: Optional[M6PrivilegedCritic] = None
         self.critic_optimizer: Optional[torch.optim.Optimizer] = None
@@ -1763,6 +1772,20 @@ class M6Trainer:
                 self.rma_align_head = M6LatentAlignHead(
                     self.m6_cfg.d_ch, self.m6_cfg.d_edge, t_priv.cfg.d_z, t_priv.cfg.d_z_edge
                 ).to(self.device)
+        if self.phase == "phase1" and cfg.phase1_frozen_ref_ckpt and str(cfg.phase1_frozen_ref_ckpt).strip():
+            fref_path = Path(str(cfg.phase1_frozen_ref_ckpt)).expanduser()
+            if not fref_path.is_file():
+                raise FileNotFoundError(f"phase1_frozen_ref_ckpt not found: {fref_path}")
+            fref_net, _ = load_deploy_checkpoint(fref_path, device=self.device)
+            if (
+                fref_net.cfg.obs_version != self.m6_cfg.obs_version
+                or fref_net.cfg.action_space != self.m6_cfg.action_space
+            ):
+                raise ValueError(
+                    f"phase1_frozen_ref_ckpt contract mismatch: ref=({fref_net.cfg.obs_version}, {fref_net.cfg.action_space}) "
+                    f"vs student=({self.m6_cfg.obs_version}, {self.m6_cfg.action_space})"
+                )
+            self.phase1_frozen_ref_net = fref_net.eval().requires_grad_(False)
         if bool(cfg.compile_model):
             self._compile_trainer_modules()
         self.anchor_policy: Optional[M6Policy] = None
@@ -1957,6 +1980,7 @@ class M6Trainer:
         else:
             self.aux_heads = None
         self.phase1_teacher_net = None
+        self.phase1_frozen_ref_net = None
         self._m2_rollout_stepper = None
         self._invalidate_rollout_steppers()
         self.rma_align_head = None
@@ -2291,7 +2315,13 @@ class M6Trainer:
         fp64 = dev.type == "cpu"
         use_hc = gen_prior_mask is not None
         obs_unpaired = (not use_hc) and (eff_prior_mode == "none")
-        use_omni = cfg.phase1_teacher == "omniplan"
+        use_omni_cfg = cfg.phase1_teacher == "omniplan"
+        step_use_fref = (
+            (self.phase1_frozen_ref_net is not None)
+            and (float(cfg.phase1_frozen_ref_prob) > 0.0)
+            and (_u64_float(_mix_hash(int(cfg.seed), int(step_idx), "m6_b3_fref_v1")) < float(cfg.phase1_frozen_ref_prob))
+        )
+        use_omni = use_omni_cfg and (not step_use_fref)
         need_aux = (self.aux_heads is not None) and (float(cfg.aux_coef) > 0.0)
         wcl_aux = bool(cfg.wired_closed_loop_aux)
         obs_v, act_s = self.m6_cfg.obs_version, self.m6_cfg.action_space
@@ -2315,15 +2345,19 @@ class M6Trainer:
             stu_stepper = self._get_policy_rollout_stepper()
             stu_stepper.reset_episode()
             pol_for_rollout: Any = stu_stepper.as_policy_proxy()
-            if not use_omni:
+            if step_use_fref:
+                ema_for_rollout = self.phase1_frozen_ref_net
+            elif not use_omni:
                 ema_stepper = self._get_ema_rollout_stepper()
                 ema_stepper.reset_episode()
-                ema_for_rollout: Any = ema_stepper.as_policy_proxy()
+                ema_for_rollout = ema_stepper.as_policy_proxy()
             else:
                 ema_for_rollout = None
         else:
             pol_for_rollout = self.policy
-            ema_for_rollout = None if use_omni else self.ema_policy
+            ema_for_rollout = (
+                self.phase1_frozen_ref_net if step_use_fref else (None if use_omni else self.ema_policy)
+            )
 
         teacher_ctl: Optional[AIOM2Controller] = None
         t_net_seq: Any = self.phase1_teacher_net
@@ -2359,6 +2393,7 @@ class M6Trainer:
                 teacher_ctl=teacher_ctl,
                 teacher_net=t_net_seq,
                 ema_policy=ema_for_rollout,
+                branch1_is_public_ref=step_use_fref,
                 gen_prior_mask=gen_prior_mask,
                 gauge_orig=gauge_orig,
                 guard_mode=cfg.guard_mode,
@@ -2389,6 +2424,7 @@ class M6Trainer:
                 "trip_rate": float(fast_tel["b3_trip_stu"]),
                 "tbh": float("nan"),
                 "t_env_s": float(t_env_s),
+                "b3_branch1_fref": int(step_use_fref),
                 **fast_tel,
             }
 
@@ -2943,7 +2979,13 @@ class M6Trainer:
         use_hc = gen_prior_mask is not None
         obs_unpaired = (not use_hc) and (eff_prior_mode == "none")
 
-        use_omni = cfg.phase1_teacher == "omniplan"
+        use_omni_cfg = cfg.phase1_teacher == "omniplan"
+        step_use_fref = (
+            (self.phase1_frozen_ref_net is not None)
+            and (float(cfg.phase1_frozen_ref_prob) > 0.0)
+            and (_u64_float(_mix_hash(int(cfg.seed), int(step_idx), "m6_b3_fref_v1")) < float(cfg.phase1_frozen_ref_prob))
+        )
+        use_omni = use_omni_cfg and (not step_use_fref)
         need_aux = (self.aux_heads is not None) and (float(cfg.aux_coef) > 0.0)
         obs0 = hflash_observe(batch, state, 0, units="normalized", unpaired=obs_unpaired)
         mm_orig = (obs0["mv_mask"].to(dev) > 0.5)
@@ -6183,7 +6225,7 @@ class M6Trainer:
                             "b3_op_stu", "b3_op_omni", "b3_op_ora",
                             "b3_trip_stu", "b3_trip_omni", "b3_trip_ora",
                             "b3_mean_regret", "b3_mean_unit_w", "b3_b_out",
-                            "b3_b_comp", "b3_k_ora", "b3_row_savings_frac",
+                            "b3_b_comp", "b3_k_ora", "b3_row_savings_frac", "b3_branch1_fref",
                         ):
                             if _bk in cs:
                                 row[_bk] = cs[_bk]
@@ -6226,7 +6268,9 @@ class M6Trainer:
                     b3_s = (
                         f" b3(sw={cs['b3_stu_win']:.2f}/ow={cs['b3_omni_win']:.2f}/cw={cs['b3_ora_win']:.2f} "
                         f"elig={cs['b3_ora_eligible_frac']:.2f} qb={cs['b3_quiet_ora_blocked']} bb={cs['b3_blind_ora_blocked']} "
-                        f"w={cs['b3_mean_unit_w']:.2f} b={cs['b3_b_out']})"
+                        f"w={cs['b3_mean_unit_w']:.2f} b={cs['b3_b_out']}"
+                        + (" fref=1" if int(cs.get("b3_branch1_fref", 0)) else "")
+                        + ")"
                         if cs.get("b3_b_out") is not None
                         else ""
                     )

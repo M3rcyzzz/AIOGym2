@@ -88,6 +88,7 @@ from aio.m6.model import (
     M6State,
     _align_mv_leading,
     _obs_for_mv_slew,
+    box_v2_to_slew_action,
     box_v2_to_y,
     extract_m6_step_features,
     resolve_mv_box_span,
@@ -2579,6 +2580,7 @@ def run_fast_best_of_3_rollout(
     teacher_ctl: Optional[AIOM2Controller] = None,
     teacher_net: Optional[Any] = None,
     ema_policy: Optional[M6Policy] = None,
+    branch1_is_public_ref: bool = False,
     gen_prior_mask: Optional[PriorDisclosureMask] = None,
     gauge_orig: Optional[GaugeAugBatch] = None,
     guard_mode: str = "fixed",
@@ -2819,6 +2821,8 @@ def run_fast_best_of_3_rollout(
                     )
                 else:
                     auth_o, a_omni = auth_o_g, a_e_g
+            if branch1_is_public_ref:
+                stu_clip_l.append({ck: obs_s_raw[ck] for ck in _CLIP_OBS_KEYS if obs_s_raw.get(ck) is not None})
         a_omni_can = (a_omni * s_sign[comp.omni_slice] * mm[comp.omni_slice]).clamp(-1.0, 1.0)
 
         # Branch 2: Compacted `K`-unit Damped-WCL-Oracle (0 calls when K == 0 or all tripped!)
@@ -2935,7 +2939,7 @@ def run_fast_best_of_3_rollout(
         w_max=w_max,
         self_anchor=self_anchor,
         dagger_mult=dagger_mult,
-        use_omni=use_omni,
+        use_omni=(use_omni or branch1_is_public_ref),
     )
     b3_sel = b3_out.selection
 
@@ -3009,9 +3013,62 @@ def run_fast_best_of_3_rollout(
         am_dag = auth_d_f.reshape(k_dag, int(t_ctrl), M) & (mm_dag > 0.5) & alive_all_c.index_select(0, dag_u_idx)[:, :, None]
         ora_all_c[dag_u_idx] = ora_dag_g
         act_mask_c[dag_u_idx] = am_dag
+    elif branch1_is_public_ref and k_dag > 0 and ema_policy is not None and int(t_ctrl) > 0:
+        dag_u_idx = b3_out.keep_units[b3_sel.is_stu_dagger]
+        mb_t = 8 if C >= 40 else (16 if C >= 20 else 32)
+        f_dag = tuple(
+            torch.stack([t[comp.stu_slice] for t in seq_buf[k]], dim=1).index_select(0, dag_u_idx)
+            for k in _SEQ_KEYS
+        )
+        act_chunks_d: list[torch.Tensor] = []
+        for b0 in range(0, k_dag, mb_t):
+            b1 = min(k_dag, b0 + mb_t)
+            f_mb = tuple(x[b0:b1] for x in f_dag)
+            with torch.amp.autocast(ac_type, dtype=torch.bfloat16, enabled=use_bf16):
+                out_d = ema_policy.forward_seq(*f_mb, compact_ms=compact_ms)
+            if is_box_v2:
+                act_chunks_d.append(
+                    out_d["delta_box_pub"][:, int(pre_steps):].float().nan_to_num(0.0, 0.0, 0.0).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
+                )
+            else:
+                act_chunks_d.append(
+                    out_d["a_pub"][:, int(pre_steps):].float().nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
+                )
+        clip_flat = {
+            k: torch.stack([d[k].index_select(0, dag_u_idx.to(d[k].device)) for d in stu_clip_l], dim=1).reshape(k_dag * int(t_ctrl), M)
+            for k in stu_clip_l[0]
+        }
+        ss_dag = f_dag[5][:, int(pre_steps):]
+        mm_dag = mm_ctrl_c[comp.stu_slice].index_select(0, dag_u_idx)
+        if is_box_v2:
+            db_dag_flat = torch.cat(act_chunks_d, dim=0).reshape(k_dag * int(t_ctrl), M)
+            a_dag_sim = box_v2_to_slew_action(
+                db_dag_flat, clip_flat, use_nominal_slew=m6_cfg.use_nominal_slew, device=dev
+            )
+            auth_d_f, pub_d_f = compute_public_write_auth_and_clip(
+                clip_flat, a_dag_sim, device=dev, unbatched=False, use_fp64=fp64
+            )
+            ora_dag_can = (pub_d_f.reshape(k_dag, int(t_ctrl), M) * ss_dag * mm_dag).clamp(-1.0, 1.0)
+            d_box_dag = slew_action_to_box_v2(
+                ora_dag_can.reshape(k_dag * int(t_ctrl), M), clip_flat,
+                use_nominal_slew=m6_cfg.use_nominal_slew, device=dev, dtype=torch.float32,
+            ).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
+            ora_dag_g = box_v2_to_y(d_box_dag).reshape(k_dag, int(t_ctrl), M)
+        else:
+            a_dag_raw = torch.cat(act_chunks_d, dim=0)
+            g_dag = gauge_orig.select_units(dag_u_idx) if gauge_orig is not None else None
+            a_dag_sim = gauge_action_to_sim(a_dag_raw, g_dag) if g_dag is not None else a_dag_raw
+            auth_d_f, pub_d_f = compute_public_write_auth_and_clip(
+                clip_flat, a_dag_sim.reshape(k_dag * int(t_ctrl), M), device=dev, unbatched=False, use_fp64=fp64
+            )
+            ora_dag_can = (pub_d_f.reshape(k_dag, int(t_ctrl), M) * ss_dag * mm_dag).clamp(-1.0, 1.0)
+            ora_dag_g = sim_action_to_gauge(ora_dag_can, g_dag) if g_dag is not None else ora_dag_can
+        am_dag = auth_d_f.reshape(k_dag, int(t_ctrl), M) & (mm_dag > 0.5) & alive_all_c.index_select(0, dag_u_idx)[:, :, None]
+        ora_all_c[dag_u_idx] = ora_dag_g
+        act_mask_c[dag_u_idx] = am_dag
 
     dir_known_c = torch.ones((B_comp, M), device=dev, dtype=torch.bool)
-    if not use_omni:
+    if not (use_omni or branch1_is_public_ref):
         dir_known_c[comp.stu_slice] = art3_ora_bm
         dir_known_c[comp.omni_slice] = art3_ora_bm
     if comp.has_oracle:
