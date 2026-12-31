@@ -151,6 +151,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Probability in [0, 1] per Best-of-3 step of assigning Branch 1 to --phase1-frozen-ref-ckpt instead of OmniPlan",
     )
     ap.add_argument(
+        "--phase1-b3-balanced", action=argparse.BooleanOptionalAction, default=False,
+        help="Eliminate squared unit_w x regret_score domain starvation in Best-of-3/dual updates (uniform ring sampling + unit_w-normalized am_denom)",
+    )
+    ap.add_argument(
         "--handover-curriculum", action=argparse.BooleanOptionalAction, default=False,
         help="Enable M.6.3 generalized 5-mode independent partial-prior & continuous-scale (N=2..48) handover curriculum",
     )
@@ -322,6 +326,7 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         phase1_best_of_3_damping=float(args.phase1_best_of_3_damping),
         phase1_frozen_ref_ckpt=args.phase1_frozen_ref_ckpt,
         phase1_frozen_ref_prob=float(args.phase1_frozen_ref_prob),
+        phase1_b3_balanced=bool(args.phase1_b3_balanced),
         handover_curriculum=bool(args.handover_curriculum),
         handover_prior_mix=(
             parse_handover_prior_mix(args.handover_prior_mix)
