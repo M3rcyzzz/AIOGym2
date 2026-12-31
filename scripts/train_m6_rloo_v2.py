@@ -128,6 +128,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--log-std-anchor-weight", type=float, default=0.0)
     ap.add_argument("--surv-weight", type=float, default=4.0)
+    ap.add_argument(
+        "--surv-std-floor",
+        type=float,
+        default=0.0,
+        help="Optional return-scale floor applied to adv_surv LOO standardization to damp tiny all-tripped survival spread (default 0.0=legacy parity; recommended 0.15)",
+    )
     ap.add_argument("--op-std-floor", type=float, default=0.5)
     ap.add_argument(
         "--quiet-op-std-floor",
@@ -192,8 +198,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--sampling-profile",
         type=str,
         default="legacy",
-        choices=("legacy", "balanced", "mainline"),
-        help="Ticket domain/prior balance: 'legacy' (default 100%% parity), 'balanced', or 'mainline' (4-slot stratified multi-domain cycle for grad_accum=4)",
+        choices=("legacy", "balanced", "mainline", "mainline_v2"),
+        help="Ticket domain/prior balance: 'legacy' (default 100%% parity), 'balanced', 'mainline' (4-slot stratified cycle for grad_accum=4), or 'mainline_v2' (S11 causal-stability 4-slot deck excluding safety_trip_unstable with boosted long_delay_rhp & mechanistic safety coverage)",
+    )
+    ap.add_argument(
+        "--exclude-unstable-trip",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Filter 'safety_trip_unstable' out of linear family sampling decks across all profiles (default False; always excluded in --sampling-profile mainline_v2)",
     )
     ap.add_argument(
         "--mainline-quiet-prob",
@@ -255,6 +267,7 @@ def build_config_from_args(args: argparse.Namespace) -> RLOOV2TrainConfig:
         defer_cf_scale=float(args.defer_cf_scale),
         log_std_anchor_weight=float(args.log_std_anchor_weight),
         surv_weight=float(args.surv_weight),
+        surv_std_floor=float(args.surv_std_floor),
         op_std_floor=float(args.op_std_floor),
         quiet_op_std_floor=(None if args.quiet_op_std_floor is None else float(args.quiet_op_std_floor)),
         adv_clip=float(args.adv_clip),
@@ -292,6 +305,7 @@ def build_config_from_args(args: argparse.Namespace) -> RLOOV2TrainConfig:
         use_mother_graph=bool(args.use_mother_graph),
         include_siso=bool(args.include_siso),
         sampling_profile=str(args.sampling_profile),  # type: ignore[arg-type]
+        exclude_unstable_trip=bool(args.exclude_unstable_trip),
         mainline_quiet_prob=(None if args.mainline_quiet_prob is None else float(args.mainline_quiet_prob)),
         guard_mode=str(args.guard_mode),  # type: ignore[arg-type]
         optimizer=str(args.optimizer),  # type: ignore[arg-type]
