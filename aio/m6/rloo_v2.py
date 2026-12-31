@@ -49,6 +49,7 @@ class CRNRLOOV2Config:
     rho: float = 0.88
     std_min: float = 0.08
     std_max: float = 0.16
+    dual_mv_sigma_floor: float = 0.0
     max_explore_mvs: int = 4
     survival_weight: float = 1.5
     survival_clip: float = 4.0
@@ -70,6 +71,10 @@ class CRNRLOOV2Config:
             raise ValueError(f"rho must be in [0, 1), got {self.rho}")
         if not (math.isfinite(self.std_min) and math.isfinite(self.std_max) and 0.0 < self.std_min <= self.std_max):
             raise ValueError(f"Expected 0 < std_min <= std_max, got ({self.std_min}, {self.std_max})")
+        if not (math.isfinite(self.dual_mv_sigma_floor) and 0.0 <= float(self.dual_mv_sigma_floor) <= 0.5):
+            raise ValueError(
+                f"dual_mv_sigma_floor must be finite and in [0.0, 0.5], got {self.dual_mv_sigma_floor}"
+            )
         if int(self.max_explore_mvs) < 1:
             raise ValueError(f"max_explore_mvs must be >= 1, got {self.max_explore_mvs}")
         if not (math.isfinite(self.survival_weight) and self.survival_weight >= 0.0):
@@ -152,17 +157,72 @@ def resolve_rloo_v2_std(
     return s_lo + (s_hi - s_lo) * torch.sigmoid(log_std.float() - float(LOG_STD_INIT_BIAS))
 
 
+def apply_dual_mv_sigma_floor(
+    sigma_base: torch.Tensor,
+    *,
+    dual_mv: torch.Tensor,
+    mv_mask: torch.Tensor,
+    quiet_mask: Optional[torch.Tensor] = None,
+    dual_mv_sigma_floor: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply an opt-in exploration-std floor strictly on active, non-quiet, sign-unknown (`dual_mv`) MVs.
+
+    Uses only public-obs `dual_mv` (`gain_sign == 0` on active MVs), `mv_mask > 0.5`, and
+    `~quiet_mask`. When `dual_mv_sigma_floor == 0.0`, returns `sigma_base` untouched with zero
+    overhead for bit-exact legacy parity.
+
+    Returns:
+        `(sigma_eff, dual_boost_mask)` where `dual_boost_mask` matches `sigma_base.shape` (`bool`).
+    """
+    floor = float(dual_mv_sigma_floor)
+    if not (math.isfinite(floor) and floor >= 0.0):
+        raise ValueError(f"dual_mv_sigma_floor must be finite and >= 0, got {dual_mv_sigma_floor}")
+    shape = tuple(sigma_base.shape)
+    dev = sigma_base.device
+    if floor == 0.0:
+        return sigma_base, torch.zeros(shape, device=dev, dtype=torch.bool)
+
+    dual_b = _align_mv_feature_mask(dual_mv, shape, dev, name="dual_mv")
+    mm_b = _align_mv_feature_mask(mv_mask, shape, dev, name="mv_mask")
+    boost_mask = dual_b & mm_b
+    if quiet_mask is not None:
+        qm_b = _align_prefix_bool_mask(quiet_mask, shape, dev, name="quiet_mask")
+        boost_mask = boost_mask & (~qm_b)
+    sigma_eff = torch.where(boost_mask, torch.clamp(sigma_base, min=floor), sigma_base)
+    return sigma_eff, boost_mask
+
+
 # ==============================================================================
 # Internal Broadcasting & Numerically-Exact Core Helpers
 # ==============================================================================
-def _as_float_tensor(
+def _align_mv_feature_float(
     x: Union[torch.Tensor, float, int],
-    *,
-    device: torch.device,
     target_shape: tuple[int, ...],
+    device: torch.device,
+    *,
+    name: str = "sigma",
 ) -> torch.Tensor:
-    t = x.to(device=device, dtype=torch.float32) if isinstance(x, torch.Tensor) else torch.tensor(float(x), device=device, dtype=torch.float32)
-    return torch.broadcast_to(t, target_shape)
+    """Broadcast a scalar or per-MV float tensor `(..., M)` / `(..., T, M)` cleanly to `target_shape`."""
+    if not isinstance(x, torch.Tensor):
+        return torch.broadcast_to(torch.tensor(float(x), device=device, dtype=torch.float32), target_shape)
+    t = x.to(device=device, dtype=torch.float32)
+    if t.ndim == 0 or t.ndim == len(target_shape):
+        try:
+            return torch.broadcast_to(t, target_shape)
+        except RuntimeError as exc:
+            raise ValueError(f"{name} shape {tuple(t.shape)} is not broadcastable to {target_shape}") from exc
+    if t.ndim >= 1 and len(target_shape) >= 2 and int(t.shape[-1]) in (1, int(target_shape[-1])):
+        lead = t.shape[:-1]
+        n_miss = len(target_shape) - t.ndim
+        if len(lead) <= len(target_shape) - 1 and all(
+            int(a) in (1, int(b)) for a, b in zip(lead, target_shape[: len(lead)])
+        ):
+            view_shape = tuple(lead) + (1,) * n_miss + (int(t.shape[-1]),)
+            return torch.broadcast_to(t.reshape(view_shape), target_shape)
+    try:
+        return torch.broadcast_to(t, target_shape)
+    except RuntimeError as exc:
+        raise ValueError(f"{name} shape {tuple(t.shape)} cannot be aligned to target shape {target_shape}") from exc
 
 
 def _align_prefix_bool_mask(
@@ -551,7 +611,7 @@ def _ar1_conditional_params(
     dev = mu.device
     mu_f = mu.to(dtype=torch.float32)
     shape = tuple(mu_f.shape)
-    sig_f = _as_float_tensor(sigma, device=dev, target_shape=shape).clamp_min(1e-6)
+    sig_f = _align_mv_feature_float(sigma, shape, dev, name="sigma").clamp_min(1e-6)
 
     if e_prev is None:
         rst = torch.ones(shape, device=dev, dtype=torch.bool)
@@ -1518,6 +1578,7 @@ __all__ = [
     "AliveOnlyRLOOOutput",
     "CRNRLOOV2Config",
     "DeferCounterfactualOutput",
+    "apply_dual_mv_sigma_floor",
     "ar1_conditional_gaussian_log_prob",
     "ar1_prev_innovations_from_sequence",
     "ar1_sequence_gaussian_log_prob",
