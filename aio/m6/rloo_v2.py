@@ -881,6 +881,7 @@ def _delta_box_anchor_terms(
     outer_pi_mult: float = 1.0,
     quiet_mult: float = 1.0,
     quiet_thresh: float = 0.02,
+    unit_quiet_mask: Optional[torch.Tensor] = None,
     box_v2_linear: float = BOX_V2_LINEAR,
     box_v2_cubic: float = BOX_V2_CUBIC,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
@@ -906,7 +907,22 @@ def _delta_box_anchor_terms(
     mv_b = _align_mv_feature_mask(mv_mask, shape, dev, name="mv_mask")
     al_b = _align_prefix_bool_mask(alive_pre, shape, dev, name="alive_pre")
     valid = mv_b & al_b
-    quiet_anchor = ya.abs() < q_th
+
+    opi_b = (
+        _align_mv_feature_mask(outer_pi_mask, shape, dev, name="outer_pi_mask")
+        if outer_pi_mask is not None
+        else None
+    )
+    unit_quiet_b = (
+        _align_prefix_bool_mask(unit_quiet_mask, shape, dev, name="unit_quiet_mask")
+        if unit_quiet_mask is not None
+        else None
+    )
+
+    small_ya = ya.abs() < q_th
+    quiet_anchor = (small_ya & (~opi_b)) if opi_b is not None else small_ya
+    if unit_quiet_b is not None:
+        quiet_anchor = quiet_anchor | unit_quiet_b
 
     if not bool(valid.any().item()):
         return (yc * 0.0).sum(), None, valid, quiet_anchor
@@ -918,12 +934,21 @@ def _delta_box_anchor_terms(
         d_anc = _box_v2_fwd(ya, box_v2_linear=box_v2_linear, box_v2_cubic=box_v2_cubic)
         elem_loss = F.smooth_l1_loss(d_cur, d_anc, beta=beta, reduction="none")
 
+    # Mutually-exclusive weight precedence prevents `outer_pi_mult * quiet_mult` collision on
+    # collapsed active `outer_pi_sp` ports (where `|y_anchor| < quiet_thresh`):
+    #   1. `unit_quiet_b` True (genuinely quiet plant, wired or unwired) -> `quiet_mult`
+    #   2. Else `opi_b` True (ACTIVE `outer_pi_sp` channel) -> `outer_pi_mult` (never multiplied by `quiet_mult`)
+    #   3. Else (`~opi_b` on active plant) -> `quiet_mult` if `|y_anchor| < quiet_thresh` else `1.0`
     w = valid.float()
-    if outer_pi_mask is not None and opi_m != 1.0:
-        opi_b = _align_mv_feature_mask(outer_pi_mask, shape, dev, name="outer_pi_mask")
-        w = w * torch.where(opi_b, torch.full_like(w, opi_m), torch.ones_like(w))
-    if q_m != 1.0:
-        w = w * torch.where(quiet_anchor, torch.full_like(w, q_m), torch.ones_like(w))
+    if q_m != 1.0 or (opi_b is not None and opi_m != 1.0):
+        ones = torch.ones_like(w)
+        q_t = torch.full_like(w, q_m)
+        w_mult = torch.where(small_ya, q_t, ones) if q_m != 1.0 else ones
+        if opi_b is not None:
+            w_mult = torch.where(opi_b, torch.full_like(w, opi_m), w_mult)
+        if unit_quiet_b is not None:
+            w_mult = torch.where(unit_quiet_b, q_t, w_mult)
+        w = w * w_mult
 
     w_loss = elem_loss * w
     denom = valid.float().sum().clamp_min(1.0)
@@ -942,6 +967,7 @@ def compute_delta_box_anchor_loss(
     outer_pi_mult: float = 1.0,
     quiet_mult: float = 1.0,
     quiet_thresh: float = 0.02,
+    unit_quiet_mask: Optional[torch.Tensor] = None,
     box_v2_linear: float = BOX_V2_LINEAR,
     box_v2_cubic: float = BOX_V2_CUBIC,
 ) -> torch.Tensor:
@@ -959,9 +985,11 @@ def compute_delta_box_anchor_loss(
         everywhere, and with unit slope `1.0` at `y = 0` (eliminating the `625x` near-zero
         quiet-tick gradient deadzone).
 
-    Quiet-tick weighting (`quiet_mult`) uses `|y_anchor| < quiet_thresh` directly in canonical
-    `y = tanh(mu)` space (e.g., `|y_anchor| = 0.05` corresponds to tiny physical stroke
-    `box_v2(0.05) = 0.00206` yet is directly interpretable as small/quiet in `y_tanh` space).
+    Weighting follows mutually-exclusive precedence to avoid `outer_pi_mult * quiet_mult`
+    collision on collapsed active `outer_pi_sp` channels (`|y_anchor| < quiet_thresh`):
+      1. If `unit_quiet_mask` is True (genuinely quiet plant, wired or unwired): `quiet_mult`.
+      2. Else if `outer_pi_mask` is True (active `outer_pi_sp` channel): strictly `outer_pi_mult`.
+      3. Else (non-`outer_pi_sp` channel on active plant): `quiet_mult` if `|y_anchor| < quiet_thresh` else `1.0`.
     """
     loss, _, _, _ = _delta_box_anchor_terms(
         y_cur,
@@ -974,6 +1002,7 @@ def compute_delta_box_anchor_loss(
         outer_pi_mult=outer_pi_mult,
         quiet_mult=quiet_mult,
         quiet_thresh=quiet_thresh,
+        unit_quiet_mask=unit_quiet_mask,
         box_v2_linear=box_v2_linear,
         box_v2_cubic=box_v2_cubic,
     )
@@ -992,15 +1021,17 @@ def compute_delta_box_anchor_loss_with_breakdown(
     outer_pi_mult: float = 1.0,
     quiet_mult: float = 1.0,
     quiet_thresh: float = 0.02,
+    unit_quiet_mask: Optional[torch.Tensor] = None,
     box_v2_linear: float = BOX_V2_LINEAR,
     box_v2_cubic: float = BOX_V2_CUBIC,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute `compute_delta_box_anchor_loss` together with detached quiet vs active anchor telemetry.
 
     Returns `(loss, breakdown)` where `loss` is bit-identical to `compute_delta_box_anchor_loss`
-    and `breakdown` splits weighted anchor loss across valid elements with `|y_anchor| < quiet_thresh`
-    (`anchor_loss_quiet`) vs `|y_anchor| >= quiet_thresh` (`anchor_loss_active`), plus exact
-    elementwise sums/counts for microbatch-invariant accumulation in multi-microbatch trainers.
+    and `breakdown` splits weighted anchor loss across valid elements matching the exact quiet gate
+    `unit_quiet_mask | ((|y_anchor| < quiet_thresh) & ~outer_pi_mask)` (`anchor_loss_quiet`) vs its
+    complement (`anchor_loss_active`), plus exact elementwise sums/counts for microbatch-invariant
+    accumulation in multi-microbatch trainers.
     """
     loss, w_loss, valid, quiet_anchor = _delta_box_anchor_terms(
         y_cur,
@@ -1013,6 +1044,7 @@ def compute_delta_box_anchor_loss_with_breakdown(
         outer_pi_mult=outer_pi_mult,
         quiet_mult=quiet_mult,
         quiet_thresh=quiet_thresh,
+        unit_quiet_mask=unit_quiet_mask,
         box_v2_linear=box_v2_linear,
         box_v2_cubic=box_v2_cubic,
     )
