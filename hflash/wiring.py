@@ -1074,6 +1074,48 @@ class PointTable:
         return cls(units=tuple(parsed), schema_version=ver)
 
 
+_REQUEST_ID_INT_DTYPES: tuple[torch.dtype, ...] = (
+    torch.uint8,
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+)
+
+
+def _validate_write_affine_for_dtype(
+    write_scale: float,
+    write_offset: float,
+    dtype: torch.dtype,
+    *,
+    unit: int,
+    mv_idx: int,
+) -> None:
+    """Validate that `(write_scale, write_offset)` is representable without underflow, overflow,
+    or catastrophic offset cancellation in the batch's working floating-point `dtype` (#806)."""
+    finfo = torch.finfo(dtype)
+    min_scale = finfo.tiny / finfo.eps
+    max_val = finfo.max / 16.0
+    ws_val = float(write_scale)
+    wo_val = float(write_offset)
+    if (not math.isfinite(ws_val)) or ws_val < min_scale or ws_val > max_val:
+        raise ValueError(
+            f"write_scale={write_scale!r} on unit={unit}, mv_idx={mv_idx} is outside the safe "
+            f"representable range [{min_scale:.3e}, {max_val:.3e}] for batch dtype {dtype}"
+        )
+    if (not math.isfinite(wo_val)) or abs(wo_val) > max_val:
+        raise ValueError(
+            f"write_offset={write_offset!r} on unit={unit}, mv_idx={mv_idx} is outside the safe "
+            f"representable range [-{max_val:.3e}, {max_val:.3e}] for batch dtype {dtype}"
+        )
+    if wo_val != 0.0 and ws_val < abs(wo_val) * finfo.eps * 4.0:
+        raise ValueError(
+            f"write_scale={write_scale!r} with write_offset={write_offset!r} on unit={unit}, "
+            f"mv_idx={mv_idx} loses representable precision in batch dtype {dtype} "
+            f"(requires write_scale >= 4 * eps * |write_offset| = {abs(wo_val) * finfo.eps * 4.0:.3e})"
+        )
+
+
 @dataclass(frozen=True)
 class PublicWritePointDescriptor:
     """Read-only public write-point descriptor for one MV channel (pure hflash, zero `aio` imports).
@@ -1081,6 +1123,15 @@ class PublicWritePointDescriptor:
     Strictly separates upper-layer write-point coordinates (`write_unit`, `write_scale`, `write_offset`,
     `write_lo`, `write_hi`, `write_slew`) from lower-layer physical drive limits (`drive_lo`, `drive_hi`,
     `drive_slew`, `drive_unit`).
+
+    Contract for `write_slew` (#797):
+      `write_slew` is the per-request nominal step cap (`action = +/-1.0`) relative to the channel's
+      issue base (current `mv_write_point_pos` under `no_send` / `resend_effective`, or
+      `last_sent_target` under `hold_last_sent`). Under `in_flight_policy='ordered_pipelined'` with
+      `delay_ticks >= 1` and `zero_delta_policy='no_send'`, two consecutive compliant requests issued
+      before the first settles share the same issue base and may move consecutive adopted write-point
+      positions by up to `min(2 * write_slew, write_hi - write_lo)` in one tick, while the lower-layer
+      actuator always obeys its hard physical slew rate `drive_slew`.
     """
 
     mv_idx: int
@@ -1130,7 +1181,8 @@ def compute_write_point_geometry(
     Used identically by `CompiledWiring.public_write_point_descriptors(...)`, `compute_wired_public_obs_fields(...)`,
     and downstream callers so upper-layer write-point bounds/slew (`write_lo`, `write_hi`, `write_slew`)
     match `step_wired(...)` exactly while keeping lower-layer drive limits (`drive_lo`, `drive_hi`, `drive_slew`)
-    strictly separate.
+    strictly separate. `wp_slew_nom_*` / `wp_slew_*` define the per-request step cap relative to a request's
+    issue base (not an inter-settlement clamp across pipelined `ordered_pipelined` arrivals; see #797).
     """
     from hflash.core.limits import command_bounds
 
@@ -1166,7 +1218,7 @@ def compute_write_point_geometry(
 
     w_off = w.write_offset if (w.write_offset.device == dev and w.write_offset.dtype == dt) else w.write_offset.to(device=dev, dtype=dt)
     w_sc = w.write_scale if (w.write_scale.device == dev and w.write_scale.dtype == dt) else w.write_scale.to(device=dev, dtype=dt)
-    w_sc_safe = w_sc.clamp_min(1e-12)
+    w_sc_safe = w_sc.clamp_min(torch.finfo(dt).tiny)
     has_sp_lo = w.has_sp_lo if w.has_sp_lo.device == dev else w.has_sp_lo.to(dev)
     has_sp_hi = w.has_sp_hi if w.has_sp_hi.device == dev else w.has_sp_hi.to(dev)
     sp_lo = w.sp_lo if (w.sp_lo.device == dev and w.sp_lo.dtype == dt) else w.sp_lo.to(device=dev, dtype=dt)
@@ -3018,6 +3070,7 @@ def compile_wiring_recipe(
             if ch.sp_hi is not None:
                 has_sp_hi[u, j] = True
                 sp_hi[u, j] = float(ch.sp_hi)
+            _validate_write_affine_for_dtype(ch.write_scale, ch.write_offset, dt, unit=u, mv_idx=j)
             write_offset[u, j] = float(ch.write_offset)
             write_scale[u, j] = float(ch.write_scale)
             write_tag_id[u, j] = stable_tag_id(ch.write_tag)
@@ -3377,7 +3430,7 @@ class WritePointHistory:
             cur.length = pos + 1
             cur._tail[0] = pos + 1
         dev = cur.values.device
-        cur.ticks[pos] = int(tick)
+        cur.ticks[pos].fill_(int(tick))
         cur.values[pos] = values if (values.device == dev and values.dtype == cur.values.dtype) else values.to(device=dev, dtype=cur.values.dtype)
         cur.point_ids[pos] = point_ids if (point_ids.device == dev and point_ids.dtype == torch.long) else point_ids.to(device=dev, dtype=torch.long)
         cur.valid[pos] = valid if (valid.device == dev and valid.dtype == torch.bool) else valid.to(device=dev, dtype=torch.bool)
@@ -3640,7 +3693,7 @@ class RequestLedger:
             cur.length = pos + 1
             cur._tail[0] = pos + 1
         dev = cur.ticks.device
-        cur.ticks[pos] = int(tick)
+        cur.ticks[pos].fill_(int(tick))
         cur.write_window_open[pos] = write_window_open if (write_window_open.device == dev and write_window_open.dtype == torch.bool) else write_window_open.to(device=dev, dtype=torch.bool)
         cur.packet_sent[pos] = packet_sent if (packet_sent.device == dev and packet_sent.dtype == torch.bool) else packet_sent.to(device=dev, dtype=torch.bool)
         cur.sent_request_id[pos] = sent_request_id if (sent_request_id.device == dev and sent_request_id.dtype == torch.long) else sent_request_id.to(device=dev, dtype=torch.long)
@@ -4423,7 +4476,7 @@ def init_wiring_state(batch: ProcessBatch, base_state: SimState) -> WiringSimSta
     is_outer = (w_d.role_id == ROLE_OUTER_PI_SP) & mvm_b
 
     # Initial setpoint in normalized coordinates
-    init_sp_norm = (w_d.initial_sp - w_d.write_offset) / w_d.write_scale.clamp_min(1e-12)
+    init_sp_norm = (w_d.initial_sp - w_d.write_offset) / w_d.write_scale.clamp_min(torch.finfo(dt).tiny)
     eff_sp = torch.where(
         is_outer,
         torch.where(w_d.has_initial_sp, init_sp_norm, pv0),
@@ -4804,6 +4857,9 @@ def switch_channel_write_point(
                     f"is rejected (unit={u}, mv_idx={j} delay={new_spec.delay_ticks} vs "
                     f"mv_idx={other_j} delay={int(w_new.delay_ticks[u, other_j].item())})"
                 )
+        _validate_write_affine_for_dtype(
+            new_spec.write_scale, new_spec.write_offset, w_new.write_scale.dtype, unit=u, mv_idx=j
+        )
         phys_list[u][j] = new_spec.physical_device_id
         tags_list[u][j] = new_spec.write_tag
         units_list[u][j] = new_spec.write_unit
@@ -4964,7 +5020,28 @@ def step_wired(
     trip_check: Literal["endpoint", "intra_step"] = "endpoint",
     record_history: bool = True,
 ) -> tuple[SimState, StepOut]:
-    """Advance a wired `ProcessBatch` one tick `k -> k+1` while delegating ALL plant physics to `hflash.core.step`."""
+    """Advance a wired `ProcessBatch` one tick `k -> k+1` while delegating ALL plant physics to `hflash.core.step`.
+
+    Request-ID validation contract (#799):
+      - `request_id` must be `None`, a non-negative Python `int` (not `bool` / `float`), or an integer
+        `torch.Tensor` (`int8`/`int16`/`int32`/`int64`/`uint8`, never `bool`/`float`/`complex`).
+      - Non-integer dtypes, `bool`, `float`, and negative Python `int` raise `ValueError` immediately.
+      - For integer `Tensor` inputs (zero-sync hot path), unselected / masked-out padding slots
+        (`~has_cmd`) may carry negative sentinels (e.g. `-1`), while any selected write slot with
+        `request_id < 0` is rejected at enqueue time without occupying `in_flight` (preserving
+        `pending_count == 0` and atomic linked-group integrity).
+
+    Write-point bounds & slew contract (#797, #798):
+      - Upper-layer write-point clamping at both enqueue and adoption matches `mv_write_point_lo` /
+        `mv_write_point_hi` identically (including task + `CapSpec` bounds on `direct_actuator` /
+        `built_in_sp` / `unknown` channels intersected with explicit `sp_lo` / `sp_hi`).
+      - `mv_write_point_slew` / `mv_write_point_slew_nom` cap each single delta request relative to
+        its issue base (`last_sent_base`). Under `ordered_pipelined` with `delay_ticks >= 1` and
+        `no_send`, consecutive settlements of pipelined requests issued from the same base can differ
+        by up to `min(2 * mv_write_point_slew, mv_write_point_hi - mv_write_point_lo)`, while the
+        lower-layer actuator always obeys its hard single-tick `mv_slew`.
+    """
+    from hflash.core.limits import command_bounds
     from hflash.core.step import _step_unwired
     from hflash.protocol.obs import unpermute_action
 
@@ -4985,6 +5062,28 @@ def step_wired(
     is_outer = (w.role_id == ROLE_OUTER_PI_SP) & mvm_b
     has_linked = w._has_linked_groups
     w_gid_active = torch.where(mvm_b, w.linked_group_id, -1) if has_linked else w.linked_group_id
+
+    # Resolve current-tick task & CapSpec drive bounds once (shared across enqueue, adoption, inner PI, and _step_unwired)
+    seg = batch.seg_at(k)
+    t_k = batch.task(seg, k, subset=("ulo", "uhi", "cvw"))
+    u_lo_raw = t_k["ulo"]
+    u_hi_raw = t_k["uhi"]
+    u_lo_task = u_lo_raw if (u_lo_raw.device == dev and u_lo_raw.dtype == phys_dtype) else u_lo_raw.to(dev, phys_dtype)
+    u_hi_task = u_hi_raw if (u_hi_raw.device == dev and u_hi_raw.dtype == phys_dtype) else u_hi_raw.to(dev, phys_dtype)
+    u_lo = u_lo_task.clamp(0.0, 1.0)
+    u_hi = u_hi_task.clamp(0.0, 1.0)
+    cap = batch.cap
+    if cap is not None:
+        cap_on = cap.active_at(k)
+        nar = cap_on & cap.narrow_lim[:, None]
+        u_lo_pub, u_hi_pub, _ = command_bounds(u_lo_task, u_hi_task, cap, nar, nar)
+        drive_lo_norm = u_lo_pub.clamp(0.0, 1.0)
+        drive_hi_norm = u_hi_pub.clamp(0.0, 1.0)
+    else:
+        drive_lo_norm = u_lo
+        drive_hi_norm = u_hi
+    drv_lo = w.write_offset + drive_lo_norm * w.write_scale
+    drv_hi = w.write_offset + drive_hi_norm * w.write_scale
 
     # 1. Write-period gate, in-flight enqueue policy, zero-delta policy & vectorized enqueue into delayed command buffer
     write_window_open = mvm_b & ((int(k) % w.period_ticks.clamp_min(1)) == 0)
@@ -5030,7 +5129,7 @@ def step_wired(
     sent_target_clipped = base_eng_default
     sent_clipped = torch.zeros((n, nmv), dtype=torch.bool, device=dev)
     bad_action = torch.zeros(n, dtype=torch.bool, device=dev)
-    w_scale_safe = w.write_scale.clamp_min(1e-12)
+    w_scale_safe = w.write_scale.clamp_min(torch.finfo(phys_dtype).tiny)
 
     if command is not None:
         cmd_t = (
@@ -5069,8 +5168,6 @@ def step_wired(
         fin_cmd = torch.isfinite(cmd_t)
         bad_action = ((~fin_cmd) & active_cmd_check).any(dim=-1)
 
-        drv_lo = w.write_offset
-        drv_hi = w.write_offset + w.write_scale
         slew_raw = batch.c["slew"]
         slew_t = slew_raw if (slew_raw.device == dev and slew_raw.dtype == phys_dtype) else slew_raw.to(dev, phys_dtype)
         step_eng = slew_t * w.write_scale
@@ -5081,9 +5178,11 @@ def step_wired(
             clamped = torch.where(w.has_sp_hi, torch.minimum(clamped, w.sp_hi), clamped)
             clamped_eff = torch.where(~is_outer, clamped.clamp(drv_lo, drv_hi), clamped)
             cmd_val = torch.where(fin_cmd, clamped_eff, raw_val)
-            clipped_cand = fin_cmd & ((clamped_eff - raw_val).abs() > 1e-6 * w.write_scale.clamp_min(1.0))
+            clipped_cand = fin_cmd & ((clamped_eff - raw_val).abs() > 1e-6 * w_scale_safe)
             if command_mask is not None:
-                is_zero_abs = fin_cmd & ((clamped_eff - base_eng).abs() <= 1e-7 * step_eng.clamp_min(1e-12))
+                is_zero_abs = fin_cmd & (
+                    (clamped_eff - base_eng).abs() <= 1e-7 * (slew_t.clamp_min(1e-12) * w_scale_safe)
+                )
                 suppress_self_abs = is_zero_abs & (w.zero_delta_policy_id == ZERO_DELTA_NO_SEND)
                 cand_send_abs = has_cmd & (~suppress_self_abs)
                 if has_linked:
@@ -5126,7 +5225,7 @@ def step_wired(
             clamped = torch.where(w.has_sp_hi, torch.minimum(clamped, w.sp_hi), clamped)
             clamped = torch.where(~is_outer, clamped.clamp(drv_lo, drv_hi), clamped)
             cmd_val = torch.where(fin_cmd, clamped, cmd_t)
-            clipped_cand = fin_cmd & ((clamped - raw_val).abs() > 1e-6 * w.write_scale.clamp_min(1.0))
+            clipped_cand = fin_cmd & ((clamped - raw_val).abs() > 1e-6 * w_scale_safe)
 
         if valid_until_tick is None:
             v_until = torch.full((n, nmv), BIG, dtype=torch.long, device=dev)
@@ -5151,20 +5250,42 @@ def step_wired(
         has_explicit_to = w.ack_timeout_ticks >= 0
         v_until = torch.where(has_explicit_to, torch.minimum(v_until, int(k) + w.ack_timeout_ticks), v_until)
 
-        unit_has_enq = has_cmd.any(dim=1)  # (B,)
         if request_id is None:
+            unit_has_enq = has_cmd.any(dim=1)  # (B,)
             req_id = next_req[:, None].expand(n, nmv)
             next_req = next_req + unit_has_enq.long()
-        elif isinstance(request_id, int) and not isinstance(request_id, bool):
+        elif isinstance(request_id, bool):
+            raise ValueError(
+                f"request_id must be a non-negative integer or integer tensor, got bool ({request_id!r})"
+            )
+        elif isinstance(request_id, int):
             if request_id < 0:
                 raise ValueError("request_id must be >= 0 (negative values are reserved for empty queue slots)")
+            unit_has_enq = has_cmd.any(dim=1)  # (B,)
             req_id = torch.full((n, nmv), int(request_id), dtype=torch.long, device=dev)
             next_req = torch.where(unit_has_enq, next_req.clamp_min(int(request_id) + 1), next_req)
+        elif isinstance(request_id, (float, complex)):
+            raise ValueError(
+                f"request_id must be a non-negative integer or integer tensor, got {type(request_id).__name__} ({request_id!r})"
+            )
         else:
             if isinstance(request_id, torch.Tensor):
-                rid_t = request_id if (request_id.device == dev and request_id.dtype == torch.long) else request_id.to(device=dev, dtype=torch.long)
+                if request_id.dtype not in _REQUEST_ID_INT_DTYPES:
+                    raise ValueError(
+                        f"request_id tensor must have an integer dtype, got {request_id.dtype}"
+                    )
+                rid_t = (
+                    request_id
+                    if (request_id.device == dev and request_id.dtype == torch.long)
+                    else request_id.to(device=dev, dtype=torch.long)
+                )
             else:
-                rid_t = torch.as_tensor(request_id, device=dev, dtype=torch.long)
+                rid_raw = torch.as_tensor(request_id)
+                if rid_raw.dtype not in _REQUEST_ID_INT_DTYPES:
+                    raise ValueError(
+                        f"request_id must have an integer dtype, got {rid_raw.dtype}"
+                    )
+                rid_t = rid_raw.to(device=dev, dtype=torch.long)
             if rid_t.ndim == 0:
                 req_id = rid_t.expand(n, nmv)
             elif rid_t.ndim == 1:
@@ -5186,6 +5307,19 @@ def step_wired(
                 raise ValueError(
                     f"request_id shape {tuple(rid_t.shape)} incompatible with (batch.n={n}, batch.nmv={nmv})"
                 )
+            # Zero-sync enqueue gate (#799): unselected/padding slots (`~has_cmd`) may hold negative
+            # sentinels (e.g. -1), whereas selected write slots with negative request_id NEVER enter
+            # `in_flight` (preventing negative-ID queue occupation & partial linked-group enqueues).
+            req_id_ok = req_id >= 0
+            if has_linked:
+                same_active_grp_rid = (w_gid_active[:, :, None] >= 0) & (
+                    w_gid_active[:, :, None] == w_gid_active[:, None, :]
+                )
+                grp_rid_bad = (same_active_grp_rid & has_cmd[:, None, :] & (~req_id_ok[:, None, :])).any(dim=-1)
+                has_cmd = has_cmd & req_id_ok & (~grp_rid_bad)
+            else:
+                has_cmd = has_cmd & req_id_ok
+            unit_has_enq = has_cmd.any(dim=1)  # (B,)
             max_enq_rid = torch.where(has_cmd, req_id, -1).amax(dim=1)
             next_req = torch.where(unit_has_enq, torch.maximum(next_req, max_enq_rid + 1), next_req)
 
@@ -5222,7 +5356,7 @@ def step_wired(
         sent_clipped = has_cmd & clipped_cand
 
         sent_norm = (cmd_val - w.write_offset) / w_scale_safe
-        sent_norm = torch.where(~is_outer, sent_norm.clamp(0.0, 1.0), sent_norm)
+        sent_norm = torch.where(~is_outer, sent_norm.clamp(drive_lo_norm, drive_hi_norm), sent_norm)
         upd_sent = has_cmd & auth_ok_pre & fin_cmd
         new_last_sent_target = torch.where(upd_sent, sent_norm, new_last_sent_target)
 
@@ -5290,7 +5424,6 @@ def step_wired(
 
     # Request-ID settlement status & clipping attribution strictly tied to the settling request_id
     settled_request_id = torch.where(any_due, due_req_id, -1)
-    settled_clipped = any_due & due_clipped
     rej_status = torch.where(
         ~is_finite,
         SETTLE_REJECTED_NONFINITE,
@@ -5306,10 +5439,13 @@ def step_wired(
     )
     settled_status = torch.where(~any_due, SETTLE_NONE, torch.where(accepted, SETTLE_ADOPTED, rej_status))
 
-    # 4. Adopt accepted commands into write-point units & normalized setpoint/drive targets
+    # 4. Adopt accepted commands into write-point units & normalized setpoint/drive targets (#798)
     val_safe = torch.where(is_finite, due_val, ws.adopted_cmd)
     val_clamped = torch.where(w.has_sp_lo, torch.maximum(val_safe, w.sp_lo), val_safe)
     val_clamped = torch.where(w.has_sp_hi, torch.minimum(val_clamped, w.sp_hi), val_clamped)
+    val_clamped = torch.where(~is_outer, val_clamped.clamp(drv_lo, drv_hi), val_clamped)
+    adoption_clipped = accepted & ((val_clamped - val_safe).abs() > 1e-6 * w_scale_safe)
+    settled_clipped = any_due & (due_clipped | adoption_clipped)
     val_norm = (val_clamped - w.write_offset) / w_scale_safe
 
     new_adopted_cmd = torch.where(accepted, val_clamped, ws.adopted_cmd)
@@ -5317,18 +5453,15 @@ def step_wired(
     new_effective_update_ticks = ws.effective_update_ticks + accepted.long()
 
     new_effective_sp = torch.where(accepted & is_outer, val_norm, ws_eff_sp)
-    drive_cmd_base = torch.where(accepted & (~is_outer), val_norm.clamp(0.0, 1.0), ws_drv_cmd)
+    drive_cmd_base = torch.where(
+        accepted & (~is_outer), val_norm.clamp(drive_lo_norm, drive_hi_norm), ws_drv_cmd
+    )
     new_effective_sp = torch.where(accepted & (~is_outer), drive_cmd_base, new_effective_sp)
 
     # 5. Distinct remote_loss_inner_auto vs field_local_manual & inner PI control law
     remote_lost_to_manual = (~ws.remote_auth) & (w.fallback_id == FALLBACK_FIELD_LOCAL_MANUAL)
     in_local_manual = ws.local_manual | remote_lost_to_manual
     inner_pi_active = is_outer & (~in_local_manual)
-
-    seg = batch.seg_at(k)
-    t_k = batch.task(seg, k, subset=("ulo", "uhi", "cvw"))
-    u_lo = t_k["ulo"].to(dev, phys_dtype).clamp(0.0, 1.0)
-    u_hi = t_k["uhi"].to(dev, phys_dtype).clamp(0.0, 1.0)
 
     pv_idx_safe = w.inner_pv_idx.clamp(0, max(batch.ncv - 1, 0))
     st_yt = state.yt if (state.yt.device == dev and state.yt.dtype == phys_dtype) else state.yt.to(dev, phys_dtype)
@@ -5406,15 +5539,20 @@ def step_wired(
     new_cum_drive_cmd_travel = ws.cum_drive_cmd_travel.to(dev, phys_dtype) + (new_drive_cmd_step - prev_drv_cmd).abs() * mvm
     new_cum_sp_travel = ws.cum_sp_travel.to(dev, phys_dtype) + (new_effective_sp - prev_eff_sp).abs() * mvm
 
-    # Bumplessly re-sync last_sent_target when remote auth is unavailable or a rejected packet leaves no in-flight commands
+    # Bumplessly re-sync last_sent_target when remote auth is unavailable or a current-epoch rejection
+    # leaves no in-flight commands; stale-epoch / stale-write-tag rejections belong to a superseded
+    # generation and MUST NOT poison the current epoch's `last_ack_ok` / `last_settled_timed_out` (#794).
+    curr_epoch_rej = rejected & epoch_ok & tag_ok
     cur_adopted_norm = torch.where(is_outer, new_effective_sp, new_drive_cmd_step)
     still_in_flight = q.valid.any(dim=1)
-    resync_sent = (~auth_ok) | (rejected & (~still_in_flight))
+    resync_sent = (~auth_ok) | (curr_epoch_rej & (~still_in_flight))
     new_last_sent_target = torch.where(resync_sent, cur_adopted_norm, new_last_sent_target)
 
-    new_ack_ok = accepted | (ws.last_ack_ok & (~rejected))
+    new_ack_ok = accepted | (ws.last_ack_ok & (~curr_epoch_rej))
     new_last_settled_tick = torch.where(any_due, int(k), ws.last_settled_tick)
-    new_last_settled_timed_out = (~accepted) & ((settled_status == SETTLE_EXPIRED) | ws.last_settled_timed_out)
+    new_last_settled_timed_out = (~accepted) & (
+        ((settled_status == SETTLE_EXPIRED) & epoch_ok & tag_ok) | ws.last_settled_timed_out
+    )
 
     # Apply scheduled auth transitions for k -> k+1 cleanly before readback and pending-stats update
     (
@@ -5605,6 +5743,40 @@ def compute_wired_readback_same_dim(
 
 
 @torch.no_grad()
+def compute_wired_write_point_readback_same_dim(
+    batch: ProcessBatch,
+    *,
+    permuted: bool = False,
+) -> torch.Tensor:
+    """Return `(B, nmv)` bool mask indicating channels whose wired readback shares the same physical
+    dimension as the upper-layer write point (`mv_write_point_pos`) (#789).
+
+    Strictly distinct from `compute_wired_readback_same_dim(...)` (which compares readback against
+    lower-layer actuator `mv_pos`):
+      - `direct_actuator` / `built_in_sp`: `True` for any active channel with `readback_source != 'none'`.
+      - `outer_pi_sp`: `True` ONLY when `readback_source == 'sp_readback'` (lower-layer `actuator_pos`
+        and `pid_output` belong to the inner drive loop, NOT the upper-layer SP).
+      - `unknown` / `none` / inactive: `False`.
+    """
+    dev = batch.device
+    mvm_b = batch.c["mvm"].to(dev) > 0
+    w: Optional[CompiledWiring] = batch.wiring_spec
+    if w is None:
+        wp_same_dim = mvm_b.clone()
+    else:
+        role = w.role_id.to(dev)
+        rb_src = w.readback_source_id.to(dev)
+        is_none = rb_src == READBACK_NONE
+        is_unknown = role == ROLE_UNKNOWN
+        is_outer = role == ROLE_OUTER_PI_SP
+        wp_same_dim = mvm_b & (~is_none) & (~is_unknown) & ((~is_outer) | (rb_src == READBACK_SP_READBACK))
+    if permuted and batch.mv_perm is not None:
+        mp = batch.mv_perm.to(device=dev, dtype=torch.long)
+        wp_same_dim = wp_same_dim.index_select(-1, mp) if mp.ndim == 1 else torch.gather(wp_same_dim, -1, mp)
+    return wp_same_dim
+
+
+@torch.no_grad()
 def compute_wired_readback_pair(
     batch: ProcessBatch,
     state: SimState,
@@ -5725,20 +5897,20 @@ def compute_wired_public_obs_fields(
     Returns tensors in public permuted MV order (respecting `batch.mv_perm` and `units`):
       - `mv_write_auth`                 : 1.0 where active & remote_auth & ~local_manual
       - `mv_write_window_open`          : 1.0 where active & ((k % period_ticks) == 0)
-      - `mv_ach_same_dim`               : 1.0 where readback shares physical dimension with write-point coordinate
-      - `mv_confirmed`                  : 1.0 where latest transport ack is healthy (0.0 after rejection until re-grant/adoption)
+      - `mv_ach_same_dim`               : 1.0 where lower-layer readback (`mv_achieved`/`mv_actual`) shares physical dimension with lower-layer drive (`mv_pos`); 0.0 for `none`, `unknown`, or `outer_pi_sp` + `sp_readback`
+      - `mv_confirmed`                  : 1.0 where latest current-epoch transport ack is healthy (0.0 after current-epoch rejection/expiry until re-grant/adoption; unaffected by stale-epoch `SETTLE_REJECTED_EPOCH` #794)
       - `mv_sp_readback`                : upper-layer SP confirmation readback (phys_map-compatible with `mv_achieved`)
       - `mv_sp_readback_known`          : 1.0 where SP confirmation readback is active & unmasked
       - `mv_prev_sp_readback`           : previous tick's SP confirmation readback (bit-exact continuity)
       - `mv_prev_sp_readback_known`     : 1.0 where previous tick's SP confirmation readback is known (0 at k=0)
       - `mv_write_point_pos`            : current write-point coordinate in exact write-point units (`physical`) or write-point box (`normalized`)
       - `mv_write_point_prev_pos`       : previous tick's write-point coordinate (bit-exact continuity)
-      - `mv_write_point_lo`             : upper-layer write-point lower bound (exact match to `step_wired`)
-      - `mv_write_point_hi`             : upper-layer write-point upper bound (exact match to `step_wired`)
-      - `mv_write_point_slew`           : reachable single-tick write-point travel `min(wp_slew_nom, wp_hi - wp_lo)`
-      - `mv_write_point_slew_nom`       : nominal action=1.0 write-point step `slew * write_scale`
-      - `mv_write_point_achieved`       : achieved readback in exact write-point coordinates (for same-dim deviation)
-      - `mv_write_point_prev_achieved`  : previous tick's achieved readback in exact write-point coordinates
+      - `mv_write_point_lo`             : upper-layer write-point lower bound (exact match to `step_wired` #798)
+      - `mv_write_point_hi`             : upper-layer write-point upper bound (exact match to `step_wired` #798)
+      - `mv_write_point_slew`           : per-request reachable write-point step cap `min(wp_slew_nom, wp_hi - wp_lo)` relative to the request's issue base (under `ordered_pipelined` + `no_send` with `delay_ticks >= 1`, consecutive settlements may differ by up to `min(2 * mv_write_point_slew, wp_hi - wp_lo)` while lower-layer `mv_pos` always obeys hard `mv_slew` #797)
+      - `mv_write_point_slew_nom`       : per-request nominal action=1.0 write-point step `slew * write_scale`
+      - `mv_write_point_achieved`       : achieved readback in exact write-point coordinates iff the channel's readback shares the write point's own dimension (`direct_actuator`/`built_in_sp` with non-`none` readback, or `outer_pi_sp` with `sp_readback`); otherwise falls back to `mv_write_point_pos` so lower-layer valve/PID feedback is never affinely rescaled as an SP (#789)
+      - `mv_write_point_prev_achieved`  : previous tick's achieved readback in exact write-point coordinates (matching write-point same-dim semantics #789)
       - `mv_write_point_sp_readback`    : upper-layer SP confirmation readback in exact write-point engineering coordinates
     """
     w: Optional[CompiledWiring] = batch.wiring_spec
@@ -5766,6 +5938,12 @@ def compute_wired_public_obs_fields(
     write_window_open = win_ok_b.to(out_dt)
     ach_same_dim_b = mvm_b & (rb_src_id != READBACK_NONE) & (role_id != ROLE_UNKNOWN) & (~(is_outer & (rb_src_id == READBACK_SP_READBACK)))
     ach_same_dim = ach_same_dim_b.to(out_dt)
+    wp_ach_same_dim_b = (
+        mvm_b
+        & (rb_src_id != READBACK_NONE)
+        & (role_id != ROLE_UNKNOWN)
+        & ((~is_outer) | (rb_src_id == READBACK_SP_READBACK))
+    )
 
     eff_ack_to = _effective_ack_timeout_ticks(w, dev)
     pending_cnt, _, pending_to_b = _compute_pending_stats(
@@ -5849,8 +6027,8 @@ def compute_wired_public_obs_fields(
     curr_rb_w = curr_rb_val if (curr_rb_val.device == dev and curr_rb_val.dtype == work_dt) else curr_rb_val.to(dev, work_dt)
     prev_rb_w = prev_rb_val if (prev_rb_val.device == dev and prev_rb_val.dtype == work_dt) else prev_rb_val.to(dev, work_dt)
     prev_rb_valid_eff = prev_rb_valid if int(k) > 0 else torch.zeros_like(prev_rb_valid)
-    wp_ach_norm = torch.where(curr_rb_valid & ach_same_dim_b, curr_rb_w, wp_pos_norm)
-    wp_prev_ach_norm = torch.where(prev_rb_valid_eff & ach_same_dim_b, prev_rb_w, wp_prev_pos_norm)
+    wp_ach_norm = torch.where(curr_rb_valid & wp_ach_same_dim_b, curr_rb_w, wp_pos_norm)
+    wp_prev_ach_norm = torch.where(prev_rb_valid_eff & wp_ach_same_dim_b, prev_rb_w, wp_prev_pos_norm)
 
     if units == "normalized":
         wp_lo_n = geom["wp_lo_norm"]
@@ -6128,6 +6306,7 @@ __all__ = [
     "compute_wired_readback_age_pair",
     "compute_wired_readback_pair",
     "compute_wired_readback_same_dim",
+    "compute_wired_write_point_readback_same_dim",
     "compute_write_point_geometry",
     "concat_compiled_wirings",
     "concat_sim_states",
