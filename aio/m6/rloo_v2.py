@@ -55,6 +55,7 @@ class CRNRLOOV2Config:
     op_clip: float = 4.0
     op_std_floor: float = 0.5
     quiet_op_std_floor: Optional[float] = None
+    surv_std_floor: float = 0.0
     adv_clip: Optional[float] = 4.0
     anchor_beta: float = 0.02
     anchor_space: Literal["delta_box", "y_tanh"] = "delta_box"
@@ -83,6 +84,8 @@ class CRNRLOOV2Config:
             math.isfinite(self.quiet_op_std_floor) and self.quiet_op_std_floor >= 0.0
         ):
             raise ValueError(f"quiet_op_std_floor must be >= 0 or None, got {self.quiet_op_std_floor}")
+        if not (math.isfinite(self.surv_std_floor) and self.surv_std_floor >= 0.0):
+            raise ValueError(f"surv_std_floor must be >= 0, got {self.surv_std_floor}")
         if self.adv_clip is not None and not (math.isfinite(self.adv_clip) and self.adv_clip > 0.0):
             raise ValueError(f"adv_clip must be > 0 or None, got {self.adv_clip}")
         if not (math.isfinite(self.anchor_beta) and self.anchor_beta > 0.0):
@@ -380,6 +383,7 @@ def compute_alive_only_crn_rloo_advantages(
     op_std_floor: Union[float, torch.Tensor] = 0.5,
     quiet_op_std_floor: Optional[float] = None,
     unit_quiet_mask: Optional[Union[torch.Tensor, bool]] = None,
+    surv_std_floor: float = 0.0,
     adv_clip: Optional[float] = 4.0,
     eps: float = 1e-4,
 ) -> AliveOnlyRLOOOutput:
@@ -406,6 +410,12 @@ def compute_alive_only_crn_rloo_advantages(
             preserving exact zero-mean `E[adv | alive_pre] == 0` identically per `(u, t)`.
         unit_quiet_mask: Optional sibling-invariant bool mask (`(U,)`, `(U, 1)`, `(U, T)`, or
             `(U, 1, T)`) selecting units that receive `quiet_op_std_floor`.
+        surv_std_floor: Optional return-scale floor applied to `adv_surv` LOO standardization
+            (`denom = max(sd_surv, surv_std_floor) + eps`, default `0.0` for legacy parity).
+            Damps near-zero survival spread when all siblings trip within a few ticks (eliminating
+            all-tripped gradient spikes) while leaving genuine mixed-survival contrast
+            (`sd_surv ~ 0.50`) completely untouched and preserving exact zero-mean
+            `E[adv_surv | alive_pre] == 0` identically.
         adv_clip: Optional maximum absolute magnitude of combined `adv` via zero-mean scaling.
         eps: Small denominator stabilizer for LOO std normalization.
 
@@ -433,6 +443,9 @@ def compute_alive_only_crn_rloo_advantages(
         raise ValueError(f"survival_weight must be >= 0, got {survival_weight}")
     if not (math.isfinite(sc) and sc > 0.0 and math.isfinite(oc) and oc > 0.0 and math.isfinite(ep) and ep > 0.0):
         raise ValueError(f"Invalid clip/eps params: survival_clip={survival_clip}, op_clip={op_clip}, eps={eps}")
+    ssf = float(surv_std_floor)
+    if not (math.isfinite(ssf) and ssf >= 0.0):
+        raise ValueError(f"surv_std_floor must be finite and >= 0, got {surv_std_floor}")
     if adv_clip is not None and not (math.isfinite(float(adv_clip)) and float(adv_clip) > 0.0):
         raise ValueError(f"adv_clip must be > 0 or None, got {adv_clip}")
 
@@ -489,7 +502,7 @@ def compute_alive_only_crn_rloo_advantages(
     #    - `adv_surv`: LOO strictly over all `alive_eff` siblings at tick `t` (gives tripping
     #      forks a sharp negative penalty at all `t <= k_trip` and zero effect at `t > k_trip`).
     adv_op = _masked_loo_standardize(r_op, survives_rem, clip_val=oc, eps=ep, std_floor=eff_op_std_floor)
-    adv_surv = _masked_loo_standardize(r_surv, alive_eff, clip_val=sc, eps=ep, std_floor=0.0)
+    adv_surv = _masked_loo_standardize(r_surv, alive_eff, clip_val=sc, eps=ep, std_floor=ssf)
 
     adv_comb = adv_op + sw * adv_surv
     adv = _proportional_zero_mean_clip(adv_comb, adv_clip, dim=1)
@@ -1188,6 +1201,7 @@ def compute_tail_augmented_rloo_advantages(
     op_std_floor: Union[float, torch.Tensor] = 0.5,
     quiet_op_std_floor: Optional[float] = None,
     unit_quiet_mask: Optional[Union[torch.Tensor, bool]] = None,
+    surv_std_floor: float = 0.0,
     adv_clip: Optional[float] = 4.0,
     eps: float = 1e-4,
 ) -> AliveOnlyRLOOOutput:
@@ -1220,6 +1234,7 @@ def compute_tail_augmented_rloo_advantages(
         op_std_floor=op_std_floor,
         quiet_op_std_floor=quiet_op_std_floor,
         unit_quiet_mask=unit_quiet_mask,
+        surv_std_floor=surv_std_floor,
         adv_clip=adv_clip,
         eps=eps,
     )
@@ -1241,6 +1256,7 @@ def compute_tail_augmented_rloo_advantages(
                 gamma=gamma, survival_weight=survival_weight, survival_clip=survival_clip,
                 op_clip=op_clip, op_std_floor=short_osf,
                 quiet_op_std_floor=quiet_op_std_floor, unit_quiet_mask=short_uqm,
+                surv_std_floor=surv_std_floor,
                 adv_clip=adv_clip, eps=eps,
             )
             win_short = short_out.adv[:, :, 0].argmax(dim=1)

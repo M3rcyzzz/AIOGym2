@@ -40,6 +40,7 @@ from aio.m4.m5_trainer import (
     M5_LINEAR_FAMILIES,
     M5_TRAIN_MECH_DAE,
     M5_TRAIN_MECH_NX,
+    M5_TRAIN_MECH_PLANTS,
     M5_TRAIN_SEED_MAX,
     M5_TRAIN_SEED_MIN,
     M5Ticket,
@@ -292,6 +293,83 @@ _MAINLINE_SLOT3_DOMS_NO_MO_20: tuple[str, ...] = (
 )
 _MAINLINE_BLIND_SHAPES_SISO: tuple[str, ...] = ("12x5", "12x5", "12x5", "2x2", "1x1", "1x1")
 _MAINLINE_BLIND_SHAPES_MIMO: tuple[str, ...] = ("12x5", "12x5", "12x5", "2x2", "24x10")
+
+_P2_LIN_FAM_NO_UNSTABLE: tuple[str, ...] = tuple(
+    f for f in _P2_LIN_FAM if f != "safety_trip_unstable"
+)
+
+# Mainline v2 4-slot stratified decks (Swarm S11 causal stability fixes: excludes
+# safety_trip_unstable from all slots, boosts long_delay_rhp across slots, and strengthens
+# mechanistic safety coverage incl. excstr & exothermic_cstr_direct with gapless deck picks)
+_MAINLINE_V2_SLOT0_FAMS: tuple[str, ...] = (
+    "standard_v2",
+    "boundary_park",
+    "long_delay_rhp",
+    "long_delay_rhp",
+    "step_load_shock",
+    "ill_conditioned_rga",
+)
+_MAINLINE_V2_SLOT1_FAMS: tuple[str, ...] = (
+    "standard_v2",
+    "boundary_park",
+    "long_delay_rhp",
+    "long_delay_rhp",
+    "long_delay_rhp",
+    "step_load_shock",
+    "grade_transition",
+    "strong_nonlinear",
+    "ill_conditioned_rga",
+    "multi_fault_stress",
+    "multi_fault_stress",
+    "multi_fault_stress",
+)
+_MAINLINE_V2_SLOT2_FAMS: tuple[str, ...] = (
+    tuple(f for f in M5_LINEAR_FAMILIES if f != "safety_trip_unstable")
+    + (
+        "long_delay_rhp",
+        "long_delay_rhp",
+        "long_delay_rhp",
+        "standard_v2",
+        "boundary_park",
+        "multi_fault_stress",
+        "constraint_conflict_cascade",
+    )
+)
+_MAINLINE_V2_SLOT3_DOMS_20: tuple[str, ...] = (
+    ("hflash_mech",) * 8
+    + ("hflash_blind",) * 5
+    + ("hflash_comp",) * 4
+    + ("hflash_mother",) * 3
+)
+_MAINLINE_V2_SLOT3_DOMS_NO_MO_20: tuple[str, ...] = (
+    ("hflash_mech",) * 10
+    + ("hflash_blind",) * 5
+    + ("hflash_comp",) * 5
+)
+_MAINLINE_V2_MECH_DECK: tuple[str, ...] = M5_TRAIN_MECH_PLANTS + (
+    "exothermic_cstr_direct",
+    "exothermic_cstr_direct",
+    "excstr",
+    "excstr",
+    "qtank",
+    "bldg",
+)
+assert frozenset(_MAINLINE_V2_MECH_DECK) == frozenset(M5_TRAIN_MECH_PLANTS)
+
+
+def _deck_pick_with_count(
+    items: Sequence[Any], draw_idx: int, salt_seed: int, tag: str
+) -> tuple[Any, int]:
+    """Deterministic `_deck_pick` returning `(picked, sub_draw_idx)` with gapless per-value indices."""
+    n = len(items)
+    ep, pos = divmod(int(draw_idx), n)
+    rng = random.Random(_mix_hash(salt_seed, ep, tag))
+    order = list(range(n))
+    rng.shuffle(order)
+    picked = items[order[pos]]
+    per_ep = sum(1 for x in items if x == picked)
+    before = sum(1 for idx_i in order[:pos] if items[idx_i] == picked)
+    return picked, ep * per_ep + before
 
 
 def assert_train_seed_in_band(seed: int, *, context: str = "env_seed") -> int:
@@ -576,6 +654,7 @@ class RLOOV2TrainConfig:
     defer_cf_scale: float = 5.0
     log_std_anchor_weight: float = 0.0
     surv_weight: float = 4.0
+    surv_std_floor: float = 0.0
     op_std_floor: float = 0.5
     quiet_op_std_floor: Optional[float] = None
     adv_clip: float = 4.0
@@ -615,7 +694,8 @@ class RLOOV2TrainConfig:
     use_work_order: bool = True
     use_mother_graph: bool = True
     include_siso: bool = True
-    sampling_profile: Literal["legacy", "balanced", "mainline"] = "legacy"
+    sampling_profile: Literal["legacy", "balanced", "mainline", "mainline_v2"] = "legacy"
+    exclude_unstable_trip: bool = False
     mainline_quiet_prob: Optional[float] = None
     guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast"
     optimizer: Literal["adamw", "muon_adamw"] = "adamw"
@@ -630,9 +710,10 @@ class RLOOV2TrainConfig:
     model_size: str = "small"
 
     def __post_init__(self) -> None:
-        if self.sampling_profile not in ("legacy", "balanced", "mainline"):
+        if self.sampling_profile not in ("legacy", "balanced", "mainline", "mainline_v2"):
             raise ValueError(
-                f"sampling_profile must be 'legacy', 'balanced', or 'mainline', got {self.sampling_profile!r}"
+                f"sampling_profile must be 'legacy', 'balanced', 'mainline', or 'mainline_v2', "
+                f"got {self.sampling_profile!r}"
             )
         if self.anchor_space not in ("delta_box", "y_tanh"):
             raise ValueError(f"anchor_space must be 'delta_box' or 'y_tanh', got {self.anchor_space!r}")
@@ -690,6 +771,7 @@ class RLOOV2TrainConfig:
             "defer_cf_margin",
             "log_std_anchor_weight",
             "surv_weight",
+            "surv_std_floor",
             "op_std_floor",
             "weight_decay",
             "ent_coef",
@@ -732,6 +814,7 @@ class RLOOV2TrainConfig:
         self.compile_model = bool(self.compile_model)
         self.compile_backend = str(self.compile_backend).strip() or "auto"
         self.bf16 = bool(self.bf16)
+        self.exclude_unstable_trip = bool(self.exclude_unstable_trip)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -804,7 +887,8 @@ def sample_rloo_v2_ticket(step_idx: int, cfg: RLOOV2TrainConfig) -> SearchTicket
                     cycle, bs, "m6_rloov2_ml_s2_sh",
                 )
             )
-            fam = str(_deck_pick(_P2_LIN_FAM, cycle, bs, "m6_rloov2_ml_s2_fam"))
+            lin_fam_deck = _P2_LIN_FAM_NO_UNSTABLE if cfg.exclude_unstable_trip else _P2_LIN_FAM
+            fam = str(_deck_pick(lin_fam_deck, cycle, bs, "m6_rloov2_ml_s2_fam"))
             hp = _u64_float(_mix_hash(bs, step_idx, "m6_rloov2_ml_s2_prior"))
             pm_s2: Literal["full", "primary_only", "mixed", "none"] = "full" if hp < 0.70 else "mixed"
             if ml_qp is None:
@@ -861,6 +945,100 @@ def sample_rloo_v2_ticket(step_idx: int, cfg: RLOOV2TrainConfig) -> SearchTicket
             max(1, min(int(cfg.batch_units), int(cfg.max_units_mech))), e_seed, w_seed, a_seed,
         )
 
+    if profile == "mainline_v2":
+        slot = int(step_idx) % 4
+        cycle = int(step_idx) // 4
+        ml_qp = None if cfg.mainline_quiet_prob is None else float(cfg.mainline_quiet_prob)
+        if slot == 0:
+            # Slot 0: Unwired full-prior linear MIMO with 33% long_delay_rhp (0% safety_trip_unstable)
+            sh = str(
+                _deck_pick(
+                    _MAINLINE_SLOT0_SHAPES_SISO if cfg.include_siso else _MAINLINE_SLOT0_SHAPES_MIMO,
+                    cycle, bs, "m6_rloov2_mlv2_s0_sh",
+                )
+            )
+            fam = str(_deck_pick(_MAINLINE_V2_SLOT0_FAMS, cycle, bs, "m6_rloov2_mlv2_s0_fam"))
+            quiet = hq < (0.12 if ml_qp is None else ml_qp)
+            return SearchTicket(
+                t_id, "hflash_linear", int(step_idx), fam, sh, _SEARCH_LINEAR_SHAPE_DIMS[sh],
+                None, None, None, "full", k0, "policy", quiet, False, _linear_bsz(sh), e_seed, w_seed, a_seed,
+            )
+        if slot == 1:
+            # Slot 1: Wired normal + multi_fault_stress + long_delay_rhp (0% safety_trip_unstable)
+            sh = str(_deck_pick(_MAINLINE_SLOT1_SHAPES, cycle, bs, "m6_rloov2_mlv2_s1_sh"))
+            fam = str(_deck_pick(_MAINLINE_V2_SLOT1_FAMS, cycle, bs, "m6_rloov2_mlv2_s1_fam"))
+            hp = _u64_float(_mix_hash(bs, step_idx, "m6_rloov2_mlv2_s1_prior"))
+            pm_s1 = "full" if hp < 0.75 else "mixed"
+            quiet_s1 = False if ml_qp is None else (hq < ml_qp)
+            return SearchTicket(
+                t_id, "hflash_linear", int(step_idx), fam, sh, _SEARCH_LINEAR_SHAPE_DIMS[sh],
+                None, None, None, pm_s1, k0, "policy", quiet_s1, bool(cfg.use_work_order),
+                _linear_bsz(sh), e_seed, w_seed, a_seed,
+            )
+        if slot == 2:
+            # Slot 2: Broad multi-scale linear generalist excluding safety_trip_unstable
+            sh = str(
+                _deck_pick(
+                    _MAINLINE_SLOT2_SHAPES_SISO if cfg.include_siso else _MAINLINE_SLOT2_SHAPES_MIMO,
+                    cycle, bs, "m6_rloov2_mlv2_s2_sh",
+                )
+            )
+            fam = str(_deck_pick(_MAINLINE_V2_SLOT2_FAMS, cycle, bs, "m6_rloov2_mlv2_s2_fam"))
+            hp = _u64_float(_mix_hash(bs, step_idx, "m6_rloov2_mlv2_s2_prior"))
+            pm_s2 = "full" if hp < 0.70 else "mixed"
+            if ml_qp is None:
+                quiet = (hq < 0.15) and (fam not in ("multi_fault_stress", "grade_transition"))
+            else:
+                quiet = hq < ml_qp
+            wired = bool(cfg.use_work_order) and (hw < (0.75 if fam == "multi_fault_stress" else 0.35))
+            return SearchTicket(
+                t_id, "hflash_linear", int(step_idx), fam, sh, _SEARCH_LINEAR_SHAPE_DIMS[sh],
+                None, None, None, pm_s2, k0, "policy", quiet, wired, _linear_bsz(sh), e_seed, w_seed, a_seed,
+            )
+        # Slot 3: Balanced generalist with stronger mechanistic safety share (40% mech, 25% blind, 20% comp, 15% mother)
+        s3_dom_raw, s3_sub_idx = _deck_pick_with_count(
+            _MAINLINE_V2_SLOT3_DOMS_20 if en_mo else _MAINLINE_V2_SLOT3_DOMS_NO_MO_20,
+            cycle, bs, "m6_rloov2_mlv2_s3_dom",
+        )
+        s3_dom = str(s3_dom_raw)
+        if s3_dom == "hflash_blind":
+            sh = str(
+                _deck_pick(
+                    _MAINLINE_BLIND_SHAPES_SISO if cfg.include_siso else _MAINLINE_BLIND_SHAPES_MIMO,
+                    s3_sub_idx, bs, "m6_rloov2_mlv2_s3_bsh",
+                )
+            )
+            fam = str(_deck_pick(_MAINLINE_V2_SLOT0_FAMS, s3_sub_idx, bs, "m6_rloov2_mlv2_s3_bfam"))
+            return SearchTicket(
+                t_id, "hflash_linear", int(step_idx), fam, sh, _SEARCH_LINEAR_SHAPE_DIMS[sh],
+                None, None, None, "none", k0, "prbs", hq < (0.10 if ml_qp is None else ml_qp),
+                False, _linear_bsz(sh), e_seed, w_seed, a_seed,
+            )
+        if s3_dom == "hflash_mech":
+            pl = str(_deck_pick(_MAINLINE_V2_MECH_DECK, s3_sub_idx, bs, "m6_rloov2_mlv2_s3_mech"))
+            heavy = (M5_TRAIN_MECH_NX.get(pl, 8) >= 40) or (pl in M5_TRAIN_MECH_DAE)
+            bsz = max(1, int(cfg.max_units_mech) // 2) if heavy else int(cfg.max_units_mech)
+            return SearchTicket(
+                t_id, "hflash_mech", int(step_idx), pl, "mech", None, None, None, None, "full", k0, "policy",
+                hq < (0.12 if ml_qp is None else ml_qp), bool(cfg.use_work_order) and (hw < 0.50),
+                max(1, min(int(cfg.batch_units), bsz)), e_seed, w_seed, a_seed,
+            )
+        if s3_dom == "hflash_mother" and en_mo:
+            topo = str(_deck_pick(TRAIN_MOTHER_TOPOLOGIES, s3_sub_idx, bs, "m6_rloov2_mlv2_s3_mo"))
+            return SearchTicket(
+                t_id, "hflash_mother", int(step_idx), f"mother:{topo}", "mother", None, None, None, topo,
+                "full", k0, "policy", hq < (0.10 if ml_qp is None else ml_qp),
+                bool(cfg.use_work_order) and (hw < 0.50),
+                max(1, min(int(cfg.batch_units), int(cfg.max_units_mech))), e_seed, w_seed, a_seed,
+            )
+        cf, cz, ct = _deck_pick(M5_COMP_COMBOS, s3_sub_idx, bs, "m6_rloov2_mlv2_s3_comp")
+        return SearchTicket(
+            t_id, "hflash_comp", int(step_idx), f"{cf}:{cz}z:{ct}", f"comp_{cz}z", None, int(cz), str(ct), None,
+            "full", k0, "policy", hq < (0.10 if ml_qp is None else ml_qp),
+            bool(cfg.use_work_order) and (hw < 0.50),
+            max(1, min(int(cfg.batch_units), int(cfg.max_units_mech))), e_seed, w_seed, a_seed,
+        )
+
     balanced = profile == "balanced"
     dom_deck = (_P2_DOM_BALANCED_20 if en_mo else _P2_DOM_BALANCED_NO_MO_20) if balanced else (_P2_DOM_20 if en_mo else _P2_DOM_NO_MO_20)
     prior_deck = _P2_PRIOR_BALANCED_20 if balanced else _P2_PRIOR_20
@@ -877,7 +1055,8 @@ def sample_rloo_v2_ticket(step_idx: int, cfg: RLOOV2TrainConfig) -> SearchTicket
                 "m6_rloov2_shape_siso_v1" if cfg.include_siso else "m6_rloov2_shape",
             )
         )
-        fam = str(_deck_pick(_P2_LIN_FAM, step_idx, bs, "m6_rloov2_linfam"))
+        lin_fam_deck = _P2_LIN_FAM_NO_UNSTABLE if cfg.exclude_unstable_trip else _P2_LIN_FAM
+        fam = str(_deck_pick(lin_fam_deck, step_idx, bs, "m6_rloov2_linfam"))
         quiet = (hq < 0.12) and (fam not in ("multi_fault_stress", "safety_trip_unstable", "grade_transition"))
         normal_wired_p = 0.50 if balanced else 0.65
         wired = bool(cfg.use_work_order) and (hw < (0.75 if fam == "multi_fault_stress" else normal_wired_p))
@@ -1000,7 +1179,7 @@ def _build_continuous_handover_batch(
     k0 = int(cfg.prefix_choices[int(_mix_hash(bs, step_idx, "m6_rloov2_cont_k0") % len(cfg.prefix_choices))])
     cont_qp = (
         float(cfg.mainline_quiet_prob)
-        if (str(cfg.sampling_profile) == "mainline" and cfg.mainline_quiet_prob is not None)
+        if (str(cfg.sampling_profile) in ("mainline", "mainline_v2") and cfg.mainline_quiet_prob is not None)
         else 0.10
     )
     quiet = _u64_float(_mix_hash(bs, step_idx, "m6_rloov2_cont_quiet")) < cont_qp
@@ -1369,7 +1548,7 @@ def build_dual_control_blind_batch(
     )
     pi_qp = (
         float(cfg.mainline_quiet_prob)
-        if (str(cfg.sampling_profile) == "mainline" and cfg.mainline_quiet_prob is not None)
+        if (str(cfg.sampling_profile) in ("mainline", "mainline_v2") and cfg.mainline_quiet_prob is not None)
         else 0.15
     )
     quiet = _u64_float(_mix_hash(bs, step_idx, "m6_rloov2_dc_pi_quiet")) < pi_qp
@@ -1431,7 +1610,7 @@ def build_dual_control_blind_batch(
 def _is_dual_control_step(step_idx: int, cfg: RLOOV2TrainConfig, *, custom_env_pipeline: bool = False) -> bool:
     if custom_env_pipeline or float(cfg.dual_control_blind_prob) <= 0.0:
         return False
-    if str(cfg.sampling_profile) == "mainline" and (int(step_idx) % 4) != 3:
+    if str(cfg.sampling_profile) in ("mainline", "mainline_v2") and (int(step_idx) % 4) != 3:
         return False
     return (
         _u64_float(_mix_hash(int(cfg.seed) + 109_000, int(step_idx), "m6_rloov2_use_dual_ctrl"))
@@ -1442,7 +1621,7 @@ def _is_dual_control_step(step_idx: int, cfg: RLOOV2TrainConfig, *, custom_env_p
 def _is_continuous_handover_step(step_idx: int, cfg: RLOOV2TrainConfig, *, custom_env_pipeline: bool = False) -> bool:
     if custom_env_pipeline or (not bool(cfg.use_handover_curriculum)):
         return False
-    if str(cfg.sampling_profile) == "mainline" and (int(step_idx) % 4) != 3:
+    if str(cfg.sampling_profile) in ("mainline", "mainline_v2") and (int(step_idx) % 4) != 3:
         return False
     return (
         _u64_float(_mix_hash(int(cfg.seed) + 93_000, int(step_idx), "m6_rloov2_use_cont"))
@@ -2753,6 +2932,7 @@ class RLOOV2Trainer:
             op_std_floor=float(cfg.op_std_floor),
             quiet_op_std_floor=cfg.quiet_op_std_floor,
             unit_quiet_mask=(uqm if cfg.quiet_op_std_floor is not None else None),
+            surv_std_floor=float(cfg.surv_std_floor),
             adv_clip=float(cfg.adv_clip),
         )
         adv_ugt = rloo_out.adv
