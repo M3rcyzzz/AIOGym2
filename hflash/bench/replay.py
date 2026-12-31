@@ -175,11 +175,31 @@ def export_replay(
         res = runner.run([run_b], ctl, steps=n_steps, trace_indices=[t_idx])
         assert res.trace is not None
         unit_l = float(res.unit_losses[t_idx].item())
+        first_trip_rec: Optional[dict[str, Any]] = None
+        if res.interlock_audit is not None:
+            for tr_rec in res.interlock_audit.get("first_trips", ()):
+                if int(tr_rec["unit"]) == int(t_idx):
+                    first_trip_rec = dict(tr_rec)
+                    first_trip_rec["unit"] = i
+                    break
+        trip_dirs_seq: list[list[str]] = []
+        for step_rec in res.trace:
+            lo_h = step_rec.get("trip_lo_hit")
+            hi_h = step_rec.get("trip_hi_hit")
+            if lo_h is not None and hi_h is not None:
+                lo_r = _pick(lo_h[0], active_rows)
+                hi_r = _pick(hi_h[0], active_rows)
+                trip_dirs_seq.append(
+                    ["both" if (l_ and h_) else ("lo" if l_ else ("hi" if h_ else "")) for l_, h_ in zip(lo_r, hi_r)]
+                )
+            else:
+                trip_dirs_seq.append([""] * len(active_rows))
         entry: dict[str, Any] = {
             "privileged": is_priv,
             "mean_loss": round(unit_l, 6),
             "failed": bool(res.failed[0, t_idx].item()),
             "tripped": bool(res.tripped[0, t_idx].item()),
+            "first_trip": first_trip_rec,
             "y_true": [_round_list(_pick(step["y_true"][0], active_rows), 5) for step in res.trace],
             "y_meas": [_round_list(_pick(step["y_meas"][0], active_rows), 5) for step in res.trace],
             "target": [_round_list(_pick(step["target"][0], active_rows), 5) for step in res.trace],
@@ -188,6 +208,8 @@ def export_replay(
             "ok_hi": [_round_list(_pick(step["ok_hi"][0], active_rows), 5) for step in res.trace],
             "u": [_round_list(_pick(step["u"][0], active_mvs), 4) for step in res.trace],
             "outside": [_pick(step["outside"][0], active_rows) for step in res.trace],
+            "viol": [_round_list(_pick(step["viol"][0], active_rows), 5) for step in res.trace],
+            "trip_dir": trip_dirs_seq,
             "loss": [round(float(step["loss"][0]), 5) for step in res.trace],
         }
         if scale is not None and scale.hold_losses.size == batch.n:

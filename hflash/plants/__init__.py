@@ -34,6 +34,12 @@ from hflash.plants.long_delay_handover import (
 from hflash.plants.mech_builder import build_mech, freeze_mech, next_mech_window, plant_fingerprint, thaw_mech
 from hflash.plants.modern_suite import MODERN_META, MODERN_PLANTS
 from hflash.plants.physical_field import PHYSICAL_REGIMES, PhysicalField
+from hflash.plants.pure_control import (
+    F_PURE_SPEC,
+    PureControlArena,
+    legacy_score_basis,
+    make_pure_control_arena,
+)
 from hflash.plants.pretrain_suite import MECH_PRETRAIN_FAMILIES, PRETRAIN_META, PRETRAIN_PLANTS
 from hflash.plants.prior import (
     DMAX,
@@ -92,6 +98,7 @@ __all__ = [
     "FAMILY_MAP_VERSION",
     "FAMILY_NAMES_BY_ID",
     "FAMILY_SPECS",
+    "F_PURE_SPEC",
     "HELDOUT_CORE",
     "HORIZON",
     "INCUMBENT_MODES",
@@ -111,6 +118,7 @@ __all__ = [
     "PRETRAIN_PLANTS",
     "PhysicalField",
     "PlantInfo",
+    "PureControlArena",
     "REGISTRY",
     "SCENE_KINDS",
     "SHOCK_KINDS",
@@ -134,8 +142,10 @@ __all__ = [
     "concat_batches",
     "freeze_mech",
     "get_plant",
+    "legacy_score_basis",
     "list_plants",
     "make_long_delay_pid_handover_batch",
+    "make_pure_control_arena",
     "next_mech_window",
     "next_window",
     "operable_interior",

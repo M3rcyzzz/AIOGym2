@@ -91,6 +91,9 @@ class PhysicalField:
         randomize_u_eq: bool = True,
         archive_k: int | None = None,
         wrong_archive_prob: float = 0.0,
+        latch_prehistory_trips: bool = False,
+        clean_handover: bool = False,
+        pure_control: bool = False,
     ) -> None:
         if regime not in PHYSICAL_REGIMES:
             raise ValueError(f"Unsupported regime: {regime!r}")
@@ -128,6 +131,14 @@ class PhysicalField:
         self.substeps = int(substeps)
         self.randomize_u_eq = bool(randomize_u_eq)
         self.wrong_archive_prob = float(wrong_archive_prob)
+        self.latch_prehistory_trips = bool(latch_prehistory_trips)
+        self.clean_handover = bool(clean_handover)
+        self.pure_control = bool(pure_control)
+        self.score_basis: str = (
+            "pure_process_control"
+            if (self.pure_control or regime != "econ_dispatch")
+            else "process_plus_economic"
+        )
         self.trip_limit = 2.6
 
         # Separate RNG streams: g_plant is strictly independent of (dt_override, steps, archive_k)
@@ -424,10 +435,11 @@ class PhysicalField:
 
         cm = zero(self.b, self.c)
         mm = zero(self.b, self.m)
+        spec_price = zero(self.b, self.m) if self.pure_control else self.price
         self.spec = torch.cat(
             (
                 torch.stack((cm - 2.2, cm + 2.2, cm + 0.15, self.weights, self.zmask, cm), dim=-1),
-                torch.stack((mm - 1.0, mm + 1.0, self.rate, mm + self.move_weight, mm, self.price), dim=-1),
+                torch.stack((mm - 1.0, mm + 1.0, self.rate, mm + self.move_weight, mm, spec_price), dim=-1),
             ),
             dim=1,
         )
@@ -449,9 +461,27 @@ class PhysicalField:
 
         self._sub_peak_viol = zero(self.b)
         self._sub_trip = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self._sub_trip_started_inflight = torch.zeros(self.b, device=dev, dtype=torch.bool)
         self.last_max_viol = zero(self.b)
         self.last_any_viol = torch.zeros(self.b, device=dev, dtype=torch.bool)
         self.last_econ_cost = zero(self.b)
+        self.last_process_cost = zero(self.b)
+
+        # Handover attribution & causal reachability state (#796)
+        self._in_prehistory = True
+        self._handover_ptr_sub = 0
+        self.handover_min_delay_sub = self.delay_sub.amin(dim=1)
+        self.handover_first_controllable_tick = (self.handover_min_delay_sub // self.substeps) + 1
+        self.prehistory_trip_count = torch.zeros(self.b, device=dev, dtype=torch.long)
+        self.prehistory_had_trip = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.prehistory_tripped_at_handover = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.prehistory_max_abs_phys = zero(self.b)
+        self.first_trip_step = torch.full((self.b,), -1, device=dev, dtype=torch.long)
+        # 0=safe, 1=prehistory, 2=inflight_uncontrollable, 3=controllable, 4=numeric_fail
+        self.first_trip_kind = torch.zeros(self.b, device=dev, dtype=torch.long)
+        self.last_new_prehistory_trip = zero(self.b)
+        self.last_new_inflight_trip = zero(self.b)
+        self.last_new_controllable_trip = zero(self.b)
 
         self.snap = zero(self.b, self.c + self.m, F_REC)
         self.snap[:, :, 1] = 1.0
@@ -468,6 +498,10 @@ class PhysicalField:
         zero_cmd = zero(self.b, self.m)
         self._record(zero_cmd, 0)
         full_hist[:, 0] = self.snap
+
+        _clean_init_snap: dict[str, Any] | None = None
+        if self.clean_handover:
+            _clean_init_snap = self._snapshot_dynamic_state()
 
         if regime in ("quiet", "boundary_quiet") or history == "quiet":
             for k in range(self.w):
@@ -657,7 +691,61 @@ class PhysicalField:
         self.target = self.goal1
         self.snap[:, : self.c, 3] = self.target
         full_hist[:, -1] = self.snap
-        self.dead.zero_()
+
+        self._in_prehistory = False
+        self._handover_ptr_sub = int(self.ptr_sub)
+        self.prehistory_tripped_at_handover = self._sub_trip.clone()
+
+        if self.clean_handover and _clean_init_snap is not None:
+            inflight_bad = self._probe_inflight_uncontrollable_trips()
+            bad_ho = self.prehistory_had_trip | inflight_bad
+            if bool(bad_ho.any()):
+                post_snap = self._snapshot_dynamic_state()
+                post_hist = full_hist.clone()
+                post_trip_cnt = self.prehistory_trip_count.clone()
+                post_had_trip = self.prehistory_had_trip.clone()
+                post_at_ho = self.prehistory_tripped_at_handover.clone()
+                post_max_phys = self.prehistory_max_abs_phys.clone()
+
+                # Replay only affected units from exact equilibrium with zero action so they
+                # enter takeover clean with zero prehistory or unavoidable in-flight trips (#796).
+                self._restore_dynamic_state(_clean_init_snap)
+                self._in_prehistory = True
+                self.prehistory_trip_count.zero_()
+                self.prehistory_had_trip.zero_()
+                self.prehistory_max_abs_phys.zero_()
+                clean_hist = zero(self.b, self.w + 1, self.c + self.m, F_REC)
+                self._record(zero_cmd, 0)
+                clean_hist[:, 0] = self.snap
+                for k_c in range(self.w):
+                    self._advance(zero_cmd)
+                    self._record(zero_cmd, k_c + 1)
+                    clean_hist[:, k_c + 1] = self.snap
+                self.time = 0
+                self.target = self.goal1
+                self.snap[:, : self.c, 3] = self.target
+                clean_hist[:, -1] = self.snap
+                self._in_prehistory = False
+                self._handover_ptr_sub = int(self.ptr_sub)
+                clean_at_ho = self._sub_trip.clone()
+
+                self._blend_dynamic_state(bad_ho, post_snap)
+                full_hist = torch.where(bad_ho[:, None, None, None], clean_hist, post_hist)
+                self.prehistory_trip_count = torch.where(bad_ho, self.prehistory_trip_count, post_trip_cnt)
+                self.prehistory_had_trip = torch.where(bad_ho, self.prehistory_had_trip, post_had_trip)
+                self.prehistory_tripped_at_handover = torch.where(bad_ho, clean_at_ho, post_at_ho)
+                self.prehistory_max_abs_phys = torch.where(bad_ho, self.prehistory_max_abs_phys, post_max_phys)
+
+        if self.latch_prehistory_trips:
+            self.dead = self.prehistory_had_trip.clone()
+            self.first_trip_step = torch.where(
+                self.prehistory_had_trip, torch.zeros_like(self.first_trip_step), self.first_trip_step
+            )
+            self.first_trip_kind = torch.where(
+                self.prehistory_had_trip, torch.ones_like(self.first_trip_kind), self.first_trip_kind
+            )
+        else:
+            self.dead.zero_()
 
         self.archive: torch.Tensor | None = None
         self.archive_corrupted = torch.zeros(self.b, device=dev, dtype=torch.bool)
@@ -692,7 +780,9 @@ class PhysicalField:
         bsz = self.q.shape[0]
         dev = self.q.device
         peak_viol = torch.zeros(bsz, device=dev, dtype=torch.float32)
+        peak_abs_phys = torch.zeros(bsz, device=dev, dtype=torch.float32)
         any_trip = torch.zeros(bsz, device=dev, dtype=torch.bool)
+        trip_started_inflight = torch.zeros(bsz, device=dev, dtype=torch.bool)
         cv_lo = self.spec[:, : self.c, 0]
         cv_hi = self.spec[:, : self.c, 1]
 
@@ -711,7 +801,13 @@ class PhysicalField:
 
             v_sub = torch.maximum((cv_lo - phys_sub).relu(), (phys_sub - cv_hi).relu()).max(dim=1).values
             peak_viol = torch.maximum(peak_viol, v_sub)
-            any_trip = any_trip | (phys_sub.abs() > self.trip_limit).any(dim=1)
+            abs_p = phys_sub.abs().max(dim=1).values
+            peak_abs_phys = torch.maximum(peak_abs_phys, abs_p)
+            sub_trip_now = (phys_sub.abs() > self.trip_limit).any(dim=1)
+            if not self._in_prehistory:
+                sub_inflight = self.ptr_sub < (self._handover_ptr_sub + self.handover_min_delay_sub)
+                trip_started_inflight = trip_started_inflight | (sub_trip_now & (~any_trip) & sub_inflight)
+            any_trip = any_trip | sub_trip_now
             self.ptr_sub += 1
 
             if self.regime == "delayed_lab":
@@ -737,7 +833,134 @@ class PhysicalField:
         self.phys = phys_sub
         self._sub_peak_viol = peak_viol
         self._sub_trip = any_trip
+        self._sub_trip_started_inflight = trip_started_inflight
+        if self._in_prehistory:
+            self.prehistory_trip_count = self.prehistory_trip_count + any_trip.long()
+            self.prehistory_had_trip = self.prehistory_had_trip | any_trip
+            self.prehistory_max_abs_phys = torch.maximum(self.prehistory_max_abs_phys, peak_abs_phys)
         self.time += 1
+
+    _DYN_STATE_TENSORS: tuple[str, ...] = (
+        "q",
+        "a",
+        "pole",
+        "fast_pole",
+        "stock",
+        "load",
+        "phys",
+        "y",
+        "target",
+        "mob",
+        "buf_sub",
+        "zoh_y",
+        "snap",
+        "_lab_val",
+        "_lab_t_sample",
+        "_lab_t_deliver",
+        "_lab_write_idx",
+        "_lab_next_n",
+        "_lab_last_val",
+        "_lab_last_t_sample",
+        "lab_y",
+        "lab_age_ticks",
+        "_sub_peak_viol",
+        "_sub_trip",
+        "_sub_trip_started_inflight",
+    )
+
+    def _snapshot_dynamic_state(self) -> dict[str, Any]:
+        snap: dict[str, Any] = {"time": int(self.time), "ptr_sub": int(self.ptr_sub)}
+        for k_s in self._DYN_STATE_TENSORS:
+            snap[k_s] = getattr(self, k_s).clone()
+        return snap
+
+    def _restore_dynamic_state(self, snap: dict[str, Any]) -> None:
+        self.time = int(snap["time"])
+        self.ptr_sub = int(snap["ptr_sub"])
+        for k_s in self._DYN_STATE_TENSORS:
+            setattr(self, k_s, snap[k_s].clone())
+
+    def _blend_dynamic_state(self, keep_current_mask: torch.Tensor, other_snap: dict[str, Any]) -> None:
+        for k_s in self._DYN_STATE_TENSORS:
+            cur = getattr(self, k_s)
+            oth = other_snap[k_s]
+            m_view = keep_current_mask.view(-1, *([1] * (cur.ndim - 1)))
+            setattr(self, k_s, torch.where(m_view, cur, oth))
+
+    @torch.no_grad()
+    def _probe_inflight_uncontrollable_trips(self) -> torch.Tensor:
+        """Exact substep probe detecting units guaranteed to trip before any takeover command exits `buf_sub`."""
+        max_sub = int(self.handover_min_delay_sub.max().item())
+        bsz = self.q.shape[0]
+        dev = self.q.device
+        if max_sub <= 0:
+            return torch.zeros(bsz, device=dev, dtype=torch.bool)
+        pole = self.pole.clone()
+        fast_pole = self.fast_pole.clone()
+        stock = self.stock.clone()
+        load = self.load.clone()
+        buf_sub = self.buf_sub
+        ptr = int(self._handover_ptr_sub)
+        tripped = torch.zeros(bsz, device=dev, dtype=torch.bool)
+        for s_off in range(max_sub):
+            in_win = s_off < self.handover_min_delay_sub
+            read_idx = torch.remainder(ptr - self.delay_sub, self.sub_length).unsqueeze(1)
+            ue = buf_sub.gather(1, read_idx).squeeze(1)
+            pole = pole + self.sub_alpha * (ue - pole)
+            fast_pole = fast_pole + self.sub_fast_a * (ue - fast_pole)
+            z = pole + self.inv * (pole - fast_pole)
+            y = torch.bmm(self.gain, z.unsqueeze(-1)).squeeze(-1) + load
+            stock = self.sub_stock_decay * stock + (1.0 - self.sub_stock_decay) * self.stock_gain * y
+            phys_sub = y + self.integral * (stock - y)
+            if self.regime == "nonlinear":
+                phys_sub = 1.28 * torch.tanh(0.91 * phys_sub)
+            tripped = tripped | (in_win & (phys_sub.abs() > self.trip_limit).any(dim=1))
+            ptr += 1
+        return tripped
+
+    def handover_safety_audit(self) -> dict[str, Any]:
+        """Return raw vs handover-attributed safety breakdown separating prehistory, in-flight, and controllable trips (#796)."""
+        kind_names = {0: "safe", 1: "prehistory", 2: "inflight_uncontrollable", 3: "controllable", 4: "numeric_fail"}
+        dead_cpu = self.dead.detach().cpu()
+        kind_cpu = self.first_trip_kind.detach().cpu()
+        pre_had = self.prehistory_had_trip.detach().cpu()
+        pre_at_ho = self.prehistory_tripped_at_handover.detach().cpu()
+        pre_cnt = self.prehistory_trip_count.detach().cpu()
+        step_cpu = self.first_trip_step.detach().cpu()
+        min_del = self.handover_min_delay_sub.detach().cpu()
+        first_ctrl = self.handover_first_controllable_tick.detach().cpu()
+
+        n_tot = int(dead_cpu.numel())
+        n_raw_safe = int((~dead_cpu).sum().item())
+        is_pre = (kind_cpu == 1) | pre_had
+        is_inf = (kind_cpu == 2) & (~is_pre)
+        is_ctrl = (kind_cpu == 3) & (~is_pre)
+        is_num = (kind_cpu == 4) & (~is_pre)
+        eligible = (~is_pre) & (~is_inf)
+        n_elig = int(eligible.sum().item())
+        n_elig_safe = int((eligible & (~dead_cpu)).sum().item())
+
+        return {
+            "n_units": n_tot,
+            "raw_safe_rate": float(n_raw_safe) / float(max(n_tot, 1)),
+            "controllable_safe_rate": (float(n_elig_safe) / float(n_elig)) if n_elig > 0 else None,
+            "n_raw_safe": n_raw_safe,
+            "n_controllable_eligible": n_elig,
+            "n_controllable_safe": n_elig_safe,
+            "n_prehistory_trip": int(is_pre.sum().item()),
+            "n_inflight_uncontrollable_trip": int(is_inf.sum().item()),
+            "n_controllable_trip": int(is_ctrl.sum().item()),
+            "n_numeric_fail": int(is_num.sum().item()),
+            "prehistory_trip_count": [int(x) for x in pre_cnt.tolist()],
+            "prehistory_had_trip": [bool(x) for x in pre_had.tolist()],
+            "prehistory_tripped_at_handover": [bool(x) for x in pre_at_ho.tolist()],
+            "handover_min_delay_sub": [int(x) for x in min_del.tolist()],
+            "handover_first_controllable_tick": [int(x) for x in first_ctrl.tolist()],
+            "first_trip_step": [int(x) for x in step_cpu.tolist()],
+            "first_trip_category": [kind_names[int(x)] for x in kind_cpu.tolist()],
+            "raw_tripped": [bool(x) for x in dead_cpu.tolist()],
+            "controllable_eligible": [bool(x) for x in eligible.tolist()],
+        }
 
     def _record(self, a: torch.Tensor, index: int) -> None:
         c = self.c
@@ -803,30 +1026,59 @@ class PhysicalField:
             + self.move_weight[:, 0] * move.square().mean(1)
             + 0.018 * change.mean(1)
         )
-        econ = (self.price * (0.5 * (self.a + 1.0))).mean(dim=1) * active * self.dt_scale
+        if self.pure_control:
+            econ = torch.zeros_like(loss)
+            num_fail_now = ~torch.isfinite(loss)
+        else:
+            econ = (self.price * (0.5 * (self.a + 1.0))).mean(dim=1) * active * self.dt_scale
+            num_fail_now = (~torch.isfinite(loss)) | (~torch.isfinite(econ))
         self.last_econ_cost = econ
 
-        num_fail_now = (~torch.isfinite(loss)) | (~torch.isfinite(econ))
         trip = self._sub_trip | num_fail_now
         newtrip = trip & (~prev_dead)
         new_num_fail = num_fail_now & (~prev_dead)
         new_proc_trip = (self._sub_trip & (~num_fail_now)) & (~prev_dead)
+        new_prehist_trip = new_proc_trip & self.prehistory_had_trip
+        new_inflight_trip = new_proc_trip & (~self.prehistory_had_trip) & self._sub_trip_started_inflight
+        new_ctrl_trip = new_proc_trip & (~self.prehistory_had_trip) & (~self._sub_trip_started_inflight)
         self.dead = prev_dead | trip
         self.last_max_viol = self._sub_peak_viol * active
         self.last_any_viol = ((self._sub_peak_viol > 0.0) | trip) & (~prev_dead)
-        raw_op = torch.nan_to_num((loss * self.dt_scale) * active + econ, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
+        proc_op = torch.nan_to_num((loss * self.dt_scale) * active, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
+        raw_op = proc_op if self.pure_control else torch.nan_to_num((loss * self.dt_scale) * active + econ, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
         post_ev = 0.5 * newtrip.float() + (self.dead.float() * 3.0) * self.dt_scale
         self.last_new_process_trip = new_proc_trip.float()
+        self.last_new_prehistory_trip = new_prehist_trip.float()
+        self.last_new_inflight_trip = new_inflight_trip.float()
+        self.last_new_controllable_trip = new_ctrl_trip.float()
         self.last_new_numeric_fail = new_num_fail.float()
         self.last_new_auth_exit = torch.zeros_like(active)
         self.last_raw_op_cost = raw_op
         self.last_post_event_cost = post_ev
+        self.last_process_cost = (loss * self.dt_scale) * active + post_ev
+
+        step_1idx = torch.full_like(self.first_trip_step, int(t) + 1)
+        self.first_trip_step = torch.where((self.first_trip_step < 0) & newtrip, step_1idx, self.first_trip_step)
+        kind_now = torch.where(
+            new_num_fail,
+            torch.full_like(self.first_trip_kind, 4),
+            torch.where(
+                new_prehist_trip,
+                torch.ones_like(self.first_trip_kind),
+                torch.where(
+                    new_inflight_trip,
+                    torch.full_like(self.first_trip_kind, 2),
+                    torch.where(new_ctrl_trip, torch.full_like(self.first_trip_kind, 3), self.first_trip_kind),
+                ),
+            ),
+        )
+        self.first_trip_kind = torch.where((self.first_trip_kind == 0) & newtrip, kind_now, self.first_trip_kind)
         # Cost dimensions (explicit physical-time accounting, Issue #423):
-        #   - Running tracking/zone loss, economic operating rate, and ongoing tripped downtime
-        #     integrate over physical time via `dt_scale = dt / dt_nom`.
+        #   - Running tracking/zone loss, economic operating rate (omitted when pure_control=True),
+        #     and ongoing tripped downtime integrate over physical time via `dt_scale = dt / dt_nom`.
         #   - One-time trip event penalty (`0.5 * newtrip`) is strictly per-event.
         #   - Valve stroke wear (`move`, `change`) is scaled per physical stroke.
-        cost = (
+        cost = self.last_process_cost if self.pure_control else (
             (loss * self.dt_scale) * active
             + econ
             + 0.5 * newtrip.float()

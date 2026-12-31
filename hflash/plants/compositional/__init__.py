@@ -18,9 +18,17 @@ from hflash.plants.compositional.networks import (
     ThermalNetwork,
 )
 
+from hflash.plants.pure_control import (
+    F_PURE_SPEC,
+    PureControlArena,
+    legacy_score_basis,
+    make_pure_control_arena,
+)
+
 __all__ = [
     "F_REC",
     "F_SPEC",
+    "F_PURE_SPEC",
     "F_PRIOR",
     "COMPOSITIONAL_FAMILIES",
     "TRAIN_NET_Z",
@@ -35,4 +43,7 @@ __all__ = [
     "ParallelUtilityNetwork",
     "QualityInventoryNet",
     "COMPOSITIONAL_CLASSES",
+    "PureControlArena",
+    "legacy_score_basis",
+    "make_pure_control_arena",
 ]

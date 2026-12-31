@@ -323,6 +323,33 @@ def compute_y_true(
     return y * c["rowm"]
 
 
+def _stable_pow_cpu(base: torch.Tensor, exp: torch.Tensor, *, align: int = 64) -> torch.Tensor:
+    """Batch-size-invariant elementwise `base ** exp` on CPU (#795).
+
+    PyTorch CPU `pow` dispatches full SIMD chunks to vectorized libm/SLEEF and any trailing
+    remainder elements to scalar `std::pow`, which can differ by 1 ULP across batch sizes
+    or row indices (e.g. row 0 vs row 16 of a 21-row batch). Padding the flattened CPU input
+    with `1.0 ** 1.0 = 1.0` to a multiple of `align` (64, dividing NEON/SSE/AVX2/AVX-512
+    vector unroll widths for both FP32 and FP64) routes every row through the exact same
+    vectorized kernel with zero overhead on GPU devices and bit-exact parity on aligned batches.
+    """
+    if base.device.type != "cpu" and exp.device.type != "cpu":
+        return base ** exp
+    b_t, e_t = torch.broadcast_tensors(base, exp)
+    flat_b = b_t.reshape(-1)
+    flat_e = e_t.reshape(-1)
+    n = flat_b.numel()
+    rem = n % align
+    if rem == 0:
+        return base ** exp
+    pad = align - rem
+    out = (
+        torch.nn.functional.pad(flat_b, (0, pad), value=1.0)
+        ** torch.nn.functional.pad(flat_e, (0, pad), value=1.0)
+    )[:n]
+    return out.reshape(b_t.shape)
+
+
 def compute_phi(
     xv: torch.Tensor,
     d: torch.Tensor,
@@ -334,7 +361,7 @@ def compute_phi(
     nd_eff = (d.shape[1] // 2) if nd is None else int(nd)
     src = torch.cat((xv, (d[:, :nd_eff] + 1.0) * 0.5), dim=1) if (nd_eff > 0 and d.shape[1] >= nd_eff) else xv
     load = torch.gather(src, 1, c["jload"][:, None].clamp(0, max(src.shape[1] - 1, 0)))[:, 0].clamp(0.0, 1.0)
-    w = ((load + 0.25) / (c["uref"] + 0.25)) ** c["kap"]
+    w = _stable_pow_cpu((load + 0.25) / (c["uref"] + 0.25), c["kap"])
     return torch.where(c["warp"] > 0, w, 1.0).clamp(0.33, 3.0)
 
 
@@ -786,8 +813,18 @@ def step_linear(
         sr, si, l1, l2, fl = (x.nan_to_num(0.0, 0.0, 0.0) for x in (sr, si, l1, l2, fl))
 
         yt = compute_y_true(v, P, d, c, nd=nd, use_non_monotone=batch._has_non_monotone, buf=buf, nmv=nmv)
+        trip_lo_hit: Optional[torch.Tensor] = None
+        trip_hi_hit: Optional[torch.Tensor] = None
+        trip_margin_lo: Optional[torch.Tensor] = None
+        trip_margin_hi: Optional[torch.Tensor] = None
         if "trip_lo" in c and "trip_hi" in c:
-            syn_trip = ((c["rowm"] > 0) & ((yt < c["trip_lo"]) | (yt > c["trip_hi"]))).any(dim=-1)
+            row_active = c["rowm"] > 0
+            trip_lo_hit = row_active & (yt < c["trip_lo"])
+            trip_hi_hit = row_active & (yt > c["trip_hi"])
+            inf_s = _scalar_const(float("inf"), batch.device, phys_dtype)
+            trip_margin_lo = torch.where(row_active, yt - c["trip_lo"], inf_s)
+            trip_margin_hi = torch.where(row_active, c["trip_hi"] - yt, inf_s)
+            syn_trip = (trip_lo_hit | trip_hi_hit).any(dim=-1)
             trip = trip | syn_trip
             tripped = tripped | syn_trip
 
@@ -953,5 +990,9 @@ def step_linear(
             zlo=zlo,
             zhi=zhi,
             trip_unresolved=trip_unres,
+            trip_lo_hit=trip_lo_hit,
+            trip_hi_hit=trip_hi_hit,
+            trip_margin_lo=trip_margin_lo,
+            trip_margin_hi=trip_margin_hi,
         )
         return new_st, out
