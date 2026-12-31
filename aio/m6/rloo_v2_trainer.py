@@ -149,6 +149,7 @@ from aio.m6.trainer import (
     _mask_obs_by_prior,
     _step_cost,
     _update_ema,
+    apply_event_timing_augmentation,
     build_m6_optimizer,
     build_phase2_optimizer,
     run_m6_dev_eval,
@@ -225,6 +226,67 @@ _P2_PRIOR_BALANCED_20: tuple[Literal["full", "primary_only", "mixed", "none"], .
     + ("mixed",) * 3
     + ("none",) * 4
 )
+
+# Mainline 4-slot stratified decks (guarantees every grad_accum=4 optimizer step spans
+# unwired full-prior linear, wired normal/fault, broad MIMO scale, and mech/comp/blind)
+_MAINLINE_CORE_LIN_FAMS: tuple[str, ...] = (
+    "standard_v2",
+    "boundary_park",
+    "long_delay_rhp",
+    "step_load_shock",
+)
+_MAINLINE_SLOT0_SHAPES_SISO: tuple[str, ...] = (
+    "12x5", "12x5", "12x5", "12x5",
+    "24x10", "24x10", "24x10",
+    "48x20", "48x20",
+    "1x1", "2x2",
+)
+_MAINLINE_SLOT0_SHAPES_MIMO: tuple[str, ...] = (
+    "12x5", "12x5", "12x5", "12x5",
+    "24x10", "24x10", "24x10",
+    "48x20", "48x20",
+    "2x2",
+)
+_MAINLINE_SLOT1_FAMS: tuple[str, ...] = (
+    "standard_v2",
+    "boundary_park",
+    "long_delay_rhp",
+    "step_load_shock",
+    "grade_transition",
+    "strong_nonlinear",
+    "multi_fault_stress",
+    "multi_fault_stress",
+    "multi_fault_stress",
+    "multi_fault_stress",
+)
+_MAINLINE_SLOT1_SHAPES: tuple[str, ...] = (
+    "12x5", "12x5", "12x5", "24x10",
+)
+_MAINLINE_SLOT2_SHAPES_SISO: tuple[str, ...] = (
+    "24x10", "24x10", "24x10", "24x10",
+    "12x5", "12x5", "12x5", "12x5",
+    "48x20", "48x20",
+    "1x1", "2x2",
+)
+_MAINLINE_SLOT2_SHAPES_MIMO: tuple[str, ...] = (
+    "24x10", "24x10", "24x10", "24x10",
+    "12x5", "12x5", "12x5", "12x5",
+    "48x20", "48x20",
+    "2x2",
+)
+_MAINLINE_SLOT3_DOMS_20: tuple[str, ...] = (
+    ("hflash_mech",) * 8
+    + ("hflash_comp",) * 3
+    + ("hflash_mother",) * 2
+    + ("hflash_blind",) * 7
+)
+_MAINLINE_SLOT3_DOMS_NO_MO_20: tuple[str, ...] = (
+    ("hflash_mech",) * 9
+    + ("hflash_comp",) * 4
+    + ("hflash_blind",) * 7
+)
+_MAINLINE_BLIND_SHAPES_SISO: tuple[str, ...] = ("12x5", "12x5", "12x5", "2x2", "1x1", "1x1")
+_MAINLINE_BLIND_SHAPES_MIMO: tuple[str, ...] = ("12x5", "12x5", "12x5", "2x2", "24x10")
 
 
 def assert_train_seed_in_band(seed: int, *, context: str = "env_seed") -> int:
@@ -465,6 +527,7 @@ class RLOOV2TrainConfig:
     ppo_epochs: int = 2
     target_kl: float = 0.015
     microbatch_units: int = 2
+    grad_accum_batches: int = 1
     anchor_weight: float = 0.25
     anchor_beta: float = 0.05
     anchor_outer_pi_mult: float = 2.0
@@ -488,6 +551,7 @@ class RLOOV2TrainConfig:
     handover_continuous_prob: float = 0.20
     handover_max_loops: int = 48
     dual_control_blind_prob: float = 0.0
+    event_timing_aug_prob: float = 0.0
     use_compact_ms: bool = True
     shape_bucketing: bool = False
     cuda_graph_rollout: bool = False
@@ -509,7 +573,7 @@ class RLOOV2TrainConfig:
     use_work_order: bool = True
     use_mother_graph: bool = True
     include_siso: bool = True
-    sampling_profile: Literal["legacy", "balanced"] = "legacy"
+    sampling_profile: Literal["legacy", "balanced", "mainline"] = "legacy"
     guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast"
     optimizer: Literal["adamw", "muon_adamw"] = "adamw"
     eval_every: int = 25
@@ -523,8 +587,10 @@ class RLOOV2TrainConfig:
     model_size: str = "small"
 
     def __post_init__(self) -> None:
-        if self.sampling_profile not in ("legacy", "balanced"):
-            raise ValueError(f"sampling_profile must be 'legacy' or 'balanced', got {self.sampling_profile!r}")
+        if self.sampling_profile not in ("legacy", "balanced", "mainline"):
+            raise ValueError(
+                f"sampling_profile must be 'legacy', 'balanced', or 'mainline', got {self.sampling_profile!r}"
+            )
         if int(self.group_size) < 2:
             raise ValueError(f"group_size must be >= 2 for LOO baseline, got {self.group_size}")
         if int(self.t_bptt) < 1:
@@ -553,6 +619,10 @@ class RLOOV2TrainConfig:
             raise ValueError(f"ppo_epochs must be >= 1, got {self.ppo_epochs}")
         if int(self.microbatch_units) < 1:
             raise ValueError(f"microbatch_units must be >= 1, got {self.microbatch_units}")
+        if int(self.grad_accum_batches) < 1:
+            raise ValueError(f"grad_accum_batches must be >= 1, got {self.grad_accum_batches}")
+        if not (math.isfinite(self.event_timing_aug_prob) and 0.0 <= float(self.event_timing_aug_prob) <= 1.0):
+            raise ValueError(f"event_timing_aug_prob must be in [0, 1], got {self.event_timing_aug_prob}")
         for nm in (
             "target_kl",
             "anchor_weight",
@@ -617,11 +687,7 @@ def sample_rloo_v2_ticket(step_idx: int, cfg: RLOOV2TrainConfig) -> SearchTicket
     """Deterministically sample a multi-domain Phase 2 HFlash ticket strictly in `[10_000_000, 799_999_999]`."""
     bs = int(cfg.seed) + 77_000
     en_mo = bool(cfg.use_mother_graph) and _HAS_MOTHER_GRAPH and len(TRAIN_MOTHER_TOPOLOGIES) > 0
-    balanced = str(cfg.sampling_profile) == "balanced"
-    dom_deck = (_P2_DOM_BALANCED_20 if en_mo else _P2_DOM_BALANCED_NO_MO_20) if balanced else (_P2_DOM_20 if en_mo else _P2_DOM_NO_MO_20)
-    prior_deck = _P2_PRIOR_BALANCED_20 if balanced else _P2_PRIOR_20
-    dom = str(_deck_pick(dom_deck, step_idx, bs, "m6_rloov2_dom_v1"))
-    pmode: Literal["full", "primary_only", "mixed", "none"] = _deck_pick(prior_deck, step_idx, bs, "m6_rloov2_prior_v1")
+    profile = str(cfg.sampling_profile)
 
     e_seed = assert_train_seed_in_band(_train_seed(step_idx, bs, "m6_rloov2_env"), context="env_seed")
     w_seed = assert_train_seed_in_band(_train_seed(step_idx, bs, "m6_rloov2_wo"), context="wo_seed")
@@ -630,8 +696,108 @@ def sample_rloo_v2_ticket(step_idx: int, cfg: RLOOV2TrainConfig) -> SearchTicket
     hq = _u64_float(_mix_hash(bs, step_idx, "m6_rloov2_quiet"))
     hw = _u64_float(_mix_hash(bs, step_idx, "m6_rloov2_wired"))
     k0 = int(cfg.prefix_choices[int(_mix_hash(bs, step_idx, "m6_rloov2_k0") % len(cfg.prefix_choices))])
-    pre_m = "prbs" if pmode == "none" else "policy"
     t_id = 2_000_000 + int(step_idx)
+
+    def _linear_bsz(sh_name: str) -> int:
+        if sh_name == "48x20":
+            return max(1, min(int(cfg.batch_units), int(cfg.max_units_48)))
+        if sh_name == "24x10":
+            return max(1, min(int(cfg.batch_units), int(cfg.max_units_24)))
+        return max(1, int(cfg.batch_units))
+
+    if profile == "mainline":
+        slot = int(step_idx) % 4
+        cycle = int(step_idx) // 4
+        if slot == 0:
+            # Slot 0: Unwired full-prior linear MIMO across core closed-loop regimes
+            sh = str(
+                _deck_pick(
+                    _MAINLINE_SLOT0_SHAPES_SISO if cfg.include_siso else _MAINLINE_SLOT0_SHAPES_MIMO,
+                    cycle, bs, "m6_rloov2_ml_s0_sh",
+                )
+            )
+            fam = str(_deck_pick(_MAINLINE_CORE_LIN_FAMS, cycle, bs, "m6_rloov2_ml_s0_fam"))
+            quiet = hq < 0.12
+            return SearchTicket(
+                t_id, "hflash_linear", int(step_idx), fam, sh, _SEARCH_LINEAR_SHAPE_DIMS[sh],
+                None, None, None, "full", k0, "policy", quiet, False, _linear_bsz(sh), e_seed, w_seed, a_seed,
+            )
+        if slot == 1:
+            # Slot 1: Wired normal + concurrent fault linear MIMO
+            sh = str(_deck_pick(_MAINLINE_SLOT1_SHAPES, cycle, bs, "m6_rloov2_ml_s1_sh"))
+            fam = str(_deck_pick(_MAINLINE_SLOT1_FAMS, cycle, bs, "m6_rloov2_ml_s1_fam"))
+            hp = _u64_float(_mix_hash(bs, step_idx, "m6_rloov2_ml_s1_prior"))
+            pm_s1: Literal["full", "primary_only", "mixed", "none"] = "full" if hp < 0.75 else "mixed"
+            return SearchTicket(
+                t_id, "hflash_linear", int(step_idx), fam, sh, _SEARCH_LINEAR_SHAPE_DIMS[sh],
+                None, None, None, pm_s1, k0, "policy", False, bool(cfg.use_work_order),
+                _linear_bsz(sh), e_seed, w_seed, a_seed,
+            )
+        if slot == 2:
+            # Slot 2: Broad multi-scale linear generalist (all regimes + calm preservation)
+            sh = str(
+                _deck_pick(
+                    _MAINLINE_SLOT2_SHAPES_SISO if cfg.include_siso else _MAINLINE_SLOT2_SHAPES_MIMO,
+                    cycle, bs, "m6_rloov2_ml_s2_sh",
+                )
+            )
+            fam = str(_deck_pick(_P2_LIN_FAM, cycle, bs, "m6_rloov2_ml_s2_fam"))
+            hp = _u64_float(_mix_hash(bs, step_idx, "m6_rloov2_ml_s2_prior"))
+            pm_s2: Literal["full", "primary_only", "mixed", "none"] = "full" if hp < 0.70 else "mixed"
+            quiet = (hq < 0.15) and (fam not in ("multi_fault_stress", "safety_trip_unstable", "grade_transition"))
+            wired = bool(cfg.use_work_order) and (hw < (0.75 if fam == "multi_fault_stress" else 0.35))
+            return SearchTicket(
+                t_id, "hflash_linear", int(step_idx), fam, sh, _SEARCH_LINEAR_SHAPE_DIMS[sh],
+                None, None, None, pm_s2, k0, "policy", quiet, wired, _linear_bsz(sh), e_seed, w_seed, a_seed,
+            )
+        # Slot 3: Generalist safety (mech, comp/mother) & blind control
+        s3_dom = str(
+            _deck_pick(
+                _MAINLINE_SLOT3_DOMS_20 if en_mo else _MAINLINE_SLOT3_DOMS_NO_MO_20,
+                cycle, bs, "m6_rloov2_ml_s3_dom",
+            )
+        )
+        if s3_dom == "hflash_blind":
+            sh = str(
+                _deck_pick(
+                    _MAINLINE_BLIND_SHAPES_SISO if cfg.include_siso else _MAINLINE_BLIND_SHAPES_MIMO,
+                    cycle, bs, "m6_rloov2_ml_s3_bsh",
+                )
+            )
+            fam = str(_deck_pick(_MAINLINE_CORE_LIN_FAMS, cycle, bs, "m6_rloov2_ml_s3_bfam"))
+            return SearchTicket(
+                t_id, "hflash_linear", int(step_idx), fam, sh, _SEARCH_LINEAR_SHAPE_DIMS[sh],
+                None, None, None, "none", k0, "prbs", hq < 0.10, False, _linear_bsz(sh), e_seed, w_seed, a_seed,
+            )
+        if s3_dom == "hflash_mech":
+            pl = str(_deck_pick(_SEARCH_MECH_PLANT_DECK, cycle, bs, "m6_rloov2_ml_s3_mech"))
+            heavy = (M5_TRAIN_MECH_NX.get(pl, 8) >= 40) or (pl in M5_TRAIN_MECH_DAE)
+            bsz = max(1, int(cfg.max_units_mech) // 2) if heavy else int(cfg.max_units_mech)
+            return SearchTicket(
+                t_id, "hflash_mech", int(step_idx), pl, "mech", None, None, None, None, "full", k0, "policy",
+                hq < 0.12, bool(cfg.use_work_order) and (hw < 0.50), max(1, min(int(cfg.batch_units), bsz)),
+                e_seed, w_seed, a_seed,
+            )
+        if s3_dom == "hflash_mother" and en_mo:
+            topo = str(_deck_pick(TRAIN_MOTHER_TOPOLOGIES, cycle, bs, "m6_rloov2_ml_s3_mo"))
+            return SearchTicket(
+                t_id, "hflash_mother", int(step_idx), f"mother:{topo}", "mother", None, None, None, topo,
+                "full", k0, "policy", hq < 0.10, bool(cfg.use_work_order) and (hw < 0.50),
+                max(1, min(int(cfg.batch_units), int(cfg.max_units_mech))), e_seed, w_seed, a_seed,
+            )
+        cf, cz, ct = _deck_pick(M5_COMP_COMBOS, cycle, bs, "m6_rloov2_ml_s3_comp")
+        return SearchTicket(
+            t_id, "hflash_comp", int(step_idx), f"{cf}:{cz}z:{ct}", f"comp_{cz}z", None, int(cz), str(ct), None,
+            "full", k0, "policy", hq < 0.10, bool(cfg.use_work_order) and (hw < 0.50),
+            max(1, min(int(cfg.batch_units), int(cfg.max_units_mech))), e_seed, w_seed, a_seed,
+        )
+
+    balanced = profile == "balanced"
+    dom_deck = (_P2_DOM_BALANCED_20 if en_mo else _P2_DOM_BALANCED_NO_MO_20) if balanced else (_P2_DOM_20 if en_mo else _P2_DOM_NO_MO_20)
+    prior_deck = _P2_PRIOR_BALANCED_20 if balanced else _P2_PRIOR_20
+    dom = str(_deck_pick(dom_deck, step_idx, bs, "m6_rloov2_dom_v1"))
+    pmode: Literal["full", "primary_only", "mixed", "none"] = _deck_pick(prior_deck, step_idx, bs, "m6_rloov2_prior_v1")
+    pre_m = "prbs" if pmode == "none" else "policy"
 
     if dom == "hflash_linear":
         sh = str(
@@ -646,15 +812,9 @@ def sample_rloo_v2_ticket(step_idx: int, cfg: RLOOV2TrainConfig) -> SearchTicket
         quiet = (hq < 0.12) and (fam not in ("multi_fault_stress", "safety_trip_unstable", "grade_transition"))
         normal_wired_p = 0.50 if balanced else 0.65
         wired = bool(cfg.use_work_order) and (hw < (0.75 if fam == "multi_fault_stress" else normal_wired_p))
-        if sh == "48x20":
-            bsz = min(int(cfg.batch_units), int(cfg.max_units_48))
-        elif sh == "24x10":
-            bsz = min(int(cfg.batch_units), int(cfg.max_units_24))
-        else:
-            bsz = int(cfg.batch_units)
         return SearchTicket(
             t_id, "hflash_linear", int(step_idx), fam, sh, _SEARCH_LINEAR_SHAPE_DIMS[sh],
-            None, None, None, pmode, k0, pre_m, quiet, wired, max(1, bsz), e_seed, w_seed, a_seed,
+            None, None, None, pmode, k0, pre_m, quiet, wired, _linear_bsz(sh), e_seed, w_seed, a_seed,
         )
     if dom == "hflash_mech":
         pl = str(_deck_pick(_SEARCH_MECH_PLANT_DECK, step_idx, bs, "m6_rloov2_mech"))
@@ -1192,6 +1352,8 @@ def build_dual_control_blind_batch(
 def _is_dual_control_step(step_idx: int, cfg: RLOOV2TrainConfig, *, custom_env_pipeline: bool = False) -> bool:
     if custom_env_pipeline or float(cfg.dual_control_blind_prob) <= 0.0:
         return False
+    if str(cfg.sampling_profile) == "mainline" and (int(step_idx) % 4) != 3:
+        return False
     return (
         _u64_float(_mix_hash(int(cfg.seed) + 109_000, int(step_idx), "m6_rloov2_use_dual_ctrl"))
         < float(cfg.dual_control_blind_prob)
@@ -1200,6 +1362,8 @@ def _is_dual_control_step(step_idx: int, cfg: RLOOV2TrainConfig, *, custom_env_p
 
 def _is_continuous_handover_step(step_idx: int, cfg: RLOOV2TrainConfig, *, custom_env_pipeline: bool = False) -> bool:
     if custom_env_pipeline or (not bool(cfg.use_handover_curriculum)):
+        return False
+    if str(cfg.sampling_profile) == "mainline" and (int(step_idx) % 4) != 3:
         return False
     return (
         _u64_float(_mix_hash(int(cfg.seed) + 93_000, int(step_idx), "m6_rloov2_use_cont"))
@@ -2528,74 +2692,126 @@ class RLOOV2Trainer:
         lr_now: Optional[float] = None,
     ) -> dict[str, Any]:
         """Run microbatched PPO + `compute_delta_box_anchor_loss` updates against frozen `anchor_model`."""
+        return self.step_update_multi([rollout], lr_now=lr_now)
+
+    def step_update_multi(
+        self,
+        rollouts: Sequence[Mapping[str, Any]],
+        lr_now: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """Run exact multi-domain gradient-accumulated PPO + `delta_box` anchor updates.
+
+        When `len(rollouts) == 1`, executes bit-identical single-rollout PPO+anchor updates.
+        When `len(rollouts) > 1` (`K = grad_accum_batches`), accumulates `1/K`-scaled gradients
+        across all `K` diverse rollouts sequentially (ZERO extra peak GPU VRAM!) before taking
+        one unified optimizer step per PPO epoch, eliminating cross-domain step shock.
+        """
+        if not rollouts:
+            raise ValueError("step_update_multi requires at least one rollout")
         cfg, dev = self.cfg, self.device
         eff_lr = float(cfg.lr) if lr_now is None else float(lr_now)
         for pg in self.optimizer.param_groups:
             pg["lr"] = eff_lr * float(pg.get("lr_mult", 1.0))
 
         t0 = time.perf_counter()
-        u_base, G, k0 = int(rollout["B_u"]), int(rollout["G"]), int(rollout["k0"])
-        prefix = rollout.get("prefix")
-        obs_feats = rollout["obs_features"]
-        bg = u_base * G
-        T, C, M = int(obs_feats["cv_feat"].shape[1]), int(obs_feats["cv_feat"].shape[2]), int(obs_feats["mv_feat"].shape[2])
-
-        dual_any = bool((obs_feats["dual_mv"] > 0.5).any().item())
-        if prefix is not None and k0 > 0:
-            dual_any = dual_any or bool((prefix["dual_mv"] > 0.5).any().item())
-        use_compact = bool(cfg.use_compact_ms) and self._supports_compact_ms_seq and (not dual_any)
-        c_eff, m_eff = (
-            resolve_shape_bucket(C, M, buckets=DEFAULT_SHAPE_BUCKETS, compact_ms=use_compact)
-            if self._use_shape_bucketing
-            else (C, M)
-        )
-        use_gc = _should_use_grad_ckpt(c_eff, m_eff, cfg)
-
-        # Edge-count microbatching (`C_eff * Ms_eff`) prevents VRAM spikes on wide `n38x38`/`n48x48` dual graphs
-        mb = _resolve_microbatch_size(bg, c_eff, m_eff, compact_ms=use_compact, cfg=cfg)
-        use_b_buck = mb >= 2
-
-        exp_all = rollout["explore_mask"]
-        act_all = rollout["act_mask"]
-        al_all = rollout["alive_pre"]
-        outer_pi_all = rollout["outer_pi_mask"]
-
-        valid_step_all = al_all & exp_all.any(dim=-1)
-        total_vs = valid_step_all.float().sum()
-        has_vs = float(total_vs.item()) > 0.5
-        vs_denom = total_vs.clamp_min(1.0).to(dev)
-
-        valid_mv_all = act_all & al_all[:, :, None]
-        total_vmv = valid_mv_all.float().sum()
-        has_vmv = float(total_vmv.item()) > 0.5
-        vmv_denom = total_vmv.clamp_min(1.0).to(dev)
-
-        # Precompute frozen `anchor_model` canonical targets microbatch-by-microbatch (tiny CPU cache)
+        k_acc = len(rollouts)
+        scale = 1.0 / float(k_acc)
         need_sig_anc = float(cfg.log_std_anchor_weight) > 0.0
-        with torch.no_grad():
-            anc_st = self._build_prefix_state(
-                self.anchor_model, prefix, u_base, G, k0, T, mb, compact_ms=use_compact, use_batch_buckets=use_b_buck
+
+        # Prepare per-rollout microbatch geometry & frozen anchor targets once (CPU cache)
+        prepped: list[dict[str, Any]] = []
+        mb_min = 10**9
+        all_compact = True
+        for rollout in rollouts:
+            u_base, G, k0 = int(rollout["B_u"]), int(rollout["G"]), int(rollout["k0"])
+            prefix = rollout.get("prefix")
+            obs_feats = rollout["obs_features"]
+            bg = u_base * G
+            T = int(obs_feats["cv_feat"].shape[1])
+            C = int(obs_feats["cv_feat"].shape[2])
+            M = int(obs_feats["mv_feat"].shape[2])
+
+            dual_any = bool((obs_feats["dual_mv"] > 0.5).any().item())
+            if prefix is not None and k0 > 0:
+                dual_any = dual_any or bool((prefix["dual_mv"] > 0.5).any().item())
+            use_compact = bool(cfg.use_compact_ms) and self._supports_compact_ms_seq and (not dual_any)
+            all_compact = all_compact and use_compact
+            c_eff, m_eff = (
+                resolve_shape_bucket(C, M, buckets=DEFAULT_SHAPE_BUCKETS, compact_ms=use_compact)
+                if self._use_shape_bucketing
+                else (C, M)
             )
-            ya_l: list[torch.Tensor] = []
-            sa_l: list[torch.Tensor] = []
-            for b0 in range(0, bg, mb):
-                b1 = min(bg, b0 + mb)
-                st_m = _select_policy_state(anc_st, torch.arange(b0, b1, device=dev)) if anc_st is not None else None
-                hin = tuple(obs_feats[k][b0:b1].to(dev) for k in _SEQ_KEYS)
-                with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
-                    ao = self._forward_seq_bucketed(
-                        self.anchor_model,
-                        *hin,
-                        state=st_m,
-                        grad_ckpt=False,
-                        compact_ms=use_compact,
-                        use_batch_buckets=use_b_buck,
-                    )
-                ya_l.append(ao["a_can"].float().cpu())
-                if need_sig_anc:
-                    sa_l.append(self._resolve_std(ao["log_std_phys"]).cpu())
-            y_anc_all = torch.cat(ya_l, dim=0)
-            sig_anc_all = torch.cat(sa_l, dim=0) if need_sig_anc else None
+            use_gc = _should_use_grad_ckpt(c_eff, m_eff, cfg)
+            mb = _resolve_microbatch_size(bg, c_eff, m_eff, compact_ms=use_compact, cfg=cfg)
+            mb_min = min(mb_min, mb)
+            use_b_buck = mb >= 2
+
+            exp_all = rollout["explore_mask"]
+            act_all = rollout["act_mask"]
+            al_all = rollout["alive_pre"]
+            outer_pi_all = rollout["outer_pi_mask"]
+
+            valid_step_all = al_all & exp_all.any(dim=-1)
+            total_vs = valid_step_all.float().sum()
+            has_vs = float(total_vs.item()) > 0.5
+            vs_denom = total_vs.clamp_min(1.0).to(dev)
+
+            valid_mv_all = act_all & al_all[:, :, None]
+            total_vmv = valid_mv_all.float().sum()
+            has_vmv = float(total_vmv.item()) > 0.5
+            vmv_denom = total_vmv.clamp_min(1.0).to(dev)
+
+            with torch.no_grad():
+                anc_st = self._build_prefix_state(
+                    self.anchor_model, prefix, u_base, G, k0, T, mb, compact_ms=use_compact, use_batch_buckets=use_b_buck
+                )
+                ya_l: list[torch.Tensor] = []
+                sa_l: list[torch.Tensor] = []
+                for b0 in range(0, bg, mb):
+                    b1 = min(bg, b0 + mb)
+                    st_m = _select_policy_state(anc_st, torch.arange(b0, b1, device=dev)) if anc_st is not None else None
+                    hin = tuple(obs_feats[k][b0:b1].to(dev) for k in _SEQ_KEYS)
+                    with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
+                        ao = self._forward_seq_bucketed(
+                            self.anchor_model,
+                            *hin,
+                            state=st_m,
+                            grad_ckpt=False,
+                            compact_ms=use_compact,
+                            use_batch_buckets=use_b_buck,
+                        )
+                    ya_l.append(ao["a_can"].float().cpu())
+                    if need_sig_anc:
+                        sa_l.append(self._resolve_std(ao["log_std_phys"]).cpu())
+                y_anc_all = torch.cat(ya_l, dim=0)
+                sig_anc_all = torch.cat(sa_l, dim=0) if need_sig_anc else None
+
+            prepped.append(
+                {
+                    "rollout": rollout,
+                    "u_base": u_base,
+                    "G": G,
+                    "k0": k0,
+                    "prefix": prefix,
+                    "obs_feats": obs_feats,
+                    "bg": bg,
+                    "T": T,
+                    "use_compact": use_compact,
+                    "use_gc": use_gc,
+                    "mb": mb,
+                    "use_b_buck": use_b_buck,
+                    "exp_all": exp_all,
+                    "act_all": act_all,
+                    "al_all": al_all,
+                    "outer_pi_all": outer_pi_all,
+                    "has_vs": has_vs,
+                    "vs_denom": vs_denom,
+                    "has_vmv": has_vmv,
+                    "vmv_denom": vmv_denom,
+                    "y_anc_all": y_anc_all,
+                    "sig_anc_all": sig_anc_all,
+                }
+            )
 
         self.model.train()
         n_ep = max(1, int(cfg.ppo_epochs))
@@ -2607,138 +2823,147 @@ class RLOOV2Trainer:
         n_ep_ran = 0
 
         for ep in range(n_ep):
-            with torch.no_grad():
-                st_k0 = self._build_prefix_state(
-                    self.model, prefix, u_base, G, k0, T, mb, compact_ms=use_compact, use_batch_buckets=use_b_buck
-                )
             self.optimizer.zero_grad(set_to_none=True)
             any_g = False
             aborted_ep = False
             ep_ppo = ep_anc = ep_clip = ep_kl = ep_ent = ep_tot = 0.0
 
-            for b0 in range(0, bg, mb):
-                b1 = min(bg, b0 + mb)
-                sl = slice(b0, b1)
-                st_m = _select_policy_state(st_k0, torch.arange(b0, b1, device=dev)) if st_k0 is not None else None
-                hin = tuple(obs_feats[k][sl].to(dev, non_blocking=True) for k in _SEQ_KEYS)
-                u_r = rollout["u_raw"][sl].to(dev, non_blocking=True)
-                lp_o = rollout["logp_old"][sl].to(dev, non_blocking=True)
-                rst_seq = rollout["ar1_is_reset"][sl].to(dev, non_blocking=True)
-                exp_m = exp_all[sl].to(dev, non_blocking=True)
-                mv_exp_raw = rollout.get("mv_explore_mask")
-                mv_exp_m = (
-                    mv_exp_raw[sl].to(dev, non_blocking=True)
-                    if mv_exp_raw is not None
-                    else exp_m.any(dim=1)
-                )
-                act_m = act_all[sl].to(dev, non_blocking=True)
-                al = al_all[sl].to(dev, non_blocking=True)
-                adv = rollout["adv"][sl].to(dev, non_blocking=True)
-                y_anc = y_anc_all[sl].to(dev, non_blocking=True)
-                opi_sl = outer_pi_all[sl].to(dev, non_blocking=True)
+            for pr in prepped:
+                rollout = pr["rollout"]
+                u_base, G, k0 = pr["u_base"], pr["G"], pr["k0"]
+                prefix, obs_feats, bg, T = pr["prefix"], pr["obs_feats"], pr["bg"], pr["T"]
+                use_compact, use_gc, mb, use_b_buck = pr["use_compact"], pr["use_gc"], pr["mb"], pr["use_b_buck"]
+                exp_all, act_all, al_all, outer_pi_all = pr["exp_all"], pr["act_all"], pr["al_all"], pr["outer_pi_all"]
+                has_vs, vs_denom, has_vmv, vmv_denom = pr["has_vs"], pr["vs_denom"], pr["has_vmv"], pr["vmv_denom"]
+                y_anc_all, sig_anc_all = pr["y_anc_all"], pr["sig_anc_all"]
 
-                with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
-                    out = self._forward_seq_bucketed(
-                        self.model,
-                        *hin,
-                        state=st_m,
-                        grad_ckpt=use_gc,
-                        compact_ms=use_compact,
-                        use_batch_buckets=use_b_buck,
+                with torch.no_grad():
+                    st_k0 = self._build_prefix_state(
+                        self.model, prefix, u_base, G, k0, T, mb, compact_ms=use_compact, use_batch_buckets=use_b_buck
                     )
-                mu = out["mu_phys"].float()
-                sig = self._resolve_std(out["log_std_phys"])
-                y_cur = out["a_can"].float()
-                if mu.numel() > 0:
-                    mu_abs_max = max(mu_abs_max, float(mu.detach().abs().max().item()))
 
-                vs_b = al & exp_m.any(dim=-1)
-                vs = vs_b.float()
-                # Unbiased Markovian AR(1) sequence log-prob (PR #758): evaluate over episode-static
-                # `mv_exp_m` (matching rollout innovation propagation) then reduce over time-varying
-                # authorized `exp_m` so wired write-window toggles retain exact ratio==1 parity.
-                lp_mv = ar1_sequence_gaussian_log_prob(
-                    u_r,
-                    mu,
-                    sig,
-                    rho=float(cfg.ar1_rho),
-                    is_reset=rst_seq,
-                    mask=mv_exp_m,
-                    reduce_mv=False,
-                )
-                exp_f = exp_m.float()
-                lp_n = (lp_mv * exp_f).sum(dim=-1) / exp_f.sum(dim=-1).clamp_min(1.0)
-                log_ratio = (lp_n - lp_o).clamp(-10.0, 10.0)
-                ratio = torch.exp(log_ratio)
-                ce = float(cfg.ppo_clip)
-
-                if has_vs:
-                    surr1 = ratio * adv
-                    surr2 = ratio.clamp(1.0 - ce, 1.0 + ce) * adv
-                    l_ppo = -(torch.minimum(surr1, surr2) * vs).sum() / vs_denom
-                    with torch.no_grad():
-                        mb_clip = (((ratio - 1.0).abs() > ce).float() * vs).sum() / vs_denom
-                        # Schulman non-negative unbiased approximate KL: E[(r - 1) - log(r)]
-                        mb_kl = (((ratio - 1.0) - log_ratio).clamp_min(0.0) * vs).sum() / vs_denom
-                else:
-                    l_ppo = (mu * 0.0).sum()
-                    mb_clip = torch.zeros((), device=dev, dtype=torch.float32)
-                    mb_kl = torch.zeros((), device=dev, dtype=torch.float32)
-
-                mb_kl_val = float(mb_kl.detach().item())
-                ep_kl += mb_kl_val
-                if target_kl > 0.0 and ep_kl > target_kl:
-                    kl_early_stop = 1
-                    kl_abort_val = ep_kl
-                    aborted_ep = True
-                    break
-
-                mb_vmv = (act_m & al[:, :, None]).float().sum()
-                if has_vmv and float(mb_vmv.item()) > 0.5:
-                    w_anc = mb_vmv / vmv_denom
-                    l_anc_raw = compute_delta_box_anchor_loss(
-                        y_cur,
-                        y_anc,
-                        act_m,
-                        al,
-                        anchor_beta=float(cfg.anchor_beta),
-                        outer_pi_mask=opi_sl,
-                        outer_pi_mult=float(cfg.anchor_outer_pi_mult),
-                        quiet_mult=float(cfg.anchor_quiet_mult),
-                        quiet_thresh=float(cfg.anchor_quiet_thresh),
+                for b0 in range(0, bg, mb):
+                    b1 = min(bg, b0 + mb)
+                    sl = slice(b0, b1)
+                    st_m = _select_policy_state(st_k0, torch.arange(b0, b1, device=dev)) if st_k0 is not None else None
+                    hin = tuple(obs_feats[k][sl].to(dev, non_blocking=True) for k in _SEQ_KEYS)
+                    u_r = rollout["u_raw"][sl].to(dev, non_blocking=True)
+                    lp_o = rollout["logp_old"][sl].to(dev, non_blocking=True)
+                    rst_seq = rollout["ar1_is_reset"][sl].to(dev, non_blocking=True)
+                    exp_m = exp_all[sl].to(dev, non_blocking=True)
+                    mv_exp_raw = rollout.get("mv_explore_mask")
+                    mv_exp_m = (
+                        mv_exp_raw[sl].to(dev, non_blocking=True)
+                        if mv_exp_raw is not None
+                        else exp_m.any(dim=1)
                     )
-                    l_anc = l_anc_raw * w_anc
-                    if need_sig_anc and sig_anc_all is not None:
-                        l_sanc = compute_log_std_anchor_loss(
-                            sig, sig_anc_all[sl].to(dev, non_blocking=True), act_m, al
-                        ) * w_anc
+                    act_m = act_all[sl].to(dev, non_blocking=True)
+                    al = al_all[sl].to(dev, non_blocking=True)
+                    adv = rollout["adv"][sl].to(dev, non_blocking=True)
+                    y_anc = y_anc_all[sl].to(dev, non_blocking=True)
+                    opi_sl = outer_pi_all[sl].to(dev, non_blocking=True)
+
+                    with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
+                        out = self._forward_seq_bucketed(
+                            self.model,
+                            *hin,
+                            state=st_m,
+                            grad_ckpt=use_gc,
+                            compact_ms=use_compact,
+                            use_batch_buckets=use_b_buck,
+                        )
+                    mu = out["mu_phys"].float()
+                    sig = self._resolve_std(out["log_std_phys"])
+                    y_cur = out["a_can"].float()
+                    if mu.numel() > 0:
+                        mu_abs_max = max(mu_abs_max, float(mu.detach().abs().max().item()))
+
+                    vs_b = al & exp_m.any(dim=-1)
+                    vs = vs_b.float()
+                    lp_mv = ar1_sequence_gaussian_log_prob(
+                        u_r,
+                        mu,
+                        sig,
+                        rho=float(cfg.ar1_rho),
+                        is_reset=rst_seq,
+                        mask=mv_exp_m,
+                        reduce_mv=False,
+                    )
+                    exp_f = exp_m.float()
+                    lp_n = (lp_mv * exp_f).sum(dim=-1) / exp_f.sum(dim=-1).clamp_min(1.0)
+                    log_ratio = (lp_n - lp_o).clamp(-10.0, 10.0)
+                    ratio = torch.exp(log_ratio)
+                    ce = float(cfg.ppo_clip)
+
+                    if has_vs:
+                        surr1 = ratio * adv
+                        surr2 = ratio.clamp(1.0 - ce, 1.0 + ce) * adv
+                        l_ppo = -(torch.minimum(surr1, surr2) * vs).sum() / vs_denom
+                        with torch.no_grad():
+                            mb_clip = (((ratio - 1.0).abs() > ce).float() * vs).sum() / vs_denom
+                            mb_kl = (((ratio - 1.0) - log_ratio).clamp_min(0.0) * vs).sum() / vs_denom
                     else:
+                        l_ppo = (mu * 0.0).sum()
+                        mb_clip = torch.zeros((), device=dev, dtype=torch.float32)
+                        mb_kl = torch.zeros((), device=dev, dtype=torch.float32)
+
+                    mb_kl_val = float(mb_kl.detach().item())
+                    ep_kl += mb_kl_val * scale
+                    if target_kl > 0.0 and ep_kl > target_kl:
+                        kl_early_stop = 1
+                        kl_abort_val = ep_kl
+                        aborted_ep = True
+                        break
+
+                    mb_vmv = (act_m & al[:, :, None]).float().sum()
+                    if has_vmv and float(mb_vmv.item()) > 0.5:
+                        w_anc = mb_vmv / vmv_denom
+                        l_anc_raw = compute_delta_box_anchor_loss(
+                            y_cur,
+                            y_anc,
+                            act_m,
+                            al,
+                            anchor_beta=float(cfg.anchor_beta),
+                            outer_pi_mask=opi_sl,
+                            outer_pi_mult=float(cfg.anchor_outer_pi_mult),
+                            quiet_mult=float(cfg.anchor_quiet_mult),
+                            quiet_thresh=float(cfg.anchor_quiet_thresh),
+                        )
+                        l_anc = l_anc_raw * w_anc
+                        if need_sig_anc and sig_anc_all is not None:
+                            l_sanc = compute_log_std_anchor_loss(
+                                sig, sig_anc_all[sl].to(dev, non_blocking=True), act_m, al
+                            ) * w_anc
+                        else:
+                            l_sanc = torch.zeros((), device=dev, dtype=torch.float32)
+                        if float(cfg.ent_coef) > 0.0:
+                            ent_elem = 0.5 + 0.5 * math.log(2.0 * math.pi) + torch.log(sig.clamp_min(1e-6))
+                            l_ent = (ent_elem * (act_m & al[:, :, None]).float()).sum() / vmv_denom
+                        else:
+                            l_ent = torch.zeros((), device=dev, dtype=torch.float32)
+                    else:
+                        l_anc = (y_cur * 0.0).sum()
                         l_sanc = torch.zeros((), device=dev, dtype=torch.float32)
-                    if float(cfg.ent_coef) > 0.0:
-                        ent_elem = 0.5 + 0.5 * math.log(2.0 * math.pi) + torch.log(sig.clamp_min(1e-6))
-                        l_ent = (ent_elem * (act_m & al[:, :, None]).float()).sum() / vmv_denom
-                    else:
                         l_ent = torch.zeros((), device=dev, dtype=torch.float32)
-                else:
-                    l_anc = (y_cur * 0.0).sum()
-                    l_sanc = torch.zeros((), device=dev, dtype=torch.float32)
-                    l_ent = torch.zeros((), device=dev, dtype=torch.float32)
 
-                loss_mb = (
-                    l_ppo
-                    + float(cfg.anchor_weight) * l_anc
-                    + float(cfg.log_std_anchor_weight) * l_sanc
-                    - float(cfg.ent_coef) * l_ent
-                )
-                if loss_mb.requires_grad and (float(vs.sum().item()) > 0.5 or float(mb_vmv.item()) > 0.5):
-                    loss_mb.backward()
-                    any_g = True
+                    loss_mb = (
+                        l_ppo
+                        + float(cfg.anchor_weight) * l_anc
+                        + float(cfg.log_std_anchor_weight) * l_sanc
+                        - float(cfg.ent_coef) * l_ent
+                    )
+                    if loss_mb.requires_grad and (float(vs.sum().item()) > 0.5 or float(mb_vmv.item()) > 0.5):
+                        (loss_mb * scale if k_acc > 1 else loss_mb).backward()
+                        any_g = True
 
-                ep_ppo += float(l_ppo.detach().item())
-                ep_anc += float(l_anc.detach().item())
-                ep_clip += float(mb_clip.detach().item())
-                ep_ent += float(l_ent.detach().item())
-                ep_tot += float(loss_mb.detach().item())
+                    ep_ppo += float(l_ppo.detach().item()) * scale
+                    ep_anc += float(l_anc.detach().item()) * scale
+                    ep_clip += float(mb_clip.detach().item()) * scale
+                    ep_ent += float(l_ent.detach().item()) * scale
+                    ep_tot += float(loss_mb.detach().item()) * scale
+
+                if aborted_ep:
+                    break
 
             if aborted_ep:
                 self.optimizer.zero_grad(set_to_none=True)
@@ -2778,13 +3003,14 @@ class RLOOV2Trainer:
             "kl_ema": approx_kl_out,
             "kl_early_stop": int(kl_early_stop),
             "ppo_epochs_ran": int(n_ep_ran),
-            "microbatch_size": int(mb),
+            "microbatch_size": int(mb_min),
+            "grad_accum_batches": int(k_acc),
             "anchor_loss": anc_a / d,
             "anchor_loss_ep0": float(anchor_loss_ep0),
             "entropy": ent_a / d,
             "grad_norm": gn_a / d,
             "mu_abs_max": float(mu_abs_max),
-            "compact_ms": bool(use_compact),
+            "compact_ms": bool(all_compact),
             "t_update_s": time.perf_counter() - t0,
         }
 
@@ -2807,13 +3033,29 @@ class RLOOV2Trainer:
         assert_train_seed_in_band(tkt.env_seed, context="ticket.env_seed")
         assert_train_seed_in_band(tkt.wo_seed, context="ticket.wo_seed")
         k0 = int(tkt.prehistory_steps)
-        total_steps = k0 + int(cfg.t_bptt) + int(cfg.t_tail)
+        ctrl_steps = int(cfg.t_bptt) + int(cfg.t_tail)
+        total_steps = k0 + ctrl_steps
         tkt_b = SearchTicket(**{**asdict(tkt), "prehistory_steps": 0})
         batch, state, _ = (
             prefetcher.get(tkt_b, device=dev, steps=total_steps)
             if (prefetcher is not None and self.batch_builder is build_batch_for_search_ticket)
             else self.batch_builder(tkt_b, steps=total_steps, device=dev)
         )
+        ev_stats = {"n_early": 0, "n_late": 0, "n_calm": 0}
+        if (
+            float(cfg.event_timing_aug_prob) > 0.0
+            and str(tkt.domain) == "hflash_linear"
+            and (not bool(tkt.quiet))
+        ):
+            aug_seed = int(_mix_hash(int(cfg.seed) + 127_000, int(step_idx), "m6_rloov2_evtime") & 0x7FFFFFFF)
+            ev_stats = apply_event_timing_augmentation(
+                batch,
+                pre_steps=k0,
+                t_ctrl=ctrl_steps,
+                prob=float(cfg.event_timing_aug_prob),
+                seed=aug_seed,
+                quiet=bool(tkt.quiet),
+            )
         return batch, state, {
             "domain": str(tkt.domain),
             "family": str(tkt.family),
@@ -2826,6 +3068,7 @@ class RLOOV2Trainer:
             "env_seed": int(tkt.env_seed),
             "exec_noise_std": 0.0,
             "dual_control_mode": "none",
+            "event_timing_aug": ev_stats,
         }
 
     def train_step(
@@ -2834,9 +3077,10 @@ class RLOOV2Trainer:
         *,
         prefetcher: Optional[SearchBatchPrefetcher] = None,
     ) -> dict[str, Any]:
-        """Run one full pure black-box `CRN-RLOO v2` step (env -> rollout -> PPO+anchor update)."""
+        """Run one full pure black-box `CRN-RLOO v2` step (K rollouts -> unified PPO+anchor update)."""
         cfg = self.cfg
         step_i = int(step) - 1
+        k_acc = max(1, int(cfg.grad_accum_batches))
         ts0 = time.perf_counter()
 
         # Linear warmup -> cosine decay schedule
@@ -2851,30 +3095,59 @@ class RLOOV2Trainer:
                 0.0,
             )
 
-        t_env0 = time.perf_counter()
-        batch, state, bmeta = self._sample_and_build_batch(step_i, prefetcher=prefetcher)
-        t_env_s = time.perf_counter() - t_env0
+        rollouts: list[dict[str, Any]] = []
+        rstats_list: list[dict[str, Any]] = []
+        t_env_s = 0.0
+        t_rollout_s = 0.0
+        step_sim_ticks = 0
 
-        rollout, rstats = self._rollout_crn_group(
-            batch,
-            state,
-            step_idx=step_i,
-            prehistory_steps=int(bmeta["prehistory_steps"]),
-            prehistory_mode=str(bmeta.get("prehistory_mode", "auto")),  # type: ignore[arg-type]
-            prior_mode=str(bmeta["prior_mode"]),
-            quiet=bool(bmeta["quiet"]),
-            unit_quiet_mask=bmeta.get("unit_quiet_mask"),
-            dual_control_mode=str(bmeta.get("dual_control_mode", "none")),
-            domain=str(bmeta["domain"]),
-            family=str(bmeta["family"]),
-            env_seed=int(bmeta["env_seed"]),
-            wired=bool(bmeta["wired"]),
+        for sub_i in range(k_acc):
+            draw_idx = step_i * k_acc + sub_i
+            t_e0 = time.perf_counter()
+            batch, state, bmeta = self._sample_and_build_batch(draw_idx, prefetcher=prefetcher)
+            t_env_s += time.perf_counter() - t_e0
+
+            rollout, rstats = self._rollout_crn_group(
+                batch,
+                state,
+                step_idx=draw_idx,
+                prehistory_steps=int(bmeta["prehistory_steps"]),
+                prehistory_mode=str(bmeta.get("prehistory_mode", "auto")),  # type: ignore[arg-type]
+                prior_mode=str(bmeta["prior_mode"]),
+                quiet=bool(bmeta["quiet"]),
+                unit_quiet_mask=bmeta.get("unit_quiet_mask"),
+                dual_control_mode=str(bmeta.get("dual_control_mode", "none")),
+                domain=str(bmeta["domain"]),
+                family=str(bmeta["family"]),
+                env_seed=int(bmeta["env_seed"]),
+                wired=bool(bmeta["wired"]),
+            )
+            step_sim_ticks += int(rstats["sim_ticks"])
+            t_rollout_s += float(rstats["t_rollout_s"])
+            rollouts.append(rollout)
+            rstats_list.append(rstats)
+
+        self.cum_sim_ticks += step_sim_ticks
+        ustats = self.step_update(rollouts[0], lr_now=lr_now) if k_acc == 1 else self.step_update_multi(rollouts, lr_now=lr_now)
+
+        def _mean_r(key: str) -> float:
+            vals = [float(rs[key]) for rs in rstats_list if rs.get(key) is not None]
+            return (sum(vals) / float(len(vals))) if vals else 0.0
+
+        tail_vals = [float(rs["tail_cost"]) for rs in rstats_list if rs.get("tail_cost") is not None]
+        tail_cost_agg: Optional[float] = (sum(tail_vals) / float(len(tail_vals))) if tail_vals else None
+        r0 = rstats_list[0]
+        dom_s = str(r0["domain"]) if k_acc == 1 else f"multi({k_acc})"
+        fam_s = (
+            str(r0["family"])
+            if k_acc == 1
+            else "+".join(f"{rs['domain'].removeprefix('hflash_')}:{rs['family']}" for rs in rstats_list)
         )
-        self.cum_sim_ticks += int(rstats["sim_ticks"])
-        ustats = self.step_update(rollout, lr_now=lr_now)
+        pm_s = str(r0["prior_mode"]) if k_acc == 1 else "+".join(str(rs["prior_mode"]) for rs in rstats_list)
+        sb_s = str(r0["shape_bucket"]) if k_acc == 1 else "+".join(str(rs["shape_bucket"]) for rs in rstats_list)
 
         step_s = max(1e-6, time.perf_counter() - ts0)
-        ticks_per_s = float(rstats["sim_ticks"]) / step_s
+        ticks_per_s = float(step_sim_ticks) / step_s
         row: dict[str, Any] = {
             "step": int(step),
             "iter": int(step),
@@ -2887,19 +3160,19 @@ class RLOOV2Trainer:
             "ticks_per_s": round(ticks_per_s, 2),
             "step_timers": {
                 "t_env_s": round(t_env_s, 4),
-                "t_rollout_s": round(float(rstats["t_rollout_s"]), 4),
+                "t_rollout_s": round(t_rollout_s, 4),
                 "t_update_s": round(float(ustats["t_update_s"]), 4),
                 "t_eval_s": 0.0,
             },
-            "op_cost": rstats["op_cost"],
-            "clean_op_cost": rstats["clean_op_cost"],
-            "tail_cost": rstats["tail_cost"],
-            "trip_rate": rstats["trip_rate"],
-            "alive_frac": rstats["alive_frac"],
-            "adv_alive_mean": rstats["adv_alive_mean"],
-            "adv_alive_max_abs_group_mean": rstats["adv_alive_max_abs_group_mean"],
-            "ret_grp_std": rstats["ret_grp_std"],
-            "tail_rank_flip_rate": rstats["tail_rank_flip_rate"],
+            "op_cost": _mean_r("op_cost"),
+            "clean_op_cost": _mean_r("clean_op_cost"),
+            "tail_cost": tail_cost_agg,
+            "trip_rate": _mean_r("trip_rate"),
+            "alive_frac": _mean_r("alive_frac"),
+            "adv_alive_mean": _mean_r("adv_alive_mean"),
+            "adv_alive_max_abs_group_mean": max(float(rs["adv_alive_max_abs_group_mean"]) for rs in rstats_list),
+            "ret_grp_std": _mean_r("ret_grp_std"),
+            "tail_rank_flip_rate": _mean_r("tail_rank_flip_rate"),
             "loss_total": ustats["loss_total"],
             "ppo_loss": ustats["ppo_loss"],
             "loss_ppo": ustats["loss_ppo"],
@@ -2909,25 +3182,26 @@ class RLOOV2Trainer:
             "kl_early_stop": int(ustats["kl_early_stop"]),
             "ppo_epochs_ran": int(ustats["ppo_epochs_ran"]),
             "microbatch_size": int(ustats["microbatch_size"]),
+            "grad_accum_batches": int(k_acc),
             "anchor_loss": ustats["anchor_loss"],
             "anchor_loss_ep0": ustats["anchor_loss_ep0"],
             "grad_norm": ustats["grad_norm"],
             "mu_abs_max": ustats["mu_abs_max"],
-            "mean_std": rstats["mean_std"],
+            "mean_std": _mean_r("mean_std"),
             "cum_sim_ticks": int(self.cum_sim_ticks),
             "lr": float(lr_now),
-            "domain": rstats["domain"],
-            "family": rstats["family"],
-            "prior_mode": rstats["prior_mode"],
-            "wired": bool(rstats["wired"]),
-            "quiet": bool(rstats["quiet"]),
-            "quiet_unit_frac": float(rstats["quiet_unit_frac"]),
-            "dual_control_mode": str(rstats["dual_control_mode"]),
-            "exec_noise_std": float(rstats["exec_noise_std"]),
+            "domain": dom_s,
+            "family": fam_s,
+            "prior_mode": pm_s,
+            "wired": bool(any(bool(rs["wired"]) for rs in rstats_list)),
+            "quiet": bool(all(bool(rs["quiet"]) for rs in rstats_list)),
+            "quiet_unit_frac": _mean_r("quiet_unit_frac"),
+            "dual_control_mode": str(r0["dual_control_mode"]) if k_acc == 1 else "+".join(str(rs["dual_control_mode"]) for rs in rstats_list),
+            "exec_noise_std": 0.0,
             "arch": self.policy_arch,
             "compact_ms": bool(ustats["compact_ms"]),
-            "dual_mv_frac": float(rstats["dual_mv_frac"]),
-            "shape_bucket": str(rstats["shape_bucket"]),
+            "dual_mv_frac": _mean_r("dual_mv_frac"),
+            "shape_bucket": sb_s,
             "shape_bucketing": bool(self._use_shape_bucketing),
             "cuda_graph_rollout": bool(self._use_cuda_graph_stepper),
             "compile_model": bool(self._use_compile),
@@ -3169,11 +3443,13 @@ class RLOOV2Trainer:
         try:
             for step in range(self.completed_step + 1, total_steps + 1):
                 if prefetcher is not None:
-                    for look in range(1, min(int(cfg.env_prefetch), 4) + 1):
-                        nxt = step + look
-                        if nxt > total_steps:
+                    k_acc = max(1, int(cfg.grad_accum_batches))
+                    base_draw = (step - 1) * k_acc
+                    max_draw = total_steps * k_acc
+                    for look in range(1, min(int(cfg.env_prefetch), 4 * k_acc) + 1):
+                        nxt_i = base_draw + look
+                        if nxt_i >= max_draw:
                             break
-                        nxt_i = nxt - 1
                         is_dc = _is_dual_control_step(nxt_i, cfg, custom_env_pipeline=self._custom_env_pipeline)
                         is_cont = _is_continuous_handover_step(nxt_i, cfg, custom_env_pipeline=self._custom_env_pipeline)
                         if (not is_dc) and (not is_cont):
