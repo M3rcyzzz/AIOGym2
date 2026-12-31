@@ -386,7 +386,7 @@ def test_real_hflash_wired_outer_pi_sp_defer_runs_inner_pi_then_resumes_student(
 
     tr_mod.hflash_step = _spy_step
     try:
-        cf_out, cf_ticks = trainer._rollout_defer_counterfactual(
+        cf_out, cf_ticks, defer_traj = trainer._rollout_defer_counterfactual(
             wb,
             st,
             k0=0,
@@ -412,6 +412,11 @@ def test_real_hflash_wired_outer_pi_sp_defer_runs_inner_pi_then_resumes_student(
     assert cf_out.weights.shape == (u_base,)
     assert torch.isfinite(cf_out.weights).all()
     assert torch.isfinite(cf_out.r_move).all() and torch.isfinite(cf_out.r_defer).all()
+    assert defer_traj is not None
+    assert tuple(defer_traj["obs_features"]["cv_feat"].shape[:3]) == (u_base, W, wb.ncv)
+    assert tuple(defer_traj["obs_features"]["mv_feat"].shape[:3]) == (u_base, W, wb.nmv)
+    assert tuple(defer_traj["act_mask"].shape) == (u_base, W, wb.nmv)
+    assert tuple(defer_traj["alive_pre"].shape) == (u_base, W)
 
     # 1. During [0, W): det_defer issued EXACT 0.0 supervisory delta while det_move issued non-zero writes!
     exec_def_pre = torch.stack(recorded_exec_defer_pre, dim=1)   # (U, W, M)
@@ -512,7 +517,7 @@ def test_real_hflash_wired_outer_pi_sp_defer_runs_inner_pi_then_resumes_student(
                 if mod.bias is not None:
                     mod.bias.zero_()
     tr_zero = RLOOV2Trainer(cfg, model=pol_zero)
-    cf_zero, _ = tr_zero._rollout_defer_counterfactual(
+    cf_zero, _, _ = tr_zero._rollout_defer_counterfactual(
         wb,
         st,
         k0=0,
@@ -654,7 +659,7 @@ def test_rloo_v2_trainer_defer_cf_smoke_ppo_ratio_parity_and_telemetry(tmp_path:
     ap = build_arg_parser()
     cfg_def = build_config_from_args(ap.parse_args([]))
     assert cfg_def.defer_cf_weight == 0.0
-    assert cfg_def.defer_cf_window == 32
+    assert cfg_def.defer_cf_window == 1
     assert cfg_def.defer_cf_margin == pytest.approx(0.02)
     assert cfg_def.defer_cf_scale == pytest.approx(5.0)
 
@@ -853,3 +858,378 @@ def test_rloo_v2_trainer_defer_cf_smoke_ppo_ratio_parity_and_telemetry(tmp_path:
         RLOOV2TrainConfig(defer_cf_margin=-0.01)
     with pytest.raises(ValueError, match="defer_cf_scale"):
         RLOOV2TrainConfig(defer_cf_scale=0.0)
+
+
+# ==============================================================================
+# 5. `#591 #8265476016` Off-State Label Bug Regression Tests (Exact 2-Step
+#    Counterexample + End-to-End `RLOOV2Trainer` W=1 & W>1 Gradient Isolation)
+# ==============================================================================
+def test_defer_counterfactual_two_step_counterexample_exact_zero_offstate_grad() -> None:
+    """Exact 2-step level-system counterexample from `#591 #8265476016`:
+      - Dynamics: `x_{t+1} = x_t + u_t`, initial common state `x_0 = 0`.
+      - Linear policy: `u(x) = b - k * x` with `b = 0.2`, `k = 1.5`.
+      - `det_move`: `x_0 = 0 -> u_0 = 0.2 -> x_1 = 0.2 -> u_1 = -0.1 -> x_2 = 0.1` (`[0.2, 0.1]`).
+      - `det_defer`: holds `u = 0` over `[0, W)` (`[0, 0]` for `W >= 2`, or `[0, 0.2]` for `W = 1`),
+        strictly beating `det_move` -> `defer_wins = True`, `weight > 0`.
+      - Stochastic sibling `g` takes noisy exploration action `u_{g,0} = +0.4` -> reaches divergent
+        state `x_{g,1} = +0.4`, where policy outputs valid corrective recovery `u_{g,1} = -0.4`.
+
+    Verifies:
+      - `W = 1`: gradient on `t = 1` of the stochastic sibling (`x_{g,1} = +0.4`) is IDENTICALLY `0.0`
+        (and `dL/dk == 0.0`), while `t = 0` (`x_0 = 0`) receives clean positive restraint gradient
+        pulling `u(0) = +0.2 -> 0`.
+      - `W = 4` (`W > 1`): evaluating restraint strictly on `det_defer`'s own `[0, W)` states
+        (`x_defer = [0, 0, 0, 0]`) produces IDENTICALLY `0.0` gradient on EVERY divergent stochastic
+        state `s_{g, t}` (`t >= 1`, including `x_{g,1} = +0.4`) and `dL/dk == 0.0`, while `dL/db > 0`.
+    """
+    gamma = 0.996
+    beta = 0.05
+
+    def _rollout_level_costs(b_val: float, k_val: float, horizon: int, defer_w: int) -> tuple[list[float], list[float]]:
+        x = 0.0
+        xs: list[float] = []
+        costs: list[float] = []
+        for t in range(horizon):
+            u = 0.0 if t < defer_w else (b_val - k_val * x)
+            x_next = x + u
+            xs.append(x_next)
+            costs.append(x_next * x_next + u * u)
+            x = x_next
+        return xs, costs
+
+    # Verify det_move = [0.2, 0.1] and det_defer strictly beats det_move for BOTH W=1 and W=4!
+    xs_move_2, c_move_2 = _rollout_level_costs(0.2, 1.5, horizon=2, defer_w=0)
+    xs_def_w1, c_def_w1 = _rollout_level_costs(0.2, 1.5, horizon=2, defer_w=1)
+    assert xs_move_2 == pytest.approx([0.2, 0.1], abs=1e-7)
+    assert xs_def_w1 == pytest.approx([0.0, 0.2], abs=1e-7)
+    cf_w1 = compute_defer_counterfactual_weights(
+        torch.tensor([c_move_2], dtype=torch.float32),
+        torch.ones((1, 2), dtype=torch.bool),
+        torch.zeros((1, 2), dtype=torch.bool),
+        torch.tensor([c_def_w1], dtype=torch.float32),
+        torch.ones((1, 2), dtype=torch.bool),
+        torch.zeros((1, 2), dtype=torch.bool),
+        gamma=gamma,
+        defer_margin=0.02,
+        defer_scale=5.0,
+    )
+    assert bool(cf_w1.defer_wins[0].item()) is True
+    assert float(cf_w1.weights[0].item()) > 0.0
+
+    xs_move_4, c_move_4 = _rollout_level_costs(0.2, 1.5, horizon=4, defer_w=0)
+    xs_def_w4, c_def_w4 = _rollout_level_costs(0.2, 1.5, horizon=4, defer_w=4)
+    assert xs_move_4[:2] == pytest.approx([0.2, 0.1], abs=1e-7)
+    assert xs_def_w4 == pytest.approx([0.0, 0.0, 0.0, 0.0], abs=1e-7)
+    cf_w4 = compute_defer_counterfactual_weights(
+        torch.tensor([c_move_4], dtype=torch.float32),
+        torch.ones((1, 4), dtype=torch.bool),
+        torch.zeros((1, 4), dtype=torch.bool),
+        torch.tensor([c_def_w4], dtype=torch.float32),
+        torch.ones((1, 4), dtype=torch.bool),
+        torch.zeros((1, 4), dtype=torch.bool),
+        gamma=gamma,
+        defer_margin=0.02,
+        defer_scale=5.0,
+    )
+    assert bool(cf_w4.defer_wins[0].item()) is True
+    assert float(cf_w4.weights[0].item()) > 0.0
+
+    # Stochastic sibling trajectory: x_{g,0} = 0 -> noisy u_{g,0} = +0.4 -> x_{g,1} = +0.4 (needs u_{g,1} = -0.4!)
+    x_stoch = torch.tensor([[0.0, 0.4, 0.0, 0.0]], dtype=torch.float32)  # (1, 4)
+    x_defer = torch.zeros((1, 4), dtype=torch.float32)                    # det_defer's OWN [0, 4) states!
+    mv_m4 = torch.ones((1, 4, 1), dtype=torch.bool)
+    al4 = torch.ones((1, 4), dtype=torch.bool)
+
+    # Confirm the OLD #819 bug would have punished recovery u_{g,1} = -0.4 and degraded feedback gain k!
+    b_old = torch.tensor(0.2, requires_grad=True)
+    k_old = torch.tensor(1.5, requires_grad=True)
+    u_stoch_old = (b_old - k_old * x_stoch).unsqueeze(-1)
+    assert float(u_stoch_old[0, 1, 0].item()) == pytest.approx(-0.4, abs=1e-6)
+    u_stoch_old.retain_grad()
+    loss_buggy = compute_defer_restraint_loss(u_stoch_old, mv_m4, al4, cf_w4.weights, 4, beta=beta)
+    loss_buggy.backward()
+    assert u_stoch_old.grad is not None and float(u_stoch_old.grad[0, 1, 0].item()) < 0.0
+    assert k_old.grad is not None and float(k_old.grad.item()) > 0.0  # Buggy: pushes k DOWN, punishing recovery!
+
+    # FIXED Case 1 (`W = 1`): exact common decision state s_0 ONLY -> ZERO grad on t=1 (x_{g,1}=+0.4) & dL/dk == 0!
+    b_w1 = torch.tensor(0.2, requires_grad=True)
+    k_w1 = torch.tensor(1.5, requires_grad=True)
+    u_stoch_w1 = (b_w1 - k_w1 * x_stoch).unsqueeze(-1)
+    u_stoch_w1.retain_grad()
+    loss_w1 = compute_defer_restraint_loss(u_stoch_w1, mv_m4, al4, cf_w1.weights, 1, beta=beta)
+    loss_w1.backward()
+    assert u_stoch_w1.grad is not None
+    assert float(u_stoch_w1.grad[0, 0, 0].item()) > 0.0, "t=0 (common s_0=0) must get positive restraint grad"
+    assert float(u_stoch_w1.grad[0, 1:, 0].abs().max().item()) == 0.0, (
+        "W=1 must produce identically 0.0 gradient on divergent stochastic state x_{g,1}=+0.4!"
+    )
+    assert b_w1.grad is not None and float(b_w1.grad.item()) > 0.0
+    assert k_w1.grad is not None and float(k_w1.grad.item()) == 0.0
+
+    # FIXED Case 2 (`W = 4 > 1`): evaluated strictly on det_defer's OWN [0, 4) states (`x = 0`) ->
+    # ZERO grad on ANY divergent stochastic state `s_{g, t}` (`t >= 1`), `dL/dk == 0.0`, `dL/db > 0`!
+    b_w4 = torch.tensor(0.2, requires_grad=True)
+    k_w4 = torch.tensor(1.5, requires_grad=True)
+    u_stoch_w4 = (b_w4 - k_w4 * x_stoch).unsqueeze(-1)
+    u_stoch_w4.retain_grad()
+    u_defer_w4 = (b_w4 - k_w4 * x_defer).unsqueeze(-1)
+    loss_w4 = compute_defer_restraint_loss(u_defer_w4, mv_m4, al4, cf_w4.weights, 4, beta=beta)
+    # Include a zero-weight dependency on u_stoch_w4 only to verify autograd yields exact 0.0 on stochastic states.
+    (loss_w4 + 0.0 * u_stoch_w4.sum()).backward()
+    assert u_stoch_w4.grad is not None
+    assert float(u_stoch_w4.grad[0, 1:, 0].abs().max().item()) == 0.0, (
+        "W>1 must NEVER propagate restraint gradient to divergent stochastic states s_{g,t} (t>=1)!"
+    )
+    assert b_w4.grad is not None and float(b_w4.grad.item()) > 0.0
+    assert k_w4.grad is not None and float(k_w4.grad.item()) == 0.0
+
+
+@pytest.mark.parametrize("shape_bucketing", [False, True])
+def test_trainer_defer_restraint_zero_offstate_gradient_w1_and_w_gt1(
+    tmp_path: Path, shape_bucketing: bool
+) -> None:
+    """End-to-end `RLOOV2Trainer` proof that neither `W = 1` nor `W = 4` leaks ANY gradient onto
+    divergent stochastic rollout states `s_{g, t}` (`t >= 1`), including with `k0 > 0` prefix state:
+      - Verifies `obs_features[:, 0]` is bit-exact identical across all `G` siblings AND identical
+        to `det_defer`'s `t = 0` observation.
+      - `W = 1`: zero extra `defer_obs_features` buffer, exact 0.0 sensitivity to arbitrary
+        perturbations of stochastic `obs_features[:, 1:]`, exact parity with `det_defer[:, :1]`,
+        and exact microbatch invariance.
+      - `W = 4`: restraint evaluates strictly on `det_defer`'s own `[0, 4)` trajectory for active
+        (`defer_unit_weight > 0`) units only (reusing `st_k0[active_u * G]`), giving exact 0.0
+        sensitivity to ANY stochastic `obs_features[:, 1:]` perturbation, exact 0.0 sensitivity to
+        inactive (`w == 0`) units, zero extra forward pass when `defer_unit_weight == 0`, exact
+        microbatch invariance, and strict `ValueError` if `defer_obs_features` is missing.
+    """
+    pol = _tiny_policy(seed=8265)
+    seed0 = RLOO_V2_TRAIN_SEED_MIN + 91_234
+    tkt = SearchTicket(
+        99, "hflash_linear", 0, "standard_v2", "6x3", (6, 3, 1, 1),
+        None, None, None, "full", 4, "policy", False, False, 2, seed0, seed0 + 1, seed0 + 2,
+    )
+    tkt_b = SearchTicket(**{**tkt.__dict__, "prehistory_steps": 0})
+    batch, state, _ = build_batch_for_search_ticket(tkt_b, steps=24, device="cpu")
+
+    def _make_trainer(tag: str, defer_win: int, mb_units: int = 1) -> RLOOV2Trainer:
+        c = RLOOV2TrainConfig(
+            out_dir=str(tmp_path / f"{tag}_{int(shape_bucketing)}"),
+            steps=1,
+            seed=6401,
+            device="cpu",
+            bf16=False,
+            grad_ckpt=False,
+            batch_units=2,
+            group_size=3,
+            t_bptt=10,
+            t_tail=6,
+            prefix_choices=(4,),
+            ppo_epochs=1,
+            target_kl=0.0,
+            microbatch_units=mb_units,
+            anchor_weight=0.0,
+            defer_cf_weight=1.0,
+            defer_cf_window=defer_win,
+            shape_bucketing=shape_bucketing,
+            cuda_graph_rollout=shape_bucketing,
+            use_handover_curriculum=False,
+            use_mother_graph=False,
+            eval_mode="none",
+            resume=None,
+            lr=1e-3,
+        )
+        return RLOOV2Trainer(c, model=copy.deepcopy(pol))
+
+    def _capture_step_grads(tr: RLOOV2Trainer, ro: dict[str, Any]) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
+        captured: dict[str, torch.Tensor] = {}
+        orig_step = tr.optimizer.step
+
+        def _spy_opt_step(*args: Any, **kwargs: Any) -> Any:
+            for name, p in tr.model.named_parameters():
+                if p.grad is not None:
+                    captured[name] = p.grad.detach().clone()
+            return orig_step(*args, **kwargs)
+
+        tr.optimizer.step = _spy_opt_step  # type: ignore[method-assign]
+        try:
+            res = tr.step_update(ro, lr_now=1e-3)
+        finally:
+            tr.optimizer.step = orig_step  # type: ignore[method-assign]
+        return res, captured
+
+    def _clone_ro(ro: dict[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in ro.items():
+            if isinstance(v, torch.Tensor):
+                out[k] = v.clone()
+            elif isinstance(v, dict):
+                out[k] = {sk: (sv.clone() if isinstance(sv, torch.Tensor) else sv) for sk, sv in v.items()}
+            else:
+                out[k] = v
+        return out
+
+    # Roll out both W=1 (default) and W=4 from the exact same post-prefix state (k0=4)
+    tr_w1 = _make_trainer("w1_ro", defer_win=1)
+    tr_w4 = _make_trainer("w4_ro", defer_win=4)
+    ro_w1, _ = tr_w1._rollout_crn_group(
+        batch, state, step_idx=0, prehistory_steps=4, prior_mode="full", quiet=False,
+        domain="hflash_linear", family="standard_v2", env_seed=seed0, wired=False,
+    )
+    ro_w4, _ = tr_w4._rollout_crn_group(
+        batch, state, step_idx=0, prehistory_steps=4, prior_mode="full", quiet=False,
+        domain="hflash_linear", family="standard_v2", env_seed=seed0, wired=False,
+    )
+
+    U, G = int(ro_w1["B_u"]), int(ro_w1["G"])
+    assert U == 2 and G == 3
+    assert ro_w1["defer_cf_window"] == 1
+    assert ro_w1["defer_obs_features"] is None
+    assert ro_w1["defer_act_mask"] is None
+    assert ro_w1["defer_alive_pre"] is None
+
+    assert ro_w4["defer_cf_window"] == 4
+    assert ro_w4["defer_obs_features"] is not None
+    assert ro_w4["defer_act_mask"] is not None and tuple(ro_w4["defer_act_mask"].shape) == (U, 4, batch.nmv)
+    assert ro_w4["defer_alive_pre"] is not None and tuple(ro_w4["defer_alive_pre"].shape) == (U, 4)
+
+    # 1. Verify bit-exact identical common state s_0 at t=0 across ALL G siblings AND det_defer!
+    for feat_k, feat_t in ro_w1["obs_features"].items():
+        for u in range(U):
+            ref_s0 = feat_t[u * G, 0]
+            for g in range(1, G):
+                assert torch.equal(feat_t[u * G + g, 0], ref_s0), (
+                    f"Sibling g={g} of unit u={u} differed on common state s_0 ({feat_k})!"
+                )
+            assert torch.equal(ro_w4["defer_obs_features"][feat_k][u, 0], ref_s0), (
+                f"det_defer t=0 differed from common state s_0 on ({feat_k})!"
+            )
+
+    # Zero out PPO adv so defer_restraint_loss is the SOLE source of gradients in step_update!
+    # ---- CASE A: W = 1 ----
+    ro_w1_base = _clone_ro(ro_w1)
+    ro_w1_base["adv"] = torch.zeros_like(ro_w1_base["adv"])
+    ro_w1_base["defer_unit_weight"] = torch.tensor([0.8, 0.0], dtype=torch.float32)
+
+    ro_w1_pert = _clone_ro(ro_w1_base)
+    # Inject massive divergent recovery states on ALL stochastic ticks t >= 1 (like x_{g,1} = +0.4)
+    ro_w1_pert["obs_features"]["cv_feat"][:, 1:] += 3.5
+    ro_w1_pert["obs_features"]["mv_feat"][:, 1:] -= 2.0
+
+    u_w1_base, g_w1_base = _capture_step_grads(_make_trainer("w1_base", 1, mb_units=1), ro_w1_base)
+    u_w1_pert, g_w1_pert = _capture_step_grads(_make_trainer("w1_pert", 1, mb_units=1), ro_w1_pert)
+    u_w1_mb4, g_w1_mb4 = _capture_step_grads(_make_trainer("w1_mb4", 1, mb_units=4), ro_w1_base)
+
+    assert u_w1_base["defer_loss"] > 0.0 and len(g_w1_base) > 0
+    assert u_w1_pert["defer_loss"] == pytest.approx(u_w1_base["defer_loss"], rel=0.0, abs=1e-7)
+    assert u_w1_pert["grad_norm"] == pytest.approx(u_w1_base["grad_norm"], rel=0.0, abs=1e-7)
+    assert set(g_w1_base.keys()) == set(g_w1_pert.keys())
+    for pn in g_w1_base:
+        max_diff = float((g_w1_base[pn] - g_w1_pert[pn]).abs().max().item())
+        assert max_diff == 0.0, f"W=1 leaked off-state t>=1 gradient into {pn}: max_diff={max_diff}"
+    # Microbatch invariance for W=1
+    assert u_w1_mb4["defer_loss"] == pytest.approx(u_w1_base["defer_loss"], rel=1e-5, abs=1e-7)
+    assert u_w1_mb4["grad_norm"] == pytest.approx(u_w1_base["grad_norm"], rel=1e-4, abs=1e-6)
+
+    # Also prove W=1 inline s_0 loss matches evaluating det_defer[:, :1] directly!
+    tr_ref = _make_trainer("w1_ref", 1, mb_units=4)
+    st_k0_ref = tr_ref._build_prefix_state(
+        tr_ref.model, ro_w4["prefix"], U, G, 4, 10, 6, compact_ms=bool(ro_w4["compact_ms"]), use_batch_buckets=True
+    )
+    assert st_k0_ref is not None
+    st_u_ref = M6Policy.select_state(st_k0_ref, torch.arange(0, U * G, G, dtype=torch.long))
+    din_1 = tuple(ro_w4["defer_obs_features"][k][:, :1] for k in ("cv_feat", "mv_feat", "pair_prior", "cv_mask", "mv_mask", "s_sign", "dual_mv"))
+    out_ref_1 = tr_ref._forward_seq_bucketed(
+        tr_ref.model, *din_1, state=st_u_ref, grad_ckpt=False, compact_ms=bool(ro_w4["compact_ms"]), use_batch_buckets=True
+    )
+    l_ref_1 = compute_defer_restraint_loss(
+        out_ref_1["a_can"].float(),
+        ro_w4["defer_act_mask"][:, :1],
+        ro_w4["defer_alive_pre"][:, :1],
+        torch.tensor([0.8, 0.0], dtype=torch.float32),
+        1,
+        beta=0.05,
+    )
+    assert float(l_ref_1.item()) == pytest.approx(u_w1_base["defer_loss"], rel=1e-5, abs=1e-7)
+
+    # ---- CASE B: W = 4 (W > 1) ----
+    ro_w4_base = _clone_ro(ro_w4)
+    ro_w4_base["adv"] = torch.zeros_like(ro_w4_base["adv"])
+    ro_w4_base["defer_unit_weight"] = torch.tensor([0.8, 0.0], dtype=torch.float32)
+
+    ro_w4_pert_stoch = _clone_ro(ro_w4_base)
+    # Perturb ALL divergent stochastic states t >= 1 heavily -> MUST change defer_loss & grads by exact 0.0!
+    ro_w4_pert_stoch["obs_features"]["cv_feat"][:, 1:] += 3.5
+    ro_w4_pert_stoch["obs_features"]["mv_feat"][:, 1:] -= 2.0
+
+    ro_w4_pert_inactive_def = _clone_ro(ro_w4_base)
+    # Perturb det_defer of INACTIVE unit 1 (w=0.0) -> MUST change defer_loss & grads by exact 0.0!
+    ro_w4_pert_inactive_def["defer_obs_features"]["cv_feat"][1, 1:] += 3.5
+
+    ro_w4_pert_active_def = _clone_ro(ro_w4_base)
+    # Perturb det_defer of ACTIVE unit 0 (w=0.8) -> MUST change defer_loss & grads!
+    ro_w4_pert_active_def["defer_obs_features"]["cv_feat"][0, 1:] += 3.5
+
+    u_w4_base, g_w4_base = _capture_step_grads(_make_trainer("w4_base", 4, mb_units=1), ro_w4_base)
+    u_w4_pert_stoch, g_w4_pert_stoch = _capture_step_grads(_make_trainer("w4_p_st", 4, mb_units=1), ro_w4_pert_stoch)
+    u_w4_pert_inact, g_w4_pert_inact = _capture_step_grads(_make_trainer("w4_p_in", 4, mb_units=1), ro_w4_pert_inactive_def)
+    u_w4_pert_act, g_w4_pert_act = _capture_step_grads(_make_trainer("w4_p_ac", 4, mb_units=1), ro_w4_pert_active_def)
+
+    assert u_w4_base["defer_loss"] > 0.0 and len(g_w4_base) > 0
+    assert u_w4_pert_stoch["defer_loss"] == pytest.approx(u_w4_base["defer_loss"], rel=0.0, abs=1e-7)
+    assert u_w4_pert_inact["defer_loss"] == pytest.approx(u_w4_base["defer_loss"], rel=0.0, abs=1e-7)
+    assert set(g_w4_base.keys()) == set(g_w4_pert_stoch.keys()) == set(g_w4_pert_inact.keys())
+    for pn in g_w4_base:
+        assert float((g_w4_base[pn] - g_w4_pert_stoch[pn]).abs().max().item()) == 0.0, (
+            f"W=4 leaked divergent stochastic t>=1 gradient into {pn}!"
+        )
+        assert float((g_w4_base[pn] - g_w4_pert_inact[pn]).abs().max().item()) == 0.0, (
+            f"W=4 leaked inactive unit (w=0) gradient into {pn}!"
+        )
+
+    # Confirm active unit's det_defer [1, W) states ARE genuinely supervised!
+    max_active_grad_delta = max(
+        float((g_w4_base[pn] - g_w4_pert_act[pn]).abs().max().item()) for pn in g_w4_base
+    )
+    assert max_active_grad_delta > 1e-5, "Expected active unit's det_defer [1, W) states to drive restraint gradients!"
+
+    # Microbatch invariance for W=4 with both partial ([0.8, 0.0]) and full ([0.8, 0.3]) active units
+    for w_vec, tag in (([0.8, 0.0], "part"), ([0.8, 0.3], "full")):
+        ro_mb = _clone_ro(ro_w4_base)
+        ro_mb["defer_unit_weight"] = torch.tensor(w_vec, dtype=torch.float32)
+        u_m1, _ = _capture_step_grads(_make_trainer(f"w4_{tag}_m1", 4, mb_units=1), ro_mb)
+        u_m4, _ = _capture_step_grads(_make_trainer(f"w4_{tag}_m4", 4, mb_units=4), ro_mb)
+        assert u_m1["defer_loss"] == pytest.approx(u_m4["defer_loss"], rel=1e-5, abs=1e-7)
+        assert u_m1["grad_norm"] == pytest.approx(u_m4["grad_norm"], rel=1e-4, abs=1e-6)
+
+    # Zero-weight fast skip: when defer_unit_weight == [0, 0], W=4 runs ZERO extra det_defer forward pass!
+    ro_w4_zero = _clone_ro(ro_w4_base)
+    ro_w4_zero["defer_unit_weight"] = torch.zeros((U,), dtype=torch.float32)
+    tr_z = _make_trainer("w4_zero", 4, mb_units=4)
+    tr_a = _make_trainer("w4_act", 4, mb_units=4)
+
+    def _count_model_seq_calls(tr_obj: RLOOV2Trainer, ro_in: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        n_calls = 0
+        orig_fwd = tr_obj._forward_seq_bucketed
+
+        def _spy_fwd(mod: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal n_calls
+            if mod is tr_obj.model and kwargs.get("unpad_state", False) is False:
+                n_calls += 1
+            return orig_fwd(mod, *args, **kwargs)
+
+        tr_obj._forward_seq_bucketed = _spy_fwd  # type: ignore[method-assign]
+        try:
+            res = tr_obj.step_update(ro_in, lr_now=1e-3)
+        finally:
+            tr_obj._forward_seq_bucketed = orig_fwd  # type: ignore[method-assign]
+        return res, n_calls
+
+    u_z, calls_z = _count_model_seq_calls(tr_z, ro_w4_zero)
+    u_a, calls_a = _count_model_seq_calls(tr_a, ro_w4_base)
+    assert u_z["defer_loss"] == 0.0
+    assert calls_a == calls_z + 1, f"Expected exactly 1 extra tiny det_defer forward pass only when w>0, got {calls_a} vs {calls_z}"
+
+    # Strict guard: W > 1 with positive defer_unit_weight and missing defer_obs_features MUST raise ValueError!
+    ro_bad = _clone_ro(ro_w4_base)
+    ro_bad["defer_obs_features"] = None
+    with pytest.raises(ValueError, match="defer_obs_features"):
+        _make_trainer("w4_bad", 4, mb_units=4).step_update(ro_bad, lr_now=1e-3)
