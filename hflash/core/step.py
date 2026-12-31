@@ -20,6 +20,7 @@ def reset(
     calm: bool = False,
     cold_start_prev_u: Literal["equilibrium", "current"] = "equilibrium",
     cold_start_held_sample: Literal["noiseless", "observed"] = "noiseless",
+    cold_start_quantize: bool = False,
 ) -> SimState:
     """Create initial `SimState` at decision 0 using stateless PRNG (strictly reproducible).
 
@@ -46,8 +47,9 @@ def reset(
               tick-0 public reading ``y0 = yt + noise`` to noiseless ``yt`` while ``cv_age`` rises.
             - ``"observed"``: initializes both ``held = y.clone()`` and ``pend = y.clone()`` from
               the tick-0 public reading ``y`` (``yt + noise`` when ``calm=False``, ``yt`` when
-              ``calm=True``). Exact cold-start analyzer timeline for a row with period ``T = an_T``
-              and first scheduled tick ``t_1 in {1, ..., T}`` where ``(t_1 + an_ph) % T == 0``:
+              ``calm=True``, quantized when ``cold_start_quantize=True``). Exact cold-start analyzer
+              timeline for a row with period ``T = an_T`` and first scheduled tick
+              ``t_1 in {1, ..., T}`` where ``(t_1 + an_ph) % T == 0``:
               (1) for ``1 <= t < t_1``, ``held`` stays ``y0`` bit-for-bit as ``age`` increments
               ``1 .. t_1 - 1``; (2) at ``t = t_1``, the pre-handover pending sample (``pend = y0``)
               publishes into ``held`` (preserving bit-exact continuity with ``y0`` while ``age``
@@ -59,6 +61,15 @@ def reset(
               ``held``, ``age`` drops back to ``T`` (first ``_fresh_mask == True`` tick), and all
               subsequent analyzer states match ``"noiseless"`` bit-for-bit for identical actions.
               Modeled spikes, bad-quality outages, freeze, drift, and dropouts remain unaffected.
+        cold_start_quantize: Whether to apply sensor quantization (`c["quant"]`) to the tick-0
+            public CV reading `y` in `reset()` (#802):
+            - ``False`` (default, legacy H5 / Bench v2 / `dev_diag_720` bit-exact): leaves tick-0
+              `y` unquantized, preserving 100% bit-exact locked benchmark references.
+            - ``True``: applies the same `torch.where(q > 0, torch.round(y / q.clamp_min(1e-9)) * q, y)`
+              rounding used by `step_linear` at ticks ``k >= 1`` (for both ``calm=False`` and
+              ``calm=True``) before initializing ``y``, ``prev_y``, ``last``, and (when
+              ``cold_start_held_sample="observed"``) ``held``/``pend``. True process state ``yt``
+              and sensor-lagged state ``ys`` remain unquantized.
     """
     if cold_start_prev_u not in ("equilibrium", "current"):
         raise ValueError(
@@ -67,6 +78,10 @@ def reset(
     if cold_start_held_sample not in ("noiseless", "observed"):
         raise ValueError(
             f"Unsupported cold_start_held_sample={cold_start_held_sample!r}; expected 'noiseless' or 'observed'"
+        )
+    if not isinstance(cold_start_quantize, bool):
+        raise ValueError(
+            f"Unsupported cold_start_quantize={cold_start_quantize!r}; expected a bool"
         )
     ncv, nmv, nd, nq, ndq, nu = batch.dims
     c, s, n, dev, f, dmax = batch.c, batch.start, batch.n, batch.device, batch.dtype, batch.dmax
@@ -88,6 +103,9 @@ def reset(
             batch.seed, -1, n, batch.nnorm, batch.nuni, device=dev, dtype=f, row_key=batch._rng_row_key
         )
         y = yt + c["nw"] * z[:, ndq : ndq + ncv]
+    if cold_start_quantize:
+        q = c["quant"]
+        y = torch.where(q > 0, torch.round(y / q.clamp_min(1e-9)) * q, y)
 
     tgt = t0["tgt"]
     zc = torch.zeros(n, ncv, dtype=f, device=dev)
@@ -157,11 +175,12 @@ def resume(
     calm: bool = False,
     cold_start_prev_u: Literal["equilibrium", "current"] = "equilibrium",
     cold_start_held_sample: Literal["noiseless", "observed"] = "noiseless",
+    cold_start_quantize: bool = False,
 ) -> SimState:
     """Carry a previous window's ending state into a continuation `ProcessBatch`.
 
-    Cleanly resets any episode that previously failed or tripped (forwarding `cold_start_prev_u`
-    and `cold_start_held_sample`).
+    Cleanly resets any episode that previously failed or tripped (forwarding `cold_start_prev_u`,
+    `cold_start_held_sample`, and `cold_start_quantize`).
     """
     if cold_start_prev_u not in ("equilibrium", "current"):
         raise ValueError(
@@ -171,6 +190,10 @@ def resume(
         raise ValueError(
             f"Unsupported cold_start_held_sample={cold_start_held_sample!r}; expected 'noiseless' or 'observed'"
         )
+    if not isinstance(cold_start_quantize, bool):
+        raise ValueError(
+            f"Unsupported cold_start_quantize={cold_start_quantize!r}; expected a bool"
+        )
     st = state.clone()
     f = st.fail | st.tripped
     if bool(f.any()):
@@ -179,6 +202,7 @@ def resume(
             calm=calm,
             cold_start_prev_u=cold_start_prev_u,
             cold_start_held_sample=cold_start_held_sample,
+            cold_start_quantize=cold_start_quantize,
         )
         merged = {}
         for fld in fields(st):

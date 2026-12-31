@@ -826,11 +826,12 @@ def step_linear(
             dropped_flag = u5 < drop_flag_prob
             dropped_silent = (~dropped_flag) & (u5 < (drop_flag_prob + drop_silent_prob))
             hold_reading = isbad | dropped_flag | dropped_silent
-            last = torch.where(hold_reading, st.last, ym)
-            y_base = torch.where(hold_reading, last, ym)
-            # Freeze (no flag) and drift (no flag); keep `last` un-drifted so concurrent dropout+drift never compounds!
+            last = torch.where(hold_reading | freeze_row, st.last, ym)
+            y_base = torch.where(hold_reading, st.last, ym)
+            # Freeze (no flag) holds published `st.y`, while drift (no flag) adds on top of
+            # un-drifted `y_base`. Never overwrite `last` with drifted `st.y` while frozen so
+            # post-freeze dropout + drift cannot double-stack or leave residual drift (#804).
             y = torch.where(freeze_row, st.y, y_base + drift_add)
-            last = torch.where(freeze_row, y, last)
         else:
             bad = bad_stoch
             isbad = bad > 0

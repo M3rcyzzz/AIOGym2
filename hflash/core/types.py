@@ -59,13 +59,13 @@ class FaultSpec:
 
     All tensors have leading shape `(B, F)` where `F >= 1` (default `F_MAX = 3` concurrent slots).
     Fault kinds (indices in `FAULT_KINDS`):
-      0: bad          — instrument bad quality (holds last good reading, sets cv_known=0)
-      1: freeze       — transmitter frozen at pre-fault reading (no quality flag)
-      2: drift        — linear measurement drift by `param` over `dur` steps (no quality flag)
+      0: bad          — instrument bad quality (holds last un-drifted good reading before drift, sets cv_known=0)
+      1: freeze       — transmitter frozen at pre-freeze published reading (no quality flag; keeps un-drifted `last` intact)
+      2: drift        — linear measurement drift by `param` over `dur` steps (no quality flag; added atop un-drifted reading)
       3: stick        — valve stem stuck at previous position regardless of command
       4: slew_degrade — actual actuator slew rate scaled by `param` in (0, 1] (public mv_slew stays nominal)
       5: dropout      — intermittent instrument packet dropout with probability `param` in [0, 1];
-                        if `flagged=True`, sets cv_known=0 on dropped ticks, else silently holds last value
+                        if `flagged=True`, sets cv_known=0 on dropped ticks, else silently holds last un-drifted reading (before active drift)
     """
 
     active: torch.Tensor       # (B, F) bool

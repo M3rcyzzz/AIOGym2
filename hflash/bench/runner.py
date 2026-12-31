@@ -260,6 +260,7 @@ def _run_stay(
     calm: bool = False,
     cold_start_prev_u: Literal["equilibrium", "current"] = "equilibrium",
     cold_start_held_sample: Literal["noiseless", "observed"] = "noiseless",
+    cold_start_quantize: bool = False,
     include_wiring_role: bool = False,
     include_cv_limit_semantics: bool = False,
     trace_indices: Optional[Sequence[int]] = None,
@@ -274,6 +275,10 @@ def _run_stay(
     if cold_start_held_sample not in ("noiseless", "observed"):
         raise ValueError(
             f"Unsupported cold_start_held_sample={cold_start_held_sample!r}; expected 'noiseless' or 'observed'"
+        )
+    if not isinstance(cold_start_quantize, bool):
+        raise ValueError(
+            f"Unsupported cold_start_quantize={cold_start_quantize!r}; expected a bool"
         )
     if isinstance(batches, ProcessBatch):
         batch_list = [batches]
@@ -351,6 +356,7 @@ def _run_stay(
                         calm=calm,
                         cold_start_prev_u=cold_start_prev_u,
                         cold_start_held_sample=cold_start_held_sample,
+                        cold_start_quantize=cold_start_quantize,
                     )
                 if privileged:
                     ctl.reset(batch)
@@ -369,6 +375,7 @@ def _run_stay(
                     calm=calm,
                     cold_start_prev_u=cold_start_prev_u,
                     cold_start_held_sample=cold_start_held_sample,
+                    cold_start_quantize=cold_start_quantize,
                 )
                 if privileged:
                     if hasattr(ctl, "resume"):
@@ -552,6 +559,7 @@ def _run_stay(
         "required_capabilities": list(require_capabilities),
         "cold_start_prev_u": cold_start_prev_u,
         "cold_start_held_sample": cold_start_held_sample,
+        "cold_start_quantize": cold_start_quantize,
         "custom_initial_state": bool(initial_state is not None),
         "include_wiring_role": bool(include_wiring_role),
         "include_cv_limit_semantics": bool(include_cv_limit_semantics),
@@ -600,6 +608,9 @@ class PublicRunner:
     Pass `cold_start_held_sample="observed"` to opt in to initializing slow-analyzer hold/pending
     buffers from the tick-0 public reading instead of noiseless `yt` (defaults to `"noiseless"`
     for bit-exact locked compatibility, #739).
+    Pass `cold_start_quantize=True` to opt in to applying sensor quantization (`c["quant"]`) to
+    the tick-0 public CV reading consistently with ticks `k >= 1` (defaults to `False` for
+    bit-exact locked compatibility, #802).
     Pass `include_cv_limit_semantics=True` to opt in to exposing per-side `"cv_lo_is_process_limit"`
     and `"cv_hi_is_process_limit"` masks in `Obs` (distinguishing display range vs enforced hard
     process limits; defaults to `False` for bit-exact locked compatibility, #742).
@@ -616,6 +627,7 @@ class PublicRunner:
         calm: bool = False,
         cold_start_prev_u: Literal["equilibrium", "current"] = "equilibrium",
         cold_start_held_sample: Literal["noiseless", "observed"] = "noiseless",
+        cold_start_quantize: bool = False,
         include_wiring_role: bool = False,
         include_cv_limit_semantics: bool = False,
     ) -> None:
@@ -627,6 +639,10 @@ class PublicRunner:
             raise ValueError(
                 f"Unsupported cold_start_held_sample={cold_start_held_sample!r}; expected 'noiseless' or 'observed'"
             )
+        if not isinstance(cold_start_quantize, bool):
+            raise ValueError(
+                f"Unsupported cold_start_quantize={cold_start_quantize!r}; expected a bool"
+            )
         self.units = units
         self.unpaired = bool(unpaired)
         self.obs_profile = get_obs_profile(obs_version)
@@ -637,6 +653,7 @@ class PublicRunner:
         self.calm = bool(calm)
         self.cold_start_prev_u: Literal["equilibrium", "current"] = cold_start_prev_u
         self.cold_start_held_sample: Literal["noiseless", "observed"] = cold_start_held_sample
+        self.cold_start_quantize: bool = cold_start_quantize
         self.include_wiring_role = bool(include_wiring_role)
         self.include_cv_limit_semantics = bool(include_cv_limit_semantics)
 
@@ -688,6 +705,7 @@ class PublicRunner:
             calm=self.calm,
             cold_start_prev_u=self.cold_start_prev_u,
             cold_start_held_sample=self.cold_start_held_sample,
+            cold_start_quantize=self.cold_start_quantize,
             include_wiring_role=self.include_wiring_role,
             include_cv_limit_semantics=self.include_cv_limit_semantics,
             trace_indices=trace_indices,
@@ -713,6 +731,7 @@ class PrivilegedRunner:
         calm: bool = False,
         cold_start_prev_u: Literal["equilibrium", "current"] = "equilibrium",
         cold_start_held_sample: Literal["noiseless", "observed"] = "noiseless",
+        cold_start_quantize: bool = False,
         include_wiring_role: bool = False,
         include_cv_limit_semantics: bool = False,
     ) -> None:
@@ -724,6 +743,10 @@ class PrivilegedRunner:
             raise ValueError(
                 f"Unsupported cold_start_held_sample={cold_start_held_sample!r}; expected 'noiseless' or 'observed'"
             )
+        if not isinstance(cold_start_quantize, bool):
+            raise ValueError(
+                f"Unsupported cold_start_quantize={cold_start_quantize!r}; expected a bool"
+            )
         self.units = units
         self.unpaired = bool(unpaired)
         self.obs_profile = get_obs_profile(obs_version)
@@ -734,6 +757,7 @@ class PrivilegedRunner:
         self.calm = bool(calm)
         self.cold_start_prev_u: Literal["equilibrium", "current"] = cold_start_prev_u
         self.cold_start_held_sample: Literal["noiseless", "observed"] = cold_start_held_sample
+        self.cold_start_quantize: bool = cold_start_quantize
         self.include_wiring_role = bool(include_wiring_role)
         self.include_cv_limit_semantics = bool(include_cv_limit_semantics)
 
@@ -765,6 +789,7 @@ class PrivilegedRunner:
             calm=self.calm,
             cold_start_prev_u=self.cold_start_prev_u,
             cold_start_held_sample=self.cold_start_held_sample,
+            cold_start_quantize=self.cold_start_quantize,
             include_wiring_role=self.include_wiring_role,
             include_cv_limit_semantics=self.include_cv_limit_semantics,
             trace_indices=trace_indices,
