@@ -170,6 +170,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="Probability of applying #591 decoupled early/late regime-switch timing augmentation to non-quiet hflash_linear batches (default 0.0; recommended 0.35)",
     )
+    ap.add_argument(
+        "--event-centered-window-prob",
+        type=float,
+        default=0.0,
+        help="Probability of selecting a training-side event-centered prefix k0_ev straddling a real regime transition on non-quiet hflash_linear batches (default 0.0=legacy parity; e.g. 0.50)",
+    )
     ap.add_argument("--use-compact-ms", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument(
         "--shape-bucketing",
@@ -286,6 +292,7 @@ def build_config_from_args(args: argparse.Namespace) -> RLOOV2TrainConfig:
         handover_max_loops=int(args.handover_max_loops),
         dual_control_blind_prob=float(args.dual_control_blind_prob),
         event_timing_aug_prob=float(args.event_timing_aug_prob),
+        event_centered_window_prob=float(args.event_centered_window_prob),
         use_compact_ms=bool(args.use_compact_ms),
         shape_bucketing=bool(args.shape_bucketing),
         cuda_graph_rollout=bool(args.cuda_graph_rollout),

@@ -141,6 +141,7 @@ from aio.m6.step_fastpath import (
     StepperBackend,
 )
 from aio.m6.trainer import (
+    _EVENT_TIMING_BIG_SENTINEL,
     _P2_DOM_20,
     _P2_DOM_NO_MO_20,
     _P2_LIN_FAM,
@@ -673,6 +674,7 @@ class RLOOV2TrainConfig:
     handover_max_loops: int = 48
     dual_control_blind_prob: float = 0.0
     event_timing_aug_prob: float = 0.0
+    event_centered_window_prob: float = 0.0
     use_compact_ms: bool = True
     shape_bucketing: bool = False
     cuda_graph_rollout: bool = False
@@ -761,6 +763,14 @@ class RLOOV2TrainConfig:
             raise ValueError(f"grad_accum_batches must be >= 1, got {self.grad_accum_batches}")
         if not (math.isfinite(self.event_timing_aug_prob) and 0.0 <= float(self.event_timing_aug_prob) <= 1.0):
             raise ValueError(f"event_timing_aug_prob must be in [0, 1], got {self.event_timing_aug_prob}")
+        if not (
+            math.isfinite(self.event_centered_window_prob)
+            and 0.0 <= float(self.event_centered_window_prob) <= 1.0
+        ):
+            raise ValueError(
+                f"event_centered_window_prob must be in [0, 1], got {self.event_centered_window_prob}"
+            )
+        self.event_centered_window_prob = float(self.event_centered_window_prob)
         for nm in (
             "target_kl",
             "anchor_weight",
@@ -1228,6 +1238,8 @@ def _build_continuous_handover_batch(
         "family": f"{spec.pack_kind}:n{spec.total_cv}x{spec.total_mv}",
         "prior_mode": str(spec.prior_mode),
         "prehistory_steps": k0,
+        "k0_used": int(k0),
+        "event_centered_window": False,
         "quiet": quiet,
         "wired": wired,
         "env_seed": env_seed,
@@ -1500,6 +1512,8 @@ def build_dual_control_blind_batch(
             "family": f"cold_blind:{fam}:{dims[0]}x{dims[1]}",
             "prior_mode": "none",
             "prehistory_steps": 0,
+            "k0_used": 0,
+            "event_centered_window": False,
             "prehistory_mode": "none",
             "quiet": bool(n_act == 0),
             "unit_quiet_mask": unit_quiet_mask,
@@ -1596,6 +1610,8 @@ def build_dual_control_blind_batch(
         "family": f"handover_{pre_mode}:{spec.pack_kind}:n{spec.total_cv}x{spec.total_mv}",
         "prior_mode": str(spec.prior_mode),
         "prehistory_steps": int(k0),
+        "k0_used": int(k0),
+        "event_centered_window": False,
         "prehistory_mode": pre_mode,
         "quiet": bool(quiet),
         "unit_quiet_mask": None,
@@ -1605,6 +1621,155 @@ def build_dual_control_blind_batch(
         "dual_control_mode": f"handover_{pre_mode}",
         "continuous_spec": info["spec"],
     }
+
+
+_EVENT_CENTERED_MAX_PREFIX: int = 384
+
+
+def _should_use_event_centered_window(
+    step_idx: int,
+    tkt: SearchTicket,
+    cfg: RLOOV2TrainConfig,
+) -> bool:
+    """Deterministically decide whether a non-quiet `hflash_linear` draw uses event-centered prefix selection."""
+    p = float(cfg.event_centered_window_prob)
+    if p <= 0.0 or str(tkt.domain) != "hflash_linear" or bool(tkt.quiet):
+        return False
+    if p >= 1.0:
+        return True
+    return _u64_float(_mix_hash(int(cfg.seed) + 131_000, int(step_idx), "m6_rloov2_ev_win")) < p
+
+
+def _resolve_ticket_build_steps(
+    step_idx: int,
+    tkt: SearchTicket,
+    cfg: RLOOV2TrainConfig,
+) -> tuple[int, bool]:
+    """Compute `(total_sim_steps, want_event_centered_window)` consistently for batch builder & prefetcher."""
+    k0 = int(tkt.prehistory_steps)
+    ctrl_steps = int(cfg.t_bptt) + int(cfg.t_tail)
+    use_ev_win = _should_use_event_centered_window(step_idx, tkt, cfg)
+    if not use_ev_win:
+        return k0 + ctrl_steps, False
+    return max(k0, _EVENT_CENTERED_MAX_PREFIX) + ctrl_steps, True
+
+
+def select_event_centered_prefix(
+    batch: ProcessBatch,
+    *,
+    t_bptt: int,
+    t_tail: int,
+    total_sim_steps: int,
+    fallback_k0: int,
+    seed: int,
+    max_prefix_cap: int = _EVENT_CENTERED_MAX_PREFIX,
+    margin_min: int = 16,
+    margin_max: int = 48,
+) -> tuple[int, bool, Optional[int]]:
+    """Training-side event-centered prefix selector (`#591 #8267710161`, ZERO student leakage).
+
+    Inspects the batch's actual regime transition ticks (`seg_k[:, 1:]`, falling back to `k_first`,
+    excluding `BIG` sentinels) purely on the training side and selects a shared valid prefix length
+    `k0_ev in [0, max_prefix]` straddling a real transition tick `k_ev` (`k0_ev ~ k_ev - m`,
+    `m in [margin_min, margin_max]`) so the active PPO window `[k0_ev, k0_ev + t_bptt)` covers
+    calm pre-shock -> transition -> action -> pullback, followed by the full `t_tail` tail.
+    Aligns `k0_ev` to 32-tick multiples when `t_bptt >= 96` and `margin_max - margin_min >= 32`
+    to preserve static `torch.compile` prefix shapes on Blackwell G4 while keeping `k_ev - k0_ev`
+    strictly inside `[margin_min, margin_max]` for all interior events.
+    """
+    tb = int(t_bptt)
+    tt = int(t_tail)
+    ctrl_steps = tb + tt
+    eff_horizon = int(total_sim_steps)
+    batch_steps = getattr(batch, "steps", None)
+    if isinstance(batch_steps, (int, float)) and int(batch_steps) > 0:
+        eff_horizon = min(eff_horizon, int(batch_steps))
+    meta = getattr(batch, "meta", None)
+    if isinstance(meta, Mapping):
+        ev_sched = meta.get("event_schedule")
+        if isinstance(ev_sched, Mapping) and ev_sched.get("episode_horizon") is not None:
+            ep_h = int(ev_sched["episode_horizon"])
+            if ep_h > 0:
+                eff_horizon = min(eff_horizon, ep_h)
+
+    if tb < 1 or eff_horizon < ctrl_steps:
+        return int(fallback_k0), False, None
+
+    max_prefix = min(max(0, int(max_prefix_cap)), max(0, eff_horizon - ctrl_steps))
+    m_hi = min(max(1, int(margin_max)), max(1, tb // 3))
+    m_lo = min(max(0, int(margin_min)), m_hi)
+    min_post = min(48, max(1, tb // 4))
+    align_step = 32 if (tb >= 96 and (m_hi - m_lo) >= 32) else 1
+
+    centered_cands: list[int] = []
+    straddle_cands: list[int] = []
+    seg_k = getattr(batch, "seg_k", None)
+    if seg_k is not None and seg_k.ndim == 2 and int(seg_k.shape[0]) > 0 and int(seg_k.shape[1]) >= 2:
+        seg_cpu = seg_k.detach().cpu()
+        n_u, n_seg = int(seg_cpu.shape[0]), int(seg_cpu.shape[1])
+        for j in range(1, n_seg):
+            vals = sorted(
+                int(seg_cpu[u, j].item())
+                for u in range(n_u)
+                if 0 < int(seg_cpu[u, j].item()) < _EVENT_TIMING_BIG_SENTINEL
+            )
+            if len(vals) * 2 < n_u:
+                continue
+            med = vals[(len(vals) - 1) // 2]
+            if med <= max_prefix + m_hi:
+                centered_cands.append(med)
+            elif med <= max_prefix + tb - min_post:
+                straddle_cands.append(med)
+        if not centered_cands and not straddle_cands:
+            pooled = sorted(
+                int(seg_cpu[u, j].item())
+                for u in range(n_u)
+                for j in range(1, n_seg)
+                if 0 < int(seg_cpu[u, j].item()) < _EVENT_TIMING_BIG_SENTINEL
+            )
+            if pooled:
+                med = pooled[(len(pooled) - 1) // 2]
+                if med <= max_prefix + m_hi:
+                    centered_cands.append(med)
+                elif med <= max_prefix + tb - min_post:
+                    straddle_cands.append(med)
+    else:
+        kf = getattr(batch, "k_first", None)
+        if kf is not None and kf.numel() > 0:
+            kf_cpu = kf.detach().cpu().reshape(-1)
+            vals = sorted(
+                int(x.item()) for x in kf_cpu if 0 < int(x.item()) < _EVENT_TIMING_BIG_SENTINEL
+            )
+            if vals:
+                med = vals[(len(vals) - 1) // 2]
+                if med <= max_prefix + m_hi:
+                    centered_cands.append(med)
+                elif med <= max_prefix + tb - min_post:
+                    straddle_cands.append(med)
+
+    cands = centered_cands if centered_cands else straddle_cands
+    if not cands:
+        return int(fallback_k0), False, None
+
+    k_ev = cands[int(_mix_hash(int(seed), len(cands), "m6_rloov2_ev_cand") % len(cands))]
+    lo = max(0, k_ev - m_hi)
+    hi = min(max_prefix, max(0, k_ev - m_lo))
+    if lo > hi:
+        k0_ev = hi
+    elif align_step > 1:
+        first_m = ((lo + align_step - 1) // align_step) * align_step
+        last_m = (hi // align_step) * align_step
+        if first_m <= last_m:
+            mults = list(range(first_m, last_m + 1, align_step))
+            k0_ev = mults[int(_mix_hash(int(seed), k_ev, "m6_rloov2_ev_k0") % len(mults))]
+        else:
+            k0_ev = lo + int(_mix_hash(int(seed), k_ev, "m6_rloov2_ev_k0") % (hi - lo + 1))
+    else:
+        k0_ev = lo + int(_mix_hash(int(seed), k_ev, "m6_rloov2_ev_k0") % (hi - lo + 1))
+
+    if not (0 <= k0_ev <= max_prefix and k0_ev + ctrl_steps <= eff_horizon and k0_ev <= k_ev < k0_ev + tb):
+        return int(fallback_k0), False, None
+    return int(k0_ev), True, int(k_ev)
 
 
 def _is_dual_control_step(step_idx: int, cfg: RLOOV2TrainConfig, *, custom_env_pipeline: bool = False) -> bool:
@@ -2368,6 +2533,7 @@ class RLOOV2Trainer:
         family: str = "unknown",
         env_seed: Optional[int] = None,
         wired: bool = False,
+        event_centered_window: bool = False,
         generator: Optional[torch.Generator] = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Execute two-segment CRN-RLOO v2 rollout (Segment 1 AR(1) `t_bptt` + Segment 2 greedy `t_tail`)."""
@@ -3010,6 +3176,8 @@ class RLOOV2Trainer:
                 "B_u": u_base,
                 "G": G,
                 "k0": k0,
+                "k0_used": int(k0),
+                "event_centered_window": bool(event_centered_window),
                 "compact_ms": bool(batch_compact_ms),
                 "dual_mv_frac": float(dual_mv_frac),
                 "shape_bucket": shape_bucket_str,
@@ -3046,6 +3214,8 @@ class RLOOV2Trainer:
                 "B_u": u_base,
                 "G": G,
                 "k0": k0,
+                "k0_used": int(k0),
+                "event_centered_window": bool(event_centered_window),
                 "compact_ms": bool(batch_compact_ms),
                 "dual_mv_frac": float(dual_mv_frac),
                 "shape_bucket": shape_bucket_str,
@@ -3088,6 +3258,8 @@ class RLOOV2Trainer:
             "wired": bool(wired),
             "quiet": bool(quiet),
             "quiet_unit_frac": quiet_unit_frac,
+            "k0_used": int(k0),
+            "event_centered_window": bool(event_centered_window),
             "dual_control_mode": str(dual_control_mode),
             "exec_noise_std": 0.0,
             "compact_ms": bool(batch_compact_ms),
@@ -3781,13 +3953,26 @@ class RLOOV2Trainer:
         assert_train_seed_in_band(tkt.wo_seed, context="ticket.wo_seed")
         k0 = int(tkt.prehistory_steps)
         ctrl_steps = int(cfg.t_bptt) + int(cfg.t_tail)
-        total_steps = k0 + ctrl_steps
+        total_steps, want_ev_window = _resolve_ticket_build_steps(step_idx, tkt, cfg)
         tkt_b = SearchTicket(**{**asdict(tkt), "prehistory_steps": 0})
         batch, state, _ = (
             prefetcher.get(tkt_b, device=dev, steps=total_steps)
             if (prefetcher is not None and self.batch_builder is build_batch_for_search_ticket)
             else self.batch_builder(tkt_b, steps=total_steps, device=dev)
         )
+        k0_used = k0
+        event_centered_window = False
+        event_centered_target_tick: Optional[int] = None
+        if want_ev_window:
+            ev_win_seed = int(_mix_hash(int(cfg.seed) + 131_000, int(step_idx), "m6_rloov2_ev_win_k0") & 0x7FFFFFFF)
+            k0_used, event_centered_window, event_centered_target_tick = select_event_centered_prefix(
+                batch,
+                t_bptt=int(cfg.t_bptt),
+                t_tail=int(cfg.t_tail),
+                total_sim_steps=total_steps,
+                fallback_k0=k0,
+                seed=ev_win_seed,
+            )
         ev_stats = {"n_early": 0, "n_late": 0, "n_calm": 0}
         if (
             float(cfg.event_timing_aug_prob) > 0.0
@@ -3797,8 +3982,9 @@ class RLOOV2Trainer:
             aug_seed = int(_mix_hash(int(cfg.seed) + 127_000, int(step_idx), "m6_rloov2_evtime") & 0x7FFFFFFF)
             ev_stats = apply_event_timing_augmentation(
                 batch,
-                pre_steps=k0,
-                t_ctrl=ctrl_steps,
+                pre_steps=k0_used,
+                t_ctrl=int(cfg.t_bptt),
+                calm_horizon=ctrl_steps,
                 prob=float(cfg.event_timing_aug_prob),
                 seed=aug_seed,
                 quiet=bool(tkt.quiet),
@@ -3807,7 +3993,10 @@ class RLOOV2Trainer:
             "domain": str(tkt.domain),
             "family": str(tkt.family),
             "prior_mode": str(tkt.prior_mode),
-            "prehistory_steps": k0,
+            "prehistory_steps": int(k0_used),
+            "k0_used": int(k0_used),
+            "event_centered_window": bool(event_centered_window),
+            "event_centered_target_tick": event_centered_target_tick,
             "prehistory_mode": "auto",
             "quiet": bool(tkt.quiet),
             "unit_quiet_mask": None,
@@ -3868,6 +4057,7 @@ class RLOOV2Trainer:
                 family=str(bmeta["family"]),
                 env_seed=int(bmeta["env_seed"]),
                 wired=bool(bmeta["wired"]),
+                event_centered_window=bool(bmeta.get("event_centered_window", False)),
             )
             step_sim_ticks += int(rstats["sim_ticks"])
             t_rollout_s += float(rstats["t_rollout_s"])
@@ -3952,6 +4142,9 @@ class RLOOV2Trainer:
             "wired": bool(any(bool(rs["wired"]) for rs in rstats_list)),
             "quiet": bool(all(bool(rs["quiet"]) for rs in rstats_list)),
             "quiet_unit_frac": _mean_r("quiet_unit_frac"),
+            "k0_used": (int(r0["k0_used"]) if k_acc == 1 else round(_mean_r("k0_used"), 2)),
+            "event_centered_window": bool(any(bool(rs.get("event_centered_window", False)) for rs in rstats_list)),
+            "event_centered_window_frac": _mean_r("event_centered_window"),
             "dual_control_mode": str(r0["dual_control_mode"]) if k_acc == 1 else "+".join(str(rs["dual_control_mode"]) for rs in rstats_list),
             "exec_noise_std": 0.0,
             "arch": self.policy_arch,
@@ -4210,7 +4403,7 @@ class RLOOV2Trainer:
                         is_cont = _is_continuous_handover_step(nxt_i, cfg, custom_env_pipeline=self._custom_env_pipeline)
                         if (not is_dc) and (not is_cont):
                             tk = self.ticket_sampler(nxt_i, cfg)
-                            p_steps = int(tk.prehistory_steps) + int(cfg.t_bptt) + int(cfg.t_tail)
+                            p_steps, _ = _resolve_ticket_build_steps(nxt_i, tk, cfg)
                             prefetcher.submit(SearchTicket(**{**asdict(tk), "prehistory_steps": 0}), steps=p_steps)
 
                 row = self.train_step(step, prefetcher=prefetcher)
@@ -4289,4 +4482,5 @@ __all__ = [
     "load_m6_policy_from_checkpoint",
     "sample_rloo_v2_ticket",
     "save_rloo_v2_deploy_checkpoint",
+    "select_event_centered_prefix",
 ]

@@ -196,6 +196,7 @@ def apply_event_timing_augmentation(
     prob: float,
     seed: int,
     quiet: bool = False,
+    calm_horizon: Optional[int] = None,
 ) -> dict[str, int]:
     """Decouple regime-switch timing from episode length on fresh training batches (#591).
 
@@ -203,11 +204,16 @@ def apply_event_timing_augmentation(
     randomly reassigns post-segment-0 transition ticks (`seg_k[:, 1:]`) into one of three buckets:
       - early post-handover shock (`pre + 4 .. pre + min(36, t_ctrl // 4)`),
       - late post-steady shock (`pre + max(64, t_ctrl // 2) .. pre + max(65, t_ctrl - 48)`),
-      - extended calm run (shifts `seg_k[:, 1:]` past `pre + t_ctrl + 64`).
+      - extended calm run (shifts `seg_k[:, 1:]` to `pre + max(t_ctrl, calm_horizon) + 64`).
+    When `calm_horizon` is specified (e.g. `t_bptt + t_tail` in CRN-RLOO v2 while `t_ctrl = t_bptt`),
+    both `early` and `late` shocks land strictly inside the active PPO window `[pre + 4, pre + t_ctrl - 48]`
+    while `calm` clears the full `t_bptt + t_tail` rollout horizon.
     Preserves `hold_k - seg_k`, `settled_k - seg_k`, `seg_k[:, 0] == 0`, and `BIG` sentinels exactly,
     keeping `reset(batch)` at `k = 0` bit-exact valid. Strictly training-side.
     """
     stats = {"n_early": 0, "n_late": 0, "n_calm": 0}
+    if calm_horizon is not None and int(calm_horizon) < 0:
+        raise ValueError(f"calm_horizon must be >= 0 or None, got {calm_horizon}")
     p_aug = float(prob)
     if p_aug <= 0.0 or bool(quiet) or int(t_ctrl) < 96 or int(batch.n) <= 0:
         return stats
@@ -217,11 +223,13 @@ def apply_event_timing_augmentation(
 
     n_u, n_seg = int(seg_k_orig.shape[0]), int(seg_k_orig.shape[1])
     pre = max(0, int(pre_steps))
-    total_h = pre + int(t_ctrl)
+    ctrl_h = int(t_ctrl)
+    calm_h = ctrl_h if calm_horizon is None else max(ctrl_h, int(calm_horizon))
+    total_h = pre + calm_h
     early_lo = max(1, pre + 4)
-    early_hi = max(early_lo, pre + min(36, int(t_ctrl) // 4))
-    late_lo = max(early_hi + 1, pre + max(64, int(t_ctrl) // 2))
-    late_hi = max(late_lo, pre + max(65, int(t_ctrl) - 48))
+    early_hi = max(early_lo, pre + min(36, ctrl_h // 4))
+    late_lo = max(early_hi + 1, pre + max(64, ctrl_h // 2))
+    late_hi = max(late_lo, pre + max(65, ctrl_h - 48))
     calm_k = total_h + 64
 
     rng = random.Random(int(seed) & 0x7FFFFFFF)
