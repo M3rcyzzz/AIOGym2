@@ -255,3 +255,13 @@ def test_event_timing_aug_and_cli_parsing(tmp_path: Path) -> None:
     assert not torch.equal(b0.seg_k[:, 1:], b1.seg_k[:, 1:])
     assert torch.equal(b0.hold_k - b0.seg_k, b1.hold_k - b1.seg_k)
     assert torch.equal(b0.settled_k - b0.seg_k, b1.settled_k - b1.seg_k)
+
+
+def test_resolve_microbatch_size_respects_48gb_mig_vram_cap() -> None:
+    from aio.m6.rloo_v2_trainer import _resolve_microbatch_size
+
+    cfg = RLOOV2TrainConfig(group_size=8, microbatch_units=1)
+    assert _resolve_microbatch_size(8, 48, 20, compact_ms=True, cfg=cfg, t_len=192, gpu_mem_gib=96.0) == 4
+    assert _resolve_microbatch_size(8, 48, 20, compact_ms=True, cfg=cfg, t_len=192, gpu_mem_gib=47.6) == 1
+    assert _resolve_microbatch_size(24, 24, 10, compact_ms=True, cfg=cfg, t_len=192, gpu_mem_gib=47.6) == 2
+    assert _resolve_microbatch_size(48, 12, 5, compact_ms=False, cfg=cfg, t_len=192, gpu_mem_gib=47.6) == 5
