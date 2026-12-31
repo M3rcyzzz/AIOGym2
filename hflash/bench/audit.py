@@ -16,6 +16,7 @@ Plus `audit_suite_anchors(hold_losses, oracle_losses, ...)` verifying every unit
 from __future__ import annotations
 
 import dataclasses
+import math
 import tempfile
 import time
 from dataclasses import dataclass
@@ -1245,6 +1246,545 @@ def compute_public_work_order_audit(
     )
     assert res.work_order_audit is not None
     return res.work_order_audit
+
+
+_INTERLOCK_TASK_SUBSET: tuple[str, ...] = ("lo_active", "hi_active", "lo", "hi")
+
+
+class InterlockAuditAccumulator:
+    """Zero-sync post-evaluation accumulator auditing safety interlock trips vs public work orders (#792).
+
+    Records, for every episode's FIRST safety interlock trip (`StepOut.trip`), which canonical row(s)
+    and direction(s) (`'lo'` / `'hi'` / `'both'` / `'mech'`) triggered, whether that exact side had an
+    active public work-order limit on the trip tick (and historically up to that tick), the row's
+    work-order violation `StepOut.viol`, measurement validity (`cv_known`), and signed interlock margin
+    (`yt - trip_lo` or `trip_hi - yt`, negative on trip). Strictly post-evaluation: never leaks private
+    interlock thresholds or future work orders into `observe()`.
+    """
+
+    def __init__(
+        self,
+        n: int,
+        ncv: int,
+        *,
+        device: torch.device,
+        trk_mask: torch.Tensor,
+        zon_mask: torch.Tensor,
+        row_perm: Optional[torch.Tensor] = None,
+    ) -> None:
+        self.n = int(n)
+        self.ncv = int(ncv)
+        self.device = device
+        self.trk_mask = trk_mask.detach().to(device="cpu", dtype=torch.bool).clone()
+        self.zon_mask = zon_mask.detach().to(device="cpu", dtype=torch.bool).clone()
+        self.row_perm = row_perm.detach().to(device="cpu", dtype=torch.long).clone() if row_perm is not None else None
+
+        self.seen_trip = torch.zeros(self.n, dtype=torch.bool, device=device)
+        self.ever_lo_active = torch.zeros(self.n, self.ncv, dtype=torch.bool, device=device)
+        self.ever_hi_active = torch.zeros(self.n, self.ncv, dtype=torch.bool, device=device)
+        self.ever_lo_proc_lim = torch.zeros(self.n, self.ncv, dtype=torch.bool, device=device)
+        self.ever_hi_proc_lim = torch.zeros(self.n, self.ncv, dtype=torch.bool, device=device)
+
+        self.first_k = torch.full((self.n,), -1, dtype=torch.long, device=device)
+        self.first_window = torch.full((self.n,), -1, dtype=torch.long, device=device)
+        self.first_lo_hit = torch.zeros(self.n, self.ncv, dtype=torch.bool, device=device)
+        self.first_hi_hit = torch.zeros(self.n, self.ncv, dtype=torch.bool, device=device)
+        self.first_margin_lo = torch.full((self.n, self.ncv), float("inf"), dtype=torch.float64, device=device)
+        self.first_margin_hi = torch.full((self.n, self.ncv), float("inf"), dtype=torch.float64, device=device)
+        self.first_lo_active = torch.zeros(self.n, self.ncv, dtype=torch.bool, device=device)
+        self.first_hi_active = torch.zeros(self.n, self.ncv, dtype=torch.bool, device=device)
+        self.first_ever_lo_active = torch.zeros(self.n, self.ncv, dtype=torch.bool, device=device)
+        self.first_ever_hi_active = torch.zeros(self.n, self.ncv, dtype=torch.bool, device=device)
+        self.first_lo_proc_lim = torch.zeros(self.n, self.ncv, dtype=torch.bool, device=device)
+        self.first_hi_proc_lim = torch.zeros(self.n, self.ncv, dtype=torch.bool, device=device)
+        self.first_viol = torch.zeros(self.n, self.ncv, dtype=torch.float64, device=device)
+        self.first_cv_known = torch.zeros(self.n, self.ncv, dtype=torch.bool, device=device)
+        self.first_yt = torch.zeros(self.n, self.ncv, dtype=torch.float64, device=device)
+
+    @classmethod
+    def from_batch(cls, batch: ProcessBatch) -> "InterlockAuditAccumulator":
+        return cls(
+            batch.n,
+            batch.ncv,
+            device=batch.device,
+            trk_mask=batch.c["trk"] > 0,
+            zon_mask=batch.c["zon"] > 0,
+            row_perm=batch.row_perm,
+        )
+
+    @torch.no_grad()
+    def update(
+        self,
+        batch: ProcessBatch,
+        st_before: SimState,
+        st_after: SimState,
+        out: StepOut,
+        k: int,
+        *,
+        window: int = 0,
+    ) -> None:
+        c = batch.c
+        trk_b = c["trk"] > 0
+        zon_b = c["zon"] > 0
+        prc_b = (trk_b | zon_b) & (c["prc"] > 0) if "prc" in c else (trk_b | zon_b)
+        t_k = batch.task(batch.seg_at(k), k, subset=_INTERLOCK_TASK_SUBSET)
+        lo_act = (t_k["lo_active"] > 0.5) if "lo_active" in t_k else (trk_b | (zon_b & (t_k["lo"] > -5e5)))
+        hi_act = (t_k["hi_active"] > 0.5) if "hi_active" in t_k else (trk_b | (zon_b & (t_k["hi"] < 5e5)))
+        lo_proc = prc_b & torch.isfinite(t_k["lo"]) & (t_k["lo"] > -5e5)
+        hi_proc = prc_b & torch.isfinite(t_k["hi"]) & (t_k["hi"] < 5e5)
+
+        self.ever_lo_active = self.ever_lo_active | lo_act
+        self.ever_hi_active = self.ever_hi_active | hi_act
+        self.ever_lo_proc_lim = self.ever_lo_proc_lim | lo_proc
+        self.ever_hi_proc_lim = self.ever_hi_proc_lim | hi_proc
+
+        new_u = out.trip & (~self.seen_trip)
+        new_2d = new_u[:, None]
+
+        k_t = torch.full_like(self.first_k, int(k))
+        w_t = torch.full_like(self.first_window, int(window))
+        self.first_k = torch.where(new_u, k_t, self.first_k)
+        self.first_window = torch.where(new_u, w_t, self.first_window)
+
+        lo_hit = out.trip_lo_hit if out.trip_lo_hit is not None else torch.zeros_like(self.first_lo_hit)
+        hi_hit = out.trip_hi_hit if out.trip_hi_hit is not None else torch.zeros_like(self.first_hi_hit)
+        m_lo = (
+            out.trip_margin_lo.to(torch.float64)
+            if out.trip_margin_lo is not None
+            else torch.full_like(self.first_margin_lo, float("inf"))
+        )
+        m_hi = (
+            out.trip_margin_hi.to(torch.float64)
+            if out.trip_margin_hi is not None
+            else torch.full_like(self.first_margin_hi, float("inf"))
+        )
+        cv_known = (st_before.bad <= 0) & (~st_before.dropped) & (c["rowm"] > 0)
+
+        self.first_lo_hit = torch.where(new_2d, lo_hit, self.first_lo_hit)
+        self.first_hi_hit = torch.where(new_2d, hi_hit, self.first_hi_hit)
+        self.first_margin_lo = torch.where(new_2d, m_lo, self.first_margin_lo)
+        self.first_margin_hi = torch.where(new_2d, m_hi, self.first_margin_hi)
+        self.first_lo_active = torch.where(new_2d, lo_act, self.first_lo_active)
+        self.first_hi_active = torch.where(new_2d, hi_act, self.first_hi_active)
+        self.first_ever_lo_active = torch.where(new_2d, self.ever_lo_active, self.first_ever_lo_active)
+        self.first_ever_hi_active = torch.where(new_2d, self.ever_hi_active, self.first_ever_hi_active)
+        self.first_lo_proc_lim = torch.where(new_2d, lo_proc, self.first_lo_proc_lim)
+        self.first_hi_proc_lim = torch.where(new_2d, hi_proc, self.first_hi_proc_lim)
+        self.first_viol = torch.where(new_2d, out.viol.to(torch.float64), self.first_viol)
+        self.first_cv_known = torch.where(new_2d, cv_known, self.first_cv_known)
+        self.first_yt = torch.where(new_2d, st_after.yt.to(torch.float64), self.first_yt)
+        self.seen_trip = self.seen_trip | new_u
+
+    def _public_slot_for(self, unit_idx: int, canon_row: int) -> int:
+        if self.row_perm is None:
+            return canon_row
+        perm_u = self.row_perm if self.row_perm.ndim == 1 else self.row_perm[unit_idx]
+        hits = (perm_u == canon_row).nonzero(as_tuple=False).flatten()
+        return int(hits[0].item()) if hits.numel() > 0 else canon_row
+
+    def summary(self) -> dict[str, Any]:
+        seen = self.seen_trip.detach().cpu()
+        first_k = self.first_k.detach().cpu()
+        first_win = self.first_window.detach().cpu()
+        lo_hit = self.first_lo_hit.detach().cpu()
+        hi_hit = self.first_hi_hit.detach().cpu()
+        m_lo = self.first_margin_lo.detach().cpu()
+        m_hi = self.first_margin_hi.detach().cpu()
+        lo_act = self.first_lo_active.detach().cpu()
+        hi_act = self.first_hi_active.detach().cpu()
+        ev_lo = self.first_ever_lo_active.detach().cpu()
+        ev_hi = self.first_ever_hi_active.detach().cpu()
+        lo_pl = self.first_lo_proc_lim.detach().cpu()
+        hi_pl = self.first_hi_proc_lim.detach().cpu()
+        viol = self.first_viol.detach().cpu()
+        known = self.first_cv_known.detach().cpu()
+        yt = self.first_yt.detach().cpu()
+
+        first_trips: list[dict[str, Any]] = []
+        n_wo_side = 0
+        n_indep = 0
+        n_silent_known_zone = 0
+        n_mech = 0
+
+        for i in range(self.n):
+            if not bool(seen[i].item()):
+                continue
+            row_recs: list[dict[str, Any]] = []
+            for j in range(self.ncv):
+                hit_l = bool(lo_hit[i, j].item())
+                hit_h = bool(hi_hit[i, j].item())
+                if not (hit_l or hit_h):
+                    continue
+                if hit_l and hit_h:
+                    direction = "both"
+                    wo_act_side = bool(lo_act[i, j].item()) or bool(hi_act[i, j].item())
+                    wo_ever_side = bool(ev_lo[i, j].item()) or bool(ev_hi[i, j].item())
+                    pl_side = bool(lo_pl[i, j].item()) or bool(hi_pl[i, j].item())
+                    margin_val = min(float(m_lo[i, j].item()), float(m_hi[i, j].item()))
+                elif hit_l:
+                    direction = "lo"
+                    wo_act_side = bool(lo_act[i, j].item())
+                    wo_ever_side = bool(ev_lo[i, j].item())
+                    pl_side = bool(lo_pl[i, j].item())
+                    margin_val = float(m_lo[i, j].item())
+                else:
+                    direction = "hi"
+                    wo_act_side = bool(hi_act[i, j].item())
+                    wo_ever_side = bool(ev_hi[i, j].item())
+                    pl_side = bool(hi_pl[i, j].item())
+                    margin_val = float(m_hi[i, j].item())
+
+                role = (
+                    "tracked"
+                    if bool(self.trk_mask[i, j].item())
+                    else ("zone" if bool(self.zon_mask[i, j].item()) else "dv")
+                )
+                row_recs.append(
+                    {
+                        "row": j,
+                        "public_slot": self._public_slot_for(i, j),
+                        "role": role,
+                        "direction": direction,
+                        "work_order_active_on_side": wo_act_side,
+                        "work_order_ever_active_on_side": wo_ever_side,
+                        "process_limit_active_on_side": pl_side,
+                        "work_order_viol": float(viol[i, j].item()),
+                        "cv_known": bool(known[i, j].item()),
+                        "interlock_margin": margin_val,
+                        "y_true": float(yt[i, j].item()),
+                    }
+                )
+
+            if not row_recs:
+                n_mech += 1
+                first_trips.append(
+                    {
+                        "unit": i,
+                        "window": int(first_win[i].item()),
+                        "k": int(first_k[i].item()),
+                        "source": "mechanistic",
+                        "classification": "mechanistic_trip",
+                        "primary_row": None,
+                        "primary_public_slot": None,
+                        "primary_role": None,
+                        "primary_direction": "mech",
+                        "has_work_order_on_side": False,
+                        "ever_had_work_order_on_side": False,
+                        "has_process_limit_on_side": False,
+                        "work_order_viol": 0.0,
+                        "work_order_violated": False,
+                        "cv_known": False,
+                        "interlock_margin": None,
+                        "rows": [],
+                    }
+                )
+                continue
+
+            # Primary triggering row: deepest violation (most negative interlock_margin)
+            prim = min(row_recs, key=lambda r_: float(r_["interlock_margin"]))
+            any_wo = any(r_["work_order_active_on_side"] or (r_["work_order_viol"] > 0.0) for r_ in row_recs)
+            classification = "work_order_violation_trip" if any_wo else "independent_interlock_trip"
+            if any_wo:
+                n_wo_side += 1
+            else:
+                n_indep += 1
+
+            is_silent_known_zone = (
+                len(row_recs) == 1
+                and prim["role"] == "zone"
+                and prim["cv_known"]
+                and prim["work_order_viol"] == 0.0
+                and (not prim["work_order_ever_active_on_side"])
+            )
+            if is_silent_known_zone:
+                n_silent_known_zone += 1
+
+            first_trips.append(
+                {
+                    "unit": i,
+                    "window": int(first_win[i].item()),
+                    "k": int(first_k[i].item()),
+                    "source": "synthetic",
+                    "classification": classification,
+                    "primary_row": prim["row"],
+                    "primary_public_slot": prim["public_slot"],
+                    "primary_role": prim["role"],
+                    "primary_direction": prim["direction"],
+                    "has_work_order_on_side": prim["work_order_active_on_side"],
+                    "ever_had_work_order_on_side": prim["work_order_ever_active_on_side"],
+                    "has_process_limit_on_side": prim["process_limit_active_on_side"],
+                    "work_order_viol": prim["work_order_viol"],
+                    "work_order_violated": bool(prim["work_order_viol"] > 0.0),
+                    "cv_known": prim["cv_known"],
+                    "interlock_margin": prim["interlock_margin"],
+                    "silent_known_zone_single_row": is_silent_known_zone,
+                    "rows": row_recs,
+                }
+            )
+
+        return {
+            "disclosure_contract": "work_order_and_safety_interlock_separated_post_eval_audit",
+            "zero_leakage_preserved": True,
+            "n_units": self.n,
+            "n_tripped_units": len(first_trips),
+            "n_first_trip_work_order_side": n_wo_side,
+            "n_first_trip_independent_interlock": n_indep,
+            "n_first_trip_silent_known_zone": n_silent_known_zone,
+            "n_first_trip_mechanistic": n_mech,
+            "first_trips": first_trips,
+        }
+
+
+@torch.no_grad()
+def compute_interlock_audit(
+    batches: ProcessBatch | Sequence[ProcessBatch],
+    ctl: Optional[Any] = None,
+    *,
+    steps: Optional[int] = None,
+    units: Literal["normalized", "physical"] = "physical",
+    unpaired: bool = False,
+    calm: bool = False,
+    privileged: bool = False,
+    cold_start_prev_u: Literal["equilibrium", "current"] = "equilibrium",
+    cold_start_held_sample: Literal["noiseless", "observed"] = "noiseless",
+    cold_start_quantize: bool = False,
+    include_cv_limit_semantics: bool = True,
+) -> dict[str, Any]:
+    """Run a rollout and return post-evaluation per-unit first-trip interlock attribution (#792)."""
+    from hflash.bench.runner import PrivilegedRunner
+    from hflash.control.baselines import Hold
+
+    controller = Hold() if ctl is None else ctl
+    runner_cls = PrivilegedRunner if privileged else PublicRunner
+    runner = runner_cls(
+        units=units,
+        unpaired=unpaired,
+        calm=calm,
+        cold_start_prev_u=cold_start_prev_u,
+        cold_start_held_sample=cold_start_held_sample,
+        cold_start_quantize=cold_start_quantize,
+        include_cv_limit_semantics=include_cv_limit_semantics,
+    )
+    res = runner.run(batches, controller, steps=steps)
+    assert res.interlock_audit is not None
+    return res.interlock_audit
+
+
+@torch.no_grad()
+def audit_unstable_reachability(
+    batch: ProcessBatch,
+    *,
+    horizon: int = 60,
+    calm: bool = False,
+) -> dict[str, Any]:
+    """Certify steady-state gain authority vs dynamic initial-state recoverability on unstable interlock episodes (#793).
+
+    For every unit with an open-loop unstable integrating row (`lam > 0`, `integ > 0`) and finite
+    synthetic interlock bounds (`trip_lo`/`trip_hi`), evaluates:
+      1. `steady_state_gain_sufficient`: whether total steady-state MV authority around the initial
+         operating point can counter the initial open-loop runaway rate `lam * |v0 - vc|`.
+      2. `dynamic_convolution_checked` & `provably_unrecoverable`: whenever the row has exact linear
+         constant-parameter dynamics before the first segment switch (`warp == 0`, `nlag == 0`,
+         `curve_kind == 0`, `wa == 0`), computes the exact double-precision impulse-response convolution
+         interval `[v_min(k), v_max(k)]` over arbitrary full-range valve flow `q_j(t) in [0, 1]` across
+         all active MVs. If `v_min(k) > trip_hi` or `v_max(k) < trip_lo` before `LEV_STOP` activates,
+         the unit is mathematically certified unrecoverable even with full future disturbance knowledge
+         and zero slew/stiction constraints.
+    """
+    import cmath
+
+    c = batch.c
+    if "trip_lo" not in c or "trip_hi" not in c:
+        return {
+            "n_units": batch.n,
+            "horizon": int(horizon),
+            "n_unstable_units": 0,
+            "n_checked_linear": 0,
+            "n_steady_gain_sufficient": 0,
+            "n_provably_unrecoverable": 0,
+            "unrecoverable_units": [],
+            "unit_reports": [],
+        }
+
+    h_lim = max(1, int(horizon))
+    st = reset(batch, calm=calm)
+    p0 = batch.params(batch.seg_at(0), 0)
+    t0 = batch.task(batch.seg_at(0), 0)
+
+    v_seq: list[torch.Tensor] = []
+    q_seq: list[torch.Tensor] = []
+    u_zero = torch.zeros_like(st.u)
+    for k in range(h_lim):
+        st, _ = step(batch, st, u_zero, k, calm=calm)
+        v_seq.append(st.v.detach().to(device="cpu", dtype=torch.float64))
+        q_seq.append(st.buf[:, 0, : batch.nmv].detach().to(device="cpu", dtype=torch.float64))
+    V_ref = torch.stack(v_seq, dim=1)  # (B, H, ncv)
+    Q_ref = torch.stack(q_seq, dim=1)  # (B, H, nmv)
+
+    lam_cpu = c["lam"].detach().cpu().to(torch.float64)
+    integ_cpu = c["integ"].detach().cpu().to(torch.float64)
+    tint_cpu = c["tint"].detach().cpu().to(torch.float64)
+    vc_cpu = c["vc"].detach().cpu().to(torch.float64)
+    v0_cpu = batch.start["v"].detach().cpu().to(torch.float64)
+    ue0_cpu = batch.start["ue"].detach().cpu().to(torch.float64)
+    tlo_cpu = c["trip_lo"].detach().cpu().to(torch.float64)
+    thi_cpu = c["trip_hi"].detach().cpu().to(torch.float64)
+    warp_cpu = c["warp"].detach().cpu().to(torch.float64)
+    nlag_cpu = c["nlag"].detach().cpu().to(torch.float64)
+    ck_cpu = (
+        c["curve_kind"].detach().cpu().to(torch.long)
+        if "curve_kind" in c
+        else torch.zeros((batch.n, batch.ncv), dtype=torch.long)
+    )
+    mvm_cpu = c["mvm"].detach().cpu().to(torch.float64)
+    seg_k_cpu = batch.seg_k.detach().cpu()
+
+    K_cpu = p0["K"].detach().cpu().to(torch.float64)
+    dead_cpu = p0["dead"].detach().cpu().to(torch.float64)
+    wa_cpu = p0["wa"].detach().cpu().to(torch.float64)
+    p1r_cpu = p0["p1r"].detach().cpu().to(torch.float64)
+    p1i_cpu = p0["p1i"].detach().cpu().to(torch.float64)
+    p2r_cpu = p0["p2r"].detach().cpu().to(torch.float64)
+    p2i_cpu = p0["p2i"].detach().cpu().to(torch.float64)
+    c0r_cpu = p0["c0r"].detach().cpu().to(torch.float64)
+    c0i_cpu = p0["c0i"].detach().cpu().to(torch.float64)
+    c1r_cpu = p0["c1r"].detach().cpu().to(torch.float64)
+    c1i_cpu = p0["c1i"].detach().cpu().to(torch.float64)
+    _ = t0
+
+    unit_reports: list[dict[str, Any]] = []
+    unrec_units: list[int] = []
+    n_checked = 0
+    n_ss_ok = 0
+
+    for i in range(batch.n):
+        u_rows = [
+            j
+            for j in range(batch.ncv)
+            if float(lam_cpu[i, j]) > 0.0
+            and float(integ_cpu[i, j]) > 0.0
+            and (math.isfinite(float(tlo_cpu[i, j])) or math.isfinite(float(thi_cpu[i, j])))
+        ]
+        if not u_rows:
+            continue
+
+        k_seg1 = int(seg_k_cpu[i, 1].item()) if batch.nseg > 1 else h_lim
+        h_eff = min(h_lim, k_seg1)
+        active_mvs = [m_j for m_j in range(batch.nmv) if float(mvm_cpu[i, m_j]) > 0.5]
+
+        ss_all_ok = True
+        any_checked = False
+        provably_unrec = False
+        cert: Optional[dict[str, Any]] = None
+
+        for j in u_rows:
+            dv0 = float(v0_cpu[i, j] - vc_cpu[i, j])
+            runaway = float(lam_cpu[i, j]) * abs(dv0)
+            # Max steady-state counter-flow authority across active MVs with q in [0, 1]
+            ss_counter = 0.0
+            for m_j in active_mvs:
+                kij = float(K_cpu[i, j, m_j])
+                q0j = float(ue0_cpu[i, m_j])
+                if dv0 >= 0.0:
+                    # Need negative K * (q - q0)
+                    ss_counter += max(0.0, -(kij * (1.0 - q0j)), -(kij * (0.0 - q0j)))
+                else:
+                    ss_counter += max(0.0, kij * (1.0 - q0j), kij * (0.0 - q0j))
+            if ss_counter <= runaway:
+                ss_all_ok = False
+
+            tlo = float(tlo_cpu[i, j])
+            thi = float(thi_cpu[i, j])
+            # Exact linear convolution check requires zero warp, nlag=0, linear output curve, trip inside LEV_STOP
+            exact_ok = (
+                float(warp_cpu[i]) == 0.0
+                and float(nlag_cpu[i, j]) == 0.0
+                and int(ck_cpu[i, j].item()) == 0
+                and float(wa_cpu[i, j]) == 0.0
+                and tlo > -0.5
+                and thi < 1.5
+                and h_eff >= 1
+            )
+            if not exact_ok:
+                continue
+
+            any_checked = True
+            tint = max(float(tint_cpu[i, j]), 1e-12)
+            g = 1.0 + float(lam_cpu[i, j]) / tint
+
+            ir_per_mv: dict[int, list[float]] = {}
+            for m_j in active_mvs:
+                d_ij = int(round(float(dead_cpu[i, j, m_j])))
+                kij = float(K_cpu[i, j, m_j])
+                a1 = cmath.exp(complex(float(p1r_cpu[i, j, m_j]), float(p1i_cpu[i, j, m_j])))
+                a2 = cmath.exp(complex(float(p2r_cpu[i, j, m_j]), float(p2i_cpu[i, j, m_j])))
+                w0 = complex(float(c0r_cpu[i, j, m_j]), float(c0i_cpu[i, j, m_j]))
+                w1 = complex(float(c1r_cpu[i, j, m_j]), float(c1i_cpu[i, j, m_j]))
+                r_list: list[float] = []
+                for k in range(h_eff):
+                    if k < d_ij:
+                        u_ir = 0.0
+                    else:
+                        u_ir = (w0 * (1.0 - a1) * (a1 ** (k - d_ij)) + w1 * (1.0 - a2) * (a2 ** (k - d_ij))).real
+                    r_list.append((g * r_list[-1] if k else 0.0) + kij * u_ir / tint)
+                ir_per_mv[m_j] = r_list
+
+            for k in range(h_eff):
+                v_ref_k = float(V_ref[i, k, j].item())
+                if v_ref_k <= -0.499999 or v_ref_k >= 1.499999:
+                    break
+                v_min = v_ref_k
+                v_max = v_ref_k
+                for m_j, r_list in ir_per_mv.items():
+                    q_hist = Q_ref[i, : k + 1, m_j].tolist()
+                    for rv, qv in zip(r_list[k::-1], q_hist):
+                        v_min += min(0.0, rv) - rv * qv
+                        v_max += max(0.0, rv) - rv * qv
+                if v_min > thi or v_max < tlo:
+                    provably_unrec = True
+                    side = "hi" if v_min > thi else "lo"
+                    cert = {
+                        "row": j,
+                        "first_impossible_k": k,
+                        "side": side,
+                        "v_ref": v_ref_k,
+                        "v_min": v_min,
+                        "v_max": v_max,
+                        "trip_lo": tlo,
+                        "trip_hi": thi,
+                        "shortfall": (v_min - thi) if side == "hi" else (tlo - v_max),
+                    }
+                    break
+            if provably_unrec:
+                break
+
+        if any_checked:
+            n_checked += 1
+        if ss_all_ok:
+            n_ss_ok += 1
+        if provably_unrec:
+            unrec_units.append(i)
+        unit_reports.append(
+            {
+                "unit": i,
+                "unstable_rows": u_rows,
+                "steady_state_gain_sufficient": ss_all_ok,
+                "dynamic_convolution_checked": any_checked,
+                "provably_unrecoverable": provably_unrec,
+                "certificate": cert,
+            }
+        )
+
+    return {
+        "n_units": batch.n,
+        "horizon": h_lim,
+        "n_unstable_units": len(unit_reports),
+        "n_checked_linear": n_checked,
+        "n_steady_gain_sufficient": n_ss_ok,
+        "n_provably_unrecoverable": len(unrec_units),
+        "unrecoverable_units": unrec_units,
+        "unit_reports": unit_reports,
+    }
 
 
 def audit_suite_anchors(

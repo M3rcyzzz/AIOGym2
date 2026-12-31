@@ -73,6 +73,7 @@ class RolloutResult:
     task_audit: Optional[dict[str, Any]] = None
     score_records: Optional[dict[str, Any]] = None
     work_order_audit: Optional[dict[str, Any]] = None
+    interlock_audit: Optional[dict[str, Any]] = None
 
 
 def changed_k(batch: ProcessBatch) -> torch.Tensor:
@@ -335,11 +336,12 @@ def _run_stay(
     had_proc_yet = torch.zeros(n, dtype=torch.bool, device=dev)
     valid_steps = torch.zeros(n, dtype=torch.long, device=dev)
 
-    from hflash.bench.audit import PublicWorkOrderAuditAccumulator
+    from hflash.bench.audit import InterlockAuditAccumulator, PublicWorkOrderAuditAccumulator
 
     wo_audit = PublicWorkOrderAuditAccumulator.from_batch(
         batch_list[0], diff_tol=audit_diff_tol, flat_min_k=audit_flat_min_k
     )
+    il_audit = InterlockAuditAccumulator.from_batch(batch_list[0])
     trace_out: Optional[list[dict[str, Any]]] = [] if trace_indices is not None else None
     t_idx_t = torch.as_tensor(list(trace_indices), dtype=torch.long, device=dev) if trace_indices is not None else None
 
@@ -439,6 +441,7 @@ def _run_stay(
                 stopped_run = stopped_run | ev_k
                 valid_steps = valid_steps + (~stopped_run).to(torch.long)
                 wo_audit.update(batch, st_before, st, out, k, stopped=stopped_run)
+                il_audit.update(batch, st_before, st, out, k, window=w_idx)
 
                 step_losses[k] = out.loss.to(torch.float64)
                 failed_mask[k] = fail_k
@@ -467,23 +470,26 @@ def _run_stay(
 
                 if trace_out is not None and t_idx_t is not None:
                     band = batch.c["bandf"][t_idx_t]
-                    trace_out.append(
-                        dict(
-                            window=w_idx,
-                            k=k + 1,
-                            y_true=st.yt[t_idx_t].detach().cpu().tolist(),
-                            y_meas=st.y[t_idx_t].detach().cpu().tolist(),
-                            target=st.target[t_idx_t].detach().cpu().tolist(),
-                            ref=out.ref[t_idx_t].detach().cpu().tolist(),
-                            u=st.u[t_idx_t].detach().cpu().tolist(),
-                            outside=out.outside[t_idx_t].int().detach().cpu().tolist(),
-                            loss=out.loss[t_idx_t].detach().cpu().tolist(),
-                            failed=fail_k[t_idx_t].detach().cpu().tolist(),
-                            tripped=trip_k[t_idx_t].detach().cpu().tolist(),
-                            ok_lo=(out.ref[t_idx_t] + (out.alo[t_idx_t] - 1.0) * band).detach().cpu().tolist(),
-                            ok_hi=(out.ref[t_idx_t] + (out.ahi[t_idx_t] + 1.0) * band).detach().cpu().tolist(),
-                        )
+                    t_rec: dict[str, Any] = dict(
+                        window=w_idx,
+                        k=k + 1,
+                        y_true=st.yt[t_idx_t].detach().cpu().tolist(),
+                        y_meas=st.y[t_idx_t].detach().cpu().tolist(),
+                        target=st.target[t_idx_t].detach().cpu().tolist(),
+                        ref=out.ref[t_idx_t].detach().cpu().tolist(),
+                        u=st.u[t_idx_t].detach().cpu().tolist(),
+                        outside=out.outside[t_idx_t].int().detach().cpu().tolist(),
+                        viol=out.viol[t_idx_t].detach().cpu().tolist(),
+                        loss=out.loss[t_idx_t].detach().cpu().tolist(),
+                        failed=fail_k[t_idx_t].detach().cpu().tolist(),
+                        tripped=trip_k[t_idx_t].detach().cpu().tolist(),
+                        ok_lo=(out.ref[t_idx_t] + (out.alo[t_idx_t] - 1.0) * band).detach().cpu().tolist(),
+                        ok_hi=(out.ref[t_idx_t] + (out.ahi[t_idx_t] + 1.0) * band).detach().cpu().tolist(),
                     )
+                    if out.trip_lo_hit is not None and out.trip_hi_hit is not None:
+                        t_rec["trip_lo_hit"] = out.trip_lo_hit[t_idx_t].detach().cpu().tolist()
+                        t_rec["trip_hi_hit"] = out.trip_hi_hit[t_idx_t].detach().cpu().tolist()
+                    trace_out.append(t_rec)
 
             had_proc_yet = had_proc_yet | (kc < n_steps)
             settled_w = win_acc.settle(horizon=n_steps)
@@ -552,6 +558,7 @@ def _run_stay(
 
     solver_audit = ctl.solver_audit() if callable(getattr(ctl, "solver_audit", None)) else None
     task_audit = {
+        "batch_size": int(n),
         "units": units,
         "unpaired": bool(unpaired or any(bool(b.meta.get("unpaired", False)) for b in batch_list)),
         "obs_version": profile.version,
@@ -570,6 +577,7 @@ def _run_stay(
         "valid_steps_per_unit": valid_steps.detach().cpu().tolist(),
     }
     work_order_audit = wo_audit.summary(official_unit_losses=unit_losses_t)
+    interlock_audit = il_audit.summary()
 
     return RolloutResult(
         privileged=privileged,
@@ -595,6 +603,7 @@ def _run_stay(
         task_audit=task_audit,
         score_records=score_records,
         work_order_audit=work_order_audit,
+        interlock_audit=interlock_audit,
     )
 
 

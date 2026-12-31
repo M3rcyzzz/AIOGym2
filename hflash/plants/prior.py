@@ -2187,6 +2187,25 @@ def draw_plant(
             r_cap = (0.35 * k_auth / (tint * 0.40).clamp_min(1e-3)).clamp(0.018, 0.060)
             r_eff = torch.minimum(r_u, r_cap)
             lam = torch.where(pick_u, r_eff * tint, lam)
+            # Enforce dynamic recoverability on the stabilizing diagonal channel (#793):
+            # steady-state gain |K| >= 0.95 alone is insufficient if the diagonal input poles are
+            # much slower than the open-loop runaway rate `r_eff` (e.g. tau ~ 350 ticks vs 1/r_eff ~ 22)
+            # or carry an RHP inverse-response zero. Require input pole rate >= max(0.15, 3 * r_eff),
+            # distinct real poles when clamped (zero singularity in derive()), and zero diagonal RHP zero.
+            r_pole_min = torch.maximum(torch.full_like(r_eff[:, :NMV], 0.15), 3.0 * r_eff[:, :NMV])
+            p1r_d = p1r[:, ar_m, ar_m]
+            p2r_d = p2r[:, ar_m, ar_m]
+            p1i_d = p1i[:, ar_m, ar_m]
+            p2i_d = p2i[:, ar_m, ar_m]
+            beta_d = beta[:, ar_m, ar_m]
+            slow_or_rhp = u_mv & ((p1r_d > -r_pole_min) | (p2r_d > -r_pole_min) | (beta_d > 0.0))
+            p1r_fix = torch.minimum(p1r_d, -r_pole_min)
+            p2r_fix = torch.minimum(p2r_d, 1.5 * p1r_fix)
+            p1r[:, ar_m, ar_m] = torch.where(slow_or_rhp, p1r_fix, p1r_d)
+            p2r[:, ar_m, ar_m] = torch.where(slow_or_rhp, p2r_fix, p2r_d)
+            p1i[:, ar_m, ar_m] = torch.where(slow_or_rhp, torch.zeros_like(p1i_d), p1i_d)
+            p2i[:, ar_m, ar_m] = torch.where(slow_or_rhp, torch.zeros_like(p2i_d), p2i_d)
+            beta[:, ar_m, ar_m] = torch.where(u_mv, torch.zeros_like(beta_d), beta_d)
 
     # ---- Family 13: constraint_conflict_cascade (coupled integrating inventory zone + tracked throughput + inner-loop cap)
     if family == "constraint_conflict_cascade" and NMV >= 2:
@@ -4429,8 +4448,13 @@ def _build_single_family(
     independent_readback_modes: Optional[Sequence[str]] = None,
     independent_readback_delay_choices: Sequence[int] = (1, 2, 3),
     rb_override: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    interlock_sides: str = "bilateral",
 ) -> ProcessBatch:
     _validate_event_phase_mode(event_phase_mode)
+    if interlock_sides not in ("bilateral", "active_work_order"):
+        raise ValueError(
+            f"Unsupported interlock_sides={interlock_sides!r}; expected 'bilateral' or 'active_work_order'"
+        )
     eff_horizon = HORIZON if (episode_horizon is None or int(episode_horizon) <= HORIZON) else int(episode_horizon)
     NCV, NMV, ND, NQ, NDQ, NU = sizes_of(dims)
     eff_logical_dims = tuple(logical_dims) if logical_dims is not None else tuple(dims)
@@ -4626,8 +4650,23 @@ def _build_single_family(
         t_margin = (r_safe.u(n, NCV, lo=14.0, hi=24.0) * p0["bandf"].clamp_min(1e-3)).clamp(0.28, 0.70)
         trip_lo = torch.full((n, NCV), float("-inf"), dtype=F, device=lo_all.device)
         trip_hi = torch.full((n, NCV), float("inf"), dtype=F, device=lo_all.device)
-        trip_lo = torch.where(is_iz_row | (is_unstab & (p0["zon"] > 0)), lo_ref - z_margin, trip_lo)
-        trip_hi = torch.where(is_iz_row | (is_unstab & (p0["zon"] > 0)), hi_ref + z_margin, trip_hi)
+        # Disclosure contract (#792):
+        #   - "bilateral" (default, legacy bit-exact): independent physical containment interlocks
+        #     guard both sides of integrating zone and unstable rows, even when a zone work order
+        #     only enables one side. Use `RolloutResult.interlock_audit` / `compute_interlock_audit`
+        #     to distinguish active work-order violation trips from independent-interlock trips.
+        #   - "active_work_order": restrict zone-row synthetic interlocks to sides with an active
+        #     finite work-order limit (`fin_lo` / `fin_hi`) so one-sided zone work orders never trip
+        #     on their disabled side.
+        zone_trip_base = is_iz_row | (is_unstab & (p0["zon"] > 0))
+        if interlock_sides == "active_work_order":
+            zone_lo_mask = zone_trip_base & fin_lo
+            zone_hi_mask = zone_trip_base & fin_hi
+        else:
+            zone_lo_mask = zone_trip_base
+            zone_hi_mask = zone_trip_base
+        trip_lo = torch.where(zone_lo_mask, lo_ref - z_margin, trip_lo)
+        trip_hi = torch.where(zone_hi_mask, hi_ref + z_margin, trip_hi)
         trip_lo = torch.where(is_unstab & (p0["trk"] > 0), torch.minimum(tgt_lo_all, v_lo_ref) - t_margin, trip_lo)
         trip_hi = torch.where(is_unstab & (p0["trk"] > 0), torch.maximum(tgt_hi_all, v_hi_ref) + t_margin, trip_hi)
         c["trip_lo"] = to(trip_lo)
@@ -4737,6 +4776,8 @@ def _build_single_family(
             c["rb_delay"].cpu(),
             c["rb_stale_period"].cpu(),
         )
+    if interlock_sides != "bilateral":
+        keep["interlock_sides"] = interlock_sides
 
     batch_meta: dict[str, Any] = dict(
         family=family,
@@ -5170,6 +5211,7 @@ def build(
     independent_readback: bool = False,
     independent_readback_modes: Optional[Sequence[str]] = None,
     independent_readback_delay_choices: Sequence[int] = (1, 2, 3),
+    interlock_sides: str = "bilateral",
 ) -> ProcessBatch:
     """Build a verified GPU-batched `ProcessBatch` from any family or curriculum mixture.
 
@@ -5235,6 +5277,7 @@ def build(
             independent_readback=independent_readback,
             independent_readback_modes=independent_readback_modes,
             independent_readback_delay_choices=independent_readback_delay_choices,
+            interlock_sides=interlock_sides,
         )
         mech_sum = _build_mechanism_summary(out_single, dims_4)
         out_single.meta["recipe"] = {
@@ -5309,6 +5352,7 @@ def build(
             independent_readback=independent_readback,
             independent_readback_modes=independent_readback_modes,
             independent_readback_delay_choices=independent_readback_delay_choices,
+            interlock_sides=interlock_sides,
         )
         sub_batches.append(sub_b)
         idx_parts.append(idx)
@@ -5434,6 +5478,7 @@ def next_window(
                     logical_dims=tl.get("logical_dims"),
                     dv_sens_delay_override=tl.get("dv_sens_delay"),
                     rb_override=tl.get("rb_override"),
+                    interlock_sides=tl.get("interlock_sides", "bilateral"),
                 )
             )
         return concat_batches(sub_next, order=order.to(batch.device) if order is not None else None)
@@ -5469,6 +5514,7 @@ def next_window(
         logical_dims=tl.get("logical_dims"),
         dv_sens_delay_override=tl.get("dv_sens_delay"),
         rb_override=tl.get("rb_override"),
+        interlock_sides=tl.get("interlock_sides", "bilateral"),
     )
 
 

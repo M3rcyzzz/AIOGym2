@@ -1242,3 +1242,7 @@ class StepOut:
     zlo: torch.Tensor        # (B, ncv) active delayed lower zone limit
     zhi: torch.Tensor        # (B, ncv) active delayed upper zone limit
     trip_unresolved: Optional[torch.Tensor] = None  # (B,) bool when trip_check='intra_step' had uncertified units
+    trip_lo_hit: Optional[torch.Tensor] = None      # (B, ncv) bool — synthetic lower interlock hit (yt < trip_lo)
+    trip_hi_hit: Optional[torch.Tensor] = None      # (B, ncv) bool — synthetic upper interlock hit (yt > trip_hi)
+    trip_margin_lo: Optional[torch.Tensor] = None   # (B, ncv) float — yt - trip_lo (+inf if no lower interlock; <0 on trip)
+    trip_margin_hi: Optional[torch.Tensor] = None   # (B, ncv) float — trip_hi - yt (+inf if no upper interlock; <0 on trip)
