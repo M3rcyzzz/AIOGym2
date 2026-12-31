@@ -1384,8 +1384,10 @@ def _resolve_microbatch_size(
     *,
     compact_ms: bool,
     cfg: RLOOV2TrainConfig,
+    t_len: int = 0,
+    gpu_mem_gib: Optional[float] = None,
 ) -> int:
-    """Resolve activation-memory-safe microbatch size capped by graph edge count `C * Ms`."""
+    """Resolve activation-memory-safe microbatch size capped by graph edge count `C * Ms` and device VRAM."""
     g = int(cfg.group_size)
     mb = min(int(bg), max(1, int(cfg.microbatch_units) * g))
     ms_eff = int(m_eff) if compact_ms else (2 * int(m_eff))
@@ -1398,6 +1400,18 @@ def _resolve_microbatch_size(
         mb = min(mb, max(1, min(4, g)))
     elif edges >= 200 or int(c_eff) >= 20:
         mb = min(mb, max(1, min(8, g)))
+    # Respect <= 60 GiB GPUs (e.g., 46.7 GiB Blackwell MIG / 24-48 GB cards) without penalizing 96 GB G4
+    if gpu_mem_gib is not None and float(gpu_mem_gib) <= 60.0:
+        if edges >= 800 or int(c_eff) >= 40:
+            mb = 1
+        elif edges >= 200 or int(c_eff) >= 20:
+            mb = min(mb, 2)
+        if int(t_len) > 0:
+            nodes = max(1, int(c_eff) + ms_eff)
+            # Target <= 24,000 node-ticks per microbatch (~22-26 GiB peak for 250M flagship with grad_ckpt)
+            tok_budget = 24_000 if float(gpu_mem_gib) >= 40.0 else 12_000
+            mb_tok = max(1, int(tok_budget // (nodes * int(t_len))))
+            mb = min(mb, mb_tok)
     return max(1, int(mb))
 
 
@@ -1512,6 +1526,11 @@ class RLOOV2Trainer:
     ) -> None:
         self.cfg = cfg
         self.device = _resolve_device(cfg.device)
+        self._gpu_mem_gib: Optional[float] = (
+            float(torch.cuda.get_device_properties(self.device).total_memory) / float(1024**3)
+            if (self.device.type == "cuda" and torch.cuda.is_available())
+            else None
+        )
         self.use_bf16 = bool(cfg.bf16 and self.device.type == "cuda")
         self.ac_type = self.device.type if self.device.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
         self.ticket_sampler = sample_rloo_v2_ticket if ticket_sampler is None else ticket_sampler
@@ -2619,7 +2638,9 @@ class RLOOV2Trainer:
             if self._use_shape_bucketing
             else (C, M)
         )
-        mb = _resolve_microbatch_size(bg, c_eff, m_eff, compact_ms=use_compact, cfg=cfg)
+        mb = _resolve_microbatch_size(
+            bg, c_eff, m_eff, compact_ms=use_compact, cfg=cfg, t_len=T, gpu_mem_gib=self._gpu_mem_gib
+        )
         use_b_buck = mb >= 2
 
         act_all = rollout["act_mask"]
@@ -2742,7 +2763,9 @@ class RLOOV2Trainer:
                 else (C, M)
             )
             use_gc = _should_use_grad_ckpt(c_eff, m_eff, cfg)
-            mb = _resolve_microbatch_size(bg, c_eff, m_eff, compact_ms=use_compact, cfg=cfg)
+            mb = _resolve_microbatch_size(
+            bg, c_eff, m_eff, compact_ms=use_compact, cfg=cfg, t_len=T, gpu_mem_gib=self._gpu_mem_gib
+        )
             mb_min = min(mb_min, mb)
             use_b_buck = mb >= 2
 
