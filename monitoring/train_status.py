@@ -2,7 +2,8 @@
 each run should end. Standard library only; runs on the Mac next to the Colab watchers.
 
   python3 -m monitoring.train_status                                   # print train-status.json
-  python3 -m monitoring.train_status --workers guomao,baolong          # include local WSL2 GPU workers (10 s timeout)
+  python3 -m monitoring.train_status --workers guomao,baolong          # include local WSL2 GPU workers (15 s timeout)
+  python3 -m monitoring.train_status --linux-workers alias:cloud-g4:/path/to/runs  # native Linux SSH GPU host (sanitized label)
   python3 -m monitoring.train_status --push HOST --every 600           # keep the live site's copy current
 
 Reads every job in ~/colab-runs (AIO_COLAB_ROOT): job.json (the command, or the pack's commands, and the starts), each
@@ -783,6 +784,47 @@ def _parse_m6_label(name, cmd=None, config=None, rows=None, done_rows=None):
     return ' · '.join(en_bits), ' · '.join(zh_bits)
 
 
+_GPU_NUMERIC_KEYS = frozenset((
+    'temp_c', 'power_w', 'util_pct', 'gpu_util_pct',
+    'mem_used_mb', 'mem_total_mb', 'vram_used_gb', 'vram_total_gb',
+))
+LINUX_WORKER_LABEL_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+_IPV4_LABEL_RE = re.compile(r'^(?:\d{1,3}\.){3}\d{1,3}$')
+
+
+def _sanitize_gpu_name(raw):
+    name = str(raw or '').strip()
+    if not name:
+        return None
+    # Strip vGPU / MIG slice suffixes (e.g. "DC-2-48Q") and normalize Blackwell PRO casing.
+    name = re.sub(r'\s+DC-\d+-\d+[A-Z]*$', '', name, flags=re.I).strip()
+    name = re.sub(r'\bRTX\s+Pro\s+6000\b', 'RTX PRO 6000', name)
+    return name or None
+
+
+def _clean_gpu_dict(gpu_raw):
+    if not isinstance(gpu_raw, dict):
+        return None
+    out = {}
+    for k, v in gpu_raw.items():
+        if v is None:
+            continue
+        if k in ('gpu_name', 'name'):
+            sv = _sanitize_gpu_name(v)
+            if sv is not None:
+                out[k] = sv
+        elif k in _GPU_NUMERIC_KEYS:
+            fv = _safe_float(v)
+            if fv is not None:
+                out[k] = fv
+        elif isinstance(v, float):
+            if math.isfinite(v):
+                out[k] = v
+        else:
+            out[k] = v
+    return out or None
+
+
 def _classify_host_tier(gpu_name=None, session=None, host=None, job_gpu=None):
     gn = str(gpu_name or '').lower()
     if gn:
@@ -795,12 +837,15 @@ def _classify_host_tier(gpu_name=None, session=None, host=None, job_gpu=None):
     sn = str(session or '').lower()
     if sn and ('g4' in sn):
         return 'flagship_g4'
+    hn = str(host or '').lower()
+    if hn and ('blackwell' in hn or re.search(r'(?:^|[-_:])g4(?:$|[-_:])', hn)):
+        return 'flagship_g4'
     return 'worker'
 
 
 def _normalize_hardware(gpu_raw, *, running=True, session=None, host=None, job_gpu=None):
     g = gpu_raw if isinstance(gpu_raw, dict) else {}
-    gpu_name = str(g.get('gpu_name') or g.get('name') or '').strip() or None
+    gpu_name = _sanitize_gpu_name(g.get('gpu_name') or g.get('name'))
     if not gpu_name and str(job_gpu or '').strip():
         jg = str(job_gpu).strip()
         gpu_name = 'RTX PRO 6000 Blackwell (G4)' if jg.upper() == 'G4' else jg
@@ -2980,19 +3025,6 @@ def _build_eval_curve(d):
                         pass
             except OSError:
                 pass
-    for fp in sorted(d.glob('eval_full_720_step*.json')):
-        try:
-            if fp.stat().st_size <= 50 * 1024 * 1024:
-                doc = json.loads(fp.read_text(encoding='utf-8', errors='replace'))
-                if isinstance(doc, dict):
-                    rep = doc.pop('report', None)
-                    if isinstance(rep, dict):
-                        usl = _extract_unit_losses_payload(rep)
-                        if usl is not None:
-                            doc['unit_scored_losses'] = usl
-                    _ingest(doc, def_mode='full_720')
-        except Exception:
-            pass
     for fn in ('best_eval.json', 'best_full720_eval.json'):
         bp = d / fn
         if bp.is_file():
@@ -3008,6 +3040,24 @@ def _build_eval_curve(d):
                         _ingest(doc, def_mode=('full_720' if fn == 'best_full720_eval.json' else None))
             except Exception:
                 pass
+    for fp in sorted(d.glob('eval_full_720_step*.json')):
+        try:
+            m_st = _re.match(r'^eval_full_720_step(\d+)\.json$', fp.name)
+            if m_st:
+                existing = by_key.get((int(m_st.group(1)), 'full_720'))
+                if isinstance(existing, dict) and isinstance(existing.get('unit_scored_losses'), dict):
+                    continue
+            if fp.stat().st_size <= 50 * 1024 * 1024:
+                doc = json.loads(fp.read_text(encoding='utf-8', errors='replace'))
+                if isinstance(doc, dict):
+                    rep = doc.pop('report', None)
+                    if isinstance(rep, dict):
+                        usl = _extract_unit_losses_payload(rep)
+                        if usl is not None:
+                            doc['unit_scored_losses'] = usl
+                    _ingest(doc, def_mode='full_720')
+        except Exception:
+            pass
     return [by_key[k] for k in sorted(by_key, key=lambda k: (k[0], 0 if k[1] == 'screen' else 1))]
 
 def _probe_gpu_full():
@@ -3020,12 +3070,25 @@ def _probe_gpu_full():
             return None
         parts = [x.strip() for x in r.stdout.strip().splitlines()[0].split(',')]
         if len(parts) >= 6:
+            mem_used = _sf(parts[4])
+            if mem_used is None:
+                try:
+                    rc = subprocess.run(
+                        ['nvidia-smi', '--query-compute-apps=used_gpu_memory', '--format=csv,noheader,nounits'],
+                        capture_output=True, text=True, timeout=3,
+                    )
+                    if rc.returncode == 0 and (rc.stdout or '').strip():
+                        vals = [v for ln in rc.stdout.strip().splitlines() if (v := _sf(ln)) is not None]
+                        if vals:
+                            mem_used = round(sum(vals), 1)
+                except Exception:
+                    pass
             return dict(
                 gpu_name=parts[0] or None,
                 temp_c=_sf(parts[1]),
                 power_w=_sf(parts[2]),
                 util_pct=_sf(parts[3]),
-                mem_used_mb=_sf(parts[4]),
+                mem_used_mb=mem_used,
                 mem_total_mb=_sf(parts[5]),
             )
     except Exception:
@@ -3044,7 +3107,7 @@ def _worker_probe_script(runs_root=WORKER_RUNS_ROOT, runs_roots=None, keep_h=Non
 import json, os, shlex, subprocess, time
 from pathlib import Path
 
-roots = [Path(r) for r in __ROOTS__]
+roots = [Path(r).expanduser() for r in __ROOTS__]
 train_mods = __TRAIN_MODS__
 keep_h = __KEEP_H__
 probe_now = time.time()
@@ -3119,9 +3182,14 @@ def live_proc_cmds():
             raw = (p / 'cmdline').read_bytes().decode('utf-8', 'replace')
             toks = [x for x in raw.split('\x00') if x]
             if _is_train_toks(toks, train_mods):
-                out.append((toks, p.stat().st_mtime, (p / 'cwd').resolve()))
+                try:
+                    cwd = (p / 'cwd').resolve()
+                except OSError:
+                    cwd = Path('.')
+                out.append((toks, p.stat().st_mtime, cwd))
         except OSError:
             continue
+    out.sort(key=lambda x: x[1])
     return out
 
 def match_live_cmd(d, procs):
@@ -3159,6 +3227,7 @@ def is_expired_inactive(d, rdir, mp):
         rdir / 'eval.jsonl',
         rdir / 'eval_history.jsonl',
         rdir / 'best_eval.json',
+        rdir / 'best_full720_eval.json',
     ):
         try:
             mtimes.append(fp.stat().st_mtime)
@@ -3341,7 +3410,7 @@ def _worker_run_status(host, rec, keep_h, now):
     )
     hb = rec.get('heartbeat') if isinstance(rec.get('heartbeat'), dict) else {}
     gpu_raw = hb.get('gpu') if isinstance(hb.get('gpu'), dict) else (rec.get('gpu_info') if isinstance(rec.get('gpu_info'), dict) else {})
-    gpu = {k: v for k, v in gpu_raw.items() if v is not None and (not isinstance(v, float) or math.isfinite(v))} or None
+    gpu = _clean_gpu_dict(gpu_raw)
     hw = _normalize_hardware(gpu_raw, running=bool(rec.get('running')), host=host)
     train_curve = rec.get('train_curve') if isinstance(rec.get('train_curve'), list) else None
     curves = build_learning_curves(
@@ -3970,7 +4039,7 @@ def _colab_run_status(session, rec, session_gpu, keep_h, now, hw_hint=None):
         lbl_en, lbl_zh = _parse_m5_label(rec['job'], cmd=cmd, config=cfg)
     else:
         lbl_en, lbl_zh = None, None
-    gpu_clean = {k: v for k, v in (session_gpu or {}).items() if v is not None and (not isinstance(v, float) or math.isfinite(v))} or None
+    gpu_clean = _clean_gpu_dict(session_gpu)
     out = dict(
         name=rec['job'],
         job=f'colab:{session}:{rec["job"]}',
@@ -4088,6 +4157,122 @@ def poll_worker(host, keep_h=24., now=None, timeout=WORKER_TIMEOUT):
     return runs
 
 
+def parse_linux_workers(linux_workers):
+    """Parse `--linux-workers` entries (`ssh_alias:public_host_label:runs_root`).
+
+    Returns a list of `(ssh_alias, public_host_label, runs_roots_tuple)` tuples.
+    Requires an explicit, sanitized `public_host_label` (rejecting omitted labels, raw IPv4
+    addresses, or `user@host` strings) so private SSH aliases and remote paths never leak into
+    public `train-status.json`.
+    """
+    if not linux_workers:
+        return []
+    if isinstance(linux_workers, str):
+        raw_items = [tok.strip() for tok in linux_workers.split(',') if tok.strip()]
+    else:
+        raw_items = list(linux_workers)
+    specs = []
+    seen_labels = set()
+    for item in raw_items:
+        if isinstance(item, str):
+            parts = item.split(':', 2)
+            if len(parts) < 2:
+                raise ValueError(
+                    'Invalid --linux-workers entry (expected ssh_alias:public_host_label:runs_root)'
+                )
+            ssh_alias = parts[0].strip()
+            public_label = parts[1].strip()
+            if len(parts) == 3:
+                raw_roots = [r.strip() for r in parts[2].split(';') if r.strip()]
+                if not raw_roots:
+                    raise ValueError(
+                        f'Invalid --linux-workers runs_root for public label {public_label!r}'
+                    )
+            else:
+                raw_roots = ['~/runs']
+        elif isinstance(item, (tuple, list)) and len(item) in (2, 3):
+            ssh_alias = str(item[0] or '').strip()
+            public_label = str(item[1] or '').strip()
+            if len(item) == 3:
+                rval = item[2]
+                raw_roots = (
+                    [r.strip() for r in rval.split(';') if r.strip()]
+                    if isinstance(rval, str)
+                    else [str(r).strip() for r in (rval or ()) if str(r).strip()]
+                )
+                if not raw_roots:
+                    raise ValueError(
+                        f'Invalid --linux-workers runs_root for public label {public_label!r}'
+                    )
+            else:
+                raw_roots = ['~/runs']
+        elif isinstance(item, dict):
+            ssh_alias = str(item.get('ssh_alias') or item.get('ssh') or '').strip()
+            public_label = str(item.get('public_host') or item.get('label') or '').strip()
+            rval = item.get('runs_roots', item.get('runs_root'))
+            if rval is None:
+                raw_roots = ['~/runs']
+            elif isinstance(rval, str):
+                raw_roots = [r.strip() for r in rval.split(';') if r.strip()]
+            else:
+                raw_roots = [str(r).strip() for r in rval if str(r).strip()]
+            if not raw_roots:
+                raise ValueError(
+                    f'Invalid --linux-workers runs_root for public label {public_label!r}'
+                )
+        else:
+            raise ValueError('Invalid --linux-workers entry format')
+
+        if not ssh_alias or any(ch.isspace() for ch in ssh_alias):
+            raise ValueError('Invalid --linux-workers ssh_alias')
+        if (
+            not public_label
+            or not LINUX_WORKER_LABEL_RE.match(public_label)
+            or _IPV4_LABEL_RE.match(public_label)
+        ):
+            raise ValueError(
+                f'Invalid --linux-workers public_host_label {public_label!r} '
+                '(must be a generic alphanumeric/hyphen label, never an IP or user@host)'
+            )
+        if public_label in seen_labels:
+            raise ValueError(f'Duplicate --linux-workers public_host_label {public_label!r}')
+        seen_labels.add(public_label)
+        specs.append((ssh_alias, public_label, tuple(raw_roots)))
+    return specs
+
+
+def poll_linux_worker(ssh_alias, public_host, runs_roots, keep_h=24., now=None, timeout=WORKER_TIMEOUT):
+    """Poll one native Linux GPU host over SSH via read-only stdlib metadata probe.
+
+    Only `public_host` (never `ssh_alias` or `runs_roots`) is emitted into returned TrainRun dicts.
+    Reads tiny text metadata and `nvidia-smi` only; never touches or transfers `.pt` checkpoints.
+    """
+    now = now or time.time()
+    roots = [runs_roots] if isinstance(runs_roots, str) else list(runs_roots or ())
+    if not roots:
+        roots = ['~/runs']
+    base_ssh = [
+        'ssh', '-o', 'BatchMode=yes', '-o', f'ConnectTimeout={max(1, int(timeout))}',
+        *WORKER_SSH_OPTS, ssh_alias,
+    ]
+    p = subprocess.run(
+        base_ssh + ['bash -s'],
+        input=_worker_probe_script(runs_roots=roots, keep_h=keep_h),
+        text=True, encoding='utf-8', errors='replace',
+        capture_output=True, timeout=timeout, check=True,
+    )
+    lines = [ln for ln in (p.stdout or '').strip().splitlines() if ln.strip()]
+    if not lines:
+        raise ValueError('linux worker probe produced empty output')
+    payload = _sanitize_json(json.loads(lines[-1]))
+    runs = []
+    for rec in payload.get('jobs') or ():
+        item = _worker_run_status(public_host, rec, keep_h, now)
+        if item is not None:
+            runs.append(item)
+    return runs
+
+
 def _load_worker_cache(path):
     if not path or not Path(path).exists():
         return {}
@@ -4188,6 +4373,8 @@ def collect(
     colab_poll_fn=None,
     colab_discover_fn=None,
     colab_usage_fn=None,
+    linux_workers=None,
+    linux_poll_fn=None,
 ):
     now = now or time.time()
     runs = []
@@ -4212,20 +4399,27 @@ def collect(
                 print(f'{p.parent.name}/{s.get("name")}: {type(e).__name__}: {e}', file=sys.stderr)
 
     worker_list = [w.strip() for w in (workers.split(',') if isinstance(workers, str) else (workers or ())) if w.strip()]
+    linux_specs = parse_linux_workers(linux_workers)
+    worker_set = set(worker_list)
+    for _ssh_alias, public_host, _runs_roots in linux_specs:
+        if public_host in worker_set:
+            raise ValueError(f'Duplicate worker public host label {public_host!r}')
     colab_raw = [c.strip() for c in (colab_sessions.split(',') if isinstance(colab_sessions, str) else (colab_sessions or ())) if c.strip()]
 
+    has_workers = bool(worker_list or linux_specs)
     cpath = cache_path if cache_path is not None else (ROOT/'.worker-status-cache.json')
-    cache = _load_worker_cache(cpath) if (worker_list or colab_raw) else None
+    cache = _load_worker_cache(cpath) if (has_workers or colab_raw) else None
 
-    worker_meta = {} if worker_list else None
+    worker_meta = {} if has_workers else None
     colab_meta = {} if colab_raw else None
     colab_quota = None
     resolved_sessions = []
 
-    if worker_list or colab_raw:
+    if has_workers or colab_raw:
         # Warm the read-only DEV benchmark reference cache once on the main thread before probing concurrently.
         _load_dev_bench_refs()
         poller = poll_fn or poll_worker
+        l_poller = linux_poll_fn or poll_linux_worker
         c_poller = colab_poll_fn or poll_colab_session
         should_poll_usage = bool(colab_raw and (colab_usage_fn is not None or colab_poll_fn is None))
         u_fn = colab_usage_fn or poll_colab_usage
@@ -4244,12 +4438,27 @@ def collect(
         # ThreadPoolExecutor creates threads lazily, so sizing generously avoids queueing discovered sessions
         # without spawning unused threads on small fleets.
         est_colab = max(len(resolved_sessions), len(colab_raw) + (16 if has_auto_colab else 0))
-        max_workers = max(1, min(32, len(worker_list) + est_colab + (1 if should_poll_usage else 0)))
+        max_workers = max(1, min(32, len(worker_list) + len(linux_specs) + est_colab + (1 if should_poll_usage else 0)))
 
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             worker_futs = [
                 (host, pool.submit(poller, host, keep_h=keep_h, now=now, timeout=worker_timeout))
                 for host in worker_list
+            ]
+            linux_futs = [
+                (
+                    public_host,
+                    pool.submit(
+                        l_poller,
+                        ssh_alias,
+                        public_host,
+                        runs_roots,
+                        keep_h=keep_h,
+                        now=now,
+                        timeout=worker_timeout,
+                    ),
+                )
+                for ssh_alias, public_host, runs_roots in linux_specs
             ]
             usage_fut = (
                 pool.submit(u_fn, timeout=min(15.0, float(colab_timeout)))
@@ -4272,7 +4481,7 @@ def collect(
             ]
 
             # Harvest probe futures on the main thread in strict deterministic input order.
-            for host, fut in worker_futs:
+            for host, fut in worker_futs + linux_futs:
                 try:
                     wruns = [r for r in fut.result() if not _is_privileged_teacher_run(r)]
                     runs.extend(wruns)
@@ -4371,7 +4580,7 @@ def collect(
         -(r.get('started') or r.get('sync_time') or 0),
         r['name'],
     ))
-    out = dict(updated=round(now), source='fleet' if worker_list else 'colab', bench_refs=_bench_refs_payload(), runs=runs)
+    out = dict(updated=round(now), source='fleet' if has_workers else 'colab', bench_refs=_bench_refs_payload(), runs=runs)
     if worker_meta is not None:
         out['workers'] = worker_meta
     if colab_meta is not None:
@@ -4396,6 +4605,11 @@ def main():
     ap.add_argument('--every', type=int, default=0, help='seconds between pushes (0: once)')
     ap.add_argument('--keep', type=float, default=24., help='hours a finished job stays listed')
     ap.add_argument('--workers', default='', help='comma-separated WSL2 worker hosts to poll (e.g. guomao,baolong)')
+    ap.add_argument(
+        '--linux-workers',
+        default='',
+        help='comma-separated native Linux SSH GPU hosts as ssh_alias:public_host_label:runs_root (only public_host_label is emitted)',
+    )
     ap.add_argument('--worker-timeout', type=float, default=WORKER_TIMEOUT, help='per-worker SSH timeout in seconds (default 15)')
     ap.add_argument('--colab-sessions', default='', help='comma-separated Colab session names or "auto" for live G4 discovery')
     ap.add_argument('--colab-timeout', type=float, default=COLAB_TIMEOUT, help='per-Colab-session exec timeout in seconds (default 20)')
@@ -4413,6 +4627,7 @@ def main():
             cache_path=a.worker_cache,
             colab_sessions=a.colab_sessions,
             colab_timeout=a.colab_timeout,
+            linux_workers=a.linux_workers,
         )
         if a.push:
             try:
