@@ -218,7 +218,8 @@ def _slice_sim_state(st: SimState, idx: torch.Tensor) -> SimState:
     for f in fields(SimState):
         v = getattr(st, f.name)
         kw[f.name] = v[idx_d].clone() if isinstance(v, torch.Tensor) else v
-    return SimState(**kw)
+    xh = st.xv_hist[idx_d].clone() if isinstance(st.xv_hist, torch.Tensor) else st.xv_hist
+    return SimState(**kw, xv_hist=xh)
 
 
 @torch.no_grad()
@@ -452,7 +453,8 @@ def _repeat_sim_state(st: SimState, reps: int) -> SimState:
             kw[f.name] = v.repeat(reps, *([1] * (v.ndim - 1)))
         else:
             kw[f.name] = v
-    return SimState(**kw)
+    xh = st.xv_hist.repeat(reps, *([1] * (st.xv_hist.ndim - 1))) if isinstance(st.xv_hist, torch.Tensor) else st.xv_hist
+    return SimState(**kw, xv_hist=xh)
 
 
 def _merge_sim_state(mask: torch.Tensor, s_new: SimState, s_old: SimState) -> SimState:
@@ -468,7 +470,12 @@ def _merge_sim_state(mask: torch.Tensor, s_new: SimState, s_old: SimState) -> Si
             kw[f.name] = torch.where(m, a, b)
         else:
             kw[f.name] = a
-    return SimState(**kw)
+    xh_a, xh_b = s_new.xv_hist, s_old.xv_hist
+    if isinstance(xh_a, torch.Tensor) and isinstance(xh_b, torch.Tensor):
+        xh = torch.where(mask.to(xh_a.device).view(-1, 1, 1), xh_a, xh_b)
+    else:
+        xh = xh_a
+    return SimState(**kw, xv_hist=xh)
 
 
 class ExactLinearNow:

@@ -332,9 +332,15 @@ class SimState:
     phi_hist: Optional[torch.Tensor] = None
     mv_sat: Optional[torch.Tensor] = None
     prev_xv: Optional[torch.Tensor] = None
+    xv_hist: InitVar[Optional[torch.Tensor]] = None
     wiring_state: InitVar[Optional[Any]] = None
 
-    def __post_init__(self, wiring_state: Optional[Any] = None) -> None:
+    def __post_init__(
+        self,
+        xv_hist: Optional[torch.Tensor] = None,
+        wiring_state: Optional[Any] = None,
+    ) -> None:
+        self.xv_hist: Optional[torch.Tensor] = xv_hist
         self.wiring_state: Optional[Any] = wiring_state
 
     def clone(self) -> "SimState":
@@ -343,6 +349,7 @@ class SimState:
                 f.name: (getattr(self, f.name).clone() if getattr(self, f.name) is not None else None)
                 for f in fields(self)
             },
+            xv_hist=(self.xv_hist.clone() if self.xv_hist is not None else None),
             wiring_state=(self.wiring_state.clone() if self.wiring_state is not None else None),
         )
 
@@ -353,12 +360,14 @@ class SimState:
                 f.name: (_move_tensor(getattr(self, f.name), dev, dtype) if getattr(self, f.name) is not None else None)
                 for f in fields(self)
             },
+            xv_hist=(_move_tensor(self.xv_hist, dev, dtype) if self.xv_hist is not None else None),
             wiring_state=(self.wiring_state.to(dev, dtype) if self.wiring_state is not None else None),
         )
 
     def replace(self, **kwargs: Any) -> "SimState":
+        xh = kwargs.pop("xv_hist", self.xv_hist)
         ws = kwargs.pop("wiring_state", self.wiring_state)
-        return replace(self, wiring_state=ws, **kwargs)
+        return replace(self, xv_hist=xh, wiring_state=ws, **kwargs)
 
     def select_units(self, indices: Union[Sequence[int], torch.Tensor]) -> "SimState":
         idx = (
@@ -371,6 +380,7 @@ class SimState:
                 f.name: (getattr(self, f.name)[idx].clone() if getattr(self, f.name) is not None else None)
                 for f in fields(self)
             },
+            xv_hist=(self.xv_hist[idx].clone() if self.xv_hist is not None else None),
             wiring_state=(self.wiring_state.select_units(idx) if self.wiring_state is not None else None),
         )
 
@@ -379,6 +389,7 @@ class SimState:
             f.name: (getattr(self, f.name).clone() if getattr(self, f.name) is not None else None)
             for f in fields(self)
         }
+        out["xv_hist"] = self.xv_hist.clone() if self.xv_hist is not None else None
         out["wiring_state"] = self.wiring_state.state_dict() if self.wiring_state is not None else None
         return out
 
@@ -388,13 +399,15 @@ class SimState:
         for f in fields(cls):
             val = state_dict.get(f.name)
             kw[f.name] = val.clone() if isinstance(val, torch.Tensor) else val
+        xh_raw = state_dict.get("xv_hist")
+        xh = xh_raw.clone() if isinstance(xh_raw, torch.Tensor) else xh_raw
         ws_raw = state_dict.get("wiring_state")
         ws = None
         if ws_raw is not None:
             from hflash.wiring import WiringSimState
 
             ws = WiringSimState.load_state_dict(ws_raw)
-        return cls(**kw, wiring_state=ws)
+        return cls(**kw, xv_hist=xh, wiring_state=ws)
 
 
 @dataclass

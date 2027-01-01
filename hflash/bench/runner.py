@@ -157,6 +157,7 @@ def _validate_initial_state(batch: ProcessBatch, initial_state: SimState) -> Non
         "phi_hist": (n, dmax_p1),
         "mv_sat": (n, nmv),
         "prev_xv": (n, nmv),
+        "xv_hist": (n, max(batch.dmax, 1) + 2, nmv),
     }
     bool_fields = frozenset({"fail", "tripped", "dropped"})
 
