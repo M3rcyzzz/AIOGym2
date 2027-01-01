@@ -90,7 +90,7 @@ from aio.m6.model import (
 )
 
 StepperBackend = Literal["auto", "cudagraph", "reduce-overhead", "aot_eager", "inductor", "eager"]
-PackerObsVersion = Literal["clean_v2", "m2_legacy", "m2_teacher"]
+PackerObsVersion = Literal["clean_v2", "clean_v3", "m2_legacy", "m2_teacher"]
 
 _UNSET: Any = object()
 _SEQ_BUFFER_KEYS: tuple[str, ...] = (
@@ -1642,6 +1642,7 @@ def _pack_clean_v2_kernel(
     u_ach: torch.Tensor,
     ak_raw: torch.Tensor,
     same_dim_raw: torch.Tensor,
+    sp_rb_known_raw: torch.Tensor,
     mv_sat_raw: torch.Tensor,
     mv_conf_raw: torch.Tensor,
     lim_conf_raw: torch.Tensor,
@@ -1680,6 +1681,8 @@ def _pack_clean_v2_kernel(
         has_ach,
         has_ak,
         has_same_dim,
+        has_sp_rb_known,
+        use_sp_rb_same_dim,
         has_sat,
         has_conf,
         has_lim_conf,
@@ -1781,7 +1784,10 @@ def _pack_clean_v2_kernel(
     else:
         ak_b = mv_on if has_ach else torch.zeros_like(mv_on)
     if has_same_dim:
-        ak_same_b = ak_b & (same_dim_raw > 0.5)
+        same_dim_b = same_dim_raw > 0.5
+        if use_sp_rb_same_dim and has_wp and has_sp_rb_known:
+            same_dim_b = same_dim_b | (sp_rb_known_raw > 0.5)
+        ak_same_b = ak_b & same_dim_b
     else:
         ak_same_b = ak_b
     mv_ach_same_dim_ch = ak_same_b.to(work_dt)
@@ -1934,7 +1940,7 @@ class FusedObsFeaturePacker:
         compile_backend: Literal["inductor", "aot_eager"] = "inductor",
     ) -> None:
         ov = str(obs_version).strip()
-        if ov not in ("clean_v2", "m2_legacy", "m2_teacher"):
+        if ov not in ("clean_v2", "clean_v3", "m2_legacy", "m2_teacher"):
             raise ValueError(f"Unsupported obs_version={obs_version!r}")
         u_mode = str(units).strip().lower()
         if u_mode not in ("normalized", "physical"):
@@ -1950,7 +1956,7 @@ class FusedObsFeaturePacker:
         self.dtype: torch.dtype = dtype
         self.work_dtype: torch.dtype = torch.float64 if u_mode == "physical" else dtype
         self.cf_dim: int = CF_M6 if ov != "m2_teacher" else CF_M2
-        self.mf_dim: int = MF_M6_V2 if ov == "clean_v2" else (MF_M6 if ov == "m2_legacy" else MF_M2)
+        self.mf_dim: int = MF_M6_V2 if ov in ("clean_v2", "clean_v3") else (MF_M6 if ov == "m2_legacy" else MF_M2)
         self._non_blocking: bool = self.device.type == "cuda"
 
         B, C, M = self.batch_size, self.n_cv, self.n_mv
@@ -1992,7 +1998,7 @@ class FusedObsFeaturePacker:
             "aot_eager" if (compile_backend == "inductor" and self.device.type != "cuda") else str(compile_backend)
         )
         self._compiled_clean_v2: Optional[Callable[..., None]] = None
-        if self._compile_pack and self.obs_version == "clean_v2":
+        if self._compile_pack and self.obs_version in ("clean_v2", "clean_v3"):
             _configure_m6_dynamo()
             kw: dict[str, Any] = {"dynamic": False, "backend": self._compile_backend}
             if self._compile_backend == "inductor":
@@ -2078,7 +2084,7 @@ class FusedObsFeaturePacker:
     def export_tracker(self, *, clone: bool = True) -> M6ObsTracker:
         """Export current causal tracker state as a standard `M6ObsTracker`."""
         fn = (lambda t: t.detach().clone()) if clone else (lambda t: t.detach())
-        if self.obs_version == "clean_v2":
+        if self.obs_version in ("clean_v2", "clean_v3"):
             return M6ObsTracker(
                 prev_y=fn(self.tr_prev_y),
                 prev_tgt=fn(self.tr_prev_tgt),
@@ -2245,6 +2251,7 @@ class FusedObsFeaturePacker:
         u_ach, has_ach = self._stage_mv_opt(obs, ach_key, unbatched)
         ak_raw, has_ak = self._stage_mv_opt(obs, "mv_ach_known", unbatched)
         same_dim_raw, has_same_dim = self._stage_mv_opt(obs, "mv_ach_same_dim", unbatched)
+        sp_rb_known_raw, has_sp_rb_known = self._stage_mv_opt(obs, "mv_sp_readback_known", unbatched)
         mv_sat_raw, has_sat = self._stage_mv_opt(obs, "mv_sat", unbatched)
         mv_conf_raw, has_conf = self._stage_mv_opt(obs, "mv_confirmed", unbatched)
         lim_conf_raw, has_lim_conf = self._stage_mv_opt(obs, "mv_lim_conflict", unbatched)
@@ -2297,6 +2304,8 @@ class FusedObsFeaturePacker:
             has_ach,
             has_ak,
             has_same_dim,
+            has_sp_rb_known,
+            self.obs_version == "clean_v3",
             has_sat,
             has_conf,
             has_lim_conf,
@@ -2312,7 +2321,7 @@ class FusedObsFeaturePacker:
         kernel(
             y, tgt, lo, hi, tol, cv_mask, is_trk, is_zon, is_dv, known_f, age_steps, prio,
             prev_y_in, prev_tgt_in, u, u_lo, u_hi, prev_u_in, prev_du_req_box,
-            mv_mask, gain_sign, pairing, pair_sign, u_ach, ak_raw, same_dim_raw,
+            mv_mask, gain_sign, pairing, pair_sign, u_ach, ak_raw, same_dim_raw, sp_rb_known_raw,
             mv_sat_raw, mv_conf_raw, lim_conf_raw, write_auth_raw, issue_elig_raw,
             win_open_raw, slew_pos_raw, du_cmd, du_real, slew_nom_eff,
             du_cmd_valid_raw, du_real_valid_raw,
@@ -2604,7 +2613,7 @@ class FusedObsFeaturePacker:
             raise ValueError(f"Unbatched obs requires batch_size=1, got packer batch_size={self.batch_size}")
 
         fn = (lambda t: t.clone()) if clone_outputs else (lambda t: t)
-        if self.obs_version == "clean_v2":
+        if self.obs_version in ("clean_v2", "clean_v3"):
             self._pack_clean_v2(obs, unbatched)
             return (
                 fn(self.cv_feat),
@@ -2649,7 +2658,7 @@ class FusedObsFeaturePacker:
     ) -> tuple[Any, ...]:
         """Pack `obs` into scratch buffers and copy directly into `frame_buffer[tick_idx]`."""
         packed = self.pack(obs, clone_outputs=False)
-        if self.obs_version in ("clean_v2", "m2_legacy"):
+        if self.obs_version in ("clean_v2", "clean_v3", "m2_legacy"):
             for name, val in zip(_SEQ_BUFFER_KEYS, packed):
                 if frame_buffer.has_field(name):
                     if allow_broadcast:

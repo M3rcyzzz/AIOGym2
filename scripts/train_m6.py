@@ -18,8 +18,9 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from aio.m4.dev_diag_720 import DEFAULT_SUITE_ORDER as DEV_DIAG_SUITE_ORDER, DEV_DIAG_SUITES
-from aio.m6.model import M6_SIZES, VALID_EDGE_PIPE_MODES
+from aio.m6.model import M6_SIZES, VALID_EDGE_PIPE_MODES, VALID_OBS_VERSIONS
 from aio.m6.trainer import M6TrainConfig, M6Trainer, parse_handover_prior_mix
+from aio.m7.deep_policy import M7_DEEP_SIZES
 
 
 def _pick(explicit: Any, flagship_val: Any, default_val: Any, *, flagship: bool) -> Any:
@@ -43,22 +44,46 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Blackwell G4 flagship preset (size=flagship ~250M, p1=500 lr=1.5e-4 muon=2.0 route=3.0 aux=0.20 ring=12, p2=160 lr=2e-5, bs=64, mb=16/8/4, grad_ckpt=True, eval=25, full=50,120,200,350,500,580,660, p2_prefix=0,32,64,128, bf16, workers=4, resume=AUTO)",
     )
     ap.add_argument("--stage", type=str, default="all", choices=("all", "phase1", "phase2"))
+    ap.add_argument(
+        "--arch", type=str, default="m6", choices=("m6", "m7_deep"),
+        help="Policy architecture ('m6' default legacy M6Policy; 'm7_deep' clean-slate M7DeepPolicy)",
+    )
     ap.add_argument("--size", type=str, default=None, choices=tuple(M6_SIZES.keys()))
     ap.add_argument(
-        "--selective-graph", action=argparse.BooleanOptionalAction, default=False,
-        help="Enable AIO M.6.1 selective null-slot cross-loop edge aggregation and SDPA zero-value sink key",
+        "--m7-preset", type=str, default=None, choices=tuple(M7_DEEP_SIZES.keys()),
+        help="M7DeepPolicy size preset when --arch m7_deep (choices: small, base, lean, deep; default: deep)",
     )
     ap.add_argument(
-        "--obs-version", type=str, default="m2_legacy", choices=("m2_legacy", "clean_v2"),
-        help="Public feature extractor version ('m2_legacy' 16-D MV or M.6.2 'clean_v2' 20-D MV zero-debt)",
+        "--max-lag", type=int, default=128,
+        help="Maximum causal lag for edge memory bins (default 128; >128 extends gapless bins beyond 128, e.g. 192)",
     )
     ap.add_argument(
-        "--action-space", type=str, default="slew_v1", choices=("slew_v1", "box_v2"),
-        help="Policy action parameterization ('slew_v1' slew units or M.6.2 'box_v2' physical box-fraction cubic)",
+        "--temp-window", type=int, default=128,
+        help="Sliding causal temporal attention KV window length (default 128)",
     )
     ap.add_argument(
-        "--edge-gate-mode", type=str, default="sigmoid_sq", choices=("sigmoid_sq", "softmax_sink"),
-        help="Selective edge gate mode ('sigmoid_sq' or M.6.2 scale-invariant 'softmax_sink')",
+        "--box-v2-linear", type=float, default=None,
+        help="Optional override for M7DeepConfig box_v2 linear slope (default 0.04; e.g. 0.12)",
+    )
+    ap.add_argument(
+        "--box-v2-cubic", type=float, default=None,
+        help="Optional override for M7DeepConfig box_v2 cubic coeff (defaults to 0.50 - box_v2_linear when linear is set)",
+    )
+    ap.add_argument(
+        "--selective-graph", action=argparse.BooleanOptionalAction, default=None,
+        help="Enable AIO M.6.1 selective null-slot cross-loop edge aggregation and SDPA zero-value sink key (default: False for m6, True for m7_deep)",
+    )
+    ap.add_argument(
+        "--obs-version", type=str, default=None, choices=VALID_OBS_VERSIONS,
+        help="Public feature extractor version ('m2_legacy' 16-D MV, 'clean_v2' 20-D MV, or 'clean_v3' 20-D MV w/ outer_pi_sp SP readback; default: m2_legacy for m6, clean_v2 for m7_deep)",
+    )
+    ap.add_argument(
+        "--action-space", type=str, default=None, choices=("slew_v1", "box_v2"),
+        help="Policy action parameterization ('slew_v1' slew units or 'box_v2' physical box-fraction cubic; default: slew_v1 for m6, box_v2 for m7_deep)",
+    )
+    ap.add_argument(
+        "--edge-gate-mode", type=str, default=None, choices=("sigmoid_sq", "softmax_sink"),
+        help="Selective edge gate mode ('sigmoid_sq' or scale-invariant 'softmax_sink'; default: sigmoid_sq for m6, softmax_sink for m7_deep)",
     )
     ap.add_argument(
         "--edge-log-n-margin", action=argparse.BooleanOptionalAction, default=False,
@@ -69,11 +94,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Weight on softmax_sink log(N)-margin positive-set NLL term when --edge-log-n-margin is enabled",
     )
     ap.add_argument(
-        "--edge-phys-log-n", action=argparse.BooleanOptionalAction, default=False,
-        help="Enable M.6.3 M3 fix: count physical active nodes (w_all.sum()) instead of dual slots in log_n",
+        "--edge-phys-log-n", action=argparse.BooleanOptionalAction, default=None,
+        help="Enable M.6.3 M3 fix: count physical active nodes (w_all.sum()) instead of dual slots in log_n (default: False for m6, True for m7_deep)",
     )
     ap.add_argument(
-        "--compact-ms", action=argparse.BooleanOptionalAction, default=None,
+        "--compact-ms", "--use-compact-ms", dest="compact_ms", action=argparse.BooleanOptionalAction, default=None,
         help="Enable PR #756 zero-sync compact Ms=M fast-path on known-sign batches/episodes (default: True)",
     )
     ap.add_argument(
@@ -307,9 +332,27 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
     compile_model = bool(args.compile_model) if args.compile_model is not None else g4_rf
     compact_ms = bool(args.compact_ms) if args.compact_ms is not None else True
 
+    arch = str(getattr(args, "arch", "m6"))
+    m7_preset_raw = getattr(args, "m7_preset", None)
+    if m7_preset_raw is not None:
+        m7_preset = str(m7_preset_raw)
+    elif args.size in M7_DEEP_SIZES:
+        m7_preset = str(args.size)
+    else:
+        m7_preset = "deep"
+
     return M6TrainConfig(
-        size=str(_pick(args.size, "flagship", "flagship", flagship=fl)), selective_graph=bool(args.selective_graph),
-        obs_version=str(args.obs_version), action_space=str(args.action_space), edge_gate_mode=str(args.edge_gate_mode),  # type: ignore[arg-type]
+        arch=arch,  # type: ignore[arg-type]
+        size=str(_pick(args.size, "flagship", "flagship", flagship=fl)),
+        m7_preset=m7_preset,
+        max_lag=int(getattr(args, "max_lag", 128)),
+        temp_window=int(getattr(args, "temp_window", 128)),
+        box_v2_linear=(float(args.box_v2_linear) if getattr(args, "box_v2_linear", None) is not None else None),
+        box_v2_cubic=(float(args.box_v2_cubic) if getattr(args, "box_v2_cubic", None) is not None else None),
+        selective_graph=args.selective_graph,
+        obs_version=args.obs_version,  # type: ignore[arg-type]
+        action_space=args.action_space,  # type: ignore[arg-type]
+        edge_gate_mode=args.edge_gate_mode,  # type: ignore[arg-type]
         use_latent_coord_v2=bool(args.use_latent_coord_v2), edge_pipe_mode=str(args.edge_pipe_mode),  # type: ignore[arg-type]
         out_dir=str(args.out_dir), seed=int(args.seed),
         device=str(args.device), bf16=bool(_pick(args.bf16, True, True, flagship=fl)), compile_model=compile_model,
@@ -343,7 +386,7 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         handover_max_loops=int(args.handover_max_loops),
         edge_log_n_margin=bool(args.edge_log_n_margin),
         edge_log_n_margin_coef=float(args.edge_log_n_margin_coef),
-        edge_phys_log_n=bool(args.edge_phys_log_n),
+        edge_phys_log_n=args.edge_phys_log_n,
         compact_ms=compact_ms,
         shape_bucketing=shape_bucketing,
         cuda_graph_rollout=cuda_graph_rollout,

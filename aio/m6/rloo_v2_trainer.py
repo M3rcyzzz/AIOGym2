@@ -83,6 +83,7 @@ from aio.m6.model import (
     BOX_V2_CUBIC,
     BOX_V2_LINEAR,
     BOX_V2_MAX_DELTA,
+    CLEAN_OBS_VERSIONS,
     FORBIDDEN_DEPLOY_KEY_FRAGMENTS,
     M6Config,
     M6ObsTracker,
@@ -612,7 +613,7 @@ def _display_name_for_policy(policy: M6Policy) -> tuple[str, int]:
     n_params = int(m6_param_count(policy))
     cfg = policy.cfg
     is_m62 = (
-        cfg.obs_version == "clean_v2"
+        cfg.obs_version in CLEAN_OBS_VERSIONS
         or cfg.action_space == "box_v2"
         or cfg.edge_gate_mode == "softmax_sink"
     )
@@ -2038,7 +2039,9 @@ class RLOOV2Trainer:
         self._use_fast_rollout: bool = bool(cfg.cuda_graph_rollout) or bool(cfg.compile_model)
         self._use_cuda_graph_stepper: bool = self._use_fast_rollout and self._m6_gapless_fastpath_ok
         self._use_compile: bool = (
-            bool(cfg.compile_model) and self._m6_gapless_fastpath_ok and (self.device.type != "mps")
+            bool(cfg.compile_model)
+            and (self._m6_gapless_fastpath_ok or self.is_m7_deep)
+            and (self.device.type != "mps")
         )
         self._bucket_pool: Optional[BucketScratchPool] = (
             BucketScratchPool() if self._use_shape_bucketing else None
@@ -2056,19 +2059,20 @@ class RLOOV2Trainer:
                 else cb_raw
             )
             self._compile_backend_resolved = eff_seq_backend
+            eff_compile_dynamic = not self._use_shape_bucketing
             try:
                 self.model.compile_modules(
                     seq=True,
                     step=False,
                     mode="default",
-                    dynamic=False,
+                    dynamic=eff_compile_dynamic,
                     backend=eff_seq_backend,
                 )
                 self.anchor_model.compile_modules(
                     seq=True,
                     step=False,
                     mode="default",
-                    dynamic=False,
+                    dynamic=eff_compile_dynamic,
                     backend=eff_seq_backend,
                 )
             except Exception:
@@ -2245,7 +2249,7 @@ class RLOOV2Trainer:
         """Map canonical `y_can in (-1, 1)` to write-auth clipped simulator slew action and optional `du_req_box`."""
         dev = self.device
         is_box_v2 = self.m6_cfg.action_space == "box_v2"
-        need_box_tr = is_box_v2 or (self.m6_cfg.obs_version == "clean_v2")
+        need_box_tr = is_box_v2 or (self.m6_cfg.obs_version in CLEAN_OBS_VERSIONS)
         alive_col = alive_pre.to(device=dev, dtype=torch.bool)[:, None]
         alive_f = alive_col.float()
 

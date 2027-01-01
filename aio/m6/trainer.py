@@ -42,17 +42,21 @@ from aio.m5_search.engine import (
 from aio.m5_search.teacher_bank import (
     compute_art3_identifiable_mask, compute_obs_clean_mask, compute_outer_pi_sp_mask,
 )
-from aio.m6.controller import AIOM6PublicController
+from aio.m6.controller import AIOM6PublicController, _policy_arch_version, _policy_model_name
 from aio.m6.gauge_aug import (
     DEFAULT_GAUGE_AUG_PROB, apply_gauge_to_obs, gauge_action_to_sim, resolve_student_prev_act_gauge,
     sample_gauge_aug, scale_sr_targets_for_gauge, sim_action_to_gauge,
 )
 from aio.m6.model import (
-    BOX_V2_MAX_DELTA, LOG_STD_INIT_BIAS, M6_ARCH_VERSION, M6_SIZES, VALID_ACTION_SPACES, VALID_EDGE_GATE_MODES,
-    VALID_EDGE_PIPE_MODES, VALID_OBS_VERSIONS, M6AuxPhysicsHeads, M6Config, M6ObsTracker, M6Policy, M6State,
-    _align_mv_leading, _cat_m6_states, _obs_for_mv_slew, box_v2_to_slew_action, box_v2_to_y, clip_delta_box_to_bounds,
-    compute_aux_physics_loss, compute_selective_edge_bce_loss, extract_m6_step_features, load_deploy_checkpoint,
-    m6_model_name, m6_param_count, resolve_mv_box_span, save_deploy_checkpoint, slew_action_to_box_v2, y_to_box_v2,
+    BOX_V2_CUBIC, BOX_V2_LINEAR, BOX_V2_MAX_DELTA, CLEAN_OBS_VERSIONS, LOG_STD_INIT_BIAS, M6_ARCH_VERSION, M6_SIZES,
+    VALID_ACTION_SPACES, VALID_EDGE_GATE_MODES, VALID_EDGE_PIPE_MODES, VALID_OBS_VERSIONS, M6AuxPhysicsHeads, M6Config,
+    M6ObsTracker, M6Policy, M6State, _align_mv_leading, _cat_m6_states, _obs_for_mv_slew, box_v2_to_slew_action,
+    box_v2_to_y, clip_delta_box_to_bounds, compute_aux_physics_loss, compute_selective_edge_bce_loss,
+    extract_m6_step_features, load_deploy_checkpoint, m6_model_name, m6_param_count, resolve_mv_box_span,
+    save_deploy_checkpoint, slew_action_to_box_v2, y_to_box_v2,
+)
+from aio.m7.deep_policy import (
+    M7_DEEP_SIZES, M7DeepConfig, M7DeepPolicy, M7DeepState, m7_deep_model_name, m7_deep_param_count,
 )
 from aio.m6.privileged import (
     M6LatentAlignHead, M6PrivConfig, M6PrivState, M6PrivTeacher, M6PrivilegedCritic,
@@ -288,11 +292,17 @@ class M6TrainConfig:
     """Unified two-phase configuration for AIO M.6."""
 
     # Model & Runtime
+    arch: Literal["m6", "m7_deep"] = "m6"
     size: str = "flagship"
-    selective_graph: bool = False
-    obs_version: Literal["m2_legacy", "clean_v2"] = "m2_legacy"
-    action_space: Literal["slew_v1", "box_v2"] = "slew_v1"
-    edge_gate_mode: Literal["sigmoid_sq", "softmax_sink"] = "sigmoid_sq"
+    m7_preset: str = "deep"
+    max_lag: int = 128
+    temp_window: int = 128
+    box_v2_linear: Optional[float] = None
+    box_v2_cubic: Optional[float] = None
+    selective_graph: Optional[bool] = None
+    obs_version: Optional[Literal["m2_legacy", "clean_v2", "clean_v3"]] = None
+    action_space: Optional[Literal["slew_v1", "box_v2"]] = None
+    edge_gate_mode: Optional[Literal["sigmoid_sq", "softmax_sink"]] = None
     use_latent_coord_v2: bool = False
     edge_pipe_mode: Literal["gapless", "bicausal_bridge", "bicausal"] = "gapless"
     out_dir: str = "runs/m6"
@@ -330,7 +340,7 @@ class M6TrainConfig:
     handover_max_loops: int = 48
     edge_log_n_margin: bool = False
     edge_log_n_margin_coef: float = 1.0
-    edge_phys_log_n: bool = False
+    edge_phys_log_n: Optional[bool] = None
     compact_ms: bool = True
     shape_bucketing: bool = False
     cuda_graph_rollout: bool = False
@@ -439,8 +449,49 @@ class M6TrainConfig:
 
     def __post_init__(self) -> None:
         _resolve_ticket_hash(self.ticket_hash_mode)
-        if self.size not in M6_SIZES:
+        arch_s = str(self.arch).strip()
+        if arch_s not in ("m6", "m7_deep"):
+            raise ValueError(f"Unsupported arch={self.arch!r}; valid: ('m6', 'm7_deep')")
+        self.arch = arch_s  # type: ignore[assignment]
+        if self.arch == "m7_deep":
+            mp = str(self.m7_preset).strip()
+            if mp not in M7_DEEP_SIZES:
+                raise ValueError(f"Unsupported m7_preset={self.m7_preset!r}; valid: {tuple(M7_DEEP_SIZES)}")
+            self.m7_preset = mp
+        elif self.size not in M6_SIZES:
             raise ValueError(f"Unsupported M.6 size={self.size!r}; valid: {tuple(M6_SIZES)}")
+        self.max_lag = int(self.max_lag)
+        self.temp_window = int(self.temp_window)
+        if self.max_lag < 1:
+            raise ValueError(f"max_lag must be >= 1, got {self.max_lag}")
+        if self.temp_window < 1:
+            raise ValueError(f"temp_window must be >= 1, got {self.temp_window}")
+        if self.box_v2_linear is not None:
+            b_lin = float(self.box_v2_linear)
+            if not (math.isfinite(b_lin) and 0.0 < b_lin <= BOX_V2_MAX_DELTA + 1e-9):
+                raise ValueError(f"box_v2_linear must be in (0, {BOX_V2_MAX_DELTA}], got {self.box_v2_linear}")
+            self.box_v2_linear = b_lin
+        if self.box_v2_cubic is not None:
+            b_cub = float(self.box_v2_cubic)
+            if not (math.isfinite(b_cub) and b_cub >= 0.0):
+                raise ValueError(f"box_v2_cubic must be finite and >= 0, got {self.box_v2_cubic}")
+            self.box_v2_cubic = b_cub
+        if self.box_v2_linear is not None and self.box_v2_cubic is not None:
+            if self.box_v2_linear + self.box_v2_cubic > BOX_V2_MAX_DELTA + 1e-9:
+                raise ValueError(
+                    f"box_v2_linear + box_v2_cubic ({self.box_v2_linear + self.box_v2_cubic:.4f}) exceeds {BOX_V2_MAX_DELTA}"
+                )
+        is_m7d = self.arch == "m7_deep"
+        if self.selective_graph is None:
+            self.selective_graph = True if is_m7d else False
+        if self.obs_version is None:
+            self.obs_version = "clean_v2" if is_m7d else "m2_legacy"
+        if self.action_space is None:
+            self.action_space = "box_v2" if is_m7d else "slew_v1"
+        if self.edge_gate_mode is None:
+            self.edge_gate_mode = "softmax_sink" if is_m7d else "sigmoid_sq"
+        if self.edge_phys_log_n is None:
+            self.edge_phys_log_n = True if is_m7d else False
         if self.stage not in ("all", "phase1", "phase2"):
             raise ValueError(f"Unsupported stage={self.stage!r}")
         if self.phase1_teacher not in ("oracle", "omniplan", "priv_teacher"):
@@ -623,6 +674,8 @@ class M6TrainConfig:
     def to_m6_config(self) -> M6Config:
         return M6Config(
             size=self.size,
+            max_lag=int(self.max_lag),
+            temp_window=int(self.temp_window),
             selective_graph=bool(self.selective_graph),
             obs_version=str(self.obs_version),
             action_space=str(self.action_space),
@@ -631,6 +684,25 @@ class M6TrainConfig:
             use_latent_coord_v2=bool(self.use_latent_coord_v2),
             edge_pipe_mode=str(self.edge_pipe_mode),
         )
+
+    def to_m7_deep_config(self) -> M7DeepConfig:
+        kw: dict[str, Any] = {
+            "max_lag": int(self.max_lag),
+            "temp_window": int(self.temp_window),
+            "selective_graph": bool(self.selective_graph),
+            "obs_version": str(self.obs_version),
+            "action_space": str(self.action_space),
+            "edge_gate_mode": str(self.edge_gate_mode),
+            "phys_log_n": bool(self.edge_phys_log_n),
+        }
+        if self.box_v2_linear is not None:
+            kw["box_v2_linear"] = float(self.box_v2_linear)
+        if self.box_v2_cubic is not None:
+            kw["box_v2_cubic"] = float(self.box_v2_cubic)
+        return M7DeepConfig.from_preset(str(self.m7_preset), **kw)
+
+    def to_policy_config(self) -> Union[M6Config, M7DeepConfig]:
+        return self.to_m7_deep_config() if self.arch == "m7_deep" else self.to_m6_config()
 
     def to_phase1_ticket_config(self) -> SearchDistillConfig:
         return SearchDistillConfig(
@@ -685,10 +757,10 @@ def _m6_unit_mem_cost(
     seq_len: int,
     cfg: M6TrainConfig,
     *,
-    m6_cfg: Optional[M6Config] = None,
+    m6_cfg: Optional[Union[M6Config, M7DeepConfig]] = None,
 ) -> float:
     """Compute per-unit activation memory cost units for `(T, C, M)` scaled to flagship `(1536, 320)`."""
-    mc = m6_cfg if m6_cfg is not None else cfg.to_m6_config()
+    mc = m6_cfg if m6_cfg is not None else cfg.to_policy_config()
     c, m, t = max(1, int(n_cv)), max(1, int(n_mv)), max(1, int(seq_len))
     return float(t) * (
         float(c + 2 * m) * (float(mc.d_ch) / 1536.0)
@@ -702,10 +774,15 @@ def resolve_micro_batch(
     *,
     n_mv: Optional[int] = None,
     seq_len: Optional[int] = None,
-    m6_cfg: Optional[M6Config] = None,
+    m6_cfg: Optional[Union[M6Config, M7DeepConfig]] = None,
     use_grad_ckpt: Optional[bool] = None,
+    compact_ms: bool = False,
 ) -> int:
     """Shape- and `(T, C, M)` memory-budget-aware micro-batch cap (backwards-compatible when `n_mv`/`seq_len` omitted)."""
+    if n_mv is not None and seq_len is not None:
+        ms_eff = int(n_mv) if bool(compact_ms) else (2 * int(n_mv))
+        if int(n_cv) * ms_eff > 2400:
+            return 1
     if int(n_cv) >= 40:
         mb_cap = max(1, min(int(cfg.update_micro_batch), int(cfg.update_micro_batch_48)))
     elif int(n_cv) >= 20:
@@ -735,7 +812,7 @@ def should_use_grad_ckpt(
     cfg: M6TrainConfig,
     *,
     seq_len: Optional[int] = None,
-    m6_cfg: Optional[M6Config] = None,
+    m6_cfg: Optional[Union[M6Config, M7DeepConfig]] = None,
 ) -> bool:
     """Enable per-block grad checkpointing on large graphs or when activation memory exceeds `update_mem_budget_units_nogc`."""
     if cfg.grad_ckpt is not None:
@@ -1212,12 +1289,14 @@ def _slew_to_box_v2_y_target(
     *,
     use_nominal_slew: bool = True,
     device: torch.device,
+    linear: float = BOX_V2_LINEAR,
+    cubic: float = BOX_V2_CUBIC,
 ) -> torch.Tensor:
     """Convert canonical/public teacher action(s) in true simulator slew units into `box_v2` `y`-space `[-1, 1]`."""
     delta_box = slew_action_to_box_v2(
         a_slew, obs, use_nominal_slew=use_nominal_slew, device=device, dtype=torch.float32
     ).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
-    return box_v2_to_y(delta_box)
+    return box_v2_to_y(delta_box, linear=linear, cubic=cubic)
 
 
 def _to_cpu_pinned(t: torch.Tensor, pin: bool) -> torch.Tensor:
@@ -1362,7 +1441,12 @@ def run_m6_dev_eval(
     ctl = AIOM6PublicController(ema_policy.eval(), device=dev_str, units="physical")
     report = run_dev_720_diagnostic(
         ctl,
-        controller_meta={"name": m6_model_name(ema_policy.cfg), "class": type(ctl).__name__, "arch": M6_ARCH_VERSION, "privileged": False},
+        controller_meta={
+            "name": _policy_model_name(ema_policy),
+            "class": type(ctl).__name__,
+            "arch": _policy_arch_version(ema_policy),
+            "privileged": False,
+        },
         suites=list(suites), steps=int(steps), n_scale=float(n_scale), device=dev_str, units="physical", calm=False,
     )
     sl, sib, ssf = {}, {}, {}
@@ -1572,6 +1656,7 @@ class _RolloutPolicyStepper:
         self.policy = policy
         self._is_m6_gapless = (
             isinstance(policy, M6Policy)
+            and (not isinstance(policy, M7DeepPolicy))
             and getattr(policy.cfg, "edge_pipe_mode", "gapless") == "gapless"
         )
         self.use_cuda_graph = bool(cuda_graph_rollout) and self._is_m6_gapless
@@ -1798,7 +1883,8 @@ class M6Trainer:
         self.device = _resolve_device(cfg.device)
         self.use_bf16 = bool(cfg.bf16 and self.device.type == "cuda")
         self.ac_type = self.device.type if self.device.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
-        self.m6_cfg = cfg.to_m6_config()
+        self.is_m7_deep: bool = (cfg.arch == "m7_deep")
+        self.m6_cfg: Union[M6Config, M7DeepConfig] = cfg.to_policy_config()
         self.p1_ticket_cfg = cfg.to_phase1_ticket_config()
         self.ticket_sampler = sample_search_ticket if ticket_sampler is None else ticket_sampler
         self.phase2_ticket_sampler = sample_phase2_ticket if phase2_ticket_sampler is None else phase2_ticket_sampler
@@ -1816,7 +1902,11 @@ class M6Trainer:
 
         torch.manual_seed(int(cfg.seed))
         self._rng = random.Random(int(cfg.seed) ^ 0x6001A106)
-        self.policy = M6Policy(self.m6_cfg).to(self.device)
+        self.policy: M6Policy = (
+            M7DeepPolicy(self.m6_cfg).to(self.device)  # type: ignore[arg-type]
+            if self.is_m7_deep
+            else M6Policy(self.m6_cfg).to(self.device)  # type: ignore[arg-type]
+        )
         self.ema_policy = copy.deepcopy(self.policy).to(self.device).eval()
         for p in self.ema_policy.parameters():
             p.requires_grad_(False)
@@ -1828,17 +1918,21 @@ class M6Trainer:
         self._cont_prefetcher: Optional[_ContinuousScalePrefetcher] = None
         self._last_b3_fast_stats: Optional[dict[str, Any]] = None
 
-        self.n_params = int(m6_param_count(self.policy))
-        is_m62 = (
-            self.m6_cfg.obs_version == "clean_v2"
-            or self.m6_cfg.action_space == "box_v2"
-            or self.m6_cfg.edge_gate_mode == "softmax_sink"
-        )
-        self.model_display_name = (
-            f"AIO M.6.2.{int(round(self.n_params / 1e6))}M.ZeroKnob"
-            if is_m62
-            else f"AIO M.6.{int(round(self.n_params / 1e6))}M"
-        )
+        if self.is_m7_deep:
+            self.n_params = int(m7_deep_param_count(self.policy))
+            self.model_display_name = m7_deep_model_name(self.policy)  # type: ignore[arg-type]
+        else:
+            self.n_params = int(m6_param_count(self.policy))
+            is_m62 = (
+                self.m6_cfg.obs_version in CLEAN_OBS_VERSIONS
+                or self.m6_cfg.action_space == "box_v2"
+                or self.m6_cfg.edge_gate_mode == "softmax_sink"
+            )
+            self.model_display_name = (
+                f"AIO M.6.2.{int(round(self.n_params / 1e6))}M.ZeroKnob"
+                if is_m62
+                else f"AIO M.6.{int(round(self.n_params / 1e6))}M"
+            )
         self.phase: Literal["phase1", "phase2"] = "phase2" if cfg.stage == "phase2" else "phase1"
         self.aux_heads: Optional[M6AuxPhysicsHeads] = (
             M6AuxPhysicsHeads(self.m6_cfg.d_ch, self.m6_cfg.d_edge).to(self.device)
@@ -1909,10 +2003,10 @@ class M6Trainer:
                 raw_sd = raw.get("ema_policy_state_dict") or raw.get("policy_state_dict") or raw["state_dict"]
                 sd = {str(k).replace("._orig_mod.", ".").removeprefix("_orig_mod."): v for k, v in raw_sd.items()}
                 init_aux_sd = raw.get("aux_heads_state_dict")
-            allow_zero_init_missing = (
+            allow_zero_init_missing = (not self.is_m7_deep) and (
                 self.m6_cfg.selective_graph
-                or self.m6_cfg.use_latent_coord_v2
-                or (self.m6_cfg.edge_pipe_mode == "bicausal_bridge")
+                or getattr(self.m6_cfg, "use_latent_coord_v2", False)
+                or (getattr(self.m6_cfg, "edge_pipe_mode", "gapless") == "bicausal_bridge")
             )
             if allow_zero_init_missing:
                 incompat = self.policy.load_state_dict(sd, strict=False)
@@ -2121,13 +2215,22 @@ class M6Trainer:
         if self.device.type == "cuda" and torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+    def _box_v2_coeffs(self) -> tuple[float, float]:
+        return (
+            float(getattr(self.m6_cfg, "box_v2_linear", BOX_V2_LINEAR)),
+            float(getattr(self.m6_cfg, "box_v2_cubic", BOX_V2_CUBIC)),
+        )
+
     def _write_config_json(self) -> None:
-        doc = {
-            "trainer": "m6_train", "model_name": self.model_display_name, "params": int(self.n_params),
-            "size": str(self.cfg.size), "seed": int(self.cfg.seed),
+        doc: dict[str, Any] = {
+            "trainer": "m6_train", "arch": str(self.cfg.arch), "model_name": self.model_display_name,
+            "params": int(self.n_params),
+            "size": str(self.cfg.m7_preset if self.is_m7_deep else self.cfg.size), "seed": int(self.cfg.seed),
             "planned_total_steps": int(self.cfg.planned_total_steps), "iters": int(self.cfg.planned_total_steps),
             "m6_cfg": self.m6_cfg.to_dict(), "train_cfg": self.cfg.to_dict(),
         }
+        if self.is_m7_deep:
+            doc["m7_deep_cfg"] = self.m6_cfg.to_dict()
         write_text_atomic(self.out_dir / "config.json", json.dumps(_clean_metric_json(doc), indent=2, allow_nan=False) + "\n")
 
     def _resolve_resume_path(self) -> Optional[Path]:
@@ -2146,26 +2249,27 @@ class M6Trainer:
         save_deploy_checkpoint(self.ema_policy, self.actor_ckpt_path, checkpoint_step=completed_step, meta=meta)
         if not self.best_actor_ckpt_path.is_file():
             save_deploy_checkpoint(self.ema_policy, self.best_actor_ckpt_path, checkpoint_step=completed_step, meta=meta)
-        save_torch_atomic(
-            self.last_ckpt_path,
-            {
-                "step": int(completed_step), "phase": str(self.phase), "m6_cfg": self.m6_cfg.to_dict(),
-                "train_cfg": self.cfg.to_dict(), "policy_state_dict": self.policy.state_dict(),
-                "ema_policy_state_dict": self.ema_policy.state_dict(),
-                "aux_heads_state_dict": (self.aux_heads.state_dict() if self.aux_heads is not None else None),
-                "privileged_rma_align_state_dict": (self.rma_align_head.state_dict() if self.rma_align_head is not None else None),
-                "anchor_policy_state_dict": (self.anchor_policy.state_dict() if self.anchor_policy is not None else None),
-                "privileged_critic_state_dict": (self.priv_critic.state_dict() if self.priv_critic is not None else None),
-                "critic_optimizer_state_dict": (self.critic_optimizer.state_dict() if self.critic_optimizer is not None else None),
-                "optimizer_state_dict": self.optimizer.state_dict(),
-                "best_screen_score": float(self.best_screen_score), "best_screen_step": int(self.best_screen_step),
-                "best_full720_score": float(self.best_full720_score), "best_full720_step": int(self.best_full720_step),
-                "full_eval_done": sorted(int(s) for s in self._full_eval_done),
-                "cum_sim_ticks": int(self.cum_sim_ticks),
-                "elapsed_s": float(self._elapsed_offset_s + (time.perf_counter() - self._t_start)),
-                "torch_rng_state": torch.get_rng_state(), "py_rng_state": self._rng.getstate(),
-            },
-        )
+        last_doc: dict[str, Any] = {
+            "step": int(completed_step), "phase": str(self.phase), "arch": str(self.cfg.arch),
+            "m6_cfg": self.m6_cfg.to_dict(),
+            "train_cfg": self.cfg.to_dict(), "policy_state_dict": self.policy.state_dict(),
+            "ema_policy_state_dict": self.ema_policy.state_dict(),
+            "aux_heads_state_dict": (self.aux_heads.state_dict() if self.aux_heads is not None else None),
+            "privileged_rma_align_state_dict": (self.rma_align_head.state_dict() if self.rma_align_head is not None else None),
+            "anchor_policy_state_dict": (self.anchor_policy.state_dict() if self.anchor_policy is not None else None),
+            "privileged_critic_state_dict": (self.priv_critic.state_dict() if self.priv_critic is not None else None),
+            "critic_optimizer_state_dict": (self.critic_optimizer.state_dict() if self.critic_optimizer is not None else None),
+            "optimizer_state_dict": self.optimizer.state_dict(),
+            "best_screen_score": float(self.best_screen_score), "best_screen_step": int(self.best_screen_step),
+            "best_full720_score": float(self.best_full720_score), "best_full720_step": int(self.best_full720_step),
+            "full_eval_done": sorted(int(s) for s in self._full_eval_done),
+            "cum_sim_ticks": int(self.cum_sim_ticks),
+            "elapsed_s": float(self._elapsed_offset_s + (time.perf_counter() - self._t_start)),
+            "torch_rng_state": torch.get_rng_state(), "py_rng_state": self._rng.getstate(),
+        }
+        if self.is_m7_deep:
+            last_doc["m7_deep_cfg"] = self.m6_cfg.to_dict()
+        save_torch_atomic(self.last_ckpt_path, last_doc)
 
     def load_checkpoint(self, path: Path) -> None:
         ck = torch.load(path, map_location="cpu", weights_only=False)
@@ -2444,7 +2548,7 @@ class M6Trainer:
         wcl_aux = bool(cfg.wired_closed_loop_aux)
         obs_v, act_s = self.m6_cfg.obs_version, self.m6_cfg.action_space
         is_box_v2 = act_s == "box_v2"
-        need_box_tr = is_box_v2 or (obs_v == "clean_v2")
+        need_box_tr = is_box_v2 or (obs_v in CLEAN_OBS_VERSIONS)
         self._pair_fresh_this_step = False
         pair_max_u = min(
             int(cfg.paired_recovery_max_units),
@@ -2805,7 +2909,11 @@ class M6Trainer:
 
             if is_box_v2:
                 assert box_geom_t is not None
-                ora_tick = box_v2_to_y(_slew_to_box_with_geom(a_can_c, box_geom_t).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA))
+                b_lin, b_cub = self._box_v2_coeffs()
+                ora_tick = box_v2_to_y(
+                    _slew_to_box_with_geom(a_can_c, box_geom_t).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA),
+                    linear=b_lin, cubic=b_cub,
+                )
             else:
                 ora_tick = sim_action_to_gauge(a_can_c, gauge_c)
             post_fb.write("oracle_a_can", t_i, ora_tick)
@@ -2818,7 +2926,14 @@ class M6Trainer:
                     a_plan_c[comp.ora_slice] = ora_out.a_ora_plan
                 if is_box_v2:
                     assert box_geom_t is not None
-                    post_fb.write("a_fut", t_i, box_v2_to_y(_slew_to_box_with_geom(a_plan_c, box_geom_t).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)))
+                    b_lin, b_cub = self._box_v2_coeffs()
+                    post_fb.write(
+                        "a_fut", t_i,
+                        box_v2_to_y(
+                            _slew_to_box_with_geom(a_plan_c, box_geom_t).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA),
+                            linear=b_lin, cubic=b_cub,
+                        ),
+                    )
                 else:
                     post_fb.write("a_fut", t_i, sim_action_to_gauge(a_plan_c, gauge_c))
                 priv = extract_privileged_snapshot(batch_c, state_c, prev_yt, k_sim, told_mask=told_c, s_sign=s_sign, device=dev)
@@ -3214,7 +3329,7 @@ class M6Trainer:
 
         obs_v, act_s = self.m6_cfg.obs_version, self.m6_cfg.action_space
         is_box_v2 = act_s == "box_v2"
-        need_box_tr = is_box_v2 or (obs_v == "clean_v2")
+        need_box_tr = is_box_v2 or (obs_v in CLEAN_OBS_VERSIONS)
         obs_tr: Optional[M6ObsTracker] = None
         pol_st: Optional[M6State] = None
         ema_st: Optional[M6State] = None
@@ -3473,7 +3588,13 @@ class M6Trainer:
 
             if is_box_v2:
                 assert box_geom_t is not None
-                ora_l.append(box_v2_to_y(_slew_to_box_with_geom(a_can_3, box_geom_t).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)))
+                b_lin, b_cub = self._box_v2_coeffs()
+                ora_l.append(
+                    box_v2_to_y(
+                        _slew_to_box_with_geom(a_can_3, box_geom_t).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA),
+                        linear=b_lin, cubic=b_cub,
+                    )
+                )
             else:
                 ora_l.append(sim_action_to_gauge(a_can_3, gauge_3))
             auth_l.append(auth_3)
@@ -3484,7 +3605,13 @@ class M6Trainer:
                 a_plan_3[2::3] = a_ora_plan
                 if is_box_v2:
                     assert box_geom_t is not None
-                    fut_l.append(box_v2_to_y(_slew_to_box_with_geom(a_plan_3, box_geom_t).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)))
+                    b_lin, b_cub = self._box_v2_coeffs()
+                    fut_l.append(
+                        box_v2_to_y(
+                            _slew_to_box_with_geom(a_plan_3, box_geom_t).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA),
+                            linear=b_lin, cubic=b_cub,
+                        )
+                    )
                 else:
                     fut_l.append(sim_action_to_gauge(a_plan_3, gauge_3))
                 priv = extract_privileged_snapshot(batch, state, prev_yt, k_sim, told_mask=told_3, s_sign=s_sign, device=dev)
@@ -3897,7 +4024,7 @@ class M6Trainer:
 
         obs_v, act_s = self.m6_cfg.obs_version, self.m6_cfg.action_space
         is_box_v2 = act_s == "box_v2"
-        need_box_tr = is_box_v2 or (obs_v == "clean_v2")
+        need_box_tr = is_box_v2 or (obs_v in CLEAN_OBS_VERSIONS)
         priv_t_obs_v = (
             ("clean_v2" if int(self.phase1_teacher_net.cfg.mf_dim) == 20 else "m2_legacy")
             if (use_priv_t and isinstance(self.phase1_teacher_net, M6PrivTeacher))
@@ -4313,12 +4440,19 @@ class M6Trainer:
                 if need_aux:
                     if is_box_v2:
                         assert box_geom_t is not None
-                        fut_l.append(box_v2_to_y(_slew_to_box_with_geom(a_o_plan, box_geom_t).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)))
+                        b_lin, b_cub = self._box_v2_coeffs()
+                        fut_l.append(
+                            box_v2_to_y(
+                                _slew_to_box_with_geom(a_o_plan, box_geom_t).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA),
+                                linear=b_lin, cubic=b_cub,
+                            )
+                        )
                     else:
                         fut_l.append(sim_action_to_gauge(a_o_plan, gauge))
 
             if is_box_v2:
                 assert box_geom_t is not None
+                b_lin, b_cub = self._box_v2_coeffs()
                 a_o_can_t = a_o_can
                 if use_oracle:
                     if wcl_oracle and has_outer_pi:
@@ -4326,7 +4460,12 @@ class M6Trainer:
                     if need_stu and (not dual):
                         stu_cap_step = is_stu_u[:, None] & (~outer_pi_bm if wcl_oracle else torch.ones((B, M), device=dev, dtype=torch.bool))
                         a_o_can_t = torch.where(stu_cap_step, 0.55 * torch.tanh(a_o_can_t / 0.55), a_o_can_t)
-                ora_l.append(box_v2_to_y(_slew_to_box_with_geom(a_o_can_t, box_geom_t).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)))
+                ora_l.append(
+                    box_v2_to_y(
+                        _slew_to_box_with_geom(a_o_can_t, box_geom_t).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA),
+                        linear=b_lin, cubic=b_cub,
+                    )
+                )
             else:
                 ora_l.append(sim_action_to_gauge(a_o_can, gauge))
             auth_l.append(auth_t); alive_l.append(alive_pre)
@@ -4413,7 +4552,11 @@ class M6Trainer:
                     a_sc = (a_stu * s_sign * mm).clamp(-1.0, 1.0)
                     if is_box_v2:
                         assert box_geom_t is not None
-                        ora_l[-1][stu_idx] = box_v2_to_y(_slew_to_box_with_geom(a_sc, box_geom_t).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA))[stu_idx]
+                        b_lin, b_cub = self._box_v2_coeffs()
+                        ora_l[-1][stu_idx] = box_v2_to_y(
+                            _slew_to_box_with_geom(a_sc, box_geom_t).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA),
+                            linear=b_lin, cubic=b_cub,
+                        )[stu_idx]
                     else:
                         ora_l[-1][stu_idx] = sim_action_to_gauge(a_sc, gauge)[stu_idx]
                     auth_l[-1][stu_idx] = auth_s_stu[stu_idx]
@@ -4615,9 +4758,11 @@ class M6Trainer:
                 mm_dag = mm_ctrl[0::2].index_select(0, dag_u_idx)
                 ora_dag_can = (pub_d_f.reshape(k_dag, t_ctrl, M) * ss_dag * mm_dag).clamp(-1.0, 1.0)
                 if is_box_v2:
+                    b_lin, b_cub = self._box_v2_coeffs()
                     ora_dag_g = _slew_to_box_v2_y_target(
                         ora_dag_can.reshape(k_dag * t_ctrl, M), clip_flat,
                         use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev,
+                        linear=b_lin, cubic=b_cub,
                     ).reshape(k_dag, t_ctrl, M)
                 else:
                     ora_dag_g = sim_action_to_gauge(ora_dag_can, gauge_orig.select_units(dag_u_idx)) if gauge_orig is not None else ora_dag_can
@@ -4692,9 +4837,11 @@ class M6Trainer:
                 ss_m6_stu = torch.stack(seq_buf["s_sign"], dim=1).index_select(0, stu_idx)[:, pre:]
                 ora_stu_can = (pub_s_f.reshape(b_stu, t_ctrl, M) * ss_m6_stu * mm_full.index_select(0, stu_idx)[:, pre:]).clamp(-1.0, 1.0)
                 if is_box_v2:
+                    b_lin, b_cub = self._box_v2_coeffs()
                     ora_stu_g = _slew_to_box_v2_y_target(
                         ora_stu_can.reshape(b_stu * t_ctrl, M), clip_flat,
                         use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev,
+                        linear=b_lin, cubic=b_cub,
                     ).reshape(b_stu, t_ctrl, M)
                 else:
                     ora_stu_g = sim_action_to_gauge(ora_stu_can, gauge.select_units(stu_idx)) if gauge is not None else ora_stu_can
@@ -4906,11 +5053,29 @@ class M6Trainer:
             else:
                 c_eff, m_eff = C, M
             use_gc = should_use_grad_ckpt(c_eff, m_eff, cfg, seq_len=T, m6_cfg=self.m6_cfg)
-            mb = max(1, min(B, resolve_micro_batch(c_eff, cfg, n_mv=m_eff, seq_len=T, m6_cfg=self.m6_cfg, use_grad_ckpt=use_gc)))
+            mb = max(
+                1,
+                min(
+                    B,
+                    resolve_micro_batch(
+                        c_eff, cfg, n_mv=m_eff, seq_len=T, m6_cfg=self.m6_cfg,
+                        use_grad_ckpt=use_gc, compact_ms=batch_compact_ms,
+                    ),
+                ),
+            )
             if is_pair_traj:
                 if mb < 2:
                     use_gc = True
-                    mb = max(2, min(B, resolve_micro_batch(c_eff, cfg, n_mv=m_eff, seq_len=T, m6_cfg=self.m6_cfg, use_grad_ckpt=True)))
+                    mb = max(
+                        2,
+                        min(
+                            B,
+                            resolve_micro_batch(
+                                c_eff, cfg, n_mv=m_eff, seq_len=T, m6_cfg=self.m6_cfg,
+                                use_grad_ckpt=True, compact_ms=batch_compact_ms,
+                            ),
+                        ),
+                    )
                 mb = min(B, max(2, (mb // 2) * 2))
             if is_pair_traj:
                 total_pd_s = traj["pair_diff_mask"].float().sum()
@@ -5203,7 +5368,7 @@ class M6Trainer:
 
         obs_v, act_s = self.m6_cfg.obs_version, self.m6_cfg.action_space
         is_box_v2 = act_s == "box_v2"
-        need_box_tr = is_box_v2 or (obs_v == "clean_v2")
+        need_box_tr = is_box_v2 or (obs_v in CLEAN_OBS_VERSIONS)
         obs_tr: Optional[M6ObsTracker] = None
         pol_st: Optional[M6State] = None
         pre_buf: dict[str, list[torch.Tensor]] = {k: [] for k in _SEQ_KEYS}
@@ -5312,8 +5477,11 @@ class M6Trainer:
                 u_raw = torch.where(stoch_t[:, None], u_raw, mu_t.clamp(-6.0, 6.0))
                 st_l.append(stoch_t)
             if is_box_v2:
+                b_lin, b_cub = self._box_v2_coeffs()
                 y_can = torch.tanh(u_raw) * mm
-                db_pub = (y_to_box_v2(y_can) * s_sign).nan_to_num(0.0, 0.0, 0.0).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
+                db_pub = (
+                    y_to_box_v2(y_can, linear=b_lin, cubic=b_cub) * s_sign
+                ).nan_to_num(0.0, 0.0, 0.0).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
                 a_sim_in = box_v2_to_slew_action(db_pub, obs_t, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev)
                 auth_t, clip_t = compute_public_write_auth_and_clip(obs_t, a_sim_in, device=dev, unbatched=False, use_fp64=fp64)
                 act_m = auth_t & (mm > 0.5) & alive_pre[:, None]
@@ -5357,7 +5525,13 @@ class M6Trainer:
                     _, a_o_pub = compute_public_write_auth_and_clip(obs_t, a_pub_r, device=dev, unbatched=False, use_fp64=fp64)
                     a_o_can = (a_o_pub.masked_fill(outer_pi_bm, 0.0) * s_sign * mm).clamp(-1.0, 1.0)
                 if is_box_v2:
-                    ora_l.append(_slew_to_box_v2_y_target(a_o_can, obs_t, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev))
+                    b_lin, b_cub = self._box_v2_coeffs()
+                    ora_l.append(
+                        _slew_to_box_v2_y_target(
+                            a_o_can, obs_t, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev,
+                            linear=b_lin, cubic=b_cub,
+                        )
+                    )
                 else:
                     ora_l.append(sim_action_to_gauge(a_o_can, gauge_g))
                 bcm_l.append(bc_m_t)
@@ -5696,7 +5870,7 @@ class M6Trainer:
 
         obs_v, act_s = self.m6_cfg.obs_version, self.m6_cfg.action_space
         is_box_v2 = act_s == "box_v2"
-        need_box_tr = is_box_v2 or (obs_v == "clean_v2")
+        need_box_tr = is_box_v2 or (obs_v in CLEAN_OBS_VERSIONS)
         obs_tr: Optional[M6ObsTracker] = None
         pol_st: Optional[M6State] = None
         crit_st: Optional[M6PrivState] = None
@@ -5830,8 +6004,11 @@ class M6Trainer:
                 u_raw = torch.where(stoch_t[:, None], u_raw, mu_t.clamp(-6.0, 6.0))
                 st_l.append(stoch_t)
             if is_box_v2:
+                b_lin, b_cub = self._box_v2_coeffs()
                 y_can = torch.tanh(u_raw) * mm
-                db_pub = (y_to_box_v2(y_can) * s_sign).nan_to_num(0.0, 0.0, 0.0).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
+                db_pub = (
+                    y_to_box_v2(y_can, linear=b_lin, cubic=b_cub) * s_sign
+                ).nan_to_num(0.0, 0.0, 0.0).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
                 a_sim_in = box_v2_to_slew_action(db_pub, obs_t, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev)
                 auth_t, clip_t = compute_public_write_auth_and_clip(obs_t, a_sim_in, device=dev, unbatched=False, use_fp64=fp64)
                 act_m = auth_t & (mm > 0.5) & alive_pre[:, None]

@@ -91,6 +91,13 @@ def resolve_lag_bins(
     for lo, hi in src:
         if lo <= ml:
             out.append((max(1, lo), min(ml, hi)))
+    if out and ml > out[-1][1] and (lag_bins is None or src == DEFAULT_LAG_BINS_M2):
+        cur = out[-1][1] + 1
+        step = 32
+        while cur <= ml:
+            hi_ext = min(ml, cur + step - 1)
+            out.append((cur, hi_ext))
+            cur = hi_ext + 1
     return tuple(out) if out else ((1, 1),)
 
 
