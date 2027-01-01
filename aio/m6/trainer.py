@@ -12,11 +12,12 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
+from contextlib import contextmanager
 import copy
 from dataclasses import asdict, dataclass
 import io, json, math, random, time
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Iterator, Literal, Mapping, Optional, Sequence, Union
 
 import torch
 import torch.nn as nn
@@ -787,11 +788,12 @@ def _m6_unit_mem_cost(
     cfg: M6TrainConfig,
     *,
     m6_cfg: Optional[Union[M6Config, M7DeepConfig]] = None,
+    compact_ms: bool = False,
 ) -> float:
     """Compute per-unit activation memory cost units for `(T, C, M)` scaled to flagship `(1536, 320)`."""
     mc = m6_cfg if m6_cfg is not None else cfg.to_policy_config()
     c, m, t = max(1, int(n_cv)), max(1, int(n_mv)), max(1, int(seq_len))
-    ms_mult = 1 if bool(getattr(mc, "single_slot_mv", False)) else 2
+    ms_mult = 1 if (bool(getattr(mc, "single_slot_mv", False)) or bool(compact_ms)) else 2
     return float(t) * (
         float(c + ms_mult * m) * (float(mc.d_ch) / 1536.0)
         + 0.08 * float(c * ms_mult * m) * (float(mc.d_edge) / 320.0)
@@ -810,7 +812,8 @@ def resolve_micro_batch(
 ) -> int:
     """Shape- and `(T, C, M)` memory-budget-aware micro-batch cap (backwards-compatible when `n_mv`/`seq_len` omitted)."""
     if n_mv is not None and seq_len is not None:
-        ms_eff = int(n_mv) if bool(compact_ms) else (2 * int(n_mv))
+        is_ss = bool(getattr(m6_cfg, "single_slot_mv", False)) if m6_cfg is not None else bool(cfg.single_slot_mv)
+        ms_eff = int(n_mv) if (is_ss or bool(compact_ms)) else (2 * int(n_mv))
         if int(n_cv) * ms_eff > 2400:
             return 1
     if int(n_cv) >= 40:
@@ -825,12 +828,14 @@ def resolve_micro_batch(
     gc = (
         bool(use_grad_ckpt)
         if use_grad_ckpt is not None
-        else should_use_grad_ckpt(n_cv, n_mv, cfg, seq_len=seq_len, m6_cfg=m6_cfg)
+        else should_use_grad_ckpt(
+            n_cv, n_mv, cfg, seq_len=seq_len, m6_cfg=m6_cfg, compact_ms=compact_ms
+        )
     )
     budget = base_budget if gc else float(cfg.update_mem_budget_units_nogc)
     if budget <= 0.0:
         return mb_cap
-    unit_cost = _m6_unit_mem_cost(n_cv, n_mv, seq_len, cfg, m6_cfg=m6_cfg)
+    unit_cost = _m6_unit_mem_cost(n_cv, n_mv, seq_len, cfg, m6_cfg=m6_cfg, compact_ms=compact_ms)
     raw = int(budget // max(unit_cost, 1.0))
     mb_mem = 1 if raw <= 1 else (1 << (raw.bit_length() - 1))
     return max(1, min(mb_cap, mb_mem))
@@ -843,19 +848,20 @@ def should_use_grad_ckpt(
     *,
     seq_len: Optional[int] = None,
     m6_cfg: Optional[Union[M6Config, M7DeepConfig]] = None,
+    compact_ms: bool = False,
 ) -> bool:
     """Enable per-block grad checkpointing on large graphs or when activation memory exceeds `update_mem_budget_units_nogc`."""
     if cfg.grad_ckpt is not None:
         return bool(cfg.grad_ckpt)
     is_ss = bool(getattr(m6_cfg, "single_slot_mv", False)) if m6_cfg is not None else bool(cfg.single_slot_mv)
-    ms_mult = 1 if is_ss else 2
+    ms_mult = 1 if (is_ss or bool(compact_ms)) else 2
     node_over = (int(n_cv) + ms_mult * int(n_mv)) >= int(cfg.grad_ckpt_min_nodes)
     if node_over or seq_len is None:
         return node_over
     budget_nogc = float(cfg.update_mem_budget_units_nogc)
     if budget_nogc <= 0.0:
         return False
-    return _m6_unit_mem_cost(n_cv, n_mv, seq_len, cfg, m6_cfg=m6_cfg) > budget_nogc
+    return _m6_unit_mem_cost(n_cv, n_mv, seq_len, cfg, m6_cfg=m6_cfg, compact_ms=compact_ms) > budget_nogc
 
 
 def build_m6_optimizer(
@@ -1899,6 +1905,34 @@ class _BucketedM2SeqAdapter:
         return unpad_m2_outputs(out, padded.spec)
 
 
+@contextmanager
+def _cuda_tf32_matmul_scope(*, enabled: bool) -> Iterator[None]:
+    """Scope TF32 Tensor Core acceleration strictly to CUDA training updates, restoring prior IEEE FP32 state on exit."""
+    if not enabled:
+        yield
+        return
+    prev_prec = torch.get_float32_matmul_precision() if hasattr(torch, "get_float32_matmul_precision") else None
+    has_cuda_matmul = hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul")
+    prev_cuda_tf32 = bool(torch.backends.cuda.matmul.allow_tf32) if has_cuda_matmul else None
+    has_cudnn = hasattr(torch.backends, "cudnn")
+    prev_cudnn_tf32 = bool(torch.backends.cudnn.allow_tf32) if has_cudnn else None
+    try:
+        if hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision("high")
+        if has_cuda_matmul:
+            torch.backends.cuda.matmul.allow_tf32 = True
+        if has_cudnn:
+            torch.backends.cudnn.allow_tf32 = True
+        yield
+    finally:
+        if prev_prec is not None and hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision(prev_prec)
+        if prev_cuda_tf32 is not None:
+            torch.backends.cuda.matmul.allow_tf32 = prev_cuda_tf32
+        if prev_cudnn_tf32 is not None:
+            torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
+
+
 class M6Trainer:
     """Two-phase AIO M.6 trainer: Phase 1 (Oracle+Aux+Smooth DAgger) -> Phase 2 (Teacher-Free RLOO)."""
 
@@ -2141,12 +2175,16 @@ class M6Trainer:
             return
         eff_dynamic = (not bool(self.cfg.shape_bucketing)) if dynamic is None else bool(dynamic)
         try:
-            self.policy.compile_modules(seq=True, step=True, mode="default", dynamic=eff_dynamic, backend=eff_backend)
+            self.policy.compile_modules(
+                seq=True, step=True, mode="default", dynamic=eff_dynamic, backend=eff_backend, allow_b1=True
+            )
         except Exception:
             self.policy.uncompile_modules()
         if self.aux_heads is not None:
             try:
-                self.aux_heads.compile_modules(mode="default", dynamic=eff_dynamic, backend=eff_backend)
+                self.aux_heads.compile_modules(
+                    mode="default", dynamic=eff_dynamic, backend=eff_backend, allow_b1=True
+                )
             except Exception:
                 self.aux_heads.uncompile_modules()
         if self.phase1_teacher_net is not None and hasattr(self.phase1_teacher_net, "compile_modules"):
@@ -2203,7 +2241,9 @@ class M6Trainer:
                 self.aux_heads = M6AuxPhysicsHeads(self.m6_cfg.d_ch, self.m6_cfg.d_edge).to(self.device)
                 if eff_backend is not None:
                     try:
-                        self.aux_heads.compile_modules(mode="default", dynamic=eff_dynamic, backend=eff_backend)
+                        self.aux_heads.compile_modules(
+                            mode="default", dynamic=eff_dynamic, backend=eff_backend, allow_b1=True
+                        )
                     except Exception:
                         self.aux_heads.uncompile_modules()
         else:
@@ -2222,7 +2262,9 @@ class M6Trainer:
             p.requires_grad_(False)
         if eff_backend is not None:
             try:
-                self.anchor_policy.compile_modules(seq=True, step=False, mode="default", dynamic=eff_dynamic, backend=eff_backend)
+                self.anchor_policy.compile_modules(
+                    seq=True, step=False, mode="default", dynamic=eff_dynamic, backend=eff_backend, allow_b1=True
+                )
             except Exception:
                 self.anchor_policy.uncompile_modules()
         self.optimizer = build_phase2_optimizer(
@@ -5145,6 +5187,10 @@ class M6Trainer:
 
     def phase1_update(self, lr_now: float) -> dict[str, Any]:
         """Run `updates_per_iter` MuonAdamW steps with `forward_seq` from `t=0` (`warmup_len=0` ALWAYS)."""
+        with _cuda_tf32_matmul_scope(enabled=(self.device.type == "cuda")):
+            return self._phase1_update_impl(lr_now)
+
+    def _phase1_update_impl(self, lr_now: float) -> dict[str, Any]:
         cfg, dev = self.cfg, self.device
         use_aux = (self.aux_heads is not None) and (float(cfg.aux_coef) > 0.0)
         use_sel_bce = bool(self.m6_cfg.selective_graph) and (float(cfg.sel_bce_coef) > 0.0)
@@ -5225,7 +5271,9 @@ class M6Trainer:
                 )
             else:
                 c_eff, m_eff = C, M
-            use_gc = should_use_grad_ckpt(c_eff, m_eff, cfg, seq_len=T, m6_cfg=self.m6_cfg)
+            use_gc = should_use_grad_ckpt(
+                c_eff, m_eff, cfg, seq_len=T, m6_cfg=self.m6_cfg, compact_ms=batch_compact_ms
+            )
             mb = max(
                 1,
                 min(
@@ -5848,6 +5896,10 @@ class M6Trainer:
 
     def phase2_update(self, rollout: dict[str, Any], lr_now: float, teacher_w: Optional[float] = None) -> dict[str, Any]:
         """Chunked PPO-clipped update on horizon `k0..k0+H-1` with per-port anchor KL & optional BC anneal."""
+        with _cuda_tf32_matmul_scope(enabled=(self.device.type == "cuda")):
+            return self._phase2_update_impl(rollout, lr_now, teacher_w)
+
+    def _phase2_update_impl(self, rollout: dict[str, Any], lr_now: float, teacher_w: Optional[float] = None) -> dict[str, Any]:
         assert self.anchor_policy is not None and self.aux_heads is None
         cfg, dev = self.cfg, self.device
         for pg in self.optimizer.param_groups:
@@ -5856,8 +5908,6 @@ class M6Trainer:
         t0 = time.perf_counter()
         B_u, G, k0, prefix = int(rollout["B_u"]), int(rollout["G"]), int(rollout["k0"]), rollout["prefix"]
         bg, T, C, M = B_u * G, int(rollout["cv_feat"].shape[1]), int(rollout["cv_feat"].shape[2]), int(rollout["mv_feat"].shape[2])
-        use_gc = should_use_grad_ckpt(C, M, cfg, seq_len=T, m6_cfg=self.m6_cfg)
-        mb = max(1, min(bg, resolve_micro_batch(C, cfg, n_mv=M, seq_len=T, m6_cfg=self.m6_cfg, use_grad_ckpt=use_gc)))
         batch_compact_ms = (
             True
             if bool(self.m6_cfg.single_slot_mv)
@@ -5865,6 +5915,17 @@ class M6Trainer:
         )
         if (not bool(self.m6_cfg.single_slot_mv)) and batch_compact_ms and prefix is not None and k0 > 0 and ("compact_ms" not in rollout):
             batch_compact_ms = _can_use_compact_ms_from_seq(prefix, enabled=True)
+        use_gc = should_use_grad_ckpt(C, M, cfg, seq_len=T, m6_cfg=self.m6_cfg, compact_ms=batch_compact_ms)
+        mb = max(
+            1,
+            min(
+                bg,
+                resolve_micro_batch(
+                    C, cfg, n_mv=M, seq_len=T, m6_cfg=self.m6_cfg,
+                    use_grad_ckpt=use_gc, compact_ms=batch_compact_ms,
+                ),
+            ),
+        )
         tw = float(rollout.get("teacher_w", 0.0)) if teacher_w is None else float(teacher_w)
         use_bc = (tw > 0.0) and ("oracle_a_can" in rollout) and ("bc_mask" in rollout)
         outer_pi_raw = rollout.get("outer_pi_bm")
@@ -6275,6 +6336,10 @@ class M6Trainer:
 
     def phase2_update_aac(self, rollout: dict[str, Any], lr_now: float, p2_idx: int) -> dict[str, Any]:
         """Update Privileged Critic (TD(lambda) SmoothL1 in symlog space) + post-warmup Actor PPO."""
+        with _cuda_tf32_matmul_scope(enabled=(self.device.type == "cuda")):
+            return self._phase2_update_aac_impl(rollout, lr_now, p2_idx)
+
+    def _phase2_update_aac_impl(self, rollout: dict[str, Any], lr_now: float, p2_idx: int) -> dict[str, Any]:
         assert self.anchor_policy is not None
         assert self.priv_critic is not None and self.critic_optimizer is not None
         cfg, dev = self.cfg, self.device
@@ -6282,8 +6347,24 @@ class M6Trainer:
         t0 = time.perf_counter()
         B_u, k0, prefix = int(rollout["B_u"]), int(rollout["k0"]), rollout["prefix"]
         T, C, M = int(rollout["cv_feat"].shape[1]), int(rollout["cv_feat"].shape[2]), int(rollout["mv_feat"].shape[2])
-        use_gc = should_use_grad_ckpt(C, M, cfg, seq_len=T, m6_cfg=self.m6_cfg)
-        mb = max(1, min(B_u, resolve_micro_batch(C, cfg, n_mv=M, seq_len=T, m6_cfg=self.m6_cfg, use_grad_ckpt=use_gc)))
+        batch_compact_ms = (
+            True
+            if bool(self.m6_cfg.single_slot_mv)
+            else _can_use_compact_ms_from_seq(rollout, enabled=bool(cfg.compact_ms))
+        )
+        if (not bool(self.m6_cfg.single_slot_mv)) and batch_compact_ms and prefix is not None and k0 > 0 and ("compact_ms" not in rollout):
+            batch_compact_ms = _can_use_compact_ms_from_seq(prefix, enabled=True)
+        use_gc = should_use_grad_ckpt(C, M, cfg, seq_len=T, m6_cfg=self.m6_cfg, compact_ms=batch_compact_ms)
+        mb = max(
+            1,
+            min(
+                B_u,
+                resolve_micro_batch(
+                    C, cfg, n_mv=M, seq_len=T, m6_cfg=self.m6_cfg,
+                    use_grad_ckpt=use_gc, compact_ms=batch_compact_ms,
+                ),
+            ),
+        )
 
         def _critic_prefix_state() -> Optional[M6PrivState]:
             if prefix is None or k0 <= 0:
@@ -6384,14 +6465,6 @@ class M6Trainer:
         total_vs = valid_step_all.float().sum()
         has_vs = float(total_vs.item()) > 0.5
         vs_denom, am_denom = total_vs.clamp_min(1.0).to(dev), am_all.float().sum().clamp_min(1.0).to(dev)
-
-        batch_compact_ms = (
-            True
-            if bool(self.m6_cfg.single_slot_mv)
-            else _can_use_compact_ms_from_seq(rollout, enabled=bool(cfg.compact_ms))
-        )
-        if (not bool(self.m6_cfg.single_slot_mv)) and batch_compact_ms and prefix is not None and k0 > 0 and ("compact_ms" not in rollout):
-            batch_compact_ms = _can_use_compact_ms_from_seq(prefix, enabled=True)
 
         def _actor_prefix_state(fn: Callable[..., dict[str, Any]]) -> Optional[M6State]:
             if prefix is None or k0 <= 0:
