@@ -428,6 +428,7 @@ def observe(
     mask_readback: bool = False,
     include_wiring_role: bool = False,
     include_cv_limit_semantics: bool = False,
+    include_wp_dir_prior: bool = False,
 ) -> Obs:
     """Construct the semantic public observation `Obs` at decision `k`.
 
@@ -482,6 +483,16 @@ def observe(
         Gates 3 & 7); external auditors evaluating public-only controllers can inspect both metrics
         side by side via `hflash.bench.audit.compute_public_work_order_audit` or
         `RolloutResult.work_order_audit`.
+
+    Write-point direction prior disclosure contract:
+      - Default `include_wp_dir_prior=False`: omits `"mv_wp_dir_known"` and
+        `"mv_wp_dir_provenance"` to preserve 100% bit-exact locked schemas (`OBS_KEYS_V1/V2/V3`
+        and existing frozen WorkOrder `controller_view_id` fingerprints).
+      - Opt-in `include_wp_dir_prior=True`: adds public-MV-ordered `"mv_wp_dir_known"`
+        (`(B, nmv)` float in `{0.0, 1.0}`, `1.0` iff active, not `unpaired`, write-point prior
+        verified, and `abs(gain_sign) > 0.5`) and `"mv_wp_dir_provenance"` (`(B, nmv)` `int64`
+        using `PRIOR_PROV_*` IDs, strictly masking hidden roles via
+        `PRIOR_PROV_CERTIFIED_ROLE_HIDDEN` / `PRIOR_PROV_UNKNOWN` when `expose_role_to_policy=False`).
     """
     profile = get_obs_profile(obs_version)
     c = batch.c
@@ -662,21 +673,31 @@ def observe(
     gain_sign_pub = c["psign"]
     if batch.wiring_spec is not None:
         # Never expose bare-actuator `psign` as a verified write-point direction on uncertified
-        # `outer_pi_sp` / `unknown` write points (preserve `pairing` link provenance with unknown
-        # direction `0.0` unless explicitly certified on `CompiledWiring`; bit-exact for unwired,
-        # `direct_actuator`, and `built_in_sp`).
-        from hflash.wiring import ROLE_OUTER_PI_SP, ROLE_UNKNOWN
+        # `outer_pi_sp`, `unknown`, or explicitly undisclosed write points (preserve `pairing` link
+        # provenance with unknown direction `0.0` unless verified/certified on `CompiledWiring`;
+        # bit-exact for unwired, `direct_actuator`, and `built_in_sp` defaults).
+        from hflash.wiring import ROLE_OUTER_PI_SP
 
         wspec = batch.wiring_spec
         dev_gs = gain_sign_pub.device
         r_id = wspec.role_id.to(dev_gs)
-        is_outer_or_unk = (r_id == ROLE_OUTER_PI_SP) | (r_id == ROLE_UNKNOWN)
+        is_outer = r_id == ROLE_OUTER_PI_SP
         wp_known = wspec.write_point_prior_known.to(dev_gs)
         cert_sgn = wspec.certified_gain_sign.to(device=dev_gs, dtype=gain_sign_pub.dtype)
-        gain_sign_pub = torch.where(
-            is_outer_or_unk,
-            torch.where(wp_known, cert_sgn, 0.0),
+        known_sgn = torch.where(is_outer | (cert_sgn.abs() > 0.5), cert_sgn, gain_sign_pub)
+        gain_sign_pub = torch.where(wp_known, known_sgn, 0.0)
+    mv_wp_dir_known_pub: Optional[torch.Tensor] = None
+    mv_wp_dir_prov_pub: Optional[torch.Tensor] = None
+    if include_wp_dir_prior:
+        from hflash.wiring import policy_visible_wp_dir_disclosure
+
+        mv_wp_dir_known_pub, mv_wp_dir_prov_pub = policy_visible_wp_dir_disclosure(
+            batch,
             gain_sign_pub,
+            unpaired=unpaired,
+            permuted=False,
+            device=state.u.device,
+            dtype=state.u.dtype,
         )
     # Publish literal work-order `state.target` (`cv_target`) alongside `trk`/`cvw`.
     # Resting economic-push rows (`c["rst"] > 0`) are intentionally NOT disclosed here so
@@ -722,6 +743,8 @@ def observe(
         mv_ach_known=mv_ach_known_pub,
         mv_prev_ach_known=mv_prev_ach_known_pub,
         mv_lim_conflict=mv_lim_conflict_pub,
+        mv_wp_dir_known=mv_wp_dir_known_pub,
+        mv_wp_dir_provenance=mv_wp_dir_prov_pub,
     )
     if units == "physical" and apply_phys_map:
         obs = _apply_phys_map_to_obs(obs, batch)
