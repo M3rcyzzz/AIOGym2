@@ -905,7 +905,7 @@ class _M5ControlV1PolicyBridge:
                 st = mv_states_live[mid]
                 lo_v = float(st["low"]) if st["low"] is not None else float(rng[0])
                 hi_v = float(st["high"]) if st["high"] is not None else float(rng[1])
-                base_opt = st["base"]
+                base_opt = st.get("applied_base", st["base"])
                 base_v = float(base_opt) if base_opt is not None else 0.0
                 auth_ok = (
                     (st["reason"] is None)

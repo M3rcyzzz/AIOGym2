@@ -1,5 +1,5 @@
 """Unit & physics regression tests for Hflash unified WritePointPrior certification,
-single-channel incumbent/Hold delegation, and opt-in `pipelined_delta_base` lane-split fix.
+single-channel incumbent/Hold delegation, and unified `ordered_pipelined` last-sent anchoring.
 
 Strictly standalone `hflash` tests (zero `aio` imports).
 """
@@ -26,24 +26,19 @@ from hflash.bench import (
 )
 from hflash.bench.audit import _obs_equal, _scramble_sim_state_tensors
 from hflash.control.baselines import Hold, StaticMPC
-from hflash.control.oracle import compute_batch_sha256, compute_wired_batch_sha256
+from hflash.control.oracle import compute_batch_sha256
 from hflash.core.linear_kernel import CURVE_GAIN_REVERSAL
 from hflash.core.step import observe, reset, step
 from hflash.core.types import ProcessBatch
 from hflash.plants import prior
-from hflash.protocol.obs import OBS_KEYS_V3, resolve_obs_wp_dir_known
+from hflash.protocol.obs import OBS_KEYS, resolve_obs_wp_dir_known
 from hflash.wiring import (
-    PIPELINED_DELTA_BASE_EFFECTIVE,
-    PIPELINED_DELTA_BASE_LAST_SENT_WHEN_PENDING,
     PRIOR_PROV_BARE_ACTUATOR,
     PRIOR_PROV_CERTIFIED_ROLE_HIDDEN,
     PRIOR_PROV_OUTER_PI_CERTIFIED,
     PRIOR_PROV_OUTER_PI_UNVERIFIED,
     PRIOR_PROV_PLANT_NATIVE_SP,
     PRIOR_PROV_UNKNOWN,
-    WIRING_ENV_VERSION_UNWIRED,
-    WIRING_ENV_VERSION_V1,
-    WIRING_ENV_VERSION_V2_PIPELINED_LAST_SENT,
     ChannelWiringSpec,
     CompiledWiring,
     build_non_self_cascade_wiring,
@@ -54,7 +49,6 @@ from hflash.wiring import (
     derive_write_point_prior,
     inspect_batch_write_point_priors,
     observe_wired,
-    wiring_env_version,
 )
 from hflash.work_order import WorkOrderRecipe, clone_paired_work_order, compile_work_order
 
@@ -225,7 +219,7 @@ def test_feed_vs_discharge_counterexample_write_point_sign_ne_pid_action_sign() 
     # level_feed_tank UP (ΔL0 > 0) and level_disch_tank DOWN (ΔL1 < 0)!
     b_wired = compile_wiring_recipe(batch_raw, [[ch_feed, ch_disch]])
     st = reset(b_wired, calm=True)
-    obs0 = observe(b_wired, st, 0, include_wp_dir_prior=True)
+    obs0 = observe(b_wired, st, 0)
     assert obs0["gain_sign"][0].tolist() == [+1.0, -1.0]
     assert obs0["mv_wp_dir_known"][0].tolist() == [1.0, 1.0]
     assert obs0["mv_wp_dir_provenance"][0].tolist() == [
@@ -314,30 +308,24 @@ def test_feed_vs_discharge_counterexample_write_point_sign_ne_pid_action_sign() 
 
 
 # ---------------------------------------------------------------------------
-# 2. Public Disclosure Contract: Legacy Parity, Permutation, Unpaired, Role-Hiding, Gate 3
+# 2. Public Disclosure Contract: First-Class Canonical Obs, Permutation, Unpaired, Role-Hiding, Gate 3
 # ---------------------------------------------------------------------------
-def test_wp_dir_disclosure_legacy_parity_permutation_unpaired_and_role_hiding() -> None:
-    # A. Unwired batch: default include_wp_dir_prior=False keeps exact 34-key OBS_KEYS_V3
+def test_wp_dir_disclosure_first_class_canonical_permutation_unpaired_and_role_hiding() -> None:
+    # A. Unwired batch: default observe() ALWAYS emits canonical 36-key OBS_KEYS including mv_wp_dir_known & mv_wp_dir_provenance
     b_unw = prior.build(2, seed=9201, dims=(12, 5), family="standard_v2", permute_slots=True)
     st_unw = reset(b_unw, calm=True)
-    o_leg = observe(b_unw, st_unw, 0, obs_version="v3")
-    assert set(o_leg.keys()) == set(OBS_KEYS_V3)
-    assert "mv_wp_dir_known" not in o_leg
-    assert "mv_wp_dir_provenance" not in o_leg
-
-    # Opt-in include_wp_dir_prior=True exposes exact aligned mv_wp_dir_known & mv_wp_dir_provenance
-    o_wp = observe(b_unw, st_unw, 0, obs_version="v3", include_wp_dir_prior=True)
+    o_wp = observe(b_unw, st_unw, 0)
+    assert set(o_wp.keys()) == set(OBS_KEYS)
     assert "mv_wp_dir_known" in o_wp and "mv_wp_dir_provenance" in o_wp
     expected_known = (o_wp["gain_sign"].abs() > 0.5) & (o_wp["mv_mask"] > 0.5)
     assert torch.equal(o_wp["mv_wp_dir_known"], expected_known.to(o_wp["mv_pos"].dtype))
-    assert torch.equal(resolve_obs_wp_dir_known(o_leg), o_wp["mv_wp_dir_known"])
     assert torch.equal(resolve_obs_wp_dir_known(o_wp), o_wp["mv_wp_dir_known"])
     # NumPy parity for resolve_obs_wp_dir_known
     o_wp_np = {k: v.detach().cpu().numpy() for k, v in o_wp.items()}
     assert np.array_equal(resolve_obs_wp_dir_known(o_wp_np), o_wp["mv_wp_dir_known"].numpy())
 
     # Unpaired masking strictly zeroes mv_wp_dir_known and sets provenance to PRIOR_PROV_UNKNOWN
-    o_unp = observe(b_unw, st_unw, 0, obs_version="v3", unpaired=True, include_wp_dir_prior=True)
+    o_unp = observe(b_unw, st_unw, 0, unpaired=True)
     assert bool((o_unp["mv_wp_dir_known"] == 0.0).all().item())
     assert bool((o_unp["mv_wp_dir_provenance"] == PRIOR_PROV_UNKNOWN).all().item())
 
@@ -348,7 +336,7 @@ def test_wp_dir_disclosure_legacy_parity_permutation_unpaired_and_role_hiding() 
     pr_rev = inspect_batch_write_point_priors(b_rev, episode=0)[0]
     assert pr_rev[0].write_point_sign == 0.0 and pr_rev[0].certified is False
     assert pr_rev[1].write_point_sign == -1.0 and pr_rev[1].certified is True
-    o_rev = observe(b_rev, reset(b_rev, calm=True), 0, include_wp_dir_prior=True)
+    o_rev = observe(b_rev, reset(b_rev, calm=True), 0)
     assert o_rev["mv_wp_dir_known"][0].tolist() == [0.0, 1.0]
     assert o_rev["mv_wp_dir_provenance"][0].tolist() == [PRIOR_PROV_UNKNOWN, PRIOR_PROV_BARE_ACTUATOR]
 
@@ -387,16 +375,16 @@ def test_wp_dir_disclosure_legacy_parity_permutation_unpaired_and_role_hiding() 
     b_base.mv_perm = torch.tensor([1, 0], dtype=torch.long)
     b_w_hid = compile_wiring_recipe(b_base, [[ch0_hidden_cert, ch1_hidden_uncert]])
     st_wh = reset(b_w_hid, calm=True)
-    o_wh = observe(b_w_hid, st_wh, 0, include_wiring_role=True, include_wp_dir_prior=True)
+    o_wh = observe(b_w_hid, st_wh, 0, include_wiring_role=True)
     # Public slot 0 = canonical MV 1 (uncertified, hidden); public slot 1 = canonical MV 0 (certified, hidden)
     assert o_wh["gain_sign"][0].tolist() == [0.0, 1.0]
     assert o_wh["mv_wp_dir_known"][0].tolist() == [0.0, 1.0]
     assert o_wh["mv_wp_dir_provenance"][0].tolist() == [PRIOR_PROV_UNKNOWN, PRIOR_PROV_CERTIFIED_ROLE_HIDDEN]
 
-    # Gate-3 hidden-state scrambling invariance with include_wp_dir_prior=True
+    # Gate-3 hidden-state scrambling invariance with canonical wp_dir_prior fields
     gen = torch.Generator(device="cpu").manual_seed(9202)
     st_scr, _, _ = _scramble_sim_state_tensors(st_wh, gen, scramble_wiring=True)
-    o_wh_scr = observe(b_w_hid, st_scr, 0, include_wiring_role=True, include_wp_dir_prior=True)
+    o_wh_scr = observe(b_w_hid, st_scr, 0, include_wiring_role=True)
     assert _obs_equal(o_wh, o_wh_scr)
 
     # observe_wired includes mv_wp_dir_known & mv_wp_dir_provenance by default
@@ -421,7 +409,7 @@ def test_wp_dir_disclosure_legacy_parity_permutation_unpaired_and_role_hiding() 
         role="direct_actuator",
     )
     b_undisc = compile_wiring_recipe(_make_cascade_tank_batch(), [[ch_undisclosed, ch_vis]])
-    o_und = observe(b_undisc, reset(b_undisc, calm=True), 0, include_wp_dir_prior=True)
+    o_und = observe(b_undisc, reset(b_undisc, calm=True), 0)
     assert o_und["gain_sign"][0].tolist() == [0.0, -1.0]
     assert o_und["mv_wp_dir_known"][0].tolist() == [0.0, 1.0]
     assert o_und["mv_wp_dir_provenance"][0].tolist() == [PRIOR_PROV_UNKNOWN, PRIOR_PROV_BARE_ACTUATOR]
@@ -433,7 +421,7 @@ def test_wp_dir_disclosure_legacy_parity_permutation_unpaired_and_role_hiding() 
 def test_work_order_certification_modes_voi_pairing_and_pack_sha256_parity(tmp_path: Path) -> None:
     raw = prior.build(6, seed=9301, dims=(12, 5), family="standard_v2", permute_slots=False)
 
-    # A. Default recipe omits opt-in fields in to_dict() for 100% legacy SHA-256 parity
+    # A. Default recipe roundtrips cleanly through to_dict() / from_dict()
     rec_def = WorkOrderRecipe(
         split="dev",
         wiring_modes=("all_sp",),
@@ -446,11 +434,10 @@ def test_work_order_certification_modes_voi_pairing_and_pack_sha256_parity(tmp_p
     )
     d_def = rec_def.to_dict()
     assert "wp_prior_certification" not in d_def
-    assert "pipelined_delta_base" not in d_def
     assert WorkOrderRecipe.from_dict(d_def) == rec_def
 
     wo_unc = compile_work_order(raw, rec_def, seed=9302, calm_reset=True)
-    o_unc = observe(wo_unc.batch, wo_unc.initial_state, 0, include_wp_dir_prior=True)
+    o_unc = observe(wo_unc.batch, wo_unc.initial_state, 0)
     mvm_b = wo_unc.batch.c["mvm"] > 0.5
     assert bool((o_unc["mv_wp_dir_known"][mvm_b] == 0.0).all().item())
     assert bool((o_unc["gain_sign"][mvm_b] == 0.0).all().item())
@@ -471,7 +458,7 @@ def test_work_order_certification_modes_voi_pairing_and_pack_sha256_parity(tmp_p
     assert rec_all.to_dict()["wp_prior_certification"] == "certified_all"
     assert WorkOrderRecipe.from_dict(rec_all.to_dict()) == rec_all
     wo_all = compile_work_order(raw, rec_all, seed=9302, calm_reset=True)
-    o_all = observe(wo_all.batch, wo_all.initial_state, 0, include_wp_dir_prior=True)
+    o_all = observe(wo_all.batch, wo_all.initial_state, 0)
     assert bool((o_all["mv_wp_dir_known"][mvm_b] == 1.0).all().item())
     assert bool((o_all["gain_sign"][mvm_b].abs() == 1.0).all().item())
     assert bool((o_all["mv_wp_dir_provenance"][mvm_b] == PRIOR_PROV_OUTER_PI_CERTIFIED).all().item())
@@ -482,7 +469,7 @@ def test_work_order_certification_modes_voi_pairing_and_pack_sha256_parity(tmp_p
     assert wo_paired_cert.unit_physical_task_ids == wo_unc.unit_physical_task_ids
     assert wo_paired_cert.controller_view_id != wo_unc.controller_view_id
     assert wo_paired_cert.work_order_id != wo_unc.work_order_id
-    o_pc = observe(wo_paired_cert.batch, wo_paired_cert.initial_state, 0, include_wp_dir_prior=True)
+    o_pc = observe(wo_paired_cert.batch, wo_paired_cert.initial_state, 0)
     assert bool((o_pc["mv_wp_dir_known"][mvm_b] == 1.0).all().item())
 
     # D. certified_partial: mix of certified & uncertified channels, strictly rebucketing-invariant!
@@ -499,7 +486,7 @@ def test_work_order_certification_modes_voi_pairing_and_pack_sha256_parity(tmp_p
         wp_prior_certified_prob=0.5,
     )
     wo_part = compile_work_order(raw, rec_part, seed=9305, calm_reset=True)
-    o_part = observe(wo_part.batch, wo_part.initial_state, 0, include_wp_dir_prior=True)
+    o_part = observe(wo_part.batch, wo_part.initial_state, 0)
     n_known = int((o_part["mv_wp_dir_known"][mvm_b] > 0.5).sum().item())
     n_tot = int(mvm_b.sum().item())
     assert 0 < n_known < n_tot, f"Expected partial certification, got {n_known}/{n_tot}"
@@ -507,37 +494,13 @@ def test_work_order_certification_modes_voi_pairing_and_pack_sha256_parity(tmp_p
     sub = wo_part.select_units([4, 1])
     assert sub.unit_controller_view_ids == (wo_part.unit_controller_view_ids[4], wo_part.unit_controller_view_ids[1])
 
-    # E. Pack freeze/thaw roundtrip & legacy pack omission of default pipelined_delta_base_id
-    w_pack_def = wo_unc.batch.wiring_spec.to_pack_dict()
-    assert "pipelined_delta_base_id" not in w_pack_def["tensors"]
-    assert "pipelined_delta_base" not in w_pack_def["meta"]["channel_specs"][0][0]
-    assert "prior_direction_disclosed" not in w_pack_def["meta"]["channel_specs"][0][0]
-
-    wo_pipe_fix = clone_paired_work_order(wo_unc, pipelined_delta_base="last_sent_when_pending", calm_reset=True)
-    assert wiring_env_version(raw) == WIRING_ENV_VERSION_UNWIRED
-    assert wo_unc.env_version == WIRING_ENV_VERSION_V1
-    assert wo_pipe_fix.env_version == WIRING_ENV_VERSION_V2_PIPELINED_LAST_SENT
-    assert wo_pipe_fix.work_order_id != wo_unc.work_order_id
-    assert compute_wired_batch_sha256([wo_pipe_fix.batch]) != compute_wired_batch_sha256([wo_unc.batch])
-    assert compute_batch_sha256([wo_pipe_fix.batch], version="auto") != compute_batch_sha256(
-        [wo_unc.batch], version="auto"
-    )
-    w_pack_fix = wo_pipe_fix.batch.wiring_spec.to_pack_dict()
-    assert "pipelined_delta_base_id" in w_pack_fix["tensors"]
-
-    p_fix = tmp_path / "wired_pipe_fix.npz"
-    freeze_pack([wo_pipe_fix.batch], p_fix, suite_name="pipe-fix-test")
-    thawed, _ = thaw_pack(p_fix)
+    # E. Pack freeze/thaw roundtrip & single complete compute_batch_sha256 parity
+    assert compute_batch_sha256([wo_paired_cert.batch]) != compute_batch_sha256([wo_unc.batch])
+    p_cert = tmp_path / "wired_cert.npz"
+    freeze_pack([wo_paired_cert.batch], p_cert, suite_name="cert-test")
+    thawed, _ = thaw_pack(p_cert)
     assert thawed[0].wiring_spec is not None
-    assert thawed[0].wiring_spec.env_version == WIRING_ENV_VERSION_V2_PIPELINED_LAST_SENT
-    assert torch.equal(
-        thawed[0].wiring_spec.pipelined_delta_base_id,
-        wo_pipe_fix.batch.wiring_spec.pipelined_delta_base_id,
-    )
-    assert compute_wired_batch_sha256([thawed[0]]) == compute_wired_batch_sha256([wo_pipe_fix.batch])
-    assert compute_batch_sha256([thawed[0]], version="auto") == compute_batch_sha256(
-        [wo_pipe_fix.batch], version="auto"
-    )
+    assert compute_batch_sha256([thawed[0]]) == compute_batch_sha256([wo_paired_cert.batch])
 
 
 # ---------------------------------------------------------------------------
@@ -596,7 +559,7 @@ def test_single_channel_delegation_and_takeover_coverage_contract() -> None:
 
     # 1. Default Hold delegation on unknown-direction channels via evaluate_with_delegation
     primary = _ConstDeltaPublicController(0.30)
-    res, summary = evaluate_with_delegation(b_cat, primary, steps=16, calm=True, include_wp_dir_prior=True)
+    res, summary = evaluate_with_delegation(b_cat, primary, steps=16, calm=True)
     assert res.delegation_audit == summary
     assert summary["n_units"] == 3
     assert summary["unit_takeover_status"] == ["full", "partial", "zero"]
@@ -685,13 +648,13 @@ def test_single_channel_delegation_and_takeover_coverage_contract() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. Opt-In `pipelined_delta_base="last_sent_when_pending"` Eliminates ordD1 Ping-Pong
+# 5. Unified `ordered_pipelined` Last-Sent Anchoring Eliminates ordD1 Ping-Pong
 # ---------------------------------------------------------------------------
-def test_pipelined_delta_base_eliminates_ordD1_lane_split_with_zero_legacy_and_hold_diff() -> None:
+def test_unified_ordered_pipelined_eliminates_ordD1_lane_split() -> None:
     torch.set_num_threads(1)
     p = prior.build(2, seed=9501, dims=(12, 5), family="standard_v2", permute_slots=True)
 
-    def _make_batch(pdb: str, policy: str, period: int, delay: int) -> ProcessBatch:
+    def _make_batch(policy: str, period: int, delay: int) -> ProcessBatch:
         rec = WorkOrderRecipe(
             split="dev",
             wiring_modes=("all_direct",),
@@ -699,7 +662,6 @@ def test_pipelined_delta_base_eliminates_ordD1_lane_split_with_zero_legacy_and_h
             delay_ticks_choices=(delay,),
             in_flight_policies=(policy,),  # type: ignore[arg-type]
             zero_delta_policy="no_send",
-            pipelined_delta_base=pdb,  # type: ignore[arg-type]
             readback_modes=("normal",),
             plan_steps=40,
             fixed_nseg=max(1, int(p.nseg)),
@@ -707,57 +669,41 @@ def test_pipelined_delta_base_eliminates_ordD1_lane_split_with_zero_legacy_and_h
         return compile_work_order(p, rec, seed=9502, calm_reset=True).batch
 
     # A. ordD1 (period=1, delay=1, ordered_pipelined, no_send):
-    # Alternating +0.75, -0.75, +0.75, -0.75 splits into diverging even/odd integrators under "effective",
-    # while "last_sent_when_pending" bounds EVERY consecutive jump <= 0.75 * wp_slew!
-    b_eff = _make_batch("effective", "ordered_pipelined", 1, 1)
-    b_fix = _make_batch("last_sent_when_pending", "ordered_pipelined", 1, 1)
+    # Alternating +0.75, -0.75, +0.75, -0.75 chains cleanly on last_sent_target whenever pending > 0,
+    # bounding EVERY consecutive write-point settlement jump <= 0.75 * wp_slew (zero even/odd lane split!).
+    b_ord = _make_batch("ordered_pipelined", 1, 1)
+    st = reset(b_ord, calm=True, cold_start_prev_u="current")
+    peak_ratio = 0.0
+    total_wp_tv = 0.0
+    for k in range(20):
+        o = observe(b_ord, st, k, units="physical")
+        wp_slew = o["mv_write_point_slew"][0, 3].item()
+        if wp_slew > 1e-12:
+            dw = abs(float(o["mv_write_point_pos"][0, 3].item()) - float(o["mv_write_point_prev_pos"][0, 3].item()))
+            peak_ratio = max(peak_ratio, dw / wp_slew)
+            total_wp_tv += dw / wp_slew
+        a = torch.zeros_like(o["mv_write_point_pos"])
+        if k < 16:
+            a[0, 3] = 0.75 if (k % 2 == 0) else -0.75
+        st, _ = step(b_ord, st, a, k, calm=True)
 
-    def _measure_pingpong(b_cur: ProcessBatch) -> tuple[float, float]:
-        st = reset(b_cur, calm=True, cold_start_prev_u="current")
-        peak_ratio = 0.0
-        total_wp_tv = 0.0
-        for k in range(20):
-            o = observe(b_cur, st, k, units="physical", obs_version="v3")
-            wp_slew = o["mv_write_point_slew"][0, 3].item()
-            if wp_slew > 1e-12:
-                dw = abs(float(o["mv_write_point_pos"][0, 3].item()) - float(o["mv_write_point_prev_pos"][0, 3].item()))
-                peak_ratio = max(peak_ratio, dw / wp_slew)
-                total_wp_tv += dw / wp_slew
-            a = torch.zeros_like(o["mv_write_point_pos"])
-            if k < 16:
-                a[0, 3] = 0.75 if (k % 2 == 0) else -0.75
-            st, _ = step(b_cur, st, a, k, calm=True)
-        return peak_ratio, total_wp_tv
+    assert peak_ratio <= 0.75 + 1e-4, f"Expected <= 0.75x slew under unified ordered_pipelined, got {peak_ratio}"
+    assert total_wp_tv <= 16.0 * 0.75 + 1e-3
 
-    peak_eff, tv_eff = _measure_pingpong(b_eff)
-    peak_fix, tv_fix = _measure_pingpong(b_fix)
-    assert peak_eff > 4.0, f"Expected unbounded lane-split divergence under legacy 'effective', got {peak_eff}"
-    assert peak_fix <= 0.75 + 1e-4, f"Expected <= 0.75x slew under 'last_sent_when_pending', got {peak_fix}"
-    assert tv_fix < tv_eff * 0.25
-
-    # B. Bit-exact 0.000000 diff on Hold even on ordD1!
-    res_h_eff = PublicRunner(calm=True).run(b_eff, Hold(), steps=24)
-    res_h_fix = PublicRunner(calm=True).run(b_fix, Hold(), steps=24)
-    assert torch.equal(res_h_eff.unit_losses, res_h_fix.unit_losses)
-    assert torch.equal(res_h_eff.final_state.u, res_h_fix.final_state.u)
-    assert torch.equal(res_h_eff.final_state.yt, res_h_fix.final_state.yt)
-
-    # C. Bit-exact 0.000000 diff on ALL non-ordD1 regimes for active controllers!
+    # B. Deterministic clean rollout on Hold and all other in-flight regimes
+    res_h = PublicRunner(calm=True).run(b_ord, Hold(), steps=24)
+    assert torch.isfinite(res_h.unit_losses).all()
     for policy, period, delay in (
         ("ordered_pipelined", 1, 0),
         ("single_in_flight", 1, 1),
         ("unconfirmed", 1, 1),
         ("ordered_pipelined", 2, 1),
     ):
-        b1 = _make_batch("effective", policy, period, delay)
-        b2 = _make_batch("last_sent_when_pending", policy, period, delay)
-        ctl1 = _ConstDeltaPublicController(0.35)
-        ctl2 = _ConstDeltaPublicController(0.35)
-        r1 = PublicRunner(calm=True).run(b1, ctl1, steps=24)
-        r2 = PublicRunner(calm=True).run(b2, ctl2, steps=24)
-        assert torch.equal(r1.unit_losses, r2.unit_losses), f"Mismatch on {(policy, period, delay)}"
-        assert torch.equal(r1.final_state.u, r2.final_state.u)
-        assert torch.equal(r1.final_state.yt, r2.final_state.yt)
+        b_reg = _make_batch(policy, period, delay)
+        r1 = PublicRunner(calm=True).run(b_reg, _ConstDeltaPublicController(0.35), steps=24)
+        r2 = PublicRunner(calm=True).run(b_reg, _ConstDeltaPublicController(0.35), steps=24)
+        assert torch.equal(r1.unit_losses, r2.unit_losses), f"Non-deterministic rollout on {(policy, period, delay)}"
+        assert torch.isfinite(r1.unit_losses).all()
 
 
 # ---------------------------------------------------------------------------
@@ -771,7 +717,6 @@ def test_zero_host_sync_on_wp_dir_obs_pipelined_step_and_delegation_update(monke
         period_ticks_choices=(1,),
         delay_ticks_choices=(1,),
         in_flight_policies=("ordered_pipelined",),
-        pipelined_delta_base="last_sent_when_pending",
         wp_prior_certification="certified_all",
         readback_modes=("normal",),
         plan_steps=16,
@@ -791,7 +736,7 @@ def test_zero_host_sync_on_wp_dir_obs_pipelined_step_and_delegation_update(monke
     monkeypatch.setattr(torch.Tensor, "nonzero", _forbid)
 
     for k in range(6):
-        o = observe(b, st, k, obs_version="v3", include_wiring_role=True, include_wp_dir_prior=True)
+        o = observe(b, st, k, include_wiring_role=True)
         known = resolve_obs_wp_dir_known(o) > 0.5
         acc.update(
             known,
@@ -1024,7 +969,7 @@ def test_coupled_multi_inner_loop_sign_reversal_singular_matrix_and_psign_zero_g
     assert w_zps[0][0].prior_direction_certified is False
     assert w_zps[0][0].certified_gain_sign is None
     b_zps_w = compile_wiring_recipe(b_zero_ps, w_zps)
-    o_zps = observe(b_zps_w, reset(b_zps_w, calm=True), 0, include_wp_dir_prior=True)
+    o_zps = observe(b_zps_w, reset(b_zps_w, calm=True), 0)
     assert float(o_zps["mv_wp_dir_known"][0, 0].item()) == 0.0
     assert float(o_zps["gain_sign"][0, 0].item()) == 0.0
 
@@ -1038,7 +983,7 @@ def test_coupled_multi_inner_loop_sign_reversal_singular_matrix_and_psign_zero_g
     assert float(w_casc.certified_gain_sign[0, 0].item()) == 1.0
     assert float(w_casc.certified_gain_sign[0, 1].item()) == -1.0
     b_casc = b_tank.with_wiring(w_casc)
-    o_casc = observe(b_casc, reset(b_casc, calm=True), 0, include_wp_dir_prior=True)
+    o_casc = observe(b_casc, reset(b_casc, calm=True), 0)
     assert float(o_casc["gain_sign"][0, 0].item()) == 1.0
     assert float(o_casc["gain_sign"][0, 1].item()) == -1.0
     assert float(o_casc["mv_wp_dir_known"][0, 0].item()) == 1.0

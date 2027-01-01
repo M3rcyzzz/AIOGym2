@@ -375,7 +375,7 @@ def test_802_exact_repro_cold_start_quantize_true_and_legacy_default() -> None:
         )
         reads, valid = [], []
         for k in range(4):
-            o = observe(b, st, k, units="physical", obs_version="v3")
+            o = observe(b, st, k, units="physical")
             reads.append(o["cv_value"])
             valid.append(
                 (o["cv_known"] > 0)

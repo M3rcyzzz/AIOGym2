@@ -369,8 +369,8 @@ def _run_writable_and_fault_audit(
 
         if has_any_faults and batch_clean is not None and st_c is not None:
             st_c_next, _ = step(batch_clean, st_c, a_probe, k, guard_mode=guard_mode, calm=False, unpermute=False)
-            obs_f = observe(batch, st_f_next, k + 1, obs_version="v3")
-            obs_c = observe(batch_clean, st_c_next, k + 1, obs_version="v3")
+            obs_f = observe(batch, st_f_next, k + 1)
+            obs_c = observe(batch_clean, st_c_next, k + 1)
             cm = (obs_c["cv_mask"] > 0.5).to(dev)
             known_diff = (((obs_f["cv_known"] - obs_c["cv_known"]).abs() > 0.5) & cm).any(dim=-1)
             cv_diff = (((obs_f["cv_value"] - obs_c["cv_value"]).abs() * cm.to(obs_f["cv_value"].dtype)).amax(dim=-1)) > 1e-4
@@ -1429,7 +1429,7 @@ def run_parallel_fast_slow_transport_delay_case(
         raise ValueError(f"Invalid excitation_offset={excitation_offset} for handover_tick={ho}")
 
     def _pack_public_obs(b: ProcessBatch, st: SimState, k_tick: int) -> torch.Tensor:
-        o = observe(b, st, k_tick, obs_version="v3")
+        o = observe(b, st, k_tick)
         return torch.cat((o["cv_value"], o["cv_target"], o["mv_pos"], o["mv_achieved"]), dim=-1)  # (B, 8)
 
     hist_a_list: list[torch.Tensor] = [_pack_public_obs(batch_a, st_a, 0)]

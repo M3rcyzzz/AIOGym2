@@ -36,8 +36,7 @@ from aio.m4.dev_diag_720 import (
 from hflash.control.baselines import StaticMPC
 from hflash.control.dmc import effective_unit_horizons
 from hflash.control.oracle import (
-    BATCH_DIGEST_V2,
-    BATCH_DIGEST_V3,
+    BATCH_DIGEST,
     compute_batch_sha256,
 )
 from hflash.core.step import observe, reset
@@ -133,16 +132,16 @@ def test_train_status_stdlib_scorer_rejects_partial_suites_arms_counts_and_diges
     refs = load_dev_bench_refs()
     full_payload = _build_omniplan_unit_payload(refs, "full_720", include_sha=True)
     expected_full = float(refs["modes"]["full_720"]["summary"]["omniplan_score"])
-    assert expected_full == pytest.approx(53.01, abs=1e-6)
+    assert expected_full == pytest.approx(52.26, abs=1e-6)
 
-    # Full payload (with matching batch_sha256) scores exact 53.01
-    assert ts._score_unit_losses_payload_stdlib(full_payload, mode="full_720", refs=refs) == pytest.approx(53.01, abs=1e-6)
+    # Full payload (with matching batch_sha256) scores exact 52.26
+    assert ts._score_unit_losses_payload_stdlib(full_payload, mode="full_720", refs=refs) == pytest.approx(52.26, abs=1e-6)
 
-    # Dropping raw-only dev-mech-train6 on full_720 still contains every expected normalizable suite -> exact 53.01
+    # Dropping raw-only dev-mech-train6 on full_720 still contains every expected normalizable suite -> exact 52.26
     norm_only_payload = copy.deepcopy(full_payload)
     norm_only_payload["suites"].pop("dev-mech-train6")
     norm_only_payload["batch_sha256"].pop("dev-mech-train6")
-    assert ts._score_unit_losses_payload_stdlib(norm_only_payload, mode="full_720", refs=refs) == pytest.approx(53.01, abs=1e-6)
+    assert ts._score_unit_losses_payload_stdlib(norm_only_payload, mode="full_720", refs=refs) == pytest.approx(52.26, abs=1e-6)
 
     # #8272942340 counterexample 1: dropping normalizable `dev-fault-12x5` previously returned 57.04 -> MUST be None!
     no_fault = copy.deepcopy(full_payload)
@@ -179,7 +178,7 @@ def test_train_status_stdlib_scorer_rejects_partial_suites_arms_counts_and_diges
 
     # Full report digest mismatch via _extract_unit_losses_payload + _score_dev_report_per_unit_stdlib -> None!
     full_rep = _build_fake_dev_report_from_refs(refs, "full_720", include_sha=True)
-    assert ts._score_dev_report_per_unit_stdlib(full_rep, refs=refs) == pytest.approx(53.01, abs=1e-6)
+    assert ts._score_dev_report_per_unit_stdlib(full_rep, refs=refs) == pytest.approx(52.26, abs=1e-6)
     bad_rep_sha = copy.deepcopy(full_rep)
     bad_rep_sha["suites"]["dev-linear-12x5"]["batch_sha256"] = "f" * 64
     assert ts._score_dev_report_per_unit_stdlib(bad_rep_sha, refs=refs) is None
@@ -244,7 +243,7 @@ def test_train_status_extract_metrics_and_curves_reject_partial_stale_scalars(tm
             },
         ],
     )
-    assert m_preserve_prev["bench_score"] == pytest.approx(53.01, abs=1e-2)
+    assert m_preserve_prev["bench_score"] == pytest.approx(52.26, abs=1e-2)
     assert m_preserve_prev["dev_eval_step"] == 50
 
     # 3. Record carrying explicit complete_suite_set=False or non-empty batch_sha256_mismatches is rejected
@@ -268,7 +267,7 @@ def test_train_status_extract_metrics_and_curves_reject_partial_stale_scalars(tm
     rd = tmp_path / "m6_partial_guard_test"
     rd.mkdir()
     (rd / "eval_history.jsonl").write_text(
-        json.dumps({"step": 50, "mode": "full_720", "steps": 720, "n_scale": 1.0, "bench_score": 53.01, "safe_pct": 97.62, "unit_scored_losses": full_payload}) + "\n"
+        json.dumps({"step": 50, "mode": "full_720", "steps": 720, "n_scale": 1.0, "bench_score": 52.26, "safe_pct": 97.62, "unit_scored_losses": full_payload}) + "\n"
         + json.dumps({"step": 100, "mode": "full_720", "steps": 720, "n_scale": 1.0, "bench_score": 83.29, "safe_pct": 100.0}) + "\n",
         encoding="utf-8",
     )
@@ -277,11 +276,11 @@ def test_train_status_extract_metrics_and_curves_reject_partial_stale_scalars(tm
         encoding="utf-8",
     )
     curve, inv_keys = ts._read_m5_eval_bundle(rd)
-    assert [(p["step"], p["bench_score"]) for p in curve] == [(50, 53.01), (100, None)]
+    assert [(p["step"], p["bench_score"]) for p in curve] == [(50, 52.26), (100, None)]
     assert ("full_720", 100) in inv_keys
     ev_rows = ts._read_eval_rows(rd)
     dev_m = ts._extract_dev_eval_metrics([], eval_rows=ev_rows, eval_curve=curve, invalidated_keys=inv_keys)
-    assert dev_m["bench_score"] == pytest.approx(53.01, abs=1e-2)
+    assert dev_m["bench_score"] == pytest.approx(52.26, abs=1e-2)
     assert dev_m["dev_eval_step"] == 50
 
 
@@ -293,9 +292,9 @@ def test_score_dev_report_0_100_completeness_and_digest_guard() -> None:
     refs = load_dev_bench_refs()
     full_rep = _build_fake_dev_report_from_refs(refs, "full_720", include_sha=True)
 
-    # Full valid report -> exact 53.01, complete_suite_set=True, no missing suites/arms/mismatches
+    # Full valid report -> exact 52.26, complete_suite_set=True, no missing suites/arms/mismatches
     sc_full = score_dev_report_0_100(full_rep, refs=refs)
-    assert sc_full["bench_score"] == pytest.approx(53.01, abs=0.01)
+    assert sc_full["bench_score"] == pytest.approx(52.26, abs=0.01)
     assert sc_full["complete_suite_set"] is True
     assert sc_full["missing_normalizable_suites"] == []
     assert sc_full["missing_normalizable_arms"] == {}
@@ -359,9 +358,9 @@ def test_build_dev_bench_refs_stamps_wiring_complete_digest_and_per_unit_mpc() -
     b_unwired = build_dev_diag_batch("dev-linear-12x5", n_scale=0.5, steps=384, device="cpu").select_units([0, 1])
     b_wired = build_dev_diag_batch("dev-wired-normal-12x5", n_scale=1.0, steps=720, device="cpu").select_units([11, 6])
 
-    for sname, batch, exp_digest in (
-        ("dev-linear-12x5", b_unwired, BATCH_DIGEST_V2),
-        ("dev-wired-normal-12x5", b_wired, BATCH_DIGEST_V3),
+    for sname, batch in (
+        ("dev-linear-12x5", b_unwired),
+        ("dev-wired-normal-12x5", b_wired),
     ):
         ckey = f"test_w6_{sname}"
         ref_builder._SHARED_CTX[ckey] = dict(batch=batch, unpaired=False)
@@ -377,8 +376,8 @@ def test_build_dev_bench_refs_stamps_wiring_complete_digest_and_per_unit_mpc() -
                 cands=["hold", "static_mpc"],
                 results=results,
             )
-            assert entry["batch_digest"] == exp_digest
-            assert entry["batch_sha256"] == compute_batch_sha256([batch], version="auto")
+            assert entry["batch_digest"] == BATCH_DIGEST
+            assert entry["batch_sha256"] == compute_batch_sha256([batch])
             assert entry["static_mpc_horizon_mode"] == "per_unit"
             assert entry["static_mpc_batch_mode"] == "per_unit_select"
             assert entry["static_mpc_horizon"] == effective_unit_horizons(batch, 60)

@@ -103,6 +103,7 @@ from aio.frozen_eval import (
     OFFICIAL_FROZEN_EVAL_MANIFEST_VERSION,
     OFFICIAL_FROZEN_EVAL_MANIFESTS,
     load_eval_track_detailed,
+    preflight_bench_suites,
     summarize_bench_eval,
     summarize_raw_track_result,
     verify_frozen_eval_manifest,
@@ -154,7 +155,7 @@ STATIC_MPC_BENCH_V2_PAIRED_8: float = 68.56
 
 LOCKED_REFERENCE_SHA256: dict[str, str] = {
     "aio/bench_v2_refs.json": "65a45666d7a02fe5a27c1b32403a8782afa5b074dff968549874a85bebbab596",
-    "aio/m4/dev_bench_refs.json": "888f95962c6bf95beef68bad0e55eada4e45e1cb444c6d8ce528b1a82f9b4245",
+    "aio/m4/dev_bench_refs.json": "260a42c290da08c8af7f59d7d33ef4be18d7768b3774e7a9a60615f896c888e5",
 }
 
 ALLOWED_PICKLE_GLOBALS: frozenset[tuple[str, str]] = frozenset(
@@ -1775,6 +1776,54 @@ def run_gate4_official_bench_v2(
     model_name = str(controller_meta.get("name", "candidate"))
     violations: list[str] = []
 
+    archived_v1_preflight: Optional[dict[str, Any]] = None
+    if v1_refs_dir is not None:
+        v1_dir_res = Path(v1_refs_dir).expanduser().resolve()
+        pf_v1 = preflight_bench_suites(
+            v1_dir_res,
+            [(n, *_FROZEN_V1_DEFAULTS[n]) for n in CANONICAL_8_TRACK_NAMES],
+            steps=720,
+            verbose=False,
+        )
+        pf_tracks = pf_v1.get("tracks") or {}
+        runnable_tracks = [n for n in CANONICAL_8_TRACK_NAMES if bool((pf_tracks.get(n) or {}).get("runnable"))]
+        missing_or_superseded = {
+            n: str((pf_tracks.get(n) or {}).get("reason") or "unreadable")
+            for n in CANONICAL_8_TRACK_NAMES
+            if not bool((pf_tracks.get(n) or {}).get("runnable"))
+        }
+        archived_v1_preflight = {
+            "refs_dir": str(v1_dir_res),
+            "runnable_count": len(runnable_tracks),
+            "total_count": len(CANONICAL_8_TRACK_NAMES),
+            "runnable_tracks": runnable_tracks,
+            "missing_or_superseded_tracks": missing_or_superseded,
+        }
+        if missing_or_superseded:
+            omni_ref_comp = refs_doc.get("composite_11_track") or {}
+            return {
+                "gate": "gate4_official_bench_v2",
+                "status": "INCOMPLETE",
+                "opted_in": True,
+                "passed": False,
+                "complete_11_tracks": False,
+                "archived_v1_preflight": archived_v1_preflight,
+                "composite_11_track": None,
+                "baselines": {
+                    "omniplan_overall_11": float(omni_ref_comp.get("v2_overall_11_mean", OMNIPLAN_BENCH_V2_OVERALL_11)),
+                    "omniplan_safe_pct": float(omni_ref_comp.get("mean_safe_pct", OMNIPLAN_BENCH_V2_SAFE_PCT)),
+                    "omniplan_paired_8": float(omni_ref_comp.get("aio_on_mpc_comparable_mean", OMNIPLAN_BENCH_V2_PAIRED_8)),
+                    "static_mpc_paired_8": float(omni_ref_comp.get("mpc_comparable_mean", STATIC_MPC_BENCH_V2_PAIRED_8)),
+                },
+                "deltas": {"vs_omniplan_overall_11": None, "vs_static_mpc_paired_8": None},
+                "vs_omniplan_v2_tracks": {},
+                "score_vs_j_divergent_tracks": [],
+                "v1_manifest_verification": None,
+                "mech_heldout_footnote": None,
+                "violations": ["archived_v1_packs_unreadable_or_superseded"],
+                "elapsed_s": round(time.perf_counter() - t0, 3),
+            }
+
     v2_report = run_bench_v2(
         ctl=ctl,
         mode="public",
@@ -1921,6 +1970,7 @@ def run_gate4_official_bench_v2(
         "opted_in": True,
         "passed": bool(complete_11),
         "complete_11_tracks": bool(complete_11),
+        "archived_v1_preflight": archived_v1_preflight,
         "composite_11_track": composite,
         "baselines": {
             "omniplan_overall_11": omni_overall,

@@ -7,7 +7,7 @@ checkpoints via `--eval-only`) through the SINGLE canonical DEV evaluator (`run_
 + `score_dev_report_0_100`) and ONE canonical refs JSON (`--refs-json`, default
 `aio/m4/dev_bench_refs.json`), plus clean per-condition wired delegation & direction-disclosure
 metrics (`takeover_mv_coverage_pct`, `issuable_opportunity_coverage_pct`, `whole_plant_cost`)
-using `hflash.wiring.certify_write_point_prior` and `hflash.wiring.wiring_env_version`.
+using `hflash.wiring.certify_write_point_prior` and single complete `compute_batch_sha256`.
 
 Examples:
   # Same-wall-clock 20-min Phase 2 CRN-RLOO v2 head-to-head on CUDA:
@@ -63,10 +63,10 @@ from aio.m6.rloo_v2_trainer import RLOOV2TrainConfig, RLOOV2Trainer
 from aio.m6.trainer import M6TrainConfig, M6Trainer, phase1_lr_at, phase1_student_prob
 from aio.m7.deep_policy import M7_DEEP_SIZES
 import hflash
-from hflash.control.oracle import batch_digest_version, compute_batch_sha256
+from hflash.control.oracle import BATCH_DIGEST, compute_batch_sha256
 from hflash.core.types import ProcessBatch
-from hflash.protocol.obs import DEFAULT_OBS_VERSION
-from hflash.wiring import certify_write_point_prior, wiring_env_version
+from hflash.protocol.obs import OBS_KEYS
+from hflash.wiring import certify_write_point_prior
 
 SCHEMA_VERSION: str = "aio-single-slot-wallclock-bench/2.0"
 WIRED_CONDITION_SUITES: tuple[str, ...] = ("dev-wired-normal-12x5", "dev-fault-12x5")
@@ -133,11 +133,10 @@ def _match_canonical_ref_by_sha(
     *,
     steps: int,
     n_scale: float,
-    batch_sha256_auto: str,
+    batch_sha256: str,
     n_units: int,
-    env_version: str,
 ) -> Optional[dict[str, Any]]:
-    """Match a condition batch strictly by exact `batch_sha256_auto` & unit count in `--refs-json`."""
+    """Match a condition batch strictly by exact `batch_sha256` & unit count in `--refs-json`."""
     if not isinstance(refs_doc, Mapping):
         return None
     maps: list[Mapping[str, Any]] = []
@@ -153,11 +152,9 @@ def _match_canonical_ref_by_sha(
         for sref in smap.values():
             if not isinstance(sref, Mapping):
                 continue
-            if sref.get("batch_sha256_auto") != batch_sha256_auto:
+            if sref.get("batch_sha256") != batch_sha256:
                 continue
             if sref.get("steps") is not None and int(sref["steps"]) != int(steps):
-                continue
-            if sref.get("env_version") is not None and str(sref["env_version"]) != str(env_version):
                 continue
             if not bool(sref.get("normalizable", True)):
                 continue
@@ -239,9 +236,8 @@ def evaluate_arm(
             "status": (bench.get("suite_bench_status") or {}).get(sname, "unreferenced"),
             "safe_pct": round(sf, 2) if sf is not None else None,
             "whole_plant_cost": round(mj, 4) if mj is not None else None,
-            "batch_sha256_auto": compute_batch_sha256([b_tmp], version="auto"),
-            "batch_digest_version": batch_digest_version([b_tmp], version="auto"),
-            "env_version": wiring_env_version(b_tmp),
+            "batch_sha256": compute_batch_sha256([b_tmp]),
+            "batch_digest": BATCH_DIGEST,
         }
 
     # Clean per-condition wired slices (NO ad-hoc anchor recomputation!)
@@ -262,11 +258,10 @@ def evaluate_arm(
             u_c = _extract_unit_scored_losses(res_c)
             j_c = _clean_float(fw_c.get("mean_loss"))
             safe_c = _clean_float(fw_c.get("safe_pct"))
-            sha_auto = compute_batch_sha256([batch_use], version="auto")
-            env_v = wiring_env_version(batch_use)
+            sha_b = compute_batch_sha256([batch_use])
             matched = _match_canonical_ref_by_sha(
                 refs_doc, steps=int(steps), n_scale=float(n_scale),
-                batch_sha256_auto=sha_auto, n_units=int(batch_use.n), env_version=env_v,
+                batch_sha256=sha_b, n_units=int(batch_use.n),
             )
             sc_c = (
                 round(_score_per_unit_exact(u_c, matched["hold_losses"], matched["oracle_losses"], tau_floor=matched["tau_floor"]), 4)
@@ -285,9 +280,8 @@ def evaluate_arm(
                 "takeover_unit_full_pct": cov["takeover_unit_full_pct"],
                 "takeover_unit_partial_pct": cov["takeover_unit_partial_pct"],
                 "takeover_unit_zero_pct": cov["takeover_unit_zero_pct"],
-                "batch_sha256_auto": sha_auto,
-                "batch_digest_version": batch_digest_version([batch_use], version="auto"),
-                "env_version": env_v,
+                "batch_sha256": sha_b,
+                "batch_digest": BATCH_DIGEST,
                 "n_units": int(batch_use.n),
             }
 
@@ -590,7 +584,6 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             arm_reports[an] = {"single_slot_mv": bool(ss_flag), "train": tr_stats}
 
     refs_doc, refs_path_str = _load_canonical_refs(getattr(args, "refs_json", None))
-    wiring_envs: set[str] = set()
     if args.eval_mode != "none":
         eval_steps, eval_n_scale = (
             (720, 1.0) if args.eval_mode == "full_720"
@@ -601,8 +594,6 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             b_raw = build_dev_diag_batch(sn, n_scale=eval_n_scale, steps=eval_steps, device="cpu")
             b_cert = _certify_wp_batch(b_raw)
             wired_batches[sn] = (b_raw, b_cert)
-            wiring_envs.add(wiring_env_version(b_raw))
-            wiring_envs.add(wiring_env_version(b_cert))
         for an, pol in arm_policies.items():
             arm_reports[an]["eval"] = evaluate_arm(
                 pol, steps=eval_steps, n_scale=eval_n_scale, device=dev_str,
@@ -627,9 +618,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         "schema": SCHEMA_VERSION,
         "env_version": {
             "hflash_version": str(getattr(hflash, "__version__", "unknown")),
-            "wiring_env_versions": sorted(wiring_envs),
-            "obs_version": str(DEFAULT_OBS_VERSION),
-            "batch_digest_mode": "auto",
+            "obs_num_keys": len(OBS_KEYS),
+            "batch_digest": BATCH_DIGEST,
             "scorer": "dev_diag_720_whole_plant_0_100",
         },
         "refs_json": refs_path_str,

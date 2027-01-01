@@ -33,7 +33,7 @@ import torch
 
 from hflash.core.step import observe as hflash_observe, reset as hflash_reset, step as hflash_step
 from hflash.core.types import ProcessBatch, SimState
-from hflash.protocol.obs import DEFAULT_OBS_VERSION, Obs
+from hflash.protocol.obs import Obs
 
 WARM_HISTORY_REGIMES: tuple[str, ...] = (
     "operator_step_hold",
@@ -737,7 +737,6 @@ def run_warm_history(
     units: Literal["normalized", "physical"] = "normalized",
     unpaired: bool = False,
     guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast",
-    obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
     record_obs: bool = False,
 ) -> WarmHistoryResult:
     """Execute a full standalone warm-history pre-handover rollout on any Hflash `ProcessBatch`.
@@ -764,7 +763,7 @@ def run_warm_history(
     calm_flag = bool(quiet_mask.all().item()) if quiet_mask is not None else bool(quiet)
 
     for k in range(n_steps):
-        obs_k = hflash_observe(batch, st, k, units=units, unpaired=unpaired, obs_version=obs_version)
+        obs_k = hflash_observe(batch, st, k, units=units, unpaired=unpaired)
         a_k = gen.act(obs_k, k)
         alive = (~(st.fail | st.tripped)).to(device=dev, dtype=torch.float32)
         exec_k = a_k * alive[:, None]
@@ -804,7 +803,6 @@ def audit_warm_history_causal_visibility(
     units: Literal["normalized", "physical"] = "normalized",
     unpaired: bool = False,
     guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast",
-    obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
     cv_diff_eps: float = 1e-6,
     mv_diff_eps: float = 1e-6,
 ) -> WarmHistoryCausalAudit:
@@ -837,7 +835,7 @@ def audit_warm_history_causal_visibility(
     )
     calm_flag = bool(quiet_mask.all().item()) if quiet_mask is not None else bool(quiet)
 
-    obs_0 = hflash_observe(batch, st_w, 0, units=units, unpaired=unpaired, obs_version=obs_version)
+    obs_0 = hflash_observe(batch, st_w, 0, units=units, unpaired=unpaired)
     valid_mv = torch.as_tensor(obs_0["mv_mask"], device=dev, dtype=torch.float32) > 0.5  # (B, M)
     valid_cv_ever = torch.zeros(
         (batch.n, batch.ncv), device=dev, dtype=torch.bool
@@ -853,7 +851,7 @@ def audit_warm_history_causal_visibility(
     cv_max_abs = 0.0
 
     for k in range(n_steps):
-        obs_w_k = hflash_observe(batch, st_w, k, units=units, unpaired=unpaired, obs_version=obs_version)
+        obs_w_k = hflash_observe(batch, st_w, k, units=units, unpaired=unpaired)
         a_k = gen.act(obs_w_k, k)
         alive_w = (~(st_w.fail | st_w.tripped)).to(device=dev, dtype=torch.float32)
         exec_k = a_k * alive_w[:, None]
@@ -880,8 +878,8 @@ def audit_warm_history_causal_visibility(
         gen.record_step(obs_w_k, exec_k, tripped=(out_w.trip | out_w.fail))
 
         # Compare post-step public observations at observation tick `t = k + 1`
-        obs_w_next = hflash_observe(batch, st_w, k + 1, units=units, unpaired=unpaired, obs_version=obs_version)
-        obs_z_next = hflash_observe(batch, st_z, k + 1, units=units, unpaired=unpaired, obs_version=obs_version)
+        obs_w_next = hflash_observe(batch, st_w, k + 1, units=units, unpaired=unpaired)
+        obs_z_next = hflash_observe(batch, st_z, k + 1, units=units, unpaired=unpaired)
         obs_tick = k + 1
 
         u_w = torch.as_tensor(

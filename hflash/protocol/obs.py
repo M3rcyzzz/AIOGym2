@@ -234,71 +234,6 @@ def encode_public_schedule(
         "cv_sched_valid": valid_np.astype(dt_np, copy=False),
     }
 
-OBS_KEYS: tuple[str, ...] = (
-    "cv_value",
-    "cv_prev",
-    "cv_target",
-    "cv_prev_target",
-    "cv_lo",
-    "cv_hi",
-    "cv_band",
-    "cv_tol",
-    "cv_mask",
-    "cv_is_tracked",
-    "cv_is_zone",
-    "cv_is_dv",
-    "cv_known",
-    "cv_age",
-    "cv_priority",
-    "cv_zone_weight",
-    "mv_pos",
-    "mv_prev_pos",
-    "mv_lo",
-    "mv_hi",
-    "mv_slew",
-    "mv_slew_nom",
-    "mv_mask",
-    "pairing",
-    "gain_sign",
-    "dt",
-)
-
-OBS_KEYS_V2: tuple[str, ...] = OBS_KEYS + (
-    "cv_lo_active",
-    "cv_hi_active",
-)
-
-OBS_KEYS_V3: tuple[str, ...] = OBS_KEYS_V2 + (
-    "mv_achieved",
-    "mv_prev_achieved",
-    "mv_sat",
-    "mv_ach_known",
-    "mv_prev_ach_known",
-    "mv_lim_conflict",
-)
-
-DEFAULT_OBS_VERSION: Literal["v1", "v2", "v3"] = "v3"
-
-
-@dataclass(frozen=True)
-class ObsProfile:
-    """Locked, versioned public observation contract & capability declaration (#520)."""
-
-    version: Literal["v1", "v2", "v3"]
-    keys: tuple[str, ...]
-    cv_1d_keys: tuple[str, ...]
-    mv_1d_keys: tuple[str, ...]
-    capabilities: Mapping[str, bool]
-
-    def flat_dim(self, ncv: int, nmv: int) -> int:
-        c = int(ncv)
-        m = int(nmv)
-        return len(self.cv_1d_keys) * c + len(self.mv_1d_keys) * m + c * m + 1
-
-    def supports(self, capability: str) -> bool:
-        return bool(self.capabilities.get(str(capability), False))
-
-
 _CV_1D_KEYS: tuple[str, ...] = (
     "cv_value",
     "cv_prev",
@@ -329,59 +264,59 @@ _MV_1D_KEYS: tuple[str, ...] = (
     "gain_sign",
 )
 
-OBS_PROFILES: dict[str, ObsProfile] = {
-    "v1": ObsProfile(
-        version="v1",
-        keys=OBS_KEYS,
-        cv_1d_keys=_CV_1D_KEYS,
-        mv_1d_keys=_MV_1D_KEYS,
-        capabilities={"bound_active": False, "mv_feedback": False, "mv_lim_conflict": False},
-    ),
-    "v2": ObsProfile(
-        version="v2",
-        keys=OBS_KEYS_V2,
-        cv_1d_keys=_CV_1D_KEYS + ("cv_lo_active", "cv_hi_active"),
-        mv_1d_keys=_MV_1D_KEYS,
-        capabilities={"bound_active": True, "mv_feedback": False, "mv_lim_conflict": False},
-    ),
-    "v3": ObsProfile(
-        version="v3",
-        keys=OBS_KEYS_V3,
-        cv_1d_keys=_CV_1D_KEYS + ("cv_lo_active", "cv_hi_active"),
-        mv_1d_keys=_MV_1D_KEYS
-        + (
-            "mv_achieved",
-            "mv_prev_achieved",
-            "mv_sat",
-            "mv_ach_known",
-            "mv_prev_ach_known",
-            "mv_lim_conflict",
-        ),
-        capabilities={"bound_active": True, "mv_feedback": True, "mv_lim_conflict": True},
-    ),
-}
+# Single canonical Hflash public observation schema (36 keys: 18 CV 1D + 16 MV 1D + pairing + dt).
+OBS_CV_1D_KEYS: tuple[str, ...] = _CV_1D_KEYS + (
+    "cv_lo_active",
+    "cv_hi_active",
+)
+
+OBS_MV_1D_KEYS: tuple[str, ...] = _MV_1D_KEYS + (
+    "mv_achieved",
+    "mv_prev_achieved",
+    "mv_sat",
+    "mv_ach_known",
+    "mv_prev_ach_known",
+    "mv_lim_conflict",
+    "mv_wp_dir_known",
+    "mv_wp_dir_provenance",
+)
+
+OBS_INT_KEYS: tuple[str, ...] = ("mv_wp_dir_provenance",)
+
+OBS_KEYS: tuple[str, ...] = (
+    *_CV_1D_KEYS,
+    "mv_pos",
+    "mv_prev_pos",
+    "mv_lo",
+    "mv_hi",
+    "mv_slew",
+    "mv_slew_nom",
+    "mv_mask",
+    "pairing",
+    "gain_sign",
+    "dt",
+    "cv_lo_active",
+    "cv_hi_active",
+    "mv_achieved",
+    "mv_prev_achieved",
+    "mv_sat",
+    "mv_ach_known",
+    "mv_prev_ach_known",
+    "mv_lim_conflict",
+    "mv_wp_dir_known",
+    "mv_wp_dir_provenance",
+)
 
 
-def get_obs_profile(obs_version: str = DEFAULT_OBS_VERSION) -> ObsProfile:
-    """Resolve a locked observation contract profile (`'v1'`, `'v2'`, or `'v3'`)."""
-    v = str(obs_version)
-    if v not in OBS_PROFILES:
-        raise ValueError(f"Unsupported obs_version={obs_version!r}; expected one of {tuple(OBS_PROFILES)}")
-    return OBS_PROFILES[v]
-
-
-def require_obs_capabilities(profile: ObsProfile, required: Sequence[str]) -> None:
-    """Fail loud if `profile` lacks any capability required by an evaluator (zero silent downgrade; #520)."""
-    missing = [str(cap) for cap in required if not profile.supports(str(cap))]
-    if missing:
-        raise ValueError(
-            f"Observation profile obs_version={profile.version!r} lacks required capabilities {missing} "
-            f"(available: {dict(profile.capabilities)}); select a compatible obs_version such as 'v3' (#520)"
-        )
+def obs_flat_dim(ncv: int, nmv: int) -> int:
+    """Exact width of the canonical flat observation vector for `(ncv, nmv)`."""
+    c = int(ncv)
+    m = int(nmv)
+    return len(OBS_CV_1D_KEYS) * c + len(OBS_MV_1D_KEYS) * m + c * m + 1
 
 
 class Obs(TypedDict):
-    """Semantic public observation dictionary (numpy arrays or torch tensors)."""
+    """Canonical semantic public observation dictionary (numpy arrays or torch tensors)."""
 
     cv_value: ArrayLike
     cv_prev: ArrayLike
@@ -399,6 +334,8 @@ class Obs(TypedDict):
     cv_age: ArrayLike
     cv_priority: ArrayLike
     cv_zone_weight: ArrayLike
+    cv_lo_active: ArrayLike
+    cv_hi_active: ArrayLike
     mv_pos: ArrayLike
     mv_prev_pos: ArrayLike
     mv_lo: ArrayLike
@@ -406,6 +343,14 @@ class Obs(TypedDict):
     mv_slew: ArrayLike
     mv_slew_nom: ArrayLike
     mv_mask: ArrayLike
+    mv_achieved: ArrayLike
+    mv_prev_achieved: ArrayLike
+    mv_sat: ArrayLike
+    mv_ach_known: ArrayLike
+    mv_prev_ach_known: ArrayLike
+    mv_lim_conflict: ArrayLike
+    mv_wp_dir_known: ArrayLike
+    mv_wp_dir_provenance: ArrayLike
     pairing: ArrayLike
     gain_sign: ArrayLike
     dt: ArrayLike
@@ -882,10 +827,9 @@ def apply_unpaired(obs: Obs) -> Obs:
 def resolve_obs_wp_dir_known(obs: Mapping[str, Any]) -> ArrayLike:
     """Resolve canonical `(..., nmv)` float `mv_wp_dir_known` (`1.0` known verified direction, `0.0` unknown).
 
-    Works transparently on both NumPy arrays and PyTorch tensors, and seamlessly unifies:
-      - observations produced with `include_wp_dir_prior=True` (`obs["mv_wp_dir_known"]`),
-      - wired legacy observations (`obs["mv_write_point_prior_known"]` intersected with non-zero `gain_sign`),
-      - unwired observations (`(abs(obs["gain_sign"]) > 0.5) & (obs["mv_mask"] > 0.5)`).
+    Works transparently on both NumPy arrays and PyTorch tensors, and seamlessly handles:
+      - canonical Hflash observations (`obs["mv_wp_dir_known"]`),
+      - minimal `build_obs()` dicts (`(abs(obs["gain_sign"]) > 0.5) & (obs["mv_mask"] > 0.5)`).
     Always strictly consistent with `obs["gain_sign"]` and `obs["mv_mask"]` (0.0 whenever inactive,
     unpaired, gain-reversing, or uncertified).
     """
@@ -1148,6 +1092,20 @@ def build_obs(
         raw_zone_w = cv_priority if cv_zone_weight is None else cv_zone_weight
         cv_zone_weight_out = raw_zone_w.clamp_min(0.0) * cv_is_zone * not_dv * cv_mask
 
+        z_cv = y.new_zeros(y.shape)
+        z_mv = u.new_zeros(u.shape)
+        gs_out = gain_sign.sign() * mv_mask
+        wp_known_t = (
+            ((mv_wp_dir_known > 0.5) & (mv_mask > 0.5)).to(dt_u)
+            if mv_wp_dir_known is not None
+            else ((gs_out.abs() > 0.5) & (mv_mask > 0.5)).to(dt_u)
+        )
+        if mv_wp_dir_provenance is not None:
+            prov_t = mv_wp_dir_provenance.to(device=u.device, dtype=t.long)
+            wp_prov_t = t.where(mv_mask > 0.5, prov_t, _PRIOR_PROV_UNKNOWN_ID)
+        else:
+            wp_prov_t = t.where(wp_known_t > 0.5, 0, _PRIOR_PROV_UNKNOWN_ID).to(dtype=t.long)
+
         obs: Obs = {
             "cv_value": cv_value,
             "cv_prev": cv_prev,
@@ -1165,6 +1123,8 @@ def build_obs(
             "cv_age": age_out,
             "cv_priority": cv_priority_m,
             "cv_zone_weight": cv_zone_weight_out,
+            "cv_lo_active": ((cv_lo_active > 0.5).to(dt_y) * cv_mask) if cv_lo_active is not None else z_cv,
+            "cv_hi_active": ((cv_hi_active > 0.5).to(dt_y) * cv_mask) if cv_hi_active is not None else z_cv,
             "mv_pos": mv_pos,
             "mv_prev_pos": mv_prev_pos,
             "mv_lo": mv_lo,
@@ -1172,37 +1132,24 @@ def build_obs(
             "mv_slew": mv_slew,
             "mv_slew_nom": mv_slew_nom,
             "mv_mask": mv_mask,
+            "mv_achieved": mv_ach_out if mv_ach_out is not None else z_mv,
+            "mv_prev_achieved": mv_prev_ach_out if mv_prev_ach_out is not None else z_mv,
+            "mv_sat": (mv_sat.sign() * mv_mask) if mv_sat is not None else z_mv,
+            "mv_ach_known": ((mv_ach_known > 0.5).to(dt_u) * mv_mask) if mv_ach_known is not None else z_mv,
+            "mv_prev_ach_known": ((mv_prev_ach_known > 0.5).to(dt_u) * mv_mask) if mv_prev_ach_known is not None else z_mv,
+            "mv_lim_conflict": ((mv_lim_conflict > 0.5).to(dt_u) * mv_mask) if mv_lim_conflict is not None else z_mv,
+            "mv_wp_dir_known": wp_known_t,
+            "mv_wp_dir_provenance": wp_prov_t,
             "pairing": pairing * cv_mask[..., :, None] * mv_mask[..., None, :],
-            "gain_sign": gain_sign.sign() * mv_mask,
+            "gain_sign": gs_out,
             "dt": dt.clone(),
         }
-        if cv_lo_active is not None:
-            obs["cv_lo_active"] = (cv_lo_active > 0.5).to(dt_y) * cv_mask
-        if cv_hi_active is not None:
-            obs["cv_hi_active"] = (cv_hi_active > 0.5).to(dt_y) * cv_mask
         if cv_lo_is_process_limit is not None:
             obs["cv_lo_is_process_limit"] = ((cv_lo_is_process_limit > 0.5) & (cv_mask > 0.5)).to(dt_y)
         if cv_hi_is_process_limit is not None:
             obs["cv_hi_is_process_limit"] = ((cv_hi_is_process_limit > 0.5) & (cv_mask > 0.5)).to(dt_y)
-        if mv_ach_out is not None:
-            obs["mv_achieved"] = mv_ach_out
-        if mv_prev_ach_out is not None:
-            obs["mv_prev_achieved"] = mv_prev_ach_out
-        if mv_sat is not None:
-            obs["mv_sat"] = mv_sat.sign() * mv_mask
         if mv_confirmed is not None:
             obs["mv_confirmed"] = (mv_confirmed > 0.5).to(dt_u) * mv_mask
-        if mv_ach_known is not None:
-            obs["mv_ach_known"] = (mv_ach_known > 0.5).to(dt_u) * mv_mask
-        if mv_prev_ach_known is not None:
-            obs["mv_prev_ach_known"] = (mv_prev_ach_known > 0.5).to(dt_u) * mv_mask
-        if mv_lim_conflict is not None:
-            obs["mv_lim_conflict"] = (mv_lim_conflict > 0.5).to(dt_u) * mv_mask
-        if mv_wp_dir_known is not None:
-            obs["mv_wp_dir_known"] = ((mv_wp_dir_known > 0.5) & (mv_mask > 0.5)).to(dt_u)
-        if mv_wp_dir_provenance is not None:
-            prov_t = mv_wp_dir_provenance.to(device=u.device, dtype=t.long)
-            obs["mv_wp_dir_provenance"] = t.where(mv_mask > 0.5, prov_t, _PRIOR_PROV_UNKNOWN_ID)
 
         if cv_frame_id is not None:
             obs["cv_frame_id"] = cv_frame_id.to(dtype=t.long)
@@ -1346,6 +1293,31 @@ def build_obs(
     raw_zone_w = cv_priority if cv_zone_weight is None else cv_zone_weight
     cv_zone_weight_out = _clamp_min(raw_zone_w, 0.0) * cv_is_zone * not_dv * cv_mask
 
+    gs_out = _sign(gain_sign) * mv_mask
+    if mv_wp_dir_known is not None:
+        wp_known_out = _where((mv_wp_dir_known > 0.5) & (mv_mask > 0.5), one_mv, zero_mv)
+    else:
+        gs_abs = gs_out.abs() if _is_torch(gs_out) else np.abs(gs_out)
+        wp_known_out = _where((gs_abs > 0.5) & (mv_mask > 0.5), one_mv, zero_mv)
+    if mv_wp_dir_provenance is not None:
+        if _is_torch(u):
+            t_mod = _torch()
+            prov_t = (
+                mv_wp_dir_provenance.to(device=u.device, dtype=t_mod.long)
+                if _is_torch(mv_wp_dir_provenance)
+                else t_mod.as_tensor(mv_wp_dir_provenance, device=u.device, dtype=t_mod.long)
+            )
+            wp_prov_out: ArrayLike = t_mod.where(mv_mask > 0.5, prov_t, _PRIOR_PROV_UNKNOWN_ID)
+        else:
+            prov_np = np.asarray(mv_wp_dir_provenance, dtype=np.int64)
+            wp_prov_out = np.where(mv_mask > 0.5, prov_np, _PRIOR_PROV_UNKNOWN_ID).astype(np.int64)
+    else:
+        if _is_torch(u):
+            t_mod = _torch()
+            wp_prov_out = t_mod.where(wp_known_out > 0.5, 0, _PRIOR_PROV_UNKNOWN_ID).to(dtype=t_mod.long)
+        else:
+            wp_prov_out = np.where(wp_known_out > 0.5, 0, _PRIOR_PROV_UNKNOWN_ID).astype(np.int64)
+
     obs: Obs = {
         "cv_value": cv_value,
         "cv_prev": cv_prev,
@@ -1363,6 +1335,8 @@ def build_obs(
         "cv_age": age_out,
         "cv_priority": cv_priority * cv_mask,
         "cv_zone_weight": cv_zone_weight_out,
+        "cv_lo_active": (_where(cv_lo_active > 0.5, one_cv, zero_cv) * cv_mask) if cv_lo_active is not None else zero_cv,
+        "cv_hi_active": (_where(cv_hi_active > 0.5, one_cv, zero_cv) * cv_mask) if cv_hi_active is not None else zero_cv,
         "mv_pos": mv_pos,
         "mv_prev_pos": mv_prev_pos,
         "mv_lo": mv_lo,
@@ -1370,54 +1344,32 @@ def build_obs(
         "mv_slew": mv_slew,
         "mv_slew_nom": mv_slew_nom,
         "mv_mask": mv_mask,
+        "mv_achieved": (
+            (((2.0 * (mv_achieved - u_lo) / span - radius) * mv_mask) if units == "normalized" else (mv_achieved * mv_mask))
+            if mv_achieved is not None
+            else zero_mv
+        ),
+        "mv_prev_achieved": (
+            (((2.0 * (mv_prev_achieved - u_lo) / span - radius) * mv_mask) if units == "normalized" else (mv_prev_achieved * mv_mask))
+            if mv_prev_achieved is not None
+            else zero_mv
+        ),
+        "mv_sat": (_sign(mv_sat) * mv_mask) if mv_sat is not None else zero_mv,
+        "mv_ach_known": (_where(mv_ach_known > 0.5, one_mv, zero_mv) * mv_mask) if mv_ach_known is not None else zero_mv,
+        "mv_prev_ach_known": (_where(mv_prev_ach_known > 0.5, one_mv, zero_mv) * mv_mask) if mv_prev_ach_known is not None else zero_mv,
+        "mv_lim_conflict": (_where(mv_lim_conflict > 0.5, one_mv, zero_mv) * mv_mask) if mv_lim_conflict is not None else zero_mv,
+        "mv_wp_dir_known": wp_known_out,
+        "mv_wp_dir_provenance": wp_prov_out,
         "pairing": pairing * cv_mask[..., :, None] * mv_mask[..., None, :],
-        "gain_sign": _sign(gain_sign) * mv_mask,
+        "gain_sign": gs_out,
         "dt": dt.clone() if _is_torch(dt) else np.array(dt, copy=True),
     }
-    if cv_lo_active is not None:
-        obs["cv_lo_active"] = _where(cv_lo_active > 0.5, one_cv, zero_cv) * cv_mask
-    if cv_hi_active is not None:
-        obs["cv_hi_active"] = _where(cv_hi_active > 0.5, one_cv, zero_cv) * cv_mask
     if cv_lo_is_process_limit is not None:
         obs["cv_lo_is_process_limit"] = _where((cv_lo_is_process_limit > 0.5) & (cv_mask > 0.5), one_cv, zero_cv)
     if cv_hi_is_process_limit is not None:
         obs["cv_hi_is_process_limit"] = _where((cv_hi_is_process_limit > 0.5) & (cv_mask > 0.5), one_cv, zero_cv)
-    if mv_achieved is not None:
-        obs["mv_achieved"] = (
-            ((2.0 * (mv_achieved - u_lo) / span - radius) * mv_mask)
-            if units == "normalized"
-            else (mv_achieved * mv_mask)
-        )
-    if mv_prev_achieved is not None:
-        obs["mv_prev_achieved"] = (
-            ((2.0 * (mv_prev_achieved - u_lo) / span - radius) * mv_mask)
-            if units == "normalized"
-            else (mv_prev_achieved * mv_mask)
-        )
-    if mv_sat is not None:
-        obs["mv_sat"] = _sign(mv_sat) * mv_mask
     if mv_confirmed is not None:
         obs["mv_confirmed"] = _where(mv_confirmed > 0.5, one_mv, zero_mv) * mv_mask
-    if mv_ach_known is not None:
-        obs["mv_ach_known"] = _where(mv_ach_known > 0.5, one_mv, zero_mv) * mv_mask
-    if mv_prev_ach_known is not None:
-        obs["mv_prev_ach_known"] = _where(mv_prev_ach_known > 0.5, one_mv, zero_mv) * mv_mask
-    if mv_lim_conflict is not None:
-        obs["mv_lim_conflict"] = _where(mv_lim_conflict > 0.5, one_mv, zero_mv) * mv_mask
-    if mv_wp_dir_known is not None:
-        obs["mv_wp_dir_known"] = _where((mv_wp_dir_known > 0.5) & (mv_mask > 0.5), one_mv, zero_mv)
-    if mv_wp_dir_provenance is not None:
-        if _is_torch(u):
-            t_mod = _torch()
-            prov_t = (
-                mv_wp_dir_provenance.to(device=u.device, dtype=t_mod.long)
-                if _is_torch(mv_wp_dir_provenance)
-                else t_mod.as_tensor(mv_wp_dir_provenance, device=u.device, dtype=t_mod.long)
-            )
-            obs["mv_wp_dir_provenance"] = t_mod.where(mv_mask > 0.5, prov_t, _PRIOR_PROV_UNKNOWN_ID)
-        else:
-            prov_np = np.asarray(mv_wp_dir_provenance, dtype=np.int64)
-            obs["mv_wp_dir_provenance"] = np.where(mv_mask > 0.5, prov_np, _PRIOR_PROV_UNKNOWN_ID).astype(np.int64)
 
     if cv_frame_id is not None:
         obs["cv_frame_id"] = (

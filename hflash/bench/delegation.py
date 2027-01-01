@@ -575,7 +575,6 @@ def evaluate_with_delegation(
     units: str = "normalized",
     unpaired: bool = False,
     calm: bool = False,
-    include_wp_dir_prior: bool = True,
 ) -> tuple[Any, dict[str, Any]]:
     """Run an honest full-plant `PublicRunner` evaluation with per-channel incumbent/Hold delegation."""
     from hflash.bench.runner import PublicRunner
@@ -594,7 +593,6 @@ def evaluate_with_delegation(
             units=units,  # type: ignore[arg-type]
             unpaired=unpaired,
             calm=calm,
-            include_wp_dir_prior=include_wp_dir_prior,
         )
     )
     res = eff_runner.run(batches, wrapped, steps=steps, initial_state=initial_state)

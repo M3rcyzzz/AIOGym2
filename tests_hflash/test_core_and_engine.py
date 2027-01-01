@@ -50,8 +50,6 @@ from hflash.engine import Mech, Plant, expr as X
 from hflash.plants import CONTRIB_META, CONTRIB_PLANTS, CORE_META, CORE_PLANTS
 from hflash.protocol import (
     OBS_KEYS,
-    OBS_KEYS_V2,
-    OBS_KEYS_V3,
     PublicSpec,
     Tiers,
     apply_permutation,
@@ -822,11 +820,11 @@ def test_process_batch_helpers_and_slot_permutation_step():
 
     st0 = reset(batch, calm=True)
     obs0 = observe(batch, st0, k=0, units="normalized", unpaired=False)
-    assert set(obs0.keys()) == set(OBS_KEYS_V3)
+    assert set(obs0.keys()) == set(OBS_KEYS)
     assert obs0["cv_lo_active"].shape == obs0["cv_lo"].shape
     assert obs0["cv_hi_active"].shape == obs0["cv_hi"].shape
-    assert set(observe(batch, st0, k=0, obs_version="v2").keys()) == set(OBS_KEYS_V2)
-    assert set(observe(batch, st0, k=0, obs_version="v1").keys()) == set(OBS_KEYS)
+    assert obs0["mv_wp_dir_known"].shape == obs0["mv_pos"].shape
+    assert obs0["mv_wp_dir_provenance"].shape == obs0["mv_pos"].shape
     # Action in permuted frame [mv1_move, mv0_move] = [0.5, -0.2] -> canonical mv0 gets -0.2, mv1 gets +0.5
     a_pub = torch.tensor([[0.5, -0.2], [0.5, -0.2]])
     st1, _ = step(batch, st0, a_pub, k=0, calm=True)

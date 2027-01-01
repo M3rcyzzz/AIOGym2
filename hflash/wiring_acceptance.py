@@ -859,7 +859,6 @@ def _resolve_pv_limits(
     y_idx: torch.Tensor,
     *,
     units: Literal["normalized", "physical"],
-    obs_version: Literal["v1", "v2", "v3"],
     pv_lo: Optional[Union[Sequence[float], torch.Tensor]],
     pv_hi: Optional[Union[Sequence[float], torch.Tensor]],
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -882,7 +881,7 @@ def _resolve_pv_limits(
         return _from_arg(pv_lo, "pv_lo"), _from_arg(pv_hi, "pv_hi")
 
     st0 = reset(batch, calm=True)
-    obs0 = observe(batch, st0, 0, units=units, obs_version=obs_version, unpaired=False)
+    obs0 = observe(batch, st0, 0, units=units, unpaired=False)
     obs_lo = obs0["cv_lo"].gather(1, y_idx)
     obs_hi = obs0["cv_hi"].gather(1, y_idx)
 
@@ -943,7 +942,6 @@ def _rollout_stage1_batch(
     target_offsets: torch.Tensor,
     horizon: int,
     units: Literal["normalized", "physical"],
-    obs_version: Literal["v1", "v2", "v3"],
     guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"],
     chunk_size: int,
     verify_first_tick_parity: bool,
@@ -1014,7 +1012,7 @@ def _rollout_stage1_batch(
         s = reset(b_k0, calm=True)
         u0_norm = s.u.clone()
         yt0_norm = s.yt.clone()
-        o = observe(b_k0, s, 0, units=units, obs_version=obs_version, unpaired=False)
+        o = observe(b_k0, s, 0, units=units, unpaired=False)
         x_in = o["cv_value"].gather(1, yi)
         x_tr = o["cv_value"].gather(1, yt)
         acc = o["mv_pos"].gather(1, m)
@@ -1064,7 +1062,7 @@ def _rollout_stage1_batch(
                     command_mode="absolute",
                     command_mask=cmd_mask,
                 )
-                o = observe(b_k0, s, 1, units=units, obs_version=obs_version, unpaired=False)
+                o = observe(b_k0, s, 1, units=units, unpaired=False)
                 if int(horizon) > 1:
                     s = _transition_k0_to_wired_regime(
                         b_sub,
@@ -1084,7 +1082,7 @@ def _rollout_stage1_batch(
                     command_mode="absolute",
                     command_mask=cmd_mask if k == 1 else None,
                 )
-                o = observe(b_sub, s, k + 1, units=units, obs_version=obs_version, unpaired=False)
+                o = observe(b_sub, s, k + 1, units=units, unpaired=False)
 
             x_tr_next = o["cv_value"].gather(1, yt)
             x_lim_next = o["cv_value"].gather(1, yl)
@@ -1159,7 +1157,6 @@ def _rollout_multistage_batch(
     target_offsets: torch.Tensor,
     horizon: int,
     units: Literal["normalized", "physical"],
-    obs_version: Literal["v1", "v2", "v3"],
     guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"],
     target_batch_size: int,
     verify_obs_health: bool,
@@ -1264,7 +1261,7 @@ def _rollout_multistage_batch(
         s_pre = reset(b_k0_pre, calm=True)
         u0_pre = s_pre.u.clone()
         yt0_pre = s_pre.yt.clone()
-        o_pre = observe(b_k0_pre, s_pre, 0, units=units, obs_version=obs_version, unpaired=False)
+        o_pre = observe(b_k0_pre, s_pre, 0, units=units, unpaired=False)
         x_in0 = o_pre["cv_value"].gather(1, yi_pre)
         x_tr0 = o_pre["cv_value"].gather(1, yt_pre)
         acc_pre = o_pre["mv_pos"].gather(1, m_pre)
@@ -1311,7 +1308,7 @@ def _rollout_multistage_batch(
                     command_mode="absolute",
                     command_mask=cmd_mask_pre,
                 )
-                o_pre = observe(b_k0_pre, s_pre, 1, units=units, obs_version=obs_version, unpaired=False)
+                o_pre = observe(b_k0_pre, s_pre, 1, units=units, unpaired=False)
                 s_pre = _transition_k0_to_wired_regime(
                     b_pre,
                     s_pre,
@@ -1369,7 +1366,7 @@ def _rollout_multistage_batch(
                     command_mode="absolute",
                     command_mask=mask_k,
                 )
-                o_pre = observe(b_pre, s_pre, k + 1, units=units, obs_version=obs_version, unpaired=False)
+                o_pre = observe(b_pre, s_pre, k + 1, units=units, unpaired=False)
 
             x_tr_n = o_pre["cv_value"].gather(1, yt_pre)
             x_lim_n = o_pre["cv_value"].gather(1, yl_pre)
@@ -1466,7 +1463,7 @@ def _rollout_multistage_batch(
                 else torch.zeros(b2.n, b2.nmv, dtype=torch.bool, device=dev).scatter(1, m2, nz2)
             )
 
-            o2 = observe(b2, s2, k_branch, units=units, obs_version=obs_version, unpaired=False)
+            o2 = observe(b2, s2, k_branch, units=units, unpaired=False)
             for k in range(k_branch, int(horizon)):
                 u_prev = o2["mv_pos"].gather(1, m2)
                 s2, res = step(
@@ -1479,7 +1476,7 @@ def _rollout_multistage_batch(
                     command_mode="absolute",
                     command_mask=cmd_mask2 if k == k_branch else None,
                 )
-                o2 = observe(b2, s2, k + 1, units=units, obs_version=obs_version, unpaired=False)
+                o2 = observe(b2, s2, k + 1, units=units, unpaired=False)
                 x_tr_n = o2["cv_value"].gather(1, yt2)
                 x_lim_n = o2["cv_value"].gather(1, yl2)
                 u_next = o2["mv_pos"].gather(1, m2)
@@ -1770,7 +1767,6 @@ def evaluate_regime_acceptance(
     pv_lo: Optional[Union[Sequence[float], torch.Tensor]] = None,
     pv_hi: Optional[Union[Sequence[float], torch.Tensor]] = None,
     units: Literal["normalized", "physical"] = "physical",
-    obs_version: Literal["v1", "v2", "v3"] = "v3",
     guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive",
     factor_a_name: str = "wiring",
     factor_b_name: str = "tuning",
@@ -1885,11 +1881,11 @@ def evaluate_regime_acceptance(
         if int(m_i.shape[1]) != n_m:
             raise ValueError(f"Resolved MV count {m_i.shape[1]} != wiring_masks width {n_m}")
         n_track_dim = int(yt_i.shape[1]) if n_track_dim is None else n_track_dim
-        lo_l, hi_l = _resolve_pv_limits(b, yl_i, units=units, obs_version=obs_version, pv_lo=pv_lo, pv_hi=pv_hi)
+        lo_l, hi_l = _resolve_pv_limits(b, yl_i, units=units, pv_lo=pv_lo, pv_hi=pv_hi)
         if torch.equal(yi_i, yl_i):
             lo_in, hi_in = lo_l, hi_l
         else:
-            lo_in, hi_in = _resolve_pv_limits(b, yi_i, units=units, obs_version=obs_version, pv_lo=None, pv_hi=None)
+            lo_in, hi_in = _resolve_pv_limits(b, yi_i, units=units, pv_lo=None, pv_hi=None)
         b_k0_direct, b_reg_er = _compile_acceptance_wirings(
             b,
             m_base=m_i,
@@ -1958,7 +1954,6 @@ def evaluate_regime_acceptance(
                 target_offsets=ord_t,
                 horizon=horizon,
                 units=units,
-                obs_version=obs_version,
                 guard_mode=guard_mode,
                 chunk_size=chunk_size,
                 verify_first_tick_parity=verify_first_tick_parity,
@@ -1994,7 +1989,6 @@ def evaluate_regime_acceptance(
                     target_offsets=ord_t,
                     horizon=horizon,
                     units=units,
-                    obs_version=obs_version,
                     guard_mode=guard_mode,
                     chunk_size=1,
                     verify_first_tick_parity=verify_first_tick_parity,
@@ -2035,7 +2029,6 @@ def evaluate_regime_acceptance(
                     target_offsets=ord_t,
                     horizon=horizon,
                     units=units,
-                    obs_version=obs_version,
                     guard_mode=guard_mode,
                     chunk_size=chunk_size,
                     verify_first_tick_parity=verify_first_tick_parity,
@@ -2071,7 +2064,6 @@ def evaluate_regime_acceptance(
                             target_offsets=ord_t,
                             horizon=horizon,
                             units=units,
-                            obs_version=obs_version,
                             guard_mode=guard_mode,
                             chunk_size=1,
                             verify_first_tick_parity=verify_first_tick_parity,
@@ -2143,7 +2135,6 @@ def evaluate_regime_acceptance(
                             target_offsets=ord_t,
                             horizon=horizon,
                             units=units,
-                            obs_version=obs_version,
                             guard_mode=guard_mode,
                             target_batch_size=stage2_target_batch,
                             verify_obs_health=verify_obs_health,
@@ -2290,7 +2281,6 @@ def run_header6_wiring_sensitivity(
         pv_lo=pv_lo,
         pv_hi=pv_hi,
         units="physical",
-        obs_version="v3",
         guard_mode=guard_mode,
         factor_a_name="wiring",
         factor_b_name="tuning",
@@ -2398,7 +2388,7 @@ def run_header6_manual_pi_reference(
             track_pv_names=HEADER6_PV_NAMES,
             limit_pv_names=HEADER6_PV_NAMES,
         )
-        lo_b, hi_b = _resolve_pv_limits(src, yl_b, units="physical", obs_version="v3", pv_lo=pv_lo, pv_hi=pv_hi)
+        lo_b, hi_b = _resolve_pv_limits(src, yl_b, units="physical", pv_lo=pv_lo, pv_hi=pv_hi)
         kp_d = kp_v.to(device=dev, dtype=dt)
         ti_d = ti_v.to(device=dev, dtype=dt)
         wm_d = w_masks.to(device=dev, dtype=torch.bool)
@@ -2423,7 +2413,7 @@ def run_header6_manual_pi_reference(
                 cache[d] = (b_sub, m_b[ids], yi_b[ids], yt_b[ids], yl_b[ids], lo_b[ids], hi_b[ids], on, Ti)
             b_sub, m, yi, yt, yl, lo_l, hi_l, on, Ti = cache[d]
             s = reset(b_sub, calm=True)
-            o = observe(b_sub, s, 0, units="physical", obs_version="v3", unpaired=False)
+            o = observe(b_sub, s, 0, units="physical", unpaired=False)
             x_in = o["cv_value"].gather(1, yi)
             x_tr = o["cv_value"].gather(1, yt)
             acc = o["mv_pos"].gather(1, m)
@@ -2455,7 +2445,7 @@ def run_header6_manual_pi_reference(
                 dest = hold if k == 0 else torch.where(on, raw, hold)
                 a = ((dest - u_prev) / sl.clamp_min(1e-12)).clamp(-1.0, 1.0)
                 s, res = step(b_sub, s, act_buf.zero_().scatter(1, m, a), k, calm=True, guard_mode=guard_mode)
-                o = observe(b_sub, s, k + 1, units="physical", obs_version="v3", unpaired=False)
+                o = observe(b_sub, s, k + 1, units="physical", unpaired=False)
                 x_tr_n = o["cv_value"].gather(1, yt)
                 x_lim_n = o["cv_value"].gather(1, yl)
                 u_next = o["mv_pos"].gather(1, m)

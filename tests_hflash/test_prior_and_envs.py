@@ -63,7 +63,7 @@ from hflash.plants import (
     pool,
     thaw_mech,
 )
-from hflash.protocol import OBS_KEYS, OBS_KEYS_V2, OBS_KEYS_V3
+from hflash.protocol import OBS_KEYS
 
 
 # ==============================================================================
@@ -542,7 +542,7 @@ def test_build_mech_across_all_three_suites(plant_name: str):
     for k in range(5):
         obs_n = observe(b, st, k, units="normalized")
         obs_p = observe(b, st, k, units="physical")
-        assert set(obs_n.keys()) == set(OBS_KEYS_V3) and set(obs_p.keys()) == set(OBS_KEYS_V3)
+        assert set(obs_n.keys()) == set(OBS_KEYS) and set(obs_p.keys()) == set(OBS_KEYS)
         st, out = step(b, st, torch.zeros(b.n, b.nmv, dtype=b.dtype), k)
         assert torch.isfinite(out.loss).all() and not bool(out.fail.any())
 
@@ -624,12 +624,12 @@ def test_freeze_mech_and_thaw_mech_size_speed_determinism_and_sha1(tmp_path: pat
 def test_single_env_aliases_and_physical_vs_normalized(env_id: str):
     env_p = make(env_id, units="physical", seed=11, nseg=3)
     obs_p, info_p = env_p.reset()
-    assert set(obs_p.keys()) == set(OBS_KEYS_V3)
+    assert set(obs_p.keys()) == set(OBS_KEYS)
     assert env_p.observation_space.contains(obs_p)
     a = np.zeros(env_p.action_space.shape, dtype=np.float32)
     obs_p2, rew_p, term_p, trunc_p, info_p2 = env_p.step(a)
     assert math.isfinite(rew_p) and isinstance(term_p, bool) and isinstance(trunc_p, bool)
-    assert set(obs_p2.keys()) == set(OBS_KEYS_V3)
+    assert set(obs_p2.keys()) == set(OBS_KEYS)
     assert env_p.observation_space.contains(obs_p2)
 
     # Check physical vs normalized units actually differ cleanly for QTank-v1 (cm/V vs dimensionless [-1, 1])
@@ -647,7 +647,7 @@ def test_single_env_aliases_and_physical_vs_normalized(env_id: str):
 def test_make_all_38_registered_plants_reset_and_step_zero_crash():
     """Regression guard for P0-1: all 38 registered plants (including nd=0,nq=0 qtank/bio) reset and step cleanly."""
     # Exact default-arg reproducers for nd=0, nq=0 plants (full nseg=16 exercises constrained excursions)
-    expected_env_keys = set(OBS_KEYS_V3)
+    expected_env_keys = set(OBS_KEYS)
     for zero_load_id in ("QTank-v1", "bio"):
         env0 = make(zero_load_id, seed=0)
         obs0, _ = env0.reset()
@@ -675,16 +675,12 @@ def test_observe_and_public_runner_physical_units_true_engineering_scale():
     apply phys_map cleanly (with and without slot permutations) on mechanistic plants."""
     from hflash.bench.runner import PublicRunner
     from hflash.control.baselines import StaticMPC
-    from hflash.envs.single_env import observe_with_units
 
     for pname, min_cv_phys in (("fccu", 900.0), ("qtank", 2.0)):
         for perm in (False, True):
             b = build_mech(2, seed=21, plants=(pname,), dims="compact", nseg=2, permute_slots=perm)
             st = reset(b)
             obs_p = observe(b, st, 0, units="physical")
-            obs_alias = observe_with_units(b, st, 0, units="physical")
-            for key in OBS_KEYS:
-                assert torch.equal(obs_p[key], obs_alias[key]), f"{pname} perm={perm}: observe vs alias mismatch on {key}"
             assert float(obs_p["cv_value"].max()) > min_cv_phys, (
                 f"{pname} perm={perm}: expected engineering units > {min_cv_phys}, got max={float(obs_p['cv_value'].max())}"
             )
@@ -727,7 +723,7 @@ def test_vec_env_batched_tensors_and_resume_next_window():
     # Seamless multi-window continuation on the exact same plants
     obs_w1, win_info = env.resume_next_window()
     assert win_info["window"] == 1
-    assert set(obs_w1.keys()) == set(OBS_KEYS_V3)
+    assert set(obs_w1.keys()) == set(OBS_KEYS)
     _, r1, _, _, _ = env.step(a0)
     assert torch.isfinite(r1).all()
 
@@ -740,20 +736,13 @@ def test_vec_env_batched_tensors_and_resume_next_window():
 
 
 def test_all_five_wrappers():
-    # 1. FlatObsWrapper (inherits locked obs_version; v1 keeps exact 26-key frozen layout, v3 preserves all 34 keys)
-    base_v1 = make("QTank-v1", units="normalized", seed=12, nseg=3, obs_version="v1")
-    w_flat_v1 = FlatObsWrapper(base_v1)
-    fobs_v1, _ = w_flat_v1.reset()
-    assert fobs_v1.shape == (flat_obs_dim(base_v1.ncv, base_v1.nmv, obs_version="v1"),)
-    assert w_flat_v1.observation_space.contains(fobs_v1)
-    assert set(w_flat_v1.feature_slices.keys()) == set(OBS_KEYS)
-
+    # 1. FlatObsWrapper (single canonical 36-key OBS_KEYS layout)
     base = make("QTank-v1", units="normalized", seed=12, nseg=3)
     w_flat = FlatObsWrapper(base)
     fobs, _ = w_flat.reset()
-    assert fobs.shape == (flat_obs_dim(base.ncv, base.nmv, obs_version="v3"),)
+    assert fobs.shape == (flat_obs_dim(base.ncv, base.nmv),)
     assert w_flat.observation_space.contains(fobs)
-    assert set(w_flat.feature_slices.keys()) == set(OBS_KEYS_V3)
+    assert set(w_flat.feature_slices.keys()) == set(OBS_KEYS)
     fobs2, _, _, _, _ = w_flat.step(np.zeros(base.nmv, dtype=np.float32))
     assert fobs2.shape == fobs.shape
 
@@ -840,44 +829,43 @@ def test_pr3_realism_families_and_builder_speedups():
     assert bool((bm1.k_first > 0).any()), "next_mech_window k_first must use seg_k[:, s0+1]!"
 
 
-def test_issue_520_locked_obs_versions_peer_invariance_flat_roundtrip_and_capabilities():
-    """#520: obs_version locks DictSpace, observe(), and flat layout across solo/mixed, normal/conflict,
-    limit-activation, terminal, and post-reset ticks with zero peer dependence and explicit capabilities."""
+def test_issue_520_canonical_obs_peer_invariance_and_flat_roundtrip():
+    """Canonical 36-key OBS_KEYS locks DictSpace, observe(), and flat layout across solo/mixed,
+    normal/conflict, limit-activation, terminal, and post-reset ticks with zero peer dependence."""
     from hflash.envs.wrappers import flatten_obs, unflatten_obs
 
-    # 1. ordinary & constraint_conflict_cascade x solo (n=1) & vec (n=4) x v1/v2/v3 -> contains() ALWAYS True!
-    for ver, exp_keys in (("v1", OBS_KEYS), ("v2", OBS_KEYS_V2), ("v3", OBS_KEYS_V3)):
-        for fam in ("standard_v2", "constraint_conflict_cascade"):
-            for n in (1, 4):
-                vector = n > 1
-                env = (
-                    make_vec(fam, num_envs=n, seed=2, dims=(12, 5), device="cpu", units="normalized", tensors=False, obs_version=ver)
-                    if vector
-                    else make(fam, seed=2, dims=(12, 5), device="cpu", units="normalized", obs_version=ver)
-                )
-                obs, info = env.reset()
-                assert info["obs_version"] == ver
-                assert set(env.observation_space.spaces.keys()) == set(exp_keys)
-                assert set(obs.keys()) == set(exp_keys)
-                assert env.observation_space.contains(obs)
+    exp_keys = OBS_KEYS
+    # 1. ordinary & constraint_conflict_cascade x solo (n=1) & vec (n=4) -> contains() ALWAYS True!
+    for fam in ("standard_v2", "constraint_conflict_cascade"):
+        for n in (1, 4):
+            vector = n > 1
+            env = (
+                make_vec(fam, num_envs=n, seed=2, dims=(12, 5), device="cpu", units="normalized", tensors=False)
+                if vector
+                else make(fam, seed=2, dims=(12, 5), device="cpu", units="normalized")
+            )
+            obs, _ = env.reset()
+            assert set(env.observation_space.spaces.keys()) == set(exp_keys)
+            assert set(obs.keys()) == set(exp_keys)
+            assert env.observation_space.contains(obs)
 
-                a0 = np.zeros((n, 5) if vector else (5,), np.float32)
-                for _ in range(4):
-                    obs_s, _, _, _, _ = env.step(a0)
-                    assert set(obs_s.keys()) == set(exp_keys)
-                    assert env.observation_space.contains(obs_s)
+            a0 = np.zeros((n, 5) if vector else (5,), np.float32)
+            for _ in range(4):
+                obs_s, _, _, _, _ = env.step(a0)
+                assert set(obs_s.keys()) == set(exp_keys)
+                assert env.observation_space.contains(obs_s)
 
-                # Trigger terminal tick with NaN action & verify post-reset preserves identical contract
-                a_nan = np.full_like(a0, np.nan)
-                obs_term, _, term, _, _ = env.step(a_nan)
-                assert bool(np.all(term))
-                assert set(obs_term.keys()) == set(exp_keys)
-                assert env.observation_space.contains(obs_term)
-                obs_re, _ = env.reset()
-                assert set(obs_re.keys()) == set(exp_keys)
-                assert env.observation_space.contains(obs_re)
+            # Trigger terminal tick with NaN action & verify post-reset preserves identical contract
+            a_nan = np.full_like(a0, np.nan)
+            obs_term, _, term, _, _ = env.step(a_nan)
+            assert bool(np.all(term))
+            assert set(obs_term.keys()) == set(exp_keys)
+            assert env.observation_space.contains(obs_term)
+            obs_re, _ = env.reset()
+            assert set(obs_re.keys()) == set(exp_keys)
+            assert env.observation_space.contains(obs_re)
 
-    # 2. First limit-conflict tick (`k == cap.k0` with `narrow_lim=True`) preserves exact locked 34 keys!
+    # 2. First limit-conflict tick (`k == cap.k0` with `narrow_lim=True`) preserves exact canonical 36 keys!
     b_conf = build(4, seed=2, family="constraint_conflict_cascade", dims=(12, 5), device="cpu")
     assert b_conf.cap is not None
     b_conf.cap.narrow_lim[:] = True
@@ -885,14 +873,14 @@ def test_issue_520_locked_obs_versions_peer_invariance_flat_roundtrip_and_capabi
     b_conf.cap.k0[:, 0] = 2
     b_conf.cap.cap_lo[:, 0] = 0.85
     b_conf.cap.cap_hi[:, 0] = 0.90
-    env_conf = make_vec(b_conf, device="cpu", tensors=False, obs_version="v3")
+    env_conf = make_vec(b_conf, device="cpu", tensors=False)
     o0, _ = env_conf.reset()
     assert env_conf.observation_space.contains(o0)
     for _ in range(4):
         ok, _, _, _, _ = env_conf.step(np.zeros((4, 5), np.float32))
-        assert set(ok.keys()) == set(OBS_KEYS_V3) and env_conf.observation_space.contains(ok)
+        assert set(ok.keys()) == set(OBS_KEYS) and env_conf.observation_space.contains(ok)
 
-    # 3. Solo vs mixed batch invariance: unexposed unit gets identical 34 keys & values regardless of peers!
+    # 3. Solo vs mixed batch invariance: unexposed unit gets identical 36 keys & values regardless of peers!
     checked_peer = False
     for sd in (2, 1, 3, 4, 5):
         bm = build(8, seed=sd, family="constraint_conflict_cascade", dims=(12, 5), device="cpu")
@@ -900,34 +888,28 @@ def test_issue_520_locked_obs_versions_peer_invariance_flat_roundtrip_and_capabi
             continue
         ix = int((~bm.cap.expose_obs).nonzero()[0].item())
         solo = bm.select_units(torch.tensor([ix]))
-        x_mix = observe(bm, reset(bm), 0, obs_version="v3")
-        y_solo = observe(solo, reset(solo), 0, obs_version="v3")
-        assert set(x_mix.keys()) == set(y_solo.keys()) == set(OBS_KEYS_V3)
+        x_mix = observe(bm, reset(bm), 0)
+        y_solo = observe(solo, reset(solo), 0)
+        assert set(x_mix.keys()) == set(y_solo.keys()) == set(OBS_KEYS)
         assert float(x_mix["mv_ach_known"][ix].sum().item()) == 0.0
-        for k in OBS_KEYS_V3:
+        for k in OBS_KEYS:
             assert torch.equal(x_mix[k][ix], y_solo[k][0]), f"solo vs mixed mismatch on {k}"
         checked_peer = True
         break
     assert checked_peer
 
-    # 4. Frozen v1 flat width (12x5 == 293) vs v3 lossless flatten_obs / unflatten_obs roundtrip
-    assert flat_obs_dim(12, 5) == 293
-    assert flat_obs_dim(12, 5, obs_version="v1") == 293
-    assert flat_obs_dim(12, 5, obs_version="v3") == 18 * 12 + 14 * 5 + 12 * 5 + 1
-    obs_rt = observe(b_conf, reset(b_conf), 2, obs_version="v3")
-    flat_v3, slices_v3 = flatten_obs(obs_rt, batched=True, obs_version="v3")
-    assert set(slices_v3.keys()) == set(OBS_KEYS_V3)
-    restored = unflatten_obs(flat_v3, 12, 5, obs_version="v3", batched=True)
-    for k in OBS_KEYS_V3:
-        assert torch.allclose(restored[k], obs_rt[k].float(), atol=0.0, rtol=0.0), f"v3 roundtrip drift on {k}"
-
-    # 5. Capability requirement fails loud instead of silently downgrading on v1/v2
-    with pytest.raises(ValueError, match="lacks required capabilities"):
-        make("constraint_conflict_cascade", obs_version="v1", require_capabilities=("mv_feedback",))
-    with pytest.raises(ValueError, match="lacks required capabilities"):
-        make_vec("constraint_conflict_cascade", num_envs=2, obs_version="v2", require_capabilities=("mv_feedback",))
-    ok_env = make("constraint_conflict_cascade", obs_version="v3", require_capabilities=("bound_active", "mv_feedback", "mv_lim_conflict"))
-    assert ok_env.obs_capabilities == {"bound_active": True, "mv_feedback": True, "mv_lim_conflict": True}
+    # 4. Canonical flat width (18*12 + 16*5 + 12*5 + 1 == 357) & lossless flatten_obs / unflatten_obs roundtrip
+    assert flat_obs_dim(12, 5) == 18 * 12 + 16 * 5 + 12 * 5 + 1
+    obs_rt = observe(b_conf, reset(b_conf), 2)
+    flat_obs, slices = flatten_obs(obs_rt, batched=True)
+    assert set(slices.keys()) == set(OBS_KEYS)
+    restored = unflatten_obs(flat_obs, 12, 5, batched=True)
+    for k in OBS_KEYS:
+        if obs_rt[k].dtype == torch.int64:
+            assert restored[k].dtype == torch.int64
+            assert torch.equal(restored[k], obs_rt[k]), f"canonical roundtrip drift on {k}"
+        else:
+            assert torch.allclose(restored[k], obs_rt[k].float(), atol=0.0, rtol=0.0), f"canonical roundtrip drift on {k}"
 
 
 def test_issue_521_strict_mixture_validation_and_mechanism_realization():

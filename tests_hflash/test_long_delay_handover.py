@@ -23,7 +23,7 @@ from hflash.plants import (
     compute_paired_lag0_correlations,
     make_long_delay_pid_handover_batch,
 )
-from hflash.protocol.obs import OBS_KEYS_V3, PublicSpec, permute_action
+from hflash.protocol.obs import OBS_KEYS, PublicSpec, permute_action
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 EXPORT_SCRIPT = REPO_ROOT / "scripts" / "export_hflash.py"
@@ -259,7 +259,7 @@ def test_multi_scale_compatibility(n_cv: int, n_mv: int, n_units: int):
     assert tr["du"].shape == (n_units, t_pre, n_mv)
     assert tr["dy"].shape == (n_units, t_pre, n_cv)
     assert tr["action"].shape == (n_units, t_pre, n_mv)
-    assert set(OBS_KEYS_V3).issubset(set(tr["obs"].keys()))
+    assert set(OBS_KEYS).issubset(set(tr["obs"].keys()))
     assert tr["obs"]["cv_value"].shape == (n_units, t_pre, n_cv)
     assert tr["obs"]["mv_pos"].shape == (n_units, t_pre, n_mv)
 

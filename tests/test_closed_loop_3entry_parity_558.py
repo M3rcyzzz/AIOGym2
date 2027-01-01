@@ -1534,3 +1534,286 @@ def test_round2_incomplete_write_point_config_rejected_explicitly() -> None:
     assert mv_ok["drive_limits"]["lo"] == pytest.approx(0.05)
     assert mv_ok["drive_limits"]["hi"] == pytest.approx(0.95)
     assert mv_ok["drive_limits"]["max_delta"] == pytest.approx(float(b_ok.c["slew"][0, 0].item()))
+
+
+# ---------------------------------------------------------------------------
+# 9. Unified `ordered_pipelined` Verified In-Flight Base: delay=1, No-Fake-Receipt & Replay Parity
+# ---------------------------------------------------------------------------
+def test_ordered_pipelined_delay1_3entry_parity_no_fake_receipt_and_replay_parity(tmp_path: Path) -> None:
+    """Verify:
+      1. `delay_ticks=1` (`ordered_pipelined`, `no_send`) has exact Train == Public(norm/phys) == Delivery parity (< 1e-5).
+      2. `ControlV1Session` NEVER treats an unconfirmed prior network proposal as a verified in-flight base
+         when no real DCS `.sent` receipt arrives (stays anchored on `applied` in both `advisory` and `shadow`).
+      3. Bulk historical `ingest()` + single `suggest(t_k)` replay matches stepwise live `suggest()` bit-for-bit
+         for `ordered_pipelined` (`delay=1`) `req_eff` (`last_request`), `base`, `delta`, and `proposed`.
+      4. Explicit `zero_delta_policy="resend_effective"` keeps `base == applied` even when a packet is pending.
+    """
+    net = _make_active_policy(window=16, refresh=8, deadband=0.02, seed=558202, head_std=0.22)
+    batch_raw = _build_single_loop_wired_batch(
+        2,
+        seed=558202,
+        wired=True,
+        period_ticks=1,
+        delay_ticks=1,
+        write_offset=20.0,
+        write_scale=10.0,
+        initial_sp=23.0,
+    )
+    batch = _freeze_and_thaw(
+        batch_raw,
+        tmp_path,
+        "delay1",
+        plant_registry={"wired_3entry_loop_558": _make_single_loop_plant},
+    )
+
+    tr = _run_training_autonomous(batch, net, steps=16)
+    pub_n = _run_public_bench_autonomous(batch, net, steps=16, units="normalized")
+    pub_p = _run_public_bench_autonomous(batch, net, steps=16, units="physical")
+    deliv = _run_delivery_v1_autonomous(batch, net, steps=16, name="delay1")
+    _assert_3entry_parity(tr, pub_n, pub_p, deliv, atol=1e-5, adopted_scale=10.0, label="delay1")
+    assert tr["packets_sent"] == deliv["packets_sent"] > 0
+    assert tr["settled_clipped"] == 0
+
+    # 2. No fake receipt: if NO real `.sent` arrives at k=1, Delivery MUST stay anchored on `applied` (23.0)!
+    st0 = hflash_reset(batch, calm=True)
+    obs0 = hflash_observe(batch, st0, 0, units="physical", unpaired=False)
+    pt = build_v1_point_table_from_wiring("no_fake_rcpt", batch, obs0, episode=0, units="physical")
+    dt_s = float(obs0["dt"][0].item())
+    t0 = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc)
+    t1 = t0 + timedelta(seconds=dt_s)
+    contract = build_obs_contract(net.cfg, use_archive_after_warmup=False)
+    for dmode in ("advisory", "shadow"):
+        sess_nf = ControlV1Session(
+            pt,
+            policy=net,
+            decision_mode=dmode,
+            allow_independent_mv=True,
+            obs_contract=contract,
+            use_archive=False,
+        )
+        evs0 = build_v1_events_from_wiring(batch, obs0, st0, 0, t0, dt_s=dt_s, prev_step_transport=None)
+        sess_nf.ingest(evs0)
+        dec0 = sess_nf.suggest(t0)
+        assert dec0["moves"]["valve_pos"]["status"] == "suggest"
+        assert dec0["moves"]["valve_pos"]["base"] == pytest.approx(23.0, abs=1e-9)
+        assert abs(float(dec0["moves"]["valve_pos"]["proposed"]) - 23.0) > 1e-3
+
+        # Tick 1 with NO `.sent` event (site never executed the prior suggestion!): base MUST remain 23.0!
+        evs1 = build_v1_events_from_wiring(batch, obs0, st0, 0, t1, dt_s=dt_s, prev_step_transport=None)
+        sess_nf.ingest(evs1)
+        dec1 = sess_nf.suggest(t1)
+        assert dec1["moves"]["valve_pos"]["base"] == pytest.approx(23.0, abs=1e-9)
+        assert dec1["request_states"]["valve_pos"]["pending_count"] == 0
+
+    # 3. Bulk-ingest replay vs stepwise live parity for `ordered_pipelined` `delay=1` with real `.sent`/`.ack`
+    live_sess = deliv["sessions"][0]
+    all_evs: list[dict[str, Any]] = []
+    for sig, rec in live_sess._events:
+        ev_d: dict[str, Any] = {
+            "signal": sig,
+            "value": rec.value,
+            "sampled_at": format_iso8601(rec.sampled_at),
+            "available_at": format_iso8601(rec.available_at),
+            "quality": rec.quality,
+            "sequence": rec.sequence,
+        }
+        if rec.request_id is not None:
+            ev_d["request_id"] = rec.request_id
+        all_evs.append(ev_d)
+
+    t_last = t0 + timedelta(seconds=15 * dt_s)
+    replay_sess = ControlV1Session(
+        deliv["point_tables"][0],
+        policy=net,
+        decision_mode="shadow",
+        allow_independent_mv=True,
+        obs_contract=contract,
+        use_archive=False,
+    )
+    replay_sess.ingest(all_evs)
+    dec_live_last = live_sess.suggest(t_last)
+    dec_replay_last = replay_sess.suggest(t_last)
+    assert dec_replay_last["moves"]["valve_pos"]["base"] == pytest.approx(
+        dec_live_last["moves"]["valve_pos"]["base"], abs=1e-9
+    )
+    assert dec_replay_last["moves"]["valve_pos"]["proposed"] == pytest.approx(
+        dec_live_last["moves"]["valve_pos"]["proposed"], abs=1e-9
+    )
+    assert dec_replay_last["moves"]["valve_pos"]["delta"] == pytest.approx(
+        dec_live_last["moves"]["valve_pos"]["delta"], abs=1e-9
+    )
+    assert torch.allclose(
+        torch.tensor(replay_sess._history_rows, dtype=torch.float32),
+        torch.tensor(live_sess._history_rows, dtype=torch.float32),
+        atol=1e-6,
+    )
+
+    # 4. Explicit `zero_delta_policy="resend_effective"` stays anchored on `applied`, NOT `last_pending_target`
+    import copy
+
+    pt_re = copy.deepcopy(pt)
+    pt_re["mv"]["valve_pos"]["zero_delta_policy"] = "resend_effective"
+    sess_re = ControlV1Session(
+        pt_re,
+        policy=net,
+        decision_mode="advisory",
+        allow_independent_mv=True,
+        obs_contract=contract,
+        use_archive=False,
+    )
+    evs0 = build_v1_events_from_wiring(batch, obs0, st0, 0, t0, dt_s=dt_s, prev_step_transport=None)
+    sess_re.ingest(evs0)
+    sess_re.suggest(t0)
+    evs1_with_sent = build_v1_events_from_wiring(batch, obs0, st0, 0, t1, dt_s=dt_s, prev_step_transport=None) + [
+        {
+            "signal": "valve_pos.sent",
+            "value": 23.5,
+            "sampled_at": format_iso8601(t0),
+            "available_at": format_iso8601(t1),
+            "quality": "good",
+            "request_id": "1",
+        }
+    ]
+    sess_re.ingest(evs1_with_sent)
+    dec1_re = sess_re.suggest(t1)
+    assert dec1_re["request_states"]["valve_pos"]["pending_count"] == 1
+    assert dec1_re["moves"]["valve_pos"]["base"] == pytest.approx(23.0, abs=1e-9)
+
+
+def test_round2_m6_m7deep_delivery_v1_obs_mv_pos_applied_base_parity() -> None:
+    """Regression: `_M6ControlV1Bridge` (serving `M6Policy` & `M7DeepPolicy`) MUST feed effective/applied
+    `st['applied_base']` into observation `mv_pos` (matching Hflash `observe()['mv_write_point_pos']` and
+    bulk-ingest history replay), while keeping `st['base']` (`last_pending_target`) strictly for
+    next-delta conversion & absolute `proposed` issuance."""
+    from aio.m6.controller import AIOM6ControlV1Session
+    from aio.m7.deep_policy import M7DeepConfig, M7DeepPolicy
+
+    torch.manual_seed(558901)
+    cfg = M7DeepConfig(
+        size="custom",
+        d_ch=32,
+        d_edge=16,
+        n_layers=2,
+        n_heads=2,
+        d_ff=64,
+        max_lag=16,
+        temp_window=8,
+        obs_version="clean_v2",
+        action_space="box_v2",
+        skip_cv_tail=True,
+    )
+    pol = M7DeepPolicy(cfg).eval()
+    g = torch.Generator().manual_seed(558918)
+    with torch.no_grad():
+        pol.mu_head[3].weight.normal_(0.0, 0.25, generator=g)
+        if pol.latent_readout is not None:
+            pol.latent_readout.delta_a_head.weight.normal_(0.0, 0.10, generator=g)
+        if pol.ms_ema is not None:
+            pol.ms_ema.out_proj.weight.normal_(0.0, 0.05, generator=g)
+
+    steps = 12
+    import aio.m6.controller as _m6_ctrl_mod
+
+    orig_extract = _m6_ctrl_mod.extract_m6_step_features
+    for delay_ticks in (1, 3):
+        batch = _build_single_loop_wired_batch(
+            1,
+            seed=558901 + delay_ticks,
+            wired=True,
+            period_ticks=1,
+            delay_ticks=delay_ticks,
+            write_offset=20.0,
+            write_scale=10.0,
+            initial_sp=23.0,
+        )
+
+        # 1) Stepwise live Delivery `AIOM6ControlV1Session` rollout (sending ONLY `move["proposed"]`)
+        st_d = hflash_reset(batch, calm=True)
+        obs0_d = hflash_observe(batch, st_d, 0, units="physical")
+        pt = build_v1_point_table_from_wiring(f"m7deep_d{delay_ticks}", batch, obs0_d, episode=0, units="physical")
+        sess = AIOM6ControlV1Session(
+            pt, policy=pol, device="cpu", decision_mode="shadow", allow_independent_mv=True, compact_ms=False
+        )
+        seen_live_mv_pos: list[float] = []
+
+        def _spy_live(obs_d: Mapping[str, Any], *args: Any, **kwargs: Any) -> Any:
+            seen_live_mv_pos.append(float(obs_d["mv_pos"][0, 0].item()))
+            return orig_extract(obs_d, *args, **kwargs)
+
+        dt_s = float(obs0_d["dt"][0].item())
+        t0 = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc)
+        prev_transport: Optional[StepTransportReceipt] = None
+        hflash_wp_pos: list[float] = []
+        deliv_bases: list[float] = []
+        deliv_deltas: list[float] = []
+        deliv_proposed: list[float] = []
+        all_evs: list[dict[str, Any]] = []
+        _m6_ctrl_mod.extract_m6_step_features = _spy_live
+        try:
+            for k in range(steps):
+                obs_d = hflash_observe(batch, st_d, k, units="physical")
+                hflash_wp_pos.append(float(obs_d["mv_write_point_pos"][0, 0].item()))
+                t_k = t0 + timedelta(seconds=k * dt_s)
+                evs = build_v1_events_from_wiring(batch, obs_d, st_d, 0, t_k, dt_s=dt_s, prev_step_transport=prev_transport)
+                all_evs.extend(evs)
+                sess.ingest(evs)
+                dec = sess.suggest(t_k)
+                mv_out = dec["moves"]["valve_pos"]
+                deliv_bases.append(float(mv_out["base"]))
+                deliv_deltas.append(float(mv_out["delta"]))
+                prop_eng = float(mv_out["proposed"])
+                deliv_proposed.append(prop_eng)
+                send_mask = torch.tensor([[mv_out["status"] == "suggest"]], dtype=torch.bool)
+                cmd_t = torch.tensor([[prop_eng]], dtype=batch.dtype)
+                st_d, _ = hflash_step(
+                    batch,
+                    st_d,
+                    cmd_t,
+                    k,
+                    guard_mode="adaptive",
+                    calm=True,
+                    unpermute=True,
+                    command_mode="absolute",
+                    command_mask=send_mask,
+                )
+                prev_transport = extract_step_transport_receipt(batch, st_d, episode=0)
+        finally:
+            _m6_ctrl_mod.extract_m6_step_features = orig_extract
+
+        # 2) Verify tick-by-tick `mv_pos` observed by M7DeepPolicy matches Hflash effective SP exactly!
+        assert len(seen_live_mv_pos) == steps
+        max_mv_pos_diff = max(abs(a - b) for a, b in zip(seen_live_mv_pos, hflash_wp_pos))
+        assert max_mv_pos_diff < 1e-6, f"delay={delay_ticks}: live mv_pos vs Hflash effective SP diff={max_mv_pos_diff:.3e}"
+        # For delay=3, tick 2 still has effective SP == 23.0 while `base` (last_pending_target) has already moved!
+        if delay_ticks == 3:
+            assert hflash_wp_pos[2] == pytest.approx(23.0, abs=1e-6)
+            assert seen_live_mv_pos[2] == pytest.approx(23.0, abs=1e-6)
+            assert abs(deliv_bases[2] - 23.0) > 1e-3
+            assert deliv_bases[2] == pytest.approx(deliv_proposed[1], abs=1e-6)
+            assert deliv_proposed[2] == pytest.approx(deliv_bases[2] + deliv_deltas[2], abs=1e-6)
+
+        # 3) Bulk-ingest history replay MUST match stepwise live identically (0/12 tick divergences!)
+        replay_sess = AIOM6ControlV1Session(
+            pt, policy=pol, device="cpu", decision_mode="shadow", allow_independent_mv=True, compact_ms=False
+        )
+        seen_replay_mv_pos: list[float] = []
+
+        def _spy_replay(obs_d: Mapping[str, Any], *args: Any, **kwargs: Any) -> Any:
+            seen_replay_mv_pos.append(float(obs_d["mv_pos"][0, 0].item()))
+            return orig_extract(obs_d, *args, **kwargs)
+
+        replay_sess.ingest(all_evs)
+        _m6_ctrl_mod.extract_m6_step_features = _spy_replay
+        try:
+            ts_grid = [t0 + timedelta(seconds=k * dt_s) for k in range(steps)]
+            dec_replay_last = replay_sess.suggest(ts_grid[-1], decision_timestamps=ts_grid)
+        finally:
+            _m6_ctrl_mod.extract_m6_step_features = orig_extract
+
+        assert len(seen_replay_mv_pos) == steps
+        max_replay_pos_diff = max(abs(a - b) for a, b in zip(seen_replay_mv_pos, seen_live_mv_pos))
+        assert max_replay_pos_diff < 1e-6, f"delay={delay_ticks}: replay vs live mv_pos diff={max_replay_pos_diff:.3e}"
+        rep_mv = dec_replay_last["moves"]["valve_pos"]
+        assert float(rep_mv["base"]) == pytest.approx(deliv_bases[-1], abs=1e-9)
+        assert float(rep_mv["delta"]) == pytest.approx(deliv_deltas[-1], abs=1e-9)
+        assert float(rep_mv["proposed"]) == pytest.approx(deliv_proposed[-1], abs=1e-9)

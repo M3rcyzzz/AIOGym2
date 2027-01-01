@@ -63,11 +63,11 @@ def test_742_exact_repro_standard_v2_k414_and_720_steps() -> None:
             o_def = observe(b, s, k, units="physical")
             o_opt = observe(b, s, k, units="physical", include_cv_limit_semantics=True)
 
-            # Bit-exact backward compatibility by default
+            # Canonical 36-key default vs opt-in 38-key CV limit semantics
             assert "cv_lo_is_process_limit" not in o_def
             assert "cv_hi_is_process_limit" not in o_def
-            assert len(o_def) == 34
-            assert len(o_opt) == 36
+            assert len(o_def) == 36
+            assert len(o_opt) == 38
             assert set(o_opt.keys()) == set(o_def.keys()) | {
                 "cv_lo_is_process_limit",
                 "cv_hi_is_process_limit",
@@ -380,20 +380,19 @@ def test_742_mechanistic_preserve_track_limits_one_sided_two_sided_perm_and_viol
     assert float(o_v["cv_lo_is_process_limit"][1, r_31]) == 0.0 and float(out_v.viol[1, r_31]) == 0.0
 
 
-def test_742_protocol_versions_permutation_numpy_and_gauge_aug_invariance() -> None:
-    """Verify obs_version v1/v2/v3, NumPy & Torch build_obs, 1D/2D apply_permutation, and gauge_aug invariance."""
+def test_742_protocol_canonical_permutation_numpy_and_gauge_aug_invariance() -> None:
+    """Verify canonical 36-key OBS_KEYS, NumPy & Torch build_obs, 1D/2D apply_permutation, and gauge_aug invariance."""
     b = _build_audit_linear_batch(n=4, nseg=2, seed=9001)
     s = reset(b)
 
-    for ver, base_n in (("v1", 26), ("v2", 28), ("v3", 34)):
-        o_def = observe(b, s, 0, obs_version=ver)
-        o_opt = observe(b, s, 0, obs_version=ver, include_cv_limit_semantics=True)
-        assert len(o_def) == base_n
-        assert "cv_lo_is_process_limit" not in o_def and "cv_hi_is_process_limit" not in o_def
-        assert len(o_opt) == base_n + 2
-        assert "cv_lo_is_process_limit" in o_opt and "cv_hi_is_process_limit" in o_opt
-        for k in o_def:
-            assert torch.equal(o_def[k], o_opt[k])
+    o_def = observe(b, s, 0)
+    o_opt = observe(b, s, 0, include_cv_limit_semantics=True)
+    assert len(o_def) == 36
+    assert "cv_lo_is_process_limit" not in o_def and "cv_hi_is_process_limit" not in o_def
+    assert len(o_opt) == 38
+    assert "cv_lo_is_process_limit" in o_opt and "cv_hi_is_process_limit" in o_opt
+    for k in o_def:
+        assert torch.equal(o_def[k], o_opt[k])
 
     # Explicit 1D & 2D apply_permutation on Torch and NumPy observations + cv_mask <= 0.5 zeroing
     B, ncv, nmv = 2, 4, 2
@@ -587,23 +586,22 @@ def test_742_runners_and_wired_composition() -> None:
     # Wired batch: clean composition of include_wiring_role + include_cv_limit_semantics + observe_wired
     bw = build_dev_diag_batch("dev-wired-normal-12x5")
     sw = reset(bw)
-    ow_def = observe(bw, sw, 0, units="physical", obs_version="v3")
-    ow_sem = observe(bw, sw, 0, units="physical", obs_version="v3", include_cv_limit_semantics=True)
+    ow_def = observe(bw, sw, 0, units="physical")
+    ow_sem = observe(bw, sw, 0, units="physical", include_cv_limit_semantics=True)
     ow_both = observe(
         bw,
         sw,
         0,
         units="physical",
-        obs_version="v3",
         include_wiring_role=True,
         include_cv_limit_semantics=True,
     )
-    ow_tel_def = observe_wired(bw, sw, 0, units="physical", obs_version="v3")
-    ow_tel_sem = observe_wired(bw, sw, 0, units="physical", obs_version="v3", include_cv_limit_semantics=True)
+    ow_tel_def = observe_wired(bw, sw, 0, units="physical")
+    ow_tel_sem = observe_wired(bw, sw, 0, units="physical", include_cv_limit_semantics=True)
 
-    assert len(ow_def) == 58
-    assert len(ow_sem) == 60
-    assert len(ow_both) == 61
+    assert len(ow_def) == 60
+    assert len(ow_sem) == 62
+    assert len(ow_both) == 63
     assert "cv_lo_is_process_limit" not in ow_tel_def
     assert "cv_lo_is_process_limit" in ow_tel_sem and "cv_hi_is_process_limit" in ow_tel_sem
     assert torch.equal(ow_both["wiring_role_id"], ow_tel_sem["wiring_role_id"])

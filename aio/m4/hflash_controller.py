@@ -291,6 +291,7 @@ class AIOM4PublicController:
         self._mv_slew_nom0: Optional[torch.Tensor] = None
         self._mv_pos_f0: Optional[torch.Tensor] = None
         self._mv_norm_init: Optional[torch.Tensor] = None
+        self._wired_pending_base: Optional[torch.Tensor] = None
         self._last_encoded: Optional[dict[str, Optional[torch.Tensor]]] = None
 
     def reset(self, spec: PublicSpec) -> None:
@@ -838,11 +839,13 @@ class AIOM4PublicController:
         write_auth_mask: torch.Tensor,
         *,
         unbatched: bool,
+        cold_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Compute `obs_contract/v1` `prev_req` (`sent_clipped_norm_delta`) matching `ControlV1Session` (#558).
 
-        Clips the requested move `action * mv_slew` against available MV bounds `[mv_lo, mv_hi]` and
-        normalizes by `mv_slew_nom`, producing exact `(u_clipped - u_prev) / mv_slew_nom` in `[-1, 1]`
+        Clips the requested move `action * mv_slew` against available MV bounds `[mv_lo, mv_hi]`
+        (anchoring on the causal in-flight target under `ordered_pipelined` when `mv_pending_count > 0`)
+        and normalizes by `mv_slew_nom`, producing exact `(u_clipped - u_base) / mv_slew_nom` in `[-1, 1]`
         (identical across `units="normalized"`, `units="physical"`, and `ControlV1Session`).
         """
         dev = self.device
@@ -864,6 +867,25 @@ class AIOM4PublicController:
                 if mv_slew_raw is not None
                 else mv_slew_nom
             )
+            pend_raw = obs.get("mv_pending_count")
+            has_pend = (
+                (_to_tensor(pend_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2) > 0.5)
+                if pend_raw is not None
+                else torch.zeros_like(mv_pos, dtype=torch.bool)
+            )
+            wa_raw = obs.get("mv_write_auth")
+            wa_b = (
+                (_to_tensor(wa_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2) > 0.5)
+                if wa_raw is not None
+                else write_auth_mask.to(device=dev, dtype=torch.bool)
+            )
+            use_pb = has_pend & wa_b
+            if cold_mask is not None:
+                use_pb = use_pb & (~cold_mask.to(device=dev, dtype=torch.bool)[:, None])
+            if self._wired_pending_base is not None and self._wired_pending_base.shape == mv_pos.shape:
+                base_pos = torch.where(use_pb, self._wired_pending_base, mv_pos)
+            else:
+                base_pos = mv_pos
         else:
             mv_pos = _to_tensor(obs["mv_pos"], dev, f64, unbatched=unbatched, expected_ndim_batched=2)
             mv_lo = _to_tensor(obs["mv_lo"], dev, f64, unbatched=unbatched, expected_ndim_batched=2)
@@ -875,24 +897,31 @@ class AIOM4PublicController:
                 if mv_slew_nom_raw is not None
                 else mv_slew
             )
+            base_pos = mv_pos
         a_f64 = action.to(device=dev, dtype=f64).clamp(-1.0, 1.0)
         raw_delta = a_f64 * mv_slew
         if use_wired_wp:
-            up_avail = torch.minimum((mv_hi - mv_pos).clamp_min(0.0), mv_slew)
-            dn_avail = torch.minimum((mv_pos - mv_lo).clamp_min(0.0), mv_slew)
+            up_avail = torch.minimum((mv_hi - base_pos).clamp_min(0.0), mv_slew)
+            dn_avail = torch.minimum((base_pos - mv_lo).clamp_min(0.0), mv_slew)
             eff_delta = torch.where(
                 raw_delta >= 0.0,
                 torch.minimum(raw_delta, up_avail),
                 torch.maximum(raw_delta, -dn_avail),
             )
         else:
-            eff_delta = torch.minimum(torch.maximum(raw_delta, mv_lo - mv_pos), mv_hi - mv_pos)
+            eff_delta = torch.minimum(torch.maximum(raw_delta, mv_lo - base_pos), mv_hi - base_pos)
             eff_delta = torch.clamp(eff_delta, -mv_slew, mv_slew)
         safe_nom = mv_slew_nom.clamp_min(1e-12)
         valid = write_auth_mask.to(device=dev, dtype=torch.bool) & (mv_slew_nom > 1e-12)
         clipped = torch.where(valid, (eff_delta / safe_nom).clamp(-1.0, 1.0), torch.zeros_like(eff_delta))
         if use_wired_wp:
             clipped = torch.where(clipped.abs() <= 1e-6, torch.zeros_like(clipped), clipped)
+            next_pb = torch.where(
+                valid & (clipped.abs() > 0.0),
+                torch.minimum(torch.maximum(base_pos + eff_delta, mv_lo), mv_hi),
+                base_pos,
+            )
+            self._wired_pending_base = next_pb.detach().clone()
         return torch.nan_to_num(clipped, nan=0.0, posinf=1.0, neginf=-1.0).to(dtype=action.dtype)
 
     @torch.no_grad()
@@ -1029,7 +1058,7 @@ class AIOM4PublicController:
         a = torch.nan_to_num(a, nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
         a = a * write_auth_mask.to(a.dtype)
 
-        prev_req_clipped = self._clip_prev_req(obs, a, write_auth_mask, unbatched=unbatched)
+        prev_req_clipped = self._clip_prev_req(obs, a, write_auth_mask, unbatched=unbatched, cold_mask=cold_mask)
         # On wired public observations (`mv_write_auth` present), emit the exact limit-clipped move
         # matching `HflashPretrainArena` and `ControlV1Session` (`aio.control/v1`, #558), while keeping
         # legacy unwired rollouts 100% bit-identical.
@@ -1163,7 +1192,7 @@ class AIOM4PublicController:
 
         a_ext = _to_tensor(issued_action, self.device, torch.float32, unbatched=unbatched, expected_ndim_batched=2)
         a_ext = torch.nan_to_num(a_ext, nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0) * write_auth_mask.to(torch.float32)
-        self._prev_action = self._clip_prev_req(obs, a_ext, write_auth_mask, unbatched=unbatched).detach().clone()
+        self._prev_action = self._clip_prev_req(obs, a_ext, write_auth_mask, unbatched=unbatched, cold_mask=cold_mask).detach().clone()
         self._ctx = None
         self._tick += 1
 

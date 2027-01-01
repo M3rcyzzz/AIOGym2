@@ -127,14 +127,13 @@ No numerical gains, time constants, or dead times are entered. Any pair left `un
 
 When multiple inner regulatory loops are closed simultaneously on a coupled multivariable unit, closed-loop interaction across the inner loops can **invert the effective write-point sign** relative to a single-loop sign product. Any channel that is uncertified, undisclosed, singular/ill-conditioned, non-monotone (gain-reversing), or ambiguous **must remain `unknown`** (`direction_known = no`, `gain_sign = 0.0`) rather than falling back to bare-actuator sign or a single-loop product.
 
-#### Default vs. Opt-In Public Observation Disclosure (HFlash `Obs`)
+#### Public Observation Disclosure (HFlash `Obs`)
 
-HFlash strictly separates locked default observation fields from opt-in disclosure fields so existing benchmarks and controllers remain backward-compatible:
+HFlash emits one unified canonical observation schema (`OBS_KEYS`, 36 keys) across every runner and environment, always disclosing write-point direction certification alongside CV/MV readings, bounds, and feedback:
 
-| Scope / Opt-In Flag | Default Setting | Public Observation Fields | Semantics & Role-Masking Contract |
+| Scope | Default Setting | Public Observation Fields | Semantics & Role-Masking Contract |
 |---|---|---|---|
-| **Locked baseline observation** (`obs_version` `"v1"` / `"v2"` / `"v3"`) | Default (`include_wp_dir_prior=False`, `include_wiring_role=False`, `include_cv_limit_semantics=False`) | `gain_sign`, `pairing`, `mv_mask`, CV/MV values, bounds, slew, and `v2`/`v3` bound-active / achieved-feedback slots | Locked key set unchanged; uncertified, undisclosed, or gain-reversing write points always publish `gain_sign = 0.0` while preserving `pairing` link provenance |
-| **Write-point direction prior disclosure** (`include_wp_dir_prior=True`) | Opt-in on `observe` / runners (`False`); **default `True`** on `observe_wired` and `evaluate_with_delegation` | `mv_wp_dir_known` (`(B, M)` float `1.0` / `0.0`), `mv_wp_dir_provenance` (`(B, M)` int64 `PRIOR_PROV_*`) | `mv_wp_dir_known = 1.0` iff active (`mv_mask > 0.5`), paired, write-point prior verified, and `abs(gain_sign) > 0.5`. `PRIOR_PROV_*` IDs: `0` (`PRIOR_PROV_BARE_ACTUATOR`), `1` (`PRIOR_PROV_PLANT_NATIVE_SP`), `2` (`PRIOR_PROV_OUTER_PI_UNVERIFIED`), `3` (`PRIOR_PROV_OUTER_PI_CERTIFIED`), `4` (`PRIOR_PROV_UNKNOWN`), `5` (`PRIOR_PROV_CERTIFIED_ROLE_HIDDEN`). When `expose_role_to_policy=False`, hidden roles are strictly masked to `PRIOR_PROV_CERTIFIED_ROLE_HIDDEN=5` (when known) or `PRIOR_PROV_UNKNOWN=4` (when unknown) |
+| **Canonical observation (`OBS_KEYS`)** | Always present | CV/MV readings, bounds, bound-active flags, achieved-feedback & limit-conflict slots, `pairing`, `gain_sign`, `mv_wp_dir_known` (`(B, M)` float `1.0` / `0.0`), `mv_wp_dir_provenance` (`(B, M)` int64 `PRIOR_PROV_*`) | Single unified key set; uncertified, undisclosed, or gain-reversing write points publish `gain_sign = 0.0` and `mv_wp_dir_known = 0.0` while preserving `pairing` link provenance. `PRIOR_PROV_*` IDs: `0` (`PRIOR_PROV_BARE_ACTUATOR`), `1` (`PRIOR_PROV_PLANT_NATIVE_SP`), `2` (`PRIOR_PROV_OUTER_PI_UNVERIFIED`), `3` (`PRIOR_PROV_OUTER_PI_CERTIFIED`), `4` (`PRIOR_PROV_UNKNOWN`), `5` (`PRIOR_PROV_CERTIFIED_ROLE_HIDDEN`). When `expose_role_to_policy=False`, hidden roles are strictly masked to `PRIOR_PROV_CERTIFIED_ROLE_HIDDEN=5` (when known) or `PRIOR_PROV_UNKNOWN=4` (when unknown) |
 | **Policy-visible wiring role** (`include_wiring_role=True`) | Opt-in (`False`) | `wiring_role_id` (`(B, M)` int64) | Public MV-ordered role ID masked to unknown whenever `expose_role_to_policy=False` or unwired (see [docs/aio-control-v1.md](aio-control-v1.md) for HFlash enum IDs) |
 | **CV hard-limit vs. display-range masks** (`include_cv_limit_semantics=True`) | Opt-in (`False`) | `cv_lo_is_process_limit`, `cv_hi_is_process_limit` (`(B, C)` float `1.0` / `0.0`) | `1.0` iff `cv_lo` / `cv_hi` is an enforced operator process limit rather than a display range |
 
@@ -327,13 +326,8 @@ DCS/SCADA integrations exchange a static unit point table and per-cycle causal s
 }
 ```
 
-#### Opt-In Pipelined Execution Semantics, Version Stamping & Site Protocol Boundary
+#### Pipelined Execution Semantics & Site Protocol Boundary
 
-In HFlash wired execution (`hflash.wiring` / `hflash.work_order`), channels configured with `in_flight_policy="ordered_pipelined"` distinguish two delta-anchoring modes via `pipelined_delta_base`, each stamped with an explicit execution-semantics `env_version`:
+In HFlash wired execution (`hflash.wiring` / `hflash.work_order`), channels configured with `in_flight_policy="ordered_pipelined"` (outside explicit `zero_delta_policy="resend_effective"`) use a single clean execution rule: whenever `pending_count > 0`, delta moves anchor on `last_sent_target` so consecutive pipelined packets chain cleanly onto the in-flight target without even/odd lane splitting. `compute_batch_sha256` computes one complete `"hflash-batch"` digest covering all physics and compiled wiring fields.
 
-| Mode (`pipelined_delta_base`) | Status | `env_version` Stamp | Delta Anchor & Hashing Behavior |
-|---|---|---|---|
-| `"effective"` | **Default** | `"hflash-wiring-v1"` (unwired: `"hflash-unwired-v1"`) | Delta moves anchor on the current effective setpoint/command (`effective_sp` / `drive_cmd`), preserving bit-exact legacy pack serialization and digests |
-| `"last_sent_when_pending"` | **Opt-In** | `"hflash-wiring-v2-pipelined-last-sent"` | When `in_flight_policy="ordered_pipelined"` and `pending_count > 0`, delta moves anchor on `last_sent_target` so pipelined commands chain cleanly onto the in-flight target; `compute_batch_sha256(..., version="auto")` hashes both `pipelined_delta_base_id` and `env_version` |
-
-**Site wire protocol boundary (`aio.control/v1`)**: `aio.control/v1` adds **no new site schema fields** for write-point direction disclosure (`mv_wp_dir_*`) or `pipelined_delta_base`. Plant integrations continue to supply only the existing `aio.control/v1` fields (`links[].direction`, `links[].connected`, and optional adapter-handled `mv.<id>.in_flight_policy` in `{"single_in_flight", "ordered_pipelined", "unconfirmed"}`) defined in [docs/aio-control-v1.md](aio-control-v1.md) and [docs/aio-control-v1.schema.json](aio-control-v1.schema.json).
+**Site wire protocol boundary (`aio.control/v1`)**: `aio.control/v1` adds **no new site schema fields** for write-point direction disclosure (`mv_wp_dir_*`). Plant integrations continue to supply only the existing `aio.control/v1` fields (`links[].direction`, `links[].connected`, and optional adapter-handled `mv.<id>.in_flight_policy` in `{"single_in_flight", "ordered_pipelined", "unconfirmed"}`) defined in [docs/aio-control-v1.md](aio-control-v1.md) and [docs/aio-control-v1.schema.json](aio-control-v1.schema.json).

@@ -39,7 +39,6 @@ from aio.m4.action_compare import (
 )
 from aio.m4.core_v5 import M5Config, M5Policy, apply_small_gain_action_head_init
 from aio.m4.dev_diag_720 import (
-    DEFAULT_OBS_VERSION,
     build_dev_diag_batch,
     format_summary_table,
     run_dev_720_diagnostic,
@@ -209,7 +208,7 @@ def test_dev_diag_720_boundary_push_out_matches_7945531380_reference() -> None:
         pre_abs_sum = 0.0
         post_abs_sum = 0.0
         for k in range(720):
-            obs = hflash_observe(batch, st, k, units="physical", unpaired=False, obs_version=DEFAULT_OBS_VERSION)
+            obs = hflash_observe(batch, st, k, units="physical", unpaired=False)
             a = ctl_ref.act(obs)
             if k >= 384:
                 auth, clip = compute_public_write_auth_and_clip(obs, a, device=torch.device("cpu"), unbatched=False)

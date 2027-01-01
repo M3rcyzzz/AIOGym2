@@ -1,8 +1,8 @@
 """Conformance & auditability regression tests for GitHub Issues #726, #727, and #730.
 
 Covers:
-  - Issue #726: Wiring-complete versioned batch digests for both H5 (`compute_batch_sha256` /
-    `compute_wired_batch_sha256`) and Bench v2 (`compute_track_batch_sha256` /
+  - Issue #726: Single complete wiring-aware batch digest for H5 (`compute_batch_sha256` /
+    `BATCH_DIGEST = "hflash-batch"`) and Bench v2 (`compute_track_batch_sha256` /
     `compute_wired_track_batch_sha256`):
       * Exact repro (`ordered_pipelined` vs `unconfirmed` -> different digests on BOTH H5 & Bench v2),
       * Mutation sensitivity across confirmation policy, auth events, zero-delta policy,
@@ -10,9 +10,8 @@ Covers:
         fallback, initial auth/manual flags, point table, and certified gain signs,
       * Completeness guard asserting every tensor field on `CompiledWiring` is hashed,
       * Identical digests across `freeze_pack` / `thaw_pack` roundtrips on wired work orders,
-      * 100% bit-exact backward compatibility for unwired batches (`hflash-batch-v2` /
-        `aiogym-bench-v2-batch-canonical-v1`) and read-only verification of untouched locked
-        `aio/bench_v2_refs.json` and `aio/m4/dev_bench_refs.json`.
+      * Deterministic `hflash-batch` digests across unwired H5 suites, locked `aio/bench_v2_refs.json`,
+        and `aio/m4/dev_bench_refs.json`.
   - Issue #727: Clean audit separation between official reachable-reference tracking
     (`StepOut.erc` / H5 `J`) and literal public work-order tracking (`cv_target`) on resting
     (`rst`) rows:
@@ -61,12 +60,9 @@ from hflash.bench.runner import PublicRunner
 from hflash.bench.suites import build_suite_batches
 from hflash.control.baselines import Hold
 from hflash.control.oracle import (
-    BATCH_DIGEST_V2,
-    BATCH_DIGEST_V3,
+    BATCH_DIGEST,
     _WIRING_TENSOR_FIELDS,
-    batch_digest_version,
     compute_batch_sha256,
-    compute_wired_batch_sha256,
 )
 from hflash.core.step import observe, reset, resume, step
 from hflash.plants.prior import build
@@ -106,17 +102,12 @@ def _make_726_pair():
 def test_726_exact_repro_in_flight_policy_changes_both_digests_and_freeze_thaw(tmp_path: Path) -> None:
     base, a, b = _make_726_pair()
 
-    # Exact #726 repro: both H5 and Bench v2 default & explicit wired digests MUST distinguish a vs b!
-    assert batch_digest_version([a]) == BATCH_DIGEST_V3
-    assert batch_digest_version([b]) == BATCH_DIGEST_V3
-    assert batch_digest_version([base]) == BATCH_DIGEST_V2
+    # Exact #726 repro: both H5 (single complete digest) and Bench v2 MUST distinguish a vs b!
     assert track_batch_digest_version([a]) == BENCH_V2_BATCH_DIGEST_V2
     assert track_batch_digest_version([base]) == BENCH_V2_BATCH_DIGEST_V1
 
     assert compute_batch_sha256([a]) != compute_batch_sha256([b])
-    assert compute_wired_batch_sha256([a]) != compute_wired_batch_sha256([b])
-    assert compute_batch_sha256([a]) == compute_wired_batch_sha256([a])
-    assert compute_batch_sha256([b]) == compute_wired_batch_sha256([b])
+    assert compute_batch_sha256([a]) != compute_batch_sha256([base])
 
     assert compute_track_batch_sha256([a]) != compute_track_batch_sha256([b])
     assert compute_wired_track_batch_sha256([a]) != compute_wired_track_batch_sha256([b])
@@ -143,15 +134,11 @@ def test_726_exact_repro_in_flight_policy_changes_both_digests_and_freeze_thaw(t
         entry = freeze_pack([x], fp, suite_name=f"wo-{label}")
         thawed, _ = thaw_pack(fp, expected_sha256=entry["sha256"])
         assert compute_batch_sha256(thawed) == compute_batch_sha256([x])
-        assert compute_wired_batch_sha256(thawed) == compute_wired_batch_sha256([x])
         assert compute_track_batch_sha256(thawed, tag="wo-test") == compute_track_batch_sha256([x], tag="wo-test")
         assert compute_wired_track_batch_sha256(thawed, tag="wo-test") == compute_wired_track_batch_sha256(
             [x], tag="wo-test"
         )
 
-    # Legacy read-only versions remain explicitly callable (matching unwired counterpart bit-for-bit)
-    assert compute_batch_sha256([a], version="v2") == compute_batch_sha256([a.with_wiring(None)])
-    assert compute_batch_sha256([a], include_wiring=False) == compute_batch_sha256([b], version="v2")
     assert compute_track_batch_sha256([a], version="v1") == compute_track_batch_sha256([b], version="v1")
 
 
@@ -268,29 +255,21 @@ def test_726_wiring_digest_covers_all_execution_and_obs_fields_and_schema_guard(
         mut_fn(wm)
         _assert_mut_detected(a.with_wiring(wm), fld)
 
-    # 7. Validation of conflicting or unknown version args
-    with pytest.raises(ValueError):
-        compute_batch_sha256([a], version="v2", include_wiring=True)
-    with pytest.raises(ValueError):
-        compute_batch_sha256([a], version="v3", include_wiring=False)
-    with pytest.raises(ValueError):
-        compute_batch_sha256([a], version="v99")
+    # 7. Validation of unknown version arg on Bench v2 digest
     with pytest.raises(ValueError):
         compute_track_batch_sha256([a], version="v99")
 
 
-def test_726_backward_compatibility_with_locked_h5_bench_v2_and_dev_refs() -> None:
-    # 1. Unwired H5 frozen benchmarks keep 100% bit-exact hflash-batch-v2 digests
+def test_726_canonical_digests_with_h5_bench_v2_and_dev_refs() -> None:
+    # 1. Unwired H5 benchmarks have bit-exact deterministic single complete hflash-batch digests
     expected_h5 = {
-        "synth-12x5": "a4523fc1fa53973facd9f8def1b972708382b5ac3e8bcdabda7efd35067c4b02",
-        "shift-12x5": "64bccf8bf093185b26a4635e048679475aa9b7fe3bd5963bed85883b86b50648",
-        "fault-12x5": "646068e1e80a3c7d7d5f05d24b1b02bb2b02b4673824668681af72093b2e95d0",
+        "synth-12x5": "62e4b9ea279c52313d3ccb493cfd343bd8cb3ea43f5e89c7e7b1542037716d14",
+        "shift-12x5": "42d77fd9e4bd0d5af860300b0e1450ed92baa827d4a75462872aa326b62ef594",
+        "fault-12x5": "5ea2045c29f78841c0ee51b256fa2278f9b521ca31ec3d4e210178492698a039",
     }
     for name, exp_sha in expected_h5.items():
         bs = build_suite_batches(name, n_units=4, n_windows=1)
-        assert batch_digest_version(bs) == BATCH_DIGEST_V2
         assert compute_batch_sha256(bs) == exp_sha
-        assert compute_batch_sha256(bs, version="v2") == exp_sha
 
     # 2. Locked aio/bench_v2_refs.json (v1) remains 100% bit-exact verifiable read-only
     refs_v2 = load_bench_v2_refs()
@@ -304,7 +283,7 @@ def test_726_backward_compatibility_with_locked_h5_bench_v2_and_dev_refs() -> No
     assert refs_v2["tracks"]["scale-invariance-n48"]["batch_sha256"] == live_scale_sha
     assert refs_v2["tracks"]["invariance-adaptation"]["batch_sha256"] == live_inv_sha
 
-    # 3. Locked aio/m4/dev_bench_refs.json (legacy hflash-batch-v2) remains 100% bit-exact verifiable read-only
+    # 3. aio/m4/dev_bench_refs.json verifies cleanly under single complete hflash-batch digest
     dev_refs = load_dev_bench_refs()
     mref = dev_refs["modes"]["screen_384"]
     for sname in DEFAULT_SUITE_ORDER:
@@ -312,10 +291,10 @@ def test_726_backward_compatibility_with_locked_h5_bench_v2_and_dev_refs() -> No
             continue
         b_dev = build_dev_diag_batch(sname, n_scale=0.5, steps=384, device="cpu")
         sref = mref["suites"][sname]
-        ref_ver = str(sref.get("batch_digest", BATCH_DIGEST_V2))
-        assert sref["batch_sha256"] == compute_batch_sha256([b_dev], version=ref_ver)
+        assert sref["batch_digest"] == BATCH_DIGEST
+        assert sref["batch_sha256"] == compute_batch_sha256([b_dev])
 
-    # 4. audit_ref_identity supports both legacy hflash-batch-v2 and new hflash-batch-v3 (rejecting policy mismatch)
+    # 4. audit_ref_identity uses single complete hflash-batch digest and rejects policy mismatch
     _, a, b = _make_726_pair()
     base_ref = {
         "version": "H5",
@@ -328,11 +307,9 @@ def test_726_backward_compatibility_with_locked_h5_bench_v2_and_dev_refs() -> No
         "hold_failed": [False] * a.n,
         "hold_tripped": [False] * a.n,
     }
-    ref_v3 = {**base_ref, "batch_digest": BATCH_DIGEST_V3, "batch_sha256": compute_batch_sha256([a])}
-    assert audit_ref_identity(ref_v3, [a], "wired-audit").passed is True
-    assert audit_ref_identity(ref_v3, [b], "wired-audit").passed is False
-    ref_v2_legacy = {**base_ref, "batch_digest": BATCH_DIGEST_V2, "batch_sha256": compute_batch_sha256([a], version="v2")}
-    assert audit_ref_identity(ref_v2_legacy, [a], "wired-audit").passed is True
+    ref_ok = {**base_ref, "batch_digest": BATCH_DIGEST, "batch_sha256": compute_batch_sha256([a])}
+    assert audit_ref_identity(ref_ok, [a], "wired-audit").passed is True
+    assert audit_ref_identity(ref_ok, [b], "wired-audit").passed is False
 
 
 # ==============================================================================

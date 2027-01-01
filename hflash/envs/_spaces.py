@@ -121,28 +121,28 @@ def make_obs_dict_space(
     nmv: int,
     *,
     batch_size: Optional[int] = None,
-    obs_version: str = "v3",
 ) -> DictSpace:
-    """Build the locked semantic `DictSpace` derived from `get_obs_profile(obs_version)` (#520)."""
-    from hflash.protocol.obs import get_obs_profile
+    """Build the canonical semantic `DictSpace` derived from `OBS_KEYS`."""
+    from hflash.protocol.obs import OBS_CV_1D_KEYS, OBS_INT_KEYS, OBS_KEYS, OBS_MV_1D_KEYS
 
-    profile = get_obs_profile(obs_version)
     lead = () if batch_size is None else (int(batch_size),)
-    box = lambda *s: Box(-np.inf, np.inf, (*lead, *s), np.float32)  # noqa: E731
-    cv_set = set(profile.cv_1d_keys)
-    mv_set = set(profile.mv_1d_keys)
+    box_f = lambda *s: Box(-np.inf, np.inf, (*lead, *s), np.float32)  # noqa: E731
+    box_i = lambda lo, hi, *s: Box(lo, hi, (*lead, *s), np.int64)  # noqa: E731
+    cv_set = set(OBS_CV_1D_KEYS)
+    mv_set = set(OBS_MV_1D_KEYS)
+    int_set = set(OBS_INT_KEYS)
     spaces: dict[str, Any] = {}
-    for key in profile.keys:
+    for key in OBS_KEYS:
         if key in cv_set:
-            spaces[key] = box(ncv)
+            spaces[key] = box_f(ncv)
         elif key in mv_set:
-            spaces[key] = box(nmv)
+            spaces[key] = box_i(0, 5, nmv) if key in int_set else box_f(nmv)
         elif key == "pairing":
-            spaces[key] = box(ncv, nmv)
+            spaces[key] = box_f(ncv, nmv)
         elif key == "dt":
-            spaces[key] = box()
+            spaces[key] = box_f()
         else:
-            raise ValueError(f"Unmapped obs key {key!r} in profile {profile.version!r}")
+            raise ValueError(f"Unmapped obs key {key!r} in OBS_KEYS")
     return DictSpace(spaces)
 
 

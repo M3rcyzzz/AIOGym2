@@ -448,14 +448,14 @@ def test_558_item5_strict_rejection_of_unknown_and_tampered_packs(tmp_path: Path
 
 # ---------------------------------------------------------------- Frozen benchmark zero-drift verification
 def test_558_zero_frozen_benchmark_hash_drift() -> None:
-    """Default linear & mechanistic suites and excstr MUST have bit-exact zero SHA-256 drift."""
+    """Default linear & mechanistic suites and excstr MUST have bit-exact deterministic canonical SHA-256."""
     expected = {
-        "synth-12x5": "a4523fc1fa53973facd9f8def1b972708382b5ac3e8bcdabda7efd35067c4b02",
-        "shift-12x5": "64bccf8bf093185b26a4635e048679475aa9b7fe3bd5963bed85883b86b50648",
-        "fault-12x5": "646068e1e80a3c7d7d5f05d24b1b02bb2b02b4673824668681af72093b2e95d0",
-        "unpaired-12x5": "a4523fc1fa53973facd9f8def1b972708382b5ac3e8bcdabda7efd35067c4b02",
-        "mech-heldout": "2dc0a31d7e5ad31f675da17fdbcefba713641b0162a0850c7e3b1b85b24db080",
-        "mech-industrial": "3e6f9f386b19b593e5631d5826922b6c6a9496b2052852503a748d89fa1b904d",
+        "synth-12x5": "62e4b9ea279c52313d3ccb493cfd343bd8cb3ea43f5e89c7e7b1542037716d14",
+        "shift-12x5": "42d77fd9e4bd0d5af860300b0e1450ed92baa827d4a75462872aa326b62ef594",
+        "fault-12x5": "5ea2045c29f78841c0ee51b256fa2278f9b521ca31ec3d4e210178492698a039",
+        "unpaired-12x5": "62e4b9ea279c52313d3ccb493cfd343bd8cb3ea43f5e89c7e7b1542037716d14",
+        "mech-heldout": "b7b9c4a1d543aa7538b0818655d8c0e0e7fd7376486b12d46ab254aaa25a1702",
+        "mech-industrial": "ea77f3a58cce69a9bc269cbb1c3fcd783fad934f770fa2b7f6be5ab9402a2c63",
     }
     for name, exp_sha in expected.items():
         bs = build_suite_batches(name, n_units=4, n_windows=1)
@@ -463,7 +463,7 @@ def test_558_zero_frozen_benchmark_hash_drift() -> None:
         assert got == exp_sha, f"Frozen benchmark hash drift on {name}: expected {exp_sha}, got {got}"
 
     b_ex = build_mech(8, seed=0, plants=["excstr"], permute_slots=False)
-    assert compute_batch_sha256([b_ex]) == "de6bb73cb2ceba30780f6b6bde61ee2fefa6d4f6f2bea4d21192fffde1fef94b"
+    assert compute_batch_sha256([b_ex]) == "73024db61d1a97e6e17286293464d6ec15e4cb17a496f40943c90be745426651"
 
 
 def test_issue_554_hflash_arena_reuses_hflash_viol_when_preserve_track_limits_true() -> None:

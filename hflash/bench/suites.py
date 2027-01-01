@@ -1,4 +1,4 @@
-"""AIOGym Bench suite registry and read-only legacy H4 archive reader.
+"""AIOGym Bench suite registry.
 
 All scenes follow the unified two-way taxonomy — Training (34 mechanistic scenes + 14 generated linear families)
 vs Evaluation (20 mechanistic scenes + frozen evaluation tracks):
@@ -357,45 +357,3 @@ def build_suite_batches(
             b.meta["cascade_fast_every"] = 1
             b.meta["cascade_slow_every"] = 4
     return batches
-
-
-# ==============================================================================
-# Read-only legacy H4 archival reader (strictly non-comparable to H5)
-# ==============================================================================
-def read_legacy_h4(path: Path | str) -> dict[str, Any]:
-    """Read-only parser for historical H4 `.refs.json` or H4 scorecard files.
-
-    Stamps explicit `compatible_with_h5 = False` metadata so historical H4 numbers are never
-    silently mixed with AIOGym Bench results.
-    """
-    p = Path(path)
-    raw = json.loads(p.read_text(encoding="utf-8"))
-    bench_tag = str(raw.get("bench", "H4"))
-    if not bench_tag.upper().startswith("H4"):
-        raise ValueError(f"Expected legacy H4 JSON (bench='H4'), got bench={bench_tag!r} in {p}")
-
-    summary: dict[str, Any] = {
-        "legacy_version": bench_tag,
-        "compatible_with_h5": False,
-        "read_only": True,
-        "warning": (
-            "Read-only legacy H4 archive (uses outside-count metric & legacy teacher-lead protocol). "
-            "NEVER compare directly against AIOGym Bench Huber-loss own-stay scores."
-        ),
-        "source_path": str(p),
-        "exam": raw.get("exam"),
-        "key": raw.get("key"),
-        "n_units": raw.get("n") or raw.get("plants"),
-        "n_windows": raw.get("windows") or (len(raw["rows"]) if isinstance(raw.get("rows"), list) else None),
-    }
-    if "score" in raw and isinstance(raw["score"], dict):
-        summary["controllers"] = sorted(raw["score"].keys())
-        summary["raw_refs"] = raw
-    elif "table" in raw and isinstance(raw["table"], dict):
-        summary["table"] = raw["table"]
-        summary["raw_card"] = raw
-    elif "cards" in raw and isinstance(raw["cards"], list):
-        summary["cards"] = raw["cards"]
-    else:
-        summary["raw"] = raw
-    return summary

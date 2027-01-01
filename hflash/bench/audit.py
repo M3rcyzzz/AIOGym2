@@ -857,28 +857,20 @@ def audit_ref_identity(
     steps: Optional[int] = None,
     unpaired: bool = False,
 ) -> GateResult:
-    """Match the reference table to the actual rollout, including reduced diagnostic runs.
+    """Match the reference table to the actual rollout using the single complete Hflash batch digest."""
+    from hflash.control.oracle import BATCH_DIGEST, compute_batch_sha256
 
-    Supports both legacy `hflash-batch-v2` (read-only verification of archived refs) and
-    wiring-complete `hflash-batch-v3` digests (#726).
-    """
-    from hflash.control.oracle import BATCH_DIGEST_V2, BATCH_DIGEST_V3, compute_batch_sha256
-
-    ref_digest = str(refs.get("batch_digest", BATCH_DIGEST_V2))
-    supported_digests = (BATCH_DIGEST_V2, BATCH_DIGEST_V3)
     expected: dict[str, Any] = {
         "version": BENCH_VERSION,
         "suite": suite,
         "n_units": batches[0].n,
         "n_windows": len(batches),
+        "batch_digest": BATCH_DIGEST,
+        "batch_sha256": compute_batch_sha256(batches),
     }
-    if ref_digest in supported_digests:
-        expected["batch_sha256"] = compute_batch_sha256(batches, version=ref_digest)
     if steps is not None:
         expected["steps"] = steps
     bad = [k for k, v in expected.items() if refs.get(k) != v]
-    if ref_digest not in supported_digests:
-        bad.append("batch_digest")
     if not unpaired and suite != "unpaired-12x5" and any(b.meta.get("unpaired", False) for b in batches):
         bad.append("unpaired")
     if refs.get("frozen") is not True:
@@ -886,7 +878,7 @@ def audit_ref_identity(
     for k in ("hold_losses", "oracle_losses", "hold_failed", "hold_tripped"):
         if not isinstance(refs.get(k), list) or len(refs[k]) != batches[0].n:
             bad.append(k)
-    detail = "Missing or mismatched: " + ", ".join(bad) if bad else f"Matched frozen batch ({ref_digest})"
+    detail = "Missing or mismatched: " + ", ".join(bad) if bad else f"Matched frozen batch ({BATCH_DIGEST})"
     return GateResult("refs_identity", not bad, detail)
 
 

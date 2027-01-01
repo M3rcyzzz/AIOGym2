@@ -1318,6 +1318,10 @@ class ControlV1Session:
         """
         raw_evs = self._mv_transport_events.get(mid)
         pending: dict[str, datetime] = {}
+        pending_targets: dict[str, Optional[float]] = {}
+        latest_sent_rec: Optional[_LatestSignal] = None
+        latest_sent_was_pipelined_pending = False
+        latest_sent_prev_pending_target: Optional[float] = None
         last_settled_ok = True
         last_settled_timed_out = False
         last_settled_status = "none"
@@ -1344,14 +1348,29 @@ class ControlV1Session:
             for kind, rec in vis:
                 if kind == "sent":
                     if rec.quality == "good":
+                        latest_sent_rec = rec
+                        latest_sent_was_pipelined_pending = len(pending) > 0
+                        latest_sent_prev_pending_target = (
+                            next(reversed(pending_targets.values())) if pending_targets else None
+                        )
+                        sv_sent: Optional[float] = None
+                        try:
+                            sv_f = float(rec.value)
+                            if math.isfinite(sv_f):
+                                sv_sent = sv_f
+                        except (TypeError, ValueError):
+                            sv_sent = None
                         rkey = rec.request_id if rec.request_id is not None else f"__anon_{rec.order_idx}"
                         pending[rkey] = rec.sampled_at
+                        pending_targets[rkey] = sv_sent
                 elif kind == "ack":
                     if rec.request_id is not None:
                         pending.pop(rec.request_id, None)
+                        pending_targets.pop(rec.request_id, None)
                     elif pending:
                         oldest_k = next(iter(pending))
                         pending.pop(oldest_k, None)
+                        pending_targets.pop(oldest_k, None)
                     last_settled_ts = rec.sampled_at
                     ack_s = str(rec.value).strip().lower()
                     if rec.quality != "good":
@@ -1376,8 +1395,10 @@ class ControlV1Session:
                     cur_auth = cur_wa and cur_mode
                     if prev_auth is True and (not cur_auth):
                         pending.clear()
+                        pending_targets.clear()
                     elif prev_auth is False and cur_auth:
                         pending.clear()
+                        pending_targets.clear()
                         last_settled_ok = True
                         last_settled_timed_out = False
                         last_settled_status = "regranted"
@@ -1388,14 +1409,17 @@ class ControlV1Session:
                     cur_auth = cur_wa and cur_mode
                     if prev_auth is True and (not cur_auth):
                         pending.clear()
+                        pending_targets.clear()
                     elif prev_auth is False and cur_auth:
                         pending.clear()
+                        pending_targets.clear()
                         last_settled_ok = True
                         last_settled_timed_out = False
                         last_settled_status = "regranted"
                     prev_auth = cur_auth
 
         pending_count = len(pending)
+        last_pending_target = next(reversed(pending_targets.values())) if pending_targets else None
         oldest_pending_ts = min(pending.values()) if pending else None
         active_to = any((t_now - s_ts).total_seconds() > float(ack_timeout_s) + 1e-9 for s_ts in pending.values())
         pending_timed_out = bool(active_to or last_settled_timed_out)
@@ -1408,6 +1432,10 @@ class ControlV1Session:
             in_flight_policy=in_flight_policy,
             ack_timeout_s=float(ack_timeout_s),
             pending_count=pending_count,
+            last_pending_target=last_pending_target,
+            latest_sent_rec=latest_sent_rec,
+            latest_sent_was_pipelined_pending=latest_sent_was_pipelined_pending,
+            latest_sent_prev_pending_target=latest_sent_prev_pending_target,
             oldest_pending_send_ts=oldest_pending_ts,
             active_pending_timed_out=active_to,
             last_settled_timed_out=last_settled_timed_out,
@@ -2449,15 +2477,39 @@ class ControlV1Session:
                     legacy_ack_reason=legacy_ack_reason,
                 )
 
-            in_limits = (
-                base_val is not None
-                and (not limit_conflict)
-                and (low_lim is None or base_val >= low_lim - 1e-9)
-                and (high_lim is None or base_val <= high_lim + 1e-9)
+            # Unified ordered_pipelined delta-base & slew/travel anchoring:
+            # When `in_flight_policy == "ordered_pipelined"` (and not explicit `resend_effective`)
+            # and there is a verified real site/DCS `"sent"` in-flight command in the current
+            # write-authority epoch, anchor delta-to-absolute-target conversion & available travel
+            # on that verified in-flight target (NEVER on an unconfirmed prior network proposal!).
+            # Policy observation encoding (`q_enc` / `gap` / `sat`) stays on `applied` (`base_val`).
+            zdp_m = str(ms.get("zero_delta_policy") or "no_send")
+            use_pipelined_inflight_base = bool(
+                use_request_state_clock
+                and ifp_m == "ordered_pipelined"
+                and zdp_m != "resend_effective"
+                and app_ok
+                and base_val is not None
+                and write_ok
+                and mode_ok
+                and ack_ok
+                and (not in_flight_busy)
+                and rs["pending_count"] > 0
+                and rs["last_pending_target"] is not None
             )
-            if base_val is not None and (not limit_conflict) and (mv_lim_reason is None) and write_ok and mode_ok and ack_ok:
+            move_base: Optional[float] = (
+                float(rs["last_pending_target"]) if use_pipelined_inflight_base else base_val
+            )
+
+            in_limits = (
+                move_base is not None
+                and (not limit_conflict)
+                and (low_lim is None or move_base >= low_lim - 1e-9)
+                and (high_lim is None or move_base <= high_lim + 1e-9)
+            )
+            if move_base is not None and (not limit_conflict) and (mv_lim_reason is None) and write_ok and mode_ok and ack_ok:
                 dn_av, up_av = compute_v1_available_travel(
-                    base_val,
+                    move_base,
                     low=low_lim,
                     high=high_lim,
                     max_step=ms.get("max_step"),
@@ -2490,14 +2542,27 @@ class ControlV1Session:
                 reason = "base_out_of_limits"
 
             # Strict causal `req_eff` provenance (`obs_contract/v1` `sent_clipped_norm_delta`, #554/#558):
-            # 1) Actual external `sent` event relative to prior `applied`: clamp((sent - prev_q) / step, -1, 1)
+            # 1) Actual external `sent` event relative to its verified issue base (prior pending sent
+            #    target under `ordered_pipelined` when a real command was already in flight, else prior
+            #    `applied`): clamp((sent - sent_issue_base) / step, -1, 1)
             # 2) Confirmed clipped advisory delta ONLY in `advisory` mode when `applied` matches issued proposal:
             #    identical to `clamp(delta / step, -1, 1)` (NEVER raw unclipped travel fraction `1.0` at saturation)
             # 3) Proxy delta `(applied[t] - applied[t-1]) / step` (explicitly distinguished from `sent`)
             # 4) Unknown (`0.0`) — NEVER feeds unexecuted shadow/replay suggestions!
             prev_q = self._prev_applied.get(mid)
-            if sent_is_step_fresh and sent_val is not None and prev_q is not None and ch.step > 0.0:
-                req_eff = max(-1.0, min(1.0, (sent_val - prev_q) / ch.step))
+            sent_issue_base = prev_q
+            if (
+                use_request_state_clock
+                and ifp_m == "ordered_pipelined"
+                and zdp_m != "resend_effective"
+                and sent_rec is not None
+                and rs["latest_sent_rec"] is sent_rec
+                and rs["latest_sent_was_pipelined_pending"]
+                and rs["latest_sent_prev_pending_target"] is not None
+            ):
+                sent_issue_base = float(rs["latest_sent_prev_pending_target"])
+            if sent_is_step_fresh and sent_val is not None and sent_issue_base is not None and ch.step > 0.0:
+                req_eff = max(-1.0, min(1.0, (sent_val - sent_issue_base) / ch.step))
                 req_source = "sent"
             elif (
                 allow_advisory_memory
@@ -2539,7 +2604,8 @@ class ControlV1Session:
             write_auth_f = float(write_ok and mode_ok and (not limit_conflict) and (not pinned_mv))
 
             mv_states[mid] = dict(
-                base=base_val,
+                base=move_base,
+                applied_base=base_val,
                 actual=act_val,
                 actual_source=eff_actual_source,
                 port_feedback=port_fb,

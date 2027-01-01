@@ -774,17 +774,16 @@ def test_bench_single_slot_wallclock_end_to_end_cpu_smoke(tmp_path: Path) -> Non
     assert rep["schema"] == bench_ss.SCHEMA_VERSION
     assert Path(rep["json_path"]).is_file()
     parsed = json.loads(Path(rep["json_path"]).read_text(encoding="utf-8"))
-    assert parsed["env_version"]["batch_digest_mode"] == "auto"
+    assert parsed["env_version"]["batch_digest"] == "hflash-batch"
+    assert parsed["env_version"]["obs_num_keys"] == 36
     assert parsed["env_version"]["scorer"] == "dev_diag_720_whole_plant_0_100"
-    assert "hflash-wiring-v1" in parsed["env_version"]["wiring_env_versions"]
     assert set(parsed["arms"].keys()) == {"dual_slot", "single_slot"}
 
     for arm in ("dual_slot", "single_slot"):
         ev = parsed["arms"][arm]["eval"]
         assert set(ev["suites"].keys()) == set(DEFAULT_SUITE_ORDER)
-        assert ev["suites"]["dev-wired-normal-12x5"]["batch_digest_version"] == "hflash-batch-v3"
-        assert ev["suites"]["dev-wired-normal-12x5"]["env_version"] == "hflash-wiring-v1"
-        assert ev["suites"]["dev-linear-12x5"]["batch_digest_version"] == "hflash-batch-v2"
+        assert ev["suites"]["dev-wired-normal-12x5"]["batch_digest"] == "hflash-batch"
+        assert ev["suites"]["dev-linear-12x5"]["batch_digest"] == "hflash-batch"
 
         wc = ev["wired_conditions"]
         for sn in bench_ss.WIRED_CONDITION_SUITES:
@@ -792,8 +791,7 @@ def test_bench_single_slot_wallclock_end_to_end_cpu_smoke(tmp_path: Path) -> Non
             assert row_d["score_0_100"] is None
             assert row_d["anchor_status"] == "no_matching_ref_pack"
             assert row_d["execution_semantics"] == "partial_takeover_hold_write_point_du0"
-            assert row_d["batch_digest_version"] == "hflash-batch-v3"
-            assert row_d["env_version"] == "hflash-wiring-v1"
+            assert row_d["batch_digest"] == "hflash-batch"
             assert row_d["whole_plant_cost"] is not None
             assert row_d["safe_pct"] is not None
             assert row_d["takeover_mv_coverage_pct"] < 100.0
@@ -808,7 +806,7 @@ def test_bench_single_slot_wallclock_end_to_end_cpu_smoke(tmp_path: Path) -> Non
             assert row_v["score_0_100"] is None
             assert row_v["anchor_status"] == "no_matching_ref_pack"
             assert row_v["execution_semantics"] == "pure_direction_disclosure_same_writable_set"
-            assert row_v["batch_sha256_auto"] != row_d["batch_sha256_auto"]
+            assert row_v["batch_sha256"] != row_d["batch_sha256"]
             assert row_v["takeover_mv_coverage_pct"] == pytest.approx(100.0, abs=1e-4)
             assert row_v["issuable_opportunity_coverage_pct"] == pytest.approx(100.0, abs=1e-4)
             assert row_v["whole_plant_cost"] is not None
@@ -818,7 +816,7 @@ def test_bench_single_slot_wallclock_end_to_end_cpu_smoke(tmp_path: Path) -> Non
     assert "Hold Write-Point (`du=0`)" in txt
     assert "IssCov%" in txt
 
-    # (2) Canonical `--refs-json` exact `batch_sha256_auto` matching: matched slice scores 0-100; unmatched stays None
+    # (2) Canonical `--refs-json` exact `batch_sha256` matching: matched slice scores 0-100; unmatched stays None
     dw_row_d = parsed["arms"]["single_slot"]["eval"]["wired_conditions"]["delegate_unconfirmed_to_hold"]["dev-wired-normal-12x5"]
     n_dw = int(dw_row_d["n_units"])
     refs_file = tmp_path / "canonical_refs.json"
@@ -829,8 +827,8 @@ def test_bench_single_slot_wallclock_end_to_end_cpu_smoke(tmp_path: Path) -> Non
                     "custom_12_s0.25": {
                         "suites": {
                             "dev-wired-normal-12x5": {
-                                "batch_sha256_auto": dw_row_d["batch_sha256_auto"],
-                                "env_version": dw_row_d["env_version"],
+                                "batch_sha256": dw_row_d["batch_sha256"],
+                                "batch_digest": dw_row_d["batch_digest"],
                                 "steps": 12,
                                 "n_units": n_dw,
                                 "normalizable": True,

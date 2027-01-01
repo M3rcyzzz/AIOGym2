@@ -1656,7 +1656,7 @@ def test_header6_cross_tick_readback_continuity_physical_v3() -> None:
         same_dim_sp_false += int((~same_dim[is_sp_mask]).sum().item())
 
         st = reset(b_w, calm=True)
-        obs_prev = observe(b_w, st, 0, units="physical", obs_version="v3")
+        obs_prev = observe(b_w, st, 0, units="physical")
         assert float(obs_prev["mv_ach_known"].min().item()) == 1.0
         # At k=0 with initial_sp=None, physical SP readback on outflow channels equals physical F_out_j PV!
         for ep in range(n_units):
@@ -1671,7 +1671,7 @@ def test_header6_cross_tick_readback_continuity_physical_v3() -> None:
         zero_delta = torch.zeros((n_units, 13), dtype=b_w.dtype)
         for k in range(n_ticks):
             st, _ = step(b_w, st, zero_delta, k, calm=True, command_mode="delta")
-            obs_cur = observe(b_w, st, k + 1, units="physical", obs_version="v3")
+            obs_cur = observe(b_w, st, k + 1, units="physical")
             assert float(obs_cur["mv_ach_known"].min().item()) == 1.0
             assert float(obs_cur["mv_prev_ach_known"].min().item()) == 1.0
             # Bit-exact cross-tick continuity: obs_prev["mv_achieved"] == obs_cur["mv_prev_achieved"]
@@ -2014,7 +2014,7 @@ def test_zero_delta_policy_delay3_oscillation_fix_and_request_id_settlement() ->
 # ----------------------------------------------------------------------
 def test_write_period_gate_and_public_causal_obs_fields_wired_vs_unwired() -> None:
     from hflash.bench.runner import PublicRunner
-    from hflash.protocol.obs import OBS_KEYS_V3
+    from hflash.protocol.obs import OBS_KEYS
     from hflash.wiring_acceptance import (
         HEADER6_DEFAULT_KP,
         HEADER6_DEFAULT_TI,
@@ -2061,7 +2061,7 @@ def test_write_period_gate_and_public_causal_obs_fields_wired_vs_unwired() -> No
     sum_both = 0.0
     open_ticks: list[int] = []
     for k in range(16):
-        obs_k = observe(b_p4, st_p4, k, units="physical", obs_version="v3")
+        obs_k = observe(b_p4, st_p4, k, units="physical")
         assert WIRED_PUB_KEYS.issubset(obs_k.keys())
         wa = obs_k["mv_write_auth"]
         ww = obs_k["mv_write_window_open"]
@@ -2108,7 +2108,7 @@ def test_write_period_gate_and_public_causal_obs_fields_wired_vs_unwired() -> No
             ],
         )
         st = reset(bw, calm=True)
-        obs_prev = observe(bw, st, 0, units="physical", obs_version="v3")
+        obs_prev = observe(bw, st, 0, units="physical")
         exp_auth = 1.0 if auth_flag else 0.0
         assert torch.allclose(obs_prev["mv_write_auth"], torch.full((2, 2), exp_auth))
         assert torch.equal(obs_prev["mv_ach_same_dim"], torch.tensor([[1.0, 0.0], [1.0, 0.0]]))
@@ -2117,7 +2117,7 @@ def test_write_period_gate_and_public_causal_obs_fields_wired_vs_unwired() -> No
         for k in range(6):
             act = torch.tensor([[0.08, 0.12], [-0.05, 0.10]], dtype=bw.dtype)
             st, _ = step(bw, st, act, k, calm=True, command_mode="delta")
-            obs_cur = observe(bw, st, k + 1, units="physical", obs_version="v3")
+            obs_cur = observe(bw, st, k + 1, units="physical")
             assert torch.equal(obs_cur["mv_prev_sp_readback_known"], torch.tensor([[0.0, 1.0], [0.0, 1.0]]))
             assert torch.equal(obs_prev["mv_sp_readback"], obs_cur["mv_prev_sp_readback"])
             assert torch.equal(obs_prev["mv_write_point_pos"], obs_cur["mv_write_point_prev_pos"])
@@ -2136,12 +2136,12 @@ def test_write_period_gate_and_public_causal_obs_fields_wired_vs_unwired() -> No
                 seen_keys.append(set(obs.keys()))
                 return torch.zeros_like(obs["mv_pos"])
 
-        PublicRunner(obs_version="v3").run([bw], _InspectCtl(), steps=3)
+        PublicRunner().run([bw], _InspectCtl(), steps=3)
         assert len(seen_keys) == 3
         for ks in seen_keys:
             assert WIRED_PUB_KEYS.issubset(ks)
 
-    # C. 13-port mechanistic header (units="physical", obs_version="v3"): cross-tick SP & write-point continuity
+    # C. 13-port mechanistic header (units="physical"): cross-tick SP & write-point continuity
     header_plant = build_compositional_plant("header", 6, "ring")
     b_hdr_raw = build_mech(
         4,
@@ -2173,7 +2173,7 @@ def test_write_period_gate_and_public_causal_obs_fields_wired_vs_unwired() -> No
     ]
     b_hdr = compile_wiring_recipe(b_hdr_raw, hdr_specs)
     st_h = reset(b_hdr, calm=True)
-    obs_h_prev = observe(b_hdr, st_h, 0, units="physical", obs_version="v3")
+    obs_h_prev = observe(b_hdr, st_h, 0, units="physical")
     # 7 direct channels (same_dim=1, sp_known=0) and 6 SP channels (same_dim=0, sp_known=1) per episode
     assert torch.equal(obs_h_prev["mv_ach_same_dim"].sum(dim=1), torch.full((4,), 7.0))
     assert torch.equal(obs_h_prev["mv_sp_readback_known"].sum(dim=1), torch.full((4,), 6.0))
@@ -2183,7 +2183,7 @@ def test_write_period_gate_and_public_causal_obs_fields_wired_vs_unwired() -> No
     for k in range(6):
         act_h = torch.full((4, 13), 0.04 if k % 2 == 0 else -0.02, dtype=b_hdr.dtype)
         st_h, _ = step(b_hdr, st_h, act_h, k, calm=True, command_mode="delta")
-        obs_h_cur = observe(b_hdr, st_h, k + 1, units="physical", obs_version="v3")
+        obs_h_cur = observe(b_hdr, st_h, k + 1, units="physical")
         exp_open = 13.0 if ((k + 1) % 2 == 0) else 7.0
         assert torch.equal(obs_h_cur["mv_write_window_open"].sum(dim=1), torch.full((4,), exp_open))
         assert torch.equal(obs_h_prev["mv_sp_readback"], obs_h_cur["mv_prev_sp_readback"])
@@ -2193,8 +2193,8 @@ def test_write_period_gate_and_public_causal_obs_fields_wired_vs_unwired() -> No
 
     # D. Unwired batch: ZERO new wiring keys added to observe(...)!
     st_unw = reset(b_lin_raw, calm=True)
-    obs_unw = observe(b_lin_raw, st_unw, 0, units="physical", obs_version="v3")
-    assert set(obs_unw.keys()) == set(OBS_KEYS_V3)
+    obs_unw = observe(b_lin_raw, st_unw, 0, units="physical")
+    assert set(obs_unw.keys()) == set(OBS_KEYS)
     assert not (WIRED_PUB_KEYS & set(obs_unw.keys()))
 
 

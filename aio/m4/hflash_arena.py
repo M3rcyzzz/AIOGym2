@@ -774,7 +774,13 @@ def _clip_sent_prev_req(
     wspec = getattr(batch, "wiring_spec", None)
     ws = getattr(state, "wiring_state", None) if state is not None else None
     if wspec is not None and ws is not None:
-        from hflash.wiring import ROLE_OUTER_PI_SP, compute_write_point_geometry
+        from hflash.wiring import (
+            IN_FLIGHT_ORDERED_PIPELINED,
+            ROLE_OUTER_PI_SP,
+            ZERO_DELTA_HOLD_LAST_SENT,
+            ZERO_DELTA_RESEND_EFFECTIVE,
+            compute_write_point_geometry,
+        )
 
         geom = compute_write_point_geometry(batch, k=k, dtype=f64)
         mvm_b = batch.c["mvm"].to(device=batch.device) > 0.5
@@ -784,9 +790,18 @@ def _clip_sent_prev_req(
             ws.effective_sp.to(device=batch.device, dtype=f64),
             ws.drive_cmd.to(device=batch.device, dtype=f64),
         )
+        use_last_sent = (
+            (wspec.zero_delta_policy_id.to(device=batch.device) == ZERO_DELTA_HOLD_LAST_SENT)
+            | (
+                (wspec.in_flight_policy_id.to(device=batch.device) == IN_FLIGHT_ORDERED_PIPELINED)
+                & (ws.pending_count.to(device=batch.device) > 0)
+                & (wspec.zero_delta_policy_id.to(device=batch.device) != ZERO_DELTA_RESEND_EFFECTIVE)
+            )
+        )
+        wp_base_norm = torch.where(use_last_sent, ws.last_sent_target.to(device=batch.device, dtype=f64), wp_pos_norm)
         w_off = wspec.write_offset.to(device=batch.device, dtype=f64)
         w_sc = wspec.write_scale.to(device=batch.device, dtype=f64)
-        wp_pos_eng = w_off + wp_pos_norm * w_sc
+        wp_pos_eng = w_off + wp_base_norm * w_sc
         u0_p = _permute_mv(wp_pos_eng, batch.mv_perm).to(device=dev, dtype=f64)
         ulo_p = _permute_mv(geom["wp_lo_eng"], batch.mv_perm).to(device=dev, dtype=f64)
         uhi_p = _permute_mv(geom["wp_hi_eng"], batch.mv_perm).to(device=dev, dtype=f64)

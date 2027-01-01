@@ -16,7 +16,15 @@ import torch
 
 from hflash.core.types import FaultSpec, ProcessBatch
 from hflash.envs._spaces import Box, EnvBase
-from hflash.protocol.obs import OBS_KEYS, Obs, apply_unpaired, get_obs_profile
+from hflash.protocol.obs import (
+    OBS_CV_1D_KEYS,
+    OBS_INT_KEYS,
+    OBS_KEYS,
+    OBS_MV_1D_KEYS,
+    Obs,
+    apply_unpaired,
+    obs_flat_dim,
+)
 
 
 def _is_torch(x: Any) -> bool:
@@ -27,21 +35,12 @@ def flatten_obs(
     obs: Mapping[str, Any],
     *,
     batched: bool = False,
-    obs_version: Optional[str] = None,
 ) -> tuple[Any, dict[str, slice]]:
-    """Flatten a semantic `Obs` dict into a contiguous vector according to `obs_version` (#520).
-
-    Defaults to `obs_version='v1'` (frozen 26-key `OBS_KEYS`, `16*ncv + 8*nmv + ncv*nmv + 1`)
-    for byte-layout compatibility with legacy flat policies; pass `obs_version='v2'` or `'v3'`
-    to preserve bound-active flags and actuator-feedback / limit-conflict fields losslessly.
-    """
-    profile = get_obs_profile("v1" if obs_version is None else obs_version)
-    keys = profile.keys
+    """Flatten the canonical semantic `Obs` dict (`OBS_KEYS`) into a contiguous float32 vector."""
+    keys = OBS_KEYS
     missing = [k for k in keys if k not in obs]
     if missing:
-        raise KeyError(
-            f"Observation dict is missing keys {missing} required by obs_version={profile.version!r}"
-        )
+        raise KeyError(f"Observation dict is missing canonical keys {missing}")
     parts = []
     slices: dict[str, slice] = {}
     offset = 0
@@ -50,7 +49,7 @@ def flatten_obs(
     for k in keys:
         v = obs[k]
         if use_torch:
-            t = v if isinstance(v, torch.Tensor) else torch.as_tensor(v, dtype=torch.float32)
+            t = v.to(dtype=torch.float32) if isinstance(v, torch.Tensor) else torch.as_tensor(v, dtype=torch.float32)
             if batched:
                 if t.ndim == 0:
                     flat = t.reshape(1, 1).expand(batch_n, 1)
@@ -84,32 +83,32 @@ def unflatten_obs(
     ncv: int,
     nmv: int,
     *,
-    obs_version: str = "v1",
     batched: bool = False,
 ) -> dict[str, Any]:
-    """Losslessly reconstruct a semantic `Obs` dict from `flatten_obs(..., obs_version=...)` (#520)."""
-    profile = get_obs_profile(obs_version)
+    """Losslessly reconstruct the canonical semantic `Obs` dict from `flatten_obs(...)`."""
     c, m = int(ncv), int(nmv)
-    expected = profile.flat_dim(c, m)
+    expected = obs_flat_dim(c, m)
     is_t = _is_torch(flat)
     arr = flat if is_t else np.asarray(flat, dtype=np.float32)
     if arr.shape[-1] != expected:
-        raise ValueError(
-            f"Expected flat obs width {expected} for obs_version={profile.version!r} ({c}x{m}), got {arr.shape[-1]}"
-        )
+        raise ValueError(f"Expected flat obs width {expected} for ({c}x{m}), got {arr.shape[-1]}")
     lead = (int(arr.shape[0]),) if batched else ()
-    cv_set = set(profile.cv_1d_keys)
-    mv_set = set(profile.mv_1d_keys)
+    cv_set = set(OBS_CV_1D_KEYS)
+    mv_set = set(OBS_MV_1D_KEYS)
+    int_set = set(OBS_INT_KEYS)
     out: dict[str, Any] = {}
     offset = 0
-    for k in profile.keys:
+    for k in OBS_KEYS:
         if k in cv_set:
             sl = arr[..., offset : offset + c]
             out[k] = sl.reshape(*lead, c)
             offset += c
         elif k in mv_set:
-            sl = arr[..., offset : offset + m]
-            out[k] = sl.reshape(*lead, m)
+            sl = arr[..., offset : offset + m].reshape(*lead, m)
+            if k in int_set:
+                out[k] = sl.round().to(dtype=torch.long) if is_t else np.rint(sl).astype(np.int64)
+            else:
+                out[k] = sl
             offset += m
         elif k == "pairing":
             w = c * m
@@ -121,13 +120,13 @@ def unflatten_obs(
             out[k] = sl.reshape(*lead)
             offset += 1
         else:
-            raise ValueError(f"Unmapped obs key {k!r} in profile {profile.version!r}")
+            raise ValueError(f"Unmapped obs key {k!r} in OBS_KEYS")
     return out
 
 
-def flat_obs_dim(ncv: int, nmv: int, *, obs_version: str = "v1") -> int:
-    """Exact width of `flatten_obs` for `(ncv, nmv)` under `obs_version` (v1 default: 16*ncv + 8*nmv + ncv*nmv + 1)."""
-    return get_obs_profile(obs_version).flat_dim(ncv, nmv)
+def flat_obs_dim(ncv: int, nmv: int) -> int:
+    """Exact width of `flatten_obs` for `(ncv, nmv)` (`18*ncv + 16*nmv + ncv*nmv + 1`)."""
+    return obs_flat_dim(ncv, nmv)
 
 
 class _BaseWrapper(EnvBase):
@@ -152,18 +151,14 @@ class _BaseWrapper(EnvBase):
 
 
 class FlatObsWrapper(_BaseWrapper):
-    """Flatten semantic `Obs` dict into a contiguous Box vector locked to `obs_version` (#520)."""
+    """Flatten canonical semantic `Obs` dict (`OBS_KEYS`) into a contiguous Box vector."""
 
-    def __init__(self, env: Any, *, obs_version: Optional[str] = None) -> None:
+    def __init__(self, env: Any) -> None:
         super().__init__(env)
         self._batched = hasattr(env, "num_envs")
-        ver = str(getattr(env, "obs_version", "v1")) if obs_version is None else str(obs_version)
-        self.obs_profile = get_obs_profile(ver)
-        self.obs_version = self.obs_profile.version
-        self.obs_capabilities = dict(self.obs_profile.capabilities)
         ncv = int(env.ncv)
         nmv = int(env.nmv)
-        dim = flat_obs_dim(ncv, nmv, obs_version=self.obs_version)
+        dim = flat_obs_dim(ncv, nmv)
         self.feature_slices: dict[str, slice] = {}
         if self._batched:
             self.single_observation_space = Box(-np.inf, np.inf, (dim,), np.float32)
@@ -173,7 +168,7 @@ class FlatObsWrapper(_BaseWrapper):
 
     def _transform(self, obs: Any) -> Any:
         if isinstance(obs, Mapping):
-            flat, slices = flatten_obs(obs, batched=self._batched, obs_version=self.obs_version)
+            flat, slices = flatten_obs(obs, batched=self._batched)
             self.feature_slices = slices
             return flat
         return obs
