@@ -437,12 +437,13 @@ class _M7ControlV1Bridge:
                 st = live_mvs[mid]
                 lo_v = float(st["low"]) if st["low"] is not None else float(rng[0])
                 hi_v = float(st["high"]) if st["high"] is not None else float(rng[1])
+                obs_base = st.get("applied_base", st["base"])
                 base_v, conf_ok, act_v = (
-                    (float(st["base"]) if st["base"] is not None else 0.0),
+                    (float(obs_base) if obs_base is not None else 0.0),
                     bool(st.get("confirmed", True)),
                     st.get("actual"),
                 )
-                has_base = st["base"] is not None
+                has_base = obs_base is not None
                 mv_auth[0, j] = 1.0 if st.get("reason") is None else 0.0
                 mv_win[0, j] = 1.0 if (bool(st.get("write_window_open", True)) and not bool(st.get("in_flight_busy", False))) else 0.0
             else:

@@ -190,12 +190,12 @@ def test_dev_v2_seed_disjointness_and_legacy_refs_continuity() -> None:
         assert s < M4_EVAL_SEED_BASE
         assert s not in legacy_dev_seeds
 
-    # Untouched legacy `dev_bench_refs.json` full_720 OmniPlan = 53.01 continuity
+    # Re-anchored `dev_bench_refs.json` full_720 OmniPlan = 52.26 continuity under unified ordered_pipelined
     refs = load_dev_bench_refs()
     full_m = refs["modes"]["full_720"]
     assert full_m["scored_suites"] == list(DEV_V1_SCORED_TRACKS)
     assert full_m["raw_only_suites"] == ["dev-mech-train6"]
-    assert full_m["summary"]["omniplan_score"] == pytest.approx(53.01, abs=1e-2)
+    assert full_m["summary"]["omniplan_score"] == pytest.approx(52.26, abs=1e-2)
 
 
 # ==============================================================================
@@ -439,7 +439,7 @@ def test_eval_dev_v2_full_9_track_integration_hold_and_omniplan_continuity() -> 
     assert rep_full_h["raw_diag_tracks"]["dev-mech-train6"]["status"] == "raw_only"
     assert "dev-mech-train6" in format_dev_v2_summary_table(rep_full_h)
 
-    # 2) Exact legacy OmniPlan `dev_v1_score == 53.01` backward compatibility check
+    # 2) Exact re-anchored OmniPlan `dev_v1_score == 52.26` check
     legacy_op = _make_legacy_report_from_refs("omniplan_losses", "omniplan_safe_pct")
     with patch("aio.m4.dev_v2.run_dev_720_diagnostic", return_value=legacy_op):
         rep_op = evaluate_dev_v2(
@@ -456,7 +456,7 @@ def test_eval_dev_v2_full_9_track_integration_hold_and_omniplan_continuity() -> 
             inv_n_units=1,
             inv_pre_steps=14,
         )
-    assert rep_op["dev_v1_score"] == pytest.approx(53.01, abs=1e-2)
+    assert rep_op["dev_v1_score"] == pytest.approx(52.26, abs=1e-2)
     assert rep_op["dev_v2_score"] == pytest.approx((6.0 * rep_op["dev_v1_score"] + 3.0 * rep_op["dev_v2_new3_score"]) / 9.0, abs=1e-3)
 
     # 3) Real unmocked end-to-end call across ALL 7 legacy suites + 3 new pillars (tiny horizon smoke)

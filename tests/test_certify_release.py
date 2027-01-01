@@ -651,3 +651,29 @@ def test_dry_run_rejects_tainted_checkpoint_and_blind_seed_guards(tmp_path: Path
     with pytest.raises(ValueError, match="collides"):
         cr.certify_release(checkpoint=good_ckpt, include_blind_audit=True, audit_seed=987_654_321)
     assert cr.assert_fresh_audit_seed(1_187_654_321) == 1_187_654_321
+
+
+def test_gate4_fails_fast_on_unreadable_archived_v1_packs_without_running_bench_v2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gate 4 MUST preflight archived frozen-v1 packs BEFORE running V2_NEW_TRACKS and fail fast if unreadable."""
+    def _forbid_run_bench_v2(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("run_bench_v2 must NOT execute when archived v1 packs fail preflight!")
+
+    monkeypatch.setattr(cr, "run_bench_v2", _forbid_run_bench_v2)
+    gate4 = cr.run_gate4_official_bench_v2(
+        ctl=object(),
+        controller_meta={"name": "test_candidate"},
+        v1_refs_dir=tmp_path,
+    )
+    assert gate4["passed"] is False
+    assert gate4["status"] == "INCOMPLETE"
+    assert gate4["complete_11_tracks"] is False
+    assert "archived_v1_packs_unreadable_or_superseded" in gate4["violations"]
+    pf = gate4["archived_v1_preflight"]
+    assert pf is not None
+    assert pf["runnable_count"] == 0
+    assert pf["total_count"] == 8
+    assert pf["runnable_tracks"] == []
+    assert len(pf["missing_or_superseded_tracks"]) == 8
+    assert all(isinstance(r, str) and len(r) > 0 for r in pf["missing_or_superseded_tracks"].values())
