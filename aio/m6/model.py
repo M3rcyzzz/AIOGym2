@@ -3654,12 +3654,14 @@ class M6Policy(nn.Module):
                     h[:, :, :C], dh[:, :, :C], h[:, :, C:], dh[:, :, C:], mv_slot, prior_slot,
                     cv_mask, mm_slot, w_slot, bc_in,
                     confirm_mask=conf_m, excitation_u=exc_u, return_sel_logits=True,
+                    grad_ckpt=bool(grad_ckpt),
                 )
             else:
                 e_cm, d_cv, bc_n = self.edge_pipe.forward_seq(
                     h[:, :, :C], dh[:, :, :C], h[:, :, C:], dh[:, :, C:], mv_slot, prior_slot,
                     cv_mask, mm_slot, w_slot, bc_in,
                     confirm_mask=conf_m, excitation_u=exc_u,
+                    grad_ckpt=bool(grad_ckpt),
                 )
                 z_pipe = None
             ema_end = torch.zeros(B, C, Ms, 0, device=dev, dtype=torch.float32)
@@ -3687,6 +3689,7 @@ class M6Policy(nn.Module):
                     cv_mask, mm_slot, w_slot, bc_in,
                     base_e_cm=e_cm, base_delta_h_cv=d_cv,
                     confirm_mask=conf_m, excitation_u=exc_u,
+                    grad_ckpt=bool(grad_ckpt),
                 )
             else:
                 bc_n = None
