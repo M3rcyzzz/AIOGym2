@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import copy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields as dc_fields, is_dataclass
 import inspect
 import json
 import math
@@ -445,6 +445,57 @@ def _cat_policy_states(
     return _cat_m6_states(sts)  # type: ignore[arg-type]
 
 
+def _move_policy_state_to_device(
+    state: Any, device: Union[str, torch.device]
+) -> Any:
+    """Recursively move detached tensor fields of `M6State` / `M7DeepState` to `device`."""
+    if state is None:
+        return None
+    if isinstance(state, torch.Tensor):
+        return state.detach().to(device=device)
+    if is_dataclass(state) and not isinstance(state, type):
+        kw = {f.name: _move_policy_state_to_device(getattr(state, f.name), device) for f in dc_fields(state)}
+        return type(state)(**kw)
+    if isinstance(state, tuple):
+        return tuple(_move_policy_state_to_device(v, device) for v in state)
+    if isinstance(state, list):
+        return [_move_policy_state_to_device(v, device) for v in state]
+    return state
+
+
+def _convert_model_to_bf16_keep_gru_fp32(mod: M6Policy) -> M6Policy:
+    """Convert frozen inference/anchor policy to BF16 while keeping recurrent `gru` weights in FP32."""
+    mod.to(dtype=torch.bfloat16)
+    gru_mod = getattr(mod, "gru", None)
+    if isinstance(gru_mod, nn.Module):
+        gru_mod.to(dtype=torch.float32)
+    for p in mod.parameters():
+        p.requires_grad_(False)
+    return mod
+
+
+def _cast_seq_inputs_for_model(
+    model: M6Policy, seq_args: tuple[torch.Tensor, ...]
+) -> tuple[torch.Tensor, ...]:
+    """Cast the 6 float sequence/step inputs to BF16 when `model` holds native BF16 weights (`dual_mv` untouched)."""
+    if model.cv_proj.weight.dtype != torch.bfloat16:
+        return seq_args
+    return tuple(
+        (t.to(dtype=torch.bfloat16) if (i < 6 and t.is_floating_point() and t.dtype != torch.bfloat16) else t)
+        for i, t in enumerate(seq_args)
+    )
+
+
+@torch.no_grad()
+def _copy_policy_weights_inplace(dst: M6Policy, src: M6Policy) -> None:
+    """Copy parameters from `src` to `dst` in-place, preserving `dst` storage pointers and dtypes."""
+    for p_dst, p_src in zip(dst.parameters(), src.parameters()):
+        if p_src.device == p_dst.device and p_src.dtype == p_dst.dtype:
+            p_dst.data.copy_(p_src.data)
+        else:
+            p_dst.data.copy_(p_src.data.to(device=p_dst.device, dtype=p_dst.dtype))
+
+
 def save_rloo_v2_deploy_checkpoint(
     policy: M6Policy,
     path: Union[str, Path],
@@ -649,6 +700,8 @@ class RLOOV2TrainConfig:
     anchor_weight: float = 0.25
     anchor_beta: float = 0.05
     anchor_space: Literal["delta_box", "y_tanh"] = "delta_box"
+    anchor_active_mode: Literal["frozen", "ema"] = "frozen"
+    anchor_ema_refresh_steps: int = 10
     anchor_outer_pi_mult: float = 2.0
     anchor_quiet_mult: float = 3.0
     anchor_quiet_thresh: float = 0.02
@@ -672,6 +725,7 @@ class RLOOV2TrainConfig:
     bf16: bool = True
     grad_ckpt: Optional[bool] = True
     grad_ckpt_min_nodes: int = 48
+    grad_ckpt_max_edges: Optional[int] = None
     use_handover_curriculum: bool = True
     handover_continuous_prob: float = 0.20
     handover_max_loops: int = 48
@@ -722,6 +776,20 @@ class RLOOV2TrainConfig:
             )
         if self.anchor_space not in ("delta_box", "y_tanh"):
             raise ValueError(f"anchor_space must be 'delta_box' or 'y_tanh', got {self.anchor_space!r}")
+        if self.anchor_active_mode not in ("frozen", "ema"):
+            raise ValueError(
+                f"anchor_active_mode must be 'frozen' or 'ema', got {self.anchor_active_mode!r}"
+            )
+        if int(self.anchor_ema_refresh_steps) < 1:
+            raise ValueError(
+                f"anchor_ema_refresh_steps must be >= 1, got {self.anchor_ema_refresh_steps}"
+            )
+        self.anchor_ema_refresh_steps = int(self.anchor_ema_refresh_steps)
+        if self.grad_ckpt_max_edges is not None:
+            gme = int(self.grad_ckpt_max_edges)
+            if gme < 0:
+                raise ValueError(f"grad_ckpt_max_edges must be >= 0 or None, got {self.grad_ckpt_max_edges}")
+            self.grad_ckpt_max_edges = gme
         if self.mainline_quiet_prob is not None:
             mqp = float(self.mainline_quiet_prob)
             if not (math.isfinite(mqp) and 0.0 <= mqp <= 1.0):
@@ -1802,10 +1870,19 @@ def _is_continuous_handover_step(step_idx: int, cfg: RLOOV2TrainConfig, *, custo
     )
 
 
-def _should_use_grad_ckpt(n_cv: int, n_mv: int, cfg: RLOOV2TrainConfig) -> bool:
+def _should_use_grad_ckpt(
+    n_cv: int,
+    n_mv: int,
+    cfg: RLOOV2TrainConfig,
+    *,
+    compact_ms: bool = False,
+) -> bool:
     if cfg.grad_ckpt is not None:
         return bool(cfg.grad_ckpt)
-    return (int(n_cv) + 2 * int(n_mv)) >= int(cfg.grad_ckpt_min_nodes)
+    ms_eff = int(n_mv) if compact_ms else (2 * int(n_mv))
+    if cfg.grad_ckpt_max_edges is not None:
+        return (int(n_cv) * ms_eff) > int(cfg.grad_ckpt_max_edges)
+    return (int(n_cv) + ms_eff) >= int(cfg.grad_ckpt_min_nodes)
 
 
 def _resolve_microbatch_size(
@@ -1843,6 +1920,10 @@ def _resolve_microbatch_size(
             tok_budget = 24_000 if float(gpu_mem_gib) >= 40.0 else 12_000
             mb_tok = max(1, int(tok_budget // (nodes * int(t_len))))
             mb = min(mb, mb_tok)
+    mb = max(1, int(mb))
+    # Prevent `mb=5 -> 8` / `mb=7 -> 8` batch-bucket pad explosions under static bucketing / compile
+    if mb > 2 and (bool(cfg.shape_bucketing) or bool(cfg.compile_model)):
+        mb = 1 << (mb.bit_length() - 1)
     return max(1, int(mb))
 
 
@@ -2015,12 +2096,26 @@ class RLOOV2Trainer:
         self.m6_cfg: Union[M6Config, M7DeepConfig] = self.model.cfg
         self.model_display_name, self.n_params = _display_name_for_policy(self.model)
 
-        # Frozen reference anchor & clean EMA deploy copy (ZERO critic, ZERO teacher, ZERO aux heads!)
+        # Frozen Step-0 reference anchor & clean EMA deploy copy (ZERO critic, ZERO teacher, ZERO aux heads!)
         self.ema_policy: M6Policy = copy.deepcopy(self.model).to(self.device).eval()
         self.anchor_model: M6Policy = copy.deepcopy(self.model).to(self.device).eval()
         for frozen_mod in (self.ema_policy, self.anchor_model):
             for p in frozen_mod.parameters():
                 p.requires_grad_(False)
+        if self.use_bf16:
+            _convert_model_to_bf16_keep_gru_fp32(self.anchor_model)
+
+        # Opt-in moving-EMA reference for active (`~unit_quiet_mask`) plants; permanent Step-0
+        # `self.anchor_model` ALWAYS anchors quiet (`unit_quiet_mask == True`) plants!
+        self.active_anchor_model: Optional[M6Policy] = None
+        self._anchor_ema_steps_since_refresh: int = 0
+        self._anchor_ema_refresh_count: int = 0
+        if cfg.anchor_active_mode == "ema":
+            self.active_anchor_model = copy.deepcopy(self.model).to(self.device).eval()
+            for p in self.active_anchor_model.parameters():
+                p.requires_grad_(False)
+            if self.use_bf16:
+                _convert_model_to_bf16_keep_gru_fp32(self.active_anchor_model)
 
         # Detect zero-sync compact_ms support gracefully (works before & after PR #756)
         self._supports_compact_ms_step: bool = _fn_supports_kwarg(self.model.step, "compact_ms")
@@ -2049,6 +2144,7 @@ class RLOOV2Trainer:
         self._packer_cache: OrderedDict[tuple[int, int, int], FusedObsFeaturePacker] = OrderedDict()
         self._packer_cache_max: int = 16
         self._compile_backend_resolved: Optional[str] = None
+        self._rollout_bf16_model: Optional[M6Policy] = None
         self._rollout_stepper: Optional[CUDAGraphM6Stepper] = None
 
         if self._use_compile:
@@ -2067,6 +2163,7 @@ class RLOOV2Trainer:
                     mode="default",
                     dynamic=eff_compile_dynamic,
                     backend=eff_seq_backend,
+                    allow_b1=True,
                 )
                 self.anchor_model.compile_modules(
                     seq=True,
@@ -2074,10 +2171,22 @@ class RLOOV2Trainer:
                     mode="default",
                     dynamic=eff_compile_dynamic,
                     backend=eff_seq_backend,
+                    allow_b1=True,
                 )
+                if self.active_anchor_model is not None:
+                    self.active_anchor_model.compile_modules(
+                        seq=True,
+                        step=False,
+                        mode="default",
+                        dynamic=eff_compile_dynamic,
+                        backend=eff_seq_backend,
+                        allow_b1=True,
+                    )
             except Exception:
                 self.model.uncompile_modules()
                 self.anchor_model.uncompile_modules()
+                if self.active_anchor_model is not None:
+                    self.active_anchor_model.uncompile_modules()
                 self._use_compile = False
                 self._compile_backend_resolved = None
 
@@ -2088,9 +2197,17 @@ class RLOOV2Trainer:
                 stepper_backend = "aot_eager"
             else:
                 stepper_backend = "eager"
+            if self.use_bf16:
+                self._rollout_bf16_model = _convert_model_to_bf16_keep_gru_fp32(
+                    copy.deepcopy(self.model).to(self.device).eval()
+                )
+                stepper_pol = self._rollout_bf16_model
+            else:
+                stepper_pol = self.model
+            # Cap CUDA-graph stepper cache at 4 buckets (prevents 10-15 GiB permanent KV cache bloat on 48 GiB MIG)
             self._rollout_stepper = CUDAGraphM6Stepper(
-                self.model,
-                max_cache_size=16,
+                stepper_pol,
+                max_cache_size=4,
                 backend=stepper_backend,
                 autocast_dtype=(torch.bfloat16 if self.use_bf16 else None),
             )
@@ -2147,6 +2264,16 @@ class RLOOV2Trainer:
         )
         return sig_eff, sig_base, dual_boost
 
+    def _sync_rollout_bf16_model(self) -> None:
+        """Sync FP32 master policy weights into the BF16 rollout shadow in-place (0 CUDA graph recaptures)."""
+        if self._rollout_bf16_model is not None:
+            _copy_policy_weights_inplace(self._rollout_bf16_model, self.model)
+
+    def _refresh_active_anchor_from_ema(self) -> None:
+        """Refresh the moving active-plant EMA reference snapshot in-place from `self.ema_policy`."""
+        if self.active_anchor_model is not None:
+            _copy_policy_weights_inplace(self.active_anchor_model, self.ema_policy)
+
     def _step_policy(
         self,
         model: M6Policy,
@@ -2155,9 +2282,10 @@ class RLOOV2Trainer:
         inplace_state: bool = True,
         compact_ms: bool = False,
     ) -> dict[str, Any]:
+        args_c = _cast_seq_inputs_for_model(model, seq_args)
         if self._supports_compact_ms_step:
-            return model.step(*seq_args, state, inplace_state=inplace_state, compact_ms=bool(compact_ms))
-        return model.step(*seq_args, state, inplace_state=inplace_state)
+            return model.step(*args_c, state, inplace_state=inplace_state, compact_ms=bool(compact_ms))
+        return model.step(*args_c, state, inplace_state=inplace_state)
 
     def _forward_seq_policy(
         self,
@@ -2167,9 +2295,10 @@ class RLOOV2Trainer:
         grad_ckpt: bool = False,
         compact_ms: bool = False,
     ) -> dict[str, Any]:
+        args_c = _cast_seq_inputs_for_model(model, seq_args)
         if self._supports_compact_ms_seq:
-            return model.forward_seq(*seq_args, state=state, grad_ckpt=grad_ckpt, compact_ms=bool(compact_ms))
-        return model.forward_seq(*seq_args, state=state, grad_ckpt=grad_ckpt)
+            return model.forward_seq(*args_c, state=state, grad_ckpt=grad_ckpt, compact_ms=bool(compact_ms))
+        return model.forward_seq(*args_c, state=state, grad_ckpt=grad_ckpt)
 
     def _forward_seq_bucketed(
         self,
@@ -2455,9 +2584,14 @@ class RLOOV2Trainer:
                 step_args_t = feats_7
 
             if stepper is not None:
+                st_in_cf = (
+                    _cast_seq_inputs_for_model(self._rollout_bf16_model, step_args_t)
+                    if self._rollout_bf16_model is not None
+                    else step_args_t
+                )
                 if t_i == 0:
                     og = stepper.step(
-                        *step_args_t,
+                        *st_in_cf,
                         state=pol_st_cf,
                         compact_ms=batch_compact_ms,
                         return_state=False,
@@ -2465,7 +2599,7 @@ class RLOOV2Trainer:
                     )
                 else:
                     og = stepper.step(
-                        *step_args_t,
+                        *st_in_cf,
                         compact_ms=batch_compact_ms,
                         return_state=False,
                         clone_outputs=False,
@@ -2503,6 +2637,7 @@ class RLOOV2Trainer:
                 guard_mode=cfg.guard_mode,
                 calm=bool(quiet),
                 unpermute=True,
+                record_history=False,
             )
             cost_cf, trip_cf = _step_cost(os_cf, dev, extra_dead=~alive_t)
             if use_fast_rollout:
@@ -2698,7 +2833,17 @@ class RLOOV2Trainer:
             packer_u.reset()
             pre_fb = PreallocatedRolloutFrameBuffer(k0, u_base, seq_frame_specs, device=dev)
 
-        # Prehistory rollout on `U_base` base units before CRN fork cloning
+        # Prehistory rollout on `U_base` base units before CRN fork cloning.
+        # Reserve `CUDAGraphM6Stepper` cache slots strictly for `seg_spec` (`t_bptt + t_tail`) when
+        # `pre_spec != seg_spec` so tiny `u_base` prefix shapes never evict canonical Seg-1/2 graphs!
+        use_pre_stepper = (stepper is not None) and (
+            (not use_bucket) or (pre_spec == seg_spec)
+        )
+        pre_eager_pol: M6Policy = (
+            self._rollout_bf16_model
+            if (self._rollout_bf16_model is not None)
+            else self.model
+        )
         for k in range(k0):
             obs_k = hflash_observe(batch, state, k, units="normalized", unpaired=pre_obs_unpaired)
             obs_k_m = _mask_obs_u(obs_k)
@@ -2715,7 +2860,7 @@ class RLOOV2Trainer:
                 for k_nm, ft in zip(_SEQ_KEYS, feats_7):
                     pre_buf[k_nm].append(ft)
 
-            if use_bucket:
+            if use_bucket and use_pre_stepper:
                 assert pre_spec is not None
                 p_in = pad_m6_step_inputs(
                     *feats_7,
@@ -2728,25 +2873,30 @@ class RLOOV2Trainer:
             else:
                 step_args_k = feats_7
 
-            if stepper is not None:
+            if use_pre_stepper and stepper is not None:
+                st_in_k = (
+                    _cast_seq_inputs_for_model(self._rollout_bf16_model, step_args_k)
+                    if self._rollout_bf16_model is not None
+                    else step_args_k
+                )
                 if k == 0:
                     op = stepper.step(
-                        *step_args_k, state=None, compact_ms=batch_compact_ms, return_state=False, clone_outputs=False
+                        *st_in_k, state=None, compact_ms=batch_compact_ms, return_state=False, clone_outputs=False
                     )
                 else:
                     op = stepper.step(
-                        *step_args_k, compact_ms=batch_compact_ms, return_state=False, clone_outputs=False
+                        *st_in_k, compact_ms=batch_compact_ms, return_state=False, clone_outputs=False
                     )
             else:
                 with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
                     op = self._step_policy(
-                        self.model, *step_args_k, state=pol_st, inplace_state=True, compact_ms=batch_compact_ms
+                        pre_eager_pol, *step_args_k, state=pol_st, inplace_state=True, compact_ms=batch_compact_ms
                     )
                 pol_st = op["state"]
 
             a_can_k = (
                 op["a_can"][:u_base, :M].float()
-                if (use_bucket and pre_spec is not None and not pre_spec.is_exact)
+                if (use_bucket and use_pre_stepper and pre_spec is not None and not pre_spec.is_exact)
                 else op["a_can"].float()
             )
             alive_k = (~(state.fail | state.tripped)).to(device=dev, dtype=torch.bool)
@@ -2771,17 +2921,18 @@ class RLOOV2Trainer:
                 )
             state, _ = hflash_step(
                 batch, state, exec_k.to(sim_dev, batch.dtype), k,
-                guard_mode=cfg.guard_mode, calm=bool(quiet), unpermute=True,
+                guard_mode=cfg.guard_mode, calm=bool(quiet), unpermute=True, record_history=False,
             )
 
         if k0 > 0:
-            if stepper is not None:
+            if use_pre_stepper and stepper is not None:
                 pol_st = stepper.export_state(clone=True)
-            if use_bucket and pre_spec is not None and pol_st is not None and (not pre_spec.is_exact):
-                pol_st = unpad_m6_state(pol_st, pre_spec, compact_ms=batch_compact_ms)  # type: ignore[arg-type]
+                if use_bucket and pre_spec is not None and pol_st is not None and (not pre_spec.is_exact):
+                    pol_st = unpad_m6_state(pol_st, pre_spec, compact_ms=batch_compact_ms)  # type: ignore[arg-type]
             if use_fast_rollout:
                 assert packer_u is not None
                 obs_tr = packer_u.export_tracker(clone=True)
+        pol_st_k0_cpu = _move_policy_state_to_device(pol_st, "cpu") if (k0 > 0 and pol_st is not None) else None
 
         # Clone `U_base` post-prehistory states `G` times for exact CRN sibling trajectories
         rep_idx = torch.arange(u_base, device=sim_dev, dtype=torch.long).repeat_interleave(G)
@@ -2934,9 +3085,14 @@ class RLOOV2Trainer:
                 step_args_t = feats_7
 
             if stepper is not None:
+                st_in_t = (
+                    _cast_seq_inputs_for_model(self._rollout_bf16_model, step_args_t)
+                    if self._rollout_bf16_model is not None
+                    else step_args_t
+                )
                 if t_i == 0:
                     og = stepper.step(
-                        *step_args_t,
+                        *st_in_t,
                         state=pol_st_g,
                         compact_ms=batch_compact_ms,
                         return_state=False,
@@ -2944,7 +3100,7 @@ class RLOOV2Trainer:
                     )
                 else:
                     og = stepper.step(
-                        *step_args_t,
+                        *st_in_t,
                         compact_ms=batch_compact_ms,
                         return_state=False,
                         clone_outputs=False,
@@ -3001,7 +3157,7 @@ class RLOOV2Trainer:
 
             state_g, os_t = hflash_step(
                 batch_g, state_g, exec_t.to(sim_dev, batch.dtype), k_abs,
-                guard_mode=cfg.guard_mode, calm=bool(quiet), unpermute=True,
+                guard_mode=cfg.guard_mode, calm=bool(quiet), unpermute=True, record_history=False,
             )
             cost_t, trip_evt = _step_cost(os_t, dev, extra_dead=~alive_pre)
 
@@ -3071,8 +3227,13 @@ class RLOOV2Trainer:
                 step_args_t = feats_7
 
             if stepper is not None:
+                st_in_tail = (
+                    _cast_seq_inputs_for_model(self._rollout_bf16_model, step_args_t)
+                    if self._rollout_bf16_model is not None
+                    else step_args_t
+                )
                 og = stepper.step(
-                    *step_args_t, compact_ms=batch_compact_ms, return_state=False, clone_outputs=False
+                    *st_in_tail, compact_ms=batch_compact_ms, return_state=False, clone_outputs=False
                 )
             else:
                 with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
@@ -3095,7 +3256,7 @@ class RLOOV2Trainer:
                 )
             state_g, os_t = hflash_step(
                 batch_g, state_g, exec_t.to(sim_dev, batch.dtype), k_abs,
-                guard_mode=cfg.guard_mode, calm=bool(quiet), unpermute=True,
+                guard_mode=cfg.guard_mode, calm=bool(quiet), unpermute=True, record_history=False,
             )
             ct_tail, evt_tail = _step_cost(os_t, dev, extra_dead=~alive_t)
             if use_fast_rollout:
@@ -3236,6 +3397,7 @@ class RLOOV2Trainer:
                 "dual_control_mode": str(dual_control_mode),
                 "exec_noise_std": 0.0,
                 "prefix": prefix_out,
+                "pol_st_k0": pol_st_k0_cpu,
                 "obs_features": obs_features,
                 "u_raw": seg1_fb.get("u_raw", time_dim=1, contiguous=True).detach().cpu(),
                 "y_taken": seg1_fb.get("y_taken", time_dim=1, contiguous=True).detach().cpu(),
@@ -3276,6 +3438,7 @@ class RLOOV2Trainer:
                 "dual_control_mode": str(dual_control_mode),
                 "exec_noise_std": 0.0,
                 "prefix": ({k: torch.stack(v, dim=1).detach().cpu() for k, v in pre_buf.items()} if k0 > 0 else None),
+                "pol_st_k0": pol_st_k0_cpu,
                 "obs_features": obs_features,
                 "u_raw": torch.stack(ur_l, dim=1).detach().cpu(),
                 "y_taken": torch.stack(yt_l, dim=1).detach().cpu(),
@@ -3384,8 +3547,75 @@ class RLOOV2Trainer:
         return _clone_expand_policy_state(st_u, group_size)
 
     @torch.no_grad()
+    def _compute_anchor_targets_for_rollout(
+        self,
+        *,
+        prefix: Optional[Mapping[str, torch.Tensor]],
+        obs_feats: Mapping[str, torch.Tensor],
+        quiet_mask_all: Optional[torch.Tensor],
+        u_base: int,
+        G: int,
+        k0: int,
+        T: int,
+        bg: int,
+        mb: int,
+        use_compact: bool,
+        use_b_buck: bool,
+        need_sig_anc: bool,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Compute `(y_anc_all, sig_anc_all)` on CPU using permanent frozen anchor on quiet plants and
+        (when `anchor_active_mode=='ema'`) moving `active_anchor_model` on active plants."""
+        dev = self.device
+
+        def _eval_ref(ref_model: M6Policy) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+            anc_st = self._build_prefix_state(
+                ref_model, prefix, u_base, G, k0, T, mb, compact_ms=use_compact, use_batch_buckets=use_b_buck
+            )
+            ya_l: list[torch.Tensor] = []
+            sa_l: list[torch.Tensor] = []
+            for b0 in range(0, bg, mb):
+                b1 = min(bg, b0 + mb)
+                st_m = _select_policy_state(anc_st, torch.arange(b0, b1, device=dev)) if anc_st is not None else None
+                hin = tuple(obs_feats[k][b0:b1].to(dev) for k in _SEQ_KEYS)
+                with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
+                    ao = self._forward_seq_bucketed(
+                        ref_model,
+                        *hin,
+                        state=st_m,
+                        grad_ckpt=False,
+                        compact_ms=use_compact,
+                        use_batch_buckets=use_b_buck,
+                    )
+                ya_l.append(ao["a_can"].float().cpu())
+                if need_sig_anc:
+                    sa_l.append(self._resolve_std(ao["log_std_phys"]).cpu())
+            return torch.cat(ya_l, dim=0), (torch.cat(sa_l, dim=0) if need_sig_anc else None)
+
+        if self.active_anchor_model is None:
+            return _eval_ref(self.anchor_model)
+
+        has_quiet = (quiet_mask_all is not None) and bool(quiet_mask_all.to(dtype=torch.bool).any().item())
+        all_quiet = (quiet_mask_all is not None) and bool(quiet_mask_all.to(dtype=torch.bool).all().item())
+        if all_quiet:
+            return _eval_ref(self.anchor_model)
+        if not has_quiet:
+            return _eval_ref(self.active_anchor_model)
+        # Mixed quiet + active batch: permanent Step-0 frozen anchor on quiet units, moving EMA on active units!
+        y_frz, s_frz = _eval_ref(self.anchor_model)
+        y_act, s_act = _eval_ref(self.active_anchor_model)
+        assert quiet_mask_all is not None
+        qm_cpu = quiet_mask_all.to(device="cpu", dtype=torch.bool).unsqueeze(-1)
+        y_out = torch.where(qm_cpu, y_frz, y_act)
+        s_out = (
+            torch.where(qm_cpu, s_frz, s_act)
+            if (need_sig_anc and s_frz is not None and s_act is not None)
+            else None
+        )
+        return y_out, s_out
+
+    @torch.no_grad()
     def evaluate_anchor_loss(self, rollout: Mapping[str, Any]) -> float:
-        """Evaluate exact no-grad `compute_delta_box_anchor_loss` between `self.model` and frozen `self.anchor_model`."""
+        """Evaluate exact no-grad `compute_delta_box_anchor_loss` against the active/quiet reference anchor(s)."""
         cfg, dev = self.cfg, self.device
         u_base, G, k0 = int(rollout["B_u"]), int(rollout["G"]), int(rollout["k0"])
         prefix = rollout.get("prefix")
@@ -3424,8 +3654,19 @@ class RLOOV2Trainer:
             cur_st = self._build_prefix_state(
                 self.model, prefix, u_base, G, k0, T, mb, compact_ms=use_compact, use_batch_buckets=use_b_buck
             )
-            anc_st = self._build_prefix_state(
-                self.anchor_model, prefix, u_base, G, k0, T, mb, compact_ms=use_compact, use_batch_buckets=use_b_buck
+            y_anc_all, _ = self._compute_anchor_targets_for_rollout(
+                prefix=prefix,
+                obs_feats=obs_feats,
+                quiet_mask_all=quiet_mask_all,
+                u_base=u_base,
+                G=G,
+                k0=k0,
+                T=T,
+                bg=bg,
+                mb=mb,
+                use_compact=use_compact,
+                use_b_buck=use_b_buck,
+                need_sig_anc=False,
             )
             tot = 0.0
             for b0 in range(0, bg, mb):
@@ -3449,17 +3690,9 @@ class RLOOV2Trainer:
                         compact_ms=use_compact,
                         use_batch_buckets=use_b_buck,
                     )
-                    ao = self._forward_seq_bucketed(
-                        self.anchor_model,
-                        *hin,
-                        state=(_select_policy_state(anc_st, idx) if anc_st is not None else None),
-                        grad_ckpt=False,
-                        compact_ms=use_compact,
-                        use_batch_buckets=use_b_buck,
-                    )
                 l_mb = compute_delta_box_anchor_loss(
                     co["a_can"].float(),
-                    ao["a_can"].float(),
+                    y_anc_all[sl].to(dev),
                     act_m,
                     al,
                     anchor_beta=float(cfg.anchor_beta),
@@ -3535,10 +3768,10 @@ class RLOOV2Trainer:
                 if self._use_shape_bucketing
                 else (C, M)
             )
-            use_gc = _should_use_grad_ckpt(c_eff, m_eff, cfg)
+            use_gc = _should_use_grad_ckpt(c_eff, m_eff, cfg, compact_ms=use_compact)
             mb = _resolve_microbatch_size(
-            bg, c_eff, m_eff, compact_ms=use_compact, cfg=cfg, t_len=T, gpu_mem_gib=self._gpu_mem_gib
-        )
+                bg, c_eff, m_eff, compact_ms=use_compact, cfg=cfg, t_len=T, gpu_mem_gib=self._gpu_mem_gib
+            )
             mb_min = min(mb_min, mb)
             use_b_buck = mb >= 2
 
@@ -3609,30 +3842,20 @@ class RLOOV2Trainer:
                         )
                         vmv_w_denom = total_vmv_w.clamp_min(1.0).to(dev)
 
-            with torch.no_grad():
-                anc_st = self._build_prefix_state(
-                    self.anchor_model, prefix, u_base, G, k0, T, mb, compact_ms=use_compact, use_batch_buckets=use_b_buck
-                )
-                ya_l: list[torch.Tensor] = []
-                sa_l: list[torch.Tensor] = []
-                for b0 in range(0, bg, mb):
-                    b1 = min(bg, b0 + mb)
-                    st_m = _select_policy_state(anc_st, torch.arange(b0, b1, device=dev)) if anc_st is not None else None
-                    hin = tuple(obs_feats[k][b0:b1].to(dev) for k in _SEQ_KEYS)
-                    with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
-                        ao = self._forward_seq_bucketed(
-                            self.anchor_model,
-                            *hin,
-                            state=st_m,
-                            grad_ckpt=False,
-                            compact_ms=use_compact,
-                            use_batch_buckets=use_b_buck,
-                        )
-                    ya_l.append(ao["a_can"].float().cpu())
-                    if need_sig_anc:
-                        sa_l.append(self._resolve_std(ao["log_std_phys"]).cpu())
-                y_anc_all = torch.cat(ya_l, dim=0)
-                sig_anc_all = torch.cat(sa_l, dim=0) if need_sig_anc else None
+            y_anc_all, sig_anc_all = self._compute_anchor_targets_for_rollout(
+                prefix=prefix,
+                obs_feats=obs_feats,
+                quiet_mask_all=quiet_mask_all,
+                u_base=u_base,
+                G=G,
+                k0=k0,
+                T=T,
+                bg=bg,
+                mb=mb,
+                use_compact=use_compact,
+                use_b_buck=use_b_buck,
+                need_sig_anc=need_sig_anc,
+            )
 
             prepped.append(
                 {
@@ -3641,6 +3864,7 @@ class RLOOV2Trainer:
                     "G": G,
                     "k0": k0,
                     "prefix": prefix,
+                    "pol_st_k0": rollout.get("pol_st_k0"),
                     "obs_feats": obs_feats,
                     "bg": bg,
                     "T": T,
@@ -3651,6 +3875,8 @@ class RLOOV2Trainer:
                     "exp_all": exp_all,
                     "act_all": act_all,
                     "al_all": al_all,
+                    "valid_step_all": valid_step_all,
+                    "valid_mv_all": valid_mv_all,
                     "outer_pi_all": outer_pi_all,
                     "quiet_mask_all": quiet_mask_all,
                     "has_vs": has_vs,
@@ -3680,23 +3906,42 @@ class RLOOV2Trainer:
         kl_early_stop = 0
         kl_abort_val = 0.0
         n_ep_ran = 0
+        did_opt_step = False
 
         for ep in range(n_ep):
             self.optimizer.zero_grad(set_to_none=True)
             any_g = False
             aborted_ep = False
-            ep_ppo = ep_anc = ep_defer = ep_clip = ep_kl = ep_ent = ep_tot = 0.0
-            ep_anc_q_sum = ep_anc_q_cnt = ep_anc_a_sum = ep_anc_a_cnt = 0.0
+            ep_ppo_t = torch.zeros((), device=dev, dtype=torch.float32)
+            ep_anc_t = torch.zeros((), device=dev, dtype=torch.float32)
+            ep_defer_t = torch.zeros((), device=dev, dtype=torch.float32)
+            ep_clip_t = torch.zeros((), device=dev, dtype=torch.float32)
+            ep_kl_t = torch.zeros((), device=dev, dtype=torch.float32)
+            ep_ent_t = torch.zeros((), device=dev, dtype=torch.float32)
+            ep_tot_t = torch.zeros((), device=dev, dtype=torch.float32)
+            ep_anc_q_sum_t = torch.zeros((), device=dev, dtype=torch.float32)
+            ep_anc_q_cnt_t = torch.zeros((), device=dev, dtype=torch.float32)
+            ep_anc_a_sum_t = torch.zeros((), device=dev, dtype=torch.float32)
+            ep_anc_a_cnt_t = torch.zeros((), device=dev, dtype=torch.float32)
+            ep_mu_max_t = torch.zeros((), device=dev, dtype=torch.float32)
 
             for pr in prepped:
                 rollout = pr["rollout"]
                 u_base, G, k0 = pr["u_base"], pr["G"], pr["k0"]
-                prefix, obs_feats, bg, T = pr["prefix"], pr["obs_feats"], pr["bg"], pr["T"]
+                prefix, pol_st_k0_cpu, obs_feats, bg, T = (
+                    pr["prefix"],
+                    pr["pol_st_k0"],
+                    pr["obs_feats"],
+                    pr["bg"],
+                    pr["T"],
+                )
                 use_compact, use_gc, mb, use_b_buck = pr["use_compact"], pr["use_gc"], pr["mb"], pr["use_b_buck"]
-                exp_all, act_all, al_all, outer_pi_all, quiet_mask_all = (
+                exp_all, act_all, al_all, valid_step_all, valid_mv_all, outer_pi_all, quiet_mask_all = (
                     pr["exp_all"],
                     pr["act_all"],
                     pr["al_all"],
+                    pr["valid_step_all"],
+                    pr["valid_mv_all"],
                     pr["outer_pi_all"],
                     pr["quiet_mask_all"],
                 )
@@ -3718,13 +3963,30 @@ class RLOOV2Trainer:
                 y_anc_all, sig_anc_all = pr["y_anc_all"], pr["sig_anc_all"]
 
                 with torch.no_grad():
-                    st_k0 = self._build_prefix_state(
-                        self.model, prefix, u_base, G, k0, T, mb, compact_ms=use_compact, use_batch_buckets=use_b_buck
-                    )
+                    if ep == 0 and k0 > 0 and pol_st_k0_cpu is not None:
+                        st_k0 = _clone_expand_policy_state(
+                            _move_policy_state_to_device(pol_st_k0_cpu, dev), G
+                        )
+                    else:
+                        st_k0 = self._build_prefix_state(
+                            self.model, prefix, u_base, G, k0, T, mb, compact_ms=use_compact, use_batch_buckets=use_b_buck
+                        )
 
                 for b0 in range(0, bg, mb):
                     b1 = min(bg, b0 + mb)
                     sl = slice(b0, b1)
+                    mb_has_vs = has_vs and bool(valid_step_all[sl].any().item())
+                    mb_vmv_cnt = float(valid_mv_all[sl].float().sum().item()) if has_vmv else 0.0
+                    mb_has_vmv = mb_vmv_cnt > 0.5
+                    mb_has_vmv_w = (
+                        has_vmv_w
+                        and (not defer_use_traj)
+                        and defer_win == 1
+                        and duw_bg is not None
+                        and vmv_w_denom is not None
+                        and bool(valid_mv_all[sl, :1].any().item())
+                    )
+
                     st_m = _select_policy_state(st_k0, torch.arange(b0, b1, device=dev)) if st_k0 is not None else None
                     hin = tuple(obs_feats[k][sl].to(dev, non_blocking=True) for k in _SEQ_KEYS)
                     u_r = rollout["u_raw"][sl].to(dev, non_blocking=True)
@@ -3766,7 +4028,7 @@ class RLOOV2Trainer:
                     )
                     y_cur = out["a_can"].float()
                     if mu.numel() > 0:
-                        mu_abs_max = max(mu_abs_max, float(mu.detach().abs().max().item()))
+                        ep_mu_max_t = torch.maximum(ep_mu_max_t, mu.detach().abs().amax())
 
                     vs_b = al & exp_m.any(dim=-1)
                     vs = vs_b.float()
@@ -3785,7 +4047,7 @@ class RLOOV2Trainer:
                     ratio = torch.exp(log_ratio)
                     ce = float(cfg.ppo_clip)
 
-                    if has_vs:
+                    if mb_has_vs:
                         surr1 = ratio * adv
                         surr2 = ratio.clamp(1.0 - ce, 1.0 + ce) * adv
                         l_ppo = -(torch.minimum(surr1, surr2) * vs).sum() / vs_denom
@@ -3797,16 +4059,10 @@ class RLOOV2Trainer:
                         mb_clip = torch.zeros((), device=dev, dtype=torch.float32)
                         mb_kl = torch.zeros((), device=dev, dtype=torch.float32)
 
-                    mb_kl_val = float(mb_kl.detach().item())
-                    ep_kl += mb_kl_val * scale
-                    if target_kl > 0.0 and ep_kl > target_kl:
-                        kl_early_stop = 1
-                        kl_abort_val = ep_kl
-                        aborted_ep = True
-                        break
+                    ep_kl_t = ep_kl_t + mb_kl.detach() * scale
 
-                    mb_vmv = (act_m & al[:, :, None]).float().sum()
-                    if has_vmv and float(mb_vmv.item()) > 0.5:
+                    if mb_has_vmv:
+                        mb_vmv = (act_m & al[:, :, None]).float().sum()
                         w_anc = mb_vmv / vmv_denom
                         l_anc_raw, anc_bd = compute_delta_box_anchor_loss_with_breakdown(
                             y_cur,
@@ -3820,12 +4076,13 @@ class RLOOV2Trainer:
                             quiet_mult=float(cfg.anchor_quiet_mult),
                             quiet_thresh=float(cfg.anchor_quiet_thresh),
                             unit_quiet_mask=quiet_mask_sl,
+                            return_tensors=True,
                         )
                         l_anc = l_anc_raw * w_anc
-                        ep_anc_q_sum += anc_bd["quiet_sum"]
-                        ep_anc_q_cnt += anc_bd["quiet_count"]
-                        ep_anc_a_sum += anc_bd["active_sum"]
-                        ep_anc_a_cnt += anc_bd["active_count"]
+                        ep_anc_q_sum_t = ep_anc_q_sum_t + anc_bd["quiet_sum_t"]
+                        ep_anc_q_cnt_t = ep_anc_q_cnt_t + anc_bd["quiet_count_t"]
+                        ep_anc_a_sum_t = ep_anc_a_sum_t + anc_bd["active_sum_t"]
+                        ep_anc_a_cnt_t = ep_anc_a_cnt_t + anc_bd["active_count_t"]
                         if need_sig_anc and sig_anc_all is not None:
                             l_sanc = compute_log_std_anchor_loss(
                                 sig_base, sig_anc_all[sl].to(dev, non_blocking=True), act_m, al
@@ -3842,21 +4099,13 @@ class RLOOV2Trainer:
                         l_sanc = torch.zeros((), device=dev, dtype=torch.float32)
                         l_ent = torch.zeros((), device=dev, dtype=torch.float32)
 
-                    if (
-                        has_vmv_w
-                        and (not defer_use_traj)
-                        and defer_win == 1
-                        and duw_bg is not None
-                        and vmv_w_denom is not None
-                    ):
+                    if mb_has_vmv_w:
+                        assert duw_bg is not None and vmv_w_denom is not None
                         mb_vmv_w = (act_m[:, :1] & al[:, :1, None]).float().sum()
-                        if float(mb_vmv_w.item()) > 0.5:
-                            duw_sl = duw_bg[sl].to(dev, non_blocking=True)
-                            l_defer = compute_defer_restraint_loss(
-                                y_cur, act_m, al, duw_sl, 1, beta=0.05
-                            ) * (mb_vmv_w / vmv_w_denom)
-                        else:
-                            l_defer = (y_cur * 0.0).sum()
+                        duw_sl = duw_bg[sl].to(dev, non_blocking=True)
+                        l_defer = compute_defer_restraint_loss(
+                            y_cur, act_m, al, duw_sl, 1, beta=0.05
+                        ) * (mb_vmv_w / vmv_w_denom)
                     else:
                         l_defer = torch.zeros((), device=dev, dtype=torch.float32)
 
@@ -3867,19 +4116,25 @@ class RLOOV2Trainer:
                         + float(cfg.log_std_anchor_weight) * l_sanc
                         - float(cfg.ent_coef) * l_ent
                     )
-                    if loss_mb.requires_grad and (float(vs.sum().item()) > 0.5 or float(mb_vmv.item()) > 0.5):
+                    if loss_mb.requires_grad and (mb_has_vs or mb_has_vmv):
                         (loss_mb * scale if k_acc > 1 else loss_mb).backward()
                         any_g = True
 
-                    ep_ppo += float(l_ppo.detach().item()) * scale
-                    ep_anc += float(l_anc.detach().item()) * scale
-                    ep_defer += float(l_defer.detach().item()) * scale
-                    ep_clip += float(mb_clip.detach().item()) * scale
-                    ep_ent += float(l_ent.detach().item()) * scale
-                    ep_tot += float(loss_mb.detach().item()) * scale
+                    ep_ppo_t = ep_ppo_t + l_ppo.detach() * scale
+                    ep_anc_t = ep_anc_t + l_anc.detach() * scale
+                    ep_defer_t = ep_defer_t + l_defer.detach() * scale
+                    ep_clip_t = ep_clip_t + mb_clip.detach() * scale
+                    ep_ent_t = ep_ent_t + l_ent.detach() * scale
+                    ep_tot_t = ep_tot_t + loss_mb.detach() * scale
 
-                if aborted_ep:
-                    break
+                # Check target_kl ONCE per rollout slot instead of every microbatch (eliminates per-mb GPU sync!)
+                if target_kl > 0.0:
+                    cur_kl_val = float(ep_kl_t.item())
+                    if cur_kl_val > target_kl:
+                        kl_early_stop = 1
+                        kl_abort_val = cur_kl_val
+                        aborted_ep = True
+                        break
 
                 if (
                     has_vmv_w
@@ -3897,15 +4152,13 @@ class RLOOV2Trainer:
                     for d0 in range(0, n_act, mb_def):
                         d1 = min(n_act, d0 + mb_def)
                         u_idx_cpu = defer_active_u[d0:d1]
-                        d_act = defer_act_all.index_select(0, u_idx_cpu.to(defer_act_all.device))[:, :defer_win].to(
-                            dev, non_blocking=True
-                        )
-                        d_al = defer_al_all.index_select(0, u_idx_cpu.to(defer_al_all.device))[:, :defer_win].to(
-                            dev, non_blocking=True
-                        )
-                        mb_vmv_w = (d_act & d_al[:, :, None]).float().sum()
-                        if float(mb_vmv_w.item()) <= 0.5:
+                        d_act_cpu = defer_act_all.index_select(0, u_idx_cpu.to(defer_act_all.device))[:, :defer_win]
+                        d_al_cpu = defer_al_all.index_select(0, u_idx_cpu.to(defer_al_all.device))[:, :defer_win]
+                        if not bool((d_act_cpu & d_al_cpu[:, :, None]).any().item()):
                             continue
+                        d_act = d_act_cpu.to(dev, non_blocking=True)
+                        d_al = d_al_cpu.to(dev, non_blocking=True)
+                        mb_vmv_w = (d_act & d_al[:, :, None]).float().sum()
                         st_d = (
                             _select_policy_state(st_k0, u_idx_cpu.to(dev) * G)
                             if st_k0 is not None
@@ -3935,12 +4188,43 @@ class RLOOV2Trainer:
                         if loss_d.requires_grad:
                             (loss_d * scale if k_acc > 1 else loss_d).backward()
                             any_g = True
-                        ep_defer += float(l_def_mb.detach().item()) * scale
-                        ep_tot += float(loss_d.detach().item()) * scale
+                        ep_defer_t = ep_defer_t + l_def_mb.detach() * scale
+                        ep_tot_t = ep_tot_t + loss_d.detach() * scale
 
             if aborted_ep:
                 self.optimizer.zero_grad(set_to_none=True)
                 break
+
+            (
+                ep_ppo,
+                ep_anc,
+                ep_defer,
+                ep_clip,
+                ep_kl,
+                ep_ent,
+                ep_tot,
+                ep_anc_q_sum,
+                ep_anc_q_cnt,
+                ep_anc_a_sum,
+                ep_anc_a_cnt,
+                ep_mu_max,
+            ) = torch.stack(
+                (
+                    ep_ppo_t,
+                    ep_anc_t,
+                    ep_defer_t,
+                    ep_clip_t,
+                    ep_kl_t,
+                    ep_ent_t,
+                    ep_tot_t,
+                    ep_anc_q_sum_t,
+                    ep_anc_q_cnt_t,
+                    ep_anc_a_sum_t,
+                    ep_anc_a_cnt_t,
+                    ep_mu_max_t,
+                )
+            ).tolist()
+            mu_abs_max = max(mu_abs_max, float(ep_mu_max))
 
             if ep == 0:
                 anchor_loss_ep0 = ep_anc
@@ -3953,6 +4237,7 @@ class RLOOV2Trainer:
                         self.optimizer.step(skip_finite_check=True)
                     else:
                         self.optimizer.step()
+                    did_opt_step = True
             self.optimizer.zero_grad(set_to_none=True)
 
             ppo_a += ep_ppo
@@ -3967,7 +4252,15 @@ class RLOOV2Trainer:
             gn_a += gn
             n_ep_ran += 1
 
+        if did_opt_step:
+            self._sync_rollout_bf16_model()
         _update_ema(self.ema_policy, self.model, float(cfg.ema_tau))
+        if self.active_anchor_model is not None:
+            self._anchor_ema_steps_since_refresh += 1
+            if self._anchor_ema_steps_since_refresh >= int(cfg.anchor_ema_refresh_steps):
+                self._refresh_active_anchor_from_ema()
+                self._anchor_ema_steps_since_refresh = 0
+                self._anchor_ema_refresh_count += 1
         d = float(max(1, n_ep_ran))
         approx_kl_out = max(kl_a / d, kl_abort_val) if kl_early_stop else (kl_a / d)
         return {
@@ -3982,6 +4275,8 @@ class RLOOV2Trainer:
             "microbatch_size": int(mb_min),
             "grad_accum_batches": int(k_acc),
             "anchor_space": str(cfg.anchor_space),
+            "anchor_active_mode": str(cfg.anchor_active_mode),
+            "anchor_ema_refreshes": int(self._anchor_ema_refresh_count),
             "anchor_loss": anc_a / d,
             "anchor_loss_ep0": float(anchor_loss_ep0),
             "anchor_loss_quiet": anc_quiet_a / d,
@@ -4182,6 +4477,8 @@ class RLOOV2Trainer:
             "microbatch_size": int(ustats["microbatch_size"]),
             "grad_accum_batches": int(k_acc),
             "anchor_space": str(cfg.anchor_space),
+            "anchor_active_mode": str(cfg.anchor_active_mode),
+            "anchor_ema_refreshes": int(ustats["anchor_ema_refreshes"]),
             "anchor_loss": ustats["anchor_loss"],
             "anchor_loss_ep0": ustats["anchor_loss_ep0"],
             "anchor_loss_quiet": ustats["anchor_loss_quiet"],
@@ -4351,6 +4648,10 @@ class RLOOV2Trainer:
             "train_cfg": self.cfg.to_dict(),
             "init_meta": self.init_meta,
         }
+        if self.active_anchor_model is not None:
+            last_payload["active_anchor_policy_state_dict"] = self.active_anchor_model.state_dict()
+            last_payload["anchor_ema_steps_since_refresh"] = int(self._anchor_ema_steps_since_refresh)
+            last_payload["anchor_ema_refresh_count"] = int(self._anchor_ema_refresh_count)
         if self.is_m7_deep:
             doc["m7_deep_cfg"] = self.m6_cfg.to_dict()
         else:
@@ -4392,6 +4693,10 @@ class RLOOV2Trainer:
             "torch_rng_state": torch.get_rng_state(),
             "py_rng_state": self._py_rng.getstate(),
         }
+        if self.active_anchor_model is not None:
+            last_payload["active_anchor_policy_state_dict"] = self.active_anchor_model.state_dict()
+            last_payload["anchor_ema_steps_since_refresh"] = int(self._anchor_ema_steps_since_refresh)
+            last_payload["anchor_ema_refresh_count"] = int(self._anchor_ema_refresh_count)
         if self.is_m7_deep:
             last_payload["arch"] = "m7_deep"
             last_payload["m7_deep_cfg"] = self.m6_cfg.to_dict()
@@ -4412,8 +4717,18 @@ class RLOOV2Trainer:
         self.ema_policy.load_state_dict(_clean_policy_state_dict(ck["ema_policy_state_dict"]), strict=True)
         if ck.get("anchor_policy_state_dict") is not None:
             self.anchor_model.load_state_dict(_clean_policy_state_dict(ck["anchor_policy_state_dict"]), strict=True)
+        if self.active_anchor_model is not None:
+            if ck.get("active_anchor_policy_state_dict") is not None:
+                self.active_anchor_model.load_state_dict(
+                    _clean_policy_state_dict(ck["active_anchor_policy_state_dict"]), strict=True
+                )
+            else:
+                self._refresh_active_anchor_from_ema()
+            self._anchor_ema_steps_since_refresh = int(ck.get("anchor_ema_steps_since_refresh", 0))
+            self._anchor_ema_refresh_count = int(ck.get("anchor_ema_refresh_count", 0))
         if ck.get("optimizer_state_dict") is not None:
             self.optimizer.load_state_dict(ck["optimizer_state_dict"])
+        self._sync_rollout_bf16_model()
         self.best_screen_score = float(ck.get("best_screen_score", -1e18))
         self.best_screen_step = int(ck.get("best_screen_step", -1))
         self.best_full720_score = float(ck.get("best_full720_score", -1e18))

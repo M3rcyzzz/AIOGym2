@@ -114,6 +114,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Enable PR #778 Best-of-3 1x shared prehistory + sparse 2B+K Oracle compaction + cached WCL-Oracle QP fast-path",
     )
     ap.add_argument(
+        "--b3-allow-cold-dual-oracle", action=argparse.BooleanOptionalAction, default=False,
+        help="Opt-in Phase-1 Best-of-3 strictly causal commissioning probe + post-excitation WCL-Oracle supervision on non-quiet cold-start dual_mv/blind units (default False=100%% legacy parity; NEVER enabled on quiet plants)",
+    )
+    ap.add_argument(
         "--g4-roofline-fastpath", action="store_true", default=False,
         help="Blackwell G4 Roof-Line preset enabling --shape-bucketing --cuda-graph-rollout --b3-fastpath --compile --compact-ms (explicit --no-* overrides respected)",
     )
@@ -391,6 +395,7 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         shape_bucketing=shape_bucketing,
         cuda_graph_rollout=cuda_graph_rollout,
         b3_fastpath=b3_fastpath,
+        b3_allow_cold_dual_oracle=bool(getattr(args, "b3_allow_cold_dual_oracle", False)),
         rma_align_coef=float(args.rma_align_coef),
         phase1_iters=int(_pick(args.phase1_iters, 500, 500, flagship=fl)),
         phase1_lr=float(_pick(args.phase1_lr, 1.5e-4, 1.5e-4, flagship=fl)),

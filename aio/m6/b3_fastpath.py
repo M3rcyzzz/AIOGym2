@@ -491,6 +491,29 @@ def expand_aiom2_controller_state(
     return out
 
 
+def _compute_b3_mv_need_id_mask(
+    *,
+    mm_orig: torch.Tensor,
+    mv_sign_known_0: torch.Tensor,
+    cum_du_bm: torch.Tensor,
+    pre_steps: int,
+    ncv: int,
+    gen_prior_mask: Optional[PriorDisclosureMask] = None,
+    blind_start: int = BLIND_START,
+) -> torch.Tensor:
+    """Return `(B, M)` bool mask of active MVs still needing causal excitation before Oracle access."""
+    dev = mm_orig.device
+    mm_b = mm_orig.to(device=dev, dtype=torch.bool)
+    sk_b = mv_sign_known_0.to(device=dev, dtype=torch.bool)
+    mv_unknown_sign = mm_b & (~sk_b)
+    mv_exc_handoff = (int(pre_steps) >= int(blind_start)) & (cum_du_bm.to(device=dev) > 1e-3)
+    need_id = mv_unknown_sign & (~mv_exc_handoff)
+    if int(ncv) > 1 and gen_prior_mask is not None and gen_prior_mask.mode != "full":
+        pair_hidden_bm = (~gen_prior_mask.pair_mask.to(device=dev, dtype=torch.bool)).any(dim=-2) & mm_b
+        need_id = need_id | (pair_hidden_bm & (~mv_exc_handoff))
+    return need_id
+
+
 def compute_b3_handoff_eligibility(
     *,
     mm_orig: torch.Tensor,
@@ -501,24 +524,195 @@ def compute_b3_handoff_eligibility(
     ncv: int,
     gen_prior_mask: Optional[PriorDisclosureMask] = None,
     blind_start: int = BLIND_START,
+    allow_cold_dual_oracle: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute strict Art. 3 + quiet handoff eligibility `(ora_eligible_u, quiet_mask_u, blind_unexcited_u)`."""
+    """Compute strict Art. 3 + quiet handoff eligibility `(ora_eligible_u, quiet_mask_u, blind_unexcited_u)`.
+
+    When `allow_cold_dual_oracle=False` (default, 100% legacy parity), any unit with unexcited
+    unknown-sign (`dual_mv`) or hidden-pair MVs (`blind_unexcited_u == True`) is permanently blocked
+    from Branch 2 Oracle (`ora_eligible_u = (~quiet_mask_u) & (~blind_unexcited_u)`).
+    When `allow_cold_dual_oracle=True`, non-quiet cold-start `dual_mv`/blind units are admitted to
+    Branch 2 ONLY behind `ColdDualCausalProbeGate`, which enforces a strictly public, sign-agnostic,
+    zero-mean reversible commissioning probe and blocks ALL privileged Oracle execution & labels on
+    unexcited MVs until `cum_du > 1e-3` AND `k_sim >= max(blind_start, k_first_exc + probe_steps)`.
+    Quiet plants (`quiet_mask_u == True`) are ALWAYS strictly blocked (`ora_eligible_u = False`).
+    """
     dev = mm_orig.device
     B = int(mm_orig.shape[0])
     if isinstance(quiet, torch.Tensor):
         quiet_mask_u = quiet.to(device=dev, dtype=torch.bool).reshape(B)
     else:
         quiet_mask_u = torch.full((B,), bool(quiet), device=dev, dtype=torch.bool)
-    mm_b = mm_orig.to(device=dev, dtype=torch.bool)
-    sk_b = mv_sign_known_0.to(device=dev, dtype=torch.bool)
-    mv_unknown_sign = mm_b & (~sk_b)
-    mv_exc_handoff = (int(pre_steps) >= int(blind_start)) & (cum_du_bm.to(device=dev) > 1e-3)
-    blind_unexcited_u = (mv_unknown_sign & (~mv_exc_handoff)).any(dim=-1)
-    if int(ncv) > 1 and gen_prior_mask is not None and gen_prior_mask.mode != "full":
-        pair_hidden_bm = (~gen_prior_mask.pair_mask.to(device=dev, dtype=torch.bool)).any(dim=-2) & mm_b
-        blind_unexcited_u = blind_unexcited_u | (pair_hidden_bm & (~mv_exc_handoff)).any(dim=-1)
-    ora_eligible_u = (~quiet_mask_u) & (~blind_unexcited_u)
+    need_id_bm = _compute_b3_mv_need_id_mask(
+        mm_orig=mm_orig,
+        mv_sign_known_0=mv_sign_known_0,
+        cum_du_bm=cum_du_bm,
+        pre_steps=pre_steps,
+        ncv=ncv,
+        gen_prior_mask=gen_prior_mask,
+        blind_start=blind_start,
+    )
+    blind_unexcited_u = need_id_bm.any(dim=-1)
+    if bool(allow_cold_dual_oracle):
+        ora_eligible_u = ~quiet_mask_u
+    else:
+        ora_eligible_u = (~quiet_mask_u) & (~blind_unexcited_u)
     return ora_eligible_u, quiet_mask_u, blind_unexcited_u
+
+
+def _public_cv_error_exceeds_deadband(
+    obs: Mapping[str, Any],
+    *,
+    device: torch.device,
+    tracked_tol: float = 0.25,
+    zone_tol: float = 0.05,
+) -> torch.Tensor:
+    """Strictly public check `(K,) bool` whether any known CV exceeds tracking deadband or zone limits."""
+    def _t(k: str) -> torch.Tensor:
+        v = obs[k]
+        return v.to(device=device, dtype=torch.float32) if isinstance(v, torch.Tensor) else torch.as_tensor(v, device=device, dtype=torch.float32)
+
+    y = _t("cv_value")
+    tgt = _t("cv_target")
+    lo = _t("cv_lo")
+    hi = _t("cv_hi")
+    tol = _t("cv_tol").clamp_min(1e-6)
+    cm = _t("cv_mask") > 0.5
+    known = (_t("cv_known") > 0.5) if obs.get("cv_known") is not None else torch.ones_like(cm)
+    is_trk = (_t("cv_is_tracked") > 0.5) if obs.get("cv_is_tracked") is not None else torch.ones_like(cm)
+    is_zon = (_t("cv_is_zone") > 0.5) if obs.get("cv_is_zone") is not None else torch.zeros_like(cm)
+    vis = cm & known
+
+    trk_err = (y - tgt).abs() / tol
+    zon_viol = (torch.relu(lo - y) + torch.relu(y - hi)) / tol
+    trk_hit = vis & is_trk & (trk_err > float(tracked_tol))
+    zon_hit = vis & is_zon & (zon_viol > float(zone_tol))
+    return (trk_hit | zon_hit).any(dim=-1)
+
+
+class ColdDualCausalProbeGate:
+    """Strictly causal, zero-leakage commissioning probe + post-excitation Oracle gate (Art. 3).
+
+    Guarantees on cold-start non-quiet `dual_mv` / blind units (`need_id_km[j, m] == True`):
+      1. ZERO privileged Oracle execution AND ZERO Oracle action supervision before causal
+         identification (`cum_du > 1e-3` AND `k_sim >= max(blind_start, k_first_exc + probe_steps)`).
+      2. During unexcited ticks when public CV error exceeds deadband (and to complete any already-started
+         reversible pair), executes a strictly public, sign-agnostic, zero-mean alternating micro-probe
+         `[+amp, -amp, ...]` clipped through `compute_public_write_auth_and_clip`.
+      3. Units that never achieve causal excitation stay masked out of Best-of-3 Oracle wins.
+      4. Quiet units (`quiet == True`) are NEVER admitted to this gate (`ora_eligible_u == False`).
+    """
+
+    def __init__(
+        self,
+        *,
+        need_id_km: torch.Tensor,
+        cum_du_km: torch.Tensor,
+        pre_steps: int,
+        blind_start: int = BLIND_START,
+        probe_steps: int = 8,
+        probe_amp: float = 0.15,
+    ) -> None:
+        dev = need_id_km.device
+        self.need_id_km: torch.Tensor = need_id_km.to(device=dev, dtype=torch.bool).clone()
+        self.cum_du_km: torch.Tensor = cum_du_km.to(device=dev, dtype=torch.float32).clone()
+        self.blind_start: int = max(0, int(blind_start))
+        p_st = max(2, int(probe_steps))
+        self.probe_steps: int = p_st if (p_st % 2 == 0) else (p_st + 1)
+        self.probe_amp: float = float(probe_amp)
+        big_k = 10**9
+        already_exc = self.cum_du_km > 1e-3
+        pre_exc_k = max(0, int(pre_steps) - self.probe_steps)
+        self.k_first_exc_km: torch.Tensor = torch.where(
+            already_exc,
+            torch.full_like(self.need_id_km, pre_exc_k, dtype=torch.long),
+            torch.full_like(self.need_id_km, big_k, dtype=torch.long),
+        )
+        self.probe_count_km: torch.Tensor = torch.zeros_like(self.need_id_km, dtype=torch.long)
+        self.ever_ready_k: torch.Tensor = ~self.need_id_km.any(dim=-1)
+
+    def pre_oracle_masks(
+        self,
+        *,
+        k_sim: int,
+        mm_ora: torch.Tensor,
+        alive_ora: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return `(mv_causal_ready_km, oracle_alive_k)` BEFORE querying privileged `WCL-Oracle`."""
+        id_ready_k = torch.maximum(
+            torch.full_like(self.k_first_exc_km, self.blind_start),
+            self.k_first_exc_km + self.probe_steps,
+        )
+        mv_ready = (~self.need_id_km) | ((self.cum_du_km > 1e-3) & (int(k_sim) >= id_ready_k))
+        unit_ready = (mv_ready & (mm_ora > 0.5)).any(dim=-1)
+        return mv_ready, alive_ora.to(dtype=torch.bool) & unit_ready
+
+    @torch.no_grad()
+    def apply_gate_and_step(
+        self,
+        *,
+        obs_ora: Mapping[str, Any],
+        mm_ora: torch.Tensor,
+        alive_ora: torch.Tensor,
+        k_sim: int,
+        mv_causal_ready: torch.Tensor,
+        a_ora: torch.Tensor,
+        a_ora_can: torch.Tensor,
+        a_ora_plan: torch.Tensor,
+        auth_ora: torch.Tensor,
+        fp64: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Enforce zero-leakage probe override on `~mv_causal_ready` MVs and advance excitation tracking."""
+        dev = a_ora.device
+        M = int(a_ora.shape[1])
+        alive_b = alive_ora.to(device=dev, dtype=torch.bool)
+        mm_b = mm_ora.to(device=dev) > 0.5
+        need_probe = self.need_id_km & (~mv_causal_ready) & (self.probe_count_km < self.probe_steps) & mm_b
+        err_active = _public_cv_error_exceeds_deadband(obs_ora, device=dev)
+        probe_fire = need_probe & (err_active[:, None] | (self.probe_count_km > 0)) & alive_b[:, None]
+
+        if bool(probe_fire.any().item()):
+            m_idx = torch.arange(M, device=dev, dtype=torch.long)[None, :]
+            p_sgn = torch.where(((self.probe_count_km + m_idx) % 2) == 0, 1.0, -1.0)
+            a_probe_raw = torch.where(probe_fire, p_sgn * self.probe_amp, torch.zeros_like(a_ora))
+            _, a_probe_clip = compute_public_write_auth_and_clip(
+                obs_ora, a_probe_raw, device=dev, unbatched=False, use_fp64=fp64
+            )
+            a_probe_exec = a_probe_clip * probe_fire.float()
+        else:
+            a_probe_exec = torch.zeros_like(a_ora)
+
+        # Strictly block privileged Oracle action AND supervision labels on unready MVs!
+        a_ora_out = torch.where(mv_causal_ready, a_ora, a_probe_exec)
+        a_ora_can_out = torch.where(mv_causal_ready, a_ora_can, torch.zeros_like(a_ora_can))
+        a_ora_plan_out = torch.where(mv_causal_ready[..., None], a_ora_plan, torch.zeros_like(a_ora_plan))
+        auth_ora_out = auth_ora & mv_causal_ready
+
+        du_step = (a_ora_out * alive_b[:, None].float()).abs()
+        self.cum_du_km = self.cum_du_km + du_step
+        newly_exc = (self.cum_du_km > 1e-3) & (self.k_first_exc_km >= 10**8)
+        self.k_first_exc_km = torch.where(
+            newly_exc, torch.full_like(self.k_first_exc_km, int(k_sim)), self.k_first_exc_km
+        )
+        actually_probed = probe_fire & (du_step > 1e-6)
+        self.probe_count_km = self.probe_count_km + actually_probed.long()
+        self.ever_ready_k = self.ever_ready_k | (mv_causal_ready & self.need_id_km).any(dim=-1)
+        return a_ora_out, a_ora_can_out, a_ora_plan_out, auth_ora_out
+
+    def effective_blind_mask(
+        self,
+        blind_unexcited_u: torch.Tensor,
+        ora_elig_units: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Clear `blind_unexcited_u` ONLY on units that achieved post-excitation causal readiness."""
+        eff = blind_unexcited_u.clone()
+        if ora_elig_units is None:
+            return eff & (~self.ever_ready_k.to(device=eff.device))
+        if int(ora_elig_units.numel()) > 0:
+            ready_idx = ora_elig_units[self.ever_ready_k.to(device=ora_elig_units.device)]
+            if int(ready_idx.numel()) > 0:
+                eff.index_fill_(0, ready_idx.to(device=eff.device), False)
+        return eff
 
 
 # ==============================================================================
@@ -545,6 +739,7 @@ class SharedPrehistoryResult:
     ora_eligible_u: torch.Tensor
     quiet_mask_u: torch.Tensor
     blind_unexcited_u: torch.Tensor
+    mv_need_id_bm: Optional[torch.Tensor] = None
     # Optional expanded states (populated when `expand_repeats` or `compact_branches=True` is requested)
     batch_exp: Optional[ProcessBatch] = None
     state_exp: Optional[SimState] = None
@@ -586,6 +781,7 @@ def replay_shared_prehistory_then_expand(
     expand_policy_states: bool = False,
     compact_branches: bool = False,
     blind_start: int = BLIND_START,
+    allow_cold_dual_oracle: bool = False,
 ) -> SharedPrehistoryResult:
     """Replay causal prehistory ONCE at `1x` (`B`), then expand to `K*B` or compacted `2*B + K_elig`.
 
@@ -705,6 +901,15 @@ def replay_shared_prehistory_then_expand(
             batch, state, exec_p.to(sim_dev, batch.dtype), k_p, guard_mode=guard_mode, calm=calm_flag, unpermute=True
         )
 
+    mv_need_id_bm = _compute_b3_mv_need_id_mask(
+        mm_orig=mm_orig,
+        mv_sign_known_0=mv_sign_known_0,
+        cum_du_bm=cum_du_bm,
+        pre_steps=pre,
+        ncv=C,
+        gen_prior_mask=gen_prior_mask,
+        blind_start=blind_start,
+    )
     ora_eligible_u, quiet_mask_u, blind_unexcited_u = compute_b3_handoff_eligibility(
         mm_orig=mm_orig,
         mv_sign_known_0=mv_sign_known_0,
@@ -714,6 +919,7 @@ def replay_shared_prehistory_then_expand(
         ncv=C,
         gen_prior_mask=gen_prior_mask,
         blind_start=blind_start,
+        allow_cold_dual_oracle=allow_cold_dual_oracle,
     )
 
     res = SharedPrehistoryResult(
@@ -734,6 +940,7 @@ def replay_shared_prehistory_then_expand(
         ora_eligible_u=ora_eligible_u,
         quiet_mask_u=quiet_mask_u,
         blind_unexcited_u=blind_unexcited_u,
+        mv_need_id_bm=mv_need_id_bm,
     )
 
     if compact_branches:
@@ -2606,6 +2813,9 @@ def run_fast_best_of_3_rollout(
     enable_factor_cache: bool = True,
     skip_tripped_units: bool = True,
     oracle_cls: Optional[type[AdaptiveCausalOracleM2]] = None,
+    allow_cold_dual_oracle: bool = False,
+    blind_start: int = BLIND_START,
+    cold_probe_steps: int = 8,
 ) -> tuple[dict[str, Any], dict[str, Any], CachedDMCSolverStats]:
     """Run complete Best-of-3 CRN rollout combining Pillars 1 + 2 + 3 with exact `0.000e+00` contract parity.
 
@@ -2671,12 +2881,26 @@ def run_fast_best_of_3_rollout(
         compact_ms=compact_ms,
         obs_unpaired=obs_unpaired,
         compact_branches=True,
+        blind_start=blind_start,
+        allow_cold_dual_oracle=allow_cold_dual_oracle,
     )
     assert pre_res.compactor is not None and pre_res.compacted_rollout is not None
     comp = pre_res.compactor
     crs = pre_res.compacted_rollout
     B_comp = comp.b_comp
     K_ora = comp.k_ora
+
+    cold_gate: Optional[ColdDualCausalProbeGate] = None
+    if bool(allow_cold_dual_oracle) and comp.has_oracle and pre_res.mv_need_id_bm is not None:
+        need_id_k = pre_res.mv_need_id_bm.index_select(0, comp.ora_elig_units)
+        if bool(need_id_k.any().item()):
+            cold_gate = ColdDualCausalProbeGate(
+                need_id_km=need_id_k,
+                cum_du_km=pre_res.cum_du_bm.index_select(0, comp.ora_elig_units),
+                pre_steps=int(pre_steps),
+                blind_start=int(blind_start),
+                probe_steps=int(cold_probe_steps),
+            )
 
     batch_c, state_c, obs_tr = crs.batch, crs.state, crs.obs_tr
     prior_c, gpm_c, gauge_c = crs.prior, crs.gen_prior_mask, crs.gauge
@@ -2834,14 +3058,44 @@ def run_fast_best_of_3_rollout(
         if comp.has_oracle:
             st_c = slice_sim_state_contiguous(state_c, 2 * B_tri, B_comp)
             obs_c = slice_obs_contiguous(obs_t, 2 * B_tri, B_comp, B_comp)
+            mm_ora_t = mm[comp.ora_slice]
+            alive_ora_t = alive_pre[comp.ora_slice]
+            if cold_gate is not None:
+                mv_ready_t, ora_alive_q = cold_gate.pre_oracle_masks(
+                    k_sim=k_sim, mm_ora=mm_ora_t, alive_ora=alive_ora_t
+                )
+            else:
+                mv_ready_t, ora_alive_q = None, alive_ora_t
             ora_out = ora_runner.step(
                 state_ora=st_c,
                 obs_ora=obs_c,
                 s_sign_ora=s_sign[comp.ora_slice],
-                mm_ora=mm[comp.ora_slice],
-                alive_ora=alive_pre[comp.ora_slice],
+                mm_ora=mm_ora_t,
+                alive_ora=ora_alive_q,
                 k_sim=k_sim,
             )
+            if cold_gate is not None and mv_ready_t is not None:
+                a_ora_g, a_ora_can_g, a_ora_plan_g, auth_ora_g = cold_gate.apply_gate_and_step(
+                    obs_ora=obs_c,
+                    mm_ora=mm_ora_t,
+                    alive_ora=alive_ora_t,
+                    k_sim=k_sim,
+                    mv_causal_ready=mv_ready_t,
+                    a_ora=ora_out.a_ora,
+                    a_ora_can=ora_out.a_ora_can,
+                    a_ora_plan=ora_out.a_ora_plan,
+                    auth_ora=ora_out.auth_ora,
+                    fp64=fp64,
+                )
+                ora_out = FastWCLOracleStepOut(
+                    a_ora=a_ora_g,
+                    a_ora_can=a_ora_can_g,
+                    a_ora_plan=a_ora_plan_g,
+                    auth_ora=auth_ora_g,
+                    obs_clean=ora_out.obs_clean,
+                    cap_unobs=ora_out.cap_unobs,
+                    tr_step=ora_out.tr_step,
+                )
             clean_c_l.append(ora_out.obs_clean)
             ucap_c_l.append(ora_out.cap_unobs)
             tr_c_l.append(ora_out.tr_step)
@@ -2943,13 +3197,18 @@ def run_fast_best_of_3_rollout(
 
     pin_cpu = (dev.type == "cuda") and torch.cuda.is_available()
     c_post = torch.stack(cost_l, dim=1) if int(t_ctrl) > 0 else torch.zeros((B_comp, 0), device=dev, dtype=torch.float32)
+    eff_blind_mask = (
+        cold_gate.effective_blind_mask(pre_res.blind_unexcited_u, comp.ora_elig_units)
+        if cold_gate is not None
+        else pre_res.blind_unexcited_u
+    )
     b3_out = scatter_b3_outcomes(
         comp,
         costs_comp=c_post,
         trip_comp=trip_comp,
         quiet_mask=pre_res.quiet_mask_u,
         dagger_eligible=torch.ones(B_tri, device=dev, dtype=torch.bool),
-        blind_mask=pre_res.blind_unexcited_u,
+        blind_mask=eff_blind_mask,
         ora_margin=ora_margin,
         quiet_weight=quiet_weight,
         w_min=w_min,
@@ -3133,6 +3392,7 @@ def run_fast_best_of_3_rollout(
 __all__ = [
     "CachedAdaptiveCausalOracleM2",
     "CachedDMCSolverStats",
+    "ColdDualCausalProbeGate",
     "CompactedB3Outcomes",
     "CompactedB3RolloutState",
     "FastWCLOracleRunner",

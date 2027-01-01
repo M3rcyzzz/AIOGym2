@@ -576,6 +576,7 @@ class DeepCoupledGraphBlock(nn.Module):
             self.attn_sink_k = None
             self.attn_sink_bias = None
         self._compiled_fns: dict[str, Any] = {}
+        self._compile_min_b: int = 1
 
     def __deepcopy__(self, memo: dict[int, Any]) -> "DeepCoupledGraphBlock":
         return _deepcopy_strip_compiled(self, memo)
@@ -589,13 +590,17 @@ class DeepCoupledGraphBlock(nn.Module):
         step_mode: str = "default",
         dynamic: bool = True,
         backend: str = "inductor",
+        allow_b1: Optional[bool] = None,
     ) -> None:
         self._compiled_fns.clear()
+        eff_allow_b1 = (not bool(dynamic)) if allow_b1 is None else bool(allow_b1)
+        self._compile_min_b = 1 if eff_allow_b1 else 2
         if seq or step:
             _configure_m6_dynamo()
         if self.temp_attn is not None:
             self.temp_attn.set_compile_hooks(
-                seq=seq, step=step, seq_mode=seq_mode, step_mode=step_mode, dynamic=dynamic, backend=backend
+                seq=seq, step=step, seq_mode=seq_mode, step_mode=step_mode,
+                dynamic=dynamic, backend=backend, allow_b1=eff_allow_b1,
             )
         if seq:
             self._compiled_fns["seq_spatial_base"] = _compile_m6_callable(
@@ -900,7 +905,7 @@ class DeepCoupledGraphBlock(nn.Module):
         k_r = v_r = None
         if self.temp_attn is not None:
             x, k_r, v_r = self.temp_attn.forward_seq(x, on, k_pref, v_pref, pref_filled, t0)
-        can_comp = (B >= 2) and (T >= 2) and (C >= 2) and (Ms >= 2)
+        can_comp = (B >= self._compile_min_b) and (T >= 2) and (C >= 2) and (Ms >= 2)
         if return_sel_logits:
             if self.selective_graph:
                 if self.has_cv_tail:
@@ -977,7 +982,7 @@ class DeepCoupledGraphBlock(nn.Module):
                 x, on, k_ring, v_ring, t_ptr, t_filled, t0,
                 all_full=all_full, inplace_state=inplace_state, attn_mask=attn_mask, mask_ready=mask_ready,
             )
-        can_comp = (B >= 2) and (C >= 2) and (Ms >= 2)
+        can_comp = (B >= self._compile_min_b) and (C >= 2) and (Ms >= 2)
         fn_step = (
             self._compiled_fns.get("step_spatial_base", self._spatial_and_ffn_step_base)
             if can_comp
@@ -1089,6 +1094,7 @@ class M7DeepPolicy(M6Policy):
             else None
         )
         self._compiled_fns: dict[str, Any] = {}
+        self._compile_min_b: int = 1
 
     def __deepcopy__(self, memo: dict[int, Any]) -> "M7DeepPolicy":
         return _deepcopy_strip_compiled(self, memo)
@@ -1104,6 +1110,7 @@ class M7DeepPolicy(M6Policy):
         dynamic: bool = True,
         backend: str = "inductor",
         step_fused: bool = False,
+        allow_b1: Optional[bool] = None,
     ) -> "M7DeepPolicy":
         """Attach selective `torch.compile` hooks to heavy pure-tensor inner blocks without altering `state_dict()` keys."""
         _ = step_fused
@@ -1112,6 +1119,8 @@ class M7DeepPolicy(M6Policy):
             return self
         try:
             _configure_m6_dynamo()
+            eff_allow_b1 = (not bool(dynamic)) if allow_b1 is None else bool(allow_b1)
+            self._compile_min_b = 1 if eff_allow_b1 else 2
             s_mode = str(seq_mode if seq_mode is not None else mode)
             st_mode = str(step_mode if step_mode is not None else mode)
             for blk in self.blocks:
@@ -1122,6 +1131,7 @@ class M7DeepPolicy(M6Policy):
                     step_mode=st_mode,
                     dynamic=bool(dynamic),
                     backend=str(backend),
+                    allow_b1=eff_allow_b1,
                 )
             if seq:
                 if self.mid_edge_refiner is not None:
@@ -1424,10 +1434,10 @@ class M7DeepPolicy(M6Policy):
         if is_seq:
             B, T, C = int(h_cv_o.shape[0]), int(h_cv_o.shape[1]), int(h_cv_o.shape[2])
             Ms = int(h_mv_o.shape[2])
-            can_comp = (B >= 2) and (T >= 2) and (C >= 2) and (Ms >= 2)
+            can_comp = (B >= self._compile_min_b) and (T >= 2) and (C >= 2) and (Ms >= 2)
         else:
             B, C, Ms = int(h_cv_o.shape[0]), int(h_cv_o.shape[1]), int(h_mv_o.shape[1])
-            can_comp = (B >= 2) and (C >= 2) and (Ms >= 2)
+            can_comp = (B >= self._compile_min_b) and (C >= 2) and (Ms >= 2)
         if use_compact:
             key = "seq_readout_compact" if is_seq else "step_readout_compact"
             fn_c = self._compiled_fns.get(key, self._deep_readout_compact_core) if can_comp else self._deep_readout_compact_core
@@ -1476,7 +1486,7 @@ class M7DeepPolicy(M6Policy):
         sel_m2c_list: list[torch.Tensor] = []
         ti = 0
 
-        can_comp_mid = (B >= 2) and (T >= 2) and (C >= 2) and (Ms >= 2)
+        can_comp_mid = (B >= self._compile_min_b) and (T >= 2) and (C >= 2) and (Ms >= 2)
         for li, blk in enumerate(self.blocks):
             if li == mid_idx and self.mid_edge_refiner is not None:
                 mid_fn = (
@@ -1638,7 +1648,7 @@ class M7DeepPolicy(M6Policy):
         ti = 0
 
         Ms = int(h_mv.shape[1])
-        can_comp_mid = (B >= 2) and (C >= 2) and (Ms >= 2)
+        can_comp_mid = (B >= self._compile_min_b) and (C >= 2) and (Ms >= 2)
         for li, blk in enumerate(self.blocks):
             if li == mid_idx and self.mid_edge_refiner is not None:
                 mid_fn = (
