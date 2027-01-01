@@ -57,11 +57,15 @@ def _build_full720_test_losses_and_expected():
 
     report_suites = {}
     payload_suites = {}
+    payload_shas = {}
     capped_suite_scores = []
     uncapped_suite_scores = []
     for sname, sref in full_suites.items():
         if not sref.get("normalizable", False):
             continue
+        sha = sref.get("batch_sha256")
+        if isinstance(sha, str) and sha:
+            payload_shas[sname] = sha
         if isinstance(sref.get("arms"), dict):
             arm_rep = {}
             arm_pay = {}
@@ -80,6 +84,8 @@ def _build_full720_test_losses_and_expected():
                 arm_capped.append(c_sc)
                 arm_uncapped.append(u_sc)
             report_suites[sname] = {"kind": "blind_counterfactual", "arms": arm_rep}
+            if isinstance(sha, str) and sha:
+                report_suites[sname]["batch_sha256"] = sha
             payload_suites[sname] = arm_pay
             capped_suite_scores.append(round(sum(arm_capped) / float(len(arm_capped)), 4))
             uncapped_suite_scores.append(round(sum(arm_uncapped) / float(len(arm_uncapped)), 4))
@@ -89,6 +95,8 @@ def _build_full720_test_losses_and_expected():
                 "full_window_label": "full_720",
                 "units": [{"windows": {"full_720": {"slot": "full", "scored_loss": v}}} for v in ul],
             }
+            if isinstance(sha, str) and sha:
+                report_suites[sname]["batch_sha256"] = sha
             payload_suites[sname] = ul
             capped_suite_scores.append(c_sc)
             uncapped_suite_scores.append(u_sc)
@@ -98,7 +106,7 @@ def _build_full720_test_losses_and_expected():
     assert uncapped_mean > expected_capped + 15.0
 
     report = {"config": {"steps": 720, "n_scale": 1.0}, "suites": report_suites}
-    unit_payload = {"steps": 720, "n_scale": 1.0, "suites": payload_suites}
+    unit_payload = {"steps": 720, "n_scale": 1.0, "suites": payload_suites, "batch_sha256": payload_shas}
     return report, unit_payload, expected_capped, uncapped_mean
 
 

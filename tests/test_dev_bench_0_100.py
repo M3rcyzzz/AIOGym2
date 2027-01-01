@@ -115,6 +115,8 @@ def _make_fake_dev_report_from_refs(
                     for i in range(len(ul))
                 ],
             }
+        if isinstance(sref.get("batch_sha256"), str) and sref["batch_sha256"]:
+            suites_out[sname]["batch_sha256"] = str(sref["batch_sha256"])
     return {
         "schema": "aio-dev-720-diag/1.0",
         "pure_dev_only": True,
