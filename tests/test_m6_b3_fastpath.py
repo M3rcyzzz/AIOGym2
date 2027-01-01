@@ -609,8 +609,10 @@ def _run_dense_3b_reference_rollout(
     if float(self_anchor) <= 0.0 and bool(b3_sel.is_stu_win.any().item()):
         act_mask[b3_sel.keep_rows[b3_sel.is_stu_win]] = False
 
+    t_relabel_s = 0.0
     k_dag = int(b3_sel.is_stu_dagger.sum().item())
-    if use_omni and k_dag > 0 and teacher_ctl is not None:
+    if use_omni and k_dag > 0 and teacher_ctl is not None and int(t_ctrl) > 0:
+        t0_relabel = time.perf_counter()
         dag_src_rows = b3_sel.keep_rows[b3_sel.is_stu_dagger]
         dag_u_idx = dag_src_rows // 3
         t_cv, t_mv, t_pair, t_cm, t_mm, t_ss, t_dual = (torch.stack(buf, dim=1).index_select(0, dag_u_idx) for buf in t_stu_buf)
@@ -634,6 +636,7 @@ def _run_dense_3b_reference_rollout(
         am_dag = auth_d_f.reshape(k_dag, int(t_ctrl), M) & (mm_dag > 0.5) & alive_c.index_select(0, dag_src_rows)[:, :, None]
         ora_all[dag_src_rows] = ora_dag_g
         act_mask[dag_src_rows] = am_dag
+        t_relabel_s = float(time.perf_counter() - t0_relabel)
 
     dir_known_3 = torch.ones((B3, M), device=dev, dtype=torch.bool)
     if not use_omni:
@@ -651,7 +654,7 @@ def _run_dense_3b_reference_rollout(
         plan_mask=plan_mask_3, pin_cpu=False,
     )
     traj["compact_ms"] = bool(compact_ms)
-    tel = {**b3_sel.telemetry, "t_rollout_s": float(time.perf_counter() - t0_r)}
+    tel = {**b3_sel.telemetry, "t_rollout_s": float(time.perf_counter() - t0_r), "t_relabel_s": float(t_relabel_s)}
     return traj, tel, ora_query_calls
 
 
@@ -1143,13 +1146,19 @@ def test_end_to_end_fast_b3_rollout_vs_dense_3b_parity(elig_regime: str, wired: 
             assert (stats_fast.steady_factor_hits + stats_fast.zone_gram_hits + stats_fast.dyn_factor_hits) > 0
         assert stats_fast.dyn_factor_hits >= 0
 
-    # Verify all 17 Best-of-3 telemetry metrics & exact winner/weight/trajectory parity!
+    # Verify all Best-of-3 telemetry metrics & exact winner/weight/trajectory parity!
     for k in (
         "b3_stu_win", "b3_omni_win", "b3_ora_win", "b3_tie_rate", "b3_all_trip_rate",
+        "b3_dag_rate", "b3_dag_on_ora_win",
         "b3_ora_eligible_frac", "b3_quiet_ora_blocked", "b3_blind_ora_blocked",
         "b3_trip_stu", "b3_trip_omni", "b3_trip_ora", "b3_b_out",
     ):
         assert tel_fast[k] == tel_ref[k], f"[{elig_regime}, wired={wired}] tel[{k!r}] {tel_fast[k]} != {tel_ref[k]}"
+    assert isinstance(tel_fast["t_relabel_s"], float) and tel_fast["t_relabel_s"] >= 0.0
+    assert isinstance(tel_ref["t_relabel_s"], float) and tel_ref["t_relabel_s"] >= 0.0
+    if tel_fast["b3_dag_rate"] == 0.0:
+        assert tel_fast["t_relabel_s"] == 0.0
+        assert tel_ref["t_relabel_s"] == 0.0
     for k in ("b3_op_stu", "b3_op_omni", "b3_op_ora", "b3_mean_regret", "b3_mean_unit_w"):
         assert tel_fast[k] == pytest.approx(tel_ref[k], abs=1e-5, rel=1e-5), f"[{elig_regime}, wired={wired}] tel[{k!r}] {tel_fast[k]} != {tel_ref[k]}"
 
@@ -1157,6 +1166,166 @@ def test_end_to_end_fast_b3_rollout_vs_dense_3b_parity(elig_regime: str, wired: 
     # for partial elig with heterogenous deadtime/integrator FFT sizes, < 1e-4 FP32 (and 0.0 on half-precision aux!).
     tol = 1e-6 if true_k in (0, B) else 1e-4
     _assert_trajs_match(traj_fast, traj_ref, atol=tol)
+
+
+def test_scatter_and_pack_decoupled_dagger_on_ora_win_bit_exact() -> None:
+    """Simultaneous `keep_s[u]` (S_dag) & `keep_c[u]` (Ora) in compacted `2*B+K` layout: zero overwrite & bit-exact parity."""
+    torch.manual_seed(5607)
+    B, T_pre, T_ctrl, C, M = 8, 3, 6, 4, 3
+    # Units:
+    #   u=0: elig=T, S=10 safe, O=4 safe, Ora=1 safe -> BOTH S_dag & Ora
+    #   u=1: elig=T, S tripped, O=6 safe, Ora=2 safe -> BOTH S_dag (w=0.5*w_max) & Ora (w=w_max)
+    #   u=2: elig=T, S=10 safe, O tripped, Ora=2 safe -> Ora ONLY (no S_dag)
+    #   u=3: elig=T, S=10 safe, O=9.7 safe (delta=0.03<=0.05), Ora=2 safe -> Ora ONLY (no S_dag)
+    #   u=4: elig=T, S=4 safe, O=9 safe (S beats O), Ora=1 safe -> Ora ONLY (no S_dag)
+    #   u=5: elig=F (quiet), S=10 safe, O=4 safe, Ora=0.1 safe -> Ora blocked -> S_dag + O
+    #   u=6: elig=F (blind), S=10 safe, O=4 safe, Ora=0.1 safe -> Ora blocked -> S_dag + O
+    #   u=7: elig=T, ALL tripped -> S ONLY (w=0.0)
+    elig_u = torch.tensor([True, True, True, True, True, False, False, True])
+    quiet_u = torch.tensor([False, False, False, False, False, True, False, False])
+    blind_u = torch.tensor([False, False, False, False, False, False, True, False])
+    costs_stu = torch.tensor([10.0, 1.0, 10.0, 10.0, 4.0, 10.0, 10.0, 500.0])[:, None].expand(B, T_ctrl).clone()
+    costs_omni = torch.tensor([4.0, 6.0, 1.0, 9.7, 9.0, 4.0, 4.0, 500.0])[:, None].expand(B, T_ctrl).clone()
+    costs_ora = torch.tensor([1.0, 2.0, 2.0, 2.0, 1.0, 0.1, 0.1, 500.0])[:, None].expand(B, T_ctrl).clone()
+    trip_stu = torch.tensor([False, True, False, False, False, False, False, True])
+    trip_omni = torch.tensor([False, False, True, False, False, False, False, True])
+    trip_ora = torch.tensor([False, False, False, False, False, False, False, True])
+
+    comp = SparseB3BranchCompactor.from_eligibility(elig_u)
+    assert comp.k_ora == 6 and comp.b_comp == 2 * B + 6
+    costs_comp = torch.cat((costs_stu, costs_omni, costs_ora[comp.ora_elig_units]), dim=0)
+    trip_comp = torch.cat((trip_stu, trip_omni, trip_ora[comp.ora_elig_units]), dim=0)
+
+    sel_dense = compute_best_of_3_outcomes_and_weights(
+        costs_stu, ~trip_stu, costs_omni, ~trip_omni, costs_ora, (~trip_ora) & elig_u,
+        quiet_mask=quiet_u, ora_eligible=elig_u, dagger_eligible=torch.ones(B, dtype=torch.bool),
+        blind_mask=blind_u, ora_margin=0.02, use_omni=True,
+    )
+    out_comp = scatter_b3_outcomes(
+        comp, costs_comp=costs_comp, trip_comp=trip_comp,
+        quiet_mask=quiet_u, dagger_eligible=torch.ones(B, dtype=torch.bool),
+        blind_mask=blind_u, ora_margin=0.02, use_omni=True,
+    )
+    sel_c = out_comp.selection
+    assert torch.equal(sel_c.keep_rows, sel_dense.keep_rows)
+    assert torch.equal(sel_c.unit_w, sel_dense.unit_w)
+    assert torch.equal(sel_c.is_stu_dagger, sel_dense.is_stu_dagger)
+    assert torch.equal(sel_c.is_ora_win, sel_dense.is_ora_win)
+    assert sel_c.telemetry == sel_dense.telemetry
+    assert sel_c.telemetry["b3_ora_win"] == pytest.approx(5.0 / 8.0)
+    assert sel_c.telemetry["b3_dag_rate"] == pytest.approx(4.0 / 8.0)
+    assert sel_c.telemetry["b3_dag_on_ora_win"] == pytest.approx(2.0 / 8.0)
+
+    # Verify in-place DAgger relabeling on compacted `[0:B]` NEVER touches Oracle `[2*B:2*B+K]`!
+    B3 = 3 * B
+    dense_rows_for_comp = torch.cat((torch.arange(0, B3, 3), torch.arange(1, B3, 3), 3 * comp.ora_elig_units + 2), dim=0)
+    ora_dense = torch.randn(B3, T_ctrl, M)
+    am_dense = torch.ones(B3, T_ctrl, M, dtype=torch.bool)
+    alive_dense = torch.ones(B3, T_ctrl, dtype=torch.bool)
+    alive_dense[3 * 1 + 0, 3:] = False  # u=1 Student trips after tick 2
+    ora_comp = ora_dense.index_select(0, dense_rows_for_comp).clone()
+    am_comp = am_dense.index_select(0, dense_rows_for_comp).clone()
+    alive_comp = alive_dense.index_select(0, dense_rows_for_comp).clone()
+    ora_comp_oracle_before = ora_comp[comp.ora_slice].clone()
+
+    # Apply identical simulated DAgger relabeling to both dense and compacted buffers
+    dag_rows_dense = sel_dense.keep_rows[sel_dense.is_stu_dagger]
+    dag_u_comp = out_comp.keep_units[sel_c.is_stu_dagger]
+    relabeled_a = torch.randn(int(dag_u_comp.numel()), T_ctrl, M)
+    ora_dense[dag_rows_dense] = relabeled_a
+    am_dense[dag_rows_dense] = alive_dense.index_select(0, dag_rows_dense)[:, :, None]
+    ora_comp[dag_u_comp] = relabeled_a
+    am_comp[dag_u_comp] = alive_comp.index_select(0, dag_u_comp)[:, :, None]
+
+    # Compacted Oracle rows MUST remain bit-exact untouched!
+    assert torch.equal(ora_comp[comp.ora_slice], ora_comp_oracle_before)
+
+    seq_dense: dict[str, list[torch.Tensor]] = {k: [] for k in _SEQ_KEYS}
+    seq_comp: dict[str, list[torch.Tensor]] = {k: [] for k in _SEQ_KEYS}
+    shapes = {"cv_feat": (C, 8), "mv_feat": (M, 20), "pair_prior": (C, M, 3), "cv_mask": (C,), "mv_mask": (M,), "s_sign": (M,), "dual_mv": (M,)}
+    for _ in range(T_pre):
+        for k, shp in shapes.items():
+            t = torch.randint(0, 2, (B, *shp), dtype=torch.bool) if k == "dual_mv" else torch.randn(B, *shp)
+            seq_dense[k].append(t); seq_comp[k].append(t)
+    for _ in range(T_ctrl):
+        for k, shp in shapes.items():
+            t3 = torch.randint(0, 2, (B3, *shp), dtype=torch.bool) if k == "dual_mv" else torch.randn(B3, *shp)
+            seq_dense[k].append(t3); seq_comp[k].append(t3.index_select(0, dense_rows_for_comp))
+
+    plan_m_dense = am_dense & ((torch.arange(B3) % 3) == 2)[:, None, None]
+    plan_m_comp = am_comp & (comp.comp_to_branch == 2)[:, None, None]
+    traj_dense = pack_tri_trajectory(
+        keep_rows=sel_dense.keep_rows, unit_w=sel_dense.unit_w, b_tri=B, pre_steps=T_pre,
+        seq_buf=seq_dense, oracle_a_can=ora_dense, action_mask=am_dense, alive_ctrl=alive_dense,
+        has_linear=torch.ones(B3), dir_known=torch.ones(B3, M, dtype=torch.bool),
+        outer_pi_bm=torch.zeros(B3, M, dtype=torch.bool), plan_mask=plan_m_dense,
+    )
+    traj_comp = pack_compacted_b3_trajectory(
+        compactor=comp, keep_rows=sel_c.keep_rows, unit_w=sel_c.unit_w, pre_steps=T_pre,
+        seq_buf=seq_comp, oracle_a_can=ora_comp, action_mask=am_comp, alive_ctrl=alive_comp,
+        has_linear=torch.ones(comp.b_comp), dir_known=torch.ones(comp.b_comp, M, dtype=torch.bool),
+        outer_pi_bm=torch.zeros(comp.b_comp, M, dtype=torch.bool), plan_mask=plan_m_comp,
+    )
+    _assert_trajs_match(traj_comp, traj_dense, atol=0.0)
+    # Verify u=1 S_dag row has post-trip action_mask False & plan_mask all False, while u=1 Ora row has plan_mask True!
+    u1_dag_pos = int((sel_c.keep_rows == 3).nonzero(as_tuple=False).item())
+    u1_ora_pos = int((sel_c.keep_rows == 5).nonzero(as_tuple=False).item())
+    assert bool(traj_comp["action_mask"][u1_dag_pos, :3].all().item())
+    assert not bool(traj_comp["action_mask"][u1_dag_pos, 3:].any().item())
+    assert not bool(traj_comp["plan_mask"][u1_dag_pos].any().item())
+    assert bool(traj_comp["plan_mask"][u1_ora_pos].all().item())
+
+
+def test_fast_b3_public_ref_relabel_timing_nonzero_when_dagger_fires(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify `branch1_is_public_ref=True` decoupled DAgger relabeling sets `t_relabel_s > 0.0` (and `0.0` when `k_dag == 0`)."""
+    import aio.m6.b3_fastpath as b3_mod
+
+    dev = torch.device("cpu")
+    B, pre, t_ctrl = 2, 2, 6
+    batch, state = _make_batch(B, "12x5", wired=False, seed=6501)
+    obs0 = hflash_observe(batch, state, 0, units="normalized")
+    prior_b = _build_training_prior(obs0, prior_mode="full", seed=65, device=dev)
+    pol = _tiny_m6_policy(seed=6502, obs_version="clean_v2", action_space="box_v2")
+    ref_pol = copy.deepcopy(pol).eval()
+
+    # Force Oracle win on both units AND safe public-ref beating Student -> decoupled DAgger fires!
+    orig_step = b3_mod.hflash_step
+
+    def _spy_step(b, st, act, k_sim, **kw):
+        st_n, out = orig_step(b, st, act, k_sim, **kw)
+        if int(b.n) == 6 and int(k_sim) >= pre:
+            ln = out.loss.clone()
+            ln[0:2] = 10.0
+            ln[2:4] = 4.0
+            ln[4:6] = 1.0
+            out = out.__class__(**{**out.__dict__, "loss": ln, "trip": torch.zeros_like(out.trip), "fail": torch.zeros_like(out.fail)})
+        return st_n, out
+
+    monkeypatch.setattr(b3_mod, "hflash_step", _spy_step)
+    traj_ref, tel_ref, _ = run_fast_best_of_3_rollout(
+        batch=batch, state=state.clone(), pre_steps=pre, t_ctrl=t_ctrl,
+        prior_b=prior_b, prior_mode="full", prehistory_mode="pi", quiet=False,
+        policy=pol, m6_cfg=pol.cfg, device=dev, use_omni=False, ema_policy=ref_pol,
+        branch1_is_public_ref=True, gen=torch.Generator(device="cpu").manual_seed(77),
+        compact_ms=True, need_aux=True, oracle_horizon=24, oracle_replan_every=2,
+    )
+    assert tel_ref["b3_ora_win"] == pytest.approx(1.0)
+    assert tel_ref["b3_dag_rate"] == pytest.approx(1.0)
+    assert tel_ref["b3_dag_on_ora_win"] == pytest.approx(1.0)
+    assert tel_ref["t_relabel_s"] > 0.0
+    assert traj_ref["oracle_a_can"].shape[0] == 4
+
+    # With `branch1_is_public_ref=False` (EMA only, no public teacher), `k_dag == 0` -> `t_relabel_s == 0.0`!
+    _, tel_ema, _ = run_fast_best_of_3_rollout(
+        batch=batch, state=state.clone(), pre_steps=pre, t_ctrl=t_ctrl,
+        prior_b=prior_b, prior_mode="full", prehistory_mode="pi", quiet=False,
+        policy=pol, m6_cfg=pol.cfg, device=dev, use_omni=False, ema_policy=ref_pol,
+        branch1_is_public_ref=False, gen=torch.Generator(device="cpu").manual_seed(77),
+        compact_ms=True, need_aux=True, oracle_horizon=24, oracle_replan_every=2,
+    )
+    assert tel_ema["b3_dag_rate"] == 0.0
+    assert tel_ema["b3_dag_on_ora_win"] == 0.0
+    assert tel_ema["t_relabel_s"] == 0.0
 
 
 def test_fast_b3_ema_and_gauge_slew_v1_mode_parity() -> None:

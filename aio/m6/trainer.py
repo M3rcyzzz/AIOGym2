@@ -2596,6 +2596,75 @@ class M6Trainer:
         return teacher_ctl, t_net_seq
 
     @torch.no_grad()
+    def _relabel_public_ref_dagger(
+        self,
+        *,
+        f_dag: tuple[torch.Tensor, ...],
+        stu_clip_l: Sequence[Mapping[str, Any]],
+        dag_u_idx: torch.Tensor,
+        mm_dag: torch.Tensor,
+        alive_dag: torch.Tensor,
+        gauge_orig: Optional[GaugeAugBatch],
+        pre: int,
+        t_ctrl: int,
+        C: int,
+        M: int,
+        ep_compact_ms: bool,
+        is_box_v2: bool,
+        fp64: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Relabel Student's own visited public states using frozen public-obs reference policy."""
+        assert self.phase1_frozen_ref_net is not None
+        dev = self.device
+        k_dag = int(dag_u_idx.numel())
+        mb_t = resolve_relabel_micro_batch(C, M, seq_len=int(f_dag[0].shape[1]), is_public_ref=True)
+        act_chunks_d: list[torch.Tensor] = []
+        for b0 in range(0, k_dag, mb_t):
+            b1 = min(k_dag, b0 + mb_t)
+            f_mb = tuple(x[b0:b1] for x in f_dag)
+            with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
+                out_d = self.phase1_frozen_ref_net.forward_seq(*f_mb, compact_ms=ep_compact_ms)
+            if is_box_v2:
+                act_chunks_d.append(
+                    out_d["delta_box_pub"][:, pre:].float().nan_to_num(0.0, 0.0, 0.0).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
+                )
+            else:
+                act_chunks_d.append(
+                    out_d["a_pub"][:, pre:].float().nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
+                )
+        clip_flat = {
+            k: torch.stack([d[k].index_select(0, dag_u_idx.to(d[k].device)) for d in stu_clip_l], dim=1).reshape(k_dag * t_ctrl, M)
+            for k in stu_clip_l[0]
+        }
+        ss_dag = f_dag[5][:, pre:]
+        if is_box_v2:
+            b_lin, b_cub = self._box_v2_coeffs()
+            db_dag_flat = torch.cat(act_chunks_d, dim=0).reshape(k_dag * t_ctrl, M)
+            a_dag_sim = box_v2_to_slew_action(
+                db_dag_flat, clip_flat, use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev
+            )
+            auth_d_f, pub_d_f = compute_public_write_auth_and_clip(
+                clip_flat, a_dag_sim, device=dev, unbatched=False, use_fp64=fp64
+            )
+            ora_dag_can = (pub_d_f.reshape(k_dag, t_ctrl, M) * ss_dag * mm_dag).clamp(-1.0, 1.0)
+            ora_dag_g = _slew_to_box_v2_y_target(
+                ora_dag_can.reshape(k_dag * t_ctrl, M), clip_flat,
+                use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev,
+                linear=b_lin, cubic=b_cub,
+            ).reshape(k_dag, t_ctrl, M)
+        else:
+            a_dag_raw = torch.cat(act_chunks_d, dim=0)
+            g_dag = gauge_orig.select_units(dag_u_idx) if gauge_orig is not None else None
+            a_dag_sim = gauge_action_to_sim(a_dag_raw, g_dag) if g_dag is not None else a_dag_raw
+            auth_d_f, pub_d_f = compute_public_write_auth_and_clip(
+                clip_flat, a_dag_sim.reshape(k_dag * t_ctrl, M), device=dev, unbatched=False, use_fp64=fp64
+            )
+            ora_dag_can = (pub_d_f.reshape(k_dag, t_ctrl, M) * ss_dag * mm_dag).clamp(-1.0, 1.0)
+            ora_dag_g = sim_action_to_gauge(ora_dag_can, g_dag) if g_dag is not None else ora_dag_can
+        am_dag = auth_d_f.reshape(k_dag, t_ctrl, M) & (mm_dag > 0.5) & alive_dag[:, :, None]
+        return ora_dag_g, am_dag
+
+    @torch.no_grad()
     def _phase1_collect_best_of_3_fastpath(
         self,
         *,
@@ -2991,6 +3060,8 @@ class M6Trainer:
                         )
                     else:
                         auth_o, a_omni = auth_o_g, a_e_g
+                if step_use_fref:
+                    stu_clip_l.append({ck: obs_s_raw[ck] for ck in _CLIP_OBS_KEYS if obs_s_raw.get(ck) is not None})
             a_omni_can = (a_omni * s_sign[comp.omni_slice] * mm[comp.omni_slice]).clamp(-1.0, 1.0)
 
             # Branch 2: Compacted `K`-unit Damped-WCL-Oracle (0 calls when K == 0 or all tripped!)
@@ -3154,7 +3225,7 @@ class M6Trainer:
             w_max=float(cfg.phase1_dual_w_max),
             self_anchor=float(cfg.phase1_dual_self_anchor),
             dagger_mult=float(cfg.phase1_dual_dagger_mult),
-            use_omni=use_omni,
+            use_omni=(use_omni or step_use_fref),
         )
         b3_sel = b3_out.selection
         keep_comp = b3_out.keep_comp_rows
@@ -3191,9 +3262,11 @@ class M6Trainer:
         if float(cfg.phase1_dual_self_anchor) <= 0.0 and bool(b3_sel.is_stu_win.any().item()):
             act_mask_c[keep_comp[b3_sel.is_stu_win]] = False
 
-        # OmniPlan student-state DAgger relabeling when Branch 1 wins
+        # Public-teacher student-state DAgger relabeling (decoupled from Oracle win)
+        t_relabel_s = 0.0
         k_dag = int(b3_sel.is_stu_dagger.sum().item())
         if use_omni and k_dag > 0 and t_net_seq is not None and t_ctrl > 0:
+            t0_relabel = time.perf_counter()
             dag_u_idx = keep_units[b3_sel.is_stu_dagger]
             t_cv, t_mv, t_pair, t_cm, t_mm, t_ss, t_dual = (
                 torch.stack(buf, dim=1).index_select(0, dag_u_idx) for buf in t_stu_buf
@@ -3223,18 +3296,42 @@ class M6Trainer:
             mm_dag = mm_ctrl_c[comp.stu_slice].index_select(0, dag_u_idx)
             ora_dag_can = (pub_d_f.reshape(k_dag, t_ctrl, M) * ss_dag * mm_dag).clamp(-1.0, 1.0)
             if is_box_v2:
+                b_lin, b_cub = self._box_v2_coeffs()
                 ora_dag_g = _slew_to_box_v2_y_target(
                     ora_dag_can.reshape(k_dag * t_ctrl, M), clip_flat,
                     use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev,
+                    linear=b_lin, cubic=b_cub,
                 ).reshape(k_dag, t_ctrl, M)
             else:
                 ora_dag_g = sim_action_to_gauge(ora_dag_can, gauge_orig.select_units(dag_u_idx)) if gauge_orig is not None else ora_dag_can
             am_dag = auth_d_f.reshape(k_dag, t_ctrl, M) & (mm_dag > 0.5) & alive_all_c.index_select(0, dag_u_idx)[:, :, None]
             ora_all_c[dag_u_idx] = ora_dag_g
             act_mask_c[dag_u_idx] = am_dag
+            t_relabel_s = float(time.perf_counter() - t0_relabel)
+        elif step_use_fref and k_dag > 0 and self.phase1_frozen_ref_net is not None and t_ctrl > 0:
+            t0_relabel = time.perf_counter()
+            assert post_fb is not None
+            dag_u_idx = keep_units[b3_sel.is_stu_dagger]
+            f_dag_l: list[torch.Tensor] = []
+            for k_nm in _SEQ_KEYS:
+                p_dag: list[torch.Tensor] = []
+                if pre > 0:
+                    p_dag.append(torch.stack(pre_res.seq_buf[k_nm], dim=1).index_select(0, dag_u_idx))
+                p_dag.append(post_fb.get(k_nm, time_dim=1)[comp.stu_slice].index_select(0, dag_u_idx))
+                f_dag_l.append(p_dag[0] if len(p_dag) == 1 else torch.cat(p_dag, dim=1))
+            mm_dag = mm_ctrl_c[comp.stu_slice].index_select(0, dag_u_idx)
+            ora_dag_g, am_dag = self._relabel_public_ref_dagger(
+                f_dag=tuple(f_dag_l), stu_clip_l=stu_clip_l, dag_u_idx=dag_u_idx,
+                mm_dag=mm_dag, alive_dag=alive_all_c.index_select(0, dag_u_idx),
+                gauge_orig=gauge_orig, pre=pre, t_ctrl=t_ctrl, C=C, M=M,
+                ep_compact_ms=ep_compact_ms, is_box_v2=is_box_v2, fp64=fp64,
+            )
+            ora_all_c[dag_u_idx] = ora_dag_g
+            act_mask_c[dag_u_idx] = am_dag
+            t_relabel_s = float(time.perf_counter() - t0_relabel)
 
         dir_known_c = torch.ones((B_comp, M), device=dev, dtype=torch.bool)
-        if not use_omni:
+        if not (use_omni or step_use_fref):
             dir_known_c[comp.stu_slice] = art3_ora_bm
             dir_known_c[comp.omni_slice] = art3_ora_bm
         if comp.has_oracle:
@@ -3332,6 +3429,8 @@ class M6Trainer:
             "tbh": float("nan"),
             "sim_ticks": int(B_tri * pre + B_comp * t_ctrl) + pair_sim_ticks,
             "t_env_s": float(t_env_s), "t_rollout_s": float(time.perf_counter() - t0_r),
+            "t_relabel_s": float(t_relabel_s),
+            "b3_branch1_fref": int(step_use_fref),
             **b3_sel.telemetry,
             "b3_b_comp": int(B_comp),
             "b3_k_ora": int(K_ora),
@@ -3427,15 +3526,17 @@ class M6Trainer:
             stu_stepper_leg = self._get_policy_rollout_stepper()
             stu_stepper_leg.reset_episode()
             pol_step_obj: Any = stu_stepper_leg.as_policy_proxy()
-            if not use_omni:
+            if step_use_fref:
+                ema_step_obj: Any = self.phase1_frozen_ref_net
+            elif not use_omni:
                 ema_stepper_leg = self._get_ema_rollout_stepper()
                 ema_stepper_leg.reset_episode()
-                ema_step_obj: Any = ema_stepper_leg.as_policy_proxy()
+                ema_step_obj = ema_stepper_leg.as_policy_proxy()
             else:
                 ema_step_obj = self.ema_policy
         else:
             pol_step_obj = self.policy
-            ema_step_obj = self.ema_policy
+            ema_step_obj = self.phase1_frozen_ref_net if step_use_fref else self.ema_policy
 
         teacher_ctl: Optional[AIOM2Controller] = None
         t_net_seq_leg: Any = self.phase1_teacher_net
@@ -3703,6 +3804,8 @@ class M6Trainer:
                         )
                     else:
                         auth_o, a_omni = auth_o_g, a_e_g
+                if step_use_fref:
+                    stu_clip_l.append({ck: obs_s_raw[ck] for ck in _CLIP_OBS_KEYS if obs_s_raw.get(ck) is not None})
             a_omni_can = (a_omni * s_sign[1::3] * mm[1::3]).clamp(-1.0, 1.0)
 
             # Branch 2: Damped-WCL-Oracle (STRICTLY skipped on quiet & unexcited blind units!)
@@ -3894,7 +3997,7 @@ class M6Trainer:
             w_max=float(cfg.phase1_dual_w_max),
             self_anchor=float(cfg.phase1_dual_self_anchor),
             dagger_mult=float(cfg.phase1_dual_dagger_mult),
-            use_omni=use_omni,
+            use_omni=(use_omni or step_use_fref),
             blind_mask=eff_blind_leg,
         )
 
@@ -3922,9 +4025,11 @@ class M6Trainer:
         if float(cfg.phase1_dual_self_anchor) <= 0.0 and bool(b3_sel.is_stu_win.any().item()):
             act_mask[b3_sel.keep_rows[b3_sel.is_stu_win]] = False
 
-        # OmniPlan student-state DAgger relabeling when Branch 1 (OmniPlan) wins
+        # Public-teacher student-state DAgger relabeling (decoupled from Oracle win)
+        t_relabel_s = 0.0
         k_dag = int(b3_sel.is_stu_dagger.sum().item())
-        if use_omni and k_dag > 0:
+        if use_omni and k_dag > 0 and t_ctrl > 0:
+            t0_relabel = time.perf_counter()
             assert self.phase1_teacher_net is not None
             dag_src_rows = b3_sel.keep_rows[b3_sel.is_stu_dagger]
             dag_u_idx = dag_src_rows // 3
@@ -3951,18 +4056,39 @@ class M6Trainer:
             mm_dag = mm_ctrl[0::3].index_select(0, dag_u_idx)
             ora_dag_can = (pub_d_f.reshape(k_dag, t_ctrl, M) * ss_dag * mm_dag).clamp(-1.0, 1.0)
             if is_box_v2:
+                b_lin, b_cub = self._box_v2_coeffs()
                 ora_dag_g = _slew_to_box_v2_y_target(
                     ora_dag_can.reshape(k_dag * t_ctrl, M), clip_flat,
                     use_nominal_slew=self.m6_cfg.use_nominal_slew, device=dev,
+                    linear=b_lin, cubic=b_cub,
                 ).reshape(k_dag, t_ctrl, M)
             else:
                 ora_dag_g = sim_action_to_gauge(ora_dag_can, gauge_orig.select_units(dag_u_idx)) if gauge_orig is not None else ora_dag_can
             am_dag = auth_d_f.reshape(k_dag, t_ctrl, M) & (mm_dag > 0.5) & alive_c.index_select(0, dag_src_rows)[:, :, None]
             ora_all[dag_src_rows] = ora_dag_g
             act_mask[dag_src_rows] = am_dag
+            t_relabel_s = float(time.perf_counter() - t0_relabel)
+        elif step_use_fref and k_dag > 0 and self.phase1_frozen_ref_net is not None and t_ctrl > 0:
+            t0_relabel = time.perf_counter()
+            dag_src_rows = b3_sel.keep_rows[b3_sel.is_stu_dagger]
+            dag_u_idx = dag_src_rows // 3
+            f_dag = tuple(
+                torch.stack(seq_buf[k_nm][:pre] + [t[0::3] for t in seq_buf[k_nm][pre:]], dim=1).index_select(0, dag_u_idx)
+                for k_nm in _SEQ_KEYS
+            )
+            mm_dag = mm_ctrl[0::3].index_select(0, dag_u_idx)
+            ora_dag_g, am_dag = self._relabel_public_ref_dagger(
+                f_dag=f_dag, stu_clip_l=stu_clip_l, dag_u_idx=dag_u_idx,
+                mm_dag=mm_dag, alive_dag=alive_c.index_select(0, dag_src_rows),
+                gauge_orig=gauge_orig, pre=pre, t_ctrl=t_ctrl, C=C, M=M,
+                ep_compact_ms=ep_compact_ms, is_box_v2=is_box_v2, fp64=fp64,
+            )
+            ora_all[dag_src_rows] = ora_dag_g
+            act_mask[dag_src_rows] = am_dag
+            t_relabel_s = float(time.perf_counter() - t0_relabel)
 
         dir_known_3 = torch.ones((B3, M), device=dev, dtype=torch.bool)
-        if not use_omni:
+        if not (use_omni or step_use_fref):
             dir_known_3[0::3] = art3_ora_bm
             dir_known_3[1::3] = art3_ora_bm
         dir_known_3[2::3] = art3_ora_bm
@@ -4024,6 +4150,8 @@ class M6Trainer:
             "tbh": float("nan"),
             "sim_ticks": int(3 * B_tri * t_ctrl) + pair_sim_ticks,
             "t_env_s": float(t_env_s), "t_rollout_s": float(time.perf_counter() - t0_r),
+            "t_relabel_s": float(t_relabel_s),
+            "b3_branch1_fref": int(step_use_fref),
             **b3_sel.telemetry,
         }
 
@@ -6793,10 +6921,13 @@ class M6Trainer:
                             "b3_op_stu", "b3_op_omni", "b3_op_ora",
                             "b3_trip_stu", "b3_trip_omni", "b3_trip_ora",
                             "b3_mean_regret", "b3_mean_unit_w", "b3_b_out",
+                            "b3_dag_rate", "b3_dag_on_ora_win",
                             "b3_b_comp", "b3_k_ora", "b3_row_savings_frac", "b3_branch1_fref",
                         ):
                             if _bk in cs:
                                 row[_bk] = cs[_bk]
+                    if "t_relabel_s" in cs:
+                        row["t_relabel_s"] = round(float(cs["t_relabel_s"]), 4)
                     pz_s = f"{us['pi_over_z']:.3f}" if us["pi_over_z"] is not None else "n/a"
                     sa_s = f"{us['sign_agree']:.3f}" if us["sign_agree"] is not None else "n/a"
                     ax_s = f"{us['aux_sign_acc']:.3f}" if us["aux_sign_acc"] is not None else "n/a"
@@ -6835,6 +6966,7 @@ class M6Trainer:
                     )
                     b3_s = (
                         f" b3(sw={cs['b3_stu_win']:.2f}/ow={cs['b3_omni_win']:.2f}/cw={cs['b3_ora_win']:.2f} "
+                        f"dag={cs.get('b3_dag_rate', 0.0):.2f}({cs.get('b3_dag_on_ora_win', 0.0):.2f}) "
                         f"elig={cs['b3_ora_eligible_frac']:.2f} qb={cs['b3_quiet_ora_blocked']} bb={cs['b3_blind_ora_blocked']} "
                         f"w={cs['b3_mean_unit_w']:.2f} b={cs['b3_b_out']}"
                         + (" fref=1" if int(cs.get("b3_branch1_fref", 0)) else "")
