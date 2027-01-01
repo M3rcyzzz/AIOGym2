@@ -165,6 +165,9 @@ def test_805_build_obs_homogeneous_f32_reverse_mixed_and_permutations() -> None:
         units="physical",
     )
     for key, arr in obs32.items():
+        if key == "mv_wp_dir_provenance":
+            assert arr.dtype == np.int64, f"Provenance key {key} expected int64, got {arr.dtype}"
+            continue
         assert arr.dtype == np.float32, f"Homogeneous float32 key {key} changed to {arr.dtype}"
 
     # 2. Reverse mixed (CV float64 + MV float32) + permutation + unpaired matches Torch
