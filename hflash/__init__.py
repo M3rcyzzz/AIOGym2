@@ -98,6 +98,17 @@ if TYPE_CHECKING:
         step,
         step_pure,
     )
+    from hflash.warm_history import (
+        WARM_HISTORY_REGIMES,
+        WarmHistoryCausalAudit,
+        WarmHistoryConfig,
+        WarmHistoryGenerator,
+        WarmHistoryResult,
+        WarmHistoryTelemetry,
+        audit_warm_history_causal_visibility,
+        build_feed_discharge_cascade_batch,
+        run_warm_history,
+    )
     from hflash.envs import make, make_vec
     from hflash.wiring import (
         WIRING_ENV_VERSION_UNWIRED,
@@ -127,6 +138,16 @@ if TYPE_CHECKING:
     )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    # Warm-history natural excitation
+    "WARM_HISTORY_REGIMES": ("hflash.warm_history", "WARM_HISTORY_REGIMES"),
+    "WarmHistoryCausalAudit": ("hflash.warm_history", "WarmHistoryCausalAudit"),
+    "WarmHistoryConfig": ("hflash.warm_history", "WarmHistoryConfig"),
+    "WarmHistoryGenerator": ("hflash.warm_history", "WarmHistoryGenerator"),
+    "WarmHistoryResult": ("hflash.warm_history", "WarmHistoryResult"),
+    "WarmHistoryTelemetry": ("hflash.warm_history", "WarmHistoryTelemetry"),
+    "audit_warm_history_causal_visibility": ("hflash.warm_history", "audit_warm_history_causal_visibility"),
+    "build_feed_discharge_cascade_batch": ("hflash.warm_history", "build_feed_discharge_cascade_batch"),
+    "run_warm_history": ("hflash.warm_history", "run_warm_history"),
     # Envs
     "make": ("hflash.envs", "make"),
     "make_vec": ("hflash.envs", "make_vec"),
@@ -264,13 +285,21 @@ __all__ = [
     "TakeoverCoverageAccumulator",
     "TaskSpec",
     "TeacherSidecar",
+    "WARM_HISTORY_REGIMES",
     "WIRING_ENV_VERSION_UNWIRED",
     "WIRING_ENV_VERSION_V1",
     "WIRING_ENV_VERSION_V2_PIPELINED_LAST_SENT",
+    "WarmHistoryCausalAudit",
+    "WarmHistoryConfig",
+    "WarmHistoryGenerator",
+    "WarmHistoryResult",
+    "WarmHistoryTelemetry",
     "WritePointPrior",
     "attach_slew_degrade",
     "attach_supply_cap",
+    "audit_warm_history_causal_visibility",
     "build",
+    "build_feed_discharge_cascade_batch",
     "build_mech",
     "build_non_self_cascade_wiring",
     "build_progress_ledger",
@@ -316,6 +345,7 @@ __all__ = [
     "resolve_obs_wp_dir_known",
     "resolve_recipe_fields",
     "resume",
+    "run_warm_history",
     "save_progress_ledger",
     "score_progress_run",
     "step",

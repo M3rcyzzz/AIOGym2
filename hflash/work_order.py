@@ -278,6 +278,7 @@ class WorkOrderRecipe:
     wp_prior_certification: WritePointCertificationMode = "uncertified"
     wp_prior_certified_prob: float = 0.5
     pipelined_delta_base: PipelinedDeltaBase = "effective"
+    outer_pi_cross_pv_cascade_prob: float = 0.0
 
     def __post_init__(self) -> None:
         if not str(self.partition_family).strip():
@@ -355,6 +356,12 @@ class WorkOrderRecipe:
                 f"Invalid pipelined_delta_base={self.pipelined_delta_base!r}; "
                 f"expected one of {PIPELINED_DELTA_BASE_NAMES}"
             )
+        if not math.isfinite(float(self.outer_pi_cross_pv_cascade_prob)) or not (
+            0.0 <= float(self.outer_pi_cross_pv_cascade_prob) <= 1.0
+        ):
+            raise ValueError(
+                f"outer_pi_cross_pv_cascade_prob must be in [0, 1], got {self.outer_pi_cross_pv_cascade_prob!r}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -397,6 +404,8 @@ class WorkOrderRecipe:
                 out["wp_prior_certified_prob"] = float(self.wp_prior_certified_prob)
         if self.pipelined_delta_base != "effective":
             out["pipelined_delta_base"] = str(self.pipelined_delta_base)
+        if float(self.outer_pi_cross_pv_cascade_prob) > 0.0:
+            out["outer_pi_cross_pv_cascade_prob"] = float(self.outer_pi_cross_pv_cascade_prob)
         return out
 
     @classmethod
@@ -440,6 +449,7 @@ class WorkOrderRecipe:
             wp_prior_certification=str(d.get("wp_prior_certification", "uncertified")),  # type: ignore[arg-type]
             wp_prior_certified_prob=float(d.get("wp_prior_certified_prob", 0.5)),
             pipelined_delta_base=str(d.get("pipelined_delta_base", "effective")),  # type: ignore[arg-type]
+            outer_pi_cross_pv_cascade_prob=float(d.get("outer_pi_cross_pv_cascade_prob", 0.0)),
         )
 
 
@@ -2407,9 +2417,18 @@ def compile_work_order(
     unit_wiring_ids: list[str] = []
     mid_kp = 0.5 * (float(recipe.kp_gain_frac_range[0]) + float(recipe.kp_gain_frac_range[1]))
     mid_ti = 0.5 * (float(recipe.ti_mult_range[0]) + float(recipe.ti_mult_range[1]))
-    P0_cert = b_work.params(b_work.seg_at(0), 0) if recipe.wp_prior_certification != "uncertified" else None
+    need_p0 = (recipe.wp_prior_certification != "uncertified") or (float(recipe.outer_pi_cross_pv_cascade_prob) > 0.0)
+    P0_cert = b_work.params(b_work.seg_at(0), 0) if need_p0 else None
+    t0_wo = b_work.task(b_work.seg_at(0), 0) if float(recipe.outer_pi_cross_pv_cascade_prob) > 0.0 else None
+    st0_wo = reset(b_work, calm=True) if float(recipe.outer_pi_cross_pv_cascade_prob) > 0.0 else None
+    pm_wo = b_work.meta.get("phys_map") if float(recipe.outer_pi_cross_pv_cascade_prob) > 0.0 else None
 
     for u in range(n):
+        caps_u_wo = (
+            inspect_plant_port_capabilities(b_work, episode=u, builtin_regulators=builtin_regulators)
+            if float(recipe.outer_pi_cross_pv_cascade_prob) > 0.0
+            else None
+        )
         templates_u = enumerate_valid_wiring_templates_for_unit(
             b_work,
             u,
@@ -2428,6 +2447,11 @@ def compile_work_order(
         unit_wiring_ids.append(chosen_tpl.template_id)
 
         # Per-unit, per-channel stateless transport & inner-PI tuning parameterization
+        claimed_inner_pvs: set[int] = {
+            int(c0.inner_pv_idx)
+            for c0 in chosen_tpl.channels
+            if c0.role == "outer_pi_sp" and c0.inner_pv_idx is not None
+        }
         mat_channels: list[ChannelWiringSpec] = []
         for j, ch in enumerate(chosen_tpl.channels):
             h_per = _mix_u64(int(seed), dev_keys[u], j, "period_ticks")
@@ -2439,16 +2463,99 @@ def compile_work_order(
 
             kp_j = float(ch.kp)
             ti_j = float(ch.ti)
+            pv_idx_j = ch.inner_pv_idx
+            write_unit_j = ch.write_unit
+            write_off_j = ch.write_offset
+            write_sc_j = ch.write_scale
+            sp_lo_j = ch.sp_lo
+            sp_hi_j = ch.sp_hi
             if ch.role == "outer_pi_sp":
                 h_kp = _mix_u64(int(seed), dev_keys[u], j, "kp_gain_frac")
                 h_ti = _mix_u64(int(seed), dev_keys[u], j, "ti_mult")
                 kp_frac = _uniform_range(h_kp, float(recipe.kp_gain_frac_range[0]), float(recipe.kp_gain_frac_range[1]))
                 ti_m = _uniform_range(h_ti, float(recipe.ti_mult_range[0]), float(recipe.ti_mult_range[1]))
-                kp_j = float(ch.kp) * (kp_frac / max(mid_kp, 1e-9))
-                ti_j = max(1.0, float(ch.ti) * (ti_m / max(mid_ti, 1e-9)))
+
+                used_opp_cascade = False
+                if (
+                    float(recipe.outer_pi_cross_pv_cascade_prob) > 0.0
+                    and P0_cert is not None
+                    and "K" in P0_cert
+                    and caps_u_wo is not None
+                    and t0_wo is not None
+                    and st0_wo is not None
+                ):
+                    h_cross = _mix_u64(int(seed), dev_keys[u], j, "outer_pi_cross_pv_v1")
+                    if (
+                        _u64_to_unit_float(h_cross) < float(recipe.outer_pi_cross_pv_cascade_prob)
+                        and len(caps_u_wo[j].eligible_inner_pvs) >= 2
+                    ):
+                        K_u = P0_cert["K"][u].detach().cpu()
+                        dead_u = P0_cert["dead"][u].detach().cpu() if "dead" in P0_cert else None
+                        p1r_u = P0_cert["p1r"][u].detach().cpu() if "p1r" in P0_cert else None
+                        integ_u = b_work.c["integ"][u].detach().cpu() if "integ" in b_work.c else None
+                        ck_u = b_work.c["curve_kind"][u].detach().cpu() if "curve_kind" in b_work.c else None
+                        dt_u = max(float(b_work.c["dt"][u].detach().cpu().item()), 1e-3)
+                        prim_pv = int(caps_u_wo[j].eligible_inner_pvs[0])
+                        k_prim = float(K_u[prim_pv, j].item())
+                        if abs(k_prim) > 1e-5:
+                            best_r: Optional[int] = None
+                            best_mag = 0.0
+                            for r_cand in caps_u_wo[j].eligible_inner_pvs[1:]:
+                                rc = int(r_cand)
+                                if rc in claimed_inner_pvs:
+                                    continue
+                                if integ_u is not None and float(integ_u[rc].item()) > 0.5:
+                                    continue
+                                if ck_u is not None and int(ck_u[rc].item()) == 2:
+                                    continue
+                                if dead_u is not None and float(dead_u[rc, j].item()) > 8.0:
+                                    continue
+                                k_rc = float(K_u[rc, j].item())
+                                if (k_rc * k_prim) >= 0.0:
+                                    continue
+                                mag_rc = abs(k_rc)
+                                if mag_rc >= max(0.08, 0.20 * abs(k_prim)) and mag_rc > best_mag:
+                                    best_mag = mag_rc
+                                    best_r = rc
+                            if best_r is not None:
+                                k_opp = float(K_u[best_r, j].item())
+                                sgn_opp = 1.0 if k_opp > 0.0 else -1.0
+                                kp_mag_opp = max(0.05, min(2.0, float(kp_frac) / max(abs(k_opp), 0.25)))
+                                kp_j = sgn_opp * kp_mag_opp
+                                if p1r_u is not None:
+                                    pole_r = abs(float(p1r_u[best_r, j].item()))
+                                    base_tau_s = dt_u / max(pole_r, 0.05)
+                                else:
+                                    base_tau_s = 4.0 * dt_u
+                                base_ti_s = max(2.5 * dt_u, min(12.0 * dt_u, base_tau_s))
+                                ti_j = max(1.0, base_ti_s * float(ti_m))
+                                pv_idx_j = int(best_r)
+                                (
+                                    write_unit_j,
+                                    write_off_j,
+                                    write_sc_j,
+                                    sp_lo_j,
+                                    sp_hi_j,
+                                ) = resolve_pv_physical_write_point(
+                                    b_work, u, best_r, pm=pm_wo, t0=t0_wo, yt0_u=st0_wo.yt[u].detach().cpu()
+                                )
+                                if ch.inner_pv_idx is not None:
+                                    claimed_inner_pvs.discard(int(ch.inner_pv_idx))
+                                claimed_inner_pvs.add(int(best_r))
+                                used_opp_cascade = True
+
+                if not used_opp_cascade:
+                    kp_j = float(ch.kp) * (kp_frac / max(mid_kp, 1e-9))
+                    ti_j = max(1.0, float(ch.ti) * (ti_m / max(mid_ti, 1e-9)))
 
             ch_mat = replace(
                 ch,
+                inner_pv_idx=pv_idx_j,
+                write_unit=write_unit_j,
+                write_offset=write_off_j,
+                write_scale=write_sc_j,
+                sp_lo=sp_lo_j,
+                sp_hi=sp_hi_j,
                 period_ticks=per_t,
                 delay_ticks=del_t,
                 in_flight_policy=ifp_v,

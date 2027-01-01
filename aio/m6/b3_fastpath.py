@@ -101,6 +101,7 @@ from hflash.control.dmc import DMCSolver, StepResponseModel
 from hflash.core.step import observe as hflash_observe, step as hflash_step
 from hflash.core.types import L_FAIL, ProcessBatch, SimState
 from hflash.protocol.obs import permute_action
+from hflash.warm_history import WarmHistoryGenerator
 
 BLIND_START: int = 40
 _CLIP_OBS_KEYS: tuple[str, ...] = (
@@ -829,6 +830,12 @@ def replay_shared_prehistory_then_expand(
     pi_int = torch.zeros((B, M), device=dev, dtype=torch.float32)
     cum_du_bm = torch.zeros((B, M), device=dev, dtype=torch.float32)
     rng_gen = gen if gen is not None else torch.Generator(device="cpu").manual_seed(0)
+    warm_gen: Optional[WarmHistoryGenerator] = None
+    if pre > 0 and prehistory_mode == "warm_natural":
+        warm_seed = int(torch.randint(0, 2**31 - 1, (1,), generator=rng_gen).item())
+        warm_gen = WarmHistoryGenerator(
+            B, M, steps=pre, seed=warm_seed, quiet_mask=quiet, device=dev
+        )
 
     for k_p in range(pre):
         obs_p = hflash_observe(batch, state, k_p, units="normalized", unpaired=unpaired)
@@ -880,9 +887,14 @@ def replay_shared_prehistory_then_expand(
             if ema_policy is not None:
                 ema_st = ema_policy.step(*feats[:7], ema_st, inplace_state=True, compact_ms=compact_ms)["state"]
 
-        a_inc, pi_int = _incumbent_prehistory_action(
-            obs_p, mode=prehistory_mode, k=k_p, b=B, m=M, gen=rng_gen, pi_int=pi_int, device=dev
-        )
+        if prehistory_mode == "quiet_calm":
+            a_inc = torch.zeros((B, M), device=dev, dtype=torch.float32)
+        elif warm_gen is not None:
+            a_inc = warm_gen.act(obs_p_m, k_p)
+        else:
+            a_inc, pi_int = _incumbent_prehistory_action(
+                obs_p, mode=prehistory_mode, k=k_p, b=B, m=M, gen=rng_gen, pi_int=pi_int, device=dev
+            )
         _, clip_p = compute_public_write_auth_and_clip(obs_p, a_inc, device=dev, unbatched=False, use_fp64=fp64)
         exec_p = clip_p * (~(state.fail | state.tripped)).to(device=dev, dtype=torch.float32)[:, None]
         cum_du_bm = cum_du_bm + exec_p.abs()

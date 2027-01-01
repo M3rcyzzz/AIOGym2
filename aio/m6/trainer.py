@@ -74,6 +74,10 @@ from aio.m6.dual_rollout import (
     stack_dual_frames,
     stack_tri_frames,
 )
+from aio.m6.day1_curriculum import (
+    DAY1_WIRED_RICH_PROFILE,
+    sample_day1_wired_rich_ticket,
+)
 from aio.m6.handover_curriculum import (
     DEFAULT_PRIOR_MODE_WEIGHTS,
     GENERALIZED_PRIOR_MODES,
@@ -128,6 +132,7 @@ from aio.train import MuonAdamW
 from hflash.core.step import observe as hflash_observe, step as hflash_step
 from hflash.core.types import L_FAIL, ProcessBatch, SimState
 from hflash.protocol.obs import permute_action
+from hflash.warm_history import WarmHistoryGenerator
 from monitoring.train_status import _extract_unit_losses_payload
 
 _ORIG_M2_CTL_ACT = AIOM2Controller.act
@@ -337,6 +342,8 @@ class M6TrainConfig:
     phase1_frozen_ref_ckpt: Optional[str] = None
     phase1_frozen_ref_prob: float = 0.0
     phase1_b3_balanced: bool = False
+    b3_profile: Literal["legacy", "day1_wired_rich"] = "legacy"
+    warm_history_mode: Literal["auto", "legacy", "natural_rich"] = "auto"
     phase1_event_timing_aug_prob: float = 0.0
     handover_curriculum: bool = False
     handover_prior_mix: Optional[dict[str, float]] = None
@@ -546,6 +553,14 @@ class M6TrainConfig:
         if _fref_p > 0.0 and not (self.phase1_frozen_ref_ckpt and str(self.phase1_frozen_ref_ckpt).strip()):
             raise ValueError("phase1_frozen_ref_prob > 0 requires non-empty phase1_frozen_ref_ckpt")
         self.phase1_b3_balanced = bool(self.phase1_b3_balanced)
+        if str(self.b3_profile) not in ("legacy", DAY1_WIRED_RICH_PROFILE):
+            raise ValueError(f"Unsupported b3_profile={self.b3_profile!r}; valid: ('legacy', {DAY1_WIRED_RICH_PROFILE!r})")
+        self.b3_profile = str(self.b3_profile)  # type: ignore[assignment]
+        if str(self.warm_history_mode) not in ("auto", "legacy", "natural_rich"):
+            raise ValueError(
+                f"Unsupported warm_history_mode={self.warm_history_mode!r}; valid: ('auto', 'legacy', 'natural_rich')"
+            )
+        self.warm_history_mode = str(self.warm_history_mode)  # type: ignore[assignment]
         _et_p = float(self.phase1_event_timing_aug_prob)
         if not (math.isfinite(_et_p) and 0.0 <= _et_p <= 1.0):
             raise ValueError(f"phase1_event_timing_aug_prob must be finite in [0.0, 1.0], got {self.phase1_event_timing_aug_prob}")
@@ -667,6 +682,12 @@ class M6TrainConfig:
         self.omni_wcl_tanh_cap = float(self.omni_wcl_tanh_cap)
         self.full_eval_steps = tuple(sorted({int(s) for s in self.full_eval_steps if int(s) > 0}))
         self.phase2_prefix_choices = tuple(max(0, int(k)) for k in self.phase2_prefix_choices) or (0, 32, 64, 128)
+
+    @property
+    def effective_warm_history_mode(self) -> Literal["legacy", "natural_rich"]:
+        if self.warm_history_mode == "auto":
+            return "natural_rich" if self.b3_profile == DAY1_WIRED_RICH_PROFILE else "legacy"
+        return self.warm_history_mode  # type: ignore[return-value]
 
     @property
     def planned_total_steps(self) -> int:
@@ -2317,12 +2338,36 @@ class M6Trainer:
     # Phase 1: Causal Oracle + Edge Physics Aux Heads + Smooth DAgger
     # ------------------------------------------------------------------
     def _sample_phase1_ticket(self, iter_idx: int) -> SearchTicket:
-        tkt = self.ticket_sampler(iter_idx, self.p1_ticket_cfg)
-        if self.ticket_sampler is sample_search_ticket and (not tkt.quiet):
-            hfn = _resolve_ticket_hash(getattr(self.p1_ticket_cfg, "ticket_hash_mode", "full"))
-            h_q = _u64_float(hfn(int(self.p1_ticket_cfg.seed), int(iter_idx), "m5_search_quiet_v1"))
-            if (h_q < PHASE1_QUIET_PROB) and (tkt.domain != "hflash_linear" or tkt.family not in _NON_QUIET_LINEAR_FAMILIES):
-                tkt = SearchTicket(**{**asdict(tkt), "quiet": True})
+        if self.cfg.b3_profile == DAY1_WIRED_RICH_PROFILE and self.ticket_sampler is sample_search_ticket:
+            tkt = sample_day1_wired_rich_ticket(
+                iter_idx,
+                base_seed=int(self.cfg.seed),
+                batch_size=int(self.cfg.phase1_batch_size),
+                max_batch_24=int(self.cfg.max_batch_24),
+                max_batch_48=int(self.cfg.max_batch_48),
+                max_batch_mech=int(self.cfg.max_batch_mech),
+                max_batch_mech_heavy=int(self.cfg.max_batch_mech_heavy),
+                max_batch_comp=int(self.cfg.max_batch_comp),
+                max_batch_mother=int(self.cfg.max_batch_mother),
+                max_prehistory=int(self.cfg.max_prehistory),
+                use_work_order=bool(self.cfg.use_work_order),
+                use_mother_graph=bool(self.cfg.use_mother_graph),
+                include_siso=bool(self.cfg.include_siso),
+                include_stitch=True,
+                exclude_unstable_trip=False,
+                quiet_prob=PHASE1_QUIET_PROB,
+                ticket_id_offset=3_000_000,
+            )
+        else:
+            tkt = self.ticket_sampler(iter_idx, self.p1_ticket_cfg)
+            if self.ticket_sampler is sample_search_ticket and (not tkt.quiet):
+                hfn = _resolve_ticket_hash(getattr(self.p1_ticket_cfg, "ticket_hash_mode", "full"))
+                h_q = _u64_float(hfn(int(self.p1_ticket_cfg.seed), int(iter_idx), "m5_search_quiet_v1"))
+                if (h_q < PHASE1_QUIET_PROB) and (tkt.domain != "hflash_linear" or tkt.family not in _NON_QUIET_LINEAR_FAMILIES):
+                    tkt = SearchTicket(**{**asdict(tkt), "quiet": True})
+        if self.cfg.effective_warm_history_mode == "natural_rich":
+            eff_pm = "quiet_calm" if bool(tkt.quiet) else ("cold_start" if int(tkt.prehistory_steps) <= 0 else "warm_natural")
+            tkt = SearchTicket(**{**asdict(tkt), "prehistory_mode": eff_pm})
         if self.cfg.phase1_best_of_3:
             tkt = SearchTicket(**{**asdict(tkt), "batch_size": max(1, int(tkt.batch_size) // 3)})
         elif self.cfg.phase1_dual_rollout:
@@ -2444,6 +2489,8 @@ class M6Trainer:
 
         obs0_raw = hflash_observe(batch, state, 0, units="normalized", unpaired=False)
         gen_prior_mask = sample_prior_disclosure_mask(obs0_raw, eff_prior_mode, hc_rng)
+        if cfg.effective_warm_history_mode == "natural_rich":
+            eff_pre_mode = "quiet_calm" if quiet_ep else ("cold_start" if pre_ep <= 0 else "warm_natural")
         return (
             batch, state, tkt,
             eff_domain, eff_family, eff_prior_mode, eff_pre_mode,
@@ -3402,6 +3449,12 @@ class M6Trainer:
                 stu_clip_l.append({ck: obs_clip_sub[ck] for ck in _CLIP_OBS_KEYS if obs_clip_sub.get(ck) is not None})
 
         # Shared causal prehistory (identical across all 3 CRN branches)
+        warm_gen_b3: Optional[WarmHistoryGenerator] = None
+        if pre > 0 and eff_pre_mode == "warm_natural":
+            w_seed_b3 = int(torch.randint(0, 2**31 - 1, (1,), generator=gen).item())
+            warm_gen_b3 = WarmHistoryGenerator(
+                B_tri, M, steps=pre, seed=w_seed_b3, quiet_mask=bool(quiet_ep), device=dev
+            )
         for k_p in range(pre):
             obs_p = hflash_observe(batch, state, k_p, units="normalized", unpaired=obs_unpaired)
             obs_p_m = _mask_obs(obs_p, prior_b, gen_prior_mask)
@@ -3419,7 +3472,12 @@ class M6Trainer:
                 pol_st = pol_step_obj.step(*feats[:7], pol_st, inplace_state=True, compact_ms=ep_compact_ms)["state"]
                 if not use_omni:
                     ema_st = ema_step_obj.step(*feats[:7], ema_st, inplace_state=True, compact_ms=ep_compact_ms)["state"]
-            a_inc, pi_int = _incumbent_prehistory_action(obs_p, mode=eff_pre_mode, k=k_p, b=B_tri, m=M, gen=gen, pi_int=pi_int, device=dev)
+            if eff_pre_mode == "quiet_calm":
+                a_inc = torch.zeros((B_tri, M), device=dev, dtype=torch.float32)
+            elif warm_gen_b3 is not None:
+                a_inc = warm_gen_b3.act(obs_p_m, k_p)
+            else:
+                a_inc, pi_int = _incumbent_prehistory_action(obs_p, mode=eff_pre_mode, k=k_p, b=B_tri, m=M, gen=gen, pi_int=pi_int, device=dev)
             _, clip_p = compute_public_write_auth_and_clip(obs_p, a_inc, device=dev, unbatched=False, use_fp64=fp64)
             exec_p = clip_p * (~(state.fail | state.tripped)).to(device=dev, dtype=torch.float32)[:, None]
             cum_du_bm = cum_du_bm + exec_p.abs()
@@ -4132,6 +4190,12 @@ class M6Trainer:
         seq_buf: dict[str, list[torch.Tensor]] = {k: [] for k in _SEQ_KEYS}
         pi_int = torch.zeros((B, M), device=dev, dtype=torch.float32)
         cum_du_bm = torch.zeros((B, M), device=dev, dtype=torch.float32)
+        warm_gen_p1: Optional[WarmHistoryGenerator] = None
+        if pre > 0 and eff_pre_mode == "warm_natural":
+            w_seed_p1 = int(torch.randint(0, 2**31 - 1, (1,), generator=gen).item())
+            warm_gen_p1 = WarmHistoryGenerator(
+                B, M, steps=pre, seed=w_seed_p1, quiet_mask=bool(quiet_ep), device=dev
+            )
 
         for k_p in range(pre):
             obs_p = hflash_observe(batch, state, k_p, units="normalized", unpaired=obs_unpaired)
@@ -4184,7 +4248,12 @@ class M6Trainer:
                 stu_f = feats[:7] if not has_orc else tuple(t.index_select(0, stu_idx) for t in feats[:7])
                 with torch.amp.autocast(self.ac_type, dtype=torch.bfloat16, enabled=self.use_bf16):
                     pol_st = pol_step_p1.step(*stu_f, pol_st, inplace_state=True, compact_ms=ep_compact_ms)["state"]
-            a_inc, pi_int = _incumbent_prehistory_action(obs_p, mode=eff_pre_mode, k=k_p, b=B, m=M, gen=gen, pi_int=pi_int, device=dev)
+            if eff_pre_mode == "quiet_calm":
+                a_inc = torch.zeros((B, M), device=dev, dtype=torch.float32)
+            elif warm_gen_p1 is not None:
+                a_inc = warm_gen_p1.act(obs_p_m, k_p)
+            else:
+                a_inc, pi_int = _incumbent_prehistory_action(obs_p, mode=eff_pre_mode, k=k_p, b=B, m=M, gen=gen, pi_int=pi_int, device=dev)
             _, clip_p = compute_public_write_auth_and_clip(obs_p, a_inc, device=dev, unbatched=False, use_fp64=fp64)
             exec_p = clip_p * (~(state.fail | state.tripped)).to(device=dev, dtype=torch.float32)[:, None]
             cum_du_bm = cum_du_bm + exec_p.abs()
