@@ -135,7 +135,7 @@ from aio.m6.controller import (
 from aio.m6.model import FORBIDDEN_DEPLOY_KEY_FRAGMENTS, M6Policy
 from aio.m7.controller import AIOM7ControlV1Session, AIOM7PublicController
 from aio.m7.model import M7Policy
-from hflash.bench.audit import _contains_forbidden_ref, conform as hflash_conform
+from hflash.bench.audit import _contains_forbidden_ref, audit_suite_anchors, conform as hflash_conform
 from hflash.bench.runner import PublicRunner
 from hflash.bench.scale import dumps_strict
 from hflash.bench.suites import get_suite
@@ -1681,17 +1681,36 @@ def _evaluate_frozen_v1_tracks(
         res = runner.run(run_batches, ctl, steps=720)
         dt_s = time.perf_counter() - t0
         if tr.normalizable and tr.scale is not None:
+            ag = audit_suite_anchors(
+                tr.scale.hold_losses,
+                tr.scale.oracle_losses,
+                hold_failed=tr.refs.get("hold_failed") if isinstance(tr.refs, Mapping) else None,
+                hold_tripped=tr.refs.get("hold_tripped") if isinstance(tr.refs, Mapping) else None,
+                baseline_losses=(
+                    {"static_mpc": tr.refs["static_mpc_losses"]}
+                    if isinstance(tr.refs, Mapping) and "static_mpc_losses" in tr.refs
+                    else None
+                ),
+            )
+            track_official = bool(ag.passed)
+            track_meta: dict[str, Any] = {
+                "actor": str(ckpt_path or ""),
+                "elapsed_s": round(dt_s, 3),
+                "anchor_gate": {"passed": bool(ag.passed), "detail": ag.detail},
+            }
+            if not track_official:
+                track_meta["official_failure_reasons"] = [f"suite_anchors_failed: {ag.detail}"]
             card = tr.scale.scorecard(
                 res.unit_losses,
                 safe_pct=res.safe_pct,
                 in_spec_pct=res.in_spec_pct,
                 controller=model_name,
                 privileged=False,
-                official=True,
+                official=track_official,
                 is_integrating=res.is_integrating,
                 pre_event_losses=res.pre_event_losses,
                 post_event_losses=res.post_event_losses,
-                meta={"actor": str(ckpt_path or ""), "elapsed_s": round(dt_s, 3)},
+                meta=track_meta,
             )
             sc_v2 = score_per_unit_v2(
                 res.unit_losses.detach().cpu().numpy(),
@@ -1700,12 +1719,15 @@ def _evaluate_frozen_v1_tracks(
                 tau_floor=float(tr.scale.tau_floor),
             )
             tracks_res[sname] = {
-                "status": "scored",
+                "status": "scored" if track_official else "anchor_audit_failed",
+                "official": track_official,
                 "score": round(float(card["aiogym_score"]), 3),
                 "med": round(float(card["median_score"]), 3),
                 "worst10": round(float(card["worst10"]), 3),
                 "worst_10pct_raw_recovery": float(sc_v2["worst_10pct_raw_recovery"]),
                 "loss": round(float(res.unit_losses.mean().item()), 6),
+                "median_loss": card["median_loss"],
+                "p90_loss": card["p90_loss"],
                 "safe": round(float(res.safe_pct), 2),
                 "in_spec_pct": None if res.in_spec_pct is None else round(float(res.in_spec_pct), 2),
                 "action_tv": round(float(res.mean_tv), 4),
@@ -1719,6 +1741,12 @@ def _evaluate_frozen_v1_tracks(
                 "ref_sha256": tr_ref_sha,
                 "pack_sha256": tr_pack_sha,
                 "batch_sha256": tr.batch_sha256,
+                "anchor_gate": {"passed": bool(ag.passed), "detail": ag.detail},
+                **(
+                    {"official_failure_reasons": track_meta["official_failure_reasons"]}
+                    if not track_official
+                    else {}
+                ),
             }
         else:
             raw_sum = summarize_raw_track_result(res, tr)
@@ -1872,16 +1900,24 @@ def run_gate4_official_bench_v2(
             v1_tracks = v1_doc.get("tracks") or {}
             for k in V1_CORE_6_TRACKS + ("unpaired-12x5",):
                 tk = v1_tracks.get(k) or {}
-                if _is_finite_num(tk.get("score")) and _is_finite_num(tk.get("safe")):
+                if tk.get("official") is False:
+                    violations.append(f"track_not_official:{k}")
+                elif _is_finite_num(tk.get("score")) and _is_finite_num(tk.get("safe")):
                     v1_scores[k] = float(tk["score"])
                     v1_safes[k] = float(tk["safe"])
                 else:
                     violations.append(f"missing_v1_track_score:{k}")
                 v1_track_details[k] = {
+                    "official": tk.get("official"),
                     "score": tk.get("score"),
                     "safe_pct": tk.get("safe"),
                     "mean_raw_loss": tk.get("loss"),
                     "worst_10pct_raw_recovery": tk.get("worst_10pct_raw_recovery", tk.get("worst10")),
+                    **(
+                        {"official_failure_reasons": tk["official_failure_reasons"]}
+                        if "official_failure_reasons" in tk
+                        else {}
+                    ),
                 }
             mh = v1_tracks.get("mech-heldout")
             if isinstance(mh, Mapping):
@@ -2230,6 +2266,7 @@ def evaluate_go_no_go(
             and cand_safe is not None
             and all(
                 isinstance(tracks_11.get(t), Mapping)
+                and tracks_11[t].get("official") is not False
                 and _is_finite_num(tracks_11[t].get("score"))
                 and _is_finite_num(tracks_11[t].get("safe_pct"))
                 for t in V2_ALL_11_TRACKS

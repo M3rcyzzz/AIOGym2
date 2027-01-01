@@ -1824,9 +1824,14 @@ def audit_suite_anchors(
         and (n_hold_trip == 0)
         and (len(dom_failures) == 0)
     )
+    below_str = str(len(low_gap_idx))
+    if low_gap_idx:
+        shown = ",".join(str(i) for i in low_gap_idx[:16])
+        suffix = f",...(+{len(low_gap_idx) - 16})" if len(low_gap_idx) > 16 else ""
+        below_str = f"{len(low_gap_idx)} [{shown}{suffix}]"
     detail = (
         f"n={h.size}, tau_floor={tau_floor:.4f}, min_gap={float(gaps.min()):.4f}, "
-        f"median_gap={float(np.median(gaps)):.4f}, below_floor={len(low_gap_idx)}, "
+        f"median_gap={float(np.median(gaps)):.4f}, below_floor={below_str}, "
         f"hold_fail={n_hold_fail}, hold_trip={n_hold_trip}"
     )
     if baseline_losses:

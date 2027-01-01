@@ -83,7 +83,7 @@ $$s_i(\pi) = 100 \times \frac{J_i^{(0)} - J_i(\pi)}{\max\big(J_i^{(0)} - J_i^{(1
 | `mech-dev` | 训练 · 机理场景 | 12×5 | 72 × 8 | 18 族训练期机理场景（ODE/DAE，MIT 许可） |
 | `mech-heldout` | 评测 · 机理场景 | 12×5 | 56 × 8 | 14 族 MIT 许可评测机理场景 |
 | `mech-industrial` | 评测 · 机理场景 | 48×20 | 48 × 8 | 6 族第三方署名评测机理场景（TEP/TEP9、VAM、GasLib、Refrig、Badgwell） |
-| `shift-12x5` | 压力测试 | 12×5 | 64 × 8 | 永久性工况漂移与牌号切换（考验在线适应能力） |
+| `shift-12x5` | 压力测试 | 12×5 | 64 × 8 | 永久性工况漂移与牌号切换（`official_eligible=false`：冻结 64×8 批次中 17、18、59 号装置低于 `tau_floor`，仅作原始 `J` / 诊断参考） |
 | `fault-12x5` | 压力测试 | 12×5 | 64 × 8 | 并发仪表与执行器故障（`FaultSpec`） |
 | `unpaired-12x5` | 消融视图 | 12×5 | 64 × 8 | `synth-12x5` 的无配对盲控视图（**不计入总榜均值**，防重复计分） |
 | `cascade-2rate` | 多速率配置 | 12×5 | 32 × 6 | 只带有 1∶4 周期元数据，默认运行器未执行双速率调度。 |
@@ -94,7 +94,7 @@ $$s_i(\pi) = 100 \times \frac{J_i^{(0)} - J_i(\pi)}{\max\big(J_i^{(0)} - J_i^{(1
 
 ## 六、命令行快速用法
 
-命令行只对注册规模和步数下的公开控制器标记 `official=true`，且要求 H5 元数据匹配、清单中该场景的 `sha256` 和 `refs_sha256` 分别匹配冻结包和参照表、批次一致且参照检查通过。该标记只表示与提供的清单一致，清单来源仍需另行核对。缩小规模的运行仅用于诊断。
+命令行只对 `official_eligible=true` 的注册场景、注册规模与步数下的公开控制器标记 `official=true`，且要求 H5 元数据匹配、清单中该场景的 `sha256` 和 `refs_sha256` 分别匹配冻结包和参照表、批次一致且参照检查通过。只要 `official=false`，成绩单仍完整保留原始物理损失（`mean_loss`、`median_loss`、`p90_loss`、`per_unit_loss`）并在 `meta.anchor_gate`（含低于下限的具体装置序号）与 `meta.official_failure_reasons` 中写明失败原因，避免将未通过审计的 CLI 输出记作正式结果。该标记只表示与提供的清单一致，清单来源仍需另行核对。缩小规模的运行仅用于诊断。
 
 `hflash-batch` 摘要覆盖计分窗口、保持时段、目标斜坡、信号路由、编译接线和装置方程。请在新目录生成配套参考表。旧版冻结 v1 的 8 轨 `.npz` 考题归档（`hflash-batch-v2`）仅作历史归档参考，现已由以 `Hold`、逐单元 `Static-MPC`、`Causal Oracle` 与 `OmniPlan` 为锚点的单一规范 `hflash-batch` 基准取代。
 

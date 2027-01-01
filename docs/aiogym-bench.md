@@ -83,7 +83,7 @@ Run `python -m hflash.bench check` or `hflash.conform()` to execute the seven ch
 | `mech-dev` | Training · Mech | 12×5 | 72 × 8 | 18 mechanistic training scenes (first-principles ODE/DAE plants) |
 | `mech-heldout` | Evaluation · Mech | 12×5 | 56 × 8 | 14 MIT-licensed mechanistic evaluation scenes |
 | `mech-industrial` | Evaluation · Mech | 48×20 | 48 × 8 | 6 attributed mechanistic evaluation scenes (TEP/TEP9, VAM, GasLib, Refrig, Badgwell) |
-| `shift-12x5` | Stress | 12×5 | 64 × 8 | Permanent process drift & grade transitions (tests online adaptation) |
+| `shift-12x5` | Stress | 12×5 | 64 × 8 | Permanent process drift & grade transitions (`official_eligible=false`: units 17, 18, 59 fall below `tau_floor` in the frozen 64×8 batch; raw `J` / diagnostic only) |
 | `fault-12x5` | Stress | 12×5 | 64 × 8 | Concurrent multi-fault stress (`FaultSpec`) |
 | `unpaired-12x5` | Ablation | 12×5 | 64 × 8 | Blind-pairing view of `synth-12x5` (**excluded from overall mean** to avoid double counting) |
 | `cascade-2rate` | Multi-rate metadata | 12×5 | 32 × 6 | Rate metadata (1:4) only. The standard runner does not schedule the tiers. |
@@ -94,7 +94,7 @@ Run `python -m hflash.bench check` or `hflash.conform()` to execute the seven ch
 
 ## 6. CLI Quickstart & Custom Controller Plugin
 
-The CLI sets `official=true` only for public controllers at the registered sizes and horizon, with matching H5 metadata, SHA-256 for the pack and references (`sha256`, `refs_sha256` in the suite manifest entry), batch identity and passing anchor checks. This verifies consistency with the supplied manifest. Its provenance must be checked separately. Reduced runs are diagnostic.
+The CLI sets `official=true` only for public controllers on an `official_eligible=true` suite at the registered sizes and horizon, with matching H5 metadata, SHA-256 for the pack and references (`sha256`, `refs_sha256` in the suite manifest entry), batch identity and passing anchor checks. Whenever `official=false`, the emitted scorecard preserves raw physical losses (`mean_loss`, `median_loss`, `p90_loss`, `per_unit_loss`) alongside `meta.anchor_gate` (including exact failing unit indices) and `meta.official_failure_reasons` so unaudited CLI outputs are never mistaken for audited official results. This verifies consistency with the supplied manifest. Its provenance must be checked separately. Reduced runs are diagnostic.
 
 The `hflash-batch` digest covers scoring windows, holds, target ramps, signal routing, compiled wiring, and compiled plant equations. Use a fresh output directory to generate matching references. The legacy frozen-v1 8-track `.npz` pack archive (`hflash-batch-v2`) is archived historical reference only and is superseded by the single canonical `hflash-batch` benchmark anchored by `Hold`, per-unit `Static-MPC`, `Causal Oracle`, and `OmniPlan`.
 

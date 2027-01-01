@@ -97,6 +97,8 @@ class SuiteSpec:
     prior_family: Optional[str] = None
     ablation_of: Optional[str] = None
     counts_in_overall: bool = False
+    official_eligible: bool = True
+    eligibility_note: Optional[str] = None
     mech_regime: Literal["default", "industrial_drift"] = "default"
     version: str = BENCH_VERSION
 
@@ -192,6 +194,13 @@ SUITES: dict[str, SuiteSpec] = {
         seed=507_001,
         prior_family="grade_transition",
         counts_in_overall=True,
+        official_eligible=False,
+        eligibility_note=(
+            "Registered full batch (seed=507001, 64x8x720) cannot pass strict official suite_anchors "
+            "audit: units 17 and 18 have Hold J (6.96, 5.20) below tau_floor (~10.625) and unit 59 has "
+            "Hold-Oracle gap (~5.98) below tau_floor (#837). Preserve raw J and failure reasons; do not "
+            "record CLI outputs as audited official results."
+        ),
     ),
     "fault-12x5": SuiteSpec(
         name="fault-12x5",
@@ -247,6 +256,11 @@ def leaderboard_suites() -> list[str]:
     Explicitly excludes ablation suites (`unpaired-12x5`) to prevent double-counting.
     """
     return [s.name for s in SUITES.values() if s.counts_in_overall and s.ablation_of is None]
+
+
+def official_eligible_suites() -> list[str]:
+    """Registered suite names currently eligible to pass strict official CLI anchor audits."""
+    return [s.name for s in SUITES.values() if s.official_eligible]
 
 
 def build_suite_batches(
