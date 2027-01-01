@@ -1693,9 +1693,11 @@ def _evaluate_frozen_v1_tracks(
                 ),
             )
             track_official = bool(ag.passed)
+            track_audit_status = "passed" if track_official else "failed"
             track_meta: dict[str, Any] = {
                 "actor": str(ckpt_path or ""),
                 "elapsed_s": round(dt_s, 3),
+                "audit_status": track_audit_status,
                 "anchor_gate": {"passed": bool(ag.passed), "detail": ag.detail},
             }
             if not track_official:
@@ -1721,6 +1723,7 @@ def _evaluate_frozen_v1_tracks(
             tracks_res[sname] = {
                 "status": "scored" if track_official else "anchor_audit_failed",
                 "official": track_official,
+                "audit_status": track_audit_status,
                 "score": round(float(card["aiogym_score"]), 3),
                 "med": round(float(card["median_score"]), 3),
                 "worst10": round(float(card["worst10"]), 3),
@@ -1909,6 +1912,12 @@ def run_gate4_official_bench_v2(
                     violations.append(f"missing_v1_track_score:{k}")
                 v1_track_details[k] = {
                     "official": tk.get("official"),
+                    "audit_status": tk.get("audit_status")
+                    or (
+                        "failed"
+                        if tk.get("official") is False
+                        else ("passed" if tk.get("official") is True else "unaudited")
+                    ),
                     "score": tk.get("score"),
                     "safe_pct": tk.get("safe"),
                     "mean_raw_loss": tk.get("loss"),
@@ -1946,11 +1955,22 @@ def run_gate4_official_bench_v2(
         static_mpc_ref_source="locked_refs",
         evaluated_v2_source="live_rerun",
     )
-    # Attach v1 raw_loss & worst_10pct_raw_recovery onto composite tracks when available
+    # Attach v1 raw_loss, worst_10pct_raw_recovery, and per-track audit status onto composite tracks
+    # without altering the official overall denominator when any track fails its audit.
     for k, det in v1_track_details.items():
         if k in composite["tracks"]:
             composite["tracks"][k]["mean_raw_loss"] = det["mean_raw_loss"]
             composite["tracks"][k]["worst_10pct_raw_recovery"] = det["worst_10pct_raw_recovery"]
+            if det.get("official") is not None:
+                composite["tracks"][k]["official"] = det["official"]
+            composite["tracks"][k]["audit_status"] = det["audit_status"]
+            if "official_failure_reasons" in det:
+                composite["tracks"][k]["official_failure_reasons"] = det["official_failure_reasons"]
+            if det.get("official") is False:
+                if det.get("safe_pct") is not None:
+                    composite["tracks"][k]["raw_safe_pct"] = det["safe_pct"]
+                if det.get("score") is not None:
+                    composite["tracks"][k]["diagnostic_score"] = det["score"]
 
     # Side-by-side Issue #731 audit against OmniPlan on the 4 locked v2 tracks
     vs_omniplan_v2: dict[str, Any] = {}

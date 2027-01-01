@@ -1287,8 +1287,6 @@ SUITE_FIELD_CATEGORIES: dict[str, str] = {
     "unpaired": "control_permissions",
     "counts_in_overall": "scoring_and_aggregation",
     "ablation_of": "scoring_and_aggregation",
-    "official_eligible": "scoring_and_aggregation",
-    "eligibility_note": "display_only",
     "version": "scoring_and_aggregation",
     "track": "scoring_and_aggregation",
     "license_tier": "governance_metadata",
@@ -1448,11 +1446,6 @@ def catalog_snapshot() -> dict[str, Any]:
             "specs": {name: spec.to_dict() for name, spec in BENCH_SUITES.items()},
             "notes": {
                 "cascade-2rate": "metadata-only two-rate tag; standard PublicRunner does not schedule cascade tiers",
-                "shift-12x5": (
-                    "official_eligible=False (#837): units 17, 18, 59 fall below tau_floor in the full "
-                    "64x8x720 registered batch; preserve raw J and failure reasons rather than recording "
-                    "CLI outputs as audited official results"
-                ),
             },
         },
         "env_aliases": {
