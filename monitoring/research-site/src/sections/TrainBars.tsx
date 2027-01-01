@@ -35,6 +35,9 @@ export type EvalCurvePoint = {
   mean_safe_pct?: number | null
   mpc_score?: number | null
   omniplan_score?: number | null
+  refs_match_current?: boolean | null
+  historical_ref_mismatch?: boolean | null
+  bench_refs_sha256?: string | null
 }
 export type EvalScoreRefs = {
   hold?: number | null
@@ -46,6 +49,7 @@ export type EvalScoreRefs = {
 export type BenchRefs = {
   hold: number
   oracle: number
+  refs_sha256?: string | null
   omniplan_dev_full720?: number | null
   static_mpc_dev_full720?: number | null
   omniplan_dev_screen384?: number | null
@@ -77,6 +81,7 @@ export type TrainRun = {
   eta?: number; row_at?: number; started?: number; ended?: number; stale?: boolean; host?: string
   session?: string; trainer?: string; label?: string; label_zh?: string
   bench_score?: number | null; bench_score_mode?: "full_720" | "screen" | null; safe_pct?: number | null
+  refs_match_current?: boolean | null; historical_ref_mismatch?: boolean | null; bench_refs_sha256?: string | null
   hardware?: HardwareTelemetry | null
   curves?: RunCurves | null
 }

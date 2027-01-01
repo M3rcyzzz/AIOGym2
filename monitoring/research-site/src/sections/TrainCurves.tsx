@@ -587,10 +587,36 @@ export function selectExamEvalPoints(
   })
 }
 
+export function isEvalPointCurrentRefs(
+  pt: EvalCurvePoint,
+  benchRefs: BenchRefs | null | undefined,
+): boolean {
+  if (pt.refs_match_current !== true) return false
+  if (pt.historical_ref_mismatch === true) return false
+  const curSha = benchRefs?.refs_sha256
+  const ptSha = pt.bench_refs_sha256
+  if (typeof curSha === "string" && curSha.length > 0 && typeof ptSha === "string" && ptSha.length > 0) {
+    return ptSha === curSha
+  }
+  return true
+}
+
+export function isExamCurveCurrentRefs(
+  points: EvalCurvePoint[],
+  run: TrainRun | null | undefined,
+  benchRefs: BenchRefs | null | undefined,
+): boolean {
+  if (points.length === 0) {
+    return run?.refs_match_current === true && run?.historical_ref_mismatch !== true
+  }
+  return points.every((pt) => isEvalPointCurrentRefs(pt, benchRefs))
+}
+
 export function buildExamRefLines(
   exam: EvalExamScope,
   benchRefs: BenchRefs | null | undefined,
   tr: Tr,
+  refsMatchCurrent = false,
 ): ReferenceLine[] {
   const out: ReferenceLine[] = [
     {
@@ -608,6 +634,7 @@ export function buildExamRefLines(
       dash: "3 3",
     },
   ]
+  if (!refsMatchCurrent) return out
   const mpcVal = exam === "full_720" ? benchRefs?.static_mpc_dev_full720 : benchRefs?.static_mpc_dev_screen384
   const omniVal = exam === "full_720" ? benchRefs?.omniplan_dev_full720 : benchRefs?.omniplan_dev_screen384
   if (mpcVal != null && Number.isFinite(mpcVal)) {
@@ -691,9 +718,15 @@ function EvalPanel({
 
   const xMaxHint = trainPoints.length > 0 ? trainPoints[trainPoints.length - 1].step : run.rows
 
+  const refsMatchCurrent = React.useMemo(
+    () => isExamCurveCurrentRefs(activeScorePts, run, benchRefs),
+    [activeScorePts, run, benchRefs],
+  )
+  const isHistoricalCurve = activeScorePts.length > 0 && !refsMatchCurrent
+
   const refLines: ReferenceLine[] = React.useMemo(
-    () => (view === "score" ? buildExamRefLines(exam, benchRefs, tr) : []),
-    [view, exam, benchRefs, tr],
+    () => (view === "score" ? buildExamRefLines(exam, benchRefs, tr, refsMatchCurrent) : []),
+    [view, exam, benchRefs, tr, refsMatchCurrent],
   )
 
   const scoreBounds: [number, number] | undefined = React.useMemo(() => {
@@ -746,9 +779,19 @@ function EvalPanel({
     <div className="flex flex-col justify-between rounded-[8px] border bg-background p-3">
       <div>
         <div>
-          <h5 className="text-[13.5px] font-semibold text-foreground">
-            {tr("Development validation (0–100)", "开发集验证（0–100 统一分）")}
-          </h5>
+          <div className="flex flex-wrap items-center gap-2">
+            <h5 className="text-[13.5px] font-semibold text-foreground">
+              {tr("Development validation (0–100)", "开发集验证（0–100 统一分）")}
+            </h5>
+            {isHistoricalCurve && (
+              <Badge
+                variant="outline"
+                className="border-border bg-[var(--surface)] text-[11px] font-normal text-muted-foreground"
+              >
+                {tr("Historical benchmark", "历史基准版本")}
+              </Badge>
+            )}
+          </div>
           <p className="text-[12px] text-muted-foreground">
             {tr(
               "0 = Hold · 100 = Causal Oracle (negative = below Hold). Internal dev suites, separate from the frozen 11-track AIOGym Bench v2.",
@@ -771,6 +814,15 @@ function EvalPanel({
             ariaLabel={tr("Development validation metric", "开发集验证指标")}
           />
         </div>
+
+        {view === "score" && isHistoricalCurve && (
+          <p className="mt-2 rounded-[6px] border border-dashed bg-[var(--surface)] px-2.5 py-1.5 text-[11.5px] leading-relaxed text-muted-foreground">
+            {tr(
+              "Historical benchmark curve: recorded under an earlier validation reference revision. Current Static-model MPC and AIO M.2.30M reference lines are hidden to avoid cross-version comparison.",
+              "历史基准版本曲线：记录于此前版本的开发集参考基准。为避免跨版本误比，当前版本的静态模型 MPC 与 AIO M.2.30M 参考线已隐藏。",
+            )}
+          </p>
+        )}
 
         {plottedPts.length === 0 || series.length === 0 ? (
           <div className="mt-3 flex min-h-[210px] flex-col items-center justify-center rounded-[6px] border border-dashed bg-[var(--surface)] px-4 py-6 text-center">
@@ -850,14 +902,18 @@ function EvalPanel({
               <svg width="12" height="12" aria-hidden>
                 <polygon points="6,1 11,6 6,11 1,6" fill="var(--chart-4)" />
               </svg>
-              {tr("720-step Full DEV · exact per-unit baselines", "720 拍完整卷 · 对应 720 拍逐台基线")}
+              {isHistoricalCurve
+                ? tr("720-step Full DEV · historical benchmark archive", "720 拍完整卷 · 历史基准归档")
+                : tr("720-step Full DEV · exact per-unit baselines", "720 拍完整卷 · 对应 720 拍逐台基线")}
             </span>
           ) : (
             <span className="inline-flex items-center gap-1.5">
               <svg width="10" height="10" aria-hidden>
                 <circle cx="5" cy="5" r="3.5" fill="var(--chart-1)" />
               </svg>
-              {tr("384-step Screen · exact per-unit baselines", "384 拍快评 · 对应 384 拍逐台基线")}
+              {isHistoricalCurve
+                ? tr("384-step Screen · historical benchmark archive", "384 拍快评 · 历史基准归档")
+                : tr("384-step Screen · exact per-unit baselines", "384 拍快评 · 对应 384 拍逐台基线")}
             </span>
           )}
         </div>
