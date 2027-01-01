@@ -118,6 +118,37 @@ TickBoxGeom = tuple[
 ]
 
 
+def resolve_relabel_micro_batch(
+    n_cv: int,
+    n_mv: int,
+    seq_len: Optional[int] = None,
+    *,
+    is_public_ref: bool = False,
+) -> int:
+    """Lossless `no_grad` teacher/public-ref DAgger relabeling micro-batch cap.
+
+    Bounds peak relabeling VRAM by accounting for total dual-slot graph tokens `n_tot = C + 2 * M`
+    and sequence length `T` (e.g., `29x23 T=256 -> n_tot=75 -> mb_t=1`, `48x20 T=256 -> mb_t=1`,
+    `12x5 T=256 -> mb_t=8`), preventing multi-unit OOM spikes on 16 GB GPUs while preserving 100%
+    bit-exact `no_grad` relabeling outputs and full throughput on small/medium shapes.
+    """
+    n_tot = max(1, int(n_cv)) + 2 * max(1, int(n_mv))
+    tok_load = n_tot * max(1, int(seq_len)) if seq_len is not None else 0
+    if n_tot >= 64 or tok_load >= 14000:
+        mb = 1
+    elif n_tot >= 36 or tok_load >= 9000:
+        mb = 2
+    elif n_tot >= 24 or tok_load >= 6500:
+        mb = 4
+    elif n_tot >= 16 or tok_load >= 4000:
+        mb = 8
+    else:
+        mb = 16
+    if is_public_ref:
+        mb = max(1, mb // 2)
+    return mb
+
+
 # ==============================================================================
 # 0. Self-Contained Pure Helpers (Zero Circular Dependency on `aio.m6.trainer`)
 # ==============================================================================
@@ -3264,10 +3295,10 @@ def run_fast_best_of_3_rollout(
     t_net = teacher_net if teacher_net is not None else (teacher_ctl.net if teacher_ctl is not None else None)
     if use_omni and k_dag > 0 and t_net is not None and int(t_ctrl) > 0:
         dag_u_idx = b3_out.keep_units[b3_sel.is_stu_dagger]
-        mb_t = 16 if C >= 40 else (32 if C >= 20 else 64)
         t_cv, t_mv, t_pair, t_cm, t_mm, t_ss, t_dual = (
             torch.stack(buf, dim=1).index_select(0, dag_u_idx) for buf in t_stu_buf
         )
+        mb_t = resolve_relabel_micro_batch(C, M, seq_len=int(t_cv.shape[1]), is_public_ref=False)
         mu_chunks_d: list[torch.Tensor] = []
         for b0 in range(0, k_dag, mb_t):
             b1 = min(k_dag, b0 + mb_t)
@@ -3303,11 +3334,11 @@ def run_fast_best_of_3_rollout(
         act_mask_c[dag_u_idx] = am_dag
     elif branch1_is_public_ref and k_dag > 0 and ema_policy is not None and int(t_ctrl) > 0:
         dag_u_idx = b3_out.keep_units[b3_sel.is_stu_dagger]
-        mb_t = 8 if C >= 40 else (16 if C >= 20 else 32)
         f_dag = tuple(
             torch.stack([t[comp.stu_slice] for t in seq_buf[k]], dim=1).index_select(0, dag_u_idx)
             for k in _SEQ_KEYS
         )
+        mb_t = resolve_relabel_micro_batch(C, M, seq_len=int(f_dag[0].shape[1]), is_public_ref=True)
         act_chunks_d: list[torch.Tensor] = []
         for b0 in range(0, k_dag, mb_t):
             b1 = min(k_dag, b0 + mb_t)
@@ -3419,6 +3450,7 @@ __all__ = [
     "init_expanded_aux_oracle_at_handoff",
     "pack_compacted_b3_trajectory",
     "replay_shared_prehistory_then_expand",
+    "resolve_relabel_micro_batch",
     "run_fast_best_of_3_rollout",
     "scatter_b3_outcomes",
     "slice_box_geom_contiguous",

@@ -500,13 +500,20 @@ def test_exact_sign_and_dual_slot_mirror_equivariance_and_max_alarm() -> None:
         assert float((b_cc_d - b_cc_sw).abs().max()) < 1e-5
         assert b_mm_d.shape == (B, 2 * M, 2 * M, H)
 
-        # 4. Plant-wide max-alarm responsiveness on 24x10 single-zone runaway
+        # 4. Per-MV edge-weighted neighborhood alarm: responds to COUPLED runaway, ZERO leakage from disconnected CV!
         e_sparse = torch.zeros(B, C, M, d_edge)
         e_sparse[:, 0, 0, :] = torch.randn(B, d_edge)
+        e_sparse[:, 1, 0, :] = torch.randn(B, d_edge)
         a_calm = readout(h_cv, h_mv, e_sparse, a_init, cv_mask, mv_mask)
-        h_cv_runaway = h_cv.clone()
-        h_cv_runaway[:, 23, :] = h_cv_runaway[:, 23, :] + 15.0
-        a_alarm = readout(h_cv_runaway, h_mv, e_sparse, a_init, cv_mask, mv_mask)
+        # 4a. Disconnected CV 23 runaway MUST NOT leak into MV 0 (zero cross-loop broadcast!)
+        h_cv_disconn = h_cv.clone()
+        h_cv_disconn[:, 23, :] = h_cv_disconn[:, 23, :] + 15.0
+        a_disconn = readout(h_cv_disconn, h_mv, e_sparse, a_init, cv_mask, mv_mask)
+        assert float((a_disconn[:, 0] - a_calm[:, 0]).abs().max()) < 1e-6
+        # 4b. Coupled CV 1 runaway MUST trigger strong per-MV neighborhood alarm on MV 0!
+        h_cv_coupled = h_cv.clone()
+        h_cv_coupled[:, 1, :] = h_cv_coupled[:, 1, :] + 15.0
+        a_alarm = readout(h_cv_coupled, h_mv, e_sparse, a_init, cv_mask, mv_mask)
         assert float((a_alarm[:, 0] - a_calm[:, 0]).abs().max()) > 1e-4
 
         # 5. All-masked-CV edge case: exact finite output, zero NaNs
