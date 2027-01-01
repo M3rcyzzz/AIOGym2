@@ -3,10 +3,8 @@
 - monitoring.diloco_hub (live ThreadingHTTPServer 2-worker round-trip, INT8 pack/unpack <1e-2, MVUE weights,
   Outer Nesterov SGD math, PrivCritic & rel_probe FedAvg, Outer EMA, WSD LR, anomaly norm rejection,
   quorum=1 elastic detach/rejoin, atomic hub_last.pt + eval/outer_r*.pt snapshot export)
-- monitoring.eval_worker (sidecar eval.jsonl, metrics.jsonl untouched, best_eval.json + best_eval.pt, famexam milestone)
 - monitoring.local_job (thermal heartbeat >= 84 C, verified checkpoint handoff + audit line + resume flags, setup-wsl)
 - monitoring.train_status (sidecar eval.jsonl merge, --workers polling + stale fallback, strict finite JSON)
-- monitoring.mine_hard_seeds (VectorRng bit-exact parity with C.build(1, seed), causal regret ranking, JSON output)
 """
 import io
 import json
@@ -22,12 +20,9 @@ from pathlib import Path
 import pytest
 import torch
 
-from aio.sim import control as CT, core as C
 from monitoring import colab_job as cj
 from monitoring import diloco_hub as dh
-from monitoring import eval_worker as ew
 from monitoring import local_job as lj
-from monitoring import mine_hard_seeds as mh
 from monitoring import train_status as ts
 
 
@@ -412,13 +407,6 @@ def test_diloco_hub_bounded_staleness_async_damping(tmp_path):
         srv.shutdown()
 
 
-def test_eval_worker_resolve_hub_dir_before_first_round(tmp_path):
-    hub_dir = tmp_path / 'hub_run'
-    hub_dir.mkdir()
-    (hub_dir / 'hub.log').write_text('listening\n', encoding='utf-8')
-    assert ew.resolve_run_root(hub_dir) == hub_dir
-
-
 def test_diloco_hub_warmup_lr_does_not_poison_ema_norm(tmp_path):
     """Tiny warmup-LR deltas must not anchor ema_norm and lock out full-LR workers."""
     hub = dh.DiLoCoHub(
@@ -564,98 +552,7 @@ def test_diloco_wire_compression_multi_lag_int8_delta_and_periodic_full_refresh(
 
 
 # ---------------------------------------------------------------------------
-# 3. monitoring.eval_worker sidecar eval.jsonl + best_eval.json + famexam
-# ---------------------------------------------------------------------------
-
-def _write_fake_pt(path, payload=None):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(path, 'w') as zf:
-        zf.writestr('data.json', json.dumps(payload or {'ok': True}))
-
-
-def test_eval_worker_sidecar_jsonl_best_tracking_and_famexam(tmp_path):
-    run_root = tmp_path / 'sq-pure-11' / 'run'
-    (run_root / 'eval').mkdir(parents=True)
-    metrics_path = run_root / 'metrics.jsonl'
-    metrics_orig = '{"iter":10,"t_row":82.5,"hours":0.23}\n'
-    metrics_path.write_text(metrics_orig, encoding='utf-8')
-    metrics_mtime_before = metrics_path.stat().st_mtime_ns
-
-    # Verify build_score_cmd passes all upgraded zero-CU eval flags
-    cmd = ew.build_score_cmd(
-        'python', run_root / 'eval' / 'row10.pt', val_cache='/tmp/vc',
-        val_n=256, val_sizes=['24x10@64', '48x20@32'], val_raw=True, meter=True,
-    )
-    assert '--score' in cmd and '--val-cache' in cmd and '--val-sizes' in cmd
-    assert '--val-raw' in cmd and '--meter' in cmd
-
-    # Create 3 snapshots + 1 corrupt non-zip file + 1 .tmp file (both must be ignored)
-    _write_fake_pt(run_root / 'eval' / 'row10.pt', {'row': 10})
-    _write_fake_pt(run_root / 'eval' / 'row20.pt', {'row': 20})
-    _write_fake_pt(run_root / 'eval' / 'row50.pt', {'row': 50})
-    (run_root / 'eval' / 'row60.pt').write_bytes(b'not-a-zip')
-    _write_fake_pt(run_root / 'eval' / 'row70.pt.tmp', {'row': 70})
-
-    scores_by_name = {
-        'row10.pt': {'iter': 10, 'updates': 120, 'samples': 10000, 'hours': 0.25, 'val': {'pts': 49.2}, 'val_sizes': {'24x10': {'pts': 60.1}}},
-        'row20.pt': {'iter': 20, 'updates': 240, 'samples': 20000, 'hours': 0.50, 'val': {'pts': 48.7}, 'val_sizes': {'24x10': {'pts': 59.8}}},
-        'row50.pt': {'iter': 50, 'updates': 600, 'samples': 50000, 'hours': 1.25, 'val': {'pts': 51.4}, 'val_sizes': {'24x10': {'pts': 62.0}, '48x20': {'pts': 66.5}}},
-    }
-    fam_calls = []
-
-    def fake_score(snap):
-        return scores_by_name[snap.name]
-
-    def fake_famexam(snap, out_json):
-        fam_calls.append(snap.name)
-        return {'mean': 71.2, 'families': {'qtank': 75.0, 'ph': 67.4}}
-
-    res = ew.process_once(
-        run_root, eval_host='local', famexam_every=50, famexam_delta=0.5,
-        score_fn=fake_score, famexam_fn=fake_famexam,
-    )
-    assert [r['snap'] for r in res] == ['row10.pt', 'row20.pt', 'row50.pt']
-    # metrics.jsonl MUST NEVER BE TOUCHED
-    assert metrics_path.read_text(encoding='utf-8') == metrics_orig
-    assert metrics_path.stat().st_mtime_ns == metrics_mtime_before
-
-    # Sidecar eval.jsonl has 3 lines with strict JSON
-    eval_lines = [json.loads(x) for x in (run_root / 'eval.jsonl').read_text().splitlines()]
-    assert len(eval_lines) == 3
-    assert [x['pts'] for x in eval_lines] == [49.2, 48.7, 51.4]
-
-    # best_eval.json and best_eval.pt track row50.pt (51.4 > 49.2 > 48.7)
-    best_doc = json.loads((run_root / 'best_eval.json').read_text())
-    assert best_doc['snap'] == 'row50.pt' and best_doc['pts'] == 51.4
-    assert best_doc['famexam']['mean'] == 71.2
-    assert (run_root / 'eval' / 'best_eval.pt').read_bytes() == (run_root / 'eval' / 'row50.pt').read_bytes()
-    # famexam triggered on row10 (first best) and row50 (every 50 + +2.2 pts), NOT row20
-    assert fam_calls == ['row10.pt', 'row50.pt']
-
-    # Second pass processes zero duplicate snapshots
-    res2 = ew.process_once(run_root, eval_host='local', score_fn=fake_score, famexam_fn=fake_famexam)
-    assert res2 == []
-
-
-def test_eval_worker_latest_only_skips_backlog(tmp_path):
-    run_root = tmp_path / 'hub_run'
-    (run_root / 'eval').mkdir(parents=True)
-    for r in (1, 2, 10):
-        _write_fake_pt(run_root / 'eval' / f'outer_r{r}.pt', {'round': r})
-    seen = []
-
-    def fake_score(snap):
-        seen.append(snap.name)
-        return {'iter': 10, 'updates': 300, 'samples': 500000, 'hours': 0.5, 'val': {'pts': 50.1}}
-
-    res = ew.process_once(run_root, eval_host='local', latest_only=True, famexam_every=0, famexam_delta=0, score_fn=fake_score)
-    assert seen == ['outer_r10.pt']
-    assert len(res) == 1 and res[0]['snap'] == 'outer_r10.pt'
-
-
-# ---------------------------------------------------------------------------
-# 4. monitoring.local_job handoff, thermal heartbeat, setup-wsl
+# 3. monitoring.local_job handoff, thermal heartbeat, setup-wsl
 # ---------------------------------------------------------------------------
 
 def test_local_job_heartbeat_thermal_warning_and_setup_wsl_safety():
@@ -811,78 +708,8 @@ def test_poll_worker_uses_utf8_replace_for_wsl_stderr(monkeypatch):
     assert seen.get('errors') == 'replace'
 
 
-# ---------------------------------------------------------------------------
-# 6. monitoring.mine_hard_seeds VectorRng parity + regret mining
-# ---------------------------------------------------------------------------
-
-def test_mine_hard_seeds_vector_rng_parity_and_regret_ranking(tmp_path):
-    seeds = [10_000_000, 10_000_007, 10_000_042]
-    batched = mh.build_from_seeds(seeds, device='cpu', gen_device='cpu', dims='12x5', teacher=False)
-    for idx, s in enumerate(seeds):
-        single = C.build(1, s, device='cpu', gen_device='cpu', dims='12x5', teacher=False)
-        assert torch.equal(batched.P[idx:idx + 1], single.P)
-        assert torch.equal(batched.T[idx:idx + 1], single.T)
-        assert torch.equal(batched.seg_k[idx:idx + 1], single.seg_k)
-
-    # Verify exact causal regret formula: (model - teacher) / max(hold - teacher, 100.0)
-    top_seeds, details, stats = mh.rank_regret(
-        [100, 101, 102, 103],
-        model_scores=[500.0, 400.0, 250.0, 300.0],
-        teacher_scores=[100.0, 100.0, 100.0, 200.0],
-        hold_scores=[500.0, 300.0, 150.0, 220.0],   # 102 & 103 hit min_denom=100 floor!
-        top_frac=0.5,
-        min_denom=100.0,
-    )
-    # Regrets: 100 -> 400/400=1.0, 101 -> 300/200=1.5, 102 -> 150/100=1.5, 103 -> 100/100=1.0
-    assert top_seeds == [101, 102]
-    assert details[0]['regret'] == 1.5 and stats['max_regret_top'] == 1.5
-
-    # End-to-end fast mining rollout writing JSON (default batch mode + plant mode)
-    out_batch = tmp_path / 'hard_batch.json'
-    payload_b = mh.mine_hard_seeds(
-        None, out_batch, n=8, batch=2, start_seed=10_000_000,
-        top_frac=0.25, dims='12x5', device='cpu', steps=12, mode='batch', ctl=CT.PI(),
-    )
-    saved_b = json.loads(out_batch.read_text(encoding='utf-8'))
-    assert saved_b == payload_b
-    assert saved_b['meta']['mode'] == 'batch' and saved_b['meta']['n_batches'] == 4
-    assert len(saved_b['seeds']) == 1 and saved_b['seeds'][0] in range(10_000_000, 10_000_004)
-
-    out_plant = tmp_path / 'hard_plant.json'
-    payload_p = mh.mine_hard_seeds(
-        None, out_plant, n=4, batch=2, start_seed=10_000_000,
-        top_frac=0.25, dims='12x5', device='cpu', steps=12, mode='plant', ctl=CT.PI(),
-    )
-    saved_p = json.loads(out_plant.read_text(encoding='utf-8'))
-    assert saved_p == payload_p and saved_p['meta']['mode'] == 'plant'
-    assert len(saved_p['seeds']) == 1 and saved_p['seeds'][0] in range(10_000_000, 10_000_004)
-
-
-def test_guomao_quiet_hours_enforced_in_eval_worker_and_local_job(tmp_path):
-    """guomao enforces 00:00-10:30 CST quiet hours in both eval_worker routing and local_job defaults."""
-    from datetime import datetime, timedelta, timezone
-    cst = timezone(timedelta(hours=8))
-    night = datetime(2026, 11, 29, 1, 15, tzinfo=cst).timestamp()
-    day = datetime(2026, 11, 29, 11, 0, tzinfo=cst).timestamp()
-
-    assert ew.in_quiet_hours('00:00-10:30', 'Asia/Shanghai', now=night) is True
-    assert ew.in_quiet_hours('00:00-10:30', 'Asia/Shanghai', now=day) is False
-    # During quiet hours guomao routes to baolong (or custom fallback); baolong runs 24x7
-    assert ew.pick_eval_host('guomao', now=night) == 'baolong'
-    assert ew.pick_eval_host('guomao-wsl', fallback_host='local', now=night) == 'local'
-    assert ew.pick_eval_host('guomao', now=day) == 'guomao'
-    assert ew.pick_eval_host('baolong', now=night) == 'baolong'
-
-    # evaluate_snapshot records the effective rerouted eval_host during quiet hours
-    run_root = tmp_path / 'qtest' / 'run'
-    _write_fake_pt(run_root / 'eval' / 'row10.pt', {'row': 10})
-    entries = ew.process_once(
-        run_root, eval_host='guomao', quiet_now=night, famexam_every=0, famexam_delta=0,
-        score_fn=lambda p: {'iter': 10, 'val': {'pts': 50.0}},
-    )
-    assert len(entries) == 1 and entries[0]['eval_host'] == 'baolong'
-
-    # local_job recommends & defaults --quiet-hours 00:00-10:30 for guomao, None for baolong
+def test_guomao_quiet_hours_enforced_in_local_job():
+    """guomao enforces 00:00-10:30 CST quiet hours in local_job defaults."""
     ep_g = lj.parse_endpoint('local:guomao:sq-11')
     ep_b = lj.parse_endpoint('local:baolong:sq-11')
     flags_g = lj.recommend_resume_flags(ep_g, {'updates': 4000, 'lr': 6e-5})

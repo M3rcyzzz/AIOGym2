@@ -132,10 +132,24 @@ from torch import nn
 
 from aio.interface import NCV, NMV, CF, MF, DV as DRIVEN, shape as shape_of, rows as rows_of
 from aio.actor import Actor, ExpertHead, History, STATE as BASE, TOKEN, MEMORY, pool, symlog, symexp, unpack, state_size as base_size  # noqa: F401
-from aio.sim import model as MD
-from aio.sim.model import NLAB, KNOTS
-from aio import formula as FM
 from aio import reader as RD
+
+LAB_LAGS = (1, 2, 4, 8, 16, 32, 64, 128, 240)
+NLAB = len(LAB_LAGS)
+KNOTS = {NLAB: LAB_LAGS, 16: (1, 2, 3, 4, 6, 8, 11, 16, 23, 32, 45, 64, 90, 128, 181, 240)}
+LU_MAX = 64
+S_CLIP = 12.
+
+
+def spd_solve(H, G):
+    """Solve H X = G for batched SPD matrices H (m, k, k), returning 0 where singular."""
+    if H.shape[-1] <= LU_MAX:
+        return torch.linalg.solve_ex(H, G)[0].nan_to_num(0., 0., 0.)
+    L, info = torch.linalg.cholesky_ex(H)
+    X = torch.cholesky_solve(G, L)
+    for i in map(tuple, info.nonzero().tolist()):
+        X[i] = torch.linalg.solve_ex(H[i], G[i])[0]
+    return X.nan_to_num(0., 0., 0.)
 
 
 def SQ_ctx(ncv, nmv, w, asked=None):
@@ -361,7 +375,7 @@ class Stats(nn.Module):
         corr = (c/torch.sqrt(d[:, None, :]*E[:, :, None]+1e-12)).reshape(b, NCV, NMV, NF)
         lam = (1e-3*d.mean(-1)+1e-10).double()[:, None, None]
         R64, c64 = R.double(), c.double()
-        solve = MD.spd_solve                                      # R + lam I is positive definite; the blocks of NF by LU, 48x20's 120 moves together by Cholesky
+        solve = spd_solve                                         # R + lam I is positive definite; the blocks of NF by LU, 48x20's 120 moves together by Cholesky
         joint = solve(R64+lam*torch.eye(NX, dtype=torch.float64, device=R.device), c64.transpose(1, 2)).transpose(1, 2).reshape(b, NCV, NMV, NF)
         Rb = R64.reshape(b, NMV, NF, NMV, NF).diagonal(dim1=1, dim2=3).permute(0, 3, 1, 2)       # (b,NMV,NF,NF): each MV's own block
         alone = solve(Rb+lam[..., None]*torch.eye(NF, dtype=torch.float64, device=R.device), c64.reshape(b, NCV, NMV, NF).permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
@@ -381,7 +395,7 @@ class Stats(nn.Module):
         moves in the same system, and a third result is the weights on them, tz (b,NCV,NDV,NF)."""
         (b, NCV, NX), f = c.shape, torch.float64
         NMV, nx = NX//NF, NX
-        solve = MD.spd_solve                                      # (the moves' sums with the disturbances' are 132 unknowns at 48x20: by Cholesky, as above)
+        solve = spd_solve                                         # (the moves' sums with the disturbances' are 132 unknowns at 48x20: by Cholesky, as above)
         lam = (1e-3*R.diagonal(dim1=1, dim2=2).mean(-1)+1e-10).to(f)[:, None, None]
         lam2 = (1e-3*Q.diagonal(dim1=2, dim2=3).mean(-1)+1e-10).to(f)[:, :, None, None]
         P64, c64 = P.to(f), c.to(f)
@@ -543,7 +557,7 @@ def taught(net, x, what):
     """The responses ('S': (..., knots)) or E ('E': (..., NLAB)), asinh values, as the read-out of `net` (an AIO) is taught
     them: as they are, or (a network with `diff`) as the changes from lag to lag. Both sides of the read-out's loss go
     through it: read and label."""
-    return steps_of(x, FM.S_CLIP if what == 'S' else E_CLIP) if what in net.pairs.diff else x
+    return steps_of(x, S_CLIP if what == 'S' else E_CLIP) if what in net.pairs.diff else x
 
 
 class PairNet(nn.Module):
@@ -623,7 +637,9 @@ class PairNet(nn.Module):
             self.register_load_state_dict_post_hook(_grown_stat)
         self.law, self.read_law, self.read_given = law, None, None
         self.worked, self.solve, self.given = law and (formula or given), law and (solve or given), given
-        self.fm = FM.Formula(KNOTS[knots]) if self.worked or self.solve else None      # no weights
+        if self.worked or self.solve:
+            raise NotImplementedError('Legacy H4 aio.formula has been removed')
+        self.fm = None
         self.size = self.size_of()                                # of its state, at the default size
         if law:
             assert stats or formula or reader, 'the law reads the filtered moves of the running sums'
@@ -684,7 +700,7 @@ class PairNet(nn.Module):
     def size_of(self, ncv=NCV, nmv=NMV):
         """Length of its state for packets of ncv rows and nmv MVs."""
         s = sizes(ncv, nmv)
-        return s[7]+(self.reader.size_of(ncv, nmv) if self.reader is not None else s[2] if self.stats is None else self.stats.size_of(ncv, nmv))+(FM.SMEM if self.fm is not None else 0)
+        return s[7]+(self.reader.size_of(ncv, nmv) if self.reader is not None else s[2] if self.stats is None else self.stats.size_of(ncv, nmv))
 
     def forward(self, obs, previous, ce, me, state, code=None, feats=None):
         """obs (b,T,SIZE) packets, previous (b,T,NMV) the last actions, ce (b,T,NCV,TOKEN) and me (b,T,NMV,TOKEN)
@@ -752,7 +768,7 @@ class PairNet(nn.Module):
         o2, h2 = self.gru2(torch.cat((o1, rmean[bi, ci], cmean[bi, mi]), -1), h[None, :, P:].contiguous())
         est = self.read(o2)                                                  # (A,T,NK)
         if 'S' in self.diff:                                      # read as the change from knot to knot: the responses by adding them up
-            est = values_of(est, FM.S_CLIP).to(est.dtype)
+            est = values_of(est, S_CLIP).to(est.dtype)
         lab = est.new_zeros(b, NCV, NMV, T, NK).index_put((bi, ci, mi), est*on).permute(0, 3, 1, 2, 4)
         if code is not None:
             w = code[1].to(est.dtype)[bi][:, None, None]
@@ -793,7 +809,7 @@ class PairNet(nn.Module):
                 mem, hf = self.fm.memory(obs, hf)
                 hf = hf.to(state.dtype)
             if work:                                              # the responses as numbers (bands per full travel), of the episodes worked out
-                Sd = torch.sinh(est.float().clamp(-FM.S_CLIP, FM.S_CLIP))*on
+                Sd = torch.sinh(est.float().clamp(-S_CLIP, S_CLIP))*on
                 Sd = Sd.new_zeros(b, NCV, NMV, T, NK).index_put((bi, ci, mi), Sd).permute(0, 3, 1, 2, 4)      # (b,T,NCV,NMV,NK)
                 of = (lambda x: x) if sel is None else (lambda x: None if x is None else x[sel])              # noqa: E731
                 back = (lambda x: x) if sel is None else (lambda x: x.new_zeros((b,)+x.shape[1:]).index_copy(0, sel, x))   # noqa: E731
@@ -949,216 +965,6 @@ class Critic(nn.Module):
 
 
 PRIV_CV, PRIV_MV, PRIV_EDGE, PRIV_G = 25, 10, 4, 2
-_PRIV_P_KEYS = ('K', 'dead', 'p1r', 'c0r', 'c1r', 'c0i', 'c1i')
-_PRIV_T_KEYS = ('cvw', 'ulo', 'uhi')
-_PRIV_C_KEYS = ('bandf', 'rowm', 'prc', 'trk', 'zon', 'mvm', 'integ', 'rst', 'tint', 'lam', 'vc', 'slew', 'link', 'jload', 'uref', 'kap', 'warp')
-_PRIV_ST_KEYS = ('yt', 'v', 'fl', 'l1', 'l2', 'sr', 'si', 'buf', 'target', 'u', 'ua', 'xv', 'prev_u', 'd', 'fail', 'thist', 'alo', 'ahi', 'lo', 'hi', 'rhist')
-_PRIV_COMPILE = None
-_PRIV_COMPILE_CPU = False
-_PRIV_COMPILED_PROG = None
-_PRIV_COMPILED_CTX = None
-
-
-def _priv_features_from_prog(k_t, NCV, NMV, lay_p, tlay_t, P_flat, T_flat, seg_k, ramp, ar, c_vals, st_vals, st_od):
-    n = ar.shape[0]
-    seg = (seg_k <= k_t).sum(1)-1
-    P1 = P_flat[ar, seg]
-    w_r = ((k_t+1-seg_k[ar, seg])/ramp[ar, seg].clamp_min(1.)).clamp(0., 1.)[:, None]
-    P0 = P_flat[ar, (seg-1).clamp_min(0)]
-    Pf = P0+w_r*(P1-P0)
-    P_vals = tuple(Pf[:, a0:b0].reshape(n, *sh) for a0, b0, sh in lay_p)
-    Tf = T_flat[ar, seg]
-    t_vals = tuple(Tf[:, a0:b0].reshape(n, *sh) for a0, b0, sh in tlay_t)
-    return _priv_features_math_od(NCV, NMV, P_vals, t_vals, c_vals, st_vals, st_od, None)
-
-
-def _priv_features_math_od(NCV, NMV, P_vals, t_vals, c_vals, st_vals, st_od, phi):
-    from aio.sim import prior as PR
-    from aio.sim.prior import DMAX
-    P_K, P_dead, P_p1r, P_c0r, P_c1r, P_c0i, P_c1i = P_vals
-    t_cvw, t_ulo, t_uhi = t_vals
-    (c_bandf, c_rowm, c_prc, c_trk, c_zon, c_mvm, c_integ, c_rst, c_tint, c_lam, c_vc, c_slew, c_link,
-     c_jload, c_uref, c_kap, c_warp) = c_vals
-    (st_yt, st_v, st_fl, st_l1, st_l2, st_sr, st_si, st_buf, st_target, st_u, st_ua, st_xv, st_prev_u,
-     st_d, st_fail, st_thist, st_alo, st_ahi, st_lo, st_hi, st_rhist) = st_vals
-    n, dev = st_yt.shape[0], st_yt.device
-    if phi is None:
-        ND = st_d.shape[1]//2
-        load = torch.gather(torch.cat((st_xv, (st_d[:, :ND]+1)/2), 1), 1, c_jload[:, None])[:, 0].clamp(0., 1.)
-        w_phi = ((load+.25)/(c_uref+.25))**c_kap
-        phi = torch.where(c_warp > 0, w_phi, torch.ones_like(w_phi)).clamp(.4, 2.5)
-    phi_det = phi.detach()
-    K_abs = P_K[:, :, :NMV].abs()
-    can = ((c_mvm > 0) & PR.in_service(t_ulo, t_uhi))[:, None, :] & (K_abs > 0) & (K_abs >= .05*K_abs.amax(-1, keepdim=True))
-    d_ref = (P_dead[:, :, :NMV]/phi_det[:, None, None]).round().clamp(0, DMAX)
-    d_ref = torch.where(can, d_ref, torch.full_like(d_ref, DMAX)).amin(-1)
-    d_ref = torch.where(c_prc > 0, d_ref, torch.zeros_like(d_ref)).long()[:, None, :]
-    ref = torch.gather(st_thist, 1, d_ref)[:, 0]
-    alo = torch.gather(st_alo, 1, d_ref)[:, 0]
-    ahi = torch.gather(st_ahi, 1, d_ref)[:, 0]
-    zlo = torch.gather(st_lo, 1, d_ref)[:, 0]
-    zhi = torch.gather(st_hi, 1, d_ref)[:, 0]
-    rref = torch.gather(st_rhist, 1, d_ref)[:, 0]
-
-    band = c_bandf.float().clamp_min(1e-6)
-    rowm, prc, trk, zon = c_rowm.float(), c_prc.float(), c_trk.float(), c_zon.float()
-    mvm = c_mvm.float()
-    ig = (c_integ > 0).float()
-    rst = (c_rst > 0).float()
-    yt, v, fl = st_yt.float(), st_v.float(), st_fl.float()
-    err_b = (yt-ref.float())/band
-    ex_trk = torch.maximum(alo.float()-1.-err_b, err_b-ahi.float()-1.)*trk
-    ex_zon = (torch.maximum(zlo.float()-yt, yt-zhi.float())/band-ahi.float())*zon
-    tint = c_tint.float().clamp_min(1e-6)
-    lev_rate = (fl+c_lam.float()*(v-c_vc.float()))/tint/band*ig
-    K_mv = P_K[:, :, :NMV].float()/band[:, :, None]*prc[:, :, None]*mvm[:, None, :]
-    e = phi[:, None, None]
-    dd = (P_dead[:, :, :NMV]/e).round().clamp(0, DMAX).long()
-    dd_f = dd.float()
-    tau_p = (-1./(P_p1r[:, :, :NMV].float()*e.float()).clamp_max(-1e-3)).clamp(0., 256.)
-    cr = torch.stack((P_c0r[:, :, :NMV], P_c1r[:, :, :NMV]), -1).float()
-    ci = torch.stack((P_c0i[:, :, :NMV], P_c1i[:, :, :NMV]), -1).float()
-    mode_mv = (cr*st_sr[:, :, :NMV].float()-ci*st_si[:, :, :NMV].float()).sum(-1)
-    buf_mv = st_buf[:, :, :NMV].float()
-    buf_now = buf_mv[:, 0]
-    s_idx = torch.arange(buf_mv.shape[1], device=dev)[None, None, None, :]
-    dd_e = dd[..., None]
-    b_exp = buf_mv.transpose(1, 2)[:, None, :, :]
-    buf_exit = torch.gather(b_exp.expand(n, NCV, NMV, -1), 3, dd_e)[..., 0]
-    m_next16 = (s_idx >= (dd_e-16).clamp_min(0)) & (s_idx < dd_e)
-    cnt_n16 = m_next16.float().sum(-1)
-    buf_n16 = torch.where(cnt_n16 > 0, (b_exp*m_next16.float()).sum(-1)/cnt_n16.clamp_min(1.), buf_now[:, None, :])
-    m_pipe = s_idx < dd_e
-    cnt_pipe = m_pipe.float().sum(-1)
-    buf_pipe = torch.where(cnt_pipe > 0, (b_exp*m_pipe.float()).sum(-1)/cnt_pipe.clamp_min(1.), buf_now[:, None, :])
-    m_new16 = s_idx < dd_e.clamp_max(16)
-    cnt_new16 = m_new16.float().sum(-1)
-    buf_new16 = torch.where(cnt_new16 > 0, (b_exp*m_new16.float()).sum(-1)/cnt_new16.clamp_min(1.), buf_now[:, None, :])
-    pend_exit = (K_mv*(buf_exit-mode_mv)).sum(-1)
-    pend_n16 = (K_mv*(buf_n16-mode_mv)).sum(-1)
-    pend_pipe = (K_mv*(buf_pipe-mode_mv)).sum(-1)
-    pend_new16 = (K_mv*(buf_new16-mode_mv)).sum(-1)
-    pend_inf = (K_mv*(buf_now[:, None, :]-mode_mv)).sum(-1)
-    err_inf = (err_b+pend_inf)*(1.-ig)*trk
-    lev_pipe_drift = ((K_mv*((b_exp-mode_mv[..., None])*m_pipe.float()).sum(-1)).sum(-1)/tint)*ig
-    lev_inf_rate = (lev_rate+pend_inf/tint)*ig
-    dist_eff = ((P_K[:, :, NMV:].float()*st_d[:, None, :].float()).sum(-1)+st_od.float())/band*prc
-    act_pair = (K_mv.abs() > 1e-4).float()
-    max_dd_row = (dd_f*act_pair).amax(-1)/64.
-    max_tau_row = (tau_p*act_pair).amax(-1)/64.
-    cv_feat = torch.stack((
-        symlog(err_b*trk),
-        symlog((yt-st_target.float())/band*trk),
-        symlog((yt-rref.float())/band*rst),
-        symlog(ex_trk.clamp_min(-2.)),
-        symlog(ex_zon.clamp(-5., 50.)),
-        symlog((v-c_vc.float())/band*prc),
-        symlog(lev_rate),
-        symlog(fl/band*prc),
-        symlog((st_l1.float()-fl)/band*prc),
-        symlog((st_l2.float()-fl)/band*prc),
-        symlog(pend_exit),
-        symlog(pend_n16),
-        symlog(pend_pipe),
-        symlog(pend_new16),
-        symlog(pend_inf),
-        symlog(err_inf),
-        symlog(lev_pipe_drift),
-        symlog(lev_inf_rate),
-        symlog(dist_eff),
-        max_dd_row,
-        max_tau_row,
-        trk,
-        zon,
-        ig,
-        symlog(t_cvw.float()*trk),
-    ), -1)*rowm[..., None]
-    span = (t_uhi-t_ulo).float().clamp_min(1e-6)
-    slew = c_slew.float().clamp_min(1e-6)
-    u, ua, xv = st_u.float(), st_ua.float(), st_xv.float()
-    buf_4 = buf_mv[:, :4].mean(1)
-    buf_16 = buf_mv[:, 4:16].mean(1)
-    mv_feat = torch.stack((
-        2*(u-t_ulo.float())/span-1.,
-        2*(ua-t_ulo.float())/span-1.,
-        2*(xv-t_ulo.float())/span-1.,
-        ((u-st_prev_u.float())/slew).clamp(-2., 2.),
-        ((u-t_ulo.float())/slew).clamp(-5., 50.)/10.,
-        ((t_uhi.float()-u)/slew).clamp(-5., 50.)/10.,
-        (slew/span).clamp(0., 2.),
-        symlog((buf_now-buf_4)*5.),
-        symlog((buf_4-buf_16)*5.),
-        mvm,
-    ), -1)*mvm[..., None]
-    edge = torch.stack((
-        symlog(K_mv),
-        c_link[:, :, :NMV].float(),
-        dd_f/64.,
-        tau_p/64.,
-    ), -1)*rowm[:, :, None, None]*mvm[:, None, :, None]
-    g = torch.stack(((trk+zon).sum(-1)/float(max(NCV, 1)), st_fail.float()), -1)
-    return cv_feat, mv_feat, edge, rowm, mvm, g
-
-
-def enable_priv_compile(enabled=True, dynamic=False, cpu=False, backend='inductor'):
-    """Enable/disable `torch.compile` fusion for `priv_features()`."""
-    global _PRIV_COMPILE, _PRIV_COMPILE_CPU, _PRIV_COMPILED_PROG, _PRIV_COMPILED_CTX
-    _PRIV_COMPILE = bool(enabled)
-    _PRIV_COMPILE_CPU = bool(cpu)
-    if _PRIV_COMPILE:
-        torch._dynamo.config.cache_size_limit = max(getattr(torch._dynamo.config, 'cache_size_limit', 8), 64)
-        _PRIV_COMPILED_PROG = torch.compile(_priv_features_from_prog, dynamic=dynamic, backend=backend)
-        _PRIV_COMPILED_CTX = torch.compile(_priv_features_math_od, dynamic=dynamic, backend=backend)
-    else:
-        _PRIV_COMPILED_PROG = None
-        _PRIV_COMPILED_CTX = None
-    return _PRIV_COMPILE
-
-
-def priv_features(prog, st, k, *, P=None, t=None, phi=None):
-    """Differentiable privileged simulator state features at decision k (training-only Critic; never deployed).
-    Preserves exact autograd paths through true noiseless yt, v, fl, l1, l2, sr, si, dead-time-indexed delay
-    pipeline buf[0..dd], Smith-predictor ultimate error err_inf, integrating-level in-flight pipe drift, and
-    valve states u, ua, xv so moves made inside long dead times (dd up to 60) near the window boundary get
-    exact, aligned gradients with zero leak to expired slots s >= dd.
-    Optional `P, t, phi` reuse already-computed segment parameters/task/time-scale from the simulator step.
-    -> (cv_feat (n,NCV,PRIV_CV), mv_feat (n,NMV,PRIV_MV), edge (n,NCV,NMV,PRIV_EDGE), cm (n,NCV), mm (n,NMV), g (n,PRIV_G))."""
-    from aio.sim import core as C
-    from aio.sim.prior import HORIZON
-    global _PRIV_COMPILED_PROG, _PRIV_COMPILED_CTX
-    NCV, NMV = prog.ncv, prog.nmv
-    c = prog.c
-    k_cl = min(int(k), HORIZON-1)
-    use_c = (_PRIV_COMPILE if _PRIV_COMPILE is not None else C.is_sim_compiled())
-    allow_cpu = _PRIV_COMPILE_CPU or (bool(getattr(C, '_SIM_COMPILE_CPU', False)) if _PRIV_COMPILE is None else False)
-    if use_c and (prog.P.device.type == 'cuda' or allow_cpu):
-        if _PRIV_COMPILED_PROG is None:
-            kw = getattr(C, '_SIM_COMPILE_KW', None) or dict(dynamic=False, backend='inductor')
-            torch._dynamo.config.cache_size_limit = max(getattr(torch._dynamo.config, 'cache_size_limit', 8), 64)
-            _PRIV_COMPILED_PROG = torch.compile(_priv_features_from_prog, **kw)
-            _PRIV_COMPILED_CTX = torch.compile(_priv_features_math_od, **kw)
-        c_vals = tuple(c[q] for q in _PRIV_C_KEYS)
-        st_vals = tuple(st[q] for q in _PRIV_ST_KEYS)
-        if P is None and t is None and phi is None:
-            lay_p = tuple(prog.lay[q] for q in _PRIV_P_KEYS)
-            tlay_t = tuple(prog.tlay[q] for q in _PRIV_T_KEYS)
-            return _PRIV_COMPILED_PROG(prog._k_tensor(k_cl), NCV, NMV, lay_p, tlay_t, prog.P, prog.T, prog.seg_k, prog.ramp, prog.ar, c_vals, st_vals, st['od'])
-        if P is None or t is None:
-            seg = prog.seg_at(k_cl)
-            P = prog.params(seg, k_cl) if P is None else P
-            t = prog.task(seg) if t is None else t
-        P_vals = tuple(P[q] for q in _PRIV_P_KEYS)
-        t_vals = tuple(t[q] for q in _PRIV_T_KEYS)
-        return _PRIV_COMPILED_CTX(NCV, NMV, P_vals, t_vals, c_vals, st_vals, st['od'], phi)
-    if P is None or t is None:
-        seg = prog.seg_at(k_cl)
-        P = prog.params(seg, k_cl) if P is None else P
-        t = prog.task(seg) if t is None else t
-    P_vals = tuple(P[q] for q in _PRIV_P_KEYS)
-    t_vals = tuple(t[q] for q in _PRIV_T_KEYS)
-    c_vals = tuple(c[q] for q in _PRIV_C_KEYS)
-    st_vals = tuple(st[q] for q in _PRIV_ST_KEYS)
-    return _priv_features_math_od(NCV, NMV, P_vals, t_vals, c_vals, st_vals, st['od'], phi)
 
 
 class _PrivBlock(nn.Module):
@@ -1230,144 +1036,12 @@ class PrivCritic(nn.Module):
         feat = self.head_norm(torch.cat((cv_mean, cv_max, mv_mean, g_f), -1))
         return torch.cat([hd(feat) for hd in self.heads], -1).reshape(*lead, len(self.heads))
 
-    def eval_state(self, prog, st, k, *, P=None, t=None):
-        """Differentiable V(st_k) -> (n, heads) symlog values, and detached feature tuple for `fit_critic`."""
-        feats = priv_features(prog, st, k, P=P, t=t)
-        return self(*feats), tuple(x.detach() for x in feats)
-
 
 def probing(second):
     """Logit of "this unit has not been disturbed yet: move its valves to see how it answers", from the second
     output of the actor's head (`steps`). A network trained without --probe never has it above 0 by training;
     it is read only where `net.probe` is set."""
     return second-2.
-
-
-def law_code(prog, st, k, s, view=None):
-    """The teacher's E, K and V at decision k (aio.law) as the network's readouts are: (n, NCV, NLAB) asinh(E)
-    of the tracked rows (the first NMV row slots; 0 on the others), (n, NCV, NMV, NLAB) asinh(K/K_UNIT) in the
-    direct-acting frame (s (n, NMV): the frame's signs), (n, NMV) log(V/V_UNIT); then the law's move (n, NMV)
-    in slew limits as it comes out of them, and held to the limits (aio.law.held: what is imitated), both in
-    that frame."""
-    from aio import law as L
-    m, E, K, V = L.move(prog, st, k, view)
-    n, nmv = E.shape[0], E.shape[2]
-    NCV, NMV = prog.ncv, prog.nmv                                 # the program's size
-    K = K.float()*s[:, :, None, None]
-    Ec, Kc = E.new_zeros(n, NCV, NLAB, dtype=torch.float32), E.new_zeros(n, NCV, NMV, NLAB, dtype=torch.float32)
-    Ec[:, :nmv] = torch.asinh(E.float().transpose(1, 2))
-    Kc[:, :nmv] = torch.asinh(K.permute(0, 3, 1, 2)/K_UNIT)
-    return Ec, Kc, torch.log(V.float()/V_UNIT), m.float()*s, L.held(prog, st, k, m).float()*s
-
-
-def unseen_code(prog, st, k):
-    """What the instruments do not show of the tracked rows at decision k, as the read-out `unseen` gives it:
-    (n, NCV, UNSEEN), 0 on the other row slots. Before the output curve and weighted as E is (weighted bands):
-    [0] the row's true value less its reading (noise, the sensor's lag, an analyzer's last sample, a reading that
-        is not there), in GAP_UNIT;
-    [1] the rate the row goes on at with nothing of the moves made still to come, a decision: a level's net inflow
-        and leak (what its level does next: aio.sim.core.step), 0 of a row that does not integrate, in RATE_UNIT.
-    Which rows integrate is known here alone, where the labels are made; nothing in the packets says it."""
-    from aio.sim import prior as PR
-    c, nmv = prog.c, prog.wy.shape[2]
-    f = lambda x: x[:, :nmv]                                      # noqa: E731
-    wy, lev = prog.wy[prog.ar, prog.teacher_seg(k)], f(c['integ']) > 0
-    read = PR.hinv(f(st['y']).clamp(-1., 2.), f(prog.params(prog.seg_at(k), k)['wa']))[0]
-    rate = (f(st['fl'])+f(c['lam'])*(f(st['v'])-f(c['vc'])))/f(c['tint'])
-    out = wy.new_zeros(wy.shape[0], prog.ncv, UNSEEN, dtype=torch.float32)
-    out[:, :nmv, 0] = ((torch.where(lev, f(st['v']), f(st['fl']))-read)*wy).float()/GAP_UNIT
-    out[:, :nmv, 1] = (torch.where(lev, rate, torch.zeros_like(rate))*wy).float()/RATE_UNIT
-    return out.nan_to_num(0., 0., 0.)
-
-
-class Policy:
-    """The network as a controller of aio.sim.control. known: it is told the true responses instead of reading
-    them from the history (how well it controls a plant it knows; never how it runs); a network with the law
-    is then told the teacher's E, K and V as well (a `given` network the responses alone: it works the rest out).
-    A network trained with
-    --probe (net.probe > 0) adds noise of that spread before the tanh to its moves while it says the unit has
-    not been disturbed yet (`probing`): its own plant test, before the first event, where nothing is scored.
-    The noise is drawn from the program's seed: the same rollout every time. Without it, deterministic.
-    stay: its memory is kept from one program to the next on the same plants (`resume`: a rollout that takes the
-    plant over in the state the one before ended in; aio.sim.core.Program, `after`); `restart` clears the
-    episodes that start again.
-    read: the error of the responses it reads against the true ones is summed (`readout`: id_own, id_cross, as the
-    trainer's rows; the same over the decisions within NEAR of the last event that changed something and over
-    the quiet ones after, `_near` and `_quiet`: in a quiet closed loop the sums that forget lose the plant). shadow S: for the last S decisions of a program a second memory is run beside its own, from
-    zero, on the same packets and moves; `forgetful` is this network with that memory: what it would be had it
-    forgotten everything older than S decisions (the control for what the longer memory is worth).
-    A network of a run with --unpaired (net.unpaired > 0) gets the packets with nothing published about the pairing
-    (which row an MV is published with, which way it acts on it; aio.frame.canonical) and works in the plant's own frame;
-    paired=True: with both published all the same (the control for what they are worth to it)."""
-
-    def __init__(self, net, known=False, stay=False, read=False, shadow=0, paired=None):
-        self.net, self.known, self.probe = net, known, float(getattr(net, 'probe', 0.))
-        # a network of a run with --unpaired runs with nothing published about the pairing (aio.frame.canonical); paired=True: told all the same
-        self.unpaired = blind_main(net) if paired is None else not paired
-        self.stay, self.read, self.shadow, self.h, self.hb = stay, read, shadow, None, None
-
-    def reset(self, prog, keep=False):
-        if not (keep and self.stay and self.h is not None):
-            self.h = torch.zeros(1, prog.n, state_size(prog.ncv, prog.nmv), device=prog.device)
-            self.prev = torch.zeros(prog.n, prog.nmv, device=prog.device)
-        self.g = torch.Generator(device=prog.device).manual_seed(int(getattr(prog, 'seed', 0)))
-        err_dt = torch.float32 if prog.device.type == 'mps' else torch.float64
-        self.err = torch.zeros(2, 2, 2, dtype=err_dt, device=prog.device)   # near an event / quiet, published pairs / the others, sum / count
-
-    def resume(self, prog):
-        """The next window on the same plants (aio.sim.control.rollout, `st`): with `stay` the memory goes on."""
-        self.reset(prog, keep=True)
-
-    def restart(self, again):
-        """again (n,): the episodes whose units start again at rest; their memory starts again too."""
-        keep = (~again).float()
-        self.h, self.prev = self.h*keep[None, :, None], self.prev*keep[:, None]
-        if self.hb is not None:
-            self.hb = self.hb*keep[None, :, None]
-
-    def forgetful(self):
-        """This network with the shadow memory and the same last moves, as a controller that keeps them."""
-        other = Policy(self.net, self.known, stay=True)
-        other.h, other.prev = self.hb.clone(), self.prev.clone()
-        return other
-
-    def readout(self):
-        """Mean squared error of the responses read over the rollout: published pairs, the others; then both within
-        NEAR decisions of the last event and in the quiet after (None where there were no such decisions)."""
-        e, a = self.err, self.err.sum(0)
-        out = dict(id_own=float(a[0, 0]/a[0, 1].clamp_min(1.)), id_cross=float(a[1, 0]/a[1, 1].clamp_min(1.)))
-        for i, when in enumerate(('near', 'quiet')):
-            for j, q in enumerate(('id_own', 'id_cross')):
-                out[f'{q}_{when}'] = float(e[i, j, 0]/e[i, j, 1]) if float(e[i, j, 1]) > 0 else None
-        return out
-
-    @torch.no_grad()
-    def __call__(self, prog, st, k, obs):
-        from aio.frame import canonical
-        from aio.sim.prior import HORIZON
-        o, s = canonical(obs.float(), torch.ones(prog.n, dtype=torch.bool, device=obs.device) if self.unpaired else None)
-        true = pair_labels(prog.labels(k, self.net.pairs.nk).float()*s[:, :, None]) if self.known or self.read else None
-        code = (true[:, None], torch.ones(prog.n, device=prog.device)) if self.known else None
-        if self.known and self.net.pairs.law:
-            code = code+tuple(x[:, None] for x in law_code(prog, st, k, s)[:3])
-        if self.shadow and k >= HORIZON-self.shadow:              # the memory of the last decisions alone, on what this one saw and did
-            hb = None if k == HORIZON-self.shadow else self.hb
-            self.hb = self.net.steps(o[:, None], self.prev[:, None], hb, code)[4]
-        mean, second, mask, lab, self.h = self.net.steps(o[:, None], self.prev[:, None], self.h, code)
-        if self.read:
-            e = (lab[:, 0]-true).square().mean(-1)
-            w = prog.c['prc'].float()[:, :, None]*mask[:, 0][:, None, :]*(~st['fail']).float()[:, None, None]
-            link = prog.c['link'][:, :, :prog.nmv].float()
-            near = (prog.since(k) < NEAR).float()[:, None, None] if hasattr(prog, 'since') else torch.ones_like(w[:, :1, :1])
-            for i, t in enumerate((near, 1-near)):
-                self.err[i] += torch.stack((torch.stack(((e*w*link*t).sum(), (w*link*t).sum())),
-                                            torch.stack(((e*w*(1-link)*t).sum(), (w*(1-link)*t).sum())))).to(self.err.dtype)
-        z = mean[:, 0]
-        if self.probe and (self.unpaired or not getattr(self.net, 'unpaired', 0.)):
-            z = z+self.probe*(probing(second[:, 0]) > 0)*torch.randn(z.shape, generator=self.g, device=z.device)
-        a = torch.tanh(z)*mask[:, 0]
-        self.prev = a
-        return (a*s).to(prog.dtype)
 
 
 class Controller:
