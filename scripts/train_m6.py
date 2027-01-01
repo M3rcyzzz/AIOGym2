@@ -102,6 +102,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Enable PR #756 zero-sync compact Ms=M fast-path on known-sign batches/episodes (default: True)",
     )
     ap.add_argument(
+        "--single-slot-mv", action=argparse.BooleanOptionalAction, default=False,
+        help="Opt-in Single-Slot MV mode (1 write-point = 1 MV slot, Ms == M always, zero dual_mv 2x expansion; default: False=100%% legacy parity)",
+    )
+    ap.add_argument(
         "--shape-bucketing", action=argparse.BooleanOptionalAction, default=None,
         help="Enable PR #776 static 9-bucket shape padding in Phase 1 rollouts & updates (zero recompiles across N=2..48)",
     )
@@ -366,6 +370,7 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         action_space=args.action_space,  # type: ignore[arg-type]
         edge_gate_mode=args.edge_gate_mode,  # type: ignore[arg-type]
         use_latent_coord_v2=bool(args.use_latent_coord_v2), edge_pipe_mode=str(args.edge_pipe_mode),  # type: ignore[arg-type]
+        single_slot_mv=bool(getattr(args, "single_slot_mv", False)),
         out_dir=str(args.out_dir), seed=int(args.seed),
         device=str(args.device), bf16=bool(_pick(args.bf16, True, True, flagship=fl)), compile_model=compile_model,
         grad_ckpt=grad_ckpt_eff, grad_ckpt_min_nodes=int(args.grad_ckpt_min_nodes),

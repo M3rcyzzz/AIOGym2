@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import copy
-from dataclasses import asdict, dataclass, fields as dc_fields, is_dataclass
+from dataclasses import asdict, dataclass, fields as dc_fields, is_dataclass, replace as dc_replace
 import inspect
 import json
 import math
@@ -738,6 +738,7 @@ class RLOOV2TrainConfig:
     event_timing_aug_prob: float = 0.0
     event_centered_window_prob: float = 0.0
     use_compact_ms: bool = True
+    single_slot_mv: bool = False
     shape_bucketing: bool = False
     cuda_graph_rollout: bool = False
     compile_model: bool = False
@@ -906,6 +907,7 @@ class RLOOV2TrainConfig:
         self.share_mv_mask_across_group = bool(self.share_mv_mask_across_group)
         self.use_handover_curriculum = bool(self.use_handover_curriculum)
         self.use_compact_ms = bool(self.use_compact_ms)
+        self.single_slot_mv = bool(self.single_slot_mv)
         self.shape_bucketing = bool(self.shape_bucketing)
         self.cuda_graph_rollout = bool(self.cuda_graph_rollout)
         self.compile_model = bool(self.compile_model)
@@ -2118,10 +2120,14 @@ class RLOOV2Trainer:
             if resume_peek is not None:
                 self.model, self.init_meta = load_m6_policy_from_checkpoint(resume_peek, device=self.device)
             elif cfg.arch == "m7_deep":
-                self.model = M7DeepPolicy(M7DeepConfig(size=str(cfg.model_size))).to(self.device)
+                self.model = M7DeepPolicy(
+                    M7DeepConfig(size=str(cfg.model_size), single_slot_mv=bool(cfg.single_slot_mv))
+                ).to(self.device)
                 self.init_meta = {"source": f"fresh:m7_deep:{cfg.model_size}"}
             else:
-                self.model = M6Policy(M6Config(size=str(cfg.model_size))).to(self.device)
+                self.model = M6Policy(
+                    M6Config(size=str(cfg.model_size), single_slot_mv=bool(cfg.single_slot_mv))
+                ).to(self.device)
                 self.init_meta = {"source": f"fresh:{cfg.model_size}"}
 
         self.is_m7_deep: bool = isinstance(self.model, M7DeepPolicy)
@@ -2135,8 +2141,11 @@ class RLOOV2Trainer:
                 f"cfg.arch='m6' requested, but resolved policy is M7DeepPolicy "
                 f"(init_from={cfg.init_from!r})"
             )
+        if bool(cfg.single_slot_mv) and not bool(getattr(self.model.cfg, "single_slot_mv", False)):
+            self.model.cfg = dc_replace(self.model.cfg, single_slot_mv=True)
         self.policy_arch: Literal["m6", "m7_deep"] = "m7_deep" if self.is_m7_deep else "m6"
         self.m6_cfg: Union[M6Config, M7DeepConfig] = self.model.cfg
+        self._is_single_slot: bool = bool(getattr(self.m6_cfg, "single_slot_mv", False))
         self.model_display_name, self.n_params = _display_name_for_policy(self.model)
 
         # Frozen Step-0 reference anchor & clean EMA deploy copy (ZERO critic, ZERO teacher, ZERO aux heads!)
@@ -2797,7 +2806,11 @@ class RLOOV2Trainer:
         n_dual_mv0 = float(dual_mask0.float().sum().item())
         dual_mv_frac = (n_dual_mv0 / n_active_mv0) if n_active_mv0 > 0.5 else 0.0
         batch_has_dual = n_dual_mv0 > 0.5
-        batch_compact_ms = bool(cfg.use_compact_ms) and self._supports_compact_ms_step and (not batch_has_dual)
+        batch_compact_ms = (
+            True
+            if self._is_single_slot
+            else (bool(cfg.use_compact_ms) and self._supports_compact_ms_step and (not batch_has_dual))
+        )
 
         use_bucket = self._use_shape_bucketing
         use_fast_rollout = self._use_fast_rollout
@@ -3695,7 +3708,11 @@ class RLOOV2Trainer:
         dual_any = bool((obs_feats["dual_mv"] > 0.5).any().item())
         if prefix is not None and k0 > 0:
             dual_any = dual_any or bool((prefix["dual_mv"] > 0.5).any().item())
-        use_compact = bool(cfg.use_compact_ms) and self._supports_compact_ms_seq and (not dual_any)
+        use_compact = (
+            True
+            if self._is_single_slot
+            else (bool(cfg.use_compact_ms) and self._supports_compact_ms_seq and (not dual_any))
+        )
 
         c_eff, m_eff = (
             resolve_shape_bucket(C, M, buckets=DEFAULT_SHAPE_BUCKETS, compact_ms=use_compact)
@@ -3830,7 +3847,11 @@ class RLOOV2Trainer:
                 dual_any = dual_any or bool((prefix["dual_mv"] > 0.5).any().item())
             if defer_obs_feats_raw is not None:
                 dual_any = dual_any or bool((defer_obs_feats_raw["dual_mv"] > 0.5).any().item())
-            use_compact = bool(cfg.use_compact_ms) and self._supports_compact_ms_seq and (not dual_any)
+            use_compact = (
+                True
+                if self._is_single_slot
+                else (bool(cfg.use_compact_ms) and self._supports_compact_ms_seq and (not dual_any))
+            )
             all_compact = all_compact and use_compact
             c_eff, m_eff = (
                 resolve_shape_bucket(C, M, buckets=DEFAULT_SHAPE_BUCKETS, compact_ms=use_compact)
