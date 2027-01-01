@@ -40,6 +40,7 @@ from aio.m4.eval_envs import DEV_CASES, EVAL_CASES, classify_seed_band
 from aio.m4.hflash_arena import FROZEN_EVAL_PLANTS
 from aio.m4.m5_controller import compute_public_write_auth_and_clip
 from aio.nodiff_env import DEV_VAL_SEED_RANGE, EVAL_SEED_RANGES
+from hflash.bench.pack import freeze_pack, thaw_pack
 from hflash.bench.runner import PublicController, _normalize_action
 from hflash.bench.scale import compute_tau_floor, per_unit_recovery, smooth_negative_floor
 from hflash.bench.suites import (
@@ -658,6 +659,49 @@ def _attach_dev_fault_wiring(
     return wired_batch
 
 
+def dev_pack_path(
+    mode_key: str,
+    suite_name: str,
+    *,
+    packs_dir: Optional[Union[Path, str]] = None,
+) -> Path:
+    """Return the canonical frozen `.npz` pack path for `(mode_key, suite_name)`."""
+    base = Path(packs_dir) if packs_dir is not None else DEV_PACKS_DIR
+    return base / str(mode_key) / f"{suite_name}.npz"
+
+
+def _extract_dev_pack_meta(batch: ProcessBatch) -> dict[str, Any]:
+    """Extract JSON-serializable `dev_diag_720` metadata fields to preserve in frozen `.npz` headers."""
+    out: dict[str, Any] = {}
+    for mk in _DEV_PACK_META_KEYS:
+        if mk not in batch.meta:
+            continue
+        mv = batch.meta[mk]
+        if mk in ("plant_names", "unit_families", "wiring_strata") and isinstance(mv, (list, tuple)):
+            out[mk] = [str(x) for x in mv]
+        elif mk == "work_order_ids" and isinstance(mv, Mapping):
+            out[mk] = {str(k): str(v) for k, v in mv.items()}
+        elif isinstance(mv, (bool, int, str)):
+            out[mk] = mv
+    return out
+
+
+def freeze_dev_diag_pack(
+    batch: ProcessBatch,
+    *,
+    mode_key: str,
+    suite_name: str,
+    packs_dir: Optional[Union[Path, str]] = None,
+) -> dict[str, Any]:
+    """Freeze one canonical DEV `ProcessBatch` to `aio/m4/dev_packs/{mode_key}/{suite_name}.npz`."""
+    dest = dev_pack_path(mode_key, suite_name, packs_dir=packs_dir)
+    pack_meta = _extract_dev_pack_meta(batch)
+    entry = freeze_pack([batch], dest, suite_name=suite_name, meta=pack_meta)
+    entry["mode"] = str(mode_key)
+    entry["path"] = str(dest)
+    return entry
+
+
 def build_dev_diag_batch(
     suite_name: str,
     *,
@@ -666,8 +710,17 @@ def build_dev_diag_batch(
     steps: int = DEFAULT_STEPS,
     device: str = "cpu",
     seed: Optional[int] = None,
+    use_frozen_pack: bool = True,
 ) -> ProcessBatch:
-    """Build one fresh, strictly DEV-only `ProcessBatch` for diagnostic suite `suite_name`."""
+    """Build one strictly DEV-only `ProcessBatch` for diagnostic suite `suite_name`.
+
+    For canonical reference modes (`full_720` and `screen_384`, when `use_frozen_pack=True`,
+    `n_units is None`, and `seed is None`), loads the verified frozen `.npz` pack from
+    `aio/m4/dev_packs/{mode_key}/{suite_name}.npz` via `hflash.bench.pack.thaw_pack` so
+    `ProcessBatch` tensors and `compute_batch_sha256` remain 100% bit-exact across CPU
+    architectures, CUDA devices, and PyTorch versions. Falls back to dynamic synthesis for
+    custom `n_units`, custom `seed`, non-canonical `(steps, n_scale)`, or `use_frozen_pack=False`.
+    """
     if suite_name not in DEV_DIAG_SUITES:
         raise KeyError(
             f"Unknown DEV diagnostic suite {suite_name!r}; available: {', '.join(DEV_DIAG_SUITES)}"
@@ -682,6 +735,34 @@ def build_dev_diag_batch(
     n = int(n_units) if n_units is not None else max(1, int(round(spec.n_units * float(n_scale))))
     if n < 1:
         raise ValueError(f"Resolved n_units must be >= 1, got {n}")
+
+    if use_frozen_pack and n_units is None and seed is None:
+        mode_key = resolve_dev_bench_mode(steps=steps, n_scale=n_scale)
+        if mode_key is not None:
+            pack_p = dev_pack_path(mode_key, suite_name)
+            if pack_p.is_file():
+                batches, header = thaw_pack(pack_p, device=device, include_contrib=False)
+                if len(batches) != 1:
+                    raise ValueError(
+                        f"Expected single-window DEV pack at {pack_p}, got {len(batches)} windows"
+                    )
+                batch = batches[0]
+                hdr_meta = header.get("meta") if isinstance(header, Mapping) else None
+                if isinstance(hdr_meta, Mapping):
+                    for mk in _DEV_PACK_META_KEYS:
+                        if mk not in hdr_meta:
+                            continue
+                        mv = hdr_meta[mk]
+                        if mk == "plant_names":
+                            if not batch.meta.get("plant_names") and isinstance(mv, (list, tuple)):
+                                batch.meta["plant_names"] = tuple(str(x) for x in mv)
+                        elif mk in ("unit_families", "wiring_strata") and isinstance(mv, (list, tuple)):
+                            batch.meta[mk] = [str(x) for x in mv]
+                        elif mk == "work_order_ids" and isinstance(mv, Mapping):
+                            batch.meta[mk] = {str(k): str(v) for k, v in mv.items()}
+                        else:
+                            batch.meta[mk] = mv
+                return batch
 
     if spec.kind == "linear_mixed":
         counts = _stratified_counts(n, len(DEV_LINEAR_MIX_FAMILIES))
@@ -2758,6 +2839,7 @@ def evaluate_suite_720(
     probe_amp: float = 0.25,
     prehistory_steps: Optional[int] = None,
     calm: bool = False,
+    use_frozen_pack: bool = True,
 ) -> dict[str, Any]:
     """Evaluate one named pure-DEV 720-step diagnostic suite with factual wiring & fault-recovery summaries."""
     if suite_name not in DEV_DIAG_SUITES:
@@ -2772,6 +2854,7 @@ def evaluate_suite_720(
         n_scale=n_scale,
         steps=steps,
         device=sim_dev,
+        use_frozen_pack=use_frozen_pack,
     )
     batch_sha256 = compute_batch_sha256([batch])
     expected_sha256: Optional[str] = None
@@ -2978,6 +3061,18 @@ def run_dev_720_diagnostic(
 # Unified 0-100 Hflash Bench Scoring Ruler for Pure-DEV Suites
 # ==============================================================================
 DEV_BENCH_REFS_PATH: Path = Path(__file__).with_name("dev_bench_refs.json")
+DEV_PACKS_DIR: Path = Path(__file__).resolve().parent / "dev_packs"
+_DEV_PACK_META_KEYS: tuple[str, ...] = (
+    "unit_families",
+    "dev_diag_suite",
+    "dev_diag_seed",
+    "dev_diag_wired",
+    "work_order_compiled",
+    "work_order_ids",
+    "wiring_strata",
+    "unpaired",
+    "plant_names",
+)
 DEV_BENCH_SCORE_MIN: float = -100.0
 DEV_BENCH_SCORE_MAX: float = 120.0
 BLIND_PRIMARY_ARMS: tuple[str, ...] = ("real_history", "no_probe", "allow_probe")
@@ -3829,6 +3924,7 @@ __all__ = [
     "DEV_MECH_TRAIN6_PLANTS",
     "DEV_LINEAR_MIX_FAMILIES",
     "DEV_BENCH_REFS_PATH",
+    "DEV_PACKS_DIR",
     "DEV_BENCH_SCORE_MIN",
     "DEV_BENCH_SCORE_MAX",
     "BLIND_PRIMARY_ARMS",
@@ -3839,6 +3935,8 @@ __all__ = [
     "DEFAULT_SUITE_ORDER",
     "verify_dev_diag_disjointness",
     "resolve_time_windows",
+    "dev_pack_path",
+    "freeze_dev_diag_pack",
     "build_dev_diag_batch",
     "evaluate_suite_720",
     "run_sliced_rollout",
