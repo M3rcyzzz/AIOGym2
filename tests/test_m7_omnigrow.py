@@ -621,6 +621,12 @@ def test_m7_task_sampler_cli_and_train_status_recognition() -> None:
     )
     assert "AIO M.7.55M.OmniGrow" in lbl_en and "seed 7001" in lbl_en
     assert "AIO M.7.55M.OmniGrow" in lbl_zh and "种子 7001" in lbl_zh
+    deep_en, deep_zh = ts._parse_m7_label(
+        "m7_deep_245m_main_s7301",
+        config={"model_name": "AIO M.7.245M.Deep", "arch": "m7_deep", "params": 245_477_903, "seed": 7301},
+    )
+    assert deep_en == "AIO M.7.245M.Deep · Phase 1–2 Mainline · seed 7301"
+    assert deep_zh == "AIO M.7.245M.Deep · 一至二阶段主线训练 · 种子 7301"
 
 
 def test_m7_trainer_stitch_and_unfreeze_base_after(tmp_path: Path) -> None:
