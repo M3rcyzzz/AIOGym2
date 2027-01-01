@@ -22,6 +22,7 @@ from aio.m4.control_v1 import ControlV1Session, parse_iso8601
 from aio.m4.m5_controller import compute_public_write_auth_and_clip
 from aio.m6.model import (
     BOX_V2_MAX_DELTA,
+    CLEAN_OBS_VERSIONS,
     FORBIDDEN_DEPLOY_KEY_FRAGMENTS,
     M6_ARCH_VERSION,
     M6Config,
@@ -391,7 +392,7 @@ class AIOM6PublicController:
             )
             a_auth = a_raw * write_auth_mask.to(a_raw.dtype)
             out_action = clipped_req
-            if self.cfg.obs_version == "clean_v2":
+            if self.cfg.obs_version in CLEAN_OBS_VERSIONS:
                 du_req_box = slew_action_to_box_v2(
                     clipped_req, obs, use_nominal_slew=self.cfg.use_nominal_slew, device=self.device, dtype=next_tr.prev_u.dtype
                 )
@@ -410,7 +411,7 @@ class AIOM6PublicController:
         if unbatched and a_ext.ndim == 1:
             a_ext = a_ext.unsqueeze(0)
         _, clipped_ext = compute_public_write_auth_and_clip(obs, a_ext, device=self.device, unbatched=unbatched, use_fp64=True)
-        if self.cfg.obs_version == "clean_v2" or self.cfg.action_space == "box_v2":
+        if self.cfg.obs_version in CLEAN_OBS_VERSIONS or self.cfg.action_space == "box_v2":
             # Compute du_req_box in FP64 so k_slew cancels identically across gauge-scaled prehistories!
             du_req_box = slew_action_to_box_v2(
                 clipped_ext.to(torch.float64),
@@ -719,7 +720,7 @@ class _M6ControlV1Bridge:
             "mv_ach_known": mv_ach_ok, "mv_sat": mv_sat, "mv_confirmed": mv_conf, "pairing": pairing,
             "pair_sign": pair_sign, "gain_sign": z_mv(), "dt": torch.tensor([s.period_s], device=dev, dtype=f64),
         }
-        if self.policy.cfg.obs_version == "clean_v2":
+        if self.policy.cfg.obs_version in CLEAN_OBS_VERSIONS:
             obs_dict["mv_write_auth"] = mv_w_auth
             obs_dict["mv_write_window_open"] = mv_win_open
             obs_dict["mv_ach_same_dim"] = mv_same_dim
@@ -729,7 +730,7 @@ class _M6ControlV1Bridge:
             if self.policy.cfg.action_space == "box_v2":
                 # Preserve `du_next` from the prior tick (box-bound clipped ONLY, never max_step-clamped!).
                 tr_in = self._obs_tracker.with_prev_act(mv_req)
-            elif self.policy.cfg.obs_version == "clean_v2":
+            elif self.policy.cfg.obs_version in CLEAN_OBS_VERSIONS:
                 tr_in = self._obs_tracker.with_prev_act(mv_req, prev_du_req_box=du_req_box)
             else:
                 tr_in = self._obs_tracker.with_prev_act(mv_req)
@@ -759,7 +760,7 @@ class _M6ControlV1Bridge:
             return db_pub[0]
         self._obs_tracker = (
             next_tr.with_prev_act(mv_req, prev_du_req_box=du_req_box)
-            if self.policy.cfg.obs_version == "clean_v2"
+            if self.policy.cfg.obs_version in CLEAN_OBS_VERSIONS
             else next_tr.with_prev_act(mv_req)
         )
         self._m6_state = out["state"].detach()

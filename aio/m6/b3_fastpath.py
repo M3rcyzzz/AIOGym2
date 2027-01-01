@@ -81,7 +81,10 @@ from aio.m6.gauge_aug import (
 )
 from aio.m6.handover_curriculum import PriorDisclosureMask, apply_generalized_prior_mask
 from aio.m6.model import (
+    BOX_V2_CUBIC,
+    BOX_V2_LINEAR,
     BOX_V2_MAX_DELTA,
+    CLEAN_OBS_VERSIONS,
     M6Config,
     M6ObsTracker,
     M6Policy,
@@ -613,7 +616,7 @@ def replay_shared_prehistory_then_expand(
 
     obs_v, act_s = m6_cfg.obs_version, m6_cfg.action_space
     is_box_v2 = act_s == "box_v2"
-    need_box_tr = is_box_v2 or (obs_v == "clean_v2")
+    need_box_tr = is_box_v2 or (obs_v in CLEAN_OBS_VERSIONS)
     t_use_nom = (
         getattr(teacher_ctl.net, "slew_coord_version", "capped_v1") == "nominal_v2"
         if teacher_ctl is not None else False
@@ -2622,7 +2625,9 @@ def run_fast_best_of_3_rollout(
     calm_flag = bool(quiet.all().item()) if isinstance(quiet, torch.Tensor) else bool(quiet)
     obs_v, act_s = m6_cfg.obs_version, m6_cfg.action_space
     is_box_v2 = act_s == "box_v2"
-    need_box_tr = is_box_v2 or (obs_v == "clean_v2")
+    b_lin = float(getattr(m6_cfg, "box_v2_linear", BOX_V2_LINEAR))
+    b_cub = float(getattr(m6_cfg, "box_v2_cubic", BOX_V2_CUBIC))
+    need_box_tr = is_box_v2 or (obs_v in CLEAN_OBS_VERSIONS)
 
     obs0 = hflash_observe(batch, state, 0, units="normalized", unpaired=obs_unpaired)
     obs0_m = _apply_prior_mask(obs0, prior_b, prior_mode, gen_prior_mask)
@@ -2853,7 +2858,13 @@ def run_fast_best_of_3_rollout(
 
         if is_box_v2:
             assert box_geom_t is not None
-            ora_l.append(box_v2_to_y(_slew_to_box_with_geom_local(a_can_c, box_geom_t).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)))
+            ora_l.append(
+                box_v2_to_y(
+                    _slew_to_box_with_geom_local(a_can_c, box_geom_t).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA),
+                    linear=b_lin,
+                    cubic=b_cub,
+                )
+            )
         else:
             ora_l.append(sim_action_to_gauge(a_can_c, gauge_c))
         auth_l.append(auth_c_all)
@@ -2865,7 +2876,13 @@ def run_fast_best_of_3_rollout(
                 a_plan_c[comp.ora_slice] = ora_out.a_ora_plan
             if is_box_v2:
                 assert box_geom_t is not None
-                fut_l.append(box_v2_to_y(_slew_to_box_with_geom_local(a_plan_c, box_geom_t).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)))
+                fut_l.append(
+                    box_v2_to_y(
+                        _slew_to_box_with_geom_local(a_plan_c, box_geom_t).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA),
+                        linear=b_lin,
+                        cubic=b_cub,
+                    )
+                )
             else:
                 fut_l.append(sim_action_to_gauge(a_plan_c, gauge_c))
             priv = extract_privileged_snapshot(batch_c, state_c, prev_yt, k_sim, told_mask=told_c, s_sign=s_sign, device=dev)
@@ -3007,7 +3024,7 @@ def run_fast_best_of_3_rollout(
                 ora_dag_can.reshape(k_dag * int(t_ctrl), M), clip_flat,
                 use_nominal_slew=m6_cfg.use_nominal_slew, device=dev, dtype=torch.float32,
             ).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
-            ora_dag_g = box_v2_to_y(d_box_dag).reshape(k_dag, int(t_ctrl), M)
+            ora_dag_g = box_v2_to_y(d_box_dag, linear=b_lin, cubic=b_cub).reshape(k_dag, int(t_ctrl), M)
         else:
             ora_dag_g = sim_action_to_gauge(ora_dag_can, gauge_orig.select_units(dag_u_idx)) if gauge_orig is not None else ora_dag_can
         am_dag = auth_d_f.reshape(k_dag, int(t_ctrl), M) & (mm_dag > 0.5) & alive_all_c.index_select(0, dag_u_idx)[:, :, None]
@@ -3053,7 +3070,7 @@ def run_fast_best_of_3_rollout(
                 ora_dag_can.reshape(k_dag * int(t_ctrl), M), clip_flat,
                 use_nominal_slew=m6_cfg.use_nominal_slew, device=dev, dtype=torch.float32,
             ).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
-            ora_dag_g = box_v2_to_y(d_box_dag).reshape(k_dag, int(t_ctrl), M)
+            ora_dag_g = box_v2_to_y(d_box_dag, linear=b_lin, cubic=b_cub).reshape(k_dag, int(t_ctrl), M)
         else:
             a_dag_raw = torch.cat(act_chunks_d, dim=0)
             g_dag = gauge_orig.select_units(dag_u_idx) if gauge_orig is not None else None

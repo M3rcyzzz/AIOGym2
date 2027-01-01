@@ -52,7 +52,8 @@ from aio.m6.latent_coord_v2 import (
 CF_M6: int = CF_M2
 MF_M6: int = MF_M3
 MF_M6_V2: int = 20
-VALID_OBS_VERSIONS: tuple[str, ...] = ("m2_legacy", "clean_v2")
+VALID_OBS_VERSIONS: tuple[str, ...] = ("m2_legacy", "clean_v2", "clean_v3")
+CLEAN_OBS_VERSIONS: tuple[str, ...] = ("clean_v2", "clean_v3")
 VALID_ACTION_SPACES: tuple[str, ...] = ("slew_v1", "box_v2")
 VALID_EDGE_GATE_MODES: tuple[str, ...] = ("sigmoid_sq", "softmax_sink")
 VALID_EDGE_PIPE_MODES: tuple[str, ...] = ("gapless", "bicausal_bridge", "bicausal")
@@ -158,7 +159,7 @@ class M6Config:
 
     @property
     def mf_dim(self) -> int:
-        return MF_M6_V2 if self.obs_version == "clean_v2" else MF_M6
+        return MF_M6_V2 if self.obs_version in CLEAN_OBS_VERSIONS else MF_M6
 
     @property
     def head_dim(self) -> int:
@@ -269,23 +270,39 @@ def _deepcopy_strip_compiled(mod: nn.Module, memo: dict[int, Any]) -> Any:
 # ==============================================================================
 # 1. Odd-Symmetric, Drift-Free Public Feature Extraction & Box-V2 Action Map
 # ==============================================================================
-def y_to_box_v2(y: torch.Tensor) -> torch.Tensor:
+def y_to_box_v2(
+    y: torch.Tensor,
+    *,
+    linear: float = BOX_V2_LINEAR,
+    cubic: float = BOX_V2_CUBIC,
+) -> torch.Tensor:
     """Strictly odd, monotonic smooth map `y in [-1, 1] -> delta_box in [-0.50, +0.50]` of `W_mv`."""
-    return y * (BOX_V2_LINEAR + BOX_V2_CUBIC * y * y)
+    return y * (float(linear) + float(cubic) * y * y)
 
 
-def box_v2_to_y(d: torch.Tensor) -> torch.Tensor:
+def box_v2_to_y(
+    d: torch.Tensor,
+    *,
+    linear: float = BOX_V2_LINEAR,
+    cubic: float = BOX_V2_CUBIC,
+) -> torch.Tensor:
     """Exact analytical depressed-cubic Cardano inverse of `y_to_box_v2` (+2 Newton polish steps, err < 1e-7)."""
+    b_lin = float(linear)
+    b_cub = float(cubic)
+    max_d = b_lin + b_cub
     dt_w = torch.float64 if d.dtype == torch.float64 else torch.float32
-    d_cl = d.to(dt_w).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
+    d_cl = d.to(dt_w).clamp(-max_d, max_d)
+    if b_cub <= 1e-12:
+        y = (d_cl / max(b_lin, 1e-12)).clamp(-1.0, 1.0)
+        return y.to(dtype=d.dtype if d.is_floating_point() else torch.float32)
     d_abs = d_cl.abs()
-    p3 = (BOX_V2_LINEAR / BOX_V2_CUBIC) / 3.0
-    h = 0.5 * (d_abs / BOX_V2_CUBIC)
+    p3 = (b_lin / b_cub) / 3.0
+    h = 0.5 * (d_abs / b_cub)
     u = torch.pow(h + torch.sqrt(h * h + p3 * p3 * p3), 1.0 / 3.0)
     y_abs = (u - p3 / u).clamp_min(0.0)
     y = torch.where(d_cl >= 0.0, y_abs, -y_abs)
     for _ in range(2):
-        y = y - (y * (BOX_V2_LINEAR + BOX_V2_CUBIC * y * y) - d_cl) / (BOX_V2_LINEAR + 3.0 * BOX_V2_CUBIC * y * y)
+        y = y - (y * (b_lin + b_cub * y * y) - d_cl) / (b_lin + 3.0 * b_cub * y * y)
     y = torch.where(d_cl == 0.0, torch.zeros_like(y), y).clamp(-1.0, 1.0)
     return y.to(dtype=d.dtype if d.is_floating_point() else torch.float32)
 
@@ -565,8 +582,9 @@ def extract_m6_clean_v2_step_features(
     action_space: str = "box_v2",
     device: Optional[Union[str, torch.device]] = None,
     dtype: torch.dtype = torch.float32,
+    include_sp_readback_same_dim: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, M6ObsTracker]:
-    """Zero-debt `clean_v2` public feature extractor: 24-D CV (zero `cv_band`, zero `log_dt`) + 20-D MV (zero `mv_slew_nom`)."""
+    """Zero-debt `clean_v2`/`clean_v3` public feature extractor: 24-D CV (zero `cv_band`, zero `log_dt`) + 20-D MV (zero `mv_slew_nom`)."""
     u_mode = str(units).strip().lower()
     if u_mode not in ("normalized", "physical"):
         raise ValueError(f"Unsupported units={units!r}; expected 'normalized' or 'physical'")
@@ -734,6 +752,8 @@ def extract_m6_clean_v2_step_features(
         ak_b = (mv_mask > 0.5) if has_ach else torch.zeros((B, M), device=dev, dtype=torch.bool)
     if obs.get("mv_ach_same_dim") is not None:
         same_dim_b = _as_batched(obs["mv_ach_same_dim"], dev, work_dt, unbatched) > 0.5
+        if include_sp_readback_same_dim and has_wp and obs.get("mv_sp_readback_known") is not None:
+            same_dim_b = same_dim_b | (_as_batched(obs["mv_sp_readback_known"], dev, work_dt, unbatched) > 0.5)
         ak_same_b = ak_b & same_dim_b
     else:
         ak_same_b = ak_b
@@ -903,7 +923,7 @@ def extract_m6_step_features(
     mv_mask (B,M), s_sign (B,M), dual_mv (B,M), next_obs_tracker)`.
     """
     ov = str(obs_version).strip()
-    if ov == "clean_v2":
+    if ov in CLEAN_OBS_VERSIONS:
         return extract_m6_clean_v2_step_features(
             obs,
             prev_state,
@@ -912,6 +932,7 @@ def extract_m6_step_features(
             action_space=action_space,
             device=device,
             dtype=dtype,
+            include_sp_readback_same_dim=(ov == "clean_v3"),
         )
     if ov != "m2_legacy":
         raise ValueError(f"Unsupported obs_version={obs_version!r}; expected one of {VALID_OBS_VERSIONS}")
@@ -1087,8 +1108,12 @@ class M6State:
 
 
 def _cat_m6_states(sts: Sequence[M6State]) -> M6State:
-    """Concatenate a sequence of `M6State` objects along batch dim 0 (including optional MS & BiCausal states)."""
+    """Concatenate a sequence of `M6State` (or `M7DeepState`) objects along batch dim 0."""
     s0 = sts[0]
+    if type(s0).__name__ == "M7DeepState" and getattr(type(s0), "__module__", "") == "aio.m7.deep_policy":
+        from aio.m7.deep_policy import cat_m7_deep_states
+
+        return cat_m7_deep_states(sts)  # type: ignore[arg-type, return-value]
     has_kv = s0.t_k_ring is not None
     has_ms_cv = s0.ms_cv_state is not None
     has_ms_mv = s0.ms_mv_state is not None
@@ -2700,6 +2725,8 @@ class M6Policy(nn.Module):
 
     @staticmethod
     def clone_expand_state(state: M6State, K: int) -> M6State:
+        if hasattr(state, "clone_expand"):
+            return state.clone_expand(int(K))  # type: ignore[no-any-return]
         k_i = int(K)
         return state._map(
             lambda t: t.repeat_interleave(k_i, dim=0).contiguous(),
@@ -2710,6 +2737,8 @@ class M6Policy(nn.Module):
 
     @staticmethod
     def select_state(state: M6State, idx: torch.Tensor) -> M6State:
+        if hasattr(state, "select"):
+            return state.select(idx)  # type: ignore[no-any-return]
         i = idx.to(device=state.gru_h.device, dtype=torch.long)
         return state._map(
             lambda t: t[i].contiguous(),
@@ -2720,6 +2749,8 @@ class M6Policy(nn.Module):
 
     @staticmethod
     def reset_state_rows(state: M6State, mask: torch.Tensor) -> M6State:
+        if hasattr(state, "reset_rows"):
+            return state.reset_rows(mask)  # type: ignore[no-any-return]
         rm = mask.to(device=state.gru_h.device, dtype=torch.bool).reshape(-1)
         rm_kv = rm.reshape(1, -1, 1, 1, 1, 1)
         return state._map(
@@ -2828,7 +2859,7 @@ class M6Policy(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Extract strictly sign-even excitation magnitude & confirmation mask from public `mv_slot`."""
         exc_u = mv_slot[..., 1]
-        conf_idx = 13 if self.cfg.obs_version == "clean_v2" else 15
+        conf_idx = 13 if self.cfg.obs_version in CLEAN_OBS_VERSIONS else 15
         conf_m = mv_slot[..., conf_idx] * mm_slot
         return exc_u, conf_m
 
@@ -4074,6 +4105,8 @@ def export_deploy_state_dict(policy: M6Policy) -> dict[str, torch.Tensor]:
 def save_deploy_checkpoint(
     policy: M6Policy, path: Union[str, Path], *, checkpoint_step: Optional[int] = None, meta: Optional[Mapping[str, Any]] = None
 ) -> Path:
+    if type(policy).__name__ == "M7DeepPolicy" and getattr(type(policy), "__module__", "") == "aio.m7.deep_policy":
+        return policy.save_deploy_checkpoint(path, checkpoint_step=checkpoint_step, meta=meta)
     out_path = Path(path).expanduser()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {
@@ -4103,6 +4136,22 @@ def load_deploy_checkpoint(path: Union[str, Path], device: Union[str, torch.devi
     for top_k in raw:
         if any(frag in str(top_k).lower() for frag in (*FORBIDDEN_DEPLOY_KEY_FRAGMENTS, "optimizer", "wrapper", "ema_state")):
             raise ValueError(f"Checkpoint {ckpt_path} contains forbidden training-only section {top_k!r}")
+    arch_low = str(raw.get("arch") or "").strip().lower()
+    cfg_peek = raw.get("config")
+    is_m7_deep = (
+        arch_low in ("aio.m7.deep_policy/1.0", "m7_deep", "m7-deep")
+        or arch_low.startswith("aio.m7.deep_policy")
+        or (not arch_low and isinstance(raw.get("m7_deep_cfg"), Mapping))
+        or (
+            not arch_low
+            and isinstance(cfg_peek, Mapping)
+            and any(k in cfg_peek for k in ("k_rev", "haar_min_width", "rev_lags", "skip_cv_tail", "n_readout_iters"))
+        )
+    )
+    if is_m7_deep:
+        from aio.m7.deep_policy import load_m7_deep_checkpoint
+
+        return load_m7_deep_checkpoint(ckpt_path, device=device)
     if "config" not in raw or "state_dict" not in raw:
         raise ValueError(f"Checkpoint {ckpt_path} missing required 'config' or 'state_dict'")
     cfg = M6Config.from_dict(raw["config"])
@@ -4450,8 +4499,10 @@ def compute_selective_edge_bce_loss(
             eff_null_pipe = policy.edge_pipe.pipe_null
         if eff_null_c2m is None and all(blk.null_c2m is not None for blk in policy.blocks):
             eff_null_c2m = torch.stack([blk.null_c2m for blk in policy.blocks], dim=0)  # type: ignore[misc]
-        if eff_null_m2c is None and all(blk.null_m2c is not None for blk in policy.blocks):
-            eff_null_m2c = torch.stack([blk.null_m2c for blk in policy.blocks], dim=0)  # type: ignore[misc]
+        if eff_null_m2c is None:
+            m2c_nulls = [blk.null_m2c for blk in policy.blocks if blk.null_m2c is not None]
+            if m2c_nulls:
+                eff_null_m2c = torch.stack(m2c_nulls, dim=0)
 
     al = alive.to(dev, torch.float32) if alive is not None else torch.ones((B, T), device=dev, dtype=torch.float32)
     cm = (cv_mask.to(dev, torch.float32) > 0.5).float() * al[:, :, None]
@@ -4492,6 +4543,12 @@ def compute_selective_edge_bce_loss(
     w_lay = w_edge_slot.unsqueeze(0).expand_as(z_c2m)
     m_c2m_lay = m_c2m_slot.unsqueeze(0).expand_as(z_c2m)
     ws_lay = w_slot.unsqueeze(0).expand(z_c2m.shape[0], B, T, ms_in)
+    has_m2c = int(z_m2c.shape[0]) > 0
+    if has_m2c:
+        t_m2c = t_lay if int(z_m2c.shape[0]) == int(z_c2m.shape[0]) else target_slot.unsqueeze(0).expand_as(z_m2c)
+        w_m2c = w_lay if int(z_m2c.shape[0]) == int(z_c2m.shape[0]) else w_edge_slot.unsqueeze(0).expand_as(z_m2c)
+    else:
+        t_m2c = w_m2c = None
 
     n_c_act = cm.sum(dim=-1).clamp_min(1.0)[:, :, None, None]          # (B, T, 1, 1)
     n_m_act = w_slot.sum(dim=-1).clamp_min(1.0)[:, :, None, None]      # (B, T, 1, 1)
@@ -4503,12 +4560,16 @@ def compute_selective_edge_bce_loss(
         log_m_shift = torch.log(n_m_act)
         l_pipe = _balanced_bce(z_pipe, target_slot, w_edge_slot, neg_logit_shift=torch.maximum(log_c_shift, log_m_shift))
         l_c2m = _balanced_bce(z_c2m, t_lay, w_lay, neg_logit_shift=log_c_shift.unsqueeze(0))
-        l_m2c = _balanced_bce(z_m2c, t_lay, w_lay, neg_logit_shift=log_m_shift.unsqueeze(0))
+        l_m2c = (
+            _balanced_bce(z_m2c, t_m2c, w_m2c, neg_logit_shift=log_m_shift.unsqueeze(0))
+            if has_m2c
+            else torch.zeros((), device=dev, dtype=torch.float32)
+        )
     else:
         l_pipe = _balanced_bce(z_pipe, target_slot, w_edge_slot)
         l_c2m = _balanced_bce(z_c2m, t_lay, w_lay)
-        l_m2c = _balanced_bce(z_m2c, t_lay, w_lay)
-    bce_loss = (l_pipe + l_c2m + l_m2c) / 3.0
+        l_m2c = _balanced_bce(z_m2c, t_m2c, w_m2c) if has_m2c else torch.zeros((), device=dev, dtype=torch.float32)
+    bce_loss = (l_pipe + l_c2m + l_m2c) / (3.0 if has_m2c else 2.0)
 
     n_act_m_pipe = n_m_act if log_n_margin else None
     n_act_c_pipe = n_c_act if log_n_margin else None
@@ -4529,11 +4590,15 @@ def compute_selective_edge_bce_loss(
         z_c2m, t_lay, m_c2m_lay, red_dim=-2, recv_weight=ws_lay,
         edge_gate_mode=edge_gate_mode, null_logit=eff_null_c2m, n_active=n_act_c_lay,
     )
-    bg_m2c = _bg_mass_loss(
-        z_m2c, t_lay, w_lay, red_dim=-1,
-        edge_gate_mode=edge_gate_mode, null_logit=eff_null_m2c, n_active=n_act_m_lay,
+    bg_m2c = (
+        _bg_mass_loss(
+            z_m2c, t_m2c, w_m2c, red_dim=-1,
+            edge_gate_mode=edge_gate_mode, null_logit=eff_null_m2c, n_active=n_act_m_lay,
+        )
+        if has_m2c
+        else torch.zeros((), device=dev, dtype=torch.float32)
     )
-    bg_mass_loss = (bg_pipe + bg_c2m + bg_m2c) / 3.0
+    bg_mass_loss = (bg_pipe + bg_c2m + bg_m2c) / (3.0 if has_m2c else 2.0)
 
     if log_n_margin and edge_gate_mode == "softmax_sink":
         m_pipe = 0.5 * (
@@ -4550,11 +4615,15 @@ def compute_selective_edge_bce_loss(
             z_c2m, t_lay, m_c2m_lay, red_dim=-2, recv_weight=ws_lay,
             null_logit=eff_null_c2m, n_active=n_c_act_lay,
         )
-        m_m2c = _softmax_sink_margin_loss(
-            z_m2c, t_lay, w_lay, red_dim=-1,
-            null_logit=eff_null_m2c, n_active=n_m_act_lay,
+        m_m2c = (
+            _softmax_sink_margin_loss(
+                z_m2c, t_m2c, w_m2c, red_dim=-1,
+                null_logit=eff_null_m2c, n_active=n_m_act_lay,
+            )
+            if has_m2c
+            else torch.zeros((), device=dev, dtype=torch.float32)
         )
-        margin_nll_loss = (m_pipe + m_c2m + m_m2c) / 3.0
+        margin_nll_loss = (m_pipe + m_c2m + m_m2c) / (3.0 if has_m2c else 2.0)
         total = bce_loss + bg_mass_loss + float(log_n_margin_coef) * margin_nll_loss
     else:
         margin_nll_loss = torch.zeros((), device=dev, dtype=torch.float32)
@@ -4605,7 +4674,7 @@ def compute_selective_edge_bce_loss(
 
 
 __all__ = [
-    "BOX_V2_CUBIC", "BOX_V2_LINEAR", "BOX_V2_MAX_DELTA", "CF_M6", "FORBIDDEN_DEPLOY_KEY_FRAGMENTS",
+    "BOX_V2_CUBIC", "BOX_V2_LINEAR", "BOX_V2_MAX_DELTA", "CF_M6", "CLEAN_OBS_VERSIONS", "FORBIDDEN_DEPLOY_KEY_FRAGMENTS",
     "LOG_STD_INIT_BIAS", "LOG_STD_MAX", "LOG_STD_MIN",
     "M6AuxPhysicsHeads", "M6Config", "M6ObsTracker", "M6Policy", "M6State", "M6_ARCH_VERSION", "M6_SIZES",
     "MF_M6", "MF_M6_V2", "VALID_ACTION_SPACES", "VALID_EDGE_GATE_MODES", "VALID_EDGE_PIPE_MODES", "VALID_OBS_VERSIONS",

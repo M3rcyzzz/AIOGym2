@@ -31,7 +31,10 @@ from aio.m6.gauge_aug import (
     sim_action_to_gauge,
 )
 from aio.m6.model import (
+    BOX_V2_CUBIC,
+    BOX_V2_LINEAR,
     BOX_V2_MAX_DELTA,
+    CLEAN_OBS_VERSIONS,
     M6Config,
     M6ObsTracker,
     M6Policy,
@@ -580,8 +583,10 @@ def collect_paired_recovery_traj(
     unpaired = prior_mode == "none"
     obs_v, act_s = m6_cfg.obs_version, m6_cfg.action_space
     is_box_v2 = act_s == "box_v2"
-    need_box_tr = is_box_v2 or (obs_v == "clean_v2")
-    exec_chs = EXEC_MV_CHS_V2 if obs_v == "clean_v2" else EXEC_MV_CHS_LEGACY
+    b_lin = float(getattr(m6_cfg, "box_v2_linear", BOX_V2_LINEAR))
+    b_cub = float(getattr(m6_cfg, "box_v2_cubic", BOX_V2_CUBIC))
+    need_box_tr = is_box_v2 or (obs_v in CLEAN_OBS_VERSIONS)
+    exec_chs = EXEC_MV_CHS_V2 if obs_v in CLEAN_OBS_VERSIONS else EXEC_MV_CHS_LEGACY
 
     state_A = snap.state_fork.clone()
     batch_B_pert, batch_B_post, state_B, pert_meta = build_branch_b_perturbation(
@@ -682,7 +687,7 @@ def collect_paired_recovery_traj(
             d_box = slew_action_to_box_v2(
                 a_o_can, obs_br, use_nominal_slew=m6_cfg.use_nominal_slew, device=dev, dtype=torch.float32
             ).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
-            ora_tgt = box_v2_to_y(d_box)
+            ora_tgt = box_v2_to_y(d_box, linear=b_lin, cubic=b_cub)
         else:
             ora_tgt = sim_action_to_gauge(a_o_can, gauge_single)
         return ora_tgt, auth_br, obs_clean, cap_unobs, tr_step
