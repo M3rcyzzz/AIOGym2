@@ -113,10 +113,30 @@ AIO 支持在**同一套装置上同时混合使用多种执行层级**：
 | 字段 | 可选值 | 含义 |
 |---|---|---|
 | `may_couple`（是否可能关联） | `yes` / `no` | 该 MV 在工艺上是否可能影响该 CV |
-| `direction`（作用方向） | `+` / `−` / `unknown` | 定性稳态方向（增大 MV 使 CV 上升填 `+`，下降填 `−`） |
-| `direction_known`（方向是否已知） | `yes` / `no` | 工程上是否确知作用方向；不确定时填 `no`，`direction` 留空或填 `unknown` |
+| `direction`（作用方向） | `+` / `−` / `unknown` | 从**实际写点**（`u_j` 或 `sp_j`）到主 CV 的闭环稳态有效方向（增大写点使主 CV 上升填 `+`，下降填 `−`） |
+| `direction_known`（方向是否已知） | `yes` / `no` | 工程上是否确知该实际写点的有效作用方向；未认证或不确定时填 `no`，`direction` 留空或填 `unknown` |
 
 无需填写增益大小、时间常数或纯滞后。所有留空或标记为 `unknown`（`direction_known = no`）的方向，均由系统结合闭环历史在线推断。
+
+#### 实际写点→主 CV 方向与内环 PID 正反作用的严格区分
+
+`direction`（对应 `aio.control/v1` 中的 `links[].direction` 与 HFlash 公开观测中的 `gain_sign`）严格表示**从实际写点（直控执行机构为 `u_j`，设定值回路为 `sp_j`）到主 CV 的闭环稳态有效作用方向**，与以下两类符号严格区分：
+
+- **裸执行机构开环方向**：$\operatorname{sign}(\partial y_{\text{prim}} / \partial u_j)$，仅在直接写终端执行机构或写点方向一致的装置原生设定值通道上与之相同。
+- **内环 PID 正反作用符号（`sign(kp)`）**：底层常规 PID 控制器的正反作用配置。例如，同一储槽的进料流量 PID 与出料流量 PID 可以同为正作用内环（`sign(kp) = +1`），但提高进料设定值使液位上升（`+`），而提高出料设定值使液位下降（`−`）。
+
+当多变量耦合装置上同时闭合多个内环调节回路时，内环间耦合可能使**实际写点的闭环有效符号相对单回路符号乘积发生反转**。凡属未认证、未披露、内环矩阵奇异/病态、非单调（增益反转）或符号不明确的通道，**必须保持 `unknown`**（`direction_known = no`、`gain_sign = 0.0`），不得回退为裸执行机构符号或单回路乘积。
+
+#### 默认与可选（Opt-In）公开观测披露字段（HFlash `Obs`）
+
+HFlash 严格区分锁定默认观测字段与可选（opt-in）披露字段，保证既有基准测试与控制器接口完全向后兼容：
+
+| 范围 / Opt-In 开关 | 默认设置 | 公开观测字段 | 语义与角色脱敏契约 |
+|---|---|---|---|
+| **锁定默认观测**（`obs_version` `"v1"` / `"v2"` / `"v3"`） | 默认（`include_wp_dir_prior=False`、`include_wiring_role=False`、`include_cv_limit_semantics=False`） | `gain_sign`、`pairing`、`mv_mask`、CV/MV 量测与边界/步长，以及 `v2`/`v3` 边界激活与实到反馈槽位 | 锁定字段集合不变；未认证、未披露或增益反转写点统一将 `gain_sign` 置 `0.0`，同时保留 `pairing` 关联来源 |
+| **写点方向先验披露**（`include_wp_dir_prior=True`） | `observe` / runner 默认 `False`；`observe_wired` 与 `evaluate_with_delegation` **默认 `True`** | `mv_wp_dir_known`（`(B, M)` float `1.0` / `0.0`）、`mv_wp_dir_provenance`（`(B, M)` int64 `PRIOR_PROV_*`） | 仅当通道有效（`mv_mask > 0.5`）、非盲控配对、写点先验已验证且 `abs(gain_sign) > 0.5` 时 `mv_wp_dir_known = 1.0`。`PRIOR_PROV_*` 编码：`0`（`PRIOR_PROV_BARE_ACTUATOR`）、`1`（`PRIOR_PROV_PLANT_NATIVE_SP`）、`2`（`PRIOR_PROV_OUTER_PI_UNVERIFIED`）、`3`（`PRIOR_PROV_OUTER_PI_CERTIFIED`）、`4`（`PRIOR_PROV_UNKNOWN`）、`5`（`PRIOR_PROV_CERTIFIED_ROLE_HIDDEN`）。当 `expose_role_to_policy=False` 时，隐藏角色严格脱敏为 `PRIOR_PROV_CERTIFIED_ROLE_HIDDEN=5`（已知方向）或 `PRIOR_PROV_UNKNOWN=4`（未知方向） |
+| **策略可见接线角色**（`include_wiring_role=True`） | 可选（默认 `False`） | `wiring_role_id`（`(B, M)` int64） | 按公开 MV 顺序给出角色 ID；`expose_role_to_policy=False` 或未接线时严格脱敏为未知（具体枚举 ID 见 [docs/aio-control-v1.md](aio-control-v1.md)） |
+| **CV 硬过程限与显示量程区分**（`include_cv_limit_semantics=True`） | 可选（默认 `False`） | `cv_lo_is_process_limit`、`cv_hi_is_process_limit`（`(B, C)` float `1.0` / `0.0`） | 仅当 `cv_lo` / `cv_hi` 为实际执行的工艺硬限（而非仅显示量程）时为 `1.0` |
 
 #### 现场示例表（典型化工反应器与分离器单元）
 
@@ -170,6 +190,26 @@ $$u_{j,t}^{\text{suggest}} = \operatorname{clip}\!\left(u_{j,t-1}^{\text{accepte
 | **非有限数值或畸形数据包** | 出现 `NaN` / `Inf`、缺少必需字段、时间戳异常或报文不符合 Schema | 拒绝该数据包并返回 `Δu = 0`，DCS 保持上次已接受值 |
 
 在任何拒绝、超时或断链情况下，DCS 均保持上一次已接受值，原有 SIS/ESD 与底层常规调节回路保持完整控制权。
+
+#### 单通道委托、诚实保持语义与全厂覆盖率遥测
+
+当部分 MV 通道未由 AIO 接管而委托退出时（例如 `mv_wp_dir_known == 0.0` 或通过 `hflash.bench.delegation` 显式按通道掩码委托），零增量回退（`du = 0`，`incumbent=None`）在不同写点类型上的物理含义严格不同，绝不可混淆：
+
+| 写点类型 | 零增量委托行为（`du = 0`，`incumbent=None`） | 物理含义 |
+|---|---|---|
+| **串级 PID 设定值 / 装置原生设定值（`pid_sp`）** | 保持远程/原生设定值不变（`du = 0`） | 现有内环 PI / 原生调节回路**继续在线闭环调节**其内环 PV |
+| **直控阀门 / 执行机构（`direct` 或未接线）** | 严格称为**保持写点不变（`du = 0` / hold write-point）** | 阀门/执行机构开度保持恒定，**并非**在位 PID 继续调节 |
+| **显式提供公开回退控制器（`incumbent != None`）** | 委托通道执行 `incumbent.act(obs)` | 委托通道由显式传入的公开回退控制器驱动 |
+
+所有委托与接管通道必须在完整装置和全部 CV 上统一计分，禁止只统计已接管子集。`hflash.bench.delegation`（及 `RolloutResult.delegation_audit`）输出的标准覆盖率与全厂代价字段如下：
+
+| 遥测字段 | 定义 |
+|---|---|
+| `takeover_mv_coverage_pct` | 由主策略控制的活跃可写 MV-tick 占比（同义键：`assigned_mv_coverage_pct`） |
+| `issuable_opportunity_coverage_pct` | 实际可发文机会中由主策略控制的占比，分母严格为 `active & mv_write_auth & mv_issue_eligible`（不计入写窗关闭周期） |
+| `takeover_unit_full_pct`、`takeover_unit_partial_pct`、`takeover_unit_zero_pct` | 全接管（100%）、部分接管（`0% < cov < 100%`）与零接管（0%）装置占比 |
+| `whole_plant_cost` | **全装置、全 CV** 的精确平均官方控制损失 |
+| `delegated_hold_wp_mv_pct`、`delegated_inner_reg_hold_mv_pct`、`delegated_direct_hold_wp_mv_pct`、`delegated_role_hidden_hold_wp_mv_pct` | 活跃可写 MV-tick 的总委托占比，以及按已披露内环设定值保持、直控写点保持与角色隐藏通道诚实拆分的占比 |
 
 ---
 
@@ -286,3 +326,14 @@ DCS/SCADA 侧通过静态装置点表和每周期实时报文/建议报文与 AI
   }
 }
 ```
+
+#### 可选流水线执行语义、版本戳与现场协议边界
+
+在 HFlash 接线执行语义（`hflash.wiring` / `hflash.work_order`）中，配置了 `in_flight_policy="ordered_pipelined"` 的通道通过 `pipelined_delta_base` 区分两种增量锚定模式，并附带显式执行语义版本戳 `env_version`：
+
+| 模式（`pipelined_delta_base`） | 状态 | `env_version` 版本戳 | 增量锚定与摘要哈希行为 |
+|---|---|---|---|
+| `"effective"` | **默认** | `"hflash-wiring-v1"`（未接线：`"hflash-unwired-v1"`） | 增量锚定在当前生效设定值/指令（`effective_sp` / `drive_cmd`），保持既有打包序列化与摘要逐比特兼容 |
+| `"last_sent_when_pending"` | **可选（Opt-In）** | `"hflash-wiring-v2-pipelined-last-sent"` | 在 `in_flight_policy="ordered_pipelined"` 且 `pending_count > 0` 时，增量锚定在 `last_sent_target`，使连续流水线指令顺接在途目标；`compute_batch_sha256(..., version="auto")` 同步哈希 `pipelined_delta_base_id` 与 `env_version` |
+
+**现场协议边界（`aio.control/v1`）**：`aio.control/v1` **未新增** `mv_wp_dir_*` 或 `pipelined_delta_base` 等现场点表 schema 字段。现场接入继续仅使用 [docs/aio-control-v1.md](aio-control-v1.md) 与 [docs/aio-control-v1.schema.json](aio-control-v1.schema.json) 既有的 `links[].direction`、`links[].connected` 及适配器处理的 `mv.<id>.in_flight_policy`（`single_in_flight` / `ordered_pipelined` / `unconfirmed`）。
