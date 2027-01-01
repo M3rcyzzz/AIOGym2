@@ -141,9 +141,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--grad-ckpt", action=argparse.BooleanOptionalAction, default=None)
     ap.add_argument(
         "--grad-ckpt-auto", action="store_true", default=False,
-        help="Auto-select grad checkpointing per batch from activation memory budget (`grad_ckpt=None`)",
+        help="Auto-select grad checkpointing per batch (`grad_ckpt=None`): enable when `C + Ms >= --grad-ckpt-min-nodes` (`Ms=M` compact, `2*M` dual) or activation cost exceeds `--update-mem-budget-units-nogc`",
     )
-    ap.add_argument("--grad-ckpt-min-nodes", type=int, default=48)
+    ap.add_argument(
+        "--grad-ckpt-min-nodes", type=int, default=48,
+        help="Active node threshold `C + Ms` for auto grad checkpointing when `--grad-ckpt-auto` is enabled (default: 48)",
+    )
     ap.add_argument("--init-from", type=str, default=None)
     ap.add_argument("--resume", nargs="?", const="AUTO", default=None)
     ap.add_argument("--stop-after", type=int, default=None)
@@ -237,8 +240,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--update-micro-batch", type=int, default=16)
     ap.add_argument("--update-micro-batch-24", type=int, default=8)
     ap.add_argument("--update-micro-batch-48", type=int, default=4)
-    ap.add_argument("--update-mem-budget-units", type=float, default=145000.0)
-    ap.add_argument("--update-mem-budget-units-nogc", type=float, default=60000.0)
+    ap.add_argument(
+        "--update-mem-budget-units", type=float, default=145000.0,
+        help="Activation memory budget (flagship-scaled units) for micro-batch sizing when grad_ckpt=True (0 disables; default: 145000)",
+    )
+    ap.add_argument(
+        "--update-mem-budget-units-nogc", type=float, default=60000.0,
+        help="Activation memory budget (flagship-scaled units) for micro-batch sizing and `--grad-ckpt-auto` threshold when grad_ckpt=False (0 disables; default: 60000)",
+    )
     ap.add_argument("--recent-ring-size", type=int, default=12)
     ap.add_argument("--aux-coef", type=float, default=None)
     ap.add_argument("--sel-bce-coef", type=float, default=0.25, help="Selective-graph softmax_sink edge routing BCE weight (default 0.25)")
