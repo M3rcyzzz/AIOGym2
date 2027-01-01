@@ -29,6 +29,12 @@ from typing import Any, Literal, Mapping, Optional, Sequence, Union
 import numpy as np
 import torch
 
+from hflash.core.linear_kernel import (
+    output_curve_deriv,
+    valve_authority_deriv,
+    valve_flow,
+    valve_flow_deriv,
+)
 from hflash.core.rng import expand_unit_seeds
 from hflash.core.step import observe, reset
 from hflash.core.types import ProcessBatch, SimState
@@ -273,6 +279,7 @@ class WorkOrderRecipe:
     wp_prior_certification: WritePointCertificationMode = "uncertified"
     wp_prior_certified_prob: float = 0.5
     outer_pi_cross_pv_cascade_prob: float = 0.0
+    inner_pi_mistune_prob: float = 0.0
 
     def __post_init__(self) -> None:
         if not str(self.partition_family).strip():
@@ -351,6 +358,12 @@ class WorkOrderRecipe:
             raise ValueError(
                 f"outer_pi_cross_pv_cascade_prob must be in [0, 1], got {self.outer_pi_cross_pv_cascade_prob!r}"
             )
+        if not math.isfinite(float(self.inner_pi_mistune_prob)) or not (
+            0.0 <= float(self.inner_pi_mistune_prob) <= 1.0
+        ):
+            raise ValueError(
+                f"inner_pi_mistune_prob must be in [0, 1], got {self.inner_pi_mistune_prob!r}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -392,6 +405,8 @@ class WorkOrderRecipe:
                 out["wp_prior_certified_prob"] = float(self.wp_prior_certified_prob)
         if float(self.outer_pi_cross_pv_cascade_prob) > 0.0:
             out["outer_pi_cross_pv_cascade_prob"] = float(self.outer_pi_cross_pv_cascade_prob)
+        if float(self.inner_pi_mistune_prob) > 0.0:
+            out["inner_pi_mistune_prob"] = float(self.inner_pi_mistune_prob)
         return out
 
     @classmethod
@@ -435,6 +450,7 @@ class WorkOrderRecipe:
             wp_prior_certification=str(d.get("wp_prior_certification", "uncertified")),  # type: ignore[arg-type]
             wp_prior_certified_prob=float(d.get("wp_prior_certified_prob", 0.5)),
             outer_pi_cross_pv_cascade_prob=float(d.get("outer_pi_cross_pv_cascade_prob", 0.0)),
+            inner_pi_mistune_prob=float(d.get("inner_pi_mistune_prob", 0.0)),
         )
 
 
@@ -738,21 +754,39 @@ def _derive_inner_pi_params(
     P0: Mapping[str, torch.Tensor],
     kp_gain_frac: float = 0.45,
     ti_mult: float = 1.0,
+    pv_idx_override: Optional[int] = None,
+    period_ticks: int = 1,
+    delay_ticks: int = 0,
+    st0: Optional[SimState] = None,
+    st0_unit_idx: Optional[int] = None,
 ) -> tuple[int, float, float]:
-    """Derive `(inner_pv_idx, sign_matched_kp, physical_second_ti)` strictly from batch gain/pole matrices."""
+    """Derive `(inner_pv_idx, sign_matched_kp, physical_second_ti)` using Skogestad SIMC / IMC rules.
+
+    Explicitly accounts for:
+      - transport dead time `P0["dead"]` (and mechanistic `mech_groups.din`) scaled by load time-warp `phi`
+      - exact RHP inverse-response zero time constant `beta = Re(c1/p1 + c0/p2)` recovered from ZOH residues
+      - dominant & secondary poles (`p1r, p1i, p2r, p2i`, including slow tail modes & underdamped resonance)
+      - serial row lags (`nlag * tlag`) and actuator positioner lag (`aa`) via Skogestad's Half-Rule
+      - integrating rows (`integ > 0`, `tint`) using exact IPDT SIMC (`T_I >= 4 * max(tau_c + theta, 1/(kp*k'))`)
+      - local static valve / output nonlinearity slope (`valve_flow`, `valve_authority`, `output_curve`)
+      - discrete sampling + wiring command transport delay (`delay_ticks + 0.5 * (period_ticks - 1) + 0.5`)
+    """
     K_u = P0["K"][u].detach().cpu()
-    p1r_u = P0["p1r"][u].detach().cpu() if "p1r" in P0 else None
     dt_u = max(float(batch.c["dt"][u].detach().cpu().item()), 1e-3)
 
-    # Prefer the paired process PV if it has non-negligible steady-state gain; otherwise pick strongest eligible PV
-    pv_idx = int(cap.eligible_inner_pvs[0])
-    gain_val = float(K_u[pv_idx, mv_idx].item())
-    if abs(gain_val) < 1e-4 and len(cap.eligible_inner_pvs) > 1:
-        best_pv = max(cap.eligible_inner_pvs, key=lambda r: abs(float(K_u[int(r), mv_idx].item())))
-        cand_g = float(K_u[int(best_pv), mv_idx].item())
-        if abs(cand_g) > abs(gain_val):
-            pv_idx = int(best_pv)
-            gain_val = cand_g
+    if pv_idx_override is not None:
+        pv_idx = int(pv_idx_override)
+        gain_val = float(K_u[pv_idx, mv_idx].item())
+    else:
+        # Prefer the paired process PV if it has non-negligible steady-state gain; otherwise pick strongest eligible PV
+        pv_idx = int(cap.eligible_inner_pvs[0])
+        gain_val = float(K_u[pv_idx, mv_idx].item())
+        if abs(gain_val) < 1e-4 and len(cap.eligible_inner_pvs) > 1:
+            best_pv = max(cap.eligible_inner_pvs, key=lambda r: abs(float(K_u[int(r), mv_idx].item())))
+            cand_g = float(K_u[int(best_pv), mv_idx].item())
+            if abs(cand_g) > abs(gain_val):
+                pv_idx = int(best_pv)
+                gain_val = cand_g
 
     if abs(gain_val) >= 1e-6:
         sign_k = 1.0 if gain_val > 0.0 else -1.0
@@ -762,18 +796,239 @@ def _derive_inner_pi_params(
         sign_k = 1.0 if ps >= 0.0 else -1.0
         mag_k = 1.0
 
-    kp_mag = float(kp_gain_frac) / max(mag_k, 0.25)
-    kp_mag = max(0.05, min(2.0, kp_mag))
-    kp = sign_k * kp_mag
-
-    if p1r_u is not None:
-        pole_rate = abs(float(p1r_u[pv_idx, mv_idx].item()))
-        base_tau_s = dt_u / max(pole_rate, 0.05)
+    # Local static nonlinearity slope multiplier >= 1.0 (protects steep pH/exp curves without flipping sign_k)
+    nl_mult = 1.0
+    st_u = int(u if st0_unit_idx is None else st0_unit_idx)
+    if st0 is not None and 0 <= st_u < int(st0.v.shape[0]):
+        v0 = st0.v[st_u : st_u + 1].detach().cpu()
+        xv0 = st0.xv[st_u : st_u + 1].detach().cpu()
+        wa_u = P0["wa"][u : u + 1].detach().cpu() if "wa" in P0 else torch.zeros_like(v0)
+        ck_u = batch.c["curve_kind"][u : u + 1].detach().cpu() if "curve_kind" in batch.c else None
+        wb_u = (
+            P0["wb"][u : u + 1].detach().cpu()
+            if "wb" in P0
+            else (batch.c["wb"][u : u + 1].detach().cpu() if "wb" in batch.c else None)
+        )
+        wc_u = (
+            P0["wc"][u : u + 1].detach().cpu()
+            if "wc" in P0
+            else (batch.c["wc"][u : u + 1].detach().cpu() if "wc" in batch.c else None)
+        )
+        dh = abs(float(output_curve_deriv(v0, wa_u, ck_u, wb_u, wc_u)[0, pv_idx].item()))
+        if "gam" in P0:
+            gam_u = P0["gam"][u : u + 1].detach().cpu()
+            dq = abs(float(valve_flow_deriv(xv0, gam_u)[0, mv_idx].item()))
+            if "mv_gain" in P0 and "q_anchor" in batch.c:
+                mvf_u = (batch.c["mvf"] if "mvf" in batch.c else batch.c["mvm"])[u : u + 1].detach().cpu()
+                q_raw = valve_flow(xv0, gam_u, mvf_u)
+                dq *= abs(
+                    float(
+                        valve_authority_deriv(
+                            q_raw,
+                            batch.c["q_anchor"][u : u + 1].detach().cpu(),
+                            P0["mv_gain"][u : u + 1].detach().cpu(),
+                        )[0, mv_idx].item()
+                    )
+                )
+        else:
+            dq = 1.0
+        if math.isfinite(dh) and math.isfinite(dq):
+            nl_mult = max(1.0, min(40.0, dh * dq))
     else:
-        base_tau_s = 4.0 * dt_u
-    base_ti_s = max(2.5 * dt_u, min(12.0 * dt_u, base_tau_s))
-    ti = max(1.0, base_ti_s * float(ti_mult))
+        ck = int(batch.c["curve_kind"][u, pv_idx].detach().cpu().item()) if "curve_kind" in batch.c else 0
+        wa = abs(float(P0["wa"][u, pv_idx].detach().cpu().item())) if "wa" in P0 else 0.0
+        if ck == 3:  # ph_sigmoid max slope ~ k/4
+            nl_mult = max(1.0, min(25.0, 0.35 * wa))
+        elif ck == 1:  # asymmetric_exp
+            nl_mult = max(1.0, min(20.0, wa + 1.0))
+        elif ck == 0:
+            nl_mult = max(1.0, 1.0 + wa)
+
+    mag_k_eff = mag_k * nl_mult
+
+    # Effective dead time (ticks), respecting load time-warp phi and mechanistic input transport delays
+    dead_raw = float(P0["dead"][u, pv_idx, mv_idx].detach().cpu().item()) if "dead" in P0 else 0.0
+    for g in batch.mech_groups:
+        idx_list = g.idx.detach().cpu().tolist()
+        if u in idx_list:
+            loc_i = idx_list.index(u)
+            chans = g.chan[loc_i].detach().cpu().tolist()
+            dins = g.din[loc_i].detach().cpu().tolist()
+            for ch_i, d_i in zip(chans, dins):
+                if int(ch_i) == mv_idx:
+                    dead_raw = max(dead_raw, float(d_i))
+    warp_on = ("warp" in batch.c) and (float(batch.c["warp"][u].detach().cpu().item()) > 0.5)
+    phi_st = (
+        float(st0.phi[st_u].detach().cpu().item())
+        if (st0 is not None and 0 <= st_u < int(st0.phi.shape[0]))
+        else 1.0
+    )
+    if not math.isfinite(phi_st):
+        phi_st = 1.0
+    phi_eff = min(max(phi_st, 0.33), 0.65) if warp_on else max(phi_st, 0.33)
+    dead_t = max(0.0, dead_raw) / phi_eff
+
+    # Poles, exact RHP zero beta, and resonant damping ratio zeta (all in ticks)
+    p1r = float(P0["p1r"][u, pv_idx, mv_idx].detach().cpu().item()) if "p1r" in P0 else -0.25
+    p1i = float(P0["p1i"][u, pv_idx, mv_idx].detach().cpu().item()) if "p1i" in P0 else 0.0
+    p2r = float(P0["p2r"][u, pv_idx, mv_idx].detach().cpu().item()) if "p2r" in P0 else -0.50
+    p2i = float(P0["p2i"][u, pv_idx, mv_idx].detach().cpu().item()) if "p2i" in P0 else 0.0
+    c0r = float(P0["c0r"][u, pv_idx, mv_idx].detach().cpu().item()) if "c0r" in P0 else 1.0
+    c0i = float(P0["c0i"][u, pv_idx, mv_idx].detach().cpu().item()) if "c0i" in P0 else 0.0
+    c1r = float(P0["c1r"][u, pv_idx, mv_idx].detach().cpu().item()) if "c1r" in P0 else 0.0
+    c1i = float(P0["c1i"][u, pv_idx, mv_idx].detach().cpu().item()) if "c1i" in P0 else 0.0
+
+    is_first = ((c1r * c1r + c1i * c1i) < 1e-12) and (abs(c0r - 1.0) < 1e-6) and (abs(c0i) < 1e-6)
+    theta_rhp_t = 0.0
+    osc_gain_derate = 1.0
+    lags: list[float] = []
+
+    if is_first:
+        lags.append(1.0 / max(abs(p1r), 1e-3) / phi_eff)
+    else:
+        p1 = complex(p1r, p1i)
+        p2 = complex(p2r, p2i)
+        c0 = complex(c0r, c0i)
+        c1 = complex(c1r, c1i)
+        if abs(p1) > 1e-9 and abs(p2) > 1e-9:
+            beta_t = float((c1 / p1 + c0 / p2).real) / phi_eff
+            if math.isfinite(beta_t) and beta_t > 0.0:
+                theta_rhp_t = beta_t
+        if abs(p1i) > 1e-6:
+            mag_p1 = math.hypot(p1r, p1i)
+            wn = mag_p1 * phi_eff
+            zeta = max(abs(p1r) / max(mag_p1, 1e-9), 0.08)
+            tau_osc = 1.0 / max(wn, 1e-3)
+            lags.append(tau_osc)
+            if zeta < 0.707:
+                osc_gain_derate = min(1.0, 1.5 * zeta)
+                theta_rhp_t += (1.0 - zeta) * tau_osc
+        else:
+            lags.append(1.0 / max(abs(p1r), 1e-3) / phi_eff)
+            lags.append(1.0 / max(abs(p2r), 1e-3) / phi_eff)
+
+    # Extra serial row lags `nlag * tlag` and actuator positioner lag `aa`
+    nlag = int(batch.c["nlag"][u, pv_idx].detach().cpu().item()) if "nlag" in batch.c else 0
+    if nlag > 0 and "tlag" in P0:
+        tl = float(P0["tlag"][u, pv_idx].detach().cpu().item()) / phi_eff
+        if math.isfinite(tl) and tl > 0.0:
+            for _ in range(min(nlag, 2)):
+                lags.append(tl)
+
+    aa = float(batch.c["aa"][u, mv_idx].detach().cpu().item()) if "aa" in batch.c else 0.0
+    if 0.05 < aa < 0.999:
+        lags.append(-1.0 / math.log(aa))
+
+    # Discrete causal loop + wiring transport delay (ticks)
+    theta_wire_t = max(0.0, float(delay_ticks)) + 0.5 * max(0, int(period_ticks) - 1) + 0.5
+    is_integ = ("integ" in batch.c) and (float(batch.c["integ"][u, pv_idx].detach().cpu().item()) > 0.5)
+    g_scale = max(float(kp_gain_frac), 1e-3) / 0.45
+
+    if is_integ:
+        tint = float(batch.c["tint"][u, pv_idx].detach().cpu().item()) if "tint" in batch.c else 30.0
+        k_prime = mag_k_eff / max(tint, 1.0)
+        theta_tot = dead_t + theta_rhp_t + sum(lags) + theta_wire_t
+        tau_c = max(1.8 * theta_tot, 6.0)
+        kp_mag = g_scale * osc_gain_derate / max(k_prime * (tau_c + theta_tot), 1e-6)
+        kp_mag = min(kp_mag, 2.0, (1.5 * g_scale) / max(mag_k_eff, 0.25))
+        kp_mag = max(0.005, kp_mag)
+        tau_cross = 1.0 / max(kp_mag * k_prime, 1e-6)
+        ti_ticks = max(4.0 * (tau_c + theta_tot), 4.0 * tau_cross, 8.0)
+        ti_ticks = min(ti_ticks, 2000.0)
+    else:
+        lags.sort(reverse=True)
+        tau_1 = lags[0] if lags else 4.0
+        tau_2 = lags[1] if len(lags) > 1 else 0.0
+        tau_rest = sum(lags[2:]) if len(lags) > 2 else 0.0
+        # Skogestad Half-Rule reduction to FOPDT
+        tau_eff = tau_1 + 0.5 * tau_2
+        theta_lags = 0.5 * tau_2 + tau_rest
+        theta_tot = dead_t + theta_rhp_t + theta_lags + theta_wire_t
+
+        tau_c = max(1.6 * theta_tot, 2.5)
+        kp_loop_simc = g_scale * osc_gain_derate * (0.55 * tau_eff / max(tau_c + theta_tot, 1.0))
+        kp_loop = min(float(kp_gain_frac) * osc_gain_derate, kp_loop_simc)
+        kp_mag = max(0.005, min(2.0, kp_loop / max(mag_k_eff, 0.25)))
+        kp_loop_eff = kp_mag * mag_k_eff
+
+        # Dual SIMC stability lower bound: lag-damping bound + dead-time integral phase-margin bound
+        ti_damp = (2.8 * kp_loop_eff * tau_eff) / ((1.0 + kp_loop_eff) ** 2)
+        ti_dead = kp_loop_eff * (tau_c + theta_tot)
+        ti_ticks = max(2.5, ti_damp, ti_dead, min(tau_eff, 4.0 * (tau_c + theta_tot)))
+        ti_ticks = min(ti_ticks, 600.0)
+
+    kp = sign_k * kp_mag
+    ti = max(1.0, ti_ticks * dt_u * float(ti_mult))
     return pv_idx, float(kp), float(ti)
+
+
+def _apply_mimo_blt_detuning(
+    channels: list[ChannelWiringSpec],
+    *,
+    P0: Mapping[str, torch.Tensor],
+    u: int,
+    dt_u: float,
+    skip_indices: frozenset[int] = frozenset(),
+) -> list[ChannelWiringSpec]:
+    """Apply per-unit decentralized MIMO BLT detuning when `>= 2` simultaneous `outer_pi_sp` loops couple strongly.
+
+    Strictly per-unit (batch-size, ordering, and rebucketing invariant) and sign-preserving so
+    `certify_channel_write_point_prior` signs never change. Channels in `skip_indices` (e.g.
+    intentional mistuned inner-PI stress channels) are left untouched.
+    """
+    outer_pos = [
+        idx
+        for idx, ch in enumerate(channels)
+        if ch.role == "outer_pi_sp" and ch.inner_pv_idx is not None and ch.mv_idx is not None
+    ]
+    if len(outer_pos) < 2 or "K" not in P0:
+        return channels
+    K_u = P0["K"][u].detach().cpu()
+    pvs = [int(channels[idx].inner_pv_idx) for idx in outer_pos]  # type: ignore[arg-type]
+    mvs = [int(channels[idx].mv_idx) for idx in outer_pos]  # type: ignore[arg-type]
+    K_sub = K_u[pvs][:, mvs].to(torch.float64)
+    if not bool(torch.isfinite(K_sub).all().item()):
+        return channels
+    D_diag = torch.diag(K_sub)
+    if not bool((D_diag.abs() > 1e-6).all().item()):
+        return channels
+    try:
+        E = (K_sub - torch.diag(D_diag)) @ torch.diag(1.0 / D_diag)
+        rho_E = float(torch.linalg.eigvals(E).abs().max().item())
+        ki_vec = torch.tensor(
+            [float(channels[idx].kp) / max(float(channels[idx].ti) / max(dt_u, 1e-3), 1e-6) for idx in outer_pos],
+            dtype=torch.float64,
+        )
+        eigs_m = torch.linalg.eigvals(K_sub * ki_vec[None, :])
+        re_e = eigs_m.real
+        im_e = eigs_m.imag.abs()
+        min_zeta = float((re_e / torch.hypot(re_e, im_e).clamp_min(1e-9)).min().item())
+    except RuntimeError:
+        return channels
+
+    if (not math.isfinite(rho_E)) or (not math.isfinite(min_zeta)):
+        return channels
+    if rho_E <= 0.70 and min_zeta >= 0.50:
+        return channels
+
+    F_blt = max(1.0, 1.0 + 1.5 * max(0.0, rho_E - 0.50))
+    if min_zeta < 0.50:
+        F_blt = max(F_blt, 2.0 / max(min_zeta, 0.15))
+    F_blt = min(F_blt, 6.0)
+    if F_blt <= 1.0 + 1e-6:
+        return channels
+
+    out = list(channels)
+    for idx in outer_pos:
+        if idx in skip_indices:
+            continue
+        ch = out[idx]
+        kp_s = float(ch.kp)
+        sgn = 1.0 if kp_s >= 0.0 else -1.0
+        new_kp = sgn * max(0.005, abs(kp_s) / F_blt)
+        new_ti = max(1.0, min(2000.0 * max(dt_u, 1e-3), float(ch.ti) * F_blt))
+        out[idx] = replace(ch, kp=new_kp, ti=new_ti)
+    return out
 
 
 def enumerate_valid_wiring_templates_for_unit(
@@ -864,6 +1119,8 @@ def enumerate_valid_wiring_templates_for_unit(
                 P0=P0,
                 kp_gain_frac=mid_kp_frac,
                 ti_mult=mid_ti_mult,
+                st0=st0_base,
+                st0_unit_idx=0,
             )
             pv_unit, pv_off, pv_sc, sp_lo, sp_hi = _extract_unit_pv_info(
                 batch, u, pv_idx, pm=pm, t0=t0, yt0_u=yt0_u
@@ -2388,20 +2645,14 @@ def compile_work_order(
     # Enumerate capability-valid templates per unit & draw ONE wiring per instance via sample_single_wiring_per_instance
     per_unit_specs: list[tuple[ChannelWiringSpec, ...]] = []
     unit_wiring_ids: list[str] = []
-    mid_kp = 0.5 * (float(recipe.kp_gain_frac_range[0]) + float(recipe.kp_gain_frac_range[1]))
-    mid_ti = 0.5 * (float(recipe.ti_mult_range[0]) + float(recipe.ti_mult_range[1]))
-    need_p0 = (recipe.wp_prior_certification != "uncertified") or (float(recipe.outer_pi_cross_pv_cascade_prob) > 0.0)
-    P0_cert = b_work.params(b_work.seg_at(0), 0) if need_p0 else None
+    unit_mistuned_flags: list[tuple[bool, ...]] = []
+    P0_wo = b_work.params(b_work.seg_at(0), 0)
     t0_wo = b_work.task(b_work.seg_at(0), 0) if float(recipe.outer_pi_cross_pv_cascade_prob) > 0.0 else None
-    st0_wo = reset(b_work, calm=True) if float(recipe.outer_pi_cross_pv_cascade_prob) > 0.0 else None
+    st0_wo = reset(b_work, calm=True)
     pm_wo = b_work.meta.get("phys_map") if float(recipe.outer_pi_cross_pv_cascade_prob) > 0.0 else None
 
     for u in range(n):
-        caps_u_wo = (
-            inspect_plant_port_capabilities(b_work, episode=u, builtin_regulators=builtin_regulators)
-            if float(recipe.outer_pi_cross_pv_cascade_prob) > 0.0
-            else None
-        )
+        caps_u_wo = inspect_plant_port_capabilities(b_work, episode=u, builtin_regulators=builtin_regulators)
         templates_u = enumerate_valid_wiring_templates_for_unit(
             b_work,
             u,
@@ -2419,13 +2670,16 @@ def compile_work_order(
         )[0]
         unit_wiring_ids.append(chosen_tpl.template_id)
 
-        # Per-unit, per-channel stateless transport & inner-PI tuning parameterization
+        # Per-unit, per-channel stateless transport & SIMC inner-PI tuning parameterization
         claimed_inner_pvs: set[int] = {
             int(c0.inner_pv_idx)
             for c0 in chosen_tpl.channels
             if c0.role == "outer_pi_sp" and c0.inner_pv_idx is not None
         }
         mat_channels: list[ChannelWiringSpec] = []
+        mistuned_u: list[bool] = []
+        mistuned_idx: set[int] = set()
+        dt_u = max(float(b_work.c["dt"][u].detach().cpu().item()), 1e-3)
         for j, ch in enumerate(chosen_tpl.channels):
             h_per = _mix_u64(int(seed), dev_keys[u], j, "period_ticks")
             h_del = _mix_u64(int(seed), dev_keys[u], j, "delay_ticks")
@@ -2442,32 +2696,28 @@ def compile_work_order(
             write_sc_j = ch.write_scale
             sp_lo_j = ch.sp_lo
             sp_hi_j = ch.sp_hi
+            is_mistuned_j = False
             if ch.role == "outer_pi_sp":
                 h_kp = _mix_u64(int(seed), dev_keys[u], j, "kp_gain_frac")
                 h_ti = _mix_u64(int(seed), dev_keys[u], j, "ti_mult")
                 kp_frac = _uniform_range(h_kp, float(recipe.kp_gain_frac_range[0]), float(recipe.kp_gain_frac_range[1]))
                 ti_m = _uniform_range(h_ti, float(recipe.ti_mult_range[0]), float(recipe.ti_mult_range[1]))
 
-                used_opp_cascade = False
+                pv_override: Optional[int] = pv_idx_j
                 if (
                     float(recipe.outer_pi_cross_pv_cascade_prob) > 0.0
-                    and P0_cert is not None
-                    and "K" in P0_cert
-                    and caps_u_wo is not None
+                    and "K" in P0_wo
                     and t0_wo is not None
-                    and st0_wo is not None
                 ):
                     h_cross = _mix_u64(int(seed), dev_keys[u], j, "outer_pi_cross_pv_v1")
                     if (
                         _u64_to_unit_float(h_cross) < float(recipe.outer_pi_cross_pv_cascade_prob)
                         and len(caps_u_wo[j].eligible_inner_pvs) >= 2
                     ):
-                        K_u = P0_cert["K"][u].detach().cpu()
-                        dead_u = P0_cert["dead"][u].detach().cpu() if "dead" in P0_cert else None
-                        p1r_u = P0_cert["p1r"][u].detach().cpu() if "p1r" in P0_cert else None
+                        K_u = P0_wo["K"][u].detach().cpu()
+                        dead_u = P0_wo["dead"][u].detach().cpu() if "dead" in P0_wo else None
                         integ_u = b_work.c["integ"][u].detach().cpu() if "integ" in b_work.c else None
                         ck_u = b_work.c["curve_kind"][u].detach().cpu() if "curve_kind" in b_work.c else None
-                        dt_u = max(float(b_work.c["dt"][u].detach().cpu().item()), 1e-3)
                         prim_pv = int(caps_u_wo[j].eligible_inner_pvs[0])
                         k_prim = float(K_u[prim_pv, j].item())
                         if abs(k_prim) > 1e-5:
@@ -2491,17 +2741,7 @@ def compile_work_order(
                                     best_mag = mag_rc
                                     best_r = rc
                             if best_r is not None:
-                                k_opp = float(K_u[best_r, j].item())
-                                sgn_opp = 1.0 if k_opp > 0.0 else -1.0
-                                kp_mag_opp = max(0.05, min(2.0, float(kp_frac) / max(abs(k_opp), 0.25)))
-                                kp_j = sgn_opp * kp_mag_opp
-                                if p1r_u is not None:
-                                    pole_r = abs(float(p1r_u[best_r, j].item()))
-                                    base_tau_s = dt_u / max(pole_r, 0.05)
-                                else:
-                                    base_tau_s = 4.0 * dt_u
-                                base_ti_s = max(2.5 * dt_u, min(12.0 * dt_u, base_tau_s))
-                                ti_j = max(1.0, base_ti_s * float(ti_m))
+                                pv_override = int(best_r)
                                 pv_idx_j = int(best_r)
                                 (
                                     write_unit_j,
@@ -2515,12 +2755,38 @@ def compile_work_order(
                                 if ch.inner_pv_idx is not None:
                                     claimed_inner_pvs.discard(int(ch.inner_pv_idx))
                                 claimed_inner_pvs.add(int(best_r))
-                                used_opp_cascade = True
 
-                if not used_opp_cascade:
-                    kp_j = float(ch.kp) * (kp_frac / max(mid_kp, 1e-9))
-                    ti_j = max(1.0, float(ch.ti) * (ti_m / max(mid_ti, 1e-9)))
+                # Unified SIMC derivation with exact materialized transport timing & operating point
+                pv_idx_j, kp_j, ti_j = _derive_inner_pi_params(
+                    b_work,
+                    u,
+                    j,
+                    caps_u_wo[j],
+                    P0=P0_wo,
+                    kp_gain_frac=kp_frac,
+                    ti_mult=ti_m,
+                    pv_idx_override=pv_override,
+                    period_ticks=per_t,
+                    delay_ticks=del_t,
+                    st0=st0_wo,
+                    st0_unit_idx=u,
+                )
 
+                # Explicit mistuned inner-PI stress regime (preserves underdamped/oscillatory loops!)
+                if float(recipe.inner_pi_mistune_prob) > 0.0:
+                    h_mis = _mix_u64(int(seed), dev_keys[u], j, "inner_pi_mistune_v1")
+                    if _u64_to_unit_float(h_mis) < float(recipe.inner_pi_mistune_prob):
+                        h_mkp = _mix_u64(int(seed), dev_keys[u], j, "inner_pi_mistune_kp_v1")
+                        h_mti = _mix_u64(int(seed), dev_keys[u], j, "inner_pi_mistune_ti_v1")
+                        mkp = _uniform_range(h_mkp, 2.0, 2.8)
+                        mti = _uniform_range(h_mti, 0.25, 0.42)
+                        sgn_k = 1.0 if kp_j >= 0.0 else -1.0
+                        kp_j = sgn_k * min(3.0, max(0.01, abs(kp_j) * mkp))
+                        ti_j = max(1.0, ti_j * mti)
+                        is_mistuned_j = True
+                        mistuned_idx.add(j)
+
+            mistuned_u.append(is_mistuned_j)
             ch_mat = replace(
                 ch,
                 inner_pv_idx=pv_idx_j,
@@ -2538,6 +2804,14 @@ def compile_work_order(
                 expose_role_to_policy=recipe.expose_role_to_policy,
             )
             mat_channels.append(ch_mat)
+        mat_channels = _apply_mimo_blt_detuning(
+            mat_channels,
+            P0=P0_wo,
+            u=u,
+            dt_u=dt_u,
+            skip_indices=frozenset(mistuned_idx),
+        )
+        unit_mistuned_flags.append(tuple(mistuned_u))
         if recipe.wp_prior_certification != "uncertified":
             full_u_chs = tuple(mat_channels)
             cert_channels: list[ChannelWiringSpec] = []
@@ -2555,7 +2829,7 @@ def compile_work_order(
                             j,
                             ch_mat,
                             disclose=True,
-                            P0=P0_cert,
+                            P0=P0_wo,
                             unit_channels=full_u_chs,
                         )
                 cert_channels.append(ch_mat)
@@ -2609,6 +2883,9 @@ def compile_work_order(
         auth_schedule=auth_sched,
         readback_spec=eff_rb_spec,
     )
+    if any(any(row) for row in unit_mistuned_flags):
+        b_wired.meta = dict(b_wired.meta)
+        b_wired.meta["unit_inner_pi_mistuned"] = tuple(unit_mistuned_flags)
     return _finalize_work_order(
         compiled_batch=b_wired,
         recipe=recipe,

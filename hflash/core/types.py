@@ -858,6 +858,7 @@ class ProcessBatch:
             "unit_device_capabilities",
             "unit_upper_write_points",
             "unit_inner_loop_impls",
+            "unit_inner_pi_mistuned",
             "unit_task_weights",
             "unit_action_seeds",
             "unit_noise_keys",

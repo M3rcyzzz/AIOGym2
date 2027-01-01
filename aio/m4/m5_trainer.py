@@ -488,6 +488,7 @@ class M5Ticket:
     outer_pi_certified_dir_prob: float = 0.0
     wiring_mode_weights: Optional[tuple[float, ...]] = None
     outer_pi_cross_pv_cascade_prob: float = 0.0
+    inner_pi_mistune_prob: float = 0.0
 
 
 def sample_v50_ticket(step_idx: int, train_cfg: M5TrainConfig) -> M5Ticket:
@@ -611,6 +612,7 @@ def sample_v50_ticket(step_idx: int, train_cfg: M5TrainConfig) -> M5Ticket:
 def _build_work_order_recipe(ticket: M5Ticket, *, steps: int) -> WorkOrderRecipe:
     cert_p = float(getattr(ticket, "outer_pi_certified_dir_prob", 0.0))
     cross_p = float(getattr(ticket, "outer_pi_cross_pv_cascade_prob", 0.0))
+    mistune_p = float(getattr(ticket, "inner_pi_mistune_prob", 0.0))
     wm_weights = getattr(ticket, "wiring_mode_weights", None)
     wp_cert_mode = (
         "uncertified"
@@ -666,6 +668,7 @@ def _build_work_order_recipe(ticket: M5Ticket, *, steps: int) -> WorkOrderRecipe
         wp_prior_certification=wp_cert_mode,
         wp_prior_certified_prob=wp_cert_prob,
         outer_pi_cross_pv_cascade_prob=cross_p,
+        inner_pi_mistune_prob=mistune_p,
     )
 
 

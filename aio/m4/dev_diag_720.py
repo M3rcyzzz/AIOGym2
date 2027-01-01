@@ -581,7 +581,9 @@ def _attach_dev_fault_wiring(
             if not cap.active:
                 continue
             if (not outer_assigned) and (not cap.has_builtin_regulator) and len(cap.eligible_inner_pvs) > 0:
-                pv_idx, kp, ti = _derive_inner_pi_params(batch, u, cap.port_idx, cap, P0=P0)
+                pv_idx, kp, ti = _derive_inner_pi_params(
+                    batch, u, cap.port_idx, cap, P0=P0, st0=st0, st0_unit_idx=u
+                )
                 pv_unit, pv_off, pv_sc, sp_lo, sp_hi = _extract_unit_pv_info(
                     batch, u, pv_idx, pm=pm, t0=t0, yt0_u=st0.yt[u]
                 )

@@ -700,7 +700,7 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
     assert len(notes["timeline"]) == 5
     assert "AIO M.2.30M.OmniPlan" in notes["status"]["pill"]
     assert "AIO M.6.2.250M.ZeroKnob" in notes["status"]["pill"]
-    assert "57.38" in notes["status"]["pill"]
+    assert "58.54" in notes["status"]["pill"]
     assert "AIO M.2.30M.OmniPlan" in notes["sim_rl"]["title"]
     assert "AIO M.6.2.250M.ZeroKnob" in notes["sim_rl"]["title"]
     assert "+50.49" in notes["sim_rl"]["title"]
@@ -833,7 +833,7 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
         else:
             assert mpc_row["v"][idx] == f"{tr_ref['static_mpc_score']:.2f}"
     for note_txt in (main_chart["note"], main_chart["note_zh"]):
-        for expected in ("57.38", "61.05", "68.56", "69.84", "77.11"):
+        for expected in ("58.54", "62.64", "66.77", "69.84", "77.11"):
             assert expected in note_txt
 
     # ZH 11-track summary & held-out mechanistic table cells are fully localized via v_zh
@@ -848,7 +848,7 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
     ):
         assert en_only not in summary_zh_cells
     for zh_expected in (
-        "57.38", "61.05", "68.56", "69.84", "77.11", "42.43",
+        "58.54", "62.64", "66.77", "69.84", "77.11", "44.97",
         "损失 15.00", "损失 2.56", "0 跳停", "原始损失附注", "外环 PI 串级",
     ):
         assert zh_expected in summary_zh_cells
