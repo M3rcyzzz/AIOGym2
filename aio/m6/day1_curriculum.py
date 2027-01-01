@@ -71,6 +71,9 @@ DAY1_OUTER_PI_CERT_PROB: float = 0.50
 # 45% opposite-sign (-1.0) write-point cascades (discharge/cooling flow PID driving outer CV
 # in opposite direction to +1.0 feed flow PID cascades!)
 DAY1_OUTER_PI_CROSS_PV_PROB: float = 0.45
+# 15% mistuned inner-PI stress rate on non-quiet wired tickets so Day-1 training covers BOTH
+# well-tuned SIMC loops AND underdamped/oscillatory mistuned inner PIs (#8273542955)
+DAY1_INNER_PI_MISTUNE_PROB: float = 0.15
 
 # Weights corresponding to WorkOrderRecipe.wiring_modes = ("all_direct", "all_sp", "mixed_direct_sp")
 DAY1_WIRING_MODE_WEIGHTS: tuple[float, float, float] = (0.20, 0.40, 0.40)
@@ -291,6 +294,7 @@ def sample_day1_wired_rich_ticket(
     outer_pi_certified_dir_prob: float = DAY1_OUTER_PI_CERT_PROB,
     wiring_mode_weights: tuple[float, float, float] = DAY1_WIRING_MODE_WEIGHTS,
     outer_pi_cross_pv_cascade_prob: float = DAY1_OUTER_PI_CROSS_PV_PROB,
+    inner_pi_mistune_prob: float = DAY1_INNER_PI_MISTUNE_PROB,
 ) -> SearchTicket:
     """Statelessly sample one 4-slot Day-1 mixed-wiring + short-lag-majority ticket.
 
@@ -315,6 +319,7 @@ def sample_day1_wired_rich_ticket(
     eff_mother = int(max_batch_mech) if max_batch_mother is None else int(max_batch_mother)
     cert_p = float(outer_pi_certified_dir_prob) if use_work_order else 0.0
     cross_p = float(outer_pi_cross_pv_cascade_prob) if use_work_order else 0.0
+    mistune_p = float(inner_pi_mistune_prob) if use_work_order else 0.0
     wm_w = wiring_mode_weights if use_work_order else None
 
     def _lin_bsz(sh_name: str) -> int:
@@ -375,6 +380,7 @@ def sample_day1_wired_rich_ticket(
             None, None, None, pm, k0, pre_m, quiet, bool(use_work_order), _lin_bsz(sh), e_seed, w_seed, a_seed,
             outer_pi_certified_dir_prob=cert_p, wiring_mode_weights=wm_w,
             outer_pi_cross_pv_cascade_prob=cross_p,
+            inner_pi_mistune_prob=(0.0 if quiet else mistune_p),
         )
 
     # ------------------------------------------------------------------
@@ -415,6 +421,7 @@ def sample_day1_wired_rich_ticket(
                 outer_pi_certified_dir_prob=(cert_p if wired else 0.0),
                 wiring_mode_weights=(wm_w if wired else None),
                 outer_pi_cross_pv_cascade_prob=(cross_p if wired else 0.0),
+                inner_pi_mistune_prob=(mistune_p if (wired and not quiet) else 0.0),
             )
 
         sh = str(
@@ -438,6 +445,7 @@ def sample_day1_wired_rich_ticket(
             outer_pi_certified_dir_prob=(cert_p if wired else 0.0),
             wiring_mode_weights=(wm_w if wired else None),
             outer_pi_cross_pv_cascade_prob=(cross_p if wired else 0.0),
+            inner_pi_mistune_prob=(mistune_p if (wired and not quiet) else 0.0),
         )
 
     # ------------------------------------------------------------------
@@ -483,6 +491,7 @@ def sample_day1_wired_rich_ticket(
             outer_pi_certified_dir_prob=(cert_p if wired else 0.0),
             wiring_mode_weights=(wm_w if wired else None),
             outer_pi_cross_pv_cascade_prob=(cross_p if wired else 0.0),
+            inner_pi_mistune_prob=(mistune_p if (wired and not quiet) else 0.0),
         )
 
     if s3_dom == "hflash_mother" and en_mo:
@@ -499,6 +508,7 @@ def sample_day1_wired_rich_ticket(
             outer_pi_certified_dir_prob=(cert_p if wired else 0.0),
             wiring_mode_weights=(wm_w if wired else None),
             outer_pi_cross_pv_cascade_prob=(cross_p if wired else 0.0),
+            inner_pi_mistune_prob=(mistune_p if (wired and not quiet) else 0.0),
         )
 
     cf, cz, ct = _deck_pick(M5_COMP_COMBOS, s3_sub_idx, bs, "day1_s3_comp")
@@ -520,6 +530,7 @@ def sample_day1_wired_rich_ticket(
 __all__ = [
     "DAY1_DEFAULT_QUIET_PROB",
     "DAY1_GAMMA",
+    "DAY1_INNER_PI_MISTUNE_PROB",
     "DAY1_NON_QUIET_FAMILIES",
     "DAY1_OUTER_PI_CERT_PROB",
     "DAY1_OUTER_PI_CROSS_PV_PROB",

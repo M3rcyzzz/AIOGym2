@@ -144,7 +144,7 @@ def test_issue_808_hold_and_static_mpc_identical_reference_columns_under_locked_
     # Reproduce the exact Issue #808 live-vs-locked per-unit discrepancies on CPU
     mpc_overrides = {
         "siso-1x1": {7: 60.112388},
-        "wired-cascade-12x5": {6: 70.452705},
+        "wired-cascade-12x5": {6: 59.796961},
         "scale-invariance-n48": {2: 26.173326},
         "invariance-adaptation": {10: 86.378829},
     }
@@ -201,7 +201,7 @@ def test_issue_808_hold_and_static_mpc_identical_reference_columns_under_locked_
         assert comp["static_mpc_ref_source"] == "locked_refs"
         assert comp["paired_stats_static_mpc_source"] == "locked_refs"
         assert comp["mpc_comparable_count"] == 8
-        assert comp["mpc_comparable_mean"] == 68.56
+        assert comp["mpc_comparable_mean"] == 66.77
         assert comp["mpc_comparable_safe_pct"] == 100.0
         if name != "static_mpc":
             assert "static_mpc_repro_audit" not in rep
@@ -222,9 +222,9 @@ def test_issue_808_hold_and_static_mpc_identical_reference_columns_under_locked_
     wc_row = sm_tracks["wired-cascade-12x5"]
     ia_row = sm_tracks["invariance-adaptation"]
 
-    assert wc_row["static_mpc_score"] == 23.19
-    assert wc_row["static_mpc_mean_raw_loss"] == pytest.approx(92.944157, abs=1e-6)
-    assert wc_row["static_mpc_worst_10pct_raw_recovery"] == pytest.approx(-5449.2614, abs=1e-4)
+    assert wc_row["static_mpc_score"] == 8.85
+    assert wc_row["static_mpc_mean_raw_loss"] == pytest.approx(78.910068, abs=1e-6)
+    assert wc_row["static_mpc_worst_10pct_raw_recovery"] == pytest.approx(-5328.9043, abs=1e-4)
     assert wc_row["static_mpc_ref_source"] == "locked_refs"
 
     assert ia_row["static_mpc_score"] == 62.63
@@ -234,7 +234,7 @@ def test_issue_808_hold_and_static_mpc_identical_reference_columns_under_locked_
 
     # Live evaluated Static-MPC columns stay clearly distinguished from the frozen reference columns
     assert wc_row["mean_raw_loss"] != wc_row["static_mpc_mean_raw_loss"]
-    assert wc_row["mean_raw_loss"] == pytest.approx(91.633139, abs=1e-4)
+    assert wc_row["mean_raw_loss"] == pytest.approx(77.599051, abs=1e-4)
     assert ia_row["mean_raw_loss"] != ia_row["static_mpc_mean_raw_loss"]
     assert ia_row["mean_raw_loss"] == pytest.approx(14.838262, abs=1e-4)
     assert ia_row["worst_10pct_raw_recovery"] == pytest.approx(-462.0777, abs=1e-3)
@@ -252,8 +252,8 @@ def test_issue_808_hold_and_static_mpc_identical_reference_columns_under_locked_
     assert wc_a["n_comparable_units"] == 16 and wc_a["n_units_total"] == 16
     assert wc_a["none_mask_match"] is True and wc_a["batch_sha256_match"] is True
     assert wc_a["max_abs_unit_idx"] == 6
-    assert wc_a["max_abs_unit_live_loss"] == pytest.approx(70.452705, abs=1e-6)
-    assert wc_a["max_abs_unit_locked_loss"] == pytest.approx(91.428985, abs=1e-6)
+    assert wc_a["max_abs_unit_live_loss"] == pytest.approx(59.796961, abs=1e-6)
+    assert wc_a["max_abs_unit_locked_loss"] == pytest.approx(80.773241, abs=1e-6)
     assert wc_a["max_abs_unit_diff"] == pytest.approx(20.976280, abs=1e-5)
 
     ia_a = audit["tracks"]["invariance-adaptation"]
@@ -308,7 +308,7 @@ def test_issue_808_subset_tracks_preserves_full_locked_reference_columns(
     cm = rep_m["composite_11_track"]
     assert ch["mpc_comparable_tracks"] == cm["mpc_comparable_tracks"]
     assert ch["mpc_comparable_count"] == cm["mpc_comparable_count"] == 8
-    assert ch["mpc_comparable_mean"] == cm["mpc_comparable_mean"] == 68.56
+    assert ch["mpc_comparable_mean"] == cm["mpc_comparable_mean"] == 66.77
     # Unselected comparable track `invariance-adaptation` has no live score -> paired eval mean is None
     assert ch["aio_on_mpc_comparable_mean"] is None
     assert cm["aio_on_mpc_comparable_mean"] is None
@@ -378,8 +378,8 @@ def test_extract_locked_static_mpc_v2_tracks_canonical_and_fallback() -> None:
     assert extracted["siso-1x1"]["bench_score"] is None
     assert "mean_raw_loss" not in extracted["siso-1x1"]
     assert extracted["scale-invariance-n48"]["bench_score"] is None
-    assert extracted["wired-cascade-12x5"]["bench_score"] == pytest.approx(23.1949, abs=1e-4)
-    assert extracted["wired-cascade-12x5"]["mean_raw_loss"] == pytest.approx(92.944157, abs=1e-6)
+    assert extracted["wired-cascade-12x5"]["bench_score"] == pytest.approx(8.8529, abs=1e-4)
+    assert extracted["wired-cascade-12x5"]["mean_raw_loss"] == pytest.approx(78.910068, abs=1e-6)
     assert extracted["invariance-adaptation"]["bench_score"] == pytest.approx(62.6339, abs=1e-4)
     assert extracted["invariance-adaptation"]["mean_raw_loss"] == pytest.approx(13.053518, abs=1e-6)
 

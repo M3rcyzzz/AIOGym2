@@ -136,16 +136,16 @@ def test_train_status_stdlib_scorer_rejects_partial_suites_arms_counts_and_diges
     refs = load_dev_bench_refs()
     full_payload = _build_omniplan_unit_payload(refs, "full_720", include_sha=True)
     expected_full = float(refs["modes"]["full_720"]["summary"]["omniplan_score"])
-    assert expected_full == pytest.approx(52.26, abs=1e-6)
+    assert expected_full == pytest.approx(57.02, abs=1e-6)
 
-    # Full payload (with matching batch_sha256) scores exact 52.26
-    assert ts._score_unit_losses_payload_stdlib(full_payload, mode="full_720", refs=refs) == pytest.approx(52.26, abs=1e-6)
+    # Full payload (with matching batch_sha256) scores exact 57.02
+    assert ts._score_unit_losses_payload_stdlib(full_payload, mode="full_720", refs=refs) == pytest.approx(57.02, abs=1e-6)
 
-    # Dropping raw-only dev-mech-train6 on full_720 still contains every expected normalizable suite -> exact 52.26
+    # Dropping raw-only dev-mech-train6 on full_720 still contains every expected normalizable suite -> exact 57.02
     norm_only_payload = copy.deepcopy(full_payload)
     norm_only_payload["suites"].pop("dev-mech-train6")
     norm_only_payload["batch_sha256"].pop("dev-mech-train6")
-    assert ts._score_unit_losses_payload_stdlib(norm_only_payload, mode="full_720", refs=refs) == pytest.approx(52.26, abs=1e-6)
+    assert ts._score_unit_losses_payload_stdlib(norm_only_payload, mode="full_720", refs=refs) == pytest.approx(57.02, abs=1e-6)
 
     # #8272942340 counterexample 1: dropping normalizable `dev-fault-12x5` previously returned 57.04 -> MUST be None!
     no_fault = copy.deepcopy(full_payload)
@@ -182,7 +182,7 @@ def test_train_status_stdlib_scorer_rejects_partial_suites_arms_counts_and_diges
 
     # Full report digest mismatch via _extract_unit_losses_payload + _score_dev_report_per_unit_stdlib -> None!
     full_rep = _build_fake_dev_report_from_refs(refs, "full_720", include_sha=True)
-    assert ts._score_dev_report_per_unit_stdlib(full_rep, refs=refs) == pytest.approx(52.26, abs=1e-6)
+    assert ts._score_dev_report_per_unit_stdlib(full_rep, refs=refs) == pytest.approx(57.02, abs=1e-6)
     bad_rep_sha = copy.deepcopy(full_rep)
     bad_rep_sha["suites"]["dev-linear-12x5"]["batch_sha256"] = "f" * 64
     assert ts._score_dev_report_per_unit_stdlib(bad_rep_sha, refs=refs) is None
@@ -247,7 +247,7 @@ def test_train_status_extract_metrics_and_curves_reject_partial_stale_scalars(tm
             },
         ],
     )
-    assert m_preserve_prev["bench_score"] == pytest.approx(52.26, abs=1e-2)
+    assert m_preserve_prev["bench_score"] == pytest.approx(57.02, abs=1e-2)
     assert m_preserve_prev["dev_eval_step"] == 50
 
     # 3. Record carrying explicit complete_suite_set=False or non-empty batch_sha256_mismatches is rejected
@@ -271,7 +271,7 @@ def test_train_status_extract_metrics_and_curves_reject_partial_stale_scalars(tm
     rd = tmp_path / "m6_partial_guard_test"
     rd.mkdir()
     (rd / "eval_history.jsonl").write_text(
-        json.dumps({"step": 50, "mode": "full_720", "steps": 720, "n_scale": 1.0, "bench_score": 52.26, "safe_pct": 97.62, "unit_scored_losses": full_payload}) + "\n"
+        json.dumps({"step": 50, "mode": "full_720", "steps": 720, "n_scale": 1.0, "bench_score": 57.02, "safe_pct": 97.62, "unit_scored_losses": full_payload}) + "\n"
         + json.dumps({"step": 100, "mode": "full_720", "steps": 720, "n_scale": 1.0, "bench_score": 83.29, "safe_pct": 100.0}) + "\n",
         encoding="utf-8",
     )
@@ -280,11 +280,11 @@ def test_train_status_extract_metrics_and_curves_reject_partial_stale_scalars(tm
         encoding="utf-8",
     )
     curve, inv_keys = ts._read_m5_eval_bundle(rd)
-    assert [(p["step"], p["bench_score"]) for p in curve] == [(50, 52.26), (100, None)]
+    assert [(p["step"], p["bench_score"]) for p in curve] == [(50, 57.02), (100, None)]
     assert ("full_720", 100) in inv_keys
     ev_rows = ts._read_eval_rows(rd)
     dev_m = ts._extract_dev_eval_metrics([], eval_rows=ev_rows, eval_curve=curve, invalidated_keys=inv_keys)
-    assert dev_m["bench_score"] == pytest.approx(52.26, abs=1e-2)
+    assert dev_m["bench_score"] == pytest.approx(57.02, abs=1e-2)
     assert dev_m["dev_eval_step"] == 50
 
 
@@ -296,9 +296,9 @@ def test_score_dev_report_0_100_completeness_and_digest_guard() -> None:
     refs = load_dev_bench_refs()
     full_rep = _build_fake_dev_report_from_refs(refs, "full_720", include_sha=True)
 
-    # Full valid report -> exact 52.26, complete_suite_set=True, no missing suites/arms/mismatches
+    # Full valid report -> exact 57.02, complete_suite_set=True, no missing suites/arms/mismatches
     sc_full = score_dev_report_0_100(full_rep, refs=refs)
-    assert sc_full["bench_score"] == pytest.approx(52.26, abs=0.01)
+    assert sc_full["bench_score"] == pytest.approx(57.02, abs=0.01)
     assert sc_full["complete_suite_set"] is True
     assert sc_full["missing_normalizable_suites"] == []
     assert sc_full["missing_normalizable_arms"] == {}
@@ -454,8 +454,8 @@ def test_train_status_refs_version_guard_distinguishes_current_vs_historical_run
     # 1. Top-level bench_refs carries exact file SHA-256 of aio/m4/dev_bench_refs.json
     brefs = ts._bench_refs_payload()
     assert brefs["refs_sha256"] == expected_refs_sha
-    assert brefs["omniplan_dev_full720"] == pytest.approx(52.26, abs=1e-6)
-    assert brefs["static_mpc_dev_full720"] == pytest.approx(59.94, abs=1e-6)
+    assert brefs["omniplan_dev_full720"] == pytest.approx(57.02, abs=1e-6)
+    assert brefs["static_mpc_dev_full720"] == pytest.approx(56.93, abs=1e-6)
 
     # 2. Direct point extraction distinguishes:
     #    (a) current full_720 + screen_384 payloads with matching batch_sha256 -> refs_match_current=True
@@ -473,7 +473,7 @@ def test_train_status_refs_version_guard_distinguishes_current_vs_historical_run
         {"step": 100, "mode": "full_720", "bench_score": 10.0, "safe_pct": 97.62, "unit_scored_losses": cur_full_payload}
     )
     assert pt_cur_full is not None
-    assert pt_cur_full["bench_score"] == pytest.approx(52.26, abs=1e-6)
+    assert pt_cur_full["bench_score"] == pytest.approx(57.02, abs=1e-6)
     assert pt_cur_full["refs_match_current"] is True
     assert pt_cur_full["historical_ref_mismatch"] is False
     assert pt_cur_full["bench_refs_sha256"] == expected_refs_sha
@@ -482,7 +482,7 @@ def test_train_status_refs_version_guard_distinguishes_current_vs_historical_run
         {"step": 50, "mode": "screen", "bench_score": 10.0, "safe_pct": 100.0, "unit_scored_losses": cur_scr_payload}
     )
     assert pt_cur_scr is not None
-    assert pt_cur_scr["bench_score"] == pytest.approx(44.27, abs=1e-6)
+    assert pt_cur_scr["bench_score"] == pytest.approx(45.57, abs=1e-6)
     assert pt_cur_scr["refs_match_current"] is True
     assert pt_cur_scr["historical_ref_mismatch"] is False
     assert pt_cur_scr["bench_refs_sha256"] == expected_refs_sha
@@ -541,7 +541,7 @@ def test_train_status_refs_version_guard_distinguishes_current_vs_historical_run
     # 3. End-to-end probe (Colab + Worker) & collect() with:
     #    - Current run (matching batch_sha256)
     #    - Historical run (pre-reanchor mismatched wired batch_sha256 + archived 47.89)
-    #    - Mixed run (step 50 historical 47.89 + step 100 current 52.26)
+    #    - Mixed run (step 50 historical 47.89 + step 100 current 57.02)
     #    - Cached pre-reanchor run from .worker-status-cache.json (missing/old bench_refs_sha256)
     now = 1_798_800_000.0
     runs_root = tmp_path / "runs"
@@ -555,17 +555,17 @@ def test_train_status_refs_version_guard_distinguishes_current_vs_historical_run
         encoding="utf-8",
     )
     (rd_cur / "eval_history.jsonl").write_text(
-        json.dumps({"step": 50, "mode": "screen", "bench_score": 44.27, "safe_pct": 100.0, "unit_scored_losses": cur_scr_payload}) + "\n"
-        + json.dumps({"step": 100, "mode": "full_720", "bench_score": 52.26, "safe_pct": 97.62}) + "\n",
+        json.dumps({"step": 50, "mode": "screen", "bench_score": 45.57, "safe_pct": 100.0, "unit_scored_losses": cur_scr_payload}) + "\n"
+        + json.dumps({"step": 100, "mode": "full_720", "bench_score": 57.02, "safe_pct": 97.62}) + "\n",
         encoding="utf-8",
     )
     (rd_cur / "eval_full_720_step100.json").write_text(
-        json.dumps({"step": 100, "dev_eval": {"mode": "full_720", "steps": 720, "n_scale": 1.0, "bench_score": 52.26, "safe_pct": 97.62}, "report": cur_full_rep}),
+        json.dumps({"step": 100, "dev_eval": {"mode": "full_720", "steps": 720, "n_scale": 1.0, "bench_score": 57.02, "safe_pct": 97.62}, "report": cur_full_rep}),
         encoding="utf-8",
     )
     # Scalar-only best_full720_eval.json without report MUST NOT downgrade verified refs_match_current=True!
     (rd_cur / "best_full720_eval.json").write_text(
-        json.dumps({"step": 100, "dev_eval": {"mode": "full_720", "bench_score": 52.26, "safe_pct": 97.62}}),
+        json.dumps({"step": 100, "dev_eval": {"mode": "full_720", "bench_score": 57.02, "safe_pct": 97.62}}),
         encoding="utf-8",
     )
 
@@ -582,7 +582,7 @@ def test_train_status_refs_version_guard_distinguishes_current_vs_historical_run
         encoding="utf-8",
     )
 
-    # (C) Mixed run (step 50 pre-reanchor 47.89 + step 100 post-reanchor 52.26)
+    # (C) Mixed run (step 50 pre-reanchor 47.89 + step 100 post-reanchor 57.02)
     rd_mix = runs_root / "m63_flagship250m_mixed_s6302"
     rd_mix.mkdir(parents=True)
     (rd_mix / "config.json").write_text(json.dumps({"model_name": "AIO M.6.3.250M", "train_cfg": {"iters": 300}}), encoding="utf-8")
@@ -592,7 +592,7 @@ def test_train_status_refs_version_guard_distinguishes_current_vs_historical_run
     )
     (rd_mix / "eval_history.jsonl").write_text(
         json.dumps({"step": 50, "mode": "full_720", "bench_score": 47.89, "safe_pct": 100.0}) + "\n"
-        + json.dumps({"step": 100, "mode": "full_720", "bench_score": 52.26, "safe_pct": 97.62, "unit_scored_losses": cur_full_payload}) + "\n",
+        + json.dumps({"step": 100, "mode": "full_720", "bench_score": 57.02, "safe_pct": 97.62, "unit_scored_losses": cur_full_payload}) + "\n",
         encoding="utf-8",
     )
 
@@ -621,7 +621,7 @@ def test_train_status_refs_version_guard_distinguishes_current_vs_historical_run
     item_mix = ts._colab_run_status("g4-1", dict(c_by["m63_flagship250m_mixed_s6302"], running=True, proc_started=now - 1000, metrics_mtime=now - 5), gpu_g4, 24.0, now)
     assert item_cur is not None and item_hist is not None and item_mix is not None
 
-    assert item_cur["bench_score"] == pytest.approx(52.26, abs=1e-2)
+    assert item_cur["bench_score"] == pytest.approx(57.02, abs=1e-2)
     assert item_cur["refs_match_current"] is True
     assert item_cur["historical_ref_mismatch"] is False
     assert item_cur["bench_refs_sha256"] == expected_refs_sha

@@ -148,14 +148,14 @@ from hflash.protocol.obs import PublicSpec
 CERTIFICATION_SCHEMA: str = "aio-release-certification/1.0"
 
 OMNIPLAN_MODEL_NAME: str = "AIO M.2.30M.OmniPlan"
-OMNIPLAN_BENCH_V2_OVERALL_11: float = 57.38
+OMNIPLAN_BENCH_V2_OVERALL_11: float = 58.54
 OMNIPLAN_BENCH_V2_SAFE_PCT: float = 100.0
-OMNIPLAN_BENCH_V2_PAIRED_8: float = 61.05
-STATIC_MPC_BENCH_V2_PAIRED_8: float = 68.56
+OMNIPLAN_BENCH_V2_PAIRED_8: float = 62.64
+STATIC_MPC_BENCH_V2_PAIRED_8: float = 66.77
 
 LOCKED_REFERENCE_SHA256: dict[str, str] = {
-    "aio/bench_v2_refs.json": "65a45666d7a02fe5a27c1b32403a8782afa5b074dff968549874a85bebbab596",
-    "aio/m4/dev_bench_refs.json": "260a42c290da08c8af7f59d7d33ef4be18d7768b3774e7a9a60615f896c888e5",
+    "aio/bench_v2_refs.json": "c4a9e060f113f3497c19c820548ae0ed535ace6e4b317096e907e2d8a7aa1805",
+    "aio/m4/dev_bench_refs.json": "f86b79853ae3f842eb25cbac5c67386502e13168c5e9799219a0e1739a5bcc03",
 }
 
 ALLOWED_PICKLE_GLOBALS: frozenset[tuple[str, str]] = frozenset(

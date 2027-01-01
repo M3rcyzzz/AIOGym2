@@ -259,6 +259,7 @@ class SearchTicket:
     outer_pi_certified_dir_prob: float = 0.0
     wiring_mode_weights: Optional[tuple[float, ...]] = None
     outer_pi_cross_pv_cascade_prob: float = 0.0
+    inner_pi_mistune_prob: float = 0.0
 
 
 def _search_slot_domain_and_index(
@@ -1521,6 +1522,7 @@ def build_stitch_batch_for_search_ticket(
             outer_pi_certified_dir_prob=float(ticket.outer_pi_certified_dir_prob),
             wiring_mode_weights=ticket.wiring_mode_weights,
             outer_pi_cross_pv_cascade_prob=float(ticket.outer_pi_cross_pv_cascade_prob),
+            inner_pi_mistune_prob=float(ticket.inner_pi_mistune_prob),
         )
         recipe = _build_work_order_recipe(m5_stub, steps=control_horizon)
         lin_builtin_reg = _sample_linear_builtin_regulators(batch, seed=ticket.wo_seed)
@@ -1599,6 +1601,7 @@ def build_batch_for_search_ticket(
             outer_pi_certified_dir_prob=float(ticket.outer_pi_certified_dir_prob),
             wiring_mode_weights=ticket.wiring_mode_weights,
             outer_pi_cross_pv_cascade_prob=float(ticket.outer_pi_cross_pv_cascade_prob),
+            inner_pi_mistune_prob=float(ticket.inner_pi_mistune_prob),
         )
         return build_hflash_batch_for_ticket(m5_ticket, steps=int(steps), device=device)
 
@@ -1650,6 +1653,7 @@ def build_batch_for_search_ticket(
             outer_pi_certified_dir_prob=float(ticket.outer_pi_certified_dir_prob),
             wiring_mode_weights=ticket.wiring_mode_weights,
             outer_pi_cross_pv_cascade_prob=float(ticket.outer_pi_cross_pv_cascade_prob),
+            inner_pi_mistune_prob=float(ticket.inner_pi_mistune_prob),
         )
         recipe = _build_work_order_recipe(m5_stub, steps=control_horizon)
         wo: HflashWorkOrder = compile_work_order(

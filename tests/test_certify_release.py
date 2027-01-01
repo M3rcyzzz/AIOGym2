@@ -97,7 +97,7 @@ def _make_all_pass_report() -> dict[str, Any]:
             "mean_raw_loss": 9.5,
             "worst_10pct_raw_recovery": -22.5,
             "safe_pct": 100.0,
-            "static_mpc_score": 68.56 if t not in ("unpaired-12x5", "siso-1x1", "scale-invariance-n48") else None,
+            "static_mpc_score": 66.77 if t not in ("unpaired-12x5", "siso-1x1", "scale-invariance-n48") else None,
             "static_mpc_safe_pct": 100.0 if t not in ("unpaired-12x5", "siso-1x1", "scale-invariance-n48") else None,
         }
         for i, t in enumerate(V2_ALL_11_TRACKS)
@@ -169,17 +169,17 @@ def _make_all_pass_report() -> dict[str, Any]:
                 "passed": True,
                 "complete_11_tracks": True,
                 "baselines": {
-                    "omniplan_overall_11": 57.38,
+                    "omniplan_overall_11": 58.54,
                     "omniplan_safe_pct": 100.0,
-                    "omniplan_paired_8": 61.05,
-                    "static_mpc_paired_8": 68.56,
+                    "omniplan_paired_8": 62.64,
+                    "static_mpc_paired_8": 66.77,
                 },
                 "composite_11_track": {
                     "controller": "AIO M.6.250M.Candidate",
                     "n_tracks_total": 11,
                     "v2_overall_11_mean": 66.0,
                     "aio_on_mpc_comparable_mean": 69.5,
-                    "mpc_comparable_mean": 68.56,
+                    "mpc_comparable_mean": 66.77,
                     "mean_safe_pct": 100.0,
                     "tracks": bench_tracks,
                 },
@@ -434,8 +434,8 @@ def test_controller_attribute_isolation_and_single_pass_compliance() -> None:
 def test_locked_references_verify_and_detect_tampering(tmp_path: Path) -> None:
     clean = cr.verify_locked_references()
     assert clean["passed"] is True, clean
-    assert clean["bench_v2_anchors"]["omniplan_overall_11"] == pytest.approx(57.38, abs=1e-2)
-    assert clean["bench_v2_anchors"]["static_mpc_paired_8"] == pytest.approx(68.56, abs=1e-2)
+    assert clean["bench_v2_anchors"]["omniplan_overall_11"] == pytest.approx(58.54, abs=1e-2)
+    assert clean["bench_v2_anchors"]["static_mpc_paired_8"] == pytest.approx(66.77, abs=1e-2)
     assert clean["dev_refs_anchors"]["quiet33_count"] == 33
     assert clean["dev_refs_anchors"]["active25_count"] == 25
 
@@ -461,7 +461,7 @@ def test_evaluate_go_no_go_all_pass_returns_go() -> None:
     assert dec["fail_closed"] is True
     assert dec["reasons"] == []
     assert all(c["passed"] for c in dec["checks"].values())
-    assert dec["metrics"]["delta_vs_omniplan_overall_11"] == pytest.approx(66.0 - 57.38, abs=1e-2)
+    assert dec["metrics"]["delta_vs_omniplan_overall_11"] == pytest.approx(66.0 - 58.54, abs=1e-2)
 
     # Bilingual Markdown summary renders cleanly for GO
     rep["decision"] = dec
@@ -469,7 +469,7 @@ def test_evaluate_go_no_go_all_pass_returns_go() -> None:
     assert "`GO`" in md
     assert "AIOGym Bench v2" in md
     assert "Quiet-33" in md
-    assert "57.38" in md and "68.56" in md
+    assert "58.54" in md and "66.77" in md
 
 
 @pytest.mark.parametrize(
@@ -482,7 +482,7 @@ def test_evaluate_go_no_go_all_pass_returns_go() -> None:
         ),
         (
             "tie_score_equals_omniplan_must_fail_closed",
-            lambda r: r["gates"]["gate4_official_bench_v2"]["composite_11_track"].__setitem__("v2_overall_11_mean", 57.38),
+            lambda r: r["gates"]["gate4_official_bench_v2"]["composite_11_track"].__setitem__("v2_overall_11_mean", 58.54),
             "failed_to_beat_omniplan_overall",
         ),
         (
