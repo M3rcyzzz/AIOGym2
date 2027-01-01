@@ -112,8 +112,8 @@ _DAY1_SLOT0_SHAPES_MIMO: tuple[str, ...] = (
     "48x20", "48x20",
     "2x2",
 )
-_DAY1_SLOT0_PRIOR_20: tuple[Literal["full", "primary_only", "mixed", "none"], ...] = (
-    ("full",) * 10 + ("primary_only",) * 3 + ("mixed",) * 4 + ("none",) * 3
+_DAY1_SLOT0_PRIOR_20: tuple[Literal["full", "mixed", "none"], ...] = (
+    ("full",) * 13 + ("mixed",) * 4 + ("none",) * 3
 )
 
 # Slot 1 (100% Day-1 WIRED linear: normal + fault across direct, built_in_sp, verified & unconfirmed outer_pi_sp, mixed)
@@ -141,8 +141,8 @@ _DAY1_SLOT1_SHAPES_MIMO: tuple[str, ...] = (
     "48x20", "48x20",
     "2x2",
 )
-_DAY1_SLOT1_PRIOR_20: tuple[Literal["full", "primary_only", "mixed", "none"], ...] = (
-    ("full",) * 11 + ("primary_only",) * 3 + ("mixed",) * 4 + ("none",) * 2
+_DAY1_SLOT1_PRIOR_20: tuple[Literal["full", "mixed", "none"], ...] = (
+    ("full",) * 14 + ("mixed",) * 4 + ("none",) * 2
 )
 
 # Slot 2 (Hard physical frontier: slow >48..128, RHP, fast+slow, coupling, faults, unstable, cascade)
@@ -174,8 +174,8 @@ _DAY1_SLOT2_SHAPES_MIMO: tuple[str, ...] = (
     "48x20", "48x20",
     "2x2",
 )
-_DAY1_SLOT2_PRIOR_20: tuple[Literal["full", "primary_only", "mixed", "none"], ...] = (
-    ("full",) * 9 + ("primary_only",) * 3 + ("mixed",) * 5 + ("none",) * 3
+_DAY1_SLOT2_PRIOR_20: tuple[Literal["full", "mixed", "none"], ...] = (
+    ("full",) * 12 + ("mixed",) * 5 + ("none",) * 3
 )
 
 # Slot 3 (Mechanistic 34 plants + Compositional 60 combos + Mother Graph + Blind prior=none)
@@ -338,7 +338,7 @@ def sample_day1_wired_rich_ticket(
             )
         )
         fam = str(_deck_pick(_DAY1_SLOT0_FAMS_20, cycle, bs, "day1_s0_fam"))
-        pm: Literal["full", "primary_only", "mixed", "none"] = _deck_pick(
+        pm: Literal["full", "mixed", "none"] = _deck_pick(
             _DAY1_SLOT0_PRIOR_20, cycle, bs, "day1_s0_prior"
         )
         quiet = (hq < eff_qp) and (fam not in DAY1_NON_QUIET_FAMILIES)
