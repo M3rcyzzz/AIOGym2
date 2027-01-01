@@ -550,21 +550,11 @@ def resolve_mv_wp_dir_known(
 ) -> torch.Tensor:
     """Resolve `(B, M)` bool mask of MVs with verified write-point->primary CV direction.
 
-    Reads `obs.get("mv_wp_dir_known")` FIRST when present, falling back cleanly to
-    `(obs["gain_sign"].abs() > 0.5)` when absent (zero host-device syncs).
+    Reads `obs.get("mv_wp_dir_known")` FIRST when present and intersects with
+    `(obs["gain_sign"].abs() > 0.5)` so a missing/zero `gain_sign` can never be
+    forged into `+1` while `mv_wp_dir_known=False` still suppresses stale `gain_sign`.
+    Falls back cleanly to `(obs["gain_sign"].abs() > 0.5)` when absent (zero syncs).
     """
-    wp_raw = obs.get("mv_wp_dir_known")
-    if wp_raw is not None:
-        dev = (
-            torch.device(device)
-            if device is not None
-            else (wp_raw.device if isinstance(wp_raw, torch.Tensor) else torch.device("cpu"))
-        )
-        t = _to_tensor(wp_raw, dev, torch.float32)
-        is_unb = (t.ndim == 1) if unbatched is None else bool(unbatched)
-        if is_unb and t.ndim == 1:
-            t = t.unsqueeze(0)
-        return t > 0.5
     gs_raw = obs["gain_sign"]
     dev = (
         torch.device(device)
@@ -575,7 +565,14 @@ def resolve_mv_wp_dir_known(
     is_unb = (gs.ndim == 1) if unbatched is None else bool(unbatched)
     if is_unb and gs.ndim == 1:
         gs = gs.unsqueeze(0)
-    return gs.abs() > 0.5
+    gs_known = gs.abs() > 0.5
+    wp_raw = obs.get("mv_wp_dir_known")
+    if wp_raw is not None:
+        t = _to_tensor(wp_raw, dev, torch.float32)
+        if is_unb and t.ndim == 1:
+            t = t.unsqueeze(0)
+        return (t > 0.5) & gs_known
+    return gs_known
 
 
 def flip_mv_feat_m6_v2(mv_feat: torch.Tensor) -> torch.Tensor:

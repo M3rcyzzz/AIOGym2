@@ -351,6 +351,22 @@ def test_mv_wp_dir_known_takes_precedence_and_matches_fused_packer(obs_version: 
     assert torch.equal(p_out[5], ss_w)
     assert torch.equal(p_out[6], dm_w)
 
+    # Also verify inconsistent `mv_wp_dir_known=1` with `gain_sign=0` NEVER forges `+1`!
+    obs_forge = _make_public_obs(
+        B, C, M,
+        gain_sign=torch.tensor([[1.0, 0.0, 0.0], [-1.0, 0.0, 1.0]]),
+        mv_mask=mv_mask,
+        mv_wp_dir_known=torch.ones(B, M),
+    )
+    dk_forge = resolve_mv_wp_dir_known(obs_forge)
+    assert torch.equal(dk_forge, torch.tensor([[True, False, False], [True, False, True]]))
+    _, _, _, _, _, _, dm_f, _ = extract_m6_step_features(
+        obs_forge, units="physical", obs_version=obs_version, action_space="box_v2"
+    )
+    p_f = packer.pack(obs_forge)
+    assert torch.equal(dm_f, ~dk_forge)
+    assert torch.equal(p_f[6], dm_f)
+
 
 # ==============================================================================
 # 4. Controller Delegation (`delegate_unknown_dir_to_hold=True`) & Coverage %
@@ -685,9 +701,19 @@ def test_phase1_and_phase2_trainers_single_slot_1step_cpu_smoke(arch: str, tmp_p
 
 
 # ==============================================================================
-# 7. `scripts/bench_single_slot_wallclock.py` Certification & End-to-End Smoke
+# 7. `scripts/bench_single_slot_wallclock.py` Ultra-Slim Canonical Evaluator & Smoke
 # ==============================================================================
-def test_certify_batch_write_point_directions_is_exact_and_non_mutating() -> None:
+def test_bench_uses_canonical_hflash_wiring_and_has_zero_adhoc_anchors() -> None:
+    # Verify clean subtraction (#8272942340 + single-canonical-bench law): zero ad-hoc anchors or dual tables!
+    for removed in (
+        "_compute_wired_oracle_scored_losses",
+        "build_wired_condition_anchors",
+        "certify_batch_write_point_directions",
+        "evaluate_table1_legacy_dev",
+        "evaluate_table2_new_conditions",
+    ):
+        assert not hasattr(bench_ss, removed), f"Bloated/ad-hoc helper {removed!r} must be removed!"
+
     b_orig = build_dev_diag_batch("dev-wired-normal-12x5", n_scale=0.25, steps=32, device="cpu")
     assert b_orig.wiring_spec is not None
     w_orig = b_orig.wiring_spec
@@ -696,7 +722,7 @@ def test_certify_batch_write_point_directions_is_exact_and_non_mutating() -> Non
     assert not bool(w_orig.write_point_prior_known[is_outer].any().item())
 
     obs_orig = hflash_observe(b_orig, hflash_reset(b_orig, calm=True), 0, units="physical")
-    b_cert = bench_ss.certify_batch_write_point_directions(b_orig)
+    b_cert = bench_ss._certify_wp_batch(b_orig)
 
     # Original batch MUST remain untouched!
     assert not bool(b_orig.wiring_spec.write_point_prior_known[is_outer].any().item())
@@ -705,15 +731,12 @@ def test_certify_batch_write_point_directions_is_exact_and_non_mutating() -> Non
     assert bool((b_cert.wiring_spec.certified_gain_sign[is_outer].abs() == 1.0).all().item())
 
     obs_cert = hflash_observe(b_cert, hflash_reset(b_cert, calm=True), 0, units="physical")
-    # Every active MV in certified batch has non-zero verified gain_sign!
     mvm_pub = obs_cert["mv_mask"] > 0.5
     assert bool((obs_cert["gain_sign"][mvm_pub].abs() > 0.5).all().item())
-    # While original batch still has unknown (0.0) gain_sign on uncertified outer_pi_sp channels!
     assert bool((obs_orig["gain_sign"][mvm_pub].abs() <= 0.5).any().item())
 
 
 def test_bench_single_slot_wallclock_end_to_end_cpu_smoke(tmp_path: Path) -> None:
-    # Build two tiny M6 deploy checkpoints (dual & single) for fast eval-only + verify train mode too
     torch.manual_seed(2027)
     pol_d = M6Policy(
         M6Config(
@@ -733,6 +756,7 @@ def test_bench_single_slot_wallclock_end_to_end_cpu_smoke(tmp_path: Path) -> Non
     pol_d.save_deploy_checkpoint(ckpt_d, checkpoint_step=1)
     pol_s.save_deploy_checkpoint(ckpt_s, checkpoint_step=1)
 
+    # (1) Default run on custom horizon: single canonical evaluator, NO invented ad-hoc 0-100 anchors
     out_eval = tmp_path / "bench_eval"
     args_eval = bench_ss.build_arg_parser().parse_args(
         [
@@ -749,58 +773,29 @@ def test_bench_single_slot_wallclock_end_to_end_cpu_smoke(tmp_path: Path) -> Non
     rep = bench_ss.run_benchmark(args_eval)
     assert rep["schema"] == bench_ss.SCHEMA_VERSION
     assert Path(rep["json_path"]).is_file()
-    # Strict RFC-8259 parse check + env_version, execution_semantics & wiring-complete auto batch hashes (#827)
     parsed = json.loads(Path(rep["json_path"]).read_text(encoding="utf-8"))
     assert parsed["env_version"]["batch_digest_mode"] == "auto"
     assert parsed["env_version"]["scorer"] == "dev_diag_720_whole_plant_0_100"
-    assert parsed["execution_semantics"]["table1_legacy_dev"] == "legacy_verbatim_full_takeover"
-    assert parsed["execution_semantics"]["table2a_verified_wp_direction"] == "pure_direction_disclosure_same_writable_set"
-    assert parsed["execution_semantics"]["table2b_delegate_unconfirmed_to_hold"] == "partial_takeover_hold_write_point_du0"
-    assert set(parsed["condition_anchors"].keys()) == {"dev-wired", "dev-fault", "unseen-wired"}
-    for sk in ("dev-wired", "dev-fault", "unseen-wired"):
-        ca = parsed["condition_anchors"][sk]
-        assert ca["hold_score_0_100"] == 0.0
-        assert ca["oracle_score_0_100"] == 100.0
-        assert ca["static_mpc_score_0_100"] is not None
-        assert ca["static_mpc_whole_plant_cost"] is not None
-        assert ca["batch_digest_version"] == "hflash-batch-v3"
+    assert "hflash-wiring-v1" in parsed["env_version"]["wiring_env_versions"]
     assert set(parsed["arms"].keys()) == {"dual_slot", "single_slot"}
 
     for arm in ("dual_slot", "single_slot"):
-        t1 = parsed["arms"][arm]["table1_legacy_dev"]
-        assert set(t1["suites"].keys()) == set(DEFAULT_SUITE_ORDER)
-        assert t1["suites"]["dev-wired-normal-12x5"]["batch_digest_version"] == "hflash-batch-v3"
-        assert isinstance(t1["suites"]["dev-wired-normal-12x5"]["batch_sha256_auto"], str)
-        assert t1["suites"]["dev-linear-12x5"]["batch_digest_version"] == "hflash-batch-v2"
+        ev = parsed["arms"][arm]["eval"]
+        assert set(ev["suites"].keys()) == set(DEFAULT_SUITE_ORDER)
+        assert ev["suites"]["dev-wired-normal-12x5"]["batch_digest_version"] == "hflash-batch-v3"
+        assert ev["suites"]["dev-wired-normal-12x5"]["env_version"] == "hflash-wiring-v1"
+        assert ev["suites"]["dev-linear-12x5"]["batch_digest_version"] == "hflash-batch-v2"
 
-        t2 = parsed["arms"][arm]["table2_new_conditions"]
-        d_suites = t2["delegate_unconfirmed_to_hold"]["suites"]
-        v_suites = t2["verified_wp_direction"]["suites"]
-        assert set(d_suites.keys()) == {"dev-wired", "dev-fault", "unseen-wired"}
-        assert set(v_suites.keys()) == {"dev-wired", "dev-fault", "unseen-wired"}
-        for sk in ("dev-wired", "dev-fault", "unseen-wired"):
-            row_d = d_suites[sk]
-            for req_k in (
-                "score_0_100",
-                "safe_pct",
-                "whole_plant_cost",
-                "takeover_mv_coverage_pct",
-                "issuable_opportunity_coverage_pct",
-                "takeover_unit_full_pct",
-                "takeover_unit_partial_pct",
-                "takeover_unit_zero_pct",
-                "batch_sha256_auto",
-                "batch_digest_version",
-                "group_breakdowns",
-            ):
-                assert req_k in row_d
-                assert row_d[req_k] is not None
-            assert row_d["batch_digest_version"] == "hflash-batch-v3"
+        wc = ev["wired_conditions"]
+        for sn in bench_ss.WIRED_CONDITION_SUITES:
+            row_d = wc["delegate_unconfirmed_to_hold"][sn]
+            assert row_d["score_0_100"] is None
+            assert row_d["anchor_status"] == "no_matching_ref_pack"
             assert row_d["execution_semantics"] == "partial_takeover_hold_write_point_du0"
-            assert len(row_d["group_breakdowns"]["by_wiring_role"]) >= 1
-            assert len(row_d["group_breakdowns"]["by_takeover_bucket"]) >= 1
-            for grp in row_d["group_breakdowns"]["by_wiring_role"].values():
-                assert grp["issuable_opportunity_coverage_pct"] is not None
+            assert row_d["batch_digest_version"] == "hflash-batch-v3"
+            assert row_d["env_version"] == "hflash-wiring-v1"
+            assert row_d["whole_plant_cost"] is not None
+            assert row_d["safe_pct"] is not None
             assert row_d["takeover_mv_coverage_pct"] < 100.0
             assert 0.0 <= row_d["issuable_opportunity_coverage_pct"] <= 100.0
             assert (
@@ -809,48 +804,90 @@ def test_bench_single_slot_wallclock_end_to_end_cpu_smoke(tmp_path: Path) -> Non
                 + row_d["takeover_unit_zero_pct"]
             ) == pytest.approx(100.0, abs=1e-2)
 
-            row_v = v_suites[sk]
-            assert row_v["batch_digest_version"] == "hflash-batch-v3"
+            row_v = wc["verified_wp_direction"][sn]
+            assert row_v["score_0_100"] is None
+            assert row_v["anchor_status"] == "no_matching_ref_pack"
             assert row_v["execution_semantics"] == "pure_direction_disclosure_same_writable_set"
-            # Wiring-complete v3 auto digest MUST distinguish uncertified vs certified write-point directions!
             assert row_v["batch_sha256_auto"] != row_d["batch_sha256_auto"]
             assert row_v["takeover_mv_coverage_pct"] == pytest.approx(100.0, abs=1e-4)
             assert row_v["issuable_opportunity_coverage_pct"] == pytest.approx(100.0, abs=1e-4)
-            assert row_v["score_0_100"] is not None
             assert row_v["whole_plant_cost"] is not None
-        assert t2["delegate_unconfirmed_to_hold"]["mean"]["issuable_opportunity_coverage_pct"] is not None
-        assert t2["verified_wp_direction"]["mean"]["issuable_opportunity_coverage_pct"] == pytest.approx(100.0, abs=1e-4)
 
-    txt = bench_ss.format_benchmark_tables(parsed)
-    assert "[Table 1] Legacy DEV Suites" in txt
-    assert "[Table 2(a)] Pure Direction Disclosure — Verified Write-Point Direction" in txt
-    assert "[Table 2(b)] Partial Takeover — Hold Write-Point (`du=0`)" in txt
+    txt = bench_ss.format_benchmark_report(parsed)
+    assert "[Canonical Benchmark Evaluation]" in txt
+    assert "Hold Write-Point (`du=0`)" in txt
     assert "IssCov%" in txt
-    assert "Static-MPC=" in txt
 
-    # Also verify same-wall-clock training mode (1 step each, warmstarted from tiny ckpt_d)
-    out_tr = tmp_path / "bench_train"
-    args_tr = bench_ss.build_arg_parser().parse_args(
-        [
-            "--trainer", "rloo_v2",
-            "--arch", "m6",
-            "--init-from", str(ckpt_d),
-            "--wall-clock-seconds", "60",
-            "--max-steps", "1",
-            "--batch-units", "1",
-            "--group-size", "2",
-            "--t-bptt", "8",
-            "--t-tail", "4",
-            "--micro-batch", "2",
-            "--no-bf16",
-            "--no-grad-ckpt",
-            "--no-handover-curriculum",
-            "--eval-mode", "none",
-            "--device", "cpu",
-            "--out-dir", str(out_tr),
-        ]
+    # (2) Canonical `--refs-json` exact `batch_sha256_auto` matching: matched slice scores 0-100; unmatched stays None
+    dw_row_d = parsed["arms"]["single_slot"]["eval"]["wired_conditions"]["delegate_unconfirmed_to_hold"]["dev-wired-normal-12x5"]
+    n_dw = int(dw_row_d["n_units"])
+    refs_file = tmp_path / "canonical_refs.json"
+    refs_file.write_text(
+        json.dumps(
+            {
+                "modes": {
+                    "custom_12_s0.25": {
+                        "suites": {
+                            "dev-wired-normal-12x5": {
+                                "batch_sha256_auto": dw_row_d["batch_sha256_auto"],
+                                "env_version": dw_row_d["env_version"],
+                                "steps": 12,
+                                "n_units": n_dw,
+                                "normalizable": True,
+                                "hold_losses": [10.0] * n_dw,
+                                "oracle_losses": [1.0] * n_dw,
+                                "tau_floor": 0.5,
+                            }
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
     )
-    rep_tr = bench_ss.run_benchmark(args_tr)
+    rep_m = bench_ss.run_benchmark(
+        bench_ss.build_arg_parser().parse_args(
+            [
+                "--eval-only",
+                "--single-ckpt", str(ckpt_s),
+                "--refs-json", str(refs_file),
+                "--eval-mode", "custom",
+                "--eval-steps", "12",
+                "--eval-n-scale", "0.25",
+                "--device", "cpu",
+                "--out-dir", str(tmp_path / "bench_matched"),
+            ]
+        )
+    )
+    wcm = rep_m["arms"]["single_slot"]["eval"]["wired_conditions"]
+    assert wcm["delegate_unconfirmed_to_hold"]["dev-wired-normal-12x5"]["anchor_status"] == "matched_ref_pack"
+    assert wcm["delegate_unconfirmed_to_hold"]["dev-wired-normal-12x5"]["score_0_100"] is not None
+    assert wcm["verified_wp_direction"]["dev-wired-normal-12x5"]["anchor_status"] == "no_matching_ref_pack"
+    assert wcm["verified_wp_direction"]["dev-wired-normal-12x5"]["score_0_100"] is None
+
+    # (3) Same-wall-clock training mode (1 step each)
+    rep_tr = bench_ss.run_benchmark(
+        bench_ss.build_arg_parser().parse_args(
+            [
+                "--trainer", "rloo_v2",
+                "--arch", "m6",
+                "--init-from", str(ckpt_d),
+                "--wall-clock-seconds", "60",
+                "--max-steps", "1",
+                "--batch-units", "1",
+                "--group-size", "2",
+                "--t-bptt", "8",
+                "--t-tail", "4",
+                "--micro-batch", "2",
+                "--no-bf16",
+                "--no-grad-ckpt",
+                "--no-handover-curriculum",
+                "--eval-mode", "none",
+                "--device", "cpu",
+                "--out-dir", str(tmp_path / "bench_train"),
+            ]
+        )
+    )
     for arm, ss_exp in (("dual_slot", False), ("single_slot", True)):
         tr = rep_tr["arms"][arm]["train"]
         assert tr["single_slot_mv"] is ss_exp

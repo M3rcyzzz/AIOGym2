@@ -1727,7 +1727,7 @@ def _pack_clean_v2_kernel(
     open_box_f = open_box.to(work_dt)
     w_mv = torch.where(open_box, width, torch.ones_like(width))
 
-    dir_known_b = (wp_dir_known_raw > 0.5) if has_wp_dir_known else (gain_sign.abs() > 0.5)
+    dir_known_b = ((wp_dir_known_raw > 0.5) & (gain_sign.abs() > 0.5)) if has_wp_dir_known else (gain_sign.abs() > 0.5)
     s_sign = torch.where(dir_known_b & (gain_sign < -0.5), -torch.ones_like(gain_sign), torch.ones_like(gain_sign))
     edge_m = cv_mask[:, :, None] * mv_mask[:, None, :]
     if has_pair_sign:
@@ -2426,7 +2426,7 @@ class FusedObsFeaturePacker:
         pairing = self._stage_tensor(self._stage_cm, "pairing", obs["pairing"], bcm, unbatched)
         pair_sign, pair_is_signed = self._stage_cm_opt(obs, "pair_sign", unbatched)
 
-        dir_known_b = (wp_dir_known_raw > 0.5) if has_wp_dir_known else (gain_sign.abs() > 0.5)
+        dir_known_b = ((wp_dir_known_raw > 0.5) & (gain_sign.abs() > 0.5)) if has_wp_dir_known else (gain_sign.abs() > 0.5)
         s_sign = torch.where(dir_known_b & (gain_sign < -0.5), -torch.ones_like(gain_sign), torch.ones_like(gain_sign))
         edge_m = cv_mask[:, :, None] * mv_mask[:, None, :]
         if pair_is_signed:

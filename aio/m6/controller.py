@@ -436,17 +436,22 @@ class AIOM6PublicController:
         wp_raw = obs_in.get("mv_wp_dir_known")
         gs_raw = obs_in.get("gain_sign")
         mm_raw = obs_in.get("mv_mask")
-        if wp_raw is not None:
+        if wp_raw is not None and gs_raw is not None:
             wp_is_t = isinstance(wp_raw, torch.Tensor)
+            gs_is_t = isinstance(gs_raw, torch.Tensor)
             mm_is_t = isinstance(mm_raw, torch.Tensor)
-            if (not wp_is_t or (wp_raw.device.type == "cpu" and wp_raw.dtype in _CPU_NUMPY_DTYPES)) and (
-                mm_raw is None or not mm_is_t or (mm_raw.device.type == "cpu" and mm_raw.dtype in _CPU_NUMPY_DTYPES)
+            if (
+                (not wp_is_t or (wp_raw.device.type == "cpu" and wp_raw.dtype in _CPU_NUMPY_DTYPES))
+                and (not gs_is_t or (gs_raw.device.type == "cpu" and gs_raw.dtype in _CPU_NUMPY_DTYPES))
+                and (mm_raw is None or not mm_is_t or (mm_raw.device.type == "cpu" and mm_raw.dtype in _CPU_NUMPY_DTYPES))
             ):
                 wp_np = wp_raw.detach().numpy() if wp_is_t else np.asarray(wp_raw)
+                gs_np = gs_raw.detach().numpy() if gs_is_t else np.asarray(gs_raw)
+                known_np = (wp_np > 0.5) & (np.abs(gs_np) > 0.5)
                 if mm_raw is None:
-                    return not bool(np.any(wp_np <= 0.5))
+                    return not bool(np.any(~known_np))
                 mm_np = mm_raw.detach().numpy() if mm_is_t else np.asarray(mm_raw)
-                return not bool(np.any((wp_np <= 0.5) & (mm_np > 0.5)))
+                return not bool(np.any((~known_np) & (mm_np > 0.5)))
             return not bool(dual_mv.any().item())
         if gs_raw is None:
             return False
