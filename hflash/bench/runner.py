@@ -74,6 +74,7 @@ class RolloutResult:
     score_records: Optional[dict[str, Any]] = None
     work_order_audit: Optional[dict[str, Any]] = None
     interlock_audit: Optional[dict[str, Any]] = None
+    delegation_audit: Optional[dict[str, Any]] = None
 
 
 def changed_k(batch: ProcessBatch) -> torch.Tensor:
@@ -264,6 +265,7 @@ def _run_stay(
     cold_start_quantize: bool = False,
     include_wiring_role: bool = False,
     include_cv_limit_semantics: bool = False,
+    include_wp_dir_prior: bool = False,
     trace_indices: Optional[Sequence[int]] = None,
     audit_diff_tol: float = 1e-3,
     audit_flat_min_k: int = 130,
@@ -416,6 +418,7 @@ def _run_stay(
                     obs_version=profile.version,
                     include_wiring_role=include_wiring_role,
                     include_cv_limit_semantics=include_cv_limit_semantics,
+                    include_wp_dir_prior=include_wp_dir_prior,
                 )
                 if privileged:
                     raw_a = ctl.act(batch, st, k, obs)
@@ -570,6 +573,7 @@ def _run_stay(
         "custom_initial_state": bool(initial_state is not None),
         "include_wiring_role": bool(include_wiring_role),
         "include_cv_limit_semantics": bool(include_cv_limit_semantics),
+        "include_wp_dir_prior": bool(include_wp_dir_prior),
         "steps_per_window": int(n_steps),
         "n_windows": len(batch_list),
         "total_steps": int(n_steps * len(batch_list)),
@@ -578,6 +582,13 @@ def _run_stay(
     }
     work_order_audit = wo_audit.summary(official_unit_losses=unit_losses_t)
     interlock_audit = il_audit.summary()
+    delegation_audit: Optional[dict[str, Any]] = None
+    if callable(getattr(ctl, "takeover_coverage_summary", None)):
+        delegation_audit = ctl.takeover_coverage_summary(
+            unit_losses=unit_losses_t,
+            safe_pct=safe_pct,
+            in_spec_pct=in_spec_pct,
+        )
 
     return RolloutResult(
         privileged=privileged,
@@ -604,6 +615,7 @@ def _run_stay(
         score_records=score_records,
         work_order_audit=work_order_audit,
         interlock_audit=interlock_audit,
+        delegation_audit=delegation_audit,
     )
 
 
@@ -639,6 +651,7 @@ class PublicRunner:
         cold_start_quantize: bool = False,
         include_wiring_role: bool = False,
         include_cv_limit_semantics: bool = False,
+        include_wp_dir_prior: bool = False,
     ) -> None:
         if cold_start_prev_u not in ("equilibrium", "current"):
             raise ValueError(
@@ -665,6 +678,7 @@ class PublicRunner:
         self.cold_start_quantize: bool = cold_start_quantize
         self.include_wiring_role = bool(include_wiring_role)
         self.include_cv_limit_semantics = bool(include_cv_limit_semantics)
+        self.include_wp_dir_prior = bool(include_wp_dir_prior)
 
     def run(
         self,
@@ -717,6 +731,7 @@ class PublicRunner:
             cold_start_quantize=self.cold_start_quantize,
             include_wiring_role=self.include_wiring_role,
             include_cv_limit_semantics=self.include_cv_limit_semantics,
+            include_wp_dir_prior=self.include_wp_dir_prior,
             trace_indices=trace_indices,
             audit_diff_tol=audit_diff_tol,
             audit_flat_min_k=audit_flat_min_k,
@@ -743,6 +758,7 @@ class PrivilegedRunner:
         cold_start_quantize: bool = False,
         include_wiring_role: bool = False,
         include_cv_limit_semantics: bool = False,
+        include_wp_dir_prior: bool = False,
     ) -> None:
         if cold_start_prev_u not in ("equilibrium", "current"):
             raise ValueError(
@@ -769,6 +785,7 @@ class PrivilegedRunner:
         self.cold_start_quantize: bool = cold_start_quantize
         self.include_wiring_role = bool(include_wiring_role)
         self.include_cv_limit_semantics = bool(include_cv_limit_semantics)
+        self.include_wp_dir_prior = bool(include_wp_dir_prior)
 
     def run(
         self,
@@ -801,6 +818,7 @@ class PrivilegedRunner:
             cold_start_quantize=self.cold_start_quantize,
             include_wiring_role=self.include_wiring_role,
             include_cv_limit_semantics=self.include_cv_limit_semantics,
+            include_wp_dir_prior=self.include_wp_dir_prior,
             trace_indices=trace_indices,
             audit_diff_tol=audit_diff_tol,
             audit_flat_min_k=audit_flat_min_k,

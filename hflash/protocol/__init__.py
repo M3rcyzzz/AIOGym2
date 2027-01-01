@@ -21,6 +21,7 @@ from hflash.protocol.obs import (
     make_spec,
     permute_action,
     require_obs_capabilities,
+    resolve_obs_wp_dir_known,
     stamp_coord_frame_ids,
     unpermute_action,
 )
@@ -51,6 +52,7 @@ __all__ = [
     "narrow",
     "permute_action",
     "require_obs_capabilities",
+    "resolve_obs_wp_dir_known",
     "stamp_coord_frame_ids",
     "unpermute_action",
 ]

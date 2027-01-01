@@ -1368,6 +1368,10 @@ def _hash_wiring_spec(
     add(f"{prefix}.present", True)
     for fname in _WIRING_TENSOR_FIELDS:
         add(f"{prefix}.{fname}", getattr(wiring_spec, fname))
+    pdb_t = getattr(wiring_spec, "pipelined_delta_base_id", None)
+    if isinstance(pdb_t, torch.Tensor) and bool((pdb_t != 0).any().item()):
+        add(f"{prefix}.pipelined_delta_base_id", pdb_t)
+        add(f"{prefix}.env_version", str(getattr(wiring_spec, "env_version", "hflash-wiring-v2-pipelined-last-sent")))
 
     add(
         f"{prefix}.physical_device_ids",
