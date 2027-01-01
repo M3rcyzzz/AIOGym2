@@ -55,6 +55,7 @@ from hflash.control.oracle import (
     ExactLinearNow,
     OracleNMPC,
     _active_actuator_faults,
+    batch_digest_version,
     compute_batch_sha256,
 )
 from hflash.core.step import observe, reset, step, step_pure
@@ -577,13 +578,15 @@ def _assemble_single_suite_ref(
     if omni_scored is not None:
         scores["omniplan"] = _score_vector(omni_scored, hold_scored, oracle_scored, normalizable=normalizable, suite=suite_name)
 
+    digest_ver = batch_digest_version([batch], version="auto")
     entry: dict[str, Any] = {
         "status": "scored" if normalizable else "raw_only",
         "normalizable": bool(normalizable),
         "norm_reason": norm_reason,
         "n_units": n,
         "steps": int(steps),
-        "batch_sha256": compute_batch_sha256([batch]),
+        "batch_sha256": compute_batch_sha256([batch], version="auto"),
+        "batch_digest": digest_ver,
         "tau_floor": round(tau_floor, 6),
         "anchor_sources": used_sources,
         "anchor_audit": {"passed": bool(ag.passed), "detail": ag.detail},
@@ -784,18 +787,27 @@ def build_mode_refs(
         return (s_prio, c_prio)
 
     jobs.sort(key=_job_priority)
-    print(f"  Dispatching {len(jobs)} unit-candidate jobs across {max_workers} forked workers...", flush=True)
     grouped: dict[str, dict[tuple[int, str], dict[str, Any]]] = {}
-    ctx = mp.get_context("fork")
     done_cnt = 0
-    with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers, mp_context=ctx) as ex:
-        futs = [ex.submit(_run_unit_job, j) for j in jobs]
-        for fut in concurrent.futures.as_completed(futs):
-            res = fut.result()
+    if int(max_workers) <= 1:
+        print(f"  Running {len(jobs)} unit-candidate jobs in-process (workers=1)...", flush=True)
+        for j in jobs:
+            res = _run_unit_job(j)
             grouped.setdefault(res["ctx_key"], {})[(res["unit"], res["cand"])] = res
             done_cnt += 1
             if done_cnt % 50 == 0 or done_cnt == len(jobs):
                 print(f"  [{mode_name}] progress {done_cnt}/{len(jobs)} ({time.time()-t0:.1f}s)", flush=True)
+    else:
+        print(f"  Dispatching {len(jobs)} unit-candidate jobs across {max_workers} forked workers...", flush=True)
+        ctx = mp.get_context("fork")
+        with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers, mp_context=ctx) as ex:
+            futs = [ex.submit(_run_unit_job, j) for j in jobs]
+            for fut in concurrent.futures.as_completed(futs):
+                res = fut.result()
+                grouped.setdefault(res["ctx_key"], {})[(res["unit"], res["cand"])] = res
+                done_cnt += 1
+                if done_cnt % 50 == 0 or done_cnt == len(jobs):
+                    print(f"  [{mode_name}] progress {done_cnt}/{len(jobs)} ({time.time()-t0:.1f}s)", flush=True)
 
     suites_refs: dict[str, Any] = {}
     scored_suites: list[str] = []
@@ -831,13 +843,15 @@ def build_mode_refs(
                     scores_b[k_sc] = round(float(np.mean([float(v) for v in vals])), 4)
                 elif k_sc != "omniplan":
                     scores_b[k_sc] = None
+            digest_ver_b = batch_digest_version([b], version="auto")
             entry_b: dict[str, Any] = {
                 "status": "scored" if all_norm else "raw_only",
                 "normalizable": bool(all_norm),
                 "norm_reason": norm_reason,
                 "n_units": int(b.n),
                 "steps": int(steps),
-                "batch_sha256": compute_batch_sha256([b]),
+                "batch_sha256": compute_batch_sha256([b], version="auto"),
+                "batch_digest": digest_ver_b,
                 "primary_arms": list(BLIND_PRIMARY_ARMS),
                 "arms": arm_refs,
                 "hold_mean_scored_loss": round(float(np.mean([arm_refs[a]["hold_mean_scored_loss"] for a in BLIND_PRIMARY_ARMS])), 6),
@@ -924,7 +938,7 @@ def build_mode_refs(
     }
 
 
-def main() -> int:
+def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Build authoritative Pure-DEV Hflash-Bench 0-100 reference baselines.")
     ap.add_argument("--out", type=Path, default=Path("aio/m4/dev_bench_refs.json"))
     ap.add_argument("--workers", type=int, default=min(14, os.cpu_count() or 4))
@@ -934,7 +948,7 @@ def main() -> int:
         default=Path.home() / ".cache/huggingface/hub/models--M3rcyzzz--AIO1/snapshots" / DEFAULT_OMNIPLAN_REV,
     )
     ap.add_argument("--omniplan-full720-json", type=Path, default=None)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"

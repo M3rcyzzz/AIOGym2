@@ -23,57 +23,82 @@ def _capped_suite_score(unit_losses, hold_losses, oracle_losses, tau_floor):
 
 
 def _build_full720_test_losses_and_expected():
-    """Construct realistic per-unit full_720 losses testing +120 positive capping and negative floor."""
+    """Construct realistic complete per-unit full_720 losses testing +120 positive capping and negative floor."""
     refs = ts._load_dev_bench_refs()
     assert refs is not None and "full_720" in refs["modes"]
-    sref = refs["modes"]["full_720"]["suites"]["dev-linear-12x5"]
-    hold = sref["hold_losses"]
-    oracle = sref["oracle_losses"]
-    tau_floor = sref["tau_floor"]
-    n = len(hold)
-    assert n == len(oracle) and n >= 4
+    full_suites = refs["modes"]["full_720"]["suites"]
 
-    # Unit 0: huge super-oracle outlier -> raw score >> +120, MUST cap at +120.0
-    # Unit 1: worse than Hold -> negative score smoothed into [-100, 0)
-    # Unit 2..n-1: halfway between Hold and Oracle (~50.0)
-    unit_losses = []
-    for idx in range(n):
-        h, o = float(hold[idx]), float(oracle[idx])
-        gap = max(h - o, float(tau_floor))
-        if idx == 0:
-            unit_losses.append(o - 5.0 * gap)  # raw score ~ +600 -> capped at +120
-        elif idx == 1:
-            unit_losses.append(h + 2.0 * gap)  # raw score ~ -200 -> smooth_neg_floor(-200)
+    def _make_vec_and_scores(sref_item):
+        hold = sref_item["hold_losses"]
+        oracle = sref_item["oracle_losses"]
+        tau_floor = sref_item["tau_floor"]
+        n = len(hold)
+        assert n == len(oracle) and n >= 4
+        # Unit 0: huge super-oracle outlier -> raw score >> +120, MUST cap at +120.0
+        # Unit 1: worse than Hold -> negative score smoothed into [-100, 0)
+        # Unit 2..n-1: halfway between Hold and Oracle (~50.0)
+        ul = []
+        raw_uncapped_vals = []
+        for idx in range(n):
+            h, o = float(hold[idx]), float(oracle[idx])
+            gap = max(h - o, float(tau_floor))
+            if idx == 0:
+                v = o - 5.0 * gap  # raw score ~ +600 -> capped at +120
+            elif idx == 1:
+                v = h + 2.0 * gap  # raw score ~ -200 -> smooth_neg_floor(-200)
+            else:
+                v = 0.5 * (h + o)
+            ul.append(v)
+            raw = 100.0 * (h - v) / max(h - o, float(tau_floor))
+            raw_uncapped_vals.append(raw if raw >= 0.0 else -100.0 * math.tanh(-raw / 100.0))
+        capped_sc = _capped_suite_score(ul, hold, oracle, tau_floor)
+        uncapped_sc = round(sum(raw_uncapped_vals) / float(n), 4)
+        return ul, capped_sc, uncapped_sc
+
+    report_suites = {}
+    payload_suites = {}
+    capped_suite_scores = []
+    uncapped_suite_scores = []
+    for sname, sref in full_suites.items():
+        if not sref.get("normalizable", False):
+            continue
+        if isinstance(sref.get("arms"), dict):
+            arm_rep = {}
+            arm_pay = {}
+            arm_capped = []
+            arm_uncapped = []
+            for aname in ("real_history", "no_probe", "allow_probe"):
+                aref = sref["arms"][aname]
+                if not aref.get("normalizable", False):
+                    continue
+                ul, c_sc, u_sc = _make_vec_and_scores(aref)
+                arm_rep[aname] = {
+                    "full_window_label": "full_720",
+                    "units": [{"windows": {"full_720": {"slot": "full", "scored_loss": v}}} for v in ul],
+                }
+                arm_pay[aname] = ul
+                arm_capped.append(c_sc)
+                arm_uncapped.append(u_sc)
+            report_suites[sname] = {"kind": "blind_counterfactual", "arms": arm_rep}
+            payload_suites[sname] = arm_pay
+            capped_suite_scores.append(round(sum(arm_capped) / float(len(arm_capped)), 4))
+            uncapped_suite_scores.append(round(sum(arm_uncapped) / float(len(arm_uncapped)), 4))
         else:
-            unit_losses.append(0.5 * (h + o))
+            ul, c_sc, u_sc = _make_vec_and_scores(sref)
+            report_suites[sname] = {
+                "full_window_label": "full_720",
+                "units": [{"windows": {"full_720": {"slot": "full", "scored_loss": v}}} for v in ul],
+            }
+            payload_suites[sname] = ul
+            capped_suite_scores.append(c_sc)
+            uncapped_suite_scores.append(u_sc)
 
-    expected_capped = round(_capped_suite_score(unit_losses, hold, oracle, tau_floor), 2)
-
-    # Confirm the outlier unit really would inflate an uncapped average well above expected_capped
-    raw_uncapped_vals = []
-    for j, h, o in zip(unit_losses, hold, oracle):
-        raw = 100.0 * (float(h) - float(j)) / max(float(h) - float(o), float(tau_floor))
-        raw_uncapped_vals.append(raw if raw >= 0.0 else -100.0 * math.tanh(-raw / 100.0))
-    uncapped_mean = round(sum(raw_uncapped_vals) / float(n), 2)
+    expected_capped = round(sum(capped_suite_scores) / float(len(capped_suite_scores)), 2)
+    uncapped_mean = round(sum(uncapped_suite_scores) / float(len(uncapped_suite_scores)), 2)
     assert uncapped_mean > expected_capped + 15.0
 
-    report = {
-        "config": {"steps": 720, "n_scale": 1.0},
-        "suites": {
-            "dev-linear-12x5": {
-                "full_window_label": "full_720",
-                "units": [
-                    {"windows": {"full_720": {"slot": "full", "scored_loss": v}}}
-                    for v in unit_losses
-                ],
-            }
-        },
-    }
-    unit_payload = {
-        "steps": 720,
-        "n_scale": 1.0,
-        "suites": {"dev-linear-12x5": unit_losses},
-    }
+    report = {"config": {"steps": 720, "n_scale": 1.0}, "suites": report_suites}
+    unit_payload = {"steps": 720, "n_scale": 1.0, "suites": payload_suites}
     return report, unit_payload, expected_capped, uncapped_mean
 
 
