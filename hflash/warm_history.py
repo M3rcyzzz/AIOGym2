@@ -839,14 +839,12 @@ def audit_warm_history_causal_visibility(
 
     obs_0 = hflash_observe(batch, st_w, 0, units=units, unpaired=unpaired, obs_version=obs_version)
     valid_mv = torch.as_tensor(obs_0["mv_mask"], device=dev, dtype=torch.float32) > 0.5  # (B, M)
-    valid_cv = (
-        (torch.as_tensor(obs_0["cv_mask"], device=dev, dtype=torch.float32) > 0.5)
-        & (torch.as_tensor(obs_0["cv_known"], device=dev, dtype=torch.float32) > 0.5)
-        & (torch.as_tensor(obs_0["cv_is_dv"], device=dev, dtype=torch.float32) < 0.5)
-    )  # (B, C)
+    valid_cv_ever = torch.zeros(
+        (batch.n, batch.ncv), device=dev, dtype=torch.bool
+    )  # Union over window of non-DV CVs valid in BOTH trajectories
 
     mv_ever_diff = torch.zeros_like(valid_mv)
-    cv_ever_diff = torch.zeros_like(valid_cv)
+    cv_ever_diff = torch.zeros_like(valid_cv_ever)
     per_unit_first_cv: list[Optional[int]] = [None for _ in range(batch.n)]
     first_mv_tick: Optional[int] = None
     first_cv_tick: Optional[int] = None
@@ -904,9 +902,13 @@ def audit_warm_history_causal_visibility(
 
         v_cv_t = (
             (torch.as_tensor(obs_w_next["cv_mask"], device=dev, dtype=torch.float32) > 0.5)
+            & (torch.as_tensor(obs_z_next["cv_mask"], device=dev, dtype=torch.float32) > 0.5)
             & (torch.as_tensor(obs_w_next["cv_known"], device=dev, dtype=torch.float32) > 0.5)
+            & (torch.as_tensor(obs_z_next["cv_known"], device=dev, dtype=torch.float32) > 0.5)
             & (torch.as_tensor(obs_w_next["cv_is_dv"], device=dev, dtype=torch.float32) < 0.5)
+            & (torch.as_tensor(obs_z_next["cv_is_dv"], device=dev, dtype=torch.float32) < 0.5)
         )
+        valid_cv_ever = valid_cv_ever | v_cv_t
         y_w = torch.as_tensor(obs_w_next["cv_value"], device=dev, dtype=torch.float32)
         y_z = torch.as_tensor(obs_z_next["cv_value"], device=dev, dtype=torch.float32)
         cv_d = ((y_w - y_z).abs()).nan_to_num(0.0) * v_cv_t.float()
@@ -932,7 +934,7 @@ def audit_warm_history_causal_visibility(
     n_valid_mvs = int(valid_mv.sum().item())
     n_diff_mvs = int(mv_ever_diff.sum().item())
     n_units_diff_mv = int(mv_ever_diff.any(dim=1).sum().item())
-    n_valid_cvs = int(valid_cv.sum().item())
+    n_valid_cvs = int(valid_cv_ever.sum().item())
     n_vis_cvs = int(cv_ever_diff.sum().item())
     n_units_vis_cv = int(cv_ever_diff.any(dim=1).sum().item())
     cv_rms = math.sqrt(cv_sq_sum / max(1, cv_sq_count)) if cv_sq_count > 0 else 0.0
@@ -942,11 +944,11 @@ def audit_warm_history_causal_visibility(
         n_units=batch.n,
         n_valid_mvs=n_valid_mvs,
         n_differing_mvs=n_diff_mvs,
-        differing_mv_frac=float(n_diff_mvs / max(1, n_valid_mvs)),
+        differing_mv_frac=float(n_diff_mvs / n_valid_mvs) if n_valid_mvs > 0 else 0.0,
         n_units_with_differing_mv=n_units_diff_mv,
         n_valid_cvs=n_valid_cvs,
         n_visible_cvs=n_vis_cvs,
-        visible_cv_frac=float(n_vis_cvs / max(1, n_valid_cvs)),
+        visible_cv_frac=float(n_vis_cvs / n_valid_cvs) if n_valid_cvs > 0 else 0.0,
         n_units_with_visible_cv=n_units_vis_cv,
         unit_visible_cv_frac=float(n_units_vis_cv / max(1, batch.n)),
         first_visible_mv_tick=first_mv_tick,
