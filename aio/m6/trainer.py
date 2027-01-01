@@ -110,7 +110,11 @@ from aio.m6.step_fastpath import (
 )
 from aio.m6.b3_fastpath import (
     CachedAdaptiveCausalOracleM2,
+    ColdDualCausalProbeGate,
     FastWCLOracleRunner,
+    FastWCLOracleStepOut,
+    _compute_b3_mv_need_id_mask,
+    compute_b3_handoff_eligibility,
     init_expanded_aux_oracle_at_handoff,
     pack_compacted_b3_trajectory,
     replay_shared_prehistory_then_expand,
@@ -345,6 +349,7 @@ class M6TrainConfig:
     shape_bucketing: bool = False
     cuda_graph_rollout: bool = False
     b3_fastpath: bool = False
+    b3_allow_cold_dual_oracle: bool = False
     rma_align_coef: float = 0.0
     phase1_iters: int = 500
     phase1_lr: float = 1.5e-4
@@ -2638,6 +2643,7 @@ class M6Trainer:
                 enable_factor_cache=True,
                 skip_tripped_units=True,
                 oracle_cls=ora_cls,
+                allow_cold_dual_oracle=bool(cfg.b3_allow_cold_dual_oracle),
             )
             self._last_b3_fast_stats = ora_stats.to_dict()
             return traj, {
@@ -2690,12 +2696,23 @@ class M6Trainer:
             compact_ms=ep_compact_ms,
             obs_unpaired=obs_unpaired,
             compact_branches=True,
+            allow_cold_dual_oracle=bool(cfg.b3_allow_cold_dual_oracle),
         )
         assert pre_res.compactor is not None and pre_res.compacted_rollout is not None
         comp = pre_res.compactor
         crs = pre_res.compacted_rollout
         B_comp = comp.b_comp
         K_ora = comp.k_ora
+
+        cold_gate: Optional[ColdDualCausalProbeGate] = None
+        if bool(cfg.b3_allow_cold_dual_oracle) and comp.has_oracle and pre_res.mv_need_id_bm is not None:
+            need_id_k = pre_res.mv_need_id_bm.index_select(0, comp.ora_elig_units)
+            if bool(need_id_k.any().item()):
+                cold_gate = ColdDualCausalProbeGate(
+                    need_id_km=need_id_k,
+                    cum_du_km=pre_res.cum_du_bm.index_select(0, comp.ora_elig_units),
+                    pre_steps=int(pre),
+                )
 
         batch_c, state_c, obs_tr = crs.batch, crs.state, crs.obs_tr
         prior_c, gpm_c, gauge_c = crs.prior, crs.gen_prior_mask, crs.gauge
@@ -2885,14 +2902,44 @@ class M6Trainer:
             if comp.has_oracle:
                 st_c = slice_sim_state_contiguous(state_c, 2 * B_tri, B_comp)
                 obs_c = slice_obs_contiguous(obs_t, 2 * B_tri, B_comp, B_comp)
+                mm_ora_t = mm[comp.ora_slice]
+                alive_ora_t = alive_pre[comp.ora_slice]
+                if cold_gate is not None:
+                    mv_ready_t, ora_alive_q = cold_gate.pre_oracle_masks(
+                        k_sim=k_sim, mm_ora=mm_ora_t, alive_ora=alive_ora_t
+                    )
+                else:
+                    mv_ready_t, ora_alive_q = None, alive_ora_t
                 ora_out = ora_runner.step(
                     state_ora=st_c,
                     obs_ora=obs_c,
                     s_sign_ora=s_sign[comp.ora_slice],
-                    mm_ora=mm[comp.ora_slice],
-                    alive_ora=alive_pre[comp.ora_slice],
+                    mm_ora=mm_ora_t,
+                    alive_ora=ora_alive_q,
                     k_sim=k_sim,
                 )
+                if cold_gate is not None and mv_ready_t is not None:
+                    a_ora_g, a_ora_can_g, a_ora_plan_g, auth_ora_g = cold_gate.apply_gate_and_step(
+                        obs_ora=obs_c,
+                        mm_ora=mm_ora_t,
+                        alive_ora=alive_ora_t,
+                        k_sim=k_sim,
+                        mv_causal_ready=mv_ready_t,
+                        a_ora=ora_out.a_ora,
+                        a_ora_can=ora_out.a_ora_can,
+                        a_ora_plan=ora_out.a_ora_plan,
+                        auth_ora=ora_out.auth_ora,
+                        fp64=fp64,
+                    )
+                    ora_out = FastWCLOracleStepOut(
+                        a_ora=a_ora_g,
+                        a_ora_can=a_ora_can_g,
+                        a_ora_plan=a_ora_plan_g,
+                        auth_ora=auth_ora_g,
+                        obs_clean=ora_out.obs_clean,
+                        cap_unobs=ora_out.cap_unobs,
+                        tr_step=ora_out.tr_step,
+                    )
                 clean_c_l.append(ora_out.obs_clean)
                 ucap_c_l.append(ora_out.cap_unobs)
                 tr_c_l.append(ora_out.tr_step)
@@ -2994,13 +3041,18 @@ class M6Trainer:
 
         pin_cpu = (dev.type == "cuda") and torch.cuda.is_available()
         c_post = post_fb.get("cost", time_dim=1) if post_fb is not None else torch.zeros((B_comp, 0), device=dev, dtype=torch.float32)
+        eff_blind_mask = (
+            cold_gate.effective_blind_mask(pre_res.blind_unexcited_u, comp.ora_elig_units)
+            if cold_gate is not None
+            else pre_res.blind_unexcited_u
+        )
         b3_out = scatter_b3_outcomes(
             comp,
             costs_comp=c_post,
             trip_comp=trip_comp,
             quiet_mask=pre_res.quiet_mask_u,
             dagger_eligible=torch.ones(B_tri, device=dev, dtype=torch.bool),
-            blind_mask=pre_res.blind_unexcited_u,
+            blind_mask=eff_blind_mask,
             ora_margin=float(cfg.phase1_best_of_3_ora_margin),
             quiet_weight=1.0,
             w_min=float(cfg.phase1_dual_w_min),
@@ -3383,15 +3435,32 @@ class M6Trainer:
             state, _ = hflash_step(batch, state, exec_p.to(sim_dev, batch.dtype), k_p, guard_mode=cfg.guard_mode, calm=bool(quiet_ep), unpermute=True)
 
         # Hard Art. 3 + quiet anti-leak eligibility gate computed strictly at handoff
-        quiet_mask_u = torch.full((B_tri,), bool(quiet_ep), device=dev, dtype=torch.bool)
-        mv_unknown_sign = mm_orig & (~mv_sign_known_0)
-        mv_exc_handoff = (pre >= BLIND_START) & (cum_du_bm > 1e-3)
-        blind_unexcited_u = (mv_unknown_sign & (~mv_exc_handoff)).any(dim=-1)
-        if C > 1 and gen_prior_mask_orig is not None and gen_prior_mask_orig.mode != "full":
-            pair_hidden_bm = (~gen_prior_mask_orig.pair_mask.to(device=dev, dtype=torch.bool)).any(dim=-2) & mm_orig
-            blind_unexcited_u = blind_unexcited_u | (pair_hidden_bm & (~mv_exc_handoff)).any(dim=-1)
-        ora_eligible_u = (~quiet_mask_u) & (~blind_unexcited_u)
+        mv_need_id_leg = _compute_b3_mv_need_id_mask(
+            mm_orig=mm_orig,
+            mv_sign_known_0=mv_sign_known_0,
+            cum_du_bm=cum_du_bm,
+            pre_steps=pre,
+            ncv=C,
+            gen_prior_mask=gen_prior_mask_orig,
+        )
+        ora_eligible_u, quiet_mask_u, blind_unexcited_u = compute_b3_handoff_eligibility(
+            mm_orig=mm_orig,
+            mv_sign_known_0=mv_sign_known_0,
+            cum_du_bm=cum_du_bm,
+            pre_steps=pre,
+            quiet=bool(quiet_ep),
+            ncv=C,
+            gen_prior_mask=gen_prior_mask_orig,
+            allow_cold_dual_oracle=bool(cfg.b3_allow_cold_dual_oracle),
+        )
         any_ora_elig = bool(ora_eligible_u.any().item())
+        cold_gate_leg: Optional[ColdDualCausalProbeGate] = None
+        if bool(cfg.b3_allow_cold_dual_oracle) and any_ora_elig and bool((mv_need_id_leg & ora_eligible_u[:, None]).any().item()):
+            cold_gate_leg = ColdDualCausalProbeGate(
+                need_id_km=mv_need_id_leg & ora_eligible_u[:, None],
+                cum_du_km=cum_du_bm,
+                pre_steps=int(pre),
+            )
 
         # Exact 3-branch CRN fork: 3*u+0 = Student, 3*u+1 = OmniPlan (or EMA), 3*u+2 = Damped-WCL-Oracle
         rep_idx = torch.arange(B_tri, device=sim_dev, dtype=torch.long).repeat_interleave(3)
@@ -3546,8 +3615,14 @@ class M6Trainer:
                     (mv_conf_raw.to(dev) > 0.5) if isinstance(mv_conf_raw, torch.Tensor)
                     else (torch.as_tensor(mv_conf_raw, device=dev) > 0.5)
                 ) if mv_conf_raw is not None else torch.ones((B_tri, M), device=dev, dtype=torch.bool)
+                if cold_gate_leg is not None:
+                    mv_ready_leg, ora_um_leg = cold_gate_leg.pre_oracle_masks(
+                        k_sim=k_sim, mm_ora=mm_c, alive_ora=ora_eligible_u & alive_pre[2::3]
+                    )
+                else:
+                    mv_ready_leg, ora_um_leg = None, ora_eligible_u
                 a_oc_r, a_op_r = damped_ora.query(
-                    batch_orig, st_c, k_sim, ss_c, mm_c * mv_conf_c.float(), unit_mask=ora_eligible_u,
+                    batch_orig, st_c, k_sim, ss_c, mm_c * mv_conf_c.float(), unit_mask=ora_um_leg,
                 )
                 tr_step_c = (
                     damped_ora._wired_trusted_pub.to(dev, dtype=torch.bool)
@@ -3564,6 +3639,19 @@ class M6Trainer:
                 auth_c = auth_c & ora_eligible_u[:, None]
                 a_ora_can = (a_ora * ss_c * mm_c).clamp(-1.0, 1.0)
                 a_ora_plan = (a_op_r.to(dev, torch.float32).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0) * ora_damping).masked_fill(~ora_eligible_u[:, None, None], 0.0)
+                if cold_gate_leg is not None and mv_ready_leg is not None:
+                    a_ora, a_ora_can, a_ora_plan, auth_c = cold_gate_leg.apply_gate_and_step(
+                        obs_ora=obs_c,
+                        mm_ora=mm_c,
+                        alive_ora=ora_eligible_u & alive_pre[2::3],
+                        k_sim=k_sim,
+                        mv_causal_ready=mv_ready_leg,
+                        a_ora=a_ora,
+                        a_ora_can=a_ora_can,
+                        a_ora_plan=a_ora_plan,
+                        auth_ora=auth_c,
+                        fp64=fp64,
+                    )
             else:
                 obs_clean_c = torch.zeros(B_tri, device=dev, dtype=torch.bool)
                 cap_unobs_c = torch.zeros((B_tri, M), device=dev, dtype=torch.bool)
@@ -3682,6 +3770,11 @@ class M6Trainer:
         safe_omni = ~tri_trip_o
         safe_ora = (~tri_trip_c) & ora_eligible_u
         dagger_eligible_b3 = torch.ones(B_tri, device=dev, dtype=torch.bool)
+        eff_blind_leg = (
+            cold_gate_leg.effective_blind_mask(blind_unexcited_u, None)
+            if cold_gate_leg is not None
+            else blind_unexcited_u
+        )
         b3_sel = compute_best_of_3_outcomes_and_weights(
             costs_stu, safe_stu,
             costs_omni, safe_omni,
@@ -3696,7 +3789,7 @@ class M6Trainer:
             self_anchor=float(cfg.phase1_dual_self_anchor),
             dagger_mult=float(cfg.phase1_dual_dagger_mult),
             use_omni=use_omni,
-            blind_mask=blind_unexcited_u,
+            blind_mask=eff_blind_leg,
         )
 
         ora_all = stack_tri_frames(ora_l, B_tri)

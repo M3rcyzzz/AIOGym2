@@ -105,6 +105,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=("delta_box", "y_tanh"),
         help="SmoothL1 trust-region anchor coordinate space: 'delta_box' (legacy physical box_v2 stroke) or 'y_tanh' (canonical y=tanh(mu) with unit slope at y=0, eliminating 625x near-zero gradient deadzone)",
     )
+    ap.add_argument(
+        "--anchor-active-mode",
+        type=str,
+        default="frozen",
+        choices=("frozen", "ema"),
+        help="Active-plant (`~unit_quiet_mask`) anchor target: 'frozen' (default 100%% legacy permanent Step-0 anchor) or 'ema' (moving EMA snapshot refreshed every --anchor-ema-refresh-steps while quiet plants ALWAYS stay permanently anchored to Step-0 frozen model)",
+    )
+    ap.add_argument(
+        "--anchor-ema-refresh-steps",
+        type=int,
+        default=10,
+        help="Refresh cadence in optimizer steps for the active-plant EMA reference when --anchor-active-mode ema (default 10)",
+    )
     ap.add_argument("--anchor-outer-pi-mult", type=float, default=2.0)
     ap.add_argument("--anchor-quiet-mult", type=float, default=3.0)
     ap.add_argument("--anchor-quiet-thresh", type=float, default=0.02)
@@ -157,8 +170,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ent-coef", type=float, default=0.0)
     ap.add_argument("--optimizer", type=str, default="adamw", choices=("adamw", "muon_adamw"))
     ap.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True)
-    ap.add_argument("--grad-ckpt", action=argparse.BooleanOptionalAction, default=True)
-    ap.add_argument("--grad-ckpt-min-nodes", type=int, default=48)
+    ap.add_argument("--grad-ckpt", action=argparse.BooleanOptionalAction, default=None)
+    ap.add_argument(
+        "--grad-ckpt-auto",
+        action="store_true",
+        default=False,
+        help="Auto-select grad checkpointing per batch from --grad-ckpt-min-nodes / --grad-ckpt-max-edges (`grad_ckpt=None`)",
+    )
+    ap.add_argument("--grad-ckpt-min-nodes", type=int, default=None)
+    ap.add_argument(
+        "--grad-ckpt-max-edges",
+        type=int,
+        default=None,
+        help="Optional edge-count threshold `C * Ms > max_edges` for auto grad checkpointing (implies auto mode unless --grad-ckpt/--no-grad-ckpt is explicit)",
+    )
 
     # Curriculum, compact fast-path & HFlash environment options
     ap.add_argument("--use-handover-curriculum", action=argparse.BooleanOptionalAction, default=True)
@@ -251,6 +276,17 @@ def build_config_from_args(args: argparse.Namespace) -> RLOOV2TrainConfig:
     prefixes = _parse_int_csv(args.prefix_choices, flag_name="--prefix-choices", allow_zero=True) or (0,)
     full_steps = _parse_int_csv(args.full_eval_steps, flag_name="--full-eval-steps")
 
+    if bool(args.grad_ckpt_auto) and args.grad_ckpt is not None:
+        raise ValueError("Cannot combine --grad-ckpt-auto with --grad-ckpt / --no-grad-ckpt")
+    if args.grad_ckpt is not None:
+        grad_ckpt_eff: Optional[bool] = bool(args.grad_ckpt)
+    elif bool(args.grad_ckpt_auto) or (args.grad_ckpt_min_nodes is not None) or (args.grad_ckpt_max_edges is not None):
+        grad_ckpt_eff = None
+    else:
+        grad_ckpt_eff = True
+    grad_ckpt_min_nodes_eff = 48 if args.grad_ckpt_min_nodes is None else int(args.grad_ckpt_min_nodes)
+    grad_ckpt_max_edges_eff = None if args.grad_ckpt_max_edges is None else int(args.grad_ckpt_max_edges)
+
     return RLOOV2TrainConfig(
         group_size=int(args.group_size),
         t_bptt=int(args.t_bptt),
@@ -271,6 +307,8 @@ def build_config_from_args(args: argparse.Namespace) -> RLOOV2TrainConfig:
         anchor_weight=float(args.anchor_weight),
         anchor_beta=float(args.anchor_beta),
         anchor_space=str(args.anchor_space),  # type: ignore[arg-type]
+        anchor_active_mode=str(args.anchor_active_mode),  # type: ignore[arg-type]
+        anchor_ema_refresh_steps=int(args.anchor_ema_refresh_steps),
         anchor_outer_pi_mult=float(args.anchor_outer_pi_mult),
         anchor_quiet_mult=float(args.anchor_quiet_mult),
         anchor_quiet_thresh=float(args.anchor_quiet_thresh),
@@ -292,8 +330,9 @@ def build_config_from_args(args: argparse.Namespace) -> RLOOV2TrainConfig:
         ema_tau=float(args.ema_tau),
         ent_coef=float(args.ent_coef),
         bf16=bool(args.bf16),
-        grad_ckpt=bool(args.grad_ckpt),
-        grad_ckpt_min_nodes=int(args.grad_ckpt_min_nodes),
+        grad_ckpt=grad_ckpt_eff,
+        grad_ckpt_min_nodes=grad_ckpt_min_nodes_eff,
+        grad_ckpt_max_edges=grad_ckpt_max_edges_eff,
         use_handover_curriculum=bool(args.use_handover_curriculum),
         handover_continuous_prob=float(args.handover_continuous_prob),
         handover_max_loops=int(args.handover_max_loops),

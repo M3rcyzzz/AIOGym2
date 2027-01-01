@@ -972,6 +972,7 @@ def _delta_box_anchor_terms(
     unit_quiet_mask: Optional[torch.Tensor] = None,
     box_v2_linear: float = BOX_V2_LINEAR,
     box_v2_cubic: float = BOX_V2_CUBIC,
+    skip_empty_check: bool = False,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
     """Validate inputs and compute `(loss, weighted_elem_loss_or_None, valid_mask, quiet_anchor_mask)`."""
     if anchor_space not in ("delta_box", "y_tanh"):
@@ -1012,7 +1013,7 @@ def _delta_box_anchor_terms(
     if unit_quiet_b is not None:
         quiet_anchor = quiet_anchor | unit_quiet_b
 
-    if not bool(valid.any().item()):
+    if (not skip_empty_check) and (not bool(valid.any().item())):
         return (yc * 0.0).sum(), None, valid, quiet_anchor
 
     if anchor_space == "y_tanh":
@@ -1112,14 +1113,16 @@ def compute_delta_box_anchor_loss_with_breakdown(
     unit_quiet_mask: Optional[torch.Tensor] = None,
     box_v2_linear: float = BOX_V2_LINEAR,
     box_v2_cubic: float = BOX_V2_CUBIC,
-) -> tuple[torch.Tensor, dict[str, float]]:
+    return_tensors: bool = False,
+) -> tuple[torch.Tensor, dict[str, Any]]:
     """Compute `compute_delta_box_anchor_loss` together with detached quiet vs active anchor telemetry.
 
     Returns `(loss, breakdown)` where `loss` is bit-identical to `compute_delta_box_anchor_loss`
     and `breakdown` splits weighted anchor loss across valid elements matching the exact quiet gate
     `unit_quiet_mask | ((|y_anchor| < quiet_thresh) & ~outer_pi_mask)` (`anchor_loss_quiet`) vs its
     complement (`anchor_loss_active`), plus exact elementwise sums/counts for microbatch-invariant
-    accumulation in multi-microbatch trainers.
+    accumulation in multi-microbatch trainers. When `return_tensors=True`, returns 0-D detached GPU
+    tensors (`quiet_sum_t`, `quiet_count_t`, `active_sum_t`, `active_count_t`) with ZERO host syncs.
     """
     loss, w_loss, valid, quiet_anchor = _delta_box_anchor_terms(
         y_cur,
@@ -1135,7 +1138,20 @@ def compute_delta_box_anchor_loss_with_breakdown(
         unit_quiet_mask=unit_quiet_mask,
         box_v2_linear=box_v2_linear,
         box_v2_cubic=box_v2_cubic,
+        skip_empty_check=bool(return_tensors),
     )
+    if return_tensors:
+        assert w_loss is not None
+        with torch.no_grad():
+            w_det = w_loss.detach()
+            valid_q = (valid & quiet_anchor).float()
+            valid_a = (valid & (~quiet_anchor)).float()
+            return loss, {
+                "quiet_sum_t": (w_det * valid_q).sum(),
+                "quiet_count_t": valid_q.sum(),
+                "active_sum_t": (w_det * valid_a).sum(),
+                "active_count_t": valid_a.sum(),
+            }
     if w_loss is None:
         return loss, {
             "anchor_loss_quiet": 0.0,

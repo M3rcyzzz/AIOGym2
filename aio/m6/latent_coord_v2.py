@@ -763,8 +763,9 @@ class TwoIterLatentReadout(nn.Module):
                 + cv_shift[..., None, :]
             ) * cm_dt[..., None]
 
+            att_c_out = self.att_c(cv_n2).float().unsqueeze(-2)
             with torch.amp.autocast(device_type=dev.type, enabled=False):
-                att_logits = e_att_even + self.att_c(cv_n2).float().unsqueeze(-2)
+                att_logits = e_att_even + att_c_out
                 w_c2m = (
                     torch.softmax(att_logits.masked_fill(~cm_ok_att, -1e9), dim=-3)
                     * cm_f[..., :, None, None]
