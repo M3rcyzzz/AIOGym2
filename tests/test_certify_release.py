@@ -496,6 +496,11 @@ def test_evaluate_go_no_go_all_pass_returns_go() -> None:
             "safety_regression",
         ),
         (
+            "track_marked_official_false",
+            lambda r: r["gates"]["gate4_official_bench_v2"]["composite_11_track"]["tracks"]["shift-12x5"].__setitem__("official", False),
+            "incomplete_11_track_bench_v2",
+        ),
+        (
             "missing_official_bench_v2_skipped",
             lambda r: r["gates"]["gate4_official_bench_v2"].update({"status": "SKIPPED", "passed": False}),
             "missing_or_incomplete_official_bench_v2",

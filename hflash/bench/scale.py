@@ -317,6 +317,8 @@ class FrozenScale:
             "safe_pct": round(safe_f, 4),
             "in_spec_pct": None if in_spec_f is None else round(in_spec_f, 4),
             "mean_loss": round(mean_loss_val, 6),
+            "median_loss": round(float(np.median(j)), 6),
+            "p90_loss": round(float(np.percentile(j, 90.0)), 6),
             # Diagnostic detail fields
             "iqm": round(iqm_val, 4),
             "median_score": round(float(np.median(shaped_s)), 4),

@@ -18,7 +18,13 @@ from hflash.bench.pack import read_manifest, sha256_file, thaw_pack, verify_pack
 from hflash.bench.plugin import BUILTIN_CONTROLLERS, build_controller
 from hflash.bench.runner import PrivilegedRunner, PublicRunner
 from hflash.bench.scale import BENCH_VERSION, FrozenScale, dumps_strict
-from hflash.bench.suites import build_suite_batches, get_suite, leaderboard_suites, list_suites
+from hflash.bench.suites import (
+    build_suite_batches,
+    get_suite,
+    leaderboard_suites,
+    list_suites,
+    official_eligible_suites,
+)
 from hflash.control.oracle import compute_frozen_oracle_anchor
 
 
@@ -28,13 +34,19 @@ def _cmd_list(args: argparse.Namespace) -> int:
         payload = {
             "version": BENCH_VERSION,
             "leaderboard_suites": leaderboard_suites(),
+            "official_eligible_suites": official_eligible_suites(),
             "suites": [s.to_dict() for s in suites],
         }
         print(dumps_strict(payload, indent=2))
         return 0
     print(f"AIOGym Bench Suites ({len(suites)} total; {len(leaderboard_suites())} in overall leaderboard):")
     for s in suites:
-        flag = f" [ablation of {s.ablation_of}, excluded from overall]" if s.ablation_of else ""
+        flags: list[str] = []
+        if s.ablation_of:
+            flags.append(f"ablation of {s.ablation_of}, excluded from overall")
+        if not s.official_eligible:
+            flags.append("not official-audit eligible; raw J / diagnostic only")
+        flag = f" [{'; '.join(flags)}]" if flags else ""
         print(
             f"  {s.name:18s} track={s.track:15s} dims={s.dims[0]}x{s.dims[1]:<2d} "
             f"n={s.n_units:<3d} W={s.n_windows:<2d} lic={s.license_tier:7s}{flag}"
@@ -113,6 +125,13 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     steps = int(args.steps if args.steps is not None else spec.steps_per_window)
     ctl, meta = build_controller(args.ctl, args.arg, device=args.device, batch=batches[0])
     is_priv = bool(getattr(ctl, "PRIVILEGED", False))
+    official_failure_reasons: list[str] = []
+    anchor_gate_result: Optional[GateResult] = None
+
+    if not spec.official_eligible:
+        note_suffix = f": {spec.eligibility_note}" if spec.eligibility_note else ""
+        official_failure_reasons.append(f"suite_not_official_eligible{note_suffix}")
+
     if args.refs:
         refs_path = Path(args.refs)
         refs = json.loads(refs_path.read_text(encoding="utf-8"))
@@ -120,24 +139,45 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         refs_sha = str(entry.get("refs_sha256") or "").strip().lower()
         if refs_sha and sha256_file(refs_path) != refs_sha:
             raise SystemExit(f"Refs SHA-256 mismatch for {spec.name!r}")
+        if mf is None or not refs_sha:
+            official_failure_reasons.append("missing_manifest_or_refs_sha")
+        if mf is not None and mf.get("version") != BENCH_VERSION:
+            official_failure_reasons.append(
+                f"manifest_version_mismatch: got={mf.get('version')!r}, expected={BENCH_VERSION!r}"
+            )
         # The unpaired ablation uses the same disturbances and anchors as its parent.
         ref_suite = spec.ablation_of if spec.ablation_of and refs.get("suite") == spec.ablation_of else spec.name
         identity = audit_ref_identity(refs, batches, ref_suite, steps=steps, unpaired=spec.unpaired)
         if not identity.passed:
             meta["reference_warning"] = identity.detail
-        official = (
-            bool(refs_sha)
-            and mf is not None
-            and mf.get("version") == BENCH_VERSION
-            and identity.passed
-            and not is_priv
-            and steps == spec.steps_per_window
-            and len(batches) == spec.n_windows
-            and all(b.n == spec.n_units and b.dims[:4] == spec.dims for b in batches)
-            and _anchor_gate(refs).passed
-        )
+            official_failure_reasons.append(f"refs_identity_failed: {identity.detail}")
+        anchor_gate_result = _anchor_gate(refs)
+        if not anchor_gate_result.passed:
+            official_failure_reasons.append(f"suite_anchors_failed: {anchor_gate_result.detail}")
     else:
         refs = compute_frozen_oracle_anchor(batches, steps=steps, suite_name=spec.name, include_hold=True)
+        official_failure_reasons.append("missing_frozen_refs")
+        if mf is None:
+            official_failure_reasons.append("missing_manifest_or_refs_sha")
+        anchor_gate_result = _anchor_gate(refs)
+        if not anchor_gate_result.passed:
+            official_failure_reasons.append(f"suite_anchors_failed: {anchor_gate_result.detail}")
+
+    if is_priv:
+        official_failure_reasons.append("privileged_controller")
+    if steps != spec.steps_per_window:
+        official_failure_reasons.append(f"steps_mismatch: got={steps}, expected={spec.steps_per_window}")
+    shape_ok = len(batches) == spec.n_windows and all(
+        b.n == spec.n_units and b.dims[:4] == spec.dims for b in batches
+    )
+    if not shape_ok:
+        units_got = sorted({b.n for b in batches})
+        dims_got = sorted({tuple(b.dims[:4]) for b in batches})
+        official_failure_reasons.append(
+            f"shape_mismatch: windows={len(batches)}/{spec.n_windows}, "
+            f"units={units_got}/{spec.n_units}, dims={dims_got}/{spec.dims}"
+        )
+    official = len(official_failure_reasons) == 0
 
     runner = (
         PrivilegedRunner(units=args.units, unpaired=spec.unpaired)
@@ -146,6 +186,16 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     )
     res = runner.run(batches, ctl, steps=steps)
     card_meta = dict(meta)
+    card_meta["suite_official_eligible"] = bool(spec.official_eligible)
+    if spec.eligibility_note:
+        card_meta["suite_eligibility_note"] = spec.eligibility_note
+    if anchor_gate_result is not None:
+        card_meta["anchor_gate"] = {
+            "passed": bool(anchor_gate_result.passed),
+            "detail": anchor_gate_result.detail,
+        }
+    if not official:
+        card_meta["official_failure_reasons"] = official_failure_reasons
     if res.solver_audit is not None:
         card_meta["solver_audit"] = res.solver_audit
 
@@ -180,6 +230,19 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     )
     if getattr(args, "include_aux", False):
         gates = list(gates) + [conform_auxiliary_arenas(steps=min(int(args.steps), 12))]
+    if args.suite:
+        try:
+            reg_spec = get_suite(args.suite)
+        except KeyError:
+            reg_spec = None
+        if reg_spec is not None and not reg_spec.official_eligible:
+            gates.append(
+                GateResult(
+                    "suite_official_eligibility",
+                    False,
+                    reg_spec.eligibility_note or f"Suite {reg_spec.name!r} is marked official_eligible=False",
+                )
+            )
     if args.refs:
         refs = json.loads(Path(args.refs).read_text(encoding="utf-8"))
         if args.pack and args.manifest and gates[0].passed:

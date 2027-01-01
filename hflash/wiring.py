@@ -1833,14 +1833,18 @@ class PublicWritePointDescriptor:
     `write_lo`, `write_hi`, `write_slew`) from lower-layer physical drive limits (`drive_lo`, `drive_hi`,
     `drive_slew`, `drive_unit`).
 
-    Contract for `write_slew` (#797):
+    Contract for `write_slew` (#797, #839):
       `write_slew` is the per-request nominal step cap (`action = +/-1.0`) relative to the channel's
-      issue base (current `mv_write_point_pos` under `no_send` / `resend_effective`, or
-      `last_sent_target` under `hold_last_sent`). Under `in_flight_policy='ordered_pipelined'` with
-      `delay_ticks >= 1` and `zero_delta_policy='no_send'`, two consecutive compliant requests issued
-      before the first settles share the same issue base and may move consecutive adopted write-point
-      positions by up to `min(2 * write_slew, write_hi - write_lo)` in one tick, while the lower-layer
-      actuator always obeys its hard physical slew rate `drive_slew`.
+      issue base (`last_sent_base`). Under non-tightening dynamic write-point bounds (i.e., when the
+      settling target is not re-clamped by a tighter `[write_lo, write_hi]` interval than at issue
+      time), consecutive adopted write-point values under `in_flight_policy='ordered_pipelined'`
+      with `delay_ticks >= 1` and `zero_delta_policy='no_send'` differ by at most
+      `min(2 * write_slew, write_hi - write_lo)` in one tick (and at most `1 * write_slew` when
+      delta requests chain on `last_sent_target`). Under dynamic limit tightening between issue and
+      settlement, adoption-time re-clamping onto the current tick's `[write_lo, write_hi]` (marking
+      `WiringSimState.last_settled_clipped == True`) can shift the adopted write-point by more than
+      `2 * write_slew` onto the newly tightened bound even for a small idle-issued request, while
+      the lower-layer actuator always obeys its hard single-tick physical slew rate `drive_slew`.
     """
 
     mv_idx: int
@@ -1891,7 +1895,8 @@ def compute_write_point_geometry(
     and downstream callers so upper-layer write-point bounds/slew (`write_lo`, `write_hi`, `write_slew`)
     match `step_wired(...)` exactly while keeping lower-layer drive limits (`drive_lo`, `drive_hi`, `drive_slew`)
     strictly separate. `wp_slew_nom_*` / `wp_slew_*` define the per-request step cap relative to a request's
-    issue base (not an inter-settlement clamp across pipelined `ordered_pipelined` arrivals; see #797).
+    issue base (not an inter-settlement clamp across pipelined `ordered_pipelined` arrivals or adoption-time
+    re-clamping under dynamic limit tightening; see #797, #839).
     """
     from hflash.core.limits import command_bounds
 
@@ -5747,15 +5752,28 @@ def step_wired(
         `request_id < 0` is rejected at enqueue time without occupying `in_flight` (preserving
         `pending_count == 0` and atomic linked-group integrity).
 
-    Write-point bounds & slew contract (#797, #798):
+    Write-point bounds & slew contract (#797, #798, #839):
       - Upper-layer write-point clamping at both enqueue and adoption matches `mv_write_point_lo` /
         `mv_write_point_hi` identically (including task + `CapSpec` bounds on `direct_actuator` /
         `built_in_sp` / `unknown` channels intersected with explicit `sp_lo` / `sp_hi`).
       - `mv_write_point_slew` / `mv_write_point_slew_nom` cap each single delta request relative to
-        its issue base (`last_sent_base`). Under `ordered_pipelined` with `delay_ticks >= 1` and
-        `no_send`, consecutive settlements of pipelined requests issued from the same base can differ
-        by up to `min(2 * mv_write_point_slew, mv_write_point_hi - mv_write_point_lo)`, while the
+        its issue base (`last_sent_base`). Under non-tightening dynamic write-point bounds (i.e.,
+        when the settling target is not re-clamped by a tighter `[mv_write_point_lo, mv_write_point_hi]`
+        interval than at issue time), consecutive adopted write-point values under `ordered_pipelined`
+        with `delay_ticks >= 1` and `no_send` differ by at most
+        `min(2 * mv_write_point_slew, mv_write_point_hi - mv_write_point_lo)` (and at most
+        `1 * mv_write_point_slew` for delta requests chained onto `last_sent_target`), while the
         lower-layer actuator always obeys its hard single-tick `mv_slew`.
+      - Under dynamic limit tightening between issue and settlement, adoption-time re-clamping onto
+        the current tick's `[mv_write_point_lo, mv_write_point_hi]` (marking
+        `WiringSimState.last_settled_clipped == True`) can shift `mv_write_point_pos` beyond
+        `2 * mv_write_point_slew` onto the newly tightened bound even when the request was issued
+        while idle (`mv_pending_count == 0`, `mv_issue_eligible == True`) with a tiny step.
+        Conformance / acceptance MUST therefore verify the three invariants separately:
+          (a) issued command step (`|cmd_delta| <= mv_write_point_slew` at issue time),
+          (b) adoption dynamic-limit re-clamp (`mv_write_point_pos in [mv_write_point_lo, mv_write_point_hi]`
+              with `WiringSimState.last_settled_clipped == True` when tightened), and
+          (c) physical actuator slew (`|mv_pos[t+1] - mv_pos[t]| <= mv_slew` on every tick).
     """
     from hflash.core.limits import command_bounds
     from hflash.core.step import _step_unwired
@@ -6169,7 +6187,12 @@ def step_wired(
     )
     settled_status = torch.where(~any_due, SETTLE_NONE, torch.where(accepted, SETTLE_ADOPTED, rej_status))
 
-    # 4. Adopt accepted commands into write-point units & normalized setpoint/drive targets (#798)
+    # 4. Adopt accepted commands into write-point units & normalized setpoint/drive targets (#798, #839)
+    # Re-clamp settling targets against the CURRENT tick's `[drv_lo, drv_hi]` / `[outer_lo_eng, outer_hi_eng]`.
+    # If dynamic limits tightened between issue and settlement, this re-clamp can pull `val_clamped`
+    # onto the newly tightened bound by more than `2 * mv_write_point_slew` even for a small idle-issued
+    # request; `adoption_clipped` marks `WiringSimState.last_settled_clipped = True` while step 6 still
+    # enforces the hard physical single-tick actuator slew `|mv_pos[t+1] - mv_pos[t]| <= mv_slew`.
     val_safe = torch.where(is_finite, due_val, ws.adopted_cmd)
     val_clamped_dir = torch.where(w.has_sp_lo, torch.maximum(val_safe, w.sp_lo), val_safe)
     val_clamped_dir = torch.where(w.has_sp_hi, torch.minimum(val_clamped_dir, w.sp_hi), val_clamped_dir)
@@ -6639,7 +6662,7 @@ def compute_wired_public_obs_fields(
       - `mv_write_point_prev_pos`       : previous tick's write-point coordinate (bit-exact continuity)
       - `mv_write_point_lo`             : upper-layer write-point lower bound (exact match to `step_wired` #798)
       - `mv_write_point_hi`             : upper-layer write-point upper bound (exact match to `step_wired` #798)
-      - `mv_write_point_slew`           : per-request reachable write-point step cap `min(wp_slew_nom, wp_hi - wp_lo)` relative to the request's issue base (under `ordered_pipelined` + `no_send` with `delay_ticks >= 1`, consecutive settlements may differ by up to `min(2 * mv_write_point_slew, wp_hi - wp_lo)` while lower-layer `mv_pos` always obeys hard `mv_slew` #797)
+      - `mv_write_point_slew`           : per-request reachable write-point step cap `min(wp_slew_nom, wp_hi - wp_lo)` relative to the request's issue base (under non-tightening dynamic bounds with `ordered_pipelined` + `no_send` and `delay_ticks >= 1`, consecutive settlements differ by at most `min(2 * mv_write_point_slew, wp_hi - wp_lo)`; under dynamic limit tightening between issue and settlement, adoption re-clamping onto current `[mv_write_point_lo, mv_write_point_hi]` marks `WiringSimState.last_settled_clipped` and may exceed `2 * mv_write_point_slew` while lower-layer `mv_pos` always obeys hard `mv_slew` #797, #839)
       - `mv_write_point_slew_nom`       : per-request nominal action=1.0 write-point step `slew * write_scale`
       - `mv_write_point_achieved`       : achieved readback in exact write-point coordinates iff the channel's readback shares the write point's own dimension (`direct_actuator`/`built_in_sp` with non-`none` readback, or `outer_pi_sp` with `sp_readback`); otherwise falls back to `mv_write_point_pos` so lower-layer valve/PID feedback is never affinely rescaled as an SP (#789)
       - `mv_write_point_prev_achieved`  : previous tick's achieved readback in exact write-point coordinates (matching write-point same-dim semantics #789)
