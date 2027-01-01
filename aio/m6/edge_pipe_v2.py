@@ -44,6 +44,12 @@ if TYPE_CHECKING:
 
 _SOFTMAX_SINK_INIT_NULL: float = -2.5
 DEFAULT_REV_LAGS: tuple[int, ...] = (0, 1, 2, 3, 4)
+# Quiet-safe Lyapunov norm floors for zero-centered innovation and strictly-odd streams.
+# Bounds small-signal gain at steady state (1/0.05 = 20x vs 1/1e-3 = 1,000x; cos_eps 1e-2 vs 1e-5)
+# while preserving active-signal (||x|| ~ 1) RMSNorm within 0.13% and exact Z_2 odd/even equivariance.
+DEFAULT_INNOV_NORM_FLOOR: float = 0.05
+DEFAULT_ODD_NORM_FLOOR: float = 0.05
+DEFAULT_COS_EPS: float = 1e-2
 
 
 def _smooth_abs(x: torch.Tensor, eps: float = 1e-4) -> torch.Tensor:
@@ -450,7 +456,7 @@ class BiCausalNormEdgePipe(nn.Module):
         slow_gamma: Optional[float] = None,
         selective_graph: Optional[bool] = None,
         edge_gate_mode: Optional[str] = None,
-        cos_eps: float = 1e-5,
+        cos_eps: float = DEFAULT_COS_EPS,
         exc_scale_init: float = 10.0,
         shrink_prior_init: float = 0.15,
         include_pipe: bool = True,
@@ -511,11 +517,13 @@ class BiCausalNormEdgePipe(nn.Module):
         self.register_buffer("_ar_lags", torch.arange(1, self.max_lag + 1, dtype=torch.long), persistent=False)
         self.register_buffer("_rev_lags_t", torch.tensor(self.rev_lags, dtype=torch.long), persistent=False)
 
-        # Shared odd RMSNorms on CV/MV states and 1-step innovations
+        # Shared odd RMSNorms on CV/MV states and 1-step innovations (quiet-safe floor on innovations)
+        innov_eps = DEFAULT_INNOV_NORM_FLOOR * DEFAULT_INNOV_NORM_FLOOR
+        odd_eps = DEFAULT_ODD_NORM_FLOOR * DEFAULT_ODD_NORM_FLOOR
         self.qn = RMSNorm(self.d_ch)
-        self.qdn = RMSNorm(self.d_ch)
+        self.qdn = RMSNorm(self.d_ch, eps=innov_eps)
         self.kn = RMSNorm(self.d_ch)
-        self.kdn = RMSNorm(self.d_ch)
+        self.kdn = RMSNorm(self.d_ch, eps=innov_eps)
 
         # Forward (u -> y) bias-free odd projections
         self.q_cur = nn.Linear(self.d_ch, self.d_fwd, bias=False)
@@ -558,7 +566,7 @@ class BiCausalNormEdgePipe(nn.Module):
         self.c_even = self.c_odd + 6
         self.edge_odd_in = nn.Linear(self.c_odd, self.d_edge_odd, bias=False)
         self.edge_even_in = nn.Linear(self.c_even, self.d_edge_even, bias=True)
-        self.edge_odd_norm = RMSNorm(self.d_edge_odd)
+        self.edge_odd_norm = RMSNorm(self.d_edge_odd, eps=odd_eps)
         self.edge_even_norm = RMSNorm(self.d_edge_even)
         self.edge_odd_gate = nn.Linear(self.d_edge_even, self.d_edge_odd, bias=True)
         self.edge_odd_out = nn.Linear(self.d_edge_odd, self.d_edge_odd, bias=False)
@@ -584,7 +592,7 @@ class BiCausalNormEdgePipe(nn.Module):
         self.axial_odd_gate = nn.Linear(3 * self.d_edge_even, self.d_edge_odd, bias=True)
         self.axial_odd_out = nn.Linear(self.d_edge_odd, self.d_edge_odd, bias=False)
         nn.init.zeros_(self.axial_odd_out.weight)
-        self.edge_out_norm_odd = RMSNorm(self.d_edge_odd)
+        self.edge_out_norm_odd = RMSNorm(self.d_edge_odd, eps=odd_eps)
         self.edge_out_norm_even = RMSNorm(self.d_edge_even)
 
         # Optional selective-graph edge gate (strictly even via e_even + has_prior)
@@ -607,11 +615,11 @@ class BiCausalNormEdgePipe(nn.Module):
             p_hid = int(pipe_hidden_dim if pipe_hidden_dim is not None else self.d_ch)
             self.pipe_mv_norm: Optional[RMSNorm] = RMSNorm(self.mf_dim)
             self.mv_pipe_proj: Optional[nn.Linear] = nn.Linear(self.mf_dim, self.k_pipe, bias=False)
-            self.pipe_edge_norm: Optional[RMSNorm] = RMSNorm(self.d_edge_odd)
+            self.pipe_edge_norm: Optional[RMSNorm] = RMSNorm(self.d_edge_odd, eps=odd_eps)
             self.pipe_edge_kern: Optional[nn.Linear] = nn.Linear(self.d_edge_odd, self.d_pipe, bias=False)
             nn.init.normal_(self.pipe_edge_kern.weight, std=0.05)
             self.pipe_out_in: Optional[nn.Linear] = nn.Linear(self.d_pipe, p_hid, bias=False)
-            self.pipe_out_norm: Optional[RMSNorm] = RMSNorm(p_hid)
+            self.pipe_out_norm: Optional[RMSNorm] = RMSNorm(p_hid, eps=odd_eps)
             self.pipe_out_proj: Optional[nn.Linear] = nn.Linear(p_hid, self.d_ch, bias=False)
             if zero_init_out:
                 nn.init.zeros_(self.pipe_out_proj.weight)
@@ -1875,6 +1883,9 @@ def compute_raw_bicausal_corr_seq(
 
 
 __all__ = [
+    "DEFAULT_COS_EPS",
+    "DEFAULT_INNOV_NORM_FLOOR",
+    "DEFAULT_ODD_NORM_FLOOR",
     "DEFAULT_REV_LAGS",
     "BiCausalEdgePipeBridge",
     "BiCausalEdgePipeState",
