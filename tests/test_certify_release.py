@@ -682,3 +682,107 @@ def test_gate4_fails_fast_on_unreadable_archived_v1_packs_without_running_bench_
     assert pf["runnable_tracks"] == []
     assert len(pf["missing_or_superseded_tracks"]) == 8
     assert all(isinstance(r, str) and len(r) > 0 for r in pf["missing_or_superseded_tracks"].values())
+
+
+def test_failed_audit_track_preserves_breakdown_without_shrinking_overall_denominator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When any suite fails its frozen pack+refs audit, keep per-suite raw breakdown and never alter official denominators."""
+    from aio.bench_v2 import V1_CORE_6_TRACKS, V2_NEW_TRACKS
+    from aio.frozen_eval import CANONICAL_8_TRACK_NAMES, summarize_bench_eval
+
+    # 1. summarize_bench_eval MUST exclude official=False / anchor_audit_failed tracks from official means
+    suites_8 = [(nm, 16, f"{nm}.refs.json") for nm in CANONICAL_8_TRACK_NAMES]
+    ev_with_fail: dict[str, dict[str, Any]] = {
+        nm: {"status": "scored", "official": True, "score": 70.0, "safe": 100.0, "loss": 5.0}
+        for nm in CANONICAL_8_TRACK_NAMES
+    }
+    ev_with_fail["shift-12x5"] = {
+        "status": "anchor_audit_failed",
+        "official": False,
+        "audit_status": "failed",
+        "score": 68.0,
+        "safe": 100.0,
+        "loss": 9.1234,
+        "official_failure_reasons": ["suite_anchors_failed: below_floor=3 [17,18,59]"],
+    }
+    summary = summarize_bench_eval(ev_with_fail, suites_8, required_suites=CANONICAL_8_TRACK_NAMES)
+    assert summary["complete"] is False
+    assert summary["complete_8_tracks"] is False
+    assert summary["main_mean"] is None
+    assert summary["main_7_mean"] is None
+    assert summary["all_8_mean"] is None
+    assert "shift-12x5" not in summary["scored_tracks"]
+    assert summary["audit_failed_tracks"] == ["shift-12x5"]
+
+    # 2. Gate 4 preserves raw per-suite breakdown on composite['tracks']['shift-12x5'] while keeping official
+    #    11-track / 6-track / paired-8 means as None (never silently dividing by 10 or 5)
+    v1_eval_p = tmp_path / "v1_eval.json"
+    v1_payload = {
+        "tracks": {
+            k: (
+                {
+                    "status": "anchor_audit_failed",
+                    "official": False,
+                    "audit_status": "failed",
+                    "score": 64.2,
+                    "safe": 100.0,
+                    "loss": 8.75,
+                    "worst_10pct_raw_recovery": -12.5,
+                    "official_failure_reasons": ["suite_anchors_failed: below_floor=3 [17,18,59]"],
+                }
+                if k == "shift-12x5"
+                else {
+                    "status": "scored",
+                    "official": True,
+                    "audit_status": "passed",
+                    "score": 66.0,
+                    "safe": 100.0,
+                    "loss": 4.2,
+                    "worst_10pct_raw_recovery": -5.0,
+                }
+            )
+            for k in V1_CORE_6_TRACKS + ("unpaired-12x5",)
+        }
+    }
+    v1_eval_p.write_text(json.dumps(v1_payload), encoding="utf-8")
+
+    monkeypatch.setattr(cr, "verify_frozen_eval_manifest", lambda doc: {"official_comparable": True, "reasons": []})
+    monkeypatch.setattr(
+        cr,
+        "run_bench_v2",
+        lambda **kwargs: {
+            "tracks": {
+                t: {
+                    "n_units": 16,
+                    "steps": 720,
+                    "bench_score": 65.0,
+                    "mean_raw_loss": 6.0,
+                    "worst_10pct_raw_recovery": -8.0,
+                    "safe_pct": 100.0,
+                }
+                for t in V2_NEW_TRACKS
+            }
+        },
+    )
+
+    gate4 = cr.run_gate4_official_bench_v2(
+        ctl=object(),
+        controller_meta={"name": "test_candidate"},
+        v1_eval_json=v1_eval_p,
+    )
+    assert gate4["passed"] is False
+    assert "track_not_official:shift-12x5" in gate4["violations"]
+    comp = gate4["composite_11_track"]
+    assert comp["v2_overall_11_mean"] is None
+    assert comp["v1_core_6_mean"] is None
+    assert comp["aio_on_mpc_comparable_mean"] is None
+    assert comp["mean_safe_pct"] is None
+    tr_shift = comp["tracks"]["shift-12x5"]
+    assert tr_shift["score"] is None
+    assert tr_shift["official"] is False
+    assert tr_shift["audit_status"] == "failed"
+    assert tr_shift["mean_raw_loss"] == pytest.approx(8.75)
+    assert tr_shift["raw_safe_pct"] == pytest.approx(100.0)
+    assert tr_shift["diagnostic_score"] == pytest.approx(64.2)
+    assert tr_shift["official_failure_reasons"] == ["suite_anchors_failed: below_floor=3 [17,18,59]"]

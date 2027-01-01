@@ -762,12 +762,25 @@ def summarize_bench_eval(
             expected_names.append(nm)
 
     req_names = list(required_suites) if required_suites is not None else expected_names
+    audit_failed_tracks = [
+        nm
+        for nm in expected_names
+        if nm in ev and (ev[nm].get("official") is False or ev[nm].get("status") == "anchor_audit_failed")
+    ]
     scored_tracks = [
-        nm for nm in expected_names
-        if nm in ev and isinstance(ev[nm].get("score"), (int, float)) and math.isfinite(ev[nm]["score"])
+        nm
+        for nm in expected_names
+        if nm in ev
+        and nm not in audit_failed_tracks
+        and isinstance(ev[nm].get("score"), (int, float))
+        and math.isfinite(ev[nm]["score"])
     ]
     raw_only_tracks = [nm for nm in expected_names if nm in ev and ev[nm].get("status") == "raw_only"]
-    missing_tracks = [nm for nm in req_names if nm not in scored_tracks and nm not in raw_only_tracks]
+    missing_tracks = [
+        nm
+        for nm in req_names
+        if nm not in scored_tracks and nm not in raw_only_tracks and nm not in audit_failed_tracks
+    ]
 
     scored_main = [float(ev[nm]["score"]) for nm in scored_tracks if nm != "unpaired-12x5"]
     scored_all = [float(ev[nm]["score"]) for nm in scored_tracks]
@@ -802,6 +815,7 @@ def summarize_bench_eval(
         "all_8_mean": round(all_8_mean, 2) if all_8_mean is not None else None,
         "partial_main_mean": round(partial_mean, 2) if partial_mean is not None else None,
         "scored_tracks": scored_tracks,
+        "audit_failed_tracks": audit_failed_tracks,
         "raw_only_tracks": raw_only_tracks,
         "missing_tracks": missing_tracks,
         "duplicate_tracks": duplicate_tracks,

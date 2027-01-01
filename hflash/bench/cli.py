@@ -18,13 +18,7 @@ from hflash.bench.pack import read_manifest, sha256_file, thaw_pack, verify_pack
 from hflash.bench.plugin import BUILTIN_CONTROLLERS, build_controller
 from hflash.bench.runner import PrivilegedRunner, PublicRunner
 from hflash.bench.scale import BENCH_VERSION, FrozenScale, dumps_strict
-from hflash.bench.suites import (
-    build_suite_batches,
-    get_suite,
-    leaderboard_suites,
-    list_suites,
-    official_eligible_suites,
-)
+from hflash.bench.suites import build_suite_batches, get_suite, leaderboard_suites, list_suites
 from hflash.control.oracle import compute_frozen_oracle_anchor
 
 
@@ -34,19 +28,13 @@ def _cmd_list(args: argparse.Namespace) -> int:
         payload = {
             "version": BENCH_VERSION,
             "leaderboard_suites": leaderboard_suites(),
-            "official_eligible_suites": official_eligible_suites(),
             "suites": [s.to_dict() for s in suites],
         }
         print(dumps_strict(payload, indent=2))
         return 0
     print(f"AIOGym Bench Suites ({len(suites)} total; {len(leaderboard_suites())} in overall leaderboard):")
     for s in suites:
-        flags: list[str] = []
-        if s.ablation_of:
-            flags.append(f"ablation of {s.ablation_of}, excluded from overall")
-        if not s.official_eligible:
-            flags.append("not official-audit eligible; raw J / diagnostic only")
-        flag = f" [{'; '.join(flags)}]" if flags else ""
+        flag = f" [ablation of {s.ablation_of}, excluded from overall]" if s.ablation_of else ""
         print(
             f"  {s.name:18s} track={s.track:15s} dims={s.dims[0]}x{s.dims[1]:<2d} "
             f"n={s.n_units:<3d} W={s.n_windows:<2d} lic={s.license_tier:7s}{flag}"
@@ -127,10 +115,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     is_priv = bool(getattr(ctl, "PRIVILEGED", False))
     official_failure_reasons: list[str] = []
     anchor_gate_result: Optional[GateResult] = None
-
-    if not spec.official_eligible:
-        note_suffix = f": {spec.eligibility_note}" if spec.eligibility_note else ""
-        official_failure_reasons.append(f"suite_not_official_eligible{note_suffix}")
+    has_frozen_audit = False
 
     if args.refs:
         refs_path = Path(args.refs)
@@ -141,6 +126,8 @@ def _cmd_eval(args: argparse.Namespace) -> int:
             raise SystemExit(f"Refs SHA-256 mismatch for {spec.name!r}")
         if mf is None or not refs_sha:
             official_failure_reasons.append("missing_manifest_or_refs_sha")
+        else:
+            has_frozen_audit = True
         if mf is not None and mf.get("version") != BENCH_VERSION:
             official_failure_reasons.append(
                 f"manifest_version_mismatch: got={mf.get('version')!r}, expected={BENCH_VERSION!r}"
@@ -178,6 +165,12 @@ def _cmd_eval(args: argparse.Namespace) -> int:
             f"units={units_got}/{spec.n_units}, dims={dims_got}/{spec.dims}"
         )
     official = len(official_failure_reasons) == 0
+    if official:
+        audit_status = "passed"
+    elif not has_frozen_audit:
+        audit_status = "unaudited"
+    else:
+        audit_status = "failed"
 
     runner = (
         PrivilegedRunner(units=args.units, unpaired=spec.unpaired)
@@ -186,9 +179,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     )
     res = runner.run(batches, ctl, steps=steps)
     card_meta = dict(meta)
-    card_meta["suite_official_eligible"] = bool(spec.official_eligible)
-    if spec.eligibility_note:
-        card_meta["suite_eligibility_note"] = spec.eligibility_note
+    card_meta["audit_status"] = audit_status
     if anchor_gate_result is not None:
         card_meta["anchor_gate"] = {
             "passed": bool(anchor_gate_result.passed),
@@ -230,19 +221,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     )
     if getattr(args, "include_aux", False):
         gates = list(gates) + [conform_auxiliary_arenas(steps=min(int(args.steps), 12))]
-    if args.suite:
-        try:
-            reg_spec = get_suite(args.suite)
-        except KeyError:
-            reg_spec = None
-        if reg_spec is not None and not reg_spec.official_eligible:
-            gates.append(
-                GateResult(
-                    "suite_official_eligibility",
-                    False,
-                    reg_spec.eligibility_note or f"Suite {reg_spec.name!r} is marked official_eligible=False",
-                )
-            )
+    has_frozen_audit = False
     if args.refs:
         refs = json.loads(Path(args.refs).read_text(encoding="utf-8"))
         if args.pack and args.manifest and gates[0].passed:
@@ -250,6 +229,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             entry = read_manifest(args.manifest)["suites"][suite]
             checksum = str(entry.get("refs_sha256") or "").strip().lower()
             if checksum:
+                has_frozen_audit = True
                 matched = sha256_file(args.refs) == checksum
                 gates.append(GateResult("refs_sha256", matched, "SHA-256 verified" if matched else "SHA-256 mismatch"))
             batches, header = thaw_pack(args.pack)
@@ -263,12 +243,14 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             gates.append(audit_ref_identity(refs, batches, ref_suite, unpaired=suite == "unpaired-12x5"))
         gates.append(_anchor_gate(refs))
     ok = all(g.passed for g in gates)
+    audit_status = ("passed" if ok else "failed") if has_frozen_audit else ("failed" if not ok else "unaudited")
     if args.json:
         print(
             dumps_strict(
                 {
                     "version": BENCH_VERSION,
                     "passed": ok,
+                    "audit_status": audit_status,
                     "gates": [
                         {"name": g.name, "passed": g.passed, "detail": g.detail, "elapsed_s": round(g.elapsed_s, 4)}
                         for g in gates

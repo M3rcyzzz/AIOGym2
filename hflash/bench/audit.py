@@ -1803,8 +1803,16 @@ def audit_suite_anchors(
     low_gap_idx = np.nonzero(gaps < tau_floor - 1e-12)[0].tolist()
     non_pos_idx = np.nonzero(gaps <= 0.0)[0].tolist()
 
-    n_hold_fail = int(np.sum(np.asarray(hold_failed, dtype=bool))) if hold_failed is not None else 0
-    n_hold_trip = int(np.sum(np.asarray(hold_tripped, dtype=bool))) if hold_tripped is not None else 0
+    hold_fail_idx = (
+        np.nonzero(np.asarray(hold_failed, dtype=bool).reshape(-1))[0].tolist()
+        if hold_failed is not None
+        else []
+    )
+    hold_trip_idx = (
+        np.nonzero(np.asarray(hold_tripped, dtype=bool).reshape(-1))[0].tolist()
+        if hold_tripped is not None
+        else []
+    )
 
     dom_failures: list[str] = []
     if baseline_losses:
@@ -1820,19 +1828,22 @@ def audit_suite_anchors(
     passed = (
         (len(low_gap_idx) == 0)
         and (len(non_pos_idx) == 0)
-        and (n_hold_fail == 0)
-        and (n_hold_trip == 0)
+        and (len(hold_fail_idx) == 0)
+        and (len(hold_trip_idx) == 0)
         and (len(dom_failures) == 0)
     )
-    below_str = str(len(low_gap_idx))
-    if low_gap_idx:
-        shown = ",".join(str(i) for i in low_gap_idx[:16])
-        suffix = f",...(+{len(low_gap_idx) - 16})" if len(low_gap_idx) > 16 else ""
-        below_str = f"{len(low_gap_idx)} [{shown}{suffix}]"
+
+    def _fmt_idx_count(idxs: list[int]) -> str:
+        if not idxs:
+            return "0"
+        shown = ",".join(str(i) for i in idxs[:16])
+        suffix = f",...(+{len(idxs) - 16})" if len(idxs) > 16 else ""
+        return f"{len(idxs)} [{shown}{suffix}]"
+
     detail = (
         f"n={h.size}, tau_floor={tau_floor:.4f}, min_gap={float(gaps.min()):.4f}, "
-        f"median_gap={float(np.median(gaps)):.4f}, below_floor={below_str}, "
-        f"hold_fail={n_hold_fail}, hold_trip={n_hold_trip}"
+        f"median_gap={float(np.median(gaps)):.4f}, below_floor={_fmt_idx_count(low_gap_idx)}, "
+        f"hold_fail={_fmt_idx_count(hold_fail_idx)}, hold_trip={_fmt_idx_count(hold_trip_idx)}"
     )
     if baseline_losses:
         detail += f", oracle_beaten={','.join(dom_failures) if dom_failures else 'none'}"
