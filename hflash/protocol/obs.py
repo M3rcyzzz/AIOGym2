@@ -17,22 +17,30 @@ Coordinate conventions:
         cv_band        = 1 * cv_mask
         cv_tol         = (tol / scale) * cv_mask       (1 for tracked CVs; bandf/scale for zone CVs)
         cv_age         = age (decision steps)
-    - MV quantities separate geometric width from numerical scale (#325):
+    - MV quantities separate geometric width from numerical scale (#325, #850):
         width          = max(0, u_hi - u_lo)
         span           = max(width, max(slew / 64, 1e-9))
         radius         = width / span                  (1 for normal intervals, 0 when pinned)
-        mv_pos         = 2 * (u - u_lo) / span - radius
+        mv_pos         = 2 * (u - u_lo) / span - radius       (commanded drive position, NOT physical valve-stem readback)
         mv_prev_pos    = 2 * (prev_u - u_lo) / span - radius
         mv_lo          = -radius * mv_mask
         mv_hi          = +radius * mv_mask
-        mv_slew        = 2 * min(slew, width) / span   (max reachable single-step travel)
-        mv_slew_nom    = 2 * slew / span               (nominal action 1.0 increment)
-      Optional `mv_achieved` / `mv_prev_achieved` use the same `2*(x-u_lo)/span - radius` map.
+        mv_slew        = 2 * min(slew, width) / span   (max single-step travel within [mv_lo, mv_hi] when mv_pos[t] in [mv_lo, mv_hi])
+        mv_slew_nom    = 2 * slew / span               (nominal action 1.0 slew cap; bounds return-to-bounds moves from outside [mv_lo, mv_hi])
+      `mv_pos` is the commanded drive position; physical valve/actuator achieved feedback is
+      reported separately in `mv_achieved` / `mv_prev_achieved` (when `mv_ach_known == 1`) using
+      the same `2*(x-u_lo)/span - radius` map. When dynamic limit tightening leaves `mv_pos[t]`
+      outside a newly narrowed `[mv_lo, mv_hi]` interval (`mv_hi - mv_lo < mv_slew_nom`), returning
+      `mv_pos` toward `[mv_lo, mv_hi]` moves by up to effective slew (`<= mv_slew_nom`), which can
+      exceed the interval-width cap `mv_slew` until `mv_pos` re-enters `[mv_lo, mv_hi]`.
       A pinned MV (`u_lo == u_hi`, `radius == 0`) retains `mv_mask == 1`. Pass explicit `units`
       on both producer and controller (`PublicSpec.units`) for unambiguous round-tripping.
   units="physical" (true engineering / shell units):
-    - CV and MV quantities retain their physical/engineering scales; unknown
-      measurements (`cv_known == 0`) still mask `cv_value` and `cv_prev` to 0
+    - CV and MV quantities retain their physical/engineering scales (`mv_slew = min(mv_slew_nom, mv_hi - mv_lo)`
+      caps single-step travel within `[mv_lo, mv_hi]` when `mv_pos[t] in [mv_lo, mv_hi]`, while
+      return-to-bounds moves of commanded `mv_pos` from outside `[mv_lo, mv_hi]` obey effective slew
+      `<= mv_slew_nom` and are distinct from actual feedback `mv_achieved` when `mv_ach_known == 1`);
+      unknown measurements (`cv_known == 0`) still mask `cv_value` and `cv_prev` to 0
       so unmeasured evidence never leaks. `cv_age` is reported in seconds
       (`age * dt`).
 

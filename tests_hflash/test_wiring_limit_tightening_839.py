@@ -1,12 +1,18 @@
-"""Regression test for Issue #839: dynamic write-point limit tightening between issue and settlement.
+"""Regression tests for Issues #839 and #850: dynamic limit tightening invariants.
 
-Verifies the three separate acceptance invariants under `ordered_pipelined` + `no_send` when
-dynamic lower bounds tighten while a compliant idle-issued request is in flight:
-  (a) issued command step satisfies `|cmd_delta| <= mv_write_point_slew` at issue time,
-  (b) adoption-time re-clamping places `mv_write_point_pos` inside `[mv_write_point_lo, mv_write_point_hi]`
-      and marks `WiringSimState.last_settled_clipped == True` (without adding any new `Obs` fields), and
-  (c) physical actuator movement obeys `|mv_pos[t+1] - mv_pos[t]| <= mv_slew` on every tick with zero
-      physical overspeed.
+Verifies:
+1. Issue #839: three separate acceptance invariants under `ordered_pipelined` + `no_send` when
+   dynamic lower bounds tighten while a compliant idle-issued request is in flight:
+     (a) issued command step satisfies `|cmd_delta| <= mv_write_point_slew` at issue time,
+     (b) adoption-time re-clamping places `mv_write_point_pos` inside `[mv_write_point_lo, mv_write_point_hi]`
+         and marks `WiringSimState.last_settled_clipped == True` (without adding any new `Obs` fields), and
+     (c) commanded drive slew obeys `|mv_pos[t+1] - mv_pos[t]| <= mv_slew_nom` on every tick (and
+         `<= mv_slew = min(mv_slew_nom, mv_hi - mv_lo)` whenever `mv_pos[t]` starts inside `[mv_lo, mv_hi]`).
+2. Issue #850: zero-command (`Hold`) return-to-bounds under dynamic limit tightening when
+   `mv_pos[t]` starts outside a newly narrowed `[mv_lo, mv_hi]` interval (`mv_hi - mv_lo < mv_slew_nom`),
+   confirming commanded `mv_pos` returns by up to effective slew `<= mv_slew_nom` (`~1.85x mv_slew`)
+   with `mv_pending_count == 0` and unchanged `mv_write_point_pos`, distinct from physical feedback
+   `mv_achieved` (when `mv_ach_known == 1`), with zero new `Obs` fields (`len(OBS_KEYS) == 36`).
 
 Standalone `hflash` test (zero `aio` imports).
 """
@@ -16,9 +22,16 @@ import pytest
 import torch
 
 from hflash import observe, reset, step
+from hflash.bench.runner import PublicRunner
 from hflash.plants import prior
+from hflash.plants.mech_builder import build_mech
 from hflash.protocol.obs import OBS_KEYS
-from hflash.wiring import SETTLE_ADOPTED
+from hflash.wiring import (
+    SETTLE_ADOPTED,
+    ChannelWiringSpec,
+    compile_wiring_recipe,
+    inspect_plant_port_capabilities,
+)
 from hflash.work_order import WorkOrderRecipe, compile_work_order
 
 
@@ -181,3 +194,154 @@ def test_issue_839_dynamic_limit_tightening_in_flight_reclamp_and_three_invarian
         mv_delta_steps = abs(float(snaps[473]["mv_pos"][u_i].item()) - float(snaps[472]["mv_pos"][u_i].item())) / mv_slew
         assert mv_delta_steps == pytest.approx(1.0, abs=1e-5)
     assert max_mv_step_ratio <= 1.0 + 1e-5
+
+
+@pytest.mark.parametrize("delay", [None, 0, 1])
+def test_issue_850_zero_cmd_return_to_narrowed_bounds_exceeds_mv_slew_within_mv_slew_nom(
+    delay: int | None,
+) -> None:
+    """Exact #850 minimal reproduction on semicon_rtp (seed=421330263, unit 4 col 2, ticks 44-47).
+
+    Under all-zero commands (`Hold`), dynamic limit tightening narrows `[mv_lo, mv_hi]` from
+    `[0.05, 1.0]` to `[0.531, 0.569]` while commanded `mv_pos` is outside at `0.67817158`.
+    The return-to-bounds step at tick 45->46 moves commanded `mv_pos` by `0.07026619`
+    (`<= mv_slew_nom`, `~1.85x mv_slew`) with `mv_pending_count == 0` and unchanged
+    `mv_write_point_pos` (for wired delays 0 and 1), without adding any new `Obs` fields.
+    """
+    torch.set_num_threads(1)
+    assert len(OBS_KEYS) == 36
+
+    b = build_mech(
+        9,
+        seed=421330263,
+        plants=("semicon_rtp",),
+        stratified=True,
+        permute_slots=True,
+    )
+    plant = b
+    if delay is not None:
+        recipe = [
+            [
+                ChannelWiringSpec(
+                    mv_idx=p.port_idx,
+                    physical_device_id=p.physical_device_id,
+                    write_tag=f"MV{p.port_idx}",
+                    write_unit=p.unit,
+                    role="direct_actuator",
+                    delay_ticks=delay,
+                    in_flight_policy="ordered_pipelined",
+                    zero_delta_policy="no_send",
+                )
+                for p in inspect_plant_port_capabilities(b, episode=i)
+                if p.active
+            ]
+            for i in range(b.n)
+        ]
+        plant = compile_wiring_recipe(b, recipe)
+
+    snaps: dict[int, dict[str, float]] = {}
+    prev_state: dict[str, torch.Tensor] | None = None
+
+    class _Hold:
+        def reset(self, spec) -> None:
+            self.k = 0
+
+        def act(self, o: dict[str, torch.Tensor]) -> torch.Tensor:
+            nonlocal prev_state
+            if self.k == 0:
+                assert len(OBS_KEYS) == 36
+                assert set(OBS_KEYS).issubset(o.keys())
+
+            active = o["mv_mask"] > 0.5
+            mv_pos = o["mv_pos"]
+            mv_lo = o["mv_lo"]
+            mv_hi = o["mv_hi"]
+            mv_slew = o["mv_slew"]
+            mv_slew_nom = o["mv_slew_nom"]
+
+            if prev_state is not None:
+                step_delta = (mv_pos - prev_state["mv_pos"]).abs()
+                # Universal invariant: commanded drive position ALWAYS obeys <= mv_slew_nom
+                assert bool((step_delta[active] <= prev_state["mv_slew_nom"][active] + 1e-5).all().item())
+                # Precondition of #850: interval-width cap <= mv_slew holds whenever mv_pos[t] in [mv_lo[t], mv_hi[t]]
+                in_bounds = (
+                    active
+                    & (prev_state["mv_pos"] >= prev_state["mv_lo"] - 1e-6)
+                    & (prev_state["mv_pos"] <= prev_state["mv_hi"] + 1e-6)
+                )
+                if bool(in_bounds.any().item()):
+                    assert bool((step_delta[in_bounds] <= prev_state["mv_slew"][in_bounds] + 1e-5).all().item())
+
+            prev_state = {
+                "mv_pos": mv_pos.clone(),
+                "mv_lo": mv_lo.clone(),
+                "mv_hi": mv_hi.clone(),
+                "mv_slew": mv_slew.clone(),
+                "mv_slew_nom": mv_slew_nom.clone(),
+            }
+
+            if 44 <= self.k <= 47:
+                keys = (
+                    "mv_pos",
+                    "mv_prev_pos",
+                    "mv_lo",
+                    "mv_hi",
+                    "mv_slew",
+                    "mv_slew_nom",
+                    "mv_achieved",
+                    "mv_ach_known",
+                    "mv_write_point_pos",
+                    "mv_write_point_slew",
+                    "mv_pending_count",
+                )
+                snaps[self.k] = {key: float(o[key][4, 2].item()) for key in keys if key in o}
+
+            self.k += 1
+            return torch.zeros_like(mv_pos)
+
+    PublicRunner(
+        units="physical",
+        cold_start_prev_u="current",
+        cold_start_held_sample="observed",
+    ).run([plant], _Hold(), steps=48)
+
+    # Tick 44: wide interval [0.05, 1.0], mv_pos inside bounds
+    assert snaps[44]["mv_pos"] == pytest.approx(0.67817158, abs=1e-6)
+    assert snaps[44]["mv_lo"] == pytest.approx(0.05, abs=1e-6)
+    assert snaps[44]["mv_hi"] == pytest.approx(1.0, abs=1e-6)
+    assert snaps[44]["mv_slew"] == pytest.approx(0.07026622, abs=1e-6)
+    assert snaps[44]["mv_slew_nom"] == pytest.approx(0.07026622, abs=1e-6)
+
+    # Tick 45: dynamic limit tightening narrows [mv_lo, mv_hi] below mv_pos[45]
+    assert snaps[45]["mv_lo"] == pytest.approx(0.53099996, abs=1e-6)
+    assert snaps[45]["mv_hi"] == pytest.approx(0.56900001, abs=1e-6)
+    assert snaps[45]["mv_slew"] == pytest.approx(0.03800002, abs=1e-6)
+    assert snaps[45]["mv_slew_nom"] == pytest.approx(0.07026622, abs=1e-6)
+    assert snaps[45]["mv_pos"] == pytest.approx(0.67817158, abs=1e-6)
+    assert snaps[45]["mv_pos"] > snaps[45]["mv_hi"]
+
+    # Tick 45->46: return-to-bounds step moves commanded mv_pos by ~0.07026619 (~1.85x mv_slew, <= mv_slew_nom)
+    assert snaps[46]["mv_pos"] == pytest.approx(0.60790539, abs=1e-6)
+    delta_45_46 = abs(snaps[46]["mv_pos"] - snaps[45]["mv_pos"])
+    assert delta_45_46 == pytest.approx(0.07026619, abs=1e-6)
+    assert delta_45_46 <= snaps[45]["mv_slew_nom"] + 1e-6
+    assert delta_45_46 > 1.8 * snaps[45]["mv_slew"]
+
+    # Tick 47: commanded mv_pos lands on tightened mv_hi (re-entering [mv_lo, mv_hi])
+    assert snaps[47]["mv_pos"] == pytest.approx(0.56900001, abs=1e-6)
+    assert snaps[47]["mv_lo"] - 1e-6 <= snaps[47]["mv_pos"] <= snaps[47]["mv_hi"] + 1e-6
+
+    if delay is None:
+        assert snaps[45]["mv_ach_known"] == 0.0
+        assert "mv_write_point_pos" not in snaps[45]
+    else:
+        # Wired direct_actuator (delay 0 or 1): zero in-flight requests, unchanged write-point,
+        # and actual feedback mv_achieved (mv_ach_known == 1) remains distinct from commanded mv_pos.
+        wp_44 = snaps[44]["mv_write_point_pos"]
+        assert wp_44 == pytest.approx(0.66123325, abs=1e-6)
+        for k in (44, 45, 46, 47):
+            assert snaps[k]["mv_pending_count"] == 0.0
+            assert snaps[k]["mv_write_point_pos"] == pytest.approx(wp_44, abs=1e-8)
+            assert snaps[k]["mv_ach_known"] == 1.0
+        assert snaps[46]["mv_achieved"] != pytest.approx(snaps[46]["mv_pos"], abs=1e-3)
+        assert abs(snaps[46]["mv_achieved"] - snaps[45]["mv_achieved"]) < snaps[45]["mv_slew"]
