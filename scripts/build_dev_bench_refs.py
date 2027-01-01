@@ -44,6 +44,7 @@ from aio.m4.dev_diag_720 import (
     _score_per_unit_exact,
     build_dev_diag_batch,
     evaluate_suite_720,
+    freeze_dev_diag_pack,
     verify_dev_diag_disjointness,
 )
 from hflash.bench.audit import audit_suite_anchors
@@ -671,6 +672,7 @@ def _eval_omniplan_mode(model_dir: Path, *, steps: int, n_scale: float) -> dict[
             device="cpu",
             units="physical",
             calm=False,
+            use_frozen_pack=False,
         )
         print(f"  [omniplan steps={steps}] {sname:<22} done in {time.time()-t_s:.1f}s", flush=True)
     torch.set_num_threads(1)
@@ -684,6 +686,7 @@ def build_mode_refs(
     n_scale: float,
     max_workers: int,
     omni_data: Optional[Mapping[str, Any]] = None,
+    packs_dir: Optional[Path] = None,
 ) -> dict[str, Any]:
     t0 = time.time()
     print(f"=== Building Pure-DEV refs [{mode_name}] (steps={steps}, n_scale={n_scale}, workers={max_workers}) ===", flush=True)
@@ -695,8 +698,15 @@ def build_mode_refs(
 
     for sname in DEFAULT_SUITE_ORDER:
         spec = DEV_DIAG_SUITES[sname]
-        b = build_dev_diag_batch(sname, n_scale=n_scale, steps=steps, device="cpu")
+        b = build_dev_diag_batch(sname, n_scale=n_scale, steps=steps, device="cpu", use_frozen_pack=False)
         suite_batches[sname] = b
+        if packs_dir is not None:
+            pinfo = freeze_dev_diag_pack(b, mode_key=mode_name, suite_name=sname, packs_dir=packs_dir)
+            print(
+                f"  [{mode_name}] froze canonical pack {sname:<22} -> {pinfo['path']} "
+                f"({pinfo['size_bytes'] / 1024.0:.1f} KB, backend={pinfo['backend']})",
+                flush=True,
+            )
         if spec.kind == "blind_counterfactual":
             eff_probe_steps = 16 if steps >= 64 else max(4, min(16, steps // 4))
             eff_probe_steps = max(2, min(eff_probe_steps, steps - 1))
@@ -938,6 +948,12 @@ def build_mode_refs(
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Build authoritative Pure-DEV Hflash-Bench 0-100 reference baselines.")
     ap.add_argument("--out", type=Path, default=Path("aio/m4/dev_bench_refs.json"))
+    ap.add_argument(
+        "--packs-dir",
+        type=Path,
+        default=None,
+        help="Directory for canonical frozen DEV .npz packs (default: <out.parent>/dev_packs).",
+    )
     ap.add_argument("--workers", type=int, default=min(14, os.cpu_count() or 4))
     ap.add_argument(
         "--omniplan-dir",
@@ -966,9 +982,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"Evaluating OmniPlan ({args.omniplan_dir.name}) on screen_384...", flush=True)
         omni_screen = _eval_omniplan_mode(args.omniplan_dir, steps=384, n_scale=0.5)
 
+    packs_dir = args.packs_dir if args.packs_dir is not None else (args.out.parent / "dev_packs")
     modes = {
-        "screen_384": build_mode_refs("screen_384", steps=384, n_scale=0.5, max_workers=args.workers, omni_data=omni_screen),
-        "full_720": build_mode_refs("full_720", steps=720, n_scale=1.0, max_workers=args.workers, omni_data=omni_full),
+        "screen_384": build_mode_refs(
+            "screen_384",
+            steps=384,
+            n_scale=0.5,
+            max_workers=args.workers,
+            omni_data=omni_screen,
+            packs_dir=packs_dir,
+        ),
+        "full_720": build_mode_refs(
+            "full_720",
+            steps=720,
+            n_scale=1.0,
+            max_workers=args.workers,
+            omni_data=omni_full,
+            packs_dir=packs_dir,
+        ),
     }
 
     payload: dict[str, Any] = {
