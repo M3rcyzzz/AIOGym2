@@ -1725,9 +1725,14 @@ def _extract_unit_losses_payload(report):
         return out
 
     suites = {}
+    batch_sha256 = {}
     for sname, sres in report['suites'].items():
         if not isinstance(sres, dict):
             continue
+        s_str = str(sname)
+        sha = sres.get('batch_sha256')
+        if isinstance(sha, str) and sha:
+            batch_sha256[s_str] = sha
         if sres.get('kind') == 'blind_counterfactual' or 'arms' in sres:
             arms = sres.get('arms') if isinstance(sres.get('arms'), dict) else {}
             arm_out = {}
@@ -1738,14 +1743,16 @@ def _extract_unit_losses_payload(report):
                     if ul is not None:
                         arm_out[aname] = ul
             if arm_out:
-                suites[str(sname)] = arm_out
+                suites[s_str] = arm_out
         else:
             ul = _unit_losses(sres)
             if ul is not None:
-                suites[str(sname)] = ul
+                suites[s_str] = ul
     if not suites:
         return None
     payload = {'suites': suites}
+    if batch_sha256:
+        payload['batch_sha256'] = batch_sha256
     st = _safe_float(cfg.get('steps'))
     ns = _safe_float(cfg.get('n_scale'))
     if st is not None:
@@ -1756,7 +1763,12 @@ def _extract_unit_losses_payload(report):
 
 
 def _score_unit_losses_payload_stdlib(unit_payload, mode=None, steps=None, n_scale=None, refs=None):
-    """Exact stdlib-only per-unit 0-100 scoring from a compact `unit_scored_losses` payload."""
+    """Exact stdlib-only per-unit 0-100 scoring from a compact `unit_scored_losses` payload.
+
+    Enforces strict suite, multi-arm, unit-count, and `batch_sha256` completeness against
+    `ref_suites`: returns `None` whenever ANY expected normalizable suite or normalizable arm
+    is missing, has a mismatched unit count, or has a `batch_sha256` mismatch.
+    """
     if not isinstance(unit_payload, dict) or not isinstance(unit_payload.get('suites'), dict):
         return None
     eff_steps = unit_payload.get('steps') if unit_payload.get('steps') is not None else steps
@@ -1768,7 +1780,61 @@ def _score_unit_losses_payload_stdlib(unit_payload, mode=None, steps=None, n_sca
     mode_ref = (ref_data.get('modes') or {}).get(mkey)
     if not isinstance(mode_ref, dict):
         return None
-    ref_suites = mode_ref.get('suites') or {}
+    ref_suites = mode_ref.get('suites')
+    if not isinstance(ref_suites, dict) or not ref_suites:
+        return None
+
+    expected_normalizable_suites = []
+    expected_normalizable_arms = {}
+    for sname, sref in ref_suites.items():
+        if not isinstance(sref, dict) or not bool(sref.get('normalizable', False)):
+            continue
+        s_str = str(sname)
+        expected_normalizable_suites.append(s_str)
+        if isinstance(sref.get('arms'), dict):
+            rarms = sref['arms']
+            prim = sref.get('primary_arms')
+            if isinstance(prim, (list, tuple)) and prim:
+                arm_order = [str(a) for a in prim]
+            else:
+                arm_order = [a for a in ('real_history', 'no_probe', 'allow_probe') if a in rarms]
+                for a in rarms:
+                    if str(a) not in arm_order:
+                        arm_order.append(str(a))
+            norm_arms = [
+                a for a in arm_order
+                if isinstance(rarms.get(a), dict) and bool(rarms[a].get('normalizable', False))
+            ]
+            if not norm_arms:
+                return None
+            expected_normalizable_arms[s_str] = norm_arms
+    if not expected_normalizable_suites:
+        return None
+
+    payload_suites = {str(k): v for k, v in unit_payload['suites'].items()}
+
+    # Digest guard: if `batch_sha256` is present on both payload and ref for any suite, reject mismatches.
+    payload_shas = {}
+    for sha_key in ('batch_sha256', 'suite_batch_sha256'):
+        raw_shas = unit_payload.get(sha_key)
+        if isinstance(raw_shas, dict):
+            for sk, sv in raw_shas.items():
+                if isinstance(sv, str) and sv:
+                    payload_shas[str(sk)] = sv
+    for s_str, sref in ref_suites.items():
+        if not isinstance(sref, dict):
+            continue
+        exp_sha = sref.get('batch_sha256')
+        if not (isinstance(exp_sha, str) and exp_sha):
+            continue
+        got_top = payload_shas.get(str(s_str))
+        if isinstance(got_top, str) and got_top != exp_sha:
+            return None
+        raw_s = payload_suites.get(str(s_str))
+        if isinstance(raw_s, dict):
+            got_inline = raw_s.get('batch_sha256')
+            if isinstance(got_inline, str) and got_inline != exp_sha:
+                return None
 
     def _clean_vec(seq):
         if not isinstance(seq, (list, tuple)) or not seq:
@@ -1795,33 +1861,63 @@ def _score_unit_losses_payload_stdlib(unit_payload, mode=None, steps=None, n_sca
         return tot / float(len(ul))
 
     suite_scores = []
-    for sname, raw_s in unit_payload['suites'].items():
-        sref = ref_suites.get(str(sname))
-        if not isinstance(sref, dict) or not bool(sref.get('normalizable', False)):
-            continue
-        if isinstance(sref.get('arms'), dict):
+    for s_str in expected_normalizable_suites:
+        if s_str not in payload_suites:
+            return None
+        sref = ref_suites[s_str]
+        raw_s = payload_suites[s_str]
+        if s_str in expected_normalizable_arms:
             if not isinstance(raw_s, dict):
-                continue
+                return None
             rarms = sref['arms']
             arm_vals = []
-            for aname in ('real_history', 'no_probe', 'allow_probe'):
-                aref = rarms.get(aname)
-                if not isinstance(aref, dict) or not aref.get('normalizable', False):
-                    continue
-                ul = _clean_vec(raw_s.get(aname))
+            for aname in expected_normalizable_arms[s_str]:
+                if aname not in raw_s:
+                    return None
+                aref = rarms[aname]
+                arm_raw = raw_s[aname]
+                if isinstance(arm_raw, dict):
+                    got_asha = arm_raw.get('batch_sha256')
+                    exp_asha = aref.get('batch_sha256')
+                    if isinstance(got_asha, str) and isinstance(exp_asha, str) and got_asha != exp_asha:
+                        return None
+                    arm_vec = arm_raw.get('losses') if 'losses' in arm_raw else None
+                else:
+                    arm_vec = arm_raw
+                ul = _clean_vec(arm_vec)
                 hl = aref.get('hold_losses')
                 ol = aref.get('oracle_losses')
-                if ul is not None and isinstance(hl, list) and isinstance(ol, list) and len(ul) == len(hl) == len(ol):
-                    arm_vals.append(_vec_score(ul, hl, ol, aref.get('tau_floor')))
-            if arm_vals:
-                suite_scores.append(round(sum(arm_vals) / float(len(arm_vals)), 4))
+                exp_n = aref.get('n_units')
+                if (
+                    ul is None
+                    or not isinstance(hl, list)
+                    or not isinstance(ol, list)
+                    or len(ul) != len(hl)
+                    or len(ul) != len(ol)
+                    or (exp_n is not None and len(ul) != int(exp_n))
+                ):
+                    return None
+                arm_vals.append(_vec_score(ul, hl, ol, aref.get('tau_floor')))
+            if len(arm_vals) != len(expected_normalizable_arms[s_str]):
+                return None
+            suite_scores.append(round(sum(arm_vals) / float(len(arm_vals)), 4))
         else:
-            ul = _clean_vec(raw_s)
+            ul_raw = raw_s.get('losses') if isinstance(raw_s, dict) and 'losses' in raw_s else raw_s
+            ul = _clean_vec(ul_raw)
             hl = sref.get('hold_losses')
             ol = sref.get('oracle_losses')
-            if ul is not None and isinstance(hl, list) and isinstance(ol, list) and len(ul) == len(hl) == len(ol):
-                suite_scores.append(round(_vec_score(ul, hl, ol, sref.get('tau_floor')), 4))
-    if not suite_scores:
+            exp_n = sref.get('n_units')
+            if (
+                ul is None
+                or not isinstance(hl, list)
+                or not isinstance(ol, list)
+                or len(ul) != len(hl)
+                or len(ul) != len(ol)
+                or (exp_n is not None and len(ul) != int(exp_n))
+            ):
+                return None
+            suite_scores.append(round(_vec_score(ul, hl, ol, sref.get('tau_floor')), 4))
+    if len(suite_scores) != len(expected_normalizable_suites):
         return None
     return round(sum(suite_scores) / float(len(suite_scores)), 2)
 
@@ -1874,32 +1970,36 @@ def _extract_exact_bench_score_with_source(raw, r, mode=None):
     """Return `(bench_score, is_recomputed)` preferring live per-unit recomputation over a stored scalar.
 
     Whenever a full `report` or compact `unit_scored_losses` payload is attached, recomputes via the
-    current capped per-unit scorer (`[-100, 120]`) instead of trusting a potentially stale pre-fix
-    scalar `bench_score` from `eval_history.jsonl`. NEVER backfills from suite-level means.
+    current capped per-unit scorer (`[-100, 120]`) with strict suite/arm/digest completeness instead
+    of trusting a potentially stale pre-fix or partial scalar `bench_score`. NEVER backfills from
+    suite-level means, and NEVER falls back to a stored scalar when an attached payload is incomplete
+    or fails digest verification.
     """
+    if (isinstance(raw, dict) and raw.get('complete_suite_set') is False) or r.get('complete_suite_set') is False:
+        return None, True
+    raw_mm = raw.get('batch_sha256_mismatches') if isinstance(raw, dict) else None
+    r_mm = r.get('batch_sha256_mismatches')
+    if (isinstance(raw_mm, dict) and raw_mm) or (isinstance(r_mm, dict) and r_mm):
+        return None, True
     rep = (raw.get('report') if isinstance(raw, dict) else None) or r.get('report')
-    if isinstance(rep, dict):
-        bs = _score_dev_report_per_unit_stdlib(rep)
-        if bs is not None:
-            return bs, True
+    if isinstance(rep, dict) and isinstance(rep.get('suites'), dict):
+        return _score_dev_report_per_unit_stdlib(rep), True
     usl = (raw.get('unit_scored_losses') if isinstance(raw, dict) else None) or r.get('unit_scored_losses')
-    if isinstance(usl, dict):
-        bs = _score_unit_losses_payload_stdlib(
+    if isinstance(usl, dict) and isinstance(usl.get('suites'), dict):
+        return _score_unit_losses_payload_stdlib(
             usl,
             mode=mode,
             steps=r.get('steps'),
             n_scale=r.get('n_scale'),
-        )
-        if bs is not None:
-            return bs, True
+        ), True
+    recomp = bool(
+        (raw.get('_bench_score_recomputed') if isinstance(raw, dict) else False)
+        or r.get('_bench_score_recomputed')
+    )
     bs = _safe_float(r.get('bench_score'))
     if bs is not None:
-        recomp = bool(
-            (raw.get('_bench_score_recomputed') if isinstance(raw, dict) else False)
-            or r.get('_bench_score_recomputed')
-        )
         return bs, recomp
-    return None, False
+    return None, recomp
 
 
 def _extract_exact_bench_score(raw, r, mode=None):
@@ -1908,16 +2008,18 @@ def _extract_exact_bench_score(raw, r, mode=None):
     return bs
 
 
-def _extract_dev_eval_metrics(rows, eval_rows=None, max_step=None, eval_curve=None):
+def _extract_dev_eval_metrics(rows, eval_rows=None, max_step=None, eval_curve=None, invalidated_keys=None):
     """Extract latest M.4 / M.5 pure-DEV metrics (`bench_score` strictly exact per-unit, `safe_pct`, raw diagnostics).
 
-    Never backfills `bench_score` from suite-level `suite_losses`, and never mixes exam modes when
-    selecting the top-level `bench_score` (prefers exact `full_720` over exact `screen`).
-    Prefers recomputed per-unit scores over stale scalar `bench_score` entries at the same step.
+    Never backfills `bench_score` from suite-level `suite_losses`, never accepts partial/digest-mismatched
+    per-unit payloads, and never mixes exam modes when selecting the top-level `bench_score` (prefers
+    exact `full_720` over exact `screen`). Prefers recomputed per-unit scores over stale scalar
+    `bench_score` entries at the same step.
     """
     legacy_cand = None
     safe_cand = None
-    bench_by_mode = {}
+    candidates_by_mode = {}
+    invalidated = set(invalidated_keys or ())
     for is_curve, src in ((False, rows or ()), (False, eval_rows or ()), (True, eval_curve or ())):
         for raw in src:
             if _is_privileged_diag_record(raw):
@@ -1945,17 +2047,32 @@ def _extract_dev_eval_metrics(rows, eval_rows=None, max_step=None, eval_curve=No
                     safe_cand = (st, sf)
             mode = _resolve_eval_record_mode(r)
             bs, is_recomp = _extract_exact_bench_score_with_source(raw, r, mode=mode)
-            if bs is not None:
-                prev = bench_by_mode.get(mode)
-                if prev is None:
-                    bench_by_mode[mode] = (st, is_recomp, bs, sf)
-                else:
-                    prev_st, prev_recomp = prev[0], prev[1]
-                    if st is not None and (prev_st is None or st > prev_st):
-                        bench_by_mode[mode] = (st, is_recomp, bs, sf)
-                    elif st == prev_st:
-                        if is_recomp or is_curve or not prev_recomp:
-                            bench_by_mode[mode] = (st, is_recomp or (is_curve and prev_recomp), bs, sf if sf is not None else prev[3])
+            if bs is None:
+                if is_recomp:
+                    invalidated.add((mode, st))
+                continue
+            mode_cands = candidates_by_mode.setdefault(mode, {})
+            prev = mode_cands.get(st)
+            if prev is None:
+                mode_cands[st] = (is_recomp, bs, sf)
+            else:
+                prev_recomp = prev[0]
+                if is_recomp or is_curve or not prev_recomp:
+                    mode_cands[st] = (is_recomp or (is_curve and prev_recomp), bs, sf if sf is not None else prev[2])
+    bench_by_mode = {}
+    for mode, mode_cands in candidates_by_mode.items():
+        best = None
+        for st, (is_recomp, bs, sf) in mode_cands.items():
+            if (mode, st) in invalidated:
+                continue
+            if best is None:
+                best = (st, is_recomp, bs, sf)
+            else:
+                prev_st = best[0]
+                if st is not None and (prev_st is None or st > prev_st):
+                    best = (st, is_recomp, bs, sf)
+        if best is not None:
+            bench_by_mode[mode] = best
     if legacy_cand is None and safe_cand is None and not bench_by_mode:
         return {}
     out = {}
@@ -2164,7 +2281,7 @@ def _extract_eval_point_with_prov(rec, default_mode=None):
     mode = _resolve_eval_record_mode(r, default_mode=default_mode)
     bench_score, is_recomp = _extract_exact_bench_score_with_source(rec, r, mode=mode)
 
-    if bench_score is None and dev_score is None and mean_loss is None and safe_pct is None:
+    if bench_score is None and not is_recomp and dev_score is None and mean_loss is None and safe_pct is None:
         return None, False
 
     return {
@@ -2189,23 +2306,28 @@ def _extract_eval_point(rec, default_mode=None):
     return pt
 
 
-def _merge_eval_point(prev, curr, *, preserve_bench_score=False):
+def _merge_eval_point(prev, curr, *, preserve_bench_score=False, force_bench_score=False):
     """Merge duplicate `(step, mode)` eval points without losing richer or recomputed `bench_score` / `safe_pct`."""
     if prev is None:
         return curr
     merged = dict(prev)
     for k, v in curr.items():
-        if k == 'bench_score' and preserve_bench_score and merged.get('bench_score') is not None:
-            continue
+        if k == 'bench_score':
+            if force_bench_score:
+                merged['bench_score'] = v
+                continue
+            if preserve_bench_score:
+                continue
         if v is not None:
             merged[k] = v
     return merged
 
 
-def _normalize_eval_curve(eval_rows=None, full_eval_docs=None, best_docs=None, log_text=None, max_step=None):
-    """Merge, deduplicate, and sort all pure-DEV eval points (screen & full_720)."""
+def _normalize_eval_curve_with_invalidated(eval_rows=None, full_eval_docs=None, best_docs=None, log_text=None, max_step=None):
+    """Merge, deduplicate, and sort all pure-DEV eval points alongside `(mode, step)` keys invalidated by incomplete/mismatched payloads."""
     by_key = {}
     recomputed_keys = set()
+    invalidated_keys = set()
     if isinstance(log_text, str) and log_text:
         for m in DEV_LOG_RE.finditer(log_text):
             mode = 'full_720' if m.group(1) == 'full720' else 'screen'
@@ -2258,11 +2380,36 @@ def _normalize_eval_curve(eval_rows=None, full_eval_docs=None, best_docs=None, l
                 continue
             key = (pt['step'], pt['mode'])
             preserve = (key in recomputed_keys) and not is_recomp
-            by_key[key] = _merge_eval_point(by_key.get(key), pt, preserve_bench_score=preserve)
-            if is_recomp and pt.get('bench_score') is not None:
+            by_key[key] = _merge_eval_point(
+                by_key.get(key),
+                pt,
+                preserve_bench_score=preserve,
+                force_bench_score=is_recomp,
+            )
+            if is_recomp:
                 recomputed_keys.add(key)
+                if pt.get('bench_score') is None:
+                    invalidated_keys.add((pt['mode'], pt['step']))
+                else:
+                    invalidated_keys.discard((pt['mode'], pt['step']))
     keys = sorted(by_key, key=lambda k: (k[0], 0 if k[1] == 'screen' else 1))
-    return [by_key[k] for k in keys]
+    pts = [
+        by_key[k] for k in keys
+        if any(by_key[k].get(f) is not None for f in ('bench_score', 'safe_pct', 'dev_score', 'mean_loss'))
+    ]
+    return pts, invalidated_keys
+
+
+def _normalize_eval_curve(eval_rows=None, full_eval_docs=None, best_docs=None, log_text=None, max_step=None):
+    """Merge, deduplicate, and sort all pure-DEV eval points (screen & full_720)."""
+    pts, _ = _normalize_eval_curve_with_invalidated(
+        eval_rows=eval_rows,
+        full_eval_docs=full_eval_docs,
+        best_docs=best_docs,
+        log_text=log_text,
+        max_step=max_step,
+    )
+    return pts
 
 
 def _read_json_if_small(path, max_bytes=50 * 1024 * 1024):
@@ -2287,7 +2434,7 @@ def _read_tail_text(path, max_bytes=256 * 1024):
         return ''
 
 
-def _read_m5_eval_curve_from_dir(run_dir, max_step=None):
+def _read_m5_eval_bundle(run_dir, max_step=None):
     d = Path(run_dir)
     eval_rows = _read_eval_rows(d, max_step=max_step)
     full_docs = []
@@ -2296,24 +2443,20 @@ def _read_m5_eval_curve_from_dir(run_dir, max_step=None):
         if doc is not None:
             # Always recompute exact capped per-unit 0-100 bench_score from report when present, then strip heavy report.
             rep = doc.pop('report', None)
-            if isinstance(rep, dict):
+            if isinstance(rep, dict) and isinstance(rep.get('suites'), dict):
                 ev_target = doc.get('dev_eval') if isinstance(doc.get('dev_eval'), dict) else doc
-                exact_bs = _score_dev_report_per_unit_stdlib(rep)
-                if exact_bs is not None:
-                    ev_target['bench_score'] = exact_bs
-                    ev_target['_bench_score_recomputed'] = True
+                ev_target['bench_score'] = _score_dev_report_per_unit_stdlib(rep)
+                ev_target['_bench_score_recomputed'] = True
             full_docs.append(doc)
     best_docs = []
     for fname in ('best_eval.json', 'best_full720_eval.json'):
         doc = _read_json_if_small(d / fname)
         if doc is not None:
             rep = doc.pop('report', None)
-            if isinstance(rep, dict):
+            if isinstance(rep, dict) and isinstance(rep.get('suites'), dict):
                 ev_target = doc.get('dev_eval') if isinstance(doc.get('dev_eval'), dict) else doc
-                exact_bs = _score_dev_report_per_unit_stdlib(rep)
-                if exact_bs is not None:
-                    ev_target['bench_score'] = exact_bs
-                    ev_target['_bench_score_recomputed'] = True
+                ev_target['bench_score'] = _score_dev_report_per_unit_stdlib(rep)
+                ev_target['_bench_score_recomputed'] = True
             if fname == 'best_full720_eval.json':
                 full_docs.append(doc)
             else:
@@ -2322,13 +2465,18 @@ def _read_m5_eval_curve_from_dir(run_dir, max_step=None):
     for lfn in ('train.log', 'job.log'):
         if (d / lfn).is_file():
             log_text += '\n' + _read_tail_text(d / lfn)
-    return _normalize_eval_curve(
+    return _normalize_eval_curve_with_invalidated(
         eval_rows=eval_rows,
         full_eval_docs=full_docs,
         best_docs=best_docs,
         log_text=log_text,
         max_step=max_step,
     )
+
+
+def _read_m5_eval_curve_from_dir(run_dir, max_step=None):
+    pts, _ = _read_m5_eval_bundle(run_dir, max_step=max_step)
+    return pts
 
 
 def _sanitize_curve_point(pt):
@@ -2557,12 +2705,13 @@ def run_status(job, sub, now, keep_h=24.):
     else:
         ev = eval_summary(d, max_step=max_ev_step)
         ev_rows = _read_eval_rows(d, max_step=max_ev_step)
-        eval_curve = _read_m5_eval_curve_from_dir(d, max_step=max_ev_step)
+        eval_curve, invalidated_eval_keys = _read_m5_eval_bundle(d, max_step=max_ev_step)
         dev_m = _extract_dev_eval_metrics(
             [] if metrics_pending else rows,
             eval_rows=ev_rows,
             max_step=max_ev_step,
             eval_curve=eval_curve,
+            invalidated_keys=invalidated_eval_keys,
         )
     is_m7 = _is_m7_run(name, cmd=cmd, rows=rows, config=cfg, ledger=ledger)
     is_m6 = (not is_m7) and _is_m6_run(name, cmd=cmd, rows=rows, config=cfg, ledger=ledger)
@@ -2867,9 +3016,14 @@ def _extract_unit_losses_payload(report):
             out.append(round(v, 6))
         return out
     suites = {}
+    batch_sha256 = {}
     for sname, sres in report['suites'].items():
         if not isinstance(sres, dict):
             continue
+        s_str = str(sname)
+        sha = sres.get('batch_sha256')
+        if isinstance(sha, str) and sha:
+            batch_sha256[s_str] = sha
         if sres.get('kind') == 'blind_counterfactual' or 'arms' in sres:
             arms = sres.get('arms') if isinstance(sres.get('arms'), dict) else {}
             arm_out = {}
@@ -2880,14 +3034,16 @@ def _extract_unit_losses_payload(report):
                     if ul is not None:
                         arm_out[aname] = ul
             if arm_out:
-                suites[str(sname)] = arm_out
+                suites[s_str] = arm_out
         else:
             ul = _ul(sres)
             if ul is not None:
-                suites[str(sname)] = ul
+                suites[s_str] = ul
     if not suites:
         return None
     out = {'suites': suites}
+    if batch_sha256:
+        out['batch_sha256'] = batch_sha256
     st = _sf(cfg.get('steps'))
     ns = _sf(cfg.get('n_scale'))
     if st is not None:
@@ -3397,16 +3553,17 @@ def _worker_run_status(host, rec, keep_h, now):
             eta = round(seen + left*t_row)
     max_curve_step = done_rows if done_rows > 0 else None
     ev = summarize_eval_records(rec.get('eval_rows'), rec.get('best_eval'))
-    eval_curve = _normalize_eval_curve(
+    eval_curve, invalidated_eval_keys = _normalize_eval_curve_with_invalidated(
         eval_rows=list(rec.get('eval_curve') or ()) + list(rec.get('eval_rows') or ()),
         best_docs=[rec['best_eval']] if isinstance(rec.get('best_eval'), dict) else None,
         max_step=max_curve_step,
     )
     dev_m = _extract_dev_eval_metrics(
         rows,
-        eval_rows=list(rec.get('eval_rows') or ()) + ([rec['best_eval']] if isinstance(rec.get('best_eval'), dict) else []),
+        eval_rows=list(rec.get('eval_curve') or ()) + list(rec.get('eval_rows') or ()) + ([rec['best_eval']] if isinstance(rec.get('best_eval'), dict) else []),
         max_step=max_curve_step,
         eval_curve=eval_curve,
+        invalidated_keys=invalidated_eval_keys,
     )
     hb = rec.get('heartbeat') if isinstance(rec.get('heartbeat'), dict) else {}
     gpu_raw = hb.get('gpu') if isinstance(hb.get('gpu'), dict) else (rec.get('gpu_info') if isinstance(rec.get('gpu_info'), dict) else {})
@@ -4011,16 +4168,17 @@ def _colab_run_status(session, rec, session_gpu, keep_h, now, hw_hint=None):
 
     max_curve_step = done_rows if done_rows > 0 else None
     ev = summarize_eval_records(rec.get('eval_rows'), rec.get('best_eval'))
-    eval_curve = _normalize_eval_curve(
+    eval_curve, invalidated_eval_keys = _normalize_eval_curve_with_invalidated(
         eval_rows=list(rec.get('eval_curve') or ()) + list(rec.get('eval_rows') or ()),
         best_docs=[rec['best_eval']] if isinstance(rec.get('best_eval'), dict) else None,
         max_step=max_curve_step,
     )
     dev_m = _extract_dev_eval_metrics(
         rows,
-        eval_rows=list(rec.get('eval_rows') or ()) + ([rec['best_eval']] if isinstance(rec.get('best_eval'), dict) else []),
+        eval_rows=list(rec.get('eval_curve') or ()) + list(rec.get('eval_rows') or ()) + ([rec['best_eval']] if isinstance(rec.get('best_eval'), dict) else []),
         max_step=max_curve_step,
         eval_curve=eval_curve,
+        invalidated_keys=invalidated_eval_keys,
     )
     hw = _normalize_hardware(session_gpu, running=alive, session=session, job_gpu=hw_hint)
     train_curve = rec.get('train_curve') if isinstance(rec.get('train_curve'), list) else None

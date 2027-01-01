@@ -2979,6 +2979,10 @@ def run_dev_720_diagnostic(
     report["suite_bench_scores"] = scored["suite_bench_scores"]
     report["suite_bench_status"] = scored["suite_bench_status"]
     report["suite_safe_pct"] = scored["suite_safe_pct"]
+    report["complete_suite_set"] = scored["complete_suite_set"]
+    report["missing_normalizable_suites"] = scored["missing_normalizable_suites"]
+    report["missing_normalizable_arms"] = scored["missing_normalizable_arms"]
+    report["batch_sha256_mismatches"] = scored["batch_sha256_mismatches"]
     report["bench_refs"] = scored["bench_refs"]
     # Validate strict RFC-8259 serialization before returning
     _ = dumps_strict_json(report, indent=0)
@@ -3178,15 +3182,42 @@ def score_dev_report_0_100(
             "suite_safe_pct": {k: (round(v, 2) if v is not None else None) for k, v in suite_safe_pct.items()},
             "scored_suites": [],
             "raw_only_suites": [],
+            "batch_sha256_mismatches": {},
+            "complete_suite_set": False,
+            "missing_normalizable_suites": [],
+            "missing_normalizable_arms": {},
             "bench_refs": {"mode": mode_key, "hold": 0.0, "oracle": 100.0, "static_mpc": None, "omniplan": None},
         }
 
     ref_suites = mode_ref.get("suites") or {}
+    expected_normalizable_suites: list[str] = []
+    expected_normalizable_arms: dict[str, list[str]] = {}
+    for r_sname, r_sref in ref_suites.items():
+        if not isinstance(r_sref, Mapping) or not bool(r_sref.get("normalizable", False)):
+            continue
+        rs_str = str(r_sname)
+        expected_normalizable_suites.append(rs_str)
+        if isinstance(r_sref.get("arms"), Mapping):
+            rarms = r_sref["arms"]
+            prim = r_sref.get("primary_arms")
+            if isinstance(prim, Sequence) and not isinstance(prim, (str, bytes)) and len(prim) > 0:
+                arm_order = [str(a) for a in prim]
+            else:
+                arm_order = [a for a in BLIND_PRIMARY_ARMS if a in rarms]
+                for a in rarms:
+                    if str(a) not in arm_order:
+                        arm_order.append(str(a))
+            expected_normalizable_arms[rs_str] = [
+                a for a in arm_order
+                if isinstance(rarms.get(a), Mapping) and bool(rarms[a].get("normalizable", False))
+            ]
+
     suite_bench_scores: dict[str, Optional[float]] = {}
     suite_bench_status: dict[str, str] = {}
     scored_suites: list[str] = []
     raw_only_suites: list[str] = []
     batch_sha256_mismatches: dict[str, dict[str, str]] = {}
+    missing_normalizable_arms: dict[str, list[str]] = {}
 
     for sname, sres in suites_map.items():
         s_str = str(sname)
@@ -3211,44 +3242,72 @@ def score_dev_report_0_100(
             raw_only_suites.append(s_str)
             continue
 
-        if sres.get("kind") == "blind_counterfactual" or "arms" in sres:
-            arms = sres.get("arms") or {}
-            ref_arms = sref.get("arms") or {}
+        if s_str in expected_normalizable_arms or sres.get("kind") == "blind_counterfactual" or "arms" in sres:
+            arms = sres.get("arms") if isinstance(sres.get("arms"), Mapping) else {}
+            ref_arms = sref.get("arms") if isinstance(sref.get("arms"), Mapping) else {}
+            exp_arms = expected_normalizable_arms.get(s_str, list(BLIND_PRIMARY_ARMS))
             arm_scores: list[float] = []
-            for aname in BLIND_PRIMARY_ARMS:
+            scored_arm_names: list[str] = []
+            for aname in exp_arms:
                 arm_res = arms.get(aname)
                 arm_ref = ref_arms.get(aname)
                 if not isinstance(arm_res, Mapping) or not isinstance(arm_ref, Mapping):
                     continue
+                got_asha = arm_res.get("batch_sha256")
+                exp_asha = arm_ref.get("batch_sha256")
+                if isinstance(got_asha, str) and isinstance(exp_asha, str) and got_asha != exp_asha:
+                    batch_sha256_mismatches[f"{s_str}:{aname}"] = {"built": got_asha, "expected": exp_asha}
+                    warnings.warn(
+                        f"Pure-DEV score_dev_report_0_100 batch_sha256 mismatch for {s_str!r}:{aname!r} ({mode_key}): "
+                        f"built={got_asha} vs dev_bench_refs.json={exp_asha}",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
                 if not bool(arm_ref.get("normalizable", False)):
                     continue
                 u_losses = _extract_unit_scored_losses(arm_res)
                 h_losses = arm_ref.get("hold_losses")
                 o_losses = arm_ref.get("oracle_losses")
+                exp_n = arm_ref.get("n_units")
                 if u_losses is None or not isinstance(h_losses, list) or not isinstance(o_losses, list):
                     continue
-                if len(u_losses) != len(h_losses) or len(u_losses) != len(o_losses):
+                if (
+                    len(u_losses) != len(h_losses)
+                    or len(u_losses) != len(o_losses)
+                    or (exp_n is not None and len(u_losses) != int(exp_n))
+                ):
                     continue
                 arm_scores.append(
                     _score_per_unit_exact(u_losses, h_losses, o_losses, tau_floor=arm_ref.get("tau_floor"))
                 )
-            if arm_scores:
+                scored_arm_names.append(aname)
+            missing_arms_s = [a for a in exp_arms if a not in scored_arm_names]
+            if arm_scores and not missing_arms_s and exp_arms:
                 sc_val = round(float(np.mean(arm_scores)), 4)
                 suite_bench_scores[s_str] = sc_val
                 suite_bench_status[s_str] = "scored"
                 scored_suites.append(s_str)
+            elif arm_scores:
+                # Keep partial multi-arm slice visible in `suite_bench_scores`, but block headline `bench_score`.
+                suite_bench_scores[s_str] = round(float(np.mean(arm_scores)), 4)
+                suite_bench_status[s_str] = "partial"
+                missing_normalizable_arms[s_str] = missing_arms_s
             else:
                 suite_bench_scores[s_str] = None
                 suite_bench_status[s_str] = "unreferenced"
+                if missing_arms_s:
+                    missing_normalizable_arms[s_str] = missing_arms_s
         else:
             u_losses = _extract_unit_scored_losses(sres)
             h_losses = sref.get("hold_losses")
             o_losses = sref.get("oracle_losses")
+            exp_n = sref.get("n_units")
             if (
                 u_losses is not None
                 and isinstance(h_losses, list)
                 and isinstance(o_losses, list)
                 and len(u_losses) == len(h_losses) == len(o_losses)
+                and (exp_n is None or len(u_losses) == int(exp_n))
             ):
                 sc_val = round(
                     _score_per_unit_exact(u_losses, h_losses, o_losses, tau_floor=sref.get("tau_floor")),
@@ -3261,8 +3320,29 @@ def score_dev_report_0_100(
                 suite_bench_scores[s_str] = None
                 suite_bench_status[s_str] = "unreferenced"
 
-    scored_vals = [float(suite_bench_scores[s]) for s in scored_suites if suite_bench_scores.get(s) is not None]
-    bench_score = round(float(np.mean(scored_vals)), 4) if scored_vals else None
+    scored_set = set(scored_suites)
+    missing_normalizable_suites = [
+        s
+        for s in expected_normalizable_suites
+        if s not in scored_set and not (s in missing_normalizable_arms and suite_bench_scores.get(s) is not None)
+    ]
+    has_expected_normalizable = bool(expected_normalizable_suites) and all(
+        bool(arms_l) for arms_l in expected_normalizable_arms.values()
+    )
+    complete_suite_set = bool(
+        has_expected_normalizable and not missing_normalizable_suites and not missing_normalizable_arms
+    )
+
+    if complete_suite_set and not batch_sha256_mismatches:
+        scored_vals = [
+            float(suite_bench_scores[s])
+            for s in expected_normalizable_suites
+            if suite_bench_scores.get(s) is not None
+        ]
+        bench_score = round(float(np.mean(scored_vals)), 4) if len(scored_vals) == len(expected_normalizable_suites) else None
+    else:
+        bench_score = None
+
     mode_sum = mode_ref.get("summary") or {}
     return {
         "mode": mode_key,
@@ -3274,6 +3354,9 @@ def score_dev_report_0_100(
         "scored_suites": scored_suites,
         "raw_only_suites": raw_only_suites,
         "batch_sha256_mismatches": batch_sha256_mismatches,
+        "complete_suite_set": complete_suite_set,
+        "missing_normalizable_suites": missing_normalizable_suites,
+        "missing_normalizable_arms": missing_normalizable_arms,
         "bench_refs": {
             "mode": mode_key,
             "hold": 0.0,
