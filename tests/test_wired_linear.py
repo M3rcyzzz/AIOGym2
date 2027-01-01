@@ -19,7 +19,7 @@ from aio.m2_env import (
 )
 from aio.m4.dev_diag_720 import build_dev_diag_batch
 from aio.m4.m5_controller import compute_public_write_auth_and_clip
-from aio.m5_search.engine import SearchTicket, build_batch_for_search_ticket, sample_search_ticket
+from aio.m6.curriculum_defs import SearchTicket, build_batch_for_search_ticket, sample_search_ticket
 from aio.m6.trainer import M6TrainConfig, M6Trainer
 from aio.wired_linear import (
     calm_free_response_wired_linear,

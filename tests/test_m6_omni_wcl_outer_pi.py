@@ -28,7 +28,7 @@ import torch
 
 from aio.m2_net import AIOM2Controller, AIOM2Net
 from aio.m4.m5_controller import compute_public_write_auth_and_clip
-from aio.m5_search.engine import SearchTicket
+from aio.m6.curriculum_defs import SearchTicket
 from aio.m6.gauge_aug import gauge_action_to_sim, sample_gauge_aug, sim_action_to_gauge
 import aio.m6.trainer as m6_tr
 from aio.m6.trainer import M6TrainConfig, M6Trainer

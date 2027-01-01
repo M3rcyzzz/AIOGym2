@@ -9,7 +9,7 @@ import torch
 from aio.dense_apc import extract_privileged_snapshot
 from aio.m2_env import AdaptiveCausalOracleM2
 from aio.m4.m5_controller import compute_public_write_auth_and_clip
-from aio.m5_search.engine import (
+from aio.m6.curriculum_defs import (
     SearchBatchPrefetcher,
     SearchDistillConfig,
     SearchTicket,
@@ -19,7 +19,7 @@ from aio.m5_search.engine import (
     build_stitch_batch_for_search_ticket,
     sample_search_ticket,
 )
-from aio.m5_search.teacher_bank import compute_outer_pi_sp_mask
+from aio.m6.curriculum_defs import compute_outer_pi_sp_mask
 from hflash.core.step import observe as hflash_observe
 from hflash.core.step import reset as hflash_reset
 from hflash.core.step import step as hflash_step

@@ -58,7 +58,7 @@ from aio.m4.m5_trainer import (
     save_torch_atomic,
     write_text_atomic,
 )
-from aio.m5_search.engine import (
+from aio.m6.curriculum_defs import (
     _HAS_MOTHER_GRAPH,
     _SEARCH_LINEAR_SHAPE_DIMS,
     _SEARCH_MECH_PLANT_DECK,
@@ -66,8 +66,8 @@ from aio.m5_search.engine import (
     SearchBatchPrefetcher,
     SearchTicket,
     build_batch_for_search_ticket,
+    compute_outer_pi_sp_mask,
 )
-from aio.m5_search.teacher_bank import compute_outer_pi_sp_mask
 from aio.m6.day1_curriculum import (
     DAY1_WIRED_RICH_PROFILE,
     sample_day1_wired_rich_ticket,

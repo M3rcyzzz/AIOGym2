@@ -65,7 +65,7 @@ from aio.m2_net import (
 from aio.m4.arena import M4_DEV_SEED_BASE, M4_EVAL_SEED_BASE, M4_TRAIN_SEED_MAX, M4_TRAIN_SEED_MIN
 from aio.m4.dev_diag_720 import DEV_DIAG_SUITES
 from aio.m4.m5_controller import compute_public_write_auth_and_clip
-from aio.m5_search.engine import _SEARCH_STITCH_LOOP_MIXTURE, _stitch_linear_sub_batches
+from aio.m6.curriculum_defs import _SEARCH_STITCH_LOOP_MIXTURE, _stitch_linear_sub_batches
 from aio.m6.controller import AIOM6PublicController
 from aio.m6.gauge_aug import (
     GaugeAugBatch,

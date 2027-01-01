@@ -32,7 +32,7 @@ from aio.m6.privileged import (
     symexp_safe,
 )
 from aio.m6.trainer import M6TrainConfig, M6Trainer, build_m6_optimizer
-from aio.m5_search.engine import SearchTicket, build_batch_for_search_ticket
+from aio.m6.curriculum_defs import SearchTicket, build_batch_for_search_ticket
 from aio.dense_apc import symlog
 from hflash.core.step import observe as hflash_observe, reset as hflash_reset
 from scripts.train_m6 import build_arg_parser, build_m6_train_config_from_args

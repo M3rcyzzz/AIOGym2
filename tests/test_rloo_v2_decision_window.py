@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from aio.m5_search.engine import SearchTicket, build_batch_for_search_ticket
+from aio.m6.curriculum_defs import SearchTicket, build_batch_for_search_ticket
 from aio.m6.model import M6Config, M6Policy, load_deploy_checkpoint
 from aio.m6.rloo_v2_trainer import (
     RLOOV2TrainConfig,

@@ -39,7 +39,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 import hflash
 from aio.m2_net import AIOM2Controller, AIOM2Net, encode_public_obs_m2_dual
-from aio.m5_search.engine import SearchTicket, build_batch_for_search_ticket
+from aio.m6.curriculum_defs import SearchTicket, build_batch_for_search_ticket
 from aio.m6.handover_curriculum import (
     build_continuous_mixed_scale_batch,
     sample_continuous_mixed_scale_spec,

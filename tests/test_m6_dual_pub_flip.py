@@ -28,7 +28,7 @@ from typing import Any
 import pytest
 import torch
 
-from aio.m5_search.engine import SearchTicket, build_batch_for_search_ticket
+from aio.m6.curriculum_defs import SearchTicket, build_batch_for_search_ticket
 from aio.m6.dual_rollout import (
     compute_dual_pub_flip_telemetry,
     compute_public_target_step_cost,

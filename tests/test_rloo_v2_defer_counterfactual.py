@@ -34,7 +34,7 @@ import torch
 import torch.nn.functional as F
 
 from aio.m4.m5_trainer import M5_COMP_COMBOS
-from aio.m5_search.engine import (
+from aio.m6.curriculum_defs import (
     _HAS_MOTHER_GRAPH,
     TRAIN_MOTHER_TOPOLOGIES,
     SearchTicket,

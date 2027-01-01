@@ -1217,7 +1217,7 @@ def build_continuous_mixed_scale_batch(
             "meta": pack["meta"],
         }
         return pack["batch"], pack["state"], info
-    from aio.m5_search.engine import (
+    from aio.m6.curriculum_defs import (
         _SEARCH_STITCH_LOOP_MIXTURE,
         _enforce_shared_resource_coupling,
         _mix_hash,

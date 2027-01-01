@@ -27,7 +27,7 @@ import torch
 
 from aio.m2_net import encode_public_obs_m2
 from aio.m4.m5_controller import compute_public_write_auth_and_clip
-from aio.m5_search.engine import SearchTicket
+from aio.m6.curriculum_defs import SearchTicket
 from aio.m6 import AIOM6PublicController, M6Config, M6Policy, extract_m6_step_features
 from aio.m6.gauge_aug import (
     DEFAULT_CV_BAND_SCALE_RANGE,

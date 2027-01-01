@@ -39,7 +39,7 @@ import pytest
 import torch
 
 from aio.m2_net import AIOM2Controller
-from aio.m5_search.engine import SearchTicket, build_batch_for_search_ticket
+from aio.m6.curriculum_defs import SearchTicket, build_batch_for_search_ticket
 from aio.m6.dual_rollout import (
     BestOf3RolloutSelection,
     compute_best_of_3_outcomes_and_weights,

@@ -35,12 +35,10 @@ from aio.m4.m5_trainer import (
     _build_training_prior, _clean_metric_json, _cosine_lr, _deck_pick, _incumbent_prehistory_action,
     _mix_hash, _resolve_device, _resolve_ticket_hash, _train_seed, _u64_float, save_torch_atomic, write_text_atomic,
 )
-from aio.m5_search.engine import (
+from aio.m6.curriculum_defs import (
     _HAS_MOTHER_GRAPH, _SEARCH_LINEAR_SHAPE_DIMS, _SEARCH_MECH_PLANT_DECK, TRAIN_MOTHER_TOPOLOGIES,
-    SearchBatchPrefetcher, SearchDistillConfig, SearchTicket, build_batch_for_search_ticket, sample_search_ticket,
-)
-from aio.m5_search.teacher_bank import (
-    compute_art3_identifiable_mask, compute_obs_clean_mask, compute_outer_pi_sp_mask,
+    SearchBatchPrefetcher, SearchDistillConfig, SearchTicket, build_batch_for_search_ticket,
+    compute_art3_identifiable_mask, compute_obs_clean_mask, compute_outer_pi_sp_mask, sample_search_ticket,
 )
 from aio.m6.controller import AIOM6PublicController, _policy_arch_version, _policy_model_name
 from aio.m6.gauge_aug import (

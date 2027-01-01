@@ -31,7 +31,7 @@ import pytest
 import torch
 
 from aio.m4.m5_trainer import _build_training_prior
-from aio.m5_search.engine import SearchTicket
+from aio.m6.curriculum_defs import SearchTicket
 from aio.m6.gauge_aug import sample_gauge_aug
 from aio.m6.model import M6Config, M6Policy
 from aio.m6.paired_recovery import (
