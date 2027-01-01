@@ -254,9 +254,35 @@ def _parse_m7_label(name, cmd=None, config=None):
         m_seed = re.search(r'(?:^|[_\-])s(\d+)$', raw_name, re.I)
         if m_seed:
             seed = int(m_seed.group(1))
-    base = model_name if model_name else (f'AIO M.7.{param_tag}.OmniGrow' if param_tag else 'AIO M.7.OmniGrow')
-    en_bits = [base, 'OmniGrow Residual RL']
-    zh_bits = [base, '残差扩容基线对比强化学习']
+    arch = str(_cfg_get(cfg, 'arch') or '').strip().lower()
+    if not arch and toks:
+        a_flag = flag(toks, '--arch', str)
+        if a_flag:
+            arch = a_flag.strip().lower()
+    is_deep = (
+        arch == 'm7_deep'
+        or 'm7_deep' in raw_name.lower()
+        or (isinstance(model_name, str) and '.deep' in model_name.lower())
+    )
+    if is_deep:
+        base = model_name if model_name else (f'AIO M.7.{param_tag}.Deep' if param_tag else 'AIO M.7.Deep')
+        stage = str(_cfg_get(cfg, 'stage') or '').strip().lower()
+        if not stage and toks:
+            st_flag = flag(toks, '--stage', str)
+            if st_flag:
+                stage = st_flag.strip().lower()
+        if stage == 'phase1':
+            en_stage, zh_stage = 'Phase 1 Pretraining', '一阶段预训练'
+        elif stage == 'phase2':
+            en_stage, zh_stage = 'Phase 2 Black-Box RL', '二阶段纯黑盒强化学习'
+        else:
+            en_stage, zh_stage = 'Phase 1–2 Mainline', '一至二阶段主线训练'
+        en_bits = [base, en_stage]
+        zh_bits = [base, zh_stage]
+    else:
+        base = model_name if model_name else (f'AIO M.7.{param_tag}.OmniGrow' if param_tag else 'AIO M.7.OmniGrow')
+        en_bits = [base, 'OmniGrow Residual RL']
+        zh_bits = [base, '残差扩容基线对比强化学习']
     if seed is not None:
         en_bits.append(f'seed {seed}')
         zh_bits.append(f'种子 {seed}')
