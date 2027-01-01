@@ -24,6 +24,8 @@ gym = ["gymnasium>=1.0"]
 include = ["aio*", "hflash*"]
 
 [tool.setuptools.package-data]
+aio = ["bench_v2_refs.json"]
+"aio.m4" = ["dev_bench_refs.json", "dev_packs/*/*.npz"]
 hflash = ["engine/*.json", "studio/static/*", "studio/static/assets/*"]
 
 [tool.pytest.ini_options]

@@ -288,3 +288,64 @@ def test_cross_version_system_python_torch_matches_14_of_14() -> None:
     )
     assert "CROSS_VERSION_OK" in proc.stdout
     assert "matched=14/14" in proc.stdout
+
+
+def test_wheel_packages_dev_refs_and_all_14_frozen_packs(tmp_path: Path) -> None:
+    """Verify non-editable wheel builds ship `bench_v2_refs.json`, `dev_bench_refs.json`, and all 14 DEV packs."""
+    import os
+    import shutil
+    import sys
+    import zipfile
+
+    setuptools_build_meta = pytest.importorskip("setuptools.build_meta")
+    repo_root = Path(__file__).resolve().parents[1]
+    wheel_dir = tmp_path / "wheelhouse"
+    wheel_dir.mkdir()
+    unpack_dir = tmp_path / "unpacked"
+    unpack_dir.mkdir()
+
+    had_build = (repo_root / "build").exists()
+    had_egg = (repo_root / "aiogym2.egg-info").exists()
+    old_cwd = os.getcwd()
+    try:
+        os.chdir(repo_root)
+        whl_name = setuptools_build_meta.build_wheel(str(wheel_dir))
+    finally:
+        os.chdir(old_cwd)
+        if not had_build:
+            shutil.rmtree(repo_root / "build", ignore_errors=True)
+        if not had_egg:
+            shutil.rmtree(repo_root / "aiogym2.egg-info", ignore_errors=True)
+
+    whl_path = wheel_dir / whl_name
+    assert whl_path.is_file()
+    with zipfile.ZipFile(whl_path) as zf:
+        names = set(zf.namelist())
+        zf.extractall(unpack_dir)
+
+    assert "aio/bench_v2_refs.json" in names
+    assert "aio/m4/dev_bench_refs.json" in names
+    pack_members = sorted(n for n in names if n.startswith("aio/m4/dev_packs/") and n.endswith(".npz"))
+    assert len(pack_members) == 14, f"Expected 14 frozen DEV packs in wheel, got {len(pack_members)}"
+
+    script = (
+        "import sys\n"
+        f"sys.path.insert(0, {str(unpack_dir)!r})\n"
+        "import aio.m4.dev_diag_720 as mod\n"
+        "from hflash.control.oracle import compute_batch_sha256\n"
+        f"assert mod.__file__.startswith({str(unpack_dir)!r}), mod.__file__\n"
+        "refs = mod.load_dev_bench_refs()\n"
+        "b = mod.build_dev_diag_batch('dev-linear-12x5', steps=384, n_scale=0.5, device='cpu')\n"
+        "assert b.meta.get('frozen_replay_only') is True, b.meta\n"
+        "assert compute_batch_sha256([b]) == refs['modes']['screen_384']['suites']['dev-linear-12x5']['batch_sha256']\n"
+        "print('WHEEL_ISOLATED_OK')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", script],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Wheel isolated check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "WHEEL_ISOLATED_OK" in proc.stdout
