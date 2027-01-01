@@ -36,6 +36,7 @@ from aio.m6.model import (
     load_deploy_checkpoint,
     m6_model_name,
     m6_param_count,
+    resolve_mv_wp_dir_known,
     slew_action_to_box_v2,
 )
 from hflash.protocol.obs import Obs, PublicSpec
@@ -217,6 +218,7 @@ class AIOM6PublicController:
         stay: bool = True,
         paired: Optional[bool] = None,
         compact_ms: bool = True,
+        delegate_unknown_dir_to_hold: bool = False,
         checkpoint_meta: Optional[Mapping[str, Any]] = None,
     ) -> None:
         if not isinstance(policy, M6Policy):
@@ -230,6 +232,7 @@ class AIOM6PublicController:
         self.default_units: Literal["physical", "normalized"] = units
         self.stay, self.paired_override = bool(stay), paired
         self.compact_ms: bool = bool(compact_ms)
+        self.delegate_unknown_dir_to_hold: bool = bool(delegate_unknown_dir_to_hold)
         self.checkpoint_meta: dict[str, Any] = dict(checkpoint_meta) if checkpoint_meta is not None else {}
         self._spec: Optional[PublicSpec] = None
         self._clear_state()
@@ -238,12 +241,12 @@ class AIOM6PublicController:
     def from_checkpoint(
         cls, path: Union[str, Path], *, device: Union[str, torch.device] = "cpu",
         units: Literal["physical", "normalized"] = "physical", stay: bool = True, paired: Optional[bool] = None,
-        compact_ms: bool = True, weights_only: bool = True,
+        compact_ms: bool = True, delegate_unknown_dir_to_hold: bool = False, weights_only: bool = True,
     ) -> "AIOM6PublicController":
         pol, meta = load_m6_or_m7_deep_checkpoint(path, device=device, weights_only=weights_only)
         return cls(
             pol, device=device, units=units, stay=stay, paired=paired,
-            compact_ms=compact_ms, checkpoint_meta=meta,
+            compact_ms=compact_ms, delegate_unknown_dir_to_hold=delegate_unknown_dir_to_hold, checkpoint_meta=meta,
         )
 
     def _clear_state(self) -> None:
@@ -253,6 +256,132 @@ class AIOM6PublicController:
         self._unit_needs_init: Optional[torch.Tensor] = None
         self._episode_compact_ms: Optional[bool] = None
         self.last_raw_action: Optional[torch.Tensor] = None
+        self._cov_unit_active: Optional[torch.Tensor] = None
+        self._cov_unit_taken: Optional[torch.Tensor] = None
+        self._cov_unit_known: Optional[torch.Tensor] = None
+        self._cov_unit_issuable: Optional[torch.Tensor] = None
+        self._cov_unit_issuable_taken: Optional[torch.Tensor] = None
+        self._cov_tick_pairs: list[torch.Tensor] = []
+        self._cov_tick_issuable_pairs: list[torch.Tensor] = []
+        self._cov_ticks: int = 0
+
+    def get_takeover_coverage_stats(self, *, whole_plant_cost: Optional[float] = None) -> dict[str, Any]:
+        """Return exact per-tick & per-unit takeover coverage stats using canonical telemetry keys.
+
+        Reports both assignment fraction (`takeover_mv_coverage_pct`) and issuable-opportunity
+        coverage (`issuable_opportunity_coverage_pct`, computed strictly over the intersection
+        `active & mv_write_auth & mv_issue_eligible`, falling back cleanly to `active & mv_write_auth`
+        when `mv_issue_eligible` is absent, never using non-zero action count as a proxy).
+
+        When `delegate_unknown_dir_to_hold=True`, channels with unconfirmed direction output exact
+        `0.0` (hold write-point `du=0`: holds actuator position constant on `direct_actuator` ports
+        and holds setpoint on `outer_pi_sp`/`built_in_sp` ports so the inner PI continues regulating).
+        """
+        cost_val = (
+            float(whole_plant_cost)
+            if (whole_plant_cost is not None and math.isfinite(float(whole_plant_cost)))
+            else None
+        )
+        if self._cov_ticks <= 0 or self._cov_unit_active is None or self._cov_unit_taken is None or self._cov_unit_known is None:
+            return {
+                "delegate_unknown_dir_to_hold": bool(self.delegate_unknown_dir_to_hold),
+                "ticks": 0,
+                "n_units": 0,
+                "active_mv_ticks": 0,
+                "taken_mv_ticks": 0,
+                "delegated_mv_ticks": 0,
+                "known_dir_mv_ticks": 0,
+                "issuable_opportunity_ticks": 0,
+                "issuable_taken_ticks": 0,
+                "takeover_mv_coverage_pct": 0.0,
+                "issuable_opportunity_coverage_pct": 0.0,
+                "takeover_unit_full_pct": 0.0,
+                "takeover_unit_partial_pct": 0.0,
+                "takeover_unit_zero_pct": 0.0,
+                "whole_plant_cost": cost_val,
+                "per_unit_mv_coverage_pct": [],
+                "per_tick_mv_coverage_pct": [],
+                "per_unit_issuable_opportunity_coverage_pct": [],
+                "per_tick_issuable_opportunity_coverage_pct": [],
+                "per_unit_issuable_opportunity_ticks": [],
+                "per_unit_issuable_taken_ticks": [],
+            }
+        u_act = self._cov_unit_active.detach().cpu().tolist()
+        u_taken = self._cov_unit_taken.detach().cpu().tolist()
+        u_known = self._cov_unit_known.detach().cpu().tolist()
+        u_iss = (
+            self._cov_unit_issuable.detach().cpu().tolist()
+            if self._cov_unit_issuable is not None
+            else [0] * len(u_act)
+        )
+        u_iss_taken = (
+            self._cov_unit_issuable_taken.detach().cpu().tolist()
+            if self._cov_unit_issuable_taken is not None
+            else [0] * len(u_act)
+        )
+        tick_pairs = torch.stack(self._cov_tick_pairs, dim=0).detach().cpu().tolist() if self._cov_tick_pairs else []
+        tick_iss_pairs = (
+            torch.stack(self._cov_tick_issuable_pairs, dim=0).detach().cpu().tolist()
+            if self._cov_tick_issuable_pairs
+            else []
+        )
+
+        active_tot = int(sum(u_act))
+        taken_tot = int(sum(u_taken))
+        known_tot = int(sum(u_known))
+        iss_tot = int(sum(u_iss))
+        iss_taken_tot = int(sum(u_iss_taken))
+        deleg_tot = max(0, active_tot - taken_tot)
+        mv_cov_pct = (100.0 * float(taken_tot) / float(active_tot)) if active_tot > 0 else 0.0
+        iss_cov_pct = (100.0 * float(iss_taken_tot) / float(iss_tot)) if iss_tot > 0 else 0.0
+
+        n_valid = sum(1 for a in u_act if int(a) > 0)
+        n_full = sum(1 for a, t in zip(u_act, u_taken) if int(a) > 0 and int(t) == int(a))
+        n_zero = sum(1 for a, t in zip(u_act, u_taken) if int(a) > 0 and int(t) == 0)
+        n_partial = max(0, n_valid - n_full - n_zero)
+        unit_full_pct = (100.0 * float(n_full) / float(n_valid)) if n_valid > 0 else 0.0
+        unit_partial_pct = (100.0 * float(n_partial) / float(n_valid)) if n_valid > 0 else 0.0
+        unit_zero_pct = (100.0 * float(n_zero) / float(n_valid)) if n_valid > 0 else 0.0
+
+        per_unit_pct = [
+            round(100.0 * float(t) / float(a), 4) if int(a) > 0 else 0.0
+            for a, t in zip(u_act, u_taken)
+        ]
+        per_tick_pct = [
+            round(100.0 * float(t) / float(a), 4) if int(a) > 0 else 0.0
+            for a, t in tick_pairs
+        ]
+        per_unit_iss_pct = [
+            round(100.0 * float(t) / float(a), 4) if int(a) > 0 else 0.0
+            for a, t in zip(u_iss, u_iss_taken)
+        ]
+        per_tick_iss_pct = [
+            round(100.0 * float(t) / float(a), 4) if int(a) > 0 else 0.0
+            for a, t in tick_iss_pairs
+        ]
+        return {
+            "delegate_unknown_dir_to_hold": bool(self.delegate_unknown_dir_to_hold),
+            "ticks": int(self._cov_ticks),
+            "n_units": int(len(u_act)),
+            "active_mv_ticks": active_tot,
+            "taken_mv_ticks": taken_tot,
+            "delegated_mv_ticks": deleg_tot,
+            "known_dir_mv_ticks": known_tot,
+            "issuable_opportunity_ticks": iss_tot,
+            "issuable_taken_ticks": iss_taken_tot,
+            "takeover_mv_coverage_pct": round(mv_cov_pct, 4),
+            "issuable_opportunity_coverage_pct": round(iss_cov_pct, 4),
+            "takeover_unit_full_pct": round(unit_full_pct, 4),
+            "takeover_unit_partial_pct": round(unit_partial_pct, 4),
+            "takeover_unit_zero_pct": round(unit_zero_pct, 4),
+            "whole_plant_cost": cost_val,
+            "per_unit_mv_coverage_pct": per_unit_pct,
+            "per_tick_mv_coverage_pct": per_tick_pct,
+            "per_unit_issuable_opportunity_coverage_pct": per_unit_iss_pct,
+            "per_tick_issuable_opportunity_coverage_pct": per_tick_iss_pct,
+            "per_unit_issuable_opportunity_ticks": [int(x) for x in u_iss],
+            "per_unit_issuable_taken_ticks": [int(x) for x in u_iss_taken],
+        }
 
     def reset(self, spec: Optional[PublicSpec] = None) -> None:
         self._spec = spec
@@ -300,10 +429,25 @@ class AIOM6PublicController:
         a known 1-D `gain_sign` (`|gain_sign| > 0.5`). Automatically returns `False` on blind/unpaired,
         partial-prior, 2-D-only `pair_sign`, and uncertified wired (`outer_pi_sp`/`ROLE_UNKNOWN`) runs.
         """
+        if bool(getattr(self.cfg, "single_slot_mv", False)):
+            return True
         if (not self.compact_ms) or (not is_paired):
             return False
+        wp_raw = obs_in.get("mv_wp_dir_known")
         gs_raw = obs_in.get("gain_sign")
         mm_raw = obs_in.get("mv_mask")
+        if wp_raw is not None:
+            wp_is_t = isinstance(wp_raw, torch.Tensor)
+            mm_is_t = isinstance(mm_raw, torch.Tensor)
+            if (not wp_is_t or (wp_raw.device.type == "cpu" and wp_raw.dtype in _CPU_NUMPY_DTYPES)) and (
+                mm_raw is None or not mm_is_t or (mm_raw.device.type == "cpu" and mm_raw.dtype in _CPU_NUMPY_DTYPES)
+            ):
+                wp_np = wp_raw.detach().numpy() if wp_is_t else np.asarray(wp_raw)
+                if mm_raw is None:
+                    return not bool(np.any(wp_np <= 0.5))
+                mm_np = mm_raw.detach().numpy() if mm_is_t else np.asarray(mm_raw)
+                return not bool(np.any((wp_np <= 0.5) & (mm_np > 0.5)))
+            return not bool(dual_mv.any().item())
         if gs_raw is None:
             return False
         gs_is_t = isinstance(gs_raw, torch.Tensor)
@@ -318,7 +462,7 @@ class AIOM6PublicController:
             return not bool(np.any((np.abs(gs_np) <= 0.5) & (mm_np > 0.5)))
         return not bool(dual_mv.any().item())
 
-    def _prepare_and_step(self, obs: Obs) -> tuple[bool, torch.device, torch.dtype, dict[str, Any], M6ObsTracker]:
+    def _prepare_and_step(self, obs: Obs) -> tuple[bool, torch.device, torch.dtype, dict[str, Any], M6ObsTracker, torch.Tensor, torch.Tensor]:
         unbatched, b, c, m, out_dev, out_dt = _obs_shape(obs)
         if self._batch_shape != (b, c, m):
             self._clear_state()
@@ -337,11 +481,12 @@ class AIOM6PublicController:
         obs_in: Mapping[str, Any] = obs
         if not is_paired:
             obs_d = dict(obs)
-            for k in ("pairing", "gain_sign", "pair_sign"):
+            for k in ("pairing", "gain_sign", "pair_sign", "mv_wp_dir_known"):
                 if obs_d.get(k) is not None:
                     v = obs_d[k]
                     obs_d[k] = torch.zeros_like(v) if isinstance(v, torch.Tensor) else np.zeros_like(np.asarray(v))
             obs_in = obs_d
+        dir_known_b = resolve_mv_wp_dir_known(obs_in, device=self.device, unbatched=unbatched)
         cv_f, mv_f, prior, cm, mm, s_sign, dual_mv, next_tr = extract_m6_step_features(
             obs_in,
             self._obs_tracker,
@@ -363,21 +508,76 @@ class AIOM6PublicController:
                 compact_ms=self._episode_compact_ms,
             ),
             next_tr,
+            mm,
+            dir_known_b,
         )
 
     @torch.no_grad()
     def act(self, obs: Obs) -> torch.Tensor:
-        unbatched, out_dev, out_dt, out, next_tr = self._prepare_and_step(obs)
+        unbatched, out_dev, out_dt, out, next_tr, mm, dir_known_b = self._prepare_and_step(obs)
+        active_mv = mm > 0.5
+        known_mv = active_mv & dir_known_b
+        taken_mv = known_mv if self.delegate_unknown_dir_to_hold else active_mv
+        # Issuable opportunity mask: strict intersection `active & mv_write_auth & mv_issue_eligible`
+        # (falling back cleanly to `active & mv_write_auth` if `mv_issue_eligible` is absent in obs;
+        # NEVER using non-zero action count as a proxy for opportunities).
+        issuable_opp = active_mv
+        for _opp_key in ("mv_write_auth", "mv_issue_eligible"):
+            _raw_flag = obs.get(_opp_key)
+            if _raw_flag is not None:
+                _t_flag = (
+                    _raw_flag.to(device=self.device)
+                    if isinstance(_raw_flag, torch.Tensor)
+                    else torch.as_tensor(np.asarray(_raw_flag), device=self.device)
+                )
+                if unbatched and _t_flag.ndim == 1:
+                    _t_flag = _t_flag.unsqueeze(0)
+                _b_flag = _t_flag if _t_flag.dtype == torch.bool else (_t_flag > 0.5)
+                issuable_opp = issuable_opp & _b_flag
+        issuable_taken = issuable_opp & taken_mv
+
+        act_u = active_mv.to(torch.int64).sum(dim=-1)
+        taken_u = taken_mv.to(torch.int64).sum(dim=-1)
+        known_u = known_mv.to(torch.int64).sum(dim=-1)
+        iss_u = issuable_opp.to(torch.int64).sum(dim=-1)
+        iss_taken_u = issuable_taken.to(torch.int64).sum(dim=-1)
+        if self._cov_unit_active is None or self._cov_unit_active.shape != act_u.shape:
+            self._cov_unit_active = act_u.clone()
+            self._cov_unit_taken = taken_u.clone()
+            self._cov_unit_known = known_u.clone()
+            self._cov_unit_issuable = iss_u.clone()
+            self._cov_unit_issuable_taken = iss_taken_u.clone()
+        else:
+            self._cov_unit_active = self._cov_unit_active + act_u
+            assert (
+                self._cov_unit_taken is not None
+                and self._cov_unit_known is not None
+                and self._cov_unit_issuable is not None
+                and self._cov_unit_issuable_taken is not None
+            )
+            self._cov_unit_taken = self._cov_unit_taken + taken_u
+            self._cov_unit_known = self._cov_unit_known + known_u
+            self._cov_unit_issuable = self._cov_unit_issuable + iss_u
+            self._cov_unit_issuable_taken = self._cov_unit_issuable_taken + iss_taken_u
+        self._cov_tick_pairs.append(torch.stack((act_u.sum(), taken_u.sum())))
+        self._cov_tick_issuable_pairs.append(torch.stack((iss_u.sum(), iss_taken_u.sum())))
+        self._cov_ticks += 1
+
         if self.cfg.action_space == "box_v2":
             delta_box_pub = torch.nan_to_num(
                 out["delta_box_pub"], nan=0.0, posinf=BOX_V2_MAX_DELTA, neginf=-BOX_V2_MAX_DELTA
             ).clamp(-BOX_V2_MAX_DELTA, BOX_V2_MAX_DELTA)
+            if self.delegate_unknown_dir_to_hold:
+                delta_box_pub = delta_box_pub * dir_known_b.to(delta_box_pub.dtype)
             a_raw = box_v2_to_slew_action(
                 delta_box_pub, obs, use_nominal_slew=self.cfg.use_nominal_slew, device=self.device
             )
             write_auth_mask, clipped_req = compute_public_write_auth_and_clip(
                 obs, a_raw, device=self.device, unbatched=unbatched, use_fp64=True
             )
+            if self.delegate_unknown_dir_to_hold:
+                write_auth_mask = write_auth_mask & dir_known_b
+                clipped_req = clipped_req * dir_known_b.to(clipped_req.dtype)
             a_auth = a_raw * write_auth_mask.to(a_raw.dtype)
             out_action = clipped_req
             # CRITICAL INVARIANCE: clip prev_du_req_box ONLY by physical box bounds [u_lo, u_hi] & write_auth, NEVER by mv_slew_nom!
@@ -387,9 +587,14 @@ class AIOM6PublicController:
             self._obs_tracker = next_tr.with_prev_act(clipped_req, prev_du_req_box=du_req_box)
         else:
             a_raw = torch.nan_to_num(out["a_pub"], nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
+            if self.delegate_unknown_dir_to_hold:
+                a_raw = a_raw * dir_known_b.to(a_raw.dtype)
             write_auth_mask, clipped_req = compute_public_write_auth_and_clip(
                 obs, a_raw, device=self.device, unbatched=unbatched, use_fp64=True
             )
+            if self.delegate_unknown_dir_to_hold:
+                write_auth_mask = write_auth_mask & dir_known_b
+                clipped_req = clipped_req * dir_known_b.to(clipped_req.dtype)
             a_auth = a_raw * write_auth_mask.to(a_raw.dtype)
             out_action = clipped_req
             if self.cfg.obs_version in CLEAN_OBS_VERSIONS:
@@ -405,7 +610,7 @@ class AIOM6PublicController:
 
     @torch.no_grad()
     def observe_external_step(self, obs: Obs, issued_action: torch.Tensor) -> None:
-        unbatched, _, _, out, next_tr = self._prepare_and_step(obs)
+        unbatched, _, _, out, next_tr, _, _ = self._prepare_and_step(obs)
         ext_dt = next_tr.prev_u.dtype
         a_ext = issued_action.to(self.device, ext_dt) if isinstance(issued_action, torch.Tensor) else torch.as_tensor(np.asarray(issued_action), device=self.device, dtype=ext_dt)
         if unbatched and a_ext.ndim == 1:
@@ -445,10 +650,9 @@ class _M6ControlV1Bridge:
         self.device = torch.device(device) if device is not None else next(self.policy.parameters()).device
         self.policy.to(self.device)
         self.compact_ms: bool = bool(compact_ms)
-        # `aio.control/v1` supplies 2-D CV-MV links (`pair_sign`) with `gain_sign == 0`, so every active
-        # MV uses dual orientation (`dual_mv=True`) for exact odd symmetry and `S_C` equivariance across
-        # signed links, unsigned `direction="unknown"` links, and causal `known_at` arrivals.
-        self._episode_compact_ms: bool = False
+        # `aio.control/v1` supplies 2-D CV-MV links (`pair_sign`) with `gain_sign == 0`, so legacy dual-slot
+        # models use dual orientation (`dual_mv=True`) while opt-in `single_slot_mv=True` stays `Ms == M`.
+        self._episode_compact_ms: bool = bool(getattr(self.policy.cfg, "single_slot_mv", False))
         self._session: Optional[ControlV1Session] = None
         self._obs_tracker: Optional[M6ObsTracker] = None
         self._m6_state: Optional[M6State] = None
@@ -862,7 +1066,7 @@ class AIOM6ControlV1Session(ControlV1Session):
 def load_m6_controller(
     arg: Optional[Union[str, Path]] = None, *, device: str = "cpu",
     units: Literal["physical", "normalized"] = "physical", stay: bool = True, paired: Optional[bool] = None,
-    compact_ms: bool = True, weights_only: bool = True,
+    compact_ms: bool = True, delegate_unknown_dir_to_hold: bool = False, weights_only: bool = True,
 ) -> tuple[AIOM6PublicController, dict[str, Any]]:
     """Plugin factory for `hflash.bench.plugin:build_controller` & `scripts/dev_720_diagnostic.py --plugin`."""
     if not arg:
@@ -871,7 +1075,8 @@ def load_m6_controller(
         )
     p = Path(arg).expanduser()
     ctl = AIOM6PublicController.from_checkpoint(
-        p, device=device, units=units, stay=stay, paired=paired, compact_ms=compact_ms, weights_only=weights_only
+        p, device=device, units=units, stay=stay, paired=paired, compact_ms=compact_ms,
+        delegate_unknown_dir_to_hold=delegate_unknown_dir_to_hold, weights_only=weights_only,
     )
     return ctl, {
         "name": str(ctl.checkpoint_meta.get("model_name") or _policy_model_name(ctl.policy)),

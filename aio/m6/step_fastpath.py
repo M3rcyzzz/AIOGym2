@@ -1167,7 +1167,19 @@ class CUDAGraphM6Stepper:
         dt = cv_feat.dtype
 
         ext_state: Optional[M6State] = None
-        if state is _UNSET or state is None:
+        is_single_slot = bool(getattr(self.policy.cfg, "single_slot_mv", False))
+        if is_single_slot:
+            eff_compact = True
+            if state is not _UNSET and state is not None:
+                if not isinstance(state, M6State):
+                    raise TypeError(f"Expected M6State or None, got {type(state).__name__}")
+                st_ms = int(state.edge_ema.shape[2])
+                if st_ms != M:
+                    raise ValueError(
+                        f"CUDAGraphM6Stepper(single_slot_mv=True) requires state slot count Ms == M ({M}), got {st_ms}"
+                    )
+                ext_state = state
+        elif state is _UNSET or state is None:
             eff_compact = bool(compact_ms)
         else:
             if not isinstance(state, M6State):
@@ -1637,6 +1649,7 @@ def _pack_clean_v2_kernel(
     prev_du_req_box: torch.Tensor,
     mv_mask: torch.Tensor,
     gain_sign: torch.Tensor,
+    wp_dir_known_raw: torch.Tensor,
     pairing: torch.Tensor,
     pair_sign: torch.Tensor,
     u_ach: torch.Tensor,
@@ -1676,6 +1689,7 @@ def _pack_clean_v2_kernel(
         has_cv_prev,
         has_cv_prev_tgt,
         has_mv_prev_pos,
+        has_wp_dir_known,
         has_pair_sign,
         has_wp,
         has_ach,
@@ -1713,21 +1727,22 @@ def _pack_clean_v2_kernel(
     open_box_f = open_box.to(work_dt)
     w_mv = torch.where(open_box, width, torch.ones_like(width))
 
-    s_sign = torch.where(gain_sign < -0.5, -torch.ones_like(gain_sign), torch.ones_like(gain_sign))
+    dir_known_b = (wp_dir_known_raw > 0.5) if has_wp_dir_known else (gain_sign.abs() > 0.5)
+    s_sign = torch.where(dir_known_b & (gain_sign < -0.5), -torch.ones_like(gain_sign), torch.ones_like(gain_sign))
     edge_m = cv_mask[:, :, None] * mv_mask[:, None, :]
     if has_pair_sign:
         ps_clean = pair_sign.clamp(-1.0, 1.0) * edge_m
         pair_clean = ps_clean * s_sign[:, None, :]
         pub_deg = ps_clean.abs().sum(dim=-1)
-        sign_can = ((gain_sign.abs() > 0.5) | (ps_clean.abs().amax(dim=-2) > 0.5)).to(work_dt)
+        sign_can = (dir_known_b | (ps_clean.abs().amax(dim=-2) > 0.5)).to(work_dt)
     else:
         pair_raw = pairing * edge_m
-        pair_clean = pair_raw * (gain_sign.abs() > 0.5).to(work_dt)[:, None, :] * edge_m
+        pair_clean = pair_raw * dir_known_b.to(work_dt)[:, None, :] * edge_m
         pub_deg = pair_raw.abs().sum(dim=-1)
-        sign_can = (gain_sign.abs() > 0.5).to(work_dt)
+        sign_can = dir_known_b.to(work_dt)
     pair_known = (pair_clean.abs() > 0.5).to(work_dt) * edge_m
     has_prior = ((pair_clean.abs() > 0.5) | ((pairing.abs() * edge_m) > 0.5)).to(work_dt) * edge_m
-    dual_mv = (gain_sign.abs() <= 0.5) & mv_on
+    dual_mv = (~dir_known_b) & mv_on
 
     # 24-D CV features written directly into preallocated output buffer
     zero_cv = torch.zeros_like(y)
@@ -2244,6 +2259,7 @@ class FusedObsFeaturePacker:
 
         mv_mask = self._stage_tensor(self._stage_mv, "mv_mask", obs["mv_mask"], bm, unbatched)
         gain_sign = self._stage_tensor(self._stage_mv, "gain_sign", obs["gain_sign"], bm, unbatched)
+        wp_dir_known_raw, has_wp_dir_known = self._stage_mv_opt(obs, "mv_wp_dir_known", unbatched)
         pairing = self._stage_tensor(self._stage_cm, "pairing", obs["pairing"], bcm, unbatched)
         pair_sign, has_pair_sign = self._stage_cm_opt(obs, "pair_sign", unbatched)
 
@@ -2299,6 +2315,7 @@ class FusedObsFeaturePacker:
             has_cv_prev,
             has_cv_prev_tgt,
             has_mv_prev_pos,
+            has_wp_dir_known,
             has_pair_sign,
             has_wp,
             has_ach,
@@ -2321,7 +2338,7 @@ class FusedObsFeaturePacker:
         kernel(
             y, tgt, lo, hi, tol, cv_mask, is_trk, is_zon, is_dv, known_f, age_steps, prio,
             prev_y_in, prev_tgt_in, u, u_lo, u_hi, prev_u_in, prev_du_req_box,
-            mv_mask, gain_sign, pairing, pair_sign, u_ach, ak_raw, same_dim_raw, sp_rb_known_raw,
+            mv_mask, gain_sign, wp_dir_known_raw, pairing, pair_sign, u_ach, ak_raw, same_dim_raw, sp_rb_known_raw,
             mv_sat_raw, mv_conf_raw, lim_conf_raw, write_auth_raw, issue_elig_raw,
             win_open_raw, slew_pos_raw, du_cmd, du_real, slew_nom_eff,
             du_cmd_valid_raw, du_real_valid_raw,
@@ -2405,18 +2422,20 @@ class FusedObsFeaturePacker:
 
         mv_mask = self._stage_tensor(self._stage_mv, "mv_mask", obs["mv_mask"], bm, unbatched)
         gain_sign = self._stage_tensor(self._stage_mv, "gain_sign", obs["gain_sign"], bm, unbatched)
+        wp_dir_known_raw, has_wp_dir_known = self._stage_mv_opt(obs, "mv_wp_dir_known", unbatched)
         pairing = self._stage_tensor(self._stage_cm, "pairing", obs["pairing"], bcm, unbatched)
         pair_sign, pair_is_signed = self._stage_cm_opt(obs, "pair_sign", unbatched)
 
-        s_sign = torch.where(gain_sign < -0.5, -torch.ones_like(gain_sign), torch.ones_like(gain_sign))
+        dir_known_b = (wp_dir_known_raw > 0.5) if has_wp_dir_known else (gain_sign.abs() > 0.5)
+        s_sign = torch.where(dir_known_b & (gain_sign < -0.5), -torch.ones_like(gain_sign), torch.ones_like(gain_sign))
         edge_m = cv_mask[:, :, None] * mv_mask[:, None, :]
         if pair_is_signed:
             ps_clean = pair_sign.clamp(-1.0, 1.0) * edge_m
             pair_raw = ps_clean * s_sign[:, None, :]
-            sign_can = ((gain_sign.abs() > 0.5) | (ps_clean.abs().amax(dim=-2) > 0.5)).to(w_dt)
+            sign_can = (dir_known_b | (ps_clean.abs().amax(dim=-2) > 0.5)).to(w_dt)
         else:
             pair_raw = pairing * edge_m
-            sign_can = (gain_sign.abs() > 0.5).to(w_dt)
+            sign_can = dir_known_b.to(w_dt)
 
         zero_cv = self._zeros_bc
         stiff = (band / tol).clamp(1.0, 200.0)
@@ -2561,7 +2580,7 @@ class FusedObsFeaturePacker:
             mv_cols.extend((u_ach_gap, u_ach_gap_slew, mv_sat_can, mv_conf_can))
 
         mv_packed = torch.stack(mv_cols, dim=-1) * mv_mask[..., None]
-        dual_mv = (gain_sign.abs() <= 0.5) & (mv_mask > 0.5)
+        dual_mv = (~dir_known_b) & (mv_mask > 0.5)
 
         self.cv_feat.copy_(cv_packed.to(out_dt))
         self.mv_feat.copy_(mv_packed.to(out_dt))
@@ -2572,7 +2591,7 @@ class FusedObsFeaturePacker:
 
         if is_legacy:
             pair_clean = (
-                pair_raw if pair_is_signed else (pair_raw * (gain_sign.abs() > 0.5).to(w_dt)[:, None, :])
+                pair_raw if pair_is_signed else (pair_raw * dir_known_b.to(w_dt)[:, None, :])
             ) * edge_m
             pair_known = (pair_clean.abs() > 0.5).to(w_dt) * edge_m
             has_prior = ((pair_clean.abs() > 0.5) | ((pairing.abs() * edge_m) > 0.5)).to(w_dt) * edge_m

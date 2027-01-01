@@ -209,6 +209,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--use-compact-ms", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument(
+        "--single-slot-mv",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Opt-in Single-Slot MV mode (1 write-point = 1 MV slot, Ms == M always, zero dual_mv 2x expansion; default: False=100%% legacy parity)",
+    )
+    ap.add_argument(
         "--shape-bucketing",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -340,6 +346,7 @@ def build_config_from_args(args: argparse.Namespace) -> RLOOV2TrainConfig:
         event_timing_aug_prob=float(args.event_timing_aug_prob),
         event_centered_window_prob=float(args.event_centered_window_prob),
         use_compact_ms=bool(args.use_compact_ms),
+        single_slot_mv=bool(getattr(args, "single_slot_mv", False)),
         shape_bucketing=bool(args.shape_bucketing),
         cuda_graph_rollout=bool(args.cuda_graph_rollout),
         compile_model=bool(args.compile_model),

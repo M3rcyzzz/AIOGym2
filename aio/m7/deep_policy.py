@@ -137,6 +137,7 @@ class M7DeepConfig:
     n_readout_iters: int = 2
     box_v2_linear: float = BOX_V2_LINEAR
     box_v2_cubic: Optional[float] = None
+    single_slot_mv: bool = False
 
     def __post_init__(self) -> None:
         if self.size in M7_DEEP_SIZES:
@@ -229,6 +230,7 @@ class M7DeepConfig:
         object.__setattr__(self, "use_latent_readout", bool(self.use_latent_readout))
         object.__setattr__(self, "box_v2_linear", b_lin)
         object.__setattr__(self, "box_v2_cubic", b_cub)
+        object.__setattr__(self, "single_slot_mv", bool(self.single_slot_mv))
 
     @property
     def cf_dim(self) -> int:
@@ -1825,7 +1827,15 @@ class M7DeepPolicy(M6Policy):
         """Run full-sequence forward pass (100% `M6Policy`-compatible signature & return dict)."""
         B, T, C, _ = cv_feat.shape
         M, dev, dt = int(mv_feat.shape[2]), cv_feat.device, cv_feat.dtype
-        if state is not None:
+        if self.cfg.single_slot_mv:
+            if state is not None:
+                st_ms = state.ms_slots
+                if st_ms != M:
+                    raise ValueError(
+                        f"M7DeepPolicy(single_slot_mv=True) requires state slot count Ms == M ({M}), got {st_ms}"
+                    )
+            use_compact = True
+        elif state is not None:
             st_ms = state.ms_slots
             if st_ms == 2 * M:
                 use_compact = False
@@ -1986,7 +1996,15 @@ class M7DeepPolicy(M6Policy):
         B, C, _ = cv_feat.shape
         M, dev, dt = int(mv_feat.shape[1]), cv_feat.device, cv_feat.dtype
         fresh_state = state is None
-        if state is not None:
+        if self.cfg.single_slot_mv:
+            if state is not None:
+                st_ms = state.ms_slots
+                if st_ms != M:
+                    raise ValueError(
+                        f"M7DeepPolicy(single_slot_mv=True) requires state slot count Ms == M ({M}), got {st_ms}"
+                    )
+            use_compact = True
+        elif state is not None:
             st_ms = state.ms_slots
             if st_ms == 2 * M:
                 use_compact = False
@@ -2179,7 +2197,7 @@ def m7_deep_step_flops(
     d, de, L, H, dff = cfg.d_ch, cfg.d_edge, cfg.n_layers, cfg.n_heads, cfg.d_ff
     dh, H_kv = cfg.head_dim, cfg.n_kv_heads
     W = int(window if window is not None else cfg.temp_window)
-    Ms = M if compact_ms else (2 * M)
+    Ms = M if (bool(compact_ms) or bool(cfg.single_slot_mv)) else (2 * M)
     N = C + Ms
 
     # Embeddings

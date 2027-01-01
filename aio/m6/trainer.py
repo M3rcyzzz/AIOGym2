@@ -309,6 +309,7 @@ class M6TrainConfig:
     edge_gate_mode: Optional[Literal["sigmoid_sq", "softmax_sink"]] = None
     use_latent_coord_v2: bool = False
     edge_pipe_mode: Literal["gapless", "bicausal_bridge", "bicausal"] = "gapless"
+    single_slot_mv: bool = False
     out_dir: str = "runs/m6"
     seed: int = 6001
     device: str = "cuda"
@@ -566,6 +567,7 @@ class M6TrainConfig:
             raise ValueError(f"edge_log_n_margin_coef must be finite and >= 0.0, got {self.edge_log_n_margin_coef}")
         self.edge_log_n_margin_coef = _em_c
         self.edge_phys_log_n = bool(self.edge_phys_log_n)
+        self.single_slot_mv = bool(self.single_slot_mv)
         self.compact_ms = bool(self.compact_ms)
         self.shape_bucketing = bool(self.shape_bucketing)
         self.cuda_graph_rollout = bool(self.cuda_graph_rollout)
@@ -688,6 +690,7 @@ class M6TrainConfig:
             phys_log_n=bool(self.edge_phys_log_n),
             use_latent_coord_v2=bool(self.use_latent_coord_v2),
             edge_pipe_mode=str(self.edge_pipe_mode),
+            single_slot_mv=bool(self.single_slot_mv),
         )
 
     def to_m7_deep_config(self) -> M7DeepConfig:
@@ -699,6 +702,7 @@ class M6TrainConfig:
             "action_space": str(self.action_space),
             "edge_gate_mode": str(self.edge_gate_mode),
             "phys_log_n": bool(self.edge_phys_log_n),
+            "single_slot_mv": bool(self.single_slot_mv),
         }
         if self.box_v2_linear is not None:
             kw["box_v2_linear"] = float(self.box_v2_linear)
@@ -767,9 +771,10 @@ def _m6_unit_mem_cost(
     """Compute per-unit activation memory cost units for `(T, C, M)` scaled to flagship `(1536, 320)`."""
     mc = m6_cfg if m6_cfg is not None else cfg.to_policy_config()
     c, m, t = max(1, int(n_cv)), max(1, int(n_mv)), max(1, int(seq_len))
+    ms_mult = 1 if bool(getattr(mc, "single_slot_mv", False)) else 2
     return float(t) * (
-        float(c + 2 * m) * (float(mc.d_ch) / 1536.0)
-        + 0.08 * float(c * 2 * m) * (float(mc.d_edge) / 320.0)
+        float(c + ms_mult * m) * (float(mc.d_ch) / 1536.0)
+        + 0.08 * float(c * ms_mult * m) * (float(mc.d_edge) / 320.0)
     )
 
 
@@ -822,7 +827,9 @@ def should_use_grad_ckpt(
     """Enable per-block grad checkpointing on large graphs or when activation memory exceeds `update_mem_budget_units_nogc`."""
     if cfg.grad_ckpt is not None:
         return bool(cfg.grad_ckpt)
-    node_over = (int(n_cv) + 2 * int(n_mv)) >= int(cfg.grad_ckpt_min_nodes)
+    is_ss = bool(getattr(m6_cfg, "single_slot_mv", False)) if m6_cfg is not None else bool(cfg.single_slot_mv)
+    ms_mult = 1 if is_ss else 2
+    node_over = (int(n_cv) + ms_mult * int(n_mv)) >= int(cfg.grad_ckpt_min_nodes)
     if node_over or seq_len is None:
         return node_over
     budget_nogc = float(cfg.update_mem_budget_units_nogc)
@@ -3289,7 +3296,7 @@ class M6Trainer:
 
         obs0_m = _mask_obs(obs0, prior_b, gen_prior_mask)
         ep_has_dual = not _can_use_compact_ms_from_obs(obs0_m, enabled=True)
-        ep_compact_ms = bool(cfg.compact_ms) and (not ep_has_dual)
+        ep_compact_ms = True if bool(self.m6_cfg.single_slot_mv) else (bool(cfg.compact_ms) and (not ep_has_dual))
         mv_sign_known_0 = obs0_m["gain_sign"].to(dev).abs() > 0.5
         art3_ora_bm = (
             mv_sign_known_0
@@ -3964,7 +3971,7 @@ class M6Trainer:
             else _mask_obs_by_prior(obs0, prior_b, eff_prior_mode)
         )
         ep_has_dual_p1 = not _can_use_compact_ms_from_obs(obs0_m, enabled=True)
-        ep_compact_ms = bool(cfg.compact_ms) and (not ep_has_dual_p1)
+        ep_compact_ms = True if bool(self.m6_cfg.single_slot_mv) else (bool(cfg.compact_ms) and (not ep_has_dual_p1))
         art3_bm = (
             torch.ones((B, M), device=dev, dtype=torch.bool)
             if use_omni
@@ -5112,8 +5119,12 @@ class M6Trainer:
                 int(traj["mv_feat"].shape[2]), int(traj["pre_steps"]),
             )
             is_pair_traj = "pair_diff_mask" in traj
-            need_compact_chk = bool(cfg.compact_ms) and ("compact_ms" not in traj)
-            batch_compact_ms = (bool(traj["compact_ms"]) if ("compact_ms" in traj) else False) if bool(cfg.compact_ms) else False
+            if bool(self.m6_cfg.single_slot_mv):
+                need_compact_chk = False
+                batch_compact_ms = True
+            else:
+                need_compact_chk = bool(cfg.compact_ms) and ("compact_ms" not in traj)
+                batch_compact_ms = (bool(traj["compact_ms"]) if ("compact_ms" in traj) else False) if bool(cfg.compact_ms) else False
             unit_w_all = traj.get("unit_w")
             if unit_w_all is not None:
                 base_w_all = (
@@ -5443,7 +5454,11 @@ class M6Trainer:
         sim_dev, B_u, C, M, unpaired = batch.device, int(batch.n), int(batch.ncv), int(batch.nmv), (tkt.prior_mode == "none")
         obs0 = hflash_observe(batch, state, 0, units="normalized", unpaired=unpaired)
         prior_b = _build_training_prior(obs0, prior_mode=tkt.prior_mode, seed=tkt.env_seed, device=dev)
-        p2_compact_ms = _can_use_compact_ms_from_obs(_mask_obs_by_prior(obs0, prior_b, tkt.prior_mode), enabled=bool(cfg.compact_ms))
+        p2_compact_ms = (
+            True
+            if bool(self.m6_cfg.single_slot_mv)
+            else _can_use_compact_ms_from_obs(_mask_obs_by_prior(obs0, prior_b, tkt.prior_mode), enabled=bool(cfg.compact_ms))
+        )
         outer_pi_u = compute_outer_pi_sp_mask(batch, device=dev)
         outer_pi_bm = outer_pi_u.repeat_interleave(G, dim=0)
         teacher_w = phase2_teacher_weight(
@@ -5774,8 +5789,12 @@ class M6Trainer:
         bg, T, C, M = B_u * G, int(rollout["cv_feat"].shape[1]), int(rollout["cv_feat"].shape[2]), int(rollout["mv_feat"].shape[2])
         use_gc = should_use_grad_ckpt(C, M, cfg, seq_len=T, m6_cfg=self.m6_cfg)
         mb = max(1, min(bg, resolve_micro_batch(C, cfg, n_mv=M, seq_len=T, m6_cfg=self.m6_cfg, use_grad_ckpt=use_gc)))
-        batch_compact_ms = _can_use_compact_ms_from_seq(rollout, enabled=bool(cfg.compact_ms))
-        if batch_compact_ms and prefix is not None and k0 > 0 and ("compact_ms" not in rollout):
+        batch_compact_ms = (
+            True
+            if bool(self.m6_cfg.single_slot_mv)
+            else _can_use_compact_ms_from_seq(rollout, enabled=bool(cfg.compact_ms))
+        )
+        if (not bool(self.m6_cfg.single_slot_mv)) and batch_compact_ms and prefix is not None and k0 > 0 and ("compact_ms" not in rollout):
             batch_compact_ms = _can_use_compact_ms_from_seq(prefix, enabled=True)
         tw = float(rollout.get("teacher_w", 0.0)) if teacher_w is None else float(teacher_w)
         use_bc = (tw > 0.0) and ("oracle_a_can" in rollout) and ("bc_mask" in rollout)
@@ -5949,7 +5968,11 @@ class M6Trainer:
         sim_dev, B_u, C, M, unpaired = batch.device, int(batch.n), int(batch.ncv), int(batch.nmv), (tkt.prior_mode == "none")
         obs0 = hflash_observe(batch, state, 0, units="normalized", unpaired=unpaired)
         prior_b = _build_training_prior(obs0, prior_mode=tkt.prior_mode, seed=tkt.env_seed, device=dev)
-        aac_compact_ms = _can_use_compact_ms_from_obs(_mask_obs_by_prior(obs0, prior_b, tkt.prior_mode), enabled=bool(cfg.compact_ms))
+        aac_compact_ms = (
+            True
+            if bool(self.m6_cfg.single_slot_mv)
+            else _can_use_compact_ms_from_obs(_mask_obs_by_prior(obs0, prior_b, tkt.prior_mode), enabled=bool(cfg.compact_ms))
+        )
         outer_pi_bm = compute_outer_pi_sp_mask(batch, device=dev)
         told_u = torch.full((B_u,), not unpaired, device=dev, dtype=torch.bool)
 
@@ -6293,8 +6316,12 @@ class M6Trainer:
         has_vs = float(total_vs.item()) > 0.5
         vs_denom, am_denom = total_vs.clamp_min(1.0).to(dev), am_all.float().sum().clamp_min(1.0).to(dev)
 
-        batch_compact_ms = _can_use_compact_ms_from_seq(rollout, enabled=bool(cfg.compact_ms))
-        if batch_compact_ms and prefix is not None and k0 > 0 and ("compact_ms" not in rollout):
+        batch_compact_ms = (
+            True
+            if bool(self.m6_cfg.single_slot_mv)
+            else _can_use_compact_ms_from_seq(rollout, enabled=bool(cfg.compact_ms))
+        )
+        if (not bool(self.m6_cfg.single_slot_mv)) and batch_compact_ms and prefix is not None and k0 > 0 and ("compact_ms" not in rollout):
             batch_compact_ms = _can_use_compact_ms_from_seq(prefix, enabled=True)
 
         def _actor_prefix_state(fn: Callable[..., dict[str, Any]]) -> Optional[M6State]:

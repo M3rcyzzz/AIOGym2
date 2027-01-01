@@ -113,6 +113,7 @@ class M6Config:
     phys_log_n: bool = False
     use_latent_coord_v2: bool = False
     edge_pipe_mode: str = "gapless"
+    single_slot_mv: bool = False
 
     def __post_init__(self) -> None:
         if self.size in M6_SIZES:
@@ -152,6 +153,7 @@ class M6Config:
         object.__setattr__(self, "phys_log_n", bool(self.phys_log_n))
         object.__setattr__(self, "use_latent_coord_v2", bool(self.use_latent_coord_v2))
         object.__setattr__(self, "edge_pipe_mode", ep_m)
+        object.__setattr__(self, "single_slot_mv", bool(self.single_slot_mv))
 
     @property
     def cf_dim(self) -> int:
@@ -540,6 +542,42 @@ def _as_batched(val: Any, dev: torch.device, dtype: torch.dtype, unbatched: bool
     return t.unsqueeze(0) if (unbatched and t.ndim == ndim_b - 1) else t
 
 
+def resolve_mv_wp_dir_known(
+    obs: Mapping[str, Any],
+    *,
+    device: Optional[Union[str, torch.device]] = None,
+    unbatched: Optional[bool] = None,
+) -> torch.Tensor:
+    """Resolve `(B, M)` bool mask of MVs with verified write-point->primary CV direction.
+
+    Reads `obs.get("mv_wp_dir_known")` FIRST when present, falling back cleanly to
+    `(obs["gain_sign"].abs() > 0.5)` when absent (zero host-device syncs).
+    """
+    wp_raw = obs.get("mv_wp_dir_known")
+    if wp_raw is not None:
+        dev = (
+            torch.device(device)
+            if device is not None
+            else (wp_raw.device if isinstance(wp_raw, torch.Tensor) else torch.device("cpu"))
+        )
+        t = _to_tensor(wp_raw, dev, torch.float32)
+        is_unb = (t.ndim == 1) if unbatched is None else bool(unbatched)
+        if is_unb and t.ndim == 1:
+            t = t.unsqueeze(0)
+        return t > 0.5
+    gs_raw = obs["gain_sign"]
+    dev = (
+        torch.device(device)
+        if device is not None
+        else (gs_raw.device if isinstance(gs_raw, torch.Tensor) else torch.device("cpu"))
+    )
+    gs = _to_tensor(gs_raw, dev, torch.float32)
+    is_unb = (gs.ndim == 1) if unbatched is None else bool(unbatched)
+    if is_unb and gs.ndim == 1:
+        gs = gs.unsqueeze(0)
+    return gs.abs() > 0.5
+
+
 def flip_mv_feat_m6_v2(mv_feat: torch.Tensor) -> torch.Tensor:
     """Exact sign-reversal involution on canonical 20-D `clean_v2` MV features.
 
@@ -651,7 +689,8 @@ def extract_m6_clean_v2_step_features(
     has_pair_sign = obs.get("pair_sign") is not None
     pair_sign = _as_batched(obs["pair_sign"], dev, work_dt, unbatched, ndim_b=3) if has_pair_sign else None
 
-    s_sign = torch.where(gain_sign < -0.5, -torch.ones_like(gain_sign), torch.ones_like(gain_sign))
+    dir_known_b = resolve_mv_wp_dir_known(obs, device=dev, unbatched=unbatched)
+    s_sign = torch.where(dir_known_b & (gain_sign < -0.5), -torch.ones_like(gain_sign), torch.ones_like(gain_sign))
     edge_m = cv_mask[:, :, None] * mv_mask[:, None, :]
     if pair_sign is not None:
         ps_clean = pair_sign.clamp(-1.0, 1.0) * edge_m
@@ -660,12 +699,12 @@ def extract_m6_clean_v2_step_features(
     else:
         ps_clean = None
         pair_raw = pairing * edge_m
-        pair_clean = pair_raw * (gain_sign.abs() > 0.5).to(work_dt)[:, None, :] * edge_m
+        pair_clean = pair_raw * dir_known_b.to(work_dt)[:, None, :] * edge_m
         pub_deg = pair_raw.abs().sum(dim=-1)
     pair_known = (pair_clean.abs() > 0.5).to(work_dt) * edge_m
     has_prior = ((pair_clean.abs() > 0.5) | ((pairing.abs() * edge_m) > 0.5)).to(work_dt) * edge_m
     pair_prior = torch.stack((pair_clean, pair_known, has_prior), dim=-1)
-    dual_mv = (gain_sign.abs() <= 0.5) & (mv_mask > 0.5)
+    dual_mv = (~dir_known_b) & (mv_mask > 0.5)
 
     # 24-D CV features (zero cv_band, zero log_dt)
     zero_cv = torch.zeros_like(y)
@@ -735,9 +774,9 @@ def extract_m6_clean_v2_step_features(
     log_head_lo_box = torch.log1p(head_lo_box * 16.0)
     log_head_hi_box = torch.log1p(head_hi_box * 16.0)
     if ps_clean is not None:
-        sign_can = ((gain_sign.abs() > 0.5) | (ps_clean.abs().amax(dim=-2) > 0.5)).to(work_dt)
+        sign_can = (dir_known_b | (ps_clean.abs().amax(dim=-2) > 0.5)).to(work_dt)
     else:
-        sign_can = (gain_sign.abs() > 0.5).to(work_dt)
+        sign_can = dir_known_b.to(work_dt)
 
     # Achieved readback, same-dim mask & inner-loop velocity
     u_ach_raw = (
@@ -975,6 +1014,13 @@ def extract_m6_step_features(
         pa = torch.where(has_prev[:, None], prev_state.prev_act.to(dev, work_dt), torch.zeros((B, M), device=dev, dtype=work_dt))
         prev_act_in = pa[0] if unbatched else pa
 
+    has_wp_dir_flag = obs.get("mv_wp_dir_known") is not None
+    if has_wp_dir_flag:
+        dir_known_b = resolve_mv_wp_dir_known(obs, device=dev, unbatched=unbatched)
+        gs_orig = _as_batched(obs["gain_sign"], dev, work_dt, unbatched)
+        gs_eff = torch.where(dir_known_b, gs_orig, torch.zeros_like(gs_orig))
+        obs_eff["gain_sign"] = gs_eff[0] if unbatched else gs_eff
+
     cv_f, mv_f, pair_raw, cm, mm, s_sign, dual_mv, pair_is_signed = encode_public_obs_m2_dual(
         obs_eff, prev_act_in, device=dev, dtype=work_dt, units=units, mv_dim=MF_M6, use_nominal_slew=use_nominal_slew
     )
@@ -982,9 +1028,17 @@ def extract_m6_step_features(
         cv_f, mv_f, pair_raw, cm, mm, s_sign, dual_mv = (t.unsqueeze(0) for t in (cv_f, mv_f, pair_raw, cm, mm, s_sign, dual_mv))
 
     edge_m = cm[:, :, None] * mm[:, None, :]
-    gs = _as_batched(obs["gain_sign"], dev, work_dt, unbatched)
+    gs = _as_batched(obs_eff["gain_sign"], dev, work_dt, unbatched)
     pairing_t = _as_batched(obs["pairing"], dev, work_dt, unbatched, ndim_b=3)
-    pair_clean = (pair_raw if pair_is_signed else pair_raw * (gs.abs() > 0.5).to(work_dt)[:, None, :]) * edge_m
+    if has_wp_dir_flag:
+        dir_known_f = dir_known_b.to(work_dt)
+        pair_clean = (pair_raw if pair_is_signed else pair_raw * dir_known_f[:, None, :]) * edge_m
+        sign_can_ov = (dir_known_b | (pair_clean.abs().amax(dim=-2) > 0.5)).to(work_dt) * mm
+        mv_f = mv_f.clone()
+        mv_f[..., 6] = sign_can_ov
+        dual_mv = (~dir_known_b) & (mm > 0.5)
+    else:
+        pair_clean = (pair_raw if pair_is_signed else pair_raw * (gs.abs() > 0.5).to(work_dt)[:, None, :]) * edge_m
     pair_known = (pair_clean.abs() > 0.5).to(work_dt) * edge_m
     has_prior = ((pair_clean.abs() > 0.5) | ((pairing_t.abs() * edge_m) > 0.5)).to(work_dt) * edge_m
     pair_prior = torch.stack((pair_clean, pair_known, has_prior), dim=-1)
@@ -3589,7 +3643,15 @@ class M6Policy(nn.Module):
         """
         B, T, C, _ = cv_feat.shape
         M, dev, dt = mv_feat.shape[2], cv_feat.device, cv_feat.dtype
-        if state is not None:
+        if self.cfg.single_slot_mv:
+            if state is not None:
+                st_ms = int(state.edge_ema.shape[2]) if state.bicausal_state is None else int(state.bicausal_state.k_mv_ring.shape[1])
+                if st_ms != M:
+                    raise ValueError(
+                        f"M6Policy(single_slot_mv=True) requires state slot count Ms == M ({M}), got {st_ms}"
+                    )
+            use_compact = True
+        elif state is not None:
             st_ms = int(state.edge_ema.shape[2]) if state.bicausal_state is None else int(state.bicausal_state.k_mv_ring.shape[1])
             if st_ms == 2 * M:
                 use_compact = False
@@ -3813,7 +3875,15 @@ class M6Policy(nn.Module):
         B, C, _ = cv_feat.shape
         M, dev, dt = mv_feat.shape[1], cv_feat.device, cv_feat.dtype
         fresh_state = state is None
-        if state is not None:
+        if self.cfg.single_slot_mv:
+            if state is not None:
+                st_ms = int(state.edge_ema.shape[2]) if state.bicausal_state is None else int(state.bicausal_state.k_mv_ring.shape[1])
+                if st_ms != M:
+                    raise ValueError(
+                        f"M6Policy(single_slot_mv=True) requires state slot count Ms == M ({M}), got {st_ms}"
+                    )
+            use_compact = True
+        elif state is not None:
             st_ms = int(state.edge_ema.shape[2]) if state.bicausal_state is None else int(state.bicausal_state.k_mv_ring.shape[1])
             if st_ms == 2 * M:
                 use_compact = False
@@ -4728,5 +4798,6 @@ __all__ = [
     "compute_selective_edge_bce_loss", "export_deploy_state_dict",
     "extract_m6_clean_v2_step_features", "extract_m6_step_features", "flip_mv_feat_m6_v2",
     "load_deploy_checkpoint", "m6_model_name", "m6_param_count", "resolve_mv_box_span",
+    "resolve_mv_wp_dir_known",
     "save_deploy_checkpoint", "slew_action_to_box_v2", "y_to_box_v2",
 ]
