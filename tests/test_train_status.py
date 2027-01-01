@@ -912,5 +912,236 @@ def test_issue_554_train_bars_prefix_matches_active_g4_flagship():
     assert not re.search(r"\b[0-9a-f]{7,40}\b", public_prose), "Commit SHA leaked into public prose"
 
 
+def test_historical_eval_score_immutability_gate_before_recomputation(tmp_path):
+    """Regression for #8278799194: same-version `batch_sha256` gate MUST run BEFORE per-unit recomputation.
+
+    Complete historical records without `batch_sha256` (unknown version) or with mismatched `batch_sha256`
+    must NEVER be re-scored against current `dev_bench_refs.json`:
+      - Case A (old `batch_sha256`, stored 53.01) -> 53.01, refs_match_current=False, historical_ref_mismatch=True
+      - Case B (no `batch_sha256`, stored 53.01) -> 53.01 (never mutated), refs_match_current=False, historical_ref_mismatch=True
+      - Case C (no `batch_sha256`, no stored bench_score) -> None (never synthesized), refs_match_current=False, historical_ref_mismatch=True
+      - Case D (current `batch_sha256`, current omniplan_losses) -> 57.02, refs_match_current=True, historical_ref_mismatch=False
+      - Case E (incomplete suite set or missing blind arm, even with stored 53.01) -> None
+    """
+    import copy
+    import hashlib
+    import sys
+
+    cur_refs = ts._load_dev_bench_refs()
+    assert cur_refs is not None
+    cur_refs_sha = hashlib.sha256(ts.DEV_BENCH_REFS_PATH.read_bytes()).hexdigest()
+    assert cur_refs_sha.startswith("f86b79853ae3")
+
+    def _build_payload(refs_doc, mode_key, *, include_sha=True, loss_scale=1.0):
+        mref = refs_doc["modes"][mode_key]
+        suites = {}
+        shas = {}
+        for sname, sref in mref["suites"].items():
+            if include_sha and isinstance(sref.get("batch_sha256"), str):
+                shas[sname] = str(sref["batch_sha256"])
+            if "arms" in sref:
+                suites[sname] = {
+                    a: [float(v) * loss_scale for v in sref["arms"][a]["omniplan_losses"]]
+                    for a in ("real_history", "no_probe", "allow_probe")
+                }
+            else:
+                suites[sname] = [float(v) * loss_scale for v in sref["omniplan_losses"]]
+        out = {"steps": int(mref["steps"]), "n_scale": float(mref["n_scale"]), "suites": suites}
+        if include_sha and shas:
+            out["batch_sha256"] = shas
+        return out
+
+    # Use exact historical `236b4799` refs when available in git history; fall back to shifted losses in shallow clones
+    old_refs = None
+    try:
+        proc = subprocess.run(
+            ["git", "show", "236b4799:aio/m4/dev_bench_refs.json"],
+            cwd=str(ts.DEV_BENCH_REFS_PATH.parents[2]),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        old_refs = json.loads(proc.stdout)
+    except Exception:
+        old_refs = None
+
+    if old_refs is not None:
+        old_with_sha = _build_payload(old_refs, "full_720", include_sha=True)
+        old_no_sha = _build_payload(old_refs, "full_720", include_sha=False)
+        # Sanity check: blindly scoring old_no_sha against current refs would yield the buggy 49.04
+        assert ts._score_unit_losses_payload_stdlib(old_no_sha, mode="full_720", refs=cur_refs) == 49.04
+    else:
+        old_no_sha = _build_payload(cur_refs, "full_720", include_sha=False, loss_scale=1.12)
+        old_with_sha = copy.deepcopy(old_no_sha)
+        old_with_sha["batch_sha256"] = {s: f"{idx:064x}" for idx, s in enumerate(old_no_sha["suites"], start=1)}
+        assert ts._score_unit_losses_payload_stdlib(old_no_sha, mode="full_720", refs=cur_refs) != 53.01
+
+    cur_with_sha = _build_payload(cur_refs, "full_720", include_sha=True)
+
+    # Case A: old batch_sha256 + stored 53.01 -> preserve 53.01
+    pt_a = ts._extract_eval_point({
+        "step": 100, "mode": "full_720", "bench_score": 53.01, "safe_pct": 97.62, "unit_scored_losses": old_with_sha,
+    })
+    assert pt_a is not None
+    assert pt_a["bench_score"] == 53.01
+    assert pt_a["refs_match_current"] is False
+    assert pt_a["historical_ref_mismatch"] is True
+
+    # Case B: NO batch_sha256 + stored 53.01 -> MUST preserve 53.01 (NEVER mutate to 49.04!)
+    pt_b = ts._extract_eval_point({
+        "step": 100, "mode": "full_720", "bench_score": 53.01, "safe_pct": 97.62, "unit_scored_losses": old_no_sha,
+    })
+    assert pt_b is not None
+    assert pt_b["bench_score"] == 53.01
+    assert pt_b["refs_match_current"] is False
+    assert pt_b["historical_ref_mismatch"] is True
+
+    # Case C: NO batch_sha256 + NO stored bench_score -> MUST stay None (NEVER synthesize 49.04!)
+    for rec_c in (
+        {"step": 100, "mode": "full_720", "safe_pct": 97.62, "unit_scored_losses": old_no_sha},
+        {"step": 100, "mode": "full_720", "unit_scored_losses": old_no_sha},
+    ):
+        pt_c = ts._extract_eval_point(rec_c)
+        assert pt_c is not None
+        assert pt_c["bench_score"] is None
+        assert pt_c["refs_match_current"] is False
+        assert pt_c["historical_ref_mismatch"] is True
+
+    # Case D: current batch_sha256 + current omniplan_losses -> recomputes exact 57.02
+    pt_d = ts._extract_eval_point({
+        "step": 100, "mode": "full_720", "bench_score": 10.0, "safe_pct": 97.62, "unit_scored_losses": cur_with_sha,
+    })
+    assert pt_d is not None
+    assert pt_d["bench_score"] == 57.02
+    assert pt_d["refs_match_current"] is True
+    assert pt_d["historical_ref_mismatch"] is False
+    assert pt_d["bench_refs_sha256"] == cur_refs_sha
+
+    # Case E: incomplete suite set OR missing blind arm -> MUST stay None regardless of stored 53.01
+    incomplete_suite = copy.deepcopy(old_no_sha)
+    incomplete_suite["suites"].pop("dev-fault-12x5")
+    incomplete_arm = copy.deepcopy(old_with_sha)
+    incomplete_arm["suites"]["dev-blind-12x5"].pop("allow_probe")
+    for bad_payload in (incomplete_suite, incomplete_arm):
+        pt_e = ts._extract_eval_point({
+            "step": 100, "mode": "full_720", "bench_score": 53.01, "safe_pct": 97.62, "unit_scored_losses": bad_payload,
+        })
+        assert pt_e is not None
+        assert pt_e["bench_score"] is None
+        assert pt_e["refs_match_current"] is False
+
+    # Partial batch_sha256 (missing one required suite digest) -> never recompute; preserve 53.01
+    partial_sha = copy.deepcopy(cur_with_sha)
+    partial_sha["batch_sha256"].pop("dev-wired-normal-12x5")
+    pt_partial_sha = ts._extract_eval_point({
+        "step": 100, "mode": "full_720", "bench_score": 53.01, "safe_pct": 97.62, "unit_scored_losses": partial_sha,
+    })
+    assert pt_partial_sha is not None
+    assert pt_partial_sha["bench_score"] == 53.01
+    assert pt_partial_sha["refs_match_current"] is False
+    assert pt_partial_sha["historical_ref_mismatch"] is True
+
+    # Approximated stored bench_score (`bench_score_approx=True`) MUST NOT be preserved on unknown-version records
+    pt_approx = ts._extract_eval_point({
+        "step": 100,
+        "mode": "full_720",
+        "bench_score": 53.01,
+        "bench_score_approx": True,
+        "safe_pct": 97.62,
+        "unit_scored_losses": old_no_sha,
+    })
+    assert pt_approx is not None
+    assert pt_approx["bench_score"] is None
+    assert pt_approx["refs_match_current"] is False
+    assert pt_approx["historical_ref_mismatch"] is True
+
+    # Screen-384 legacy unknown-version record preserves archived score verbatim (mirrors step-25 44.77 bug)
+    scr_no_sha = _build_payload(old_refs or cur_refs, "screen_384", include_sha=False, loss_scale=(1.0 if old_refs else 1.15))
+    pt_scr = ts._extract_eval_point({
+        "step": 25, "mode": "screen", "bench_score": 44.77, "safe_pct": 100.0, "unit_scored_losses": scr_no_sha,
+    })
+    assert pt_scr is not None
+    assert pt_scr["bench_score"] == 44.77
+    assert pt_scr["refs_match_current"] is False
+    assert pt_scr["historical_ref_mismatch"] is True
+
+    # Secondary paths: metrics.jsonl, eval_history.jsonl, eval_full_720_step100.json, Colab & Worker probes
+    m_from_metrics = ts._extract_dev_eval_metrics(
+        [{"step": 100, "mode": "full_720", "bench_score": 53.01, "safe_pct": 97.62, "unit_scored_losses": old_no_sha}],
+    )
+    assert m_from_metrics["bench_score"] == 53.01
+    assert m_from_metrics["refs_match_current"] is False
+    assert m_from_metrics["historical_ref_mismatch"] is True
+
+    m_no_stored = ts._extract_dev_eval_metrics(
+        [{"step": 100, "mode": "full_720", "safe_pct": 97.62, "unit_scored_losses": old_no_sha}],
+    )
+    assert "bench_score" not in m_no_stored
+
+    # End-to-end local bundle + Colab probe + Linux worker probe with legacy eval_history.jsonl & eval_full_720_step100.json
+    now = 1_798_900_000.0
+    runs_root = tmp_path / "runs"
+    rd = runs_root / "m63_flagship250m_legacy_noshash_s6206"
+    rd.mkdir(parents=True)
+    (rd / "config.json").write_text(json.dumps({"model_name": "AIO M.6.3.250M", "train_cfg": {"iters": 300}}), encoding="utf-8")
+    (rd / "metrics.jsonl").write_text(
+        json.dumps({"step": 100, "iter": 100, "op_cost": 26.0, "loss_total": 0.22, "step_s": 20.0}) + "\n",
+        encoding="utf-8",
+    )
+    (rd / "eval_history.jsonl").write_text(
+        json.dumps({"step": 25, "mode": "screen", "bench_score": 44.77, "safe_pct": 100.0, "unit_scored_losses": scr_no_sha}) + "\n"
+        + json.dumps({"step": 50, "mode": "full_720", "safe_pct": 97.62, "unit_scored_losses": old_no_sha}) + "\n"
+        + json.dumps({"step": 100, "mode": "full_720", "bench_score": 53.01, "safe_pct": 97.62, "unit_scored_losses": old_no_sha}) + "\n",
+        encoding="utf-8",
+    )
+    (rd / "eval_full_720_step100.json").write_text(
+        json.dumps({
+            "step": 100,
+            "dev_eval": {"mode": "full_720", "steps": 720, "n_scale": 1.0, "bench_score": 53.01, "safe_pct": 97.62},
+            "unit_scored_losses": old_no_sha,
+        }),
+        encoding="utf-8",
+    )
+
+    curve, inv_keys = ts._read_m5_eval_bundle(rd)
+    assert inv_keys == set()
+    assert [(p["step"], p["mode"], p["bench_score"], p["refs_match_current"], p["historical_ref_mismatch"]) for p in curve] == [
+        (25, "screen", 44.77, False, True),
+        (50, "full_720", None, False, True),
+        (100, "full_720", 53.01, False, True),
+    ]
+
+    c_script = ts._colab_probe_script(runs_roots=[str(runs_root)])
+    c_proc = subprocess.run([sys.executable, "-"], input=c_script, text=True, capture_output=True, check=True)
+    c_payload = ts.parse_colab_probe_output(c_proc.stdout)
+    c_rec = dict(c_payload["jobs"][0], running=True, proc_started=now - 1000, metrics_mtime=now - 5)
+    c_item = ts._colab_run_status("g4-1", c_rec, {"gpu_name": "NVIDIA RTX PRO 6000 Blackwell"}, 24.0, now)
+    assert c_item is not None
+    assert c_item["bench_score"] == 53.01
+    assert c_item["refs_match_current"] is False
+    assert c_item["historical_ref_mismatch"] is True
+    assert [(p["step"], p["bench_score"], p["refs_match_current"], p["historical_ref_mismatch"]) for p in c_item["curves"]["eval"]] == [
+        (25, 44.77, False, True),
+        (50, None, False, True),
+        (100, 53.01, False, True),
+    ]
+
+    w_script = ts._worker_probe_script(runs_roots=[str(runs_root)])
+    w_proc = subprocess.run(["bash", "-s"], input=w_script, text=True, capture_output=True, check=True)
+    w_payload = json.loads(w_proc.stdout.strip().splitlines()[-1])
+    w_rec = dict(w_payload["jobs"][0], running=True, proc_started=now - 1000, metrics_mtime=now - 5)
+    w_item = ts._worker_run_status("guomao", w_rec, 24.0, now)
+    assert w_item is not None
+    assert w_item["bench_score"] == 53.01
+    assert w_item["refs_match_current"] is False
+    assert w_item["historical_ref_mismatch"] is True
+    assert [(p["step"], p["bench_score"]) for p in w_item["curves"]["eval"]] == [
+        (25, 44.77),
+        (50, None),
+        (100, 53.01),
+    ]
+
+
+
 
 

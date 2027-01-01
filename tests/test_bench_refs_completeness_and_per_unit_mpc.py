@@ -519,14 +519,24 @@ def test_train_status_refs_version_guard_distinguishes_current_vs_historical_run
     assert pt_hist_no_scalar["refs_match_current"] is False
     assert pt_hist_no_scalar["historical_ref_mismatch"] is True
 
-    # Legacy payload missing batch_sha256 -> refs_match_current=False
+    # Legacy payload missing batch_sha256 -> NEVER recompute against current refs; preserve archived 47.89 verbatim!
     no_sha_payload = _build_omniplan_unit_payload(refs, "full_720", include_sha=False)
     pt_no_sha = ts._extract_eval_point(
         {"step": 100, "mode": "full_720", "bench_score": 47.89, "safe_pct": 97.62, "unit_scored_losses": no_sha_payload}
     )
     assert pt_no_sha is not None
+    assert pt_no_sha["bench_score"] == pytest.approx(47.89, abs=1e-6)
     assert pt_no_sha["refs_match_current"] is False
     assert pt_no_sha["historical_ref_mismatch"] is True
+
+    # Legacy payload missing batch_sha256 AND missing stored bench_score -> bench_score=None (never synthesize from current refs!)
+    pt_no_sha_no_score = ts._extract_eval_point(
+        {"step": 100, "mode": "full_720", "safe_pct": 97.62, "unit_scored_losses": no_sha_payload}
+    )
+    assert pt_no_sha_no_score is not None
+    assert pt_no_sha_no_score["bench_score"] is None
+    assert pt_no_sha_no_score["refs_match_current"] is False
+    assert pt_no_sha_no_score["historical_ref_mismatch"] is True
 
     # Partial payload with matching batch_sha256 -> PR #835 guard still rejects (bench_score=None)
     partial_payload = copy.deepcopy(cur_full_payload)

@@ -2225,17 +2225,28 @@ def _extract_record_refs_sha256(raw, r):
     return None
 
 
+def _is_approx_bench_score(raw, r, rep=None):
+    for src in (r, raw, rep):
+        if isinstance(src, dict) and bool(src.get('bench_score_approx')):
+            return True
+    return False
+
+
 def _extract_exact_bench_score_with_meta(raw, r, mode=None, refs=None):
     """Return `(bench_score, is_recomputed, refs_match_current, bench_refs_sha256, historical_ref_mismatch)`.
 
-    Enforces strict suite/arm/unit-count completeness (PR #835): incomplete payloads or records
-    carrying explicit `complete_suite_set=False` / non-empty `batch_sha256_mismatches` ALWAYS return
-    `bench_score=None`. For complete payloads whose suite `batch_sha256` matches ALL normalizable
-    suites of current `dev_bench_refs.json`, recomputes exact per-unit score and stamps
-    `refs_match_current=True, bench_refs_sha256=<current_sha>`. For historical records (missing
-    `batch_sha256` or complete pre-reanchor payloads with mismatched `batch_sha256`), keeps the
-    historical score verbatim for archive display ONLY with `refs_match_current=False,
-    historical_ref_mismatch=True` so the research site never overlays mismatched current reference lines.
+    Enforces strict suite/arm/unit-count completeness (PR #835) and same-version immutability
+    (#8278799194):
+    - Incomplete payloads or records carrying explicit `complete_suite_set=False` / non-empty
+      `batch_sha256_mismatches` ALWAYS return `bench_score=None`.
+    - Complete payloads whose `batch_sha256` is present AND matches ALL expected normalizable
+      suites of current `dev_bench_refs.json` (with zero digest mismatches) recompute the exact
+      per-unit score against current refs and stamp `refs_match_current=True,
+      historical_ref_mismatch=False, bench_refs_sha256=<current_sha>`.
+    - Complete payloads with unknown (`batch_sha256` missing/partial) or mismatched
+      `batch_sha256` are NEVER recomputed against current refs: they preserve the archived
+      stored `bench_score` verbatim ONLY if finite and not approximated (`bench_score_approx`
+      not truthy), else `None`, stamped `refs_match_current=False, historical_ref_mismatch=True`.
     """
     current_refs_sha = _dev_bench_refs_sha256(refs=refs)
     rec_refs_sha = _extract_record_refs_sha256(raw, r)
@@ -2249,6 +2260,7 @@ def _extract_exact_bench_score_with_meta(raw, r, mode=None, refs=None):
         return None, True, False, old_sha, True
 
     rep = (raw.get('report') if isinstance(raw, dict) else None) or r.get('report')
+    approx_score = _is_approx_bench_score(raw, r, rep)
     usl = None
     eff_mode = mode
     eff_steps = r.get('steps')
@@ -2271,8 +2283,34 @@ def _extract_exact_bench_score_with_meta(raw, r, mode=None, refs=None):
             usl = cand_usl
 
     if usl is not None:
+        usl_for_check = usl
+        sha_conflict = False
+        top_sha_map = r.get('batch_sha256') if isinstance(r.get('batch_sha256'), dict) else (
+            raw.get('batch_sha256') if isinstance(raw, dict) and isinstance(raw.get('batch_sha256'), dict) else None
+        )
+        if isinstance(top_sha_map, dict) and top_sha_map:
+            existing_shas = {}
+            for sha_key in ('batch_sha256', 'suite_batch_sha256'):
+                raw_shas = usl.get(sha_key)
+                if isinstance(raw_shas, dict):
+                    for sk, sv in raw_shas.items():
+                        if isinstance(sv, str) and sv:
+                            existing_shas[str(sk)] = sv
+            merged_shas = dict(existing_shas)
+            for sk, sv in top_sha_map.items():
+                if not (isinstance(sv, str) and sv):
+                    continue
+                s_key = str(sk)
+                if s_key in existing_shas and existing_shas[s_key] != sv:
+                    sha_conflict = True
+                elif s_key not in merged_shas:
+                    merged_shas[s_key] = sv
+            if merged_shas != existing_shas:
+                usl_for_check = dict(usl)
+                usl_for_check['batch_sha256'] = merged_shas
+
         insp = _inspect_unit_losses_payload_refs(
-            usl,
+            usl_for_check,
             mode=eff_mode,
             steps=eff_steps,
             n_scale=eff_n_scale,
@@ -2280,18 +2318,23 @@ def _extract_exact_bench_score_with_meta(raw, r, mode=None, refs=None):
         )
         if not insp['complete_structure']:
             return None, True, False, old_sha, False
-        if insp['sha_mismatch']:
-            # `_score_unit_losses_payload_stdlib` rejects mismatched digests (returns None).
-            # For complete historical archive records evaluated on an older benchmark version,
-            # preserve the archived stored scalar verbatim ONLY with `refs_match_current=False`.
-            stored_bs = _safe_float(r.get('bench_score'))
-            if stored_bs is None and isinstance(raw, dict):
-                stored_bs = _safe_float(raw.get('bench_score'))
-            if stored_bs is None and isinstance(rep, dict):
-                stored_bs = _safe_float(rep.get('bench_score'))
+        # Same-version gate BEFORE recomputation (#8278799194):
+        # Only recompute per-unit bench_score against current refs when suite structure is
+        # complete AND `batch_sha256` is present and matches current refs on ALL required suites.
+        # Unknown-version (missing/partial `batch_sha256`) or mismatched-version complete records
+        # NEVER recompute against current refs — preserve non-approx stored `bench_score` verbatim
+        # (or `None` if absent/approx) with `refs_match_current=False, historical_ref_mismatch=True`.
+        if not insp['refs_match_current'] or sha_conflict:
+            stored_bs = None
+            if not approx_score:
+                stored_bs = _safe_float(r.get('bench_score'))
+                if stored_bs is None and isinstance(raw, dict):
+                    stored_bs = _safe_float(raw.get('bench_score'))
+                if stored_bs is None and isinstance(rep, dict):
+                    stored_bs = _safe_float(rep.get('bench_score'))
             return stored_bs, (stored_bs is not None), False, old_sha, True
         bs = _score_unit_losses_payload_stdlib(
-            usl,
+            usl_for_check,
             mode=eff_mode,
             steps=eff_steps,
             n_scale=eff_n_scale,
@@ -2299,15 +2342,15 @@ def _extract_exact_bench_score_with_meta(raw, r, mode=None, refs=None):
         )
         if bs is None:
             return None, True, False, old_sha, False
-        matched = bool(insp['refs_match_current'] or (bool(current_refs_sha) and rec_refs_sha == current_refs_sha))
-        out_sha = current_refs_sha if matched else old_sha
-        return bs, True, matched, out_sha, (not matched)
+        return bs, True, True, current_refs_sha, False
 
     recomp = bool(
         (raw.get('_bench_score_recomputed') if isinstance(raw, dict) else False)
         or r.get('_bench_score_recomputed')
     )
-    bs = _safe_float(r.get('bench_score'))
+    bs = None if approx_score else _safe_float(r.get('bench_score'))
+    if bs is None and not approx_score and isinstance(raw, dict):
+        bs = _safe_float(raw.get('bench_score'))
     raw_sha_map = r.get('batch_sha256') if isinstance(r.get('batch_sha256'), dict) else (
         raw.get('batch_sha256') if isinstance(raw, dict) and isinstance(raw.get('batch_sha256'), dict) else None
     )
@@ -2633,7 +2676,7 @@ def _extract_eval_point_with_prov(rec, default_mode=None):
     mode = _resolve_eval_record_mode(r, default_mode=default_mode)
     bench_score, is_recomp, refs_match, refs_sha, hist_mm = _extract_exact_bench_score_with_meta(rec, r, mode=mode)
 
-    if bench_score is None and not is_recomp and dev_score is None and mean_loss is None and safe_pct is None:
+    if bench_score is None and not is_recomp and not hist_mm and dev_score is None and mean_loss is None and safe_pct is None:
         return None, False
 
     pt = {
@@ -2833,7 +2876,9 @@ def _strip_report_to_unit_losses(doc):
     rep = doc.pop('report', None)
     if isinstance(rep, dict) and isinstance(rep.get('suites'), dict):
         ev_target = doc.get('dev_eval') if isinstance(doc.get('dev_eval'), dict) else doc
-        if ev_target.get('bench_score') is None and _safe_float(rep.get('bench_score')) is not None:
+        if rep.get('bench_score_approx'):
+            ev_target['bench_score_approx'] = True
+        elif ev_target.get('bench_score') is None and _safe_float(rep.get('bench_score')) is not None:
             ev_target['bench_score'] = _safe_float(rep.get('bench_score'))
         if rep.get('complete_suite_set') is False:
             ev_target['complete_suite_set'] = False
@@ -3628,7 +3673,10 @@ def _build_eval_curve(d):
                 break
         if st is None:
             return
-        bs = _sf(r.get('bench_score'))
+        is_approx = bool(rec.get('bench_score_approx')) or bool(r.get('bench_score_approx'))
+        bs = None if is_approx else _sf(r.get('bench_score'))
+        if bs is None and not is_approx:
+            bs = _sf(rec.get('bench_score'))
         ds = _sf(r.get('dev_score'))
         if ds is None:
             ds = _sf(r.get('dev_full720_score'))
@@ -3673,6 +3721,9 @@ def _build_eval_curve(d):
         )
         if usl is not None:
             pt['unit_scored_losses'] = usl
+        if is_approx or (isinstance(rep, dict) and bool(rep.get('bench_score_approx'))):
+            pt['bench_score'] = None
+            pt['bench_score_approx'] = True
         if rec.get('complete_suite_set') is False or r.get('complete_suite_set') is False or (isinstance(rep, dict) and rep.get('complete_suite_set') is False):
             pt['complete_suite_set'] = False
         for mm_src in (rec, r, rep):
@@ -3711,7 +3762,9 @@ def _build_eval_curve(d):
                         rep = doc.pop('report', None)
                         if isinstance(rep, dict):
                             ev_t = doc.get('dev_eval') if isinstance(doc.get('dev_eval'), dict) else doc
-                            if ev_t.get('bench_score') is None and _sf(rep.get('bench_score')) is not None:
+                            if rep.get('bench_score_approx'):
+                                doc['bench_score_approx'] = True
+                            elif ev_t.get('bench_score') is None and _sf(rep.get('bench_score')) is not None:
                                 ev_t['bench_score'] = _sf(rep.get('bench_score'))
                             if rep.get('complete_suite_set') is False:
                                 doc['complete_suite_set'] = False
@@ -3736,7 +3789,9 @@ def _build_eval_curve(d):
                     rep = doc.pop('report', None)
                     if isinstance(rep, dict):
                         ev_t = doc.get('dev_eval') if isinstance(doc.get('dev_eval'), dict) else doc
-                        if ev_t.get('bench_score') is None and _sf(rep.get('bench_score')) is not None:
+                        if rep.get('bench_score_approx'):
+                            doc['bench_score_approx'] = True
+                        elif ev_t.get('bench_score') is None and _sf(rep.get('bench_score')) is not None:
                             ev_t['bench_score'] = _sf(rep.get('bench_score'))
                         if rep.get('complete_suite_set') is False:
                             doc['complete_suite_set'] = False

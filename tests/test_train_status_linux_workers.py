@@ -26,9 +26,13 @@ def _make_full720_unit_losses_and_expected():
     assert refs is not None, "aio/m4/dev_bench_refs.json must be present"
     full_suites = refs["modes"]["full_720"]["suites"]
     suites_payload = {}
+    payload_shas = {}
     for sname, sref in full_suites.items():
         if not sref.get("normalizable", False):
             continue
+        sha = sref.get("batch_sha256")
+        if isinstance(sha, str) and sha:
+            payload_shas[sname] = sha
         if isinstance(sref.get("arms"), dict):
             arm_out = {}
             for aname, aref in sref["arms"].items():
@@ -43,7 +47,7 @@ def _make_full720_unit_losses_and_expected():
             hl = sref["hold_losses"]
             ol = sref["oracle_losses"]
             suites_payload[sname] = [0.52 * float(h) + 0.48 * float(o) for h, o in zip(hl, ol)]
-    unit_payload = {"suites": suites_payload, "steps": 720, "n_scale": 1.0}
+    unit_payload = {"suites": suites_payload, "steps": 720, "n_scale": 1.0, "batch_sha256": payload_shas}
     expected = ts._score_unit_losses_payload_stdlib(unit_payload, mode="full_720", refs=refs)
     assert expected is not None and 40.0 < expected < 60.0
     return unit_payload, expected
