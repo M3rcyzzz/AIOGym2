@@ -442,7 +442,12 @@ def _scramble_sim_state_tensors(
                 ws_fields[f.name] = val.clone() if hasattr(val, "clone") else val
         ws_out = WiringSimState(**ws_fields)
 
-    return SimState(**scr_fields, wiring_state=ws_out), n_hidden, n_hidden_ws
+    xh_out: Optional[torch.Tensor] = None
+    if isinstance(st_ref.xv_hist, torch.Tensor):
+        n_hidden += 1
+        xh_out = st_ref.xv_hist + torch.randn(st_ref.xv_hist.shape, generator=gen, dtype=st_ref.xv_hist.dtype).to(st_ref.xv_hist.device) * 3.7
+
+    return SimState(**scr_fields, xv_hist=xh_out, wiring_state=ws_out), n_hidden, n_hidden_ws
 
 
 def _rollout_fixed_actions(batch: ProcessBatch, steps: int, amp: float = 1.0, seed: int = 17) -> tuple[list[dict[str, torch.Tensor]], torch.Tensor, SimState]:

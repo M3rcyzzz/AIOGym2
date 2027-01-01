@@ -922,12 +922,22 @@ def step_linear(
         nlo, nhi = batch.allowance_from_task(seg_next, tn, k + 1)
         dead_steps = df.round().long()
 
+        xv_hist: Optional[torch.Tensor]
+        if st.xv_hist is not None:
+            xv_hist = torch.cat((xv[:, None], st.xv_hist[:, :-1]), dim=1)
+        elif (batch.wiring_spec is None) and ("rb_mode" in c):
+            prev_xv_hist = st.xv[:, None, :].expand(n, max(dmax, 1) + 2, nmv)
+            xv_hist = torch.cat((xv[:, None], prev_xv_hist[:, :-1]), dim=1)
+        else:
+            xv_hist = None
+
         new_st = SimState(
             u=u,
             prev_u=u0,
             ua=ua,
             xv=xv,
             prev_xv=st.xv,
+            xv_hist=xv_hist,
             buf=buf,
             sr=sr,
             si=si,

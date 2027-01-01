@@ -116,12 +116,18 @@ def reset(
 
     prev_u_src = s["un"] if cold_start_prev_u == "equilibrium" else s["u"]
     held_src = yt if cold_start_held_sample == "noiseless" else y
+    xv_hist0 = (
+        s["un"][:, None, :].expand(n, max(dmax, 1) + 2, nmv).contiguous()
+        if (batch.wiring_spec is None and "rb_mode" in c)
+        else None
+    )
     st = SimState(
         u=s["u"].clone(),
         prev_u=(prev_u_src * c["mvm"]).clone(),
         ua=s["un"].clone(),
         xv=s["un"].clone(),
         prev_xv=s["un"].clone(),
+        xv_hist=xv_hist0,
         buf=w[:, None, :].expand(n, dmax + 1, nu).contiguous(),
         sr=w[:, None, :, None].expand(n, ncv, nu, 2).contiguous(),
         si=torch.zeros(n, ncv, nu, 2, dtype=f, device=dev),
@@ -214,6 +220,12 @@ def resume(
                 continue
             mv = f.to(v_cur.device).view(-1, *([1] * (v_cur.ndim - 1)))
             merged[field_name] = torch.where(mv, v_rst, v_cur)
+        xh_merged: Optional[torch.Tensor] = st.xv_hist
+        if st.xv_hist is not None and rest.xv_hist is not None:
+            mv_xh = f.to(st.xv_hist.device).view(-1, 1, 1)
+            xh_merged = torch.where(mv_xh, rest.xv_hist, st.xv_hist)
+        elif rest.xv_hist is not None:
+            xh_merged = rest.xv_hist
         ws_merged = st.wiring_state
         if st.wiring_state is not None and rest.wiring_state is not None:
             from hflash.wiring import WiringSimState
@@ -221,7 +233,7 @@ def resume(
             ws_merged = WiringSimState.where(f, rest.wiring_state, st.wiring_state)
         elif rest.wiring_state is not None:
             ws_merged = rest.wiring_state
-        st = SimState(**merged, wiring_state=ws_merged)
+        st = SimState(**merged, xv_hist=xh_merged, wiring_state=ws_merged)
     return st
 
 
@@ -347,28 +359,45 @@ def _compute_independent_c_readback(
     is_stale = rb_mode == 2
     is_delayed = rb_mode == 3
 
-    # Delayed readback: lag=1 -> exact prev_xv; lag>=2 -> inverted buffer or handover un0 before buffer fills
-    lag_eff = rb_delay.clamp(1, max(batch.dmax, 1))
+    # Delayed readback: index exact physical `xv_hist` (0 = current tick t, j = tick max(0, t - j)),
+    # avoiding both off-by-one lag drift and cross-regime valve-flow/authority inversion (#854).
     if int(k) <= 0:
         del_val = xv
         prev_del_val = un0
         del_age = torch.zeros((n, nmv), dtype=torch.long, device=dev)
+    elif state.xv_hist is not None:
+        xv_hist = (
+            state.xv_hist
+            if (state.xv_hist.device == dev and state.xv_hist.dtype == dt)
+            else state.xv_hist.to(dev, dt)
+        )
+        hist_len = int(xv_hist.shape[1])
+        lag_eff = rb_delay.clamp(1, max(hist_len - 2, 1))
+        k_t = torch.full_like(lag_eff, int(k))
+        del_age = torch.minimum(lag_eff, k_t)
+        idx_cur = del_age.clamp(0, hist_len - 1)
+        idx_prev = torch.minimum(lag_eff + 1, k_t).clamp(0, hist_len - 1)
+        del_val = torch.gather(xv_hist, 1, idx_cur[:, None, :])[:, 0, :]
+        prev_del_val = torch.gather(xv_hist, 1, idx_prev[:, None, :])[:, 0, :]
     else:
         buf_mv = state.buf[:, :, :nmv].to(dev, dt)
+        buf_len = int(buf_mv.shape[1])
         P_k = batch.params(batch.seg_at(k), k)
         gam_k = P_k["gam"].to(dev, dt)
-        idx_cur = (lag_eff - 1).clamp(0, batch.dmax)
+        lag_eff = rb_delay.clamp(1, max(buf_len - 1, 1))
+        k_t = torch.full_like(lag_eff, int(k))
+        del_age = torch.minimum(lag_eff, k_t)
+        idx_cur = del_age.clamp(0, buf_len - 1)
         q_del = torch.gather(buf_mv, 1, idx_cur[:, None, :])[:, 0, :]
         xv_del_buf = valve_flow_inv(q_del.clamp(0.0, 1.0), gam_k).clamp(0.0, 1.0)
         del_ready = int(k) >= lag_eff
         del_val = torch.where(lag_eff == 1, pxv, torch.where(del_ready, xv_del_buf, un0))
 
-        idx_prev = lag_eff.clamp(0, batch.dmax)
+        idx_prev = torch.minimum(lag_eff + 1, k_t).clamp(0, buf_len - 1)
         q_pdel = torch.gather(buf_mv, 1, idx_prev[:, None, :])[:, 0, :]
         xv_pdel_buf = valve_flow_inv(q_pdel.clamp(0.0, 1.0), gam_k).clamp(0.0, 1.0)
         prev_ready = (int(k) - 1) >= lag_eff
         prev_del_val = torch.where(prev_ready, xv_pdel_buf, un0)
-        del_age = torch.minimum(lag_eff, torch.full_like(lag_eff, int(k)))
 
     curr_val = torch.where(
         is_none,

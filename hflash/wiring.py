@@ -5018,6 +5018,21 @@ def concat_sim_states(
         else:
             cat_t = torch.cat([v.to(dev) for v in vals], dim=0)
             kw[f.name] = cat_t[ord_t].clone() if ord_t is not None else cat_t
+    xh_vals = [s.xv_hist for s in states]
+    if all(v is None for v in xh_vals):
+        xh_cat: Optional[torch.Tensor] = None
+    else:
+        hist_len = max(int(v.shape[1]) for v in xh_vals if v is not None)
+        filled_xh = [
+            (
+                v.to(dev)
+                if v is not None
+                else s.xv.to(dev)[:, None, :].expand(int(s.xv.shape[0]), hist_len, int(s.xv.shape[1])).contiguous()
+            )
+            for s, v in zip(states, xh_vals)
+        ]
+        xh_cat_t = torch.cat(filled_xh, dim=0)
+        xh_cat = xh_cat_t[ord_t].clone() if ord_t is not None else xh_cat_t
     has_ws = [s.wiring_state is not None for s in states]
     if any(has_ws) and not all(has_ws):
         raise ValueError("Cannot concatenate wired and unwired SimState objects together.")
@@ -5026,7 +5041,7 @@ def concat_sim_states(
         if all(has_ws)
         else None
     )
-    return SimState(**kw, wiring_state=ws_cat)
+    return SimState(**kw, xv_hist=xh_cat, wiring_state=ws_cat)
 
 
 # ----------------------------------------------------------------------
