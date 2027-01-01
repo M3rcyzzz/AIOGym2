@@ -68,6 +68,10 @@ from aio.m5_search.engine import (
     build_batch_for_search_ticket,
 )
 from aio.m5_search.teacher_bank import compute_outer_pi_sp_mask
+from aio.m6.day1_curriculum import (
+    DAY1_WIRED_RICH_PROFILE,
+    sample_day1_wired_rich_ticket,
+)
 from aio.m6.handover_curriculum import (
     DEFAULT_PRIOR_MODE_WEIGHTS,
     GENERALIZED_PRIOR_MODES,
@@ -166,6 +170,7 @@ from aio.train import MuonAdamW
 from hflash.core.step import observe as hflash_observe, reset as hflash_reset, step as hflash_step
 from hflash.core.types import BIG, DMAX, HORIZON, ProcessBatch, SimState
 from hflash.plants import prior as PR
+from hflash.warm_history import WarmHistoryGenerator
 from hflash.work_order import compile_work_order
 
 RLOO_V2_TRAIN_SEED_MIN: int = int(M5_TRAIN_SEED_MIN)  # 10_000_000
@@ -753,7 +758,8 @@ class RLOOV2TrainConfig:
     use_work_order: bool = True
     use_mother_graph: bool = True
     include_siso: bool = True
-    sampling_profile: Literal["legacy", "balanced", "mainline", "mainline_v2"] = "legacy"
+    sampling_profile: Literal["legacy", "balanced", "mainline", "mainline_v2", "day1_wired_rich"] = "legacy"
+    warm_history_mode: Literal["auto", "legacy", "natural_rich"] = "auto"
     exclude_unstable_trip: bool = False
     mainline_quiet_prob: Optional[float] = None
     guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast"
@@ -769,11 +775,16 @@ class RLOOV2TrainConfig:
     model_size: str = "small"
 
     def __post_init__(self) -> None:
-        if self.sampling_profile not in ("legacy", "balanced", "mainline", "mainline_v2"):
+        if self.sampling_profile not in ("legacy", "balanced", "mainline", "mainline_v2", DAY1_WIRED_RICH_PROFILE):
             raise ValueError(
-                f"sampling_profile must be 'legacy', 'balanced', 'mainline', or 'mainline_v2', "
+                f"sampling_profile must be 'legacy', 'balanced', 'mainline', 'mainline_v2', or {DAY1_WIRED_RICH_PROFILE!r}, "
                 f"got {self.sampling_profile!r}"
             )
+        if str(self.warm_history_mode) not in ("auto", "legacy", "natural_rich"):
+            raise ValueError(
+                f"warm_history_mode must be 'auto', 'legacy', or 'natural_rich', got {self.warm_history_mode!r}"
+            )
+        self.warm_history_mode = str(self.warm_history_mode)  # type: ignore[assignment]
         if self.anchor_space not in ("delta_box", "y_tanh"):
             raise ValueError(f"anchor_space must be 'delta_box' or 'y_tanh', got {self.anchor_space!r}")
         if self.anchor_active_mode not in ("frozen", "ema"):
@@ -902,6 +913,12 @@ class RLOOV2TrainConfig:
         self.bf16 = bool(self.bf16)
         self.exclude_unstable_trip = bool(self.exclude_unstable_trip)
 
+    @property
+    def effective_warm_history_mode(self) -> Literal["legacy", "natural_rich"]:
+        if self.warm_history_mode == "auto":
+            return "natural_rich" if self.sampling_profile == DAY1_WIRED_RICH_PROFILE else "legacy"
+        return self.warm_history_mode  # type: ignore[return-value]
+
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["prefix_choices"] = list(self.prefix_choices)
@@ -934,6 +951,26 @@ def sample_rloo_v2_ticket(step_idx: int, cfg: RLOOV2TrainConfig) -> SearchTicket
         if sh_name == "24x10":
             return max(1, min(int(cfg.batch_units), int(cfg.max_units_24)))
         return max(1, int(cfg.batch_units))
+
+    if profile == DAY1_WIRED_RICH_PROFILE:
+        max_pre = max(int(k) for k in cfg.prefix_choices) if cfg.prefix_choices else 128
+        return sample_day1_wired_rich_ticket(
+            step_idx,
+            base_seed=int(cfg.seed),
+            batch_size=int(cfg.batch_units),
+            max_batch_24=int(cfg.max_units_24),
+            max_batch_48=int(cfg.max_units_48),
+            max_batch_mech=int(cfg.max_units_mech),
+            max_prehistory=max(max_pre, 0),
+            prefix_choices=cfg.prefix_choices,
+            use_work_order=bool(cfg.use_work_order),
+            use_mother_graph=bool(cfg.use_mother_graph),
+            include_siso=bool(cfg.include_siso),
+            include_stitch=False,
+            exclude_unstable_trip=bool(cfg.exclude_unstable_trip),
+            quiet_prob=cfg.mainline_quiet_prob,
+            ticket_id_offset=2_000_000,
+        )
 
     if profile == "mainline":
         slot = int(step_idx) % 4
@@ -1265,7 +1302,7 @@ def _build_continuous_handover_batch(
     k0 = int(cfg.prefix_choices[int(_mix_hash(bs, step_idx, "m6_rloov2_cont_k0") % len(cfg.prefix_choices))])
     cont_qp = (
         float(cfg.mainline_quiet_prob)
-        if (str(cfg.sampling_profile) in ("mainline", "mainline_v2") and cfg.mainline_quiet_prob is not None)
+        if (str(cfg.sampling_profile) in ("mainline", "mainline_v2", DAY1_WIRED_RICH_PROFILE) and cfg.mainline_quiet_prob is not None)
         else 0.10
     )
     quiet = _u64_float(_mix_hash(bs, step_idx, "m6_rloov2_cont_quiet")) < cont_qp
@@ -1309,6 +1346,11 @@ def _build_continuous_handover_batch(
             batch = batch.pin_memory().to(device) if device.type == "cuda" else batch.to(device)
             state = state.to(device)
 
+    cont_pre_mode = (
+        ("quiet_calm" if quiet else ("none" if k0 <= 0 else "warm_natural"))
+        if cfg.effective_warm_history_mode == "natural_rich"
+        else "auto"
+    )
     return batch, state, {
         "domain": "hflash_handover_cont",
         "family": f"{spec.pack_kind}:n{spec.total_cv}x{spec.total_mv}",
@@ -1316,6 +1358,7 @@ def _build_continuous_handover_batch(
         "prehistory_steps": k0,
         "k0_used": int(k0),
         "event_centered_window": False,
+        "prehistory_mode": cont_pre_mode,
         "quiet": quiet,
         "wired": wired,
         "env_seed": env_seed,
@@ -1851,7 +1894,7 @@ def select_event_centered_prefix(
 def _is_dual_control_step(step_idx: int, cfg: RLOOV2TrainConfig, *, custom_env_pipeline: bool = False) -> bool:
     if custom_env_pipeline or float(cfg.dual_control_blind_prob) <= 0.0:
         return False
-    if str(cfg.sampling_profile) in ("mainline", "mainline_v2") and (int(step_idx) % 4) != 3:
+    if str(cfg.sampling_profile) in ("mainline", "mainline_v2", DAY1_WIRED_RICH_PROFILE) and (int(step_idx) % 4) != 3:
         return False
     return (
         _u64_float(_mix_hash(int(cfg.seed) + 109_000, int(step_idx), "m6_rloov2_use_dual_ctrl"))
@@ -1862,7 +1905,7 @@ def _is_dual_control_step(step_idx: int, cfg: RLOOV2TrainConfig, *, custom_env_p
 def _is_continuous_handover_step(step_idx: int, cfg: RLOOV2TrainConfig, *, custom_env_pipeline: bool = False) -> bool:
     if custom_env_pipeline or (not bool(cfg.use_handover_curriculum)):
         return False
-    if str(cfg.sampling_profile) in ("mainline", "mainline_v2") and (int(step_idx) % 4) != 3:
+    if str(cfg.sampling_profile) in ("mainline", "mainline_v2", DAY1_WIRED_RICH_PROFILE) and (int(step_idx) % 4) != 3:
         return False
     return (
         _u64_float(_mix_hash(int(cfg.seed) + 93_000, int(step_idx), "m6_rloov2_use_cont"))
@@ -2689,7 +2732,7 @@ class RLOOV2Trainer:
         *,
         step_idx: int = 0,
         prehistory_steps: int = 0,
-        prehistory_mode: Literal["auto", "none", "pi", "confounded_pi", "prbs", "policy"] = "auto",
+        prehistory_mode: Literal["auto", "none", "pi", "confounded_pi", "prbs", "policy", "warm_natural", "quiet_calm"] = "auto",
         prior_mode: str = "full",
         quiet: bool = False,
         unit_quiet_mask: Optional[torch.Tensor] = None,
@@ -2790,7 +2833,28 @@ class RLOOV2Trainer:
 
         outer_pi_u = compute_outer_pi_sp_mask(batch, device=dev)  # (U_base, M) bool
         outer_pi_bm = outer_pi_u.repeat_interleave(G, dim=0)      # (B, M) bool
-        if prehistory_mode in ("pi", "confounded_pi", "prbs"):
+        warm_gen_rloo: Optional[WarmHistoryGenerator] = None
+        if prehistory_mode == "warm_natural":
+            ext_pre_u = torch.ones(u_base, device=dev, dtype=torch.bool)
+            has_ext_pre = True
+            ext_inc_mode = "warm_natural"
+            pre_obs_unpaired = unpaired_obs
+            if k0 > 0:
+                uqm_pre = (
+                    unit_quiet_mask.to(device=dev, dtype=torch.bool).reshape(u_base)
+                    if unit_quiet_mask is not None
+                    else torch.full((u_base,), bool(quiet), device=dev, dtype=torch.bool)
+                )
+                w_seed_r = int(torch.randint(0, 2**31 - 1, (1,), generator=gen).item())
+                warm_gen_rloo = WarmHistoryGenerator(
+                    u_base, M, steps=k0, seed=w_seed_r, quiet_mask=uqm_pre, device=dev
+                )
+        elif prehistory_mode == "quiet_calm":
+            ext_pre_u = torch.ones(u_base, device=dev, dtype=torch.bool)
+            has_ext_pre = True
+            ext_inc_mode = "quiet_calm"
+            pre_obs_unpaired = unpaired_obs
+        elif prehistory_mode in ("pi", "confounded_pi", "prbs"):
             ext_pre_u = torch.ones(u_base, device=dev, dtype=torch.bool)
             has_ext_pre = True
             ext_inc_mode = str(prehistory_mode)
@@ -2903,9 +2967,14 @@ class RLOOV2Trainer:
             a_ext: Optional[torch.Tensor] = None
             ext_m: Optional[torch.Tensor] = None
             if has_ext_pre:
-                a_ext, pi_int = _incumbent_prehistory_action(
-                    obs_k, mode=ext_inc_mode, k=k, b=u_base, m=M, gen=gen, pi_int=pi_int, device=dev
-                )
+                if ext_inc_mode == "quiet_calm":
+                    a_ext = torch.zeros((u_base, M), device=dev, dtype=torch.float32)
+                elif warm_gen_rloo is not None:
+                    a_ext = warm_gen_rloo.act(obs_k_m, k)
+                else:
+                    a_ext, pi_int = _incumbent_prehistory_action(
+                        obs_k, mode=ext_inc_mode, k=k, b=u_base, m=M, gen=gen, pi_int=pi_int, device=dev
+                    )
                 ext_m = ext_pre_u
             if use_fast_rollout:
                 assert packer_u is not None
@@ -4345,6 +4414,11 @@ class RLOOV2Trainer:
                 seed=aug_seed,
                 quiet=bool(tkt.quiet),
             )
+        eff_pre_mode_batch = (
+            ("quiet_calm" if bool(tkt.quiet) else ("none" if int(k0_used) <= 0 else "warm_natural"))
+            if cfg.effective_warm_history_mode == "natural_rich"
+            else "auto"
+        )
         return batch, state, {
             "domain": str(tkt.domain),
             "family": str(tkt.family),
@@ -4353,7 +4427,7 @@ class RLOOV2Trainer:
             "k0_used": int(k0_used),
             "event_centered_window": bool(event_centered_window),
             "event_centered_target_tick": event_centered_target_tick,
-            "prehistory_mode": "auto",
+            "prehistory_mode": eff_pre_mode_batch,
             "quiet": bool(tkt.quiet),
             "unit_quiet_mask": None,
             "wired": bool(tkt.use_work_order),

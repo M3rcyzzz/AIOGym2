@@ -235,8 +235,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--sampling-profile",
         type=str,
         default="legacy",
-        choices=("legacy", "balanced", "mainline", "mainline_v2"),
-        help="Ticket domain/prior balance: 'legacy' (default 100%% parity), 'balanced', 'mainline' (4-slot stratified cycle for grad_accum=4), or 'mainline_v2' (S11 causal-stability 4-slot deck excluding safety_trip_unstable with boosted long_delay_rhp & mechanistic safety coverage)",
+        choices=("legacy", "balanced", "mainline", "mainline_v2", "day1_wired_rich"),
+        help="Ticket domain/prior balance: 'legacy' (default 100%% parity), 'balanced', 'mainline', 'mainline_v2', or 'day1_wired_rich' (Day-1 mixed-wiring w/ certified+uncertified outer_pi_sp, short-lag majority + full slow>48..128/RHP/fast+slow preservation, natural warm history, gamma=0.996)",
+    )
+    ap.add_argument(
+        "--warm-history-mode",
+        type=str,
+        default="auto",
+        choices=("auto", "legacy", "natural_rich"),
+        help="Pre-handover warm-history generator ('auto' -> natural_rich for day1_wired_rich else legacy; 'natural_rich' enables hflash.warm_history.WarmHistoryGenerator with zero quiet contamination)",
     )
     ap.add_argument(
         "--exclude-unstable-trip",
@@ -358,6 +365,7 @@ def build_config_from_args(args: argparse.Namespace) -> RLOOV2TrainConfig:
         use_mother_graph=bool(args.use_mother_graph),
         include_siso=bool(args.include_siso),
         sampling_profile=str(args.sampling_profile),  # type: ignore[arg-type]
+        warm_history_mode=str(getattr(args, "warm_history_mode", "auto")),  # type: ignore[arg-type]
         exclude_unstable_trip=bool(args.exclude_unstable_trip),
         mainline_quiet_prob=(None if args.mainline_quiet_prob is None else float(args.mainline_quiet_prob)),
         guard_mode=str(args.guard_mode),  # type: ignore[arg-type]

@@ -184,6 +184,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Eliminate squared unit_w x regret_score domain starvation in Best-of-3/dual updates (uniform ring sampling + unit_w-normalized am_denom)",
     )
     ap.add_argument(
+        "--b3-profile", type=str, default="legacy", choices=("legacy", "day1_wired_rich"),
+        help="Phase 1 ticket/wiring curriculum profile ('legacy' default 100%% parity; 'day1_wired_rich' Day-1 mixed-wiring + short-lag-majority with full slow/RHP/fast+slow preservation & natural warm history)",
+    )
+    ap.add_argument(
+        "--warm-history-mode", type=str, default="auto", choices=("auto", "legacy", "natural_rich"),
+        help="Pre-handover warm-history excitation generator ('auto' -> natural_rich for day1_wired_rich else legacy; 'natural_rich' enables hflash.warm_history.WarmHistoryGenerator with zero quiet contamination)",
+    )
+    ap.add_argument(
         "--phase1-event-timing-aug-prob", type=float, default=0.0,
         help="Probability per hflash_linear unit of decoupling regime-switch timing into early-post-handover, late-post-steady, or extended-calm buckets",
     )
@@ -220,7 +228,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-batch-comp", type=int, default=24)
     ap.add_argument("--max-batch-mother", type=int, default=16)
     ap.add_argument("--episode-steps", type=int, default=192)
-    ap.add_argument("--max-prehistory", type=int, default=96)
+    ap.add_argument("--max-prehistory", type=int, default=None)
     ap.add_argument("--updates-per-iter", type=int, default=6)
     ap.add_argument("--update-micro-batch", type=int, default=16)
     ap.add_argument("--update-micro-batch-24", type=int, default=8)
@@ -379,6 +387,8 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         phase1_frozen_ref_ckpt=args.phase1_frozen_ref_ckpt,
         phase1_frozen_ref_prob=float(args.phase1_frozen_ref_prob),
         phase1_b3_balanced=bool(args.phase1_b3_balanced),
+        b3_profile=str(getattr(args, "b3_profile", "legacy")),  # type: ignore[arg-type]
+        warm_history_mode=str(getattr(args, "warm_history_mode", "auto")),  # type: ignore[arg-type]
         phase1_event_timing_aug_prob=float(args.phase1_event_timing_aug_prob),
         handover_curriculum=bool(args.handover_curriculum),
         handover_prior_mix=(
@@ -407,7 +417,12 @@ def build_m6_train_config_from_args(args: argparse.Namespace) -> M6TrainConfig:
         max_batch_24=int(args.max_batch_24), max_batch_48=int(args.max_batch_48), max_batch_mech=int(args.max_batch_mech),
         max_batch_mech_heavy=int(args.max_batch_mech_heavy), max_batch_comp=int(args.max_batch_comp),
         max_batch_mother=int(args.max_batch_mother), episode_steps=int(args.episode_steps),
-        max_prehistory=int(args.max_prehistory), updates_per_iter=int(args.updates_per_iter),
+        max_prehistory=(
+            int(args.max_prehistory)
+            if args.max_prehistory is not None
+            else (128 if str(getattr(args, "b3_profile", "legacy")) == "day1_wired_rich" else 96)
+        ),
+        updates_per_iter=int(args.updates_per_iter),
         update_micro_batch=int(args.update_micro_batch), update_micro_batch_24=int(args.update_micro_batch_24),
         update_micro_batch_48=int(args.update_micro_batch_48),
         update_mem_budget_units=float(args.update_mem_budget_units),

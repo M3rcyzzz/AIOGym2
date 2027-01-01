@@ -485,6 +485,9 @@ class M5Ticket:
     env_seed: int
     wo_seed: int
     action_seed: int
+    outer_pi_certified_dir_prob: float = 0.0
+    wiring_mode_weights: Optional[tuple[float, ...]] = None
+    outer_pi_cross_pv_cascade_prob: float = 0.0
 
 
 def sample_v50_ticket(step_idx: int, train_cfg: M5TrainConfig) -> M5Ticket:
@@ -606,12 +609,22 @@ def sample_v50_ticket(step_idx: int, train_cfg: M5TrainConfig) -> M5Ticket:
 # Canonical Hflash Batch + Work-Order Builder & Zero-SHM Prefetcher
 # ==============================================================================
 def _build_work_order_recipe(ticket: M5Ticket, *, steps: int) -> WorkOrderRecipe:
+    cert_p = float(getattr(ticket, "outer_pi_certified_dir_prob", 0.0))
+    cross_p = float(getattr(ticket, "outer_pi_cross_pv_cascade_prob", 0.0))
+    wm_weights = getattr(ticket, "wiring_mode_weights", None)
+    wp_cert_mode = (
+        "uncertified"
+        if cert_p <= 0.0
+        else ("certified_all" if cert_p >= 1.0 else "certified_partial")
+    )
+    wp_cert_prob = 0.5 if cert_p <= 0.0 else cert_p
     if ticket.quiet:
         return WorkOrderRecipe(
             partition_family=ticket.family,
             partition_topology=ticket.comp_topology or "default",
             split="train",
             wiring_modes=("all_direct", "all_sp", "mixed_direct_sp"),
+            wiring_mode_weights=wm_weights,
             period_ticks_choices=(1,),
             delay_ticks_choices=(0,),
             in_flight_policies=("ordered_pipelined",),
@@ -625,12 +638,16 @@ def _build_work_order_recipe(ticket: M5Ticket, *, steps: int) -> WorkOrderRecipe
             fixed_nseg=1,
             paired_diagnostic=False,
             expose_role_to_policy=True,
+            wp_prior_certification=wp_cert_mode,
+            wp_prior_certified_prob=wp_cert_prob,
+            outer_pi_cross_pv_cascade_prob=cross_p,
         )
     return WorkOrderRecipe(
         partition_family=ticket.family,
         partition_topology=ticket.comp_topology or "default",
         split="train",
         wiring_modes=("all_direct", "all_sp", "mixed_direct_sp"),
+        wiring_mode_weights=wm_weights,
         period_ticks_choices=(1, 1, 2),
         delay_ticks_choices=(0, 0, 1),
         in_flight_policies=tuple(IN_FLIGHT_POLICY_NAMES),
@@ -646,6 +663,9 @@ def _build_work_order_recipe(ticket: M5Ticket, *, steps: int) -> WorkOrderRecipe
         fixed_nseg=min(NSEG, max(2, (int(ticket.prehistory_steps) + int(steps)) // 80 + 2)),
         paired_diagnostic=False,
         expose_role_to_policy=True,
+        wp_prior_certification=wp_cert_mode,
+        wp_prior_certified_prob=wp_cert_prob,
+        outer_pi_cross_pv_cascade_prob=cross_p,
     )
 
 
