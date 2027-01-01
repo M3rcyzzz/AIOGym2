@@ -747,7 +747,7 @@ def build_catalog_payload() -> dict[str, Any]:
         "schema": "hflash-studio-catalog/1.0",
         "catalog_schema": snap["schema"],
         "family_map_version": snap["linear_families"]["family_map_version"],
-        "obs_profiles": snap["obs_profiles"],
+        "obs_schema": snap["obs_schema"],
         "leaderboard_suites": list(snap["bench_suites"]["leaderboard"]),
         "counts": {
             "train": n_train_mech + n_priors,

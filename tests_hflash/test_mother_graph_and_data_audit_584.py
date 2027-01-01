@@ -475,7 +475,7 @@ def test_seven_feature_simultaneous_stacking_on_single_work_order(graph_name: st
     max_rb_age = 0.0
 
     for k in range(24):
-        obs = observe(wo.batch, st, k, obs_version="v3")
+        obs = observe(wo.batch, st, k)
         if k == 8:
             auth_before_revoke = obs["mv_write_auth"][0].detach().cpu().tolist()
         elif k == 12:

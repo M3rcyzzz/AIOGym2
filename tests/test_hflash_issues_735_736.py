@@ -74,19 +74,19 @@ def test_735_exact_repro_dev_wired_normal_12x5_and_unwired_fallback() -> None:
     b = build_dev_diag_batch("dev-wired-normal-12x5")
     s = reset(b)
 
-    o_default = observe(b, s, 0, units="physical", obs_version="v3")
-    o_optin = observe(b, s, 0, units="physical", obs_version="v3", include_wiring_role=True)
-    w = observe_wired(b, s, 0, units="physical", obs_version="v3")
+    o_default = observe(b, s, 0, units="physical")
+    o_optin = observe(b, s, 0, units="physical", include_wiring_role=True)
+    w = observe_wired(b, s, 0, units="physical")
     spec_default = b.public_spec(units="physical")
     spec_optin = b.public_spec(units="physical", include_wiring_role=True)
 
-    # Default path stays 100% bit-exact (58 keys, no wiring_role_id, PublicSpec untouched)
-    assert len(o_default) == 58
+    # Default path has 60 keys (36 canonical + 24 wired public keys, no wiring_role_id, PublicSpec untouched)
+    assert len(o_default) == 60
     assert "wiring_role_id" not in o_default
     assert spec_default.mv_wiring_role_id is None
 
     # Opt-in path exposes exact policy-visible permuted int64 role tensor matching observe_wired
-    assert len(o_optin) == 59
+    assert len(o_optin) == 61
     assert "wiring_role_id" in o_optin
     assert o_optin["wiring_role_id"].dtype == torch.int64
     assert tuple(o_optin["wiring_role_id"].shape) == (16, 5)
@@ -101,16 +101,19 @@ def test_735_exact_repro_dev_wired_normal_12x5_and_unwired_fallback() -> None:
     assert _count_live_roles(o_optin["wiring_role_id"], o_optin["mv_mask"]) == expected_exposed
     assert _count_live_roles(spec_optin.mv_wiring_role_id, o_optin["mv_mask"]) == expected_exposed
 
-    # Masking expose_role_to_policy on local diagnostic copy leaves default obs unchanged and maps opt-in to 62 unknown
+    # Masking expose_role_to_policy on local diagnostic copy masks only mv_wp_dir_provenance (preventing hidden-role leak)
+    # and maps opt-in wiring_role_id to 62 unknown
     assert b.wiring_spec is not None
     b.wiring_spec.expose_role_to_policy.zero_()
-    o_default_after = observe(b, s, 0, units="physical", obs_version="v3")
-    o_optin_after = observe(b, s, 0, units="physical", obs_version="v3", include_wiring_role=True)
-    w_after = observe_wired(b, s, 0, units="physical", obs_version="v3")
+    o_default_after = observe(b, s, 0, units="physical")
+    o_optin_after = observe(b, s, 0, units="physical", include_wiring_role=True)
+    w_after = observe_wired(b, s, 0, units="physical")
     spec_optin_after = b.public_spec(units="physical", include_wiring_role=True)
 
     assert o_default_after.keys() == o_default.keys()
-    assert [k for k in o_default if not torch.equal(o_default[k], o_default_after[k])] == []
+    assert [
+        k for k in o_default if k != "mv_wp_dir_provenance" and not torch.equal(o_default[k], o_default_after[k])
+    ] == []
 
     expected_masked = {"direct_actuator": 0, "built_in_sp": 0, "outer_pi_sp": 0, "unknown": 62}
     assert _count_live_roles(o_optin_after["wiring_role_id"], o_optin_after["mv_mask"]) == expected_masked
@@ -121,8 +124,8 @@ def test_735_exact_repro_dev_wired_normal_12x5_and_unwired_fallback() -> None:
     # Unwired batch (wiring_spec is None) returns all ROLE_UNKNOWN when include_wiring_role=True
     b_unw = _build_audit_linear_batch(n=3, ncv=4, nmv=3, seed=73501)
     s_unw = reset(b_unw)
-    o_unw_def = observe(b_unw, s_unw, 0, obs_version="v3")
-    o_unw_opt = observe(b_unw, s_unw, 0, obs_version="v3", include_wiring_role=True)
+    o_unw_def = observe(b_unw, s_unw, 0)
+    o_unw_opt = observe(b_unw, s_unw, 0, include_wiring_role=True)
     sp_unw_opt = b_unw.public_spec(include_wiring_role=True)
     assert "wiring_role_id" not in o_unw_def
     assert "wiring_role_id" in o_unw_opt

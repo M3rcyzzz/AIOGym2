@@ -157,8 +157,7 @@ def test_dev_bench_refs_strict_json_disjointness_and_batch_identity() -> None:
             sref = mref["suites"][sname]
             if sname != "dev-mech-train6":
                 b = build_dev_diag_batch(sname, n_scale=n_scale, steps=steps, device="cpu")
-                ref_digest = str(sref.get("batch_digest", "hflash-batch-v2"))
-                assert sref["batch_sha256"] == compute_batch_sha256([b], version=ref_digest)
+                assert sref["batch_sha256"] == compute_batch_sha256([b])
             if "arms" not in sref:
                 has_hold_issue = any(sref["hold_failed"]) or any(sref["hold_tripped"])
                 if has_hold_issue:

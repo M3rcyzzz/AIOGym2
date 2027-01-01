@@ -11,7 +11,6 @@ import torch
 
 import hflash
 from hflash.bench.scale import BENCH_VERSION, SCORECARD_SCHEMA, dumps_strict
-from hflash.envs.single_env import observe_with_units
 
 
 # ==============================================================================
@@ -129,9 +128,7 @@ def test_build_suite_batches_freeze_thaw_and_rollout_determinism(
         assert "phys_map" in thawed_native[0].meta
         st_m = hflash.reset(thawed_native[0])
         obs_p = hflash.observe(thawed_native[0], st_m, 0, units="physical")
-        obs_alias = observe_with_units(thawed_native[0], st_m, 0, units="physical")
         assert torch.isfinite(obs_p["cv_value"]).all()
-        assert torch.equal(obs_p["cv_value"], obs_alias["cv_value"])
         res_native = runner.run(thawed_native, hflash.Hold(), steps=steps)
         assert torch.equal(res_orig.window_losses, res_native.window_losses)
 

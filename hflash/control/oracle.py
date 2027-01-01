@@ -1297,8 +1297,7 @@ class OracleNMPC:
         return a_can
 
 
-BATCH_DIGEST_V2: str = "hflash-batch-v2"
-BATCH_DIGEST_V3: str = "hflash-batch-v3"
+BATCH_DIGEST: str = "hflash-batch"
 
 _WIRING_TENSOR_FIELDS: tuple[str, ...] = (
     "ack_timeout_ticks",
@@ -1368,10 +1367,6 @@ def _hash_wiring_spec(
     add(f"{prefix}.present", True)
     for fname in _WIRING_TENSOR_FIELDS:
         add(f"{prefix}.{fname}", getattr(wiring_spec, fname))
-    pdb_t = getattr(wiring_spec, "pipelined_delta_base_id", None)
-    if isinstance(pdb_t, torch.Tensor) and bool((pdb_t != 0).any().item()):
-        add(f"{prefix}.pipelined_delta_base_id", pdb_t)
-        add(f"{prefix}.env_version", str(getattr(wiring_spec, "env_version", "hflash-wiring-v2-pipelined-last-sent")))
 
     add(
         f"{prefix}.physical_device_ids",
@@ -1448,69 +1443,14 @@ def _hash_wiring_spec(
         add(f"{prefix}.readback_spec.present", False)
 
 
-def batch_digest_version(
-    batches: Sequence[ProcessBatch],
-    *,
-    include_wiring: Optional[bool] = None,
-    version: str = "auto",
-) -> str:
-    """Resolve the canonical HFlash batch digest version tag (`hflash-batch-v2` or `hflash-batch-v3`).
+def compute_batch_sha256(batches: Sequence[ProcessBatch]) -> str:
+    """Single complete digest of all scored physics, fault, cap, mechanistic, and wiring inputs.
 
-    - Unwired batches default to `hflash-batch-v2` (100% bit-exact legacy compatibility).
-    - Wired batches (`any(b.wiring_spec is not None for b in batches)`) default to
-      `hflash-batch-v3`, which hashes ALL `CompiledWiring` execution & public-observation fields.
-    - Pass `version="v2"` (or `include_wiring=False`) explicitly for read-only verification of
-      legacy locked reference files generated before wiring-complete digests.
+    Independent of storage format and tensor device. Always covers full physics AND full
+    `CompiledWiring` (confirmation/in-flight policy, auth events, zero-delta policy, readback
+    spec, write-point priors, and all compiled wiring tensors/metadata).
     """
-    ver_norm = str(version).strip().lower()
-    if ver_norm not in ("auto", "v2", "v3", BATCH_DIGEST_V2, BATCH_DIGEST_V3):
-        raise ValueError(
-            f"Unsupported batch digest version={version!r}; "
-            f"expected 'auto', 'v2', 'v3', {BATCH_DIGEST_V2!r}, or {BATCH_DIGEST_V3!r}"
-        )
-    if include_wiring is not None and not isinstance(include_wiring, bool):
-        raise TypeError(f"include_wiring must be None or bool, got {type(include_wiring).__name__}")
-
-    if ver_norm in ("v2", BATCH_DIGEST_V2):
-        if include_wiring is True:
-            raise ValueError("Conflicting arguments: version='v2' cannot be combined with include_wiring=True")
-        return BATCH_DIGEST_V2
-    if ver_norm in ("v3", BATCH_DIGEST_V3):
-        if include_wiring is False:
-            raise ValueError("Conflicting arguments: version='v3' cannot be combined with include_wiring=False")
-        return BATCH_DIGEST_V3
-
-    # version == "auto"
-    if include_wiring is False:
-        return BATCH_DIGEST_V2
-    if include_wiring is True:
-        return BATCH_DIGEST_V3
-    has_wiring = any(b.wiring_spec is not None for b in batches)
-    return BATCH_DIGEST_V3 if has_wiring else BATCH_DIGEST_V2
-
-
-def compute_batch_sha256(
-    batches: Sequence[ProcessBatch],
-    *,
-    include_wiring: Optional[bool] = None,
-    version: str = "auto",
-) -> str:
-    """Digest the scored inputs, independent of storage format and tensor device.
-
-    The paired and unpaired conditions deliberately share the same plant and
-    disturbance references. The caller checks the requested observation mode.
-
-    Version semantics:
-      - Unwired batches (`all(b.wiring_spec is None)`) under `version="auto"` produce the
-        bit-exact legacy `hflash-batch-v2` digest.
-      - Wired batches (`any(b.wiring_spec is not None)`) under `version="auto"` produce the
-        wiring-complete `hflash-batch-v3` digest covering confirmation/in-flight policy,
-        auth events, zero-delta semantics, readback spec, and all compiled wiring tensors/metadata.
-      - Legacy locked reference files can be verified read-only via `version="v2"` (or
-        `include_wiring=False`).
-    """
-    digest_ver = batch_digest_version(batches, include_wiring=include_wiring, version=version)
-    h = hashlib.sha256(digest_ver.encode("ascii"))
+    h = hashlib.sha256(BATCH_DIGEST.encode("ascii"))
 
     def add(name: str, value: Any) -> None:
         if isinstance(value, torch.Tensor):
@@ -1554,14 +1494,8 @@ def compute_batch_sha256(
                 add(name, getattr(g.m, name))
             for name in ("idx", "ar", "din", "chan", "wbase", "wscale", "rlo", "rspan", "orow", "P", "x0"):
                 add(name, getattr(g, name))
-        if digest_ver == BATCH_DIGEST_V3:
-            _hash_wiring_spec(add, b.wiring_spec, prefix="wiring")
+        _hash_wiring_spec(add, b.wiring_spec, prefix="wiring")
     return h.hexdigest()
-
-
-def compute_wired_batch_sha256(batches: Sequence[ProcessBatch]) -> str:
-    """Explicit wiring-complete HFlash batch digest (`hflash-batch-v3`)."""
-    return compute_batch_sha256(batches, version=BATCH_DIGEST_V3)
 
 
 @torch.no_grad()
@@ -1775,8 +1709,7 @@ def compute_frozen_oracle_anchor(
         oracle_in_spec_pct = float(max(valid_isp)) if valid_isp else None
 
     # Deterministic full-content fingerprint of the anchor batch schedules, constants, faults, perms, mech groups & wiring
-    digest_ver = batch_digest_version(batches)
-    batch_sha256 = compute_batch_sha256(batches, version=digest_ver)
+    batch_sha256 = compute_batch_sha256(batches)
     missing_audits = [cname for cname, res_c in candidates if getattr(res_c, "solver_audit", None) is None]
     solver_audits: dict[str, Any] = {
         cname: res_c.solver_audit for cname, res_c in candidates if getattr(res_c, "solver_audit", None) is not None
@@ -1823,7 +1756,7 @@ def compute_frozen_oracle_anchor(
         "frozen": True,
         "suite": suite_name,
         "batch_sha256": batch_sha256,
-        "batch_digest": digest_ver,
+        "batch_digest": BATCH_DIGEST,
         "n_units": int(batches[0].n),
         "n_windows": len(batches),
         "steps": n_steps,

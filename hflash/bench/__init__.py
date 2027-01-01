@@ -102,7 +102,6 @@ from hflash.bench.suites import (
     get_suite,
     leaderboard_suites,
     list_suites,
-    read_legacy_h4,
 )
 
 __all__ = [
@@ -179,7 +178,6 @@ __all__ = [
     "paired_bootstrap_ci95",
     "per_unit_log_progress",
     "per_unit_recovery",
-    "read_legacy_h4",
     "read_manifest",
     "remap_progress_ledger_origins",
     "resolve_public_issuable_mv_mask",

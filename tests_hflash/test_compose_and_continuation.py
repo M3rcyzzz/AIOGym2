@@ -317,21 +317,7 @@ def test_522_compile_batch_manifest_and_catalog_snapshot():
     """compile_batch validates upfront, records logical vs storage dims, and catalog_snapshot matches live registries."""
     lb_before = S.leaderboard_suites()
 
-    # 1. Fail loud when task requests expose_supply_cap on obs_version='v1' (lacks mv_feedback)
-    bad_recipe = SuiteRecipe(
-        name="bad-v1-cap",
-        kind="prior",
-        dims=(1, 1, 0, 0),
-        n_units=2,
-        seed=41,
-        family="standard_v2",
-        scenario=ScenarioSpec(supply_cap=SupplyCapEvent()),
-        task=TaskSpec(obs_version="v1", expose_supply_cap=True),
-    )
-    with pytest.raises(ValueError, match="mv_feedback"):
-        compile_batch(bad_recipe)
-
-    # 2. Valid 1x1 supply-cap SP-handoff diagnostic recipe: zero side effects on leaderboard_suites()
+    # 1. Valid 1x1 supply-cap SP-handoff diagnostic recipe: zero side effects on leaderboard_suites()
     ok_recipe = SuiteRecipe(
         name="diag-1x1-supply-cap",
         kind="prior",
@@ -340,7 +326,7 @@ def test_522_compile_batch_manifest_and_catalog_snapshot():
         seed=41,
         family="standard_v2",
         scenario=ScenarioSpec(supply_cap=SupplyCapEvent(start_offset=3, dur=10, cap_hi_ratio=0.7)),
-        task=TaskSpec(obs_version="v3", expose_supply_cap=True, n_windows=2),
+        task=TaskSpec(expose_supply_cap=True, n_windows=2),
     )
     batches, manifest = compile_batch(ok_recipe)
     assert len(batches) == 2
@@ -380,7 +366,8 @@ def test_522_compile_batch_manifest_and_catalog_snapshot():
     assert cat["bench_suites"]["registered_count"] == 10
     assert cat["bench_suites"]["leaderboard_count"] == 9
     assert cat["bench_suites"]["default_counts_in_overall"] is False
-    assert set(cat["obs_profiles"].keys()) == {"v1", "v2", "v3"}
+    assert cat["obs_schema"]["num_keys"] == 36
+    assert "mv_wp_dir_known" in cat["obs_schema"]["keys"]
     assert hflash.attach_supply_cap is attach_supply_cap
     assert hflash.catalog_snapshot is catalog_snapshot
     assert hflash.compile_batch is compile_batch
@@ -648,68 +635,64 @@ def test_527_compiled_task_end_to_end_v1_v3_envs_freeze_and_guards(tmp_path: Pat
             self.calls += 1
             return torch.zeros_like(obs["mv_pos"])
 
-    for obs_ver, exp_keys in (("v1", 26), ("v3", 34)):
-        task = TaskSpec(obs_version=obs_ver, unpaired=True, units="physical", horizon=96)
-        recipe = SuiteRecipe(
-            "local-demo",
-            "prior",
-            (12, 5, 1, 1),
-            8,
-            seed=1,
-            family="constraint_conflict_cascade",
-            task=task,
-        )
-        job = compile_task(recipe)
-        assert isinstance(job, CompiledTask)
+    exp_keys = 36
+    task = TaskSpec(unpaired=True, units="physical", horizon=96)
+    recipe = SuiteRecipe(
+        "local-demo",
+        "prior",
+        (12, 5, 1, 1),
+        8,
+        seed=1,
+        family="constraint_conflict_cascade",
+        task=task,
+    )
+    job = compile_task(recipe)
+    assert isinstance(job, CompiledTask)
 
-        # 1. job.run(controller)
-        ctl = _AuditHold()
-        score = job.run(ctl)
-        assert ctl.units == "physical"
-        assert ctl.paired is False
-        assert ctl.calls == 96
-        assert ctl.observed["keys"] == exp_keys
-        assert ctl.observed["pairs"] == 0 and ctl.observed["directions"] == 0
-        if obs_ver == "v1":
-            assert ctl.observed["known"] is None
-        else:
-            assert ctl.observed["known"] is not None
-        assert score.task_audit["obs_version"] == obs_ver
-        assert score.task_audit["units"] == "physical"
-        assert score.task_audit["unpaired"] is True
-        assert score.task_audit["steps_per_window"] == 96
-        assert len(score.task_audit["valid_steps_per_unit"]) == 8
+    # 1. job.run(controller)
+    ctl = _AuditHold()
+    score = job.run(ctl)
+    assert ctl.units == "physical"
+    assert ctl.paired is False
+    assert ctl.calls == 96
+    assert ctl.observed["keys"] == exp_keys
+    assert ctl.observed["pairs"] == 0 and ctl.observed["directions"] == 0
+    assert ctl.observed["known"] is not None
+    assert score.task_audit["units"] == "physical"
+    assert score.task_audit["unpaired"] is True
+    assert score.task_audit["steps_per_window"] == 96
+    assert len(score.task_audit["valid_steps_per_unit"]) == 8
 
-        # 2. job.make_vec() & job.make() inherit exact task without copying params
-        env = job.make_vec(tensors=True)
-        o_vec, _ = env.reset()
-        assert env.units == "physical" and env.horizon == 96 and env.unpaired is True and env.obs_version == obs_ver
-        assert _view(o_vec) == ctl.observed
+    # 2. job.make_vec() & job.make() inherit exact task without copying params
+    env = job.make_vec(tensors=True)
+    o_vec, _ = env.reset()
+    assert env.units == "physical" and env.horizon == 96 and env.unpaired is True
+    assert _view(o_vec) == ctl.observed
 
-        s_env = job.make(unit=0)
-        o_s, _ = s_env.reset()
-        assert s_env.units == "physical" and s_env.horizon == 96 and s_env.unpaired is True and s_env.obs_version == obs_ver
-        assert len(o_s) == exp_keys
-        assert int(np.count_nonzero(o_s["pairing"])) == 0 and int(np.count_nonzero(o_s["gain_sign"])) == 0
+    s_env = job.make(unit=0)
+    o_s, _ = s_env.reset()
+    assert s_env.units == "physical" and s_env.horizon == 96 and s_env.unpaired is True
+    assert len(o_s) == exp_keys
+    assert int(np.count_nonzero(o_s["pairing"])) == 0 and int(np.count_nonzero(o_s["gain_sign"])) == 0
 
-        # Bare make_vec(unpaired_batch) must NEVER leak pairing either
-        bare_env = hflash.make_vec(job.batches[0], tensors=True)
-        bare_obs, _ = bare_env.reset()
-        assert bare_env.unpaired is True
-        assert int(torch.count_nonzero(bare_obs["pairing"])) == 0
-        assert int(torch.count_nonzero(bare_obs["gain_sign"])) == 0
+    # Bare make_vec(unpaired_batch) must NEVER leak pairing either
+    bare_env = hflash.make_vec(job.batches[0], tensors=True)
+    bare_obs, _ = bare_env.reset()
+    assert bare_env.unpaired is True
+    assert int(torch.count_nonzero(bare_obs["pairing"])) == 0
+    assert int(torch.count_nonzero(bare_obs["gain_sign"])) == 0
 
-        # 3. load_task(job.freeze(path)).run(controller) -> exact 0.0 diff!
-        frozen_p = job.freeze(tmp_path / f"task_{obs_ver}.npz")
-        reloaded = load_task(frozen_p)
-        assert reloaded.legacy_bare_pack is False
-        assert reloaded.unknown_fields == ()
-        assert reloaded.task == task
-        ctl2 = _AuditHold()
-        same = reloaded.run(ctl2)
-        assert ctl2.units == "physical" and ctl2.calls == 96 and ctl2.observed == ctl.observed
-        assert float((same.unit_losses - score.unit_losses).abs().max()) == 0.0
-        assert torch.equal(same.first_event_step, score.first_event_step)
+    # 3. load_task(job.freeze(path)).run(controller) -> exact 0.0 diff!
+    frozen_p = job.freeze(tmp_path / "task_canonical.npz")
+    reloaded = load_task(frozen_p)
+    assert reloaded.legacy_bare_pack is False
+    assert reloaded.unknown_fields == ()
+    assert reloaded.task == task
+    ctl2 = _AuditHold()
+    same = reloaded.run(ctl2)
+    assert ctl2.units == "physical" and ctl2.calls == 96 and ctl2.observed == ctl.observed
+    assert float((same.unit_losses - score.unit_losses).abs().max()) == 0.0
+    assert torch.equal(same.first_event_step, score.first_event_step)
 
     # 4. Conflicting consumer overrides MUST raise ValueError (never silently widen permissions/horizon)
     v1_job = compile_task(
@@ -720,7 +703,7 @@ def test_527_compiled_task_end_to_end_v1_v3_envs_freeze_and_guards(tmp_path: Pat
             4,
             seed=7,
             family="standard_v2",
-            task=TaskSpec(obs_version="v1", unpaired=True, units="physical", horizon=96),
+            task=TaskSpec(unpaired=True, units="physical", horizon=96),
         )
     )
     with pytest.raises(ValueError, match="Conflicting task override"):
@@ -728,14 +711,12 @@ def test_527_compiled_task_end_to_end_v1_v3_envs_freeze_and_guards(tmp_path: Pat
     with pytest.raises(ValueError, match="Conflicting task override"):
         v1_job.make_vec(unpaired=False)
     with pytest.raises(ValueError, match="Conflicting task override"):
-        v1_job.make_vec(obs_version="v3")
-    with pytest.raises(ValueError, match="Conflicting task override"):
         v1_job.make(units="normalized")
 
     # Explicit unscored experimental variant works cleanly
-    exp_job = v1_job.with_experiment_task(TaskSpec(obs_version="v3", unpaired=False, units="normalized", horizon=64))
+    exp_job = v1_job.with_experiment_task(TaskSpec(unpaired=False, units="normalized", horizon=64))
     assert exp_job.manifest["counts_in_overall"] is False
-    assert exp_job.task.obs_version == "v3" and exp_job.task.horizon == 64
+    assert exp_job.task.horizon == 64
 
     # 5. Multi-window truncated horizon guard: n_windows=2 with horizon=96 MUST be rejected!
     with pytest.raises(ValueError, match="horizon == 720"):
@@ -770,7 +751,7 @@ def test_527_compiled_task_end_to_end_v1_v3_envs_freeze_and_guards(tmp_path: Pat
             2,
             seed=7,
             family="standard_v2",
-            task=TaskSpec(obs_version="v1", unpaired=True, units="physical", horizon=720, n_windows=2),
+            task=TaskSpec(unpaired=True, units="physical", horizon=720, n_windows=2),
         )
     )
     mw_res = mw_job.run(_ZeroHold())
@@ -787,7 +768,7 @@ def test_527_compiled_task_end_to_end_v1_v3_envs_freeze_and_guards(tmp_path: Pat
             2,
             seed=41,
             plants=("qtank",),
-            task=TaskSpec(obs_version="v1", unpaired=True, units="physical", horizon=64),
+            task=TaskSpec(unpaired=True, units="physical", horizon=64),
         )
     )
     mech_res = mech_job.run(_ZeroHold())
@@ -803,7 +784,7 @@ def test_527_compiled_task_end_to_end_v1_v3_envs_freeze_and_guards(tmp_path: Pat
     freeze_pack([b_w0], bare_p, suite_name="legacy-bare")
     leg = load_task(bare_p)
     assert leg.legacy_bare_pack is True
-    assert "horizon" in leg.unknown_fields and "obs_version" in leg.unknown_fields and "units" in leg.unknown_fields
+    assert "horizon" in leg.unknown_fields and "units" in leg.unknown_fields
     assert hflash.compile_task is compile_task and hflash.load_task is load_task
 
 
@@ -976,9 +957,9 @@ def test_532_catalog_studio_docs_governance_and_impact_diff():
     assert train_add_diff["legacy_leaderboard_changed"] == 0
     assert train_add_diff["recompute_refs_needed"] == []
 
-    # Renumbering a family or changing v1 obs_profile MUST flag legacy_model_inputs_affected > 0
+    # Renumbering a family or changing canonical obs_schema MUST flag legacy_model_inputs_affected > 0
     bad_snap = copy.deepcopy(snap)
-    bad_snap["obs_profiles"]["v1"]["keys"].append("extra_key")
+    bad_snap["obs_schema"]["keys"].append("extra_key")
     bad_diff = diff_catalog_snapshots(snap, bad_snap)
     assert bad_diff["legacy_model_inputs_affected"] >= 1
 
@@ -1041,7 +1022,7 @@ def test_534_with_experiment_task_information_rights_and_immutability(tmp_path: 
         seed=41,
         family="standard_v2",
         scenario=ScenarioSpec(supply_cap=SupplyCapEvent()),
-        task=TaskSpec(expose_supply_cap=True, blind=False, horizon=120, obs_version="v3"),
+        task=TaskSpec(expose_supply_cap=True, blind=False, horizon=120),
     )
 
     class _FeedbackDiag:
@@ -1271,9 +1252,9 @@ def test_536_semantic_catalog_diff_table_shared_refs_unknowns_and_consumers():
     assert len(d_desc["display_only_changes"]) == 1
     assert d_desc["display_only_changes"][0]["field"] == "description"
 
-    # 6. Swap first two v1 observation columns -> flags model input schema impact
+    # 6. Swap first two canonical observation columns -> flags model input schema impact
     q_obs = deepcopy(base)
-    keys = q_obs["obs_profiles"]["v1"]["keys"]
+    keys = q_obs["obs_schema"]["keys"]
     keys[0], keys[1] = keys[1], keys[0]
     d_obs = diff_catalog_snapshots(base, q_obs, consumer_suites=release_checklist)
     assert d_obs["legacy_model_inputs_affected"] == 1
@@ -1299,9 +1280,9 @@ def test_536_semantic_catalog_diff_table_shared_refs_unknowns_and_consumers():
     rep_leg = format_impact_report(d_leg, markdown=True)
     assert "unknown (无法判断)" in rep_leg
 
-    # Missing core obs_profiles section -> legacy_model_inputs_affected is None (NOT 0!)
+    # Missing core obs_schema section -> legacy_model_inputs_affected is None (NOT 0!)
     broken_old = deepcopy(base)
-    broken_old.pop("obs_profiles")
+    broken_old.pop("obs_schema")
     d_broken = diff_catalog_snapshots(broken_old, base)
     assert d_broken["legacy_model_inputs_affected"] is None
     assert "Legacy model inputs diff  : unknown (无法判断)" in format_impact_report(d_broken)

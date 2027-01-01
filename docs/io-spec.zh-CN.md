@@ -127,14 +127,13 @@ AIO 支持在**同一套装置上同时混合使用多种执行层级**：
 
 当多变量耦合装置上同时闭合多个内环调节回路时，内环间耦合可能使**实际写点的闭环有效符号相对单回路符号乘积发生反转**。凡属未认证、未披露、内环矩阵奇异/病态、非单调（增益反转）或符号不明确的通道，**必须保持 `unknown`**（`direction_known = no`、`gain_sign = 0.0`），不得回退为裸执行机构符号或单回路乘积。
 
-#### 默认与可选（Opt-In）公开观测披露字段（HFlash `Obs`）
+#### 公开观测披露字段（HFlash `Obs`）
 
-HFlash 严格区分锁定默认观测字段与可选（opt-in）披露字段，保证既有基准测试与控制器接口完全向后兼容：
+HFlash 在所有 runner 与环境中统一输出单一规范观测结构（`OBS_KEYS`，共 36 个字段），原生披露写点方向认证状态以及 CV/MV 量测、边界和实到反馈：
 
-| 范围 / Opt-In 开关 | 默认设置 | 公开观测字段 | 语义与角色脱敏契约 |
+| 范围 | 默认设置 | 公开观测字段 | 语义与角色脱敏契约 |
 |---|---|---|---|
-| **锁定默认观测**（`obs_version` `"v1"` / `"v2"` / `"v3"`） | 默认（`include_wp_dir_prior=False`、`include_wiring_role=False`、`include_cv_limit_semantics=False`） | `gain_sign`、`pairing`、`mv_mask`、CV/MV 量测与边界/步长，以及 `v2`/`v3` 边界激活与实到反馈槽位 | 锁定字段集合不变；未认证、未披露或增益反转写点统一将 `gain_sign` 置 `0.0`，同时保留 `pairing` 关联来源 |
-| **写点方向先验披露**（`include_wp_dir_prior=True`） | `observe` / runner 默认 `False`；`observe_wired` 与 `evaluate_with_delegation` **默认 `True`** | `mv_wp_dir_known`（`(B, M)` float `1.0` / `0.0`）、`mv_wp_dir_provenance`（`(B, M)` int64 `PRIOR_PROV_*`） | 仅当通道有效（`mv_mask > 0.5`）、非盲控配对、写点先验已验证且 `abs(gain_sign) > 0.5` 时 `mv_wp_dir_known = 1.0`。`PRIOR_PROV_*` 编码：`0`（`PRIOR_PROV_BARE_ACTUATOR`）、`1`（`PRIOR_PROV_PLANT_NATIVE_SP`）、`2`（`PRIOR_PROV_OUTER_PI_UNVERIFIED`）、`3`（`PRIOR_PROV_OUTER_PI_CERTIFIED`）、`4`（`PRIOR_PROV_UNKNOWN`）、`5`（`PRIOR_PROV_CERTIFIED_ROLE_HIDDEN`）。当 `expose_role_to_policy=False` 时，隐藏角色严格脱敏为 `PRIOR_PROV_CERTIFIED_ROLE_HIDDEN=5`（已知方向）或 `PRIOR_PROV_UNKNOWN=4`（未知方向） |
+| **规范公开观测（`OBS_KEYS`）** | 始终包含 | CV/MV 量测与边界/步长、边界激活标志、实到反馈与限幅冲突槽位、`pairing`、`gain_sign`、`mv_wp_dir_known`（`(B, M)` float `1.0` / `0.0`）、`mv_wp_dir_provenance`（`(B, M)` int64 `PRIOR_PROV_*`） | 单一统一字段集合；未认证、未披露或增益反转写点统一输出 `gain_sign = 0.0` 与 `mv_wp_dir_known = 0.0`，同时保留 `pairing` 关联来源。`PRIOR_PROV_*` 编码：`0`（`PRIOR_PROV_BARE_ACTUATOR`）、`1`（`PRIOR_PROV_PLANT_NATIVE_SP`）、`2`（`PRIOR_PROV_OUTER_PI_UNVERIFIED`）、`3`（`PRIOR_PROV_OUTER_PI_CERTIFIED`）、`4`（`PRIOR_PROV_UNKNOWN`）、`5`（`PRIOR_PROV_CERTIFIED_ROLE_HIDDEN`）。当 `expose_role_to_policy=False` 时，隐藏角色严格脱敏为 `PRIOR_PROV_CERTIFIED_ROLE_HIDDEN=5`（已知方向）或 `PRIOR_PROV_UNKNOWN=4`（未知方向） |
 | **策略可见接线角色**（`include_wiring_role=True`） | 可选（默认 `False`） | `wiring_role_id`（`(B, M)` int64） | 按公开 MV 顺序给出角色 ID；`expose_role_to_policy=False` 或未接线时严格脱敏为未知（具体枚举 ID 见 [docs/aio-control-v1.md](aio-control-v1.md)） |
 | **CV 硬过程限与显示量程区分**（`include_cv_limit_semantics=True`） | 可选（默认 `False`） | `cv_lo_is_process_limit`、`cv_hi_is_process_limit`（`(B, C)` float `1.0` / `0.0`） | 仅当 `cv_lo` / `cv_hi` 为实际执行的工艺硬限（而非仅显示量程）时为 `1.0` |
 
@@ -327,13 +326,8 @@ DCS/SCADA 侧通过静态装置点表和每周期实时报文/建议报文与 AI
 }
 ```
 
-#### 可选流水线执行语义、版本戳与现场协议边界
+#### 流水线执行语义与现场协议边界
 
-在 HFlash 接线执行语义（`hflash.wiring` / `hflash.work_order`）中，配置了 `in_flight_policy="ordered_pipelined"` 的通道通过 `pipelined_delta_base` 区分两种增量锚定模式，并附带显式执行语义版本戳 `env_version`：
+在 HFlash 接线执行语义（`hflash.wiring` / `hflash.work_order`）中，配置了 `in_flight_policy="ordered_pipelined"` 的通道（显式 `zero_delta_policy="resend_effective"` 除外）采用单一干净的执行规则：只要 `pending_count > 0`，增量锚定在 `last_sent_target`，使连续流水线指令顺接在途目标，消除奇偶通道分裂。`compute_batch_sha256` 统一计算覆盖全部物理与接线字段的单一 `"hflash-batch"` 摘要。
 
-| 模式（`pipelined_delta_base`） | 状态 | `env_version` 版本戳 | 增量锚定与摘要哈希行为 |
-|---|---|---|---|
-| `"effective"` | **默认** | `"hflash-wiring-v1"`（未接线：`"hflash-unwired-v1"`） | 增量锚定在当前生效设定值/指令（`effective_sp` / `drive_cmd`），保持既有打包序列化与摘要逐比特兼容 |
-| `"last_sent_when_pending"` | **可选（Opt-In）** | `"hflash-wiring-v2-pipelined-last-sent"` | 在 `in_flight_policy="ordered_pipelined"` 且 `pending_count > 0` 时，增量锚定在 `last_sent_target`，使连续流水线指令顺接在途目标；`compute_batch_sha256(..., version="auto")` 同步哈希 `pipelined_delta_base_id` 与 `env_version` |
-
-**现场协议边界（`aio.control/v1`）**：`aio.control/v1` **未新增** `mv_wp_dir_*` 或 `pipelined_delta_base` 等现场点表 schema 字段。现场接入继续仅使用 [docs/aio-control-v1.md](aio-control-v1.md) 与 [docs/aio-control-v1.schema.json](aio-control-v1.schema.json) 既有的 `links[].direction`、`links[].connected` 及适配器处理的 `mv.<id>.in_flight_policy`（`single_in_flight` / `ordered_pipelined` / `unconfirmed`）。
+**现场协议边界（`aio.control/v1`）**：`aio.control/v1` **未新增** `mv_wp_dir_*` 等现场点表 schema 字段。现场接入继续仅使用 [docs/aio-control-v1.md](aio-control-v1.md) 与 [docs/aio-control-v1.schema.json](aio-control-v1.schema.json) 既有的 `links[].direction`、`links[].connected` 及适配器处理的 `mv.<id>.in_flight_policy`（`single_in_flight` / `ordered_pipelined` / `unconfirmed`）。

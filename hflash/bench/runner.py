@@ -19,13 +19,7 @@ import torch
 from hflash.bench.loss import WindowScoreAccumulator, multi_window_loss, window_loss
 from hflash.core.step import observe, reset, resume, step
 from hflash.core.types import BIG, HORIZON, L_FAIL, ProcessBatch, SimState
-from hflash.protocol.obs import (
-    DEFAULT_OBS_VERSION,
-    Obs,
-    PublicSpec,
-    get_obs_profile,
-    require_obs_capabilities,
-)
+from hflash.protocol.obs import Obs, PublicSpec
 
 
 @runtime_checkable
@@ -256,8 +250,6 @@ def _run_stay(
     initial_state: Optional[SimState] = None,
     units: Literal["normalized", "physical"] = "normalized",
     unpaired: bool = False,
-    obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
-    require_capabilities: Sequence[str] = (),
     strict_window_horizon: bool = False,
     calm: bool = False,
     cold_start_prev_u: Literal["equilibrium", "current"] = "equilibrium",
@@ -265,7 +257,6 @@ def _run_stay(
     cold_start_quantize: bool = False,
     include_wiring_role: bool = False,
     include_cv_limit_semantics: bool = False,
-    include_wp_dir_prior: bool = False,
     trace_indices: Optional[Sequence[int]] = None,
     audit_diff_tol: float = 1e-3,
     audit_flat_min_k: int = 130,
@@ -297,8 +288,6 @@ def _run_stay(
             )
         _validate_initial_state(batch_list[0], initial_state)
 
-    profile = get_obs_profile(obs_version)
-    require_obs_capabilities(profile, require_capabilities)
     n_steps = int(steps if steps is not None else HORIZON)
     if n_steps < 1:
         raise ValueError(f"steps must be >= 1, got {n_steps}")
@@ -415,10 +404,8 @@ def _run_stay(
                     k,
                     units=units,
                     unpaired=eff_unpaired,
-                    obs_version=profile.version,
                     include_wiring_role=include_wiring_role,
                     include_cv_limit_semantics=include_cv_limit_semantics,
-                    include_wp_dir_prior=include_wp_dir_prior,
                 )
                 if privileged:
                     raw_a = ctl.act(batch, st, k, obs)
@@ -564,16 +551,12 @@ def _run_stay(
         "batch_size": int(n),
         "units": units,
         "unpaired": bool(unpaired or any(bool(b.meta.get("unpaired", False)) for b in batch_list)),
-        "obs_version": profile.version,
-        "obs_capabilities": dict(profile.capabilities),
-        "required_capabilities": list(require_capabilities),
         "cold_start_prev_u": cold_start_prev_u,
         "cold_start_held_sample": cold_start_held_sample,
         "cold_start_quantize": cold_start_quantize,
         "custom_initial_state": bool(initial_state is not None),
         "include_wiring_role": bool(include_wiring_role),
         "include_cv_limit_semantics": bool(include_cv_limit_semantics),
-        "include_wp_dir_prior": bool(include_wp_dir_prior),
         "steps_per_window": int(n_steps),
         "n_windows": len(batch_list),
         "total_steps": int(n_steps * len(batch_list)),
@@ -642,8 +625,6 @@ class PublicRunner:
         *,
         units: Literal["normalized", "physical"] = "normalized",
         unpaired: bool = False,
-        obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
-        require_capabilities: Sequence[str] = (),
         strict_window_horizon: bool = False,
         calm: bool = False,
         cold_start_prev_u: Literal["equilibrium", "current"] = "equilibrium",
@@ -651,7 +632,6 @@ class PublicRunner:
         cold_start_quantize: bool = False,
         include_wiring_role: bool = False,
         include_cv_limit_semantics: bool = False,
-        include_wp_dir_prior: bool = False,
     ) -> None:
         if cold_start_prev_u not in ("equilibrium", "current"):
             raise ValueError(
@@ -667,10 +647,6 @@ class PublicRunner:
             )
         self.units = units
         self.unpaired = bool(unpaired)
-        self.obs_profile = get_obs_profile(obs_version)
-        require_obs_capabilities(self.obs_profile, require_capabilities)
-        self.obs_version: Literal["v1", "v2", "v3"] = self.obs_profile.version
-        self.require_capabilities = tuple(str(c) for c in require_capabilities)
         self.strict_window_horizon = bool(strict_window_horizon)
         self.calm = bool(calm)
         self.cold_start_prev_u: Literal["equilibrium", "current"] = cold_start_prev_u
@@ -678,7 +654,6 @@ class PublicRunner:
         self.cold_start_quantize: bool = cold_start_quantize
         self.include_wiring_role = bool(include_wiring_role)
         self.include_cv_limit_semantics = bool(include_cv_limit_semantics)
-        self.include_wp_dir_prior = bool(include_wp_dir_prior)
 
     def run(
         self,
@@ -722,8 +697,6 @@ class PublicRunner:
             initial_state=initial_state,
             units=self.units,
             unpaired=self.unpaired,
-            obs_version=self.obs_version,
-            require_capabilities=self.require_capabilities,
             strict_window_horizon=self.strict_window_horizon,
             calm=self.calm,
             cold_start_prev_u=self.cold_start_prev_u,
@@ -731,7 +704,6 @@ class PublicRunner:
             cold_start_quantize=self.cold_start_quantize,
             include_wiring_role=self.include_wiring_role,
             include_cv_limit_semantics=self.include_cv_limit_semantics,
-            include_wp_dir_prior=self.include_wp_dir_prior,
             trace_indices=trace_indices,
             audit_diff_tol=audit_diff_tol,
             audit_flat_min_k=audit_flat_min_k,
@@ -749,8 +721,6 @@ class PrivilegedRunner:
         *,
         units: Literal["normalized", "physical"] = "normalized",
         unpaired: bool = False,
-        obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
-        require_capabilities: Sequence[str] = (),
         strict_window_horizon: bool = False,
         calm: bool = False,
         cold_start_prev_u: Literal["equilibrium", "current"] = "equilibrium",
@@ -758,7 +728,6 @@ class PrivilegedRunner:
         cold_start_quantize: bool = False,
         include_wiring_role: bool = False,
         include_cv_limit_semantics: bool = False,
-        include_wp_dir_prior: bool = False,
     ) -> None:
         if cold_start_prev_u not in ("equilibrium", "current"):
             raise ValueError(
@@ -774,10 +743,6 @@ class PrivilegedRunner:
             )
         self.units = units
         self.unpaired = bool(unpaired)
-        self.obs_profile = get_obs_profile(obs_version)
-        require_obs_capabilities(self.obs_profile, require_capabilities)
-        self.obs_version: Literal["v1", "v2", "v3"] = self.obs_profile.version
-        self.require_capabilities = tuple(str(c) for c in require_capabilities)
         self.strict_window_horizon = bool(strict_window_horizon)
         self.calm = bool(calm)
         self.cold_start_prev_u: Literal["equilibrium", "current"] = cold_start_prev_u
@@ -785,7 +750,6 @@ class PrivilegedRunner:
         self.cold_start_quantize: bool = cold_start_quantize
         self.include_wiring_role = bool(include_wiring_role)
         self.include_cv_limit_semantics = bool(include_cv_limit_semantics)
-        self.include_wp_dir_prior = bool(include_wp_dir_prior)
 
     def run(
         self,
@@ -809,8 +773,6 @@ class PrivilegedRunner:
             initial_state=initial_state,
             units=self.units,
             unpaired=self.unpaired,
-            obs_version=self.obs_version,
-            require_capabilities=self.require_capabilities,
             strict_window_horizon=self.strict_window_horizon,
             calm=self.calm,
             cold_start_prev_u=self.cold_start_prev_u,
@@ -818,7 +780,6 @@ class PrivilegedRunner:
             cold_start_quantize=self.cold_start_quantize,
             include_wiring_role=self.include_wiring_role,
             include_cv_limit_semantics=self.include_cv_limit_semantics,
-            include_wp_dir_prior=self.include_wp_dir_prior,
             trace_indices=trace_indices,
             audit_diff_tol=audit_diff_tol,
             audit_flat_min_k=audit_flat_min_k,

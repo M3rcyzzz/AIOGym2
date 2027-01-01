@@ -51,7 +51,6 @@ from hflash.bench import (
     freeze_pack,
     leaderboard_suites,
     per_unit_recovery,
-    read_legacy_h4,
     read_manifest,
     sha256_file,
     smooth_negative_floor,
@@ -1129,13 +1128,7 @@ def test_suites_pack_cache_plugin_replay_and_cli(tmp_path: pathlib.Path):
     ind_b = build_suite_batches("mech-industrial", n_units=2, n_windows=1, seed=506_001)[0]
     assert ind_b.dims[:4] == SUITES["mech-industrial"].dims
 
-    # 2. Legacy H4 read-only compatibility reader
-    h4_path = tmp_path / "legacy_h4.refs.json"
-    h4_path.write_text(json.dumps({"bench": "H4", "exam": "usual", "key": "abc123", "n": 64, "score": {"hold": [[10.0]]}}))
-    h4 = read_legacy_h4(h4_path)
-    assert h4["legacy_version"] == "H4" and h4["compatible_with_h5"] is False and h4["read_only"] is True
-
-    # 3. Pack freeze/thaw + manifest + lazy urllib cache fetch
+    # 2. Pack freeze/thaw + manifest + lazy urllib cache fetch
     b_lin = make_mimo_linear_batch(n=2, nseg=2, seed=909001)
     pack_p = tmp_path / "synth-12x5.npz"
     entry = freeze_pack([b_lin], pack_p, suite_name="synth-12x5")

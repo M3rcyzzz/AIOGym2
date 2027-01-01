@@ -207,7 +207,7 @@ def test_h1_conform_passes_all_7_gates_including_wired_and_preserves_frozen_wire
     dev_refs = load_dev_bench_refs()
     scr_w = dev_refs["modes"]["screen_384"]["suites"]["dev-wired-normal-12x5"]
     b_dev_w = build_dev_diag_batch("dev-wired-normal-12x5", n_scale=0.5, steps=384, device="cpu")
-    assert compute_batch_sha256([b_dev_w], version="v2") == scr_w["batch_sha256"]
+    assert compute_batch_sha256([b_dev_w]) == scr_w["batch_sha256"]
     res_h_dev = PublicRunner(units="physical", calm=False).run([b_dev_w], Hold(), steps=384)
     ref_h_dev = torch.tensor(scr_w["hold_losses"], dtype=torch.float64)
     assert float((res_h_dev.unit_losses.to(torch.float64) - ref_h_dev).abs().max().item()) < 1e-3

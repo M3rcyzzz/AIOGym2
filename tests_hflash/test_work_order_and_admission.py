@@ -44,7 +44,7 @@ from hflash.plants.compositional_mech import build_compositional_batch
 from hflash.plants.mech_builder import build_mech
 from hflash.plants.prior import FAMILIES, build as build_prior
 from hflash.plants.registry import REGISTRY, list_plants
-from hflash.protocol.obs import OBS_KEYS_V3
+from hflash.protocol.obs import OBS_KEYS
 from hflash.wiring import (
     AUTH_EV_LOCAL_MANUAL,
     AUTH_EV_REVOKE,
@@ -967,11 +967,11 @@ def test_repro1_layered_work_order_fingerprints_slew_drift_and_unit_records() ->
 # 8. Reviewer Reproducer 2: Independent Readback (Zero Family Leakage) & Cross-Matrix
 # ---------------------------------------------------------------------------
 def test_repro2_independent_readback_zero_family_leakage_and_cross_matrix(tmp_path: Path) -> None:
-    # A. Backward compatibility: default independent_readback=False emits exact OBS_KEYS_V3 (zero drift!)
+    # A. Default independent_readback=False emits exact canonical OBS_KEYS (36 keys)
     b_leg = build_prior(4, family="standard_v2", seed=1234, dims=(4, 3), quiet=True)
     assert "rb_mode" not in b_leg.c
     obs_leg = observe(b_leg, reset(b_leg, calm=True), 0)
-    assert set(obs_leg.keys()) == set(OBS_KEYS_V3)
+    assert set(obs_leg.keys()) == set(OBS_KEYS)
 
     # B. Exact Reviewer Reproducer 2: independent_readback=True across ALL 14 linear families -> ZERO family leakage!
     assert len(FAMILIES) == 14

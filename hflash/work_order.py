@@ -37,9 +37,6 @@ from hflash.wiring import (
     AUTH_EV_REVOKE,
     DIMENSIONLESS_UNIT,
     IN_FLIGHT_POLICY_TO_ID,
-    PIPELINED_DELTA_BASE_EFFECTIVE,
-    PIPELINED_DELTA_BASE_NAMES,
-    PIPELINED_DELTA_BASE_TO_ID,
     READBACK_MODE_DELAYED,
     READBACK_MODE_NAMES,
     READBACK_MODE_TO_ID,
@@ -52,7 +49,6 @@ from hflash.wiring import (
     DeviceCapability,
     InFlightPolicy,
     InnerLoopImpl,
-    PipelinedDeltaBase,
     PortCapability,
     ReadbackMode,
     ReadbackSpec,
@@ -63,7 +59,6 @@ from hflash.wiring import (
     compile_wiring_recipe,
     init_wiring_state,
     inspect_plant_port_capabilities,
-    wiring_env_version,
 )
 
 WORK_ORDER_SCHEMA: str = "hflash-work-order/1.0"
@@ -277,7 +272,6 @@ class WorkOrderRecipe:
     readback_stale_period_ticks: int = 0
     wp_prior_certification: WritePointCertificationMode = "uncertified"
     wp_prior_certified_prob: float = 0.5
-    pipelined_delta_base: PipelinedDeltaBase = "effective"
     outer_pi_cross_pv_cascade_prob: float = 0.0
 
     def __post_init__(self) -> None:
@@ -351,11 +345,6 @@ class WorkOrderRecipe:
             raise ValueError(
                 f"wp_prior_certified_prob must be in [0, 1], got {self.wp_prior_certified_prob!r}"
             )
-        if self.pipelined_delta_base not in PIPELINED_DELTA_BASE_TO_ID:
-            raise ValueError(
-                f"Invalid pipelined_delta_base={self.pipelined_delta_base!r}; "
-                f"expected one of {PIPELINED_DELTA_BASE_NAMES}"
-            )
         if not math.isfinite(float(self.outer_pi_cross_pv_cascade_prob)) or not (
             0.0 <= float(self.outer_pi_cross_pv_cascade_prob) <= 1.0
         ):
@@ -397,13 +386,10 @@ class WorkOrderRecipe:
             "readback_delay_ticks_choices": [int(d) for d in self.readback_delay_ticks_choices],
             "readback_stale_period_ticks": int(self.readback_stale_period_ticks),
         }
-        # Only stamp non-default opt-in protocol fields so legacy WorkOrderRecipe IDs stay 100% bit-exact!
         if self.wp_prior_certification != "uncertified":
             out["wp_prior_certification"] = str(self.wp_prior_certification)
             if self.wp_prior_certification == "certified_partial":
                 out["wp_prior_certified_prob"] = float(self.wp_prior_certified_prob)
-        if self.pipelined_delta_base != "effective":
-            out["pipelined_delta_base"] = str(self.pipelined_delta_base)
         if float(self.outer_pi_cross_pv_cascade_prob) > 0.0:
             out["outer_pi_cross_pv_cascade_prob"] = float(self.outer_pi_cross_pv_cascade_prob)
         return out
@@ -448,7 +434,6 @@ class WorkOrderRecipe:
             readback_stale_period_ticks=int(d.get("readback_stale_period_ticks", 0)),
             wp_prior_certification=str(d.get("wp_prior_certification", "uncertified")),  # type: ignore[arg-type]
             wp_prior_certified_prob=float(d.get("wp_prior_certified_prob", 0.5)),
-            pipelined_delta_base=str(d.get("pipelined_delta_base", "effective")),  # type: ignore[arg-type]
             outer_pi_cross_pv_cascade_prob=float(d.get("outer_pi_cross_pv_cascade_prob", 0.0)),
         )
 
@@ -854,7 +839,6 @@ def enumerate_valid_wiring_templates_for_unit(
                 write_offset=mv_off,
                 write_scale=mv_sc,
                 zero_delta_policy=recipe.zero_delta_policy,
-                pipelined_delta_base=recipe.pipelined_delta_base,
             )
         else:
             direct_specs[j] = ChannelWiringSpec(
@@ -869,7 +853,6 @@ def enumerate_valid_wiring_templates_for_unit(
                 write_offset=mv_off,
                 write_scale=mv_sc,
                 zero_delta_policy=recipe.zero_delta_policy,
-                pipelined_delta_base=recipe.pipelined_delta_base,
             )
 
         if j in wrap_eligible:
@@ -903,7 +886,6 @@ def enumerate_valid_wiring_templates_for_unit(
                 write_offset=pv_off,
                 write_scale=pv_sc,
                 zero_delta_policy=recipe.zero_delta_policy,
-                pipelined_delta_base=recipe.pipelined_delta_base,
             )
 
     def _build_mode_patterns(mode: str) -> list[tuple[str, tuple[ChannelWiringSpec, ...]]]:
@@ -1315,8 +1297,6 @@ def _digest_unit_fact_field(field_name: str, u: int, ctx: Mapping[str, Any]) -> 
                 "write_scale",
             ):
                 _update_hash_tensor(h, f"w.{wn}", getattr(w, wn)[u])
-            if bool((w.pipelined_delta_base_id[u] != PIPELINED_DELTA_BASE_EFFECTIVE).any().item()):
-                _update_hash_tensor(h, "w.pipelined_delta_base_id", w.pipelined_delta_base_id[u])
         return h.digest()
 
     if field_name == "controller_port_interface":
@@ -1510,8 +1490,6 @@ def _compute_schedule_fingerprint(
             "initial_local_manual",
         ):
             _update_hash_tensor(h, f"wiring.{wn}", getattr(w, wn))
-        if bool((w.pipelined_delta_base_id != PIPELINED_DELTA_BASE_EFFECTIVE).any().item()):
-            _update_hash_tensor(h, "wiring.pipelined_delta_base_id", w.pipelined_delta_base_id)
         if w.auth_schedule is not None:
             for an in ("active", "kind", "k0", "dur"):
                 _update_hash_tensor(h, f"auth_schedule.{an}", getattr(w.auth_schedule, an))
@@ -1601,11 +1579,6 @@ class HflashWorkOrder:
     @property
     def n_units(self) -> int:
         return int(self.batch.n)
-
-    @property
-    def env_version(self) -> str:
-        """Canonical execution-semantics version tag for this work order's batch."""
-        return wiring_env_version(self.batch)
 
     def select_units(self, indices: Union[Sequence[int], torch.Tensor]) -> "HflashWorkOrder":
         """Slice a subset of units preserving every pre-bucketing locked seed, weight, and initial state."""
@@ -2560,7 +2533,6 @@ def compile_work_order(
                 delay_ticks=del_t,
                 in_flight_policy=ifp_v,
                 zero_delta_policy=recipe.zero_delta_policy,
-                pipelined_delta_base=recipe.pipelined_delta_base,
                 kp=kp_j,
                 ti=ti_j,
                 expose_role_to_policy=recipe.expose_role_to_policy,
@@ -2661,7 +2633,6 @@ def clone_paired_work_order(
     period_ticks: Optional[int] = None,
     delay_ticks: Optional[int] = None,
     in_flight_policy: Optional[InFlightPolicy] = None,
-    pipelined_delta_base: Optional[PipelinedDeltaBase] = None,
     wp_prior_certification: Optional[WritePointCertificationMode] = None,
     wp_prior_certified_prob: Optional[float] = None,
     ti_mult: Optional[float] = None,
@@ -2693,9 +2664,6 @@ def clone_paired_work_order(
         if wp_prior_certified_prob is not None
         else float(work_order.recipe.wp_prior_certified_prob)
     )
-    eff_pdb = (
-        pipelined_delta_base if pipelined_delta_base is not None else work_order.recipe.pipelined_delta_base
-    )
     paired_recipe = replace(
         work_order.recipe,
         paired_diagnostic=True,
@@ -2705,7 +2673,6 @@ def clone_paired_work_order(
         readback_mode_weights=None if readback_mode is not None else work_order.recipe.readback_mode_weights,
         wp_prior_certification=eff_cert_mode,
         wp_prior_certified_prob=eff_cert_prob,
-        pipelined_delta_base=eff_pdb,
     )
 
     n = src_batch.n
@@ -2774,9 +2741,6 @@ def clone_paired_work_order(
                     period_ticks=int(period_ticks) if period_ticks is not None else int(src_ch.period_ticks),
                     delay_ticks=int(delay_ticks) if delay_ticks is not None else int(src_ch.delay_ticks),
                     in_flight_policy=in_flight_policy if in_flight_policy is not None else src_ch.in_flight_policy,
-                    pipelined_delta_base=(
-                        pipelined_delta_base if pipelined_delta_base is not None else src_ch.pipelined_delta_base
-                    ),
                     ti=max(1.0, float(ch.ti) * float(ti_mult)) if (ti_mult is not None and ch.role == "outer_pi_sp") else float(ch.ti),
                     kp=float(ch.kp) * float(kp_scale) if (kp_scale is not None and ch.role == "outer_pi_sp") else float(ch.kp),
                 )
@@ -2791,9 +2755,6 @@ def clone_paired_work_order(
                     period_ticks=int(period_ticks) if period_ticks is not None else int(ch.period_ticks),
                     delay_ticks=int(delay_ticks) if delay_ticks is not None else int(ch.delay_ticks),
                     in_flight_policy=in_flight_policy if in_flight_policy is not None else ch.in_flight_policy,
-                    pipelined_delta_base=(
-                        pipelined_delta_base if pipelined_delta_base is not None else ch.pipelined_delta_base
-                    ),
                     ti=max(1.0, float(ch.ti) * float(ti_mult)) if (ti_mult is not None and ch.role == "outer_pi_sp") else float(ch.ti),
                     kp=float(ch.kp) * float(kp_scale) if (kp_scale is not None and ch.role == "outer_pi_sp") else float(ch.kp),
                 )

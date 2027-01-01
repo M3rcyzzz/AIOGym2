@@ -81,7 +81,7 @@ from aio.m4.obs_v2 import OBS_CONTRACT_V2_VERSION, ObsV2State, build_obs_v2_from
 from hflash.bench.runner import _normalize_action
 from hflash.core.step import observe, reset, step
 from hflash.core.types import L_FAIL, ProcessBatch, SimState
-from hflash.protocol.obs import DEFAULT_OBS_VERSION, Obs, PublicSpec
+from hflash.protocol.obs import Obs, PublicSpec
 from hflash.wiring import ROLE_BUILT_IN_SP, ROLE_DIRECT_ACTUATOR, ROLE_OUTER_PI_SP
 
 # Locked imports from Line A (fork_search) & Line B (twohot_critic).
@@ -987,7 +987,6 @@ def eval_student_pure_neural(
     steps: int = DEFAULT_STEPS,
     units: Literal["physical", "normalized"] = "physical",
     unpaired: Optional[bool] = None,
-    obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
     device: Optional[Union[str, torch.device]] = None,
     calm: bool = False,
 ) -> dict[str, Any]:
@@ -1043,7 +1042,7 @@ def eval_student_pure_neural(
 
     with _capture_policy_pre_clip_mu(ctl.policy) as mu_holder:
         for k in range(n_steps):
-            obs = observe(batch, st, k, units=units, unpaired=eff_unpaired, obs_version=obs_version)
+            obs = observe(batch, st, k, units=units, unpaired=eff_unpaired)
             alive_pre = ~stopped_run
 
             mu_holder[0] = None
@@ -1168,7 +1167,6 @@ def eval_search_augmented(
     use_elite_macro: bool = True,
     units: Literal["physical", "normalized"] = "physical",
     unpaired: Optional[bool] = None,
-    obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
     device: Optional[Union[str, torch.device]] = None,
     calm: bool = False,
     seed: int = 202605,
@@ -1282,7 +1280,7 @@ def eval_search_augmented(
     cand_surv_vals: list[float] = []
 
     for k in range(n_steps):
-        obs = observe(batch, st, k, units=units, unpaired=eff_unpaired, obs_version=obs_version)
+        obs = observe(batch, st, k, units=units, unpaired=eff_unpaired)
         alive_pre = ~stopped_run
         any_alive = bool(alive_pre.any().item())
 
@@ -1295,7 +1293,7 @@ def eval_search_augmented(
             device=ctl_dev,
         )
         if units == "physical":
-            obs_norm = observe(batch, st, k, units="normalized", unpaired=eff_unpaired, obs_version=obs_version)
+            obs_norm = observe(batch, st, k, units="normalized", unpaired=eff_unpaired)
             _, next_obs_state_norm = build_obs_v2_from_public_obs(
                 obs_norm,
                 mv_req=prev_req,

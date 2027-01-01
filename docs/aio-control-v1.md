@@ -32,7 +32,7 @@
 | MV authority | `<id>.mode`, `<id>.write_allowed` | `hist/snap[:, C:, 8]` (masked from loss when 0) | `Obs['mv_mask']`; wired `mv_write_auth`, `mv_write_window_open` | `write_allowed=false` -> `status="unavailable"` with reason | `handled_by_adapter` |
 | Directional travel & grid | `limits`, `max_step` (sym or `{down,up}`), `max_rate`, `resolution` | Nominal `step` clamp | `mv_lo`, `mv_hi`, `mv_slew`, `mv_slew_nom` | `elapsed = min(dt_real, period_s)`, directional min, furthest legal grid point in direction | `handled_by_adapter` |
 | Causal clocks | `sampled_at <= available_at <= as_of`, `sequence`, `max_age_s`, `ttl_s` | `hist/snap[:, :, 2] = age_s` | `cv_age * dt`, `cv_known` | Late lab points never backfill past decisions; `valid_until` bounded by earliest expiry | `handled_by_adapter` |
-| Process links | `links[{from, to, direction, connected, delay_s, response, known_at}]` (`direction` = effective closed-loop write-point → primary CV sign) | `prior (C, M, 3)` (causal `known_at <= as_of`) | Default: `pairing`, `gain_sign` (`0.0` when uncertified/ambiguous); opt-in (`include_wp_dir_prior=True`): `mv_wp_dir_known`, `mv_wp_dir_provenance` (wired: `mv_write_point_prior_known`) | M.4 uses `direction`/`connected`; `delay_s`/`gain`/`response` declared `ignored_optional` | `used_by_policy` / `ignored_optional` |
+| Process links | `links[{from, to, direction, connected, delay_s, response, known_at}]` (`direction` = effective closed-loop write-point → primary CV sign) | `prior (C, M, 3)` (causal `known_at <= as_of`) | Canonical `Obs`: `pairing`, `gain_sign` (`0.0` when uncertified/ambiguous), `mv_wp_dir_known`, `mv_wp_dir_provenance` (wired: `mv_write_point_prior_known`) | M.4 uses `direction`/`connected`; `delay_s`/`gain`/`response` declared `ignored_optional` | `used_by_policy` / `ignored_optional` |
 | Commercial pricing / work orders | Not part of `aio.control/v1` | Strictly excluded (Constitution §2.1) | Not present | **Rejected explicitly** with field name | `unsupported_critical` |
 
 ---
@@ -133,23 +133,22 @@ No new fields are added to the `aio.control/v1` site point table (`aio/m4/contro
 - Both `aio.control/v1` `links[].direction` and HFlash `Obs['gain_sign']` represent the **effective closed-loop steady-state direction from the actual write-point (`u_j` or `sp_j`) to the primary CV** — strictly distinct from bare-actuator open-loop direction and inner-loop PID direct/reverse acting sign (`sign(kp)`).
 - Coupled multi-inner-loop cascades can invert the effective sign relative to the single-loop sign product; any uncertified, singular/ill-conditioned, non-monotone (gain-reversing), or ambiguous channel remains `unknown` (`0.0`).
 
-### 5.2 Default vs. Opt-In HFlash `Obs` Disclosure Fields
-- **Default (`include_wp_dir_prior=False`, `include_wiring_role=False`, `include_cv_limit_semantics=False`)**: locked `OBS_KEYS` (`v1`, 26 keys), `OBS_KEYS_V2` (`v2`, 28 keys), and `OBS_KEYS_V3` (`v3`, 34 keys) remain unchanged (`gain_sign`, `pairing`, `mv_mask`, etc.); uncertified `outer_pi_sp`, `unknown`, or undisclosed channels publish `gain_sign = 0.0`.
-- **Opt-In (`include_wp_dir_prior=True`; default `True` on `observe_wired` and `evaluate_with_delegation`)**:
+### 5.2 Canonical HFlash `Obs` Disclosure Fields
+- **Canonical 36-key `OBS_KEYS` (always emitted by `observe()`, `observe_wired()`, runners, and envs)**: includes CV/MV values, bounds, bound-active flags, achieved-feedback & limit-conflict slots, `pairing`, `gain_sign` (`0.0` on uncertified `outer_pi_sp`, `unknown`, or undisclosed channels), plus first-class write-point direction disclosure:
   - `mv_wp_dir_known`: `(B, M)` float (`1.0` / `0.0`), `1.0` iff active, not `unpaired`, write-point prior verified, and `abs(gain_sign) > 0.5`.
   - `mv_wp_dir_provenance`: `(B, M)` `int64` using `PRIOR_PROV_*` IDs: `0` (`PRIOR_PROV_BARE_ACTUATOR`), `1` (`PRIOR_PROV_PLANT_NATIVE_SP`), `2` (`PRIOR_PROV_OUTER_PI_UNVERIFIED`), `3` (`PRIOR_PROV_OUTER_PI_CERTIFIED`), `4` (`PRIOR_PROV_UNKNOWN`), `5` (`PRIOR_PROV_CERTIFIED_ROLE_HIDDEN`). When `expose_role_to_policy=False`, hidden roles are strictly masked to `PRIOR_PROV_CERTIFIED_ROLE_HIDDEN=5` (known) or `PRIOR_PROV_UNKNOWN=4` (unknown).
-- **Other opt-in flags**: `include_wiring_role=True` adds `wiring_role_id` (masked to `ROLE_UNKNOWN` when `expose_role_to_policy=False` or unwired); `include_cv_limit_semantics=True` adds `cv_lo_is_process_limit` and `cv_hi_is_process_limit`.
+- **Optional diagnostic flags**: `include_wiring_role=True` adds `wiring_role_id` (masked to `ROLE_UNKNOWN` when `expose_role_to_policy=False` or unwired); `include_cv_limit_semantics=True` adds `cv_lo_is_process_limit` and `cv_hi_is_process_limit`.
 
 ### 5.3 Single-Channel Delegation & Honest Hold Semantics (`hflash.bench.delegation`)
 - When delegated with `incumbent=None` (`du = 0`), `outer_pi_sp` / `built_in_sp` hold keeps the setpoint fixed while the existing inner PI / plant-native loop continues regulating, whereas `direct_actuator` (or unwired) hold is strictly termed **"hold write-point (`du = 0`)"** (holding valve/actuator position constant — not an incumbent PID).
 - Canonical whole-plant coverage telemetry (`RolloutResult.delegation_audit`): `takeover_mv_coverage_pct`, `issuable_opportunity_coverage_pct` (denominator: `active & mv_write_auth & mv_issue_eligible`), `takeover_unit_full_pct`, `takeover_unit_partial_pct`, `takeover_unit_zero_pct`, `whole_plant_cost`, plus role-aware breakdown keys (`delegated_hold_wp_mv_pct`, `delegated_inner_reg_hold_mv_pct`, `delegated_direct_hold_wp_mv_pct`, `delegated_role_hidden_hold_wp_mv_pct`).
 
-### 5.4 Opt-In Wired Execution Semantics & Version Stamping (`pipelined_delta_base`)
-- **Default**: `pipelined_delta_base="effective"` (`env_version="hflash-wiring-v1"`; unwired `"hflash-unwired-v1"`), preserving bit-exact legacy pack serialization and digests.
-- **Opt-In**: `pipelined_delta_base="last_sent_when_pending"` anchors delta moves on `last_sent_target` when `in_flight_policy="ordered_pipelined"` and `pending_count > 0`, stamping `env_version="hflash-wiring-v2-pipelined-last-sent"` and hashing both `pipelined_delta_base_id` and `env_version` in `compute_batch_sha256(..., version="auto")`.
+### 5.4 Unified Pipelined Execution Semantics & Single Complete Digest
+- Under `in_flight_policy="ordered_pipelined"` (outside explicit `zero_delta_policy="resend_effective"`), delta moves ALWAYS anchor on `last_sent_target` whenever `pending_count > 0`, eliminating even/odd lane-split ping-pong with zero version forks.
+- `compute_batch_sha256` computes ONE single complete `"hflash-batch"` digest covering all physics and compiled wiring fields.
 
 ---
 
 ## 6. Changelog & Migration
 - **v1.0.0 (2026-12-21, Issue #554)**: Initial `aio.control/v1` specification, JSON Schema, four-way mapping table, capability manifest, `ControlV1Session`, and `legacy_m4_action_to_v1_move` compatibility adapter. Preserves existing `release/huggingface/modeling_aio.py` and `aio/m4/handoff.py` entrypoints.
-- **v1.0.1 (Doc Sync)**: Synchronized four-way mapping table (`m4-control-v1-adapter/1.4.0`, actual HFlash `Obs` keys) and aligned documentation for write-point → primary CV direction semantics, opt-in HFlash `Obs` disclosure fields, single-channel delegation hold/coverage semantics, and opt-in `pipelined_delta_base` version stamping (no `aio.control/v1` schema changes).
+- **v1.0.1 (Doc Sync)**: Synchronized four-way mapping table (`m4-control-v1-adapter/1.4.0`, actual HFlash `Obs` keys) and aligned documentation for write-point → primary CV direction semantics, first-class canonical HFlash `Obs` disclosure fields (`mv_wp_dir_known`, `mv_wp_dir_provenance`), single-channel delegation hold/coverage semantics, unified `ordered_pipelined` `last_sent_target` anchoring, and single complete `"hflash-batch"` digest (no `aio.control/v1` schema changes).

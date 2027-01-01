@@ -12,16 +12,13 @@ __version__ = "0.1.0"
 
 # Protocol types have zero PyTorch dependency and are always available eagerly.
 from hflash.protocol import (
-    DEFAULT_OBS_VERSION,
+    OBS_CV_1D_KEYS,
+    OBS_INT_KEYS,
     OBS_KEYS,
-    OBS_KEYS_V2,
-    OBS_KEYS_V3,
-    OBS_PROFILES,
+    OBS_MV_1D_KEYS,
     Obs,
-    ObsProfile,
     PublicSpec,
-    get_obs_profile,
-    require_obs_capabilities,
+    obs_flat_dim,
     resolve_obs_wp_dir_known,
 )
 
@@ -111,16 +108,12 @@ if TYPE_CHECKING:
     )
     from hflash.envs import make, make_vec
     from hflash.wiring import (
-        WIRING_ENV_VERSION_UNWIRED,
-        WIRING_ENV_VERSION_V1,
-        WIRING_ENV_VERSION_V2_PIPELINED_LAST_SENT,
         WritePointPrior,
         build_non_self_cascade_wiring,
         certify_channel_write_point_prior,
         certify_write_point_prior,
         derive_write_point_prior,
         inspect_batch_write_point_priors,
-        wiring_env_version,
     )
     from hflash.plants import (
         FAMILIES,
@@ -233,16 +226,12 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "freeze_pack": ("hflash.bench", "freeze_pack"),
     "thaw_pack": ("hflash.bench", "thaw_pack"),
     # Wiring write-point prior certification & execution semantics
-    "WIRING_ENV_VERSION_UNWIRED": ("hflash.wiring", "WIRING_ENV_VERSION_UNWIRED"),
-    "WIRING_ENV_VERSION_V1": ("hflash.wiring", "WIRING_ENV_VERSION_V1"),
-    "WIRING_ENV_VERSION_V2_PIPELINED_LAST_SENT": ("hflash.wiring", "WIRING_ENV_VERSION_V2_PIPELINED_LAST_SENT"),
     "WritePointPrior": ("hflash.wiring", "WritePointPrior"),
     "build_non_self_cascade_wiring": ("hflash.wiring", "build_non_self_cascade_wiring"),
     "certify_channel_write_point_prior": ("hflash.wiring", "certify_channel_write_point_prior"),
     "certify_write_point_prior": ("hflash.wiring", "certify_write_point_prior"),
     "derive_write_point_prior": ("hflash.wiring", "derive_write_point_prior"),
     "inspect_batch_write_point_priors": ("hflash.wiring", "inspect_batch_write_point_priors"),
-    "wiring_env_version": ("hflash.wiring", "wiring_env_version"),
 }
 
 __all__ = [
@@ -250,7 +239,6 @@ __all__ = [
     "AdaptiveMPC",
     "ChannelDelegationController",
     "CompiledTask",
-    "DEFAULT_OBS_VERSION",
     "ExactLinearNow",
     "FAMILIES",
     "FAMILY_MAP_VERSION",
@@ -259,12 +247,11 @@ __all__ = [
     "Hold",
     "LEGACY_FAMILY_ID_MAP",
     "MIXTURES",
+    "OBS_CV_1D_KEYS",
+    "OBS_INT_KEYS",
     "OBS_KEYS",
-    "OBS_KEYS_V2",
-    "OBS_KEYS_V3",
-    "OBS_PROFILES",
+    "OBS_MV_1D_KEYS",
     "Obs",
-    "ObsProfile",
     "OracleNMPC",
     "PhysicsState",
     "PrivilegedRunner",
@@ -286,9 +273,6 @@ __all__ = [
     "TaskSpec",
     "TeacherSidecar",
     "WARM_HISTORY_REGIMES",
-    "WIRING_ENV_VERSION_UNWIRED",
-    "WIRING_ENV_VERSION_V1",
-    "WIRING_ENV_VERSION_V2_PIPELINED_LAST_SENT",
     "WarmHistoryCausalAudit",
     "WarmHistoryConfig",
     "WarmHistoryGenerator",
@@ -325,7 +309,6 @@ __all__ = [
     "format_progress_headline",
     "freeze_mech",
     "freeze_pack",
-    "get_obs_profile",
     "get_plant",
     "get_suite",
     "inspect_batch_write_point_priors",
@@ -336,11 +319,11 @@ __all__ = [
     "make",
     "make_vec",
     "next_window",
+    "obs_flat_dim",
     "observe",
     "per_unit_log_progress",
     "physics_state",
     "remap_progress_ledger_origins",
-    "require_obs_capabilities",
     "reset",
     "resolve_obs_wp_dir_known",
     "resolve_recipe_fields",
@@ -354,7 +337,6 @@ __all__ = [
     "summarize_faults",
     "thaw_mech",
     "thaw_pack",
-    "wiring_env_version",
 ]
 
 

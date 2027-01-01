@@ -378,7 +378,7 @@ def make_long_delay_pid_handover_batch(
                 dimensionless normalized slew fraction in `[-1, 1]`, aligned 1-to-1 with
                 `obs["mv_pos"]`, `obs["mv_slew_nom"]`, `obs["mv_lo"]`, and `obs["mv_hi"]`.
               - `loss` `(B, T_pre)`: per-unit scalar Huber control loss (slot-order invariant).
-              - `obs`: dict of stacked `(B, T_pre, ...)` public `Obs` tensors (`OBS_KEYS_V3`) in
+              - `obs`: dict of stacked `(B, T_pre, ...)` public `Obs` tensors (`OBS_KEYS`) in
                 public CV/MV slot order (`row_perm` / `mv_perm` applied when `permute_slots=True`)
                 and normalized observation units (`units="normalized"`).
               - `incumbent_regime`: tuple of length `B` naming each unit's incumbent PI/PID regime.

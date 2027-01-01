@@ -36,8 +36,7 @@ from aio.m4.dev_diag_720 import (
 from hflash.control.baselines import StaticMPC
 from hflash.control.dmc import effective_unit_horizons
 from hflash.control.oracle import (
-    BATCH_DIGEST_V2,
-    BATCH_DIGEST_V3,
+    BATCH_DIGEST,
     compute_batch_sha256,
 )
 from hflash.core.step import observe, reset
@@ -359,9 +358,9 @@ def test_build_dev_bench_refs_stamps_wiring_complete_digest_and_per_unit_mpc() -
     b_unwired = build_dev_diag_batch("dev-linear-12x5", n_scale=0.5, steps=384, device="cpu").select_units([0, 1])
     b_wired = build_dev_diag_batch("dev-wired-normal-12x5", n_scale=1.0, steps=720, device="cpu").select_units([11, 6])
 
-    for sname, batch, exp_digest in (
-        ("dev-linear-12x5", b_unwired, BATCH_DIGEST_V2),
-        ("dev-wired-normal-12x5", b_wired, BATCH_DIGEST_V3),
+    for sname, batch in (
+        ("dev-linear-12x5", b_unwired),
+        ("dev-wired-normal-12x5", b_wired),
     ):
         ckey = f"test_w6_{sname}"
         ref_builder._SHARED_CTX[ckey] = dict(batch=batch, unpaired=False)
@@ -377,8 +376,8 @@ def test_build_dev_bench_refs_stamps_wiring_complete_digest_and_per_unit_mpc() -
                 cands=["hold", "static_mpc"],
                 results=results,
             )
-            assert entry["batch_digest"] == exp_digest
-            assert entry["batch_sha256"] == compute_batch_sha256([batch], version="auto")
+            assert entry["batch_digest"] == BATCH_DIGEST
+            assert entry["batch_sha256"] == compute_batch_sha256([batch])
             assert entry["static_mpc_horizon_mode"] == "per_unit"
             assert entry["static_mpc_batch_mode"] == "per_unit_select"
             assert entry["static_mpc_horizon"] == effective_unit_horizons(batch, 60)

@@ -55,7 +55,7 @@ AIO 以纯**工程量单位**（`°C`、`MPa`、`t/h`、`m³/h`、`%`、`rpm`）
 | **输出** | **联合 MV 调整建议** | 受限步长 `Δu_j ∈ [-Δu_{j,max}, +Δu_{j,max}]` 与目标建议值，严格锚定在上一次 **DCS 实际接受值**上：$u_{j,t}^{\text{suggest}} = \operatorname{clip}(u_{j,t-1}^{\text{accepted}} + \Delta u_j,\; u_{j,\text{lo}},\; u_{j,\text{hi}})$ |
 | **输出** | **失效安全拒绝 / 保持（`Δu = 0`）** | 前次指令未获 DCS 确认（`in-flight unconfirmed`）、控制权撤销或就地/手动、关键 CV 过期或坏点、写窗关闭或执行机构硬阻塞、输入非有限或畸形时强制归零拒绝写入；串级 PID 设定值（`pid_sp`）保持设定值时内环继续调节，直控阀门/执行机构（`direct`）严格为**保持写点不变（`Δu = 0`）**（非在位 PID 调节） |
 
-默认与可选（opt-in）字段约定：仿真公开观测默认保持锁定 `v1`/`v2`/`v3` 字段不变（`include_wp_dir_prior=False`），流水线增量默认锚定在当前生效值（`pipelined_delta_base="effective"`，`env_version="hflash-wiring-v1"`）；可选写点方向披露（`mv_wp_dir_known`、`mv_wp_dir_provenance`）、单通道委托覆盖率（`takeover_mv_coverage_pct`、`issuable_opportunity_coverage_pct`、`whole_plant_cost`）及可选 `pipelined_delta_base="last_sent_when_pending"`（`env_version="hflash-wiring-v2-pipelined-last-sent"`）详见下方完整规范（`aio.control/v1` 现场点表未新增 schema 字段）。
+仿真契约：HFlash 统一采用单一规范公开观测结构（`OBS_KEYS`，默认原生包含写点方向披露 `mv_wp_dir_known` 与 `mv_wp_dir_provenance`）、单一干净的 `ordered_pipelined` 执行语义（在途待确认时增量锚定在 `last_sent_target`）、单一完整的 `compute_batch_sha256` 摘要，以及单通道委托覆盖率统计（`takeover_mv_coverage_pct`、`issuable_opportunity_coverage_pct`、`whole_plant_cost`），详见下方完整规范（`aio.control/v1` 现场点表未新增 schema 字段）。
 
 完整规范文档：
 - 工业工程输入输出规范：[docs/io-spec.zh-CN.md](docs/io-spec.zh-CN.md) · [English](docs/io-spec.md)

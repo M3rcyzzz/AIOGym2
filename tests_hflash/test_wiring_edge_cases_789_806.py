@@ -167,7 +167,7 @@ def test_issue_794_stale_epoch_rejection_after_regrant_does_not_lock_new_window(
         k4_eligible = -1
 
         for k in range(720):
-            o = observe(b, s, k, obs_version="v3", units="physical")
+            o = observe(b, s, k, units="physical")
             e = o["mv_issue_eligible"]
             if k == 4:
                 k4_confirmed = int(o["mv_confirmed"].item())
@@ -218,21 +218,22 @@ def test_issue_794_current_epoch_expiry_still_clears_confirmed() -> None:
     st, _ = step(b, st, torch.zeros_like(st.u), 2, calm=True)
     assert st.wiring_state is not None
     assert int(st.wiring_state.last_settled_status.item()) == SETTLE_EXPIRED
-    o3 = observe(b, st, 3, obs_version="v3", units="physical")
+    o3 = observe(b, st, 3, units="physical")
     assert float(o3["mv_confirmed"].item()) == 0.0
     assert float(o3["mv_issue_eligible"].item()) == 0.0
 
 
 # ---------------------------------------------------------------------------
 # Issue #797: mv_write_point_slew is per-request step cap relative to issue base;
-# ordered_pipelined + no_send + delay>=1 consecutive settlements <= 2*slew while
-# per-request delta <= 1*slew and lower-layer mv_pos ALWAYS <= 1*mv_slew
+# unified ordered_pipelined anchors on last_sent_target when pending so EVERY
+# consecutive settlement obeys <= 1*slew (no 2x even/odd lane split!) and
+# lower-layer mv_pos ALWAYS <= 1*mv_slew
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize(
     "policy,zdp,delay,expected_peak_ratio",
     [
-        ("ordered_pipelined", "no_send", 1, 1.50),
-        ("ordered_pipelined", "no_send", 3, 1.50),
+        ("ordered_pipelined", "no_send", 1, 0.75),
+        ("ordered_pipelined", "no_send", 3, 0.75),
         ("ordered_pipelined", "no_send", 0, 0.75),
         ("single_in_flight", "no_send", 1, 0.75),
         ("ordered_pipelined", "hold_last_sent", 1, 0.75),
@@ -266,7 +267,7 @@ def test_issue_797_per_request_slew_and_pipelined_settlement_contract(
     max_mv_ratio = 0.0
     actions = (0.75, -0.75) + (0.0,) * (delay + 2)
     for k, v in enumerate(actions):
-        o = observe(b, s, k, units=units, obs_version="v3", include_wiring_role=True)
+        o = observe(b, s, k, units=units, include_wiring_role=True)
         wp_slew = float(o["mv_write_point_slew"][0, 3].item())
         mv_slew = float(o["mv_slew"][0, 3].item())
         dw = abs(float(o["mv_write_point_pos"][0, 3].item()) - float(o["mv_write_point_prev_pos"][0, 3].item()))
@@ -315,7 +316,7 @@ def test_issue_798_direct_write_point_clips_to_public_lo_hi_bounds() -> None:
     state = reset(batch, cold_start_prev_u="current", cold_start_held_sample="observed")
     j_hi = -1
     for k in range(4):
-        o = observe(batch, state, k, units="physical", obs_version="v3", include_wiring_role=True)
+        o = observe(batch, state, k, units="physical", include_wiring_role=True)
         x, d, hi = o["mv_write_point_pos"], o["mv_write_point_slew_nom"], o["mv_write_point_hi"]
         ok = (o["mv_issue_eligible"] > 0.5) & (o["mv_lim_conflict"] < 0.5)
         if k == 0:
@@ -328,7 +329,7 @@ def test_issue_798_direct_write_point_clips_to_public_lo_hi_bounds() -> None:
             a = torch.zeros_like(x)
             a[0, j_hi] = 1.0
             state, _ = step(batch, state, a, k)
-    o3 = observe(batch, state, 3, units="physical", obs_version="v3")
+    o3 = observe(batch, state, 3, units="physical")
     assert float(o3["mv_write_point_pos"][0, j_hi].item()) == pytest.approx(0.95, abs=1e-6)
     assert float(o3["mv_pos"][0, j_hi].item()) == pytest.approx(0.95, abs=1e-6)
     assert state.wiring_state is not None
@@ -338,14 +339,14 @@ def test_issue_798_direct_write_point_clips_to_public_lo_hi_bounds() -> None:
     # Symmetric lower bound clipping (-1.0 repeated -> stops at mv_write_point_lo=0.05)
     state_lo = reset(batch, cold_start_prev_u="current", cold_start_held_sample="observed")
     for k in range(10):
-        o = observe(batch, state_lo, k, units="physical", obs_version="v3")
+        o = observe(batch, state_lo, k, units="physical")
         x, lo = o["mv_write_point_pos"], o["mv_write_point_lo"]
         assert float(x[0, j_hi].item()) >= float(lo[0, j_hi].item()) - 1e-6
         assert float(x[0, j_hi].item()) == pytest.approx(float(o["mv_pos"][0, j_hi].item()), abs=1e-6)
         a = torch.zeros_like(x)
         a[0, j_hi] = -1.0
         state_lo, _ = step(batch, state_lo, a, k)
-    o_end = observe(batch, state_lo, 10, units="physical", obs_version="v3")
+    o_end = observe(batch, state_lo, 10, units="physical")
     assert float(o_end["mv_write_point_pos"][0, j_hi].item()) == pytest.approx(0.05, abs=1e-6)
     assert float(o_end["mv_pos"][0, j_hi].item()) == pytest.approx(0.05, abs=1e-6)
 
@@ -400,18 +401,18 @@ def test_issue_799_request_id_validation_and_zero_queue_occupation() -> None:
 
     def _run_with_rid(rid):
         s = reset(b, cold_start_prev_u="current", cold_start_held_sample="observed")
-        o0 = observe(b, s, 0, units="physical", obs_version="v3", include_wiring_role=True)
+        o0 = observe(b, s, 0, units="physical", include_wiring_role=True)
         x, d = o0["mv_write_point_pos"], o0["mv_write_point_slew_nom"]
         mask = torch.zeros_like(x, dtype=torch.bool)
         mask[0, j] = True
         assert o0["mv_issue_eligible"][0, j] > 0.5
         cmd = x + 0.8 * d
         s, _ = step(b, s, cmd, 0, command_mode="absolute", command_mask=mask, request_id=rid)
-        pending = float(observe(b, s, 1, units="physical", obs_version="v3")["mv_pending_count"][0, j].item())
+        pending = float(observe(b, s, 1, units="physical")["mv_pending_count"][0, j].item())
         sent_cnt = int(s.wiring_state.packets_sent_count.sum().item())
         for k in (1, 2, 3):
             s, _ = step(b, s, torch.zeros_like(x), k, command_mode="absolute", command_mask=torch.zeros_like(mask))
-        o4 = observe(b, s, 4, units="physical", obs_version="v3")
+        o4 = observe(b, s, 4, units="physical")
         delta_steps = float(((o4["mv_write_point_pos"] - x) / d)[0, j].item())
         return pending, sent_cnt, delta_steps, s.wiring_state
 
@@ -523,7 +524,7 @@ def test_issue_806_tiny_write_scale_invariance_and_compile_time_range_guard(
                 if mode == "delta" and wire != plant_dtype:
                     continue
                 st = reset(batch, cold_start_prev_u="current", cold_start_held_sample="observed")
-                o = observe(batch, st, 0, units="physical", obs_version="v3")
+                o = observe(batch, st, 0, units="physical")
                 x, d, lo, hi = (o["mv_write_point_" + key] for key in ("pos", "slew_nom", "lo", "hi"))
                 cmd = (x + d / 4).to(wire)
                 u = cmd.double()
@@ -538,11 +539,11 @@ def test_issue_806_tiny_write_scale_invariance_and_compile_time_range_guard(
                 j = int(torch.where(valid[0])[0][0])
                 mask = torch.zeros_like(valid)
                 mask[0, j] = True
-                norm0 = observe(batch, st, 0, units="normalized", obs_version="v3")
+                norm0 = observe(batch, st, 0, units="normalized")
                 action = cmd if mode == "absolute" else torch.full_like(cmd, 0.25)
                 nxt, _ = step(batch, st, action, 0, command_mode=mode, command_mask=mask)
-                after = observe(batch, nxt, 1, units="physical", obs_version="v3")
-                norm1 = observe(batch, nxt, 1, units="normalized", obs_version="v3")
+                after = observe(batch, nxt, 1, units="physical")
+                norm1 = observe(batch, nxt, 1, units="normalized")
 
                 moved = float(((after["mv_write_point_pos"] - x) / d)[0, j].item())
                 ratio = float((after["mv_write_point_pos"].double() / u)[0, j].item())

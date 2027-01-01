@@ -3,8 +3,7 @@
 Separates five orthogonal responsibilities without introducing new engines, languages, or `aio` dependencies:
   - Plant    : equations / procedural generator, physical ports, capabilities
   - Scenario : exogenous events (disturbances, faults, supply/inner-loop caps)
-  - Task     : observation contract (`obs_version`, `require_capabilities`), visibility switches,
-               slot permutation, blinding, pairing, horizon, multi-window count
+  - Task     : visibility switches, slot permutation, blinding, pairing, horizon, multi-window count
   - Suite    : declarative recipe (`SuiteRecipe`, diagnostic by default: `counts_in_overall=False`)
   - Catalog  : live read-only snapshot (`catalog_snapshot()`) consumed by Bench, Studio, docs, and training
 """
@@ -28,7 +27,7 @@ from hflash.core.types import (
 from hflash.engine.solver import Plant
 from hflash.plants import mech_builder as MB
 from hflash.plants import prior as PR
-from hflash.protocol.obs import DEFAULT_OBS_VERSION, OBS_PROFILES, get_obs_profile, require_obs_capabilities
+from hflash.protocol.obs import OBS_KEYS
 from hflash.wiring import (
     ChannelWiringSpec,
     CompiledWiring,
@@ -80,8 +79,6 @@ class ScenarioSpec:
 class TaskSpec:
     """Controller-facing task & observability contract (must never silently change underlying physics)."""
 
-    obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION
-    require_capabilities: tuple[str, ...] = ()
     expose_supply_cap: bool = False
     narrow_supply_lim: bool = False
     permute_slots: bool = True
@@ -365,8 +362,6 @@ SCENARIO_FIELD_ROUTING: dict[str, dict[str, Any]] = {
 }
 
 TASK_FIELD_ROUTING: dict[str, dict[str, Any]] = {
-    "obs_version": {"disposition": "task_permission", "supported_kinds": ("prior", "mech"), "default": DEFAULT_OBS_VERSION},
-    "require_capabilities": {"disposition": "task_permission", "supported_kinds": ("prior", "mech"), "default": ()},
     "expose_supply_cap": {"disposition": "task_permission", "supported_kinds": ("prior", "mech"), "default": False},
     "narrow_supply_lim": {"disposition": "task_permission", "supported_kinds": ("prior", "mech"), "default": False},
     "permute_slots": {"disposition": "task_permission", "supported_kinds": ("prior", "mech"), "default": True},
@@ -620,12 +615,6 @@ def compile_batch(
             f"got horizon={recipe.task.horizon} (#527)."
         )
 
-    profile = get_obs_profile(recipe.task.obs_version)
-    req_caps = list(recipe.task.require_capabilities)
-    if recipe.task.expose_supply_cap and "mv_feedback" not in req_caps:
-        req_caps.append("mv_feedback")
-    require_obs_capabilities(profile, req_caps)
-
     # Single pre-branch declarative routing & validation pass (#538):
     # rejects non-default backend-unsupported fields (e.g. actuator_fault_prob/valve_cfg on 'prior').
     field_dispositions = resolve_recipe_fields(recipe)
@@ -741,7 +730,7 @@ def compile_batch(
             for b in batches
         ]
 
-    batches, per_window_mech, _ = _bind_task_to_batches(
+    batches, per_window_mech = _bind_task_to_batches(
         batches,
         recipe.task,
         override_cap_visibility=(
@@ -796,9 +785,6 @@ def compile_batch(
             "logical_dims": logical_dims,
             "storage_dims": list(storage_dims),
             "dims_padded": logical_dims != list(storage_dims),
-            "obs_version": profile.version,
-            "obs_capabilities": dict(profile.capabilities),
-            "required_capabilities": list(req_caps),
             "n_windows": len(batches),
         },
         "realized": {
@@ -824,13 +810,9 @@ def compile_batch(
 
 
 _TASK_CONTRACT_SCHEMA: str = "hflash-task-contract/1.0"
-_TASK_OVERRIDE_FIELDS: frozenset[str] = frozenset(
-    {"units", "unpaired", "obs_version", "require_capabilities", "horizon", "steps"}
-)
+_TASK_OVERRIDE_FIELDS: frozenset[str] = frozenset({"units", "unpaired", "horizon", "steps"})
 BUILD_ONLY_TASK_FIELDS: tuple[str, ...] = ("permute_slots", "n_windows", "nseg")
 EXPERIMENT_MUTABLE_TASK_FIELDS: tuple[str, ...] = (
-    "obs_version",
-    "require_capabilities",
     "expose_supply_cap",
     "narrow_supply_lim",
     "blind",
@@ -846,14 +828,13 @@ def _bind_task_to_batches(
     *,
     prev_task: Optional[TaskSpec] = None,
     override_cap_visibility: bool = True,
-) -> tuple[list[ProcessBatch], list[dict[str, Any]], list[str]]:
+) -> tuple[list[ProcessBatch], list[dict[str, Any]]]:
     """Shared non-mutating task binding used by BOTH `compile_batch()` and `with_experiment_task()` (#534).
 
     Enforces:
       - Build-only fields (`permute_slots`, `n_windows`, `nseg`) cannot be changed retroactively on
         already-materialized batches (raises `ValueError`).
       - Multi-window horizon guard (`len(batches) > 1 -> task.horizon == HORIZON`).
-      - `ObsProfile` capability validation upfront.
       - Non-destructive cloning of every batch updating `blind`, `meta['unpaired']`, and `CapSpec`
         (`expose_obs`, `narrow_lim`) without mutating parent batches or fabricating absent `CapSpec`.
       - Live recomputation of per-window `mechanism_summary` after binding.
@@ -877,12 +858,6 @@ def _bind_task_to_batches(
                 f"{bad_build} (supported mutable fields: {EXPERIMENT_MUTABLE_TASK_FIELDS}); "
                 "recompile via compile_task(replace(recipe, task=...)) instead (#534)."
             )
-
-    profile = get_obs_profile(task.obs_version)
-    req_caps = list(task.require_capabilities)
-    if task.expose_supply_cap and "mv_feedback" not in req_caps:
-        req_caps.append("mv_feedback")
-    require_obs_capabilities(profile, req_caps)
 
     bound: list[ProcessBatch] = []
     for b in batches:
@@ -925,10 +900,8 @@ def _bind_task_to_batches(
     per_window_mech = [PR._build_mechanism_summary(b, b.dims[:4], horizon=task.horizon) for b in bound]
     for b, ms in zip(bound, per_window_mech):
         b.meta["mechanism_summary"] = ms
-    return bound, per_window_mech, req_caps
+    return bound, per_window_mech
 _LEGACY_UNKNOWN_TASK_FIELDS: tuple[str, ...] = (
-    "obs_version",
-    "require_capabilities",
     "expose_supply_cap",
     "narrow_supply_lim",
     "permute_slots",
@@ -941,7 +914,6 @@ _LEGACY_UNKNOWN_TASK_FIELDS: tuple[str, ...] = (
 
 def _serialize_task_contract(name: str, task: TaskSpec, *, counts_in_overall: bool) -> dict[str, Any]:
     td = asdict(task)
-    td["require_capabilities"] = list(task.require_capabilities)
     return {
         "schema": _TASK_CONTRACT_SCHEMA,
         "name": str(name),
@@ -958,8 +930,6 @@ def _deserialize_task_contract(raw: Mapping[str, Any]) -> tuple[str, TaskSpec, b
     if not isinstance(td, Mapping):
         raise ValueError("Corrupt task_contract: missing 'task' mapping")
     task = TaskSpec(
-        obs_version=str(td["obs_version"]),  # type: ignore[arg-type]
-        require_capabilities=tuple(str(c) for c in td.get("require_capabilities", ())),
         expose_supply_cap=bool(td.get("expose_supply_cap", False)),
         narrow_supply_lim=bool(td.get("narrow_supply_lim", False)),
         permute_slots=bool(td.get("permute_slots", True)),
@@ -1002,19 +972,12 @@ class CompiledTask:
             if k in ("horizon", "steps"):
                 if int(v) != int(self.task.horizon):
                     conflicts.append(f"{k}={v!r} != bound horizon={self.task.horizon!r}")
-            elif k == "require_capabilities":
-                req_t = tuple(str(c) for c in v)
-                if req_t != tuple(self.task.require_capabilities):
-                    conflicts.append(f"require_capabilities={req_t!r} != bound {self.task.require_capabilities!r}")
             elif k == "unpaired":
                 if bool(v) != bool(self.task.unpaired):
                     conflicts.append(f"unpaired={bool(v)!r} != bound unpaired={self.task.unpaired!r}")
             elif k == "units":
                 if str(v) != str(self.task.units):
                     conflicts.append(f"units={v!r} != bound units={self.task.units!r}")
-            elif k == "obs_version":
-                if str(v) != str(self.task.obs_version):
-                    conflicts.append(f"obs_version={v!r} != bound obs_version={self.task.obs_version!r}")
         if conflicts:
             raise ValueError(
                 f"Conflicting task override(s) for CompiledTask {self.name!r}: {'; '.join(conflicts)}. "
@@ -1044,8 +1007,6 @@ class CompiledTask:
         runner = runner_cls(
             units=self.task.units,
             unpaired=self.task.unpaired,
-            obs_version=self.task.obs_version,
-            require_capabilities=self.task.require_capabilities,
             strict_window_horizon=True,
             calm=calm,
         )
@@ -1070,7 +1031,7 @@ class CompiledTask:
         autoreset: bool = False,
         **overrides: Any,
     ):
-        """Construct a `VecEnv` bound strictly to this task's windows, `obs_version`, `units`, `unpaired`, and `horizon`.
+        """Construct a `VecEnv` bound strictly to this task's windows, `units`, `unpaired`, and `horizon`.
 
         By default (`window=None`), passes the full compiled multi-window sequence `self.batches` so
         `env.resume_next_window()` consumes the exact pre-compiled next window (with scenario attachments
@@ -1094,8 +1055,6 @@ class CompiledTask:
             dtype=b_ref.dtype,
             tensors=tensors,
             obs_mode=obs_mode,
-            obs_version=self.task.obs_version,
-            require_capabilities=self.task.require_capabilities,
             reward_mode=reward_mode,
             units=self.task.units,
             horizon=self.task.horizon,
@@ -1127,8 +1086,6 @@ class CompiledTask:
             b_win,
             units=self.task.units,
             obs_mode=obs_mode,
-            obs_version=self.task.obs_version,
-            require_capabilities=self.task.require_capabilities,
             reward_mode=reward_mode,
             horizon=self.task.horizon,
             device=b_win.device,
@@ -1141,17 +1098,16 @@ class CompiledTask:
     def with_experiment_task(self, new_task: TaskSpec, *, name: Optional[str] = None) -> "CompiledTask":
         """Derive an explicitly unscored (`counts_in_overall=False`) experimental variant via shared task binding (#534).
 
-        Rebinds runtime/information-rights fields (`obs_version`, `require_capabilities`, `expose_supply_cap`,
-        `narrow_supply_lim`, `blind`, `unpaired`, `units`, `horizon`) onto non-mutating clones of `self.batches`
-        and updates `requested`/`resolved`/`realized` manifest views coherently. Rejects retroactive changes to
+        Rebinds runtime/information-rights fields (`expose_supply_cap`, `narrow_supply_lim`, `blind`,
+        `unpaired`, `units`, `horizon`) onto non-mutating clones of `self.batches` and updates
+        `requested`/`resolved`/`realized` manifest views coherently. Rejects retroactive changes to
         build-only fields (`permute_slots`, `n_windows`, `nseg`) or fabricating `expose_supply_cap` without a `CapSpec`.
         """
-        new_batches, per_window_mech, req_caps = _bind_task_to_batches(
+        new_batches, per_window_mech = _bind_task_to_batches(
             self.batches,
             new_task,
             prev_task=self.task,
         )
-        profile = get_obs_profile(new_task.obs_version)
         first_b = new_batches[0]
         public_dv_rows = (
             int(((first_b.c["dvr"] > 0) & (first_b.c["rowm"] > 0)).sum().item()) if not first_b.blind else 0
@@ -1167,11 +1123,6 @@ class CompiledTask:
         req_m = dict(new_manifest.get("requested") or {})
         req_m["task"] = asdict(new_task)
         new_manifest["requested"] = req_m
-        res_m = dict(new_manifest.get("resolved") or {})
-        res_m["obs_version"] = profile.version
-        res_m["obs_capabilities"] = dict(profile.capabilities)
-        res_m["required_capabilities"] = list(req_caps)
-        new_manifest["resolved"] = res_m
         real_m = dict(new_manifest.get("realized") or {})
         real_m["public_dv_rows"] = public_dv_rows
         real_m["attached_events"] = list(first_b.meta.get("attached_events", ()))
@@ -1269,11 +1220,6 @@ def load_task(
 
     if isinstance(contract, Mapping):
         name, task, counts_in_overall = _deserialize_task_contract(contract)
-        profile = get_obs_profile(task.obs_version)
-        req_caps = list(task.require_capabilities)
-        if task.expose_supply_cap and "mv_feedback" not in req_caps:
-            req_caps.append("mv_feedback")
-        require_obs_capabilities(profile, req_caps)
         manifest = dict(hdr_meta.get("compile_manifest") or {})
         manifest["counts_in_overall"] = counts_in_overall
         manifest["loaded_sha256"] = digest
@@ -1290,10 +1236,9 @@ def load_task(
             unknown_fields=(),
         )
 
-    # Legacy bare pack without embedded task_contract: preserve legacy defaults and mark unrecoverable fields unknown
+    # Legacy bare pack without embedded task_contract: preserve defaults and mark unrecoverable fields unknown
     inferred_unpaired = bool(any(b.meta.get("unpaired", False) for b in batches))
     legacy_task = TaskSpec(
-        obs_version=DEFAULT_OBS_VERSION,
         unpaired=inferred_unpaired,
         units="normalized",
         horizon=HORIZON,
@@ -1507,14 +1452,10 @@ def catalog_snapshot() -> dict[str, Any]:
             "count": len(ENV_ALIASES),
             "aliases": dict(ENV_ALIASES),
         },
-        "obs_profiles": {
-            ver: {
-                "num_keys": len(prof.keys),
-                "keys": list(prof.keys),
-                "capabilities": dict(prof.capabilities),
-                "units": ["normalized", "physical"],
-            }
-            for ver, prof in OBS_PROFILES.items()
+        "obs_schema": {
+            "num_keys": len(OBS_KEYS),
+            "keys": list(OBS_KEYS),
+            "units": ["normalized", "physical"],
         },
         "scoring": {
             "bench_version": str(BENCH_VERSION),
@@ -1925,63 +1866,36 @@ def diff_catalog_snapshots(
                 domain="model_inputs",
             )
 
-    old_obs = old.get("obs_profiles") if isinstance(old.get("obs_profiles"), Mapping) else None
-    new_obs = new.get("obs_profiles") if isinstance(new.get("obs_profiles"), Mapping) else None
-    changed_obs_profiles: list[str] = []
+    old_obs = old.get("obs_schema") if isinstance(old.get("obs_schema"), Mapping) else None
+    new_obs = new.get("obs_schema") if isinstance(new.get("obs_schema"), Mapping) else None
+    changed_obs_fields: list[str] = []
     obs_comparable = old_obs is not None and new_obs is not None
     if not obs_comparable:
         _mark_unknown(
             "model_inputs",
-            "obs_profiles",
+            "obs_schema",
             "missing_section",
-            "Unable to assess observation profile schemas (missing in snapshot; 无法判断).",
+            "Unable to assess observation schema (missing in snapshot; 无法判断).",
         )
     else:
-        for v in sorted(old_obs):
-            if v not in new_obs:
-                changed_obs_profiles.append(v)
-                _record_semantic(f"obs_profile:{v}", "removed", "obs_schema_and_units", True, False, domain="model_inputs")
-                continue
-            ov, nv = old_obs[v], new_obs[v]
-            prof_changed = False
-            for key_field in ("keys", "capabilities"):
-                if key_field not in ov or key_field not in nv:
-                    _mark_unknown(
-                        "model_inputs",
-                        f"obs_profiles.{v}.{key_field}",
-                        "missing_field",
-                        f"Missing {key_field!r} on obs_profile {v!r} (无法判断).",
-                    )
-                elif ov.get(key_field) != nv.get(key_field):
-                    prof_changed = True
-                    _record_semantic(
-                        f"obs_profile:{v}",
-                        key_field,
-                        "obs_schema_and_units",
-                        ov.get(key_field),
-                        nv.get(key_field),
-                        domain="model_inputs",
-                    )
-            # `units` added in schema 2.0: flag unknown if missing on one side, compare if present on both
-            if ("units" in ov) != ("units" in nv):
+        for key_field in ("keys", "units"):
+            if key_field not in old_obs or key_field not in new_obs:
                 _mark_unknown(
-                    "obs_units",
-                    f"obs_profiles.{v}.units",
-                    "missing_in_old" if "units" not in ov else "missing_in_new",
-                    f"Unable to assess unit modes for obs_profile {v!r} (missing in one snapshot; 无法判断).",
+                    "model_inputs",
+                    f"obs_schema.{key_field}",
+                    "missing_field",
+                    f"Missing {key_field!r} on obs_schema (无法判断).",
                 )
-            elif "units" in ov and ov.get("units") != nv.get("units"):
-                prof_changed = True
+            elif old_obs.get(key_field) != new_obs.get(key_field):
+                changed_obs_fields.append(key_field)
                 _record_semantic(
-                    f"obs_profile:{v}",
-                    "units",
+                    "obs_schema",
+                    key_field,
                     "obs_schema_and_units",
-                    ov.get("units"),
-                    nv.get("units"),
+                    old_obs.get(key_field),
+                    new_obs.get(key_field),
                     domain="model_inputs",
                 )
-            if prof_changed:
-                changed_obs_profiles.append(v)
         if assessment_status.get("model_inputs") is None:
             assessment_status["model_inputs"] = "known_unchanged"
 
@@ -2087,7 +2001,7 @@ def diff_catalog_snapshots(
         "diagnostic": [],
         "leaderboard": [],
         "scoring": list(scoring_changed_fields),
-        "model_inputs": sorted(set(changed_obs_profiles) | set(renumbered_families)),
+        "model_inputs": sorted(set(changed_obs_fields) | set(renumbered_families)),
     }
 
     if not suites_comparable:
@@ -2397,7 +2311,7 @@ def diff_catalog_snapshots(
     legacy_model_inputs_affected: Optional[int] = (
         None
         if inputs_unknown
-        else (len(changed_obs_profiles) + len(renumbered_families) + int(reordered_families))
+        else (len(changed_obs_fields) + len(renumbered_families) + int(reordered_families))
     )
     legacy_train_pools_changed: Optional[int] = (
         None if pools_unknown else len(changed_train_pools)
@@ -2454,7 +2368,7 @@ def diff_catalog_snapshots(
         "changed_legacy_suites": changed_legacy_suites,
         "suite_change_details": suite_change_details,
         "suite_role_diffs": suite_role_diffs,
-        "changed_obs_profiles": changed_obs_profiles,
+        "changed_obs_fields": changed_obs_fields,
         "scoring_changed_fields": scoring_changed_fields,
         "consumer_impacts": consumer_impacts,
         "refs_rebuild_needed": None if refs_unknown else refs_rebuild_needed,
@@ -2535,7 +2449,7 @@ def format_impact_report(
         lines.append("| Domain | Status / Count | Details |")
         lines.append("|---|---|---|")
         lines.append(f"| Legacy tasks affected | `{_fmt_count(diff.get('legacy_tasks_affected'))}` | {_fmt_list(diff.get('changed_suites'))} |")
-        lines.append(f"| Legacy model inputs | `{_fmt_count(diff.get('legacy_model_inputs_affected'))}` | obs={_fmt_list(diff.get('changed_obs_profiles'))}; fam={_fmt_list(diff.get('renumbered_families'))} |")
+        lines.append(f"| Legacy model inputs | `{_fmt_count(diff.get('legacy_model_inputs_affected'))}` | obs={_fmt_list(diff.get('changed_obs_fields'))}; fam={_fmt_list(diff.get('renumbered_families'))} |")
         lines.append(f"| Legacy train pools | `{_fmt_count(diff.get('legacy_train_pools_changed'))}` | {_fmt_list(diff.get('changed_train_pools'))} |")
         lines.append(f"| Legacy leaderboard | `{_fmt_count(diff.get('legacy_leaderboard_changed'))}` | {_fmt_list(consumers.get('leaderboard'))} |")
         lines.append(f"| Refs to rebuild | `{len(diff['refs_rebuild_needed']) if isinstance(diff.get('refs_rebuild_needed'), list) else 'unknown'}` | {rebuild_str} |")

@@ -53,7 +53,7 @@ from hflash.core.types import HORIZON, L_FAIL, ProcessBatch, SimState
 from hflash.plants import prior as PR
 from hflash.plants.mech_builder import build_mech
 from hflash.plants.registry import get_plant, list_plants
-from hflash.protocol.obs import DEFAULT_OBS_VERSION, Obs, PublicSpec, unpermute_action
+from hflash.protocol.obs import Obs, PublicSpec, unpermute_action
 from hflash.wiring import (
     AUTH_EV_LOCAL_MANUAL,
     AUTH_EV_REVOKE,
@@ -1386,7 +1386,6 @@ def _generate_blind_prehistory(
     prehistory_steps: int,
     probe_amp: float,
     units: Literal["normalized", "physical"] = "normalized",
-    obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
     calm: bool = False,
     initial_state: Optional[SimState] = None,
 ) -> dict[str, Any]:
@@ -1428,7 +1427,7 @@ def _generate_blind_prehistory(
     stopped_pre = (st.fail | st.tripped).to(device=dev, dtype=torch.bool).clone()
 
     for k in range(n_pre):
-        obs_k = observe(batch, st, k, units=units, unpaired=True, obs_version=obs_version)
+        obs_k = observe(batch, st, k, units=units, unpaired=True)
         act_k = probe[k].clone()
         real_seq.append((obs_k, act_k))
 
@@ -1477,7 +1476,7 @@ def _generate_blind_prehistory(
             act_tv_steps.append((dxv.sum(dim=-1) / active_mvs) * alive_f)
 
     handover_state = st.clone()
-    handover_obs = observe(batch, handover_state, n_pre, units=units, unpaired=True, obs_version=obs_version)
+    handover_obs = observe(batch, handover_state, n_pre, units=units, unpaired=True)
 
     # Build sign-swapped + cross-unit permuted prehistory anchored at the handover endpoint `real_seq[-1]`
     # using dimensionless tol/slew increments so:
@@ -1665,7 +1664,6 @@ def _run_sliced_with_extra_split(
     split_tick: int,
     units: Literal["normalized", "physical"],
     unpaired: bool,
-    obs_version: Literal["v1", "v2", "v3"],
     calm: bool,
     prehistory: Optional[Sequence[tuple[Obs, torch.Tensor]]],
     probe_schedule: Optional[torch.Tensor],
@@ -1683,7 +1681,6 @@ def _run_sliced_with_extra_split(
         steps=int(steps),
         units=units,
         unpaired=eff_unpaired,
-        obs_version=obs_version,
         calm=calm,
         prehistory=prehistory,
         probe_schedule=probe_schedule,
@@ -1708,7 +1705,6 @@ def _finalize_blind_arms(
     in_ep_probe: torch.Tensor,
     cold_state: SimState,
     units: Literal["normalized", "physical"],
-    obs_version: Literal["v1", "v2", "v3"],
     calm: bool,
     handover_mode: Literal["adjacent_continuous", "standalone_archive"] = "adjacent_continuous",
     include_standalone_archive: bool = True,
@@ -1760,7 +1756,6 @@ def _finalize_blind_arms(
             split_tick=eff_probe_steps,
             units=units,
             unpaired=True,
-            obs_version=obs_version,
             calm=calm,
             prehistory=pre_seq,
             probe_schedule=p_sched,
@@ -1922,7 +1917,6 @@ def _run_sliced_rollout_core(
     steps: int,
     units: Literal["normalized", "physical"],
     unpaired: bool,
-    obs_version: Literal["v1", "v2", "v3"],
     calm: bool,
     prehistory: Optional[Sequence[tuple[Obs, torch.Tensor]]],
     probe_schedule: Optional[torch.Tensor],
@@ -2057,7 +2051,7 @@ def _run_sliced_rollout_core(
 
     for k in range(n_steps):
         k_abs = k_start + k
-        obs = observe(batch, st, k_abs, units=units, unpaired=eff_unpaired, obs_version=obs_version)
+        obs = observe(batch, st, k_abs, units=units, unpaired=eff_unpaired)
         if "mv_write_auth" in obs and obs["mv_write_auth"] is not None:
             wa_pub = obs["mv_write_auth"]
             wa_t = wa_pub if isinstance(wa_pub, torch.Tensor) else torch.as_tensor(wa_pub)
@@ -2631,7 +2625,6 @@ def run_sliced_rollout(
     steps: int = DEFAULT_STEPS,
     units: Literal["normalized", "physical"] = "normalized",
     unpaired: bool = False,
-    obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
     calm: bool = False,
     prehistory: Optional[Sequence[tuple[Obs, torch.Tensor]]] = None,
     probe_schedule: Optional[torch.Tensor] = None,
@@ -2657,7 +2650,6 @@ def run_sliced_rollout(
         steps=steps,
         units=units,
         unpaired=unpaired,
-        obs_version=obs_version,
         calm=calm,
         prehistory=prehistory,
         probe_schedule=probe_schedule,
@@ -2680,7 +2672,6 @@ def run_blind_counterfactual_suite(
     probe_amp: float = 0.25,
     prehistory_steps: Optional[int] = None,
     units: Literal["normalized", "physical"] = "normalized",
-    obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
     calm: bool = False,
     handover_mode: Literal["adjacent_continuous", "standalone_archive"] = "adjacent_continuous",
     include_standalone_archive: bool = True,
@@ -2728,7 +2719,6 @@ def run_blind_counterfactual_suite(
         prehistory_steps=eff_pre_steps,
         probe_amp=probe_amp,
         units=units,
-        obs_version=obs_version,
         calm=calm,
         initial_state=cold_state,
     )
@@ -2744,7 +2734,6 @@ def run_blind_counterfactual_suite(
         in_ep_probe=in_ep_probe,
         cold_state=cold_state,
         units=units,
-        obs_version=obs_version,
         calm=calm,
         handover_mode=handover_mode,
         include_standalone_archive=include_standalone_archive,
@@ -2763,7 +2752,6 @@ def evaluate_suite_720(
     n_units: Optional[int] = None,
     device: str = "cpu",
     units: Literal["normalized", "physical"] = "normalized",
-    obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
     probe_steps: Optional[int] = None,
     probe_amp: float = 0.25,
     prehistory_steps: Optional[int] = None,
@@ -2783,7 +2771,7 @@ def evaluate_suite_720(
         steps=steps,
         device=sim_dev,
     )
-    batch_sha256 = compute_batch_sha256([batch], version="v2")
+    batch_sha256 = compute_batch_sha256([batch])
     expected_sha256: Optional[str] = None
     sha256_match: Optional[bool] = None
     if n_units is None:
@@ -2813,7 +2801,6 @@ def evaluate_suite_720(
             probe_amp=probe_amp,
             prehistory_steps=prehistory_steps,
             units=units,
-            obs_version=obs_version,
             calm=calm,
         )
         res["seed"] = int(spec.seed)
@@ -2825,7 +2812,6 @@ def evaluate_suite_720(
             steps=steps,
             units=units,
             unpaired=spec.unpaired,
-            obs_version=obs_version,
             calm=calm,
         )
         res["suite"] = suite_name
@@ -2849,7 +2835,6 @@ def run_dev_720_diagnostic(
     n_scale: float = 1.0,
     device: str = "cpu",
     units: Literal["normalized", "physical"] = "normalized",
-    obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
     probe_steps: Optional[int] = None,
     probe_amp: float = 0.25,
     prehistory_steps: Optional[int] = None,
@@ -2874,7 +2859,6 @@ def run_dev_720_diagnostic(
             n_scale=n_scale,
             device=device,
             units=units,
-            obs_version=obs_version,
             probe_steps=probe_steps,
             probe_amp=probe_amp,
             prehistory_steps=prehistory_steps,
@@ -2948,7 +2932,6 @@ def run_dev_720_diagnostic(
             "n_scale": float(n_scale),
             "device": str(device),
             "units": units,
-            "obs_version": obs_version,
             "calm": bool(calm),
         },
         "anti_overfit_audit": audit,

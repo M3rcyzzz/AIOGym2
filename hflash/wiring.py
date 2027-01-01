@@ -37,7 +37,6 @@ RemoteLossFallback = Literal["inner_auto", "field_local_manual"]
 BuiltinRegulatorKind = Literal["none", "explicit_inner_pi"]
 ZeroDeltaPolicy = Literal["no_send", "hold_last_sent", "resend_effective"]
 InFlightPolicy = Literal["single_in_flight", "ordered_pipelined", "unconfirmed"]
-PipelinedDeltaBase = Literal["effective", "last_sent_when_pending"]
 WritePointCertificationMode = Literal["uncertified", "certified_all", "certified_partial"]
 
 DEVICE_CAPABILITIES: tuple[str, ...] = (
@@ -94,29 +93,6 @@ PRIOR_PROVENANCE_NAMES: tuple[str, ...] = (
 PRIOR_PROVENANCE_TO_ID: dict[str, int] = {name: idx for idx, name in enumerate(PRIOR_PROVENANCE_NAMES)}
 
 WP_CERTIFICATION_MODES: tuple[str, ...] = ("uncertified", "certified_all", "certified_partial")
-
-PIPELINED_DELTA_BASE_EFFECTIVE: int = 0
-PIPELINED_DELTA_BASE_LAST_SENT_WHEN_PENDING: int = 1
-
-PIPELINED_DELTA_BASE_NAMES: tuple[str, ...] = ("effective", "last_sent_when_pending")
-PIPELINED_DELTA_BASE_TO_ID: dict[str, int] = {name: idx for idx, name in enumerate(PIPELINED_DELTA_BASE_NAMES)}
-
-WIRING_ENV_VERSION_UNWIRED: str = "hflash-unwired-v1"
-WIRING_ENV_VERSION_V1: str = "hflash-wiring-v1"
-WIRING_ENV_VERSION_V2_PIPELINED_LAST_SENT: str = "hflash-wiring-v2-pipelined-last-sent"
-
-
-def wiring_env_version(obj: Any) -> str:
-    """Return canonical execution-semantics `env_version` string for a `CompiledWiring`, `ProcessBatch`, or `HflashWorkOrder`."""
-    if obj is None:
-        return WIRING_ENV_VERSION_UNWIRED
-    if isinstance(obj, CompiledWiring):
-        return obj.env_version
-    if hasattr(obj, "batch") and hasattr(obj.batch, "wiring_spec"):
-        return wiring_env_version(obj.batch.wiring_spec)
-    if hasattr(obj, "wiring_spec"):
-        return wiring_env_version(obj.wiring_spec)
-    raise TypeError(f"Expected CompiledWiring, ProcessBatch, HflashWorkOrder, or None; got {type(obj).__name__}")
 
 
 def _resolve_channel_prior_provenance(ch: "ChannelWiringSpec") -> tuple[int, bool, float]:
@@ -810,7 +786,6 @@ class ChannelWiringSpec:
     ack_timeout_ticks: Optional[int] = None
     prior_direction_certified: bool = False
     certified_gain_sign: Optional[float] = None
-    pipelined_delta_base: PipelinedDeltaBase = "effective"
     prior_direction_disclosed: Optional[bool] = None
 
     def __post_init__(self) -> None:
@@ -829,11 +804,6 @@ class ChannelWiringSpec:
         if self.in_flight_policy not in IN_FLIGHT_POLICY_TO_ID:
             raise ValueError(
                 f"Unsupported in_flight_policy={self.in_flight_policy!r}; expected one of {IN_FLIGHT_POLICY_NAMES}"
-            )
-        if self.pipelined_delta_base not in PIPELINED_DELTA_BASE_TO_ID:
-            raise ValueError(
-                f"Unsupported pipelined_delta_base={self.pipelined_delta_base!r}; "
-                f"expected one of {PIPELINED_DELTA_BASE_NAMES}"
             )
         if self.prior_direction_disclosed is not None and not isinstance(self.prior_direction_disclosed, bool):
             raise ValueError(
@@ -1327,7 +1297,7 @@ def certify_write_point_prior(
         `inner_pv_idx != primary_cv_idx` (supporting BOTH `+1.0` and `-1.0` certified `outer_pi_sp`
         write-point signs, strictly distinct from `inner_pid_action_sign`).
       - When `wiring_or_specs` is a `CompiledWiring`, returns `(recompiled_wiring, priors)` preserving
-        `auth_schedule`, `readback_spec`, `pipelined_delta_base`, and all channel timing/role settings.
+        `auth_schedule`, `readback_spec`, and all channel timing/role settings.
       - When `wiring_or_specs` is `Sequence[Sequence[ChannelWiringSpec]]`, returns
         `(certified_specs, priors)`.
     """
@@ -1419,7 +1389,6 @@ def build_non_self_cascade_wiring(
     delay_ticks: int = 0,
     in_flight_policy: InFlightPolicy = "ordered_pipelined",
     zero_delta_policy: ZeroDeltaPolicy = "no_send",
-    pipelined_delta_base: PipelinedDeltaBase = "effective",
     readback_source: ReadbackSource = "sp_readback",
     expose_role_to_policy: bool = True,
     check_mimo_closed_loop: bool = True,
@@ -1461,7 +1430,6 @@ def build_non_self_cascade_wiring(
                         readback_source="actuator_pos",
                         in_flight_policy=in_flight_policy,
                         zero_delta_policy=zero_delta_policy,
-                        pipelined_delta_base=pipelined_delta_base,
                         expose_role_to_policy=expose_role_to_policy,
                     )
                 )
@@ -1478,7 +1446,6 @@ def build_non_self_cascade_wiring(
                         readback_source="sp_readback",
                         in_flight_policy=in_flight_policy,
                         zero_delta_policy=zero_delta_policy,
-                        pipelined_delta_base=pipelined_delta_base,
                         expose_role_to_policy=expose_role_to_policy,
                     )
                 )
@@ -1515,7 +1482,6 @@ def build_non_self_cascade_wiring(
                         readback_source="actuator_pos",
                         in_flight_policy=in_flight_policy,
                         zero_delta_policy=zero_delta_policy,
-                        pipelined_delta_base=pipelined_delta_base,
                         expose_role_to_policy=expose_role_to_policy,
                     )
                 )
@@ -1536,7 +1502,6 @@ def build_non_self_cascade_wiring(
                         readback_source=readback_source,
                         in_flight_policy=in_flight_policy,
                         zero_delta_policy=zero_delta_policy,
-                        pipelined_delta_base=pipelined_delta_base,
                         expose_role_to_policy=expose_role_to_policy,
                     )
                 )
@@ -1614,10 +1579,9 @@ class PointEntry:
     zero_delta_policy: ZeroDeltaPolicy = "no_send"
     in_flight_policy: InFlightPolicy = "ordered_pipelined"
     ack_timeout_ticks: Optional[int] = None
-    pipelined_delta_base: PipelinedDeltaBase = "effective"
 
     def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
+        return {
             "point_id": int(self.point_id),
             "mv_idx": int(self.mv_idx),
             "physical_device_id": str(self.physical_device_id),
@@ -1632,9 +1596,6 @@ class PointEntry:
             "in_flight_policy": str(self.in_flight_policy),
             "ack_timeout_ticks": None if self.ack_timeout_ticks is None else int(self.ack_timeout_ticks),
         }
-        if self.pipelined_delta_base != "effective":
-            out["pipelined_delta_base"] = str(self.pipelined_delta_base)
-        return out
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> "PointEntry":
@@ -1645,11 +1606,6 @@ class PointEntry:
         if ifp not in IN_FLIGHT_POLICY_TO_ID:
             raise ValueError(
                 f"Unsupported in_flight_policy={ifp!r} in PointEntry; expected one of {IN_FLIGHT_POLICY_NAMES}"
-            )
-        pdb = str(d.get("pipelined_delta_base", "effective"))
-        if pdb not in PIPELINED_DELTA_BASE_TO_ID:
-            raise ValueError(
-                f"Unsupported pipelined_delta_base={pdb!r} in PointEntry; expected one of {PIPELINED_DELTA_BASE_NAMES}"
             )
         ato_raw = d.get("ack_timeout_ticks")
         ato_val = None if ato_raw is None else int(ato_raw)
@@ -1669,7 +1625,6 @@ class PointEntry:
             zero_delta_policy=zdp,  # type: ignore[arg-type]
             in_flight_policy=ifp,  # type: ignore[arg-type]
             ack_timeout_ticks=ato_val,
-            pipelined_delta_base=pdb,  # type: ignore[arg-type]
         )
 
 
@@ -1707,7 +1662,6 @@ class PointTable:
                     zero_delta_policy=ch.zero_delta_policy,
                     in_flight_policy=ch.in_flight_policy,
                     ack_timeout_ticks=ch.ack_timeout_ticks,
-                    pipelined_delta_base=ch.pipelined_delta_base,
                 )
                 for j, ch in enumerate(specs_u)
             )
@@ -1759,7 +1713,6 @@ class PointTable:
                 and e.zero_delta_policy == spec.zero_delta_policy
                 and e.in_flight_policy == spec.in_flight_policy
                 and e.ack_timeout_ticks == spec.ack_timeout_ticks
-                and e.pipelined_delta_base == spec.pipelined_delta_base
             ):
                 return self, e.point_id
         new_pid = len(entries_u)
@@ -1777,7 +1730,6 @@ class PointTable:
             zero_delta_policy=spec.zero_delta_policy,
             in_flight_policy=spec.in_flight_policy,
             ack_timeout_ticks=spec.ack_timeout_ticks,
-            pipelined_delta_base=spec.pipelined_delta_base,
         )
         new_units = list(self.units)
         new_units[u] = entries_u + (new_entry,)
@@ -1920,13 +1872,9 @@ class PublicWritePointDescriptor:
     ack_timeout_ticks: int = 1
     prior_provenance: PriorProvenance = "bare_actuator_source"
     write_point_prior_known: bool = True
-    pipelined_delta_base: PipelinedDeltaBase = "effective"
 
     def to_dict(self) -> dict[str, Any]:
-        d = asdict(self)
-        if d.get("pipelined_delta_base") == "effective":
-            d.pop("pipelined_delta_base", None)
-        return d
+        return asdict(self)
 
 
 def compute_write_point_geometry(
@@ -2761,7 +2709,6 @@ class CompiledWiring:
     prior_provenance_id: torch.Tensor      # (B, nmv) int64 (index into PRIOR_PROVENANCE_NAMES)
     write_point_prior_known: torch.Tensor  # (B, nmv) bool (False for uncertified outer_pi_sp & unknown)
     certified_gain_sign: torch.Tensor      # (B, nmv) float (explicit certified ±1.0 for outer_pi_sp, else 0.0)
-    pipelined_delta_base_id: torch.Tensor  # (B, nmv) int64 (0=effective [legacy], 1=last_sent_when_pending)
     # Per-unit metadata tuples of shape (B, nmv) + static per-instance PointTable
     physical_device_ids: tuple[tuple[str, ...], ...]
     write_tags: tuple[tuple[str, ...], ...]
@@ -2793,13 +2740,6 @@ class CompiledWiring:
     @property
     def dtype(self) -> torch.dtype:
         return self.kp.dtype
-
-    @property
-    def env_version(self) -> str:
-        """Canonical execution-semantics version tag (`hflash-wiring-v1` vs `hflash-wiring-v2-pipelined-last-sent`)."""
-        if bool((self.pipelined_delta_base_id != PIPELINED_DELTA_BASE_EFFECTIVE).any().item()):
-            return WIRING_ENV_VERSION_V2_PIPELINED_LAST_SENT
-        return WIRING_ENV_VERSION_V1
 
     def roles(self, episode: int = 0, *, policy_view: bool = False) -> tuple[str, ...]:
         ep = int(episode)
@@ -3028,7 +2968,6 @@ class CompiledWiring:
                     ack_timeout_ticks=eff_ato_j,
                     prior_provenance=PRIOR_PROVENANCE_NAMES[int(self.prior_provenance_id[ep, canon_j].item())],  # type: ignore[arg-type]
                     write_point_prior_known=bool(self.write_point_prior_known[ep, canon_j].item()),
-                    pipelined_delta_base=PIPELINED_DELTA_BASE_NAMES[int(self.pipelined_delta_base_id[ep, canon_j].item())],  # type: ignore[arg-type]
                 )
             )
         return tuple(out)
@@ -3129,17 +3068,10 @@ class CompiledWiring:
         for f in fields(self):
             v = getattr(self, f.name)
             if isinstance(v, torch.Tensor):
-                # Omit default-only pipelined_delta_base_id to preserve 100% bit-exact legacy pack SHA-256
-                if f.name == "pipelined_delta_base_id" and not bool(
-                    (v != PIPELINED_DELTA_BASE_EFFECTIVE).any().item()
-                ):
-                    continue
                 tensors[f.name] = v.detach().cpu().numpy()
 
         def _ch_pack_dict(ch: ChannelWiringSpec) -> dict[str, Any]:
             d = asdict(ch)
-            if d.get("pipelined_delta_base") == "effective":
-                d.pop("pipelined_delta_base", None)
             if d.get("prior_direction_disclosed") is None:
                 d.pop("prior_direction_disclosed", None)
             return d
@@ -3240,7 +3172,6 @@ class CompiledWiring:
             "in_flight_policy_id",
             "ack_timeout_ticks",
             "prior_provenance_id",
-            "pipelined_delta_base_id",
         }
         optional_bool_fields = {"write_point_prior_known"}
         optional_float_fields = {"certified_gain_sign"}
@@ -3272,11 +3203,6 @@ class CompiledWiring:
                     continue
                 if fname == "ack_timeout_ticks":
                     kw[fname] = torch.full((b_sz, nmv), -1, dtype=torch.long, device=dev)
-                    continue
-                if fname == "pipelined_delta_base_id":
-                    kw[fname] = torch.full(
-                        (b_sz, nmv), PIPELINED_DELTA_BASE_EFFECTIVE, dtype=torch.long, device=dev
-                    )
                     continue
                 if fname in ("prior_provenance_id", "write_point_prior_known", "certified_gain_sign"):
                     continue
@@ -3825,7 +3751,6 @@ def compile_wiring_recipe(
     prior_provenance_id = torch.full((n, nmv), PRIOR_PROV_BARE_ACTUATOR, dtype=torch.long, device=dev)
     write_point_prior_known = torch.ones((n, nmv), dtype=torch.bool, device=dev)
     certified_gain_sign = torch.zeros((n, nmv), dtype=dt, device=dev)
-    pipelined_delta_base_id = torch.full((n, nmv), PIPELINED_DELTA_BASE_EFFECTIVE, dtype=torch.long, device=dev)
 
     phys_ids_all: list[tuple[str, ...]] = []
     tags_all: list[tuple[str, ...]] = []
@@ -3872,7 +3797,6 @@ def compile_wiring_recipe(
             prior_provenance_id[u, j] = prov_id_j
             write_point_prior_known[u, j] = wp_known_j
             certified_gain_sign[u, j] = cert_sgn_j
-            pipelined_delta_base_id[u, j] = PIPELINED_DELTA_BASE_TO_ID[ch.pipelined_delta_base]
 
     active_point_id = torch.arange(nmv, dtype=torch.long, device=dev)[None, :].expand(n, nmv).clone()
     point_table = PointTable.from_channel_specs(unit_specs)
@@ -3923,7 +3847,6 @@ def compile_wiring_recipe(
         prior_provenance_id=prior_provenance_id,
         write_point_prior_known=write_point_prior_known,
         certified_gain_sign=certified_gain_sign,
-        pipelined_delta_base_id=pipelined_delta_base_id,
         physical_device_ids=tuple(phys_ids_all),
         write_tags=tuple(tags_all),
         write_units=tuple(units_all),
@@ -5704,7 +5627,6 @@ def switch_channel_write_point(
     w_new.prior_provenance_id[sel_t, j] = prov_id_sw
     w_new.write_point_prior_known[sel_t, j] = wp_known_sw
     w_new.certified_gain_sign[sel_t, j] = cert_sgn_sw
-    w_new.pipelined_delta_base_id[sel_t, j] = PIPELINED_DELTA_BASE_TO_ID[new_spec.pipelined_delta_base]
 
     # Expand in-flight buffer depth if needed
     need_q = int(w_new.delay_ticks.max().item()) + 4
@@ -5913,8 +5835,15 @@ def step_wired(
     ws_drv_cmd = ws.drive_cmd if (ws.drive_cmd.device == dev and ws.drive_cmd.dtype == phys_dtype) else ws.drive_cmd.to(dev, phys_dtype)
     base_eff_norm = torch.where(is_outer, ws_eff_sp, ws_drv_cmd)
     use_last_sent_base = w.zero_delta_policy_id == ZERO_DELTA_HOLD_LAST_SENT
-    base_norm_default = torch.where(use_last_sent_base, new_last_sent_target, base_eff_norm)
+    use_pipelined_last_sent = (
+        (w.in_flight_policy_id == IN_FLIGHT_ORDERED_PIPELINED)
+        & (ws.pending_count > 0)
+        & (w.zero_delta_policy_id != ZERO_DELTA_RESEND_EFFECTIVE)
+    )
+    base_norm_default = torch.where(use_last_sent_base | use_pipelined_last_sent, new_last_sent_target, base_eff_norm)
     base_eng_default = w.write_offset + base_norm_default * w.write_scale
+    outer_lo_eng = torch.where(w.has_sp_lo, w.sp_lo, w.write_offset)
+    outer_hi_eng = torch.where(w.has_sp_hi, w.sp_hi, w.write_offset + w.write_scale)
 
     packet_sent = torch.zeros((n, nmv), dtype=torch.bool, device=dev)
     sent_request_id = torch.full((n, nmv), -1, dtype=torch.long, device=dev)
@@ -5968,9 +5897,11 @@ def step_wired(
         if command_mode == "absolute":
             base_eng = base_eng_default
             raw_val = cmd_t
-            clamped = torch.where(w.has_sp_lo, torch.maximum(raw_val, w.sp_lo), raw_val)
-            clamped = torch.where(w.has_sp_hi, torch.minimum(clamped, w.sp_hi), clamped)
-            clamped_eff = torch.where(~is_outer, clamped.clamp(drv_lo, drv_hi), clamped)
+            clamped_dir = torch.where(w.has_sp_lo, torch.maximum(raw_val, w.sp_lo), raw_val)
+            clamped_dir = torch.where(w.has_sp_hi, torch.minimum(clamped_dir, w.sp_hi), clamped_dir)
+            clamped_dir = clamped_dir.clamp(drv_lo, drv_hi)
+            clamped_outer = torch.minimum(torch.maximum(raw_val, outer_lo_eng), outer_hi_eng)
+            clamped_eff = torch.where(is_outer, clamped_outer, clamped_dir)
             cmd_val = torch.where(fin_cmd, clamped_eff, raw_val)
             clipped_cand = fin_cmd & ((clamped_eff - raw_val).abs() > 1e-6 * w_scale_safe)
             if command_mask is not None:
@@ -6006,16 +5937,9 @@ def step_wired(
             else:
                 has_cmd = cand_send
 
-            # Opt-in pipelined delta base:
-            #   - "effective" (default): legacy bit-exact frozen benchmark parity (bases off effective_sp/drive_cmd).
-            #   - "last_sent_when_pending": under `ordered_pipelined` with `pending_count > 0`, anchors delta moves
-            #     on `last_sent_target` so pipelined packets chain cleanly onto the in-flight target instead of
-            #     splitting into decoupled even/odd integrators (0.0 diff on Hold & all non-ordD1 units!).
-            use_pipelined_last_sent = (
-                (w.pipelined_delta_base_id == PIPELINED_DELTA_BASE_LAST_SENT_WHEN_PENDING)
-                & (w.in_flight_policy_id == IN_FLIGHT_ORDERED_PIPELINED)
-                & (ws.pending_count > 0)
-            )
+            # Clean single ordered_pipelined semantics: whenever a packet is in flight (`pending_count > 0`)
+            # under `ordered_pipelined` (and not explicit `resend_effective`), anchor delta moves on
+            # `last_sent_target` so consecutive pipelined packets chain cleanly without even/odd lane-split!
             use_last_sent_eff = use_last_sent_base | suppress_self | use_pipelined_last_sent
             base_norm_delta = torch.where(use_last_sent_eff, new_last_sent_target, base_eff_norm)
             base_eng = w.write_offset + base_norm_delta * w.write_scale
@@ -6025,9 +5949,11 @@ def step_wired(
             cmd_delta_eff = torch.where(fin_cmd, cmd_t.clamp(-1.0, 1.0), cmd_t)
             raw_val = base_eng + cmd_delta_eff * step_eng
             # Clamp finite delta targets cleanly to declared bounds; preserve non-finite for atomic validation!
-            clamped = torch.where(w.has_sp_lo, torch.maximum(raw_val, w.sp_lo), raw_val)
-            clamped = torch.where(w.has_sp_hi, torch.minimum(clamped, w.sp_hi), clamped)
-            clamped = torch.where(~is_outer, clamped.clamp(drv_lo, drv_hi), clamped)
+            clamped_dir = torch.where(w.has_sp_lo, torch.maximum(raw_val, w.sp_lo), raw_val)
+            clamped_dir = torch.where(w.has_sp_hi, torch.minimum(clamped_dir, w.sp_hi), clamped_dir)
+            clamped_dir = clamped_dir.clamp(drv_lo, drv_hi)
+            clamped_outer = torch.minimum(torch.maximum(raw_val, outer_lo_eng), outer_hi_eng)
+            clamped = torch.where(is_outer, clamped_outer, clamped_dir)
             cmd_val = torch.where(fin_cmd, clamped, cmd_t)
             clipped_cand = fin_cmd & ((clamped - raw_val).abs() > 1e-6 * w_scale_safe)
 
@@ -6245,9 +6171,11 @@ def step_wired(
 
     # 4. Adopt accepted commands into write-point units & normalized setpoint/drive targets (#798)
     val_safe = torch.where(is_finite, due_val, ws.adopted_cmd)
-    val_clamped = torch.where(w.has_sp_lo, torch.maximum(val_safe, w.sp_lo), val_safe)
-    val_clamped = torch.where(w.has_sp_hi, torch.minimum(val_clamped, w.sp_hi), val_clamped)
-    val_clamped = torch.where(~is_outer, val_clamped.clamp(drv_lo, drv_hi), val_clamped)
+    val_clamped_dir = torch.where(w.has_sp_lo, torch.maximum(val_safe, w.sp_lo), val_safe)
+    val_clamped_dir = torch.where(w.has_sp_hi, torch.minimum(val_clamped_dir, w.sp_hi), val_clamped_dir)
+    val_clamped_dir = val_clamped_dir.clamp(drv_lo, drv_hi)
+    val_clamped_outer = torch.minimum(torch.maximum(val_safe, outer_lo_eng), outer_hi_eng)
+    val_clamped = torch.where(is_outer, val_clamped_outer, val_clamped_dir)
     adoption_clipped = accepted & ((val_clamped - val_safe).abs() > 1e-6 * w_scale_safe)
     settled_clipped = any_due & (due_clipped | adoption_clipped)
     val_norm = (val_clamped - w.write_offset) / w_scale_safe
@@ -7012,11 +6940,9 @@ def observe_wired(
     *,
     units: Literal["normalized", "physical"] = "normalized",
     unpaired: bool = False,
-    obs_version: Literal["v1", "v2", "v3"] = "v3",
     readback_mask: Optional[torch.Tensor] = None,
     mask_readback: bool = False,
     include_cv_limit_semantics: bool = False,
-    include_wp_dir_prior: bool = True,
 ) -> dict[str, Any]:
     """Construct standard `Obs` plus read-only wiring telemetry (respecting `expose_role_to_policy` & readback mask)."""
     from hflash.core.step import observe
@@ -7027,11 +6953,9 @@ def observe_wired(
         k,
         units=units,
         unpaired=unpaired,
-        obs_version=obs_version,
         readback_mask=readback_mask,
         mask_readback=mask_readback,
         include_cv_limit_semantics=include_cv_limit_semantics,
-        include_wp_dir_prior=include_wp_dir_prior,
     )
     out: dict[str, Any] = dict(base_obs)
     w: Optional[CompiledWiring] = batch.wiring_spec
@@ -7103,10 +7027,6 @@ __all__ = [
     "InFlightPolicy",
     "InFlightQueue",
     "InnerLoopImpl",
-    "PIPELINED_DELTA_BASE_EFFECTIVE",
-    "PIPELINED_DELTA_BASE_LAST_SENT_WHEN_PENDING",
-    "PIPELINED_DELTA_BASE_NAMES",
-    "PIPELINED_DELTA_BASE_TO_ID",
     "POINT_TABLE_SCHEMA_VERSION",
     "PRIOR_PROVENANCE_NAMES",
     "PRIOR_PROVENANCE_TO_ID",
@@ -7116,7 +7036,6 @@ __all__ = [
     "PRIOR_PROV_OUTER_PI_UNVERIFIED",
     "PRIOR_PROV_PLANT_NATIVE_SP",
     "PRIOR_PROV_UNKNOWN",
-    "PipelinedDeltaBase",
     "PointEntry",
     "PointTable",
     "PortCapability",
@@ -7155,9 +7074,6 @@ __all__ = [
     "SETTLE_REJECTED_GROUP",
     "SETTLE_REJECTED_NONFINITE",
     "SETTLE_STATUS_NAMES",
-    "WIRING_ENV_VERSION_UNWIRED",
-    "WIRING_ENV_VERSION_V1",
-    "WIRING_ENV_VERSION_V2_PIPELINED_LAST_SENT",
     "WP_CERTIFICATION_MODES",
     "WiringSimState",
     "WritePointCertificationMode",
@@ -7198,5 +7114,4 @@ __all__ = [
     "stable_tag_id",
     "step_wired",
     "switch_channel_write_point",
-    "wiring_env_version",
 ]

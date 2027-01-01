@@ -10,7 +10,7 @@ from hflash.core.limits import command_bounds
 from hflash.core.linear_kernel import compute_phi, compute_y_true, step_linear, valve_flow_inv
 from hflash.core.rng import _SALT_UNI, rand_stateless, step_noise_stateless
 from hflash.core.types import ProcessBatch, SimState, StepOut
-from hflash.protocol.obs import DEFAULT_OBS_VERSION, Obs, build_obs, get_obs_profile, unpermute_action
+from hflash.protocol.obs import Obs, build_obs, unpermute_action
 
 
 @torch.no_grad()
@@ -410,8 +410,7 @@ def _compute_independent_c_readback(
     return curr_val, curr_valid, prev_val, prev_valid, curr_age
 
 
-_OBS_TASK_SUBSET_BASE: tuple[str, ...] = ("ulo", "uhi", "plo", "phi", "scale", "cvw", "zonw")
-_OBS_TASK_SUBSET_BOUNDS: tuple[str, ...] = ("ulo", "uhi", "plo", "phi", "scale", "cvw", "zonw", "lo_active", "hi_active", "lo", "hi")
+_OBS_TASK_SUBSET: tuple[str, ...] = ("ulo", "uhi", "plo", "phi", "scale", "cvw", "zonw", "lo_active", "hi_active", "lo", "hi")
 
 
 @torch.no_grad()
@@ -423,102 +422,53 @@ def observe(
     unpaired: bool = False,
     *,
     apply_phys_map: bool = True,
-    obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
     readback_mask: Optional[torch.Tensor] = None,
     mask_readback: bool = False,
     include_wiring_role: bool = False,
     include_cv_limit_semantics: bool = False,
-    include_wp_dir_prior: bool = False,
 ) -> Obs:
-    """Construct the semantic public observation `Obs` at decision `k`.
+    """Construct the canonical semantic public observation `Obs` at decision `k`.
 
-    Locks returned keys strictly to `obs_version` (`'v1'` 26 keys, `'v2'` 28 keys with
-    `cv_lo_active`/`cv_hi_active`, `'v3'` 34 keys adding fixed actuator-feedback and
-    limit-conflict slots with explicit validity masks) so observation schema never varies
-    across peers, resets, permutations, or constraint-activation ticks (#520).
+    Emits the single canonical 36-key `OBS_KEYS` schema (including bound-active masks,
+    actuator-feedback & limit-conflict slots with explicit validity masks, and first-class
+    write-point direction prior disclosure `mv_wp_dir_known` & `mv_wp_dir_provenance`) so
+    observation schema never varies across peers, resets, permutations, or ticks.
+
+    Write-point direction prior disclosure (always present):
+      - `"mv_wp_dir_known"`: `(B, nmv)` float in `{0.0, 1.0}`, `1.0` iff active (`mv_mask > 0.5`),
+        not `unpaired`, write-point prior verified, and `abs(gain_sign) > 0.5`.
+      - `"mv_wp_dir_provenance"`: `(B, nmv)` `int64` using `PRIOR_PROV_*` IDs, strictly masking
+        hidden roles via `PRIOR_PROV_CERTIFIED_ROLE_HIDDEN` / `PRIOR_PROV_UNKNOWN` when
+        `expose_role_to_policy=False`.
 
     Policy-visible wiring role contract (#735):
-      - Default `include_wiring_role=False`: omits `"wiring_role_id"` to preserve bit-exact
-        default schemas (34 unwired / 58 wired `v3` keys) and frozen benchmark references.
-      - Opt-in `include_wiring_role=True`: adds `"wiring_role_id"` (`(B, nmv)` `int64` tensor
-        in **public MV slot order**), masked strictly through
-        `batch.wiring_spec.policy_visible_role_id()` (returning `ROLE_UNKNOWN` wherever
-        `expose_role_to_policy` is `False` or `batch.wiring_spec is None`). Matches
-        `hflash.wiring.observe_wired(...)["wiring_role_id"]` bit-for-bit on wired batches
-        and NEVER leaks raw `wiring_spec`, unmasked roles, internal PID parameters, or
-        hidden simulation state.
+      - Default `include_wiring_role=False` omits `"wiring_role_id"`; opt-in `True` adds
+        public-MV-ordered `"wiring_role_id"` (`int64`, masked by `expose_role_to_policy`).
 
     CV limit semantics contract (#742):
-      - Default `include_cv_limit_semantics=False`: omits `"cv_lo_is_process_limit"` and
-        `"cv_hi_is_process_limit"` to preserve bit-exact default schemas and legacy
-        `cv_lo_active` / `cv_hi_active` behavior (which stays `1.0` on tracked CVs even when
-        `cv_lo` / `cv_hi` only represent a display range).
-      - Opt-in `include_cv_limit_semantics=True`: adds two unitless `0.0 / 1.0` masks of
-        shape `(B, ncv)` in **public CV slot order** (permuted via `row_perm`, masked to
-        `0.0` where `cv_mask <= 0.5`, and left untouched by physical/affine unit transforms):
-          * `"cv_lo_is_process_limit"`: `1.0` iff the current tick `k`'s lower bound on that
-            process CV (`cv_is_tracked > 0.5` or `cv_is_zone > 0.5`) is a real operator-
-            declared hard process limit (`isfinite(t["lo"]) & (t["lo"] > -5e5)`, matching
-            `linear_kernel.py`'s `viol` enforcement threshold); `0.0` otherwise.
-          * `"cv_hi_is_process_limit"`: `1.0` iff the current tick `k`'s upper bound on that
-            process CV is a real operator-declared hard process limit
-            (`isfinite(t["hi"]) & (t["hi"] < 5e5)`); `0.0` otherwise.
-      - Interpretation of `cv_lo` / `cv_hi` alongside these masks:
-          * When `cv_lo_is_process_limit == 1.0` (resp. `cv_hi_is_process_limit == 1.0`),
-            `cv_lo` (resp. `cv_hi`) carries the real hard process limit (for bounded zone CVs
-            and for tracked CVs built with `preserve_track_limits=True`), enforced by `viol`.
-          * When `cv_lo_is_process_limit == 0.0` (resp. `cv_hi_is_process_limit == 0.0`),
-            `cv_lo` (resp. `cv_hi`) carries only a display range (or DV/masked slot range)
-            and is NOT enforced as a hard constraint by `viol`.
-      - Strictly causal at tick `k` (derived solely from active task `t = batch.task(seg_at(k), k)`):
-        NEVER leaks future work orders, hidden `SimState.lo`/`SimState.hi`, or `rtgt`/`rhist`.
+      - Default `include_cv_limit_semantics=False` omits `"cv_lo_is_process_limit"` /
+        `"cv_hi_is_process_limit"`; opt-in `True` adds per-side hard-process-limit masks.
 
     Work-order target semantics (#727):
-      - `cv_target` always publishes the literal work-order setpoint `state.target`
-        together with `cv_is_tracked` (`c["trk"]`) and `cv_priority` (`t["cvw"]`).
-      - Hidden resting economic-push rows (`c["rst"] > 0`) are graded in the official
-        H5 physical loss `J` (`StepOut.erc`) against their delayed feasible steady-state
-        reference `state.rhist` rather than literal `cv_target`. Neither `c["rst"]` nor
-        `state.rhist`/`rtgt` is ever exposed in `Obs` (preserving zero-leakage conformance
-        Gates 3 & 7); external auditors evaluating public-only controllers can inspect both metrics
-        side by side via `hflash.bench.audit.compute_public_work_order_audit` or
-        `RolloutResult.work_order_audit`.
-
-    Write-point direction prior disclosure contract:
-      - Default `include_wp_dir_prior=False`: omits `"mv_wp_dir_known"` and
-        `"mv_wp_dir_provenance"` to preserve 100% bit-exact locked schemas (`OBS_KEYS_V1/V2/V3`
-        and existing frozen WorkOrder `controller_view_id` fingerprints).
-      - Opt-in `include_wp_dir_prior=True`: adds public-MV-ordered `"mv_wp_dir_known"`
-        (`(B, nmv)` float in `{0.0, 1.0}`, `1.0` iff active, not `unpaired`, write-point prior
-        verified, and `abs(gain_sign) > 0.5`) and `"mv_wp_dir_provenance"` (`(B, nmv)` `int64`
-        using `PRIOR_PROV_*` IDs, strictly masking hidden roles via
-        `PRIOR_PROV_CERTIFIED_ROLE_HIDDEN` / `PRIOR_PROV_UNKNOWN` when `expose_role_to_policy=False`).
+      - `cv_target` publishes the literal work-order setpoint `state.target`; hidden resting
+        economic-push rows (`c["rst"] > 0`) and `rhist`/`rtgt` are never exposed in `Obs`.
     """
-    profile = get_obs_profile(obs_version)
     c = batch.c
-    need_bound_keys = profile.supports("bound_active") or include_cv_limit_semantics
     seg_k = batch.seg_at(k)
-    t = batch.task(seg_k, k, subset=_OBS_TASK_SUBSET_BOUNDS if need_bound_keys else _OBS_TASK_SUBSET_BASE)
+    t = batch.task(seg_k, k, subset=_OBS_TASK_SUBSET)
     rowm = c["rowm"] * (1.0 - c["dvr"]) if batch.blind else c["rowm"]
     known = ((state.bad <= 0) & (~state.dropped)).to(state.y.dtype)
     age = torch.where(c["an_T"] > 0, state.age, 0.0)
     u_lo_pub = t["ulo"]
     u_hi_pub = t["uhi"]
-    mv_ach_pub: Optional[torch.Tensor] = None
-    mv_prev_ach_pub: Optional[torch.Tensor] = None
-    mv_sat_pub: Optional[torch.Tensor] = None
-    mv_ach_known_pub: Optional[torch.Tensor] = None
-    mv_prev_ach_known_pub: Optional[torch.Tensor] = None
-    mv_lim_conflict_pub: Optional[torch.Tensor] = None
     cap = batch.cap
     zero_mv: Optional[torch.Tensor] = None
     if cap is not None:
         cap_on = cap.active_at(k)
         nar = cap_on & cap.narrow_lim[:, None]
         u_lo_pub, u_hi_pub, lim_conflict = command_bounds(u_lo_pub, u_hi_pub, cap, nar, nar)
-        if profile.supports("mv_lim_conflict"):
-            mv_lim_conflict_pub = (lim_conflict & nar).to(state.u.dtype) * c["mvm"]
-    elif profile.supports("mv_lim_conflict"):
+        mv_lim_conflict_pub = (lim_conflict & nar).to(state.u.dtype) * c["mvm"]
+    else:
         zero_mv = torch.zeros_like(state.u)
         mv_lim_conflict_pub = zero_mv
     has_wired_rb = (
@@ -528,78 +478,97 @@ def observe(
     )
     has_indep_c_rb = (batch.wiring_spec is None) and ("rb_mode" in c)
     indep_rb_age_t: Optional[torch.Tensor] = None
-    indep_rb_valid_t: Optional[torch.Tensor] = None
-    indep_rb_val_t: Optional[torch.Tensor] = None
     wired_rb_pair_cached: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None
 
-    if profile.supports("mv_feedback") or has_wired_rb or has_indep_c_rb:
-        if has_wired_rb:
-            from hflash.wiring import compute_wired_readback_age_pair, compute_wired_readback_pair
+    if has_wired_rb:
+        from hflash.wiring import compute_wired_readback_age_pair, compute_wired_readback_pair
 
-            rb_val, rb_valid, prev_rb_val, prev_rb_valid = compute_wired_readback_pair(
-                batch, state, readback_mask=readback_mask, mask_readback=mask_readback
-            )
-            wired_rb_pair_cached = (rb_val, rb_valid, prev_rb_val, prev_rb_valid)
-            curr_age_t, _ = compute_wired_readback_age_pair(
-                batch, state, readback_mask=readback_mask, mask_readback=mask_readback
-            )
-            indep_rb_val_t = rb_val
-            indep_rb_valid_t = rb_valid
-            indep_rb_age_t = curr_age_t
-            if profile.supports("mv_feedback"):
-                prev_rb_valid_eff = prev_rb_valid if k > 0 else torch.zeros_like(prev_rb_valid)
-                mv_ach_pub = torch.where(rb_valid, rb_val, state.u)
-                mv_prev_ach_pub = torch.where(prev_rb_valid_eff, prev_rb_val, state.prev_u)
-                if state.mv_sat is not None:
-                    live_rb = rb_valid & (curr_age_t == 0)
-                    mv_sat_pub = torch.where(live_rb, state.mv_sat, 0.0)
-                else:
-                    if zero_mv is None:
-                        zero_mv = torch.zeros_like(state.u)
-                    mv_sat_pub = zero_mv
-                mv_ach_known_pub = rb_valid.to(state.u.dtype) * c["mvm"]
-                mv_prev_ach_known_pub = prev_rb_valid_eff.to(state.u.dtype) * c["mvm"]
-        elif has_indep_c_rb:
-            rb_val, rb_valid, prev_rb_val, prev_rb_valid, curr_age_t = _compute_independent_c_readback(
-                batch, state, k, readback_mask=readback_mask, mask_readback=mask_readback
-            )
-            indep_rb_val_t = rb_val
-            indep_rb_valid_t = rb_valid
-            indep_rb_age_t = curr_age_t
-            if profile.supports("mv_feedback"):
-                mv_ach_pub = torch.where(rb_valid, rb_val, state.u)
-                mv_prev_ach_pub = torch.where(prev_rb_valid, prev_rb_val, state.prev_u)
-                if state.mv_sat is not None:
-                    live_rb = rb_valid & (curr_age_t == 0)
-                    mv_sat_pub = torch.where(live_rb, state.mv_sat, 0.0)
-                else:
-                    if zero_mv is None:
-                        zero_mv = torch.zeros_like(state.u)
-                    mv_sat_pub = zero_mv
-                mv_ach_known_pub = rb_valid.to(state.u.dtype) * c["mvm"]
-                mv_prev_ach_known_pub = prev_rb_valid.to(state.u.dtype) * c["mvm"]
-        elif profile.supports("mv_feedback"):
-            if cap is not None:
-                exp_m = cap.expose_obs[:, None]
-                mv_ach_pub = torch.where(exp_m, state.xv, state.u)
-                pxv = state.prev_xv if state.prev_xv is not None else state.xv
-                mv_prev_ach_pub = torch.where(exp_m, pxv, state.prev_u)
-                if state.mv_sat is not None:
-                    mv_sat_pub = torch.where(exp_m, state.mv_sat, 0.0)
-                else:
-                    if zero_mv is None:
-                        zero_mv = torch.zeros_like(state.u)
-                    mv_sat_pub = zero_mv
-                mv_ach_known_pub = exp_m.expand_as(state.u).to(state.u.dtype) * c["mvm"]
-                if k > 0:
-                    mv_prev_ach_known_pub = mv_ach_known_pub
-                else:
-                    if zero_mv is None:
-                        zero_mv = torch.zeros_like(state.u)
-                    mv_prev_ach_known_pub = zero_mv
+        rb_val, rb_valid, prev_rb_val, prev_rb_valid = compute_wired_readback_pair(
+            batch, state, readback_mask=readback_mask, mask_readback=mask_readback
+        )
+        wired_rb_pair_cached = (rb_val, rb_valid, prev_rb_val, prev_rb_valid)
+        curr_age_t, _ = compute_wired_readback_age_pair(
+            batch, state, readback_mask=readback_mask, mask_readback=mask_readback
+        )
+        indep_rb_age_t = curr_age_t
+        prev_rb_valid_eff = prev_rb_valid if k > 0 else torch.zeros_like(prev_rb_valid)
+        mv_ach_pub = torch.where(rb_valid, rb_val, state.u)
+        mv_prev_ach_pub = torch.where(prev_rb_valid_eff, prev_rb_val, state.prev_u)
+        if state.mv_sat is not None:
+            live_rb = rb_valid & (curr_age_t == 0)
+            mv_sat_pub = torch.where(live_rb, state.mv_sat, 0.0)
+        else:
+            if zero_mv is None:
+                zero_mv = torch.zeros_like(state.u)
+            mv_sat_pub = zero_mv
+        mv_ach_known_pub = rb_valid.to(state.u.dtype) * c["mvm"]
+        mv_prev_ach_known_pub = prev_rb_valid_eff.to(state.u.dtype) * c["mvm"]
+    elif has_indep_c_rb:
+        rb_val, rb_valid, prev_rb_val, prev_rb_valid, curr_age_t = _compute_independent_c_readback(
+            batch, state, k, readback_mask=readback_mask, mask_readback=mask_readback
+        )
+        indep_rb_age_t = curr_age_t
+        mv_ach_pub = torch.where(rb_valid, rb_val, state.u)
+        mv_prev_ach_pub = torch.where(prev_rb_valid, prev_rb_val, state.prev_u)
+        if state.mv_sat is not None:
+            live_rb = rb_valid & (curr_age_t == 0)
+            mv_sat_pub = torch.where(live_rb, state.mv_sat, 0.0)
+        else:
+            if zero_mv is None:
+                zero_mv = torch.zeros_like(state.u)
+            mv_sat_pub = zero_mv
+        mv_ach_known_pub = rb_valid.to(state.u.dtype) * c["mvm"]
+        mv_prev_ach_known_pub = prev_rb_valid.to(state.u.dtype) * c["mvm"]
+    else:
+        if cap is not None:
+            exp_m = cap.expose_obs[:, None]
+            mv_ach_pub = torch.where(exp_m, state.xv, state.u)
+            pxv = state.prev_xv if state.prev_xv is not None else state.xv
+            mv_prev_ach_pub = torch.where(exp_m, pxv, state.prev_u)
+            if state.mv_sat is not None:
+                mv_sat_pub = torch.where(exp_m, state.mv_sat, 0.0)
             else:
-                # Fixed schema slots with explicit known=0 masks (uses public commanded `u`/`prev_u`,
-                # NEVER hidden `xv`/`mv_sat`, so unexposed units remain 100% peer-independent & leak-free).
+                if zero_mv is None:
+                    zero_mv = torch.zeros_like(state.u)
+                mv_sat_pub = zero_mv
+            mv_ach_known_pub = exp_m.expand_as(state.u).to(state.u.dtype) * c["mvm"]
+            if k > 0:
+                mv_prev_ach_known_pub = mv_ach_known_pub
+            else:
+                if zero_mv is None:
+                    zero_mv = torch.zeros_like(state.u)
+                mv_prev_ach_known_pub = zero_mv
+        else:
+            # Fixed schema slots with explicit known=0 masks (uses public commanded `u`/`prev_u`,
+            # NEVER hidden `xv`/`mv_sat`, so unexposed units remain 100% peer-independent & leak-free).
+            if zero_mv is None:
+                zero_mv = torch.zeros_like(state.u)
+            mv_ach_pub = state.u
+            mv_prev_ach_pub = state.prev_u
+            mv_sat_pub = zero_mv
+            mv_ach_known_pub = zero_mv
+            mv_prev_ach_known_pub = zero_mv
+        if batch.wiring_spec is not None or readback_mask is not None or mask_readback:
+            from hflash.wiring import compute_wired_readback_pair
+
+            if batch.wiring_spec is not None and state.wiring_state is not None:
+                rb_val, rb_valid, prev_rb_val, prev_rb_valid = compute_wired_readback_pair(
+                    batch, state, readback_mask=readback_mask, mask_readback=mask_readback
+                )
+                wired_rb_pair_cached = (rb_val, rb_valid, prev_rb_val, prev_rb_valid)
+                prev_rb_valid_eff = prev_rb_valid if k > 0 else torch.zeros_like(prev_rb_valid)
+                if cap is None:
+                    mv_ach_pub = torch.where(rb_valid, rb_val, state.u)
+                    mv_prev_ach_pub = torch.where(prev_rb_valid_eff, prev_rb_val, state.prev_u)
+                    mv_ach_known_pub = rb_valid.to(state.u.dtype) * c["mvm"]
+                    mv_prev_ach_known_pub = prev_rb_valid_eff.to(state.u.dtype) * c["mvm"]
+                elif mask_readback or readback_mask is not None:
+                    mv_ach_pub = torch.where(rb_valid, mv_ach_pub, state.u)
+                    mv_prev_ach_pub = torch.where(prev_rb_valid_eff, mv_prev_ach_pub, state.prev_u)
+                    mv_sat_pub = torch.where(rb_valid, mv_sat_pub, 0.0)
+                    mv_ach_known_pub = mv_ach_known_pub * rb_valid.to(state.u.dtype)
+                    mv_prev_ach_known_pub = mv_prev_ach_known_pub * prev_rb_valid_eff.to(state.u.dtype)
+            elif mask_readback:
                 if zero_mv is None:
                     zero_mv = torch.zeros_like(state.u)
                 mv_ach_pub = state.u
@@ -607,76 +576,41 @@ def observe(
                 mv_sat_pub = zero_mv
                 mv_ach_known_pub = zero_mv
                 mv_prev_ach_known_pub = zero_mv
-            if batch.wiring_spec is not None or readback_mask is not None or mask_readback:
-                from hflash.wiring import compute_wired_readback_pair
+            elif readback_mask is not None:
+                rm = torch.as_tensor(readback_mask, dtype=torch.bool, device=state.u.device)
+                if rm.ndim == 0:
+                    rm = rm.expand_as(state.u)
+                elif rm.ndim == 1:
+                    rm = rm[None, :].expand_as(state.u) if rm.shape[0] == state.u.shape[1] else rm[:, None].expand_as(state.u)
+                mv_ach_pub = torch.where(rm, state.u, mv_ach_pub)
+                mv_prev_ach_pub = torch.where(rm, state.prev_u, mv_prev_ach_pub)
+                mv_sat_pub = torch.where(rm, 0.0, mv_sat_pub)
+                mv_ach_known_pub = torch.where(rm, 0.0, mv_ach_known_pub)
+                mv_prev_ach_known_pub = torch.where(rm, 0.0, mv_prev_ach_known_pub)
 
-                if batch.wiring_spec is not None and state.wiring_state is not None:
-                    rb_val, rb_valid, prev_rb_val, prev_rb_valid = compute_wired_readback_pair(
-                        batch, state, readback_mask=readback_mask, mask_readback=mask_readback
-                    )
-                    wired_rb_pair_cached = (rb_val, rb_valid, prev_rb_val, prev_rb_valid)
-                    prev_rb_valid_eff = prev_rb_valid if k > 0 else torch.zeros_like(prev_rb_valid)
-                    if cap is None:
-                        mv_ach_pub = torch.where(rb_valid, rb_val, state.u)
-                        mv_prev_ach_pub = torch.where(prev_rb_valid_eff, prev_rb_val, state.prev_u)
-                        mv_ach_known_pub = rb_valid.to(state.u.dtype) * c["mvm"]
-                        mv_prev_ach_known_pub = prev_rb_valid_eff.to(state.u.dtype) * c["mvm"]
-                    elif mask_readback or readback_mask is not None:
-                        mv_ach_pub = torch.where(rb_valid, mv_ach_pub, state.u)
-                        mv_prev_ach_pub = torch.where(prev_rb_valid_eff, mv_prev_ach_pub, state.prev_u)
-                        mv_sat_pub = torch.where(rb_valid, mv_sat_pub, 0.0)
-                        mv_ach_known_pub = mv_ach_known_pub * rb_valid.to(state.u.dtype)
-                        mv_prev_ach_known_pub = mv_prev_ach_known_pub * prev_rb_valid_eff.to(state.u.dtype)
-                elif mask_readback:
-                    if zero_mv is None:
-                        zero_mv = torch.zeros_like(state.u)
-                    mv_ach_pub = state.u
-                    mv_prev_ach_pub = state.prev_u
-                    mv_sat_pub = zero_mv
-                    mv_ach_known_pub = zero_mv
-                    mv_prev_ach_known_pub = zero_mv
-                elif readback_mask is not None:
-                    rm = torch.as_tensor(readback_mask, dtype=torch.bool, device=state.u.device)
-                    if rm.ndim == 0:
-                        rm = rm.expand_as(state.u)
-                    elif rm.ndim == 1:
-                        rm = rm[None, :].expand_as(state.u) if rm.shape[0] == state.u.shape[1] else rm[:, None].expand_as(state.u)
-                    mv_ach_pub = torch.where(rm, state.u, mv_ach_pub)
-                    mv_prev_ach_pub = torch.where(rm, state.prev_u, mv_prev_ach_pub)
-                    mv_sat_pub = torch.where(rm, 0.0, mv_sat_pub)
-                    mv_ach_known_pub = torch.where(rm, 0.0, mv_ach_known_pub)
-                    mv_prev_ach_known_pub = torch.where(rm, 0.0, mv_prev_ach_known_pub)
-
-    lo_act_pub: Optional[torch.Tensor] = None
-    hi_act_pub: Optional[torch.Tensor] = None
-    if profile.supports("bound_active"):
-        trk_b = c["trk"] > 0
-        zon_b = c["zon"] > 0
-        lo_act_pub = (
-            t["lo_active"]
-            if "lo_active" in t
-            else (trk_b | (zon_b & (t["lo"] > -5e5))).to(t["lo"].dtype)
-        )
-        hi_act_pub = (
-            t["hi_active"]
-            if "hi_active" in t
-            else (trk_b | (zon_b & (t["hi"] < 5e5))).to(t["hi"].dtype)
-        )
+    trk_b = c["trk"] > 0
+    zon_b = c["zon"] > 0
+    lo_act_pub = (
+        t["lo_active"]
+        if "lo_active" in t
+        else (trk_b | (zon_b & (t["lo"] > -5e5))).to(t["lo"].dtype)
+    )
+    hi_act_pub = (
+        t["hi_active"]
+        if "hi_active" in t
+        else (trk_b | (zon_b & (t["hi"] < 5e5))).to(t["hi"].dtype)
+    )
     lo_proc_pub: Optional[torch.Tensor] = None
     hi_proc_pub: Optional[torch.Tensor] = None
     if include_cv_limit_semantics:
-        prc_b = (c["trk"] > 0) | (c["zon"] > 0)
+        prc_b = trk_b | zon_b
         if "prc" in c:
             prc_b = prc_b & (c["prc"] > 0)
         lo_proc_pub = (prc_b & torch.isfinite(t["lo"]) & (t["lo"] > -5e5)).to(t["lo"].dtype)
         hi_proc_pub = (prc_b & torch.isfinite(t["hi"]) & (t["hi"] < 5e5)).to(t["hi"].dtype)
     gain_sign_pub = c["psign"]
     if batch.wiring_spec is not None:
-        # Never expose bare-actuator `psign` as a verified write-point direction on uncertified
-        # `outer_pi_sp`, `unknown`, or explicitly undisclosed write points (preserve `pairing` link
-        # provenance with unknown direction `0.0` unless verified/certified on `CompiledWiring`;
-        # bit-exact for unwired, `direct_actuator`, and `built_in_sp` defaults).
-        from hflash.wiring import ROLE_OUTER_PI_SP
+        from hflash.wiring import ROLE_OUTER_PI_SP, policy_visible_wp_dir_disclosure
 
         wspec = batch.wiring_spec
         dev_gs = gain_sign_pub.device
@@ -686,11 +620,6 @@ def observe(
         cert_sgn = wspec.certified_gain_sign.to(device=dev_gs, dtype=gain_sign_pub.dtype)
         known_sgn = torch.where(is_outer | (cert_sgn.abs() > 0.5), cert_sgn, gain_sign_pub)
         gain_sign_pub = torch.where(wp_known, known_sgn, 0.0)
-    mv_wp_dir_known_pub: Optional[torch.Tensor] = None
-    mv_wp_dir_prov_pub: Optional[torch.Tensor] = None
-    if include_wp_dir_prior:
-        from hflash.wiring import policy_visible_wp_dir_disclosure
-
         mv_wp_dir_known_pub, mv_wp_dir_prov_pub = policy_visible_wp_dir_disclosure(
             batch,
             gain_sign_pub,
@@ -699,6 +628,15 @@ def observe(
             device=state.u.device,
             dtype=state.u.dtype,
         )
+    else:
+        mvm_b = c["mvm"] > 0.5
+        if unpaired:
+            known_b = torch.zeros_like(mvm_b)
+            mv_wp_dir_prov_pub = torch.full(mvm_b.shape, 4, dtype=torch.long, device=state.u.device)
+        else:
+            known_b = mvm_b & (gain_sign_pub.abs() > 0.5)
+            mv_wp_dir_prov_pub = torch.where(known_b, 0, 4).to(dtype=torch.long)
+        mv_wp_dir_known_pub = known_b.to(dtype=state.u.dtype)
     # Publish literal work-order `state.target` (`cv_target`) alongside `trk`/`cvw`.
     # Resting economic-push rows (`c["rst"] > 0`) are intentionally NOT disclosed here so
     # controllers receive zero hidden steady-state (`rhist`/`rtgt`) leakage (#727); see
@@ -770,7 +708,7 @@ def observe(
         if has_wired_rb or has_indep_c_rb:
             out_dt = obs["mv_pos"].dtype
             dev_o = obs["mv_pos"].device
-            assert indep_rb_age_t is not None and indep_rb_valid_t is not None and indep_rb_val_t is not None
+            assert indep_rb_age_t is not None
             mvm_o = c["mvm"].to(device=dev_o, dtype=out_dt)
             age_o = indep_rb_age_t.to(device=dev_o, dtype=out_dt) * mvm_o
             if units == "physical":
@@ -778,20 +716,8 @@ def observe(
             if batch.mv_perm is not None:
                 mp = batch.mv_perm.to(device=dev_o, dtype=torch.long)
                 age_o = age_o.index_select(-1, mp) if mp.ndim == 1 else torch.gather(age_o, -1, mp)
-            if "mv_achieved" in obs and "mv_ach_known" in obs:
-                mv_actual_out = obs["mv_achieved"]
-                mv_actual_known_out = obs["mv_ach_known"]
-            else:
-                k_o = indep_rb_valid_t.to(device=dev_o, dtype=out_dt) * mvm_o
-                v_o = torch.where(indep_rb_valid_t.to(dev_o), indep_rb_val_t.to(dev_o, out_dt), state.u.to(dev_o, out_dt)) * mvm_o
-                if batch.mv_perm is not None:
-                    mp = batch.mv_perm.to(device=dev_o, dtype=torch.long)
-                    k_o = k_o.index_select(-1, mp) if mp.ndim == 1 else torch.gather(k_o, -1, mp)
-                    v_o = v_o.index_select(-1, mp) if mp.ndim == 1 else torch.gather(v_o, -1, mp)
-                mv_actual_out = v_o
-                mv_actual_known_out = k_o
-            out_obs["mv_actual"] = mv_actual_out
-            out_obs["mv_actual_known"] = mv_actual_known_out
+            out_obs["mv_actual"] = obs["mv_achieved"]
+            out_obs["mv_actual_known"] = obs["mv_ach_known"]
             out_obs["mv_actual_age"] = age_o
         if include_wiring_role:
             from hflash.wiring import policy_visible_wiring_role_id

@@ -6,7 +6,7 @@ Verifies:
        - `mv_write_point_sp_readback` vs `mv_write_point_pos` on `mv_sp_readback_known`: 33/33 -> 33/33
        - `mv_sp_readback` vs `mv_achieved` on `mv_sp_readback_known`: 33/33 -> 33/33
      plus zero-mask preservation on unknown SP readback slots and inactive MV slots,
-     and support for `observe_wired`, `obs_version="v1"`, NumPy arrays, and 1D unbatched slices.
+     and support for `observe_wired`, NumPy arrays, and 1D unbatched slices.
   2. Multi-step non-zero lag / delayed readback (`k > 0`, `sp != readback`):
        - Exact physical difference scaling (`mv_scale` for same-dim actuator/built-in SP,
          `cv_scale` for outer-PI SP PV-unit write points)
@@ -68,7 +68,7 @@ def _perm_mv(t: torch.Tensor, mv_perm: torch.Tensor | None) -> torch.Tensor:
 def test_issue_737_exact_repro_dev_wired_normal_12x5() -> None:
     b = build_dev_diag_batch("dev-wired-normal-12x5")
     st0 = reset(b)
-    x = observe(b, st0, 0, units="physical", obs_version="v3")
+    x = observe(b, st0, 0, units="physical")
     y = apply_affine_unit_transform(
         x, cv_scale=1.8, cv_offset=273.15, mv_scale=10.0, mv_offset=20.0
     )
@@ -145,16 +145,11 @@ def test_issue_737_exact_repro_dev_wired_normal_12x5() -> None:
     ):
         assert bool((y[k][inact] == 0.0).all().item()), f"Inactive slot corrupted on {k}"
 
-    # Verify observe_wired, obs_version='v1' (mv_actual without mv_achieved), NumPy & 1D unbatched slices
-    xw = observe_wired(b, st0, 0, units="physical", obs_version="v3")
+    # Verify observe_wired, NumPy & 1D unbatched slices
+    xw = observe_wired(b, st0, 0, units="physical")
     yw = apply_affine_unit_transform(xw, cv_scale=1.8, cv_offset=273.15, mv_scale=10.0, mv_offset=20.0)
     assert torch.equal(yw["mv_actual"], yw["mv_achieved"])
     assert torch.equal(yw["mv_write_point_sp_readback"], y["mv_write_point_sp_readback"])
-
-    xv1 = observe(b, st0, 0, units="physical", obs_version="v1")
-    assert "mv_achieved" not in xv1 and "mv_actual" in xv1
-    yv1 = apply_affine_unit_transform(xv1, cv_scale=1.8, cv_offset=273.15, mv_scale=10.0, mv_offset=20.0)
-    assert torch.allclose(yv1["mv_actual"].double(), y["mv_actual"].double(), atol=1e-5)
 
     x_np_1d = {k: (v[2].cpu().numpy() if isinstance(v, torch.Tensor) and v.ndim >= 1 else v) for k, v in x.items()}
     y_np_1d = apply_affine_unit_transform(x_np_1d, cv_scale=1.8, cv_offset=273.15, mv_scale=10.0, mv_offset=20.0)
@@ -182,7 +177,7 @@ def test_delayed_readback_physical_difference_and_prev_sp_continuity() -> None:
     nonzero_op_sp_diffs = 0
 
     for k in range(6):
-        x = observe(b, st, k, units="physical", obs_version="v3")
+        x = observe(b, st, k, units="physical")
         x64 = {kk: (vv.double() if isinstance(vv, torch.Tensor) and vv.is_floating_point() else vv) for kk, vv in x.items()}
         y64 = apply_affine_unit_transform(x64, cv_scale=a_cv, cv_offset=b_cv, mv_scale=a_mv, mv_offset=b_mv)
 
@@ -322,8 +317,8 @@ def test_outer_pi_sp_exact_equivalence_with_hflash_phys_map() -> None:
         st0 = wo.initial_state.clone()
         st1 = wo.initial_state.clone()
         for k in range(6):
-            obs0 = observe(b0, st0, k, units="physical", obs_version="v3")
-            obs1_gt = observe(b1, st1, k, units="physical", obs_version="v3")
+            obs0 = observe(b0, st0, k, units="physical")
+            obs1_gt = observe(b1, st1, k, units="physical")
             obs1_aug = apply_affine_unit_transform(
                 obs0, cv_scale=a_cv, cv_offset=b_cv, mv_scale=a_mv, mv_offset=b_mv
             )
@@ -339,7 +334,7 @@ def test_outer_pi_sp_exact_equivalence_with_hflash_phys_map() -> None:
             st1, _ = step(b1, st1, act, k, calm=True, unpermute=True)
 
     # Explicit outer_sp_scale / outer_sp_offset / outer_sp_mask override
-    obs0 = observe(b0, wo.initial_state, 0, units="physical", obs_version="v3")
+    obs0 = observe(b0, wo.initial_state, 0, units="physical")
     outer_pub = _perm_mv(b0.wiring_spec.role_id == ROLE_OUTER_PI_SP, b0.mv_perm)
     obs_custom = apply_affine_unit_transform(
         obs0,
@@ -399,7 +394,7 @@ def test_unknown_role_and_unwired_batches_unit_consistency() -> None:
         ],
     )
     st_u = reset(b_unk, calm=True)
-    obs_u = observe(b_unk, st_u, 0, units="physical", obs_version="v3")
+    obs_u = observe(b_unk, st_u, 0, units="physical")
     y_u = apply_affine_unit_transform(obs_u, cv_scale=1.8, cv_offset=273.15, mv_scale=10.0, mv_offset=20.0)
     # Channel 0 (unknown + actuator_pos): downstream valve units (10*v + 20)
     assert torch.allclose(y_u["mv_achieved"][:, 0], obs_u["mv_achieved"][:, 0].double() * 10.0 + 20.0, atol=1e-10)
@@ -415,7 +410,7 @@ def test_unknown_role_and_unwired_batches_unit_consistency() -> None:
     b_unw = PR.build(2, seed=7372, dims=(6, 3, 1, 1), family="standard_v2", device="cpu", faults=0.0, permute_slots=True)
     b_unw.c["rb_mode"] = torch.zeros((2, 3), dtype=torch.long)
     b_unw.c["rb_delay"] = torch.ones((2, 3), dtype=torch.long)
-    obs_unw = observe(b_unw, reset(b_unw, calm=True), 0, units="physical", obs_version="v3")
+    obs_unw = observe(b_unw, reset(b_unw, calm=True), 0, units="physical")
     y_unw = apply_affine_unit_transform(obs_unw, cv_scale=1.8, cv_offset=273.15, mv_scale=10.0, mv_offset=20.0)
     assert torch.equal(y_unw["mv_actual"], y_unw["mv_achieved"])
     assert y_unw["mv_pos"].dtype == torch.float64
@@ -464,8 +459,8 @@ def test_wired_clean_v2_and_m2_legacy_gauge_invariance(
     tr_a = None
     tr_b = None
     for k in range(6):
-        oa = observe(b, st_a, k, units="physical", obs_version="v3")
-        ob_raw = observe(b, st_b, k, units="physical", obs_version="v3")
+        oa = observe(b, st_a, k, units="physical")
+        ob_raw = observe(b, st_b, k, units="physical")
         ob64 = {kk: (vv.double() if isinstance(vv, torch.Tensor) and vv.is_floating_point() else vv) for kk, vv in ob_raw.items()}
         ob = apply_affine_unit_transform(
             ob64, cv_scale=1.8, cv_offset=273.15, mv_scale=mv_scale, mv_offset=mv_offset

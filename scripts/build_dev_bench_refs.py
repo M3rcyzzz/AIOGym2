@@ -52,15 +52,15 @@ from hflash.bench.scale import BENCH_VERSION, compute_tau_floor, dumps_strict
 from hflash.control.baselines import Hold, StaticMPC
 from hflash.control.dmc import DMCSolver, effective_horizon, effective_unit_horizons
 from hflash.control.oracle import (
+    BATCH_DIGEST,
     ExactLinearNow,
     OracleNMPC,
     _active_actuator_faults,
-    batch_digest_version,
     compute_batch_sha256,
 )
 from hflash.core.step import observe, reset, step, step_pure
 from hflash.core.types import L_FAIL, ProcessBatch, SimState
-from hflash.protocol.obs import DEFAULT_OBS_VERSION, permute_action
+from hflash.protocol.obs import permute_action
 from hflash.wiring import ROLE_BUILT_IN_SP, ROLE_OUTER_PI_SP, compute_write_point_geometry
 
 SCHEMA_VERSION: str = "aio-dev-bench-refs/1.0"
@@ -321,7 +321,7 @@ def _rollout_exact(
 
     for k in range(steps):
         k_abs = k_start + k
-        obs = observe(batch, st, k_abs, units=units, unpaired=eff_unpaired, obs_version=DEFAULT_OBS_VERSION)
+        obs = observe(batch, st, k_abs, units=units, unpaired=eff_unpaired)
         if probe_dev is not None and k < probe_len:
             raw_a = probe_dev[k]
         elif privileged:
@@ -578,15 +578,14 @@ def _assemble_single_suite_ref(
     if omni_scored is not None:
         scores["omniplan"] = _score_vector(omni_scored, hold_scored, oracle_scored, normalizable=normalizable, suite=suite_name)
 
-    digest_ver = batch_digest_version([batch], version="auto")
     entry: dict[str, Any] = {
         "status": "scored" if normalizable else "raw_only",
         "normalizable": bool(normalizable),
         "norm_reason": norm_reason,
         "n_units": n,
         "steps": int(steps),
-        "batch_sha256": compute_batch_sha256([batch], version="auto"),
-        "batch_digest": digest_ver,
+        "batch_sha256": compute_batch_sha256([batch]),
+        "batch_digest": BATCH_DIGEST,
         "tau_floor": round(tau_floor, 6),
         "anchor_sources": used_sources,
         "anchor_audit": {"passed": bool(ag.passed), "detail": ag.detail},
@@ -708,7 +707,6 @@ def build_mode_refs(
                 prehistory_steps=eff_pre_steps,
                 probe_amp=0.25,
                 units="physical",
-                obs_version=DEFAULT_OBS_VERSION,
                 calm=False,
                 initial_state=cold_st,
             )
@@ -843,15 +841,14 @@ def build_mode_refs(
                     scores_b[k_sc] = round(float(np.mean([float(v) for v in vals])), 4)
                 elif k_sc != "omniplan":
                     scores_b[k_sc] = None
-            digest_ver_b = batch_digest_version([b], version="auto")
             entry_b: dict[str, Any] = {
                 "status": "scored" if all_norm else "raw_only",
                 "normalizable": bool(all_norm),
                 "norm_reason": norm_reason,
                 "n_units": int(b.n),
                 "steps": int(steps),
-                "batch_sha256": compute_batch_sha256([b], version="auto"),
-                "batch_digest": digest_ver_b,
+                "batch_sha256": compute_batch_sha256([b]),
+                "batch_digest": BATCH_DIGEST,
                 "primary_arms": list(BLIND_PRIMARY_ARMS),
                 "arms": arm_refs,
                 "hold_mean_scored_loss": round(float(np.mean([arm_refs[a]["hold_mean_scored_loss"] for a in BLIND_PRIMARY_ARMS])), 6),
