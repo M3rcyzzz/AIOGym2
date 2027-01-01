@@ -500,3 +500,40 @@ def test_b3_fastpath_and_rloo_v2_and_cli_smoke() -> None:
         assert flag_name in proc.stdout
         assert "day1_wired_rich" in proc.stdout
         assert "--warm-history-mode" in proc.stdout
+
+
+def test_causal_audit_transient_sensor_fault_denom_matches_window_union() -> None:
+    """Regression test for #827 #8273144176: initial sensor faults (`s.bad[:, :n] = 2`)
+    that recover inside the audit window MUST NOT inflate `visible_cv_frac` above 1.0 (3600% bug).
+    Both trajectories' jointly valid non-DV CVs per tick form the denominator union over the window."""
+    from hflash.plants.long_delay_handover import make_long_delay_pid_handover_batch
+
+    b, st, *_ = make_long_delay_pid_handover_batch(
+        83100329,
+        12,
+        3,
+        2,
+        delay_range=(16, 16),
+        rhp_prob=0.45,
+        prehistory_ticks=0,
+        permute_slots=True,
+    )
+    for n in (0, 1, 2, 3):
+        s = st.clone()
+        if n > 0:
+            s.bad[:, :n] = 2
+        res = audit_warm_history_causal_visibility(b, state=s, steps=64, seed=550374893)
+        assert res.n_valid_cvs == 36, f"n={n}: expected window union n_valid_cvs=36, got {res.n_valid_cvs}"
+        assert res.n_visible_cvs == 36, f"n={n}: expected n_visible_cvs=36, got {res.n_visible_cvs}"
+        assert res.first_visible_cv_tick == 17, f"n={n}: expected first tick 17, got {res.first_visible_cv_tick}"
+        assert 0.0 <= res.visible_cv_frac <= 1.0
+        assert res.visible_cv_frac == pytest.approx(1.0, abs=1e-9)
+
+    # Persistent fault across entire window -> 0 jointly valid CVs, 0 visible CVs, exact 0.0 frac
+    s_all_bad = st.clone()
+    s_all_bad.bad[:, :] = 200
+    res_bad = audit_warm_history_causal_visibility(b, state=s_all_bad, steps=16, seed=550374893)
+    assert res_bad.n_valid_cvs == 0
+    assert res_bad.n_visible_cvs == 0
+    assert res_bad.visible_cv_frac == 0.0
+    assert res_bad.first_visible_cv_tick is None
