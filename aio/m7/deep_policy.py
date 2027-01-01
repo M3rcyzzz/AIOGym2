@@ -521,7 +521,12 @@ class DeepCoupledGraphBlock(nn.Module):
         self.out_proj = nn.Linear(self.d_ch, self.d_ch, bias=False)
         self.q_norm = RMSNorm(self.head_dim)
         self.k_norm = RMSNorm(self.head_dim)
-        self.log_n_alpha = nn.Parameter(torch.full((self.n_heads,), 0.2))
+        # When `selective_graph=True`, `attn_sink` (`attn_sink_bias + log(n_phys)`) already provides exact
+        # O(N) scale invariance; applying `log_n_alpha` query amplification on top fights the sink and
+        # breaks N=1..48 loop-count invariance by inflating random cross-loop q*k noise at N=48.
+        self.log_n_alpha: Optional[nn.Parameter] = (
+            None if self.selective_graph else nn.Parameter(torch.full((self.n_heads,), 0.2))
+        )
         self.edge_to_bias_c2m = nn.Linear(self.d_edge, self.n_heads, bias=False)
         self.edge_to_bias_m2c = nn.Linear(self.d_edge, self.n_heads, bias=False)
         nn.init.normal_(self.edge_to_bias_c2m.weight, std=0.01)
@@ -730,10 +735,13 @@ class DeepCoupledGraphBlock(nn.Module):
 
         qkv = self.qkv_proj(self.norm_attn(x)).reshape(N_bt, N, 3, H, dh)
         q, k, v = (qkv[:, :, i].transpose(1, 2) for i in range(3))
-        q_scale = (1.0 + F.softplus(self.log_n_alpha.float())[None, :, None, None] * log_n[:, None, None, None]).to(
-            q.dtype
-        )
-        q, k = self.q_norm(q) * q_scale, self.k_norm(k)
+        if self.log_n_alpha is not None:
+            q_scale = (1.0 + F.softplus(self.log_n_alpha.float())[None, :, None, None] * log_n[:, None, None, None]).to(
+                q.dtype
+            )
+            q, k = self.q_norm(q) * q_scale, self.k_norm(k)
+        else:
+            q, k = self.q_norm(q), self.k_norm(k)
 
         en = self.norm_edge(e_cm)
         hp = has_prior_slot.to(en.dtype)
@@ -1348,11 +1356,30 @@ class M7DeepPolicy(M6Policy):
             L_p,
         )
 
+    def _readout_edge_gate_logit(
+        self, e_cm: torch.Tensor, has_prior_slot: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        """Reuse `blocks[-1]`'s `sel_bce`-supervised selective gate logit for `TwoIterLatentReadout`."""
+        if not self.cfg.selective_graph:
+            return None
+        last_blk = self.blocks[-1]
+        assert isinstance(last_blk, DeepCoupledGraphBlock)
+        if last_blk.sel_c2m is None or last_blk.sel_prior_c2m is None:
+            return None
+        assert last_blk.sel_c2m.bias is not None
+        with torch.amp.autocast(device_type=e_cm.device.type, enabled=False):
+            en_f = last_blk.norm_edge(e_cm).float()
+            return (
+                F.linear(en_f, last_blk.sel_c2m.weight.float(), last_blk.sel_c2m.bias.float())[..., 0]
+                + last_blk.sel_prior_c2m.float() * has_prior_slot.float()
+            )
+
     def _deep_readout_compact_core(
         self,
         h_cv_o: torch.Tensor,
         h_mv_o: torch.Tensor,
         e_cm: torch.Tensor,
+        has_prior_slot: torch.Tensor,
         cv_mask: torch.Tensor,
         mv_mask: torch.Tensor,
         s_sign: torch.Tensor,
@@ -1360,9 +1387,11 @@ class M7DeepPolicy(M6Policy):
         mm_f = mv_mask.float()
         mu_init = self.mu_head(h_mv_o)[..., 0].float() * mm_f
         if self.latent_readout is not None:
+            eg_logit = self._readout_edge_gate_logit(e_cm, has_prior_slot)
             mu_phys = (
                 self.latent_readout(
-                    h_cv_o, h_mv_o, e_cm, mu_init, cv_mask, mv_mask, mv_weight=mv_mask, dual_mv=None
+                    h_cv_o, h_mv_o, e_cm, mu_init, cv_mask, mv_mask,
+                    mv_weight=mv_mask, dual_mv=None, edge_gate_logit=eg_logit,
                 ).float()
                 * mm_f
             )
@@ -1380,6 +1409,7 @@ class M7DeepPolicy(M6Policy):
         h_cv_o: torch.Tensor,
         h_mv_o: torch.Tensor,
         e_cm: torch.Tensor,
+        has_prior_slot: torch.Tensor,
         cv_mask: torch.Tensor,
         mv_mask: torch.Tensor,
         s_sign: torch.Tensor,
@@ -1398,10 +1428,13 @@ class M7DeepPolicy(M6Policy):
             # and dual MVs into (+can, -can) pairs so `_reconcile_dual_action` is exact for both!
             h_mv_can = _swap_mv_slots(h_mv_o, s_sign, -2)
             e_cm_can = _swap_mv_slots(e_cm, s_sign, -2)
+            hp_can = _swap_mv_slots(has_prior_slot, s_sign, -1)
             mm_can = _swap_mv_slots(mm_slot, s_sign, -1)
             w_can = _swap_mv_slots(w_slot, s_sign, -1)
+            eg_logit = self._readout_edge_gate_logit(e_cm_can, hp_can)
             mu_s = self.latent_readout(
-                h_cv_o, h_mv_can, e_cm_can, mu_can_init, cv_mask, mm_can, mv_weight=w_can, dual_mv=dual_b
+                h_cv_o, h_mv_can, e_cm_can, mu_can_init, cv_mask, mm_can,
+                mv_weight=w_can, dual_mv=dual_b, edge_gate_logit=eg_logit,
             ).float()
         else:
             mu_s = mu_can_init
@@ -1422,6 +1455,7 @@ class M7DeepPolicy(M6Policy):
         h_cv_o: torch.Tensor,
         h_mv_o: torch.Tensor,
         e_cm: torch.Tensor,
+        has_prior_slot: torch.Tensor,
         cv_mask: torch.Tensor,
         mv_mask: torch.Tensor,
         s_sign: torch.Tensor,
@@ -1453,7 +1487,7 @@ class M7DeepPolicy(M6Policy):
                 if T <= chunk_t:
                     fn_c = self._compiled_fns.get(key, self._deep_readout_compact_core) if can_comp else self._deep_readout_compact_core
                     return torch.utils.checkpoint.checkpoint(
-                        fn_c, h_cv_o, h_mv_o, e_cm, cv_mask, mv_mask, s_sign, use_reentrant=False
+                        fn_c, h_cv_o, h_mv_o, e_cm, has_prior_slot, cv_mask, mv_mask, s_sign, use_reentrant=False
                     )
                 mu_l: list[torch.Tensor] = []
                 ls_l: list[torch.Tensor] = []
@@ -1468,7 +1502,7 @@ class M7DeepPolicy(M6Policy):
                     )
                     mu_c, ls_c, ac_c, ap_c = torch.utils.checkpoint.checkpoint(
                         fn_c,
-                        h_cv_o[:, s0:s1], h_mv_o[:, s0:s1], e_cm[:, s0:s1],
+                        h_cv_o[:, s0:s1], h_mv_o[:, s0:s1], e_cm[:, s0:s1], has_prior_slot[:, s0:s1],
                         cv_mask[:, s0:s1], mv_mask[:, s0:s1], s_sign[:, s0:s1],
                         use_reentrant=False,
                     )
@@ -1486,7 +1520,7 @@ class M7DeepPolicy(M6Policy):
             if T <= chunk_t:
                 fn_d = self._compiled_fns.get(key, self._deep_readout_dual_core) if can_comp else self._deep_readout_dual_core
                 return torch.utils.checkpoint.checkpoint(
-                    fn_d, h_cv_o, h_mv_o, e_cm, cv_mask, mv_mask, s_sign, dual_mv, mm_slot, w_slot, use_reentrant=False
+                    fn_d, h_cv_o, h_mv_o, e_cm, has_prior_slot, cv_mask, mv_mask, s_sign, dual_mv, mm_slot, w_slot, use_reentrant=False
                 )
             mu_l = []
             ls_l = []
@@ -1501,7 +1535,7 @@ class M7DeepPolicy(M6Policy):
                 )
                 mu_c, ls_c, ac_c, ap_c = torch.utils.checkpoint.checkpoint(
                     fn_d,
-                    h_cv_o[:, s0:s1], h_mv_o[:, s0:s1], e_cm[:, s0:s1],
+                    h_cv_o[:, s0:s1], h_mv_o[:, s0:s1], e_cm[:, s0:s1], has_prior_slot[:, s0:s1],
                     cv_mask[:, s0:s1], mv_mask[:, s0:s1], s_sign[:, s0:s1],
                     dual_mv[:, s0:s1], mm_slot[:, s0:s1], w_slot[:, s0:s1],
                     use_reentrant=False,
@@ -1520,10 +1554,10 @@ class M7DeepPolicy(M6Policy):
         if use_compact:
             key = "seq_readout_compact" if is_seq else "step_readout_compact"
             fn_c = self._compiled_fns.get(key, self._deep_readout_compact_core) if can_comp else self._deep_readout_compact_core
-            return fn_c(h_cv_o, h_mv_o, e_cm, cv_mask, mv_mask, s_sign)
+            return fn_c(h_cv_o, h_mv_o, e_cm, has_prior_slot, cv_mask, mv_mask, s_sign)
         key = "seq_readout_dual" if is_seq else "step_readout_dual"
         fn_d = self._compiled_fns.get(key, self._deep_readout_dual_core) if can_comp else self._deep_readout_dual_core
-        return fn_d(h_cv_o, h_mv_o, e_cm, cv_mask, mv_mask, s_sign, dual_mv, mm_slot, w_slot)
+        return fn_d(h_cv_o, h_mv_o, e_cm, has_prior_slot, cv_mask, mv_mask, s_sign, dual_mv, mm_slot, w_slot)
 
     def _run_graph_blocks_seq(
         self,
@@ -1917,7 +1951,7 @@ class M7DeepPolicy(M6Policy):
             z_pipe = sel_c2m = sel_m2c = None
 
         mu_p, ls_p, a_can, a_pub = self._deep_readout(
-            h_cv_o, h_mv_o, e_cm_ref, cv_mask, mv_mask, s_sign, dual_mv, mm_slot, w_slot,
+            h_cv_o, h_mv_o, e_cm_ref, prior_slot[..., 2], cv_mask, mv_mask, s_sign, dual_mv, mm_slot, w_slot,
             use_compact=use_compact,
             grad_ckpt=bool(grad_ckpt) and self.training,
         )
@@ -2060,7 +2094,7 @@ class M7DeepPolicy(M6Policy):
             inplace_state=eff_inplace,
         )
         mu_p, ls_p, a_can, a_pub = self._deep_readout(
-            h_cv_o, h_mv_o, e_cm_ref, cv_mask, mv_mask, s_sign, dual_mv, mm_slot, w_slot,
+            h_cv_o, h_mv_o, e_cm_ref, prior_slot[..., 2], cv_mask, mv_mask, s_sign, dual_mv, mm_slot, w_slot,
             use_compact=use_compact,
         )
 
@@ -2147,7 +2181,8 @@ def m7_deep_param_breakdown(cfg_or_model: Union[M7DeepConfig, M7DeepPolicy]) -> 
     mid_refiner = _cnt(pol.mid_edge_refiner)
     spatial_attn = sum(
         _cnt(blk.norm_attn) + _cnt(blk.norm_edge) + _cnt(blk.qkv_proj) + _cnt(blk.out_proj)
-        + _cnt(blk.q_norm) + _cnt(blk.k_norm) + blk.log_n_alpha.numel()
+        + _cnt(blk.q_norm) + _cnt(blk.k_norm)
+        + (blk.log_n_alpha.numel() if blk.log_n_alpha is not None else 0)
         + _cnt(blk.edge_to_bias_c2m) + _cnt(blk.edge_to_bias_m2c)
         + blk.prior_bias_c2m.numel() + blk.prior_bias_m2c.numel()
         + (blk.attn_sink_k.numel() if blk.attn_sink_k is not None else 0)
@@ -2272,12 +2307,17 @@ def m7_deep_step_flops(
     r_att = min(16, max(4, d_ero // 4))
     fl_head = 2 * Ms * (d * d_ro + d_ro + d)
     if cfg.use_latent_readout:
-        fl_ro_pre = 2 * (C * d * d_ro + Ms * d * d_ro + C * Ms * (2 * de * d_ero + de * r_att + r_att * 4))
+        fl_ro_pre = 2 * (
+            C * d * d_ro
+            + Ms * d * d_ro
+            + C * Ms * (2 * de * d_ero + de * r_att + 2 * r_att * 4 + (de if cfg.selective_graph else 0))
+        )
         fl_ro_iter = 2 * (
             Ms * (d_ro + 1) * d_ero
             + C * Ms * d_ero
-            + C * ((d_ro + d_ero) * d_ro + d_ro * d_ro + d_ro * d_ero + d_ro * 4)
-            + 2 * d_ro * d_ero + d_ero * d_ero + d_ero * (2 * d_ero)
+            + C * ((d_ro + d_ero) * d_ro + d_ro * d_ro + d_ro * d_ero + d_ro * 4 + d_ro)
+            + 2 * C * Ms * d_ro
+            + Ms * (2 * d_ro * d_ero + d_ero * d_ero + d_ero * (2 * d_ero))
             + C * Ms * d_ero
             + Ms * ((d_ro + d_ero + 1) * d_ro + d_ero * d_ro + d_ro * d_ro + d_ro)
         )

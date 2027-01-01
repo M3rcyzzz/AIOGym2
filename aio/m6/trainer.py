@@ -122,6 +122,7 @@ from aio.m6.b3_fastpath import (
     init_expanded_aux_oracle_at_handoff,
     pack_compacted_b3_trajectory,
     replay_shared_prehistory_then_expand,
+    resolve_relabel_micro_batch,
     run_fast_best_of_3_rollout,
     scatter_b3_outcomes,
     slice_box_geom_contiguous,
@@ -3154,10 +3155,10 @@ class M6Trainer:
         k_dag = int(b3_sel.is_stu_dagger.sum().item())
         if use_omni and k_dag > 0 and t_net_seq is not None and t_ctrl > 0:
             dag_u_idx = keep_units[b3_sel.is_stu_dagger]
-            mb_t = 16 if C >= 40 else (32 if C >= 20 else 64)
             t_cv, t_mv, t_pair, t_cm, t_mm, t_ss, t_dual = (
                 torch.stack(buf, dim=1).index_select(0, dag_u_idx) for buf in t_stu_buf
             )
+            mb_t = resolve_relabel_micro_batch(C, M, seq_len=int(t_cv.shape[1]), is_public_ref=False)
             mu_chunks_d: list[torch.Tensor] = []
             for b0 in range(0, k_dag, mb_t):
                 b1 = min(k_dag, b0 + mb_t)
@@ -3887,10 +3888,10 @@ class M6Trainer:
             assert self.phase1_teacher_net is not None
             dag_src_rows = b3_sel.keep_rows[b3_sel.is_stu_dagger]
             dag_u_idx = dag_src_rows // 3
-            mb_t = 16 if C >= 40 else (32 if C >= 20 else 64)
             t_cv, t_mv, t_pair, t_cm, t_mm, t_ss, t_dual = (
                 torch.stack(buf, dim=1).index_select(0, dag_u_idx) for buf in t_stu_buf
             )
+            mb_t = resolve_relabel_micro_batch(C, M, seq_len=int(t_cv.shape[1]), is_public_ref=False)
             mu_chunks_d: list[torch.Tensor] = []
             for b0 in range(0, k_dag, mb_t):
                 b1 = min(k_dag, b0 + mb_t)
@@ -4904,10 +4905,10 @@ class M6Trainer:
                 assert self.phase1_teacher_net is not None
                 dag_src_rows = sel.keep_rows[sel.is_stu_dagger]
                 dag_u_idx = dag_src_rows // 2
-                mb_t = 16 if C >= 40 else (32 if C >= 20 else 64)
                 t_cv, t_mv, t_pair, t_cm, t_mm, t_ss, t_dual = (
                     torch.stack(buf, dim=1).index_select(0, dag_u_idx) for buf in t_stu_buf
                 )
+                mb_t = resolve_relabel_micro_batch(C, M, seq_len=int(t_cv.shape[1]), is_public_ref=False)
                 mu_chunks_d: list[torch.Tensor] = []
                 for b0 in range(0, k_dag, mb_t):
                     b1 = min(k_dag, b0 + mb_t)
@@ -4989,8 +4990,9 @@ class M6Trainer:
             ora_all, auth_all = torch.stack(ora_l, dim=1), torch.stack(auth_l, dim=1)
             if need_omni_ctl and need_stu:
                 assert self.phase1_teacher_net is not None
-                b_stu, mb_t = int(stu_idx.numel()), (16 if C >= 40 else (32 if C >= 20 else 64))
+                b_stu = int(stu_idx.numel())
                 t_cv, t_mv, t_pair, t_cm, t_mm, t_ss, t_dual = (torch.stack(buf, dim=1) for buf in t_stu_buf)
+                mb_t = resolve_relabel_micro_batch(C, M, seq_len=int(t_cv.shape[1]), is_public_ref=False)
                 mu_chunks: list[torch.Tensor] = []
                 for b0 in range(0, b_stu, mb_t):
                     b1 = min(b_stu, b0 + mb_t)
@@ -6896,6 +6898,7 @@ class M6Trainer:
 __all__ = [
     "BLIND_START", "BLIND_WEIGHT", "M6TrainConfig", "M6Trainer", "build_m6_optimizer", "build_phase2_optimizer",
     "phase1_lr_at", "phase1_student_prob", "phase2_ema_tau", "phase2_teacher_weight",
-    "resolve_micro_batch", "resolve_phase2_fork_shift", "resolve_phase2_tail_horizon", "run_m6_dev_eval",
+    "resolve_micro_batch", "resolve_phase2_fork_shift", "resolve_phase2_tail_horizon", "resolve_relabel_micro_batch",
+    "run_m6_dev_eval",
     "sample_phase2_ticket", "should_use_grad_ckpt",
 ]

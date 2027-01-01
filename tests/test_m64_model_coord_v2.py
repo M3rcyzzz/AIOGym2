@@ -209,7 +209,7 @@ def test_config_compat_flagship_param_budget_and_deploy_checkpoint(tmp_path: Pat
     n_v2 = m6_param_count(cfg_v2)
     delta_p = n_v2 - n_base
     pct = 100.0 * delta_p / n_base
-    assert delta_p == 5_667_904, f"Unexpected flagship coord_v2 param delta: {delta_p:,}"
+    assert delta_p == 5_668_232, f"Unexpected flagship coord_v2 param delta: {delta_p:,}"
     assert 2.20 < pct < 2.35, f"Unexpected flagship param overhead %: {pct:.3f}%"
 
     # Default `use_latent_coord_v2=False` has ZERO coord_v2 keys and None MS states

@@ -21,10 +21,13 @@ zero-init warm-startable PyTorch primitives (+ recurrent state dataclass):
   4. `TwoIterLatentReadout`:
      Weight-tied 2-iteration forward-impact latent coordination readout taking
      `(h_cv, h_mv, e_cm, a_init, cv_mask, mv_mask)` -> `a_out = a_init + delta_a`.
-     Each iteration projects tentative actions across `e_cm` into predicted CV impact, pools
-     plant-wide max-alarm & mean CV urgency over active `cv_mask`, propagates edge-attentive
-     feedback back to MVs, and outputs a zero-init residual action correction with exact
-     CV/MV permutation equivariance and exact odd MV+edge sign equivariance.
+     Each iteration projects tentative actions across selective `softmax_sink`-weighted
+     `e_cm` (`w_m2c`) into degree-normalized predicted CV impact, pools per-MV edge-weighted
+     neighborhood peak-alarm & mean CV urgency strictly over each MV's selective `softmax_sink`
+     `w_c2m` neighbors (zero global cross-loop broadcast), propagates edge-attentive feedback
+     back to MVs, and outputs a zero-init residual action correction with exact CV/MV
+     permutation equivariance, exact odd MV+edge sign equivariance, and exact block-diagonal
+     loop-count invariance (`N=1` to `N=48`).
 
 Constitutional guarantees:
   - 100% pure-neural zero-formula deploy compliant (zero PID/RLS/MPC/QP equations).
@@ -47,6 +50,7 @@ from aio.dense_apc import RMSNorm, symlog
 
 DEFAULT_TAUS_FAST: tuple[float, ...] = (3.0, 12.0, 48.0, 192.0)
 DEFAULT_TAUS_SLOW: tuple[float, ...] = (6.0, 24.0, 96.0, 384.0)
+_SOFTMAX_SINK_INIT_NULL: float = -2.5
 
 
 # ==============================================================================
@@ -439,14 +443,19 @@ class TwoHopSharedNeighborBias(nn.Module):
         z_cv = self.proj_cv(en).float() * edge_m                   # (..., N_cv, Ms, r)
 
         with torch.amp.autocast(device_type=dev.type, enabled=False):
-            inv_sqrt_cv = cm.sum(dim=-1).clamp_min(1.0).rsqrt()[..., None, None, None]
-            inv_sqrt_mv = wm.sum(dim=-1).clamp_min(1.0).rsqrt()[..., None, None, None]
-
-            s_mm = torch.einsum("...ikr,...ilr->...klr", z_mv, z_mv) * inv_sqrt_cv
+            # Scale-invariant L2 shared-neighbor contraction over `(neighbor, rank)`:
+            # - Exact block-diagonal loop-count invariance (`N=1` vs `N=48`, zero 1/sqrt(K) shrinkage).
+            # - Exact dense identical-copy invariance (`K/K == 1`, zero per-scalar eps drift).
+            # - Strictly bounded on dense graphs (zero O(sqrt(N)) diagonal blowup at N=48).
+            # - Exact dual-slot mirror & single-slot parity via mv_weight-scaled CV norm.
+            rank_scale = math.sqrt(float(self.rank))
+            z_mv_n = z_mv * (z_mv.square().sum(dim=(-3, -1), keepdim=True).add(1e-12).rsqrt() * rank_scale)
+            s_mm = torch.einsum("...ikr,...ilr->...klr", z_mv_n, z_mv_n)
             s_mm = 0.5 * (s_mm + s_mm.transpose(-3, -2))
 
             z_cv_sw = z_cv * wm.clamp_min(0.0).sqrt()[..., None, :, None]
-            s_cc = torch.einsum("...ikr,...jkr->...ijr", z_cv_sw, z_cv_sw) * inv_sqrt_mv
+            z_cv_n = z_cv_sw * (z_cv_sw.square().sum(dim=(-2, -1), keepdim=True).add(1e-12).rsqrt() * rank_scale)
+            s_cc = torch.einsum("...ikr,...jkr->...ijr", z_cv_n, z_cv_n)
             s_cc = 0.5 * (s_cc + s_cc.transpose(-3, -2))
 
             mb = self.max_bias
@@ -548,26 +557,29 @@ class MidEdgeRefiner(nn.Module):
 # 4. Weight-Tied 2-Iteration Forward-Impact Latent Coordination Readout
 # ==============================================================================
 class TwoIterLatentReadout(nn.Module):
-    """Weight-tied 2-iteration forward-impact latent coordination readout.
+    """Weight-tied 2-iteration forward-impact latent coordination readout (loop-count invariant).
 
     Takes `(h_cv, h_mv, e_cm, a_init, cv_mask, mv_mask)` and refines `a_out = a_init + delta_a`.
     In each tied iteration:
-      1. Projects tentative action `tanh(a)` + MV state across `e_cm` into predicted CV latent
-         impact `dh_cv` (symlog-bounded bilinear forward impact).
-      2. Pools plant-wide **max-alarm** & **mean** CV urgency over active `cv_mask`
-         (`max_pool(z_cv)` catches single-zone runaway such as `24x10 boundary_park u4/u5`).
-      3. Aggregates scale-invariant edge-attentive CV feedback (modulated by plant-wide alarm)
-         back onto MVs and applies alarm-gated MV refinement.
+      1. Projects tentative action `tanh(a)` + MV state across selective `softmax_sink`-weighted
+         `e_cm` (`w_m2c`, degree-normalized & dual-slot invariant) into predicted CV impact `imp_cv`.
+      2. Computes selective `softmax_sink` CV -> MV attention `w_c2m` (learned `null_c2m` +
+         `log(n_eff)` margin, matching `DeepCoupledGraphBlock`) and pools per-MV edge-weighted
+         neighborhood **peak-alarm** & **mean** CV urgency strictly over each MV's attended CVs
+         (zero global cross-loop broadcast across disconnected components!).
+      3. Propagates per-MV alarm-modulated edge-attentive CV feedback back onto MVs (using an
+         exact distributive contraction with zero 5D tensor materialization) and applies
+         alarm-gated ODD MV refinement.
       4. Emits a residual action correction via a zero-initialized final linear projection
          (`delta_a_head.weight = 0`, `bias=False`).
 
     Symmetries & warm-start guarantees:
       - Exact Step-0 identity: `a_out == a_init` bit-for-bit (`max_diff == 0.0`).
       - Non-zero finite Step-1 gradients into every internal weight (FP32 & BF16).
-      - Exact CV & MV permutation equivariance and dual-slot mirror equivariance.
+      - Exact CV & MV permutation equivariance and dual-slot mirror / compact `Ms=M` parity.
       - Exact odd MV+edge sign equivariance (globally and for any arbitrary subset of MVs):
         `readout(h_cv, -h_mv, -e_cm, -a_init) == -readout(h_cv, h_mv, e_cm, a_init)`.
-      - Exact padded-slot zero invariance.
+      - Exact padded-slot zero invariance and exact block-diagonal loop-count invariance (`N=1..48`).
     """
 
     def __init__(
@@ -598,9 +610,12 @@ class TwoIterLatentReadout(nn.Module):
         self.edge_norm = RMSNorm(self.d_edge)
         self.edge_fwd = nn.Linear(self.d_edge, self.d_edge_ro, bias=False)
         self.edge_bwd = nn.Linear(self.d_edge, self.d_edge_ro, bias=False)
-        # Even edge attention feature branch: `symlog(att_e_in(en)^2) -> att_e_out`
+        # Even edge attention feature branch (`symlog(att_e_in(en)^2)`) + selective softmax_sink nulls
         self.att_e_in = nn.Linear(self.d_edge, self.att_rank, bias=False)
         self.att_e_out = nn.Linear(self.att_rank, self.n_att_heads, bias=False)
+        self.att_e_m2c = nn.Linear(self.att_rank, self.n_att_heads, bias=False)
+        self.null_c2m = nn.Parameter(torch.full((self.n_att_heads,), _SOFTMAX_SINK_INIT_NULL, dtype=torch.float32))
+        self.null_m2c = nn.Parameter(torch.full((self.n_att_heads,), _SOFTMAX_SINK_INIT_NULL, dtype=torch.float32))
 
         # Weight-tied Step A: MV tentative action -> CV predicted latent impact (EVEN)
         self.mv_norm1 = RMSNorm(self.d_ro)
@@ -613,10 +628,11 @@ class TwoIterLatentReadout(nn.Module):
             nn.Linear(self.d_ro, self.d_ro),
         )
 
-        # Weight-tied Step B: plant-wide max/mean CV alarm + edge-attentive CV -> MV feedback
+        # Weight-tied Step B: selective softmax_sink c2m + per-MV edge-weighted neighborhood alarm
         self.cv_norm2 = RMSNorm(self.d_ro)
         self.cv_val = nn.Linear(self.d_ro, self.d_edge_ro, bias=True)
         self.att_c = nn.Linear(self.d_ro, self.n_att_heads, bias=False)
+        self.cv_alarm_proj = nn.Linear(self.d_ro, 1, bias=False)
         self.alarm_proj = nn.Sequential(
             nn.Linear(2 * self.d_ro, self.d_edge_ro),
             nn.SiLU(),
@@ -641,10 +657,12 @@ class TwoIterLatentReadout(nn.Module):
         nn.init.normal_(self.edge_bwd.weight, std=1.0 / math.sqrt(float(self.d_edge)))
         nn.init.normal_(self.att_e_in.weight, std=1.0 / math.sqrt(float(self.d_edge)))
         nn.init.normal_(self.att_e_out.weight, std=0.05)
+        nn.init.normal_(self.att_e_m2c.weight, std=0.05)
         nn.init.normal_(self.act_enc.weight, std=1.0 / math.sqrt(float(self.d_ro + 1)))
         nn.init.normal_(self.cv_fwd[-1].weight, std=0.2 / math.sqrt(float(self.d_ro)))
         nn.init.zeros_(self.cv_fwd[-1].bias)
         nn.init.normal_(self.att_c.weight, std=0.05 / math.sqrt(float(self.d_ro)))
+        nn.init.normal_(self.cv_alarm_proj.weight, std=0.05 / math.sqrt(float(self.d_ro)))
         nn.init.normal_(self.alarm_cv_mod.weight, std=0.05)
         nn.init.zeros_(self.alarm_cv_mod.bias)
         nn.init.normal_(self.alarm_mv_gate.weight, std=0.05)
@@ -652,17 +670,6 @@ class TwoIterLatentReadout(nn.Module):
         nn.init.normal_(self.mv_ref_out.weight, std=0.2 / math.sqrt(float(self.d_ro)))
         # Exact Step-0 zero-init identity (`a_out == a_init` bit-for-bit).
         nn.init.zeros_(self.delta_a_head.weight)
-
-    @staticmethod
-    def _plant_pool(z_cv_n: torch.Tensor, cm_f: torch.Tensor) -> torch.Tensor:
-        """Plant-wide `[max_alarm, mean_urgency]` pooling over active CVs in FP32."""
-        z_f = z_cv_n.float()
-        cm_ok = (cm_f > 0.5)[..., None]
-        cv_cnt = cm_f.sum(dim=-1, keepdim=True)
-        has_cv = (cv_cnt > 0.5).to(torch.float32)
-        cv_max = torch.where(cm_ok, z_f, torch.full_like(z_f, -1e9)).amax(dim=-2) * has_cv
-        cv_mean = (z_f * cm_f[..., None]).sum(dim=-2) / cv_cnt.clamp_min(1.0)
-        return torch.cat((cv_max, cv_mean), dim=-1)  # (..., 2 * d_ro)
 
     @staticmethod
     def _reconcile_dual_action(
@@ -691,8 +698,9 @@ class TwoIterLatentReadout(nn.Module):
         *,
         mv_weight: Optional[torch.Tensor] = None,
         dual_mv: Optional[torch.Tensor] = None,
+        edge_gate_logit: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Refine `a_init` via `n_iters` weight-tied forward-impact coordination iterations."""
+        """Refine `a_init` via `n_iters` weight-tied loop-count-invariant coordination iterations."""
         *lead, n_cv, n_mv, _ = e_cm.shape
         dev, dt = h_cv.device, h_cv.dtype
 
@@ -721,22 +729,54 @@ class TwoIterLatentReadout(nn.Module):
 
         cm_dt = cm_f.to(dt)
         mm_dt = mm_f.to(dt)
-        edge_m_f = (cm_f[..., :, None] * mm_f[..., None, :])[..., None]
-        edge_m_dt = edge_m_f.to(dt)
-        cm_ok_att = (cm_f > 0.5)[..., :, None, None]
-        has_cv_att = (cm_f.sum(dim=-1, keepdim=True) > 0.5).to(torch.float32)[..., :, None, None]
+        edge_m_f = cm_f[..., :, None] * mm_f[..., None, :]            # (*lead, C, Ms)
+        edge_m_dt = edge_m_f[..., None].to(dt)
+        # Structurally absent edges (`e_cm == 0`, e.g. disconnected block-diagonal components) are
+        # excluded from both attention logits and effective neighbor count `n_eff` (strictly EVEN).
+        e_present_b = (edge_m_f > 0.5) & (e_cm.float().square().sum(dim=-1) > 0.0)
+        e_act_f = e_present_b.to(torch.float32)                       # (*lead, C, Ms)
 
         # Pre-loop node & edge projections
         z_cv = self.cv_in(self.cv_in_norm(h_cv)) * cm_dt[..., None]
         z_mv = self.mv_in(self.mv_in_norm(h_mv)) * mm_dt[..., None]
         en = self.edge_norm(e_cm) * edge_m_dt
-        ew_fwd_f = (torch.tanh(self.edge_fwd(en)) * edge_m_dt).float()  # (..., C, Ms, d_edge_ro) [ODD]
-        ew_bwd_f = (torch.tanh(self.edge_bwd(en)) * edge_m_dt).float()  # (..., C, Ms, d_edge_ro) [ODD]
+        ew_fwd_f = (torch.tanh(self.edge_fwd(en)) * edge_m_dt).float()  # (*lead, C, Ms, d_edge_ro) [ODD]
+        ew_bwd_f = (torch.tanh(self.edge_bwd(en)) * edge_m_dt).float()  # (*lead, C, Ms, d_edge_ro) [ODD]
 
         e_att_sq = symlog(self.att_e_in(en).float().square()).to(dt)
-        e_att_even = self.att_e_out(e_att_sq).float()                   # (..., C, Ms, H) [EVEN]
+        e_att_c2m = self.att_e_out(e_att_sq).float()                    # (*lead, C, Ms, H) [EVEN]
+        e_att_m2c = self.att_e_m2c(e_att_sq).float()                    # (*lead, C, Ms, H) [EVEN]
+        if edge_gate_logit is not None:
+            eg_f = edge_gate_logit.float().unsqueeze(-1)
+            e_att_c2m = e_att_c2m + eg_f
+            e_att_m2c = e_att_m2c + eg_f
 
         H, dh_e = self.n_att_heads, self.dh_e
+        lead_ones = (1,) * len(lead)
+
+        # Selective `softmax_sink` m2c weights (degree-normalized, dual-slot & loop-count invariant!)
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            log_c_eff = e_act_f.sum(dim=-2, keepdim=True).clamp_min(1.0).log()[..., None]  # (*lead, 1, Ms, 1)
+            log_m_eff = (
+                (e_act_f * wm_f[..., None, :]).sum(dim=-1, keepdim=True).clamp_min(1.0).log()[..., None]
+            )  # (*lead, C, 1, 1)
+            log_wm = torch.log(wm_f.clamp_min(1e-6))[..., None, :, None]                   # (*lead, 1, Ms, 1)
+            inv_m2c_b = (~e_present_b) | (wm_f[..., None, :] <= 0.0)
+
+            null_m2c_v = self.null_m2c.float().view(*lead_ones, 1, 1, H)
+            sink_m2c = (null_m2c_v + log_m_eff).expand(*lead, n_cv, 1, H)
+            logits_m2c = (e_att_m2c + log_wm).masked_fill(inv_m2c_b[..., None], -1e9)
+            w_m2c = (
+                torch.softmax(torch.cat((logits_m2c, sink_m2c), dim=-2), dim=-2)[..., :-1, :]
+                * e_act_f[..., None]
+            )
+            ew_fwd_w = (
+                ew_fwd_f.reshape(*lead, n_cv, n_mv, H, dh_e) * w_m2c.unsqueeze(-1)
+            ).reshape(*lead, n_cv, n_mv, self.d_edge_ro)
+
+            null_c2m_v = self.null_c2m.float().view(*lead_ones, 1, 1, H)
+            sink_c2m = (null_c2m_v + log_c_eff).expand(*lead, 1, n_mv, H)
+
         a_base_f = a_init_1d.float() * mm_f
         delta_a_f = torch.zeros_like(a_base_f)
 
@@ -744,42 +784,57 @@ class TwoIterLatentReadout(nn.Module):
             a_cur_f = self._reconcile_dual_action(a_base_f + delta_a_f, dual_mv, mm_f)
             a_prop_dt = torch.tanh(a_cur_f).to(dt) * mm_dt
 
-            # 1. Forward impact: MV tentative move -> predicted CV latent impact `dh_cv`
+            # 1. Degree-normalized forward impact: MV tentative move -> predicted CV latent impact
             mv_n1 = self.mv_norm1(z_mv)
             mv_act = torch.tanh(self.act_enc(torch.cat((mv_n1, a_prop_dt[..., None]), dim=-1))) * mm_dt[..., None]
             with torch.amp.autocast(device_type=dev.type, enabled=False):
-                mv_act_w = mv_act.float() * wm_f[..., None]
-                imp_cv = symlog(torch.einsum("...ijd,...jd->...id", ew_fwd_f, mv_act_w)).to(dt)
+                imp_cv = symlog(torch.einsum("...ijd,...jd->...id", ew_fwd_w, mv_act.float())).to(dt)
             z_cv = (z_cv + self.cv_fwd(torch.cat((self.cv_norm1(z_cv), imp_cv), dim=-1))) * cm_dt[..., None]
 
-            # 2. Plant-wide max-alarm & mean urgency + edge-attentive CV -> MV feedback
+            # 2. Selective `softmax_sink` CV -> MV attention + per-MV edge-weighted neighborhood pooling
             cv_n2 = self.cv_norm2(z_cv) * cm_dt[..., None]
-            with torch.amp.autocast(device_type=dev.type, enabled=False):
-                plant_ctx = self._plant_pool(cv_n2, cm_f).to(dt)
-            alarm = self.alarm_proj(plant_ctx)  # (..., d_edge_ro) [EVEN]
-            cv_gate, cv_shift = self.alarm_cv_mod(alarm).chunk(2, dim=-1)
-            cv_v = (
-                self.cv_val(cv_n2) * (1.0 + torch.tanh(cv_gate[..., None, :]))
-                + cv_shift[..., None, :]
-            ) * cm_dt[..., None]
-
             att_c_out = self.att_c(cv_n2).float().unsqueeze(-2)
+            cv_urg_raw = self.cv_alarm_proj(cv_n2)[..., 0].float()
+            cv_v_base = self.cv_val(cv_n2) * cm_dt[..., None]
+
             with torch.amp.autocast(device_type=dev.type, enabled=False):
-                att_logits = e_att_even + att_c_out
+                logits_c2m = (e_att_c2m + att_c_out).masked_fill(~e_present_b[..., None], -1e9)
                 w_c2m = (
-                    torch.softmax(att_logits.masked_fill(~cm_ok_att, -1e9), dim=-3)
-                    * cm_f[..., :, None, None]
-                    * has_cv_att
+                    torch.softmax(torch.cat((logits_c2m, sink_c2m), dim=-3), dim=-3)[..., :-1, :, :]
+                    * e_act_f[..., None]
                 )
+
+                # Edge-weighted per-MV neighborhood pooling (ZERO global cross-loop broadcast!)
+                w_pool = w_c2m.mean(dim=-1)                                      # (*lead, C, Ms)
+                w_sink_mv = (1.0 - w_pool.sum(dim=-2, keepdim=True)).clamp_min(0.0)
+                cv_rms = z_cv.float().square().mean(dim=-1).add(1e-6).sqrt()
+                cv_urg = (cv_urg_raw + torch.log1p(cv_rms)).clamp(-6.0, 6.0) * cm_f
+                w_peak_num = w_pool * torch.exp(cv_urg[..., :, None])
+                w_peak = w_peak_num / (w_peak_num.sum(dim=-2, keepdim=True) + w_sink_mv + 1e-8)
+
+                cv_n2_f = cv_n2.float()
+                mv_ctx_peak = torch.einsum("...ij,...id->...jd", w_peak, cv_n2_f)
+                mv_ctx_mean = torch.einsum("...ij,...id->...jd", w_pool, cv_n2_f)
+                mv_ctx = torch.cat((mv_ctx_peak, mv_ctx_mean), dim=-1).to(dt)    # (*lead, Ms, 2 * d_ro)
+
+            alarm = self.alarm_proj(mv_ctx) * mm_dt[..., None]                   # (*lead, Ms, d_edge_ro) [EVEN]
+            cv_gate, cv_shift = self.alarm_cv_mod(alarm).chunk(2, dim=-1)
+
+            with torch.amp.autocast(device_type=dev.type, enabled=False):
                 ew_bwd_w = (
                     ew_bwd_f.reshape(*lead, n_cv, n_mv, H, dh_e) * w_c2m.unsqueeze(-1)
                 ).reshape(*lead, n_cv, n_mv, self.d_edge_ro)
-                fb_mv = torch.einsum("...ijd,...id->...jd", ew_bwd_w, cv_v.float()).to(dt) * mm_dt[..., None]
+                fb_raw = torch.einsum("...ijd,...id->...jd", ew_bwd_w, cv_v_base.float())
+                ew_bwd_sum = ew_bwd_w.sum(dim=-3)
+                fb_mv = (
+                    fb_raw * (1.0 + torch.tanh(cv_gate.float()))
+                    + ew_bwd_sum * cv_shift.float()
+                ).to(dt) * mm_dt[..., None]
 
             # 3. Alarm-gated ODD MV refinement + zero-init residual action update
             mv_n2 = self.mv_norm2(z_mv)
             mv_hid = torch.tanh(self.mv_ref_norm(self.mv_ref_in(torch.cat((mv_n2, fb_mv, a_prop_dt[..., None]), dim=-1))))
-            mv_hid = mv_hid * (1.0 + torch.tanh(self.alarm_mv_gate(alarm)[..., None, :]))
+            mv_hid = mv_hid * (1.0 + torch.tanh(self.alarm_mv_gate(alarm)))
             z_mv = (z_mv + self.mv_ref_out(mv_hid)) * mm_dt[..., None]
 
             da_r = self.delta_a_head(z_mv)[..., 0].float() * mm_f

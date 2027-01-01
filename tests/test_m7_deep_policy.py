@@ -271,7 +271,7 @@ def _analytical_preset_params(cfg: M7DeepConfig) -> int:
 
     # Per-block spatial attn + c2m + FFN + optional m2c
     p_blk_common = (
-        d + de + 3 * d * d + d * d + 2 * dh + H + 2 * de * H + 2 * H
+        d + de + 3 * d * d + d * d + 2 * dh + (0 if cfg.selective_graph else H) + 2 * de * H + 2 * H
         + d + 2 * d * de
         + d + 2 * d * dff + dff * d
     )
