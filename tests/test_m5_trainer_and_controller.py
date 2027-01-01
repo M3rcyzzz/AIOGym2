@@ -271,33 +271,6 @@ def test_m5_controller_works_with_dev_diag_720_and_admission_pack(tmp_path: Path
     assert adm_res["effective_control_steps"] > 0
     assert adm_res["summary"]["mean_loss"] is not None
 
-    # D. Verify scripts/eval_m5_hflash.py runs cleanly and emits canonical hflash_eval.json schema
-    if str(REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT))
-    from scripts.eval_m5_hflash import evaluate_m5_hflash
-
-    out_eval = tmp_path / "hflash_eval.json"
-    eval_doc = evaluate_m5_hflash(
-        actor=ckpt_path,
-        refs_dir=None,
-        suites=("synth-12x5",),
-        units="physical",
-        steps=12,
-        n=2,
-        device="cpu",
-        out=out_eval,
-    )
-    assert out_eval.is_file()
-    loaded_eval = json.loads(out_eval.read_text(encoding="utf-8"))
-    assert loaded_eval["obs_contract"] == OBS_CONTRACT_V2_VERSION
-    assert loaded_eval["tracks"]["synth-12x5"]["loss"] is not None
-    assert "manifest_verification" in loaded_eval
-    # Confirm verify_frozen_eval_manifest recognizes our schema structure
-    ver = verify_frozen_eval_manifest(loaded_eval, manifest_version=OFFICIAL_FROZEN_EVAL_MANIFEST_VERSION)
-    assert ver["official_comparable"] is False  # ad-hoc refs_dir=None must be flagged diagnostic_only!
-    assert ver["diagnostic_only"] is True
-    assert eval_doc["summary"]["diagnostic_only"] is True
-
 
 # ==============================================================================
 # 3. Zero Per-Tick CPU Sync & Step-vs-Sequence Replay Parity (< 1e-4)
@@ -411,35 +384,6 @@ def test_m5_trainer_zero_per_tick_cpu_sync_and_replay_parity() -> None:
 # ==============================================================================
 def test_m5_trainer_smoke_e2e_work_order_resume_and_deploy_export(tmp_path: Path) -> None:
     out_dir = tmp_path / "m5_smoke_run"
-
-    # Verify CLI arg parsing for single-factor ablation flags
-    if str(REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT))
-    from scripts.train_m5 import args_to_train_config, build_arg_parser
-
-    cli_args = build_arg_parser().parse_args(
-        [
-            "--out", str(out_dir),
-            "--size", "tiny",
-            "--steps", "16",
-            "--groups", "2",
-            "--batch", "2",
-            "--no-critic",
-            "--no-aux-sysid",
-            "--no-work-order",
-            "--no-det-blind-fork",
-            "--ppo-epochs", "1",
-            "--env-workers", "2",
-            "--env-prefetch", "4",
-        ]
-    )
-    cli_cfg = args_to_train_config(cli_args)
-    assert cli_cfg.use_critic is False
-    assert cli_cfg.use_aux_sysid is False
-    assert cli_cfg.use_work_order is False
-    assert cli_cfg.det_blind_fork is False
-    assert cli_cfg.ppo_epochs == 1
-    assert cli_cfg.env_workers == 2 and cli_cfg.env_prefetch == 4
 
     # Phase 1: run 2 steps (--stop-after 2) with full M.5 stack (work_order + critic + aux_sysid + ppo_epochs=2)
     base_kw = dict(

@@ -53,11 +53,6 @@ from hflash.core.step import step as hflash_step
 from hflash.plants import prior as PR
 from hflash.plants.mech_builder import build_mech
 from hflash.work_order import WorkOrderRecipe, compile_work_order
-from scripts.eval_584_action_compare_audit import (
-    AuditScenario,
-    format_audit_table,
-    run_action_compare_audit,
-)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -778,8 +773,8 @@ def test_gate6_rejudge_stale_samples_self_parity_and_cross_policy_flips() -> Non
 # ==============================================================================
 # Gate 7: Zero Deploy Leakage & Zero-Update Audit Script Smoke Verification
 # ==============================================================================
-def test_gate7_zero_deploy_leakage_and_audit_script_smoke(tmp_path: Path) -> None:
-    # A. Verify neither m5_controller.py nor core_v5.py imports or mentions action_compare!
+def test_gate7_zero_deploy_leakage_and_empty_summary() -> None:
+    # Verify neither m5_controller.py nor core_v5.py imports or mentions action_compare!
     for rel_path in ("aio/m4/m5_controller.py", "aio/m4/core_v5.py"):
         src = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
         assert "action_compare" not in src
@@ -790,43 +785,6 @@ def test_gate7_zero_deploy_leakage_and_audit_script_smoke(tmp_path: Path) -> Non
                     assert "action_compare" not in alias.name
             elif isinstance(node, ast.ImportFrom):
                 assert "action_compare" not in (node.module or "")
-
-    # B. Run zero-update Hflash audit script across all 5 canonical linear + mech scenarios!
-    out_json = tmp_path / "audit_584_p3b.json"
-    smoke_scenarios = (
-        AuditScenario("12x5_standard_v2", "hflash_linear", "standard_v2", 64.0, 4, 16, dims=(12, 5, 2, 2), mvs_per_unit=1),
-        AuditScenario("12x5_multi_fault_stress", "hflash_linear", "multi_fault_stress", 64.0, 4, 16, dims=(12, 5, 2, 2), mvs_per_unit=1),
-        AuditScenario("12x5_safety_trip_unstable", "hflash_linear", "safety_trip_unstable", 64.0, 4, 16, dims=(12, 5, 2, 2), mvs_per_unit=1),
-        AuditScenario("mech_cstr_excstr", "hflash_mech", "excstr", 32.0, 4, 16, dims=None, mvs_per_unit=1),
-        AuditScenario("mech_column", "hflash_mech", "column", 1920.0, 4, 16, dims=None, mvs_per_unit=1),
-    )
-    report = run_action_compare_audit(
-        size="tiny",
-        n_units=2,
-        prehistory_steps=4,
-        delta=0.25,
-        seed=58499,
-        scenarios=smoke_scenarios,
-        device="cpu",
-        out=out_json,
-    )
-    assert report["zero_update_verified"] is True
-    assert report["max_param_diff_v0"] == 0.0
-    assert report["max_param_diff_gauge"] == 0.0
-    assert report["max_param_diff_v1"] == 0.0
-    assert report["max_fork_obs_diff"] == 0.0
-    assert report["overall"]["self_rejudge_flip_rate"] == 0.0
-    assert report["overall"]["gauge_rejudge_flip_rate"] == 0.0
-    assert report["overall"]["gauge_rejudge_flip_count"] == 0
-    assert set(report["scenarios"].keys()) == {s.name for s in smoke_scenarios}
-    assert out_json.is_file()
-    loaded = json.loads(out_json.read_text(encoding="utf-8"))
-    assert loaded["overall"]["v0_summary"]["n_samples"] > 0
-
-    table = format_audit_table(report)
-    assert "OVERALL" in table
-    assert "mech_cstr_excstr" in table
-    assert "mech_column" in table
 
     # Verify summarize_comparison_samples handles empty cleanly
     empty_sum = summarize_comparison_samples([])

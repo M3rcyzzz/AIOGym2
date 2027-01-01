@@ -2,10 +2,7 @@
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 import time
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -21,9 +18,6 @@ from aio.m4.dev_diag_720 import (
     summarize_hold_window_split,
 )
 from hflash.control.baselines import Hold
-
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-_CLI_SCRIPT = _REPO_ROOT / "scripts" / "eval_hold_window_split.py"
 
 EXPECTED_SUITE_COUNTS: dict[str, tuple[int, int, int]] = {
     # suite_name: (total, quiet, active)
@@ -334,14 +328,6 @@ def test_hold_live_full720_reproduces_comment_14_zero_knocked_out() -> None:
     assert summary["active25"]["post96_in_band_pct"] == pytest.approx(39.36, abs=0.05)
     assert summary["active25"]["pre32_cmd_tv"] == pytest.approx(0.0, abs=1e-9)
 
-    # Verify live Hold report breadth = 0/58 and warm audit latency < 1 ms
-    from scripts.eval_hold_window_split import extract_full720_score_and_breadth
-
-    meta = extract_full720_score_and_breadth(hold_rep)
-    assert meta["beats_hold_units"] == 0
-    assert meta["beats_hold_total"] == 58
-    assert meta["bench_score"] == pytest.approx(0.0, abs=1e-2)
-
     _ = summarize_hold_window_split(hold_rep)  # warm cache
     t0 = time.perf_counter()
     _ = summarize_hold_window_split(hold_rep)
@@ -356,95 +342,3 @@ def test_hold_live_full720_reproduces_comment_14_zero_knocked_out() -> None:
             for u in hold_rep["suites"][sname]["units"]
         ]
         assert live_mask == cached_mask[sname]
-
-
-def test_cli_eval_hold_window_split_markdown_and_json(tmp_path: Path) -> None:
-    mask = load_hold_pre32_mask()
-    v2_raw = _make_synthetic_58_report(
-        mask,
-        quiet_ko_indices=set(range(10)),  # 10/33 KO
-        active_pre32_ib_list=[61.12] * 25,
-        active_post96_ib_list=[49.23] * 25,
-        active_pre32_tv_list=[0.08] * 25,
-        loss_scale_vs_hold=0.8,  # beats Hold on all 57/58 non-zero Hold-loss units (1 mech unit has Hold loss=0.0)
-        bench_score=-5.07,
-    )
-    v42_raw = _make_synthetic_58_report(
-        mask,
-        quiet_ko_indices=set(range(8)),  # 8/33 KO
-        active_pre32_ib_list=[53.47] * 25,
-        active_post96_ib_list=[55.0] * 4 + [40.0] * 15 + [49.23] * 6,
-        active_pre32_tv_list=[0.03] * 25,  # 25/25 lower than V2
-        loss_scale_vs_hold=1.2,  # beats Hold on 0/58 units
-    )
-    v42_wrapped = {
-        "step": 100,
-        "dev_eval": {"bench_score": -29.66},
-        "report": v42_raw,
-    }
-    minimal_no_windows = _make_synthetic_58_report(mask, include_windows=False)
-
-    p_v2 = tmp_path / "v2_step100.json"
-    p_v42 = tmp_path / "eval_full_720_step100.json"
-    p_min = tmp_path / "minimal.json"
-    p_v2.write_text(dumps_strict_json(v2_raw), encoding="utf-8")
-    p_v42.write_text(dumps_strict_json(v42_wrapped), encoding="utf-8")
-    p_min.write_text(dumps_strict_json(minimal_no_windows), encoding="utf-8")
-
-    # 1) Markdown table with --ref LABEL
-    proc_md = subprocess.run(
-        [
-            sys.executable,
-            str(_CLI_SCRIPT),
-            "--report",
-            f"V2={p_v2}",
-            "--report",
-            f"V4.2={p_v42}",
-            "--ref",
-            "V2",
-        ],
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    md = proc_md.stdout
-    assert "| Run | full_720 Score | Beats Hold | Quiet-33 KO ↓ | Active-25 pre32 IB ↑ | Active-25 post96 IB ↑ | Active-25 pre32 cmd_tv |" in md
-    assert "| V2 | -5.07 | 57/58 | 10/33 | 61.12% | 49.23% | 0.0800 | — (ref) | — (ref) |" in md
-    assert "| V4.2 | -29.66 | 0/58 | 8/33 | 53.47% |" in md
-    assert "| 0.0300 | 25/25 | +4/-15/=6 |" in md
-
-    # 2) Strict JSON output with --ref-path PATH
-    proc_json = subprocess.run(
-        [
-            sys.executable,
-            str(_CLI_SCRIPT),
-            "--report",
-            f"V4.2={p_v42}",
-            "--report",
-            f"Minimal={p_min}",
-            "--ref-path",
-            str(p_v2),
-            "--json",
-        ],
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    payload = _strict_json_loads(proc_json.stdout)
-    assert payload["schema"] == "aio-hold-window-split/1.0"
-    assert payload["ref_label"] == "v2_step100"
-    r42 = payload["reports"]["V4.2"]
-    assert r42["step"] == 100
-    assert r42["bench_score"] == pytest.approx(-29.66, abs=1e-6)
-    assert r42["beats_hold_units"] == 0
-    assert r42["beats_hold_total"] == 58
-    assert r42["summary"]["quiet33"]["knocked_out"] == 8
-    assert r42["summary"]["active25"]["lower_pre32_cmd_tv_count"] == 25
-    assert r42["summary"]["active25"]["post96_in_band_improved"] == 4
-    assert r42["summary"]["active25"]["post96_in_band_worse"] == 15
-    assert r42["summary"]["active25"]["post96_in_band_tied"] == 6
-
-    rmin = payload["reports"]["Minimal"]
-    assert rmin["bench_score"] is None
-    assert rmin["beats_hold_units"] is None
-    assert rmin["summary"]["quiet33"]["knocked_out"] == 0

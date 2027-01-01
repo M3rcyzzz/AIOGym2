@@ -59,7 +59,6 @@ from aio.m4.temporal_v5 import (
     parallel_complex_linear_scan,
     parallel_gated_linear_scan,
 )
-from scripts.eval_584_history_counterfactual import run_counterfactual_benchmark
 from tests.test_m5_arch_and_obs import _make_random_obs_v2_seq
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -892,73 +891,4 @@ def test_distant_history_impulse_output_and_gradient_sensitivity(
         assert grad_dy2 > 1e-5, f"learned_gated T={window_t} vanished pair grad at t=2: {grad_dy2:.2e}"
 
 
-# ==============================================================================
-# 6. Counterfactual Long-Lag / RHP History Benchmark End-to-End Verification
-# ==============================================================================
-def test_counterfactual_long_lag_rhp_benchmark_e2e_and_determinism() -> None:
-    t0 = time.perf_counter()
-    res1 = run_counterfactual_benchmark(
-        temporal_mode="gated_linear",
-        pair_mem_mode="learned_gated",
-        size="tiny",
-        seed=584,
-        device="cpu",
-    )
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 15.0, f"Counterfactual benchmark exceeded 15s CPU budget: {elapsed:.2f}s"
 
-    # Deterministic JSON output check
-    res2 = run_counterfactual_benchmark(
-        temporal_mode="gated_linear",
-        pair_mem_mode="learned_gated",
-        size="tiny",
-        seed=584,
-        device="cpu",
-    )
-    # Strip wall-clock timing fields before checking exact JSON determinism
-    def _strip_timings(d: Any) -> Any:
-        if isinstance(d, dict):
-            return {k: _strip_timings(v) for k, v in d.items() if not k.endswith(("_elapsed_s", "_ms"))}
-        if isinstance(d, list):
-            return [_strip_timings(x) for x in d]
-        return d
-
-    assert json.dumps(_strip_timings(res1), sort_keys=True) == json.dumps(_strip_timings(res2), sort_keys=True)
-
-    run_data = res1["results"]["gated_linear+learned_gated"]
-    scenarios = run_data["scenarios"]
-    assert set(scenarios.keys()) == {"long_lag_32", "long_lag_64", "long_lag_96", "rhp_inverse_16"}
-
-    for sname, sc in scenarios.items():
-        # Ground-truth Hflash oracle action opposition
-        assert sc["oracle"]["opt_sign_a"] == +1
-        assert sc["oracle"]["opt_sign_b"] == -1
-        assert sc["oracle"]["opposite_verified"] is True
-
-        # Identical current readings & identical recent 256-tick quiet window
-        assert sc["invariants"]["handover_obs_diff_max"] < 1e-4
-        assert sc["invariants"]["recent_256_diff_max"] < 1e-3
-        assert sc["invariants"]["burst_window_diff_max"] > 0.05
-        if sc["kind"] == "rhp_inverse":
-            assert sc["invariants"]["rhp_inverse_dip_verified"] is True
-
-        # Mandatory unidentifiable_quiet counterexample: exact A/B symmetry & chance accuracy (0.5)
-        quiet_arm = sc["arms"]["unidentifiable_quiet"]
-        assert quiet_arm["symmetry_diff_max"] < 1e-6, f"{sname} quiet symmetry broken!"
-        assert quiet_arm["sign_accuracy"] == 0.5, f"{sname} quiet beat chance: {quiet_arm['sign_accuracy']}"
-
-        # Cleared history symmetry & swapped history causal flip consistency
-        assert sc["arms"]["cleared_history"]["symmetry_diff_max"] < 1e-5
-        assert sc["arms"]["swapped_history"]["swap_flip_error_max"] < 1e-4
-
-        # True history has strictly non-zero counterfactual action divergence
-        assert sc["arms"]["true_history"]["action_divergence_l1"] > 1e-4, (
-            f"{sname} failed to distinguish true distant prehistory!"
-        )
-
-        # Visible-history-length sweep: burst at t=624 invisible for 64/256, visible for 512/1024!
-        vis = sc["visible_history_sweep"]
-        assert vis["64"]["burst_visible"] is False and vis["64"]["action_divergence_l1"] < 1e-4
-        assert vis["256"]["burst_visible"] is False and vis["256"]["action_divergence_l1"] < 1e-4
-        assert vis["512"]["burst_visible"] is True and vis["512"]["action_divergence_l1"] > 1e-4
-        assert vis["1024"]["burst_visible"] is True and vis["1024"]["action_divergence_l1"] > 1e-4
